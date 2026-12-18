@@ -210,3 +210,54 @@ freq/linecount ~19, minmax ~23, CRC32 byte-table ~59 cycles per byte).
    `test/test_a2fpga_reducer.c` (19,093 checks plain + ASan/UBSan),
    `test/bench_reducer_ab.c` + `test/run_reducer_bench.sh` (reproducible
    ×2, a2emu65 cross-check), `reports/agent-8/A2-1656.md`.
+
+## 10. `/bin/fpgabench` — native Wozix client (A2-1674)
+
+The portable A2-1660 SDK (`firmware/wpu-fpga/{include,src}/a2fpga_sdk.*`)
+now ships as a native 65C02 userland tool.  `apps/maux/fpgabench.c` owns a
+direct slot-4 transport (`*(volatile uint8_t *)addr` for the `$C0C0-$C0CF`
+window, the `$C000-$C005` RAMRD/RAMWRT softswitches and RAM), a libc
+`getenv` wrapper and a 60 Hz `maux_tick()` clock; everything else is the
+shared `apps/maux/fpgabench_core.h` the host model test drives.
+
+```
+fpgabench --status                 # presence / caps / effective lanes / offload state
+fpgabench --bulkio                 # fill, copy, overlap copy, text-page scroll + ticks
+fpgabench --reduce                 # sum32, minmax, match, hist, CRC32, FNV1a + ticks
+fpgabench --verify                 # offload vs forced 65C02 software, bit for bit
+fpgabench [--no-offload] [--lanes 1|2|4]
+```
+
+`-h`/`--help` prints the usage and exits 0.  `--no-offload` sets the SDK's
+`offload_disabled`; the same switch is read from `WOZIX_NO_OFFLOAD=1` /
+`WOZIX_OFFLOAD=0` (exact values) at `a2f_sdk_init`.  `--lanes` selects the
+reducer lane encoding (new `a2f_sdk_set_lanes()`, default 4); CRC32/FNV1a
+stay on lane 0 because they are serial.  `--status` reports the effective
+lane count and the `A2F_RDC_CAP_LANES` capability.
+
+**0 kernel bytes:** no syscall, no driver, no `os/` change; the card is
+reached only through the tool's own bus access, and an absent card or a
+disabled offload falls through to the SDK's identical software path.
+
+### Footprint and gates
+
+- `fpgabench.bin` **39,477 B**; `__heap_start $A80C`, `__bss_end $A801`;
+  soft-stack room to `__stack ($BF00)` = **5,876 B**, largest frame 162 B
+  (`main`), 5,458 B spare — `scripts/check-tool-stack.py` PASS
+  (127 shipped tools).  Margin to the `$BE00` ceiling = **5,620 B**.
+- `scripts/test-65c02-code.sh --built` PASS (0 failures, 0 warnings).
+- `make -C firmware/wpu-fpga test` and `test-asan` ×2 PASS; the new
+  `test/fpgabench_host_test.c` runs **87 checks, 0 failures** under both
+  plain and ASan/UBSan, covering the CLI parser, the present (mocked
+  bulkio+reducer models) and absent card, `WOZIX_NO_OFFLOAD=1` /
+  `WOZIX_OFFLOAD=0` / `--no-offload`, every op at the edge sizes
+  0/1/15/256/4096, the lane counts 1/2/4, the SDK error paths and replay
+  determinism.
+
+### SDK integration notes
+
+- `a2f_bulkio_text_addr()` is inlined into `a2fpga_sdk.c` (A2-1674), so the
+  portable SDK no longer needs the host model TU (`a2fpga_bulkio.c`) at
+  link time; the guest links the SDK alone.
+- The lane field and `a2f_sdk_set_lanes()` are additive: the default stays
+  `A2F_RDC_LANES_4`, so the A2-1660 unit suite (134 checks) is unchanged.

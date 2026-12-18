@@ -79,11 +79,18 @@ typedef struct {
     uint16_t min_match;
     uint16_t min_hist;
     uint16_t min_hash;
+    uint8_t lanes;            /* reducer lane encoding (A2F_RDC_LANES_*) */
 } a2f_sdk_t;
 
 /* Probe the card and read the environment override. Returns 0 on
  * success (the probe result may be "absent"), -1 on NULL arguments. */
 int a2f_sdk_init(a2f_sdk_t *s, const a2f_sdk_io_t *io);
+
+/* A2-1674: select the reducer lane count. `lanes` is an A2F_RDC_LANES_*
+ * encoding (0 = 1 lane, 1 = 2, 2 = 4); anything else fails with -1 and
+ * leaves the field unchanged. CRC32/FNV1A are serial and stay on lane 0
+ * regardless. Default after init is A2F_RDC_LANES_4. */
+int a2f_sdk_set_lanes(a2f_sdk_t *s, uint8_t lanes);
 
 /* 1 when the HW path is eligible for an operation of `len` bytes. */
 int a2f_sdk_hw_ok(const a2f_sdk_t *s, uint16_t min_len, uint16_t len);

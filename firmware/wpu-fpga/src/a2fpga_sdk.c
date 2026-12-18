@@ -14,6 +14,15 @@
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
+/* //e 80-column text-page address: three 40-byte rows per 128-byte
+ * block. Inlined (A2-1674) so the portable SDK carries no dependency on
+ * the host model TU (a2fpga_bulkio.c) -- the guest links the SDK alone. */
+static uint16_t sdk_text_addr(uint16_t base, uint8_t row, uint8_t c)
+{
+    return (uint16_t)(base + (uint16_t)(row & 7u) * 0x0080u +
+                      (uint16_t)(row >> 3) * A2F_BULKIO_SCROLL_ROW_STRIDE + c);
+}
+
 static int sdk_streq(const char *a, const char *b)
 {
     if (a == 0 || b == 0) {
@@ -70,6 +79,7 @@ int a2f_sdk_init(a2f_sdk_t *s, const a2f_sdk_io_t *io)
     s->min_match = A2F_SDK_MIN_MATCH;
     s->min_hist = A2F_SDK_MIN_HIST;
     s->min_hash = A2F_SDK_MIN_HASH;
+    s->lanes = A2F_RDC_LANES_4;
 
     if (sdk_rd(s, A2F_BULKIO_BASE + A2F_BULK_REG_SRC_LO) ==
             A2F_BULKIO_ID &&
@@ -89,6 +99,19 @@ int a2f_sdk_init(a2f_sdk_t *s, const a2f_sdk_io_t *io)
             s->offload_disabled = 1u;
         }
     }
+    return 0;
+}
+
+int a2f_sdk_set_lanes(a2f_sdk_t *s, uint8_t lanes)
+{
+    if (s == 0) {
+        return -1;
+    }
+    if (lanes != A2F_RDC_LANES_1 && lanes != A2F_RDC_LANES_2 &&
+        lanes != A2F_RDC_LANES_4) {
+        return -1;
+    }
+    s->lanes = lanes;
     return 0;
 }
 
@@ -215,8 +238,8 @@ int32_t a2f_sdk_sw_scroll(a2f_sdk_t *s, uint16_t base, uint8_t pat)
     saved_wr = (uint8_t)((sdk_rd(s, A2F_BULKIO_SW_RDRAMWRT) & 0x80u) ? 1u : 0u);
     for (row = 0u; row < 23u; row++) {
         for (c = 0u; c < 40u; c++) {
-            uint16_t src_a = a2f_bulkio_text_addr(base, (uint8_t)(row + 1u), c);
-            uint16_t dst_a = a2f_bulkio_text_addr(base, row, c);
+            uint16_t src_a = sdk_text_addr(base, (uint8_t)(row + 1u), c);
+            uint16_t dst_a = sdk_text_addr(base, row, c);
             uint8_t v;
             sdk_set_ramrd(s, 0u);
             sdk_set_ramwrt(s, 0u);
@@ -231,7 +254,7 @@ int32_t a2f_sdk_sw_scroll(a2f_sdk_t *s, uint16_t base, uint8_t pat)
         }
     }
     for (c = 0u; c < 40u; c++) {
-        uint16_t dst_a = a2f_bulkio_text_addr(base, 23u, c);
+        uint16_t dst_a = sdk_text_addr(base, 23u, c);
         sdk_set_ramrd(s, 0u);
         sdk_set_ramwrt(s, 0u);
         sdk_wr(s, dst_a, pat);
@@ -597,7 +620,7 @@ int a2f_sdk_sum32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
         return -1;
     }
     if (a2f_sdk_hw_ok(s, s->min_sum32, len) && s->reducer_present) {
-        if (sdk_hw_reducer(s, A2F_RDC_OP_SUM32, A2F_RDC_LANES_4, addr, len,
+        if (sdk_hw_reducer(s, A2F_RDC_OP_SUM32, s->lanes, addr, len,
                            space, 0, 0, 1u, 0u) == 0) {
             *out = sdk_rdc_read32(s, A2F_RDC_REG_TOTAL_SUM);
             return 0;
@@ -613,7 +636,7 @@ int a2f_sdk_minmax(a2f_sdk_t *s, uint16_t addr, uint16_t len,
         return -1;
     }
     if (a2f_sdk_hw_ok(s, s->min_minmax, len) && s->reducer_present) {
-        if (sdk_hw_reducer(s, A2F_RDC_OP_MINMAX, A2F_RDC_LANES_4, addr, len,
+        if (sdk_hw_reducer(s, A2F_RDC_OP_MINMAX, s->lanes, addr, len,
                            space, 0, 0, 1u, 0u) == 0) {
             *min_out = sdk_rdc_read(s, A2F_RDC_REG_TOTAL_MIN);
             *max_out = sdk_rdc_read(s, A2F_RDC_REG_TOTAL_MAX);
@@ -632,7 +655,7 @@ int a2f_sdk_match(a2f_sdk_t *s, uint16_t addr, uint16_t len,
         return -1;
     }
     if (a2f_sdk_hw_ok(s, s->min_match, len) && s->reducer_present) {
-        if (sdk_hw_reducer(s, A2F_RDC_OP_MATCH, A2F_RDC_LANES_4, addr, len,
+        if (sdk_hw_reducer(s, A2F_RDC_OP_MATCH, s->lanes, addr, len,
                            space, pat, mask, patlen, 0u) == 0) {
             *out = sdk_rdc_read32(s, A2F_RDC_REG_TOTAL_MATCH);
             return 0;
@@ -648,7 +671,7 @@ int a2f_sdk_hist_bin(a2f_sdk_t *s, uint16_t addr, uint16_t len,
         return -1;
     }
     if (a2f_sdk_hw_ok(s, s->min_hist, len) && s->reducer_present) {
-        if (sdk_hw_reducer(s, A2F_RDC_OP_HIST, A2F_RDC_LANES_4, addr, len,
+        if (sdk_hw_reducer(s, A2F_RDC_OP_HIST, s->lanes, addr, len,
                            space, 0, 0, 1u, bin) == 0) {
             uint32_t total = 0u;
             uint8_t lane;

@@ -34,6 +34,9 @@ HARNESS_HDR := test/bench_harness.h
 SDK_SRC    := src/a2fpga_sdk.c
 SDK_HDR    := include/a2fpga_sdk.h
 SDK_TEST   := test/test_a2fpga_sdk.c
+# A2-1674 /bin/fpgabench: the tool core is shared with the guest build.
+FB_TEST    := test/fpgabench_host_test.c
+FB_CORE    := ../../apps/maux/fpgabench_core.h
 RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
@@ -43,24 +46,26 @@ A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 all: test
 
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
-      build/test_bulkio build/test_reducer build/test_sdk
+      build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
 	./build/test_bulkio
 	./build/test_reducer
 	./build/test_sdk
+	./build/test_fpgabench
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/a2trace_asan build/test_bulkio_asan build/test_reducer_asan \
-           build/test_sdk_asan
+           build/test_sdk_asan build/test_fpgabench_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bulkio_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_reducer_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_sdk_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_fpgabench_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
@@ -136,6 +141,18 @@ build/test_sdk_asan: $(SDK_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) $(SDK_TEST
                      $(SDK_HDR) $(BULKIO_HDR) $(RDC_HDR)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(SDK_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) $(SDK_TEST)
+
+build/test_fpgabench: $(SDK_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) \
+                      $(FB_TEST) $(FB_CORE) $(SDK_HDR) $(BULKIO_HDR) $(RDC_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -I../../apps/maux -o $@ $(SDK_SRC) $(TRACE_SRC) \
+	    $(BULKIO_SRC) $(RDC_SRC) $(FB_TEST)
+
+build/test_fpgabench_asan: $(SDK_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) \
+                           $(FB_TEST) $(FB_CORE) $(SDK_HDR) $(BULKIO_HDR) $(RDC_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -I../../apps/maux -o $@ $(SDK_SRC) $(TRACE_SRC) \
+	    $(BULKIO_SRC) $(RDC_SRC) $(FB_TEST)
 
 build/gen_rtl_vectors: $(RTL_GEN) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) \
                        $(BULKIO_HDR) $(RDC_HDR)
