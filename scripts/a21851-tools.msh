@@ -1,0 +1,23 @@
+# A2-1851 MAME smoke guest script: cut, paste and vmstat on the real guest
+# image.  Head builds are /bin/{cut,paste,vmstat}; the base revisions are
+# /root/{cut,paste,vmstat}-base.  Outputs land on the volume for host-side
+# scoring.  Keep it small: msh slurps the whole script into one allocation.
+S=/root/a21851-s
+true > $S
+cut -d: -f2 /etc/passwd > /root/a21851-cut.log 2>&1
+echo CUT=$? >> $S
+/root/cut-base -d: -f2 /etc/passwd > /root/a21851-cut-base.log 2>&1
+echo CUTB=$? >> $S
+paste /root/a21851-p1 /root/a21851-p2 > /root/a21851-paste.log 2>&1
+echo PASTE=$? >> $S
+/root/paste-base /root/a21851-p1 /root/a21851-p2 > /root/a21851-paste-base.log 2>&1
+echo PASTEB=$? >> $S
+vmstat 1 3 > /root/a21851-vmstat.log 2>&1
+echo VM=$? >> $S
+vmstat x > /root/a21851-vmstat-bad.log 2>&1
+echo VMBAD=$? >> $S
+vmstat 1 0 > /root/a21851-vmstat-zero.log 2>&1
+echo VMZERO=$? >> $S
+echo A21851-DONE >> $S
+sync
+bye
