@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <kstat.h>
 #include <maux.h>
+#include <offload.h>          /* A2-1768: WOZIX_NO_OFFLOAD */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,6 +187,13 @@ int main(int argc, char *argv[])
     if (cli_help(argc, argv, CLI_H_PLAIN)) {
         usage();
         return 0;
+    }
+    /* A2-1768: cogsfetch IS the card; with the offload switch off it
+     * refuses up front instead of touching slot I/O. */
+    if (!maux_offload_enabled()) {
+        fputs("cogsfetch: off (WOZIX_NO_OFFLOAD is set); the fetch runs on the A2CoGS card\n",
+              stderr);
+        return 1;
     }
     const char *url = 0;
     const char *json_path = 0;

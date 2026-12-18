@@ -433,7 +433,7 @@ int main(void)
     /* ProDOS-legal temp path + clean overwrite of an existing output. */
     {
         char dir[512];
-        char tpath[80], target[300], got[16];
+        char tpath[640], target[600], got[16];
         FILE *w, *r;
         size_t n;
         snprintf(dir, sizeof dir, "%s/lan-test-XXXXXX", host_tmpdir());
