@@ -17,6 +17,12 @@
 #define MAX_PATS 16
 
 static regex_t res[MAX_PATS];
+/* A2-1787: literal-prefix prefilter per regex pattern.  pref_len[i]==0
+ * means no usable prefix (match may occur without any literal text).
+ * Otherwise every matching line must contain pref[i] as a substring
+ * (pre-lowered when the pattern was compiled REG_ICASE). */
+static char pref[MAX_PATS][24];
+static unsigned pref_len[MAX_PATS];
 static char *fixed_pats[MAX_PATS];
 static unsigned fixed_lens[MAX_PATS];   /* A2-1766: cached strlen per fixed pattern */
 static int npats = 0;
@@ -118,6 +124,47 @@ static int fixed_match(const char *line, const char *pat, unsigned plen)
     return 0;
 }
 
+/* A2-1787: extract the guaranteed literal prefix of a regex: leading
+ * literal chars (a leading '^' anchor is skipped) up to the first
+ * metacharacter or optionally-quantified char ('*'/'?'/'{0' after a
+ * char makes that char non-guaranteed, so stop before it).  Any match
+ * of the pattern contains this prefix as a substring. */
+static void build_prefix(int idx, const char *pat, int icase_pat)
+{
+    unsigned j = 0, k = 0;
+    if (pat[0] == '^')
+        j = 1;
+    while (pat[j] && k < sizeof pref[idx] - 1) {
+        char c = pat[j], nc = pat[j + 1];
+        if (c == '.' || c == '^' || c == '$' || c == '|' || c == '(' ||
+            c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
+            c == '*' || c == '+' || c == '?' || c == '\\')
+            break;
+        if (nc == '*' || nc == '?')
+            break;
+        if (nc == '{') {
+            if (pat[j + 2] == '0')
+                break;
+            pref[idx][k++] = icase_pat ? (char)tolower((unsigned char)c) : c;
+            break;          /* repetition: stop after the repeated char */
+        }
+        pref[idx][k++] = icase_pat ? (char)tolower((unsigned char)c) : c;
+        j += (nc == '+') ? 2 : 1;
+    }
+    pref[idx][k] = 0;
+    pref_len[idx] = k;
+}
+
+/* necessary-condition test: 0 means the pattern cannot match line */
+static int pref_ok(int i, const char *line)
+{
+    if (!pref_len[i])
+        return 1;
+    if (icase)
+        return fixed_match(line, pref[i], pref_len[i]);
+    return strstr(line, pref[i]) != NULL;
+}
+
 static int line_matches(const char *line)
 {
     int i;
@@ -126,7 +173,7 @@ static int line_matches(const char *line)
             if (fixed_match(line, fixed_pats[i], fixed_lens[i]))
                 return 1;
         } else {
-            if (regexec(&res[i], line, 0, 0, 0) == 0)
+            if (pref_ok(i, line) && regexec(&res[i], line, 0, 0, 0) == 0)
                 return 1;
         }
     }
@@ -163,6 +210,7 @@ static int add_pattern(const char *pat, int flags)
         errs("\n");
         return 2;
     }
+    build_prefix(npats, pat, (flags & REG_ICASE) != 0);
     ++npats;
     return 0;
 }
@@ -253,7 +301,8 @@ static void out_colored(const char *line, unsigned len)
                 }
             } else {
                 regmatch_t m;
-                if (regexec(&res[i], line + pos, 1, &m, 0) == 0 &&
+                if (pref_ok(i, line) &&
+                    regexec(&res[i], line + pos, 1, &m, 0) == 0 &&
                     m.rm_so >= 0 && (unsigned)m.rm_so + pos < best_start) {
                     best_start = pos + (unsigned)m.rm_so;
                     best_len = (unsigned)(m.rm_eo - m.rm_so);

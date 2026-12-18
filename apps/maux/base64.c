@@ -79,6 +79,11 @@ static int do_encode(int fd)
 
     elen = 0;
     eerr = 0;
+    /* A2-1787: group-counted wrap fast path when wrap is a multiple of
+     * 4 and col starts group-aligned: one counter test per group
+     * instead of four per-char wrap checks in the loop below. */
+    int gleft = (wrap > 0 && (wrap & 3) == 0 && (col & 3) == 0 && col < wrap)
+              ? (wrap - col) / 4 : 0;
     /* NB: col intentionally not reset — it is process-global state that
      * starts at 0 (single-shot processes always see the same stream). */
     for (;;) {
@@ -97,24 +102,41 @@ static int do_encode(int fd)
             if (rlen == 3) {
                 emit3(rem[0], rem[1], rem[2]);
                 rlen = 0;
+                /* emit3 advanced col via emit_ch without touching
+                 * gleft: resync the group counter from col. */
+                if (gleft && (col & 3) == 0 && col < wrap)
+                    gleft = (wrap - col) / 4;
             }
         }
         while (i + 3 <= n) {
             /* A2-1766: group emitted inline (no per-group call layer);
              * col is cached across the group and stored back once. */
             unsigned a = in[i], b = in[i + 1], c = in[i + 2];
-            int cc = col;
             if (elen > sizeof ebuf - 9)
                 eflush();
-            ebuf[elen++] = (unsigned char)b64tab[a >> 2];
-            if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
-            ebuf[elen++] = (unsigned char)b64tab[((a & 3u) << 4) | (b >> 4)];
-            if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
-            ebuf[elen++] = (unsigned char)b64tab[((b & 15u) << 2) | (c >> 6)];
-            if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
-            ebuf[elen++] = (unsigned char)b64tab[c & 63u];
-            if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
-            col = cc;
+            if (gleft) {
+                ebuf[elen++] = (unsigned char)b64tab[a >> 2];
+                ebuf[elen++] = (unsigned char)b64tab[((a & 3u) << 4) | (b >> 4)];
+                ebuf[elen++] = (unsigned char)b64tab[((b & 15u) << 2) | (c >> 6)];
+                ebuf[elen++] = (unsigned char)b64tab[c & 63u];
+                col += 4;
+                if (--gleft == 0) {
+                    ebuf[elen++] = '\n';
+                    col = 0;
+                    gleft = wrap >> 2;
+                }
+            } else {
+                int cc = col;
+                ebuf[elen++] = (unsigned char)b64tab[a >> 2];
+                if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
+                ebuf[elen++] = (unsigned char)b64tab[((a & 3u) << 4) | (b >> 4)];
+                if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
+                ebuf[elen++] = (unsigned char)b64tab[((b & 15u) << 2) | (c >> 6)];
+                if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
+                ebuf[elen++] = (unsigned char)b64tab[c & 63u];
+                if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
+                col = cc;
+            }
             i += 3;
         }
         while (i < n)
@@ -183,6 +205,29 @@ static int do_decode(int fd, int ignore_garbage)
         if (n == 0)
             break;
         for (i = 0; i < n; ++i) {
+            /* A2-1787: clean-input quantum fast path -- four alphabet
+             * chars with no whitespace/pad handling per char.  Any
+             * other shape falls through to the per-char path below. */
+            if (qn == 0 && i + 3 < n) {
+                signed char v0 = b64dec[in[i] & 0x7F];
+                if (v0 >= 0) {
+                    signed char v1 = b64dec[in[i + 1] & 0x7F];
+                    signed char v2 = b64dec[in[i + 2] & 0x7F];
+                    signed char v3 = b64dec[in[i + 3] & 0x7F];
+                    if (v1 >= 0 && v2 >= 0 && v3 >= 0) {
+                        out[outn++] = (unsigned char)((v0 << 2) | (v1 >> 4));
+                        out[outn++] = (unsigned char)(((v1 & 15) << 4) | (v2 >> 2));
+                        out[outn++] = (unsigned char)(((v2 & 3) << 6) | v3);
+                        i += 3;
+                        if (outn >= 252) {
+                            if (write(1, out, (unsigned)outn) != outn)
+                                return 1;
+                            outn = 0;
+                        }
+                        continue;
+                    }
+                }
+            }
             unsigned char c = in[i] & 0x7F;
             signed char v;
             if (c == '\n' || c == '\r' || c == ' ' || c == '\t')

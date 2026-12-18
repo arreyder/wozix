@@ -179,19 +179,44 @@ static void readfd(int fd)
     unsigned len = 0;
     int n, i;
     unsigned char c;
-    while ((n = read(fd, in, sizeof in)) > 0)
-        for (i = 0; i < n; ++i) {
-            c = in[i] & 0x7F;
-            if (c == '\n' || c == '\r') {
-                add(line, len);
-                len = 0;
-            } else if (len <= MAXLINE)
-                line[len++] = c;
-            else {
-                errno = EINVAL;
-                die("line longer than 255 bytes");
+    while ((n = read(fd, in, sizeof in)) > 0) {
+        /* A2-1787: run-copy plain bytes with memcpy; only line ends
+         * and high-bit bytes (masked to 7 bits, as before) take the
+         * per-byte path.  Overflow/die points match the old loop. */
+        i = 0;
+        while (i < n) {
+            int j = i;
+            while (j < n) {
+                c = in[j];
+                if ((c & 0x80) || c == '\n' || c == '\r')
+                    break;
+                ++j;
+            }
+            if (j > i) {
+                unsigned run = (unsigned)(j - i);
+                if (len + run > MAXLINE + 1u) {
+                    errno = EINVAL;
+                    die("line longer than 255 bytes");
+                }
+                memcpy(line + len, in + i, run);
+                len += run;
+                i = j;
+            }
+            if (i < n) {
+                c = in[i] & 0x7F;
+                if (c == '\n' || c == '\r') {
+                    add(line, len);
+                    len = 0;
+                } else if (len <= MAXLINE)
+                    line[len++] = c;
+                else {
+                    errno = EINVAL;
+                    die("line longer than 255 bytes");
+                }
+                ++i;
             }
         }
+    }
     if (n < 0)
         die("read");
     if (len)
@@ -254,6 +279,54 @@ static void merge(void)
     unsigned char i, best;
     unsigned char *pb;
     free(buf);                  /* phase 1 is over: room for the run buffers */
+    if (nruns == 1) {
+        /* A2-1787: single run -- stream it straight from fetch blocks
+         * to the output buffer, skipping next()'s per-record copy
+         * into rec[] and the merge selection loop.  Records split by
+         * a block boundary are carried to the block front and topped
+         * up, as in next(). */
+        static unsigned char blk[512];
+        struct run r0;
+        unsigned have = 0, at = 0;
+        r0.pos = runoff[0];
+        r0.end = runoff[1];
+        for (;;) {
+            unsigned n, want;
+            if (at == have) {
+                if (r0.pos == r0.end)
+                    break;
+                want = (unsigned)(r0.end - r0.pos < sizeof blk
+                                  ? r0.end - r0.pos : sizeof blk);
+                fetch(&r0, blk, want);
+                have = want;
+                at = 0;
+            }
+            n = blk[at];
+            if (at + 1u + n > have && r0.pos < r0.end) {
+                unsigned rem = have - at;
+                memmove(blk, blk + at, rem);
+                at = 0;
+                want = sizeof blk - rem;
+                if (want > r0.end - r0.pos)
+                    want = (unsigned)(r0.end - r0.pos);
+                fetch(&r0, blk + rem, want);
+                have = rem + want;
+                n = blk[0];
+                if (1u + n > have)
+                    n = have - 1;
+            }
+            if (at + 1u + n > have)       /* truncated tail record */
+                n = have - at - 1;
+            if (olen + n + 1u > sizeof obuf)
+                oflush();
+            memcpy(obuf + olen, blk + at + 1, n);
+            olen += n;
+            obuf[olen++] = '\n';
+            ++nout;
+            at += 1u + n;
+        }
+        return;
+    }
     if ((rs = calloc(nruns, sizeof *rs)) == 0 || (pb = malloc((unsigned)nruns * RUNBUF)) == 0)
         die("merge buffers");
     for (i = 0; i < nruns; ++i) {
