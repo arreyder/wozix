@@ -1,90 +1,90 @@
 # Cross-Binary Hotspot Map (A2-1392, HOST-only)
 
-Binaries scanned: 129 · Symbols: 2003 · Profiles: 10 source(s), 62214880 profiled cycles
+Binaries scanned: 129 · Symbols: 2003 · Profiles: 7 source(s), 98884811 profiled cycles
 
 ## Category totals
 
 | Category | Total linked bytes | Cycles | % cycles | Symbols | Caller binaries |
 |---|---:|---:|---:|---:|---:|
-| crypto-sha256 | 12926 | 5199.0 | 0.01% | 12 | 3 |
-| crc32-checksum | 1935 | 102.0 | 0.00% | 7 | 22 |
+| crypto-sha256 | 12926 | 11930.0 | 0.01% | 12 | 3 |
+| crc32-checksum | 1935 | 144.0 | 0.00% | 7 | 22 |
 | compression | 0 | 0 | 0.00% | 0 | 0 |
-| math32-div-mul | 47955 | 10684.0 | 0.02% | 11 | 76 |
-| regex | 3063 | 15294.0 | 0.02% | 5 | 3 |
+| math32-div-mul | 47955 | 2817.0 | 0.00% | 11 | 76 |
+| regex | 3063 | 30208.0 | 0.03% | 5 | 3 |
 | json | 154 | 0 | 0.00% | 1 | 1 |
 | dns-network | 35539 | 0 | 0.00% | 41 | 28 |
-| sort | 1265 | 2219.0 | 0.00% | 1 | 1 |
-| string-memory | 39837 | 370471.0 | 0.60% | 18 | 129 |
-| syscalls | 156484 | 113622.0 | 0.18% | 54 | 129 |
-| other | 2434493 | 3722911.0 | 5.98% | 1853 | 129 |
+| sort | 1265 | 4017.0 | 0.00% | 1 | 1 |
+| string-memory | 39837 | 376504.0 | 0.38% | 18 | 129 |
+| syscalls | 156484 | 233042.0 | 0.24% | 54 | 129 |
+| other | 2434493 | 8789164.0 | 8.89% | 1853 | 129 |
 
 ## A2CoGS/RP2350 offload candidates (top 5)
 
 | # | Symbol | Category | Total bytes | Callers | Cycles | % cycles |
 |---:|---|---|---:|---:|---:|---:|
-| 1 | regexec | regex | 2951 | 1 | 15294.0 | 0.02% |
-| 2 | __udivmodsi4 | math32-div-mul | 19492 | 44 | 5441.0 | 0.01% |
-| 3 | __mulsi3 | math32-div-mul | 5152 | 46 | 4097.0 | 0.01% |
-| 4 | sha256_sum | crypto-sha256 | 674 | 1 | 3299.0 | 0.01% |
-| 5 | sha256sum_fd | crypto-sha256 | 2280 | 1 | 1606.0 | 0.00% |
+| 1 | regexec | regex | 2951 | 1 | 30208.0 | 0.03% |
+| 2 | sha256_sum | crypto-sha256 | 674 | 1 | 8904.0 | 0.01% |
+| 3 | sha256sum_fd | crypto-sha256 | 2280 | 1 | 2585.0 | 0.00% |
+| 4 | __mulsi3 | math32-div-mul | 5152 | 46 | 2085.0 | 0.00% |
+| 5 | __udivmodsi4 | math32-div-mul | 19492 | 44 | 732.0 | 0.00% |
 
 ## libmaux size/cycle optimization candidates (top 5)
 
 | # | Symbol | Category | Total bytes | Callers | Cycles | % cycles |
 |---:|---|---|---:|---:|---:|---:|
-| 1 | maux_envinit | syscalls | 27270 | 129 | 6587.0 | 0.01% |
-| 2 | maux_mkpath | syscalls | 41233 | 65 | 104261.0 | 0.17% |
-| 3 | maux_fail | syscalls | 19137 | 129 | 1925.0 | 0.00% |
+| 1 | maux_envinit | syscalls | 27270 | 129 | 8597.0 | 0.01% |
+| 2 | maux_mkpath | syscalls | 41233 | 65 | 221705.0 | 0.22% |
+| 3 | maux_fail | syscalls | 19137 | 129 | 2102.0 | 0.00% |
 | 4 | maux_envtab | syscalls | 16512 | 129 | 0 | 0.00% |
-| 5 | __udivmodsi4 | math32-div-mul | 19492 | 44 | 5441.0 | 0.01% |
+| 5 | __udivmodsi4 | math32-div-mul | 19492 | 44 | 732.0 | 0.00% |
 
 ## Top symbols by measured cycles (top 15)
 
 | Symbol | Category | Cycles | % cycles | Total bytes | Callers |
 |---|---|---:|---:|---:|---:|
-| main | other | 805918.0 | 1.30% | 568089 | 129 |
-| archive_path | other | 559077.0 | 0.90% | 6047 | 1 |
-| fputc | other | 366901.0 | 0.59% | 12524 | 56 |
-| add_pattern | other | 293369.0 | 0.47% | 7211 | 1 |
-| cryptmain | other | 220522.0 | 0.35% | 573 | 1 |
-| prep_write | other | 177461.0 | 0.29% | 2786 | 14 |
-| print_entry | other | 176902.0 | 0.28% | 3170 | 2 |
-| __memset | string-memory | 152292.0 | 0.24% | 4128 | 129 |
-| memset | string-memory | 152292.0 | 0.24% | 40 | 1 |
-| write | other | 152247.0 | 0.24% | 69889 | 119 |
-| _ZN12_GLOBAL__N_15printEPKcP6Status | other | 148230.0 | 0.24% | 206528 | 64 |
-| maux_mkpath | syscalls | 104261.0 | 0.17% | 41233 | 65 |
-| processblock | other | 65505.0 | 0.11% | 8957 | 1 |
-| patch | other | 56844.0 | 0.09% | 0 | 1 |
-| list_dir | other | 55102.0 | 0.09% | 6112 | 3 |
+| main | other | 1256844.0 | 1.27% | 568089 | 129 |
+| archive_path | other | 1236009.0 | 1.25% | 6047 | 1 |
+| fputc | other | 940928.0 | 0.95% | 12524 | 56 |
+| re_branch | other | 761348.0 | 0.77% | 1822 | 1 |
+| add_pattern | other | 653675.0 | 0.66% | 7211 | 1 |
+| cryptmain | other | 625174.0 | 0.63% | 573 | 1 |
+| re_here | other | 549291.0 | 0.56% | 505 | 1 |
+| prep_write | other | 507580.0 | 0.51% | 2786 | 14 |
+| _ZN12_GLOBAL__N_15printEPKcP6Status | other | 318696.0 | 0.32% | 206528 | 64 |
+| maux_mkpath | syscalls | 221705.0 | 0.22% | 41233 | 65 |
+| process | other | 188349.0 | 0.19% | 499 | 1 |
+| processblock | other | 165072.0 | 0.17% | 8957 | 1 |
+| __memset | string-memory | 153386.0 | 0.16% | 4128 | 129 |
+| memset | string-memory | 153386.0 | 0.16% | 40 | 1 |
+| rd | other | 123185.0 | 0.12% | 9195 | 13 |
 
 ## Top symbols by total linked bytes
 
 | Symbol | Category | Total bytes | Callers | Cycles | % cycles |
 |---|---|---:|---:|---:|---:|
-| main | other | 568089 | 129 | 805918.0 | 1.30% |
-| _ZN12_GLOBAL__N_15printEPKcP6Status | other | 206528 | 64 | 148230.0 | 0.24% |
-| write | other | 69889 | 119 | 152247.0 | 0.24% |
-| maux_mkpath | syscalls | 41233 | 65 | 104261.0 | 0.17% |
-| read | other | 38184 | 56 | 11558.0 | 0.02% |
+| main | other | 568089 | 129 | 1256844.0 | 1.27% |
+| _ZN12_GLOBAL__N_15printEPKcP6Status | other | 206528 | 64 | 318696.0 | 0.32% |
+| write | other | 69889 | 119 | 21708.0 | 0.02% |
+| maux_mkpath | syscalls | 41233 | 65 | 221705.0 | 0.22% |
+| read | other | 38184 | 56 | 15094.0 | 0.02% |
 | exchange | other | 34176 | 18 | 0 | 0.00% |
 | tbuf | other | 33024 | 129 | 0 | 0.00% |
-| vfprintf | other | 32096 | 60 | 3527.0 | 0.01% |
-| maux_envinit | syscalls | 27270 | 129 | 6587.0 | 0.01% |
-| open | other | 25359 | 60 | 4102.0 | 0.01% |
+| vfprintf | other | 32096 | 60 | 6296.0 | 0.01% |
+| maux_envinit | syscalls | 27270 | 129 | 8597.0 | 0.01% |
+| open | other | 25359 | 60 | 6228.0 | 0.01% |
 | main.text | other | 24576 | 4 | 0 | 0.00% |
-| _ZN12_GLOBAL__N_112print_stringEPKcP6Status | other | 23808 | 64 | 8757.0 | 0.01% |
+| _ZN12_GLOBAL__N_112print_stringEPKcP6Status | other | 23808 | 64 | 15304.0 | 0.02% |
 | line | other | 23552 | 92 | 0 | 0.00% |
-| free | other | 22143 | 51 | 26846.0 | 0.04% |
-| flush_buffer | other | 21989 | 31 | 9946.0 | 0.02% |
-| vsnprintf | other | 20670 | 30 | 142.0 | 0.00% |
-| malloc | other | 19865 | 38 | 25390.0 | 0.04% |
-| __udivmodsi4 | math32-div-mul | 19492 | 44 | 5441.0 | 0.01% |
-| maux_fail | syscalls | 19137 | 129 | 1925.0 | 0.00% |
+| free | other | 22143 | 51 | 34615.0 | 0.04% |
+| flush_buffer | other | 21989 | 31 | 17637.0 | 0.02% |
+| vsnprintf | other | 20670 | 30 | 231.0 | 0.00% |
+| malloc | other | 19865 | 38 | 39390.0 | 0.04% |
+| __udivmodsi4 | math32-div-mul | 19492 | 44 | 732.0 | 0.00% |
+| maux_fail | syscalls | 19137 | 129 | 2102.0 | 0.00% |
 | xact | other | 17466 | 15 | 0 | 0.00% |
-| _ZN12_GLOBAL__N_19FreeChunk6insertEPvj | other | 17050 | 50 | 15199.0 | 0.02% |
+| _ZN12_GLOBAL__N_19FreeChunk6insertEPvj | other | 17050 | 50 | 17532.0 | 0.02% |
 | maux_envtab | syscalls | 16512 | 129 | 0 | 0.00% |
-| _ZN12_GLOBAL__N_13putEcP6Status | other | 15424 | 64 | 9826.0 | 0.02% |
+| _ZN12_GLOBAL__N_13putEcP6Status | other | 15424 | 64 | 19787.0 | 0.02% |
 | ctx | other | 15402 | 1 | 0 | 0.00% |
 | pwdb_buf | other | 14448 | 7 | 0 | 0.00% |
 

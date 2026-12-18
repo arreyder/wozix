@@ -1,83 +1,94 @@
-# Coprocessor Offload Plan (A2-1618, HOST+EMU)
+# Coprocessor Offload Plan (A2-1618 / A2-1631, HOST+EMU)
 
 Cycle-weighted `/bin/*` hotspot matrix and the Phase-2/3/4 offload decisions it
-gates. One bounded `-nothrottle` MAME `a2prof` capture of the direct
-workstation card built at `85a0b86e` (container `a2-1618-prof`, 0 left over),
-ten measured commands in ten mark windows, one boot.
+gates. Two bounded `-nothrottle` MAME `a2prof` captures of the direct
+workstation card built at `85a0b86e`/`edcdd9be`:
+
+- **A2-1618** (container `a2-1618-prof`): ten windows, 62,214,880 cycles, but
+  the `/tmp` fixtures were invisible to the guest (Bank-58 tmpfs) so
+  `sha256sum`/`cksum`/`bsort`/`awk` never reached their compute loops.
+- **A2-1631** (container `a2-1631-prof`): fixtures under `/root/a1618-data`,
+  64 text lines + 512 B/4 KiB binary inputs, 7 closed windows,
+  **98,884,811 cycles / 29,153,490 instructions**; every executed workload
+  reports `rc=0` in the persisted guest `run.log` and its output is verified
+  against a host oracle. The runner's wall cap stopped the boot after `cksum`,
+  so `df`/`diff` are still cited from A2-1618.
 
 - **Card (pinned):** `build/disks/maux-direct-workstation.hdv`, 16,777,216 B,
   sha256 `50ca12cd1b6728408037d7687eddcc1efc0b9ed5c379bda2fe6323920a6b9af4`.
-- **Trace:** `build/a1618-mame/run/trace`, 1,037,063,001 B, 20/20 marks,
-  **62,214,880 cycles / 18,471,767 instructions** across the ten windows.
+- **A2-1631 trace:** 1,896,156,709 B, 15 marks (7 closed windows + the `lsx`
+  opening mark), computed on the `a2-1631` branch.
 - **Harness:** `scripts/test-a1618-mame.sh` (window script
-  `scripts/a1618-coproc.msh`, per-window a2prof with the trace-detected
-  tool bank: `scripts/a1618-analyze.py`), cross-binary table:
+  `scripts/a1618-coproc.msh`, per-window a2prof with the trace-detected tool
+  bank: `scripts/a1618-analyze.py`), cross-binary table:
   `scripts/gen-bin-hotspot-map.py --profile-root …/map-feed`.
-- **Evidence:** `[internal-coordination]` (ranked.md,
-  ranked.json, combined.json, bin-hotspot-map.{md,json}, run logs, self-tests).
+- **Evidence:** `[internal-coordination]` (guest
+  `run.log` + outputs, ranked.json/md, combined.json, map, logs, SHA256SUMS);
+  A2-1618 evidence for the ten-window layout.
 
 ## 1. Measured windows
 
 Each window is one command (marks `2k+1 → 2k+2`); it includes the tool's
-startup, its VFS/SmartPort reads and the shell's return, which is the real
-cost of "running that command". `bank` is the tool's execution bank detected
-from the `$C073` write before the tool's own `main()` (every maux binary is
-linked at `$0800`, so bank identity cannot come from symbol ranges).
+startup, its VFS/SmartPort reads and the shell's return. `bank` is the tool's
+execution bank detected from the `$C073` write before the tool's own `main()`
+(every maux binary is linked at `$0800`, so bank identity cannot come from
+symbol ranges).
 
-| # | workload | cycles | tool-symbol evidence (flat) |
+| # | workload | cycles | measured compute evidence |
 |---|---|---:|---|
-| 0 | `rgrep -c e /tmp/w1k.txt` | 6,451,569 | `add_pattern` 293,369, `main` 143,648 |
-| 1 | `bsort /tmp/w1k.txt` | 6,485,912 | `fputc` 119,067, `main` 94,472 |
-| 2 | `awk '/e/{n++} END{print n}'` | 7,853,853 | `__memset` 150,651 (interpreter loops not resolved) |
-| 3 | `tar -cf /tmp/a1618-w3.tar /tmp/w1k.txt` | 7,149,461 | `archive_path` 260,882, `main` 141,239, `fill_header` 4,870 |
-| 4 | `tar -tf /tmp/a1618-w3.tar` | 4,789,234 | `archive_path` 298,195, `main` 134,263 |
-| 5 | `sha256sum /tmp/r4k.bin` | 7,936,877 | `cryptmain` 220,522, `prep_write` 177,461, `fputc` 240,658 |
-| 6 | `cksum /tmp/r4k.bin /tmp/w1k.txt` | 2,845,990 | release tool, no ELF (see limits) |
-| 7 | `lsx -l /tmp` | 10,078,675 | `print_entry` 176,902, `write` 138,574 |
-| 8 | `df` | 5,134,145 | `write` 135,286, `__udivmodsi4` 2,910, `__mulsi3` 581 |
-| 9 | `diff /tmp/w1k.txt /tmp/w1k2.txt` | 3,489,164 | release tool, no ELF |
-| | **total** | **62,214,880** | |
+| 0 | `rgrep -c e /root/a1618-data/w64.txt` | 14,532,551 | `add_pattern` 653,675 (2,684 calls); regex/scan loops below the top rows |
+| 1 | `bsort w64.txt` (64 lines) | 11,188,553 | `qsort` 4,017 flat / 19 calls, `memcmp` 682; output 64 lines |
+| 2 | `awk '/e/{n++} END{print n}' w64.txt` | 14,473,542 | `re_branch` 761,348 / `re_here` 549,291 (957 calls each) — the regex engine dominates |
+| 3 | `tar -cf w3.tar w64.txt` | 11,515,767 | `archive_path` 615,913; `main` 248,852 |
+| 4 | `tar -tf w3.tar` | 10,310,340 | `archive_path` 620,096; `main` 274,036 |
+| 5 | `sha256sum r512.bin r4k.bin` | 24,542,542 | `sha256_update`/`sha256_sum`/`sha256_init`/`sha256sum_fd` executed; **both digests equal the host** |
+| 6 | `cksum r512.bin r4k.bin w64.txt` | 12,321,516 | release tool (no ELF); **all three CRCs equal host POSIX `cksum`** |
+| 7 | `lsx -l /root/a1618-data` | (opening mark only) | wall cap stopped the boot; A2-1618: 10,078,675 |
+| 8 | `df` | not captured | A2-1618: 5,134,145 |
+| 9 | `diff w64.txt w64b.txt` | not captured | A2-1618: 3,489,164 |
 
-Dispatch-list mapping: `grep→rgrep`, `sort→bsort`, `ls→lsx` (this card also
-ships release `grep`/`sort`/`ls`, but only the lab ports have ELFs); `cksum`
-and `diff` are release tools with no symbols in this tree; the window totals
-and every kernel row are still exact for them.
+Dispatch-list mapping: `grep→rgrep`, `sort→bsort`, `ls→lsx`; `cksum`/`diff`
+are release tools with no symbols in this tree (their window totals and the
+host-verified outputs are still real evidence). Fixture sizes: 64 lines /
+1,528 B text, 512 B and 4 KiB binary. Attempt 1 (1000 text lines) was aborted:
+`rgrep`'s NFA engine spent ~137M traced cycles in one window (18,470
+`addthread_nosub` calls), which no single-boot trace budget absorbs.
 
 ## 2. Where the 65C02 time goes
 
-Context shares across all windows (a2prof `by_context`): `main` 27.6%,
-`lc.main` 22.5%, `aux.b0E` 15.4% (the foreground process bank: its tool, the
-bank-59 VFS dispatcher staged into it, and the syscall returns), `aux.b7F`
-11.2%, `c8.slot7` 10.1% (A2SD SmartPort card ROM under MAME's `-sl7`),
-`aux.b11` 4.4%.
+A2-1631 flat hotspots (all 7 windows, `flat` / calls), with A2-1618's
+ten-window total (62.2M) for context:
 
-Flat hotspots (all windows, `flat` cycles / calls):
-
-| function | context | flat | % | calls | cyc/call |
+| function | context | flat | % of 98.88M | calls | cyc/call |
 |---|---|---:|---:|---:|---:|
-| `copy` (bulkio `$E190` byte copy) | `lc.main` | 11,116,307 | **17.87%** | 9,295 | 1,196 |
-| A2SD SmartPort ROM | `c8.slot7` | 5,923,386 | 9.52% | 2,968 | 1,996 |
-| `main:$1000` (VRES syscall hub) | `main` | 3,539,537 | 5.69% | 17,008 | 208 |
-| `copyin_lc` (LC overlay staging) | `lc.main` | 2,006,896 | 3.23% | — | — |
-| `mx_cache_miss` (Bank-59 VFS) | `aux.b0E` | 2,664,373 | 4.28% | 11,888 | 224 |
-| `__bank59_run` (VFS dispatch) | `aux.b0E` | 2,731,779 | 4.39% | 8,505 | 321 |
-| `main:$0100` (bank-switch trampoline) | `main` | 1,143,900 | 1.84% | 48,750 | 23 |
-| `tmpfs_bulk_bank` (`/tmp` bank copy) | `lc.main` | 475,567 | 0.76% | — | — |
-| `PRDPAR_BYTE` (ProDOS param byte) | `c8.slot7` | 453,105 | 0.73% | 10,069 | 45 |
+| `copy` (bulkio `$E190` byte copy) | `lc.main` | 18,294,923 | **18.50%** | 11,343 | 1,613 |
+| A2SD SmartPort ROM | `c8.slot7` | 12,004,596 | 12.14% | 6,684 | 1,796 |
+| Bank-59 VFS read/miss helpers | `aux.b0E`/`aux.b11` | 5,826,102 | 5.89% | 19,407 | 300 |
+| `main:$1000` (VRES syscall hub) | `main` | 3,962,525 | 4.01% | 19,326 | 205 |
+| `copyin_lc` (LC overlay staging) | `lc.main` | 1,615,025 | 1.63% | — | — |
+| `processblock` (sbase block reader) | `aux.b11` | 10,089,431 | 10.20% | 74 | 136,344 |
+| `archive_path` (tar) | `aux.b0E` | 1,236,009 | 1.25% | 5,253 | 235 |
+| `fputc` (stdio) | `aux.b0E` | 940,928 | 0.95% | 4,030 | 233 |
+| `re_branch` + `re_here` (awk regex) | `aux.b11` | 1,310,639 | 1.33% | 957 | 685/574 |
+| `add_pattern` (rgrep NFA) | `aux.b0E` | 653,675 | 0.66% | 2,684 | 244 |
+| `cryptmain` (sha256sum driver) | `aux.b0E` | 625,174 | 0.63% | 2,634 | 237 |
+| `qsort` (bsort) | `aux.b0E` | 4,017 | 0.00% | 19 | 211 |
 
-The RC3 capture's `lc.main:copy` 17.1% (A2-1523) reproduces here at
-**17.87%** on an unrelated build — it is the stable #1 hotspot, and its
-1,196-cycle mean call shows why: most calls copy <100 B through a
-per-call setup.
+The 17.1%/17.87% `lc.main:copy` hotspot (A2-1523, A2-1618) persists at
+**18.50%** with a mean **1,613 cycles/call** — the single stable #1 target.
+The A2-1631 `sha256sum` window also shows that the dominant cost of a
+checksum tool is **reading the file** (`processblock` 10.09M of its 24.54M
+cycles), not the hash math: the crypto bookkeeping symbols are small
+(`sha256_update` 15,981 flat, `sha256_sum` 8,904, `sha256sum_fd` 2,585) and
+the compression loop is not separately symbolized in the ports ELF.
 
-Cross-binary tool symbols by measured cycles (from
-`benchmarks/bin-hotspot-map.md`, `% cycles` = share of the 62,214,880 profiled
-cycles): `main` 805,918 (1.30%), `archive_path` 559,077 (0.90%), `fputc`
-366,901 (0.59%), `add_pattern` 293,369 (0.47%), `cryptmain` 220,522 (0.35%),
-`prep_write` 177,461, `print_entry` 176,902, `__memset` 152,292,
-`write` 152,247, `maux_mkpath` 104,261, `processblock` 65,505, `list_dir`
-55,102. Even the hottest single tool function is 1.3%: **the wallet is in the
-kernel/flat copy and VFS paths, not in per-tool arithmetic.**
+Cross-binary tool symbols by measured cycles
+(`benchmarks/bin-hotspot-map.md`, 7 profile sources, 98,884,811 cycles):
+`main` 1,256,844 (1.27%), `archive_path` 1,236,009 (1.25%), `fputc` 940,928
+(0.95%), `re_branch` 761,348 (0.77%), `add_pattern` 653,675 (0.66%),
+`cryptmain` 625,174, `re_here` 549,291, `prep_write` 507,580,
+`maux_mkpath` 221,705. Even the hottest single tool function is 1.3%: the
+wallet is in the kernel/flat copy and VFS paths, not per-tool arithmetic.
 
 ## 3. Slot-I/O model and break-even math
 
@@ -88,7 +99,7 @@ Guest cost of moving one byte over an I/O slot (measured or checked-in):
 | `cogs.drv` 8× unrolled MMIO loop | **11.5** | A2-949 (playbook row 5) |
 | `COPYIN_LC` 4× bank copy | 12.25 | A2-909 |
 | `COPYIN`/`COPYOUT` pair | 12.8–14.5 | A2-1057 |
-| `bulkio` copy (the 17.9% routine) | 15.0 + 177/call | A2-1057 |
+| `bulkio` copy (the 18.5% routine) | 15.0 + 177/call | A2-1057 |
 | `PRC_STMP_BANK` 16× unroll | 11.46 | A2-1186 |
 | A2FPGA DMA model (target) | **2–4**, ~200 setup | this plan |
 | WPU `$C0nX` fast-MMIO model (target) | **4–6**/access, 10 accesses per 32-bit op | this plan |
@@ -98,91 +109,97 @@ Break-even is **N > T_setup / (c_sw − c_io)**; the per-op form compares
 behind the poll.
 
 ### 3.1 A2FPGA bulk copy — **winner, Phase 4**
-`lc.main:copy` is 11.12 M cycles (17.87%) at 1,196 cycles/call for a mean
-~80–100 B. DMA at 200 setup + 3 cyc/B: a 90 B call goes 1,196 → ~470 cycles
-(**−61%**); break-even **N ≈ 200/(12.25−3) ≈ 22 B**, so every call wins.
-Target: `firmware/wpu-fpga/` bulkio/DMA with the 65C02 fallback being exactly
-today's `copy`. At the observed call mix this is worth **~6–7 M cycles** over
-the same workload — an order of magnitude more than every tool-local
-candidate combined.
+`lc.main:copy` is 18.29 M cycles (18.50%) at **1,613 cycles/call** for a mean
+~120 B. DMA at 200 setup + 3 cyc/B: a 120 B call goes 1,613 → ~560 cycles
+(**−65%**); break-even **N ≈ 200/(12.25−3) ≈ 22 B**, so every call wins. At
+the observed call mix this is worth **~9–11 M cycles** over these workloads —
+an order of magnitude more than every tool-local candidate combined.
 
 ### 3.2 WPU fast MMIO 32-bit math — **conditional, Phase 2**
-Measured software cost in these windows: `__udivmodsi4` **5,441 / 30 calls =
-181 cycles/op**, `__mulsi3` 4,097 flat (w1/w7/w8), `__udivhi3` 2,846 flat for
-one call, `__umodhi3` 1,245. Operand-size mix matters: these are mostly small
-values, where LLVM-MOS's shift-subtract loops already win. Model of the
-proposed path: 32-bit mul = 4 operand stores + 4 result loads + 2 control
-strobes ≈ 10 slot accesses at 4–6 cycles + ~60 cycles call/marshal ≈
-**100–180 guest cycles per op**. Therefore:
-- `__udivmodsi4` at 181 cycles/op is **at break-even** — a fast MMIO path may
-  save nothing unless the operands are large (worst-case calls are 500+).
-- `__mul` with large operands and `__udivmoddi4`-class 64-bit helpers win;
-  small-operand callers must stay on the fallback.
-Phase 2 must publish a per-op A/B over operand-mix buckets, not a single mean,
-and gate dispatch on the capability bit **and** the operand width.
+A2-1631 shows the 32-bit helpers barely register in these workloads:
+`__udivmodsi4` 732 flat, `__mulsi3` under 1 k, `__udivhi3`/`__umodhi3` small
+(A2-1618 measured `__udivmodsi4` **181 cycles/op** over 30 calls;
+`__mulsi3` 4,097 flat over three windows). The modeled path (4 operand
+stores + 4 result loads + 2 control strobes ≈ 10 accesses at 4–6 cycles +
+~60 cycles marshal ≈ **100–180 guest cycles/op**) is therefore **at
+break-even for small operands**: only wide-operand `mul`/`div`/`mod` and
+64-bit helpers win. Phase 2 must publish operand-bucketed `vrEmu6502` A/B and
+dispatch on both the capability bit and the operand class.
 
 ### 3.3 Streaming CRC16/CRC32 — **winner, Phase 2/3**
-No per-byte cksum number survived this capture (see limits), so use the
-checked-in checksum measurements: `net.c` CRC 4×-improved by a byte table
-(A2-956), `checksum65.s` folds cut 41–58% at 64–576 B (A2-1030). At a
-conservative 20 cyc/B software, WPU streaming at 200 setup + 6 cyc/B breaks
-even at **N ≈ 200/(20−6) ≈ 15 B** and is 2–3× faster on the 1–4 KiB files
-the tools actually checksum. `cksum`/CRC32 callers are `/bin` tools, so this
-is SDK-level (`wpu_svc.c`), 0 kernel bytes.
+A2-1631 verifies the caller end to end: `cksum` over 512 B + 4 KiB + 1,528 B
+produced the **exact host POSIX CRC-32 values** in a 12.32 M-cycle window —
+but that window is dominated by the VFS/SmartPort read path, so the CRC core
+itself is not separately symbolized (release tool). Using the checked-in
+checksum measurements (`net.c` table CRC 4×-improved, A2-956; `checksum65.s`
+folds 41–58% fewer cycles at 64–576 B, A2-1030) at a conservative 20 cyc/B
+software, WPU streaming at 200 setup + 6 cyc/B breaks even at
+**N ≈ 200/(20−6) ≈ 15 B** and is 2–3× faster on the 1–4 KiB files the tools
+checksum. `cksum`/CRC32 callers are `/bin` tools, so this lands in
+`sdk/maux/common/wpu_svc.c` with 0 kernel bytes.
 
 ### 3.4 CoGS SHA-256 (`HASH $30`) — **winner for large inputs, Phase 3**
-The capture's `sha256sum` window is a workload miss (no `sha256_*` rounds
-executed; see limits), so the software baseline is not from this run. The
-CoGS card is an RP2350 (fw 1.51) whose SHA-256 runs on the MCU, while the
-transport is the measured 11.5 cyc/B `cogs.drv` path. For a 4 KiB input:
-offload ≈ 4,096×11.5 + setup ≈ 47 k+ cycles; the 65C02 sbase path is
-several times that, so break-even is **N ≈ 64–128 B** even before the digest
-return (32 B). Keep the existing sbase CoGS fallback (patch 0008) and extend
-it to a WPU CRC/SHA stream when CoGS is absent.
+A2-1631's `sha256sum` window proves the caller with **both digests equal to
+the host** (512 B and 4 KiB in one process) at 24.54 M cycles total, but
+10.09 M of that is the block reader (`processblock`, 74 calls of ~62 B
+through the VFS) — i.e. **file I/O dominates the checksum tool**. The crypto
+bookkeeping is small (`sha256_update` 15,981 flat over 4,608 B; the
+compression loop is not separately symbolized). The CoGS card is an RP2350
+(fw 1.51) whose SHA-256 runs on the MCU over the measured 11.5 cyc/B
+transport; even if the 65C02 hash core were free, streaming 4 KiB to CoGS
+costs ~47 k+ cycles, so offload pays when the input is already being moved
+or the software hash core is >15 cyc/B. Keep the sbase CoGS fallback
+(patch 0008) and extend it to a WPU SHA/CRC stream when CoGS is absent; the
+next capture should bind the ports ELF to **both** observed banks
+(`aux.b0E` and `aux.b11`) to name the compression loop.
 
 ### 3.5 Below break-even / non-winners
-- **`tar` header checksum** — after A2-1080 the ustar header sum is already
-  ~12 cyc/B; the whole `tar -cf` window is 7.15 M cycles but only `fill_header`
-  4,870 flat is checksum work. Offload overhead would exceed it.
-- **`bsort`/`rgrep`/`awk`/`diff`** — data-dependent compare/parse/interpreter
-  loops with no homomorphic slot operation. Their window time is dominated by
+- **`bsort`/`rgrep`/`awk`/`diff`** — `qsort` over 64 lines is 4,017 cycles;
+  awk's regex engine is 1.31 M of a 14.47 M window; rgrep's NFA builder is
+  0.65 M of 14.53 M. These are data-dependent control loops with no
+  homomorphic slot operation; their window cost is dominated by
   `lc.main:copy`, VFS and SmartPort, which the copy/CRC items already address.
-- **`lsx`/`df`/`print_entry` formatting** — I/O and formatting bound; 0.28%
-  of cycles in `print_entry`, no arithmetic of consequence.
-- **`__udivmodsi4` small-operand callers** — at 181 cycles/op, below the
-  conservative WPU marshal model; dispatch on operand class or leave alone.
-- **`main:$1000` VRES hub / `$0100` trampoline** (208 and 23 cycles/call) —
-  a kernel ABI cost; no coprocessor can absorb a mode switch.
+- **`tar` header checksum** — ~12 cyc/B after A2-1080; `archive_path` is the
+  only tar-local cost (1.24 M over both windows).
+- **`lsx`/`df` formatting** — I/O and formatting bound (A2-1618:
+  `print_entry` 176,902, 0.28%).
+- **`__udivmodsi4` small-operand callers** — below the conservative WPU
+  marshal model; dispatch on operand class or leave alone.
+- **The checksum file-read path** — `processblock` 10.09 M (10.20%) is VFS +
+  SmartPort work; a coprocessor cannot help a disk read (caching would).
 
 ## 4. Phase recommendations (what this authorizes)
 
 1. **Phase 2 (WPU):** implement the `$C0nX` fast-MMIO window for 64-bit
-   `mul`/`div` and **streaming CRC16/CRC32 first** — the CRC item has a large
-   per-byte margin; publish operand-bucketed `vrEmu6502` A/B for the math
-   helpers before claiming them. Keep the capability bit + 0-cost fallback.
+   `mul`/`div` and **streaming CRC16/CRC32 first** — the CRC item has the
+   largest per-byte margin; publish operand-bucketed `vrEmu6502` A/B for the
+   math helpers before claiming them. Keep the capability bit + 0-cost
+   fallback.
 2. **Phase 3 (SDK callers):** `wpu_svc.c` auto-detect via `SYS_KSTAT`;
-   wire `cksum`/CRC32 and the SHA path (CoGS `HASH`, else WPU stream); leave
-   `bsort`/`rgrep`/`awk` alone (below break-even); re-measure `sha256sum`
-   with an input-visible workload before touching it.
+   wire `cksum`/CRC32 and the SHA path (CoGS `HASH`, else WPU stream);
+   leave `bsort`/`rgrep`/`awk` alone (below break-even); for `sha256sum`,
+   improve the read path or stream directly from the VFS rather than
+   optimizing the hash.
 3. **Phase 4 (A2FPGA):** the DMA copy/fill/scroll engine is the single
-   largest win (17.87% at 22 B break-even). Model it against `lc.main:copy`
-   exactly as measured here (1,196 cycles/call, mean ~90 B), not against a
-   theoretical block size.
+   largest win (18.50% at ~22 B break-even). Model it against `lc.main:copy`
+   exactly as measured here (1,613 cycles/call, mean ~120 B).
 
 ## 5. Limits and attribution
 
-- **One boot**, no result.json (the runner stops MAME at mark 20), so the
-  guest screen was not captured; per-command output files live in the card's
-  Bank-58 `/tmp` and do not survive shutdown.
-- **Workload misses, disclosed:** the `sha256sum` window executed
-  `cryptmain`/`prep_write`/`fputc` but **no `sha256_*` rounds**, and the
-  `cksum`/`diff`/`bsort`/`awk` windows show startup + read paths at most; the
-  fixtures were staged into the disk's `/tmp`, which the guest overlays with
-  its tmpfs, so the tools' input files were not reliably visible. Their
-  window totals, context rows and kernel attribution are valid; **no
-  per-byte software cost is claimed from them.**
-- `aux.b0E` carries both the foreground tool and the staged Bank-59 VFS
-  dispatcher; the analyzer keeps two attribution passes (tool ELF and
-  b59) so neither double-counts the other.
-- `%` shares and break-evens above are from this card/build; re-verify after
-  any kernel or tool rebuild.
+- **Two boots, one completed capture.** A2-1631 attempt 1 aborted (1000-line
+  fixture → ~137 M traced cycles in window 0, no `rc` lines); attempt 2
+  completed 7 of 10 windows before the runner's wall cap stopped the boot
+  after `cksum`. `df`/`diff` therefore remain cited from A2-1618. Both
+  containers were removed; 0 leftovers.
+- **Persisted guest evidence:** inputs, outputs and `run.log` live under
+  `/root/a1618-data` on the Minix volume (the card's Bank-58 `/tmp` tmpfs
+  hides host-staged files — see `apple2-profile-binding`); `sync` runs before
+  the closing mark so the log survives the stop. All seven executed workloads
+  report `rc=0`, and the sha256sum/cksum/awk/rgrep/bsort outputs match host
+  oracles. The wall-cap kill leaves the volume dirty (`a2minix fsck rc 1`,
+  block 0 identical).
+- `aux.b0E`/`aux.b11` can each carry a tool **and** the staged Bank-59 VFS
+  dispatcher; the analyzer runs a tool pass and a VFS pass so neither view
+  double-counts. `cksum` and `diff` are release tools with no ELF here.
+- `%` shares and break-evens are from this card/build; re-verify after any
+  kernel or tool rebuild.

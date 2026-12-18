@@ -258,6 +258,16 @@ def slice_trace(trace, wdir):
                     break
                 dst.write(chunk)
                 remaining -= len(chunk)
+        # A killed MAME can cut the final line mid-write; a2prof rejects the
+        # whole slice, so drop a trailing partial line.
+        size = os.path.getsize(path)
+        if size:
+            with open(path, "r+b") as fh:
+                fh.seek(max(0, size - 65536))
+                tail = fh.read()
+                if tail[-1:] != b"\n":
+                    cut = tail.rfind(b"\n")
+                    fh.truncate(max(0, size - 65536) + (cut + 1 if cut >= 0 else 0))
         out.append((k, c0, c1, path))
     return out
 
