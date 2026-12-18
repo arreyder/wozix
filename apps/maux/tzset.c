@@ -69,6 +69,7 @@ static void show_now(const struct maux_tz *tz)
         unsigned hh = (unsigned)(a / 3600), mm = (unsigned)((a % 3600) / 60);
         char ob[16];
         int n = 0;
+        ob[n++] = ' ';
         ob[n++] = '('; ob[n++] = 'U'; ob[n++] = 'T'; ob[n++] = 'C';
         ob[n++] = f.off < 0 ? '-' : '+';
         ob[n++] = (char)('0' + (hh / 10) % 10);
