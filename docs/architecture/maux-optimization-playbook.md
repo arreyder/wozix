@@ -54,6 +54,9 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 37 | **Eight stride-32 `stz abs,x` lanes clear the sec-21 zero page** | HOST | A2-1200 HOST a2emu65 (production `PRC_ZERO_PG` + `BankCopyZ` zero path, two dest alignments; re-proved on the combined `0029`–`0034` tree at A2-1207): routine **2,333 → 1,863 cyc (20.15% fewer)**, fill body 8.375 → **5.875 cyc/B**; `MAUXPLAY.SYSTEM` +136 B (flat 1,654 → **1,518 B**, floor 512). Two lane counts measured and rejected: stride-64 **14.40%** (<15%) and stride-16 **17.45%** (its ~346 B patch eats the fill saving). | Direct kernel `src/kernel/bankcopy.s` `BC_ZPAGE` via `os/maux/direct/kernel/0034-A2-1200-zero-page-fill.patch`; `scripts/bench-zero-page.py`. | Give each lane its own patched `stz abs,x` base and share one `inx`/`cpx #32` across 32 bytes. Patch the bases while RAMWRT is still **main** — under the child's window a patch store lands in the child bank, not in this code. Keep the `$C000` guard and the 80STORE bracket untouched. |
 | 39 † | **Negative-entry caching in the `pdos` `resolved[]` path cache (0 slot trade)** | HOST | A2-1568 HOST: a `0xFFFF` sentinel in `resolved[i].ino` latches missing short paths (≤27 chars) and `drop_paths()` clears it with the positives. Card bench (`bench-b59-cache.py`, ×2 byte-identical JSON): `path-miss` 10,228,469 cyc / 280 rd → **6,942,910 / 82** (**−32.1% cyc, −70.7% reads**); every other workload's reads equal (invalidate −3.8%) and cycles within ±0.8% layout noise; `PROBE-INV` passes. Cost **+18 B** (B59 end `$BB9E` → `$BBB0`, 32 B margin / 16 B usable; plain `$BA05` → `$BA17`); soft stack 677 → 680 B; all ABI floors unchanged. | Direct Minix `os/maux/direct/pdos.c` `find()` (`RC_NEG`); A2-1022's `resolved[RC_SLOTS=4]`; A2-1558's `path-miss` finding. | One sentinel in an existing cache beats any new table: the negative case is what the positive cache could not express, and every mutating VFS call already drops the whole table (`drop_lookup()` → `drop_paths()`). Keep the `RC_LEN` short-path limit. |
 
+| 40 | **Two decimal digits per 100-division with a "00".."99" pair table** | HOST | A2-1696 HOST a2emu65 digit microbenchmark over 1..100 (600k values): **1,295 → 312 cycles/value (4.2x)**; in the `seq 1 100`/`-w`/`-s` workload the whole tool goes 15,538,053 → 8,816,768 cyc (**−43.3%**) with a byte-identical 32 KiB output stream, and the same change batches the output so the guest `write()` count drops **9,552 → 96** (`seq.bin` +883 B, `$BF00` room 37,864 B; `check-tool-stack` PASS). | `apps/maux/seq.c` (`udigits`, `och`/`oflush`/`oputs`) | Any decimal formatter on 65C02 whose per-digit `%10`//`10` pair costs a full `__udivmodsi4` (~250 cyc): divide by 100 instead and take two digits from a 200-byte table. Batch short output — `fputs(sep, stdout)` cost seq one real maux `write()` per number. |
+| 41 | **Batch a per-field `printf` row into one buffered `write()`** | HOST | A2-1696 HOST a2emu65 `hexdump` over all 7 modes with full and short rows: 18,300,836 → 6,649,423 cyc (**−63.7%**), byte-identical 15,408-byte stream, guest `write()` calls **800 → 224**. Direct `rb_hexw`/`rb_oct`/`rb_dec` digit emission into a 128-byte row buffer replaces a `printf` per 2-byte group plus `putchar`/`fputs` per byte (`hexdump.bin` +2,127 B, `$BF00` room 27,760 B; `check-tool-stack` PASS). | `apps/maux/hexdump.c` (`print_row`, `rb_*`) | Any row/record formatter that calls `printf` per field: re-parsing the format string and pushing through ministdio costs more than the digits themselves. |
+
 † #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
 **Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
@@ -82,6 +85,7 @@ IRQ-masked call. Add it to the Proven table only after a matched benchmark.
 | **Mirror scheduler readiness in a flat PID bitmap** | HOST | A six-byte bitmap reuses the existing poll masks. The fixture-seeded lookup saved 20.88–31.94% and left 69 B flat below `PT_HOLD`. That leaves 6 B for lifecycle code within the 63 B floor. The lookup fixture excludes bitmap maintenance. The existing `LSEG2` call path cannot serve the tick-context writers. | A2-1039 (HOST linked profiles and writer audit) |
 | **Manual `sysmon_uptime` formatter replacing `snprintf`** | HOST | A2-1082 HOST mos-sim proved the hand-written `%lu:%02u:%02u` **42% slower** than the SDK libc `snprintf` (1,289,240,466 vs 905,493,123 cycles, 12 vals ×20000, identical output): the bounds-checked manual loop loses to the optimized libc formatter on this once-per-frame path. Reverted before commit; do not retry a bounds-checked manual uptime formatter without a leaner design. | A2-1082 (HOST, `scripts/bench-tui-redraw.py` guard row) |
 | **Operand-unrolled `bulkio.s` copy loop** | HOST + EMU | The A2-1033 `_shape` hotspot is 3,267 single-page copies of 91–102 B average (the page-advance `inc` count equals the call count in all five windows). A ×4/×8 self-modified `lda/sta abs,x` unroll needs 16–32 extra operand stores (~64–128 cycles) and 8–16 operand increments per page, so the 12.25–12.75 cyc/B steady state is largely eaten by per-call patching: modeled ≈ 7–12% for the observed sizes (a regression below ~32 B), below the 15% bar. The 256-B LC page cannot hold even the ×4 body without relocating the pre-flip callers, and `LSEG2` is ABI-floor reserved. | A2-1057 (measured 15.0 cyc/B + ~177 cycles/call baseline with `scripts/bench-bulkio-copy.py`; A2-1033 `ranked`/`annotated` windows) |
+| **`base64` encode output buffering** | HOST | A2-1696 HOST a2emu65 with the real ministdio path (only `write`/`read` stubbed): encode+decode of a 512 B fixture ×16 rounds went 9,337,023 → 9,128,189 cyc (**−2.2%**, under the 15% bar) even though the guest `write()` count fell 320 → 80 and the 32 KiB stream stayed byte-identical. The per-character `putchar` is already cheap inside ministdio's 64-byte buffer and the base64 arithmetic dominates, so the design was reverted and no `base64.c` bytes changed. | A2-1696 (HOST, `scripts/bench-userland-cycles.py` with the then-patched `base64.c`; the patch was reverted, so the measurement is recorded in `reports/agent-9/evidence/A2-1696/README.md`) |
 
 The A2-1033 `mx_cache_fetch` hotspot is a slot search. Cache hits return a
 pointer and misses refill through the block-read hooks. Neither path
@@ -1135,6 +1139,55 @@ soft stack went 677 → 680 B (limit 800), and every ABI floor is unchanged.
 The retained state is the `a74d8213` 2-slot baseline plus this cache; the
 a76995ce 1-slot trade on the A2-1549 lineage is not part of it (and A2-1558
 measured that trade as a loss on 8/9 workloads).
+
+### A2-1696 userland cycle optimization: `seq` digits + output batching, `hexdump` row batching (HOST, agent-9) — RETAINED ×2
+
+`scripts/bench-userland-cycles.py` compiles the base commit's source and the
+working tree's with the same appended workload (a2emu65, `--halt-pc $0780`),
+keeps each tool's stdout path real (ministdio `putchar`/`fputs`) and replaces
+only `write`/`read` with stubs that capture the byte stream into a 32 KiB
+.bss buffer.  The whole stream and its length must match byte for byte; the
+`write` counter is the guest syscall count.  This is the honest form of the
+A2-1080 harness for I/O-heavy tools: a stub `putchar` would hide that
+`fputs(sep, stdout)` is one real `write()` per record, and a real maux
+`write()` costs far more than the stub call, so the cycle delta is a floor.
+
+| tool | workload (tool-owned code) | base cycles | final | Δ | guest writes | size |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| seq | `seq 1 100`, `seq -w 1 100`, `seq -s , 1 100` ×16 | 15,538,053 | 8,816,768 | **−43.3%** | 9,552 → 96 | 7,359 → 8,242 B |
+| hexdump | all 7 modes × 16-byte and 5-byte rows ×16 | 18,300,836 | 6,649,423 | **−63.7%** | 800 → 224 | 15,913 → 18,040 B |
+
+Both keep a byte-identical 32 KiB output stream (dump-compared) and pass
+`scripts/test-a21696-equivalence.sh` (191 host differential checks: base vs
+new gcc builds over the full argument/mode/fixture battery, the host
+coreutils `seq` oracle, and a hard-coded `hexdump -C` golden).
+`check-tool-stack.py` PASS (109 tools); `test-65c02-code.sh` PASS and
+`--built` ×2 PASS with 0 failures (the one warning is the pre-existing
+`w5100.drv` page advisory).
+
+**The digit microbenchmark.**  Isolated `uint16` digits of 1..100 in
+`a2emu65` (600k values): the classic `u % 10; u /= 10;` loop costs **1,295
+cycles/value**; two digits per `u / 100` + a 200-byte `"00".."99"` table
+costs **312 (4.2x)**.  The place-value 8/4/2/1 subtraction tables (`go_u`,
+A2-1083 pattern #29) were tried first and were *slower* than the division
+loop here (~600 cycles/number extra) because each place re-indexes four
+tables; the pair table does one division per two digits, so it wins without
+any 32-bit path change (values above `$FFFF` keep the same shape over
+`unsigned long`).
+
+**The batching wins.**  `seq` previously emitted one `putchar` per digit and
+`fputs(sep, stdout)` per number — and ministdio's `fputs` flushes the pending
+buffer and issues a `write()` (A2-1083 pattern #30), so a `seq 1 100` cost
+~100 syscalls plus a flush every 64 bytes.  A 256-byte tool-local buffer
+(`och`/`oflush`/`oputs`) drops that to one `write` per buffer.  `hexdump`
+called `printf` per 2-byte group and per byte with `putchar`/`fputs`
+scattered through the row; a 128-byte row builder with direct hex/octal/
+decimal emission (`rb_hexw`/`rb_oct`/`rb_dec`) and one `write` per row
+delivers the same bytes for −63.7%.
+
+**Rejected.**  The same buffering on `base64`'s encoder measured only −2.2%
+(the per-character `putchar` is cheap inside ministdio's buffer and the
+base64 math dominates); reverted, see the Rejected table.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).

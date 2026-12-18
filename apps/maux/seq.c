@@ -26,6 +26,90 @@ static int parse_long(const char *s, long *out)
     return 0;
 }
 
+/* A2-1696: one batched output buffer for the whole run.  seq used to emit a
+ * putchar() per character; with the 64-byte maux stdio buffer that is one
+ * maux write() per line.  Buffering here removes the per-character stdio
+ * call and cuts the guest syscalls by the buffer ratio. */
+static char obuf[256];
+static unsigned olen;
+static int oerr;
+
+static void oflush(void)
+{
+    if (olen) {
+        if (write(1, obuf, olen) != (int)olen)
+            oerr = 1;
+        olen = 0;
+    }
+}
+
+static void och(int c)
+{
+    if (olen == sizeof obuf)
+        oflush();
+    obuf[olen++] = (char)c;
+}
+
+static void oputs(const char *s)
+{
+    while (*s)
+        och((unsigned char)*s++);
+}
+
+/* A2-1696: decimal pairs "00".."99" (pattern #29 family).  Two digits per
+ * 100-division -- one division and two table loads for a pair -- replaces
+ * one division per digit; the a2emu65 digit microbenchmark measured 4.2x
+ * (1,295 -> 312 cycles per 1..100 value). */
+static const char dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
+/* digits least significant first into d; returns the count */
+static int udigits(char *d, unsigned long v)
+{
+    int n = 0;
+    if (v <= 0xFFFFUL) {
+        unsigned u = (unsigned)v;
+        while (u >= 100u) {
+            unsigned q = u / 100u;
+            unsigned r = u - q * 100u;
+            d[n++] = dec2[r * 2 + 1];
+            d[n++] = dec2[r * 2];
+            u = q;
+        }
+        if (u >= 10u) {
+            d[n++] = dec2[(unsigned)u * 2 + 1];
+            d[n++] = dec2[(unsigned)u * 2];
+        } else {
+            d[n++] = (char)('0' + (int)u);
+        }
+        return n;
+    }
+    while (v >= 100UL) {
+        unsigned long q = v / 100UL;
+        unsigned r = (unsigned)(v - q * 100UL);
+        d[n++] = dec2[r * 2 + 1];
+        d[n++] = dec2[r * 2];
+        v = q;
+    }
+    if (v >= 10UL) {
+        unsigned r = (unsigned)v;
+        d[n++] = dec2[r * 2 + 1];
+        d[n++] = dec2[r * 2];
+    } else {
+        d[n++] = (char)('0' + (int)v);
+    }
+    return n;
+}
+
 static int num_width(long v)
 {
     int w = 0;
@@ -35,6 +119,14 @@ static int num_width(long v)
         u = (unsigned long)(-(v + 1)) + 1UL;
     } else {
         u = (unsigned long)v;
+    }
+    if (u <= 0xFFFFUL) {
+        unsigned t = (unsigned)u;
+        if (t >= 10000u) return w + 5;
+        if (t >= 1000u) return w + 4;
+        if (t >= 100u) return w + 3;
+        if (t >= 10u) return w + 2;
+        return w + 1;
     }
     do {
         ++w;
@@ -46,9 +138,8 @@ static int num_width(long v)
 static void print_padded(long v, int width)
 {
     char buf[16];
-    int len = 0;
     unsigned long u;
-    int neg = 0, pad;
+    int neg = 0, len, pad;
 
     if (v < 0) {
         neg = 1;
@@ -56,18 +147,15 @@ static void print_padded(long v, int width)
     } else {
         u = (unsigned long)v;
     }
-    do {
-        buf[len++] = (char)('0' + (u % 10));
-        u /= 10;
-    } while (u);
+    len = udigits(buf, u);
 
     pad = width - len - neg;
     if (neg)
-        putchar('-');
+        och('-');
     while (pad-- > 0)
-        putchar('0');
+        och('0');
     while (len > 0)
-        putchar(buf[--len]);
+        och(buf[--len]);
 }
 
 int main(int argc, char *argv[])
@@ -166,11 +254,12 @@ int main(int argc, char *argv[])
         if ((incr > 0 && (last < LONG_MIN + incr || cur > last - incr)) ||
             (incr < 0 && (last > LONG_MAX + incr || cur < last - incr)))
             break;
-        fputs(sep, stdout);
+        oputs(sep);
         cur += incr;
     }
-    putchar('\n');
-    return ferror(stdout) ? 1 : 0;
+    och('\n');
+    oflush();
+    return oerr ? 1 : 0;
 
 badnum:
     fputs("seq: invalid integer argument\n", stderr);

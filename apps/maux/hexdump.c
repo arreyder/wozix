@@ -33,61 +33,170 @@ static int verbose = 0;
 static long max_len = -1;
 static unsigned long skip_off = 0;
 
+/* A2-1696: one buffered row builder.  The old row path called printf() per
+ * field -- the format string is re-parsed for every 2-byte group and every
+ * byte, with a per-character ministdio push and a guest write() per 64 bytes.
+ * The row is now built in a 128-byte buffer with direct digit emission and
+ * flushed with one write(); see scripts/bench-userland-cycles.py. */
+static const char hexd[17] = "0123456789abcdef";
+static const char dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char rowbuf[128];
+static unsigned rowlen;
+
+static void rb_ch(int c)
+{
+    if (rowlen < sizeof rowbuf)
+        rowbuf[rowlen++] = (char)c;
+}
+
+static void rb_s(const char *s)
+{
+    while (*s)
+        rb_ch(*s++);
+}
+
+/* fixed-width hex, lowercase, zero padded */
+static void rb_hexw(unsigned v, int digits)
+{
+    int i;
+    for (i = digits - 1; i >= 0; --i)
+        rb_ch(hexd[(v >> (i * 4)) & 0xF]);
+}
+
+/* minimum-width hex (at least min digits), for the row offset */
+static void rb_hexmin(unsigned long v, int min)
+{
+    int n = 1, i;
+    unsigned long t = v;
+    while (t >= 16UL) {
+        t >>= 4;
+        ++n;
+    }
+    if (n < min)
+        n = min;
+    for (i = n - 1; i >= 0; --i)
+        rb_ch(hexd[(v >> (i * 4)) & 0xF]);
+}
+
+static void rb_oct(unsigned v, int digits)
+{
+    int i;
+    for (i = digits - 1; i >= 0; --i)
+        rb_ch((char)('0' + ((v >> (i * 3)) & 7)));
+}
+
+/* zero-padded decimal for a 16-bit value (two digits per 100-division) */
+static void rb_dec(unsigned v, int digits)
+{
+    int n = 0, i;
+    char t[8];
+    while (v >= 100u) {
+        unsigned q = v / 100u;
+        unsigned r = v - q * 100u;
+        t[n++] = dec2[r * 2 + 1];
+        t[n++] = dec2[r * 2];
+        v = q;
+    }
+    if (v >= 10u) {
+        t[n++] = dec2[v * 2 + 1];
+        t[n++] = dec2[v * 2];
+    } else {
+        t[n++] = (char)('0' + (int)v);
+    }
+    for (i = n; i < digits; ++i)
+        rb_ch('0');
+    while (n > 0)
+        rb_ch(t[--n]);
+}
+
+static void rb_flush(void)
+{
+    if (rowlen) {
+        ssize_t w = write(1, rowbuf, rowlen);
+        (void)w;                /* failures are ignored, as the old ferror-free return did */
+        rowlen = 0;
+    }
+}
+
 static void print_row(unsigned long off, const unsigned char *b, int n)
 {
     int i;
     if (mode == MODE_C) {
-        printf("%08lx ", off);
+        rb_hexmin(off, 8);
+        rb_ch(' ');
         for (i = 0; i < 16; ++i) {
             if (i == 8)
-                putchar(' ');
-            if (i < n)
-                printf(" %02x", b[i]);
-            else
-                fputs("   ", stdout);
+                rb_ch(' ');
+            if (i < n) {
+                rb_ch(' ');
+                rb_hexw(b[i], 2);
+            } else {
+                rb_s("   ");
+            }
         }
-        fputs("  |", stdout);
+        rb_s("  |");
         for (i = 0; i < n; ++i)
-            putchar((b[i] >= 0x20 && b[i] <= 0x7E) ? (int)b[i] : '.');
-        fputs("|\n", stdout);
+            rb_ch((b[i] >= 0x20 && b[i] <= 0x7E) ? (int)b[i] : '.');
+        rb_s("|\n");
+        rb_flush();
         return;
     }
 
-    printf("%07lx", off);
+    rb_hexmin(off, 7);
     if (mode == MODE_B) {
-        for (i = 0; i < n; ++i)
-            printf(" %03o", b[i]);
+        for (i = 0; i < n; ++i) {
+            rb_ch(' ');
+            rb_oct(b[i], 3);
+        }
     } else if (mode == MODE_CH) {
         for (i = 0; i < n; ++i) {
             unsigned char c = b[i];
             switch (c) {
-            case '\0': fputs("  \\0", stdout); break;
-            case '\a': fputs("  \\a", stdout); break;
-            case '\b': fputs("  \\b", stdout); break;
-            case '\t': fputs("  \\t", stdout); break;
-            case '\n': fputs("  \\n", stdout); break;
-            case '\v': fputs("  \\v", stdout); break;
-            case '\f': fputs("  \\f", stdout); break;
-            case '\r': fputs("  \\r", stdout); break;
+            case '\0': rb_s("  \\0"); break;
+            case '\a': rb_s("  \\a"); break;
+            case '\b': rb_s("  \\b"); break;
+            case '\t': rb_s("  \\t"); break;
+            case '\n': rb_s("  \\n"); break;
+            case '\v': rb_s("  \\v"); break;
+            case '\f': rb_s("  \\f"); break;
+            case '\r': rb_s("  \\r"); break;
             default:
-                if (c >= 0x20 && c <= 0x7E)
-                    printf("   %c", c);
-                else
-                    printf(" %03o", c);
+                if (c >= 0x20 && c <= 0x7E) {
+                    rb_s("   ");
+                    rb_ch(c);
+                } else {
+                    rb_ch(' ');
+                    rb_oct(c, 3);
+                }
                 break;
             }
         }
     } else {
         for (i = 0; i < n; i += 2) {
             unsigned w = b[i] | ((i + 1 < n) ? ((unsigned)b[i + 1] << 8) : 0U);
-            if (mode == MODE_DEF)
-                printf(" %04x", w);
-            else if (mode == MODE_X)
-                printf("    %04x", w);
-            else if (mode == MODE_D)
-                printf("   %05u", w);
-            else if (mode == MODE_O)
-                printf("  %06o", w);
+            if (mode == MODE_DEF) {
+                rb_ch(' ');
+                rb_hexw(w, 4);
+            } else if (mode == MODE_X) {
+                rb_s("    ");
+                rb_hexw(w, 4);
+            } else if (mode == MODE_D) {
+                rb_s("   ");
+                rb_dec(w, 5);
+            } else if (mode == MODE_O) {
+                rb_s("  ");
+                rb_oct(w, 6);
+            }
         }
     }
     /* util-linux pads short rows to the full 16-byte column width */
@@ -98,9 +207,10 @@ static void print_row(unsigned long off, const unsigned char *b, int n)
         else
             pad = (8 - (n + 1) / 2) * (mode == MODE_DEF ? 5 : 8);
         while (pad-- > 0)
-            putchar(' ');
+            rb_ch(' ');
     }
-    putchar('\n');
+    rb_ch('\n');
+    rb_flush();
 }
 
 struct reader {
@@ -232,7 +342,8 @@ int main(int argc, char *argv[])
 
         if (!verbose && have_prev && n == 16 && memcmp(row, prev, 16) == 0) {
             if (!starred) {
-                puts("*");
+                rb_s("*\n");
+                rb_flush();
                 starred = 1;
             }
         } else {
@@ -245,10 +356,9 @@ int main(int argc, char *argv[])
     }
 
     if (off > skip_off) {
-        if (mode == MODE_C)
-            printf("%08lx\n", off);
-        else
-            printf("%07lx\n", off);
+        rb_hexmin(off, mode == MODE_C ? 8 : 7);
+        rb_ch('\n');
+        rb_flush();
     }
 
     if (r.fd > 0)
