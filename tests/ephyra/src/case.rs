@@ -25176,3 +25176,157 @@ fn mutate_mwp(c: &MwpCase, g: &mut Source) -> MwpCase {
 }
 pub fn mwp_gen() -> impl ephyra::Gen<Value = MwpCase> { gen_mwp.with_shrink(shrink_mwp).with_mutate(mutate_mwp).boxed() }
 pub fn mwp_shrink_candidates(c: &MwpCase) -> Vec<MwpCase> { let mut v = Vec::new(); let _ = shrink_mwp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-146 (A2-1697) d4f case: DRIVE4-MASTER-FOLD contract.
+pub const D4F_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct D4fInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl D4fInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct D4fCase { pub inputs: Vec<D4fInput> }
+impl D4fCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > D4F_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 8 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 5 || i.p1 > 1 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 7 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                6 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn d4f_witness_inputs() -> Vec<D4fInput> {
+    let mut v = Vec::new();
+    for p0 in 0..9u32 { v.push(D4fInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(D4fInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(D4fInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { v.push(D4fInput::new(3, p0, 0, 0, 0)); }
+    v.push(D4fInput::new(3, 4, 1, 0, 0));
+    for p0 in 0..4u32 { v.push(D4fInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..8u32 { v.push(D4fInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { v.push(D4fInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn d4f_input(g: &mut Source) -> D4fInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => D4fInput::new(k, g.int(0u32..=8), 0, 0, 0),
+        1 | 2 | 4 => D4fInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        3 => D4fInput::new(k, g.int(0u32..=5), g.int(0u32..=1), 0, 0),
+        5 => D4fInput::new(k, g.int(0u32..=7), 0, 0, 0),
+        _ => D4fInput::new(k, g.int(0u32..=5), 0, 0, 0),
+    }
+}
+fn gen_d4f(g: &mut Source) -> D4fCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = d4f_witness_inputs(); } else {
+        let n = g.int(1u32..=D4F_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(d4f_input(g)); }
+    }
+    inputs.truncate(D4F_MAX_INPUTS);
+    let c = D4fCase { inputs };
+    if c.in_support() { c } else { D4fCase { inputs: d4f_witness_inputs() } }
+}
+fn shrink_d4f(c: &D4fCase, visitor: &mut dyn FnMut(D4fCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: D4fCase, visitor: &mut dyn FnMut(D4fCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_d4f(c: &D4fCase, g: &mut Source) -> D4fCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = d4f_input(g); }
+    else if m.inputs.len() < D4F_MAX_INPUTS { m.inputs.push(d4f_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn d4f_gen() -> impl ephyra::Gen<Value = D4fCase> { gen_d4f.with_shrink(shrink_d4f).with_mutate(mutate_d4f).boxed() }
+pub fn d4f_shrink_candidates(c: &D4fCase) -> Vec<D4fCase> { let mut v = Vec::new(); let _ = shrink_d4f(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-147 (A2-1697) hfs case: harness fail-fast + a2xterm scorer.
+pub const HFS_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfsInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl HfsInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfsCase { pub inputs: Vec<HfsInput> }
+impl HfsCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > HFS_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 5 || i.p1 > 3 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 1 || i.p1 > 1 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 3 || i.p1 > 3 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                6 => { if i.p0 > 4 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn hfs_witness_inputs() -> Vec<HfsInput> {
+    let mut v = Vec::new();
+    for p0 in 0..6u32 { v.push(HfsInput::new(0, p0, 0, 0, 0)); v.push(HfsInput::new(0, p0, 1, 0, 0)); }
+    v.push(HfsInput::new(0, 0, 2, 0, 0)); v.push(HfsInput::new(0, 0, 3, 0, 0));
+    for (p0, p1) in [(0u32,0u32),(1,0),(0,1),(1,1)] { v.push(HfsInput::new(1, p0, p1, 0, 0)); }
+    for p0 in 0..4u32 { v.push(HfsInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(HfsInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(HfsInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(HfsInput::new(5, p0, 1, 0, 0)); }
+    for p0 in 0..5u32 { v.push(HfsInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn hfs_input(g: &mut Source) -> HfsInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => HfsInput::new(k, g.int(0u32..=5), g.int(0u32..=3), 0, 0),
+        1 => HfsInput::new(k, g.int(0u32..=1), g.int(0u32..=1), 0, 0),
+        2 | 3 | 4 => HfsInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        5 => HfsInput::new(k, g.int(0u32..=3), g.int(0u32..=3), 0, 0),
+        _ => HfsInput::new(k, g.int(0u32..=4), 0, 0, 0),
+    }
+}
+fn gen_hfs(g: &mut Source) -> HfsCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = hfs_witness_inputs(); } else {
+        let n = g.int(1u32..=HFS_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(hfs_input(g)); }
+    }
+    inputs.truncate(HFS_MAX_INPUTS);
+    let c = HfsCase { inputs };
+    if c.in_support() { c } else { HfsCase { inputs: hfs_witness_inputs() } }
+}
+fn shrink_hfs(c: &HfsCase, visitor: &mut dyn FnMut(HfsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: HfsCase, visitor: &mut dyn FnMut(HfsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_hfs(c: &HfsCase, g: &mut Source) -> HfsCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = hfs_input(g); }
+    else if m.inputs.len() < HFS_MAX_INPUTS { m.inputs.push(hfs_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn hfs_gen() -> impl ephyra::Gen<Value = HfsCase> { gen_hfs.with_shrink(shrink_hfs).with_mutate(mutate_hfs).boxed() }
+pub fn hfs_shrink_candidates(c: &HfsCase) -> Vec<HfsCase> { let mut v = Vec::new(); let _ = shrink_hfs(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

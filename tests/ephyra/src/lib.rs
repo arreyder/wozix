@@ -155,3 +155,5 @@ pub mod fpga_crc_seed;
 pub mod wpupred_multibank;
 pub mod fpga_multilane;
 pub mod multiwindow_prefetch;
+pub mod drive4_fold;
+pub mod harness_scorer;
