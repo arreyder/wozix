@@ -2435,3 +2435,13 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   and duplicate gating, code tiling with jump alignment, stack-depth
   dataflow (underflow/overflow/join consistency), and fuel-metered VM
   traps (fuel, bounds, divide-by-zero, masked shifts). 14 mutants.
+
+## A2-1594 slice (`wpu_trace_wsp_and_wpuctl_contract` ROCK-120)
+
+- **`wpu_trace_wsp_and_wpuctl_contract` (`src/wpu_trace_wsp_and_wpuctl.rs`)**:
+  pins A2-1589/A2-1590 (`833044ff`) `firmware/wpu-rp2350/include/wpu_trace_svc.h`
+  + `src/wpu_trace_svc.c` (TRACE_ARM/STATUS/DRAIN_CHUNK/RESET types,
+  arm-decode gates with field ids, bounded chunked drain with `last`),
+  `firmware/wpu-fpga/include/a2fpga_trace.h` (`a2trace_v1` magic/header/
+  record size behind the 31-record chunk budget), and `apps/maux/wpuctl_core.h`
+  (`WCTL_CAP_TRACE`, status-parse length gate, trace constants). 12 mutants.

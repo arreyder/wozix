@@ -23393,3 +23393,56 @@ fn mutate_wrv(c: &WrvCase, g: &mut Source) -> WrvCase {
 pub fn wrv_gen() -> impl ephyra::Gen<Value = WrvCase> { gen_wrv.with_shrink(shrink_wrv).with_mutate(mutate_wrv).boxed() }
 pub fn wrv_shrink_candidates(c: &WrvCase) -> Vec<WrvCase> { let mut v = Vec::new(); let _ = shrink_wrv(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
+/// Upper bound on inputs per `WtwCase` (ROCK-120, A2-1594).
+pub const WTW_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WtwInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl WtwInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WtwCase { pub inputs: Vec<WtwInput> }
+impl WtwCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WTW_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn wtw_witness_inputs() -> Vec<WtwInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(WtwInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn wtw_input(g: &mut Source) -> WtwInput { let k = g.int(0u32..4) as u8; WtwInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_wtw(g: &mut Source) -> WtwCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wtw_witness_inputs(); } else {
+        let n = g.int(1u32..=WTW_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wtw_input(g)); }
+    }
+    inputs.truncate(WTW_MAX_INPUTS);
+    let c = WtwCase { inputs };
+    if c.in_support() { c } else { WtwCase { inputs: wtw_witness_inputs() } }
+}
+fn shrink_wtw(c: &WtwCase, visitor: &mut dyn FnMut(WtwCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WtwCase, visitor: &mut dyn FnMut(WtwCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wtw(c: &WtwCase, g: &mut Source) -> WtwCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wtw_input(g); }
+    else if m.inputs.len() < WTW_MAX_INPUTS { m.inputs.push(wtw_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wtw_gen() -> impl ephyra::Gen<Value = WtwCase> { gen_wtw.with_shrink(shrink_wtw).with_mutate(mutate_wtw).boxed() }
+pub fn wtw_shrink_candidates(c: &WtwCase) -> Vec<WtwCase> { let mut v = Vec::new(); let _ = shrink_wtw(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
