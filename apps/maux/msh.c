@@ -584,10 +584,14 @@ static NOINLINE void maux_lc_reload(void)
      * rc=126) -- and msh_fork reloads LC in EVERY child. PATH is
      * /mnt/MINIX/bin post-cutover, /bin pre-cutover; the sig check
      * below still pins the exact running build. */
-    /* cmd_path is free here: nothing live in it survives a fork */
+    /* cmd_path is free here: nothing live in it survives a fork.
+     * A2-1606: /bin/msh is the mshwrap wrapper on the workstation card, so
+     * resolve the REAL shell (/bin/msh.real) first -- reloading the wrapper's
+     * LC fails the signature check and each fork child _exit(126)s (empty
+     * $( ), dead subshells and & jobs). Fall back to the historical name. */
     const char *sp = self_path;
     int fd;
-    if (find_cmd("msh", cmd_path)) sp = cmd_path;
+    if (find_cmd("msh.real", cmd_path) || find_cmd("msh", cmd_path)) sp = cmd_path;
     fd = open(sp, O_RDONLY);
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
@@ -1138,6 +1142,9 @@ static LC_CODE int bi_test(int ac, char **av)
         char c = av[0][1]; b = av[1];
         if (c == 'z') r = (u8)(*b == 0);
         else if (c == 'n') r = (u8)(*b != 0);
+        /* A2-1606: `test -t FD` -- the POSIX tty predicate (PTY slaves
+         * included, see sdk/maux/common/fdops.c). */
+        else if (c == 't' && !av[0][2]) r = (u8)(isatty(parse_int(b)) > 0);
         else { fk = file_kind(b, &ne); r = (u8)(c == 'f' ? fk == 1 : c == 'd' ? fk == 2 : c == 's' ? (fk > 0 && ne) : fk > 0); }
     } else if (n >= 3) {
         a = av[0]; op = av[1]; b = av[2];
