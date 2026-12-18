@@ -114,6 +114,20 @@ with open(os.path.join(d, "rle_comp.bin"), "wb") as f:
     f.write(comp3072)
 with open(os.path.join(d, "rle.expected"), "w") as f:
     f.write("comp1008=%d\ncomp3072=%d\n" % (len(comp1008), len(comp3072)))
+
+# A2-1610 full 4 KiB round-trip: 4092 B raw -> 512 B compressed -> 4092 B
+raw4092 = bytes(i // 16 for i in range(4092))
+comp4092 = rle_pairs(raw4092)
+with open(os.path.join(d, "raw4092_ref.bin"), "wb") as f:
+    f.write(raw4092)
+with open(os.path.join(d, "comp4092_ref.bin"), "wb") as f:
+    f.write(comp4092)
+with open(os.path.join(d, "raw4092.bin"), "wb") as f:
+    f.write(struct.pack("<I", len(raw4092)))
+    f.write(raw4092)
+with open(os.path.join(d, "comp4092.bin"), "wb") as f:
+    f.write(struct.pack("<I", len(comp4092)))
+    f.write(comp4092)
 PY
 
 if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
@@ -123,7 +137,7 @@ if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
     "$E2E/pbig.bin" firmware/wpu-runtime/build/workloads/rle_decompress.wpu \
     "$E2E/rle_comp.bin" firmware/wpu-runtime/build/workloads/adler32.wpu \
     firmware/wpu-runtime/build/workloads/rle_compress.wpu "$E2E/raw1008.bin" \
-    >"$E2E/harness.log" 2>&1; then
+    "$E2E/raw4092.bin" "$E2E/comp4092.bin" >"$E2E/harness.log" 2>&1; then
     cat "$E2E/harness.log"
     fail "host_trace_device exited nonzero"
 fi
@@ -224,7 +238,13 @@ cmp "$E2E/comp1008_ref.bin" "$E2E/comp_out.bin" ||
     fail "RLE compress actual length"
 cmp "$E2E/raw3072.bin" "$E2E/rle_out.bin" ||
     fail "RLE decompress actual length"
+cmp "$E2E/comp4092_ref.bin" "$E2E/comp4k.bin" ||
+    fail "4K RLE compress actual length"
+cmp "$E2E/raw4092_ref.bin" "$E2E/raw4k.bin" ||
+    fail "4K RLE decompress actual length"
 [ ! -s "$E2E/out_bad.bin" ] || fail "mem_ceiling rejection must write nothing"
+[ ! -e "$E2E/bad0.bin" ] || fail "--out-len 0 must not create a file"
+[ ! -e "$E2E/bad4097.bin" ] || fail "--out-len 4097 must not create a file"
 cmp "$E2E/packed1.a2tr" "$E2E/packed1.expected.a2tr"
 cmp "$E2E/packed2.a2tr" "$E2E/packed2.expected.a2tr"
 cmp "$E2E/packed1.a2tr" "$E2E/packed2.a2tr"

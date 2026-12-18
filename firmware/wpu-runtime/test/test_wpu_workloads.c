@@ -3,7 +3,7 @@
  *
  * Reads the wpuasm-assembled `wpu_mod_v1` images from a directory
  * (argv[1], default `build/workloads`), verifies each with wpu_verify(),
- * then runs edge-case vectors through wpu_vm_run() with a 4096-byte
+ * then runs edge-case vectors through wpu_vm_run() with a 16384-byte
  * arena and compares every result and output byte against an independent
  * host reference.  A deterministic mutation sweep asserts that corrupted
  * images either fail verification or return a known error code, never a
@@ -25,7 +25,7 @@ static int checks = 0, failures = 0;
         }                                                                    \
     } while (0)
 
-#define ARENA_SIZE 4096u
+#define ARENA_SIZE 16384u
 
 /* --- host references ------------------------------------------------------ */
 
@@ -332,23 +332,23 @@ static void check_faults(const uint8_t *adler, size_t alen,
     in[7] = 'D';
     CHECK(run_module(img, alen, in, 8u, &result, NULL, NULL) == WPU_ERR_FUEL);
 
-    /* decompress output crossing the 3072 scratch base -> ERR_BOUNDS */
+    /* decompress output crossing the 4096 scratch base -> ERR_BOUNDS */
     memset(in, 0, sizeof in);
-    put32le(in, 26u); /* 13 pairs */
+    put32le(in, 34u); /* 17 pairs */
     {
         size_t k;
-        for (k = 0; k < 13u; k++) {
+        for (k = 0; k < 17u; k++) {
             in[4u + k * 2u] = 255u;
             in[4u + k * 2u + 1u] = 0x41u;
         }
     }
-    CHECK(run_module(dec, dlen, in, 4u + 26u, &result, NULL, NULL) ==
+    CHECK(run_module(dec, dlen, in, 4u + 34u, &result, NULL, NULL) ==
           WPU_ERR_BOUNDS);
 
-    /* the same 12 pairs (3060 bytes) stay inside the cap and decode */
-    put32le(in, 24u);
-    CHECK(run_module(dec, dlen, in, 4u + 24u, &result, NULL, NULL) == WPU_OK);
-    CHECK(result == 3060u);
+    /* 16 pairs (4080 bytes) stay inside the cap and decode */
+    put32le(in, 32u);
+    CHECK(run_module(dec, dlen, in, 4u + 32u, &result, NULL, NULL) == WPU_OK);
+    CHECK(result == 4080u);
 
     /* structural rejects on the real images */
     memcpy(img, adler, alen);
@@ -428,8 +428,8 @@ int main(int argc, char **argv)
     CHECK(wpu_verify(comp, clen) == WPU_OK);
     CHECK(wpu_verify(dec, dlen) == WPU_OK);
     check_headers(adler, alen, 2048u, 100000u, 0u);
-    check_headers(comp, clen, 4096u, 200000u, WPU_CAP_OUT_LEN);
-    check_headers(dec, dlen, 4096u, 200000u, WPU_CAP_OUT_LEN);
+    check_headers(comp, clen, 12288u, 600000u, WPU_CAP_OUT_LEN);
+    check_headers(dec, dlen, 12288u, 600000u, WPU_CAP_OUT_LEN);
 
     build_vectors();
     diff_adler(adler, alen);

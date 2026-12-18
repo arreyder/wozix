@@ -84,7 +84,7 @@ static uint8_t rx_storage[RING_CAP], tx_storage[RING_CAP];
 static wpu_ring_t rx, tx;
 static wpu_proto_t proto;
 static wpu_bridge_t bridge;
-static uint8_t arena[4096];
+static uint8_t arena[16384];
 static uint8_t seq_next;
 
 typedef struct {
@@ -295,10 +295,19 @@ static frame_t *exec_read(uint16_t off, uint16_t req)
     return cmd(WPU_BR_T_EXEC_READ, pl, sizeof pl);
 }
 
+static frame_t *exec_staged_out(uint32_t id, const uint8_t *in, uint16_t len,
+                                uint16_t max_out);
+
 /* Stage and run `len` bytes in <=250-byte chunks; returns the END frame. */
 static frame_t *exec_staged(uint32_t id, const uint8_t *in, uint16_t len)
 {
-    frame_t *r = exec_begin(id, len, 0);
+    return exec_staged_out(id, in, len, 0u);
+}
+
+static frame_t *exec_staged_out(uint32_t id, const uint8_t *in, uint16_t len,
+                                uint16_t max_out)
+{
+    frame_t *r = exec_begin(id, len, max_out);
     uint16_t off = 0u;
 
     if (r == NULL || r->status != WPU_BST_OK)
@@ -313,6 +322,27 @@ static frame_t *exec_staged(uint32_t id, const uint8_t *in, uint16_t len)
         off = (uint16_t)(off + n);
     }
     return exec_end();
+}
+
+/* Drain `total` staged bytes into `out` (strictly increasing offsets). */
+static void drain_into(uint16_t total, uint8_t *out)
+{
+    uint16_t got = 0u;
+
+    while (got < total) {
+        uint32_t remain = (uint32_t)total - (uint32_t)got;
+        uint16_t req = (uint16_t)(remain < WPU_BRIDGE_EXEC_READ_MAX
+                                      ? remain
+                                      : WPU_BRIDGE_EXEC_READ_MAX);
+        frame_t *r = exec_read(got, req);
+
+        CHECK(r != NULL && r->status == WPU_BST_OK &&
+              r->len == (uint16_t)(2u + req) && wpu_rd16(r->payload) == got);
+        if (r == NULL || r->status != WPU_BST_OK)
+            return;
+        memcpy(out + got, r->payload + 2, req);
+        got = (uint16_t)(got + req);
+    }
 }
 
 /* --- scenarios -------------------------------------------------------------- */
@@ -712,6 +742,31 @@ static void scenario_var_out(void)
     CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
     r = exec_read(0u, 4u);
     CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    /* the overflow reset the bridge cleanly: a fresh valid exec works */
+    r = exec_staged_out(MOD_VAR_ID, payload, 16u, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 4u + 8u);
+
+    /* truncated staging aborts, then a fresh BEGIN recovers */
+    r = exec_begin(MOD_VAR_ID, 100u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 10u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_TRUNCATED);
+    r = exec_staged_out(MOD_VAR_ID, payload, 16u, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+
+    /* out-of-range EXEC_READ offset, then a fresh BEGIN recovers */
+    r = exec_staged_out(MOD_VAR_ID, payload, 1024u, 1024u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 6u);
+    r = exec_read(999u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_OFFSET);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    r = exec_begin(MOD_VAR_ID, 16u, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 16u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_OK);
 
     /* max_out larger than the produced length: staged actual bytes */
     setup(0u);
@@ -737,6 +792,90 @@ static void scenario_var_out(void)
           memcmp(r->payload + 2, payload + 496, 16u) == 0);
     r = exec_read(512u, 4u);
     CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+}
+
+static uint32_t ref_rle(const uint8_t *in, uint32_t n, uint8_t *out)
+{
+    uint32_t rp = 0u, wp = 0u;
+
+    while (rp < n) {
+        uint8_t byte = in[rp];
+        uint32_t run = 1u;
+
+        while (rp + run < n && in[rp + run] == byte && run < 255u)
+            run++;
+        out[wp++] = (uint8_t)run;
+        out[wp++] = byte;
+        rp += run;
+    }
+    return wp;
+}
+
+static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    size_t n;
+
+    if (f == NULL)
+        return -1;
+    n = fread(buf, 1, cap, f);
+    (void)fclose(f);
+    *len = n;
+    return n == 0u ? -1 : 0;
+}
+
+/* A2-1610: the full 4 KiB RLE round-trip through the bridge, byte-for-byte
+ * against the host reference (the workload images come from the caller). */
+static void scenario_rle_4k(const char *dir)
+{
+    static uint8_t comp_img[8192], dec_img[8192];
+    static uint8_t raw[4096], refc[8192], in[4u + 4096u], got[4096];
+    size_t comp_len = 0u, dec_len = 0u;
+    uint32_t refn, i;
+    char path[512];
+    frame_t *r;
+
+    if (dir == NULL)
+        return;
+    snprintf(path, sizeof path, "%s/rle_compress.wpu", dir);
+    CHECK(read_file(path, comp_img, sizeof comp_img, &comp_len) == 0);
+    snprintf(path, sizeof path, "%s/rle_decompress.wpu", dir);
+    CHECK(read_file(path, dec_img, sizeof dec_img, &dec_len) == 0);
+    if (failures != 0)
+        return;
+
+    /* 4092 B of 16-byte runs -> 512 B compressed */
+    for (i = 0u; i < 4092u; i++)
+        raw[i] = (uint8_t)(i / 16u);
+    refn = ref_rle(raw, 4092u, refc);
+    CHECK(refn == 512u);
+
+    /* compress: staged 4096 B input, max_out 4096, actual 512 */
+    setup(0u);
+    CHECK(load_image(0xA261u, comp_img, (uint16_t)comp_len, 200)->status ==
+          WPU_BST_OK);
+    wpu_wr32(in, 4092u);
+    memcpy(in + 4u, raw, 4092u);
+    r = exec_staged_out(0xA261u, in, 4096u, 4096u);
+    CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+          r->status == WPU_BST_OK && r->len == 6u &&
+          wpu_rd16(r->payload + 4) == 512u);
+    memset(got, 0, sizeof got);
+    drain_into(512u, got);
+    CHECK(memcmp(got, refc, 512u) == 0);
+
+    /* decompress: staged 516 B input, max_out 4092, actual 4092 */
+    setup(0u);
+    CHECK(load_image(0xA262u, dec_img, (uint16_t)dec_len, 200)->status ==
+          WPU_BST_OK);
+    wpu_wr32(in, 512u);
+    memcpy(in + 4u, refc, 512u);
+    r = exec_staged_out(0xA262u, in, 516u, 4092u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 6u &&
+          wpu_rd16(r->payload + 4) == 4092u);
+    memset(got, 0, sizeof got);
+    drain_into(4092u, got);
+    CHECK(memcmp(got, raw, 4092u) == 0);
 }
 
 static void scenario_corruption_and_recovery(void)
@@ -1007,13 +1146,14 @@ static void scenario_fuzz(void)
     check_ping_ok();
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     build_modules();
     scenario_multi_module();
     scenario_multi_exec();
     scenario_stream_out();
     scenario_var_out();
+    scenario_rle_4k(argc > 1 ? argv[1] : NULL);
     scenario_corruption_and_recovery();
     scenario_verify_fuel_overflow();
     scenario_fuel_cap();

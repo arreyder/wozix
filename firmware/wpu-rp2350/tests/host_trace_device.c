@@ -53,7 +53,7 @@ static wpu_ring_t g_rx, g_tx;
 static wpu_proto_t g_proto;
 static a2f_event_t g_store[4096];
 static wpu_trace_svc_t g_svc;
-static uint8_t g_arena[4096];
+static uint8_t g_arena[16384];
 static wpu_bridge_t g_bridge;
 
 /* --- 65C02 fixture (same program as test_wpu_trace_wsp.c) --------------- */
@@ -254,10 +254,11 @@ static void stream_session(const char *bin, const char *sum,
                            const char *pbig, const char *rle_dec,
                            const char *rle_comp, const char *adler,
                            const char *rle_comp_mod, const char *raw1008,
+                           const char *raw4092, const char *comp4092,
                            const char *outdir)
 {
     char out4096[512], out252[512], out253[512], out_bad[512], rle_out[512];
-    char comp_out[512];
+    char comp_out[512], comp4k[512], raw4k[512], bad0[512], bad4097[512];
     char p252[512], p253[512];
     uint8_t tmp[512];
     size_t tlen = 0u;
@@ -268,6 +269,10 @@ static void stream_session(const char *bin, const char *sum,
     snprintf(out_bad, sizeof out_bad, "%s/out_bad.bin", outdir);
     snprintf(rle_out, sizeof rle_out, "%s/rle_out.bin", outdir);
     snprintf(comp_out, sizeof comp_out, "%s/comp_out.bin", outdir);
+    snprintf(comp4k, sizeof comp4k, "%s/comp4k.bin", outdir);
+    snprintf(raw4k, sizeof raw4k, "%s/raw4k.bin", outdir);
+    snprintf(bad0, sizeof bad0, "%s/bad0.bin", outdir);
+    snprintf(bad4097, sizeof bad4097, "%s/bad4097.bin", outdir);
     /* Boundary inputs: --out uses out_len = in_len, so 252/253 B inputs
      * exercise the inline/staged split. */
     snprintf(p252, sizeof p252, "%s/p252.bin", outdir);
@@ -409,6 +414,58 @@ static void stream_session(const char *bin, const char *sum,
         char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
                      (char *)"unload", (char *)"0xA262", NULL};
         serve_guest(bin, a, 0);
+    }
+
+    /* A2-1610 full 4 KiB round-trip: 4092 B raw -> 512 B -> 4092 B. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)rle_comp_mod, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA261", (char *)"--out",
+                     comp4k, (char *)"--out-len", (char *)"4096",
+                     (char *)"--file", (char *)raw4092, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)"0xA261", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)rle_dec, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA262", (char *)"--out",
+                     raw4k, (char *)"--out-len", (char *)"4092",
+                     (char *)"--file", (char *)comp4092, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)"0xA262", NULL};
+        serve_guest(bin, a, 0);
+    }
+
+    /* --out-len 0 / 4097 are rejected at parse time, no file created. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA261", (char *)"--out",
+                     bad0, (char *)"--out-len", (char *)"0",
+                     (char *)"--file", (char *)raw4092, NULL};
+        serve_guest(bin, a, 2);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA261", (char *)"--out",
+                     bad4097, (char *)"--out-len", (char *)"4097",
+                     (char *)"--file", (char *)raw4092, NULL};
+        serve_guest(bin, a, 2);
     }
 }
 
@@ -744,7 +801,7 @@ int main(int argc, char **argv)
                 " bad-crc.wmod bad-trunc.wmod big.wmod"
                 " p512.bin p1024.bin p4096.bin pbig.bin"
                 " rle_decompress.wpu rle_comp.bin adler32.wpu"
-                " rle_compress.wpu raw1008.bin]\n");
+                " rle_compress.wpu raw1008.bin raw4092.bin comp4092.bin]\n");
         return 2;
     }
     bin = argv[1];
@@ -887,11 +944,11 @@ int main(int argc, char **argv)
     }
 
     /* 8. `exec --file` streaming (A2-1598) + `--out` (A2-1602). */
-    if (argc >= 19) {
+    if (argc >= 21) {
         device_init_combined();
         stream_session(bin, argv[3], argv[5], argv[10], argv[11], argv[12],
                        argv[13], argv[14], argv[15], argv[16], argv[17],
-                       argv[18], outdir);
+                       argv[18], argv[19], argv[20], outdir);
     }
 
     printf("host_trace_device: %d checks, %d failures\n", checks, failures);

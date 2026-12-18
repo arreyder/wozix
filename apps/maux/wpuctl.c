@@ -768,7 +768,7 @@ int main(int argc, char **argv)
             if (strcmp(argv[i], "--out-len") == 0) {
                 uint32_t v;
                 if (i + 1 >= argc ||
-                    wpuctl_parse_u32(argv[i + 1], &v) != 0 ||
+                    wpuctl_parse_u32(argv[i + 1], &v) != 0 || v == 0u ||
                     v > WCTL_EXEC_OUT_STREAM_MAX) {
                     fprintf(stderr, "wpuctl: bad --out-len\n");
                     return 2;

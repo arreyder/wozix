@@ -123,7 +123,7 @@ static uint8_t rx_storage[RING_CAP], tx_storage[RING_CAP];
 static wpu_ring_t rx_ring, tx_ring;
 static wpu_proto_t proto;
 static wpu_bridge_t bridge;
-static uint8_t arena[4096];
+static uint8_t arena[16384];
 
 typedef struct {
     int present;          /* 0 = empty slot: bytes vanish, nothing answers */
@@ -1258,7 +1258,38 @@ static void scenario_var_out(void)
     CHECK(result == 3072u && got == 3072u && sink.got == 3072u &&
           memcmp(got_buf, ref, 3072u) == 0);
 
-    /* 3. actual > max_out is rejected and the device stays healthy */
+    /* 3. full 4 KiB: 4092 B raw -> actual 512 B, then back to 4092 B */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
+    for (i = 0u; i < 4092u; i++)
+        ref[i] = (uint8_t)(i / 16u);
+    ref_n = wl_ref_compress(ref, 4092u, ref_comp);
+    CHECK(ref_n == 512u);
+    wctl_wr32(in, 4092u);
+    memcpy(in + 4u, ref, 4092u);
+    sink.buf = got_buf;
+    sink.cap = (uint16_t)sizeof got_buf;
+    sink.got = 0u;
+    CHECK(wpuctl_exec_stream_sink(&client, WL_COMP_ID, 4096u, 4096u,
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_OK);
+    CHECK(result == ref_n && got == ref_n && sink.got == ref_n &&
+          memcmp(got_buf, ref_comp, ref_n) == 0);
+
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_dec, wl_dec_n) == WCTL_OK);
+    wctl_wr32(in, ref_n);
+    memcpy(in + 4u, ref_comp, ref_n);
+    sink.buf = got_buf;
+    sink.cap = (uint16_t)sizeof got_buf;
+    sink.got = 0u;
+    CHECK(wpuctl_exec_stream_sink(&client, WL_DEC_ID, (uint32_t)(4u + ref_n),
+                                  4092u, wctl_mem_src, in, &result,
+                                  sink_collect, &sink, &got) == WCTL_OK);
+    CHECK(result == 4092u && got == 4092u && sink.got == 4092u &&
+          memcmp(got_buf, ref, 4092u) == 0);
+
+    /* 4. actual > max_out is rejected and the device stays healthy */
     setup(1);
     CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
     wctl_wr32(in, 1008u);

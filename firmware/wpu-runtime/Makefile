@@ -29,7 +29,7 @@ all: test
 
 test: build/test_plain build/test_bridge_plain build/test_workloads build/wpu-pack build/wpu-bench $(WORKLOAD_IMGS)
 	./build/test_plain
-	./build/test_bridge_plain
+	./build/test_bridge_plain build/workloads
 	./build/test_workloads build/workloads
 	./build/wpu-pack list >/dev/null
 	./build/wpu-pack build sum build/pack-sum.wmod >/dev/null
@@ -87,7 +87,7 @@ build/test_bridge_asan: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 # the runtime itself performs no allocation (see src/).
 test-asan: build/test_asan build/test_bridge_asan build/test_workloads_asan build/wpu-bench-asan $(WORKLOAD_IMGS)
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
-	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan build/workloads
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_workloads_asan build/workloads
 	ASAN_OPTIONS=detect_leaks=0 ./build/wpu-bench-asan --smoke build/workloads
 

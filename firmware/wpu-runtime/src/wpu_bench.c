@@ -339,51 +339,71 @@ static int run_stream(int json, int smoke, const char *wldir)
         }
     }
 
-    /* Unpadded RLE round-trip when the workload images are available. */
+    /* Unpadded RLE round-trips when the workload images are available:
+     * 1008 B and the full 4 KiB (4092 B) both ways. */
     if (wldir != NULL) {
         uint8_t raw[4096], comp[4096], img[WPU_REFMOD_MAX];
         uint8_t in[4u + 4096u];
-        uint32_t raw_n, comp_n, i;
+        uint32_t comp_n, i;
         size_t len;
+        char path[512];
 
+        snprintf(path, sizeof(path), "%s/rle_compress.wpu", wldir);
+        if (read_image(path, img, sizeof(img), &len) != 0)
+            return 0; /* no workloads dir: skip silently */
+
+        for (i = 0u; i < 1008u; i++)
+            raw[i] = (uint8_t)(i / 16u);
+        comp_n = rle_pairs(raw, 1008u, comp);
+        if (comp_n != 126u)
+            return 4;
+        wpu_wr32(in, 1008u);
+        memcpy(in + 4u, raw, 1008u);
+        if (stream_row(json, "rle_compress", img, (uint16_t)len, in, 1012u,
+                       1024u, 126u, comp) != 0)
+            return 4;
+        rows++;
+
+        snprintf(path, sizeof(path), "%s/rle_decompress.wpu", wldir);
+        if (read_image(path, img, sizeof(img), &len) != 0)
+            return 4;
         for (i = 0u; i < 3072u; i++)
             raw[i] = (uint8_t)(i / 16u);
-        raw_n = 3072u;
-        comp_n = rle_pairs(raw, raw_n, comp);
+        comp_n = rle_pairs(raw, 3072u, comp);
         if (comp_n != 384u)
             return 4;
+        wpu_wr32(in, comp_n);
+        memcpy(in + 4u, comp, comp_n);
+        if (stream_row(json, "rle_decompress", img, (uint16_t)len, in,
+                       4u + comp_n, 3072u, 3072u, raw) != 0)
+            return 4;
+        rows++;
 
-        {
-            char path[512];
-            snprintf(path, sizeof(path), "%s/rle_compress.wpu", wldir);
-            if (read_image(path, img, sizeof(img), &len) != 0)
-                return 0; /* no workloads dir: skip silently */
-            {
-                uint8_t ref1008[1008], refc[2048];
-                uint32_t refn;
+        /* full 4 KiB: 4092 B raw <-> 512 B compressed */
+        snprintf(path, sizeof(path), "%s/rle_compress.wpu", wldir);
+        if (read_image(path, img, sizeof(img), &len) != 0)
+            return 4;
+        for (i = 0u; i < 4092u; i++)
+            raw[i] = (uint8_t)(i / 16u);
+        comp_n = rle_pairs(raw, 4092u, comp);
+        if (comp_n != 512u)
+            return 4;
+        wpu_wr32(in, 4092u);
+        memcpy(in + 4u, raw, 4092u);
+        if (stream_row(json, "rle_compress", img, (uint16_t)len, in, 4096u,
+                       4096u, 512u, comp) != 0)
+            return 4;
+        rows++;
 
-                for (i = 0u; i < 1008u; i++)
-                    ref1008[i] = (uint8_t)(i / 16u);
-                refn = rle_pairs(ref1008, 1008u, refc);
-                if (refn != 126u)
-                    return 4;
-                wpu_wr32(in, 1008u);
-                memcpy(in + 4u, ref1008, 1008u);
-                if (stream_row(json, "rle_compress", img, (uint16_t)len, in,
-                               1012u, 1024u, 126u, refc) != 0)
-                    return 4;
-                rows++;
-            }
-            snprintf(path, sizeof(path), "%s/rle_decompress.wpu", wldir);
-            if (read_image(path, img, sizeof(img), &len) != 0)
-                return 4;
-            wpu_wr32(in, comp_n);
-            memcpy(in + 4u, comp, comp_n);
-            if (stream_row(json, "rle_decompress", img, (uint16_t)len, in,
-                           4u + comp_n, 3072u, 3072u, raw) != 0)
-                return 4;
-            rows++;
-        }
+        snprintf(path, sizeof(path), "%s/rle_decompress.wpu", wldir);
+        if (read_image(path, img, sizeof(img), &len) != 0)
+            return 4;
+        wpu_wr32(in, comp_n);
+        memcpy(in + 4u, comp, comp_n);
+        if (stream_row(json, "rle_decompress", img, (uint16_t)len, in,
+                       4u + comp_n, 4092u, 4092u, raw) != 0)
+            return 4;
+        rows++;
     }
     if (smoke && !json)
         printf("bench stream: %u rows, staged output ok\n", (unsigned)rows);

@@ -384,13 +384,17 @@ overhead (`wire_bytes - in_len`), VM steps and fuel:
 | sum/xor/crc32 | 252 | 252 | 252 | 2 | 2 | 704 | 452 | 4 | 256 |
 | sum/xor/crc32 | 1024 | 1024 | 1024 | 5 | 5 | 2308 | 1284 | 4 | 1028 |
 | sum/xor/crc32 | 4096 | 4096 | 4096 | 17 | 17 | 8692 | 4596 | 4 | 4100 |
-| rle_compress | 1012 | 1024 | 126 | 5 | 1 | 1698 | 686 | 58669 | 58669 |
+| rle_compress | 1012 | 1024 | 126 | 5 | 1 | 1721 | 709 | 59110 | 59110 |
 | rle_decompress | 388 | 3072 | 3072 | 2 | 13 | 4083 | 3695 | 91425 | 91425 |
+| rle_compress | 4096 | 4096 | 512 | 17 | 3 | 5331 | 1235 | 239920 | 239920 |
+| rle_decompress | 516 | 4092 | 4092 | 3 | 17 | 5281 | 4765 | 121793 | 121793 |
 
-The RLE rows are the unpadded variable-length proof: the compress row
-produces 126 B from a 1012 B input, and the decompress row produces
-3072 B from a 388 B input, both byte-for-byte against the host
-reference.
+The RLE rows are the unpadded variable-length proof: the compress rows
+produce 126 B from a 1012 B input and 512 B from the full 4 KiB input
+(4096 B staged), and the decompress rows produce 3072 B from a 388 B
+input and 4092 B from a 516 B input, all byte-for-byte against the host
+reference.  `--smoke` runs the 252/1024 staged rows and the 1008/3072
+RLE rows; the full run adds 4096 and the 4 KiB RLE round-trip.
 
 ## `.wmod` packing and inspection (A2-1596)
 
@@ -400,7 +404,11 @@ empty slot is used next, and only then does round-robin eviction kick
 in; `WSP_SVC_MOD` `LIST_MODULES` reports the resident set.
 The reference images are length-aware (A2-1598): they call
 `WPU_HOST_INPUT_LEN` first, so `sum`/`xor`/`crc32` reduce exactly the
-staged input (64..4096 B) rather than a fixed window.
+staged input (64..4096 B) rather than a fixed window.  The RLE workloads
+(A2-1610) use a 12,288-byte ceiling with their scratch copy above the
+4 KiB input window (scratch base 4096, variables at 8192+), so staged
+inputs up to 4,092 B never overlap scratch memory; the in-place output is
+bounded below the scratch base and traps `ERR_BOUNDS` otherwise.
 `firmware/wpu-runtime/build/wpu-pack` (built by `make -C firmware test`)
 is the reference host packer/inspector for `wpu_mod_v1` images: `build
 <sum|xor|crc32> <out.wmod>` emits a module that is passed through
