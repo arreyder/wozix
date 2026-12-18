@@ -31,8 +31,18 @@
 
 #include <string.h>
 
+/* The rendezvous lives directly in a directory the image already stages
+ * (/var/run), as /var/run/a2mux-<name>.  A subdirectory is not used:
+ * the guest mkdir() is a ProDOS MLI call that does not create Minix
+ * subdirectories (A2-1585; netd.c's ensure_run_dir notes the same), so
+ * /var/run/a2mux could never be created at runtime.  Plain files in
+ * /var/run work (netd writes its state there), and the boot clears
+ * /var/run's contents, which prunes stale a2mux-* records for free. */
 #ifndef A2MUX_SESS_DIR
-#define A2MUX_SESS_DIR   "/var/run/a2mux"
+#define A2MUX_SESS_DIR   "/var/run"
+#endif
+#ifndef A2MUX_SESS_PREFIX
+#define A2MUX_SESS_PREFIX "a2mux-"
 #endif
 #define A2MUX_SESS_MAGIC "A2MUX1"
 #define A2MUX_SESS_NAME_MAX 15
@@ -82,29 +92,59 @@ static __attribute__((unused)) int a2mux_name_ok(const char *s)
     return 1;
 }
 
-/* "/var/run/a2mux/<name>" into out (>= A2MUX_SESS_LINE_MAX bytes).
+/* "/var/run/a2mux-<name>" into out (>= A2MUX_SESS_LINE_MAX bytes).
  * Returns 0, or -1 for a bad name or a too-small buffer. */
 static __attribute__((unused)) int a2mux_sess_path(const char *name,
                                                    char *out, unsigned max)
 {
-    unsigned d = sizeof(A2MUX_SESS_DIR) - 1, i;
+    unsigned d = sizeof(A2MUX_SESS_DIR) - 1;
+    unsigned p = sizeof(A2MUX_SESS_PREFIX) - 1, i;
 
     if (!a2mux_name_ok(name) || !out)
         return -1;
-    if (max < d + 1 + strlen(name) + 1)
+    if (max < d + 1 + p + strlen(name) + 1)
         return -1;
     for (i = 0; i < d; i++)
         out[i] = A2MUX_SESS_DIR[i];
     out[d++] = '/';
+    for (i = 0; i < p; i++)
+        out[d++] = A2MUX_SESS_PREFIX[i];
     for (i = 0; name[i]; i++)
         out[d++] = name[i];
     out[d] = 0;
     return 0;
 }
 
+/* Is a directory entry a2mux session record (A2MUX_SESS_PREFIX + a valid
+ * name)?  Used by ls/prune so the rendezvous directory's other files are
+ * ignored. */
+static __attribute__((unused)) int a2mux_sess_file_ok(const char *d_name)
+{
+    unsigned p = sizeof(A2MUX_SESS_PREFIX) - 1;
+
+    if (!d_name || strncmp(d_name, A2MUX_SESS_PREFIX, p) != 0)
+        return 0;
+    return a2mux_name_ok(d_name + p);
+}
+
+/* The session name of a directory entry (the part after the prefix) into
+ * out (>= A2MUX_SESS_NAME_MAX+1).  Returns 0, or -1. */
+static __attribute__((unused)) int a2mux_sess_strip(const char *d_name,
+                                                    char *out, unsigned max)
+{
+    unsigned p = sizeof(A2MUX_SESS_PREFIX) - 1, i;
+
+    if (!a2mux_sess_file_ok(d_name) || !out || max < strlen(d_name + p) + 1)
+        return -1;
+    for (i = 0; d_name[p + i]; i++)
+        out[i] = d_name[p + i];
+    out[i] = 0;
+    return 0;
+}
+
 static __attribute__((unused)) unsigned a2mux_utoa(unsigned v, char *out)
 {
-    char tmp[6];
+    char tmp[12];               /* a 32-bit unsigned is at most 10 digits */
     unsigned n = 0, i;
 
     if (!v) {

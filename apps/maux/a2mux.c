@@ -610,13 +610,11 @@ static void write_session_file(int at)
     close(fd);
 }
 
-static int read_session(const char *name, struct a2mux_sess *s)
+static int read_record_path(const char *path, struct a2mux_sess *s)
 {
-    char path[A2MUX_SESS_LINE_MAX], line[A2MUX_SESS_LINE_MAX];
+    char line[A2MUX_SESS_LINE_MAX];
     int fd, n;
 
-    if (a2mux_sess_path(name, path, sizeof path) < 0)
-        return -1;
     fd = open(path, O_RDONLY);
     if (fd < 0)
         return -1;
@@ -626,6 +624,31 @@ static int read_session(const char *name, struct a2mux_sess *s)
         return -1;
     line[n] = 0;
     return a2mux_sess_decode(line, s);
+}
+
+static int read_session(const char *name, struct a2mux_sess *s)
+{
+    char path[A2MUX_SESS_LINE_MAX];
+
+    if (a2mux_sess_path(name, path, sizeof path) < 0)
+        return -1;
+    return read_record_path(path, s);
+}
+
+/* "<A2MUX_SESS_DIR>/<d_name>" for a raw directory entry. */
+static int sess_entry_path(const char *d_name, char *out, unsigned max)
+{
+    unsigned d = sizeof(A2MUX_SESS_DIR) - 1, i;
+
+    if (max < d + 1 + strlen(d_name) + 1)
+        return -1;
+    for (i = 0; i < d; i++)
+        out[i] = A2MUX_SESS_DIR[i];
+    out[d++] = '/';
+    for (i = 0; d_name[i]; i++)
+        out[d++] = d_name[i];
+    out[d] = 0;
+    return 0;
 }
 
 static void ctl_mark_detached(void)
@@ -666,7 +689,9 @@ static int server_main(void)
 {
     int i;
 
-    (void)mkdir(A2MUX_SESS_DIR, 0755);          /* best-effort */
+    /* No mkdir: the rendezvous is a plain file in the already-staged
+     * /var/run (guest mkdir() is a ProDOS MLI call that does not create
+     * Minix subdirectories -- A2-1585). */
     if (maxwin > A2MUX_SRV_MAXWIN)
         maxwin = A2MUX_SRV_MAXWIN;
     ctl_slave_fd = ctl_open_server(&ctl_pair);
@@ -945,16 +970,16 @@ static int do_ls(void)
         char path[A2MUX_SESS_LINE_MAX];
         char line[80];
 
-        if (e->d_name[0] == '.')
+        if (!a2mux_sess_file_ok(e->d_name))
             continue;
-        if (read_session(e->d_name, &s) < 0) {
-            if (a2mux_sess_path(e->d_name, path, sizeof path) == 0)
-                (void)unlink(path);             /* malformed: prune */
+        if (sess_entry_path(e->d_name, path, sizeof path) < 0)
+            continue;
+        if (read_record_path(path, &s) < 0) {
+            (void)unlink(path);                 /* malformed: prune */
             continue;
         }
         if (!sess_alive(&s)) {
-            if (a2mux_sess_path(s.name, path, sizeof path) == 0)
-                (void)unlink(path);
+            (void)unlink(path);
             continue;
         }
         {
@@ -967,7 +992,7 @@ static int do_ls(void)
             }
             *p++ = ' ';
             *p++ = 'p'; *p++ = 'i'; *p++ = 'd'; *p++ = ' ';
-            { unsigned v = s.pid; char t[6]; int q = 0;
+            { unsigned v = s.pid; char t[12]; int q = 0;
               if (!v) t[q++] = '0';
               while (v) { t[q++] = (char)('0' + v % 10); v /= 10; }
               while (q) *p++ = t[--q]; }
@@ -1005,10 +1030,13 @@ static int newest_session(char *out, unsigned max)
         return 0;
     while ((e = readdir(d))) {
         struct a2mux_sess s;
+        char path[A2MUX_SESS_LINE_MAX];
 
-        if (e->d_name[0] == '.')
+        if (!a2mux_sess_file_ok(e->d_name))
             continue;
-        if (read_session(e->d_name, &s) < 0 || !sess_alive(&s))
+        if (sess_entry_path(e->d_name, path, sizeof path) < 0)
+            continue;
+        if (read_record_path(path, &s) < 0 || !sess_alive(&s))
             continue;
         if (!found || s.pid > best) {
             unsigned k;
@@ -1028,7 +1056,7 @@ static void wait_for_session(const char *name)
 {
     int i;
 
-    for (i = 0; i < 30; i++) {          /* ~3 s at 100 ms */
+    for (i = 0; i < 100; i++) {         /* ~10 s at 100 ms (warp-safe) */
         struct a2mux_sess s;
 
         if (read_session(name, &s) == 0)

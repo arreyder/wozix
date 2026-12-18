@@ -199,12 +199,25 @@ int main(void)
     check(a2mux_name_ok("0123456789abcde"), "15-char name ok");
     {
         char path[64];
+        char name2[16];
 
         check(a2mux_sess_path("main", path, sizeof path) == 0 &&
-              !strcmp(path, "/var/run/a2mux/main"), "session path");
+              !strcmp(path, "/var/run/a2mux-main"), "session path");
         check(a2mux_sess_path("a/b", path, sizeof path) < 0,
               "session path rejects slash");
         check(a2mux_sess_path("main", path, 8) < 0, "session path small buf");
+        /* A2-1585: records are a2mux-<name> files in a staged dir, not a
+         * subdirectory (guest mkdir() cannot create Minix dirs). */
+        check(a2mux_sess_file_ok("a2mux-main") == 1, "record entry accepted");
+        check(a2mux_sess_file_ok("a2mux-s1") == 1, "record entry s1 accepted");
+        check(a2mux_sess_file_ok("main") == 0, "unprefixed entry rejected");
+        check(a2mux_sess_file_ok("a2mux-") == 0, "empty-name record rejected");
+        check(a2mux_sess_file_ok("a2mux-a/b") == 0, "slash-name record rejected");
+        check(a2mux_sess_file_ok(".ctl.sock") == 0, "control socket rejected");
+        check(a2mux_sess_strip("a2mux-s1", name2, sizeof name2) == 0 &&
+              !strcmp(name2, "s1"), "record entry name strip");
+        check(a2mux_sess_strip("main", name2, sizeof name2) < 0,
+              "strip rejects unprefixed");
     }
     {
         struct a2mux_sess s, t;
