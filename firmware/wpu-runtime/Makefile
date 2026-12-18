@@ -6,6 +6,7 @@ CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -I../wpu-rp2350/include
 ASAN_CFLAGS := $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -g
 
 SRC := src/wpu_verify.c src/wpu_vm.c
+PACK_SRC := src/wpu_pack.c
 TEST_SRC := test/test_wpu_runtime.c
 WORKLOAD_TEST_SRC := test/test_wpu_workloads.c
 WORKLOAD_SRCS := $(wildcard workloads/*.wpuasm)
@@ -25,10 +26,17 @@ BRIDGE_HDRS := include/wpu_rp2350_bridge.h include/wpu_mod.h \
 
 all: test
 
-test: build/test_plain build/test_bridge_plain build/test_workloads $(WORKLOAD_IMGS)
+test: build/test_plain build/test_bridge_plain build/test_workloads build/wpu-pack $(WORKLOAD_IMGS)
 	./build/test_plain
 	./build/test_bridge_plain
 	./build/test_workloads build/workloads
+	./build/wpu-pack list >/dev/null
+	./build/wpu-pack build sum build/pack-sum.wmod >/dev/null
+	./build/wpu-pack inspect build/pack-sum.wmod >/dev/null
+	./build/wpu-pack bad crc build/pack-bad.wmod >/dev/null
+	@if ./build/wpu-pack inspect build/pack-bad.wmod >/dev/null 2>&1; then \
+	    echo "wpu-pack: corrupt fixture passed inspect" >&2; exit 1; \
+	fi
 
 build/test_plain: $(SRC) $(TEST_SRC) include/wpu_mod.h
 	mkdir -p build
@@ -43,6 +51,11 @@ build/workloads/%.wpu: workloads/%.wpuasm $(WASM)
 build/test_workloads: $(SRC) $(WORKLOAD_TEST_SRC) include/wpu_mod.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(WORKLOAD_TEST_SRC)
+
+# A2-1596: reference .wmod packer/inspector (host CLI).
+build/wpu-pack: $(PACK_SRC) $(SRC) include/wpu_mod.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(PACK_SRC)
 
 build/test_bridge_plain: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 	mkdir -p build

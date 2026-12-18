@@ -35,10 +35,34 @@ build/wpuctl-host/wpuctl_host trace -h >/dev/null
 echo "== wpuctl trace e2e: real CLI -> WSP -> a2trace verify/stats/diff =="
 E2E=build/wpuctl-host/trace-e2e
 A2TRACE=firmware/wpu-fpga/build/a2trace
+PACK=firmware/wpu-runtime/build/wpu-pack
 rm -rf "$E2E"
 mkdir -p "$E2E"
+
+echo "== wpu-pack + external .wmod fixtures (A2-1596) =="
+"$PACK" build sum "$E2E/sum.wmod" >"$E2E/pack-sum.out" || fail "wpu-pack build sum"
+grep -q '^pack name=sum .* verify=ok selftest=0 ' "$E2E/pack-sum.out" ||
+    fail "wpu-pack sum self-test"
+"$PACK" inspect "$E2E/sum.wmod" >"$E2E/sum.inspect" || fail "inspect sum"
+grep -q 'module_id=0x0000a250' "$E2E/sum.inspect" || fail "inspect id"
+grep -q 'verify=ok$' "$E2E/sum.inspect" || fail "inspect verdict"
+"$PACK" build crc32 "$E2E/crc32.wmod" >/dev/null || fail "wpu-pack crc32"
+"$PACK" bad crc "$E2E/bad-crc.wmod" >/dev/null || fail "bad crc fixture"
+"$PACK" bad magic "$E2E/bad-magic.wmod" >/dev/null || fail "bad magic fixture"
+"$PACK" bad oversize "$E2E/big.wmod" >/dev/null || fail "oversize fixture"
+if "$PACK" inspect "$E2E/bad-crc.wmod" >/dev/null 2>&1; then
+    fail "wpu-pack inspect accepted a corrupt fixture"
+fi
+dump=$(mktemp -d)
+WPUCTL_DUMP_BUILTIN_DIR="$dump" \
+    firmware/wpu-rp2350/build/test_wpuctl_loopback_plain \
+    firmware/wpu-rp2350/build/workloads >/dev/null
+cmp "$E2E/sum.wmod" "$dump/sum.wpu" || fail "packed sum != SDK builtin"
+rm -rf "$dump"
+
 if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
-    "$E2E" >"$E2E/harness.log" 2>&1; then
+    "$E2E" "$E2E/sum.wmod" "$E2E/bad-crc.wmod" "$E2E/big.wmod" \
+    >"$E2E/harness.log" 2>&1; then
     cat "$E2E/harness.log"
     fail "host_trace_device exited nonzero"
 fi
@@ -90,7 +114,27 @@ if "$A2TRACE" diff "$E2E/combined1.a2tr" "$E2E/trunc.a2tr" \
 fi
 grep -q '^diff=invalid file=.* reason=trunc-header$' "$E2E/invalid.out" ||
     fail "invalid verdict"
-echo "wpuctl trace e2e: PASS (trace-only + combined MOD/TRACE verified by a2trace)"
+
+echo "== external .wmod load/list/exec + rejection (A2-1596) =="
+grep -q 'loaded module 0x0000a250' "$E2E/harness.log" ||
+    fail "packed .wmod load"
+grep -q '^modules 1$' "$E2E/harness.log" || fail "packed list count"
+grep -q 'slot 0 id 0x0000a250 code 16 ' "$E2E/harness.log" ||
+    fail "packed list entry"
+grep -q 'result 477' "$E2E/harness.log" || fail "packed exec result"
+grep -q 'wpuctl: load rejected: verify' "$E2E/harness.log" ||
+    fail "corrupt .wmod rejection"
+grep -q 'cannot read .*big.wmod (too large)' "$E2E/harness.log" ||
+    fail "oversize .wmod rejection"
+cmp "$E2E/packed1.a2tr" "$E2E/packed1.expected.a2tr"
+cmp "$E2E/packed2.a2tr" "$E2E/packed2.expected.a2tr"
+cmp "$E2E/packed1.a2tr" "$E2E/packed2.a2tr"
+"$A2TRACE" diff "$E2E/packed1.a2tr" "$E2E/packed2.a2tr" |
+    grep -q '^diff=identical ' || fail "packed cross-run diff"
+"$A2TRACE" stats --json "$E2E/packed1.a2tr" |
+    grep -q '"records":118,"opcode_fetches":43' || fail "packed stats"
+
+echo "wpuctl trace e2e: PASS (trace-only + combined MOD/TRACE + packed .wmod verified by a2trace)"
 
 echo "== wpuctl slot-I/O single-bus-cycle check (A2-1571) =="
 python3 -I -B scripts/check-wpuctl-slotio.py --self-test

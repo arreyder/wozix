@@ -30,6 +30,7 @@
 #include "wpu_trace_svc.h"
 #include "a2fpga_capture.h"
 #include "a2fpga_replay.h"
+#include "../../wpu-fpga/test/vr6502_fixture.h"
 
 static int checks = 0, failures = 0;
 #define CHECK(cond)                                                          \
@@ -176,12 +177,9 @@ static unsigned g_bus_records;
 /* The prologue initializes P and SP explicitly: vrEmu6502New() leaves
  * flags/SP untouched (Reset only edits them), so a fixture that never
  * ran SEI/CLD/CLC/LDX/TXS is not reproducible across CPU instances. */
+/* Body only; vr6502_fixture_load() prepends the P/SP prologue at $0300
+ * and entry is $0306 (see vr6502_fixture.h). */
 static const uint8_t g_prog[] = {
-    0x78,             /* $0300 SEI          */
-    0xD8,             /* $0301 CLD          */
-    0x18,             /* $0302 CLC          */
-    0xA2, 0xFD,       /* $0303 LDX #$FD     */
-    0x9A,             /* $0305 TXS          */
     0xA9, 0x10,       /* $0306 LDA #$10     */
     0x8D, 0x30, 0xC0, /* $0308 STA $C030    */
     0xA9, 0x00,       /* $030B LDA #$00     */
@@ -279,7 +277,7 @@ static void fixture_run(void)
     uint32_t i;
 
     memset(g_mem, 0, sizeof(g_mem));
-    memcpy(g_mem + 0x0300, g_prog, sizeof(g_prog));
+    /* body is copied by vr6502_fixture_load below (prologue + body) */
     memcpy(g_mem + 0x0400, g_handler, sizeof(g_handler));
     g_mem[0xFFFE] = 0x00u;
     g_mem[0xFFFF] = 0x04u;
@@ -292,7 +290,8 @@ static void fixture_run(void)
     g_bus_records = 0;
 
     g_cpu = vrEmu6502New(CPU_W65C02, bus_read, bus_write);
-    vrEmu6502SetPC(g_cpu, 0x0300);
+    vrEmu6502SetPC(
+        g_cpu, vr6502_fixture_load(g_mem, 0x0300, g_prog, sizeof(g_prog)));
     for (i = 0; i < FIXTURE_MAX_TICKS; i++) {
         g_cycle = i;
         if (g_irq_arm && !g_irq_raised) {

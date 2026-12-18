@@ -256,6 +256,22 @@ random-type and random-payload frames, post-CRC mutations, and
 truncated frames) asserting a PING/PONG recovery after every
 iteration and a clean valid load+exec at the end.
 
+## `.wmod` packing and inspection (A2-1596)
+
+`firmware/wpu-runtime/build/wpu-pack` (built by `make -C firmware test`)
+is the reference host packer/inspector for `wpu_mod_v1` images: `build
+<sum|xor|crc32> <out.wmod>` emits a module that is passed through
+`wpu_verify()` and executed once against a zeroed arena as a self-test
+before it is written; `inspect <file.wmod>` prints the header, import
+table and verifier verdict; `bad <magic|crc|truncated|oversize>` emits
+deterministic rejection fixtures for loader tests. `build sum` is
+byte-identical to the SDK's built-in image, so host-packed and guest-built
+modules share one encoding. The guest side is the existing `wpuctl load
+<file.wmod>` / `list` / `exec <id> --hex <bytes>` path over
+`WSP_SVC_MOD`; bad magic/CRC/verifier failures surface as `load
+rejected: verify (0x24, sub <n>)` and an oversize file fails the loader's
+4208-byte bound with `(too large)`.
+
 ## Workload modules (A2-1586)
 
 `firmware/wpu-runtime/workloads/` holds two realistic offload workloads

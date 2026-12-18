@@ -26,6 +26,7 @@
 
 #include "a2fpga_capture.h"
 #include "a2fpga_replay.h"
+#include "vr6502_fixture.h"
 
 static int failures;
 static int checks;
@@ -63,15 +64,10 @@ static a2f_event_t g_events[A2F_BUDGET_RING_RECORDS];
 static a2f_capture_t g_cap;
 
 /* Hand-assembled program (see comments); runs until the RTI trace. */
-/* The prologue initializes P and SP explicitly: vrEmu6502New() leaves
- * flags/SP untouched (Reset only edits them), so a fixture that never
- * ran SEI/CLD/CLC/LDX/TXS is not reproducible across CPU instances. */
+/* Body only: vr6502_fixture_load() prepends the deterministic P/SP
+ * prologue at $0300 and returns entry $0306 (so the JMP target below is
+ * the absolute $031C and the BNE remains position independent). */
 static const uint8_t g_prog[] = {
-    0x78,             /* $0300 SEI          */
-    0xD8,             /* $0301 CLD          */
-    0x18,             /* $0302 CLC          */
-    0xA2, 0xFD,       /* $0303 LDX #$FD     */
-    0x9A,             /* $0305 TXS          */
     0xA9, 0x10,       /* $0306 LDA #$10     */
     0x8D, 0x30, 0xC0, /* $0308 STA $C030    */
     0xA9, 0x00,       /* $030B LDA #$00     */
@@ -179,7 +175,7 @@ static void fixture_init(void)
     static const uint8_t reset_lo = 0x00, reset_hi = 0x04;
 
     memset(g_mem, 0, sizeof(g_mem));
-    memcpy(g_mem + 0x0300, g_prog, sizeof(g_prog));
+    /* body is copied by vr6502_fixture_load below (prologue + body) */
     memcpy(g_mem + 0x0400, g_handler, sizeof(g_handler));
     g_mem[0xFFFE] = reset_lo;
     g_mem[0xFFFF] = reset_hi;
@@ -195,7 +191,8 @@ static void fixture_init(void)
     g_ref_have_last = 0;
 
     g_cpu = vrEmu6502New(CPU_W65C02, bus_read, bus_write);
-    vrEmu6502SetPC(g_cpu, 0x0300);
+    vrEmu6502SetPC(
+        g_cpu, vr6502_fixture_load(g_mem, 0x0300, g_prog, sizeof(g_prog)));
 }
 
 #define FIXTURE_MAX_TICKS 4000u

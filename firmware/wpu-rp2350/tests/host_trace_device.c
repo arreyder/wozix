@@ -35,6 +35,7 @@
 #include "wpu_rp2350_bridge.h"
 #include "a2fpga_capture.h"
 #include "a2fpga_replay.h"
+#include "../../wpu-fpga/test/vr6502_fixture.h"
 
 static int checks = 0, failures = 0;
 #define CHECK(cond)                                                          \
@@ -64,11 +65,9 @@ static int g_irq_raised;
 static int g_rti_seen;
 static uint32_t g_rti_cycle;
 
-/* The prologue initializes P and SP explicitly: vrEmu6502New() leaves
- * flags/SP untouched (Reset only edits them), so the fixture must set a
- * known state to be reproducible across CPU instances. */
+/* Body only; vr6502_fixture_load() prepends the deterministic P/SP
+ * prologue at $0300 and entry is $0306 (see vr6502_fixture.h). */
 static const uint8_t g_prog[] = {
-    0x78, 0xD8, 0x18, 0xA2, 0xFD, 0x9A,
     0xA9, 0x10, 0x8D, 0x30, 0xC0, 0xA9, 0x00, 0x8D, 0x00, 0x20,
     0xA2, 0x05, 0xBD, 0x00, 0xC0, 0x9D, 0x10, 0x20, 0xCA, 0xD0, 0xF7,
     0x58, 0x4C, 0x1C, 0x03
@@ -146,7 +145,7 @@ static void fixture_run(void)
     uint32_t i;
 
     memset(g_mem, 0, sizeof(g_mem));
-    memcpy(g_mem + 0x0300, g_prog, sizeof(g_prog));
+    /* body is copied by vr6502_fixture_load below (prologue + body) */
     memcpy(g_mem + 0x0400, g_handler, sizeof(g_handler));
     g_mem[0xFFFE] = 0x00u;
     g_mem[0xFFFF] = 0x04u;
@@ -157,7 +156,8 @@ static void fixture_run(void)
     g_rti_cycle = 0;
 
     g_cpu = vrEmu6502New(CPU_W65C02, bus_read, bus_write);
-    vrEmu6502SetPC(g_cpu, 0x0300);
+    vrEmu6502SetPC(
+        g_cpu, vr6502_fixture_load(g_mem, 0x0300, g_prog, sizeof(g_prog)));
     for (i = 0; i < 4000u; i++) {
         g_cycle = i;
         if (g_irq_arm && !g_irq_raised) {
@@ -244,6 +244,66 @@ static int serve_guest(const char *bin, char *const *argv, int expect_rc)
 
 static int write_file(const char *path, const uint8_t *buf, size_t len);
 static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len);
+
+/* A2-1596: external .wmod session — arm, load from a packed file, capture
+ * real 65C02 cycles while it is resident, list, exec, unload, drain. */
+static void packed_session(const char *bin, const char *wmod,
+                           const char *drained, const char *expected,
+                           const char *mod_id)
+{
+    static uint8_t expbuf[65584];
+    static uint8_t gotbuf[65584];
+    size_t elen = 0u, glen = 0u;
+    a2f_check_result_t res;
+    a2f_replay_stats_t st;
+
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"arm", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)wmod, NULL};
+        serve_guest(bin, a, 0);
+    }
+    fixture_run();
+    CHECK(a2f_capture_count(&g_svc.cap) > 64u);
+    CHECK(a2f_capture_serialize(&g_svc.cap, expbuf, sizeof(expbuf), &elen) == 0);
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"list", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)mod_id,
+                     (char *)"313233343536373839", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)mod_id, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"drain", (char *)drained, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"reset", NULL};
+        serve_guest(bin, a, 0);
+    }
+
+    CHECK(write_file(expected, expbuf, elen) == 0);
+    CHECK(read_file(drained, gotbuf, sizeof(gotbuf), &glen) == 0);
+    CHECK(glen == elen && elen > 0u && memcmp(gotbuf, expbuf, elen) == 0);
+    res = a2f_trace_check(gotbuf, glen, NULL, &st);
+    CHECK(res.code == A2F_CHECK_OK);
+    CHECK(st.rti_fetches == 1u && st.irq_to_rti_valid == 1);
+}
 
 /* --- combined WSP_SVC_MOD + WSP_SVC_TRACE device (A2-1593) --------------
  * One proto, both services: the bridge hook is captured from
@@ -407,7 +467,8 @@ int main(int argc, char **argv)
     uint32_t i;
 
     if (argc < 3) {
-        fprintf(stderr, "usage: host_trace_device <wpuctl-binary> <outdir>\n");
+        fprintf(stderr, "usage: host_trace_device <wpuctl-binary> <outdir>"
+                        " [sum.wmod [bad.wmod [big.wmod]]]\n");
         return 2;
     }
     bin = argv[1];
@@ -505,6 +566,32 @@ int main(int argc, char **argv)
         combined_session(bin, c1d, c1e, "0xA250");
         device_init_combined();
         combined_session(bin, c2d, c2e, "0xA250");
+    }
+
+    /* 6. External .wmod sessions (A2-1596): packed file -> WSP_SVC_MOD
+     * load/list/exec while the capture runs; two runs must be identical.
+     * argv[4]/argv[5] are corrupt/oversize fixtures that must be
+     * refused by the guest with a clean nonzero exit. */
+    if (argc >= 5) {
+        char p1d[512], p1e[512], p2d[512], p2e[512];
+        snprintf(p1d, sizeof(p1d), "%s/packed1.a2tr", outdir);
+        snprintf(p1e, sizeof(p1e), "%s/packed1.expected.a2tr", outdir);
+        snprintf(p2d, sizeof(p2d), "%s/packed2.a2tr", outdir);
+        snprintf(p2e, sizeof(p2e), "%s/packed2.expected.a2tr", outdir);
+        device_init_combined();
+        packed_session(bin, argv[3], p1d, p1e, "0xA250");
+        device_init_combined();
+        packed_session(bin, argv[3], p2d, p2e, "0xA250");
+        {
+            char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                         (char *)"load", (char *)argv[4], NULL};
+            serve_guest(bin, a, 1);
+        }
+        if (argc >= 6) {
+            char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                         (char *)"load", (char *)argv[5], NULL};
+            serve_guest(bin, a, 1);
+        }
     }
 
     printf("host_trace_device: %d checks, %d failures\n", checks, failures);
