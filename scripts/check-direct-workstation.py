@@ -610,10 +610,13 @@ st, sc = run(disk, '--save', saved, *on_items([
 q0, q1, q2 = (ps_rows(saved, '/var/log/q%d' % i) for i in range(3))
 check(has_cmd(q0, 'sleep 3000') and not has_cmd(q0, 'sleep 3001'),
       'tty2 shell is up; tty1 has its job', show(q0))
+# A2-1569: an empty /var/log/s1 is a check failure, not an IndexError.
+s1 = guest_text(saved, '/var/log/s1')
+st1 = s1[0] if s1 else ''
 check(has_cmd(q1, 'sleep 3000') and not has_cmd(q1, 'sleep 3001') and
-      guest_text(saved, '/var/log/s1')[0] not in ('st=0', ''),
+      st1 not in ('st=0', ''),
       '^C on tty2 stopped its sleep (status %s) and left the one on tty1' %
-      guest_text(saved, '/var/log/s1')[0], show(q1))
+      st1, show(q1))
 check(not has_cmd(q2, 'sleep 3000') and has_cmd(q2, 'msh -i'),
       '^C on tty1 stopped its sleep; the tty2 shell is still there', show(q2))
 sane(st, sc, 'two consoles')
