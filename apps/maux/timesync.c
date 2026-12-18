@@ -27,6 +27,7 @@
 #include <cogs_port.h>
 #include <kstat.h>
 #include <maux.h>
+#include <offload.h>          /* A2-1768: WOZIX_NO_OFFLOAD */
 #include <net.h>
 #include <stdio.h>
 #include <resolve.h>
@@ -184,6 +185,18 @@ int main(int argc, char *argv[])
             usage();
             return 2;
         }
+    }
+    /* A2-1768: WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 turn the card path
+     * off.  --cogs then falls back to the network NTP path when a host is
+     * given (the 65C02 equivalent, for matched A/B timing), and refuses
+     * with a reason when there is nothing to fall back to. */
+    if (use_cogs && !maux_offload_enabled()) {
+        if (!host || want_sntp) {
+            fputs("timesync: --cogs is off (WOZIX_NO_OFFLOAD); give a host for network time\n",
+                  stderr);
+            return 1;
+        }
+        use_cogs = 0;
     }
     if (!host && (!use_cogs || want_sntp)) {
         usage();
