@@ -163,3 +163,5 @@ pub mod direct_pty_console;
 pub mod tinyfmt_wave10;
 pub mod cycle_service_top;
 pub mod ed_lc_bench;
+pub mod pty_pair0;
+pub mod tinyfmt_net_wave11;
