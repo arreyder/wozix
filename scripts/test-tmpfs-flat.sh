@@ -2,11 +2,12 @@
 # test-tmpfs-flat.sh -- A2-1251: HOST test + audit of the flat Bank-58 tmpfs
 # that backs /tmp and /var/run.
 #
-# `mkdir /tmp/a2t` fails on real silicon ("mkdir: cannot create /tmp/a2t")
-# while `mkdir /a2t_m` on the Minix volume succeeds.  Root cause: the tmpfs
-# is a FLAT 32-entry name table with no subdirectories, and its $C0 CREATE
-# handler refuses a directory create with ACCESS ($4E) -- a kernel (Bank 58)
-# limitation, not a userland bug.  This gate:
+# `mkdir /tmp/a2t` failed on real silicon ("mkdir: cannot create /tmp/a2t")
+# while `mkdir /a2t_m` on the Minix volume succeeded: the tmpfs is a FLAT
+# 32-entry name table, and its $C0 CREATE handler refused a directory create
+# with ACCESS ($4E).  A2-1820 adds ONE level of directories inside the flat
+# table (a DIRF entry; its files are named "dir/file"), which is what
+# `mktemp -d` and `mkdir /tmp/x` need.  This gate:
 #   1. runs the REAL tmpfs backend (os/maux/direct/tmpfs/dispatch.c) on the
 #      host against a Main-RAM model and checks that contract;
 #   2. audits the front-end chain: pdos.c routes /tmp and /var/run to Bank 58
@@ -90,13 +91,16 @@ if m:
     check(not re.search(r"\b(parent|child|dir_ino|subdir)\b", body),
           "no parent/child link in an entry")
 
-# the $C0 CREATE handler refuses a directory create with ACCESS
+# A2-1820: the $C0 CREATE handler makes ONE level of directories: a
+# directory create (FTYPE_DIR or STYP_DIR) at the mount root becomes a DIRF
+# entry, and one inside a directory is refused with ACCESS -- the table
+# stays flat ("dir/file" names), there is still no parent/child link.
 check(re.search(r"args\[4\] == 0x0f \|\| args\[7\] == 0x0d", t) is not None,
-      "CREATE rejects FTYPE_DIR/STYP_DIR")
-check(re.search(r"if \(args\[4\] == 0x0f \|\| args\[7\] == 0x0d\)\s*\n\s*return ACCESS;", t)
-      is not None, "the directory CREATE returns ACCESS ($4E)")
-check("mkdir" not in t and "MKDIR" not in t,
-      "the backend has no mkdir opcode at all")
+      "CREATE recognises FTYPE_DIR/STYP_DIR")
+check(re.search(r"if \(parent != root\)[^\n]*\n\s*return ACCESS;", t) is not None,
+      "a directory create below the top level returns ACCESS ($4E)")
+check("vacant->mode = DIRF | 0755;" in t, "a top-level directory create makes a DIRF entry")
+check("if (dir && file_count(entry))" in t, "rmdir refuses a non-empty directory")
 
 # only /tmp and /var/run are this backend's mounts
 check('strncmp(p, "/tmp", 4)' in t and 'strncmp(p, "/var/run", 8)' in t,

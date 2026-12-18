@@ -21,7 +21,8 @@ static void zero_bytes(uint8_t *bytes, unsigned length)
 }
 
 enum { ROOT_FS = 0x01, BAD_REF = 0x43, MISSING = 0x46, DUP = 0x47,
-       FULL = 0x48, EOF_CODE = 0x4c, ACCESS = 0x4e, PARAM = 0x53 };
+       FULL = 0x48, EOF_CODE = 0x4c, ACCESS = 0x4e, PARAM = 0x53,
+       NOTDIR = 0xec, NOTEMPTY = 0xee };    /* pdos.c E_NOTDIR / E_NOTEMPTY */
 
 static struct entry {
     char name[31];
@@ -54,17 +55,48 @@ static struct entry roots[2] = {
     {.mode = 0755, .mount = 1},
 };
 
-static unsigned file_count(uint8_t mount)
+/* A2-1820: one level of directories.  The table stays flat: a directory
+ * is an entry with DIRF in its mode, and a file inside it is the entry
+ * named "dir/file".  The two mount roots are directories too.  This is what
+ * `mktemp -d` (and any `mkdir /tmp/x`) needs; deeper trees stay refused. */
+#define DIRF 0x4000u
+
+static bool is_root(const struct entry *e)
+{
+    return e == &roots[0] || e == &roots[1];
+}
+
+static bool is_dir(const struct entry *e)
+{
+    return is_root(e) || (e->mode & DIRF);
+}
+
+static bool in_scope(const struct entry *d, const struct entry *f)
+{
+    if (!f->name[0] || f->mount != d->mount)
+        return false;
+    if (is_root(d))
+        return !strchr(f->name, '/');
+    size_t n = strlen(d->name);
+    return !strncmp(f->name, d->name, n) && f->name[n] == '/';
+}
+
+static const char *leaf(const struct entry *d, const struct entry *f)
+{
+    return is_root(d) ? f->name : f->name + strlen(d->name) + 1;
+}
+
+static unsigned file_count(const struct entry *d)
 {
     unsigned count = 0;
     for (unsigned i = 0; i < 32; ++i)
-        count += files[i].name[0] && files[i].mount == mount;
+        count += in_scope(d, &files[i]);
     return count;
 }
 
-static unsigned dir_size(uint8_t mount)
+static unsigned dir_size(const struct entry *d)
 {
-    return (file_count(mount) + 13) / 13 * 512;
+    return (file_count(d) + 13) / 13 * 512;
 }
 
 static uint8_t access_of(const struct entry *entry)
@@ -103,7 +135,7 @@ static void make_directory(struct entry *root, unsigned block)
 {
     zero_bytes(dir_block, sizeof dir_block);
     dir_block[0] = block;
-    if ((block + 1) * 512 < dir_size(root->mount))
+    if ((block + 1) * 512 < dir_size(root))
         dir_block[2] = block + 2;
     unsigned slot = 0, skip = block ? 13 * block - 1 : 0;
     if (!block) {
@@ -112,19 +144,26 @@ static void make_directory(struct entry *root, unsigned block)
         head[0x1e] = access_of(root);
         head[0x1f] = 39;
         head[0x20] = 13;
-        head[0x21] = file_count(root->mount);
+        head[0x21] = file_count(root);
         ++slot;
     }
     for (unsigned i = 0; i < 32 && slot < 13; ++i) {
         struct entry *entry = &files[i];
-        if (!entry->name[0] || entry->mount != root->mount)
+        if (!in_scope(root, entry))
             continue;
         if (skip) {
             --skip;
             continue;
         }
         uint8_t *item = dir_block + 4 + 39 * slot++;
-        directory_entry(item, entry->name, entry->size <= 512 ? 1 : 2);
+        if (entry->mode & DIRF) {
+            directory_entry(item, leaf(root, entry), 0x0d);
+            item[0x10] = 0x0f;
+            item[0x1e] = access_of(entry);
+            item[0x11] = i + 3;
+            continue;
+        }
+        directory_entry(item, leaf(root, entry), entry->size <= 512 ? 1 : 2);
         item[0x10] = entry->mode & 0111 ? 6 : 4;
         item[0x11] = i + 3;
         item[0x13] = (entry->size + 511) >> 9;
@@ -211,7 +250,7 @@ static bool may_remove(const struct entry *root, const struct entry *entry)
 
 static uint8_t names(uint8_t cmd, uint16_t list)
 {
-    struct entry *root, *entry = 0, *vacant = 0, *dest = 0;
+    struct entry *root, *parent, *entry = 0, *vacant = 0, *dest = 0;
     const char *name = path, *target = second;
 
     if (b59_copy_in(0, prefix, 0x0820, sizeof prefix))
@@ -228,12 +267,27 @@ static uint8_t names(uint8_t cmd, uint16_t list)
     }
     if (!root)
         return ROOT_FS;
+    parent = root;
     bool dir = !*name || !strcmp(name, ".");
     if (dir)
         entry = root;
     else {
-        if (strchr(name, '/'))
-            return MISSING;
+        const char *slash = strchr(name, '/');
+        if (slash) {                    /* A2-1820: "dir/leaf", one level */
+            size_t n = (size_t)(slash - name);
+            if (!slash[1] || strchr(slash + 1, '/') || n >= sizeof files[0].name)
+                return MISSING;
+            parent = 0;
+            for (unsigned i = 0; i < 32; ++i)
+                if (files[i].name[0] && files[i].mount == root->mount &&
+                    (files[i].mode & DIRF) && !strncmp(files[i].name, name, n) &&
+                    !files[i].name[n]) {
+                    parent = &files[i];
+                    break;
+                }
+            if (!parent)
+                return MISSING;
+        }
         for (unsigned i = 0; i < 32; ++i) {
             mx_irq_gap();
             if (!files[i].name[0]) {
@@ -245,10 +299,12 @@ static uint8_t names(uint8_t cmd, uint16_t list)
             }
         }
     }
+    if (entry && is_dir(entry))
+        dir = true;
     if (cmd == 0xc0) {
         if (entry)
             return DUP;
-        if (!allowed(root, 3))
+        if (!allowed(parent, 3))
             return ACCESS;
         if (strlen(name) >= sizeof files[0].name)
             return PARAM;
@@ -256,12 +312,16 @@ static uint8_t names(uint8_t cmd, uint16_t list)
             return FULL;
         if (b59_copy_in(0, args, list, 12))
             return PARAM;
-        if (args[4] == 0x0f || args[7] == 0x0d)
-            return ACCESS;
         vacant->mount = root->mount;
-        vacant->mode = args[3] & 2 ? 0644 : 0444;
-        if (args[4] == 6 || args[4] == 0xff)
-            vacant->mode |= 0111;
+        if (args[4] == 0x0f || args[7] == 0x0d) {
+            if (parent != root)         /* one level of directories */
+                return ACCESS;
+            vacant->mode = DIRF | 0755;
+        } else {
+            vacant->mode = args[3] & 2 ? 0644 : 0444;
+            if (args[4] == 6 || args[4] == 0xff)
+                vacant->mode |= 0111;
+        }
         vacant->uid = uid;
         vacant->gid = gid;
         strcpy(vacant->name, name);
@@ -269,18 +329,37 @@ static uint8_t names(uint8_t cmd, uint16_t list)
     }
     if (!entry)
         return MISSING;
+    if (cmd == 0xc6) {                  /* A2-1820: SET_PREFIX (cd) */
+        if (!dir)
+            return NOTDIR;
+        size_t n = strlen(path);        /* read_path: absolute, ".." folded */
+        if (n + 2 > sizeof prefix)
+            return 0x40;
+        strcpy(prefix, path);
+        if (prefix[n - 1] != '/') {
+            prefix[n++] = '/';
+            prefix[n] = 0;
+        }
+        return b59_copy_out(0, 0x0820, prefix, n + 1) ? PARAM : 0;
+    }
     if (cmd == 0xc2) {
-        if (dir || !may_remove(root, entry))
+        if (dir || !may_remove(parent, entry))
             return ACCESS;
-        if (!*target || !strcmp(target, ".") || !strcmp(target, "..") ||
-            strchr(target, '/') || strlen(target) >= sizeof entry->name)
+        {   /* A2-1820: same directory only -- target's "dir/" must match */
+            size_t pre = is_root(parent) ? 0 : strlen(parent->name) + 1;
+            if (strncmp(target, name, pre) || strchr(target + pre, '/'))
+                return PARAM;
+            if (!target[pre] || !strcmp(target + pre, ".") || !strcmp(target + pre, ".."))
+                return PARAM;
+        }
+        if (strlen(target) >= sizeof entry->name)
             return PARAM;
         if (!strcmp(name, target))
             return 0;
         for (unsigned i = 0; i < 32; ++i) {
             mx_irq_gap();
             if (files[i].mount == root->mount && !strcmp(files[i].name, target)) {
-                if (!may_remove(root, &files[i]))
+                if ((files[i].mode & DIRF) || !may_remove(parent, &files[i]))
                     return ACCESS;
                 for (unsigned j = 0; j < 8; ++j)
                     if (handles[j].entry == &files[i])
@@ -294,10 +373,12 @@ static uint8_t names(uint8_t cmd, uint16_t list)
         return 0;
     }
     if (cmd == 0xc1) {
-        if (dir || !may_remove(root, entry))
+        if (is_root(entry) || !may_remove(parent, entry))
             return ACCESS;
+        if (dir && file_count(entry))   /* A2-1820: rmdir needs it empty */
+            return NOTEMPTY;
         for (unsigned i = 0; i < 8; ++i)
-            if (handles[i].entry == entry && !handles[i].dir)
+            if (handles[i].entry == entry)
                 return ACCESS;
         resize(entry, 0);
         entry->name[0] = 0;
@@ -313,11 +394,11 @@ static uint8_t names(uint8_t cmd, uint16_t list)
         args[0] = access_of(entry);
         args[1] = dir ? 0x0f : entry->mode & 0111 ? 6 : 4;
         args[4] = dir ? 0x0d : 1;
-        args[5] = dir ? dir_size(root->mount) >> 9 : (entry->size + 511) >> 9;
+        args[5] = dir ? dir_size(entry) >> 9 : (entry->size + 511) >> 9;
         return b59_copy_out(0, list + 3, args, 15) ? PARAM : 0;
     }
     if (cmd == 0xc3 || cmd == 0xd8) {
-        if (dir || (uid && uid != entry->uid))
+        if (is_root(entry) || (uid && uid != entry->uid))
             return ACCESS;
         if (b59_copy_in(0, args, list, 14))
             return PARAM;
@@ -327,7 +408,7 @@ static uint8_t names(uint8_t cmd, uint16_t list)
             if (uid && (args[3] & 2))
                 return ACCESS;
             if (args[3] & 1)
-                entry->mode = get16(args + 4) & 0777;
+                entry->mode = (get16(args + 4) & 0777) | (entry->mode & DIRF);
             if (args[3] & 2)
                 entry->uid = get16(args + 6);
             if (args[3] & 4)
@@ -383,7 +464,7 @@ static uint8_t by_handle(uint8_t cmd, uint16_t list)
     }
     if (cmd == 0xcd)
         return 0;
-    uint16_t size = h->dir ? dir_size(entry->mount) : entry->size;
+    uint16_t size = h->dir ? dir_size(entry) : entry->size;
     if (cmd == 0xce) {
         h->pos = get24(args + 2);
         return 0;

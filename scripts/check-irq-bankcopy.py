@@ -21,6 +21,13 @@ masked except inside its MLI windows, which raise K_NOSWITCH, so with
 K_NOSWITCH clear no kernel BankCopy can be in flight.  The tick hook
 (K_TICK_HOOK) is called BEFORE that test, so it stays a root.
 
+A2-1820 also checks the invariant those rules rest on -- THE KERNEL RUNS
+MASKED: every `cli` in the staged kernel must either sit in a K_NOSWITCH-
+raised region (straight-line before it, with no unconditional transfer in
+between: `inc K_NOSWITCH`, or `lda #n` + `sta K_NOSWITCH` with n != 0) or
+be the explicit interrupt window `cli` / `nop` / `nop` / `sei` (tty.s).  The
+unstaged CSEG band ($E000-$FEFF, assembled for split_kseg only) is skipped.
+
 The call graph is check-dead-code.py's (comment-stripped tokens, local
 labels, fall-through and same-address aliases, KSEG_CALL/B1_CALL `da`
 operands).
@@ -111,6 +118,53 @@ def guarded_sites(records):
                     out.add((f, i, m.group(2)))
                 break
     return out
+
+
+def cli_audit(records):
+    """[(file, line, why)] for every `cli` that breaks the masked-kernel rule."""
+    bad, ok = [], 0
+    code = [(i, r) for i, r in enumerate(records) if r[2] == 'Code']
+    pos = {i: k for k, (i, _r) in enumerate(code)}
+    def src(r):
+        return (dc.strip_comment(dc.source_of(r[5])) or '').strip()
+    def mnem(r):
+        t = src(r).split()
+        if t and dc.is_label_line(src(r)):
+            t = t[1:]
+        return t[0].lower() if t else ''
+    for k, (i, r) in enumerate(code):
+        if mnem(r) != 'cli':
+            continue
+        if 0xE000 <= r[4] < 0xFF00:          # unstaged CSEG
+            continue
+        nxt = [mnem(code[k + d][1]) for d in (1, 2, 3) if k + d < len(code)
+               and code[k + d][1][0] == r[0]]
+        if nxt[:3] == ['nop', 'nop', 'sei']:
+            ok += 1
+            continue
+        raised = False
+        for d in range(1, 16):
+            if k - d < 0 or code[k - d][1][0] != r[0]:
+                break
+            sj = src(code[k - d][1])
+            if UNCOND.match(sj):
+                break
+            if re.search(r'\binc\s+K_NOSWITCH\b', sj):
+                raised = True
+                break
+            if re.search(r'\bsta\s+K_NOSWITCH\b', sj) and k - d - 1 >= 0:
+                prev = src(code[k - d - 1][1])
+                mv = re.search(r'\blda\s+#\$?([0-9A-Fa-f]+)', prev)
+                if mv and int(mv.group(1), 16 if '$' in prev else 10):
+                    raised = True
+                break
+            if re.search(r'\bstz\s+K_NOSWITCH\b', sj):
+                break
+        if raised:
+            ok += 1
+        else:
+            bad.append((r[0].split('/')[-1], r[1], src(r)))
+    return ok, bad
 
 
 def analyze(listing):
@@ -207,8 +261,10 @@ def analyze(listing):
                 p.append(x)
                 x = par[x]
             paths.append((hook, list(reversed(p))))
+    cli_ok, cli_bad = cli_audit(records)
     return {'roots': roots, 'cut': sorted(cut), 'paths': paths,
-            'has_target': TARGET in labels, 'gated_hooks': gated_hooks}
+            'has_target': TARGET in labels, 'gated_hooks': gated_hooks,
+            'cli_ok': cli_ok, 'cli_bad': cli_bad}
 
 
 def report(r, stream=sys.stdout):
@@ -219,7 +275,11 @@ def report(r, stream=sys.stdout):
         print('  K_NOSWITCH-gated hooks (not IRQ roots): %s' % ', '.join(r['gated_hooks']), file=stream)
     for hook, p in r['paths']:
         print('  FAIL unguarded IRQ path (%s): %s' % (hook, ' -> '.join(p)), file=stream)
-    ok = r['has_target'] and r['roots'] and not r['paths']
+    print('  cli audit: %d cli in K_NOSWITCH regions or the cli/nop/nop/sei window, %d unguarded'
+          % (r['cli_ok'], len(r['cli_bad'])), file=stream)
+    for f, line, txt in r['cli_bad']:
+        print('  FAIL unguarded cli: %s line %d: %s' % (f, line, txt), file=stream)
+    ok = r['has_target'] and r['roots'] and not r['paths'] and not r['cli_bad']
     print('check-irq-bankcopy: %s' % ('PASS' if ok else 'FAIL'), file=stream)
     return 0 if ok else 1
 
@@ -257,6 +317,19 @@ def _fixture(guarded):
     ]
 
 
+def _cli_fixture(bare):
+    body = [('Code', 3, 'inc   K_NOSWITCH'), ('Code', 1, 'cli'), ('Code', 3, 'jsr   MLI'),
+            ('Code', 1, 'sei'), ('Code', 3, 'stz   K_NOSWITCH'),
+            ('Code', 1, 'cli'), ('Code', 1, 'nop'), ('Code', 1, 'nop'), ('Code', 1, 'sei'),
+            ('Code', 2, 'lda   #1'), ('Code', 3, 'sta   K_NOSWITCH'), ('Code', 1, 'cli'),
+            ('Code', 1, 'sei'), ('Code', 3, 'stz   K_NOSWITCH')]
+    if bare:
+        body += [('Code', 1, 'cli'), ('Code', 3, 'jsr   WORK'), ('Code', 1, 'sei')]
+    return _fixture(True) + [('proc.s', 'MLI_CALLS', body + [('Code', 1, 'rts')]),
+                             ('proc.s', 'MLI', [('Code', 1, 'rts')]),
+                             ('proc.s', 'WORK', [('Code', 1, 'rts')])]
+
+
 def self_test():
     fails = []
     with tempfile.TemporaryDirectory(prefix='a2-irqbc-') as tmp:
@@ -274,12 +347,25 @@ def self_test():
                 fails.append('unguarded TICK -> POLL -> HISTSAVE -> BankCopy not caught')
             if guarded and ('TICK', 'POLL') not in [tuple(c) for c in r['cut']]:
                 fails.append('the guarded TICK->POLL edge was not cut')
+    with tempfile.TemporaryDirectory(prefix='a2-irqcli-') as tmp:
+        for bare in (False, True):
+            p = os.path.join(tmp, 'c%d_Output.txt' % bare)
+            _listing(_cli_fixture(bare), p)
+            r = analyze(p)
+            if r['cli_ok'] != 3:
+                fails.append('cli audit: %d of 3 guarded/window cli recognised (bare=%s)'
+                             % (r['cli_ok'], bare))
+            if bare and len(r['cli_bad']) != 1:
+                fails.append('cli audit: the bare cli was not caught (%s)' % r['cli_bad'])
+            if not bare and r['cli_bad']:
+                fails.append('cli audit: false positive %s' % r['cli_bad'])
     for f in fails:
         print('check-irq-bankcopy: SELF-TEST FAIL ' + f)
     if not fails:
         print('check-irq-bankcopy: SELF-TEST PASS (unguarded hook->poll->BankCopy caught; '
               'K_BC_BUSY-guarded call site cut; a call behind an unrelated bne stays '
-              'unguarded; unrelated hook callee clean)')
+              'unguarded; unrelated hook callee clean; cli audit: inc/sta K_NOSWITCH '
+              'regions and the cli/nop/nop/sei window pass, a bare cli fails)')
     return 1 if fails else 0
 
 

@@ -248,7 +248,11 @@ static mx_inode_t node;
  * A2-1568: RC_NEG in ino latches a missing path (negative cache) with the
  * same 28-char path limit; drop_paths() clears it with the positives, so
  * every mutating VFS call still flushes it. */
-#define RC_LEN 28
+#define RC_LEN 27   /* A2-1820: 28 -> 27 (4 B of BSS) for the tmpfs cd
+                     * copy-back in tmpfs_route: Bank 59 keeps its 16 B
+                     * below the fixed page.  A 26-character path is no
+                     * longer cached; the cache is a speed-up only, and an
+                     * uncached path goes to mx_lookup as before. */
 #define RC_SLOTS 4
 #define RC_NEG 0xFFFF
 struct resolved_path {
@@ -1276,11 +1280,15 @@ static NOINLINE uint8_t tmpfs_route(uint8_t cmd)
         return E_CALL;
     if (cmd >= 0xCA && cmd <= 0xD1)
         return (uint8_t)(arg[1] - 0x10) < 8 ? tmpfs_execute(cmd) : E_CALL;
-    if (cmd == 0xC5 || cmd == 0xC6 || cmd == 0xC7 || cmd == 0xC9)
+    if (cmd == 0xC5 || cmd == 0xC7 || cmd == 0xC9)   /* A2-1820: $C6 too */
         return E_CALL;
     if (pd_cout(0x0820, pd.prefix, sizeof pd.prefix))
         return E_PARAM;
-    return tmpfs_execute(cmd);
+    cmd = tmpfs_execute(cmd);
+    /* A2-1820: a SET_PREFIX into a tmpfs directory leaves the new, normalised
+     * "/.../" prefix at $0820; every other call leaves it as handed over. */
+    pd_cin((uint8_t *)pd.prefix, 0x0820, sizeof pd.prefix);
+    return cmd;
 }
 #endif
 

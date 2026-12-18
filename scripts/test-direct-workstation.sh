@@ -142,6 +142,9 @@ stage_sim() {
 stage_boot() {
     timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
         "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT" --tmpfs
+    # A2-1820: directories under the tmpfs /tmp (mkdir, mktemp -d, rmdir)
+    timeout 1000 python3 -I -B scripts/check-tmp-mkdir-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/tmpdir" "$W/ws.hdv"
 }
 
 stage_ssc() {
