@@ -2445,3 +2445,16 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   `firmware/wpu-fpga/include/a2fpga_trace.h` (`a2trace_v1` magic/header/
   record size behind the 31-record chunk budget), and `apps/maux/wpuctl_core.h`
   (`WCTL_CAP_TRACE`, status-parse length gate, trace constants). 12 mutants.
+
+## A2-1599 slice (`wpu_pack_and_slots_contract` ROCK-121)
+
+- **`wpu_pack_and_slots_contract` (`src/wpu_pack_and_slots.rs`)**: pins
+  A2-1596/A2-1597 (`5a56bb3a`) `firmware/wpu-runtime/src/wpu_pack.c`
+  (verified pack/inspect, bounded read, magic/crc/truncated/oversize
+  bad fixtures), `include/wpu_refmod.h` (shared sum/xor/crc32 images,
+  72 B, fuel 1000), `src/wpu_rp2350_bridge.c` + `include/wpu_rp2350_bridge.h`
+  (`WPU_BRIDGE_SLOTS=3`, in-place duplicate replacement, first-empty,
+  round-robin eviction), and `src/wpu_bench.c` (64/256/1024/4096 sizes,
+  smoke 64/256, `fuel_used = 1000 - fuel_left`). 12 mutants. Also pins
+  the `pin_tree` probe-all hardening (candidate trees must match every
+  pinned file before acceptance; drifted sibling falls back in one step).

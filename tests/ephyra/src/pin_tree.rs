@@ -34,6 +34,15 @@ fn probe_ok(root: &Path, probe: &PinFile) -> bool {
     sha256_file(&root.join(probe.rel)) == probe.sha
 }
 
+/// Probe-all (A2-1599): a candidate tree is accepted only when **every**
+/// pinned file exists with its pinned SHA-256. A sibling worktree that
+/// drifted on a later file (first file still matching) is rejected in
+/// the same step and resolution falls through to git materialization,
+/// instead of returning a mixed tree that fails pins only later.
+fn probe_all(root: &Path, files: &[PinFile]) -> bool {
+    !files.is_empty() && files.iter().all(|f| sha256_file(&root.join(f.rel)) == f.sha)
+}
+
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
@@ -149,7 +158,7 @@ pub fn resolve_with(
     cands.push(root.clone());
     let mut tried = Vec::new();
     for p in cands {
-        if probe_ok(&p, probe) {
+        if probe_all(&p, files) {
             return Ok(p);
         }
         tried.push(p.display().to_string());
@@ -243,7 +252,7 @@ pub fn materialize_from_git(rev: &str, files: &[PinFile]) -> Result<PathBuf, Str
 }
 
 /// Explicit-revision resolution (A2-1419/A2-1420 callers): the first
-/// candidate whose probe matches wins, else materialize from `rev`.
+/// candidate whose probe-all matches wins, else materialize from `rev`.
 pub fn resolve_pinned_tree(
     candidates: &[PathBuf],
     rev: &str,
@@ -256,7 +265,7 @@ pub fn resolve_pinned_tree(
     }
     let mut tried = Vec::new();
     for c in candidates {
-        if probe_ok(c, probe) {
+        if probe_all(c, files) {
             return Ok(c.clone());
         }
         tried.push(c.display().to_string());
@@ -342,6 +351,45 @@ mod tests {
         for f in PTY_FILES {
             assert_eq!(sha256_file(&forced.join(f.rel)), f.sha, "{}", f.rel);
         }
+    }
+
+    #[test]
+    fn drifted_sibling_falls_back_in_one_step() {
+        // A2-1599 probe-all: a candidate whose FIRST pinned file matches
+        // but a later file drifted must be rejected in the same step and
+        // resolution must fall through to git materialization (never
+        // return the mixed tree, which used to fail pins only later).
+        let root = crate::driver::root();
+        let pin = git_tree_for(&root, PTY_FILES).expect("extract");
+        let fake = std::env::temp_dir().join(format!(
+            "a2-ephyra-drifted-sibling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&fake);
+        for (i, f) in PTY_FILES.iter().enumerate() {
+            let dst = fake.join(f.rel);
+            std::fs::create_dir_all(dst.parent().expect("parent")).expect("parent dir");
+            if i == 0 {
+                std::fs::copy(pin.join(f.rel), &dst).expect("probe copy");
+            } else if i == 1 {
+                std::fs::write(&dst, b"drifted sibling bytes\n").expect("drift write");
+            } else {
+                std::fs::copy(pin.join(f.rel), &dst).expect("copy");
+            }
+        }
+        assert!(probe_ok(&fake, &PTY_FILES[0]), "probe file alone matches");
+        assert!(!probe_all(&fake, PTY_FILES), "probe-all must reject the drifted tree");
+        let resolved = resolve_pinned_tree(
+            &[fake.clone()],
+            "4d6c3552b18e3b4e5fc6bc1848f0cab656362e2b",
+            PTY_FILES,
+        )
+        .expect("one-step fallback to git materialization");
+        assert_ne!(resolved, fake, "drifted sibling must not be returned");
+        for f in PTY_FILES {
+            assert_eq!(sha256_file(&resolved.join(f.rel)), f.sha, "{}", f.rel);
+        }
+        let _ = std::fs::remove_dir_all(&fake);
     }
 
     #[test]

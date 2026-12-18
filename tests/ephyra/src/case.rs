@@ -23446,3 +23446,56 @@ fn mutate_wtw(c: &WtwCase, g: &mut Source) -> WtwCase {
 pub fn wtw_gen() -> impl ephyra::Gen<Value = WtwCase> { gen_wtw.with_shrink(shrink_wtw).with_mutate(mutate_wtw).boxed() }
 pub fn wtw_shrink_candidates(c: &WtwCase) -> Vec<WtwCase> { let mut v = Vec::new(); let _ = shrink_wtw(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
+/// Upper bound on inputs per `WpsCase` (ROCK-121, A2-1599).
+pub const WPS_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WpsInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl WpsInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WpsCase { pub inputs: Vec<WpsInput> }
+impl WpsCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WPS_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn wps_witness_inputs() -> Vec<WpsInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(WpsInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn wps_input(g: &mut Source) -> WpsInput { let k = g.int(0u32..4) as u8; WpsInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_wps(g: &mut Source) -> WpsCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wps_witness_inputs(); } else {
+        let n = g.int(1u32..=WPS_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wps_input(g)); }
+    }
+    inputs.truncate(WPS_MAX_INPUTS);
+    let c = WpsCase { inputs };
+    if c.in_support() { c } else { WpsCase { inputs: wps_witness_inputs() } }
+}
+fn shrink_wps(c: &WpsCase, visitor: &mut dyn FnMut(WpsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WpsCase, visitor: &mut dyn FnMut(WpsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wps(c: &WpsCase, g: &mut Source) -> WpsCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wps_input(g); }
+    else if m.inputs.len() < WPS_MAX_INPUTS { m.inputs.push(wps_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wps_gen() -> impl ephyra::Gen<Value = WpsCase> { gen_wps.with_shrink(shrink_wps).with_mutate(mutate_wps).boxed() }
+pub fn wps_shrink_candidates(c: &WpsCase) -> Vec<WpsCase> { let mut v = Vec::new(); let _ = shrink_wps(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
