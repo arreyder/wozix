@@ -139,6 +139,8 @@ use crate::case::{
     W13Case, w13_gen,
     W14Case, w14_gen,
     W15Case, w15_gen,
+    W16Case, w16_gen,
+    MpeCase, mpe_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2131,6 +2133,8 @@ find_arms! {
     "headroom_wave13_tui_sscstat_contract" => w13_gen(), W13Case, crate::wave13_tui_sscstat::run_w13_clean;
     "headroom_wave14_base64_cp_contract" => w14_gen(), W14Case, crate::wave14_base64cp::run_w14_clean;
     "headroom_wave15_jq_cron_w5100_contract" => w15_gen(), W15Case, crate::wave15_jq_cron::run_w15_clean;
+    "headroom_wave16_cogs_spflash_blkbench_contract" => w16_gen(), W16Case, crate::wave16_cogs_spflash::run_w16_clean;
+    "msh_prefix_env_export_contract" => mpe_gen(), MpeCase, crate::msh_prefix_env::run_mpe_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4889,7 +4893,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 159] = [
+const SLICES: [(&str, SliceFn); 161] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5049,6 +5053,8 @@ const SLICES: [(&str, SliceFn); 159] = [
     ("headroom_wave13_tui_sscstat_contract", run_w13_slice),
     ("headroom_wave14_base64_cp_contract", run_w14_slice),
     ("headroom_wave15_jq_cron_w5100_contract", run_w15_slice),
+    ("headroom_wave16_cogs_spflash_blkbench_contract", run_w16_slice),
+    ("msh_prefix_env_export_contract", run_mpe_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -10834,6 +10840,92 @@ fn run_w15_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("headroom_wave15_jq_cron_w5100_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_w16_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<W16Case>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_headroom_wave16_cogs_spflash_blkbench_contract", seed, budget), w16_gen(), |case: W16Case| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "w16_k0".into(), 1 => "w16_k1".into(), 2 => "w16_k2".into(), 3 => "w16_k3".into(), 4 => "w16_k4".into(), 5 => "w16_k5".into(), 6 => "w16_k6".into(), 7 => "w16_k7".into(), 8 => "w16_k8".into(), 9 => "w16_k9".into(), _ => "w16_k10".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wave16_cogs_spflash::run_w16_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wave16_cogs_spflash::w16_witness_case());
+    let modes = crate::wave16_cogs_spflash::W16_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wave16_cogs_spflash::run_w16(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wave16_cogs_spflash::run_w16(c, crate::wave16_cogs_spflash::W16Mut::Clean),
+            crate::wave16_cogs_spflash::run_w16(c, crate::wave16_cogs_spflash::W16Mut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("headroom_wave16_cogs_spflash_blkbench_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_mpe_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MpeCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_msh_prefix_env_export_contract", seed, budget), mpe_gen(), |case: MpeCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "mpe_k0".into(), 1 => "mpe_k1".into(), 2 => "mpe_k2".into(), _ => "mpe_k3".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::msh_prefix_env::run_mpe_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::msh_prefix_env::mpe_witness_case());
+    let modes = crate::msh_prefix_env::MPE_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::msh_prefix_env::run_mpe(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::msh_prefix_env::run_mpe(c, crate::msh_prefix_env::MpeMut::Clean),
+            crate::msh_prefix_env::run_mpe(c, crate::msh_prefix_env::MpeMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("msh_prefix_env_export_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_wsu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

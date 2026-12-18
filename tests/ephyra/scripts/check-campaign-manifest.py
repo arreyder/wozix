@@ -71,7 +71,8 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "cycle_opt_ed_and_lc_bench_contract", "pty_pair0_isolation_contract",
                      "headroom_tinyfmt_net_wave11_contract", "guest_fopen_raw_io_contract",
                      "headroom_wave13_tui_sscstat_contract", "headroom_wave14_base64_cp_contract",
-                     "headroom_wave15_jq_cron_w5100_contract",
+                     "headroom_wave15_jq_cron_w5100_contract", "headroom_wave16_cogs_spflash_blkbench_contract",
+                     "msh_prefix_env_export_contract",
                      "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 

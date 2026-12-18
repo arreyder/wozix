@@ -169,3 +169,5 @@ pub mod guest_fopen_raw;
 pub mod wave13_tui_sscstat;
 pub mod wave14_base64cp;
 pub mod wave15_jq_cron;
+pub mod wave16_cogs_spflash;
+pub mod msh_prefix_env;
