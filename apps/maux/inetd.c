@@ -31,6 +31,7 @@
 
 #include "cli_help.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <maux.h>
 #include <net.h>
 #include <signal.h>
@@ -493,7 +494,7 @@ int main(int argc, char *argv[])
      * $BF00, and check-tool-stack wants frame + 256. */
     static struct inetd_conf cfg;
     const char *err = 0;
-    FILE *f;
+    int fd;
     static char text[INETD_CONF_TEXT_MAX];
     size_t n;
 
@@ -511,13 +512,26 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
-    f = fopen(conf, "r");
-    if (!f) {
+    /* A2-1643: open/read, not fopen -- fopen mallocs a FILE + buffer, and
+     * the folded image leaves __heap_start at or past the 2 KiB soft-stack
+     * reserve, so malloc had no heap: fopen failed and inetd exited at
+     * boot (no port-23 listener). inetd now allocates nothing. */
+    fd = open(conf, O_RDONLY);
+    if (fd < 0) {
         fprintf(stderr, "inetd: cannot read %s\n", conf);
         return 1;
     }
-    n = fread(text, 1, sizeof text - 1, f);
-    fclose(f);
+    n = 0;
+    for (;;) {
+        ssize_t r = read(fd, text + n, sizeof text - 1 - n);
+
+        if (r <= 0)
+            break;
+        n += (size_t)r;
+        if (n >= sizeof text - 1)
+            break;
+    }
+    close(fd);
     text[n] = '\0';
     if (inetd_parse(text, &cfg, &err) != 0) {
         fprintf(stderr, "inetd: %s: %s\n", conf, err ? err : "parse error");
