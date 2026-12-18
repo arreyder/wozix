@@ -174,6 +174,7 @@ static struct a2mux_title titles[A2MUX_MAXWIN];
 static int renaming = -1;               /* index being renamed, else -1 */
 static int ever_attached;               /* a client has attached once */
 static int help_overlay;                /* A2-1604: ^A ? overlay shown */
+static int kill_confirm;                /* A2-1608: ^A k awaits y/N */
 static unsigned geom_seen;              /* attach geometry bytes read (A2-1600) */
 static unsigned char geom_bytes[A2MUX_ATTACH_GEOM_LEN];
 
@@ -201,15 +202,14 @@ A2MUX_LC static void usage(int fd)
     static const char text[] =
         "usage: a2mux [-e PREFIX] [-n MAXWIN] [-h|--help] [COMMAND [ARGS...]]\n"
         "       a2mux ls | a2mux attach [NAME] | a2mux kill NAME\n"
-        "       a2mux -S [NAME] [COMMAND...]   (create a detached session)\n"
+        "       a2mux -s NAME [COMMAND...] | a2mux new -s NAME [COMMAND...]\n"
         "  terminal multiplexer; prefix ^A (or -e e.g. ^B):\n"
         "  ^A c create  ^A n/p next/prev  ^A 0-3 switch  ^A w list\n"
-        "  ^A ? help    ^A d detach      ^A , rename window\n"
-        "  ^A ^A send a literal prefix\n"
-        "  windows run COMMAND (default /bin/msh) with TERM=vt100,\n"
-        "  COLUMNS=80, LINES=24\n"
+        "  ^A k kill window (y/N)       ^A , rename window\n"
+        "  ^A ? help    ^A d detach      ^A ^A send a literal prefix\n"
+        "  windows run COMMAND (default /bin/msh) with TERM=vt100\n"
         "  subcommands: ls (list), attach [NAME] (reattach, -a), kill NAME\n"
-        "  (SIGTERM the session server and reap its rendezvous file)\n";
+        "  -s/--name NAME names the session (1..16 of [A-Za-z0-9_.-])\n";
 
     (void)write(fd, text, sizeof(text) - 1);
 }
@@ -460,6 +460,19 @@ A2MUX_LC static void show_windows(void)
     write_all(out_fd, (const unsigned char *)status_buf, status_len);
 }
 
+/* A2-1608: `^A k` confirmation prompt. */
+static void show_confirm_kill(void)
+{
+    if (out_fd < 0)
+        return;
+    status_len = 0;
+    status_puts("Kill window ");
+    status_putd(core.active);
+    status_puts("? (y/N)");
+    status_puts("\r\n");
+    write_all(out_fd, (const unsigned char *)status_buf, status_len);
+}
+
 /* A2-1595: a concise keybinding help overlay (the `^A ?` binding). */
 A2MUX_LC static void show_help(void)
 {
@@ -468,8 +481,8 @@ A2MUX_LC static void show_help(void)
         "  ^A c  create a window        ^A n / ^A p  next / prev window\r\n"
         "  ^A 0-3 switch to window N    ^A w  list windows\r\n"
         "  ^A ,  rename the active window (CR commits, ESC cancels)\r\n"
+        "  ^A k  kill the active window (confirm y/N)\r\n"
         "  ^A d  detach (server stays)  ^A ^A  send a literal prefix\r\n"
-        "  ^A k  (session) a2mux kill NAME from outside\r\n"
         "  ^A ?  this help -- press any key to dismiss\r\n"
         "outside: a2mux ls | a2mux attach NAME | a2mux kill NAME\r\n";
 
@@ -712,6 +725,14 @@ static int feed_input(unsigned char byte)
         dismiss_overlay();
         return 0;
     }
+    if (kill_confirm) {                 /* A2-1608: y/N kill the window */
+        kill_confirm = 0;
+        if ((byte == 'y' || byte == 'Y') && core.active >= 0)
+            close_window(core.active, 0);
+        if (core.nwin > 0)
+            show_status();
+        return 0;
+    }
     if (renaming >= 0) {                /* A2-1600: editing a title */
         int r = a2mux_title_put(&titles[renaming], byte, "sh");
 
@@ -759,6 +780,13 @@ static int feed_input(unsigned char byte)
             renaming = core.active;
             a2mux_title_set(&titles[core.active], "");
             show_status();
+        }
+        break;
+    case A2MUX_ACT_KILLWIN:
+        flush_forward();
+        if (core.active >= 0) {
+            kill_confirm = 1;
+            show_confirm_kill();
         }
         break;
     case A2MUX_ACT_HELP:
@@ -1341,7 +1369,15 @@ A2MUX_LC static void wait_for_session(const char *name)
 
 static int do_session(void)
 {
-    pid_t pid = fork();
+    struct a2mux_sess s;
+    pid_t pid;
+
+    /* A2-1608: never clobber a live session with the same name. */
+    if (read_session(sess_name, &s) == 0 && sess_alive(&s)) {
+        puts_fd(2, "a2mux: session already exists (attach or kill it first)\r\n");
+        return 1;
+    }
+    pid = fork();
 
     if (pid < 0) {
         puts_fd(2, "a2mux: fork failed\r\n");
@@ -1537,13 +1573,20 @@ int a2mux_main(int argc, char **argv)
                 attach_name = "";
             break;
         }
-        if (!strcmp(a, "-S") || !strcmp(a, "--session")) {
+        if (!strcmp(a, "new")) {            /* A2-1608: create a session */
+            i++;
+            if (!session_name)
+                session_name = "main";
+            continue;
+        }
+        if (!strcmp(a, "-s") || !strcmp(a, "--name") ||
+            !strcmp(a, "-S") || !strcmp(a, "--session")) {
             i++;
             if (i < argc && argv[i][0] != '-')
                 session_name = argv[i++];
             else
                 session_name = "main";
-            break;
+            continue;
         }
         if (!strcmp(a, "--server")) {
             i++;

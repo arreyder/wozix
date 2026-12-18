@@ -325,7 +325,7 @@ static int count_fds(void)
 int main(void)
 {
     pid_t srv;
-    struct client c1, c2, c3, c4;
+    struct client c1, c2, c3, c4, c5;
     struct a2mux_sess s;
     char buf[512];
     int fd_base;
@@ -461,22 +461,62 @@ int main(void)
         check(!file_exists("dead1"), "ls prunes the dead session file");
     }
 
-    /* ---- teardown: end both windows ---- */
+    /* ---- A2-1608 teardown: ^A k kill window (cancel then confirm) ---- */
     c3 = spawn_client("s1", "132", "40");
     { struct cap cap = {{0}, 0};
       pump(c3.out, &cap, 4000);
       check(has(&cap, "READY-"), "reattach for teardown");
+      wr(c3.in, "\x01" "k", 2);
+      pump(c3.out, &cap, 1500);
+      check(has(&cap, "Kill window"), "^A k prompts for confirmation");
+      wr(c3.in, "n", 1);                /* cancel */
+      pump(c3.out, &cap, 1500);
+      { struct cap c2 = {{0}, 0};
+        wr(c3.in, "\x01" "w", 2);
+        pump(c3.out, &c2, 2000);
+        check(has(&c2, "windows:") && has(&c2, "1:"),
+              "^A k n cancels (window 1 stays)");
+      }
+      wr(c3.in, "\x01" "k", 2);
+      wr(c3.in, "y", 1);                /* confirm kill of window 1 */
+      pump(c3.out, &cap, 2000);
+      { struct cap c2 = {{0}, 0};
+        wr(c3.in, "\x01" "w", 2);
+        pump(c3.out, &c2, 2000);
+        check(has(&c2, "windows:") && !has(&c2, "1:"),
+              "^A k y kills the active window");
+      }
     }
-    wr(c3.in, "\x04", 1);              /* ^D ends active (window 1) */
-    usleep(700000);
-    wr(c3.in, "\x01" "0", 2);          /* back to window 0 */
-    usleep(300000);
-    wr(c3.in, "\x04", 1);
+    wr(c3.in, "\x04", 1);              /* ^D ends the remaining window 0 */
     check(wait_status(srv, 6000) >= 0, "server tears down on last window exit");
     check(!file_exists("s1"), "session file removed at teardown");
     (void)wait_status(c3.pid, 4000);
     close(c3.in);
     close(c3.out);
+
+    /* ---- A2-1608: named session + duplicate rejection ---- */
+    srv = spawn_server("mybox", SERVER_CMD);
+    usleep(150000);
+    c5 = spawn_client("mybox", 0, 0);
+    { struct cap cap = {{0}, 0};
+      pump(c5.out, &cap, 4000);
+      check(has(&cap, "READY-"), "named session mybox attached");
+    }
+    (void)run_ls(buf, sizeof(buf));
+    check(strstr(buf, "mybox") != 0, "ls lists the named session mybox");
+    { char *av[] = { "a2mux", "-s", "mybox", 0 };
+      int rc = run_a2mux(av, buf, sizeof(buf));
+      check(rc != 0 && strstr(buf, "already exists"),
+            "duplicate live name is rejected cleanly");
+    }
+    { char *av[] = { "a2mux", "kill", "mybox", 0 };
+      (void)run_a2mux(av, buf, sizeof(buf)); }
+    check(wait_status(srv, 6000) >= 0, "named session server exits on kill");
+    usleep(300000);
+    check(read_rec("mybox", &s) < 0, "named session record removed on kill");
+    close(c5.in);
+    close(c5.out);
+    (void)wait_status(c5.pid, 4000);
 
     /* ---- A2-1595: a2mux kill NAME ---- */
     srv = spawn_server("s2", SERVER_CMD);
@@ -499,6 +539,13 @@ int main(void)
     close(c4.in);
     close(c4.out);
     (void)wait_status(c4.pid, 4000);    /* the killed server EOFs the client */
+
+    /* ---- A2-1608: attach with no live sessions reports cleanly ---- */
+    { char *av[] = { "a2mux", "attach", 0 };
+      int rc = run_a2mux(av, buf, sizeof(buf));
+      check(rc != 0 && strstr(buf, "no sessions"),
+            "attach with no live sessions reports cleanly");
+    }
 
     /* ---- no leaked children / fds ---- */
     {

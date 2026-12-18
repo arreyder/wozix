@@ -193,10 +193,12 @@ int main(void)
     check(a2mux_name_ok("a.b-c_D9"), "name charset ok");
     check(!a2mux_name_ok(""), "empty name rejected");
     check(!a2mux_name_ok("a/b"), "slash rejected");
-    check(a2mux_name_ok("..") == 1, "dots alone are still a valid name");
+    check(!a2mux_name_ok(".") && !a2mux_name_ok(".."), "A2-1608: . and .. rejected");
     check(!a2mux_name_ok("has space"), "space rejected");
-    check(!a2mux_name_ok("0123456789abcdef"), "16-char name rejected");
+    check(a2mux_name_ok("0123456789abcdef"), "A2-1608: 16-char name ok");
+    check(!a2mux_name_ok("0123456789abcdefg"), "17-char name rejected");
     check(a2mux_name_ok("0123456789abcde"), "15-char name ok");
+    check(a2mux_name_ok("a-b.c_9"), "name charset a-b.c_9 ok");
     {
         char path[64];
         char name2[16];
@@ -309,6 +311,10 @@ int main(void)
     check(a2mux_feed(&c, '\x01', &arg) == A2MUX_ACT_NONE && c.pending,
           "^A arms pending for the rename test");
     check(a2mux_feed(&c, ',', &arg) == A2MUX_ACT_RENAME, "^A , rename");
+    a2mux_init(&c, 0x01);
+    check(a2mux_feed(&c, '\x01', &arg) == A2MUX_ACT_NONE && c.pending,
+          "^A arms pending for the kill test");
+    check(a2mux_feed(&c, 'k', &arg) == A2MUX_ACT_KILLWIN, "^A k kill window");
 
     /* ---- attach handshake DFA ---- */
     {

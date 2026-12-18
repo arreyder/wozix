@@ -45,7 +45,7 @@
 #define A2MUX_SESS_PREFIX "a2mux-"
 #endif
 #define A2MUX_SESS_MAGIC "A2MUX2"    /* A2-1600: + cols rows geometry */
-#define A2MUX_SESS_NAME_MAX 15
+#define A2MUX_SESS_NAME_MAX 16   /* A2-1608: [A-Za-z0-9_.-]{1,16} */
 #define A2MUX_SESS_LINE_MAX 96
 
 /* Sent by a client the moment it opens the control master, before any
@@ -77,13 +77,16 @@ struct a2mux_sess {
     int attached;
 };
 
-/* A name a session file can hold: 1..15 of [A-Za-z0-9_.-]. Keeps a
- * client-supplied name from escaping A2MUX_SESS_DIR. */
+/* A name a session file can hold: 1..16 of [A-Za-z0-9_.-]. Keeps a
+ * client-supplied name from escaping A2MUX_SESS_DIR and rejects the
+ * path-like "." / ".." (A2-1608). */
 static __attribute__((unused)) int a2mux_name_ok(const char *s)
 {
     unsigned n = 0;
 
     if (!s || !s[0])
+        return 0;
+    if ((s[0] == '.' && s[1] == 0) || (s[0] == '.' && s[1] == '.' && s[2] == 0))
         return 0;
     for (; s[n]; n++) {
         unsigned char c = (unsigned char)s[n];

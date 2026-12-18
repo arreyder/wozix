@@ -58,7 +58,8 @@ enum a2mux_action {
     A2MUX_ACT_LIST,
     A2MUX_ACT_HELP,
     A2MUX_ACT_DETACH,           /* Phase 2: leave the server running */
-    A2MUX_ACT_RENAME            /* Phase 4: edit the active window's title */
+    A2MUX_ACT_RENAME,           /* Phase 4: edit the active window's title */
+    A2MUX_ACT_KILLWIN           /* Phase 6: kill the active window (y/N) */
 };
 
 /* Per-window title edited by `^A ,` (A2-1600).  The guest owns one per
@@ -240,6 +241,8 @@ a2mux_feed(struct a2mux_core *c, unsigned char byte, int *arg)
             return A2MUX_ACT_DETACH;
         case ',':
             return A2MUX_ACT_RENAME;
+        case 'k':
+            return A2MUX_ACT_KILLWIN;
         default:
             if (b >= '0' && b < '0' + A2MUX_MAXWIN) {
                 if (arg)

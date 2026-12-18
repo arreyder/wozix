@@ -11,7 +11,7 @@ netstat > /root/a21585-nsb 2>&1
 # A2-1600: a wide client geometry (132x40) must reach the window env.
 export COLUMNS=132
 export LINES=40
-sh /root/a21585-p2a.sh | a2mux -S s1 > /root/a21585-detach-out 2>&1
+sh /root/a21585-p2a.sh | a2mux new -s s1 > /root/a21585-detach-out 2>&1
 echo P2-DETACH-RC=$? > /root/a21585-detach
 # stage 2: the session must survive the detach and be listed
 a2mux ls > /root/a21585-ls1 2>&1
