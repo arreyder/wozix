@@ -20,6 +20,7 @@
 
 #define main pkg_main
 #include "pkg.c"
+#include "host_tmpdir.h"           /* A2-1698 */
 #undef main
 
 static int failures;
@@ -78,7 +79,8 @@ int main(void)
     char *mk;
     FILE *f;
 
-    mk = mkdtemp(strcpy(line, "/tmp/pkgtest-XXXXXX"));
+    snprintf(line, sizeof line, "%s/pkgtest-XXXXXX", host_tmpdir());
+    mk = mkdtemp(line);
     if (!mk) {
         printf("no temp dir\n");
         return 2;

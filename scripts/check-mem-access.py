@@ -154,9 +154,18 @@ def main():
             bad.append('%s: got $%02X, want %s' % (
                 name, got[i], 'bit 7' if want is None else '$%02X' % want))
     page1 = bytes(blocks[1][1])
-    # a2emu65 plants its own sentinel at $0101-$0102 after loading
+    # a2emu65 plants its own return sentinel just above its initial stack
+    # pointer after loading: $0101-$0102 in older builds; today a 3-byte
+    # frame at SP+1..SP+3 ($0184-$0186 with SP=$83).  A2-1698 reads SP off
+    # the first trace line instead of assuming it; those bytes are the
+    # emulator's, not the routine's (no traced instruction touches them).
+    m0 = re.search(r'(?m)^\s*0\s+\$[0-9A-Fa-f]{4}\s.*\bSP=([0-9A-Fa-f]{2})', out)
+    emu_sent = {1, 2}
+    if m0:
+        sp0 = int(m0.group(1), 16)
+        emu_sent |= {(sp0 + k) & 0xFF for k in (1, 2, 3)}
     changed = [i for i in range(len(kernel))
-               if i not in (1, 2) and page1[i] != kernel[i]]
+               if i not in emu_sent and page1[i] != kernel[i]]
     if changed:
         first = changed[0]
         bad.append('main page 1 changed at $%04X' % (0x100 + first))

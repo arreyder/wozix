@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "host_tmpdir.h"           /* A2-1698 */
 
 int bc_run(int argc, char *argv[]);
 
@@ -31,9 +32,12 @@ static void check(int cond, const char *what)
 
 static char *run_stdin(const char *input, int *rc)
 {
-    char tmpl[] = "/tmp/bc-test-XXXXXX";
-    int fd = mkstemp(tmpl);
-    FILE *cap = tmpfile();
+    char tmpl[512];
+    int fd;
+    FILE *cap;
+    snprintf(tmpl, sizeof tmpl, "%s/bc-test-XXXXXX", host_tmpdir());
+    fd = mkstemp(tmpl);
+    cap = tmpfile();
     int saved, r;
     long len;
     char *out;

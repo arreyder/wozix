@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "logfmt.h"
+#include "host_tmpdir.h"           /* A2-1698 */
 
 /* --- mock net_send_udp sink (logfmt.h declares it; the real one is in
  * sdk/maux/common/net_udp.c) --- */
@@ -65,9 +66,9 @@ static char *slurp(const char *p)
 
 int main(void)
 {
-    char dir[] = "/tmp/logfmt-test-XXXXXX";
-    char out[128], in[64];
-    char log[256], bak[260], rd[256], rdout[260];
+    char dir[512];
+    char out[128], in[600];
+    char log[600], bak[600], rd[600], rdout[600];
     int pri;
 
     check(lf_parse_pri("user.notice", &pri) == 0 && pri == 13, "PRI user.notice=13");
@@ -82,6 +83,7 @@ int main(void)
               strcmp(out, "<13>apple2e boot: hello\n") == 0,
           "RFC 3164 format line");
 
+    snprintf(dir, sizeof dir, "%s/logfmt-test-XXXXXX", host_tmpdir());
     if (!mkdtemp(dir)) {
         printf("FAIL: mkdtemp\n");
         return 2;

@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "host_tmpdir.h"           /* A2-1698 */
 
 static int failures;
 
@@ -46,7 +47,8 @@ int main(void)
 
     check(AT_FDCWD == -100 && AT_REMOVEDIR == 0x200 && AT_SYMLINK_NOFOLLOW == 0x100,
         "AT_* match Linux values");
-    if (!mkdtemp(strcpy(dir, "/tmp/cattest-XXXXXX")))
+    snprintf(dir, sizeof dir, "%s/cattest-XXXXXX", host_tmpdir());
+    if (!mkdtemp(dir))
         return 2;
     snprintf(f1, sizeof f1, "%s/a.txt", dir);
     snprintf(f2, sizeof f2, "%s/b.txt", dir);

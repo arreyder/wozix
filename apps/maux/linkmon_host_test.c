@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "linkmon_core.h"
+#include "host_tmpdir.h"           /* A2-1698 */
 
 static int checks, fails;
 
@@ -32,8 +33,10 @@ static int render_to(char *buf, int cap, const lm_conf *c, const lm_stat *s,
                      const lm_rates *r, const lm_serial *ser, int up,
                      unsigned long uptime)
 {
-    char tmpl[] = "/tmp/linkmonXXXXXX";
-    int fd = mkstemp(tmpl);
+    char tmpl[512];
+    int fd;
+    snprintf(tmpl, sizeof tmpl, "%s/linkmonXXXXXX", host_tmpdir());
+    fd = mkstemp(tmpl);
     int n;
 
     if (fd < 0)

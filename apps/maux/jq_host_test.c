@@ -13,11 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "host_tmpdir.h"           /* A2-1698 */
 
 int jq_run(int argc, char *argv[]);
 
 static int checks, fails;
-static char tmpath[] = "/tmp/jq-test-XXXXXX";
+static char tmpath[512];
 
 static void check(int cond, const char *what)
 {
@@ -79,7 +80,7 @@ static void write_input(const char *doc)
     int fd;
     FILE *f;
 
-    strcpy(tmpath, "/tmp/jq-test-XXXXXX");
+    snprintf(tmpath, sizeof tmpath, "%s/jq-test-XXXXXX", host_tmpdir());
     fd = mkstemp(tmpath);
 
     if (fd < 0) {

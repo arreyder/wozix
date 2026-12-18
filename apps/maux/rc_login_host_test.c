@@ -4,9 +4,11 @@
 
 /* Point the file reader at a scratch file so rl_login_required() itself is
  * exercised too (the guest path is an /etc/rc.conf macro). */
-#define RL_RC_CONF "/tmp/wozix-rc-login-host-test.conf"
+static char rl_conf_path[512];         /* A2-1698: $TMPDIR, set in main */
+#define RL_RC_CONF rl_conf_path
 
 #include "rc_login.h"
+#include "host_tmpdir.h"           /* A2-1698 */
 
 static int checks, failed;
 
@@ -42,6 +44,7 @@ static void put_file(const char *path, const char *text)
 
 int main(void)
 {
+    snprintf(rl_conf_path, sizeof rl_conf_path, "%s/a2-rc-login-host-test.conf", host_tmpdir());
     CHECK(scan("") == -1, "empty text has no assignment");
     CHECK(scan("VIDMODE=80\n") == -1, "an absent key stays unset");
     CHECK(scan("LOGIN_REQUIRED=YES\n") == 1, "YES");

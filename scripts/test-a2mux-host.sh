@@ -17,9 +17,9 @@ cd "$ROOT"
 mkdir -p "$ROOT/build"
 export CCACHE_DISABLE=1
 
-SESSDIR=/tmp/a2mux-lb
+SESSDIR="${TMPDIR:-/tmp}/a2mux-lb"   # A2-1698: honour $TMPDIR
 CFLAGS_COMMON="-I apps/maux"
-LOOPBACK_DEFS="-DA2MUX_HOST -DA2MUX_NO_MAIN -DA2MUX_SESS_DIR=\"/tmp/a2mux-lb\""
+LOOPBACK_DEFS="-DA2MUX_HOST -DA2MUX_NO_MAIN -DA2MUX_SESS_DIR=\"$SESSDIR\""
 SAN="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
 
 build_run() {

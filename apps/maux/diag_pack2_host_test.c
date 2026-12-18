@@ -17,6 +17,7 @@
 #include "sscstat_core.h"
 #include "ramtest_core.h"
 #include "blkbench_core.h"
+#include "host_tmpdir.h"           /* A2-1698 */
 
 static int checks, fails;
 
@@ -259,13 +260,13 @@ static void test_blkbench(void)
          * file (and a symlink to one) fails with EEXIST, byte-identical
          * afterwards; a fresh path opens. Uses the pid so parallel runs do
          * not share names. */
-        char victim[64], fresh[64], link[64], probe[16];
+        char victim[600], fresh[600], link[600], probe[16];
         int fd, rfd;
         ssize_t rn;
 
-        snprintf(victim, sizeof victim, "/tmp/bb-refuse-%d.tmp", (int)getpid());
-        snprintf(fresh, sizeof fresh, "/tmp/bb-fresh-%d.tmp", (int)getpid());
-        snprintf(link, sizeof link, "/tmp/bb-link-%d.tmp", (int)getpid());
+        snprintf(victim, sizeof victim, "%s/bb-refuse-%d.tmp", host_tmpdir(), (int)getpid());
+        snprintf(fresh, sizeof fresh, "%s/bb-fresh-%d.tmp", host_tmpdir(), (int)getpid());
+        snprintf(link, sizeof link, "%s/bb-link-%d.tmp", host_tmpdir(), (int)getpid());
         unlink(victim);
         unlink(fresh);
         unlink(link);
