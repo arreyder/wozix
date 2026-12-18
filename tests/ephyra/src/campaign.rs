@@ -150,7 +150,7 @@ use crate::case::{
     JqrCase, jqr_gen,
     Fd3Case, fd3_gen,
     Kd6Case, kd6_gen,
-    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen, FopCase, fop_gen, CsfCase, csf_gen,
+    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen, FopCase, fop_gen, CsfCase, csf_gen, LmcCase, lmc_gen, PmrCase, pmr_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2165,6 +2165,8 @@ find_arms! {
     "cogs_ab_scorer_manifest_contract" => abm_gen(), AbmCase, crate::cogs_ab_scorer_manifest::run_abm_clean;
     "fpga_observability_polarity_contract" => fop_gen(), FopCase, crate::fpga_observability_polarity::run_fop_clean;
     "cogs_sha256_frame_cap_contract" => csf_gen(), CsfCase, crate::cogs_sha256_frame_cap::run_csf_clean;
+    "ls_multicol_fast_stat_contract" => lmc_gen(), LmcCase, crate::ls_multicol_fast_stat::run_lmc_clean;
+    "predictor_masked_replay_contract" => pmr_gen(), PmrCase, crate::predictor_masked_replay::run_pmr_clean;
     "wpu_slot_addr_abi_contract" => wsa_gen(), WsaCase, crate::wpu_slot_addr_abi::run_wsa_clean;
     "fpga_rw_polarity_observability_contract" => frp_gen(), FrpCase, crate::fpga_rw_polarity_observability::run_frp_clean;
 }
@@ -4925,7 +4927,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 181] = [
+const SLICES: [(&str, SliceFn); 183] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5107,6 +5109,8 @@ const SLICES: [(&str, SliceFn); 181] = [
     ("cogs_ab_scorer_manifest_contract", run_abm_slice),
     ("fpga_observability_polarity_contract", run_fop_slice),
     ("cogs_sha256_frame_cap_contract", run_csf_slice),
+    ("ls_multicol_fast_stat_contract", run_lmc_slice),
+    ("predictor_masked_replay_contract", run_pmr_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -11592,6 +11596,94 @@ fn run_fop_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("fpga_observability_polarity_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+
+
+fn run_lmc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<LmcCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_ls_multicol_fast_stat_contract", seed, budget), lmc_gen(), |case: LmcCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("lmc_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::ls_multicol_fast_stat::run_lmc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::ls_multicol_fast_stat::lmc_witness_case());
+    let modes = crate::ls_multicol_fast_stat::LMC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::ls_multicol_fast_stat::run_lmc(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::ls_multicol_fast_stat::run_lmc(c, crate::ls_multicol_fast_stat::LmcMut::Clean),
+            crate::ls_multicol_fast_stat::run_lmc(c, crate::ls_multicol_fast_stat::LmcMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("ls_multicol_fast_stat_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_pmr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PmrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_predictor_masked_replay_contract", seed, budget), pmr_gen(), |case: PmrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("pmr_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::predictor_masked_replay::run_pmr_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::predictor_masked_replay::pmr_witness_case());
+    let modes = crate::predictor_masked_replay::PMR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::predictor_masked_replay::run_pmr(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::predictor_masked_replay::run_pmr(c, crate::predictor_masked_replay::PmrMut::Clean),
+            crate::predictor_masked_replay::run_pmr(c, crate::predictor_masked_replay::PmrMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("predictor_masked_replay_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
 
 fn run_csf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

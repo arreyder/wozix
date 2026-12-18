@@ -191,3 +191,5 @@ pub mod wpu_output_ceiling_boundary;
 pub mod cogs_ab_scorer_manifest;
 pub mod fpga_observability_polarity;
 pub mod cogs_sha256_frame_cap;
+pub mod ls_multicol_fast_stat;
+pub mod predictor_masked_replay;
