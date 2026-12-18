@@ -101,6 +101,7 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 79 | **tree: dot-entry-aware last-child detection (connector fix, +10.1% side effect)** | HOST | A2-1822 HOST a2emu65 x2 vs `9d93d3db` (tree workload): **1,545,267 -> 1,389,042 cyc (+10.1%)**, writes 16 unchanged; the stream changes by design (nested last children now print `` `-- `` like `tree --charset=ascii`; the workload run has such entries, so `output=DIFFER` is the fix, and the 90-case host differential pins the new format).  The old raw `readdir` peek counted `.`/`..` as entries, so `last` depended on per-directory hash order and nested last children printed `|--`. | `apps/maux/tree.c` (`tr_walk`) | Any walker that peeks `readdir` for "last": skip `.`/`..` before deciding, or the connector depends on directory hash order. |
 | 82 | **cmp: block reads + memcmp equal-span skip (port of A2-1759)** | HOST | A2-1839 HOST a2emu65 \u00d72 vs `a2b1b161` (per-byte native baseline; two 4 KiB decode-neutral fixtures differing only in the last byte, 16 rounds): `cmp` 88,230,074 \u2192 41,293,093 cyc (**\u221253.2%**), `output=same`, reads **131,072 \u2192 32**. The revision also carries the A2-1782 maux text decode (mask 0x7F, CR\u2192LF per block) and an audit fix: the byte/line counters were `size_t`, which is **16-bit on maux** (`__SIZEOF_SIZE_T__` 2), so a difference past byte 65,535 wrapped; they are `unsigned long` like hexdump/bsort. `cmp.bin` 8.5 KiB. | `apps/maux/cmp.c` | Fixture must be decode-neutral (\u003c 0x80, no CR) when A/B-ing against pre-A2-1782 revisions or the line counts legitimately differ and the harness reads `output=DIFFER`. Host `cmp` says `differ: char N` (GNU 9.x) where sbase says `byte N`. |
 | 83 | **comm: 4 KiB block reads + heap line assembler (port of A2-1759)** | HOST | A2-1839 HOST a2emu65 \u00d72 vs `a2b1b161` (two sorted ~4 KiB fixtures, shared plus per-side lines, 16 rounds): `comm` 87,661,725 \u2192 72,964,083 cyc (**\u221216.8%**), `output=same`, reads **87,584 \u2192 64**. Carries the A2-1782 per-block decode; line buffers grow from 256 B on the heap so the 2\u00d74 KiB read blocks stay file-scope (the baseline\u2019s stack frame would not). `comm.bin` 11.0 KiB. | `apps/maux/comm.c` | When porting a per-byte stdio revision, keep the block buffers file-scope and the line buffer on the heap; `readline` returns the partial last line verbatim (no newline appended), unlike GNU. |
+| 84 | **stat: 16-bit fast decimal path (`__udivhi3` vs `__udivsi3`)** | HOST | A2-1842 HOST a2emu65 ×2 vs `a22a1de4` (`stat` workload: default + `-c` records, 16 rounds): `stat` 2,143,070 → 1,759,466 cyc (**−17.9%**), `output=same`, writes 80 unchanged. `st_u` now renders `v ≤ 65,535` with `unsigned` (16-bit) `/100` loops and `65,536..6,553,599` with one `unsigned long` `/10000` plus pair-table lookups; above that the old long loop stays.  Digits are still stored little-endian for the reverse flush (see the case study for the ordering trap). | `apps/maux/stat.c` (`st_u`) | Decimal renderers on 16-bit targets: branch small values into 16-bit division and turn one 32-bit divide into a whole 4-digit block; pin the output at 65535/65536 with a host differential. |
 
 † #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
@@ -137,6 +138,7 @@ IRQ-masked call. Add it to the Proven table only after a matched benchmark.
 | **`bsort` run-copy read + single-run streaming merge (no ≥15% headroom left)** | HOST | A2-1787 HOST a2emu65 ×2 vs `6c199a2d`: `bsort` 37,769,907 → 37,741,504 cyc (**−0.1%**, reads 48 → 48, writes 32 → 32, streams identical). The bench workload drives `readfd`+`qsort`+`emit` directly and never calls `merge()`, so (a) run-copy `readfd` (scan to next `\n`/`\r`/high-bit byte, `memcpy` the plain run) is bench-neutral on 6–28-byte lines — kept as principled-neutral with identical die points, and (b) the single-run streaming merge (records emitted straight from 512 B fetch blocks, block-straddling records carried + topped up) is **not measured by the harness at all** — host-verified correct only (incl. 1500-line multi-run and 200-byte straddle cases). Sort space remains exhausted per the A2-1770 row above; do not retry bsort micro-opts without a bench workload that drives `merge()`/`main()`. `iotop`/`netstat` substitution was considered and not taken: neither has a bench workload and both are dominated by SDK syscall stubs (`maux_syscall`/`maux_kstat_*`) plus ministdio fixed-text output, so no matched a2emu65 measurement exists to prove ≥15%. | A2-1787 (HOST, `scripts/bench-userland-cycles.py --base 6c199a2d --tools bsort`) |
 | **`hexdump` unchecked row stores / chunked `rb_s` / hex-pair table (post-A2-1763 space exhausted)** | HOST | A2-1795 HOST a2emu65 vs `7acd40f7`: (a) macro `rb_ch` + 128 B entry-headroom flush + chunked-`memcpy` `rb_s` measured **+0.9% slower** (4,096,364 → 4,134,015 cyc, writes **31 → 36** — the entry flush splits row accumulation earlier than the old flush-at-512, and `strlen`+`memcpy` per 2–4-char literal costs more than per-char stores); (b) hex-pair table alone in `rb_hexw(digits==2)` measured **−0.2%**. Both reverted; hexdump keeps its A2-1763 form (row builder, constant shifts) with no further measured headroom. Named substitutes `df`/`stat` were already buffered-formatted in A2-1770/A2-1775 (#48/#52). | A2-1795 (HOST, `scripts/bench-userland-cycles.py --base 7acd40f7 --tools hexdump`) |
 | **`du` memcpy path building (hoisted prefix length)** | HOST | A2-1795 HOST a2emu65 vs `7acd40f7`: hoisting the parent-prefix length out of the `readdir` loop and building child paths with `memcpy` (plus bounded `memcpy` in `print_total`) measured **−0.6%** (972,954 → 979,102 cyc, writes 96 → 96, streams identical) — on the bench fixture's short paths the `memcpy` call overhead exceeds the per-byte copy loop it replaces, and `lstat`/`readdir` stub traffic dominates the walk. Reverted; du keeps its A2-1766 form. | A2-1795 (HOST, `scripts/bench-userland-cycles.py --base 7acd40f7 --tools du`) |
+| **`du` decimal 16-bit fast path** | HOST | A2-1842 HOST a2emu65 vs `a22a1de4`: the same 16-bit `/100` fast path in `du`'s `print_total` measured **+2.0%** (972,954 → 953,513 cyc, **`output=same`**): the du workload's 4,000,000,000-KiB value stays on the long path and dominates the six-value mix, while the workload's small values were already cheap.  Reverted; `du` keeps its A2-1766 form.  (The identical change was kept in `stat` at −17.9% -- row 84; the difference is which values each workload feeds the formatter.) | A2-1842 (HOST, `scripts/bench-userland-cycles.py --base a22a1de4 --tools du`) |
 | **`dos33cp` extract micro-opts (pointer-walked T/S list, sequential-seek skip)** | HOST | A2-1797 HOST a2emu65 vs `b515d015`: kept win is the buffered `-l` list + single-pass `name_of` (**−11.2%**, 71,399,493 → 63,392,349 cyc, writes 2,160 → 1,624, reads 1,720 → 1,720, streams identical — below the 15% bar, disclosed). Two further variants measured worse and were reverted: pointer-walked T/S entries + sequential-sector seek-skip in `getsec` dropped the win to −9.1% (71,399,493 → 64,898,445 cyc; the bench lseek stub is cheap and the pointer walk did not help mos codegen). Extract is dominated by per-sector seek+read (256 B units, fragmented by design) and the fixture generator; do not retry extract micro-opts without a workload whose read stub is not the bottleneck. | A2-1797 (HOST, `scripts/bench-userland-cycles.py --base b515d015 --tools dos33cp`) |
 
 The A2-1033 `mx_cache_fetch` hotspot is a slot search. Cache hits return a
@@ -1411,6 +1413,38 @@ reproduce that optimization on this line's harness.
 matching `hexdump`'s and `bsort`'s offset convention.  The host differential
 cannot see this (host `size_t` is 64-bit); the guest MAME smoke compares a
 66,000-byte offset against the pre-fix binary.
+
+## A2-1842 (2026-12-18) -- du/df/stat: the 16-bit decimal path (HOST)
+
+The trio had already had its output paths batched (A2-1766 one write per `du` line,
+A2-1770 one report per `df`, A2-1775 one record per `stat`, A2-1800 byte-popcount
+`df_count_free`), so this audit measured what remained.  The 16-bit sweep found **no
+live wrap**: `off_t`/`blkcnt_t`/`ino_t` are 32-bit on maux, `df.c`'s
+`imap_blocks * 1024u` product is guarded to ≤ 4096 by the bitmap-size check, and
+`df_rd32` casts before the 16-bit shift.  What the bench did show is that every
+decimal renderer still paid `__udivsi3` per two digits.
+
+**Measured (a2emu65 ×2, `--base a22a1de4`, 16 rounds, identical):** `stat`
+2,143,070 → 1,759,466 cyc (**−17.9%**, `output=same`) with the fast path;
+the same path in `du` measured only **+2.0%** (rejected, row in the dead-end table)
+because the du workload is dominated by a 4×10⁹ KiB value that cannot leave the
+long path.
+
+**Ordering trap.** `st_u`/`du` store digits little-endian and reverse on flush.  The
+first fast-path draft emitted the low four digits most-significant-first, so a
+660000-byte file printed `000066` while the 12345-style cases stayed green (and the
+bench workload's 999999 is a palindrome, so `output=same` lied).  Page-boundary host
+checks (`65535`, `65536`, `65599`, `660000`, `6553599`, `6553600`) are what caught
+it; the differential pins every boundary value against a Python renderer.
+
+**Oracle conventions recorded in `scripts/test-a21842-tools.py`:** `df_human`'s
+K/M/G labels are one step below GNU (`1536 KiB → "1.5K"`), pinned by
+`minix_userland_host_test.c` and mirrored, not "fixed", here; `df -h` prints only
+the block row and `df -i` only the inode row; `du` prints per-file lines only for
+arguments and post-order directory lines, so tree comparisons are order-insensitive
+(sorted); the >192-byte walk path truncates the child path (rc 1) while the
+argument line still prints in full; `stat` follows symlinks and prints the host
+`st_mode` for `%f`.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
