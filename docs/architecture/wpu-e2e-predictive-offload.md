@@ -133,7 +133,76 @@ reactive feed at ≈ 40 cycles/byte-store ≈ 20,000 cycles.
    drive-4 regression must reproduce with `make -C firmware/wpu-e2e test`
    plus the hazard bench.
 
-## 7. Evidence
+## 7. Scaling sweep (A2-1667)
+
+`make -C firmware/wpu-e2e bench` sweeps the matched workload across
+sizes; the predictive mode is measured on three access shapes while the
+software and reactive baselines run the full buffer:
+
+| size | SW cycles | reactive | predictive | strided pred. | hazard pred. | pred hits | strided classified |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256 B | 101,494 | 11,353 | 10,361 | 1,713 | 10,367 | 0 | 23 |
+| 512 B | 203,525 | 22,629 | 20,613 | 3,313 | 20,619 | 0 | 55 |
+| 1 KiB | 406,223 | 45,181 | 41,117 | 6,513 | 41,123 | 1 | 119 |
+| 4 KiB | 1,622,876 | 180,493 | 164,141 | 25,725 | 164,147 | 7 | 503 |
+| 16 KiB | 6,483,629 | 721,741 | 656,237 | 102,573 | 656,243 | 7 | 2,039 |
+
+Affine slopes (cycles/byte + fixed) over the sweep: **software
+395.72 + 190**, **reactive 44.05 + 77**, **predictive 40.05 + 109**.
+Break-even predictive vs software ≈ **0 B** (it wins at every measured
+size), predictive vs reactive **N\* = 8.0 B** — the predictive path only
+needs the scan the application was doing anyway. Strided scans classify
+per element (no block lookahead), so their guest cost is the scan alone
+(1,713 cycles at 256 B ≈ 6.7 cycles/byte at stride 8); the hazard shape
+stays within ~6 cycles of the clean run (recompute is host-side) and
+leaves `stale = 0`. The worker queue depth (8) caps how far ahead the
+16 KiB run can speculate, which is why the hit count saturates at 7.
+
+## 8. Adversarial coherence fuzzing (A2-1667)
+
+`make -C firmware/wpu-e2e fuzz` runs a seeded (0xA21667) deterministic
+suite of **12,000 sequences / 11,239,604 events**: sequential and
+jumped reads, watched and unwatched writes, `$C073` bank switches, IRQ
+vector fetches, MMIO resets and worker pumps, followed by a clean scan
+and up to three block-aligned demands per sequence:
+
+```
+fuzz: sequences=12000 events=11239604 demands=24075 hits=1859
+      misses=22216 serve_mismatches=0 verify_fails=0
+```
+
+Every served digest was additionally compared against
+`wpu_pred_digest_sw()` of the **current** memory (24,075 demands,
+1,859 served from the precomputed cache, 22,216 recomputed) — zero
+stale serves under any interleaving. The summary is byte-identical
+across runs (×2 plain + ASan/UBSan).
+
+## 9. Portable client (`wpu_e2e_client`)
+
+`include/wpu_e2e_client.h` + `src/wpu_e2e_client.c` give Wozix userland
+a zero-heap, freestanding-safe helper:
+
+```c
+wpu_e2e_client_t c;
+wpu_e2e_client_init(&c, &io);              /* probe + WOZIX override */
+wpu_e2e_client_crc32(&c, addr, len, &crc); /* HW demand or SW loop */
+wpu_e2e_client_crc32_buf(&c, p, len, &crc);
+```
+
+* The window op is `A0/A1 = addr, B0/B1 = len, CTRL = 0x80|0x0A`, then
+  poll `STATUS.READY`; `R0..R3` is the standard IEEE reflected CRC32
+  (identical to the software loop and the worker).
+* Bypass: `WOZIX_NO_OFFLOAD=1` / `WOZIX_OFFLOAD=0` (exact) or an absent
+  card select the software path with no window traffic; a bounded poll
+  budget (`WPU_E2E_CLIENT_POLL_LIMIT`, 4096) times out into software.
+* Telemetry: `hw_used`, `last_cached` (CTRL readback bit 6),
+  `last_polls`, `last_status`.
+* Verified by 76 host checks (probe/absent/bypass, HW-vs-SW equality
+  over seven sizes, timeout fallback, bad args, recovery) and compiles
+  clean with `mos-maux-clang -Oz -Wall -Wextra -Werror` for 65C02 as
+  well as host `cc` (plain + ASan/UBSan).
+
+## 10. Evidence
 
 * `firmware/wpu-e2e/include/wpu_e2e_bridge.h`, `src/wpu_e2e_bridge.c` —
   the bridge + hint/coherence contract.

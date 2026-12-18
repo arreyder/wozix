@@ -1,9 +1,0 @@
-mode                          cycles   speedup
-a  software CRC32 (SW)        406223    1.000x
-b  reactive MMIO feed          45181    8.991x
-c  predictive (observer)       41117    9.880x
-c  + write hazard              41123
-c  + $C073 bank hazard         82163
-c  + IRQ preemption            42139
-crc32=8C45F906 hits=2 misses=6 stale=0 seq=991 banks=2 irqs=170
-wpu_e2e_bench: 34 checks, 0 failures

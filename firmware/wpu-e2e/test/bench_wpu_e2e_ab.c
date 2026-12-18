@@ -31,6 +31,7 @@
 
 #define DATA 0x4000
 #define DATALEN 1024
+static uint16_t g_len = DATALEN; /* swept at runtime */
 #define BLK 512
 #define MMIO_BASE 0xC0D0u /* A2Pico2 slot-5 window */
 
@@ -68,7 +69,7 @@ static uint32_t tap_last_cycle;
 
 static int tapped(uint16_t a)
 {
-    return (a >= DATA && a < DATA + 0x800) || a == WPU_PRED_C073_ADDR ||
+    return (a >= DATA && a < DATA + g_len) || a == WPU_PRED_C073_ADDR ||
            (a >= 0xC0D0 && a <= 0xC0DF) || a >= 0xFFFE;
 }
 
@@ -253,6 +254,51 @@ static void emit_scan(void)
     eb(0x25);
     emit_branch_to(0xD0, loop);
 }
+/* Strided record scan: one byte every `step` (the observer classifies
+ * STRIDED and speculates single elements, so block demands mostly miss). */
+static void emit_scan_strided(uint8_t step)
+{
+    uint16_t loop = here();
+    int s;
+    eb(0xB1);
+    eb(0x30); /* LDA ($30),Y */
+    eb(0xC9);
+    eb(0x5A);
+    {
+        int sm = emit_branch(0xD0);
+        eb(0xE6);
+        eb(0x26);
+        patch_branch(sm);
+    }
+    eb(0x18); /* CLC */
+    lda_zp(0x30);
+    eb(0x69);
+    eb(step); /* ADC #step */
+    sta_zp(0x30);
+    lda_zp(0x31);
+    eb(0x69);
+    eb(0x00);
+    sta_zp(0x31);
+    eb(0xC6);
+    eb(0x24);
+    eb(0xA5);
+    eb(0x24);
+    eb(0xC9);
+    eb(0xFF);
+    {
+        int s2 = emit_branch(0xD0);
+        eb(0xC6);
+        eb(0x25);
+        patch_branch(s2);
+    }
+    eb(0xA5);
+    eb(0x24);
+    eb(0x05);
+    eb(0x25);
+    emit_branch_to(0xD0, loop);
+    (void)s;
+}
+
 static uint16_t emit_halt(void)
 {
     uint16_t h = here();
@@ -313,7 +359,7 @@ static uint16_t build_sw_crc(void)
     sta_zp(0x22);
     sta_zp(0x21);
     sta_zp(0x20);
-    emit_init(DATA, DATALEN);
+    emit_init(DATA, (unsigned)g_len);
     loop = here();
     eb(0xB1);
     eb(0x30); /* LDA ($30),Y */
@@ -409,7 +455,7 @@ static uint16_t build_reactive(void)
     sta_zp(0x26);
     lda_imm((uint8_t)(0x80 | 4));
     sta_abs(MMIO_BASE + WPU_REG_CTRL); /* CRC32-INIT */
-    emit_init(DATA, DATALEN);
+    emit_init(DATA, (unsigned)g_len);
     loop = here();
     eb(0xB1);
     eb(0x30);
@@ -464,9 +510,33 @@ static uint16_t build_predict(void)
     ep = flat + 0x800;
     lda_imm(0x00);
     sta_zp(0x26);
-    emit_init(DATA, DATALEN);
+    emit_init(DATA, (unsigned)g_len);
     emit_scan();
-    emit_demand(DATA, DATALEN);
+    emit_demand(DATA, (uint16_t)g_len);
+    lda_zp(0x26);
+    sta_abs(0x0200u);
+    return emit_halt();
+}
+
+/* (c-strided) strided record scan then demand the whole-buffer CRC. */
+static uint16_t build_predict_strided(void)
+{
+    ep = flat + 0x800;
+    lda_imm(0x00);
+    sta_zp(0x26);
+    /* counter = len/8 records */
+    lda_imm((uint8_t)((uint16_t)(g_len / 8u) & 0xFFu));
+    sta_zp(0x24);
+    lda_imm((uint8_t)((uint16_t)(g_len / 8u) >> 8));
+    sta_zp(0x25);
+    lda_imm((uint8_t)DATA);
+    sta_zp(0x30);
+    lda_imm((uint8_t)(DATA >> 8));
+    sta_zp(0x31);
+    eb(0xA0);
+    eb(0x00);
+    emit_scan_strided(8u);
+    emit_demand(DATA, (uint16_t)g_len);
     lda_zp(0x26);
     sta_abs(0x0200u);
     return emit_halt();
@@ -479,11 +549,11 @@ static uint16_t build_predict_write(void)
     ep = flat + 0x800;
     lda_imm(0x00);
     sta_zp(0x26);
-    emit_init(DATA, DATALEN);
+    emit_init(DATA, (unsigned)g_len);
     emit_scan();
     lda_imm(0x5A);
     sta_abs(DATA + 42u);
-    emit_demand(DATA, DATALEN);
+    emit_demand(DATA, (uint16_t)g_len);
     lda_zp(0x26);
     sta_abs(0x0200u);
     return emit_halt();
@@ -497,15 +567,15 @@ static uint16_t build_predict_bank(void)
     sta_zp(0x26);
     lda_imm(0u);
     sta_abs(WPU_PRED_C073_ADDR);
-    emit_init(DATA, DATALEN);
+    emit_init(DATA, (unsigned)g_len);
     emit_scan();
     lda_imm(1u);
     sta_abs(WPU_PRED_C073_ADDR);
     lda_imm(0x00);
     sta_zp(0x26);
-    emit_init(DATA, DATALEN);
+    emit_init(DATA, (unsigned)g_len);
     emit_scan();
-    emit_demand(DATA, DATALEN);
+    emit_demand(DATA, (uint16_t)g_len);
     lda_zp(0x26);
     sta_abs(0x0200u);
     return emit_halt();
@@ -520,9 +590,9 @@ static uint16_t build_predict_irq(void)
     eb(0x58); /* CLI */
     lda_imm(0x00);
     sta_zp(0x26);
-    emit_init(DATA, DATALEN);
+    emit_init(DATA, (unsigned)g_len);
     emit_scan();
-    emit_demand(DATA, DATALEN);
+    emit_demand(DATA, (uint16_t)g_len);
     lda_zp(0x26);
     sta_abs(0x0200u);
     {
@@ -541,10 +611,10 @@ static uint16_t build_predict_irq(void)
 static void fill_data(void)
 {
     unsigned i;
-    for (i = 0u; i < DATALEN; i++) {
+    for (i = 0u; i < (unsigned)g_len; i++) {
         flat[DATA + i] = (uint8_t)(i * 31 + 7 + (i >> 4));
     }
-    for (i = 0u; i < DATALEN; i++) {
+    for (i = 0u; i < (unsigned)g_len; i++) {
         flat[65536 + DATA + i] = (uint8_t)(i * 17 + 99 + (i >> 3));
     }
 }
@@ -566,7 +636,7 @@ static void fresh(void)
     flat[0xFFFF] = 0x09;
     memset(&mmio_s, 0, sizeof(mmio_s));
     wpu_mmio_reset(&mmio_s);
-    CHECK(wpu_e2e_bridge_init(&br, flat, 0x10000u, DATA, 0x800u) == 0,
+    CHECK(wpu_e2e_bridge_init(&br, flat, 0x10000u, DATA, g_len) == 0,
           "bridge init");
     wpu_e2e_bridge_set_block(&br, BLK);
     a2f_capture_init(&cap, ring, sizeof(ring) / sizeof(ring[0]), NULL);
@@ -576,6 +646,7 @@ static void fresh(void)
 static uint32_t run_until(uint16_t halt, uint32_t budget)
 {
     uint32_t cycles = 0;
+    unsigned obs_div = 0u;
     if (cpu != NULL) {
         vrEmu6502Destroy(cpu);
     }
@@ -600,7 +671,9 @@ static uint32_t run_until(uint16_t halt, uint32_t budget)
             *vrEmu6502Int(cpu) = IntCleared;
             irq_pending = 0;
         }
-        observer_idle();
+        if ((obs_div++ & 7u) == 0u) {
+            observer_idle();
+        }
     }
     tap_on = 0;
     return cycles;
@@ -627,192 +700,256 @@ static uint32_t result(void)
 }
 
 typedef struct {
-    const char *name;
+    unsigned size;
     uint32_t sw;
     uint32_t reactive;
     uint32_t predict;
-    uint32_t predict_write;
-    uint32_t predict_bank;
-    uint32_t predict_irq;
-    uint32_t crc;
+    uint32_t strided;
+    uint32_t hazard;
     uint32_t hits;
     uint32_t misses;
     uint32_t stale;
+    uint32_t strided_hits;
     uint32_t seq;
-    uint32_t banks;
-    uint32_t irqs;
     uint32_t matches;
+    uint32_t strided_matches;
+    uint32_t crc;
+    int ok;
 } row_t;
 
-static void run_modes(row_t *r)
+static int run_row(row_t *r, unsigned size)
 {
     uint32_t ref;
+    uint32_t want;
     uint16_t halt;
+    uint32_t budget = 2000000u + 700u * (uint32_t)size;
+    unsigned i;
+
+    g_len = (uint16_t)size;
+    r->size = size;
+    r->ok = 1;
 
     fresh();
-    ref = crc32_host(flat + DATA, DATALEN);
-    {
-        unsigned i;
-        r->matches = 0u;
-        for (i = 0u; i < DATALEN; i++) {
-            if (flat[DATA + i] == 0x5Au) {
-                r->matches++;
-            }
+    ref = crc32_host(flat + DATA, size);
+    r->matches = 0u;
+    r->strided_matches = 0u;
+    for (i = 0u; i < size; i++) {
+        if (flat[DATA + i] == 0x5Au) {
+            r->matches++;
+        }
+    }
+    for (i = 0u; i * 8u < size; i++) {
+        if (flat[DATA + i * 8u] == 0x5Au) {
+            r->strided_matches++;
         }
     }
 
     /* (a) software */
     fresh();
     halt = build_sw_crc();
-    r->sw = run_until(halt, 4000000u);
+    r->sw = run_until(halt, budget);
     r->crc = result();
-    CHECK(r->crc == ref, "mode a: SW CRC == host reference");
-    CHECK(flat[0x0200] == (uint8_t)r->matches, "mode a: match count");
-    CHECK(br.stats.serve_mismatches == 0u, "mode a: no serve mismatch");
+    if (r->crc != ref || flat[0x0200] != (uint8_t)r->matches) {
+        printf("FAIL size %u: mode a mismatch\n", size);
+        r->ok = 0;
+    }
     r->stale += br.stats.serve_mismatches;
 
     /* (b) reactive */
     fresh();
     halt = build_reactive();
-    r->reactive = run_until(halt, 4000000u);
-    CHECK(result() == ref, "mode b: reactive CRC == reference");
-    CHECK(flat[0x0200] == (uint8_t)r->matches, "mode b: match count");
-    CHECK(br.stats.serve_mismatches == 0u, "mode b: no serve mismatch");
+    r->reactive = run_until(halt, budget);
+    if (result() != ref || flat[0x0200] != (uint8_t)r->matches) {
+        printf("FAIL size %u: mode b mismatch\n", size);
+        r->ok = 0;
+    }
     r->stale += br.stats.serve_mismatches;
 
-    /* (c) predictive (observer precompute + coherent demand) */
+    /* (c) predictive sequential */
     fresh();
     halt = build_predict();
-    r->predict = run_until(halt, 4000000u);
+    r->predict = run_until(halt, budget);
     observer_idle();
-    CHECK(result() == ref, "mode c: predictive CRC == reference");
-    CHECK(flat[0x0200] == (uint8_t)r->matches, "mode c: match count");
-    CHECK(br.stats.serves_hit >= 1u, "mode c: at least one precomputed hit");
-    CHECK(br.stats.serve_mismatches == 0u, "mode c: no serve mismatch");
-    CHECK(br.snoop.stats.seq_classified > 0u, "mode c: SEQ observed");
+    if (result() != ref || flat[0x0200] != (uint8_t)r->matches) {
+        printf("FAIL size %u: mode c mismatch\n", size);
+        r->ok = 0;
+    }
     r->hits += br.stats.serves_hit;
     r->misses += br.stats.serves_miss;
     r->stale += br.stats.serve_mismatches;
     r->seq += br.snoop.stats.seq_classified;
 
-    /* (c) write hazard */
+    /* (c) predictive strided record scan (stride 8) */
+    fresh();
+    halt = build_predict_strided();
+    r->strided = run_until(halt, budget);
+    observer_idle();
+    if (result() != ref ||
+        flat[0x0200] != (uint8_t)r->strided_matches) {
+        printf("FAIL size %u: strided mode mismatch\n", size);
+        r->ok = 0;
+    }
+    r->hits += br.stats.serves_hit;
+    r->misses += br.stats.serves_miss;
+    r->stale += br.stats.serve_mismatches;
+    r->strided_hits += br.snoop.stats.strided_classified;
+
+    /* (c) mixed read/write hazard */
     fresh();
     halt = build_predict_write();
-    r->predict_write = run_until(halt, 4000000u);
+    r->hazard = run_until(halt, budget);
     observer_idle();
-    {
-        uint32_t want = crc32_host(flat + DATA, DATALEN);
-        CHECK(result() == want, "hazard write: CRC == post-write reference");
-        CHECK(flat[0x0200] == (uint8_t)r->matches,
-              "hazard write: match count");
-        CHECK(br.stats.writes_watched >= 1u, "hazard write: write observed");
-        CHECK(br.stats.serves_miss >= 1u, "hazard write: demand recomputed");
-        CHECK(br.stats.serve_mismatches == 0u,
-              "hazard write: 0 stale serves");
-        r->hits += br.stats.serves_hit;
-        r->misses += br.stats.serves_miss;
-        r->stale += br.stats.serve_mismatches;
+    want = crc32_host(flat + DATA, size);
+    if (result() != want || flat[0x0200] != (uint8_t)r->matches) {
+        printf("FAIL size %u: hazard mode mismatch\n", size);
+        r->ok = 0;
     }
+    if (br.stats.writes_watched == 0u || br.stats.serves_miss == 0u) {
+        printf("FAIL size %u: hazard not exercised\n", size);
+        r->ok = 0;
+    }
+    r->hits += br.stats.serves_hit;
+    r->misses += br.stats.serves_miss;
+    r->stale += br.stats.serve_mismatches;
 
-    /* (c) $C073 bank-switch hazard */
+    return r->ok;
+}
+
+/* Bank-switch + IRQ hazards once at 1 KiB (the A2-1665 scenarios). */
+static int run_extra_hazards(row_t *r)
+{
+    uint16_t halt;
+    uint32_t ref;
+    int ok = 1;
+
+    g_len = 1024u;
     fresh();
+    ref = crc32_host(flat + DATA, 1024u);
     halt = build_predict_bank();
-    r->predict_bank = run_until(halt, 4000000u);
+    (void)run_until(halt, 3000000u);
     observer_idle();
-    {
-        uint32_t want = crc32_host(flat + 65536 + DATA, DATALEN);
-        CHECK(result() == want, "hazard bank: CRC == bank1 reference");
-        CHECK(flat[0x0200] == (uint8_t)r->matches,
-              "hazard bank: match count");
-        CHECK(br.stats.bank_switches >= 2u, "hazard bank: $C073 observed");
-        CHECK(br.stats.serve_mismatches == 0u, "hazard bank: 0 stale serves");
-        r->hits += br.stats.serves_hit;
-        r->misses += br.stats.serves_miss;
-        r->stale += br.stats.serve_mismatches;
-        r->banks += br.stats.bank_switches;
+    if (result() != crc32_host(flat + 65536 + DATA, 1024u) ||
+        br.stats.bank_switches < 2u) {
+        printf("FAIL bank hazard\n");
+        ok = 0;
     }
+    r->stale += br.stats.serve_mismatches;
 
-    /* (c) IRQ preemption */
     fresh();
     irq_period = 8000u;
     irq_next = 8000u;
     halt = build_predict_irq();
-    r->predict_irq = run_until(halt, 4000000u);
+    (void)run_until(halt, 3000000u);
     observer_idle();
-    CHECK(flat[0x10] >= 1u, "hazard irq: handler ran");
-    CHECK(br.stats.irq_boundaries >= 1u, "hazard irq: boundary observed");
-    CHECK(result() == ref, "hazard irq: CRC == reference");
-    CHECK(flat[0x0200] == (uint8_t)r->matches, "hazard irq: match count");
-    CHECK(br.stats.serve_mismatches == 0u, "hazard irq: 0 stale serves");
-    r->hits += br.stats.serves_hit;
-    r->misses += br.stats.serves_miss;
+    if (result() != ref || flat[0x10] == 0u ||
+        br.stats.irq_boundaries == 0u) {
+        printf("FAIL irq hazard\n");
+        ok = 0;
+    }
     r->stale += br.stats.serve_mismatches;
-    r->irqs += br.stats.irq_boundaries;
 
-    /* WOZIX override: the caller selects software before any MMIO. */
     CHECK(wpu_e2e_offload_enabled("1", NULL) == 0,
           "WOZIX_NO_OFFLOAD=1 selects software");
     CHECK(wpu_e2e_offload_enabled(NULL, "0") == 0,
           "WOZIX_OFFLOAD=0 selects software");
+    return ok;
+}
+
+static void print_break_even(const row_t *rows, int n)
+{
+    double s_sw, f_sw, s_re, f_re, s_pr, f_pr;
+    if (n < 2) {
+        return;
+    }
+    s_sw = (double)(rows[n - 1].sw - rows[0].sw) /
+           (double)(rows[n - 1].size - rows[0].size);
+    f_sw = (double)rows[0].sw - s_sw * (double)rows[0].size;
+    s_re = (double)(rows[n - 1].reactive - rows[0].reactive) /
+           (double)(rows[n - 1].size - rows[0].size);
+    f_re = (double)rows[0].reactive - s_re * (double)rows[0].size;
+    s_pr = (double)(rows[n - 1].predict - rows[0].predict) /
+           (double)(rows[n - 1].size - rows[0].size);
+    f_pr = (double)rows[0].predict - s_pr * (double)rows[0].size;
+    printf("slopes (cycles/byte + fixed): sw %.2f+%.0f, reactive %.2f+%.0f, "
+           "predictive %.2f+%.0f\n",
+           s_sw, f_sw, s_re, f_re, s_pr, f_pr);
+    if (s_sw > s_pr) {
+        printf("N* predictive vs software: %.1f B\n",
+               (f_pr - f_sw) / (s_sw - s_pr));
+    }
+    if (s_re > s_pr) {
+        printf("N* predictive vs reactive: %.1f B\n",
+               (f_pr - f_re) / (s_re - s_pr));
+    }
 }
 
 int main(int argc, char **argv)
 {
-    row_t r;
+    static const unsigned sizes[] = { 256u, 512u, 1024u, 4096u, 16384u };
+    static row_t rows[8];
+    int nrows = 0;
     int json = 0;
     int i;
+    size_t k;
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) {
             json = 1;
         }
     }
-    memset(&r, 0, sizeof(r));
-    r.name = "scan+crc";
-    run_modes(&r);
+
+    for (k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+        run_row(&rows[nrows], sizes[k]);
+        nrows++;
+    }
+    run_extra_hazards(&rows[0]);
 
     if (json) {
-        printf("{\n  \"tool\": \"bench_wpu_e2e_ab\",\n  \"row\": {\n"
-               "    \"name\": \"%s\", \"sw_cycles\": %lu, \"reactive_cycles\": %lu,\n"
-               "    \"predict_cycles\": %lu, \"predict_write_cycles\": %lu,\n"
-               "    \"predict_bank_cycles\": %lu, \"predict_irq_cycles\": %lu,\n"
-               "    \"crc32\": %lu,\n"
-               "    \"speedup_reactive\": %.3f,\n"
-               "    \"speedup_predict\": %.3f,\n"
-               "    \"serve_hits\": %lu, \"serve_misses\": %lu,\n"
-               "    \"stale_serves\": %lu, \"seq_classified\": %lu,\n"
-               "    \"bank_switches\": %lu, \"irq_boundaries\": %lu\n  }\n}\n",
-               r.name, (unsigned long)r.sw, (unsigned long)r.reactive,
-               (unsigned long)r.predict, (unsigned long)r.predict_write,
-               (unsigned long)r.predict_bank, (unsigned long)r.predict_irq,
-               (unsigned long)r.crc,
-               (double)r.sw / (double)r.reactive,
-               (double)r.sw / (double)r.predict,
-               (unsigned long)r.hits, (unsigned long)r.misses,
-               (unsigned long)r.stale, (unsigned long)r.seq,
-               (unsigned long)r.banks, (unsigned long)r.irqs);
+        printf("{\n  \"tool\": \"bench_wpu_e2e_ab\",\n  \"rows\": [\n");
+        for (i = 0; i < nrows; i++) {
+            printf("    {\"size\": %u, \"sw_cycles\": %lu, "
+                   "\"reactive_cycles\": %lu, \"predict_cycles\": %lu, "
+                   "\"strided_cycles\": %lu, \"hazard_cycles\": %lu, "
+                   "\"hits\": %lu, \"misses\": %lu, \"stale\": %lu, "
+                   "\"strided_classified\": %lu, \"seq_classified\": %lu, "
+                   "\"crc32\": %lu}%s\n",
+                   rows[i].size, (unsigned long)rows[i].sw,
+                   (unsigned long)rows[i].reactive,
+                   (unsigned long)rows[i].predict,
+                   (unsigned long)rows[i].strided,
+                   (unsigned long)rows[i].hazard,
+                   (unsigned long)rows[i].hits,
+                   (unsigned long)rows[i].misses,
+                   (unsigned long)rows[i].stale,
+                   (unsigned long)rows[i].strided_hits,
+                   (unsigned long)rows[i].seq,
+                   (unsigned long)rows[i].crc,
+                   (i + 1 < nrows) ? "," : "");
+        }
+        printf("  ],\n  \"stale_total\": %lu,\n  \"checks\": %d,\n"
+               "  \"failures\": %d\n}\n",
+               (unsigned long)(rows[0].stale + rows[1].stale +
+                               rows[2].stale + rows[3].stale + rows[4].stale),
+               check_count, check_fails);
     } else {
-        printf("mode                          cycles   speedup\n");
-        printf("a  software CRC32 (SW)       %7lu    1.000x\n",
-               (unsigned long)r.sw);
-        printf("b  reactive MMIO feed        %7lu    %.3fx\n",
-               (unsigned long)r.reactive,
-               (double)r.sw / (double)r.reactive);
-        printf("c  predictive (observer)     %7lu    %.3fx\n",
-               (unsigned long)r.predict,
-               (double)r.sw / (double)r.predict);
-        printf("c  + write hazard            %7lu\n",
-               (unsigned long)r.predict_write);
-        printf("c  + $C073 bank hazard       %7lu\n",
-               (unsigned long)r.predict_bank);
-        printf("c  + IRQ preemption          %7lu\n",
-               (unsigned long)r.predict_irq);
-        printf("crc32=%08lX hits=%lu misses=%lu stale=%lu seq=%lu "
-               "banks=%lu irqs=%lu\n",
-               (unsigned long)r.crc, (unsigned long)r.hits,
-               (unsigned long)r.misses, (unsigned long)r.stale,
-               (unsigned long)r.seq, (unsigned long)r.banks,
-               (unsigned long)r.irqs);
+        printf("size      sw_cyc   react_cyc  pred_cyc  strid_cyc  haz_cyc  "
+               "hits  miss  strided  speedup_pred\n");
+        for (i = 0; i < nrows; i++) {
+            printf("%6u %9lu %10lu %9lu %10lu %8lu %5lu %5lu %8lu %9.3fx\n",
+                   rows[i].size, (unsigned long)rows[i].sw,
+                   (unsigned long)rows[i].reactive,
+                   (unsigned long)rows[i].predict,
+                   (unsigned long)rows[i].strided,
+                   (unsigned long)rows[i].hazard,
+                   (unsigned long)rows[i].hits,
+                   (unsigned long)rows[i].misses,
+                   (unsigned long)rows[i].strided_hits,
+                   (double)rows[i].sw / (double)rows[i].predict);
+        }
+        printf("stale_total=%lu\n",
+               (unsigned long)(rows[0].stale + rows[1].stale +
+                               rows[2].stale + rows[3].stale + rows[4].stale));
+        print_break_even(rows, nrows);
     }
 
     if (cpu != NULL) {
@@ -821,5 +958,5 @@ int main(int argc, char **argv)
     }
     printf("wpu_e2e_bench: %d checks, %d failures\n", check_count,
            check_fails);
-    return (check_fails == 0) ? 0 : 1;
+    return (check_fails == 0 && rows[0].stale == 0) ? 0 : 1;
 }

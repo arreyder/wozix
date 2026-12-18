@@ -16,8 +16,11 @@ INC     := -Iinclude -I$(WPU) -I$(FPGA)/include -I../../tools -I$(VENDOR)
 WORKER_SRC := $(WPU)/wpu_predict.c $(WPU)/wpu_snoop.c $(WPU)/wpu_mmio.c \
               $(WPU)/wpu_uov_svc.c $(WPU)/uov_verify.c
 CORE_SRC   := src/wpu_e2e_bridge.c $(WORKER_SRC) $(FPGA)/src/a2fpga_capture.c
+CLIENT_SRC := src/wpu_e2e_client.c
+CLIENT_HDR := include/wpu_e2e_client.h
+MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 
-.PHONY: all test test-asan bench clean
+.PHONY: all test test-asan bench fuzz client-65c02 clean
 
 all: test
 
@@ -82,6 +85,41 @@ build/test_bridge_asan: test/test_wpu_e2e_bridge.c src/wpu_e2e_bridge.c $(WORKER
 	$(CC) $(ASAN_CFLAGS) $(INC) -w -o $@ test/test_wpu_e2e_bridge.c \
 	    src/wpu_e2e_bridge.c $(WORKER_SRC) $(FPGA)/src/a2fpga_capture.c
 
+build/test_client: test/test_wpu_e2e_client.c $(CLIENT_SRC) $(CLIENT_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iinclude -o $@ test/test_wpu_e2e_client.c $(CLIENT_SRC)
+
+build/test_client_asan: test/test_wpu_e2e_client.c $(CLIENT_SRC) $(CLIENT_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -Iinclude -o $@ test/test_wpu_e2e_client.c $(CLIENT_SRC)
+
+build/test_fuzz: test/test_wpu_e2e_fuzz.c build/wpu_e2e_bridge.o $(WORKER_OBJS) build/a2fpga_capture.o
+	mkdir -p build
+	$(CC) $(CFLAGS) $(INC) -o $@ test/test_wpu_e2e_fuzz.c \
+	    build/wpu_e2e_bridge.o $(WORKER_OBJS) build/a2fpga_capture.o
+
+build/test_fuzz_asan: test/test_wpu_e2e_fuzz.c src/wpu_e2e_bridge.c $(WORKER_SRC) $(FPGA)/src/a2fpga_capture.c
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) $(INC) -w -o $@ test/test_wpu_e2e_fuzz.c \
+	    src/wpu_e2e_bridge.c $(WORKER_SRC) $(FPGA)/src/a2fpga_capture.c
+
+# Clean 0-warning 65C02 compilation of the portable client.
+client-65c02: $(CLIENT_SRC) $(CLIENT_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -Wall -Wextra -Werror -Iinclude -c $(CLIENT_SRC) -o build/wpu_e2e_client_65c02.o
+	@echo "wpu_e2e_client: 65C02 compile OK"
+
+# Deterministic adversarial coherence fuzz: >=10k sequences, 0 stale serves.
+fuzz: build/test_fuzz build/test_fuzz_asan
+	./build/test_fuzz > build/fuzz-run1.txt
+	./build/test_fuzz > build/fuzz-run2.txt
+	cmp build/fuzz-run1.txt build/fuzz-run2.txt
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan > build/fuzz-asan1.txt
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan > build/fuzz-asan2.txt
+	cmp build/fuzz-asan1.txt build/fuzz-asan2.txt
+	cmp build/fuzz-run1.txt build/fuzz-asan1.txt
+	@echo "wpu-e2e-fuzz: PASS (reproducible x2, plain + ASan/UBSan)"
+
 build/bench_e2e: test/bench_wpu_e2e_ab.c build/wpu_e2e_bridge.o $(WORKER_OBJS) build/a2fpga_capture.o build/vrEmu6502.o
 	mkdir -p build
 	$(CC) $(CFLAGS) $(INC) -o $@ test/bench_wpu_e2e_ab.c \
@@ -94,15 +132,17 @@ build/bench_e2e_asan: test/bench_wpu_e2e_ab.c src/wpu_e2e_bridge.c $(WORKER_SRC)
 	    src/wpu_e2e_bridge.c $(WORKER_SRC) $(FPGA)/src/a2fpga_capture.c \
 	    build/vrEmu6502_asan.o
 
-test: build/test_bridge build/test_worker build/test_emu65
+test: build/test_bridge build/test_worker build/test_emu65 build/test_client
 	./build/test_bridge
 	./build/test_worker_predict
 	./build/test_worker_snoop
 	./build/test_worker_mmio
 	./build/test_emu65
+	./build/test_client
 
-test-asan: build/test_bridge_asan build/bench_e2e_asan
+test-asan: build/test_bridge_asan build/bench_e2e_asan build/test_client_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_client_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/bench_e2e_asan >/dev/null
 
 bench: build/bench_e2e build/bench_e2e_asan
