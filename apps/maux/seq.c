@@ -296,6 +296,75 @@ int main(int argc, char *argv[])
         }
     }
 
+    /* A2-1779: incr==-1 -- borrow-decrement the magnitude downward over
+     * non-negative values, or grow the magnitude downward over
+     * non-positive values (sign per value).  Same maintained-digit
+     * discipline as the incr==1 path above (kept separate so its hot
+     * loop pays no sign/index overhead); bytes identical to
+     * print_padded(cur, w) throughout. */
+    if (incr == -1 && ((first >= 0 && last >= 0) ||
+                       (first <= 0 && last <= first))) {
+        char dig[20];
+        unsigned long mag0 = first < 0 ? 0UL - (unsigned long)first
+                                       : (unsigned long)first;
+        int ndig = udigits(dig, mag0);
+        int single_nl = (sep[0] == '\n' && sep[1] == '\0');
+        int seplen = single_nl ? 1 : (int)strlen(sep);
+        int down_nonneg = first >= 0;
+        cur = first;
+        for (;;) {
+            int sign = cur < 0;
+            int len = ndig + sign, pad = (equal_width ? w : len) - len;
+            int i = ndig, need = len + (pad > 0 ? pad : 0) + seplen + 1;
+            if (need <= (int)sizeof obuf) {
+                if (olen + (unsigned)need > sizeof obuf)
+                    oflush();
+                if (sign)
+                    obuf[olen++] = '-';
+                while (pad-- > 0)
+                    obuf[olen++] = '0';
+                while (i > 0)
+                    obuf[olen++] = dig[--i];
+            } else {
+                if (sign)
+                    och('-');
+                while (pad-- > 0)
+                    och('0');
+                while (i > 0)
+                    och(dig[--i]);
+            }
+            if (cur == last) {
+                och('\n');
+                oflush();
+                return oerr ? 1 : 0;
+            }
+            if (single_nl)
+                och('\n');
+            else
+                oputs(sep);
+            --cur;
+            i = 0;
+            if (down_nonneg) {
+                while (dig[i] == '0') {
+                    dig[i++] = '9';
+                }
+                dig[i]--;
+                while (ndig > 1 && dig[ndig - 1] == '0')
+                    --ndig;
+            } else {
+                while (i < ndig && dig[i] == '9') {
+                    dig[i++] = '0';
+                }
+                if (i < ndig) {
+                    dig[i]++;
+                } else {
+                    dig[i++] = '1';
+                    ndig = i;
+                }
+            }
+        }
+    }
+
     cur = first;
     for (;;) {
         if (equal_width)

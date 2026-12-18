@@ -71,6 +71,14 @@ static char s_aw[] = "-w", s_am[] = "-s", s_ac[] = ",";
 static char *s_v1[] = { s_a0, s_a1, s_a2, 0 };              /* seq 1 100 */
 static char *s_v2[] = { s_a0, s_aw, s_a1, s_a2, 0 };        /* seq -w 1 100 */
 static char *s_v3[] = { s_a0, s_am, s_ac, s_a1, s_a2, 0 };  /* seq -s , 1 100 */
+/* A2-1779: unit-step downward + general-step shapes */
+static char s_b1[] = "50", s_b2[] = "-1", s_b3[] = "0";
+static char *s_v4[] = { s_a0, s_b1, s_b2, s_b3, 0 };        /* seq 50 -1 0 */
+static char *s_v5[] = { s_a0, s_aw, s_b1, s_b2, s_b3, 0 };  /* seq -w 50 -1 0 */
+static char s_c1[] = "5", s_c2[] = "-2", s_c3[] = "-25";
+static char *s_v6[] = { s_a0, s_c1, s_c2, s_c3, 0 };        /* seq 5 -2 -25 */
+static char s_d1[] = "-5", s_d3[] = "-50";
+static char *s_v7[] = { s_a0, s_d1, s_b2, s_d3, 0 };        /* seq -5 -1 -50 */
 
 static void s_workload(unsigned rounds)
 {
@@ -79,6 +87,10 @@ static void s_workload(unsigned rounds)
         s_ret += (unsigned long)seq_prod_main(3, s_v1);
         s_ret += (unsigned long)seq_prod_main(4, s_v2);
         s_ret += (unsigned long)seq_prod_main(5, s_v3);
+        s_ret += (unsigned long)seq_prod_main(4, s_v4);
+        s_ret += (unsigned long)seq_prod_main(5, s_v5);
+        s_ret += (unsigned long)seq_prod_main(4, s_v6);
+        s_ret += (unsigned long)seq_prod_main(4, s_v7);
     }
     s_sink = s_out;
     __asm__ volatile("" ::: "memory");
@@ -984,6 +996,106 @@ static void t_workload(unsigned rounds)
 }
 """, [])
 
+# ---------------------------------------------------------------- free -----
+WORKLOADS['free'] = ("""
+#include <unistd.h>
+#include <kstat.h>
+
+static unsigned char f_out[4096];
+static volatile unsigned char *f_sink;
+static unsigned long f_len, f_writes, f_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    ++f_writes;
+    if (f_len < sizeof f_out) {
+        size_t room = sizeof f_out - (size_t)f_len;
+        memcpy(f_out + (size_t)f_len, p, n < room ? n : room);
+    }
+    f_len += n;
+    return (ssize_t)n;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    memset(out, 0, sizeof *out);
+    out->banks_total = 128;
+    out->banks_free = 40;
+    out->banks_lazy = 9;
+    out->pool_total = 16;
+    out->pool_free = 5;
+    out->oft_used = 20;
+    out->oft_max = 48;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+static char f_a0[] = "free", f_ab[] = "-b", f_ak[] = "-k", f_am[] = "-m";
+static char *f_vb[] = { f_a0, f_ab, 0 };
+static char *f_vk[] = { f_a0, f_ak, 0 };
+static char *f_vm[] = { f_a0, f_am, 0 };
+
+static void f_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        optind = 1; f_ret += (unsigned long)free_prod_main(2, f_vb);
+        optind = 1; f_ret += (unsigned long)free_prod_main(2, f_vk);
+        optind = 1; f_ret += (unsigned long)free_prod_main(2, f_vm);
+    }
+    f_sink = f_out;
+    __asm__ volatile("" ::: "memory");
+    if (f_len) f_ret += (unsigned long)f_sink[(f_len < sizeof f_out ? f_len : sizeof f_out) - 1];
+}
+""", [])
+
+# ------------------------------------------------------------------ bc -----
+WORKLOADS['bc'] = ("""
+#include <unistd.h>
+
+static unsigned char c_out[8192];
+static volatile unsigned char *c_sink;
+static unsigned long c_len, c_writes, c_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    ++c_writes;
+    if (c_len < sizeof c_out) {
+        size_t room = sizeof c_out - (size_t)c_len;
+        memcpy(c_out + (size_t)c_len, p, n < room ? n : room);
+    }
+    c_len += n;
+    return (ssize_t)n;
+}
+
+static void b_workload(unsigned rounds)
+{
+    unsigned r;
+    static const char *lines[] = {
+        "a = 1 + 2 * 3; a ^ 2; a / 4; a * 100 - 7",
+        "scale = 4; 10 / 3; 22 / 7; -5 % 3; 1 / 8",
+        "b = 2.5 * 4; b + 1.25; (a + b) * 2; b ^ 3",
+        "obase = 16; 255; 4096; obase = 10; 255",
+        "c = 100; c / 7; c % 7; -c / 7; 2 ^ 10",
+        "d = 1.2345 * 2; d + d; d - 0.5; d / 3",
+        0
+    };
+    for (r = 0; r < rounds; ++r) {
+        unsigned i;
+        bc_init(&g_c);
+        for (i = 0; lines[i]; ++i)
+            run_line(lines[i]);
+    }
+    c_ret += (unsigned long)c_len;
+    c_sink = c_out;
+    __asm__ volatile("" ::: "memory");
+    if (c_len) c_ret += (unsigned long)c_sink[(c_len < sizeof c_out ? c_len : sizeof c_out) - 1];
+}
+""", [])
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
@@ -996,11 +1108,13 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'df': ['f_len', 'f_writes', 'f_ret', 'f_out'],
         'stat': ['q_len', 'q_writes', 'q_ret', 'q_out'],
         'lsx': ['x_len', 'x_writes', 'x_ret', 'x_out'],
-        'tree': ['r_len', 'r_writes', 'r_ret', 'r_out']}
+        'tree': ['r_len', 'r_writes', 'r_ret', 'r_out'],
+        'free': ['f_len', 'f_writes', 'f_ret', 'f_out'],
+        'bc': ['c_len', 'c_writes', 'c_ret', 'c_out']}
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
-             'q_out': 4096, 'x_out': 8192, 'r_out': 4096}
+             'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192}
 
 
 def symbols(elf):
@@ -1053,7 +1167,8 @@ def run(binary, tool, tmp):
 
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
-             'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree']
+             'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
+             'free', 'bc']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -1085,7 +1200,7 @@ def main():
                    if k not in ('s_writes', 'h_writes', 't_writes',
                                 'b_writes', 'g_writes', 'd_writes',
                                 'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads',
-                                'q_writes', 'x_writes', 'r_writes'))
+                                'q_writes', 'x_writes', 'r_writes', 'f_writes', 'c_writes'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '

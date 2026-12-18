@@ -17,16 +17,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "bc_core.h"
 
 static bc_ctx g_c;
 static char g_line[BC_LINE_MAX + 2];
 
+/* A2-1779: batched output behind the per-char callback (512-byte
+ * buffer, flushed after every printed statement, before every stderr
+ * diagnostic, and at bc_run exits). */
+static unsigned char bc_buf[512];
+static unsigned bc_len;
+
+static void bc_flush(void)
+{
+    if (bc_len) {
+        if (write(1, bc_buf, bc_len) < 0) {}
+        bc_len = 0;
+    }
+}
+
 static void put(void *ctx, char ch)
 {
     (void)ctx;
-    putchar(ch);
+    if (bc_len == sizeof bc_buf)
+        bc_flush();
+    bc_buf[bc_len++] = (unsigned char)ch;
 }
 
 /* Run all ;-separated statements on one line. */
@@ -48,12 +65,15 @@ static void run_line(const char *line)
                 ps.ctx = &g_c;
                 ps.p = stmt;
                 if (bc_stmt(&ps, &out, &is_expr) < 0) {
+                    bc_flush();
                     fprintf(stderr, "bc: %s\n", g_c.err);
                 } else if (ps.tok.type != BC_T_END) {
+                    bc_flush();
                     fprintf(stderr, "bc: trailing characters\n");
                 } else if (is_expr) {
                     bc_print(&g_c, out, put, 0);
-                    putchar('\n');
+                    put(0, '\n');
+                    bc_flush();
                 }
                 n = 0;
             }

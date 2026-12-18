@@ -770,9 +770,41 @@ static inline void bc_print(bc_ctx *c, bc_num v, bc_emit_fn *emit, void *ectx)
             div *= 10u;
         ip = mag / div;
         fp = mag % div;
-        /* Integer part in the output base. */
+        /* Integer part in the output base.  A2-1779: base-10 fast path
+         * with /100 pair-table digits (the common case) instead of a
+         * uint32 %10//10 per digit. */
         if (!ip) {
             intbuf[ni++] = '0';
+        } else if (base == 10u) {
+            static const char bc_dec2[201] =
+                "00010203040506070809"
+                "10111213141516171819"
+                "20212223242526272829"
+                "30313233343536373839"
+                "40414243444546474849"
+                "50515253545556575859"
+                "60616263646566676869"
+                "70717273747576777879"
+                "80818283848586878889"
+                "90919293949596979899";
+            char tmp[20];
+            unsigned t = 0;
+
+            while (ip >= 100u) {
+                uint32_t q = ip / 100u;
+                unsigned r = ip - q * 100u;
+                tmp[t++] = bc_dec2[r * 2 + 1];
+                tmp[t++] = bc_dec2[r * 2];
+                ip = q;
+            }
+            if (ip >= 10u) {
+                tmp[t++] = bc_dec2[ip * 2 + 1];
+                tmp[t++] = bc_dec2[ip * 2];
+            } else {
+                tmp[t++] = (char)('0' + ip);
+            }
+            while (t--)
+                intbuf[ni++] = tmp[t];
         } else {
             char tmp[36];
             unsigned t = 0;
@@ -792,12 +824,23 @@ static inline void bc_print(bc_ctx *c, bc_num v, bc_emit_fn *emit, void *ectx)
          * digit-group by digit-group is wrong; instead convert the
          * fraction as a value: fp/div in the output base needs fp scaled
          * by base^sc... The honest approach: repeated multiply. */
-        for (fsc = 0; fsc < sc; ++fsc) {
-            uint64_t m = (uint64_t)fp * (uint64_t)base;
-            unsigned d = (unsigned)(m / div);
+        if (base == 10u) {
+            /* A2-1779: decimal fraction digits are exactly fp padded
+             * to sc digits -- no per-digit 64-bit multiply/divide. */
+            unsigned k;
+            for (k = sc; k-- > 0; ) {
+                frac[k] = (char)('0' + fp % 10u);
+                fp /= 10u;
+            }
+            fi = sc;
+        } else {
+            for (fsc = 0; fsc < sc; ++fsc) {
+                uint64_t m = (uint64_t)fp * (uint64_t)base;
+                unsigned d = (unsigned)(m / div);
 
-            frac[fi++] = (char)(d < 10u ? '0' + d : 'a' + d - 10u);
-            fp = (uint32_t)(m % div);
+                frac[fi++] = (char)(d < 10u ? '0' + d : 'a' + d - 10u);
+                fp = (uint32_t)(m % div);
+            }
         }
         frac[fi] = 0;
     }
