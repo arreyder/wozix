@@ -1,0 +1,155 @@
+/*
+ * a2fpga_sdk.h — portable client SDK for the A2FPGA bulk-I/O engine
+ * (A2-1652) and the streaming reducer (A2-1656), v1.0.
+ *
+ * The SDK is C99/65C02-portable: it never allocates, uses only
+ * uint8_t/uint16_t/uint32_t, and reaches the card through a caller-
+ * supplied byte transport. On a maux guest the transport reads/writes
+ * the slot-4 window with volatile pointers and `getenv` is libc's; on
+ * the host it wraps the executable models (the unit suite does exactly
+ * that), so the same source drives the real card and the test harness.
+ *
+ * Policy:
+ *   - probe the card once (bulkio ID/CAPS, reducer 0x52 side-port ID);
+ *   - force the software path when WOZIX_NO_OFFLOAD=1 or
+ *     WOZIX_OFFLOAD=0 (exact values, A2-1645 semantics);
+ *   - gate on break-even thresholds per operation: below them, or on any
+ *     refusal (ERR, LC bank mismatch, unsupported op), fall back to the
+ *     software path with identical results;
+ *   - every fallback reads/writes RAM through the same transport, so a
+ *     caller sees one memory model either way.
+ */
+#ifndef A2FPGA_SDK_H
+#define A2FPGA_SDK_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Transport                                                           */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    void *ctx;
+    uint8_t (*read)(void *ctx, uint16_t addr);      /* any address space */
+    void (*write)(void *ctx, uint16_t addr, uint8_t value);
+    const char *(*getenv)(void *ctx, const char *name); /* NULL = none */
+} a2f_sdk_io_t;
+
+/* ------------------------------------------------------------------ */
+/* Card facts and policy state                                         */
+/* ------------------------------------------------------------------ */
+
+#define A2F_SDK_BULKIO_ID   0xB1u
+#define A2F_SDK_REDUCER_ID  0x52u
+
+/* Break-even defaults (bytes) from the measured A/B tables: below them
+ * the engine's setup dominates, so the SDK runs software. */
+#define A2F_SDK_MIN_COPY    1u
+#define A2F_SDK_MIN_FILL    4u
+#define A2F_SDK_MIN_SCROLL  1u
+#define A2F_SDK_MIN_SUM32   4u
+#define A2F_SDK_MIN_MINMAX  2u
+#define A2F_SDK_MIN_MATCH   7u
+#define A2F_SDK_MIN_HIST    4u
+#define A2F_SDK_MIN_HASH    1u
+
+typedef enum {
+    A2F_SDK_SPACE_MAIN = 0,
+    A2F_SDK_SPACE_AUX = 1,
+    A2F_SDK_SPACE_LC1 = 2
+} a2f_sdk_space_t;
+
+typedef struct {
+    const a2f_sdk_io_t *io;
+    uint8_t bulkio_present;   /* ID/VER/CAPS answered */
+    uint8_t reducer_present;  /* EXT_IDX answered 0x52 */
+    uint8_t bulkio_caps;
+    uint8_t reducer_caps;
+    uint8_t offload_disabled; /* env override active */
+    /* thresholds (bytes); override any field after init if desired */
+    uint16_t min_copy;
+    uint16_t min_fill;
+    uint16_t min_scroll;
+    uint16_t min_sum32;
+    uint16_t min_minmax;
+    uint16_t min_match;
+    uint16_t min_hist;
+    uint16_t min_hash;
+} a2f_sdk_t;
+
+/* Probe the card and read the environment override. Returns 0 on
+ * success (the probe result may be "absent"), -1 on NULL arguments. */
+int a2f_sdk_init(a2f_sdk_t *s, const a2f_sdk_io_t *io);
+
+/* 1 when the HW path is eligible for an operation of `len` bytes. */
+int a2f_sdk_hw_ok(const a2f_sdk_t *s, uint16_t min_len, uint16_t len);
+
+/* ------------------------------------------------------------------ */
+/* Bulk I/O (A2-1652 semantics)                                        */
+/* ------------------------------------------------------------------ */
+
+/* Copy/fill/scroll with the hardware when eligible, otherwise the exact
+ * software path. `dst_aux`/`src_aux` select the RAM spaces;
+ * `ovl_safe` requests memmove overlap handling. Returns the number of
+ * destination bytes written, or -1 on bad arguments. */
+int32_t a2f_sdk_copy(a2f_sdk_t *s, uint16_t src, uint16_t dst, uint16_t len,
+                     uint8_t src_aux, uint8_t dst_aux, uint8_t ovl_safe);
+int32_t a2f_sdk_fill(a2f_sdk_t *s, uint16_t dst, uint16_t len, uint8_t dst_aux,
+                     uint8_t pat);
+/* Scroll the //e 80-column text page (base $0400/$0800) up one line. */
+int32_t a2f_sdk_scroll(a2f_sdk_t *s, uint16_t base, uint8_t pat);
+
+/* ------------------------------------------------------------------ */
+/* Reducer (A2-1656 semantics)                                         */
+/* ------------------------------------------------------------------ */
+
+/* Each returns 0 and stores the merged result, or -1 on bad arguments.
+ * The results are bit-identical between the hardware and software paths
+ * (the unit suite proves it against the model oracles). */
+int a2f_sdk_sum32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                  a2f_sdk_space_t space, uint32_t *out);
+int a2f_sdk_minmax(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                   a2f_sdk_space_t space, uint8_t *min_out, uint8_t *max_out);
+int a2f_sdk_match(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                  a2f_sdk_space_t space, const uint8_t pat[4],
+                  const uint8_t mask[4], uint8_t patlen, uint32_t *out);
+int a2f_sdk_hist_bin(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                     a2f_sdk_space_t space, uint8_t bin, uint16_t *out);
+int a2f_sdk_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                  a2f_sdk_space_t space, uint32_t *out);
+int a2f_sdk_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                  a2f_sdk_space_t space, uint32_t *out);
+
+/* ------------------------------------------------------------------ */
+/* Software primitives (transport-based; also the fallback paths)      */
+/* ------------------------------------------------------------------ */
+
+int32_t a2f_sdk_sw_copy(a2f_sdk_t *s, uint16_t src, uint16_t dst, uint16_t len,
+                        uint8_t src_aux, uint8_t dst_aux, uint8_t ovl_safe);
+int32_t a2f_sdk_sw_fill(a2f_sdk_t *s, uint16_t dst, uint16_t len,
+                        uint8_t dst_aux, uint8_t pat);
+int32_t a2f_sdk_sw_scroll(a2f_sdk_t *s, uint16_t base, uint8_t pat);
+int a2f_sdk_sw_sum32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                     a2f_sdk_space_t space, uint32_t *out);
+int a2f_sdk_sw_minmax(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                      a2f_sdk_space_t space, uint8_t *min_out,
+                      uint8_t *max_out);
+int a2f_sdk_sw_match(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                     a2f_sdk_space_t space, const uint8_t pat[4],
+                     const uint8_t mask[4], uint8_t patlen, uint32_t *out);
+int a2f_sdk_sw_hist_bin(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                        a2f_sdk_space_t space, uint8_t bin, uint16_t *out);
+int a2f_sdk_sw_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                     a2f_sdk_space_t space, uint32_t *out);
+int a2f_sdk_sw_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                     a2f_sdk_space_t space, uint32_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* A2FPGA_SDK_H */
