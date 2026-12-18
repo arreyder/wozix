@@ -15,7 +15,7 @@ while they return Rune.
 ---
 --- a/util.h
 +++ b/util.h
-@@ -1,16 +1,61 @@
+@@ -1,16 +1,67 @@
  /* See LICENSE file for copyright and license details. */
  #include <sys/types.h>
  
@@ -61,6 +61,12 @@ while they return Rune.
 +			*line = p;
 +			*size = ns;
 +		}
++		/* L4 workaround (sdk/maux/common/getline.c): never call getc() on
++		 * a stream already at EOF.  LLVM-MOS stdio-full fgetc treats the
++		 * already-set _FEOF as an error (_FERROR + errno=EBADF), so a second
++		 * read of an exhausted pattern/file stream reported EBADF. */
++		if (feof(fp))
++			break;
 +		if ((c = getc(fp)) == EOF)
 +			break;
 +		c &= 0x7F;

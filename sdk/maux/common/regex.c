@@ -35,10 +35,12 @@ struct inst {
 };
 
 struct prog {
-    unsigned char n, nsub, flags, nset;
-    struct inst in[MAXPROG];
-    unsigned char set[MAXSET][32];
+    unsigned char n, nsub, flags, nset, entry;
+    unsigned short cap;
+    struct inst in[1];          /* cap instructions; nset sets follow (hack) */
 };
+/* bracket sets live after the instruction array in the same allocation */
+#define PROG_SETS(pg) ((unsigned char *)((pg)->in + (pg)->cap))
 
 struct tok {
     unsigned char t, v;
@@ -130,13 +132,14 @@ static int lx_emit(unsigned char t, unsigned char v)
 }
 
 /* tokenize into infix tokens with explicit concatenation; {m,n} expanded */
-static int lex(const char *re, int ere, struct prog *pg, struct tok *out, unsigned *nout)
+static int lex(const char *re, int ere, int cflags, struct tok *out, unsigned *nout,
+               unsigned char *sets, unsigned *nsetp, unsigned *nsubp)
 {
     unsigned depth = 0, atom = 0;   /* atom: index where the last atom starts */
     int prev_atom = 0, err;
-    unsigned char c;
+    unsigned char c, bset[32];
     const char *p = re;
-    int icase = pg->flags & REG_ICASE;
+    int icase = cflags & REG_ICASE;
 #define EMIT(T, V) do { if (lx_emit((T), (V))) return REG_ESPACE; } while (0)
 #define CATIF() do { if (prev_atom) EMIT(T_CAT, 0); } while (0)
     lx_out = out;
@@ -159,10 +162,10 @@ static int lex(const char *re, int ere, struct prog *pg, struct tok *out, unsign
         }
         if ((ere && !esc && c == '(') || (!ere && esc && c == '(')) {
             CATIF();
-            if (pg->nsub == 9)
+            if (*nsubp == 9)
                 return REG_ESPACE;
             atom = lx_n;
-            EMIT(T_LP, ++pg->nsub);
+            EMIT(T_LP, (unsigned char)++(*nsubp));
             ++depth;
             prev_atom = 0;
             continue;
@@ -261,11 +264,12 @@ static int lex(const char *re, int ere, struct prog *pg, struct tok *out, unsign
         if (!esc && c == '.')
             EMIT(T_ANY, 0);
         else if (!esc && c == '[') {
-            if (pg->nset == MAXSET)
+            if (*nsetp == MAXSET)
                 return REG_ESPACE;
-            if ((err = bracket(&p, pg->set[pg->nset], icase)) != 0)
+            if ((err = bracket(&p, sets ? sets + (size_t)*nsetp * 32 : bset,
+                               icase)) != 0)
                 return err;
-            EMIT(T_SET, pg->nset++);
+            EMIT(T_SET, (unsigned char)(*nsetp)++);
         } else if (!esc && c == '^' && (ere || lx_n == 0 || out[lx_n - 1].t == T_LP || out[lx_n - 1].t == T_ALT || (lx_n > 1 && out[lx_n - 1].t == T_CAT && (out[lx_n - 2].t == T_LP || out[lx_n - 2].t == T_ALT))))
             EMIT(T_BOL, 0);
         else if (!esc && c == '$' && (ere || !*p || (p[0] == '\\' && (p[1] == ')' || p[1] == '|'))))
@@ -276,11 +280,11 @@ static int lex(const char *re, int ere, struct prog *pg, struct tok *out, unsign
             EMIT(T_LIT, c);         /* \x for ordinary x: x (undefined in POSIX) */
         else {
             if (icase && isalpha(c)) {     /* case-folded literal: a two-member set */
-                if (pg->nset == MAXSET)
+                if (*nsetp == MAXSET)
                     return REG_ESPACE;
-                memset(pg->set[pg->nset], 0, 32);
-                setadd(pg->set[pg->nset], c, 1);
-                EMIT(T_SET, pg->nset++);
+                memset(sets ? sets + (size_t)*nsetp * 32 : bset, 0, 32);
+                setadd(sets ? sets + (size_t)*nsetp * 32 : bset, c, 1);
+                EMIT(T_SET, (unsigned char)(*nsetp)++);
             } else
                 EMIT(T_LIT, c);
         }
@@ -317,7 +321,7 @@ static unsigned csp;
 static int c_new(unsigned char op, unsigned char a, unsigned char x, unsigned char y)
 {
     struct inst *i;
-    if (cp->n >= MAXPROG - 2)
+    if (cp->n >= cp->cap - 2)
         return -1;
     i = &cp->in[cp->n];
     i->op = op;
@@ -377,7 +381,7 @@ static int c_one(unsigned char op, unsigned char a)
 /* compiler working storage: one allocation, not stack (cc65 limits a
  * frame to 256 bytes; the 6502's stack is a page) */
 struct work {
-    struct tok in[MAXTOK], post[MAXTOK], ops[64];
+    struct tok in[MAXTOK], ops[64];
     unsigned short pend[MAXPROG * 2];   /* dangling exits: inst*2 + (0=x,1=y) */
     unsigned char fstart[64];
     unsigned short flist[64][2];        /* per fragment: range in pend[] */
@@ -387,50 +391,77 @@ int regcomp(regex_t *re, const char *pattern, int cflags)
 {
     struct work *w;
     struct tok *in, *post, *ops;
-    unsigned nin, npost = 0, nops = 0, i;
-    struct prog *pg;
+    unsigned nin, npost = 0, nops = 0, i, cap, nset = 0, nsub = 0;
+    struct prog *pg = 0;
     unsigned short *pend;
     unsigned char *fstart;
     unsigned short (*flist)[2];
     int err;
-    if ((pg = calloc(1, sizeof *pg)) == 0)
+    if ((w = malloc(sizeof *w)) == 0)
         return REG_ESPACE;
-    if ((w = malloc(sizeof *w)) == 0) {
-        free(pg);
-        return REG_ESPACE;
-    }
     in = w->in;
-    post = w->post;
+    post = in;                 /* the postfix stream is built in place */
     ops = w->ops;
     pend = w->pend;
     fstart = w->fstart;
     flist = w->flist;
-    pg->flags = (unsigned char)cflags;
-    if ((err = lex(pattern, cflags & REG_EXTENDED, pg, in, &nin)) != 0)
+    /* first pass sizes the program (sets go to a scratch: only the count
+     * matters); the second fills the exact-size program's set table */
+    if ((err = lex(pattern, cflags & REG_EXTENDED, cflags, in, &nin,
+                   0, &nset, &nsub)) != 0)
         goto fail;
-    /* shunting-yard to postfix */
+    /* Exact-size program: at most two instructions per postfix token plus
+     * the trailing SAVE/SAVE/MATCH.  The old fixed struct prog (2 KiB) plus
+     * the compiler scratch did not fit grep's ~4 KiB guest heap; sizing the
+     * program to the pattern keeps one small allocation per pattern. */
+    cap = nin > (MAXPROG - 8) / 2 ? MAXPROG : 2 * nin + 8;
+    if ((pg = malloc(sizeof *pg + (size_t)(cap - 1) * sizeof(struct inst)
+                     + (size_t)nset * 32)) == 0) {
+        err = REG_ESPACE;
+        goto fail;
+    }
+    pg->n = 0;
+    pg->nsub = (unsigned char)nsub;
+    pg->flags = (unsigned char)cflags;
+    pg->nset = (unsigned char)nset;
+    pg->entry = 0;
+    pg->cap = (unsigned short)cap;
+    nset = 0;
+    nsub = 0;
+    if ((err = lex(pattern, cflags & REG_EXTENDED, cflags, in, &nin,
+                   PROG_SETS(pg), &nset, &nsub)) != 0)
+        goto fail;
+    /* shunting-yard to postfix (in place: post[] is in[]); the input token
+     * is copied to scalars first, because a flush can overwrite in[i] */
     for (i = 0; i < nin; ++i) {
-        unsigned char t = in[i].t;
+        unsigned char t = in[i].t, v = in[i].v;
         if (t == T_LP) {
             if (nops == 64) { err = REG_ESPACE; goto fail; }
-            ops[nops++] = in[i];
+            ops[nops].t = t; ops[nops].v = v; nops++;
         } else if (t == T_RP) {
-            while (nops && ops[nops - 1].t != T_LP)
-                post[npost++] = ops[--nops];
+            while (nops && ops[nops - 1].t != T_LP) {
+                --nops;
+                post[npost].t = ops[nops].t; post[npost].v = ops[nops].v; npost++;
+            }
             --nops;
             post[npost].t = T_RP;               /* group close marker */
-            post[npost++].v = ops[nops].v;
+            post[npost].v = ops[nops].v;
+            npost++;
         } else if (t == T_ALT || t == T_CAT) {
-            while (nops && ops[nops - 1].t != T_LP && prec(ops[nops - 1].t) >= prec(t))
-                post[npost++] = ops[--nops];
+            while (nops && ops[nops - 1].t != T_LP && prec(ops[nops - 1].t) >= prec(t)) {
+                --nops;
+                post[npost].t = ops[nops].t; post[npost].v = ops[nops].v; npost++;
+            }
             if (nops == 64) { err = REG_ESPACE; goto fail; }
-            ops[nops++] = in[i];
-        } else
-            post[npost++] = in[i];              /* atoms and postfix operators */
+            ops[nops].t = t; ops[nops].v = v; nops++;
+        } else {
+            post[npost].t = t; post[npost].v = v; npost++;
+        }
     }
-    while (nops)
-        post[npost++] = ops[--nops];
-    pg->n = 0;
+    while (nops) {
+        --nops;
+        post[npost].t = ops[nops].t; post[npost].v = ops[nops].v; npost++;
+    }
     cp = pg;
     cpend = pend;
     cnpend = 0;
@@ -535,7 +566,7 @@ int regcomp(regex_t *re, const char *pattern, int cflags)
         else
             pg->in[st].x = (unsigned char)e;
         pg->in[e].x = (unsigned char)m;
-        pg->in[MAXPROG - 1].op = (unsigned char)st;     /* entry point kept here */
+        pg->entry = (unsigned char)st;
     }
     free(w);
     re->re_nsub = pg->nsub;
@@ -650,7 +681,7 @@ static int is_bol_anchored(const struct prog *pg)
     unsigned char pc, lim = 8;
     if (pg->flags & REG_NEWLINE)
         return 0;
-    pc = pg->in[MAXPROG - 1].op;
+    pc = pg->entry;
     while (lim--) {
         const struct inst *in = &pg->in[pc];
         if (in->op == I_BOL)
@@ -747,7 +778,7 @@ int regexec(const regex_t *re, const char *s, size_t nmatch, regmatch_t m[], int
     if (pg->flags & REG_NOSUB)
         nmatch = 0;
     nprog = pg->n;
-    startpc = pg->in[MAXPROG - 1].op;
+    startpc = pg->entry;
     anchored = is_bol_anchored(pg);
     v.pg = pg;
     v.pcs[0] = vm_pcs0;
@@ -799,7 +830,7 @@ int regexec(const regex_t *re, const char *s, size_t nmatch, regmatch_t m[], int
                     case I_CHAR: ok = ch == in->arg; break;
                     case I_ANY: ok = 1; break;
                     case I_ANYNL: ok = ch != '\n'; break;
-                    case I_SET: ok = (pg->set[in->arg][ch >> 3] >> (ch & 7)) & 1; break;
+                    case I_SET: ok = (PROG_SETS(pg)[in->arg * 32 + (ch >> 3)] >> (ch & 7)) & 1; break;
                     }
                     if (ok && addthread_nosub(&v, !l, in->x, p + 1, s, eflags)) {
                         vm_gen = v.gen;
@@ -867,7 +898,7 @@ int regexec(const regex_t *re, const char *s, size_t nmatch, regmatch_t m[], int
             case I_CHAR: ok = ch == in->arg; break;
             case I_ANY: ok = 1; break;
             case I_ANYNL: ok = ch != '\n'; break;
-            case I_SET: ok = (pg->set[in->arg][ch >> 3] >> (ch & 7)) & 1; break;
+            case I_SET: ok = (PROG_SETS(pg)[in->arg * 32 + (ch >> 3)] >> (ch & 7)) & 1; break;
             }
             if (ok && (!found || c[0] <= bstart))
                 addthread(&v, !l, in->x, c, pos + 1, p + 1, s, eflags, work);

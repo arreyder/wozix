@@ -74,6 +74,11 @@ def main():
     (d / 'nums.txt').write_text('10\n2\n-3\n2.5\n0\n-0.5\n')
     (d / 'colon.txt').write_text('b:2\na:10\nc:1\n')
     crlf_fixture(d)
+    # A2-1846: pattern files, including one with no trailing newline (the
+    # fmemopen/getc-after-EOF trap the guest hit) and an ERE pattern set.
+    (d / 'pats.txt').write_bytes(b'alpha\nneedle\n')
+    (d / 'pats_noeol.txt').write_bytes(b'alpha\nneedle')
+    (d / 'epats.txt').write_bytes(b'a.*a\nne+dle\n')
     lf = (d / 'a.txt').read_bytes()
     nums = (d / 'nums.txt').read_bytes()
     colon = (d / 'colon.txt').read_bytes()
@@ -91,6 +96,14 @@ def main():
         (['-c', 'needle', 'a.txt'], b''),
         (['-F', 'zz'], lf),
         (['needle', 'missing.txt'], b''),
+        (['-f', 'pats.txt', 'a.txt'], b''),
+        (['-f', 'pats_noeol.txt', 'a.txt'], b''),
+        (['-F', '-f', 'pats.txt', 'a.txt'], b''),
+        (['-v', '-f', 'pats.txt', 'a.txt'], b''),
+        (['-c', '-f', 'pats.txt', 'a.txt'], b''),
+        (['-n', '-f', 'pats.txt', 'a.txt'], b''),
+        (['-E', '-f', 'epats.txt', 'a.txt'], b''),
+        (['-e', 'needle', '-e', 'zz', '-e', 'Gamma'], lf),
     ]
     sort_cases = [
         ([], lf),
