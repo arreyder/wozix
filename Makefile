@@ -152,7 +152,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random wpu_offload
+MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random wpu_offload wpu_svc
 # A2-1384: modules that need inline asm with operands (the CoGS port layer's
 # absolute DATA/STATUS accesses and its interrupt mask), so LLVM-MOS only --
 # cc65 would not compile them. cogsctl is LLVM-only for the same reason.

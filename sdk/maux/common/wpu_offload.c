@@ -83,6 +83,17 @@ uint32_t wpu_crc32_update_sw(uint32_t crc, const uint8_t *buf, size_t len)
     return crc;
 }
 
+uint32_t wpu_crcposix_update_sw(uint32_t crc, const uint8_t *buf, size_t len)
+{
+    size_t i; int bit;
+    for (i = 0; i < len; ++i) {
+        crc ^= (uint32_t)buf[i] << 24;
+        for (bit = 0; bit < 8; ++bit)
+            crc = (crc & 0x80000000UL) ? (crc << 1) ^ 0x04C11DB7UL : (crc << 1);
+    }
+    return crc;
+}
+
 /* --- MMIO helpers (offsets mirror firmware/wpu-rp2350/wpu_mmio.h) --- */
 
 #define WPU_R_ID       0x0

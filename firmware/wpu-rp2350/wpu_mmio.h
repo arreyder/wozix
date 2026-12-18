@@ -18,7 +18,10 @@
  * OPs: 1=MUL (A*B low 32), 2=DIVMOD (unsigned; divisor 0 ->
  * R=0xFFFFFFFF, remainder=A, STATUS.ERR=1), 3=CRC16-INIT (CCITT,
  * poly 0x1021, init 0xFFFF), 4=CRC32-INIT (IEEE reflected, init
- * 0xFFFFFFFF), 5=CRC-FINAL (R = finalized state; CRC32 ^= 0xFFFFFFFF).
+ * 0xFFFFFFFF), 5=CRC-FINAL (R = finalized state; CRC32 ^= 0xFFFFFFFF),
+ * 6=CRC32-POSIX-INIT (A2-1653: MSB-first poly 0x04C11DB7 init 0, the
+ * POSIX cksum CRC; the guest feeds data bytes then the octet-count
+ * bytes low-first, and CRC-FINAL returns the complemented register).
  * FEED before any CRC-INIT feeds CRC32 state (power-on default).
  *
  * This header + wpu_mmio.c are the portable, HOST-testable model of the
@@ -52,11 +55,13 @@
 #define WPU_OP_CRC16_INIT 3
 #define WPU_OP_CRC32_INIT 4
 #define WPU_OP_CRC_FINAL  5
+#define WPU_OP_CRC32_POSIX_INIT 6
 
 typedef struct {
     uint8_t  regs[WPU_WINDOW_LEN];
     uint16_t crc16;
     uint32_t crc32;
+    uint32_t crcposix;
     uint8_t  last_op;
     uint8_t  crc_engine;   /* 16 or 32: engine CRC-FINAL reports */
 } wpu_mmio_t;
@@ -71,5 +76,6 @@ uint32_t wpu_sw_mul32(uint32_t a, uint32_t b);
 uint32_t wpu_sw_divmod32(uint32_t a, uint32_t b, uint32_t *rem);
 uint16_t wpu_sw_crc16_update(uint16_t crc, const uint8_t *buf, unsigned len);
 uint32_t wpu_sw_crc32_update(uint32_t crc, const uint8_t *buf, unsigned len);
+uint32_t wpu_sw_crcposix_update(uint32_t crc, const uint8_t *buf, unsigned len);
 
 #endif

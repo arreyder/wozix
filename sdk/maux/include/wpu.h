@@ -40,6 +40,9 @@ uint32_t wpu_mul32_sw(uint32_t a, uint32_t b);
 uint32_t wpu_udivmod32_sw(uint32_t a, uint32_t b, uint32_t *rem);
 uint16_t wpu_crc16_update_sw(uint16_t crc, const uint8_t *buf, size_t len);
 uint32_t wpu_crc32_update_sw(uint32_t crc, const uint8_t *buf, size_t len);
+/* POSIX cksum CRC core (MSB-first, init 0; A2-1653): software only in
+ * the SDK; the WPU window's CRC32-POSIX-INIT engine mirrors it. */
+uint32_t wpu_crcposix_update_sw(uint32_t crc, const uint8_t *buf, size_t len);
 
 /* MMIO window base for the guest build (slot window $C0n0). On HOST
  * tests the base is opaque: register access goes through

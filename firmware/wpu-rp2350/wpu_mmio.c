@@ -52,6 +52,18 @@ uint32_t wpu_sw_crc32_update(uint32_t crc, const uint8_t *buf, unsigned len)
     return crc;
 }
 
+uint32_t wpu_sw_crcposix_update(uint32_t crc, const uint8_t *buf, unsigned len)
+{
+    unsigned i;
+    int bit;
+    for (i = 0; i < len; ++i) {
+        crc ^= (uint32_t)buf[i] << 24;
+        for (bit = 0; bit < 8; ++bit)
+            crc = (crc & 0x80000000u) ? (crc << 1) ^ 0x04C11DB7u : (crc << 1);
+    }
+    return crc;
+}
+
 void wpu_mmio_reset(wpu_mmio_t *m)
 {
     memset(m, 0, sizeof *m);
@@ -69,6 +81,7 @@ static void mmio_feed(wpu_mmio_t *m, uint8_t byte)
      * RP2350 nothing measurable and keeps the model branch-free. */
     m->crc16 = wpu_sw_crc16_update(m->crc16, &byte, 1);
     m->crc32 = wpu_sw_crc32_update(m->crc32, &byte, 1);
+    m->crcposix = wpu_sw_crcposix_update(m->crcposix, &byte, 1);
 }
 
 static void mmio_exec(wpu_mmio_t *m, unsigned op)
@@ -93,9 +106,13 @@ static void mmio_exec(wpu_mmio_t *m, unsigned op)
         m->crc16 = 0xFFFF; m->crc_engine = 16; break;
     case WPU_OP_CRC32_INIT:
         m->crc32 = 0xFFFFFFFFu; m->crc_engine = 32; break;
+    case WPU_OP_CRC32_POSIX_INIT:
+        m->crcposix = 0; m->crc_engine = 33; break;
     case WPU_OP_CRC_FINAL:
         if (m->crc_engine == 16)
             put32(&m->regs[WPU_REG_R0], m->crc16);
+        else if (m->crc_engine == 33)
+            put32(&m->regs[WPU_REG_R0], ~m->crcposix);
         else
             put32(&m->regs[WPU_REG_R0], m->crc32 ^ 0xFFFFFFFFu);
         break;

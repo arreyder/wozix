@@ -133,6 +133,30 @@ int main(void)
       check(mmio_crc16(big, 512, chunks, 8) == s16, "crc16 512B blocks == sw");
       check(mmio_crc32(big, 0, chunks, 0) == 0u, "crc32 empty == 0"); }
 
+    /* A2-1653 POSIX cksum CRC (MSB-first, length fold, complement):
+     * canonical values from upstream cksum.s (verified vs BSD cksum). */
+    { static const struct { const uint8_t *s; unsigned len; uint32_t want; } pv[] = {
+          {(const uint8_t *)"", 0, 4294967295u},
+          {(const uint8_t *)"a", 1, 1220704766u},
+          {(const uint8_t *)"abc", 3, 1219131554u},
+          {(const uint8_t *)"123456789", 9, 930766865u} };
+      unsigned k;
+      for (k = 0; k < sizeof pv / sizeof pv[0]; ++k) {
+          wpu_mmio_t pm; uint32_t len = pv[k].len, crc;
+          wpu_mmio_reset(&pm);
+          wpu_mmio_write(&pm, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC32_POSIX_INIT);
+          { unsigned j; for (j = 0; j < pv[k].len; ++j)
+                wpu_mmio_write(&pm, WPU_REG_FEED, pv[k].s[j]); }
+          while (len) { wpu_mmio_write(&pm, WPU_REG_FEED, (uint8_t)len); len >>= 8; }
+          wpu_mmio_write(&pm, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC_FINAL);
+          crc = rd32(&pm, WPU_REG_R0);
+          check(crc == pv[k].want, "posix cksum canonical");
+          crc = wpu_sw_crcposix_update(0, pv[k].s, pv[k].len);
+          { uint32_t l2 = pv[k].len; while (l2) { uint8_t b = (uint8_t)l2;
+                crc = wpu_sw_crcposix_update(crc, &b, 1); l2 >>= 8; } }
+          check(~crc == pv[k].want, "posix sw canonical");
+      } }
+
     printf("wpu_mmio_host_test: %d checks, %d fails\n", checks, fails);
     return fails != 0;
 }
