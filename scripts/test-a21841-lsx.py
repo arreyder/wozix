@@ -6,6 +6,10 @@ the base tool from 681d2b58, then checks:
 
   * base/head byte parity for every one-per-line mode (-1/-l/-i/-a/-R and
     the plain pipe default): the feature must not change them;
+  * A2-1857: head-only exact expected output for nested -R fixtures (a
+    nested subdir with many entries followed by a sibling dir, plus
+    multi-level nesting), which the A2-1841 cells[] aliasing regression
+    and the shared names[] sibling bug both fail;
   * GNU `ls -C` column-assignment parity across widths (LC_ALL=C, literal
     quoting) for the forced layout, a 168-entry /bin-sized listing, -a and
     a listing with dot entries;
@@ -115,6 +119,21 @@ __attribute__((destructor)) static void a21841_report(void)
 """
 
 
+# A2-1857: exact head-only expected output for the nested -R regression
+# fixtures (operands are relative, so these run with cwd=FIX).
+RDIR_R = "\n".join(
+    ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+     "hotel", "india", "juliet", "sub", "zdir", "", "rdir/sub:",
+     "sfile1", "sfile2", "", "rdir/zdir:"]) + "\n"
+RDIR2_R = "\n".join(
+    ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+     "hotel", "india", "juliet", "sub", "zdir", "", "rdir2/sub:"] +
+    [f"sfile{k:02d}" for k in range(1, 21)] + ["", "rdir2/zdir:"]) + "\n"
+DEEP_R = "\n".join(
+    ["aa", "f0", "zz", "", "deep/aa:", "a1", "a2", "a3", "aa1", "",
+     "deep/aa/aa1:", "x1", "x2", "", "deep/zz:", "z1"]) + "\n"
+
+
 def make_fixtures():
     shutil.rmtree(FIX, ignore_errors=True)
     os.makedirs(FIX)
@@ -156,7 +175,41 @@ def make_fixtures():
     for n in ["a", "b", "c", "d", "eeee"]:
         with open(os.path.join(five, n), "wb") as f:
             f.write(b"x")
-    return many, bin168, eight, five
+
+    # A2-1857: nested -R fixtures.  A nested directory that stores more
+    # names than the whole outer directory catches the A2-1841 cells[]
+    # aliasing bug (and the shared names[] sibling bug) deterministically,
+    # whatever readdir order the host filesystem hands out; rdir is the
+    # exact A2-1856 guest fixture shape.
+    def _w(path, data=b"x"):
+        with open(path, "wb") as f:
+            f.write(data)
+    rdir = os.path.join(FIX, "rdir")
+    os.makedirs(os.path.join(rdir, "sub"))
+    os.makedirs(os.path.join(rdir, "zdir"))
+    for n in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot",
+              "golf", "hotel", "india", "juliet"]:
+        _w(os.path.join(rdir, n))
+    _w(os.path.join(rdir, "sub", "sfile1"), b"y")
+    _w(os.path.join(rdir, "sub", "sfile2"), b"y")
+    rdir2 = os.path.join(FIX, "rdir2")
+    os.makedirs(os.path.join(rdir2, "sub"))
+    os.makedirs(os.path.join(rdir2, "zdir"))
+    for n in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot",
+              "golf", "hotel", "india", "juliet"]:
+        _w(os.path.join(rdir2, n))
+    for k in range(1, 21):
+        _w(os.path.join(rdir2, "sub", f"sfile{k:02d}"), b"y")
+    deep = os.path.join(FIX, "deep")
+    os.makedirs(os.path.join(deep, "aa", "aa1"))
+    os.makedirs(os.path.join(deep, "zz"))
+    _w(os.path.join(deep, "f0"))
+    for n in ["a1", "a2", "a3"]:
+        _w(os.path.join(deep, "aa", n))
+    for n in ["x1", "x2"]:
+        _w(os.path.join(deep, "aa", "aa1", n))
+    _w(os.path.join(deep, "zz", "z1"))
+    return many, bin168, eight, five, rdir, rdir2, deep
 
 
 def visible_entries(path):
@@ -215,7 +268,7 @@ def main():
     checks = 0
     failures = []
     os.makedirs(OUT, exist_ok=True)
-    many, bin168, eight, five = make_fixtures()
+    many, bin168, eight, five, rdir, rdir2, deep = make_fixtures()
 
     base_hdr = os.path.join(OUT, "base-hdr")
     os.makedirs(base_hdr, exist_ok=True)
@@ -269,6 +322,16 @@ def main():
           == r_1.stdout, "lsx -C -1 == lsx -1 (last wins)")
     check(run([head, "-1", "-C", many], env=clean_env(COLUMNS="40")).stdout
           == r_c.stdout, "lsx -1 -C == lsx -C (last wins)")
+
+    # ---- 1b) head-only nested -R expectations (A2-1857) ----------------
+    print("== nested -R regression (A2-1857) ==")
+    for name, expected in (("rdir", RDIR_R), ("rdir2", RDIR2_R),
+                           ("deep", DEEP_R)):
+        r = run([head, "-R", name], env=clean_env(), cwd=FIX)
+        got = r.stdout.decode("latin1")
+        check(r.returncode == 0 and got == expected and not r.stderr,
+              f"head-only -R {name} exact nested+sibling output",
+              f"rc={r.returncode} err={r.stderr[:120]!r} got={got!r}")
 
     # ---- 2) GNU ls -C column-assignment parity --------------------------
     print("== GNU ls -C parity ==")
@@ -412,6 +475,15 @@ def main():
     check(rc == 0 and "runtime error" not in tty_err and
           "AddressSanitizer" not in tty_err,
           "sanitizer clean: pty default")
+    for name, expected in (("rdir", RDIR_R), ("rdir2", RDIR2_R),
+                           ("deep", DEEP_R)):
+        r = run([asan, "-R", name], env=asan_env, cwd=FIX)
+        err = r.stderr.decode("latin1")
+        bad = ("runtime error" in err or "AddressSanitizer" in err or
+               "LeakSanitizer" in err or "UndefinedBehaviorSanitizer" in err)
+        check(r.returncode == 0 and not bad and
+              r.stdout.decode("latin1") == expected,
+              f"sanitizer clean + exact -R {name}", err[:200])
 
     print(f"A2-1841 lsx host suite: {checks} checks, {len(failures)} failures")
     return 1 if failures else 0

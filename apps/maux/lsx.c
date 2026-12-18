@@ -11,6 +11,9 @@
  *   the columns even on a pipe and $COLUMNS (80 default) sets the width.
  *   Entries carry their color/recurse kind from the dirent's d_type, so
  *   plain listings do not lstat each entry.
+ *   A2-1857: -R gives every recursion level its own slice of the shared
+ *   name/cell store, so a nested listing cannot clobber a pending
+ *   sibling directory (the A2-1841 cells[].name aliasing regression).
  *   -l  long format: type+perms (incl. s/S/t/T), nlink, owner/group
  *       (names via /etc/passwd+/etc/group, numeric with -n or on lookup
  *       miss), size, fixed "YYYY-MM-DD HH:MM" mtime, name, and
@@ -119,6 +122,14 @@ static void lx_u(unsigned long v)
 
 #define LSX_PATH_LEN 192
 
+/* A2-1857: names[] and cells[] are one store shared by the whole
+ * recursion chain.  list_dir() gets a `base` slice: it writes
+ * names[base..base+count-1] and hands a nested call base+count, so a
+ * child can never overwrite a name an outer level still has to read.
+ * (A2-1841's cells[].name pointers into the single global let a nested
+ * listing clobber the outer level's pending siblings.)  A flat listing
+ * still gets all LSX_MAX_ENTRIES slots; the budget is shared only while
+ * directories are actually being recursed (depth < LSX_MAX_DEPTH). */
 static char names[LSX_MAX_ENTRIES][LSX_NAME_CAP];
 static char path_pool[LSX_MAX_DEPTH + 1][LSX_PATH_LEN];
 static char link_buf[128];
@@ -382,13 +393,14 @@ static int join_path(char *dst, const char *dir, const char *name)
     return *name != '\0';
 }
 
-static void list_dir(const char *path, int depth);
+static void list_dir(const char *path, int depth, int base);
 
-static void list_dir(const char *path, int depth)
+static void list_dir(const char *path, int depth, int base)
 {
     DIR *d;
     struct dirent *de;
-    int count = 0, truncated = 0, i;
+    int next = base, count, shown, truncated = 0, i;
+    struct lx_cell *cl = cells + base;
 
     d = opendir(path);
     if (!d) {
@@ -414,13 +426,15 @@ static void list_dir(const char *path, int depth)
             continue;
         if (name[0] == '.' && !is_dot && !opts.all)
             continue;
-        if (!lsx_add_name(names, &count, name)) {
+        /* A2-1857: `next` is the absolute slot, so lsx_add_name's own
+         * LSX_MAX_ENTRIES check bounds the whole recursion chain. */
+        if (!lsx_add_name(names, &next, name)) {
             truncated = 1;
             continue;
         }
         /* A2-1841: the kind comes with the dirent, so a plain listing
          * never stats an entry just to color it or to recurse into it. */
-        lx_cell_init(&cells[count - 1], names[count - 1],
+        lx_cell_init(&cells[next - 1], names[next - 1],
                      lx_kind_from_dirent(de), 0);
     }
     closedir(d);
@@ -433,7 +447,9 @@ static void list_dir(const char *path, int depth)
         tf_puts(2, " entries\n");
         rc = 1;
     }
-    lsx_sort_cells(cells, count);
+    count = next - base;
+    lsx_sort_cells(cl, count);
+    shown = count;
 
     if (lx_multi) {
         /* The first row cannot print before every width is known.  -i
@@ -445,10 +461,10 @@ static void list_dir(const char *path, int depth)
         for (i = 0; i < count; i++) {
             if (opts.inode) {
                 struct stat st;
-                if (join_path(child, path, cells[i].name)) {
+                if (join_path(child, path, cl[i].name)) {
                     lx_flush();
                     tf_puts(2, "lsx: path too long at '");
-                    tf_puts(2, cells[i].name);
+                    tf_puts(2, cl[i].name);
                     tf_puts(2, "'\n");
                     rc = 1;
                     continue;
@@ -461,27 +477,27 @@ static void list_dir(const char *path, int depth)
                     rc = 1;
                     continue;
                 }
-                cells[i].ino = (unsigned long)st.st_ino;
-                cells[i].kind =
+                cl[i].ino = (unsigned long)st.st_ino;
+                cl[i].kind =
                     (unsigned char)lx_kind_from_mode((unsigned)st.st_mode);
-            } else if (cells[i].kind == LX_KIND_UNKNOWN && color_on) {
+            } else if (cl[i].kind == LX_KIND_UNKNOWN && color_on) {
                 struct stat st;
-                if (!join_path(child, path, cells[i].name) &&
+                if (!join_path(child, path, cl[i].name) &&
                     LSX_LSTAT(child, &st) == 0)
-                    cells[i].kind =
+                    cl[i].kind =
                         (unsigned char)lx_kind_from_mode((unsigned)st.st_mode);
             }
-            lx_cell_width(&cells[i]);
+            lx_cell_width(&cl[i]);
             if (n != i)
-                cells[n] = cells[i];        /* drop skipped entries */
+                cl[n] = cl[i];              /* drop skipped entries */
             n++;
         }
-        count = n;
-        print_multi(cells, count);
+        shown = n;
+        print_multi(cl, shown);
     } else {
         char *child = path_pool[depth + 1];
         for (i = 0; i < count; i++) {
-            const char *name = cells[i].name;
+            const char *name = cl[i].name;
             struct stat st;
             if (join_path(child, path, name)) {
                 lx_flush();
@@ -502,7 +518,7 @@ static void list_dir(const char *path, int depth)
                 }
                 print_entry(name, &st, child);
             } else {
-                int kind = cells[i].kind;
+                int kind = cl[i].kind;
                 if (kind == LX_KIND_UNKNOWN) {
                     if (color_on && LSX_LSTAT(child, &st) == 0)
                         kind = lx_kind_from_mode((unsigned)st.st_mode);
@@ -516,14 +532,17 @@ static void list_dir(const char *path, int depth)
     }
     if (opts.recursive && lsx_depth_ok(depth + 1)) {
         char *child = path_pool[depth + 1];
-        for (i = 0; i < count; i++) {
-            const char *name = cells[i].name;
+        /* A2-1857: `next` (the absolute slot after this level's names)
+         * is the child's base, so a nested call cannot touch a name this
+         * level still reads after it returns. */
+        for (i = 0; i < shown; i++) {
+            const char *name = cl[i].name;
             int isdir;
             if (name[0] == '.' &&
                 (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
                 continue;
-            isdir = cells[i].kind == 1;
-            if (cells[i].kind == LX_KIND_UNKNOWN) {
+            isdir = cl[i].kind == 1;
+            if (cl[i].kind == LX_KIND_UNKNOWN) {
                 struct stat st;
                 if (join_path(child, path, name))
                     continue;
@@ -537,7 +556,7 @@ static void list_dir(const char *path, int depth)
                 continue;
             lx_ch('\n');
             lx_flush();
-            list_dir(child, depth + 1);
+            list_dir(child, depth + 1, next);
         }
     }
     lx_flush();
@@ -569,7 +588,7 @@ int main(int argc, char **argv)
     operand_count = nops > 0 ? nops : 1;
 
     if (nops == 0) {
-        list_dir(".", 0);
+        list_dir(".", 0, 0);
         lx_flush();
         return rc;
     }
@@ -613,7 +632,7 @@ int main(int argc, char **argv)
                 continue;
             if (operand_count > 1)
                 lx_ch('\n');
-            list_dir(argv[i], 0);
+            list_dir(argv[i], 0, 0);
         }
     }
     lx_flush();

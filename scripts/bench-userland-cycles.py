@@ -42,6 +42,10 @@ OUT = 32768
 WORKLOADS = {}
 
 # ------------------------------------------------------------------ seq -----
+# A2-1857: flags that apply to the new (worktree) build only -- the
+# workload TU is appended to both sides, so an ABI change needs a switch.
+NEW_FLAGS = {'lsx': ['-DA2_LSX_SLICES=1']}
+
 WORKLOADS['seq'] = ("""
 #include <unistd.h>
 
@@ -1006,9 +1010,16 @@ static void l_workload(unsigned rounds)
         st.st_mode = 0120777u;
         opts.long_fmt = 1;
         print_entry("a-link", &st, "a-link");
-        /* A2-1841: a plain /bin-sized listing per round. */
+        /* A2-1841: a plain /bin-sized listing per round.  A2-1857 added
+         * the recursion-slice base argument to list_dir(); the harness
+         * defines A2_LSX_SLICES for the new build only, so the base
+         * source still compiles with its 2-argument call. */
         opts.long_fmt = 0; opts.inode = 0; color_on = 0;
+#ifdef A2_LSX_SLICES
+        list_dir("/bin", 0, 0);
+#else
         list_dir("/bin", 0);
+#endif
     }
     x_ret += (unsigned long)x_len;
     x_sink = x_out;
@@ -3170,7 +3181,8 @@ def main():
         new_src = (ROOT / src).read_text()
         b_bin = make_bench(tool, base_src, tmp, f'{tool}-base',
                            extra=base_iquote)
-        n_bin = make_bench(tool, new_src, tmp, f'{tool}-new')
+        n_bin = make_bench(tool, new_src, tmp, f'{tool}-new',
+                           extra=NEW_FLAGS.get(tool, ()))
         b_cyc, b_v = run(b_bin, tool, tmp)
         n_cyc, n_v = run(n_bin, tool, tmp)
         names = DUMP[tool]
