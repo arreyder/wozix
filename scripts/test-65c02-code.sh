@@ -17,6 +17,9 @@ case $#:$* in
     *) echo "usage: $0 [--built]  (--built: skip the direct-minix image rebuild; still stages build/bin/maux/* and builds the drivers into build/65c02-code/drivers/)" >&2; exit 2 ;;
 esac
 python3 -W error -B -m unittest discover -s scripts -p 'test_check_65c02_code.py'
+# A2-1744: no guest tool may call the libc fopen() (it needs heap the
+# process may not have; A2-1740 found service/jq dead on the card).
+python3 -I -B scripts/check-guest-fopen.py || { echo "65C02 code gate: guest fopen audit FAILED" >&2; exit 1; }
 stage_make bin/maux/cbank.bin "$ROOT/build/bin/maux-llvm/cbank.bin" \
     "$ROOT/build/bin/maux/chello.bin" "$ROOT/build/bin/maux-llvm/chello.bin" \
     "$ROOT/build/bin/maux-llvm/msh.bin"

@@ -37,9 +37,11 @@
 #include "cli_help.h"
 #include <errno.h>
 #include <stdint.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(__mos__) || defined(__CC65__)
 #if defined(PKG_COGS_OFFLOAD)
@@ -411,6 +413,67 @@ static PKG_NOINLINE void set_err(char *errbuf, size_t errlen, const char *msg)
     errbuf[m] = '\0';
 }
 
+/* A2-1744: the guest's libc fopen() needs heap the process may not have
+ * (the A2-1643 inetd lesson; A2-1740 found service/jq dead on the card), so
+ * every pkg file path uses raw open/read/write.  Text files arrive
+ * high-bit set with CR ends: the line reader masks + translates. */
+static char pkg_rbuf[256];
+static unsigned pkg_rn, pkg_ri;
+
+static int pkg_getc(int fd, int text)
+{
+    int c;
+
+    if (pkg_ri >= pkg_rn) {
+        int r = (int)read(fd, pkg_rbuf, sizeof pkg_rbuf);
+
+        if (r <= 0)
+            return -1;
+        pkg_rn = (unsigned)r;
+        pkg_ri = 0;
+    }
+    c = (int)(unsigned char)pkg_rbuf[pkg_ri++];
+    if (text) {
+        c &= 0x7f;
+        if (c == '\r')
+            c = '\n';
+    }
+    return c;
+}
+
+/* fgets semantics (up to cap-1 chars, the newline included) with maux text
+ * normalization; 1 when a line was stored, 0 at EOF. */
+static int pkg_fgets(int fd, char *buf, int cap)
+{
+    int n = 0;
+
+    while (n < cap - 1) {
+        int c = pkg_getc(fd, 1);
+
+        if (c < 0)
+            break;
+        buf[n++] = (char)c;
+        if (c == '\n')
+            break;
+    }
+    buf[n] = '\0';
+    return n ? 1 : 0;
+}
+
+static PKG_NOINLINE int write_all_fd(int fd, const char *buf, unsigned n)
+{
+    unsigned off = 0;
+
+    while (off < n) {
+        int w = (int)write(fd, buf + off, n - off);
+
+        if (w <= 0)
+            return -1;
+        off += (unsigned)w;
+    }
+    return 0;
+}
+
 /* Read one index file at an explicit path. Comment lines (starting '#') are
  * skipped; a "#pkg-repo <base>" comment (written by `pkg update` into the
  * cache) stamps every entry's origin so installs know where to fetch. */
@@ -418,18 +481,18 @@ static struct pkg_entry *read_index_path(const char *path, int *count_out, char 
 {
     char *line = pkg_line;
     static char originbuf[256]; /* sidecar base cap; longer fails closed */
-    FILE *fp;
+    int fd;
     struct pkg_entry *ents = NULL;
     int n = 0, cap = 0;
     originbuf[0] = '\0';
-    fp = fopen(path, "r");
-    if (!fp) {
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
         /* errbuf is 256 B at every call site while path can be 511 B:
          * cap the path so -Wformat-truncation stays silent. */
         snprintf(errbuf, errlen, "cannot open index %.200s", path);
         return NULL;
     }
-    while (fgets(line, sizeof(pkg_line), fp)) {
+    while (pkg_fgets(fd, line, (int)sizeof(pkg_line))) {
         char *f[6], *nl;
         struct pkg_entry *e;
         int ok;
@@ -496,12 +559,12 @@ static struct pkg_entry *read_index_path(const char *path, int *count_out, char 
             }
         }
     }
-    fclose(fp);
+    close(fd);
     *count_out = n;
     return ents;
 fail:
-    if (fp)
-        fclose(fp);
+    if (fd >= 0)
+        close(fd);
     free_entries(ents, n);
     return NULL;
 }
@@ -593,38 +656,41 @@ static PKG_NOINLINE void ensure_parent_dir(const char *filepath)
 static PKG_NOINLINE int stream_copy(const char *src, const char *dst, PkgSha256 *sha, long *total_out, int append)
 {
     unsigned char *chunk = pkg_chunk;
-    FILE *in = fopen(src, "rb");
-    FILE *out;
+    int in = open(src, O_RDONLY);
+    int out;
     long total = 0;
     int bad = 0;
-    if (!in)
+
+    if (in < 0)
         return -1;
-    out = fopen(dst, append ? "ab" : "wb");
-    if (!out) {
-        fclose(in);
+    out = open(dst, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0644);
+    if (out < 0) {
+        close(in);
         return -1;
     }
     if (sha)
         sha_init(sha);
     for (;;) {
-        size_t got = fread(chunk, 1, sizeof(pkg_chunk), in);
+        int got = (int)read(in, chunk, sizeof(pkg_chunk));
+
+        if (got < 0) {
+            bad = 1;
+            break;
+        }
         if (got > 0) {
             if (sha)
-                sha_update(sha, chunk, got);
+                sha_update(sha, chunk, (unsigned)got);
             total += (long)got;
-            if (fwrite(chunk, 1, got, out) != got) {
+            if (write_all_fd(out, (const char *)chunk, (unsigned)got) != 0) {
                 bad = 1;
                 break;
             }
         }
-        if (got < sizeof(pkg_chunk)) {
-            if (ferror(in))
-                bad = 1;
+        if (got < (int)sizeof(pkg_chunk))
             break;
-        }
     }
-    fclose(in);
-    if (fclose(out) != 0)
+    close(in);
+    if (close(out) != 0)
         bad = 1;
     if (bad) {
         remove(dst);
@@ -635,11 +701,11 @@ static PKG_NOINLINE int stream_copy(const char *src, const char *dst, PkgSha256 
     return 0;
 }
 
-static PKG_NOINLINE int fetch_emit(FILE *out, PkgSha256 *sha, long *total, const unsigned char *buf, unsigned n)
+static PKG_NOINLINE int fetch_emit(int out, PkgSha256 *sha, long *total, const unsigned char *buf, unsigned n)
 {
     if (n == 0)
         return 0;
-    if (fwrite(buf, 1, n, out) != n)
+    if (write_all_fd(out, (const char *)buf, n) != 0)
         return -1;
     if (sha)
         sha_update(sha, buf, n);
@@ -647,17 +713,6 @@ static PKG_NOINLINE int fetch_emit(FILE *out, PkgSha256 *sha, long *total, const
     return 0;
 }
 
-static PKG_NOINLINE int write_all_fd(int fd, const char *buf, unsigned n)
-{
-    unsigned off = 0;
-    while (off < n) {
-        int w = (int)write(fd, buf + off, n - off);
-        if (w <= 0)
-            return -1;
-        off += (unsigned)w;
-    }
-    return 0;
-}
 
 #if defined(__mos__) || defined(__CC65__)
 static int pkg_ipv4(const char *s, unsigned char ip[4])
@@ -701,7 +756,7 @@ static PKG_LC int http_fetch_to_file(const char *url, const char *dst, PkgSha256
     unsigned char *chunk = pkg_chunk;
     static union { char req[384]; char spec[384]; } reqspec;
     unsigned port;
-    FILE *out = NULL;
+    int out = -1;
     unsigned hlen = 0, used = 0;
     unsigned char hm = 0, prevlf = 0;
     int hdone = 0;
@@ -766,8 +821,8 @@ static PKG_LC int http_fetch_to_file(const char *url, const char *dst, PkgSha256
             goto done;
     }
 #endif
-    out = fopen(dst, "wb");
-    if (!out)
+    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0)
         goto done;
     if (sha)
         sha_init(sha);
@@ -821,16 +876,16 @@ static PKG_LC int http_fetch_to_file(const char *url, const char *dst, PkgSha256
     }
     if (!hdone)
         err = 1;
-    if (out) {
-        if (fclose(out) != 0)
+    if (out >= 0) {
+        if (close(out) != 0)
             err = 1;
-        out = NULL;
+        out = -1;
         if (err)
             remove(dst);
     }
 done:
-    if (out) {
-        fclose(out);
+    if (out >= 0) {
+        close(out);
         remove(dst);
     }
 #if defined(__mos__) || defined(__CC65__)
@@ -866,13 +921,13 @@ static PKG_NOINLINE void free_strs(char **arr, int n)
 static PKG_LC char **read_lines(const char *path, int *n_out)
 {
     char *line = pkg_line;
-    FILE *f = fopen(path, "r");
+    int fd = open(path, O_RDONLY);
     char **arr = NULL;
     int n = 0, cap = 0;
     *n_out = 0;
-    if (!f)
+    if (fd < 0)
         return NULL;
-    while (fgets(line, sizeof(pkg_line), f)) {
+    while (pkg_fgets(fd, line, (int)sizeof(pkg_line))) {
         char *nl = strchr(line, '\n');
         char *cr;
         if (nl)
@@ -895,7 +950,7 @@ static PKG_LC char **read_lines(const char *path, int *n_out)
             break;
         n++;
     }
-    fclose(f);
+    close(fd);
     *n_out = n;
     return arr;
 }
@@ -919,19 +974,20 @@ static PKG_LC char **load_repos(int *n_out)
 static PKG_LC int write_lines(const char *path, char **arr, int n)
 {
     char *tmpp = pkg_tmpp;
-    FILE *f;
+    int f;
     int i, bad = 0;
     if (snprintf(tmpp, PATH_MAX_LOCAL, "%s.tmp", path) >= (int)PATH_MAX_LOCAL)
         return -1;
     ensure_parent_dir(path);
     (void)remove(tmpp); /* ProDOS CREATE fails if the temp already exists */
-    f = fopen(tmpp, "w");
-    if (!f)
+    f = open(tmpp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0)
         return -1;
     for (i = 0; i < n; i++)
-        if (fprintf(f, "%s\n", arr[i]) < 0)
+        if (write_all_fd(f, arr[i], (unsigned)strlen(arr[i])) != 0 ||
+            write_all_fd(f, "\n", 1) != 0)
             bad = 1;
-    if (fclose(f) != 0)
+    if (close(f) != 0)
         bad = 1;
     if (bad) {
         remove(tmpp);
@@ -1031,7 +1087,7 @@ static PKG_LC int fetch_repo_index(const char *base, const char *cachepath)
 {
     char *tmp = pkg_tmpp, *src = pkg_scratch;
     int bad = 0;
-    FILE *out;
+    int out;
     ensure_dir(pkg_cache_dir);
     if (snprintf(tmp, PATH_MAX_LOCAL, "%s.tmp", cachepath) >= (int)PATH_MAX_LOCAL)
         return -1;
@@ -1044,14 +1100,20 @@ static PKG_LC int fetch_repo_index(const char *base, const char *cachepath)
         if (stream_copy(src, tmp, NULL, NULL, 0) != 0)
             return -1;
     }
-    out = fopen(cachepath, "wb");
-    if (!out) {
+    out = open(cachepath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) {
         remove(tmp);
         return -1;
     }
-    if (fprintf(out, "#pkg-repo %s\n", base) < 0)
-        bad = 1;
-    if (fclose(out) != 0)
+    {
+        char hdr[300];
+        int hl = snprintf(hdr, sizeof hdr, "#pkg-repo %s\n", base);
+
+        if (hl <= 0 || hl >= (int)sizeof hdr ||
+            write_all_fd(out, hdr, (unsigned)hl) != 0)
+            bad = 1;
+    }
+    if (close(out) != 0)
         bad = 1;
     if (!bad && stream_copy(tmp, cachepath, NULL, NULL, 1) != 0)
         bad = 1;
@@ -1112,16 +1174,16 @@ static PKG_LC struct pkg_entry *load_cached_all(int *n_out, int *files_out)
     struct pkg_entry *ents = NULL;
     int n = 0, cap = 0, files = 0, i;
     for (i = 0;; i++) {
-        FILE *f;
+        int f;
         int cn = 0, j;
         char err[256] = {0};
         struct pkg_entry *ce;
         if (snprintf(path, PATH_MAX_LOCAL, "%s/repo%d.txt", pkg_cache_dir, i) >= (int)PATH_MAX_LOCAL)
             break;
-        f = fopen(path, "rb");
-        if (!f)
+        f = open(path, O_RDONLY);
+        if (f < 0)
             break;
-        fclose(f);
+        close(f);
         files++;
         ce = read_index_path(path, &cn, err, sizeof(err));
         if (!ce && err[0]) {
@@ -1371,12 +1433,13 @@ static int install_entry(const struct pkg_entry *e, const char *src, int src_is_
 #if defined(PKG_COGS_OFFLOAD) && defined(__mos__) && defined(PKG_USE_LC)
         if (pkg_cogs_fits(total)) {
             static unsigned char cbuf[PKG_COGS_HASH_MAX];
-            FILE *cf = fopen(tmp, "rb");
+            int cf = open(tmp, O_RDONLY);
 
-            if (cf) {
-                size_t got = fread(cbuf, 1, sizeof cbuf, cf);
-                (void)fclose(cf);
-                if (got == (size_t)total &&
+            if (cf >= 0) {
+                int got = (int)read(cf, cbuf, sizeof cbuf);
+
+                close(cf);
+                if (got == (int)total &&
                     pkg_cogs_sha256(cbuf, (unsigned)got, raw) == 0)
                     have = 1;
             }

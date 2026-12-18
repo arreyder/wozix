@@ -6,6 +6,8 @@
  * changes which lines print, never the exit status.
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,10 +44,22 @@ static void live_summary(void)
 int main(void)
 {
     static char filebuf[MOTD_MAX + 1];
-    FILE *f = fopen(MOTD_PATH, "r");
-    if (f != NULL) {
-        size_t n = fread(filebuf, 1, MOTD_MAX, f);
-        fclose(f);
+    int fd = open(MOTD_PATH, O_RDONLY);
+
+    if (fd >= 0) {
+        int n = (int)read(fd, filebuf, MOTD_MAX);
+        unsigned i;
+
+        close(fd);
+        if (n < 0)
+            n = 0;
+        /* maux text arrives high-bit set with CR ends; the console wants
+         * plain LF text (A2-1744: raw read has no stdio text mode). */
+        for (i = 0; i < (unsigned)n; ++i) {
+            char c = (char)(filebuf[i] & 0x7f);
+
+            filebuf[i] = (c == '\r') ? '\n' : c;
+        }
         filebuf[n] = '\0';
         fputs(filebuf, stdout);
         return 0;
