@@ -4,8 +4,11 @@
  * SDK) and a host gcc provide, so the exact logic is unit-tested on Linux
  * (apps/maux/logger_host_test.c) and shipped unchanged on the 6502.
  *
- * RFC 3164-compatible line:  <PRI>apple2e <tag>: <message>\n
+ * RFC 3164-compatible line:  <PRI>[stamp]HOST <tag>: <message>\n
  * PRI = facility*8 + severity (user.notice = 13, kern.info = 6, daemon.err = 27).
+ * A2-1818: HOST defaults to "apple2e" and is replaced by lf_set_host() with
+ * the first token of /etc/hostname (logger loads it through hn_read() from
+ * hostname_core.h), so a card configured as a2e0 logs as a2e0.
  */
 #ifndef MAUX_LOGFMT_H
 #define MAUX_LOGFMT_H
@@ -17,7 +20,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define LF_HOST        "apple2e"
+#define LF_HOST        "apple2e"   /* fallback host: no /etc/hostname */
+#define LF_HOST_MAX    64
 #define LF_DEFAULT_MAX 8192L   /* rotate the log before ProDOS fills up */
 #define LF_LINE_MAX    256
 #define LF_UDP_MAX     192     /* gateway MaxPayload / net_send_udp cap */
@@ -26,6 +30,32 @@
  * Declared here rather than including <net.h> so this header stays
  * include-path-free: logger_host_test.c compiles with system headers only. */
 int net_send_udp(const char *hostport, const void *data, unsigned int len);
+
+/* The current RFC 3164 host field.  Header-local state (one instance per
+ * translation unit) so logfmt.h stays include-path-free; default LF_HOST. */
+static inline char *lf_host_buf(void)
+{
+    static char buf[LF_HOST_MAX] = LF_HOST;
+    return buf;
+}
+
+/* Set the host field.  NULL/"" restores the LF_HOST fallback; a name longer
+ * than LF_HOST_MAX-1 bytes is truncated (the caller's token was trimmed). */
+static inline void lf_set_host(const char *host)
+{
+    char *buf = lf_host_buf();
+    unsigned n;
+
+    if (!host || !*host) {
+        strcpy(buf, LF_HOST);
+        return;
+    }
+    n = (unsigned)strlen(host);
+    if (n >= LF_HOST_MAX)
+        n = LF_HOST_MAX - 1;
+    memcpy(buf, host, n);
+    buf[n] = '\0';
+}
 
 /* Parse "-p": "user.notice", "kern.info", a bare facility (severity = notice)
  * or a decimal PRI 0..191. Returns 0 and sets *pri, or -1. */
@@ -95,7 +125,7 @@ static inline int lf_format_line_at(char *out, unsigned cap, int pri,
                                     const char *stamp)
 {
     return snprintf(out, cap, "<%d>%s%s %s: %s\n", pri, stamp ? stamp : "",
-                    LF_HOST, tag, msg);
+                    lf_host_buf(), tag, msg);
 }
 
 static inline int lf_format_line(char *out, unsigned cap, int pri,
@@ -110,7 +140,7 @@ static inline int lf_format_udp_at(char *out, unsigned cap, int pri,
                                    const char *stamp)
 {
     return snprintf(out, cap, "<%d>%s%s %s: %s", pri, stamp ? stamp : "",
-                    LF_HOST, tag, msg);
+                    lf_host_buf(), tag, msg);
 }
 
 static inline int lf_format_udp(char *out, unsigned cap, int pri,

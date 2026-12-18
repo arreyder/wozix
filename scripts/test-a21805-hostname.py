@@ -198,9 +198,14 @@ check('/etc/hostname' in httpd and 'host_name' in httpd,
       'httpd reads /etc/hostname for its reported host')
 check('s->hostname' in read('apps/maux/httpd_core.h').decode(),
       'httpd_core emits the hostname field (fallback apple2e)')
+# A2-1818 supersedes the A2-1805 audit fact here: logger/logfmt now resolve
+# the RFC 3164 host from /etc/hostname (first token) with an apple2e fallback
+# instead of always emitting "apple2e".
 logsrc = (read('apps/maux/logger.c').decode() + read('apps/maux/logfmt.h').decode())
-check('hostname' not in logsrc,
-      'logger/logfmt carry no hostname field (RFC 3164 timestamp+tag only)')
+check('lf_set_host' in logsrc and 'hn_read' in logsrc and
+      '#define LF_HOST' in logsrc and '"/etc/hostname"' not in logsrc,
+      'A2-1818: logger/logfmt resolve the RFC 3164 host via hn_read/lf_set_host, '
+      'LF_HOST is only the fallback')
 syslogd = (list((ROOT / 'apps/maux').glob('syslogd*')) +
            list((ROOT / 'sdk/maux').rglob('syslogd*')))
 check(not syslogd, 'no syslogd binary in the tree (logger is the only syslog client)',

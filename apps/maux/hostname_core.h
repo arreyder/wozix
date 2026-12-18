@@ -1,7 +1,12 @@
-/* hostname_core.h -- pure C for hostname(1) (A2-648). Host-testable: the
- * validation and the file-body trim are the parts worth asserting. */
+/* hostname_core.h -- pure C for hostname(1) (A2-648) and the runtime
+ * /etc/hostname reader shared with logger (A2-1818). Host-testable: the
+ * validation, the file-body trim and the first-token read are the parts
+ * worth asserting. */
 #ifndef HOSTNAME_CORE_H
 #define HOSTNAME_CORE_H
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #define HN_MAX 63
 #ifndef HN_PATH
@@ -47,6 +52,33 @@ static inline unsigned hn_trim(const char *in, unsigned inlen, char *out, unsign
     }
     out[o] = '\0';
     return o;
+}
+
+/* Read the first whitespace-delimited token of `path` into out[cap].  Returns
+ * the length written, or 0 when the file is missing/unreadable/empty (the
+ * caller then uses HN_FALLBACK).  A2-1818: the same rule hostname(1) applies,
+ * shared so logger can name the machine without hardcoding "apple2e". */
+static inline unsigned hn_read_path(const char *path, char *out, unsigned cap)
+{
+    char raw[256];
+    int fd, n;
+
+    if (!path || !out || cap == 0)
+        return 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    n = (int)read(fd, raw, sizeof raw);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    return hn_trim(raw, (unsigned)n, out, cap);
+}
+
+/* hn_read_path for the configured HN_PATH (/etc/hostname). */
+static inline unsigned hn_read(char *out, unsigned cap)
+{
+    return hn_read_path(HN_PATH, out, cap);
 }
 
 #endif

@@ -3,6 +3,9 @@
  * Compiled with the system headers, it exercises the exact RFC 3164 PRI
  * encoding, tag/message formatting, stdin-style line logging, 8 KiB-style
  * rotation, and the dmesg -n / -c tail/clear logic that ships on the 6502.
+ * A2-1818 adds the runtime RFC 3164 host field: hn_read_path() first-token
+ * reads (the loader logger uses on /etc/hostname), lf_set_host()/
+ * lf_host_buf(), the "apple2e" fallback and host naming in every line shape.
  *
  *   gcc -std=c99 -Wall -Wextra -Werror -o /tmp/logger_host \
  *       apps/maux/logger_host_test.c && /tmp/logger_host
@@ -15,6 +18,7 @@
 #include <unistd.h>
 
 #include "logfmt.h"
+#include "hostname_core.h"         /* A2-1818: hn_read_path */
 #include "host_tmpdir.h"           /* A2-1698 */
 
 /* --- mock net_send_udp sink (logfmt.h declares it; the real one is in
@@ -198,6 +202,95 @@ int main(void)
     }
     mu_rc = -1;
     check(lf_send_udp("127.0.0.1:514", 13, "t", "x") < 0, "net_send_udp < 0 propagates");
+
+    /* A2-1818: the RFC 3164 host field is runtime state -- the first token
+     * of /etc/hostname (hn_read_path, the loader logger calls at startup)
+     * with the LF_HOST "apple2e" fallback when it is missing/empty. */
+    {
+        char hf[600], hb[LF_HOST_MAX], hlog[600];
+        FILE *f;
+
+        snprintf(hf, sizeof hf, "%s/hostname", dir);
+
+        /* hn_read_path: first token, leading/trailing whitespace + CRLF. */
+        f = fopen(hf, "w");
+        fputs("a2e0\n", f);
+        fclose(f);
+        check(hn_read_path(hf, hb, sizeof hb) == 4 && strcmp(hb, "a2e0") == 0,
+              "hn_read_path: a2e0 from an /etc/hostname body");
+        f = fopen(hf, "w");
+        fputs("  a2e0.wozix.org \r\n", f);
+        fclose(f);
+        check(hn_read_path(hf, hb, sizeof hb) == 14 &&
+                  strcmp(hb, "a2e0.wozix.org") == 0,
+              "hn_read_path: whitespace-skipped first token (FQDN kept whole)");
+        f = fopen(hf, "w");
+        fclose(f);
+        check(hn_read_path(hf, hb, sizeof hb) == 0, "hn_read_path: empty file -> 0");
+        f = fopen(hf, "w");
+        fputs(" \t\r\n", f);
+        fclose(f);
+        check(hn_read_path(hf, hb, sizeof hb) == 0, "hn_read_path: blank file -> 0");
+        check(hn_read_path("/nonexistent/a21818", hb, sizeof hb) == 0,
+              "hn_read_path: missing file -> 0");
+
+        /* Loader -> formatter: a2e0 reaches every line shape. */
+        lf_set_host(NULL);
+        check(strcmp(lf_host_buf(), "apple2e") == 0, "host defaults to apple2e");
+        f = fopen(hf, "w");
+        fputs("a2e0\n", f);
+        fclose(f);
+        if (hn_read_path(hf, hb, sizeof hb) > 0)
+            lf_set_host(hb);
+        check(strcmp(lf_host_buf(), "a2e0") == 0, "hn_read_path -> lf_set_host picks a2e0");
+        check(lf_format_line(out, sizeof out, 13, "boot", "hello") > 0 &&
+                  strcmp(out, "<13>a2e0 boot: hello\n") == 0,
+              "line names the configured host (a2e0)");
+        check(lf_format_line_at(out, sizeof out, 13, "boot", "hello",
+                                "Dec 18 05:45:12 ") > 0 &&
+                  strcmp(out, "<13>Dec 18 05:45:12 a2e0 boot: hello\n") == 0,
+              "stamped line names the configured host");
+        check(lf_format_udp_at(out, sizeof out, 27, "crond", "job",
+                               "Jan  1 00:00:00 ") > 0 &&
+                  strcmp(out, "<27>Jan  1 00:00:00 a2e0 crond: job") == 0,
+              "UDP datagram names the configured host");
+
+        /* Custom hostnames, reset semantics, over-long truncation. */
+        lf_set_host("lab-42");
+        check(lf_format_line(out, sizeof out, 13, "t", "m") > 0 &&
+                  strcmp(out, "<13>lab-42 t: m\n") == 0,
+              "custom hostname (lab-42) respected");
+        lf_set_host("a2e0.wozix.org");
+        check(strcmp(lf_host_buf(), "a2e0.wozix.org") == 0, "dotted FQDN token kept whole");
+        lf_set_host("");
+        check(strcmp(lf_host_buf(), "apple2e") == 0, "empty host -> apple2e");
+        lf_set_host(NULL);
+        check(strcmp(lf_host_buf(), "apple2e") == 0, "NULL host -> apple2e");
+        {
+            char big[LF_HOST_MAX + 16];
+
+            memset(big, 'a', sizeof big - 1);
+            big[sizeof big - 1] = '\0';
+            lf_set_host(big);
+            check(strlen(lf_host_buf()) == LF_HOST_MAX - 1,
+                  "over-long host truncated to LF_HOST_MAX-1");
+        }
+        lf_set_host(NULL);
+
+        /* The whole write paths use the host field too. */
+        lf_set_host("a2e0");
+        snprintf(hlog, sizeof hlog, "%s/hostlog", dir);
+        check(lf_log_line_at(hlog, 0, 13, "boot", "hello", NULL, NULL) == 0 &&
+                  strcmp(slurp(hlog), "<13>a2e0 boot: hello\n") == 0,
+              "lf_log_line_at writes the configured host");
+        mu_rc = 0;
+        check(lf_send_udp("127.0.0.1:514", 13, "boot", "hello") == 0 &&
+                  mu_len == 20 &&
+                  memcmp(mu_data, "<13>a2e0 boot: hello", 20) == 0,
+              "UDP payload carries the configured host");
+        lf_set_host(NULL);
+        mu_rc = 0;
+    }
 
     printf("logger_host_test: %d checks, %d failed\n", checks, fails);
     return fails != 0;

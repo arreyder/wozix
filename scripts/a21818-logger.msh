@@ -1,0 +1,19 @@
+# A2-1818 MAME smoke: logger names the machine from /etc/hostname (a2e0).
+# The workstation card is configured a2e0, so logger must write
+# <13>...a2e0 boot: hello to /usr/log/messages and a a2e0 smoke: line-one
+# line to a custom -f log; the run then bye's and the host scores the files.
+S=/root/a21818-s
+true > $S
+logger -s -t boot hello > /root/a21818-logger 2>&1
+echo L=$? >> $S
+logger -t smoke -f /usr/log/smoke.log line-one > /root/a21818-smokerc 2>&1
+echo M=$? >> $S
+cat /usr/log/messages > /root/a21818-messages 2>&1
+echo C=$? >> $S
+cat /usr/log/smoke.log > /root/a21818-smokelog 2>&1
+echo K=$? >> $S
+echo A21818-DONE > /root/a21818-done
+sync
+echo A21818-BYEBYE > /root/a21818-byebye
+bye
+echo BY=$? >> $S
