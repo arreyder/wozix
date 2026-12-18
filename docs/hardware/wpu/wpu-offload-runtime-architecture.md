@@ -256,6 +256,54 @@ random-type and random-payload frames, post-CRC mutations, and
 truncated frames) asserting a PING/PONG recovery after every
 iteration and a clean valid load+exec at the end.
 
+## Workload modules (A2-1586)
+
+`firmware/wpu-runtime/workloads/` holds two realistic offload workloads
+authored in `wpuasm` and assembled by `tools/wpuasm.py`:
+
+| Module | ID | Input (arena offset 0) | Result | Output |
+|---|---|---|---|---|
+| `adler32.wpuasm` | 0xA260 | `u32 len`, payload | Adler-32(payload) | none |
+| `rle_compress.wpuasm` | 0xA261 | `u32 len`, payload | compressed length | `(count u8, byte u8)` pairs at 0 |
+| `rle_decompress.wpuasm` | 0xA262 | `u32 clen`, pairs | expanded length | payload at 0 |
+
+All three are pure bytecode (no host calls, `caps 0`, no imports) and
+declare tight caps: `stack_ceiling 8`; `adler32` uses `mem_ceiling
+2048`, the RLE pair `mem_ceiling 4096` with the scratch copy placed
+above the output region. A length prefix above the module's scratch
+capacity traps `ERR_BOUNDS` up front, and a decompression whose output
+would reach the scratch base traps the same way, so a malformed request
+can never corrupt the module's own working set. Fuel is 100000
+(`adler32`) and 200000 (RLE); the bridge checks the header fuel against
+its cap before anything runs.
+
+Conventions: the input is length-prefixed because the VM exposes only
+the arena, not the request length; the output length is returned in
+`result` because the EXEC response carries a caller-chosen `out_len`
+slice of the arena from offset 0. The RLE format is the obvious one:
+runs of 1..255 identical bytes encoded as `count, byte`, longer runs
+split; an empty payload compresses to zero bytes.
+
+### Differential and end-to-end tests
+
+- `firmware/wpu-runtime/test/test_wpu_workloads.c` (built and run by
+  `make -C firmware/wpu-runtime test` / `test-asan`) compares every
+  result and output byte against independent host references over
+  empty, 1-byte, 255/256/300-run, alternating, incompressible, and
+  max-payload vectors; checks the fault cases (oversized length, fuel
+  starvation, decompression past the scratch base, structural rejects);
+  and runs a 300-mutation deterministic sweep per image.
+- `firmware/wpu-rp2350/tests/test_wpuctl_loopback.c` drives the same
+  three images through the real client core (`wpuctl_core.h`) ->
+  `wpu_proto` -> `wpu_rp2350_bridge` -> VM over the bounded rings, and
+  covers the fault-isolation contract: bridge fuel cap (`BST_FUEL`),
+  in-VM bounds fault (`BST_VM_FAULT`/`ERR_BOUNDS`) with the module
+  still loaded, verifier rejection with the slot freed, and a PING
+  recovery after each.
+- `scripts/test-wpuctl-host.sh` assembles each workload, checks
+  asm -> dis -> asm byte identity, and runs both suites plain and under
+  ASan/UBSan.
+
 ## RP2350/WPU follow-on (carrier)
 
 Port `wpu_verify.c`/`wpu_vm.c` and the bridge unchanged to RP2350

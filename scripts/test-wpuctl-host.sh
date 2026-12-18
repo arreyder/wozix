@@ -130,7 +130,8 @@ python3 -I -B tools/wpuasm.py asm "$wasm_tmp/loop.wpuasm" -o "$wasm_tmp/loop.wpu
 # C-core built-in images dumped by the loopback binary must match byte-for-byte
 mkdir -p "$wasm_tmp/dump"
 WPUCTL_DUMP_BUILTIN_DIR="$wasm_tmp/dump" \
-    firmware/wpu-rp2350/build/test_wpuctl_loopback_plain >/dev/null
+    firmware/wpu-rp2350/build/test_wpuctl_loopback_plain \
+    firmware/wpu-rp2350/build/workloads >/dev/null
 cmp "$wasm_tmp/dump/sum.wpu" "$wasm_tmp/sum.wpu"
 cmp "$wasm_tmp/dump/xor.wpu" "$wasm_tmp/xor.wpu"
 # asm -> dis -> asm round-trip byte-identical; malformed dis fails nonzero
@@ -143,6 +144,18 @@ if python3 -I -B tools/wpuasm.py dis "$wasm_tmp/bad.wpu" >/dev/null 2>&1; then
 fi
 rm -rf "$wasm_tmp"
 echo "wpuasm parity/round-trip: PASS"
+
+echo "== wpuasm workload modules (A2-1586) =="
+wl_tmp=$(mktemp -d)
+for w in firmware/wpu-runtime/workloads/*.wpuasm; do
+    n=$(basename "$w" .wpuasm)
+    python3 -I -B tools/wpuasm.py asm "$w" -o "$wl_tmp/$n.wpu"
+    python3 -I -B tools/wpuasm.py dis "$wl_tmp/$n.wpu" -o "$wl_tmp/$n.wpuasm"
+    python3 -I -B tools/wpuasm.py asm "$wl_tmp/$n.wpuasm" -o "$wl_tmp/$n.round.wpu"
+    cmp "$wl_tmp/$n.wpu" "$wl_tmp/$n.round.wpu"
+done
+rm -rf "$wl_tmp"
+echo "wpuasm workloads: PASS ($(ls firmware/wpu-runtime/workloads/*.wpuasm | wc -l | tr -d ' ') modules)"
 
 echo "== build-direct-minix-image.sh bash guard (A2-1574) =="
 guard_out=$(mktemp)

@@ -7,6 +7,10 @@ ASAN_CFLAGS := $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all 
 
 SRC := src/wpu_verify.c src/wpu_vm.c
 TEST_SRC := test/test_wpu_runtime.c
+WORKLOAD_TEST_SRC := test/test_wpu_workloads.c
+WORKLOAD_SRCS := $(wildcard workloads/*.wpuasm)
+WORKLOAD_IMGS := $(patsubst workloads/%.wpuasm,build/workloads/%.wpu,$(WORKLOAD_SRCS))
+WASM := ../../tools/wpuasm.py
 
 RP2350_DIR := ../wpu-rp2350
 BRIDGE_SRC := src/wpu_rp2350_bridge.c \
@@ -21,13 +25,24 @@ BRIDGE_HDRS := include/wpu_rp2350_bridge.h include/wpu_mod.h \
 
 all: test
 
-test: build/test_plain build/test_bridge_plain
+test: build/test_plain build/test_bridge_plain build/test_workloads $(WORKLOAD_IMGS)
 	./build/test_plain
 	./build/test_bridge_plain
+	./build/test_workloads build/workloads
 
 build/test_plain: $(SRC) $(TEST_SRC) include/wpu_mod.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(TEST_SRC)
+
+# A2-1586 workload modules: assemble the wpuasm sources, then run the
+# host-reference differential suite against the built images.
+build/workloads/%.wpu: workloads/%.wpuasm $(WASM)
+	mkdir -p build/workloads
+	python3 $(WASM) asm $< -o $@
+
+build/test_workloads: $(SRC) $(WORKLOAD_TEST_SRC) include/wpu_mod.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(WORKLOAD_TEST_SRC)
 
 build/test_bridge_plain: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 	mkdir -p build
@@ -37,15 +52,20 @@ build/test_asan: $(SRC) $(TEST_SRC) include/wpu_mod.h
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(TEST_SRC)
 
+build/test_workloads_asan: $(SRC) $(WORKLOAD_TEST_SRC) include/wpu_mod.h
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(WORKLOAD_TEST_SRC)
+
 build/test_bridge_asan: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC)
 
 # detect_leaks=0: the sandbox ptrace policy can break leak reporting;
 # the runtime itself performs no allocation (see src/).
-test-asan: build/test_asan build/test_bridge_asan
+test-asan: build/test_asan build/test_bridge_asan build/test_workloads_asan $(WORKLOAD_IMGS)
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_workloads_asan build/workloads
 
 clean:
 	rm -rf build

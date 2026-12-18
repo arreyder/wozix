@@ -1,0 +1,150 @@
+; rle_compress.wpuasm — run-length encode an offload buffer (A2-1586).
+;
+; Input: u32 LE payload length, then payload bytes.
+; Output at mem[0..result): (count u8, byte u8) run pairs, runs capped at
+; 255; result u32 = compressed length (0 for an empty payload).
+;
+; The payload is copied to scratch at 1024 first so the in-place output
+; (up to 2 bytes per input byte) can never clobber unread input.  The
+; 4096-byte ceiling bounds the copy (<= 248 bytes over the wire) and the
+; variable slots; a length prefix above 1024 traps ERR_BOUNDS up front.
+;
+; Scratch: payload copy at 1024; rp=2048, wp=2052, run=2056, byte=2060,
+; i=2064, len=2068 (u32 LE each).  The length prefix is copied to
+; scratch first: the in-place output overwrites mem[0..4) immediately.
+.module_id 0xA261
+.mem_ceiling 4096
+.stack_ceiling 8
+.fuel 200000
+.caps 0
+.entry 0
+
+    push 0
+    load32
+    push 1024
+    gt                      ; len > 1024
+    jnz trap
+    push 0
+    load32
+    push 2068
+    store32                 ; len = mem[0]
+    push 0
+    push 2064
+    store32                 ; i = 0
+copy_loop:
+    push 2064
+    load32
+    push 2068
+    load32
+    lt                      ; i < len
+    jz copy_done
+    push 2064
+    load32
+    push 4
+    add
+    load8                   ; byte
+    push 2064
+    load32
+    push 1024
+    add
+    store8                  ; scratch[i] = byte
+    push 2064
+    load32
+    push 1
+    add
+    push 2064
+    store32                 ; i = i + 1
+    jmp copy_loop
+copy_done:
+    push 0
+    push 2048
+    store32                 ; rp = 0
+    push 0
+    push 2052
+    store32                 ; wp = 0
+comp_loop:
+    push 2048
+    load32
+    push 2068
+    load32
+    lt                      ; rp < len
+    jz comp_done
+    push 2048
+    load32
+    push 1024
+    add
+    load8
+    push 2060
+    store32                 ; byte = scratch[rp]
+    push 1
+    push 2056
+    store32                 ; run = 1
+run_loop:
+    push 2048
+    load32
+    push 2056
+    load32
+    add
+    push 2068
+    load32
+    lt                      ; rp + run < len
+    jz run_done
+    push 2056
+    load32
+    push 255
+    lt                      ; run < 255
+    jz run_done
+    push 2048
+    load32
+    push 2056
+    load32
+    add
+    push 1024
+    add
+    load8                   ; scratch[rp + run]
+    push 2060
+    load32
+    eq
+    jz run_done
+    push 2056
+    load32
+    push 1
+    add
+    push 2056
+    store32                 ; run = run + 1
+    jmp run_loop
+run_done:
+    push 2056
+    load32
+    push 2052
+    load32
+    store8                  ; mem[wp] = run
+    push 2060
+    load32
+    push 2052
+    load32
+    push 1
+    add
+    store8                  ; mem[wp + 1] = byte
+    push 2052
+    load32
+    push 2
+    add
+    push 2052
+    store32                 ; wp = wp + 2
+    push 2048
+    load32
+    push 2056
+    load32
+    add
+    push 2048
+    store32                 ; rp = rp + run
+    jmp comp_loop
+comp_done:
+    push 2052
+    load32
+    ret
+trap:
+    push 4096
+    load8                   ; ERR_BOUNDS: oversized length prefix
+    ret

@@ -40,6 +40,9 @@ LOOP_SRC = tests/test_wpuctl_loopback.c $(SRCS) \
 LOOP_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
            $(RT_DIR)/include/wpu_rp2350_bridge.h ../../apps/maux/wpuctl_core.h
 LOOP_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
+WORKLOAD_SRCS = $(wildcard $(RT_DIR)/workloads/*.wpuasm)
+WORKLOAD_IMGS = $(patsubst $(RT_DIR)/workloads/%.wpuasm,$(BUILD)/workloads/%.wpu,$(WORKLOAD_SRCS))
+WASM = ../../tools/wpuasm.py
 
 .PHONY: all test test-plain test-sanitize pico clean
 
@@ -54,17 +57,22 @@ $(BUILD)/%.o: $(SRCDIR)/%.c $(HDRS) | $(BUILD)
 $(LIB): $(OBJS)
 	$(AR) rcs $@ $^
 
+# A2-1586: assemble the wpuasm workload modules for the loopback suite.
+$(BUILD)/workloads/%.wpu: $(RT_DIR)/workloads/%.wpuasm $(WASM)
+	mkdir -p $(BUILD)/workloads
+	python3 $(WASM) asm $< -o $@
+
 test: test-plain test-sanitize
 
-test-plain: $(SRCS) $(TEST_SRC) $(HDRS) | $(BUILD)
+test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
 	$(BUILD)/test_wpu_plain
 	@echo "== wpuctl loopback tests (plain) =="
 	$(CC) $(CFLAGS) $(LOOP_CFLAGS) $(LOOP_SRC) -o $(BUILD)/test_wpuctl_loopback_plain
-	$(BUILD)/test_wpuctl_loopback_plain
+	$(BUILD)/test_wpuctl_loopback_plain $(BUILD)/workloads
 
-test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) | $(BUILD)
+test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -75,7 +83,7 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) | $(BUILD)
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
 	        $(LOOP_CFLAGS) $(LOOP_SRC) -o $(BUILD)/test_wpuctl_loopback_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
-	        $(BUILD)/test_wpuctl_loopback_san; \
+	        $(BUILD)/test_wpuctl_loopback_san $(BUILD)/workloads; \
 	else \
 	    echo "sanitizers unavailable - skipped"; \
 	fi

@@ -50,6 +50,7 @@ static void check_constants(void)
     CHECK(WCTL_BR_EXEC == WPU_BR_T_EXEC);
     CHECK(WCTL_BR_UNLOAD == WPU_BR_T_UNLOAD);
     CHECK(WCTL_BST_NO_MODULE == WPU_BST_NO_MODULE);
+    CHECK(WPU_BST_VM_FAULT == 0x27u && WPU_BST_OVERFLOW == 0x25u);
     CHECK(WCTL_BST_VERIFY == WPU_BST_VERIFY);
     CHECK(WCTL_BST_FUEL == WPU_BST_FUEL);
     CHECK(WCTL_MOD_MAX == WPU_BRIDGE_MOD_MAX);
@@ -149,14 +150,14 @@ static int loop_get(void *vctx, uint8_t *out)
     return 1;
 }
 
-static void setup(int present)
+static void setup_cap(int present, uint32_t fuel_cap)
 {
     memset(rx_storage, 0, sizeof rx_storage);
     memset(tx_storage, 0, sizeof tx_storage);
     CHECK(wpu_ring_init(&rx_ring, rx_storage, RING_CAP) == 0);
     CHECK(wpu_ring_init(&tx_ring, tx_storage, RING_CAP) == 0);
     wpu_proto_init(&proto, wpu_board_a2pico2());
-    wpu_bridge_init(&bridge, arena, sizeof arena, 0);
+    wpu_bridge_init(&bridge, arena, sizeof arena, fuel_cap);
     CHECK(wpu_bridge_attach(&bridge, &proto) == 0);
     loop_ctx.present = present;
     loop_ctx.corrupt_at_put = -1;
@@ -167,6 +168,11 @@ static void setup(int present)
     bus.put = loop_put;
     bus.get = loop_get;
     wpuctl_init(&client, &bus);
+}
+
+static void setup(int present)
+{
+    setup_cap(present, 0u);
 }
 
 /* --- module builder (same layout as test_wpu_bridge.c) --------------------- */
@@ -639,8 +645,213 @@ static void scenario_missing_slot(void)
     CHECK(wpuctl_list(&client, mods, 2, &count, NULL) == WCTL_E_NODEV);
 }
 
-int main(void)
+/* --- A2-1586 workload modules: host references + end-to-end scenario ------- */
+
+#define WL_ADLER_ID 0xA260u
+#define WL_COMP_ID 0xA261u
+#define WL_DEC_ID 0xA262u
+
+static uint32_t wl_ref_adler32(const uint8_t *p, uint16_t n)
 {
+    uint32_t a = 1u, b = 0u;
+    uint16_t i;
+    for (i = 0u; i < n; i++) {
+        a = (a + p[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+static uint16_t wl_ref_compress(const uint8_t *in, uint16_t n, uint8_t *out)
+{
+    uint16_t rp = 0u, wp = 0u;
+    while (rp < n) {
+        uint8_t byte = in[rp];
+        uint16_t run = 1u;
+        while ((uint16_t)(rp + run) < n && in[rp + run] == byte && run < 255u)
+            run++;
+        out[wp++] = (uint8_t)run;
+        out[wp++] = byte;
+        rp = (uint16_t)(rp + run);
+    }
+    return wp;
+}
+
+static int wl_read_file(const char *path, uint8_t *buf, uint16_t cap,
+                        uint16_t *n)
+{
+    FILE *f = fopen(path, "rb");
+    size_t got;
+    if (!f)
+        return -1;
+    got = fread(buf, 1, cap, f);
+    if (ferror(f) || !feof(f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    *n = (uint16_t)got;
+    return 0;
+}
+
+static uint8_t wl_adler[4096], wl_comp[4096], wl_dec[4096];
+static uint16_t wl_adler_n, wl_comp_n, wl_dec_n;
+
+static void wl_load_images(const char *dir)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/adler32.wpu", dir);
+    if (wl_read_file(path, wl_adler, (uint16_t)sizeof wl_adler, &wl_adler_n) != 0) {
+        printf("test_wpuctl_loopback: cannot read %s\n", path);
+        exit(1);
+    }
+    snprintf(path, sizeof path, "%s/rle_compress.wpu", dir);
+    if (wl_read_file(path, wl_comp, (uint16_t)sizeof wl_comp, &wl_comp_n) != 0) {
+        printf("test_wpuctl_loopback: cannot read %s\n", path);
+        exit(1);
+    }
+    snprintf(path, sizeof path, "%s/rle_decompress.wpu", dir);
+    if (wl_read_file(path, wl_dec, (uint16_t)sizeof wl_dec, &wl_dec_n) != 0) {
+        printf("test_wpuctl_loopback: cannot read %s\n", path);
+        exit(1);
+    }
+}
+
+static void scenario_workloads(void)
+{
+    uint8_t in[4u + 244u];
+    uint8_t out[WCTL_EXEC_OUT_MAX];
+    uint8_t ref[2u * 244u];
+    uint8_t bad[4096];
+    uint32_t result = 0u;
+    uint16_t got = 0u, ref_n = 0u, count = 0u;
+    wpuctl_module_t mods[4];
+    uint16_t i;
+    int rc;
+
+    /* --- adler32: empty, 1 byte, max payload ---------------------------- */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    wctl_wr32(in, 0u);
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 4u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 1u); /* Adler-32 of empty = 1 */
+    wctl_wr32(in, 1u);
+    in[4] = 0xFFu;
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 5u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == wl_ref_adler32(in + 4, 1u));
+    for (i = 0u; i < 244u; i++)
+        in[4u + i] = (uint8_t)(i * 7u + 3u);
+    wctl_wr32(in, 244u);
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 248u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == wl_ref_adler32(in + 4, 244u));
+    CHECK(wpuctl_list(&client, mods, 4u, &count, NULL) == WCTL_OK && count == 1u);
+    CHECK(mods[0].module_id == WL_ADLER_ID && mods[0].exec_count == 3u);
+
+    /* --- rle_compress: empty, 1 byte, 244-run, incompressible ----------- */
+    CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
+    wctl_wr32(in, 0u);
+    rc = wpuctl_exec(&client, WL_COMP_ID, in, 4u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 0u && got == 0u);
+    wctl_wr32(in, 1u);
+    in[4] = 0x5Au;
+    ref_n = wl_ref_compress(in + 4, 1u, ref);
+    rc = wpuctl_exec(&client, WL_COMP_ID, in, 5u, ref_n, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == ref_n && got == ref_n &&
+          memcmp(out, ref, ref_n) == 0);
+    memset(in + 4, 'A', 244u);
+    wctl_wr32(in, 244u);
+    ref_n = wl_ref_compress(in + 4, 244u, ref);
+    CHECK(ref_n == 2u);
+    rc = wpuctl_exec(&client, WL_COMP_ID, in, 248u, ref_n, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 2u && memcmp(out, ref, 2u) == 0);
+    for (i = 0u; i < 126u; i++)
+        in[4u + i] = (uint8_t)(i * 31u + 5u);
+    wctl_wr32(in, 126u);
+    ref_n = wl_ref_compress(in + 4, 126u, ref);
+    CHECK(ref_n == 252u);
+    rc = wpuctl_exec(&client, WL_COMP_ID, in, 130u, ref_n, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 252u && got == 252u &&
+          memcmp(out, ref, 252u) == 0);
+
+    /* --- rle_decompress: 200-run, 244-run, 120-byte incompressible ------ */
+    CHECK(wpuctl_load(&client, wl_dec, wl_dec_n) == WCTL_OK);
+    memset(in + 4, 'A', 200u);
+    ref_n = wl_ref_compress(in + 4, 200u, ref);
+    CHECK(ref_n == 2u);
+    wctl_wr32(in, ref_n);
+    memcpy(in + 4u, ref, ref_n);
+    rc = wpuctl_exec(&client, WL_DEC_ID, in, (uint16_t)(4u + ref_n), 200u,
+                     &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 200u && got == 200u);
+    for (i = 0u; i < 200u; i++)
+        CHECK(out[i] == 'A');
+    memset(in + 4, 'A', 244u);
+    ref_n = wl_ref_compress(in + 4, 244u, ref);
+    wctl_wr32(in, ref_n);
+    memcpy(in + 4u, ref, ref_n);
+    rc = wpuctl_exec(&client, WL_DEC_ID, in, (uint16_t)(4u + ref_n), 244u,
+                     &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 244u && got == 244u);
+    for (i = 0u; i < 244u; i++)
+        CHECK(out[i] == 'A');
+    for (i = 0u; i < 120u; i++)
+        in[4u + i] = (uint8_t)(i * 13u + 1u);
+    ref_n = wl_ref_compress(in + 4, 120u, ref);
+    CHECK(ref_n == 240u);
+    wctl_wr32(in, ref_n);
+    memcpy(in + 4u, ref, ref_n);
+    rc = wpuctl_exec(&client, WL_DEC_ID, in, (uint16_t)(4u + ref_n), 120u,
+                     &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 120u && got == 120u);
+    for (i = 0u; i < 120u; i++)
+        CHECK(out[i] == (uint8_t)(i * 13u + 1u));
+
+    /* --- fault isolation ------------------------------------------------ */
+    /* bridge fuel cap: adler32 declares 100000 fuel, the cap is 1000 */
+    setup_cap(1, 1000u);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    wctl_wr32(in, 4u);
+    in[4] = 'A';
+    in[5] = 'B';
+    in[6] = 'C';
+    in[7] = 'D';
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 8u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WPU_BST_FUEL &&
+          client.last_subcode == WPU_ERR_FUEL);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+    /* a module inside the cap still runs on the same bridge */
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    rc = wpuctl_exec(&client, 0xA204u, NULL, 0u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 42u);
+
+    /* VM bounds fault: 0xFFFFFFFF length prefix traps inside the VM.
+     * Fresh bridge at the default fuel cap so the fuel gate cannot mask
+     * the VM fault. */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    wctl_wr32(in, 0xFFFFFFFFu);
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 8u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WPU_BST_VM_FAULT &&
+          client.last_subcode == WPU_ERR_BOUNDS);
+    /* the module stays loaded and the next valid exec works */
+    wctl_wr32(in, 4u);
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 8u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == wl_ref_adler32(in + 4, 4u));
+
+    /* verifier rejection frees the slot; the bridge stays responsive */
+    memcpy(bad, wl_adler, wl_adler_n);
+    bad[0] ^= 0xFFu;
+    rc = wpuctl_load(&client, bad, wl_adler_n);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WPU_BST_VERIFY &&
+          client.last_subcode == WPU_ERR_FORMAT);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    CHECK(wpuctl_unload(&client, WL_ADLER_ID) == WCTL_OK);
+}
+
+int main(int argc, char **argv)
+{
+    const char *wldir = argc > 1 ? argv[1] : "build/workloads";
     const char *dump = getenv("WPUCTL_DUMP_BUILTIN_DIR");
     if (dump) {
         static uint8_t img[WCTL_BUILTIN_SUM_LEN];
@@ -660,6 +871,7 @@ int main(void)
     check_constants();
     check_helpers();
     build_modules();
+    wl_load_images(wldir);
     scenario_happy();
     scenario_list();
     scenario_builtin();
@@ -667,6 +879,7 @@ int main(void)
     scenario_file_module();
     scenario_rejections();
     scenario_missing_slot();
+    scenario_workloads();
     printf("test_wpuctl_loopback: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
