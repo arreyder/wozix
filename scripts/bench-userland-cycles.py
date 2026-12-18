@@ -1628,6 +1628,477 @@ static void u_workload(unsigned rounds)
 """, [])
 
 
+# ------------------------------------------------- fatcp (A2-1797) -----
+WORKLOADS['fatcp'] = ("""
+#include <unistd.h>
+
+static unsigned char a_out[16384];
+static volatile unsigned char *a_sink;
+static unsigned long a_len, a_pos, a_writes, a_reads, a_ret;
+static unsigned char a_tmp[512];
+static char a_a0[] = "fatcp", a_ls[] = "ls", a_cat[] = "cat", a_img[] = "img";
+static char a_big[] = "BIGFILE.BIN", a_sub[] = "SUB", a_inner[] = "SUB/INNER.BIN";
+static char *a_vls[] = { a_a0, a_ls, a_img, 0 };
+static char *a_vsub[] = { a_a0, a_ls, a_img, a_sub, 0 };
+static char *a_vcat[] = { a_a0, a_cat, a_img, a_big, 0 };
+static char *a_vinner[] = { a_a0, a_cat, a_img, a_inner, 0 };
+
+static void a_capture(const unsigned char *q, size_t n)
+{
+    ++a_writes;
+    if (a_len < sizeof a_out) {
+        size_t room = sizeof a_out - (size_t)a_len;
+        memcpy(a_out + (size_t)a_len, q, n < room ? n : room);
+    }
+    a_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    a_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+static void a_ent(unsigned char *o, unsigned slot, const char *nm, const char *ex,
+                  unsigned attr, unsigned clus, unsigned long size)
+{
+    unsigned char *e = o + slot * 32;
+    unsigned i;
+    for (i = 0; i < 8; ++i)
+        e[i] = (unsigned char)(nm[i] ? nm[i] : ' ');
+    for (i = 0; i < 3; ++i)
+        e[8 + i] = (unsigned char)(ex[i] ? ex[i] : ' ');
+    e[11] = (unsigned char)attr;
+    e[26] = (unsigned char)clus;
+    e[27] = (unsigned char)(clus >> 8);
+    e[28] = (unsigned char)size;
+    e[29] = (unsigned char)(size >> 8);
+    e[30] = (unsigned char)(size >> 16);
+    e[31] = (unsigned char)(size >> 24);
+}
+
+/* Procedural FAT16 image: BPB sector 0 (spc=1, reserved=1, 1 FAT of 32
+ * sectors, 512 root entries = 32 sectors, 4100 clusters, dsk=4165).
+ * data_lba=65. HELLO chain 2..11, BIGFILE chain 100..299, SUB dir at
+ * cluster 20, INNER chain 30..31, README cluster 40. */
+static void a_sector(unsigned long lba, unsigned char *o)
+{
+    unsigned i;
+    for (i = 0; i < 512; ++i)
+        o[i] = 0;
+    if (lba == 0) {
+        o[11] = 0; o[12] = 2;         /* 512 bps */
+        o[13] = 1;                    /* spc */
+        o[14] = 1;                    /* reserved */
+        o[16] = 1;                    /* nfats */
+        o[17] = 0; o[18] = 2;         /* 512 root ents */
+        o[19] = 0x45; o[20] = 0x10;   /* 4165 sectors */
+        o[22] = 32;                   /* fatsz16 */
+        return;
+    }
+    if (lba >= 1 && lba <= 32) {
+        unsigned base = (unsigned)(lba - 1) * 256u;
+        for (i = 0; i < 256; ++i) {
+            unsigned c = base + i, v = 0;
+            if (c >= 2 && c < 11) v = c + 1;
+            else if (c == 11) v = 0xFFFF;
+            else if (c >= 100 && c < 299) v = c + 1;
+            else if (c == 299) v = 0xFFFF;
+            else if (c == 30) v = 31;
+            else if (c == 31 || c == 40 || c == 20) v = 0xFFFF;
+            o[i * 2] = (unsigned char)v;
+            o[i * 2 + 1] = (unsigned char)(v >> 8);
+        }
+        return;
+    }
+    if (lba == 33) {
+        a_ent(o, 0, "LONGFI~1", "", 0x0F, 0, 0);
+        a_ent(o, 1, "ELETED", "TXT", 0x20, 5, 100);
+        o[32] = 0xE5;
+        a_ent(o, 2, "HELLO", "TXT", 0x20, 2, 5000);
+        a_ent(o, 3, "BIGFILE", "BIN", 0x20, 100, 100000);
+        a_ent(o, 4, "SUB", "", 0x10, 20, 0);
+        a_ent(o, 5, "README", "TXT", 0x20, 40, 300);
+        return;
+    }
+    if (lba == 83) {                  /* SUB directory sector (cluster 20) */
+        a_ent(o, 0, ".", "", 0x10, 20, 0);
+        a_ent(o, 1, "..", "", 0x10, 0, 0);
+        a_ent(o, 2, "INNER", "BIN", 0x20, 30, 700);
+        return;
+    }
+    if (lba >= 65) {                  /* data */
+        for (i = 0; i < 512; ++i)
+            o[i] = (unsigned char)((lba * 3u + i) & 0xFFu);
+    }
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    (void)fd;
+    ++a_reads;
+    while (n) {
+        unsigned long lba = a_pos / 512u;
+        unsigned off = (unsigned)(a_pos % 512u);
+        unsigned take = 512u - off;
+        if (take > n)
+            take = (unsigned)n;
+        a_sector(lba, a_tmp);
+        memcpy(q, a_tmp + off, take);
+        q += take;
+        a_pos += take;
+        n -= take;
+    }
+    return (ssize_t)(q - (unsigned char *)p);
+}
+
+long lseek(int fd, long off, int whence)
+{
+    (void)fd;
+    if (whence == 0)
+        a_pos = (unsigned long)off;
+    return (long)a_pos;
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)path; (void)flags;
+    a_pos = 0;
+    return 42;
+}
+
+int close(int fd) { (void)fd; return 0; }
+
+static void f_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        int rc;
+        switch (r & 3) {
+        case 0: rc = fatcp_prod_main(3, a_vls); break;
+        case 1: rc = fatcp_prod_main(4, a_vsub); break;
+        case 2: rc = fatcp_prod_main(4, a_vcat); break;
+        default: rc = fatcp_prod_main(4, a_vinner); break;
+        }
+        a_ret += (unsigned long)(rc == 0);
+    }
+    a_sink = a_out;
+    __asm__ volatile("" ::: "memory");
+    if (a_len)
+        a_ret += (unsigned long)a_sink[(a_len < sizeof a_out ? a_len : sizeof a_out) - 1];
+}
+""", [])
+
+# ----------------------------------------------- dos33cp (A2-1797) -----
+WORKLOADS['dos33cp'] = ("""
+#include <unistd.h>
+
+static unsigned char o_out[16384];
+static volatile unsigned char *o_sink;
+static unsigned long o_len, o_pos, o_writes, o_reads, o_ret;
+static unsigned char o_tmp[256];
+static char o_a0[] = "dos33cp", o_l[] = "-l", o_x[] = "-x", o_img[] = "img";
+static char o_big[] = "BIGONE", o_dst[] = "out";
+static char *o_vl[] = { o_a0, o_l, o_img, 0 };
+static char *o_vx[] = { o_a0, o_x, o_img, o_big, o_dst, 0 };
+
+static void o_capture(const unsigned char *q, size_t n)
+{
+    ++o_writes;
+    if (o_len < sizeof o_out) {
+        size_t room = sizeof o_out - (size_t)o_len;
+        memcpy(o_out + (size_t)o_len, q, n < room ? n : room);
+    }
+    o_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    o_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+static void o_ent(unsigned char *o, unsigned slot, unsigned ts_t, unsigned ts_s,
+                  unsigned type, const char *nm, unsigned len_secs)
+{
+    unsigned char *e = o + 11 + slot * 35;
+    unsigned i, n = 0;
+    e[0] = (unsigned char)ts_t;
+    e[1] = (unsigned char)ts_s;
+    e[2] = (unsigned char)type;
+    while (nm[n] && n < 30) { e[3 + n] = (unsigned char)nm[n]; ++n; }
+    for (i = n; i < 30; ++i)
+        e[3 + i] = ' ';
+    e[33] = (unsigned char)(len_secs * 256u);
+    e[34] = (unsigned char)((len_secs * 256u) >> 8);
+}
+
+/* Procedural DOS 3.3 image: VTOC (17,0); catalog chain (17,14)..(17,5)
+ * with 7 entries per sector (70 files; entry 0 = BIGONE at TS (10,0));
+ * BIGONE T/S lists at (10,0)->(9,0) spanning 200 data sectors. */
+static void o_sector(unsigned t, unsigned s, unsigned char *o)
+{
+    unsigned i;
+    for (i = 0; i < 256; ++i)
+        o[i] = 0;
+    if (t == 17 && s == 0) {
+        o[1] = 17; o[2] = 14;
+        o[0x34] = 35; o[0x35] = 16; o[0x36] = 0; o[0x37] = 1;
+        return;
+    }
+    if (t == 10 && s == 0) {
+        for (i = 0; i < 122; ++i) {
+            unsigned L = 100 + i;
+            o[12 + i * 2] = (unsigned char)(L / 16);
+            o[13 + i * 2] = (unsigned char)(L % 16);
+        }
+        o[1] = 9; o[2] = 0; o[5] = 0; o[6] = 0;
+        return;
+    }
+    if (t == 9 && s == 0) {
+        for (i = 0; i < 78; ++i) {
+            unsigned L = 222 + i;
+            o[12 + i * 2] = (unsigned char)(L / 16);
+            o[13 + i * 2] = (unsigned char)(L % 16);
+        }
+        o[1] = 0; o[2] = 0; o[5] = 122; o[6] = 0;
+        return;
+    }
+    if (t == 17 && s >= 5 && s <= 14) {
+        unsigned k = 14 - s;
+        if (k < 9) { o[1] = 17; o[2] = (unsigned char)(s - 1); }
+        for (i = 0; i < 7; ++i) {
+            unsigned idx = k * 7 + i;
+            char nm[16];
+            unsigned j, v = idx;
+            nm[0] = 'F'; nm[1] = 'I'; nm[2] = 'L'; nm[3] = 'E';
+            nm[4] = (char)('0' + (v / 100) % 10);
+            nm[5] = (char)('0' + (v / 10) % 10);
+            nm[6] = (char)('0' + v % 10);
+            nm[7] = 0;
+            for (j = 0; nm[j]; ++j) {}
+            if (idx == 0)
+                o_ent(o, i, 10, 0, 0, "BIGONE", 200);
+            else
+                o_ent(o, i, 8, (unsigned)(idx % 16), idx % 6, nm, 1 + idx % 9);
+        }
+        return;
+    }
+    for (i = 0; i < 256; ++i)
+        o[i] = (unsigned char)((t * 16u + s) * 5u + i);
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    (void)fd;
+    ++o_reads;
+    while (n) {
+        unsigned long sec = o_pos / 256u;
+        unsigned off = (unsigned)(o_pos % 256u);
+        unsigned take = 256u - off;
+        if (take > n)
+            take = (unsigned)n;
+        o_sector((unsigned)(sec / 16), (unsigned)(sec % 16), o_tmp);
+        memcpy(q, o_tmp + off, take);
+        q += take;
+        o_pos += take;
+        n -= take;
+    }
+    return (ssize_t)(q - (unsigned char *)p);
+}
+
+long lseek(int fd, long off, int whence)
+{
+    (void)fd;
+    if (whence == 0)
+        o_pos = (unsigned long)off;
+    return (long)o_pos;
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)path; (void)flags;
+    o_pos = 0;
+    return 42;
+}
+
+int close(int fd) { (void)fd; return 0; }
+
+static void d_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        int rc = (r & 1) ? dos33cp_prod_main(5, o_vx) : dos33cp_prod_main(3, o_vl);
+        o_ret += (unsigned long)(rc == 0);
+    }
+    o_sink = o_out;
+    __asm__ volatile("" ::: "memory");
+    if (o_len)
+        o_ret += (unsigned long)o_sink[(o_len < sizeof o_out ? o_len : sizeof o_out) - 1];
+}
+""", [])
+
+# ------------------------------------------------- pdcp (A2-1797) -------
+WORKLOADS['pdcp'] = ("""
+#include <unistd.h>
+#include <string.h>
+
+static unsigned char y_out[16384];
+static volatile unsigned char *y_sink;
+static unsigned long y_len, y_writes, y_reads, y_ret;
+static unsigned char y_file[8192];
+static pd_entry_t y_tab[40];
+static unsigned y_ntab;
+static char y_a0[] = "pdcp", y_ls[] = "ls", y_cat[] = "cat", y_img[] = "img";
+static char y_big[] = "BIG.BIN", y_root[] = "/";
+static char *y_vls[] = { y_a0, y_ls, y_img, y_root, 0 };
+static char *y_vcat[] = { y_a0, y_cat, y_img, y_big, 0 };
+
+static void y_capture(const unsigned char *q, size_t n)
+{
+    ++y_writes;
+    if (y_len < sizeof y_out) {
+        size_t room = sizeof y_out - (size_t)y_len;
+        memcpy(y_out + (size_t)y_len, q, n < room ? n : room);
+    }
+    y_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    y_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    (void)fd; (void)p; (void)n;
+    ++y_reads;
+    return 0;
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)path; (void)flags;
+    return 42;
+}
+
+int close(int fd) { (void)fd; return 0; }
+
+static void y_filltab(void)
+{
+    unsigned i;
+    if (y_ntab)
+        return;
+    for (i = 0; i < 40; ++i) {
+        pd_entry_t *e = &y_tab[i];
+        memset(e, 0, sizeof *e);
+        if (i % 9 == 8) {
+            e->storage_type = PD_ST_SUB;
+            e->file_type = PD_FT_DIR;
+            e->name[0] = 'D'; e->name[1] = 'I'; e->name[2] = 'R';
+            e->name[3] = (char)('0' + i % 10); e->name[4] = 0;
+            e->eof = 0;
+        } else {
+            char *nm = e->name;
+            nm[0] = 'F'; nm[1] = 'I'; nm[2] = 'L'; nm[3] = 'E';
+            nm[4] = (char)('0' + (i / 10) % 10);
+            nm[5] = (char)('0' + i % 10);
+            nm[6] = 0;
+            e->storage_type = PD_ST_SEED;
+            e->file_type = (i % 3 == 0) ? PD_FT_TXT : (i % 3 == 1) ? PD_FT_BIN : PD_FT_SYS;
+            e->eof = (uint32_t)(i * 37 % 5000) + i;
+            e->aux_type = (uint16_t)(0x0800 + i * 0x111);
+        }
+        e->key_block = (uint16_t)(100 + i);
+        e->blocks_used = (uint16_t)(e->eof / 512 + 1);
+    }
+    strcpy(y_tab[39].name, "BIG.BIN");
+    y_tab[39].storage_type = PD_ST_SAP;
+    y_tab[39].file_type = PD_FT_BIN;
+    y_tab[39].eof = 5000;
+    y_tab[39].aux_type = 0x2000;
+    y_ntab = 40;
+}
+
+int pd_mount(pd_fs_t *fs, pd_read_blk512_fn rfn, void *ctx, uint32_t dev_blocks)
+{
+    (void)rfn; (void)ctx; (void)dev_blocks;
+    memset(fs, 0, sizeof *fs);
+    strcpy(fs->volume, "TESTVOL");
+    fs->volume_len = 7;
+    y_filltab();
+    return PD_OK;
+}
+
+int pd_root(pd_fs_t *fs, pd_entry_t *out)
+{
+    (void)fs;
+    memset(out, 0, sizeof *out);
+    out->storage_type = PD_ST_VOLHDR;
+    strcpy(out->name, "TESTVOL");
+    return PD_OK;
+}
+
+int pd_lookup(pd_fs_t *fs, const char *path, pd_entry_t *out)
+{
+    unsigned i;
+    (void)fs;
+    y_filltab();
+    if (!strcmp(path, "/"))
+        return pd_root(fs, out);
+    for (i = 0; i < y_ntab; ++i) {
+        if (!strcmp(y_tab[i].name, path)) {
+            *out = y_tab[i];
+            return PD_OK;
+        }
+    }
+    return PD_ENOENT;
+}
+
+int pd_readdir(pd_fs_t *fs, const pd_entry_t *dir, uint32_t *pos, pd_entry_t *out)
+{
+    (void)fs; (void)dir;
+    y_filltab();
+    if (*pos >= y_ntab)
+        return 0;
+    *out = y_tab[(*pos)++];
+    return 1;
+}
+
+int32_t pd_read(pd_fs_t *fs, const pd_entry_t *e, uint32_t offset, void *buf, uint32_t len)
+{
+    uint32_t i;
+    (void)fs;
+    if (offset >= e->eof)
+        return 0;
+    if (len > e->eof - offset)
+        len = e->eof - offset;
+    for (i = 0; i < len; ++i)
+        ((unsigned char *)buf)[i] = (unsigned char)((offset + i) & 0xFFu);
+    return (int32_t)len;
+}
+
+static void p_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        int rc = (r & 1) ? pdcp_prod_main(4, y_vcat) : pdcp_prod_main(4, y_vls);
+        y_ret += (unsigned long)(rc == 0);
+    }
+    y_sink = y_out;
+    __asm__ volatile("" ::: "memory");
+    if (y_len)
+        y_ret += (unsigned long)y_sink[(y_len < sizeof y_out ? y_len : sizeof y_out) - 1];
+}
+""", ["-I", "os/maux/vfs"])
+
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
@@ -1648,13 +2119,17 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'ed': ['e_len', 'e_writes', 'e_ret', 'e_out'],
         'pgrep': ['p_len', 'p_writes', 'p_ret', 'p_out'],
         'wall': ['w_len', 'w_writes', 'w_reads', 'w_ret', 'w_out'],
-        'unzx02': ['z_len', 'z_puts', 'z_ret', 'z_out']}
+        'unzx02': ['z_len', 'z_puts', 'z_ret', 'z_out'],
+        'fatcp': ['a_len', 'a_writes', 'a_reads', 'a_ret', 'a_out'],
+        'dos33cp': ['o_len', 'o_writes', 'o_reads', 'o_ret', 'o_out'],
+        'pdcp': ['y_len', 'y_writes', 'y_ret', 'y_out']}
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
              'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192,
              'k_out': 4096, 'm_out': 8192, 'e_out': 8192, 'p_out': 8192,
-             'w_out': 8192, 'z_out': 8192}
+             'w_out': 8192, 'z_out': 8192, 'a_out': 16384,
+             'o_out': 16384, 'y_out': 16384}
 
 
 def symbols(elf):
@@ -1729,7 +2204,8 @@ def run(binary, tool, tmp):
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
-             'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall', 'unzx02']
+             'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall', 'unzx02',
+             'fatcp', 'dos33cp', 'pdcp']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -1765,7 +2241,9 @@ def main():
                                 'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads',
                                 'q_writes', 'x_writes', 'r_writes', 'f_writes', 'c_writes',
                                 'k_writes', 'm_writes', 'm_reads', 'e_writes',
-                                'p_writes', 'w_writes', 'w_reads', 'z_puts'))
+                                'p_writes', 'w_writes', 'w_reads', 'z_puts', 'a_writes',
+                                'a_reads', 'o_writes', 'o_reads', 'y_writes',
+                                'y_reads'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '
