@@ -179,3 +179,5 @@ pub mod service_heap;
 pub mod native_text_tools;
 pub mod jq_raw_io;
 pub mod maux_fd3_decode;
+pub mod kernel_headroom;
+pub mod awk_stack_guard;

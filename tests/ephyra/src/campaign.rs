@@ -149,6 +149,8 @@ use crate::case::{
     NstCase, nst_gen,
     JqrCase, jqr_gen,
     Fd3Case, fd3_gen,
+    Kd6Case, kd6_gen,
+    AwgCase, awg_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2151,6 +2153,8 @@ find_arms! {
     "native_sbase_text_tools_cycle_contract" => nst_gen(), NstCase, crate::native_text_tools::run_nst_clean;
     "jq_raw_io_no_stdio_contract" => jqr_gen(), JqrCase, crate::jq_raw_io::run_jqr_clean;
     "maux_fd3_text_decode_contract" => fd3_gen(), Fd3Case, crate::maux_fd3_decode::run_fd3_clean;
+    "kernel_headroom_patch0056_deadcode_contract" => kd6_gen(), Kd6Case, crate::kernel_headroom::run_kd6_clean;
+    "awk_stack_guard_and_text_decode_contract" => awg_gen(), AwgCase, crate::awk_stack_guard::run_awg_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4909,7 +4913,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 169] = [
+const SLICES: [(&str, SliceFn); 171] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5079,6 +5083,8 @@ const SLICES: [(&str, SliceFn); 169] = [
     ("native_sbase_text_tools_cycle_contract", run_nst_slice),
     ("jq_raw_io_no_stdio_contract", run_jqr_slice),
     ("maux_fd3_text_decode_contract", run_fd3_slice),
+    ("kernel_headroom_patch0056_deadcode_contract", run_kd6_slice),
+    ("awk_stack_guard_and_text_decode_contract", run_awg_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -11295,6 +11301,94 @@ fn run_fd3_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     };
     finish("maux_fd3_text_decode_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
+
+fn run_kd6_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<Kd6Case>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_kernel_headroom_patch0056_deadcode_contract", seed, budget), kd6_gen(), |case: Kd6Case| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("kd6_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::kernel_headroom::run_kd6_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::kernel_headroom::kd6_witness_case());
+    let modes = crate::kernel_headroom::KD6_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::kernel_headroom::run_kd6(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::kernel_headroom::run_kd6(c, crate::kernel_headroom::Kd6Mut::Clean),
+            crate::kernel_headroom::run_kd6(c, crate::kernel_headroom::Kd6Mut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("kernel_headroom_patch0056_deadcode_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_awg_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AwgCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_awk_stack_guard_and_text_decode_contract", seed, budget), awg_gen(), |case: AwgCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("awg_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::awk_stack_guard::run_awg_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::awk_stack_guard::awg_witness_case());
+    let modes = crate::awk_stack_guard::AWG_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::awk_stack_guard::run_awg(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::awk_stack_guard::run_awg(c, crate::awk_stack_guard::AwgMut::Clean),
+            crate::awk_stack_guard::run_awg(c, crate::awk_stack_guard::AwgMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("awk_stack_guard_and_text_decode_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
 
 fn run_wsu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
