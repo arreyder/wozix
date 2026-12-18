@@ -23,6 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "tz.h"
 #include <unistd.h>
 
 #include "cron_core.h"
@@ -205,6 +207,7 @@ int main(int argc, char *argv[])
         int minute, hour, dom, mon, dow;
         long cur_min;
         struct maux_tickinfo tick;
+        struct maux_tz tz;
         unsigned long mono;
 
         if (clock_gettime(CLOCK_REALTIME, &ts) < 0) {
@@ -213,7 +216,12 @@ int main(int argc, char *argv[])
                 (void)maux_poll(0, tick.ticks + 3600UL);
             continue;
         }
-        cron_wall((long)ts.tv_sec, &minute, &hour, &dom, &mon, &dow);
+        /* A2-1637: match the LOCAL wall clock (the RTC and time() are UTC).
+         * Loaded every minute so `tzset` takes effect without a restart;
+         * the sleep below stays a duration, so a DST jump cannot park us. */
+        maux_tz_load(&tz, 0, 0);
+        cron_wall((long)ts.tv_sec + maux_tz_offset(&tz, (long)ts.tv_sec),
+                  &minute, &hour, &dom, &mon, &dow);
         cur_min = (long)ts.tv_sec / 60L;
         if (cur_min != last_min) {
             int ran = 0;

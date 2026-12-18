@@ -23,7 +23,13 @@ func main() {
 	out := flag.String("out", "syslogd.jsonl", "output file (JSONL, appended)")
 	human := flag.Bool("human", false, "also append human-readable lines to the output file")
 	stdout := flag.Bool("stdout", false, "also print human-readable lines to stdout")
+	tz := flag.String("tz", os.Getenv("TZ"), "POSIX TZ for human timestamps (JSONL stays UTC)")
 	flag.Parse()
+
+	if err := syslogd.SetTZ(*tz); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 
 	var mirror io.Writer
 	if *stdout {

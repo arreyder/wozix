@@ -27,12 +27,42 @@ type Message struct {
 	Msg      string    `json:"msg"`
 }
 
+// zone is the human-line timestamp zone; nil means UTC.  The JSONL "ts"
+// field is always UTC -- only the human rendering follows TZ.
+var zone *Zone
+
+// SetTZ configures the human-readable timestamp zone (a POSIX TZ string
+// like "CST6CDT", or empty for UTC).  It returns an error for a malformed
+// string; the JSONL output is unaffected either way.
+func SetTZ(spec string) error {
+	if strings.TrimSpace(spec) == "" {
+		zone = nil
+		return nil
+	}
+	z, err := ParseTZ(spec)
+	if err != nil {
+		return err
+	}
+	zone = z
+	return nil
+}
+
+// stamp renders the receipt time for the human line: UTC ("...Z") by
+// default, or the configured local zone with its offset.
+func (m Message) stamp() string {
+	if zone == nil {
+		return m.Time.UTC().Format(time.RFC3339)
+	}
+	abbr, off := zone.Offset(m.Time)
+	return m.Time.In(time.FixedZone(abbr, off)).Format(time.RFC3339)
+}
+
 // Human renders the message as "RFC3339 host tag: msg".
 func (m Message) Human() string {
 	if m.Tag == "" {
-		return fmt.Sprintf("%s %s: %s", m.Time.UTC().Format(time.RFC3339), m.Hostname, m.Msg)
+		return fmt.Sprintf("%s %s: %s", m.stamp(), m.Hostname, m.Msg)
 	}
-	return fmt.Sprintf("%s %s %s: %s", m.Time.UTC().Format(time.RFC3339), m.Hostname, m.Tag, m.Msg)
+	return fmt.Sprintf("%s %s %s: %s", m.stamp(), m.Hostname, m.Tag, m.Msg)
 }
 
 // Sanitize replaces C0 controls (other than tab) and DEL with U+FFFD so

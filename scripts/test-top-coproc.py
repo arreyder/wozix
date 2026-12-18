@@ -56,7 +56,10 @@ def run(cmd, env=None, cwd=None):
 def run_suite(tmp, name, sources, extra=()):
     exe = os.path.join(tmp, name)
     cmd = ["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror"] + list(extra)
-    cmd += ["-I", INC, "-I", APPS] + sources + ["-o", exe]
+    # A2-1637: APPS first, the maux headers as -idirafter -- prio.c includes
+    # <sys/resource.h>, and the maux copy (id_t, no host typedefs) must not
+    # shadow the host's.
+    cmd += ["-I", APPS, "-idirafter", INC] + sources + ["-o", exe]
     subprocess.run(cmd, check=True)
     out = subprocess.run([exe], capture_output=True, text=True)
     sys.stdout.write(out.stdout)

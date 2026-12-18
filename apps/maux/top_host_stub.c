@@ -210,6 +210,23 @@ unsigned char maux_syscall(unsigned char call, void *parm)
     return 0xE1;                    /* SYS_NET: inactive, the deterministic shape */
 }
 
+/* A2-1637: top reads its NI column through A2-1619's prio.c (a thin
+ * SYS_CRED wrapper); linking the real prio.c would drag the whole syscall
+ * layer into the fixture, so the fixture stubs the two entry points.  The
+ * panel rows assert the PID/NI layout, not a specific nice value. */
+int maux_getpriority(int pid)
+{
+    (void)pid;
+    return 0;
+}
+
+int maux_setpriority(int pid, int nice)
+{
+    (void)pid;
+    (void)nice;
+    return 0;
+}
+
 unsigned maux_syscall_a(unsigned char call, void *parm)
 {
     (void)call;

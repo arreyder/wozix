@@ -40,7 +40,8 @@ die() { echo "build-minix-root: $*" | tee -a "$LOG" >&2; exit 1; }
 TOOLS=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' "$ROOT/scripts/build-playground-card.sh")
 [ -n "$TOOLS" ] || die "could not extract TOOLS from scripts/build-playground-card.sh"
 NTOOLS=$(echo $TOOLS | wc -w)
-[ "$NTOOLS" -eq 83 ] || die "expected the 83-tool card set, extracted $NTOOLS tools"
+# A2-1637: the timezone tools (date, ls, tzset) joined the card set.
+[ "$NTOOLS" -eq 86 ] || die "expected the 86-tool card set, extracted $NTOOLS tools"
 say "== minix root: $NTOOLS tools (from build-playground-card.sh TOOLS) =="
 
 # Fixed ProDOS stamp for every staging directory entry, so the Minix inode

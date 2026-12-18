@@ -106,6 +106,8 @@ stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
 
 # plain text: the lab tools and msh read it as it is
 cp etc/hosts etc/inetd.conf etc/route.conf etc/resolv.conf "$W/etc/"
+# A2-1637: /etc/timezone is written below from the rc.conf TZ= value, so
+# the key and the runtime file cannot drift at build time.
 
 # A2-1335: /etc/wozix-release -- the one build identity uname reads.
 # The format is the ROCK-62 contract: 40 lower-case hex git SHA, one
@@ -191,7 +193,15 @@ FSCK_IMAGE=/mnt/MINIX
 # port-23 telnet shell; YES runs /bin/login (name + password) on all
 # three. Read by /bin/msh (the console wrapper), getty and inetd.
 LOGIN_REQUIRED=NO
+# A2-1637: system timezone.  date/ls -l/w/logger/crond read $TZ, then
+# /etc/timezone, then UTC.  This key seeds /etc/timezone at build time;
+# `tzset SPEC` rewrites the file at runtime and /etc/rc exports it.
+TZ=UTC
 RC
+# A2-1637: seed /etc/timezone from the TZ= just written (tzset owns it after
+# the first boot).
+TZVAL=$(sed -n 's/^TZ=//p' "$W/etc/rc.conf" | head -n1)
+printf '%s\n' "${TZVAL:-UTC}" >"$W/etc/timezone"
 cat >"$W/etc/fstab" <<'FSTAB'
 # /etc/fstab -- mounts offered to `mount -a` at boot (A2-1391).
 # <device> <mount point> <type> <options>; noauto skips an entry.
@@ -212,6 +222,12 @@ warn() { echo "[WARN] $*"; echo "[WARN] $*" >>/var/log/dmesg; }
 fail() { echo "[FAIL] $*"; echo "[FAIL] $*" >>/var/log/dmesg; }
 rm -rf /tmp/* /var/run/*
 ok "Cleared /tmp and /var/run"
+# A2-1637: export the system timezone so interactive shells and every
+# program they run inherit it; /etc/timezone is what tzset writes.
+if [ -r /etc/timezone ]; then
+    TZ=$(cat /etc/timezone)
+    [ -n "$TZ" ] && export TZ
+fi
 # P6.8: opt-in dirty-superblock hook (FSCK_ON_DIRTY / FSCK_AUTO_REPAIR /
 # FSCK_IMAGE in /etc/rc.conf). The kernel reports a "/" that was not
 # unmounted cleanly at mount time; `service fsck` (C, in /bin/service)

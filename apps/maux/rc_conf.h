@@ -21,6 +21,7 @@
 #define RC_HOST_MAX    64
 #define RC_RUNDIR_MAX  40   /* -p override buffer (A2-611) */
 #define RC_PIDPATH_MAX 64   /* rundir + '/' + name + ".pid" */
+#define RC_TZ_MAX      40   /* POSIX TZ spec (A2-1637) */
 #define RC_LINE_MAX    160
 #define RC_NAME_MAX    11   /* 1..10 [A-Za-z0-9] */
 
@@ -93,6 +94,10 @@ struct rc_conf {
     int  enable_getty;              /* 0/1 candidate (see getty_auto) */
     int  getty_auto;                /* 1 = AUTO (conditional), 0 = YES/NO */
     char getty_args[RC_HOST_MAX];   /* GETTY_ARGS, default "9600 8n1" */
+    /* A2-1637: the boot-time system timezone.  `service boot` exports it to
+     * the services it starts, but /etc/timezone (what `tzset` writes) wins
+     * when it exists, so a runtime `tzset` survives a reboot. */
+    char tz[RC_TZ_MAX];             /* TZ=, empty = no default */
     /* Explicit ENABLE_* overrides: -1 unset (preset applies), 0, 1. */
     int  exp_dmesg, exp_timesync, exp_inetd, exp_crond, exp_netd;
     int  exp_httpd, exp_gopherd, exp_getty;
@@ -234,6 +239,7 @@ static void rc_conf_defaults(struct rc_conf *c)
     c->timesync_host[0] = '\0';
     c->timesync_cogs = 0;
     c->syslog_host[0] = '\0';
+    c->tz[0] = '\0';
     c->fsck_on_dirty = 0;
     c->fsck_auto_repair = 0;
     c->boot_verbose = 0;
@@ -406,6 +412,10 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (strlen(val) >= sizeof c->syslog_host)
                 return -1;
             strcpy(c->syslog_host, val);
+        } else if (rc_ieq(key, "TZ")) {
+            if (strlen(val) >= sizeof c->tz)
+                return -1;
+            strcpy(c->tz, val);
         } else if (rc_ieq(key, "FSCK_ON_DIRTY")) {
             int b = rc_bool(val);
             if (b < 0)

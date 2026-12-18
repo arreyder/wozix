@@ -83,6 +83,19 @@ int main(void)
               strcmp(out, "<13>apple2e boot: hello\n") == 0,
           "RFC 3164 format line");
 
+    /* A2-1637: the optional local timestamp sits right after the priority. */
+    check(lf_format_line_at(out, sizeof out, 13, "boot", "hello",
+                            "Dec 18 05:45:12 ") > 0 &&
+              strcmp(out, "<13>Dec 18 05:45:12 apple2e boot: hello\n") == 0,
+          "stamped RFC 3164 line");
+    check(lf_format_udp_at(out, sizeof out, 27, "crond", "job",
+                           "Jan  1 00:00:00 ") > 0 &&
+              strcmp(out, "<27>Jan  1 00:00:00 apple2e crond: job") == 0,
+          "stamped UDP datagram (no newline)");
+    check(lf_format_line(out, sizeof out, 13, "boot", "hello") > 0 &&
+              strcmp(out, "<13>apple2e boot: hello\n") == 0,
+          "NULL stamp keeps the old wire format");
+
     snprintf(dir, sizeof dir, "%s/logfmt-test-XXXXXX", host_tmpdir());
     if (!mkdtemp(dir)) {
         printf("FAIL: mkdtemp\n");
