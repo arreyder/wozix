@@ -175,7 +175,11 @@ static void mw_utmp_add(pid_t pid)
     memset(&e, 0, sizeof e);
     e.type = UT_USER;
     e.pid = (unsigned char)pid;
-    e.getty = (unsigned char)getpid();
+    /* The getty field is the session key: getty leads its own, login's
+     * record carries login's (its setsid), and a shell the wrapper relays
+     * carries whatever session it was started in (0 = the wrapper's own
+     * pid, the login.c/A2-896 convention).  mesg and write match by it. */
+    e.getty = (unsigned char)(getsid(getpid()) ? getsid(getpid()) : getpid());
     strncpy(e.line, mw_utmp_line, UT_LINE - 1);
     user = mw_env("USER");
     strncpy(e.user, user && *user ? user : "root", UT_NAME - 1);
