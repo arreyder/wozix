@@ -8,6 +8,7 @@
 #   * 65-block flat line + op 84 = 0                           -> ok (flat)
 #   * SGR-wrapped A2921-XTERM-RC=0 marker                      -> stripped match
 #   * an inventory line with neither 65b nor 80b               -> note
+#   * an out-of-range 70-block line                             -> note, 0 failed
 # End-to-end (unless --scorer-only): test-a2xterm-mame.sh --check-only on a
 # synthetic OUT (mkfs card + the LC/op-84 scorecard) -> rc 0; then op 84 = 0
 # -> rc 1.  The full arm needs the host a2minix (built on demand) and
@@ -120,6 +121,16 @@ C="$TMP/case-none"; mk_snaps "$C" "BIN      ??b -                /bin/a2xterm"; 
 run_scorer "$C" || true
 grep_case "$C/out.log" "note /bin/a2xterm ls line has neither the 65b flat nor the 80b LC block field" \
     "an unknown inventory line is a note, not a mismatch"
+
+# A2-1592: a numeric block count outside {65,80} is still a note (a future
+# build must not fail the scorecard for a size the scorer does not know).
+echo "== scorer: out-of-range block count keeps the note (A2-1592) =="
+C="$TMP/case-oor"; mk_snaps "$C" "BIN      70b -                /bin/a2xterm"; mk_mock "$C/mock.json" 8; mk_wire "$C"
+run_scorer "$C" || true
+grep_case "$C/out.log" "note /bin/a2xterm ls line has neither the 65b flat nor the 80b LC block field" \
+    "an out-of-range 70-block inventory line is a note, not a mismatch"
+grep_case "$C/out.log" "== A2-921 scorecard: 0 checks failed ==" \
+    "the out-of-range line does not fail the scorecard"
 
 if [ "$SCORER_ONLY" = 1 ]; then
     echo "test-a2xterm-scorer-host: PASS=$PASS FAIL=$FAIL (scorer-only)"

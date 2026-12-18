@@ -65,7 +65,15 @@ export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 # the playground card's tool set is the one list of "all the tools"
 TOOLS=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
 [ "$(echo $TOOLS | wc -w)" -ge 83 ] || { echo "no tool list" >&2; exit 1; }
-CLASSIC="stty mem peek poke getty a2mux who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl cogsbench cogsfetch sha256sum mshwrap wpuctl"
+# A2-1592: append-only, one group per line.  A single literal assignment
+# was rewritten wholesale by A2-1573 (adding wpuctl) and silently dropped
+# a2mux, so the image shipped without /bin/a2mux.  Keep every change an
+# append and never replace the whole value; test-harness-failfast-host.sh
+# checks the critical names are still staged.
+CLASSIC="stty mem peek poke getty a2mux who w login su passwd chpasswd"
+CLASSIC="$CLASSIC credtest sesstest settime resvtest lattest write wall"
+CLASSIC="$CLASSIC mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl"
+CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"

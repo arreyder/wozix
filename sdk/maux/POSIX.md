@@ -69,7 +69,17 @@ years 40-99 = 19xx); `st_atime` = `st_mtime`; `st_ctime` = creation time.
 **fstat** uses maux's FDSTAT: tty/device S_IFCHR, pipe S_IFIFO, block
 device S_IFBLK, file S_IFREG with the size from GET_EOF. No times or type.
 
-**mkdir** creates a ProDOS subdirectory (the mode is ignored). **rmdir**
+**mkdir** creates a ProDOS subdirectory (the mode is ignored). It is a
+**ProDOS MLI `CREATE`** call, so it only creates subdirectories on a
+ProDOS volume: on a Minix-root card (`mount` shows `/dev/s7d1 on / type
+minix2`) it does **not** create a Minix directory, and on the read-only
+ProDOS play volume it can report success while the later file write
+fails (A2-684). Do not use it to make a runtime directory. Stage the
+directory in the image, or write a plain file into an already-staged
+directory such as `/var/run` (where `netd` keeps its state); `a2mux`'s
+session rendezvous moved from `/var/run/a2mux/<name>` to a
+`/var/run/a2mux-<name>` file for exactly this reason (A2-1585).
+**rmdir**
 checks that the path is a directory (ENOTDIR) and maps ProDOS's refusal to
 destroy a non-empty directory to ENOTEMPTY. **unlink** = DESTROY (it also
 removes an empty directory; POSIX would refuse). **umask** does nothing

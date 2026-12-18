@@ -85,6 +85,24 @@ if [ "$SELF_TEST" = 1 ]; then
     case "$cr" in *$'\r') ck 0 "guest .msh CR conversion ends CR-terminated" ;; *) ck 1 "guest .msh CR conversion ends CR-terminated" ;; esac
     grep -q '^bye' scripts/a21585-phase2.msh; ck $? "guest .msh ends with bye"
 
+    # 2b. producer command lines stay under the ~30-byte cooked line-buffer
+    # budget (the window shell merges longer lines; A2-1585 lost a boot to a
+    # 43-byte command that ran together with the next one).  Extract each
+    # printf's single-quoted payload and flag any that is 30+ bytes.
+    producer_overlong() {
+        sed -n "s/^printf '\([^']*\)'.*/\1/p" "$1" |
+            awk '{ if (length($0) >= 30) print length($0) ": " $0 }'
+    }
+    for s in scripts/a21585-p2a.sh scripts/a21585-p2b.sh; do
+        ol=$(producer_overlong "$s")
+        [ -z "$ol" ]; ck $? "$s producer commands stay under 30 B"
+        [ -n "$ol" ] && echo "     over-long: $ol"
+    done
+    echo "printf 'echo THIS-COMMAND-IS-DEFINITELY-TOO-LONG-FOR-THE-LINE-BUFFER\\r'" > "$ROOT/build/.a21585-oor.sh"
+    ol=$(producer_overlong "$ROOT/build/.a21585-oor.sh")
+    [ -n "$ol" ]; ck $? "over-long producer command is caught (negative self-test)"
+    rm -f "$ROOT/build/.a21585-oor.sh"
+
     # 3. scorer logic (markers on synthetic decoded text)
     printf 'P2-DETACH-RC=0\nP2-W0-OK\ns1 pid 9 win 1 detached\nP2-W0-REATTACH\nP2-REATTACH-RC=0\nP2-DONE\n' > "$ROOT/build/.a21585-selftest-good"
     printf 'P2-DONE\n' > "$ROOT/build/.a21585-selftest-bad"

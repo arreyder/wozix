@@ -211,5 +211,22 @@ out=$(python3 -I -B scripts/check-ptmp-clobber.py 2>&1); rc=$?
 case "$out" in *"check-ptmp-clobber: PASS"*|*"check-ptmp-clobber: SKIP"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-ptmp-clobber live B1_CALL clobbers (rc=$rc)"
 
+echo "== A2-1592: workstation CLASSIC/TOOLS staging guards =="
+# A2-1573 rewrote the CLASSIC literal (adding wpuctl) and silently dropped
+# a2mux, so the card shipped without /bin/a2mux.  Assert the critical staged
+# tools are still in the CLASSIC + TOOLS staging sets, and that CLASSIC is
+# append-only so a future edit cannot replace the whole list.
+CLASSIC_VAL=$(grep '^CLASSIC=' scripts/build-direct-workstation-image.sh | sed 's/^CLASSIC=//; s/"//g')
+TOOLS_VAL=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
+[ -n "$CLASSIC_VAL" ] && [ -n "$TOOLS_VAL" ]; note $? "CLASSIC + TOOLS parse from the build scripts"
+for t in a2mux wpuctl crtblank mshwrap inetd a2xterm; do
+    case " $CLASSIC_VAL $TOOLS_VAL " in
+        *" $t "*) note ok "$t is staged (CLASSIC/TOOLS)" ;;
+        *) note x "$t is MISSING from CLASSIC/TOOLS staging" ;;
+    esac
+done
+grep -q '^CLASSIC="\$CLASSIC ' scripts/build-direct-workstation-image.sh
+note $? "CLASSIC is append-only (multi-line) so an edit cannot drop an entry"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
