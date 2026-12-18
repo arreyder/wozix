@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 CFLAGS="-std=c99 -Wall -Wextra -Werror -DWPU_HOST_TEST -Isdk/maux/include -Ifirmware/wpu-rp2350"
-SRC="sdk/maux/common/wpu_offload.c sdk/maux/common/wpu_svc.c sdk/maux/common/hwcap.c firmware/wpu-rp2350/wpu_mmio.c sdk/maux/common/test/wpu_svc_host_test.c"
+SRC="sdk/maux/common/wpu_offload.c sdk/maux/common/offload.c sdk/maux/common/wpu_svc.c sdk/maux/common/hwcap.c firmware/wpu-rp2350/wpu_mmio.c sdk/maux/common/test/wpu_svc_host_test.c"
 cc $CFLAGS $SRC -o /tmp/wpu_svc_host_test
 /tmp/wpu_svc_host_test
 cc $CFLAGS -fsanitize=address,undefined $SRC -o /tmp/wpu_svc_host_test_asan

@@ -2,7 +2,7 @@
  *
  *   gcc -std=c99 -Wall -Wextra -Werror -DWPU_HOST_TEST \
  *       -I sdk/maux/include -I firmware/wpu-rp2350 \
- *       sdk/maux/common/wpu_offload.c sdk/maux/common/hwcap.c \
+ *       sdk/maux/common/wpu_offload.c sdk/maux/common/offload.c sdk/maux/common/hwcap.c \
  *       firmware/wpu-rp2350/wpu_mmio.c \
  *       sdk/maux/common/test/wpu_host_test.c -o /tmp/wpu_host_test
  *   (repeat with -fsanitize=address,undefined)

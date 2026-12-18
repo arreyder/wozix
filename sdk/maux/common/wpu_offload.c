@@ -24,16 +24,8 @@ void wpu_reg_write(unsigned reg, uint8_t val)
 }
 #endif
 
-int maux_offload_enabled(void)
-{
-    const char *v = getenv("WOZIX_NO_OFFLOAD");
-    if (v && v[0] == '1' && v[1] == '\0')
-        return 0;
-    v = getenv("WOZIX_OFFLOAD");
-    if (v && v[0] == '0' && v[1] == '\0')
-        return 0;
-    return 1;
-}
+/* A2-1658: maux_offload_enabled() lives in offload.c (A2-1645) only --
+ * the fold had two definitions of the one global switch. */
 
 int maux_wpu_available(void)
 {

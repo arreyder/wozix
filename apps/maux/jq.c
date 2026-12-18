@@ -11,9 +11,11 @@
  */
 
 #include "cli_help.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "jq_core.h"
 
@@ -61,26 +63,37 @@ static int run_one(uint8_t *buf, unsigned len, const char *filter,
     return 0;
 }
 
+/* A2-1658: open/read, not fopen -- jq's __heap_start sits inside the 2 KiB
+ * soft-stack reserve, so stdio's FILE malloc had no heap: `jq . FILE` failed
+ * ("bad value") while stdin worked (the A2-1643 inetd pattern). */
 static int run_file(const char *path, const char *filter, int raw, int pretty)
 {
-    FILE *f = fopen(path, "rb");
     unsigned len = 0;
-    int ch;
+    int fd = open(path, O_RDONLY);
 
-    if (!f) {
+    if (fd < 0) {
         fprintf(stderr, "jq: cannot open %s\n", path);
         return 1;
     }
-    while ((ch = fgetc(f)) != EOF) {
+    for (;;) {
+        uint8_t extra;
+        ssize_t r;
+
+        if (len < JQ_IN_MAX)
+            r = read(fd, g_in + len, JQ_IN_MAX - len);
+        else
+            r = read(fd, &extra, 1);        /* probe for overflow */
+        if (r <= 0)
+            break;
         if (len >= JQ_IN_MAX) {
-            fclose(f);
+            close(fd);
             fprintf(stderr, "jq: input too large (max %u bytes)\n",
                     (unsigned)JQ_IN_MAX);
             return 1;
         }
-        g_in[len++] = (uint8_t)ch;
+        len += (unsigned)r;
     }
-    fclose(f);
+    close(fd);
     if (!len) {
         fprintf(stderr, "jq: empty input\n");
         return 1;

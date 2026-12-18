@@ -196,8 +196,6 @@ def alloc_source(name):
 # a KNOWN DEFECT note instead of failing the gate. Keep this list short and
 # delete an entry the moment its tool stops allocating.
 KNOWN_ALLOC_WRAP = {
-    'jq': ('A2-1643 follow-up', '`jq FILTER FILE` prints "jq: bad value" on '
-           '4a97b3d2 and on the fold alike (stdin works); read FILE with open/read'),
 }
 
 
