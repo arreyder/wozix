@@ -159,3 +159,5 @@ pub mod drive4_fold;
 pub mod harness_scorer;
 pub mod cycle_waves;
 pub mod tinyfmt_wave9;
+pub mod direct_pty_console;
+pub mod tinyfmt_wave10;

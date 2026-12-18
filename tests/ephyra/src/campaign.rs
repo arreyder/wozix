@@ -129,6 +129,8 @@ use crate::case::{
     HfsCase, hfs_gen,
     CwoCase, cwo_gen,
     Tw9Case, tw9_gen,
+    DpcCase, dpc_gen,
+    TwnCase, twn_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2111,6 +2113,8 @@ find_arms! {
     "harness_failfast_and_a2xterm_scorer_contract" => hfs_gen(), HfsCase, crate::harness_scorer::run_hfs_clean;
     "userland_cycle_opt_waves12_contract" => cwo_gen(), CwoCase, crate::cycle_waves::run_cwo_clean;
     "tinyfmt_wave9_headroom_contract" => tw9_gen(), Tw9Case, crate::tinyfmt_wave9::run_tw9_clean;
+    "direct_pty_console_busy_contract" => dpc_gen(), DpcCase, crate::direct_pty_console::run_dpc_clean;
+    "tinyfmt_wave10_headroom_contract" => twn_gen(), TwnCase, crate::tinyfmt_wave10::run_twn_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4869,7 +4873,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 149] = [
+const SLICES: [(&str, SliceFn); 151] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5019,6 +5023,8 @@ const SLICES: [(&str, SliceFn); 149] = [
     ("harness_failfast_and_a2xterm_scorer_contract", run_hfs_slice),
     ("userland_cycle_opt_waves12_contract", run_cwo_slice),
     ("tinyfmt_wave9_headroom_contract", run_tw9_slice),
+    ("direct_pty_console_busy_contract", run_dpc_slice),
+    ("tinyfmt_wave10_headroom_contract", run_twn_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -10374,6 +10380,92 @@ fn run_tw9_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("tinyfmt_wave9_headroom_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_dpc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<DpcCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_direct_pty_console_busy_contract", seed, budget), dpc_gen(), |case: DpcCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "dpc_k0".into(), 1 => "dpc_k1".into(), 2 => "dpc_k2".into(), 3 => "dpc_k3".into(), 4 => "dpc_k4".into(), 5 => "dpc_k5".into(), _ => "dpc_k6".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::direct_pty_console::run_dpc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::direct_pty_console::dpc_witness_case());
+    let modes = crate::direct_pty_console::DPC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::direct_pty_console::run_dpc(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::direct_pty_console::run_dpc(c, crate::direct_pty_console::DpcMut::Clean),
+            crate::direct_pty_console::run_dpc(c, crate::direct_pty_console::DpcMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("direct_pty_console_busy_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_twn_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<TwnCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_tinyfmt_wave10_headroom_contract", seed, budget), twn_gen(), |case: TwnCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "twn_k0".into(), 1 => "twn_k1".into(), 2 => "twn_k2".into(), 3 => "twn_k3".into(), 4 => "twn_k4".into(), 5 => "twn_k5".into(), _ => "twn_k6".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::tinyfmt_wave10::run_twn_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::tinyfmt_wave10::twn_witness_case());
+    let modes = crate::tinyfmt_wave10::TWN_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::tinyfmt_wave10::run_twn(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::tinyfmt_wave10::run_twn(c, crate::tinyfmt_wave10::TwnMut::Clean),
+            crate::tinyfmt_wave10::run_twn(c, crate::tinyfmt_wave10::TwnMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("tinyfmt_wave10_headroom_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_wsu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
