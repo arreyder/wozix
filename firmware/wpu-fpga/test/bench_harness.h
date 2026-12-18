@@ -56,6 +56,10 @@ static const uint8_t PROLOGUE[6] = {
 typedef struct bh_dev {
     int (*win_read)(struct bh_dev *d, uint8_t off, uint8_t *out);
     int (*win_write)(struct bh_dev *d, uint8_t off, uint8_t val);
+    /* Second window at $C0D0-$C0DF (the A2Pico2/WPU slot-5 window used
+     * by the A2-1665 end-to-end bench); NULL for single-window devices. */
+    int (*win2_read)(struct bh_dev *d, uint8_t off, uint8_t *out);
+    int (*win2_write)(struct bh_dev *d, uint8_t off, uint8_t val);
     int (*busy)(struct bh_dev *d);
     void (*tick)(struct bh_dev *d);
     void *ctx;
@@ -76,6 +80,9 @@ typedef struct {
     uint64_t engine_ticks;
     uint32_t bad_access;
     uint32_t store80_on_during_data;
+    /* Optional CPU-tap for observers (A2-1665): called for every CPU bus
+     * cycle with addr/data and is_write, before the model sees it. */
+    void (*tap)(void *h, uint16_t addr, uint8_t data, int is_write);
 } bench_t;
 
 static bench_t B;
@@ -215,6 +222,16 @@ static uint8_t bus_read(void *ctx, uint16_t addr)
     if (addr == A2F_BULKIO_SW_RD80STORE) {
         return (uint8_t)(h->store80 ? 0x80u : 0u);
     }
+    if (addr >= 0xC0D0u && addr <= 0xC0DFu) {
+        uint8_t v = 0u;
+        if (h->dev != NULL && h->dev->win2_read != NULL) {
+            if (h->dev->win2_read((struct bh_dev *)h->dev,
+                                  (uint8_t)(addr - 0xC0D0u), &v) != 0) {
+                h->bad_access++;
+            }
+        }
+        return v;
+    }
     if (addr >= 0xC000u && addr <= 0xC0FFu) {
         return 0u;
     }
@@ -258,6 +275,15 @@ static void bus_write(void *ctx, uint16_t addr, uint8_t v)
         h->ramwrt = (uint8_t)(addr == A2F_BULKIO_SW_RAMWRT_ON);
         return;
     }
+    if (addr >= 0xC0D0u && addr <= 0xC0DFu) {
+        if (h->dev != NULL && h->dev->win2_write != NULL) {
+            if (h->dev->win2_write((struct bh_dev *)h->dev,
+                                   (uint8_t)(addr - 0xC0D0u), v) != 0) {
+                h->bad_access++;
+            }
+        }
+        return;
+    }
     if (addr >= 0xC000u && addr <= 0xC0FFu) {
         h->bad_access++;
         return;
@@ -278,12 +304,20 @@ static void bus_write(void *ctx, uint16_t addr, uint8_t v)
 
 static uint8_t vbus_read(uint16_t addr, bool isDbg)
 {
+    uint8_t v;
     (void)isDbg;
-    return bus_read(&B, addr);
+    v = bus_read(&B, addr);
+    if (B.tap != NULL) {
+        B.tap(&B, addr, v, 0);
+    }
+    return v;
 }
 
 static void vbus_write(uint16_t addr, uint8_t v)
 {
+    if (B.tap != NULL) {
+        B.tap(&B, addr, v, 1);
+    }
     bus_write(&B, addr, v);
 }
 

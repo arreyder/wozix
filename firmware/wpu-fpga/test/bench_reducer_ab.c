@@ -83,7 +83,7 @@ static void rtick(bh_dev_t *d)
     a2f_reducer_cycle((a2f_reducer_t *)d->ctx);
 }
 
-static bh_dev_t g_rdc_dev = { rwin_read, rwin_write, rbusy, rtick, &g_rdc };
+static bh_dev_t g_rdc_dev = { rwin_read, rwin_write, NULL, NULL, rbusy, rtick, &g_rdc };
 
 static void bench_mem_init(void)
 {

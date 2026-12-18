@@ -295,7 +295,7 @@ static void btick(bh_dev_t *d)
     a2f_bulkio_cycle((a2f_bulkio_t *)d->ctx);
 }
 
-static bh_dev_t g_bulk_dev = { bwin_read, bwin_write, bbusy, btick, &g_bulk };
+static bh_dev_t g_bulk_dev = { bwin_read, bwin_write, NULL, NULL, bbusy, btick, &g_bulk };
 
 static void bench_mem_init(void)
 {
