@@ -98,8 +98,7 @@ ALLOWLIST = {
     # Direct patch 0001 removes the hosted `/VOL` + `/MAUX` VFS-root
     # setup, so the vroot insert/delete/mount-check path has no direct
     # caller; kept for hosted parity until a removal pass reclaims it.
-    'VR_INS': 'hosted VFS-root insert; caller removed by direct patch 0001',
-    'VR_DEL': 'hosted VFS-root delete; callers removed by direct patch 0001',
+    'VR_INS': 'live via cutseg.s /mnt/MINIX re-probe (CSEG, outside this flat-listing scan); A2-1768',
     'VR_MNTCK': 'hosted LSEG mount check; caller removed by direct patch 0001',
     'MC_CMP': 'only caller is the dead VR_MNTCK path (direct patch 0001)',
     'MC_KEEP': 'only caller is the dead VR_MNTCK path (direct patch 0001)',
