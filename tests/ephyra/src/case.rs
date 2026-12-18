@@ -24858,3 +24858,161 @@ fn mutate_bpr(c: &BprCase, g: &mut Source) -> BprCase {
 }
 pub fn bpr_gen() -> impl ephyra::Gen<Value = BprCase> { gen_bpr.with_shrink(shrink_bpr).with_mutate(mutate_bpr).boxed() }
 pub fn bpr_shrink_candidates(c: &BprCase) -> Vec<BprCase> { let mut v = Vec::new(); let _ = shrink_bpr(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-142 (A2-1691) fcs case: FPGA CRC_SEED streaming contract.
+pub const FCS_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcsInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl FcsInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcsCase { pub inputs: Vec<FcsInput> }
+impl FcsCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > FCS_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 7 || i.p1 > 3 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 3 || i.p1 > 8 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 1 || i.p1 > 1 || i.p2 > 3 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 2 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 3 || i.p1 > 3 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                6 => { if i.p0 > 7 || i.p1 > 5 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn fcs_witness_inputs() -> Vec<FcsInput> {
+    let mut v = Vec::new();
+    for p0 in 0..8u32 { v.push(FcsInput::new(0, p0, 2, 0, 0)); }
+    for p0 in 0..4u32 { v.push(FcsInput::new(1, p0, 1, 0, 0)); }
+    v.push(FcsInput::new(1, 0, 8, 0, 0)); v.push(FcsInput::new(1, 0, 4, 0, 0));
+    for (p0, p1, p2) in [(1u32,1u32,0u32),(0,1,0),(1,0,0),(1,1,1),(1,1,2),(1,1,3),(0,0,1)] { v.push(FcsInput::new(2, p0, p1, p2, 0)); }
+    for p0 in 0..3u32 { v.push(FcsInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(FcsInput::new(4, p0, 1, 0, 0)); }
+    for p0 in 0..6u32 { v.push(FcsInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..8u32 { v.push(FcsInput::new(6, p0, 3, 0, 0)); }
+    v
+}
+fn fcs_input(g: &mut Source) -> FcsInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => FcsInput::new(k, g.int(0u32..=7), g.int(0u32..=3), 0, 0),
+        1 => FcsInput::new(k, g.int(0u32..=3), g.int(0u32..=8), 0, 0),
+        2 => FcsInput::new(k, g.int(0u32..=1), g.int(0u32..=1), g.int(0u32..=3), 0),
+        3 => FcsInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        4 => FcsInput::new(k, g.int(0u32..=3), g.int(0u32..=3), 0, 0),
+        5 => FcsInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        _ => FcsInput::new(k, g.int(0u32..=7), g.int(0u32..=5), 0, 0),
+    }
+}
+fn gen_fcs(g: &mut Source) -> FcsCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = fcs_witness_inputs(); } else {
+        let n = g.int(1u32..=FCS_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(fcs_input(g)); }
+    }
+    inputs.truncate(FCS_MAX_INPUTS);
+    let c = FcsCase { inputs };
+    if c.in_support() { c } else { FcsCase { inputs: fcs_witness_inputs() } }
+}
+fn shrink_fcs(c: &FcsCase, visitor: &mut dyn FnMut(FcsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: FcsCase, visitor: &mut dyn FnMut(FcsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_fcs(c: &FcsCase, g: &mut Source) -> FcsCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = fcs_input(g); }
+    else if m.inputs.len() < FCS_MAX_INPUTS { m.inputs.push(fcs_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn fcs_gen() -> impl ephyra::Gen<Value = FcsCase> { gen_fcs.with_shrink(shrink_fcs).with_mutate(mutate_fcs).boxed() }
+pub fn fcs_shrink_candidates(c: &FcsCase) -> Vec<FcsCase> { let mut v = Vec::new(); let _ = shrink_fcs(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-143 (A2-1691) wpm case: wpupred + multibank contract.
+pub const WPM_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WpmInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl WpmInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WpmCase { pub inputs: Vec<WpmInput> }
+impl WpmCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WPM_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 4 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 1 || i.p1 > 1 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 4 || i.p1 > 1 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 4 || i.p1 > 1 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 7 || i.p1 > 3 || i.p2 > 2 || i.p3 > 3 { return false; } }
+                6 => { if i.p0 > 6 || i.p1 > 5 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn wpm_witness_inputs() -> Vec<WpmInput> {
+    let mut v = Vec::new();
+    for p0 in 0..5u32 { v.push(WpmInput::new(0, p0, 0, 0, 0)); }
+    for (p0, p1) in [(1u32,0u32),(0,0),(1,1),(0,1)] { v.push(WpmInput::new(1, p0, p1, 0, 0)); }
+    for p0 in 0..5u32 { v.push(WpmInput::new(2, p0, 0, 0, 0)); }
+    v.push(WpmInput::new(2, 0, 1, 0, 0));
+    for p0 in 0..5u32 { v.push(WpmInput::new(3, p0, 0, 0, 0)); v.push(WpmInput::new(3, p0, 1, 0, 0)); }
+    for p0 in 0..6u32 { v.push(WpmInput::new(4, p0, 0, 0, 0)); }
+    for (p0, p1, p2, p3) in [(7u32,3u32,0u32,3u32),(0,0,0,0),(1,0,0,0),(2,2,0,1),(3,1,1,1),(3,3,2,3),(5,1,0,0)] { v.push(WpmInput::new(5, p0, p1, p2, p3)); }
+    for p0 in 0..7u32 { v.push(WpmInput::new(6, p0, 2, 0, 0)); }
+    v
+}
+fn wpm_input(g: &mut Source) -> WpmInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => WpmInput::new(k, g.int(0u32..=4), 0, 0, 0),
+        1 => WpmInput::new(k, g.int(0u32..=1), g.int(0u32..=1), 0, 0),
+        2 => WpmInput::new(k, g.int(0u32..=4), g.int(0u32..=1), 0, 0),
+        3 => WpmInput::new(k, g.int(0u32..=4), g.int(0u32..=1), 0, 0),
+        4 => WpmInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        5 => WpmInput::new(k, g.int(0u32..=7), g.int(0u32..=3), g.int(0u32..=2), g.int(0u32..=3)),
+        _ => WpmInput::new(k, g.int(0u32..=6), g.int(0u32..=5), 0, 0),
+    }
+}
+fn gen_wpm(g: &mut Source) -> WpmCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wpm_witness_inputs(); } else {
+        let n = g.int(1u32..=WPM_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wpm_input(g)); }
+    }
+    inputs.truncate(WPM_MAX_INPUTS);
+    let c = WpmCase { inputs };
+    if c.in_support() { c } else { WpmCase { inputs: wpm_witness_inputs() } }
+}
+fn shrink_wpm(c: &WpmCase, visitor: &mut dyn FnMut(WpmCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WpmCase, visitor: &mut dyn FnMut(WpmCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wpm(c: &WpmCase, g: &mut Source) -> WpmCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wpm_input(g); }
+    else if m.inputs.len() < WPM_MAX_INPUTS { m.inputs.push(wpm_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wpm_gen() -> impl ephyra::Gen<Value = WpmCase> { gen_wpm.with_shrink(shrink_wpm).with_mutate(mutate_wpm).boxed() }
+pub fn wpm_shrink_candidates(c: &WpmCase) -> Vec<WpmCase> { let mut v = Vec::new(); let _ = shrink_wpm(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
