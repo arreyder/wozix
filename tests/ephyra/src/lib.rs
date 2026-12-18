@@ -64,6 +64,7 @@ pub mod wpu_offload_runtime_contract;
 pub mod maux_rescue_image_contract;
 pub mod wpuasm_wpuctl_file_offload;
 pub mod pdos_neg_cache;
+pub mod a2mux_phase2_detach_reattach;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;

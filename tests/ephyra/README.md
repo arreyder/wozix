@@ -2414,3 +2414,14 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   `drop_paths()`/`drop_lookup()` on mount/mutating calls and `pd_who`,
   round-robin eviction) and the Bank-59 `$BBB0` end / 32 B margin below
   `$BBD0` in `docs/architecture/rc1-memory-map.md`. 10 mutants.
+
+## A2-1583 slice (`a2mux_phase2_detach_reattach_contract` ROCK-118)
+
+- **`a2mux_phase2_detach_reattach_contract` (`src/a2mux_phase2_detach_reattach.rs`)**:
+  pins A2-1575 (`4959574b`) `apps/maux/a2mux_core.h` (prefix machine incl.
+  `^A d` detach and literal-prefix forward, window bookkeeping over
+  `A2MUX_MAXWIN=4`, 1 KiB redraw tail dropping oldest), `a2mux_session.h`
+  (session record codec, 1..15-char names under `/var/run/a2mux/`,
+  attach-handshake DFA with false-start replay), and `a2mux.c`
+  (`A2MUX_SRV_MAXWIN = PTY_PAIRS-1 = 3` session windows, clear+peek replay
+  without consuming, teardown unlink). 12 mutants.
