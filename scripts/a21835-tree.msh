@@ -1,0 +1,15 @@
+# A2-1835 MAME smoke guest script: tree on the real SDK single-slot dir.c.
+# /bin/tree is the fixed build, /root/tree-base the base revision; both walk
+# the same /bin so the scorer can compare them byte-for-byte host-side.
+# Keep it small: msh on this line slurps the whole script into one allocation.
+S=/root/a21835-s
+true > $S
+tree /bin > /root/a21835-bin 2>&1
+echo BIN=$? >> $S
+/root/tree-base /bin > /root/a21835-bin-base 2>&1
+echo BASE=$? >> $S
+tree /root > /root/a21835-root 2>&1
+echo ROOT=$? >> $S
+echo A21835-DONE > /root/a21835-done
+sync
+bye

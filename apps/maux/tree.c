@@ -133,7 +133,7 @@ static void tr_walk(int depth)
     for (;;) {
         struct dirent *next;
         char name[16];
-        unsigned char isdir;
+        unsigned char dtype, isdir;
         int last, restore;
 
         /* A2-1822: skip "." and ".." before deciding whether the current
@@ -147,16 +147,23 @@ static void tr_walk(int depth)
             cur = readdir(d);
         if (!cur)
             break;
+        /* A2-1835: sdk/maux readdir() returns one shared per-DIR slot
+         * (&d->ent.p), so copy the entry out BEFORE the lookahead readdir()
+         * can overwrite it.  Holding `cur` across the peek printed the
+         * *next* entry's name (shifted list, duplicated last entry) on
+         * guest; glibc's per-entry buffers hid that on the host. */
+        memcpy(name, cur->d_name, sizeof name);
+        name[sizeof name - 1] = 0;
+        dtype = (unsigned char)cur->d_type;
+
         next = readdir(d);
         while (next && (!strcmp(next->d_name, ".") ||
                         !strcmp(next->d_name, "..")))
             next = readdir(d);
         last = next == 0;
 
-        memcpy(name, cur->d_name, sizeof name);
-        name[sizeof name - 1] = 0;
-        isdir = (unsigned char)(cur->d_type == DT_DIR);
-        if (cur->d_type == DT_UNKNOWN) {
+        isdir = (unsigned char)(dtype == DT_DIR);
+        if (dtype == DT_UNKNOWN) {
             struct stat st;
             int r = tr_push(name);
 

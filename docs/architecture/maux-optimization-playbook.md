@@ -1345,6 +1345,35 @@ Re-audit of three already-optimized tools with host oracles: /usr/bin/bc (compat
 
 `check-tool-stack` PASS x2 (11 tools; bc frame 651 in room 17,994); `test-65c02-code.sh --built` PASS x2 (0 failures, 1 pre-existing `w5100.drv` warning); 0 `os/` bytes.
 
+## A2-1835 (2026-12-18) -- the SDK `readdir()` single-slot trap (HOST + EMU)
+
+`A2-1826` rejected the then-tip solely because `apps/maux/tree.c` held a `struct dirent *`
+across the lookahead `readdir()` added by the A2-1822 connector fix.  `sdk/maux/common/dir.c`
+returns **one per-DIR slot** (`&d->ent.p`) from every call -- the previous pointer's bytes are
+overwritten -- while glibc returns a distinct buffer per entry, so the host differential
+(`scripts/test-a21822-tools.py`) stayed green.  On guest the listing shifted by one entry and
+duplicated the last (`tree /bin`: `basename` missing, `reboot` twice with 212 unique of 212).
+
+**Rule:** copy `d_name`/`d_type` out of the struct **before** the next `readdir()` on the same
+DIR; never keep two live `struct dirent *` from one DIR.  A lookahead that advances the
+iterator must carry only the *fact* of the next entry (or a copied name), not the pointer.
+The four call sites that recurse (`tar`, `du`, `deluser`, `cpx`-style tests) are safe because
+the recursion opens a **different** DIR, and every non-tree caller uses the entry before the
+next call; the A2-1835 audit found no other instance.
+
+**Test shape:** `apps/maux/tree_readdir_host_test.c` links the real `tree.c` against a mock
+`opendir/readdir/closedir` whose `readdir` returns one shared per-DIR `struct dirent`, with a
+`dots` mode for both POSIX-style and ProDOS-style listings;
+`scripts/test-a21835-tree-readdir.sh` builds it plain and under ASan/UBSan and also builds the
+pre-fix revision, requiring the mock run to **mismatch** (reproduction) and the fixed run to
+match.  `A2-1835` MAME smoke: `/bin/tree` staged over a workstation card walked `/bin`
+(212 entries) and matched `a2minix ls /bin` exactly, while the base binary staged as
+`/root/tree-base` shifted/duplicated -- one `-nothrottle` boot, `scorecard.txt` 0 failed.
+
+**Staging note:** direct-workstation binaries carry their load address in **gid** (2048 =
+`$0800`, `a2minix populate --exec-aux '$0800'`); a plain `a2minix put --mode 0755` leaves
+gid 0 and the loader refuses the file (msh rc 126).
+
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
 - Whenever an optimization hypothesis is **disproven or rejected**, add a one-line row to the Rejected table so future agents never waste turns retrying dead ends.
