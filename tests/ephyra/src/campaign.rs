@@ -118,6 +118,7 @@ use crate::case::{
     UvCase, uv_gen,
     E2eCase, e2e_gen,
     WsuCase, wsu_gen,
+    AfrCase, afr_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2089,7 +2090,7 @@ find_arms! {
     "wpu_pqc_uov_verify_contract" => uv_gen(), UvCase, crate::uov_verify_client::run_uv_clean;
     "wpu_e2e_predictive_offload_contract" => e2e_gen(), E2eCase, crate::wpu_e2e_bridge::run_e2e_clean;
     "wpu_shake_uov_contract" => wsu_gen(), WsuCase, crate::wpu_shake_uov::run_wsu_clean;
-    "wpu_shake_uov_contract" => wsu_gen(), WsuCase, crate::wpu_shake_uov::run_wsu_clean;
+    "a2fpga_reducer_rtl_contract" => afr_gen(), AfrCase, crate::a2fpga_reducer_rtl::run_afr_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4848,8 +4849,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 138] = [
-const SLICES: [(&str, SliceFn); 136] = [
+const SLICES: [(&str, SliceFn); 139] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4988,7 +4988,7 @@ const SLICES: [(&str, SliceFn); 136] = [
     ("wpu_pqc_uov_verify_contract", run_uv_slice),
     ("wpu_e2e_predictive_offload_contract", run_e2e_slice),
     ("wpu_shake_uov_contract", run_wsu_slice),
-    ("wpu_shake_uov_contract", run_wsu_slice),
+    ("a2fpga_reducer_rtl_contract", run_afr_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9871,6 +9871,50 @@ fn run_tsw_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 
+
+
+fn run_afr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AfrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2fpga_reducer_rtl_contract", seed, budget), afr_gen(), |case: AfrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "afr_k0".into(), 1 => "afr_k1".into(), 2 => "afr_k2".into(), 3 => "afr_k3".into(), 4 => "afr_k4".into(), 5 => "afr_k5".into(), _ => "afr_k6".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2fpga_reducer_rtl::run_afr_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2fpga_reducer_rtl::afr_witness_case());
+    let modes = crate::a2fpga_reducer_rtl::AFR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2fpga_reducer_rtl::run_afr(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2fpga_reducer_rtl::run_afr(c, crate::a2fpga_reducer_rtl::AfrMut::Clean),
+            crate::a2fpga_reducer_rtl::run_afr(c, crate::a2fpga_reducer_rtl::AfrMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("a2fpga_reducer_rtl_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
 
 fn run_wsu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

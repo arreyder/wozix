@@ -148,4 +148,4 @@ pub mod wpu_services;
 pub mod uov_verify_client;
 pub mod wpu_e2e_bridge;
 pub mod wpu_shake_uov;
-pub mod wpu_shake_uov;
+pub mod a2fpga_reducer_rtl;
