@@ -729,6 +729,14 @@ static void j_workload(unsigned rounds)
         j_ret += (unsigned long)run_one(j_scratch, (unsigned)j_fixlen, j_ao, 0, 0);
         memcpy(j_scratch, j_fix, (size_t)j_fixlen);
         j_ret += (unsigned long)run_one(j_scratch, (unsigned)j_fixlen, j_an, 1, 1);
+        /* A2-1819: one read_all()-driven round so the raw-read decode pass
+         * (fixed at A2-1819) is inside the measured window. */
+        j_pos = 0;
+        {
+            unsigned jlen = 0;
+            if (read_all(7, &jlen) == 0)
+                j_ret += (unsigned long)run_one(g_in, jlen, j_ad, 0, 1);
+        }
         (void)i;
     }
     j_sink = j_out;

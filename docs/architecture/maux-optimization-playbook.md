@@ -177,6 +177,8 @@ against host expectations, and stack and softswitch state at exit.
 | Stride-16 zero-page fill (A2-1200) | HOST | **Rejected (dominated):** sixteen patched bases: routine **1,926 cyc (17.45%)** — over the bar, but the 16-operand patch (~+346 B against stride-32's ~+170 B) loses to stride-32's **20.15%**, which is what landed. | A2-1200 (`scripts/bench-zero-page.py`) |
 | tr mode-specialized stream loops (A2-1816) | HOST | **Rejected (below the 15% bar):** hoisting the loop-invariant `dflag`/`sets[1]`/`sflag` checks out of the byte loop into five mode-specialized loops measured 1,530,830 → **1,473,927 cyc (+3.7%)** on the matched `tr` workload with byte-identical streams and 0 audit failures — a strict improvement, but the Proof-First rule retains only ≥15% cycle or ≥2× syscall wins, so it was reverted cleanly and this row records the shape. | A2-1816 (`scripts/bench-userland-cycles.py --tools tr`) |
 | Fusing the maux decode pass into the tr/cut/paste stream loops (A2-1816) | HOST | **Rejected on inspection (not built):** the mandated decode is a separate pass over each raw chunk; measured cost is 6.4–8.1% of the audited total (tr +124 cyc/B, cut +116, paste +127 per byte). Fusing it into the byte loops of the *specialized* form (above) can recover at most that pass cost minus the per-byte mask/branch it adds to every loop, i.e. <11% even in combination — under the bar. | A2-1816 (measured decode deltas + the specialization trial above) |
+| jq branchless ASCII scan before the decode rewrite (A2-1819) | HOST | **Rejected (measured regression):** a two-accumulator scan (`hi |= b; cr &= b^0x0D`) gating the decode rewrite measured 11,425,033 -> **11,697,668 cyc** on the extended `jq` workload -- **worse than the plain decode pass** (11,512,573, -0.8%): the scan's two shift/and accumulator updates per byte cost more on 65C02 than mask+compare+branch+store. Reverted. | A2-1819 (`scripts/bench-userland-cycles.py --tools jq`) |
+| hexdump/stat further core trials (A2-1819) | HOST | **Not retried (space already measured):** A2-1795 measured hexdump's post-A2-1763 candidates (unchecked row stores + chunked `rb_s` **+0.9% slower**; hex-pair table -0.2%) and stat's formatter was single-record buffered at A2-1775 (-64.2%); both tools' remains are row/store loops already at constant shifts and direct stores, so no >=15% or >=2x candidate exists without retrying dead ends. | A2-1795/A2-1775 rows; A2-1819 audit |
 | fsck inode-table cache + rewritten `fc_count_inode_zones` (dedicated `itab_buf`/`ind_buf`, then `zone_buf` variant) | HOST | **Rejected (stack gate):** +2,048 B ctx buffers → `check-tool-stack` FAIL (room 2,032 vs need 4,673); the buffer-free rewrite still grew `fc_count_inode_zones` 770 → 2,310 B of text → FAIL (room 3,802 vs need 4,622). Landed instead: key-only indirect caches inside `fc_zone_at` (#72), which keep the same read counts. | A2-1809 (HOST a2emu65 + `check-tool-stack.py`) |
 
 The generated bank cases assume a controlled caller and fixed buffers.
@@ -1295,6 +1297,28 @@ cut -40.2%, paste -59.2%, byte-identical.  `check-tool-stack.py` PASS (3 tools; 
 2,575 B in room 27,818); `test-65c02-code.sh --built` PASS with the one pre-existing `w5100.drv`
 warning; 0 `os/` bytes.  The tools are staged in `/bin` by the card `TOOLS` list now, so a guest
 image rebuild picks them up.
+
+### A2-1819 -- hexdump / jq / stat re-audit: fd>=3 decode + skip-past-EOF offset parity (HOST, agent-9)
+
+A Proof-First re-audit of three already-optimized tools (hexdump A2-1696/A2-1763, jq A2-1770/A2-1785, stat A2-1775) with host oracles instead of base-vs-head only: /usr/bin/hexdump for the binary tool, jq 1.6 for the documented single-document filter subset, GNU `stat -c` for the shared specifiers. `scripts/test-a21819-tools.py` runs 134 cases (plain + ASan/UBSan) = **268 checks, 0 failures x2**; the import failed 9.
+
+**Fix 1 -- jq fd>=3/raw-read decode.** `read_all` copied `read()` bytes into the parser untouched, so every guest file operand and encoded stdin (`b4..8d` storage) was rejected as a parse error. It now decodes each chunk like `rw.c` does for fds 0-2 (A2-1782). The existing bench drove `run_one()` directly and could not see it, so the workload gained one `read_all()`-driven round: measured cost **-0.8%** (11,425,033 -> 11,512,573 cyc, `output=same`), i.e. ~27 cyc/byte of input, retained as a correctness gate. The A2-1785 raw-I/O fix had kept the tool's `.bss`/link budget; the decode adds 32 B (28,820 -> 28,852).
+
+**Fix 2 -- hexdump trailing-offset parity.** Host hexdump prints the final offset even when `-s` consumed the whole input (`-s 100` on 17 B -> `0000011`), and prints nothing when the dump is disabled by `-n 0`; the tool gated on `off > skip_off` and printed nothing in both cases. The tail now gates on "any byte consumed and `max_len != 0`" -- byte-identical to host on the `-s`/`-n` combination matrix.
+
+**Findings closed with no action:** truncating reads (no short-read loop bug); 4096/4097 input boundary; deep-nesting/malformed JSON errors; `-c %b` (ProDOS 512-byte blocks, documented divergence); duplicate keys and exponent lexemes (documented jq-lite contracts, pinned golden); object `.[]` (documented subset); long-name `stat -c` flush path; unknown format specifiers pass through verbatim.
+
+**Optimization trials: none retained (bar 15%).** The jq ASCII-scan trial regressed vs the plain decode (-2.4% vs base, +1.6% vs the fix); hexdump/stat cores were not retried (A2-1795/A2-1775 measured that space). No syscall headroom either: hexdump 31 writes / 15,408 B, jq 96 writes, stat 80 writes are already one write per record/buffer.
+
+**Measurements (this line, a2emu65 x2, output=same).** Import `20a0a1db` vs audited head:
+
+| tool | import cyc | audited cyc | delta | writes | ret | bin |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hexdump | 4,096,364 | 4,096,364 | +0.0% (tail flag) | 31 | 16 | 17,162 B |
+| jq | 11,425,033 | 11,512,573 | +0.8% (decode gate) | 96 | 10 | 28,852 B |
+| stat | 2,143,070 | 2,143,070 | +0.0% (unchanged) | 80 | 7,153 | 16,279 B |
+
+`check-tool-stack` PASS x2 (8 tools; jq frame 569 in room 7,282 -- the tightest, so watch it); `test-65c02-code.sh --built` PASS x2; 0 `os/` bytes.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).

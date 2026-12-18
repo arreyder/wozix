@@ -382,6 +382,7 @@ int main(int argc, char *argv[])
     int have_prev = 0, starred = 0;
     unsigned long off = 0, rem_skip;
     long left;
+    int any = 0;   /* A2-1819: any consumed byte -> trailing offset line */
 
     while ((c = getopt(argc, argv, "Cbcxdovn:s:")) != -1) {
         switch (c) {
@@ -420,6 +421,7 @@ int main(int argc, char *argv[])
         int got = read_chunk(&r, junk, chunk);
         if (got == 0)
             break;
+        any = 1;
         off += (unsigned long)got;
         rem_skip -= (unsigned long)got;
     }
@@ -434,6 +436,7 @@ int main(int argc, char *argv[])
         n = read_chunk(&r, row, want);
         if (n == 0)
             break;
+        any = 1;
         if (left > 0)
             left -= n;
 
@@ -451,7 +454,11 @@ int main(int argc, char *argv[])
         off += (unsigned long)n;
     }
 
-    if (off > skip_off) {
+    if (any && max_len != 0) {
+        /* A2-1819: host hexdump prints the final offset even when the whole
+         * input was consumed by -s (e.g. skip past EOF); gate on "any byte
+         * read" (and a dump that is not disabled by -n 0) rather than
+         * "position advanced past the skip". */
         rb_hexmin(off, mode == MODE_C ? 8 : 7);
         rb_ch('\n');
     }

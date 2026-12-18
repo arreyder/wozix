@@ -129,8 +129,17 @@ static int read_all(int fd, unsigned *len_out)
     unsigned len = 0;
     while (len <= JQ_IN_MAX) {
         int n = read(fd, g_in + len, JQ_IN_MAX + 1u - len);
+        unsigned i;
         if (n <= 0)
             break;
+        /* A2-1819: decode maux text on raw reads (bit 7 set, 0x8D/0x0D ->
+         * LF), exactly as rw.c does for fds 0-2 (A2-1782).  Without this a
+         * guest file operand or encoded stdin is rejected as a parse error
+         * ("jq . file.json" on the card). */
+        for (i = 0; i < (unsigned)n; i++) {
+            unsigned char c = (unsigned char)(g_in[len + i] & 0x7F);
+            g_in[len + i] = (unsigned char)(c == '\r' ? '\n' : c);
+        }
         len += (unsigned)n;
     }
     *len_out = len;
