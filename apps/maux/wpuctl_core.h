@@ -15,7 +15,9 @@
 #ifndef WPUCTL_CORE_H
 #define WPUCTL_CORE_H
 
+#include <fcntl.h>
 #include <stddef.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -641,29 +643,34 @@ static inline int wpuctl_builtin_build(const char *name, uint8_t *out,
 static inline int wpuctl_read_input_file(const char *path, uint8_t *buf,
                                          uint16_t cap, uint16_t *len_out)
 {
-    FILE *f;
+    int fd;
     uint16_t n = 0u;
     if (!path || !buf)
         return -1;
-    f = fopen(path, "rb");
-    if (!f)
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
         return -1;
     while (n < cap) {
-        size_t r = fread(buf + n, 1, (size_t)(cap - n), f);
-        if (r == 0u) {
-            if (ferror(f)) {
-                fclose(f);
-                return -1;
-            }
-            break;
+        int r = (int)read(fd, buf + n, (unsigned)(cap - n));
+
+        if (r < 0) {
+            close(fd);
+            return -1;
         }
+        if (r == 0)
+            break;
         n = (uint16_t)(n + (uint16_t)r);
     }
-    if (n == cap && fgetc(f) != EOF) {
-        fclose(f);
-        return -2;
+    if (n == cap) {
+        char c;
+        int r = (int)read(fd, &c, 1);
+
+        if (r > 0) {
+            close(fd);
+            return -2;
+        }
     }
-    fclose(f);
+    close(fd);
     if (len_out)
         *len_out = n;
     return 0;

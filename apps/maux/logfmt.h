@@ -10,6 +10,7 @@
 #ifndef MAUX_LOGFMT_H
 #define MAUX_LOGFMT_H
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -217,12 +218,17 @@ static inline int lf_append_rotate(const char *file, const char *line, long max)
             rename(file, bak);
         }
     }
-    f = fopen(file, "a");
-    if (!f)
-        return -1;
-    fputs(line, f);
-    fclose(f);
-    return 0;
+    {
+        int fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        int n = (int)strlen(line);
+        int w;
+
+        if (fd < 0)
+            return -1;
+        w = (int)write(fd, line, (unsigned)n);
+        close(fd);
+        return w == n ? 0 : -1;
+    }
 }
 
 /* Format + append one message; echo it too when echo != NULL. */
@@ -272,34 +278,44 @@ static inline int lf_log_stream(FILE *in, const char *file, long max, int pri,
  * truncate the file to zero when clear is set. */
 static inline int lf_tail(const char *file, long nlines, int clear, FILE *out)
 {
-    FILE *in = fopen(file, "r");
+    struct stat st;
     char *buf;
     long size, end, i, start = 0, seen = 0;
+    int fd;
 
-    if (!in)
+    if (stat(file, &st) != 0)
         return -1;
-    if (fseek(in, 0, SEEK_END) != 0) {
-        fclose(in);
+    size = (long)st.st_size;
+    if (size < 0)
         return -1;
-    }
-    size = ftell(in);
-    if (size < 0) {
-        fclose(in);
+    fd = open(file, O_RDONLY);
+    if (fd < 0)
         return -1;
-    }
-    fseek(in, 0, SEEK_SET);
     buf = (char *)malloc((size_t)size + 1);
     if (!buf) {
-        fclose(in);
+        close(fd);
         return -1;
     }
     if (size > 0) {
-        size_t got = fread(buf, 1, (size_t)size, in);
-        if ((long)got < size)
-            size = (long)got;
+        long got = 0;
+
+        while (got < size) {
+            int r = (int)read(fd, buf + got, (unsigned long)(size - got));
+
+            if (r < 0) {
+                free(buf);
+                close(fd);
+                return -1;
+            }
+            if (r == 0)
+                break;
+            got += r;
+        }
+        if (got < size)
+            size = got;
     }
+    close(fd);
     buf[size] = '\0';
-    fclose(in);
 
     end = size;
     if (end > 0 && buf[end - 1] == '\n')
