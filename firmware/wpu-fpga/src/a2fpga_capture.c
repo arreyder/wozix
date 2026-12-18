@@ -205,3 +205,58 @@ int a2f_capture_serialize(const a2f_capture_t *cap, uint8_t *out,
     }
     return 0;
 }
+
+int a2f_trace_encode(const a2f_header_t *hdr, const a2f_event_t *events,
+                     size_t count, uint8_t *out, size_t out_cap,
+                     size_t *out_len)
+{
+    size_t needed;
+    uint64_t total = 0;
+    size_t i;
+
+    if (count > (SIZE_MAX - A2F_HEADER_SIZE) / A2F_RECORD_SIZE) {
+        if (out_len != NULL) {
+            *out_len = 0;
+        }
+        return -1;
+    }
+    needed = A2F_HEADER_SIZE + count * A2F_RECORD_SIZE;
+    if (out_len != NULL) {
+        *out_len = needed;
+    }
+    if (hdr == NULL || out == NULL || (events == NULL && count != 0) ||
+        hdr->version != A2F_FORMAT_VERSION ||
+        hdr->recorded != (uint64_t)count) {
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        total += events[i].delta_cycles;
+    }
+    if (total != hdr->total_cycles) {
+        return -1;
+    }
+    if (out_cap < needed) {
+        return -1;
+    }
+
+    memset(out, 0, A2F_HEADER_SIZE);
+    put_u32le(out + 0, A2F_MAGIC_U32);
+    put_u16le(out + 4, A2F_FORMAT_VERSION);
+    put_u16le(out + 6, (uint16_t)A2F_HEADER_SIZE);
+    put_u16le(out + 8, (uint16_t)A2F_RECORD_SIZE);
+    put_u16le(out + 10, 0); /* reserved */
+    put_u32le(out + 12, hdr->capacity_records);
+    put_u64le(out + 16, hdr->total_cycles);
+    put_u64le(out + 24, hdr->recorded);
+    put_u64le(out + 32, hdr->dropped);
+    put_u64le(out + 40, hdr->trigger_hits);
+
+    for (i = 0; i < count; i++) {
+        uint8_t *r = out + A2F_HEADER_SIZE + i * A2F_RECORD_SIZE;
+        put_u32le(r + 0, events[i].delta_cycles);
+        put_u16le(r + 4, events[i].address);
+        r[6] = events[i].data;
+        r[7] = events[i].flags;
+    }
+    return 0;
+}

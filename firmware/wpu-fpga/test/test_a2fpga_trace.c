@@ -191,6 +191,7 @@ static void test_roundtrip_and_stats(void)
           "$C0xx softswitch/slot split");
     CHECK(st.c0xx_hist[6] == 1 && st.c0xx_hist[9] == 1, "$C0xx histogram buckets");
     CHECK(st.write_count == 1 && st.read_count == 5, "read/write split");
+    CHECK(st.softswitch_transitions == 0, "single softswitch = no transition");
     CHECK(st.irq_events == 2 && st.max_irq_gap_cycles == 8, "IRQ window stats");
     CHECK(st.rti_fetches == 1 && st.irq_to_rti_valid == 1 &&
               st.irq_to_rti_cycles == 20,
@@ -238,12 +239,128 @@ static void test_roundtrip_and_stats(void)
     }
 }
 
+static void test_softswitch_transitions(void)
+{
+    a2f_event_t evs[4];
+    a2f_replay_stats_t st;
+    size_t i;
+
+    memset(&st, 0, sizeof(st));
+    memset(evs, 0, sizeof(evs));
+    evs[0].address = 0xC000u; evs[0].flags = A2F_FLAG_IOSEL;
+    evs[1].address = 0xC010u; evs[1].flags = A2F_FLAG_IOSEL;
+    evs[2].address = 0xC010u; evs[2].flags = A2F_FLAG_IOSEL;
+    evs[3].address = 0xC030u; evs[3].flags = A2F_FLAG_WRITE | A2F_FLAG_IOSEL;
+    for (i = 0u; i < 4u; i++) {
+        a2f_replay_accumulate(&st, &evs[i]);
+    }
+    CHECK(st.softswitch_count == 4u, "four softswitch records");
+    CHECK(st.softswitch_transitions == 2u,
+          "two adjacent address changes (C000->C010, C010->C030)");
+    /* A slot-I/O record between switches must not count as a switch. */
+    memset(&st, 0, sizeof(st));
+    evs[1].address = 0xC090u; /* slot I/O, not a softswitch */
+    for (i = 0u; i < 4u; i++) {
+        a2f_replay_accumulate(&st, &evs[i]);
+    }
+    /* The $C090 record is slot I/O, so the softswitch subsequence is
+     * C000, C010, C030: two adjacent-address transitions either way. */
+    CHECK(st.softswitch_count == 3u && st.slot_io_count == 1u &&
+              st.softswitch_transitions == 2u,
+          "slot-I/O records are skipped by the softswitch sequence");
+}
+
+static void test_strict_check_and_encode(void)
+{
+    a2f_event_t storage[16];
+    a2f_capture_t cap;
+    uint8_t buf1[256];
+    uint8_t bad[256];
+    size_t len1 = 0;
+    a2f_header_t hdr;
+    a2f_replay_stats_t st, st2;
+    a2f_check_result_t res;
+
+    build_sample(&cap, storage, 16);
+    CHECK(a2f_capture_serialize(&cap, buf1, sizeof(buf1), &len1) == 0,
+          "strict sample serialize");
+
+    res = a2f_trace_check(buf1, len1, &hdr, &st);
+    CHECK(res.code == A2F_CHECK_OK, "strict check accepts the sample");
+    CHECK(hdr.recorded == 6u && hdr.capacity_records == 16u,
+          "strict check header outputs");
+    CHECK(st.records == 6u && st.total_cycles == 30u,
+          "strict check stats outputs");
+    memset(&st2, 0, sizeof(st2));
+    CHECK(a2f_replay_decode(buf1, len1, NULL, 0, &st2) == 0 &&
+              memcmp(&st, &st2, sizeof(st)) == 0,
+          "strict check stats = decode stats");
+
+    CHECK(strcmp(a2f_check_name(A2F_CHECK_OK), "ok") == 0 &&
+              strcmp(a2f_check_name(A2F_CHECK_BAD_MAGIC), "bad-magic") == 0 &&
+              strcmp(a2f_check_name(A2F_CHECK_TOTAL_MISMATCH),
+                     "total-mismatch") == 0,
+          "verdict names");
+
+    memcpy(bad, buf1, len1);
+    bad[10] = 1u; /* reserved */
+    CHECK(a2f_trace_check(bad, len1, NULL, NULL).code ==
+              A2F_CHECK_BAD_RESERVED,
+          "reserved word rejected");
+
+    memcpy(bad, buf1, len1);
+    memset(bad + 12, 0, 4); /* capacity_records */
+    CHECK(a2f_trace_check(bad, len1, NULL, NULL).code ==
+              A2F_CHECK_BAD_CAPACITY,
+          "zero capacity rejected");
+
+    memcpy(bad, buf1, len1);
+    bad[16] ^= 0x01u; /* total_cycles */
+    CHECK(a2f_trace_check(bad, len1, NULL, NULL).code ==
+              A2F_CHECK_TOTAL_MISMATCH,
+          "total mismatch rejected");
+
+    /* CRC-32 check vector ("123456789" -> 0xCBF43926). */
+    CHECK(a2f_crc32(0u, (const uint8_t *)"123456789", 9u) == 0xCBF43926u,
+          "crc32 IEEE check vector");
+    CHECK(a2f_crc32(0u, NULL, 0u) == 0u && a2f_crc32(5u, NULL, 0u) == 5u,
+          "crc32 NULL buffer identity");
+
+    /* Canonical encode round trip + rejections. */
+    {
+        a2f_event_t evs[16];
+        uint8_t enc[256];
+        size_t elen = 0;
+        size_t i;
+        for (i = 0u; i < 6u; i++) {
+            CHECK(a2f_capture_get(&cap, i, &evs[i]) == 0, "get for encode");
+        }
+        hdr.recorded = 6u;
+        CHECK(a2f_trace_encode(&hdr, evs, 6u, enc, sizeof(enc), &elen) == 0 &&
+                  elen == len1 && memcmp(enc, buf1, len1) == 0,
+              "canonical encode = serializer");
+        hdr.total_cycles = 31u;
+        CHECK(a2f_trace_encode(&hdr, evs, 6u, enc, sizeof(enc), &elen) == -1,
+              "encode rejects wrong total");
+        hdr.total_cycles = 30u;
+        hdr.recorded = 5u;
+        CHECK(a2f_trace_encode(&hdr, evs, 6u, enc, sizeof(enc), &elen) == -1,
+              "encode rejects count mismatch");
+        hdr.recorded = 6u;
+        CHECK(a2f_trace_encode(&hdr, evs, 6u, enc, 8u, &elen) == -1 &&
+                  elen == len1,
+              "encode rejects short buffer with required length");
+    }
+}
+
 int main(void)
 {
     test_budget_and_helpers();
     test_ring_wrap_and_drops();
     test_filter_and_trigger();
     test_cycle_wrap_delta();
+    test_softswitch_transitions();
+    test_strict_check_and_encode();
     test_roundtrip_and_stats();
     printf("%d checks, %d failures\n", checks, failures);
     if (failures == 0) {

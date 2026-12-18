@@ -74,6 +74,38 @@ typedef struct {
 } a2f_event_t;
 
 /* ------------------------------------------------------------------ */
+/* File header (the 48-byte wire header, minus the magic/size fields  */
+/* the encoder always writes canonically).                            */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint16_t version;        /* A2F_FORMAT_VERSION in v0.1 files */
+    uint32_t capacity_records; /* ring depth the capture ran with */
+    uint64_t total_cycles;   /* sum of all record deltas */
+    uint64_t recorded;       /* records in the file (payload count) */
+    uint64_t dropped;        /* ring-overwrite drop counter */
+    uint64_t trigger_hits;   /* trigger matches during capture */
+} a2f_header_t;
+
+/* Canonical encoder: writes the 48-byte header plus `count` records
+ * from `events` (oldest first). The encoder always writes the magic,
+ * the v0.1 version, header_len 48, record_size 8 and reserved 0; the
+ * caller-supplied header fields are validated first: `hdr->recorded`
+ * must equal `count` and `hdr->total_cycles` must equal the sum of the
+ * event deltas. Returns 0 on success, -1 on bad args / short buffer
+ * (nothing is written past out_cap; *out_len receives the required
+ * length either way when non-NULL). */
+int a2f_trace_encode(const a2f_header_t *hdr, const a2f_event_t *events,
+                     size_t count, uint8_t *out, size_t out_cap,
+                     size_t *out_len);
+
+/* CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320, init/xorout
+ * 0xFFFFFFFF) seeded with `seed` (0 starts a fresh digest). A2trace_v1
+ * stores no CRC field: the CLI reports computed digests so two files
+ * can be compared bit-for-bit. Returns `seed` for NULL buf. */
+uint32_t a2f_crc32(uint32_t seed, const uint8_t *buf, size_t len);
+
+/* ------------------------------------------------------------------ */
 /* Fabric budget (Slot-7 A2FPGA: HD Video + virtual Mockingboard      */
 /* already resident; this tap must fit beside them). Numbers are the  */
 /* v0.1 engineering budget the RTL must meet, enforced by             */

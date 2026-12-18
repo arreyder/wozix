@@ -1,9 +1,12 @@
 # A2FPGA Passive 65C02 Bus-Trace Capture/Replay — Architecture & Fabric Budget
 
-Status: **v0.1 design + host-testable core** (A2-1559, GitHub #18, WPU FPGA P0).
-Evidence class: **HOST** (this document and the C core in `firmware/wpu-fpga/`).
-No RTL, no bitstream, and no physical-bench capture is claimed here; the RTL
-and any bench run need separate owner-authorized assignments.
+Status: **v0.1 design + host-testable core + `a2trace` CLI, 65C02 bridge
+and strict integrity gate** (A2-1559 and A2-1588, GitHub #18, WPU FPGA P0).
+Evidence class: **HOST** (this document, the C core and CLI in
+`firmware/wpu-fpga/`, and the vendored cycle-stepped vrEmu6502 fixture used
+by the bridge test). No RTL, no bitstream, and no physical-bench capture is
+claimed here; the RTL and any bench run need separate owner-authorized
+assignments.
 
 ## 1. Purpose and placement
 
@@ -164,17 +167,121 @@ never the passive-only input buffers or the drop counter.
 
 Done (HOST, A2-1559): format constants, filter/trigger/ring capturer with
 no dynamic allocation, deterministic serializer, validating replay decoder
-with summary oracle, and deterministic unit/roundtrip tests
-(`make -C firmware/wpu-fpga test`).
+with summary oracle, and deterministic unit/roundtrip tests.
+
+Done (HOST, A2-1588): the zero-allocation `a2trace` CLI (generate/inspect/
+verify/export/import, deterministic synthetic scenes), the strict
+integrity checker with stable verdict names, the differential replay
+oracle against a cycle-accurate 65C02 fixture (the repo's vendored
+vrEmu6502, the core `tools/a2emu65` is built on), and bounded
+mutation/truncation fuzzing — all wired into `make -C firmware/wpu-fpga
+test` and `test-asan`.
 
 Not done (separate assignments, owner authorization required where noted):
 RTL capture core and pin constraints; synthesis against the budget above;
 PHI2 sampling-point selection; host transfer path; physical-bench capture
 on the Enhanced //e (bench lease + serial rules apply; `/dev/ttyUSB0` was
-not touched by this task); correlation of a bench trace against the
-`a2emu65`/MAME oracles.
+not touched by this task); correlation of a bench trace against
+`a2emu65`/MAME oracles (the HOST bridge models the bus, it does not run
+the full //e machine model).
 
-## 9. Non-goals for v0.1
+## 9. `a2trace` host CLI (A2-1588)
+
+`firmware/wpu-fpga/src/a2trace_main.c` builds the `a2trace` binary. It
+performs **no dynamic allocation** of its own: all buffers are static and
+sized to the fabric budget (8192 records × 8 B + 48-byte header = 65,584
+bytes), so a file larger than the budget is rejected as too large rather
+than silently truncated. I/O is POSIX `open`/`read`/`write`; output
+formatting uses a fixed 512-byte line buffer.
+
+| Command | Purpose |
+|---|---|
+| `gen <out.a2tr> [--scene NAME] [--capacity N] [--records N] [--seed N]` | deterministic synthetic capture; scenes `all` (default), `slot-io`, `lc-bank`, `irq-rti`, `dma-wrap`, `overrun` |
+| `info <file.a2tr>` | header preview, CRC-32 digests, strict verdict, full replay summary (`verdict`, `records`, `total_cycles`, read/write/SYNC/IRQ counts, `$C0xx` histogram, softswitch/slot split and transitions, IRQ→RTI latency, drop/trigger counters) |
+| `verify <file.a2tr>` | strict verdict only: `verdict=ok` or `verdict=fail:<name>` plus a reason and, for record-level failures, the offending index/address/data/flags |
+| `export <file.a2tr> [--out <file.txt>]` | one text line per decoded record (`abs`, `delta`, `addr`, `data`, `flags`, tag names) plus a summary trailer |
+| `import <file.a2tr> --out <file.a2tr>` | strict-verify, decode, canonical re-encode; prints `byte-identical=1` or fails integrity when the re-encode differs |
+
+Exit codes: 0 success, 2 usage, 3 I/O or file too large, 4 integrity
+failure. `-h`/`--help` prints usage on stdout and exits 0; an unknown
+command prints usage on stderr and exits 2.
+
+The `gen` scenes are pure functions of `(scene, seed, records)`, so two
+runs are byte-identical and the CLI e2e gate asserts it with `cmp`:
+
+- `slot-io` — opcode fetches with `$C080-$C0FF` slot-I/O bursts,
+  keyboard/video softswitch reads, speaker writes.
+- `lc-bank` — Language Card bank switches `$C080-$C08B` with
+  `$D000-$D7FF` accesses between them, plus `$C050-$C057` and
+  `$C00C/$C00D/$C010`.
+- `irq-rti` — opcode fetches, an IRQ level window, the `$FFFE/$FFFF`
+  vector fetch, handler entry, device ack at `$C400` (the virtual
+  Mockingboard window) and an RTI fetch.
+- `dma-wrap` — a back-to-back fill burst sized (`--records`) to wrap a
+  small ring (`--capacity`) and drive the drop counter.
+- `overrun` — sampled cycles plus in-band `A2F_MARKER_OVERFLOW` /
+  `A2F_MARKER_TRIGGER` marker records.
+
+## 10. Strict integrity verdicts and fuzzing (A2-1588)
+
+`a2f_trace_check()` scans in a fixed order and returns the first verdict
+with the first offending record fields where applicable:
+
+| Verdict | Meaning |
+|---|---|
+| `trunc-header` | `buf == NULL` or `len < 48` |
+| `bad-magic` / `bad-version` | magic ≠ `A2TR` / version ≠ `0x0001` |
+| `bad-header-len` / `bad-record-size` | `header_len != 48` / `record_size != 8` |
+| `bad-reserved` | reserved word at offset 10 is not 0 |
+| `trunc-record` | payload length is not a multiple of 8 |
+| `count-mismatch` | `header.recorded` disagrees with the payload |
+| `bad-capacity` | `capacity_records == 0` or `recorded > capacity` |
+| `bad-flags` | `IOSEL` on an address outside `$C000-$CFFF`, or `DEVSEL` without `IOSEL` |
+| `bad-marker` | marker data is not `A2F_MARKER_OVERFLOW`/`_TRIGGER`, or a marker carries `SYNC` |
+| `total-mismatch` | `header.total_cycles` is not the sum of record deltas |
+
+`a2f_replay_decode()` remains the permissive structural decoder (and now
+validates the total unconditionally); anything it rejects is also
+rejected by the strict checker, but not vice versa. `test_a2fpga_fuzz.c`
+is bounded and deterministic: 17 targeted malformations each assert the
+exact verdict, three accepted marker/flag combinations stay accepted,
+2,048 pseudorandom single-bit mutations assert no crash and
+verdict-range consistency (a mutation accepted by the checker must also
+decode), and the CLI e2e gate re-checks three malformations through the
+binary's exit code and `verdict=` line.
+
+## 11. Differential replay oracle & 65C02 bridge (A2-1588)
+
+`test/test_a2fpga_bridge.c` runs a real hand-assembled 65C02 program on
+the repo's vendored, cycle-stepped **vrEmu6502** core (`CPU_W65C02`,
+`tools/vendor/vrEmu6502/` — the same core `tools/a2emu65` uses, so the
+test stays hermetic). A tap records every bus access into the capture
+ring and into an independent reference array in parallel; SYNC is
+classified by `vrEmu6502GetOpcodeCycle() == 0` with the current opcode
+address, and the first 12 fetched opcodes are asserted against the hand
+listing so the classification cannot silently drift.
+
+The fixture program exercises all the shapes the format exists for:
+`SEI`/`LDA`/`STA`/`LDX`/`LDA abs,X`/`STA abs,X`/`DEX`/`BNE`/`CLI`/`JMP`
+in a 5-iteration loop with `$C030` and `$C000,X` accesses, an injected
+IRQ level after `CLI`, the `$FFFE/$FFFF` vector fetch, a handler that
+acks the device at `$C400` and an `RTI`. The bridge test then proves:
+
+- **capture = reference**: record identity, and seen/filtered/dropped/
+  captured/trigger counters equal an independent reference capture model;
+- **oracle = reference**: every `a2f_replay_stats_t` field equals a
+  reference accumulator over the raw bus stream, including cycle totals,
+  `$C0xx` buckets, IRQ gap and IRQ→RTI latency, and softswitch
+  transitions;
+- **filter/trigger invariants**: an 8-case matrix (none, SYNC-only,
+  `$C000-$C0FF` + IOSEL, `$C0xx`-exclude, trigger-only IRQ,
+  IRQ-window-4, plus 32/16-record wrap runs) matches the reference model;
+- **byte-identical replay**: `decode → a2f_trace_encode` reproduces the
+  file, and replaying absolute cycles through a fresh capture ring
+  reproduces it byte-for-byte (the CLI `import` contract, exercised end
+  to end by `test/run_cli_e2e.sh`).
+
+## 12. Non-goals for v0.1
 
 No bus driving of any kind (§2); no modification of kernel, OS, or apps
 guest bytes (this task touches 0 files under `os/` or `apps/`); no
