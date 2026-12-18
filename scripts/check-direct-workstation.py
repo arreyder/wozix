@@ -708,7 +708,10 @@ saved = os.path.join(W, 'mesg-after.hdv')
 st, sc = run(disk, '--save', saved, *on_items([
     (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
     ('+0', 'while [ ! -s /var/run/utmp ]; do sleep 1; done; chvt 2'),
-    ('TTY2-READY', 'mesg n; echo mesg=$? >/home/apple/mesg-status; echo hi | write apple 2>/home/apple/mesg-error; echo wd=$? >>/home/apple/mesg-status'),
+    # A2-1718: the console's cooked line buffer holds 127 chars (VC_INBUF is 128,
+    # one reserved for the CR), so the line is split rather than silently truncated.
+    ('TTY2-READY', 'mesg n; echo mesg=$? >/home/apple/mesg-status; echo hi | write apple 2>/home/apple/mesg-error'),
+    ('+0', 'echo wd=$? >>/home/apple/mesg-status'),
     ('+0', 'mesg y; echo mesg=$? >>/home/apple/mesg-status; echo self | write apple; echo wy=$? >>/home/apple/mesg-status'),
     ('+0', 'cp /var/run/utmp /home/apple/utmp-capture; echo ZZ""DONE')]), '--until', 'ZZDONE')
 w3, w4 = (guest_text(saved, '/home/apple/' + name) for name in ('mesg-status', 'mesg-error'))

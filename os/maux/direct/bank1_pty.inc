@@ -95,7 +95,24 @@ b1_pty_open:
         rts
 @found: stx     K_PTY_WOFT
         ldx     K_PTY_PAIR
-        lda     K_PTY_S2M,x
+;-- A2-1718: A PAIR'S END OPENS ONCE. The rings live until both
+;-- refcounts fall to zero, so a second open of an end whose
+;-- refcount is already nonzero is somebody else's session: fail
+;-- the open so pty_open_any (SDK) really is "first free". The
+;-- open of the COMPLEMENTARY end stays allowed -- that is the
+;-- master-then-slave sequence pty_open_pair itself performs.
+        lda     K_PTY_DIR
+        cmp     #K_OFT_PTYS
+        beq     @bslv
+        lda     K_PTY_MREF,x
+        bra     @bchk
+@bslv:  lda     K_PTY_SREF,x
+@bchk:  beq     @rings
+        lda     #K_ERR_AGAIN
+        jsr     K_PRC_FAIL_A
+        sec
+        rts
+@rings: lda     K_PTY_S2M,x
         bne     @have
         ldy     #0
         ldx     #1
