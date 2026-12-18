@@ -63,8 +63,9 @@ extern "C" {
 #define A2F_RDC_CAP_MATCH  0x08u
 #define A2F_RDC_CAP_CRC32  0x10u
 #define A2F_RDC_CAP_FNV1A  0x20u
+#define A2F_RDC_CAP_SEED   0x40u /* 32-bit CRC_SEED register present (A2-1683) */
 #define A2F_RDC_CAP_LANES  0x80u /* configurable lanes present */
-#define A2F_RDC_CAP_ALL    0xBFu
+#define A2F_RDC_CAP_ALL    0xFFu
 
 /* Ops (R_OP). */
 enum {
@@ -149,7 +150,9 @@ enum {
     A2F_RDC_REG_TOTAL_MINIDX = 0x37,/* RO 4 */
     A2F_RDC_REG_TOTAL_MAXIDX = 0x3B,/* RO 4 */
     A2F_RDC_REG_TOTAL_MATCH = 0x3F, /* RO 4 */
-    A2F_RDC_REG_IRQ_ACK = 0x43      /* W: write 1 clears STATUS.IRQ */
+    A2F_RDC_REG_IRQ_ACK = 0x43,     /* W: write 1 clears STATUS.IRQ */
+    A2F_RDC_REG_CRC_SEED = 0x44,    /* W/R 4 bytes: CRC-32 running state */
+    A2F_RDC_REG_CRC_SEED_3 = 0x47   /* 0x44..0x47, little-endian */
 };
 
 /* ------------------------------------------------------------------ */
@@ -190,6 +193,10 @@ typedef struct {
     uint8_t  mask[4];
     uint8_t  lane_sel;
     uint8_t  hist_idx;
+    /* A2-1683: CRC-32 running state (pre-final-xor).  Reset/start default
+     * 0xFFFFFFFF = a fresh digest; a caller streams windows by writing the
+     * previous window's LANE_HASH ^ 0xFFFFFFFF before each START. */
+    uint32_t crc_seed;
     /* indexed port state */
     uint8_t  ext_idx;
     uint8_t  ext_auto;

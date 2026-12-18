@@ -88,6 +88,7 @@ module a2fpga_regs #(
     output reg  [31:0] r_mask,
     output reg  [7:0]  r_lane_sel,
     output reg  [7:0]  r_hist_idx,
+    output reg  [31:0] r_crc_seed,  /* A2-1683: CRC-32 running state */
 
     /* reducer readbacks (selected lane for the per-lane group) */
     input  wire [31:0] r_total_sum,
@@ -143,6 +144,7 @@ module a2fpga_regs #(
             r_mask   <= 32'hFFFFFFFF;
             r_lane_sel <= 8'b0;
             r_hist_idx <= 8'b0;
+            r_crc_seed <= 32'hFFFFFFFF; /* fresh digest */
             r_start  <= 1'b0;
             r_abort  <= 1'b0;
             saved_ramrd   <= 1'b0;
@@ -234,6 +236,10 @@ module a2fpga_regs #(
                         8'h14: r_mask[31:24] <= wdata;
                         8'h15: r_lane_sel <= wdata[1:0];
                         8'h18: r_hist_idx <= wdata;
+                        8'h44: r_crc_seed[7:0]   <= wdata;
+                        8'h45: r_crc_seed[15:8]  <= wdata;
+                        8'h46: r_crc_seed[23:16] <= wdata;
+                        8'h47: r_crc_seed[31:24] <= wdata;
                         default: ;
                         endcase
                     end
@@ -278,6 +284,8 @@ module a2fpga_regs #(
         8'h0B: ext_rdata = r_len[15:8];
         8'h16: ext_rdata = r_moved[7:0];
         8'h17: ext_rdata = r_moved[15:8];
+        /* 0x44..0x47: CRC_SEED (RW, little-endian) */
+        8'h44, 8'h45, 8'h46, 8'h47: ext_rdata = r_crc_seed >> (8*(ridx-8'h44));
         8'h19: ext_rdata = r_hist_bin[7:0];
         8'h1A: ext_rdata = r_hist_bin[15:8];
         /* 32-bit readbacks, little-endian over consecutive indices */

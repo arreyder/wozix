@@ -7,9 +7,11 @@
  * non-reflected CRC-32/CKSUM with the length appended), so this is a
  * separate tool and not a rewrite of /bin/cksum.
  *
- * The input is read in fixed RAM windows; the reducer has no CRC seed
- * register, so each window is a fresh CRC and the windows are joined with
- * crc32_combine() (see crc32_core.h).  When the card is absent or
+ * The input is read in fixed RAM windows and each window is a seeded
+ * reducer op (A2-1683's CRC_SEED register): the running state is the
+ * previous window's final CRC xored with 0xFFFFFFFF, so the whole file
+ * streams with no crc32_combine() on the hot path.  When the card is
+ * absent or
  * WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 (or --no-offload) is set, the SDK
  * runs the identical 65C02 software path.  0 kernel bytes.
  *
@@ -54,17 +56,19 @@ static uint8_t lanes_code(unsigned lanes)
     return A2F_RDC_LANES_1;
 }
 
-/* CRC-32 of an open fd through the SDK.  Returns 0, or -1 on a read
- * error.  *out is the final CRC, *bytes the length consumed. */
+/* CRC-32 of an open fd through the SDK.  Each 4 KiB window is a seeded
+ * reducer op (A2-1683): the running state is the previous window's final
+ * CRC xored with 0xFFFFFFFF, so there is no crc32_combine on the hot path.
+ * Returns 0, or -1 on a read error.  *out is the final CRC, *bytes the
+ * length consumed. */
 static int crc_fd(a2f_sdk_t *sdk, int fd, uint32_t *out, uint32_t *bytes)
 {
-    uint32_t total = 0u;
+    uint32_t st = 0xFFFFFFFFu; /* pre-final-xor running state */
     uint32_t nbytes = 0u;
-    int first = 1;
 
     for (;;) {
         ssize_t n = read(fd, crc_buf, (unsigned)CRC32_CHUNK);
-        uint32_t crc = 0u;
+        uint32_t fin = 0u;
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -74,15 +78,14 @@ static int crc_fd(a2f_sdk_t *sdk, int fd, uint32_t *out, uint32_t *bytes)
         if (n == 0) {
             break;
         }
-        if (a2f_sdk_crc32(sdk, (uint16_t)(uintptr_t)crc_buf, (uint16_t)n,
-                          A2F_SDK_SPACE_MAIN, &crc) != 0) {
+        if (a2f_sdk_crc32_seed(sdk, (uint16_t)(uintptr_t)crc_buf, (uint16_t)n,
+                               A2F_SDK_SPACE_MAIN, st, &fin) != 0) {
             return -1;
         }
-        total = first ? crc : crc32_combine(total, crc, (uint32_t)n);
-        first = 0;
+        st = fin ^ 0xFFFFFFFFu;
         nbytes += (uint32_t)n;
     }
-    *out = first ? 0u : total; /* crc32("") == 0 */
+    *out = st ^ 0xFFFFFFFFu; /* crc32("") == 0 */
     *bytes = nbytes;
     return 0;
 }

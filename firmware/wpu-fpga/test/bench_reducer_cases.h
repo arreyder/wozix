@@ -58,6 +58,7 @@
 #define DP_RDIDX   0xE7B8u
 #define DP_RDN     0xE7B9u
 #define DP_OUT     0xE7BAu /* 8 */
+#define DP_SEED    0xE7D0u /* 4: CRC_SEED register (A2-1683), clear of DP_OUT */
 
 #define CRC_T0 0x0C00u
 #define CRC_T1 0x0D00u
@@ -302,7 +303,8 @@ static void emit_port_pair(asmt *a, uint8_t idx, uint16_t cell)
 
 /* Program the descriptor from the DP_* cells, START, poll STATUS through
  * the port, then burst-read DP_RDN bytes from DP_RDIDX into DP_OUT. */
-static int emit_rdc_driver(asmt *a, uint16_t base, int with_pattern)
+static int emit_rdc_driver(asmt *a, uint16_t base, int with_pattern,
+                           int with_seed)
 {
     a_init(a);
     emit_port_pair(a, A2F_RDC_REG_OP, DP_OP);
@@ -314,6 +316,15 @@ static int emit_rdc_driver(asmt *a, uint16_t base, int with_pattern)
     if (with_pattern) {
         emit_port_pair(a, A2F_RDC_REG_PATLEN, DP_PATLEN);
         emit_port_pair(a, A2F_RDC_REG_PAT0, DP_PAT);
+    }
+    if (with_seed) {
+        emit_port_pair(a, A2F_RDC_REG_CRC_SEED, DP_SEED);
+        emit_port_pair(a, (uint8_t)(A2F_RDC_REG_CRC_SEED + 1u),
+                       (uint16_t)(DP_SEED + 1u));
+        emit_port_pair(a, (uint8_t)(A2F_RDC_REG_CRC_SEED + 2u),
+                       (uint16_t)(DP_SEED + 2u));
+        emit_port_pair(a, (uint8_t)(A2F_RDC_REG_CRC_SEED + 3u),
+                       (uint16_t)(DP_SEED + 3u));
     }
     /* CTRL | START */
     a_imm(a, 0xA9, A2F_RDC_REG_CTRL);
@@ -504,7 +515,7 @@ static void run_hw_case(int op, uint8_t lanes, uint16_t len, uint64_t *wall,
     uint8_t rdidx;
     uint8_t rdn;
 
-    if (emit_rdc_driver(&as, base, with_pattern) != 0) {
+    if (emit_rdc_driver(&as, base, with_pattern, 0) != 0) {
         *wall = *cpu = *eng = 0u;
         return;
     }
@@ -554,6 +565,67 @@ static void run_hw_case(int op, uint8_t lanes, uint16_t len, uint64_t *wall,
     out->max = B.lc_hi[DP_OUT - LC_BASE + 1u];
     out->crc = out->sum;
     *err = (g_rdc.status & A2F_RDC_ST_ERR) ? 1 : 0;
+}
+
+/* A2-1683: stream `total` bytes through the reducer in `window`-byte
+ * seeded CRC32 ops, joining the running state in C (no combine).  The
+ * driver writes the CRC_SEED register before each START. */
+__attribute__((unused)) static void run_hw_crc_multi(uint16_t total, uint16_t window, uint64_t *wall,
+                             uint64_t *cpu, uint64_t *eng, uint32_t *crc,
+                             int *err)
+{
+    asmt as;
+    uint16_t base = (uint16_t)(LC_BASE + OFF_DRIVER);
+    uint16_t off = 0u;
+    uint32_t st = 0xFFFFFFFFu;
+
+    *wall = *cpu = *eng = 0u;
+    *err = 0;
+    if (emit_rdc_driver(&as, base, 0, 1) != 0) {
+        *crc = 0u;
+        return;
+    }
+    bench_mem_init();
+    load_stream(total);
+    memcpy(&B.lc_hi[OFF_DRIVER], as.buf, as.len);
+    B.lc_hi[DP_OP - LC_BASE] = A2F_RDC_OP_CRC32;
+    B.lc_hi[DP_LANES - LC_BASE] = A2F_RDC_LANES_1;
+    B.lc_hi[DP_PATLEN - LC_BASE] = 0u;
+    B.lc_hi[DP_CTRL - LC_BASE] = 0u;
+    B.lc_hi[DP_RDIDX - LC_BASE] = A2F_RDC_REG_LANE_HASH;
+    B.lc_hi[DP_RDN - LC_BASE] = 4u;
+
+    while (off < total) {
+        uint16_t take = (uint16_t)((off + window > total)
+                                   ? (total - off) : window);
+        uint16_t src = (uint16_t)(STREAM_ADDR + off);
+        uint32_t fin;
+        B.lc_hi[CELL_SRC - LC_BASE] = (uint8_t)(src & 0xFFu);
+        B.lc_hi[CELL_SRC - LC_BASE + 1u] = (uint8_t)(src >> 8);
+        B.lc_hi[CELL_LEN - LC_BASE] = (uint8_t)(take & 0xFFu);
+        B.lc_hi[CELL_LEN - LC_BASE + 1u] = (uint8_t)(take >> 8);
+        B.lc_hi[DP_SEED - LC_BASE] = (uint8_t)(st & 0xFFu);
+        B.lc_hi[DP_SEED - LC_BASE + 1u] = (uint8_t)((st >> 8) & 0xFFu);
+        B.lc_hi[DP_SEED - LC_BASE + 2u] = (uint8_t)((st >> 16) & 0xFFu);
+        B.lc_hi[DP_SEED - LC_BASE + 3u] = (uint8_t)((st >> 24) & 0xFFu);
+        memset(&B.lc_hi[DP_OUT - LC_BASE], 0, 8u);
+        cpu_init(base);
+        loader_init_regs(0u, 0u, base);
+        *wall += run_to_halt(1);
+        *cpu += B.cpu_ticks;
+        *eng += B.engine_ticks;
+        cpu_free();
+        fin = (uint32_t)B.lc_hi[DP_OUT - LC_BASE] |
+              ((uint32_t)B.lc_hi[DP_OUT - LC_BASE + 1u] << 8) |
+              ((uint32_t)B.lc_hi[DP_OUT - LC_BASE + 2u] << 16) |
+              ((uint32_t)B.lc_hi[DP_OUT - LC_BASE + 3u] << 24);
+        if (g_rdc.status & A2F_RDC_ST_ERR) {
+            *err = 1;
+        }
+        st = fin ^ 0xFFFFFFFFu;
+        off += take;
+    }
+    *crc = st ^ 0xFFFFFFFFu;
 }
 
 static int results_equal(int op, const rres_t *a, const rres_t *b)

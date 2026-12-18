@@ -75,6 +75,31 @@ int main(void)
         CHECK(total == crc32_sw(buf, 4096u), "4x1024 chunk join equals whole");
     }
 
+    /* zlib anchor: the same 8192-byte deterministic buffer. */
+    CHECK(crc32_sw(buf, 8192u) == 0x76CC485Au,
+          "CRC-32(8192-byte buffer) == zlib 0x76CC485A");
+
+    /* Multi-window seeded streaming: the exact semantics of the reducer's
+     * CRC_SEED register (and a2f_sdk_crc32_seed).  Windows of 1024 B plus
+     * unaligned tails must equal the whole-buffer CRC. */
+    {
+        static const uint32_t wins[] = { 512u, 1024u, 4096u, 1000u, 333u,
+                                         4096u, 1223u, 16u };
+        size_t w;
+        for (w = 0u; w < sizeof(wins) / sizeof(wins[0]); w++) {
+            uint32_t st = 0xFFFFFFFFu;
+            uint32_t off = 0u;
+            uint32_t n = wins[w];
+            while (off < 8192u) {
+                uint32_t take = (off + n > 8192u) ? (8192u - off) : n;
+                st = crc32_sw_update(st, buf + off, take);
+                off += take;
+            }
+            CHECK(crc32_sw_final(st) == crc32_sw(buf, 8192u),
+                  "multi-window seeded stream == whole");
+        }
+    }
+
     printf("crc32_core: %d checks, %d failures\n", checks, failures);
     if (failures == 0) {
         printf("PASS\n");

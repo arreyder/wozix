@@ -1,0 +1,28 @@
+# A2-1683: one-boot smoke of /bin/fpgabench + the CRC_SEED-streaming
+# /bin/crc32 on the stock Enhanced //e.
+#
+# Staged at /root/a21683.msh and typed as one command
+# (`msh /root/a21683.msh`), with sync + shutdown inside it.  Every check
+# appends its exit code and output to /root/a21683.log, so the HOST reads
+# the result off the booted volume (a2minix cat /root/a21683.log).
+#
+# With no A2FPGA card the SDK must probe both engines absent, every
+# fpgabench path must take the identical 65C02 software fallback, and
+# /bin/crc32 must print the standard IEEE CRC-32 of its input via the
+# seeded multi-window stream.
+echo A21683-START > /root/a21683.log
+fpgabench -h >> /root/a21683.log 2>&1
+echo A21683-HELP-RC=$? >> /root/a21683.log
+fpgabench --status >> /root/a21683.log 2>&1
+echo A21683-STATUS-RC=$? >> /root/a21683.log
+fpgabench --verify --no-offload >> /root/a21683.log 2>&1
+echo A21683-VERIFY-RC=$? >> /root/a21683.log
+crc32 /bin/fpgabench >> /root/a21683.log 2>&1
+echo A21683-CRC32-RC=$? >> /root/a21683.log
+crc32 --no-offload /bin/fpgabench >> /root/a21683.log 2>&1
+echo A21683-CRC32N-RC=$? >> /root/a21683.log
+crc32 -h >/dev/null 2>&1
+echo A21683-CRC32H-RC=$? >> /root/a21683.log
+echo A21683-DONE >> /root/a21683.log
+sync
+shutdown

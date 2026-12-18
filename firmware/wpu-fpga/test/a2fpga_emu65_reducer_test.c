@@ -20,6 +20,55 @@ static const unsigned SIZES[] = { 64u, 512u, 4096u };
 static const unsigned LANES[] = { 1u, 2u, 4u };
 static const int OPS[] = { OP_SUM, OP_FREQ, OP_LINES, OP_MINMAX, OP_CRC };
 
+
+/* ------------------------------------------------------------------ */
+/* A2-1683: multi-window seeded CRC32 streaming                        */
+/* ------------------------------------------------------------------ */
+
+static int multi_failures;
+
+static void test_crc_multi_window(void)
+{
+    static const struct {
+        uint16_t total;
+        uint16_t window;
+        uint32_t zlib;
+    } cases[] = {
+        { 8192u, 4096u, 0xF8D456F3u },
+        { 8192u, 2048u, 0xF8D456F3u },
+        { 8192u, 2731u, 0xF8D456F3u }, /* unaligned tail */
+        { 16384u, 4096u, 0x7865CBEFu },
+    };
+    size_t c;
+
+    bh_default_dev = &g_rdc_dev;
+    printf("\nmulti-window seeded CRC32 (A2-1683):\n");
+    printf("total  window  windows  sw_cyc   hw_wall  hw_cpu  hw_eng  "
+           "speedup  eq\n");
+    for (c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        rres_t swr;
+        uint64_t sw = run_sw_case(OP_CRC, cases[c].total, &swr);
+        uint64_t hw3[3];
+        uint32_t hw_crc = 0u;
+        int err = 0;
+        int ok;
+        run_hw_crc_multi(cases[c].total, cases[c].window, &hw3[0], &hw3[1],
+                         &hw3[2], &hw_crc, &err);
+        ok = !err && hw_crc == swr.crc && hw_crc == cases[c].zlib;
+        if (!ok) {
+            multi_failures++;
+        }
+        printf("%5u %7u %8u %8llu %9llu %7llu %7llu %7.2fx  %s\n",
+               cases[c].total, cases[c].window,
+               (unsigned)((cases[c].total + cases[c].window - 1u) /
+                          cases[c].window),
+               (unsigned long long)sw, (unsigned long long)hw3[0],
+               (unsigned long long)hw3[1], (unsigned long long)hw3[2],
+               hw3[0] ? (double)sw / (double)hw3[0] : 0.0,
+               ok ? "yes" : "NO");
+    }
+}
+
 int main(void)
 {
     int failures = 0;
@@ -78,12 +127,16 @@ int main(void)
     print_break_even("minmax", 4u);
     print_break_even("crc32", 1u);
 
+    test_crc_multi_window();
+    failures += multi_failures;
+
     if (failures != 0) {
         fprintf(stderr, "a2fpga_emu65_reducer_test: FAIL (%d/%d rows)\n",
                 failures, nrows);
         return 1;
     }
-    printf("a2fpga_emu65_reducer_test: PASS (%d rows, %d sizes, %d lanes)\n",
+    printf("a2fpga_emu65_reducer_test: PASS (%d rows, %d sizes, %d lanes; "
+           "multi-window CRC32 vs zlib)\n",
            nrows, (int)(sizeof(SIZES) / sizeof(SIZES[0])),
            (int)(sizeof(LANES) / sizeof(LANES[0])));
     return 0;

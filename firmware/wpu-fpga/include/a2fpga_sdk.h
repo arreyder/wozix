@@ -144,6 +144,16 @@ int a2f_sdk_hist_bin(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                      a2f_sdk_space_t space, uint8_t bin, uint16_t *out);
 int a2f_sdk_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                   a2f_sdk_space_t space, uint32_t *out);
+
+/* A2-1683: CRC-32 with a caller-supplied running state (the pre-final-xor
+ * seed; 0xFFFFFFFF starts a fresh digest).  Stream a file through the
+ * reducer one RAM window at a time: seed window 0 with 0xFFFFFFFF, then
+ * seed window k with `out_{k-1} ^ 0xFFFFFFFF`.  Uses the reducer's
+ * CRC_SEED register when the card is present (no crc32_combine on the hot
+ * path) and the identical 65C02 software loop otherwise.  Returns 0 and
+ * stores the window's final CRC, or -1 on bad arguments. */
+int a2f_sdk_crc32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                       a2f_sdk_space_t space, uint32_t seed, uint32_t *out);
 int a2f_sdk_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                   a2f_sdk_space_t space, uint32_t *out);
 
@@ -168,6 +178,9 @@ int a2f_sdk_sw_hist_bin(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                         a2f_sdk_space_t space, uint8_t bin, uint16_t *out);
 int a2f_sdk_sw_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                      a2f_sdk_space_t space, uint32_t *out);
+int a2f_sdk_sw_crc32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                          a2f_sdk_space_t space, uint32_t seed,
+                          uint32_t *out);
 int a2f_sdk_sw_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                      a2f_sdk_space_t space, uint32_t *out);
 

@@ -4,11 +4,12 @@
  * final xor 0xFFFFFFFF) -- the exact algorithm the A2FPGA streaming
  * reducer's A2F_RDC_OP_CRC32 and the SDK's a2f_sdk_sw_crc32 implement.
  *
- * The offload path processes the input in fixed RAM windows and needs a
- * way to chain them: the reducer has no CRC seed register, so each window
- * is a fresh CRC and the windows are joined with zlib's crc32_combine()
- * (GF(2) matrix exponentiation).  crc32_sw() is the pure-C reference used
- * by the host test.
+ * The offload path streams fixed RAM windows through the reducer's
+ * CRC_SEED register (A2-1683): the running state is the pre-final-xor
+ * value, seeded 0xFFFFFFFF and carried as `previous_out ^ 0xFFFFFFFF`
+ * (see crc32_sw_update/crc32_sw_final).  zlib's crc32_combine() (GF(2)
+ * matrix exponentiation) remains here as the host-test reference for the
+ * old per-window join and as a fallback oracle.
  *
  * No allocation, no I/O: the guest tool (apps/maux/crc32.c) and the host
  * test (firmware/wpu-fpga/test/crc32_core_host_test.c) share this header.
@@ -43,6 +44,13 @@ static inline uint32_t crc32_sw_update(uint32_t crc, const uint8_t *p, uint32_t 
 static inline uint32_t crc32_sw(const uint8_t *p, uint32_t n)
 {
     return crc32_sw_update(0xFFFFFFFFu, p, n) ^ 0xFFFFFFFFu;
+}
+
+/* Final CRC from a pre-final-xor running state (the reducer's CRC_SEED
+ * register holds exactly this state). */
+static inline uint32_t crc32_sw_final(uint32_t state)
+{
+    return state ^ 0xFFFFFFFFu;
 }
 
 /* GF(2) matrix times vector. */

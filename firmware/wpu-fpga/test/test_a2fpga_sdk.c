@@ -597,6 +597,60 @@ static void test_gating_and_refusals(void)
 /* Software-only helpers must not depend on the models                 */
 /* ------------------------------------------------------------------ */
 
+static void test_crc32_seed(void)
+{
+    uint32_t whole, c1, c2, joined, runs;
+    uint16_t len = 1024u;
+
+    /* Hardware path: two windows must equal the one-shot CRC. */
+    hw_reset(0u, 0u);
+    load_stream(0x4000u, len, 0);
+    a2f_sdk_init(&SDKS, &SDKI);
+    CHECK(a2f_sdk_crc32(&SDKS, 0x4000u, len, A2F_SDK_SPACE_MAIN,
+                        &whole) == 0, "crc32 one-shot");
+    runs = H.hw_runs;
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4000u, 512u, A2F_SDK_SPACE_MAIN,
+                             0xFFFFFFFFu, &c1) == 0, "crc32_seed window 0");
+    CHECK(H.hw_runs > runs, "crc32_seed ran the reducer");
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4200u, 512u, A2F_SDK_SPACE_MAIN,
+                             c1 ^ 0xFFFFFFFFu, &c2) == 0,
+          "crc32_seed window 1");
+    joined = c2;
+    CHECK(joined == whole, "seeded windows == one-shot (HW)");
+    /* The default seed reproduces the plain wrapper. */
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4000u, len, A2F_SDK_SPACE_MAIN,
+                             0xFFFFFFFFu, &c1) == 0 && c1 == whole,
+          "default seed == a2f_sdk_crc32");
+
+    /* Software path: same join with the card absent and with the offload
+     * override. */
+    hw_reset(0u, 0u);
+    H.no_card = 1;
+    load_stream(0x4000u, len, 0);
+    a2f_sdk_init(&SDKS, &SDKI);
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4000u, 512u, A2F_SDK_SPACE_MAIN,
+                             0xFFFFFFFFu, &c1) == 0, "sw crc32_seed 0");
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4200u, 512u, A2F_SDK_SPACE_MAIN,
+                             c1 ^ 0xFFFFFFFFu, &c2) == 0, "sw crc32_seed 1");
+    CHECK(c2 == whole, "seeded windows == one-shot (SW)");
+
+    hw_reset(0u, 0u);
+    load_stream(0x4000u, len, 0);
+    a2f_sdk_init(&SDKS, &SDKI);
+    SDKS.offload_disabled = 1u;
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4000u, 512u, A2F_SDK_SPACE_MAIN,
+                             0xFFFFFFFFu, &c1) == 0, "noff crc32_seed 0");
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4200u, 512u, A2F_SDK_SPACE_MAIN,
+                             c1 ^ 0xFFFFFFFFu, &c2) == 0, "noff crc32_seed 1");
+    CHECK(c2 == whole, "seeded windows == one-shot (offload off)");
+
+    /* Argument errors. */
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4000u, 0u, A2F_SDK_SPACE_MAIN,
+                             0xFFFFFFFFu, &c1) == -1, "seed len 0 rejected");
+    CHECK(a2f_sdk_crc32_seed(&SDKS, 0x4000u, 8u, A2F_SDK_SPACE_MAIN,
+                             0xFFFFFFFFu, 0) == -1, "seed NULL out rejected");
+}
+
 static void test_sw_helpers(void)
 {
     uint32_t sum = 0u;
@@ -642,6 +696,7 @@ int main(void)
     test_fill_scroll_equivalence();
     test_reducer_equivalence();
     test_gating_and_refusals();
+    test_crc32_seed();
     test_sw_helpers();
     printf("sdk: %d checks, %d failures\n", checks, failures);
     if (failures == 0) {

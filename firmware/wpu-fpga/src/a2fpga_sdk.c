@@ -387,10 +387,10 @@ int a2f_sdk_sw_hist_bin(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     return 0;
 }
 
-int a2f_sdk_sw_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
-                     a2f_sdk_space_t space, uint32_t *out)
+int a2f_sdk_sw_crc32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                          a2f_sdk_space_t space, uint32_t seed, uint32_t *out)
 {
-    uint32_t crc = 0xFFFFFFFFu; /* standard CRC-32 init */
+    uint32_t crc = seed; /* pre-final-xor running state */
     uint16_t i;
     uint8_t saved_rd;
     if (s == 0 || s->io == 0 || out == 0) {
@@ -410,6 +410,12 @@ int a2f_sdk_sw_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     *out = crc ^ 0xFFFFFFFFu;
     sdk_set_ramrd(s, saved_rd);
     return 0;
+}
+
+int a2f_sdk_sw_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                     a2f_sdk_space_t space, uint32_t *out)
+{
+    return a2f_sdk_sw_crc32_seed(s, addr, len, space, 0xFFFFFFFFu, out);
 }
 
 int a2f_sdk_sw_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
@@ -531,7 +537,8 @@ static uint32_t sdk_rdc_read32(a2f_sdk_t *s, uint8_t idx)
 static int sdk_hw_reducer(a2f_sdk_t *s, uint8_t op, uint8_t lanes,
                           uint16_t addr, uint16_t len, a2f_sdk_space_t space,
                           const uint8_t pat[4], const uint8_t mask[4],
-                          uint8_t patlen, uint8_t hist_bin)
+                          uint8_t patlen, uint8_t hist_bin,
+                          const uint32_t *seed)
 {
     uint16_t guard;
     uint8_t ctrl = 0u;
@@ -558,6 +565,13 @@ static int sdk_hw_reducer(a2f_sdk_t *s, uint8_t op, uint8_t lanes,
     }
     if (op == A2F_RDC_OP_HIST) {
         sdk_rdc_write(s, A2F_RDC_REG_HIST_IDX, hist_bin);
+    }
+    if (seed != 0) {
+        uint8_t k;
+        for (k = 0u; k < 4u; k++) {
+            sdk_rdc_write(s, (uint8_t)(A2F_RDC_REG_CRC_SEED + k),
+                          (uint8_t)((*seed >> (8u * k)) & 0xFFu));
+        }
     }
     sdk_rdc_write(s, A2F_RDC_REG_CTRL, ctrl);
     sdk_rdc_write(s, A2F_RDC_REG_CTRL, (uint8_t)(ctrl | A2F_RDC_CTRL_START));
@@ -621,7 +635,7 @@ int a2f_sdk_sum32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     }
     if (a2f_sdk_hw_ok(s, s->min_sum32, len) && s->reducer_present) {
         if (sdk_hw_reducer(s, A2F_RDC_OP_SUM32, s->lanes, addr, len,
-                           space, 0, 0, 1u, 0u) == 0) {
+                           space, 0, 0, 1u, 0u, 0) == 0) {
             *out = sdk_rdc_read32(s, A2F_RDC_REG_TOTAL_SUM);
             return 0;
         }
@@ -637,7 +651,7 @@ int a2f_sdk_minmax(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     }
     if (a2f_sdk_hw_ok(s, s->min_minmax, len) && s->reducer_present) {
         if (sdk_hw_reducer(s, A2F_RDC_OP_MINMAX, s->lanes, addr, len,
-                           space, 0, 0, 1u, 0u) == 0) {
+                           space, 0, 0, 1u, 0u, 0) == 0) {
             *min_out = sdk_rdc_read(s, A2F_RDC_REG_TOTAL_MIN);
             *max_out = sdk_rdc_read(s, A2F_RDC_REG_TOTAL_MAX);
             return 0;
@@ -656,7 +670,7 @@ int a2f_sdk_match(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     }
     if (a2f_sdk_hw_ok(s, s->min_match, len) && s->reducer_present) {
         if (sdk_hw_reducer(s, A2F_RDC_OP_MATCH, s->lanes, addr, len,
-                           space, pat, mask, patlen, 0u) == 0) {
+                           space, pat, mask, patlen, 0u, 0) == 0) {
             *out = sdk_rdc_read32(s, A2F_RDC_REG_TOTAL_MATCH);
             return 0;
         }
@@ -672,7 +686,7 @@ int a2f_sdk_hist_bin(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     }
     if (a2f_sdk_hw_ok(s, s->min_hist, len) && s->reducer_present) {
         if (sdk_hw_reducer(s, A2F_RDC_OP_HIST, s->lanes, addr, len,
-                           space, 0, 0, 1u, bin) == 0) {
+                           space, 0, 0, 1u, bin, 0) == 0) {
             uint32_t total = 0u;
             uint8_t lane;
             uint8_t st = sdk_rdc_read(s, A2F_RDC_REG_STATUS);
@@ -701,12 +715,28 @@ int a2f_sdk_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     }
     if (a2f_sdk_hw_ok(s, s->min_hash, len) && s->reducer_present) {
         if (sdk_hw_reducer(s, A2F_RDC_OP_CRC32, A2F_RDC_LANES_1, addr, len,
-                           space, 0, 0, 1u, 0u) == 0) {
+                           space, 0, 0, 1u, 0u, 0) == 0) {
             *out = sdk_rdc_read32(s, A2F_RDC_REG_LANE_HASH);
             return 0;
         }
     }
     return a2f_sdk_sw_crc32(s, addr, len, space, out);
+}
+
+int a2f_sdk_crc32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                       a2f_sdk_space_t space, uint32_t seed, uint32_t *out)
+{
+    if (s == 0 || s->io == 0 || out == 0 || len == 0u) {
+        return -1;
+    }
+    if (a2f_sdk_hw_ok(s, s->min_hash, len) && s->reducer_present) {
+        if (sdk_hw_reducer(s, A2F_RDC_OP_CRC32, A2F_RDC_LANES_1, addr, len,
+                           space, 0, 0, 1u, 0u, &seed) == 0) {
+            *out = sdk_rdc_read32(s, A2F_RDC_REG_LANE_HASH);
+            return 0;
+        }
+    }
+    return a2f_sdk_sw_crc32_seed(s, addr, len, space, seed, out);
 }
 
 int a2f_sdk_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
@@ -717,7 +747,7 @@ int a2f_sdk_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     }
     if (a2f_sdk_hw_ok(s, s->min_hash, len) && s->reducer_present) {
         if (sdk_hw_reducer(s, A2F_RDC_OP_FNV1A, A2F_RDC_LANES_1, addr, len,
-                           space, 0, 0, 1u, 0u) == 0) {
+                           space, 0, 0, 1u, 0u, 0) == 0) {
             *out = sdk_rdc_read32(s, A2F_RDC_REG_LANE_HASH);
             return 0;
         }

@@ -54,7 +54,7 @@ match and min/max do.
 |---|---|---|---|
 | 0x00 | `ID` | RO | 0x52 |
 | 0x01 | `VER` | RO | 0x10 |
-| 0x02 | `CAPS` | RO | HIST, SUM32, MINMAX, MATCH, CRC32, FNV1A, LANES |
+| 0x02 | `CAPS` | RO | HIST, SUM32, MINMAX, MATCH, CRC32, FNV1A, SEED, LANES |
 | 0x03 | `CTRL` | W | START, ABORT, IRQ_EN, LC_EN, SRC_AUX |
 | 0x04 | `STATUS` | RO | BUSY, DONE, ERR, CLAMP, IRQ, ABORTED, ACTIVE[5:4] |
 | 0x05 | `ERRCODE` | RO | OP/LEN/RANGE/LC/LANES/GEOM |
@@ -78,9 +78,20 @@ match and min/max do.
 | 0x37/3B | `TOTAL_MINIDX/MAXIDX` | RO | first occurrence, merged |
 | 0x3F | `TOTAL_MATCH` | RO | merged, 4 bytes |
 | 0x43 | `IRQ_ACK` | W | write 1 clears STATUS.IRQ |
+| 0x44..47 | `CRC_SEED` | RW | 32-bit LE CRC-32 running state (A2-1683) |
 
 Multi-byte values are little-endian over consecutive indices, so the
 driver sets `EXT_IDX | 0x80` once and bursts `EXT_DATA` reads.
+
+**`CRC_SEED` (A2-1683).**  A 32-bit RW register holding the CRC-32
+*running state* before the final xor; reset value `0xFFFFFFFF` (a fresh
+digest).  `A2F_RDC_OP_CRC32` starts from it instead of always starting
+fresh, so a caller streams a multi-window file natively: seed window 0
+with `0xFFFFFFFF`, then seed window k with `previous LANE_HASH ^
+0xFFFFFFFF`.  `CAPS.SEED` advertises the register; a card without it
+reads 0 and the SDK falls back to per-window `crc32_combine()`.  The
+default value reproduces the single-window `A2F_RDC_OP_CRC32` result
+exactly, so existing callers are unchanged.
 
 ## 4. Operations
 
@@ -184,6 +195,25 @@ HW columns are the best lane count (4 for freq/linecount/minmax, any for
 sum32/crc32, which are bus-bound); `hw_eng` is 4,374 engine cycles at
 4,096 B and `hw_cpu` 188–252 for the MMIO setup + poll.  The same
 `N*` fits as the bench above: every measured size wins.
+
+### A2-1683 multi-window seeded CRC32
+
+`a2fpga_emu65_reducer_test.c` also streams 8 KiB / 16 KiB through the
+reducer in 2–4 windows with the `CRC_SEED` register (unaligned tails
+included) and requires the joined result to equal the one-shot 65C02 CRC
+and host `zlib.crc32` (`F8D456F3` for 8 KiB, `7865CBEF` for 16 KiB of the
+bench stream):
+
+| total | window | windows | 65C02 SW | reducer | speedup | == zlib |
+|---:|---:|---:|---:|---:|---:|:--:|
+| 8192 | 4096 | 2 | 483,910 | 9,308 | 51.99× | yes |
+| 8192 | 2048 | 4 | 483,910 | 9,912 | 48.82× | yes |
+| 8192 | 2731 | 3 | 483,910 | 9,614 | 50.33× | yes |
+| 16384 | 4096 | 4 | 967,686 | 18,616 | 51.98× | yes |
+
+The per-window cost is the same 188–252-cycle MMIO setup + poll, so the
+speedup stays ~48–52× with no `crc32_combine()` GF(2) pass on the hot
+path.
 
 ## 7. Fabric budget (10k reference vs 12k expansion)
 

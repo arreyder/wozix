@@ -35,7 +35,7 @@ module tb_a2fpga_regs;
     wire [4:0] r_ctrl;
     wire [7:0] r_op, r_lanes, r_patlen, r_lane_sel, r_hist_idx;
     wire [15:0] r_src, r_len;
-    wire [31:0] r_pat, r_mask;
+    wire [31:0] r_pat, r_mask, r_crc_seed;
     reg [31:0] r_total_sum = 0, r_total_minidx = 0, r_total_maxidx = 0,
         r_total_match = 0, r_lane_sum = 0, r_lane_minidx = 0,
         r_lane_maxidx = 0, r_lane_match = 0, r_lane_hash = 0;
@@ -65,6 +65,7 @@ module tb_a2fpga_regs;
         .r_lanes(r_lanes), .r_src(r_src), .r_len(r_len),
         .r_patlen(r_patlen), .r_pat(r_pat), .r_mask(r_mask),
         .r_lane_sel(r_lane_sel), .r_hist_idx(r_hist_idx),
+        .r_crc_seed(r_crc_seed),
         .r_total_sum(r_total_sum), .r_total_min(r_total_min),
         .r_total_max(r_total_max), .r_total_minidx(r_total_minidx),
         .r_total_maxidx(r_total_maxidx), .r_total_match(r_total_match),
@@ -184,6 +185,31 @@ module tb_a2fpga_regs;
         end else begin
             $display("ok   reducer OP write");
         end
+
+        /* A2-1683: CRC_SEED defaults to 0xFFFFFFFF and round-trips. */
+        if (r_crc_seed !== 32'hFFFFFFFF) begin
+            fails = fails + 1;
+            $display("FAIL CRC_SEED reset default");
+        end else begin
+            $display("ok   CRC_SEED reset default");
+        end
+        bus_write(4'hC, 8'hC4); /* EXT_IDX = CRC_SEED | AUTO */
+        bus_write(4'hD, 8'h78);
+        bus_write(4'hD, 8'h56);
+        bus_write(4'hD, 8'h34);
+        bus_write(4'hD, 8'h12);
+        if (r_crc_seed !== 32'h12345678) begin
+            fails = fails + 1;
+            $display("FAIL CRC_SEED write");
+        end else begin
+            $display("ok   CRC_SEED write");
+        end
+        bus_write(4'hC, 8'h44);
+        bus_read(4'hD, got);
+        expect(8'h78, "CRC_SEED byte 0");
+        bus_write(4'hC, 8'h47);
+        bus_read(4'hD, got);
+        expect(8'h12, "CRC_SEED byte 3");
 
         if (fails == 0) begin
             $display("tb_a2fpga_regs: PASS");

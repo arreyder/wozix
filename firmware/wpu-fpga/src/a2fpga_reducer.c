@@ -112,6 +112,7 @@ int a2f_reducer_init(a2f_reducer_t *r, const a2f_bulkio_bus_t *bus)
     r->bus = bus;
     r->st = A2F_RDC_PH_IDLE;
     memset(r->mask, 0xFF, sizeof(r->mask));
+    r->crc_seed = 0xFFFFFFFFu; /* fresh digest */
     return 0;
 }
 
@@ -227,9 +228,11 @@ static void start_command(a2f_reducer_t *r)
         return;
     }
 
-    /* Reset the hash seed for the serial ops. */
+    /* Reset the hash seed for the serial ops.  The CRC_SEED register holds
+     * the pre-final-xor running state (default 0xFFFFFFFF = fresh);
+     * a2f_crc32's seed argument is that state xored with 0xFFFFFFFF. */
     if (r->op == A2F_RDC_OP_CRC32) {
-        r->hash[0] = 0u; /* a2f_crc32: 0 = fresh digest */
+        r->hash[0] = r->crc_seed ^ 0xFFFFFFFFu;
     } else if (r->op == A2F_RDC_OP_FNV1A) {
         r->hash[0] = 0x811C9DC5u;
     }
@@ -603,6 +606,12 @@ static void rdc_reg_write(a2f_reducer_t *r, uint8_t idx, uint8_t v)
         }
         return; /* descriptor locked while BUSY */
     }
+    if (idx >= A2F_RDC_REG_CRC_SEED && idx <= A2F_RDC_REG_CRC_SEED_3) {
+        uint8_t k = (uint8_t)(idx - A2F_RDC_REG_CRC_SEED);
+        r->crc_seed = (r->crc_seed & ~(0xFFu << (8u * k))) |
+                      ((uint32_t)v << (8u * k));
+        return;
+    }
     if (idx == A2F_RDC_REG_ID || idx == A2F_RDC_REG_VER ||
         idx == A2F_RDC_REG_CAPS || idx == A2F_RDC_REG_STATUS ||
         idx == A2F_RDC_REG_ERRCODE || idx == A2F_RDC_REG_MOVED_LO ||
@@ -675,7 +684,7 @@ static void rdc_reg_read(const a2f_reducer_t *r, uint8_t idx, uint8_t *out)
     static const uint8_t caps = A2F_RDC_CAP_HIST | A2F_RDC_CAP_SUM32 |
                                 A2F_RDC_CAP_MINMAX | A2F_RDC_CAP_MATCH |
                                 A2F_RDC_CAP_CRC32 | A2F_RDC_CAP_FNV1A |
-                                A2F_RDC_CAP_LANES;
+                                A2F_RDC_CAP_SEED | A2F_RDC_CAP_LANES;
 
     if (idx == A2F_RDC_REG_ID) {
         *out = A2F_RDC_ID;
@@ -693,6 +702,8 @@ static void rdc_reg_read(const a2f_reducer_t *r, uint8_t idx, uint8_t *out)
         *out = (uint8_t)(r->moved & 0xFFu);
     } else if (idx == A2F_RDC_REG_MOVED_HI) {
         *out = (uint8_t)(r->moved >> 8);
+    } else if (idx >= A2F_RDC_REG_CRC_SEED && idx <= A2F_RDC_REG_CRC_SEED_3) {
+        *out = rd32(&r->crc_seed, idx, A2F_RDC_REG_CRC_SEED);
     } else if (idx == A2F_RDC_REG_HIST_LO) {
         *out = (uint8_t)(r->hist[lane][r->hist_idx] & 0xFFu);
     } else if (idx == A2F_RDC_REG_HIST_HI) {

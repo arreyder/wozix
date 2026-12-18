@@ -707,9 +707,69 @@ static void test_cycles_and_budget(void)
           "10k: trace + bulkio + reducer cannot coexist");
 }
 
+/* ------------------------------------------------------------------ */
+/* A2-1683: CRC_SEED register and multi-window CRC-32                  */
+/* ------------------------------------------------------------------ */
+
+static uint32_t run_crc_window(uint16_t addr, uint16_t len, uint32_t seed)
+{
+    port_w(A2F_RDC_REG_OP, A2F_RDC_OP_CRC32);
+    port_w(A2F_RDC_REG_LANES, A2F_RDC_LANES_1);
+    port_w(A2F_RDC_REG_SRC_LO, (uint8_t)(addr & 0xFFu));
+    port_w(A2F_RDC_REG_SRC_HI, (uint8_t)(addr >> 8));
+    port_w(A2F_RDC_REG_LEN_LO, (uint8_t)(len & 0xFFu));
+    port_w(A2F_RDC_REG_LEN_HI, (uint8_t)(len >> 8));
+    port_w(A2F_RDC_REG_CRC_SEED, (uint8_t)(seed & 0xFFu));
+    port_w((uint8_t)(A2F_RDC_REG_CRC_SEED + 1u),
+           (uint8_t)((seed >> 8) & 0xFFu));
+    port_w((uint8_t)(A2F_RDC_REG_CRC_SEED + 2u),
+           (uint8_t)((seed >> 16) & 0xFFu));
+    port_w((uint8_t)(A2F_RDC_REG_CRC_SEED + 3u),
+           (uint8_t)((seed >> 24) & 0xFFu));
+    port_w(A2F_RDC_REG_CTRL, A2F_RDC_CTRL_START);
+    run();
+    return port_r32(A2F_RDC_REG_LANE_HASH);
+}
+
+static void test_crc_seed(void)
+{
+    uint16_t addr = 0x4000u;
+    uint16_t len = 1024u;
+    uint32_t whole, c1, c2;
+
+    hw_reset(0u, 0u, 0u);
+    CHECK(port_r32(A2F_RDC_REG_CRC_SEED) == 0xFFFFFFFFu, "CRC_SEED default");
+    port_w(A2F_RDC_REG_CRC_SEED, 0x78u);
+    port_w((uint8_t)(A2F_RDC_REG_CRC_SEED + 1u), 0x56u);
+    port_w((uint8_t)(A2F_RDC_REG_CRC_SEED + 2u), 0x34u);
+    port_w((uint8_t)(A2F_RDC_REG_CRC_SEED + 3u), 0x12u);
+    CHECK(port_r32(A2F_RDC_REG_CRC_SEED) == 0x12345678u,
+          "CRC_SEED round-trip");
+    CHECK((A2F_RDC_CAP_ALL & A2F_RDC_CAP_SEED) != 0u, "CAPS advertises SEED");
+
+    hw_reset(0u, 0u, 0u);
+    load_stream_main(addr, len, 0u);
+    whole = run_crc_window(addr, len, 0xFFFFFFFFu);
+
+    hw_reset(0u, 0u, 0u);
+    load_stream_main(addr, len, 0u);
+    c1 = run_crc_window(addr, (uint16_t)(len / 2u), 0xFFFFFFFFu);
+    c2 = run_crc_window((uint16_t)(addr + len / 2u), (uint16_t)(len / 2u),
+                        c1 ^ 0xFFFFFFFFu);
+    CHECK(c2 == whole, "two seeded windows == one window");
+
+    {
+        a2f_reducer_result_t r;
+        a2f_reducer_sw_run(A2F_RDC_OP_CRC32, stream_buf(addr),
+                           (uint16_t)(len / 2u), kpat, kmask_exact, 1u, &r);
+        CHECK(c1 == r.crc, "seeded first window == whole-stream oracle");
+    }
+}
+
 int main(void)
 {
     test_identity_port();
+    test_crc_seed();
     test_ops_matrix();
     test_match_patterns();
     test_aux_lc_sources();
