@@ -141,3 +141,5 @@ pub mod maux_resolve_clients;
 pub mod mshwrap_test_t_sigint;
 pub mod userland_polish;
 pub mod process_nice;
+pub mod timezone_consumers;
+pub mod coproc_hotspot;

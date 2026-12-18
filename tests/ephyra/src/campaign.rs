@@ -111,6 +111,8 @@ use crate::case::{
     MSTCase, mst_gen,
     URPCase, urp_gen,
     NicCase, nic_gen,
+    TzCase, tzn_gen,
+    HsmCase, hsm_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2075,6 +2077,8 @@ find_arms! {
     "maux_resolve_clients_contract" => mrs_gen(), MRSCase, crate::maux_resolve_clients::run_mrs_clean;
     "mshwrap_test_t_sigint_contract" => mst_gen(), MSTCase, crate::mshwrap_test_t_sigint::run_mst_clean;    "userland_polish_contract" => urp_gen(), URPCase, crate::userland_polish::run_urp_clean;
     "process_nice_contract" => nic_gen(), NicCase, crate::process_nice::run_pnc_clean;
+    "timezone_parser_and_consumers_contract" => tzn_gen(), TzCase, crate::timezone_consumers::run_tzn_clean;
+    "coproc_offload_hotspot_map_contract" => hsm_gen(), HsmCase, crate::coproc_hotspot::run_hsm_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4833,7 +4837,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 131] = [
+const SLICES: [(&str, SliceFn); 133] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4965,6 +4969,8 @@ const SLICES: [(&str, SliceFn); 131] = [
     ("mshwrap_test_t_sigint_contract", run_mst_slice),
     ("userland_polish_contract", run_urp_slice),
     ("process_nice_contract", run_nic_slice),
+    ("timezone_parser_and_consumers_contract", run_tzn_slice),
+    ("coproc_offload_hotspot_map_contract", run_hsm_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9712,6 +9718,94 @@ fn run_nic_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("process_nice_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_tzn_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<TzCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_timezone_parser_and_consumers_contract", seed, budget), tzn_gen(), |case: TzCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "tzn_k0".into(), 1 => "tzn_k1".into(), 2 => "tzn_k2".into(), 3 => "tzn_k3".into(), 4 => "tzn_k4".into(), _ => "tzn_k5".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::timezone_consumers::run_tzn_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::timezone_consumers::tzn_witness_case());
+    let modes = crate::timezone_consumers::TZN_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::timezone_consumers::run_tzn(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::timezone_consumers::run_tzn(c, crate::timezone_consumers::TznMut::Clean),
+            crate::timezone_consumers::run_tzn(c, crate::timezone_consumers::TznMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("timezone_parser_and_consumers_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_hsm_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<HsmCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_coproc_offload_hotspot_map_contract", seed, budget), hsm_gen(), |case: HsmCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "hsm_k0".into(), 1 => "hsm_k1".into(), 2 => "hsm_k2".into(), 3 => "hsm_k3".into(), 4 => "hsm_k4".into(), _ => "hsm_k5".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::coproc_hotspot::run_hsm_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::coproc_hotspot::hsm_witness_case());
+    let modes = crate::coproc_hotspot::HSM_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::coproc_hotspot::run_hsm(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::coproc_hotspot::run_hsm(c, crate::coproc_hotspot::HsmMut::Clean),
+            crate::coproc_hotspot::run_hsm(c, crate::coproc_hotspot::HsmMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("coproc_offload_hotspot_map_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 

@@ -24028,4 +24028,192 @@ fn mutate_nic(c: &NicCase, g: &mut Source) -> NicCase {
 pub fn nic_gen() -> impl ephyra::Gen<Value = NicCase> { gen_nic.with_shrink(shrink_nic).with_mutate(mutate_nic).boxed() }
 pub fn nic_shrink_candidates(c: &NicCase) -> Vec<NicCase> { let mut v = Vec::new(); let _ = shrink_nic(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
+/// ROCK-132 (A2-1648) tzn case: the A2-1637 timezone stack.
+pub const TZN_MAX_INPUTS: usize = 40;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TzInput { pub kind: u8, pub p0: u32, pub p1: u32 }
+impl TzInput { fn new(kind: u8, p0: u32, p1: u32) -> Self { Self { kind, p0, p1 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TzCase { pub inputs: Vec<TzInput> }
+impl TzCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > TZN_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 | 1 | 2 => { if i.p0 > 17 || i.p1 > 18 { return false; } }
+                3 => { if i.p0 > 17 { return false; } }
+                4 => { if i.p0 > 7 || i.p1 > 18 { return false; } }
+                5 => { if i.p0 > 7 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+/// One witness input per parser/boundary/loading/consumer behavior the
+/// 48 mutations flip; see `src/timezone_consumers.rs`.
+pub fn tzn_witness_inputs() -> Vec<TzInput> {
+    vec![
+        TzInput::new(0, 2, 5),    // EST5EDT in January: POSIX sign, northern rules
+        TzInput::new(0, 15, 5),   // bare +02:00: intuitive sign
+        TzInput::new(0, 7, 3),    // J60 in a leap year: the leap skip
+        TzInput::new(0, 2, 9),    // US default rules vs M4.1.0
+        TzInput::new(0, 2, 6),    // the /time default (00:30 local on switch day)
+        TzInput::new(0, 2, 10),   // mid-DST: the dst offset default
+        TzInput::new(0, 6, 5),    // AEST southern hemisphere in January
+        TzInput::new(0, 2, 12),   // the US end transition (DST vs std offset)
+        TzInput::new(0, 17, 13),  // NZ week 5 = last
+        TzInput::new(2, 0, 1),    // negative epoch: floor_div
+        TzInput::new(2, 0, 0),    // wday
+        TzInput::new(2, 0, 3),    // leap year February
+        TzInput::new(2, 0, 18),   // non-leap February -> March
+        TzInput::new(3, 14, 0),   // two-letter name rejected
+        TzInput::new(3, 12, 0),   // hours > 24 rejected
+        TzInput::new(3, 13, 0),   // minutes > 59 rejected
+        TzInput::new(3, 8, 0),    // Jn out of range rejected
+        TzInput::new(3, 10, 0),   // week out of range rejected
+        TzInput::new(3, 11, 0),   // dow out of range rejected
+        TzInput::new(4, 0, 9),    // $TZ wins over /etc/timezone
+        TzInput::new(4, 2, 9),    // invalid $TZ falls through to the file
+        TzInput::new(4, 6, 9),    // the file's newline cut
+        TzInput::new(4, 7, 9),    // invalid file: FROM_BAD
+        TzInput::new(5, 0, 0),    // date wiring
+        TzInput::new(5, 1, 0),    // tzset wiring
+        TzInput::new(5, 2, 0),    // lsx wiring
+        TzInput::new(5, 3, 0),    // w/who wiring
+        TzInput::new(5, 4, 0),    // logger wiring
+        TzInput::new(5, 5, 0),    // crond wiring
+        TzInput::new(5, 6, 0),    // syslogd wiring
+        TzInput::new(5, 7, 0),    // rc.conf wiring
+    ]
+}
+fn tzn_input(g: &mut Source) -> TzInput {
+    let k = g.int(0u32..6) as u8;
+    match k {
+        0 | 1 | 2 => TzInput::new(k, g.int(0u32..=17), g.int(0u32..=18)),
+        3 => TzInput::new(k, g.int(0u32..=17), 0),
+        4 => TzInput::new(k, g.int(0u32..=7), g.int(0u32..=18)),
+        _ => TzInput::new(k, g.int(0u32..=7), 0),
+    }
+}
+fn gen_tzn(g: &mut Source) -> TzCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = tzn_witness_inputs(); } else {
+        let n = g.int(1u32..=TZN_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(tzn_input(g)); }
+    }
+    inputs.truncate(TZN_MAX_INPUTS);
+    let c = TzCase { inputs };
+    if c.in_support() { c } else { TzCase { inputs: tzn_witness_inputs() } }
+}
+fn shrink_tzn(c: &TzCase, visitor: &mut dyn FnMut(TzCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: TzCase, visitor: &mut dyn FnMut(TzCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_tzn(c: &TzCase, g: &mut Source) -> TzCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = tzn_input(g); }
+    else if m.inputs.len() < TZN_MAX_INPUTS { m.inputs.push(tzn_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn tzn_gen() -> impl ephyra::Gen<Value = TzCase> { gen_tzn.with_shrink(shrink_tzn).with_mutate(mutate_tzn).boxed() }
+pub fn tzn_shrink_candidates(c: &TzCase) -> Vec<TzCase> { let mut v = Vec::new(); let _ = shrink_tzn(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-133 (A2-1648) hsm case: the A2-1631 hotspot map + offload plan.
+pub const HSM_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HsmInput { pub kind: u8, pub p0: u32, pub p1: u32 }
+impl HsmInput { fn new(kind: u8, p0: u32, p1: u32) -> Self { Self { kind, p0, p1 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HsmCase { pub inputs: Vec<HsmInput> }
+impl HsmCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > HSM_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 14 || i.p1 != 0 { return false; } }
+                1 => { if i.p0 > 1 || i.p1 > 4 { return false; } }
+                2 => { if i.p0 != 0 || i.p1 != 0 { return false; } }
+                3 => { if i.p0 > 1 || i.p1 != 0 { return false; } }
+                4 => { if i.p0 > 4 || i.p1 != 0 { return false; } }
+                5 => { if i.p0 > 5 || i.p1 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+/// One witness per ranking/doc/json invariant the 25 mutations flip.
+pub fn hsm_witness_inputs() -> Vec<HsmInput> {
+    vec![
+        HsmInput::new(0, 0, 0),   // the top15 sort key
+        HsmInput::new(0, 8, 0),   // the leading-underscore profile lookup
+        HsmInput::new(0, 14, 0),  // the 15-entry cap
+        HsmInput::new(1, 0, 0),   // the cycles-first offload order
+        HsmInput::new(1, 0, 1),   // OFFLOAD_CATEGORIES membership
+        HsmInput::new(1, 0, 4),   // rank top = 5
+        HsmInput::new(1, 1, 4),   // LIBMAUX_CATEGORIES membership
+        HsmInput::new(2, 0, 0),   // lc.main:copy value + percent
+        HsmInput::new(3, 0, 0),   // A2FPGA break-even formula
+        HsmInput::new(3, 1, 0),   // WPU break-even formula
+        HsmInput::new(4, 0, 0),   // the target assignment as one check
+        HsmInput::new(4, 2, 0),   // Phase 2 target
+        HsmInput::new(4, 3, 0),   // Phase 3 target
+        HsmInput::new(4, 4, 0),   // Phase 4 target
+        HsmInput::new(5, 0, 0),   // schema
+        HsmInput::new(5, 1, 0),   // binary count
+        HsmInput::new(5, 2, 0),   // category totals
+        HsmInput::new(5, 3, 0),   // profile cycles identity
+        HsmInput::new(5, 4, 0),   // top15 monotonicity
+        HsmInput::new(5, 5, 0),   // below-break-even list
+    ]
+}
+fn hsm_input(g: &mut Source) -> HsmInput {
+    let k = g.int(0u32..6) as u8;
+    match k {
+        0 => HsmInput::new(k, g.int(0u32..=14), 0),
+        1 => HsmInput::new(k, g.int(0u32..=1), g.int(0u32..=4)),
+        3 => HsmInput::new(k, g.int(0u32..=1), 0),
+        4 => HsmInput::new(k, g.int(0u32..=4), 0),
+        5 => HsmInput::new(k, g.int(0u32..=5), 0),
+        _ => HsmInput::new(k, 0, 0),
+    }
+}
+fn gen_hsm(g: &mut Source) -> HsmCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = hsm_witness_inputs(); } else {
+        let n = g.int(1u32..=HSM_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(hsm_input(g)); }
+    }
+    inputs.truncate(HSM_MAX_INPUTS);
+    let c = HsmCase { inputs };
+    if c.in_support() { c } else { HsmCase { inputs: hsm_witness_inputs() } }
+}
+fn shrink_hsm(c: &HsmCase, visitor: &mut dyn FnMut(HsmCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: HsmCase, visitor: &mut dyn FnMut(HsmCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_hsm(c: &HsmCase, g: &mut Source) -> HsmCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = hsm_input(g); }
+    else if m.inputs.len() < HSM_MAX_INPUTS { m.inputs.push(hsm_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn hsm_gen() -> impl ephyra::Gen<Value = HsmCase> { gen_hsm.with_shrink(shrink_hsm).with_mutate(mutate_hsm).boxed() }
+pub fn hsm_shrink_candidates(c: &HsmCase) -> Vec<HsmCase> { let mut v = Vec::new(); let _ = shrink_hsm(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
 
