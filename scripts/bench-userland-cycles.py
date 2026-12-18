@@ -875,6 +875,88 @@ int readlink(const char *path, char *buf, unsigned n)
     return (int)i;
 }
 
+/* A2-1841: a fake /bin-sized directory (dot entries + 168 names) driven
+ * through list_dir, so the fast-stat path is measured, not just
+ * print_entry.  lstat is stubbed and counted (excluded from the byte
+ * comparison: base stats every entry, head derives the kind from the
+ * dirent).  The stream stays one-per-line here because the bench never
+ * runs main() to resolve the tty layout. */
+static unsigned long x_lstats;
+static char f_names[168][10];
+static struct dirent f_de;
+static unsigned f_idx;
+static int f_open;
+static int f_inited;
+
+int lstat(const char *path, struct stat *st)
+{
+    (void)path;
+    ++x_lstats;
+    memset(st, 0, sizeof *st);
+    st->st_mode = 0100644;
+    st->st_nlink = 1;
+    st->st_ino = 7;
+    return 0;
+}
+
+static void f_init(void)
+{
+    unsigned i;
+    if (f_inited)
+        return;
+    f_inited = 1;
+    for (i = 0; i < 168; i++) {
+        char *p = f_names[i];
+        p[0] = 'b'; p[1] = 'i'; p[2] = 'n';
+        p[3] = (char)('0' + (i / 100) % 10);
+        p[4] = (char)('0' + (i / 10) % 10);
+        p[5] = (char)('0' + i % 10);
+        p[6] = 0;
+    }
+}
+
+DIR *opendir(const char *path)
+{
+    (void)path;
+    f_init();
+    f_idx = 0;
+    f_open = 1;
+    return (DIR *)&f_de;
+}
+
+struct dirent *readdir(DIR *d)
+{
+    unsigned i;
+    (void)d;
+    if (!f_open)
+        return 0;
+    i = f_idx++;
+    if (i == 0 || i == 1) {
+        f_de.d_name[0] = '.'; f_de.d_name[1] = i ? '.' : 0;
+        f_de.d_name[i ? 2 : 1] = 0;
+        f_de.d_type = DT_DIR;
+        return &f_de;
+    }
+    if (i - 2 >= 168)
+        return 0;
+    {
+        unsigned j;
+        for (j = 0; f_names[i - 2][j]; j++)
+            f_de.d_name[j] = f_names[i - 2][j];
+        f_de.d_name[j] = 0;
+    }
+    f_de.d_type = DT_REG;
+    f_de.d_ptype = ((i - 2) % 4 == 0) ? 0x06 : 0x04;
+    return &f_de;
+}
+
+int closedir(DIR *d)
+{
+    (void)d;
+    f_open = 0;
+    return 0;
+}
+
 static void l_workload(unsigned rounds)
 {
     unsigned r;
@@ -905,6 +987,9 @@ static void l_workload(unsigned rounds)
         st.st_mode = 0120777u;
         opts.long_fmt = 1;
         print_entry("a-link", &st, "a-link");
+        /* A2-1841: a plain /bin-sized listing per round. */
+        opts.long_fmt = 0; opts.inode = 0; color_on = 0;
+        list_dir("/bin", 0);
     }
     x_ret += (unsigned long)x_len;
     x_sink = x_out;
@@ -2445,7 +2530,7 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'jq': ['j_len', 'j_writes', 'j_ret', 'j_out'],
         'df': ['f_len', 'f_writes', 'f_ret', 'f_out'],
         'stat': ['q_len', 'q_writes', 'q_ret', 'q_out'],
-        'lsx': ['x_len', 'x_writes', 'x_ret', 'x_out'],
+        'lsx': ['x_len', 'x_writes', 'x_ret', 'x_out', 'x_lstats'],
         'tree': ['r_len', 'r_writes', 'r_ret', 'r_out'],
         'free': ['f_len', 'f_writes', 'f_ret', 'f_out'],
         'bc': ['c_len', 'c_writes', 'c_ret', 'c_out'],
@@ -3079,7 +3164,7 @@ def main():
                    if k not in ('s_writes', 'h_writes', 't_writes',
                                 'b_writes', 'g_writes', 'd_writes',
                                 'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads',
-                                'q_writes', 'x_writes', 'r_writes', 'f_writes', 'c_writes',
+                                'q_writes', 'x_writes', 'x_lstats', 'r_writes', 'f_writes', 'c_writes',
                                 'k_writes', 'm_writes', 'm_reads', 'e_writes',
                                 'p_writes', 'w_writes', 'w_reads', 'z_puts', 'a_writes',
                                 'a_reads', 'o_writes', 'o_reads', 'y_writes',

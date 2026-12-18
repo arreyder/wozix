@@ -149,6 +149,89 @@ int main(void)
         check(!strcmp(lsx_color_escape(1, 0), ""), "color off emits no escape");
     }
 
+    /* ---- A2-1841: multi-column layout + $COLUMNS ---- */
+    {
+        /* eight names (the host ls -C probe): widths 5,4,4,3,5,3,5,3 */
+        static const unsigned char w8[8] = { 5, 4, 4, 3, 5, 3, 5, 3 };
+        struct lx_cell cs[8];
+        unsigned char colw[LSX_MAX_COLS];
+        int i2, cols;
+        const char *nm8[8] = { "eight", "five", "four", "one",
+                               "seven", "six", "three", "two" };
+        for (i2 = 0; i2 < 8; i2++) {
+            cs[i2].name = nm8[i2];
+            cs[i2].ino = 0;
+            cs[i2].kind = 0;
+            cs[i2].w = w8[i2];
+        }
+        cols = lsx_cols(cs, 8, 12, colw, LSX_MAX_COLS);
+        check(cols == 2 && colw[0] == 5 && colw[1] == 5,
+              "cols: 8 names/12 -> 2 columns (5,5)");
+        cols = lsx_cols(cs, 8, 20, colw, LSX_MAX_COLS);
+        check(cols == 3 && colw[0] == 5 && colw[1] == 5 && colw[2] == 5,
+              "cols: 8 names/20 -> 3 columns (5,5,5)");
+        cols = lsx_cols(cs, 8, 25, colw, LSX_MAX_COLS);
+        check(cols == 4 && colw[0] == 5 && colw[1] == 4 && colw[2] == 5 &&
+              colw[3] == 5, "cols: 8 names/25 -> 4 columns (5,4,5,5)");
+        cols = lsx_cols(cs, 8, 46, colw, LSX_MAX_COLS);
+        check(cols == 8, "cols: 8 names/46 -> one row of 8");
+        cols = lsx_cols(cs, 8, 2, colw, LSX_MAX_COLS);
+        check(cols == 1, "cols: width 2 -> one per line");
+        cols = lsx_cols(cs, 1, 80, colw, LSX_MAX_COLS);
+        check(cols == 1, "cols: a single cell stays one column");
+        cols = lsx_cols(cs, 0, 80, colw, LSX_MAX_COLS);
+        check(cols == 1, "cols: no cells does not divide by zero");
+    }
+    {
+        /* 5 cells, 15 columns: 5 columns do not fit (1+1+1+1+4+8=16);
+         * 4 columns do (1+2+1+2+4+2+0 empty=12), matching the reference. */
+        struct lx_cell cs[5];
+        unsigned char colw[LSX_MAX_COLS];
+        int cols, i2;
+        for (i2 = 0; i2 < 5; i2++) {
+            cs[i2].name = "n";
+            cs[i2].ino = 0;
+            cs[i2].kind = 0;
+            cs[i2].w = (i2 == 4) ? 4 : 1;
+        }
+        cols = lsx_cols(cs, 5, 15, colw, LSX_MAX_COLS);
+        check(cols == 4 && colw[0] == 1 && colw[1] == 1 && colw[2] == 4 &&
+              colw[3] == 0, "cols: trailing empty column is allowed");
+        cols = lsx_cols(cs, 5, 16, colw, LSX_MAX_COLS);
+        check(cols == 5, "cols: one more column at the exact fit");
+    }
+    check(lsx_parse_width("80", 7) == 80, "width: 80");
+    check(lsx_parse_width("020", 7) == 20, "width: leading zeros");
+    check(lsx_parse_width((char *)0, 7) == 7, "width: unset -> fallback");
+    check(lsx_parse_width("", 7) == 7, "width: empty -> fallback");
+    check(lsx_parse_width("abc", 7) == 7, "width: garbage -> fallback");
+    check(lsx_parse_width("12x", 7) == 7, "width: trailing garbage -> fallback");
+    check(lsx_parse_width("0", 7) == 7, "width: zero -> fallback");
+    check(lsx_parse_width("999999", 7) == 7, "width: overflow -> fallback");
+    check(lsx_parse_width("99999", 7) == LSX_MAX_WIDTH, "width: clamp");
+    {
+        struct lx_cell cs[3];
+        cs[0].name = "ccc"; cs[0].ino = 3; cs[0].kind = 1; cs[0].w = 3;
+        cs[1].name = "aaa"; cs[1].ino = 1; cs[1].kind = 0; cs[1].w = 3;
+        cs[2].name = "bbb"; cs[2].ino = 2; cs[2].kind = 3; cs[2].w = 3;
+        lsx_sort_cells(cs, 3);
+        check(!strcmp(cs[0].name, "aaa") && cs[0].ino == 1 &&
+              cs[0].kind == 0, "cells sort by name and move whole");
+        check(!strcmp(cs[2].name, "ccc") && cs[2].kind == 1 &&
+              cs[2].ino == 3, "cells sort: tail fields follow");
+    }
+    {
+        char *a5[] = { (char *)"lsx", (char *)"-C", (char *)"/bin" };
+        char *a6[] = { (char *)"lsx", (char *)"-C1", (char *)"/bin" };
+        char *a7[] = { (char *)"lsx", (char *)"-1C", (char *)"/bin" };
+        check(lsx_parse(3, a5, &o, &first) == 0 && o.multi_col &&
+              !o.one_per_line, "-C sets multi-column");
+        check(lsx_parse(3, a6, &o, &first) == 0 && !o.multi_col &&
+              o.one_per_line, "-C1: -1 wins (last flag)");
+        check(lsx_parse(3, a7, &o, &first) == 0 && o.multi_col &&
+              !o.one_per_line, "-1C: -C wins (last flag)");
+    }
+
     printf("lsx core tests: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

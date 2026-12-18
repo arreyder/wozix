@@ -1,11 +1,16 @@
 /* lsx -- POSIX-style ls (A2-704, M7+ Minix userland).
  *
- *   lsx [-lani−dR1] [path...]
+ *   lsx [-lani−dR1C] [--color[=...]] [path...]
  *
  * Named lsx (not ls) so it never shadows the native maux `ls` on any
  * image; the native ls keeps its own device heuristics. This tool is
  * the testable C core the Minix root will want later.
  *
+ *   A2-1841: plain listings default to column-major multi-column output
+ *   when stdout is a terminal (unless -l/-1 says otherwise); -C forces
+ *   the columns even on a pipe and $COLUMNS (80 default) sets the width.
+ *   Entries carry their color/recurse kind from the dirent's d_type, so
+ *   plain listings do not lstat each entry.
  *   -l  long format: type+perms (incl. s/S/t/T), nlink, owner/group
  *       (names via /etc/passwd+/etc/group, numeric with -n or on lookup
  *       miss), size, fixed "YYYY-MM-DD HH:MM" mtime, name, and
@@ -13,7 +18,8 @@
  *   -a  include dot entries (and . / ..)   -i  inode number ('?' when
  *       stat carries none — the SDK zeroes st_ino today)
  *   -d  list directories themselves        -R  recurse (depth < 4)
- *   -n  numeric uid/gid                    -1  one per line (console default)
+ *   -n  numeric uid/gid                    -1  one per line
+ *   -C  multi-column (column-major; the tty default without -l/-1)
  *
  * Entries are collected (cap LSX_MAX_ENTRIES), sorted by name, then
  * statted for display. Symlink operands are listed, not followed.
@@ -35,10 +41,21 @@
 
 #include "lsx_core.h"
 
+/* A2-1841: the host differential suite counts lstat calls by compiling
+ * with -DLSX_LSTAT=lsx_test_lstat, proving a plain listing stats nothing
+ * per entry. */
+#ifndef LSX_LSTAT
+#define LSX_LSTAT lstat
+#else
+extern int LSX_LSTAT(const char *path, struct stat *st);
+#endif
+
 /* A2-1775: batched stdout.  print_entry issued a tinyfmt write per
  * fragment and per digit (~15-30 guest writes per long entry); fd-1
- * output now accumulates in a 512-byte buffer flushed per entry, when
- * full, before any fd-2 diagnostic, and at every main() exit. */
+ * output now accumulates in a 512-byte buffer flushed when full, before
+ * any fd-2 diagnostic, at the end of each directory, and at every
+ * main() exit.  A2-1841 removed the per-entry flush so a listing leaves
+ * in directory-sized write() chunks. */
 static const char lx_dec2[201] =
     "00010203040506070809"
     "10111213141516171819"
@@ -107,8 +124,15 @@ static char path_pool[LSX_MAX_DEPTH + 1][LSX_PATH_LEN];
 static char link_buf[128];
 static struct lsx_opts opts;
 static int color_on;   /* A2-1470: resolved --color gate */
+static int lx_multi;   /* A2-1841: resolved layout mode */
+static int lx_width;   /* A2-1841: resolved $COLUMNS width */
 static int rc;
 static int operand_count;
+
+/* A2-1841: render cells for the multi-column layout.  names[] stays the
+ * primary store (lsx_add_name's cap is host-tested); the cells carry the
+ * sortable name pointer plus the kind/ino/width the layout needs. */
+static struct lx_cell cells[LSX_MAX_ENTRIES];
 
 /* A2-894: /etc/passwd and /etc/group are read once per run and parsed once into
  * these tables; print_owner then never touches the filesystem again. The old
@@ -162,6 +186,125 @@ static void print_owner(unsigned long id, int is_group)
     lx_u(id);
 }
 
+/* A2-1841: decimal digit count for the -i cell width. */
+static unsigned lx_digits(unsigned long v)
+{
+    unsigned n = 1;
+    while (v >= 10UL) {
+        v /= 10UL;
+        n++;
+    }
+    return n;
+}
+
+/* Color/recurse class from a stat mode (the A2-704 rules). */
+static int lx_kind_from_mode(unsigned mode)
+{
+    unsigned t = mode & 0170000u;
+    if (t == 0040000u)
+        return 1;
+    if (t == 0120000u)
+        return 2;
+    return (mode & 0111u) ? 3 : 0;
+}
+
+/* A2-1841: class from a directory entry without statting it.  d_type is
+ * always DIR/REG through the SDK (ProDOS and Minix); the ProDOS exec
+ * convention ($06 BIN / $FF SYS) is the same ptype mapping stat.c uses
+ * for S_IXUSR, and only exists in the target's struct dirent.  DT_UNKNOWN
+ * (host filesystems) stays unknown and falls back to one stat when color
+ * or -R actually needs the answer. */
+static int lx_kind_from_dirent(const struct dirent *de)
+{
+    if (de->d_type == DT_DIR)
+        return 1;
+    if (de->d_type == DT_REG) {
+#ifdef __mos__
+        if (de->d_ptype == 0x06 || de->d_ptype == 0xFF)
+            return 3;
+#endif
+        return 0;
+    }
+#ifdef DT_LNK
+    if (de->d_type == DT_LNK)
+        return 2;
+#endif
+    return LX_KIND_UNKNOWN;
+}
+
+static void lx_cell_init(struct lx_cell *cell, const char *name, int kind,
+                         unsigned long ino)
+{
+    cell->name = name;
+    cell->ino = ino;
+    cell->kind = (unsigned char)kind;
+    cell->w = 0;
+}
+
+/* Display width of a cell: the name plus the "-i" inode prefix and its
+ * separator.  ANSI escapes are never part of the width. */
+static void lx_cell_width(struct lx_cell *cell)
+{
+    unsigned w = (unsigned)strlen(cell->name);
+    if (opts.inode) {
+        w += 1;                             /* inode/name separator */
+        w += (cell->ino == 0) ? 1u : lx_digits(cell->ino);
+    }
+    cell->w = (unsigned char)(w > 255u ? 255u : w);
+}
+
+/* Color-wrapped display text (A2-1470 rules; A2-1841 factored out). */
+static void print_name(const char *display, int kind)
+{
+    const char *esc = lsx_color_escape(kind, color_on);
+    if (*esc)
+        lx_str(esc);
+    lx_str(display);
+    if (*esc)
+        lx_str(LSX_COLOR_RESET);
+}
+
+static void lx_render_cell(const struct lx_cell *cell)
+{
+    if (opts.inode) {
+        if (cell->ino == 0)
+            lx_ch('?');
+        else
+            lx_u(cell->ino);
+        lx_ch(' ');
+    }
+    print_name(cell->name, cell->kind == LX_KIND_UNKNOWN ? 0 : cell->kind);
+}
+
+/* Column-major render of `n` cells: the first row-height entries fill
+ * column 0, the next column continues below it, and only the last column
+ * may be short. */
+static void print_multi(const struct lx_cell *list, int n)
+{
+    unsigned char colw[LSX_MAX_COLS];
+    int cols, rows, r, c;
+    if (n <= 0)
+        return;
+    cols = lsx_cols(list, n, lx_width, colw, LSX_MAX_COLS);
+    rows = (n + cols - 1) / cols;
+    for (r = 0; r < rows; r++) {
+        for (c = 0; c < cols; c++) {
+            int idx = c * rows + r;
+            if (idx >= n)
+                continue;
+            lx_render_cell(&list[idx]);
+            if (c + 1 < cols && idx + rows < n) {
+                unsigned pad = (unsigned)colw[c] - (unsigned)list[idx].w;
+                while (pad-- > 0)
+                    lx_ch(' ');
+                lx_ch(' ');
+                lx_ch(' ');
+            }
+        }
+        lx_ch('\n');
+    }
+}
+
 static void print_entry(const char *display, const struct stat *st,
                         const char *fullpath)
 {
@@ -204,17 +347,7 @@ static void print_entry(const char *display, const struct stat *st,
         lx_str(date);
         lx_ch(' ');
     }
-    {
-        unsigned t = st->st_mode & 0170000u;
-        int kind = t == 0040000u ? 1 : t == 0120000u ? 2 :
-                   (st->st_mode & 0111u) ? 3 : 0;
-        const char *esc = lsx_color_escape(kind, color_on);
-        if (*esc)
-            lx_str(esc);
-        lx_str(display);
-        if (*esc)
-            lx_str(LSX_COLOR_RESET);
-    }
+    print_name(display, lx_kind_from_mode((unsigned)st->st_mode));
     if (opts.long_fmt && (st->st_mode & 0170000u) == 0120000u) {
         /* Raw mode check, not S_ISLNK: the SDK macro is 0 (no links on
          * ProDOS) while a Minix stat may still carry S_IFLNK bits. */
@@ -229,7 +362,9 @@ static void print_entry(const char *display, const struct stat *st,
         /* ENOSYS (SDK stub until Phase 3b): omit the arrow cleanly. */
     }
     lx_ch('\n');
-    lx_flush();
+    /* A2-1841: no per-entry flush -- the 512-byte buffer batches the
+     * whole directory (and anything short of a full buffer) into one
+     * write. */
 }
 
 static int join_path(char *dst, const char *dir, const char *name)
@@ -283,6 +418,10 @@ static void list_dir(const char *path, int depth)
             truncated = 1;
             continue;
         }
+        /* A2-1841: the kind comes with the dirent, so a plain listing
+         * never stats an entry just to color it or to recurse into it. */
+        lx_cell_init(&cells[count - 1], names[count - 1],
+                     lx_kind_from_dirent(de), 0);
     }
     closedir(d);
     if (truncated) {
@@ -294,66 +433,137 @@ static void list_dir(const char *path, int depth)
         tf_puts(2, " entries\n");
         rc = 1;
     }
-    lsx_sort_names(names, count);
-    {
+    lsx_sort_cells(cells, count);
+
+    if (lx_multi) {
+        /* The first row cannot print before every width is known.  -i
+         * keeps the exact lstat metadata (and its diagnostics); a kind
+         * the dirent could not supply costs one fallback stat only when
+         * color actually needs it. */
+        char *child = path_pool[depth + 1];
+        int n = 0;
+        for (i = 0; i < count; i++) {
+            if (opts.inode) {
+                struct stat st;
+                if (join_path(child, path, cells[i].name)) {
+                    lx_flush();
+                    tf_puts(2, "lsx: path too long at '");
+                    tf_puts(2, cells[i].name);
+                    tf_puts(2, "'\n");
+                    rc = 1;
+                    continue;
+                }
+                if (LSX_LSTAT(child, &st) != 0) {
+                    lx_flush();
+                    tf_puts(2, "lsx: cannot stat '");
+                    tf_puts(2, child);
+                    tf_puts(2, "'\n");
+                    rc = 1;
+                    continue;
+                }
+                cells[i].ino = (unsigned long)st.st_ino;
+                cells[i].kind =
+                    (unsigned char)lx_kind_from_mode((unsigned)st.st_mode);
+            } else if (cells[i].kind == LX_KIND_UNKNOWN && color_on) {
+                struct stat st;
+                if (!join_path(child, path, cells[i].name) &&
+                    LSX_LSTAT(child, &st) == 0)
+                    cells[i].kind =
+                        (unsigned char)lx_kind_from_mode((unsigned)st.st_mode);
+            }
+            lx_cell_width(&cells[i]);
+            if (n != i)
+                cells[n] = cells[i];        /* drop skipped entries */
+            n++;
+        }
+        count = n;
+        print_multi(cells, count);
+    } else {
         char *child = path_pool[depth + 1];
         for (i = 0; i < count; i++) {
+            const char *name = cells[i].name;
             struct stat st;
-            if (join_path(child, path, names[i])) {
+            if (join_path(child, path, name)) {
                 lx_flush();
-        tf_puts(2, "lsx: path too long at '");
-                tf_puts(2, names[i]);
+                tf_puts(2, "lsx: path too long at '");
+                tf_puts(2, name);
                 tf_puts(2, "'\n");
                 rc = 1;
                 continue;
             }
-            if (lstat(child, &st) != 0) {
-                lx_flush();
-        tf_puts(2, "lsx: cannot stat '");
-                tf_puts(2, child);
-                tf_puts(2, "'\n");
-                rc = 1;
-                continue;
+            if (opts.long_fmt || opts.inode) {
+                if (LSX_LSTAT(child, &st) != 0) {
+                    lx_flush();
+                    tf_puts(2, "lsx: cannot stat '");
+                    tf_puts(2, child);
+                    tf_puts(2, "'\n");
+                    rc = 1;
+                    continue;
+                }
+                print_entry(name, &st, child);
+            } else {
+                int kind = cells[i].kind;
+                if (kind == LX_KIND_UNKNOWN) {
+                    if (color_on && LSX_LSTAT(child, &st) == 0)
+                        kind = lx_kind_from_mode((unsigned)st.st_mode);
+                    else
+                        kind = 0;
+                }
+                print_name(name, kind);
+                lx_ch('\n');
             }
-            print_entry(names[i], &st, child);
         }
     }
     if (opts.recursive && lsx_depth_ok(depth + 1)) {
         char *child = path_pool[depth + 1];
         for (i = 0; i < count; i++) {
-            struct stat st;
-            const char *name = names[i];
+            const char *name = cells[i].name;
+            int isdir;
             if (name[0] == '.' &&
                 (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
                 continue;
+            isdir = cells[i].kind == 1;
+            if (cells[i].kind == LX_KIND_UNKNOWN) {
+                struct stat st;
+                if (join_path(child, path, name))
+                    continue;
+                if (LSX_LSTAT(child, &st) != 0)
+                    continue;
+                isdir = (st.st_mode & 0170000u) == 0040000u;
+            }
+            if (!isdir)
+                continue;
             if (join_path(child, path, name))
                 continue;
-            if (lstat(child, &st) != 0)
-                continue;
-            if ((st.st_mode & 0170000u) == 0040000u) {
-                lx_ch('\n');
-                lx_flush();
-                list_dir(child, depth + 1);
-            }
+            lx_ch('\n');
+            lx_flush();
+            list_dir(child, depth + 1);
         }
     }
+    lx_flush();
 }
 
 int main(int argc, char **argv)
 {
     if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
-        tf_puts(2, "usage: lsx [-lani-dR1] [--color[=auto|always|never]] [path...]\n");
+        tf_puts(2, "usage: lsx [-lani-dR1C] [--color[=auto|always|never]] [path...]\n");
         return 0;
     }
     int first, i, nops;
     int have_dirs = 0;
 
     if (lsx_parse(argc, argv, &opts, &first) != 0) {
-        tf_puts(2, "usage: lsx [-lani-dR1] [--color[=auto|always|never]] [path...]\n");
+        tf_puts(2, "usage: lsx [-lani-dR1C] [--color[=auto|always|never]] [path...]\n");
         return 2;
     }
     color_on = color_gate_on(opts.color_mode, isatty(1), getenv("TERM"),
                              getenv("NO_COLOR") != (char *)0);
+    /* A2-1841: a terminal defaults to multi-column unless -l/-1 says
+     * otherwise; -C forces the columns even on a pipe.  $COLUMNS (80
+     * default) sets the layout width in every multi-column case. */
+    lx_width = lsx_parse_width(getenv("COLUMNS"), 80);
+    lx_multi = !opts.long_fmt &&
+               (opts.multi_col || (isatty(1) && !opts.one_per_line));
     rc = 0;
     nops = argc - first;
     operand_count = nops > 0 ? nops : 1;
@@ -364,27 +574,40 @@ int main(int argc, char **argv)
         return rc;
     }
     /* Pass 1: operands that are not descended (files, -d dirs, errors). */
-    for (i = first; i < argc; i++) {
-        struct stat st;
-        if (lstat(argv[i], &st) != 0) {
-            lx_flush();
-        tf_puts(2, "lsx: cannot access '");
-            tf_puts(2, argv[i]);
-            tf_puts(2, "'\n");
-            rc = 1;
-            continue;
+    {
+        int ncell = 0;
+        for (i = first; i < argc; i++) {
+            struct stat st;
+            if (LSX_LSTAT(argv[i], &st) != 0) {
+                lx_flush();
+                tf_puts(2, "lsx: cannot access '");
+                tf_puts(2, argv[i]);
+                tf_puts(2, "'\n");
+                rc = 1;
+                continue;
+            }
+            if ((st.st_mode & 0170000u) == 0040000u && !opts.dir_only) {
+                have_dirs = 1;
+                continue;
+            }
+            if (lx_multi) {
+                lx_cell_init(&cells[ncell], argv[i],
+                             lx_kind_from_mode((unsigned)st.st_mode),
+                             (unsigned long)st.st_ino);
+                lx_cell_width(&cells[ncell]);
+                ncell++;
+            } else {
+                print_entry(argv[i], &st, argv[i]);
+            }
         }
-        if ((st.st_mode & 0170000u) == 0040000u && !opts.dir_only) {
-            have_dirs = 1;
-            continue;
-        }
-        print_entry(argv[i], &st, argv[i]);
+        if (ncell)
+            print_multi(cells, ncell);
     }
     /* Pass 2: descend directory operands in order. */
     if (have_dirs) {
         for (i = first; i < argc; i++) {
             struct stat st;
-            if (lstat(argv[i], &st) != 0)
+            if (LSX_LSTAT(argv[i], &st) != 0)
                 continue;
             if ((st.st_mode & 0170000u) != 0040000u || opts.dir_only)
                 continue;
