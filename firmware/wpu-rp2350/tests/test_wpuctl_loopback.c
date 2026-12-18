@@ -1010,6 +1010,95 @@ static void scenario_trace(void)
     CHECK(wpuctl_ping(&client) == WCTL_OK);
 }
 
+/* --- multi-module coexistence (A2-1597) ----------------------------------- */
+static void scenario_multi_modules(void)
+{
+    wpuctl_module_t mods[4];
+    uint16_t count = 0u;
+    uint8_t slots = 0u;
+    uint32_t result = 0u;
+    uint8_t out[8];
+    uint16_t got = 0u;
+    const wpuctl_module_t *e;
+    uint8_t in[8];
+    uint16_t hits = 0u, i;
+
+    setup(1);
+
+    /* three distinct modules co-resident in the three bridge slots */
+    CHECK(wpuctl_load(&client, mod_crc, (uint16_t)len_crc) == WCTL_OK);
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK);
+    CHECK(count == 3u && slots == WPU_BRIDGE_SLOTS);
+    e = find_mod(mods, count, 0xA201);
+    CHECK(e != NULL && e->slot == 0u);
+    e = find_mod(mods, count, 0xA204);
+    CHECK(e != NULL && e->slot == 1u);
+    e = find_mod(mods, count, WL_ADLER_ID);
+    CHECK(e != NULL && e->slot == 2u);
+
+    /* each co-resident module executes with its known vector */
+    CHECK(wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9u, 0u,
+                      &result, out, &got) == WCTL_OK);
+    CHECK(result == wctl_crc32((const uint8_t *)"123456789", 9u));
+    CHECK(wpuctl_exec(&client, 0xA204, NULL, 0u, 0u, &result, out, &got) ==
+          WCTL_OK);
+    CHECK(result == 42u);
+    memset(in, 0, sizeof in);
+    wctl_wr32(in, 4u);
+    in[4] = 'A';
+    in[5] = 'B';
+    in[6] = 'C';
+    in[7] = 'D';
+    CHECK(wpuctl_exec(&client, WL_ADLER_ID, in, 8u, 0u, &result, out, &got) ==
+          WCTL_OK);
+    CHECK(result == wl_ref_adler32(in + 4, 4u));
+
+    /* unload the middle slot and reload it: count recovers, slot reused */
+    CHECK(wpuctl_unload(&client, 0xA204) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 2u);
+    CHECK(find_mod(mods, count, 0xA204) == NULL);
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 3u);
+    e = find_mod(mods, count, 0xA204);
+    CHECK(e != NULL && e->slot == 1u);
+    CHECK(wpuctl_exec(&client, 0xA204, NULL, 0u, 0u, &result, out, &got) ==
+              WCTL_OK &&
+          result == 42u);
+
+    /* duplicate id replaces in place: still three entries, one 0xA201 */
+    CHECK(wpuctl_load(&client, mod_crc, (uint16_t)len_crc) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 3u);
+    for (i = 0u; i < count; i++) {
+        if (mods[i].module_id == 0xA201u) {
+            hits++;
+        }
+    }
+    CHECK(hits == 1u);
+    CHECK(wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9u, 0u,
+                      &result, out, &got) == WCTL_OK);
+    CHECK(result == wctl_crc32((const uint8_t *)"123456789", 9u));
+
+    /* slot-full: a fourth distinct id evicts round-robin; the evicted
+     * module reloads and runs again, the table stays consistent */
+    CHECK(wpuctl_load(&client, mod_loop, (uint16_t)len_loop) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 3u);
+    CHECK(find_mod(mods, count, 0xA203) != NULL);
+    CHECK(find_mod(mods, count, 0xA204) == NULL);
+    CHECK(wpuctl_unload(&client, 0xA203) == WCTL_OK);
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 3u);
+    CHECK(wpuctl_exec(&client, 0xA204, NULL, 0u, 0u, &result, out, &got) ==
+              WCTL_OK &&
+          result == 42u);
+}
+
 int main(int argc, char **argv)
 {
     const char *wldir = argc > 1 ? argv[1] : "build/workloads";
@@ -1035,6 +1124,7 @@ int main(int argc, char **argv)
     wl_load_images(wldir);
     scenario_happy();
     scenario_list();
+    scenario_multi_modules();
     scenario_builtin();
     scenario_bench_xor();
     scenario_file_module();

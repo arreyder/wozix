@@ -46,9 +46,11 @@ grep -q '^pack name=sum .* verify=ok selftest=0 ' "$E2E/pack-sum.out" ||
 "$PACK" inspect "$E2E/sum.wmod" >"$E2E/sum.inspect" || fail "inspect sum"
 grep -q 'module_id=0x0000a250' "$E2E/sum.inspect" || fail "inspect id"
 grep -q 'verify=ok$' "$E2E/sum.inspect" || fail "inspect verdict"
+"$PACK" build xor "$E2E/xor.wmod" >/dev/null || fail "wpu-pack build xor"
 "$PACK" build crc32 "$E2E/crc32.wmod" >/dev/null || fail "wpu-pack crc32"
-"$PACK" bad crc "$E2E/bad-crc.wmod" >/dev/null || fail "bad crc fixture"
 "$PACK" bad magic "$E2E/bad-magic.wmod" >/dev/null || fail "bad magic fixture"
+"$PACK" bad crc "$E2E/bad-crc.wmod" >/dev/null || fail "bad crc fixture"
+"$PACK" bad truncated "$E2E/bad-trunc.wmod" >/dev/null || fail "bad trunc fixture"
 "$PACK" bad oversize "$E2E/big.wmod" >/dev/null || fail "oversize fixture"
 if "$PACK" inspect "$E2E/bad-crc.wmod" >/dev/null 2>&1; then
     fail "wpu-pack inspect accepted a corrupt fixture"
@@ -61,8 +63,9 @@ cmp "$E2E/sum.wmod" "$dump/sum.wpu" || fail "packed sum != SDK builtin"
 rm -rf "$dump"
 
 if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
-    "$E2E" "$E2E/sum.wmod" "$E2E/bad-crc.wmod" "$E2E/big.wmod" \
-    >"$E2E/harness.log" 2>&1; then
+    "$E2E" "$E2E/sum.wmod" "$E2E/xor.wmod" "$E2E/crc32.wmod" \
+    "$E2E/bad-magic.wmod" "$E2E/bad-crc.wmod" "$E2E/bad-trunc.wmod" \
+    "$E2E/big.wmod" >"$E2E/harness.log" 2>&1; then
     cat "$E2E/harness.log"
     fail "host_trace_device exited nonzero"
 fi
@@ -126,6 +129,22 @@ grep -q 'wpuctl: load rejected: verify' "$E2E/harness.log" ||
     fail "corrupt .wmod rejection"
 grep -q 'cannot read .*big.wmod (too large)' "$E2E/harness.log" ||
     fail "oversize .wmod rejection"
+
+echo "== multi-module coexistence + bad-.wmod matrix (A2-1597) =="
+grep -q '^modules 3$' "$E2E/harness.log" || fail "multi list count 3"
+grep -q '^modules 2$' "$E2E/harness.log" || fail "multi list count 2"
+grep -q 'result 49 (0x00000031)' "$E2E/harness.log" || fail "xor result"
+grep -q 'result 1580020364 (0x5e2d328c)' "$E2E/harness.log" ||
+    fail "crc32 result"
+[ "$(grep -c 'load rejected: verify' "$E2E/harness.log")" = 3 ] ||
+    fail "expected 3 verifier rejections"
+[ "$(grep -c 'big.wmod (too large)' "$E2E/harness.log")" = 1 ] ||
+    fail "expected 1 oversize rejection"
+cmp "$E2E/multi.a2tr" "$E2E/multi.expected.a2tr"
+"$A2TRACE" verify "$E2E/multi.a2tr" >"$E2E/multi.verify"
+grep -q '^verdict=ok ' "$E2E/multi.verify" || fail "multi verify"
+"$A2TRACE" stats "$E2E/multi.a2tr" |
+    grep -q ' records=118 opcode_fetches=43$' || fail "multi stats"
 cmp "$E2E/packed1.a2tr" "$E2E/packed1.expected.a2tr"
 cmp "$E2E/packed2.a2tr" "$E2E/packed2.expected.a2tr"
 cmp "$E2E/packed1.a2tr" "$E2E/packed2.a2tr"

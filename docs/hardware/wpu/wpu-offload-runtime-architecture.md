@@ -256,8 +256,39 @@ random-type and random-payload frames, post-CRC mutations, and
 truncated frames) asserting a PING/PONG recovery after every
 iteration and a clean valid load+exec at the end.
 
+## Wire/gas budget (`wpu-bench`, A2-1597)
+
+`firmware/wpu-runtime/build/wpu-bench` (built by `make test`; `--smoke`
+runs the 64/256 sizes and is part of `make test`/`test-asan`) verifies and
+executes the `sum`/`xor`/`crc32` reference `.wmod` images across payload
+sizes 64/256/1024/4096 and accounts the `WSP_SVC_MOD` wire cost with the
+frame model: `LOAD_BEGIN` 8+6+2, each `LOAD_CHUNK` 8+n+2 (n<=250),
+`LOAD_END` 8+0+2, `EXEC` 8-byte header + input plus 10 B/frame overhead,
+response 8+4+2. A single EXEC frame carries at most 248 input bytes, so
+`exec_fits` marks protocol-legal sizes and `exec_frames` is the ideal
+chunked count for the rest. The reduction window is fixed by the module
+(`mem[0..256)`; payload pattern `mem[i]=i*7+1`), so results repeat across
+sizes and the sizes measure transport cost. Measured (deterministic;
+image 72 B = 3 load frames / 108 B, response 14 B, `steps=4`,
+`fuel_used=260` for every row):
+
+| size | `exec_fits` | `exec_frames` | `exec_bytes` | `wire_bytes` |
+|---|---|---|---|---|
+| 64 | 1 | 1 | 82 | 204 |
+| 256 | 0 | 2 | 284 | 406 |
+| 1024 | 0 | 5 | 1082 | 1204 |
+| 4096 | 0 | 17 | 4274 | 4396 |
+
+Results per module: `sum` `0x00007f80`, `xor` `0x00000000`, `crc32`
+`0xd48ddfe9` (all three checked against independent references inside
+the tool). `--json` emits one deterministic JSON object per row.
+
 ## `.wmod` packing and inspection (A2-1596)
 
+The bridge holds **three** module slots (A2-1597): loading an id that is
+already resident replaces it in place (no duplicate entries), the first
+empty slot is used next, and only then does round-robin eviction kick
+in; `WSP_SVC_MOD` `LIST_MODULES` reports the resident set.
 `firmware/wpu-runtime/build/wpu-pack` (built by `make -C firmware test`)
 is the reference host packer/inspector for `wpu_mod_v1` images: `build
 <sum|xor|crc32> <out.wmod>` emits a module that is passed through

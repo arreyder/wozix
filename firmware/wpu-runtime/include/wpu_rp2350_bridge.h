@@ -77,7 +77,7 @@
 #define WPU_BR_LIST_OFF_SLOT 9u     /* u8: bridge slot index */
 
 /* --- Bounds --------------------------------------------------------------- */
-#define WPU_BRIDGE_SLOTS   2u
+#define WPU_BRIDGE_SLOTS   3u /* A2-1597: three reference modules co-resident */
 #define WPU_BRIDGE_MOD_MAX (WPU_HEADER_LEN + WPU_IMPORT_LEN * WPU_IMPORT_MAX + \
                             WPU_CODE_MAX) /* 4208 */
 #define WPU_BRIDGE_EXEC_OUT_MAX \

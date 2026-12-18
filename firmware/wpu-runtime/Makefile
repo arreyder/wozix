@@ -7,6 +7,7 @@ ASAN_CFLAGS := $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all 
 
 SRC := src/wpu_verify.c src/wpu_vm.c
 PACK_SRC := src/wpu_pack.c
+BENCH_SRC := src/wpu_bench.c
 TEST_SRC := test/test_wpu_runtime.c
 WORKLOAD_TEST_SRC := test/test_wpu_workloads.c
 WORKLOAD_SRCS := $(wildcard workloads/*.wpuasm)
@@ -26,7 +27,7 @@ BRIDGE_HDRS := include/wpu_rp2350_bridge.h include/wpu_mod.h \
 
 all: test
 
-test: build/test_plain build/test_bridge_plain build/test_workloads build/wpu-pack $(WORKLOAD_IMGS)
+test: build/test_plain build/test_bridge_plain build/test_workloads build/wpu-pack build/wpu-bench $(WORKLOAD_IMGS)
 	./build/test_plain
 	./build/test_bridge_plain
 	./build/test_workloads build/workloads
@@ -37,6 +38,7 @@ test: build/test_plain build/test_bridge_plain build/test_workloads build/wpu-pa
 	@if ./build/wpu-pack inspect build/pack-bad.wmod >/dev/null 2>&1; then \
 	    echo "wpu-pack: corrupt fixture passed inspect" >&2; exit 1; \
 	fi
+	./build/wpu-bench --smoke
 
 build/test_plain: $(SRC) $(TEST_SRC) include/wpu_mod.h
 	mkdir -p build
@@ -52,10 +54,18 @@ build/test_workloads: $(SRC) $(WORKLOAD_TEST_SRC) include/wpu_mod.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(WORKLOAD_TEST_SRC)
 
-# A2-1596: reference .wmod packer/inspector (host CLI).
-build/wpu-pack: $(PACK_SRC) $(SRC) include/wpu_mod.h
+# A2-1596/97: reference .wmod packer/inspector and wire/gas bench (host CLI).
+build/wpu-pack: $(PACK_SRC) $(SRC) include/wpu_mod.h include/wpu_refmod.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(PACK_SRC)
+
+build/wpu-bench: $(BENCH_SRC) $(SRC) include/wpu_mod.h include/wpu_refmod.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(BENCH_SRC)
+
+build/wpu-bench-asan: $(BENCH_SRC) $(SRC) include/wpu_mod.h include/wpu_refmod.h
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(BENCH_SRC)
 
 build/test_bridge_plain: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 	mkdir -p build
@@ -75,10 +85,11 @@ build/test_bridge_asan: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 
 # detect_leaks=0: the sandbox ptrace policy can break leak reporting;
 # the runtime itself performs no allocation (see src/).
-test-asan: build/test_asan build/test_bridge_asan build/test_workloads_asan $(WORKLOAD_IMGS)
+test-asan: build/test_asan build/test_bridge_asan build/test_workloads_asan build/wpu-bench-asan $(WORKLOAD_IMGS)
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_workloads_asan build/workloads
+	ASAN_OPTIONS=detect_leaks=0 ./build/wpu-bench-asan --smoke
 
 clean:
 	rm -rf build

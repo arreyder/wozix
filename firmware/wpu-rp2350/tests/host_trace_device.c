@@ -245,6 +245,118 @@ static int serve_guest(const char *bin, char *const *argv, int expect_rc)
 static int write_file(const char *path, const uint8_t *buf, size_t len);
 static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len);
 
+/* A2-1597: three modules co-resident across the three bridge slots —
+ * load all, list, exec each, unload/reload the middle, replace a
+ * duplicate id, then capture + drain. */
+static void multi_session(const char *bin, const char *sum, const char *xor,
+                          const char *crc, const char *drained,
+                          const char *expected)
+{
+    static uint8_t expbuf[65584];
+    static uint8_t gotbuf[65584];
+    size_t elen = 0u, glen = 0u;
+    a2f_check_result_t res;
+    a2f_replay_stats_t st;
+    const char *in_hex = "313233343536373839";
+
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"arm", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)sum, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)xor, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)crc, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"list", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)in_hex, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA251", (char *)in_hex, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA252", (char *)in_hex, NULL};
+        serve_guest(bin, a, 0);
+    }
+    /* unload the middle slot, reload it, exec again */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)"0xA251", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"list", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)xor, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA251", (char *)in_hex, NULL};
+        serve_guest(bin, a, 0);
+    }
+    /* duplicate id replaces in place: third load of sum, list still 3 */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)sum, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"list", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)in_hex, NULL};
+        serve_guest(bin, a, 0);
+    }
+    fixture_run();
+    CHECK(a2f_capture_count(&g_svc.cap) > 64u);
+    CHECK(a2f_capture_serialize(&g_svc.cap, expbuf, sizeof(expbuf), &elen) == 0);
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"drain", (char *)drained, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"reset", NULL};
+        serve_guest(bin, a, 0);
+    }
+    CHECK(write_file(expected, expbuf, elen) == 0);
+    CHECK(read_file(drained, gotbuf, sizeof(gotbuf), &glen) == 0);
+    CHECK(glen == elen && elen > 0u && memcmp(gotbuf, expbuf, elen) == 0);
+    res = a2f_trace_check(gotbuf, glen, NULL, &st);
+    CHECK(res.code == A2F_CHECK_OK);
+    CHECK(st.rti_fetches == 1u && st.irq_to_rti_valid == 1);
+}
+
 /* A2-1596: external .wmod session — arm, load from a packed file, capture
  * real 65C02 cycles while it is resident, list, exec, unload, drain. */
 static void packed_session(const char *bin, const char *wmod,
@@ -467,8 +579,10 @@ int main(int argc, char **argv)
     uint32_t i;
 
     if (argc < 3) {
-        fprintf(stderr, "usage: host_trace_device <wpuctl-binary> <outdir>"
-                        " [sum.wmod [bad.wmod [big.wmod]]]\n");
+        fprintf(stderr,
+                "usage: host_trace_device <wpuctl-binary> <outdir>"
+                " [sum.wmod xor.wmod crc32.wmod bad-magic.wmod"
+                " bad-crc.wmod bad-trunc.wmod big.wmod]\n");
         return 2;
     }
     bin = argv[1];
@@ -572,7 +686,7 @@ int main(int argc, char **argv)
      * load/list/exec while the capture runs; two runs must be identical.
      * argv[4]/argv[5] are corrupt/oversize fixtures that must be
      * refused by the guest with a clean nonzero exit. */
-    if (argc >= 5) {
+    if (argc >= 4) {
         char p1d[512], p1e[512], p2d[512], p2e[512];
         snprintf(p1d, sizeof(p1d), "%s/packed1.a2tr", outdir);
         snprintf(p1e, sizeof(p1e), "%s/packed1.expected.a2tr", outdir);
@@ -582,14 +696,29 @@ int main(int argc, char **argv)
         packed_session(bin, argv[3], p1d, p1e, "0xA250");
         device_init_combined();
         packed_session(bin, argv[3], p2d, p2e, "0xA250");
-        {
+    }
+
+    /* 7. Multi-module coexistence + all four bad-.wmod rejections
+     * (A2-1597): sum/xor/crc32 co-resident, middle-slot unload/reload,
+     * duplicate-id replace, then one run of each rejection fixture. */
+    if (argc >= 10) {
+        char md[512], me[512];
+        const char *bads[4];
+        unsigned i;
+
+        snprintf(md, sizeof(md), "%s/multi.a2tr", outdir);
+        snprintf(me, sizeof(me), "%s/multi.expected.a2tr", outdir);
+        device_init_combined();
+        multi_session(bin, argv[3], argv[4], argv[5], md, me);
+
+        bads[0] = argv[6]; /* bad-magic */
+        bads[1] = argv[7]; /* bad-crc */
+        bads[2] = argv[8]; /* bad-truncated */
+        bads[3] = argv[9]; /* oversize */
+        device_init_combined();
+        for (i = 0u; i < 4u; i++) {
             char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
-                         (char *)"load", (char *)argv[4], NULL};
-            serve_guest(bin, a, 1);
-        }
-        if (argc >= 6) {
-            char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
-                         (char *)"load", (char *)argv[5], NULL};
+                         (char *)"load", (char *)bads[i], NULL};
             serve_guest(bin, a, 1);
         }
     }

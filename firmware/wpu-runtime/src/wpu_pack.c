@@ -17,39 +17,12 @@
 #include <string.h>
 
 #include "wpu_mod.h"
+#include "wpu_refmod.h"
 
-#define PACK_MAX (WPU_HEADER_LEN + WPU_IMPORT_LEN * WPU_IMPORT_MAX + \
-                  WPU_CODE_MAX) /* 4208 */
+#define PACK_MAX WPU_REFMOD_MAX /* 4208 */
 
 static uint8_t g_img[PACK_MAX + 1u];
 static uint8_t g_arena[WPU_MEM_MAX];
-
-typedef struct {
-    const char *name;
-    uint32_t module_id;
-    uint32_t host_id;
-    uint32_t cap_bit;
-} pack_ref_t;
-
-static const pack_ref_t g_refs[] = {
-    {"sum", 0xA250u, WPU_HOST_REDUCE_SUM, WPU_CAP_REDUCE},
-    {"xor", 0xA251u, WPU_HOST_XOR_FOLD, WPU_CAP_XOR_FOLD},
-    {"crc32", 0xA252u, WPU_HOST_CRC32, WPU_CAP_CRC32}
-};
-
-static void put16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)(v >> 8);
-}
-
-static void put32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
 
 static uint32_t rd32(const uint8_t *p)
 {
@@ -74,63 +47,6 @@ static const char *err_name(int code)
     case WPU_ERR_CAP: return "cap";
     default: return "?";
     }
-}
-
-/* Reference module body: result = host_call(mem[0..256)). */
-static uint16_t pack_code(uint8_t *code, uint32_t host_id)
-{
-    uint16_t n = 0u;
-    code[n++] = WPU_OP_PUSH;
-    put32(&code[n], 0u);
-    n = (uint16_t)(n + 4u);
-    code[n++] = WPU_OP_PUSH;
-    put32(&code[n], 256u);
-    n = (uint16_t)(n + 4u);
-    code[n++] = WPU_OP_CALL_HOST;
-    put32(&code[n], host_id);
-    n = (uint16_t)(n + 4u);
-    code[n++] = WPU_OP_RET;
-    return n;
-}
-
-/* Build the named reference module into g_img; returns its length or 0. */
-static uint16_t pack_build(const char *name)
-{
-    uint8_t code[32];
-    const pack_ref_t *ref = NULL;
-    uint16_t clen, i;
-    size_t k;
-
-    for (k = 0u; k < sizeof(g_refs) / sizeof(g_refs[0]); k++) {
-        if (strcmp(name, g_refs[k].name) == 0) {
-            ref = &g_refs[k];
-            break;
-        }
-    }
-    if (ref == NULL) {
-        return 0u;
-    }
-    clen = pack_code(code, ref->host_id);
-    memset(g_img, 0, PACK_MAX);
-    put32(&g_img[0], WPU_MAGIC);
-    put16(&g_img[4], (uint16_t)WPU_VERSION);
-    put16(&g_img[6], (uint16_t)WPU_HEADER_LEN);
-    put32(&g_img[8], ref->module_id);
-    put16(&g_img[12], clen);
-    put16(&g_img[14], 0u);
-    put32(&g_img[16], 256u);  /* mem_ceiling */
-    put32(&g_img[20], 8u);    /* stack_ceiling */
-    put32(&g_img[24], 1000u); /* fuel_budget */
-    put32(&g_img[28], ref->cap_bit);
-    put32(&g_img[32], 0u);    /* entrypoint */
-    put32(&g_img[36], wpu_crc32(code, clen));
-    put32(&g_img[40], 1u);    /* import_count */
-    put32(&g_img[48], ref->host_id);
-    put32(&g_img[52], ref->cap_bit);
-    for (i = 0u; i < clen; i++) {
-        g_img[56u + i] = code[i];
-    }
-    return (uint16_t)(56u + clen);
 }
 
 static int write_bytes(const char *path, const uint8_t *buf, size_t len)
@@ -170,11 +86,13 @@ static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len)
 
 static int cmd_build(const char *name, const char *out)
 {
-    uint16_t len = pack_build(name);
+    const wpu_refmod_t *ref = wpu_refmod_find(name);
+    uint16_t len;
     wpu_vm_t vm;
     uint32_t result = 0u;
     int rc;
 
+    len = (ref != NULL) ? wpu_refmod_build(ref, g_img, sizeof(g_img)) : 0u;
     if (len == 0u) {
         fprintf(stderr, "wpu-pack: unknown module '%s' (try: wpu-pack list)\n",
                 name);
@@ -254,12 +172,8 @@ static int cmd_inspect(const char *path)
 
 static int cmd_bad(const char *kind, const char *out)
 {
-    uint16_t len = pack_build("sum");
+    uint16_t len = wpu_refmod_build(&wpu_refmods[0], g_img, sizeof(g_img));
 
-    if (len == 0u || strcmp(kind, "magic") == 0) {
-        if (len == 0u)
-            return 2;
-    }
     if (strcmp(kind, "magic") == 0) {
         g_img[0] ^= 0x01u;
     } else if (strcmp(kind, "crc") == 0) {
@@ -335,11 +249,12 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "list") == 0) {
         size_t i;
-        for (i = 0u; i < sizeof(g_refs) / sizeof(g_refs[0]); i++) {
-            printf("%s id=0x%08lx host_id=%lu cap=0x%08lx\n", g_refs[i].name,
-                   (unsigned long)g_refs[i].module_id,
-                   (unsigned long)g_refs[i].host_id,
-                   (unsigned long)g_refs[i].cap_bit);
+        for (i = 0u; i < sizeof(wpu_refmods) / sizeof(wpu_refmods[0]); i++) {
+            printf("%s id=0x%08lx host_id=%lu cap=0x%08lx\n",
+                   wpu_refmods[i].name,
+                   (unsigned long)wpu_refmods[i].module_id,
+                   (unsigned long)wpu_refmods[i].host_id,
+                   (unsigned long)wpu_refmods[i].cap_bit);
         }
         return 0;
     }

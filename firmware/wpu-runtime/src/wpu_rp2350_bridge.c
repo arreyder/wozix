@@ -125,14 +125,28 @@ static int on_load_begin(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
         return 1;
     }
 
-    /* Deterministic allocation: first empty slot, else round-robin evict. */
+    /* Deterministic allocation (A2-1597): a slot already holding this
+     * module id is replaced in place (no duplicate entries), otherwise
+     * the first empty slot, otherwise round-robin eviction. */
     idx = WPU_BRIDGE_SLOTS;
     for (tries = 0; tries < WPU_BRIDGE_SLOTS; tries++) {
         uint32_t cand = (b->evict_next + tries) % WPU_BRIDGE_SLOTS;
 
-        if (b->slots[cand].len == 0u) {
+        if (b->slots[cand].len != 0u &&
+            b->slots[cand].module_id == wpu_rd32(pl)) {
             idx = cand;
+            clear_slot(b, idx);
             break;
+        }
+    }
+    if (idx == WPU_BRIDGE_SLOTS) {
+        for (tries = 0; tries < WPU_BRIDGE_SLOTS; tries++) {
+            uint32_t cand = (b->evict_next + tries) % WPU_BRIDGE_SLOTS;
+
+            if (b->slots[cand].len == 0u) {
+                idx = cand;
+                break;
+            }
         }
     }
     if (idx == WPU_BRIDGE_SLOTS) {
