@@ -821,6 +821,8 @@ static void test_discovery_and_budget(void)
     plan.capture_lut = 0u;
     plan.bulkio_lut = A2F_BUDGET_BULKIO_LUT;
     plan.bulkio_ff = A2F_BUDGET_BULKIO_FF;
+    plan.reducer_lut = 0u; /* A2-1656 adds the streaming reducer term */
+    plan.reducer_ff = 0u;
     CHECK(a2f_budget_plan_check(&plan) == 1,
           "video+MB+bulkio fits the 10k device (7900)");
     plan.capture_lut = 2500u;

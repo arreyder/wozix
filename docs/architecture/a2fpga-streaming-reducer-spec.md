@@ -1,0 +1,212 @@
+# A2FPGA Proactive Streaming Reducer — Specification v1.0
+
+Status: **HOST model + matched A/B complete (`A2-1656`), RTL unimplemented.**
+The register map below is shared by the executable model
+(`firmware/wpu-fpga/include/a2fpga_reducer.h`, `src/a2fpga_reducer.c`),
+its unit suite (`test/test_a2fpga_reducer.c`, 19,093 checks) and the
+matched benchmark (`test/bench_reducer_ab.c`, `test/run_reducer_bench.sh`).
+
+Owner track: **WPU FPGA P1 — Proactive Streaming Reducer (GitHub #19)**:
+the first measured FPGA *streaming* acceleration, with configurable
+1/2/4 hardware lanes.
+
+## 1. Place in the system
+
+The reducer is the A2FPGA card's second engine, behind the **reserved
+bytes of the bulk-I/O window** (`$C0CC–$C0CF`, `a2fpga-bulkio-spec.md`
+§2). A 4-byte side-port reaches an indexed register file, so the new
+function needs no new decode window and coexists with the A2-1652
+bulk copy engine:
+
+```
+$C0CC EXT_IDX   W: register index 0..0x7F, bit 7 = auto-increment
+                R: 0x52 ("reducer")
+$C0CD EXT_DATA  R/W: indexed register access (auto-increment bumps IDX)
+$C0CE EXT_STAT  R: STATUS mirror (BUSY|DONE|ERR|IRQ|ABORTED)
+$C0CF reserved
+```
+
+The stream is a Main/Aux RAM window (`$0200–$BFFF`) or the LC
+(`$D000–$DFFF`, bank 1, caller-proven), read once, in order. A bus-snoop
+front end (CPU writes into a snooped window) feeds the same lane
+pipeline and is a later wiring of the same contract; the model exposes
+the pipeline through the supported RAM path.
+
+## 2. Lanes
+
+`R_LANES` selects 1, 2 or 4 lanes (codes 0/1/2). The lanes process
+**interleaved positions**: byte at stream position `p` is handled by
+lane `p mod N`. Every reduction here is associative, so the merged
+result is lane-count independent; the per-lane readbacks expose the
+partials for inspection. CRC32/FNV-1a are serial dependencies and always
+run on **lane 0** (`STATUS[5:4]` reports the active lanes, which is 1 for
+hash ops regardless of the config).
+
+The lane stage runs behind the stream FIFO at `A2F_RDC_LANE_*` cycles
+per byte; the wall time of a burst is `max(1, ceil(lane_cost/lanes))`
+cycles per byte — the bus delivers at most one byte per cycle, so
+bus-bound ops (cost 1) gain nothing from extra lanes while histogram,
+match and min/max do.
+
+## 3. Register file (indexed)
+
+| idx | name | R/W | meaning |
+|---|---|---|---|
+| 0x00 | `ID` | RO | 0x52 |
+| 0x01 | `VER` | RO | 0x10 |
+| 0x02 | `CAPS` | RO | HIST, SUM32, MINMAX, MATCH, CRC32, FNV1A, LANES |
+| 0x03 | `CTRL` | W | START, ABORT, IRQ_EN, LC_EN, SRC_AUX |
+| 0x04 | `STATUS` | RO | BUSY, DONE, ERR, CLAMP, IRQ, ABORTED, ACTIVE[5:4] |
+| 0x05 | `ERRCODE` | RO | OP/LEN/RANGE/LC/LANES/GEOM |
+| 0x06 | `OP` | W | HIST/SUM32/MINMAX/MATCH/CRC32/FNV1A |
+| 0x07 | `LANES` | W | 0 = 1, 1 = 2, 2 = 4 |
+| 0x08/09 | `SRC_LO/HI` | W | stream start |
+| 0x0A/0B | `LEN_LO/HI` | W | byte count (1..0xFFFF, clamped to the space) |
+| 0x0C | `PATLEN` | W | 1..4 for MATCH |
+| 0x0D..10 | `PAT0..3` | W | pattern bytes (oldest first) |
+| 0x11..14 | `MASK0..3` | W | 0xFF exact, 0x00 wildcard, else bit mask |
+| 0x15 | `LANE_SEL` | W | lane for the per-lane readbacks |
+| 0x16/17 | `MOVED_LO/HI` | RO | bytes consumed |
+| 0x18 | `HIST_IDX` | W | bin 0..255 (selected lane) |
+| 0x19/1A | `HIST_LO/HI` | RO | bin value, 16-bit saturating |
+| 0x1B | `LANE_SUM` | RO | 4 bytes LE (selected lane) |
+| 0x1F/20 | `LANE_MIN/MAX` | RO | selected lane |
+| 0x21/25 | `LANE_MINIDX/MAXIDX` | RO | 4 bytes |
+| 0x29/2D | `LANE_MATCH/HASH` | RO | 4 bytes |
+| 0x31 | `TOTAL_SUM` | RO | merged, 4 bytes |
+| 0x35/36 | `TOTAL_MIN/MAX` | RO | merged |
+| 0x37/3B | `TOTAL_MINIDX/MAXIDX` | RO | first occurrence, merged |
+| 0x3F | `TOTAL_MATCH` | RO | merged, 4 bytes |
+| 0x43 | `IRQ_ACK` | W | write 1 clears STATUS.IRQ |
+
+Multi-byte values are little-endian over consecutive indices, so the
+driver sets `EXT_IDX | 0x80` once and bursts `EXT_DATA` reads.
+
+## 4. Operations
+
+* **HIST** — 16-bit saturating per-lane bins (the driver merges lanes in
+  software when it wants a whole-stream histogram; the unit suite proves
+  the lane bins sum to the whole-stream oracle).
+* **SUM32** — per-lane 32-bit sums, merged with carries.
+* **MINMAX** — minimum and maximum byte with their **first occurrence**
+  stream indices, per lane and merged (ties resolved to the earliest
+  index).
+* **MATCH** — masked 1..4-byte pattern count. Every start position
+  `p = 0..len-patlen` is evaluated (overlapping counts, e.g. `"aa"` in
+  `"aaaaa"` counts 4); the mask compares bitwise,
+  `(b & mask) == (pat & mask)`. This is the `wc -l` (`'\n'`) /
+  `grep -c` (pattern) primitive.
+* **CRC32** — IEEE 802.3 reflected polynomial, seeded 0 = fresh digest
+  (`a2f_crc32` semantics), lane 0.
+* **FNV1A** — FNV-1a 32-bit, offset basis `0x811C9DC5`, lane 0.
+
+Errors are decided at `START` before the first bus cycle (no partial
+output): bad op/lane code/zero length/pattern length, an operand outside
+its space, an LC address without `LC_EN`, or an LC bank mismatch (read
+at the save phase, before any byte).
+
+## 5. Main/Aux/LC/IRQ safety
+
+The reducer is **read-only**; it never writes data RAM, never touches
+RAMWRT or the LC switches. Its choreography is the bulk engine's,
+reduced:
+
+1. At `START` it reads `RDRAMRD` (`$C013`) and `RD80STORE` (`$C018`)
+   (plus `RDLCBNK2` for an LC source) and forces 80STORE off with a
+   write to `$C000`.
+2. It sets RAMRD once (`$C002`/`$C003`) if the stream space needs it,
+   reads the window in 64-byte bursts (`A2F_RDC_T_BURST` grant overhead
+   each), and restores the saved RAMRD and 80STORE state at `DONE`.
+3. An LC source requires `LC_EN` and bank 1 (`RDLCBNK2` bit 7 clear);
+   the engine never switches the LC.
+4. The waiting CPU must execute from `$D000–$FFFF` (the driver polls
+   `EXT_IDX = STATUS` and reads `EXT_DATA`, both I/O; a Main-RAM poll
+   loop would fetch the wrong bank while RAMRD is engine-owned).
+5. Bursts bound IRQ deferral (one grant turnaround per 64 bytes); ABORT
+   stops at a byte boundary and restores the switches.
+
+## 6. Cycle model and measured A/B
+
+One cycle = one PHI2 cycle at 1.023 MHz. Constants live in
+`a2fpga_reducer.h`:
+
+| item | cycles |
+|---|---:|
+| `START` → first action | 12 |
+| status save (RAMRD + 80STORE, +1 for LC) | 2 (+1) |
+| force 80STORE off | 1 |
+| RAMRD set / restore | 1 / 1 |
+| per 64-byte burst | 4 |
+| per byte | `max(1, ceil(lane_cost/lanes))` |
+| lane costs | HIST 3, MATCH 2, MINMAX 2, SUM32 1, CRC 1, FNV 1 |
+| `DONE` visible | 6 |
+
+`make -C firmware/wpu-fpga bench` runs the matched A/B (hand-assembled
+65C02 loops on vrEmu6502 vs the model through a real indexed-port MMIO
+driver, results bit-identical to the software and the C oracle):
+
+| op | n | 65C02 SW | reducer (1 lane) | reducer (2/4 lanes) | best speedup | N\* |
+|---|---:|---:|---:|---:|---:|---:|
+| sum32 | 4096 | 100,630 | 4,598 | 4,598 | 21.9× | 3.9 B |
+| freq (1-byte) | 4096 | 78,190 | 8,722 | 4,626 | 16.9× | ~6.6 B |
+| linecount | 4096 | 74,078 | 8,722 | 4,626 | 16.0× | ~7.0 B |
+| minmax | 4096 | 95,303 | 8,658 | 4,562 | 20.9× | 1.8 B |
+| crc32 | 4096 | 242,022 | 4,598 | 4,598 | 52.6× | 0.7 B |
+| sum32 | 256 | 6,372 | 518 | 518 | 12.3× | — |
+| minmax | 64 | 1,658 | 342 | 278 | 5.96× | — |
+
+The wall cost per case is the driver's MMIO setup + poll (188–252 CPU
+cycles, 12–14 indexed register accesses at ~14 cycles each) plus the
+engine's stream time; a 4,096-byte stream is 4,374 engine cycles at
+1.06 cyc/B. Break-even `N* = (hw_fixed − sw_fixed)/(sw_slope −
+hw_slope)`: 0.7–7.0 B for every op, so **every size measured (64 B and
+up) wins**, and the lane count only matters for the 2–3 cyc/B ops
+(freq/linecount/minmax: ~1.9× from 1 to 2 lanes at 4,096 B; sum32/CRC
+are bus-bound). The `a2emu65` cross-check runs the same CRC32 image in
+both tools and matches exactly (15,254 = 15,254 cycles).
+
+## 7. Fabric budget (10k reference vs 12k expansion)
+
+Costs: base 900 LUT + 300 FF, per lane 550 LUT + 64 FF
+(`a2f_reducer_lut_for_lanes()`); the A2-1652 terms stay
+video 3,500 + Mockingboard 1,500 + bulkio 2,900.
+
+| configuration | LUT total | 10k | 12k |
+|---|---:|:---:|:---:|
+| bulkio + reducer 1 lane | 9,350 | ships | ships |
+| bulkio + reducer 2 lanes | 9,900 | ships | ships |
+| bulkio + reducer 4 lanes | 11,000 | **no** | ships |
+| reducer 1/2/4 lanes, no bulkio | 5,850/6,400/7,500 | ships | ships |
+| bulkio + trace + reducer 1 lane | 11,850 | **no** | ships |
+| bulkio + trace + reducer 4 lanes | 13,500 | **no** | **no** |
+
+`a2f_budget_plan_check()` (bulkio) now sums the `reducer_lut` term, and
+`a2f_reducer_budget_check()` fills the plan for the matrix above: the
+10k reference device ships the reducer up to **2 lanes beside bulkio**,
+4 lanes requires the **12k expansion**, and the passive trace core
+cannot coexist with both engines on 10k. `[bench]` to confirm the real
+LUT report on the physical card.
+
+## 8. Discovery and fallback
+
+Probe `EXT_IDX` = 0x52 / `EXT_DATA` at `R_ID`, `R_VER`, `R_CAPS`, or
+the `SYS_KSTAT` capability bit convention; when absent or when
+`maux_offload_enabled()` is 0 (`WOZIX_NO_OFFLOAD=1` /
+`WOZIX_OFFLOAD=0`), the caller runs the pure 65C02 loop it already has
+(the benchmark's software side is exactly that class: sum32 ~24.5,
+freq/linecount ~19, minmax ~23, CRC32 byte-table ~59 cycles per byte).
+
+## 9. Integration and evidence
+
+1. Kernel/tool hooks (separate assignment): `wc -l`, `grep -c`, byte
+   sums, `cksum`'s CRC32 and min/max scans can all ask for the reducer
+   and fall back per the discovery rule.
+2. The register/command contract is the executable model: RTL is done
+   when the card's byte stream and per-lane readbacks match the model
+   for the unit matrix and one physical run matches the bench table.
+3. `[bench]` items: real grant latency per burst, snoop-window wiring,
+   and the LUT report for the lane configurations.
+4. Evidence: `firmware/wpu-fpga/{include,src}/a2fpga_reducer.*`,
+   `test/test_a2fpga_reducer.c` (19,093 checks plain + ASan/UBSan),
+   `test/bench_reducer_ab.c` + `test/run_reducer_bench.sh` (reproducible
+   ×2, a2emu65 cross-check), `reports/agent-8/A2-1656.md`.

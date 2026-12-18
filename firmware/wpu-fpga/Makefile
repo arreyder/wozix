@@ -21,6 +21,14 @@ BULKIO_SRC := src/a2fpga_bulkio.c
 BULKIO_HDR := include/a2fpga_bulkio.h
 BULKIO_TEST := test/test_a2fpga_bulkio.c
 BENCH_SRC  := test/bench_bulkio_ab.c
+
+# A2-1656 streaming reducer
+RDC_SRC   := src/a2fpga_reducer.c
+RDC_HDR   := include/a2fpga_reducer.h
+RDC_TEST  := test/test_a2fpga_reducer.c
+RDC_BENCH := test/bench_reducer_ab.c
+TRACE_SRC := src/a2fpga_capture.c src/a2fpga_replay.c
+HARNESS_HDR := test/bench_harness.h
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
 .PHONY: all test test-asan bench clean
@@ -28,26 +36,30 @@ A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 all: test
 
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
-      build/test_bulkio
+      build/test_bulkio build/test_reducer
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
 	./build/test_bulkio
+	./build/test_reducer
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
-           build/a2trace_asan build/test_bulkio_asan
+           build/a2trace_asan build/test_bulkio_asan build/test_reducer_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bulkio_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_reducer_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # Matched A/B cycle benchmark (vrEmu6502 vs the bulkio model), run twice
 # for reproducibility and under ASan/UBSan; cross-checks a2emu65 when the
 # tool is on PATH.
-bench: build/bench_bulkio build/bench_bulkio_asan
+bench: build/bench_bulkio build/bench_bulkio_asan build/bench_reducer \
+       build/bench_reducer_asan
 	sh test/run_bulkio_bench.sh ./build/bench_bulkio ./build/bench_bulkio_asan $(A2EMU65)
+	sh test/run_reducer_bench.sh ./build/bench_reducer ./build/bench_reducer_asan $(A2EMU65)
 
 build/test_bulkio: $(BULKIO_SRC) $(BULKIO_TEST) $(BULKIO_HDR)
 	mkdir -p build
@@ -66,6 +78,26 @@ build/bench_bulkio_asan: $(BULKIO_SRC) $(BENCH_SRC) build/vrEmu6502_asan.o $(BUL
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -I$(VENDOR_DIR) -o $@ $(BULKIO_SRC) $(BENCH_SRC) \
 	    build/vrEmu6502_asan.o
+
+build/test_reducer: $(RDC_SRC) $(TRACE_SRC) $(RDC_TEST) $(RDC_HDR) $(BULKIO_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_TEST)
+
+build/test_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(RDC_TEST) $(RDC_HDR) $(BULKIO_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_TEST)
+
+build/bench_reducer: $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_BENCH) \
+                     $(HARNESS_HDR) build/vrEmu6502.o $(RDC_HDR) $(BULKIO_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Itest -I$(VENDOR_DIR) -o $@ $(RDC_SRC) $(TRACE_SRC) \
+	    $(BULKIO_SRC) $(RDC_BENCH) build/vrEmu6502.o
+
+build/bench_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_BENCH) \
+                          $(HARNESS_HDR) build/vrEmu6502_asan.o $(RDC_HDR) $(BULKIO_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -Itest -I$(VENDOR_DIR) -o $@ $(RDC_SRC) $(TRACE_SRC) \
+	    $(BULKIO_SRC) $(RDC_BENCH) build/vrEmu6502_asan.o
 
 build/vrEmu6502.o: $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h
 	mkdir -p build
