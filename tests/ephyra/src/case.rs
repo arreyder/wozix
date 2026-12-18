@@ -37,6 +37,8 @@
 //   woc -> wpu_output_ceiling_isolation_contract (A2-1830)
 //   wob -> wpu_output_ceiling_boundary_isolation_contract (A2-1843)
 //   abm -> cogs_ab_scorer_manifest_contract (A2-1843)
+//   fop -> fpga_observability_polarity_contract (A2-1849)
+//   csf -> cogs_sha256_frame_cap_contract (A2-1849)
 //   wsa -> wpu_slot_addr_abi_contract (A2-1838)
 //   frp -> fpga_rw_polarity_observability_contract (A2-1838)
 // --------------------------------------------------------------------------
@@ -27723,3 +27725,152 @@ fn mutate_abm(c: &AbmCase, g: &mut Source) -> AbmCase {
 }
 pub fn abm_gen() -> impl ephyra::Gen<Value = AbmCase> { gen_abm.with_shrink(shrink_abm).with_mutate(mutate_abm).boxed() }
 pub fn abm_shrink_candidates(c: &AbmCase) -> Vec<AbmCase> { let mut v = Vec::new(); let _ = shrink_abm(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const FOP_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FopInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl FopInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FopCase { pub inputs: Vec<FopInput> }
+impl FopCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > FOP_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 3,
+                1 => i.p0 <= 3,
+                2 => i.p0 <= 3,
+                3 => i.p0 <= 1,
+                4 => i.p0 <= 3,
+                5 => i.p0 <= 1,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn fop_witness_inputs() -> Vec<FopInput> {
+    let mut v = Vec::new();
+    for p0 in 0..4u32 { v.push(FopInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(FopInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(FopInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(FopInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(FopInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(FopInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(FopInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn fop_input(g: &mut Source) -> FopInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 | 1 | 2 | 4 => FopInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        _ => FopInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_fop(g: &mut Source) -> FopCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = fop_witness_inputs(); } else {
+        let n = g.int(1u32..=FOP_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(fop_input(g)); }
+    }
+    inputs.truncate(FOP_MAX_INPUTS);
+    let c = FopCase { inputs };
+    if c.in_support() { c } else { FopCase { inputs: fop_witness_inputs() } }
+}
+fn shrink_fop(c: &FopCase, visitor: &mut dyn FnMut(FopCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: FopCase, visitor: &mut dyn FnMut(FopCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_fop(c: &FopCase, g: &mut Source) -> FopCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = fop_input(g); }
+    else if m.inputs.len() < FOP_MAX_INPUTS { m.inputs.push(fop_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn fop_gen() -> impl ephyra::Gen<Value = FopCase> { gen_fop.with_shrink(shrink_fop).with_mutate(mutate_fop).boxed() }
+pub fn fop_shrink_candidates(c: &FopCase) -> Vec<FopCase> { let mut v = Vec::new(); let _ = shrink_fop(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const CSF_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsfInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl CsfInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsfCase { pub inputs: Vec<CsfInput> }
+impl CsfCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > CSF_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 5,
+                1 => i.p0 <= 6,
+                2 => i.p0 <= 4,
+                3 => i.p0 <= 2,
+                4 => i.p0 <= 2,
+                5 => i.p0 <= 1,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn csf_witness_inputs() -> Vec<CsfInput> {
+    let mut v = Vec::new();
+    for p0 in 0..6u32 { v.push(CsfInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..7u32 { v.push(CsfInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(CsfInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(CsfInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(CsfInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(CsfInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(CsfInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn csf_input(g: &mut Source) -> CsfInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => CsfInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        1 => CsfInput::new(k, g.int(0u32..=6), 0, 0, 0),
+        2 => CsfInput::new(k, g.int(0u32..=4), 0, 0, 0),
+        3 | 4 => CsfInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => CsfInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_csf(g: &mut Source) -> CsfCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = csf_witness_inputs(); } else {
+        let n = g.int(1u32..=CSF_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(csf_input(g)); }
+    }
+    inputs.truncate(CSF_MAX_INPUTS);
+    let c = CsfCase { inputs };
+    if c.in_support() { c } else { CsfCase { inputs: csf_witness_inputs() } }
+}
+fn shrink_csf(c: &CsfCase, visitor: &mut dyn FnMut(CsfCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: CsfCase, visitor: &mut dyn FnMut(CsfCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_csf(c: &CsfCase, g: &mut Source) -> CsfCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = csf_input(g); }
+    else if m.inputs.len() < CSF_MAX_INPUTS { m.inputs.push(csf_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn csf_gen() -> impl ephyra::Gen<Value = CsfCase> { gen_csf.with_shrink(shrink_csf).with_mutate(mutate_csf).boxed() }
+pub fn csf_shrink_candidates(c: &CsfCase) -> Vec<CsfCase> { let mut v = Vec::new(); let _ = shrink_csf(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

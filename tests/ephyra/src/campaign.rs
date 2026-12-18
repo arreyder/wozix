@@ -150,7 +150,7 @@ use crate::case::{
     JqrCase, jqr_gen,
     Fd3Case, fd3_gen,
     Kd6Case, kd6_gen,
-    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen,
+    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen, FopCase, fop_gen, CsfCase, csf_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2163,6 +2163,8 @@ find_arms! {
     "fpga_rw_polarity_observability_contract" => frp_gen(), FrpCase, crate::fpga_rw_polarity_observability::run_frp_clean;
     "wpu_output_ceiling_boundary_isolation_contract" => wob_gen(), WobCase, crate::wpu_output_ceiling_boundary::run_wob_clean;
     "cogs_ab_scorer_manifest_contract" => abm_gen(), AbmCase, crate::cogs_ab_scorer_manifest::run_abm_clean;
+    "fpga_observability_polarity_contract" => fop_gen(), FopCase, crate::fpga_observability_polarity::run_fop_clean;
+    "cogs_sha256_frame_cap_contract" => csf_gen(), CsfCase, crate::cogs_sha256_frame_cap::run_csf_clean;
     "wpu_slot_addr_abi_contract" => wsa_gen(), WsaCase, crate::wpu_slot_addr_abi::run_wsa_clean;
     "fpga_rw_polarity_observability_contract" => frp_gen(), FrpCase, crate::fpga_rw_polarity_observability::run_frp_clean;
 }
@@ -4923,7 +4925,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 179] = [
+const SLICES: [(&str, SliceFn); 181] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5103,6 +5105,8 @@ const SLICES: [(&str, SliceFn); 179] = [
     ("fpga_rw_polarity_observability_contract", run_frp_slice),
     ("wpu_output_ceiling_boundary_isolation_contract", run_wob_slice),
     ("cogs_ab_scorer_manifest_contract", run_abm_slice),
+    ("fpga_observability_polarity_contract", run_fop_slice),
+    ("cogs_sha256_frame_cap_contract", run_csf_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -11543,6 +11547,94 @@ fn run_wob_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("wpu_output_ceiling_boundary_isolation_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+
+
+fn run_fop_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<FopCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_fpga_observability_polarity_contract", seed, budget), fop_gen(), |case: FopCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("fop_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::fpga_observability_polarity::run_fop_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::fpga_observability_polarity::fop_witness_case());
+    let modes = crate::fpga_observability_polarity::FOP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::fpga_observability_polarity::run_fop(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::fpga_observability_polarity::run_fop(c, crate::fpga_observability_polarity::FopMut::Clean),
+            crate::fpga_observability_polarity::run_fop(c, crate::fpga_observability_polarity::FopMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("fpga_observability_polarity_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_csf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<CsfCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cogs_sha256_frame_cap_contract", seed, budget), csf_gen(), |case: CsfCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("csf_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cogs_sha256_frame_cap::run_csf_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::cogs_sha256_frame_cap::csf_witness_case());
+    let modes = crate::cogs_sha256_frame_cap::CSF_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cogs_sha256_frame_cap::run_csf(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cogs_sha256_frame_cap::run_csf(c, crate::cogs_sha256_frame_cap::CsfMut::Clean),
+            crate::cogs_sha256_frame_cap::run_csf(c, crate::cogs_sha256_frame_cap::CsfMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("cogs_sha256_frame_cap_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
 
 fn run_abm_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

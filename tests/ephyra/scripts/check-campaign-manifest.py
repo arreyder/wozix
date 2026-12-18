@@ -82,6 +82,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "woz0_ps1_profile_contract", "wpu_output_ceiling_isolation_contract",
                      "wpu_slot_addr_abi_contract", "fpga_rw_polarity_observability_contract",
                      "wpu_output_ceiling_boundary_isolation_contract", "cogs_ab_scorer_manifest_contract",
+                     "fpga_observability_polarity_contract", "cogs_sha256_frame_cap_contract",
                      "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 
