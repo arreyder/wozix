@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "a2mux_core.h"
+#include "a2mux_session.h"
 
 static int checks, fails;
 
@@ -53,8 +54,9 @@ static enum a2mux_action feed_str(struct a2mux_core *c, const char *s,
 int main(void)
 {
     struct a2mux_core c;
-    struct a2mux_ring r;
+    struct a2mux_tail r;
     unsigned char outb = 0;
+    unsigned char rb[8];
     unsigned char prefix = 0;
     int arg = -1, i;
 
@@ -94,6 +96,7 @@ int main(void)
     check(feed_str(&c, "\x01" "p", 0) == A2MUX_ACT_PREV, "^A p prev");
     check(feed_str(&c, "\x01" "w", 0) == A2MUX_ACT_LIST, "^A w list");
     check(feed_str(&c, "\x01" "?", 0) == A2MUX_ACT_HELP, "^A ? help");
+    check(feed_str(&c, "\x01" "d", 0) == A2MUX_ACT_DETACH, "^A d detach");
     check(feed_str(&c, "\x01" "2", &arg) == A2MUX_ACT_SWITCH && arg == 2,
           "^A 2 switch arg=2");
     check(feed_str(&c, "\x01" "0", &arg) == A2MUX_ACT_SWITCH && arg == 0,
@@ -151,33 +154,124 @@ int main(void)
     /* freed slots are reused first-fit */
     check(a2mux_add(&c) == 0, "slot reuse after drain");
 
-    /* ---- ring buffering ---- */
+    /* ---- redraw tail buffering (A2-1575: keep recent, drop oldest) ---- */
     memset(&r, 0, sizeof(r));
-    check(a2mux_ring_len(&r) == 0, "ring starts empty");
-    check(a2mux_ring_pop(&r, &outb) == 0, "pop empty ring");
-    check(a2mux_ring_push(&r, 'a') == 1 && a2mux_ring_push(&r, 'b') == 1,
-          "ring push");
-    check(a2mux_ring_pop(&r, &outb) == 1 && outb == 'a', "ring FIFO first");
-    check(a2mux_ring_pop(&r, &outb) == 1 && outb == 'b', "ring FIFO second");
-    check(a2mux_ring_pop(&r, &outb) == 0, "ring drained");
-    /* wraparound preserves order */
-    for (i = 0; i < A2MUX_RING_SIZE; i++)
-        (void)a2mux_ring_push(&r, (unsigned char)i);
-    check(a2mux_ring_len(&r) == A2MUX_RING_SIZE, "ring full at capacity");
-    check(a2mux_ring_push(&r, 0xEE) == 0, "ring full drops newest");
-    check(a2mux_ring_len(&r) == A2MUX_RING_SIZE, "ring len stays at capacity");
-    check(a2mux_ring_pop(&r, &outb) == 1 && outb == 0, "ring oldest byte 0");
-    check(a2mux_ring_push(&r, 0xEE) == 1, "push after pop wraps");
-    for (i = 1; i < A2MUX_RING_SIZE; i++) {
-        if (a2mux_ring_pop(&r, &outb) != 1 || outb != (unsigned char)i)
+    check(a2mux_tail_len(&r) == 0, "tail starts empty");
+    check(a2mux_tail_pop(&r, &outb) == 0, "pop empty tail");
+    check(a2mux_tail_push(&r, 'a') == 1 && a2mux_tail_push(&r, 'b') == 1,
+          "tail push");
+    check(a2mux_tail_pop(&r, &outb) == 1 && outb == 'a', "tail FIFO first");
+    check(a2mux_tail_pop(&r, &outb) == 1 && outb == 'b', "tail FIFO second");
+    check(a2mux_tail_pop(&r, &outb) == 0, "tail drained");
+    /* overrun keeps the newest A2MUX_TAIL_SIZE bytes in order */
+    for (i = 0; i < A2MUX_TAIL_SIZE + 5; i++)
+        (void)a2mux_tail_push(&r, (unsigned char)i);
+    check(a2mux_tail_len(&r) == A2MUX_TAIL_SIZE, "tail full at capacity");
+    check(a2mux_tail_pop(&r, &outb) == 1 && outb == 5,
+          "tail dropped the 5 oldest bytes");
+    for (i = 1; i < A2MUX_TAIL_SIZE; i++) {
+        if (a2mux_tail_pop(&r, &outb) != 1 || outb != (unsigned char)(i + 5))
             break;
     }
-    check(i == A2MUX_RING_SIZE, "ring order preserved across wrap");
-    check(a2mux_ring_pop(&r, &outb) == 1 && outb == 0xEE,
-          "ring wrapped byte last");
-    a2mux_ring_clear(&r);
-    check(a2mux_ring_len(&r) == 0 && a2mux_ring_pop(&r, &outb) == 0,
-          "ring clear empties");
+    check(i == A2MUX_TAIL_SIZE, "tail order preserved across overrun");
+    /* replay is non-consuming, oldest-first, bounded by max */
+    a2mux_tail_clear(&r);
+    for (i = 0; i < 5; i++)
+        (void)a2mux_tail_push(&r, (unsigned char)('A' + i));
+    check(a2mux_tail_replay(&r, rb, sizeof(rb)) == 5 &&
+          !memcmp(rb, "ABCDE", 5), "tail replay oldest-first");
+    check(a2mux_tail_len(&r) == 5, "tail replay does not consume");
+    check(a2mux_tail_replay(&r, rb, 3) == 3 && !memcmp(rb, "ABC", 3),
+          "tail replay bounded by max");
+    check(a2mux_tail_replay(&r, rb, 0) == 0, "tail replay zero max");
+    a2mux_tail_clear(&r);
+    check(a2mux_tail_len(&r) == 0 && a2mux_tail_pop(&r, &outb) == 0,
+          "tail clear empties");
+
+    /* ---- session name validation and record round-trip (A2-1575) ---- */
+    check(a2mux_name_ok("main"), "name main ok");
+    check(a2mux_name_ok("a.b-c_D9"), "name charset ok");
+    check(!a2mux_name_ok(""), "empty name rejected");
+    check(!a2mux_name_ok("a/b"), "slash rejected");
+    check(a2mux_name_ok("..") == 1, "dots alone are still a valid name");
+    check(!a2mux_name_ok("has space"), "space rejected");
+    check(!a2mux_name_ok("0123456789abcdef"), "16-char name rejected");
+    check(a2mux_name_ok("0123456789abcde"), "15-char name ok");
+    {
+        char path[64];
+
+        check(a2mux_sess_path("main", path, sizeof path) == 0 &&
+              !strcmp(path, "/var/run/a2mux/main"), "session path");
+        check(a2mux_sess_path("a/b", path, sizeof path) < 0,
+              "session path rejects slash");
+        check(a2mux_sess_path("main", path, 8) < 0, "session path small buf");
+    }
+    {
+        struct a2mux_sess s, t;
+        char line[A2MUX_SESS_LINE_MAX];
+        int n;
+
+        strcpy(s.name, "main");
+        s.pid = 4321;
+        s.pair = 0;
+        s.nwin = 2;
+        s.attached = 0;
+        n = a2mux_sess_encode(&s, line, sizeof line);
+        check(n > 0 && !strcmp(line, "A2MUX1 main 4321 0 2 D\n"),
+              "session record encode");
+        check(a2mux_sess_decode(line, &t) == 0 &&
+              !strcmp(t.name, "main") && t.pid == 4321 && t.pair == 0 &&
+              t.nwin == 2 && t.attached == 0, "session record decode");
+        s.attached = 1;
+        s.nwin = 3;
+        s.pair = 2;
+        (void)a2mux_sess_encode(&s, line, sizeof line);
+        check(a2mux_sess_decode(line, &t) == 0 && t.attached == 1 &&
+              t.nwin == 3 && t.pair == 2, "session decode attached");
+        check(a2mux_sess_decode("A2MUX1 x 1 0 1 D\n", &t) == 0 &&
+              !strcmp(t.name, "x"), "short name decodes");
+        check(a2mux_sess_decode("A2MUX1 main 4321 0 2 D", &t) == 0,
+              "decode tolerates no trailing newline");
+        check(a2mux_sess_decode("A2MUX1 main 4321 0 2 X\n", &t) < 0,
+              "bad status rejected");
+        check(a2mux_sess_decode("A2MUX1 main 4321 0\n", &t) < 0,
+              "missing field rejected");
+        check(a2mux_sess_decode("A2MUX1 main x 0 2 D\n", &t) < 0,
+              "non-numeric field rejected");
+        check(a2mux_sess_decode("A2MUX0 main 1 0 1 D\n", &t) < 0,
+              "wrong magic rejected");
+        check(a2mux_sess_decode("A2MUX1 ma/in 1 0 1 D\n", &t) < 0,
+              "bad name in record rejected");
+        check(a2mux_sess_encode(&s, line, 8) < 0, "encode small buf rejected");
+    }
+
+    /* ---- attach handshake DFA ---- */
+    {
+        struct a2mux_hs h;
+        const char *mg = A2MUX_ATTACH_MAGIC;
+        unsigned sw = 0;
+        int k;
+
+        a2mux_hs_init(&h);
+        for (k = 0; k < A2MUX_ATTACH_MAGIC_LEN; k++)
+            check(a2mux_hs_feed(&h, (unsigned char)mg[k], &sw) == 1 &&
+                  sw == 0, k == A2MUX_ATTACH_MAGIC_LEN - 1 ?
+                  "handshake completes" : "handshake byte consumed");
+        check(h.state == A2MUX_HS_DONE, "handshake DONE state");
+        /* once done, further bytes are data */
+        check(a2mux_hs_feed(&h, 'x', &sw) == 0, "post-handshake byte is data");
+        /* a false start mid-magic reports the swallowed prefix */
+        a2mux_hs_init(&h);
+        check(a2mux_hs_feed(&h, 'A', &sw) == 1, "false start: A matches");
+        check(a2mux_hs_feed(&h, 'Z', &sw) == 0 && sw == 1,
+              "false start reports 1 swallowed");
+        check(a2mux_hs_feed(&h, 'A', &sw) == 1 && sw == 0,
+              "DFA resets and rematches");
+        /* a first byte that is not the magic is plain data */
+        a2mux_hs_init(&h);
+        check(a2mux_hs_feed(&h, 'q', &sw) == 0 && sw == 0,
+              "non-magic first byte is data");
+    }
 
     printf("a2mux_host_test: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;

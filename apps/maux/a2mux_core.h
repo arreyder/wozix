@@ -1,10 +1,10 @@
 /* a2mux_core.h -- pure prefix-key state machine, window bookkeeping
- * and per-window output ring for a2mux (A2-1550 Phase 1), so the
- * whole multiplexer logic runs in host tests with no PTY, poll or
- * spawn. The guest main (a2mux.c) owns fds/pids/processes and maps
- * core window indices to them; this header owns only decisions:
- * which bytes forward to the active window, which prefix commands
- * fire, which window is active, and what background output is
+ * and per-window redraw tail for a2mux (A2-1550 Phase 1, A2-1575
+ * Phase 2), so the whole multiplexer logic runs in host tests with no
+ * PTY, poll or spawn. The guest main (a2mux.c) owns fds/pids/processes
+ * and maps core window indices to them; this header owns only
+ * decisions: which bytes forward to the active window, which prefix
+ * commands fire, which window is active, and what background output is
  * buffered while a window is not active.
  *
  * Prefix protocol (tmux/screen style, default ^A):
@@ -13,6 +13,7 @@
  *   <prefix> 0..3     switch to window N (no-op if not alive)
  *   <prefix> w        list windows (guest renders status line)
  *   <prefix> ?        help (guest renders help text)
+ *   <prefix> d        detach (Phase 2; guest drops the client, server stays)
  *   <prefix> <prefix> send one literal prefix byte to the window
  *   <prefix> <other>  swallowed (never forwarded)
  * A trailing <prefix> at end of a read chunk stays pending and
@@ -21,7 +22,7 @@
 #define MAUX_A2MUX_CORE_H
 
 #define A2MUX_MAXWIN 4          /* PTY_PAIRS bound (sdk <pty.h>) */
-#define A2MUX_RING_SIZE 256     /* per-window background output ring */
+#define A2MUX_TAIL_SIZE 1024    /* per-window redraw tail (A2-1575) */
 
 enum a2mux_action {
     A2MUX_ACT_NONE = 0,         /* swallowed / prefix consumed */
@@ -31,7 +32,8 @@ enum a2mux_action {
     A2MUX_ACT_PREV,
     A2MUX_ACT_SWITCH,           /* *arg is the requested index */
     A2MUX_ACT_LIST,
-    A2MUX_ACT_HELP
+    A2MUX_ACT_HELP,
+    A2MUX_ACT_DETACH            /* Phase 2: leave the server running */
 };
 
 struct a2mux_core {
@@ -42,15 +44,17 @@ struct a2mux_core {
     unsigned char alive[A2MUX_MAXWIN];
 };
 
-/* Background-output ring for one inactive window. FIFO; when full
- * the newest byte is dropped (push returns 0) so a chatty
- * background window can never grow memory or stall the relay.
+/* Redraw tail for one window. A2-1575: keep the *most recent* bytes
+ * (drop the oldest when full) rather than the oldest, so switching a
+ * window in or reattaching replays the output the user just missed
+ * instead of a stale prefix. A chatty background window still cannot
+ * grow memory or stall the relay: push always succeeds in O(1).
  * Declare these at file scope in the guest (static), never as
  * large locals (cc65 256-byte soft-stack wall). */
-struct a2mux_ring {
-    unsigned char buf[A2MUX_RING_SIZE];
+struct a2mux_tail {
+    unsigned char buf[A2MUX_TAIL_SIZE];
     unsigned head;              /* next write position */
-    unsigned count;             /* bytes stored, <= A2MUX_RING_SIZE */
+    unsigned count;             /* bytes stored, <= A2MUX_TAIL_SIZE */
 };
 
 static __attribute__((unused)) void a2mux_init(struct a2mux_core *c,
@@ -200,6 +204,8 @@ a2mux_feed(struct a2mux_core *c, unsigned char byte, int *arg)
             return A2MUX_ACT_LIST;
         case '?':
             return A2MUX_ACT_HELP;
+        case 'd':
+            return A2MUX_ACT_DETACH;
         default:
             if (b >= '0' && b < '0' + A2MUX_MAXWIN) {
                 if (arg)
@@ -218,42 +224,74 @@ a2mux_feed(struct a2mux_core *c, unsigned char byte, int *arg)
     return A2MUX_ACT_FORWARD;
 }
 
-static __attribute__((unused)) void a2mux_ring_clear(struct a2mux_ring *r)
+static __attribute__((unused)) void a2mux_tail_clear(struct a2mux_tail *r)
 {
     r->head = 0;
     r->count = 0;
 }
 
-/* Append one byte; returns 1 stored, 0 dropped (ring full). */
-static __attribute__((unused)) int a2mux_ring_push(struct a2mux_ring *r,
+/* Append one byte, dropping the oldest when the tail is full; always
+ * stores the new byte (returns 1) so the recent output is kept. */
+static __attribute__((unused)) int a2mux_tail_push(struct a2mux_tail *r,
                                                    unsigned char byte)
 {
-    if (r->count >= A2MUX_RING_SIZE)
-        return 0;
     r->buf[r->head] = byte;
-    r->head = (r->head + 1) % A2MUX_RING_SIZE;
-    r->count++;
+    r->head = (r->head + 1) % A2MUX_TAIL_SIZE;
+    if (r->count < A2MUX_TAIL_SIZE)
+        r->count++;
     return 1;
 }
 
 /* Pop the oldest byte into *out; returns 1 popped, 0 empty. */
-static __attribute__((unused)) int a2mux_ring_pop(struct a2mux_ring *r,
+static __attribute__((unused)) int a2mux_tail_pop(struct a2mux_tail *r,
                                                   unsigned char *out)
 {
     unsigned tail;
 
     if (r->count == 0)
         return 0;
-    tail = (r->head + A2MUX_RING_SIZE - r->count) % A2MUX_RING_SIZE;
+    tail = (r->head + A2MUX_TAIL_SIZE - r->count) % A2MUX_TAIL_SIZE;
     *out = r->buf[tail];
     r->count--;
     return 1;
 }
 
 static __attribute__((unused)) unsigned
-a2mux_ring_len(const struct a2mux_ring *r)
+ a2mux_tail_len(const struct a2mux_tail *r)
 {
     return r->count;
+}
+
+/* Copy the stored bytes oldest-first into out (up to max) without
+ * consuming them, for a switch-in or reattach redraw. Returns the
+ * number copied. */
+static __attribute__((unused)) unsigned
+a2mux_tail_replay(const struct a2mux_tail *r, unsigned char *out, unsigned max)
+{
+    unsigned tail, n, i;
+
+    n = r->count < max ? r->count : max;
+    if (!n)
+        return 0;
+    tail = (r->head + A2MUX_TAIL_SIZE - r->count) % A2MUX_TAIL_SIZE;
+    for (i = 0; i < n; i++)
+        out[i] = r->buf[(tail + i) % A2MUX_TAIL_SIZE];
+    return n;
+}
+
+/* Read the i'th stored byte (0 = oldest) without consuming. Returns
+ * 1, or 0 when i >= the stored count. Lets a caller replay a tail
+ * larger than its own scratch buffer one byte at a time. */
+static __attribute__((unused)) int
+a2mux_tail_peek(const struct a2mux_tail *r, unsigned i, unsigned char *out)
+{
+    unsigned tail;
+
+    if (i >= r->count)
+        return 0;
+    tail = (r->head + A2MUX_TAIL_SIZE - r->count) % A2MUX_TAIL_SIZE;
+    *out = r->buf[(tail + i) % A2MUX_TAIL_SIZE];
+    return 1;
 }
 
 #endif
