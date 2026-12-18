@@ -99,6 +99,8 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 77 | **paste: native per-file line fan-in (port of A2-1771)** | HOST | A2-1771 HOST a2emu65 ×2 vs the matched sbase baseline (2,048 B even-line fixture, `paste - -`): 4,879,963 → 1,992,359 cyc (**−59.2%**), writes 86 → 2, reads 23 → 6, byte-identical stream. Ported at A2-1816; decode fix ~6% (2,119,488 cyc) retained as a correctness gate. 17,317 → 17,373 B. | `apps/maux/paste.c` | per-input 512 B readers, one buffered line per input, a cyclic delimiter list (`\n \t \r \\ \0`), `-s` serial mode, all inputs opened before output. |
 | 78 | **bc: raw fd input + tinyfmt diagnostics (drop stdio/`fopen`)** | HOST | A2-1822 HOST a2emu65 x2 (`bc` core workload, `output=same`): `bc.bin` 35,751 -> **26,686 B** (**-9,065 B, -25.4%**; stdio's `fopen`/`fgets`/`fprintf` pull-in gone), soft-stack room 8,684 -> **17,994 B**, `check-tool-stack` PASS.  Also fixes the real bugs: `fopen`+`fgets` read fd>=3 card files with the storage bytes (rw.c decodes fds 0-2 only) and needed guest heap (the A2-1744 class). | `apps/maux/bc.c` (`run_fd`/`rd_getc`, `tf_puts(2,...)`) | Any remaining stdio holdout: one `fopen` or `fprintf` keeps the whole pull-in; a chunk reader that decodes once per 256 B is cheaper than the library it replaces. |
 | 79 | **tree: dot-entry-aware last-child detection (connector fix, +10.1% side effect)** | HOST | A2-1822 HOST a2emu65 x2 vs `9d93d3db` (tree workload): **1,545,267 -> 1,389,042 cyc (+10.1%)**, writes 16 unchanged; the stream changes by design (nested last children now print `` `-- `` like `tree --charset=ascii`; the workload run has such entries, so `output=DIFFER` is the fix, and the 90-case host differential pins the new format).  The old raw `readdir` peek counted `.`/`..` as entries, so `last` depended on per-directory hash order and nested last children printed `|--`. | `apps/maux/tree.c` (`tr_walk`) | Any walker that peeks `readdir` for "last": skip `.`/`..` before deciding, or the connector depends on directory hash order. |
+| 82 | **cmp: block reads + memcmp equal-span skip (port of A2-1759)** | HOST | A2-1839 HOST a2emu65 \u00d72 vs `a2b1b161` (per-byte native baseline; two 4 KiB decode-neutral fixtures differing only in the last byte, 16 rounds): `cmp` 88,230,074 \u2192 41,293,093 cyc (**\u221253.2%**), `output=same`, reads **131,072 \u2192 32**. The revision also carries the A2-1782 maux text decode (mask 0x7F, CR\u2192LF per block) and an audit fix: the byte/line counters were `size_t`, which is **16-bit on maux** (`__SIZEOF_SIZE_T__` 2), so a difference past byte 65,535 wrapped; they are `unsigned long` like hexdump/bsort. `cmp.bin` 8.5 KiB. | `apps/maux/cmp.c` | Fixture must be decode-neutral (\u003c 0x80, no CR) when A/B-ing against pre-A2-1782 revisions or the line counts legitimately differ and the harness reads `output=DIFFER`. Host `cmp` says `differ: char N` (GNU 9.x) where sbase says `byte N`. |
+| 83 | **comm: 4 KiB block reads + heap line assembler (port of A2-1759)** | HOST | A2-1839 HOST a2emu65 \u00d72 vs `a2b1b161` (two sorted ~4 KiB fixtures, shared plus per-side lines, 16 rounds): `comm` 87,661,725 \u2192 72,964,083 cyc (**\u221216.8%**), `output=same`, reads **87,584 \u2192 64**. Carries the A2-1782 per-block decode; line buffers grow from 256 B on the heap so the 2\u00d74 KiB read blocks stay file-scope (the baseline\u2019s stack frame would not). `comm.bin` 11.0 KiB. | `apps/maux/comm.c` | When porting a per-byte stdio revision, keep the block buffers file-scope and the line buffer on the heap; `readline` returns the partial last line verbatim (no newline appended), unlike GNU. |
 
 † #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
@@ -1373,6 +1375,42 @@ match.  `A2-1835` MAME smoke: `/bin/tree` staged over a workstation card walked 
 **Staging note:** direct-workstation binaries carry their load address in **gid** (2048 =
 `$0800`, `a2minix populate --exec-aux '$0800'`); a plain `a2minix put --mode 0755` leaves
 gid 0 and the loader refuses the file (msh rc 126).
+
+## A2-1839 (2026-12-18) -- native cmp/comm onto the cycle-opt line (HOST + EMU)
+
+`sdk/maux` fixes are timing-visible; this task moved the A2-1759/A2-1782 native
+file-comparison pair onto the A2-1816 cycle-opt line the same way the text-pipeline
+trio was moved at A2-1816.  The pair already existed on the A2-1782/1789 line, but
+`cb37ef38` has neither `apps/maux/cmp.c` nor `comm.c`; the vendored
+`third_party/src/sbase/{cmp,comm}.c` are still only reachable through
+`PORTS_SBASE`-style patches.
+
+**Measured A/B (a2emu65, `scripts/bench-userland-cycles.py --tools cmp,comm
+--base a2b1b161`, 16 rounds, runs identical):** `cmp` 88,230,074 -> 41,293,093
+cyc (-53.2%), reads 131,072 -> 32; `comm` 87,661,725 -> 72,964,083 cyc (-16.8%),
+reads 87,584 -> 64; both `output=same` on the decode-neutral workload.  The
+baseline revision (`a2b1b161`) is the first per-byte native port; the ported
+revision is what A2-1759 shipped after its block-I/O pass, so the numbers
+reproduce that optimization on this line's harness.
+
+**Two oracle traps found while writing the differential:**
+1. GNU coreutils 9.x prints `differ: char N` in default cmp mode; sbase/our port
+   print `differ: byte N`.  GNU also pads the `cmp -l` octal columns to width 3
+   (`%3o`) while the tools do not.  The host differential normalizes the wording
+   and parses the octal triples; without that it fails on every diff case.
+2. GNU `comm` compares line bodies without the terminator and appends a newline
+   when printing a partial last line; the sbase lineage includes the terminator
+   in `linecmp` and emits the partial line verbatim.  The differential therefore
+   compares only terminated fixtures (plus a `-3` case where the partial line is
+   suppressed identically), and the divergence is documented in the test's
+   docstring.
+
+**16-bit audit fix:** `cmp`'s byte and line counters were `size_t`; maux's
+`__SIZEOF_SIZE_T__` is 2, so `byte 66000` wrapped to `byte 464` (66000 mod
+65536) in the differ message.  They are now `unsigned long` (4 bytes on maux),
+matching `hexdump`'s and `bsort`'s offset convention.  The host differential
+cannot see this (host `size_t` is 64-bit); the guest MAME smoke compares a
+66,000-byte offset against the pre-fix binary.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).

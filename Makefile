@@ -318,6 +318,13 @@ $(BIN)/maux-llvm/inetd.bin: apps/maux/inetd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS)
 $(BIN)/maux-llvm/hexdump.bin: apps/maux/hexdump.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-1839: native file-comparison ports (raw maux I/O, MAUX_NOSTDIO)
+$(BIN)/maux-llvm/cmp.bin: apps/maux/cmp.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/comm.bin: apps/maux/comm.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/bsort.bin: apps/maux/bsort.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
@@ -739,6 +746,8 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi ed
 # A2-1816 (ported from A2-1757/A2-1771 native text-pipeline line)
 MAUX_UNIX_APPS += tr cut paste
+# A2-1839 (ported from A2-1759/A2-1782)
+MAUX_UNIX_APPS += cmp comm
 MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
 maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
 $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk
