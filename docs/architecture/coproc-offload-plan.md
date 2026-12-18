@@ -184,6 +184,50 @@ next capture should bind the ports ELF to **both** observed banks
    largest win (18.50% at ~22 B break-even). Model it against `lc.main:copy`
    exactly as measured here (1,613 cycles/call, mean ~120 B).
 
+## 4.1 Phase 2 implemented (A2-1650, HOST+EMU)
+
+`firmware/wpu-rp2350/wpu_mmio.{h,c}` implements the zero-framing
+`$C0n0..$C0nF` window (ID, STATUS.READY/ERR, CTRL strobe, FEED,
+A/B operands, R result; divmod remainder reuses B) for `mul`,
+`divmod` (div0: q=`0xFFFFFFFF`, r=a, ERR set) and streaming
+CRC16-CCITT/CRC32-IEEE. The framed WPU protocol is untouched.
+`sdk/maux` dispatch (`common/wpu_offload.c`, `include/wpu.h`) is
+gated on the SYS_KSTAT op-3 `MAUX_CAP_WPU` bit (or a
+`MAUX_HW_SLOT_WPU` slot), the shared `maux_offload_enabled()` env
+override (`WOZIX_NO_OFFLOAD=1` / `WOZIX_OFFLOAD=0`), wide operands
+only for math, and `len >= 16` for CRC; every other path returns
+bit-identical 65C02 software results. 0 kernel bytes.
+
+Cycle proof (`scripts/bench-wpu-mmio.py`, a2emu65 total profile
+cycles, x2 deterministic; MMIO result registers seeded in RAM with
+host-model values — the emulator models the bus, not the RP2350
+die, and STATUS.READY is pre-set as the synchronous model
+guarantees; divmod remainder equivalence is proven in the HOST
+model tests because RAM cannot rewrite B on exec):
+
+| case | 65C02 sw per op | MMIO per op | speedup |
+|---|---:|---:|---:|
+| mul32 wide | 2,629 | 260 | 10.11x |
+| mul32 small | 2,074 | 260 | 7.97x |
+| divmod32 | 4,719 | 292 | 16.15x |
+| CRC32 16 B | 2,372 | 412 | 5.75x |
+| CRC32 64 B | 9,188 | 1,180 | 7.78x |
+| CRC32 255 B | 36,311 | 4,236 | 8.57x |
+| CRC16 16 B | 1,558 | 365 | 4.26x |
+| CRC16 64 B | 6,022 | 1,133 | 5.31x |
+| CRC16 255 B | 23,786 | 4,189 | 5.68x |
+
+Fits: CRC32 sw ~142 cyc/B, MMIO ~16 cyc/B + ~156 fixed; CRC16 sw
+~93 cyc/B, MMIO ~16 cyc/B + ~110 fixed. MMIO wins at every measured
+length (>= 16 B); the linear-fit cross-over is ~1-2 B, but the SDK
+keeps a conservative 16 B dispatch floor because the C call path
+(KSTAT cache check, poll) is not in the asm driver. Math MMIO wins
+even for small operands in the asm sequence (260 vs 2,074 cyc/op);
+the SDK nevertheless gates math to wide operands, per 3.2, until
+the C-level dispatch cost is measured on target. Phase 3 callers
+(`cksum` etc.) still need the POSIX length-augmented CRC variant
+on top of the raw CRC32 stream proven here.
+
 ## 5. Limits and attribution
 
 - **Two boots, one completed capture.** A2-1631 attempt 1 aborted (1000-line
