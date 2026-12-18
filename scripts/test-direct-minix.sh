@@ -119,6 +119,13 @@ python3 -I -B scripts/check-direct-ksock-abi.py build/direct/maux/build/MAUXPLAY
 
 echo "== direct: OFT_* tag uniqueness (A2-1509) =="
 python3 -I -B scripts/check-oft-tags.py
+# A2-1807: no unguarded IRQ-reachable path to BankCopy (static), and the
+# tick hook keeps an in-flight BankCopy's state intact (a2emu65 injection).
+python3 -I -B scripts/check-irq-bankcopy.py --self-test
+python3 -I -B scripts/check-irq-bankcopy.py
+if command -v a2emu65 >/dev/null; then
+    python3 -I -B scripts/test-irq-bankcopy-emu.py
+fi
 
 echo "== direct: SYS_KSTAT op 2 batched scan + op 3 capability map (A2-1103/A2-1384) =="
 python3 -I -B scripts/check-direct-kstat-mask.py build/direct/maux/build/MAUXPLAY.SYSTEM \
