@@ -54,6 +54,13 @@ def stage(a2m, card, work, banks):
     return scratch, boot
 
 
+# A2-1687: the smoke is SOURCED (". script"), not run as `msh script`.  Since
+# A2-1494 the console is the mshwrap relay + msh.real (two banks), and a
+# nested `msh` costs two more (the wrapper's execve is spawn+wait), which
+# a 7/8-bank card does not have: the nested shell failed silently (rc 127)
+# and the boot idled into the CRT blank.  Sourcing keeps the intent -- a
+# minimal-bank card runs the smoke's commands and halts -- at one bank per
+# command.
 def sim(sim_bin, sprom, scratch, boot, work, banks, extra):
     after = os.path.join(work, "a21122-%d-after.hdv" % banks)
     dump = os.path.join(work, "a21122-%d-main.bin" % banks)
@@ -85,7 +92,7 @@ def main():
     # 2. 4 banks: the crash is gone; the shell cannot start (bank budget)
     scratch, boot = stage(a2m, card, work, 4)
     out, after, dump = sim(sim_bin, sprom, scratch, boot, work, 4,
-                           ["--on", "msh$", "msh /root/a21119.msh\r",
+                           ["--on", "msh$", ". /root/a21119.msh\r",
                             "--until", "init: shell failed, retrying"])
     check("init: shell failed, retrying" in out,
           "4 banks: the init retry loop runs (no crash)", out[-400:])
@@ -96,7 +103,7 @@ def main():
     # 3. 7 banks: the smallest working card, tmpfs off
     scratch, boot = stage(a2m, card, work, 7)
     out, after, dump = sim(sim_bin, sprom, scratch, boot, work, 7,
-                           ["--on", "msh$", "msh /root/a21119.msh\r",
+                           ["--on", "msh$", ". /root/a21119.msh\r",
                             "--until", "System halted"])
     check("System halted" in out, "7 banks: clean halt in the sim", out[-300:])
     r = subprocess.run([a2m, "cat", after, "/root/a21119.log"], capture_output=True)
@@ -113,7 +120,7 @@ def main():
     # 4. 8 banks: the tmpfs-on control
     scratch, boot = stage(a2m, card, work, 8)
     out, after, dump = sim(sim_bin, sprom, scratch, boot, work, 8,
-                           ["--on", "msh$", "msh /root/a21119.msh\r",
+                           ["--on", "msh$", ". /root/a21119.msh\r",
                             "--until", "System halted"])
     check("System halted" in out, "8 banks: clean halt in the sim", out[-300:])
     r = subprocess.run([a2m, "cat", after, "/root/a21119.log"], capture_output=True)
