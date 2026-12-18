@@ -35,6 +35,8 @@
 //   tfp -> tar_fsck_pkill_cycle_opt_contract (A2-1815)
 //   psc -> woz0_ps1_profile_contract (A2-1830)
 //   woc -> wpu_output_ceiling_isolation_contract (A2-1830)
+//   wsa -> wpu_slot_addr_abi_contract (A2-1838)
+//   frp -> fpga_rw_polarity_observability_contract (A2-1838)
 // --------------------------------------------------------------------------
 
 use ephyra::{GenExt, Source};
@@ -27421,3 +27423,153 @@ fn mutate_woc(c: &WocCase, g: &mut Source) -> WocCase {
 }
 pub fn woc_gen() -> impl ephyra::Gen<Value = WocCase> { gen_woc.with_shrink(shrink_woc).with_mutate(mutate_woc).boxed() }
 pub fn woc_shrink_candidates(c: &WocCase) -> Vec<WocCase> { let mut v = Vec::new(); let _ = shrink_woc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const WSA_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsaInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl WsaInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsaCase { pub inputs: Vec<WsaInput> }
+impl WsaCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WSA_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 5,
+                1 => i.p0 <= 3,
+                2 => i.p0 <= 5,
+                3 => i.p0 <= 3,
+                4 => i.p0 <= 4,
+                5 => i.p0 <= 2,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn wsa_witness_inputs() -> Vec<WsaInput> {
+    let mut v = Vec::new();
+    for p0 in 0..6u32 { v.push(WsaInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(WsaInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { v.push(WsaInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(WsaInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(WsaInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(WsaInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WsaInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn wsa_input(g: &mut Source) -> WsaInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 | 2 => WsaInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        1 | 3 => WsaInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        4 => WsaInput::new(k, g.int(0u32..=4), 0, 0, 0),
+        5 => WsaInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => WsaInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_wsa(g: &mut Source) -> WsaCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wsa_witness_inputs(); } else {
+        let n = g.int(1u32..=WSA_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wsa_input(g)); }
+    }
+    inputs.truncate(WSA_MAX_INPUTS);
+    let c = WsaCase { inputs };
+    if c.in_support() { c } else { WsaCase { inputs: wsa_witness_inputs() } }
+}
+fn shrink_wsa(c: &WsaCase, visitor: &mut dyn FnMut(WsaCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WsaCase, visitor: &mut dyn FnMut(WsaCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wsa(c: &WsaCase, g: &mut Source) -> WsaCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wsa_input(g); }
+    else if m.inputs.len() < WSA_MAX_INPUTS { m.inputs.push(wsa_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wsa_gen() -> impl ephyra::Gen<Value = WsaCase> { gen_wsa.with_shrink(shrink_wsa).with_mutate(mutate_wsa).boxed() }
+pub fn wsa_shrink_candidates(c: &WsaCase) -> Vec<WsaCase> { let mut v = Vec::new(); let _ = shrink_wsa(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const FRP_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrpInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl FrpInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrpCase { pub inputs: Vec<FrpInput> }
+impl FrpCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > FRP_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 3,
+                1 => i.p0 <= 3,
+                2 => i.p0 <= 1,
+                3 => i.p0 <= 1,
+                4 => i.p0 <= 4,
+                5 => i.p0 <= 1,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn frp_witness_inputs() -> Vec<FrpInput> {
+    let mut v = Vec::new();
+    for p0 in 0..4u32 { v.push(FrpInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(FrpInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(FrpInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(FrpInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(FrpInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(FrpInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(FrpInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn frp_input(g: &mut Source) -> FrpInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 | 1 => FrpInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        4 => FrpInput::new(k, g.int(0u32..=4), 0, 0, 0),
+        _ => FrpInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_frp(g: &mut Source) -> FrpCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = frp_witness_inputs(); } else {
+        let n = g.int(1u32..=FRP_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(frp_input(g)); }
+    }
+    inputs.truncate(FRP_MAX_INPUTS);
+    let c = FrpCase { inputs };
+    if c.in_support() { c } else { FrpCase { inputs: frp_witness_inputs() } }
+}
+fn shrink_frp(c: &FrpCase, visitor: &mut dyn FnMut(FrpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: FrpCase, visitor: &mut dyn FnMut(FrpCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_frp(c: &FrpCase, g: &mut Source) -> FrpCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = frp_input(g); }
+    else if m.inputs.len() < FRP_MAX_INPUTS { m.inputs.push(frp_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn frp_gen() -> impl ephyra::Gen<Value = FrpCase> { gen_frp.with_shrink(shrink_frp).with_mutate(mutate_frp).boxed() }
+pub fn frp_shrink_candidates(c: &FrpCase) -> Vec<FrpCase> { let mut v = Vec::new(); let _ = shrink_frp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

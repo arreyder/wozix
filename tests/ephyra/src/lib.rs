@@ -185,3 +185,5 @@ pub mod hostname_woz0;
 pub mod tar_fsck_pkill_cycle_opt;
 pub mod woz0_ps1_profile;
 pub mod wpu_output_ceiling_isolation;
+pub mod wpu_slot_addr_abi;
+pub mod fpga_rw_polarity_observability;

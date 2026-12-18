@@ -80,6 +80,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "kernel_headroom_patch0056_deadcode_contract", "awk_stack_guard_and_text_decode_contract",
                      "hostname_woz0_and_uname_contract", "tar_fsck_pkill_cycle_opt_contract",
                      "woz0_ps1_profile_contract", "wpu_output_ceiling_isolation_contract",
+                     "wpu_slot_addr_abi_contract", "fpga_rw_polarity_observability_contract",
                      "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 
