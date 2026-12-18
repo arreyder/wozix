@@ -14,25 +14,52 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "jq_core.h"
 
 static jq_ctx g_c;
-static uint8_t g_in[JQ_IN_MAX];
+static uint8_t g_in[JQ_IN_MAX + 1];   /* +1: read_all probes one past the limit */
 static uint16_t g_results[JQ_MAX_RESULTS];
+
+/* A2-1770: batched output.  jq_print's per-char put() callback and the
+ * raw-string path both went through putchar() (one ministdio call per
+ * character); output now accumulates in a 512-byte static buffer and
+ * leaves by write(), flushed at the end of each input document. */
+static unsigned char jbuf[512];
+static unsigned jlen;
+
+static void jflush(void)
+{
+    if (jlen) {
+        if (write(1, jbuf, jlen) < 0) {}
+        jlen = 0;
+    }
+}
 
 static void put(void *ctx, char ch)
 {
     (void)ctx;
-    putchar(ch);
+    if (jlen == sizeof jbuf)
+        jflush();
+    jbuf[jlen++] = (unsigned char)ch;
 }
 
 static void put_raw(const jq_ctx *c, int node)
 {
-    unsigned i;
+    const unsigned char *p = c->text + c->node[node].a;
+    unsigned n = c->node[node].b;
 
-    for (i = 0; i < c->node[node].b; ++i)
-        putchar((char)c->text[c->node[node].a + i]);
+    while (n) {
+        unsigned room = sizeof jbuf - jlen;
+        unsigned take = n < room ? n : room;
+        memcpy(jbuf + jlen, p, take);
+        jlen += take;
+        p += take;
+        n -= take;
+        if (jlen == sizeof jbuf)
+            jflush();
+    }
 }
 
 static int run_one(uint8_t *buf, unsigned len, const char *filter,
@@ -56,31 +83,45 @@ static int run_one(uint8_t *buf, unsigned len, const char *filter,
             put_raw(&g_c, g_results[i]);
         else
             jq_print(&g_c, g_results[i], pretty, 0, put, 0);
-        putchar('\n');
+        put(0, '\n');
     }
+    jflush();
     return 0;
+}
+
+/* A2-1770: block input.  The old path used fgetc()/getchar() per byte;
+ * fread() pulls the (<= 4 KiB + 1) document in a few calls with the
+ * same too-large/empty error semantics. */
+static int read_all(FILE *f, unsigned *len_out)
+{
+    unsigned len = 0;
+    while (len <= JQ_IN_MAX) {
+        size_t n = fread(g_in + len, 1, (size_t)(JQ_IN_MAX + 1u - len), f);
+        if (n == 0)
+            break;
+        len += (unsigned)n;
+    }
+    *len_out = len;
+    return len > JQ_IN_MAX ? -1 : 0;
 }
 
 static int run_file(const char *path, const char *filter, int raw, int pretty)
 {
     FILE *f = fopen(path, "rb");
     unsigned len = 0;
-    int ch;
+    int r;
 
     if (!f) {
         fprintf(stderr, "jq: cannot open %s\n", path);
         return 1;
     }
-    while ((ch = fgetc(f)) != EOF) {
-        if (len >= JQ_IN_MAX) {
-            fclose(f);
-            fprintf(stderr, "jq: input too large (max %u bytes)\n",
-                    (unsigned)JQ_IN_MAX);
-            return 1;
-        }
-        g_in[len++] = (uint8_t)ch;
-    }
+    r = read_all(f, &len);
     fclose(f);
+    if (r < 0) {
+        fprintf(stderr, "jq: input too large (max %u bytes)\n",
+                (unsigned)JQ_IN_MAX);
+        return 1;
+    }
     if (!len) {
         fprintf(stderr, "jq: empty input\n");
         return 1;
@@ -91,15 +132,11 @@ static int run_file(const char *path, const char *filter, int raw, int pretty)
 static int run_stdin(const char *filter, int raw, int pretty)
 {
     unsigned len = 0;
-    int ch;
 
-    while ((ch = getchar()) != EOF) {
-        if (len >= JQ_IN_MAX) {
-            fprintf(stderr, "jq: input too large (max %u bytes)\n",
-                    (unsigned)JQ_IN_MAX);
-            return 1;
-        }
-        g_in[len++] = (uint8_t)ch;
+    if (read_all(stdin, &len) < 0) {
+        fprintf(stderr, "jq: input too large (max %u bytes)\n",
+                (unsigned)JQ_IN_MAX);
+        return 1;
     }
     if (!len) {
         fprintf(stderr, "jq: empty input\n");

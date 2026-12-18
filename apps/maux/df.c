@@ -45,49 +45,101 @@ static int read_at(int fd, unsigned long off, unsigned char *buf, unsigned n)
     return 0;
 }
 
-static void num(unsigned long v, int human)
+/* A2-1770: whole report formatted into one static buffer, one write().
+ * tinyfmt issued a 1-byte write() per digit plus separate writes for
+ * every separator/header fragment (~20 guest writes per report). */
+static const char df_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char df_line[512];
+static unsigned df_len;
+
+static void df_ch(char c)
 {
+    if (df_len < sizeof df_line - 1)
+        df_line[df_len++] = c;
+}
+
+static void df_str(const char *s)
+{
+    while (*s)
+        df_ch(*s++);
+}
+
+static void df_num(unsigned long v, int human)
+{
+    char d[20];
+    int nd = 0;
     if (human) {
         char b[16];
         df_human(v, b, (int)sizeof b);
-        tf_puts(1, b);
-    } else {
-        tf_u32(1, v);
+        df_str(b);
+        return;
     }
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            d[nd++] = df_dec2[r * 2 + 1];
+            d[nd++] = df_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            d[nd++] = df_dec2[r * 2 + 1];
+            d[nd++] = df_dec2[r * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)v);
+        }
+    }
+    while (nd > 0)
+        df_ch(d[--nd]);
 }
 
-static void pad_num(unsigned long v, int human)
+static void df_pad_num(unsigned long v, int human)
 {
     /* Columns are short on the 80-col console; one space separator. */
-    num(v, human);
-    tf_putc(1, ' ');
+    df_num(v, human);
+    df_ch(' ');
 }
 
 static void print_rows(const char *path, const struct df_usage *zones_u,
                        const struct df_usage *inodes_u, const struct df_opts *o)
 {
+    df_len = 0;
     if (!o->inodes_only) {
-        tf_puts(1, "Filesystem 1K-blocks Used Available Use% Mounted-on\n");
-        tf_puts(1, path);
-        tf_putc(1, ' ');
-        pad_num(zones_u->total, o->human);
-        pad_num(zones_u->used, o->human);
-        pad_num(zones_u->free_n, o->human);
-        tf_u32(1, zones_u->pct);
-        tf_puts(1, "% ");
-        tf_puts(1, path);
-        tf_nl(1);
+        df_str("Filesystem 1K-blocks Used Available Use% Mounted-on\n");
+        df_str(path);
+        df_ch(' ');
+        df_pad_num(zones_u->total, o->human);
+        df_pad_num(zones_u->used, o->human);
+        df_pad_num(zones_u->free_n, o->human);
+        df_num(zones_u->pct, 0);
+        df_str("% ");
+        df_str(path);
+        df_ch('\n');
     }
     if (o->inodes_only || !o->human) {
-        tf_puts(1, "MINIX2-inodes Inodes IUsed IFree IUse%\n");
-        tf_puts(1, path);
-        tf_putc(1, ' ');
-        pad_num(inodes_u->total, 0);
-        pad_num(inodes_u->used, 0);
-        pad_num(inodes_u->free_n, 0);
-        tf_u32(1, inodes_u->pct);
-        tf_puts(1, "%\n");
+        df_str("MINIX2-inodes Inodes IUsed IFree IUse%\n");
+        df_str(path);
+        df_ch(' ');
+        df_pad_num(inodes_u->total, 0);
+        df_pad_num(inodes_u->used, 0);
+        df_pad_num(inodes_u->free_n, 0);
+        df_num(inodes_u->pct, 0);
+        df_str("%\n");
     }
+    if (write(1, df_line, df_len) < 0) {}
 }
 
 /* Minix VFS lane (A2-738, lab patch 0025): report the mounted fs straight

@@ -9,6 +9,67 @@
 #include <string.h>
 #include <unistd.h>
 
+/* A2-1770: manual field formatting into one row buffer + one write().
+ * The printf("%2u %2u %6lu ...") form re-parsed its format string every
+ * row and ministdio flushed per call; fields now render with the same
+ * widths via /100 pair-table digits (pattern #40 family). */
+static const char vs_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char vs_buf[160];
+static unsigned vs_len;
+
+static void vs_ch(char c)
+{
+    vs_buf[vs_len++] = c;
+}
+
+/* unsigned long right-aligned in width (space padded), printf %<w>lu */
+static void vs_u(unsigned long v, int width)
+{
+    char d[20];
+    int nd = 0, pad;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            d[nd++] = vs_dec2[r * 2 + 1];
+            d[nd++] = vs_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            d[nd++] = vs_dec2[r * 2 + 1];
+            d[nd++] = vs_dec2[r * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)v);
+        }
+    }
+    pad = width - nd;
+    while (pad-- > 0)
+        vs_ch(' ');
+    while (nd > 0)
+        vs_ch(d[--nd]);
+}
+
+static void vs_flush(void)
+{
+    if (vs_len) {
+        if (write(1, vs_buf, vs_len) < 0) {}
+        vs_len = 0;
+    }
+}
+
 static void count_procs(unsigned *r_out, unsigned *b_out)
 {
     unsigned r = 0, b = 0;
@@ -38,8 +99,12 @@ int main(int argc, char *argv[])
         count = (argc >= 3) ? (unsigned)atoi(argv[2]) : 0;
     }
 
-    printf("procs -----------memory(KiB)---------- ------io------ ----system---- ----cpu----\n");
-    printf(" r  b   free  cache   pool   used    rd   wr  prd  pwr   in    cs    sy us sy id\n");
+    {
+        static const char hdr1[] = "procs -----------memory(KiB)---------- ------io------ ----system---- ----cpu----\n";
+        static const char hdr2[] = " r  b   free  cache   pool   used    rd   wr  prd  pwr   in    cs    sy us sy id\n";
+        (void)write(1, hdr1, (unsigned)(sizeof hdr1 - 1));
+        (void)write(1, hdr2, (unsigned)(sizeof hdr2 - 1));
+    }
 
     for (;;) {
         unsigned r = 0, b = 0;
@@ -88,16 +153,24 @@ int main(int argc, char *argv[])
         proc_used = (proc_tot > (unsigned)cur.banks_free + (unsigned)cur.banks_lazy)
                         ? (proc_tot - cur.banks_free - cur.banks_lazy) : 0;
 
-        printf("%2u %2u %6lu %6lu %6lu %6lu %5lu %4lu %4lu %4lu %4lu %5lu %5lu %2u %2u %2u\n",
-               r, b,
-               (unsigned long)cur.banks_free * 64UL,
-               (unsigned long)cur.banks_lazy * 64UL,
-               (unsigned long)cur.pool_free * 64UL,
-               (unsigned long)proc_used * 64UL,
-               drd, dwr, dprd, dpwr,
-               dt, dsw, dsys,
-               us_p, sy_p, id_p);
-        fflush(stdout);
+        vs_len = 0;
+        vs_u(r, 2); vs_ch(' ');
+        vs_u(b, 2); vs_ch(' ');
+        vs_u((unsigned long)cur.banks_free * 64UL, 6); vs_ch(' ');
+        vs_u((unsigned long)cur.banks_lazy * 64UL, 6); vs_ch(' ');
+        vs_u((unsigned long)cur.pool_free * 64UL, 6); vs_ch(' ');
+        vs_u((unsigned long)proc_used * 64UL, 6); vs_ch(' ');
+        vs_u(drd, 5); vs_ch(' ');
+        vs_u(dwr, 4); vs_ch(' ');
+        vs_u(dprd, 4); vs_ch(' ');
+        vs_u(dpwr, 4); vs_ch(' ');
+        vs_u(dt, 4); vs_ch(' ');
+        vs_u(dsw, 5); vs_ch(' ');
+        vs_u(dsys, 5); vs_ch(' ');
+        vs_u(us_p, 2); vs_ch(' ');
+        vs_u(sy_p, 2); vs_ch(' ');
+        vs_u(id_p, 2); vs_ch('\n');
+        vs_flush();
 
         prev = cur;
         have_prev = 1;

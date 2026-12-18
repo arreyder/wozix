@@ -175,7 +175,7 @@ static void add(const unsigned char *p, unsigned len)
 
 static void readfd(int fd)
 {
-    static unsigned char in[512], line[MAXLINE + 1];
+    static unsigned char in[2048], line[MAXLINE + 1];   /* A2-1770: 4x read-ahead blocks (sort replacement measured slower, see playbook) */
     unsigned len = 0;
     int n, i;
     unsigned char c;

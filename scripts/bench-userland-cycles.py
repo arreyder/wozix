@@ -44,7 +44,8 @@ WORKLOADS = {}
 WORKLOADS['seq'] = ("""
 #include <unistd.h>
 
-static volatile unsigned char s_out[%(out)d];
+static unsigned char s_out[%(out)d];
+static volatile unsigned char *s_sink;
 static unsigned long s_len, s_writes, s_ret;
 
 /* capture the byte stream at the maux write() boundary; the tool's stdout
@@ -57,11 +58,11 @@ ssize_t write(int fd, const void *p, size_t n)
     size_t i;
     (void)fd;
     ++s_writes;
-    for (i = 0; i < n; ++i) {
-        if (s_len < sizeof s_out)
-            s_out[s_len] = q[i];
-        ++s_len;
+    if (s_len < sizeof s_out) {
+        size_t room = sizeof s_out - (size_t)s_len;
+        memcpy(s_out + (size_t)s_len, q, n < room ? n : room);
     }
+    s_len += n;
     return (ssize_t)n;
 }
 
@@ -79,6 +80,9 @@ static void s_workload(unsigned rounds)
         s_ret += (unsigned long)seq_prod_main(4, s_v2);
         s_ret += (unsigned long)seq_prod_main(5, s_v3);
     }
+    s_sink = s_out;
+    __asm__ volatile("" ::: "memory");
+    if (s_len) s_ret += (unsigned long)s_sink[(s_len < sizeof s_out ? s_len : sizeof s_out) - 1];
 }
 """ % {'out': OUT}, [])
 
@@ -86,7 +90,8 @@ static void s_workload(unsigned rounds)
 WORKLOADS['hexdump'] = ("""
 #include <unistd.h>
 
-static volatile unsigned char h_out[%(out)d];
+static unsigned char h_out[%(out)d];
+static volatile unsigned char *h_sink;
 static unsigned char h_row[16];
 static unsigned long h_len, h_writes, h_ret;
 
@@ -96,11 +101,11 @@ ssize_t write(int fd, const void *p, size_t n)
     size_t i;
     (void)fd;
     ++h_writes;
-    for (i = 0; i < n; ++i) {
-        if (h_len < sizeof h_out)
-            h_out[h_len] = q[i];
-        ++h_len;
+    if (h_len < sizeof h_out) {
+        size_t room = sizeof h_out - (size_t)h_len;
+        memcpy(h_out + (size_t)h_len, q, n < room ? n : room);
     }
+    h_len += n;
     return (ssize_t)n;
 }
 
@@ -125,6 +130,9 @@ static void h_workload(unsigned rounds)
     }
     h_ret += (unsigned long)mode;
     rb_flush();   /* A2-1763: rows accumulate; base flushes per row, extra flush is a no-op there */
+    h_sink = h_out;
+    __asm__ volatile("" ::: "memory");
+    if (h_len) h_ret += (unsigned long)h_sink[(h_len < sizeof h_out ? h_len : sizeof h_out) - 1];
 }
 """ % {'out': OUT}, [])
 
@@ -133,7 +141,8 @@ WORKLOADS['tac'] = ("""
 #include <unistd.h>
 #include <stdio.h>
 
-static volatile unsigned char t_out[8192];
+static unsigned char t_out[8192];
+static volatile unsigned char *t_sink;
 static unsigned char t_fix[2048];
 static unsigned long t_len, t_fixlen, t_pos, t_writes, t_reads, t_ret;
 
@@ -141,11 +150,11 @@ static void t_capture(const unsigned char *q, size_t n)
 {
     size_t i;
     ++t_writes;
-    for (i = 0; i < n; ++i) {
-        if (t_len < sizeof t_out)
-            t_out[t_len] = q[i];
-        ++t_len;
+    if (t_len < sizeof t_out) {
+        size_t room = sizeof t_out - (size_t)t_len;
+        memcpy(t_out + (size_t)t_len, q, n < room ? n : room);
     }
+    t_len += n;
 }
 
 ssize_t write(int fd, const void *p, size_t n)
@@ -212,6 +221,9 @@ static void t_workload(unsigned rounds)
         t_pos = 0;
         t_ret += (unsigned long)tac_prod_main(1, t_v1);
     }
+    t_sink = t_out;
+    __asm__ volatile("" ::: "memory");
+    if (t_len) t_ret += (unsigned long)t_sink[(t_len < sizeof t_out ? t_len : sizeof t_out) - 1];
 }
 """, [])
 
@@ -219,7 +231,8 @@ static void t_workload(unsigned rounds)
 WORKLOADS['base64'] = ("""
 #include <unistd.h>
 
-static volatile unsigned char b_out[8192];
+static unsigned char b_out[8192];
+static volatile unsigned char *b_sink;
 static unsigned char b_raw[2048];
 static unsigned char b_enc[2736];
 static unsigned long b_len, b_writes, b_reads, b_ret, b_pos, b_srclen;
@@ -229,11 +242,11 @@ static void b_capture(const unsigned char *q, size_t n)
 {
     size_t i;
     ++b_writes;
-    for (i = 0; i < n; ++i) {
-        if (b_len < sizeof b_out)
-            b_out[b_len] = q[i];
-        ++b_len;
+    if (b_len < sizeof b_out) {
+        size_t room = sizeof b_out - (size_t)b_len;
+        memcpy(b_out + (size_t)b_len, q, n < room ? n : room);
     }
+    b_len += n;
 }
 
 ssize_t write(int fd, const void *p, size_t n)
@@ -286,6 +299,9 @@ static void b_workload(unsigned rounds)
         b_src = b_enc; b_srclen = sizeof b_enc; b_pos = 0;
         b_ret += (unsigned long)base64_prod_main(2, b_vdec);
     }
+    b_sink = b_out;
+    __asm__ volatile("" ::: "memory");
+    if (b_len) b_ret += (unsigned long)b_sink[(b_len < sizeof b_out ? b_len : sizeof b_out) - 1];
 }
 """, [])
 
@@ -293,7 +309,8 @@ static void b_workload(unsigned rounds)
 WORKLOADS['rgrep'] = ("""
 #include <unistd.h>
 
-static volatile unsigned char g_out[6144];
+static unsigned char g_out[6144];
+static volatile unsigned char *g_sink;
 static unsigned char g_fix[4096];
 static unsigned long g_len, g_fixlen, g_pos, g_writes, g_reads, g_ret;
 
@@ -301,11 +318,11 @@ static void g_capture(const unsigned char *q, size_t n)
 {
     size_t i;
     ++g_writes;
-    for (i = 0; i < n; ++i) {
-        if (g_len < sizeof g_out)
-            g_out[g_len] = q[i];
-        ++g_len;
+    if (g_len < sizeof g_out) {
+        size_t room = sizeof g_out - (size_t)g_len;
+        memcpy(g_out + (size_t)g_len, q, n < room ? n : room);
     }
+    g_len += n;
 }
 
 ssize_t write(int fd, const void *p, size_t n)
@@ -405,6 +422,9 @@ static void r_workload(unsigned rounds)
         add_pattern(g_p4, REG_NOSUB);
         g_ret += (unsigned long)(scan(0, "-") == 0);
     }
+    g_sink = g_out;
+    __asm__ volatile("" ::: "memory");
+    if (g_len) g_ret += (unsigned long)g_sink[(g_len < sizeof g_out ? g_len : sizeof g_out) - 1];
 }
 """, [])
 
@@ -412,7 +432,8 @@ static void r_workload(unsigned rounds)
 WORKLOADS['du'] = ("""
 #include <unistd.h>
 
-static volatile unsigned char d_out[8192];
+static unsigned char d_out[8192];
+static volatile unsigned char *d_sink;
 static unsigned long d_len, d_writes, d_ret;
 
 ssize_t write(int fd, const void *p, size_t n)
@@ -421,11 +442,11 @@ ssize_t write(int fd, const void *p, size_t n)
     size_t i;
     (void)fd;
     ++d_writes;
-    for (i = 0; i < n; ++i) {
-        if (d_len < sizeof d_out)
-            d_out[d_len] = q[i];
-        ++d_len;
+    if (d_len < sizeof d_out) {
+        size_t room = sizeof d_out - (size_t)d_len;
+        memcpy(d_out + (size_t)d_len, q, n < room ? n : room);
     }
+    d_len += n;
     return (ssize_t)n;
 }
 
@@ -440,6 +461,309 @@ static void d_workload(unsigned rounds)
         for (i = 0; i < 6; ++i)
             print_total(d_vals[i], d_paths[i]);
     d_ret += (unsigned long)d_len;
+    d_sink = d_out;
+    __asm__ volatile("" ::: "memory");
+    if (d_len) d_ret += (unsigned long)d_sink[(d_len < sizeof d_out ? d_len : sizeof d_out) - 1];
+}
+""", [])
+
+# --------------------------------------------------------------- bsort -----
+WORKLOADS['bsort'] = ("""
+#include <unistd.h>
+
+static unsigned char o_out[2048];
+static volatile unsigned char *o_sink;
+static unsigned char o_fix[4096];
+static unsigned char o_buf[4096];
+static unsigned long o_len, o_fixlen, o_pos, o_writes, o_reads, o_ret;
+
+static void o_capture(const unsigned char *q, size_t n)
+{
+    ++o_writes;
+    if (o_len < sizeof o_out) {
+        size_t room = sizeof o_out - (size_t)o_len;
+        memcpy(o_out + (size_t)o_len, q, n < room ? n : room);
+    }
+    o_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    o_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    size_t avail;
+    (void)fd;
+    ++o_reads;
+    if (o_pos >= o_fixlen)
+        return 0;
+    avail = (size_t)(o_fixlen - o_pos);
+    if (n > avail)
+        n = avail;
+    memcpy(q, o_fix + (size_t)o_pos, n);
+    o_pos += n;
+    return (ssize_t)n;
+}
+
+static void b_workload(unsigned rounds)
+{
+    unsigned r;
+    unsigned long p;
+    if (o_fixlen == 0) {
+        unsigned long st = 777001UL;
+        unsigned i;
+        p = 0;
+        for (i = 0; i < 210 && p < sizeof o_fix - 32; ++i) {
+            unsigned j, ll = 6u + (unsigned char)(st >> 8) % 22u;
+            st = st * 1103515245u + 12345UL;
+            for (j = 0; j < ll; ++j) {
+                st = st * 1103515245u + 12345UL;
+                o_fix[p++] = (unsigned char)('a' + (unsigned char)(st >> 16) % 26u);
+            }
+            o_fix[p++] = '\\n';
+        }
+        o_fixlen = p;
+    }
+    bufbytes = sizeof o_buf;
+    buf = o_buf;
+    for (r = 0; r < rounds; ++r) {
+        nlines = 0; blen = 0; nruns = 0; stored = 0;
+        nin = 0; nout = 0; disk = 0; verbose = 0; olen = 0;
+        rev = (char)(r & 1u);
+        o_pos = 0;
+        readfd(0);
+        qsort(lines, nlines, sizeof lines[0], cmp);
+        {
+            unsigned i;
+            for (i = 0; i < nlines; ++i)
+                emit(lines[i]);
+        }
+        oflush();
+    }
+    buf = 0;
+    o_ret += (unsigned long)o_len;
+    o_sink = o_out;
+    __asm__ volatile("" ::: "memory");
+    if (o_len) o_ret += (unsigned long)o_sink[(o_len < sizeof o_out ? o_len : sizeof o_out) - 1];
+}
+""", [])
+
+# -------------------------------------------------------------- vmstat -----
+WORKLOADS['vmstat'] = ("""
+#include <unistd.h>
+#include <kstat.h>
+
+static unsigned char v_out[4096];
+static volatile unsigned char *v_sink;
+static unsigned long v_len, v_writes, v_reads, v_ret, v_tick;
+
+static void v_capture(const unsigned char *q, size_t n)
+{
+    ++v_writes;
+    if (v_len < sizeof v_out) {
+        size_t room = sizeof v_out - (size_t)v_len;
+        memcpy(v_out + (size_t)v_len, q, n < room ? n : room);
+    }
+    v_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    v_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+unsigned sleep(unsigned seconds)
+{
+    (void)seconds;
+    return 0;
+}
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    out->pid = slot;
+    out->state = (slot < 3) ? MAUX_PCB_RUNNING
+               : (slot < 7) ? MAUX_PCB_RUNNABLE
+               : (slot < 9) ? MAUX_PCB_BLOCKED : MAUX_PCB_UNUSED;
+    return 0;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    v_tick += 600UL;
+    out->ticks = v_tick;
+    out->idle_ticks = v_tick * 3UL / 4UL;
+    out->kern_ticks = v_tick / 8UL;
+    out->switches = v_tick * 2UL;
+    out->syscalls = v_tick * 30UL;
+    out->mli_reads = v_tick / 3UL;
+    out->mli_writes = v_tick / 5UL;
+    out->pipe_reads = v_tick / 11UL;
+    out->pipe_writes = v_tick / 13UL;
+    out->spawns = 12;
+    out->forks = 34;
+    out->timer_mode = 1;
+    out->banks_total = 128;
+    out->banks_free = 40;
+    out->banks_lazy = 9;
+    out->pool_total = 16;
+    out->pool_free = 5;
+    out->oft_used = 20;
+    out->oft_max = 48;
+    out->pipes_used = 2;
+    out->pipes_max = 8;
+    return 0;
+}
+
+static char v_a0[] = "vmstat", v_a1[] = "1", v_a2[] = "3";
+static char *v_args[] = { v_a0, v_a1, v_a2, 0 };
+
+static void v_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        v_tick = 6000UL * (unsigned long)(r + 1);
+        v_ret += (unsigned long)vmstat_prod_main(3, v_args);
+    }
+    v_sink = v_out;
+    __asm__ volatile("" ::: "memory");
+    if (v_len) v_ret += (unsigned long)v_sink[(v_len < sizeof v_out ? v_len : sizeof v_out) - 1];
+}
+""", [])
+
+# ------------------------------------------------------------------ jq -----
+WORKLOADS['jq'] = ("""
+#include <unistd.h>
+
+static unsigned char j_out[4096];
+static volatile unsigned char *j_sink;
+static unsigned char j_fix[1024];
+static unsigned char j_scratch[1024];   /* parser compacts in place: fresh copy per call */
+static unsigned long j_len, j_fixlen, j_pos, j_writes, j_reads, j_ret;
+
+static void j_capture(const unsigned char *q, size_t n)
+{
+    ++j_writes;
+    if (j_len < sizeof j_out) {
+        size_t room = sizeof j_out - (size_t)j_len;
+        memcpy(j_out + (size_t)j_len, q, n < room ? n : room);
+    }
+    j_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    j_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    size_t avail;
+    (void)fd;
+    ++j_reads;
+    if (j_pos >= j_fixlen)
+        return 0;
+    avail = (size_t)(j_fixlen - j_pos);
+    if (n > avail)
+        n = avail;
+    memcpy(q, j_fix + (size_t)j_pos, n);
+    j_pos += n;
+    return (ssize_t)n;
+}
+
+static const char j_json[] =
+    "{\\"name\\": \\"needle\\", \\"n\\": 42, \\"ok\\": true, \\"arr\\": [1, 2.5, \\"three\\", "
+    "null, false], \\"obj\\": {\\"a\\": [10, 20], \\"b\\": {\\"deep\\": \\"x\\\\ny\\"}}, \\"s\\": \\"esc\\"}";
+static char j_a0[] = "jq", j_ad[] = ".", j_an[] = ".name", j_aa[] = ".arr[2]",
+            j_ao[] = ".obj", j_ar[] = "-r", j_ac[] = "-c";
+static char *j_v0[] = { j_a0, j_ad, 0 };
+static char *j_v1[] = { j_a0, j_an, 0 };
+static char *j_v2[] = { j_a0, j_aa, 0 };
+static char *j_v3[] = { j_a0, j_ac, j_ao, 0 };
+static char *j_v4[] = { j_a0, j_ar, j_an, 0 };
+
+static void j_workload(unsigned rounds)
+{
+    unsigned r, i;
+    if (j_fixlen == 0) {
+        unsigned long p = 0;
+        while (j_json[p]) {
+            j_fix[p] = (unsigned char)j_json[p];
+            ++p;
+        }
+        j_fixlen = p;
+    }
+    /* Drive run_one() directly: ministdio stdin state (buffer/EOF) is
+     * sticky across repeated main() calls in one bench process, which
+     * made every call after the first read empty input. */
+    for (r = 0; r < rounds; ++r) {
+        memcpy(j_scratch, j_fix, (size_t)j_fixlen);
+        j_ret += (unsigned long)run_one(j_scratch, (unsigned)j_fixlen, j_ad, 0, 1);
+        memcpy(j_scratch, j_fix, (size_t)j_fixlen);
+        j_ret += (unsigned long)run_one(j_scratch, (unsigned)j_fixlen, j_an, 0, 1);
+        memcpy(j_scratch, j_fix, (size_t)j_fixlen);
+        j_ret += (unsigned long)run_one(j_scratch, (unsigned)j_fixlen, j_aa, 0, 1);
+        memcpy(j_scratch, j_fix, (size_t)j_fixlen);
+        j_ret += (unsigned long)run_one(j_scratch, (unsigned)j_fixlen, j_ao, 0, 0);
+        memcpy(j_scratch, j_fix, (size_t)j_fixlen);
+        j_ret += (unsigned long)run_one(j_scratch, (unsigned)j_fixlen, j_an, 1, 1);
+        (void)i;
+    }
+    j_sink = j_out;
+    __asm__ volatile("" ::: "memory");
+    if (j_len) j_ret += (unsigned long)j_sink[(j_len < sizeof j_out ? j_len : sizeof j_out) - 1];
+}
+""", [])
+
+
+# ------------------------------------------------------------------ df -----
+WORKLOADS['df'] = ("""
+#include <unistd.h>
+
+static unsigned char f_out[4096];
+static volatile unsigned char *f_sink;
+static unsigned long f_len, f_writes, f_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    ++f_writes;
+    if (f_len < sizeof f_out) {
+        size_t room = sizeof f_out - (size_t)f_len;
+        memcpy(f_out + (size_t)f_len, p, n < room ? n : room);
+    }
+    f_len += n;
+    return (ssize_t)n;
+}
+
+static void d_workload(unsigned rounds)
+{
+    unsigned r;
+    struct df_usage z, ino;
+    struct df_opts o;
+    df_make_usage(144064UL, 90112UL, &z);
+    df_make_usage(65536UL, 1234UL, &ino);
+    for (r = 0; r < rounds; ++r) {
+        o.human = 0; o.inodes_only = 0;
+        print_rows("/mnt/MINIX", &z, &ino, &o);
+        o.human = 1;
+        print_rows("/", &z, &ino, &o);
+        o.human = 0; o.inodes_only = 1;
+        print_rows("/mnt/MINIX", &z, &ino, &o);
+    }
+    f_ret += (unsigned long)f_len;
+    f_sink = f_out;
+    __asm__ volatile("" ::: "memory");
+    if (f_len) f_ret += (unsigned long)f_sink[(f_len < sizeof f_out ? f_len : sizeof f_out) - 1];
 }
 """, [])
 
@@ -448,9 +772,14 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
         'base64': ['b_len', 'b_writes', 'b_ret', 'b_out'],
         'rgrep': ['g_len', 'g_writes', 'g_ret', 'g_out'],
-        'du': ['d_len', 'd_writes', 'd_ret', 'd_out']}
+        'du': ['d_len', 'd_writes', 'd_ret', 'd_out'],
+        'bsort': ['o_len', 'o_writes', 'o_reads', 'o_ret', 'o_out'],
+        'vmstat': ['v_len', 'v_writes', 'v_ret', 'v_out'],
+        'jq': ['j_len', 'j_writes', 'j_ret', 'j_out'],
+        'df': ['f_len', 'f_writes', 'f_ret', 'f_out']}
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
-             'b_out': 8192, 'g_out': 6144, 'd_out': 8192}
+             'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
+             'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096}
 
 
 def symbols(elf):
@@ -502,7 +831,8 @@ def run(binary, tool, tmp):
 
 
 def main():
-    tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du']
+    tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
+             'bsort', 'vmstat', 'jq', 'df']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -532,7 +862,8 @@ def main():
         nr = dict(zip(names, n_v))
         same = all(br[k] == nr[k] for k in names
                    if k not in ('s_writes', 'h_writes', 't_writes',
-                                'b_writes', 'g_writes', 'd_writes'))
+                                'b_writes', 'g_writes', 'd_writes',
+                                'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '
