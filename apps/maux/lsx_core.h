@@ -79,8 +79,10 @@ int lsx_parse(int argc, char **argv, struct lsx_opts *out, int *first)
 }
 
 /* A2-1470: SGR prefix for an entry kind (0=file,1=dir,2=symlink,
- * 3=executable) when color is on; "" when off. */
-static const char *lsx_color_escape(int kind, int on)
+ * 3=executable) when color is on; "" when off.  A2-1569: unused in host
+ * test TUs that include this header without a caller (a2mux_core.h sets
+ * the same precedent); the attribute has no codegen effect. */
+static __attribute__((unused)) const char *lsx_color_escape(int kind, int on)
 {
     if (!on)
         return "";

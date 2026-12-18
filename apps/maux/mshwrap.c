@@ -478,6 +478,12 @@ console_eof:
     mw_utmp_del();
     if (have_tty)
         (void)tcsetattr(0, TCSANOW, &orig);
+    /* Release the console foreground row (count 0 clears it). */
+    {
+        static unsigned char clear[4];
+
+        (void)maux_syscall(17, clear);
+    }
     (void)kill(pid, SIGHUP);
     {
         int st;

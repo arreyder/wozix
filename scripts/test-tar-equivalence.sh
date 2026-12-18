@@ -17,7 +17,7 @@ trap 'rm -rf "$W"' EXIT
 git -C "$ROOT" show "$BASE:apps/maux/tar.c" >"$W/tar-base.c"
 cp "$ROOT/apps/maux/tar.c" "$W/tar-new.c"
 for v in base new; do
-  gcc -O1 -Wall -Wextra -o "$W/tar-$v" "$W/tar-$v.c"
+  gcc -O1 -Wall -Wextra -I "$ROOT/apps/maux" -o "$W/tar-$v" "$W/tar-$v.c"
 done
 
 # fixture tree: 0, 1, 500, 512, 513, 1024 and 4096 byte files + nesting

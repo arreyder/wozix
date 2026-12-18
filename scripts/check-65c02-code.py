@@ -614,6 +614,67 @@ def find_poll_narrowing(text):
 
 SOURCE_SCAN_DIRS = ("apps/maux", "sdk/maux")
 
+# A2-1601: a feature-test macro must precede every system header; the A2-1546
+# help-sweep inserted `#include "cli_help.h"` (which includes <string.h>) above
+# `_GNU_SOURCE`/`_POSIX_C_SOURCE` in five tools and broke their host builds.
+FEATURE_MACROS = ("_GNU_SOURCE", "_POSIX_C_SOURCE", "_DEFAULT_SOURCE", "_XOPEN_SOURCE")
+INCLUDE_ORDER_DIR = "apps/maux"
+
+
+def find_include_order(text):
+    """Return [(line, message)] for feature-test macros defined after an include."""
+    stripped = _blank_comments(text)
+    first_include = None
+    findings = []
+    for n, line in enumerate(stripped.splitlines(), 1):
+        if first_include is None and re.match(r"\s*#\s*include\b", line):
+            first_include = n
+        m = re.match(r"\s*#\s*define\s+(\w+)", line)
+        if m and m.group(1) in FEATURE_MACROS and first_include is not None:
+            findings.append((n, "#define %s after the first #include (line %d); the "
+                               "feature-test macro must precede every system header"
+                               % (m.group(1), first_include)))
+    return findings
+
+
+def scan_include_order(root):
+    """Live scan of apps/maux/*.c; returns [(path, line, message)]."""
+    findings = []
+    directory = Path(root) / INCLUDE_ORDER_DIR
+    if not directory.is_dir():
+        return findings
+    for path in sorted(directory.glob("*.c")):
+        for line, message in find_include_order(path.read_text(errors="replace")):
+            findings.append((path, line, message))
+    return findings
+
+
+def include_order_self_test(root):
+    bad = ('#include "cli_help.h"\n'
+           '#if !defined(__MOS__)\n#define _GNU_SOURCE\n#endif\n')
+    good = ('#if !defined(__MOS__)\n#define _GNU_SOURCE\n#endif\n'
+            '#include "cli_help.h"\n')
+    late_posix = '#include <errno.h>\n#define _POSIX_C_SOURCE 200809L\n'
+    comment_only = '/* #include <x.h> */\n#define _GNU_SOURCE\n'
+    cases = [("feature macro after an include is detected", bad, True),
+             ("feature macro before the includes passes", good, False),
+             ("late _POSIX_C_SOURCE is detected", late_posix, True),
+             ("an include inside a comment is not an include", comment_only, False)]
+    failures = 0
+    for name, source, want in cases:
+        got = find_include_order(source)
+        ok = bool(got) == want
+        failures += not ok
+        print(f"{'ok' if ok else 'FAIL'}  self-test: {name}"
+              + (f" ({got[0][0]}: {got[0][1]})" if got else ""))
+    live = scan_include_order(root)
+    for path, line, message in live:
+        print(f"FAIL  include-order live scan: {path}:{line}: {message}")
+    failures += bool(live)
+    print(f"include-order self-test: {'FAIL' if failures else 'PASS'} "
+          f"({failures} failures, {len(live)} live findings)")
+    return failures
+
 
 def scan_poll_narrowing(root):
     """Live-tree scan; returns [(path, line, message)]."""
@@ -676,13 +737,19 @@ def main():
                         help="only run the live poll-narrowing source scan under --root")
     args = parser.parse_args()
     if args.self_test:
-        return bool(poll_narrowing_self_test(args.root))
+        return bool(poll_narrowing_self_test(args.root) +
+                    include_order_self_test(args.root))
     if args.source_scan:
         live = scan_poll_narrowing(args.root)
         for path, line, message in live:
             print(f"FAIL  {path}:{line}: {message}")
         print(f"poll-narrowing source scan: {'FAIL' if live else 'PASS'} ({len(live)} findings)")
-        return bool(live)
+        live_order = scan_include_order(args.root)
+        for path, line, message in live_order:
+            print(f"FAIL  {path}:{line}: {message}")
+        print(f"include-order source scan: {'FAIL' if live_order else 'PASS'} "
+              f"({len(live_order)} findings)")
+        return bool(live + live_order)
     if args.manifest is None:
         parser.error("manifest is required unless --self-test or --source-scan is given")
     try:

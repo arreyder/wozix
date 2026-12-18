@@ -81,6 +81,19 @@
 #include "a2mux_session.h"
 #include "pty_relay_core.h"
 
+/* A2-1606: the console's ^C sweep now reaches the relayed shell (mshwrap
+ * declares itself on the console), and the kernel's PTY arm signals the
+ * foreground job the shell declared -- a2mux itself.  Catch it and forward
+ * the ^C byte into the ACTIVE window, so the window shell's declared job is
+ * the one interrupted (and a2mux survives). */
+static volatile sig_atomic_t got_int;
+
+static void a2mux_sigint(int sig)
+{
+    (void)sig;
+    got_int = 1;
+}
+
 extern char **environ;
 
 /* A2-1604: cold CLI/session paths go to the Language Card overlay
@@ -1511,6 +1524,13 @@ static int local_main(void)
         nfds_t np = 0;
         int r, k;
 
+        if (got_int) {
+            got_int = 0;
+            if (core.active >= 0 && core.alive[core.active])
+                (void)write_all(wins[core.active].master,
+                                (const unsigned char *)"\003", 1);
+        }
+
         pfds[np].fd = 0;
         pfds[np].events = POLLIN;
         pfds[np].revents = 0;
@@ -1697,6 +1717,7 @@ int a2mux_main(int argc, char **argv)
     a2mux_init(&core, prefix);
     build_child_env();
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, a2mux_sigint);   /* A2-1606: forward ^C to the active window */
     signal(SIGTERM, on_stop);
     signal(SIGHUP, on_stop);
 
