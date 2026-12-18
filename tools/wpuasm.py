@@ -20,7 +20,8 @@ Assembly syntax (one instruction per line; ';' and '#' start comments):
   .stack_ceiling 8
   .fuel 1000
   .entry 0
-  .caps reduce             (names: crc32 xor_fold mem_read mem_write reduce;
+  .caps reduce             (names: crc32 xor_fold mem_read mem_write reduce
+                            input_len;
                             '+' or '|' separated, or a number)
   .import REDUCE_SUM reduce
   loop:
@@ -47,6 +48,7 @@ CAPS_BITS = {
     "mem_read": (1 << 2),
     "mem_write": (1 << 3),
     "reduce": (1 << 4),
+    "input_len": (1 << 5),
 }
 HOST_CALLS = {
     "CRC32": 1,
@@ -54,6 +56,7 @@ HOST_CALLS = {
     "MEM_READ": 3,
     "MEM_WRITE": 4,
     "REDUCE_SUM": 5,
+    "INPUT_LEN": 6,
 }
 HOST_NAMES = {v: k for k, v in HOST_CALLS.items()}
 

@@ -112,7 +112,7 @@ static int run_module(const uint8_t *img, size_t img_len, const uint8_t *in,
     memset(arena, 0, sizeof arena);
     if (in_len != 0u)
         memcpy(arena, in, in_len);
-    rc = wpu_vm_run(img, img_len, arena, sizeof arena, &vm, &res);
+    rc = wpu_vm_run(img, img_len, arena, sizeof arena, &vm, 0u, &res);
     if (rc != WPU_OK)
         return rc;
     if (result != NULL)

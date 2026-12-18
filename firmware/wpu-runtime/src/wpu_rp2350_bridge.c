@@ -14,8 +14,9 @@
 #define BR_MASK \
     ((1ull << WPU_BR_T_LOAD_BEGIN) | (1ull << WPU_BR_T_LOAD_CHUNK) |    \
      (1ull << WPU_BR_T_LOAD_END) | (1ull << WPU_BR_T_EXEC) |            \
-     (1ull << WPU_BR_T_UNLOAD) | (1ull << WPU_BR_T_RESET_ALL) |          \
-     (1ull << WPU_BR_T_LIST_MODULES))
+     (1ull << WPU_BR_T_EXEC_BEGIN) | (1ull << WPU_BR_T_EXEC_CHUNK) |    \
+     (1ull << WPU_BR_T_EXEC_END) | (1ull << WPU_BR_T_UNLOAD) |          \
+     (1ull << WPU_BR_T_RESET_ALL) | (1ull << WPU_BR_T_LIST_MODULES))
 
 static void reply_err(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
                       uint8_t seq, uint8_t status, uint8_t subcode)
@@ -28,6 +29,8 @@ static void reply_ok(wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
 {
     (void)wpu_proto_send(p, tx, WPU_BR_RSP(type), seq, WPU_BST_OK, NULL, 0u);
 }
+
+static void clear_exec(wpu_bridge_t *b);
 
 static int find_slot(const wpu_bridge_t *b, uint32_t module_id)
 {
@@ -51,6 +54,167 @@ static void clear_slot(wpu_bridge_t *b, uint32_t idx)
     b->slots[idx].exec_count = 0u;
 }
 
+/* --- multi-frame EXEC staging (A2-1598) -------------------------------- */
+
+static int exec_err(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
+                    uint8_t type, uint8_t seq, uint8_t status, uint8_t sub)
+{
+    clear_exec(b);
+    reply_err(p, tx, type, seq, status, sub);
+    return 1;
+}
+
+static int on_exec_begin(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
+                         uint8_t seq, const uint8_t *pl, uint16_t len)
+{
+    int idx;
+    const wpu_bridge_slot_t *s;
+    wpu_header_t hdr;
+    const uint8_t *code = NULL;
+    uint32_t in_len, out_len;
+
+    if (len != 8u) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq,
+                        WPU_BST_BAD_PAYLOAD, WPU_OK);
+    }
+    if (b->loading || b->exec_staging) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_BAD_STATE,
+                        WPU_OK);
+    }
+    idx = find_slot(b, wpu_rd32(pl));
+    if (idx < 0 || !b->slots[idx].loaded) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_NO_MODULE,
+                        WPU_OK);
+    }
+    s = &b->slots[idx];
+    in_len = wpu_rd16(pl + 4);
+    out_len = wpu_rd16(pl + 6);
+    if (in_len > WPU_BRIDGE_EXEC_MAX || out_len > WPU_BRIDGE_EXEC_OUT_MAX) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_OVERFLOW,
+                        WPU_OK);
+    }
+    if (wpu_parse_header(s->image, s->len, &hdr, &code) != WPU_OK ||
+        code == NULL) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_VERIFY,
+                        WPU_ERR_FORMAT);
+    }
+    if (hdr.fuel_budget > b->fuel_cap) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_FUEL,
+                        WPU_ERR_FUEL);
+    }
+    if ((size_t)hdr.mem_ceiling > b->mem_cap || in_len > hdr.mem_ceiling) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_BEGIN, seq, WPU_BST_OVERFLOW,
+                        WPU_OK);
+    }
+    /* Deterministic arena for the staged run; chunks fill [0, in_len). */
+    memset(b->mem, 0, hdr.mem_ceiling);
+    b->exec_staging = 1u;
+    b->exec_id = wpu_rd32(pl);
+    b->exec_in_len = in_len;
+    b->exec_out_len = (uint16_t)out_len;
+    b->exec_got = 0u;
+    reply_ok(p, tx, WPU_BR_T_EXEC_BEGIN, seq);
+    return 1;
+}
+
+static int on_exec_chunk(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
+                         uint8_t seq, const uint8_t *pl, uint16_t len)
+{
+    uint16_t off, n;
+
+    if (!b->exec_staging) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_CHUNK, seq, WPU_BST_BAD_STATE,
+                        WPU_OK);
+    }
+    if (len < 3u || len > 2u + WPU_BRIDGE_EXEC_CHUNK_MAX) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_CHUNK, seq,
+                        WPU_BST_BAD_PAYLOAD, WPU_OK);
+    }
+    off = wpu_rd16(pl);
+    n = (uint16_t)(len - 2u);
+    if ((uint32_t)off != b->exec_got) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_CHUNK, seq, WPU_BST_BAD_OFFSET,
+                        WPU_OK);
+    }
+    if ((uint32_t)off + (uint32_t)n > b->exec_in_len) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_CHUNK, seq, WPU_BST_OVERFLOW,
+                        WPU_OK);
+    }
+    memcpy(b->mem + off, pl + 2, n);
+    b->exec_got += n;
+    reply_ok(p, tx, WPU_BR_T_EXEC_CHUNK, seq);
+    return 1;
+}
+
+static int on_exec_end(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
+                       uint8_t seq, const uint8_t *pl, uint16_t len)
+{
+    int idx;
+    const wpu_bridge_slot_t *s;
+    wpu_header_t hdr;
+    const uint8_t *code = NULL;
+    uint32_t result = 0u;
+    int err;
+
+    (void)pl;
+    if (len != 0u) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_END, seq, WPU_BST_BAD_PAYLOAD,
+                        WPU_OK);
+    }
+    if (!b->exec_staging) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_END, seq, WPU_BST_BAD_STATE,
+                        WPU_OK);
+    }
+    if (b->exec_got != b->exec_in_len) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_END, seq, WPU_BST_TRUNCATED,
+                        WPU_OK);
+    }
+    idx = find_slot(b, b->exec_id);
+    if (idx < 0 || !b->slots[idx].loaded) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_END, seq, WPU_BST_NO_MODULE,
+                        WPU_OK);
+    }
+    s = &b->slots[idx];
+    if (wpu_parse_header(s->image, s->len, &hdr, &code) != WPU_OK ||
+        code == NULL) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_END, seq, WPU_BST_VERIFY,
+                        WPU_ERR_FORMAT);
+    }
+    if (hdr.fuel_budget > b->fuel_cap) {
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_END, seq, WPU_BST_FUEL,
+                        WPU_ERR_FUEL);
+    }
+    err = wpu_vm_run(s->image, s->len, b->mem, b->mem_cap, &b->vm,
+                     b->exec_in_len, &result);
+    if (err != WPU_OK) {
+        b->execs_failed++;
+        return exec_err(b, p, tx, WPU_BR_T_EXEC_END, seq,
+                        err == WPU_ERR_FUEL ? WPU_BST_FUEL : WPU_BST_VM_FAULT,
+                        (uint8_t)err);
+    }
+    {
+        uint8_t out[WPU_PAYLOAD_MAX];
+        uint16_t out_len = b->exec_out_len;
+
+        wpu_wr32(out, result);
+        if (out_len != 0u) {
+            memcpy(out + 4, b->mem, out_len);
+        }
+        if (!wpu_proto_send(p, tx, WPU_BR_RSP(WPU_BR_T_EXEC_END), seq,
+                            WPU_BST_OK, out, (uint16_t)(4u + out_len))) {
+            b->execs_failed++;
+            clear_exec(b);
+            return 1;
+        }
+    }
+    b->execs_ok++;
+    if (b->slots[idx].exec_count < 0xFFFFu) {
+        b->slots[idx].exec_count++;
+    }
+    clear_exec(b);
+    return 1;
+}
+
 static int bridge_hook(void *ctx, wpu_proto_t *p, wpu_ring_t *tx,
                        uint8_t type, uint8_t seq, const uint8_t *payload,
                        uint16_t len);
@@ -64,6 +228,15 @@ static void abort_load(wpu_bridge_t *b)
     b->load_total = 0u;
     b->load_got = 0u;
     b->load_id = 0u;
+}
+
+static void clear_exec(wpu_bridge_t *b)
+{
+    b->exec_staging = 0u;
+    b->exec_out_len = 0u;
+    b->exec_id = 0u;
+    b->exec_in_len = 0u;
+    b->exec_got = 0u;
 }
 
 void wpu_bridge_init(wpu_bridge_t *b, uint8_t *mem, size_t mem_cap,
@@ -98,6 +271,7 @@ void wpu_bridge_reset_all(wpu_bridge_t *b)
     for (i = 0; i < WPU_BRIDGE_SLOTS; i++)
         clear_slot(b, i);
     abort_load(b);
+    clear_exec(b);
     b->evict_next = 0u;
     if (b->mem != NULL && b->mem_cap != 0u)
         memset(b->mem, 0, b->mem_cap);
@@ -115,7 +289,7 @@ static int on_load_begin(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
                   WPU_OK);
         return 1;
     }
-    if (b->loading) {
+    if (b->loading || b->exec_staging) {
         reply_err(p, tx, WPU_BR_T_LOAD_BEGIN, seq, WPU_BST_BAD_STATE, WPU_OK);
         return 1;
     }
@@ -305,7 +479,8 @@ static int on_exec(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
     if (in_len != 0u)
         memcpy(b->mem, pl + 8, in_len);
 
-    err = wpu_vm_run(s->image, s->len, b->mem, b->mem_cap, &b->vm, &result);
+    err = wpu_vm_run(s->image, s->len, b->mem, b->mem_cap, &b->vm,
+                     (uint32_t)in_len, &result);
     if (err != WPU_OK) {
         b->execs_failed++;
         reply_err(p, tx, WPU_BR_T_EXEC, seq,
@@ -383,6 +558,10 @@ static int on_unload(wpu_bridge_t *b, wpu_proto_t *p, wpu_ring_t *tx,
         reply_err(p, tx, WPU_BR_T_UNLOAD, seq, WPU_BST_BAD_PAYLOAD, WPU_OK);
         return 1;
     }
+    if (b->exec_staging) {
+        return exec_err(b, p, tx, WPU_BR_T_UNLOAD, seq, WPU_BST_BAD_STATE,
+                        WPU_OK);
+    }
     idx = find_slot(b, wpu_rd32(pl));
     if (idx < 0) {
         /* Also allow cancelling the in-flight load of this id. */
@@ -415,6 +594,12 @@ static int bridge_hook(void *ctx, wpu_proto_t *p, wpu_ring_t *tx, uint8_t type,
         return on_load_end(b, p, tx, seq, payload, len);
     case WPU_BR_T_EXEC:
         return on_exec(b, p, tx, seq, payload, len);
+    case WPU_BR_T_EXEC_BEGIN:
+        return on_exec_begin(b, p, tx, seq, payload, len);
+    case WPU_BR_T_EXEC_CHUNK:
+        return on_exec_chunk(b, p, tx, seq, payload, len);
+    case WPU_BR_T_EXEC_END:
+        return on_exec_end(b, p, tx, seq, payload, len);
     case WPU_BR_T_UNLOAD:
         return on_unload(b, p, tx, seq, payload, len);
     case WPU_BR_T_LIST_MODULES:

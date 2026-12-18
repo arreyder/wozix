@@ -54,6 +54,14 @@
 #define WCTL_BR_LIST_MODULES 0x26u /* A2-1571 */
 #define WCTL_OP_LIST_MODULES WCTL_BR_LIST_MODULES
 #define WCTL_BST_BAD_PAYLOAD 0x28u
+/* A2-1598 multi-frame EXEC staging (bridge opcodes 0x27..0x29). */
+#define WCTL_BR_EXEC_BEGIN 0x27u
+#define WCTL_BR_EXEC_CHUNK 0x28u
+#define WCTL_BR_EXEC_END 0x29u
+#define WCTL_EXEC_STREAM_MAX 4096u /* staged EXEC input ceiling */
+#define WCTL_EXEC_CHUNK_MAX 250u   /* EXEC_CHUNK data bytes per frame */
+#define WCTL_HOST_INPUT_LEN 6u     /* host call: staged input length */
+#define WCTL_CAP_INPUT_LEN (1u << 5)
 #define WCTL_LIST_ENTRY_LEN 10u
 #define WCTL_LIST_OFF_MOD_ID 0u
 #define WCTL_LIST_OFF_CODE_SIZE 4u
@@ -142,6 +150,11 @@
 #define WCTL_REG_RX 0x7u
 #define WCTL_REG_RXCNT 0x8u
 #define WCTL_REG_TXFREE 0x9u
+
+/* Shared 256-byte payload scratch: module loading (streamed), the
+ * streaming EXEC staging and the trace commands never run concurrently,
+ * so one buffer keeps the 16-bit wpuctl image inside $BE00. */
+static uint8_t wctl_scratch[WCTL_PAYLOAD_MAX];
 
 /* --- return codes --- */
 enum {
@@ -405,41 +418,62 @@ static inline int wpuctl_ping(wpuctl_t *c)
     return rc;
 }
 
-/* Load a whole wpu_mod_v1 image: BEGIN (id from header), CHUNKs, END. */
-static inline int wpuctl_load(wpuctl_t *c, const uint8_t *img, uint16_t len)
+/* Bounded chunk source: fill `dst[0..n)` with the image data at `off`.
+ * The loader/exec call it with strictly increasing, contiguous offsets,
+ * so implementations may stream sequentially. Returns 0 or -1. */
+typedef int (*wctl_chunk_src)(void *ctx, uint16_t off, uint8_t *dst,
+                              uint16_t n);
+
+static inline int wctl_mem_src(void *ctx, uint16_t off, uint8_t *dst,
+                               uint16_t n)
 {
-    static uint8_t pl[WCTL_PAYLOAD_MAX];
+    const uint8_t *img = (const uint8_t *)ctx;
+    uint16_t i;
+    for (i = 0u; i < n; i++)
+        dst[i] = img[off + i];
+    return 0;
+}
+
+/* Stream a wpu_mod_v1 image: BEGIN(id,total), CHUNKs, END. The image is
+ * never held whole, so callers can feed a file in bounded chunks. */
+static inline int wpuctl_load_from(wpuctl_t *c, uint32_t id, uint16_t total,
+                                   wctl_chunk_src src, void *ctx)
+{
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     uint16_t off = 0u;
-    uint32_t id;
     int rc;
 
-    if (!img || len < WCTL_MOD_ID_OFF + 4u || len > WCTL_MOD_MAX)
+    if (src == NULL || total < WCTL_MOD_ID_OFF + 4u || total > WCTL_MOD_MAX)
         return WCTL_E_BADARG;
-    id = wctl_rd32(img + WCTL_MOD_ID_OFF);
     wctl_wr32(pl, id);
-    wctl_wr16(pl + 4, len);
-    rc = wctl_expect(c, WCTL_BR_LOAD_BEGIN, pl, 6, WCTL_BR_RSP(WCTL_BR_LOAD_BEGIN), pl, &n);
-    if (rc != WCTL_OK)
-        return rc;
-    while (off < len) {
-        uint16_t chunk = (uint16_t)(len - off);
+    wctl_wr16(pl + 4, total);
+    rc = wctl_expect(c, WCTL_BR_LOAD_BEGIN, pl, 6,
+                     WCTL_BR_RSP(WCTL_BR_LOAD_BEGIN), pl, &n);
+    while (rc == WCTL_OK && off < total) {
+        uint16_t chunk = (uint16_t)(total - off);
         if (chunk > WCTL_CHUNK_DATA_MAX)
             chunk = WCTL_CHUNK_DATA_MAX;
         wctl_wr16(pl, off);
-        {
-            uint16_t i;
-            for (i = 0; i < chunk; i++)
-                pl[2u + i] = img[off + i];
-        }
+        if (src(ctx, off, &pl[2], chunk) != 0)
+            return WCTL_E_IO;
         rc = wctl_expect(c, WCTL_BR_LOAD_CHUNK, pl, (uint16_t)(2u + chunk),
                          WCTL_BR_RSP(WCTL_BR_LOAD_CHUNK), pl, &n);
-        if (rc != WCTL_OK)
-            return rc;
         off = (uint16_t)(off + chunk);
     }
+    if (rc != WCTL_OK)
+        return rc;
     return wctl_expect(c, WCTL_BR_LOAD_END, NULL, 0,
                        WCTL_BR_RSP(WCTL_BR_LOAD_END), pl, &n);
+}
+
+/* Whole image already in memory (built-ins, tests). */
+static inline int wpuctl_load(wpuctl_t *c, const uint8_t *img, uint16_t len)
+{
+    if (!img || len < WCTL_MOD_ID_OFF + 4u || len > WCTL_MOD_MAX)
+        return WCTL_E_BADARG;
+    return wpuctl_load_from(c, wctl_rd32(img + WCTL_MOD_ID_OFF), len,
+                            wctl_mem_src, (void *)img);
 }
 
 /* EXEC: input copied to linear memory at 0 by the bridge; result u32 and
@@ -481,6 +515,7 @@ static inline int wpuctl_exec(wpuctl_t *c, uint32_t id, const uint8_t *in,
 /* --- bench (A2-1573) ------------------------------------------------------ */
 #define WCTL_BENCH_DEFAULT_ITERS 16u
 #define WCTL_BENCH_MAX_ITERS 4096u
+
 
 /* Run exec `iters` times, verifying the result of every iteration
  * against `expected`. Stops at the first mismatch (E_MISMATCH) or
@@ -599,7 +634,10 @@ static inline int wpuctl_unload(wpuctl_t *c, uint32_t id)
  * the 256-byte ceiling sums correctly without a baked length. */
 #define WCTL_BUILTIN_SUM_ID 0xA250u
 #define WCTL_BUILTIN_XOR_ID 0xA251u
-#define WCTL_BUILTIN_SUM_LEN 72u /* 48 hdr + 8 import + 16 code */
+/* A2-1598: 48 hdr + 2*8 imports + 16 code; mem_ceiling 4096 so the
+ * module can reduce a full staged multi-frame input (INPUT_LEN). */
+#define WCTL_BUILTIN_SUM_LEN 80u
+#define WCTL_BUILTIN_CODE_OFF 64u
 #define WCTL_HOST_XOR_FOLD 2u
 #define WCTL_CAP_XOR_FOLD (1u << 1)
 #define WCTL_MOD_MAGIC 0x31555057u /* "WPU1" LE (wpu_mod.h WPU_MAGIC) */
@@ -663,10 +701,10 @@ static inline int wpuctl_builtin_build(const char *name, uint8_t *out,
             return -1;
         }
         code[clen++] = WCTL_OP_PUSH;
-        wctl_wr32(code + clen, 0u);
+        wctl_wr32(code + clen, 0u); /* addr */
         clen = (uint16_t)(clen + 4u);
-        code[clen++] = WCTL_OP_PUSH;
-        wctl_wr32(code + clen, 256u);
+        code[clen++] = WCTL_OP_CALL_HOST;
+        wctl_wr32(code + clen, WCTL_HOST_INPUT_LEN); /* -> staged len */
         clen = (uint16_t)(clen + 4u);
         code[clen++] = WCTL_OP_CALL_HOST;
         wctl_wr32(code + clen, host_id);
@@ -679,19 +717,21 @@ static inline int wpuctl_builtin_build(const char *name, uint8_t *out,
         wctl_wr16(out + 6, (uint16_t)WCTL_MOD_HEADER_LEN);
         wctl_wr32(out + 8, mid_v);
         wctl_wr16(out + 12, clen); /* code_len low half; high half zeroed */
-        wctl_wr32(out + 16, 256u); /* mem_ceiling */
+        wctl_wr32(out + 16, WCTL_EXEC_STREAM_MAX); /* mem_ceiling */
         wctl_wr32(out + 20, 8u);   /* stack_ceiling */
-        wctl_wr32(out + 24, 1000u); /* fuel_budget */
-        wctl_wr32(out + 28, capbits); /* caps */
+        wctl_wr32(out + 24, 100000u); /* fuel_budget */
+        wctl_wr32(out + 28, capbits | WCTL_CAP_INPUT_LEN); /* caps */
         wctl_wr32(out + 32, 0u);   /* entrypoint */
         wctl_wr32(out + 36, wctl_crc32(code, clen));
-        wctl_wr32(out + 40, 1u);   /* import_count */
+        wctl_wr32(out + 40, 2u);   /* import_count */
         wctl_wr32(out + 48, host_id);
         wctl_wr32(out + 52, capbits);
+        wctl_wr32(out + 56, WCTL_HOST_INPUT_LEN);
+        wctl_wr32(out + 60, WCTL_CAP_INPUT_LEN);
         for (i = 0; i < clen; i++)
-            out[56u + i] = code[i];
+            out[WCTL_BUILTIN_CODE_OFF + i] = code[i];
         if (len_out)
-            *len_out = (uint16_t)(56u + clen);
+            *len_out = (uint16_t)(WCTL_BUILTIN_CODE_OFF + clen);
         if (id_out)
             *id_out = mid_v;
     }
@@ -733,9 +773,79 @@ static inline int wpuctl_read_input_file(const char *path, uint8_t *buf,
 
 /* --- trace service client (WSP_SVC_TRACE, A2-1589) --------------------- */
 
-/* One bounded payload scratch shared by the trace commands (they never
- * run concurrently); keeps the 16-bit wpuctl image inside $BE00. */
-static uint8_t wctl_trace_scratch[WCTL_PAYLOAD_MAX];
+/* (payload scratch declared once near the top of this header) */
+
+/* --- multi-frame EXEC staging (A2-1598) ---------------------------------
+ * <=248 B uses the legacy single-frame EXEC; larger inputs stage with
+ * EXEC_BEGIN/CHUNK/END from a bounded source (strictly increasing
+ * offsets, <=250 B per chunk, up to 4096 B). The bridge zeroes the arena
+ * window at BEGIN and rejects out-of-order/oversize/truncated staging
+ * with a clean state reset. */
+static inline int wpuctl_exec_stream_from(wpuctl_t *c, uint32_t id,
+                                          uint32_t in_len, uint16_t out_len,
+                                          wctl_chunk_src src, void *ctx,
+                                          uint32_t *result_out, uint8_t *out,
+                                          uint16_t *out_got)
+{
+    uint8_t *pl = wctl_scratch;
+    uint16_t n = 0u, got, i;
+    uint32_t off = 0u;
+    int rc;
+
+    if (src == NULL || in_len > WCTL_EXEC_STREAM_MAX)
+        return WCTL_E_BADARG;
+    wctl_wr32(pl, id);
+    wctl_wr16(pl + 4, (uint16_t)in_len);
+    wctl_wr16(pl + 6, out_len);
+    rc = wctl_expect(c, WCTL_BR_EXEC_BEGIN, pl, 8u,
+                     WCTL_BR_RSP(WCTL_BR_EXEC_BEGIN), pl, &n);
+    while (rc == WCTL_OK && off < in_len) {
+        uint32_t remain = in_len - off;
+        uint16_t chunk = (remain > WCTL_EXEC_CHUNK_MAX)
+                             ? WCTL_EXEC_CHUNK_MAX
+                             : (uint16_t)remain;
+        wctl_wr16(pl, (uint16_t)off);
+        if (src(ctx, (uint16_t)off, &pl[2], chunk) != 0)
+            return WCTL_E_IO;
+        rc = wctl_expect(c, WCTL_BR_EXEC_CHUNK, pl, (uint16_t)(2u + chunk),
+                         WCTL_BR_RSP(WCTL_BR_EXEC_CHUNK), pl, &n);
+        if (rc == WCTL_OK)
+            off += chunk;
+    }
+    if (rc == WCTL_OK) {
+        rc = wctl_expect(c, WCTL_BR_EXEC_END, NULL, 0u,
+                         WCTL_BR_RSP(WCTL_BR_EXEC_END), pl, &n);
+    }
+    if (rc != WCTL_OK)
+        return rc;
+    if (n < 4u)
+        return WCTL_E_BADRESP;
+    got = (uint16_t)(n - 4u);
+    if (result_out)
+        *result_out = wctl_rd32(pl);
+    if (out_got)
+        *out_got = got;
+    if (out != NULL) {
+        for (i = 0u; i < got; i++)
+            out[i] = pl[4u + i];
+    }
+    return WCTL_OK;
+}
+
+/* Memory-backed convenience wrapper (tests, built-ins). */
+static inline int wpuctl_exec_stream(wpuctl_t *c, uint32_t id,
+                                     const uint8_t *in, uint32_t in_len,
+                                     uint16_t out_len, uint32_t *result_out,
+                                     uint8_t *out, uint16_t *out_got)
+{
+    if (in_len > WCTL_EXEC_STREAM_MAX)
+        return WCTL_E_BADARG;
+    if (in_len <= WCTL_EXEC_IN_MAX)
+        return wpuctl_exec(c, id, in, (uint16_t)in_len, out_len, result_out,
+                           out, out_got);
+    return wpuctl_exec_stream_from(c, id, in_len, out_len, wctl_mem_src,
+                                   (void *)in, result_out, out, out_got);
+}
 
 typedef struct {
     uint8_t addr_filter_en; /* 0: ignore addr_lo/addr_hi */
@@ -783,7 +893,7 @@ static inline int wpuctl_trace_status_parse(const uint8_t *p, uint16_t len,
 static inline int wpuctl_trace_arm(wpuctl_t *c,
                                    const wpuctl_trace_filter_t *f)
 {
-    uint8_t *pl = wctl_trace_scratch;
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     if (!f)
         return WCTL_E_BADARG;
@@ -803,7 +913,7 @@ static inline int wpuctl_trace_arm(wpuctl_t *c,
 
 static inline int wpuctl_trace_status(wpuctl_t *c, wpuctl_trace_status_t *out)
 {
-    uint8_t *pl = wctl_trace_scratch;
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     int rc = wctl_expect(c, WCTL_TR_STATUS, NULL, 0,
                          WCTL_TR_RSP(WCTL_TR_STATUS), pl, &n);
@@ -814,7 +924,7 @@ static inline int wpuctl_trace_status(wpuctl_t *c, wpuctl_trace_status_t *out)
 
 static inline int wpuctl_trace_reset(wpuctl_t *c)
 {
-    uint8_t *pl = wctl_trace_scratch;
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     return wctl_expect(c, WCTL_TR_RESET, NULL, 0,
                        WCTL_TR_RSP(WCTL_TR_RESET), pl, &n);
@@ -829,7 +939,7 @@ static inline int wpuctl_trace_drain_chunk(wpuctl_t *c, uint32_t start,
                                            uint8_t *last_out, uint8_t *records,
                                            uint16_t rec_cap)
 {
-    uint8_t *pl = wctl_trace_scratch;
+    uint8_t *pl = wctl_scratch;
     uint16_t n = 0u;
     uint16_t i;
     int rc;

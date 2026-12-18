@@ -136,7 +136,7 @@ int main(void)
     size_t mlen = build(mod, c.b, clen, imp_crc, 1, WPU_CAP_CRC32, 64, 8, 1000, 0);
     reset_mem((const uint8_t *)"123456789", 9);
     CHECK(wpu_verify(mod, mlen) == WPU_OK);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_OK && result == 0xCBF43926u);
 
     /* Workload 2: host XOR-fold and REDUCE_SUM over bytes 1..5. */
@@ -144,13 +144,13 @@ int main(void)
     clen = host_range_prog(&c, 0, 5, WPU_HOST_XOR_FOLD);
     mlen = build(mod, c.b, clen, imp_xor, 1, WPU_CAP_XOR_FOLD, 64, 8, 1000, 0);
     reset_mem(five, 5);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_OK && result == (1u ^ 2u ^ 3u ^ 4u ^ 5u));
 
     clen = host_range_prog(&c, 0, 5, WPU_HOST_REDUCE_SUM);
     mlen = build(mod, c.b, clen, imp_sum, 1, WPU_CAP_REDUCE, 64, 8, 1000, 0);
     reset_mem(five, 5);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_OK && result == 15u);
 
     /* Host MEM_WRITE then MEM_READ round-trip at addr 40. */
@@ -164,14 +164,14 @@ int main(void)
     mlen = build(mod, c.b, c.n, imp_rw, 2,
                  WPU_CAP_MEM_WRITE | WPU_CAP_MEM_READ, 128, 8, 1000, 0);
     reset_mem(five, 5);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_OK && result == 0x5au && mem[40] == 0x5a);
 
     /* Host-call range past the ceiling: bounds trap. */
     clen = host_range_prog(&c, 60, 10, WPU_HOST_CRC32);
     mlen = build(mod, c.b, clen, imp_crc, 1, WPU_CAP_CRC32, 64, 8, 1000, 0);
     reset_mem(five, 5);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_BOUNDS);
 
     /* Workload 3: pure-bytecode sum loop. Vars: mem32[1024]=i,
@@ -199,7 +199,7 @@ int main(void)
     mlen = build(mod, c.b, c.n, NULL, 0, 0, 2048, 8, 100000, 0);
     reset_mem(five, 5);
     CHECK(wpu_verify(mod, mlen) == WPU_OK);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_OK && result == 15u);
 
     /* Workload 4: in-place descending delta transform.
@@ -228,7 +228,7 @@ int main(void)
     const uint8_t orig[] = {10, 13, 20, 20, 7};
     const uint8_t expect[] = {10, 3, 7, 0, 243};
     reset_mem(orig, 5);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_OK && memcmp(mem, expect, 5) == 0);
     (void)loop_at; (void)jz_end;
 
@@ -238,13 +238,13 @@ int main(void)
     mlen = build(mod, c.b, c.n, NULL, 0, 0, 64, 8, 10, 0);
     reset_mem(five, 5);
     CHECK(wpu_verify(mod, mlen) == WPU_OK);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_FUEL);
     /* Host scans also charge fuel (len bytes). */
     clen = host_range_prog(&c, 0, 9, WPU_HOST_CRC32);
     mlen = build(mod, c.b, clen, imp_crc, 1, WPU_CAP_CRC32, 64, 8, 5, 0);
     reset_mem((const uint8_t *)"123456789", 9);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_FUEL);
 
     /* --- Out-of-bounds load via bytecode. --- */
@@ -253,14 +253,14 @@ int main(void)
     emit(&c, WPU_OP_LOAD8); emit(&c, WPU_OP_RET);
     mlen = build(mod, c.b, c.n, NULL, 0, 0, 2048, 8, 1000, 0);
     reset_mem(five, 5);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_BOUNDS);
     /* LOAD32 straddling the ceiling. */
     c.n = 0;
     emit_imm(&c, WPU_OP_PUSH, 2046);
     emit(&c, WPU_OP_LOAD32); emit(&c, WPU_OP_RET);
     mlen = build(mod, c.b, c.n, NULL, 0, 0, 2048, 8, 1000, 0);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_BOUNDS);
 
     /* --- Stack overflow / underflow: load-time and runtime traps. --- */
@@ -269,14 +269,14 @@ int main(void)
     emit_imm(&c, WPU_OP_PUSH, 3); emit(&c, WPU_OP_RET);
     mlen = build(mod, c.b, c.n, NULL, 0, 0, 64, 2, 1000, 0);
     CHECK(wpu_verify(mod, mlen) == WPU_ERR_VERIFY);
-    rc = wpu_vm_exec(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_exec(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_TRAP);
 
     c.n = 0;
     emit(&c, WPU_OP_ADD); emit(&c, WPU_OP_RET);
     mlen = build(mod, c.b, c.n, NULL, 0, 0, 64, 8, 1000, 0);
     CHECK(wpu_verify(mod, mlen) == WPU_ERR_VERIFY);
-    rc = wpu_vm_exec(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_exec(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_TRAP);
 
     /* Inconsistent stack depth at a join. */
@@ -346,7 +346,7 @@ int main(void)
     mlen = build(mod, c.b, clen, imp_crc, 1, 0, 64, 8, 1000, 0);
     CHECK(wpu_verify(mod, mlen) == WPU_ERR_CAP);
     reset_mem((const uint8_t *)"123456789", 9);
-    rc = wpu_vm_exec(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_exec(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_CAP);
     /* Cap granted but host call not imported. */
     mlen = build(mod, c.b, clen, NULL, 0, WPU_CAP_CRC32, 64, 8, 1000, 0);
@@ -361,7 +361,7 @@ int main(void)
     emit(&c, WPU_OP_DIV); emit(&c, WPU_OP_RET);
     mlen = build(mod, c.b, c.n, NULL, 0, 0, 64, 8, 1000, 0);
     reset_mem(five, 5);
-    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, &result);
+    rc = wpu_vm_run(mod, mlen, mem, sizeof(mem), &vm, 0u, &result);
     CHECK(rc == WPU_ERR_TRAP);
 
     /* --- Deterministic mutation sweep (no crash, known codes only).
@@ -383,7 +383,7 @@ int main(void)
         lcg = lcg * 1664525u + 1013904223u;
         bad[pos] ^= (uint8_t)(lcg >> 24);
         reset_mem((const uint8_t *)"123456789", 9);
-        rc = wpu_vm_run(bad, base_len, mem, sizeof(mem), &vm, &result);
+        rc = wpu_vm_run(bad, base_len, mem, sizeof(mem), &vm, 0u, &result);
         if (rc < 0 || rc > WPU_ERR_CAP)
             sweep_ok = 0;
     }

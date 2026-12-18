@@ -21,14 +21,84 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "wpuctl_core.h"
 
-static uint8_t img_buf[WCTL_MOD_MAX];
+/* Built-in images only (80 B); external .wmod files are streamed from
+ * disk in bounded 250-byte chunks, so no 4208-byte image buffer is held
+ * (A2-1598 keeps the 65C02 soft-stack budget healthy). */
+static uint8_t mod_buf[WCTL_BUILTIN_SUM_LEN];
 static uint8_t in_buf[WCTL_EXEC_IN_MAX];
 static uint8_t out_buf[WCTL_EXEC_OUT_MAX];
 static wpuctl_module_t mod_entries[4];
+
+/* Bounded file source for streamed module load / EXEC staging. The first
+ * `pre_len` bytes (a module header) were already read into `pre` and are
+ * served from there; everything else streams sequentially. */
+typedef struct {
+    FILE *f;
+    uint8_t pre[12];
+    uint16_t pre_len;
+} file_src_t;
+
+static int file_src_read(void *ctx, uint16_t off, uint8_t *dst, uint16_t n)
+{
+    file_src_t *fs = (file_src_t *)ctx;
+    uint16_t got = 0u;
+
+    while (got < n && (uint32_t)(off + got) < fs->pre_len) {
+        dst[got] = fs->pre[off + got];
+        got++;
+    }
+    if (got < n &&
+        fread(dst + got, 1, (size_t)(n - got), fs->f) != (size_t)(n - got)) {
+        return -1;
+    }
+    return 0;
+}
+
+static int file_size(const char *path, uint32_t *out)
+{
+    struct stat st;
+
+    if (stat(path, &st) != 0 || st.st_size < 0)
+        return -1;
+    *out = (uint32_t)st.st_size;
+    return 0;
+}
+
+/* Stream a module file over LOAD_BEGIN/CHUNK/END. Fills id_out/size_out
+ * on success. */
+static int streamed_load(wpuctl_t *c, const char *path, uint32_t *id_out,
+                         uint16_t *size_out)
+{
+    file_src_t fs;
+    uint32_t sz;
+    int rc;
+
+    if (file_size(path, &sz) != 0 || sz < 12u || sz > WCTL_MOD_MAX)
+        return WCTL_E_BADARG;
+    fs.f = fopen(path, "rb");
+    if (fs.f == NULL)
+        return WCTL_E_IO;
+    fs.pre_len = 12u;
+    if (fread(fs.pre, 1, sizeof(fs.pre), fs.f) != sizeof(fs.pre)) {
+        (void)fclose(fs.f);
+        return WCTL_E_IO;
+    }
+    rc = wpuctl_load_from(c, wctl_rd32(fs.pre + WCTL_MOD_ID_OFF),
+                          (uint16_t)sz, file_src_read, &fs);
+    (void)fclose(fs.f);
+    if (rc == WCTL_OK) {
+        if (id_out != NULL)
+            *id_out = wctl_rd32(fs.pre + WCTL_MOD_ID_OFF);
+        if (size_out != NULL)
+            *size_out = (uint16_t)sz;
+    }
+    return rc;
+}
 
 /* --- transport ---------------------------------------------------------- */
 typedef struct {
@@ -153,7 +223,8 @@ static void usage(void)
     puts("  load <mod.wpu>     load a wpu_mod_v1 module file (or load -f <path>)");
     puts("  run <mod.wpu> [in] load, exec once with --hex/-f input, unload");
     puts("  load --builtin S   load built-in module S (sum)");
-    puts("  exec <id> [in]     run module id; input: hex, --hex HEX, or -f FILE");
+    puts("  exec <id> [in]     run module id (hex, --hex HEX, -f FILE,");
+    puts("                     --file FILE streamed up to 4096 B)");
     puts("  selftest           load built-in sum, exec known input, unload");
     puts("  bench [opts]       loop built-in exec N times, verify each result");
     puts("    --builtin NAME   sum (default) or xor");
@@ -578,12 +649,12 @@ int main(int argc, char **argv)
         uint16_t mlen = 0u, got = 0u, k;
         uint32_t mid = 0u, result = 0u, expect = 0u;
         int rc;
-        if (wpuctl_builtin_build("sum", img_buf, (uint16_t)sizeof img_buf,
-                                 &mlen, &mid) != 0) {
+        if (wpuctl_builtin_build("sum", mod_buf,
+                                 (uint16_t)sizeof mod_buf, &mlen, &mid) != 0) {
             fprintf(stderr, "wpuctl: selftest: builtin build failed\n");
             return 1;
         }
-        rc = wpuctl_load(&client, img_buf, mlen);
+        rc = wpuctl_load(&client, mod_buf, mlen);
         if (report_rc("selftest load", &client, rc) != 0)
             return 1;
         for (k = 0; k < 9u; k++)
@@ -605,20 +676,20 @@ int main(int argc, char **argv)
     }
     if (strcmp(cmd, "load") == 0) {
         uint16_t n = 0u;
+        uint32_t mid = 0u;
         int rc;
         if (i >= argc) {
             usage();
             return 2;
         }
         if (strcmp(argv[i], "--builtin") == 0) {
-            uint32_t mid = 0u;
             if (i + 1 >= argc ||
-                wpuctl_builtin_build(argv[i + 1], img_buf,
-                                     (uint16_t)sizeof img_buf, &n, &mid) != 0) {
+                wpuctl_builtin_build(argv[i + 1], mod_buf,
+                                     (uint16_t)sizeof mod_buf, &n, &mid) != 0) {
                 fprintf(stderr, "wpuctl: load --builtin takes a name (sum)\n");
                 return 2;
             }
-            (void)mid;
+            rc = wpuctl_load(&client, mod_buf, n);
         } else {
             const char *path = argv[i];
             if (strcmp(argv[i], "-f") == 0) {
@@ -628,33 +699,63 @@ int main(int argc, char **argv)
                 }
                 path = argv[i + 1];
             }
-            rc = wpuctl_read_input_file(path, img_buf,
-                                        (uint16_t)sizeof img_buf, &n);
-            if (rc != 0) {
-                fprintf(stderr, "wpuctl: cannot read %s%s\n", path,
-                        rc == -2 ? " (too large)" : "");
-                return 1;
-            }
+            rc = streamed_load(&client, path, &mid, &n);
         }
-        rc = wpuctl_load(&client, img_buf, n);
         if (report_rc("load", &client, rc) != 0)
             return 1;
         printf("loaded module 0x%08lx (%lu bytes)\n",
-               (unsigned long)wctl_rd32(img_buf + WCTL_MOD_ID_OFF),
-               (unsigned long)n);
+               (unsigned long)mid, (unsigned long)n);
         return 0;
     }
     if (strcmp(cmd, "exec") == 0) {
         uint32_t id, result = 0u;
         uint16_t in_len = 0u, got = 0u, k;
+        uint8_t *src = in_buf;
+        file_src_t fs;
+        int use_file = 0;
         int rc;
+        fs.f = NULL;
+        fs.pre_len = 0;
         if (i >= argc || parse_id(argv[i], &id) != 0) {
             fprintf(stderr, "wpuctl: exec takes a module id\n");
             return 2;
         }
         i++;
         while (i < argc) {
-            if (strcmp(argv[i], "-f") == 0) {
+            if (strcmp(argv[i], "--file") == 0) {
+                uint32_t sz;
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "wpuctl: --file takes a file path\n");
+                    return 2;
+                }
+                if (file_size(argv[i + 1], &sz) != 0 ||
+                    sz > WCTL_EXEC_STREAM_MAX) {
+                    fprintf(stderr,
+                            "wpuctl: cannot read exec input %s (too large)\n",
+                            argv[i + 1]);
+                    return 1;
+                }
+                if (sz <= WCTL_EXEC_IN_MAX) {
+                    int frc = wpuctl_read_input_file(
+                        argv[i + 1], in_buf, (uint16_t)sizeof in_buf, &in_len);
+                    if (frc != 0) {
+                        fprintf(stderr, "wpuctl: cannot read exec input %s\n",
+                                argv[i + 1]);
+                        return 1;
+                    }
+                    src = in_buf;
+                } else {
+                    fs.f = fopen(argv[i + 1], "rb");
+                    if (fs.f == NULL) {
+                        fprintf(stderr, "wpuctl: cannot read exec input %s\n",
+                                argv[i + 1]);
+                        return 1;
+                    }
+                    use_file = 1;
+                    in_len = (uint16_t)sz;
+                }
+                i += 2;
+            } else if (strcmp(argv[i], "-f") == 0) {
                 int frc;
                 if (i + 1 >= argc) {
                     fprintf(stderr, "wpuctl: -f takes a file path\n");
@@ -690,8 +791,20 @@ int main(int argc, char **argv)
             fprintf(stderr, "wpuctl: exec takes one input source\n");
             return 2;
         }
-        rc = wpuctl_exec(&client, id, in_buf, in_len, in_len, &result,
-                         out_buf, &got);
+        {
+            uint16_t out_len = (in_len > WCTL_EXEC_OUT_MAX)
+                                   ? (uint16_t)WCTL_EXEC_OUT_MAX
+                                   : in_len;
+            if (use_file)
+                rc = wpuctl_exec_stream_from(&client, id, (uint32_t)in_len,
+                                             out_len, file_src_read, &fs,
+                                             &result, out_buf, &got);
+            else
+                rc = wpuctl_exec_stream(&client, id, src, (uint32_t)in_len,
+                                        out_len, &result, out_buf, &got);
+            if (use_file)
+                (void)fclose(fs.f);
+        }
         if (report_rc("exec", &client, rc) != 0)
             return 1;
         printf("result %lu (0x%08lx)\n", (unsigned long)result,
@@ -712,19 +825,13 @@ int main(int argc, char **argv)
             usage();
             return 2;
         }
-        rc = wpuctl_read_input_file(argv[i], img_buf,
-                                    (uint16_t)sizeof img_buf, &n);
-        if (rc != 0) {
-            fprintf(stderr, "wpuctl: cannot read %s%s\n", argv[i],
-                    rc == -2 ? " (too large)" : "");
+        rc = streamed_load(&client, argv[i], &mid, &n);
+        if (rc != WCTL_OK) {
+            (void)report_rc("run load", &client, rc);
             return 1;
         }
         i++;
-        if (n < WCTL_MOD_ID_OFF + 4u) {
-            fprintf(stderr, "wpuctl: %s: not a .wpu module (too small)\n",
-                    argv[i - 1]);
-            return 1;
-        }
+        (void)n;
         while (i < argc) {
             if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
                 rc = wpuctl_read_input_file(argv[i + 1], in_buf,
@@ -755,10 +862,6 @@ int main(int argc, char **argv)
             fprintf(stderr, "wpuctl: run takes one input source\n");
             return 2;
         }
-        mid = wctl_rd32(img_buf + WCTL_MOD_ID_OFF);
-        rc = wpuctl_load(&client, img_buf, n);
-        if (report_rc("run load", &client, rc) != 0)
-            return 1;
         rc = wpuctl_exec(&client, mid, in_buf, in_len, in_len, &result,
                          out_buf, &got);
         {
@@ -824,7 +927,7 @@ int main(int argc, char **argv)
                 in_buf[k] = def_in[k];
             in_len = 9u;
         }
-        if (wpuctl_builtin_build(bname, img_buf, (uint16_t)sizeof img_buf,
+        if (wpuctl_builtin_build(bname, mod_buf, (uint16_t)sizeof mod_buf,
                                  &mlen, &mid) != 0) {
             fprintf(stderr, "wpuctl: bench --builtin takes sum or xor\n");
             return 2;
@@ -832,7 +935,7 @@ int main(int argc, char **argv)
         use_xor = mid == WCTL_BUILTIN_XOR_ID;
         expected = use_xor ? wpuctl_expected_xor(in_buf, in_len)
                            : wpuctl_expected_sum(in_buf, in_len);
-        rc = wpuctl_load(&client, img_buf, mlen);
+        rc = wpuctl_load(&client, mod_buf, mlen);
         if (report_rc("bench load", &client, rc) != 0)
             return 1;
         t0 = (unsigned long)clock();

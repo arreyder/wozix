@@ -38,6 +38,14 @@
 #define WPU_BR_T_RESET_ALL  0x25u /* payload: empty; unload all + zero mem */
 #define WPU_BR_T_LIST_MODULES 0x26u /* payload: empty (A2-1571) */
 #define WPU_OP_LIST_MODULES WPU_BR_T_LIST_MODULES /* brief alias */
+/* A2-1598 multi-frame EXEC (same semantics as EXEC, staged input):
+ *   EXEC_BEGIN payload: module_id u32, in_len u16, out_len u16
+ *   EXEC_CHUNK payload: offset u16, data[0..250]
+ *   EXEC_END   payload: empty (runs the staged input)
+ * A single-frame EXEC (<= 248 input bytes) keeps working unchanged. */
+#define WPU_BR_T_EXEC_BEGIN 0x27u
+#define WPU_BR_T_EXEC_CHUNK 0x28u
+#define WPU_BR_T_EXEC_END   0x29u
 
 #define WPU_BR_RSP(t) ((uint8_t)(WPU_T_RSP_BIT | (t)))
 
@@ -82,6 +90,8 @@
                             WPU_CODE_MAX) /* 4208 */
 #define WPU_BRIDGE_EXEC_OUT_MAX \
     (WPU_PAYLOAD_MAX - 4u) /* result u32 must fit the response frame */
+#define WPU_BRIDGE_EXEC_MAX 4096u      /* staged multi-frame input ceiling */
+#define WPU_BRIDGE_EXEC_CHUNK_MAX 250u /* EXEC_CHUNK data bytes per frame */
 
 typedef struct {
     uint32_t module_id;
@@ -104,6 +114,13 @@ typedef struct {
     uint16_t load_total; /* total_len from LOAD_BEGIN */
     uint16_t load_got;   /* contiguous bytes received so far */
     uint32_t load_id;    /* module_id from LOAD_BEGIN */
+    /* Multi-frame EXEC staging (A2-1598), one EXEC in flight at a time. */
+    uint8_t  exec_staging;  /* 1 between EXEC_BEGIN and EXEC_END/abort */
+    uint8_t  exec_reserved;
+    uint16_t exec_out_len;  /* response readback length from EXEC_BEGIN */
+    uint32_t exec_id;       /* module_id from EXEC_BEGIN */
+    uint32_t exec_in_len;   /* declared total staged input length */
+    uint32_t exec_got;      /* contiguous bytes staged so far */
     wpu_vm_t vm;
     uint32_t execs_ok;
     uint32_t execs_failed;

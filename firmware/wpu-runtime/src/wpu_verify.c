@@ -34,6 +34,7 @@ static uint32_t host_required_cap(uint32_t host_id)
     case WPU_HOST_MEM_READ: return WPU_CAP_MEM_READ;
     case WPU_HOST_MEM_WRITE: return WPU_CAP_MEM_WRITE;
     case WPU_HOST_REDUCE_SUM: return WPU_CAP_REDUCE;
+    case WPU_HOST_INPUT_LEN: return WPU_CAP_INPUT_LEN;
     default: return 0;
     }
 }
@@ -150,7 +151,9 @@ static void stack_effect(uint8_t op, uint32_t host_id, int32_t *need,
     case WPU_OP_JZ:
     case WPU_OP_JNZ: *need = 1; *net = -1; break;
     case WPU_OP_CALL_HOST:
-        if (host_id == WPU_HOST_MEM_READ) {
+        if (host_id == WPU_HOST_INPUT_LEN) {
+            *need = 0; *net = 1;
+        } else if (host_id == WPU_HOST_MEM_READ) {
             *need = 1;
         } else if (host_id == WPU_HOST_MEM_WRITE) {
             *need = 2; *net = -2;

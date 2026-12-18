@@ -255,7 +255,9 @@ static size_t build(uint8_t *mod, uint32_t id, const uint8_t *code,
     return off + code_len;
 }
 
-static uint8_t mod_crc[1024], mod_add[1024], mod_loop[1024];
+static uint8_t mod_crc[1024], mod_add[1024], mod_loop[1024], mod_lsum[1024];
+static uint16_t len_lsum = 0u;
+#define WL_LSUM_ID 0xA205u
 static size_t len_crc, len_add, len_loop;
 static cb_t cb;
 
@@ -279,6 +281,21 @@ static void build_modules(void)
     cb.n = 0;
     emit_imm(&cb, WPU_OP_JMP, 0);
     len_loop = build(mod_loop, 0xA203, cb.b, cb.n, NULL, 0, 0, 64, 1000);
+
+    /* A2-1598 length-aware sum: sums mem[0..INPUT_LEN). */
+    {
+        static const wpu_import_t imp_lsum[] = {
+            {WPU_HOST_REDUCE_SUM, WPU_CAP_REDUCE},
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_REDUCE_SUM);
+        emit(&cb, WPU_OP_RET);
+        len_lsum = (uint16_t)build(mod_lsum, WL_LSUM_ID, cb.b, cb.n, imp_lsum,
+                                   2, WPU_CAP_REDUCE | WPU_CAP_INPUT_LEN, 4096,
+                                   100000);
+    }
 }
 
 /* --- scenarios -------------------------------------------------------------- */
@@ -1099,6 +1116,82 @@ static void scenario_multi_modules(void)
           result == 42u);
 }
 
+/* --- streaming EXEC staging (A2-1598) ------------------------------------- */
+static void scenario_stream_exec(void)
+{
+    static uint8_t in[WCTL_EXEC_STREAM_MAX];
+    static const uint16_t sizes[2] = {512u, 1024u};
+    uint8_t out[4];
+    uint16_t got = 0u;
+    uint32_t result = 0u;
+    size_t s;
+
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+
+    /* staged inputs (length-prefixed adler32 module, mem_ceiling 2048) */
+    for (s = 0u; s < 2u; s++) {
+        uint16_t total = sizes[s];
+        uint16_t payload = (uint16_t)(total - 4u);
+        uint16_t i;
+
+        wctl_wr32(in, payload);
+        for (i = 0u; i < payload; i++)
+            in[4u + i] = (uint8_t)(i * 13u + 1u);
+        result = 0u;
+        CHECK(wpuctl_exec_stream(&client, WL_ADLER_ID, in, total, 0u, &result,
+                                 out, &got) == WCTL_OK);
+        CHECK(got == 0u && result == wl_ref_adler32(in + 4, payload));
+    }
+
+    /* 4 KiB staged input over a 4096-ceiling length-aware module */
+    {
+        uint32_t expect = 0u;
+        uint16_t i;
+
+        setup(1);
+        CHECK(wpuctl_load(&client, mod_lsum, len_lsum) == WCTL_OK);
+        for (i = 0u; i < WCTL_EXEC_STREAM_MAX; i++)
+            in[i] = (uint8_t)(i * 11u + 7u);
+        for (i = 0u; i < WCTL_EXEC_STREAM_MAX; i++)
+            expect += in[i];
+        CHECK(wpuctl_exec_stream(&client, WL_LSUM_ID, in,
+                                 WCTL_EXEC_STREAM_MAX, 0u, &result, out,
+                                 &got) == WCTL_OK);
+        CHECK(result == expect);
+    }
+
+    /* 248/249 boundary: single-frame vs EXEC_BEGIN/CHUNK/END */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    {
+        uint16_t payload = 244u; /* total 248 */
+        uint16_t i;
+
+        wctl_wr32(in, payload);
+        for (i = 0u; i < payload; i++)
+            in[4u + i] = (uint8_t)(i * 5u + 3u);
+        CHECK(wpuctl_exec_stream(&client, WL_ADLER_ID, in, 248u, 0u, &result,
+                                 out, &got) == WCTL_OK);
+        CHECK(result == wl_ref_adler32(in + 4, payload));
+
+        payload = 245u; /* total 249 -> staged */
+        wctl_wr32(in, payload);
+        for (i = 0u; i < payload; i++)
+            in[4u + i] = (uint8_t)(i * 5u + 3u);
+        CHECK(wpuctl_exec_stream(&client, WL_ADLER_ID, in, 249u, 0u, &result,
+                                 out, &got) == WCTL_OK);
+        CHECK(result == wl_ref_adler32(in + 4, payload));
+    }
+
+    /* >4096 is rejected client-side before any wire traffic */
+    CHECK(wpuctl_exec_stream(&client, WL_ADLER_ID, in,
+                             WCTL_EXEC_STREAM_MAX + 1u, 0u, &result, out,
+                             &got) == WCTL_E_BADARG);
+    /* the device stays healthy after the rejected stream */
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
 int main(int argc, char **argv)
 {
     const char *wldir = argc > 1 ? argv[1] : "build/workloads";
@@ -1125,6 +1218,7 @@ int main(int argc, char **argv)
     scenario_happy();
     scenario_list();
     scenario_multi_modules();
+    scenario_stream_exec();
     scenario_builtin();
     scenario_bench_xor();
     scenario_file_module();

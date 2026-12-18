@@ -256,32 +256,76 @@ random-type and random-payload frames, post-CRC mutations, and
 truncated frames) asserting a PING/PONG recovery after every
 iteration and a clean valid load+exec at the end.
 
-## Wire/gas budget (`wpu-bench`, A2-1597)
+## Multi-frame `EXEC` staging (A2-1598)
+
+A single WSP frame carries at most 256 payload bytes, so the legacy
+`EXEC` (0x23) input stays capped at 248 B. Full disk blocks and 4 KiB
+buffers use the staged form, which keeps the single-frame command 100%
+backward compatible:
+
+| request | response | payload |
+|---|---|---|
+| `EXEC_BEGIN` `0x27` | `0xA7` | `module_id u32`, `in_len u16` (1..4096), `out_len u16` |
+| `EXEC_CHUNK` `0x28` | `0xA8` | `offset u16`, `data[1..250]` |
+| `EXEC_END` `0x29` | `0xA9` | empty; returns `result u32` + `out_len` bytes from offset 0 |
+
+Rules: `EXEC_BEGIN` requires no load or other exec staging in flight,
+requires the module to be loaded, `in_len <= 4096`, `in_len <= the
+module's mem_ceiling` and `out_len <= 252`; it zeroes the arena window and
+starts staging (nothing executes). Chunks must arrive in strictly
+increasing offset order (`offset == bytes staged so far`) and may not run
+past `in_len`. `EXEC_END` requires exactly `in_len` bytes staged, then
+runs `wpu_vm_run()` over the full staged length. Any error clears the
+staging state immediately (`bad-state` for orphan chunk/end or
+interleaving with `LOAD_*`/`UNLOAD`, `bad-offset` for an out-of-order
+chunk, `overflow` for an oversize declaration/chunk, `truncated` for an
+early end, `no-module` for an unknown id, `vm-fault`/`fuel` with the
+runtime subcode); a fresh `EXEC_BEGIN` always recovers, and `RESET_ALL`
+aborts staging.
+
+Length awareness: the new host call `WPU_HOST_INPUT_LEN` (6, capability
+`WPU_CAP_INPUT_LEN` bit 5) returns the staged input length, so a module
+can reduce/checksum exactly the payload it was given instead of a fixed
+window. The `sum`/`xor`/`crc32` reference images now read it
+(`PUSH 0; CALL_HOST INPUT_LEN; CALL_HOST <reduce>; RET`, mem_ceiling
+4096); older length-prefixed modules are unaffected.
+
+Guest side: `wpuctl exec --file <path>` streams 249..4096 B through the
+staging commands (<=248 B still uses one `EXEC` frame), rejects larger
+files with `(too large)` before any frame, and reads the file in bounded
+250-byte chunks. Module files and exec inputs are streamed the same way:
+`wpuctl` no longer holds a 4 KiB image buffer, which recovered the 65C02
+soft-stack budget (41,674 B image, `check-tool-stack.py` frame 170 with
+1,584 B of room).
+
+## Wire/gas budget (`wpu-bench`, A2-1597/1598)
 
 `firmware/wpu-runtime/build/wpu-bench` (built by `make test`; `--smoke`
 runs the 64/256 sizes and is part of `make test`/`test-asan`) verifies and
 executes the `sum`/`xor`/`crc32` reference `.wmod` images across payload
-sizes 64/256/1024/4096 and accounts the `WSP_SVC_MOD` wire cost with the
-frame model: `LOAD_BEGIN` 8+6+2, each `LOAD_CHUNK` 8+n+2 (n<=250),
-`LOAD_END` 8+0+2, `EXEC` 8-byte header + input plus 10 B/frame overhead,
-response 8+4+2. A single EXEC frame carries at most 248 input bytes, so
-`exec_fits` marks protocol-legal sizes and `exec_frames` is the ideal
-chunked count for the rest. The reduction window is fixed by the module
-(`mem[0..256)`; payload pattern `mem[i]=i*7+1`), so results repeat across
-sizes and the sizes measure transport cost. Measured (deterministic;
-image 72 B = 3 load frames / 108 B, response 14 B, `steps=4`,
-`fuel_used=260` for every row):
+sizes 64/256/512/1024/4096 and accounts the real `WSP_SVC_MOD` wire cost:
+single-frame `EXEC` (8-byte header + input) for <=248 B, and the
+`EXEC_BEGIN` (8 B) + `EXEC_CHUNK` (2+<=250 B) + `EXEC_END` (0) staging for
+everything larger, plus a 4-byte-result response frame, each frame +10 B
+header/CRC overhead. The modules are **length-aware** (`WPU_HOST_INPUT_LEN`
+returns the staged length; the reduction runs over `mem[0..in_len)`), so
+one image covers every size. Payload pattern `mem[i]=i*7+1`; every row is
+checked against an independent reference and repeats across runs. Measured
+(deterministic; image 80 B = 3 load frames / 116 B, response 14 B,
+`steps=4` for every row):
 
-| size | `exec_fits` | `exec_frames` | `exec_bytes` | `wire_bytes` |
-|---|---|---|---|---|
-| 64 | 1 | 1 | 82 | 204 |
-| 256 | 0 | 2 | 284 | 406 |
-| 1024 | 0 | 5 | 1082 | 1204 |
-| 4096 | 0 | 17 | 4274 | 4396 |
+| size | `exec_fits` | `exec_frames` | `exec_bytes` | `wire_bytes` | `fuel_used` |
+|---|---|---|---|---|---|
+| 64 | 1 | 1 | 82 | 212 | 68 |
+| 256 | 0 | 2 | 294 | 424 | 260 |
+| 512 | 0 | 3 | 560 | 690 | 516 |
+| 1024 | 0 | 5 | 1092 | 1222 | 1028 |
+| 4096 | 0 | 17 | 4284 | 4414 | 4100 |
 
-Results per module: `sum` `0x00007f80`, `xor` `0x00000000`, `crc32`
-`0xd48ddfe9` (all three checked against independent references inside
-the tool). `--json` emits one deterministic JSON object per row.
+Results: `sum` `0x00001c60/0x00007f80/0x0000ff00/0x0001fe00/0x0007f800`,
+`xor` `0x80` then `0` for every larger size, `crc32`
+`0x7806812c/0xd48ddfe9/0x5faf1107/0x0e00d889/0x8d1fe65a` (64/256/512/1024/
+4096 respectively). `--json` emits one deterministic JSON object per row.
 
 ## `.wmod` packing and inspection (A2-1596)
 
@@ -289,6 +333,9 @@ The bridge holds **three** module slots (A2-1597): loading an id that is
 already resident replaces it in place (no duplicate entries), the first
 empty slot is used next, and only then does round-robin eviction kick
 in; `WSP_SVC_MOD` `LIST_MODULES` reports the resident set.
+The reference images are length-aware (A2-1598): they call
+`WPU_HOST_INPUT_LEN` first, so `sum`/`xor`/`crc32` reduce exactly the
+staged input (64..4096 B) rather than a fixed window.
 `firmware/wpu-runtime/build/wpu-pack` (built by `make -C firmware test`)
 is the reference host packer/inspector for `wpu_mod_v1` images: `build
 <sum|xor|crc32> <out.wmod>` emits a module that is passed through

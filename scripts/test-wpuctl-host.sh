@@ -62,10 +62,33 @@ WPUCTL_DUMP_BUILTIN_DIR="$dump" \
 cmp "$E2E/sum.wmod" "$dump/sum.wpu" || fail "packed sum != SDK builtin"
 rm -rf "$dump"
 
+# A2-1598 payload files for `wpuctl exec --file`: 512/1024/4096 B plus an
+# over-limit file; expected sums/crc32 are computed independently here.
+python3 -I -B - "$E2E" <<'PY'
+import os, sys, zlib
+d = sys.argv[1]
+def mk(name, n):
+    data = bytes(((i * 13 + 5) & 0xFF) for i in range(n))
+    with open(os.path.join(d, name), "wb") as f:
+        f.write(data)
+    return data
+p512 = mk("p512.bin", 512)
+p1024 = mk("p1024.bin", 1024)
+p4096 = mk("p4096.bin", 4096)
+with open(os.path.join(d, "pbig.bin"), "wb") as f:
+    f.write(b"\x00" * 4097)
+with open(os.path.join(d, "stream.expected"), "w") as f:
+    f.write("sum512=%d\n" % sum(p512))
+    f.write("sum1024=%d\n" % sum(p1024))
+    f.write("sum4096=%d\n" % sum(p4096))
+    f.write("crc1024=%d\n" % zlib.crc32(p1024))
+PY
+
 if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
     "$E2E" "$E2E/sum.wmod" "$E2E/xor.wmod" "$E2E/crc32.wmod" \
     "$E2E/bad-magic.wmod" "$E2E/bad-crc.wmod" "$E2E/bad-trunc.wmod" \
-    "$E2E/big.wmod" >"$E2E/harness.log" 2>&1; then
+    "$E2E/big.wmod" "$E2E/p512.bin" "$E2E/p1024.bin" "$E2E/p4096.bin" \
+    "$E2E/pbig.bin" >"$E2E/harness.log" 2>&1; then
     cat "$E2E/harness.log"
     fail "host_trace_device exited nonzero"
 fi
@@ -127,24 +150,36 @@ grep -q 'slot 0 id 0x0000a250 code 16 ' "$E2E/harness.log" ||
 grep -q 'result 477' "$E2E/harness.log" || fail "packed exec result"
 grep -q 'wpuctl: load rejected: verify' "$E2E/harness.log" ||
     fail "corrupt .wmod rejection"
-grep -q 'cannot read .*big.wmod (too large)' "$E2E/harness.log" ||
+grep -q 'load failed (-5)' "$E2E/harness.log" ||
     fail "oversize .wmod rejection"
 
 echo "== multi-module coexistence + bad-.wmod matrix (A2-1597) =="
 grep -q '^modules 3$' "$E2E/harness.log" || fail "multi list count 3"
 grep -q '^modules 2$' "$E2E/harness.log" || fail "multi list count 2"
 grep -q 'result 49 (0x00000031)' "$E2E/harness.log" || fail "xor result"
-grep -q 'result 1580020364 (0x5e2d328c)' "$E2E/harness.log" ||
+grep -q 'result 3421780262 (0xcbf43926)' "$E2E/harness.log" ||
     fail "crc32 result"
 [ "$(grep -c 'load rejected: verify' "$E2E/harness.log")" = 3 ] ||
     fail "expected 3 verifier rejections"
-[ "$(grep -c 'big.wmod (too large)' "$E2E/harness.log")" = 1 ] ||
+[ "$(grep -c 'load failed (-5)' "$E2E/harness.log")" = 1 ] ||
     fail "expected 1 oversize rejection"
 cmp "$E2E/multi.a2tr" "$E2E/multi.expected.a2tr"
 "$A2TRACE" verify "$E2E/multi.a2tr" >"$E2E/multi.verify"
 grep -q '^verdict=ok ' "$E2E/multi.verify" || fail "multi verify"
 "$A2TRACE" stats "$E2E/multi.a2tr" |
     grep -q ' records=118 opcode_fetches=43$' || fail "multi stats"
+
+echo "== exec --file streaming (A2-1598) =="
+sum512=$(sed -n 's/^sum512=//p' "$E2E/stream.expected")
+sum1024=$(sed -n 's/^sum1024=//p' "$E2E/stream.expected")
+sum4096=$(sed -n 's/^sum4096=//p' "$E2E/stream.expected")
+crc1024=$(sed -n 's/^crc1024=//p' "$E2E/stream.expected")
+grep -q "result $sum512 " "$E2E/harness.log" || fail "exec --file 512"
+grep -q "result $sum1024 " "$E2E/harness.log" || fail "exec --file 1024"
+grep -q "result $sum4096 " "$E2E/harness.log" || fail "exec --file 4096"
+grep -q "result $crc1024 " "$E2E/harness.log" || fail "exec --file crc32"
+grep -q 'cannot read exec input .*pbig.bin (too large)' "$E2E/harness.log" ||
+    fail "exec --file >4096 rejection"
 cmp "$E2E/packed1.a2tr" "$E2E/packed1.expected.a2tr"
 cmp "$E2E/packed2.a2tr" "$E2E/packed2.expected.a2tr"
 cmp "$E2E/packed1.a2tr" "$E2E/packed2.a2tr"
@@ -224,25 +259,27 @@ python3 -I -B tools/wpuasm.py --self-test
 wasm_tmp=$(mktemp -d)
 cat > "$wasm_tmp/sum.wpuasm" <<'EOF'
 .module_id 0xA250
-.mem_ceiling 256
+.mem_ceiling 4096
 .stack_ceiling 8
-.fuel 1000
-.caps reduce
+.fuel 100000
+.caps reduce+input_len
 .import REDUCE_SUM reduce
+.import INPUT_LEN input_len
     push 0
-    push 256
+    call_host INPUT_LEN
     call_host REDUCE_SUM
     ret
 EOF
 cat > "$wasm_tmp/xor.wpuasm" <<'EOF'
 .module_id 0xA251
-.mem_ceiling 256
+.mem_ceiling 4096
 .stack_ceiling 8
-.fuel 1000
-.caps xor_fold
+.fuel 100000
+.caps xor_fold+input_len
 .import XOR_FOLD xor_fold
+.import INPUT_LEN input_len
     push 0
-    push 256
+    call_host INPUT_LEN
     call_host XOR_FOLD
     ret
 EOF

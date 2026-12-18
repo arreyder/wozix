@@ -260,9 +260,57 @@ static frame_t *unload_mod(uint32_t id)
     return cmd(WPU_BR_T_UNLOAD, pl, sizeof pl);
 }
 
+/* --- multi-frame EXEC helpers (A2-1598) --------------------------------- */
+static frame_t *exec_begin(uint32_t id, uint16_t in_len, uint16_t out_len)
+{
+    uint8_t pl[8];
+
+    put32(pl, id);
+    put16(pl + 4, in_len);
+    put16(pl + 6, out_len);
+    return cmd(WPU_BR_T_EXEC_BEGIN, pl, sizeof pl);
+}
+
+static frame_t *exec_chunk(uint16_t off, const uint8_t *data, uint16_t n)
+{
+    uint8_t pl[2 + 250];
+
+    put16(pl, off);
+    if (n != 0u)
+        memcpy(pl + 2, data, n);
+    return cmd(WPU_BR_T_EXEC_CHUNK, pl, (uint16_t)(2u + n));
+}
+
+static frame_t *exec_end(void)
+{
+    return cmd(WPU_BR_T_EXEC_END, NULL, 0);
+}
+
+/* Stage and run `len` bytes in <=250-byte chunks; returns the END frame. */
+static frame_t *exec_staged(uint32_t id, const uint8_t *in, uint16_t len)
+{
+    frame_t *r = exec_begin(id, len, 0);
+    uint16_t off = 0u;
+
+    if (r == NULL || r->status != WPU_BST_OK)
+        return r;
+    while (off < len) {
+        uint32_t remain = (uint32_t)len - (uint32_t)off;
+        uint16_t n = (uint16_t)(remain < 250u ? remain : 250u);
+
+        r = exec_chunk(off, in + off, n);
+        if (r == NULL || r->status != WPU_BST_OK)
+            return r;
+        off = (uint16_t)(off + n);
+    }
+    return exec_end();
+}
+
 /* --- scenarios -------------------------------------------------------------- */
 static uint8_t mod_crc[8192], mod_xor[8192], mod_loop[8192], mod_add[8192];
-static size_t len_crc, len_xor, len_loop, len_add;
+static uint8_t mod_lsum[8192];
+static size_t len_crc, len_xor, len_loop, len_add, len_lsum;
+#define MOD_LSUM_ID 0xA205u
 static cb_t cb;
 
 static void build_modules(void)
@@ -297,6 +345,21 @@ static void build_modules(void)
     emit(&cb, WPU_OP_ADD);
     emit(&cb, WPU_OP_RET);
     len_add = build(mod_add, 0xA204, cb.b, cb.n, NULL, 0, 0, 64, 1000);
+
+    /* A2-1598 length-aware sum: sums mem[0..INPUT_LEN) so multi-frame
+     * staging is observable over the whole payload. */
+    {
+        static const wpu_import_t imp_lsum[] = {
+            {WPU_HOST_REDUCE_SUM, WPU_CAP_REDUCE},
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_REDUCE_SUM);
+        emit(&cb, WPU_OP_RET);
+        len_lsum = build(mod_lsum, MOD_LSUM_ID, cb.b, cb.n, imp_lsum, 2,
+                         WPU_CAP_REDUCE | WPU_CAP_INPUT_LEN, 4096, 100000);
+    }
 }
 
 static void scenario_multi_module(void)
@@ -329,6 +392,94 @@ static void scenario_multi_module(void)
     CHECK(r != NULL && r->status == WPU_BST_OK);
     r = unload_mod(0xA201);
     CHECK(r != NULL && r->status == WPU_BST_NO_MODULE);
+}
+
+static void scenario_multi_exec(void)
+{
+    static uint8_t payload[4096];
+    frame_t *r;
+    uint32_t expect = 0u;
+    uint16_t i;
+
+    for (i = 0u; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(i * 7u + 1u);
+
+    /* 1. the length-aware module runs every staged size correctly */
+    {
+        static const uint16_t sizes[] = {64u, 256u, 512u, 1024u, 4096u};
+        size_t k;
+
+        for (k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+            uint16_t len = sizes[k];
+
+            setup(0u);
+            CHECK(load_image(MOD_LSUM_ID, mod_lsum, len_lsum, 200)->status ==
+                  WPU_BST_OK);
+            r = exec_staged(MOD_LSUM_ID, payload, len);
+            CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+                  r->status == WPU_BST_OK && r->len == 4u);
+            expect = 0u;
+            for (i = 0u; i < len; i++)
+                expect += payload[i];
+            CHECK(r != NULL && r->len == 4u &&
+                  wpu_rd32(r->payload) == expect);
+        }
+    }
+
+    /* 2. bounds/order/state rejections */
+    setup(0u);
+    CHECK(load_image(MOD_LSUM_ID, mod_lsum, len_lsum, 200)->status ==
+          WPU_BST_OK);
+
+    r = exec_chunk(0u, payload, 10u);
+    CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_CHUNK) &&
+          r->status == WPU_BST_BAD_STATE);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    r = exec_begin(MOD_LSUM_ID, (uint16_t)(WPU_BRIDGE_EXEC_MAX + 1u), 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
+    r = exec_begin(MOD_LSUM_ID, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    /* out-of-order first chunk clears the staging state */
+    r = exec_chunk(5u, payload, 5u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_OFFSET);
+    r = exec_chunk(0u, payload, 5u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    /* oversize chunk beyond the declared total */
+    r = exec_begin(MOD_LSUM_ID, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    r = exec_chunk(0u, payload, 11u);
+    CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
+    /* truncated END */
+    r = exec_begin(MOD_LSUM_ID, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 5u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_TRUNCATED);
+    /* unloaded id */
+    r = exec_begin(0xDEADu, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_NO_MODULE);
+    /* a fresh BEGIN after every error works */
+    r = exec_staged(MOD_LSUM_ID, payload, 10u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 4u);
+
+    /* 3. EXEC/LOAD interleaving is rejected and recovers */
+    r = load_begin(0xA999u, 64u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    r = exec_begin(MOD_LSUM_ID, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    r = cmd(WPU_BR_T_LOAD_END, NULL, 0);
+    CHECK(r != NULL && r->status == WPU_BST_TRUNCATED);
+    r = exec_staged(MOD_LSUM_ID, payload, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_mod(MOD_LSUM_ID, payload, 16u, 0u) != NULL);
+
+    /* 4. reset while staging: state and arena recover */
+    r = exec_begin(MOD_LSUM_ID, 32u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(cmd(WPU_BR_T_RESET_ALL, NULL, 0)->status == WPU_BST_OK);
+    r = exec_chunk(0u, payload, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
 }
 
 static void scenario_corruption_and_recovery(void)
@@ -603,6 +754,7 @@ int main(void)
 {
     build_modules();
     scenario_multi_module();
+    scenario_multi_exec();
     scenario_corruption_and_recovery();
     scenario_verify_fuel_overflow();
     scenario_fuel_cap();

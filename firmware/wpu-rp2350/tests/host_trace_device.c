@@ -245,6 +245,71 @@ static int serve_guest(const char *bin, char *const *argv, int expect_rc)
 static int write_file(const char *path, const uint8_t *buf, size_t len);
 static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len);
 
+/* A2-1598: real `wpuctl exec --file` runs — 512/1024/4096 B staged over
+ * EXEC_BEGIN/CHUNK/END (the guest reads in bounded chunks); the oversize
+ * file must be refused client-side with a clean exit 1. */
+static void stream_session(const char *bin, const char *sum,
+                           const char *crc, const char *p512,
+                           const char *p1024, const char *p4096,
+                           const char *pbig)
+{
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)sum, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)"--file",
+                     (char *)p512, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)"--file",
+                     (char *)p1024, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)"--file",
+                     (char *)p4096, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)"0xA250", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)crc, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA252", (char *)"--file",
+                     (char *)p1024, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)"0xA252", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)sum, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)"0xA250", (char *)"--file",
+                     (char *)pbig, NULL};
+        serve_guest(bin, a, 1);
+    }
+}
+
 /* A2-1597: three modules co-resident across the three bridge slots —
  * load all, list, exec each, unload/reload the middle, replace a
  * duplicate id, then capture + drain. */
@@ -425,8 +490,9 @@ static void packed_session(const char *bin, const char *wmod,
 #define BR_HOOK_MASK                                                        \
     ((1ull << WPU_BR_T_LOAD_BEGIN) | (1ull << WPU_BR_T_LOAD_CHUNK) |        \
      (1ull << WPU_BR_T_LOAD_END) | (1ull << WPU_BR_T_EXEC) |                \
-     (1ull << WPU_BR_T_UNLOAD) | (1ull << WPU_BR_T_RESET_ALL) |             \
-     (1ull << WPU_BR_T_LIST_MODULES))
+     (1ull << WPU_BR_T_EXEC_BEGIN) | (1ull << WPU_BR_T_EXEC_CHUNK) |        \
+     (1ull << WPU_BR_T_EXEC_END) | (1ull << WPU_BR_T_UNLOAD) |              \
+     (1ull << WPU_BR_T_RESET_ALL) | (1ull << WPU_BR_T_LIST_MODULES))
 #define TRACE_HOOK_MASK                                                     \
     ((1ull << WPU_TR_T_ARM) | (1ull << WPU_TR_T_STATUS) |                   \
      (1ull << WPU_TR_T_DRAIN) | (1ull << WPU_TR_T_RESET))
@@ -582,7 +648,8 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "usage: host_trace_device <wpuctl-binary> <outdir>"
                 " [sum.wmod xor.wmod crc32.wmod bad-magic.wmod"
-                " bad-crc.wmod bad-trunc.wmod big.wmod]\n");
+                " bad-crc.wmod bad-trunc.wmod big.wmod"
+                " p512.bin p1024.bin p4096.bin pbig.bin]\n");
         return 2;
     }
     bin = argv[1];
@@ -715,12 +782,20 @@ int main(int argc, char **argv)
         bads[1] = argv[7]; /* bad-crc */
         bads[2] = argv[8]; /* bad-truncated */
         bads[3] = argv[9]; /* oversize */
+
         device_init_combined();
         for (i = 0u; i < 4u; i++) {
             char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
                          (char *)"load", (char *)bads[i], NULL};
             serve_guest(bin, a, 1);
         }
+    }
+
+    /* 8. `exec --file` streaming (A2-1598). */
+    if (argc >= 14) {
+        device_init_combined();
+        stream_session(bin, argv[3], argv[5], argv[10], argv[11], argv[12],
+                       argv[13]);
     }
 
     printf("host_trace_device: %d checks, %d failures\n", checks, failures);

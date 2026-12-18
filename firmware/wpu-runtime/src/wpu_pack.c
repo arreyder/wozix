@@ -105,7 +105,7 @@ static int cmd_build(const char *name, const char *out)
         return 4;
     }
     memset(g_arena, 0, sizeof(g_arena));
-    rc = wpu_vm_run(g_img, len, g_arena, sizeof(g_arena), &vm, &result);
+    rc = wpu_vm_run(g_img, len, g_arena, sizeof(g_arena), &vm, 0u, &result);
     if (rc != WPU_OK) {
         fprintf(stderr, "wpu-pack: internal: selftest failed (%s)\n",
                 err_name(rc));
