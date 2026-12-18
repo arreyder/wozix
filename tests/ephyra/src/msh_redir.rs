@@ -1,8 +1,10 @@
-//! ROCK-P2 `msh_redir` slice (A2-1163): `msh` multi-fd redirection and
-//! `>> file 2>&1` ordering oracle, differential against the **real**
-//! `apps/maux/msh.c` from the read-only A2-1160 worktree (`$A2_MSH_C`
-//! overrides; sibling `a2-1160/apps/maux/msh.c` is the default, the
-//! in-repo `apps/maux/msh.c` the merged-tree fallback).
+//! ROCK-P2 `msh_redir` slice (A2-1163; pin_tree migration A2-1579):
+//! `msh` multi-fd redirection and `>> file 2>&1` ordering oracle,
+//! differential against the **real** pinned `apps/maux/msh.c`
+//! (`317ed85b`, SHA-256 `3bb6a812...`, resolved via
+//! `pin_tree::resolve_pinned_tree` git-object fallback so sibling
+//! worktree drift can never break `campaign --smoke`; `$A2_MSH_C`
+//! still overrides explicitly).
 //!
 //! The host harness compiles `msh.c` with `-DMSH_HOST -DMSH_TEST_MAIN`
 //! and calls its `msh_test_fdacts()` hook, which parses a generated
@@ -33,7 +35,41 @@ const FILE_SEED: &[u8] = b"seed";
 /// the `>4` redirection policy pin probes.
 const MSH_STAT_FILES: usize = 8;
 
-/// `apps/maux/msh.c` from the read-only A2-1160 worktree.
+pub const MSH_REDIR_REV: &str = "317ed85b1c19752cb344edfec76b787d4eb13b27";
+pub const MSH_REDIR_C_SHA: &str = "3bb6a812f91bf5266bcc4fb2b22156cfaf6bb299c7aaa1aa2fff1d7206fb59d9";
+const REL_MSH_C: &str = "apps/maux/msh.c";
+
+fn msh_redir_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![PinFile { rel: REL_MSH_C, sha: MSH_REDIR_C_SHA }]
+}
+fn msh_redir_candidates() -> Vec<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_MSH_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1314")); }
+    cands.push(root);
+    cands
+}
+/// Pinned-tree resolution for `msh.c` (A2-1579): env/sibling/root
+/// candidates verified by SHA, else materialized from git objects at
+/// `MSH_REDIR_REV`. Never resolves through the mutable a2-1160 sibling.
+pub fn msh_redir_tree() -> Result<PathBuf, String> {
+    crate::pin_tree::resolve_pinned_tree(&msh_redir_candidates(), MSH_REDIR_REV, &msh_redir_files())
+}
+pub fn msh_redir_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    let bytes = std::fs::read(tree.join(REL_MSH_C)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    vec![
+        ("msh.c sha", crate::sha256::sha256_hex(&bytes) == MSH_REDIR_C_SHA),
+        ("build_fdacts present", text.contains("static NOINLINE i8 build_fdacts(void)")),
+        ("fd_cmap lookup", text.contains("u8 src = (ds >= 0 && ds < 8) ? fd_cmap[(u8)ds] : (u8)ds;")),
+        ("test hook present", text.contains("int msh_test_fdacts(const char *cmd, int out_fd, unsigned char *buf, int buflen)")),
+    ]
+}
+
+/// `apps/maux/msh.c` pinned at `MSH_REDIR_REV` via `pin_tree`.
+/// `$A2_MSH_C` overrides explicitly (must exist).
 pub fn msh_c_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_MSH_C") {
         let p = PathBuf::from(p);
@@ -42,25 +78,7 @@ pub fn msh_c_path() -> Result<PathBuf, String> {
         }
         return Err(format!("A2_MSH_C={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let mut cands = Vec::new();
-    if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1160/apps/maux/msh.c"));
-    }
-    cands.push(r.join("apps/maux/msh.c"));
-    for p in &cands {
-        if p.exists() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "msh.c not found (tried {}); set A2_MSH_C",
-        cands
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
+    Ok(msh_redir_tree()?.join(REL_MSH_C))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +94,7 @@ const HARNESS_C: &str = r#"/* A2-1163 msh_redir harness: parses one command line
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int msh_test_fdacts(const char *cmd, int out_fd, unsigned char *buf, int buflen);
 
@@ -89,6 +108,13 @@ static int hexval(int c)
 
 int main(void)
 {
+    /* Deterministic fd allocation (A2-1576/A2-1579): the oracle plan
+     * assumes the first redirection open lands on fd 3. Inherited fds
+     * > 2 from the parent test/campaign process (e.g. an outer shell's
+     * fd 3) would shift every allocation by one and falsely fail
+     * fdacts. Close them. */
+    for (int fd = 3; fd < 1024; fd++)
+        close(fd);
     char line[8192];
 
     while (fgets(line, (int)sizeof line, stdin)) {

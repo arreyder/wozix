@@ -67,6 +67,7 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("wpu_fpga_bus_trace_contract", a2::wpu_fpga_bus_trace_contract::wfb_tree(), a2::wpu_fpga_bus_trace_contract::wfb_pins);
     check("wpu_offload_runtime_contract", a2::wpu_offload_runtime_contract::wrt_tree(), a2::wpu_offload_runtime_contract::wrt_pins);
     check("maux_rescue_image_contract", a2::maux_rescue_image_contract::mri_tree(), a2::maux_rescue_image_contract::mri_pins);
+    check("msh_redir", a2::msh_redir::msh_redir_tree(), a2::msh_redir::msh_redir_pins);
     check("wpuasm_and_wpuctl_file_offload_contract", a2::wpuasm_wpuctl_file_offload::wao_tree(), a2::wpuasm_wpuctl_file_offload::wao_pins);
     check("pdos_neg_cache_contract", a2::pdos_neg_cache::pnc_tree(), a2::pdos_neg_cache::pnc_pins);
     check("cogs_aq_once_lease", a2::cogs_aq_once_lease::ca_tree(), a2::cogs_aq_once_lease::ca_pins);
