@@ -211,5 +211,21 @@ out=$(python3 -I -B scripts/check-ptmp-clobber.py 2>&1); rc=$?
 case "$out" in *"check-ptmp-clobber: PASS"*|*"check-ptmp-clobber: SKIP"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-ptmp-clobber live B1_CALL clobbers (rc=$rc)"
 
+echo "== A2-1580: direct-checker invocation hints =="
+for c in check-direct-pty check-direct-ksock-abi; do
+    out=$(python3 -I -B "scripts/$c.py" --help 2>&1); rc=$?
+    if [ "$rc" = 0 ] && printf '%s' "$out" | grep -qF "usage: $c.py KERNEL LISTING TOOLCHAIN_BIN"; then
+        note ok "$c --help prints usage (rc=$rc)"
+    else
+        note x "$c --help prints usage (rc=$rc)"
+    fi
+    out=$(python3 -I -B "scripts/$c.py" 2>&1); rc=$?
+    if [ "$rc" = 2 ] && printf '%s' "$out" | grep -qF "usage: $c.py KERNEL LISTING TOOLCHAIN_BIN"; then
+        note ok "$c no-arg exits 2 with usage (rc=$rc)"
+    else
+        note x "$c no-arg exits 2 with usage (rc=$rc)"
+    fi
+done
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]

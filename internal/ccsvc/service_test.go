@@ -11,16 +11,57 @@ import (
 	"time"
 )
 
+// A2-1580: the LLVM path links libmaux.a and the cc65 path links
+// /sdk/lib/maux.lib.  Checking only libmaux.a let a fresh worktree that had
+// built the LLVM half (the image build does) fail inside the sandbox with a
+// bare `ld65: Error: Input file '/sdk/lib/maux.lib' not found` instead of
+// saying what to build.  `make maux-sdk` builds both.
+func sdkLibsMissing(root string) []string {
+	var missing []string
+	for _, name := range []string{"libmaux.a", "maux.lib"} {
+		if _, err := os.Stat(filepath.Join(root, "build", "sdk", "maux", name)); err != nil {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
 func testRoot(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "build", "sdk", "maux", "libmaux.a")); err != nil {
-		t.Skip("maux SDK not built yet (run make maux-sdk)")
+	if missing := sdkLibsMissing(root); len(missing) > 0 {
+		t.Skipf("maux SDK not built yet (missing build/sdk/maux/%s; run make maux-sdk)",
+			strings.Join(missing, ", "))
 	}
 	return root
+}
+
+// TestSDKLibsMissing pins the guard's detection and the exact names it names.
+func TestSDKLibsMissing(t *testing.T) {
+	root := t.TempDir()
+	if missing := sdkLibsMissing(root); len(missing) != 2 ||
+		missing[0] != "libmaux.a" || missing[1] != "maux.lib" {
+		t.Fatalf("empty root: got %v, want [libmaux.a maux.lib]", missing)
+	}
+	dir := filepath.Join(root, "build", "sdk", "maux")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "libmaux.a"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if missing := sdkLibsMissing(root); len(missing) != 1 || missing[0] != "maux.lib" {
+		t.Fatalf("libmaux.a only: got %v, want [maux.lib]", missing)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "maux.lib"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if missing := sdkLibsMissing(root); len(missing) != 0 {
+		t.Fatalf("both libs: got %v, want none", missing)
+	}
 }
 
 const helloSrc = `#include <stdio.h>
