@@ -48,9 +48,9 @@ say "$HTAIL"
 case "$HTAIL" in *"0 failures") ;; *) say "test-maux-resolve-route: host core failed"; exit 1;; esac
 
 say "== target builds (LLVM-MOS) =="
-# A2-1614: the four wired clients join the size/headroom gate; a2xterm is
-# built too but its resolution stays on the gateway (the audit in
-# reports/agent-8/A2-1614.md proves the chip resolver cannot fit its link).
+# A2-1614: the four wired clients join the size/headroom gate. A2-1626:
+# a2xterm resolves too, its resolver compiled into the LC overlay; the extra
+# check below keeps that overlay and its heap gate honest.
 for t in route host httpget nc telnet gopher timesync a2xterm; do
     stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1
     BIN="$ROOT/build/bin/maux-llvm/$t.bin"
@@ -65,5 +65,16 @@ for t in route host httpget nc telnet gopher timesync a2xterm; do
         { tail -5 "$LOG"; say "test-maux-resolve-route: $t's soft stack does not fit"; exit 1; }
     say "  $(tail -1 "$LOG")"
 done
+
+# A2-1626: a2xterm's resolver lives in .lc.text. The overlay must fit the
+# 12,032 B LC window (the link asserts it) and the resolver must really be
+# there, not silently back in the flat image; heap_start stays under $B700.
+AMAP="$ROOT/build/bin/maux-llvm/a2xterm.map"
+lcsz=$(awk '$NF==".lc" && $1=="d000" {print $3; exit}' "$AMAP")
+hs=$(grep -m1 '__heap_start = ABSOLUTE' "$AMAP" | awk '{print $1}')
+cd_at=$(awk '$NF=="chip_dns" {print $1; exit}' "$AMAP")
+case "$cd_at" in d*|e*|f*) ;; *) say "  a2xterm: chip_dns is not in the LC overlay (\$${cd_at:-none})"; exit 1;; esac
+[ "$((0x$hs))" -le "$((0xB700))" ] || { say "  a2xterm: __heap_start \$$hs is past \$B700"; exit 1; }
+say "  a2xterm LC: $((0x$lcsz)) B of 12032 ($((12032 - 0x$lcsz)) B free), chip_dns at \$$(echo "$cd_at" | tr a-f A-F), heap_start \$$(echo "$hs" | tr a-f A-F) ($((0xB700 - 0x$hs)) B under \$B700)"
 
 say "test-maux-resolve-route: HOST gates PASS (0 MAME invocations)"

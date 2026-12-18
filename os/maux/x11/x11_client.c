@@ -25,6 +25,33 @@
 typedef char x11_id_type_must_be_32_bit[
     (sizeof(((struct x11_conn *)0)->next_id) == 4) ? 1 : -1];
 
+/* A2-1626: printf-free text. snprintf/sprintf pulled the libc print core
+ * (~4.4 KiB with vsnprintf/vfprintf) into every 65C02 X11 client, the room
+ * a2xterm needed for its chip resolver. Writes a, b, c and (when has_num)
+ * the decimal num into out, truncated to cap-1 like snprintf. */
+static void x11_cat(char *out, int cap, const char *a, const char *b,
+                    const char *c, int has_num, unsigned num)
+{
+    const char *part[4];
+    char d[6], *p = out, *end;
+    int i, k = 5;
+
+    if (!out || cap <= 0)
+        return;
+    end = out + cap - 1;
+    d[5] = '\0';
+    if (has_num)
+        do {
+            d[--k] = (char)('0' + num % 10u);
+            num /= 10u;
+        } while (num && k);
+    part[0] = a; part[1] = b; part[2] = c; part[3] = has_num ? d + k : 0;
+    for (i = 0; i < 4; i++)
+        for (a = part[i]; a && *a && p < end; )
+            *p++ = *a++;
+    *p = '\0';
+}
+
 static int tcp_open(const char *host, int port)
 {
 #ifdef X11_HOST
@@ -50,7 +77,7 @@ static int tcp_open(const char *host, int port)
     char spec[64];
     if ((int)strlen(host) + 16 >= (int)sizeof spec)
         return -1;
-    sprintf(spec, "tcp://%s:%d", host, port);
+    x11_cat(spec, (int)sizeof spec, "tcp://", host, ":", 1, (unsigned)port);
     net_prefer_ksock(1);
     return net_open(spec);
 #endif
@@ -180,26 +207,26 @@ int x11_connect(struct x11_conn *c, const char *display, const char *authname,
     c->fd = -1;
     if (!x11_parse_display(display, host, sizeof host, &disp, &port)) {
         if (err && errcap)
-            snprintf(err, (size_t)errcap, "bad DISPLAY \"%s\"", display ? display : "");
+            x11_cat(err, errcap, "bad DISPLAY \"", display ? display : "", "\"", 0, 0);
         return -1;
     }
     c->fd = tcp_open(host, port);
     if (c->fd < 0) {
         if (err && errcap)
-            snprintf(err, (size_t)errcap, "cannot connect to %s:%d", host, port);
+            x11_cat(err, errcap, "cannot connect to ", host, ":", 1, (unsigned)port);
         return -1;
     }
     n = x11_build_setup(authname, auth, authlen, req, sizeof req);
     if (n < 0 || tcp_write(c->fd, req, n) != n) {
         if (err && errcap)
-            snprintf(err, (size_t)errcap, "cannot send the setup request");
+            x11_cat(err, errcap, "cannot send the setup request", 0, 0, 0, 0);
         tcp_close(c->fd);
         c->fd = -1;
         return -1;
     }
     if (read_full(c->fd, rep, 8, 3000) != 8) {
         if (err && errcap)
-            snprintf(err, (size_t)errcap, "no setup reply");
+            x11_cat(err, errcap, "no setup reply", 0, 0, 0, 0);
         tcp_close(c->fd);
         c->fd = -1;
         return -1;
@@ -229,14 +256,14 @@ int x11_connect(struct x11_conn *c, const char *display, const char *authname,
 
         if (read_full(c->fd, rep + 8, keep, 3000) != keep) {
             if (err && errcap)
-                snprintf(err, (size_t)errcap, "short setup reply");
+                x11_cat(err, errcap, "short setup reply", 0, 0, 0, 0);
             tcp_close(c->fd);
             c->fd = -1;
             return -1;
         }
         if (body > keep && drain(c->fd, body - keep, 3000) != 0) {
             if (err && errcap)
-                snprintf(err, (size_t)errcap, "short setup reply");
+                x11_cat(err, errcap, "short setup reply", 0, 0, 0, 0);
             tcp_close(c->fd);
             c->fd = -1;
             return -1;
