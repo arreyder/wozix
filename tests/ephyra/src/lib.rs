@@ -171,3 +171,5 @@ pub mod wave14_base64cp;
 pub mod wave15_jq_cron;
 pub mod wave16_cogs_spflash;
 pub mod msh_prefix_env;
+pub mod wave17_oz_sweep;
+pub mod msh_bigscript;
