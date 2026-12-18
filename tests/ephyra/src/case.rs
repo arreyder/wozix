@@ -25643,3 +25643,157 @@ fn mutate_twn(c: &TwnCase, g: &mut Source) -> TwnCase {
 }
 pub fn twn_gen() -> impl ephyra::Gen<Value = TwnCase> { gen_twn.with_shrink(shrink_twn).with_mutate(mutate_twn).boxed() }
 pub fn twn_shrink_candidates(c: &TwnCase) -> Vec<TwnCase> { let mut v = Vec::new(); let _ = shrink_twn(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const CST_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CstInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl CstInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CstCase { pub inputs: Vec<CstInput> }
+impl CstCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > CST_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 4 || i.p1 > 1 || i.p2 > 1 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 7 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 4 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 4 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 3 || i.p1 > 2 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                6 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                7 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn cst_witness_inputs() -> Vec<CstInput> {
+    let mut v = Vec::new();
+    for p0 in 0..5u32 { for p1 in 0..2u32 { for p2 in 0..2u32 { v.push(CstInput::new(0, p0, p1, p2, 0)); } } }
+    for p0 in 0..8u32 { v.push(CstInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(CstInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(CstInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(CstInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { for p1 in 0..3u32 { v.push(CstInput::new(5, p0, p1, 0, 0)); } }
+    for p0 in 0..4u32 { v.push(CstInput::new(6, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { v.push(CstInput::new(7, p0, 0, 0, 0)); }
+    v
+}
+fn cst_input(g: &mut Source) -> CstInput {
+    let k = g.int(0u32..8) as u8;
+    match k {
+        0 => CstInput::new(k, g.int(0u32..=4), g.int(0u32..=1), g.int(0u32..=1), 0),
+        1 => CstInput::new(k, g.int(0u32..=7), 0, 0, 0),
+        2 | 4 => CstInput::new(k, g.int(0u32..=4), 0, 0, 0),
+        3 | 6 => CstInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        5 => CstInput::new(k, g.int(0u32..=3), g.int(0u32..=2), 0, 0),
+        _ => CstInput::new(k, g.int(0u32..=5), 0, 0, 0),
+    }
+}
+fn gen_cst(g: &mut Source) -> CstCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = cst_witness_inputs(); } else {
+        let n = g.int(1u32..=CST_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(cst_input(g)); }
+    }
+    inputs.truncate(CST_MAX_INPUTS);
+    let c = CstCase { inputs };
+    if c.in_support() { c } else { CstCase { inputs: cst_witness_inputs() } }
+}
+fn shrink_cst(c: &CstCase, visitor: &mut dyn FnMut(CstCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: CstCase, visitor: &mut dyn FnMut(CstCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_cst(c: &CstCase, g: &mut Source) -> CstCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = cst_input(g); }
+    else if m.inputs.len() < CST_MAX_INPUTS { m.inputs.push(cst_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn cst_gen() -> impl ephyra::Gen<Value = CstCase> { gen_cst.with_shrink(shrink_cst).with_mutate(mutate_cst).boxed() }
+pub fn cst_shrink_candidates(c: &CstCase) -> Vec<CstCase> { let mut v = Vec::new(); let _ = shrink_cst(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const ELB_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElbInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl ElbInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElbCase { pub inputs: Vec<ElbInput> }
+impl ElbCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > ELB_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 5 || i.p1 > 5 || i.p2 > 5 || i.p3 > 1 { return false; } }
+                1 => { if i.p0 > 2 || i.p1 > 2 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 5 || i.p1 > 5 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn elb_witness_inputs() -> Vec<ElbInput> {
+    let mut v = Vec::new();
+    for p0 in 0..6u32 { for p1 in 0..6u32 { v.push(ElbInput::new(0, p0, p1, 0, 1)); } }
+    v.push(ElbInput::new(0, 3, 3, 0, 0));
+    v.push(ElbInput::new(0, 0, 0, 1, 0));
+    v.push(ElbInput::new(0, 0, 0, 2, 0));
+    v.push(ElbInput::new(0, 0, 0, 3, 0));
+    v.push(ElbInput::new(0, 0, 0, 4, 1));
+    v.push(ElbInput::new(0, 2, 2, 5, 0));
+    v.push(ElbInput::new(0, 5, 5, 1, 0));
+    v.push(ElbInput::new(0, 1, 1, 4, 0));
+    for p0 in 0..3u32 { for p1 in 0..3u32 { v.push(ElbInput::new(1, p0, p1, 0, 0)); } }
+    for p0 in 0..6u32 { v.push(ElbInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { for p1 in [0u32, 2, 5] { v.push(ElbInput::new(3, p0, p1, 0, 0)); } }
+    v
+}
+fn elb_input(g: &mut Source) -> ElbInput {
+    let k = g.int(0u32..4) as u8;
+    match k {
+        0 => ElbInput::new(k, g.int(0u32..=5), g.int(0u32..=5), g.int(0u32..=5), g.int(0u32..=1)),
+        1 => ElbInput::new(k, g.int(0u32..=2), g.int(0u32..=2), 0, 0),
+        2 => ElbInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        _ => ElbInput::new(k, g.int(0u32..=5), g.int(0u32..=5), 0, 0),
+    }
+}
+fn gen_elb(g: &mut Source) -> ElbCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = elb_witness_inputs(); } else {
+        let n = g.int(1u32..=ELB_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(elb_input(g)); }
+    }
+    inputs.truncate(ELB_MAX_INPUTS);
+    let c = ElbCase { inputs };
+    if c.in_support() { c } else { ElbCase { inputs: elb_witness_inputs() } }
+}
+fn shrink_elb(c: &ElbCase, visitor: &mut dyn FnMut(ElbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: ElbCase, visitor: &mut dyn FnMut(ElbCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_elb(c: &ElbCase, g: &mut Source) -> ElbCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = elb_input(g); }
+    else if m.inputs.len() < ELB_MAX_INPUTS { m.inputs.push(elb_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn elb_gen() -> impl ephyra::Gen<Value = ElbCase> { gen_elb.with_shrink(shrink_elb).with_mutate(mutate_elb).boxed() }
+pub fn elb_shrink_candidates(c: &ElbCase) -> Vec<ElbCase> { let mut v = Vec::new(); let _ = shrink_elb(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
