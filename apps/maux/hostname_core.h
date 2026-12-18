@@ -4,7 +4,9 @@
 #define HOSTNAME_CORE_H
 
 #define HN_MAX 63
-#define HN_PATH "/etc/hostname"
+#ifndef HN_PATH
+#define HN_PATH "/etc/hostname"      /* overridable for host tests */
+#endif
 #define HN_FALLBACK "apple2e"
 
 /* An RFC 1123 label: 1..63 bytes of [A-Za-z0-9-], not starting or ending

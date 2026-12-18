@@ -105,7 +105,7 @@ stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
     { tail -30 "$W/tools.log"; exit 1; }
 
 # plain text: the lab tools and msh read it as it is
-cp etc/hosts etc/inetd.conf etc/route.conf etc/resolv.conf "$W/etc/"
+cp etc/hosts etc/hostname etc/inetd.conf etc/route.conf etc/resolv.conf "$W/etc/"
 # A2-1637: /etc/timezone is written below from the rc.conf TZ= value, so
 # the key and the runtime file cannot drift at build time.
 

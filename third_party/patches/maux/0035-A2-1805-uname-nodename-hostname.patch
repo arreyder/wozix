@@ -1,0 +1,196 @@
+From df2f5b7cc9c1dac2f39f21458c28f25dd791f9fa Mon Sep 17 00:00:00 2001
+From: agent-8 <agent-8@wozix.invalid>
+Date: Fri, 18 Dec 2026 13:56:20 -0600
+Subject: [PATCH] uname: read /etc/hostname for the nodename (A2-1805)
+
+A2-1805 configures the physical //e as a2e0: /etc/hostname = a2e0 is
+the card's name, and /bin/hostname(1) and httpd already read it, but
+uname answered the hardcoded apple2e machine-class constant, so the
+one hostname surface that could disagree did.  Read the first
+whitespace-delimited token of /etc/hostname (1..63 bytes, the RFC 1123
+label bound hostname(1) enforces) for the nodename field; absent,
+unreadable, empty or over-long input keeps the apple2e fallback, so
+the maux test images (which ship no /etc/hostname) are unchanged and
+the release-stamp reader's read path is reused, not duplicated.
+---
+ src/bin/uname.s | 138 +++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 130 insertions(+), 8 deletions(-)
+
+diff --git a/src/bin/uname.s b/src/bin/uname.s
+index f788640..d75a211 100644
+--- a/src/bin/uname.s
++++ b/src/bin/uname.s
+@@ -19,12 +19,16 @@
+ *   sysname  "Wozix" -- this system's name, not ProDOS's (uname
+ *            answers for the OS running the process, and a
+ *            ProDOS-hosted process is still a maux process).
+-*   nodename "apple2e" -- POSIX REQUIRES this field even though
+-*            maux has no hostname concept and no network stack
+-*            to name a host for (grepped: no HOSTNAME/nodename
+-*            equate anywhere in inc/ or src/kernel). A
+-*            constant naming the machine class is the honest
+-*            answer available, not an invented network name.
++*   nodename -- A2-1805: the first whitespace-delimited token
++*            of /etc/hostname, the file /bin/hostname(1) writes
++*            and httpd reads, so a card configured as `a2e0`
++*            answers `uname -n` = `a2e0`. POSIX REQUIRES this
++*            field; maux itself has no kernel hostname (grepped:
++*            no HOSTNAME/nodename equate anywhere in inc/ or
++*            src/kernel), so when the file is absent, unreadable,
++*            empty or longer than 63 bytes the "apple2e" machine
++*            class constant is the fallback -- the card keeps a
++*            stable nodename even without the file.
+ *   release  "1.0" -- grepped inc/ and src/kernel/ for a
+ *            kernel version equate or boot banner string; there
+ *            is none (docs list dates and commit hashes, never
+@@ -131,9 +135,10 @@ START       lda   #<OPTLIST
+             jsr   PRFLD
+ :ckn        lda   NFLAG
+             beq   :ckr
++            jsr   BUILDNODE
+             jsr   PRSEP
+-            lda   #<NODENAME
+-            ldx   #>NODENAME
++            lda   NODEPTR
++            ldx   NODEPTR+1
+             jsr   PRFLD
+ :ckr        lda   RFLAG
+             beq   :ckv
+@@ -209,6 +214,120 @@ PRSEP       lda   NEEDSP
+             jsr   PUTS
+ :nosp       rts
+ 
++*---------------------------------------------------------------
++* A2-1805: /etc/hostname nodename.
++*
++* The file is the same one /bin/hostname(1) writes and httpd
++* reads, so the card's configured name is answered everywhere.
++* The first whitespace-delimited token (space, TAB, CR, LF in
++* plain or high-bit form) is the name; it must be 1..63 bytes
++* (the RFC 1123 label bound /bin/hostname enforces) or the
++* "apple2e" fallback stands. The read is bounded at 127 bytes
++* like the release stamp; a token longer than 63 bytes is
++* malformed by shape, not truncated into a false valid name.
++* NODEPTR always points at a NUL-terminated string.
++*
++* Uses ONLY liba -- no direct syscalls, no raw gate address.
++*---------------------------------------------------------------
++BUILDNODE   lda   #<NODENAME
++            sta   NODEPTR
++            lda   #>NODENAME
++            sta   NODEPTR+1
++            jsr   VINIT
++            lda   #<HNEPATH
++            sta   PTR0
++            lda   #>HNEPATH
++            sta   PTR0+1
++            lda   #<PATHBUF
++            sta   PTR1
++            lda   #>PATHBUF
++            sta   PTR1+1
++            jsr   MKPATH
++            bcc   :mkok
++            jmp   BNDONE
++:mkok       lda   #<OPARM
++            ldx   #>OPARM
++            jsr   SC_OPEN
++            bcc   :opok
++            jmp   BNDONE
++:opok       lda   OPARM_REF
++            sta   RPARM_REF
++            lda   #<RPARM
++            ldx   #>RPARM
++            jsr   SC_READ
++            bcc   :rdok
++            stz   UOK
++            bra   :close
++:rdok       lda   RPARM_TRANS
++            sta   ULEN
++            lda   RPARM_TRANS+1
++            sta   ULEN+1
++            lda   #1
++            sta   UOK
++:close      lda   OPARM_REF
++            sta   CPARM_REF
++            lda   #<CPARM
++            ldx   #>CPARM
++            jsr   SC_CLOSE
++            lda   UOK
++            bne   :have
++            jmp   BNDONE
++:have       ldy   #0
++:lead       cpy   ULEN
++            bcc   :leadok
++            jmp   BNDONE
++:leadok     lda   URAW,y
++            jsr   ISWS
++            bcc   :tok
++            iny
++            bra   :lead
++:tok        sty   UTMP
++:scan       cpy   ULEN
++            bcc   :scanok
++            bra   :end
++:scanok     lda   URAW,y
++            jsr   ISWS
++            bcs   :end
++            iny
++            bra   :scan
++:end        tya
++            sec
++            sbc   UTMP
++            bne   :nonempty
++            jmp   BNDONE
++:nonempty   cmp   #64
++            bcc   :lenok
++            jmp   BNDONE
++:lenok      lda   #0
++            sta   URAW,y
++            lda   UTMP
++            clc
++            adc   #<URAW
++            sta   NODEPTR
++            lda   #>URAW
++            adc   #0
++            sta   NODEPTR+1
++BNDONE      rts
++
++* -- ISWS: carry set when A is a name separator (space, TAB, CR,
++*    LF, or their high-bit forms). A preserved.
++ISWS        cmp   #$20
++            beq   :ws
++            cmp   #$09
++            beq   :ws
++            cmp   #$0A
++            beq   :ws
++            cmp   #$0D
++            beq   :ws
++            cmp   #$8A
++            beq   :ws
++            cmp   #$8D
++            beq   :ws
++            clc
++            rts
++:ws         sec
++            rts
++
+ *---------------------------------------------------------------
+ * A2-1335: /etc/wozix-release build stamp.
+ *
+@@ -435,6 +554,8 @@ UTCFMT      dfb   0,0,0,0,$2D,0,0,$2D,0,0,$54,0,0,$3A,0,0,$3A,0,0,$5A
+ UTRANGE     dfb   6,1,12, 9,1,31, 12,0,23, 15,0,59, 18,0,59
+ WRELPATH    asc   "/etc/wozix-release"
+             dfb   0
++HNEPATH     asc   "/etc/hostname"
++            dfb   0
+ VPFX        asc   "1.0+g"
+             dfb   $8D,$00
+ SPACECH     asc   " "
+@@ -483,6 +604,7 @@ NEEDSP      ds    1
+ *    open/read path, URAW by SC_READ, and the parmlists by
+ *    VINIT or immediately before each call.
+ VERPTR      ds    2
++NODEPTR     ds    2
+ VERBUF      ds    24
+ UOK         ds    1
+ ULEN        ds    2

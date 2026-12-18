@@ -1,7 +1,9 @@
 # /etc/hosts -- host(1) checks this file before the gateway (A2-652).
-#
-# One address followed by one or more names; '#' starts a comment; names are
-# matched case-insensitively as whole fields. Edit on the card and `host <name>`
-# picks it up with no other setup.
+# One address followed by one or more names; '#' starts a comment; names
+# match case-insensitively as whole fields. A2-1805: the card is
+# a2e0 / a2e0.wozix.org and apple2e stays an alias. Keep every name line
+# inside the first 512 bytes -- the SDK resolver's /etc/hosts window
+# (sdk/maux/common/resolve.c, RESOLVE_HOSTS_MAX).
 127.0.0.1   localhost
 127.0.0.1   apple2e apple2e.local
+10.42.0.2   a2e0 a2e0.wozix.org apple2e
