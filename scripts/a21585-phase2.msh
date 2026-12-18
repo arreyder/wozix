@@ -8,11 +8,17 @@ netstat > /root/a21585-nsb 2>&1
 # stage 1: create a detached session (a2mux -S s1), run a window command,
 # detach (^A d).  The client's stdout is captured so the harness can see the
 # session rendering, but the detach itself is driven by the producer's ^A d.
+# A2-1600: a wide client geometry (132x40) must reach the window env.
+export COLUMNS=132
+export LINES=40
 sh /root/a21585-p2a.sh | a2mux -S s1 > /root/a21585-detach-out 2>&1
 echo P2-DETACH-RC=$? > /root/a21585-detach
 # stage 2: the session must survive the detach and be listed
 a2mux ls > /root/a21585-ls1 2>&1
 ls /var/run > /root/a21585-sessdir1 2>&1
+cp /root/t /root/a21595-t1 2>/dev/null
+cp /root/c /root/a21595-c1 2>/dev/null
+cp /root/l /root/a21595-l1 2>/dev/null
 # stage 3: reattach, redraw + run a command, then exit the window cleanly
 sh /root/a21585-p2b.sh | a2mux -a s1 > /root/a21585-redraw 2>&1
 echo P2-REATTACH-RC=$? > /root/a21585-reattach
@@ -22,7 +28,10 @@ a2mux ls > /root/a21585-ls2 2>&1
 ls /var/run > /root/a21585-sessdir2 2>&1
 ps > /root/a21585-psa 2>&1
 netstat > /root/a21585-nsa 2>&1
-# A2-1595 phase 3: create s2, detach, then kill it by name and reap
+# A2-1595 phase 3: create s2, detach, then kill it by name and reap.
+# A2-1600: an out-of-range client geometry (10x200) must fall back to 80x24.
+export COLUMNS=10
+export LINES=200
 a2mux ls > /root/a21595-pre 2>&1
 sh /root/a21585-p2a.sh | a2mux -S s2 > /root/a21595-s2out 2>&1
 echo P3-S2RC=$? > /root/a21595-s2rc
@@ -32,6 +41,8 @@ echo P3-KILLRC=$? >> /root/a21595-kill
 sleep 4
 a2mux ls > /root/a21595-s2ls2 2>&1
 ls /var/run > /root/a21595-s2dir2 2>&1
+cp /root/c /root/a21595-c2 2>/dev/null
+cp /root/l /root/a21595-l2 2>/dev/null
 echo P2-DONE > /root/a21585-done
 echo P2-DONE
 bye

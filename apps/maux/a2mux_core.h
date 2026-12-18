@@ -23,6 +23,30 @@
 
 #define A2MUX_MAXWIN 4          /* PTY_PAIRS bound (sdk <pty.h>) */
 #define A2MUX_TAIL_SIZE 1024    /* per-window redraw tail (A2-1575) */
+#define A2MUX_TITLE_MAX 16      /* per-window title, incl. NUL (A2-1600) */
+
+/* Client geometry bounds (A2-1600): a value inside the range is used,
+ * anything unset/out-of-range falls back to the 80x24 default. */
+#define A2MUX_COLS_MIN 40
+#define A2MUX_COLS_MAX 200
+#define A2MUX_ROWS_MIN 12
+#define A2MUX_ROWS_MAX 80
+#define A2MUX_COLS_DEF 80
+#define A2MUX_ROWS_DEF 24
+
+static __attribute__((unused)) unsigned char a2mux_geom_cols(int v)
+{
+    if (v < A2MUX_COLS_MIN || v > A2MUX_COLS_MAX)
+        return A2MUX_COLS_DEF;
+    return (unsigned char)v;
+}
+
+static __attribute__((unused)) unsigned char a2mux_geom_rows(int v)
+{
+    if (v < A2MUX_ROWS_MIN || v > A2MUX_ROWS_MAX)
+        return A2MUX_ROWS_DEF;
+    return (unsigned char)v;
+}
 
 enum a2mux_action {
     A2MUX_ACT_NONE = 0,         /* swallowed / prefix consumed */
@@ -33,7 +57,15 @@ enum a2mux_action {
     A2MUX_ACT_SWITCH,           /* *arg is the requested index */
     A2MUX_ACT_LIST,
     A2MUX_ACT_HELP,
-    A2MUX_ACT_DETACH            /* Phase 2: leave the server running */
+    A2MUX_ACT_DETACH,           /* Phase 2: leave the server running */
+    A2MUX_ACT_RENAME            /* Phase 4: edit the active window's title */
+};
+
+/* Per-window title edited by `^A ,` (A2-1600).  The guest owns one per
+ * window; the edit is a pure state machine so the host test can drive it. */
+struct a2mux_title {
+    char buf[A2MUX_TITLE_MAX];
+    unsigned len;
 };
 
 struct a2mux_core {
@@ -206,6 +238,8 @@ a2mux_feed(struct a2mux_core *c, unsigned char byte, int *arg)
             return A2MUX_ACT_HELP;
         case 'd':
             return A2MUX_ACT_DETACH;
+        case ',':
+            return A2MUX_ACT_RENAME;
         default:
             if (b >= '0' && b < '0' + A2MUX_MAXWIN) {
                 if (arg)
@@ -222,6 +256,50 @@ a2mux_feed(struct a2mux_core *c, unsigned char byte, int *arg)
     if (arg)
         *arg = b;
     return A2MUX_ACT_FORWARD;
+}
+
+/* ---- window title edit (A2-1600) ---- */
+
+static __attribute__((unused)) void a2mux_title_set(struct a2mux_title *t,
+                                                    const char *s)
+{
+    unsigned i = 0;
+
+    if (s) {
+        for (; s[i] && i + 1 < A2MUX_TITLE_MAX; i++)
+            t->buf[i] = s[i];
+    }
+    t->buf[i] = 0;
+    t->len = i;
+}
+
+/* Feed one byte while renaming. Returns 1 committed, -1 cancelled (title
+ * reset to def), 0 still editing.  Backspace (^H/DEL) erases, a printable
+ * byte appends up to A2MUX_TITLE_MAX-1, CR/LF commits, ESC cancels. */
+static __attribute__((unused)) int a2mux_title_put(struct a2mux_title *t,
+                                                   unsigned char c,
+                                                   const char *def)
+{
+    if (c == '\r' || c == '\n')
+        return 1;
+    if (c == 0x1B) {
+        a2mux_title_set(t, def);
+        return -1;
+    }
+    if (c == 0x08 || c == 0x7F) {
+        if (t->len) {
+            t->len--;
+            t->buf[t->len] = 0;
+        }
+        return 0;
+    }
+    if (c >= 0x20 && c < 0x7F) {
+        if (t->len + 1 < A2MUX_TITLE_MAX) {
+            t->buf[t->len++] = (char)c;
+            t->buf[t->len] = 0;
+        }
+    }
+    return 0;
 }
 
 static __attribute__((unused)) void a2mux_tail_clear(struct a2mux_tail *r)

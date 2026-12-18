@@ -202,7 +202,10 @@ static pid_t spawn_server(const char *name, const char *cmd)
     return p;
 }
 
-static struct client spawn_client(const char *name)
+/* cols/rows set the client's COLUMNS/LINES (NULL leaves them unset), so
+ * the test can drive the A2-1600 geometry handshake. */
+static struct client spawn_client(const char *name, const char *cols,
+                                  const char *rows)
 {
     int inp[2], outp[2];
     struct client c;
@@ -217,6 +220,10 @@ static struct client spawn_client(const char *name)
         close(inp[1]);
         close(outp[0]);
         close(outp[1]);
+        if (cols)
+            setenv("COLUMNS", cols, 1);
+        if (rows)
+            setenv("LINES", rows, 1);
         {
             char *argv[] = { "a2mux", "-a", (char *)name, 0 };
 
@@ -357,14 +364,14 @@ int main(void)
     usleep(150000);                     /* let the server reach accept() */
 
     /* ---- create + attach ---- */
-    c1 = spawn_client("s1");
+    c1 = spawn_client("s1", "132", "40");
     { struct cap cap = {{0}, 0};
       pump(c1.out, &cap, 4000);
       check(has(&cap, "READY-"), "attach: window banner redrawn");
       check(has(&cap, "[a2mux s1"), "attach: status line");
       check(has(&cap, "TERM=vt100"), "child env: TERM=vt100");
-      check(has(&cap, "COL=80"), "child env: COLUMNS=80");
-      check(has(&cap, "LIN=24"), "child env: LINES=24");
+      check(has(&cap, "COL=132"), "child env: dynamic COLUMNS=132");
+      check(has(&cap, "LIN=40"), "child env: dynamic LINES=40");
 
       /* ---- window 0 I/O ---- */
       wr(c1.in, "hello\n", 6);
@@ -382,6 +389,14 @@ int main(void)
       pump(c1.out, &cap, 2000);
       check(has(&cap, "[a2mux s1"), "switch to window 1");
 
+      /* ---- A2-1600: ^A , rename + ^A w window list ---- */
+      wr(c1.in, "\x01" ",", 2);
+      wr(c1.in, "w1\r", 3);
+      pump(c1.out, &cap, 2000);
+      wr(c1.in, "\x01" "w", 2);
+      pump(c1.out, &cap, 2000);
+      check(has(&cap, "w1"), "^A , renames the window; ^A w lists it");
+
       /* ---- detach (^A d) ---- */
       wr(c1.in, "\x01" "d", 2);
       pump(c1.out, &cap, 2500);
@@ -397,9 +412,10 @@ int main(void)
     /* ---- ls ---- */
     check(run_ls(buf, sizeof(buf)) > 0 && strstr(buf, "s1") &&
           strstr(buf, "detached"), "ls lists the detached session");
+    check(strstr(buf, "132x40") != 0, "ls summary carries the 132x40 geometry");
 
     /* ---- reattach + redraw ---- */
-    c2 = spawn_client("s1");
+    c2 = spawn_client("s1", "132", "40");
     { struct cap cap = {{0}, 0};
       pump(c2.out, &cap, 4000);
       check(has(&cap, "READY-"), "reattach redraws the tail");
@@ -430,7 +446,7 @@ int main(void)
     }
 
     /* ---- teardown: end both windows ---- */
-    c3 = spawn_client("s1");
+    c3 = spawn_client("s1", "132", "40");
     { struct cap cap = {{0}, 0};
       pump(c3.out, &cap, 4000);
       check(has(&cap, "READY-"), "reattach for teardown");
@@ -449,10 +465,12 @@ int main(void)
     /* ---- A2-1595: a2mux kill NAME ---- */
     srv = spawn_server("s2", SERVER_CMD);
     usleep(150000);
-    c4 = spawn_client("s2");
+    c4 = spawn_client("s2", "10", "200");
     { struct cap cap = {{0}, 0};
       pump(c4.out, &cap, 4000);
       check(has(&cap, "READY-"), "kill phase: s2 attached");
+      check(has(&cap, "COL=80"), "out-of-range COLUMNS=10 falls back to 80");
+      check(has(&cap, "LIN=24"), "out-of-range LINES=200 falls back to 24");
     }
     { char *av[] = { "a2mux", "kill", "s2", 0 };
       int rc = run_a2mux(av, buf, sizeof(buf));

@@ -44,14 +44,17 @@
 #ifndef A2MUX_SESS_PREFIX
 #define A2MUX_SESS_PREFIX "a2mux-"
 #endif
-#define A2MUX_SESS_MAGIC "A2MUX1"
+#define A2MUX_SESS_MAGIC "A2MUX2"    /* A2-1600: + cols rows geometry */
 #define A2MUX_SESS_NAME_MAX 15
 #define A2MUX_SESS_LINE_MAX 96
 
 /* Sent by a client the moment it opens the control master, before any
- * keystroke. 8 bytes; the server strips it and replays the tail. */
+ * keystroke: the 8-byte magic, then A2MUX_ATTACH_GEOM_LEN bytes of
+ * clamped client geometry (cols, rows).  The server strips it, records
+ * the geometry and replays the tail (A2-1600). */
 #define A2MUX_ATTACH_MAGIC "A2MUXa\r\n"
-#define A2MUX_ATTACH_MAGIC_LEN 7
+#define A2MUX_ATTACH_MAGIC_LEN 8
+#define A2MUX_ATTACH_GEOM_LEN 2
 
 enum a2mux_hs_state {
     A2MUX_HS_IDLE = 0,          /* not matching (keys flow normally) */
@@ -69,6 +72,8 @@ struct a2mux_sess {
     unsigned pid;
     int pair;
     int nwin;
+    int cols;                   /* A2-1600 client geometry */
+    int rows;
     int attached;
 };
 
@@ -179,6 +184,10 @@ static __attribute__((unused)) int a2mux_sess_encode(const struct a2mux_sess *r,
     buf[n++] = ' ';
     n += a2mux_utoa((unsigned)r->nwin, buf + n);
     buf[n++] = ' ';
+    n += a2mux_utoa((unsigned)r->cols, buf + n);
+    buf[n++] = ' ';
+    n += a2mux_utoa((unsigned)r->rows, buf + n);
+    buf[n++] = ' ';
     buf[n++] = (char)(r->attached ? 'A' : 'D');
     buf[n++] = '\n';
     buf[n] = 0;
@@ -208,12 +217,12 @@ static __attribute__((unused)) int a2mux_sess_decode(const char *line,
     if (!a2mux_name_ok(r->name))
         return -1;
     p += i + 1;
-    /* pid, pair, nwin: three unsigned fields, space separated */
+    /* pid, pair, nwin, cols, rows: five unsigned fields, space separated */
     {
-        unsigned v[3];
+        unsigned v[5];
         int k;
 
-        for (k = 0; k < 3; k++) {
+        for (k = 0; k < 5; k++) {
             v[k] = 0;
             if (*p < '0' || *p > '9')
                 return -1;
@@ -227,6 +236,8 @@ static __attribute__((unused)) int a2mux_sess_decode(const char *line,
         r->pid = v[0];
         r->pair = (int)v[1];
         r->nwin = (int)v[2];
+        r->cols = (int)v[3];
+        r->rows = (int)v[4];
         r->attached = (*p == 'A');
     }
     return 0;

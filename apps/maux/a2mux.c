@@ -108,9 +108,16 @@ static int child_argc;
 static struct termios orig_tty;
 static int tty_saved;
 static char term_var[] = "TERM=vt100";
-static char cols_var[] = "COLUMNS=80";    /* A2-1595: the PTY is 80x24 */
-static char lines_var[] = "LINES=24";
+static char cols_var[16];               /* "COLUMNS=<n>" (A2-1600) */
+static char lines_var[16];              /* "LINES=<n>" */
 static char *child_env[20];
+static int session_cols = A2MUX_COLS_DEF;   /* client geometry (A2-1600) */
+static int session_rows = A2MUX_ROWS_DEF;
+static struct a2mux_title titles[A2MUX_MAXWIN];
+static int renaming = -1;               /* index being renamed, else -1 */
+static int ever_attached;               /* a client has attached once */
+static unsigned geom_seen;              /* attach geometry bytes read (A2-1600) */
+static unsigned char geom_bytes[A2MUX_ATTACH_GEOM_LEN];
 
 static int session_mode;                /* server owns a control pair */
 static int out_fd = 1;                  /* where client output goes */
@@ -138,7 +145,8 @@ static void usage(int fd)
         "       a2mux -S [NAME] [COMMAND...]   (create a detached session)\n"
         "  terminal multiplexer; prefix ^A (or -e e.g. ^B):\n"
         "  ^A c create  ^A n/p next/prev  ^A 0-3 switch  ^A w list\n"
-        "  ^A ? help    ^A d detach      ^A ^A send literal prefix\n"
+        "  ^A ? help    ^A d detach      ^A , rename window\n"
+        "  ^A ^A send a literal prefix\n"
         "  windows run COMMAND (default /bin/msh) with TERM=vt100,\n"
         "  COLUMNS=80, LINES=24\n"
         "  subcommands: ls (list), attach [NAME] (reattach, -a), kill NAME\n"
@@ -348,6 +356,13 @@ static void show_status(void)
         status_putc(' ');
         status_puts(sess_name);
     }
+    if (renaming >= 0) {
+        status_puts(" rename>");
+        status_puts(titles[renaming].buf);
+    } else if (core.active >= 0) {
+        status_putc(' ');
+        status_puts(titles[core.active].buf);   /* A2-1600 title */
+    }
     for (i = 0; i < A2MUX_MAXWIN; i++) {
         if (!core.alive[i])
             continue;
@@ -363,6 +378,29 @@ static void show_status(void)
     write_all(out_fd, (const unsigned char *)status_buf, status_len);
 }
 
+/* A2-1600: `^A w` window list, one line per alive window with its title. */
+static void show_windows(void)
+{
+    int i;
+
+    if (out_fd < 0)
+        return;
+    status_len = 0;
+    status_puts("a2mux windows:");
+    for (i = 0; i < A2MUX_MAXWIN; i++) {
+        if (!core.alive[i])
+            continue;
+        status_putc(' ');
+        if (i == core.active)
+            status_putc('*');
+        status_putd(i);
+        status_putc(':');
+        status_puts(titles[i].buf);
+    }
+    status_puts("\r\n");
+    write_all(out_fd, (const unsigned char *)status_buf, status_len);
+}
+
 /* A2-1595: a concise keybinding help overlay (the `^A ?` binding). */
 static void show_help(void)
 {
@@ -371,6 +409,7 @@ static void show_help(void)
         "  ^A c  create a window        ^A n / ^A p  next / prev window\r\n"
         "  ^A 0-3 switch to window N    ^A w  list windows\r\n"
         "  ^A d  detach (server stays)  ^A ^A  send a literal prefix\r\n"
+        "  ^A ,  rename the active window (CR commits, ESC cancels)\r\n"
         "  ^A ?  this help\r\n"
         "outside: a2mux ls | a2mux attach NAME | a2mux kill NAME\r\n";
 
@@ -379,16 +418,46 @@ static void show_help(void)
 }
 
 /* ---- child environment: environ with TERM=vt100 forced ---- */
-/* A2-1595: window shells get TERM=vt100 and a sane 80x24 geometry (the
- * kernel PTY is 80x24 per <pty.h>), so full-screen tools (vi, top,
- * less) that read the environment rather than the tty still work.  Any
- * inherited TERM/COLUMNS/LINES is dropped first so a stale console value
- * cannot win. */
+/* "KEY=<decimal>" into dst (>= 16 bytes). */
+static void fmt_env(char *dst, const char *key, int v)
+{
+    unsigned i = 0;
+
+    while (key[i]) {
+        dst[i] = key[i];
+        i++;
+    }
+    dst[i++] = '=';
+    {
+        char t[4];
+        int q = 0;
+        unsigned u = (unsigned)v;
+
+        if (!u)
+            t[q++] = '0';
+        while (u) {
+            t[q++] = (char)('0' + u % 10);
+            u /= 10;
+        }
+        while (q)
+            dst[i++] = t[--q];
+    }
+    dst[i] = 0;
+}
+
+/* A2-1595/1600: window shells get TERM=vt100 and the session geometry
+ * (the attaching client's, defaulting to 80x24), so full-screen tools
+ * (vi, top, less) that read the environment rather than the tty still
+ * work.  Any inherited TERM/COLUMNS/LINES is dropped first so a stale
+ * console value cannot win.  Called at startup and again before each
+ * window spawn (the geometry is known only after attach). */
 static void build_child_env(void)
 {
     unsigned n = 0;
     char **ep;
 
+    fmt_env(cols_var, "COLUMNS", session_cols);
+    fmt_env(lines_var, "LINES", session_rows);
     if (environ) {
         for (ep = environ; *ep && n < sizeof(child_env) / sizeof(child_env[0]) - 4; ep++) {
             if (!strncmp(*ep, "TERM=", 5) || !strncmp(*ep, "COLUMNS=", 8) ||
@@ -426,6 +495,7 @@ static int create_window(void)
     acts[3] = MAUX_FDACT_DUP; acts[4] = 1; acts[5] = (unsigned char)slave;
     acts[6] = MAUX_FDACT_DUP; acts[7] = 2; acts[8] = (unsigned char)slave;
     acts[9] = MAUX_FDACT_END;
+    build_child_env();              /* A2-1600: current session geometry */
     if (child_argc > 0) {
         pid = maux_spawn(child_path, child_argv, acts, child_env);
     } else {
@@ -451,6 +521,7 @@ static int create_window(void)
     memset(&wins[idx].pr, 0, sizeof(wins[idx].pr));
     memset(&wins[idx].pr_out, 0, sizeof(wins[idx].pr_out));
     a2mux_tail_clear(&tails[idx]);
+    a2mux_title_set(&titles[idx], "sh");   /* A2-1600 default title */
     /* a2mux_add already made idx active; any window it replaced is
      * untouched (its output tail rolls on). */
     return idx;
@@ -564,7 +635,18 @@ static void flush_forward(void)
 static int feed_input(unsigned char byte)
 {
     int arg = 0;
-    enum a2mux_action act = a2mux_feed(&core, byte, &arg);
+    enum a2mux_action act;
+
+    if (renaming >= 0) {                /* A2-1600: editing a title */
+        int r = a2mux_title_put(&titles[renaming], byte, "sh");
+
+        if (r != 0) {
+            renaming = -1;
+            show_status();
+        }
+        return 0;
+    }
+    act = a2mux_feed(&core, byte, &arg);
 
     switch (act) {
     case A2MUX_ACT_NONE:
@@ -594,7 +676,15 @@ static int feed_input(unsigned char byte)
         break;
     case A2MUX_ACT_LIST:
         flush_forward();
-        show_status();
+        show_windows();
+        break;
+    case A2MUX_ACT_RENAME:
+        flush_forward();
+        if (core.active >= 0) {
+            renaming = core.active;
+            a2mux_title_set(&titles[core.active], "");
+            show_status();
+        }
         break;
     case A2MUX_ACT_HELP:
         flush_forward();
@@ -622,6 +712,8 @@ static void write_session_file(int at)
     s.pid = (unsigned)getpid();
     s.pair = ctl_pair;
     s.nwin = core.nwin;
+    s.cols = session_cols;
+    s.rows = session_rows;
     s.attached = at;
     n = a2mux_sess_encode(&s, line, sizeof line);
     if (n < 0)
@@ -678,6 +770,7 @@ static void ctl_mark_detached(void)
 {
     attached = 0;
     out_fd = -1;
+    geom_seen = 0;
     a2mux_hs_init(&hs);
     write_session_file(0);
 }
@@ -726,13 +819,10 @@ static int server_main(void)
     a2mux_hs_init(&hs);
     attached = 0;
     out_fd = -1;
-    if (create_window() < 0) {
-        close(ctl_slave_fd);
-        return 1;
-    }
-    write_session_file(0);
+    geom_seen = 0;
+    write_session_file(0);              /* nwin 0 until the first client */
 
-    while (!stop_flag && core.nwin > 0) {
+    while (!stop_flag && !(ever_attached && core.nwin == 0)) {
         struct pollfd pfds[1 + A2MUX_MAXWIN];
         int fd_index[1 + A2MUX_MAXWIN];
         nfds_t np = 0;
@@ -779,7 +869,7 @@ static int server_main(void)
                 close_window(i, 1);
             }
         }
-        if (core.nwin == 0)
+        if (ever_attached && core.nwin == 0)
             break;
         if (r == 0)
             continue;
@@ -801,6 +891,7 @@ static int server_main(void)
                     ctl_slave_fd = c;
                     attached = 0;
                     out_fd = -1;
+                    geom_seen = 0;
                     a2mux_hs_init(&hs);
                 }
                 continue;
@@ -834,14 +925,28 @@ static int server_main(void)
                             if (feed_input((unsigned char)A2MUX_ATTACH_MAGIC[j]))
                                 detach_req = 1;
                     }
+                    if (geom_seen < A2MUX_ATTACH_GEOM_LEN) {
+                        geom_bytes[geom_seen++] = b;    /* A2-1600 */
+                        if (geom_seen == A2MUX_ATTACH_GEOM_LEN) {
+                            session_cols = a2mux_geom_cols(geom_bytes[0]);
+                            session_rows = a2mux_geom_rows(geom_bytes[1]);
+                        }
+                        continue;
+                    }
                     if (feed_input(b))
                         detach_req = 1;
                 }
-                if (!detach_req && hs.state == A2MUX_HS_DONE && !attached) {
+                if (!detach_req && hs.state == A2MUX_HS_DONE &&
+                    geom_seen >= A2MUX_ATTACH_GEOM_LEN && !attached) {
                     attached = 1;
+                    ever_attached = 1;
                     out_fd = ctl_slave_fd;
-                    write_session_file(1);
-                    redraw_active();
+                    if (core.nwin == 0 && create_window() < 0) {
+                        detach_req = 1;     /* no window: drop the client */
+                    } else {
+                        write_session_file(1);
+                        redraw_active();
+                    }
                 }
                 flush_forward();
             } else {                            /* a window master */
@@ -920,8 +1025,22 @@ static int client_main(const char *name)
         if (tcsetattr(0, TCSANOW, &raw) == 0)
             tty_saved = 1;
     }
-    (void)write_all(mfd, (const unsigned char *)A2MUX_ATTACH_MAGIC,
-                    sizeof(A2MUX_ATTACH_MAGIC) - 1);
+    /* A2-1600: magic + 2 clamped geometry bytes from the client env. */
+    {
+        unsigned char hello[sizeof(A2MUX_ATTACH_MAGIC) - 1 +
+                            A2MUX_ATTACH_GEOM_LEN];
+        int cols = A2MUX_COLS_DEF, rows = A2MUX_ROWS_DEF;
+        const char *e;
+
+        if ((e = getenv("COLUMNS")) != 0 && atoi(e))
+            cols = atoi(e);
+        if ((e = getenv("LINES")) != 0 && atoi(e))
+            rows = atoi(e);
+        memcpy(hello, A2MUX_ATTACH_MAGIC, sizeof(A2MUX_ATTACH_MAGIC) - 1);
+        hello[sizeof(A2MUX_ATTACH_MAGIC) - 1] = a2mux_geom_cols(cols);
+        hello[sizeof(A2MUX_ATTACH_MAGIC)] = a2mux_geom_rows(rows);
+        (void)write_all(mfd, hello, sizeof(hello));
+    }
 
     while (!stop_flag) {
         struct pollfd pfds[2];
@@ -1028,6 +1147,16 @@ static int do_ls(void)
             *p++ = ' ';
             *p++ = 'w'; *p++ = 'i'; *p++ = 'n'; *p++ = ' ';
             *p++ = (char)('0' + (s.nwin > 9 ? 9 : s.nwin));
+            *p++ = ' ';
+            { unsigned v = (unsigned)(s.cols > 0 ? s.cols : A2MUX_COLS_DEF);
+              char t[4]; int q = 0;
+              while (v) { t[q++] = (char)('0' + v % 10); v /= 10; }
+              while (q) *p++ = t[--q]; }
+            *p++ = 'x';
+            { unsigned v = (unsigned)(s.rows > 0 ? s.rows : A2MUX_ROWS_DEF);
+              char t[4]; int q = 0;
+              while (v) { t[q++] = (char)('0' + v % 10); v /= 10; }
+              while (q) *p++ = t[--q]; }
             *p++ = ' ';
             if (s.attached) {
                 *p++ = 'a'; *p++ = 't'; *p++ = 't'; *p++ = 'a';

@@ -228,35 +228,87 @@ int main(void)
         s.pid = 4321;
         s.pair = 0;
         s.nwin = 2;
+        s.cols = 80;
+        s.rows = 24;
         s.attached = 0;
         n = a2mux_sess_encode(&s, line, sizeof line);
-        check(n > 0 && !strcmp(line, "A2MUX1 main 4321 0 2 D\n"),
+        check(n > 0 && !strcmp(line, "A2MUX2 main 4321 0 2 80 24 D\n"),
               "session record encode");
         check(a2mux_sess_decode(line, &t) == 0 &&
               !strcmp(t.name, "main") && t.pid == 4321 && t.pair == 0 &&
-              t.nwin == 2 && t.attached == 0, "session record decode");
+              t.nwin == 2 && t.cols == 80 && t.rows == 24 &&
+              t.attached == 0, "session record decode");
         s.attached = 1;
         s.nwin = 3;
         s.pair = 2;
+        s.cols = 132;
+        s.rows = 40;
         (void)a2mux_sess_encode(&s, line, sizeof line);
         check(a2mux_sess_decode(line, &t) == 0 && t.attached == 1 &&
-              t.nwin == 3 && t.pair == 2, "session decode attached");
-        check(a2mux_sess_decode("A2MUX1 x 1 0 1 D\n", &t) == 0 &&
+              t.nwin == 3 && t.pair == 2 && t.cols == 132 && t.rows == 40,
+              "session decode attached + 132x40 geometry");
+        check(a2mux_sess_decode("A2MUX2 x 1 0 1 80 24 D\n", &t) == 0 &&
               !strcmp(t.name, "x"), "short name decodes");
-        check(a2mux_sess_decode("A2MUX1 main 4321 0 2 D", &t) == 0,
+        check(a2mux_sess_decode("A2MUX2 main 4321 0 2 80 24 D", &t) == 0,
               "decode tolerates no trailing newline");
-        check(a2mux_sess_decode("A2MUX1 main 4321 0 2 X\n", &t) < 0,
+        check(a2mux_sess_decode("A2MUX2 main 4321 0 2 80 24 X\n", &t) < 0,
               "bad status rejected");
-        check(a2mux_sess_decode("A2MUX1 main 4321 0\n", &t) < 0,
+        check(a2mux_sess_decode("A2MUX2 main 4321 0 2 80\n", &t) < 0,
               "missing field rejected");
-        check(a2mux_sess_decode("A2MUX1 main x 0 2 D\n", &t) < 0,
+        check(a2mux_sess_decode("A2MUX2 main x 0 2 80 24 D\n", &t) < 0,
               "non-numeric field rejected");
-        check(a2mux_sess_decode("A2MUX0 main 1 0 1 D\n", &t) < 0,
-              "wrong magic rejected");
-        check(a2mux_sess_decode("A2MUX1 ma/in 1 0 1 D\n", &t) < 0,
+        check(a2mux_sess_decode("A2MUX1 main 1 0 1 80 24 D\n", &t) < 0,
+              "old magic rejected");
+        check(a2mux_sess_decode("A2MUX2 ma/in 1 0 1 80 24 D\n", &t) < 0,
               "bad name in record rejected");
         check(a2mux_sess_encode(&s, line, 8) < 0, "encode small buf rejected");
     }
+
+    /* ---- A2-1600: geometry clamping + window titles ---- */
+    check(a2mux_geom_cols(132) == 132 && a2mux_geom_rows(40) == 40,
+          "geometry 132x40 accepted");
+    check(a2mux_geom_cols(80) == 80 && a2mux_geom_rows(24) == 24,
+          "geometry 80x24 accepted");
+    check(a2mux_geom_cols(0) == A2MUX_COLS_DEF &&
+          a2mux_geom_cols(39) == A2MUX_COLS_DEF &&
+          a2mux_geom_cols(201) == A2MUX_COLS_DEF,
+          "cols out of range falls back to 80");
+    check(a2mux_geom_rows(0) == A2MUX_ROWS_DEF &&
+          a2mux_geom_rows(11) == A2MUX_ROWS_DEF &&
+          a2mux_geom_rows(81) == A2MUX_ROWS_DEF,
+          "rows out of range falls back to 24");
+    check(a2mux_geom_cols(A2MUX_COLS_MIN) == A2MUX_COLS_MIN &&
+          a2mux_geom_cols(A2MUX_COLS_MAX) == A2MUX_COLS_MAX,
+          "cols bounds are inclusive");
+    check(a2mux_geom_rows(A2MUX_ROWS_MIN) == A2MUX_ROWS_MIN &&
+          a2mux_geom_rows(A2MUX_ROWS_MAX) == A2MUX_ROWS_MAX,
+          "rows bounds are inclusive");
+    {
+        struct a2mux_title ti;
+
+        a2mux_title_set(&ti, "sh");
+        check(!strcmp(ti.buf, "sh") && ti.len == 2, "title default");
+        check(a2mux_title_put(&ti, 'v', "sh") == 0 &&
+              !strcmp(ti.buf, "shv"), "title append");
+        check(a2mux_title_put(&ti, 0x08, "sh") == 0 &&
+              !strcmp(ti.buf, "sh"), "title backspace");
+        check(a2mux_title_put(&ti, '\r', "sh") == 1 &&
+              !strcmp(ti.buf, "sh"), "title CR commits");
+        check(a2mux_title_put(&ti, 0x1B, "sh") == -1 &&
+              !strcmp(ti.buf, "sh"), "title ESC cancels to default");
+        a2mux_title_set(&ti, "");
+        { unsigned k; for (k = 0; k < 40; k++) (void)a2mux_title_put(&ti, 'x', "sh"); }
+        check(ti.len == A2MUX_TITLE_MAX - 1,
+              "title is bounded to A2MUX_TITLE_MAX-1");
+        a2mux_title_set(&ti, "0123456789abcdefghij");
+        check(ti.len == A2MUX_TITLE_MAX - 1 &&
+              !strcmp(ti.buf, "0123456789abcde"),
+              "title_set truncates to the buffer");
+    }
+    a2mux_init(&c, 0x01);
+    check(a2mux_feed(&c, '\x01', &arg) == A2MUX_ACT_NONE && c.pending,
+          "^A arms pending for the rename test");
+    check(a2mux_feed(&c, ',', &arg) == A2MUX_ACT_RENAME, "^A , rename");
 
     /* ---- attach handshake DFA ---- */
     {
