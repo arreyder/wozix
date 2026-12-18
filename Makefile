@@ -371,8 +371,10 @@ $(BIN)/maux-llvm/a2xterm.bin: apps/maux/a2xterm.c apps/maux/a2xterm_core.h apps/
 # the flat $0800-$BDFF image at its A2-1470 size while the per-cell attrs
 # (+480 B of BSS) stay below the check-tool-stack ceiling. Host builds test
 # the same code with A2XTERM_HOST, where the section attribute is inert.
-	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2XTERM_USE_LC"); \
-	MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2XTERM_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
+# A2-1626: X11_NO_PRINTF drops the libc print core from this link (x11_client
+# builds its error text without snprintf) so the chip resolver fits the overlay.
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2XTERM_USE_LC -DX11_NO_PRINTF"); \
+	MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2XTERM_USE_LC -DX11_NO_PRINTF -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
 # A2-663: netd links Batch A's cores directly (they are not in the SDK).
 $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
     os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c os/maux/netd/checksum65.s \
