@@ -306,6 +306,14 @@ $(BIN)/maux-llvm/tar.bin: apps/maux/tar.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-1643: inetd -Oz. The Drive-4 fold (A2-1531 relisten/child_terminate +
+# A2-1616 telnet utmp/LOGIN_REQUIRED) put -Os inetd at __heap_start $BBF6:
+# 778 B of room under main's 548 B frame + 256 B headroom (check-tool-stack
+# FAIL). -Oz is 1490 B smaller ($B624, 1468 B spare).
+$(BIN)/maux-llvm/inetd.bin: apps/maux/inetd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 # A2-310 app-local -Oz candidates (A2-309 advisory; no MAUX_NOSTDIO for byte-exactness)
 $(BIN)/maux-llvm/hexdump.bin: apps/maux/hexdump.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)

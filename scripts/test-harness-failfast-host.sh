@@ -216,7 +216,7 @@ echo "== A2-1592: workstation CLASSIC/TOOLS staging guards =="
 # a2mux, so the card shipped without /bin/a2mux.  Assert the critical staged
 # tools are still in the CLASSIC + TOOLS staging sets, and that CLASSIC is
 # append-only so a future edit cannot replace the whole list.
-CLASSIC_VAL=$(grep '^CLASSIC=' scripts/build-direct-workstation-image.sh | sed 's/^CLASSIC=//; s/"//g')
+CLASSIC_VAL=$(grep '^CLASSIC=' scripts/build-direct-workstation-image.sh | sed 's/^CLASSIC=//; s/"//g; s/#.*//' | tr '\n' ' ')
 TOOLS_VAL=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
 [ -n "$CLASSIC_VAL" ] && [ -n "$TOOLS_VAL" ]; note $? "CLASSIC + TOOLS parse from the build scripts"
 for t in a2mux wpuctl crtblank mshwrap inetd a2xterm; do
