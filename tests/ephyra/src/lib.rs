@@ -145,3 +145,5 @@ pub mod timezone_consumers;
 pub mod coproc_hotspot;
 pub mod time_offload;
 pub mod wpu_services;
+pub mod uov_verify_client;
+pub mod wpu_e2e_bridge;

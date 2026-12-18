@@ -7,6 +7,24 @@
 //! Chunking (COPYIN calls of at most 255 bytes, as the bank stubs issue
 //! them) is derived in the driver, never generated.
 
+
+// ---- slice prefix/tag registry (A2-1669; A2-1655 feedback) ----------------
+// Short type/function names and audit tags must be unique per slice, or the
+// next slice fails with duplicate items in this file (`pnc` in A2-1628 and
+// `wsp` in A2-1655 each collided with an existing slice and cost a rebuild).
+// Check this list before claiming a prefix and add the new row here:
+//   pnc -> pdos_neg_cache_contract          (A2-1568; process_nice uses Nic*)
+//   nic -> process_nice_contract
+//   urp -> userland_polish_contract
+//   tzn -> timezone_parser_and_consumers_contract
+//   hsm -> coproc_offload_hotspot_map_contract
+//   tsw -> time_cmd_and_offload_switch_contract
+//   wsv -> wpu_mmio_and_svc_offload_contract
+//   wsp -> wpu_rp2350_bsp_contract          (A2-1561)
+//   uov -> wpu_pqc_uov_verify_contract
+//   e2e -> wpu_e2e_predictive_offload_contract
+// --------------------------------------------------------------------------
+
 use ephyra::{GenExt, Source};
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
@@ -24382,5 +24400,145 @@ fn mutate_wsv(c: &WsvCase, g: &mut Source) -> WsvCase {
 }
 pub fn wsv_gen() -> impl ephyra::Gen<Value = WsvCase> { gen_wsv.with_shrink(shrink_wsv).with_mutate(mutate_wsv).boxed() }
 pub fn wsv_shrink_candidates(c: &WsvCase) -> Vec<WsvCase> { let mut v = Vec::new(); let _ = shrink_wsv(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-137 (A2-1669) uov case: the UOV verify client + CLI.
+pub const UV_MAX_INPUTS: usize = 40;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UvInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32 }
+impl UvInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32) -> Self { Self { kind, p0, p1, p2 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UvCase { pub inputs: Vec<UvInput> }
+impl UvCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > UV_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 16 || i.p1 != 0 || i.p2 != 0 { return false; } }
+                1 => { if i.p0 > 18 || i.p1 != 0 || i.p2 != 0 { return false; } }
+                2 => { if i.p0 > 1 || i.p1 != 0 || i.p2 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn uv_witness_inputs() -> Vec<UvInput> {
+    let mut v = Vec::new();
+    for p0 in 0..17u32 { v.push(UvInput::new(0, p0, 0, 0)); }
+    for p0 in 0..19u32 { v.push(UvInput::new(1, p0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(UvInput::new(2, p0, 0, 0)); }
+    v
+}
+fn uv_input(g: &mut Source) -> UvInput {
+    let k = g.int(0u32..3) as u8;
+    match k {
+        0 => UvInput::new(k, g.int(0u32..=16), 0, 0),
+        1 => UvInput::new(k, g.int(0u32..=18), 0, 0),
+        _ => UvInput::new(k, g.int(0u32..=1), 0, 0),
+    }
+}
+fn gen_uv(g: &mut Source) -> UvCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = uv_witness_inputs(); } else {
+        let n = g.int(1u32..=UV_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(uv_input(g)); }
+    }
+    inputs.truncate(UV_MAX_INPUTS);
+    let c = UvCase { inputs };
+    if c.in_support() { c } else { UvCase { inputs: uv_witness_inputs() } }
+}
+fn shrink_uv(c: &UvCase, visitor: &mut dyn FnMut(UvCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: UvCase, visitor: &mut dyn FnMut(UvCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_uv(c: &UvCase, g: &mut Source) -> UvCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = uv_input(g); }
+    else if m.inputs.len() < UV_MAX_INPUTS { m.inputs.push(uv_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn uv_gen() -> impl ephyra::Gen<Value = UvCase> { gen_uv.with_shrink(shrink_uv).with_mutate(mutate_uv).boxed() }
+pub fn uv_shrink_candidates(c: &UvCase) -> Vec<UvCase> { let mut v = Vec::new(); let _ = shrink_uv(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-136 (A2-1669) e2e case: the A2FPGA->RP2350 predictive bridge.
+pub const E2E_MAX_INPUTS: usize = 40;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E2eInput { pub kind: u8, pub p0: u32, pub p1: u32 }
+impl E2eInput { fn new(kind: u8, p0: u32, p1: u32) -> Self { Self { kind, p0, p1 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E2eCase { pub inputs: Vec<E2eInput> }
+impl E2eCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > E2E_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 9 || i.p1 != 0 { return false; } }
+                1 => { if i.p0 > 0 || i.p1 != 0 { return false; } }
+                2 => { if i.p0 > 2 || i.p1 != 0 { return false; } }
+                3 => { if i.p0 > 0 || i.p1 != 0 { return false; } }
+                4 => { if i.p0 > 6 || i.p1 != 0 { return false; } }
+                5 => { if i.p0 > 4 || i.p1 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn e2e_witness_inputs() -> Vec<E2eInput> {
+    let mut v = Vec::new();
+    for p0 in 0..10u32 { v.push(E2eInput::new(0, p0, 0)); }
+    v.push(E2eInput::new(1, 0, 0));
+    for p0 in 0..3u32 { v.push(E2eInput::new(2, p0, 0)); }
+    v.push(E2eInput::new(3, 0, 0));
+    for p0 in 0..7u32 { v.push(E2eInput::new(4, p0, 0)); }
+    for p0 in 0..5u32 { v.push(E2eInput::new(5, p0, 0)); }
+    v
+}
+fn e2e_input(g: &mut Source) -> E2eInput {
+    let k = g.int(0u32..6) as u8;
+    match k {
+        0 => E2eInput::new(k, g.int(0u32..=9), 0),
+        2 => E2eInput::new(k, g.int(0u32..=2), 0),
+        4 => E2eInput::new(k, g.int(0u32..=6), 0),
+        5 => E2eInput::new(k, g.int(0u32..=4), 0),
+        _ => E2eInput::new(k, 0, 0),
+    }
+}
+fn gen_e2e(g: &mut Source) -> E2eCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = e2e_witness_inputs(); } else {
+        let n = g.int(1u32..=E2E_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(e2e_input(g)); }
+    }
+    inputs.truncate(E2E_MAX_INPUTS);
+    let c = E2eCase { inputs };
+    if c.in_support() { c } else { E2eCase { inputs: e2e_witness_inputs() } }
+}
+fn shrink_e2e(c: &E2eCase, visitor: &mut dyn FnMut(E2eCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: E2eCase, visitor: &mut dyn FnMut(E2eCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_e2e(c: &E2eCase, g: &mut Source) -> E2eCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = e2e_input(g); }
+    else if m.inputs.len() < E2E_MAX_INPUTS { m.inputs.push(e2e_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn e2e_gen() -> impl ephyra::Gen<Value = E2eCase> { gen_e2e.with_shrink(shrink_e2e).with_mutate(mutate_e2e).boxed() }
+pub fn e2e_shrink_candidates(c: &E2eCase) -> Vec<E2eCase> { let mut v = Vec::new(); let _ = shrink_e2e(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
 

@@ -115,6 +115,8 @@ use crate::case::{
     HsmCase, hsm_gen,
     TsCase, tsw_gen,
     WsvCase, wsv_gen,
+    UvCase, uv_gen,
+    E2eCase, e2e_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2083,6 +2085,8 @@ find_arms! {
     "coproc_offload_hotspot_map_contract" => hsm_gen(), HsmCase, crate::coproc_hotspot::run_hsm_clean;
     "time_cmd_and_offload_switch_contract" => tsw_gen(), TsCase, crate::time_offload::run_tsw_clean;
     "wpu_mmio_and_svc_offload_contract" => wsv_gen(), WsvCase, crate::wpu_services::run_wsv_clean;
+    "wpu_pqc_uov_verify_contract" => uv_gen(), UvCase, crate::uov_verify_client::run_uv_clean;
+    "wpu_e2e_predictive_offload_contract" => e2e_gen(), E2eCase, crate::wpu_e2e_bridge::run_e2e_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4841,7 +4845,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 135] = [
+const SLICES: [(&str, SliceFn); 137] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4977,6 +4981,8 @@ const SLICES: [(&str, SliceFn); 135] = [
     ("coproc_offload_hotspot_map_contract", run_hsm_slice),
     ("time_cmd_and_offload_switch_contract", run_tsw_slice),
     ("wpu_mmio_and_svc_offload_contract", run_wsv_slice),
+    ("wpu_pqc_uov_verify_contract", run_uv_slice),
+    ("wpu_e2e_predictive_offload_contract", run_e2e_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9900,6 +9906,94 @@ fn run_wsv_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("wpu_mmio_and_svc_offload_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_uv_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<UvCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_pqc_uov_verify_contract", seed, budget), uv_gen(), |case: UvCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "uov_k0".into(), 1 => "uov_k1".into(), _ => "uov_k2".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::uov_verify_client::run_uv_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::uov_verify_client::uv_witness_case());
+    let modes = crate::uov_verify_client::UV_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::uov_verify_client::run_uv(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::uov_verify_client::run_uv(c, crate::uov_verify_client::UvMut::Clean),
+            crate::uov_verify_client::run_uv(c, crate::uov_verify_client::UvMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_pqc_uov_verify_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_e2e_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<E2eCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_e2e_predictive_offload_contract", seed, budget), e2e_gen(), |case: E2eCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "e2e_k0".into(), 1 => "e2e_k1".into(), 2 => "e2e_k2".into(), 3 => "e2e_k3".into(), 4 => "e2e_k4".into(), _ => "e2e_k5".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_e2e_bridge::run_e2e_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_e2e_bridge::e2e_witness_case());
+    let modes = crate::wpu_e2e_bridge::E2E_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_e2e_bridge::run_e2e(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_e2e_bridge::run_e2e(c, crate::wpu_e2e_bridge::E2eMut::Clean),
+            crate::wpu_e2e_bridge::run_e2e(c, crate::wpu_e2e_bridge::E2eMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_e2e_predictive_offload_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 
