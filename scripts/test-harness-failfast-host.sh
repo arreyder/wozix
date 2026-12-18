@@ -230,5 +230,38 @@ grep -q 'MAME_ROMPATH="$(rel "$OUT")/roms/mame;$(rel "$OUT")/roms/sliproms"' scr
     && ! grep -q 'MAME_ROMPATH="build/a2942-mame' scripts/test-a2942-mame.sh
 note $? "test-a2942-mame.sh derives MAME_ROMPATH from --out (HF-03)"
 
+echo "== A2-1582: CARD_SHA256 summary + romset resolver =="
+. scripts/lib/card-summary.sh
+printf 'card-bytes\n' > "$TMP/card-summary.bin"
+want="CARD_SHA256=$(sha256sum "$TMP/card-summary.bin" | cut -d' ' -f1) SIZE=$(stat -c %s "$TMP/card-summary.bin") PATH=$TMP/card-summary.bin"
+out=$(card_summary_line "$TMP/card-summary.bin" 2>&1); rc=$?
+{ [ "$rc" = 0 ] && [ "$out" = "$want" ]; }; note $? "card_summary_line exact format"
+out=$(card_summary_line "$TMP/no-such-card" 2>&1); rc=$?
+{ [ "$rc" = 1 ] && case "$out" in *"no image file"*) true;; *) false;; esac; }; note $? "card_summary_line fails on a missing file (rc=$rc)"
+mkdir -p "$TMP/a2-1582-roms/apple2ee" "$TMP/a2-1582-roms/votrsc01a"
+: > "$TMP/a2-1582-roms/apple2ee/342-0303-a.e8"
+: > "$TMP/a2-1582-roms/apple2ee/342-0304-a.e10"
+. scripts/lib/emu-roms.sh
+out=$(A2_MAME_ROMS="$TMP/a2-1582-roms" a2_mame_roms_dir "$ROOT" 2>&1); rc=$?
+{ [ "$rc" = 0 ] && [ "$out" = "$TMP/a2-1582-roms" ]; }; note $? "roms resolver honors A2_MAME_ROMS"
+out=$(A2_MAME_ROMS= A2_MAME_ROMS_FALLBACK="$TMP/a2-1582-empty" a2_mame_roms_require "$TMP/a2-1582-empty" smoke 2>&1); rc=$?
+{ [ "$rc" = 1 ] && case "$out" in *A2_MAME_ROMS*stage*) true;; *) false;; esac; }; note $? "roms require names the fix (rc=$rc)"
+out=$(MAME_ROMPATH="$TMP/a2-1582-empty" scripts/emu-run.sh -i "$TMP/card.hdv" -o "$TMP/rom-preflight" --preflight-only 2>&1); rc=$?
+{ [ "$rc" = 2 ] && case "$out" in *"no usable apple2ee romset"*) true;; *) false;; esac; }; note $? "emu-run rom preflight fails fast (rc=$rc)"
+out=$(MAME_ROMPATH="$(realpath --relative-to="$ROOT" "$TMP/a2-1582-roms")" scripts/emu-run.sh -i "$TMP/card.hdv" -o "$TMP/rom-preflight2" --preflight-only 2>&1); rc=$?
+[ "$rc" = 0 ]; note $? "emu-run rom preflight accepts a usable set (rc=$rc)"
+for f in scripts/build-direct-minix-image.sh scripts/build-direct-workstation-image.sh scripts/test-drive4-boot1-mame.sh; do
+    grep -q 'card_summary_line' "$f"
+    note $? "$f emits the CARD_SHA256 summary"
+done
+if [ -f scripts/seed-worktree.sh ]; then
+    grep -q 'a2_mame_roms_require' scripts/test-drive4-boot1-mame.sh && \
+        grep -q 'a2_mame_roms_require' scripts/test-a21556-boot1-mame.sh && \
+        grep -q 'a2_mame_roms_dir' scripts/seed-worktree.sh
+    note $? "drive4/a21556/seed use the shared romset resolver"
+else
+    echo "  skip seed resolver check (scripts/seed-worktree.sh not shipped)"
+fi
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]

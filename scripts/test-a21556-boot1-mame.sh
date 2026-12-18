@@ -32,6 +32,7 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/emu-container.sh"
+. "$ROOT/scripts/lib/emu-roms.sh"
 export PYTHONDONTWRITEBYTECODE=1
 
 IMG="${A21556_CARD:-$ROOT/build/disks/a2-1556-ws.hdv}"
@@ -104,12 +105,7 @@ if [ -n "$CHECK_ONLY" ]; then
 else
     # MAME ROMs live outside the worktree; copy them under $OUT so MAME_ROMPATH
     # is repo-relative (the only form the container can see).
-    ROMSRC=""
-    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" \
-             "$(dirname "$ROOT")/wozix/roms/mame"; do
-        [ -d "$c/apple2ee" ] && { ROMSRC=$c; break; }
-    done
-    [ -n "$ROMSRC" ] || { echo "test-a21556-boot1-mame: no MAME ROMs" >&2; exit 1; }
+    ROMSRC=$(a2_mame_roms_require "$ROOT" test-a21556-boot1-mame) || exit 1
     rm -rf "$OUT/roms"
     mkdir -p "$OUT/roms"
     cp -a "$ROMSRC" "$OUT/roms/mame"

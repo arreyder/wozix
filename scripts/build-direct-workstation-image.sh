@@ -31,6 +31,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 . "$ROOT/scripts/lib/stage-preflight.sh"
+. "$ROOT/scripts/lib/card-summary.sh"
 stage_preflight_env "$ROOT" || exit 1
 
 # --- required-caller check (extracted by test-harness-failfast-host.sh) ---
@@ -310,3 +311,6 @@ for t in $REQUIRED_CALLERS; do
         { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
+# CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
+# the mid-flow hash table above is intermediate (A2-1534).
+card_summary_line "$OUT"

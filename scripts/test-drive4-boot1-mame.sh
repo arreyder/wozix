@@ -11,7 +11,13 @@
 # results are written under /root and decoded from the run's disk copy.
 #
 #   scripts/test-drive4-boot1-mame.sh [--card IMG] [--stamp HEX] [--frames N]
+#                                     [--container NAME]
 #                                     [--stage-only] [--check-only DIR]
+#
+# CB-11 (A2-1582): the romset comes from scripts/lib/emu-roms.sh (a fresh
+# worktree's old `$(dirname "$ROOT")` fallback never resolved the shared
+# wozix tree), and the run prints a parseable
+# `CARD_SHA256=<sha> SIZE=<bytes> PATH=<path>` line plus `RESULT=`.
 #
 # --card defaults to build/disks/drive4-ws.hdv; pass the qualified card
 # (A2-1547's is build/disks/a2-1547-ws.hdv, `a29c92e3…`).  --stamp HEX makes
@@ -24,10 +30,13 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/emu-container.sh"
+. "$ROOT/scripts/lib/emu-roms.sh"
+. "$ROOT/scripts/lib/card-summary.sh"
 export PYTHONDONTWRITEBYTECODE=1
 
 IMG="${A2BOOT1_CARD:-$ROOT/build/disks/drive4-ws.hdv}"
 OUT="$ROOT/build/drive4-boot1"
+CNAME="${A2BOOT1_CONTAINER:-a2-drive4-boot1}"
 FRAMES="${A2BOOT1_FRAMES:-16000}"
 SECS="${A2BOOT1_SECS:-420}"
 STAMP="${A2BOOT1_STAMP:-}"
@@ -38,9 +47,10 @@ while [ $# -gt 0 ]; do
         --card) IMG=$2; shift 2 ;;
         --stamp) STAMP=$2; shift 2 ;;
         --frames) FRAMES=$2; shift 2 ;;
+        --container) CNAME=$2; shift 2 ;;
         --stage-only) STAGE_ONLY=1; shift ;;
         --check-only) CHECK_ONLY=$2; shift 2 ;;
-        *) echo "usage: $0 [--card IMG] [--stamp HEX] [--frames N] [--stage-only] [--check-only DIR]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--card IMG] [--stamp HEX] [--frames N] [--container NAME] [--stage-only] [--check-only DIR]" >&2; exit 2 ;;
     esac
 done
 if [ -n "$CHECK_ONLY" ]; then
@@ -65,33 +75,29 @@ if [ -z "$CHECK_ONLY" ]; then
     cmp -s "$OUT/staged.msh" scripts/drive4-boot1.msh || { echo "staged script differs" >&2; exit 1; }
     echo "card: $(basename "$IMG") $(sha256sum "$IMG" | cut -d' ' -f1) $(stat -c %s "$IMG") B"
     echo "staged card: $(sha256sum "$CARD" | cut -d' ' -f1)"
+    card_summary_line "$IMG"
 fi
 if ((STAGE_ONLY)); then
     echo "test-drive4-boot1-mame: STAGE OK (0 MAME invocations)"
     exit 0
 fi
-EMU_CONTAINERS="a2-drive4-boot1"
+EMU_CONTAINERS="$CNAME"
 if [ -n "$CHECK_ONLY" ]; then
     DISK="$OUT/run/disk.hdv"
     echo "== check-only: re-scoring $OUT at 0 MAME boots =="
 else
     # MAME ROMs live outside the worktree; copy them under $OUT so MAME_ROMPATH
     # is repo-relative (the only form the container can see).
-    ROMSRC=""
-    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" \
-             "$(dirname "$ROOT")/wozix/roms/mame"; do
-        [ -d "$c/apple2ee" ] && { ROMSRC=$c; break; }
-    done
-    [ -n "$ROMSRC" ] || { echo "test-drive4-boot1-mame: no MAME ROMs" >&2; exit 1; }
+    ROMSRC=$(a2_mame_roms_require "$ROOT" test-drive4-boot1-mame) || exit 1
     rm -rf "$OUT/roms"
     mkdir -p "$OUT/roms"
     cp -a "$ROMSRC" "$OUT/roms/mame"
     export MAME_ROMPATH="$(realpath --relative-to="$ROOT" "$OUT/roms/mame")"
     KEYS=$'\r\rmsh /root/drive4-boot1.msh\r'
-    echo "run:  scripts/emu-run.sh -n a2-drive4-boot1 -i $CARD -o $OUT/run -p target -f $FRAMES -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=4000 -e A2_POST_FRAMES=2000 -k <boot+msh>"
+    echo "run:  scripts/emu-run.sh -n $CNAME -i $CARD -o $OUT/run -p target -f $FRAMES -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=4000 -e A2_POST_FRAMES=2000 -k <boot+msh>"
     trap 'emu_container_cleanup' EXIT INT TERM
     rm -rf "$OUT/run"
-    scripts/emu-run.sh -n a2-drive4-boot1 -i "$CARD" -o "$OUT/run" -p target \
+    scripts/emu-run.sh -n "$CNAME" -i "$CARD" -o "$OUT/run" -p target \
         -f "$FRAMES" -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=4000 \
         -e A2_POST_FRAMES=2000 -k "$KEYS" >"$OUT/emu.log" 2>&1
     run_rc=$?
@@ -200,11 +206,13 @@ else
 fi
 cat "$OUT/a2minix-fsck.log" >>"$SC"
 emu_container_cleanup
-left=$(docker ps -a --filter name=a2-drive4-boot1 --format '{{.Names}}' | wc -l)
-check "$([ "$left" = 0 ] && echo 0 || echo 1)" "0 leftover a2-drive4-boot1 containers" "(left=$left)"
-echo "== leftover a2-drive4-boot1 containers: $left ==" >>"$SC"
+left=$(docker ps -a --filter name="$CNAME" --format '{{.Names}}' | wc -l)
+check "$([ "$left" = 0 ] && echo 0 || echo 1)" "0 leftover $CNAME containers" "(left=$left)"
+echo "== leftover $CNAME containers: $left ==" >>"$SC"
 echo "== checks: $FAILED failed ==" >>"$SC"
 cat "$SC"
-if [ "$FAILED" = 0 ]; then echo "test-drive4-boot1-mame: PASS"; exit 0; fi
+card_summary_line "$IMG"
+if [ "$FAILED" = 0 ]; then echo "RESULT=PASS"; echo "test-drive4-boot1-mame: PASS"; exit 0; fi
+echo "RESULT=FAIL checks=$FAILED"
 echo "test-drive4-boot1-mame: FAIL ($FAILED checks; see $SC)" >&2
 exit 1
