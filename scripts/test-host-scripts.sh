@@ -70,6 +70,8 @@ gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
 "$REPO_ROOT/build/lsx_host_test"
 echo "== host-scripts: lsx multi-column differential (A2-1841) =="
 python3 -I -B "$REPO_ROOT/scripts/test-a21841-lsx.py"
+echo "== host-scripts: cut/paste/vmstat audit (A2-1851) =="
+python3 -I -B "$REPO_ROOT/scripts/test-a21851-tools.py"
 echo "== host-scripts: rgrep --color contract (A2-1470) =="
 python3 "$REPO_ROOT/scripts/test-rgrep-color.py"
 echo "== host-scripts: /bin help contract (A2-1546) =="

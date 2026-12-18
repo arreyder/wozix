@@ -607,30 +607,49 @@ int maux_pstat(unsigned char slot, struct maux_pstat *out)
     return 0;
 }
 
+/* A2-1851: fixed snapshots instead of arithmetic in the stub.  The old
+ * v_tick * 30 / v_tick / 3 generator was most of the profile's __mulsi3/
+ * __udivsi3 sample (the workload's own math, not vmstat's). */
+static const unsigned long v_l[3][9] = {
+    { 6000UL, 4500UL, 750UL, 12000UL, 180000UL, 2000UL, 1200UL, 545UL, 461UL },
+    { 12000UL, 9000UL, 1500UL, 24000UL, 360000UL, 4000UL, 2400UL, 1090UL, 923UL },
+    { 18000UL, 13500UL, 2250UL, 36000UL, 540000UL, 6000UL, 3600UL, 1636UL, 1384UL },
+};
+static const unsigned short v_s[3][2] = { { 12, 34 }, { 12, 34 }, { 12, 34 } };
+static const unsigned char v_c[3][10] = {
+    { 1, 128, 40, 9, 16, 5, 20, 48, 2, 8 },
+    { 1, 128, 40, 9, 16, 5, 20, 48, 2, 8 },
+    { 1, 128, 40, 9, 16, 5, 20, 48, 2, 8 },
+};
+static unsigned v_ix;
+
 int maux_kstat_sys(struct maux_kstat_sys *out)
 {
-    v_tick += 600UL;
-    out->ticks = v_tick;
-    out->idle_ticks = v_tick * 3UL / 4UL;
-    out->kern_ticks = v_tick / 8UL;
-    out->switches = v_tick * 2UL;
-    out->syscalls = v_tick * 30UL;
-    out->mli_reads = v_tick / 3UL;
-    out->mli_writes = v_tick / 5UL;
-    out->pipe_reads = v_tick / 11UL;
-    out->pipe_writes = v_tick / 13UL;
-    out->spawns = 12;
-    out->forks = 34;
-    out->timer_mode = 1;
-    out->banks_total = 128;
-    out->banks_free = 40;
-    out->banks_lazy = 9;
-    out->pool_total = 16;
-    out->pool_free = 5;
-    out->oft_used = 20;
-    out->oft_max = 48;
-    out->pipes_used = 2;
-    out->pipes_max = 8;
+    unsigned i = v_ix;
+    if (i >= 3)
+        return -1;
+    ++v_ix;
+    out->ticks = v_l[i][0];
+    out->idle_ticks = v_l[i][1];
+    out->kern_ticks = v_l[i][2];
+    out->switches = v_l[i][3];
+    out->syscalls = v_l[i][4];
+    out->mli_reads = v_l[i][5];
+    out->mli_writes = v_l[i][6];
+    out->pipe_reads = v_l[i][7];
+    out->pipe_writes = v_l[i][8];
+    out->spawns = v_s[i][0];
+    out->forks = v_s[i][1];
+    out->timer_mode = v_c[i][0];
+    out->banks_total = v_c[i][1];
+    out->banks_free = v_c[i][2];
+    out->banks_lazy = v_c[i][3];
+    out->pool_total = v_c[i][4];
+    out->pool_free = v_c[i][5];
+    out->oft_used = v_c[i][6];
+    out->oft_max = v_c[i][7];
+    out->pipes_used = v_c[i][8];
+    out->pipes_max = v_c[i][9];
     return 0;
 }
 
@@ -641,7 +660,7 @@ static void v_workload(unsigned rounds)
 {
     unsigned r;
     for (r = 0; r < rounds; ++r) {
-        v_tick = 6000UL * (unsigned long)(r + 1);
+        v_ix = 0;
         v_ret += (unsigned long)vmstat_prod_main(3, v_args);
     }
     v_sink = v_out;

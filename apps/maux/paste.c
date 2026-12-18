@@ -135,29 +135,64 @@ static int rf_byte(struct src *s)
     return r->buf[r->pos++];
 }
 
+/* A2-1837: grow the line buffer once per run (the A2-1833 cut shape). */
+static void line_room(struct src *s, unsigned need)
+{
+    if (need > 0x8000U) {
+        fprintf(stderr, "paste: line too long\n");
+        exit(1);
+    }
+    if (need > s->cap) {
+        unsigned cap = s->cap ? s->cap : 256;
+        unsigned char *nl;
+        while (cap < need)
+            cap *= 2;
+        nl = realloc(s->line, cap);
+        if (!nl) {
+            fprintf(stderr, "paste: out of memory\n");
+            exit(1);
+        }
+        s->line = nl;
+        s->cap = cap;
+    }
+}
+
 /* read one line (newline excluded) into s->line; -1 at end */
 static ssize_t read_line(struct src *s)
 {
+    struct reader *r = s->r;
     unsigned n = 0;
     for (;;) {
-        int c = rf_byte(s);
-        if (c < 0) {
-            s->eof = 1;
-            return n ? (ssize_t)n : -1;
-        }
-        if (n + 1 > s->cap) {
-            unsigned cap = s->cap ? s->cap * 2 : 256;
-            unsigned char *nl = realloc(s->line, cap);
-            if (!nl) {
-                fprintf(stderr, "paste: out of memory\n");
-                exit(1);
+        unsigned char *nl;
+        unsigned run;
+        if (r->pos == r->len) {
+            ssize_t rd = read(s->fd, r->buf, sizeof r->buf);
+            if (rd <= 0) {
+                s->eof = 1;
+                return n ? (ssize_t)n : -1;
             }
-            s->line = nl;
-            s->cap = cap;
+            mx_decode(r->buf, rd);
+            r->len = (unsigned)rd;
+            r->pos = 0;
         }
-        s->line[n++] = (unsigned char)c;
-        if (c == '\n')
-            return (ssize_t)n - 1;
+        nl = (unsigned char *)memchr(r->buf + r->pos, '\n',
+                                     (size_t)(r->len - r->pos));
+        if (!nl) {
+            run = r->len - r->pos;
+            line_room(s, n + run);
+            memcpy(s->line + n, r->buf + r->pos, run);
+            n += run;
+            r->pos = r->len;
+            continue;
+        }
+        run = (unsigned)(nl - (r->buf + r->pos));
+        if (run) {
+            line_room(s, n + run);
+            memcpy(s->line + n, r->buf + r->pos, run);
+            n += run;
+        }
+        r->pos += run + 1;
+        return (ssize_t)n;
     }
 }
 
