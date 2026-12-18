@@ -2395,3 +2395,22 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   manifest's Drive-7 / 2 MiB / 0-kernel-bytes claims. 16 mutations, all
   killed behaviourally (`sig=line*`, 0 build-error, 0 struct-only
   kills), clean witness first.
+
+## A2-1576 slices (`wpuasm_and_wpuctl_file_offload_contract` ROCK-116, `pdos_neg_cache_contract` ROCK-117)
+
+- **`wpuasm_and_wpuctl_file_offload_contract` (`src/wpuasm_wpuctl_file_offload.rs`)**:
+  pins A2-1574 (`c6b1b69a`) `tools/wpuasm.py` (48-byte `wpu_mod_v1`
+  header with 4-byte zero pad before imports, CRC-32 over code only,
+  disassembly gates, asm->dis->asm round-trip, built-in `sum`/`xor`
+  parity), `apps/maux/wpuctl.c` + `wpuctl_core.h` (`load -f`/`run`
+  strict bounds via `WCTL_MOD_MAX`, oversize `-2` rejection, truncated
+  module rejection, always-unload after exec), `scripts/check-wpuctl-slotio.py`
+  single-bus-cycle `$C0n0` zp-indirect guard, and the POSIX-sh bash
+  guard atop `scripts/build-direct-minix-image.sh`. 14 mutants.
+- **`pdos_neg_cache_contract` (`src/pdos_neg_cache.rs`)**: pins A2-1568
+  (`f4d0b261`) `os/maux/direct/pdos.c` `RC_NEG` (`0xFFFF`) negative-entry
+  cache in `resolved[4]` (hit on repeated miss, no false negatives for
+  existing files, `RC_LEN=28` short-path limit, invalidation via
+  `drop_paths()`/`drop_lookup()` on mount/mutating calls and `pd_who`,
+  round-robin eviction) and the Bank-59 `$BBB0` end / 32 B margin below
+  `$BBD0` in `docs/architecture/rc1-memory-map.md`. 10 mutants.

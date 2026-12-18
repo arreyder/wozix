@@ -23180,3 +23180,109 @@ fn mutate_mri(c: &MriCase, g: &mut Source) -> MriCase {
 }
 pub fn mri_gen() -> impl ephyra::Gen<Value = MriCase> { gen_mri.with_shrink(shrink_mri).with_mutate(mutate_mri).boxed() }
 pub fn mri_shrink_candidates(c: &MriCase) -> Vec<MriCase> { let mut v = Vec::new(); let _ = shrink_mri(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// Upper bound on inputs per `WaoCase` (ROCK-116, A2-1576).
+pub const WAO_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaoInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl WaoInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaoCase { pub inputs: Vec<WaoInput> }
+impl WaoCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WAO_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn wao_witness_inputs() -> Vec<WaoInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(WaoInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn wao_input(g: &mut Source) -> WaoInput { let k = g.int(0u32..4) as u8; WaoInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_wao(g: &mut Source) -> WaoCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wao_witness_inputs(); } else {
+        let n = g.int(1u32..=WAO_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wao_input(g)); }
+    }
+    inputs.truncate(WAO_MAX_INPUTS);
+    let c = WaoCase { inputs };
+    if c.in_support() { c } else { WaoCase { inputs: wao_witness_inputs() } }
+}
+fn shrink_wao(c: &WaoCase, visitor: &mut dyn FnMut(WaoCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WaoCase, visitor: &mut dyn FnMut(WaoCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wao(c: &WaoCase, g: &mut Source) -> WaoCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wao_input(g); }
+    else if m.inputs.len() < WAO_MAX_INPUTS { m.inputs.push(wao_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wao_gen() -> impl ephyra::Gen<Value = WaoCase> { gen_wao.with_shrink(shrink_wao).with_mutate(mutate_wao).boxed() }
+pub fn wao_shrink_candidates(c: &WaoCase) -> Vec<WaoCase> { let mut v = Vec::new(); let _ = shrink_wao(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// Upper bound on inputs per `PncCase` (ROCK-117, A2-1576).
+pub const PNC_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PncInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl PncInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PncCase { pub inputs: Vec<PncInput> }
+impl PncCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > PNC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn pnc_witness_inputs() -> Vec<PncInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(PncInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn pnc_input(g: &mut Source) -> PncInput { let k = g.int(0u32..4) as u8; PncInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_pnc(g: &mut Source) -> PncCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = pnc_witness_inputs(); } else {
+        let n = g.int(1u32..=PNC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(pnc_input(g)); }
+    }
+    inputs.truncate(PNC_MAX_INPUTS);
+    let c = PncCase { inputs };
+    if c.in_support() { c } else { PncCase { inputs: pnc_witness_inputs() } }
+}
+fn shrink_pnc(c: &PncCase, visitor: &mut dyn FnMut(PncCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: PncCase, visitor: &mut dyn FnMut(PncCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_pnc(c: &PncCase, g: &mut Source) -> PncCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = pnc_input(g); }
+    else if m.inputs.len() < PNC_MAX_INPUTS { m.inputs.push(pnc_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn pnc_gen() -> impl ephyra::Gen<Value = PncCase> { gen_pnc.with_shrink(shrink_pnc).with_mutate(mutate_pnc).boxed() }
+pub fn pnc_shrink_candidates(c: &PncCase) -> Vec<PncCase> { let mut v = Vec::new(); let _ = shrink_pnc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

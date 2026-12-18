@@ -95,6 +95,8 @@ use crate::case::{
     AmxCase, amx_gen,
     WspCase, wsp_gen,
     WfbCase, wfb_gen,
+    WaoCase, wao_gen,
+    PncCase, pnc_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2044,6 +2046,8 @@ find_arms! {
     "wpu_fpga_bus_trace_contract" => wfb_gen(), WfbCase, crate::wpu_fpga_bus_trace_contract::run_wfb_clean;
     "wpu_offload_runtime_contract" => wrt_gen(), WrtCase, crate::wpu_offload_runtime_contract::run_wrt_clean;
     "maux_rescue_image_contract" => mri_gen(), MriCase, crate::maux_rescue_image_contract::run_mri_clean;
+    "wpuasm_and_wpuctl_file_offload_contract" => wao_gen(), WaoCase, crate::wpuasm_wpuctl_file_offload::run_wao_clean;
+    "pdos_neg_cache_contract" => pnc_gen(), PncCase, crate::pdos_neg_cache::run_pnc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4802,7 +4806,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 115] = [
+const SLICES: [(&str, SliceFn); 117] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4918,6 +4922,8 @@ const SLICES: [(&str, SliceFn); 115] = [
     ("wpu_fpga_bus_trace_contract", run_wfb_slice),
     ("wpu_offload_runtime_contract", run_wrt_slice),
     ("maux_rescue_image_contract", run_mri_slice),
+    ("wpuasm_and_wpuctl_file_offload_contract", run_wao_slice),
+    ("pdos_neg_cache_contract", run_pnc_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9015,6 +9021,92 @@ fn run_mri_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("maux_rescue_image_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_wao_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WaoCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpuasm_and_wpuctl_file_offload_contract", seed, budget), wao_gen(), |case: WaoCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "wao_header".into(), 1 => "wao_dis_gates".into(), 2 => "wao_file_bounds".into(), _ => "wao_misc".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpuasm_wpuctl_file_offload::run_wao_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpuasm_wpuctl_file_offload::wao_witness_case());
+    let modes = crate::wpuasm_wpuctl_file_offload::WAO_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpuasm_wpuctl_file_offload::run_wao(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpuasm_wpuctl_file_offload::run_wao(c, crate::wpuasm_wpuctl_file_offload::WaoMut::Clean),
+            crate::wpuasm_wpuctl_file_offload::run_wao(c, crate::wpuasm_wpuctl_file_offload::WaoMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpuasm_and_wpuctl_file_offload_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_pnc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PncCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_pdos_neg_cache_contract", seed, budget), pnc_gen(), |case: PncCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "pnc_cache_seq".into(), 1 => "pnc_invalidation".into(), 2 => "pnc_size_margin".into(), _ => "pnc_eviction".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::pdos_neg_cache::run_pnc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::pdos_neg_cache::pnc_witness_case());
+    let modes = crate::pdos_neg_cache::PNC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::pdos_neg_cache::run_pnc(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::pdos_neg_cache::run_pnc(c, crate::pdos_neg_cache::PncMut::Clean),
+            crate::pdos_neg_cache::run_pnc(c, crate::pdos_neg_cache::PncMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("pdos_neg_cache_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_amx_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

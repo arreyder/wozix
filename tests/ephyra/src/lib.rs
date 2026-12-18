@@ -62,6 +62,8 @@ pub mod wpu_rp2350_bsp_contract;
 pub mod wpu_fpga_bus_trace_contract;
 pub mod wpu_offload_runtime_contract;
 pub mod maux_rescue_image_contract;
+pub mod wpuasm_wpuctl_file_offload;
+pub mod pdos_neg_cache;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;
