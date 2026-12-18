@@ -63,6 +63,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "dead_code_trampolines", "rc3_p0_fixes", "crt_auto_blank_contract", "cogs_xport_lifetime_contract", "oft_tag_ksock_pty_contract", "cogs_xport_lifetime_harness_contract", "crt_auto_blank_wake_contract", "pty_sync_ptmp_contract", "ptmp_clobber_guard_contract", "oft_tags_and_poll_gate_contract", "inetd_disconnect_relisten_contract", "a2prof_folded_and_buildvcs_contract", "pty_open_exclusivity_contract", "inetd_multisession_and_pty_audit_contract", "bulkio_page_bound_and_bench_contract", "msh_fork_lc_reload_and_stage_runner_contract", "pty_open_exclusivity_and_inetd_reaccept_contract", "mshwrap_poll_16bit_clamp_contract", "a2mux_core_state_contract", "wpu_rp2350_bsp_contract", "wpu_fpga_bus_trace_contract", "wpu_offload_runtime_contract", "maux_rescue_image_contract", "wpuasm_and_wpuctl_file_offload_contract",
                      "pdos_neg_cache_contract", "a2mux_phase2_detach_reattach_contract", "wpu_runtime_verifier_contract", "wpu_trace_wsp_and_wpuctl_contract", "wpu_pack_and_slots_contract", "wpu_multiframe_exec_contract", "a2mux_phase34_lifecycle_and_geom_contract", "wpu_exec_read_4k_output_contract",
                      "w5100_ipraw_icmp_ping_contract", "wpu_rle_4k_staged_exec_contract",
+                     "maux_resolve_clients_contract", "mshwrap_test_t_sigint_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 
 

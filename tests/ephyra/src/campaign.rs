@@ -107,6 +107,8 @@ use crate::case::{
     Am5Case, am5_gen,
     PicCase, pic_gen,
     RleCase, rle_gen,
+    MRSCase, mrs_gen,
+    MSTCase, mst_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2068,6 +2070,8 @@ find_arms! {
     "a2mux_phase5_lc_reload_and_margin_contract" => am5_gen(), Am5Case, crate::a2mux_phase5_lc_reload_and_margin::run_am5_clean;
     "w5100_ipraw_icmp_ping_contract" => pic_gen(), PicCase, crate::w5100_ipraw_icmp_ping::run_pic_clean;
     "wpu_rle_4k_staged_exec_contract" => rle_gen(), RleCase, crate::wpu_rle_4k_staged_exec::run_rle_clean;
+    "maux_resolve_clients_contract" => mrs_gen(), MRSCase, crate::maux_resolve_clients::run_mrs_clean;
+    "mshwrap_test_t_sigint_contract" => mst_gen(), MSTCase, crate::mshwrap_test_t_sigint::run_mst_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4826,7 +4830,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 127] = [
+const SLICES: [(&str, SliceFn); 129] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4954,6 +4958,8 @@ const SLICES: [(&str, SliceFn); 127] = [
     ("a2mux_phase5_lc_reload_and_margin_contract", run_am5_slice),
     ("w5100_ipraw_icmp_ping_contract", run_pic_slice),
     ("wpu_rle_4k_staged_exec_contract", run_rle_slice),
+    ("maux_resolve_clients_contract", run_mrs_slice),
+    ("mshwrap_test_t_sigint_contract", run_mst_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9525,6 +9531,94 @@ fn run_rle_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("wpu_rle_4k_staged_exec_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_mrs_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MRSCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_maux_resolve_clients_contract", seed, budget), mrs_gen(), |case: MRSCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "mrs_k0".into(), 1 => "mrs_k1".into(), 2 => "mrs_k2".into(), _ => "mrs_k3".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::maux_resolve_clients::run_mrs_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::maux_resolve_clients::mrs_witness_case());
+    let modes = crate::maux_resolve_clients::MRS_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::maux_resolve_clients::run_mrs(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::maux_resolve_clients::run_mrs(c, crate::maux_resolve_clients::MrsMut::Clean),
+            crate::maux_resolve_clients::run_mrs(c, crate::maux_resolve_clients::MrsMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("maux_resolve_clients_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_mst_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MSTCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_mshwrap_test_t_sigint_contract", seed, budget), mst_gen(), |case: MSTCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "mst_k0".into(), 1 => "mst_k1".into(), 2 => "mst_k2".into(), _ => "mst_k3".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::mshwrap_test_t_sigint::run_mst_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::mshwrap_test_t_sigint::mst_witness_case());
+    let modes = crate::mshwrap_test_t_sigint::MST_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::mshwrap_test_t_sigint::run_mst(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::mshwrap_test_t_sigint::run_mst(c, crate::mshwrap_test_t_sigint::MstMut::Clean),
+            crate::mshwrap_test_t_sigint::run_mst(c, crate::mshwrap_test_t_sigint::MstMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("mshwrap_test_t_sigint_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 

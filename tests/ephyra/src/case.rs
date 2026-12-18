@@ -23816,4 +23816,110 @@ fn mutate_rle(c: &RleCase, g: &mut Source) -> RleCase {
 }
 pub fn rle_gen() -> impl ephyra::Gen<Value = RleCase> { gen_rle.with_shrink(shrink_rle).with_mutate(mutate_rle).boxed() }
 pub fn rle_shrink_candidates(c: &RleCase) -> Vec<RleCase> { let mut v = Vec::new(); let _ = shrink_rle(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+/// ROCK-128 (A2-1620) mrs case.
+pub const MRS_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MRSInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl MRSInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MRSCase { pub inputs: Vec<MRSInput> }
+impl MRSCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > MRS_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn mrs_witness_inputs() -> Vec<MRSInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(MRSInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn mrs_input(g: &mut Source) -> MRSInput { let k = g.int(0u32..4) as u8; MRSInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_mrs(g: &mut Source) -> MRSCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = mrs_witness_inputs(); } else {
+        let n = g.int(1u32..=MRS_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(mrs_input(g)); }
+    }
+    inputs.truncate(MRS_MAX_INPUTS);
+    let c = MRSCase { inputs };
+    if c.in_support() { c } else { MRSCase { inputs: mrs_witness_inputs() } }
+}
+fn shrink_mrs(c: &MRSCase, visitor: &mut dyn FnMut(MRSCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: MRSCase, visitor: &mut dyn FnMut(MRSCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_mrs(c: &MRSCase, g: &mut Source) -> MRSCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = mrs_input(g); }
+    else if m.inputs.len() < MRS_MAX_INPUTS { m.inputs.push(mrs_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn mrs_gen() -> impl ephyra::Gen<Value = MRSCase> { gen_mrs.with_shrink(shrink_mrs).with_mutate(mutate_mrs).boxed() }
+pub fn mrs_shrink_candidates(c: &MRSCase) -> Vec<MRSCase> { let mut v = Vec::new(); let _ = shrink_mrs(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-129 (A2-1620) mst case.
+pub const MST_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MSTInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl MSTInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MSTCase { pub inputs: Vec<MSTInput> }
+impl MSTCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > MST_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn mst_witness_inputs() -> Vec<MSTInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(MSTInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn mst_input(g: &mut Source) -> MSTInput { let k = g.int(0u32..4) as u8; MSTInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_mst(g: &mut Source) -> MSTCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = mst_witness_inputs(); } else {
+        let n = g.int(1u32..=MST_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(mst_input(g)); }
+    }
+    inputs.truncate(MST_MAX_INPUTS);
+    let c = MSTCase { inputs };
+    if c.in_support() { c } else { MSTCase { inputs: mst_witness_inputs() } }
+}
+fn shrink_mst(c: &MSTCase, visitor: &mut dyn FnMut(MSTCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: MSTCase, visitor: &mut dyn FnMut(MSTCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_mst(c: &MSTCase, g: &mut Source) -> MSTCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = mst_input(g); }
+    else if m.inputs.len() < MST_MAX_INPUTS { m.inputs.push(mst_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn mst_gen() -> impl ephyra::Gen<Value = MSTCase> { gen_mst.with_shrink(shrink_mst).with_mutate(mutate_mst).boxed() }
+pub fn mst_shrink_candidates(c: &MSTCase) -> Vec<MSTCase> { let mut v = Vec::new(); let _ = shrink_mst(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
 
