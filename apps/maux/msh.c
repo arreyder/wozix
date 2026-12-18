@@ -1420,7 +1420,21 @@ static NOINLINE int exec_simple(char *s, i8 in_pipe, pid_t *pipe_pid)
 
     if (pipe_pid) *pipe_pid = -1;
     if (parse_scmd(s, sc) < 0) { rc = 2; goto done; }
-    if (pipe_pid && (sc->na || !sc->nw)) goto done;
+    if (pipe_pid && !sc->nw) goto done;
+    /* A2-1848: POSIX `VAR=val cmd`. For a program (not a builtin or
+     * function, judged on the unexpanded name) the command runs as
+     * `env NAME=val... cmd args`: the assignment words are expanded like
+     * arguments (so quote a value with IFS characters: A="a b" cmd) and
+     * /bin/env (src/bin/env.s, XCU env: operands shadow the inherited
+     * environment, UTILITY resolved on PATH) applies it to that child
+     * alone, so nothing reaches the shell's variables. A2-1832 found the
+     * prefixes parsed and then dropped; an in-shell envp overlay cost
+     * ~450-600 B of LLVM-MOS code against msh.real's 153 B under $BE00;
+     * this costs 60 B. */
+    if (sc->na && sc->nw && find_builtin(sc->words[0]) < 0 && !ffind(sc->words[0])) {
+        av[ac++] = xstrdup("env");
+        expand_words(sc->assigns, sc->na, av, &ac);
+    }
     expand_words(sc->words, sc->nw, av, &ac);
     if (pipe_pid) {
         if (ac > 0 && find_builtin(av[0]) < 0 && !ffind(av[0])) {

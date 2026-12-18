@@ -38,8 +38,11 @@ def run(work, card, tmp, posture, case, steps):
     cmd = 'service getty stop; ' + steps + r'; echo FI""NISH' + '\r'  # A2-1247: AUTO getty must not hold the SSC
     result = subprocess.run(
         [work / 'sim', tmp / 'boot', work / 'sp.bin', card,
-         # A2-1720: 90M + the timezone fold's +8.885M boot (prompt at 78.3M)
-         '--mockingboard', '--max', '100000000', '--on', 'msh$', cmd,
+         # A2-1720: 90M + the timezone fold's +8.885M boot (prompt at 78.3M).
+         # A2-1848: the prompt now lands at 80.68M and the idle case's FINISH
+         # at ~100.135M (TXDONE was on screen, FINISH 135k cycles past the
+         # cap), so 100M timed out; 120M leaves ~20M of margin.
+         '--mockingboard', '--max', '120000000', '--on', 'msh$', cmd,
          '--until', 'FINISH', '--dump', tmp / 'mem',
          '--ssc', tmp / 'tx', '--ssc-wire', tmp / 'rx', '0', '--ssc-txc',
          '--ssc-tap', tmp / 'tap', *POSTURES[posture]],

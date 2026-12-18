@@ -20,7 +20,8 @@ from the guest:
 The variables are exported, not given as a `VAR=1 cmd` prefix: msh's
 exec_simple applies prefix assignments only to an assignment-only statement
 and drops them for an external command (A2-1832 finding, reported for a
-follow-up), so `WOZIX_NO_OFFLOAD=1 sha256sum` does not reach the child.
+follow-up, fixed in A2-1848; scripts/check-msh-prefix-env-sim.py covers the
+prefix form), so this check keeps the export form.
 
 usage: check-sha256-trace-sim.py SIM SPROM WORKDIR CARD
 """
