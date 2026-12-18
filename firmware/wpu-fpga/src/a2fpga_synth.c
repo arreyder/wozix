@@ -204,6 +204,7 @@ const char *a2f_scene_name(a2f_scene_t scene)
     case A2F_SCENE_IRQ_RTI:  return "irq-rti";
     case A2F_SCENE_DMA_WRAP: return "dma-wrap";
     case A2F_SCENE_OVERRUN:  return "overrun";
+    case A2F_SCENE_EMPTY:    return "empty";
     default:                 return "unknown";
     }
 }
@@ -212,7 +213,8 @@ int a2f_scene_parse(const char *name, a2f_scene_t *out)
 {
     static const a2f_scene_t scenes[] = {
         A2F_SCENE_ALL,     A2F_SCENE_SLOT_IO, A2F_SCENE_LC_BANK,
-        A2F_SCENE_IRQ_RTI, A2F_SCENE_DMA_WRAP, A2F_SCENE_OVERRUN
+        A2F_SCENE_IRQ_RTI, A2F_SCENE_DMA_WRAP, A2F_SCENE_OVERRUN,
+        A2F_SCENE_EMPTY
     };
     size_t i;
 
@@ -252,6 +254,9 @@ int a2f_synth_run(a2f_capture_t *cap, a2f_scene_t scene, uint32_t seed,
         break;
     case A2F_SCENE_OVERRUN:
         scene_overrun(cap, &cyc, &s);
+        break;
+    case A2F_SCENE_EMPTY:
+        /* valid 48-byte header, zero records */
         break;
     case A2F_SCENE_ALL:
     default:

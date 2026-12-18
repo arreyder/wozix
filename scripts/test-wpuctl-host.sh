@@ -8,6 +8,11 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+fail() {
+    echo "test-wpuctl-host: FAIL $*" >&2
+    exit 1
+}
+
 echo "== wpuctl loopback + test_wpu (plain + ASan/UBSan) =="
 make -C firmware/wpu-rp2350 test
 
@@ -27,21 +32,65 @@ build/wpuctl-host/wpuctl_host --help >/dev/null
 build/wpuctl-host/wpuctl_host -h | head -n 1
 build/wpuctl-host/wpuctl_host trace -h >/dev/null
 
-echo "== wpuctl trace e2e: real CLI -> WSP -> a2trace verify =="
-rm -rf build/wpuctl-host/trace-e2e
-mkdir -p build/wpuctl-host/trace-e2e
-firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
-    build/wpuctl-host/trace-e2e
-cmp build/wpuctl-host/trace-e2e/drained.a2tr \
-    build/wpuctl-host/trace-e2e/expected.a2tr
-firmware/wpu-fpga/build/a2trace verify \
-    build/wpuctl-host/trace-e2e/drained.a2tr
-firmware/wpu-fpga/build/a2trace info \
-    build/wpuctl-host/trace-e2e/drained.a2tr > build/wpuctl-host/drained.info
-grep -q '^verdict=ok framing=ok$' build/wpuctl-host/drained.info
-grep -q 'irq_to_rti=valid' build/wpuctl-host/drained.info
-grep -q 'rti_fetches=1' build/wpuctl-host/drained.info
-echo "wpuctl trace e2e: PASS (drained file verified by a2trace)"
+echo "== wpuctl trace e2e: real CLI -> WSP -> a2trace verify/stats/diff =="
+E2E=build/wpuctl-host/trace-e2e
+A2TRACE=firmware/wpu-fpga/build/a2trace
+rm -rf "$E2E"
+mkdir -p "$E2E"
+if ! firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
+    "$E2E" >"$E2E/harness.log" 2>&1; then
+    cat "$E2E/harness.log"
+    fail "host_trace_device exited nonzero"
+fi
+cat "$E2E/harness.log"
+grep -q '^host_trace_device: .* 0 failures$' "$E2E/harness.log" ||
+    fail "harness reported failures"
+grep -q 'result 477' "$E2E/harness.log" || fail "module exec result"
+cmp "$E2E/drained.a2tr" "$E2E/expected.a2tr"
+"$A2TRACE" verify "$E2E/drained.a2tr"
+"$A2TRACE" info "$E2E/drained.a2tr" >"$E2E/drained.info"
+grep -q '^verdict=ok framing=ok$' "$E2E/drained.info" || fail "drained verdict"
+grep -q 'irq_to_rti=valid' "$E2E/drained.info" || fail "drained irq pair"
+grep -q 'rti_fetches=1' "$E2E/drained.info" || fail "drained rti count"
+
+echo "== combined WSP_SVC_MOD + WSP_SVC_TRACE (A2-1593) =="
+cmp "$E2E/combined1.a2tr" "$E2E/combined1.expected.a2tr"
+cmp "$E2E/combined2.a2tr" "$E2E/combined2.expected.a2tr"
+cmp "$E2E/combined1.a2tr" "$E2E/combined2.a2tr"
+"$A2TRACE" verify "$E2E/combined1.a2tr" >"$E2E/combined1.verify"
+grep -q '^verdict=ok ' "$E2E/combined1.verify" || fail "combined verify"
+"$A2TRACE" stats "$E2E/combined1.a2tr" >"$E2E/combined1.stats"
+grep -q '^stats file=.* records=118 opcode_fetches=43$' "$E2E/combined1.stats" ||
+    fail "combined stats summary"
+grep -q '^irq_events=10 irq_rti_count=1 irq_rti_min=16 irq_rti_max=16 irq_rti_mean=16$' \
+    "$E2E/combined1.stats" || fail "combined stats irq aggregate"
+grep -q '^top_pc 0x031c 7$' "$E2E/combined1.stats" || fail "combined top pc"
+"$A2TRACE" stats --json "$E2E/combined1.a2tr" >"$E2E/combined1.json"
+grep -q '"records":118,"opcode_fetches":43' "$E2E/combined1.json" ||
+    fail "combined stats json summary"
+grep -q '"irq_rti_count":1,"irq_rti_min":16,"irq_rti_max":16,"irq_rti_mean":16' \
+    "$E2E/combined1.json" || fail "combined stats json irq"
+"$A2TRACE" diff "$E2E/combined1.a2tr" "$E2E/combined2.a2tr" \
+    >"$E2E/combined1.diff"
+grep -q '^diff=identical ' "$E2E/combined1.diff" || fail "combined diff identical"
+
+cp "$E2E/combined1.a2tr" "$E2E/divergent.a2tr"
+printf '\377' | dd of="$E2E/divergent.a2tr" bs=1 seek=$((48 + 6)) \
+    conv=notrunc 2>/dev/null
+if "$A2TRACE" diff "$E2E/combined1.a2tr" "$E2E/divergent.a2tr" \
+    >"$E2E/divergent.out" 2>&1; then
+    fail "divergent diff exited 0"
+fi
+grep -q '^diff=divergent files=.* first_index=0 ' "$E2E/divergent.out" ||
+    fail "divergent verdict"
+head -c 20 "$E2E/combined1.a2tr" >"$E2E/trunc.a2tr"
+if "$A2TRACE" diff "$E2E/combined1.a2tr" "$E2E/trunc.a2tr" \
+    >"$E2E/invalid.out" 2>&1; then
+    fail "invalid diff exited 0"
+fi
+grep -q '^diff=invalid file=.* reason=trunc-header$' "$E2E/invalid.out" ||
+    fail "invalid verdict"
+echo "wpuctl trace e2e: PASS (trace-only + combined MOD/TRACE verified by a2trace)"
 
 echo "== wpuctl slot-I/O single-bus-cycle check (A2-1571) =="
 python3 -I -B scripts/check-wpuctl-slotio.py --self-test

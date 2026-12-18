@@ -220,6 +220,9 @@ static void test_roundtrip_and_stats(void)
     CHECK(st.rti_fetches == 1 && st.irq_to_rti_valid == 1 &&
               st.irq_to_rti_cycles == 20,
           "first IRQ (abs 10) to RTI (abs 30) latency");
+    CHECK(st.irq_rti_count == 1u && st.irq_rti_min_cycles == 20u &&
+              st.irq_rti_max_cycles == 20u && st.irq_rti_sum_cycles == 20u,
+          "IRQ/RTI aggregate count/min/max/sum");
 
     /* Corrupt / truncated rejection. */
     {

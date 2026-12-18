@@ -37,6 +37,13 @@ typedef struct {
      * irq_to_rti_valid is 0 when no such pair exists. */
     int      irq_to_rti_valid;
     uint64_t irq_to_rti_cycles;
+    /* All completed IRQ->RTI pairs (A2-1593): count/min/max/sum; the
+     * mean is irq_rti_sum_cycles / irq_rti_count. irq_rti_min_cycles is
+     * 0 when count is 0. */
+    uint64_t irq_rti_count;
+    uint64_t irq_rti_min_cycles;
+    uint64_t irq_rti_max_cycles;
+    uint64_t irq_rti_sum_cycles;
     /* Widest gap (cycles) between consecutive IRQ-flagged records;
      * 0 when fewer than two IRQ records exist. */
     uint64_t max_irq_gap_cycles;

@@ -32,6 +32,7 @@
 #include "wpu_abi.h"
 #include "wpu_bsp.h"
 #include "wpu_trace_svc.h"
+#include "wpu_rp2350_bridge.h"
 #include "a2fpga_capture.h"
 #include "a2fpga_replay.h"
 
@@ -51,6 +52,8 @@ static wpu_ring_t g_rx, g_tx;
 static wpu_proto_t g_proto;
 static a2f_event_t g_store[4096];
 static wpu_trace_svc_t g_svc;
+static uint8_t g_arena[4096];
+static wpu_bridge_t g_bridge;
 
 /* --- 65C02 fixture (same program as test_wpu_trace_wsp.c) --------------- */
 static uint8_t g_mem[65536];
@@ -61,10 +64,14 @@ static int g_irq_raised;
 static int g_rti_seen;
 static uint32_t g_rti_cycle;
 
+/* The prologue initializes P and SP explicitly: vrEmu6502New() leaves
+ * flags/SP untouched (Reset only edits them), so the fixture must set a
+ * known state to be reproducible across CPU instances. */
 static const uint8_t g_prog[] = {
-    0x78, 0xA9, 0x10, 0x8D, 0x30, 0xC0, 0xA9, 0x00, 0x8D, 0x00, 0x20,
+    0x78, 0xD8, 0x18, 0xA2, 0xFD, 0x9A,
+    0xA9, 0x10, 0x8D, 0x30, 0xC0, 0xA9, 0x00, 0x8D, 0x00, 0x20,
     0xA2, 0x05, 0xBD, 0x00, 0xC0, 0x9D, 0x10, 0x20, 0xCA, 0xD0, 0xF7,
-    0x58, 0x4C, 0x17, 0x03
+    0x58, 0x4C, 0x1C, 0x03
 };
 
 static const uint8_t g_handler[] = {0x48, 0xAD, 0x00, 0xC4, 0x8D, 0x20,
@@ -235,6 +242,127 @@ static int serve_guest(const char *bin, char *const *argv, int expect_rc)
     return rc;
 }
 
+static int write_file(const char *path, const uint8_t *buf, size_t len);
+static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len);
+
+/* --- combined WSP_SVC_MOD + WSP_SVC_TRACE device (A2-1593) --------------
+ * One proto, both services: the bridge hook is captured from
+ * wpu_bridge_attach() and re-dispatched by a composite hook that sends
+ * trace types to the trace service and module types to the bridge. */
+
+#define BR_HOOK_MASK                                                        \
+    ((1ull << WPU_BR_T_LOAD_BEGIN) | (1ull << WPU_BR_T_LOAD_CHUNK) |        \
+     (1ull << WPU_BR_T_LOAD_END) | (1ull << WPU_BR_T_EXEC) |                \
+     (1ull << WPU_BR_T_UNLOAD) | (1ull << WPU_BR_T_RESET_ALL) |             \
+     (1ull << WPU_BR_T_LIST_MODULES))
+#define TRACE_HOOK_MASK                                                     \
+    ((1ull << WPU_TR_T_ARM) | (1ull << WPU_TR_T_STATUS) |                   \
+     (1ull << WPU_TR_T_DRAIN) | (1ull << WPU_TR_T_RESET))
+
+typedef struct {
+    wpu_proto_hook_fn bridge_hook;
+    void *bridge_ctx;
+} combined_ctx_t;
+
+static combined_ctx_t g_combined;
+
+static int combined_hook(void *ctx, wpu_proto_t *p, wpu_ring_t *tx,
+                         uint8_t type, uint8_t seq, const uint8_t *pl,
+                         uint16_t len)
+{
+    combined_ctx_t *c = (combined_ctx_t *)ctx;
+
+    switch (type) {
+    case WPU_TR_T_ARM:
+    case WPU_TR_T_STATUS:
+    case WPU_TR_T_DRAIN:
+    case WPU_TR_T_RESET:
+        return wpu_trace_svc_hook(&g_svc, p, tx, type, seq, pl, len);
+    default:
+        if (c->bridge_hook != NULL) {
+            return c->bridge_hook(c->bridge_ctx, p, tx, type, seq, pl, len);
+        }
+        return 0;
+    }
+}
+
+static void device_init_combined(void)
+{
+    memset(g_rx_storage, 0, sizeof(g_rx_storage));
+    memset(g_tx_storage, 0, sizeof(g_tx_storage));
+    CHECK(wpu_ring_init(&g_rx, g_rx_storage, sizeof(g_rx_storage)) == 0);
+    CHECK(wpu_ring_init(&g_tx, g_tx_storage, sizeof(g_tx_storage)) == 0);
+    wpu_proto_init(&g_proto, wpu_board_a2pico2());
+    CHECK(wpu_trace_svc_init(&g_svc, g_store, 4096u) == 0);
+    wpu_bridge_init(&g_bridge, g_arena, sizeof(g_arena), 0u);
+    CHECK(wpu_bridge_attach(&g_bridge, &g_proto) == 0);
+    g_combined.bridge_hook = g_proto.hook;
+    g_combined.bridge_ctx = g_proto.hook_ctx;
+    g_proto.hook = combined_hook;
+    g_proto.hook_ctx = &g_combined;
+    g_proto.hook_mask = BR_HOOK_MASK | TRACE_HOOK_MASK;
+}
+
+/* One combined session: arm -> module load (WSP_SVC_MOD) -> real 65C02
+ * capture -> module exec -> unload -> status -> drain -> reset. */
+static void combined_session(const char *bin, const char *drained,
+                             const char *expected, const char *mod_id)
+{
+    static uint8_t expbuf[65584];
+    static uint8_t gotbuf[65584];
+    size_t elen = 0u, glen = 0u;
+    a2f_check_result_t res;
+    a2f_replay_stats_t st;
+
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"arm", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"load", (char *)"--builtin", (char *)"sum",
+                     NULL};
+        serve_guest(bin, a, 0);
+    }
+    fixture_run();
+    CHECK(a2f_capture_count(&g_svc.cap) > 64u);
+    CHECK(a2f_capture_serialize(&g_svc.cap, expbuf, sizeof(expbuf), &elen) == 0);
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"exec", (char *)mod_id,
+                     (char *)"313233343536373839", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"unload", (char *)mod_id, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"status", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"drain", (char *)drained, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"reset", NULL};
+        serve_guest(bin, a, 0);
+    }
+
+    CHECK(write_file(expected, expbuf, elen) == 0);
+    CHECK(read_file(drained, gotbuf, sizeof(gotbuf), &glen) == 0);
+    CHECK(glen == elen && elen > 0u && memcmp(gotbuf, expbuf, elen) == 0);
+    res = a2f_trace_check(gotbuf, glen, NULL, &st);
+    CHECK(res.code == A2F_CHECK_OK);
+    CHECK(st.rti_fetches == 1u && st.irq_to_rti_valid == 1);
+}
+
 static int write_file(const char *path, const uint8_t *buf, size_t len)
 {
     FILE *f = fopen(path, "wb");
@@ -362,6 +490,22 @@ int main(int argc, char **argv)
     CHECK(hdr.recorded ==
           (uint64_t)((glen - A2F_HEADER_SIZE) / A2F_RECORD_SIZE));
     CHECK(hdr.capacity_records == 4096u && hdr.dropped == 0u);
+
+    /* 5. Combined WSP_SVC_MOD + WSP_SVC_TRACE sessions (A2-1593): the
+     * module runs over the same proto/rings while the capture holds real
+     * 65C02 cycles; two identical sessions must drain identical files
+     * for the a2trace diff gate. */
+    {
+        char c1d[512], c1e[512], c2d[512], c2e[512];
+        snprintf(c1d, sizeof(c1d), "%s/combined1.a2tr", outdir);
+        snprintf(c1e, sizeof(c1e), "%s/combined1.expected.a2tr", outdir);
+        snprintf(c2d, sizeof(c2d), "%s/combined2.a2tr", outdir);
+        snprintf(c2e, sizeof(c2e), "%s/combined2.expected.a2tr", outdir);
+        device_init_combined();
+        combined_session(bin, c1d, c1e, "0xA250");
+        device_init_combined();
+        combined_session(bin, c2d, c2e, "0xA250");
+    }
 
     printf("host_trace_device: %d checks, %d failures\n", checks, failures);
     if (failures == 0) {

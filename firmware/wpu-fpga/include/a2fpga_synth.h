@@ -38,7 +38,8 @@ typedef enum {
     A2F_SCENE_LC_BANK,
     A2F_SCENE_IRQ_RTI,
     A2F_SCENE_DMA_WRAP,
-    A2F_SCENE_OVERRUN
+    A2F_SCENE_OVERRUN,
+    A2F_SCENE_EMPTY
 } a2f_scene_t;
 
 /* Stable lowercase scene name / parser. parse returns 0 on success,

@@ -201,10 +201,25 @@ formatting uses a fixed 512-byte line buffer.
 | `verify <file.a2tr>` | strict verdict only: `verdict=ok` or `verdict=fail:<name>` plus a reason and, for record-level failures, the offending index/address/data/flags |
 | `export <file.a2tr> [--out <file.txt>]` | one text line per decoded record (`abs`, `delta`, `addr`, `data`, `flags`, tag names) plus a summary trailer |
 | `import <file.a2tr> --out <file.a2tr>` | strict-verify, decode, canonical re-encode; prints `byte-identical=1` or fails integrity when the re-encode differs |
+| `stats <file.a2tr> [--json] [--top N]` | deterministic summary: opcode fetches, `$C0xx` read/write totals with per-slot `$C080-$C0FF` breakdown, IRQ count, IRQ->RTI min/max/mean, top-N hot PCs (ties broken by ascending PC) |
+| `diff <a.a2tr> <b.a2tr>` | header metadata + record-by-record compare; exit 0 identical, 1 divergent (first index/abs cycle/fields printed), 2 invalid args or corrupt input |
 
 Exit codes: 0 success, 2 usage, 3 I/O or file too large, 4 integrity
 failure. `-h`/`--help` prints usage on stdout and exits 0; an unknown
 command prints usage on stderr and exits 2.
+
+`stats` folds a decoded capture into deterministic metrics: SYNC-fetch
+counts per 16-bit PC (the top-N selection scans counts with a strict `>`
+so ties keep the lowest PC), `$C000-$C0FF` read/write totals plus the
+eight 16-byte slot buckets of `$C080-$C0FF`, and the IRQ->RTI aggregate
+over every completed pair (count/min/max/mean; the mean is integer
+`sum/count`). `--json` emits the same numbers as one machine-readable
+object; `stats -h/--help` exits 0. `diff` compares the header metadata
+(capacity/recorded/dropped/trigger_hits/total_cycles/version) first and
+then each record in order, printing the first divergent index, its
+reconstructed absolute cycle and both sides' delta/address/data/flags;
+malformed inputs print `diff=invalid reason=<strict-verdict>`. An empty
+capture (`gen --scene empty`) is valid and reports zeroed metrics.
 
 The `gen` scenes are pure functions of `(scene, seed, records)`, so two
 runs are byte-identical and the CLI e2e gate asserts it with `cmp`:
@@ -383,7 +398,16 @@ a2trace info capture.a2tr           # histograms, IRQ->RTI, drops
 
 `firmware/wpu-rp2350/tests/test_wpuctl_loopback.c` drives these core
 commands against the real proto/service in process (filter, drain
-rebuild, `BAD_FILTER`/`BAD_INDEX` error paths, re-arm/reset). The full
+rebuild, `BAD_FILTER`/`BAD_INDEX` error paths, re-arm/reset). The
+device harness additionally runs a **combined `WSP_SVC_MOD` +
+`WSP_SVC_TRACE`** session (A2-1593): a composite proto hook dispatches
+trace types to `WSP_SVC_TRACE` and `0x20..0x26` to the `wpu_mod_v1`
+bridge on the same rings, so the session arms the capture, loads and
+execs the builtin `sum` module over `wpuctl` (`result 477`), captures
+real 65C02 cycles while the module is resident, drains the `.a2tr`, and
+repeats twice; `scripts/test-wpuctl-host.sh` requires both runs to be
+byte-identical and passes one through `a2trace verify`, `stats`
+(`--json` too) and `diff`. The full
 e2e goes further: `tests/host_trace_device.c` fork/execs the **real
 host-compiled `wpuctl` binary** (`-DWCTL_HOST_PIPE`: WSP bytes on fd
 3/4, stdout human) against a device that serves the protocol over pipes

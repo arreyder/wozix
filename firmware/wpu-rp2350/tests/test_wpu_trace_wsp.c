@@ -173,19 +173,26 @@ static uint32_t g_rti_cycle;
 static unsigned g_fetches;
 static unsigned g_bus_records;
 
+/* The prologue initializes P and SP explicitly: vrEmu6502New() leaves
+ * flags/SP untouched (Reset only edits them), so a fixture that never
+ * ran SEI/CLD/CLC/LDX/TXS is not reproducible across CPU instances. */
 static const uint8_t g_prog[] = {
     0x78,             /* $0300 SEI          */
-    0xA9, 0x10,       /* $0301 LDA #$10     */
-    0x8D, 0x30, 0xC0, /* $0303 STA $C030    */
-    0xA9, 0x00,       /* $0306 LDA #$00     */
-    0x8D, 0x00, 0x20, /* $0308 STA $2000    */
-    0xA2, 0x05,       /* $030B LDX #$05     */
-    0xBD, 0x00, 0xC0, /* $030D LDA $C000,X  */
-    0x9D, 0x10, 0x20, /* $0310 STA $2010,X  */
-    0xCA,             /* $0313 DEX          */
-    0xD0, 0xF7,       /* $0314 BNE $030D    */
-    0x58,             /* $0316 CLI          */
-    0x4C, 0x17, 0x03  /* $0317 JMP $0317    */
+    0xD8,             /* $0301 CLD          */
+    0x18,             /* $0302 CLC          */
+    0xA2, 0xFD,       /* $0303 LDX #$FD     */
+    0x9A,             /* $0305 TXS          */
+    0xA9, 0x10,       /* $0306 LDA #$10     */
+    0x8D, 0x30, 0xC0, /* $0308 STA $C030    */
+    0xA9, 0x00,       /* $030B LDA #$00     */
+    0x8D, 0x00, 0x20, /* $030D STA $2000    */
+    0xA2, 0x05,       /* $0310 LDX #$05     */
+    0xBD, 0x00, 0xC0, /* $0312 LDA $C000,X  */
+    0x9D, 0x10, 0x20, /* $0315 STA $2010,X  */
+    0xCA,             /* $0318 DEX          */
+    0xD0, 0xF7,       /* $0319 BNE $0312    */
+    0x58,             /* $031B CLI          */
+    0x4C, 0x1C, 0x03  /* $031C JMP $031C    */
 };
 
 static const uint8_t g_handler[] = {

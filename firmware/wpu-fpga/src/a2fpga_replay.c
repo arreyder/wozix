@@ -106,9 +106,21 @@ void a2f_replay_accumulate(a2f_replay_stats_t *stats, const a2f_event_t *ev)
     is_rti = ((ev->flags & A2F_FLAG_SYNC) != 0 && ev->data == 0x40u);
     if (is_rti) {
         stats->rti_fetches++;
-        if (stats->irq_pending && !stats->irq_to_rti_valid) {
-            stats->irq_to_rti_valid = 1;
-            stats->irq_to_rti_cycles = absolute - stats->irq_first_cycle;
+        if (stats->irq_pending) {
+            uint64_t lat = absolute - stats->irq_first_cycle;
+            stats->irq_rti_count++;
+            stats->irq_rti_sum_cycles += lat;
+            if (stats->irq_rti_count == 1u ||
+                lat < stats->irq_rti_min_cycles) {
+                stats->irq_rti_min_cycles = lat;
+            }
+            if (lat > stats->irq_rti_max_cycles) {
+                stats->irq_rti_max_cycles = lat;
+            }
+            if (!stats->irq_to_rti_valid) {
+                stats->irq_to_rti_valid = 1;
+                stats->irq_to_rti_cycles = lat;
+            }
             stats->irq_pending = 0;
         }
     }

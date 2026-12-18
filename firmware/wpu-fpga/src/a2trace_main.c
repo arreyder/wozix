@@ -80,7 +80,7 @@ static void usage(int fd)
     emit(fd, "commands:\n");
     emit(fd, "  gen <out.a2tr> [--scene NAME] [--capacity N] [--records N] [--seed N]\n");
     emit(fd, "      Deterministic synthetic capture. scenes: all (default),\n");
-    emit(fd, "      slot-io, lc-bank, irq-rti, dma-wrap, overrun.\n");
+    emit(fd, "      slot-io, lc-bank, irq-rti, dma-wrap, overrun, empty.\n");
     emit(fd, "      capacity 1..8192 (default 8192), seed u32 (default 1),\n");
     emit(fd, "      records sizes the dma-wrap burst (0 = 4x capacity).\n");
     emit(fd, "  info <file.a2tr>\n");
@@ -94,6 +94,13 @@ static void usage(int fd)
     emit(fd, "  import <file.a2tr> --out <reencoded.a2tr>\n");
     emit(fd, "      Strict-verify, decode and re-encode canonically; a valid\n");
     emit(fd, "      v0.1 file must come back byte-identical.\n");
+    emit(fd, "  stats <file.a2tr> [--json] [--top N]\n");
+    emit(fd, "      Deterministic summary: opcode fetches, $C0xx read/write\n");
+    emit(fd, "      totals with per-slot breakdown, IRQ count and IRQ->RTI\n");
+    emit(fd, "      min/max/mean latency, top-N hot PCs (ties: lowest PC).\n");
+    emit(fd, "  diff <a.a2tr> <b.a2tr>\n");
+    emit(fd, "      Compare header metadata and records. Exit 0 identical,\n");
+    emit(fd, "      1 divergent (first index/cycle/fields printed), 2 invalid.\n");
     emit(fd, "\n");
     emit(fd, "exit codes: 0 ok, 2 usage, 3 I/O or file too large, 4 integrity.\n");
     emit(fd, "max file %u bytes (%u-record fabric budget + 48-byte header).\n",
@@ -644,6 +651,274 @@ static int cmd_import(int argc, char **argv)
     return EXIT_OK;
 }
 
+/* --- stats (A2-1593) ---------------------------------------------------- */
+
+/* SYNC-fetch histogram over all 16-bit PCs; BSS-only, zero allocation. */
+static uint16_t g_pc_counts[65536];
+
+#define A2TRACE_TOP_MAX 64u
+
+static int cmd_stats(int argc, char **argv)
+{
+    const char *path = NULL;
+    size_t top = 8u;
+    size_t len = 0u, i;
+    uint64_t count, c0_reads = 0u, c0_writes = 0u;
+    uint64_t slot_reads[8], slot_writes[8];
+    struct {
+        uint16_t pc;
+        uint64_t count;
+    } hot[A2TRACE_TOP_MAX];
+    size_t hot_n = 0u;
+    uint64_t irq_mean;
+    uint32_t crc;
+    a2f_header_t hdr;
+    a2f_replay_stats_t st;
+    a2f_check_result_t res;
+    int json = 0;
+    int rr;
+
+    for (i = 2u; i < (size_t)argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            json = 1;
+        } else if (strcmp(argv[i], "--top") == 0 &&
+                   (i + 1u) < (size_t)argc) {
+            if (parse_num(argv[i + 1], 1u, A2TRACE_TOP_MAX, &top) != 0) {
+                return usage_err("--top must be 1..64");
+            }
+            i++;
+        } else if (strcmp(argv[i], "-h") == 0 ||
+                   strcmp(argv[i], "--help") == 0) {
+            usage(OUT_FD);
+            return EXIT_OK;
+        } else if (path == NULL) {
+            path = argv[i];
+        } else {
+            return usage_err("unexpected argument");
+        }
+    }
+    if (path == NULL) {
+        return usage_err("stats needs a file");
+    }
+    rr = read_file(path, g_in, sizeof(g_in), &len);
+    if (rr == -3) {
+        emit(ERR_FD, "a2trace: %s exceeds the %u-byte CLI limit\n", path,
+             (unsigned)sizeof(g_in));
+        return EXIT_IO;
+    }
+    if (rr != 0) {
+        emit(ERR_FD, "a2trace: cannot read %s\n", path);
+        return EXIT_IO;
+    }
+    crc = a2f_crc32(0u, g_in, len);
+    res = a2f_trace_check(g_in, len, &hdr, &st);
+    if (res.code != A2F_CHECK_OK) {
+        fail_lines(path, len, res.code, &res);
+        return EXIT_INTEGRITY;
+    }
+    if (a2f_replay_decode(g_in, len, g_events, A2F_BUDGET_RING_RECORDS, NULL) !=
+        0) {
+        emit(ERR_FD, "a2trace: internal decode disagreement\n");
+        return EXIT_INTEGRITY;
+    }
+    count = hdr.recorded;
+
+    memset(g_pc_counts, 0, sizeof(g_pc_counts));
+    memset(slot_reads, 0, sizeof(slot_reads));
+    memset(slot_writes, 0, sizeof(slot_writes));
+    for (i = 0u; i < count; i++) {
+        const a2f_event_t *ev = &g_events[i];
+        unsigned slot;
+
+        if ((ev->flags & A2F_FLAG_MARKER) != 0) {
+            continue; /* synthesized markers are not bus cycles */
+        }
+        if ((ev->flags & A2F_FLAG_SYNC) != 0) {
+            g_pc_counts[ev->address]++;
+        }
+        if ((ev->address & 0xFF00u) != 0xC000u) {
+            continue;
+        }
+        if ((ev->flags & A2F_FLAG_WRITE) != 0) {
+            c0_writes++;
+        } else {
+            c0_reads++;
+        }
+        if (ev->address >= 0xC080u) {
+            slot = (unsigned)((ev->address - 0xC080u) >> 4) & 7u;
+            if ((ev->flags & A2F_FLAG_WRITE) != 0) {
+                slot_writes[slot]++;
+            } else {
+                slot_reads[slot]++;
+            }
+        }
+    }
+
+    /* Top-N PCs: highest count first, ties by ascending PC (strict >). */
+    for (i = 0u; i < top; i++) {
+        uint32_t best = 0u;
+        uint64_t best_count = 0u;
+        uint32_t a;
+        for (a = 0u; a < 65536u; a++) {
+            if (g_pc_counts[a] > best_count) {
+                best_count = g_pc_counts[a];
+                best = a;
+            }
+        }
+        if (best_count == 0u) {
+            break;
+        }
+        hot[hot_n].pc = (uint16_t)best;
+        hot[hot_n].count = best_count;
+        hot_n++;
+        g_pc_counts[best] = 0u;
+    }
+
+    irq_mean = (st.irq_rti_count != 0u)
+                   ? st.irq_rti_sum_cycles / st.irq_rti_count
+                   : 0u;
+
+    if (json) {
+        emit(OUT_FD, "{\"file\":\"%s\",\"bytes\":%zu,\"crc32\":\"%08" PRIx32
+                     "\",\"records\":%" PRIu64 ",\"opcode_fetches\":%" PRIu64
+                     ",\"c0xx_reads\":%" PRIu64 ",\"c0xx_writes\":%" PRIu64
+                     ",\n",
+             path, len, crc, count, st.opcode_fetches, c0_reads, c0_writes);
+        emit(OUT_FD, " \"slot_reads\":[");
+        for (i = 0u; i < 8u; i++) {
+            emit(OUT_FD, "%s%" PRIu64, (i == 0u) ? "" : ",", slot_reads[i]);
+        }
+        emit(OUT_FD, "],\"slot_writes\":[");
+        for (i = 0u; i < 8u; i++) {
+            emit(OUT_FD, "%s%" PRIu64, (i == 0u) ? "" : ",", slot_writes[i]);
+        }
+        emit(OUT_FD, "],\n");
+        emit(OUT_FD, " \"irq_events\":%" PRIu64 ",\"irq_rti_count\":%" PRIu64
+                     ",\"irq_rti_min\":%" PRIu64 ",\"irq_rti_max\":%" PRIu64
+                     ",\"irq_rti_mean\":%" PRIu64 ",\n",
+             st.irq_events, st.irq_rti_count, st.irq_rti_min_cycles,
+             st.irq_rti_max_cycles, irq_mean);
+        emit(OUT_FD, " \"top_pcs\":[");
+        for (i = 0u; i < hot_n; i++) {
+            emit(OUT_FD, "%s{\"pc\":\"0x%04x\",\"count\":%" PRIu64 "}",
+                 (i == 0u) ? "" : ",", hot[i].pc, hot[i].count);
+        }
+        emit(OUT_FD, "]}\n");
+        return EXIT_OK;
+    }
+
+    emit(OUT_FD,
+         "stats file=%s bytes=%zu crc32=%08" PRIx32 " records=%" PRIu64
+         " opcode_fetches=%" PRIu64 "\n",
+         path, len, crc, count, st.opcode_fetches);
+    emit(OUT_FD, "c0xx_reads=%" PRIu64 " c0xx_writes=%" PRIu64 "\n", c0_reads,
+         c0_writes);
+    for (i = 0u; i < 8u; i++) {
+        emit(OUT_FD, "slot %zu reads=%" PRIu64 " writes=%" PRIu64 "\n", i,
+             slot_reads[i], slot_writes[i]);
+    }
+    emit(OUT_FD,
+         "irq_events=%" PRIu64 " irq_rti_count=%" PRIu64
+         " irq_rti_min=%" PRIu64 " irq_rti_max=%" PRIu64
+         " irq_rti_mean=%" PRIu64 "\n",
+         st.irq_events, st.irq_rti_count, st.irq_rti_min_cycles,
+         st.irq_rti_max_cycles, irq_mean);
+    for (i = 0u; i < hot_n; i++) {
+        emit(OUT_FD, "top_pc 0x%04x %" PRIu64 "\n", hot[i].pc, hot[i].count);
+    }
+    return EXIT_OK;
+}
+
+/* --- diff (A2-1593) ----------------------------------------------------- */
+
+static int cmd_diff(int argc, char **argv)
+{
+    const char *pa = NULL;
+    const char *pb = NULL;
+    size_t la = 0u, lb = 0u, i;
+    a2f_header_t ha, hb;
+    a2f_check_result_t ra, rb;
+    uint64_t n, abs_cycle;
+
+    for (i = 2u; i < (size_t)argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage(OUT_FD);
+            return EXIT_OK;
+        }
+        if (pa == NULL) {
+            pa = argv[i];
+        } else if (pb == NULL) {
+            pb = argv[i];
+        } else {
+            emit(ERR_FD, "a2trace: diff takes exactly two files\n");
+            return EXIT_USAGE;
+        }
+    }
+    if (pa == NULL || pb == NULL) {
+        emit(ERR_FD, "a2trace: diff takes exactly two files\n");
+        return EXIT_USAGE;
+    }
+    if (read_file(pa, g_in, sizeof(g_in), &la) != 0 ||
+        read_file(pb, g_out, sizeof(g_out), &lb) != 0) {
+        emit(ERR_FD, "a2trace: diff: cannot read inputs\n");
+        return EXIT_USAGE; /* diff's contract: 2 = invalid/corrupt */
+    }
+    ra = a2f_trace_check(g_in, la, &ha, NULL);
+    if (ra.code != A2F_CHECK_OK) {
+        emit(OUT_FD, "diff=invalid file=%s reason=%s\n", pa,
+             a2f_check_name(ra.code));
+        return EXIT_USAGE;
+    }
+    rb = a2f_trace_check(g_out, lb, &hb, NULL);
+    if (rb.code != A2F_CHECK_OK) {
+        emit(OUT_FD, "diff=invalid file=%s reason=%s\n", pb,
+             a2f_check_name(rb.code));
+        return EXIT_USAGE;
+    }
+
+    if (ha.capacity_records != hb.capacity_records ||
+        ha.recorded != hb.recorded || ha.dropped != hb.dropped ||
+        ha.trigger_hits != hb.trigger_hits ||
+        ha.total_cycles != hb.total_cycles || ha.version != hb.version) {
+        emit(OUT_FD,
+             "diff=divergent reason=header records_a=%" PRIu64
+             " records_b=%" PRIu64 " cap_a=%" PRIu32 " cap_b=%" PRIu32
+             " dropped_a=%" PRIu64 " dropped_b=%" PRIu64
+             " hits_a=%" PRIu64 " hits_b=%" PRIu64
+             " cycles_a=%" PRIu64 " cycles_b=%" PRIu64 "\n",
+             ha.recorded, hb.recorded, ha.capacity_records, hb.capacity_records,
+             ha.dropped, hb.dropped, ha.trigger_hits, hb.trigger_hits,
+             ha.total_cycles, hb.total_cycles);
+        return 1;
+    }
+
+    n = ha.recorded;
+    abs_cycle = 0u;
+    for (i = 0u; i < n; i++) {
+        const uint8_t *ra_rec = g_in + A2F_HEADER_SIZE + i * A2F_RECORD_SIZE;
+        const uint8_t *rb_rec = g_out + A2F_HEADER_SIZE + i * A2F_RECORD_SIZE;
+        abs_cycle += rd32(ra_rec);
+        if (memcmp(ra_rec, rb_rec, A2F_RECORD_SIZE) != 0) {
+            emit(OUT_FD,
+                 "diff=divergent files=%s %s records=%" PRIu64
+                 " first_index=%zu abs_cycle=%" PRIu64 "\n",
+                 pa, pb, n, i, abs_cycle);
+            emit(OUT_FD, "  a: delta=%" PRIu32 " addr=0x%04" PRIx16
+                         " data=0x%02x flags=0x%02x\n",
+                 rd32(ra_rec), rd16(ra_rec + 4), ra_rec[6], ra_rec[7]);
+            emit(OUT_FD, "  b: delta=%" PRIu32 " addr=0x%04" PRIx16
+                         " data=0x%02x flags=0x%02x\n",
+                 rd32(rb_rec), rd16(rb_rec + 4), rb_rec[6], rb_rec[7]);
+            return 1;
+        }
+    }
+    emit(OUT_FD,
+         "diff=identical files=%s %s records=%" PRIu64 " crc32_a=%08" PRIx32
+         " crc32_b=%08" PRIx32 "\n",
+         pa, pb, n, a2f_crc32(0u, g_in, la), a2f_crc32(0u, g_out, lb));
+    return EXIT_OK;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -669,6 +944,12 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "import") == 0) {
         return cmd_import(argc, argv);
+    }
+    if (strcmp(argv[1], "stats") == 0) {
+        return cmd_stats(argc, argv);
+    }
+    if (strcmp(argv[1], "diff") == 0) {
+        return cmd_diff(argc, argv);
     }
     return usage_err("unknown command");
 }

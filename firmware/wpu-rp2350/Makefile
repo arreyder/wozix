@@ -43,7 +43,8 @@ TRACE_OBJ  = $(BUILD)/wpu_trace_svc.o
 TRACE_LIB_SRC = $(SRCDIR)/wpu_trace_svc.c $(FPGA_SRC)
 TRACE_SRC  = tests/test_wpu_trace_wsp.c $(SRCS) $(TRACE_LIB_SRC)
 HARNESS_SRC = tests/host_trace_device.c
-TRACE_CFLAGS = -I$(INCDIR) -I$(FPGA_DIR)/include -I$(VENDOR_DIR)
+TRACE_CFLAGS = -I$(INCDIR) -I$(FPGA_DIR)/include -I$(RT_DIR)/include \
+               -I$(VENDOR_DIR)
 VENDOR_TRACE_OBJ = $(BUILD)/vrEmu6502.o
 VENDOR_TRACE_ASAN_OBJ = $(BUILD)/vrEmu6502_asan.o
 
@@ -96,10 +97,13 @@ $(BUILD)/workloads/%.wpu: $(RT_DIR)/workloads/%.wpuasm $(WASM)
 
 test: test-plain test-sanitize
 
+RT_BRIDGE_SRC = $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
+                $(RT_DIR)/src/wpu_rp2350_bridge.c
+
 $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
-    $(VENDOR_TRACE_OBJ) $(HDRS) $(FPGA_HDRS) | $(BUILD)
+    $(RT_BRIDGE_SRC) $(VENDOR_TRACE_OBJ) $(HDRS) $(FPGA_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) $(TRACE_CFLAGS) $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
-	    $(VENDOR_TRACE_OBJ) -o $@
+	    $(RT_BRIDGE_SRC) $(VENDOR_TRACE_OBJ) -o $@
 
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) \
     $(BUILD)/host_trace_device | $(BUILD)

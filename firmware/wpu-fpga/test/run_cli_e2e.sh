@@ -102,4 +102,91 @@ fi
 grep -q '^verdict=fail:trunc-record' "$WORK/trunc.ver" ||
     fail "trunc verdict"
 
+# --- stats (A2-1593) ---------------------------------------------------
+echo "== a2trace stats (human, --json, empty, --top) =="
+"$BIN" stats "$WORK/slot-io.a2tr" >"$WORK/slot-io.stats" ||
+    fail "stats human"
+grep -q '^stats file=.* records=128 opcode_fetches=64$' "$WORK/slot-io.stats" ||
+    fail "stats summary line"
+grep -q '^c0xx_reads=30 c0xx_writes=25$' "$WORK/slot-io.stats" ||
+    fail "stats c0xx totals"
+grep -q '^slot 0 reads=5 writes=0$' "$WORK/slot-io.stats" ||
+    fail "stats slot0 reads"
+grep -q '^slot 1 reads=0 writes=20$' "$WORK/slot-io.stats" ||
+    fail "stats slot1 writes"
+grep -q '^irq_events=0 irq_rti_count=0 ' "$WORK/slot-io.stats" ||
+    fail "stats no-irq zero aggregate"
+grep -q '^top_pc 0x0300 ' "$WORK/slot-io.stats" || fail "stats top pc"
+
+"$BIN" stats --json "$WORK/slot-io.a2tr" >"$WORK/slot-io.json" ||
+    fail "stats json"
+grep -q '"records":128,"opcode_fetches":64' "$WORK/slot-io.json" ||
+    fail "stats json summary"
+grep -q '"slot_reads":\[5,0,0,0,0,0,0,0\]' "$WORK/slot-io.json" ||
+    fail "stats json slot reads"
+grep -q '"slot_writes":\[0,20,0,0,0,0,0,0\]' "$WORK/slot-io.json" ||
+    fail "stats json slot writes"
+grep -q '"top_pcs":\[{"pc":"0x0300",' "$WORK/slot-io.json" ||
+    fail "stats json top pcs"
+
+"$BIN" stats "$WORK/irq-rti.a2tr" >"$WORK/irq.stats" || fail "stats irq"
+grep -q '^irq_events=8 irq_rti_count=1 irq_rti_min=29 irq_rti_max=29 irq_rti_mean=29$' \
+    "$WORK/irq.stats" || fail "stats irq/rti aggregate"
+"$BIN" stats --json "$WORK/irq-rti.a2tr" |
+    grep -q '"irq_rti_count":1,"irq_rti_min":29,"irq_rti_max":29,"irq_rti_mean":29' ||
+    fail "stats json irq aggregate"
+
+"$BIN" gen "$WORK/empty.a2tr" --scene empty >/dev/null
+"$BIN" stats "$WORK/empty.a2tr" >"$WORK/empty.stats" || fail "stats empty"
+grep -q '^stats file=.* records=0 opcode_fetches=0$' "$WORK/empty.stats" ||
+    fail "stats empty summary"
+grep -q '^irq_events=0 irq_rti_count=0 ' "$WORK/empty.stats" ||
+    fail "stats empty irq"
+"$BIN" stats --json --top 3 "$WORK/empty.a2tr" |
+    grep -q '"top_pcs":\[\]}' || fail "stats json empty top"
+"$BIN" stats -h >/dev/null || fail "stats -h exit"
+"$BIN" stats --help >/dev/null || fail "stats --help exit"
+
+# --- diff (A2-1593) ----------------------------------------------------
+echo "== a2trace diff (identical, record/header divergence, invalid) =="
+"$BIN" diff "$WORK/slot-io.a2tr" "$WORK/slot-io.2.a2tr" >"$WORK/diff.same" ||
+    fail "diff identical exit"
+grep -q '^diff=identical files=.* records=128 crc32_a=e82d4e6b crc32_b=e82d4e6b$' \
+    "$WORK/diff.same" || fail "diff identical line"
+
+cp "$WORK/slot-io.a2tr" "$WORK/slot-io.div.a2tr"
+mutate "$WORK/slot-io.div.a2tr" $((48 + 6)) 255
+if "$BIN" diff "$WORK/slot-io.a2tr" "$WORK/slot-io.div.a2tr" \
+    >"$WORK/diff.div" 2>&1; then
+    fail "record divergence exited 0"
+fi
+grep -q '^diff=divergent files=.* records=128 first_index=0 ' "$WORK/diff.div" ||
+    fail "diff first divergence index"
+grep -q '^  a: delta=0 addr=0x0300 data=0xad flags=0x02$' "$WORK/diff.div" ||
+    fail "diff a-side fields"
+grep -q '^  b: delta=0 addr=0x0300 data=0xff flags=0x02$' "$WORK/diff.div" ||
+    fail "diff b-side fields"
+
+if "$BIN" diff "$WORK/slot-io.a2tr" "$WORK/irq-rti.a2tr" \
+    >"$WORK/diff.hdr" 2>&1; then
+    fail "header divergence exited 0"
+fi
+grep -q '^diff=divergent reason=header ' "$WORK/diff.hdr" ||
+    fail "diff header reason"
+
+head -c 20 "$WORK/slot-io.a2tr" >"$WORK/trunc20.a2tr"
+if "$BIN" diff "$WORK/slot-io.a2tr" "$WORK/trunc20.a2tr" \
+    >"$WORK/diff.inv" 2>&1; then
+    fail "invalid diff exited 0"
+fi
+grep -q '^diff=invalid file=.* reason=trunc-header$' "$WORK/diff.inv" ||
+    fail "diff invalid verdict"
+if "$BIN" stats "$WORK/trunc20.a2tr" >/dev/null 2>&1; then
+    fail "stats accepted a truncated file"
+fi
+if "$BIN" stats >/dev/null 2>&1; then
+    fail "stats without a file exited 0"
+fi
+"$BIN" diff -h >/dev/null || fail "diff -h exit"
+
 echo "cli-e2e: PASS ($WORK)"
