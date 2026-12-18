@@ -1,0 +1,21 @@
+# A2-1839 MAME smoke guest script: cmp/comm on the direct-workstation card.
+# /bin/cmp and /bin/comm are the committed builds.  The 16-bit byte-offset
+# wrap (base 66000 -> 464) is proven separately by
+# scripts/probe-a21839-cmp16.py: the per-byte pre-fix revision needs one
+# guest read() per byte and does not fit the bounded boot window.  Keep the
+# script short: msh slurps it into one allocation.
+S=/root/a21839-s
+true > $S
+cmp /root/big1 /root/big2 > /root/a21839-big-fixed 2>&1
+echo FIX=$? >> $S
+cmp -s /root/same1 /root/same2 > /root/a21839-same 2>&1
+echo SAME=$? >> $S
+cmp -l /root/l1 /root/l2 > /root/a21839-l 2>&1
+echo L=$? >> $S
+comm /root/c1 /root/c2 > /root/a21839-comm 2>&1
+echo COMM=$? >> $S
+comm -12 /root/c1 /root/c2 > /root/a21839-comm12 2>&1
+echo COMM12=$? >> $S
+echo A21839-DONE > /root/a21839-done
+sync
+bye
