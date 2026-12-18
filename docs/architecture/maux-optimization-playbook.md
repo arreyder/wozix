@@ -1457,6 +1457,40 @@ vmstat 32,124 B); `test-65c02-code.sh --built` PASS x2; `check-cli-help` PASS
 (vmstat now participates); bench x2 byte-identical; `git diff --stat 5bba68de HEAD -- os/`
 empty.  Bins: cut 22,076 / paste 18,172 / vmstat 14,042 B.
 
+### A2-1857 — recursion-safe lsx -R slices (A2-1841 follow-up, HOST + EMU, agent-9)
+
+Agent 6's A2-1856 qualification rejected `70e2ffb0` for a reproducible guest regression:
+`lsx -R /root/ldir` returned rc 1 (`cannot open '/root/ldir/sfile2'`) and never recursed the
+sibling `zdir`, while the `cb37ef38` base recursed both.  Cause: A2-1841 sorted a global
+`cells[]` of **pointers into the shared global `names[]`** and drove recursion from it, so a
+nested `list_dir` overwrote the outer level's pending names (and stale kinds).  A 2-entry
+subdirectory could turn a later sibling into a stale name; a many-entry subdirectory silently
+dropped later siblings in the base too (both shared the single global).
+
+**Fix.**  `list_dir(path, depth, base)` takes the **absolute slot** of this level's names,
+writes through `lsx_add_name(names, &next, ...)` (so the existing `LSX_MAX_ENTRIES` check bounds
+the whole chain), and hands nested calls `next` -- the slot after its own names.  A child can
+never touch a name an outer level reads after the call returns.  A flat listing still gets all
+256 slots; only the active recursion chain (depth < 4) shares the budget.  The first variant
+(`base + count` with a local count) cost **1.9%** of the A2-1841 head (18.51M vs 18.16M); the
+absolute-slot form measures **27,847,251 -> 18,175,262 (+34.7%, output=same**, writes 2848->64,
+lstat 2688->0), preserving the win.
+
+**Regression coverage.**  `test-a21841-lsx.py` gained head-only exact expected output for three
+nested fixtures -- `rdir` (the A2-1856 guest shape), `rdir2` (a 20-entry nested sub, more than
+the whole outer directory) and `deep` (multi-level nesting with a trailing sibling) -- plus the
+same runs under ASan/UBSan: 206 checks x2, 0 failures.  The last two are deterministic whatever
+the host readdir order; on the unfixed source the suite reports 4 failures.  On the guest the
+harness `test-a21857-lsx-mame.sh` showed head == base == exact ldir transcript and head exact on
+ldir2 while the base still drops `zdir` (the shared bug).
+
+**Lessons.**  A base/head parity test cannot see a bug the base also has; a head-only expected
+output is the tool for a shared-global recursion bug.  A recursion-safe store does not need
+per-depth copies -- an absolute slot plus one bounded global array is enough, and keeping the
+existing bound check inside the collector avoids per-entry arithmetic.  The bench workload TU is
+appended to both sides, so an ABI change needs a switch (`NEW_FLAGS`/`-DA2_LSX_SLICES` here),
+not a product-source marker.
+
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
 - Whenever an optimization hypothesis is **disproven or rejected**, add a one-line row to the Rejected table so future agents never waste turns retrying dead ends.
