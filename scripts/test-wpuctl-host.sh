@@ -23,6 +23,16 @@ build/wpuctl-host/wpuctl_host -h >/dev/null
 build/wpuctl-host/wpuctl_host --help >/dev/null
 build/wpuctl-host/wpuctl_host -h | head -n 1
 
+echo "== wpuctl slot-address math + softswitch trap (A2-1824) =="
+cc -std=c11 -O2 -Wall -Wextra -Werror -Iapps/maux \
+    apps/maux/wpuctl_slot_host_test.c -o build/wpuctl-host/wpuctl_slot_test
+build/wpuctl-host/wpuctl_slot_test
+cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -Iapps/maux \
+    apps/maux/wpuctl_slot_host_test.c -o build/wpuctl-host/wpuctl_slot_test_asan
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+    build/wpuctl-host/wpuctl_slot_test_asan
+
 echo "== wpuctl slot-I/O single-bus-cycle check (A2-1571) =="
 python3 -I -B scripts/check-wpuctl-slotio.py --self-test
 if [ -f build/bin/maux-llvm/wpuctl.bin.elf ]; then

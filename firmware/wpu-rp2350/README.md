@@ -16,7 +16,8 @@ contract, the wire/register ABI, and what remains bench work.
 ```
 make            # build/libwpu.a
 make test       # plain + ASan/UBSan runs (sanitizers skipped if unsupported)
-make pico       # cross-build hook: prints a skip when PICO_SDK_PATH is unset
+make pico       # cross-build hook: prints WPU-PICO-SKIP "not qualified" when PICO_SDK_PATH is unset
+make pico-check # same but fails when the SDK is missing (bench/qualification runs)
 ```
 
 `make test` is deterministic: every run reports

@@ -40,6 +40,20 @@ WPU card answers `'W'`/`'P'`. Cards that shadow `$C800-$CFFF` (the
 A2Pico2's SmartPort ROM today) must only drive the bus for their own
 selected window and must release it on `$CFFF`.
 
+**Slot I/O base (A2-1824, GH16).** The window is `$C080 + (slot << 4)`:
+slot 5 is `$C0D0-$C0DF`, slot 6 `$C0E0-$C0EF`, slot 7 `$C0F0-$C0FF`.
+`$C000-$C08F` is the motherboard softswitch / slot-0 region -- `$C000 +
+(slot << 4)` would put slot 5 on `$C050` (GRAPHICS) and slot 6 on `$C060`
+(TEXT/VIDEO). Guest math lives in `apps/maux/wpuctl_slot.h`.
+
+**Two profiles share the window.** The framed protocol (`wpu_abi.h`: ID0
+`'W'`, ID1 `'P'`, ABI `$2`, STATUS `$4`, CTRL `$5`, TX `$6`, ...) and the
+fast-MMIO map (`wpu_mmio.h`: ID `$0`, STATUS `$1`, CTRL `$2`, FEED `$3`,
+A `$4..$7`, B `$8..$B`, R `$C..$F`) are mutually exclusive per flashed
+image and overlap destructively, so a guest must identify the profile with
+the read-only probe in `sdk/maux/include/wpu_profile.h` before any write;
+the decoder refuses writes outside the bound profile.
+
 ### 1.2 Signal set (`WPU_SIG_*` in the BSP)
 
 `PHI0`, `R/W`, `RES`, `IRQ`, `DEVSEL`, `IOSEL`, `IOSTROBE`, `D0-D7`, plus
@@ -191,9 +205,13 @@ deterministic checks (plain and ASan/UBSan builds), covering the board
 invariants, ring wrap/full/empty/reset, every protocol command, all fault
 classes, truncated and back-to-back frames, TX-ring overflow recovery,
 pump budgeting, and a seeded corruption fuzz that must resync and answer
-an oracle `PING` every iteration. The `pico` target prints a skip and
-succeeds when `PICO_SDK_PATH` is unset, so host CI never needs the SDK.
-The same core objects link into the RP2350 firmware (`pico/CMakeLists.txt`).
+an oracle `PING` every iteration. It also runs the 195-check wpuctl
+loopback and the 176-check `$C0nX` profile decoder test (framed vs MMIO
+discovery, write gating, pinned constants). The `pico` target prints an
+explicit `WPU-PICO-SKIP: ... not qualified` verdict and succeeds when
+`PICO_SDK_PATH` is unset, so host CI never needs the SDK; `pico-check`
+fails loudly in the same situation for bench/qualification runs. The same
+core objects link into the RP2350 firmware (`pico/CMakeLists.txt`).
 
 ## Bench bring-up
 
@@ -204,8 +222,9 @@ turn this scaffold into a card, with the owner present:
    (slot 5) and the CoGS carrier (slot 6) and fill `wpu_pinmap_t`, clearing
    `WPU_PINMAP_FLAG_UNPROBED`.
 2. **Bus decoder.** Write the PIO/DMA decoder against the probed map;
-   verify `$C0n0` reads `'W'`/`'P'` and that reads of other slots are never
-   disturbed.
+   verify `$C0n0-$C0n3` answers the read-only profile probe (framed:
+   `'W'`/`'P'` + ABI 0x0001; MMIO: ID 0x57 + STATUS.READY) and that
+   reads of other slots are never disturbed.
 3. **Recovery drill.** Before flashing anything, confirm BOOTSEL and the
    UF2 drive, record the factory firmware for the slot, and only then
    flash the WPU test build. For slot 6 the drill is owner-only — the

@@ -28,21 +28,31 @@
  * window. The RP2350 firmware (wpu_firmware.c) maps the same offsets
  * onto PIO/IRQ-less polled registers; correctness is proven against
  * this model on the host and cycle counts on a2emu65 (see
- * scripts/bench-wpu-mmio.py). The existing framed WPU protocol lives
- * elsewhere and is untouched: this window is additive at $C0n0..$C0nF.
+ * scripts/bench-wpu-mmio.py).
+ *
+ * A2-1824 (GH16): this window is NOT additive to the framed protocol in
+ * wpu_abi.h -- the framed map is a DIFFERENT profile at the same
+ * $C0n0-$C0nF window (framed STATUS/CTRL/TX occupy offsets 4/5/6,
+ * which are MMIO A0..A2).  A card is flashed with exactly one profile;
+ * the guest selects it with the read-only probe in
+ * sdk/maux/include/wpu_profile.h before any write, and the decoder
+ * refuses writes outside the selected profile.  The MMIO register
+ * macros carry the WPU_MMIO_ prefix so this header and wpu_abi.h can
+ * be included together (they are, by firmware/wpu-rp2350/test/
+ * test_wpu_profile.c).
  */
 #ifndef WPU_MMIO_H
 #define WPU_MMIO_H
 
 #include <stdint.h>
 
-#define WPU_REG_ID      0x0
-#define WPU_REG_STATUS  0x1
-#define WPU_REG_CTRL    0x2
-#define WPU_REG_FEED    0x3
-#define WPU_REG_A0      0x4
-#define WPU_REG_B0      0x8
-#define WPU_REG_R0      0xC
+#define WPU_MMIO_REG_ID      0x0
+#define WPU_MMIO_REG_STATUS  0x1
+#define WPU_MMIO_REG_CTRL    0x2
+#define WPU_MMIO_REG_FEED    0x3
+#define WPU_MMIO_REG_A0      0x4
+#define WPU_MMIO_REG_B0      0x8
+#define WPU_MMIO_REG_R0      0xC
 #define WPU_WINDOW_LEN  16
 
 #define WPU_ID_VALUE    0x57

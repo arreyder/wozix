@@ -1,0 +1,2 @@
+# Host test/build outputs (make test / test-asan).
+build/

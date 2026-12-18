@@ -15,6 +15,7 @@
 #include <time.h>
 
 #include "wpuctl_core.h"
+#include "wpuctl_slot.h"
 
 static uint8_t img_buf[WCTL_MOD_MAX];
 static uint8_t in_buf[WCTL_EXEC_IN_MAX];
@@ -26,18 +27,33 @@ typedef struct {
     uint8_t slot; /* 1..7 */
 } guest_ctx_t;
 
-static volatile uint8_t *regp(const guest_ctx_t *g, uint8_t reg)
-{
-    return (volatile uint8_t *)(uintptr_t)(0xC000u + ((uint16_t)g->slot << 4) + reg);
-}
+/* Single slot-register access seam.  Guest builds dereference the
+ * validated slot-window address directly (zp-indirect: one bus cycle, see
+ * scripts/check-wpuctl-slotio.py).  The HOST test build maps the whole
+ * $C000-$C0FF I/O page and traps any $C000-$C08F motherboard access
+ * (A2-1824): WCTL_SLOT_HOST_TEST is set by apps/maux/wpuctl_slot_host_test.c. */
+#ifdef WCTL_SLOT_HOST_TEST
+extern uint8_t wctl_test_io_read(uint16_t addr);
+extern void wctl_test_io_write(uint16_t addr, uint8_t val);
+#define WCTL_SLOT_RD(a) wctl_test_io_read(a)
+#define WCTL_SLOT_WR(a, v) wctl_test_io_write((a), (v))
+#else
+#define WCTL_SLOT_RD(a) (*(volatile uint8_t *)(uintptr_t)(a))
+#define WCTL_SLOT_WR(a, v) (*(volatile uint8_t *)(uintptr_t)(a) = (v))
+#endif
 
 static __attribute__((noinline)) int guest_put(void *ctx, uint8_t byte)
 {
     guest_ctx_t *g = (guest_ctx_t *)ctx;
     uint32_t budget = 200000u;
+    uint16_t tx_free, tx;
+
+    if (wctl_slot_reg_addr(g->slot, WCTL_REG_TXFREE, &tx_free) != 0 ||
+        wctl_slot_reg_addr(g->slot, WCTL_REG_TX, &tx) != 0)
+        return -1;
     while (budget-- > 0u) {
-        if (*regp(g, WCTL_REG_TXFREE) != 0u) {
-            *regp(g, WCTL_REG_TX) = byte;
+        if (WCTL_SLOT_RD(tx_free) != 0u) {
+            WCTL_SLOT_WR(tx, byte);
             return 0;
         }
     }
@@ -47,18 +63,26 @@ static __attribute__((noinline)) int guest_put(void *ctx, uint8_t byte)
 static __attribute__((noinline)) int guest_get(void *ctx, uint8_t *out)
 {
     guest_ctx_t *g = (guest_ctx_t *)ctx;
-    if (*regp(g, WCTL_REG_RXCNT) == 0u)
+    uint16_t rx_cnt, rx;
+
+    if (wctl_slot_reg_addr(g->slot, WCTL_REG_RXCNT, &rx_cnt) != 0 ||
+        wctl_slot_reg_addr(g->slot, WCTL_REG_RX, &rx) != 0)
         return 0;
-    *out = *regp(g, WCTL_REG_RX);
+    if (WCTL_SLOT_RD(rx_cnt) == 0u)
+        return 0;
+    *out = WCTL_SLOT_RD(rx);
     return 1;
 }
 
 static int slot_present(uint8_t slot)
 {
-    guest_ctx_t g;
-    g.slot = slot;
-    return *regp(&g, WCTL_REG_ID0) == WCTL_MAGIC0 &&
-           *regp(&g, WCTL_REG_ID1) == WCTL_MAGIC1;
+    uint16_t id0, id1;
+
+    if (wctl_slot_reg_addr(slot, WCTL_REG_ID0, &id0) != 0 ||
+        wctl_slot_reg_addr(slot, WCTL_REG_ID1, &id1) != 0)
+        return 0;
+    return WCTL_SLOT_RD(id0) == WCTL_MAGIC0 &&
+           WCTL_SLOT_RD(id1) == WCTL_MAGIC1;
 }
 
 /* Bind a client to the first present slot (or the forced slot).

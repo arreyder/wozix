@@ -5,13 +5,21 @@
 # docs/hardware/wpu/rp2350-bsp-architecture.md, "Bench bring-up").  It links
 # the same core objects that `make test` covers on the host, plus the bus
 # decoder that must be written against the probed GPIO map.
+#
+# A2-1824: a missing Pico SDK is surfaced as an explicit WPU-PICO-SKIP
+# "not qualified" verdict (the Makefile 'pico' target stays green for host
+# CI; a direct configure fails loudly with the same token; 'make pico-check'
+# is the loud variant for bench/qualification runs).
 cmake_minimum_required(VERSION 3.13)
 
 if (NOT DEFINED PICO_SDK_PATH AND DEFINED ENV{PICO_SDK_PATH})
     set(PICO_SDK_PATH $ENV{PICO_SDK_PATH})
 endif()
-if (NOT DEFINED PICO_SDK_PATH)
-    message(FATAL_ERROR "PICO_SDK_PATH is not set; use the Makefile 'pico' target")
+if (NOT DEFINED PICO_SDK_PATH OR "${PICO_SDK_PATH}" STREQUAL "")
+    message(FATAL_ERROR "WPU-PICO-SKIP: PICO_SDK_PATH is not set - pico cross-build not qualified (use: make -C firmware/wpu-rp2350 pico)")
+endif()
+if (NOT EXISTS "${PICO_SDK_PATH}/external/pico_sdk_import.cmake")
+    message(FATAL_ERROR "WPU-PICO-SKIP: no pico-sdk at ${PICO_SDK_PATH} - pico cross-build not qualified")
 endif()
 
 set(PICO_BOARD pico2 CACHE STRING "Board type (RP2350)")

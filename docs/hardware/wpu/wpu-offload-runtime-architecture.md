@@ -153,6 +153,47 @@ depth (so `wpu_vm_exec()` on an unverified image still traps safely):
 | 5 | `ERR_TRAP` | stack, divide-by-zero, or pc trap |
 | 6 | `ERR_CAP` | capability not granted for a host call |
 
+## $C0nX slot-window profiles and discovery (A2-1824, GH16)
+
+The fast-MMIO path and the framed wire protocol share one 16-byte window
+per slot (`$C080 + (slot << 4)` .. +15) but are **different register
+maps**, mutually exclusive per flashed firmware image:
+
+| offset | framed v1 (`wpu_abi.h`) | fast MMIO v1 (`wpu_mmio.h`) |
+|---|---|---|
+| `$0` | ID0 `'W'` (0x57) | ID (0x57) |
+| `$1` | ID1 `'P'` (0x50) | STATUS (bit7 READY, bit0 ERR) |
+| `$2` | ABI u16 (0x0001) | CTRL (START bit7 \| OP bits2..0) |
+| `$3` | (ABI high byte) | FEED |
+| `$4..$7` | STATUS, CTRL(w), TX(w), RX(r) | A0..A3 |
+| `$8..$B` | RXCNT, TXFREE, IRQ, (pad) | B0..B3 |
+| `$C..$F` | (pad), (pad), (pad), SCRATCH | R0..R3 |
+
+Because byte 0 is `'W'` in both maps, an ID read alone does not identify a
+card, and an MMIO transaction written to a framed card would land on
+ABI/STATUS/TX (for example MMIO CTRL `$2` -> framed ABI, MMIO A2 `$6` ->
+framed TX) and corrupt the frame stream. The SDK therefore identifies the
+profile with the read-only probe in `sdk/maux/include/wpu_profile.h` and
+binds a decoder that gates every write:
+
+- probe (no writes): byte 0 must be 0x57; byte 1 `'P'` plus ABI 0x0001 is
+  framed; byte 1 0x80/0x81 (READY, only ERR in the low bits) is MMIO;
+  anything else is NONE.
+- decode: `wpu_profile_framed_read/write` and
+  `wpu_profile_mmio_read/write` refuse a device bound to the other
+  profile, and NONE refuses everything. The SDK's `wpu_mul32_st` /
+  `wpu_udivmod32_st` / `wpu_crc*_update_st` return
+  `WPU_OFFLOAD_NOT_MMIO` (with the software result) instead of writing a
+  framed card; `wpu_svc.c`'s POSIX cksum path probes the same way.
+
+MMIO transactions also carry an explicit status: `WPU_OFFLOAD_OK`,
+`WPU_OFFLOAD_SW` (no cap / small op / short buffer), `TIMEOUT` (READY
+never asserted), `STALE` (CTRL readback mismatch), `CONTENTION` (the
+`wpu_offload_txn_begin/end` gate is held), `NOT_MMIO`. On any failure the
+result falls back to the 65C02 software path and partial hardware CRC
+state is discarded (the software recompute uses the caller's crc), so a
+failed transaction can never leak into the next call.
+
 ## Host implementation and tests
 
 `firmware/wpu-runtime/` builds with `-std=c11 -Wall -Wextra -Werror`:
@@ -161,6 +202,17 @@ depth (so `wpu_vm_exec()` on an unverified image still traps safely):
 - `make -C firmware/wpu-runtime test-asan` — ASan/UBSan build
   (`ASAN_OPTIONS=detect_leaks=0`, matching sibling firmware cores
   under sandbox ptrace; the runtime allocates nothing to leak).
+- `scripts/test-wpu-host.sh` — SDK `wpu_offload` dispatch plus the
+  profile/SKIP contracts: 35 checks covering wide/small math, fresh and
+  chunked CRC streams, explicit OK/SW/TIMEOUT/STALE/CONTENTION/NOT_MMIO
+  status, framed-card write refusal, and the `WPU-PICO-SKIP` verdict.
+- `firmware/wpu-rp2350/test/test_wpu_profile.c` — 176 checks including
+  both firmware maps at once, pinned constants, read-only discovery,
+  map-declared write gating, and a real MUL through the decoder.
+- `apps/maux/wpuctl_slot_host_test.c` — 591 checks: 7x16 slot address
+  table, invalid slot/reg rejection, and a mapped `$C000-$C0FF` fake that
+  traps every `$C000-$C08F` motherboard access while the real guest
+  transport talks to a framed stub at `$C0D0`.
 
 The deterministic suite (57 checks) covers: CRC-32 known vector;
 host CRC/XOR-fold/reduce-sum and MEM_WRITE/MEM_READ workloads; a

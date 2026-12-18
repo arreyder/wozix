@@ -5,6 +5,7 @@
 
 #include <kstat.h>
 #include <wpu.h>
+#include <wpu_profile.h>
 #include <wpu_svc.h>
 
 #if defined(__clang__) && !defined(WPU_SVC_NO_COGS)
@@ -65,10 +66,28 @@ static uint32_t svc_rd32(unsigned reg)
            ((uint32_t)wpu_reg_read(reg + 3) << 24);
 }
 
+static uint8_t svc_rd(void *ctx, unsigned off)
+{
+    (void)ctx;
+    return wpu_reg_read(off);
+}
+
+static void svc_wr(void *ctx, unsigned off, uint8_t val)
+{
+    (void)ctx;
+    wpu_reg_write(off, val);
+}
+
 static int svc_wpu_live(void)
 {
+    /* A2-1824 (GH16): ID 0x57 alone does not identify the card -- a
+     * framed wpu_abi.h card answers it too.  Probe the profile
+     * (read-only) and only treat a MMIO_V1 window as live, so a framed
+     * card can never receive SVC_R_CTRL/SVC_R_FEED writes. */
+    wpu_profile_dev_t dev;
     return maux_wpu_svc_wpu() && wpu_mmio_base() &&
-           wpu_reg_read(SVC_R_ID) == 0x57;
+           wpu_profile_bind(&dev, svc_rd, svc_wr, NULL) == 0 &&
+           dev.profile == WPU_PROFILE_MMIO_V1;
 }
 
 void wpu_cksum_init(wpu_cksum_ctx *ctx)

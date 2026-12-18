@@ -9,6 +9,12 @@
  *   - register offsets and status/type codes are append-only
  *   - capability bits may be added, never re-numbered
  *   - the wire version byte changes only for an incompatible frame layout
+ *
+ * A2-1824 (GH16): this framed map is ONE of two mutually exclusive
+ * profiles at the same $C0n0-$C0nF slot window; the fast-MMIO map in
+ * wpu_mmio.h reuses the same bytes with different meanings.  A guest
+ * must identify the profile read-only (sdk/maux/include/wpu_profile.h)
+ * before any write; MMIO traffic never reaches a framed card.
  */
 #ifndef WPU_ABI_H
 #define WPU_ABI_H

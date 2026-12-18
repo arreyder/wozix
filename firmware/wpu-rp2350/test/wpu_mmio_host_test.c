@@ -38,17 +38,17 @@ static void wr32(wpu_mmio_t *m, unsigned reg, uint32_t v)
 
 static uint32_t mmio_mul(wpu_mmio_t *m, uint32_t a, uint32_t b)
 {
-    wr32(m, WPU_REG_A0, a); wr32(m, WPU_REG_B0, b);
-    wpu_mmio_write(m, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_MUL);
-    return rd32(m, WPU_REG_R0);
+    wr32(m, WPU_MMIO_REG_A0, a); wr32(m, WPU_MMIO_REG_B0, b);
+    wpu_mmio_write(m, WPU_MMIO_REG_CTRL, WPU_CTRL_START | WPU_OP_MUL);
+    return rd32(m, WPU_MMIO_REG_R0);
 }
 
 static uint32_t mmio_divmod(wpu_mmio_t *m, uint32_t a, uint32_t b, uint32_t *rem)
 {
-    wr32(m, WPU_REG_A0, a); wr32(m, WPU_REG_B0, b);
-    wpu_mmio_write(m, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_DIVMOD);
-    *rem = rd32(m, WPU_REG_B0);
-    return rd32(m, WPU_REG_R0);
+    wr32(m, WPU_MMIO_REG_A0, a); wr32(m, WPU_MMIO_REG_B0, b);
+    wpu_mmio_write(m, WPU_MMIO_REG_CTRL, WPU_CTRL_START | WPU_OP_DIVMOD);
+    *rem = rd32(m, WPU_MMIO_REG_B0);
+    return rd32(m, WPU_MMIO_REG_R0);
 }
 
 static uint32_t mmio_crc32(const uint8_t *buf, unsigned len, const unsigned *chunks, unsigned nch)
@@ -56,25 +56,25 @@ static uint32_t mmio_crc32(const uint8_t *buf, unsigned len, const unsigned *chu
     wpu_mmio_t m; unsigned off = 0, i, j;
     (void)len;
     wpu_mmio_reset(&m);
-    wpu_mmio_write(&m, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC32_INIT);
+    wpu_mmio_write(&m, WPU_MMIO_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC32_INIT);
     for (i = 0; i < nch; ++i)
         for (j = 0; j < chunks[i]; ++j)
-            wpu_mmio_write(&m, WPU_REG_FEED, buf[off++]);
-    wpu_mmio_write(&m, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC_FINAL);
-    return rd32(&m, WPU_REG_R0);
+            wpu_mmio_write(&m, WPU_MMIO_REG_FEED, buf[off++]);
+    wpu_mmio_write(&m, WPU_MMIO_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC_FINAL);
+    return rd32(&m, WPU_MMIO_REG_R0);
 }
 
 static uint32_t mmio_crc16(const uint8_t *buf, unsigned len, const unsigned *chunks, unsigned nch)
 {
     wpu_mmio_t m; unsigned off = 0, i, j;
     wpu_mmio_reset(&m);
-    wpu_mmio_write(&m, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC16_INIT);
+    wpu_mmio_write(&m, WPU_MMIO_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC16_INIT);
     for (i = 0; i < nch; ++i)
         for (j = 0; j < chunks[i]; ++j)
-            wpu_mmio_write(&m, WPU_REG_FEED, buf[off++]);
+            wpu_mmio_write(&m, WPU_MMIO_REG_FEED, buf[off++]);
     (void)len;
-    wpu_mmio_write(&m, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC_FINAL);
-    return rd32(&m, WPU_REG_R0);
+    wpu_mmio_write(&m, WPU_MMIO_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC_FINAL);
+    return rd32(&m, WPU_MMIO_REG_R0);
 }
 
 int main(void)
@@ -91,10 +91,10 @@ int main(void)
     uint32_t rem, exp_rem;
 
     wpu_mmio_reset(&m);
-    check(wpu_mmio_read(&m, WPU_REG_ID) == WPU_ID_VALUE, "ID reads 'W'");
-    check(wpu_mmio_read(&m, WPU_REG_STATUS) & WPU_STATUS_READY, "READY after reset");
-    wpu_mmio_write(&m, WPU_REG_ID, 0x00);
-    check(wpu_mmio_read(&m, WPU_REG_ID) == WPU_ID_VALUE, "ID is read-only");
+    check(wpu_mmio_read(&m, WPU_MMIO_REG_ID) == WPU_ID_VALUE, "ID reads 'W'");
+    check(wpu_mmio_read(&m, WPU_MMIO_REG_STATUS) & WPU_STATUS_READY, "READY after reset");
+    wpu_mmio_write(&m, WPU_MMIO_REG_ID, 0x00);
+    check(wpu_mmio_read(&m, WPU_MMIO_REG_ID) == WPU_ID_VALUE, "ID is read-only");
     check(wpu_mmio_read(&m, 99) == 0, "out-of-window read is 0");
     wpu_mmio_write(&m, 99, 0xFF);   /* must be a harmless no-op */
 
@@ -111,9 +111,9 @@ int main(void)
 
     /* div-by-zero contract: q=0xFFFFFFFF, r=a, ERR set; next op clears ERR */
     check(mmio_divmod(&m, 42, 0, &rem) == 0xFFFFFFFFu && rem == 42, "div0 q/r");
-    check(wpu_mmio_read(&m, WPU_REG_STATUS) & WPU_STATUS_ERR, "div0 ERR set");
+    check(wpu_mmio_read(&m, WPU_MMIO_REG_STATUS) & WPU_STATUS_ERR, "div0 ERR set");
     (void)mmio_mul(&m, 2, 3);
-    check(!(wpu_mmio_read(&m, WPU_REG_STATUS) & WPU_STATUS_ERR), "ERR cleared by mul");
+    check(!(wpu_mmio_read(&m, WPU_MMIO_REG_STATUS) & WPU_STATUS_ERR), "ERR cleared by mul");
 
     /* CRC32 of "123456789" is the canonical 0xCBF43926; CRC16-CCITT
      * (init FFFF) of the same string is 0x29B1. Chunked feeds must
@@ -144,12 +144,12 @@ int main(void)
       for (k = 0; k < sizeof pv / sizeof pv[0]; ++k) {
           wpu_mmio_t pm; uint32_t len = pv[k].len, crc;
           wpu_mmio_reset(&pm);
-          wpu_mmio_write(&pm, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC32_POSIX_INIT);
+          wpu_mmio_write(&pm, WPU_MMIO_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC32_POSIX_INIT);
           { unsigned j; for (j = 0; j < pv[k].len; ++j)
-                wpu_mmio_write(&pm, WPU_REG_FEED, pv[k].s[j]); }
-          while (len) { wpu_mmio_write(&pm, WPU_REG_FEED, (uint8_t)len); len >>= 8; }
-          wpu_mmio_write(&pm, WPU_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC_FINAL);
-          crc = rd32(&pm, WPU_REG_R0);
+                wpu_mmio_write(&pm, WPU_MMIO_REG_FEED, pv[k].s[j]); }
+          while (len) { wpu_mmio_write(&pm, WPU_MMIO_REG_FEED, (uint8_t)len); len >>= 8; }
+          wpu_mmio_write(&pm, WPU_MMIO_REG_CTRL, WPU_CTRL_START | WPU_OP_CRC_FINAL);
+          crc = rd32(&pm, WPU_MMIO_REG_R0);
           check(crc == pv[k].want, "posix cksum canonical");
           crc = wpu_sw_crcposix_update(0, pv[k].s, pv[k].len);
           { uint32_t l2 = pv[k].len; while (l2) { uint8_t b = (uint8_t)l2;

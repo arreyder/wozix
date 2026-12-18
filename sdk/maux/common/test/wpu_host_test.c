@@ -34,10 +34,38 @@ static wpu_mmio_t win;
 static void *fake_base = &win;
 static int hw_caps;                 /* stub SYS_KSTAT op-3 caps */
 
+/* A2-1824 failure injection: after a CTRL write the fake can stop
+ * asserting READY (timeout), return a wrong CTRL readback (stale), or
+ * answer as a framed wpu_abi.h card (must never be written). */
+static int g_fail_after_ctrl;
+static int g_no_ready;
+static int g_bad_ctrl;
+static int g_framed;
+static unsigned g_framed_writes;
+
 void wpu_set_mmio_base(void *base) { fake_base = base; }
 void *wpu_mmio_base(void) { return fake_base; }
-uint8_t wpu_reg_read(unsigned reg) { return wpu_mmio_read(&win, reg); }
-void wpu_reg_write(unsigned reg, uint8_t val) { wpu_mmio_write(&win, reg, val); }
+uint8_t wpu_reg_read(unsigned reg)
+{
+    static const uint8_t framed[4] = {0x57u, 0x50u, 0x01u, 0x00u};
+    if (g_framed)
+        return reg < 4u ? framed[reg] : 0x00u;
+    if (g_no_ready && reg == 1u)
+        return 0x00u;
+    if (g_bad_ctrl && reg == 2u)
+        return 0x00u;
+    return wpu_mmio_read(&win, reg);
+}
+void wpu_reg_write(unsigned reg, uint8_t val)
+{
+    if (g_framed) {
+        g_framed_writes++;
+        return;
+    }
+    wpu_mmio_write(&win, reg, val);
+    if (g_fail_after_ctrl && reg == 2u)
+        g_no_ready = 1;
+}
 
 int maux_kstat_hw(struct maux_kstat_hw *out)
 {
@@ -105,6 +133,90 @@ int main(void)
     check(wpu_crc32_update(0xFFFFFFFFu, (const uint8_t *)"123456789", 9) ==
           wpu_crc32_update_sw(0xFFFFFFFFu, (const uint8_t *)"123456789", 9),
           "crc32 short buffer == sw");
+
+    /* --- A2-1824: explicit status, fail-safe fallback, serialization --- */
+    {
+        uint32_t v = 0, vq = 0;
+        uint16_t v16 = 0;
+
+        /* Normal MMIO routes report OK and match software. */
+        wpu_mmio_reset(&win);
+        g_fail_after_ctrl = g_no_ready = g_bad_ctrl = g_framed = 0;
+        check(wpu_mul32_st(0xFFFFFFFFu, 0xFFFFFFFFu, &v) == WPU_OFFLOAD_OK &&
+              v == wpu_mul32_sw(0xFFFFFFFFu, 0xFFFFFFFFu),
+              "mul_st OK == sw");
+        check(wpu_udivmod32_st(0xFFFFFFFFu, 0x12345u, &vq, &rem) == WPU_OFFLOAD_OK &&
+              vq == wpu_udivmod32_sw(0xFFFFFFFFu, 0x12345u, &exp_rem) &&
+              rem == exp_rem, "divmod_st OK == sw");
+        check(wpu_crc32_update_st(0xFFFFFFFFu, big, sizeof big, &v) == WPU_OFFLOAD_OK &&
+              v == wpu_crc32_update_sw(0xFFFFFFFFu, big, sizeof big),
+              "crc32_st OK == sw");
+        check(wpu_crc16_update_st(0xFFFFu, big, sizeof big, &v16) == WPU_OFFLOAD_OK &&
+              v16 == wpu_sw_crc16_update(0xFFFFu, big, sizeof big),
+              "crc16_st OK == sw");
+        /* Small operands / short buffers stay on the software route. */
+        check(wpu_mul32_st(3, 4, &v) == WPU_OFFLOAD_SW && v == 12u,
+              "mul_st small -> SW");
+        check(wpu_crc16_update_st(0xFFFFu, msg, 5, &v16) == WPU_OFFLOAD_SW,
+              "crc16_st short -> SW");
+
+        /* Timeout: READY never comes after CTRL; result is software. */
+        wpu_mmio_reset(&win);
+        g_fail_after_ctrl = 1;
+        v = 0;
+        check(wpu_mul32_st(0x10001u, 0x10003u, &v) == WPU_OFFLOAD_TIMEOUT &&
+              v == wpu_mul32_sw(0x10001u, 0x10003u),
+              "mul_st timeout -> SW result");
+        g_fail_after_ctrl = 0;
+        g_no_ready = 0;
+        wpu_mmio_reset(&win);
+        check(wpu_mul32_st(0x10001u, 0x10003u, &v) == WPU_OFFLOAD_OK,
+              "recover after timeout");
+
+        /* Stale: CTRL readback never matches; result is software. */
+        wpu_mmio_reset(&win);
+        g_bad_ctrl = 1;
+        check(wpu_mul32_st(0x10001u, 0x10003u, &v) == WPU_OFFLOAD_STALE &&
+              v == wpu_mul32_sw(0x10001u, 0x10003u),
+              "mul_st stale -> SW result");
+        g_bad_ctrl = 0;
+        wpu_mmio_reset(&win);
+        check(wpu_mul32_st(0x10001u, 0x10003u, &v) == WPU_OFFLOAD_OK,
+              "recover after stale");
+
+        /* Contention: the transaction gate serializes. */
+        {
+            int rc1 = (int)wpu_offload_txn_begin();
+            int rc2 = (int)wpu_offload_txn_begin();
+            uint32_t sw = wpu_udivmod32_sw(0xFFFFFFFFu, 7u, &exp_rem);
+            check(rc1 == WPU_OFFLOAD_OK && rc2 == WPU_OFFLOAD_CONTENTION,
+                  "txn begin contention");
+            vq = 0; rem = 0;
+            check(wpu_udivmod32_st(0xFFFFFFFFu, 7u, &vq, &rem) == WPU_OFFLOAD_CONTENTION &&
+                  vq == sw && rem == exp_rem,
+                  "contended call -> SW result");
+            wpu_offload_txn_end();
+            check(wpu_udivmod32_st(0xFFFFFFFFu, 7u, &vq, &rem) == WPU_OFFLOAD_OK &&
+                  vq == sw, "txn release -> OK");
+        }
+
+        /* Framed (wpu_abi.h) card: never written, always software. */
+        g_framed = 1;
+        g_framed_writes = 0;
+        check(wpu_mul32_st(0x10001u, 0x10003u, &v) == WPU_OFFLOAD_NOT_MMIO &&
+              v == wpu_mul32_sw(0x10001u, 0x10003u),
+              "framed -> NOT_MMIO + SW result");
+        check(wpu_crc32_update_st(0xFFFFFFFFu, big, sizeof big, &v) ==
+              WPU_OFFLOAD_NOT_MMIO, "framed crc -> NOT_MMIO");
+        check(g_framed_writes == 0, "framed card received no writes");
+        g_framed = 0;
+
+        /* No MMIO base: software, no window traffic. */
+        wpu_set_mmio_base(NULL);
+        check(wpu_mul32_st(0x10001u, 0x10003u, &v) == WPU_OFFLOAD_SW,
+              "no base -> SW");
+        wpu_set_mmio_base(&win);
+    }
 
     printf("wpu_host_test: %d checks, %d fails\n", checks, fails);
     return fails != 0;
