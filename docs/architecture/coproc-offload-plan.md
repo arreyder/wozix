@@ -115,6 +115,19 @@ behind the poll.
 the observed call mix this is worth **~9–11 M cycles** over these workloads —
 an order of magnitude more than every tool-local candidate combined.
 
+**A2-1652 model correction (spec `a2fpga-bulkio-spec.md`, HOST complete).**
+The 200 setup / 3 cyc/B estimate was pre-model. The executable model plus
+a matched vrEmu6502 A/B (the real `bulkio.s` loop shape vs a real 65C02
+MMIO driver + engine, a2emu65 cross-checked cycle for cycle) gives an
+**exact engine of 2.06 cyc/B + 131 wall cycles** including the 105-cycle
+CPU setup/poll. Measured: 120 B copy **1,950 → 376 cycles (5.19×)**,
+4,096 B **57,801 → 8,576 (6.74×)**, 24-row 80-col scroll **28,575 →
+4,100 (6.97×)**; fill N\* = 3.9 B; copy wins at **every** size (N\* = 0
+against the reconstructed loop, **≈12 B** against the most favourable
+reading of the live 13.44 cyc/B mean). The contract is an executable
+spec: registers `$C0C0–$C0CF`, the //e switch save/set/restore rules,
+IRQ/LC safety and the config-guarded fabric budget (`a2f_budget_plan_check`).
+
 ### 3.2 WPU fast MMIO 32-bit math — **conditional, Phase 2**
 A2-1631 shows the 32-bit helpers barely register in these workloads:
 `__udivmodsi4` 732 flat, `__mulsi3` under 1 k, `__udivhi3`/`__umodhi3` small

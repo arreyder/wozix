@@ -1,0 +1,426 @@
+# A2FPGA Passive 65C02 Bus-Trace Capture/Replay — Architecture & Fabric Budget
+
+Status: **v0.1 design + host-testable core + `a2trace` CLI, 65C02 bridge
+and strict integrity gate** (A2-1559 and A2-1588, GitHub #18, WPU FPGA P0).
+Evidence class: **HOST** (this document, the C core and CLI in
+`firmware/wpu-fpga/`, and the vendored cycle-stepped vrEmu6502 fixture used
+by the bridge test). No RTL, no bitstream, and no physical-bench capture is
+claimed here; the RTL and any bench run need separate owner-authorized
+assignments.
+
+## 1. Purpose and placement
+
+The A2FPGA Multicard already sits in **slot 7** of the bench Enhanced //e and
+provides HD Video plus a *virtual* Mockingboard answered from connector 7 at
+slot-4 addresses (`$C4xx`; slot 4 itself stays empty — see
+`docs/hardware/maux-deployment.md`, tests V4/V6). This tap adds passive bus
+observation to that same card: it records what the 65C02 actually drove on the
+motherboard bus so host-side replay can reconstruct opcode fetches, `$C0xx`
+softswitch/slot I/O, and IRQ→RTI windows without a MAME boot.
+
+Because the card lives in slot 7, the tap senses the full motherboard bus
+across the slot connector; it does not need (and must not require) a physical
+card in slot 4. The assignment phrase "Mockingboard cores on Slot 4" is read
+here, per the deployment doc, as the virtual slot-4 Mockingboard function.
+
+## 2. Passive-only safety invariant (non-negotiable)
+
+> **The tap never drives any bus line.** Address, data, and control outputs
+> of the FPGA pins connected to the bus-tap signals are configured as
+> high-impedance inputs for the entire life of the design.
+
+Concretely:
+
+- FPGA I/O buffers for every sensed signal are input-only (no output
+  enable, ever, in any state — including reset, configuration, and error
+  states). A configuration fault must degrade to "no capture", never to
+  bus contention.
+- The tap asserts no `DEVSEL`/`IOSEL` itself. Those motherboard decode
+  signals are *replica-decoded* inside the FPGA from the sensed address
+  (e.g. IOSEL when `$C000-$CFFF` is addressed) purely to tag records
+  (`A2F_FLAG_IOSEL`, `A2F_FLAG_DEVSEL`); nothing is driven back.
+- The tap asserts no IRQ, no DMA, and no reset. `IRQ` and `RES` are sensed
+  levels only.
+- Bring-up order on the bench (future assignment): confirm input-only pin
+  constraints in the pin report *before* powering the card in a populated
+  machine; verify with a scope/logic check that no tap pin ever leaves
+  high-Z during configuration.
+
+Any RTL change that adds an output path to a tap pin fails review against
+this section, regardless of test results.
+
+## 3. Sensed signal set
+
+| Signal | Width | Role in the tap |
+|---|---|---|
+| `A0..A15` | 16 | Recorded per captured cycle; address-range filter/trigger input |
+| `D0..D7` | 8 | Recorded per captured cycle; opcode byte on SYNC cycles |
+| `RW` | 1 | Read/write tag (`A2F_FLAG_WRITE` when high) |
+| `PHI0` | 1 | Source/timing reference; capture strobe derived from the active edge the RTL samples (see timing note) |
+| `PHI2` | 1 | 6502 cycle phase; one record per PHI2 cycle at most |
+| `SYNC` | 1 | Opcode-fetch tag (`A2F_FLAG_SYNC`) |
+| `IRQ` | 1 | Level sensed per cycle (`A2F_FLAG_IRQ` while asserted) |
+| `RES` | 1 | Level sensed per cycle (`A2F_FLAG_RESET` while asserted) |
+| `DEVSEL` (replica decode) | 1 | Derived in-FPGA address decode → `A2F_FLAG_DEVSEL` |
+| `IOSEL` (replica decode) | 1 | Derived in-FPGA address decode (`$C000-$CFFF`) → `A2F_FLAG_IOSEL` |
+
+Timing note (RTL, future assignment): sample address/data/RW/SYNC/IRQ on the
+PHI2 edge at which the 65C02 guarantees them valid, and qualify with the
+motherboard's own cycle timing rather than free-running the FPGA clock.
+The host core (`firmware/wpu-fpga/`) models one already-sampled event per
+push; it does not model PHI2 edge selection.
+
+## 4. Trigger, filter, and ring buffer
+
+Host model: `a2fpga_capture_push()` in `firmware/wpu-fpga/src/`.
+
+- **Filter** (all must pass): optional inclusive address range; `$C0xx`
+  mode (any / only `$C000-$C0FF` / exclude `$C0xx`); required flag
+  mask/value (e.g. SYNC-only opcode tracing, IOSEL-only I/O tracing).
+- **Trigger**: mask/value on the flag byte, in one of three modes —
+  off (filter decides), only (capture only trigger matches), or window
+  (a match opens a window capturing the next N filter-passing events,
+  trigger included).
+- **Ring buffer**: fixed-depth record ring in caller/FPGA BRAM. When full,
+  the oldest record is overwritten and the **drop counter** increments by
+  one per overwrite; the counter is carried in the file header so a
+  replay consumer always knows the trace is lossy at the head. The
+  surviving head record keeps its original delta, so reconstructed
+  absolute cycles of survivors stay exact (proven by HOST test).
+- **Cycle counter**: 32-bit wrapping cycle stamp; wire delta is the
+  wrapping difference from the previous *captured* record, so filtered
+  events accumulate into the next captured delta.
+
+## 5. Wire/file format: `a2trace_v1` (version 0.1)
+
+Little-endian, packed, no host-struct dumps. Defined by
+`firmware/wpu-fpga/include/a2fpga_trace.h`; encoded by
+`a2f_capture_serialize()`, decoded/validated by `a2f_replay_decode()`.
+
+Header (48 bytes):
+
+| Offset | Field | Notes |
+|---|---|---|
+| 0 | `magic` u32 | `A2TR` (`0x32525441`) |
+| 4 | `version` u16 | `(major<<8)\|minor` = `0x0001` for v0.1 |
+| 6 | `header_len` u16 | 48 |
+| 8 | `record_size` u16 | 8 |
+| 10 | `reserved` u16 | 0 in v0.1 |
+| 12 | `capacity_records` u32 | Ring depth the capture ran with |
+| 16 | `total_cycles` u64 | Sum of all record deltas (validated on decode) |
+| 24 | `recorded` u64 | Records in this file (validated against payload length) |
+| 32 | `dropped` u64 | Ring-overwrite drop counter |
+| 40 | `trigger_hits` u64 | Trigger matches during capture |
+
+Record (8 bytes): `delta_cycles` u32, `address` u16, `data` u8, `flags` u8
+(`A2F_FLAG_*` bitmask: WRITE, SYNC, IRQ, RESET, IOSEL, DEVSEL, MARKER).
+Marker records (`FLAG_MARKER`, data = `A2F_MARKER_OVERFLOW`/`_TRIGGER`)
+reserve in-band signaling for the RTL; the v0.1 host capturer does not
+synthesize them (overflows travel in the header drop counter).
+
+Decode rejects: bad magic, unsupported version, `header_len != 48`,
+`record_size != 8`, truncated header/record, header-vs-payload record
+count mismatch, and total-cycles mismatch. All rejections are covered by
+HOST tests.
+
+## 6. Replay oracle
+
+`a2f_replay_decode()` + `a2f_replay_accumulate()` produce a deterministic
+summary: record count, total cycles, opcode fetches (SYNC), read/write
+split, `$C0xx` total with softswitch (`$C000-$C07F`) vs slot-I/O
+(`$C080-$C0FF`) split and a 16-bucket `$C0xx` histogram (`(addr>>4)&0xF`),
+drop/trigger counters from the header, IRQ event count, widest
+IRQ-to-IRQ gap, RTI fetches (SYNC cycle whose data byte is `0x40`), and
+first-IRQ→first-RTI latency in reconstructed cycles. Absolute cycles are
+the running sum of deltas, so IRQ-window latency is exact even across
+filtered gaps and 32-bit counter wrap.
+
+## 7. Fabric budget (v0.1 engineering budget)
+
+Assumed device class: small FPGA of the size already carrying A2FPGA video
++ Mockingboard. Constants live in `a2fpga_trace.h` and are checked by
+`a2f_budget_check()`:
+
+| Consumer | LUT budget | Notes |
+|---|---|---|
+| Assumed fabric total | 10,000 | Budget ceiling, not a specific part |
+| Existing HD Video core | 3,500 | Estimate; replace with synthesis report when RTL lands |
+| Existing virtual Mockingboard | 1,500 | Estimate; same |
+| **This bus tap** | **2,500** | Address/data capture, decode, filter, trigger, ring control |
+| Sum | 7,500 | 2,500 LUT margin under the assumed ceiling |
+
+| Resource | Budget |
+|---|---|
+| Tap flip-flops | 1,200 |
+| Ring depth | 8,192 records |
+| Ring storage | 8,192 × 8 B = **64 KiB BRAM** |
+
+The tap's LUT estimate covers: input registers for 16+8+control lines,
+IOSEL/DEVSEL replica decode, range/$C0xx/flag filter comparators, trigger
+window counter, 32-bit cycle counter + delta, and ring write/read pointer
+logic. It excludes any host-transfer engine (USB/Ethernet offload is a
+later assignment and must re-budget). If synthesis exceeds 2,500 LUT, the
+first cuts are trigger-window generality and the DEVSEL replica decode —
+never the passive-only input buffers or the drop counter.
+
+## 8. Host core status and next steps
+
+Done (HOST, A2-1559): format constants, filter/trigger/ring capturer with
+no dynamic allocation, deterministic serializer, validating replay decoder
+with summary oracle, and deterministic unit/roundtrip tests.
+
+Done (HOST, A2-1588): the zero-allocation `a2trace` CLI (generate/inspect/
+verify/export/import, deterministic synthetic scenes), the strict
+integrity checker with stable verdict names, the differential replay
+oracle against a cycle-accurate 65C02 fixture (the repo's vendored
+vrEmu6502, the core `tools/a2emu65` is built on), and bounded
+mutation/truncation fuzzing — all wired into `make -C firmware/wpu-fpga
+test` and `test-asan`.
+
+Not done (separate assignments, owner authorization required where noted):
+RTL capture core and pin constraints; synthesis against the budget above;
+PHI2 sampling-point selection; host transfer path; physical-bench capture
+on the Enhanced //e (bench lease + serial rules apply; `/dev/ttyUSB0` was
+not touched by this task); correlation of a bench trace against
+`a2emu65`/MAME oracles (the HOST bridge models the bus, it does not run
+the full //e machine model).
+
+## 9. `a2trace` host CLI (A2-1588)
+
+`firmware/wpu-fpga/src/a2trace_main.c` builds the `a2trace` binary. It
+performs **no dynamic allocation** of its own: all buffers are static and
+sized to the fabric budget (8192 records × 8 B + 48-byte header = 65,584
+bytes), so a file larger than the budget is rejected as too large rather
+than silently truncated. I/O is POSIX `open`/`read`/`write`; output
+formatting uses a fixed 512-byte line buffer.
+
+| Command | Purpose |
+|---|---|
+| `gen <out.a2tr> [--scene NAME] [--capacity N] [--records N] [--seed N]` | deterministic synthetic capture; scenes `all` (default), `slot-io`, `lc-bank`, `irq-rti`, `dma-wrap`, `overrun` |
+| `info <file.a2tr>` | header preview, CRC-32 digests, strict verdict, full replay summary (`verdict`, `records`, `total_cycles`, read/write/SYNC/IRQ counts, `$C0xx` histogram, softswitch/slot split and transitions, IRQ→RTI latency, drop/trigger counters) |
+| `verify <file.a2tr>` | strict verdict only: `verdict=ok` or `verdict=fail:<name>` plus a reason and, for record-level failures, the offending index/address/data/flags |
+| `export <file.a2tr> [--out <file.txt>]` | one text line per decoded record (`abs`, `delta`, `addr`, `data`, `flags`, tag names) plus a summary trailer |
+| `import <file.a2tr> --out <file.a2tr>` | strict-verify, decode, canonical re-encode; prints `byte-identical=1` or fails integrity when the re-encode differs |
+| `stats <file.a2tr> [--json] [--top N]` | deterministic summary: opcode fetches, `$C0xx` read/write totals with per-slot `$C080-$C0FF` breakdown, IRQ count, IRQ->RTI min/max/mean, top-N hot PCs (ties broken by ascending PC) |
+| `diff <a.a2tr> <b.a2tr>` | header metadata + record-by-record compare; exit 0 identical, 1 divergent (first index/abs cycle/fields printed), 2 invalid args or corrupt input |
+
+Exit codes: 0 success, 2 usage, 3 I/O or file too large, 4 integrity
+failure. `-h`/`--help` prints usage on stdout and exits 0; an unknown
+command prints usage on stderr and exits 2.
+
+`stats` folds a decoded capture into deterministic metrics: SYNC-fetch
+counts per 16-bit PC (the top-N selection scans counts with a strict `>`
+so ties keep the lowest PC), `$C000-$C0FF` read/write totals plus the
+eight 16-byte slot buckets of `$C080-$C0FF`, and the IRQ->RTI aggregate
+over every completed pair (count/min/max/mean; the mean is integer
+`sum/count`). `--json` emits the same numbers as one machine-readable
+object; `stats -h/--help` exits 0. `diff` compares the header metadata
+(capacity/recorded/dropped/trigger_hits/total_cycles/version) first and
+then each record in order, printing the first divergent index, its
+reconstructed absolute cycle and both sides' delta/address/data/flags;
+malformed inputs print `diff=invalid reason=<strict-verdict>`. An empty
+capture (`gen --scene empty`) is valid and reports zeroed metrics.
+
+The `gen` scenes are pure functions of `(scene, seed, records)`, so two
+runs are byte-identical and the CLI e2e gate asserts it with `cmp`:
+
+- `slot-io` — opcode fetches with `$C080-$C0FF` slot-I/O bursts,
+  keyboard/video softswitch reads, speaker writes.
+- `lc-bank` — Language Card bank switches `$C080-$C08B` with
+  `$D000-$D7FF` accesses between them, plus `$C050-$C057` and
+  `$C00C/$C00D/$C010`.
+- `irq-rti` — opcode fetches, an IRQ level window, the `$FFFE/$FFFF`
+  vector fetch, handler entry, device ack at `$C400` (the virtual
+  Mockingboard window) and an RTI fetch.
+- `dma-wrap` — a back-to-back fill burst sized (`--records`) to wrap a
+  small ring (`--capacity`) and drive the drop counter.
+- `overrun` — sampled cycles plus in-band `A2F_MARKER_OVERFLOW` /
+  `A2F_MARKER_TRIGGER` marker records.
+
+## 10. Strict integrity verdicts and fuzzing (A2-1588)
+
+`a2f_trace_check()` scans in a fixed order and returns the first verdict
+with the first offending record fields where applicable:
+
+| Verdict | Meaning |
+|---|---|
+| `trunc-header` | `buf == NULL` or `len < 48` |
+| `bad-magic` / `bad-version` | magic ≠ `A2TR` / version ≠ `0x0001` |
+| `bad-header-len` / `bad-record-size` | `header_len != 48` / `record_size != 8` |
+| `bad-reserved` | reserved word at offset 10 is not 0 |
+| `trunc-record` | payload length is not a multiple of 8 |
+| `count-mismatch` | `header.recorded` disagrees with the payload |
+| `bad-capacity` | `capacity_records == 0` or `recorded > capacity` |
+| `bad-flags` | `IOSEL` on an address outside `$C000-$CFFF`, or `DEVSEL` without `IOSEL` |
+| `bad-marker` | marker data is not `A2F_MARKER_OVERFLOW`/`_TRIGGER`, or a marker carries `SYNC` |
+| `total-mismatch` | `header.total_cycles` is not the sum of record deltas |
+
+`a2f_replay_decode()` remains the permissive structural decoder (and now
+validates the total unconditionally); anything it rejects is also
+rejected by the strict checker, but not vice versa. `test_a2fpga_fuzz.c`
+is bounded and deterministic: 17 targeted malformations each assert the
+exact verdict, three accepted marker/flag combinations stay accepted,
+2,048 pseudorandom single-bit mutations assert no crash and
+verdict-range consistency (a mutation accepted by the checker must also
+decode), and the CLI e2e gate re-checks three malformations through the
+binary's exit code and `verdict=` line.
+
+## 11. Differential replay oracle & 65C02 bridge (A2-1588)
+
+`test/test_a2fpga_bridge.c` runs a real hand-assembled 65C02 program on
+the repo's vendored, cycle-stepped **vrEmu6502** core (`CPU_W65C02`,
+`tools/vendor/vrEmu6502/` — the same core `tools/a2emu65` uses, so the
+test stays hermetic). A tap records every bus access into the capture
+ring and into an independent reference array in parallel; SYNC is
+classified by `vrEmu6502GetOpcodeCycle() == 0` with the current opcode
+address, and the first 12 fetched opcodes are asserted against the hand
+listing so the classification cannot silently drift.
+
+The fixture program exercises all the shapes the format exists for:
+`SEI`/`LDA`/`STA`/`LDX`/`LDA abs,X`/`STA abs,X`/`DEX`/`BNE`/`CLI`/`JMP`
+in a 5-iteration loop with `$C030` and `$C000,X` accesses, an injected
+IRQ level after `CLI`, the `$FFFE/$FFFF` vector fetch, a handler that
+acks the device at `$C400` and an `RTI`. The bridge test then proves:
+
+- **capture = reference**: record identity, and seen/filtered/dropped/
+  captured/trigger counters equal an independent reference capture model;
+- **oracle = reference**: every `a2f_replay_stats_t` field equals a
+  reference accumulator over the raw bus stream, including cycle totals,
+  `$C0xx` buckets, IRQ gap and IRQ→RTI latency, and softswitch
+  transitions;
+- **filter/trigger invariants**: an 8-case matrix (none, SYNC-only,
+  `$C000-$C0FF` + IOSEL, `$C0xx`-exclude, trigger-only IRQ,
+  IRQ-window-4, plus 32/16-record wrap runs) matches the reference model;
+- **byte-identical replay**: `decode → a2f_trace_encode` reproduces the
+  file, and replaying absolute cycles through a fresh capture ring
+  reproduces it byte-for-byte (the CLI `import` contract, exercised end
+  to end by `test/run_cli_e2e.sh`).
+
+## 12. WSP trace service (`WSP_SVC_TRACE`, A2-1589)
+
+`firmware/wpu-rp2350/include/wpu_trace_svc.h` +
+`src/wpu_trace_svc.c` relay the passive capture over the WPU wire
+protocol (CRC-16/CCITT-FALSE frames on bounded SPSC rings). The service
+attaches to a `wpu_proto_t` through the command hook, so legacy
+PING/CAPS/ECHO/RESET frames keep working on the same rings, and boards
+advertise `WPU_CAP_TRACE` in their CAPS record. Zero dynamic allocation:
+the capture ring storage is caller-owned (`a2f_event_t *storage`), and
+each response is built in a bounded stack payload.
+
+| request | response | payload |
+|---|---|---|
+| `TRACE_ARM` `0x30` | `0xB0` | request: 15-byte filter descriptor (below); response: empty |
+| `TRACE_STATUS` `0x31` | `0xB1` | request: empty; response: fixed 56-byte status (below) |
+| `TRACE_DRAIN_CHUNK` `0x32` | `0xB2` | request: `u32 start_record`, `u8 want_records`; response: `u32 start`, `u16 count`, `u8 last`, `u8 reserved`, then `count` record bytes |
+| `TRACE_RESET` `0x33` | `0xB3` | empty; clears the ring/counters and disarms |
+
+Service statuses are an append-only block: `0x00 OK`, `0x40 BAD_PAYLOAD`
+(wrong length / inverted address range / trailing bytes on an empty
+command), `0x41 BAD_FILTER` (detail byte = field id `1` addr range,
+`2` io_mode, `3` trigger_mode), `0x42 BAD_INDEX` (detail u32 = offending
+start record), `0x43 BAD_CHUNK` (detail byte = offending want count).
+Malformed *frames* still produce `WPU_T_FAULT` from the protocol (bad
+version/len/type/CRC; bad magic is silently rescanned), and a well-formed
+frame after any fault is served normally.
+
+`TRACE_ARM` resets the ring, applies the descriptor and starts
+capturing; re-arming restarts the capture. Pushes while disarmed are
+dropped silently. The filter descriptor is the `a2f_filter_t` field set:
+`u8 addr_filter_en`, `u16 addr_lo`, `u16 addr_hi`, `u8 io_mode`,
+`u8 required_mask`, `u8 required_value`, `u8 trigger_mode`,
+`u8 trigger_mask`, `u8 trigger_value`, `u32 window_events`. The
+`TRACE_STATUS` record carries `armed`, `last_error`, `capacity_records`,
+`ring_count` (= header `recorded`), `max_chunk_records` (31),
+`total_cycles`, `dropped`, `trigger_hits`, `seen`, `filtered_out` and
+`captured` as little-endian fields.
+
+Drain contract: a chunk serves up to 31 records per frame
+(`8 + 31x8 = 256` bytes exactly); the host walks `start_record` until
+`last` and rebuilds the 48-byte header from the `TRACE_STATUS` fields,
+then `a2f_trace_encode()` produces the exact file
+`a2f_capture_serialize()` would have written. A drained stream is
+consistent only while the sample source is quiescent — stop feeding
+cycles, then STATUS + drain; the header `dropped` counter reports any
+ring-overwrite loss if a drain raced the source.
+
+`firmware/wpu-rp2350/tests/test_wpu_trace_wsp.c` proves the contract:
+real vrEmu6502 65C02 bus cycles tapped into the service, ARM/STATUS/
+DRAIN/RESET driven through the actual `wpu_proto` parser and CRC-16
+framing, and the rebuilt file checked byte-for-byte against the direct
+serializer and with `a2f_trace_check() == A2F_CHECK_OK`. It also covers
+the legacy commands with the hook attached, filter-descriptor wire
+roundtrips and per-filter record invariants, ring wraparound over the
+wire (drop counter included), and exact malformed/bounds verdicts
+(bad CRC/version/len/type, truncated-frame recovery, drain bounds, and
+whole-frame TX-ring overflow drops). `make -C firmware test` runs it
+inside the unified WPU suite.
+
+## 13. Userland CLI: `wpuctl trace` (A2-1590)
+
+`/bin/wpuctl` (`apps/maux/wpuctl.c`, A2-1567) speaks the same service
+over the slot register window:
+
+```
+wpuctl trace arm [--addr LO:HI] [--io any|only|none] [--sync]
+                 [--trig-irq] [--window N]
+wpuctl trace status
+wpuctl trace drain <out.a2tr>
+wpuctl trace reset
+```
+
+- `arm` resets the ring and applies the filter descriptor. `--addr
+  LO:HI` (hex, inclusive) sets the address range; `--io only` restricts
+  to `$C000-$C0FF`, `--io none` excludes it; `--sync` requires the SYNC
+  flag; `--trig-irq` selects trigger-only on the IRQ level; `--window N`
+  selects the IRQ trigger with an N-event capture window (order
+  independent).
+- `status` prints `armed`, `rec<count>/<capacity>`, the low-32-bit
+  `total` cycles and the last service error byte.
+- `drain <out.a2tr>` walks `TRACE_DRAIN_CHUNK` (31 records per frame),
+  writes the 48-byte header from the `TRACE_STATUS` fields (u64
+  counters kept as lo/hi halves so the 16-bit guest never does 64-bit
+  arithmetic) and streams the record bytes. The file is exactly what
+  `a2f_capture_serialize()` would write; the host e2e compares the two
+  byte-for-byte.
+- `reset` clears the ring/counters and disarms. `wpuctl trace -h` exits 0.
+
+Typical session:
+
+```
+wpuctl trace arm --io only --sync   # capture $C0xx opcode fetches
+... let the machine run ...
+wpuctl trace status
+wpuctl trace drain capture.a2tr
+wpuctl trace reset
+a2trace verify capture.a2tr         # host: strict a2trace_v1 gate
+a2trace info capture.a2tr           # histograms, IRQ->RTI, drops
+```
+
+`firmware/wpu-rp2350/tests/test_wpuctl_loopback.c` drives these core
+commands against the real proto/service in process (filter, drain
+rebuild, `BAD_FILTER`/`BAD_INDEX` error paths, re-arm/reset). The
+device harness additionally runs a **combined `WSP_SVC_MOD` +
+`WSP_SVC_TRACE`** session (A2-1593): a composite proto hook dispatches
+trace types to `WSP_SVC_TRACE` and `0x20..0x26` to the `wpu_mod_v1`
+bridge on the same rings, so the session arms the capture, loads and
+execs the builtin `sum` module over `wpuctl` (`result 477`), captures
+real 65C02 cycles while the module is resident, drains the `.a2tr`, and
+repeats twice; `scripts/test-wpuctl-host.sh` requires both runs to be
+byte-identical and passes one through `a2trace verify`, `stats`
+(`--json` too) and `diff`. The full
+e2e goes further: `tests/host_trace_device.c` fork/execs the **real
+host-compiled `wpuctl` binary** (`-DWCTL_HOST_PIPE`: WSP bytes on fd
+3/4, stdout human) against a device that serves the protocol over pipes
+and captures real vrEmu6502 65C02 bus cycles between commands;
+`scripts/test-wpuctl-host.sh` runs the workflow and then `a2trace
+verify`/`info` on the guest-drained file. The 65C02 build links `-Oz`
+(A2-1590) so the trace commands fit the `$BE00` userland budget with
+soft-stack headroom (`check-tool-stack.py` PASS; frame 169 in 564 bytes
+of room, 8.2 KiB `$BE00` margin at 38,329 bytes).
+
+## 14. Non-goals for v0.1
+
+No bus driving of any kind (§2); no modification of kernel, OS, or apps
+guest bytes (this task touches 0 files under `os/` or `apps/`); no
+cycle-exact PHI2 modeling in the host core; no claimed relationship
+between replay statistics and wall-clock time beyond reconstructed cycles.
