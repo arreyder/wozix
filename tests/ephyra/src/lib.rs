@@ -139,3 +139,5 @@ pub mod w5100_ipraw_icmp_ping;
 pub mod wpu_rle_4k_staged_exec;
 pub mod maux_resolve_clients;
 pub mod mshwrap_test_t_sigint;
+pub mod userland_polish;
+pub mod process_nice;

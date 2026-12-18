@@ -109,6 +109,8 @@ use crate::case::{
     RleCase, rle_gen,
     MRSCase, mrs_gen,
     MSTCase, mst_gen,
+    URPCase, urp_gen,
+    NicCase, nic_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2071,7 +2073,8 @@ find_arms! {
     "w5100_ipraw_icmp_ping_contract" => pic_gen(), PicCase, crate::w5100_ipraw_icmp_ping::run_pic_clean;
     "wpu_rle_4k_staged_exec_contract" => rle_gen(), RleCase, crate::wpu_rle_4k_staged_exec::run_rle_clean;
     "maux_resolve_clients_contract" => mrs_gen(), MRSCase, crate::maux_resolve_clients::run_mrs_clean;
-    "mshwrap_test_t_sigint_contract" => mst_gen(), MSTCase, crate::mshwrap_test_t_sigint::run_mst_clean;
+    "mshwrap_test_t_sigint_contract" => mst_gen(), MSTCase, crate::mshwrap_test_t_sigint::run_mst_clean;    "userland_polish_contract" => urp_gen(), URPCase, crate::userland_polish::run_urp_clean;
+    "process_nice_contract" => nic_gen(), NicCase, crate::process_nice::run_pnc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4830,7 +4833,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 129] = [
+const SLICES: [(&str, SliceFn); 131] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4960,6 +4963,8 @@ const SLICES: [(&str, SliceFn); 129] = [
     ("wpu_rle_4k_staged_exec_contract", run_rle_slice),
     ("maux_resolve_clients_contract", run_mrs_slice),
     ("mshwrap_test_t_sigint_contract", run_mst_slice),
+    ("userland_polish_contract", run_urp_slice),
+    ("process_nice_contract", run_nic_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9619,6 +9624,94 @@ fn run_mst_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("mshwrap_test_t_sigint_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_urp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<URPCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_userland_polish_contract", seed, budget), urp_gen(), |case: URPCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "urp_k0".into(), 1 => "urp_k1".into(), 2 => "urp_k2".into(), _ => "urp_k3".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::userland_polish::run_urp_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::userland_polish::urp_witness_case());
+    let modes = crate::userland_polish::URP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::userland_polish::run_urp(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::userland_polish::run_urp(c, crate::userland_polish::UrpMut::Clean),
+            crate::userland_polish::run_urp(c, crate::userland_polish::UrpMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("userland_polish_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_nic_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<NicCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_process_nice_contract", seed, budget), nic_gen(), |case: NicCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "pnc_k0".into(), 1 => "pnc_k1".into(), 2 => "pnc_k2".into(), _ => "pnc_k3".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::process_nice::run_pnc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::process_nice::pnc_witness_case());
+    let modes = crate::process_nice::PNC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::process_nice::run_pnc(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::process_nice::run_pnc(c, crate::process_nice::PncMut::Clean),
+            crate::process_nice::run_pnc(c, crate::process_nice::PncMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("process_nice_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 

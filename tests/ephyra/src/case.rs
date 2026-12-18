@@ -23922,4 +23922,110 @@ fn mutate_mst(c: &MSTCase, g: &mut Source) -> MSTCase {
 pub fn mst_gen() -> impl ephyra::Gen<Value = MSTCase> { gen_mst.with_shrink(shrink_mst).with_mutate(mutate_mst).boxed() }
 pub fn mst_shrink_candidates(c: &MSTCase) -> Vec<MSTCase> { let mut v = Vec::new(); let _ = shrink_mst(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
+/// ROCK-130 (A2-1628) urp case.
+pub const URP_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct URPInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl URPInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct URPCase { pub inputs: Vec<URPInput> }
+impl URPCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > URP_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn urp_witness_inputs() -> Vec<URPInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(URPInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn urp_input(g: &mut Source) -> URPInput { let k = g.int(0u32..4) as u8; URPInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_urp(g: &mut Source) -> URPCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = urp_witness_inputs(); } else {
+        let n = g.int(1u32..=URP_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(urp_input(g)); }
+    }
+    inputs.truncate(URP_MAX_INPUTS);
+    let c = URPCase { inputs };
+    if c.in_support() { c } else { URPCase { inputs: urp_witness_inputs() } }
+}
+fn shrink_urp(c: &URPCase, visitor: &mut dyn FnMut(URPCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: URPCase, visitor: &mut dyn FnMut(URPCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_urp(c: &URPCase, g: &mut Source) -> URPCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = urp_input(g); }
+    else if m.inputs.len() < URP_MAX_INPUTS { m.inputs.push(urp_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn urp_gen() -> impl ephyra::Gen<Value = URPCase> { gen_urp.with_shrink(shrink_urp).with_mutate(mutate_urp).boxed() }
+pub fn urp_shrink_candidates(c: &URPCase) -> Vec<URPCase> { let mut v = Vec::new(); let _ = shrink_urp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-131 (A2-1628) pnc case.
+pub const NIC_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NicInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl NicInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NicCase { pub inputs: Vec<NicInput> }
+impl NicCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > NIC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn nic_witness_inputs() -> Vec<NicInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(NicInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn nic_input(g: &mut Source) -> NicInput { let k = g.int(0u32..4) as u8; NicInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_nic(g: &mut Source) -> NicCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = nic_witness_inputs(); } else {
+        let n = g.int(1u32..=NIC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(nic_input(g)); }
+    }
+    inputs.truncate(NIC_MAX_INPUTS);
+    let c = NicCase { inputs };
+    if c.in_support() { c } else { NicCase { inputs: nic_witness_inputs() } }
+}
+fn shrink_nic(c: &NicCase, visitor: &mut dyn FnMut(NicCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: NicCase, visitor: &mut dyn FnMut(NicCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_nic(c: &NicCase, g: &mut Source) -> NicCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = nic_input(g); }
+    else if m.inputs.len() < NIC_MAX_INPUTS { m.inputs.push(nic_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn nic_gen() -> impl ephyra::Gen<Value = NicCase> { gen_nic.with_shrink(shrink_nic).with_mutate(mutate_nic).boxed() }
+pub fn nic_shrink_candidates(c: &NicCase) -> Vec<NicCase> { let mut v = Vec::new(); let _ = shrink_nic(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
 

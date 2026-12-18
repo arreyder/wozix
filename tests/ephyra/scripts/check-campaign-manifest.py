@@ -64,6 +64,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "pdos_neg_cache_contract", "a2mux_phase2_detach_reattach_contract", "wpu_runtime_verifier_contract", "wpu_trace_wsp_and_wpuctl_contract", "wpu_pack_and_slots_contract", "wpu_multiframe_exec_contract", "a2mux_phase34_lifecycle_and_geom_contract", "wpu_exec_read_4k_output_contract",
                      "w5100_ipraw_icmp_ping_contract", "wpu_rle_4k_staged_exec_contract",
                      "maux_resolve_clients_contract", "mshwrap_test_t_sigint_contract",
+                     "userland_polish_contract", "process_nice_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 
 
