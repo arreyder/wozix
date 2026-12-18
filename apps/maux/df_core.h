@@ -86,13 +86,37 @@ int df_bmap_bit(const unsigned char *map, unsigned long idx)
     return (map[idx >> 3] >> (idx & 7u)) & 1u;
 }
 
-/* Free (zero) bits among the first nvalid bits; padding bits are ignored. */
+/* Free (zero) bits among the first nvalid bits; padding bits are ignored.
+ * A2-1800: byte-wise popcount (was a per-bit df_bmap_bit call per bit --
+ * bitmaps run to hundreds of thousands of bits).  Full bytes contribute
+ * 8-popcount; the <8-bit tail keeps the original per-bit test. */
+static const unsigned char df_pop8[256] = {
+    0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,
+    1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,
+    1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
+    1,2,2,3,2,3,3,4,2,3,3,4,3,4,4,5,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
+    2,3,3,4,3,4,4,5,3,4,4,5,4,5,5,6,
+    3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
+    3,4,4,5,4,5,5,6,4,5,5,6,5,6,6,7,
+    4,5,5,6,5,6,6,7,5,6,6,7,6,7,7,8
+};
 unsigned long df_count_free(const unsigned char *map, unsigned long nvalid)
 {
-    unsigned long i, free_n = 0;
+    unsigned long i, full, free_n = 0;
     if (!map)
         return 0;
-    for (i = 0; i < nvalid; i++)
+    full = nvalid >> 3;
+    for (i = 0; i < full; i++)
+        free_n += 8UL - df_pop8[map[i]];
+    for (i = full << 3; i < nvalid; i++)
         if (df_bmap_bit(map, i) == 0)
             free_n++;
     return free_n;

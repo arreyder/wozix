@@ -54,15 +54,39 @@ static int wc_session(const struct wc_proc *p, int n, unsigned char shell,
     return best;
 }
 
+/* A2-1800: two digits per /100 division (pair table), halving the
+ * 32-bit divisions on this hot path. */
+static const char wc_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
 static char *wc_num(char *o, unsigned long v)
 {
     char d[11];
     int i = 0;
 
-    do {
-        d[i++] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
+    while (v >= 100UL) {
+        unsigned long q = v / 100UL;
+        unsigned r = (unsigned)(v - q * 100UL);
+        d[i++] = wc_dec2[r * 2 + 1];
+        d[i++] = wc_dec2[r * 2];
+        v = q;
+    }
+    if (v >= 10UL) {
+        unsigned r = (unsigned)v;
+        d[i++] = wc_dec2[r * 2 + 1];
+        d[i++] = wc_dec2[r * 2];
+    } else {
+        d[i++] = (char)('0' + (int)v);
+    }
     while (i)
         *o++ = d[--i];
     *o = 0;

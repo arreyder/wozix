@@ -765,6 +765,18 @@ static void d_workload(unsigned rounds)
     struct df_opts o;
     df_make_usage(144064UL, 90112UL, &z);
     df_make_usage(65536UL, 1234UL, &ino);
+    {
+        static unsigned char f_map[8192];
+        unsigned long i, st = 424242UL;
+        if (!f_map[0]) {
+            for (i = 0; i < sizeof f_map; ++i) {
+                st = st * 1103515245u + 12345UL;
+                f_map[i] = (unsigned char)(st >> 16);
+            }
+        }
+        f_ret += df_count_free(f_map, 60000UL);
+        f_ret += df_count_free(f_map, 65535UL);
+    }
     for (r = 0; r < rounds; ++r) {
         o.human = 0; o.inodes_only = 0;
         print_rows("/mnt/MINIX", &z, &ino, &o);
@@ -2099,6 +2111,171 @@ static void p_workload(unsigned rounds)
 """, ["-I", "os/maux/vfs"])
 
 
+# --------------------------------------------------- who (A2-1800) -----
+WORKLOADS['who'] = ("""
+#include <unistd.h>
+#include <kstat.h>
+
+static unsigned char u_out[8192];
+static volatile unsigned char *u_sink;
+static unsigned char u_utmp[256];
+static unsigned long u_len, u_upos, u_writes, u_reads, u_ret;
+
+static void u_capture(const unsigned char *q, size_t n)
+{
+    ++u_writes;
+    if (u_len < sizeof u_out) {
+        size_t room = sizeof u_out - (size_t)u_len;
+        memcpy(u_out + (size_t)u_len, q, n < room ? n : room);
+    }
+    u_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    u_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    (void)fd;
+    ++u_reads;
+    if (u_upos >= sizeof u_utmp)
+        return 0;
+    {
+        size_t avail = sizeof u_utmp - (size_t)u_upos;
+        if (n > avail)
+            n = avail;
+        memcpy(q, u_utmp + u_upos, n);
+        u_upos += n;
+        return (ssize_t)n;
+    }
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)path; (void)flags;
+    u_upos = 0;
+    return 42;
+}
+
+int close(int fd) { (void)fd; return 0; }
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    memset(out, 0, sizeof *out);
+    if (slot == 3) { out->state = 1; out->pid = 50; out->parent = 1; }
+    else if (slot == 7) { out->state = 1; out->pid = 52; out->parent = 1; }
+    else if (slot == 9) { out->state = 1; out->pid = 55; out->parent = 1; }
+    else if (slot == 11) { out->state = 1; out->pid = 99; out->parent = 1; }
+    else out->state = 0;
+    return 0;
+}
+
+int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
+{
+    (void)slot; (void)out;
+    return -1;
+}
+
+static void w_workload(unsigned rounds)
+{
+    unsigned r, i;
+    static const char *users[8] = { "alice", "bob", "carol", "dave",
+                                    "erin", "frank", "grace", "heidi" };
+    if (!u_utmp[32]) {
+        for (i = 0; i < 8; ++i) {
+            struct utmp_ent e;
+            memset(&e, 0, sizeof e);
+            e.type = 1;
+            e.pid = (unsigned char)(50 + i);
+            e.line[0] = 't'; e.line[1] = 't'; e.line[2] = 'y';
+            e.line[3] = (char)('1' + i);
+            strcpy(e.user, users[i]);
+            e.login = 1700000000UL + i * 3737UL;
+            ut_encode(&e, u_utmp + i * 32);
+        }
+    }
+    for (r = 0; r < rounds; ++r)
+        u_ret += (unsigned long)(who_prod_main() == 0);
+    u_sink = u_out;
+    __asm__ volatile("" ::: "memory");
+    if (u_len)
+        u_ret += (unsigned long)u_sink[(u_len < sizeof u_out ? u_len : sizeof u_out) - 1];
+}
+""", [])
+
+# ------------------------------------------------ lsslot (A2-1800) -----
+WORKLOADS['lsslot'] = ("""
+#include <unistd.h>
+#include <kstat.h>
+
+static unsigned char l_out[8192];
+static volatile unsigned char *l_sink;
+static unsigned long l_len, l_writes, l_reads, l_ret;
+static char l_a0[] = "lsslot", l_av[] = "-v";
+static char *l_vv[] = { l_a0, l_av, 0 };
+static char *l_vp[] = { l_a0, 0 };
+
+unsigned char lss_page[256];
+
+void lss_read_page(unsigned char page)
+{
+    unsigned i;
+    for (i = 0; i < 256; ++i)
+        lss_page[i] = (unsigned char)(page ^ (i * 7u) ^ (i >> 3));
+}
+
+static void l_capture(const unsigned char *q, size_t n)
+{
+    ++l_writes;
+    if (l_len < sizeof l_out) {
+        size_t room = sizeof l_out - (size_t)l_len;
+        memcpy(l_out + (size_t)l_len, q, n < room ? n : room);
+    }
+    l_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    l_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    (void)fd; (void)p; (void)n;
+    ++l_reads;
+    return 0;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    memset(out, 0, sizeof *out);
+    out->banks_total = 128;
+    out->banks_free = 96;
+    return 0;
+}
+
+static void l_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        int rc = (r & 1) ? lsslot_prod_main(2, l_vv) : lsslot_prod_main(1, l_vp);
+        l_ret += (unsigned long)(rc == 0);
+    }
+    l_sink = l_out;
+    __asm__ volatile("" ::: "memory");
+    if (l_len)
+        l_ret += (unsigned long)l_sink[(l_len < sizeof l_out ? l_len : sizeof l_out) - 1];
+}
+""", [])
+
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
@@ -2122,14 +2299,17 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'unzx02': ['z_len', 'z_puts', 'z_ret', 'z_out'],
         'fatcp': ['a_len', 'a_writes', 'a_reads', 'a_ret', 'a_out'],
         'dos33cp': ['o_len', 'o_writes', 'o_reads', 'o_ret', 'o_out'],
-        'pdcp': ['y_len', 'y_writes', 'y_ret', 'y_out']}
+        'pdcp': ['y_len', 'y_writes', 'y_ret', 'y_out'],
+        'who': ['u_len', 'u_writes', 'u_reads', 'u_ret', 'u_out'],
+        'lsslot': ['l_len', 'l_writes', 'l_ret', 'l_out']}
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
              'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192,
              'k_out': 4096, 'm_out': 8192, 'e_out': 8192, 'p_out': 8192,
              'w_out': 8192, 'z_out': 8192, 'a_out': 16384,
-             'o_out': 16384, 'y_out': 16384}
+             'o_out': 16384, 'y_out': 16384, 'u_out': 8192,
+             'l_out': 8192}
 
 
 def symbols(elf):
@@ -2205,7 +2385,7 @@ def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
              'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall', 'unzx02',
-             'fatcp', 'dos33cp', 'pdcp']
+             'fatcp', 'dos33cp', 'pdcp', 'who', 'lsslot']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -2243,7 +2423,8 @@ def main():
                                 'k_writes', 'm_writes', 'm_reads', 'e_writes',
                                 'p_writes', 'w_writes', 'w_reads', 'z_puts', 'a_writes',
                                 'a_reads', 'o_writes', 'o_reads', 'y_writes',
-                                'y_reads'))
+                                'y_reads', 'u_writes', 'u_reads', 'l_writes',
+                                'l_reads'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '

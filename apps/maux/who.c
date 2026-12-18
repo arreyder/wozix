@@ -5,15 +5,47 @@
 #include "utmp.h"
 #include "who_proc.h"
 
+/* A2-1800: whole lines buffered (was tf_write + per-space tf_putc per
+ * column -- several guest writes per column).  Column semantics are
+ * byte-identical to the old column(): s, then spaces via the same
+ * do-while (a field exactly at width still gains one trailing space). */
+static char wbuf[256];
+static unsigned wlen;
+
+static void wflush(void)
+{
+    if (wlen) {
+        if (write(1, wbuf, wlen) < 0) {}
+        wlen = 0;
+    }
+}
+
+static void wputn(const char *s, unsigned n)
+{
+    if (wlen > sizeof wbuf - 48)
+        wflush();
+    while (n--)
+        wbuf[wlen++] = *s++;
+}
+
+static void wputs(const char *s)
+{
+    unsigned n = 0;
+    while (s[n])
+        ++n;
+    wputn(s, n);
+}
+
 static void column(const char *s, unsigned width)
 {
     unsigned n = 0;
 
+    if (wlen > sizeof wbuf - 48)
+        wflush();
     while (s[n])
-        n++;
-    tf_write(1, s, n);
+        wbuf[wlen++] = s[n++];
     do
-        tf_putc(1, ' ');
+        wbuf[wlen++] = ' ';
     while (++n < width);
 }
 
@@ -31,15 +63,17 @@ int main(void)
 
         if (!wc_alive(p, np, u[i].pid))
             continue;
-        if (!head++)
-            tf_puts(1, "USER     TTY    PID LOGIN\n");
+        if (!head++) {
+            wputs("USER     TTY    PID LOGIN\n");
+        }
         wc_num(pid, u[i].pid);
         wc_clock(u[i].login, when);
         column(u[i].user, 9);
         column(u[i].line, 7);
         column(pid, 4);
-        tf_puts(1, when);
-        tf_nl(1);
+        wputs(when);
+        wputn("\n", 1);
     }
+    wflush();
     return 0;
 }
