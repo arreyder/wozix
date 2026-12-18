@@ -14,11 +14,12 @@
  * 0..9, bases 2..16, lines <= 511 bytes. Fractions beyond the cap are
  * truncated.
  */
-#include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "tinyfmt.h"
 #include "bc_core.h"
 
 static bc_ctx g_c;
@@ -66,10 +67,12 @@ static void run_line(const char *line)
                 ps.p = stmt;
                 if (bc_stmt(&ps, &out, &is_expr) < 0) {
                     bc_flush();
-                    fprintf(stderr, "bc: %s\n", g_c.err);
+                    tf_puts(2, "bc: ");
+                    tf_puts(2, g_c.err);
+                    tf_putc(2, '\n');
                 } else if (ps.tok.type != BC_T_END) {
                     bc_flush();
-                    fprintf(stderr, "bc: trailing characters\n");
+                    tf_puts(2, "bc: trailing characters\n");
                 } else if (is_expr) {
                     bc_print(&g_c, out, put, 0);
                     put(0, '\n');
@@ -85,33 +88,85 @@ static void run_line(const char *line)
             if (n < sizeof stmt - 1)
                 stmt[n++] = ch;
             else {
-                fprintf(stderr, "bc: line too long\n");
+                bc_flush();
+                tf_puts(2, "bc: line too long\n");
                 return;
             }
         }
     }
 }
 
-static void run_file(FILE *f)
-{
-    while (fgets(g_line, (int)sizeof g_line, f)) {
-        if (!strchr(g_line, '\n') && !feof(f)) {
-            /* Over-long line: drain it, then fail it as one unit. */
-            int ch;
+/* A2-1822: raw input with the maux text decode.  fopen()/fgets() read fd>=3
+ * files with the storage bytes untouched (rw.c decodes fds 0-2 only), so
+ * `bc file` on a card file was a parse error; the libc fopen also needed
+ * guest heap (the A2-1744/A2-1785 class).  Decode each chunk exactly as
+ * rw.c does for fds 0-2 (A2-1782): mask 0x7F, 0x0D/0x8D -> LF. */
+struct rd {
+    int fd;
+    unsigned char buf[256];
+    unsigned pos, len;
+};
 
-            fprintf(stderr, "bc: line too long\n");
-            do {
-                ch = fgetc(f);
-            } while (ch != EOF && ch != '\n');
+static int rd_getc(struct rd *r)
+{
+    if (r->pos >= r->len) {
+        int n = (int)read(r->fd, r->buf, sizeof r->buf);
+        unsigned i;
+
+        if (n <= 0)
+            return -1;
+        for (i = 0; i < (unsigned)n; i++) {
+            unsigned char c = (unsigned char)(r->buf[i] & 0x7F);
+            r->buf[i] = (unsigned char)(c == '\r' ? '\n' : c);
+        }
+        r->len = (unsigned)n;
+        r->pos = 0;
+    }
+    return r->buf[r->pos++];
+}
+
+/* fgets() line semantics: collect up to sizeof g_line - 1 chars into
+ * g_line; a longer line is diagnosed once and drained (fgets' "no newline
+ * and not EOF" case). */
+static void run_fd(int fd)
+{
+    struct rd r;
+    unsigned n = 0;
+
+    r.fd = fd;
+    r.pos = r.len = 0;
+    for (;;) {
+        int ch = rd_getc(&r);
+
+        if (n == sizeof g_line - 1) {
+            int drain = ch;
+
+            bc_flush();
+            tf_puts(2, "bc: line too long\n");
+            while (drain >= 0 && drain != '\n')
+                drain = rd_getc(&r);
+            n = 0;
             continue;
         }
-        run_line(g_line);
+        if (ch < 0) {
+            if (n) {
+                g_line[n] = 0;
+                run_line(g_line);
+            }
+            break;
+        }
+        g_line[n++] = (char)ch;
+        if (ch == '\n') {
+            g_line[n] = 0;
+            run_line(g_line);
+            n = 0;
+        }
     }
 }
 
 static void usage(void)
 {
-    fputs("usage: bc [file ...]\n", stderr);
+    tf_puts(2, "usage: bc [file ...]\n");
 }
 
 int bc_run(int argc, char *argv[])
@@ -125,23 +180,27 @@ int bc_run(int argc, char *argv[])
             return 0;
         }
         if (!strcmp(argv[i], "-") || argv[i][0] != '-') {
-            FILE *f = !strcmp(argv[i], "-") ? stdin : fopen(argv[i], "r");
+            int fd = !strcmp(argv[i], "-") ? 0 : open(argv[i], O_RDONLY);
 
-            if (!f) {
-                fprintf(stderr, "bc: cannot open %s\n", argv[i]);
+            if (fd < 0) {
+                tf_puts(2, "bc: cannot open ");
+                tf_puts(2, argv[i]);
+                tf_putc(2, '\n');
                 return 1;
             }
-            run_file(f);
-            if (f != stdin)
-                fclose(f);
+            run_fd(fd);
+            if (fd != 0)
+                close(fd);
             ++files;
         } else {
-            fprintf(stderr, "bc: unknown flag %s\n", argv[i]);
+            tf_puts(2, "bc: unknown flag ");
+            tf_puts(2, argv[i]);
+            tf_putc(2, '\n');
             return 2;
         }
     }
     if (!files)
-        run_file(stdin);
+        run_fd(0);
     return 0;
 }
 

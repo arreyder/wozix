@@ -130,11 +130,28 @@ static void tr_walk(int depth)
         return;
     }
     cur = readdir(d);
-    while (cur) {
+    for (;;) {
         struct dirent *next;
-        char name[16], pre[TR_MAX_DEPTH * 4 + 8];
+        char name[16];
         unsigned char isdir;
         int last, restore;
+
+        /* A2-1822: skip "." and ".." before deciding whether the current
+         * entry is the last one.  The old raw peek made `last` depend on
+         * whether readdir happened to return a dot entry right after a real
+         * one -- per-directory hash order means a last real child printed
+         * "|-- " whenever a dot entry followed it (nested levels always
+         * did).  Peeking the next *real* entry fixes the connectors. */
+        while (cur && (!strcmp(cur->d_name, ".") ||
+                       !strcmp(cur->d_name, "..")))
+            cur = readdir(d);
+        if (!cur)
+            break;
+        next = readdir(d);
+        while (next && (!strcmp(next->d_name, ".") ||
+                        !strcmp(next->d_name, "..")))
+            next = readdir(d);
+        last = next == 0;
 
         memcpy(name, cur->d_name, sizeof name);
         name[sizeof name - 1] = 0;
@@ -147,14 +164,6 @@ static void tr_walk(int depth)
                                     S_ISDIR(st.st_mode));
             if (r)
                 tr_path[tr_len = (unsigned)r] = 0;
-        }
-        next = readdir(d);
-        last = next == 0;
-        if (!strcmp(name, ".") || !strcmp(name, "..")) {
-            if (last)
-                break;
-            cur = next;
-            continue;
         }
         /* A2-1775: prefix appended straight into the output buffer
          * (same bytes as tr_prefix into pre[] + tr_str, one less pass) */
