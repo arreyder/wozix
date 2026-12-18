@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""A2-1828 host unit tests for the masked-feature service-chain predictor
+and A2-1631 replay oracle.
+
+Plain and deterministic (no RNG, no guest, no ROMs, no MAME): feature-mask
+enforcement (fail-closed negative vectors), the slot cost model, the
+measured A2-1631 corpus reconstruction, all three strategies, cold start,
+warm/primed anticipation, misprediction accounting, queue bounds and the
+CLI.  Run from anywhere::
+
+  python3 -I -B scripts/test-wpu-predictor-masked-replay.py
+"""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAIN = os.path.join(HERE, "wpu-predictor-masked-replay.py")
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("wpu_predictor_masked", MAIN)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+W = load()
+
+
+def digest(obj):
+    return json.dumps(obj, sort_keys=True)
+
+
+def run_cli(*args):
+    return subprocess.run([sys.executable, "-I", "-B", MAIN] + list(args),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True)
+
+
+class TestFeatureMask(unittest.TestCase):
+    def test_observable_set_is_the_documented_six(self):
+        self.assertEqual(len(W.OBSERVABLE_FEATURES), 6)
+        for name in ("marker", "slot_submit", "slot_readback", "bus_read",
+                     "bus_write", "service_history"):
+            self.assertIn(name, W.OBSERVABLE_FEATURES)
+
+    def test_forbidden_set_is_populated_and_cpu_only(self):
+        self.assertGreaterEqual(len(W.FORBIDDEN_FEATURES), 6)
+        for name in ("cpu_sync", "cpu_pc", "cpu_regs"):
+            self.assertIn(name, W.FORBIDDEN_FEATURES)
+        self.assertEqual(set(W.OBSERVABLE_FEATURES) & set(W.FORBIDDEN_FEATURES),
+                         set())
+
+    def test_check_feature_accepts_only_observable(self):
+        for name in W.OBSERVABLE_FEATURES:
+            self.assertEqual(W.check_feature(name), name)
+
+    def test_check_feature_rejects_every_forbidden_name(self):
+        for name in W.FORBIDDEN_FEATURES:
+            with self.assertRaises(W.FeatureMaskError, msg=name):
+                W.check_feature(name)
+
+    def test_check_feature_rejects_unknown_name_fail_closed(self):
+        for name in ("cpu_tube", "snoop_pc", "irq_guess", ""):
+            with self.assertRaises(W.FeatureMaskError, msg=name):
+                W.check_feature(name)
+
+    def test_event_constructor_masks(self):
+        for name in ("cpu_sync", "cpu_pc", "nonsense"):
+            with self.assertRaises(W.FeatureMaskError, msg=name):
+                W.ObservableEvent(name, ("X",))
+        ev = W.ObservableEvent("marker", ("RUN", "toolA"))
+        self.assertEqual(ev.kind, "marker")
+
+    def test_event_observe_rechecks_tampered_kind(self):
+        ev = W.ObservableEvent("marker", ("RUN", "toolA"))
+        ev.kind = "cpu_pc"                      # tamper behind the API
+        with self.assertRaises(W.FeatureMaskError):
+            ev.observe(W.Predictor())
+
+    def test_predictor_observe_rechecks_kind(self):
+        pred = W.Predictor()
+        ev = W.ObservableEvent("marker", ("RUN", "toolA"))
+        ev.kind = "cpu_regs"
+        with self.assertRaises(W.FeatureMaskError):
+            pred.observe(ev)
+
+    def test_step_constructor_masks(self):
+        for name in ("cpu_pc", "cpu_sync", "unknown_kind"):
+            with self.assertRaises(W.FeatureMaskError, msg=name):
+                W.Step(name, ("X",))
+        W.Step("marker", ("X",))
+
+    def test_corpus_steps_are_all_observable(self):
+        for wl in W.build_corpus():
+            for st in wl.steps:
+                self.assertIn(st.kind, W.OBSERVABLE_FEATURES,
+                              "%s %s" % (wl.tool, st.symbol))
+
+    def test_no_forbidden_feature_name_is_a_symbol_or_service(self):
+        forbidden = set(W.FORBIDDEN_FEATURES)
+        for wl in W.build_corpus():
+            for st in wl.steps:
+                self.assertNotIn("cpu", " ".join(map(str, st.symbol)).lower())
+                self.assertNotIn(st.service, forbidden)
+
+    def test_masked_event_carries_observable_payload(self):
+        ev = W.ObservableEvent("bus_read", ("READ", "f"),
+                               service="read", content="f", size=10)
+        self.assertTrue(ev.is_demand)
+        self.assertEqual(ev.to_json()["service"], "read")
+        self.assertFalse(W.ObservableEvent("marker", ("RUN", "t")).is_demand)
+
+
+class TestModelConstants(unittest.TestCase):
+    def test_documented_costs(self):
+        self.assertEqual(W.MODEL["submit_cycles"], 50)
+        self.assertEqual(W.MODEL["readback_cycles"], 70)
+        self.assertEqual(W.MODEL["spec_submit_cycles"], 10)
+        self.assertEqual(W.MODEL["queue_depth"], 8)
+
+    def test_service_rates(self):
+        self.assertEqual(W.SERVICES["crc32"]["sw_per_b"], 20.0)
+        self.assertEqual(W.SERVICES["sha256"]["sw_per_b"], 64.0)
+        self.assertEqual(W.SERVICES["crc32"]["serve_setup"], 200)
+        self.assertEqual(W.SERVICES["crc32"]["serve_per_b"], 6.0)
+        self.assertEqual(W.SERVICES["sha256"]["serve_per_b"], 11.5)
+        self.assertEqual(W.SERVICES["copy"]["serve_per_b"], 2.06)
+        self.assertEqual(W.SERVICES["copy"]["serve_setup"], 131)
+        self.assertEqual(W.SERVICES["read"]["serve_setup"], 200)
+
+    def test_cost_arithmetic(self):
+        self.assertAlmostEqual(W.serve_cycles("crc32", 512), 200 + 6.0 * 512)
+        self.assertAlmostEqual(W.serve_cycles("crc32", 512, 0.5),
+                               0.5 * (200 + 6.0 * 512))
+        self.assertAlmostEqual(W.serve_cycles("copy", 4096),
+                               131 + 2.06 * 4096)
+        self.assertAlmostEqual(W.exec_cycles("crc32", 4096), 8192.0)
+        self.assertAlmostEqual(W.exec_cycles("sha256", 4096), 16384.0)
+        self.assertAlmostEqual(W.sw_cycles("crc32", 1528), 20.0 * 1528)
+        self.assertAlmostEqual(W.sw_cycles("sha256", 4096), 64.0 * 4096)
+        self.assertAlmostEqual(W.sw_cycles("copy", 100), 15.0 * 100 + 177.0)
+
+    def test_digest_services_are_precomputable(self):
+        for svc in W.Predictor.DIGEST_SERVICES:
+            self.assertIn(svc, W.SERVICES)
+
+
+class TestCorpus(unittest.TestCase):
+    def test_measured_window_totals_are_pinned(self):
+        expected = {
+            "rgrep": 14532551, "bsort": 11188553, "awk": 14473542,
+            "tar-cf": 11515767, "tar-tf": 10310340,
+            "sha256sum": 24542542, "cksum": 12321516, "lsx": 10078675,
+            "df": 5134145, "diff": 3489164,
+        }
+        got = {w[0]: w[2] for w in W.WINDOWS}
+        self.assertEqual(got, expected)
+
+    def test_corpus_totals(self):
+        self.assertEqual(W.CORPUS_TOTAL, 117586795)
+        self.assertEqual(W.A2_1631_SEVEN_WINDOW_TOTAL, 98884811)
+        seven = sum(w[2] for w in W.WINDOWS[:7])
+        self.assertEqual(seven, W.A2_1631_SEVEN_WINDOW_TOTAL)
+
+    def test_ten_windows_in_measured_order(self):
+        tools = [w[0] for w in W.WINDOWS]
+        self.assertEqual(tools, ["rgrep", "bsort", "awk", "tar-cf", "tar-tf",
+                                 "sha256sum", "cksum", "lsx", "df", "diff"])
+        self.assertEqual(len(set(tools)), len(tools))
+
+    def test_every_window_has_provenance(self):
+        for tool, cmd, _, prov in W.WINDOWS:
+            self.assertTrue(prov.startswith("A2-1631") or
+                            prov.startswith("A2-1618"), prov)
+            self.assertTrue(cmd)
+
+    def test_baseline_reconstructs_every_measured_window(self):
+        for wl in W.build_corpus():
+            self.assertAlmostEqual(W.baseline_cycles(wl), wl.measured,
+                                   delta=1e-6, msg=wl.tool)
+
+    def test_budget_shares_and_budgets(self):
+        for wl in W.build_corpus():
+            read_share, copy_share = W.BUDGET_SHARES[wl.tool]
+            self.assertLessEqual(read_share + copy_share, 1.0)
+            self.assertGreaterEqual(wl.guest_only, 0.0, wl.tool)
+            read_bytes = sum(s.size for s in wl.steps if s.service == "read")
+            if read_bytes:
+                self.assertAlmostEqual(wl.read_cpu, read_share * wl.measured,
+                                       delta=1e-6)
+                self.assertAlmostEqual(
+                    sum(s.cycles for s in wl.steps if s.service == "read"),
+                    wl.read_cpu, delta=1e-6)
+            else:
+                self.assertEqual(wl.read_cpu, 0.0)
+            copy_bytes = sum(s.size for s in wl.steps if s.service == "copy")
+            if copy_bytes:
+                self.assertAlmostEqual(wl.copy_cpu, copy_share * wl.measured,
+                                       delta=1e-6)
+
+    def test_measured_fixture_sizes(self):
+        self.assertEqual(W.CONTENT_SIZES[W.W64], 1528)
+        self.assertEqual(W.CONTENT_SIZES[W.R512], 512)
+        self.assertEqual(W.CONTENT_SIZES[W.R4K], 4096)
+        self.assertEqual(W.W3TAR_BYTES, 512 + 512 + 1528)
+
+    def test_demand_inventory(self):
+        per = {}
+        total = 0
+        for wl in W.build_corpus():
+            n = len([s for s in wl.steps if s.is_demand])
+            per[wl.tool] = n
+            total += n
+        self.assertEqual(total, 21)
+        self.assertEqual(per, {"rgrep": 1, "bsort": 1, "awk": 1, "tar-cf": 3,
+                               "tar-tf": 2, "sha256sum": 4, "cksum": 6,
+                               "lsx": 1, "df": 0, "diff": 2})
+
+    def test_service_inventory(self):
+        kinds = {}
+        for wl in W.build_corpus():
+            for st in wl.steps:
+                if st.service:
+                    kinds[st.service] = kinds.get(st.service, 0) + 1
+        self.assertEqual(kinds, {"read": 13, "copy": 2, "crc32": 4,
+                                 "sha256": 2})
+
+    def test_corpus_build_is_deterministic(self):
+        a = [digest([s.to_json() for s in wl.steps])
+             for wl in W.build_corpus()]
+        b = [digest([s.to_json() for s in wl.steps])
+             for wl in W.build_corpus()]
+        self.assertEqual(a, b)
+
+    def test_guest_only_is_placed_after_the_chain(self):
+        for wl in W.build_corpus():
+            self.assertEqual(wl.steps[-1].symbol, ("GUEST", "guest-only work"))
+            self.assertAlmostEqual(wl.steps[-1].cycles, wl.guest_only,
+                                   delta=1e-6, msg=wl.tool)
+
+
+class TestStrategies(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workloads = W.build_corpus()
+
+    def summary(self, cls, rounds=1, **kw):
+        st = W.replay_one(cls, self.workloads, rounds, **kw)
+        return st, W.summarize(st, self.workloads, rounds)
+
+    def test_reactive_cold(self):
+        st, r = self.summary(W.Reactive)
+        self.assertAlmostEqual(r["net_saved"], r["baseline"] - r["guest"],
+                               delta=1e-3)
+        self.assertGreater(r["net_saved"], 0)
+        self.assertEqual(r["ready"], 0)
+        self.assertEqual(r["ready_pct"], 0.0)
+        self.assertEqual(r["hits"], 0)
+        self.assertEqual(r["demands"], 21)
+        self.assertEqual(r["speculations"], 0)
+        self.assertEqual(r["mispredicts"], 0)
+
+    def test_reactive_saves_on_copy_and_digest_only(self):
+        _, r = self.summary(W.Reactive)
+        saved = {x["tool"]: x["saved"] for x in r["per_workload"]}
+        for tool in ("rgrep", "bsort", "awk", "lsx", "df", "diff"):
+            self.assertEqual(saved[tool], 0.0, tool)
+        for tool in ("tar-cf", "tar-tf", "sha256sum", "cksum"):
+            self.assertGreater(saved[tool], 0.0, tool)
+
+    def test_memo_cold_serves_shadow_reads(self):
+        st, r = self.summary(W.Memo)
+        self.assertEqual(r["speculations"], 0)
+        self.assertGreater(r["hits"], 0)
+        self.assertEqual(r["demands"], 21)
+        self.assertAlmostEqual(r["net_saved"], r["baseline"] - r["guest"])
+        # every saved cycle is accounted by kind
+        self.assertAlmostEqual(sum(r["saved_by_kind"].values()),
+                               r["net_saved"], delta=1e-6)
+
+    def test_memo_zero_benefit_workload(self):
+        _, r = self.summary(W.Memo)
+        saved = {x["tool"]: x["saved"] for x in r["per_workload"]}
+        self.assertEqual(saved["df"], 0.0)
+        self.assertEqual(saved["rgrep"], 0.0)     # first read, no reuse
+        self.assertGreater(saved["awk"], 0.0)     # second read of w64.txt
+
+    def test_predictor_cold_start_has_no_speculation(self):
+        st, r = self.summary(W.Predictor)
+        self.assertEqual(r["speculations"], 0)
+        self.assertEqual(r["mispredicts"], 0)
+        self.assertEqual(r["wasted"], 0.0)
+        self.assertEqual(r["ready"], r["hits"])
+
+    def test_predictor_primed_anticipates_digests(self):
+        st, r = self.summary(W.Predictor, prime=1)
+        self.assertEqual(r["speculations"], 6)
+        self.assertGreater(r["hits"], 8)
+        self.assertEqual(r["mispredicts"], 0)
+        self.assertEqual(r["late"], 0)
+        self.assertAlmostEqual(r["ready_pct"],
+                               100.0 * r["ready"] / r["demands"], delta=1e-3)
+        self.assertGreater(r["ready_pct"], 60.0)
+
+    def test_predictor_accounting_identity_with_speculation(self):
+        st, r = self.summary(W.Predictor, prime=1)
+        expect = (sum(r["saved_by_kind"].values())
+                  - W.MODEL["spec_submit_cycles"] * r["speculations"])
+        self.assertAlmostEqual(r["net_saved"], expect, delta=1e-6)
+
+    def test_predictor_beats_memo_with_warm_table(self):
+        _, memo = self.summary(W.Memo)
+        _, pred = self.summary(W.Predictor, prime=1)
+        self.assertGreater(pred["net_saved"], memo["net_saved"])
+        self.assertGreater(pred["ready_pct"], memo["ready_pct"])
+
+    def test_predictor_learning_across_rounds(self):
+        _, r1 = self.summary(W.Predictor, rounds=1)
+        _, r2 = self.summary(W.Predictor, rounds=2)
+        self.assertEqual(r1["speculations"], 0)
+        self.assertEqual(r2["speculations"], 6)
+        _, r3 = self.summary(W.Predictor, rounds=3)
+        self.assertEqual(r3["speculations"], 12)
+        self.assertGreater(r3["net_saved"], r2["net_saved"])
+
+    def test_predictor_lookahead_bounds(self):
+        st1 = W.replay_one(W.Predictor, self.workloads, 1, prime=1, lookahead=1)
+        r1 = W.summarize(st1, self.workloads, 1)
+        st10 = W.replay_one(W.Predictor, self.workloads, 1, prime=1,
+                            lookahead=10)
+        r10 = W.summarize(st10, self.workloads, 1)
+        self.assertLessEqual(r1["speculations"], r10["speculations"])
+        self.assertEqual(r10["speculations"], 6)
+        self.assertGreaterEqual(r10["ready_pct"], r1["ready_pct"])
+
+    def test_predictor_learn_off_disables_prediction(self):
+        st = W.replay_one(W.Predictor, self.workloads, 2, learn=False)
+        r = W.summarize(st, self.workloads, 2)
+        self.assertEqual(r["speculations"], 0)
+        self.assertEqual(r["mispredicts"], 0)
+
+    def test_predictor_theta_above_one_disables_prediction(self):
+        st = W.replay_one(W.Predictor, self.workloads, 1, prime=1, theta=1.1)
+        r = W.summarize(st, self.workloads, 1)
+        self.assertEqual(r["speculations"], 0)
+
+    def test_all_strategies_never_lose_cycles(self):
+        for cls in (W.Reactive, W.Memo, W.Predictor):
+            for kw in ({}, {"prime": 1}):
+                if cls is not W.Predictor and kw:
+                    continue
+                st = W.replay_one(cls, self.workloads, 2, **kw)
+                r = W.summarize(st, self.workloads, 2)
+                self.assertGreaterEqual(r["net_saved"], 0.0, cls.name)
+                self.assertLessEqual(r["guest"], r["baseline"])
+
+    def test_zero_benefit_workload_all_strategies(self):
+        for cls in (W.Reactive, W.Memo, W.Predictor):
+            st = W.replay_one(cls, self.workloads, 1, prime=1) \
+                if cls is W.Predictor else W.replay_one(cls, self.workloads, 1)
+            saved = {x["tool"]: x["saved"] for x in st.per_workload}
+            self.assertEqual(saved["df"], 0.0, cls.name)
+
+    def test_determinism_of_every_strategy(self):
+        for cls in (W.Reactive, W.Memo, W.Predictor):
+            kw = {"prime": 1} if cls is W.Predictor else {}
+            a = W.summarize(W.replay_one(cls, self.workloads, 2, **kw),
+                            self.workloads, 2)
+            b = W.summarize(W.replay_one(cls, self.workloads, 2, **kw),
+                            self.workloads, 2)
+            self.assertEqual(digest(a), digest(b), cls.name)
+
+    def test_memo_capacity_evicts_oldest(self):
+        st = W.Memo(capacity=2)
+        st._insert(("crc32", "a", 1))
+        st._insert(("crc32", "b", 1))
+        st._insert(("crc32", "c", 1))
+        self.assertEqual(len(st.results), 2)
+        self.assertNotIn(("crc32", "a", 1), st.results)
+        self.assertIn(("crc32", "c", 1), st.results)
+
+    def test_predictor_queue_depth_is_bounded(self):
+        st = W.Predictor()
+        made = 0
+        for i in range(W.MODEL["queue_depth"] + 3):
+            if st._new_speculation("crc32", "f%d" % i, 64, None):
+                made += 1
+        self.assertEqual(made, W.MODEL["queue_depth"])
+        self.assertEqual(st.refused, 3)
+        self.assertEqual(len(st.pending), W.MODEL["queue_depth"])
+
+
+def syn_chain(tool, service, size=100, read_cycles=100000):
+    """A minimal synthetic service chain for misprediction tests."""
+    w = W.Workload(tool, "synthetic", 200000, "test")
+    w.steps = [
+        W.Step("marker", ("RUN", tool)),
+        W.Step("marker", ("OPEN", "X"), content="X"),
+        W.Step("bus_read", ("READ", "X"), content="X", service="read",
+               size=size, cycles=read_cycles),
+        W.Step("marker", ("DEMAND", service, "X"), content="X",
+               service=service, size=size, cycles=W.sw_cycles(service, size)),
+        W.Step("marker", ("CLOSE", "X"), content="X"),
+    ]
+    w.guest_only = w.measured - read_cycles - W.sw_cycles(service, size)
+    w.steps.append(W.Step("marker", ("GUEST", "tail"), cycles=w.guest_only))
+    return w
+
+
+class TestMisprediction(unittest.TestCase):
+    def test_drifted_chain_mispredicts_and_pays(self):
+        clean = [syn_chain("toolA", "crc32")]
+        drift = [syn_chain("toolA", "sha256")]
+        st = W.Predictor()
+        st.prime(clean, 1)
+        st.hist = []
+        for wl in drift:
+            st.begin_workload(wl)
+            for step in wl.steps:
+                ev = W.ObservableEvent(step.kind, step.symbol, t=st.t,
+                                       service=step.service,
+                                       content=step.content, size=step.size)
+                st.observe(ev)
+                if step.service == "read":
+                    W.begin_stream(st, step.content, st.t)
+                if step.is_demand:
+                    st.handle(step)
+                else:
+                    st.charge(step.cycles)
+                if step.content and step.kind in ("bus_read", "bus_write"):
+                    st.shadow.add(step.content)
+                W.settle_pending(st, st.t)
+            W.flush_pending(st)
+            st.end_workload(0)
+        self.assertEqual(st.speculations, 1)
+        self.assertEqual(st.mispredicts, 1)
+        self.assertAlmostEqual(st.wasted, W.MODEL["spec_submit_cycles"])
+        self.assertEqual(st.hits, 0)
+        # guest-only tail + read + spec marker + reactive sha256 fallback
+        expect = (93600 + 100000 + W.MODEL["spec_submit_cycles"]
+                  + W.MODEL["submit_cycles"]
+                  + W.serve_cycles("sha256", 100)
+                  + W.exec_cycles("sha256", 100)
+                  + W.MODEL["readback_cycles"])
+        self.assertAlmostEqual(st.guest_cycles, expect, delta=1e-6)
+
+    def test_matching_chain_is_ready_and_cheaper(self):
+        clean = [syn_chain("toolA", "crc32")]
+        st = W.Predictor()
+        st.prime(clean, 1)
+        st.hist = []
+        for wl in clean:
+            st.begin_workload(wl)
+            for step in wl.steps:
+                ev = W.ObservableEvent(step.kind, step.symbol, t=st.t,
+                                       service=step.service,
+                                       content=step.content, size=step.size)
+                st.observe(ev)
+                if step.service == "read":
+                    W.begin_stream(st, step.content, st.t)
+                if step.is_demand:
+                    st.handle(step)
+                else:
+                    st.charge(step.cycles)
+                if step.content and step.kind in ("bus_read", "bus_write"):
+                    st.shadow.add(step.content)
+                W.settle_pending(st, st.t)
+            W.flush_pending(st)
+            st.end_workload(0)
+        self.assertEqual(st.speculations, 1)
+        self.assertEqual(st.mispredicts, 0)
+        self.assertEqual(st.hits, 1)
+        # guest-only tail + read + ready spec submit + readback
+        self.assertAlmostEqual(st.guest_cycles,
+                               98000 + 100000
+                               + W.MODEL["spec_submit_cycles"]
+                               + W.MODEL["readback_cycles"], delta=1e-6)
+
+    def test_chain_scoped_table_does_not_leak_between_tools(self):
+        st = W.Predictor()
+        st.prime([syn_chain("toolA", "crc32")], 1)
+        wb = syn_chain("toolB", "crc32")
+        st.hist = []
+        begun = False
+        for step in wb.steps:
+            if not begun:
+                st.begin_workload(wb)
+                begun = True
+            ev = W.ObservableEvent(step.kind, step.symbol, t=st.t,
+                                   service=step.service,
+                                   content=step.content, size=step.size)
+            st.observe(ev)
+            if step.service == "read":
+                W.begin_stream(st, step.content, st.t)
+            if step.is_demand:
+                st.handle(step)
+            else:
+                st.charge(step.cycles)
+            if step.content and step.kind in ("bus_read", "bus_write"):
+                st.shadow.add(step.content)
+            W.settle_pending(st, st.t)
+        W.flush_pending(st)
+        # toolB's chain was never learned: nothing may be speculated
+        self.assertEqual(st.speculations, 0)
+
+
+class TestCLI(unittest.TestCase):
+    def test_list(self):
+        p = run_cli("--list")
+        self.assertEqual(p.returncode, 0)
+        lines = [l for l in p.stdout.strip().split("\n") if l]
+        self.assertEqual(len(lines), 10)
+        self.assertIn("sha256sum", p.stdout)
+        self.assertIn("A2-1631 w5", p.stdout)
+
+    def test_help(self):
+        p = run_cli("--help")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("masked", p.stdout.lower())
+
+    def test_replay_json(self):
+        p = run_cli("--replay", "--json", "--prime", "1")
+        self.assertEqual(p.returncode, 0)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["corpus_total"], W.CORPUS_TOTAL)
+        self.assertEqual(data["rounds"], 1)
+        self.assertEqual(data["prime"], 1)
+        names = [r["strategy"] for r in data["results"]]
+        self.assertEqual(names, ["reactive", "memo", "predictor"])
+        for r in data["results"]:
+            self.assertAlmostEqual(r["net_saved"],
+                                   r["baseline"] - r["guest"], delta=1e-6)
+            self.assertEqual(len(r["per_workload"]), 10)
+
+    def test_strategy_filter(self):
+        p = run_cli("--replay", "--json", "--strategy", "memo")
+        data = json.loads(p.stdout)
+        self.assertEqual([r["strategy"] for r in data["results"]], ["memo"])
+
+    def test_rounds_scale_baseline(self):
+        p = run_cli("--replay", "--json", "--rounds", "2")
+        data = json.loads(p.stdout)
+        for r in data["results"]:
+            self.assertEqual(r["baseline"], 2 * W.CORPUS_TOTAL)
+
+    def test_sensitivity(self):
+        p = run_cli("--sensitivity")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("break-even sensitivity", p.stdout)
+        self.assertIn("chain drift", p.stdout)
+        self.assertIn("predictor", p.stdout)
+
+    def test_replay_deterministic_x2(self):
+        a = run_cli("--replay", "--json", "--prime", "1", "--rounds", "2")
+        b = run_cli("--replay", "--json", "--prime", "1", "--rounds", "2")
+        self.assertEqual(a.returncode, 0)
+        self.assertEqual(b.returncode, 0)
+        self.assertEqual(a.stdout, b.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
