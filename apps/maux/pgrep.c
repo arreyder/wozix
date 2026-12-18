@@ -73,25 +73,62 @@ int main(int argc, char **argv)
         tf_puts(2, "pgrep: process table unavailable\n");
         return 2;
     }
-    for (i = 0; i < MAUX_PCB_MAX; i++) {
-        struct maux_pstat st;
+    /* A2-1792: in name mode a match implies the pattern occurs in cmd
+     * (the name is a substring of it), so strstr(cmd, pat) gates the
+     * pg_name extraction + match; in -f mode the name is extracted
+     * only when -l prints it.  Hit lines are buffered and written in
+     * blocks instead of four tf_ calls (four writes) per hit. */
+    {
+        static char obuf[512];
+        unsigned olen = 0;
 
-        if (maux_pstat((unsigned char)i, &st) < 0 || st.state == MAUX_PCB_UNUSED)
-            continue;
-        if ((int)st.pid == getpid())
-            continue;
-        if (maux_pstat_cmd((unsigned char)i, cmd, sizeof cmd) < 0)
-            continue;
-        pg_name(cmd, name, sizeof name);
-        if (pg_match(fflag ? cmd : name, pat, xflag)) {
-            tf_u32(1, st.pid);
-            if (lflag) {
-                tf_putc(1, ' ');
-                tf_puts(1, fflag ? cmd : name);
+        for (i = 0; i < MAUX_PCB_MAX; i++) {
+            struct maux_pstat st;
+            const char *what;
+            unsigned v, dn, tn;
+            char dig[4];
+
+            if (maux_pstat((unsigned char)i, &st) < 0 || st.state == MAUX_PCB_UNUSED)
+                continue;
+            if ((int)st.pid == getpid())
+                continue;
+            if (maux_pstat_cmd((unsigned char)i, cmd, sizeof cmd) < 0)
+                continue;
+            if (fflag) {
+                if (!pg_match(cmd, pat, xflag))
+                    continue;
+                what = cmd;
+            } else {
+                if (!strstr(cmd, pat))
+                    continue;
+                pg_name(cmd, name, sizeof name);
+                if (!pg_match(name, pat, xflag))
+                    continue;
+                what = name;
             }
-            tf_nl(1);
-            hits++;
+            if (olen > sizeof obuf - 128) {
+                (void)!write(1, obuf, olen);
+                olen = 0;
+            }
+            v = st.pid;
+            dn = 0;
+            do {
+                dig[dn++] = (char)('0' + (int)(v % 10u));
+                v /= 10u;
+            } while (v);
+            while (dn)
+                obuf[olen++] = dig[--dn];
+            if (lflag) {
+                obuf[olen++] = ' ';
+                tn = (unsigned)strlen(what);
+                memcpy(obuf + olen, what, tn);
+                olen += tn;
+            }
+            obuf[olen++] = '\n';
+            ++hits;
         }
+        if (olen)
+            (void)!write(1, obuf, olen);
     }
     return hits ? 0 : 1;
 }

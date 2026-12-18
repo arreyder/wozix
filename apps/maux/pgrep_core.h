@@ -46,6 +46,8 @@ static inline int pg_match(const char *text, const char *pat, int xflag)
     if (xflag)
         return strcmp(text, pat) == 0;
     for (i = 0; text[i]; i++) {
+        if (text[i] != pat[0])    /* A2-1792: skip the inner scan cheaply */
+            continue;
         for (j = 0; pat[j] && text[i + j] == pat[j]; j++)
             ;
         if (!pat[j])

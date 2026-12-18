@@ -1267,6 +1267,311 @@ static void d_workload(unsigned rounds)
 }
 """, [])
 
+# ---------------------------------------------------- ed (A2-1792) -----
+WORKLOADS['ed'] = ("""
+#include <unistd.h>
+
+static unsigned char e_out[8192];
+static volatile unsigned char *e_sink;
+static unsigned char e_fix[4096];
+static unsigned long e_len, e_fixlen, e_writes, e_reads, e_ret;
+
+static void e_capture(const unsigned char *q, size_t n)
+{
+    ++e_writes;
+    if (e_len < sizeof e_out) {
+        size_t room = sizeof e_out - (size_t)e_len;
+        memcpy(e_out + (size_t)e_len, q, n < room ? n : room);
+    }
+    e_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    e_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    (void)fd; (void)p; (void)n;
+    ++e_reads;
+    return 0;
+}
+
+static void e_workload(unsigned rounds)
+{
+    unsigned r;
+    unsigned long p = 0, st = 246353UL;
+    if (!nlines) {
+        while (p < sizeof e_fix - 48) {
+            unsigned j, ll = 16u + (unsigned char)(st >> 8) % 24u;
+            int has;
+            st = st * 1103515245u + 12345UL;
+            has = (p % 5 < 2);
+            if (has) {
+                const char *w = "the needle here ";
+                for (j = 0; w[j]; ++j)
+                    e_fix[p++] = (unsigned char)w[j];
+            }
+            for (j = 0; j < ll; ++j) {
+                st = st * 1103515245u + 12345UL;
+                e_fix[p++] = (unsigned char)('a' + (unsigned char)(st >> 16) % 26u);
+            }
+            if (has && (p % 3 == 0)) {
+                const char *w = " needle again";
+                for (j = 0; w[j]; ++j)
+                    e_fix[p++] = (unsigned char)w[j];
+            }
+            e_fix[p++] = '\\n';
+        }
+        e_fixlen = p;
+        (void)insert_file_lines_norm((const char *)e_fix, (int)e_fixlen, 0);
+    }
+    for (r = 0; r < rounds; ++r) {
+        int i;
+        const char *old = (r & 1) ? "NEEDLE" : "needle";
+        const char *nw = (r & 1) ? "needle" : "NEEDLE";
+        for (i = 1; i <= nlines; ++i) {
+            e_ret += (unsigned long)(substitute_line(i, old, 6, nw, 1) > 0);
+            print_line(i, 0);
+        }
+    }
+    e_sink = e_out;
+    __asm__ volatile("" ::: "memory");
+    if (e_len)
+        e_ret += (unsigned long)e_sink[(e_len < sizeof e_out ? e_len : sizeof e_out) - 1];
+}
+""", [])
+
+# ------------------------------------------------- pgrep (A2-1792) -----
+WORKLOADS['pgrep'] = ("""
+#include <unistd.h>
+#include <kstat.h>
+
+static unsigned char p_out[8192];
+static volatile unsigned char *p_sink;
+static unsigned long p_len, p_writes, p_ret;
+static char p_a0[] = "pgrep", p_al[] = "-l", p_af[] = "-f", p_ax[] = "-x";
+static char p_pat[] = "needle";
+static char *p_vl[] = { p_a0, p_al, p_pat, 0 };
+static char *p_vf[] = { p_a0, p_af, p_pat, 0 };
+static char *p_vx[] = { p_a0, p_ax, p_pat, 0 };
+static const char *p_cmds[MAUX_PCB_MAX];
+
+static void p_capture(const unsigned char *q, size_t n)
+{
+    ++p_writes;
+    if (p_len < sizeof p_out) {
+        size_t room = sizeof p_out - (size_t)p_len;
+        memcpy(p_out + (size_t)p_len, q, n < room ? n : room);
+    }
+    p_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    p_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    (void)fd; (void)p; (void)n;
+    return 0;
+}
+
+int getpid(void) { return 200; }
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if (slot >= MAUX_PCB_MAX)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (!p_cmds[slot]) {
+        out->state = MAUX_PCB_UNUSED;
+        return 0;
+    }
+    out->state = 1;
+    out->pid = (unsigned char)(40 + slot);
+    return 0;
+}
+
+int maux_pstat_cmd(unsigned char slot, char *buf, unsigned cap)
+{
+    const char *s;
+    unsigned i = 0;
+    if (slot >= MAUX_PCB_MAX || !p_cmds[slot])
+        return -1;
+    s = p_cmds[slot];
+    while (s[i] && i + 1 < cap) {
+        buf[i] = s[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+static void p_workload(unsigned rounds)
+{
+    unsigned r;
+    int i;
+    if (!p_cmds[1]) {
+        p_cmds[1] = "/usr/bin/needle-svc -f";
+        p_cmds[2] = "needle";
+        p_cmds[3] = "/bin/sh needle";
+        p_cmds[4] = "othertool";
+        p_cmds[5] = "NEEDLE";
+        p_cmds[6] = "/usr/sbin/haystack";
+        p_cmds[7] = "needleworker --fast";
+        p_cmds[8] = "sleep 100";
+        p_cmds[9] = "/opt/needle/bin/run";
+        for (i = 10; i < 40; ++i)
+            p_cmds[i] = (i % 3 == 0) ? "/usr/bin/needle-d"
+                        : (i % 3 == 1) ? "daemon" : "myneedleapp";
+        p_cmds[40] = "init";
+        p_cmds[41] = "pgrep needle";
+    }
+    for (r = 0; r < rounds; ++r) {
+        char **v = (r % 3 == 0) ? p_vl : ((r % 3 == 1) ? p_vf : p_vx);
+        p_ret += (unsigned long)(pgrep_prod_main(3, v) == 0);
+    }
+    p_sink = p_out;
+    __asm__ volatile("" ::: "memory");
+    if (p_len)
+        p_ret += (unsigned long)p_sink[(p_len < sizeof p_out ? p_len : sizeof p_out) - 1];
+}
+""", [])
+
+# -------------------------------------------------- wall (A2-1792) -----
+WORKLOADS['wall'] = ("""
+#include <unistd.h>
+#include <pwd.h>
+#include <kstat.h>
+
+static unsigned char w_out[8192];
+static volatile unsigned char *w_sink;
+static unsigned char w_fix[512];
+static unsigned char w_utmp[64];
+static unsigned long w_len, w_fixlen, w_pos, w_upos, w_writes, w_reads, w_ret;
+static char w_a0[] = "wall";
+static char *w_v[] = { w_a0, 0 };
+static struct passwd w_pw;
+
+static void w_capture(const unsigned char *q, size_t n)
+{
+    ++w_writes;
+    if (w_len < sizeof w_out) {
+        size_t room = sizeof w_out - (size_t)w_len;
+        memcpy(w_out + (size_t)w_len, q, n < room ? n : room);
+    }
+    w_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    w_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    ++w_reads;
+    if (fd == 42) {
+        size_t avail = sizeof w_utmp - (size_t)w_upos;
+        if (n > avail)
+            n = avail;
+        memcpy(q, w_utmp + w_upos, n);
+        w_upos += n;
+        return (ssize_t)n;
+    }
+    if (w_pos >= w_fixlen)
+        return 0;
+    {
+        size_t avail = (size_t)(w_fixlen - w_pos);
+        if (n > avail)
+            n = avail;
+        memcpy(q, w_fix + w_pos, n);
+        w_pos += n;
+        return (ssize_t)n;
+    }
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)path; (void)flags;
+    w_upos = 0;
+    return 42;
+}
+
+int close(int fd) { (void)fd; return 0; }
+
+uid_t getuid(void) { return 0; }
+
+struct passwd *getpwuid(uid_t uid)
+{
+    (void)uid;
+    memset(&w_pw, 0, sizeof w_pw);
+    w_pw.pw_name = "root";
+    return &w_pw;
+}
+
+int maux_fdstat(int fd) { (void)fd; return 0x80; }
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    (void)slot;
+    memset(out, 0, sizeof *out);
+    out->state = 1;
+    out->pid = 50;
+    return 0;
+}
+
+static void w_workload(unsigned rounds)
+{
+    unsigned r;
+    unsigned long p = 0, st = 987654321UL;
+    if (!w_fixlen) {
+        struct utmp_ent e;
+        while (p < 300) {
+            unsigned j, ll = 10u + (unsigned char)(st >> 8) % 30u;
+            st = st * 1103515245u + 12345UL;
+            for (j = 0; j < ll && p < 300; ++j) {
+                st = st * 1103515245u + 12345UL;
+                w_fix[p++] = (unsigned char)('a' + (unsigned char)(st >> 16) % 26u);
+            }
+            if (p < 300)
+                w_fix[p++] = '\\n';
+        }
+        w_fixlen = p;
+        memset(&e, 0, sizeof e);
+        e.type = 1; e.pid = 50;
+        strcpy(e.line, "tty2");
+        strcpy(e.user, "alice");
+        ut_encode(&e, w_utmp);
+        memset(&e, 0, sizeof e);
+        e.type = 1; e.pid = 51;
+        strcpy(e.line, "tty3");
+        strcpy(e.user, "bob");
+        e.nomsg = 1;
+        ut_encode(&e, w_utmp + 32);
+    }
+    for (r = 0; r < rounds; ++r) {
+        w_pos = 0;
+        w_ret += (unsigned long)(wall_prod_main(1, w_v) == 0);
+    }
+    w_sink = w_out;
+    __asm__ volatile("" ::: "memory");
+    if (w_len)
+        w_ret += (unsigned long)w_sink[(w_len < sizeof w_out ? w_len : sizeof w_out) - 1];
+}
+""", [])
+
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
@@ -1283,12 +1588,16 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'free': ['f_len', 'f_writes', 'f_ret', 'f_out'],
         'bc': ['c_len', 'c_writes', 'c_ret', 'c_out'],
         'lsblk': ['k_len', 'k_writes', 'k_ret', 'k_out'],
-        'dmesg': ['m_len', 'm_writes', 'm_reads', 'm_ret', 'm_out']}
+        'dmesg': ['m_len', 'm_writes', 'm_reads', 'm_ret', 'm_out'],
+        'ed': ['e_len', 'e_writes', 'e_ret', 'e_out'],
+        'pgrep': ['p_len', 'p_writes', 'p_ret', 'p_out'],
+        'wall': ['w_len', 'w_writes', 'w_reads', 'w_ret', 'w_out']}
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
              'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192,
-             'k_out': 4096, 'm_out': 8192}
+             'k_out': 4096, 'm_out': 8192, 'e_out': 8192, 'p_out': 8192,
+             'w_out': 8192}
 
 
 def symbols(elf):
@@ -1363,7 +1672,7 @@ def run(binary, tool, tmp):
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
-             'free', 'bc', 'lsblk', 'dmesg']
+             'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -1398,7 +1707,8 @@ def main():
                                 'b_writes', 'g_writes', 'd_writes',
                                 'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads',
                                 'q_writes', 'x_writes', 'r_writes', 'f_writes', 'c_writes',
-                                'k_writes', 'm_writes', 'm_reads'))
+                                'k_writes', 'm_writes', 'm_reads', 'e_writes',
+                                'p_writes', 'w_writes', 'w_reads'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '
