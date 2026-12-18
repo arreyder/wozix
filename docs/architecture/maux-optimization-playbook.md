@@ -100,6 +100,9 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 78 | **bc: raw fd input + tinyfmt diagnostics (drop stdio/`fopen`)** | HOST | A2-1822 HOST a2emu65 x2 (`bc` core workload, `output=same`): `bc.bin` 35,751 -> **26,686 B** (**-9,065 B, -25.4%**; stdio's `fopen`/`fgets`/`fprintf` pull-in gone), soft-stack room 8,684 -> **17,994 B**, `check-tool-stack` PASS.  Also fixes the real bugs: `fopen`+`fgets` read fd>=3 card files with the storage bytes (rw.c decodes fds 0-2 only) and needed guest heap (the A2-1744 class). | `apps/maux/bc.c` (`run_fd`/`rd_getc`, `tf_puts(2,...)`) | Any remaining stdio holdout: one `fopen` or `fprintf` keeps the whole pull-in; a chunk reader that decodes once per 256 B is cheaper than the library it replaces. |
 | 79 | **tree: dot-entry-aware last-child detection (connector fix, +10.1% side effect)** | HOST | A2-1822 HOST a2emu65 x2 vs `9d93d3db` (tree workload): **1,545,267 -> 1,389,042 cyc (+10.1%)**, writes 16 unchanged; the stream changes by design (nested last children now print `` `-- `` like `tree --charset=ascii`; the workload run has such entries, so `output=DIFFER` is the fix, and the 90-case host differential pins the new format).  The old raw `readdir` peek counted `.`/`..` as entries, so `last` depended on per-directory hash order and nested last children printed `|--`. | `apps/maux/tree.c` (`tr_walk`) | Any walker that peeks `readdir` for "last": skip `.`/`..` before deciding, or the connector depends on directory hash order. |
 | 80 | **lsx: multi-column default + dirent-carried kinds (no per-entry stat)** | HOST + EMU | A2-1841 HOST a2emu65 x2 vs `cb37ef38` (new /bin-sized listing workload: fake `opendir`/`readdir` + stubbed `lstat`, 16 rounds): `lsx` 27,847,251 -> 18,156,302 cyc (**-34.8%**), stream byte-identical (`x_len`/`x_out`/`x_ret` same), writes **2,848 -> 64**, per-entry lstat **2,688 -> 0**.  A plain listing defaults to column-major multi-column on a tty (`-C` forces it on a pipe; `-1`/`-l` keep one per line) with `$COLUMNS` (80 default, clamped 255) as the width; the color/recurse kind comes from the dirent (`d_type` + the ProDOS `d_ptype` exec convention), so no entry is stat'ed, and `-l`/`-i` still stat exactly once per entry.  The 512 B buffer no longer flushes per entry, so a directory leaves in directory-sized write() chunks.  `lsx.bin` 22,167 -> 26,309 B, `$BF00` room 9,837 -> 3,641 B, soft-stack frame 112 B (`list_dir`). | `apps/maux/lsx.c`, `apps/maux/lsx_core.h` (`lsx_cols`, `lsx_parse_width`, `lsx_sort_cells`) | A directory walker already receives the entry kind from `readdir`: color and recursion must use it instead of re-stat'ing every entry.  Layout math: pick the largest column count whose `ceil(n/cols)` grid fits **and render rows from the same grid the widths came from**. |
+| 81 | **cut: bulk per-line assembly (port of the A2-1833 trial)** | HOST + EMU | A2-1851 HOST a2emu65 x2 vs `5bba68de` (field-mode `cut -d: -f2` workload): 1,763,607 -> 1,460,354 cyc (**-17.2%**), stream byte-identical, reads 4 / writes 1 unchanged.  `read_line` assembles whole runs (`memchr` + `memcpy`) out of the existing 512 B decoded `rbuf` instead of storing one byte per call, and `line_room()` grows once per run behind a 0x8000 guard -- which also closes the A2-1844 16-bit `cap * 2` wrap class (`realloc(line, 0)` frees the live buffer) on this line.  22,076 B. | `apps/maux/cut.c` (`line_room`, `read_line`) | A per-byte line store is the whole reader cost on 65C02; move runs with memchr/memcpy and grow once. |
+| 82 | **paste: per-input bulk line reader (port of the A2-1837 trial)** | HOST + EMU | A2-1851 HOST a2emu65 x2 vs `5bba68de` (`paste - -` workload): 2,119,488 -> 1,748,355 cyc (**-17.5%**), stream byte-identical, reads 6 / writes 2 unchanged.  The same run-based reader per input stream (`line_room(s, need)`, `memchr`/`memcpy`) with the 0x8000 guard; one `line_room` call per run, not per byte.  18,172 B. | `apps/maux/paste.c` (`line_room`, `read_line`) | The cut reader shape applies per input stream; carry its wrap guard with it. |
+| 83 | **vmstat: 16-bit digits, shifted KiB fields, bounded row builder, strict delay/count** | HOST + EMU | A2-1851 HOST a2emu65 x2 vs `5bba68de` (fixture-driven kstat workload, 3 rows x 16 rounds): 3,632,001 -> 2,123,509 cyc (**-41.5%**), stream byte-identical, writes 80 -> 80.  `vs_u` takes a 16-bit `unsigned / 100` + `% 100` path below 0x10000 and drops the 32-bit `q * 100UL` multiply (once the workload stopped doing its own 32-bit math, the div/mul helpers were the largest libcall group: __udivmodhi4 11.5% + __udivmodsi4 6.7% + __udivsi3 6.1% + __mulsi3 5%); the four KiB memory fields use `<< 6` instead of `* 64UL`; `vs_ch` is always_inline and flushes at the buffer edge (192 B); percentages go through `vs_pct` (no `dus * 100` overflow above 42,949,672 ticks); delay/count are strictly parsed into 32-bit unsigned (atoi garbage, the 16-bit count wrap and the sleep() 16-bit bound), and `-h`/`--help` plus tinyfmt diagnostics remove stdio (15,337 -> **14,042 B**, 0 printf symbols). | `apps/maux/vmstat.c` | Pair-table digits are the cost: 16-bit divmod for the common case, shift instead of a 32-bit multiply for KiB fields, and validate numeric args instead of atoi. |
 
 † #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
@@ -1419,6 +1422,40 @@ width/parity based for that reason.
 **Gates.**  `check-tool-stack` PASS x2 (lsx frame 112 B, room 3,641 B); `test-65c02-code.sh
 --built` PASS x2; `check-cli-help.py` PASS; bench x2 byte-identical; `git diff --stat
 cb37ef38 -- os/` empty.  `lsx.bin` 26,309 B.
+
+| vmstat further micro-trials (A2-1851) | HOST | **Not attempted after the retained win:** the post-change profile of the fixture workload is `vs_u` 29.4% (16-bit divmod already), `vs_ch` 15.0% (now always_inline), harness `__bss_size`/`__memset` 16.6% and stub `memcpy` 7.7%; the tool-side remainder is the 32-bit path for the two counter fields above 0xFFFF, which needs a 3-digit pair table to move -- below the bar once the harness overhead is subtracted. | A2-1851 profile |
+
+### A2-1851 — cut/paste bulk readers ported + vmstat 16-bit audit (HOST + EMU, agent-9)
+
+Proof-first audit off `5bba68de` (A2-1841 tip).  Two of the three tools had a **proven sibling-line
+win not present on this line**: A2-1833's cut bulk `read_line` (-17.2%) and A2-1837's paste reader
+(-17.5%) live on branches that do not descend from A2-1816's chain, and the A2-1844 16-bit
+`cap * 2` wrap fix lived on a third branch.  `git merge-base --is-ancestor` plus
+`git log --all -- apps/maux/<tool>.c` identified the state per file; the ports landed as the
+sibling sources (the reader blocks were the only diff vs this base) and the ports' own
+`line_room` 0x8000 guard covers the A2-1844 wrap class.
+
+**vmstat** needed real work.  Its bench workload was doing the 32-bit arithmetic itself
+(`v_tick * 30`, `v_tick / 3`), so the profile attributed ~58% to `__udivsi3`/`__mulsi3` that
+mostly was not vmstat; the workload now serves fixed snapshots.  The remaining profile drove the
+changes: 16-bit divmod digits for values below 0x10000, `% 100` instead of the `q * 100UL`
+multiply, `<< 6` for the four `* 64UL` KiB fields, `always_inline` on `vs_ch`, a 192-byte
+bounded row builder, an overflow-free percentage helper, strict `delay`/`count` parsing into
+32-bit unsigned (atoi silently read garbage as 0 and `(unsigned)` wrapped >65535), a usage/help
+path, and tinyfmt diagnostics replacing the last stdio pull-in (15,337 -> 14,042 B).  Bench
+-41.5%; `output=same` x2.
+
+**Tests.**  `scripts/test-a21851-tools.py` ports the A2-1844 cut/paste corpus (73 cases: ranges,
+delimiters, `-s`/`-n`, chunk boundaries, >32 KiB lines, encoded stdin and fd>=3 operands, error
+paths, `-h`) and adds 13 vmstat cases against a generated kstat/pstat/sleep harness (basic,
+zero-dt, huge 10-digit counters and >4e9-tick percentages, kstat failure, no-count, invalid
+delay/count, help).  **172 checks, 0 failures x2** (plain + ASan/UBSan), wired into
+`scripts/test-host-scripts.sh`.
+
+**Gates.**  `check-tool-stack` PASS x2 (rooms: cut 20,262 B, paste 17,619 B,
+vmstat 32,124 B); `test-65c02-code.sh --built` PASS x2; `check-cli-help` PASS
+(vmstat now participates); bench x2 byte-identical; `git diff --stat 5bba68de HEAD -- os/`
+empty.  Bins: cut 22,076 / paste 18,172 / vmstat 14,042 B.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
