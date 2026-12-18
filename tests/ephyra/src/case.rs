@@ -24703,3 +24703,82 @@ fn mutate_afr(c: &AfrCase, g: &mut Source) -> AfrCase {
 }
 pub fn afr_gen() -> impl ephyra::Gen<Value = AfrCase> { gen_afr.with_shrink(shrink_afr).with_mutate(mutate_afr).boxed() }
 pub fn afr_shrink_candidates(c: &AfrCase) -> Vec<AfrCase> { let mut v = Vec::new(); let _ = shrink_afr(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-140 (A2-1678) wbc case: WPU bus-snooped coherence contract.
+pub const WBC_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WbcInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl WbcInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WbcCase { pub inputs: Vec<WbcInput> }
+impl WbcCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WBC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 7 || i.p1 > 1 || i.p2 > 255 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 7 || i.p1 > 5 || i.p2 > 1 || i.p3 > 1 { return false; } }
+                4 => { if i.p0 > 5 || i.p1 > 1 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                6 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn wbc_witness_inputs() -> Vec<WbcInput> {
+    let mut v = Vec::new();
+    for p0 in 0..4u32 { v.push(WbcInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..8u32 { v.push(WbcInput::new(1, p0, 0, 3, 0)); v.push(WbcInput::new(1, p0, 1, 3, 0)); }
+    v.push(WbcInput::new(1, 6, 0, 71, 0)); v.push(WbcInput::new(1, 6, 0, 64, 0));
+    for p0 in 0..6u32 { v.push(WbcInput::new(2, p0, 0, 0, 0)); }
+    for (p0, p1, p2, p3) in [(3u32,0u32,0u32,0u32),(2,4,0,0),(1,4,0,0),(0,5,0,0),(3,0,1,0),(3,0,0,1),(2,0,0,1),(7,5,0,0)] { v.push(WbcInput::new(3, p0, p1, p2, p3)); }
+    for p0 in 0..6u32 { v.push(WbcInput::new(4, p0, 0, 0, 0)); v.push(WbcInput::new(4, p0, 1, 0, 0)); }
+    for p0 in 0..6u32 { v.push(WbcInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { v.push(WbcInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn wbc_input(g: &mut Source) -> WbcInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => WbcInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        1 => WbcInput::new(k, g.int(0u32..=7), g.int(0u32..=1), g.int(0u32..=63), 0),
+        2 => WbcInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        3 => WbcInput::new(k, g.int(0u32..=7), g.int(0u32..=5), g.int(0u32..=1), g.int(0u32..=1)),
+        4 => WbcInput::new(k, g.int(0u32..=5), g.int(0u32..=1), 0, 0),
+        5 => WbcInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        _ => WbcInput::new(k, g.int(0u32..=5), 0, 0, 0),
+    }
+}
+fn gen_wbc(g: &mut Source) -> WbcCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wbc_witness_inputs(); } else {
+        let n = g.int(1u32..=WBC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wbc_input(g)); }
+    }
+    inputs.truncate(WBC_MAX_INPUTS);
+    let c = WbcCase { inputs };
+    if c.in_support() { c } else { WbcCase { inputs: wbc_witness_inputs() } }
+}
+fn shrink_wbc(c: &WbcCase, visitor: &mut dyn FnMut(WbcCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WbcCase, visitor: &mut dyn FnMut(WbcCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wbc(c: &WbcCase, g: &mut Source) -> WbcCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wbc_input(g); }
+    else if m.inputs.len() < WBC_MAX_INPUTS { m.inputs.push(wbc_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wbc_gen() -> impl ephyra::Gen<Value = WbcCase> { gen_wbc.with_shrink(shrink_wbc).with_mutate(mutate_wbc).boxed() }
+pub fn wbc_shrink_candidates(c: &WbcCase) -> Vec<WbcCase> { let mut v = Vec::new(); let _ = shrink_wbc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
