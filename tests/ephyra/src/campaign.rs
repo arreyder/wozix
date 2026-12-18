@@ -150,7 +150,7 @@ use crate::case::{
     JqrCase, jqr_gen,
     Fd3Case, fd3_gen,
     Kd6Case, kd6_gen,
-    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen,
+    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2159,6 +2159,10 @@ find_arms! {
     "tar_fsck_pkill_cycle_opt_contract" => tfp_gen(), TfpCase, crate::tar_fsck_pkill_cycle_opt::run_tfp_clean;
     "woz0_ps1_profile_contract" => psc_gen(), PscCase, crate::woz0_ps1_profile::run_psc_clean;
     "wpu_output_ceiling_isolation_contract" => woc_gen(), WocCase, crate::wpu_output_ceiling_isolation::run_woc_clean;
+    "wpu_slot_addr_abi_contract" => wsa_gen(), WsaCase, crate::wpu_slot_addr_abi::run_wsa_clean;
+    "fpga_rw_polarity_observability_contract" => frp_gen(), FrpCase, crate::fpga_rw_polarity_observability::run_frp_clean;
+    "wpu_output_ceiling_boundary_isolation_contract" => wob_gen(), WobCase, crate::wpu_output_ceiling_boundary::run_wob_clean;
+    "cogs_ab_scorer_manifest_contract" => abm_gen(), AbmCase, crate::cogs_ab_scorer_manifest::run_abm_clean;
     "wpu_slot_addr_abi_contract" => wsa_gen(), WsaCase, crate::wpu_slot_addr_abi::run_wsa_clean;
     "fpga_rw_polarity_observability_contract" => frp_gen(), FrpCase, crate::fpga_rw_polarity_observability::run_frp_clean;
 }
@@ -4919,7 +4923,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 177] = [
+const SLICES: [(&str, SliceFn); 179] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5097,6 +5101,8 @@ const SLICES: [(&str, SliceFn); 177] = [
     ("wpu_output_ceiling_isolation_contract", run_woc_slice),
     ("wpu_slot_addr_abi_contract", run_wsa_slice),
     ("fpga_rw_polarity_observability_contract", run_frp_slice),
+    ("wpu_output_ceiling_boundary_isolation_contract", run_wob_slice),
+    ("cogs_ab_scorer_manifest_contract", run_abm_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -11492,6 +11498,94 @@ fn run_wsa_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("wpu_slot_addr_abi_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+
+
+fn run_wob_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WobCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_output_ceiling_boundary_isolation_contract", seed, budget), wob_gen(), |case: WobCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("wob_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_output_ceiling_boundary::run_wob_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_output_ceiling_boundary::wob_witness_case());
+    let modes = crate::wpu_output_ceiling_boundary::WOB_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_output_ceiling_boundary::run_wob(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_output_ceiling_boundary::run_wob(c, crate::wpu_output_ceiling_boundary::WobMut::Clean),
+            crate::wpu_output_ceiling_boundary::run_wob(c, crate::wpu_output_ceiling_boundary::WobMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_output_ceiling_boundary_isolation_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_abm_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<AbmCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_cogs_ab_scorer_manifest_contract", seed, budget), abm_gen(), |case: AbmCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("abm_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::cogs_ab_scorer_manifest::run_abm_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::cogs_ab_scorer_manifest::abm_witness_case());
+    let modes = crate::cogs_ab_scorer_manifest::ABM_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::cogs_ab_scorer_manifest::run_abm(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::cogs_ab_scorer_manifest::run_abm(c, crate::cogs_ab_scorer_manifest::AbmMut::Clean),
+            crate::cogs_ab_scorer_manifest::run_abm(c, crate::cogs_ab_scorer_manifest::AbmMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("cogs_ab_scorer_manifest_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
 
 fn run_frp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

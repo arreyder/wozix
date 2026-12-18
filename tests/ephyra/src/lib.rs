@@ -187,3 +187,5 @@ pub mod woz0_ps1_profile;
 pub mod wpu_output_ceiling_isolation;
 pub mod wpu_slot_addr_abi;
 pub mod fpga_rw_polarity_observability;
+pub mod wpu_output_ceiling_boundary;
+pub mod cogs_ab_scorer_manifest;

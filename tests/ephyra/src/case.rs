@@ -35,6 +35,8 @@
 //   tfp -> tar_fsck_pkill_cycle_opt_contract (A2-1815)
 //   psc -> woz0_ps1_profile_contract (A2-1830)
 //   woc -> wpu_output_ceiling_isolation_contract (A2-1830)
+//   wob -> wpu_output_ceiling_boundary_isolation_contract (A2-1843)
+//   abm -> cogs_ab_scorer_manifest_contract (A2-1843)
 //   wsa -> wpu_slot_addr_abi_contract (A2-1838)
 //   frp -> fpga_rw_polarity_observability_contract (A2-1838)
 // --------------------------------------------------------------------------
@@ -27573,3 +27575,151 @@ fn mutate_frp(c: &FrpCase, g: &mut Source) -> FrpCase {
 }
 pub fn frp_gen() -> impl ephyra::Gen<Value = FrpCase> { gen_frp.with_shrink(shrink_frp).with_mutate(mutate_frp).boxed() }
 pub fn frp_shrink_candidates(c: &FrpCase) -> Vec<FrpCase> { let mut v = Vec::new(); let _ = shrink_frp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const WOB_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WobInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl WobInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WobCase { pub inputs: Vec<WobInput> }
+impl WobCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WOB_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 3,
+                1 => i.p0 <= 2,
+                2 => i.p0 <= 1,
+                3 => i.p0 <= 1,
+                4 => i.p0 <= 1,
+                5 => i.p0 <= 1,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn wob_witness_inputs() -> Vec<WobInput> {
+    let mut v = Vec::new();
+    for p0 in 0..4u32 { v.push(WobInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(WobInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WobInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WobInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WobInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WobInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WobInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn wob_input(g: &mut Source) -> WobInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => WobInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        1 => WobInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => WobInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_wob(g: &mut Source) -> WobCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wob_witness_inputs(); } else {
+        let n = g.int(1u32..=WOB_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wob_input(g)); }
+    }
+    inputs.truncate(WOB_MAX_INPUTS);
+    let c = WobCase { inputs };
+    if c.in_support() { c } else { WobCase { inputs: wob_witness_inputs() } }
+}
+fn shrink_wob(c: &WobCase, visitor: &mut dyn FnMut(WobCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WobCase, visitor: &mut dyn FnMut(WobCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wob(c: &WobCase, g: &mut Source) -> WobCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wob_input(g); }
+    else if m.inputs.len() < WOB_MAX_INPUTS { m.inputs.push(wob_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wob_gen() -> impl ephyra::Gen<Value = WobCase> { gen_wob.with_shrink(shrink_wob).with_mutate(mutate_wob).boxed() }
+pub fn wob_shrink_candidates(c: &WobCase) -> Vec<WobCase> { let mut v = Vec::new(); let _ = shrink_wob(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const ABM_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbmInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl AbmInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbmCase { pub inputs: Vec<AbmInput> }
+impl AbmCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > ABM_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 3,
+                1 => i.p0 <= 3,
+                2 => i.p0 <= 3,
+                3 => i.p0 <= 2,
+                4 => i.p0 <= 2,
+                5 => i.p0 <= 2,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn abm_witness_inputs() -> Vec<AbmInput> {
+    let mut v = Vec::new();
+    for p0 in 0..4u32 { v.push(AbmInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(AbmInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(AbmInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(AbmInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(AbmInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(AbmInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(AbmInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn abm_input(g: &mut Source) -> AbmInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 | 1 | 2 => AbmInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        3 | 4 | 5 => AbmInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => AbmInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_abm(g: &mut Source) -> AbmCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = abm_witness_inputs(); } else {
+        let n = g.int(1u32..=ABM_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(abm_input(g)); }
+    }
+    inputs.truncate(ABM_MAX_INPUTS);
+    let c = AbmCase { inputs };
+    if c.in_support() { c } else { AbmCase { inputs: abm_witness_inputs() } }
+}
+fn shrink_abm(c: &AbmCase, visitor: &mut dyn FnMut(AbmCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: AbmCase, visitor: &mut dyn FnMut(AbmCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_abm(c: &AbmCase, g: &mut Source) -> AbmCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = abm_input(g); }
+    else if m.inputs.len() < ABM_MAX_INPUTS { m.inputs.push(abm_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn abm_gen() -> impl ephyra::Gen<Value = AbmCase> { gen_abm.with_shrink(shrink_abm).with_mutate(mutate_abm).boxed() }
+pub fn abm_shrink_candidates(c: &AbmCase) -> Vec<AbmCase> { let mut v = Vec::new(); let _ = shrink_abm(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
