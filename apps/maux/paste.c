@@ -110,6 +110,17 @@ static void parse_delim(const char *s)
 
 /* --------------------------------------------------------------- input -- */
 
+/* A2-1816: decode maux text on raw reads (bit 7 set, 0x8D/0x0D -> LF),
+ * exactly as rw.c does for fds 0-2 (A2-1782). */
+static void mx_decode(unsigned char *p, ssize_t n)
+{
+    ssize_t i;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)(p[i] & 0x7F);
+        p[i] = (unsigned char)(c == '\r' ? '\n' : c);
+    }
+}
+
 static int rf_byte(struct src *s)
 {
     struct reader *r = s->r;
@@ -117,6 +128,7 @@ static int rf_byte(struct src *s)
         ssize_t rd = read(s->fd, r->buf, sizeof r->buf);
         if (rd <= 0)
             return -1;
+        mx_decode(r->buf, rd);
         r->len = (unsigned)rd;
         r->pos = 0;
     }

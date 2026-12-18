@@ -2383,18 +2383,18 @@ static void c_workload(unsigned rounds)
 WORKLOADS['paste'] = ("""
 #include <unistd.h>
 
-static volatile unsigned char p_out[%d];
-static const unsigned char p_in[] = {%s};
-static unsigned long p_len, p_writes, p_reads, p_inpos, p_ret;
+static volatile unsigned char pa_out[%d];
+static const unsigned char pa_in[] = {%s};
+static unsigned long pa_len, pa_writes, pa_reads, pa_inpos, pa_ret;
 
 ssize_t read(int fd, void *p, size_t n)
 {
     unsigned char *q = p;
     size_t i = 0;
     (void)fd;
-    ++p_reads;
-    while (i < n && p_inpos < sizeof p_in)
-        q[i++] = p_in[p_inpos++];
+    ++pa_reads;
+    while (i < n && pa_inpos < sizeof pa_in)
+        q[i++] = pa_in[pa_inpos++];
     return (ssize_t)i;
 }
 
@@ -2403,11 +2403,11 @@ ssize_t write(int fd, const void *p, size_t n)
     const unsigned char *q = p;
     size_t i;
     (void)fd;
-    ++p_writes;
+    ++pa_writes;
     for (i = 0; i < n; ++i) {
-        if (p_len < sizeof p_out)
-            p_out[p_len] = q[i];
-        ++p_len;
+        if (pa_len < sizeof pa_out)
+            pa_out[pa_len] = q[i];
+        ++pa_len;
     }
     return (ssize_t)n;
 }
@@ -2418,8 +2418,8 @@ static char *p_v1[] = { p_a0, p_ad, p_ad, 0 };
 static void p_workload(unsigned rounds)
 {
     (void)rounds;
-    p_inpos = 0;
-    p_ret += (unsigned long)paste_prod_main(3, p_v1);
+    pa_inpos = 0;
+    pa_ret += (unsigned long)paste_prod_main(3, p_v1);
 }
 """ % (4096, _arr(PASTE_IN)), [])
 
@@ -2427,7 +2427,7 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'tr': ['t_len', 't_writes', 't_reads', 't_ret', 't_out'],
         'cut': ['c_len', 'c_writes', 'c_reads', 'c_ret', 'c_out'],
-        'paste': ['p_len', 'p_writes', 'p_reads', 'p_ret', 'p_out'],
+        'paste': ['pa_len', 'pa_writes', 'pa_reads', 'pa_ret', 'pa_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
         'base64': ['b_len', 'b_writes', 'b_ret', 'b_out'],
         'rgrep': ['g_len', 'g_writes', 'g_ret', 'g_out'],
@@ -2952,7 +2952,7 @@ static void p_workload(unsigned rounds)
 """, [])
 
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
-             'c_out': 8192, 'p_out': 4096,
+             'c_out': 8192, 'pa_out': 4096,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
              'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192,
@@ -3076,7 +3076,7 @@ def main():
                                 'p_writes', 'w_writes', 'w_reads', 'z_puts', 'a_writes',
                                 'a_reads', 'o_writes', 'o_reads', 'y_writes',
                                 't_reads', 'c_writes', 'c_reads',
-                                'p_writes', 'p_reads',
+                                'pa_writes', 'pa_reads',
                                 'y_reads', 'u_writes', 'u_reads', 'l_writes',
                                 'l_reads', 'tt_reads', 'tt_writes',
                                 'fk_zreads', 'p_kills'))

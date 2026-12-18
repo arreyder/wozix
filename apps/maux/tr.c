@@ -15,7 +15,10 @@
 #include <string.h>
 #include <unistd.h>
 
-#define SETMAX 256
+/* A2-1816: the expansion lists keep duplicates (pairing is positional and a
+ * repeated string1 character keeps its last pairing, as GNU does); a plain
+ * 256-entry cap truncated long class/repeat expansions. */
+#define SETMAX 1024
 
 struct set {
     unsigned char v[SETMAX];   /* expansion, in order */
@@ -65,11 +68,9 @@ static int class_test(const char *name, unsigned n, unsigned c)
 
 static void set_add(struct set *s, unsigned char c)
 {
-    if (!s->has[c]) {
-        s->has[c] = 1;
-        if (s->n < SETMAX)
-            s->v[s->n++] = c;
-    }
+    s->has[c] = 1;
+    if (s->n < SETMAX)
+        s->v[s->n++] = c;
 }
 
 /* one character of a set string, escapes resolved; returns bytes consumed */
@@ -102,7 +103,8 @@ static int set_char(const char *p, unsigned char *out)
     }
 }
 
-static void parse_set(const char *str, struct set *s, unsigned set1len)
+static void parse_set(const char *str, struct set *s, unsigned set1len,
+                      int is_set1)
 {
     const char *p = str;
 
@@ -145,7 +147,15 @@ static void parse_set(const char *str, struct set *s, unsigned set1len)
                 unsigned long count;
                 const char *d = r + 1;
                 if (*d == ']') {
+                    /* A2-1816: GNU rejects the unbounded form in string1 */
+                    if (is_set1) {
+                        fprintf(stderr, "tr: the [c*] repeat construct may "
+                                        "not appear in string1\n");
+                        exit(1);
+                    }
                     count = set1len > s->n ? set1len - s->n : 0;
+                    if (count > SETMAX)
+                        count = SETMAX;
                     while (count--)
                         set_add(s, c);
                     p = d + 1;
@@ -155,6 +165,8 @@ static void parse_set(const char *str, struct set *s, unsigned set1len)
                 while (*d >= '0' && *d <= '9')
                     count = count * 10 + (unsigned long)(*d++ - '0');
                 if (*d == ']') {
+                    if (count > SETMAX)   /* bounded: v[] cannot hold more */
+                        count = SETMAX;
                     while (count--)
                         set_add(s, c);
                     p = d + 1;
@@ -283,9 +295,9 @@ int main(int argc, char *argv[])
 
     memset(&s1, 0, sizeof s1);
     memset(&s2, 0, sizeof s2);
-    parse_set(sets[0], &s1, 0);
+    parse_set(sets[0], &s1, 0, 1);
     if (sets[1])
-        parse_set(sets[1], &s2, s1.n);
+        parse_set(sets[1], &s2, s1.n, 0);
 
     if (sets[1] && s2.n == 0 && !tflag) {
         fprintf(stderr, "tr: when not truncating set1, string2 must be non-empty\n");
@@ -295,21 +307,40 @@ int main(int argc, char *argv[])
     for (i = 0; i < 256; i++)
         map_tab[i] = (unsigned char)i;
 
-    /* effective set1: complement in ascending order under -c/-C */
-    n = 0;
-    for (i = 0; i < 256; i++) {
-        int in = cflag ? !s1.has[i] : s1.has[i];
-        if (!in)
-            continue;
-        if (dflag)
-            del_tab[i] = 1;
-        n++;
-        if (sets[1] && s2.n) {
-            if (n <= s2.n)
-                map_tab[i] = s2.v[n - 1];
-            else if (!tflag)
-                map_tab[i] = s2.v[s2.n - 1];
-            /* -t: set1 beyond set2 keeps identity */
+    /* A2-1816: string1 pairs with string2 in *expansion order*, not byte
+     * order, and a repeated character keeps its last pairing (GNU).  The
+     * complement is still scanned in ascending order. */
+    if (cflag) {
+        n = 0;
+        for (i = 0; i < 256; i++) {
+            if (s1.has[i])
+                continue;
+            if (dflag)
+                del_tab[i] = 1;
+            n++;
+            if (sets[1] && s2.n) {
+                if (n <= s2.n)
+                    map_tab[i] = s2.v[n - 1];
+                else if (!tflag)
+                    map_tab[i] = s2.v[s2.n - 1];
+                /* -t: set1 beyond set2 keeps identity */
+            }
+        }
+    } else {
+        unsigned long k;
+        for (k = 0; k < s1.n; k++) {
+            i = s1.v[k];
+            if (dflag) {
+                del_tab[i] = 1;
+                continue;
+            }
+            if (sets[1] && s2.n) {
+                if (k < s2.n)
+                    map_tab[i] = s2.v[k];
+                else if (!tflag)
+                    map_tab[i] = s2.v[s2.n - 1];
+                /* -t: set1 beyond set2 keeps identity */
+            }
         }
     }
 
@@ -329,6 +360,12 @@ int main(int argc, char *argv[])
         ssize_t rd;
         while ((rd = read(0, ibuf, sizeof ibuf)) > 0) {
             ssize_t k;
+            /* A2-1816: decode maux text on raw reads (bit 7 set, 0x8D/0x0D
+             * -> LF), exactly as rw.c does for fds 0-2 (A2-1782). */
+            for (k = 0; k < rd; k++) {
+                unsigned char d = (unsigned char)(ibuf[k] & 0x7F);
+                ibuf[k] = (unsigned char)(d == '\r' ? '\n' : d);
+            }
             for (k = 0; k < rd; k++) {
                 unsigned char c = ibuf[k];
                 if (dflag) {

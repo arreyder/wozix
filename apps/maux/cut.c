@@ -159,6 +159,17 @@ static void oput(const unsigned char *p, unsigned n)
         och(p[i]);
 }
 
+/* A2-1816: decode maux text on raw reads (bit 7 set, 0x8D/0x0D -> LF),
+ * exactly as rw.c does for fds 0-2 (A2-1782). */
+static void mx_decode(unsigned char *p, ssize_t n)
+{
+    ssize_t i;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)(p[i] & 0x7F);
+        p[i] = (unsigned char)(c == '\r' ? '\n' : c);
+    }
+}
+
 /* ------------------------------------------------------------ byte mode -- */
 
 static void cut_bytes(int fd)
@@ -167,6 +178,7 @@ static void cut_bytes(int fd)
     ssize_t rd;
     while ((rd = read(fd, ibuf, sizeof ibuf)) > 0) {
         ssize_t s = 0, i;
+        mx_decode(ibuf, rd);
         for (i = 0; i < rd; i++) {
             unsigned long seg;
             int k;
@@ -218,6 +230,7 @@ static int rf_byte(int fd)
         ssize_t rd = read(fd, rbuf, sizeof rbuf);
         if (rd <= 0)
             return -1;
+        mx_decode(rbuf, rd);
         rlen = (unsigned)rd;
         rpos = 0;
     }
@@ -264,7 +277,9 @@ static void cut_fields(int fd)
         unsigned char *d;
         if (len < 0)
             return;
-        d = (unsigned char *)memchr(line, delim, (size_t)len);
+        /* A2-1816: len 0 means `line` may still be NULL (no character has
+         * ever been stored); memchr(NULL, c, 0) is UB. */
+        d = len ? (unsigned char *)memchr(line, delim, (size_t)len) : NULL;
         if (!d) {
             /* no delimiter: the whole line passes through unless -s */
             if (!sflag) {

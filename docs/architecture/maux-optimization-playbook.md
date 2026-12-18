@@ -94,6 +94,9 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 72 | **fsck: indirect-block zone-read caches in fc_zone_at** | HOST | A2-1809 HOST a2emu65 ×2 vs `0002fc7c` (new `fsck` workload: procedural Minix-v2 image, 33 inodes incl. a 303-block file behind single+double indirect; drives `fsck_run`): `fsck` 322,741,010 → 186,839,270 cyc (**−42.1%**), zone reads **6,528 → 1,200** per 16 rounds, verdict counters identical (clean image). `fc_zone_at` caches the last single-indirect block (`zone_buf`/`ind_key`), double-indirect master (`ind_key2`) and sub-block (`dir_buf`/`ind_key3`); every other `zone_buf`/`dir_buf` writer clears the keys first, and keys reset per `fsck_run`. The tally loop is unchanged, so the fault multiset matches by construction. Bitmap zero/copy loops became `memset`/`memcpy`. Key fields only, no new buffers: the fsck stack-gate spare was 563 B at base and is 137 B now. | `apps/maux/fsck_core.h` | Cache inside the resolver (`fc_zone_at`), not the caller; count ctx bytes against the recursion gate before adding buffers. |
 | 73 | **pkill: strstr prefilter + skip pg_name in -f mode** | HOST | A2-1809 HOST a2emu65 ×2 vs `0002fc7c` (new `pkill` workload: stubbed `maux_pstat`/`maux_pstat_cmd`/`kill`/`getpid`, name/`-f`/`-x`/`-9` rounds): `pkill` 1,519,228 → 1,205,932 cyc (**−20.6%**), kill attempts identical (140), output same. Mirrors the A2-1792 pgrep gate (#64): in name mode `strstr(cmd, pat)` gates `pg_name` extraction + match (sound under `-x`: `name == pat` implies the pattern occurs in `cmd`); in `-f` mode the name is never extracted. | `apps/maux/pkill.c` | Same loop shape as pgrep: apply the pgrep gate verbatim rather than re-deriving it. |
 | 74 | **tar: 4 KiB data chunks (syscall-throughput win)** | HOST | A2-1809 HOST a2emu65 ×2 vs `0002fc7c` (new `tar` workload: procedural ustar stream on fd 42, list/extract/filter rounds): cycles 259,811,476 → 257,157,240 (**−1.0%** only — stub memcpy dominates the harness) but `read()` calls **3,888 → 1,440 (2.70×)** and `write()` **1,509 → 744 (2.03×)** per matched rounds — the ≥2× syscall-throughput criterion. Two changes: `read_full`/`write_full` lose their internal 512-byte caps (callers bound `n`; headers stay 512 into `tar_hdr`), and the extract/list data loop moves the padded member size in 4 KiB chunks through `tar_blk[4096]` instead of one block per call. Host round-trips byte-identical (create/list/extract/truncated/bad-checksum). | `apps/maux/tar.c` | Raising the request size does nothing while a helper caps chunks internally — read `read_full`/`write_full` before chunking callers; harness cycles understate syscall wins when stubs memcpy per byte. |
+| 75 | **tr: native table-driven byte stream (port of A2-1757)** | HOST | A2-1757 HOST a2emu65 ×2 vs the matched sbase baseline (2,048 B class fixture, 1 KiB chunks): `tr` 7,995,850 → 1,416,172 cyc (**−82.3%**), writes 2,048 → 2, reads 2,049 → 3, byte-identical stream. Ported to the A2-1809 cycle-opt line at A2-1816 (source unchanged from `30ee8ed6`); the audit's maux-decode fix is a correctness gate costing ~8% (1,530,830 cyc) and is retained. 15,160 → 15,462 B. | `apps/maux/tr.c` | 256-byte delete/translate/squeeze tables, one lookup per byte over 1 KiB chunks; a repeated string1 character pairs by order and last-wins (GNU), and `[c*]` may not appear in string1. |
+| 76 | **cut: native range-intersection stream (port of A2-1757)** | HOST | A2-1757 HOST a2emu65 ×2 vs the matched sbase baseline (96-line `userNNNN:...` fixture): `cut -d: -f2` 2,754,229 → 1,647,435 cyc (**−40.2%**), writes 74 → 1, reads 27 → 4, byte-identical stream. Ported at A2-1816; decode fix ~7% (1,763,607 cyc) retained as a correctness gate. 21,626 → 21,754 B. | `apps/maux/cut.c` | byte/char mode intersects ranges with each line segment (no line buffer); field mode memchr-splits one line and re-inserts the delimiter; POSIX/GNU field semantics (sbase omits the delimiter). |
+| 77 | **paste: native per-file line fan-in (port of A2-1771)** | HOST | A2-1771 HOST a2emu65 ×2 vs the matched sbase baseline (2,048 B even-line fixture, `paste - -`): 4,879,963 → 1,992,359 cyc (**−59.2%**), writes 86 → 2, reads 23 → 6, byte-identical stream. Ported at A2-1816; decode fix ~6% (2,119,488 cyc) retained as a correctness gate. 17,317 → 17,373 B. | `apps/maux/paste.c` | per-input 512 B readers, one buffered line per input, a cyclic delimiter list (`\n \t \r \\ \0`), `-s` serial mode, all inputs opened before output. |
 
 † #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
@@ -172,6 +175,8 @@ against host expectations, and stack and softswitch state at exit.
 | 8x unroll of SmartPort/pipe legs on the unified build (A2-1231) | HOST | **Rejected (below the 15% bar, LC page breach):** `spblk.s` has no copy loop (the firmware fills the buffer); the 512 B kernel leg is `COPYOUT_ENTRY` calls of 254+254+4 and a pipe transfer is the `COPYIN`+`COPYOUT` pair, both already 4x. Assembled 8x clones of both routines (identical zp ABI, trampolines added where the wider body broke branch range) measured on `30ebfe0` at **+1.48% to +3.41%** per leg (512 B: COPYIN 6,872->6,770, COPYOUT 6,999->6,776 cyc; pipe pair 13,871->13,546, **+2.34%**) and **negative at 64 B** (patch overhead). `copyin8` is **252 B** against the 192 B `$E000` window / `$E0C0` socket-mailbox wall in `copyin.s`; `copyout8` is 261 B against the 175 B baseline. Baseline reproduce: pipe pair 1,837 / 3,421 / 6,574 cyc at 64/128/254 B, matching A2-1200. | `scripts/bench-p24-sp-pipe.py` · A2-1231 |
 | Stride-64 zero-page fill (A2-1200) | HOST | **Rejected (below bar):** four patched `stz abs,x` bases, X = 0..63: routine **1,997 cyc (14.40%)** against the shipped fill's 2,333; the `cpx #64` terminator costs more than the two extra lanes save. | A2-1200 (`scripts/bench-zero-page.py`) |
 | Stride-16 zero-page fill (A2-1200) | HOST | **Rejected (dominated):** sixteen patched bases: routine **1,926 cyc (17.45%)** — over the bar, but the 16-operand patch (~+346 B against stride-32's ~+170 B) loses to stride-32's **20.15%**, which is what landed. | A2-1200 (`scripts/bench-zero-page.py`) |
+| tr mode-specialized stream loops (A2-1816) | HOST | **Rejected (below the 15% bar):** hoisting the loop-invariant `dflag`/`sets[1]`/`sflag` checks out of the byte loop into five mode-specialized loops measured 1,530,830 → **1,473,927 cyc (+3.7%)** on the matched `tr` workload with byte-identical streams and 0 audit failures — a strict improvement, but the Proof-First rule retains only ≥15% cycle or ≥2× syscall wins, so it was reverted cleanly and this row records the shape. | A2-1816 (`scripts/bench-userland-cycles.py --tools tr`) |
+| Fusing the maux decode pass into the tr/cut/paste stream loops (A2-1816) | HOST | **Rejected on inspection (not built):** the mandated decode is a separate pass over each raw chunk; measured cost is 6.4–8.1% of the audited total (tr +124 cyc/B, cut +116, paste +127 per byte). Fusing it into the byte loops of the *specialized* form (above) can recover at most that pass cost minus the per-byte mask/branch it adds to every loop, i.e. <11% even in combination — under the bar. | A2-1816 (measured decode deltas + the specialization trial above) |
 | fsck inode-table cache + rewritten `fc_count_inode_zones` (dedicated `itab_buf`/`ind_buf`, then `zone_buf` variant) | HOST | **Rejected (stack gate):** +2,048 B ctx buffers → `check-tool-stack` FAIL (room 2,032 vs need 4,673); the buffer-free rewrite still grew `fc_count_inode_zones` 770 → 2,310 B of text → FAIL (room 3,802 vs need 4,622). Landed instead: key-only indirect caches inside `fc_zone_at` (#72), which keep the same read counts. | A2-1809 (HOST a2emu65 + `check-tool-stack.py`) |
 
 The generated bank cases assume a controlled caller and fixed buffers.
@@ -1234,6 +1239,62 @@ delivers the same bytes for −63.7%.
 **Rejected.**  The same buffering on `base64`'s encoder measured only −2.2%
 (the per-character `putchar` is cheap inside ministdio's buffer and the
 base64 math dominates); reverted, see the Rejected table.
+
+### A2-1816 — native `cut`/`paste`/`tr` ported to the cycle-opt line + fd>=3 decode/ASan audit (HOST, agent-9)
+
+The A2-1809 tip (`ccdf63b5`) has no `apps/maux/{cut,paste,tr}.c`: the only implementations in the
+tree are the sbase sources, and the sbase port set does not build them (exactly the A2-1716
+screening). The native replacements were built by A2-1757/A2-1771 on their own line (native-ports
+tip `30ee8ed6`, independently MAME-screened by A2-1784 but never packaged into the card TOOLS).
+This task ports the trio unchanged onto the A2-1809 line -- `MAUX_UNIX_APPS` and the playground
+card `TOOLS` list (the A2-1784 packaging gap) -- and re-audits it against the current SDK and the
+maux text contract, then attempts the Proof-First cycle bar.
+
+**Audit:** `scripts/test-a21816-tools.py` runs 116 cases per variant (plain host `cc` + 
+ASan/UBSan) against the `LC_ALL=C` coreutils oracle.  Inputs are either raw or maux-storage encoded
+(every byte | 0x80, LF -> CR); the oracle is GNU on the decode, so an undecoded read path fails.
+Coverage: flags (`-b/-c/-f/-d/-s/-n/-t/-cCds`), open/single/reverse ranges, tab/colon/csv/space/dash
+delimiters, class and repeat sets, escapes, empty and blank lines, no trailing newline, 1,024/2,049
+byte and 4 KiB lines, high-bit bytes, stdin + fd>=3 single/multi/mixed file operands, error paths
+and `-h`.  The clean import failed 18 checks; after the fixes the suite is **232 checks, 0
+failures** (plain + sanitizer), with no ASan/UBSan diagnostic in any case.
+
+**Fix 1 -- maux decode on raw reads (all three tools).**  A raw `read()` returns ProDOS storage
+bytes; each tool now masks 0x7F and maps CR -> LF per chunk, exactly as `rw.c` does for fds 0-2
+(A2-1782).  A `paste - -` and a `cut -f` on a file operand otherwise emit the raw high-bit/CR
+bytes.  Cost vs the import on the matched ASCII workload (decode is idempotent there): tr +8.1%,
+cut +7.1%, paste +6.4%; syscall counts unchanged.  Retained as a correctness gate.
+
+**Fix 2 -- `tr` string pairing.**  The port built the map by sweeping bytes 0..255 in *ascending*
+order, so `tr 'a\tb' XYZ` mapped `a`/TAB/`b` as Y/X/Z instead of X/Y/Z by written order, and
+`set_add` dropped duplicate characters so `tr aa xy` mapped `a`->`x` (GNU: last pairing wins,
+`y`).  The expansion list now keeps order and duplicates; the map pairs `s1.v[k]` with
+`s2.v[k]` (padded last, `-t` truncates); the complement path still scans ascending.  `[c*]` in
+string1 now errors as GNU does (the unbounded form cannot appear there; `[c*n]` is unchanged).
+`SETMAX` 256 -> 1,024 so long class/repeat expansions pair correctly (main frame 2,575 B, room
+27,818 B).
+
+**Fix 3 -- `cut` empty-line UB.**  A blank line returns `len == 0` with `line` still NULL; the
+port called `memchr(NULL, delim, 0)` (nominal UB; UBSan flags it).  Guarded to `len ? ... : NULL`.
+
+**Proof-First trials (all below the bar, reverted).**  Mode-specialized `tr` stream loops: +3.7%
+(1,530,830 -> 1,473,927 cyc, streams identical).  Fused decode: bounded by the 6.4-8.1% separate
+pass, so <11% combined -- rejected on inspection.  No >=15% cycle or >=2x syscall win exists in
+these three already table-driven byte loops; both rows are in the Rejected table.
+
+**Measurements (this line, `a2emu65` x2, `output=same`).**  Import `3b814817` vs audited head:
+
+| tool | import cyc | audited cyc | delta | writes | reads | bin |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| tr | 1,416,172 | 1,530,830 | +8.1% (decode gate) | 2 | 3 | 15,462 B |
+| cut | 1,647,435 | 1,763,607 | +7.1% (decode gate) | 1 | 4 | 21,754 B |
+| paste | 1,992,359 | 2,119,488 | +6.4% (decode gate) | 2 | 6 | 17,373 B |
+
+vs sbase (captured by A2-1757/A2-1771 on the native-ports line, Proven rows 75-77): tr -82.3%,
+cut -40.2%, paste -59.2%, byte-identical.  `check-tool-stack.py` PASS (3 tools; tr main frame
+2,575 B in room 27,818); `test-65c02-code.sh --built` PASS with the one pre-existing `w5100.drv`
+warning; 0 `os/` bytes.  The tools are staged in `/bin` by the card `TOOLS` list now, so a guest
+image rebuild picks them up.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
