@@ -263,5 +263,26 @@ else
     echo "  skip seed resolver check (scripts/seed-worktree.sh not shipped)"
 fi
 
+echo "== A2-1584: a29xx resolver adoption + CB-09 guards =="
+for f in scripts/test-a2937-mame.sh scripts/test-a2939-mame.sh scripts/test-a2940-mame.sh scripts/test-a2940-xterm-mame.sh scripts/test-a2941-mame.sh scripts/test-a2942-mame.sh scripts/test-a2945-mame.sh scripts/test-a2947-mame.sh scripts/test-a2xterm-mame.sh; do
+    grep -q 'a2_mame_roms_require' "$f" && ! grep -q 'for c in "$ROOT/roms/mame"' "$f"
+    note $? "$f uses the shared romset resolver"
+done
+if [ -f scripts/seed-worktree.sh ]; then
+    grep -q 'mkdir -p "$T/build/tmp"' scripts/seed-worktree.sh
+    note $? "seed-worktree.sh creates build/tmp"
+else
+    echo "  skip seed-worktree temp dir check (scripts/seed-worktree.sh not shipped)"
+fi
+mkdir -p "$TMP/a2-1584-ro-cache" && chmod 500 "$TMP/a2-1584-ro-cache"
+out=$( ( . scripts/lib/stage-preflight.sh; CCACHE_DISABLE=; CCACHE_DIR="$TMP/a2-1584-ro-cache" stage_preflight_ccache_guard; printf '|%s' "${CCACHE_DISABLE:-}" ) 2>&1 ); rc=$?
+{ [ "$rc" = 0 ] && case "$out" in *"not writable"*"|1") true;; *) false;; esac; }; note $? "ccache guard disables a read-only dir (got: $out)"
+mkdir -p "$TMP/a2-1584-rw-cache"
+out=$( ( . scripts/lib/stage-preflight.sh; CCACHE_DISABLE=; CCACHE_DIR="$TMP/a2-1584-rw-cache" stage_preflight_ccache_guard; printf '|%s' "${CCACHE_DISABLE:-}" ) 2>&1 ); rc=$?
+{ [ "$rc" = 0 ] && [ "$out" = "|" ]; }; note $? "ccache guard leaves a writable dir alone"
+( . scripts/lib/stage-preflight.sh; stage_preflight_env "$ROOT" >/dev/null 2>&1 )
+[ -d "$ROOT/build/tmp" ]; note $? "stage_preflight_env ensures build/tmp"
+chmod 700 "$TMP/a2-1584-ro-cache"
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
