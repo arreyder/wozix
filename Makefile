@@ -152,7 +152,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random
+MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random prio
 # A2-1384: modules that need inline asm with operands (the CoGS port layer's
 # absolute DATA/STATUS accesses and its interrupt mask), so LLVM-MOS only --
 # cc65 would not compile them. cogsctl is LLVM-only for the same reason.
@@ -471,6 +471,15 @@ $(QOL_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/
 # screensaver (0 kernel bytes).  The pure core (apps/maux/crtblank_core.h) is
 # host-tested by apps/maux/crtblank_host_test.c.
 $(BIN)/maux-llvm/crtblank.bin: apps/maux/crtblank.c apps/maux/crtblank_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
+# A2-1619: P2-PROCESS-NICE -- /bin/nice and /bin/renice over SYS_CRED ops 7/8
+# (tinyfmt only, no stdio). The argument grammar is apps/maux/nice_core.h,
+# host-tested by apps/maux/nice_host_test.c (scripts/test-unix-qol.sh).
+NICE_TOOLS := nice renice
+NICE_BINS := $(foreach a,$(NICE_TOOLS),$(BIN)/maux-llvm/$(a).bin)
+$(NICE_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c apps/maux/nice_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 

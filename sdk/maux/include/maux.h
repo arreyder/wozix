@@ -83,6 +83,20 @@ int maux_vlink(const char *oldpath, const char *newpath);
 /* Retire ProDOS and switch to the VFS image (SYS_CUTOVER, no parm). */
 int maux_cutover(void);
 
+/* A2-1619: process priority (nice), SYS_CRED ops 7/8 of the direct-boot
+ * kernel. A signed value a process, MAUX_NICE_MIN..MAUX_NICE_MAX (default 0,
+ * inherited by spawn and fork); the scheduler gives a lower nice a longer
+ * timeslice. pid 0 = the caller. maux_getpriority returns the nice or -1 with
+ * errno set (clear errno first: -1 is also a nice); maux_setpriority clamps,
+ * returns 0 or -1 (EPERM: not root and lowering, or another user's process;
+ * ESRCH: no such pid; EINVAL: a kernel without the call); maux_nice adds inc
+ * to the caller's and returns the new value. */
+#define MAUX_NICE_MIN   (-20)
+#define MAUX_NICE_MAX   19
+int maux_getpriority(int pid);
+int maux_setpriority(int pid, int prio);
+int maux_nice(int inc);
+
 #define MAUX_ERR_NOMEM  0xE0
 #define MAUX_ERR_INVAL  0xE1
 #define MAUX_ERR_NOSYS  0xE2

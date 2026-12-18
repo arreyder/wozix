@@ -27,7 +27,8 @@ compile only. The LLVM driver links with `--gc-sections`.
 
 | header | contents |
 |---|---|
-| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
+| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, nice (A2-1619), setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
+| `sys/resource.h` | getpriority/setpriority, `PRIO_PROCESS` only (A2-1619: SYS_CRED ops 7/8 of the direct-boot kernel; a nice is -20..+19, inherited by spawn and fork, and sets the process's timeslice; root may set anything, others only their own processes and only up; `<maux.h>` has maux_getpriority/maux_setpriority/maux_nice; other kernels: EINVAL) |
 | `errno.h` | each libc's own numbers, plus ENOTDIR EISDIR EPIPE ECHILD E2BIG ESRCH EPERM ENOTEMPTY ENAMETOOLONG EXDEV EROFS ENOTTY (cc65: 19-32; LLVM-MOS: Linux values). `strerror` knows all of them |
 | `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
 | `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask/chown/lchown (Phase 4b VFS, A2-732; ENOSYS on stock kernels) |

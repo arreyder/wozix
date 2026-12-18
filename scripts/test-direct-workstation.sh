@@ -227,6 +227,9 @@ stage_poll() {
     echo "== workstation: poll() and O_NONBLOCK =="
     mkdir -p "$W/poll"
     timeout 2400 python3 -I -B scripts/check-direct-poll.py "$W/sim" "$W/sp.bin" "$W/poll" "$W/ws.hdv" "$ROOT"
+    # A2-1619: nice/renice, ps and top NI on the booted card
+    echo "== workstation: nice/renice (A2-1619) =="
+    timeout 1800 python3 -I -B scripts/check-direct-nice-sim.py "$W/sim" "$W/sp.bin" "$W" "$W/ws.hdv"
 }
 
 stage_banks() {

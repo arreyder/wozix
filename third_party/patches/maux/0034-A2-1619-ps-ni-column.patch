@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 17 Dec 2026 22:20:06 -0600
+Subject: [PATCH] ps: NI column, the process's nice from SYS_CRED op 7
+ (A2-1619)
+
+Between PPID and COMMAND, right-aligned in 3 columns; '-' when the
+kernel refuses the op (the hosted kernels). The COMMAND width loses the
+4 columns the new field takes.
+---
+ src/bin/ps.s | 69 ++++++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 59 insertions(+), 10 deletions(-)
+
+diff --git a/src/bin/ps.s b/src/bin/ps.s
+index 505cad6..7ad3793 100644
+--- a/src/bin/ps.s
++++ b/src/bin/ps.s
+@@ -5,13 +5,16 @@
+ *
+ * Prints one line per live process:
+ *
+-*  PID S BANK PPID COMMAND
+-*    1 S   01    0 [init]
+-*    2 R   02    0 [idle]
+-*    3 S   03    1 sh
+-*    4 R   04    3 sleep 30
+-*    5 R   05    3 (clob)
+-*    6 R   06    3 ps
++*  PID S BANK PPID  NI COMMAND
++*    1 S   01    0   0 [init]
++*    2 R   02    0   0 [idle]
++*    3 S   03    1   0 sh
++*    4 R   04    3  10 sleep 30
++*    5 R   05    3 -15 (clob)
++*    6 R   06    3   0 ps
++*
++* NI (A2-1619) is the process's nice, -20..+19 (SYS_CRED op 7);
++* "  -" on a kernel without process priorities.
+ *
+ * COMMAND is the process's argument vector, joined with single
+ * spaces and truncated to the console's width (one column is
+@@ -100,6 +103,11 @@
+             put   ../../inc/startup.equ
+             put   ../../inc/mli.equ
+ 
++*-- A2-1619: the direct-boot kernel's SYS_CRED (its own patch
++*-- stack adds the call; the hosted kernels refuse it)
++SYS_CRED    equ   36
++CRED_GETNICE equ  7
++
+ *-- offsets within the record SYS_PSTAT returns
+ PS_PID      equ   0
+ PS_STATE    equ   1
+@@ -170,6 +178,8 @@ REPORT      lda   REC+PS_PID
+             ldx   #4
+             jsr   PRCOL
+             jsr   PUTSP
++            jsr   PRNICE            ;A2-1619: NI, 3 columns
++            jsr   PUTSP
+             lda   REC+PS_STATE
+             cmp   #PCB_ZOMBIE
+             bne   :live
+@@ -207,9 +217,48 @@ PUTSP       lda   #$A0
+             jsr   PUTC
+             rts
+ 
++*---------------------------------------------------------------
++* PRNICE -- A2-1619: NI, the process's nice value (SYS_CRED op 7,
++* CRED_GETNICE, of the direct-boot kernel: a signed byte,
++* -20..+19), right-aligned in 3 columns. A kernel without the op
++* refuses it: "  -". Goes through liba's shared PROCPARM, like
++* SC_PSTAT.
++*---------------------------------------------------------------
++PRNICE      lda   #CRED_GETNICE
++            sta   PROCPARM+0
++            lda   REC+PS_PID
++            sta   PROCPARM+1
++            stz   PROCPARM+2
++            lda   #<PROCPARM
++            ldx   #>PROCPARM
++            ldy   #SYS_CRED
++            jsr   $FF00
++            bcs   :none
++            cmp   #$80
++            bcc   :pos
++            eor   #$FF              ;|nice|, 1..20
++            inc   a
++            pha
++            cmp   #10
++            bcs   :wide
++            jsr   PUTSP             ;" -N"
++:wide       lda   #$AD              ;'-'
++            ldx   #FD_STDOUT
++            jsr   PUTC
++            pla
++            ldx   #1
++            jmp   PRCOL
++:pos        ldx   #3
++            jmp   PRCOL
++:none       jsr   PUTSP
++            jsr   PUTSP
++            lda   #$AD
++            ldx   #FD_STDOUT
++            jmp   PUTC
++
+ *---------------------------------------------------------------
+ * GETWIDTH -- CMDW = how many COMMAND characters fit: the
+-* console's columns less the 17-column prefix less one column
++* console's columns less the 21-column prefix less one column
+ * (so a full line never wraps), clamped to 8..CMDMAX. Not a
+ * console (SC_TTYGEO refuses): CMDMAX.
+ *---------------------------------------------------------------
+@@ -224,7 +273,7 @@ GETWIDTH    lda   #CMDMAX
+             bcs   :done
+             lda   GEO               ;columns
+             sec
+-            sbc   #18
++            sbc   #22               ;A2-1619: +4 for NI
+             bcc   :min
+             cmp   #8
+             bcc   :min
+@@ -434,7 +483,7 @@ PRHEX2      pha
+             jsr   PUTC
+             rts
+ 
+-HEADER      asc   " PID S BANK PPID COMMAND"
++HEADER      asc   " PID S BANK PPID  NI COMMAND"
+             dfb   $8D,$00
+ DEFUNCT     asc   "<defunct>"
+             dfb   $00

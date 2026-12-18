@@ -123,7 +123,7 @@ MARK_NAMES=(boot prompt cdx92y3 cdx2y ct923y afteru hm923z ss923w sso923w dl923 
 MARK_RES=('^\[ OK \] Starting /bin/msh$' '^msh[$]$' '^CDX92Y3$' '^CDX2Y$' '^CT923Y$'
           '^AFTERU$' '^HM923Z$' '^SS923W$' '^SSO923W$' '^DL923$' '^SW923$'
           '^3 1 -3 -1$' '^123 45$' '^32767 -32768 15$' '^RC=0$'
-          '^ PID S BANK PPID COMMAND$' '^ProcBanks: .*$'
+          '^ PID S BANK PPID  NI COMMAND$' '^ProcBanks: .*$'
           '^Filesystem 1K-blocks Used Available Use% Mounted-on$' '^[0-9]+$'
           '^System halted -- it is safe to reset\.$')
 LAST_MARK=$(( ${#MARK_NAMES[@]} - 1 ))
