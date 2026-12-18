@@ -22,6 +22,8 @@
 #ifndef FSCK_CORE_H
 #define FSCK_CORE_H
 
+#include <string.h>
+
 #include "df_core.h"
 
 #define FSCK_MAX_INODES 8192u
@@ -94,6 +96,19 @@ struct fsck_ctx {
     unsigned char seen[FSCK_MAX_INODES / 8];   /* bitset */
     unsigned char zone_buf[1024];
     unsigned char dir_buf[1024];
+    /* A2-1809: indirect-block caches so repeated reads of the same
+     * zone hit memory instead of the callback. fc_zone_at's
+     * single-indirect block lives in zone_buf under ind_key and its
+     * double-indirect master under ind_key2 (both zone_buf: writing
+     * one invalidates the other), and the current double-indirect
+     * sub-block lives in dir_buf under ind_key3 (0 = invalid; cached
+     * zones are never 0). Every other writer of zone_buf/dir_buf
+     * clears the affected keys first. Key fields only -- no new
+     * buffers -- because the stack gate counts every ctx byte against
+     * fc_walk's recursion room. All reset at the top of every
+     * fsck_run. (An inode-table zone cache was tried first and
+     * dropped: it cost more text than the gate's spare room.) */
+    unsigned long ind_key, ind_key2, ind_key3;
     /* repair mode only (A2-710): set by fsck_repair, NULL in read-only runs */
     fsck_write_zone_fn repair_write;
     void *repair_io_ctx;
@@ -150,6 +165,8 @@ static int fc_read_inode(struct fsck_ctx *c, unsigned long ino,
     if (c->read_zone(c->io_ctx, fc_inode_tab_zone(c) + zslot,
                      c->zone_buf) != 0)
         return -1;
+    c->ind_key = 0;    /* zone_buf overwritten (A2-1809 cache keys) */
+    c->ind_key2 = 0;
     fsck_parse_inode(c->zone_buf + off, out);
     return 0;
 }
@@ -160,7 +177,10 @@ static unsigned long fc_rd32(const unsigned char *b, int off)
 }
 
 /* Logical block -> absolute zone (0 = hole). Mirrors Go zoneAt (direct,
- * single-, double-indirect; triple-indirect reads as a hole here too). */
+ * single-, double-indirect; triple-indirect reads as a hole here too).
+ * noinline: inlining it into fc_walk grew that frame past the stack
+ * gate (A2-1809). */
+__attribute__((noinline))
 static unsigned long fc_zone_at(struct fsck_ctx *c, const struct fsck_inode *in,
                                 unsigned long idx)
 {
@@ -171,21 +191,34 @@ static unsigned long fc_zone_at(struct fsck_ctx *c, const struct fsck_inode *in,
     if (idx < 7 + 256) {
         if (in->zone[7] == 0)
             return 0;
-        if (c->read_zone(c->io_ctx, in->zone[7], b) != 0)
-            return 0;
+        /* A2-1809 cache: consecutive blocks of one inode usually hit
+         * the same single-indirect block; zone_buf still holds it. */
+        if (c->ind_key != in->zone[7]) {
+            if (c->read_zone(c->io_ctx, in->zone[7], b) != 0)
+                return 0;
+            c->ind_key = in->zone[7];
+            c->ind_key2 = 0;
+        }
         return fc_rd32(b, (int)(idx - 7) * 4);
     }
     if (idx < 7 + 256 + 256UL * 256UL) {
         unsigned long d = (idx - 7 - 256) / 256UL;
         if (in->zone[8] == 0)
             return 0;
-        if (c->read_zone(c->io_ctx, in->zone[8], b) != 0)
-            return 0;
+        if (c->ind_key2 != in->zone[8]) {
+            if (c->read_zone(c->io_ctx, in->zone[8], b) != 0)
+                return 0;
+            c->ind_key2 = in->zone[8];
+            c->ind_key = 0;
+        }
         sub = fc_rd32(b, (int)d * 4);
         if (sub == 0)
             return 0;
-        if (c->read_zone(c->io_ctx, sub, c->dir_buf) != 0)
-            return 0;
+        if (c->ind_key3 != sub) {
+            if (c->read_zone(c->io_ctx, sub, c->dir_buf) != 0)
+                return 0;
+            c->ind_key3 = sub;
+        }
         return fc_rd32(c->dir_buf, (int)((idx - 7 - 256) % 256UL) * 4);
     }
     return 0;
@@ -211,7 +244,12 @@ static void fc_count_zone(struct fsck_ctx *c, unsigned long z)
 }
 
 /* Tally every zone an inode references (Go countInodeZones, plus the
- * range check on indirect blocks the brief asks for). */
+ * range check on indirect blocks the brief asks for). The tally itself
+ * is unchanged from the original; the A2-1809 indirect-block caches in
+ * fc_zone_at are what cut the repeated zone reads. */
+/* noinline: two call sites in fc_walk; inlining duplicated this body
+ * per site and grew fc_walk's frame past the stack gate (A2-1809). */
+__attribute__((noinline))
 static void fc_count_inode_zones(struct fsck_ctx *c, const struct fsck_inode *in)
 {
     unsigned long nblocks = (in->size + 1023UL) / 1024UL;
@@ -221,11 +259,17 @@ static void fc_count_inode_zones(struct fsck_ctx *c, const struct fsck_inode *in
     fc_count_zone(c, in->zone[7]);
     if (in->zone[8] != 0) {
         fc_count_zone(c, in->zone[8]);
-        if (fc_zone_in_range(c, in->zone[8]) &&
-            c->read_zone(c->io_ctx, in->zone[8], c->zone_buf) == 0) {
-            int k;
-            for (k = 0; k < 256; k++)
-                fc_count_zone(c, fc_rd32(c->zone_buf, k * 4));
+        if (fc_zone_in_range(c, in->zone[8])) {
+            int rd = c->read_zone(c->io_ctx, in->zone[8], c->zone_buf);
+            /* zone_buf now holds the master (or is unreliable): the
+             * cached indirect blocks are gone either way. */
+            c->ind_key = 0;
+            c->ind_key2 = 0;
+            if (rd == 0) {
+                int k;
+                for (k = 0; k < 256; k++)
+                    fc_count_zone(c, fc_rd32(c->zone_buf, k * 4));
+            }
         }
     }
 }
@@ -238,15 +282,18 @@ static int fc_read_dir_block(struct fsck_ctx *c, const struct fsck_inode *in,
                              unsigned long blk)
 {
     unsigned long z = fc_zone_at(c, in, blk);
-    int i;
     if (z == 0) {
-        for (i = 0; i < 1024; i++)
-            c->dir_buf[i] = 0;
+        memset(c->dir_buf, 0, 1024);
+        c->ind_key3 = 0;
         return 0;
     }
     if (!fc_zone_in_range(c, z))
         return -1;                        /* already faulted by the counter */
-    return c->read_zone(c->io_ctx, z, c->dir_buf) == 0 ? 0 : -1;
+    {
+        int rc = c->read_zone(c->io_ctx, z, c->dir_buf) == 0 ? 0 : -1;
+        c->ind_key3 = 0;
+        return rc;
+    }
 }
 
 static void fc_walk(struct fsck_ctx *c, unsigned long ino, int depth)
@@ -382,15 +429,15 @@ int fsck_run(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
 
     if (!c || !read_zone || !sb_bytes || !out)
         return -1;
-    {
-        int i;
-        for (i = 0; i < (int)sizeof c->imap; i++) c->imap[i] = 0;
-        for (i = 0; i < (int)sizeof c->zmap; i++) c->zmap[i] = 0;
-        for (i = 0; i < (int)sizeof c->refs; i++) c->refs[i] = 0;
-        for (i = 0; i < (int)sizeof c->zone_ref1; i++) c->zone_ref1[i] = 0;
-        for (i = 0; i < (int)sizeof c->zone_ref2; i++) c->zone_ref2[i] = 0;
-        for (i = 0; i < (int)sizeof c->seen; i++) c->seen[i] = 0;
-    }
+    memset(c->imap, 0, sizeof c->imap);
+    memset(c->zmap, 0, sizeof c->zmap);
+    memset(c->refs, 0, sizeof c->refs);
+    memset(c->zone_ref1, 0, sizeof c->zone_ref1);
+    memset(c->zone_ref2, 0, sizeof c->zone_ref2);
+    memset(c->seen, 0, sizeof c->seen);
+    c->ind_key = 0;
+    c->ind_key2 = 0;
+    c->ind_key3 = 0;
     c->read_zone = read_zone;
     c->io_ctx = io_ctx;
     c->res.mask = 0;
@@ -438,15 +485,14 @@ int fsck_run(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
                 break;
             }
             {
-                unsigned k, n = room < 1024u ? room : 1024u;
-                for (k = 0; k < n; k++)
-                    dst[k] = c->zone_buf[k];
+                unsigned n = room < 1024u ? room : 1024u;
+                memcpy(dst, c->zone_buf, n);
             }
         }
         for (b = 0; b < c->sb.zmap_blocks; b++) {
             unsigned char *dst = c->zmap + (b * 1024u);
             unsigned room = (unsigned)sizeof c->zmap - b * 1024u;
-            unsigned k, n;
+            unsigned n;
             if (room == 0)
                 break;
             if (c->read_zone(c->io_ctx, 2UL + c->sb.imap_blocks + b,
@@ -455,8 +501,7 @@ int fsck_run(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
                 break;
             }
             n = room < 1024u ? room : 1024u;
-            for (k = 0; k < n; k++)
-                dst[k] = c->zone_buf[k];
+            memcpy(dst, c->zone_buf, n);
         }
     }
     if (!fc_bit(c->imap, 0))
@@ -652,7 +697,6 @@ int fsck_repair(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
      * buffer; sb_bytes is the caller's own copy and must not alias it, as
      * fsck_run() already requires while it reads zones through zone_buf. */
     unsigned char *sb2 = c->zone_buf;
-    int i;
 
     if (!c || !read_zone || !write_zone || !sb_bytes || !out || !repaired_out)
         return FSCK_RC_OPER;
@@ -684,8 +728,7 @@ int fsck_repair(struct fsck_ctx *c, fsck_read_zone_fn read_zone, void *io_ctx,
         *out = again;
         return FSCK_RC_UNFIX;             /* repairs applied but not clean; never mark VALID */
     }
-    for (i = 0; i < 1024; i++)
-        sb2[i] = sb_bytes[i];
+    memcpy(sb2, sb_bytes, 1024);
     sb2[18] = 1;
     sb2[19] = 0;
     if (write_zone(write_io_ctx, 1UL, sb2) != 0)

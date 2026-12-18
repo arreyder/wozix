@@ -2301,7 +2301,506 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'dos33cp': ['o_len', 'o_writes', 'o_reads', 'o_ret', 'o_out'],
         'pdcp': ['y_len', 'y_writes', 'y_ret', 'y_out'],
         'who': ['u_len', 'u_writes', 'u_reads', 'u_ret', 'u_out'],
-        'lsslot': ['l_len', 'l_writes', 'l_ret', 'l_out']}
+        'lsslot': ['l_len', 'l_writes', 'l_ret', 'l_out'],
+        'tar': ['tt_len', 'tt_reads', 'tt_writes', 'tt_ret', 'tt_out'],
+        'fsck': ['fk_ret', 'fk_zreads'],
+        'pkill': ['p_len', 'p_writes', 'p_ret', 'p_kills', 'p_out']}
+# ------------------------------------------------- tar (A2-1809) -------
+WORKLOADS['tar'] = ("""
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+static unsigned char tt_out[8192];
+static volatile unsigned char *tt_sink;
+static unsigned long tt_len, tt_reads, tt_writes, tt_ret;
+static unsigned long tt_pos;
+static unsigned tt_sizes[42];
+static unsigned tt_start[43];
+static unsigned char tt_blk[512];
+static char tt_a0[] = "tar", tt_at[] = "-t", tt_ax[] = "-x", tt_af[] = "-f", tt_arc[] = "arc", tt_f03[] = "F03";
+static char *tt_vt[] = { tt_a0, tt_at, tt_af, tt_arc, 0 };
+static char *tt_vx[] = { tt_a0, tt_ax, tt_af, tt_arc, 0 };
+static char *tt_vxf[] = { tt_a0, tt_ax, tt_af, tt_arc, tt_f03, 0 };
+
+static void tt_capture(const unsigned char *q, size_t n)
+{
+    ++tt_writes;
+    if (tt_len < sizeof tt_out) {
+        size_t room = sizeof tt_out - (size_t)tt_len;
+        memcpy(tt_out + (size_t)tt_len, q, n < room ? n : room);
+    }
+    tt_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    tt_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+static void tt_oct(unsigned char *dst, unsigned width, unsigned long v)
+{
+    unsigned i = width;
+    dst[--i] = 0;
+    while (i > 0) {
+        dst[--i] = (unsigned char)('0' + (v & 7UL));
+        v >>= 3;
+    }
+}
+
+static void tt_fill(unsigned blkno, unsigned char *b)
+{
+    unsigned m, rel, j;
+    memset(b, 0, 512);
+    if (blkno >= tt_start[42])
+        return;
+    m = 0;
+    while (m < 41 && blkno >= tt_start[m + 1])
+        ++m;
+    rel = blkno - tt_start[m];
+    if (rel == 0) {
+        unsigned long sum = 0;
+        if (m < 40) {
+            b[0] = 'F';
+            b[1] = (unsigned char)('0' + (m / 10));
+            b[2] = (unsigned char)('0' + (m % 10));
+        } else if (m == 40) {
+            b[0] = 'D';
+            b[1] = '1';
+        } else {
+            b[0] = 'F';
+            b[1] = '4';
+            b[2] = '1';
+            b[345] = 'L';
+            b[346] = 'O';
+            b[347] = 'N';
+            b[348] = 'G';
+            b[349] = 'D';
+            b[350] = 'I';
+            b[351] = 'R';
+        }
+        tt_oct(b + 100, 8, m == 40 ? 0755UL : 0644UL);
+        tt_oct(b + 124, 12, (unsigned long)tt_sizes[m]);
+        b[156] = (unsigned char)(m == 40 ? '5' : '0');
+        b[257] = 'u';
+        b[258] = 's';
+        b[259] = 't';
+        b[260] = 'a';
+        b[261] = 'r';
+        for (j = 148; j < 156; ++j)
+            b[j] = ' ';
+        for (j = 0; j < 512; ++j)
+            sum += b[j];
+        tt_oct(b + 148, 8, sum);
+    } else {
+        for (j = 0; j < 512; ++j)
+            b[j] = (unsigned char)(blkno * 31U + j * 7U + m);
+    }
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned char *start = q;
+    unsigned long total = (unsigned long)tt_start[42] * 512UL + 1024UL;
+    ++tt_reads;
+    if (fd != 42 || tt_pos >= total)
+        return 0;
+    if (n > total - tt_pos)
+        n = (size_t)(total - tt_pos);
+    while (n > 0) {
+        unsigned blk = (unsigned)(tt_pos / 512UL);
+        unsigned off = (unsigned)(tt_pos % 512UL);
+        unsigned take = 512U - off;
+        if (take > n)
+            take = (unsigned)n;
+        tt_fill(blk, tt_blk);
+        memcpy(q, tt_blk + off, take);
+        q += take;
+        tt_pos += take;
+        n -= take;
+    }
+    return (ssize_t)(q - start);
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)flags;
+    if (path[0] == 'a' && path[1] == 'r' && path[2] == 'c') {
+        tt_pos = 0;
+        return 42;
+    }
+    return 43;
+}
+
+int close(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+int mkdir(const char *p, ...)
+{
+    (void)p;
+    return 0;
+}
+
+static void t_workload(unsigned rounds)
+{
+    unsigned r, m;
+    unsigned long acc = 0;
+    if (!tt_start[1]) {
+        for (m = 0; m < 42; ++m) {
+            tt_sizes[m] = (m < 40) ? (100U + (m * 137U) % 4900U)
+                        : (m == 40 ? 0U : 317U);
+            tt_start[m + 1] = tt_start[m] + 1U
+                            + (tt_sizes[m] + 511U) / 512U;
+        }
+    }
+    for (r = 0; r < rounds; ++r) {
+        char **v = (r % 3 == 0) ? tt_vt : ((r % 3 == 1) ? tt_vx : tt_vxf);
+        int argc = (r % 3 == 2) ? 5 : 4;
+        acc += (unsigned long)(tar_prod_main(argc, v) == 0);
+    }
+    tt_ret += acc;
+    tt_sink = tt_out;
+    __asm__ volatile("" ::: "memory");
+    if (tt_len)
+        tt_ret += (unsigned long)tt_sink[(tt_len < sizeof tt_out ? tt_len : sizeof tt_out) - 1];
+}
+""", [])
+# ------------------------------------------------ fsck (A2-1809) -------
+WORKLOADS['fsck'] = ("""
+#include <string.h>
+
+static unsigned char fk_imap[1024];
+static unsigned char fk_zmap[2048];
+static unsigned char fk_sb[1024];
+static unsigned long fk_ret, fk_zreads;
+static int fk_ready;
+
+static void fk_mark(unsigned char *m, unsigned bit)
+{
+    m[bit >> 3] |= (unsigned char)(1u << (bit & 7u));
+}
+
+static void fk_wr16(unsigned char *b, unsigned off, unsigned v)
+{
+    b[off] = (unsigned char)v;
+    b[off + 1] = (unsigned char)(v >> 8);
+}
+
+static void fk_wr32(unsigned char *b, unsigned off, unsigned long v)
+{
+    b[off] = (unsigned char)v;
+    b[off + 1] = (unsigned char)(v >> 8);
+    b[off + 2] = (unsigned char)(v >> 16);
+    b[off + 3] = (unsigned char)(v >> 24);
+}
+
+static void fk_markzone(unsigned z)
+{
+    fk_mark(fk_zmap, z - 261U + 1U);
+}
+
+static void fk_init(void)
+{
+    unsigned ino, z;
+    memset(fk_imap, 0, sizeof fk_imap);
+    memset(fk_zmap, 0, sizeof fk_zmap);
+    memset(fk_sb, 0, sizeof fk_sb);
+    fk_mark(fk_imap, 0);
+    fk_mark(fk_imap, 1);
+    fk_mark(fk_imap, 2);
+    for (ino = 3; ino <= 23; ++ino)
+        fk_mark(fk_imap, ino);
+    for (ino = 30; ino <= 39; ++ino)
+        fk_mark(fk_imap, ino);
+    fk_mark(fk_zmap, 0);
+    fk_markzone(261);
+    fk_markzone(262);
+    for (ino = 3; ino <= 22; ++ino) {
+        unsigned base = 300U + (ino - 3U) * 10U;
+        for (z = 0; z < 5; ++z)
+            fk_markzone(base + z);
+    }
+    for (ino = 30; ino <= 39; ++ino) {
+        unsigned base = 600U + (ino - 30U) * 10U;
+        for (z = 0; z < 3; ++z)
+            fk_markzone(base + z);
+    }
+    for (z = 1000; z <= 1006; ++z)
+        fk_markzone(z);
+    fk_markzone(2000);
+    for (z = 2001; z <= 2256; ++z)
+        fk_markzone(z);
+    fk_markzone(2999);
+    fk_markzone(3000);
+    for (z = 3001; z <= 3040; ++z)
+        fk_markzone(z);
+    fk_wr16(fk_sb, 0, 4096);
+    fk_wr16(fk_sb, 4, 1);
+    fk_wr16(fk_sb, 6, 2);
+    fk_wr16(fk_sb, 8, 261);
+    fk_wr16(fk_sb, 16, 0x2478);
+    fk_wr16(fk_sb, 18, 1);
+    fk_wr32(fk_sb, 20, 8192UL);
+    fk_ready = 1;
+}
+
+static void fk_inode(unsigned ino, unsigned char *b)
+{
+    unsigned i;
+    memset(b, 0, 64);
+    if (ino == 1) {
+        fk_wr16(b, 0, 0040755);
+        fk_wr16(b, 2, 3);
+        fk_wr32(b, 8, 4096UL);
+        fk_wr32(b, 24, 261UL);
+    } else if (ino == 2) {
+        fk_wr16(b, 0, 0040755);
+        fk_wr16(b, 2, 2);
+        fk_wr32(b, 8, 1024UL);
+        fk_wr32(b, 24, 262UL);
+    } else if (ino >= 3 && ino <= 22) {
+        unsigned base = 300U + (ino - 3U) * 10U;
+        fk_wr16(b, 0, 0100644);
+        fk_wr16(b, 2, 1);
+        fk_wr32(b, 8, 5000UL);
+        for (i = 0; i < 5; ++i)
+            fk_wr32(b, 24 + 4 * i, (unsigned long)(base + i));
+    } else if (ino == 23) {
+        fk_wr16(b, 0, 0100644);
+        fk_wr16(b, 2, 1);
+        fk_wr32(b, 8, 309760UL);
+        for (i = 0; i < 7; ++i)
+            fk_wr32(b, 24 + 4 * i, (unsigned long)(1000U + i));
+        fk_wr32(b, 24 + 28, 2000UL);
+        fk_wr32(b, 24 + 32, 2999UL);
+    } else if (ino >= 30 && ino <= 39) {
+        unsigned base = 600U + (ino - 30U) * 10U;
+        fk_wr16(b, 0, 0100644);
+        fk_wr16(b, 2, 1);
+        fk_wr32(b, 8, 2500UL);
+        for (i = 0; i < 3; ++i)
+            fk_wr32(b, 24 + 4 * i, (unsigned long)(base + i));
+    }
+}
+
+static void fk_entry(unsigned char *b, unsigned idx, unsigned ino, const char *nm)
+{
+    unsigned i = 0;
+    unsigned char *e = b + idx * 32U;
+    memset(e, 0, 32);
+    fk_wr16(e, 0, ino);
+    while (nm[i]) {
+        e[2 + i] = (unsigned char)nm[i];
+        ++i;
+    }
+}
+
+static int fk_rz(void *io, unsigned long zone, unsigned char *buf)
+{
+    unsigned slot, k;
+    (void)io;
+    ++fk_zreads;
+    if (zone == 1) {
+        memcpy(buf, fk_sb, 1024);
+    } else if (zone == 2) {
+        memcpy(buf, fk_imap, 1024);
+    } else if (zone == 3) {
+        memcpy(buf, fk_zmap, 1024);
+    } else if (zone == 4) {
+        memcpy(buf, fk_zmap + 1024, 1024);
+    } else if (zone >= 5 && zone <= 260) {
+        for (slot = 0; slot < 16; ++slot)
+            fk_inode((unsigned)(zone - 5UL) * 16U + slot + 1U, buf + slot * 64U);
+    } else if (zone == 261) {
+        memset(buf, 0, 1024);
+        fk_entry(buf, 0, 1, ".");
+        fk_entry(buf, 1, 1, "..");
+        fk_entry(buf, 2, 2, "SUB");
+        for (k = 0; k < 20; ++k) {
+            char nm[4];
+            nm[0] = 'F';
+            nm[1] = (unsigned char)('0' + (k + 1U) / 10U);
+            nm[2] = (unsigned char)('0' + (k + 1U) % 10U);
+            nm[3] = 0;
+            fk_entry(buf, 3 + k, 3 + k, nm);
+        }
+        fk_entry(buf, 23, 23, "BIG");
+    } else if (zone == 262) {
+        memset(buf, 0, 1024);
+        fk_entry(buf, 0, 2, ".");
+        fk_entry(buf, 1, 1, "..");
+        for (k = 0; k < 10; ++k) {
+            char nm[4];
+            nm[0] = 'S';
+            nm[1] = (unsigned char)('0' + (k + 1U) / 10U);
+            nm[2] = (unsigned char)('0' + (k + 1U) % 10U);
+            nm[3] = 0;
+            fk_entry(buf, 2 + k, 30 + k, nm);
+        }
+    } else if (zone == 2000) {
+        for (k = 0; k < 256; ++k)
+            fk_wr32(buf, k * 4U, (unsigned long)(2001U + k));
+    } else if (zone == 2999) {
+        memset(buf, 0, 1024);
+        fk_wr32(buf, 0, 3000UL);
+    } else if (zone == 3000) {
+        memset(buf, 0, 1024);
+        for (k = 0; k < 40; ++k)
+            fk_wr32(buf, k * 4U, (unsigned long)(3001U + k));
+    } else {
+        memset(buf, 0xA5, 1024);
+    }
+    return 0;
+}
+
+static void f_workload(unsigned rounds)
+{
+    unsigned r;
+    struct fsck_result out;
+    if (!fk_ready)
+        fk_init();
+    for (r = 0; r < rounds; ++r) {
+        fsck_run(&ctx, fk_rz, 0, fk_sb, &out);
+        fk_ret += out.inodes_seen * 3UL + out.zones_used
+                + (unsigned long)out.faults * 1000UL
+                + (unsigned long)(out.mask ^ (out.mask >> 16));
+    }
+}
+""", [])
+# ----------------------------------------------- pkill (A2-1809) -------
+WORKLOADS['pkill'] = ("""
+#include <unistd.h>
+#include <kstat.h>
+#include <errno.h>
+
+static unsigned char p_out[8192];
+static volatile unsigned char *p_sink;
+static unsigned long p_len, p_writes, p_ret, p_kills;
+static char p_a0[] = "pkill", p_af[] = "-f", p_ax[] = "-x", p_a9[] = "-9";
+static char p_pat[] = "svc1", p_patx[] = "svc12";
+static char *p_v1[] = { p_a0, p_pat, 0 };
+static char *p_vf[] = { p_a0, p_af, p_pat, 0 };
+static char *p_vx[] = { p_a0, p_ax, p_patx, 0 };
+static char *p_v9[] = { p_a0, p_a9, p_pat, 0 };
+static const char *p_cmds[MAUX_PCB_MAX];
+static char p_cmdbuf[28][16];
+
+static void p_capture(const unsigned char *q, size_t n)
+{
+    ++p_writes;
+    if (p_len < sizeof p_out) {
+        size_t room = sizeof p_out - (size_t)p_len;
+        memcpy(p_out + (size_t)p_len, q, n < room ? n : room);
+    }
+    p_len += n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    p_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    (void)fd; (void)p; (void)n;
+    return 0;
+}
+
+int getpid(void) { return 200; }
+
+int kill(int pid, int sig)
+{
+    (void)sig;
+    ++p_kills;
+    if (pid == 52) {
+        errno = 1;
+        return -1;
+    }
+    return 0;
+}
+
+int maux_pstat(unsigned char slot, struct maux_pstat *out)
+{
+    if (slot >= MAUX_PCB_MAX)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (!p_cmds[slot]) {
+        out->state = MAUX_PCB_UNUSED;
+        return 0;
+    }
+    out->state = 1;
+    out->pid = (unsigned char)(40 + slot);
+    return 0;
+}
+
+int maux_pstat_cmd(unsigned char slot, char *buf, unsigned cap)
+{
+    const char *s;
+    unsigned i = 0;
+    if (slot >= MAUX_PCB_MAX || !p_cmds[slot])
+        return -1;
+    s = p_cmds[slot];
+    while (s[i] && i + 1 < cap) {
+        buf[i] = s[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+static void p_workload(unsigned rounds)
+{
+    unsigned r;
+    int i;
+    if (!p_cmds[1]) {
+        for (i = 1; i <= 28; ++i) {
+            char *b = p_cmdbuf[i - 1];
+            b[0] = 's';
+            b[1] = 'v';
+            b[2] = 'c';
+            b[3] = (unsigned char)('0' + i / 10);
+            b[4] = (unsigned char)('0' + i % 10);
+            b[5] = ' ';
+            b[6] = '-';
+            b[7] = '-';
+            b[8] = 'o';
+            b[9] = 'p';
+            b[10] = 't';
+            b[11] = 0;
+            p_cmds[i] = b;
+        }
+        p_cmds[29] = "other --svc1";
+        p_cmds[30] = "other --svc1";
+        p_cmds[31] = "other --svc1";
+        p_cmds[32] = "other --svc1";
+    }
+    for (r = 0; r < rounds; ++r) {
+        char **v;
+        int argc;
+        switch (r % 4) {
+        case 0: v = p_v1; argc = 2; break;
+        case 1: v = p_vf; argc = 3; break;
+        case 2: v = p_vx; argc = 3; break;
+        default: v = p_v9; argc = 3; break;
+        }
+        p_ret += (unsigned long)(pkill_prod_main(argc, v) == 0);
+    }
+    p_kills += (unsigned long)(p_len & 1UL);
+    p_sink = p_out;
+    __asm__ volatile("" ::: "memory");
+    if (p_len)
+        p_ret += (unsigned long)p_sink[(p_len < sizeof p_out ? p_len : sizeof p_out) - 1];
+}
+""", [])
+
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
@@ -2309,7 +2808,7 @@ DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'k_out': 4096, 'm_out': 8192, 'e_out': 8192, 'p_out': 8192,
              'w_out': 8192, 'z_out': 8192, 'a_out': 16384,
              'o_out': 16384, 'y_out': 16384, 'u_out': 8192,
-             'l_out': 8192}
+             'l_out': 8192, 'tt_out': 8192}
 
 
 def symbols(elf):
@@ -2385,7 +2884,8 @@ def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
              'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall', 'unzx02',
-             'fatcp', 'dos33cp', 'pdcp', 'who', 'lsslot']
+             'fatcp', 'dos33cp', 'pdcp', 'who', 'lsslot', 'tar', 'fsck',
+             'pkill']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -2424,7 +2924,8 @@ def main():
                                 'p_writes', 'w_writes', 'w_reads', 'z_puts', 'a_writes',
                                 'a_reads', 'o_writes', 'o_reads', 'y_writes',
                                 'y_reads', 'u_writes', 'u_reads', 'l_writes',
-                                'l_reads'))
+                                'l_reads', 'tt_reads', 'tt_writes',
+                                'fk_zreads', 'p_kills'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '
