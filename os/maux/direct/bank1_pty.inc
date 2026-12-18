@@ -113,6 +113,9 @@ b1_pty_open:
         rts
 @found: stx     K_PTY_WOFT
         ldx     K_PTY_PAIR
+;-- A2-1768: A2-1718's "a pair's end opens once" check is the same
+;-- rule A2-1533 enforces above (same direction refused with
+;-- ERR_AGAIN before an OFT slot is taken), so it is not repeated.
         lda     K_PTY_S2M,x
         bne     @have
         ldy     #0
