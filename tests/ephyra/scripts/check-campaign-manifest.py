@@ -76,6 +76,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "msh_bigscript_4k_buffer_contract",
                      "msh_unified_headroom_prefix_contract", "stream_tools_cmp_strings_comm_cycle_contract",
                      "service_heap_guard_and_reclaim_contract", "native_sbase_text_tools_cycle_contract",
+                     "jq_raw_io_no_stdio_contract", "maux_fd3_text_decode_contract",
                      "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 

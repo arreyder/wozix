@@ -27,6 +27,8 @@
 //   stc -> stream_tools_cmp_strings_comm_cycle_contract (A2-1765)
 //   shg -> service_heap_guard_and_reclaim_contract (A2-1776)
 //   nst -> native_sbase_text_tools_cycle_contract (A2-1776)
+//   jqr -> jq_raw_io_no_stdio_contract (A2-1793)
+//   fd3 -> maux_fd3_text_decode_contract (A2-1793)
 // --------------------------------------------------------------------------
 
 use ephyra::{GenExt, Source};
@@ -26849,3 +26851,140 @@ fn mutate_nst(c: &NstCase, g: &mut Source) -> NstCase {
 }
 pub fn nst_gen() -> impl ephyra::Gen<Value = NstCase> { gen_nst.with_shrink(shrink_nst).with_mutate(mutate_nst).boxed() }
 pub fn nst_shrink_candidates(c: &NstCase) -> Vec<NstCase> { let mut v = Vec::new(); let _ = shrink_nst(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const JQR_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JqrInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl JqrInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JqrCase { pub inputs: Vec<JqrInput> }
+impl JqrCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > JQR_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 | 3 => { if i.p0 > 1 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 4 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 2 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn jqr_witness_inputs() -> Vec<JqrInput> {
+    let mut v = Vec::new();
+    for p0 in 0..6u32 { v.push(JqrInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(JqrInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(JqrInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(JqrInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(JqrInput::new(4, p0, 0, 0, 0)); }
+    v
+}
+fn jqr_input(g: &mut Source) -> JqrInput {
+    let k = g.int(0u32..5) as u8;
+    match k {
+        0 => JqrInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        1 | 3 => JqrInput::new(k, g.int(0u32..=1), 0, 0, 0),
+        2 => JqrInput::new(k, g.int(0u32..=4), 0, 0, 0),
+        _ => JqrInput::new(k, g.int(0u32..=2), 0, 0, 0),
+    }
+}
+fn gen_jqr(g: &mut Source) -> JqrCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = jqr_witness_inputs(); } else {
+        let n = g.int(1u32..=JQR_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(jqr_input(g)); }
+    }
+    inputs.truncate(JQR_MAX_INPUTS);
+    let c = JqrCase { inputs };
+    if c.in_support() { c } else { JqrCase { inputs: jqr_witness_inputs() } }
+}
+fn shrink_jqr(c: &JqrCase, visitor: &mut dyn FnMut(JqrCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: JqrCase, visitor: &mut dyn FnMut(JqrCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_jqr(c: &JqrCase, g: &mut Source) -> JqrCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = jqr_input(g); }
+    else if m.inputs.len() < JQR_MAX_INPUTS { m.inputs.push(jqr_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn jqr_gen() -> impl ephyra::Gen<Value = JqrCase> { gen_jqr.with_shrink(shrink_jqr).with_mutate(mutate_jqr).boxed() }
+pub fn jqr_shrink_candidates(c: &JqrCase) -> Vec<JqrCase> { let mut v = Vec::new(); let _ = shrink_jqr(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const FD3_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fd3Input { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl Fd3Input { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fd3Case { pub inputs: Vec<Fd3Input> }
+impl Fd3Case {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > FD3_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 | 1 => { if i.p0 > 2 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 | 3 | 4 | 5 | 6 | 7 => { if i.p0 > 1 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn fd3_witness_inputs() -> Vec<Fd3Input> {
+    let mut v = Vec::new();
+    for p0 in 0..3u32 { v.push(Fd3Input::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(Fd3Input::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(Fd3Input::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(Fd3Input::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(Fd3Input::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(Fd3Input::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(Fd3Input::new(6, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(Fd3Input::new(7, p0, 0, 0, 0)); }
+    v
+}
+fn fd3_input(g: &mut Source) -> Fd3Input {
+    let k = g.int(0u32..8) as u8;
+    match k {
+        0 | 1 => Fd3Input::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => Fd3Input::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_fd3(g: &mut Source) -> Fd3Case {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = fd3_witness_inputs(); } else {
+        let n = g.int(1u32..=FD3_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(fd3_input(g)); }
+    }
+    inputs.truncate(FD3_MAX_INPUTS);
+    let c = Fd3Case { inputs };
+    if c.in_support() { c } else { Fd3Case { inputs: fd3_witness_inputs() } }
+}
+fn shrink_fd3(c: &Fd3Case, visitor: &mut dyn FnMut(Fd3Case) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: Fd3Case, visitor: &mut dyn FnMut(Fd3Case) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_fd3(c: &Fd3Case, g: &mut Source) -> Fd3Case {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = fd3_input(g); }
+    else if m.inputs.len() < FD3_MAX_INPUTS { m.inputs.push(fd3_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn fd3_gen() -> impl ephyra::Gen<Value = Fd3Case> { gen_fd3.with_shrink(shrink_fd3).with_mutate(mutate_fd3).boxed() }
+pub fn fd3_shrink_candidates(c: &Fd3Case) -> Vec<Fd3Case> { let mut v = Vec::new(); let _ = shrink_fd3(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

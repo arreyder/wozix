@@ -177,3 +177,5 @@ pub mod msh_unified;
 pub mod stream_tools;
 pub mod service_heap;
 pub mod native_text_tools;
+pub mod jq_raw_io;
+pub mod maux_fd3_decode;
