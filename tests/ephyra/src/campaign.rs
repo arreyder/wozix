@@ -113,6 +113,8 @@ use crate::case::{
     NicCase, nic_gen,
     TzCase, tzn_gen,
     HsmCase, hsm_gen,
+    TsCase, tsw_gen,
+    WsvCase, wsv_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2079,6 +2081,8 @@ find_arms! {
     "process_nice_contract" => nic_gen(), NicCase, crate::process_nice::run_pnc_clean;
     "timezone_parser_and_consumers_contract" => tzn_gen(), TzCase, crate::timezone_consumers::run_tzn_clean;
     "coproc_offload_hotspot_map_contract" => hsm_gen(), HsmCase, crate::coproc_hotspot::run_hsm_clean;
+    "time_cmd_and_offload_switch_contract" => tsw_gen(), TsCase, crate::time_offload::run_tsw_clean;
+    "wpu_mmio_and_svc_offload_contract" => wsv_gen(), WsvCase, crate::wpu_services::run_wsv_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4837,7 +4841,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 133] = [
+const SLICES: [(&str, SliceFn); 135] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4971,6 +4975,8 @@ const SLICES: [(&str, SliceFn); 133] = [
     ("process_nice_contract", run_nic_slice),
     ("timezone_parser_and_consumers_contract", run_tzn_slice),
     ("coproc_offload_hotspot_map_contract", run_hsm_slice),
+    ("time_cmd_and_offload_switch_contract", run_tsw_slice),
+    ("wpu_mmio_and_svc_offload_contract", run_wsv_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9806,6 +9812,94 @@ fn run_hsm_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("coproc_offload_hotspot_map_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_tsw_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<TsCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_time_cmd_and_offload_switch_contract", seed, budget), tsw_gen(), |case: TsCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "tsw_k0".into(), 1 => "tsw_k1".into(), 2 => "tsw_k2".into(), 3 => "tsw_k3".into(), 4 => "tsw_k4".into(), _ => "tsw_k5".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::time_offload::run_tsw_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::time_offload::tsw_witness_case());
+    let modes = crate::time_offload::TSW_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::time_offload::run_tsw(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::time_offload::run_tsw(c, crate::time_offload::TswMut::Clean),
+            crate::time_offload::run_tsw(c, crate::time_offload::TswMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("time_cmd_and_offload_switch_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_wsv_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WsvCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_mmio_and_svc_offload_contract", seed, budget), wsv_gen(), |case: WsvCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "wsv_k0".into(), 1 => "wsv_k1".into(), 2 => "wsv_k2".into(), 3 => "wsv_k3".into(), 4 => "wsv_k4".into(), 5 => "wsv_k5".into(), _ => "wsv_k6".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_services::run_wsv_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_services::wsv_witness_case());
+    let modes = crate::wpu_services::WSV_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_services::run_wsv(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_services::run_wsv(c, crate::wpu_services::WsvMut::Clean),
+            crate::wpu_services::run_wsv(c, crate::wpu_services::WsvMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_mmio_and_svc_offload_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 

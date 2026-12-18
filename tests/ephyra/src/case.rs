@@ -24216,4 +24216,171 @@ fn mutate_hsm(c: &HsmCase, g: &mut Source) -> HsmCase {
 pub fn hsm_gen() -> impl ephyra::Gen<Value = HsmCase> { gen_hsm.with_shrink(shrink_hsm).with_mutate(mutate_hsm).boxed() }
 pub fn hsm_shrink_candidates(c: &HsmCase) -> Vec<HsmCase> { let mut v = Vec::new(); let _ = shrink_hsm(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
+/// ROCK-134 (A2-1655) tsw case: `/bin/time` + the offload switch.
+pub const TSW_MAX_INPUTS: usize = 48;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32 }
+impl TsInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsCase { pub inputs: Vec<TsInput> }
+impl TsCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > TSW_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let zero_tail = |i: &TsInput, from: usize| {
+                let vals = [i.p0, i.p1, i.p2, i.p3, i.p4, i.p5];
+                vals[from..].iter().all(|v| *v == 0)
+            };
+            match i.kind {
+                0 => { if i.p0 > 7 || !zero_tail(i, 1) { return false; } }
+                1 => { if i.p0 > 7 || !zero_tail(i, 1) { return false; } }
+                2 => { if i.p0 > 7 || i.p1 > 7 || i.p2 > 7 || i.p3 > 1 || i.p4 > 4 || i.p5 != 0 { return false; } }
+                3 => { if i.p0 > 14 || !zero_tail(i, 1) { return false; } }
+                4 => { if i.p0 > 7 || !zero_tail(i, 1) { return false; } }
+                5 => { if i.p0 > 3 || !zero_tail(i, 1) { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn tsw_witness_inputs() -> Vec<TsInput> {
+    let mut v = Vec::new();
+    for p0 in 0..8u32 { v.push(TsInput::new(0, p0, 0, 0, 0, 0, 0)); }
+    for p0 in 0..8u32 { v.push(TsInput::new(1, p0, 0, 0, 0, 0, 0)); }
+    v.push(TsInput::new(2, 0, 1, 2, 1, 0, 0));
+    v.push(TsInput::new(2, 0, 1, 2, 0, 0, 0));
+    v.push(TsInput::new(2, 1, 2, 3, 1, 1, 0));
+    v.push(TsInput::new(2, 3, 4, 5, 1, 2, 0));
+    v.push(TsInput::new(2, 0, 0, 0, 0, 4, 0));
+    for p0 in 0..15u32 { v.push(TsInput::new(3, p0, 0, 0, 0, 0, 0)); }
+    for p0 in 0..8u32 { v.push(TsInput::new(4, p0, 0, 0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(TsInput::new(5, p0, 0, 0, 0, 0, 0)); }
+    v
+}
+fn tsw_input(g: &mut Source) -> TsInput {
+    let k = g.int(0u32..6) as u8;
+    match k {
+        0 | 1 => TsInput::new(k, g.int(0u32..=7), 0, 0, 0, 0, 0),
+        2 => TsInput::new(k, g.int(0u32..=7), g.int(0u32..=7), g.int(0u32..=7), g.int(0u32..=1), g.int(0u32..=4), 0),
+        3 => TsInput::new(k, g.int(0u32..=14), 0, 0, 0, 0, 0),
+        4 => TsInput::new(k, g.int(0u32..=7), 0, 0, 0, 0, 0),
+        _ => TsInput::new(k, g.int(0u32..=3), 0, 0, 0, 0, 0),
+    }
+}
+fn gen_tsw(g: &mut Source) -> TsCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = tsw_witness_inputs(); } else {
+        let n = g.int(1u32..=TSW_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(tsw_input(g)); }
+    }
+    inputs.truncate(TSW_MAX_INPUTS);
+    let c = TsCase { inputs };
+    if c.in_support() { c } else { TsCase { inputs: tsw_witness_inputs() } }
+}
+fn shrink_tsw(c: &TsCase, visitor: &mut dyn FnMut(TsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: TsCase, visitor: &mut dyn FnMut(TsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_tsw(c: &TsCase, g: &mut Source) -> TsCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = tsw_input(g); }
+    else if m.inputs.len() < TSW_MAX_INPUTS { m.inputs.push(tsw_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn tsw_gen() -> impl ephyra::Gen<Value = TsCase> { gen_tsw.with_shrink(shrink_tsw).with_mutate(mutate_tsw).boxed() }
+pub fn tsw_shrink_candidates(c: &TsCase) -> Vec<TsCase> { let mut v = Vec::new(); let _ = shrink_tsw(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-135 (A2-1655) wsv case: the WPU MMIO window + streaming services.
+pub const WSV_MAX_INPUTS: usize = 56;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsvInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl WsvInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsvCase { pub inputs: Vec<WsvInput> }
+impl WsvCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WSV_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 12 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 3 || i.p1 > 2 || i.p2 > 1 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 5 || i.p1 > 6 || i.p2 > 5 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 5 || i.p1 > 4 || i.p2 > 5 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 5 || i.p1 > 2 || i.p2 > 5 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 5 || i.p1 > 1 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                6 => { if i.p0 > 2 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn wsv_witness_inputs() -> Vec<WsvInput> {
+    let mut v = Vec::new();
+    for p0 in 0..13u32 { v.push(WsvInput::new(0, p0, 0, 0, 0)); }
+    for (p0, p1) in [(1u32, 0u32), (2, 0), (2, 1), (3, 0)] { v.push(WsvInput::new(1, p0, p1, 0, 0)); }
+    for (p0, p1, p2) in [(0u32, 0u32, 0u32), (1, 1, 0), (2, 1, 0), (2, 4, 0), (3, 1, 0), (3, 2, 1), (4, 1, 0), (5, 1, 0), (2, 6, 0), (0, 1, 5)] {
+        v.push(WsvInput::new(2, p0, p1, p2, 0));
+    }
+    for (p0, p1, p2) in [(2u32, 1u32, 0u32), (3, 2, 0), (2, 3, 1), (4, 1, 0), (2, 1, 5), (3, 1, 5), (4, 4, 0)] {
+        v.push(WsvInput::new(3, p0, p1, p2, 0));
+    }
+    for (p0, p1, p2) in [(2u32, 0u32, 0u32), (2, 1, 0), (2, 2, 0), (2, 0, 2), (4, 0, 0), (4, 2, 0), (2, 0, 5)] {
+        v.push(WsvInput::new(4, p0, p1, p2, 0));
+    }
+    for p0 in 0..6u32 { v.push(WsvInput::new(5, p0, 0, 0, 0)); }
+    for (p0, p1) in [(0u32, 1u32), (1, 1), (2, 1)] { v.push(WsvInput::new(5, p0, p1, 0, 0)); }
+    for p0 in 0..3u32 { v.push(WsvInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn wsv_input(g: &mut Source) -> WsvInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => WsvInput::new(k, g.int(0u32..=11), 0, 0, 0),
+        1 => WsvInput::new(k, g.int(0u32..=3), g.int(0u32..=2), g.int(0u32..=1), 0),
+        2 => WsvInput::new(k, g.int(0u32..=5), g.int(0u32..=5), g.int(0u32..=5), 0),
+        3 => WsvInput::new(k, g.int(0u32..=5), g.int(0u32..=4), g.int(0u32..=5), 0),
+        4 => WsvInput::new(k, g.int(0u32..=5), g.int(0u32..=2), g.int(0u32..=5), 0),
+        5 => WsvInput::new(k, g.int(0u32..=5), g.int(0u32..=1), 0, 0),
+        _ => WsvInput::new(k, g.int(0u32..=2), 0, 0, 0),
+    }
+}
+fn gen_wsv(g: &mut Source) -> WsvCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wsv_witness_inputs(); } else {
+        let n = g.int(1u32..=WSV_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wsv_input(g)); }
+    }
+    inputs.truncate(WSV_MAX_INPUTS);
+    let c = WsvCase { inputs };
+    if c.in_support() { c } else { WsvCase { inputs: wsv_witness_inputs() } }
+}
+fn shrink_wsv(c: &WsvCase, visitor: &mut dyn FnMut(WsvCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WsvCase, visitor: &mut dyn FnMut(WsvCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wsv(c: &WsvCase, g: &mut Source) -> WsvCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wsv_input(g); }
+    else if m.inputs.len() < WSV_MAX_INPUTS { m.inputs.push(wsv_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wsv_gen() -> impl ephyra::Gen<Value = WsvCase> { gen_wsv.with_shrink(shrink_wsv).with_mutate(mutate_wsv).boxed() }
+pub fn wsv_shrink_candidates(c: &WsvCase) -> Vec<WsvCase> { let mut v = Vec::new(); let _ = shrink_wsv(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
 

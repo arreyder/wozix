@@ -143,3 +143,5 @@ pub mod userland_polish;
 pub mod process_nice;
 pub mod timezone_consumers;
 pub mod coproc_hotspot;
+pub mod time_offload;
+pub mod wpu_services;

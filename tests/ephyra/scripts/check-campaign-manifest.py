@@ -66,6 +66,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "maux_resolve_clients_contract", "mshwrap_test_t_sigint_contract",
                      "userland_polish_contract", "process_nice_contract",
                      "timezone_parser_and_consumers_contract", "coproc_offload_hotspot_map_contract",
+                     "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 
 

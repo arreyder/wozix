@@ -14,7 +14,6 @@ if [ "$tmp_avail_kb" -lt 2097152 ]; then
     echo "run-campaign: /tmp has only ${tmp_avail_kb} KiB free (<2 GiB); freeing stale /tmp/wozix-ephyra-* (older than 60m) did not recover enough space" >&2
     exit 1
 fi
-ulimit -v 4194304
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 # A2-1307: slice drivers shell out to gcc, which may be a ccache
@@ -23,6 +22,15 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 export CCACHE_DISABLE="${CCACHE_DISABLE:-1}"
 if [ -d /tmp/wozix-cargo-home ]; then export CARGO_HOME="${CARGO_HOME:-/tmp/wozix-cargo-home}"; fi
 cd "$(dirname "$0")/.."
+# A2-1655: prebuild the *dev* profile uncapped. `cargo run` below
+# rebuilds it inside the 4 GiB cap and dies with rustc SIGABRT on a
+# fresh worktree (A2-1453); the documented `cargo test --no-run`
+# prebuild only builds the *test* profile. Set A2_SKIP_PREBUILD=1 to
+# bypass (e.g. when the caller already built).
+if [ "${A2_SKIP_PREBUILD:-0}" != 1 ]; then
+    cargo build --offline --quiet
+fi
+ulimit -v 4194304
 # A2-1311: resolve and report the manifest path so callers (and
 # check-campaign-manifest.py with no argument) can find it. The
 # campaign binary prints the path it wrote, but a default --out is a
