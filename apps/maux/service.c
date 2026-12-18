@@ -116,42 +116,90 @@ static void usage(void)
             "       service [-f /etc/rc.conf] [-p piddir] [-b cmdline] runlevel [<1|2|3>]\n");
 }
 
+/* A2-1720: fd I/O, not stdio FILEs.  A2-1637 grew this image and left
+ * __heap_default_limit at 190 B, too small for fopen's FILE + buffer, so
+ * every read of /etc/rc.conf failed at boot ("service: cannot read") and no
+ * service started.  open/read/write allocate nothing; they reach the same
+ * rw.c byte path fopen's FILE did, so the text on the card is unchanged. */
+static int fd_slurp(const char *path, char *buf, size_t cap)
+{
+    size_t n = 0;
+    int fd = open(path, O_RDONLY);
+
+    if (fd < 0)
+        return -1;
+    while (n + 1 < cap) {
+        int r = read(fd, buf + n, (unsigned)(cap - 1 - n));
+        if (r <= 0)
+            break;
+        n += (size_t)r;
+    }
+    if (n + 1 >= cap) {                 /* full: is there more? */
+        char extra;
+        if (read(fd, &extra, 1) > 0)
+            n = cap;                    /* caller: too large */
+    }
+    close(fd);
+    if (n < cap)
+        buf[n] = '\0';
+    return (int)n;
+}
+
+static int fd_spill(const char *path, const char *text)
+{
+    size_t n = strlen(text);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+    if (fd < 0)
+        return -1;
+    while (n) {
+        int w = write(fd, text, (unsigned)n);
+        if (w <= 0) {
+            close(fd);
+            return -1;
+        }
+        text += w;
+        n -= (size_t)w;
+    }
+    return close(fd) == 0 ? 0 : -1;
+}
+
+static int fd_spill_int(const char *path, int v)
+{
+    char b[16];
+    snprintf(b, sizeof b, "%d\n", v);
+    return fd_spill(path, b);
+}
+
 static int read_conf_file(const char *path, struct rc_conf *c)
 {
-    FILE *f = fopen(path, "r");
     char buf[1024];
-    size_t n;
 
-    if (!f)
+    if (fd_slurp(path, buf, sizeof buf) < 0)
         return -1;
-    n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = '\0';
+    buf[sizeof buf - 1] = '\0';           /* as before: the first 1023 B */
     return rc_conf_parse(buf, c);
 }
 
 static int read_pid_file(const char *path, int *pid)
 {
-    FILE *f = fopen(path, "r");
     char buf[32];
+    int n = fd_slurp(path, buf, sizeof buf);
 
-    if (!f)
+    if (n <= 0)
         return -1;
-    if (!fgets(buf, sizeof buf, f)) {
-        fclose(f);
-        return -1;
+    buf[sizeof buf - 1] = '\0';
+    {                                     /* fgets: the first line only */
+        char *nl = strchr(buf, '\n');
+        if (nl)
+            nl[1] = '\0';
     }
-    fclose(f);
     return rc_parse_pid(buf, pid);
 }
 
 static int write_pid_file(const char *path, int pid)
 {
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return -1;
-    fprintf(f, "%d\n", pid);
-    return fclose(f) == 0 ? 0 : -1;
+    return fd_spill_int(path, pid);
 }
 
 static int proc_alive(int pid)
@@ -429,15 +477,11 @@ static int svc_enabled(const struct rc_service *s, const struct rc_conf *c, int 
 static int boot_runlevel(const struct rc_conf *c)
 {
     char buf[256];
-    FILE *f = fopen(boot_cmdline_path, "r");
-    size_t n;
     int level = 0;
 
-    if (!f)
+    if (fd_slurp(boot_cmdline_path, buf, sizeof buf) < 0)
         return c->default_runlevel;
-    n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = '\0';
+    buf[sizeof buf - 1] = '\0';
     if (rc_parse_boot_runlevel(buf, &level) == 0)
         return level;
     return c->default_runlevel;
@@ -449,15 +493,12 @@ static int boot_runlevel(const struct rc_conf *c)
 static int boot_word(const char *word)
 {
     char buf[256];
-    FILE *f = fopen(boot_cmdline_path, "r");
-    size_t n, wl = strlen(word);
+    size_t wl = strlen(word);
     int found = 0;
 
-    if (!f)
+    if (fd_slurp(boot_cmdline_path, buf, sizeof buf) < 0)
         return 0;
-    n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = '\0';
+    buf[sizeof buf - 1] = '\0';
     {
         const char *p = buf;
         while (*p) {
@@ -478,33 +519,21 @@ static int boot_word(const char *word)
 static int current_runlevel(const struct rc_conf *c)
 {
     char pp[RC_RUNDIR_MAX + 16];
-    FILE *f;
-    int ch;
+    char b[4];
 
-    if (rc_runlevel_path(pp, sizeof pp) == 0) {
-        f = fopen(pp, "r");
-        if (f) {
-            ch = fgetc(f);
-            fclose(f);
-            if (ch >= '1' && ch <= '3')
-                return ch - '0';
-        }
-    }
+    if (rc_runlevel_path(pp, sizeof pp) == 0 &&
+        fd_slurp(pp, b, sizeof b) > 0 && b[0] >= '1' && b[0] <= '3')
+        return b[0] - '0';
     return boot_runlevel(c);
 }
 
 static int write_runlevel_file(int level)
 {
     char pp[RC_RUNDIR_MAX + 16];
-    FILE *f;
 
     if (rc_runlevel_path(pp, sizeof pp) != 0)
         return -1;
-    f = fopen(pp, "w");
-    if (!f)
-        return -1;
-    fprintf(f, "%d\n", level);
-    return fclose(f) == 0 ? 0 : -1;
+    return fd_spill_int(pp, level);
 }
 
 static int cmd_list(const struct rc_conf *c)
@@ -581,39 +610,26 @@ static int cmd_runlevel(const struct rc_conf *c, int argc, char *argv[], int arg
 static int cmd_enable(const char *conf, const char *name, int yes)
 {
     static char text[2048], out[2048];
-    FILE *f = fopen(conf, "r");
-    size_t n;
+    int n = fd_slurp(conf, text, sizeof text);
     int rc;
-    FILE *o;
 
-    if (!f) {
+    if (n < 0) {
         fprintf(stderr, "service: cannot read %s\n", conf);
         return 1;
     }
-    n = fread(text, 1, sizeof text - 1, f);
-    if (n == sizeof text - 1 && fgetc(f) != EOF) {
-        fclose(f);
+    if ((size_t)n >= sizeof text) {
         fprintf(stderr, "service: %s too large to edit\n", conf);
         return 1;
     }
-    fclose(f);
-    text[n] = '\0';
     rc = rc_conf_set_enable(text, name, yes, out, sizeof out);
     if (rc < 0) {
         fprintf(stderr, "service: cannot set ENABLE_%s\n", name);
         return 1;
     }
-    o = fopen(conf, "w");
-    if (!o) {
+    if (fd_spill(conf, out) != 0) {
         fprintf(stderr, "service: cannot write %s\n", conf);
         return 1;
     }
-    if (fputs(out, o) == EOF) {
-        fclose(o);
-        fprintf(stderr, "service: cannot write %s\n", conf);
-        return 1;
-    }
-    fclose(o);
     printf("service: %s %s\n", name, yes ? "enabled" : "disabled");
     return 0;
 }
@@ -695,11 +711,7 @@ static int cmd_boot(const struct rc_conf *c)
     int i, level = boot_runlevel(c);
 
     if (c->boot_verbose) {
-        FILE *m = fopen(boot_marker_path, "w");
-        if (m) {
-            fprintf(m, "verbose\n");
-            if (fclose(m) != 0) { }
-        }
+        (void)fd_spill(boot_marker_path, "verbose\n");
     }
     for (i = 0; i < NSERVICES; ++i) {
         const struct rc_service *s = rc_service_lookup(service_names[i]);
