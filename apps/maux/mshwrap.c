@@ -32,13 +32,18 @@
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "crtidle_core.h"
 #include "pty_relay_core.h"  /* pr_to_master: Enter -> $8D commit */
+#include "rc_login.h"        /* LOGIN_REQUIRED (A2-1616) */
+#include "ttyname.h"         /* tty_of_fd: the console's utmp line (A2-1616) */
+#include "utmp.h"            /* the console session record (A2-1616) */
 
 #define MW_REAL_SHELL "/bin/msh.real"
 #define MW_BLANKER    "/bin/crtblank"
@@ -129,6 +134,66 @@ static int mw_passthrough(int argc, char **argv)
     return 127;
 }
 
+/* A2-1544: the local console consumes 0x03 as an INTR before a reader
+ * ever sees it (the console keeps ^C a signal in every mode), so the
+ * wrapper declares ITSELF the console's foreground job and forwards the
+ * SIGINT it receives as a plain 0x03 on the PTY master: the pair's
+ * discipline then signals the shell's real foreground job.  Without
+ * this the console ^C swept an empty fg set and killed nothing. */
+static volatile unsigned char mw_intr;
+static void mw_on_int(int sig) { (void)sig; mw_intr = 1; }
+
+/* A2-1616: LOGIN_REQUIRED=YES sends the bare console to login instead of
+ * the unauthenticated msh$.  One exec, so the console fds pass through and
+ * login writes the session's own utmp record and runs the user's shell. */
+static int mw_exec_login(void)
+{
+    char *av[2];
+    char *empty_env[1];
+
+    av[0] = (char *)"/bin/login";
+    av[1] = 0;
+    empty_env[0] = 0;
+    execve("/bin/login", av, environ ? environ : empty_env);
+    return 127;
+}
+
+/* A2-1616: the console relay's utmp record, so who/w list the local console
+ * (tty1-tty4) beside the SSC getty (ttya0) and inetd's telnet ptysN
+ * sessions.  The pid is the real shell's, which lives as long as the
+ * session; the record is removed when the relay ends. */
+static const char *mw_utmp_path;
+static char mw_utmp_line[UT_LINE];
+
+static void mw_utmp_add(pid_t pid)
+{
+    struct utmp_ent e;
+    const char *user;
+    time_t now;
+
+    tty_of_fd(0, mw_utmp_line);
+    memset(&e, 0, sizeof e);
+    e.type = UT_USER;
+    e.pid = (unsigned char)pid;
+    /* The getty field is the session key: getty leads its own, login's
+     * record carries login's (its setsid), and a shell the wrapper relays
+     * carries whatever session it was started in (0 = the wrapper's own
+     * pid, the login.c/A2-896 convention).  mesg and write match by it. */
+    e.getty = (unsigned char)(getsid(getpid()) ? getsid(getpid()) : getpid());
+    strncpy(e.line, mw_utmp_line, UT_LINE - 1);
+    user = mw_env("USER");
+    strncpy(e.user, user && *user ? user : "root", UT_NAME - 1);
+    now = time(0);
+    e.login = now == (time_t)-1 ? 0 : (unsigned long)now;
+    mw_utmp_path = ut_write(&e);
+}
+
+static void mw_utmp_del(void)
+{
+    if (mw_utmp_path)
+        ut_update(mw_utmp_path, mw_utmp_line, 0);
+}
+
 static int mw_write_all(int fd, const char *buf, int n)
 {
     int off = 0;
@@ -140,6 +205,65 @@ static int mw_write_all(int fd, const char *buf, int n)
         off += w;
     }
     return 0;
+}
+
+/* A2-1557: console input the PTY master would not take yet.  The master is
+ * O_NONBLOCK so a busy shell (or a full input queue) cannot stall the relay:
+ * while it was blocking, the wrapper stopped draining the 64-byte console
+ * ring and TTY_PUSHKEY dropped the newest keys of every long scripted line
+ * (a 130-byte line lost its tail).  Queue in order, flush as the shell
+ * takes it. */
+#define MW_PEND_MAX 1024
+static int mw_pend_flush(int fd, unsigned char *b, unsigned *n)
+{
+    while (*n) {
+        int w = (int)write(fd, b, *n);
+        if (w < 0 && errno == EAGAIN)
+            return 0;           /* full: retried next round */
+        if (w <= 0)
+            return -1;
+        *n -= (unsigned)w;
+        if (*n)
+            memmove(b, b + w, *n);
+    }
+    return 0;
+}
+
+/* A2-1544/A2-1557: drain the console's raw ring into the PTY queue.  The
+ * kernel's raw type-ahead ring is 64 bytes and TTY_PUSHKEY drops the newest
+ * key when it fills, so the wrapper must empty it between console writes
+ * (TTY_WR_BUSY stops the tick cooking, and a write's whole length is one
+ * island).  fd 0 is O_NONBLOCK: an empty ring is EAGAIN, not a wait.
+ * Returns -1 on a console read error or EOF. */
+static int mw_drain_console(struct pr_state *pr, int master,
+                            unsigned char *pend, unsigned *pend_len,
+                            unsigned long *last_key, int *at_prompt)
+{
+    char buf[64];
+    unsigned char mbuf[64];
+    unsigned mn;
+    int n;
+
+    while (*pend_len < MW_PEND_MAX) {
+        n = (int)read(0, buf, sizeof buf);
+        if (n < 0 && errno == EAGAIN)
+            break;
+        if (n <= 0)
+            return -1;
+        /* Console keys -> PTY master discipline (a2xterm/getty/inetd
+         * shared core): CR/LF fold to the $8D commit byte the kernel
+         * line discipline needs, ^C/^D stay plain. */
+        mn = pr_to_master(pr, (unsigned char *)buf, (unsigned)n, mbuf);
+        if (mn) {
+            if (*pend_len + mn > MW_PEND_MAX)
+                mn = (unsigned)(MW_PEND_MAX - *pend_len);
+            memcpy(pend + *pend_len, mbuf, mn);
+            *pend_len += mn;
+        }
+        *last_key = mw_now();
+        *at_prompt = 0;
+    }
+    return mw_pend_flush(master, pend, pend_len);
 }
 
 /* Run the saver in the foreground on the inherited console fds and
@@ -175,6 +299,8 @@ int main(int argc, char **argv)
     struct pr_state pr;
     unsigned long timeout_s, last_key;
     int master = -1, slave = -1, at_prompt = 0, have_tty = 0;
+    unsigned char pend[MW_PEND_MAX];
+    unsigned pend_len = 0;
     pid_t pid;
 
     (void)argc;
@@ -186,6 +312,12 @@ int main(int argc, char **argv)
     if (!ci_is_local_console(maux_fdstat(0)) ||
         !ci_is_local_console(maux_fdstat(1)))
         return mw_passthrough(argc, argv);
+
+    /* A2-1616: an explicit login policy takes the bare console over before
+     * the relay's CRT-blank setup (login prompts, then runs the shell). */
+    if (rl_login_required())
+        return mw_exec_login();
+
     if (maux_ttygeo(0, &geo) != 0 || geo.cols != 80)
         return mw_passthrough(argc, argv);
 
@@ -196,6 +328,17 @@ int main(int argc, char **argv)
     if (pty_open_any(&master, &slave, (int *)0) < 0)
         return mw_passthrough(argc, argv);
 
+    {   /* A2-1544: the shell's fd 0 is this PTY slave, not the console, so a
+         * tool that names its terminal (write/wall) cannot see tty1 from the
+         * fd.  Publish the console the wrapper is on; ttyname.h prefers it
+         * when fdstat says PTY. */
+        int kind = maux_fdstat(0);
+        if (kind >= 0x80 && kind < 0x84) {
+            char nm[6] = "tty1";
+            nm[3] = (char)('1' + (kind - 0x80));
+            (void)setenv("MAUX_TTY", nm, 1);
+        }
+    }
     {
         /* maux_spawn, not fork+execve: the guest fork path never
          * execve's an LC binary (msh's guest children all spawn; its
@@ -220,6 +363,7 @@ int main(int argc, char **argv)
         return mw_passthrough(argc, argv);
     }
     close(slave);
+    mw_utmp_add(pid);
 
     prompt = mw_env("PS1");
     if (!prompt || !*prompt)
@@ -231,15 +375,32 @@ int main(int argc, char **argv)
         if (tcsetattr(0, TCSANOW, &raw) == 0)
             have_tty = 1;
     }
+    (void)fcntl(0, F_SETFL, O_NONBLOCK);   /* drain the ring without waiting */
+    (void)fcntl(master, F_SETFL, O_NONBLOCK);   /* pend instead of blocking */
 
     last_key = mw_now();
     memset(&pr, 0, sizeof pr);
+    {
+        unsigned char fg[4] = {1, 0, 0, 0};
+        fg[1] = (unsigned char)getpid();
+        (void)maux_syscall(17, fg);      /* console's fg job: this wrapper */
+        signal(SIGINT, mw_on_int);
+    }
     for (;;) {
         struct pollfd pfd[2];
         unsigned long now = mw_now();
         unsigned long deadline = 0;
         int r;
 
+        if (mw_intr) {                   /* console ^C: relay it to the pair */
+            mw_intr = 0;
+            if (pend_len < MW_PEND_MAX)
+                pend[pend_len++] = 0x03;
+            last_key = mw_now();
+            at_prompt = 0;
+        }
+        if (mw_pend_flush(master, pend, &pend_len) < 0)
+            break;
         /* Reap-check without blocking; a dead shell ends the relay. */
         {
             int st;
@@ -274,6 +435,8 @@ int main(int argc, char **argv)
              * A 0 return just re-loops and re-checks expiry. */
             int ms = (deadline && now)
                          ? ci_poll_ms(timeout_s, last_key, now) : -1;
+            if (pend_len && (ms < 0 || ms > 20))
+                ms = 20;            /* flush the queue next round */
             r = poll(pfd, 2, ms);
         }
         if (r < 0) {
@@ -284,27 +447,19 @@ int main(int argc, char **argv)
         if (r == 0)
             continue;           /* deadline: loop rechecks expiry */
 
-        if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            char buf[64];
-            unsigned char mbuf[64];
-            unsigned mn;
-            int n = (int)read(0, buf, sizeof buf);
-            if (n <= 0)
-                break;          /* console EOF: tear down below */
-            /* Console keys -> PTY master discipline (a2xterm/getty/
-             * inetd shared core): CR/LF fold to the $8D commit byte
-             * the kernel line discipline needs, ^C/^D stay plain. */
-            mn = pr_to_master(&pr, (unsigned char *)buf, (unsigned)n, mbuf);
-            if (mn && mw_write_all(master, (char *)mbuf, (int)mn) < 0)
-                break;
-            last_key = mw_now();
-            at_prompt = 0;
-        }
+        if (mw_drain_console(&pr, master, pend, &pend_len,
+                             &last_key, &at_prompt) < 0)
+            goto console_eof;
         if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             char buf[128];
             int n = (int)read(master, buf, sizeof buf);
             unsigned i;
-            if (n <= 0)
+            if (n < 0) {
+                if (errno == EAGAIN)
+                    continue;   /* raced with the poll: next round */
+                break;
+            }
+            if (n == 0)
                 break;          /* shell side EOF: it exited */
             if (mw_write_all(1, buf, n) < 0)
                 break;
@@ -319,6 +474,8 @@ int main(int argc, char **argv)
         }
     }
 
+console_eof:
+    mw_utmp_del();
     if (have_tty)
         (void)tcsetattr(0, TCSANOW, &orig);
     (void)kill(pid, SIGHUP);

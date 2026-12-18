@@ -14,6 +14,7 @@
 
 #include "cli_help.h"
 #include <net.h>
+#include <resolve.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -27,24 +28,25 @@ static char g_buf[GP_BUF];              /* the last response */
 static char g_sel[GOPHER_SEL_MAX];      /* the selector we are fetching now */
 static char g_host[GOPHER_HOST_MAX];    /* the host we are fetching from */
 
-/* "tcp://<host>:<port>" without snprintf (which would link mini-stdio). */
+/* "tcp://<host>:<port>" without snprintf (which would link mini-stdio). The
+ * host goes through the shared chip resolver first (A2-1614): a literal is
+ * unchanged, a name resolves via /etc/hosts and the W5100, and a name it
+ * cannot place keeps the old gateway-only path -- with a notice, so the
+ * fallback is never silent. net_prefer_ksock(1) in main() lets the chip
+ * carry a resolved host; gopher does not refuse the gateway, so nothing
+ * here can strand a session. */
 static int gp_connect(unsigned port)
 {
     static char spec[GOPHER_HOST_MAX + 24];
-    int o = 0, i;
-    unsigned pv = port ? port : GOPHER_PORT_DEF;
-    char digits[6];
-    int nd = 0;
+    int r = gopher_spec(g_host, port, maux_resolve_literal, spec, sizeof spec);
 
-    for (i = 0; "tcp://"[i]; i++)
-        spec[o++] = "tcp://"[i];
-    for (i = 0; g_host[i] && o < (int)sizeof spec - 12; i++)
-        spec[o++] = g_host[i];
-    spec[o++] = ':';
-    do { digits[nd++] = (char)('0' + (pv % 10u)); pv /= 10u; } while (pv);
-    while (nd > 0)
-        spec[o++] = digits[--nd];
-    spec[o] = '\0';
+    if (r == -2) {
+        tf_puts(2, "gopher: cannot resolve ");
+        tf_puts(2, g_host);
+        tf_puts(2, " over the chip, trying the gateway\n");
+    }
+    if (r < 0 && r != -2)
+        return -1;
     return net_open(spec);
 }
 
@@ -229,6 +231,7 @@ int main(int argc, char **argv)
         gp_usage();
         return 2;
     }
+    net_prefer_ksock(1);             /* A2-1614: a resolved host may use the chip */
     g_sel[0] = '\0';
     if (selarg)
         for (i = 0; i < GOPHER_SEL_MAX - 1 && selarg[i]; i++)

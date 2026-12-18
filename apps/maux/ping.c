@@ -27,8 +27,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <kstat.h>
+#include <ksock.h>
 #include <maux.h>
 #include <net.h>
+#include <resolve_core.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,15 +66,16 @@ static void on_signal(int sig)
     stop = 1;
 }
 
-static void usage(void)
+static void usage(FILE *out)
 {
-    fprintf(stderr, "usage: ping [-c count] [-p port] [-i ticks] [-I | -T] [-S] host\n"
-                    "  host:      real ICMP echo (gateway resolves names)\n"
-                    "  host:port: TCP-connect reachability probe\n"
-                    "  -I: force ICMP echo via netd (needs a bare IPv4 address)\n"
-                    "  -T: force the TCP-connect probe (default port 80; the chip when present)\n"
-                    "  -S: use the serial a2netgw line explicitly (default: refused when\n"
-                    "      a network chip is present or getty holds the serial console)\n");
+    fprintf(out, "usage: ping [-c count] [-p port] [-i ticks] [-I | -T] [-S] host\n"
+                 "  host:      real ICMP echo (the chip when present, else netd/gateway)\n"
+                 "  host:port: TCP-connect reachability probe\n"
+                 "  -I: force ICMP echo via netd (needs a bare IPv4 address)\n"
+                 "  -T: force the TCP-connect probe (default port 80; the chip when present)\n"
+                 "  -S: use the serial a2netgw line explicitly (default: refused when\n"
+                 "      getty holds the serial console)\n"
+                 "  -h/--help: show this help and exit 0\n");
 }
 
 /* Queue one ICMP echo request with netd and wait up to wait_ticks for the
@@ -81,9 +84,9 @@ static void usage(void)
  * match; a rotated-away tap just reads as a loss. */
 static int ping_icmp_once(const char *ip, unsigned id, unsigned seq, long wait_ticks)
 {
-    static char line[512];
-    static unsigned char pkt[1200];
-    static char tap[8192];
+    static char line[256];
+    static unsigned char pkt[512];
+    static char tap[512];
     netd_req r;
     int n, fd;
     struct maux_tickinfo tick;
@@ -149,6 +152,206 @@ static int ping_icmp_once(const char *ip, unsigned id, unsigned seq, long wait_t
     }
     fprintf(stderr, "ping: no reply for seq=%u within %ld ticks\n",
             seq, (long)wait_ticks);
+    return -1;
+}
+
+/* A2-1613: chip-only resolution without linking resolve.o (its text and
+ * statics overflow ping's flat image; only the header-pure helpers from
+ * <resolve_core.h> come in): literal -> /etc/hosts -> DNS A query over the
+ * chip's UDP sockets to the first nameserver in /etc/resolv.conf. The
+ * serial gateway is never touched. 0 with ip[4] set, or -1. */
+static int ping_read_file(const char *path, char *buf, unsigned cap)
+{
+    int fd = open(path, O_RDONLY), n;
+
+    if (fd < 0)
+        return -1;
+    n = read(fd, buf, (int)cap - 1);
+    close(fd);
+    if (n < 0)
+        return -1;
+    buf[n] = '\0';
+    return n;
+}
+
+static int ping_eq_ci(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+        a++; b++;
+    }
+    return *a == *b;
+}
+
+/* One whitespace-delimited token from text[*pos..eol] into tok; returns
+ * its length, or 0 at end of line. '#' starts a comment. */
+static int ping_tok(const char *text, int eol, int *pos, char *tok, unsigned cap)
+{
+    int i = *pos, n = 0;
+    while (i < eol && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r'))
+        i++;
+    if (i >= eol || text[i] == '#') { *pos = eol; return 0; }
+    while (i < eol && text[i] != ' ' && text[i] != '\t' && text[i] != '\r') {
+        if ((unsigned)n + 1 < cap) tok[n++] = text[i];
+        i++;
+    }
+    tok[n] = '\0';
+    *pos = i;
+    return n;
+}
+
+static int ping_resolve_chip(const char *host, unsigned char ip[4])
+{
+    static char text[512];
+    static unsigned char pkt[160];
+    ip4_addr a;
+    struct maux_tickinfo tick;
+    unsigned id;
+    int n;
+
+    if (ip4_parse_dotted(host, &a)) {
+        ip4t_bytes(a, ip);
+        return 0;
+    }
+    /* /etc/hosts: "address name [name...]" per line. */
+    n = ping_read_file("/etc/hosts", text, sizeof text);
+    if (n > 0) {
+        int pos = 0;
+        while (pos < n) {
+            int eol = pos, p;
+            char tok[64];
+            ip4_addr ha;
+            while (eol < n && text[eol] != '\n') eol++;
+            p = pos;
+            if (ping_tok(text, eol, &p, tok, sizeof tok) > 0 &&
+                ip4_parse_dotted(tok, &ha)) {
+                while (ping_tok(text, eol, &p, tok, sizeof tok) > 0) {
+                    if (ping_eq_ci(tok, host)) {
+                        ip4t_bytes(ha, ip);
+                        return 0;
+                    }
+                }
+            }
+            pos = eol + 1;
+        }
+    }
+    /* /etc/resolv.conf: first "nameserver <ip>" wins (no search domains:
+     * query the name as given). */
+    n = ping_read_file("/etc/resolv.conf", text, 256);
+    if (n <= 0)
+        return -1;
+    {
+        unsigned char nsb[4];
+        int pos = 0, have_ns = 0;
+        while (pos < n && !have_ns) {
+            int eol = pos, p;
+            char tok[64];
+            while (eol < n && text[eol] != '\n') eol++;
+            p = pos;
+            if (ping_tok(text, eol, &p, tok, sizeof tok) > 0 &&
+                ping_eq_ci(tok, "nameserver") &&
+                ping_tok(text, eol, &p, tok, sizeof tok) > 0 &&
+                ip4_parse_dotted(tok, &a)) {
+                ip4t_bytes(a, nsb);
+                have_ns = 1;
+            }
+            pos = eol + 1;
+        }
+        if (!have_ns)
+            return -1;
+        if (maux_tick(&tick) == 0)
+            id = (unsigned)(tick.ticks ^ ((unsigned long)getpid() << 8) ^
+                            (tick.ticks >> 7)) & 0xFFFFu;
+        else
+            id = 0x1234u;
+        {
+            int qn = rc_dns_build_a(host, id, pkt, (int)sizeof pkt);
+            unsigned long deadline = 0;
+            int fd;
+            if (qn < 0)
+                return -1;
+            fd = ksock_open(KSOCK_UDP, nsb, 53, 0);
+            if (fd < 0)
+                return -1;
+            if (write(fd, pkt, (unsigned)qn) != qn) {
+                close(fd);
+                return -1;
+            }
+            if (maux_tick(&tick) == 0)
+                deadline = tick.ticks + 240UL;
+            for (;;) {
+                unsigned char mask = (unsigned char)(1u << fd);
+                int pr = maux_poll(mask, deadline);
+                int rlen;
+                if (pr <= 0) {
+                    if (maux_tick(&tick) == 0 && tick.ticks < deadline)
+                        continue;
+                    break;
+                }
+                rlen = read(fd, pkt, (int)sizeof pkt);
+                if (rlen <= 0)
+                    break;
+                if (rc_dns_first_a(pkt, rlen, id, host, &a) == 0) {
+                    close(fd);
+                    ip4t_bytes(a, ip);
+                    return 0;
+                }
+                if (rlen >= 12 && (((unsigned)pkt[0] << 8) | pkt[1]) == id)
+                    break;
+            }
+            close(fd);
+        }
+    }
+    return -1;
+}
+
+/* A2-1613: one real ICMP echo on the W5100 chip itself (KSOCK_IPRAW:
+ * Sn_MR_IPRAW + Sn_PROTO=ICMP in the driver). fd is an open IPRAW socket
+ * to ip4; send the echo request built by ping_icmp_build, then read ICMP
+ * messages (the driver strips the chip's 6-byte IPRAW header) until the matching reply arrives or the bounded wait
+ * (PING_REPLY_WAIT_MIN ticks, 16-bit safe) expires. Returns RTT ms, or -1. */
+static int ping_chip_icmp_once(int fd, unsigned id, unsigned seq)
+{
+    static unsigned char msg[64];
+    static unsigned char pkt[192];
+    static const unsigned char payload[32] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    };
+    struct maux_tickinfo tick;
+    unsigned long t0, deadline;
+    int n;
+
+    n = ping_icmp_build(msg, sizeof msg, id, seq, payload, sizeof payload);
+    if (n <= 0)
+        return -1;
+    if (maux_tick(&tick) != 0)
+        return -1;
+    t0 = tick.ticks;
+    deadline = t0 + (unsigned long)PING_REPLY_WAIT_MIN;
+    if (write(fd, msg, (unsigned)n) != n)
+        return -1;
+    for (;;) {
+        unsigned char mask = (unsigned char)(1u << fd);
+        int rlen;
+
+        if (maux_poll(mask, deadline) <= 0) {
+            if (maux_tick(&tick) == 0 && tick.ticks < deadline && !stop)
+                continue;   /* a poll error must not cut the wait short */
+            break;
+        }
+        rlen = read(fd, pkt, (int)sizeof pkt);
+        if (rlen <= 0)
+            continue;
+        if (!ping_icmp_rx_valid(pkt, rlen, id, seq))
+            continue;       /* someone else's datagram: keep waiting */
+        if (maux_tick(&tick) != 0)
+            return -1;
+        return (int)(((tick.ticks - t0) * 1000UL) / 60UL);
+    }
     return -1;
 }
 
@@ -224,12 +427,17 @@ int main(int argc, char *argv[])
     int force_icmp = 0, force_tcp = 0, serial = 0, mode = PING_MODE_GATEWAY;
     char target[PING_TARGET_MAX];
     unsigned char chip_ip[4];
+    unsigned char icmp_ip[4];
+    int icmp_fd = -1;
     unsigned chip_port = 0;
     struct ping_stats st;
     int i, n, header = 0;
 
     for (i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
+        if (ping_is_help(argv[i])) {
+            usage(stdout);
+            return 0;
+        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
             count = atol(argv[++i]);
         else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc)
             port_opt = argv[++i];
@@ -242,21 +450,21 @@ int main(int argc, char *argv[])
         else if (strcmp(argv[i], "-S") == 0)
             serial = 1;
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            usage();
+            usage(stderr);
             return 2;
         } else if (!host)
             host = argv[i];
         else {
-            usage();
+            usage(stderr);
             return 2;
         }
     }
     if (!host) {
-        usage();
+        usage(stderr);
         return 2;
     }
     if (count < 1 || count > 1000 || interval < 0 || interval > 600) {
-        usage();
+        usage(stderr);
         return 2;
     }
     serial = serial_requested(serial);
@@ -268,7 +476,7 @@ int main(int argc, char *argv[])
                               ping_host_is_ipv4(host, port_opt),
                               netd_present(), chip, serial);
         if (mode == PING_MODE_ERR_USAGE) {
-            usage();
+            usage(stderr);
             return 2;
         }
         if (force_icmp && port_opt) {
@@ -279,15 +487,13 @@ int main(int argc, char *argv[])
             fprintf(stderr, "ping: -I needs an IPv4 address (the gateway resolves names)\n");
             return 2;
         }
-        if (mode == PING_MODE_ERR_CHIP_ICMP ||
-            (mode == PING_MODE_GATEWAY &&
-             ping_serial_block(chip, held, serial) != PING_SERIAL_OK)) {
+        if (mode == PING_MODE_GATEWAY &&
+            ping_serial_block(chip, held, serial) != PING_SERIAL_OK) {
             char msg[256];
-            int rn, why = mode == PING_MODE_ERR_CHIP_ICMP
-                          ? PING_MODE_ERR_CHIP_ICMP
-                          : ping_serial_block(chip, held, serial);
+            int rn = ping_format_refusal(msg, sizeof msg,
+                                         ping_serial_block(chip, held, serial),
+                                         host);
 
-            rn = ping_format_refusal(msg, sizeof msg, why, host);
             if (rn > 0)
                 (void)!write(2, msg, (unsigned)rn);
             return 2;
@@ -301,6 +507,19 @@ int main(int argc, char *argv[])
         ping_parse_chip_target(target, chip_ip, &chip_port) != 0) {
         fprintf(stderr, "ping: %s: not a chip target\n", target);
         return 2;
+    }
+    if (mode == PING_MODE_CHIP_ICMP) {
+        /* The chip resolves names itself (UDP DNS over ksock); the serial
+         * gateway is never touched. A literal IPv4 resolves trivially. */
+        if (ping_resolve_chip(host, icmp_ip) != 0) {
+            fprintf(stderr, "ping: %s: cannot resolve (no chip DNS answer)\n", host);
+            return 2;
+        }
+        icmp_fd = ksock_open(KSOCK_IPRAW, icmp_ip, 0, 0);
+        if (icmp_fd < 0) {
+            fprintf(stderr, "ping: no IPRAW socket on the chip (%d)\n", errno);
+            return 2;
+        }
     }
 
     signal(SIGINT, on_signal);
@@ -330,6 +549,26 @@ int main(int argc, char *argv[])
                 rtt = (unsigned)ms;
             }
             snprintf(from, sizeof from, "%s", host);
+        } else if (mode == PING_MODE_CHIP_ICMP) {
+            struct maux_tickinfo tick;
+            unsigned long now = 0;
+            int ms;
+
+            if (maux_tick(&tick) == 0)
+                now = tick.ticks;
+            ms = ping_chip_icmp_once(icmp_fd,
+                                     (unsigned)((now ^ ((unsigned long)getpid() << 8) ^ (unsigned)(i + 1) * 7919UL) & 0xFFFFu),
+                                     (unsigned)(i + 1));
+            if (ms >= 0) {
+                ok = 1;
+                rtt = (unsigned)ms;
+            }
+            has_ip = 1;
+            ip4[0] = icmp_ip[0];
+            ip4[1] = icmp_ip[1];
+            ip4[2] = icmp_ip[2];
+            ip4[3] = icmp_ip[3];
+            snprintf(from, sizeof from, "%u.%u.%u.%u", ip4[0], ip4[1], ip4[2], ip4[3]);
         } else if (mode == PING_MODE_CHIP) {
             unsigned crtt = 0;
 
@@ -377,5 +616,7 @@ int main(int argc, char *argv[])
         ping_format_summary(sum, sizeof sum, &st);
         printf("%s\n", sum);
     }
+    if (icmp_fd >= 0)
+        close(icmp_fd);
     return st.rx > 0 ? 0 : 1;
 }

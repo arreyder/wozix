@@ -220,17 +220,24 @@ static int tel_escape_key(int esc, unsigned char c, unsigned char *send)
     }
 }
 
-/* Parse "host[:port]"/port into the gateway devicespec "N:TCP://host:port"
- * (default port 23). Rejects an empty host, whitespace/control in the host, a
- * missing/non-numeric/0/>65535 port, a "host:port" with a separate port arg,
- * and overflow. Returns 0, or -1. */
-static int telnet_parse_target(const char *hostarg, const char *portarg,
-                               char *spec, unsigned cap)
+/* A2-1614: the same parse with the host run through `host_literal` first. The
+ * callback returns 0 with `lit` holding the transport host (telnet passes
+ * maux_resolve_literal: a dotted literal is copied unchanged with no I/O, a
+ * name is resolved over the chip), or -1 when the name cannot be placed. The
+ * spec is built either way; -2 reports "the name is not on the chip", so a
+ * caller that may use the serial gateway can still open the original target
+ * and a caller that may not (no --serial: a getty shares that SSC) exits 3. */
+#define TEL_LIT_MAX 20                  /* padded: 15-char dotted quad + NUL */
+
+static int telnet_parse_target_res(const char *hostarg, const char *portarg,
+                                   int (*host_literal)(const char *, char *, unsigned),
+                                   char *spec, unsigned cap)
 {
-    char host[128], pbuf[8];
+    char host[128], pbuf[8], lit[TEL_LIT_MAX];
     const char *colon;
     unsigned hlen, i;
     long port = 23;
+    int placed = 1;
 
     if (!hostarg || !*hostarg)
         return -1;
@@ -261,11 +268,29 @@ static int telnet_parse_target(const char *hostarg, const char *portarg,
         if (ch <= ' ' || ch == 0x7F)
             return -1;                      /* whitespace or control char */
     }
+    if (host_literal) {
+        if (host_literal(host, lit, sizeof lit) == 0) {
+            unsigned n = (unsigned)strlen(lit);
+            if (n == 0 || n >= sizeof host)
+                return -1;                  /* a backend handed back junk */
+            memcpy(host, lit, n + 1u);
+        } else {
+            placed = 0;                     /* keep the name for the spec */
+        }
+    }
     snprintf(pbuf, sizeof pbuf, "%ld", port);
-    if (10u + hlen + (unsigned)strlen(pbuf) + 1u > cap)   /* "N:TCP://" + host + ":" + port */
+    /* "N:TCP://" + host + ":" + port; host is now the resolved literal when
+     * there is one, so measure it after the callback, not with hlen. */
+    if (10u + (unsigned)strlen(host) + (unsigned)strlen(pbuf) + 1u > cap)
         return -1;
     snprintf(spec, cap, "N:TCP://%s:%s", host, pbuf);
-    return 0;
+    return placed ? 0 : -2;
+}
+
+static int telnet_parse_target(const char *hostarg, const char *portarg,
+                               char *spec, unsigned cap)
+{
+    return telnet_parse_target_res(hostarg, portarg, 0, spec, cap);
 }
 
 #endif /* MAUX_TELNET_IAC_H */

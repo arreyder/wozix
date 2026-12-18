@@ -36,7 +36,7 @@ struct utmp_ent {
     unsigned char nomsg;            /* mesg n: write and wall leave it alone (A2-896) */
 };
 
-static void ut_encode(const struct utmp_ent *e, unsigned char *r)
+static __attribute__((unused)) void ut_encode(const struct utmp_ent *e, unsigned char *r)
 {
     unsigned char i;
 
@@ -53,7 +53,7 @@ static void ut_encode(const struct utmp_ent *e, unsigned char *r)
 }
 
 /* 0 for a record that holds a session, -1 for anything else. */
-static int ut_decode(const unsigned char *r, struct utmp_ent *e)
+static __attribute__((unused)) int ut_decode(const unsigned char *r, struct utmp_ent *e)
 {
     if (r[0] != UT_MAGIC || r[1] != UT_USER)
         return -1;
@@ -72,7 +72,7 @@ static int ut_decode(const unsigned char *r, struct utmp_ent *e)
 
 /* The records in `path`, at most max. 0 for an empty or unreadable file;
  * -1 only when it cannot be opened. A short tail is ignored. */
-static __attribute__((noinline)) int ut_read(const char *path, struct utmp_ent *out, int max)
+static __attribute__((noinline, unused)) int ut_read(const char *path, struct utmp_ent *out, int max)
 {
     unsigned char r[UT_SIZE];
     int fd = open(path, O_RDONLY);
@@ -96,8 +96,9 @@ static __attribute__((noinline)) int ut_read(const char *path, struct utmp_ent *
 }
 
 /* The records of the first utmp that has any: 0 if the files are empty,
- * -1 if there is none. */
-static __attribute__((noinline)) int ut_read_any(struct utmp_ent *out, int max)
+ * -1 if there is none.  (Marked unused: the writers -- mshwrap, getty,
+ * inetd, login -- include this header and never read.) */
+static __attribute__((noinline, unused)) int ut_read_any(struct utmp_ent *out, int max)
 {
     int i, n, found = -1;
 
@@ -112,7 +113,7 @@ static __attribute__((noinline)) int ut_read_any(struct utmp_ent *out, int max)
 }
 
 /* Replace the record for `line` with *e, or drop it when e is NULL. */
-static int ut_update(const char *path, const char *line,
+static __attribute__((unused)) int ut_update(const char *path, const char *line,
                      const struct utmp_ent *e)
 {
     static struct utmp_ent all[UT_MAX];
@@ -141,9 +142,75 @@ static int ut_update(const char *path, const char *line,
     return rc;
 }
 
+/* A2-1616: the compact pair for a writer with a tiny $BE00 budget (inetd
+ * has ~1.6 KB of soft-stack room for its whole image, which the read-all
+ * rewrite machinery would eat).  ut_append adds one record; ut_drop
+ * zeroes the matching line's record in place -- ut_decode skips a zeroed
+ * record and the next full rewrite (ut_update) compacts it away -- so
+ * neither needs ut_read/ut_update.  Both keep the file a whole number of
+ * 32-byte records, so every other reader stays compatible. */
+static __attribute__((unused)) const char *ut_append(const struct utmp_ent *e)
+{
+    unsigned char r[UT_SIZE];
+    int i, fd;
+
+    ut_encode(e, r);
+    for (i = 0; i < 2; i++) {
+        fd = open(utmp_paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0)
+            continue;
+        if (write(fd, r, UT_SIZE) == UT_SIZE) {
+            close(fd);
+            return utmp_paths[i];
+        }
+        close(fd);
+    }
+    return 0;
+}
+
+/* 1 when the line's record was zeroed, 0 when there was no such record. */
+static __attribute__((unused)) int ut_drop(const char *path, const char *line)
+{
+    unsigned char r[UT_SIZE];
+    unsigned char zero[UT_SIZE];
+    int fd = open(path, O_RDWR);
+    int n = 0;
+
+    if (fd < 0)
+        return 0;
+    memset(zero, 0, sizeof zero);
+    while (read(fd, r, UT_SIZE) == UT_SIZE) {
+        if (strncmp((const char *)(r + 4), line, UT_LINE))
+            continue;
+        if (lseek(fd, -(int)UT_SIZE, SEEK_CUR) < 0 ||
+            write(fd, zero, UT_SIZE) != UT_SIZE)
+            break;
+        n = 1;
+        break;
+    }
+    close(fd);
+    return n;
+}
+
+/* A2-1616: the utmp line name for a kernel PTY slave -- the inetd telnet
+ * sessions -- "ptys" + the pair number pty_open_any() returned.  buf is
+ * UT_LINE bytes; an out-of-range pair yields just "ptys". */
+static __attribute__((unused)) void ut_pty_line(char *buf, int idx)
+{
+    buf[0] = 'p';
+    buf[1] = 't';
+    buf[2] = 'y';
+    buf[3] = 's';
+    buf[4] = 0;
+    if (idx >= 0 && idx <= 9) {
+        buf[4] = (char)('0' + idx);
+        buf[5] = 0;
+    }
+}
+
 /* getty's write: the first path that takes it. Returns that path, so the
  * record is removed from where it went, or NULL. */
-static const char *ut_write(const struct utmp_ent *e)
+static __attribute__((unused)) const char *ut_write(const struct utmp_ent *e)
 {
     int i;
 

@@ -19,9 +19,11 @@ a card that only remembers what is written to it (--echo-io) or a floating bus (
                 softSP in slot 7 as well
   Uthernet II   W5100 in slot 3 (the bench, $C0B4-$C0B7, under the 80-column ROM), and in
                 slots 1, 4 and 6: found, with RTR=$07D0 and RCR=$08; MR and the address pair
-                left as they were (from a state that is not the reset one); six writes and
-                six reads, +4 to +6 / +4 to +7 only; a slot whose ROM is recognised (the
-                softSP's slot 5) sees no access at all
+                left as they were (from a state that is not the reset one); the probe makes
+                six writes and six reads, +4 to +6 / +4 to +7 only, and an internal-ROM slot
+                (slot 3) also gets A2-1477's A2CoGS sample: eight reads of +1, +5 and +6,
+                sixteen of which hit the chip's registers.  A slot whose ROM is recognised
+                (the softSP's slot 5) sees no access at all
   not found     slot 3 without a W5100; a card that echoes what is written to it, in slot 3
                 and in slot 4; a floating bus in slot 3. Slot 4 itself is the sim's
                 --mockingboard 6522 in every run, and A2-1250 has lsslot name it.
@@ -127,8 +129,12 @@ check(has(sc, 'w5100    slot 3  registers C0B4-C0B7  RTR=07D0 RCR=08'),
 check(w is not None and w['mr'] == '03' and w['ar'] == '1234',
       'MR and the address pair put back as they were ($03, $1234): mr=%s ar=%s'
       % (w and w['mr'], w and w['ar']), sc)
-check(w is not None and (w['reads'], w['writes']) == (6, 6),
-      'six reads and six writes to the chip: %s' % (str(w and (w['reads'], w['writes'])),), sc)
+# A2-1477: an internal-ROM slot also gets the A2CoGS sample -- eight reads
+# of +1, +5 and +6.  +5 and +6 land in the W5100's four registers, so the
+# chip's read count is lss_w5100's six plus sixteen; the writes stay six.
+check(w is not None and (w['reads'], w['writes']) == (22, 6),
+      'six writes, six W5100 reads + 16 A2CoGS-sample reads: %s'
+      % (str(w and (w['reads'], w['writes'])),), sc)
 check(w is not None and w['w47'][3] == 6, 'six writes to the slot 3 registers: %s' % (w and w['w47']), sc)
 sane(st, sc, 'slot 5')
 

@@ -40,6 +40,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -51,6 +52,7 @@
 #include "getty_core.h"
 #include "pty.h"
 #include "pty_relay_core.h"
+#include "rc_login.h"         /* LOGIN_REQUIRED (A2-1616) */
 #include "session.h"
 #include "ssc_core.h"
 #include "ssc_slot.h"
@@ -68,6 +70,7 @@ static volatile unsigned char stop;
 static unsigned char use_login;         /* -l */
 static unsigned char use_pty;           /* -P (A2-1383) */
 static unsigned char watch_carrier;     /* -h */
+static unsigned char wrap_spine;        /* /bin/msh is the wrapper (A2-1557) */
 static sess_id_t sid;                   /* the session getty leads, 0 for none */
 static sess_id_t top;                   /* what getty started in it: msh or login */
 static volatile unsigned char *sscreg;  /* the card's registers */
@@ -135,20 +138,30 @@ static int start_shell(int in, int out)
     };
     static char flag[] = "-i";
     static char lflag[] = "-l";
+    static char rflag[] = "-r";
     static char login[] = "/bin/login";
-    char *argv[4];
+    struct stat st;
+    char *argv[5];
     unsigned char act[10];
     int i, pid = -1;
 
+    /* The wrapper ships beside the real shell; its presence is the layout
+     * marker (a tree without it is an old card where /bin/msh IS the shell). */
+    wrap_spine = stat("/bin/msh.real", &st) == 0;
     act[0] = MAUX_FDACT_DUP; act[1] = 0; act[2] = (unsigned char)in;
     act[3] = MAUX_FDACT_DUP; act[4] = 1; act[5] = (unsigned char)out;
     act[6] = MAUX_FDACT_DUP; act[7] = 2; act[8] = (unsigned char)out;
     act[9] = MAUX_FDACT_END;
-    if (use_login) {
+    /* A2-1616: LOGIN_REQUIRED=YES shares getty -l's path, so the serial
+     * line asks for the password whenever the policy says so.  -r gives
+     * the shell the A2-1293 pipe -i on the plain (pipe) path; on a PTY
+     * slave it is a no-op. */
+    if (use_login || rl_login_required()) {
         argv[0] = login;
-        argv[1] = lflag;
-        argv[2] = (char *)TTY_NAME;
-        argv[3] = 0;
+        argv[1] = rflag;
+        argv[2] = lflag;
+        argv[3] = (char *)TTY_NAME;
+        argv[4] = 0;
         return maux_spawn(login, argv, act, maux_environ);
     }
     for (i = 0; i < 2 && pid < 0; i++) {
@@ -167,11 +180,16 @@ static int start_shell(int in, int out)
 static int take_interrupts(unsigned char *key, int n)
 {
     int i, k = 0;
+    /* A2-1557: since A2-1516 /bin/msh is the console wrapper and the real
+     * shell is /bin/msh.real, spawned one generation below it.  The wrapper
+     * reads the line too, so it is part of the spine and the ^C must leave
+     * the real shell alone (a ^C killed it, the wrapper saw its child go and
+     * exited, and the whole session collapsed). */
+    int spine = (use_login ? 1 : 0) + SESS_SPINE_EXTRA + wrap_spine;
 
     for (i = 0; i < n; i++) {
         if (key[i] == 0x03 && sid)
-            sess_interrupt(sid, (sess_id_t)getpid(), top,
-                           (use_login ? 1 : 0) + SESS_SPINE_EXTRA);
+            sess_interrupt(sid, (sess_id_t)getpid(), top, spine);
         else
             key[k++] = key[i];
     }

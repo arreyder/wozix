@@ -152,13 +152,17 @@ int main(void)
     check(ping_pick_mode(0, 0, 1, 1, 1, 1, 0) == PING_MODE_CHIP,
           "host:port on a literal IPv4 uses the chip");
     check(ping_pick_mode(0, 0, 1, 0, 1, 1, 0) == PING_MODE_GATEWAY,
-          "names keep the gateway (the chip cannot resolve)");
-    check(ping_pick_mode(0, 0, 0, 0, 1, 1, 0) == PING_MODE_GATEWAY,
-          "bare names go to the gateway (resolves + ICMPs)");
-    check(ping_pick_mode(0, 0, 0, 1, 1, 1, 0) == PING_MODE_ICMP,
-          "bare IP + netd stays ICMP even with a chip");
-    check(ping_pick_mode(0, 0, 0, 1, 0, 1, 0) == PING_MODE_ERR_CHIP_ICMP,
-          "bare IP, no netd, chip present: refuse (the chip cannot ICMP)");
+          "names with a port keep the gateway (TCP probe needs a port)");
+    check(ping_pick_mode(0, 0, 0, 0, 1, 1, 0) == PING_MODE_CHIP_ICMP,
+          "bare names use chip ICMP (chip DNS resolvers)");
+    check(ping_pick_mode(0, 0, 0, 1, 1, 1, 0) == PING_MODE_CHIP_ICMP,
+          "bare IP + chip uses chip ICMP even with netd");
+    check(ping_pick_mode(0, 0, 0, 1, 0, 1, 0) == PING_MODE_CHIP_ICMP,
+          "bare IP, no netd, chip present: chip ICMP (IPRAW)");
+    check(ping_pick_mode(0, 0, 0, 0, 1, 0, 0) == PING_MODE_GATEWAY,
+          "bare name without a chip goes to the gateway");
+    check(ping_pick_mode(0, 1, 0, 0, 1, 1, 0) == PING_MODE_GATEWAY,
+          "-T on a name stays a TCP probe, not ICMP");
     check(ping_pick_mode(0, 0, 0, 1, 0, 0, 0) == PING_MODE_GATEWAY,
           "bare IP without netd and without a chip uses the gateway");
     check(ping_pick_mode(0, 0, 0, 1, 0, 1, 1) == PING_MODE_GATEWAY,
@@ -218,6 +222,125 @@ int main(void)
     check(ping_host_is_ipv4("203.0.113.5", "2323"), "IPv4 + -p port");
     check(!ping_host_is_ipv4("example.com:80", 0), "name:port is not IPv4");
     check(!ping_host_is_ipv4("", 0), "empty host");
+
+    /* A2-1613: RFC 1071 checksum (even/odd lengths, carry fold, all-zero) */
+    {
+        static const unsigned char even4[] = {0x00, 0x01, 0xF2, 0x03};
+        static const unsigned char odd3[] = {0x00, 0x01, 0xF2};
+        static const unsigned char carry[] = {0xFF, 0xFF, 0xFF, 0xFF};
+        static const unsigned char zeros[] = {0, 0, 0, 0};
+        /* RFC 1071 section 3 example: 00 01 f2 03 f4 f5 f6 f7 -> 0x220D */
+        static const unsigned char rfc[] = {0x00, 0x01, 0xF2, 0x03,
+                                            0xF4, 0xF5, 0xF6, 0xF7};
+        check(ping_icmp_checksum(even4, 4) == 0x0DFB, "checksum even length");
+        check(ping_icmp_checksum(odd3, 3) == 0x0DFE, "checksum odd length pads high byte");
+        check(ping_icmp_checksum(carry, 4) == 0x0000, "checksum carry folds to 0xFFFF -> 0");
+        check(ping_icmp_checksum(zeros, 4) == 0xFFFF, "checksum of zeros is 0xFFFF");
+        check(ping_icmp_checksum(rfc, 8) == 0x220D, "checksum RFC 1071 example");
+        check(ping_icmp_checksum(rfc, 0) == 0xFFFF, "checksum empty is 0xFFFF");
+        check(ping_icmp_checksum(0, 4) == 0, "checksum null buffer rejected");
+    }
+
+    /* Echo Request construction + Echo Reply matching/filtering */
+    {
+        unsigned char msg[64], pkt[128], bad[128];
+        static const unsigned char payload[4] = {1, 2, 3, 4};
+        int n = ping_icmp_build(msg, sizeof msg, 0x1234, 7, payload, 4);
+        int pn;
+
+        check(n == 12, "echo request length is 8+payload");
+        check(msg[0] == 8 && msg[1] == 0 && msg[4] == 0x12 && msg[5] == 0x34 &&
+                  msg[6] == 0 && msg[7] == 7 && msg[8] == 1 && msg[11] == 4,
+              "echo request type/code/id/seq/payload");
+        check(ping_icmp_checksum(msg, n) == 0, "echo request checksum validates");
+        check(ping_icmp_build(msg, 8, 1, 1, payload, 4) == -1, "build rejects small buffer");
+        check(ping_icmp_build(msg, sizeof msg, 1, 1, 0, 4) == -1, "build rejects null payload");
+        check(ping_icmp_build(msg, sizeof msg, 1, 1, 0, 0) == 8, "build with no payload");
+
+        /* Turn the request into a reply inside a full IPv4 datagram. */
+        memset(pkt, 0, sizeof pkt);
+        pkt[0] = 0x45; pkt[9] = 1;
+        pkt[16] = 10; pkt[17] = 42; pkt[18] = 0; pkt[19] = 1;
+        pkt[20] = 10; pkt[21] = 42; pkt[22] = 0; pkt[23] = 2;
+        memcpy(pkt + 20, msg, (unsigned)n);
+        pkt[20] = 0; pkt[22] = 0; pkt[23] = 0;
+        pn = ping_icmp_build(pkt + 20, sizeof pkt - 20, 0x1234, 7, payload, 4);
+        pkt[20] = 0; pkt[22] = 0; pkt[23] = 0;
+        {
+            unsigned c = ping_icmp_checksum(pkt + 20, pn);
+            pkt[22] = (unsigned char)(c >> 8);
+            pkt[23] = (unsigned char)c;
+        }
+        check(ping_icmp_reply_valid(pkt, 20 + pn, 0x1234, 7) == 1,
+              "ipraw reply with id/seq + valid checksum matches");
+        check(ping_icmp_reply_valid(pkt, 20 + pn, 0x1235, 7) == 0, "reply wrong id rejected");
+        check(ping_icmp_reply_valid(pkt, 20 + pn, 0x1234, 8) == 0, "reply wrong seq rejected");
+        check(ping_icmp_match_msg(pkt + 20, pn, 0x1234, 7) == 1, "bare reply msg matches");
+        memcpy(bad, pkt, sizeof bad);
+        bad[22] ^= 0xFF;
+        check(ping_icmp_reply_valid(bad, 20 + pn, 0x1234, 7) == 0, "reply bad checksum rejected");
+        memcpy(bad, pkt, sizeof bad);
+        bad[20] = 8; bad[22] = 0; bad[23] = 0;
+        {
+            unsigned c = ping_icmp_checksum(bad + 20, pn);
+            bad[22] = (unsigned char)(c >> 8);
+            bad[23] = (unsigned char)c;
+        }
+        check(ping_icmp_reply_valid(bad, 20 + pn, 0x1234, 7) == 0, "echo request is not a reply");
+        memcpy(bad, pkt, sizeof bad);
+        bad[21] = 3; bad[22] = 0; bad[23] = 0;
+        {
+            unsigned c = ping_icmp_checksum(bad + 20, pn);
+            bad[22] = (unsigned char)(c >> 8);
+            bad[23] = (unsigned char)c;
+        }
+        check(ping_icmp_reply_valid(bad, 20 + pn, 0x1234, 7) == 0, "reply nonzero code rejected");
+        check(ping_icmp_reply_valid(pkt, 20, 0x1234, 7) == 0, "truncated packet rejected");
+        check(ping_icmp_reply_valid(pkt, 7, 0x1234, 7) == 0, "tiny packet rejected");
+        check(ping_icmp_match_msg(pkt + 20, 4, 0x1234, 7) == 0, "truncated msg rejected");
+        memcpy(bad, pkt, sizeof bad);
+        bad[9] = 6;
+        check(ping_icmp_reply_valid(bad, 20 + pn, 0x1234, 7) == 0, "non-ICMP protocol rejected");
+        /* odd-length reply (payload 5) still validates end to end */
+        pn = ping_icmp_build(pkt + 20, sizeof pkt - 20, 0xABCD, 9,
+                             (const unsigned char *)"\x01\x02\x03\x04\x05", 5);
+        pkt[20] = 0;
+        {
+            unsigned c;
+            pkt[22] = 0; pkt[23] = 0;
+            c = ping_icmp_checksum(pkt + 20, pn);
+            pkt[22] = (unsigned char)(c >> 8);
+            pkt[23] = (unsigned char)c;
+        }
+        check(pn == 13 && ping_icmp_reply_valid(pkt, 20 + pn, 0xABCD, 9) == 1,
+              "odd-length reply matches");
+        /* A2-1636: KSOCK_IPRAW reads deliver the bare ICMP message (the
+         * driver strips the W5100 [IP(4)][len(2)] RX header). */
+        check(ping_icmp_rx_valid(pkt + 20, pn, 0xABCD, 9) == 1, "rx: bare ICMP reply matches");
+        check(ping_icmp_rx_valid(pkt, 20 + pn, 0xABCD, 9) == 1, "rx: IPv4-framed reply still matches");
+        check(ping_icmp_rx_valid(pkt + 20, pn, 0xABCD, 10) == 0, "rx: wrong seq rejected");
+        check(ping_icmp_rx_valid(pkt + 20, 7, 0xABCD, 9) == 0, "rx: short message rejected");
+        {
+            /* an un-stripped W5100 header in front must not match */
+            unsigned char raw[64];
+            raw[0] = 10; raw[1] = 42; raw[2] = 0; raw[3] = 1;
+            raw[4] = 0; raw[5] = (unsigned char)pn;
+            memcpy(raw + 6, pkt + 20, (size_t)pn);
+            check(ping_icmp_rx_valid(raw, 6 + pn, 0xABCD, 9) == 0,
+                  "rx: leftover 6-byte IPRAW header rejected");
+            check(ping_icmp_rx_valid(raw + 6, raw[5], 0xABCD, 9) == 1,
+                  "rx: payload framed by the header length matches");
+        }
+    }
+
+    /* help: -h / --help exit 0 (ping_is_help is the parser's gate) */
+    check(ping_is_help("-h") == 1, "-h is help");
+    check(ping_is_help("--help") == 1, "--help is help");
+    check(ping_is_help("-H") == 0, "-H is not help");
+    check(ping_is_help("--hel") == 0, "--hel is not help");
+    check(ping_is_help("host") == 0, "a host is not help");
+    check(ping_pick_mode(0, 1, 1, 1, 0, 1, 0) == PING_MODE_CHIP,
+          "-T host:port on chip IPv4 stays the TCP probe");
 
     if (fails)
         printf("ping-host-test: %d FAILURES\n", fails);

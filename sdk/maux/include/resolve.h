@@ -53,4 +53,15 @@ int maux_resolve_list(const char *name, char *out, unsigned cap);
  * gateway; fails ENODEV/ENOSYS when no chip path exists. */
 int maux_resolve_chip(const char *name, ip4_addr *out);
 
+/* A2-1614: the client-side bridge for the network tools. `host` is either a
+ * dotted IPv4 literal -- copied byte-for-byte with no I/O -- or a name, which
+ * goes through the same chip-only order as maux_resolve_chip (/etc/hosts, the
+ * W5100 DNS query, the CoGS backend). The SSC gateway is NEVER a step here:
+ * a client that shares the serial line with a getty can call this without
+ * ever touching it (A2-1253). Writes `out` only on success; 0, or -1 with
+ * errno (fail-closed, never 0.0.0.0 or a partial address). */
+#define MAUX_RESOLVE_LITERAL_MAX 16
+int maux_resolve_literal(const char *host, char *out, unsigned cap);
+
+
 #endif /* MAUX_RESOLVE_H */

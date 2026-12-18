@@ -262,4 +262,28 @@ static int xt_key(unsigned sym,unsigned state,char out[3]) {
     } else return 0;
     return 1;
 }
+/* A2-1626: resolve the host part of "-d host:N[.S]" before x11_connect.
+ * `res` has maux_resolve_literal's shape (a dotted literal is copied with no
+ * I/O, a name goes /etc/hosts -> W5100 DNS); host tests inject a fake.
+ *   1  out holds "<dotted literal>:N[.S]" -- connect to out;
+ *   0  use display as given: no host (":0" = localhost), no resolver, or a
+ *      host/result that does not fit out;
+ *  -1  the name did not resolve -- use display as given, so net.c's a2netgw
+ *      fallback can still resolve it host-side.
+ * Flat (XT_NOINLINE): the LC overlay is full with the resolver itself. */
+typedef int (*xt_resolve_fn)(const char *host,char *out,unsigned cap);
+static XT_NOINLINE int xt_display_res(const char *display,xt_resolve_fn res,
+                                char *out,unsigned cap) {
+    const char *colon=strrchr(display,':');
+    unsigned hl,ll;
+    char lit[16];
+    if(!colon || colon==display || !res ||
+       (hl=(unsigned)(colon-display))>=cap) return 0;
+    memcpy(out,display,hl); out[hl]=0;      /* out = the bare host */
+    if(res(out,lit,sizeof lit)) return -1;
+    ll=(unsigned)strlen(lit);
+    if(ll+strlen(colon)>=cap) return 0;
+    memcpy(out,lit,ll); strcpy(out+ll,colon);
+    return 1;
+}
 #endif

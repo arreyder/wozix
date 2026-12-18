@@ -131,7 +131,9 @@ check('p' in [l.strip() for l in sc] and
 
 print('second boot from that disk')
 st, sc = run('after.hdv', *steps('cat /tmp/d/c; ps'))
-check(has(sc, 'one', 'two') and any(re.match(r' +3 \S +03 +1 sh', l) for l in sc),
+# A2-1619: ps has an NI column (the shell's nice, 0 by default)
+check(has(sc, 'one', 'two', ' PID S BANK PPID  NI COMMAND')
+      and any(re.match(r' +3 \S +03 +1 +0 sh', l) for l in sc),
       'the files are still there; ps', sc)
 st, sc = run('after.hdv', *steps('head -2 /var/log/dmesg'))
 check(sc.count('[ OK ] CPU 65C02') == 2,

@@ -46,6 +46,7 @@ enum { SORT_CPU = 0, SORT_PID, SORT_MEM };
 
 struct prow {
     unsigned char slot, pid, ppid, state, bank, brk, fds;
+    signed char ni;             /* A2-1619: nice, SYS_CRED op 7 */
     unsigned long cpu_ticks;
     unsigned long delta_ticks;
     char cmd[36];
@@ -371,6 +372,11 @@ int main(int argc, char *argv[])
             list[nlist].ppid = kp.parent;
             list[nlist].state = kp.state;
             list[nlist].bank = kp.bank;
+            errno = 0;
+            {
+                int ni = maux_getpriority(kp.pid);
+                list[nlist].ni = (signed char)(ni == -1 && errno ? 0 : ni);
+            }
             list[nlist].brk = kp.brk_pages;
             list[nlist].fds = kp.open_fds;
             list[nlist].cpu_ticks = kp.cpu_ticks;
@@ -433,8 +439,8 @@ int main(int argc, char *argv[])
                      (unsigned)cur_sys.pipes_used, (unsigned)cur_sys.pipes_max);
             nrows++;
             snprintf(frame[nrows], sizeof frame[nrows],
-                     "%3s %3s %2s %3s %4s %2s %7s %4s %s",
-                     "PID", "PPID", "ST", "BNK", "BRK", "FD", "TIME", "%CPU", "COMMAND");
+                     "%3s %3s %2s %3s %3s %4s %2s %7s %4s %s",
+                     "PID", "PPID", "ST", "BNK", "NI", "BRK", "FD", "TIME", "%CPU", "COMMAND");
             nrows++;
 
             for (i = 0; i < show; ++i) {
@@ -449,9 +455,10 @@ int main(int argc, char *argv[])
                     strcpy(brkbuf, "-");
                 }
                 snprintf(frame[nrows], sizeof frame[nrows],
-                         "%3u %3u  %c %3u %4s %2u %7s %3u%% %.35s",
+                         "%3u %3u  %c %3u %3d %4s %2u %7s %3u%% %.35s",
                          (unsigned)list[i].pid, (unsigned)list[i].ppid,
                          state_ch(list[i].state), (unsigned)list[i].bank,
+                         (int)list[i].ni,
                          brkbuf, (unsigned)list[i].fds, tbuf, pct, list[i].cmd);
                 nrows++;
             }

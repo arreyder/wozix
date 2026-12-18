@@ -101,6 +101,11 @@ python3 -I -B scripts/check-direct-lseg2.py build/direct/maux/build/MAUXPLAY.SYS
 echo "== direct: Apple LC bank 1 island (A2-1085) =="
 python3 -I -B scripts/check-bank1-map.py
 python3 -I -B scripts/check-banked-kernel-abi.py --self-test
+# A2-1619: SCH_QSET, the island's SYS_CRED ops 7/8 and PRC_CRED_INH on the
+# real kernel bytes (a2emu65); SKIP without it
+if command -v a2emu65 >/dev/null; then
+    python3 -I -B scripts/test-direct-nice.py
+fi
 python3 -I -B scripts/check-direct-bank1.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
@@ -111,6 +116,9 @@ python3 -I -B scripts/check-direct-pty.py build/direct/maux/build/MAUXPLAY.SYSTE
 echo "== direct: chip-socket OFT dispatch, close and dup (A2-1498) =="
 python3 -I -B scripts/check-direct-ksock-abi.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
+echo "== direct: OFT_* tag uniqueness (A2-1509) =="
+python3 -I -B scripts/check-oft-tags.py
 
 echo "== direct: SYS_KSTAT op 2 batched scan + op 3 capability map (A2-1103/A2-1384) =="
 python3 -I -B scripts/check-direct-kstat-mask.py build/direct/maux/build/MAUXPLAY.SYSTEM \

@@ -317,6 +317,26 @@ static void test_fsck_conf(void)
     }
 }
 
+/* A2-1616: LOGIN_REQUIRED, the session-policy key the console wrapper,
+ * getty and inetd honour through rc_login.h. */
+static void test_login_conf(void)
+{
+    struct rc_conf c;
+
+    check(rc_conf_parse("VIDMODE=80\n", &c) == 0 && c.login_required == 0,
+          "login: default is NO");
+    check(rc_conf_parse("LOGIN_REQUIRED=YES\n", &c) == 0 && c.login_required == 1,
+          "login: YES parses");
+    check(rc_conf_parse("login_required=no\n", &c) == 0 && c.login_required == 0,
+          "login: lowercase no parses");
+    check(rc_conf_parse("LOGIN_REQUIRED=1\n", &c) == 0 && c.login_required == 1,
+          "login: 1 parses as YES");
+    check(rc_conf_parse("LOGIN_REQUIRED=maybe\n", &c) != 0,
+          "login: a bad bool is a parse error");
+    check(rc_conf_parse("LOGIN_REQUIRED = YES\n", &c) == 0 && c.login_required == 1,
+          "login: spaces around '=' are fine");
+}
+
 /* A2-1105: read a daemon pid from the private pid dir (0 = none). */
 static int named_pid(const char *name)
 {
@@ -880,6 +900,7 @@ int main(int argc, char *argv[])
 
     test_enable();
     test_fsck_conf();
+    test_login_conf();
     check(rc_service_lookup("../x") == 0, "traversal '../x' rejected");
     check(rc_service_lookup("") == 0, "empty name rejected");
     check(rc_service_lookup("abcdefghijk") == 0, "too-long name (11) rejected");

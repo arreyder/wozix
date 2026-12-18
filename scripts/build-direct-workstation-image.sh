@@ -74,6 +74,7 @@ CLASSIC="stty mem peek poke getty a2mux who w login su passwd chpasswd"
 CLASSIC="$CLASSIC credtest sesstest settime resvtest lattest write wall"
 CLASSIC="$CLASSIC mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl"
 CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
+CLASSIC="$CLASSIC nice renice"            # A2-1619
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -186,6 +187,10 @@ BOOT_VERBOSE=NO
 FSCK_ON_DIRTY=NO
 FSCK_AUTO_REPAIR=NO
 FSCK_IMAGE=/mnt/MINIX
+# A2-1616: NO keeps the dev/bench auto-msh$ console, serial getty and
+# port-23 telnet shell; YES runs /bin/login (name + password) on all
+# three. Read by /bin/msh (the console wrapper), getty and inetd.
+LOGIN_REQUIRED=NO
 RC
 cat >"$W/etc/fstab" <<'FSTAB'
 # /etc/fstab -- mounts offered to `mount -a` at boot (A2-1391).

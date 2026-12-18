@@ -77,6 +77,13 @@ struct rc_conf {
      * /var/run/boot.verbose; /etc/rc then sources /etc/rc.verbose, which
      * reports runlevel, daemons/PIDs, routes and drivers. Off by default. */
     int  boot_verbose;
+    /* A2-1616: LOGIN_REQUIRED=YES runs /bin/login on the local console
+     * (the mshwrap wrapper), the serial getty and inetd's telnet shell;
+     * NO (default) boots straight to an unauthenticated msh$.  This full
+     * parser is the service manager's view (strict bool); the three
+     * consumers scan the file with rc_login.h instead of linking the
+     * registry. */
+    int  login_required;
     /* P6.17: SSC serial getty (0 kernel bytes). ENABLE_GETTY is tri-state:
      * AUTO (the default when the key is absent), YES or NO. AUTO resolves
      * enable_getty to 1 ("candidate") here; the actual boot start is gated
@@ -230,6 +237,7 @@ static void rc_conf_defaults(struct rc_conf *c)
     c->fsck_on_dirty = 0;
     c->fsck_auto_repair = 0;
     c->boot_verbose = 0;
+    c->login_required = 0;
     strcpy(c->fsck_image, "/mnt/MINIX");
     rc_conf_resolve(c);
 }
@@ -417,6 +425,11 @@ static int rc_conf_parse(const char *text, struct rc_conf *c)
             if (b < 0)
                 return -1;
             c->boot_verbose = b;
+        } else if (rc_ieq(key, "LOGIN_REQUIRED")) {
+            int b = rc_bool(val);
+            if (b < 0)
+                return -1;
+            c->login_required = b;
         }
         /* else: unknown key, ignore */
     }

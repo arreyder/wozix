@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #else
 #include <maux.h>
+#include <signal.h>
 extern unsigned char maux_mkpath(unsigned char *dst, const char *src);
 extern unsigned char maux_path[];
 #endif
@@ -578,17 +579,18 @@ extern const u8 __maux_lc_sig_ref[8];
 static const char *self_path = "/bin/msh";
 static NOINLINE void maux_lc_reload(void)
 {
-    /* A2-837: resolve self via PATH (find_cmd), not bare /bin/msh.
-     * Post-cutover /bin/msh boot-prefixes to the retired ProDOS
-     * volume and fails, killing every fork child (subst empty,
-     * rc=126) -- and msh_fork reloads LC in EVERY child. PATH is
-     * /mnt/MINIX/bin post-cutover, /bin pre-cutover; the sig check
-     * below still pins the exact running build. */
-    /* cmd_path is free here: nothing live in it survives a fork */
+    /* A2-837/A2-1530: reload from the running binary named by argv[0]
+     * (self_path); fall back to PATH (find_cmd "msh") only when that path
+     * will not open.  The old /bin/msh could boot-prefix to the retired
+     * ProDOS volume (A2-837), and since A2-1494/A2-1516 PATH's "msh" is
+     * the console wrapper, whose bytes are not this LC build -- loading it
+     * made msh_fork's LC reload fail and killed every fork child (subst
+     * empty, rc=126).  cmd_path is free here: nothing live in it survives
+     * a fork.  The sig check below still pins the exact running build. */
     const char *sp = self_path;
-    int fd;
-    if (find_cmd("msh", cmd_path)) sp = cmd_path;
-    fd = open(sp, O_RDONLY);
+    int fd = open(sp, O_RDONLY);
+    if (fd < 0 && find_cmd("msh", cmd_path))
+        fd = open(cmd_path, O_RDONLY);
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
     volatile u8 *lc = (volatile u8 *)0xC08B;
@@ -698,8 +700,19 @@ static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
     if (pid < 0) { close(pfd[0]); close(pfd[1]); subst_rc = 1; subst_dirty = 1; last_rc = 1; return xstrdup(""); }
     if (pid == 0) {
         char *cp = xstrndup(cmd, len);
+        int rc;
         close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);
-        is_tty = 0; _exit(eval_str_top(cp));
+        /* A2-1544: keep is_tty so the substitution's own child is
+         * declared as the PTY foreground job.  The PTY ^C sweep kills
+         * the declared pid only; with just this fork child declared, a
+         * ^C left the job alive and holding the substitution pipe, so
+         * the parent's slurp_fd never saw EOF.  Propagate the
+         * interrupt as this child's own signal death (0x82) so the
+         * parent's wait_one drops the line. */
+        rc = eval_str_top(cp);
+        if (rc == 128)
+            kill(getpid(), SIGINT);
+        _exit(rc);
     }
     fg_job(pid);                        /* ^C while we read its output */
     close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);

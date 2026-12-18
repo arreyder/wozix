@@ -24,6 +24,21 @@
 #ifndef A2XTERM_HOST                /* guest: PTY slave child (A2-1383) */
 #include <pty.h>
 #endif
+#if !defined(A2XTERM_HOST) && defined(A2XTERM_USE_LC)
+/* A2-1626: the shared chip resolver (A2-1374/A2-1614), compiled into this unit so their code lands in the Language Card overlay
+ * instead of the flat $0800-$BDFF image (the archive members are then never
+ * pulled). Only text moves: rodata (the /etc/hosts and resolv.conf paths the
+ * kernel reads) and BSS stay in flat RAM, which the kernel can always see.
+ * resolve_core.h's static parsers are first defined here, so they go to the
+ * overlay too. Measured (-Oz, LTO): the resolver is +7,239 B of .lc, +816 B
+ * of BSS. The CoGS RESOLVE backend (resolve_cogs.c) is NOT linked: it would
+ * add +2,047 B .lc, +3,070 B flat text and +1,330 B BSS (heap_start $B738,
+ * over the $B700 gate even with the overlay full), so a2xterm resolves via
+ * /etc/hosts -> W5100 DNS and leaves anything else to the a2netgw gateway. */
+#pragma clang section text=".lc.text"
+#include "../../sdk/maux/common/resolve.c"
+#pragma clang section text=""
+#endif
 
 /* A2-1073: cell metrics are read in every drawing loop; clang-only so the
  * host tests are unchanged (.zp.bss is zeroed by the SDK crt0). */
@@ -160,7 +175,10 @@ static XT_LC int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
  * no event can interleave with a reply. On any failure the palette
  * falls back to black/white extremes and monochrome output is
  * unchanged. Cost: 8 request/reply exchanges at startup. */
-static XT_LC void xt_alloc_palette(struct x11_conn *c) {
+/* A2-1626: back in flat RAM (XT_NOINLINE, was XT_LC): with the printf core
+ * gone the flat image has the room, and the overlay needs it for the
+ * resolver. Cold: runs once at startup. */
+static XT_NOINLINE void xt_alloc_palette(struct x11_conn *c) {
     static const unsigned char rgb[8][3]={
         {0,0,0},{205,0,0},{0,205,0},{205,205,0},
         {0,0,238},{205,0,205},{0,205,205},{229,229,229}};
@@ -205,7 +223,27 @@ int main(int argc,char **argv) {
             fontname=argv[i];
         else {fputs("usage: a2xterm [-d display] [-e command] [-q] [-f font]\n",stderr); return 2;}
     }
-    if(x11_connect(&c,display,0,0,0,(char *)req,80)) {fprintf(stderr,"a2xterm: %s\n",(char *)req);return 1;}
+#ifndef A2XTERM_HOST
+    /* A2-1626: resolve the display host over the chip (/etc/hosts -> W5100
+     * DNS). A2-1614 measured the flat-linked resolver at +9,566 B against
+     * 1,429 B of heap-gate room; here the resolver's code is in .lc.text (see
+     * the top of this file) and the printf core is gone from the link, so the
+     * flat image shrank. The resolved display lives in req[80..127] (connect
+     * errors use req[0..79]). A name the chip cannot place keeps the gateway
+     * path: net_open falls back to a2netgw, which resolves it host-side. */
+    if(display) {
+        n=xt_display_res(display,maux_resolve_literal,(char *)req+80,48);
+        if(n>0) display=(const char *)req+80;
+        else if(n<0) {
+            /* fputs, not fprintf: the print core is ~4 KiB of this image */
+            fputs("a2xterm: cannot resolve ",stderr); fputs(display,stderr);
+            fputs(" over the chip; trying the gateway\n",stderr);
+        }
+    }
+#endif
+    if(x11_connect(&c,display,0,0,0,(char *)req,80)) {
+        fputs("a2xterm: ",stderr); fputs((char *)req,stderr); fputc('\n',stderr); return 1;
+    }
 #ifdef A2XTERM_HOST
     host_xfd=c.fd;
 #endif
@@ -307,7 +345,12 @@ int main(int argc,char **argv) {
         ready=maux_poll(wmask, clock()<0 ? 1UL : (unsigned long)clock()+1UL);
 #endif
         if(ready<0) break;
-        if(ready>0) {
+        /* A2-1509: the mask carries the X11 socket as well (A2-1421), so
+         * read the PTY only when its OWN bit is set.  A blocking PTY read
+         * on an X-socket wake wedged when the server had sent its bytes
+         * and closed while the child sat quiet: check-net-raw's a2xterm
+         * never reached the event read that sees the EOF. */
+        if(ready>0 && (ready & (int)MAUX_POLL_FD(from[0]))) {
             n=read(from[0],req,sizeof req);
             if(n<=0) break;
             grid.view=0;

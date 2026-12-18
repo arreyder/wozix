@@ -152,7 +152,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random
+MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random prio
 # A2-1384: modules that need inline asm with operands (the CoGS port layer's
 # absolute DATA/STATUS accesses and its interrupt mask), so LLVM-MOS only --
 # cc65 would not compile them. cogsctl is LLVM-only for the same reason.
@@ -381,8 +381,10 @@ $(BIN)/maux-llvm/a2xterm.bin: apps/maux/a2xterm.c apps/maux/a2xterm_core.h apps/
 # the flat $0800-$BDFF image at its A2-1470 size while the per-cell attrs
 # (+480 B of BSS) stay below the check-tool-stack ceiling. Host builds test
 # the same code with A2XTERM_HOST, where the section attribute is inert.
-	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2XTERM_USE_LC"); \
-	MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2XTERM_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
+# A2-1626: X11_NO_PRINTF drops the libc print core from this link (x11_client
+# builds its error text without snprintf) so the chip resolver fits the overlay.
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2XTERM_USE_LC -DX11_NO_PRINTF"); \
+	MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2XTERM_USE_LC -DX11_NO_PRINTF -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
 # A2-663: netd links Batch A's cores directly (they are not in the SDK).
 $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
     os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c os/maux/netd/checksum65.s \
@@ -496,6 +498,15 @@ $(BIN)/maux-llvm/wpuctl.bin: apps/maux/wpuctl.c apps/maux/wpuctl_core.h $(MAUX_A
 .PHONY: wpuctl
 wpuctl: $(BIN)/maux-llvm/wpuctl.bin ## WPU slot-peripheral client (A2-1567)
 	@n=$$(stat -c%s $<); printf 'wpuctl %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
+
+# A2-1619: P2-PROCESS-NICE -- /bin/nice and /bin/renice over SYS_CRED ops 7/8
+# (tinyfmt only, no stdio). The argument grammar is apps/maux/nice_core.h,
+# host-tested by apps/maux/nice_host_test.c (scripts/test-unix-qol.sh).
+NICE_TOOLS := nice renice
+NICE_BINS := $(foreach a,$(NICE_TOOLS),$(BIN)/maux-llvm/$(a).bin)
+$(NICE_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c apps/maux/nice_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
 # A2-1494: P2-CRT-AUTO-BLANK -- the local-console /bin/msh wrapper.  Ships
 # as /bin/msh on the workstation image (real msh lands at /bin/msh.real):

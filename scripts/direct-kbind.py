@@ -36,6 +36,8 @@ NAMES = ['K_CURPID', 'K_UID_LO', 'K_UID_HI', 'K_GID', 'K_CURBANK', 'K_NOSWITCH',
          'PCB_COUNT', 'PCB_PTR_FOR', 'PCB_PID', 'PCB_RD_FIELDS',
          'PRC_SEL_CRBNK', 'PSTAT_LEN', 'PRC_LOWFREE', 'PSTAT_BLK',
          'LZ_FIND_BNK', 'LZ_ENT_ADDR', 'LZ_ENTADR', 'LZ_PTH_SIZE',
+         # A2-1619: SYS_CRED ops 7/8, process priority (bank1_nice.inc)
+         'K_NICE', 'ERR_PERM',
          # A2-1381: the PTY island cluster (bank1_pty.inc)
          'PRC_ALLC_PIPE', 'P_PIPE', 'PRC_PTY_SYNC', 'OFT_PIPE',
          'OFT_REFCNT', 'OFT_REFNUM', 'OFT_IOBUF', 'OFT_COUNT',
