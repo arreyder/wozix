@@ -427,16 +427,21 @@ def test_session_cap():
             procs.append((p, m))
         check(backend.wait_conns(2, time.monotonic() + 5), 'two sessions are admitted')
         # A2-1569: the bridge writes its slot file just after the connection
-        # is up; poll briefly so the slot assertion cannot race it (and the
-        # cap probe below sees both live sessions).
+        # is up; poll so the slot assertion cannot race it (and so the cap
+        # probe below sees both live sessions).  A live process with no slot
+        # would mean the claim path itself regressed -- report that too.
         slots = []
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            slots = [n for n in os.listdir(d) if n.endswith('.pid')]
+            slots = sorted(n for n in os.listdir(d) if n.endswith('.pid'))
             if len(slots) >= 2:
                 break
-            time.sleep(0.05)
-        check(len(slots) == 2, 'two slots are claimed', slots)
+            time.sleep(0.1)
+        procs_alive = [p.poll() is None for p, _ in procs]
+        check(len(slots) == 2, 'two slots are claimed',
+              (slots, 'bridge procs alive: %s' % procs_alive))
+        check(all(procs_alive), 'both bridge processes are still alive',
+              procs_alive)
         rc, err = run_exit(backend.port, ('--max-sessions', '2', '--session-dir', d,
                                           '--idle-timeout', '30'))
         check(rc == 3 and 'session cap reached' in err,
