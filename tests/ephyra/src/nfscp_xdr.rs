@@ -37,33 +37,33 @@ pub const ENOENT: i32 = 2;
 pub const EACCES: i32 = 13;
 
 /// `apps/maux/nfscp.c` from the read-only A2-1156 worktree.
+pub const NFX_REV: &str = "2e489bc35f6d2c09447928953b8b541601773f46";
+fn nfx_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/nfscp.c", sha: "1926dbaafd677f8a16e180c68a8dfa98f4f8298286383eea291482df85d06c0c" },
+    ]
+}
+pub fn nfx_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_NFX_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1156")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, NFX_REV, &nfx_files())
+}
+pub fn nfx_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/nfscp.c sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/nfscp.c")).unwrap_or_default()) == "1926dbaafd677f8a16e180c68a8dfa98f4f8298286383eea291482df85d06c0c"),
+    ]
+}
 pub fn nfscp_c_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_NFSCP_C") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("A2_NFSCP_C={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let mut cands = Vec::new();
-    if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1156/apps/maux/nfscp.c"));
-    }
-    cands.push(r.join("apps/maux/nfscp.c"));
-    for p in &cands {
-        if p.exists() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "nfscp.c not found (tried {}); set A2_NFSCP_C",
-        cands
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
+    Ok(nfx_tree()?.join("apps/maux/nfscp.c"))
 }
 
 /// One mutation of the client under test.

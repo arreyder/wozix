@@ -39,28 +39,36 @@ pub const RC_LINE_MAX: usize = 160;
 
 /// The pinned a2-1211 tree (`$A2_DMF_TREE` overrides; the sibling
 /// `a2-1211` worktree is the default).
-pub fn dmf_tree() -> Result<PathBuf, String> {
-    if let Ok(p) = std::env::var("A2_DMF_TREE") {
-        let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
-        return Err(format!("A2_DMF_TREE={} does not exist", p.display()));
-    }
-    let r = crate::driver::root();
+pub const DMF_REV: &str = "ac4afe0065f5913af925b94de2dd4eadc74b34f0";
+fn dmf_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/df_core.h", sha: "ea467a8ac6203d11d0cf3e6617221b50dc9b7ca469d0173652262e3caccc1812" },
+        PinFile { rel: "apps/maux/fsck_core.h", sha: "901b3006c4b1137c76e37fa88159718f02f73e20e38c5393c74a86a7074ac97a" },
+        PinFile { rel: "sdk/maux/include/tinyfmt.h", sha: "67f39804f29ff8fe72afd887e5c1a6598cd5f29c1ccdabe6a9bf02990730bc1a" },
+        PinFile { rel: "apps/maux/rc_conf.h", sha: "3f660ab56d61289c89363d569f9f09ee8162a8283ab015881c103209d10ce5b0" },
+        PinFile { rel: "apps/maux/fsck.c", sha: "04e12ed8b7befa836fd61d26b91627024c8b882f36bef5917b979564af641bfb" },
+    ]
+}
+fn dmf_cands() -> Vec<PathBuf> {
     let mut cands = Vec::new();
-    if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1211"));
-    }
-    for p in &cands {
-        if p.join("apps/maux/fsck_core.h").exists() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "a2-1211 tree not found (tried {}); set A2_DMF_TREE",
-        cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
+    if let Ok(p) = std::env::var("A2_DMF_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1211")); }
+    cands.push(root);
+    cands
+}
+pub fn dmf_tree() -> Result<PathBuf, String> {
+    crate::pin_tree::resolve_pinned_tree(&dmf_cands(), DMF_REV, &dmf_files())
+}
+pub fn dmf_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/df_core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/df_core.h")).unwrap_or_default()) == "ea467a8ac6203d11d0cf3e6617221b50dc9b7ca469d0173652262e3caccc1812"),
+        ("apps/maux/fsck_core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/fsck_core.h")).unwrap_or_default()) == "901b3006c4b1137c76e37fa88159718f02f73e20e38c5393c74a86a7074ac97a"),
+        ("sdk/maux/include/tinyfmt.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("sdk/maux/include/tinyfmt.h")).unwrap_or_default()) == "67f39804f29ff8fe72afd887e5c1a6598cd5f29c1ccdabe6a9bf02990730bc1a"),
+        ("apps/maux/rc_conf.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/rc_conf.h")).unwrap_or_default()) == "3f660ab56d61289c89363d569f9f09ee8162a8283ab015881c103209d10ce5b0"),
+        ("apps/maux/fsck.c sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/fsck.c")).unwrap_or_default()) == "04e12ed8b7befa836fd61d26b91627024c8b882f36bef5917b979564af641bfb"),
+    ]
 }
 
 /// The pinned files the harness compiles (read-only copies).

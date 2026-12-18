@@ -29,24 +29,33 @@ pub const SERVICES: [&str; 7] = [
 
 /// `rc_conf.h` from the read-only A2-1114 worktree: `$A2_RUNLEVEL_RC_CONF`
 /// first, then the sibling tree.
+pub const RCCONF_REV: &str = "99ae8dd86ead0cc721777579249b5e341b50856b";
+fn rcconf_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/rc_conf.h", sha: "4a4fc1b70e3f26f5ae3d99c612b45c835355728bbb469c8eac7c594d478f2439" },
+    ]
+}
+pub fn rcconf_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_RCCONF_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1114")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, RCCONF_REV, &rcconf_files())
+}
+pub fn rcconf_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/rc_conf.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/rc_conf.h")).unwrap_or_default()) == "4a4fc1b70e3f26f5ae3d99c612b45c835355728bbb469c8eac7c594d478f2439"),
+    ]
+}
 pub fn rc_conf_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_RUNLEVEL_RC_CONF") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("A2_RUNLEVEL_RC_CONF={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let parent = r.parent().ok_or("worktree has no parent")?;
-    let p = parent.join("a2-1114/apps/maux/rc_conf.h");
-    if p.exists() {
-        return Ok(p);
-    }
-    Err(format!(
-        "rc_conf.h not found at {} (set A2_RUNLEVEL_RC_CONF)",
-        p.display()
-    ))
+    Ok(rcconf_tree()?.join("apps/maux/rc_conf.h"))
 }
 
 const HARNESS_C: &str = r#"

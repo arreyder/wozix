@@ -52,29 +52,33 @@ pub const NFS_CAP_TIMEOUT_MS: u64 = 60000;
 pub const NFSCP_IO: usize = 384;
 pub const NFSCP_FH: usize = 32;
 
+pub const NFSCP_REV: &str = "2e489bc35f6d2c09447928953b8b541601773f46";
+fn nfscp_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/nfscp.c", sha: "1926dbaafd677f8a16e180c68a8dfa98f4f8298286383eea291482df85d06c0c" },
+    ]
+}
+pub fn nfscp_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_NFSCP_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1156")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, NFSCP_REV, &nfscp_files())
+}
+pub fn nfscp_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/nfscp.c sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/nfscp.c")).unwrap_or_default()) == "1926dbaafd677f8a16e180c68a8dfa98f4f8298286383eea291482df85d06c0c"),
+    ]
+}
 pub fn nfscp_c_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_NFSCP_C") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("A2_NFSCP_C={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let mut cands = Vec::new();
-    if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1156/apps/maux/nfscp.c"));
-    }
-    cands.push(r.join("apps/maux/nfscp.c"));
-    for p in &cands {
-        if p.exists() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "nfscp.c not found (tried {}); set A2_NFSCP_C",
-        cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
+    Ok(nfscp_tree()?.join("apps/maux/nfscp.c"))
 }
 
 /// One mutation of the client under test.

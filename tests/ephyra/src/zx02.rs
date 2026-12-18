@@ -37,24 +37,33 @@ pub enum Zx02Mode {
 }
 
 /// `unzx02_core.h` from the read-only A2-1114 worktree.
+pub const UNZX_REV: &str = "5c6703424d4db31dd5519d388da7cd4e0f71995d";
+fn unzx_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/unzx02_core.h", sha: "1e91cc381840d9ca41d581e5df4d5f3aa47a1f4745596d8d82dca8e0b5104f8a" },
+    ]
+}
+pub fn unzx_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_UNZX_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1114")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, UNZX_REV, &unzx_files())
+}
+pub fn unzx_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/unzx02_core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/unzx02_core.h")).unwrap_or_default()) == "1e91cc381840d9ca41d581e5df4d5f3aa47a1f4745596d8d82dca8e0b5104f8a"),
+    ]
+}
 pub fn unzx02_core_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_UNZX02_CORE") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("A2_UNZX02_CORE={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let parent = r.parent().ok_or("worktree has no parent")?;
-    let p = parent.join("a2-1114/apps/maux/unzx02_core.h");
-    if p.exists() {
-        return Ok(p);
-    }
-    Err(format!(
-        "unzx02_core.h not found at {} (set A2_UNZX02_CORE)",
-        p.display()
-    ))
+    Ok(unzx_tree()?.join("apps/maux/unzx02_core.h"))
 }
 
 const HARNESS_C: &str = r#"

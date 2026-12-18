@@ -55,19 +55,32 @@ pub fn dc_vfs_dir() -> Result<PathBuf, String> {
     ))
 }
 
-pub fn dc_tree() -> Result<PathBuf, String> {
-    if let Ok(p) = std::env::var("A2_DC_TREE") {
-        return Ok(PathBuf::from(p));
-    }
-    let r = crate::driver::root();
-    if let Some(parent) = r.parent() {
-        let p = parent.join("a2-1176");
-        if p.join("apps/maux/fsck_core.h").exists() {
-            return Ok(p);
-        }
-    }
-    Err("a2-1176 tree not found; set A2_DC_TREE".into())
+pub const DC_REV: &str = "ac4afe0065f5913af925b94de2dd4eadc74b34f0";
+fn dc_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/fsck_core.h", sha: "901b3006c4b1137c76e37fa88159718f02f73e20e38c5393c74a86a7074ac97a" },
+        PinFile { rel: "apps/maux/df_core.h", sha: "ea467a8ac6203d11d0cf3e6617221b50dc9b7ca469d0173652262e3caccc1812" },
+    ]
 }
+fn dc_cands() -> Vec<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_DC_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1176")); }
+    cands.push(root);
+    cands
+}
+pub fn dc_tree() -> Result<PathBuf, String> {
+    crate::pin_tree::resolve_pinned_tree(&dc_cands(), DC_REV, &dc_files())
+}
+pub fn dc_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/fsck_core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/fsck_core.h")).unwrap_or_default()) == "901b3006c4b1137c76e37fa88159718f02f73e20e38c5393c74a86a7074ac97a"),
+        ("apps/maux/df_core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/df_core.h")).unwrap_or_default()) == "ea467a8ac6203d11d0cf3e6617221b50dc9b7ca469d0173652262e3caccc1812"),
+    ]
+}
+
 
 fn dc_maux_dir() -> Result<PathBuf, String> {
     Ok(dc_tree()?.join("apps/maux"))

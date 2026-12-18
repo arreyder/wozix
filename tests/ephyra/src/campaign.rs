@@ -98,6 +98,7 @@ use crate::case::{
     WaoCase, wao_gen,
     PncCase, pnc_gen,
     Am2Case, am2_gen,
+    WrvCase, wrv_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2050,6 +2051,7 @@ find_arms! {
     "wpuasm_and_wpuctl_file_offload_contract" => wao_gen(), WaoCase, crate::wpuasm_wpuctl_file_offload::run_wao_clean;
     "pdos_neg_cache_contract" => pnc_gen(), PncCase, crate::pdos_neg_cache::run_pnc_clean;
     "a2mux_phase2_detach_reattach_contract" => am2_gen(), Am2Case, crate::a2mux_phase2_detach_reattach::run_am2_clean;
+    "wpu_runtime_verifier_contract" => wrv_gen(), WrvCase, crate::wpu_runtime_verifier::run_wrv_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4808,7 +4810,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 118] = [
+const SLICES: [(&str, SliceFn); 119] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4927,6 +4929,7 @@ const SLICES: [(&str, SliceFn); 118] = [
     ("wpuasm_and_wpuctl_file_offload_contract", run_wao_slice),
     ("pdos_neg_cache_contract", run_pnc_slice),
     ("a2mux_phase2_detach_reattach_contract", run_am2_slice),
+    ("wpu_runtime_verifier_contract", run_wrv_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9153,6 +9156,49 @@ fn run_am2_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("a2mux_phase2_detach_reattach_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_wrv_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WrvCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_runtime_verifier_contract", seed, budget), wrv_gen(), |case: WrvCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "wrv_format".into(), 1 => "wrv_verify".into(), 2 => "wrv_imports".into(), _ => "wrv_vm".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_runtime_verifier::run_wrv_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_runtime_verifier::wrv_witness_case());
+    let modes = crate::wpu_runtime_verifier::WRV_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_runtime_verifier::run_wrv(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_runtime_verifier::run_wrv(c, crate::wpu_runtime_verifier::WrvMut::Clean),
+            crate::wpu_runtime_verifier::run_wrv(c, crate::wpu_runtime_verifier::WrvMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_runtime_verifier_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_amx_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

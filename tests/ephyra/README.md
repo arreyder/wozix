@@ -2425,3 +2425,13 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   attach-handshake DFA with false-start replay), and `a2mux.c`
   (`A2MUX_SRV_MAXWIN = PTY_PAIRS-1 = 3` session windows, clear+peek replay
   without consuming, teardown unlink). 12 mutants.
+
+## A2-1587 slice (`wpu_runtime_verifier_contract` ROCK-119)
+
+- **`wpu_runtime_verifier_contract` (`src/wpu_runtime_verifier.rs`)**:
+  pins A2-1560 (`b0043f46`) `firmware/wpu-runtime/` (`wpu_mod.h`,
+  `wpu_verify.c`, `wpu_vm.c`, `test_wpu_runtime.c`): header magic/version/
+  reserved/CRC/caps-mask format gates and ceilings, import-table exact-cap
+  and duplicate gating, code tiling with jump alignment, stack-depth
+  dataflow (underflow/overflow/join consistency), and fuel-metered VM
+  traps (fuel, bounds, divide-by-zero, masked shifts). 14 mutants.

@@ -44,33 +44,32 @@ pub const CHIME_CTRL_LATCH: u8 = 0x07;
 pub const CHIME_CTRL_WRITE: u8 = 0x06;
 
 /// `apps/maux/chime_core.h` from the read-only A2-1134 worktree.
+pub const CHIME_REV: &str = "165e82cfd6c53e6abc1f5e03443d982b39280b19";
+pub const CHIME_SHA: &str = "55b21ec6d9d440508a0f9e53670e31138955ec746d92e4944a19b623458a184d";
+fn chime_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![PinFile { rel: "apps/maux/chime_core.h", sha: CHIME_SHA }]
+}
+pub fn chime_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_CHIME_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1134")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, CHIME_REV, &chime_files())
+}
+pub fn chime_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![("apps/maux/chime_core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/chime_core.h")).unwrap_or_default()) == CHIME_SHA)]
+}
+
+pub const CHIME_PATH: &str = "apps/maux/chime_core.h";
 pub fn chime_h_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_CHIME_H") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("A2_CHIME_H={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let mut cands = Vec::new();
-    if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1134/apps/maux/chime_core.h"));
-    }
-    cands.push(r.join("apps/maux/chime_core.h"));
-    for p in &cands {
-        if p.exists() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "chime_core.h not found (tried {}); set A2_CHIME_H",
-        cands
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
+    Ok(chime_tree()?.join(CHIME_PATH))
 }
 
 /// One mutation of the device under test.

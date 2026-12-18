@@ -61,29 +61,33 @@ pub const APPEND_CAP: i64 = OUT_MAX;
 const FORMCT: &[u8] = b"application/x-www-form-urlencoded";
 
 /// `apps/maux/httpd_core.h` from the read-only A2-1234 worktree.
+pub const HTTPDH_REV: &str = "14ee7b0866b64c477ab506ad6a154a0cb40515c2";
+fn httpdh_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/httpd_core.h", sha: "f750f5bdeb2b9d1323e9fbbeac6b7a4e246794fb4122c2ee29c8c93220be65f8" },
+    ]
+}
+pub fn httpdh_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_HTTPDH_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1234")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, HTTPDH_REV, &httpdh_files())
+}
+pub fn httpdh_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/httpd_core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/httpd_core.h")).unwrap_or_default()) == "f750f5bdeb2b9d1323e9fbbeac6b7a4e246794fb4122c2ee29c8c93220be65f8"),
+    ]
+}
 pub fn httpd_core_h_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_HTTPD_H") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("A2_HTTPD_H={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let mut cands = Vec::new();
-    if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1234/apps/maux/httpd_core.h"));
-    }
-    cands.push(r.join("apps/maux/httpd_core.h"));
-    for p in &cands {
-        if p.exists() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "httpd_core.h not found (tried {}); set A2_HTTPD_H",
-        cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
+    Ok(httpdh_tree()?.join("apps/maux/httpd_core.h"))
 }
 
 // ---- the reference specification ----
@@ -449,29 +453,33 @@ fn ci_prefix(s: &[u8], lit: &[u8]) -> bool {
 }
 
 /// `apps/maux/httpd.c` — the revision the harness transcription mirrors.
+pub const HTTPDC_REV: &str = "f1acf2beb2ad386d3716656b9040064f3aee42c2";
+fn httpdc_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/httpd.c", sha: "bea990e1b58d21ba49e23fbc49e1e15f4e03c57cb7aeb2f162df1028a41de348" },
+    ]
+}
+pub fn httpdc_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_HTTPDC_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1234")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, HTTPDC_REV, &httpdc_files())
+}
+pub fn httpdc_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/httpd.c sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/httpd.c")).unwrap_or_default()) == "bea990e1b58d21ba49e23fbc49e1e15f4e03c57cb7aeb2f162df1028a41de348"),
+    ]
+}
 pub fn httpd_c_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_HTTPD_C") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("A2_HTTPD_C={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let mut cands = Vec::new();
-    if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1234/apps/maux/httpd.c"));
-    }
-    cands.push(r.join("apps/maux/httpd.c"));
-    for p in &cands {
-        if p.exists() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "httpd.c not found (tried {}); set A2_HTTPD_C",
-        cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
+    Ok(httpdc_tree()?.join("apps/maux/httpd.c"))
 }
 
 /// The A2-1227/A2-1234 fixed `httpd.c` the harness transcription mirrors

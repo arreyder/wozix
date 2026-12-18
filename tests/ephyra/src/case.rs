@@ -23340,3 +23340,56 @@ fn mutate_am2(c: &Am2Case, g: &mut Source) -> Am2Case {
 pub fn am2_gen() -> impl ephyra::Gen<Value = Am2Case> { gen_am2.with_shrink(shrink_am2).with_mutate(mutate_am2).boxed() }
 pub fn am2_shrink_candidates(c: &Am2Case) -> Vec<Am2Case> { let mut v = Vec::new(); let _ = shrink_am2(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
+/// Upper bound on inputs per `WrvCase` (ROCK-119, A2-1587).
+pub const WRV_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrvInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl WrvInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrvCase { pub inputs: Vec<WrvInput> }
+impl WrvCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WRV_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn wrv_witness_inputs() -> Vec<WrvInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(WrvInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn wrv_input(g: &mut Source) -> WrvInput { let k = g.int(0u32..4) as u8; WrvInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_wrv(g: &mut Source) -> WrvCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wrv_witness_inputs(); } else {
+        let n = g.int(1u32..=WRV_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wrv_input(g)); }
+    }
+    inputs.truncate(WRV_MAX_INPUTS);
+    let c = WrvCase { inputs };
+    if c.in_support() { c } else { WrvCase { inputs: wrv_witness_inputs() } }
+}
+fn shrink_wrv(c: &WrvCase, visitor: &mut dyn FnMut(WrvCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WrvCase, visitor: &mut dyn FnMut(WrvCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wrv(c: &WrvCase, g: &mut Source) -> WrvCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wrv_input(g); }
+    else if m.inputs.len() < WRV_MAX_INPUTS { m.inputs.push(wrv_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wrv_gen() -> impl ephyra::Gen<Value = WrvCase> { gen_wrv.with_shrink(shrink_wrv).with_mutate(mutate_wrv).boxed() }
+pub fn wrv_shrink_candidates(c: &WrvCase) -> Vec<WrvCase> { let mut v = Vec::new(); let _ = shrink_wrv(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+

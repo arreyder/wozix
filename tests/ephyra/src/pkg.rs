@@ -41,24 +41,33 @@ pub enum PkgMode {
     NoTrack,
 }
 
+pub const PKG_REV: &str = "89c266b045a59eead9b14d6de6cf21fec3fb6103";
+fn pkg_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/pkg.c", sha: "6461fff32ed1ddcd230cd9954f4e07158cbfc1f524a76399fb5b55ca8ba1632b" },
+    ]
+}
+pub fn pkg_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_PKG_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1114")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, PKG_REV, &pkg_files())
+}
+pub fn pkg_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/pkg.c sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/pkg.c")).unwrap_or_default()) == "6461fff32ed1ddcd230cd9954f4e07158cbfc1f524a76399fb5b55ca8ba1632b"),
+    ]
+}
 pub fn pkg_c_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_PKG_C") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("A2_PKG_C={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let parent = r.parent().ok_or("worktree has no parent")?;
-    let p = parent.join("a2-1114/apps/maux/pkg.c");
-    if p.exists() {
-        return Ok(p);
-    }
-    Err(format!(
-        "pkg.c not found at {} (set A2_PKG_C)",
-        p.display()
-    ))
+    Ok(pkg_tree()?.join("apps/maux/pkg.c"))
 }
 
 const HARNESS_C: &str = r##"

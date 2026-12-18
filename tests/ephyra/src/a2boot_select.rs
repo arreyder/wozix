@@ -39,24 +39,32 @@ pub const A2K_TMPFS_NONE: u8 = 0xFF;
 pub const A2K_STAGE_LO_ONE: u16 = 0x0800;
 pub const A2K_STAGE_LO_MANY: u16 = 0x0200;
 
-/// The read-only a2-1235 worktree (`$A2_AB_TREE`; sibling default).
-pub fn ab_tree() -> Result<PathBuf, String> {
-    if let Ok(p) = std::env::var("A2_AB_TREE") {
-        let p = PathBuf::from(p);
-        if p.join("os/maux/a2boot/core.h").exists() {
-            return Ok(p);
-        }
-        return Err(format!("A2_AB_TREE={} has no a2boot core.h", p.display()));
-    }
-    let r = crate::driver::root();
-    if let Some(parent) = r.parent() {
-        let p = parent.join("a2-1235");
-        if p.join("os/maux/a2boot/core.h").exists() {
-            return Ok(p);
-        }
-    }
-    Err("a2-1235 tree not found; set A2_AB_TREE".into())
+pub const AB_REV: &str = "ef0d3a16cc3edb7ce053eee2dc3140e6d0f5c6b8";
+fn ab_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "os/maux/a2boot/a2boot.h", sha: "c4aa826bdbd709508a6031315d3553f905858dee1df8a9de82cad48660c41937" },
+        PinFile { rel: "os/maux/a2boot/core.h", sha: "8ab34791295658da93f503d8a2c80288dca78bf811c4d0da62d068fc0412ebca" },
+    ]
 }
+fn ab_cands() -> Vec<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_AB_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1235")); }
+    cands.push(root);
+    cands
+}
+pub fn ab_tree() -> Result<PathBuf, String> {
+    crate::pin_tree::resolve_pinned_tree(&ab_cands(), AB_REV, &ab_files())
+}
+pub fn ab_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("os/maux/a2boot/a2boot.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("os/maux/a2boot/a2boot.h")).unwrap_or_default()) == "c4aa826bdbd709508a6031315d3553f905858dee1df8a9de82cad48660c41937"),
+        ("os/maux/a2boot/core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("os/maux/a2boot/core.h")).unwrap_or_default()) == "8ab34791295658da93f503d8a2c80288dca78bf811c4d0da62d068fc0412ebca"),
+    ]
+}
+
 
 fn ab_src(name: &str) -> Result<PathBuf, String> {
     Ok(ab_tree()?.join("os/maux/a2boot").join(name))

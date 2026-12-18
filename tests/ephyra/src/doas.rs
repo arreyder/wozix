@@ -30,24 +30,32 @@ use std::sync::OnceLock;
 
 /// `doas_core.h` from the read-only A2-1114 worktree: `$A2_DOAS_CORE`
 /// first, then the sibling tree.
+pub const DOAS_REV: &str = "5c6703424d4db31dd5519d388da7cd4e0f71995d";
+pub const DOAS_SHA: &str = "9d9eda47076ca8c82fab428e4530157e4d200a16b185f786fed717b9efeb3729";
+fn doas_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![PinFile { rel: "apps/maux/doas_core.h", sha: DOAS_SHA }]
+}
+pub fn doas_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_DOAS_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1114")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, DOAS_REV, &doas_files())
+}
+pub fn doas_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![("apps/maux/doas_core.h sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/doas_core.h")).unwrap_or_default()) == DOAS_SHA)]
+}
+
+pub const DOAS_PATH: &str = "apps/maux/doas_core.h";
 pub fn doas_core_path() -> Result<PathBuf, String> {
-    if let Ok(p) = std::env::var("A2_DOAS_CORE") {
+    if let Ok(p) = std::env::var("A2_DOAS_CORE_H") {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
-        return Err(format!("A2_DOAS_CORE={} does not exist", p.display()));
+        if p.exists() { return Ok(p); }
+        return Err(format!("A2_DOAS_CORE_H={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let parent = r.parent().ok_or("worktree has no parent")?;
-    let p = parent.join("a2-1114/apps/maux/doas_core.h");
-    if p.exists() {
-        return Ok(p);
-    }
-    Err(format!(
-        "doas_core.h not found at {} (set A2_DOAS_CORE)",
-        p.display()
-    ))
+    Ok(doas_tree()?.join(DOAS_PATH))
 }
 
 const HARNESS_C: &str = r#"

@@ -31,29 +31,35 @@ use std::time::{Duration, Instant};
 pub const SEC: usize = 512;
 pub const DFS_TIMEOUT_MS: u64 = 6000;
 
+pub const DFS_REV: &str = "fc7692c5e52d08f8800f68076765d3ccbf78d53e";
+fn dfs_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+    use crate::pin_tree::PinFile;
+    vec![
+        PinFile { rel: "apps/maux/prodoscp.c", sha: "4adc7a1983bf456cb026f08039029f391dde06391079e8cf4ea4fe71184dc1ae" },
+        PinFile { rel: "apps/maux/fatcp.c", sha: "f0d52bf072326c73f101aa6d450cc7cfbc028146c98aff8c09ca99b597d898fa" },
+    ]
+}
+pub fn dfs_tree() -> Result<PathBuf, String> {
+    let mut cands = Vec::new();
+    if let Ok(p) = std::env::var("A2_DFS_TREE") { cands.push(PathBuf::from(p)); }
+    let root = crate::driver::root();
+    if let Some(parent) = root.parent() { cands.push(parent.join("a2-1153")); }
+    cands.push(root);
+    crate::pin_tree::resolve_pinned_tree(&cands, DFS_REV, &dfs_files())
+}
+pub fn dfs_pins(tree: &Path) -> Vec<(&'static str, bool)> {
+    vec![
+        ("apps/maux/prodoscp.c sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/prodoscp.c")).unwrap_or_default()) == "4adc7a1983bf456cb026f08039029f391dde06391079e8cf4ea4fe71184dc1ae"),
+        ("apps/maux/fatcp.c sha", crate::sha256::sha256_hex(&std::fs::read(tree.join("apps/maux/fatcp.c")).unwrap_or_default()) == "f0d52bf072326c73f101aa6d450cc7cfbc028146c98aff8c09ca99b597d898fa"),
+    ]
+}
 fn source_path(env: &str, name: &str) -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var(env) {
         let p = PathBuf::from(p);
-        if p.exists() {
-            return Ok(p);
-        }
+        if p.exists() { return Ok(p); }
         return Err(format!("{env}={} does not exist", p.display()));
     }
-    let r = crate::driver::root();
-    let mut cands = Vec::new();
-    if let Some(parent) = r.parent() {
-        cands.push(parent.join("a2-1153/apps/maux").join(name));
-    }
-    cands.push(r.join("apps/maux").join(name));
-    for p in &cands {
-        if p.exists() {
-            return Ok(p.clone());
-        }
-    }
-    Err(format!(
-        "{name} not found (tried {}); set {env}",
-        cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
+    Ok(dfs_tree()?.join("apps/maux").join(name))
 }
 
 pub fn prodoscp_path() -> Result<PathBuf, String> {
