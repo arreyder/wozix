@@ -1,0 +1,10 @@
+#!/bin/bash
+# A2-1650: SDK wpu_offload HOST tests, plain + ASan/UBSan (run x2 by handback).
+set -eu
+cd "$(dirname "$0")/.."
+CFLAGS="-std=c99 -Wall -Wextra -Werror -DWPU_HOST_TEST -Isdk/maux/include -Ifirmware/wpu-rp2350"
+SRC="sdk/maux/common/wpu_offload.c sdk/maux/common/hwcap.c firmware/wpu-rp2350/wpu_mmio.c sdk/maux/common/test/wpu_host_test.c"
+cc $CFLAGS $SRC -o /tmp/wpu_host_test
+/tmp/wpu_host_test
+cc $CFLAGS -fsanitize=address,undefined $SRC -o /tmp/wpu_host_test_asan
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 /tmp/wpu_host_test_asan

@@ -1,0 +1,75 @@
+# A2-1618/A2-1631: cross-binary coprocessor-offload workload (10 mark windows).
+# Staged at /root/a1618-coproc.msh and run as `msh /root/a1618-coproc.msh`
+# by scripts/test-a1618-mame.sh.
+#
+# A2-1631: inputs, outputs and the rc log live in /root/a1618-data on the
+# Minix volume (the A2-1618 run staged them into /tmp, which the guest
+# overlays with its Bank-58 tmpfs, so sha256sum/cksum/bsort/awk never ran
+# their compute loops).  The fixtures are 64 text lines / 512 B + 4 KiB
+# binary: the 1000-line fixture made rgrep's NFA regex engine burn ~137M
+# traced cycles in window 0 (18,470 addthread_nosub calls), far outside the
+# one-boot trace budget.
+#
+# Windows are mark pairs: an odd mark (2k+1) opens window k and the next even
+# mark (2k+2) closes it (docs/profiling.md, a2prof).  mkmark is the A2-947
+# profiling fixture (tests/prof/mkmark.c).
+#
+#   1 ->  2   rgrep -c w64              regex search, 64 lines
+#   3 ->  4   bsort w64                 in-memory sort, 64 lines
+#   5 ->  6   awk count loop            interpreter over 64 lines
+#   7 ->  8   tar -cf                   ustar header + block write path
+#   9 -> 10   tar -tf                   ustar header checksum + read path
+#  11 -> 12   sha256sum r512 + r4k      software SHA-256, 512 B + 4 KiB
+#  13 -> 14   cksum r512 + r4k + w64    per-byte CRC family (release tool)
+#  15 -> 16   lsx -l data               readdir + stat formatting
+#  17 -> 18   df                        VFS zone/inode counters
+#  19 -> 20   diff w64 w64b             line diff (release tool)
+#
+# Every window redirects to /root/a1618-data and appends "rc=<code>" to
+# /root/a1618-data/run.log.  The explicit sync before mark 20 makes those
+# writes durable before the runner stops MAME at the window close.
+echo A1631-START
+ps
+mkmark 1
+rgrep -c e /root/a1618-data/w64.txt >/root/a1618-data/w0.out
+echo W0 rgrep rc=$? >>/root/a1618-data/run.log
+mkmark 2
+mkmark 3
+bsort /root/a1618-data/w64.txt >/root/a1618-data/w1.out
+echo W1 bsort rc=$? >>/root/a1618-data/run.log
+mkmark 4
+mkmark 5
+awk '/e/ { n++ } END { print n }' /root/a1618-data/w64.txt >/root/a1618-data/w2.out
+echo W2 awk rc=$? >>/root/a1618-data/run.log
+mkmark 6
+mkmark 7
+tar -cf /root/a1618-data/w3.tar /root/a1618-data/w64.txt
+echo W3 tar-cf rc=$? >>/root/a1618-data/run.log
+mkmark 8
+mkmark 9
+tar -tf /root/a1618-data/w3.tar >/root/a1618-data/w4.out
+echo W4 tar-tf rc=$? >>/root/a1618-data/run.log
+mkmark 10
+mkmark 11
+sha256sum /root/a1618-data/r512.bin /root/a1618-data/r4k.bin >/root/a1618-data/w5.out
+echo W5 sha256sum rc=$? >>/root/a1618-data/run.log
+mkmark 12
+mkmark 13
+cksum /root/a1618-data/r512.bin /root/a1618-data/r4k.bin /root/a1618-data/w64.txt >/root/a1618-data/w6.out
+echo W6 cksum rc=$? >>/root/a1618-data/run.log
+mkmark 14
+mkmark 15
+lsx -l /root/a1618-data >/root/a1618-data/w7.out
+echo W7 lsx rc=$? >>/root/a1618-data/run.log
+mkmark 16
+mkmark 17
+df >/root/a1618-data/w8.out
+echo W8 df rc=$? >>/root/a1618-data/run.log
+mkmark 18
+mkmark 19
+diff /root/a1618-data/w64.txt /root/a1618-data/w64b.txt >/root/a1618-data/w9.out
+echo W9 diff rc=$? >>/root/a1618-data/run.log
+sync
+mkmark 20
+echo A1631-DONE
+sync
