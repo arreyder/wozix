@@ -615,6 +615,33 @@ send_ok:    clc
 send_bad:   sec
         rts
 
+; Mailbox socket mode -> its datagram header (A2-1636). Carry set: a datagram socket,
+; X = hdrlen = 8 (UDP) or 6 (IPRAW). Carry clear: Z set for TCP, clear for no socket.
+dg_hdr: ldx #8
+        lda mode
+        cmp #2
+        beq dg_set
+        ldx #6
+        cmp #3
+        beq dg_set
+        cmp #1
+        clc
+        rts
+dg_set: stx hdrlen
+        sec
+        rts
+
+; Copy the hdrlen-byte datagram header at the ring pointer to peer; X = hdrlen after.
+dg_peer: lda hdrlen
+        sta cnt
+        lda #<peer
+        sta dst
+        lda #>peer
+        sta dst+1
+        jsr rx_copy
+        ldx hdrlen
+        rts
+
 socket_recv:
         stz actual
         jsr bufcheck
@@ -638,12 +665,9 @@ socket_recv:
         jsr getptr
         lda #$60               ; socket 0 RX starts at $6000
         sta ringbase
-        lda mode
-        cmp #2
-        beq recv_udp
-        dec a
-        cmp #3
-        bcc @arm
+        jsr dg_hdr             ; X = datagram header length, Z: TCP
+        bcs recv_udp
+        beq @arm
         jmp recv_state
 @arm:   lda length             ; TCP/IPRAW: min(available, caller's capacity)
         ldx hi1
@@ -653,28 +677,24 @@ socket_recv:
         lda lo1
 recv_setlen: sta actual
         bra recv_copy
-recv_udp:   lda hi1                ; UDP header: IP(4), port(2), length(2)
+; UDP header: IP(4), port(2), length(2); IPRAW (A2-1636, W5100 datasheet 5.2.3): IP(4),
+; length(2). X = its length; the length word is its last two bytes.
+recv_udp:   lda hi1
         bne recv_hdr
-        lda lo1
-        cmp #8
-        bcc recv_bad
-recv_hdr:   lda #8
-        sta cnt
-        lda #<peer
-        sta dst
-        lda #>peer
-        sta dst+1
-        jsr rx_copy
-        lda peer+6             ; mailbox supports packets up to 255 bytes
+        cpx lo1
+        beq recv_hdr
+        bcs recv_bad
+recv_hdr:   jsr dg_peer
+        lda peer-2,x           ; mailbox supports packets up to 255 bytes
         bne recv_bad
-        lda peer+7
+        lda peer-1,x
         cmp length
         bcc :+
         beq :+
         bra recv_bad
 :       sta actual
         clc
-        adc #8
+        adc hdrlen
         sta needlo
         lda #0
         adc #0
@@ -723,12 +743,9 @@ socket_drop:
         jsr getptr
         lda #$60
         sta ringbase
-        lda mode
-        cmp #2
-        beq @udp
-        dec a
-        cmp #3
-        bcs recv_state
+        jsr dg_hdr
+        bcs @udp
+        bne recv_state
 @tcpdrop: lda ptrlo            ; TCP/IPRAW: the pointer to the end of what is there
         clc
         adc lo1
@@ -737,26 +754,20 @@ socket_drop:
         adc hi1
         sta ptrhi
         bra @commit
-@udp:   lda #8                 ; the datagram is IP(4), port(2), length(2) and its data
-        sta cnt
-        lda ptrhi
+@udp:   lda ptrhi              ; the datagram is its header (X bytes) and its data
         pha
         lda ptrlo
         pha
-        lda #<peer
-        sta dst
-        lda #>peer
-        sta dst+1
-        jsr rx_copy            ; ptr is past the header
+        jsr dg_peer            ; ptr is past the header
         pla
         sta needlo             ; the pointer before it
         pla
         sta needhi
-        clc                    ; total = 8 + length, at most what the chip has
-        lda peer+7
-        adc #8
+        clc                    ; total = header + length, at most what the chip has
+        lda peer-1,x
+        adc hdrlen
         tay
-        lda peer+6
+        lda peer-2,x
         adc #0
         tax                    ; X:Y = total
         cpx hi1
@@ -1363,29 +1374,32 @@ sk_read:
         sta dst+1
         ldx sk_n
         lda sk_proto,x
+        ldx #8                  ; UDP: IP(4), port(2), length(2), data
         cmp #2
         beq @udp
+        ldx #6                  ; IPRAW (A2-1636): IP(4), length(2), the IP payload
+        bcs @udp
         jsr sk_min              ; TCP: what is there, up to what was asked
         jsr sk_fill
         jmp @commit
-@udp:   lda #8                  ; the datagram: IP(4), port(2), length(2), data
-        sta cnt
+@udp:   stx hdrlen
         lda dst
         pha
         lda dst+1
         pha
-        lda #<peer
-        sta dst
-        lda #>peer
-        sta dst+1
-        jsr rx_copy
+        jsr dg_peer
+        lda peer-2,x            ; the length word ends the header
+        sta hi1
+        lda peer-1,x
+        sta lo1
         pla
         sta dst+1
         pla
         sta dst
         ; point this socket's destination at the sender (peer+0..5 = IP,
         ; port, as on the wire) so the next write replies to it, not only
-        ; to the peer given at open (A2-1296). The chip keeps it per socket.
+        ; to the peer given at open (A2-1296). IPRAW: Sn_DIPR is the IP;
+        ; Sn_DPORT gets the length word, which an IPRAW socket ignores.
         lda #$0C                ; Sn_DIPR
         jsr sockaddr
         jsr address
@@ -1395,10 +1409,6 @@ sk_read:
         iny
         cpy #6
         bne @peerputs
-        lda peer+6
-        sta hi1
-        lda peer+7
-        sta lo1
         jsr sk_min              ; what does not fit is lost, as recv() loses it
         sec
         lda lo1
@@ -1677,6 +1687,7 @@ ringbase: .byte 0
 needlo: .byte 0
 needhi: .byte 0
 cnt:    .byte 0
+hdrlen: .byte 0                 ; datagram RX header: 8 UDP, 6 IPRAW
 tmp:    .byte 0
 dst:    .word 0
 ; mailbox layout begins with slot, followed by the default bench profile.

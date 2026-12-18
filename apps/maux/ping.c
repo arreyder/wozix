@@ -310,8 +310,8 @@ static int ping_resolve_chip(const char *host, unsigned char ip[4])
 
 /* A2-1613: one real ICMP echo on the W5100 chip itself (KSOCK_IPRAW:
  * Sn_MR_IPRAW + Sn_PROTO=ICMP in the driver). fd is an open IPRAW socket
- * to ip4; send the echo request built by ping_icmp_build, then read whole
- * IP datagrams until the matching reply arrives or the bounded wait
+ * to ip4; send the echo request built by ping_icmp_build, then read ICMP
+ * messages (the driver strips the chip's 6-byte IPRAW header) until the matching reply arrives or the bounded wait
  * (PING_REPLY_WAIT_MIN ticks, 16-bit safe) expires. Returns RTT ms, or -1. */
 static int ping_chip_icmp_once(int fd, unsigned id, unsigned seq)
 {
@@ -346,7 +346,7 @@ static int ping_chip_icmp_once(int fd, unsigned id, unsigned seq)
         rlen = read(fd, pkt, (int)sizeof pkt);
         if (rlen <= 0)
             continue;
-        if (!ping_icmp_reply_valid(pkt, rlen, id, seq))
+        if (!ping_icmp_rx_valid(pkt, rlen, id, seq))
             continue;       /* someone else's datagram: keep waiting */
         if (maux_tick(&tick) != 0)
             return -1;

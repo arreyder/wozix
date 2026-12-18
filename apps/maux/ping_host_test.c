@@ -314,6 +314,23 @@ int main(void)
         }
         check(pn == 13 && ping_icmp_reply_valid(pkt, 20 + pn, 0xABCD, 9) == 1,
               "odd-length reply matches");
+        /* A2-1636: KSOCK_IPRAW reads deliver the bare ICMP message (the
+         * driver strips the W5100 [IP(4)][len(2)] RX header). */
+        check(ping_icmp_rx_valid(pkt + 20, pn, 0xABCD, 9) == 1, "rx: bare ICMP reply matches");
+        check(ping_icmp_rx_valid(pkt, 20 + pn, 0xABCD, 9) == 1, "rx: IPv4-framed reply still matches");
+        check(ping_icmp_rx_valid(pkt + 20, pn, 0xABCD, 10) == 0, "rx: wrong seq rejected");
+        check(ping_icmp_rx_valid(pkt + 20, 7, 0xABCD, 9) == 0, "rx: short message rejected");
+        {
+            /* an un-stripped W5100 header in front must not match */
+            unsigned char raw[64];
+            raw[0] = 10; raw[1] = 42; raw[2] = 0; raw[3] = 1;
+            raw[4] = 0; raw[5] = (unsigned char)pn;
+            memcpy(raw + 6, pkt + 20, (size_t)pn);
+            check(ping_icmp_rx_valid(raw, 6 + pn, 0xABCD, 9) == 0,
+                  "rx: leftover 6-byte IPRAW header rejected");
+            check(ping_icmp_rx_valid(raw + 6, raw[5], 0xABCD, 9) == 1,
+                  "rx: payload framed by the header length matches");
+        }
     }
 
     /* help: -h / --help exit 0 (ping_is_help is the parser's gate) */

@@ -118,8 +118,7 @@ static int ping_icmp_match_msg(const unsigned char *msg, int len,
     return (((unsigned)msg[6] << 8) | msg[7]) == (seq & 0xFFFFu);
 }
 
-/* 1 when pkt[0:len] is a full IPv4 datagram (as the W5100 IPRAW socket
- * delivers it, IP header included) carrying such a reply for id/seq:
+/* 1 when pkt[0:len] is a full IPv4 datagram (IP header included) carrying such a reply for id/seq:
  * protocol 1, sane IHL, valid ICMP checksum, matching id/seq. */
 static int ping_icmp_reply_valid(const unsigned char *pkt, int len,
                                  unsigned id, unsigned seq)
@@ -132,6 +131,21 @@ static int ping_icmp_reply_valid(const unsigned char *pkt, int len,
     if (hl < 20 || hl + 8 > len)
         return 0;
     return ping_icmp_match_msg(pkt + hl, len - hl, id, seq);
+}
+
+/* A2-1636: what a KSOCK_IPRAW read returns. A real W5100 Sn_MR_IPRAW socket
+ * frames each packet as [peer IP(4)][length(2)][IP payload] (datasheet
+ * 5.2.3); the driver strips that 6-byte header, so a read carries the bare
+ * ICMP message. A datagram that still has its IPv4 header (version 4 in the
+ * high nibble; an echo reply starts with type 0) is accepted as well. */
+static int ping_icmp_rx_valid(const unsigned char *pkt, int len,
+                              unsigned id, unsigned seq)
+{
+    if (!pkt || len < 8)
+        return 0;
+    if ((pkt[0] & 0xF0) == 0x40)
+        return ping_icmp_reply_valid(pkt, len, id, seq);
+    return ping_icmp_match_msg(pkt, len, id, seq);
 }
 
 /* 1 when arg asks for help (-h or --help): help exits 0. */
