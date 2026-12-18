@@ -552,6 +552,15 @@ $(BIN)/maux-llvm/top.bin: apps/maux/top.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(M
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DTOP_USE_LC"); \
 	MAUX_LC=1 $(MAUX_LLVM) -Oz -DTOP_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $< $(COGS_LC_OBJS)
 
+# A2-1670: /bin/wpupred links the portable wpu_e2e_client from
+# firmware/wpu-e2e, so the demand/fallback code the host suite covers
+# is the same source the 65C02 runs. Window is slot 5 $C0D0 (override
+# with -DWPUPRED_WINDOW=...).
+WPU_E2E_DIR := firmware/wpu-e2e
+$(BIN)/maux-llvm/wpupred.bin: apps/maux/wpupred.c apps/maux/wpupred_core.h $(WPU_E2E_DIR)/src/wpu_e2e_client.c $(WPU_E2E_DIR)/include/wpu_e2e_client.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Os -I $(WPU_E2E_DIR)/include -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/wpupred.c $(WPU_E2E_DIR)/src/wpu_e2e_client.c
+
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<

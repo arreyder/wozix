@@ -202,7 +202,59 @@ wpu_e2e_client_crc32_buf(&c, p, len, &crc);
   clean with `mos-maux-clang -Oz -Wall -Wextra -Werror` for 65C02 as
   well as host `cc` (plain + ASan/UBSan).
 
-## 10. Evidence
+## 10. Native Wozix CLI (`/bin/wpupred`, A2-1670)
+
+`apps/maux/wpupred.c` (plus `apps/maux/wpupred_core.h` and the portable
+`firmware/wpu-e2e/src/wpu_e2e_client.c` linked into the same image) is
+the first native Wozix consumer of the end-to-end offload:
+
+```
+usage: wpupred [-h|--help] [--no-offload] [--bench [size]] [file...]
+
+  -h, --help      this help (exit 0)
+  --no-offload    force the 65C02 software path (also WOZIX_NO_OFFLOAD=1)
+  --bench [size]  CRC32 a synthetic buffer (default 4096, max 8192)
+  file...         CRC32 each file (standard IEEE CRC32)
+
+Output: "<crc32>  <path>  <name>" with path hw, hw-cached or sw.
+```
+
+* Window = slot 5 `$C0D0-$C0DF` (`-DWPUPRED_WINDOW` overrides). A file
+  that fits the 4 KiB staging buffer goes through the client (window
+  demand when ready); a longer file streams through a running CRC32
+  state in software, so every file yields the standard reflected CRC32
+  regardless of path. `--bench` fills the deterministic pattern
+  (seed `0xA21670`) and reports size, path, CRC, polls, cache bit and
+  card presence.
+* Build: **13,351 B**, `__heap_start = 0x4F93`, `__stack = 0xBF00` —
+  **28,525 B** of soft-stack room; 0-warning `mos-maux-clang -Os
+  -Wall -Wextra -Werror`; `check-tool-stack.py` PASS (127 tools).
+* Host suite `scripts/test-wpupred.sh` — 59 checks plain + ASan/UBSan:
+  CLI parsing (help, bench size bounds, bad flags, too many files), the
+  bench pattern, whole- and multi-chunk files, hardware-vs-software
+  equality (identity vector `123456789` -> `0xCBF43926`), and the
+  bypass / absent-card / poll-timeout fallbacks.
+
+## 11. RamWorks multi-bank coherence (A2-1670)
+
+`firmware/wpu-e2e/test/test_wpu_e2e_multibank.c` (`make -C
+firmware/wpu-e2e multibank`) drives banks 0..3 through tracked `$C073`
+writes and 512-byte sequential scans, with an independent
+`wpu_pred_digest_sw()` oracle of the current bank memory:
+
+* the cache is **bank-tagged**: a bank-1 demand never hits a bank-0
+  entry, even while bank 0 is selected (same address, different bank);
+* a watched write in bank B changes only bank B's current value; a
+  demand for bank A still matches A's untouched memory after B's write;
+* a `$C073` switch invalidates every prediction (epoch bump), and the
+  next demand recomputes correctly;
+* `$C073` values mask to `WPU_PRED_MAX_BANKS` (bank 7 -> bank 3), and
+  the masked bank's data is what a demand returns;
+* interleaved scans across all four banks keep each bank's digest
+  distinct: **63 checks, `serve_mismatches == 0`**, reproducible x2
+  plain + ASan/UBSan.
+
+## 12. Evidence
 
 * `firmware/wpu-e2e/include/wpu_e2e_bridge.h`, `src/wpu_e2e_bridge.c` —
   the bridge + hint/coherence contract.
