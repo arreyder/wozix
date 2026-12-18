@@ -99,6 +99,8 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 77 | **paste: native per-file line fan-in (port of A2-1771)** | HOST | A2-1771 HOST a2emu65 ×2 vs the matched sbase baseline (2,048 B even-line fixture, `paste - -`): 4,879,963 → 1,992,359 cyc (**−59.2%**), writes 86 → 2, reads 23 → 6, byte-identical stream. Ported at A2-1816; decode fix ~6% (2,119,488 cyc) retained as a correctness gate. 17,317 → 17,373 B. | `apps/maux/paste.c` | per-input 512 B readers, one buffered line per input, a cyclic delimiter list (`\n \t \r \\ \0`), `-s` serial mode, all inputs opened before output. |
 | 78 | **bc: raw fd input + tinyfmt diagnostics (drop stdio/`fopen`)** | HOST | A2-1822 HOST a2emu65 x2 (`bc` core workload, `output=same`): `bc.bin` 35,751 -> **26,686 B** (**-9,065 B, -25.4%**; stdio's `fopen`/`fgets`/`fprintf` pull-in gone), soft-stack room 8,684 -> **17,994 B**, `check-tool-stack` PASS.  Also fixes the real bugs: `fopen`+`fgets` read fd>=3 card files with the storage bytes (rw.c decodes fds 0-2 only) and needed guest heap (the A2-1744 class). | `apps/maux/bc.c` (`run_fd`/`rd_getc`, `tf_puts(2,...)`) | Any remaining stdio holdout: one `fopen` or `fprintf` keeps the whole pull-in; a chunk reader that decodes once per 256 B is cheaper than the library it replaces. |
 | 79 | **tree: dot-entry-aware last-child detection (connector fix, +10.1% side effect)** | HOST | A2-1822 HOST a2emu65 x2 vs `9d93d3db` (tree workload): **1,545,267 -> 1,389,042 cyc (+10.1%)**, writes 16 unchanged; the stream changes by design (nested last children now print `` `-- `` like `tree --charset=ascii`; the workload run has such entries, so `output=DIFFER` is the fix, and the 90-case host differential pins the new format).  The old raw `readdir` peek counted `.`/`..` as entries, so `last` depended on per-directory hash order and nested last children printed `|--`. | `apps/maux/tree.c` (`tr_walk`) | Any walker that peeks `readdir` for "last": skip `.`/`..` before deciding, or the connector depends on directory hash order. |
+| 80 | **grep: sbase port + maux file line reader (`maux_getline`)** | HOST | A2-1829 HOST a2emu65 x2 vs pristine sbase `grep.c` (new workload: 8 KiB LF fixture through the real `grep()` line loop, `output=same`, g_ret/g_reads/g_writes identical): 130,486,503 -> 131,776,405 cyc (**+0.99%**, the correctness cost of the fd>=3 decode).  New port (no prior 65C02 baseline): `PORTS_SBASE += grep` + libutil `strcasestr`/`eregcomp`, `grep.bin` 29,036 -> 29,382 B.  Fixes the real bug: a `fopen`ed card file arrived raw (rw.c decodes fds 0-2 only) AND a post-`getline()` decode cannot work because `getline` splits on LF before the caller sees CR bytes -- so the reader decodes per byte with `getc()`.  Host differential vs GNU grep 54 checks x2 plain+ASan, 0 failures. | `ports/sbase/patches/0008-...patch` (`util.h` `maux_getline`, `grep.c`, `libutil/getlines.c`) | Decode at the read layer, not after the split; idempotent for fd 0-2 (already translated). |
+| 81 | **sort: sbase port to 65C02 (numcmp, ASCII rune fold, maux reader)** | HOST | A2-1829: `sort.bin` 33,4xx B builds flat -- with libutf's Unicode case tables the link overflowed the 0xB700 RAM region by 287 B; `-n` uses a digit-run `numcmp()` (no `strtod`/double on 65C02); `maux_getline` reads file/stdin lines; ASCII `is*rune`/`toupperrune` drop the multi-KiB tables.  Host differential vs GNU sort (`LC_ALL=C`) 54 checks x2 plain+ASan, 0 failures; 65C02 build reproducible.  No pre-port baseline exists (pristine `sort.c` does not compile for 65C02), so no cycle delta is claimed. | `ports/sbase/patches/0008-...patch` (`sort.c`) | libutf declares the *rune case functions as `int` but they return `Rune` (int32_t on 65C02) -- a patch-0005 follow-on. |
 
 † #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
@@ -136,6 +138,7 @@ IRQ-masked call. Add it to the Proven table only after a matched benchmark.
 | **`hexdump` unchecked row stores / chunked `rb_s` / hex-pair table (post-A2-1763 space exhausted)** | HOST | A2-1795 HOST a2emu65 vs `7acd40f7`: (a) macro `rb_ch` + 128 B entry-headroom flush + chunked-`memcpy` `rb_s` measured **+0.9% slower** (4,096,364 → 4,134,015 cyc, writes **31 → 36** — the entry flush splits row accumulation earlier than the old flush-at-512, and `strlen`+`memcpy` per 2–4-char literal costs more than per-char stores); (b) hex-pair table alone in `rb_hexw(digits==2)` measured **−0.2%**. Both reverted; hexdump keeps its A2-1763 form (row builder, constant shifts) with no further measured headroom. Named substitutes `df`/`stat` were already buffered-formatted in A2-1770/A2-1775 (#48/#52). | A2-1795 (HOST, `scripts/bench-userland-cycles.py --base 7acd40f7 --tools hexdump`) |
 | **`du` memcpy path building (hoisted prefix length)** | HOST | A2-1795 HOST a2emu65 vs `7acd40f7`: hoisting the parent-prefix length out of the `readdir` loop and building child paths with `memcpy` (plus bounded `memcpy` in `print_total`) measured **−0.6%** (972,954 → 979,102 cyc, writes 96 → 96, streams identical) — on the bench fixture's short paths the `memcpy` call overhead exceeds the per-byte copy loop it replaces, and `lstat`/`readdir` stub traffic dominates the walk. Reverted; du keeps its A2-1766 form. | A2-1795 (HOST, `scripts/bench-userland-cycles.py --base 7acd40f7 --tools du`) |
 | **`dos33cp` extract micro-opts (pointer-walked T/S list, sequential-seek skip)** | HOST | A2-1797 HOST a2emu65 vs `b515d015`: kept win is the buffered `-l` list + single-pass `name_of` (**−11.2%**, 71,399,493 → 63,392,349 cyc, writes 2,160 → 1,624, reads 1,720 → 1,720, streams identical — below the 15% bar, disclosed). Two further variants measured worse and were reverted: pointer-walked T/S entries + sequential-sector seek-skip in `getsec` dropped the win to −9.1% (71,399,493 → 64,898,445 cyc; the bench lseek stub is cheap and the pointer walk did not help mos codegen). Extract is dominated by per-sector seek+read (256 B units, fragmented by design) and the fixture generator; do not retry extract micro-opts without a workload whose read stub is not the bottleneck. | A2-1797 (HOST, `scripts/bench-userland-cycles.py --base b515d015 --tools dos33cp`) |
+| **Post-`getline()` maux text decode for `fopen`ed files** | HOST | A2-1829: rejected by test.  `getline` splits on `\n` only, so a CR-terminated maux file (fd>=3) is returned as **one** line; decoding the buffer after the call converts the CRs but the line boundary is already wrong (`grep -x alpha` red on a 4-line CRLF fixture, and sort saw one line).  The rule must be applied per byte at the read layer. | A2-1829 (`scripts/test-a21829-sbase-tools.py`, `crlf` cases) |
 
 The A2-1033 `mx_cache_fetch` hotspot is a slot search. Cache hits return a
 pointer and misses refill through the block-read hooks. Neither path
@@ -1344,6 +1347,36 @@ Re-audit of three already-optimized tools with host oracles: /usr/bin/bc (compat
 | tree | 1,545,267 | 1,389,042 | **-10.1%** (fix changes output) | 16 | 11,983 B |
 
 `check-tool-stack` PASS x2 (11 tools; bc frame 651 in room 17,994); `test-65c02-code.sh --built` PASS x2 (0 failures, 1 pre-existing `w5100.drv` warning); 0 `os/` bytes.
+
+## A2-1829 (2026-12-18) -- sbase `grep`/`sort` port: the fd>=3 line-split trap (HOST)
+
+Two standard tools named by the queue as "Phase-1 workload utilities" existed only as
+vendored upstream sbase sources (not in `apps/maux/`); `diff.c` exists nowhere (see
+A2-1792 for the same substitution note).  Porting `grep` and `sort` into `PORTS_SBASE`
+exposed three 65C02 blockers and one real correctness trap:
+
+**The trap -- decode after the split is too late.**  The first fix applied the canonical
+maux rule (`c = raw & 0x7F; CR -> LF`) to each buffer returned by `getline()`.  Host
+differential caught it immediately: glibc (and the SDK) `getline` splits on `\n`, and a
+maux file's lines end in CR, so the whole file came back as **one** line; `grep -x alpha`
+failed and `sort` saw a single record.  `maux_getline()` (in the patched `util.h`) reads
+byte-wise with `getc()` and applies the rule **before** the delimiter test, so CR is a
+line ending.  It is idempotent for fds 0-2, which rw.c already translated.  Measured cost
+on the LF fixture: **+0.99%** cycles (130,486,503 -> 131,776,405, a2emu65 x2, output
+identical), which is the price of correct card-file reads.
+
+**`sort` port blockers.**  (1) `-n` used `strtod()` -- the 65C02 has no `double`; a
+digit-run `numcmp()` (sign, significant integer digits, then fraction digit-by-digit)
+replaces it and matches GNU `sort -n` on the host matrix.  (2) The libutf Unicode case
+tables (`lowerrune`/`upperrune`/`runetype`) overflowed the 0xB700 flat RAM region by
+287 B; since maux text is 7-bit, ASCII `is*rune`/`toupperrune` macros drop the tables.
+(3) `libutf`'s `tolowerrune`/`toupperrune` were declared `int` but return `Rune`
+(int32_t after patch 0005).
+
+**Evidence.**  `scripts/test-a21829-sbase-tools.py` -- 54 checks x2 (plain + ASan/UBSan)
+against GNU `grep`/`sort` (`LC_ALL=C`), plus the maux-specific CR/high-bit cases;
+`scripts/bench-a21829-sbase.py` -- the matched pristine-vs-patched `grep` bench above.
+`check-tool-stack.py` and `test-65c02-code.sh --built` PASS x2; 0 `os/` bytes.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).

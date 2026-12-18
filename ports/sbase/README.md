@@ -25,6 +25,8 @@ Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`).
 | cols | cols.c, libutil (getlines, strtonum, ...), libutf | 0005 |
 | test | test.c, libutil (eprintf, strtonum) | none |
 | unlink | unlink.c, libutil (eprintf) | none |
+| grep | grep.c, libutil (eprintf, fshut, ealloc, getlines, strcasestr, eregcomp, ...) | 0008 |
+| sort | sort.c, libutil (getlines, linecmp, memmem, ...), libutf | 0008 |
 
 Patches:
 - `0001-crypt-name-stdin-like-GNU.patch`: name standard input `-` in the
@@ -41,6 +43,15 @@ Patches:
   (upstream sbase commit `3de61ef` regression).
 - `0007-fshut-no-fflush-on-input.patch`: avoid ISO-C-UB `fflush()` on input
   streams in `fshut.c` (PDCLib attempts `write()` -> `EACCES`).
+- `0008-maux-grep-sort-text-decode.patch`: add `maux_getline()`, a
+  byte-wise `getc()` reader that applies the maux text rule (clear the high
+  bit, CR -> LF) *before* the line split, and use it for every file/stdin
+  line read in `grep`/`sort` (a post-`getline()` fix cannot work: `getline`
+  splits on LF before the caller sees a CR-terminated file's bytes).  Also
+  makes the `sort` port build on the 65C02: `-n` used `strtod()` (no double
+  on maux) -> digit-run `numcmp()`, ASCII-only rune classification drops the
+  multi-KiB UTF-8 case tables that overflowed the flat RAM region, and
+  `libutf`'s `tolowerrune`/`toupperrune` returned `int` instead of `Rune`.
 
 Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
 and `make maux-unix` installs them into `build/disks/maux-unix.po`.
