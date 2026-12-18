@@ -124,12 +124,101 @@ static void h_workload(unsigned rounds)
         }
     }
     h_ret += (unsigned long)mode;
+    rb_flush();   /* A2-1763: rows accumulate; base flushes per row, extra flush is a no-op there */
 }
 """ % {'out': OUT}, [])
 
+# ------------------------------------------------------------------ tac -----
+WORKLOADS['tac'] = ("""
+#include <unistd.h>
+#include <stdio.h>
+
+static volatile unsigned char t_out[8192];
+static unsigned char t_fix[2048];
+static unsigned long t_len, t_fixlen, t_pos, t_writes, t_reads, t_ret;
+
+static void t_capture(const unsigned char *q, size_t n)
+{
+    size_t i;
+    ++t_writes;
+    for (i = 0; i < n; ++i) {
+        if (t_len < sizeof t_out)
+            t_out[t_len] = q[i];
+        ++t_len;
+    }
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    t_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+size_t fwrite(const void *p, size_t sz, size_t nm, FILE *f)
+{
+    (void)f;
+    t_capture((const unsigned char *)p, sz * nm);
+    return nm;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    size_t i, avail;
+    (void)fd;
+    ++t_reads;
+    if (t_pos >= t_fixlen)
+        return 0;
+    avail = (size_t)(t_fixlen - t_pos);
+    if (n > avail)
+        n = avail;
+    for (i = 0; i < n; ++i)
+        q[i] = t_fix[t_pos + i];
+    t_pos += n;
+    return (ssize_t)n;
+}
+
+static char t_a0[] = "tac";
+static char *t_v1[] = { t_a0, 0 };
+
+static void t_workload(unsigned rounds)
+{
+    unsigned r;
+    unsigned long p;
+    if (t_fixlen == 0) {
+        unsigned int st = 22222u;
+        unsigned room = 0;
+        p = 0;
+        while (p < sizeof t_fix - 2) {
+            unsigned char c;
+            st = st * 1103515245u + 12345u;
+            c = (unsigned char)('a' + (unsigned char)(st >> 16) % 26u);
+            if (room == 0) {
+                room = 4u + (unsigned char)(st >> 8) % 17u;
+                t_fix[p++] = '\\n';
+                continue;
+            }
+            --room;
+            if ((st & 0x3FFu) == 0x2A1u)
+                c = '\\r';
+            if ((st & 0x7FFu) == 0x155u)
+                c = 0xE1;
+            t_fix[p++] = c;
+        }
+        t_fixlen = p;   /* last line lacks a trailing newline */
+    }
+    for (r = 0; r < rounds; ++r) {
+        t_pos = 0;
+        t_ret += (unsigned long)tac_prod_main(1, t_v1);
+    }
+}
+""", [])
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
-        'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out']}
-DUMP_SIZE = {'s_out': OUT, 'h_out': OUT}
+        'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
+        'tac': ['t_len', 't_writes', 't_ret', 't_out']}
+DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192}
 
 
 def symbols(elf):
@@ -181,7 +270,7 @@ def run(binary, tool, tmp):
 
 
 def main():
-    tools = ['seq', 'hexdump']
+    tools = ['seq', 'hexdump', 'tac']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -209,7 +298,8 @@ def main():
         # differ (that is the point of the exercise)
         br = dict(zip(names, b_v))
         nr = dict(zip(names, n_v))
-        same = all(br[k] == nr[k] for k in names if k != 's_writes' and k != 'h_writes')
+        same = all(br[k] == nr[k] for k in names
+                   if k not in ('s_writes', 'h_writes', 't_writes'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '

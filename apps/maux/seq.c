@@ -30,7 +30,7 @@ static int parse_long(const char *s, long *out)
  * putchar() per character; with the 64-byte maux stdio buffer that is one
  * maux write() per line.  Buffering here removes the per-character stdio
  * call and cuts the guest syscalls by the buffer ratio. */
-static char obuf[256];
+static char obuf[512];
 static unsigned olen;
 static int oerr;
 
@@ -243,6 +243,58 @@ int main(int argc, char *argv[])
 
     if ((incr > 0 && first > last) || (incr < 0 && first < last))
         return 0;
+
+    /* A2-1763: incr==1 over non-negative values -- maintain the decimal
+     * digits (least significant first) and increment with carry between
+     * numbers instead of a fresh pair-table division per number.  The
+     * emitted bytes are identical to print_padded(cur, w) for every cur
+     * in [first,last]; all other shapes keep the general path below. */
+    if (incr == 1 && first >= 0 && last >= first) {
+        char dig[20];
+        int ndig = udigits(dig, (unsigned long)first);
+        int single_nl = (sep[0] == '\n' && sep[1] == '\0');
+        int seplen = single_nl ? 1 : (int)strlen(sep);
+        cur = first;
+        for (;;) {
+            int len = ndig, pad = (equal_width ? w : ndig) - len;
+            int i = len, need = len + (pad > 0 ? pad : 0) + seplen + 1;
+            /* direct stores into obuf: one capacity check per number
+             * instead of one per character (A2-1763) */
+            if (need <= (int)sizeof obuf) {
+                if (olen + (unsigned)need > sizeof obuf)
+                    oflush();
+                while (pad-- > 0)
+                    obuf[olen++] = '0';
+                while (i > 0)
+                    obuf[olen++] = dig[--i];
+            } else {
+                while (pad-- > 0)
+                    och('0');
+                while (i > 0)
+                    och(dig[--i]);
+            }
+            if (cur == last) {
+                och('\n');
+                oflush();
+                return oerr ? 1 : 0;
+            }
+            if (single_nl)
+                och('\n');
+            else
+                oputs(sep);
+            ++cur;
+            i = 0;
+            while (i < ndig && dig[i] == '9') {
+                dig[i++] = '0';
+            }
+            if (i < ndig) {
+                dig[i]++;
+            } else {
+                dig[i++] = '1';
+                ndig = i;
+            }
+        }
+    }
 
     cur = first;
     for (;;) {

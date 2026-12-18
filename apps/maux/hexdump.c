@@ -50,27 +50,61 @@ static const char dec2[201] =
     "70717273747576777879"
     "80818283848586878889"
     "90919293949596979899";
-static char rowbuf[128];
+/* A2-1763: row buffer grown to 512 bytes so consecutive rows accumulate
+ * into one write(); every print_row form is <128 bytes, and rb_ch flushes
+ * at capacity, so the per-character bounds check is gone from the hot path. */
+static char rowbuf[512];
 static unsigned rowlen;
+
+static void rb_flush(void);
 
 static void rb_ch(int c)
 {
-    if (rowlen < sizeof rowbuf)
-        rowbuf[rowlen++] = (char)c;
+    if (rowlen == sizeof rowbuf)
+        rb_flush();
+    rowbuf[rowlen++] = (char)c;
 }
 
 static void rb_s(const char *s)
 {
-    while (*s)
-        rb_ch(*s++);
+    /* A2-1763: direct stores; short literals never approach capacity
+     * because rb_ch flushes at 512 and row forms are <128 bytes. */
+    while (*s) {
+        if (rowlen == sizeof rowbuf)
+            rb_flush();
+        rowbuf[rowlen++] = *s++;
+    }
 }
 
-/* fixed-width hex, lowercase, zero padded */
+/* A2-1763: pad run without a per-character call (short rows in the
+ * all-modes workload spend most of their bytes here). */
+static void rb_pad(int n)
+{
+    while (n > 0) {
+        int room, take, i;
+        if (rowlen == sizeof rowbuf)
+            rb_flush();
+        room = (int)sizeof rowbuf - (int)rowlen;
+        take = n < room ? n : room;
+        for (i = 0; i < take; ++i)
+            rowbuf[rowlen++] = ' ';
+        n -= take;
+    }
+}
+
+/* fixed-width hex, lowercase, zero padded.  A2-1763: constant shifts
+ * instead of a variable (i*4) shift per digit. */
 static void rb_hexw(unsigned v, int digits)
 {
-    int i;
-    for (i = digits - 1; i >= 0; --i)
-        rb_ch(hexd[(v >> (i * 4)) & 0xF]);
+    if (digits == 4) {
+        rb_ch(hexd[(v >> 12) & 0xF]);
+        rb_ch(hexd[(v >> 8) & 0xF]);
+        rb_ch(hexd[(v >> 4) & 0xF]);
+        rb_ch(hexd[v & 0xF]);
+    } else {
+        rb_ch(hexd[(v >> 4) & 0xF]);
+        rb_ch(hexd[v & 0xF]);
+    }
 }
 
 /* minimum-width hex (at least min digits), for the row offset */
@@ -84,20 +118,61 @@ static void rb_hexmin(unsigned long v, int min)
     }
     if (n < min)
         n = min;
+    if (n == 7 && v < 0x1000000UL) {
+        rb_ch(hexd[(v >> 24) & 0xF]);
+        rb_ch(hexd[(v >> 20) & 0xF]);
+        rb_ch(hexd[(v >> 16) & 0xF]);
+        rb_ch(hexd[(v >> 12) & 0xF]);
+        rb_ch(hexd[(v >> 8) & 0xF]);
+        rb_ch(hexd[(v >> 4) & 0xF]);
+        rb_ch(hexd[v & 0xF]);
+        return;
+    }
+    if (n == 8 && v < 0x10000000UL) {
+        rb_ch(hexd[(v >> 28) & 0xF]);
+        rb_ch(hexd[(v >> 24) & 0xF]);
+        rb_ch(hexd[(v >> 20) & 0xF]);
+        rb_ch(hexd[(v >> 16) & 0xF]);
+        rb_ch(hexd[(v >> 12) & 0xF]);
+        rb_ch(hexd[(v >> 8) & 0xF]);
+        rb_ch(hexd[(v >> 4) & 0xF]);
+        rb_ch(hexd[v & 0xF]);
+        return;
+    }
     for (i = n - 1; i >= 0; --i)
         rb_ch(hexd[(v >> (i * 4)) & 0xF]);
 }
 
 static void rb_oct(unsigned v, int digits)
 {
-    int i;
-    for (i = digits - 1; i >= 0; --i)
-        rb_ch((char)('0' + ((v >> (i * 3)) & 7)));
+    if (digits == 3) {
+        rb_ch((char)('0' + ((v >> 6) & 7)));
+        rb_ch((char)('0' + ((v >> 3) & 7)));
+        rb_ch((char)('0' + (v & 7)));
+    } else {
+        int i;
+        for (i = digits - 1; i >= 0; --i)
+            rb_ch((char)('0' + ((v >> (i * 3)) & 7)));
+    }
 }
 
 /* zero-padded decimal for a 16-bit value (two digits per 100-division) */
 static void rb_dec(unsigned v, int digits)
 {
+    /* A2-1763: the only call site passes digits==5 over a 16-bit word:
+     * one /100 split into a 3-digit head and a 2-digit pair-table tail. */
+    if (digits == 5) {
+        unsigned q = v / 100u;
+        unsigned r = v - q * 100u;
+        unsigned h = q / 100u;
+        unsigned qm = q - h * 100u;
+        rb_ch((char)('0' + (int)h));
+        rb_ch(dec2[qm * 2]);
+        rb_ch(dec2[qm * 2 + 1]);
+        rb_ch(dec2[r * 2]);
+        rb_ch(dec2[r * 2 + 1]);
+        return;
+    }
     int n = 0, i;
     char t[8];
     while (v >= 100u) {
@@ -148,7 +223,6 @@ static void print_row(unsigned long off, const unsigned char *b, int n)
         for (i = 0; i < n; ++i)
             rb_ch((b[i] >= 0x20 && b[i] <= 0x7E) ? (int)b[i] : '.');
         rb_s("|\n");
-        rb_flush();
         return;
     }
 
@@ -181,22 +255,30 @@ static void print_row(unsigned long off, const unsigned char *b, int n)
                 break;
             }
         }
+    } else if (mode == MODE_DEF) {
+        /* A2-1763: mode dispatch hoisted out of the per-group loop */
+        for (i = 0; i < n; i += 2) {
+            unsigned w = b[i] | ((i + 1 < n) ? ((unsigned)b[i + 1] << 8) : 0U);
+            rb_ch(' ');
+            rb_hexw(w, 4);
+        }
+    } else if (mode == MODE_X) {
+        for (i = 0; i < n; i += 2) {
+            unsigned w = b[i] | ((i + 1 < n) ? ((unsigned)b[i + 1] << 8) : 0U);
+            rb_s("    ");
+            rb_hexw(w, 4);
+        }
+    } else if (mode == MODE_D) {
+        for (i = 0; i < n; i += 2) {
+            unsigned w = b[i] | ((i + 1 < n) ? ((unsigned)b[i + 1] << 8) : 0U);
+            rb_s("   ");
+            rb_dec(w, 5);
+        }
     } else {
         for (i = 0; i < n; i += 2) {
             unsigned w = b[i] | ((i + 1 < n) ? ((unsigned)b[i + 1] << 8) : 0U);
-            if (mode == MODE_DEF) {
-                rb_ch(' ');
-                rb_hexw(w, 4);
-            } else if (mode == MODE_X) {
-                rb_s("    ");
-                rb_hexw(w, 4);
-            } else if (mode == MODE_D) {
-                rb_s("   ");
-                rb_dec(w, 5);
-            } else if (mode == MODE_O) {
-                rb_s("  ");
-                rb_oct(w, 6);
-            }
+            rb_s("  ");
+            rb_oct(w, 6);
         }
     }
     /* util-linux pads short rows to the full 16-byte column width */
@@ -206,11 +288,11 @@ static void print_row(unsigned long off, const unsigned char *b, int n)
             pad = (16 - n) * 4;
         else
             pad = (8 - (n + 1) / 2) * (mode == MODE_DEF ? 5 : 8);
-        while (pad-- > 0)
-            rb_ch(' ');
+        rb_pad(pad);
     }
     rb_ch('\n');
-    rb_flush();
+    /* A2-1763: no per-row flush; rows accumulate in rowbuf and main
+     * flushes once at exit (rb_ch flushes at capacity). */
 }
 
 struct reader {
@@ -219,6 +301,11 @@ struct reader {
     int idx;
     int fd;
     int err;
+    /* A2-1763: 256-byte read-ahead.  The old reader issued one read()
+     * per 16-byte row (and short reads could split rows further); rows
+     * are now sliced out of one buffered read. */
+    unsigned char buf[256];
+    int bpos, blen;
 };
 
 static int next_file(struct reader *r)
@@ -248,11 +335,20 @@ static int read_chunk(struct reader *r, unsigned char *dst, int want)
     int got = 0;
     while (got < want) {
         int n;
+        if (r->bpos < r->blen) {
+            int avail = r->blen - r->bpos;
+            int take = want - got < avail ? want - got : avail;
+            memcpy(dst + got, r->buf + r->bpos, (size_t)take);
+            r->bpos += take;
+            got += take;
+            continue;
+        }
+        r->bpos = r->blen = 0;
         if (r->fd < 0) {
             if (!next_file(r))
                 break;
         }
-        n = read(r->fd, dst + got, (unsigned)(want - got));
+        n = read(r->fd, r->buf, (unsigned)sizeof r->buf);
         if (n < 0) {
             fprintf(stderr, "hexdump: read error: %s\n", strerror(errno));
             r->err = 1;
@@ -269,7 +365,7 @@ static int read_chunk(struct reader *r, unsigned char *dst, int want)
                 break;
             continue;
         }
-        got += n;
+        r->blen = n;
     }
     return got;
 }
@@ -281,7 +377,7 @@ int main(int argc, char *argv[])
         return 0;
     }
     int c;
-    struct reader r;
+    static struct reader r;   /* static: the 256-byte lookahead stays off the soft stack */
     unsigned char row[16], prev[16];
     int have_prev = 0, starred = 0;
     unsigned long off = 0, rem_skip;
@@ -308,6 +404,7 @@ int main(int argc, char *argv[])
     r.nfiles = argc - optind;
     r.idx = 0;
     r.err = 0;
+    r.bpos = r.blen = 0;
     if (r.nfiles == 0) {
         maux_set_binary(0, 1);
         r.fd = 0;
@@ -343,7 +440,6 @@ int main(int argc, char *argv[])
         if (!verbose && have_prev && n == 16 && memcmp(row, prev, 16) == 0) {
             if (!starred) {
                 rb_s("*\n");
-                rb_flush();
                 starred = 1;
             }
         } else {
@@ -358,8 +454,8 @@ int main(int argc, char *argv[])
     if (off > skip_off) {
         rb_hexmin(off, mode == MODE_C ? 8 : 7);
         rb_ch('\n');
-        rb_flush();
     }
+    rb_flush();
 
     if (r.fd > 0)
         close(r.fd);
