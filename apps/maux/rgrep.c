@@ -18,14 +18,39 @@
 
 static regex_t res[MAX_PATS];
 static char *fixed_pats[MAX_PATS];
+static unsigned fixed_lens[MAX_PATS];   /* A2-1766: cached strlen per fixed pattern */
 static int npats = 0;
 static char inv, count, num, quiet, fixed, icase, list_files, force_h, force_H, multi;
 static int color_on;   /* A2-1470: resolved --color gate */
 static unsigned long matches;
 
+/* A2-1766: batched stdout.  Selected-line output used to issue up to
+ * five write() calls per line (name, colon, number, line, newline);
+ * segments now accumulate in a 512-byte buffer flushed by scan() at
+ * every exit and whenever it fills.  errs() stays direct on fd 2. */
+static char obuf[512];
+static unsigned olen;
+
+static void oflush(void)
+{
+    if (olen) {
+        if (write(1, obuf, olen) < 0) {}
+        olen = 0;
+    }
+}
+
 static void out(const char *s, unsigned n)
 {
-    if (write(1, s, n) < 0) {}
+    while (n) {
+        unsigned room = sizeof obuf - olen;
+        unsigned take = n < room ? n : room;
+        memcpy(obuf + olen, s, take);
+        olen += take;
+        s += take;
+        n -= take;
+        if (olen == sizeof obuf)
+            oflush();
+    }
 }
 
 static void errs(const char *s)
@@ -33,29 +58,59 @@ static void errs(const char *s)
     if (write(2, s, (unsigned)strlen(s)) < 0) {}
 }
 
+/* A2-1766: two digits per /100 with a pair table (pattern #40 family)
+ * instead of one unsigned-long %10//10 per digit. */
+static const char dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
 static void outnum(unsigned long v)
 {
-    char b[11];
-    unsigned char i = 10;
-    do {
-        b[--i] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    out(b + i, 10 - i);
+    char b[20];
+    unsigned char i = 20;
+    if (v == 0) {
+        out("0", 1);
+        return;
+    }
+    while (v >= 100UL) {
+        unsigned long q = v / 100UL;
+        unsigned r = (unsigned)(v - q * 100UL);
+        b[--i] = dec2[r * 2 + 1];
+        b[--i] = dec2[r * 2];
+        v = q;
+    }
+    if (v >= 10UL) {
+        unsigned r = (unsigned)v;
+        b[--i] = dec2[r * 2 + 1];
+        b[--i] = dec2[r * 2];
+    } else {
+        b[--i] = (char)('0' + (int)v);
+    }
+    out(b + i, 20 - i);
 }
 
-static int fixed_match(const char *line, const char *pat)
+/* A2-1766: plen is the cached pattern length (was a strlen(pat) on
+ * every line); in icase mode the stored pattern is pre-lowered at
+ * add_pattern time, so the inner loop lowercases only the line side. */
+static int fixed_match(const char *line, const char *pat, unsigned plen)
 {
-    size_t plen = strlen(pat);
     const char *p;
     if (plen == 0)
         return 1;
     if (!icase)
         return strstr(line, pat) != NULL;
     for (p = line; *p; ++p) {
-        size_t j = 0;
+        unsigned j = 0;
         while (j < plen && p[j] &&
-               tolower((unsigned char)p[j]) == tolower((unsigned char)pat[j]))
+               tolower((unsigned char)p[j]) == (unsigned char)pat[j])
             ++j;
         if (j == plen)
             return 1;
@@ -68,7 +123,7 @@ static int line_matches(const char *line)
     int i;
     for (i = 0; i < npats; ++i) {
         if (fixed) {
-            if (fixed_match(line, fixed_pats[i]))
+            if (fixed_match(line, fixed_pats[i], fixed_lens[i]))
                 return 1;
         } else {
             if (regexec(&res[i], line, 0, 0, 0) == 0)
@@ -87,12 +142,17 @@ static int add_pattern(const char *pat, int flags)
         return 2;
     }
     if (fixed) {
-        char *cp = malloc(strlen(pat) + 1);
+        size_t len = strlen(pat), k;
+        char *cp = malloc(len + 1);
         if (!cp) {
             errs("rgrep: out of memory\n");
             return 2;
         }
         strcpy(cp, pat);
+        if (icase)
+            for (k = 0; k < len; ++k)
+                cp[k] = (char)tolower((unsigned char)cp[k]);
+        fixed_lens[npats] = (unsigned)len;
         fixed_pats[npats++] = cp;
         return 0;
     }
@@ -178,12 +238,12 @@ static void out_colored(const char *line, unsigned len)
         for (i = 0; i < npats; ++i) {
             if (fixed) {
                 const char *pat = fixed_pats[i];
-                unsigned plen = (unsigned)strlen(pat), j;
+                unsigned plen = fixed_lens[i], j;
                 for (j = pos; j + plen <= len; ++j) {
                     unsigned k = 0;
                     while (k < plen &&
                            (icase ? tolower((unsigned char)line[j + k]) ==
-                                    tolower((unsigned char)pat[k])
+                                    (unsigned char)pat[k]
                                   : line[j + k] == pat[k]))
                         ++k;
                     if (k == plen) {
@@ -217,7 +277,7 @@ static void out_colored(const char *line, unsigned len)
 
 static int scan(int fd, const char *name)
 {
-    static char in[256], line[256];
+    static char in[1024], line[256];   /* A2-1766: 4x read-ahead blocks */
     unsigned len = 0;
     unsigned long lineno = 0, c = 0;
     int n, i;
@@ -225,8 +285,10 @@ static int scan(int fd, const char *name)
 
     for (;;) {
         n = read(fd, in, sizeof in);
-        if (n < 0)
+        if (n < 0) {
+            oflush();
             return -1;
+        }
         for (i = 0; i <= n; ++i) {
             char ch;
             if (i == n) {
@@ -247,11 +309,14 @@ static int scan(int fd, const char *name)
             ++lineno;
             if (line_matches(line) != inv) {
                 ++c;
-                if (quiet)
+                if (quiet) {
+                    oflush();
                     return 1;
+                }
                 if (list_files) {
                     out(name, strlen(name));
                     out("\n", 1);
+                    oflush();
                     matches += c;
                     return 0;
                 }
@@ -282,6 +347,7 @@ done:
         outnum(c);
         out("\n", 1);
     }
+    oflush();
     matches += c;
     return 0;
 }

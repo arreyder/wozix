@@ -215,10 +215,242 @@ static void t_workload(unsigned rounds)
 }
 """, [])
 
+# -------------------------------------------------------------- base64 -----
+WORKLOADS['base64'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char b_out[8192];
+static unsigned char b_raw[2048];
+static unsigned char b_enc[2736];
+static unsigned long b_len, b_writes, b_reads, b_ret, b_pos, b_srclen;
+static unsigned char *b_src;
+
+static void b_capture(const unsigned char *q, size_t n)
+{
+    size_t i;
+    ++b_writes;
+    for (i = 0; i < n; ++i) {
+        if (b_len < sizeof b_out)
+            b_out[b_len] = q[i];
+        ++b_len;
+    }
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    b_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    size_t i, avail;
+    (void)fd;
+    ++b_reads;
+    if (b_pos >= b_srclen)
+        return 0;
+    avail = (size_t)(b_srclen - b_pos);
+    if (n > avail)
+        n = avail;
+    memcpy(q, b_src + (size_t)b_pos, n);
+    b_pos += n;
+    return (ssize_t)n;
+}
+
+static char b_a0[] = "base64", b_ad[] = "-d";
+static char *b_venc[] = { b_a0, 0 };
+static char *b_vdec[] = { b_a0, b_ad, 0 };
+
+static void b_workload(unsigned rounds)
+{
+    unsigned r, i;
+    unsigned long st = 99991UL;
+    if (b_raw[0] == 0 && b_raw[1] == 0) {
+        for (i = 0; i < sizeof b_raw; ++i) {
+            st = st * 1103515245u + 12345u;
+            b_raw[i] = (unsigned char)(st >> 16);
+        }
+        b_raw[0] = 1;
+        for (i = 0; i < sizeof b_enc; ++i) {
+            st = st * 1103515245u + 12345u;
+            b_enc[i] = (unsigned char)("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(st >> 16) & 63]);
+        }
+        b_enc[sizeof b_enc - 1] = '=';
+        b_enc[sizeof b_enc - 2] = '=';
+    }
+    for (r = 0; r < rounds; ++r) {
+        b_src = b_raw; b_srclen = sizeof b_raw; b_pos = 0;
+        b_ret += (unsigned long)base64_prod_main(1, b_venc);
+        b_src = b_enc; b_srclen = sizeof b_enc; b_pos = 0;
+        b_ret += (unsigned long)base64_prod_main(2, b_vdec);
+    }
+}
+""", [])
+
+# --------------------------------------------------------------- rgrep -----
+WORKLOADS['rgrep'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char g_out[6144];
+static unsigned char g_fix[4096];
+static unsigned long g_len, g_fixlen, g_pos, g_writes, g_reads, g_ret;
+
+static void g_capture(const unsigned char *q, size_t n)
+{
+    size_t i;
+    ++g_writes;
+    for (i = 0; i < n; ++i) {
+        if (g_len < sizeof g_out)
+            g_out[g_len] = q[i];
+        ++g_len;
+    }
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    g_capture((const unsigned char *)p, n);
+    return (ssize_t)n;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    size_t i, avail;
+    (void)fd;
+    ++g_reads;
+    if (g_pos >= g_fixlen)
+        return 0;
+    avail = (size_t)(g_fixlen - g_pos);
+    if (n > avail)
+        n = avail;
+    memcpy(q, g_fix + (size_t)g_pos, n);
+    g_pos += n;
+    return (ssize_t)n;
+}
+
+static char g_a0[] = "rgrep", g_dF[] = "-F", g_di[] = "-i", g_dn[] = "-n", g_dc[] = "-c";
+static char g_p1[] = "needle", g_p2[] = "NEEDLE", g_p3[] = "nee.le", g_p4[] = "zz";
+static char *g_vre[] = { g_a0, g_p3, 0 };
+static char *g_vfx[] = { g_a0, g_dF, g_p1, 0 };
+static char *g_vfi[] = { g_a0, g_dF, g_di, g_dn, g_p2, 0 };
+static char *g_vct[] = { g_a0, g_dc, g_dF, g_p4, 0 };
+
+static void r_reset(void)
+{
+    int ri;
+    for (ri = 0; ri < npats; ++ri) {
+        if (fixed)
+            free(fixed_pats[ri]);
+        else
+            regfree(&res[ri]);
+        fixed_pats[ri] = 0;
+    }
+    npats = 0; matches = 0; fixed = 0; icase = 0; inv = 0;
+    count = 0; num = 0; quiet = 0; list_files = 0;
+    force_h = 0; force_H = 0; multi = 0; color_on = 0;
+    g_pos = 0;
+}
+
+static void r_workload(unsigned rounds)
+{
+    unsigned r;
+    unsigned long p;
+    if (g_fixlen == 0) {
+        unsigned long st = 424243UL;
+        int line = 0;
+        p = 0;
+        while (p < sizeof g_fix - 32) {
+            unsigned j, ll = 18u + (unsigned char)(st >> 8) % 40u;
+            st = st * 1103515245u + 12345UL;
+            if (line % 11 == 5) {
+                const char *w = "the NEEDLE here ";
+                for (j = 0; w[j]; ++j)
+                    g_fix[p++] = (unsigned char)w[j];
+            }
+            if (line % 7 == 3) {
+                const char *w = "a needle in hay ";
+                for (j = 0; w[j]; ++j)
+                    g_fix[p++] = (unsigned char)w[j];
+            }
+            if (line % 13 == 9) {
+                const char *w = "nothing zz here ";
+                for (j = 0; w[j]; ++j)
+                    g_fix[p++] = (unsigned char)w[j];
+            }
+            for (j = 0; j < ll; ++j) {
+                st = st * 1103515245u + 12345UL;
+                g_fix[p++] = (unsigned char)('a' + (unsigned char)(st >> 16) % 26u);
+            }
+            g_fix[p++] = '\\n';
+            ++line;
+        }
+        g_fixlen = p;
+    }
+    for (r = 0; r < rounds; ++r) {
+        /* Drive scan() directly (main() is once-per-process: the SDK
+         * getopt state is sticky across calls). */
+        r_reset();
+        add_pattern(g_p3, REG_NOSUB);
+        g_ret += (unsigned long)(scan(0, "-") == 0);
+        r_reset(); fixed = 1;
+        add_pattern(g_p1, REG_NOSUB);
+        g_ret += (unsigned long)(scan(0, "-") == 0);
+        r_reset(); fixed = 1; icase = 1; num = 1;
+        add_pattern(g_p2, REG_NOSUB);
+        g_ret += (unsigned long)(scan(0, "-") == 0);
+        r_reset(); fixed = 1; count = 1;
+        add_pattern(g_p4, REG_NOSUB);
+        g_ret += (unsigned long)(scan(0, "-") == 0);
+    }
+}
+""", [])
+
+# ------------------------------------------------------------------ du -----
+WORKLOADS['du'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char d_out[8192];
+static unsigned long d_len, d_writes, d_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++d_writes;
+    for (i = 0; i < n; ++i) {
+        if (d_len < sizeof d_out)
+            d_out[d_len] = q[i];
+        ++d_len;
+    }
+    return (ssize_t)n;
+}
+
+static const unsigned long d_vals[6] = { 0UL, 1UL, 42UL, 1024UL, 123456UL, 4000000000UL };
+static const char *d_paths[6] = { ".", "a", "usr/lib", "var/tmp/deep/dir",
+                                  "some/reasonably/long/path/name", "x" };
+
+static void d_workload(unsigned rounds)
+{
+    unsigned r, i;
+    for (r = 0; r < rounds; ++r)
+        for (i = 0; i < 6; ++i)
+            print_total(d_vals[i], d_paths[i]);
+    d_ret += (unsigned long)d_len;
+}
+""", [])
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
-        'tac': ['t_len', 't_writes', 't_ret', 't_out']}
-DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192}
+        'tac': ['t_len', 't_writes', 't_ret', 't_out'],
+        'base64': ['b_len', 'b_writes', 'b_ret', 'b_out'],
+        'rgrep': ['g_len', 'g_writes', 'g_ret', 'g_out'],
+        'du': ['d_len', 'd_writes', 'd_ret', 'd_out']}
+DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
+             'b_out': 8192, 'g_out': 6144, 'd_out': 8192}
 
 
 def symbols(elf):
@@ -270,7 +502,7 @@ def run(binary, tool, tmp):
 
 
 def main():
-    tools = ['seq', 'hexdump', 'tac']
+    tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -299,7 +531,8 @@ def main():
         br = dict(zip(names, b_v))
         nr = dict(zip(names, n_v))
         same = all(br[k] == nr[k] for k in names
-                   if k not in ('s_writes', 'h_writes', 't_writes'))
+                   if k not in ('s_writes', 'h_writes', 't_writes',
+                                'b_writes', 'g_writes', 'd_writes'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '

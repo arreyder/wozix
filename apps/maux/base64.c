@@ -24,26 +24,68 @@ static const char b64tab[65] =
 static int col = 0;
 static int wrap = 76;
 
+/* A2-1766: batched encode output + 8-bit group decomposition.  The old
+ * path emitted four putchar() calls per group with 32-bit shifts
+ * ((v >> 18) etc. on unsigned long).  Chars now land in a 512-byte
+ * static buffer flushed by write(); each group is decomposed with
+ * byte-sized shifts/masks only.  A2-1696 measured buffering alone at
+ * −2.2% (rejected); the win here is removing both the per-char stdio
+ * call and the 32-bit shift skeleton from the hot loop. */
+static unsigned char ebuf[512];
+static unsigned elen;
+static int eerr;
+
+static void eflush(void)
+{
+    if (elen) {
+        if (write(1, ebuf, elen) != (int)elen)
+            eerr = 1;
+        elen = 0;
+    }
+}
+
+/* room for one 4-char group plus wrap newlines (worst case wrap==1:
+ * one newline per char, hence 4 + 4) */
+static void egroup_room(void)
+{
+    if (elen > sizeof ebuf - 9)
+        eflush();
+}
+
 static void emit_ch(int c)
 {
-    putchar(c);
+    ebuf[elen++] = (unsigned char)c;
     if (wrap > 0 && ++col >= wrap) {
-        putchar('\n');
+        ebuf[elen++] = '\n';
         col = 0;
     }
 }
 
+static void emit3(unsigned a, unsigned b, unsigned c)
+{
+    egroup_room();
+    emit_ch(b64tab[a >> 2]);
+    emit_ch(b64tab[((a & 3u) << 4) | (b >> 4)]);
+    emit_ch(b64tab[((b & 15u) << 2) | (c >> 6)]);
+    emit_ch(b64tab[c & 63u]);
+}
+
 static int do_encode(int fd)
 {
-    unsigned char in[255];
+    static unsigned char in[1024];
     unsigned char rem[3];
     int rlen = 0;
     int n, i;
 
+    elen = 0;
+    eerr = 0;
+    /* NB: col intentionally not reset — it is process-global state that
+     * starts at 0 (single-shot processes always see the same stream). */
     for (;;) {
         n = read(fd, in, sizeof in);
         if (n < 0) {
             fprintf(stderr, "base64: read error: %s\n", strerror(errno));
+            eflush();
             return 1;
         }
         if (n == 0)
@@ -53,22 +95,26 @@ static int do_encode(int fd)
             while (rlen < 3 && i < n)
                 rem[rlen++] = in[i++];
             if (rlen == 3) {
-                unsigned long v = ((unsigned long)rem[0] << 16) |
-                                  ((unsigned long)rem[1] << 8) | rem[2];
-                emit_ch(b64tab[(v >> 18) & 63]);
-                emit_ch(b64tab[(v >> 12) & 63]);
-                emit_ch(b64tab[(v >> 6) & 63]);
-                emit_ch(b64tab[v & 63]);
+                emit3(rem[0], rem[1], rem[2]);
                 rlen = 0;
             }
         }
         while (i + 3 <= n) {
-            unsigned long v = ((unsigned long)in[i] << 16) |
-                              ((unsigned long)in[i + 1] << 8) | in[i + 2];
-            emit_ch(b64tab[(v >> 18) & 63]);
-            emit_ch(b64tab[(v >> 12) & 63]);
-            emit_ch(b64tab[(v >> 6) & 63]);
-            emit_ch(b64tab[v & 63]);
+            /* A2-1766: group emitted inline (no per-group call layer);
+             * col is cached across the group and stored back once. */
+            unsigned a = in[i], b = in[i + 1], c = in[i + 2];
+            int cc = col;
+            if (elen > sizeof ebuf - 9)
+                eflush();
+            ebuf[elen++] = (unsigned char)b64tab[a >> 2];
+            if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
+            ebuf[elen++] = (unsigned char)b64tab[((a & 3u) << 4) | (b >> 4)];
+            if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
+            ebuf[elen++] = (unsigned char)b64tab[((b & 15u) << 2) | (c >> 6)];
+            if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
+            ebuf[elen++] = (unsigned char)b64tab[c & 63u];
+            if (wrap > 0 && ++cc >= wrap) { ebuf[elen++] = '\n'; cc = 0; }
+            col = cc;
             i += 3;
         }
         while (i < n)
@@ -76,37 +122,54 @@ static int do_encode(int fd)
     }
 
     if (rlen == 1) {
-        unsigned long v = (unsigned long)rem[0] << 16;
-        emit_ch(b64tab[(v >> 18) & 63]);
-        emit_ch(b64tab[(v >> 12) & 63]);
+        unsigned a = rem[0];
+        egroup_room();
+        emit_ch(b64tab[a >> 2]);
+        emit_ch(b64tab[(a & 3u) << 4]);
         emit_ch('=');
         emit_ch('=');
     } else if (rlen == 2) {
-        unsigned long v = ((unsigned long)rem[0] << 16) |
-                          ((unsigned long)rem[1] << 8);
-        emit_ch(b64tab[(v >> 18) & 63]);
-        emit_ch(b64tab[(v >> 12) & 63]);
-        emit_ch(b64tab[(v >> 6) & 63]);
+        unsigned a = rem[0], b = rem[1];
+        egroup_room();
+        emit_ch(b64tab[a >> 2]);
+        emit_ch(b64tab[((a & 3u) << 4) | (b >> 4)]);
+        emit_ch(b64tab[(b & 15u) << 2]);
         emit_ch('=');
     }
     if (col > 0 && wrap > 0)
-        putchar('\n');
-    return ferror(stdout) ? 1 : 0;
+        ebuf[elen++] = '\n';
+    eflush();
+    return eerr ? 1 : 0;
 }
 
-static signed char b64val(unsigned char c)
+/* A2-1766: lazily built 128-entry decode table replaces the five-way
+ * range branch chain in b64val; built once per process. */
+static signed char b64dec[128];
+static int b64dec_init;
+
+static void b64dec_build(void)
 {
-    if (c >= 'A' && c <= 'Z') return (signed char)(c - 'A');
-    if (c >= 'a' && c <= 'z') return (signed char)(c - 'a' + 26);
-    if (c >= '0' && c <= '9') return (signed char)(c - '0' + 52);
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
+    int i;
+    if (b64dec_init)
+        return;
+    b64dec_init = 1;
+    for (i = 0; i < 128; ++i)
+        b64dec[i] = -1;
+    for (i = 0; i < 26; ++i) {
+        b64dec['A' + i] = (signed char)i;
+        b64dec['a' + i] = (signed char)(i + 26);
+    }
+    for (i = 0; i < 10; ++i)
+        b64dec['0' + i] = (signed char)(i + 52);
+    b64dec['+'] = 62;
+    b64dec['/'] = 63;
 }
+
 
 static int do_decode(int fd, int ignore_garbage)
 {
-    unsigned char in[256], out[256];
+    static unsigned char in[512], out[256];
+    b64dec_build();
     unsigned char q[4];
     int qn = 0, pad = 0, outn = 0;
     int n, i;
@@ -132,7 +195,7 @@ static int do_decode(int fd, int ignore_garbage)
                 q[qn++] = 0;
                 ++pad;
             } else {
-                v = b64val(c);
+                v = b64dec[c];   /* c already masked to 7 bits above */
                 if (v < 0) {
                     if (ignore_garbage)
                         continue;
@@ -146,14 +209,12 @@ static int do_decode(int fd, int ignore_garbage)
                 q[qn++] = (unsigned char)v;
             }
             if (qn == 4) {
-                unsigned long bits = ((unsigned long)q[0] << 18) |
-                                     ((unsigned long)q[1] << 12) |
-                                     ((unsigned long)q[2] << 6) | q[3];
-                out[outn++] = (unsigned char)((bits >> 16) & 0xFF);
+                /* byte decomposition, no 32-bit shifts (A2-1766) */
+                out[outn++] = (unsigned char)((q[0] << 2) | (q[1] >> 4));
                 if (pad < 2)
-                    out[outn++] = (unsigned char)((bits >> 8) & 0xFF);
+                    out[outn++] = (unsigned char)(((q[1] & 15) << 4) | (q[2] >> 2));
                 if (pad < 1)
-                    out[outn++] = (unsigned char)(bits & 0xFF);
+                    out[outn++] = (unsigned char)(((q[2] & 3) << 6) | q[3]);
                 if (outn >= 252) {
                     if (write(1, out, (unsigned)outn) != outn)
                         return 1;
