@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "a2fpga_card.h" /* engine-free bus vocabulary */
 #include "a2fpga_reducer.h"
 #include "a2fpga_trace.h"
 
@@ -49,29 +50,29 @@ typedef struct {
 
 static hw_t g_hw;
 static a2f_reducer_t g_rdc;
-static a2f_bulkio_bus_t g_bus;
+static a2f_bus_t g_bus;
 static uint8_t g_ctrl;
 
 static uint8_t hw_read(void *ctx, uint16_t addr)
 {
     hw_t *h = (hw_t *)ctx;
-    if (addr == A2F_BULKIO_SW_RDRAMRD) {
+    if (addr == A2F_BUS_SW_RDRAMRD) {
         h->status_reads++;
         return (uint8_t)(h->ramrd ? 0x80u : 0u);
     }
-    if (addr == A2F_BULKIO_SW_RDRAMWRT) {
+    if (addr == A2F_BUS_SW_RDRAMWRT) {
         h->status_reads++;
         return (uint8_t)(h->ramwrt ? 0x80u : 0u);
     }
-    if (addr == A2F_BULKIO_SW_RD80STORE) {
+    if (addr == A2F_BUS_SW_RD80STORE) {
         h->status_reads++;
         return (uint8_t)(h->store80 ? 0x80u : 0u);
     }
-    if (addr == A2F_BULKIO_SW_RDLCBNK2) {
+    if (addr == A2F_BUS_SW_RDLCBNK2) {
         h->status_reads++;
         return (uint8_t)(h->lc_bank2 ? 0x80u : 0u);
     }
-    if (addr == A2F_BULKIO_SW_RDLCRAM) {
+    if (addr == A2F_BUS_SW_RDLCRAM) {
         h->status_reads++;
         return 0x80u;
     }
@@ -97,24 +98,24 @@ static void hw_write(void *ctx, uint16_t addr, uint8_t v)
 {
     hw_t *h = (hw_t *)ctx;
     (void)v;
-    if (addr == A2F_BULKIO_SW_80STORE_OFF) {
+    if (addr == A2F_BUS_SW_80STORE_OFF) {
         h->switch_writes++;
         h->store80 = 0u;
         return;
     }
-    if (addr == A2F_BULKIO_SW_80STORE_ON) {
+    if (addr == A2F_BUS_SW_80STORE_ON) {
         h->switch_writes++;
         h->store80 = 1u;
         return;
     }
-    if (addr == A2F_BULKIO_SW_RAMRD_OFF || addr == A2F_BULKIO_SW_RAMRD_ON) {
+    if (addr == A2F_BUS_SW_RAMRD_OFF || addr == A2F_BUS_SW_RAMRD_ON) {
         h->switch_writes++;
-        h->ramrd = (uint8_t)(addr == A2F_BULKIO_SW_RAMRD_ON);
+        h->ramrd = (uint8_t)(addr == A2F_BUS_SW_RAMRD_ON);
         return;
     }
-    if (addr == A2F_BULKIO_SW_RAMWRT_OFF || addr == A2F_BULKIO_SW_RAMWRT_ON) {
+    if (addr == A2F_BUS_SW_RAMWRT_OFF || addr == A2F_BUS_SW_RAMWRT_ON) {
         h->switch_writes++;
-        h->ramwrt = (uint8_t)(addr == A2F_BULKIO_SW_RAMWRT_ON);
+        h->ramwrt = (uint8_t)(addr == A2F_BUS_SW_RAMWRT_ON);
         return;
     }
     if (addr >= 0xC000u && addr <= 0xC0FFu) {

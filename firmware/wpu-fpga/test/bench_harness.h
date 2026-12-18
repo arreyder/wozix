@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "a2fpga_bulkio.h" /* window + switch constants, bus typedef */
+#include "a2fpga_card.h" /* engine-free bus + softswitch vocabulary */
 #include "vrEmu6502.h"
 
 /* The A2-1596 deterministic fixture prologue: vrEmu6502 never initializes
@@ -68,7 +68,7 @@ typedef struct {
     uint8_t ramrd;
     uint8_t ramwrt;
     uint8_t store80;
-    a2f_bulkio_bus_t bus;
+    a2f_bus_t bus;
     const bh_dev_t *dev;
     VrEmu6502 *cpu;
     int halted;
@@ -196,23 +196,23 @@ static int a_finish(asmt *a)
 static uint8_t bus_read(void *ctx, uint16_t addr)
 {
     bench_t *h = (bench_t *)ctx;
-    if (addr >= A2F_BULKIO_BASE && addr < A2F_BULKIO_BASE + A2F_BULKIO_REGS) {
+    if (addr >= A2F_CARD_WINDOW_BASE && addr < A2F_CARD_WINDOW_BASE + A2F_CARD_WINDOW_REGS) {
         uint8_t v = 0u;
         if (h->dev != NULL && h->dev->win_read != NULL) {
             if (h->dev->win_read((struct bh_dev *)h->dev,
-                                 (uint8_t)(addr - A2F_BULKIO_BASE), &v) != 0) {
+                                 (uint8_t)(addr - A2F_CARD_WINDOW_BASE), &v) != 0) {
                 h->bad_access++;
             }
         }
         return v;
     }
-    if (addr == A2F_BULKIO_SW_RDRAMRD) {
+    if (addr == A2F_BUS_SW_RDRAMRD) {
         return (uint8_t)(h->ramrd ? 0x80u : 0u);
     }
-    if (addr == A2F_BULKIO_SW_RDRAMWRT) {
+    if (addr == A2F_BUS_SW_RDRAMWRT) {
         return (uint8_t)(h->ramwrt ? 0x80u : 0u);
     }
-    if (addr == A2F_BULKIO_SW_RD80STORE) {
+    if (addr == A2F_BUS_SW_RD80STORE) {
         return (uint8_t)(h->store80 ? 0x80u : 0u);
     }
     if (addr >= 0xC000u && addr <= 0xC0FFu) {
@@ -233,29 +233,29 @@ static uint8_t bus_read(void *ctx, uint16_t addr)
 static void bus_write(void *ctx, uint16_t addr, uint8_t v)
 {
     bench_t *h = (bench_t *)ctx;
-    if (addr >= A2F_BULKIO_BASE && addr < A2F_BULKIO_BASE + A2F_BULKIO_REGS) {
+    if (addr >= A2F_CARD_WINDOW_BASE && addr < A2F_CARD_WINDOW_BASE + A2F_CARD_WINDOW_REGS) {
         if (h->dev != NULL && h->dev->win_write != NULL) {
             if (h->dev->win_write((struct bh_dev *)h->dev,
-                                  (uint8_t)(addr - A2F_BULKIO_BASE), v) != 0) {
+                                  (uint8_t)(addr - A2F_CARD_WINDOW_BASE), v) != 0) {
                 h->bad_access++;
             }
         }
         return;
     }
-    if (addr == A2F_BULKIO_SW_80STORE_OFF) {
+    if (addr == A2F_BUS_SW_80STORE_OFF) {
         h->store80 = 0u;
         return;
     }
-    if (addr == A2F_BULKIO_SW_80STORE_ON) {
+    if (addr == A2F_BUS_SW_80STORE_ON) {
         h->store80 = 1u;
         return;
     }
-    if (addr == A2F_BULKIO_SW_RAMRD_OFF || addr == A2F_BULKIO_SW_RAMRD_ON) {
-        h->ramrd = (uint8_t)(addr == A2F_BULKIO_SW_RAMRD_ON);
+    if (addr == A2F_BUS_SW_RAMRD_OFF || addr == A2F_BUS_SW_RAMRD_ON) {
+        h->ramrd = (uint8_t)(addr == A2F_BUS_SW_RAMRD_ON);
         return;
     }
-    if (addr == A2F_BULKIO_SW_RAMWRT_OFF || addr == A2F_BULKIO_SW_RAMWRT_ON) {
-        h->ramwrt = (uint8_t)(addr == A2F_BULKIO_SW_RAMWRT_ON);
+    if (addr == A2F_BUS_SW_RAMWRT_OFF || addr == A2F_BUS_SW_RAMWRT_ON) {
+        h->ramwrt = (uint8_t)(addr == A2F_BUS_SW_RAMWRT_ON);
         return;
     }
     if (addr >= 0xC000u && addr <= 0xC0FFu) {

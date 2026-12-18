@@ -16,7 +16,11 @@ The reducer is the A2FPGA card's second engine, behind the **reserved
 bytes of the bulk-I/O window** (`$C0CC–$C0CF`, `a2fpga-bulkio-spec.md`
 §2). A 4-byte side-port reaches an indexed register file, so the new
 function needs no new decode window and coexists with the A2-1652
-bulk copy engine:
+bulk copy engine **as a layout neighbour, not as a build dependency**
+(GitHub #18): the reducer shares only the engine-free card vocabulary in
+`firmware/wpu-fpga/include/a2fpga_card.h` and builds/links/runs without
+`a2fpga_bulkio.h`/`a2fpga_bulkio.c`. A card carrying only the reducer (or
+only the passive bus tap) is a valid build:
 
 ```
 $C0CC EXT_IDX   W: register index 0..0x7F, bit 7 = auto-increment
@@ -246,7 +250,13 @@ The per-window cost is the same 188–252-cycle MMIO setup + poll, so the
 speedup stays ~48–52× with no `crc32_combine()` GF(2) pass on the hot
 path.
 
-## 7. Fabric budget (10k reference vs 12k expansion)
+## 7. Fabric budget (10k reference vs 12k expansion — UNVERIFIED)
+
+> **Unverified estimates (GitHub #18).** No synthesis has been run for
+> any of these engines and no 10k/12k part has been fitted. Every LUT/FF
+> number below — and in `a2fpga_bulkio.h`/`a2fpga_card.h` — is an
+> engineering guess to be replaced by a real synthesis baseline before
+> any "ships / does not ship" claim is treated as fact.
 
 Costs: base 900 LUT + 300 FF, per lane 550 LUT + 64 FF
 (`a2f_reducer_lut_for_lanes()`); the A2-1652 terms stay

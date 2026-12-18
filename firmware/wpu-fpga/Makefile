@@ -12,6 +12,7 @@ VENDOR_FLAGS := -O2 -w -DVR_EMU_6502_STATIC -I$(VENDOR_DIR)
 SRC := src/a2fpga_capture.c src/a2fpga_replay.c src/a2fpga_synth.c
 HDRS := include/a2fpga_trace.h include/a2fpga_capture.h \
         include/a2fpga_replay.h include/a2fpga_synth.h
+CARD_HDR := include/a2fpga_card.h
 TEST_SRC   := test/test_a2fpga_trace.c
 BRIDGE_SRC := test/test_a2fpga_bridge.c
 FUZZ_SRC   := test/test_a2fpga_fuzz.c
@@ -21,6 +22,10 @@ BULKIO_SRC := src/a2fpga_bulkio.c
 BULKIO_HDR := include/a2fpga_bulkio.h
 BULKIO_TEST := test/test_a2fpga_bulkio.c
 BENCH_SRC  := test/bench_bulkio_ab.c
+
+# A2-1827 (GitHub #18) R/W polarity + visibility matrix + decoupling gate.
+GH18_SRC := test/test_a2fpga_gh18.c
+GH18_SH  := test/check_gh18.sh
 
 # A2-1656 streaming reducer
 RDC_SRC   := src/a2fpga_reducer.c
@@ -51,7 +56,7 @@ all: test
 
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
-      build/test_emu65_reducer build/test_crc32_core
+      build/test_emu65_reducer build/test_crc32_core build/test_gh18
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -61,12 +66,15 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_fpgabench
 	./build/test_emu65_reducer
 	./build/test_crc32_core
+	./build/test_gh18
+	sh test/check_gh18.sh
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/a2trace_asan build/test_bulkio_asan build/test_reducer_asan \
            build/test_sdk_asan build/test_fpgabench_asan \
-           build/test_emu65_reducer_asan build/test_crc32_core_asan
+           build/test_emu65_reducer_asan build/test_crc32_core_asan \
+           build/test_gh18_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -76,6 +84,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fpgabench_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_emu65_reducer_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_crc32_core_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_gh18_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
@@ -134,13 +143,15 @@ build/bench_bulkio_asan: $(BULKIO_SRC) $(BENCH_SRC) build/vrEmu6502_asan.o $(BUL
 	$(CC) $(ASAN_CFLAGS) -I$(VENDOR_DIR) -o $@ $(BULKIO_SRC) $(BENCH_SRC) \
 	    build/vrEmu6502_asan.o
 
-build/test_reducer: $(RDC_SRC) $(TRACE_SRC) $(RDC_TEST) $(RDC_HDR) $(BULKIO_HDR)
+# GitHub #18: the reducer links WITHOUT the A2-1652 bulkio engine; it
+# shares only the engine-free card vocabulary (a2fpga_card.h).
+build/test_reducer: $(RDC_SRC) $(TRACE_SRC) $(RDC_TEST) $(RDC_HDR) $(CARD_HDR)
 	mkdir -p build
-	$(CC) $(CFLAGS) -o $@ $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_TEST)
+	$(CC) $(CFLAGS) -o $@ $(RDC_SRC) $(TRACE_SRC) $(RDC_TEST)
 
-build/test_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(RDC_TEST) $(RDC_HDR) $(BULKIO_HDR)
+build/test_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(RDC_TEST) $(RDC_HDR) $(CARD_HDR)
 	mkdir -p build
-	$(CC) $(ASAN_CFLAGS) -o $@ $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_TEST)
+	$(CC) $(ASAN_CFLAGS) -o $@ $(RDC_SRC) $(TRACE_SRC) $(RDC_TEST)
 
 build/test_sdk: $(SDK_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) $(SDK_TEST) \
                $(SDK_HDR) $(BULKIO_HDR) $(RDC_HDR)
@@ -198,17 +209,18 @@ build/gen_rtl_vectors_asan: $(RTL_GEN) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) \
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(RTL_GEN) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC)
 
-build/bench_reducer: $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_BENCH) \
-                     $(HARNESS_HDR) build/vrEmu6502.o $(RDC_HDR) $(BULKIO_HDR)
+# GitHub #18: the reducer bench links no bulkio engine either.
+build/bench_reducer: $(RDC_SRC) $(TRACE_SRC) $(RDC_BENCH) \
+                     $(HARNESS_HDR) build/vrEmu6502.o $(RDC_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(CFLAGS) -Itest -I$(VENDOR_DIR) -o $@ $(RDC_SRC) $(TRACE_SRC) \
-	    $(BULKIO_SRC) $(RDC_BENCH) build/vrEmu6502.o
+	    $(RDC_BENCH) build/vrEmu6502.o
 
-build/bench_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_BENCH) \
-                          $(HARNESS_HDR) build/vrEmu6502_asan.o $(RDC_HDR) $(BULKIO_HDR)
+build/bench_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(RDC_BENCH) \
+                          $(HARNESS_HDR) build/vrEmu6502_asan.o $(RDC_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -Itest -I$(VENDOR_DIR) -o $@ $(RDC_SRC) $(TRACE_SRC) \
-	    $(BULKIO_SRC) $(RDC_BENCH) build/vrEmu6502_asan.o
+	    $(RDC_BENCH) build/vrEmu6502_asan.o
 
 build/vrEmu6502.o: $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h
 	mkdir -p build
@@ -218,6 +230,14 @@ build/vrEmu6502_asan.o: $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h
 	mkdir -p build
 	$(CC) $(VENDOR_FLAGS) -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -g -c -o $@ $(VENDOR_DIR)/vrEmu6502.c
+
+build/test_gh18: $(SRC) $(GH18_SRC) $(HDRS) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(GH18_SRC)
+
+build/test_gh18_asan: $(SRC) $(GH18_SRC) $(HDRS) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(GH18_SRC)
 
 build/test_plain: $(SRC) $(TEST_SRC) $(HDRS)
 	mkdir -p build

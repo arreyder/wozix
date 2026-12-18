@@ -24,6 +24,7 @@
 /* mkstemp()/write() for the optional a2emu65 image */
 #define _POSIX_C_SOURCE 200809L
 
+#include "a2fpga_bulkio.h" /* the bulkio engine this bench measures */
 #include "bench_harness.h"
 
 #include <stdio.h>

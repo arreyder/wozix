@@ -54,21 +54,71 @@ this section, regardless of test results.
 | Signal | Width | Role in the tap |
 |---|---|---|
 | `A0..A15` | 16 | Recorded per captured cycle; address-range filter/trigger input |
-| `D0..D7` | 8 | Recorded per captured cycle; opcode byte on SYNC cycles |
-| `RW` | 1 | Read/write tag (`A2F_FLAG_WRITE` when high) |
-| `PHI0` | 1 | Source/timing reference; capture strobe derived from the active edge the RTL samples (see timing note) |
-| `PHI2` | 1 | 6502 cycle phase; one record per PHI2 cycle at most |
-| `SYNC` | 1 | Opcode-fetch tag (`A2F_FLAG_SYNC`) |
+| `D0..D7` | 8 | Recorded per captured cycle; opcode byte on inferred fetch cycles |
+| `R/W` (raw) | 1 | Raw electrical level: **HIGH = READ**, **LOW = WRITE** (Apple IIe Reference Manual, table 7-19a). Normalized to `A2F_FLAG_WRITE` (1 = WRITE) at the edge with `a2f_rw_pin_to_flags()`; `a2f_flags_to_rw_pin()` restores the pin level |
+| `IOSEL` | 1 | Motherboard select for `$C000-$CFFF` (sensed pin or in-FPGA replica decode) → `A2F_FLAG_IOSEL` |
+| `DEVSEL` | 1 | Motherboard select for this slot's `$C100-$C7FF` (sensed pin or in-FPGA replica decode) → `A2F_FLAG_DEVSEL` |
 | `IRQ` | 1 | Level sensed per cycle (`A2F_FLAG_IRQ` while asserted) |
 | `RES` | 1 | Level sensed per cycle (`A2F_FLAG_RESET` while asserted) |
-| `DEVSEL` (replica decode) | 1 | Derived in-FPGA address decode → `A2F_FLAG_DEVSEL` |
-| `IOSEL` (replica decode) | 1 | Derived in-FPGA address decode (`$C000-$CFFF`) → `A2F_FLAG_IOSEL` |
+| slot clocks | — | Source/timing reference; the capture strobe and the 6502-equivalent cycle phase are derived from them (see the matrix below) |
 
-Timing note (RTL, future assignment): sample address/data/RW/SYNC/IRQ on the
-PHI2 edge at which the 65C02 guarantees them valid, and qualify with the
-motherboard's own cycle timing rather than free-running the FPGA clock.
-The host core (`firmware/wpu-fpga/`) models one already-sampled event per
-push; it does not model PHI2 edge selection.
+Two signals the design does **not** have, and must not pretend to have:
+
+- **CPU `SYNC` (opcode fetch).** The 65C02 SYNC pin is not routed to the
+  expansion slots. Slot **pin 19** is **video composite SYNC** — the TV
+  timing reference the A2FPGA video core needs — not a CPU opcode-fetch
+  signal. `A2F_FLAG_SYNC` therefore has no physical pin: on silicon it
+  can only be *inferred* from the sampled address/control stream, and in
+  the HOST model it is produced by the emulator oracle (see §3.1 and
+  §11).
+- **PHI2.** The 6502 phase is likewise reconstructed from the slot
+  timing rather than read from a pin; the host core models one
+  already-sampled event per `a2f_capture_push()` and does not model edge
+  selection.
+
+### 3.1 Visibility matrix (GitHub #18)
+
+What a slot-7 FPGA can actually know, by class:
+
+| Signal / event | Class | Notes |
+|---|---|---|
+| `A0..A15`, `D0..D7` | **physical** | Driven by the 65C02/motherboard on the slot connector; sampled input-only |
+| raw `R/W` (high = read, low = write) | **physical** | Sampled pin; normalized to `A2F_FLAG_WRITE` (1 = write) before it enters a record |
+| `IOSEL`, `DEVSEL` | **physical** | Motherboard decode lines on the connector; the replica decode (when used) is inferred from the address, never driven |
+| `IRQ`, `RES` | **physical** | Sensed levels only; the tap never asserts them |
+| slot pin 19 `SYNC` | **physical, but video only** | Composite video sync for the display core; **never** treated as a CPU opcode fetch |
+| slot clocks / `PHI0` | **physical** | Timing reference; phase is derived in-FPGA |
+| 6502 cycle phase (`PHI2`-equivalent) | **inferred** | Reconstructed from the slot clocks; unproven until the RTL + a scope/analyzer run |
+| opcode-fetch event (`A2F_FLAG_SYNC`) | **inferred** on silicon, **emu-oracle-only** in HOST | Never a sensed pin; silicon needs an unproven inference rule, the HOST bridge fills it from `vrEmu6502GetOpcodeCycle() == 0` |
+| PC / opcode-boundary truth | **emu-oracle-only** | Available only from the cycle-stepped vrEmu6502 fixture used by the bridge test; not observable from a slot |
+| `A2F_FLAG_MARKER` records | host-synthesized | In-band overflow/trigger markers; not sampled bus cycles |
+
+Classes: `physical` = directly observable on the slot connector;
+`inferred` = derived in-FPGA from physical signals, not itself a pin;
+`emu-oracle-only` = exists only in the HOST test model, with no silicon
+path. The mapping is machine-checked: `a2f_flag_visibility()` in
+`a2fpga_trace.h`/`src/a2fpga_capture.c` returns the class of every record
+flag and `test/test_a2fpga_gh18.c` asserts the table above.
+
+### 3.2 Engine decoupling (passive tap vs A2-1652 active DMA, GitHub #19)
+
+The passive tap and the streaming reducer are independent of the
+**A2-1652 bulkio/DMA engine** in build, header and runtime terms:
+
+- `a2fpga_trace.h`, `a2fpga_capture.h` and `a2fpga_replay.h` include no
+  active engine header and the trace test/CLI binaries link no bulkio
+  object; `firmware/wpu-fpga/Makefile` builds them from
+  `src/a2fpga_capture.c`/`a2fpga_replay.c`/`a2fpga_synth.c` only.
+- The reducer now speaks to the card through the engine-free vocabulary
+  in `a2fpga_card.h` (bus-cycle typedef, softswitch addresses, RAM
+  window, budget-plan arithmetic) and its unit test links without
+  `src/a2fpga_bulkio.c`.
+- Sharing the `$C0C0-$C0CF` window layout and the softswitch names is a
+  register-map decision, not an engine dependency: a card carrying only
+  the tap (or only the tap + reducer) is a valid build.
+
+`test/check_gh18.sh` re-checks the header includes and the symbol tables
+of the built test binaries, so the decoupling cannot silently regress.
 
 ## 4. Trigger, filter, and ring buffer
 
@@ -114,6 +164,9 @@ Header (48 bytes):
 
 Record (8 bytes): `delta_cycles` u32, `address` u16, `data` u8, `flags` u8
 (`A2F_FLAG_*` bitmask: WRITE, SYNC, IRQ, RESET, IOSEL, DEVSEL, MARKER).
+`WRITE` is the normalized semantic bit (1 = write; the raw slot pin is
+high for read — §3), not a pin level. `SYNC` is an inferred/emu-oracle
+event, never a sensed pin — slot pin 19 is video composite sync (§3.1).
 Marker records (`FLAG_MARKER`, data = `A2F_MARKER_OVERFLOW`/`_TRIGGER`)
 reserve in-band signaling for the RTL; the v0.1 host capturer does not
 synthesize them (overflows travel in the header drop counter).
@@ -135,11 +188,19 @@ first-IRQ→first-RTI latency in reconstructed cycles. Absolute cycles are
 the running sum of deltas, so IRQ-window latency is exact even across
 filtered gaps and 32-bit counter wrap.
 
-## 7. Fabric budget (v0.1 engineering budget)
+## 7. Fabric budget (v0.1 engineering budget — UNVERIFIED ESTIMATES)
+
+> **These numbers are guesses, not synthesis evidence (GitHub #18).** No
+> RTL for the tap has been synthesized and no part has been fitted. The
+> 10,000-LUT device class, the video/Mockingboard/tap LUT estimates, the
+> 1,200 flip-flops and the 64 KiB BRAM ring are engineering placeholders.
+> `A2F_BUDGET_VERIFIED` is 0 in `a2fpga_trace.h`; replace the table with a
+> real synthesis report (and per-resource utilization) before claiming a
+> fit.
 
 Assumed device class: small FPGA of the size already carrying A2FPGA video
 + Mockingboard. Constants live in `a2fpga_trace.h` and are checked by
-`a2f_budget_check()`:
+`a2f_budget_check()` — an arithmetic-consistency check only:
 
 | Consumer | LUT budget | Notes |
 |---|---|---|
@@ -153,7 +214,7 @@ Assumed device class: small FPGA of the size already carrying A2FPGA video
 |---|---|
 | Tap flip-flops | 1,200 |
 | Ring depth | 8,192 records |
-| Ring storage | 8,192 × 8 B = **64 KiB BRAM** |
+| Ring storage | 8,192 × 8 B = **64 KiB BRAM** (unverified estimate) |
 
 The tap's LUT estimate covers: input registers for 16+8+control lines,
 IOSEL/DEVSEL replica decode, range/$C0xx/flag filter comparators, trigger
@@ -177,9 +238,18 @@ vrEmu6502, the core `tools/a2emu65` is built on), and bounded
 mutation/truncation fuzzing — all wired into `make -C firmware/wpu-fpga
 test` and `test-asan`.
 
+Done (HOST, A2-1827, GitHub #18): raw R/W polarity corrected
+(`HIGH = READ`/`LOW = WRITE`, normalized `A2F_FLAG_WRITE` separated from
+the pin with bidirectional convert/test), the false slot pin-19 CPU
+`SYNC` assumption removed and replaced by the §3.1 visibility matrix,
+the passive tap/reducer decoupled from the A2-1652 bulkio engine
+(`a2fpga_card.h`, engine-free links), and the fabric/BRAM numbers marked
+unverified pending a synthesis baseline.
+
 Not done (separate assignments, owner authorization required where noted):
-RTL capture core and pin constraints; synthesis against the budget above;
-PHI2 sampling-point selection; host transfer path; physical-bench capture
+RTL capture core and pin constraints; **any synthesis baseline** (so
+every LUT/BRAM number above stays unverified); PHI2 sampling-point
+selection and the inferred-opcode-fetch rule; host transfer path; physical-bench capture
 on the Enhanced //e (bench lease + serial rules apply; `/dev/ttyUSB0` was
 not touched by this task); correlation of a bench trace against
 `a2emu65`/MAME oracles (the HOST bridge models the bus, it does not run
@@ -271,10 +341,12 @@ binary's exit code and `verdict=` line.
 the repo's vendored, cycle-stepped **vrEmu6502** core (`CPU_W65C02`,
 `tools/vendor/vrEmu6502/` — the same core `tools/a2emu65` uses, so the
 test stays hermetic). A tap records every bus access into the capture
-ring and into an independent reference array in parallel; SYNC is
-classified by `vrEmu6502GetOpcodeCycle() == 0` with the current opcode
-address, and the first 12 fetched opcodes are asserted against the hand
-listing so the classification cannot silently drift.
+ring and into an independent reference array in parallel; `A2F_FLAG_SYNC`
+is filled from the **emulator oracle** (`vrEmu6502GetOpcodeCycle() == 0`
+with the current opcode address) — the HOST-only stand-in for the
+inferred on-silicon event, because the CPU SYNC pin is not on the slot
+connector (§3.1) — and the first 12 fetched opcodes are asserted against
+the hand listing so the classification cannot silently drift.
 
 The fixture program exercises all the shapes the format exists for:
 `SEI`/`LDA`/`STA`/`LDX`/`LDA abs,X`/`STA abs,X`/`DEX`/`BNE`/`CLI`/`JMP`

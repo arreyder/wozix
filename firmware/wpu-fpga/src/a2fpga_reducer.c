@@ -162,7 +162,7 @@ int a2f_reducer_budget_check(uint32_t fabric_lut, uint32_t video_lut,
 /* Init / reset                                                        */
 /* ------------------------------------------------------------------ */
 
-int a2f_reducer_init(a2f_reducer_t *r, const a2f_bulkio_bus_t *bus)
+int a2f_reducer_init(a2f_reducer_t *r, const a2f_bus_t *bus)
 {
     if (r == NULL || bus == NULL || bus->read == NULL || bus->write == NULL) {
         return -1;
@@ -189,7 +189,7 @@ int a2f_reducer_busy(const a2f_reducer_t *r)
 
 static uint16_t space_hi(uint8_t space)
 {
-    return (space == 2u || space == 3u) ? 0xDFFFu : A2F_BULKIO_RAM_HI;
+    return (space == 2u || space == 3u) ? 0xDFFFu : A2F_BUS_RAM_HI;
 }
 
 static void complete_with_error(a2f_reducer_t *r, uint8_t err)
@@ -274,7 +274,7 @@ static void start_command(a2f_reducer_t *r)
         /* an LC address without the LC_EN interlock is an LC misuse */
         complete_with_error(r, A2F_RDC_ERR_LC);
         return;
-    } else if (r->src < A2F_BULKIO_RAM_LO || r->src > A2F_BULKIO_RAM_HI) {
+    } else if (r->src < A2F_BUS_RAM_LO || r->src > A2F_BUS_RAM_HI) {
         complete_with_error(r, A2F_RDC_ERR_RANGE);
         return;
     }
@@ -516,14 +516,14 @@ int a2f_reducer_cycle(a2f_reducer_t *r)
         /* 0: RDRAMRD, 1: RD80STORE, 2 (LC): RDLCBNK2 */
         int lc = (r->src_space == 2u || r->src_space == 3u);
         if (r->save_idx == 0u) {
-            uint8_t v = status_read(r, A2F_BULKIO_SW_RDRAMRD);
+            uint8_t v = status_read(r, A2F_BUS_SW_RDRAMRD);
             r->saved_ramrd = (uint8_t)((v & 0x80u) ? 1u : 0u);
             r->cur_ramrd = r->saved_ramrd;
         } else if (r->save_idx == 1u) {
-            uint8_t v = status_read(r, A2F_BULKIO_SW_RD80STORE);
+            uint8_t v = status_read(r, A2F_BUS_SW_RD80STORE);
             r->saved_store80 = (uint8_t)((v & 0x80u) ? 1u : 0u);
         } else {
-            uint8_t v = status_read(r, A2F_BULKIO_SW_RDLCBNK2);
+            uint8_t v = status_read(r, A2F_BUS_SW_RDLCBNK2);
             r->saved_lcbnk2 = (uint8_t)((v & 0x80u) ? 1u : 0u);
             /* LC bank 1 is the only bank the model exposes here; a bank
              * mismatch is refused before any byte is read. */
@@ -540,7 +540,7 @@ int a2f_reducer_cycle(a2f_reducer_t *r)
     }
 
     case A2F_RDC_PH_CLEAR80:
-        switch_write(r, A2F_BULKIO_SW_80STORE_OFF);
+        switch_write(r, A2F_BUS_SW_80STORE_OFF);
         r->planned_cycles = plan_cycles(r);
         if (r->src_space != 2u && r->src_space != 3u &&
             (uint8_t)(r->src_space == 1u) != r->cur_ramrd) {
@@ -554,8 +554,8 @@ int a2f_reducer_cycle(a2f_reducer_t *r)
         break;
 
     case A2F_RDC_PH_SWITCH:
-        switch_write(r, (r->src_space == 1u) ? A2F_BULKIO_SW_RAMRD_ON
-                                             : A2F_BULKIO_SW_RAMRD_OFF);
+        switch_write(r, (r->src_space == 1u) ? A2F_BUS_SW_RAMRD_ON
+                                             : A2F_BUS_SW_RAMRD_OFF);
         r->cur_ramrd = (uint8_t)(r->src_space == 1u);
         if (r->aborted || r->eff == 0u) {
             r->st = A2F_RDC_PH_RESTORE;
@@ -609,11 +609,11 @@ int a2f_reducer_cycle(a2f_reducer_t *r)
 
     case A2F_RDC_PH_RESTORE:
         if (r->cur_ramrd != r->saved_ramrd) {
-            switch_write(r, r->saved_ramrd ? A2F_BULKIO_SW_RAMRD_ON
-                                           : A2F_BULKIO_SW_RAMRD_OFF);
+            switch_write(r, r->saved_ramrd ? A2F_BUS_SW_RAMRD_ON
+                                           : A2F_BUS_SW_RAMRD_OFF);
             r->cur_ramrd = r->saved_ramrd;
         } else if (r->saved_store80) {
-            switch_write(r, A2F_BULKIO_SW_80STORE_ON);
+            switch_write(r, A2F_BUS_SW_80STORE_ON);
             r->saved_store80 = 0u;
         }
         break;

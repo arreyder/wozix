@@ -23,6 +23,35 @@ int a2f_addr_is_c0xx(uint16_t addr)
     return ((addr & 0xFF00u) == 0xC000u) ? 1 : 0;
 }
 
+a2f_visibility_t a2f_flag_visibility(uint8_t flag_bit)
+{
+    switch (flag_bit) {
+    case A2F_FLAG_WRITE:  /* raw R/W pin 18, normalized */
+    case A2F_FLAG_IRQ:    /* slot IRQ level */
+    case A2F_FLAG_RESET:  /* slot RES level */
+    case A2F_FLAG_IOSEL:  /* slot IOSEL / replica decode */
+    case A2F_FLAG_DEVSEL: /* slot DEVSEL / replica decode */
+        return A2F_VIS_PHYSICAL;
+    case A2F_FLAG_SYNC:   /* never sensed (pin 19 is video sync) */
+        return A2F_VIS_EMU_ORACLE;
+    case A2F_FLAG_MARKER: /* capturer-synthesized, not a bus event */
+        return A2F_VIS_HOST_SYNTH;
+    default:
+        return A2F_VIS_UNKNOWN;
+    }
+}
+
+const char *a2f_visibility_name(a2f_visibility_t vis)
+{
+    switch (vis) {
+    case A2F_VIS_PHYSICAL:   return "physical";
+    case A2F_VIS_INFERRED:   return "inferred";
+    case A2F_VIS_EMU_ORACLE: return "emu-oracle-only";
+    case A2F_VIS_HOST_SYNTH: return "host-synthesized";
+    default:                 return "unknown";
+    }
+}
+
 static int filter_passes(const a2f_filter_t *f, uint16_t addr, uint8_t flags)
 {
     if (f->addr_filter_en) {

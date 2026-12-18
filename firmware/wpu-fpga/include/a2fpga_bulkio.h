@@ -42,6 +42,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "a2fpga_card.h" /* bus typedef, softswitch addresses, RAM window */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -50,8 +52,8 @@ extern "C" {
 /* Window and identity                                                 */
 /* ------------------------------------------------------------------ */
 
-#define A2F_BULKIO_BASE     0xC0C0u /* logical slot 4 I/O window */
-#define A2F_BULKIO_REGS     16u
+#define A2F_BULKIO_BASE     A2F_CARD_WINDOW_BASE /* logical slot 4 I/O window */
+#define A2F_BULKIO_REGS     A2F_CARD_WINDOW_REGS
 #define A2F_BULKIO_ID       0xB1u   /* read of $C0C1: "bulk-I/O" signature */
 #define A2F_BULKIO_VER      0x10u   /* v1.0: major<<4 | minor */
 #define A2F_BULKIO_CAP_ALL  0x7Fu
@@ -136,10 +138,9 @@ enum {
 #define A2F_BULKIO_SCROLL_PAGE1  0x0400u
 #define A2F_BULKIO_SCROLL_PAGE2  0x0800u
 
-/* RAM operand window. The $C0xx I/O page is never an operand; $D000-$DFFF
- * is reachable only as LC RAM; $E000+ is ROM/LC-hi and out of scope. */
-#define A2F_BULKIO_RAM_LO 0x0200u
-#define A2F_BULKIO_RAM_HI 0xBFFFu
+/* RAM operand window; card-level definition lives in a2fpga_card.h. */
+#define A2F_BULKIO_RAM_LO A2F_BUS_RAM_LO
+#define A2F_BULKIO_RAM_HI A2F_BUS_RAM_HI
 
 /* ------------------------------------------------------------------ */
 /* Timing grid (cycles)                                                */
@@ -157,35 +158,29 @@ enum {
 #define A2F_BULKIO_T_ABORT          4u
 #define A2F_BULKIO_BURST_BYTES     64u
 
-/* //e softswitch addresses the engine touches. Status registers are
- * read-only (bit 7 = switch on); the $C000-$C005 triggers follow the
- * kernel's own `bulkio.s`/`bankcopy.s` choreography: RAMRD/RAMWRT and
- * 80STORE are switched by *writes* (write $C000 = 80STORE off, write
- * $C001 = 80STORE on), never by reads. */
-#define A2F_BULKIO_SW_RDLCBNK2 0xC011u /* status: LC bank 2 selected */
-#define A2F_BULKIO_SW_RDLCRAM  0xC012u /* status: LC RAM read enabled */
-#define A2F_BULKIO_SW_RDRAMRD  0xC013u /* status: RAMRD aux */
-#define A2F_BULKIO_SW_RDRAMWRT 0xC014u /* status: RAMWRT aux */
-#define A2F_BULKIO_SW_RD80STORE 0xC018u /* status: 80STORE on */
-#define A2F_BULKIO_SW_80STORE_OFF 0xC000u /* write: 80STORE off */
-#define A2F_BULKIO_SW_80STORE_ON  0xC001u /* write: 80STORE on (restore) */
-#define A2F_BULKIO_SW_RAMRD_OFF 0xC002u
-#define A2F_BULKIO_SW_RAMRD_ON  0xC003u
-#define A2F_BULKIO_SW_RAMWRT_OFF 0xC004u
-#define A2F_BULKIO_SW_RAMWRT_ON  0xC005u
+/* //e softswitch addresses the engine touches; the card-level names live
+ * in a2fpga_card.h and keep the bulkio spellings for its API/tests. */
+#define A2F_BULKIO_SW_RDLCBNK2  A2F_BUS_SW_RDLCBNK2
+#define A2F_BULKIO_SW_RDLCRAM   A2F_BUS_SW_RDLCRAM
+#define A2F_BULKIO_SW_RDRAMRD   A2F_BUS_SW_RDRAMRD
+#define A2F_BULKIO_SW_RDRAMWRT  A2F_BUS_SW_RDRAMWRT
+#define A2F_BULKIO_SW_RD80STORE A2F_BUS_SW_RD80STORE
+#define A2F_BULKIO_SW_80STORE_OFF A2F_BUS_SW_80STORE_OFF
+#define A2F_BULKIO_SW_80STORE_ON  A2F_BUS_SW_80STORE_ON
+#define A2F_BULKIO_SW_RAMRD_OFF A2F_BUS_SW_RAMRD_OFF
+#define A2F_BULKIO_SW_RAMRD_ON  A2F_BUS_SW_RAMRD_ON
+#define A2F_BULKIO_SW_RAMWRT_OFF A2F_BUS_SW_RAMWRT_OFF
+#define A2F_BULKIO_SW_RAMWRT_ON  A2F_BUS_SW_RAMWRT_ON
 
 /* ------------------------------------------------------------------ */
 /* Bus + memory interface                                              */
 /* ------------------------------------------------------------------ */
 
-/* One 65C02 bus cycle. The engine calls read() for its source byte and
- * write() for its destination byte, and issues softswitch cycles through
- * read() like any bus master. `ctx` is the caller's. */
-typedef struct {
-    void *ctx;
-    uint8_t (*read)(void *ctx, uint16_t addr);
-    void (*write)(void *ctx, uint16_t addr, uint8_t value);
-} a2f_bulkio_bus_t;
+/* One 65C02 bus cycle; the definition is card-level (a2fpga_card.h) so
+ * engine-free consumers can share it. The engine calls read() for its
+ * source byte and write() for its destination byte, and issues softswitch
+ * cycles through read() like any bus master. `ctx` is the caller's. */
+typedef a2f_bus_t a2f_bulkio_bus_t;
 
 /* ------------------------------------------------------------------ */
 /* Model state                                                         */
@@ -295,26 +290,8 @@ uint16_t a2f_bulkio_text_addr(uint16_t base, uint8_t row, uint8_t c);
 /* Fabric budget                                                       */
 /* ------------------------------------------------------------------ */
 
-#define A2F_BUDGET_BULKIO_LUT 2900u /* DMA engine: decoders, two
-                                       address generators, switch FSM,
-                                       overlap comparator */
-#define A2F_BUDGET_BULKIO_FF  2100u /* 64x8 FIFO + control/status */
-
-typedef struct {
-    uint32_t fabric_lut;   /* device budget */
-    uint32_t video_lut;    /* existing HD Video core */
-    uint32_t mockingboard_lut;
-    uint32_t capture_lut;  /* passive tap (0 when not built) */
-    uint32_t bulkio_lut;
-    uint32_t bulkio_ff;
-    uint32_t reducer_lut;  /* streaming reducer (A2-1656); 0 when absent */
-    uint32_t reducer_ff;
-} a2f_budget_plan_t;
-
-/* Config-guarded budget check: returns 1 when the summed LUTs fit
- * `plan.fabric_lut`. Callers set capture_lut/bulkio_lut to 0 for the
- * configuration they do not ship. */
-int a2f_budget_plan_check(const a2f_budget_plan_t *plan);
+/* The budget-plan type, the `A2F_BUDGET_BULKIO_*` estimates and
+ * `a2f_budget_plan_check()` are card-level and live in a2fpga_card.h. */
 
 /* ------------------------------------------------------------------ */
 /* Software fallback oracle (the stock-hardware path)                  */

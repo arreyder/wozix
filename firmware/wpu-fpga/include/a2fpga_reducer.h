@@ -3,8 +3,12 @@
  * hardware lanes (1/2/4), v1.0. See
  * docs/architecture/a2fpga-streaming-reducer-spec.md.
  *
- * The reducer lives behind the A2FPGA bulk-I/O window's reserved bytes
- * ($C0CC-$C0CF, A2-1652) as an indexed side-port:
+ * The reducer shares the A2FPGA bulk-I/O window's reserved bytes
+ * ($C0CC-$C0CF) as an indexed side-port, but it is *independent of the
+ * A2-1652 bulkio/DMA engine* (GitHub #18): this header includes only the
+ * engine-free card vocabulary (a2fpga_card.h), and the reducer builds,
+ * links and runs without a2fpga_bulkio.h/a2fpga_bulkio.c.  A passive
+ * bus-trace card does not need either engine (§8 of the trace doc):
  *
  *   $C0CC EXT_IDX   W: register index, bit 7 = auto-increment (R: 0x52)
  *   $C0CD EXT_DATA  R/W: indexed register access; DATA accesses bump the
@@ -34,7 +38,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "a2fpga_bulkio.h" /* bus typedef, switch constants, budget plan */
+#include "a2fpga_card.h" /* bus typedef, softswitch addresses, budget plan */
 
 #ifdef __cplusplus
 extern "C" {
@@ -247,7 +251,7 @@ typedef struct {
     uint8_t  src_space;   /* 0 main, 1 aux, 2 LC1, 3 LC2 */
     uint16_t eff;
     /* engine internals */
-    const a2f_bulkio_bus_t *bus;
+    const a2f_bus_t *bus;
     uint8_t  st;
     uint16_t pre;
     uint16_t burst_left;
@@ -299,7 +303,7 @@ enum {
     A2F_RDC_PH_DONE
 };
 
-int a2f_reducer_init(a2f_reducer_t *r, const a2f_bulkio_bus_t *bus);
+int a2f_reducer_init(a2f_reducer_t *r, const a2f_bus_t *bus);
 
 /* Side-port access (`ext_off` = A2F_RDC_EXT_*). Returns 0 on success. */
 int a2f_reducer_port_write(a2f_reducer_t *r, uint8_t ext_off, uint8_t v);

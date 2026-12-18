@@ -412,9 +412,9 @@ static int emit_adler32(asmt *a, uint16_t base, uint16_t proc, uint16_t pages,
 static void emit_port_pair(asmt *a, uint8_t idx, uint16_t cell)
 {
     a_imm(a, 0xA9, idx);
-    a_abs(a, 0x8D, A2F_BULKIO_BASE + A2F_RDC_EXT_IDX);
+    a_abs(a, 0x8D, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_IDX);
     a_abs(a, 0xAD, cell);
-    a_abs(a, 0x8D, A2F_BULKIO_BASE + A2F_RDC_EXT_DATA);
+    a_abs(a, 0x8D, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_DATA);
 }
 
 /* Program the descriptor from the DP_* cells, START, poll STATUS through
@@ -454,24 +454,24 @@ static int emit_rdc_driver(asmt *a, uint16_t base, int with_pattern,
     }
     /* CTRL | START */
     a_imm(a, 0xA9, A2F_RDC_REG_CTRL);
-    a_abs(a, 0x8D, A2F_BULKIO_BASE + A2F_RDC_EXT_IDX);
+    a_abs(a, 0x8D, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_IDX);
     a_abs(a, 0xAD, DP_CTRL);
     a_imm(a, 0x09, A2F_RDC_CTRL_START);
-    a_abs(a, 0x8D, A2F_BULKIO_BASE + A2F_RDC_EXT_DATA);
+    a_abs(a, 0x8D, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_DATA);
     /* poll BUSY through the indexed port */
     a_lbl(a, L_POLL, base);
     a_imm(a, 0xA9, A2F_RDC_REG_STATUS);
-    a_abs(a, 0x8D, A2F_BULKIO_BASE + A2F_RDC_EXT_IDX);
-    a_abs(a, 0xAD, A2F_BULKIO_BASE + A2F_RDC_EXT_DATA);
+    a_abs(a, 0x8D, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_IDX);
+    a_abs(a, 0xAD, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_DATA);
     a_imm(a, 0x29, A2F_RDC_ST_BUSY);
     a_branch(a, 0xD0, L_POLL, base);
     /* burst readback with auto-increment */
     a_abs(a, 0xAD, DP_RDIDX);
     a_imm(a, 0x09, A2F_RDC_IDX_AUTO);
-    a_abs(a, 0x8D, A2F_BULKIO_BASE + A2F_RDC_EXT_IDX);
+    a_abs(a, 0x8D, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_IDX);
     a_imm(a, 0xA0, 0x00); /* LDY #0 */
     a_lbl(a, L_RD, base);
-    a_abs(a, 0xAD, A2F_BULKIO_BASE + A2F_RDC_EXT_DATA);
+    a_abs(a, 0xAD, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_DATA);
     a_abs(a, 0x99, DP_OUT); /* STA abs,Y */
     a_raw(a, 0xC8);         /* INY */
     a_abs(a, 0xCC, DP_RDN); /* CPY abs */
@@ -479,10 +479,10 @@ static int emit_rdc_driver(asmt *a, uint16_t base, int with_pattern,
     if (with_lanes) {
         /* second lane result: LANE1_HASH (4 bytes) -> DP_OUT1 */
         a_imm(a, 0xA9, (uint8_t)(A2F_RDC_REG_LANE1_HASH | A2F_RDC_IDX_AUTO));
-        a_abs(a, 0x8D, A2F_BULKIO_BASE + A2F_RDC_EXT_IDX);
+        a_abs(a, 0x8D, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_IDX);
         a_imm(a, 0xA0, 0x00);
         a_lbl(a, L_FIN, base);
-        a_abs(a, 0xAD, A2F_BULKIO_BASE + A2F_RDC_EXT_DATA);
+        a_abs(a, 0xAD, A2F_CARD_WINDOW_BASE + A2F_RDC_EXT_DATA);
         a_abs(a, 0x99, DP_OUT1);
         a_raw(a, 0xC8);
         a_abs(a, 0xCC, DP_RDN);
