@@ -120,6 +120,7 @@ use crate::case::{
     WsuCase, wsu_gen,
     AfrCase, afr_gen,
     WbcCase, wbc_gen,
+    BprCase, bpr_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2093,6 +2094,7 @@ find_arms! {
     "wpu_shake_uov_contract" => wsu_gen(), WsuCase, crate::wpu_shake_uov::run_wsu_clean;
     "a2fpga_reducer_rtl_contract" => afr_gen(), AfrCase, crate::a2fpga_reducer_rtl::run_afr_clean;
     "wpu_bus_snoop_coherence_contract" => wbc_gen(), WbcCase, crate::wpu_bus_coherence::run_wbc_clean;
+    "bank1_pty_busy_refusal_contract" => bpr_gen(), BprCase, crate::bank1_pty_busy::run_bpr_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4851,7 +4853,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 140] = [
+const SLICES: [(&str, SliceFn); 141] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4992,6 +4994,7 @@ const SLICES: [(&str, SliceFn); 140] = [
     ("wpu_shake_uov_contract", run_wsu_slice),
     ("a2fpga_reducer_rtl_contract", run_afr_slice),
     ("wpu_bus_snoop_coherence_contract", run_wbc_slice),
+    ("bank1_pty_busy_refusal_contract", run_bpr_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9960,6 +9963,49 @@ fn run_wbc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("wpu_bus_snoop_coherence_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_bpr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<BprCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_bank1_pty_busy_refusal_contract", seed, budget), bpr_gen(), |case: BprCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "bpr_k0".into(), 1 => "bpr_k1".into(), 2 => "bpr_k2".into(), 3 => "bpr_k3".into(), 4 => "bpr_k4".into(), 5 => "bpr_k5".into(), _ => "bpr_k6".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::bank1_pty_busy::run_bpr_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::bank1_pty_busy::bpr_witness_case());
+    let modes = crate::bank1_pty_busy::BPR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::bank1_pty_busy::run_bpr(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::bank1_pty_busy::run_bpr(c, crate::bank1_pty_busy::BprMut::Clean),
+            crate::bank1_pty_busy::run_bpr(c, crate::bank1_pty_busy::BprMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("bank1_pty_busy_refusal_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_wsu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

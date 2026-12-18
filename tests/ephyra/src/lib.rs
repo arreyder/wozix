@@ -150,3 +150,4 @@ pub mod wpu_e2e_bridge;
 pub mod wpu_shake_uov;
 pub mod a2fpga_reducer_rtl;
 pub mod wpu_bus_coherence;
+pub mod bank1_pty_busy;
