@@ -175,7 +175,11 @@ static void write_rec(const struct a2mux_sess *s)
     close(fd);
 }
 
-static pid_t spawn_server(void)
+/* The window command also prints the env the server handed it, so the
+ * test can assert TERM/COLUMNS/LINES propagation (A2-1595). */
+#define SERVER_CMD "echo READY-$$ TERM=$TERM COL=$COLUMNS LIN=$LINES; exec cat"
+
+static pid_t spawn_server(const char *name, const char *cmd)
 {
     pid_t p = fork();
 
@@ -189,8 +193,8 @@ static pid_t spawn_server(void)
                 close(dn);
         }
         {
-            char *argv[] = { "a2mux", "--server", "s1", "/bin/sh", "-c",
-                             "echo READY-$$; exec cat", 0 };
+            char *argv[] = { "a2mux", "--server", (char *)name, "/bin/sh",
+                             "-c", (char *)cmd, 0 };
 
             _exit(a2mux_main(6, argv));
         }
@@ -198,7 +202,7 @@ static pid_t spawn_server(void)
     return p;
 }
 
-static struct client spawn_client(void)
+static struct client spawn_client(const char *name)
 {
     int inp[2], outp[2];
     struct client c;
@@ -214,7 +218,7 @@ static struct client spawn_client(void)
         close(outp[0]);
         close(outp[1]);
         {
-            char *argv[] = { "a2mux", "-a", "s1", 0 };
+            char *argv[] = { "a2mux", "-a", (char *)name, 0 };
 
             _exit(a2mux_main(3, argv));
         }
@@ -257,6 +261,38 @@ static int run_ls(char *buf, int cap)
     return n;
 }
 
+/* Run `a2mux <argv...>` in a child, capture stdout+stderr, return its exit
+ * status (0 = success).  Used for -h and `kill NAME` (A2-1595). */
+static int run_a2mux(char **av, char *buf, int cap)
+{
+    int p[2];
+    pid_t pid;
+    int n, st = 0, argc = 0;
+
+    buf[0] = 0;
+    if (pipe(p) < 0)
+        return -1;
+    pid = fork();
+    if (pid == 0) {
+        dup2(p[1], 1);
+        dup2(p[1], 2);
+        close(p[0]);
+        close(p[1]);
+        while (av[argc])
+            argc++;
+        _exit(a2mux_main(argc, av));
+    }
+    close(p[1]);
+    n = (int)read(p[0], buf, cap - 1);
+    if (n < 0)
+        n = 0;
+    buf[n] = 0;
+    close(p[0]);
+    if (waitpid(pid, &st, 0) != pid)
+        return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
 static void wr(int fd, const void *p, size_t n)
 {
     ssize_t r = write(fd, p, n);
@@ -282,7 +318,7 @@ static int count_fds(void)
 int main(void)
 {
     pid_t srv;
-    struct client c1, c2, c3;
+    struct client c1, c2, c3, c4;
     struct a2mux_sess s;
     char buf[512];
     int fd_base;
@@ -309,15 +345,26 @@ int main(void)
     a2mux_host_set_socket(A2MUX_SESS_DIR "/.ctl.sock");
     fd_base = count_fds();
 
-    srv = spawn_server();
+    /* ---- A2-1595: -h/--help exits 0 with the Phase-3 subcommands ---- */
+    { char *av[] = { "a2mux", "-h", 0 };
+      int rc = run_a2mux(av, buf, sizeof(buf));
+      check(rc == 0, "a2mux -h exits 0");
+      check(strstr(buf, "kill") && strstr(buf, "attach"),
+            "a2mux -h lists kill + attach");
+    }
+
+    srv = spawn_server("s1", SERVER_CMD);
     usleep(150000);                     /* let the server reach accept() */
 
     /* ---- create + attach ---- */
-    c1 = spawn_client();
+    c1 = spawn_client("s1");
     { struct cap cap = {{0}, 0};
       pump(c1.out, &cap, 4000);
       check(has(&cap, "READY-"), "attach: window banner redrawn");
       check(has(&cap, "[a2mux s1"), "attach: status line");
+      check(has(&cap, "TERM=vt100"), "child env: TERM=vt100");
+      check(has(&cap, "COL=80"), "child env: COLUMNS=80");
+      check(has(&cap, "LIN=24"), "child env: LINES=24");
 
       /* ---- window 0 I/O ---- */
       wr(c1.in, "hello\n", 6);
@@ -352,7 +399,7 @@ int main(void)
           strstr(buf, "detached"), "ls lists the detached session");
 
     /* ---- reattach + redraw ---- */
-    c2 = spawn_client();
+    c2 = spawn_client("s1");
     { struct cap cap = {{0}, 0};
       pump(c2.out, &cap, 4000);
       check(has(&cap, "READY-"), "reattach redraws the tail");
@@ -383,7 +430,7 @@ int main(void)
     }
 
     /* ---- teardown: end both windows ---- */
-    c3 = spawn_client();
+    c3 = spawn_client("s1");
     { struct cap cap = {{0}, 0};
       pump(c3.out, &cap, 4000);
       check(has(&cap, "READY-"), "reattach for teardown");
@@ -398,6 +445,26 @@ int main(void)
     (void)wait_status(c3.pid, 4000);
     close(c3.in);
     close(c3.out);
+
+    /* ---- A2-1595: a2mux kill NAME ---- */
+    srv = spawn_server("s2", SERVER_CMD);
+    usleep(150000);
+    c4 = spawn_client("s2");
+    { struct cap cap = {{0}, 0};
+      pump(c4.out, &cap, 4000);
+      check(has(&cap, "READY-"), "kill phase: s2 attached");
+    }
+    { char *av[] = { "a2mux", "kill", "s2", 0 };
+      int rc = run_a2mux(av, buf, sizeof(buf));
+      check(rc == 0, "a2mux kill s2 exits 0");
+      check(strstr(buf, "killed") != 0, "a2mux kill reports success");
+    }
+    check(wait_status(srv, 6000) >= 0, "kill: the session server exits on SIGTERM");
+    usleep(300000);
+    check(read_rec("s2", &s) < 0, "kill: the rendezvous record is removed");
+    close(c4.in);
+    close(c4.out);
+    (void)wait_status(c4.pid, 4000);    /* the killed server EOFs the client */
 
     /* ---- no leaked children / fds ---- */
     {

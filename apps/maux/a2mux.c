@@ -108,7 +108,9 @@ static int child_argc;
 static struct termios orig_tty;
 static int tty_saved;
 static char term_var[] = "TERM=vt100";
-static char *child_env[18];
+static char cols_var[] = "COLUMNS=80";    /* A2-1595: the PTY is 80x24 */
+static char lines_var[] = "LINES=24";
+static char *child_env[20];
 
 static int session_mode;                /* server owns a control pair */
 static int out_fd = 1;                  /* where client output goes */
@@ -116,6 +118,11 @@ static int attached;                    /* a client holds the control master */
 static int ctl_pair = -1;
 static int ctl_slave_fd = -1;           /* the server's control slave */
 static char sess_name[A2MUX_SESS_NAME_MAX + 1];
+
+/* A2-1595: defined with the ls/prune helpers below; attach/kill need them
+ * earlier. */
+static int sess_alive(const struct a2mux_sess *s);
+static void reap_stale(const char *name);
 
 static void on_stop(int sig)
 {
@@ -127,12 +134,15 @@ static void usage(int fd)
 {
     static const char text[] =
         "usage: a2mux [-e PREFIX] [-n MAXWIN] [-h|--help] [COMMAND [ARGS...]]\n"
-        "       a2mux ls | a2mux -a [NAME] | a2mux -S [NAME] [COMMAND...]\n"
+        "       a2mux ls | a2mux attach [NAME] | a2mux kill NAME\n"
+        "       a2mux -S [NAME] [COMMAND...]   (create a detached session)\n"
         "  terminal multiplexer; prefix ^A (or -e e.g. ^B):\n"
         "  ^A c create  ^A n/p next/prev  ^A 0-3 switch  ^A w list\n"
         "  ^A ? help    ^A d detach      ^A ^A send literal prefix\n"
-        "  windows run COMMAND (default /bin/msh) with TERM=vt100\n"
-        "  -S starts a detachable session, -a reattaches, ls lists them\n";
+        "  windows run COMMAND (default /bin/msh) with TERM=vt100,\n"
+        "  COLUMNS=80, LINES=24\n"
+        "  subcommands: ls (list), attach [NAME] (reattach, -a), kill NAME\n"
+        "  (SIGTERM the session server and reap its rendezvous file)\n";
 
     (void)write(fd, text, sizeof(text) - 1);
 }
@@ -213,7 +223,7 @@ static int host_accept(void)
 
     do {
         c = (int)accept(ctl_listen_fd, 0, 0);
-    } while (c < 0 && errno == EINTR);
+    } while (c < 0 && errno == EINTR && !stop_flag);
     return c;
 }
 
@@ -353,30 +363,43 @@ static void show_status(void)
     write_all(out_fd, (const unsigned char *)status_buf, status_len);
 }
 
+/* A2-1595: a concise keybinding help overlay (the `^A ?` binding). */
 static void show_help(void)
 {
     static const char help[] =
-        "a2mux: ^A c create  ^A n/^A p next/prev  ^A 0-3 switch\r\n"
-        "       ^A w windows  ^A ? help  ^A d detach  ^A ^A literal\r\n";
+        "-- a2mux keys (prefix ^A, -e to change) --\r\n"
+        "  ^A c  create a window        ^A n / ^A p  next / prev window\r\n"
+        "  ^A 0-3 switch to window N    ^A w  list windows\r\n"
+        "  ^A d  detach (server stays)  ^A ^A  send a literal prefix\r\n"
+        "  ^A ?  this help\r\n"
+        "outside: a2mux ls | a2mux attach NAME | a2mux kill NAME\r\n";
 
     if (out_fd >= 0)
         write_all(out_fd, (const unsigned char *)help, sizeof(help) - 1);
 }
 
 /* ---- child environment: environ with TERM=vt100 forced ---- */
+/* A2-1595: window shells get TERM=vt100 and a sane 80x24 geometry (the
+ * kernel PTY is 80x24 per <pty.h>), so full-screen tools (vi, top,
+ * less) that read the environment rather than the tty still work.  Any
+ * inherited TERM/COLUMNS/LINES is dropped first so a stale console value
+ * cannot win. */
 static void build_child_env(void)
 {
     unsigned n = 0;
     char **ep;
 
     if (environ) {
-        for (ep = environ; *ep && n < sizeof(child_env) / sizeof(child_env[0]) - 2; ep++) {
-            if (!strncmp(*ep, "TERM=", 5))
+        for (ep = environ; *ep && n < sizeof(child_env) / sizeof(child_env[0]) - 4; ep++) {
+            if (!strncmp(*ep, "TERM=", 5) || !strncmp(*ep, "COLUMNS=", 8) ||
+                !strncmp(*ep, "LINES=", 6))
                 continue;
             child_env[n++] = *ep;
         }
     }
     child_env[n++] = term_var;
+    child_env[n++] = cols_var;
+    child_env[n++] = lines_var;
     child_env[n] = 0;
 }
 
@@ -875,7 +898,13 @@ static int client_main(const char *name)
 #endif
     {
         if (read_session(name, &s) < 0) {
+            reap_stale(name);              /* no record or malformed */
             puts_fd(2, "a2mux: no such session\r\n");
+            return 1;
+        }
+        if (!sess_alive(&s)) {
+            reap_stale(name);              /* server gone: reap stale record */
+            puts_fd(2, "a2mux: session gone; reaped\r\n");
             return 1;
         }
         mfd = ctl_open_master(s.pair);
@@ -1036,8 +1065,10 @@ static int newest_session(char *out, unsigned max)
             continue;
         if (sess_entry_path(e->d_name, path, sizeof path) < 0)
             continue;
-        if (read_record_path(path, &s) < 0 || !sess_alive(&s))
+        if (read_record_path(path, &s) < 0 || !sess_alive(&s)) {
+            (void)unlink(path);         /* A2-1595: reap stale rendezvous */
             continue;
+        }
         if (!found || s.pid > best) {
             unsigned k;
 
@@ -1050,6 +1081,44 @@ static int newest_session(char *out, unsigned max)
     }
     closedir(d);
     return found;
+}
+
+/* A2-1595: remove a stale rendezvous record (its server is gone). */
+static void reap_stale(const char *name)
+{
+    char path[A2MUX_SESS_LINE_MAX];
+
+    if (a2mux_sess_path(name, path, sizeof path) == 0)
+        (void)unlink(path);
+}
+
+/* a2mux kill NAME: SIGTERM the session server, which tears its windows
+ * down and unlinks the rendezvous; a record whose server is already gone
+ * is reaped here instead. */
+static int do_kill(const char *name)
+{
+    struct a2mux_sess s;
+
+    if (!a2mux_name_ok(name)) {
+        puts_fd(2, "a2mux: bad session name\r\n");
+        return 2;
+    }
+    if (read_session(name, &s) < 0) {
+        puts_fd(2, "a2mux: no such session\r\n");
+        return 1;
+    }
+    if (!sess_alive(&s)) {
+        reap_stale(name);
+        puts_fd(2, "a2mux: session already gone; reaped\r\n");
+        return 0;
+    }
+    if (kill((pid_t)s.pid, SIGTERM) < 0) {
+        reap_stale(name);
+        puts_fd(2, "a2mux: cannot signal the session\r\n");
+        return 1;
+    }
+    puts_fd(1, "a2mux: killed session\r\n");
+    return 0;
 }
 
 static void wait_for_session(const char *name)
@@ -1219,6 +1288,22 @@ int a2mux_main(int argc, char **argv)
         }
         if (!strcmp(a, "ls"))
             return do_ls();
+        if (!strcmp(a, "attach")) {
+            i++;
+            if (i < argc && argv[i][0] != '-')
+                attach_name = argv[i++];
+            else
+                attach_name = "";
+            break;
+        }
+        if (!strcmp(a, "kill") || !strcmp(a, "-k") || !strcmp(a, "--kill")) {
+            i++;
+            if (i >= argc) {
+                usage(2);
+                return 2;
+            }
+            return do_kill(argv[i]);
+        }
         if (!strcmp(a, "-e") && i + 1 < argc) {
             if (a2mux_parse_prefix(argv[i + 1], &prefix) < 0) {
                 usage(2);

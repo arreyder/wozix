@@ -262,6 +262,22 @@ check $? "pipes + open files identical before/after ('$pb' vs '$pa'; '$ob' vs '$
 guest_text /root/a21585-done | marker_present 'P2-DONE'
 check $? "guest script reached P2-DONE"
 
+# --- A2-1595 phase 3: TERM/geometry propagation + kill ---
+guest_text /root/t | marker_present '^vt100'
+check $? "window child env: TERM=vt100"
+guest_text /root/c | marker_present '^80'
+check $? "window child env: COLUMNS=80"
+guest_text /root/l | marker_present '^24'
+check $? "window child env: LINES=24"
+guest_text /root/a21595-s2ls | marker_present 's2'
+check $? "a2mux ls lists s2 before kill"
+guest_text /root/a21595-kill | marker_present 'P3-KILLRC=0'
+check $? "a2mux kill s2 exits 0 [$(guest_text /root/a21595-kill | tr -d '\r\n' | head -c 40)]"
+guest_text /root/a21595-s2ls2 | marker_absent 's2'
+check $? "a2mux ls has no s2 after kill"
+guest_text /root/a21595-s2dir2 | marker_absent 'a2mux-s2'
+check $? "kill removed the s2 rendezvous record"
+
 dump detach /root/a21585-detach 60
 dump ls1 /root/a21585-ls1 120
 dump redraw /root/a21585-redraw 240
