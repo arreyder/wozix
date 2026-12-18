@@ -150,13 +150,6 @@ int maux_kstat_proc(unsigned char slot, struct maux_kstat_proc *out)
     return -1;
 }
 
-/* A2-1658: top's NI column (A2-1619) -- every fixture process is nice 0. */
-int maux_getpriority(int pid)
-{
-    (void)pid;
-    return 0;
-}
-
 int maux_pstat_cmd(unsigned char slot, char *buf, unsigned buflen)
 {
     (void)slot;
