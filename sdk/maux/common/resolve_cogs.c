@@ -27,6 +27,7 @@
 #include <cogs_port.h>
 #include <kstat.h>
 #include <maux.h>
+#include <offload.h>
 #include <resolve.h>
 
 static void tick_wait(void)
@@ -44,6 +45,8 @@ static int maux_resolve_cogs(const char *name, ip4_addr *out)
     static struct cogs_aq aq;
     static struct cogs_port port;
 
+    if (!maux_offload_enabled())
+        return -1;                      /* WOZIX_NO_OFFLOAD: fail closed */
     cogs_aq_close(&aq);                 /* an earlier call may have failed */
     if (cogs_open_default(&aq, &port, 0) != 0)
         return -1;                      /* ENODEV/EBUSY: fail closed */
@@ -54,6 +57,10 @@ int maux_resolve_install_cogs(void)
 {
     struct maux_kstat_hw hw;
 
+    if (!maux_offload_enabled()) {
+        errno = ENODEV;                 /* WOZIX_NO_OFFLOAD: never install */
+        return -1;
+    }
     if (maux_kstat_hw(&hw) == 0) {
         if (!cogs_aq_resolve_worthwhile(maux_hw_has(&hw, MAUX_CAP_COGS))) {
             errno = ENODEV;
