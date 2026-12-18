@@ -65,7 +65,10 @@ def run(slot, soft, *args, cmds=('lsslot -v', 'lsblk')):
         h.write(data)
     steps, wait = [], PROMPT
     for i, c in enumerate(cmds, 1):
-        steps += ['--on', wait, c + '; echo E""ND%d\\r' % i]
+        # A2-1633: pace the marker (see check-cogs-boot.py): a long listing
+        # can still be draining when the marker lands, and the wait chain
+        # then stalls on a marker that rendered out of order.
+        steps += ['--on', wait, c + '; sleep 1; echo E""ND%d\\r' % i]
         wait = 'END%d' % i
     steps += ['--until', wait]
     r = subprocess.run([SIM, boot, card(slot, soft), img, '--slot', str(slot), '--mockingboard',

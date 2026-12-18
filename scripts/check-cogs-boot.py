@@ -30,7 +30,13 @@ def boot(name, slot=None, extra=(), cmdline=None, commands=(), other=()):
     args += other
     wait = 'msh$'
     for i, command in enumerate(commands, 1):
-        args += ['--on', wait, command + '; echo E""ND%d\\r' % i]
+        # A2-1633: pace the marker.  A command with a long output (cogsctl's
+        # usage is ~300 bytes) can still be draining through the wrapper's
+        # relay when the shell's next write (the marker) lands; the marker
+        # then renders out of order and the wait chain stalls.  One second
+        # is enough for the relay to drain and does not change what the
+        # command itself proves.
+        args += ['--on', wait, command + '; sleep 1; echo E""ND%d\\r' % i]
         wait = 'END%d' % i
     args += ['--until', wait]
     p = subprocess.run(args, capture_output=True, text=True, timeout=600, check=True)

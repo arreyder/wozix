@@ -1,0 +1,100 @@
+From c43d84e38aaef5b573cfcb2a6b239bd56931935b Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 18 Dec 2026 06:30:00 -0600
+Subject: [PATCH] A2-1633: the PTY slave read keeps PTY_CMT in step, honors O_NONBLOCK, and never leaks the cap
+
+The slave's poll readiness is PTY_CMT (procpoll.s PRC_POLL_PTY), and
+only the canonical read path kept it in step: PRC_PTY_RD's :commit arm
+set PTY_CAP/PTY_CAPN so the shared PRC_PIPE_WANT trim debited PTY_CMT
+by the bytes transferred, but the :raw arm set neither, so a raw read
+consumed the pipe and left PTY_CMT at the last master-write commit.
+The console wrapper's shell runs its readline with the slave raw
+(stty seed), so after every command line PTY_CMT was left non-zero
+with an empty pipe: nbtest's poll(0, POLLIN, 0) reported POLLIN while
+read(0,...) returned EAGAIN -- the A2-961 check's `console: not
+readable` failure.
+
+The :raw arm now sets PTY_CAP/PTY_CAPN exactly as :commit does, so the
+shared trim debits the committed count for raw reads too.  The trim
+itself compared PTY_CAP (pair+1, the PTY_CMT index) with P_TMP instead
+of PTY_CAPN (the committed bytes), so a request no larger than pair+1
+was never capped: on pair 1 a 2-byte read with one committed byte
+debited PTY_CMT below zero to $FF.  Compare PTY_CAPN now.
+
+The canonical no-data arm slept unconditionally (PRC_BLCK_RTRY), so a
+read with O_NONBLOCK set and no committed line hung instead of
+returning EAGAIN; the stale PTY_CMT above had been routing nbtest
+through the :commit arm's NB_BLCK and hiding it.  It now goes through
+NB_BLCK like every other would-sleep read.
+
+PTY_CAP/PTY_CAPN are GLOBAL cells and PRC_PIPE_WANT is shared by every
+pipe read, so a slave read that would block (or hit EOF) must clear
+the cap: it used to leave PTY_CAP set, and the next pipe read -- the
+console wrapper's master read of the shell's output -- then applied
+the trim with the slave's committed count and transferred 0.  The
+wrapper read that as the shell's EOF and exited, collapsing the
+console session (the login/passwd test's empty log).  :want and :eof
+now clear PTY_CAP.
+
+Gates: check-direct-poll 58/58, check-direct-pty, the PTY relay
+end-to-end in sim.c, check-banked-kernel-abi, check-kernel-budget.
+---
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index 36a196e..47d7b93 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -346,11 +346,18 @@ PRC_READ
+             bne   :hasdata
+             lda   PIPE_WREFS,x
+             beq   :eof
++            stz   PTY_CAP             ;A2-1633: a read that would
++                                      ;block must not leave the
++                                      ;slave cap set -- the next
++                                      ;pipe read (the wrapper's
++                                      ;master read) would apply
++                                      ;the trim and transfer 0
+             lda   P_PIPE
+             clc
+             adc   #PIPE_RD_CHAN
+             jmp   NB_BLCK
+-:eof        stz   PRC_PARM+MLI_TRANSLO
++:eof        stz   PTY_CAP             ;A2-1633: same on EOF
++            stz   PRC_PARM+MLI_TRANSLO
+             stz   PRC_PARM+MLI_TRANSHI
+             jmp   PCPO_MLIPARM
+ 
+@@ -375,11 +382,9 @@ PRC_READ
+ * -- LDX from P_PIPE, so X is free to borrow.)
+             lda   PTY_CAP
+             beq   :nocap
++            lda   PTY_CAPN
+             cmp   P_TMP
+-            bcc   :capset
+-            lda   P_TMP
+-            bra   :capgo
+-:capset     lda   PTY_CAPN
++            bcs   :capgo
+             sta   P_TMP
+ :capgo      ldx   PTY_CAP
+             dex
+@@ -535,7 +540,7 @@ PRC_PTY_RD
+             lda   PTY_M2S,x
+             clc
+             adc   #PIPE_RD_CHAN
+-            jmp   PRC_BLCK_RTRY       ;re-dispatches PRC_READ
++            jmp   NB_BLCK             ;or EAGAIN, with O_NONBLOCK
+ :commit     lda   PTY_PAIR
+             inc   a
+             sta   PTY_CAP
+@@ -547,6 +552,11 @@ PRC_PTY_RD
+             jsr   PRC_PIPE_WANT
+             rts
+ :raw        ldx   PTY_PAIR
++            lda   PTY_PAIR
++            inc   a
++            sta   PTY_CAP
++            lda   PTY_CMT,x
++            sta   PTY_CAPN
+             lda   PTY_M2S,x
+             sta   P_PIPE
+             jsr   PRC_PIPE_WANT
