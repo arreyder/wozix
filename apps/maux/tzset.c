@@ -61,8 +61,25 @@ static void show_now(const struct maux_tz *tz)
         f.abbr[k] = abbr[k];
     f.abbr[k] = '\0';
     tf_puts(1, "now:           ");
-    date_fmt(buf, sizeof buf, "%F %T %Z (UTC%z)", &f);
+    date_fmt(buf, sizeof buf, "%F %T %Z", &f);
     tf_puts(1, buf);
+    /* " (UTC-05:00)": %z prints +HHMM; the colon reads better here. */
+    {
+        long a = f.off < 0 ? -f.off : f.off;
+        unsigned hh = (unsigned)(a / 3600), mm = (unsigned)((a % 3600) / 60);
+        char ob[16];
+        int n = 0;
+        ob[n++] = '('; ob[n++] = 'U'; ob[n++] = 'T'; ob[n++] = 'C';
+        ob[n++] = f.off < 0 ? '-' : '+';
+        ob[n++] = (char)('0' + (hh / 10) % 10);
+        ob[n++] = (char)('0' + hh % 10);
+        ob[n++] = ':';
+        ob[n++] = (char)('0' + (mm / 10) % 10);
+        ob[n++] = (char)('0' + mm % 10);
+        ob[n++] = ')';
+        ob[n] = '\0';
+        tf_puts(1, ob);
+    }
     tf_nl(1);
 }
 

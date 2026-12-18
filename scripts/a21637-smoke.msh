@@ -1,0 +1,54 @@
+# A2-1637: one-boot smoke of the system-timezone candidate card.
+#
+# Staged at /root/a21637.msh and typed as one command (`msh /root/a21637.msh`),
+# with sync + shutdown inside it, so nothing is ever typed while a script runs.
+# Every check appends its output and exit code, so the HOST can read the result
+# off the booted volume (a2minix cat /root/a21637.log) without scraping.
+echo A21637-START > /root/a21637.log
+uname -a >> /root/a21637.log 2>&1
+# The smoke machine has no RTC card: pin a known UTC instant first.  The
+# argument is UTC by the tool's contract.
+settime 2026-06-15 12:00:00 >/tmp/a21637-s 2>&1
+echo A21637-SETTIME-RC=$? >> /root/a21637.log
+# Image files carry no mtime through the import (lsx prints dashes), so the
+# ls -l zone check uses a file the guest writes at the pinned instant.
+echo hi > /root/tzfile
+cat /tmp/a21637-s >> /root/a21637.log 2>&1
+# Default zone: /etc/timezone says UTC.
+date >> /root/a21637.log 2>&1
+echo A21637-DATE-UTC-RC=$? >> /root/a21637.log
+date -u >> /root/a21637.log 2>&1
+echo A21637-DATEU-RC=$? >> /root/a21637.log
+tzset >> /root/a21637.log 2>&1
+echo A21637-TZSET-RC=$? >> /root/a21637.log
+tzset -q CST6CDT >/dev/null 2>&1; echo A21637-TZSETQ-RC=$? >> /root/a21637.log
+# Set the system zone and check the local rendering (June = CDT).
+tzset CST6CDT >> /root/a21637.log 2>&1
+echo A21637-TZSETW-RC=$? >> /root/a21637.log
+date >> /root/a21637.log 2>&1
+echo A21637-DATE-CST-RC=$? >> /root/a21637.log
+date +%F_%R_%Z_%z >> /root/a21637.log 2>&1
+echo A21637-DATEFMT-RC=$? >> /root/a21637.log
+ls -l /root/tzfile >> /root/a21637.log 2>&1
+echo A21637-LSL-CST-RC=$? >> /root/a21637.log
+# Back to UTC, then a bare-offset env override (+02:00 is east, intuitive).
+tzset UTC >> /root/a21637.log 2>&1
+echo A21637-TZSETU-RC=$? >> /root/a21637.log
+date +%H:%M_%Z >> /root/a21637.log 2>&1
+echo A21637-DATE-UTC2-RC=$? >> /root/a21637.log
+export TZ=+02:00
+date +%H:%M_%Z >> /root/a21637.log 2>&1
+echo A21637-DATE-ENV-RC=$? >> /root/a21637.log
+ls -l /root/tzfile >> /root/a21637.log 2>&1
+echo A21637-LSL-ENV-RC=$? >> /root/a21637.log
+unset TZ
+date +%H:%M_%Z >> /root/a21637.log 2>&1
+echo A21637-DATE-UNSET-RC=$? >> /root/a21637.log
+# An invalid spec must be refused (exit 2) and leave the zone alone.
+tzset -q not_a_zone >/dev/null 2>&1; echo A21637-TZSET-BAD-RC=$? >> /root/a21637.log
+date +%F_%R_%Z_%z >> /root/a21637.log 2>&1
+echo A21637-DATEFMT2-RC=$? >> /root/a21637.log
+echo A21637-DONE >> /root/a21637.log
+echo A21637-SCREEN-DONE
+sync
+shutdown
