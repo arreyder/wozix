@@ -167,3 +167,5 @@ pub mod pty_pair0;
 pub mod tinyfmt_net_wave11;
 pub mod guest_fopen_raw;
 pub mod wave13_tui_sscstat;
+pub mod wave14_base64cp;
+pub mod wave15_jq_cron;

@@ -137,6 +137,8 @@ use crate::case::{
     HnwCase, hnw_gen,
     GfrCase, gfr_gen,
     W13Case, w13_gen,
+    W14Case, w14_gen,
+    W15Case, w15_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2127,6 +2129,8 @@ find_arms! {
     "headroom_tinyfmt_net_wave11_contract" => hnw_gen(), HnwCase, crate::tinyfmt_net_wave11::run_hnw_clean;
     "guest_fopen_raw_io_contract" => gfr_gen(), GfrCase, crate::guest_fopen_raw::run_gfr_clean;
     "headroom_wave13_tui_sscstat_contract" => w13_gen(), W13Case, crate::wave13_tui_sscstat::run_w13_clean;
+    "headroom_wave14_base64_cp_contract" => w14_gen(), W14Case, crate::wave14_base64cp::run_w14_clean;
+    "headroom_wave15_jq_cron_w5100_contract" => w15_gen(), W15Case, crate::wave15_jq_cron::run_w15_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4885,7 +4889,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 157] = [
+const SLICES: [(&str, SliceFn); 159] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5043,6 +5047,8 @@ const SLICES: [(&str, SliceFn); 157] = [
     ("headroom_tinyfmt_net_wave11_contract", run_hnw_slice),
     ("guest_fopen_raw_io_contract", run_gfr_slice),
     ("headroom_wave13_tui_sscstat_contract", run_w13_slice),
+    ("headroom_wave14_base64_cp_contract", run_w14_slice),
+    ("headroom_wave15_jq_cron_w5100_contract", run_w15_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -10742,6 +10748,92 @@ fn run_w13_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("headroom_wave13_tui_sscstat_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_w14_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<W14Case>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_headroom_wave14_base64_cp_contract", seed, budget), w14_gen(), |case: W14Case| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "w14_k0".into(), 1 => "w14_k1".into(), 2 => "w14_k2".into(), 3 => "w14_k3".into(), 4 => "w14_k4".into(), 5 => "w14_k5".into(), 6 => "w14_k6".into(), 7 => "w14_k7".into(), 8 => "w14_k8".into(), 9 => "w14_k9".into(), 10 => "w14_k10".into(), _ => "w14_k11".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wave14_base64cp::run_w14_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wave14_base64cp::w14_witness_case());
+    let modes = crate::wave14_base64cp::W14_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wave14_base64cp::run_w14(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wave14_base64cp::run_w14(c, crate::wave14_base64cp::W14Mut::Clean),
+            crate::wave14_base64cp::run_w14(c, crate::wave14_base64cp::W14Mut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("headroom_wave14_base64_cp_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_w15_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<W15Case>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_headroom_wave15_jq_cron_w5100_contract", seed, budget), w15_gen(), |case: W15Case| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "w15_k0".into(), 1 => "w15_k1".into(), 2 => "w15_k2".into(), 3 => "w15_k3".into(), 4 => "w15_k4".into(), 5 => "w15_k5".into(), 6 => "w15_k6".into(), 7 => "w15_k7".into(), 8 => "w15_k8".into(), 9 => "w15_k9".into(), 10 => "w15_k10".into(), _ => "w15_k11".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wave15_jq_cron::run_w15_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wave15_jq_cron::w15_witness_case());
+    let modes = crate::wave15_jq_cron::W15_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wave15_jq_cron::run_w15(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wave15_jq_cron::run_w15(c, crate::wave15_jq_cron::W15Mut::Clean),
+            crate::wave15_jq_cron::run_w15(c, crate::wave15_jq_cron::W15Mut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("headroom_wave15_jq_cron_w5100_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_wsu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
