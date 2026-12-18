@@ -107,6 +107,31 @@ check("profile: extracts symbol/cycles forms",
 check("profile: non-dict -> []", G.extract_profile_hotspots(42) == [])
 check("profile: empty dict -> []", G.extract_profile_hotspots({}) == [])
 
+# A2-1618: a real a2prof summary uses `functions[].flat_cycles`; the
+# mark_windows top lists are the same cycles in another view and must not be
+# counted again.  Older hotspot-shaped exports keep going through the walker.
+a2prof = G.extract_profile_hotspots({
+    "cpu_model": "65C02", "cycles": 400,
+    "functions": [{"name": "aux.b04:crc16", "flat_cycles": 100,
+                   "cum_cycles": 120, "calls": 7},
+                  {"name": "aux.b04:memcpy", "flat_cycles": 300}],
+    "mark_windows": [{"kernel": 0,
+                      "top_functions": [{"name": "crc16", "cycles": 100}]}],
+})
+check("a2prof: functions flat_cycles read",
+      {h["symbol"]: h["cycles"] for h in a2prof} ==
+      {"crc16": 100, "memcpy": 300})
+check("a2prof: aux context prefix stripped, kernel kept",
+      G.profile_symbol("aux.b11:expand_into") == "expand_into"
+      and G.profile_symbol("lc.main:copy") == "lc.main:copy")
+check("a2prof: mark_windows not double counted", len(a2prof) == 2)
+win_only = G.extract_profile_hotspots({"mark_windows": [
+    {"kernel": 0, "top_functions": [{"name": "__mulsi3", "cycles": 40}]},
+    {"kernel": 1, "top_functions": [{"name": "__mulsi3", "cycles": 60}]}]})
+check("a2prof: window fallback kept as window rows",
+      win_only == [{"symbol": "__mulsi3", "cycles": 40},
+                   {"symbol": "__mulsi3", "cycles": 60}])
+
 binaries = {
     "httpget": {"kind": "lld-map", "symbols": [
         {"symbol": "chip_dns", "size": 0x40, "addr": "900"},
@@ -129,6 +154,25 @@ check("agg: offload top is json/crypto/dns class",
       G.OFFLOAD_CATEGORIES)
 check("agg: libmaux top present",
       len(report["recommendations"]["libmaux_optimization_top5"]) >= 1)
+
+# A2-1618: % cycles and the cycle-weighted table.
+# `chip_dns` holds all 777 profiled cycles; the underscores are stripped the
+# way load_profiles stores them.
+repc = G.build_report(binaries, {"bulkio": []}, ["p.json"], {"chip_dns": 777},
+                      total_cycles=777)
+csym = {r["symbol"]: r for r in repc["symbols"]}
+check("pct: symbol share", csym["chip_dns"]["cycles_pct"] == 100.0)
+check("pct: category share",
+      repc["categories"]["dns-network"]["cycles_pct"] == 100.0)
+check("pct: zero without a profile",
+      all(r["cycles_pct"] == 0.0 for r in report["symbols"]))
+check("cycle-weighted table built",
+      [r["symbol"] for r in repc["cycle_weighted_top15"]][:1] == ["chip_dns"])
+check("cycle-weighted empty without a profile",
+      G.build_report(binaries, {"bulkio": []}, [], {})["cycle_weighted_top15"] == [])
+check("profile total exposed", repc["profile_total_cycles"] == 777
+      and report["profile_total_cycles"] == 0)
+check("md: % cycles column present", "% cycles" in G.render_md(repc))
 
 raw1 = json.dumps(report, sort_keys=True, indent=2) + "\n"
 report2 = G.build_report(binaries, {"bulkio": []}, ["p.json"], {"chip_dns": 777})

@@ -1,0 +1,63 @@
+# A2-1618: cross-binary coprocessor-offload workload (10 mark windows).
+# Staged at /root/a1618-coproc.msh and run as `msh /root/a1618-coproc.msh`
+# by scripts/test-a1618-mame.sh.
+#
+# Windows are mark pairs: an odd mark (2k+1) opens window k and the next even
+# mark (2k+2) closes it (docs/profiling.md, a2prof).  mkmark is the A2-947
+# profiling fixture (tests/prof/mkmark.c): the card's `poke` refuses main
+# memory (apps/maux/mem_core.h), so no shipped tool can drop a mark from an
+# msh script.
+#
+#   1 ->  2   rgrep -c w1k            regex search, 1 KiB words fixture
+#   3 ->  4   bsort w1k               in-memory sort, 1 KiB
+#   5 ->  6   awk count loop          interpreter over 1 KiB
+#   7 ->  8   tar -cf                  ustar header + block write path
+#   9 -> 10   tar -tf                  ustar header checksum + read path
+#  11 -> 12   sha256sum r4k            software SHA-256 over 4 KiB
+#  13 -> 14   cksum r4k + w1k          per-byte CRC family (release tool)
+#  15 -> 16   lsx -l /tmp              readdir + stat formatting
+#  17 -> 18   df                       VFS zone/inode counters
+#  19 -> 20   diff w1k w1k2            line diff (release tool)
+#
+# Every window redirects to /tmp (a real VFS write, disclosed): the console
+# ring keeps only the newest characters and a console-heavy window would
+# swamp the tool being measured.  Substitutions against the dispatch list
+# (`grep`, `sort`, `tar`, `sha256sum`, `cksum`, `awk`, `diff`, `ls`/`df`)
+# are documented in docs/architecture/coproc-offload-plan.md: this card
+# ships rgrep/bsort/lsx and a release cksum/diff, and the release tools have
+# no ELF in this tree so their windows carry no tool symbols.
+echo A1618-START
+ps
+sync
+mkmark 1
+rgrep -c e /tmp/w1k.txt >/tmp/a1618-w0.txt
+mkmark 2
+mkmark 3
+bsort /tmp/w1k.txt >/tmp/a1618-w1.txt
+mkmark 4
+mkmark 5
+awk '/e/ { n++ } END { print n }' /tmp/w1k.txt >/tmp/a1618-w2.txt
+mkmark 6
+mkmark 7
+tar -cf /tmp/a1618-w3.tar /tmp/w1k.txt
+mkmark 8
+mkmark 9
+tar -tf /tmp/a1618-w3.tar >/tmp/a1618-w4.txt
+mkmark 10
+mkmark 11
+sha256sum /tmp/r4k.bin >/tmp/a1618-w5.txt
+mkmark 12
+mkmark 13
+cksum /tmp/r4k.bin /tmp/w1k.txt >/tmp/a1618-w6.txt
+mkmark 14
+mkmark 15
+lsx -l /tmp >/tmp/a1618-w7.txt
+mkmark 16
+mkmark 17
+df >/tmp/a1618-w8.txt
+mkmark 18
+mkmark 19
+diff /tmp/w1k.txt /tmp/w1k2.txt >/tmp/a1618-w9.txt
+mkmark 20
+echo A1618-DONE
+sync
