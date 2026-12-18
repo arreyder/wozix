@@ -59,6 +59,12 @@
 #define DP_RDN     0xE7B9u
 #define DP_OUT     0xE7BAu /* 8 */
 #define DP_SEED    0xE7D0u /* 4: CRC_SEED register (A2-1683), clear of DP_OUT */
+#define DP_LANECFG 0xE7D4u /* A2-1688 lane config */
+#define DP_SEED1   0xE7D5u /* 4: lane 1 seed */
+#define DP_OUT1    0xE7D9u /* 4: lane 1 result */
+#define CELL_AD_A  0xE7E0u /* 2: Adler A */
+#define CELL_AD_B  0xE7E2u /* 2: Adler B */
+#define CELL_ADLR  0xE7E4u /* 4: packed Adler A|B<<16 */
 
 #define CRC_T0 0x0C00u
 #define CRC_T1 0x0D00u
@@ -113,7 +119,9 @@ static void bench_mem_init(void)
 
 enum {
     L_SKIP = 0, L_DONE, L_LOOP, L_LOAD, L_NEXT, L_SK1, L_SK2, L_POLL,
-    L_RD, L_FIN
+    L_RD, L_FIN,
+    /* A2-1688 Adler/dual */
+    L_A1, L_A2, L_A3, L_B1, L_B2, L_B3
 };
 
 /* Y = first-piece length (1..255), `pages` extra 256-byte pieces,
@@ -289,6 +297,114 @@ static int emit_crc32(asmt *a, uint16_t base, uint16_t proc, uint16_t pages,
     return a_finish(a);
 }
 
+/* Long-body prologue: the routine's end is beyond the 8-bit branch reach,
+ * so the "nothing to do" exit is an absolute JMP. */
+static void emit_prologue_jmp(asmt *a, uint16_t base, uint16_t proc,
+                              uint16_t pages, uint16_t first)
+{
+    a_imm(a, 0xC0, 0x00);                     /* CPY #0 */
+    a_branch(a, 0xD0, L_SKIP, base);          /* BNE skip */
+    a_abs(a, 0xCE, pages);                    /* DEC pages */
+    a_branch(a, 0x10, L_SKIP, base);          /* BPL skip */
+    a_absl(a, 0x4C, L_DONE, 0, base);         /* JMP done */
+    a_lbl(a, L_SKIP, base);
+    a_raw(a, 0x98);                           /* TYA */
+    a_imm(a, 0x49, 0xFF);                     /* EOR #$FF */
+    a_raw(a, 0x1A);                           /* INC A */
+    a_abs(a, 0x8D, first);                    /* STA first */
+    a_abs(a, 0xAD, proc);                     /* LDA proc */
+    a_raw(a, 0x38);                           /* SEC */
+    a_abs(a, 0xED, first);                    /* SBC first */
+    a_absl(a, 0x8D, L_LOAD, 1, base);         /* STA load+1 */
+    a_abs(a, 0xAD, (uint16_t)(proc + 1u));
+    a_imm(a, 0xE9, 0x00);
+    a_absl(a, 0x8D, L_LOAD, 2, base);         /* STA load+2 */
+}
+
+/* A2-1688: 16-bit add-reduce for Adler (C = carry out of the add). */
+static void emit_adler_reduce(asmt *a, uint16_t base, uint16_t cell,
+                              int cmp_id, int ok_id)
+{
+    a_branch(a, 0x90, cmp_id, base);            /* BCC cmp */
+    a_raw(a, 0x18);                             /* CLC */
+    a_abs(a, 0xAD, cell);                       /* LDA cell_lo */
+    a_imm(a, 0x69, 0x0F);                       /* ADC #15 (65536-65521) */
+    a_abs(a, 0x8D, cell);                       /* STA cell_lo */
+    a_abs(a, 0xAD, (uint16_t)(cell + 1u));
+    a_imm(a, 0x69, 0x00);
+    a_abs(a, 0x8D, (uint16_t)(cell + 1u));
+    a_absl(a, 0x4C, ok_id, 0, base);            /* JMP ok */
+    a_lbl(a, cmp_id, base);
+    a_abs(a, 0xAD, (uint16_t)(cell + 1u));
+    a_imm(a, 0xC9, 0xFF);                       /* CMP #$FF */
+    a_branch(a, 0x90, ok_id, base);
+    a_abs(a, 0xAD, cell);
+    a_imm(a, 0xC9, 0xF1);                       /* CMP #$F1 */
+    a_branch(a, 0x90, ok_id, base);
+    a_abs(a, 0xAD, cell);
+    a_raw(a, 0x38);                             /* SEC */
+    a_imm(a, 0xE9, 0xF1);                       /* SBC #$F1 */
+    a_abs(a, 0x8D, cell);
+    a_abs(a, 0xAD, (uint16_t)(cell + 1u));
+    a_imm(a, 0xE9, 0xFF);
+    a_abs(a, 0x8D, (uint16_t)(cell + 1u));
+    a_lbl(a, ok_id, base);
+}
+
+/* Long-body epilogue: the Adler loop body exceeds the 8-bit branch reach,
+ * so the back-edges are absolute JMPs. */
+static void emit_epilogue_jmp(asmt *a, uint16_t base, uint16_t pages)
+{
+    a_raw(a, 0xE8);                          /* INX */
+    a_branch(a, 0xF0, L_NEXT, base);         /* BEQ next (X wrapped) */
+    a_absl(a, 0x4C, L_LOOP, 0, base);        /* JMP loop */
+    a_lbl(a, L_NEXT, base);
+    a_absl(a, 0xEE, L_LOAD, 2, base);        /* INC load+2 */
+    a_abs(a, 0xCE, pages);                   /* DEC pages */
+    a_branch(a, 0x30, L_DONE, base);         /* BMI done */
+    a_absl(a, 0x4C, L_LOOP, 0, base);        /* JMP loop */
+    a_lbl(a, L_DONE, base);
+    a_raw(a, 0x60);                          /* RTS */
+}
+
+/* 65C02 Adler-32: A starts 1, B 0; per byte a += byte, b += a, one
+ * conditional subtract of 65521 each. */
+static int emit_adler32(asmt *a, uint16_t base, uint16_t proc, uint16_t pages,
+                        uint16_t first, uint16_t a_cell, uint16_t b_cell)
+{
+    a_init(a);
+    emit_prologue_jmp(a, base, proc, pages, first);
+    a_imm(a, 0xA9, 0x01);
+    a_abs(a, 0x8D, a_cell);                     /* A = 1 */
+    a_imm(a, 0xA9, 0x00);
+    a_abs(a, 0x8D, (uint16_t)(a_cell + 1u));
+    a_abs(a, 0x8D, b_cell);                     /* B = 0 */
+    a_abs(a, 0x8D, (uint16_t)(b_cell + 1u));
+    a_abs(a, 0xAE, first);                      /* LDX first */
+    a_lbl(a, L_LOOP, base);
+    a_lbl(a, L_LOAD, base);
+    a_raw(a, 0xBD);                             /* LDA $FFFF,X */
+    a_raw(a, 0xFF);
+    a_raw(a, 0xFF);
+    a_raw(a, 0x18);                             /* CLC */
+    a_abs(a, 0x6D, a_cell);                     /* ADC a_lo */
+    a_abs(a, 0x8D, a_cell);                     /* STA a_lo */
+    a_abs(a, 0xAD, (uint16_t)(a_cell + 1u));
+    a_imm(a, 0x69, 0x00);
+    a_abs(a, 0x8D, (uint16_t)(a_cell + 1u));
+    emit_adler_reduce(a, base, a_cell, L_A2, L_A3);
+    a_raw(a, 0x18);                             /* B += A */
+    a_abs(a, 0xAD, b_cell);
+    a_abs(a, 0x6D, a_cell);
+    a_abs(a, 0x8D, b_cell);
+    a_abs(a, 0xAD, (uint16_t)(b_cell + 1u));
+    a_abs(a, 0x6D, (uint16_t)(a_cell + 1u));
+    a_abs(a, 0x8D, (uint16_t)(b_cell + 1u));
+    emit_adler_reduce(a, base, b_cell, L_B2, L_B3);
+    emit_epilogue_jmp(a, base, pages);
+    return a_finish(a);
+}
+
 /* ------------------------------------------------------------------ */
 /* Reducer MMIO driver                                                 */
 /* ------------------------------------------------------------------ */
@@ -304,7 +420,7 @@ static void emit_port_pair(asmt *a, uint8_t idx, uint16_t cell)
 /* Program the descriptor from the DP_* cells, START, poll STATUS through
  * the port, then burst-read DP_RDN bytes from DP_RDIDX into DP_OUT. */
 static int emit_rdc_driver(asmt *a, uint16_t base, int with_pattern,
-                           int with_seed)
+                           int with_seed, int with_lanes)
 {
     a_init(a);
     emit_port_pair(a, A2F_RDC_REG_OP, DP_OP);
@@ -325,6 +441,16 @@ static int emit_rdc_driver(asmt *a, uint16_t base, int with_pattern,
                        (uint16_t)(DP_SEED + 2u));
         emit_port_pair(a, (uint8_t)(A2F_RDC_REG_CRC_SEED + 3u),
                        (uint16_t)(DP_SEED + 3u));
+    }
+    if (with_lanes) {
+        emit_port_pair(a, A2F_RDC_REG_LANECFG, DP_LANECFG);
+        emit_port_pair(a, A2F_RDC_REG_LANE1_SEED, DP_SEED1);
+        emit_port_pair(a, (uint8_t)(A2F_RDC_REG_LANE1_SEED + 1u),
+                       (uint16_t)(DP_SEED1 + 1u));
+        emit_port_pair(a, (uint8_t)(A2F_RDC_REG_LANE1_SEED + 2u),
+                       (uint16_t)(DP_SEED1 + 2u));
+        emit_port_pair(a, (uint8_t)(A2F_RDC_REG_LANE1_SEED + 3u),
+                       (uint16_t)(DP_SEED1 + 3u));
     }
     /* CTRL | START */
     a_imm(a, 0xA9, A2F_RDC_REG_CTRL);
@@ -350,6 +476,18 @@ static int emit_rdc_driver(asmt *a, uint16_t base, int with_pattern,
     a_raw(a, 0xC8);         /* INY */
     a_abs(a, 0xCC, DP_RDN); /* CPY abs */
     a_branch(a, 0xD0, L_RD, base);
+    if (with_lanes) {
+        /* second lane result: LANE1_HASH (4 bytes) -> DP_OUT1 */
+        a_imm(a, 0xA9, (uint8_t)(A2F_RDC_REG_LANE1_HASH | A2F_RDC_IDX_AUTO));
+        a_abs(a, 0x8D, A2F_BULKIO_BASE + A2F_RDC_EXT_IDX);
+        a_imm(a, 0xA0, 0x00);
+        a_lbl(a, L_FIN, base);
+        a_abs(a, 0xAD, A2F_BULKIO_BASE + A2F_RDC_EXT_DATA);
+        a_abs(a, 0x99, DP_OUT1);
+        a_raw(a, 0xC8);
+        a_abs(a, 0xCC, DP_RDN);
+        a_branch(a, 0xD0, L_FIN, base);
+    }
     a_raw(a, 0x60);
     return a_finish(a);
 }
@@ -404,6 +542,7 @@ typedef struct {
     uint8_t  min;
     uint8_t  max;
     uint32_t crc;
+    uint32_t adler;
 } rres_t;
 
 static uint32_t cell32(uint16_t addr)
@@ -415,7 +554,7 @@ static uint32_t cell32(uint16_t addr)
 }
 
 /* op ids for the bench */
-enum { OP_SUM = 0, OP_FREQ, OP_LINES, OP_MINMAX, OP_CRC };
+enum { OP_SUM = 0, OP_FREQ, OP_LINES, OP_MINMAX, OP_CRC, OP_ADLER };
 
 static const char *op_name(int op)
 {
@@ -425,6 +564,7 @@ static const char *op_name(int op)
     case OP_LINES:  return "linecount";
     case OP_MINMAX: return "minmax";
     case OP_CRC:    return "crc32";
+    case OP_ADLER:  return "adler32";
     default:        return "?";
     }
 }
@@ -437,6 +577,7 @@ static uint8_t rdc_op_of(int op)
     case OP_LINES:  return A2F_RDC_OP_MATCH;
     case OP_MINMAX: return A2F_RDC_OP_MINMAX;
     case OP_CRC:    return A2F_RDC_OP_CRC32;
+    case OP_ADLER:  return A2F_RDC_OP_ADLER32;
     default:        return A2F_RDC_OP_SUM32;
     }
 }
@@ -473,6 +614,12 @@ static uint64_t run_sw_case(int op, uint16_t len, rres_t *out)
             return 0u;
         }
         break;
+    case OP_ADLER:
+        if (emit_adler32(&as, base, CELL_PROC, CELL_PAGES, CELL_FIRST,
+                         CELL_AD_A, CELL_AD_B) != 0) {
+            return 0u;
+        }
+        break;
     case OP_CRC:
     default:
         if (emit_crc32(&as, base, CELL_PROC, CELL_PAGES, CELL_FIRST,
@@ -499,6 +646,10 @@ static uint64_t run_sw_case(int op, uint16_t len, rres_t *out)
         out->sum = cell32(CELL_SUM);
         out->cnt = cell32(CELL_CNT);
         out->crc = cell32(CELL_CRC);
+        out->adler = (uint32_t)B.lc_hi[CELL_AD_A - LC_BASE] |
+                     ((uint32_t)B.lc_hi[CELL_AD_A - LC_BASE + 1u] << 8) |
+                     ((uint32_t)B.lc_hi[CELL_AD_B - LC_BASE] << 16) |
+                     ((uint32_t)B.lc_hi[CELL_AD_B - LC_BASE + 1u] << 24);
         out->min = B.lc_hi[CELL_MIN - LC_BASE];
         out->max = B.lc_hi[CELL_MAX - LC_BASE];
         return c;
@@ -512,10 +663,11 @@ static void run_hw_case(int op, uint8_t lanes, uint16_t len, uint64_t *wall,
     asmt as;
     uint16_t base = (uint16_t)(LC_BASE + OFF_DRIVER);
     int with_pattern = (op == OP_FREQ || op == OP_LINES);
+    int with_seed = (op == OP_ADLER);
     uint8_t rdidx;
     uint8_t rdn;
 
-    if (emit_rdc_driver(&as, base, with_pattern, 0) != 0) {
+    if (emit_rdc_driver(&as, base, with_pattern, with_seed, 0) != 0) {
         *wall = *cpu = *eng = 0u;
         return;
     }
@@ -532,6 +684,10 @@ static void run_hw_case(int op, uint8_t lanes, uint16_t len, uint64_t *wall,
         rdidx = A2F_RDC_REG_LANE_HASH;
         rdn = 4u;
     }
+    if (op == OP_ADLER) {
+        rdidx = A2F_RDC_REG_LANE_HASH;
+        rdn = 4u;
+    }
 
     bench_mem_init();
     load_stream(len);
@@ -544,6 +700,10 @@ static void run_hw_case(int op, uint8_t lanes, uint16_t len, uint64_t *wall,
     B.lc_hi[DP_LANES - LC_BASE] = lanes;
     B.lc_hi[DP_PATLEN - LC_BASE] = (uint8_t)(with_pattern ? 1u : 0u);
     B.lc_hi[DP_PAT - LC_BASE] = pat_of_op(op);
+    B.lc_hi[DP_SEED - LC_BASE] = 0x01u; /* fresh Adler */
+    B.lc_hi[DP_SEED - LC_BASE + 1u] = 0u;
+    B.lc_hi[DP_SEED - LC_BASE + 2u] = 0u;
+    B.lc_hi[DP_SEED - LC_BASE + 3u] = 0u;
     B.lc_hi[DP_CTRL - LC_BASE] = 0u;
     B.lc_hi[DP_RDIDX - LC_BASE] = rdidx;
     B.lc_hi[DP_RDN - LC_BASE] = rdn;
@@ -564,6 +724,7 @@ static void run_hw_case(int op, uint8_t lanes, uint16_t len, uint64_t *wall,
     out->min = B.lc_hi[DP_OUT - LC_BASE];
     out->max = B.lc_hi[DP_OUT - LC_BASE + 1u];
     out->crc = out->sum;
+    out->adler = out->sum;
     *err = (g_rdc.status & A2F_RDC_ST_ERR) ? 1 : 0;
 }
 
@@ -581,7 +742,7 @@ __attribute__((unused)) static void run_hw_crc_multi(uint16_t total, uint16_t wi
 
     *wall = *cpu = *eng = 0u;
     *err = 0;
-    if (emit_rdc_driver(&as, base, 0, 1) != 0) {
+    if (emit_rdc_driver(&as, base, 0, 1, 0) != 0) {
         *crc = 0u;
         return;
     }
@@ -628,6 +789,55 @@ __attribute__((unused)) static void run_hw_crc_multi(uint16_t total, uint16_t wi
     *crc = st ^ 0xFFFFFFFFu;
 }
 
+/* A2-1688: the reducer's two configurable lanes in one pass. */
+__attribute__((unused)) static void run_hw_lanes(uint8_t cfg, uint16_t len,
+                             uint64_t *wall, uint64_t *cpu, uint64_t *eng,
+                             uint32_t *crc, uint32_t *adler, int *err)
+{
+    asmt as;
+    uint16_t base = (uint16_t)(LC_BASE + OFF_DRIVER);
+
+    *wall = *cpu = *eng = 0u;
+    *err = 0;
+    if (emit_rdc_driver(&as, base, 0, 1, 1) != 0) {
+        *crc = 0u;
+        *adler = 0u;
+        return;
+    }
+    bench_mem_init();
+    load_stream(len);
+    memcpy(&B.lc_hi[OFF_DRIVER], as.buf, as.len);
+    B.lc_hi[CELL_SRC - LC_BASE] = (uint8_t)(STREAM_ADDR & 0xFFu);
+    B.lc_hi[CELL_SRC - LC_BASE + 1u] = (uint8_t)(STREAM_ADDR >> 8);
+    B.lc_hi[CELL_LEN - LC_BASE] = (uint8_t)(len & 0xFFu);
+    B.lc_hi[CELL_LEN - LC_BASE + 1u] = (uint8_t)(len >> 8);
+    B.lc_hi[DP_OP - LC_BASE] = A2F_RDC_OP_LANES;
+    B.lc_hi[DP_LANES - LC_BASE] = A2F_RDC_LANES_1;
+    B.lc_hi[DP_LANECFG - LC_BASE] = cfg;
+    B.lc_hi[DP_SEED - LC_BASE] = 0xFFu; /* CRC fresh (pre-xor) */
+    B.lc_hi[DP_SEED - LC_BASE + 1u] = 0xFFu;
+    B.lc_hi[DP_SEED - LC_BASE + 2u] = 0xFFu;
+    B.lc_hi[DP_SEED - LC_BASE + 3u] = 0xFFu;
+    B.lc_hi[DP_SEED1 - LC_BASE] = 0x01u; /* Adler fresh (A=1, B=0) */
+    B.lc_hi[DP_SEED1 - LC_BASE + 1u] = 0u;
+    B.lc_hi[DP_SEED1 - LC_BASE + 2u] = 0u;
+    B.lc_hi[DP_SEED1 - LC_BASE + 3u] = 0u;
+    B.lc_hi[DP_CTRL - LC_BASE] = 0u;
+    B.lc_hi[DP_RDIDX - LC_BASE] = A2F_RDC_REG_LANE_HASH;
+    B.lc_hi[DP_RDN - LC_BASE] = 4u;
+    memset(&B.lc_hi[DP_OUT - LC_BASE], 0, 8u);
+    memset(&B.lc_hi[DP_OUT1 - LC_BASE], 0, 4u);
+    cpu_init(base);
+    loader_init_regs(0u, 0u, base);
+    *wall = run_to_halt(1);
+    *cpu = B.cpu_ticks;
+    *eng = B.engine_ticks;
+    cpu_free();
+    *crc = cell32(DP_OUT);
+    *adler = cell32(DP_OUT1);
+    *err = (g_rdc.status & A2F_RDC_ST_ERR) ? 1 : 0;
+}
+
 static int results_equal(int op, const rres_t *a, const rres_t *b)
 {
     switch (op) {
@@ -636,6 +846,7 @@ static int results_equal(int op, const rres_t *a, const rres_t *b)
     case OP_LINES:  return a->cnt == b->cnt;
     case OP_MINMAX: return a->min == b->min && a->max == b->max;
     case OP_CRC:    return a->crc == b->crc;
+    case OP_ADLER:  return a->adler == b->adler;
     default:        return 0;
     }
 }

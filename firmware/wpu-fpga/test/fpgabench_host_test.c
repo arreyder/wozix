@@ -270,6 +270,11 @@ static void test_core_present(void)
     fb_check_verify(&SDKS, base, 4096u, &r, 0);
     CHECK(!r.failed, "differential verify passes at 4096 B");
 
+    /* A2-1688: dual-lane CRC32+ADLER32 self-check */
+    fb_reset(&r);
+    fb_check_dual(&SDKS, base, 256u, &r, 0);
+    CHECK(!r.failed, "dual-lane self-check passes with the card present");
+
     /* argument / error handling */
     fb_reset(&r);
     fb_check_errors(&SDKS, base, &r);
@@ -289,6 +294,9 @@ static void test_core_absent(void)
     fb_reset(&r);
     fb_check_verify(&SDKS, base, 256u, &r, 0);
     CHECK(!r.failed, "software-only verify passes");
+    fb_reset(&r);
+    fb_check_dual(&SDKS, base, 256u, &r, 0);
+    CHECK(!r.failed, "software-only dual-lane self-check passes");
     run_reduce_sizes(base);
 }
 

@@ -54,11 +54,11 @@ match and min/max do.
 |---|---|---|---|
 | 0x00 | `ID` | RO | 0x52 |
 | 0x01 | `VER` | RO | 0x10 |
-| 0x02 | `CAPS` | RO | HIST, SUM32, MINMAX, MATCH, CRC32, FNV1A, SEED, LANES |
+| 0x02 | `CAPS` | RO | HIST, SUM32, MINMAX, MATCH, CRC32, FNV1A, SEED, LANES (0xFF) |
 | 0x03 | `CTRL` | W | START, ABORT, IRQ_EN, LC_EN, SRC_AUX |
 | 0x04 | `STATUS` | RO | BUSY, DONE, ERR, CLAMP, IRQ, ABORTED, ACTIVE[5:4] |
 | 0x05 | `ERRCODE` | RO | OP/LEN/RANGE/LC/LANES/GEOM |
-| 0x06 | `OP` | W | HIST/SUM32/MINMAX/MATCH/CRC32/FNV1A |
+| 0x06 | `OP` | W | HIST/SUM32/MINMAX/MATCH/CRC32/FNV1A/ADLER32/LANES |
 | 0x07 | `LANES` | W | 0 = 1, 1 = 2, 2 = 4 |
 | 0x08/09 | `SRC_LO/HI` | W | stream start |
 | 0x0A/0B | `LEN_LO/HI` | W | byte count (1..0xFFFF, clamped to the space) |
@@ -78,7 +78,11 @@ match and min/max do.
 | 0x37/3B | `TOTAL_MINIDX/MAXIDX` | RO | first occurrence, merged |
 | 0x3F | `TOTAL_MATCH` | RO | merged, 4 bytes |
 | 0x43 | `IRQ_ACK` | W | write 1 clears STATUS.IRQ |
-| 0x44..47 | `CRC_SEED` | RW | 32-bit LE CRC-32 running state (A2-1683) |
+| 0x44..47 | `CRC_SEED` | RW | 32-bit LE lane-0 running state (A2-1683) |
+| 0x48 | `LANECFG` | W | lane 0 mode (bits 0..3), lane 1 mode (bits 4..7) (A2-1688) |
+| 0x49 | `CAPS2` | RO | ADLER32, XOR32, DUAL (A2-1688) |
+| 0x4A..4D | `LANE1_SEED` | RW | 32-bit LE lane-1 seed (A2-1688) |
+| 0x4E..51 | `LANE1_HASH` | RO | 32-bit LE lane-1 result (A2-1688) |
 
 Multi-byte values are little-endian over consecutive indices, so the
 driver sets `EXT_IDX | 0x80` once and bursts `EXT_DATA` reads.
@@ -195,6 +199,33 @@ HW columns are the best lane count (4 for freq/linecount/minmax, any for
 sum32/crc32, which are bus-bound); `hw_eng` is 4,374 engine cycles at
 4,096 B and `hw_cpu` 188–252 for the MMIO setup + poll.  The same
 `N*` fits as the bench above: every measured size wins.
+
+### A2-1688 configurable streaming lanes
+
+`LANECFG` selects two independent algorithms that run over the same 4 KiB
+window in **one pass** (mode: 0 off, 1 CRC32, 2 ADLER32, 3 XOR32, 4
+FNV1A32).  Lane 0 uses `CRC_SEED` and reports at `LANE_HASH`; lane 1 uses
+`LANE1_SEED` and reports at `LANE1_HASH`.  `OP = ADLER32` runs a single
+seeded Adler-32 (result at `LANE_HASH`), and `OP = LANES` runs the
+configured pair.  `CAPS2` advertises ADLER32/XOR32/DUAL; a card without it
+reads 0 and the SDK falls back to two 65C02 passes.  The per-byte engine
+cost is the slower of the two lane costs (CRC/XOR/FNV 1, Adler 2), divided
+by the SIMD `LANES` count, so a dual CRC32+ADLER32 pass costs no more than
+the Adler lane alone.
+
+`a2fpga_emu65_reducer_test.c` measures the 65C02 software baseline
+(two separate passes for the dual case) against the reducer (one pass):
+
+| mode | n | 65C02 SW | reducer | speedup | == zlib |
+|---|---:|---:|---:|---:|:--:|
+| ADLER32 | 4096 | 362,960 | 8,750 | 41.48× | yes |
+| ADLER32 | 8192 | 725,899 | 17,198 | 42.21× | yes |
+| CRC32+ADLER32 | 4096 | 604,982 | 8,899 | 67.98× | yes |
+| CRC32+ADLER32 | 8192 | 1,209,809 | 17,347 | 69.74× | yes |
+
+Fabric delta (12k expansion): the second lane's state/adder is ~180 LUT +
+40 FF plus the 8-byte LANECFG/seed register file; the ALU is shared, so the
+dual-lane build stays inside the existing 12k lane budget.
 
 ### A2-1683 multi-window seeded CRC32
 

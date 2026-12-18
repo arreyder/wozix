@@ -56,7 +56,8 @@ enum {
     FB_CMD_STATUS,
     FB_CMD_BULKIO,
     FB_CMD_REDUCE,
-    FB_CMD_VERIFY
+    FB_CMD_VERIFY,
+    FB_CMD_DUAL
 };
 
 typedef struct {
@@ -107,6 +108,8 @@ static inline int fb_parse_args(int argc, char **argv, fb_args_t *a)
             a->cmd = FB_CMD_REDUCE;
         } else if (strcmp(s, "--verify") == 0) {
             a->cmd = FB_CMD_VERIFY;
+        } else if (strcmp(s, "--dual") == 0) {
+            a->cmd = FB_CMD_DUAL;
         } else if (strcmp(s, "--no-offload") == 0) {
             a->no_offload = 1;
         } else if (strcmp(s, "--lanes") == 0) {
@@ -334,6 +337,19 @@ static inline uint32_t fb_ref_fnv1a(const a2f_sdk_t *s, uint16_t base, uint16_t 
         h = (h ^ (uint32_t)fb_ref_byte(s, (uint16_t)(base + i))) * 16777619u;
     }
     return h;
+}
+
+static inline uint32_t fb_ref_adler(const a2f_sdk_t *s, uint16_t base,
+                                    uint16_t len)
+{
+    uint32_t a = 1u;
+    uint32_t b = 0u;
+    uint16_t i;
+    for (i = 0u; i < len; i++) {
+        a = (a + (uint32_t)fb_ref_byte(s, (uint16_t)(base + i))) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return a | (b << 16);
 }
 
 /* ------------------------------------------------------------------ */
@@ -620,6 +636,45 @@ static inline void fb_check_verify(a2f_sdk_t *s, uint16_t base, uint16_t len,
     /* both paths must succeed; fb_page_ok pinned the main page.  The safe
      * guest scroll writes main only, so the aux page is not compared. */
     if (na <= 0 || nb <= 0) { r->errors++; r->failed = 1u; }
+}
+
+/* ------------------------------------------------------------------ */
+/* A2-1688: dual-lane CRC32 + ADLER32 self-check                       */
+/* ------------------------------------------------------------------ */
+
+static inline void fb_check_dual(a2f_sdk_t *s, uint16_t base, uint16_t len,
+                                 fb_result_t *r, const fb_clock_t *clk)
+{
+    a2f_sdk_t sw = *s;
+    uint32_t hc = 0u, ha = 0u, sc = 0u, sa = 0u;
+    uint32_t t0;
+    int32_t na, nb;
+    int ok;
+
+    sw.offload_disabled = 1u;
+    fb_seed(s, base, len);
+
+    t0 = fb_now(clk);
+    na = a2f_sdk_dual(s, base, len, A2F_SDK_SPACE_MAIN, 0xFFFFFFFFu, 1u,
+                      &hc, &ha);
+    nb = a2f_sdk_dual(&sw, base, len, A2F_SDK_SPACE_MAIN, 0xFFFFFFFFu, 1u,
+                      &sc, &sa);
+    r->ticks += fb_now(clk) - t0;
+    r->ops += 2u;
+    if (len == 0u) {
+        fb_note(r, na == -1 && nb == -1);
+        return;
+    }
+    if (na != 0 || nb != 0) {
+        r->errors++;
+        r->failed = 1u;
+        return;
+    }
+    fb_note(r, hc == sc && ha == sa);          /* hw == sw (65C02) */
+    /* and the pure-C reference over the same bytes */
+    fb_ref_begin(s);
+    ok = (hc == fb_ref_crc32(s, base, len) && ha == fb_ref_adler(s, base, len));
+    fb_note(r, ok);
 }
 
 /* ------------------------------------------------------------------ */

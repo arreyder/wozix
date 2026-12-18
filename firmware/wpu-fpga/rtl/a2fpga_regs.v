@@ -28,7 +28,8 @@ module a2fpga_regs #(
     parameter [7:0] BULK_CAPS = 8'h7F,
     parameter [7:0] RDC_ID = 8'h52,
     parameter [7:0] RDC_VER = 8'h10,
-    parameter [7:0] RDC_CAPS = 8'hBF
+    parameter [7:0] RDC_CAPS = 8'hFF,
+    parameter [7:0] RDC_CAPS2 = 8'h07
 ) (
     input  wire        clk,
     input  wire        reset_n,
@@ -89,6 +90,8 @@ module a2fpga_regs #(
     output reg  [7:0]  r_lane_sel,
     output reg  [7:0]  r_hist_idx,
     output reg  [31:0] r_crc_seed,  /* A2-1683: CRC-32 running state */
+    output reg  [7:0]  r_lane_cfg,  /* A2-1688: lane 0/1 modes */
+    output reg  [31:0] r_lane1_seed,
 
     /* reducer readbacks (selected lane for the per-lane group) */
     input  wire [31:0] r_total_sum,
@@ -104,6 +107,7 @@ module a2fpga_regs #(
     input  wire [31:0] r_lane_maxidx,
     input  wire [31:0] r_lane_match,
     input  wire [31:0] r_lane_hash,
+    input  wire [31:0] r_lane1_hash,
     input  wire [15:0] r_hist_bin
 );
     /* ---------------- bulkio register file ---------------- */
@@ -145,6 +149,8 @@ module a2fpga_regs #(
             r_lane_sel <= 8'b0;
             r_hist_idx <= 8'b0;
             r_crc_seed <= 32'hFFFFFFFF; /* fresh digest */
+            r_lane_cfg <= 8'b0;
+            r_lane1_seed <= 32'hFFFFFFFF;
             r_start  <= 1'b0;
             r_abort  <= 1'b0;
             saved_ramrd   <= 1'b0;
@@ -240,6 +246,11 @@ module a2fpga_regs #(
                         8'h45: r_crc_seed[15:8]  <= wdata;
                         8'h46: r_crc_seed[23:16] <= wdata;
                         8'h47: r_crc_seed[31:24] <= wdata;
+                        8'h48: r_lane_cfg <= wdata;
+                        8'h4A: r_lane1_seed[7:0]   <= wdata;
+                        8'h4B: r_lane1_seed[15:8]  <= wdata;
+                        8'h4C: r_lane1_seed[23:16] <= wdata;
+                        8'h4D: r_lane1_seed[31:24] <= wdata;
                         default: ;
                         endcase
                     end
@@ -275,6 +286,7 @@ module a2fpga_regs #(
         8'h00: ext_rdata = RDC_ID;
         8'h01: ext_rdata = RDC_VER;
         8'h02: ext_rdata = RDC_CAPS;
+        8'h49: ext_rdata = RDC_CAPS2;
         8'h04: ext_rdata = {2'b0, r_aborted, r_irq, 1'b0, r_clamp,
                             r_errcode != 8'h0, r_done, r_busy};
         8'h05: ext_rdata = r_errcode;
@@ -286,6 +298,8 @@ module a2fpga_regs #(
         8'h17: ext_rdata = r_moved[15:8];
         /* 0x44..0x47: CRC_SEED (RW, little-endian) */
         8'h44, 8'h45, 8'h46, 8'h47: ext_rdata = r_crc_seed >> (8*(ridx-8'h44));
+        8'h4A, 8'h4B, 8'h4C, 8'h4D: ext_rdata = r_lane1_seed >> (8*(ridx-8'h4A));
+        8'h4E, 8'h4F, 8'h50, 8'h51: ext_rdata = r_lane1_hash >> (8*(ridx-8'h4E));
         8'h19: ext_rdata = r_hist_bin[7:0];
         8'h1A: ext_rdata = r_hist_bin[15:8];
         /* 32-bit readbacks, little-endian over consecutive indices */

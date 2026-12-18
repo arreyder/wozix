@@ -21,7 +21,64 @@ static uint8_t op_valid(uint8_t op)
 
 static uint8_t is_hash_op(uint8_t op)
 {
-    return (op == A2F_RDC_OP_CRC32 || op == A2F_RDC_OP_FNV1A) ? 1u : 0u;
+    return (op == A2F_RDC_OP_CRC32 || op == A2F_RDC_OP_FNV1A ||
+            op == A2F_RDC_OP_ADLER32 || op == A2F_RDC_OP_LANES) ? 1u : 0u;
+}
+
+/* A2-1688: one configurable streaming lane step.  `st` is the running
+ * 32-bit lane state; CRC32's state is the final (post-xor) form, Adler's
+ * is A | B<<16. */
+static uint32_t lane_init_state(uint32_t seed, uint8_t mode)
+{
+    return (mode == A2F_RDC_LANE_CRC32) ? (seed ^ 0xFFFFFFFFu) : seed;
+}
+
+static uint32_t lane_step(uint32_t st, uint8_t mode, uint8_t b)
+{
+    switch (mode) {
+    case A2F_RDC_LANE_CRC32:
+        return a2f_crc32(st, &b, 1u);
+    case A2F_RDC_LANE_ADLER32: {
+        uint32_t a = st & 0xFFFFu;
+        uint32_t bb = (st >> 16) & 0xFFFFu;
+        a = (a + (uint32_t)b) % 65521u;
+        bb = (bb + a) % 65521u;
+        return a | (bb << 16);
+    }
+    case A2F_RDC_LANE_XOR32:
+        return st ^ (uint32_t)b;
+    case A2F_RDC_LANE_FNV1A32:
+        return (st ^ (uint32_t)b) * 16777619u;
+    default:
+        return st;
+    }
+}
+
+static uint8_t lane_mode_cost(uint8_t mode)
+{
+    switch (mode) {
+    case A2F_RDC_LANE_CRC32:   return A2F_RDC_LANE_COST_HASH;
+    case A2F_RDC_LANE_ADLER32: return A2F_RDC_LANE_COST_ADLER;
+    case A2F_RDC_LANE_XOR32:   return A2F_RDC_LANE_COST_SUM;
+    case A2F_RDC_LANE_FNV1A32: return A2F_RDC_LANE_COST_HASH;
+    default:                   return 0u;
+    }
+}
+
+uint32_t a2f_reducer_lanecfg_byte_cycles(uint8_t lane_cfg, uint8_t lanes)
+{
+    uint8_t c0 = lane_mode_cost(A2F_RDC_LANECFG0(lane_cfg));
+    uint8_t c1 = lane_mode_cost(A2F_RDC_LANECFG1(lane_cfg));
+    uint8_t cost = (c0 > c1) ? c0 : c1;
+    uint32_t per;
+    if (cost == 0u) {
+        cost = A2F_RDC_LANE_COST_SUM;
+    }
+    if (lanes == 0u) {
+        lanes = 1u;
+    }
+    per = ((uint32_t)cost + (uint32_t)lanes - 1u) / (uint32_t)lanes;
+    return (per < 1u) ? 1u : per;
 }
 
 uint8_t a2f_reducer_lane_cost(uint8_t op)
@@ -30,6 +87,8 @@ uint8_t a2f_reducer_lane_cost(uint8_t op)
     case A2F_RDC_OP_HIST:   return A2F_RDC_LANE_COST_HIST;
     case A2F_RDC_OP_MINMAX: return A2F_RDC_LANE_COST_MINMAX;
     case A2F_RDC_OP_MATCH:  return A2F_RDC_LANE_COST_MATCH;
+    case A2F_RDC_OP_ADLER32: return A2F_RDC_LANE_COST_ADLER;
+    case A2F_RDC_OP_LANES:  return A2F_RDC_LANE_COST_ADLER;
     default:                return A2F_RDC_LANE_COST_SUM;
     }
 }
@@ -113,6 +172,9 @@ int a2f_reducer_init(a2f_reducer_t *r, const a2f_bulkio_bus_t *bus)
     r->st = A2F_RDC_PH_IDLE;
     memset(r->mask, 0xFF, sizeof(r->mask));
     r->crc_seed = 0xFFFFFFFFu; /* fresh digest */
+    r->lane_cfg = 0u;
+    r->lane1_seed = 0xFFFFFFFFu;
+    r->lane1_hash = 0u;
     return 0;
 }
 
@@ -235,6 +297,13 @@ static void start_command(a2f_reducer_t *r)
         r->hash[0] = r->crc_seed ^ 0xFFFFFFFFu;
     } else if (r->op == A2F_RDC_OP_FNV1A) {
         r->hash[0] = 0x811C9DC5u;
+    } else if (r->op == A2F_RDC_OP_ADLER32) {
+        r->hash[0] = r->crc_seed; /* A | B<<16 (1 = fresh) */
+    } else if (r->op == A2F_RDC_OP_LANES) {
+        r->hash[0] = lane_init_state(r->crc_seed,
+                                     A2F_RDC_LANECFG0(r->lane_cfg));
+        r->lane1_hash = lane_init_state(r->lane1_seed,
+                                        A2F_RDC_LANECFG1(r->lane_cfg));
     }
     /* Unused lanes stay zero (the merge reads only active lanes). */
 
@@ -313,6 +382,14 @@ static void rdc_byte(a2f_reducer_t *r, uint8_t b)
     case A2F_RDC_OP_FNV1A:
         r->hash[0] = (r->hash[0] ^ b) * 16777619u;
         break;
+    case A2F_RDC_OP_ADLER32:
+        r->hash[0] = lane_step(r->hash[0], A2F_RDC_LANE_ADLER32, b);
+        break;
+    case A2F_RDC_OP_LANES:
+        r->hash[0] = lane_step(r->hash[0], A2F_RDC_LANECFG0(r->lane_cfg), b);
+        r->lane1_hash = lane_step(r->lane1_hash,
+                                  A2F_RDC_LANECFG1(r->lane_cfg), b);
+        break;
     default:
         break;
     }
@@ -359,7 +436,9 @@ static uint32_t plan_cycles(const a2f_reducer_t *r)
 {
     uint32_t c;
     uint8_t lanes = a2f_reducer_active_lanes(r);
-    uint32_t per = a2f_reducer_byte_cycles(r->op, lanes);
+    uint32_t per = (r->op == A2F_RDC_OP_LANES)
+        ? a2f_reducer_lanecfg_byte_cycles(r->lane_cfg, lanes)
+        : a2f_reducer_byte_cycles(r->op, lanes);
     uint32_t remaining = r->eff;
     uint32_t pos = 0u;
     int lc = (r->src_space == 2u || r->src_space == 3u);
@@ -612,6 +691,16 @@ static void rdc_reg_write(a2f_reducer_t *r, uint8_t idx, uint8_t v)
                       ((uint32_t)v << (8u * k));
         return;
     }
+    if (idx >= A2F_RDC_REG_LANE1_SEED && idx <= A2F_RDC_REG_LANE1_SEED_3) {
+        uint8_t k = (uint8_t)(idx - A2F_RDC_REG_LANE1_SEED);
+        r->lane1_seed = (r->lane1_seed & ~(0xFFu << (8u * k))) |
+                        ((uint32_t)v << (8u * k));
+        return;
+    }
+    if (idx == A2F_RDC_REG_LANECFG) {
+        r->lane_cfg = v;
+        return;
+    }
     if (idx == A2F_RDC_REG_ID || idx == A2F_RDC_REG_VER ||
         idx == A2F_RDC_REG_CAPS || idx == A2F_RDC_REG_STATUS ||
         idx == A2F_RDC_REG_ERRCODE || idx == A2F_RDC_REG_MOVED_LO ||
@@ -692,6 +781,8 @@ static void rdc_reg_read(const a2f_reducer_t *r, uint8_t idx, uint8_t *out)
         *out = A2F_RDC_VER;
     } else if (idx == A2F_RDC_REG_CAPS) {
         *out = caps;
+    } else if (idx == A2F_RDC_REG_CAPS2) {
+        *out = A2F_RDC_CAP2_ALL;
     } else if (idx == A2F_RDC_REG_STATUS) {
         uint8_t active = a2f_reducer_active_lanes(r);
         uint8_t code = (active == 4u) ? 2u : (active == 2u ? 1u : 0u);
@@ -704,6 +795,10 @@ static void rdc_reg_read(const a2f_reducer_t *r, uint8_t idx, uint8_t *out)
         *out = (uint8_t)(r->moved >> 8);
     } else if (idx >= A2F_RDC_REG_CRC_SEED && idx <= A2F_RDC_REG_CRC_SEED_3) {
         *out = rd32(&r->crc_seed, idx, A2F_RDC_REG_CRC_SEED);
+    } else if (idx >= A2F_RDC_REG_LANE1_SEED && idx <= A2F_RDC_REG_LANE1_SEED_3) {
+        *out = rd32(&r->lane1_seed, idx, A2F_RDC_REG_LANE1_SEED);
+    } else if (idx >= A2F_RDC_REG_LANE1_HASH && idx <= A2F_RDC_REG_LANE1_HASH_3) {
+        *out = rd32(&r->lane1_hash, idx, A2F_RDC_REG_LANE1_HASH);
     } else if (idx == A2F_RDC_REG_HIST_LO) {
         *out = (uint8_t)(r->hist[lane][r->hist_idx] & 0xFFu);
     } else if (idx == A2F_RDC_REG_HIST_HI) {
@@ -829,6 +924,8 @@ void a2f_reducer_sw_lane_run(uint8_t op, const uint8_t *buf, uint16_t len,
         out->crc = 0u;
     } else if (op == A2F_RDC_OP_FNV1A) {
         out->fnv = 0x811C9DC5u;
+    } else if (op == A2F_RDC_OP_ADLER32) {
+        out->adler = 1u; /* A = 1, B = 0 */
     }
     for (p = 0u; p < (uint32_t)len; p++) {
         if ((uint8_t)(p % lanes) != lane) {
@@ -868,10 +965,35 @@ void a2f_reducer_sw_lane_run(uint8_t op, const uint8_t *buf, uint16_t len,
             case A2F_RDC_OP_FNV1A:
                 out->fnv = (out->fnv ^ b) * 16777619u;
                 break;
+            case A2F_RDC_OP_ADLER32:
+                out->adler = lane_step(out->adler, A2F_RDC_LANE_ADLER32, b);
+                break;
             default:
                 break;
             }
         }
+    }
+}
+
+void a2f_reducer_sw_lanes_run(uint8_t lane_cfg, const uint8_t *buf,
+                              uint16_t len, uint32_t seed0, uint32_t seed1,
+                              uint32_t *out0, uint32_t *out1)
+{
+    uint8_t m0 = A2F_RDC_LANECFG0(lane_cfg);
+    uint8_t m1 = A2F_RDC_LANECFG1(lane_cfg);
+    uint32_t s0 = lane_init_state(seed0, m0);
+    uint32_t s1 = lane_init_state(seed1, m1);
+    uint32_t p;
+
+    for (p = 0u; p < (uint32_t)len; p++) {
+        s0 = lane_step(s0, m0, buf[p]);
+        s1 = lane_step(s1, m1, buf[p]);
+    }
+    if (out0 != 0) {
+        *out0 = s0;
+    }
+    if (out1 != 0) {
+        *out1 = s1;
     }
 }
 

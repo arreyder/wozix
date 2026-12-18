@@ -67,6 +67,12 @@ extern "C" {
 #define A2F_RDC_CAP_LANES  0x80u /* configurable lanes present */
 #define A2F_RDC_CAP_ALL    0xFFu
 
+/* CAPS2 bits (A2F_RDC_REG_CAPS2, A2-1688). */
+#define A2F_RDC_CAP2_ADLER32 0x01u /* standalone + lane ADLER-32 */
+#define A2F_RDC_CAP2_XOR32   0x02u /* byte-XOR 32-bit lane */
+#define A2F_RDC_CAP2_DUAL    0x04u /* concurrent two-lane streaming */
+#define A2F_RDC_CAP2_ALL     0x07u
+
 /* Ops (R_OP). */
 enum {
     A2F_RDC_OP_HIST = 0,
@@ -75,8 +81,27 @@ enum {
     A2F_RDC_OP_MATCH,
     A2F_RDC_OP_CRC32,
     A2F_RDC_OP_FNV1A,
+    A2F_RDC_OP_ADLER32, /* A2-1688: standalone seeded Adler-32 */
+    A2F_RDC_OP_LANES,   /* A2-1688: run the LANECFG lane pair in one pass */
     A2F_RDC_OP__MAX
 };
+
+/* Per-lane streaming modes (LANECFG nibbles, A2-1688).  Each lane keeps a
+ * 32-bit state: CRC32 = pre-final-xor running state, ADLER32 = A | B<<16,
+ * XOR32 = byte xor accumulated into 32 bits, FNV1A32 = the FNV-1a word. */
+enum {
+    A2F_RDC_LANE_OFF = 0,
+    A2F_RDC_LANE_CRC32,
+    A2F_RDC_LANE_ADLER32,
+    A2F_RDC_LANE_XOR32,
+    A2F_RDC_LANE_FNV1A32
+};
+
+/* LANECFG = lane 0 mode in bits 0..3, lane 1 mode in bits 4..7. */
+#define A2F_RDC_LANECFG(l0, l1) \
+    ((uint8_t)(((uint8_t)(l0) & 0x0Fu) | (uint8_t)(((uint8_t)(l1) & 0x0Fu) << 4)))
+#define A2F_RDC_LANECFG0(cfg) ((uint8_t)((cfg) & 0x0Fu))
+#define A2F_RDC_LANECFG1(cfg) ((uint8_t)(((cfg) >> 4) & 0x0Fu))
 
 /* CTRL bits. */
 #define A2F_RDC_CTRL_START  0x01u
@@ -151,8 +176,14 @@ enum {
     A2F_RDC_REG_TOTAL_MAXIDX = 0x3B,/* RO 4 */
     A2F_RDC_REG_TOTAL_MATCH = 0x3F, /* RO 4 */
     A2F_RDC_REG_IRQ_ACK = 0x43,     /* W: write 1 clears STATUS.IRQ */
-    A2F_RDC_REG_CRC_SEED = 0x44,    /* W/R 4 bytes: CRC-32 running state */
-    A2F_RDC_REG_CRC_SEED_3 = 0x47   /* 0x44..0x47, little-endian */
+    A2F_RDC_REG_CRC_SEED = 0x44,    /* W/R 4 bytes: lane-0 running state */
+    A2F_RDC_REG_CRC_SEED_3 = 0x47,  /* 0x44..0x47, little-endian */
+    A2F_RDC_REG_LANECFG = 0x48,     /* W: lane 0/1 streaming modes (A2-1688) */
+    A2F_RDC_REG_CAPS2 = 0x49,       /* RO: ADLER32/XOR32/DUAL (A2-1688) */
+    A2F_RDC_REG_LANE1_SEED = 0x4A,  /* W/R 4 bytes: lane-1 seed */
+    A2F_RDC_REG_LANE1_SEED_3 = 0x4D,
+    A2F_RDC_REG_LANE1_HASH = 0x4E,  /* RO 4 bytes: lane-1 result */
+    A2F_RDC_REG_LANE1_HASH_3 = 0x51
 };
 
 /* ------------------------------------------------------------------ */
@@ -174,6 +205,7 @@ enum {
 #define A2F_RDC_LANE_COST_MINMAX  2u /* compare + index update */
 #define A2F_RDC_LANE_COST_MATCH   2u /* window/mask compare + count */
 #define A2F_RDC_LANE_COST_HASH    1u
+#define A2F_RDC_LANE_COST_ADLER   2u /* add + two modulo reductions (A2-1688) */
 
 /* ------------------------------------------------------------------ */
 /* Model                                                               */
@@ -197,6 +229,10 @@ typedef struct {
      * 0xFFFFFFFF = a fresh digest; a caller streams windows by writing the
      * previous window's LANE_HASH ^ 0xFFFFFFFF before each START. */
     uint32_t crc_seed;
+    /* A2-1688: configurable two-lane streaming. */
+    uint8_t  lane_cfg;    /* A2F_RDC_LANECFG(lane0, lane1) */
+    uint32_t lane1_seed;  /* lane 1 seed/state input */
+    uint32_t lane1_hash;  /* lane 1 result */
     /* indexed port state */
     uint8_t  ext_idx;
     uint8_t  ext_auto;
@@ -318,6 +354,8 @@ typedef struct {
     uint32_t match;
     uint32_t crc;
     uint32_t fnv;
+    uint32_t adler;  /* A2-1688: A | B<<16 */
+    uint32_t lane1;  /* A2-1688: second lane result (LANES op) */
     uint16_t hist[256];
 } a2f_reducer_result_t;
 
@@ -335,6 +373,16 @@ void a2f_reducer_sw_lane_run(uint8_t op, const uint8_t *buf, uint16_t len,
                              uint8_t lane, uint8_t lanes,
                              const uint8_t pat[4], const uint8_t mask[4],
                              uint8_t patlen, a2f_reducer_result_t *out);
+
+/* A2-1688: the two configurable streaming lanes over a whole buffer.
+ * seed0/seed1 are the pre-xor CRC32 seeds or the A|B<<16 Adler states;
+ * the two results (lane 0 CRC32 is post-xor). */
+void a2f_reducer_sw_lanes_run(uint8_t lane_cfg, const uint8_t *buf,
+                              uint16_t len, uint32_t seed0, uint32_t seed1,
+                              uint32_t *out0, uint32_t *out1);
+
+/* Per-byte engine cost of a LANECFG pair (the slower of the two modes). */
+uint32_t a2f_reducer_lanecfg_byte_cycles(uint8_t lane_cfg, uint8_t lanes);
 
 #ifdef __cplusplus
 }

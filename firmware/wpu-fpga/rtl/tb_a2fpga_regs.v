@@ -34,8 +34,11 @@ module tb_a2fpga_regs;
     wire r_start, r_abort, r_lc_refused;
     wire [4:0] r_ctrl;
     wire [7:0] r_op, r_lanes, r_patlen, r_lane_sel, r_hist_idx;
+    wire [7:0] r_lane_cfg;
+    wire [31:0] r_lane1_seed;
     wire [15:0] r_src, r_len;
     wire [31:0] r_pat, r_mask, r_crc_seed;
+    reg [31:0] r_lane1_hash = 0;
     reg [31:0] r_total_sum = 0, r_total_minidx = 0, r_total_maxidx = 0,
         r_total_match = 0, r_lane_sum = 0, r_lane_minidx = 0,
         r_lane_maxidx = 0, r_lane_match = 0, r_lane_hash = 0;
@@ -65,14 +68,16 @@ module tb_a2fpga_regs;
         .r_lanes(r_lanes), .r_src(r_src), .r_len(r_len),
         .r_patlen(r_patlen), .r_pat(r_pat), .r_mask(r_mask),
         .r_lane_sel(r_lane_sel), .r_hist_idx(r_hist_idx),
-        .r_crc_seed(r_crc_seed),
+        .r_crc_seed(r_crc_seed), .r_lane_cfg(r_lane_cfg),
+        .r_lane1_seed(r_lane1_seed),
         .r_total_sum(r_total_sum), .r_total_min(r_total_min),
         .r_total_max(r_total_max), .r_total_minidx(r_total_minidx),
         .r_total_maxidx(r_total_maxidx), .r_total_match(r_total_match),
         .r_lane_sum(r_lane_sum), .r_lane_min(r_lane_min),
         .r_lane_max(r_lane_max), .r_lane_minidx(r_lane_minidx),
         .r_lane_maxidx(r_lane_maxidx), .r_lane_match(r_lane_match),
-        .r_lane_hash(r_lane_hash), .r_hist_bin(r_hist_bin)
+        .r_lane_hash(r_lane_hash), .r_lane1_hash(r_lane1_hash),
+        .r_hist_bin(r_hist_bin)
     );
 
     always #5 clk = ~clk;
@@ -210,6 +215,30 @@ module tb_a2fpga_regs;
         bus_write(4'hC, 8'h47);
         bus_read(4'hD, got);
         expect(8'h12, "CRC_SEED byte 3");
+
+        /* A2-1688: CAPS2 and the lane config. */
+        bus_write(4'hC, 8'h49);
+        bus_read(4'hD, got);
+        expect(8'h07, "reducer CAPS2");
+        bus_write(4'hC, 8'h48); /* LANECFG */
+        bus_write(4'hD, 8'h21); /* lane0 CRC32, lane1 ADLER32 */
+        if (r_lane_cfg !== 8'h21) begin
+            fails = fails + 1;
+            $display("FAIL LANECFG write");
+        end else begin
+            $display("ok   LANECFG write");
+        end
+        bus_write(4'hC, 8'h4A); /* LANE1_SEED */
+        bus_write(4'hD, 8'h01);
+        bus_write(4'hD, 8'h00);
+        bus_write(4'hD, 8'h00);
+        bus_write(4'hD, 8'h00);
+        if (r_lane1_seed !== 32'h00000001) begin
+            fails = fails + 1;
+            $display("FAIL LANE1_SEED write");
+        end else begin
+            $display("ok   LANE1_SEED write");
+        end
 
         if (fails == 0) begin
             $display("tb_a2fpga_regs: PASS");

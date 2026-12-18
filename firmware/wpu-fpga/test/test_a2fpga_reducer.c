@@ -489,10 +489,11 @@ static void test_aux_lc_sources(void)
 static void test_refusals(void)
 {
     hw_reset(0u, 0u, 0u);
-    configure(7u, A2F_RDC_LANES_1, 0x2000u, 16u, 1u, 0u);
+    configure((uint8_t)A2F_RDC_OP__MAX, A2F_RDC_LANES_1, 0x2000u, 16u, 1u,
+              0u);
     CHECK((g_rdc.status & A2F_RDC_ST_ERR) != 0u &&
               g_rdc.errcode == A2F_RDC_ERR_OP,
-          "op 7 -> ERR_OP");
+          "op __MAX -> ERR_OP");
 
     hw_reset(0u, 0u, 0u);
     configure(A2F_RDC_OP_SUM32, 3u, 0x2000u, 16u, 1u, 0u);
@@ -766,10 +767,108 @@ static void test_crc_seed(void)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* A2-1688: configurable two-lane streaming                            */
+/* ------------------------------------------------------------------ */
+
+static void write32(uint8_t idx, uint32_t v)
+{
+    port_w(idx, (uint8_t)(v & 0xFFu));
+    port_w((uint8_t)(idx + 1u), (uint8_t)((v >> 8) & 0xFFu));
+    port_w((uint8_t)(idx + 2u), (uint8_t)((v >> 16) & 0xFFu));
+    port_w((uint8_t)(idx + 3u), (uint8_t)((v >> 24) & 0xFFu));
+}
+
+static void run_lanes(uint16_t addr, uint16_t len, uint8_t cfg, uint32_t s0,
+                      uint32_t s1)
+{
+    port_w(A2F_RDC_REG_OP, A2F_RDC_OP_LANES);
+    port_w(A2F_RDC_REG_LANES, A2F_RDC_LANES_1);
+    port_w(A2F_RDC_REG_LANECFG, cfg);
+    write32(A2F_RDC_REG_CRC_SEED, s0);
+    write32(A2F_RDC_REG_LANE1_SEED, s1);
+    port_w(A2F_RDC_REG_SRC_LO, (uint8_t)(addr & 0xFFu));
+    port_w(A2F_RDC_REG_SRC_HI, (uint8_t)(addr >> 8));
+    port_w(A2F_RDC_REG_LEN_LO, (uint8_t)(len & 0xFFu));
+    port_w(A2F_RDC_REG_LEN_HI, (uint8_t)(len >> 8));
+    port_w(A2F_RDC_REG_CTRL, A2F_RDC_CTRL_START);
+    run();
+}
+
+static void test_lanes_config(void)
+{
+    uint16_t addr = 0x4000u;
+    uint16_t len = 1024u;
+    uint32_t exp0, exp1;
+    uint8_t cfg;
+
+    hw_reset(0u, 0u, 0u);
+    CHECK(port_r(A2F_RDC_REG_CAPS2) == A2F_RDC_CAP2_ALL, "CAPS2 advertises lanes");
+
+    cfg = A2F_RDC_LANECFG(A2F_RDC_LANE_CRC32, A2F_RDC_LANE_ADLER32);
+    port_w(A2F_RDC_REG_LANECFG, cfg);
+    CHECK(g_rdc.lane_cfg == cfg, "LANECFG write");
+    write32(A2F_RDC_REG_LANE1_SEED, 0x12345678u);
+    CHECK(port_r32(A2F_RDC_REG_LANE1_SEED) == 0x12345678u,
+          "LANE1_SEED round-trip");
+
+    /* Standalone seeded ADLER32 vs the oracle. */
+    hw_reset(0u, 0u, 0u);
+    load_stream_main(addr, len, 0u);
+    write32(A2F_RDC_REG_CRC_SEED, 1u); /* A = 1, B = 0 */
+    port_w(A2F_RDC_REG_OP, A2F_RDC_OP_ADLER32);
+    port_w(A2F_RDC_REG_LANES, A2F_RDC_LANES_1);
+    port_w(A2F_RDC_REG_SRC_LO, (uint8_t)(addr & 0xFFu));
+    port_w(A2F_RDC_REG_SRC_HI, (uint8_t)(addr >> 8));
+    port_w(A2F_RDC_REG_LEN_LO, (uint8_t)(len & 0xFFu));
+    port_w(A2F_RDC_REG_LEN_HI, (uint8_t)(len >> 8));
+    port_w(A2F_RDC_REG_CTRL, A2F_RDC_CTRL_START);
+    run();
+    CHECK((g_rdc.status & A2F_RDC_ST_ERR) == 0u, "ADLER32 completes");
+    {
+        a2f_reducer_result_t r;
+        a2f_reducer_sw_run(A2F_RDC_OP_ADLER32, stream_buf(addr), len, kpat,
+                           kmask_exact, 1u, &r);
+        CHECK(port_r32(A2F_RDC_REG_LANE_HASH) == r.adler,
+              "ADLER32 == whole-stream oracle");
+    }
+
+    /* Dual CRC32 + ADLER32 in one pass. */
+    hw_reset(0u, 0u, 0u);
+    load_stream_main(addr, len, 0u);
+    run_lanes(addr, len, cfg, 0xFFFFFFFFu, 1u);
+    CHECK((g_rdc.status & A2F_RDC_ST_ERR) == 0u, "dual lanes complete");
+    a2f_reducer_sw_lanes_run(cfg, stream_buf(addr), len, 0xFFFFFFFFu, 1u,
+                             &exp0, &exp1);
+    CHECK(port_r32(A2F_RDC_REG_LANE_HASH) == exp0, "dual lane0 CRC32");
+    CHECK(port_r32(A2F_RDC_REG_LANE1_HASH) == exp1, "dual lane1 ADLER32");
+
+    /* A second pair: XOR32 + FNV1A32. */
+    cfg = A2F_RDC_LANECFG(A2F_RDC_LANE_XOR32, A2F_RDC_LANE_FNV1A32);
+    hw_reset(0u, 0u, 0u);
+    load_stream_main(addr, len, 0u);
+    run_lanes(addr, len, cfg, 0u, 0x811C9DC5u);
+    CHECK((g_rdc.status & A2F_RDC_ST_ERR) == 0u, "xor/fnv lanes complete");
+    a2f_reducer_sw_lanes_run(cfg, stream_buf(addr), len, 0u, 0x811C9DC5u,
+                             &exp0, &exp1);
+    CHECK(port_r32(A2F_RDC_REG_LANE_HASH) == exp0, "dual lane0 XOR32");
+    CHECK(port_r32(A2F_RDC_REG_LANE1_HASH) == exp1, "dual lane1 FNV1A32");
+
+    /* The lane cost model follows the slower lane. */
+    CHECK(a2f_reducer_lanecfg_byte_cycles(cfg, 1u) ==
+              A2F_RDC_LANE_COST_HASH,
+          "XOR+FNV cost = 1");
+    CHECK(a2f_reducer_lanecfg_byte_cycles(
+              A2F_RDC_LANECFG(A2F_RDC_LANE_CRC32, A2F_RDC_LANE_ADLER32),
+              1u) == A2F_RDC_LANE_COST_ADLER,
+          "CRC+ADLER cost = 2");
+}
+
 int main(void)
 {
     test_identity_port();
     test_crc_seed();
+    test_lanes_config();
     test_ops_matrix();
     test_match_patterns();
     test_aux_lc_sources();

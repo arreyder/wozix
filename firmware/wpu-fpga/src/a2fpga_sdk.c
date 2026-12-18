@@ -418,6 +418,60 @@ int a2f_sdk_sw_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
     return a2f_sdk_sw_crc32_seed(s, addr, len, space, 0xFFFFFFFFu, out);
 }
 
+int a2f_sdk_sw_adler32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                            a2f_sdk_space_t space, uint32_t seed,
+                            uint32_t *out)
+{
+    uint32_t a = seed & 0xFFFFu;
+    uint32_t b = (seed >> 16) & 0xFFFFu;
+    uint16_t i;
+    uint8_t saved_rd;
+
+    if (s == 0 || s->io == 0 || out == 0) {
+        return -1;
+    }
+    saved_rd = (uint8_t)((sdk_rd(s, A2F_BULKIO_SW_RDRAMRD) & 0x80u) ? 1u : 0u);
+    for (i = 0u; i < len; i++) {
+        a = (a + (uint32_t)sdk_stream_byte(s, addr, i, space)) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    *out = a | (b << 16);
+    sdk_set_ramrd(s, saved_rd);
+    return 0;
+}
+
+int a2f_sdk_sw_dual(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                    a2f_sdk_space_t space, uint32_t seed_crc,
+                    uint32_t seed_adler, uint32_t *crc_out,
+                    uint32_t *adler_out)
+{
+    uint32_t crc = seed_crc; /* pre-final-xor running state */
+    uint32_t a = seed_adler & 0xFFFFu;
+    uint32_t b = (seed_adler >> 16) & 0xFFFFu;
+    uint16_t i;
+    uint8_t saved_rd;
+
+    if (s == 0 || s->io == 0 || crc_out == 0 || adler_out == 0) {
+        return -1;
+    }
+    saved_rd = (uint8_t)((sdk_rd(s, A2F_BULKIO_SW_RDRAMRD) & 0x80u) ? 1u : 0u);
+    for (i = 0u; i < len; i++) {
+        uint8_t v = sdk_stream_byte(s, addr, i, space);
+        uint8_t k;
+        crc ^= v;
+        for (k = 0u; k < 8u; k++) {
+            crc = (crc >> 1) ^
+                  (0xEDB88320u & (uint32_t)(0u - (crc & 1u)));
+        }
+        a = (a + (uint32_t)v) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    *crc_out = crc ^ 0xFFFFFFFFu;
+    *adler_out = a | (b << 16);
+    sdk_set_ramrd(s, saved_rd);
+    return 0;
+}
+
 int a2f_sdk_sw_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                      a2f_sdk_space_t space, uint32_t *out)
 {
@@ -585,6 +639,50 @@ static int sdk_hw_reducer(a2f_sdk_t *s, uint8_t op, uint8_t lanes,
     return -1;
 }
 
+/* A2-1688: two configurable streaming lanes in one pass. */
+static int sdk_hw_lanes(a2f_sdk_t *s, uint8_t cfg, uint16_t addr, uint16_t len,
+                        a2f_sdk_space_t space, uint32_t seed0, uint32_t seed1,
+                        uint32_t *out0, uint32_t *out1)
+{
+    uint16_t guard;
+    uint8_t ctrl = 0u;
+    uint8_t k;
+
+    if (space == A2F_SDK_SPACE_AUX) {
+        ctrl |= A2F_RDC_CTRL_SRC_AUX;
+    } else if (space == A2F_SDK_SPACE_LC1) {
+        ctrl |= A2F_RDC_CTRL_LC_EN;
+    }
+    sdk_rdc_write(s, A2F_RDC_REG_OP, A2F_RDC_OP_LANES);
+    sdk_rdc_write(s, A2F_RDC_REG_LANES, A2F_RDC_LANES_1);
+    sdk_rdc_write(s, A2F_RDC_REG_LANECFG, cfg);
+    for (k = 0u; k < 4u; k++) {
+        sdk_rdc_write(s, (uint8_t)(A2F_RDC_REG_CRC_SEED + k),
+                      (uint8_t)((seed0 >> (8u * k)) & 0xFFu));
+        sdk_rdc_write(s, (uint8_t)(A2F_RDC_REG_LANE1_SEED + k),
+                      (uint8_t)((seed1 >> (8u * k)) & 0xFFu));
+    }
+    sdk_rdc_write(s, A2F_RDC_REG_SRC_LO, (uint8_t)(addr & 0xFFu));
+    sdk_rdc_write(s, A2F_RDC_REG_SRC_HI, (uint8_t)(addr >> 8));
+    sdk_rdc_write(s, A2F_RDC_REG_LEN_LO, (uint8_t)(len & 0xFFu));
+    sdk_rdc_write(s, A2F_RDC_REG_LEN_HI, (uint8_t)(len >> 8));
+    sdk_rdc_write(s, A2F_RDC_REG_CTRL, ctrl);
+    sdk_rdc_write(s, A2F_RDC_REG_CTRL, (uint8_t)(ctrl | A2F_RDC_CTRL_START));
+    for (guard = 0u; guard < 0x4000u; guard++) {
+        uint8_t st = sdk_rdc_read(s, A2F_RDC_REG_STATUS);
+        if ((st & A2F_RDC_ST_BUSY) == 0u) {
+            uint8_t err = sdk_rdc_read(s, A2F_RDC_REG_ERRCODE);
+            if (err != A2F_RDC_ERR_NONE) {
+                return -1;
+            }
+            *out0 = sdk_rdc_read32(s, A2F_RDC_REG_LANE_HASH);
+            *out1 = sdk_rdc_read32(s, A2F_RDC_REG_LANE1_HASH);
+            return 0;
+        }
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------------ */
 /* High-level policy wrappers                                          */
 /* ------------------------------------------------------------------ */
@@ -710,12 +808,14 @@ int a2f_sdk_hist_bin(a2f_sdk_t *s, uint16_t addr, uint16_t len,
 int a2f_sdk_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                   a2f_sdk_space_t space, uint32_t *out)
 {
+    uint32_t fresh = 0xFFFFFFFFu; /* write it: CRC_SEED persists across ops */
+
     if (s == 0 || s->io == 0 || out == 0 || len == 0u) {
         return -1;
     }
     if (a2f_sdk_hw_ok(s, s->min_hash, len) && s->reducer_present) {
         if (sdk_hw_reducer(s, A2F_RDC_OP_CRC32, A2F_RDC_LANES_1, addr, len,
-                           space, 0, 0, 1u, 0u, 0) == 0) {
+                           space, 0, 0, 1u, 0u, &fresh) == 0) {
             *out = sdk_rdc_read32(s, A2F_RDC_REG_LANE_HASH);
             return 0;
         }
@@ -737,6 +837,47 @@ int a2f_sdk_crc32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
         }
     }
     return a2f_sdk_sw_crc32_seed(s, addr, len, space, seed, out);
+}
+
+int a2f_sdk_adler32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                         a2f_sdk_space_t space, uint32_t seed, uint32_t *out)
+{
+    if (s == 0 || s->io == 0 || out == 0 || len == 0u) {
+        return -1;
+    }
+    if (a2f_sdk_hw_ok(s, s->min_hash, len) && s->reducer_present) {
+        if (sdk_hw_reducer(s, A2F_RDC_OP_ADLER32, A2F_RDC_LANES_1, addr, len,
+                           space, 0, 0, 1u, 0u, &seed) == 0) {
+            *out = sdk_rdc_read32(s, A2F_RDC_REG_LANE_HASH);
+            return 0;
+        }
+    }
+    return a2f_sdk_sw_adler32_seed(s, addr, len, space, seed, out);
+}
+
+int a2f_sdk_adler32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                    a2f_sdk_space_t space, uint32_t *out)
+{
+    return a2f_sdk_adler32_seed(s, addr, len, space, 1u, out);
+}
+
+int a2f_sdk_dual(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                 a2f_sdk_space_t space, uint32_t seed_crc,
+                 uint32_t seed_adler, uint32_t *crc_out, uint32_t *adler_out)
+{
+    uint8_t cfg = A2F_RDC_LANECFG(A2F_RDC_LANE_CRC32, A2F_RDC_LANE_ADLER32);
+
+    if (s == 0 || s->io == 0 || crc_out == 0 || adler_out == 0 || len == 0u) {
+        return -1;
+    }
+    if (a2f_sdk_hw_ok(s, s->min_hash, len) && s->reducer_present) {
+        if (sdk_hw_lanes(s, cfg, addr, len, space, seed_crc, seed_adler,
+                         crc_out, adler_out) == 0) {
+            return 0;
+        }
+    }
+    return a2f_sdk_sw_dual(s, addr, len, space, seed_crc, seed_adler,
+                           crc_out, adler_out);
 }
 
 int a2f_sdk_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,

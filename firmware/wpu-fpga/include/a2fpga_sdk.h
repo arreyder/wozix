@@ -154,6 +154,21 @@ int a2f_sdk_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
  * stores the window's final CRC, or -1 on bad arguments. */
 int a2f_sdk_crc32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                        a2f_sdk_space_t space, uint32_t seed, uint32_t *out);
+
+/* A2-1688: seeded Adler-32 (the reducer's ADLER32 op).  `seed` is
+ * A | B<<16; 1 starts a fresh digest.  Returns 0/-1. */
+int a2f_sdk_adler32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                    a2f_sdk_space_t space, uint32_t *out);
+int a2f_sdk_adler32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                         a2f_sdk_space_t space, uint32_t seed, uint32_t *out);
+
+/* A2-1688: two configurable streaming lanes in ONE pass.  Lane 0 runs
+ * CRC-32 (seed_crc is the pre-xor state) and lane 1 runs Adler-32
+ * (seed_adler is A|B<<16).  Stores the CRC in *crc_out and the Adler in
+ * *adler_out.  Returns 0/-1. */
+int a2f_sdk_dual(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                 a2f_sdk_space_t space, uint32_t seed_crc,
+                 uint32_t seed_adler, uint32_t *crc_out, uint32_t *adler_out);
 int a2f_sdk_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                   a2f_sdk_space_t space, uint32_t *out);
 
@@ -181,6 +196,13 @@ int a2f_sdk_sw_crc32(a2f_sdk_t *s, uint16_t addr, uint16_t len,
 int a2f_sdk_sw_crc32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                           a2f_sdk_space_t space, uint32_t seed,
                           uint32_t *out);
+int a2f_sdk_sw_adler32_seed(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                            a2f_sdk_space_t space, uint32_t seed,
+                            uint32_t *out);
+int a2f_sdk_sw_dual(a2f_sdk_t *s, uint16_t addr, uint16_t len,
+                    a2f_sdk_space_t space, uint32_t seed_crc,
+                    uint32_t seed_adler, uint32_t *crc_out,
+                    uint32_t *adler_out);
 int a2f_sdk_sw_fnv1a(a2f_sdk_t *s, uint16_t addr, uint16_t len,
                      a2f_sdk_space_t space, uint32_t *out);
 

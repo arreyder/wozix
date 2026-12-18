@@ -1,0 +1,21 @@
+# A2-1688: one-boot smoke of /bin/fpgabench (configurable lanes) + /bin/crc32
+# on the stock Enhanced //e.
+#
+# Staged at /root/a21688.msh and typed as one command
+# (`msh /root/a21688.msh`), with sync + shutdown inside it.  Every check
+# appends its exit code and output to /root/a21688.log, so the HOST reads
+# the result off the booted volume (a2minix cat /root/a21688.log).
+echo A21688-START > /root/a21688.log
+fpgabench -h >> /root/a21688.log 2>&1
+echo A21688-HELP-RC=$? >> /root/a21688.log
+fpgabench --status >> /root/a21688.log 2>&1
+echo A21688-STATUS-RC=$? >> /root/a21688.log
+fpgabench --dual >> /root/a21688.log 2>&1
+echo A21688-DUAL-RC=$? >> /root/a21688.log
+fpgabench --verify --no-offload >> /root/a21688.log 2>&1
+echo A21688-VERIFY-RC=$? >> /root/a21688.log
+crc32 /bin/fpgabench >> /root/a21688.log 2>&1
+echo A21688-CRC32-RC=$? >> /root/a21688.log
+echo A21688-DONE >> /root/a21688.log
+sync
+shutdown

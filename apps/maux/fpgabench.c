@@ -54,6 +54,7 @@ static void usage(void)
     printf("  --bulkio      fill/copy/overlap/scroll self-check + ticks\n");
     printf("  --reduce      sum32/minmax/match/hist/CRC32/FNV1a self-check\n");
     printf("  --verify      differential: offload vs 65C02 software\n");
+    printf("  --dual        dual-lane CRC32+ADLER32 vs software\n");
     printf("  --no-offload  force the 65C02 software path\n");
     printf("  --lanes N     reducer lanes (default: card default)\n");
     printf("env: WOZIX_NO_OFFLOAD=1 or WOZIX_OFFLOAD=0 forces software\n");
@@ -138,6 +139,11 @@ int main(int argc, char **argv)
         fb_reset(&r);
         fb_check_reduce(&sdk, base, FB_GUEST_LEN, &r, &clk);
         rc |= print_result("reduce", &r);
+    } else if (args.cmd == FB_CMD_DUAL) {
+        fb_result_t r;
+        fb_reset(&r);
+        fb_check_dual(&sdk, base, FB_GUEST_LEN, &r, &clk);
+        rc |= print_result("dual", &r);
     } else if (args.cmd == FB_CMD_VERIFY) {
         fb_result_t r;
         fb_reset(&r);

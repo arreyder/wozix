@@ -53,6 +53,26 @@ static inline uint32_t crc32_sw_final(uint32_t state)
     return state ^ 0xFFFFFFFFu;
 }
 
+/* Adler-32 (RFC 1950): A starts at 1, B at 0; the state is A | B<<16.
+ * This is the reducer's A2F_RDC_OP_ADLER32 / LANE_ADLER32 (A2-1688). */
+static inline uint32_t adler32_sw_update(uint32_t state, const uint8_t *p,
+                                         uint32_t n)
+{
+    uint32_t a = state & 0xFFFFu;
+    uint32_t b = (state >> 16) & 0xFFFFu;
+    uint32_t i;
+    for (i = 0u; i < n; i++) {
+        a = (a + (uint32_t)p[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return a | (b << 16);
+}
+
+static inline uint32_t adler32_sw(const uint8_t *p, uint32_t n)
+{
+    return adler32_sw_update(1u, p, n);
+}
+
 /* GF(2) matrix times vector. */
 static inline uint32_t crc32_gf2_times(const uint32_t *mat, uint32_t vec)
 {

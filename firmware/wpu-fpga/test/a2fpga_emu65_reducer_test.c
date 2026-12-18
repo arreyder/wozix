@@ -69,6 +69,77 @@ static void test_crc_multi_window(void)
     }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* A2-1688: configurable-lane ADLER32 / dual CRC32+ADLER32 A/B          */
+/* ------------------------------------------------------------------ */
+
+static int lane_failures;
+
+static void test_lanes_ab(void)
+{
+    static const struct {
+        uint16_t n;
+        uint32_t crc;
+        uint32_t adler;
+    } cases[] = {
+        { 4096u, 0x994D9B11u, 0x1C22F73Du },
+        { 8192u, 0xF8D456F3u, 0xE010EE88u },
+    };
+    size_t c;
+
+    bh_default_dev = &g_rdc_dev;
+    printf("\nconfigurable lanes (A2-1688):\n");
+    printf("op          n     sw_cyc   hw_wall  hw_cpu  hw_eng  speedup  eq\n");
+    for (c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        rres_t swr;
+        uint64_t sw = run_sw_case(OP_ADLER, cases[c].n, &swr);
+        uint64_t hw3[3];
+        rres_t hwr;
+        int err = 0;
+        int ok;
+        run_hw_case(OP_ADLER, A2F_RDC_LANES_1, cases[c].n, &hw3[0], &hw3[1],
+                    &hw3[2], &hwr, &err);
+        ok = !err && hwr.adler == swr.adler && hwr.adler == cases[c].adler;
+        if (!ok) {
+            lane_failures++;
+        }
+        printf("%-10s %5u %8llu %9llu %7llu %7llu %7.2fx  %s\n", "adler32",
+               cases[c].n, (unsigned long long)sw,
+               (unsigned long long)hw3[0], (unsigned long long)hw3[1],
+               (unsigned long long)hw3[2],
+               hw3[0] ? (double)sw / (double)hw3[0] : 0.0,
+               ok ? "yes" : "NO");
+    }
+    for (c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        rres_t cr;
+        rres_t ar;
+        uint64_t sw_c = run_sw_case(OP_CRC, cases[c].n, &cr);
+        uint64_t sw_a = run_sw_case(OP_ADLER, cases[c].n, &ar);
+        uint64_t sw = sw_c + sw_a; /* two 65C02 passes */
+        uint64_t hw3[3];
+        uint32_t hw_crc = 0u;
+        uint32_t hw_adler = 0u;
+        int err = 0;
+        int ok;
+        run_hw_lanes(A2F_RDC_LANECFG(A2F_RDC_LANE_CRC32,
+                                     A2F_RDC_LANE_ADLER32),
+                     cases[c].n, &hw3[0], &hw3[1], &hw3[2], &hw_crc, &hw_adler,
+                     &err);
+        ok = !err && hw_crc == cr.crc && hw_adler == ar.adler &&
+             hw_crc == cases[c].crc && hw_adler == cases[c].adler;
+        if (!ok) {
+            lane_failures++;
+        }
+        printf("%-10s %5u %8llu %9llu %7llu %7llu %7.2fx  %s\n",
+               "dual c+a", cases[c].n, (unsigned long long)sw,
+               (unsigned long long)hw3[0], (unsigned long long)hw3[1],
+               (unsigned long long)hw3[2],
+               hw3[0] ? (double)sw / (double)hw3[0] : 0.0,
+               ok ? "yes" : "NO");
+    }
+}
+
 int main(void)
 {
     int failures = 0;
@@ -129,6 +200,8 @@ int main(void)
 
     test_crc_multi_window();
     failures += multi_failures;
+    test_lanes_ab();
+    failures += lane_failures;
 
     if (failures != 0) {
         fprintf(stderr, "a2fpga_emu65_reducer_test: FAIL (%d/%d rows)\n",

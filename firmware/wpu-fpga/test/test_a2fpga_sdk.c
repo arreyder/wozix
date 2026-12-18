@@ -651,6 +651,66 @@ static void test_crc32_seed(void)
                              0xFFFFFFFFu, 0) == -1, "seed NULL out rejected");
 }
 
+static void test_adler_and_dual(void)
+{
+    uint16_t len = 1024u;
+    uint32_t hw_adler, sw_adler, hw_crc, hw_adler2, sw_crc, sw_adler2;
+    uint32_t one_crc;
+
+    /* Hardware ADLER32 + dual lane. */
+    hw_reset(0u, 0u);
+    load_stream(0x4000u, len, 0);
+    a2f_sdk_init(&SDKS, &SDKI);
+    CHECK(a2f_sdk_adler32(&SDKS, 0x4000u, len, A2F_SDK_SPACE_MAIN,
+                          &hw_adler) == 0, "HW adler32");
+    CHECK(a2f_sdk_crc32(&SDKS, 0x4000u, len, A2F_SDK_SPACE_MAIN,
+                        &one_crc) == 0, "HW crc32");
+    CHECK(a2f_sdk_dual(&SDKS, 0x4000u, len, A2F_SDK_SPACE_MAIN, 0xFFFFFFFFu,
+                       1u, &hw_crc, &hw_adler2) == 0, "HW dual");
+    CHECK(hw_crc == one_crc, "dual lane0 == a2f_sdk_crc32");
+    CHECK(hw_adler2 == hw_adler, "dual lane1 == a2f_sdk_adler32");
+
+    /* Software path over the same stream. */
+    hw_reset(0u, 0u);
+    H.no_card = 1;
+    load_stream(0x4000u, len, 0);
+    a2f_sdk_init(&SDKS, &SDKI);
+    CHECK(a2f_sdk_adler32(&SDKS, 0x4000u, len, A2F_SDK_SPACE_MAIN,
+                          &sw_adler) == 0, "SW adler32");
+    CHECK(a2f_sdk_dual(&SDKS, 0x4000u, len, A2F_SDK_SPACE_MAIN, 0xFFFFFFFFu,
+                       1u, &sw_crc, &sw_adler2) == 0, "SW dual");
+    CHECK(sw_adler == hw_adler, "adler HW == SW");
+    CHECK(sw_crc == hw_crc && sw_adler2 == hw_adler2, "dual HW == SW");
+
+    /* --no-offload. */
+    hw_reset(0u, 0u);
+    load_stream(0x4000u, len, 0);
+    a2f_sdk_init(&SDKS, &SDKI);
+    SDKS.offload_disabled = 1u;
+    CHECK(a2f_sdk_dual(&SDKS, 0x4000u, len, A2F_SDK_SPACE_MAIN, 0xFFFFFFFFu,
+                       1u, &sw_crc, &sw_adler2) == 0, "noff dual");
+    CHECK(sw_crc == hw_crc && sw_adler2 == hw_adler2, "noff dual == HW");
+
+    /* Seeded ADLER streaming across two windows. */
+    hw_reset(0u, 0u);
+    load_stream(0x4000u, len, 0);
+    a2f_sdk_init(&SDKS, &SDKI);
+    {
+        uint32_t a1 = 0u, a2 = 0u;
+        CHECK(a2f_sdk_adler32_seed(&SDKS, 0x4000u, 512u, A2F_SDK_SPACE_MAIN,
+                                   1u, &a1) == 0, "adler window 0");
+        CHECK(a2f_sdk_adler32_seed(&SDKS, 0x4200u, 512u, A2F_SDK_SPACE_MAIN,
+                                   a1, &a2) == 0, "adler window 1");
+        CHECK(a2 == hw_adler, "seeded adler windows == one-shot");
+    }
+
+    /* Argument errors. */
+    CHECK(a2f_sdk_adler32_seed(&SDKS, 0x4000u, 0u, A2F_SDK_SPACE_MAIN, 1u,
+                               &sw_adler) == -1, "adler len 0 rejected");
+    CHECK(a2f_sdk_dual(&SDKS, 0x4000u, 8u, A2F_SDK_SPACE_MAIN, 0u, 0u, 0,
+                       &sw_adler2) == -1, "dual NULL out rejected");
+}
+
 static void test_sw_helpers(void)
 {
     uint32_t sum = 0u;
@@ -697,6 +757,7 @@ int main(void)
     test_reducer_equivalence();
     test_gating_and_refusals();
     test_crc32_seed();
+    test_adler_and_dual();
     test_sw_helpers();
     printf("sdk: %d checks, %d failures\n", checks, failures);
     if (failures == 0) {

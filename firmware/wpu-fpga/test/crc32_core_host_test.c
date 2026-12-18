@@ -100,6 +100,29 @@ int main(void)
         }
     }
 
+    /* A2-1688: Adler-32 zlib anchors + seeded multi-window streaming. */
+    CHECK(adler32_sw((const uint8_t *)"123456789", 9u) == 0x091E01DEu,
+          "Adler-32(\"123456789\") == zlib 0x091E01DE");
+    CHECK(adler32_sw(buf, 8192u) == 0x6CCFF0E2u,
+          "Adler-32(8192-byte buffer) == zlib 0x6CCFF0E2");
+    {
+        static const uint32_t wins[] = { 512u, 1024u, 4096u, 1000u, 333u,
+                                         4096u, 1223u, 16u };
+        size_t w;
+        for (w = 0u; w < sizeof(wins) / sizeof(wins[0]); w++) {
+            uint32_t st = 1u;
+            uint32_t off = 0u;
+            uint32_t n = wins[w];
+            while (off < 8192u) {
+                uint32_t take = (off + n > 8192u) ? (8192u - off) : n;
+                st = adler32_sw_update(st, buf + off, take);
+                off += take;
+            }
+            CHECK(st == adler32_sw(buf, 8192u),
+                  "multi-window seeded Adler == whole");
+        }
+    }
+
     printf("crc32_core: %d checks, %d failures\n", checks, failures);
     if (failures == 0) {
         printf("PASS\n");
