@@ -74,6 +74,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "headroom_wave15_jq_cron_w5100_contract", "headroom_wave16_cogs_spflash_blkbench_contract",
                      "msh_prefix_env_export_contract", "headroom_wave17_oz_recipe_sweep_contract",
                      "msh_bigscript_4k_buffer_contract",
+                     "msh_unified_headroom_prefix_contract", "stream_tools_cmp_strings_comm_cycle_contract",
                      "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 

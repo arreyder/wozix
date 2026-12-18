@@ -173,3 +173,5 @@ pub mod wave16_cogs_spflash;
 pub mod msh_prefix_env;
 pub mod wave17_oz_sweep;
 pub mod msh_bigscript;
+pub mod msh_unified;
+pub mod stream_tools;

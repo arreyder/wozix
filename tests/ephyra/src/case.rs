@@ -23,6 +23,8 @@
 //   wsp -> wpu_rp2350_bsp_contract          (A2-1561)
 //   uov -> wpu_pqc_uov_verify_contract
 //   e2e -> wpu_e2e_predictive_offload_contract
+//   muh -> msh_unified_headroom_prefix_contract   (A2-1765; Mpe is ROCK-160)
+//   stc -> stream_tools_cmp_strings_comm_cycle_contract (A2-1765)
 // --------------------------------------------------------------------------
 
 use ephyra::{GenExt, Source};
@@ -26567,3 +26569,143 @@ fn mutate_bs4(c: &Bs4Case, g: &mut Source) -> Bs4Case {
 }
 pub fn bs4_gen() -> impl ephyra::Gen<Value = Bs4Case> { gen_bs4.with_shrink(shrink_bs4).with_mutate(mutate_bs4).boxed() }
 pub fn bs4_shrink_candidates(c: &Bs4Case) -> Vec<Bs4Case> { let mut v = Vec::new(); let _ = shrink_bs4(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const MUH_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuhInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl MuhInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuhCase { pub inputs: Vec<MuhInput> }
+impl MuhCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > MUH_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 4 || i.p1 > 3 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 4 || i.p1 > 3 || i.p2 > 3 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 1 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn muh_witness_inputs() -> Vec<MuhInput> {
+    let mut v = Vec::new();
+    for p0 in 0..5u32 { for p1 in 0..4u32 { v.push(MuhInput::new(0, p0, p1, 0, 0)); } }
+    for p1 in 1..4u32 { for p2 in 0..4u32 { v.push(MuhInput::new(1, 0, p1, p2, 0)); } }
+    for p2 in 0..4u32 { v.push(MuhInput::new(1, 2, 3, p2, 0)); }
+    for p0 in 0..4u32 { v.push(MuhInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(MuhInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(MuhInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(MuhInput::new(5, p0, 0, 0, 0)); }
+    v
+}
+fn muh_input(g: &mut Source) -> MuhInput {
+    let k = g.int(0u32..6) as u8;
+    match k {
+        0 => MuhInput::new(k, g.int(0u32..=4), g.int(0u32..=3), 0, 0),
+        1 => MuhInput::new(k, g.int(0u32..=4), g.int(0u32..=3), g.int(0u32..=3), 0),
+        2 | 3 | 4 => MuhInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        _ => MuhInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_muh(g: &mut Source) -> MuhCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = muh_witness_inputs(); } else {
+        let n = g.int(1u32..=MUH_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(muh_input(g)); }
+    }
+    inputs.truncate(MUH_MAX_INPUTS);
+    let c = MuhCase { inputs };
+    if c.in_support() { c } else { MuhCase { inputs: muh_witness_inputs() } }
+}
+fn shrink_muh(c: &MuhCase, visitor: &mut dyn FnMut(MuhCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: MuhCase, visitor: &mut dyn FnMut(MuhCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_muh(c: &MuhCase, g: &mut Source) -> MuhCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = muh_input(g); }
+    else if m.inputs.len() < MUH_MAX_INPUTS { m.inputs.push(muh_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn muh_gen() -> impl ephyra::Gen<Value = MuhCase> { gen_muh.with_shrink(shrink_muh).with_mutate(mutate_muh).boxed() }
+pub fn muh_shrink_candidates(c: &MuhCase) -> Vec<MuhCase> { let mut v = Vec::new(); let _ = shrink_muh(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const STC_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StcInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl StcInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StcCase { pub inputs: Vec<StcInput> }
+impl StcCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > STC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 | 2 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 6 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 | 4 => { if i.p0 > 2 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn stc_witness_inputs() -> Vec<StcInput> {
+    let mut v = Vec::new();
+    for p0 in 0..6u32 { v.push(StcInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..7u32 { v.push(StcInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { v.push(StcInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(StcInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(StcInput::new(4, p0, 0, 0, 0)); }
+    v
+}
+fn stc_input(g: &mut Source) -> StcInput {
+    let k = g.int(0u32..5) as u8;
+    match k {
+        0 | 2 => StcInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        1 => StcInput::new(k, g.int(0u32..=6), 0, 0, 0),
+        _ => StcInput::new(k, g.int(0u32..=2), 0, 0, 0),
+    }
+}
+fn gen_stc(g: &mut Source) -> StcCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = stc_witness_inputs(); } else {
+        let n = g.int(1u32..=STC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(stc_input(g)); }
+    }
+    inputs.truncate(STC_MAX_INPUTS);
+    let c = StcCase { inputs };
+    if c.in_support() { c } else { StcCase { inputs: stc_witness_inputs() } }
+}
+fn shrink_stc(c: &StcCase, visitor: &mut dyn FnMut(StcCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: StcCase, visitor: &mut dyn FnMut(StcCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_stc(c: &StcCase, g: &mut Source) -> StcCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = stc_input(g); }
+    else if m.inputs.len() < STC_MAX_INPUTS { m.inputs.push(stc_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn stc_gen() -> impl ephyra::Gen<Value = StcCase> { gen_stc.with_shrink(shrink_stc).with_mutate(mutate_stc).boxed() }
+pub fn stc_shrink_candidates(c: &StcCase) -> Vec<StcCase> { let mut v = Vec::new(); let _ = shrink_stc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
