@@ -61,12 +61,19 @@ static void io_wr(void *ctx, uint8_t off, uint8_t val)
 {
     dev_t *d = (dev_t *)ctx;
     if (off == WPU_E2E_REG_CTRL && (val & WPU_E2E_CTRL_START) &&
-        (val & 0x0Fu) == WPU_E2E_OP_CRC32) {
+        ((val & 0x0Fu) == WPU_E2E_OP_CRC32 ||
+         (val & 0x0Fu) == WPU_E2E_OP_CRC32_SEEDED)) {
         uint16_t addr = (uint16_t)(d->regs[WPU_E2E_REG_A0] |
                                    ((uint16_t)d->regs[WPU_E2E_REG_A0 + 1] << 8));
         uint16_t len = (uint16_t)(d->regs[WPU_E2E_REG_B0] |
                                   ((uint16_t)d->regs[WPU_E2E_REG_B0 + 1] << 8));
-        uint32_t crc = wpu_e2e_client_sw_crc32(&d->mem[addr], len);
+        uint32_t seed = (uint32_t)d->regs[WPU_E2E_REG_R0] |
+                        ((uint32_t)d->regs[WPU_E2E_REG_R0 + 1] << 8) |
+                        ((uint32_t)d->regs[WPU_E2E_REG_R0 + 2] << 16) |
+                        ((uint32_t)d->regs[WPU_E2E_REG_R0 + 3] << 24);
+        uint32_t crc = wpu_e2e_client_sw_crc32_seeded(
+            &d->mem[addr], len,
+            (val & 0x0Fu) == WPU_E2E_OP_CRC32_SEEDED ? seed : 0u);
         d->demands++;
         d->regs[WPU_E2E_REG_R0] = (uint8_t)(crc & 0xFFu);
         d->regs[WPU_E2E_REG_R0 + 1] = (uint8_t)((crc >> 8) & 0xFFu);
@@ -151,18 +158,17 @@ static const wpupred_file_ops_t FOPS = { fs_read, fs_close };
 static void test_crc_identity(void)
 {
     static const char *s = "123456789";
-    uint32_t st = 0xFFFFFFFFu;
-    uint8_t chunk;
+    uint32_t st;
 
-    st = wpupred_crc32_update(st, (const uint8_t *)s, 9u);
-    CHECK((st ^ 0xFFFFFFFFu) == 0xCBF43926u, "update identity vector");
     CHECK(wpu_e2e_client_sw_crc32((const uint8_t *)s, 9u) == 0xCBF43926u,
           "client sw identity vector");
-    st = 0xFFFFFFFFu;
-    for (chunk = 0u; chunk < 3u; chunk++) {
-        st = wpupred_crc32_update(st, (const uint8_t *)s + chunk * 3u, 3u);
-    }
-    CHECK((st ^ 0xFFFFFFFFu) == 0xCBF43926u, "chunked update identity");
+    CHECK(wpu_e2e_client_sw_crc32_seeded((const uint8_t *)s, 9u, 0u) ==
+              0xCBF43926u,
+          "seeded reference identity vector");
+    st = wpu_e2e_client_sw_crc32_seeded((const uint8_t *)s, 3u, 0u);
+    st = wpu_e2e_client_sw_crc32_seeded((const uint8_t *)s + 3, 3u, st);
+    st = wpu_e2e_client_sw_crc32_seeded((const uint8_t *)s + 6, 3u, st);
+    CHECK(st == 0xCBF43926u, "chunked seeded identity");
 }
 
 static void test_parse(void)
@@ -172,8 +178,10 @@ static void test_parse(void)
     char *help2[] = { (char *)"wpupred", (char *)"--help" };
     char *bench[] = { (char *)"wpupred", (char *)"--bench" };
     char *bench5[] = { (char *)"wpupred", (char *)"--bench", (char *)"512" };
+    char *benchmax[] = { (char *)"wpupred", (char *)"--bench", (char *)"16384" };
     char *bench0[] = { (char *)"wpupred", (char *)"--bench", (char *)"0" };
     char *benchx[] = { (char *)"wpupred", (char *)"--bench", (char *)"99999" };
+    char *benchover[] = { (char *)"wpupred", (char *)"--bench", (char *)"16385" };
     char *benchnz[] = { (char *)"wpupred", (char *)"--bench", (char *)"8x" };
     char *files[] = { (char *)"wpupred", (char *)"--no-offload",
                       (char *)"a.txt", (char *)"b.bin" };
@@ -188,6 +196,9 @@ static void test_parse(void)
           a.bench_size == WPUPRED_BENCH_DEF, "--bench default size");
     CHECK(wpupred_parse(3, bench5, &a) == 0 && a.bench_size == 512u,
           "--bench 512");
+    CHECK(wpupred_parse(3, benchmax, &a) == 0 &&
+          a.bench_size == WPUPRED_BENCH_MAX, "--bench max accepted");
+    CHECK(wpupred_parse(3, benchover, &a) != 0, "--bench over max rejected");
     CHECK(wpupred_parse(3, bench0, &a) != 0, "--bench 0 rejected");
     CHECK(wpupred_parse(3, benchx, &a) != 0, "--bench too large rejected");
     CHECK(wpupred_parse(3, benchnz, &a) != 0, "--bench junk rejected");
@@ -251,7 +262,27 @@ static void test_bench(void)
           "bench no-offload ok");
     CHECK(pw == 0u, "bench no-offload is software");
 
+    /* multi-window bench: 8192 and 16384 stream 4 KiB windows */
     reset_dev();
+    buf = &D.mem[0x6000];
+    D.demands = 0u;
+    CHECK(wpupred_bench(&C, 8192u, buf, WPUPRED_BUF_SIZE, &crc, &pw) == 0,
+          "bench 8192 ok");
+    want = wpu_e2e_client_sw_crc32(buf, 8192u);
+    CHECK(crc == want, "bench 8192 crc matches the software oracle");
+    CHECK(pw == 1u && D.demands == 2u, "bench 8192 used two windows");
+
+    reset_dev();
+    buf = &D.mem[0x6000];
+    D.demands = 0u;
+    CHECK(wpupred_bench(&C, 16384u, buf, WPUPRED_BUF_SIZE, &crc, &pw) == 0,
+          "bench 16384 ok");
+    want = wpu_e2e_client_sw_crc32(buf, 16384u);
+    CHECK(crc == want, "bench 16384 crc matches the software oracle");
+    CHECK(pw == 1u && D.demands == 4u, "bench 16384 used four windows");
+
+    reset_dev();
+    buf = &D.mem[0x2000];
     CHECK(wpupred_bench(&C, 0u, buf, WPUPRED_BUF_SIZE, &crc, &pw) != 0,
           "bench size 0 rejected");
     CHECK(wpupred_bench(&C, WPUPRED_BUF_SIZE + 1u, buf, WPUPRED_BUF_SIZE,
@@ -262,19 +293,19 @@ static void test_bench(void)
 
 static void test_file(void)
 {
-    static uint8_t data[10000];
+    static uint8_t data[40000];
     uint8_t *buf = &D.mem[0x1000];
     uint32_t crc = 0u;
     uint32_t want;
     uint8_t pw = 9u;
     unsigned i;
+    int r;
 
     for (i = 0u; i < sizeof(data); i++) {
         data[i] = (uint8_t)(i * 7u + (i >> 4));
     }
 
-    /* a file that fits the buffer: hardware path, exact value in the
-     * window memory after the read */
+    /* one small window: the one-shot window demand */
     reset_dev();
     F.data = data;
     F.len = 1000u;
@@ -286,28 +317,55 @@ static void test_file(void)
     CHECK(pw == 1u && D.demands == 1u, "small file used the window");
     CHECK(memcmp(buf, data, 1000u) == 0, "small file read back");
 
-    /* exactly one buffer: streamed software, still the exact value */
+    /* exactly one window */
+    reset_dev();
+    F.data = data;
+    F.len = WPUPRED_WIN_SIZE;
+    F.pos = 0u;
+    D.demands = 0u;
+    CHECK(wpupred_crc_file(&C, &FOPS, &F, 1, buf, WPUPRED_BUF_SIZE, &crc,
+                           &pw) == 0, "4 KiB file ok");
+    CHECK(crc == wpu_e2e_client_sw_crc32(data, WPUPRED_WIN_SIZE),
+          "4 KiB file crc");
+    CHECK(pw == 1u && D.demands == 1u, "4 KiB file used one window");
+
+    /* multi-window inside the staging buffer: 4096 + 4096 + 1808 */
+    reset_dev();
+    F.data = data;
+    F.len = 10000u;
+    F.pos = 0u;
+    D.demands = 0u;
+    CHECK(wpupred_crc_file(&C, &FOPS, &F, 1, buf, WPUPRED_BUF_SIZE, &crc,
+                           &pw) == 0, "10 KiB file ok");
+    CHECK(crc == wpu_e2e_client_sw_crc32(data, 10000u),
+          "10 KiB file crc matches the one-shot oracle");
+    CHECK(pw == 1u && D.demands == 3u, "10 KiB file chained three windows");
+    CHECK(F.pos == 10000u, "10 KiB file fully consumed");
+
+    /* exactly the staging buffer: four windows */
     reset_dev();
     F.data = data;
     F.len = WPUPRED_BUF_SIZE;
     F.pos = 0u;
     D.demands = 0u;
     CHECK(wpupred_crc_file(&C, &FOPS, &F, 1, buf, WPUPRED_BUF_SIZE, &crc,
-                           &pw) == 0, "4 KiB file ok");
+                           &pw) == 0, "16 KiB file ok");
     CHECK(crc == wpu_e2e_client_sw_crc32(data, WPUPRED_BUF_SIZE),
-          "4 KiB file crc");
-    CHECK(pw == 0u && D.demands == 0u, "4 KiB file streamed in software");
+          "16 KiB file crc");
+    CHECK(pw == 1u && D.demands == 4u, "16 KiB file chained four windows");
 
-    /* larger than one buffer: many chunks */
+    /* larger than the buffer: chunked windows, chained across reads */
     reset_dev();
     F.data = data;
     F.len = sizeof(data);
     F.pos = 0u;
+    D.demands = 0u;
     CHECK(wpupred_crc_file(&C, &FOPS, &F, 1, buf, WPUPRED_BUF_SIZE, &crc,
-                           &pw) == 0, "large file ok");
+                           &pw) == 0, "40 KB file ok");
     CHECK(crc == wpu_e2e_client_sw_crc32(data, (uint16_t)sizeof(data)),
-          "large file crc matches the one-shot oracle");
-    CHECK(pw == 0u && F.pos == sizeof(data), "large file fully consumed");
+          "40 KB file crc matches the one-shot oracle");
+    CHECK(pw == 1u && D.demands == 10u, "40 KB file chained ten windows");
+    CHECK(F.pos == sizeof(data), "40 KB file fully consumed");
 
     /* empty file is the standard zero */
     reset_dev();
@@ -328,12 +386,43 @@ static void test_file(void)
                            &pw) == -2, "read error surfaces");
     F.error = 0;
 
+    /* bypass and absent card: chained software, same value, no demand */
+    reset_dev();
+    D.env_no = "1";
+    CHECK(wpu_e2e_client_init(&C, &IO) == 0, "reinit bypass");
+    F.data = data;
+    F.len = 10000u;
+    F.pos = 0u;
+    D.demands = 0u;
+    r = wpupred_crc_file(&C, &FOPS, &F, 1, buf, WPUPRED_BUF_SIZE, &crc, &pw);
+    CHECK(r == 0 && crc == wpu_e2e_client_sw_crc32(data, 10000u),
+          "bypass multi-window crc");
+    CHECK(pw == 0u && D.demands == 0u, "bypass multi-window is software");
+    D.env_no = NULL;
+
+    reset_dev();
+    D.absent = 1;
+    CHECK(wpu_e2e_client_init(&C, &IO) == 0, "reinit absent");
+    F.data = data;
+    F.len = 10000u;
+    F.pos = 0u;
+    D.demands = 0u;
+    r = wpupred_crc_file(&C, &FOPS, &F, 1, buf, WPUPRED_BUF_SIZE, &crc, &pw);
+    CHECK(r == 0 && crc == wpu_e2e_client_sw_crc32(data, 10000u),
+          "absent multi-window crc");
+    CHECK(pw == 0u && D.demands == 0u, "absent multi-window is software");
+    D.absent = 0;
+
+    /* bad arguments */
+    reset_dev();
     CHECK(wpupred_crc_file(NULL, &FOPS, &F, 1, buf, WPUPRED_BUF_SIZE, &crc,
                            &pw) != 0, "NULL client rejected");
     CHECK(wpupred_crc_file(&C, NULL, &F, 1, buf, WPUPRED_BUF_SIZE, &crc,
                            &pw) != 0, "NULL ops rejected");
     CHECK(wpupred_crc_file(&C, &FOPS, &F, 1, NULL, WPUPRED_BUF_SIZE, &crc,
                            &pw) != 0, "NULL buffer rejected");
+    CHECK(wpupred_crc_file(&C, &FOPS, &F, 1, buf, 512u, &crc, &pw) != 0,
+          "cap below one window rejected");
 }
 
 static void test_timeout_fallback(void)
@@ -345,9 +434,9 @@ static void test_timeout_fallback(void)
 
     reset_dev();
     D.never_ready = 1;
-    wpupred_fill_pattern(buf, 512u, 0xA21670u);
-    want = wpu_e2e_client_sw_crc32(buf, 512u);
-    CHECK(wpupred_bench(&C, 512u, buf, WPUPRED_BUF_SIZE, &crc, &pw) == 0,
+    wpupred_fill_pattern(buf, 8192u, 0xA21670u);
+    want = wpu_e2e_client_sw_crc32(buf, 8192u);
+    CHECK(wpupred_bench(&C, 8192u, buf, WPUPRED_BUF_SIZE, &crc, &pw) == 0,
           "bench timeout ok");
     CHECK(crc == want && pw == 0u, "bench timeout falls back with same value");
     CHECK(C.last_polls == WPU_E2E_CLIENT_POLL_LIMIT,

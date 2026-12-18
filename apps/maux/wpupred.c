@@ -6,7 +6,8 @@
  *  --no-offload    force the 65C02 software path (same as the
  *                  WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 environment)
  *  --bench [size]  CRC32 a deterministic synthetic buffer
- *                  (default 4096, maximum 8192)
+ *                  (default 4096, maximum 16384; larger buffers
+ *                  stream the same 4 KiB predictive windows as files)
  *  file...         CRC32 each file; the result is the standard IEEE
  *                  reflected CRC32 (init/xorout 0xFFFFFFFF)
  *
@@ -72,7 +73,7 @@ static void usage(FILE *out)
     fputs("  --no-offload    force the 65C02 software path "
           "(also WOZIX_NO_OFFLOAD=1)\n", out);
     fputs("  --bench [size]  CRC32 a synthetic buffer "
-          "(default 4096, max 8192)\n", out);
+          "(default 4096, max 16384)\n", out);
     fputs("  file...         CRC32 each file (standard IEEE CRC32)\n\n", out);
     fputs("Output: \"<crc32>  <path>  <name>\" with path hw, hw-cached "
           "or sw.\n", out);

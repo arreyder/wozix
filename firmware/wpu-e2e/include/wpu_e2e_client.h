@@ -42,6 +42,10 @@ extern "C" {
 #define WPU_E2E_STATUS_READY 0x80u
 #define WPU_E2E_CTRL_START   0x80u
 #define WPU_E2E_OP_CRC32     0x0Au /* A2-1665 E2E demand op */
+#define WPU_E2E_OP_CRC32_SEEDED 0x0Bu /* A2-1685: running-digest demand;
+                                         the seed is written to R0..R3
+                                         before CTRL, the new running
+                                         digest is read back from R0..R3 */
 #define WPU_E2E_CTRL_CACHED  0x40u /* readback: served from the cache */
 
 /* Bounded poll budget: the caller pays this many window reads before
@@ -88,6 +92,19 @@ int wpu_e2e_client_ready(const wpu_e2e_client_t *c);
 int wpu_e2e_client_crc32(wpu_e2e_client_t *c, uint16_t addr, uint16_t len,
                          uint32_t *out);
 
+/* Chained/seeded CRC32 (A2-1685): `seed` is the finalized digest of the
+ * bytes before this range (zlib crc32(seed, buf, len) semantics, 0 =
+ * fresh). A multi-window stream chains 4 KiB windows with this call so
+ * window N+1 can be prefetched while the caller consumes window N. The
+ * window carries the op 0x0B with the seed in R0..R3. */
+int wpu_e2e_client_crc32_seeded(wpu_e2e_client_t *c, uint16_t addr,
+                                uint16_t len, uint32_t seed, uint32_t *out);
+
+/* Seeded variant over a caller pointer (see crc32_buf). */
+int wpu_e2e_client_crc32_buf_seeded(wpu_e2e_client_t *c, const uint8_t *p,
+                                    uint16_t len, uint32_t seed,
+                                    uint32_t *out);
+
 /* CRC32 over a caller pointer; the software path reads the pointer
  * directly and the hardware path maps it through `addr_of` (or casts
  * it, which is the 65C02 layout). */
@@ -96,6 +113,12 @@ int wpu_e2e_client_crc32_buf(wpu_e2e_client_t *c, const uint8_t *p,
 
 /* Freestanding standard CRC32 reference (same value as both paths). */
 uint32_t wpu_e2e_client_sw_crc32(const uint8_t *p, uint16_t len);
+
+/* Seeded freestanding reference: crc32(seed, p, len) with the standard
+ * init/xorout applied around the running state, so chained calls equal
+ * one call over the concatenation. */
+uint32_t wpu_e2e_client_sw_crc32_seeded(const uint8_t *p, uint16_t len,
+                                        uint32_t seed);
 
 /* Exact-value BYPASS rule, NULL-safe. 1 = offload allowed. */
 int wpu_e2e_client_offload_enabled(const char *no_offload,

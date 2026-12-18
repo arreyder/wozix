@@ -254,7 +254,54 @@ writes and 512-byte sequential scans, with an independent
   distinct: **63 checks, `serve_mismatches == 0`**, reproducible x2
   plain + ASan/UBSan.
 
-## 12. Evidence
+## 12. Multi-window chained CRC32 (A2-1685)
+
+The window demand is now *seeded*: op **0x0B** carries the running digest
+in R0..R3 (written by the guest before the CTRL strobe) and returns the
+new running digest in R0..R3. On the wire it is
+`crc32(seed, buf, len)` with the zlib convention (0 = fresh), so a
+stream of windows chains into one IEEE CRC32 without the guest ever
+doing CRC math:
+
+* `wpu_e2e_client_crc32_seeded()` / `..._buf_seeded()` use the window
+  when ready (op 0x0B) and otherwise the seeded software recurrence
+  `seed ^ 0xFFFFFFFF -> byte loop -> ^ 0xFFFFFFFF`;
+* the simulator device answers op 0x0B by combining the coherent
+  per-window digests from the predictor cache
+  (`wpu_snoop_crc32_combine`) starting from the guest's seed, so a
+  precomputed window serves the chained demand and a miss recomputes
+  from current memory;
+* the worker policy is the same one `wpu_e2e_bridge_crc32()` uses;
+  `test_wpu_e2e_bridge.c` now proves eight 4 KiB windows chained with
+  at least seven served from prefetch and `serve_mismatches == 0`.
+
+The matched 65C02 A/B (`make -C firmware/wpu-e2e bench`, vrEmu6502 +
+a2emu65 cross-check, reproducible x2 plain + ASan/UBSan) scans each
+4 KiB window (which makes the observer speculate the NEXT window) and
+demands its seeded digest:
+
+| size | software cycles | multi-window cycles | speedup | hits | misses | stale | oracle |
+|---:|---:|---:|---:|---:|---:|---:|:--|
+| 4 KiB | 1,622,876 | 164,217 | 9.883x | 0 | 1 | 0 | match |
+| 8 KiB | 3,243,127 | 328,402 | 9.875x | 1 | 1 | 0 | match |
+| 16 KiB | 6,483,629 | 660,867 | 9.811x | 3 | 1 | 0 | match |
+| 32 KiB | 12,962,432 | 1,317,607 | 9.838x | 7 | 1 | 0 | match |
+
+The first window of a stream is always the one miss (only NEXT blocks
+are speculated); every later window is served from the precomputed
+digest, and every value equals `wpu_pred_digest_sw()` of current memory.
+The a2emu65 cross-check runs the software image on both engines and
+agrees exactly (1 KiB: 406,223 = 406,223 cycles).
+
+`/bin/wpupred` now streams files and `--bench` buffers in these 4 KiB
+windows: the guest touches a window (cheap app-side reads that drive
+the observer) and then demands its seeded digest with the running seed.
+Build: **14,453 B**, `__heap_start = 0x83E0` -> **15,136 B** of
+soft-stack room; 0-warning `mos-maux-clang -Os -Wall -Wextra -Werror`;
+89 host checks (multi-window files up to 40 KB, chained-seed parity
+against the one-shot IEEE CRC32, bypass/absent/timeout fallbacks).
+
+## 13. Evidence
 
 * `firmware/wpu-e2e/include/wpu_e2e_bridge.h`, `src/wpu_e2e_bridge.c` —
   the bridge + hint/coherence contract.

@@ -285,6 +285,42 @@ static void test_crc_chained_and_policy(void)
     }
 }
 
+/* A2-1685: multi-window 4 KiB prefetch. Scanning window N makes the
+ * classifier speculate window N+1; the chained CRC32 demand for N+1 is
+ * then served from the precomputed digest and the running value equals
+ * a one-shot CRC of the whole prefix. */
+static void test_multiwindow_prefetch(void)
+{
+    const uint16_t base = 0x2000u;
+    const uint16_t win = 4096u;
+    const unsigned nwin = 8u; /* 32 KiB */
+    uint32_t crc = 0u;
+    uint32_t ref;
+    uint16_t w;
+    uint32_t hits0;
+
+    fresh(base, (uint16_t)(nwin * win));
+    wpu_e2e_bridge_set_block(&br, win);
+    hits0 = br.snoop.stats.chain_hits;
+    for (w = 0u; w < nwin; w++) {
+        uint16_t wa = (uint16_t)(base + w * win);
+        scan(wa, win); /* the application's scan drives speculation */
+        (void)wpu_e2e_bridge_worker(&br, 8u);
+        CHECK(wpu_e2e_bridge_crc32(&br, wa, win, 0u, &crc) == 0,
+              "mw window chained crc");
+        ref = wpu_sw_crc32_update(0xFFFFFFFFu, mem + base,
+                                  (uint16_t)((w + 1u) * win)) ^ 0xFFFFFFFFu;
+        CHECK(crc == ref, "mw running crc == prefix reference");
+    }
+    CHECK(br.snoop.stats.chain_hits > hits0, "mw window served from prefetch");
+    CHECK(br.snoop.stats.chain_hits - hits0 >= nwin - 1u,
+          "every window after the first is served from prefetch");
+    CHECK(br.stats.serve_mismatches == 0u, "no stale serve (multiwindow)");
+    ref = wpu_sw_crc32_update(0xFFFFFFFFu, mem + base,
+                              (uint16_t)(nwin * win)) ^ 0xFFFFFFFFu;
+    CHECK(crc == ref, "mw final crc == one-shot");
+}
+
 static void test_backpressure(void)
 {
     /* A long scan over many blocks without pumping fills the 8-deep
@@ -316,6 +352,7 @@ int main(void)
     test_coherence_hazards();
     test_capture_drain();
     test_crc_chained_and_policy();
+    test_multiwindow_prefetch();
     test_backpressure();
     test_bad_args();
     printf("wpu_e2e_bridge: %d checks, %d failures\n", checks, fails);

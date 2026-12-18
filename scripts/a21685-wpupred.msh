@@ -1,0 +1,19 @@
+# A2-1685 /bin/wpupred smoke: CLI, the 16 KiB bench, multi-window (>4 KiB)
+# file CRC32 and the WOZIX_NO_OFFLOAD switch. Results are written under
+# /root (persisted) and decoded by scripts/test-a21685-wpupred-mame.sh
+# from the run's disk copy. msh text is high-bit ASCII; the runner strips
+# bit 7.
+
+wpupred -h > /root/a21685-help 2>&1
+echo H=$? >> /root/a21685-s
+wpupred --bench 4096 > /root/a21685-b4096 2>&1
+echo B=$? >> /root/a21685-s
+wpupred --bench 16384 > /root/a21685-b16384 2>&1
+echo B16=$? >> /root/a21685-s
+wpupred /bin/msh > /root/a21685-msh 2>&1
+echo M=$? >> /root/a21685-s
+wpupred --no-offload /bin/msh > /root/a21685-msh-no 2>&1
+echo MN=$? >> /root/a21685-s
+wpupred /bin/wpupred > /root/a21685-self 2>&1
+echo S=$? >> /root/a21685-s
+echo A21685-DONE > /root/a21685-done

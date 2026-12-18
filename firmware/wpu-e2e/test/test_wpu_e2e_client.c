@@ -52,12 +52,21 @@ static void io_wr(void *ctx, uint8_t off, uint8_t val)
 {
     dev_t *d = (dev_t *)ctx;
     if (off == WPU_E2E_REG_CTRL && (val & WPU_E2E_CTRL_START) &&
-        (val & 0x0Fu) == WPU_E2E_OP_CRC32) {
+        ((val & 0x0Fu) == WPU_E2E_OP_CRC32 ||
+         (val & 0x0Fu) == WPU_E2E_OP_CRC32_SEEDED)) {
         uint16_t addr = (uint16_t)(d->regs[WPU_E2E_REG_A0] |
                                    ((uint16_t)d->regs[WPU_E2E_REG_A0 + 1] << 8));
         uint16_t len = (uint16_t)(d->regs[WPU_E2E_REG_B0] |
                                   ((uint16_t)d->regs[WPU_E2E_REG_B0 + 1] << 8));
-        uint32_t crc = wpu_e2e_client_sw_crc32(&d->mem[addr], len);
+        uint32_t seed = (uint32_t)d->regs[WPU_E2E_REG_R0] |
+                        ((uint32_t)d->regs[WPU_E2E_REG_R0 + 1] << 8) |
+                        ((uint32_t)d->regs[WPU_E2E_REG_R0 + 2] << 16) |
+                        ((uint32_t)d->regs[WPU_E2E_REG_R0 + 3] << 24);
+        uint32_t crc = wpu_e2e_client_sw_crc32_seeded(&d->mem[addr], len,
+                                                      (val & 0x0Fu) ==
+                                                      WPU_E2E_OP_CRC32_SEEDED
+                                                          ? seed
+                                                          : 0u);
         d->demands++;
         d->regs[WPU_E2E_REG_R0] = (uint8_t)(crc & 0xFFu);
         d->regs[WPU_E2E_REG_R0 + 1] = (uint8_t)((crc >> 8) & 0xFFu);
@@ -238,12 +247,91 @@ static void test_hostile_state(void)
           "recovery result");
 }
 
+static void test_seeded(void)
+{
+    uint32_t whole;
+    uint32_t c0 = 0u;
+    uint32_t c1 = 0u;
+    uint32_t c2 = 0u;
+    uint32_t sw0;
+    uint32_t sw1;
+    unsigned split = 100u;
+
+    reset_dev();
+    CHECK(wpu_e2e_client_init(&C, &IO) == 0, "seeded init");
+    whole = wpu_e2e_client_sw_crc32(&D.mem[0x3000], 300u);
+
+    /* the freestanding reference with seed 0 is the fresh value; the
+     * seeded recurrence chains the same way zlib's crc32 does */
+    CHECK(wpu_e2e_client_sw_crc32_seeded(&D.mem[0x3000], 300u, 0u) == whole,
+          "seeded reference with seed 0 equals fresh");
+    sw0 = wpu_e2e_client_sw_crc32_seeded(&D.mem[0x3000], split, 0u);
+    sw1 = wpu_e2e_client_sw_crc32_seeded(&D.mem[0x3000 + split],
+                                         300u - split, sw0);
+    CHECK(sw1 == whole, "software seeded chain equals one-shot");
+
+    /* hardware seeded demand, chained over two chunks */
+    CHECK(wpu_e2e_client_crc32_seeded(&C, 0x3000u, (uint16_t)split, 0u,
+                                      &c0) == 0, "hw seeded chunk 0");
+    CHECK(C.hw_used == 1u && D.demands == 1u, "hw seeded used the window");
+    CHECK(wpu_e2e_client_crc32_seeded(&C, (uint16_t)(0x3000u + split),
+                                      (uint16_t)(300u - split), c0,
+                                      &c1) == 0, "hw seeded chunk 1");
+    CHECK(c1 == whole && c0 == sw0, "hw seeded chain equals one-shot");
+    CHECK(D.demands == 2u, "two seeded demands");
+
+    /* buffer variant through the pointer mapper */
+    CHECK(wpu_e2e_client_crc32_buf_seeded(&C, &D.mem[0x3000], 300u, 0u,
+                                          &c2) == 0, "buf seeded fresh");
+    CHECK(c2 == whole, "buf seeded equals one-shot");
+
+    /* bypass falls back to the same chained value */
+    D.env_off = "0";
+    memset(&C, 0, sizeof(C));
+    CHECK(wpu_e2e_client_init(&C, &IO) == 0, "reinit bypass");
+    D.demands = 0u;
+    CHECK(wpu_e2e_client_crc32_seeded(&C, 0x3000u, (uint16_t)split, 0u,
+                                      &c0) == 0, "bypass seeded chunk 0");
+    CHECK(wpu_e2e_client_crc32_seeded(&C, (uint16_t)(0x3000u + split),
+                                      (uint16_t)(300u - split), c0,
+                                      &c1) == 0, "bypass seeded chunk 1");
+    CHECK(c1 == whole && D.demands == 0u, "bypass seeded is software, no demand");
+    D.env_off = NULL;
+
+    /* absent card also falls back to the chained software value */
+    D.absent = 1;
+    memset(&C, 0, sizeof(C));
+    CHECK(wpu_e2e_client_init(&C, &IO) == 0, "reinit absent");
+    CHECK(wpu_e2e_client_crc32_seeded(&C, 0x3000u, 300u, 0u, &c1) == 0,
+          "absent seeded");
+    CHECK(c1 == whole, "absent seeded value");
+    D.absent = 0;
+
+    /* a never-ready window times out into the seeded software path */
+    D.never_ready = 1;
+    D.regs[WPU_E2E_REG_STATUS] = 0u; /* the previous demand left READY set */
+    memset(&C, 0, sizeof(C));
+    CHECK(wpu_e2e_client_init(&C, &IO) == 0, "reinit never-ready");
+    CHECK(wpu_e2e_client_crc32_seeded(&C, 0x3000u, 300u, 0u, &c1) == 0,
+          "timeout seeded");
+    CHECK(c1 == whole && C.hw_used == 0u, "timeout seeded falls back");
+    D.never_ready = 0;
+
+    CHECK(wpu_e2e_client_crc32_seeded(NULL, 0u, 1u, 0u, &c1) != 0,
+          "NULL client rejected");
+    CHECK(wpu_e2e_client_crc32_seeded(&C, 0x3000u, 0u, 0u, &c1) != 0,
+          "zero length rejected");
+    CHECK(wpu_e2e_client_crc32_buf_seeded(&C, NULL, 1u, 0u, &c1) != 0,
+          "NULL buffer rejected");
+}
+
 int main(void)
 {
     test_probe_and_policy();
     test_hw_vs_sw_equivalence();
     test_fallbacks();
     test_hostile_state();
+    test_seeded();
     printf("wpu_e2e_client: %d checks, %d failures\n", checks, fails);
     if (fails == 0) {
         printf("PASS\n");

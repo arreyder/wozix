@@ -19,6 +19,7 @@ CORE_SRC   := src/wpu_e2e_bridge.c $(WORKER_SRC) $(FPGA)/src/a2fpga_capture.c
 CLIENT_SRC := src/wpu_e2e_client.c
 CLIENT_HDR := include/wpu_e2e_client.h
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
+A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
 .PHONY: all test test-asan bench fuzz multibank client-65c02 clean
 
@@ -158,7 +159,7 @@ test-asan: build/test_bridge_asan build/bench_e2e_asan build/test_client_asan bu
 	ASAN_OPTIONS=detect_leaks=0 ./build/bench_e2e_asan >/dev/null
 
 bench: build/bench_e2e build/bench_e2e_asan
-	sh test/run_wpu_e2e_bench.sh ./build/bench_e2e ./build/bench_e2e_asan
+	sh test/run_wpu_e2e_bench.sh ./build/bench_e2e ./build/bench_e2e_asan $(A2EMU65)
 
 # RamWorks multi-bank coherence: 0 stale serves across banks 0..3.
 multibank: build/test_multibank build/test_multibank_asan
