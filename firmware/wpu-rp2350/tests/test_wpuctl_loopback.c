@@ -9,6 +9,7 @@
 #include "wpu_bsp.h"
 #include "wpu_mod.h"
 #include "wpu_rp2350_bridge.h"
+#include "wpu_trace_svc.h"
 #include "wpuctl_core.h"
 
 #include <stdio.h>
@@ -66,6 +67,25 @@ static void check_constants(void)
     CHECK(WCTL_LIST_OFF_FLAGS == WPU_BR_LIST_OFF_FLAGS);
     CHECK(WCTL_LIST_OFF_SLOT == WPU_BR_LIST_OFF_SLOT);
     CHECK(WCTL_LIST_FLAG_LOADED == WPU_BR_LIST_FLAG_LOADED);
+    CHECK(WCTL_CAP_TRACE == WPU_CAP_TRACE);
+    CHECK(WCTL_TR_ARM == WPU_TR_T_ARM && WCTL_TR_STATUS == WPU_TR_T_STATUS);
+    CHECK(WCTL_TR_DRAIN == WPU_TR_T_DRAIN && WCTL_TR_RESET == WPU_TR_T_RESET);
+    CHECK(WCTL_TR_RSP(WCTL_TR_ARM) == WPU_TR_RSP(WPU_TR_T_ARM));
+    CHECK(WCTL_TRST_BAD_PAYLOAD == WPU_TRST_BAD_PAYLOAD &&
+          WCTL_TRST_BAD_FILTER == WPU_TRST_BAD_FILTER &&
+          WCTL_TRST_BAD_INDEX == WPU_TRST_BAD_INDEX &&
+          WCTL_TRST_BAD_CHUNK == WPU_TRST_BAD_CHUNK);
+    CHECK(WCTL_TR_ARM_LEN == WPU_TR_ARM_LEN &&
+          WCTL_TR_STATUS_LEN == WPU_TR_STATUS_LEN &&
+          WCTL_TR_DRAIN_REQ_LEN == WPU_TR_DRAIN_REQ_LEN &&
+          WCTL_TR_DRAIN_RSP_HDR == WPU_TR_DRAIN_RSP_HDR &&
+          WCTL_TR_DRAIN_MAX_RECORDS == WPU_TR_DRAIN_MAX_RECORDS &&
+          WCTL_TR_RECORD_LEN == A2F_RECORD_SIZE &&
+          WCTL_TR_HEADER_LEN == A2F_HEADER_SIZE);
+    CHECK(WCTL_TR_ARM_OFF_WINDOW == WPU_TR_ARM_OFF_WINDOW &&
+          WCTL_TR_ST_OFF_CAPTURED == WPU_TR_ST_OFF_CAPTURED);
+    CHECK(WCTL_TR_FIELD_IO_MODE == WPU_TR_FIELD_IO_MODE &&
+          WCTL_TR_FIELD_TRIG_MODE == WPU_TR_FIELD_TRIG_MODE);
     CHECK(wctl_crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u);
     /* CRC-16/CCITT-FALSE standard check value. */
     CHECK(wctl_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
@@ -849,6 +869,147 @@ static void scenario_workloads(void)
     CHECK(wpuctl_unload(&client, WL_ADLER_ID) == WCTL_OK);
 }
 
+/* --- WSP_SVC_TRACE scenario (A2-1590) ------------------------------------- */
+static a2f_event_t trace_store[256];
+static wpu_trace_svc_t trace_svc;
+
+static void scenario_trace(void)
+{
+    static uint8_t drained[WCTL_TR_DRAIN_MAX_RECORDS * WCTL_TR_RECORD_LEN];
+    static uint8_t direct[65584];
+    static uint8_t wire[65584];
+    static a2f_event_t evs[256];
+    wpuctl_trace_filter_t f;
+    wpuctl_trace_status_t st;
+    size_t direct_len = 0u, wire_len = 0u;
+    uint32_t next = 0u, total = 0u, i;
+    a2f_header_t hdr;
+    int rc;
+
+    /* Fresh proto with the trace service attached (this scenario speaks
+     * WSP_SVC_TRACE + legacy commands only). */
+    memset(rx_storage, 0, sizeof rx_storage);
+    memset(tx_storage, 0, sizeof tx_storage);
+    CHECK(wpu_ring_init(&rx_ring, rx_storage, RING_CAP) == 0);
+    CHECK(wpu_ring_init(&tx_ring, tx_storage, RING_CAP) == 0);
+    wpu_proto_init(&proto, wpu_board_a2pico2());
+    CHECK(wpu_trace_svc_init(&trace_svc, trace_store, 256u) == 0);
+    CHECK(wpu_trace_svc_attach(&trace_svc, &proto) == 0);
+    loop_ctx.present = 1;
+    loop_ctx.corrupt_at_put = -1;
+    loop_ctx.flip_resp_at = -1;
+    loop_ctx.puts = 0;
+    loop_ctx.resp_gets = 0;
+    bus.ctx = &loop_ctx;
+    bus.put = loop_put;
+    bus.get = loop_get;
+    wpuctl_init(&client, &bus);
+
+    /* ARM a SYNC-only capture through the client core. */
+    memset(&f, 0, sizeof f);
+    f.required_mask = WCTL_TR_FLAG_SYNC;
+    f.required_value = WCTL_TR_FLAG_SYNC;
+    CHECK(wpuctl_trace_arm(&client, &f) == WCTL_OK);
+
+    /* Deterministic event run: 50 opcode fetches, $C0xx/RAM traffic and
+     * an IRQ/RTI tail. Only the 53 SYNC records may be captured. */
+    for (i = 0u; i < 100u; i++) {
+        uint16_t addr = (uint16_t)(0x2000u + i);
+        uint8_t flags = A2F_FLAG_WRITE;
+        uint8_t data = (uint8_t)i;
+        if ((i & 1u) == 0u) {
+            addr = (uint16_t)(0x0300u + (i & 0x1Fu));
+            flags = A2F_FLAG_SYNC;
+            data = 0xEAu;
+        } else if ((i % 4u) == 1u) {
+            addr = (uint16_t)(0xC000u + i);
+            flags = A2F_FLAG_IOSEL;
+        }
+        wpu_trace_svc_push(&trace_svc, (uint32_t)(i * 2u + 2u), addr, data,
+                           flags);
+    }
+    wpu_trace_svc_push(&trace_svc, 230u, 0x0300u, 0x58u,
+                       A2F_FLAG_SYNC | A2F_FLAG_IRQ);
+    wpu_trace_svc_push(&trace_svc, 232u, 0xFFFEu, 0x00u, A2F_FLAG_IRQ);
+    wpu_trace_svc_push(&trace_svc, 234u, 0x0400u, 0x40u,
+                       A2F_FLAG_SYNC | A2F_FLAG_IRQ);
+    wpu_trace_svc_push(&trace_svc, 236u, 0x0404u, 0xA9u, A2F_FLAG_SYNC);
+
+    CHECK(wpuctl_trace_status(&client, &st) == WCTL_OK);
+    CHECK(st.armed == 1u && st.capacity_records == 256u);
+    CHECK(st.ring_count == 53u &&
+          st.ring_count == (uint16_t)a2f_capture_count(&trace_svc.cap));
+    CHECK(st.capacity_records == 256u);
+
+    /* Drain through the core, rebuild the a2trace_v1 file and compare
+     * with the direct serializer. */
+    for (;;) {
+        uint32_t got_start = 0u;
+        uint16_t count = 0u;
+        uint8_t last = 0u;
+        rc = wpuctl_trace_drain_chunk(&client, next,
+                                      (uint8_t)WCTL_TR_DRAIN_MAX_RECORDS,
+                                      &got_start, &count, &last, drained,
+                                      (uint16_t)sizeof drained);
+        CHECK(rc == WCTL_OK && got_start == next);
+        if (rc != WCTL_OK)
+            break;
+        for (i = 0u; i < count; i++) {
+            const uint8_t *r = &drained[i * WCTL_TR_RECORD_LEN];
+            evs[total + i].delta_cycles = wctl_rd32(r);
+            evs[total + i].address = wctl_rd16(r + 4);
+            evs[total + i].data = r[6];
+            evs[total + i].flags = r[7];
+        }
+        total += count;
+        next += count;
+        if (last != 0u || count == 0u)
+            break;
+    }
+    CHECK(total == st.ring_count);
+
+    wpuctl_trace_header_build(&st, wire);
+    for (i = 0u; i < total; i++)
+        a2f_event_encode(&evs[i],
+                         &wire[WCTL_TR_HEADER_LEN + i * A2F_RECORD_SIZE]);
+    wire_len = WCTL_TR_HEADER_LEN + (size_t)total * A2F_RECORD_SIZE;
+    CHECK(a2f_capture_serialize(&trace_svc.cap, direct, sizeof direct,
+                                &direct_len) == 0);
+    CHECK(direct_len == wire_len &&
+          memcmp(direct, wire, direct_len) == 0);
+    CHECK(a2f_trace_check(wire, wire_len, &hdr, NULL).code == A2F_CHECK_OK);
+    CHECK(hdr.recorded == (uint64_t)total && hdr.capacity_records == 256u);
+    CHECK(hdr.total_cycles ==
+          ((uint64_t)st.total_lo | ((uint64_t)st.total_hi << 32)));
+
+    /* Service error paths over the real wire. */
+    memset(&f, 0, sizeof f);
+    f.io_mode = 9u;
+    rc = wpuctl_trace_arm(&client, &f);
+    CHECK(rc == WCTL_E_REJECTED &&
+          client.last_status == WCTL_TRST_BAD_FILTER &&
+          client.last_subcode == WCTL_TR_FIELD_IO_MODE);
+    CHECK(wpuctl_trace_status(&client, &st) == WCTL_OK);
+    rc = wpuctl_trace_drain_chunk(&client, 100000u, 1u, NULL, NULL, NULL,
+                                  drained, (uint16_t)sizeof drained);
+    CHECK(rc == WCTL_E_REJECTED &&
+          client.last_status == WCTL_TRST_BAD_INDEX);
+    rc = wpuctl_trace_drain_chunk(&client, 0u,
+                                  (uint8_t)(WCTL_TR_DRAIN_MAX_RECORDS + 1u),
+                                  NULL, NULL, NULL, drained,
+                                  (uint16_t)sizeof drained);
+    CHECK(rc == WCTL_E_BADARG);
+
+    /* Re-arm restarts the ring; RESET clears and disarms; legacy PING
+     * still works with the trace hook attached. */
+    memset(&f, 0, sizeof f);
+    CHECK(wpuctl_trace_arm(&client, &f) == WCTL_OK);
+    CHECK(a2f_capture_count(&trace_svc.cap) == 0u);
+    CHECK(wpuctl_trace_reset(&client) == WCTL_OK);
+    CHECK(trace_svc.armed == 0u && a2f_capture_count(&trace_svc.cap) == 0u);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
 int main(int argc, char **argv)
 {
     const char *wldir = argc > 1 ? argv[1] : "build/workloads";
@@ -880,6 +1041,7 @@ int main(int argc, char **argv)
     scenario_rejections();
     scenario_missing_slot();
     scenario_workloads();
+    scenario_trace();
     printf("test_wpuctl_loopback: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

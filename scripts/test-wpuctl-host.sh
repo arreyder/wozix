@@ -15,13 +15,33 @@ echo "== wpu-runtime + wpu-bridge (plain + ASan/UBSan) =="
 make -C firmware/wpu-runtime test
 ( cd firmware/wpu-runtime && make test-asan )
 
+echo "== wpu-fpga a2trace CLI (needed by the trace e2e) =="
+make -C firmware/wpu-fpga test >/dev/null
+
 echo "== wpuctl -h/--help exit 0 (host-compiled guest main) =="
 mkdir -p build/wpuctl-host
-cc -std=c11 -O2 -Wall -Wextra -Werror -Iapps/maux \
+cc -std=c11 -O2 -Wall -Wextra -Werror -DWCTL_HOST_PIPE -Iapps/maux \
     apps/maux/wpuctl.c -o build/wpuctl-host/wpuctl_host
 build/wpuctl-host/wpuctl_host -h >/dev/null
 build/wpuctl-host/wpuctl_host --help >/dev/null
 build/wpuctl-host/wpuctl_host -h | head -n 1
+build/wpuctl-host/wpuctl_host trace -h >/dev/null
+
+echo "== wpuctl trace e2e: real CLI -> WSP -> a2trace verify =="
+rm -rf build/wpuctl-host/trace-e2e
+mkdir -p build/wpuctl-host/trace-e2e
+firmware/wpu-rp2350/build/host_trace_device build/wpuctl-host/wpuctl_host \
+    build/wpuctl-host/trace-e2e
+cmp build/wpuctl-host/trace-e2e/drained.a2tr \
+    build/wpuctl-host/trace-e2e/expected.a2tr
+firmware/wpu-fpga/build/a2trace verify \
+    build/wpuctl-host/trace-e2e/drained.a2tr
+firmware/wpu-fpga/build/a2trace info \
+    build/wpuctl-host/trace-e2e/drained.a2tr > build/wpuctl-host/drained.info
+grep -q '^verdict=ok framing=ok$' build/wpuctl-host/drained.info
+grep -q 'irq_to_rti=valid' build/wpuctl-host/drained.info
+grep -q 'rti_fetches=1' build/wpuctl-host/drained.info
+echo "wpuctl trace e2e: PASS (drained file verified by a2trace)"
 
 echo "== wpuctl slot-I/O single-bus-cycle check (A2-1571) =="
 python3 -I -B scripts/check-wpuctl-slotio.py --self-test

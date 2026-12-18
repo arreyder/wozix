@@ -72,6 +72,68 @@
 #define WCTL_MOD_MAX 4208u
 #define WCTL_MOD_ID_OFF 8u /* wpu_mod_v1 header: module_id u32 LE */
 
+/* --- pinned trace-service constants (wpu_trace_svc.h, A2-1589) --- *
+ * WSP_SVC_TRACE: TRACE_ARM/STATUS/DRAIN_CHUNK/RESET over the same wire.
+ * Layouts and status codes are duplicated (see the header comment for
+ * why) and pinned by the HOST loopback test against the firmware header. */
+#define WCTL_CAP_TRACE (1u << 10) /* CAPS bit: trace relay present */
+#define WCTL_TR_ARM 0x30u
+#define WCTL_TR_STATUS 0x31u
+#define WCTL_TR_DRAIN 0x32u
+#define WCTL_TR_RESET 0x33u
+#define WCTL_TR_RSP(t) ((uint8_t)(WCTL_RSP_BIT | (t)))
+#define WCTL_TRST_OK 0x00u
+#define WCTL_TRST_BAD_PAYLOAD 0x40u
+#define WCTL_TRST_BAD_FILTER 0x41u
+#define WCTL_TRST_BAD_INDEX 0x42u
+#define WCTL_TRST_BAD_CHUNK 0x43u
+#define WCTL_TR_ARM_LEN 15u
+#define WCTL_TR_ARM_OFF_ADDR_EN 0u
+#define WCTL_TR_ARM_OFF_ADDR_LO 1u
+#define WCTL_TR_ARM_OFF_ADDR_HI 3u
+#define WCTL_TR_ARM_OFF_IO_MODE 5u
+#define WCTL_TR_ARM_OFF_REQ_MASK 6u
+#define WCTL_TR_ARM_OFF_REQ_VALUE 7u
+#define WCTL_TR_ARM_OFF_TRIG_MODE 8u
+#define WCTL_TR_ARM_OFF_TRIG_MASK 9u
+#define WCTL_TR_ARM_OFF_TRIG_VAL 10u
+#define WCTL_TR_ARM_OFF_WINDOW 11u
+#define WCTL_TR_FIELD_ADDR_RANGE 1u
+#define WCTL_TR_FIELD_IO_MODE 2u
+#define WCTL_TR_FIELD_TRIG_MODE 3u
+#define WCTL_TR_STATUS_LEN 56u
+#define WCTL_TR_ST_OFF_ARMED 0u
+#define WCTL_TR_ST_OFF_LAST_ERR 1u
+#define WCTL_TR_ST_OFF_CAPACITY 2u
+#define WCTL_TR_ST_OFF_COUNT 4u
+#define WCTL_TR_ST_OFF_MAX_CHUNK 6u
+#define WCTL_TR_ST_OFF_TOTAL_CYC 8u
+#define WCTL_TR_ST_OFF_DROPPED 16u
+#define WCTL_TR_ST_OFF_TRIGGERS 24u
+#define WCTL_TR_ST_OFF_SEEN 32u
+#define WCTL_TR_ST_OFF_FILTERED 40u
+#define WCTL_TR_ST_OFF_CAPTURED 48u
+#define WCTL_TR_DRAIN_REQ_LEN 5u
+#define WCTL_TR_DRAIN_RSP_HDR 8u
+#define WCTL_TR_DRAIN_MAX_RECORDS 31u
+#define WCTL_TR_RECORD_LEN 8u
+#define WCTL_TR_HEADER_LEN 48u
+#define WCTL_TR_MAGIC_U32 0x32525441u /* 'A2TR' little-endian */
+#define WCTL_TR_FORMAT_VERSION 0x0001u
+
+/* A2F_FLAG_* subset used by the trace CLI filter options. */
+#define WCTL_TR_FLAG_WRITE 0x01u
+#define WCTL_TR_FLAG_SYNC 0x02u
+#define WCTL_TR_FLAG_IRQ 0x04u
+
+/* a2f_io_mode_t / a2f_trigger_mode_t values. */
+#define WCTL_TR_IO_ANY 0u
+#define WCTL_TR_IO_ONLY_C0XX 1u
+#define WCTL_TR_IO_EXCLUDE_C0XX 2u
+#define WCTL_TR_TRIG_OFF 0u
+#define WCTL_TR_TRIG_ONLY 1u
+#define WCTL_TR_TRIG_WINDOW 2u
+
 /* Register window offsets (wpu_abi.h, $C0n0-$C0nF). */
 #define WCTL_REG_ID0 0x0u
 #define WCTL_REG_ID1 0x1u
@@ -669,6 +731,164 @@ static inline int wpuctl_read_input_file(const char *path, uint8_t *buf,
     return 0;
 }
 
+/* --- trace service client (WSP_SVC_TRACE, A2-1589) --------------------- */
+
+/* One bounded payload scratch shared by the trace commands (they never
+ * run concurrently); keeps the 16-bit wpuctl image inside $BE00. */
+static uint8_t wctl_trace_scratch[WCTL_PAYLOAD_MAX];
+
+typedef struct {
+    uint8_t addr_filter_en; /* 0: ignore addr_lo/addr_hi */
+    uint16_t addr_lo, addr_hi; /* inclusive */
+    uint8_t io_mode;        /* WCTL_TR_IO_* */
+    uint8_t required_mask, required_value; /* (flags & mask) == value */
+    uint8_t trigger_mode;   /* WCTL_TR_TRIG_* */
+    uint8_t trigger_mask, trigger_value;
+    uint32_t window_events;
+} wpuctl_trace_filter_t;
+
+/* u64 wire counters are kept as lo/hi halves so 16-bit guest ints never
+ * do 64-bit arithmetic; seen/filtered/captured keep the low 32 bits for
+ * display (they are reset by ARM/RESET). */
+typedef struct {
+    uint8_t armed;
+    uint8_t last_error;
+    uint16_t capacity_records;
+    uint16_t ring_count;
+    uint16_t max_chunk_records;
+    uint32_t total_lo, total_hi;
+    uint32_t dropped_lo, dropped_hi;
+    uint32_t triggers_lo, triggers_hi;
+} wpuctl_trace_status_t;
+
+static inline int wpuctl_trace_status_parse(const uint8_t *p, uint16_t len,
+                                            wpuctl_trace_status_t *out)
+{
+    if (!p || !out || len != WCTL_TR_STATUS_LEN)
+        return WCTL_E_BADRESP;
+    out->armed = p[WCTL_TR_ST_OFF_ARMED];
+    out->last_error = p[WCTL_TR_ST_OFF_LAST_ERR];
+    out->capacity_records = wctl_rd16(p + WCTL_TR_ST_OFF_CAPACITY);
+    out->ring_count = wctl_rd16(p + WCTL_TR_ST_OFF_COUNT);
+    out->max_chunk_records = wctl_rd16(p + WCTL_TR_ST_OFF_MAX_CHUNK);
+    out->total_lo = wctl_rd32(p + WCTL_TR_ST_OFF_TOTAL_CYC);
+    out->total_hi = wctl_rd32(p + WCTL_TR_ST_OFF_TOTAL_CYC + 4u);
+    out->dropped_lo = wctl_rd32(p + WCTL_TR_ST_OFF_DROPPED);
+    out->dropped_hi = wctl_rd32(p + WCTL_TR_ST_OFF_DROPPED + 4u);
+    out->triggers_lo = wctl_rd32(p + WCTL_TR_ST_OFF_TRIGGERS);
+    out->triggers_hi = wctl_rd32(p + WCTL_TR_ST_OFF_TRIGGERS + 4u);
+    return WCTL_OK;
+}
+
+static inline int wpuctl_trace_arm(wpuctl_t *c,
+                                   const wpuctl_trace_filter_t *f)
+{
+    uint8_t *pl = wctl_trace_scratch;
+    uint16_t n = 0u;
+    if (!f)
+        return WCTL_E_BADARG;
+    pl[WCTL_TR_ARM_OFF_ADDR_EN] = (uint8_t)(f->addr_filter_en != 0u);
+    wctl_wr16(pl + WCTL_TR_ARM_OFF_ADDR_LO, f->addr_lo);
+    wctl_wr16(pl + WCTL_TR_ARM_OFF_ADDR_HI, f->addr_hi);
+    pl[WCTL_TR_ARM_OFF_IO_MODE] = f->io_mode;
+    pl[WCTL_TR_ARM_OFF_REQ_MASK] = f->required_mask;
+    pl[WCTL_TR_ARM_OFF_REQ_VALUE] = f->required_value;
+    pl[WCTL_TR_ARM_OFF_TRIG_MODE] = f->trigger_mode;
+    pl[WCTL_TR_ARM_OFF_TRIG_MASK] = f->trigger_mask;
+    pl[WCTL_TR_ARM_OFF_TRIG_VAL] = f->trigger_value;
+    wctl_wr32(pl + WCTL_TR_ARM_OFF_WINDOW, f->window_events);
+    return wctl_expect(c, WCTL_TR_ARM, pl, WCTL_TR_ARM_LEN,
+                       WCTL_TR_RSP(WCTL_TR_ARM), pl, &n);
+}
+
+static inline int wpuctl_trace_status(wpuctl_t *c, wpuctl_trace_status_t *out)
+{
+    uint8_t *pl = wctl_trace_scratch;
+    uint16_t n = 0u;
+    int rc = wctl_expect(c, WCTL_TR_STATUS, NULL, 0,
+                         WCTL_TR_RSP(WCTL_TR_STATUS), pl, &n);
+    if (rc != WCTL_OK)
+        return rc;
+    return wpuctl_trace_status_parse(pl, n, out);
+}
+
+static inline int wpuctl_trace_reset(wpuctl_t *c)
+{
+    uint8_t *pl = wctl_trace_scratch;
+    uint16_t n = 0u;
+    return wctl_expect(c, WCTL_TR_RESET, NULL, 0,
+                       WCTL_TR_RSP(WCTL_TR_RESET), pl, &n);
+}
+
+/* Drain one chunk. want 1..WCTL_TR_DRAIN_MAX_RECORDS; records must hold
+ * at least want*8 bytes. On success fills start/count/last and copies
+ * count*8 record bytes into `records`. */
+static inline int wpuctl_trace_drain_chunk(wpuctl_t *c, uint32_t start,
+                                           uint8_t want, uint32_t *start_out,
+                                           uint16_t *count_out,
+                                           uint8_t *last_out, uint8_t *records,
+                                           uint16_t rec_cap)
+{
+    uint8_t *pl = wctl_trace_scratch;
+    uint16_t n = 0u;
+    uint16_t i;
+    int rc;
+    if (want == 0u || want > WCTL_TR_DRAIN_MAX_RECORDS || !records)
+        return WCTL_E_BADARG;
+    if ((uint16_t)want * WCTL_TR_RECORD_LEN > rec_cap)
+        return WCTL_E_BADARG;
+    wctl_wr32(pl, start);
+    pl[4] = want;
+    rc = wctl_expect(c, WCTL_TR_DRAIN, pl, WCTL_TR_DRAIN_REQ_LEN,
+                     WCTL_TR_RSP(WCTL_TR_DRAIN), pl, &n);
+    if (rc != WCTL_OK)
+        return rc;
+    if (n < WCTL_TR_DRAIN_RSP_HDR)
+        return WCTL_E_BADRESP;
+    {
+        uint16_t count = wctl_rd16(pl + 4);
+        if (count > WCTL_TR_DRAIN_MAX_RECORDS || count > want)
+            return WCTL_E_BADRESP;
+        if (n != (uint16_t)(WCTL_TR_DRAIN_RSP_HDR +
+                            (uint32_t)count * WCTL_TR_RECORD_LEN))
+            return WCTL_E_BADRESP;
+        if (start_out)
+            *start_out = wctl_rd32(pl);
+        if (count_out)
+            *count_out = count;
+        if (last_out)
+            *last_out = pl[6];
+        for (i = 0; i < count * WCTL_TR_RECORD_LEN; i++)
+            records[i] = pl[WCTL_TR_DRAIN_RSP_HDR + i];
+    }
+    return WCTL_OK;
+}
+
+/* Build the 48-byte a2trace_v1 file header from a TRACE_STATUS record. */
+static inline void wpuctl_trace_header_build(const wpuctl_trace_status_t *st,
+                                             uint8_t out[WCTL_TR_HEADER_LEN])
+{
+    uint16_t i;
+    for (i = 0; i < WCTL_TR_HEADER_LEN; i++)
+        out[i] = 0u;
+    if (!st)
+        return;
+    wctl_wr32(out + 0, WCTL_TR_MAGIC_U32);
+    wctl_wr16(out + 4, (uint16_t)WCTL_TR_FORMAT_VERSION);
+    wctl_wr16(out + 6, (uint16_t)WCTL_TR_HEADER_LEN);
+    wctl_wr16(out + 8, (uint16_t)WCTL_TR_RECORD_LEN);
+    wctl_wr16(out + 10, 0u); /* reserved */
+    wctl_wr32(out + 12, (uint32_t)st->capacity_records);
+    wctl_wr32(out + 16, st->total_lo);
+    wctl_wr32(out + 20, st->total_hi);
+    wctl_wr32(out + 24, (uint32_t)st->ring_count);
+    wctl_wr32(out + 28, 0u); /* recorded high half */
+    wctl_wr32(out + 32, st->dropped_lo);
+    wctl_wr32(out + 36, st->dropped_hi);
+    wctl_wr32(out + 40, st->triggers_lo);
+    wctl_wr32(out + 44, st->triggers_hi);
+}
+
 /* --- small pure helpers (host-tested) --- */
 
 /* Decimal u32 parse with overflow rejection. 16-bit-int safe: all
@@ -751,6 +971,10 @@ static inline const char *wpuctl_status_name(uint8_t st)
     case WCTL_BST_FUEL: return "fuel";
     case 0x27u: return "vm-fault";
     case 0x28u: return "bad-payload";
+    case WCTL_TRST_BAD_PAYLOAD: return "trace-bad-payload";
+    case WCTL_TRST_BAD_FILTER: return "trace-bad-filter";
+    case WCTL_TRST_BAD_INDEX: return "trace-bad-index";
+    case WCTL_TRST_BAD_CHUNK: return "trace-bad-chunk";
     default: return "?";
     }
 }

@@ -40,8 +40,9 @@ FPGA_HDRS = $(FPGA_DIR)/include/a2fpga_trace.h \
             $(FPGA_DIR)/include/a2fpga_capture.h $(FPGA_DIR)/include/a2fpga_replay.h
 VENDOR_DIR = ../../tools/vendor/vrEmu6502/src
 TRACE_OBJ  = $(BUILD)/wpu_trace_svc.o
-TRACE_SRC  = tests/test_wpu_trace_wsp.c $(SRCS) $(SRCDIR)/wpu_trace_svc.c \
-             $(FPGA_SRC)
+TRACE_LIB_SRC = $(SRCDIR)/wpu_trace_svc.c $(FPGA_SRC)
+TRACE_SRC  = tests/test_wpu_trace_wsp.c $(SRCS) $(TRACE_LIB_SRC)
+HARNESS_SRC = tests/host_trace_device.c
 TRACE_CFLAGS = -I$(INCDIR) -I$(FPGA_DIR)/include -I$(VENDOR_DIR)
 VENDOR_TRACE_OBJ = $(BUILD)/vrEmu6502.o
 VENDOR_TRACE_ASAN_OBJ = $(BUILD)/vrEmu6502_asan.o
@@ -51,10 +52,12 @@ VENDOR_TRACE_ASAN_OBJ = $(BUILD)/vrEmu6502_asan.o
 RT_DIR   = ../wpu-runtime
 LOOP_SRC = tests/test_wpuctl_loopback.c $(SRCS) \
            $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
-           $(RT_DIR)/src/wpu_rp2350_bridge.c
+           $(RT_DIR)/src/wpu_rp2350_bridge.c \
+           $(SRCDIR)/wpu_trace_svc.c $(FPGA_SRC)
 LOOP_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
            $(RT_DIR)/include/wpu_rp2350_bridge.h ../../apps/maux/wpuctl_core.h
-LOOP_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
+LOOP_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I$(FPGA_DIR)/include \
+              -I../../apps/maux
 WORKLOAD_SRCS = $(wildcard $(RT_DIR)/workloads/*.wpuasm)
 WORKLOAD_IMGS = $(patsubst $(RT_DIR)/workloads/%.wpuasm,$(BUILD)/workloads/%.wpu,$(WORKLOAD_SRCS))
 WASM = ../../tools/wpuasm.py
@@ -74,6 +77,8 @@ $(LIB): $(OBJS)
 
 # The trace service needs the wpu-fpga a2trace_v1 headers; it is not part
 # of libwpu.a so the core archive stays free of cross-pillar objects.
+# host_trace_device is the device side of the wpuctl trace e2e (the
+# script runs it with the host-compiled wpuctl binary).
 $(TRACE_OBJ): $(SRCDIR)/wpu_trace_svc.c $(HDRS) $(INCDIR)/wpu_trace_svc.h $(FPGA_HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(INCDIR) -I$(FPGA_DIR)/include -c $< -o $@
 
@@ -91,7 +96,13 @@ $(BUILD)/workloads/%.wpu: $(RT_DIR)/workloads/%.wpuasm $(WASM)
 
 test: test-plain test-sanitize
 
-test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) | $(BUILD)
+$(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
+    $(VENDOR_TRACE_OBJ) $(HDRS) $(FPGA_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(TRACE_CFLAGS) $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
+	    $(VENDOR_TRACE_OBJ) -o $@
+
+test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) \
+    $(BUILD)/host_trace_device | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
 	$(BUILD)/test_wpu_plain
@@ -102,6 +113,8 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) | $
 	$(CC) $(CFLAGS) $(TRACE_CFLAGS) $(TRACE_SRC) $(VENDOR_TRACE_OBJ) \
 	    -o $(BUILD)/test_wpu_trace_wsp_plain
 	$(BUILD)/test_wpu_trace_wsp_plain
+	@echo "== wpuctl trace device harness (built above) =="
+	ls -l $(BUILD)/host_trace_device >/dev/null
 
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="

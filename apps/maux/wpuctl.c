@@ -1,11 +1,20 @@
 /* wpuctl — WPU (RP2350 slot peripheral) userland client (A2-1567).
  *
  * Commands: probe, ping, load <mod.wpu>, exec <mod_id> [hex_args],
- * unload <mod_id>, status. Talks the exact 3edc5edd wire ABI (see
- * wpuctl_core.h) over the $C0n0-$C0nF register window: TX push, RX pop,
- * RXCNT/TXFREE polling. With no card in any slot, probe prints a clean
- * ENODEV diagnostic and exits nonzero; it never writes TX to a slot
- * whose ID registers do not read 'W','P'.
+ * unload <mod_id>, status, and the WSP_SVC_TRACE group `trace
+ * arm|status|drain|reset` (A2-1590). Talks the exact 3edc5edd wire ABI
+ * (see wpuctl_core.h) over the $C0n0-$C0nF register window: TX push, RX
+ * pop, RXCNT/TXFREE polling. With no card in any slot, probe prints a
+ * clean ENODEV diagnostic and exits nonzero; it never writes TX to a
+ * slot whose ID registers do not read 'W','P'.
+ *
+ * `trace drain <out.a2tr>` walks TRACE_DRAIN_CHUNK and writes the
+ * 48-byte a2trace_v1 header (built from TRACE_STATUS) plus the drained
+ * records, so the file can be checked with `a2trace verify/info`.
+ *
+ * -DWCTL_HOST_PIPE swaps the slot-register transport for fds 3/4 so the
+ * HOST e2e harness (firmware/wpu-rp2350/tests/host_trace_device.c) can
+ * run this exact binary against a real WSP device over pipes.
  *
  * 0 kernel bytes: userland only. All large buffers are static.
  */
@@ -21,11 +30,31 @@ static uint8_t in_buf[WCTL_EXEC_IN_MAX];
 static uint8_t out_buf[WCTL_EXEC_OUT_MAX];
 static wpuctl_module_t mod_entries[4];
 
-/* --- guest slot bus ---------------------------------------------------- */
+/* --- transport ---------------------------------------------------------- */
 typedef struct {
     uint8_t slot; /* 1..7 */
 } guest_ctx_t;
 
+#ifdef WCTL_HOST_PIPE
+/* Host harness transport: WSP bytes go out fd 3 and come back on fd 4;
+ * the guest's stdout stays human-readable.  The harness is the card, so
+ * slot 1 counts as present and the probe path works unchanged. */
+#include <unistd.h>
+static int guest_put(void *ctx, uint8_t byte)
+{
+    (void)ctx;
+    return write(3, &byte, 1) == 1 ? 0 : -1;
+}
+static int guest_get(void *ctx, uint8_t *out)
+{
+    (void)ctx;
+    return read(4, out, 1) == 1 ? 1 : -1;
+}
+static int slot_present(uint8_t slot)
+{
+    return slot == 1u;
+}
+#else /* guest slot bus */
 static volatile uint8_t *regp(const guest_ctx_t *g, uint8_t reg)
 {
     return (volatile uint8_t *)(uintptr_t)(0xC000u + ((uint16_t)g->slot << 4) + reg);
@@ -60,6 +89,7 @@ static int slot_present(uint8_t slot)
     return *regp(&g, WCTL_REG_ID0) == WCTL_MAGIC0 &&
            *regp(&g, WCTL_REG_ID1) == WCTL_MAGIC1;
 }
+#endif /* WCTL_HOST_PIPE */
 
 /* Bind a client to the first present slot (or the forced slot).
  * Returns 0 and fills capsbus when a card answers CAPS, else -1. */
@@ -132,6 +162,8 @@ static void usage(void)
     puts("  unload <id>        unload module id");
     puts("  list               list loaded modules");
     puts("  status             print card capability/status banner + modules");
+    puts("  trace <arm|status|drain|reset>");
+    puts("    arm opts: --addr LO:HI --io any|only|none --sync --trig-irq --window N");
 }
 
 static int parse_id(const char *s, uint32_t *out)
@@ -151,6 +183,219 @@ static int parse_id(const char *s, uint32_t *out)
         return 0;
     }
     return wpuctl_parse_u32(s, out);
+}
+
+/* --- trace helpers (A2-1590) ------------------------------------------- */
+
+/* Parse a hex span (optional 0x prefix); *end points past the digits. */
+static int parse_hex_span(const char *s, uint32_t *out, const char **end)
+{
+    uint32_t v = 0u;
+    int n = 0;
+    if (!s || !out)
+        return -1;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+        s += 2;
+    for (; *s; s++) {
+        int h = wctl_hexval(*s);
+        if (h < 0)
+            break;
+        v = v * 16u + (uint32_t)h;
+        n++;
+        if (n > 4)
+            return -1;
+    }
+    if (n == 0)
+        return -1;
+    *out = v;
+    if (end)
+        *end = s;
+    return 0;
+}
+
+/* Parse `trace arm` options into a filter descriptor. 0 ok, -1 bad.
+ * Char-wise matching (no strcmp chains) keeps the 65C02 image small. */
+static int trace_parse_arm(int argc, char **argv, int i,
+                           wpuctl_trace_filter_t *f)
+{
+    int trig_set = 0, window_set = 0;
+    memset(f, 0, sizeof(*f));
+    while (i < argc) {
+        const char *o = argv[i];
+        if (o[0] != '-' || o[1] != '-')
+            return -1;
+        switch (o[2]) {
+        case 'a': /* --addr LO:HI */
+            if (o[3] != 'd' || o[4] != 'd' || o[5] != 'r' || o[6] != '\0' ||
+                i + 1 >= argc)
+                return -1;
+            {
+                uint32_t lo = 0u, hi = 0u;
+                const char *e = NULL;
+                if (parse_hex_span(argv[i + 1], &lo, &e) != 0 || *e != ':')
+                    return -1;
+                if (parse_hex_span(e + 1, &hi, &e) != 0 || *e != '\0' ||
+                    lo > hi)
+                    return -1;
+                f->addr_filter_en = 1u;
+                f->addr_lo = (uint16_t)lo;
+                f->addr_hi = (uint16_t)hi;
+            }
+            i += 2;
+            break;
+        case 'i': /* --io any|only|none */
+            if (o[3] != 'o' || o[4] != '\0' || i + 1 >= argc)
+                return -1;
+            {
+                const char *v = argv[i + 1];
+                if (v[0] == 'a' && v[1] == 'n' && v[2] == 'y' && v[3] == '\0')
+                    f->io_mode = WCTL_TR_IO_ANY;
+                else if (v[0] == 'o' && v[1] == 'n' && v[2] == 'l' &&
+                         v[3] == 'y' && v[4] == '\0')
+                    f->io_mode = WCTL_TR_IO_ONLY_C0XX;
+                else if (v[0] == 'n' && v[1] == 'o' && v[2] == 'n' &&
+                         v[3] == 'e' && v[4] == '\0')
+                    f->io_mode = WCTL_TR_IO_EXCLUDE_C0XX;
+                else
+                    return -1;
+            }
+            i += 2;
+            break;
+        case 's': /* --sync */
+            if (o[3] != 'y' || o[4] != 'n' || o[5] != 'c' || o[6] != '\0')
+                return -1;
+            f->required_mask |= WCTL_TR_FLAG_SYNC;
+            f->required_value |= WCTL_TR_FLAG_SYNC;
+            i++;
+            break;
+        case 't': /* --trig-irq */
+            if (o[3] != 'r' || o[4] != 'i' || o[5] != 'g' || o[6] != '-' ||
+                o[7] != 'i' || o[8] != 'r' || o[9] != 'q' || o[10] != '\0')
+                return -1;
+            trig_set = 1;
+            f->trigger_mask = WCTL_TR_FLAG_IRQ;
+            f->trigger_value = WCTL_TR_FLAG_IRQ;
+            if (!window_set)
+                f->trigger_mode = WCTL_TR_TRIG_ONLY;
+            i++;
+            break;
+        case 'w': /* --window N */
+            if (o[3] != 'i' || o[4] != 'n' || o[5] != 'd' || o[6] != 'o' ||
+                o[7] != 'w' || o[8] != '\0' || i + 1 >= argc)
+                return -1;
+            {
+                uint32_t w = 0u;
+                if (wpuctl_parse_u32(argv[i + 1], &w) != 0 || w == 0u)
+                    return -1;
+                window_set = 1;
+                f->window_events = w;
+                f->trigger_mode = WCTL_TR_TRIG_WINDOW;
+                if (!trig_set) {
+                    f->trigger_mask = WCTL_TR_FLAG_IRQ;
+                    f->trigger_value = WCTL_TR_FLAG_IRQ;
+                }
+            }
+            i += 2;
+            break;
+        default:
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void print_trace_filter(const wpuctl_trace_filter_t *f)
+{
+    const char *io = f->io_mode == WCTL_TR_IO_ONLY_C0XX    ? "only"
+                     : f->io_mode == WCTL_TR_IO_EXCLUDE_C0XX ? "none"
+                                                             : "any";
+    const char *trig = f->trigger_mode == WCTL_TR_TRIG_ONLY     ? "only"
+                       : f->trigger_mode == WCTL_TR_TRIG_WINDOW ? "window"
+                                                                : "off";
+    if (f->addr_filter_en)
+        printf("trace armed addr=0x%04x-0x%04x io=%s sync=%s trig=%s win=%lu\n",
+               (unsigned)f->addr_lo, (unsigned)f->addr_hi, io,
+               (f->required_mask & WCTL_TR_FLAG_SYNC) != 0u ? "yes" : "no",
+               trig, (unsigned long)f->window_events);
+    else
+        printf("trace armed addr=any io=%s sync=%s trig=%s win=%lu\n", io,
+               (f->required_mask & WCTL_TR_FLAG_SYNC) != 0u ? "yes" : "no",
+               trig, (unsigned long)f->window_events);
+}
+
+static void print_trace_status(const wpuctl_trace_status_t *st)
+{
+    printf("trace armed=%u rec=%u/%u total=%lu err=0x%02x\n",
+           (unsigned)st->armed, (unsigned)st->ring_count,
+           (unsigned)st->capacity_records, (unsigned long)st->total_lo,
+           (unsigned)st->last_error);
+}
+
+/* Byte-at-a-time so the guest link never pulls the buffered fwrite
+ * path (a2-1590: fwrite + snprintf pushed wpuctl 9 KiB over $BE00). */
+static int wr_bytes(FILE *f, const uint8_t *buf, uint16_t n)
+{
+    uint16_t i;
+    for (i = 0; i < n; i++) {
+        if (fputc(buf[i], f) == EOF)
+            return -1;
+    }
+    return 0;
+}
+
+/* Walk TRACE_DRAIN_CHUNK and write the a2trace_v1 file. Returns 0 on
+ * success (file written), -1 after reporting an I/O or protocol error. */
+static int cmd_trace_drain(wpuctl_t *c, const char *path)
+{
+    uint8_t hdr[WCTL_TR_HEADER_LEN];
+    wpuctl_trace_status_t st;
+    uint32_t start = 0u;
+    uint32_t total = 0u;
+    FILE *f;
+    int rc;
+
+    rc = wpuctl_trace_status(c, &st);
+    if (report_rc("trace drain", c, rc) != 0)
+        return -1;
+    f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "wpuctl: cannot write %s\n", path);
+        return -1;
+    }
+    wpuctl_trace_header_build(&st, hdr);
+    rc = wr_bytes(f, hdr, (uint16_t)WCTL_TR_HEADER_LEN);
+    while (rc == 0) {
+        uint32_t chunk_start = 0u;
+        uint16_t count = 0u;
+        uint8_t last = 0u;
+        rc = wpuctl_trace_drain_chunk(c, start,
+                                      (uint8_t)WCTL_TR_DRAIN_MAX_RECORDS,
+                                      &chunk_start, &count, &last, out_buf,
+                                      (uint16_t)sizeof(out_buf));
+        if (rc != WCTL_OK)
+            break;
+        if (count > 0u &&
+            wr_bytes(f, out_buf,
+                     (uint16_t)(count * WCTL_TR_RECORD_LEN)) != 0) {
+            rc = WCTL_E_IO;
+            break;
+        }
+        total += count;
+        start += count;
+        if (last != 0u || count == 0u)
+            break;
+    }
+    if (fclose(f) != 0 && rc == 0)
+        rc = WCTL_E_IO;
+    if (rc != WCTL_OK) {
+        if (rc == WCTL_E_IO)
+            fprintf(stderr, "wpuctl: write error\n");
+        else
+            report_rc("trace drain", c, rc);
+        return -1;
+    }
+    printf("trace drained %lu records -> %s\n", (unsigned long)total, path);
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -186,6 +431,12 @@ int main(int argc, char **argv)
         usage();
         return 0;
     }
+    if (strcmp(cmd, "trace") == 0 && i < argc &&
+        (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)) {
+        usage();
+        usage();
+        return 0;
+    }
 
     if (strcmp(cmd, "probe") == 0) {
         uint8_t s;
@@ -216,7 +467,8 @@ int main(int argc, char **argv)
         strcmp(cmd, "selftest") != 0 &&
         strcmp(cmd, "bench") != 0 && strcmp(cmd, "run") != 0 &&
         strcmp(cmd, "list") != 0 && strcmp(cmd, "load") != 0 &&
-        strcmp(cmd, "exec") != 0 && strcmp(cmd, "unload") != 0) {
+        strcmp(cmd, "exec") != 0 && strcmp(cmd, "unload") != 0 &&
+        strcmp(cmd, "trace") != 0) {
         usage();
         return 2;
     }
@@ -224,6 +476,70 @@ int main(int argc, char **argv)
     if (bind_card(&client, &bus, &g, forced_slot, &caps) != 0) {
         fprintf(stderr, "wpuctl: no WPU card found (ENODEV)\n");
         return 1;
+    }
+
+    if (strcmp(cmd, "trace") == 0) {
+        const char *sub;
+        if ((caps.caps & WCTL_CAP_TRACE) == 0u) {
+            fprintf(stderr,
+                    "wpuctl: card has no CAPS_TRACE\n");
+            return 1;
+        }
+        if (i >= argc) {
+            usage();
+            return 2;
+        }
+        sub = argv[i++];
+        if (strcmp(sub, "arm") == 0) {
+            wpuctl_trace_filter_t f;
+            int rc;
+            if (trace_parse_arm(argc, argv, i, &f) != 0) {
+                fprintf(stderr,
+                        "wpuctl: bad trace arm option\n");
+                return 2;
+            }
+            rc = wpuctl_trace_arm(&client, &f);
+            if (report_rc("trace arm", &client, rc) != 0)
+                return 1;
+            print_trace_filter(&f);
+            return 0;
+        }
+        if (strcmp(sub, "status") == 0) {
+            wpuctl_trace_status_t st;
+            int rc;
+            if (i < argc) {
+                usage();
+                return 2;
+            }
+            rc = wpuctl_trace_status(&client, &st);
+            if (report_rc("trace status", &client, rc) != 0)
+                return 1;
+            print_trace_status(&st);
+            return 0;
+        }
+        if (strcmp(sub, "drain") == 0) {
+            if (i >= argc) {
+                fprintf(stderr, "wpuctl: drain needs a path\n");
+                return 2;
+            }
+            if (cmd_trace_drain(&client, argv[i]) != 0)
+                return 1;
+            return 0;
+        }
+        if (strcmp(sub, "reset") == 0) {
+            int rc;
+            if (i < argc) {
+                usage();
+                return 2;
+            }
+            rc = wpuctl_trace_reset(&client);
+            if (report_rc("trace reset", &client, rc) != 0)
+                return 1;
+            puts("trace reset ok");
+            return 0;
+        }
+        usage();
+        return 2;
     }
 
     if (strcmp(cmd, "ping") == 0) {

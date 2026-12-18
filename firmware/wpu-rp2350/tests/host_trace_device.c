@@ -1,0 +1,373 @@
+/* host_trace_device.c — device-side harness for the wpuctl trace e2e.
+ *
+ * Acts as the WPU card: serves the real WSP protocol (wpu_proto +
+ * WSP_SVC_TRACE) over pipes to the host-compiled /bin/wpuctl binary
+ * (apps/maux/wpuctl.c built with -DWCTL_HOST_PIPE: WSP bytes on fd 3/4,
+ * stdout stays human-readable).  Between guest invocations it runs a
+ * real hand-assembled 65C02 program on the vendored cycle-stepped
+ * vrEmu6502 core (the a2emu65 core) and taps every bus cycle into the
+ * trace service, so the workflow is exactly:
+ *
+ *   wpuctl trace arm [--sync]  ->  (65C02 capture)  ->  status
+ *   ->  drain <out.a2tr>  ->  reset
+ *
+ * The harness then compares the guest-drained file with a direct
+ * a2f_capture_serialize() of the service ring and requires
+ * a2f_trace_check() == OK, including one IRQ/RTI frame.  A malformed
+ * option run (`trace arm --io bogus`) must exit 2.
+ *
+ * usage: host_trace_device <wpuctl-binary> <outdir>
+ * Writes <outdir>/drained.a2tr and <outdir>/expected.a2tr.
+ */
+#define VR_EMU_6502_STATIC
+#include "vrEmu6502.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "wpu_abi.h"
+#include "wpu_bsp.h"
+#include "wpu_trace_svc.h"
+#include "a2fpga_capture.h"
+#include "a2fpga_replay.h"
+
+static int checks = 0, failures = 0;
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        checks++;                                                            \
+        if (!(cond)) {                                                       \
+            failures++;                                                      \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+        }                                                                    \
+    } while (0)
+
+/* --- device state ------------------------------------------------------- */
+static uint8_t g_rx_storage[2048], g_tx_storage[2048];
+static wpu_ring_t g_rx, g_tx;
+static wpu_proto_t g_proto;
+static a2f_event_t g_store[4096];
+static wpu_trace_svc_t g_svc;
+
+/* --- 65C02 fixture (same program as test_wpu_trace_wsp.c) --------------- */
+static uint8_t g_mem[65536];
+static uint32_t g_cycle;
+static VrEmu6502 *g_cpu;
+static int g_irq_arm;
+static int g_irq_raised;
+static int g_rti_seen;
+static uint32_t g_rti_cycle;
+
+static const uint8_t g_prog[] = {
+    0x78, 0xA9, 0x10, 0x8D, 0x30, 0xC0, 0xA9, 0x00, 0x8D, 0x00, 0x20,
+    0xA2, 0x05, 0xBD, 0x00, 0xC0, 0x9D, 0x10, 0x20, 0xCA, 0xD0, 0xF7,
+    0x58, 0x4C, 0x17, 0x03
+};
+
+static const uint8_t g_handler[] = {0x48, 0xAD, 0x00, 0xC4, 0x8D, 0x20,
+                                    0x20, 0x68, 0x40};
+
+static void tap(uint16_t addr, uint8_t data, int is_write)
+{
+    uint8_t flags = 0;
+
+    if (g_cpu == NULL) {
+        return;
+    }
+    if (is_write) {
+        flags |= A2F_FLAG_WRITE;
+    } else if (vrEmu6502GetOpcodeCycle(g_cpu) == 0 &&
+               addr == vrEmu6502GetCurrentOpcodeAddr(g_cpu)) {
+        flags |= A2F_FLAG_SYNC;
+    }
+    if (addr >= 0xC000u && addr <= 0xCFFFu) {
+        flags |= A2F_FLAG_IOSEL;
+    }
+    if (addr >= 0xC400u && addr <= 0xC4FFu) {
+        flags |= A2F_FLAG_DEVSEL;
+    }
+    if (*vrEmu6502Int(g_cpu) == IntRequested) {
+        flags |= A2F_FLAG_IRQ;
+    }
+    wpu_trace_svc_push(&g_svc, g_cycle, addr, data, flags);
+
+    if (!is_write && (flags & A2F_FLAG_SYNC) != 0) {
+        if (data == 0x58u) {
+            g_irq_arm = 1;
+        }
+        if (data == 0x40u) {
+            g_rti_seen = 1;
+            g_rti_cycle = g_cycle;
+        }
+    }
+}
+
+static uint8_t bus_read(uint16_t addr, bool isDbg)
+{
+    uint8_t v;
+
+    if (addr == 0xC400u) {
+        v = 0x5Au;
+        if (!isDbg && g_cpu != NULL &&
+            *vrEmu6502Int(g_cpu) == IntRequested) {
+            *vrEmu6502Int(g_cpu) = IntCleared;
+        }
+    } else if ((addr & 0xFF00u) == 0xC000u) {
+        v = (addr == 0xC000u) ? 0xB3u : 0x00u;
+    } else {
+        v = g_mem[addr];
+    }
+    if (!isDbg) {
+        tap(addr, v, 0);
+    }
+    return v;
+}
+
+static void bus_write(uint16_t addr, uint8_t val)
+{
+    if ((addr & 0xF000u) != 0xC000u) {
+        g_mem[addr] = val;
+    }
+    tap(addr, val, 1);
+}
+
+static void fixture_run(void)
+{
+    uint32_t i;
+
+    memset(g_mem, 0, sizeof(g_mem));
+    memcpy(g_mem + 0x0300, g_prog, sizeof(g_prog));
+    memcpy(g_mem + 0x0400, g_handler, sizeof(g_handler));
+    g_mem[0xFFFE] = 0x00u;
+    g_mem[0xFFFF] = 0x04u;
+    g_cycle = 0;
+    g_irq_arm = 0;
+    g_irq_raised = 0;
+    g_rti_seen = 0;
+    g_rti_cycle = 0;
+
+    g_cpu = vrEmu6502New(CPU_W65C02, bus_read, bus_write);
+    vrEmu6502SetPC(g_cpu, 0x0300);
+    for (i = 0; i < 4000u; i++) {
+        g_cycle = i;
+        if (g_irq_arm && !g_irq_raised) {
+            *vrEmu6502Int(g_cpu) = IntRequested;
+            g_irq_raised = 1;
+            g_irq_arm = 0;
+        }
+        vrEmu6502Tick(g_cpu);
+        if (g_rti_seen && g_cycle > g_rti_cycle + 24u) {
+            break;
+        }
+    }
+    vrEmu6502Destroy(g_cpu);
+    g_cpu = NULL;
+}
+
+/* --- guest serving (pipes) ---------------------------------------------- */
+
+static int serve_guest(const char *bin, char *const *argv, int expect_rc)
+{
+    int to_dev[2], from_dev[2];
+    pid_t pid;
+    int status = 0, rc;
+
+    if (pipe(to_dev) != 0 || pipe(from_dev) != 0) {
+        return -1;
+    }
+    pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        /* Move the ends above the fixed fds before closing anything so
+         * the child's fd 3/4 land on the right pipe ends regardless of
+         * the numbers pipe() happened to allocate. */
+        int wh = fcntl(to_dev[1], F_DUPFD, 10);
+        int rh = fcntl(from_dev[0], F_DUPFD, 10);
+        if (wh < 0 || rh < 0) {
+            _exit(127);
+        }
+        close(to_dev[0]);
+        close(to_dev[1]);
+        close(from_dev[0]);
+        close(from_dev[1]);
+        if (dup2(wh, 3) < 0 || dup2(rh, 4) < 0) {
+            _exit(127);
+        }
+        close(wh);
+        close(rh);
+        execv(bin, argv);
+        _exit(127);
+    }
+    close(to_dev[1]);
+    close(from_dev[0]);
+    for (;;) {
+        uint8_t b;
+        ssize_t n = read(to_dev[0], &b, 1);
+        if (n <= 0) {
+            break;
+        }
+        wpu_proto_feed(&g_proto, b, &g_tx);
+        while (wpu_ring_count(&g_tx) > 0u) {
+            uint8_t out;
+            if (wpu_ring_read(&g_tx, &out, 1) != 1u) {
+                break;
+            }
+            if (write(from_dev[1], &out, 1) != 1) {
+                break;
+            }
+        }
+    }
+    close(to_dev[0]);
+    close(from_dev[1]);
+    (void)waitpid(pid, &status, 0);
+    rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    checks++;
+    if (rc != expect_rc) {
+        failures++;
+        printf("FAIL serve_guest: exit %d want %d (argv[3]=%s)\n", rc,
+               expect_rc, argv[3] != NULL ? argv[3] : "?");
+    }
+    return rc;
+}
+
+static int write_file(const char *path, const uint8_t *buf, size_t len)
+{
+    FILE *f = fopen(path, "wb");
+    size_t w;
+    if (!f) {
+        return -1;
+    }
+    w = fwrite(buf, 1, len, f);
+    if (fclose(f) != 0) {
+        return -1;
+    }
+    return w == len ? 0 : -1;
+}
+
+static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    size_t n;
+    if (!f) {
+        return -1;
+    }
+    n = fread(buf, 1, cap, f);
+    if (ferror(f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    *len = n;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    const char *bin;
+    const char *outdir;
+    char drained_path[512], expected_path[512];
+    uint8_t expected[65584], got[65584];
+    size_t elen = 0u, glen = 0u;
+    a2f_header_t hdr;
+    a2f_replay_stats_t st;
+    a2f_check_result_t res;
+    uint32_t i;
+
+    if (argc < 3) {
+        fprintf(stderr, "usage: host_trace_device <wpuctl-binary> <outdir>\n");
+        return 2;
+    }
+    bin = argv[1];
+    outdir = argv[2];
+    snprintf(drained_path, sizeof(drained_path), "%s/drained.a2tr", outdir);
+    snprintf(expected_path, sizeof(expected_path), "%s/expected.a2tr", outdir);
+
+    memset(g_rx_storage, 0, sizeof(g_rx_storage));
+    memset(g_tx_storage, 0, sizeof(g_tx_storage));
+    CHECK(wpu_ring_init(&g_rx, g_rx_storage, sizeof(g_rx_storage)) == 0);
+    CHECK(wpu_ring_init(&g_tx, g_tx_storage, sizeof(g_tx_storage)) == 0);
+    wpu_proto_init(&g_proto, wpu_board_a2pico2());
+    CHECK(wpu_trace_svc_init(&g_svc, g_store, 4096u) == 0);
+    CHECK(wpu_trace_svc_attach(&g_svc, &g_proto) == 0);
+
+    /* 1. SYNC-filtered run: real CLI arm -> capture -> reset. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"arm", (char *)"--sync",
+                     NULL};
+        serve_guest(bin, a, 0);
+    }
+    fixture_run();
+    CHECK(a2f_capture_count(&g_svc.cap) > 0u);
+    for (i = 0u; i < a2f_capture_count(&g_svc.cap); i++) {
+        a2f_event_t ev;
+        CHECK(a2f_capture_get(&g_svc.cap, i, &ev) == 0);
+        CHECK((ev.flags & A2F_FLAG_SYNC) != 0u);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"reset", NULL};
+        serve_guest(bin, a, 0);
+    }
+
+    /* 2. Full capture: arm -> capture -> status -> drain -> reset. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"arm", NULL};
+        serve_guest(bin, a, 0);
+    }
+    fixture_run();
+    CHECK(a2f_capture_count(&g_svc.cap) > 64u);
+    /* Freeze the direct-serializer expectation before reset clears it. */
+    CHECK(a2f_capture_serialize(&g_svc.cap, expected, sizeof(expected),
+                                &elen) == 0);
+    CHECK(elen > A2F_HEADER_SIZE);
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"status", NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"drain", drained_path, NULL};
+        serve_guest(bin, a, 0);
+    }
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"reset", NULL};
+        serve_guest(bin, a, 0);
+    }
+
+    /* 3. Malformed option must fail before the wire leaves the guest. */
+    {
+        char *a[] = {(char *)bin, (char *)"--slot", (char *)"1",
+                     (char *)"trace", (char *)"arm", (char *)"--io",
+                     (char *)"bogus", NULL};
+        serve_guest(bin, a, 2);
+    }
+
+    /* 4. Guest-drained file must equal the direct serializer and pass
+     * the strict trace checker. */
+    CHECK(write_file(expected_path, expected, elen) == 0);
+    CHECK(read_file(drained_path, got, sizeof(got), &glen) == 0);
+    CHECK(glen == elen && elen > 0u && memcmp(got, expected, elen) == 0);
+    res = a2f_trace_check(got, glen, &hdr, &st);
+    CHECK(res.code == A2F_CHECK_OK);
+    CHECK(st.rti_fetches == 1u && st.irq_to_rti_valid == 1);
+    CHECK(hdr.recorded ==
+          (uint64_t)((glen - A2F_HEADER_SIZE) / A2F_RECORD_SIZE));
+    CHECK(hdr.capacity_records == 4096u && hdr.dropped == 0u);
+
+    printf("host_trace_device: %d checks, %d failures\n", checks, failures);
+    if (failures == 0) {
+        printf("PASS\n");
+        return 0;
+    }
+    printf("FAIL\n");
+    return 1;
+}

@@ -340,7 +340,61 @@ wire (drop counter included), and exact malformed/bounds verdicts
 whole-frame TX-ring overflow drops). `make -C firmware test` runs it
 inside the unified WPU suite.
 
-## 13. Non-goals for v0.1
+## 13. Userland CLI: `wpuctl trace` (A2-1590)
+
+`/bin/wpuctl` (`apps/maux/wpuctl.c`, A2-1567) speaks the same service
+over the slot register window:
+
+```
+wpuctl trace arm [--addr LO:HI] [--io any|only|none] [--sync]
+                 [--trig-irq] [--window N]
+wpuctl trace status
+wpuctl trace drain <out.a2tr>
+wpuctl trace reset
+```
+
+- `arm` resets the ring and applies the filter descriptor. `--addr
+  LO:HI` (hex, inclusive) sets the address range; `--io only` restricts
+  to `$C000-$C0FF`, `--io none` excludes it; `--sync` requires the SYNC
+  flag; `--trig-irq` selects trigger-only on the IRQ level; `--window N`
+  selects the IRQ trigger with an N-event capture window (order
+  independent).
+- `status` prints `armed`, `rec<count>/<capacity>`, the low-32-bit
+  `total` cycles and the last service error byte.
+- `drain <out.a2tr>` walks `TRACE_DRAIN_CHUNK` (31 records per frame),
+  writes the 48-byte header from the `TRACE_STATUS` fields (u64
+  counters kept as lo/hi halves so the 16-bit guest never does 64-bit
+  arithmetic) and streams the record bytes. The file is exactly what
+  `a2f_capture_serialize()` would write; the host e2e compares the two
+  byte-for-byte.
+- `reset` clears the ring/counters and disarms. `wpuctl trace -h` exits 0.
+
+Typical session:
+
+```
+wpuctl trace arm --io only --sync   # capture $C0xx opcode fetches
+... let the machine run ...
+wpuctl trace status
+wpuctl trace drain capture.a2tr
+wpuctl trace reset
+a2trace verify capture.a2tr         # host: strict a2trace_v1 gate
+a2trace info capture.a2tr           # histograms, IRQ->RTI, drops
+```
+
+`firmware/wpu-rp2350/tests/test_wpuctl_loopback.c` drives these core
+commands against the real proto/service in process (filter, drain
+rebuild, `BAD_FILTER`/`BAD_INDEX` error paths, re-arm/reset). The full
+e2e goes further: `tests/host_trace_device.c` fork/execs the **real
+host-compiled `wpuctl` binary** (`-DWCTL_HOST_PIPE`: WSP bytes on fd
+3/4, stdout human) against a device that serves the protocol over pipes
+and captures real vrEmu6502 65C02 bus cycles between commands;
+`scripts/test-wpuctl-host.sh` runs the workflow and then `a2trace
+verify`/`info` on the guest-drained file. The 65C02 build links `-Oz`
+(A2-1590) so the trace commands fit the `$BE00` userland budget with
+soft-stack headroom (`check-tool-stack.py` PASS; frame 169 in 564 bytes
+of room, 8.2 KiB `$BE00` margin at 38,329 bytes).
+
+## 14. Non-goals for v0.1
 
 No bus driving of any kind (§2); no modification of kernel, OS, or apps
 guest bytes (this task touches 0 files under `os/` or `apps/`); no
