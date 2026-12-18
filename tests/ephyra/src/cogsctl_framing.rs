@@ -61,8 +61,11 @@ const CCF_HOST_TEST_SHA: &str = "66e607e0db366990726b75632ed45c829ff8fc6439fb8b5
 const CCF_DRV_S_SHA: &str = "4de95948ee474646a72ed9fd49d7e44e2832dfb674655808adbbf672afe879f1";
 
 /// Resolve the pinned a2-1360 tree (`$A2_COGS_TREE`, sibling
-/// `a2-1360`, then root) by the `cogsctl_core.h` pin.
+/// `a2-1360`, then root) by the full pin list, with git-object
+/// fallback at the pinned rev so a pruned sibling worktree cannot
+/// fail the slice closed (A2-1830).
 pub fn ccf_tree() -> Result<PathBuf, String> {
+    use crate::pin_tree::PinFile;
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_COGS_TREE") {
         cands.push(PathBuf::from(p));
@@ -72,14 +75,13 @@ pub fn ccf_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1360"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("apps/maux/cogsctl_core.h")).unwrap_or_default()) == CCF_CORE_H_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned cogsctl tree ({}); set A2_COGS_TREE", tried.join(", ")))
+    let files = [
+        PinFile { rel: "apps/maux/cogsctl_core.h", sha: CCF_CORE_H_SHA },
+        PinFile { rel: "apps/maux/cogsctl.c", sha: CCF_C_SHA },
+        PinFile { rel: "apps/maux/cogsctl_host_test.c", sha: CCF_HOST_TEST_SHA },
+        PinFile { rel: "os/maux/direct/drv/cogs.s", sha: CCF_DRV_S_SHA },
+    ];
+    crate::pin_tree::resolve_pinned_tree(&cands, "ae85af9e342b8a0542b163a9405014bc390f1f10", &files)
 }
 
 /// Extract one `static ... name(...) { ... }` function verbatim

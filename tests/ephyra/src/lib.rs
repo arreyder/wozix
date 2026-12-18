@@ -183,3 +183,5 @@ pub mod kernel_headroom;
 pub mod awk_stack_guard;
 pub mod hostname_woz0;
 pub mod tar_fsck_pkill_cycle_opt;
+pub mod woz0_ps1_profile;
+pub mod wpu_output_ceiling_isolation;

@@ -42,8 +42,11 @@ pub const CBM_TOOL_SHA: &str =
     "4c0b54b8b2daf538847006b98c259ad5fd9ba4d8aa9874b21fea11f7bfdbc8ae";
 
 /// Resolve the pinned A2-1362 tree (`$A2_COGSBENCH_TREE`, sibling
-/// `a2-1362`, then root) by the `cogsbench_core.h` pin.
+/// `a2-1362`, then root) by the full pin list, with git-object
+/// fallback at the pinned rev so a pruned sibling worktree cannot
+/// fail the slice closed (A2-1830).
 pub fn cbm_tree() -> Result<PathBuf, String> {
+    use crate::pin_tree::PinFile;
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_COGSBENCH_TREE") {
         cands.push(PathBuf::from(p));
@@ -53,18 +56,12 @@ pub fn cbm_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1362"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join("apps/maux/cogsbench_core.h")).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == CBM_CORE_H_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned cogsbench tree ({}); set A2_COGSBENCH_TREE",
-        tried.join(", ")
-    ))
+    let files = [
+        PinFile { rel: "apps/maux/cogsbench_core.h", sha: CBM_CORE_H_SHA },
+        PinFile { rel: "apps/maux/cogsbench_host_test.c", sha: CBM_HOST_TEST_SHA },
+        PinFile { rel: "apps/maux/cogsbench.c", sha: CBM_TOOL_SHA },
+    ];
+    crate::pin_tree::resolve_pinned_tree(&cands, "07ee0ad7993af012c2002258deb974bcc11e4ebe", &files)
 }
 
 /// Fail-closed source pins against the pinned A2-1362 bytes.

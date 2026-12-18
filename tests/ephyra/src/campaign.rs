@@ -150,7 +150,7 @@ use crate::case::{
     JqrCase, jqr_gen,
     Fd3Case, fd3_gen,
     Kd6Case, kd6_gen,
-    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen,
+    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2157,6 +2157,8 @@ find_arms! {
     "awk_stack_guard_and_text_decode_contract" => awg_gen(), AwgCase, crate::awk_stack_guard::run_awg_clean;
     "hostname_woz0_and_uname_contract" => hzc_gen(), HzcCase, crate::hostname_woz0::run_hzc_clean;
     "tar_fsck_pkill_cycle_opt_contract" => tfp_gen(), TfpCase, crate::tar_fsck_pkill_cycle_opt::run_tfp_clean;
+    "woz0_ps1_profile_contract" => psc_gen(), PscCase, crate::woz0_ps1_profile::run_psc_clean;
+    "wpu_output_ceiling_isolation_contract" => woc_gen(), WocCase, crate::wpu_output_ceiling_isolation::run_woc_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4915,7 +4917,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 173] = [
+const SLICES: [(&str, SliceFn); 175] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5089,6 +5091,8 @@ const SLICES: [(&str, SliceFn); 173] = [
     ("awk_stack_guard_and_text_decode_contract", run_awg_slice),
     ("hostname_woz0_and_uname_contract", run_hzc_slice),
     ("tar_fsck_pkill_cycle_opt_contract", run_tfp_slice),
+    ("woz0_ps1_profile_contract", run_psc_slice),
+    ("wpu_output_ceiling_isolation_contract", run_woc_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -11394,6 +11398,94 @@ fn run_hzc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("hostname_woz0_and_uname_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+
+
+fn run_psc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<PscCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_woz0_ps1_profile_contract", seed, budget), psc_gen(), |case: PscCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("psc_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::woz0_ps1_profile::run_psc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::woz0_ps1_profile::psc_witness_case());
+    let modes = crate::woz0_ps1_profile::PSC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::woz0_ps1_profile::run_psc(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::woz0_ps1_profile::run_psc(c, crate::woz0_ps1_profile::PscMut::Clean),
+            crate::woz0_ps1_profile::run_psc(c, crate::woz0_ps1_profile::PscMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("woz0_ps1_profile_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_woc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WocCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_output_ceiling_isolation_contract", seed, budget), woc_gen(), |case: WocCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("woc_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_output_ceiling_isolation::run_woc_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_output_ceiling_isolation::woc_witness_case());
+    let modes = crate::wpu_output_ceiling_isolation::WOC_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_output_ceiling_isolation::run_woc(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_output_ceiling_isolation::run_woc(c, crate::wpu_output_ceiling_isolation::WocMut::Clean),
+            crate::wpu_output_ceiling_isolation::run_woc(c, crate::wpu_output_ceiling_isolation::WocMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_output_ceiling_isolation_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
 
 fn run_tfp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);

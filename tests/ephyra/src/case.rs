@@ -33,6 +33,8 @@
 //   awg -> awk_stack_guard_and_text_decode_contract (A2-1801)
 //   hzc -> hostname_woz0_and_uname_contract (A2-1815)
 //   tfp -> tar_fsck_pkill_cycle_opt_contract (A2-1815)
+//   psc -> woz0_ps1_profile_contract (A2-1830)
+//   woc -> wpu_output_ceiling_isolation_contract (A2-1830)
 // --------------------------------------------------------------------------
 
 use ephyra::{GenExt, Source};
@@ -27270,3 +27272,152 @@ fn mutate_tfp(c: &TfpCase, g: &mut Source) -> TfpCase {
 }
 pub fn tfp_gen() -> impl ephyra::Gen<Value = TfpCase> { gen_tfp.with_shrink(shrink_tfp).with_mutate(mutate_tfp).boxed() }
 pub fn tfp_shrink_candidates(c: &TfpCase) -> Vec<TfpCase> { let mut v = Vec::new(); let _ = shrink_tfp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const PSC_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PscInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl PscInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PscCase { pub inputs: Vec<PscInput> }
+impl PscCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > PSC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 11,
+                1 => i.p0 <= 2,
+                2 => i.p0 <= 1,
+                3 => i.p0 <= 4,
+                4 => i.p0 <= 4,
+                5 => i.p0 <= 1,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn psc_witness_inputs() -> Vec<PscInput> {
+    let mut v = Vec::new();
+    for p0 in 0..12u32 { v.push(PscInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(PscInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(PscInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(PscInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(PscInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(PscInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(PscInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn psc_input(g: &mut Source) -> PscInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => PscInput::new(k, g.int(0u32..=11), 0, 0, 0),
+        3 | 4 => PscInput::new(k, g.int(0u32..=4), 0, 0, 0),
+        1 => PscInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => PscInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_psc(g: &mut Source) -> PscCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = psc_witness_inputs(); } else {
+        let n = g.int(1u32..=PSC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(psc_input(g)); }
+    }
+    inputs.truncate(PSC_MAX_INPUTS);
+    let c = PscCase { inputs };
+    if c.in_support() { c } else { PscCase { inputs: psc_witness_inputs() } }
+}
+fn shrink_psc(c: &PscCase, visitor: &mut dyn FnMut(PscCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: PscCase, visitor: &mut dyn FnMut(PscCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_psc(c: &PscCase, g: &mut Source) -> PscCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = psc_input(g); }
+    else if m.inputs.len() < PSC_MAX_INPUTS { m.inputs.push(psc_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn psc_gen() -> impl ephyra::Gen<Value = PscCase> { gen_psc.with_shrink(shrink_psc).with_mutate(mutate_psc).boxed() }
+pub fn psc_shrink_candidates(c: &PscCase) -> Vec<PscCase> { let mut v = Vec::new(); let _ = shrink_psc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const WOC_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WocInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl WocInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WocCase { pub inputs: Vec<WocInput> }
+impl WocCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WOC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 5,
+                1 => i.p0 <= 1,
+                2 => i.p0 <= 1,
+                3 => i.p0 <= 1,
+                4 => i.p0 <= 2,
+                5 => i.p0 <= 1,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn woc_witness_inputs() -> Vec<WocInput> {
+    let mut v = Vec::new();
+    for p0 in 0..6u32 { v.push(WocInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WocInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WocInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WocInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(WocInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WocInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(WocInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn woc_input(g: &mut Source) -> WocInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 => WocInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        4 => WocInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => WocInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_woc(g: &mut Source) -> WocCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = woc_witness_inputs(); } else {
+        let n = g.int(1u32..=WOC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(woc_input(g)); }
+    }
+    inputs.truncate(WOC_MAX_INPUTS);
+    let c = WocCase { inputs };
+    if c.in_support() { c } else { WocCase { inputs: woc_witness_inputs() } }
+}
+fn shrink_woc(c: &WocCase, visitor: &mut dyn FnMut(WocCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WocCase, visitor: &mut dyn FnMut(WocCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_woc(c: &WocCase, g: &mut Source) -> WocCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = woc_input(g); }
+    else if m.inputs.len() < WOC_MAX_INPUTS { m.inputs.push(woc_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn woc_gen() -> impl ephyra::Gen<Value = WocCase> { gen_woc.with_shrink(shrink_woc).with_mutate(mutate_woc).boxed() }
+pub fn woc_shrink_candidates(c: &WocCase) -> Vec<WocCase> { let mut v = Vec::new(); let _ = shrink_woc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

@@ -46,9 +46,12 @@ const REL_S: &str = "os/maux/direct/drv/cogs.s";
 const REL_TEST: &str = "os/maux/direct/test/cogs_test.c";
 const REL_ABI: &str = "os/maux/direct/drv/cogs-abi.md";
 
-/// Resolve the pinned A2-1360 tree (`$A2_COGS_DRV_TREE`, sibling `a2-1360`,
-/// then root) by the `cogs.s` pin.
+/// Resolve the pinned A2-1360 tree (`$A2_COGS_DRV_TREE`, sibling
+/// `a2-1360`, then root) by the full pin list, with git-object
+/// fallback at the pinned rev so a pruned sibling worktree cannot
+/// fail the slice closed (A2-1830).
 pub fn cdf_tree() -> Result<PathBuf, String> {
+    use crate::pin_tree::PinFile;
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_COGS_DRV_TREE") {
         cands.push(PathBuf::from(p));
@@ -58,18 +61,12 @@ pub fn cdf_tree() -> Result<PathBuf, String> {
         cands.push(parent.join("a2-1360"));
     }
     cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let bytes = std::fs::read(p.join(REL_S)).unwrap_or_default();
-        if crate::sha256::sha256_hex(&bytes) == CDF_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned cogs.drv tree ({}); set A2_COGS_DRV_TREE",
-        tried.join(", ")
-    ))
+    let files = [
+        PinFile { rel: REL_S, sha: CDF_SHA },
+        PinFile { rel: REL_TEST, sha: CDF_TEST_SHA },
+        PinFile { rel: REL_ABI, sha: CDF_ABI_SHA },
+    ];
+    crate::pin_tree::resolve_pinned_tree(&cands, "ae85af9e342b8a0542b163a9405014bc390f1f10", &files)
 }
 
 /// Fail-closed source pins against the pinned A2-1360 bytes.

@@ -16,6 +16,9 @@ if [ "$tmp_avail_kb" -lt 2097152 ]; then
 fi
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+# A2-1830: per-slice test builds bloated /tmp with incremental artifacts;
+# default them off unless the caller explicitly overrides.
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 # A2-1307: slice drivers shell out to gcc, which may be a ccache
 # wrapper; ccache fails hard on a read-only cache dir and every
 # gcc-built slice then fails in campaign mode only (dmf observed).
