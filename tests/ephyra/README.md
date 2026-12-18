@@ -2458,3 +2458,15 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   smoke 64/256, `fuel_used = 1000 - fuel_left`). 12 mutants. Also pins
   the `pin_tree` probe-all hardening (candidate trees must match every
   pinned file before acceptance; drifted sibling falls back in one step).
+
+## A2-1603 slice (`wpu_multiframe_exec_contract` ROCK-122)
+
+- **`wpu_multiframe_exec_contract` (`src/wpu_multiframe_exec.rs`)**: pins
+  A2-1598 (`e9053d2f`) `wpu_mod.h` + `wpu_rp2350_bridge.h/.c` + `wpu_vm.c` +
+  `wpu_verify.c` + `apps/maux/wpuctl_core.h`: EXEC_BEGIN/CHUNK/END
+  (`0x27/0x28/0x29`) staging gates (in_len <= 4096 and <= mem_ceiling,
+  strictly increasing offsets, no past-total chunks, exact END, error
+  clearing + fresh-BEGIN recovery), single-frame EXEC `0x23` <=248 B
+  compatibility, `WPU_HOST_INPUT_LEN` (6) / `WPU_CAP_INPUT_LEN` (bit 5),
+  and the wpuctl 248/249 single-vs-staged boundary with >4096 refusal.
+  12 mutants.

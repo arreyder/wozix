@@ -101,6 +101,7 @@ use crate::case::{
     WrvCase, wrv_gen,
     WtwCase, wtw_gen,
     WpsCase, wps_gen,
+    WmxCase, wmx_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2056,6 +2057,7 @@ find_arms! {
     "wpu_runtime_verifier_contract" => wrv_gen(), WrvCase, crate::wpu_runtime_verifier::run_wrv_clean;
     "wpu_trace_wsp_and_wpuctl_contract" => wtw_gen(), WtwCase, crate::wpu_trace_wsp_and_wpuctl::run_wtw_clean;
     "wpu_pack_and_slots_contract" => wps_gen(), WpsCase, crate::wpu_pack_and_slots::run_wps_clean;
+    "wpu_multiframe_exec_contract" => wmx_gen(), WmxCase, crate::wpu_multiframe_exec::run_wmx_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4814,7 +4816,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 121] = [
+const SLICES: [(&str, SliceFn); 122] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4936,6 +4938,7 @@ const SLICES: [(&str, SliceFn); 121] = [
     ("wpu_runtime_verifier_contract", run_wrv_slice),
     ("wpu_trace_wsp_and_wpuctl_contract", run_wtw_slice),
     ("wpu_pack_and_slots_contract", run_wps_slice),
+    ("wpu_multiframe_exec_contract", run_wmx_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9291,6 +9294,49 @@ fn run_wps_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("wpu_pack_and_slots_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_wmx_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WmxCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_multiframe_exec_contract", seed, budget), wmx_gen(), |case: WmxCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "wmx_begin".into(), 1 => "wmx_sequence".into(), 2 => "wmx_client_boundary".into(), _ => "wmx_input_len".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_multiframe_exec::run_wmx_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_multiframe_exec::wmx_witness_case());
+    let modes = crate::wpu_multiframe_exec::WMX_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_multiframe_exec::run_wmx(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_multiframe_exec::run_wmx(c, crate::wpu_multiframe_exec::WmxMut::Clean),
+            crate::wpu_multiframe_exec::run_wmx(c, crate::wpu_multiframe_exec::WmxMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_multiframe_exec_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_amx_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

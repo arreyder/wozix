@@ -68,6 +68,7 @@ pub mod a2mux_phase2_detach_reattach;
 pub mod wpu_runtime_verifier;
 pub mod wpu_trace_wsp_and_wpuctl;
 pub mod wpu_pack_and_slots;
+pub mod wpu_multiframe_exec;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;
