@@ -251,13 +251,24 @@ static void serve(int conn, const struct inetd_service *svc)
         {
             struct utmp_ent e;
             const char *user = getenv("USER");
+            unsigned n;
 
+            if (!user || !*user)
+                user = "root";
             memset(&e, 0, sizeof e);
             e.type = UT_USER;
             e.pid = (unsigned char)pid;
             e.getty = (unsigned char)getpid();
-            strncpy(e.line, utmp_line, UT_LINE - 1);
-            strncpy(e.user, user && *user ? user : "root", UT_NAME - 1);
+            /* memset above pads the fields; keep the strncpy helper out of
+             * a tool whose whole image has ~1.4 KB of room. */
+            n = (unsigned)strlen(utmp_line);
+            if (n >= UT_LINE)
+                n = UT_LINE - 1;
+            memcpy(e.line, utmp_line, n);
+            n = (unsigned)strlen(user);
+            if (n >= UT_NAME)
+                n = UT_NAME - 1;
+            memcpy(e.user, user, n);
             /* 0 = "no clock": who/w print --:-- (wc_clock).  time()
              * drags the whole ProDOS-date module into a tool with ~5 KB
              * of total headroom; login rewrites the record with the real
