@@ -205,6 +205,8 @@ python3 -I -B scripts/test-fd-bitmap.py
 echo "== host-scripts: direct kernel static dead-code audit (A2-1154) =="
 python3 -I -B scripts/check-dead-code.py --self-test
 python3 -I -B scripts/check-dead-code.py
+# A2-1601: poll-narrowing + feature-macro include-order guards (self-test + live)
+python3 -I -B scripts/check-65c02-code.py --self-test --source-scan
 echo "== host-scripts: RC1 doc-drift lint (A2-1170) =="
 python3 -I -B scripts/check-rc1-doc-drift.py --self-test
 python3 -I -B scripts/check-rc1-doc-drift.py

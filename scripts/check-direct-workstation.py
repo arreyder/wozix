@@ -285,7 +285,16 @@ check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
 # A2-1390 folds cogsfetch into CLASSIC (201 + 1 = 202, this line was not
 # updated then); A2-1413 adds /bin/rand (202 + 1 = 203); A2-1429 adds sha256sum (203 + 1 = 204);
 # A2-1468 adds crtblank (204 + 1 = 205).
-check('205' in [l.strip() for l in sc], '205 programs in /bin (lab tools incl. nfscp, spflash, cogsbench, cogsfetch and rand, ed replacing the release ed, plus release tools, the QoL pack, the boot chime, A2-1153 prodoscp/fatcp, A2-1156 nfscp, A2-1468 crtblank and halt/reboot links)', sc)
+# A2-1601: derive the count from the card instead of the tally above (207 at
+# 8a579a39, 208 at 2ee2ca16); the guest's own `ls /bin | wc -w` stays the
+# assertion.
+bin_names = subprocess.run([A2M, 'ls', IMAGE, '/bin'],
+                           capture_output=True).stdout.decode('latin-1').split()
+check(str(len(bin_names)) in [l.strip() for l in sc],
+      '%d programs in /bin (lab tools incl. nfscp, spflash, cogsbench, cogsfetch and rand, '
+      'ed replacing the release ed, plus release tools, the QoL pack, the boot chime, '
+      'A2-1153 prodoscp/fatcp, A2-1156 nfscp, A2-1468 crtblank and halt/reboot links)'
+      % len(bin_names), sc)
 # A2-894: halt and reboot are hard links to shutdown and bye (one inode, two
 # names each), which is what makes /bin 170 rather than 168.
 rows = {}
