@@ -319,15 +319,19 @@ command:
 socket_open:
         lda mode
         cmp #1
-        beq @valid
-        cmp #2
-        bne @bad
+        bcc @bad
+        cmp #4
+        bcs @bad
 @valid: lda #$10
         jsr command
         bcs @out
         lda #0
         jsr sockaddr
         lda mode
+        jsr writereg
+        lda #$14               ; Sn_PROTO = 1 (ICMP); IPRAW only, ignored elsewhere
+        jsr sockaddr
+        lda #1
         jsr writereg
         lda #4
         jsr sockaddr
@@ -357,7 +361,8 @@ socket_open:
         cmp #$13               ; SOCK_INIT
         beq @ok
         bra @bad
-@udp:   cmp #$22               ; SOCK_UDP
+@udp:   and #$0F               ; SOCK_UDP $22 and SOCK_IPRAW $32 both end in 2
+        cmp #2
         beq @ok
 @bad:   lda #R_STATE
         sta reason
@@ -553,14 +558,17 @@ sendable:
         jsr sockaddr
         jsr readreg
         ldx mode
+        dex
+        dex
         cpx #2
-        beq @udp
+        bcc @udp
         cmp #$17                ; SOCK_ESTABLISHED
         beq @yes
         cmp #$1C                ; SOCK_CLOSE_WAIT
         beq @yes
         bra @no
-@udp:   cmp #$22
+@udp:   and #$0F                ; SOCK_UDP $22 / SOCK_IPRAW $32
+        cmp #2
         beq @yes
 @no:    lda #R_STATE
         sta reason
@@ -633,10 +641,11 @@ socket_recv:
         lda mode
         cmp #2
         beq recv_udp
-        cmp #1
-        beq :+
+        dec a
+        cmp #3
+        bcc @arm
         jmp recv_state
-:       lda length             ; TCP: min(available, caller's capacity)
+@arm:   lda length             ; TCP/IPRAW: min(available, caller's capacity)
         ldx hi1
         bne recv_setlen
         cmp lo1
@@ -717,9 +726,10 @@ socket_drop:
         lda mode
         cmp #2
         beq @udp
-        cmp #1
-        bne recv_state
-        lda ptrlo              ; TCP: the pointer to the end of what is there
+        dec a
+        cmp #3
+        bcs recv_state
+@tcpdrop: lda ptrlo            ; TCP/IPRAW: the pointer to the end of what is there
         clc
         adc lo1
         sta ptrlo
@@ -924,7 +934,7 @@ sk_fresh:
 sk_open:
         lda SK_PROTO
         beq @inval
-        cmp #3
+        cmp #4
         bcs @inval
         lda #0
         jsr sk_find
@@ -1174,7 +1184,7 @@ sk_stat:
 :       ldx sk_n
         lda sk_proto,x
         cmp #2
-        beq @udp
+        bcs @udp
         lda sk_ir
         and #$08                ; TIMEOUT
         beq :+
@@ -1207,7 +1217,8 @@ sk_stat:
         tsb sk_st
         bra @room
 @udp:   lda sk_sr
-        cmp #$22
+        and #$0F                ; SOCK_UDP $22 / SOCK_IPRAW $32
+        cmp #2
         beq @room
         lda #SKS_ERR|SKS_IN
         tsb sk_st
@@ -1255,7 +1266,7 @@ sk_checkbuf:
         ldx sk_n
         lda sk_proto,x
         cmp #2
-        beq @udpcap
+        bcs @udpcap
         lda #<SK_CAP
         ldy #>SK_CAP
         bra @capset
@@ -1315,7 +1326,7 @@ sk_read:
         ldx sk_n
         lda sk_proto,x
         cmp #2
-        beq @udpidle
+        bcs @udpidle
         lda sk_ir
         and #$08
         bne @io
@@ -1329,7 +1340,8 @@ sk_read:
         beq @io
         jmp sk_nothing
 @udpidle: lda sk_sr
-        cmp #$22
+        and #$0F                ; SOCK_UDP $22 / SOCK_IPRAW $32
+        cmp #2
         bne @io
 @again: lda #SKE_AGAIN
         sec
@@ -1488,7 +1500,7 @@ sk_write:
         ldx sk_n
         lda sk_proto,x
         cmp #2
-        beq @udp
+        bcs @udp
         lda sk_ir
         and #$08
         bne @io
@@ -1509,7 +1521,8 @@ sk_write:
         sec
         rts
 @udp:   lda sk_sr
-        cmp #$22
+        and #$0F                ; SOCK_UDP $22 / SOCK_IPRAW $32
+        cmp #2
         bne @pipe
         lda SK_LEN+1            ; a datagram goes whole or not at all
         cmp sk_want+1
@@ -1526,8 +1539,8 @@ sk_write:
         ldx sk_n
         lda sk_proto,x
         cmp #2
-        bne @tcp
-        lda hi1                 ; UDP: room for all of it
+        bcc @tcp
+        lda hi1                 ; UDP/IPRAW: room for all of it
         cmp sk_want+1
         bcc @again
         bne @copy

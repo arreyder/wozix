@@ -28,6 +28,10 @@
 
 #define KSOCK_TCP 1
 #define KSOCK_UDP 2
+/* A2-1613: raw IPv4 on the chip (W5100 Sn_MR_IPRAW = 3, Sn_PROTO = 1 ICMP).
+ * A write carries a bare ICMP message (the chip builds the IP header); a
+ * read returns the whole received IP datagram, header included. */
+#define KSOCK_IPRAW 3
 
 /* ksock_status() */
 #define KSOCK_IN    0x01        /* a read would not wait */

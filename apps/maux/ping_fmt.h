@@ -20,6 +20,7 @@
 #define PING_MODE_GATEWAY 0 /* the serial a2netgw line: host:port -> TCP, bare host -> ICMP */
 #define PING_MODE_ICMP    1 /* real ICMP echo via netd (bare IPs only) */
 #define PING_MODE_CHIP    2 /* TCP connect probe on the network chip (ksock) */
+#define PING_MODE_CHIP_ICMP 3 /* real ICMP echo on the chip itself (W5100 IPRAW) */
 
 /* Refusals: no probe runs, ping exits 2. */
 #define PING_MODE_ERR_USAGE     (-1) /* -I with -T, -I with -S */
@@ -42,11 +43,101 @@ static int ping_icmp_match(const unsigned char *pkt, int len, unsigned id, unsig
     hl = (int)(pkt[0] & 0x0F) * 4;
     if (hl < 20 || hl + 8 > len)
         return 0;
-    if (pkt[hl] != 0)                       /* echo reply only */
+    if (pkt[hl] != 0 || pkt[hl + 1] != 0)   /* echo reply, code 0 only */
         return 0;
     if ((((unsigned)pkt[hl + 4] << 8) | pkt[hl + 5]) != (id & 0xFFFFu))
         return 0;
     return (((unsigned)pkt[hl + 6] << 8) | pkt[hl + 7]) == (seq & 0xFFFFu);
+}
+
+/* RFC 1071 16-bit one's-complement checksum over buf[0:len]: sum of the
+ * big-endian 16-bit words (a trailing odd byte is the high byte of the
+ * last word), carries folded back in, result complemented. A buffer
+ * carrying a correct checksum field sums to 0. Pure; 32-bit accumulator
+ * so host and 16-bit-int targets agree. */
+static unsigned ping_icmp_checksum(const unsigned char *buf, int len)
+{
+    unsigned long sum = 0;
+    int i;
+
+    if (!buf || len < 0)
+        return 0;
+    for (i = 0; i + 1 < len; i += 2)
+        sum += ((unsigned long)buf[i] << 8) | buf[i + 1];
+    if (i < len)
+        sum += (unsigned long)buf[i] << 8;
+    while (sum & 0xFFFF0000UL)
+        sum = (sum & 0xFFFFUL) + (sum >> 16);
+    sum &= 0xFFFFUL;
+    return (unsigned)((~sum) & 0xFFFFUL);
+}
+
+/* Build an ICMP Echo Request (type 8, code 0) in buf: identifier and
+ * sequence in network order, payload bytes at offset 8, checksum filled
+ * in. Returns the message length (8 + plen), or -1 when the buffer is
+ * too small or the arguments are unusable. */
+static int ping_icmp_build(unsigned char *buf, unsigned cap, unsigned id,
+                           unsigned seq, const unsigned char *payload,
+                           unsigned plen)
+{
+    unsigned total = 8u + plen;
+    unsigned cksum;
+    unsigned i;
+
+    if (!buf || total > cap || (plen && !payload))
+        return -1;
+    buf[0] = 8;
+    buf[1] = 0;
+    buf[2] = 0;
+    buf[3] = 0;
+    buf[4] = (unsigned char)((id >> 8) & 0xFFu);
+    buf[5] = (unsigned char)(id & 0xFFu);
+    buf[6] = (unsigned char)((seq >> 8) & 0xFFu);
+    buf[7] = (unsigned char)(seq & 0xFFu);
+    for (i = 0; i < plen; i++)
+        buf[8 + i] = payload[i];
+    cksum = ping_icmp_checksum(buf, (int)total);
+    buf[2] = (unsigned char)((cksum >> 8) & 0xFFu);
+    buf[3] = (unsigned char)(cksum & 0xFFu);
+    return (int)total;
+}
+
+/* 1 when msg[0:len] is a bare ICMP Echo Reply (type 0, code 0) with a
+ * valid checksum and the expected identifier/sequence. */
+static int ping_icmp_match_msg(const unsigned char *msg, int len,
+                               unsigned id, unsigned seq)
+{
+    if (!msg || len < 8)
+        return 0;
+    if (msg[0] != 0 || msg[1] != 0)         /* reply, code 0 only */
+        return 0;
+    if (ping_icmp_checksum(msg, len) != 0)
+        return 0;
+    if ((((unsigned)msg[4] << 8) | msg[5]) != (id & 0xFFFFu))
+        return 0;
+    return (((unsigned)msg[6] << 8) | msg[7]) == (seq & 0xFFFFu);
+}
+
+/* 1 when pkt[0:len] is a full IPv4 datagram (as the W5100 IPRAW socket
+ * delivers it, IP header included) carrying such a reply for id/seq:
+ * protocol 1, sane IHL, valid ICMP checksum, matching id/seq. */
+static int ping_icmp_reply_valid(const unsigned char *pkt, int len,
+                                 unsigned id, unsigned seq)
+{
+    int hl;
+
+    if (!pkt || len < 28 || pkt[9] != 1)
+        return 0;
+    hl = (int)(pkt[0] & 0x0F) * 4;
+    if (hl < 20 || hl + 8 > len)
+        return 0;
+    return ping_icmp_match_msg(pkt + hl, len - hl, id, seq);
+}
+
+/* 1 when arg asks for help (-h or --help): help exits 0. */
+static int ping_is_help(const char *arg)
+{
+    return arg && (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0);
 }
 
 /* 1 when s is a dotted-decimal IPv4 address (four 0-255 groups). */
@@ -88,14 +179,13 @@ static int ping_is_ipv4(const char *s)
  *      socket chip the kernel driver found at boot, and serial_requested
  *      is -S (or MAUX_NET_BACKEND=netd): the serial a2netgw line, wanted.
  *
- * An explicit port or a non-IP name goes to the gateway, the only path that
- * resolves names; a literal IPv4 with an explicit port probes the chip
- * directly when one is present. A bare IPv4 uses real ICMP echo when netd
- * is there; otherwise, with a chip present, ICMP is impossible (the chip
- * does TCP only) and the serial gateway would be a silent stomp, so the
- * caller refuses -- PING_MODE_ERR_CHIP_ICMP -- unless -S was given. A bare
- * name keeps the gateway, guarded like every serial fallback. No ":80" is
- * ever appended implicitly. */
+ * An explicit port probes the chip on a literal IPv4 when one is present
+ * and otherwise goes to the gateway. A bare host (no port, not -T, not -S)
+ * is a real ICMP echo: on the chip itself (W5100 IPRAW, PING_MODE_CHIP_ICMP)
+ * when a chip is present -- the caller resolves names over the chip's own
+ * DNS (maux_resolve_chip) so no serial gateway is touched -- else via netd
+ * when it is there, else the gateway, guarded like every serial fallback.
+ * No ":80" is ever appended implicitly. -I keeps its netd meaning. */
 static int ping_pick_mode(int force_icmp, int force_tcp, int explicit_port,
                           int is_ip, int netd_present, int chip_present,
                           int serial_requested)
@@ -108,11 +198,11 @@ static int ping_pick_mode(int force_icmp, int force_tcp, int explicit_port,
         return PING_MODE_GATEWAY;
     if (explicit_port || force_tcp)
         return (is_ip && chip_present) ? PING_MODE_CHIP : PING_MODE_GATEWAY;
-    if (!is_ip)
-        return PING_MODE_GATEWAY;
-    if (netd_present)
+    if (chip_present)
+        return PING_MODE_CHIP_ICMP;
+    if (netd_present && is_ip)
         return PING_MODE_ICMP;
-    return chip_present ? PING_MODE_ERR_CHIP_ICMP : PING_MODE_GATEWAY;
+    return PING_MODE_GATEWAY;
 }
 
 /* ping_is_ipv4() on the host part of "host[:port]" (a separate -p port is

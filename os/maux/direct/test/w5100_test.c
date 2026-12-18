@@ -24,7 +24,7 @@ static void command(uint8_t cmd) {
     unsigned i;
     if (hold_command) { chip[0x401]=cmd; return; }
     if (cmd == 0x10) chip[0x403]=0;
-    if (cmd == 1) chip[0x403]=chip[0x400]==1 ? 0x13 : 0x22;
+    if (cmd == 1) chip[0x403]=chip[0x400]==1 ? 0x13 : chip[0x400]==3 ? 0x32 : 0x22;
     if (cmd == 4) chip[0x403]=0x17;
     if (cmd == 0x20) {
         if (chip[0x400] == 2) {
@@ -324,7 +324,10 @@ static void extra_tests(void) {
                "recv buffer %04x+%u: %s reason %u", bufs[i].a, bufs[i].n, ok?"ok":"refused", rsn());
     }
     ram[g_mb+19]=3;
-    checkf(!call(g_entry,1,true) && rsn()==4, "open with mode 3: R_STATE");
+    checkf(call(g_entry,1,true) && chip[0x400]==3 && chip[0x414]==1 && chip[0x403]==0x32,
+           "open with mode 3 (IPRAW): Sn_PROTO=1 ICMP, SOCK_OPENED");
+    ram[g_mb+19]=4;
+    checkf(!call(g_entry,1,true) && rsn()==4, "open with mode 4: R_STATE");
     ram[g_mb+19]=0;
     checkf(!call(g_entry,1,true) && rsn()==4, "open with mode 0: R_STATE");
     setup(1); { ram[g_mb+19]=1; }
@@ -515,6 +518,43 @@ static void sk_udp_tests(void) {
     check(callx(hook,4,(uint8_t)h),"sk: close");
 }
 
+/* ---- A2-1613: kernel-socket (sk_*) IPRAW/ICMP ----
+ * Open proto 3: Sn_MR=3, Sn_PROTO=1, SR=SOCK_OPENED; STAT reports OUT;
+ * a bare ICMP echo request write moves whole; the model's SEND loopback
+ * returns the bytes as a received IP datagram, read back whole with the
+ * header intact; an idle read waits (EAGAIN) instead of ending. */
+static void sk_ipraw_tests(void) {
+    static const uint8_t echo_req[12]={8,0,0x12,0x34,0x12,0x34,0,7,1,2,3,4};
+    reset_chip(); card_slot=3; inject_at=0; contend=false; hold_command=0;
+    check(call(g_init,0,false),"sk_ipraw: init");
+    uint16_t hook=(uint16_t)(ram[0xE0FE]|ram[0xE0FF]<<8);
+    check(hook!=0,"sk_ipraw: socket hook installed by init");
+    memset(ram+0xE0E0,0,14);
+    memcpy(ram+0xE0E7,"\x0a\x2a\x00\x01",4);               /* peer 10.42.0.1 */
+    ram[0xE0ED]=3;                                        /* IPRAW */
+    bool ok=callx(hook,1,0);
+    int h=vrEmu6502GetAcc(cpu);
+    check(ok && h==0,"sk_ipraw: IPRAW open picks socket 0");
+    check(chip[0x400]==3 && chip[0x414]==1 && chip[0x403]==0x32,
+          "sk_ipraw: Sn_MR_IPRAW, Sn_PROTO=ICMP, SOCK_OPENED");
+    ok=callx(hook,0,(uint8_t)h);
+    check(ok && (vrEmu6502GetAcc(cpu)&2),"sk_ipraw: STAT reports OUT when open");
+    memcpy(ram+0x2000,echo_req,sizeof echo_req);
+    place(0x100);
+    sk_pb(0x2000,sizeof echo_req);
+    ok=callx(hook,3,(uint8_t)h);
+    checkf(ok && sk_len()==sizeof echo_req,"sk_ipraw: echo request written whole (%u moved)", sk_len());
+    /* The model looped the TX bytes into RX: an IP datagram for ping to read. */
+    memset(ram+0x3000,0,64);
+    sk_pb(0x3000,64);
+    ok=callx(hook,2,(uint8_t)h);
+    checkf(ok && sk_len()==sizeof echo_req && !memcmp(ram+0x3000,echo_req,sizeof echo_req),
+          "sk_ipraw: datagram read back whole (%u moved)", sk_len());
+    sk_pb(0x3000,64);
+    check(!callx(hook,2,(uint8_t)h),"sk_ipraw: idle read waits, does not end");
+    check(callx(hook,4,(uint8_t)h),"sk_ipraw: close");
+}
+
 int main(int argc, char **argv) {
     FILE *f; size_t n; uint16_t init, entry, mb;
     static const uint8_t profile[]={10,42,0,1,255,255,255,0,2,0xA2,0x2E,0x19,0x83,1,10,42,0,2};
@@ -606,6 +646,7 @@ int main(int argc, char **argv) {
     streams();
     extra_tests();
     sk_udp_tests();
+    sk_ipraw_tests();
     check(c3_access==0 && bad_io==0,"slot 3 ROM never touched");
     check(max_masked<100,"no long interrupt-masked transfer");
     printf("w5100: %d checks, %d failed; max simulated masked cycles %u\n",checks,failures,max_masked);
