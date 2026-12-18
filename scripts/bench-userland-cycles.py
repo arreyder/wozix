@@ -1572,6 +1572,62 @@ static void w_workload(unsigned rounds)
 """, [])
 
 
+# ------------------------------------------------ unzx02 (A2-1795) -----
+WORKLOADS['unzx02'] = ("""
+#include <unistd.h>
+
+static unsigned char z_out[8192];
+static volatile unsigned char *z_sink;
+static const unsigned char z_fix[] = {
+187,75,116,104,101,32,113,117,105,99,107,32,98,114,111,119,
+110,32,110,101,101,100,108,36,212,106,117,109,112,115,32,111,
+118,101,114,32,67,189,108,97,122,121,32,104,97,121,115,116,
+97,21,82,46,84,107,186,14,100,236,59,102,176,104,238,195,
+106,187,14,108,236,59,110,176,112,238,195,114,187,14,116,236,
+59,118,176,120,238,199,122,159,123,255,121,123,255,247,159,123,
+255,121,123,255,247,159,123,255,121,123,255,247,159,123,255,121,
+123,255,247,159,123,255,121,123,255,247,159,123,255,121,123,255,
+247,158,123,241,120,123,1,231,155,39,181,105,186,154,170,160,
+};
+static unsigned long z_len, z_pos, z_puts, z_ret;
+
+static int z_get(void *ctx)
+{
+    (void)ctx;
+    return z_pos < sizeof z_fix ? z_fix[z_pos++] : -1;
+}
+
+static int z_put(void *ctx, unsigned char c)
+{
+    (void)ctx;
+    ++z_puts;
+    if (z_len < sizeof z_out)
+        z_out[z_len] = c;
+    ++z_len;
+    return 0;
+}
+
+static void u_workload(unsigned rounds)
+{
+    unsigned r;
+    static struct uz z;
+    z.get = z_get;
+    z.put = z_put;
+    z.ctx = 0;
+    for (r = 0; r < rounds; ++r) {
+        long n;
+        z_pos = 0;
+        n = uz_decode(&z);
+        z_ret += (unsigned long)(n < 0 ? 999999UL : n);
+    }
+    z_sink = z_out;
+    __asm__ volatile("" ::: "memory");
+    if (z_len)
+        z_ret += (unsigned long)z_sink[(z_len < sizeof z_out ? z_len : sizeof z_out) - 1];
+}
+""", [])
+
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
@@ -1591,13 +1647,14 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'dmesg': ['m_len', 'm_writes', 'm_reads', 'm_ret', 'm_out'],
         'ed': ['e_len', 'e_writes', 'e_ret', 'e_out'],
         'pgrep': ['p_len', 'p_writes', 'p_ret', 'p_out'],
-        'wall': ['w_len', 'w_writes', 'w_reads', 'w_ret', 'w_out']}
+        'wall': ['w_len', 'w_writes', 'w_reads', 'w_ret', 'w_out'],
+        'unzx02': ['z_len', 'z_puts', 'z_ret', 'z_out']}
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
              'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192,
              'k_out': 4096, 'm_out': 8192, 'e_out': 8192, 'p_out': 8192,
-             'w_out': 8192}
+             'w_out': 8192, 'z_out': 8192}
 
 
 def symbols(elf):
@@ -1672,7 +1729,7 @@ def run(binary, tool, tmp):
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
-             'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall']
+             'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall', 'unzx02']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -1708,7 +1765,7 @@ def main():
                                 'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads',
                                 'q_writes', 'x_writes', 'r_writes', 'f_writes', 'c_writes',
                                 'k_writes', 'm_writes', 'm_reads', 'e_writes',
-                                'p_writes', 'w_writes', 'w_reads'))
+                                'p_writes', 'w_writes', 'w_reads', 'z_puts'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '

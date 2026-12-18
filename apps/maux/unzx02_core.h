@@ -23,6 +23,7 @@ struct uz {
     unsigned long dpos;
     unsigned off;
     unsigned char bitr;
+    unsigned wpos;                          /* A2-1795: dpos & (UZ_WINDOW-1), kept in sync */
 };
 
 static inline int uz_byte(struct uz *z)
@@ -42,19 +43,48 @@ static inline int uz_out(struct uz *z, unsigned char c)
 {
     if (z->dpos >= UZ_MAX_OUT)
         return -1;
-    z->win[z->dpos & (UZ_WINDOW - 1)] = c;
+    z->win[z->wpos] = c;
+    z->wpos = (z->wpos + 1) & (UZ_WINDOW - 1);
     z->dpos++;
     return z->put(z->ctx, c);
 }
 
+/* A2-1795: fast copy loop.  The source index walks the ring by
+ * increment (was a 32-bit (dpos-off) recompute per byte), the write
+ * index is the cached 16-bit wpos (was a 32-bit dpos&mask per byte),
+ * and dpos is only advanced per run (was a 32-bit increment plus a
+ * 32-bit UZ_MAX_OUT compare per byte).  Runs that would cross
+ * UZ_MAX_OUT fall back to the original per-byte uz_out loop so the
+ * partial-emission-then-error side effects are unchanged.  On a put
+ * failure the window/wpos/dpos state matches the old loop exactly. */
 static inline int uz_copy(struct uz *z, unsigned off, unsigned cnt)
 {
-    while (cnt--) {
-        unsigned char c = z->win[(z->dpos - off) & (UZ_WINDOW - 1)];
+    unsigned si = (z->wpos - off) & (UZ_WINDOW - 1);
+    unsigned done = 0;
 
-        if (uz_out(z, c))
-            return -1;
+    if (z->dpos + cnt > UZ_MAX_OUT) {
+        while (cnt--) {
+            unsigned char c = z->win[si];
+
+            si = (si + 1) & (UZ_WINDOW - 1);
+            if (uz_out(z, c))
+                return -1;
+        }
+        return 0;
     }
+    while (cnt--) {
+        unsigned char c = z->win[si];
+
+        z->win[z->wpos] = c;
+        z->wpos = (z->wpos + 1) & (UZ_WINDOW - 1);
+        si = (si + 1) & (UZ_WINDOW - 1);
+        ++done;
+        if (z->put(z->ctx, c)) {
+            z->dpos += done;
+            return -1;
+        }
+    }
+    z->dpos += done;
     return 0;
 }
 
@@ -110,6 +140,7 @@ static inline long uz_decode(struct uz *z)
     z->dpos = 0;
     z->off = 1;
     z->bitr = 0x80;
+    z->wpos = 0;
     for (;;) {
         if (state == 0) {
             int e = uz_elias(z, 1, 0, 0);
@@ -118,13 +149,36 @@ static inline long uz_decode(struct uz *z)
             if (e < 0)
                 return -1;
             cnt = e ? (unsigned)e : 256;
-            while (cnt--) {
-                int b = uz_byte(z);
+            if (z->dpos + cnt > UZ_MAX_OUT) {
+                /* A2-1795: original per-byte path preserves the
+                 * partial-emission-then-error semantics at the cap. */
+                while (cnt--) {
+                    int b = uz_byte(z);
 
-                if (b < 0)
-                    return -1;
-                if (uz_out(z, (unsigned char)b))
-                    return -1;
+                    if (b < 0)
+                        return -1;
+                    if (uz_out(z, (unsigned char)b))
+                        return -1;
+                }
+            } else {
+                unsigned done = 0;
+
+                while (cnt--) {
+                    int b = uz_byte(z);
+
+                    if (b < 0) {
+                        z->dpos += done;
+                        return -1;
+                    }
+                    z->win[z->wpos] = (unsigned char)b;
+                    z->wpos = (z->wpos + 1) & (UZ_WINDOW - 1);
+                    ++done;
+                    if (z->put(z->ctx, (unsigned char)b)) {
+                        z->dpos += done;
+                        return -1;
+                    }
+                }
+                z->dpos += done;
             }
             if (z->bitr == 0x80)
                 return -1;
