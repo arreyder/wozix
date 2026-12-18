@@ -42,9 +42,26 @@ static uint8_t g_read(void *ctx, uint16_t addr)
     return *(volatile uint8_t *)addr;
 }
 
+/* A maux user process runs in AUX RAM: RAMRD/RAMWRT are 1 at entry (probed
+ * below), so its code and data live in the selected aux bank.  The SDK's
+ * software path toggles those softswitches for its own data accesses, but a
+ * toggle to MAIN would also redirect the CPU's instruction fetch (the
+ * process's code is in aux) and the tool would execute garbage -- the
+ * A2FPGA bulkio spec's "execute from $D000-$FFFF while the switches are
+ * engine-owned" rule, restated for the software fallback.
+ *
+ * The transport therefore keeps the process's own mapping: the SDK's
+ * MAIN-space accesses read/write the process's aux memory (which is what
+ * "the caller's RAM" means here) and the RAMRD/RAMWRT writes are dropped.
+ * The status reads still report the real switch state, so the SDK saves and
+ * restores 1 correctly. */
 static void g_write(void *ctx, uint16_t addr, uint8_t v)
 {
     (void)ctx;
+    if (addr == A2F_BULKIO_SW_RAMRD_OFF || addr == A2F_BULKIO_SW_RAMRD_ON ||
+        addr == A2F_BULKIO_SW_RAMWRT_OFF || addr == A2F_BULKIO_SW_RAMWRT_ON) {
+        return;
+    }
     *(volatile uint8_t *)addr = v;
 }
 

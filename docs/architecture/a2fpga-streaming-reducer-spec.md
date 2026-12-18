@@ -239,12 +239,26 @@ lane count and the `A2F_RDC_CAP_LANES` capability.
 reached only through the tool's own bus access, and an absent card or a
 disabled offload falls through to the SDK's identical software path.
 
+### Guest smoke (MAME, 1 boot)
+
+The workstation image carries `/bin/fpgabench`; one headless `-nothrottle`
+boot of the staged copy (`scripts/test-a21674-mame.sh`, container
+`a2-1674-smoke`) runs `-h`, `--status` and `--verify --no-offload` and
+reads the exit codes + output off the booted volume.  On the stock
+Enhanced //e (no A2FPGA card): `-h` exits 0 with the usage,
+`--status` exits 0 with `bulkio=absent reducer=absent`, and
+`--verify --no-offload` exits 0 with
+`verify: result=PASS ops=30 checks=37 mismatches=0 errors=0`.  The same
+suite runs in the HOST full-system sim (`os/maux/a2boot/test/sim.c`, 0
+MAME boots) and additionally covers `--bulkio`, `--reduce` and
+`--lanes 2 --reduce`.
+
 ### Footprint and gates
 
-- `fpgabench.bin` **39,477 B**; `__heap_start $A80C`, `__bss_end $A801`;
-  soft-stack room to `__stack ($BF00)` = **5,876 B**, largest frame 162 B
-  (`main`), 5,458 B spare — `scripts/check-tool-stack.py` PASS
-  (127 shipped tools).  Margin to the `$BE00` ceiling = **5,620 B**.
+- `fpgabench.bin` **39,506 B**; `__heap_start $A829`, `__bss_end $A81E`;
+  soft-stack room to `__stack ($BF00)` = **5,847 B**, largest frame 162 B
+  (`main`), 5,429 B spare — `scripts/check-tool-stack.py` PASS
+  (127 shipped tools).  Margin to the `$BE00` ceiling = **5,591 B**.
 - `scripts/test-65c02-code.sh --built` PASS (0 failures, 0 warnings).
 - `make -C firmware/wpu-fpga test` and `test-asan` ×2 PASS; the new
   `test/fpgabench_host_test.c` runs **87 checks, 0 failures** under both
@@ -256,6 +270,18 @@ disabled offload falls through to the SDK's identical software path.
 
 ### SDK integration notes
 
+- **maux user processes run in AUX RAM** (`$C013`/`$C014` read `$80` at
+  entry), so their code and data are in the selected aux bank.  The SDK's
+  software path toggles RAMRD/RAMWRT for its data accesses; a toggle to
+  MAIN would also redirect the CPU's instruction fetch and the tool would
+  execute garbage (the bulkio spec's "execute from `$D000-$FFFF` while the
+  switches are engine-owned" rule, restated for the fallback).  The
+  `fpgabench` transport therefore **keeps the process's own mapping**: the
+  RAMRD/RAMWRT writes are dropped, MAIN-space SDK accesses read/write the
+  process's aux memory, and the status reads still report the real switch
+  state so the SDK saves/restores it correctly.  A HOST-sim trace with the
+  writes *not* dropped is the evidence: `--dbg-sum` executed one
+  `$C002` write and never reached its `printf` (guest `$?` = 128).
 - `a2f_bulkio_text_addr()` is inlined into `a2fpga_sdk.c` (A2-1674), so the
   portable SDK no longer needs the host model TU (`a2fpga_bulkio.c`) at
   link time; the guest links the SDK alone.

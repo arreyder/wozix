@@ -1,0 +1,19 @@
+# A2-1674: one-boot smoke of /bin/fpgabench on the stock Enhanced //e.
+#
+# Staged at /root/a21674.msh and typed as one command (`msh /root/a21674.msh`),
+# with sync + shutdown inside it.  Every check appends its exit code and its
+# output to /root/a21674.log, so the HOST reads the result off the booted
+# volume (a2minix cat /root/a21674.log) without scraping the screen.
+#
+# With no A2FPGA card the SDK must probe both engines absent and every
+# path must take the identical 65C02 software fallback.
+echo A21674-START > /root/a21674.log
+fpgabench -h >> /root/a21674.log 2>&1
+echo A21674-HELP-RC=$? >> /root/a21674.log
+fpgabench --status >> /root/a21674.log 2>&1
+echo A21674-STATUS-RC=$? >> /root/a21674.log
+fpgabench --verify --no-offload >> /root/a21674.log 2>&1
+echo A21674-VERIFY-RC=$? >> /root/a21674.log
+echo A21674-DONE >> /root/a21674.log
+sync
+shutdown
