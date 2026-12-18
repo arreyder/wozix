@@ -27,6 +27,10 @@ RDC_SRC   := src/a2fpga_reducer.c
 RDC_HDR   := include/a2fpga_reducer.h
 RDC_TEST  := test/test_a2fpga_reducer.c
 RDC_BENCH := test/bench_reducer_ab.c
+RDC_CASES := test/bench_reducer_cases.h
+# A2-1679: the vrEmu6502 matched A/B gate form of the reducer benchmark.
+EMU65_RDC_TEST := test/a2fpga_emu65_reducer_test.c
+CRC32_CORE_TEST := test/crc32_core_host_test.c
 TRACE_SRC := src/a2fpga_capture.c src/a2fpga_replay.c
 HARNESS_HDR := test/bench_harness.h
 
@@ -46,7 +50,8 @@ A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 all: test
 
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
-      build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench
+      build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
+      build/test_emu65_reducer build/test_crc32_core
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -54,11 +59,14 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_reducer
 	./build/test_sdk
 	./build/test_fpgabench
+	./build/test_emu65_reducer
+	./build/test_crc32_core
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/a2trace_asan build/test_bulkio_asan build/test_reducer_asan \
-           build/test_sdk_asan build/test_fpgabench_asan
+           build/test_sdk_asan build/test_fpgabench_asan \
+           build/test_emu65_reducer_asan build/test_crc32_core_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -66,6 +74,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_reducer_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_sdk_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fpgabench_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_emu65_reducer_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_crc32_core_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
@@ -153,6 +163,30 @@ build/test_fpgabench_asan: $(SDK_SRC) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) \
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -I../../apps/maux -o $@ $(SDK_SRC) $(TRACE_SRC) \
 	    $(BULKIO_SRC) $(RDC_SRC) $(FB_TEST)
+
+build/test_emu65_reducer: $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) \
+                          $(EMU65_RDC_TEST) $(RDC_CASES) $(HARNESS_HDR) \
+                          build/vrEmu6502.o $(RDC_HDR) $(BULKIO_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Itest -I$(VENDOR_DIR) -o $@ $(RDC_SRC) $(TRACE_SRC) \
+	    $(BULKIO_SRC) $(EMU65_RDC_TEST) build/vrEmu6502.o
+
+build/test_emu65_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(BULKIO_SRC) \
+                               $(EMU65_RDC_TEST) $(RDC_CASES) $(HARNESS_HDR) \
+                               build/vrEmu6502_asan.o $(RDC_HDR) $(BULKIO_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -Itest -I$(VENDOR_DIR) -o $@ $(RDC_SRC) $(TRACE_SRC) \
+	    $(BULKIO_SRC) $(EMU65_RDC_TEST) build/vrEmu6502_asan.o
+
+build/test_crc32_core: $(CRC32_CORE_TEST) ../../apps/maux/crc32_core.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -I../../apps/maux -o $@ $(CRC32_CORE_TEST)
+
+build/test_crc32_core_asan: $(CRC32_CORE_TEST) ../../apps/maux/crc32_core.h
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -I../../apps/maux -o $@ $(CRC32_CORE_TEST)
+
+
 
 build/gen_rtl_vectors: $(RTL_GEN) $(TRACE_SRC) $(BULKIO_SRC) $(RDC_SRC) \
                        $(BULKIO_HDR) $(RDC_HDR)

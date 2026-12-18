@@ -1,0 +1,83 @@
+/*
+ * crc32_core_host_test.c — A2-1679 host test for apps/maux/crc32_core.h.
+ *
+ * Pins the standard IEEE CRC-32 (the reducer's A2F_RDC_OP_CRC32) and the
+ * chunked-offload join: crc32_combine(crc32(A), crc32(B), len(B)) must
+ * equal crc32(A||B) for every split, which is what lets /bin/crc32 feed
+ * the reducer one RAM window at a time.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "crc32_core.h"
+
+static int failures;
+static int checks;
+
+#define CHECK(cond, msg)                                                \
+    do {                                                                \
+        checks++;                                                       \
+        if (!(cond)) {                                                  \
+            failures++;                                                 \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, (msg));      \
+        }                                                               \
+    } while (0)
+
+static uint8_t buf[8192];
+
+static void seed(void)
+{
+    uint32_t i;
+    for (i = 0u; i < sizeof(buf); i++) {
+        buf[i] = (uint8_t)(0x5Au + (uint8_t)(i * 7u) + (uint8_t)(i >> 8));
+    }
+}
+
+int main(void)
+{
+    size_t n;
+    seed();
+
+    /* Known vectors. */
+    CHECK(crc32_sw((const uint8_t *)"123456789", 9u) == 0xCBF43926u,
+          "CRC-32(\"123456789\") == 0xCBF43926");
+    CHECK(crc32_sw(buf, 0u) == 0u, "CRC-32(\"\") == 0");
+    CHECK(crc32_sw((const uint8_t *)"a", 1u) == 0xE8B7BE43u,
+          "CRC-32(\"a\") == 0xE8B7BE43");
+
+    /* crc32_combine == concatenation, every split of a 4096 B buffer. */
+    for (n = 1u; n < 4096u; n++) {
+        uint32_t whole = crc32_sw(buf, 4096u);
+        uint32_t a = crc32_sw(buf, (uint32_t)n);
+        uint32_t b = crc32_sw(buf + n, (uint32_t)(4096u - n));
+        uint32_t joined = crc32_combine(a, b, (uint32_t)(4096u - n));
+        if (joined != whole) {
+            CHECK(0, "crc32_combine split mismatch");
+            break;
+        }
+        checks++;
+    }
+
+    /* Empty second part is the identity. */
+    CHECK(crc32_combine(crc32_sw(buf, 64u), crc32_sw(buf + 64u, 0u), 0u) ==
+          crc32_sw(buf, 64u), "combine with an empty tail is identity");
+
+    /* Chunked 4x1024 join equals the whole 4096. */
+    {
+        uint32_t total = 0u;
+        size_t off;
+        int first = 1;
+        for (off = 0u; off < 4096u; off += 1024u) {
+            uint32_t c = crc32_sw(buf + off, 1024u);
+            total = first ? c : crc32_combine(total, c, 1024u);
+            first = 0;
+        }
+        CHECK(total == crc32_sw(buf, 4096u), "4x1024 chunk join equals whole");
+    }
+
+    printf("crc32_core: %d checks, %d failures\n", checks, failures);
+    if (failures == 0) {
+        printf("PASS\n");
+    }
+    return failures == 0 ? 0 : 1;
+}

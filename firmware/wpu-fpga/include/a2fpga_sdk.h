@@ -5,9 +5,10 @@
  * The SDK is C99/65C02-portable: it never allocates, uses only
  * uint8_t/uint16_t/uint32_t, and reaches the card through a caller-
  * supplied byte transport. On a maux guest the transport reads/writes
- * the slot-4 window with volatile pointers and `getenv` is libc's; on
- * the host it wraps the executable models (the unit suite does exactly
- * that), so the same source drives the real card and the test harness.
+ * the slot-4 window with volatile pointers and `getenv` is libc's (see
+ * a2fpga_maux.h for the userland-safe one); on the host it wraps the
+ * executable models (the unit suite does exactly that), so the same
+ * source drives the real card and the test harness.
  *
  * Policy:
  *   - probe the card once (bulkio ID/CAPS, reducer 0x52 side-port ID);
@@ -18,6 +19,21 @@
  *     software path with identical results;
  *   - every fallback reads/writes RAM through the same transport, so a
  *     caller sees one memory model either way.
+ *
+ * maux userland softswitch rule (A2-1674/A2-1679):
+ *   A maux user process runs in AUX RAM -- RAMRD ($C013) and RAMWRT
+ *   ($C014) read $80 at entry -- so its code and data live in the selected
+ *   aux bank.  The a2f_sdk_sw_* paths toggle RAMRD/RAMWRT for their data
+ *   accesses; from a process whose code is in $0200-$BFFF a toggle to MAIN
+ *   also redirects the CPU's own instruction fetch and the process executes
+ *   garbage.  The bulkio/reducer engines are safe (they own the switches
+ *   only while BUSY and the caller polls from LC/ROM or main with the
+ *   switches at their saved values), but the software fallback must either
+ *   run from $D000-$FFFF (LC/ROM) or keep the caller's mapping.  Wozix
+ *   userland should use a2fpga_maux.h (a2f_maux_io_init / a2f_maux_sdk_init),
+ *   whose transport drops the RAMRD/RAMWRT writes and lets the SDK's
+ *   MAIN-space accesses read/write the process's own aux memory while the
+ *   status reads still report the real switch state.
  */
 #ifndef A2FPGA_SDK_H
 #define A2FPGA_SDK_H

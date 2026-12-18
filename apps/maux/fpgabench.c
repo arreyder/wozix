@@ -21,6 +21,8 @@
 
 #include <kstat.h>              /* struct maux_tickinfo, maux_tick */
 
+#include "a2fpga_maux.h"
+
 #include "fpgabench_core.h"
 
 /* The RAM window the SDK's software path and the model engines share.
@@ -29,47 +31,6 @@ static uint8_t fb_win[FB_BULKIO_SPAN];
 
 /* Reducer self-check length (the host test sweeps 0/1/15/256/4096). */
 #define FB_GUEST_LEN 0x200u
-
-/* ------------------------------------------------------------------ */
-/* Guest transport                                                     */
-/* ------------------------------------------------------------------ */
-
-/* Direct 65C02 bus access: RAM, the softswitches the SDK's software path
- * drives, and the A2FPGA slot-4 register window all answer here. */
-static uint8_t g_read(void *ctx, uint16_t addr)
-{
-    (void)ctx;
-    return *(volatile uint8_t *)addr;
-}
-
-/* A maux user process runs in AUX RAM: RAMRD/RAMWRT are 1 at entry (probed
- * below), so its code and data live in the selected aux bank.  The SDK's
- * software path toggles those softswitches for its own data accesses, but a
- * toggle to MAIN would also redirect the CPU's instruction fetch (the
- * process's code is in aux) and the tool would execute garbage -- the
- * A2FPGA bulkio spec's "execute from $D000-$FFFF while the switches are
- * engine-owned" rule, restated for the software fallback.
- *
- * The transport therefore keeps the process's own mapping: the SDK's
- * MAIN-space accesses read/write the process's aux memory (which is what
- * "the caller's RAM" means here) and the RAMRD/RAMWRT writes are dropped.
- * The status reads still report the real switch state, so the SDK saves and
- * restores 1 correctly. */
-static void g_write(void *ctx, uint16_t addr, uint8_t v)
-{
-    (void)ctx;
-    if (addr == A2F_BULKIO_SW_RAMRD_OFF || addr == A2F_BULKIO_SW_RAMRD_ON ||
-        addr == A2F_BULKIO_SW_RAMWRT_OFF || addr == A2F_BULKIO_SW_RAMWRT_ON) {
-        return;
-    }
-    *(volatile uint8_t *)addr = v;
-}
-
-static const char *g_getenv(void *ctx, const char *name)
-{
-    (void)ctx;
-    return getenv(name);
-}
 
 static uint32_t g_ticks(void *ctx)
 {
@@ -145,11 +106,7 @@ int main(int argc, char **argv)
         args.cmd = FB_CMD_VERIFY;
     }
 
-    io.ctx = 0;
-    io.read = g_read;
-    io.write = g_write;
-    io.getenv = g_getenv;
-    if (a2f_sdk_init(&sdk, &io) != 0) {
+    if (a2f_maux_sdk_init(&sdk, &io) != 0) {
         printf("fpgabench: SDK init failed\n");
         return 2;
     }

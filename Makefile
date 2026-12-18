@@ -563,15 +563,29 @@ $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_
 # shared core (apps/maux/fpgabench_core.h) is host-tested by
 # firmware/wpu-fpga/test/fpgabench_host_test.c.
 A2FPGA_SDK_SRC := firmware/wpu-fpga/src/a2fpga_sdk.c
+A2FPGA_MAUX_SRC := firmware/wpu-fpga/src/a2fpga_maux.c
 A2FPGA_SDK_HDRS := firmware/wpu-fpga/include/a2fpga_sdk.h \
                    firmware/wpu-fpga/include/a2fpga_bulkio.h \
-                   firmware/wpu-fpga/include/a2fpga_reducer.h
+                   firmware/wpu-fpga/include/a2fpga_reducer.h \
+                   firmware/wpu-fpga/include/a2fpga_maux.h
 $(BIN)/maux-llvm/fpgabench.bin: apps/maux/fpgabench.c apps/maux/fpgabench_core.h \
-    $(A2FPGA_SDK_SRC) $(A2FPGA_SDK_HDRS) $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a \
-    $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+    $(A2FPGA_SDK_SRC) $(A2FPGA_MAUX_SRC) $(A2FPGA_SDK_HDRS) $(MAUX_APP_HDRS) \
+    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Ifirmware/wpu-fpga/include \
-	    -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/fpgabench.c $(A2FPGA_SDK_SRC)
+	    -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/fpgabench.c $(A2FPGA_SDK_SRC) \
+	    $(A2FPGA_MAUX_SRC)
+
+# A2-1679: /bin/crc32 -- the standard IEEE CRC-32 over files/stdin, offloaded
+# to the A2FPGA streaming reducer (chunked + crc32_combine) with the SDK's
+# automatic 65C02 software fallback.  0 kernel bytes.
+$(BIN)/maux-llvm/crc32.bin: apps/maux/crc32.c apps/maux/crc32_core.h \
+    $(A2FPGA_SDK_SRC) $(A2FPGA_MAUX_SRC) $(A2FPGA_SDK_HDRS) $(MAUX_APP_HDRS) \
+    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Ifirmware/wpu-fpga/include \
+	    -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/crc32.c $(A2FPGA_SDK_SRC) \
+	    $(A2FPGA_MAUX_SRC)
 
 # A2-1362: the A2CoGS FIFO + network throughput benchmark (0 kernel bytes).
 # The pure core (apps/maux/cogsbench_core.h) is driven on the host by

@@ -165,6 +165,26 @@ up) wins**, and the lane count only matters for the 2–3 cyc/B ops
 are bus-bound). The `a2emu65` cross-check runs the same CRC32 image in
 both tools and matches exactly (15,254 = 15,254 cycles).
 
+### A2-1679 gate test (64 / 512 / 4096 B)
+
+`make -C firmware/wpu-fpga test` (and `test-asan`) now runs
+`test/a2fpga_emu65_reducer_test.c` — 45 cases (5 ops × {64, 512, 4096} B
+× {1, 2, 4} lanes) with the same engine, and **requires every row to be
+bit-for-bit equal**.  Measured cycles (vrEmu6502, 1.023 MHz):
+
+| op | 64 B SW | 64 B HW | 512 B SW | 512 B HW | 4096 B SW | 4096 B HW | best speedup | N\* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sum32 | 1,725 | 314 | 12,650 | 790 | 100,630 | 4,598 | 21.9× | 3.9 B |
+| freq (1-byte) | 1,381 | 342 | 9,850 | 818 | 78,190 | 4,626 | 16.9× | 6.6 B |
+| linecount | 1,317 | 342 | 9,338 | 818 | 74,078 | 4,626 | 16.0× | 7.0 B |
+| minmax | 1,658 | 278 | 12,003 | 754 | 95,303 | 4,562 | 20.9× | 1.8 B |
+| crc32 | 3,981 | 314 | 30,370 | 790 | 242,022 | 4,598 | 52.6× | 0.7 B |
+
+HW columns are the best lane count (4 for freq/linecount/minmax, any for
+sum32/crc32, which are bus-bound); `hw_eng` is 4,374 engine cycles at
+4,096 B and `hw_cpu` 188–252 for the MMIO setup + poll.  The same
+`N*` fits as the bench above: every measured size wins.
+
 ## 7. Fabric budget (10k reference vs 12k expansion)
 
 Costs: base 900 LUT + 300 FF, per lane 550 LUT + 64 FF
