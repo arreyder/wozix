@@ -743,7 +743,13 @@ int main(int argc, char *argv[])
      * every path that touches a pid file is inside it. */
     {
         char tmpl[160];
-        snprintf(tmpl, sizeof tmpl, "%s/svctest-pid-XXXXXX", host_tmpdir());
+        /* A2-1720: the pid dir goes through service -p, whose buffer is
+         * the guest's RC_RUNDIR_MAX (40): use $TMPDIR only when the
+         * mkdtemp path fits it, else the short /tmp default. */
+        const char *td = host_tmpdir();
+        if (strlen(td) + sizeof "/svctest-pid-XXXXXX" > RC_RUNDIR_MAX)
+            td = "/tmp";
+        snprintf(tmpl, sizeof tmpl, "%s/svctest-pid-XXXXXX", td);
         if (mkdtemp(tmpl)) {
             unsigned k = 0;
             while (tmpl[k] && k + 1 < sizeof PDIR) {
