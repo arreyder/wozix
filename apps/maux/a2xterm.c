@@ -199,6 +199,15 @@ int main(int argc,char **argv) {
             fontname=argv[i];
         else {fputs("usage: a2xterm [-d display] [-e command] [-q] [-f font]\n",stderr); return 2;}
     }
+    /* A2-1614 audit: on-chip hostname resolution is deliberately NOT wired
+     * here. Measured on this link: __heap_start $B16B and the heap-wrap gate
+     * (check-tool-stack: it must stay <= $B700 because xt_init heap-allocates
+     * the history) leaves 1,429 B; the shared chip resolver moves it to $D6C9
+     * (+9,566 B, and the flat image + LC payload no longer fit $BE00), and even
+     * a /etc/hosts-only subset moves it to $C1F4 (+4,233 B, .bss overflow by
+     * 844 B). The Language Card overlay has 5,764 B free. A display name
+     * therefore keeps the existing path: net_open falls back to a2netgw, which
+     * resolves it host-side. Evidence: reports/agent-8/A2-1614.md. */
     if(x11_connect(&c,display,0,0,0,(char *)req,80)) {fprintf(stderr,"a2xterm: %s\n",(char *)req);return 1;}
 #ifdef A2XTERM_HOST
     host_xfd=c.fd;

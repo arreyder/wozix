@@ -290,3 +290,35 @@ int maux_resolve_chip(const char *name, ip4_addr *out)
 {
     return chip_resolve(name, out);
 }
+
+/* The client-side bridge (A2-1614; resolve.h): the same chip-only order as
+ * maux_resolve_chip, but shaped for the tools that build a "tcp://host:port"
+ * spec -- a literal is copied unchanged (no I/O, so the raw-IPv4 fast path
+ * stays fast) and a name becomes the dotted literal the chip transport takes.
+ * `out` is written only on success. */
+int maux_resolve_literal(const char *host, char *out, unsigned cap)
+{
+    ip4_addr a;
+    unsigned n;
+
+    if (!host || !*host || !out || cap < MAUX_RESOLVE_LITERAL_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (rc_ip4_parse(host, &a)) {
+        n = (unsigned)strlen(host);
+        if (n >= cap) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(out, host, n + 1u);
+        return 0;
+    }
+    if (chip_resolve(host, &a) != 0)
+        return -1;
+    if (rc_ip4_format(a, out, (int)cap) <= 0) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}

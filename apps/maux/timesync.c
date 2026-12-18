@@ -27,6 +27,7 @@
 #include <maux.h>
 #include <net.h>
 #include <stdio.h>
+#include <resolve.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -214,7 +215,23 @@ int main(int argc, char *argv[])
         /* else fall through to the RFC 868 host. */
     }
 
-    snprintf(spec, sizeof spec, "tcp://%s:%u", host, port);
+    /* A2-1614: resolve the server over the chip first. A dotted IPv4 literal
+     * is copied unchanged (no I/O); a name goes through /etc/hosts and the
+     * W5100 DNS. The helper never uses the SSC, so --cogs and its card lease
+     * are untouched. A name the chip cannot place keeps the gateway fallback
+     * below, announced so it is not silent. */
+    {
+        char lit[MAUX_RESOLVE_LITERAL_MAX];
+        const char *connect_host = host;
+
+        if (maux_resolve_literal(host, lit, sizeof lit) == 0)
+            connect_host = lit;
+        else
+            fprintf(stderr,
+                    "timesync: cannot resolve %s over the chip, trying the "
+                    "gateway\n", host);
+        snprintf(spec, sizeof spec, "tcp://%s:%u", connect_host, port);
+    }
     net_prefer_ksock(1);
     if (net_open(spec) < 0) {
         fprintf(stderr, "timesync: connect %s:%u failed (%u)\n", host, port, net_error());

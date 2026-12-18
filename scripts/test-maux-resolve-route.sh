@@ -48,7 +48,10 @@ say "$HTAIL"
 case "$HTAIL" in *"0 failures") ;; *) say "test-maux-resolve-route: host core failed"; exit 1;; esac
 
 say "== target builds (LLVM-MOS) =="
-for t in route host httpget nc; do
+# A2-1614: the four wired clients join the size/headroom gate; a2xterm is
+# built too but its resolution stays on the gateway (the audit in
+# reports/agent-8/A2-1614.md proves the chip resolver cannot fit its link).
+for t in route host httpget nc telnet gopher timesync a2xterm; do
     stage_make "bin/maux-llvm/$t.bin" >>"$LOG" 2>&1
     BIN="$ROOT/build/bin/maux-llvm/$t.bin"
     MAP="$ROOT/build/bin/maux-llvm/$t.map"

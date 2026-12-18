@@ -21,6 +21,55 @@ struct gopher_item {
     unsigned port;                      /* the item's port (70 when absent) */
 };
 
+/* A2-1614: build the "tcp://host:port" spec gp_connect opens. `host_literal`
+ * (may be NULL) is consulted with the host first: 0 = it wrote the transport
+ * host into `lit` (a dotted literal copied unchanged, or a name resolved over
+ * the chip), -1 = the name did not resolve. The spec is built either way; on
+ * -1 it keeps the original name, so net.c's gateway fallback can still resolve
+ * it. Returns 0, -1 when the spec will not fit, or -2 when the name was not
+ * placed (the caller can say so before the fallback). Pure C: the gopher host
+ * test drives it with a scripted callback. */
+static int gopher_spec(const char *host, unsigned port,
+                       int (*host_literal)(const char *, char *, unsigned),
+                       char *spec, unsigned cap)
+{
+    char lit[20];
+    const char *use = host;
+    unsigned pv = port ? port : GOPHER_PORT_DEF;
+    unsigned o = 0, i, n;
+    char digits[6];
+    int nd = 0, placed = 1;
+
+    if (!host || !*host || !spec || cap < 12)
+        return -1;
+    if (host_literal) {
+        if (host_literal(host, lit, sizeof lit) == 0) {
+            n = (unsigned)strlen(lit);
+            if (n == 0 || n >= sizeof lit)
+                return -1;              /* a backend handed back junk */
+            use = lit;
+        } else {
+            placed = 0;
+        }
+    }
+    n = (unsigned)strlen(use);
+    if (6u + n + 1u + 5u + 1u > cap)     /* "tcp://" + host + ":" + <=5 + NUL */
+        return -1;
+    for (i = 0; "tcp://"[i]; i++)
+        spec[o++] = "tcp://"[i];
+    for (i = 0; use[i]; i++)
+        spec[o++] = use[i];
+    spec[o++] = ':';
+    do {
+        digits[nd++] = (char)('0' + (pv % 10u));
+        pv /= 10u;
+    } while (pv);
+    while (nd > 0)
+        spec[o++] = digits[--nd];
+    spec[o] = '\0';
+    return placed ? 0 : -2;
+}
+
 /* Advance *i past the next newline, so a rejected line cannot stall a loop. */
 static void gopher_skip_line(const char *buf, int len, int *i)
 {

@@ -25,6 +25,46 @@ static void check(int cond, const char *what)
     }
 }
 
+/* --- A2-1614: the resolver-aware spec builder --- */
+static int glit_calls, glit_rc;
+static char glit_seen[64];       /* a copy: `host` lives in the caller's frame */
+
+static int fake_literal(const char *host, char *out, unsigned cap)
+{
+    ++glit_calls;
+    snprintf(glit_seen, sizeof glit_seen, "%s", host);
+    if (glit_rc)
+        return -1;
+    snprintf(out, cap, "%s", "203.0.113.6");
+    return 0;
+}
+
+static void test_gopher_spec(void)
+{
+    char spec[GOPHER_HOST_MAX + 24];
+
+    glit_calls = 0;
+    glit_rc = 0;
+    check(gopher_spec("gopher.example.org", 0, fake_literal, spec, sizeof spec) == 0 &&
+              strcmp(spec, "tcp://203.0.113.6:70") == 0 &&
+              glit_calls == 1 && strcmp(glit_seen, "gopher.example.org") == 0,
+          "gopher_spec: a name lands the dotted literal and the default port");
+    check(gopher_spec("gopher.example.org", 105, fake_literal, spec, sizeof spec) == 0 &&
+              strcmp(spec, "tcp://203.0.113.6:105") == 0,
+          "gopher_spec: the item port survives the resolution");
+    glit_rc = 1;
+    check(gopher_spec("gone.example.org", 70, fake_literal, spec, sizeof spec) == -2 &&
+              strcmp(spec, "tcp://gone.example.org:70") == 0,
+          "gopher_spec: an unplaced name returns -2 and keeps the name");
+    check(gopher_spec("h", 0, 0, spec, sizeof spec) == 0 &&
+              strcmp(spec, "tcp://h:70") == 0,
+          "gopher_spec: no resolver keeps the original name");
+    check(gopher_spec("h", 0, 0, spec, 8) == -1,
+          "gopher_spec: a spec too small for the port is refused");
+    check(gopher_spec("", 0, fake_literal, spec, sizeof spec) == -1,
+          "gopher_spec: an empty host is refused");
+}
+
 static void test_gopher(void)
 {
     struct gopher_item it;
@@ -216,6 +256,7 @@ static void test_ask(void)
 int main(void)
 {
     test_gopher();
+    test_gopher_spec();
     test_ask();
     printf("gopher_ask: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;

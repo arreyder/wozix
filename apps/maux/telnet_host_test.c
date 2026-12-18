@@ -65,6 +65,60 @@ static void feed(struct tel_iac *s, const unsigned char *in, unsigned n, struct 
     }
 }
 
+/* --- A2-1614: the resolver-aware target parse --- */
+static int lit_calls, lit_rc;
+static char lit_seen[64];        /* a copy: `host` lives in the caller's frame */
+
+/* Mirrors maux_resolve_literal's contract: a dotted literal passes through
+ * unchanged, a name comes back as the resolved literal, and a name it cannot
+ * place is -1 with errno untouched by this test. */
+static int fake_literal(const char *host, char *out, unsigned cap)
+{
+    ++lit_calls;
+    snprintf(lit_seen, sizeof lit_seen, "%s", host);
+    if (lit_rc)
+        return -1;
+    if (strcmp(host, "1.2.3.4") == 0) {
+        snprintf(out, cap, "%s", host);
+        return 0;
+    }
+    snprintf(out, cap, "%s", "203.0.113.9");
+    return 0;
+}
+
+static void check_resolver_wiring(char *spec, unsigned cap)
+{
+    lit_calls = 0;
+    lit_rc = 0;
+    check(telnet_parse_target_res("example.com", 0, fake_literal, spec, cap) == 0 &&
+              strcmp(spec, "N:TCP://203.0.113.9:23") == 0 &&
+              lit_calls == 1 && strcmp(lit_seen, "example.com") == 0,
+          "resolve: a name lands the dotted literal in the spec");
+    check(telnet_parse_target_res("1.2.3.4", 0, fake_literal, spec, cap) == 0 &&
+              strcmp(spec, "N:TCP://1.2.3.4:23") == 0,
+          "resolve: a literal passes through byte-for-byte");
+    check(telnet_parse_target_res("example.com:2323", 0, fake_literal, spec, cap) == 0 &&
+              strcmp(spec, "N:TCP://203.0.113.9:2323") == 0 &&
+              strcmp(lit_seen, "example.com") == 0,
+          "resolve: the host:port form resolves only the host part");
+    lit_rc = 1;
+    check(telnet_parse_target_res("lab:23", 0, fake_literal, spec, cap) == -2 &&
+              strcmp(spec, "N:TCP://lab:23") == 0,
+          "resolve: an unplaced name returns -2 and keeps the name");
+    check(telnet_parse_target_res("lab", "37", fake_literal, spec, cap) == -2 &&
+              strcmp(spec, "N:TCP://lab:37") == 0,
+          "resolve: an unplaced name with a port argument keeps both");
+    {
+        int before = lit_calls;
+
+        check(telnet_parse_target_res("a b", 0, fake_literal, spec, cap) == -1 &&
+                  lit_calls == before,
+              "resolve: the host check runs before the callback");
+    }
+    check(telnet_parse_target_res(0, 0, fake_literal, spec, cap) == -1,
+          "resolve: a null host is still rejected");
+}
+
 int main(void)
 {
     struct tel_iac s;
@@ -86,6 +140,8 @@ int main(void)
     check(telnet_parse_target("h", "65536", spec, sizeof spec) != 0, "port 65536 rejected");
     check(telnet_parse_target("h", "x", spec, sizeof spec) != 0, "non-numeric port rejected");
     check(telnet_parse_target("h:23", "24", spec, sizeof spec) != 0, "host:port + port arg rejected");
+
+    check_resolver_wiring(spec, sizeof spec);
 
     /* --- IAC IAC -> literal 0xFF --- */
     tel_iac_init(&s);

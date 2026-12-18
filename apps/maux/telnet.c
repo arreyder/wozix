@@ -36,6 +36,7 @@
 #include <fcntl.h>
 #include <maux.h>
 #include <net.h>
+#include <resolve.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,9 +92,11 @@ static void usage(FILE *to)
         "  port          TCP port 1-65535 (default 23)\n"
         "  -s, --serial  allow the a2netgw gateway on the Slot 2 SSC\n"
         "  -h, --help    this text\n"
-        "A dotted IPv4 host goes over the Slot 3 Uthernet II (W5100).\n"
-        "Anything else, or MAUX_NET_BACKEND=netd, needs the serial gateway,\n"
-        "which is off unless --serial is given: a getty may share that SSC.\n"
+        "A dotted IPv4 host goes over the Slot 3 Uthernet II (W5100); a\n"
+        "name is resolved first (/etc/hosts, then a W5100 DNS query). A\n"
+        "name the chip cannot resolve, or MAUX_NET_BACKEND=netd, needs the\n"
+        "serial gateway, which is off unless --serial is given: a getty\n"
+        "may share that SSC.\n"
         "Exit: 0 session, 1 network, 2 usage, 3 needs --serial.\n");
 }
 
@@ -144,9 +147,28 @@ int main(int argc, char *argv[])
         usage(stderr);
         return TEL_EXIT_USAGE;
     }
-    if (telnet_parse_target(a.host, a.port, spec, sizeof spec) != 0) {
-        fprintf(stderr, "telnet: bad target '%s'\n", a.host);
-        return TEL_EXIT_USAGE;
+    /* A2-1614: resolve the target host over the chip before opening anything.
+     * maux_resolve_literal copies a dotted IPv4 literal unchanged (no I/O, the
+     * fast path) and resolves a name through /etc/hosts and a W5100 DNS query;
+     * it never touches the SSC, so a name it cannot place is refused here,
+     * before the gateway decision -- not after a frame has gone out. */
+    {
+        int tr = telnet_parse_target_res(a.host, a.port, maux_resolve_literal,
+                                         spec, sizeof spec);
+
+        if (tr < 0 && tr != -2) {
+            fprintf(stderr, "telnet: bad target '%s'\n", a.host);
+            return TEL_EXIT_USAGE;
+        }
+        if (tr == -2 && !a.serial) {
+            fprintf(stderr,
+                    "telnet: cannot resolve '%s' over the chip\n"
+                    "        (no /etc/hosts entry and no W5100 DNS answer).\n"
+                    "        A dotted IPv4 address goes over the Slot 3\n"
+                    "        Uthernet II; a2netgw on the Slot 2 SSC can\n"
+                    "        resolve names too, with --serial.\n", a.host);
+            return TEL_EXIT_NO_SERIAL;
+        }
     }
 
     /* A2-1253: prefer the chip and, unless --serial asked for it, refuse the
