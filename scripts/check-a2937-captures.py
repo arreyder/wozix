@@ -105,7 +105,7 @@ def main():
     mark_names = ["boot-prompt", "boot-ok"] + ["s%02d" % i for i in range(1, 17)] + [
         "part1", "n01", "n02", "n03", "n04", "net-done", "x01", "x02", "x11-done", "halted"]
     mark_res = {
-        "boot-prompt": r"^msh\$ ", "boot-ok": r"^A2937-BOOT-OK$",
+        "boot-prompt": r"^(?:msh|a2e0)\$ ", "boot-ok": r"^A2937-BOOT-OK$",
         "part1": r"^A2937-PART1-DONE$", "net-done": r"^A2937-NET-DONE$",
         "x11-done": r"^A2937-X11-DONE$",
         "halted": r"^System halted -- it is safe to reset\.$",

@@ -40,6 +40,7 @@
 #include <unistd.h>
 
 #include "crtidle_core.h"
+#include "profile_core.h"   /* /etc/profile KEY=VALUE lines (A2-1814) */
 #include "pty_relay_core.h"  /* pr_to_master: Enter -> $8D commit */
 #include "rc_login.h"        /* LOGIN_REQUIRED (A2-1616) */
 #include "ttyname.h"         /* tty_of_fd: the console's utmp line (A2-1616) */
@@ -48,6 +49,7 @@
 #define MW_REAL_SHELL "/bin/msh.real"
 #define MW_BLANKER    "/bin/crtblank"
 #define MW_RC_CONF    "/etc/rc.conf"
+#define MW_PROFILE    "/etc/profile"
 #define MW_TAIL_MAX   64
 
 extern char **environ;
@@ -101,6 +103,59 @@ static unsigned long mw_timeout(void)
     if (ci_scan_timeout(&s, &v))
         return v;
     return CI_DEFAULT_TIMEOUT;
+}
+
+/* A2-1814 (P2-a2e0-PS1-PROMPT): source /etc/profile assignments into the
+ * environment before any mode runs, so the relay's own prompt and every
+ * spawned shell -- console relay, `-i` telnet passthrough, the serial
+ * getty pipes and login's /bin/msh -- see the image's PS1 ("a2e0$ ").
+ * setenv(..., 0) never clobbers an inherited variable, so an explicit
+ * PS1 override (a script, a test harness) wins. */
+static void mw_apply_profile(void)
+{
+    char line[128];
+    unsigned len = 0;
+    int fd, drop = 0;
+
+    fd = open(MW_PROFILE, O_RDONLY);
+    if (fd < 0)
+        return;
+    for (;;) {
+        char chunk[96];
+        int n = (int)read(fd, chunk, sizeof chunk), i;
+
+        if (n <= 0)
+            break;
+        for (i = 0; i < n; ++i) {
+            char c = chunk[i];
+
+            if (c == '\n') {
+                if (!drop) {
+                    char k[32], v[96];
+
+                    line[len] = 0;
+                    if (pf_parse_line(line, (int)len, k, sizeof k,
+                                      v, sizeof v))
+                        (void)setenv(k, v, 0);
+                }
+                len = 0;
+                drop = 0;
+            } else if (!drop) {
+                if (len < sizeof line - 1)
+                    line[len++] = c;
+                else
+                    drop = 1;   /* overlong line: wait for its newline */
+            }
+        }
+    }
+    if (!drop && len) {
+        char k[32], v[96];
+
+        line[len] = 0;
+        if (pf_parse_line(line, (int)len, k, sizeof k, v, sizeof v))
+            (void)setenv(k, v, 0);
+    }
+    close(fd);
 }
 
 static unsigned long mw_now(void)
@@ -304,6 +359,7 @@ int main(int argc, char **argv)
     pid_t pid;
 
     (void)argc;
+    mw_apply_profile();
     if (argc > 1)
         return mw_passthrough(argc, argv);
 

@@ -71,17 +71,17 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix='a2-1533-telnet-'))
     # case 1: one command and output, clean, then exit
     (r1,), o1 = run(tmp, 'uname', [('http', b'uname -a\r\nexit\r\n')])
-    check(b'msh$ uname -a\r\n' in r1 and b'Wozix ' in r1,
+    check(b'a2e0$ uname -a\r\n' in r1 and b'Wozix ' in r1,
           'uname -a relayed with its output', repr(r1[:120]))
     check(b'usage:' not in r1, 'no corrupted-argument usage error', repr(r1[:160]))
-    check(b'msh$ exit\r\n' in r1, 'exit reached the shell', repr(r1[-40:]))
+    check(b'a2e0$ exit\r\n' in r1, 'exit reached the shell', repr(r1[-40:]))
     check(re.search(r'(?m)^W5HTTP 0 .*close=([1-9]\d*)', o1) is not None,
           'the session closed (inetd tore it down)',
           next((m[0] for m in re.finditer(r'(?m)^W5HTTP 0 .*$', o1)), ''))
     # case 2: rapid typeahead in one segment, every line in order
     (r2,), o2 = run(tmp, 'typeahead', [('http', b'cd home\r\nls\r\npwd\r\nexit\r\n')])
-    want = [b'msh$ cd home\r\n', b'msh$ ls\r\n', b'apple\r\n',
-            b'msh$ pwd\r\n', b'/home/\r\n', b'msh$ exit\r\n']
+    want = [b'a2e0$ cd home\r\n', b'a2e0$ ls\r\n', b'apple\r\n',
+            b'a2e0$ pwd\r\n', b'/home/\r\n', b'a2e0$ exit\r\n']
     pos = 0
     for w in want:
         i = r2.find(w, pos)
@@ -105,17 +105,17 @@ def main():
           'all four post-hangup sessions were served (no pair leak)',
           '; '.join(f'#{i}:{len(r)}B' for i, r in enumerate(rs)))
     if len(rs) == 4:
-        check(b'Wozix ' in rs[0] and b'msh$ exit\r\n' in rs[0],
+        check(b'Wozix ' in rs[0] and b'a2e0$ exit\r\n' in rs[0],
               'session 1 after boot served uname', repr(rs[0][:80]))
         pos = 0
-        for w in (b'msh$ cd home\r\n', b'msh$ ls\r\n', b'apple\r\n',
-                  b'msh$ pwd\r\n', b'/home/\r\n', b'msh$ exit\r\n'):
+        for w in (b'a2e0$ cd home\r\n', b'a2e0$ ls\r\n', b'apple\r\n',
+                  b'a2e0$ pwd\r\n', b'/home/\r\n', b'a2e0$ exit\r\n'):
             i = rs[1].find(w, pos)
             check(i >= 0, f'post-hangup typeahead {w!r} in order', repr(rs[1]))
             if i >= 0:
                 pos = i + len(w)
         check(b'Wozix ' in rs[2], 'session 3 served uname', repr(rs[2][:80]))
-        check(b'msh$ pwd\r\n' in rs[3] and b'msh$ exit\r\n' in rs[3],
+        check(b'a2e0$ pwd\r\n' in rs[3] and b'a2e0$ exit\r\n' in rs[3],
               'session 4 served pwd (fresh shell: root)', repr(rs[3][:80]))
     check('no free PTY pair' not in o3, 'no pair-exhaustion failure log', '')
     check(re.search(r'(?m)^W5HTTP 0 .*close=([1-9]\d*)', o3) is not None,

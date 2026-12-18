@@ -50,7 +50,7 @@ def verdict(name, lines, extra=''):
 
 def run(args, **kw):
     return subprocess.run([SIM, boot, SPROM, card, '--mockingboard', '--max', '2000000000',
-                           '--on', 'msh$', args[0], '--until', ' END', *args[1:]],
+                           '--on', 'a2e0$', args[0], '--until', ' END', *args[1:]],
                           capture_output=True, timeout=600, **kw)
 
 

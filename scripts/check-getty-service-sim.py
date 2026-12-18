@@ -104,7 +104,7 @@ def on(*pairs):
 def boot_auto_session(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-auto")
     scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-auto", 64,
-                    on(("msh$", "service getty status\\r"),
+                    on(("a2e0$", "service getty status\\r"),
                        ("getty: running", "echo CONSOLEOK\\r"),
                        ("+400000000", "echo ZZDONE\\r")) + [
                      # sim.c takes at most 8 --ssc-in steps: combine
@@ -131,7 +131,7 @@ def boot_auto_session(sim_bin, sprom, card, work, root):
 def boot_stop_start(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-restart")
     scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-restart", 64,
-                    on(("msh$", "service getty stop\\r"),
+                    on(("a2e0$", "service getty stop\\r"),
                        ("getty: stopped", "service getty start\\r"),
                        ("getty: started", "service getty status\\r"),
                        ("+700000000", "echo ZZDONE\\r")) + [
@@ -150,7 +150,7 @@ def boot_netd_suppress(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-netd",
                           edits={"ENABLE_NETD": "YES"})
     scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-netd", 64,
-                    on(("msh$", "service getty status\\r"),
+                    on(("a2e0$", "service getty status\\r"),
                        ("+200000000", "echo ZZDONE\\r")) + ["--until", "ZZDONE"])
     check("getty: stopped" in scr, "netd: console status says stopped", scr[-400:])
     check("press Return" not in wire, "netd: ENABLE_NETD=YES suppresses autostart (no banner)", wire[:400])
@@ -159,7 +159,7 @@ def boot_netd_suppress(sim_bin, sprom, card, work, root):
 def boot_lowbanks(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-lowbank")
     scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-lowbank", 7,
-                    on(("msh$", "service getty status\\r"),
+                    on(("a2e0$", "service getty status\\r"),
                        ("getty: stopped", "service getty start\\r"),
                        ("+300000000", "echo ZZDONE\\r")) + [
                      # At 7 banks the first shell spawn can fail
@@ -183,7 +183,7 @@ def boot_irq_on_free(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-irqfree",
                           edits={"ENABLE_GETTY": "NO"})
     scr, wire, tap = sim(sim_bin, sprom, scratch, boot, work, "getty-irqfree", 64,
-                    on(("msh$", "head -c 1 /dev/ttya0; echo HDONE\\r"),
+                    on(("a2e0$", "head -c 1 /dev/ttya0; echo HDONE\\r"),
                        ("HDONE", "getty -1 &\\r"),
                        ("+300000000", "echo ZZDONE\\r")) +
                     ["--ssc-in", "+50000000", "X",
@@ -206,7 +206,7 @@ def boot_netd_held(sim_bin, sprom, card, work, root):
     scratch, boot = stage(card, work, root, "getty-held",
                           edits={"ENABLE_GETTY": "NO", "ENABLE_NETD": "YES"})
     scr, wire, _tap = sim(sim_bin, sprom, scratch, boot, work, "getty-held", 64,
-                    on(("msh$", "service netd status\\r"),
+                    on(("a2e0$", "service netd status\\r"),
                        ("netd: running", "getty -1\\r"),
                        ("holds the line", "getty -F -1 &\\r"),
                        ("+300000000", "echo ZZDONE\\r")) +

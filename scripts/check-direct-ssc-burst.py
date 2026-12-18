@@ -103,7 +103,7 @@ def run(work, card, stats, tmp, name, delay, posture, baud=9600, size=16):
     cmd += r' >/dev/null 2>&1; echo FI""NISH\r'
     max_cycles = '400000000' if size > 16 else '240000000'
     result = subprocess.run([work / 'sim', tmp / 'boot', work / 'sp.bin', card,
-                             '--mockingboard', '--max', max_cycles, '--on', 'msh$', cmd,
+                             '--mockingboard', '--max', max_cycles, '--on', 'a2e0$', cmd,
                              '--until', 'FINISH', '--dump', tmp / 'mem', '--ssc', tmp / 'tx',
                              '--ssc-wire', tmp / 'rx', str(delay), *POSTURES[posture]],
                             capture_output=True, check=True, timeout=120)
@@ -128,7 +128,7 @@ def run_read(work, card, tmp, posture):
     (tmp / 'rx').write_bytes(payload)
     cmd = r'netd -n 1 >/dev/null 2>&1; head -c 32 /dev/ttya0; echo; echo FI""NISH' + r'\r'
     out = subprocess.run([work / 'sim', tmp / 'boot', work / 'sp.bin', card,
-                          '--mockingboard', '--max', '200000000', '--on', 'msh$', cmd,
+                          '--mockingboard', '--max', '200000000', '--on', 'a2e0$', cmd,
                           '--until', 'FINISH', '--ssc', tmp / 'tx',
                           '--ssc-wire', tmp / 'rx', '30000000', '--ssc-tap', tmp / 'tap', *POSTURES[posture]],
                          capture_output=True, check=True, timeout=120).stdout.decode('latin1')

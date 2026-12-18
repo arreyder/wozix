@@ -63,7 +63,7 @@ def main():
     i80 = seq(r"^\[ OK \] Console: 80 columns$", "80-column boot", last)
     last = seq(r"^\[ OK \] Starting /bin/msh$", "boot reaches msh", i80)
     imsh = last
-    last = seq(r"^msh\$ ?$", "the live prompt", last)
+    last = seq(r"^(?:msh|a2e0)\$ ?$", "the live prompt", last)
     # the driver line must be in the boot section, before the prompt (the
     # guest's own `dmesg | grep Driver` prints the same text later)
     window = [l for l in lines[i80:imsh] if "Driver nsc" in l]

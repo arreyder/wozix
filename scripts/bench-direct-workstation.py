@@ -36,7 +36,7 @@ def one(sim, rom, image, name, command, profile):
         with open(image, 'rb') as f, open(boot, 'wb') as g:
             g.write(f.read(512))
         args = [sim, boot, rom, image, '--mockingboard', '--max',
-                '2000000000', '--on', 'msh$', command + '; echo E""ND1\\r',
+                '2000000000', '--on', 'a2e0$', command + '; echo E""ND1\\r',
                 '--until', 'END1']
         if profile:
             args += ['--profile', os.path.join(

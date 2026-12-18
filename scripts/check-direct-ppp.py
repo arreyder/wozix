@@ -82,7 +82,7 @@ def main():
             with socket.create_connection(('127.0.0.1', port)) as link:
                 run = subprocess.run(
                     [sim, tmp / 'boot', sprom, disk, '--mockingboard', '--max', '400000000',
-                     '--on', 'msh$', r'service getty stop; msh /etc/ppp.msh\r', '--until', 'PPPDONE', '--ssc', tmp / 'tx',  # A2-1247: free the SSC from AUTO getty
+                     '--on', 'a2e0$', r'service getty stop; msh /etc/ppp.msh\r', '--until', 'PPPDONE', '--ssc', tmp / 'tx',  # A2-1247: free the SSC from AUTO getty
                      '--ssc-peer', str(link.fileno()), '--ssc-noirq'],
                     capture_output=True, check=True, pass_fds=(link.fileno(),), timeout=600)
         finally:

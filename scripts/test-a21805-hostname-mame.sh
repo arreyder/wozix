@@ -96,7 +96,7 @@ guest_text() {
 dump() { echo "-- $1:" >>"$SC"; guest_text "$2" | head -c "${3:-200}" | sed 's/^/   /' >>"$SC"; echo >>"$SC"; }
 echo "== console (informational) ==" >>"$SC"
 if [ -f "$OUT/run/screen.txt" ]; then
-    grep -E 'msh\$|A21805|System halted' "$OUT/run/screen.txt" | head -6 >>"$SC" || true
+    grep -E '(msh|a2e0)\$|A21805|System halted' "$OUT/run/screen.txt" | head -6 >>"$SC" || true
 fi
 guest_text /var/log/dmesg | grep -q 'Starting /bin/msh'
 check $? "clean boot: /etc/rc reached Starting /bin/msh (dmesg)"

@@ -42,7 +42,7 @@ def run(work, card, tmp, posture, case, steps):
          # A2-1848: the prompt now lands at 80.68M and the idle case's FINISH
          # at ~100.135M (TXDONE was on screen, FINISH 135k cycles past the
          # cap), so 100M timed out; 120M leaves ~20M of margin.
-         '--mockingboard', '--max', '120000000', '--on', 'msh$', cmd,
+         '--mockingboard', '--max', '120000000', '--on', 'a2e0$', cmd,
          '--until', 'FINISH', '--dump', tmp / 'mem',
          '--ssc', tmp / 'tx', '--ssc-wire', tmp / 'rx', '0', '--ssc-txc',
          '--ssc-tap', tmp / 'tap', *POSTURES[posture]],

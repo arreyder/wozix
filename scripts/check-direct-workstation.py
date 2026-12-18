@@ -14,7 +14,11 @@ SIM, ROM, W, IMAGE, ROOT = sys.argv[1:6]
 TMPFS = sys.argv[6:] == ["--tmpfs"]
 A2M = os.path.join(ROOT, 'build/tools/a2minix')
 STACK_FLOOR = 0x80
-PROMPT = 'msh$'
+# A2-1814: /etc/profile sets PS1="a2e0$ " on the console, serial and
+# telnet sessions; cards built before it still print msh$.  Either is
+# the live prompt.
+PROMPT = 'a2e0$'                    # the literal the sim waits for
+PROMPTS = ('a2e0$', 'msh$')         # either is the live prompt on glass
 fails = []
 
 # the shell features a code-generation change could break, in one script
@@ -95,7 +99,8 @@ check(all(l in sc for l in (
     '[ OK ] Cleared /tmp and /var/run', '[ OK ] Services (/etc/rc.conf)')),
     'status lines from the kernel and /etc/rc', sc)
 check('Wozix on Minix v2, booted directly: no ProDOS.' in sc, '/etc/motd', sc)
-check(PROMPT in [l.strip() for l in sc], 'the msh prompt', sc)
+check(any(p in [l.strip() for l in sc] for p in PROMPTS),
+      'the msh prompt', sc)
 check(not any('[FAIL]' in l for l in sc), 'nothing failed', sc)
 sane(st, sc, 'boot')
 
@@ -670,7 +675,7 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     '--until', 'ZZDONE']))
 wire = open(ssc, 'rb').read().decode('latin-1')
 p0, p1, p2, p3, p4, p5 = (ps_rows(saved, '/var/log/p%d' % i) for i in range(6))
-check('press Return' in wire and wire.count('msh$ ') >= 3 and 'SEROK' in wire and 'BGOK' in wire,
+check('press Return' in wire and sum(wire.count(p + ' ') for p in PROMPTS) >= 3 and 'SEROK' in wire and 'BGOK' in wire,
       'the serial session: banner, prompt, ^C leaves the shell, it goes on', wire)
 check(has_cmd(p1, 'sleep 3000') and has_cmd(p1, 'msh -i') and
       any(r[3].startswith('getty') for r in p1),

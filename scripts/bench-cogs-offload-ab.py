@@ -24,7 +24,8 @@ import socket
 import sys
 import time
 
-PROMPT = 'msh$'
+# A2-1814: /etc/profile PS1 on the card; older images print msh$
+PROMPTS = ('msh$', 'a2e0$')
 END = '@@AB-END'
 # cases whose output must be byte-identical with the card on and off
 PARITY = ('sha-motd', 'sha-big', 'host')
@@ -157,6 +158,8 @@ def run_telnet(host, port, cmds, timeout):
     deadline = time.time() + timeout
 
     def pump(until):
+        if isinstance(until, str):
+            until = (until,)
         while time.time() < deadline:
             try:
                 d = s.recv(4096)
@@ -165,12 +168,12 @@ def run_telnet(host, port, cmds, timeout):
                 got.extend(strip_iac(d, s))
             except socket.timeout:
                 pass
-            if until in '\n'.join(normalize(bytes(got))):
+            if any(u in '\n'.join(normalize(bytes(got))) for u in until):
                 return True
         return False
 
-    if not pump(PROMPT):
-        raise RuntimeError('no msh$ prompt from %s:%d' % (host, port))
+    if not pump(PROMPTS):
+        raise RuntimeError('no shell prompt from %s:%d' % (host, port))
     for c in cmds:
         s.sendall(c.encode() + b'\r\n')
         time.sleep(0.5)

@@ -28,7 +28,7 @@ def boot(name, slot=None, extra=(), cmdline=None, commands=(), other=()):
     if slot:
         args += ['--cogs', str(slot), *extra]
     args += other
-    wait = 'msh$'
+    wait = 'a2e0$'  # A2-1814: /etc/profile PS1
     for i, command in enumerate(commands, 1):
         args += ['--on', wait, command + '; echo E""ND%d\\r' % i]
         wait = 'END%d' % i

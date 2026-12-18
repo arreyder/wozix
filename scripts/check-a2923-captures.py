@@ -38,7 +38,7 @@ DIRTY = "WARNING: / was not unmounted cleanly"
 # shell echoes; the row events are the step's output.
 EVENTS = [
     ("row", "[ OK ] Starting /bin/msh", "boot reaches msh"),
-    ("row", "msh$", "live prompt"),
+    ("regex", r"^(?:msh|a2e0)\$", "live prompt"),
     ("display", "echo 'CDX92Y3'", "C1 the recalled line after Up/Left/Right/X/Y"),
     ("row", "CDX92Y3", "C1 the edited line runs"),
     ("display", "echo 'CDX2Y'", "C2 after $0B up, DELETE and OPTION+H"),
@@ -91,18 +91,20 @@ def row_matches(kind, rows, value):
     if kind == "regex":
         return any(re.search(value, r) for r in rows)
     if kind == "display":
-        want = "msh$ " + value
-        # a2screen trims trailing spaces: an empty edit line is just the prompt
-        variants = [want] if want == want.rstrip() else [want, want.rstrip()]
-        for r in rows:
-            for w in variants:
-                if r == w:
-                    return True
-                if "?" in r:
-                    if r.replace("?", "", 1) == w:
+        # A2-1814: the prompt is msh$ on older cards, a2e0$ with /etc/profile
+        for p in ("msh$ ", "a2e0$ "):
+            want = p + value
+            # a2screen trims trailing spaces: an empty edit line is just the prompt
+            variants = [want] if want == want.rstrip() else [want, want.rstrip()]
+            for r in rows:
+                for w in variants:
+                    if r == w:
                         return True
-                    if len(r) == len(w) and sum(a != b for a, b in zip(r, w)) == 1:
-                        return True
+                    if "?" in r:
+                        if r.replace("?", "", 1) == w:
+                            return True
+                        if len(r) == len(w) and sum(a != b for a, b in zip(r, w)) == 1:
+                            return True
         return False
     raise AssertionError("unknown event kind " + kind)
 
@@ -137,7 +139,7 @@ def main():
     bad = []
     for n, rows in caps:
         for r in rows:
-            if r.startswith("msh$"):
+            if r.startswith(("msh$", "a2e0$")):
                 for tok in GARBAGE:
                     if tok in r:
                         bad.append((n, tok, r[:60]))

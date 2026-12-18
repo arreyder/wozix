@@ -93,7 +93,7 @@ def has(text, what, screen):
 
 # A1: the relayed shell's external command output (not the echo).
 text, screen, saved = boot('crtidle-a1', None,
-                           [('msh$', 'ls /etc\\r')],
+                           [('a2e0$', 'ls /etc\\r')],
                            'wozix-release')
 has(text, 'motd', screen)
 has(text, 'doas.conf', screen)
@@ -101,7 +101,7 @@ saved.unlink()
 
 # A2: an external command plus a shell redirect, checked on the card.
 text, screen, saved = boot('crtidle-a2', None,
-                           [('msh$', 'cat /etc/crt.src > /etc/crt.out; '
+                           [('a2e0$', 'cat /etc/crt.src > /etc/crt.out; '
                                      'cat /etc/crt.out\\r')],
                            SRC_MARK)
 has(text, SRC_MARK, screen)
@@ -112,7 +112,7 @@ saved.unlink()
 
 # A3: passthrough -- the wrapper execs the real shell with an argument.
 text, screen, saved = boot('crtidle-a3', None,
-                           [('msh$', "msh -c 'ls /etc'\\r")],
+                           [('a2e0$', "msh -c 'ls /etc'\\r")],
                            'wozix-release')
 has(text, 'motd', screen)
 has(text, 'doas.conf', screen)
@@ -120,7 +120,7 @@ saved.unlink()
 
 # B: idle blank draws the saver (glyph + clock on the final screen).
 text, screen, saved = boot('crtidle-b', 10,
-                           [('msh$', 'echo RELAYOK; echo END1\\r'),
+                           [('a2e0$', 'echo RELAYOK; echo END1\\r'),
                             ('+40000000', '')],
                            '@A')
 has(text, '@A', screen)
@@ -129,7 +129,7 @@ saved.unlink()
 
 # C: wake key consumed by the saver; prompt redraws; typing resumes.
 text, screen, saved = boot('crtidle-c', 10,
-                           [('msh$', 'echo RELAYOK; echo END1\\r'),
+                           [('a2e0$', 'echo RELAYOK; echo END1\\r'),
                             ('+40000000', 'x'),
                             ('+2000000', 'echo CRTIDLE-WAKE-OK; echo END3\\r')],
                            'END3')
