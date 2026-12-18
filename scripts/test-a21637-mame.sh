@@ -160,6 +160,8 @@ check() {
     grep -q '^A21637-LSL-ENV-RC=0' "$log" || bad "ls -l rc (+02:00)"
     grep -q '^12:00_UTC$' "$log" || bad "date after unset TZ (file again)"
     grep -q '^A21637-TZSET-BAD-RC=2' "$log" || bad "tzset rejects a bad spec"
+    grep -q '^A21637-TZSET-H-RC=0' "$log" || bad "tzset -h rc"
+    grep -q '^A21637-DATE-H-RC=0' "$log" || bad "date -h rc"
     grep -q '^2026-06-15_12:00_UTC_+0000$' "$log" || bad "final date +FORMAT"
     grep -q '^A21637-DATEFMT2-RC=0' "$log" || bad "final date rc"
     # The two ls -l stamps are the same file in CST and in +02:00: 7 h apart.

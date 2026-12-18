@@ -48,6 +48,9 @@ echo A21637-DATE-UNSET-RC=$? >> /root/a21637.log
 tzset -q not_a_zone >/dev/null 2>&1; echo A21637-TZSET-BAD-RC=$? >> /root/a21637.log
 date +%F_%R_%Z_%z >> /root/a21637.log 2>&1
 echo A21637-DATEFMT2-RC=$? >> /root/a21637.log
+# -h/--help are the documented exit-0 paths.
+tzset -h >/dev/null 2>&1; echo A21637-TZSET-H-RC=$? >> /root/a21637.log
+date -h >/dev/null 2>&1; echo A21637-DATE-H-RC=$? >> /root/a21637.log
 echo A21637-DONE >> /root/a21637.log
 echo A21637-SCREEN-DONE
 sync

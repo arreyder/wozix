@@ -113,7 +113,10 @@ sc += run_on(d1, d2,
              'date +%F_%R_%Z_%z >> ' + LOG)
 # Boot 3: close the log.
 d3 = os.path.join(W, 'tz-run3.hdv')
-sc += run_on(d2, d3, 'echo A21637-DONE >> ' + LOG)
+sc += run_on(d2, d3,
+             'tzset -h >/dev/null; echo A21637-TZSET-H-RC=$? >> ' + LOG,
+             'date -h >/dev/null; echo A21637-DATE-H-RC=$? >> ' + LOG,
+             'echo A21637-DONE >> ' + LOG)
 
 raw = subprocess.run([A2M, 'cat', d3, LOG], capture_output=True).stdout
 log = bytes(b & 0x7F for b in raw).replace(b'\r\n', b'\n').replace(b'\r', b'\n')
@@ -144,6 +147,8 @@ check(has(r'^[-rwx].* 2026-06-15 14:\d\d /root/tzfile$'),
       'ls -l stamp follows the env override', lines)
 check(has(r'^12:\d\d_UTC$'), 'empty TZ falls back to /etc/timezone', lines)
 check('A21637-TZSET-BAD-RC=2' in log, 'tzset rejects an invalid spec (exit 2)', lines)
+check('A21637-TZSET-H-RC=0' in log, 'tzset -h exits 0', lines)
+check('A21637-DATE-H-RC=0' in log, 'date -h exits 0', lines)
 check(has(r'^2026-06-15_12:\d\d_UTC_\+0000$'),
       'the invalid spec did not change the zone', lines)
 
