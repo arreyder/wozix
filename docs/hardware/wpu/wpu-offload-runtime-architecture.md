@@ -183,10 +183,11 @@ the RP2350 BSP wire/register ABI (`firmware/wpu-rp2350/`, ABI v0.1):
 CRC-16/CCITT-FALSE frames over bounded SPSC rings. The bridge attaches
 to a `wpu_proto_t` through the proto command hook (`hook`/`hook_mask`
 in `wpu_bsp.h`); legacy PING/CAPS/ECHO/RESET dispatch is unchanged and
-keeps working on the same rings. The bridge is zero-allocation: slot
-module buffers (2 slots x 4208 bytes), the VM, and all framing state
-live in the caller-owned `wpu_bridge_t`, and the linear-memory arena
-is caller-supplied at `wpu_bridge_init()`.
+keeps working on the same rings. The bridge is zero-allocation: three
+slot module buffers plus one in-flight staging image (4 x 4208 bytes,
+A2-1823), the VM, and all framing state live in the caller-owned
+`wpu_bridge_t`, and the linear-memory arena is caller-supplied at
+`wpu_bridge_init()`.
 
 A wire frame carries at most 256 payload bytes while a `wpu_mod_v1`
 image can be 4208 bytes, so loads are chunked. All multi-byte fields
@@ -218,28 +219,47 @@ as for legacy commands. An unknown opcode is a proto `BAD_TYPE` fault.
 
 ### Load/execute state machine and error propagation
 
-Idle --LOAD_BEGIN--> Loading (slot allocated: first empty slot, else
-deterministic round-robin eviction) --LOAD_CHUNK (offset must equal
-bytes received)--> Loading --LOAD_END with all bytes received and
-`wpu_verify()` passing--> Loaded.
+Idle --LOAD_BEGIN--> Loading (target slot reserved: a published copy of
+the id, else first empty slot, else deterministic round-robin eviction)
+--LOAD_CHUNK (offset must equal bytes received)--> Loading --LOAD_END
+with all bytes received and `wpu_verify()` passing--> **atomic publish**
+into the reserved slot --> Loaded.
 
+- **Atomic stage/verify/publish (A2-1823, GitHub #17):** chunks
+  assemble into a dedicated staging image inside `wpu_bridge_t`; the
+  reserved slot is untouched until `LOAD_END` both has all bytes and
+  passes `wpu_verify()`, and only then is it cleared, filled, and made
+  executable (exec counter reset, eviction cursor advanced). A
+  malformed or aborted upload of a *replacement* therefore leaves the
+  published module loaded and runnable, and a failed upload that would
+  have *evicted* a module never evicts it -- nor does it advance the
+  cursor, so the next successful load replaces the same slot. The
+  stage buffer costs one extra `WPU_BRIDGE_MOD_MAX` (4,208 B) image in
+  the caller-owned struct.
 - `BAD_OFFSET` chunks are rejected and the in-flight load is kept;
   the correct chunk can follow. A chunk overrunning `total_len`,
   or `LOAD_END` before `total_len` bytes (`TRUNCATED`), aborts the
-  load and frees the slot. Verifier rejection (`VERIFY` + subcode)
-  likewise frees the slot; no unverified image is ever executable.
-- `LOAD_BEGIN` while a load is in flight is `BAD_STATE`. `UNLOAD` of
-  the in-flight `module_id` cancels that load.
-- `EXEC` requires a loaded module (`NO_MODULE` otherwise). The
-  header fuel budget must fit the bridge cap from
-  `wpu_bridge_init()` (`FUEL` before anything runs); `in_len` and
-  `out_len` must fit the ceiling, the arena, and one response frame
+  load and discards only the staged image. Verifier rejection
+  (`VERIFY` + subcode) likewise discards only the staged image; no
+  unverified image is ever executable and the published set is
+  unchanged.
+- `LOAD_BEGIN` while a load is in flight is `BAD_STATE` (the rejected
+  request does not disturb the staging). `UNLOAD` of the in-flight
+  `module_id` cancels that load and also clears a published copy of
+  the id, so after `UNLOAD(id)` the id is not executable.
+- `EXEC` requires a loaded module (`NO_MODULE` otherwise; an evicted
+  or replaced-away id is stale by construction). The header fuel
+  budget must fit the bridge cap from `wpu_bridge_init()` (`FUEL`
+  before anything runs); `in_len` **and** `out_len` must fit the
+  module's `mem_ceiling`, the arena, and one response frame
   (`OVERFLOW`, max output 252 bytes); the input is copied to arena
-  offset 0 over a zeroed ceiling. VM failure reports `VM_FAULT` (or
-  `FUEL` when the subcode is `ERR_FUEL`) with the `WPU_ERR_*`
-  subcode. A failed `EXEC` never unloads the module.
-- A rejected command changes no bridge state beyond the documented
-  load abort, emits at most one whole frame (an over-full TX ring
+  offset 0 over a zeroed ceiling. `out_len > mem_ceiling` is rejected
+  before the VM runs, so a response can never read arena bytes a
+  previous job left above this module's ceiling. VM failure reports
+  `VM_FAULT` (or `FUEL` when the subcode is `ERR_FUEL`) with the
+  `WPU_ERR_*` subcode. A failed `EXEC` never unloads the module.
+- A rejected command changes neither the published set nor the
+  reserved target, emits at most one whole frame (an over-full TX ring
   drops it whole and counts `tx_dropped`, never splits), and leaves
   every loaded module executable by the next valid request.
 
@@ -250,6 +270,14 @@ bytes received)--> Loading --LOAD_END with all bytes received and
 over the shared rings, corrupted-chunk `BAD_CRC` recovery mid-load,
 truncated and overrunning loads, bad-offset rejection, verifier
 rejection with subcode, fuel exhaustion and the bridge fuel cap,
+A2-1823 ceiling isolation (a 64 B-ceiling module refused 65 output
+bytes while a prior job's marker byte stays outside the response) and
+atomic lifecycle (rejected/truncated/overrunning replacements and
+would-be evictions keep every published module, the victim stays
+executable while a replacement is staged, the eviction cursor advances
+only on publish, duplicate ids stay single, `RESET_ALL`/`UNLOAD`
+mid-load publish nothing, and every rejection echoes the request type
+and sequence),
 input/output overflow, unknown-opcode fault, `RESET_ALL`, and a
 deterministic seeded fuzz loop (2000 iterations of garbage bytes,
 random-type and random-payload frames, post-CRC mutations, and
@@ -401,7 +429,11 @@ RLE rows; the full run adds 4096 and the 4 KiB RLE round-trip.
 The bridge holds **three** module slots (A2-1597): loading an id that is
 already resident replaces it in place (no duplicate entries), the first
 empty slot is used next, and only then does round-robin eviction kick
-in; `WSP_SVC_MOD` `LIST_MODULES` reports the resident set.
+in; `WSP_SVC_MOD` `LIST_MODULES` reports the resident set. Since
+A2-1823 the replacement is atomic (chunks stage into a separate image,
+`LOAD_END` verifies it, and only then is the slot cleared and filled),
+so a rejected or aborted upload can neither evict nor corrupt the
+module it was meant to replace.
 The reference images are length-aware (A2-1598): they call
 `WPU_HOST_INPUT_LEN` first, so `sum`/`xor`/`crc32` reduce exactly the
 staged input (64..4096 B) rather than a fixed window.  The RLE workloads

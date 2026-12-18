@@ -7,9 +7,10 @@
  * verifies it with wpu_verify(), and EXEC frames run it under a bounded
  * fuel budget against caller-owned linear memory.
  *
- * Zero dynamic allocation: slot module buffers, the VM, and all framing
- * state live inside the caller-owned wpu_bridge_t; the linear-memory
- * arena is caller-supplied at init.  The bridge attaches to a wpu_proto_t
+ * Zero dynamic allocation: slot module buffers, one in-flight load
+ * staging image, the VM, and all framing state live inside the
+ * caller-owned wpu_bridge_t; the linear-memory arena is caller-supplied
+ * at init.  The bridge attaches to a wpu_proto_t
  * through the proto command hook (firmware/wpu-rp2350/include/wpu_bsp.h),
  * so legacy PING/CAPS/ECHO/RESET frames keep working on the same rings.
  *
@@ -131,12 +132,16 @@ typedef struct {
     uint32_t fuel_cap;   /* max header fuel accepted at EXEC; 0 = WPU_FUEL_MAX */
     wpu_bridge_slot_t slots[WPU_BRIDGE_SLOTS];
     uint8_t evict_next;  /* deterministic round-robin eviction cursor */
-    /* Load state machine (one load in flight at a time). */
+    /* Load state machine (one load in flight at a time).  A2-1823: chunks
+     * assemble in load_image, are verified there at LOAD_END, and only a
+     * successful verify publishes into load_slot; a malformed or aborted
+     * upload never evicts or corrupts a loaded module. */
     uint8_t loading;     /* 1 between LOAD_BEGIN and LOAD_END/abort */
-    uint8_t load_slot;   /* slot being assembled */
+    uint8_t load_slot;   /* slot reserved for the verified publish */
     uint16_t load_total; /* total_len from LOAD_BEGIN */
     uint16_t load_got;   /* contiguous bytes received so far */
     uint32_t load_id;    /* module_id from LOAD_BEGIN */
+    uint8_t load_image[WPU_BRIDGE_MOD_MAX]; /* staged, unpublished image */
     /* Multi-frame EXEC staging (A2-1598), one EXEC in flight at a time. */
     uint8_t  exec_staging;   /* 1 between EXEC_BEGIN and EXEC_END/abort */
     uint8_t  exec_out_staged; /* 1: output awaiting EXEC_READ (A2-1602) */
