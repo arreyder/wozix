@@ -13,6 +13,12 @@ static int net_status(struct net_status *s) {
 static int maux_poll(unsigned mask,unsigned long deadline) {
  struct pollfd p[8]; int i,n=0; (void)deadline;
  for(i=0;i<8;i++) if(mask & (1u<<i)) {p[n].fd=i;p[n].events=POLLIN|POLLHUP;n++;}
- return poll(p,n,1);
+ /* A2-1687: return the ready-fd BITMASK, like the guest SYS_POLL -- a2xterm
+  * tests ready & MAUX_POLL_FD(fd) since A2-1509; poll()'s count (1) never
+  * matched the child pipe's bit, so the host test never read and timed out. */
+ int r=poll(p,n,1),m=0;
+ if(r<=0) return r;
+ for(i=0;i<n;i++) if(p[i].revents) m|=1<<p[i].fd;
+ return m;
 }
 #endif

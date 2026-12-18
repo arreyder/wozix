@@ -26,6 +26,13 @@
 #ifndef A2XTERM_HOST                /* guest: PTY slave child (A2-1383) */
 #include <pty.h>
 #endif
+#if !defined(A2XTERM_HOST) && !defined(A2XTERM_USE_LC)
+/* A2-1687: the LC build gets maux_resolve_literal from resolve.c (below,
+ * in the overlay); a plain guest build (the drawing bench) needs the
+ * declaration. Not included above the overlay: that moved 92 B of the
+ * resolver's state into flat .noinit and overflowed the shipped build. */
+#include <resolve.h>
+#endif
 #if !defined(A2XTERM_HOST) && defined(A2XTERM_USE_LC)
 /* A2-1626: the shared chip resolver (A2-1374/A2-1614), compiled into this unit so their code lands in the Language Card overlay
  * instead of the flat $0800-$BDFF image (the archive members are then never
