@@ -192,6 +192,30 @@ static void test_roundtrip_and_stats(void)
     CHECK(st.c0xx_hist[6] == 1 && st.c0xx_hist[9] == 1, "$C0xx histogram buckets");
     CHECK(st.write_count == 1 && st.read_count == 5, "read/write split");
     CHECK(st.softswitch_transitions == 0, "single softswitch = no transition");
+
+    /* Chunked/streamed drain helpers match the serializer byte-for-byte. */
+    {
+        a2f_header_t chdr;
+        uint8_t rec[A2F_RECORD_SIZE];
+        a2f_event_t ev;
+        CHECK(a2f_capture_serialize(&cap, buf1, sizeof(buf1), &len1) == 0,
+              "serialize for header compare");
+        a2f_capture_header(&cap, &chdr);
+        CHECK(chdr.version == A2F_FORMAT_VERSION &&
+                  chdr.capacity_records == 16u && chdr.total_cycles == 30u &&
+                  chdr.recorded == 6u && chdr.dropped == 0u &&
+                  chdr.trigger_hits == 0u,
+              "capture header fields");
+        CHECK(a2f_capture_get(&cap, 2, &ev) == 0, "get for event encode");
+        a2f_event_encode(&ev, rec);
+        CHECK(memcmp(rec, buf1 + A2F_HEADER_SIZE + 2u * A2F_RECORD_SIZE,
+                     A2F_RECORD_SIZE) == 0,
+              "event encode matches serializer record");
+        a2f_event_encode(NULL, rec);
+        a2f_capture_header(NULL, &chdr);
+        CHECK(chdr.recorded == 0u && chdr.capacity_records == 0u,
+              "NULL capture header is zeroed");
+    }
     CHECK(st.irq_events == 2 && st.max_irq_gap_cycles == 8, "IRQ window stats");
     CHECK(st.rti_fetches == 1 && st.irq_to_rti_valid == 1 &&
               st.irq_to_rti_cycles == 20,

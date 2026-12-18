@@ -31,6 +31,21 @@ OBJS = $(BUILD)/wpu_crc.o \
 TEST_SRC = test/test_wpu.c
 LIB      = $(BUILD)/libwpu.a
 
+# A2-1589: WSP_SVC_TRACE trace-capture bridge over the wpu-fpga a2trace_v1
+# core; the service object is part of the default build, the loopback test
+# drives real vrEmu6502 bus cycles through it.
+FPGA_DIR  = ../wpu-fpga
+FPGA_SRC  = $(FPGA_DIR)/src/a2fpga_capture.c $(FPGA_DIR)/src/a2fpga_replay.c
+FPGA_HDRS = $(FPGA_DIR)/include/a2fpga_trace.h \
+            $(FPGA_DIR)/include/a2fpga_capture.h $(FPGA_DIR)/include/a2fpga_replay.h
+VENDOR_DIR = ../../tools/vendor/vrEmu6502/src
+TRACE_OBJ  = $(BUILD)/wpu_trace_svc.o
+TRACE_SRC  = tests/test_wpu_trace_wsp.c $(SRCS) $(SRCDIR)/wpu_trace_svc.c \
+             $(FPGA_SRC)
+TRACE_CFLAGS = -I$(INCDIR) -I$(FPGA_DIR)/include -I$(VENDOR_DIR)
+VENDOR_TRACE_OBJ = $(BUILD)/vrEmu6502.o
+VENDOR_TRACE_ASAN_OBJ = $(BUILD)/vrEmu6502_asan.o
+
 # A2-1567: wpuctl client loopback (apps/maux/wpuctl_core.h) against the
 # device proto + wpu_rp2350_bridge + wpu-runtime sources.
 RT_DIR   = ../wpu-runtime
@@ -46,7 +61,7 @@ WASM = ../../tools/wpuasm.py
 
 .PHONY: all test test-plain test-sanitize pico clean
 
-all: $(LIB)
+all: $(LIB) $(TRACE_OBJ)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -57,6 +72,18 @@ $(BUILD)/%.o: $(SRCDIR)/%.c $(HDRS) | $(BUILD)
 $(LIB): $(OBJS)
 	$(AR) rcs $@ $^
 
+# The trace service needs the wpu-fpga a2trace_v1 headers; it is not part
+# of libwpu.a so the core archive stays free of cross-pillar objects.
+$(TRACE_OBJ): $(SRCDIR)/wpu_trace_svc.c $(HDRS) $(INCDIR)/wpu_trace_svc.h $(FPGA_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(INCDIR) -I$(FPGA_DIR)/include -c $< -o $@
+
+$(VENDOR_TRACE_OBJ): $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h | $(BUILD)
+	$(CC) -O2 -w -DVR_EMU_6502_STATIC -I$(VENDOR_DIR) -c -o $@ $<
+
+$(VENDOR_TRACE_ASAN_OBJ): $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h | $(BUILD)
+	$(CC) -O2 -w -DVR_EMU_6502_STATIC -I$(VENDOR_DIR) \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all -g -c -o $@ $<
+
 # A2-1586: assemble the wpuasm workload modules for the loopback suite.
 $(BUILD)/workloads/%.wpu: $(RT_DIR)/workloads/%.wpuasm $(WASM)
 	mkdir -p $(BUILD)/workloads
@@ -64,15 +91,19 @@ $(BUILD)/workloads/%.wpu: $(RT_DIR)/workloads/%.wpuasm $(WASM)
 
 test: test-plain test-sanitize
 
-test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) | $(BUILD)
+test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
 	$(BUILD)/test_wpu_plain
 	@echo "== wpuctl loopback tests (plain) =="
 	$(CC) $(CFLAGS) $(LOOP_CFLAGS) $(LOOP_SRC) -o $(BUILD)/test_wpuctl_loopback_plain
 	$(BUILD)/test_wpuctl_loopback_plain $(BUILD)/workloads
+	@echo "== WSP trace bridge tests (plain) =="
+	$(CC) $(CFLAGS) $(TRACE_CFLAGS) $(TRACE_SRC) $(VENDOR_TRACE_OBJ) \
+	    -o $(BUILD)/test_wpu_trace_wsp_plain
+	$(BUILD)/test_wpu_trace_wsp_plain
 
-test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) | $(BUILD)
+test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -83,7 +114,12 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(WORKLOAD_IMGS) | $(BUILD)
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
 	        $(LOOP_CFLAGS) $(LOOP_SRC) -o $(BUILD)/test_wpuctl_loopback_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
-	        $(BUILD)/test_wpuctl_loopback_san $(BUILD)/workloads; \
+	        $(BUILD)/test_wpuctl_loopback_san $(BUILD)/workloads && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(TRACE_CFLAGS) $(TRACE_SRC) $(VENDOR_TRACE_ASAN_OBJ) \
+	        -o $(BUILD)/test_wpu_trace_wsp_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_trace_wsp_san; \
 	else \
 	    echo "sanitizers unavailable - skipped"; \
 	fi

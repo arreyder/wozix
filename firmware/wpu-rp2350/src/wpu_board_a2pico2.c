@@ -24,7 +24,7 @@ static const wpu_board_t a2pico2_board = {
     .caps = WPU_CAP_PING | WPU_CAP_CAPS | WPU_CAP_ECHO |
             WPU_CAP_RESET_SOFT | WPU_CAP_IRQ | WPU_CAP_DMA_BULK |
             WPU_CAP_UF2_RECOVERY | WPU_CAP_SLOT_ROM_SHADOW |
-            WPU_CAP_SMARTPORT,
+            WPU_CAP_SMARTPORT | WPU_CAP_TRACE,
     .max_frame = WPU_FRAME_MAX,
     .tx_ring = 1024u,
     .rx_ring = 1024u,

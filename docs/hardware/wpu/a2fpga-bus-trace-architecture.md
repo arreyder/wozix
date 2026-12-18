@@ -281,7 +281,66 @@ acks the device at `$C400` and an `RTI`. The bridge test then proves:
   reproduces it byte-for-byte (the CLI `import` contract, exercised end
   to end by `test/run_cli_e2e.sh`).
 
-## 12. Non-goals for v0.1
+## 12. WSP trace service (`WSP_SVC_TRACE`, A2-1589)
+
+`firmware/wpu-rp2350/include/wpu_trace_svc.h` +
+`src/wpu_trace_svc.c` relay the passive capture over the WPU wire
+protocol (CRC-16/CCITT-FALSE frames on bounded SPSC rings). The service
+attaches to a `wpu_proto_t` through the command hook, so legacy
+PING/CAPS/ECHO/RESET frames keep working on the same rings, and boards
+advertise `WPU_CAP_TRACE` in their CAPS record. Zero dynamic allocation:
+the capture ring storage is caller-owned (`a2f_event_t *storage`), and
+each response is built in a bounded stack payload.
+
+| request | response | payload |
+|---|---|---|
+| `TRACE_ARM` `0x30` | `0xB0` | request: 15-byte filter descriptor (below); response: empty |
+| `TRACE_STATUS` `0x31` | `0xB1` | request: empty; response: fixed 56-byte status (below) |
+| `TRACE_DRAIN_CHUNK` `0x32` | `0xB2` | request: `u32 start_record`, `u8 want_records`; response: `u32 start`, `u16 count`, `u8 last`, `u8 reserved`, then `count` record bytes |
+| `TRACE_RESET` `0x33` | `0xB3` | empty; clears the ring/counters and disarms |
+
+Service statuses are an append-only block: `0x00 OK`, `0x40 BAD_PAYLOAD`
+(wrong length / inverted address range / trailing bytes on an empty
+command), `0x41 BAD_FILTER` (detail byte = field id `1` addr range,
+`2` io_mode, `3` trigger_mode), `0x42 BAD_INDEX` (detail u32 = offending
+start record), `0x43 BAD_CHUNK` (detail byte = offending want count).
+Malformed *frames* still produce `WPU_T_FAULT` from the protocol (bad
+version/len/type/CRC; bad magic is silently rescanned), and a well-formed
+frame after any fault is served normally.
+
+`TRACE_ARM` resets the ring, applies the descriptor and starts
+capturing; re-arming restarts the capture. Pushes while disarmed are
+dropped silently. The filter descriptor is the `a2f_filter_t` field set:
+`u8 addr_filter_en`, `u16 addr_lo`, `u16 addr_hi`, `u8 io_mode`,
+`u8 required_mask`, `u8 required_value`, `u8 trigger_mode`,
+`u8 trigger_mask`, `u8 trigger_value`, `u32 window_events`. The
+`TRACE_STATUS` record carries `armed`, `last_error`, `capacity_records`,
+`ring_count` (= header `recorded`), `max_chunk_records` (31),
+`total_cycles`, `dropped`, `trigger_hits`, `seen`, `filtered_out` and
+`captured` as little-endian fields.
+
+Drain contract: a chunk serves up to 31 records per frame
+(`8 + 31x8 = 256` bytes exactly); the host walks `start_record` until
+`last` and rebuilds the 48-byte header from the `TRACE_STATUS` fields,
+then `a2f_trace_encode()` produces the exact file
+`a2f_capture_serialize()` would have written. A drained stream is
+consistent only while the sample source is quiescent — stop feeding
+cycles, then STATUS + drain; the header `dropped` counter reports any
+ring-overwrite loss if a drain raced the source.
+
+`firmware/wpu-rp2350/tests/test_wpu_trace_wsp.c` proves the contract:
+real vrEmu6502 65C02 bus cycles tapped into the service, ARM/STATUS/
+DRAIN/RESET driven through the actual `wpu_proto` parser and CRC-16
+framing, and the rebuilt file checked byte-for-byte against the direct
+serializer and with `a2f_trace_check() == A2F_CHECK_OK`. It also covers
+the legacy commands with the hook attached, filter-descriptor wire
+roundtrips and per-filter record invariants, ring wraparound over the
+wire (drop counter included), and exact malformed/bounds verdicts
+(bad CRC/version/len/type, truncated-frame recovery, drain bounds, and
+whole-frame TX-ring overflow drops). `make -C firmware test` runs it
+inside the unified WPU suite.
+
+## 13. Non-goals for v0.1
 
 No bus driving of any kind (§2); no modification of kernel, OS, or apps
 guest bytes (this task touches 0 files under `os/` or `apps/`); no

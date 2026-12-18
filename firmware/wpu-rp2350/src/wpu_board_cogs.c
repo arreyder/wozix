@@ -28,7 +28,7 @@ static const wpu_board_t cogs_board = {
     .slot = WPU_SLOT_COGS,
     .caps = WPU_CAP_PING | WPU_CAP_CAPS | WPU_CAP_ECHO |
             WPU_CAP_RESET_SOFT | WPU_CAP_IRQ | WPU_CAP_UF2_RECOVERY |
-            WPU_CAP_OWNER_GATED_RESET,
+            WPU_CAP_OWNER_GATED_RESET | WPU_CAP_TRACE,
     .max_frame = WPU_FRAME_MAX,
     .tx_ring = 512u,
     .rx_ring = 512u,

@@ -55,6 +55,17 @@ size_t a2f_capture_count(const a2f_capture_t *cap);
  * Returns 0 on success, -1 on bad args / out of range. */
 int a2f_capture_get(const a2f_capture_t *cap, size_t index, a2f_event_t *out);
 
+/* Encode one event into its 8-byte little-endian `a2trace_v1` record
+ * form (delta u32, address u16, data u8, flags u8). */
+void a2f_event_encode(const a2f_event_t *ev, uint8_t out[A2F_RECORD_SIZE]);
+
+/* Fill the `a2trace_v1` header fields for the ring's current contents:
+ * version, capacity_records, total_cycles (sum of deltas), recorded
+ * (ring count), dropped and trigger_hits. This is the same header that
+ * a2f_capture_serialize() writes, exposed for chunked/streamed drains
+ * that cannot hold the whole file. */
+void a2f_capture_header(const a2f_capture_t *cap, a2f_header_t *out);
+
 /* Serialize header + records (oldest first) in `a2trace_v1` format.
  * Returns 0 on success; -1 if out_cap is too small (nothing written
  * past out_cap); *out_len receives the required length either way

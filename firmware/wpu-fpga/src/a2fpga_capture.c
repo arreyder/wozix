@@ -158,11 +158,45 @@ static void put_u64le(uint8_t *p, uint64_t v)
     put_u32le(p + 4, (uint32_t)(v >> 32));
 }
 
+void a2f_event_encode(const a2f_event_t *ev, uint8_t out[A2F_RECORD_SIZE])
+{
+    if (ev == NULL || out == NULL) {
+        return;
+    }
+    put_u32le(out + 0, ev->delta_cycles);
+    put_u16le(out + 4, ev->address);
+    out[6] = ev->data;
+    out[7] = ev->flags;
+}
+
+void a2f_capture_header(const a2f_capture_t *cap, a2f_header_t *out)
+{
+    uint64_t total = 0;
+    size_t i;
+
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (cap == NULL) {
+        return;
+    }
+    for (i = 0; i < cap->count; i++) {
+        total += cap->storage[(cap->head + i) % cap->capacity].delta_cycles;
+    }
+    out->version = A2F_FORMAT_VERSION;
+    out->capacity_records = (uint32_t)cap->capacity;
+    out->total_cycles = total;
+    out->recorded = (uint64_t)cap->count;
+    out->dropped = cap->dropped;
+    out->trigger_hits = cap->trigger_hits;
+}
+
 int a2f_capture_serialize(const a2f_capture_t *cap, uint8_t *out,
                           size_t out_cap, size_t *out_len)
 {
     size_t needed = A2F_HEADER_SIZE + cap->count * A2F_RECORD_SIZE;
-    uint64_t total_cycles = 0;
+    a2f_header_t hdr;
     size_t i;
 
     if (cap == NULL || out == NULL) {
@@ -177,31 +211,24 @@ int a2f_capture_serialize(const a2f_capture_t *cap, uint8_t *out,
     if (out_cap < needed) {
         return -1;
     }
-    for (i = 0; i < cap->count; i++) {
-        total_cycles += cap->storage[(cap->head + i) % cap->capacity]
-                            .delta_cycles;
-    }
 
+    a2f_capture_header(cap, &hdr);
     memset(out, 0, A2F_HEADER_SIZE);
     put_u32le(out + 0, A2F_MAGIC_U32);
     put_u16le(out + 4, A2F_FORMAT_VERSION);
     put_u16le(out + 6, (uint16_t)A2F_HEADER_SIZE);
     put_u16le(out + 8, (uint16_t)A2F_RECORD_SIZE);
     put_u16le(out + 10, 0); /* reserved */
-    put_u32le(out + 12, (uint32_t)cap->capacity);
-    put_u64le(out + 16, total_cycles);
-    put_u64le(out + 24, (uint64_t)cap->count);
-    put_u64le(out + 32, cap->dropped);
-    put_u64le(out + 40, cap->trigger_hits);
+    put_u32le(out + 12, hdr.capacity_records);
+    put_u64le(out + 16, hdr.total_cycles);
+    put_u64le(out + 24, hdr.recorded);
+    put_u64le(out + 32, hdr.dropped);
+    put_u64le(out + 40, hdr.trigger_hits);
 
     for (i = 0; i < cap->count; i++) {
         const a2f_event_t *ev =
             &cap->storage[(cap->head + i) % cap->capacity];
-        uint8_t *r = out + A2F_HEADER_SIZE + i * A2F_RECORD_SIZE;
-        put_u32le(r + 0, ev->delta_cycles);
-        put_u16le(r + 4, ev->address);
-        r[6] = ev->data;
-        r[7] = ev->flags;
+        a2f_event_encode(ev, out + A2F_HEADER_SIZE + i * A2F_RECORD_SIZE);
     }
     return 0;
 }

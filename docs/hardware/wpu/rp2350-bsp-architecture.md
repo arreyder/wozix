@@ -130,6 +130,12 @@ off size field
 | `ACK` `0x84` | rsp | — (`status = RESET`) |
 | `FAULT` `0xF0` | rsp | — (`status` names the failure) |
 
+Request types `0x20..0x26` are the `wpu_mod_v1` offload bridge
+(`wpu-runtime/include/wpu_rp2350_bridge.h`); `0x30..0x33` are
+`WSP_SVC_TRACE` (`wpu-rp2350/include/wpu_trace_svc.h`). Both attach
+through the proto command hook, share the rings, and leave the legacy
+commands working.
+
 Status codes: `OK`, `BAD_VERSION`, `BAD_TYPE`, `BAD_LEN`, `BAD_CRC`,
 `TX_DROP`, `RESET` (magic resync is silent garbage, not a fault).
 Capability record: `u16 board_id`, `u16 abi`, `u32 caps`, `u16 max_frame`,
@@ -173,7 +179,7 @@ and are validated by `wpu_board_validate()`:
 | field | A2Pico2 (slot 5) | CoGS carrier (slot 6) |
 |---|---|---|
 | id / name | `0x0001` A2Pico2 reference peripheral | `0x0002` CoGS carrier (owner-gated) |
-| caps | PING, CAPS, ECHO, RESET_SOFT, IRQ, DMA_BULK, UF2_RECOVERY, SLOT_ROM_SHADOW, SMARTPORT | PING, CAPS, ECHO, RESET_SOFT, IRQ, UF2_RECOVERY, **OWNER_GATED_RESET** |
+| caps | PING, CAPS, ECHO, RESET_SOFT, IRQ, DMA_BULK, UF2_RECOVERY, SLOT_ROM_SHADOW, SMARTPORT, TRACE | PING, CAPS, ECHO, RESET_SOFT, IRQ, UF2_RECOVERY, **OWNER_GATED_RESET**, TRACE |
 | rings | 1024 / 1024 | 512 / 512 |
 | recovery | UF2 + BOOTSEL | UF2 + BOOTSEL + **OWNER_ONLY** |
 | CoGS guard | 0 | 1 |
@@ -194,6 +200,14 @@ pump budgeting, and a seeded corruption fuzz that must resync and answer
 an oracle `PING` every iteration. The `pico` target prints a skip and
 succeeds when `PICO_SDK_PATH` is unset, so host CI never needs the SDK.
 The same core objects link into the RP2350 firmware (`pico/CMakeLists.txt`).
+
+Two end-to-end loopbacks run on the same core through the real rings and
+CRC framing: `tests/test_wpuctl_loopback.c` (the 65C02 `wpuctl` client
+against the `wpu_mod_v1` bridge, A2-1567) and
+`tests/test_wpu_trace_wsp.c` (`WSP_SVC_TRACE` over real vrEmu6502 bus
+cycles, rebuilding and checking the `a2trace_v1` file from drained
+chunks, A2-1589). `make -C firmware test` runs everything with one
+command.
 
 ## Bench bring-up
 
