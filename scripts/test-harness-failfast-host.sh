@@ -226,6 +226,9 @@ for c in check-direct-pty check-direct-ksock-abi; do
         note x "$c no-arg exits 2 with usage (rc=$rc)"
     fi
 done
+grep -q 'MAME_ROMPATH="$(rel "$OUT")/roms/mame;$(rel "$OUT")/roms/sliproms"' scripts/test-a2942-mame.sh \
+    && ! grep -q 'MAME_ROMPATH="build/a2942-mame' scripts/test-a2942-mame.sh
+note $? "test-a2942-mame.sh derives MAME_ROMPATH from --out (HF-03)"
 
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]
