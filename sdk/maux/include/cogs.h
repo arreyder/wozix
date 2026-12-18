@@ -102,9 +102,23 @@ struct cogs_aq_event {
 int cogs_aq_open(struct cogs_aq *aq, const struct cogs_aq_xport *x, void *ctx);
 
 /* Queue one request: op + payload, waiting up to timeout_ms for want_op.
- * 0, or -1 with errno EINVAL (no session) / EBUSY (one already in flight). */
+ * The payload is staged in aq->buf behind the 3-byte header, so it may be at
+ * most COGS_AQ_FRAME_MAX - 3 bytes (A2-1832: the old bound let a 1,040-byte
+ * payload run 3 bytes past aq->buf). 0, or -1 with errno EBADF (no session)
+ * / EBUSY (one already in flight) / EINVAL (too long). */
 int cogs_aq_submit(struct cogs_aq *aq, unsigned char op, unsigned char want_op,
                    const void *payload, unsigned len, unsigned timeout_ms);
+
+/* The card's host-to-card payload limit (techref: Payload limits). */
+#define COGS_TX_PAYLOAD_MAX 2048u
+
+/* A2-1832: queue a request the caller already framed (op, LEN_LO, LEN_HI,
+ * payload; LEN must equal flen - 3, at most COGS_TX_PAYLOAD_MAX). The frame
+ * is sent from the caller's buffer, not copied into aq->buf, so a full-size
+ * card frame costs no second 2 KiB buffer. Same returns as cogs_aq_submit. */
+int cogs_aq_submit_frame(struct cogs_aq *aq, unsigned char want_op,
+                         const unsigned char *frame, unsigned flen,
+                         unsigned timeout_ms);
 
 /* Read at most one pending frame. 1 = an event was returned in *ev,
  * 0 = nothing pending yet, -1 = an error (errno EBADF when not open).
@@ -163,6 +177,18 @@ int cogs_aq_hash_worthwhile(int hw_has_cogs, unsigned len);
 int cogs_aq_hash_once(struct cogs_aq *aq, const unsigned char *data,
                       unsigned len, unsigned char *md, unsigned deadline_ms,
                       void (*idle)(void));
+
+/* A2-1832: the zero-copy form of cogs_aq_hash_once for a caller that reads
+ * its input straight into a frame buffer. frame[COGS_HASH_HDR..] holds len
+ * data bytes (len <= COGS_HASH_MAX, the card's full one-shot frame); this
+ * writes the 6 header bytes (op $30, LEN16, algo 0, data_len16) in front,
+ * submits, polls to $B0 and closes the session on every path. 0 = digest in
+ * md, -1 = fall back. HASH on fw 1.51 is one-shot (no midstate, no
+ * continuation), so an input over COGS_HASH_MAX can never be card-hashed. */
+#define COGS_HASH_HDR       6u
+int cogs_aq_hash_frame(struct cogs_aq *aq, unsigned char *frame,
+                       unsigned len, unsigned char *md, unsigned deadline_ms,
+                       void (*idle)(void));
 
 /* ---- RESOLVE ($0B, reply $8B) (A2-1397) ----
  *

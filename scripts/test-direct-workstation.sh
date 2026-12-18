@@ -145,6 +145,9 @@ stage_boot() {
     # A2-1820: directories under the tmpfs /tmp (mkdir, mktemp -d, rmdir)
     timeout 1000 python3 -I -B scripts/check-tmp-mkdir-sim.py "$W/sim" \
         "$W/sp.bin" "$W/tmpdir" "$W/ws.hdv"
+    # A2-1832 (GitHub #14): sha256sum digests + WOZIX_OFFLOAD_TRACE provenance
+    timeout 1900 python3 -I -B scripts/check-sha256-trace-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/shatrace" "$W/ws.hdv"
 }
 
 stage_ssc() {

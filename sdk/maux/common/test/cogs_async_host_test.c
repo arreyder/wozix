@@ -355,8 +355,13 @@ static void test_limits(void)
     check(cogs_aq_submit(&aq, 0x31, 0xB1, big, sizeof big, 0) == -1 &&
               errno == EINVAL,
           "a payload over COGS_AQ_FRAME_MAX is EINVAL");
-    check(cogs_aq_submit(&aq, 0x31, 0xB1, big, COGS_AQ_FRAME_MAX, 0) == 0,
-          "the maximum payload is accepted");
+    /* A2-1832: the payload is staged behind the 3-byte header in aq->buf,
+     * so COGS_AQ_FRAME_MAX itself ran 3 bytes past the buffer. */
+    check(cogs_aq_submit(&aq, 0x31, 0xB1, big, COGS_AQ_FRAME_MAX, 0) == -1 &&
+              errno == EINVAL,
+          "a payload of COGS_AQ_FRAME_MAX (3-byte staging overrun) is EINVAL");
+    check(cogs_aq_submit(&aq, 0x31, 0xB1, big, COGS_AQ_FRAME_MAX - 3u, 0) == 0,
+          "the maximum payload (COGS_AQ_FRAME_MAX - 3) is accepted");
 
     /* A payload longer than the receive buffer is cut, and the frame is
      * still consumed: the transport reports the true length. */

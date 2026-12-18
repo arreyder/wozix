@@ -158,7 +158,7 @@ MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs po
 # cc65 would not compile them. cogsctl is LLVM-only for the same reason.
 # A2-1397 adds the shared session opener and the resolver's CoGS backend;
 # random.c is dual (its card half is #ifdef __clang__, software half cc65).
-MAUX_LLVM_ONLY_C := cogs_port cogs_open resolve_cogs
+MAUX_LLVM_ONLY_C := cogs_port cogs_open resolve_cogs cogs_sha
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC) Makefile
