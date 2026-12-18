@@ -426,7 +426,16 @@ def test_session_cap():
                                                '--idle-timeout', '30'), winsize=(80, 24))
             procs.append((p, m))
         check(backend.wait_conns(2, time.monotonic() + 5), 'two sessions are admitted')
-        slots = [n for n in os.listdir(d) if n.endswith('.pid')]
+        # A2-1569: the bridge writes its slot file just after the connection
+        # is up; poll briefly so the slot assertion cannot race it (and the
+        # cap probe below sees both live sessions).
+        slots = []
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            slots = [n for n in os.listdir(d) if n.endswith('.pid')]
+            if len(slots) >= 2:
+                break
+            time.sleep(0.05)
         check(len(slots) == 2, 'two slots are claimed', slots)
         rc, err = run_exit(backend.port, ('--max-sessions', '2', '--session-dir', d,
                                           '--idle-timeout', '30'))
