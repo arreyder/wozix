@@ -165,3 +165,5 @@ pub mod cycle_service_top;
 pub mod ed_lc_bench;
 pub mod pty_pair0;
 pub mod tinyfmt_net_wave11;
+pub mod guest_fopen_raw;
+pub mod wave13_tui_sscstat;
