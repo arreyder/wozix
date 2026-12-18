@@ -24542,3 +24542,86 @@ pub fn e2e_gen() -> impl ephyra::Gen<Value = E2eCase> { gen_e2e.with_shrink(shri
 pub fn e2e_shrink_candidates(c: &E2eCase) -> Vec<E2eCase> { let mut v = Vec::new(); let _ = shrink_e2e(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
 
+
+/// ROCK-138 (A2-1673 rebased in A2-1675) wsu case: WPU streaming SHAKE256 MMIO + UOV-Ip verify.
+pub const WSU_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsuInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl WsuInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsuCase { pub inputs: Vec<WsuInput> }
+impl WsuCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > WSU_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 5 || i.p1 > 2 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 => { if i.p0 > 7 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 => { if i.p0 > 1 || i.p1 > 34 || i.p2 > 1 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 7 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 => { if i.p0 > 7 || i.p1 > 2 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                5 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                6 => { if i.p0 > 5 || i.p1 > 2 || i.p2 > 3 || i.p3 != 0 { return false; } }
+                7 => { if i.p0 > 1 || i.p1 > 1 || i.p2 > 1 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn wsu_witness_inputs() -> Vec<WsuInput> {
+    let mut v = Vec::new();
+    for p0 in 0..6u32 { for p1 in 0..3u32 { v.push(WsuInput::new(0, p0, p1, 0, 0)); } }
+    for p0 in 0..8u32 { v.push(WsuInput::new(1, p0, 0, 0, 0)); }
+    for (p0, p1, p2) in [(0u32, 0u32, 0u32), (0, 4, 0), (0, 6, 0), (0, 3, 1), (1, 34, 0), (1, 33, 0), (1, 3, 1)] { v.push(WsuInput::new(2, p0, p1, p2, 0)); }
+    for p0 in 0..8u32 { v.push(WsuInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..8u32 { for p1 in 0..3u32 { v.push(WsuInput::new(4, p0, p1, 0, 0)); } }
+    for p0 in 0..6u32 { v.push(WsuInput::new(5, p0, 0, 0, 0)); }
+    for (p0, p1, p2) in [(1u32, 0u32, 0u32), (1, 1, 3), (1, 2, 0), (0, 0, 0), (5, 0, 3), (4, 1, 2), (3, 2, 3)] { v.push(WsuInput::new(6, p0, p1, p2, 0)); }
+    for p0 in 0..2u32 { for p1 in 0..2u32 { for p2 in 0..2u32 { v.push(WsuInput::new(7, p0, p1, p2, 0)); } } }
+    v
+}
+fn wsu_input(g: &mut Source) -> WsuInput {
+    let k = g.int(0u32..8) as u8;
+    match k {
+        0 => WsuInput::new(k, g.int(0u32..=5), g.int(0u32..=2), 0, 0),
+        1 => WsuInput::new(k, g.int(0u32..=7), 0, 0, 0),
+        2 => WsuInput::new(k, g.int(0u32..=1), g.int(0u32..=34), g.int(0u32..=1), 0),
+        3 => WsuInput::new(k, g.int(0u32..=7), 0, 0, 0),
+        4 => WsuInput::new(k, g.int(0u32..=7), g.int(0u32..=2), 0, 0),
+        5 => WsuInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        6 => WsuInput::new(k, g.int(0u32..=5), g.int(0u32..=2), g.int(0u32..=3), 0),
+        _ => WsuInput::new(k, g.int(0u32..=1), g.int(0u32..=1), g.int(0u32..=1), 0),
+    }
+}
+fn gen_wsu(g: &mut Source) -> WsuCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = wsu_witness_inputs(); } else {
+        let n = g.int(1u32..=WSU_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(wsu_input(g)); }
+    }
+    inputs.truncate(WSU_MAX_INPUTS);
+    let c = WsuCase { inputs };
+    if c.in_support() { c } else { WsuCase { inputs: wsu_witness_inputs() } }
+}
+fn shrink_wsu(c: &WsuCase, visitor: &mut dyn FnMut(WsuCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: WsuCase, visitor: &mut dyn FnMut(WsuCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_wsu(c: &WsuCase, g: &mut Source) -> WsuCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = wsu_input(g); }
+    else if m.inputs.len() < WSU_MAX_INPUTS { m.inputs.push(wsu_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn wsu_gen() -> impl ephyra::Gen<Value = WsuCase> { gen_wsu.with_shrink(shrink_wsu).with_mutate(mutate_wsu).boxed() }
+pub fn wsu_shrink_candidates(c: &WsuCase) -> Vec<WsuCase> { let mut v = Vec::new(); let _ = shrink_wsu(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+
