@@ -99,6 +99,7 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 77 | **paste: native per-file line fan-in (port of A2-1771)** | HOST | A2-1771 HOST a2emu65 ×2 vs the matched sbase baseline (2,048 B even-line fixture, `paste - -`): 4,879,963 → 1,992,359 cyc (**−59.2%**), writes 86 → 2, reads 23 → 6, byte-identical stream. Ported at A2-1816; decode fix ~6% (2,119,488 cyc) retained as a correctness gate. 17,317 → 17,373 B. | `apps/maux/paste.c` | per-input 512 B readers, one buffered line per input, a cyclic delimiter list (`\n \t \r \\ \0`), `-s` serial mode, all inputs opened before output. |
 | 78 | **bc: raw fd input + tinyfmt diagnostics (drop stdio/`fopen`)** | HOST | A2-1822 HOST a2emu65 x2 (`bc` core workload, `output=same`): `bc.bin` 35,751 -> **26,686 B** (**-9,065 B, -25.4%**; stdio's `fopen`/`fgets`/`fprintf` pull-in gone), soft-stack room 8,684 -> **17,994 B**, `check-tool-stack` PASS.  Also fixes the real bugs: `fopen`+`fgets` read fd>=3 card files with the storage bytes (rw.c decodes fds 0-2 only) and needed guest heap (the A2-1744 class). | `apps/maux/bc.c` (`run_fd`/`rd_getc`, `tf_puts(2,...)`) | Any remaining stdio holdout: one `fopen` or `fprintf` keeps the whole pull-in; a chunk reader that decodes once per 256 B is cheaper than the library it replaces. |
 | 79 | **tree: dot-entry-aware last-child detection (connector fix, +10.1% side effect)** | HOST | A2-1822 HOST a2emu65 x2 vs `9d93d3db` (tree workload): **1,545,267 -> 1,389,042 cyc (+10.1%)**, writes 16 unchanged; the stream changes by design (nested last children now print `` `-- `` like `tree --charset=ascii`; the workload run has such entries, so `output=DIFFER` is the fix, and the 90-case host differential pins the new format).  The old raw `readdir` peek counted `.`/`..` as entries, so `last` depended on per-directory hash order and nested last children printed `|--`. | `apps/maux/tree.c` (`tr_walk`) | Any walker that peeks `readdir` for "last": skip `.`/`..` before deciding, or the connector depends on directory hash order. |
+| 80 | **lsx: multi-column default + dirent-carried kinds (no per-entry stat)** | HOST + EMU | A2-1841 HOST a2emu65 x2 vs `cb37ef38` (new /bin-sized listing workload: fake `opendir`/`readdir` + stubbed `lstat`, 16 rounds): `lsx` 27,847,251 -> 18,156,302 cyc (**-34.8%**), stream byte-identical (`x_len`/`x_out`/`x_ret` same), writes **2,848 -> 64**, per-entry lstat **2,688 -> 0**.  A plain listing defaults to column-major multi-column on a tty (`-C` forces it on a pipe; `-1`/`-l` keep one per line) with `$COLUMNS` (80 default, clamped 255) as the width; the color/recurse kind comes from the dirent (`d_type` + the ProDOS `d_ptype` exec convention), so no entry is stat'ed, and `-l`/`-i` still stat exactly once per entry.  The 512 B buffer no longer flushes per entry, so a directory leaves in directory-sized write() chunks.  `lsx.bin` 22,167 -> 26,309 B, `$BF00` room 9,837 -> 3,641 B, soft-stack frame 112 B (`list_dir`). | `apps/maux/lsx.c`, `apps/maux/lsx_core.h` (`lsx_cols`, `lsx_parse_width`, `lsx_sort_cells`) | A directory walker already receives the entry kind from `readdir`: color and recursion must use it instead of re-stat'ing every entry.  Layout math: pick the largest column count whose `ceil(n/cols)` grid fits **and render rows from the same grid the widths came from**. |
 
 † #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
@@ -1373,6 +1374,51 @@ match.  `A2-1835` MAME smoke: `/bin/tree` staged over a workstation card walked 
 **Staging note:** direct-workstation binaries carry their load address in **gid** (2048 =
 `$0800`, `a2minix populate --exec-aux '$0800'`); a plain `a2minix put --mode 0755` leaves
 gid 0 and the loader refuses the file (msh rc 126).
+
+### A2-1841 — lsx multi-column default + fast-stat listing (HOST + EMU, agent-9)
+
+Owner P1 `P1-LS-MULTICOL-FAST-STAT`, off `cb37ef38` (A2-1835 tip; carry A2-1637/A2-1775).
+The brief says `apps/maux/ls.c`; no such file has ever existed on any ref -- the shipped
+POSIX lister is `apps/maux/lsx.c` (named `lsx` so it never shadows the native `ls`), and that
+is the file this task changed (`git log --all -- apps/maux/ls.c` is empty).
+
+**Multi-column default.**  A plain listing is column-major multi-column when stdout is a
+terminal (unless `-l`/`-1`); `-C` forces it on a pipe and `-1`/`-C` are last-wins.
+`$COLUMNS` (80 default, strict digits, zero/garbage/overflow fall back, above 255 clamps)
+sets the width.  `lsx_cols` picks the largest column count whose `ceil(n/cols)` grid fits in
+the width; the renderer must use that **same** grid.  The first draft searched rows upward
+and returned only `cols`, so the caller re-derived a different row count -- a 5-column layout
+chosen at 7 rows was rendered at 6 rows, which silently dropped cells and printed huge pads.
+The fix iterates columns downward (the reference shape) and both sides derive
+`rows = ceil(n/cols)`.  Widths never count ANSI SGR escapes, so `--color=always` keeps the
+same columns as `--color=never`; a single overlong name still occupies its own line.
+
+**Fast stat.**  `readdir` already returns `d_type` (and, on ProDOS, `d_ptype`) for every
+entry, so a plain listing needs no `lstat` at all: the color class comes from the dirent
+(`DT_DIR` -> dir, `$06`/`$FF` ptype -> executable, `DT_LNK` -> symlink) and `-R` decides
+recursion from the same kind.  `-l`/`-i` keep their exact one-stat-per-entry metadata, and a
+`DT_UNKNOWN` (host filesystems) costs one fallback stat only when color or `-R` needs it.
+`-i` in multi-column mode reuses the same stat pass and stores the inode in the cell.
+The 512 B output buffer no longer flushes per entry: a 168-entry directory leaves in about
+four `write()` calls.
+
+**Verification.**  `scripts/test-a21841-lsx.py` (wired into `scripts/test-host-scripts.sh`)
+builds the head tool, the base tool from `cb37ef38`, an ASan/UBSan build and an
+`lstat`-counting build (`-DLSX_LSTAT=...`), then runs **200 checks** (x2): base/head byte
+parity for every one-per-line mode, column-assignment parity with the host coreutils `ls -C`
+oracle (uutils coreutils 0.10.0 here; recorded in the report) across six fixtures and twelve
+widths, tty-vs-pipe via a pty, `$COLUMNS` edge values, color-width invariants, and the exact
+lstat counts (plain/`-1`/`-C`/`-R` = 0; `-l`/`-i` = one per entry).  `lsx_host_test.c` gained
+the `lsx_cols`/`lsx_parse_width`/`lsx_sort_cells`/`-C` unit cases.
+
+**Caveat (host test builds only).**  glibc's `struct dirent` has no ProDOS `d_ptype`, so a
+host fast path cannot see the exec bit and colors executables as plain files; the guest uses
+the exact mapping `stat.c` uses for `S_IXUSR`.  The differential suite's color assertions are
+width/parity based for that reason.
+
+**Gates.**  `check-tool-stack` PASS x2 (lsx frame 112 B, room 3,641 B); `test-65c02-code.sh
+--built` PASS x2; `check-cli-help.py` PASS; bench x2 byte-identical; `git diff --stat
+cb37ef38 -- os/` empty.  `lsx.bin` 26,309 B.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
