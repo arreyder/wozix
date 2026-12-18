@@ -194,11 +194,11 @@ def alloc_source(name):
 
 # Tools whose heap wrap is a known, tracked defect: reported on every run as
 # a KNOWN DEFECT note instead of failing the gate. Keep this list short and
-# delete an entry the moment its tool stops allocating.
-KNOWN_ALLOC_WRAP = {
-    'jq': ('A2-1643 follow-up', '`jq FILTER FILE` prints "jq: bad value" on '
-           '4a97b3d2 and on the fold alike (stdin works); read FILE with open/read'),
-}
+# delete an entry the moment its tool stops allocating. (A2-1785 deleted
+# 'jq': A2-1770 left its file path on stdio, whose pull-in wrapped the limit
+# and broke `jq FILTER FILE`; the raw open/read fix both unwrapped it --
+# __heap_start $C6E7 -> $A26E, limit 0x1492 -- and removed the last allocator.)
+KNOWN_ALLOC_WRAP = {}
 
 
 def heap_gate(name, heap_start, stack, alloc_text):

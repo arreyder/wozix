@@ -54,8 +54,12 @@ echo "== host-scripts: net.c reply offsets for ping/resolve (A2-678) =="
 bash "$REPO_ROOT/scripts/test-net-window.sh"
 bash scripts/test-maux-net-reply.sh
 echo "== host-scripts: jq-lite + bc-lite unit tests (A2-649) =="
+# A2-1785: jq.c is raw-I/O now (open/read/write + tinyfmt.h), so the host
+# build needs the SDK's quoted-include root; -iquote keeps <unistd.h> the
+# host's (the guest build gets the SDK's through -I sdk/maux/include).
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DJQ_TEST_MAIN \
-    -I apps/maux apps/maux/jq_host_test.c apps/maux/jq.c -o "$REPO_ROOT/build/jq_host_test"
+    -iquote sdk/maux/include -I apps/maux \
+    apps/maux/jq_host_test.c apps/maux/jq.c -o "$REPO_ROOT/build/jq_host_test"
 "$REPO_ROOT/build/jq_host_test"
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DBC_TEST_MAIN \
     -I apps/maux apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"

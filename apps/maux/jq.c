@@ -11,12 +11,44 @@
  */
 
 #include "cli_help.h"
-#include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "tinyfmt.h"
 #include "jq_core.h"
+
+#define JQ_USAGE "usage: jq [-r] [-c] [filter] [file ...]\n"
+
+/* A2-1785: raw I/O.  A2-1770 left the file path on fopen()/fread() and
+ * every diagnostic on fprintf(stderr,...), so the build linked the whole
+ * stdio pull-in: ~770 B of .bss (line/tbuf/sin_buf/sout_buf/serr_buf) and
+ * several KiB of code, which pushed jq.bin's image past $B700 and made
+ * `jq FILTER FILE` fail (the tracked A2-1643 defect: stdio's buffered read
+ * needs heap this tool has no room for).  Input now enters by open/read and
+ * diagnostics leave by write() through tinyfmt; A2-1770's 512-byte output
+ * buffer and its single flush per document are unchanged. */
+static void err_msg(const char *s)
+{
+    tf_puts(2, "jq: ");
+    tf_puts(2, s);
+    tf_putc(2, '\n');
+}
+
+static void err_path(const char *pre, const char *path)
+{
+    tf_puts(2, pre);
+    tf_puts(2, path);
+    tf_putc(2, '\n');
+}
+
+static void err_too_large(void)
+{
+    tf_puts(2, "jq: input too large (max ");
+    tf_u32(2, JQ_IN_MAX);
+    tf_puts(2, " bytes)\n");
+}
 
 static jq_ctx g_c;
 static uint8_t g_in[JQ_IN_MAX + 1];   /* +1: read_all probes one past the limit */
@@ -70,12 +102,12 @@ static int run_one(uint8_t *buf, unsigned len, const char *filter,
     jq_init(&g_c);
     root = jq_parse(&g_c, buf, len);
     if (root < 0) {
-        fprintf(stderr, "jq: %s\n", g_c.err);
+        err_msg(g_c.err);
         return 1;
     }
     n = jq_query(&g_c, root, filter, g_results);
     if (n < 0) {
-        fprintf(stderr, "jq: %s\n", g_c.err);
+        err_msg(g_c.err);
         return 1;
     }
     for (i = 0; i < n; ++i) {
@@ -90,14 +122,14 @@ static int run_one(uint8_t *buf, unsigned len, const char *filter,
 }
 
 /* A2-1770: block input.  The old path used fgetc()/getchar() per byte;
- * fread() pulls the (<= 4 KiB + 1) document in a few calls with the
- * same too-large/empty error semantics. */
-static int read_all(FILE *f, unsigned *len_out)
+ * a block read pulls the (<= 4 KiB + 1) document in a few calls with the
+ * same too-large/empty error semantics (A2-1785: read(2), not fread). */
+static int read_all(int fd, unsigned *len_out)
 {
     unsigned len = 0;
     while (len <= JQ_IN_MAX) {
-        size_t n = fread(g_in + len, 1, (size_t)(JQ_IN_MAX + 1u - len), f);
-        if (n == 0)
+        int n = read(fd, g_in + len, JQ_IN_MAX + 1u - len);
+        if (n <= 0)
             break;
         len += (unsigned)n;
     }
@@ -107,23 +139,22 @@ static int read_all(FILE *f, unsigned *len_out)
 
 static int run_file(const char *path, const char *filter, int raw, int pretty)
 {
-    FILE *f = fopen(path, "rb");
+    int fd = open(path, O_RDONLY);
     unsigned len = 0;
     int r;
 
-    if (!f) {
-        fprintf(stderr, "jq: cannot open %s\n", path);
+    if (fd < 0) {
+        err_path("jq: cannot open ", path);
         return 1;
     }
-    r = read_all(f, &len);
-    fclose(f);
+    r = read_all(fd, &len);
+    close(fd);
     if (r < 0) {
-        fprintf(stderr, "jq: input too large (max %u bytes)\n",
-                (unsigned)JQ_IN_MAX);
+        err_too_large();
         return 1;
     }
     if (!len) {
-        fprintf(stderr, "jq: empty input\n");
+        err_msg("empty input");
         return 1;
     }
     return run_one(g_in, len, filter, raw, pretty);
@@ -133,13 +164,12 @@ static int run_stdin(const char *filter, int raw, int pretty)
 {
     unsigned len = 0;
 
-    if (read_all(stdin, &len) < 0) {
-        fprintf(stderr, "jq: input too large (max %u bytes)\n",
-                (unsigned)JQ_IN_MAX);
+    if (read_all(0, &len) < 0) {
+        err_too_large();
         return 1;
     }
     if (!len) {
-        fprintf(stderr, "jq: empty input\n");
+        err_msg("empty input");
         return 1;
     }
     return run_one(g_in, len, filter, raw, pretty);
@@ -161,10 +191,10 @@ int jq_run(int argc, char *argv[])
             else if (argv[i][1] == 'c')
                 pretty = 0;
             else if (argv[i][1] == 'h') {
-                fputs("usage: jq [-r] [-c] [filter] [file ...]\n", stderr);
+                tf_puts(2, JQ_USAGE);
                 return 0;
             } else {
-                fprintf(stderr, "jq: unknown flag %s\n", argv[i]);
+                err_path("jq: unknown flag ", argv[i]);
                 return 2;
             }
         } else if (!dashdash && argv[i][0] == '-' && argv[i][1] == '-' &&
@@ -191,7 +221,7 @@ int jq_run(int argc, char *argv[])
 int main(int argc, char *argv[])
 {
     if (cli_help(argc, argv, CLI_H_PLAIN)) {
-        fputs("usage: jq [-r] [-c] [filter] [file ...]\n", stderr);
+        tf_puts(2, JQ_USAGE);
         return 0;
     }
     return jq_run(argc, argv);
