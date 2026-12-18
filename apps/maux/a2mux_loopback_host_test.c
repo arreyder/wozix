@@ -359,6 +359,12 @@ int main(void)
       check(strstr(buf, "kill") && strstr(buf, "attach"),
             "a2mux -h lists kill + attach");
     }
+    { char *av[] = { "a2mux", "--help", 0 };
+      int rc = run_a2mux(av, buf, sizeof(buf));
+      check(rc == 0, "a2mux --help exits 0");
+      check(strstr(buf, "kill") && strstr(buf, "attach"),
+            "a2mux --help lists kill + attach");
+    }
 
     srv = spawn_server("s1", SERVER_CMD);
     usleep(150000);                     /* let the server reach accept() */
@@ -396,6 +402,16 @@ int main(void)
       wr(c1.in, "\x01" "w", 2);
       pump(c1.out, &cap, 2000);
       check(has(&cap, "w1"), "^A , renames the window; ^A w lists it");
+
+      /* ---- A2-1604: ^A ? help overlay dismisses + redraws ---- */
+      wr(c1.in, "\x01" "?", 2);
+      pump(c1.out, &cap, 2000);
+      check(has(&cap, "a2mux keys"), "^A ? shows the help overlay");
+      wr(c1.in, "x", 1);               /* any key dismisses */
+      pump(c1.out, &cap, 2000);
+      check(has(&cap, "\x1b[2J"), "overlay dismiss clears the screen");
+      check(has(&cap, "[a2mux s1"),
+            "overlay dismiss redraws the status line");
 
       /* ---- detach (^A d) ---- */
       wr(c1.in, "\x01" "d", 2);

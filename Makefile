@@ -346,7 +346,17 @@ $(BIN)/maux-llvm/mem.bin: apps/maux/mem.c apps/maux/mem_asm.S $(MAUX_APP_HDRS) $
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/mem.c apps/maux/mem_asm.S
 $(BIN)/maux-llvm/peek.bin $(BIN)/maux-llvm/poke.bin: $(BIN)/maux-llvm/mem.bin
 	cp $< $@
-$(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/a2mux.bin $(BIN)/maux-llvm/who.bin $(BIN)/maux-llvm/w.bin $(BIN)/maux-llvm/login.bin $(BIN)/maux-llvm/su.bin $(BIN)/maux-llvm/passwd.bin $(BIN)/maux-llvm/chpasswd.bin $(BIN)/maux-llvm/credtest.bin $(BIN)/maux-llvm/sesstest.bin $(BIN)/maux-llvm/settime.bin $(BIN)/maux-llvm/resvtest.bin $(BIN)/maux-llvm/lattest.bin $(BIN)/maux-llvm/write.bin $(BIN)/maux-llvm/wall.bin $(BIN)/maux-llvm/mesg.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+# A2-1604: the cold CLI/session paths (usage, ls, kill, session records,
+# env setup, client relay) live in the Language Card overlay (.lc.text,
+# $D000+) like msh/awk/httpd/top/a2xterm, so the flat $0800-$BDFF image and
+# its $BE00 margin keep room for the server relay loop.  Host builds test
+# the same code with A2MUX_HOST, where the section attribute is inert.
+$(BIN)/maux-llvm/a2mux.bin: apps/maux/a2mux.c apps/maux/a2mux_core.h apps/maux/a2mux_session.h $(MAUX_APP_HDRS) \
+    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+	@mkdir -p $(@D)
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2MUX_USE_LC"); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2MUX_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(BIN)/maux-llvm/w.bin $(BIN)/maux-llvm/login.bin $(BIN)/maux-llvm/su.bin $(BIN)/maux-llvm/passwd.bin $(BIN)/maux-llvm/chpasswd.bin $(BIN)/maux-llvm/credtest.bin $(BIN)/maux-llvm/sesstest.bin $(BIN)/maux-llvm/settime.bin $(BIN)/maux-llvm/resvtest.bin $(BIN)/maux-llvm/lattest.bin $(BIN)/maux-llvm/write.bin $(BIN)/maux-llvm/wall.bin $(BIN)/maux-llvm/mesg.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 .PHONY: classic-tools

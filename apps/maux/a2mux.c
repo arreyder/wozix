@@ -83,6 +83,63 @@
 
 extern char **environ;
 
+/* A2-1604: cold CLI/session paths go to the Language Card overlay
+ * (.lc.text, $D000+) so the flat $0800-$BDFF image -- and thus the $BE00
+ * margin -- keeps room for the relay loop.  The section attribute is
+ * inert on the host build (A2MUX_HOST) and the host tests still link it. */
+#if defined(A2MUX_USE_LC) && !defined(A2MUX_HOST)
+#define A2MUX_LC __attribute__((noinline, section(".lc.text")))
+#else
+#define A2MUX_LC
+#endif
+
+#if defined(A2MUX_USE_LC) && !defined(A2MUX_HOST)
+extern char __maux_lc_lma[], __maux_lc_vma[], __maux_lc_size[];
+extern const unsigned char __maux_lc_sig_ref[8];
+static char lc_self_path[] = "/bin/a2mux";
+static const char lc_self_alt[] = "/mnt/MINIX/bin/a2mux";
+
+/* A2-1604: a forked child gets a fresh bank whose Language Card RAM does
+ * not carry this binary's overlay, so it must re-copy .lc from the image
+ * before it calls any LC code (the msh L3 pattern).  Runs flat. */
+static void maux_lc_reload(void)
+{
+    char fbuf[128];
+    unsigned rem = (unsigned)__maux_lc_size, off = 0, i;
+    unsigned char *dst = (unsigned char *)__maux_lc_vma;
+    volatile unsigned char *lc = (volatile unsigned char *)0xC08B;
+    unsigned skip = (unsigned)(unsigned long)__maux_lc_lma - 0x0800u;
+    int fd = open(lc_self_path, O_RDONLY);
+
+    if (fd < 0)
+        fd = open(lc_self_alt, O_RDONLY);
+    if (fd < 0)
+        _exit(126);
+    fbuf[0] = 2; fbuf[1] = (char)fd; *(unsigned *)(fbuf + 2) = skip; fbuf[4] = 0;
+    if (maux_syscall(0xCE, fbuf) == 0)
+        skip = 0;
+    while (skip) {
+        int n = (int)read(fd, fbuf, skip > 128 ? 128 : skip);
+        if (n <= 0) _exit(126);
+        skip -= (unsigned)n;
+    }
+    while (rem) {
+        int n = (int)read(fd, fbuf, rem > 128 ? 128 : rem);
+        if (n <= 0) break;
+        (void)*lc; (void)*lc;             /* re-latch LC write-enable */
+        memcpy(dst + off, fbuf, (unsigned)n);
+        off += (unsigned)n; rem -= (unsigned)n;
+    }
+    close(fd);
+    if (rem) _exit(126);
+    (void)*lc; (void)*lc;
+    for (i = 0; i < 8; i++)
+        if (dst[i] != __maux_lc_sig_ref[i]) _exit(126);
+}
+#else
+#define maux_lc_reload() ((void)0)
+#endif
+
 #define A2MUX_DEFAULT_PREFIX 0x01       /* ^A */
 #define A2MUX_POLL_MS 200
 #define A2MUX_SRV_MAXWIN (PTY_PAIRS - 1)        /* one pair: attach channel */
@@ -116,6 +173,7 @@ static int session_rows = A2MUX_ROWS_DEF;
 static struct a2mux_title titles[A2MUX_MAXWIN];
 static int renaming = -1;               /* index being renamed, else -1 */
 static int ever_attached;               /* a client has attached once */
+static int help_overlay;                /* A2-1604: ^A ? overlay shown */
 static unsigned geom_seen;              /* attach geometry bytes read (A2-1600) */
 static unsigned char geom_bytes[A2MUX_ATTACH_GEOM_LEN];
 
@@ -128,8 +186,9 @@ static char sess_name[A2MUX_SESS_NAME_MAX + 1];
 
 /* A2-1595: defined with the ls/prune helpers below; attach/kill need them
  * earlier. */
-static int sess_alive(const struct a2mux_sess *s);
-static void reap_stale(const char *name);
+A2MUX_LC static int sess_alive(const struct a2mux_sess *s);
+A2MUX_LC static void reap_stale(const char *name);
+static void redraw_active(void);
 
 static void on_stop(int sig)
 {
@@ -137,7 +196,7 @@ static void on_stop(int sig)
     stop_flag = 1;
 }
 
-static void usage(int fd)
+A2MUX_LC static void usage(int fd)
 {
     static const char text[] =
         "usage: a2mux [-e PREFIX] [-n MAXWIN] [-h|--help] [COMMAND [ARGS...]]\n"
@@ -253,7 +312,7 @@ static int host_connect(void)
 }
 #endif
 
-static int ctl_open_master(int pair)
+A2MUX_LC static int ctl_open_master(int pair)
 {
 #ifdef A2MUX_HOST
     if (ctl_sock_path)
@@ -275,7 +334,7 @@ static int ctl_open_master(int pair)
 
 #ifndef A2MUX_HOST
 /* Guest: open the pair's slave (/dev/ptyN). */
-static int ctl_open_slave_pair(int pair)
+A2MUX_LC static int ctl_open_slave_pair(int pair)
 {
     char path[16];
     int i;
@@ -291,7 +350,7 @@ static int ctl_open_slave_pair(int pair)
 /* The server's end of the rendezvous. Guest: allocate a PTY pair and
  * keep the slave (drop the master). Host test: listen and take the first
  * client. */
-static int ctl_open_server(int *pair_out)
+A2MUX_LC static int ctl_open_server(int *pair_out)
 {
 #ifdef A2MUX_HOST
     if (ctl_sock_path) {
@@ -379,7 +438,7 @@ static void show_status(void)
 }
 
 /* A2-1600: `^A w` window list, one line per alive window with its title. */
-static void show_windows(void)
+A2MUX_LC static void show_windows(void)
 {
     int i;
 
@@ -402,24 +461,36 @@ static void show_windows(void)
 }
 
 /* A2-1595: a concise keybinding help overlay (the `^A ?` binding). */
-static void show_help(void)
+A2MUX_LC static void show_help(void)
 {
     static const char help[] =
         "-- a2mux keys (prefix ^A, -e to change) --\r\n"
         "  ^A c  create a window        ^A n / ^A p  next / prev window\r\n"
         "  ^A 0-3 switch to window N    ^A w  list windows\r\n"
-        "  ^A d  detach (server stays)  ^A ^A  send a literal prefix\r\n"
         "  ^A ,  rename the active window (CR commits, ESC cancels)\r\n"
-        "  ^A ?  this help\r\n"
+        "  ^A d  detach (server stays)  ^A ^A  send a literal prefix\r\n"
+        "  ^A k  (session) a2mux kill NAME from outside\r\n"
+        "  ^A ?  this help -- press any key to dismiss\r\n"
         "outside: a2mux ls | a2mux attach NAME | a2mux kill NAME\r\n";
 
     if (out_fd >= 0)
         write_all(out_fd, (const unsigned char *)help, sizeof(help) - 1);
 }
 
+/* A2-1604: the ^A ? overlay dismisses on the next key and redraws the
+ * active window (clear + tail replay in a session, status line locally). */
+static void dismiss_overlay(void)
+{
+    help_overlay = 0;
+    if (session_mode)
+        redraw_active();
+    else
+        show_status();
+}
+
 /* ---- child environment: environ with TERM=vt100 forced ---- */
 /* "KEY=<decimal>" into dst (>= 16 bytes). */
-static void fmt_env(char *dst, const char *key, int v)
+A2MUX_LC static void fmt_env(char *dst, const char *key, int v)
 {
     unsigned i = 0;
 
@@ -451,7 +522,7 @@ static void fmt_env(char *dst, const char *key, int v)
  * work.  Any inherited TERM/COLUMNS/LINES is dropped first so a stale
  * console value cannot win.  Called at startup and again before each
  * window spawn (the geometry is known only after attach). */
-static void build_child_env(void)
+A2MUX_LC static void build_child_env(void)
 {
     unsigned n = 0;
     char **ep;
@@ -637,6 +708,10 @@ static int feed_input(unsigned char byte)
     int arg = 0;
     enum a2mux_action act;
 
+    if (help_overlay) {                 /* A2-1604: any key dismisses */
+        dismiss_overlay();
+        return 0;
+    }
     if (renaming >= 0) {                /* A2-1600: editing a title */
         int r = a2mux_title_put(&titles[renaming], byte, "sh");
 
@@ -689,6 +764,7 @@ static int feed_input(unsigned char byte)
     case A2MUX_ACT_HELP:
         flush_forward();
         show_help();
+        help_overlay = 1;
         break;
     case A2MUX_ACT_DETACH:
         flush_forward();
@@ -698,7 +774,7 @@ static int feed_input(unsigned char byte)
 }
 
 /* ---- session file ---- */
-static void write_session_file(int at)
+A2MUX_LC static void write_session_file(int at)
 {
     struct a2mux_sess s;
     char path[A2MUX_SESS_LINE_MAX], line[A2MUX_SESS_LINE_MAX];
@@ -725,7 +801,7 @@ static void write_session_file(int at)
     close(fd);
 }
 
-static int read_record_path(const char *path, struct a2mux_sess *s)
+A2MUX_LC static int read_record_path(const char *path, struct a2mux_sess *s)
 {
     char line[A2MUX_SESS_LINE_MAX];
     int fd, n;
@@ -741,7 +817,7 @@ static int read_record_path(const char *path, struct a2mux_sess *s)
     return a2mux_sess_decode(line, s);
 }
 
-static int read_session(const char *name, struct a2mux_sess *s)
+A2MUX_LC static int read_session(const char *name, struct a2mux_sess *s)
 {
     char path[A2MUX_SESS_LINE_MAX];
 
@@ -751,7 +827,7 @@ static int read_session(const char *name, struct a2mux_sess *s)
 }
 
 /* "<A2MUX_SESS_DIR>/<d_name>" for a raw directory entry. */
-static int sess_entry_path(const char *d_name, char *out, unsigned max)
+A2MUX_LC static int sess_entry_path(const char *d_name, char *out, unsigned max)
 {
     unsigned d = sizeof(A2MUX_SESS_DIR) - 1, i;
 
@@ -991,7 +1067,7 @@ static int server_main(void)
 }
 
 /* ---- client: relay the terminal to/from the control master ---- */
-static int client_main(const char *name)
+A2MUX_LC static int client_main(const char *name)
 {
     struct a2mux_sess s;
     int mfd;
@@ -1086,12 +1162,12 @@ static int client_main(const char *name)
 
 /* ---- ls / pruning ---- */
 #ifdef A2MUX_HOST
-static int sess_alive(const struct a2mux_sess *s)
+A2MUX_LC static int sess_alive(const struct a2mux_sess *s)
 {
     return s->pid > 0 && kill((pid_t)s->pid, 0) == 0;
 }
 #else
-static int sess_alive(const struct a2mux_sess *s)
+A2MUX_LC static int sess_alive(const struct a2mux_sess *s)
 {
     int fd = ctl_open_slave_pair(s->pair);
 
@@ -1103,7 +1179,7 @@ static int sess_alive(const struct a2mux_sess *s)
 }
 #endif
 
-static int do_ls(void)
+A2MUX_LC static int do_ls(void)
 {
     DIR *d = opendir(A2MUX_SESS_DIR);
     struct dirent *e;
@@ -1177,7 +1253,7 @@ static int do_ls(void)
 }
 
 /* Newest session name (for `a2mux -a` with no NAME). Returns 1 found. */
-static int newest_session(char *out, unsigned max)
+A2MUX_LC static int newest_session(char *out, unsigned max)
 {
     DIR *d = opendir(A2MUX_SESS_DIR);
     struct dirent *e;
@@ -1213,7 +1289,7 @@ static int newest_session(char *out, unsigned max)
 }
 
 /* A2-1595: remove a stale rendezvous record (its server is gone). */
-static void reap_stale(const char *name)
+A2MUX_LC static void reap_stale(const char *name)
 {
     char path[A2MUX_SESS_LINE_MAX];
 
@@ -1224,7 +1300,7 @@ static void reap_stale(const char *name)
 /* a2mux kill NAME: SIGTERM the session server, which tears its windows
  * down and unlinks the rendezvous; a record whose server is already gone
  * is reaped here instead. */
-static int do_kill(const char *name)
+A2MUX_LC static int do_kill(const char *name)
 {
     struct a2mux_sess s;
 
@@ -1250,7 +1326,7 @@ static int do_kill(const char *name)
     return 0;
 }
 
-static void wait_for_session(const char *name)
+A2MUX_LC static void wait_for_session(const char *name)
 {
     int i;
 
@@ -1274,6 +1350,7 @@ static int do_session(void)
     if (pid == 0) {
         int dn;
 
+        maux_lc_reload();               /* fresh bank: restore the overlay */
         (void)setsid();
         dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
