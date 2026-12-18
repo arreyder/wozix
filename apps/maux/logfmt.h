@@ -203,7 +203,6 @@ static inline void lf_mkparents(const char *file)
 static inline int lf_append_rotate(const char *file, const char *line, long max)
 {
     struct stat st;
-    FILE *f;
     long size = 0;
     long add = (long)strlen(line);
 
