@@ -313,6 +313,9 @@ A2M="$ROOT/build/tools/a2minix"
 printf 'Wozix: welcome -- sign the guestbook at /guestbook\n' >"$W/guestbook.seed"
 "$A2M" put "$OUT" "$W/guestbook.seed" /var/www/guestbook.txt --mode 0666
 rm -f "$W/guestbook.seed"
+# A2-1768: the A2CoGS offload A/B bench (source it on the guest, or drive it
+# from the host with scripts/bench-cogs-offload-ab.py over telnet).
+"$A2M" put "$OUT" scripts/cogs-ab-bench.msh /root/cogs-ab-bench.msh --mode 0644
 
 # who owns what (A2-893); a tool's gid is its load address, so only chmod
 "$A2M" chmod "$OUT" /tmp 1777
