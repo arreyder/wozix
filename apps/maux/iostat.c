@@ -1,13 +1,117 @@
 /* iostat -- report measured CPU, ProDOS MLI I/O, pipe I/O, and block devices
  *   iostat [delay [count]]
  * All counters are measured directly from SYS_KSTAT (patch 0008) and
- * SYS_DEVLIST (stock maux 1.0). */
+ * SYS_DEVLIST (stock maux 1.0).
+ *
+ * A2-1831: the numeric fields of the four per-iteration rows are built in a
+ * 512 B buffer with a pair-table decimal formatter and emitted with one
+ * fwrite() per row, replacing the per-field printf() calls (the printf
+ * engine was ~80% of the tool's cycles: vfprintf + per-char print/putc +
+ * the %lu __udivsi3/__mulsi3 pairs).  The all-string header row and the two
+ * `%-12s` name prefixes are formatted once at startup with snprintf() and
+ * replayed with fwrite(), so the bytes stay exactly what the platform
+ * printf produces -- the LLVM-MOS printf drops the width of a left-justified
+ * %s while glibc pads it, and the base build shows the same split.  The
+ * host differential pins new == base on the host; the bench pins new ==
+ * base on the 65C02.
+ */
 #include <errno.h>
 #include <kstat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+/* ------------------------------------------------------- buffered output -- */
+
+static char obuf[512];
+static unsigned olen;
+
+/* platform-printf bytes for the constant string fields (see header) */
+static char hdr[64], pmli[16], pipe_[16];
+static unsigned hdr_len, pmli_len, pipe_len;
+
+static unsigned fmt_len(int r, unsigned cap)
+{
+    if (r < 0)
+        return 0;
+    return (unsigned)r < cap ? (unsigned)r : cap - 1;
+}
+
+static void oflush(void)
+{
+    if (olen) {
+        (void)fwrite(obuf, 1, olen, stdout);
+        olen = 0;
+    }
+}
+
+static void och(char c)
+{
+    if (olen == sizeof obuf)
+        oflush();
+    obuf[olen++] = c;
+}
+
+static void ostr(const char *s)
+{
+    while (*s)
+        och(*s++);
+}
+
+static void omem(const char *p, unsigned n)
+{
+    while (n) {
+        unsigned room = sizeof obuf - olen;
+        unsigned take = n < room ? n : room;
+        memcpy(obuf + olen, p, take);
+        olen += take;
+        p += take;
+        n -= take;
+        if (olen == sizeof obuf)
+            oflush();
+    }
+}
+
+static void ospaces(unsigned n)
+{
+    while (n--)
+        och(' ');
+}
+
+/* two decimal digits per /100 division (A2-1696 pattern #40) */
+static const char digits100[201] =
+    "00010203040506070809" "10111213141516171819"
+    "20212223242526272829" "30313233343536373839"
+    "40414243444546474849" "50515253545556575859"
+    "60616263646566676869" "70717273747576777879"
+    "80818283848586878889" "90919293949596979899";
+
+/* right-aligned (or left-aligned) unsigned decimal, no printf */
+static void ou(unsigned long v, unsigned width, int left)
+{
+    char d[24];
+    unsigned n = 0, pad;
+    while (v >= 100) {
+        unsigned r = (unsigned)(v % 100);
+        v /= 100;
+        d[n++] = digits100[2 * r + 1];
+        d[n++] = digits100[2 * r];
+    }
+    if (v >= 10) {
+        d[n++] = digits100[2 * (unsigned)v + 1];
+        d[n++] = digits100[2 * (unsigned)v];
+    } else {
+        d[n++] = (char)('0' + (unsigned)v);
+    }
+    pad = width > n ? width - n : 0;
+    if (!left)
+        ospaces(pad);
+    while (n)
+        och(d[--n]);
+    if (left)
+        ospaces(pad);
+}
 
 int main(int argc, char *argv[])
 {
@@ -21,6 +125,15 @@ int main(int argc, char *argv[])
         if (delay == 0) delay = 1;
         count = (argc >= 3) ? (unsigned)atoi(argv[2]) : 0;
     }
+
+    hdr_len = fmt_len(snprintf(hdr, sizeof hdr,
+                               "%-12s %8s %8s %8s %8s  %s\n",
+                               "Subsystem", "reads", "writes", "ops/s",
+                               "active", "notes"), sizeof hdr);
+    pmli_len = fmt_len(snprintf(pmli, sizeof pmli, "%-12s ", "prodos-mli"),
+                       sizeof pmli);
+    pipe_len = fmt_len(snprintf(pipe_, sizeof pipe_, "%-12s ", "ipc-pipe"),
+                       sizeof pipe_);
 
     ndev = maux_devlist(devs, sizeof devs);
     printf("Wozix 65C02  (ProDOS block devices:");
@@ -71,16 +184,40 @@ int main(int argc, char *argv[])
         secs = dt / 60UL;
         if (secs == 0) secs = 1;
 
-        printf("avg-cpu(meas):  %%user %3u   %%sys %3u   %%idle %3u  (%lu ticks)\n",
-               us_p, sy_p, id_p, dt);
-        printf("%-12s %8s %8s %8s %8s  %s\n",
-               "Subsystem", "reads", "writes", "ops/s", "active", "notes");
-        printf("%-12s %8lu %8lu %8lu %4u/%-3u  ProDOS MLI file I/O\n",
-               "prodos-mli", drd, dwr, (drd + dwr) / secs,
-               (unsigned)cur.oft_used, (unsigned)cur.oft_max);
-        printf("%-12s %8lu %8lu %8lu %4u/%-3u  kernel ring pipes\n\n",
-               "ipc-pipe", dprd, dpwr, (dprd + dpwr) / secs,
-               (unsigned)cur.pipes_used, (unsigned)cur.pipes_max);
+        olen = 0;
+        ostr("avg-cpu(meas):  %user ");
+        ou(us_p, 3, 0);
+        ostr("   %sys ");
+        ou(sy_p, 3, 0);
+        ostr("   %idle ");
+        ou(id_p, 3, 0);
+        ostr("  (");
+        ou(dt, 0, 0);
+        ostr(" ticks)\n");
+        omem(hdr, hdr_len);
+        omem(pmli, pmli_len);
+        ou(drd, 8, 0);
+        och(' ');
+        ou(dwr, 8, 0);
+        och(' ');
+        ou((drd + dwr) / secs, 8, 0);
+        och(' ');
+        ou((unsigned)cur.oft_used, 4, 0);
+        och('/');
+        ou((unsigned)cur.oft_max, 3, 1);
+        ostr("  ProDOS MLI file I/O\n");
+        omem(pipe_, pipe_len);
+        ou(dprd, 8, 0);
+        och(' ');
+        ou(dpwr, 8, 0);
+        och(' ');
+        ou((dprd + dpwr) / secs, 8, 0);
+        och(' ');
+        ou((unsigned)cur.pipes_used, 4, 0);
+        och('/');
+        ou((unsigned)cur.pipes_max, 3, 1);
+        ostr("  kernel ring pipes\n\n");
+        oflush();
         fflush(stdout);
 
         prev = cur;
