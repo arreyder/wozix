@@ -175,6 +175,8 @@ static int renaming = -1;               /* index being renamed, else -1 */
 static int ever_attached;               /* a client has attached once */
 static int help_overlay;                /* A2-1604: ^A ? overlay shown */
 static int kill_confirm;                /* A2-1608: ^A k awaits y/N */
+static int picker_on;                   /* A2-1611: ^A " window picker */
+static int picker_sel;
 static unsigned geom_seen;              /* attach geometry bytes read (A2-1600) */
 static unsigned char geom_bytes[A2MUX_ATTACH_GEOM_LEN];
 
@@ -206,7 +208,8 @@ A2MUX_LC static void usage(int fd)
         "  terminal multiplexer; prefix ^A (or -e e.g. ^B):\n"
         "  ^A c create  ^A n/p next/prev  ^A 0-3 switch  ^A w list\n"
         "  ^A k kill window (y/N)       ^A , rename window\n"
-        "  ^A ? help    ^A d detach      ^A ^A send a literal prefix\n"
+        "  ^A \" picker  ^A ^A last window  ^A a send literal ^A\n"
+        "  ^A ? help    ^A d detach\n"
         "  windows run COMMAND (default /bin/msh) with TERM=vt100\n"
         "  subcommands: ls (list), attach [NAME] (reattach, -a), kill NAME\n"
         "  -s/--name NAME names the session (1..16 of [A-Za-z0-9_.-])\n";
@@ -429,6 +432,10 @@ static void show_status(void)
         if (i == core.active)
             status_putc('*');
         status_putd(i);
+        status_putc(':');
+        status_puts(titles[i].buf);
+        if (core.activity[i])
+            status_putc('*');           /* A2-1611 unseen output */
     }
     status_puts("] ");
     status_putc('^');
@@ -455,6 +462,32 @@ A2MUX_LC static void show_windows(void)
         status_putd(i);
         status_putc(':');
         status_puts(titles[i].buf);
+        if (core.activity[i])
+            status_putc('*');
+    }
+    status_puts("\r\n");
+    write_all(out_fd, (const unsigned char *)status_buf, status_len);
+}
+
+/* A2-1611: `^A "` interactive window picker overlay. */
+static void show_picker(void)
+{
+    int i;
+
+    if (out_fd < 0)
+        return;
+    status_len = 0;
+    status_puts("a2mux pick (j/k, Enter, q):");
+    for (i = 0; i < A2MUX_MAXWIN; i++) {
+        if (!core.alive[i])
+            continue;
+        status_puts(" [");
+        status_putd(i);
+        status_putc(']');
+        status_putc(i == picker_sel ? '>' : ' ');
+        status_puts(titles[i].buf);
+        if (i == core.active)
+            status_putc('*');
     }
     status_puts("\r\n");
     write_all(out_fd, (const unsigned char *)status_buf, status_len);
@@ -482,7 +515,9 @@ A2MUX_LC static void show_help(void)
         "  ^A 0-3 switch to window N    ^A w  list windows\r\n"
         "  ^A ,  rename the active window (CR commits, ESC cancels)\r\n"
         "  ^A k  kill the active window (confirm y/N)\r\n"
-        "  ^A d  detach (server stays)  ^A ^A  send a literal prefix\r\n"
+        "  ^A \"  window picker (j/k move, Enter select, q cancel)\r\n"
+        "  ^A ^A last window   ^A a  send a literal ^A\r\n"
+        "  ^A d  detach (server stays)\r\n"
         "  ^A ?  this help -- press any key to dismiss\r\n"
         "outside: a2mux ls | a2mux attach NAME | a2mux kill NAME\r\n";
 
@@ -733,6 +768,41 @@ static int feed_input(unsigned char byte)
             show_status();
         return 0;
     }
+    if (picker_on) {                    /* A2-1611: window picker keys */
+        if (byte == 'j' || byte == 'n') {
+            int k;
+            for (k = 1; k <= A2MUX_MAXWIN; k++) {
+                int j = (picker_sel + k) % A2MUX_MAXWIN;
+                if (core.alive[j]) { picker_sel = j; break; }
+            }
+        } else if (byte == 'k' || byte == 'p') {
+            int k;
+            for (k = 1; k <= A2MUX_MAXWIN; k++) {
+                int j = (picker_sel + A2MUX_MAXWIN - k) % A2MUX_MAXWIN;
+                if (core.alive[j]) { picker_sel = j; break; }
+            }
+        } else if (byte == '\r' || byte == '\n' || byte == ' ') {
+            picker_on = 0;
+            switch_to(picker_sel);
+            return 0;
+        } else if (byte >= '0' && byte < '0' + A2MUX_MAXWIN) {
+            int j = byte - '0';
+            if (core.alive[j]) {
+                picker_on = 0;
+                switch_to(j);
+                return 0;
+            }
+        } else if (byte == 'q' || byte == 0x1B) {
+            picker_on = 0;
+            if (session_mode)
+                redraw_active();
+            else
+                show_status();
+            return 0;
+        }
+        show_picker();
+        return 0;
+    }
     if (renaming >= 0) {                /* A2-1600: editing a title */
         int r = a2mux_title_put(&titles[renaming], byte, "sh");
 
@@ -787,6 +857,20 @@ static int feed_input(unsigned char byte)
         if (core.active >= 0) {
             kill_confirm = 1;
             show_confirm_kill();
+        }
+        break;
+    case A2MUX_ACT_LASTWIN:
+        flush_forward();
+        if (core.last_active >= 0 && core.last_active != core.active &&
+            core.last_active < A2MUX_MAXWIN && core.alive[core.last_active])
+            switch_to(core.last_active);    /* a2mux_select swaps last/active */
+        break;
+    case A2MUX_ACT_PICKER:
+        flush_forward();
+        if (core.nwin > 0) {
+            picker_on = 1;
+            picker_sel = core.active >= 0 ? core.active : 0;
+            show_picker();
         }
         break;
     case A2MUX_ACT_HELP:
@@ -1069,6 +1153,8 @@ static int server_main(void)
                     (void)a2mux_tail_push(&tails[idx], wout[u]);
                 if (idx == core.active && attached && out_fd >= 0 && m)
                     write_all(out_fd, wout, m);
+                else if (idx != core.active)
+                    core.activity[idx] = 1;     /* A2-1611 unseen output */
             }
         }
         if (detach_req)
@@ -1488,9 +1574,11 @@ static int local_main(void)
                 }
                 if (idx == core.active)
                     write_all(1, in, (unsigned)n);
-                else
+                else {
+                    core.activity[idx] = 1;     /* A2-1611 unseen output */
                     for (u = 0; u < (unsigned)n; u++)
                         (void)a2mux_tail_push(&tails[idx], in[u]);
+                }
             }
         }
     }

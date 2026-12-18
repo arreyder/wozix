@@ -59,7 +59,9 @@ enum a2mux_action {
     A2MUX_ACT_HELP,
     A2MUX_ACT_DETACH,           /* Phase 2: leave the server running */
     A2MUX_ACT_RENAME,           /* Phase 4: edit the active window's title */
-    A2MUX_ACT_KILLWIN           /* Phase 6: kill the active window (y/N) */
+    A2MUX_ACT_KILLWIN,          /* Phase 6: kill the active window (y/N) */
+    A2MUX_ACT_LASTWIN,          /* Phase 7: toggle to the last active window */
+    A2MUX_ACT_PICKER            /* Phase 7: interactive window-list picker */
 };
 
 /* Per-window title edited by `^A ,` (A2-1600).  The guest owns one per
@@ -73,8 +75,10 @@ struct a2mux_core {
     unsigned char prefix;       /* 7-bit prefix byte (default 0x01) */
     unsigned char pending;      /* prefix seen, awaiting command */
     int active;                 /* alive index or -1 */
+    int last_active;            /* previous active index or -1 (A2-1611) */
     int nwin;                   /* number of alive windows */
     unsigned char alive[A2MUX_MAXWIN];
+    unsigned char activity[A2MUX_MAXWIN];   /* unseen output (A2-1611) */
 };
 
 /* Redraw tail for one window. A2-1575: keep the *most recent* bytes
@@ -98,9 +102,24 @@ static __attribute__((unused)) void a2mux_init(struct a2mux_core *c,
     c->prefix = (unsigned char)(prefix & 0x7F);
     c->pending = 0;
     c->active = -1;
+    c->last_active = -1;
     c->nwin = 0;
-    for (i = 0; i < A2MUX_MAXWIN; i++)
+    for (i = 0; i < A2MUX_MAXWIN; i++) {
         c->alive[i] = 0;
+        c->activity[i] = 0;
+    }
+}
+
+/* Make idx active, remembering the window it replaced as last_active and
+ * clearing its unseen-output flag (A2-1611). */
+static __attribute__((unused)) void a2mux_activate(struct a2mux_core *c,
+                                                   int idx)
+{
+    if (idx != c->active && c->active >= 0)
+        c->last_active = c->active;
+    c->active = idx;
+    if (idx >= 0 && idx < A2MUX_MAXWIN)
+        c->activity[idx] = 0;
 }
 
 /* Parse a -e prefix argument: "^A".."^_" control notation (^?
@@ -142,7 +161,7 @@ static __attribute__((unused)) int a2mux_add(struct a2mux_core *c)
         if (!c->alive[i]) {
             c->alive[i] = 1;
             c->nwin++;
-            c->active = i;
+            a2mux_activate(c, i);
             return i;
         }
     }
@@ -160,6 +179,7 @@ static __attribute__((unused)) int a2mux_close(struct a2mux_core *c, int idx)
     if (idx < 0 || idx >= A2MUX_MAXWIN || !c->alive[idx])
         return c->active;
     c->alive[idx] = 0;
+    c->activity[idx] = 0;
     c->nwin--;
     if (idx != c->active)
         return c->active;
@@ -170,7 +190,7 @@ static __attribute__((unused)) int a2mux_close(struct a2mux_core *c, int idx)
     for (d = 0; d < A2MUX_MAXWIN; d++) {
         i = (idx + d) % A2MUX_MAXWIN;
         if (c->alive[i]) {
-            c->active = i;
+            a2mux_activate(c, i);
             return i;
         }
     }
@@ -182,7 +202,7 @@ static __attribute__((unused)) int a2mux_select(struct a2mux_core *c, int idx)
 {
     if (idx < 0 || idx >= A2MUX_MAXWIN || !c->alive[idx])
         return -1;
-    c->active = idx;
+    a2mux_activate(c, idx);
     return idx;
 }
 
@@ -200,7 +220,7 @@ static __attribute__((unused)) int a2mux_step(struct a2mux_core *c, int dir)
         if (i < 0)
             i += A2MUX_MAXWIN;
         if (c->alive[i]) {
-            c->active = i;
+            a2mux_activate(c, i);
             return i;
         }
     }
@@ -221,11 +241,15 @@ a2mux_feed(struct a2mux_core *c, unsigned char byte, int *arg)
         *arg = 0;
     if (c->pending) {
         c->pending = 0;
-        if (b == c->prefix) {
+        if (b == c->prefix)
+            return A2MUX_ACT_LASTWIN;   /* A2-1611: ^A ^A toggles last window */
+        if (b == 'a') {
             if (arg)
-                *arg = c->prefix;
+                *arg = c->prefix;       /* A2-1611: ^A a sends a literal ^A */
             return A2MUX_ACT_FORWARD;
         }
+        if (b == '"')
+            return A2MUX_ACT_PICKER;
         switch (b) {
         case 'c':
             return A2MUX_ACT_CREATE;

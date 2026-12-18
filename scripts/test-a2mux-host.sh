@@ -46,9 +46,9 @@ build_run "$ROOT/build/a2mux_loopback_host_test.san" -std=gnu99 -Wall -Wextra -W
     $SAN $CFLAGS_COMMON $LOOPBACK_DEFS \
     apps/maux/a2mux.c apps/maux/a2mux_loopback_host_test.c
 
-# A2-1604: /bin/a2mux $BE00 headroom guard.  The LC-overlaid build must
-# keep >= 4096 B spare below $BE00 (Phase 4 had only 2678 B).  Skipped with a
-# note when the guest ELF has not been built in this worktree.
+# A2-1604/1611: /bin/a2mux $BE00 headroom guard.  The LC-overlaid build must
+# keep >= 7000 B spare below $BE00 (A2-1611 raised the floor from 4096 B).
+# Skipped with a note when the guest ELF has not been built in this worktree.
 NM="$ROOT/toolchains/.install/llvm-mos-repaired/bin/llvm-nm"
 ELF="$ROOT/build/bin/maux-llvm/a2mux.bin.elf"
 if [ -x "$NM" ] && [ -f "$ELF" ]; then
@@ -56,11 +56,11 @@ if [ -x "$NM" ] && [ -f "$ELF" ]; then
     if [ -n "$hs" ]; then
         margin=$(( 0xbe00 - 0x$hs ))
         echo "a2mux __heap_start=\$$hs  \$BE00 margin=${margin} B"
-        if [ "$margin" -lt 4096 ]; then
-            echo "test-a2mux-host: FAIL /bin/a2mux \$BE00 margin ${margin} B < 4096 B" >&2
+        if [ "$margin" -lt 7000 ]; then
+            echo "test-a2mux-host: FAIL /bin/a2mux \$BE00 margin ${margin} B < 7000 B" >&2
             exit 1
         fi
-        echo "  ok   \$BE00 margin >= 4096 B"
+        echo "  ok   \$BE00 margin >= 7000 B"
     else
         echo "test-a2mux-host: note no __heap_start in $ELF; \$BE00 guard skipped" >&2
     fi

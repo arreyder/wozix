@@ -14,6 +14,14 @@ sleep 3
 printf 'echo $COLUMNS > /root/c\r'
 sleep 3
 printf 'echo $LINES > /root/l\r'
-sleep 5
+sleep 4
+printf '\001"'          # A2-1611: ^A " window picker
+sleep 3
+printf 'q'              # cancel it
+sleep 3
+printf '\001a'         # A2-1611: ^A a sends a literal ^A
+sleep 2
+printf '\001\001'     # A2-1611: ^A ^A last-window toggle
+sleep 3
 printf '\001d'
 sleep 3

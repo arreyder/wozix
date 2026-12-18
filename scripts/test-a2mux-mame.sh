@@ -285,6 +285,8 @@ guest_text /root/a21595-s2ls2 | marker_absent 's2'
 check $? "a2mux ls has no s2 after kill"
 guest_text /root/a21595-s2dir2 | marker_absent 'a2mux-s2'
 check $? "kill removed the s2 rendezvous record"
+guest_text /root/a21585-detach-out | marker_present 'a2mux pick'
+check $? "A2-1611: ^A \" picker overlay rendered"
 
 dump detach /root/a21585-detach 60
 dump ls1 /root/a21585-ls1 120

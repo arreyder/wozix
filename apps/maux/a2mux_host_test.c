@@ -101,8 +101,12 @@ int main(void)
           "^A 2 switch arg=2");
     check(feed_str(&c, "\x01" "0", &arg) == A2MUX_ACT_SWITCH && arg == 0,
           "^A 0 switch arg=0");
-    check(feed_str(&c, "\x01\x01", &arg) == A2MUX_ACT_FORWARD && arg == 0x01,
-          "^A ^A forwards literal prefix");
+    check(feed_str(&c, "\x01\x01", &arg) == A2MUX_ACT_LASTWIN,
+          "A2-1611: ^A ^A toggles the last window");
+    check(feed_str(&c, "\x01" "a", &arg) == A2MUX_ACT_FORWARD && arg == 0x01,
+          "A2-1611: ^A a sends a literal ^A");
+    check(feed_str(&c, "\x01" "\"", &arg) == A2MUX_ACT_PICKER,
+          "A2-1611: ^A \" opens the picker");
     check(feed_str(&c, "\x01" "z", 0) == A2MUX_ACT_NONE && !c.pending,
           "^A z unknown command swallowed");
     check(feed_str(&c, "\x01" "4", 0) == A2MUX_ACT_NONE,
@@ -153,6 +157,22 @@ int main(void)
     check(a2mux_close(&c, 0) == -1 && c.nwin == 0, "double close no-op");
     /* freed slots are reused first-fit */
     check(a2mux_add(&c) == 0, "slot reuse after drain");
+
+    /* ---- A2-1611: last_active + activity tracking ---- */
+    a2mux_init(&c, 0x01);
+    check(a2mux_add(&c) == 0 && c.active == 0 && c.last_active == -1,
+          "first window has no last_active");
+    check(a2mux_add(&c) == 1 && c.active == 1 && c.last_active == 0,
+          "add remembers the previous active as last_active");
+    check(a2mux_select(&c, 0) == 0 && c.active == 0 && c.last_active == 1,
+          "select swaps last_active");
+    c.activity[1] = 1;
+    check(a2mux_select(&c, 1) == 1 && c.active == 1 && c.activity[1] == 0,
+          "activating a window clears its activity flag");
+    check(c.last_active == 0, "last_active after the toggle back");
+    c.activity[0] = 1;
+    check(a2mux_step(&c, 1) == 0 && c.active == 0 && c.activity[0] == 0 &&
+          c.last_active == 1, "step clears activity and tracks last_active");
 
     /* ---- redraw tail buffering (A2-1575: keep recent, drop oldest) ---- */
     memset(&r, 0, sizeof(r));

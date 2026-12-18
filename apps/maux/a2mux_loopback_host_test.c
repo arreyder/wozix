@@ -177,7 +177,7 @@ static void write_rec(const struct a2mux_sess *s)
 
 /* The window command also prints the env the server handed it, so the
  * test can assert TERM/COLUMNS/LINES propagation (A2-1595). */
-#define SERVER_CMD "echo READY-$$ TERM=$TERM COL=$COLUMNS LIN=$LINES; exec cat"
+#define SERVER_CMD "echo READY-$$ TERM=$TERM COL=$COLUMNS LIN=$LINES; (for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 2; echo B-$$; done) & exec cat"
 
 static pid_t spawn_server(const char *name, const char *cmd)
 {
@@ -412,6 +412,39 @@ int main(void)
       check(has(&cap, "\x1b[2J"), "overlay dismiss clears the screen");
       check(has(&cap, "[a2mux s1"),
             "overlay dismiss redraws the status line");
+
+      /* ---- A2-1611: ^A a literal 0x01 ---- */
+      wr(c1.in, "\x01" "a", 2);
+      wr(c1.in, "x\r", 2);
+      pump(c1.out, &cap, 2000);
+      check(memchr(cap.buf, 0x01, (size_t)cap.n) != 0,
+            "^A a forwards a literal 0x01 to the window");
+
+      /* ---- A2-1611: ^A ^A last-window toggle ---- */
+      wr(c1.in, "\x01" "\x01", 2);
+      pump(c1.out, &cap, 2000);
+      check(has(&cap, "*0:"), "^A ^A toggles to the last window");
+
+      /* ---- A2-1611: background activity marker ---- */
+      pump(c1.out, &cap, 5000);
+      { struct cap c2 = {{0}, 0};
+        wr(c1.in, "\x01" "w", 2);
+        pump(c1.out, &c2, 2000);
+        check(has(&c2, "1:w1*"), "background output sets the activity marker");
+      }
+
+      /* ---- A2-1611: ^A " picker cancel + select ---- */
+      wr(c1.in, "\x01" "\"", 2);
+      pump(c1.out, &cap, 1500);
+      check(has(&cap, "a2mux pick"), "^A \" opens the picker");
+      wr(c1.in, "q", 1);
+      pump(c1.out, &cap, 1500);
+      check(has(&cap, "[a2mux s1"), "picker q cancels and redraws");
+      wr(c1.in, "\x01" "\"", 2);
+      wr(c1.in, "j", 1);
+      wr(c1.in, "\r", 1);
+      pump(c1.out, &cap, 2000);
+      check(has(&cap, "*1:"), "picker j + Enter selects window 1");
 
       /* ---- detach (^A d) ---- */
       wr(c1.in, "\x01" "d", 2);
