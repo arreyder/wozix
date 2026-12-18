@@ -582,10 +582,14 @@ def on_items(items):
 def ps_rows(image, path):
     """The process rows saved by `ps >PATH` in the guest: (pid, state, ppid, command)."""
     rows = []
+    ni = 0                      # A2-1619/A2-1643: ` PID S BANK PPID  NI COMMAND`
     for l in guest_text(image, path):
-        f = l.split(None, 4)
-        if len(f) >= 5 and f[0].isdigit():
-            rows.append((int(f[0]), f[1], int(f[3]), f[4]))
+        if l.split()[:1] == ['PID']:
+            ni = 1 if 'NI' in l.split() else 0
+            continue
+        f = l.split(None, 4 + ni)
+        if len(f) >= 5 + ni and f[0].isdigit():
+            rows.append((int(f[0]), f[1], int(f[3]), f[4 + ni]))
     return rows
 
 
@@ -727,8 +731,13 @@ saved = os.path.join(W, 'mesg-after.hdv')
 st, sc = run(disk, '--save', saved, *on_items([
     (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
     ('+0', 'while [ -z "$(who | grep apple)" ]; do sleep 1; done; chvt 2'),
-    ('TTY2-READY', 'mesg n; echo mesg=$? >/home/apple/mesg-status; echo hi | write apple 2>/home/apple/mesg-error; echo wd=$? >>/home/apple/mesg-status'),
-    ('+0', 'mesg y; echo mesg=$? >>/home/apple/mesg-status; echo self | write apple; echo wy=$? >>/home/apple/mesg-status'),
+    # A2-1606/A2-1643: short staged lines -- the long form dropped a typed
+    # byte through the console relay (`msg=1`).
+    ('TTY2-READY', 'true'),     # A2-1643: absorb the new shell's line-editor start
+    ('+0', 'mesg n; echo mesg=$? >/home/apple/mesg-status; echo hi | write apple 2>/home/apple/mesg-error'),
+    ('+0', 'echo wd=$? >>/home/apple/mesg-status'),
+    ('+0', 'mesg y; echo mesg=$? >>/home/apple/mesg-status; echo self | write apple'),
+    ('+0', 'echo wy=$? >>/home/apple/mesg-status'),
     ('+0', 'cp /var/run/utmp /home/apple/utmp-capture; echo ZZ""DONE')]), '--until', 'ZZDONE')
 w3, w4 = (guest_text(saved, '/home/apple/' + name) for name in ('mesg-status', 'mesg-error'))
 check('mesg=1' in w3 and 'wd=1' in w3 and 'mesg=0' in w3 and 'wy=0' in w3,
@@ -1034,7 +1043,7 @@ ssc = os.path.join(W, 'ppp-ssc.out')
 conf_req = ppp_frame(0xC021, bytes([1, 0x37, 0, 4]))
 ppp_saved = os.path.join(W, 'ppp-after.hdv')
 st, sc = run(disk, '--ssc', ssc, '--save', ppp_saved, *(on_items([
-    (PROMPT, 'service getty stop; pppnetd -t -n 2 >/dev/null 2>&1; service pppnetd start >/var/run/ppp-svc 2>&1'),  # A2-1247: free the SSC from AUTO getty first
+    (PROMPT, 'service getty stop; pppnetd -t -n 2 >/dev/null 2>&1; service pppnetd start >/root/ppp-svc 2>&1'),  # A2-1247: free the SSC from AUTO getty first
     ('+0', 'pppnetd -t -n 150 >/dev/null 2>&1; echo PP""DONE')]) + [
     '--ssc-in', 'n 150 >/dev', '',
     '--ssc-in', '+6000000', ''.join('\\x%02x' % b for b in conf_req),
@@ -1043,7 +1052,7 @@ wire = open(ssc, 'rb').read()
 check(bytes([0xC0, 0x21, 0x01]) in wire, 'pppnetd opens LCP: its own Configure-Request is on the wire', sc)
 # A2-1606: the service message scrolls off the 24-row screen once pppnetd
 # floods; it is captured on the volume and read back (screen kept as a fallback).
-_ppp_svc = guest_text(ppp_saved, '/var/run/ppp-svc')
+_ppp_svc = guest_text(ppp_saved, '/root/ppp-svc')  # A2-1643: /var/run is tmpfs
 check("service: unknown service 'pppnetd'" in sc or
       any("service: unknown service 'pppnetd'" in l for l in _ppp_svc),
       'pppnetd is not a service (it is started by hand): service has no pppnetd to start',
