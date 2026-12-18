@@ -10,8 +10,15 @@
 
 #include <tinyfmt.h>
 
+#include "tz.h"
 #include "utmp.h"
 #include "who_proc.h"
+
+/* A2-1637: shift an epoch into local wall time; 0 stays "no time" (dashes). */
+static unsigned long wc_local(const struct maux_tz *tz, unsigned long t)
+{
+    return t ? t + (unsigned long)maux_tz_offset(tz, (long)t) : 0;
+}
 
 static void column(const char *s, unsigned width)
 {
@@ -31,14 +38,19 @@ int main(void)
     static struct wc_proc p[WC_MAX];
     struct maux_kstat_sys sys;
     struct maux_tickinfo tick;
+    struct maux_tz tz;
     int n = ut_read_any(u, UT_MAX), np = wc_load(p), i, users = 0;
     char text[64];
     time_t now = time(0);               /* after the file reads: the ProDOS */
                                         /* clock refreshes on file calls */
+
+    maux_tz_load(&tz, 0, 0);            /* A2-1637: local time, not RTC UTC */
     for (i = 0; i < n; i++)
         if (wc_alive(p, np, u[i].pid))
             users++;
 
+    if (now != (time_t)-1 && now != 0)
+        now = (time_t)((long)now + maux_tz_offset(&tz, (long)now));
     wc_clock(now == (time_t)-1 ? 0 : (unsigned long)now, text);
     tf_puts(1, text);
     if (!maux_tick(&tick)) {
@@ -69,7 +81,7 @@ int main(void)
         at = wc_session(p, np, u[i].pid, &cpu);
         column(u[i].user, 9);
         column(u[i].line, 7);
-        wc_clock(u[i].login, when);
+        wc_clock(wc_local(&tz, u[i].login), when);
         column(when, 6);
         wc_num(text, cpu / 60);
         column(text, 7);

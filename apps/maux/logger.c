@@ -19,7 +19,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#include "tz.h"
 #include "logfmt.h"
+
+/* A2-1637: the RFC 3164 local timestamp "Mmm dd HH:MM:SS " (16 bytes with
+ * the NUL).  Returns 0, or -1 when there is no clock (a clockless IIe keeps
+ * the timestamp-free format; the collector stamps receipt time anyway). */
+static int lf_stamp(char out[16], const struct maux_tz *tz)
+{
+    static const char *mon[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    time_t now = time(0);
+    int y, mo, d, h, mi, sec;
+
+    if (now == (time_t)-1 || now == 0)
+        return -1;
+    maux_tz_localtime(tz, (long)now, &y, &mo, &d, &h, &mi, &sec, 0, 0);
+    snprintf(out, 16, "%s %2d %02d:%02d:%02d ", mon[mo - 1], d, h, mi, sec);
+    return 0;
+}
 
 static void usage(void)
 {
@@ -36,8 +56,14 @@ int main(int argc, char *argv[])
     long max = LF_DEFAULT_MAX;
     int echo = 0, i;
     char msg[LF_LINE_MAX];
+    char stamp[16];
+    const char *sp = 0;
+    struct maux_tz tz;
 
     remote[0] = '\0';
+    maux_tz_load(&tz, 0, 0);
+    if (lf_stamp(stamp, &tz) == 0)
+        sp = stamp;
 
     for (i = 1; i < argc; ++i) {
         char *a = argv[i];
@@ -86,11 +112,11 @@ int main(int argc, char *argv[])
             msg[len] = '\0';
         }
         if (remote[0]) {
-            if (lf_send_udp(remote, pri, tag, msg) < 0) {
+            if (lf_send_udp_at(remote, pri, tag, msg, sp) < 0) {
                 fprintf(stderr, "logger: send to %s failed\n", remote);
                 return 1;
             }
-        } else if (lf_log_line(file, max, pri, tag, msg, echo ? stderr : 0) < 0) {
+        } else if (lf_log_line_at(file, max, pri, tag, msg, sp, echo ? stderr : 0) < 0) {
             fprintf(stderr, "logger: cannot append to %s\n", file);
             return 1;
         }
@@ -100,7 +126,7 @@ int main(int argc, char *argv[])
             size_t n = strlen(buf);
             while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
                 buf[--n] = '\0';
-            if (lf_send_udp(remote, pri, tag, buf) < 0) {
+            if (lf_send_udp_at(remote, pri, tag, buf, sp) < 0) {
                 fprintf(stderr, "logger: send to %s failed\n", remote);
                 return 1;
             }
@@ -109,7 +135,7 @@ int main(int argc, char *argv[])
             fprintf(stderr, "logger: read error\n");
             return 1;
         }
-    } else if (lf_log_stream(stdin, file, max, pri, tag, echo ? stderr : 0) < 0) {
+    } else if (lf_log_stream_at(stdin, file, max, pri, tag, sp, echo ? stderr : 0) < 0) {
         fprintf(stderr, "logger: cannot append to %s\n", file);
         return 1;
     }

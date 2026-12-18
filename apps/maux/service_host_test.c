@@ -756,7 +756,7 @@ int main(int argc, char *argv[])
     check(strcmp(c.vidmode, "80") == 0 && c.enable_dmesg == 1 &&
               c.enable_timesync == 0 && c.enable_inetd == 0 && c.enable_crond == 0 &&
               c.timesync_host[0] == '\0' && c.timesync_cogs == 0 &&
-              c.syslog_host[0] == '\0', "defaults");
+              c.syslog_host[0] == '\0' && c.tz[0] == '\0', "defaults");
 
     /* comments / quotes / whitespace / unknown key */
     check(rc_conf_parse("# c\n\n  VIDMODE = 40  # inline\nENABLE_TIMESYNC=yes\n"
@@ -771,6 +771,23 @@ int main(int argc, char *argv[])
               "TIMESYNC_COGS rejects a non-bool");
     }
     check(c.enable_inetd == 1, "ENABLE_INETD=\"YES\" (double quotes stripped)");
+    {
+        struct rc_conf c4;
+        check(rc_conf_parse("TZ=CST6CDT\n", &c4) == 0 &&
+                  strcmp(c4.tz, "CST6CDT") == 0, "TZ= parses (A2-1637)");
+        check(rc_conf_parse("TZ=CET-1CEST,M3.5.0,M10.5.0/3\n", &c4) == 0 &&
+                  strcmp(c4.tz, "CET-1CEST,M3.5.0,M10.5.0/3") == 0,
+              "TZ= keeps a full POSIX rule");
+        {
+            char big[128];
+            unsigned i;
+            for (i = 0; i < sizeof big - 1; i++)
+                big[i] = 'A';
+            big[0] = 'T'; big[1] = 'Z'; big[2] = '=';
+            big[sizeof big - 1] = '\0';
+            check(rc_conf_parse(big, &c4) != 0, "TZ= rejects an over-long spec");
+        }
+    }
     {
         /* separate struct: rc_conf_parse resets to defaults first, so this
          * must not reuse the fixture under test below. */
