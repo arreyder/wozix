@@ -35,6 +35,71 @@
 
 #include "lsx_core.h"
 
+/* A2-1775: batched stdout.  print_entry issued a tinyfmt write per
+ * fragment and per digit (~15-30 guest writes per long entry); fd-1
+ * output now accumulates in a 512-byte buffer flushed per entry, when
+ * full, before any fd-2 diagnostic, and at every main() exit. */
+static const char lx_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char lx_buf[512];
+static unsigned lx_len;
+
+static void lx_flush(void)
+{
+    if (lx_len) {
+        if (write(1, lx_buf, lx_len) < 0) {}
+        lx_len = 0;
+    }
+}
+
+static void lx_ch(char c)
+{
+    if (lx_len == sizeof lx_buf)
+        lx_flush();
+    lx_buf[lx_len++] = c;
+}
+
+static void lx_str(const char *s)
+{
+    while (*s)
+        lx_ch(*s++);
+}
+
+static void lx_u(unsigned long v)
+{
+    char d[20];
+    int nd = 0;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            d[nd++] = lx_dec2[r * 2 + 1];
+            d[nd++] = lx_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            d[nd++] = lx_dec2[r * 2 + 1];
+            d[nd++] = lx_dec2[r * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)v);
+        }
+    }
+    while (nd > 0)
+        lx_ch(d[--nd]);
+}
+
 #define LSX_PATH_LEN 192
 
 static char names[LSX_MAX_ENTRIES][LSX_NAME_CAP];
@@ -89,12 +154,12 @@ static void print_owner(unsigned long id, int is_group)
         {
             const char *nm = lsx_idtab_get(t, id);
             if (nm) {
-                tf_puts(1, nm);
+                lx_str(nm);
                 return;
             }
         }
     }
-    tf_u32(1, id);
+    lx_u(id);
 }
 
 static void print_entry(const char *display, const struct stat *st,
@@ -102,28 +167,42 @@ static void print_entry(const char *display, const struct stat *st,
 {
     if (opts.inode) {
         if (st->st_ino == 0)
-            tf_putc(1, '?');
+            lx_ch('?');
         else
-            tf_u32(1, (unsigned long)st->st_ino);
-        tf_putc(1, ' ');
+            lx_u((unsigned long)st->st_ino);
+        lx_ch(' ');
     }
     if (opts.long_fmt) {
         char perm[11];
         char date[17];
         lsx_perm_string((unsigned)st->st_mode, perm);
-        tf_puts(1, perm);
-        tf_putc(1, ' ');
-        tf_u32(1, (unsigned long)st->st_nlink);
-        tf_putc(1, ' ');
+        lx_str(perm);
+        lx_ch(' ');
+        lx_u((unsigned long)st->st_nlink);
+        lx_ch(' ');
         print_owner((unsigned long)st->st_uid, 0);
-        tf_putc(1, ' ');
+        lx_ch(' ');
         print_owner((unsigned long)st->st_gid, 1);
-        tf_putc(1, ' ');
-        tf_u32(1, (unsigned long)st->st_size);
-        tf_putc(1, ' ');
-        lsx_format_date((unsigned long)st->st_mtime, date);
-        tf_puts(1, date);
-        tf_putc(1, ' ');
+        lx_ch(' ');
+        lx_u((unsigned long)st->st_size);
+        lx_ch(' ');
+        /* A2-1775: cache the formatted minute — listing entries cluster
+         * within the same minute, and the civil-date conversion is the
+         * per-entry hot spot once output is batched. */
+        {
+            static unsigned long last_min = (unsigned long)-1;
+            static char last_date[17];
+            unsigned long minute = (unsigned long)st->st_mtime / 60UL;
+            if (minute != last_min) {
+                lsx_format_date((unsigned long)st->st_mtime, date);
+                memcpy(last_date, date, sizeof last_date);
+                last_min = minute;
+            } else {
+                memcpy(date, last_date, sizeof date);
+            }
+        }
+        lx_str(date);
+        lx_ch(' ');
     }
     {
         unsigned t = st->st_mode & 0170000u;
@@ -131,10 +210,10 @@ static void print_entry(const char *display, const struct stat *st,
                    (st->st_mode & 0111u) ? 3 : 0;
         const char *esc = lsx_color_escape(kind, color_on);
         if (*esc)
-            tf_puts(1, esc);
-        tf_puts(1, display);
+            lx_str(esc);
+        lx_str(display);
         if (*esc)
-            tf_puts(1, LSX_COLOR_RESET);
+            lx_str(LSX_COLOR_RESET);
     }
     if (opts.long_fmt && (st->st_mode & 0170000u) == 0120000u) {
         /* Raw mode check, not S_ISLNK: the SDK macro is 0 (no links on
@@ -144,12 +223,13 @@ static void print_entry(const char *display, const struct stat *st,
             if (n >= (int)sizeof link_buf)
                 n = (int)sizeof link_buf - 1;
             link_buf[n] = '\0';
-            tf_puts(1, " -> ");
-            tf_puts(1, link_buf);
+            lx_str(" -> ");
+            lx_str(link_buf);
         }
         /* ENOSYS (SDK stub until Phase 3b): omit the arrow cleanly. */
     }
-    tf_nl(1);
+    lx_ch('\n');
+    lx_flush();
 }
 
 static int join_path(char *dst, const char *dir, const char *name)
@@ -177,6 +257,7 @@ static void list_dir(const char *path, int depth)
 
     d = opendir(path);
     if (!d) {
+        lx_flush();
         tf_puts(2, "lsx: cannot open '");
         tf_puts(2, path);
         tf_puts(2, "'\n");
@@ -184,11 +265,11 @@ static void list_dir(const char *path, int depth)
         return;
     }
     if (opts.recursive && depth > 0) {
-        tf_puts(1, path);
-        tf_puts(1, ":\n");
+        lx_str(path);
+        lx_str(":\n");
     } else if (operand_count > 1 && depth == 0) {
-        tf_puts(1, path);
-        tf_puts(1, ":\n");
+        lx_str(path);
+        lx_str(":\n");
     }
     while ((de = readdir(d)) != (struct dirent *)0) {
         const char *name = de->d_name;
@@ -205,6 +286,7 @@ static void list_dir(const char *path, int depth)
     }
     closedir(d);
     if (truncated) {
+        lx_flush();
         tf_puts(2, "lsx: '");
         tf_puts(2, path);
         tf_puts(2, "': listing truncated at ");
@@ -218,14 +300,16 @@ static void list_dir(const char *path, int depth)
         for (i = 0; i < count; i++) {
             struct stat st;
             if (join_path(child, path, names[i])) {
-                tf_puts(2, "lsx: path too long at '");
+                lx_flush();
+        tf_puts(2, "lsx: path too long at '");
                 tf_puts(2, names[i]);
                 tf_puts(2, "'\n");
                 rc = 1;
                 continue;
             }
             if (lstat(child, &st) != 0) {
-                tf_puts(2, "lsx: cannot stat '");
+                lx_flush();
+        tf_puts(2, "lsx: cannot stat '");
                 tf_puts(2, child);
                 tf_puts(2, "'\n");
                 rc = 1;
@@ -247,7 +331,8 @@ static void list_dir(const char *path, int depth)
             if (lstat(child, &st) != 0)
                 continue;
             if ((st.st_mode & 0170000u) == 0040000u) {
-                tf_nl(1);
+                lx_ch('\n');
+                lx_flush();
                 list_dir(child, depth + 1);
             }
         }
@@ -275,13 +360,15 @@ int main(int argc, char **argv)
 
     if (nops == 0) {
         list_dir(".", 0);
+        lx_flush();
         return rc;
     }
     /* Pass 1: operands that are not descended (files, -d dirs, errors). */
     for (i = first; i < argc; i++) {
         struct stat st;
         if (lstat(argv[i], &st) != 0) {
-            tf_puts(2, "lsx: cannot access '");
+            lx_flush();
+        tf_puts(2, "lsx: cannot access '");
             tf_puts(2, argv[i]);
             tf_puts(2, "'\n");
             rc = 1;
@@ -302,9 +389,10 @@ int main(int argc, char **argv)
             if ((st.st_mode & 0170000u) != 0040000u || opts.dir_only)
                 continue;
             if (operand_count > 1)
-                tf_nl(1);
+                lx_ch('\n');
             list_dir(argv[i], 0);
         }
     }
+    lx_flush();
     return rc;
 }

@@ -767,6 +767,223 @@ static void d_workload(unsigned rounds)
 }
 """, [])
 
+# ---------------------------------------------------------------- stat -----
+WORKLOADS['stat'] = ("""
+#include <unistd.h>
+#include <sys/stat.h>
+
+static unsigned char q_out[4096];
+static volatile unsigned char *q_sink;
+static unsigned long q_len, q_writes, q_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    ++q_writes;
+    if (q_len < sizeof q_out) {
+        size_t room = sizeof q_out - (size_t)q_len;
+        memcpy(q_out + (size_t)q_len, p, n < room ? n : room);
+    }
+    q_len += n;
+    return (ssize_t)n;
+}
+
+static void s_workload(unsigned rounds)
+{
+    unsigned r;
+    struct stat st;
+    memset(&st, 0, sizeof st);
+    for (r = 0; r < rounds; ++r) {
+        st.st_mode = 0040755u; st.st_size = 12345; st.st_uid = 1000; st.st_gid = 100;
+        print_default("some/directory", &st);
+        print_fmt("%n|%s|%b|%F|%a|%u|%g|%f|%%|%z", "some/directory", &st);
+        st.st_mode = 0100644u; st.st_size = 999999; st.st_uid = 0; st.st_gid = 0;
+        print_default("a/file.bin", &st);
+        print_fmt("%n %s %b %F %a %f", "a/file.bin", &st);
+        st.st_mode = 0020660u; st.st_size = 0;
+        print_default("/dev/console", &st);
+    }
+    q_ret += (unsigned long)q_len;
+    q_sink = q_out;
+    __asm__ volatile("" ::: "memory");
+    if (q_len) q_ret += (unsigned long)q_sink[(q_len < sizeof q_out ? q_len : sizeof q_out) - 1];
+}
+""", [])
+
+# ----------------------------------------------------------------- lsx -----
+WORKLOADS['lsx'] = ("""
+#include <unistd.h>
+#include <sys/stat.h>
+
+static unsigned char x_out[8192];
+static volatile unsigned char *x_sink;
+static unsigned long x_len, x_writes, x_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    ++x_writes;
+    if (x_len < sizeof x_out) {
+        size_t room = sizeof x_out - (size_t)x_len;
+        memcpy(x_out + (size_t)x_len, p, n < room ? n : room);
+    }
+    x_len += n;
+    return (ssize_t)n;
+}
+
+int readlink(const char *path, char *buf, unsigned n)
+{
+    const char *t = "../target";
+    unsigned i;
+    (void)path;
+    for (i = 0; i + 1 < n && t[i]; ++i)
+        buf[i] = t[i];
+    buf[i] = 0;
+    return (int)i;
+}
+
+static void l_workload(unsigned rounds)
+{
+    unsigned r;
+    struct stat st;
+    memset(&st, 0, sizeof st);
+    memset(&opts, 0, sizeof opts);
+    opts.numeric = 1;
+    for (r = 0; r < rounds; ++r) {
+        unsigned i;
+        opts.long_fmt = 1; opts.inode = 0; color_on = 0;
+        for (i = 0; i < 6; ++i) {
+            st.st_mode = (i & 1) ? 0040755u : 0100644u;
+            st.st_nlink = 1 + i;
+            st.st_uid = 1000 + i; st.st_gid = 100;
+            st.st_size = 12345UL * (i + 1);
+            st.st_mtime = 1700000000UL + (i / 2) * 30UL + (i & 1) * 7UL;
+            st.st_ino = 500 + i;
+            print_entry("some-entry-name", &st, "some-entry-name");
+        }
+        opts.inode = 1;
+        st.st_mode = 0100600u; st.st_ino = 0;
+        print_entry("inode-less", &st, "inode-less");
+        st.st_ino = 424242UL;
+        print_entry("with-inode", &st, "with-inode");
+        opts.long_fmt = 0; opts.inode = 0; color_on = 1;
+        st.st_mode = 0040755u;
+        print_entry("colored-dir", &st, "colored-dir");
+        st.st_mode = 0120777u;
+        opts.long_fmt = 1;
+        print_entry("a-link", &st, "a-link");
+    }
+    x_ret += (unsigned long)x_len;
+    x_sink = x_out;
+    __asm__ volatile("" ::: "memory");
+    if (x_len) x_ret += (unsigned long)x_sink[(x_len < sizeof x_out ? x_len : sizeof x_out) - 1];
+}
+""", [])
+
+# ---------------------------------------------------------------- tree -----
+WORKLOADS['tree'] = ("""
+#include <unistd.h>
+#include <dirent.h>
+#include <string.h>
+
+static unsigned char r_out[4096];
+static volatile unsigned char *r_sink;
+static unsigned long r_len, r_writes, r_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    ++r_writes;
+    if (r_len < sizeof r_out) {
+        size_t room = sizeof r_out - (size_t)r_len;
+        memcpy(r_out + (size_t)r_len, p, n < room ? n : room);
+    }
+    r_len += n;
+    return (ssize_t)n;
+}
+
+struct fake_dir {
+    int which;
+    unsigned idx;
+};
+static struct fake_dir fake_pool[8];
+static int fake_npub;
+static struct dirent fake_de;
+
+static const char *const fake_root[] = { ".", "..", "file1", "beta", "file2", "sub", "file3", 0 };
+static const unsigned char fake_root_t[] = { DT_DIR, DT_DIR, DT_REG, DT_DIR, DT_REG, DT_DIR, DT_REG };
+static const char *const fake_beta[] = { ".", "..", "bfile", "deep", 0 };
+static const unsigned char fake_beta_t[] = { DT_DIR, DT_DIR, DT_REG, DT_DIR };
+static const char *const fake_deep[] = { ".", "..", "dfile", 0 };
+static const unsigned char fake_deep_t[] = { DT_DIR, DT_DIR, DT_REG };
+static const char *const fake_sub[] = { ".", "..", "sfile", "sfile2", 0 };
+static const unsigned char fake_sub_t[] = { DT_DIR, DT_DIR, DT_REG, DT_REG };
+
+DIR *opendir(const char *path)
+{
+    struct fake_dir *f;
+    if (fake_npub >= 8)
+        return 0;
+    f = &fake_pool[fake_npub++];
+    f->idx = 0;
+    if (!strcmp(path, "."))
+        f->which = 0;
+    else if (!strcmp(path, "./beta"))
+        f->which = 1;
+    else if (!strcmp(path, "./beta/deep"))
+        f->which = 2;
+    else if (!strcmp(path, "./sub"))
+        f->which = 3;
+    else
+        return 0;
+    return (DIR *)f;
+}
+
+struct dirent *readdir(DIR *dir)
+{
+    struct fake_dir *f = (struct fake_dir *)dir;
+    const char *const *names;
+    const unsigned char *types;
+    unsigned i;
+    switch (f->which) {
+    case 1: names = fake_beta; types = fake_beta_t; break;
+    case 2: names = fake_deep; types = fake_deep_t; break;
+    case 3: names = fake_sub; types = fake_sub_t; break;
+    default: names = fake_root; types = fake_root_t; break;
+    }
+    i = f->idx;
+    if (!names[i])
+        return 0;
+    memset(&fake_de, 0, sizeof fake_de);
+    fake_de.d_type = types[i];
+    strcpy(fake_de.d_name, names[i]);
+    f->idx++;
+    return &fake_de;
+}
+
+int closedir(DIR *dir)
+{
+    (void)dir;
+    return 0;
+}
+
+static char t_a0[] = "tree";
+static char *t_args[] = { t_a0, 0 };
+
+static void t_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        tr_dirs = 0; tr_files = 0; tr_errors = 0; tr_maxdepth = TR_MAX_DEPTH;
+        fake_npub = 0;
+        r_ret += (unsigned long)tree_prod_main(1, t_args);
+    }
+    r_sink = r_out;
+    __asm__ volatile("" ::: "memory");
+    if (r_len) r_ret += (unsigned long)r_sink[(r_len < sizeof r_out ? r_len : sizeof r_out) - 1];
+}
+""", [])
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
@@ -776,10 +993,14 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'bsort': ['o_len', 'o_writes', 'o_reads', 'o_ret', 'o_out'],
         'vmstat': ['v_len', 'v_writes', 'v_ret', 'v_out'],
         'jq': ['j_len', 'j_writes', 'j_ret', 'j_out'],
-        'df': ['f_len', 'f_writes', 'f_ret', 'f_out']}
+        'df': ['f_len', 'f_writes', 'f_ret', 'f_out'],
+        'stat': ['q_len', 'q_writes', 'q_ret', 'q_out'],
+        'lsx': ['x_len', 'x_writes', 'x_ret', 'x_out'],
+        'tree': ['r_len', 'r_writes', 'r_ret', 'r_out']}
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
-             'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096}
+             'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
+             'q_out': 4096, 'x_out': 8192, 'r_out': 4096}
 
 
 def symbols(elf):
@@ -832,7 +1053,7 @@ def run(binary, tool, tmp):
 
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
-             'bsort', 'vmstat', 'jq', 'df']
+             'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -863,7 +1084,8 @@ def main():
         same = all(br[k] == nr[k] for k in names
                    if k not in ('s_writes', 'h_writes', 't_writes',
                                 'b_writes', 'g_writes', 'd_writes',
-                                'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads'))
+                                'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads',
+                                'q_writes', 'x_writes', 'r_writes'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '

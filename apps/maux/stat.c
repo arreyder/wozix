@@ -26,49 +26,190 @@ static const char *type_name(mode_t m)
     return "regular file";
 }
 
+/* A2-1775: buffered formatting, one write() per file.  print_fmt /
+ * print_default previously issued a putchar/fputs/printf per field
+ * (ministdio re-parse per number); the whole record now renders into
+ * a static buffer with pair-table digits and leaves in one write(). */
+static const char st_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char st_buf[512];
+static unsigned st_len;
+
+static void st_flush(void);
+
+static void st_ch(char c)
+{
+    if (st_len == sizeof st_buf)
+        st_flush();
+    st_buf[st_len++] = c;
+}
+
+static void st_str(const char *s)
+{
+    while (*s)
+        st_ch(*s++);
+}
+
+static void st_u(unsigned long v)
+{
+    char d[20];
+    int nd = 0;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            d[nd++] = st_dec2[r * 2 + 1];
+            d[nd++] = st_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            d[nd++] = st_dec2[r * 2 + 1];
+            d[nd++] = st_dec2[r * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)v);
+        }
+    }
+    while (nd > 0)
+        st_ch(d[--nd]);
+}
+
+/* left-justified decimal in a field of width w (printf %-<w>lu) */
+static void st_u_left(unsigned long v, int w)
+{
+    unsigned before = st_len;
+    st_u(v);
+    while ((int)(st_len - before) < w)
+        st_ch(' ');
+}
+
+static void st_oct(unsigned v)   /* printf %o */
+{
+    char d[12];
+    int nd = 0;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v) {
+            d[nd++] = (char)('0' + (v & 7u));
+            v >>= 3;
+        }
+    }
+    while (nd > 0)
+        st_ch(d[--nd]);
+}
+
+static void st_oct3(unsigned v)   /* printf %03o */
+{
+    st_ch((char)('0' + ((v >> 6) & 7u)));
+    st_ch((char)('0' + ((v >> 3) & 7u)));
+    st_ch((char)('0' + (v & 7u)));
+}
+
+static void st_hex(unsigned v)   /* printf %x */
+{
+    static const char hx[] = "0123456789abcdef";
+    char d[8];
+    int nd = 0;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v) {
+            d[nd++] = hx[v & 0xFu];
+            v >>= 4;
+        }
+    }
+    while (nd > 0)
+        st_ch(d[--nd]);
+}
+
+static void st_flush(void)
+{
+    if (st_len) {
+        if (write(1, st_buf, st_len) < 0) {}
+        st_len = 0;
+    }
+}
+
+static unsigned long st_blocks(const struct stat *st)
+{
+    return (unsigned long)((st->st_size + 511UL) / 512UL);
+}
+
 static void print_fmt(const char *fmt, const char *name, const struct stat *st)
 {
     const char *p;
+    st_len = 0;
     for (p = fmt; *p; ++p) {
         if (*p != '%' || !p[1]) {
-            putchar(*p);
+            st_ch(*p);
             continue;
         }
         ++p;
         switch (*p) {
-        case '%': putchar('%'); break;
-        case 'n': fputs(name, stdout); break;
-        case 's': printf("%lu", (unsigned long)st->st_size); break;
-        case 'b': printf("%lu", (unsigned long)((st->st_size + 511UL) / 512UL)); break;
-        case 'F': fputs(type_name(st->st_mode), stdout); break;
-        case 'a': printf("%o", (unsigned)(st->st_mode & 0777)); break;
-        case 'f': printf("%x", (unsigned)st->st_mode); break;
-        case 'u': printf("%u", (unsigned)st->st_uid); break;
-        case 'g': printf("%u", (unsigned)st->st_gid); break;
+        case '%': st_ch('%'); break;
+        case 'n': st_str(name); break;
+        case 's': st_u((unsigned long)st->st_size); break;
+        case 'b': st_u(st_blocks(st)); break;
+        case 'F': st_str(type_name(st->st_mode)); break;
+        case 'a': st_oct((unsigned)(st->st_mode & 0777)); break;
+        case 'f': st_hex((unsigned)st->st_mode); break;
+        case 'u': st_u((unsigned long)st->st_uid); break;
+        case 'g': st_u((unsigned long)st->st_gid); break;
         default:
-            putchar('%');
-            putchar(*p);
+            st_ch('%');
+            st_ch(*p);
             break;
         }
     }
-    putchar('\n');
+    st_ch('\n');
+    st_flush();
 }
 
 static void print_default(const char *name, const struct stat *st)
 {
     unsigned m = (unsigned)(st->st_mode & 0777);
-    printf("  File: %s\n", name);
-    printf("  Size: %-10lu Blocks: %-6lu %s\n",
-           (unsigned long)st->st_size,
-           (unsigned long)((st->st_size + 511UL) / 512UL),
-           type_name(st->st_mode));
-    printf("Access: (0%03o/%c%c%c%c%c%c%c%c%c%c)  Uid: %u  Gid: %u\n",
-           m,
-           S_ISDIR(st->st_mode) ? 'd' : S_ISCHR(st->st_mode) ? 'c' : '-',
-           (m & 0400) ? 'r' : '-', (m & 0200) ? 'w' : '-', (m & 0100) ? 'x' : '-',
-           (m & 0040) ? 'r' : '-', (m & 0020) ? 'w' : '-', (m & 0010) ? 'x' : '-',
-           (m & 0004) ? 'r' : '-', (m & 0002) ? 'w' : '-', (m & 0001) ? 'x' : '-',
-           (unsigned)st->st_uid, (unsigned)st->st_gid);
+    st_len = 0;
+    st_str("  File: ");
+    st_str(name);
+    st_ch('\n');
+    st_str("  Size: ");
+    st_u_left((unsigned long)st->st_size, 10);
+    st_str(" Blocks: ");
+    st_u_left(st_blocks(st), 6);
+    st_ch(' ');
+    st_str(type_name(st->st_mode));
+    st_ch('\n');
+    st_str("Access: (0");
+    st_oct3(m);
+    st_ch('/');
+    st_ch(S_ISDIR(st->st_mode) ? 'd' : S_ISCHR(st->st_mode) ? 'c' : '-');
+    st_ch((m & 0400) ? 'r' : '-');
+    st_ch((m & 0200) ? 'w' : '-');
+    st_ch((m & 0100) ? 'x' : '-');
+    st_ch((m & 0040) ? 'r' : '-');
+    st_ch((m & 0020) ? 'w' : '-');
+    st_ch((m & 0010) ? 'x' : '-');
+    st_ch((m & 0004) ? 'r' : '-');
+    st_ch((m & 0002) ? 'w' : '-');
+    st_ch((m & 0001) ? 'x' : '-');
+    st_str(")  Uid: ");
+    st_u((unsigned long)st->st_uid);
+    st_str("  Gid: ");
+    st_u((unsigned long)st->st_gid);
+    st_ch('\n');
+    st_flush();
 }
 
 int main(int argc, char *argv[])
