@@ -21,6 +21,10 @@ gcc $CFLAGS -o "$W/which" apps/maux/which_host_test.c
 "$W/which"
 gcc $CFLAGS -o "$W/watch" apps/maux/watch_host_test.c
 "$W/watch"
+gcc $CFLAGS -o "$W/free" apps/maux/free_host_test.c
+"$W/free"
+gcc $CFLAGS -o "$W/rc_login" apps/maux/rc_login_host_test.c
+"$W/rc_login"
 gcc $CFLAGS -o "$W/tree" apps/maux/tree_host_test.c
 "$W/tree"
 gcc $CFLAGS -o "$W/doas" apps/maux/doas_host_test.c

@@ -178,6 +178,10 @@ BOOT_VERBOSE=NO
 FSCK_ON_DIRTY=NO
 FSCK_AUTO_REPAIR=NO
 FSCK_IMAGE=/mnt/MINIX
+# A2-1616: NO keeps the dev/bench auto-msh$ console, serial getty and
+# port-23 telnet shell; YES runs /bin/login (name + password) on all
+# three. Read by /bin/msh (the console wrapper), getty and inetd.
+LOGIN_REQUIRED=NO
 RC
 cat >"$W/etc/fstab" <<'FSTAB'
 # /etc/fstab -- mounts offered to `mount -a` at boot (A2-1391).

@@ -9,6 +9,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "free_core.h"
+
 static void print_val(unsigned long kb, char unit)
 {
     if (unit == 'b')
@@ -80,7 +82,7 @@ int main(int argc, char *argv[])
     print_val((unsigned long)pool_free * 64UL, unit);
     printf("  (%u/%u banks)\n", pool_used, pool_total);
 
-    printf("MainRAM:  64 KiB fixed (kernel flat + ProDOS MLI + video/io)\n");
+    fputs(FREE_MAINRAM_LINE, stdout);
     printf("Kernel:   OFT %u/%u open, Pipes %u/%u active\n",
            (unsigned)ks.oft_used, (unsigned)ks.oft_max,
            (unsigned)ks.pipes_used, (unsigned)ks.pipes_max);

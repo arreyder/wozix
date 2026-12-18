@@ -1,12 +1,18 @@
-/* watch -- run a command periodically (A2-1070).
+/* watch -- run a command periodically (A2-1070, A2-1616).
  *
- *   watch [-n secs] command [args...]
+ *   watch [-x] [-n secs] command [args...]
  *
  * Clears the screen (ESC[2J ESC[H, as clear does), prints a header, runs the
  * command with maux_spawn() and waits for it, then sleeps and repeats until
  * interrupted. The default interval is 2 seconds; -n takes 0.1..3600 with at
  * most one fractional digit. The command is resolved through $PATH (maux_spawn
- * itself takes a path). Exit: 2 usage, 1 the command cannot be started.
+ * itself takes a path).
+ *
+ * A2-1616: when any command argument holds a shell metacharacter the whole
+ * command line is joined and run through /bin/msh -c, so `watch 'ls | wc -l'`
+ * and friends work. -x forces the old direct exec even then (e.g. to keep a
+ * literal glob argument); -h/--help prints this usage and exits 0. Exit:
+ * 2 usage, 1 the command cannot be started.
  */
 #include <errno.h>
 #include <signal.h>
@@ -26,7 +32,7 @@
 
 static void usage(void)
 {
-    tf_puts(2, "usage: watch [-n secs] command [args...]\n");
+    tf_puts(2, "usage: watch [-x] [-n secs] command [args...]\n");
 }
 
 /* Wait for one child, dispatching held signals (as su does). */
@@ -64,8 +70,10 @@ static int wt_resolve(const char *name, char *path, unsigned cap)
 int main(int argc, char **argv)
 {
     static char path[WC_PATH_MAX];
+    static char line[WT_CMD_MAX];
+    char *shargv[4];
     unsigned long usec = 2000000UL;
-    int i = 1, j, pid;
+    int i = 1, j, pid, shell = 0, xflag = 0;
 
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
         if (!strcmp(argv[i], "-n") && i + 1 < argc) {
@@ -74,6 +82,12 @@ int main(int argc, char **argv)
                 return 2;
             }
             i += 2;
+        } else if (!strcmp(argv[i], "-x")) {
+            xflag = 1;
+            i++;
+        } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            usage();
+            return 0;
         } else {
             usage();
             return 2;
@@ -83,7 +97,21 @@ int main(int argc, char **argv)
         usage();
         return 2;
     }
-    if (wt_resolve(argv[i], path, sizeof path)) {
+    shell = !xflag && wt_needs_shell_argv(&argv[i], argc - i);
+    if (shell) {
+        if (wt_join(line, sizeof line, &argv[i], argc - i)) {
+            tf_puts(2, "watch: command line too long\n");
+            return 2;
+        }
+        if (wt_resolve("msh", path, sizeof path)) {
+            tf_puts(2, "watch: msh: command not found\n");
+            return 1;
+        }
+        shargv[0] = path;
+        shargv[1] = (char *)"-c";
+        shargv[2] = line;
+        shargv[3] = 0;
+    } else if (wt_resolve(argv[i], path, sizeof path)) {
         tf_puts(2, "watch: ");
         tf_puts(2, argv[i]);
         tf_puts(2, ": command not found\n");
@@ -106,7 +134,7 @@ int main(int argc, char **argv)
                 tf_putc(1, ' ');
         }
         tf_nl(1);
-        pid = maux_spawn(path, &argv[i], 0, maux_environ);
+        pid = maux_spawn(path, shell ? shargv : &argv[i], 0, maux_environ);
         if (pid < 0) {
             tf_puts(2, "watch: cannot run ");
             tf_puts(2, path);

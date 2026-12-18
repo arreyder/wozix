@@ -40,8 +40,10 @@
 #include <unistd.h>
 
 #include "inetd_conf.h"
+#include "rc_login.h"          /* LOGIN_REQUIRED (A2-1616) */
 #include "telnetd_iac.h"
 #include "pty_relay_core.h"
+#include "utmp.h"              /* the telnet session record (A2-1616) */
 #ifndef INETD_HOST_TEST                /* the A2-1293 host bridge test drives pipes */
 #include <pty.h>
 #endif
@@ -159,6 +161,24 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
  * vi/top/less/stty/passwd see a real terminal. Non-telnet services
  * (httpd and friends) keep pipes -- line discipline would corrupt
  * their byte stream. INETD_HOST_TEST keeps the A2-1293 pipe bridge. */
+/* A2-1616: LOGIN_REQUIRED=YES gates a telnet session through /bin/login.
+ * Only a service whose program is the shell is replaced -- an admin who
+ * configured telnetd or another daemon keeps it. */
+#ifndef INETD_HOST_TEST
+static int telnet_login_gated(const struct inetd_service *svc)
+{
+    const char *base = svc->prog;
+    const char *s = base;
+
+    while (*s)
+        if (*s++ == '/')
+            base = s;
+    if (strcmp(base, "msh") != 0 && strcmp(base, "msh.real") != 0)
+        return 0;
+    return rl_login_required();
+}
+#endif
+
 static void serve(int conn, const struct inetd_service *svc)
 {
     int to_child[2], from_child[2];
@@ -172,6 +192,9 @@ static void serve(int conn, const struct inetd_service *svc)
     pid_t pid;
     int i, telnet = is_telnet(svc);
     int out_cr = 0;                     /* untext: last byte was a line end */
+    int utmp_on = 0;                    /* telnet session record is live */
+    char utmp_line[UT_LINE];            /* "ptysN" */
+    const char *utmp_path = 0;          /* where it was written */
 
     memset(&pr, 0, sizeof pr);
 #ifndef INETD_HOST_TEST
@@ -185,29 +208,63 @@ static void serve(int conn, const struct inetd_service *svc)
             goto close_conn;
         }
         rd_fd = wr_fd;                  /* one master fd, read+write */
-        /* The slave is a tty, so the pipe workaround "-i" (msh would
-         * otherwise slurp a pipe to EOF) is dropped: without it msh
-         * stages raw mode itself and registers its fg jobs, which is
-         * what makes kernel ^C reach the running job. */
+        ut_pty_line(utmp_line, pty_idx);
         {
             int na = 0;
+            const char *prog = svc->prog;
 
-            for (i = 0; i < svc->nargs; ++i)
-                if (strcmp(svc->args[i], "-i") != 0)
-                    argv[na++] = (char *)svc->args[i];
+            if (telnet_login_gated(svc)) {
+                /* A2-1616: record the line so login names it, then run
+                 * login on the session's PTY instead of the shell. */
+                prog = "/bin/login";
+                argv[na++] = (char *)prog;
+                argv[na++] = (char *)"-r";
+                argv[na++] = (char *)"-l";
+                argv[na++] = utmp_line;
+            } else {
+                /* The slave is a tty, so the pipe workaround "-i" (msh
+                 * would otherwise slurp a pipe to EOF) is dropped:
+                 * without it msh stages raw mode itself and registers
+                 * its fg jobs, which is what makes kernel ^C reach the
+                 * running job. */
+                for (i = 0; i < svc->nargs; ++i)
+                    if (strcmp(svc->args[i], "-i") != 0)
+                        argv[na++] = (char *)svc->args[i];
+            }
             argv[na] = 0;
+            actions[0] = MAUX_FDACT_DUP; actions[1] = 0; actions[2] = (unsigned char)slave;
+            actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = (unsigned char)slave;
+            actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = (unsigned char)slave;
+            actions[9] = MAUX_FDACT_END; actions[10] = 0;
+            /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
+            pid = maux_spawn(prog, argv, actions, maux_environ);
         }
-        actions[0] = MAUX_FDACT_DUP; actions[1] = 0; actions[2] = (unsigned char)slave;
-        actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = (unsigned char)slave;
-        actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = (unsigned char)slave;
-        actions[9] = MAUX_FDACT_END; actions[10] = 0;
-        /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
-        pid = maux_spawn(svc->prog, argv, actions, maux_environ);
         close(slave);
         if (pid < 0) {
             close(wr_fd);
             fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
             goto close_conn;
+        }
+        /* A2-1616: the session's utmp record, so who/w list the telnet
+         * line (ptysN) while it is live.  login rewrites it with the
+         * real user when LOGIN_REQUIRED gated the session. */
+        {
+            struct utmp_ent e;
+            const char *user = getenv("USER");
+
+            memset(&e, 0, sizeof e);
+            e.type = UT_USER;
+            e.pid = (unsigned char)pid;
+            e.getty = (unsigned char)getpid();
+            strncpy(e.line, utmp_line, UT_LINE - 1);
+            strncpy(e.user, user && *user ? user : "root", UT_NAME - 1);
+            /* 0 = "no clock": who/w print --:-- (wc_clock).  time()
+             * drags the whole ProDOS-date module into a tool with ~5 KB
+             * of total headroom; login rewrites the record with the real
+             * time whenever LOGIN_REQUIRED gates the session. */
+            e.login = 0;
+            utmp_path = ut_append(&e);
+            utmp_on = 1;
         }
         goto spawned;
     }
@@ -341,6 +398,8 @@ spawned:
         }
     }
 session_end:
+    if (utmp_on && utmp_path)
+        ut_drop(utmp_path, utmp_line);          /* no stale telnet record */
     if (pty_active)
         close(wr_fd);                   /* the master; slave is the child's */
     else {
@@ -358,7 +417,10 @@ int main(int argc, char *argv[])
 {
     const char *conf = "/etc/inetd.conf";
     int once = 0, i, bound = 0, want = AUTO;
-    struct inetd_conf cfg;
+    /* A2-1616: static, not a 816-byte soft-stack frame -- the session utmp
+     * record and LOGIN_REQUIRED scan leave inetd ~1.4 KB of room below
+     * $BF00, and check-tool-stack wants frame + 256. */
+    static struct inetd_conf cfg;
     const char *err = 0;
     FILE *f;
     static char text[INETD_CONF_TEXT_MAX];

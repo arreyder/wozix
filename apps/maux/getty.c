@@ -50,6 +50,7 @@
 #include "getty_core.h"
 #include "pty.h"
 #include "pty_relay_core.h"
+#include "rc_login.h"         /* LOGIN_REQUIRED (A2-1616) */
 #include "session.h"
 #include "ssc_core.h"
 #include "ssc_slot.h"
@@ -135,9 +136,10 @@ static int start_shell(int in, int out)
     };
     static char flag[] = "-i";
     static char lflag[] = "-l";
+    static char rflag[] = "-r";
     static char login[] = "/bin/login";
     struct stat st;
-    char *argv[4];
+    char *argv[5];
     unsigned char act[10];
     int i, pid = -1;
 
@@ -148,11 +150,16 @@ static int start_shell(int in, int out)
     act[3] = MAUX_FDACT_DUP; act[4] = 1; act[5] = (unsigned char)out;
     act[6] = MAUX_FDACT_DUP; act[7] = 2; act[8] = (unsigned char)out;
     act[9] = MAUX_FDACT_END;
-    if (use_login) {
+    /* A2-1616: LOGIN_REQUIRED=YES shares getty -l's path, so the serial
+     * line asks for the password whenever the policy says so.  -r gives
+     * the shell the A2-1293 pipe -i on the plain (pipe) path; on a PTY
+     * slave it is a no-op. */
+    if (use_login || rl_login_required()) {
         argv[0] = login;
-        argv[1] = lflag;
-        argv[2] = (char *)TTY_NAME;
-        argv[3] = 0;
+        argv[1] = rflag;
+        argv[2] = lflag;
+        argv[3] = (char *)TTY_NAME;
+        argv[4] = 0;
         return maux_spawn(login, argv, act, maux_environ);
     }
     for (i = 0; i < 2 && pid < 0; i++) {
