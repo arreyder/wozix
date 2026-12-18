@@ -30,6 +30,9 @@ def cc(out, source, *extra):
     subprocess.run(
         ['gcc', '-std=gnu99', '-O1', '-Wall', '-Wno-unused-function',
          '-I', os.path.join(ROOT, 'apps/maux'), '-I', HERE,
+         # A2-1720: who/w are timezone-aware since A2-1637 (tz.h); the
+         # fakes in HERE still win, the real SDK header comes after them
+         '-idirafter', os.path.join(ROOT, 'sdk/maux/include'),
          '-include', os.path.join(HERE, 'fake_ssc.h'),
          '-DUTMP_PATH0="%s"' % UTMP, '-DUTMP_PATH1="%s.2"' % UTMP,
          *extra, '-o', out, os.path.join(ROOT, source)], check=True)
@@ -47,7 +50,8 @@ subprocess.run(['gcc', '-std=gnu99', '-O1', '-DMSH_HOST', '-I',
 cc(getty, 'apps/maux/getty.c', '-DTTY_PATH="%s"' % os.ttyname(slave),
    '-DSESS_HOST', '-DSESS_SPINE_EXTRA=1')
 cc(stty, 'apps/maux/stty.c')
-env = dict(os.environ, A2_SHELL=os.path.join(HERE, 'maux_text.py'),
+# A2-1720: the expected who/w times are UTC; a host TZ must not leak in
+env = dict(os.environ, TZ='UTC0', A2_SHELL=os.path.join(HERE, 'maux_text.py'),
            A2_MSH_HOST=msh, A2_REGS=REGS, USER='owner')
 env.pop('PS1', None)
 wire = bytearray()          # everything the terminal has received
@@ -249,8 +253,8 @@ check(rc == 2 and regs is None, 'a bad rate touches nothing')
 print('who and w')
 who = os.path.join(WORK, 'who_host')
 w = os.path.join(WORK, 'w_host')
-cc(who, 'apps/maux/who.c')
-cc(w, 'apps/maux/w.c')
+cc(who, 'apps/maux/who.c', os.path.join(ROOT, 'sdk/maux/common/tz.c'))
+cc(w, 'apps/maux/w.c', os.path.join(ROOT, 'sdk/maux/common/tz.c'))
 ps = os.path.join(WORK, 'ps')
 with open(ps, 'w') as f:
     f.write('1 1 0 2 5 init\n2 4 1 3 60 getty 9600\n3 7 4 3 600 msh -i\n'
