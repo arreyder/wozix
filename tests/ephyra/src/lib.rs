@@ -71,6 +71,8 @@ pub mod wpu_trace_wsp_and_wpuctl;
 pub mod wpu_pack_and_slots;
 pub mod wpu_multiframe_exec;
 pub mod a2mux_phase34_lifecycle_and_geom;
+pub mod wpu_exec_read_4k_output;
+pub mod a2mux_phase5_lc_reload_and_margin;
 pub mod ramworks;
 pub mod runlevel;
 pub mod sched;

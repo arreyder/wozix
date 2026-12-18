@@ -103,6 +103,8 @@ use crate::case::{
     WpsCase, wps_gen,
     WmxCase, wmx_gen,
     Am4Case, am4_gen,
+    WxrCase, wxr_gen,
+    Am5Case, am5_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2060,6 +2062,8 @@ find_arms! {
     "wpu_pack_and_slots_contract" => wps_gen(), WpsCase, crate::wpu_pack_and_slots::run_wps_clean;
     "wpu_multiframe_exec_contract" => wmx_gen(), WmxCase, crate::wpu_multiframe_exec::run_wmx_clean;
     "a2mux_phase34_lifecycle_and_geom_contract" => am4_gen(), Am4Case, crate::a2mux_phase34_lifecycle_and_geom::run_am4_clean;
+    "wpu_exec_read_4k_output_contract" => wxr_gen(), WxrCase, crate::wpu_exec_read_4k_output::run_wxr_clean;
+    "a2mux_phase5_lc_reload_and_margin_contract" => am5_gen(), Am5Case, crate::a2mux_phase5_lc_reload_and_margin::run_am5_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4818,7 +4822,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 123] = [
+const SLICES: [(&str, SliceFn); 125] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -4942,6 +4946,8 @@ const SLICES: [(&str, SliceFn); 123] = [
     ("wpu_pack_and_slots_contract", run_wps_slice),
     ("wpu_multiframe_exec_contract", run_wmx_slice),
     ("a2mux_phase34_lifecycle_and_geom_contract", run_am4_slice),
+    ("wpu_exec_read_4k_output_contract", run_wxr_slice),
+    ("a2mux_phase5_lc_reload_and_margin_contract", run_am5_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -9383,6 +9389,92 @@ fn run_am4_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("a2mux_phase34_lifecycle_and_geom_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_wxr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<WxrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_wpu_exec_read_4k_output_contract", seed, budget), wxr_gen(), |case: WxrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "wxr_read".into(), 1 => "wxr_bounds".into(), 2 => "wxr_masks".into(), _ => "wxr_client".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::wpu_exec_read_4k_output::run_wxr_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::wpu_exec_read_4k_output::wxr_witness_case());
+    let modes = crate::wpu_exec_read_4k_output::WXR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::wpu_exec_read_4k_output::run_wxr(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::wpu_exec_read_4k_output::run_wxr(c, crate::wpu_exec_read_4k_output::WxrMut::Clean),
+            crate::wpu_exec_read_4k_output::run_wxr(c, crate::wpu_exec_read_4k_output::WxrMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("wpu_exec_read_4k_output_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_am5_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<Am5Case>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_a2mux_phase5_lc_reload_and_margin_contract", seed, budget), am5_gen(), |case: Am5Case| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(match inp.kind { 0 => "am5_reload".into(), 1 => "am5_margin".into(), 2 => "am5_help".into(), _ => "am5_guest".into() });
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::a2mux_phase5_lc_reload_and_margin::run_am5_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::a2mux_phase5_lc_reload_and_margin::am5_witness_case());
+    let modes = crate::a2mux_phase5_lc_reload_and_margin::AM5_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::a2mux_phase5_lc_reload_and_margin::run_am5(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::a2mux_phase5_lc_reload_and_margin::run_am5(c, crate::a2mux_phase5_lc_reload_and_margin::Am5Mut::Clean),
+            crate::a2mux_phase5_lc_reload_and_margin::run_am5(c, crate::a2mux_phase5_lc_reload_and_margin::Am5Mut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("a2mux_phase5_lc_reload_and_margin_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_amx_slice(seeds: &[u64], per_seed: u64) -> SliceReport {

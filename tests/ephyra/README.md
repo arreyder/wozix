@@ -2482,3 +2482,19 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   titles (15 chars), `ls` geometry summary, `kill` SIGTERM, stale reap,
   `^A ?` help. Probes use the shared `probe_window` routine-window
   helper. 12 mutants.
+
+## A2-1609 slices (`wpu_exec_read_4k_output_contract` ROCK-124, `a2mux_phase5_lc_reload_and_margin_contract` ROCK-125)
+
+- **`wpu_exec_read_4k_output_contract` (`src/wpu_exec_read_4k_output.rs`)**:
+  pins A2-1602 (`fc352c60`) bridge header/source + trace header +
+  `wpuctl.c`/`wpuctl_core.h`: EXEC_READ 0x2A bounded drain (<=248 B/fr,
+  <=4096 B staged, offset/length/staged gates, completion clears,
+  rejected reads intact), unified `WPU_BR_HOOK_MASK`/`WPU_TRACE_HOOK_MASK`,
+  `wpuctl exec --out` inline-vs-drain boundary at 252 B and
+  `load (too large)` diagnostic. 12 mutants.
+- **`a2mux_phase5_lc_reload_and_margin_contract` (`src/a2mux_phase5_lc_reload_and_margin.rs`)**:
+  pins A2-1604 (`011fefeb`) `a2mux.c` + `test-a2mux-host.sh` + `Makefile`:
+  `MAUX_LC=1` `.lc.text` cold split, `maux_lc_reload()` first in the
+  `do_session` child (signature-verified, host `(void)0` fallback),
+  >=4096 B `$BE00` margin guard, `^A ?` help overlay dismiss/redraw,
+  `-h`/`--help` exit 0. 12 mutants.
