@@ -156,6 +156,28 @@ def boot(label, mutate=None, cmdline=None, nsc=None, h12=False, steps=None, extr
             'drv': [l for l in log if 'Driver ' in l]}
 
 
+def date_shows(screen, want):
+    """A2-1720: the A2-1637 C date prints "YYYY-MM-DD HH:MM ZONE" and, since
+    it opens /etc/rc.conf for TZ first, reads the clock after that file call
+    has refreshed the Global Page -- so the minute may be one past the boot
+    reading (the release date showed the stale snapshot).  Accept WANT or
+    the next minute, with or without a trailing zone abbreviation."""
+    t0 = calendar.timegm(__import__('time').strptime(want, '%Y-%m-%d %H:%M'))
+    ok = {__import__('time').strftime('%Y-%m-%d %H:%M', __import__('time').gmtime(t0 + d))
+          for d in (0, 60)}
+    for l in screen:
+        f = l.strip().split()
+        if len(f) >= 2 and ' '.join(f[:2]) in ok and len(f) <= 3:
+            return True
+    return False
+
+
+def no_clock_shown(screen):
+    """The release date said "no valid clock reading"; the C date says
+    "date: no clock" (A2-1637)."""
+    return any('no valid clock reading' in l or l.strip() == 'date: no clock' for l in screen)
+
+
 def epoch(s):
     return calendar.timegm(__import__('time').strptime(s, '%Y-%m-%d %H:%M:%S'))
 
@@ -173,7 +195,7 @@ print('the No-Slot Clock, read at boot')
 r = boot('nsc24', nsc='2026-12-12 14:03:05', steps=['date', 'echo >/root/stamp', 'ls -l /root/stamp'])
 check(r['drv'] == ['[ OK ] Driver nsc: No-Slot Clock 2026-12-12 14:03:05'],
       'the boot log says what it read: [ OK ] Driver nsc: No-Slot Clock 2026-12-12 14:03:05', r['log'])
-check(any(l.strip() == '2026-12-12 14:03' for l in r['screen']),
+check(date_shows(r['screen'], '2026-12-12 14:03'),
       'date shows that time (the Global Page has the minute)', r['screen'])
 want = epoch('2026-12-12 14:03:05')
 at = mtime_of(r['save'], '/root/stamp')
@@ -195,20 +217,20 @@ check(r['lc'][0x200:0x218] == open(os.path.join(ROOT, 'build/workstation/drv/nsc
 
 r = boot('nsc12', nsc='2026-07-04 22:15:10', h12=True, steps=['date'])
 check(r['drv'] == ['[ OK ] Driver nsc: No-Slot Clock 2026-07-04 22:15:10'] and
-      any(l.strip() == '2026-07-04 22:15' for l in r['screen']),
+      date_shows(r['screen'], '2026-07-04 22:15'),
       '12-hour mode, PM: 22:15:10 read, logged and set', r['drv'] + r['screen'])
 r = boot('nsc12am', nsc='2026-01-01 00:00:09', h12=True, steps=['date'])
 check(r['drv'] == ['[ OK ] Driver nsc: No-Slot Clock 2026-01-01 00:00:09'],
       '12-hour mode, 12 AM is hour 0', r['drv'])
 r = boot('nsc70', nsc='1999-12-31 23:58:10', steps=['date'])
 check(r['drv'] == ['[ OK ] Driver nsc: No-Slot Clock 1999-12-31 23:58:10'] and
-      any(l.strip() == '1999-12-31 23:58' for l in r['screen']),
+      date_shows(r['screen'], '1999-12-31 23:58'),
       'a 1999 date (the year byte 99 is 1999)', r['drv'] + r['screen'])
 
 r = boot('nochip', steps=['date'])
 check(r['drv'] == ['[ OK ] Driver nsc: no clock found'],
       'no chip: the boot log says so and boots on', r['log'])
-check(any('no valid clock reading' in l for l in r['screen']) and mtime_of(r['save'], '/var/log/dmesg') == 0,
+check(no_clock_shown(r['screen']) and mtime_of(r['save'], '/var/log/dmesg') == 0,
       'no chip: the clock is not set (date has no reading, files have time 0)', r['screen'])
 check(r['lc'][0x200:0x218] == open(os.path.join(ROOT, 'build/workstation/drv/nsc.drv'), 'rb').read()[:24],
       'no chip: the driver still ran (its image is in the card)')
@@ -217,7 +239,7 @@ disk_after = None
 r = boot('reboot', nsc='2026-12-12 14:03:05', until='END1',
          extra=['--reboot', '--on', PROMPT, 'bye\\r', '--on', PROMPT, 'date; echo E""ND1\\r'])
 # bye reboots; the second boot reaches the prompt again and wrote a new dmesg
-check(any(l.strip() == '2026-12-12 14:03' for l in r['screen']), 'and date shows it again', r['screen'])
+check(date_shows(r['screen'], '2026-12-12 14:03'), 'and date shows it again', r['screen'])
 check(r['drv'] == ['[ OK ] Driver nsc: No-Slot Clock 2026-12-12 14:03:05'],
       'after bye the cold start loads the driver again and sets the clock again', r['log'])
 
@@ -329,14 +351,14 @@ print('the loader: an RTC driver that is not the nsc')
 fake = assemble('r1', 0xE200, 0, 1, 'fake clock', secs=999999900)
 r = boot('rtc', mutate=lambda disk: put(disk, 'r1.drv', fake), steps=['date'])
 check(any('Driver r1: fake clock' in l for l in r['drv']), 'an RTC driver logs its own text', r['drv'])
-check(any(l.strip() == '2001-09-09 01:45' for l in r['screen']),
+check(date_shows(r['screen'], '2001-09-09 01:45'),
       'its seconds (999,999,900) set the clock: date shows 2001-09-09 01:45', r['screen'])
 r = boot('rtc2', mutate=lambda disk: put(disk, 'r1.drv', fake), nsc='2026-12-12 14:03:05', steps=['date'])
-check(any(l.strip() == '2001-09-09 01:45' for l in r['screen']),
+check(date_shows(r['screen'], '2001-09-09 01:45'),
       'with the nsc as well, the later one in the directory (r1, after nsc) has the last word', r['screen'])
 none = assemble('r0', 0xE200, 0, 1, 'zero secs', secs=0)
 r = boot('rtc0', mutate=lambda disk: put(disk, 'r0.drv', none), steps=['date'])
-check(any('no valid clock reading' in l for l in r['screen']), 'an RTC driver with 0 seconds leaves the clock unset', r['screen'])
+check(no_clock_shown(r['screen']), 'an RTC driver with 0 seconds leaves the clock unset', r['screen'])
 
 print('the loader: names, and the first block')
 r = boot('names', mutate=lambda disk: (put(disk, 'README', b'not a driver\n'),
@@ -357,7 +379,7 @@ def twelve(disk):
 
 
 r = boot('twelve', mutate=twelve, nsc='2026-12-12 14:03:05', steps=['date'])
-check(r['nsc'].get('data') == 0 and any('no valid clock reading' in l for l in r['screen']),
+check(r['nsc'].get('data') == 0 and no_clock_shown(r['screen']),
       'with 12 drivers before it, the 13th entry (nsc) is not looked at: only the first block is read',
       [r['nsc'], r['screen'][-3:]])
 

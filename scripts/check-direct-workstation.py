@@ -659,7 +659,9 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     # A2-1385 + A2-1402 (fold A2-1457): verbose-boot (+2.36M) and the mount
     # table/mount -a (+2.81M over the base card) stack on the 86.2M anchor
     # -> +91.36M; retune with a2-boot-cycle-delta.py if the serial check drifts.
-    '--ssc-in', '+100000000', '\\r',
+    # A2-1720: the A2-1637 timezone fold moves the prompt +8,885,000 cycles
+    # (a2-boot-cycle-delta.py: 69,385,000 -> 78,270,000 on the --ssc boot).
+    '--ssc-in', '+108885000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
     '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',
