@@ -78,6 +78,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "service_heap_guard_and_reclaim_contract", "native_sbase_text_tools_cycle_contract",
                      "jq_raw_io_no_stdio_contract", "maux_fd3_text_decode_contract",
                      "kernel_headroom_patch0056_deadcode_contract", "awk_stack_guard_and_text_decode_contract",
+                     "hostname_woz0_and_uname_contract", "tar_fsck_pkill_cycle_opt_contract",
                      "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 

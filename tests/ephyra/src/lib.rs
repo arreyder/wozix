@@ -181,3 +181,5 @@ pub mod jq_raw_io;
 pub mod maux_fd3_decode;
 pub mod kernel_headroom;
 pub mod awk_stack_guard;
+pub mod hostname_woz0;
+pub mod tar_fsck_pkill_cycle_opt;

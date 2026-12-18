@@ -31,6 +31,8 @@
 //   fd3 -> maux_fd3_text_decode_contract (A2-1793)
 //   kd6 -> kernel_headroom_patch0056_deadcode_contract (A2-1801)
 //   awg -> awk_stack_guard_and_text_decode_contract (A2-1801)
+//   hzc -> hostname_woz0_and_uname_contract (A2-1815)
+//   tfp -> tar_fsck_pkill_cycle_opt_contract (A2-1815)
 // --------------------------------------------------------------------------
 
 use ephyra::{GenExt, Source};
@@ -27124,3 +27126,147 @@ fn mutate_awg(c: &AwgCase, g: &mut Source) -> AwgCase {
 }
 pub fn awg_gen() -> impl ephyra::Gen<Value = AwgCase> { gen_awg.with_shrink(shrink_awg).with_mutate(mutate_awg).boxed() }
 pub fn awg_shrink_candidates(c: &AwgCase) -> Vec<AwgCase> { let mut v = Vec::new(); let _ = shrink_awg(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const HZC_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HzcInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl HzcInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HzcCase { pub inputs: Vec<HzcInput> }
+impl HzcCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > HZC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 | 4 => i.p0 <= 6,
+                1 => i.p0 <= 6,
+                2 => i.p0 <= 3,
+                3 | 5 | 6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn hzc_witness_inputs() -> Vec<HzcInput> {
+    let mut v = Vec::new();
+    for p0 in 0..7u32 { v.push(HzcInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..7u32 { v.push(HzcInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(HzcInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(HzcInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..7u32 { v.push(HzcInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(HzcInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(HzcInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn hzc_input(g: &mut Source) -> HzcInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 | 1 | 4 => HzcInput::new(k, g.int(0u32..=6), 0, 0, 0),
+        2 => HzcInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        _ => HzcInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_hzc(g: &mut Source) -> HzcCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = hzc_witness_inputs(); } else {
+        let n = g.int(1u32..=HZC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(hzc_input(g)); }
+    }
+    inputs.truncate(HZC_MAX_INPUTS);
+    let c = HzcCase { inputs };
+    if c.in_support() { c } else { HzcCase { inputs: hzc_witness_inputs() } }
+}
+fn shrink_hzc(c: &HzcCase, visitor: &mut dyn FnMut(HzcCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: HzcCase, visitor: &mut dyn FnMut(HzcCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_hzc(c: &HzcCase, g: &mut Source) -> HzcCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = hzc_input(g); }
+    else if m.inputs.len() < HZC_MAX_INPUTS { m.inputs.push(hzc_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn hzc_gen() -> impl ephyra::Gen<Value = HzcCase> { gen_hzc.with_shrink(shrink_hzc).with_mutate(mutate_hzc).boxed() }
+pub fn hzc_shrink_candidates(c: &HzcCase) -> Vec<HzcCase> { let mut v = Vec::new(); let _ = shrink_hzc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const TFP_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TfpInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl TfpInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TfpCase { pub inputs: Vec<TfpInput> }
+impl TfpCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > TFP_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 | 1 | 2 => i.p0 <= 1,
+                3 => i.p0 <= 3,
+                4 => i.p0 <= 2,
+                5 => i.p0 <= 7,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn tfp_witness_inputs() -> Vec<TfpInput> {
+    let mut v = Vec::new();
+    for p0 in 0..2u32 { v.push(TfpInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(TfpInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(TfpInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(TfpInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(TfpInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..8u32 { v.push(TfpInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(TfpInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn tfp_input(g: &mut Source) -> TfpInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        3 => TfpInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        4 => TfpInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        5 => TfpInput::new(k, g.int(0u32..=7), 0, 0, 0),
+        _ => TfpInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_tfp(g: &mut Source) -> TfpCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = tfp_witness_inputs(); } else {
+        let n = g.int(1u32..=TFP_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(tfp_input(g)); }
+    }
+    inputs.truncate(TFP_MAX_INPUTS);
+    let c = TfpCase { inputs };
+    if c.in_support() { c } else { TfpCase { inputs: tfp_witness_inputs() } }
+}
+fn shrink_tfp(c: &TfpCase, visitor: &mut dyn FnMut(TfpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: TfpCase, visitor: &mut dyn FnMut(TfpCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_tfp(c: &TfpCase, g: &mut Source) -> TfpCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = tfp_input(g); }
+    else if m.inputs.len() < TFP_MAX_INPUTS { m.inputs.push(tfp_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn tfp_gen() -> impl ephyra::Gen<Value = TfpCase> { gen_tfp.with_shrink(shrink_tfp).with_mutate(mutate_tfp).boxed() }
+pub fn tfp_shrink_candidates(c: &TfpCase) -> Vec<TfpCase> { let mut v = Vec::new(); let _ = shrink_tfp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
