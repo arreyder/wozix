@@ -24,6 +24,7 @@ cycles more than the stub call, so the guest-side win is larger than the
 stub-based delta (reported as the call-count drop).
 """
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -1096,6 +1097,176 @@ static void b_workload(unsigned rounds)
 }
 """, [])
 
+# --------------------------------------------------------------- lsblk -----
+WORKLOADS['lsblk'] = ("""
+#include <unistd.h>
+#include <errno.h>
+
+static unsigned char k_out[4096];
+static volatile unsigned char *k_sink;
+static unsigned long k_len, k_writes, k_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    ++k_writes;
+    if (k_len < sizeof k_out) {
+        size_t room = sizeof k_out - (size_t)k_len;
+        memcpy(k_out + (size_t)k_len, p, n < room ? n : room);
+    }
+    k_len += n;
+    return (ssize_t)n;
+}
+
+static void l_workload(unsigned rounds)
+{
+    unsigned r;
+    static unsigned char minixb[2048];
+    static unsigned char prodosb[2048];
+    static unsigned char zerob[2048];
+    if (minixb[1024] == 0 && minixb[1025] == 0) {
+        minixb[1024 + 16] = 0x78;
+        minixb[1024 + 17] = 0x24;
+        minixb[1024 + 20] = 0x80;   /* zones LE = 72040 */
+        minixb[1024 + 21] = 0x19;
+        minixb[1024 + 22] = 0x01;
+        prodosb[1028] = 0xF0 | 5;
+        prodosb[1028 + 0x1F] = 0x27;
+        prodosb[1028 + 0x25] = 0x00;  /* blocks LE = 2560 */
+        prodosb[1028 + 0x26] = 0x0A;
+        memcpy(prodosb + 1029, "MYVOL", 5);
+        minixb[1024] = 1;
+    }
+    for (r = 0; r < rounds; ++r) {
+        report("/dev/s1d1", minixb, 1536);
+        report("/dev/s1d2", prodosb, 1536);
+        report("/dev/s2d1", zerob, 1536);
+        report("/dev/s2d2", zerob, 100);
+        errno = 5;
+        report("/dev/s3d1", zerob, -1);
+    }
+    k_ret += (unsigned long)k_len;
+    k_sink = k_out;
+    __asm__ volatile("" ::: "memory");
+    if (k_len) k_ret += (unsigned long)k_sink[(k_len < sizeof k_out ? k_len : sizeof k_out) - 1];
+}
+""", [])
+
+# ---------------------------------------------------------------- dmesg -----
+WORKLOADS['dmesg'] = ("""
+#include <unistd.h>
+#include <stdio.h>
+
+static unsigned char m_out[8192];
+static volatile unsigned char *m_sink;
+static unsigned char m_fix[6144];
+static unsigned long m_len, m_fixlen, m_writes, m_reads, m_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    (void)fd;
+    ++m_writes;
+    if (m_len < sizeof m_out) {
+        size_t room = sizeof m_out - (size_t)m_len;
+        memcpy(m_out + (size_t)m_len, p, n < room ? n : room);
+    }
+    m_len += n;
+    return (ssize_t)n;
+}
+
+struct mfile {
+    unsigned long pos;
+};
+static struct mfile m_f;
+
+FILE *fopen(const char *path, const char *mode)
+{
+    (void)mode;
+    if (path[0] == 'X')
+        return 0;
+    m_f.pos = 0;
+    return (FILE *)&m_f;
+}
+
+int fclose(FILE *f)
+{
+    (void)f;
+    return 0;
+}
+
+int fseek(FILE *f, long off, int whence)
+{
+    struct mfile *m = (struct mfile *)f;
+    if (whence == SEEK_END)
+        m->pos = (unsigned long)((long)m_fixlen + off);
+    else if (whence == SEEK_CUR)
+        m->pos = (unsigned long)((long)m->pos + off);
+    else
+        m->pos = (unsigned long)off;
+    return 0;
+}
+
+long ftell(FILE *f)
+{
+    return (long)((struct mfile *)f)->pos;
+}
+
+size_t fread(void *ptr, size_t sz, size_t nm, FILE *f)
+{
+    struct mfile *m = (struct mfile *)f;
+    size_t want = sz * nm, avail, take, i;
+    unsigned char *q = (unsigned char *)ptr;
+    ++m_reads;
+    if (m->pos >= m_fixlen)
+        return 0;
+    avail = (size_t)(m_fixlen - m->pos);
+    take = want < avail ? want : avail;
+    for (i = 0; i < take; ++i)
+        q[i] = m_fix[m->pos + i];
+    m->pos += take;
+    return take / (sz ? sz : 1);
+}
+
+int truncate(const char *path, off_t len)
+{
+    (void)path; (void)len;
+    return 0;
+}
+
+static void d_workload(unsigned rounds)
+{
+    unsigned r;
+    unsigned long p;
+    if (m_fixlen == 0) {
+        unsigned i;
+        p = 0;
+        for (i = 0; i < 160 && p < sizeof m_fix - 48; ++i) {
+            const char *pre = "boot: message number ";
+            unsigned j;
+            for (j = 0; pre[j]; ++j)
+                m_fix[p++] = (unsigned char)pre[j];
+            m_fix[p++] = (unsigned char)('0' + (i / 100) % 10);
+            m_fix[p++] = (unsigned char)('0' + (i / 10) % 10);
+            m_fix[p++] = (unsigned char)('0' + i % 10);
+            m_fix[p++] = ' ';
+            for (j = 0; j < 12; ++j)
+                m_fix[p++] = (unsigned char)('a' + (i + j) % 26);
+            m_fix[p++] = '\\n';
+        }
+        m_fixlen = p;
+    }
+    for (r = 0; r < rounds; ++r) {
+        m_ret += (unsigned long)(lf_tail("fixture", 0, 0, stdout) == 0);
+        m_ret += (unsigned long)(lf_tail("fixture", 10, 0, stdout) == 0);
+        m_ret += (unsigned long)(lf_tail("fixture", 1, 0, stdout) == 0);
+        m_ret += (unsigned long)(lf_tail("Xmissing", 0, 0, stdout) == 0);
+    }
+    m_sink = m_out;
+    __asm__ volatile("" ::: "memory");
+    if (m_len) m_ret += (unsigned long)m_sink[(m_len < sizeof m_out ? m_len : sizeof m_out) - 1];
+}
+""", [])
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
@@ -1110,16 +1281,40 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'lsx': ['x_len', 'x_writes', 'x_ret', 'x_out'],
         'tree': ['r_len', 'r_writes', 'r_ret', 'r_out'],
         'free': ['f_len', 'f_writes', 'f_ret', 'f_out'],
-        'bc': ['c_len', 'c_writes', 'c_ret', 'c_out']}
+        'bc': ['c_len', 'c_writes', 'c_ret', 'c_out'],
+        'lsblk': ['k_len', 'k_writes', 'k_ret', 'k_out'],
+        'dmesg': ['m_len', 'm_writes', 'm_reads', 'm_ret', 'm_out']}
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
-             'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192}
+             'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192,
+             'k_out': 4096, 'm_out': 8192}
 
 
 def symbols(elf):
     text = subprocess.check_output([NM, str(elf)], text=True)
     return {k: int(v, 16) for v, k in re.findall(r'^(\w+) \w (\w+)$', text, re.M)}
+
+
+def snapshot_base_headers(base, tmp):
+    """A2-1783: snapshot apps/maux/*.h from the base sha into tmp/base-headers
+    and return the -iquote flag list for base builds.  Quote-includes in the
+    base tool source (and its headers) then resolve to the BASE headers
+    ahead of the working-tree -I apps/maux, so header-touching changes
+    measure the true base-vs-new delta in one pass.  Angle includes are
+    unaffected by -iquote, as intended."""
+    dest = tmp / 'base-headers'
+    dest.mkdir(parents=True, exist_ok=True)
+    listing = subprocess.check_output(
+        ['git', 'ls-tree', '--name-only', base, 'apps/maux/'],
+        cwd=ROOT, text=True).splitlines()
+    for path in listing:
+        if path.endswith('.h'):
+            text = subprocess.check_output(
+                ['git', 'show', f'{base}:{path}'],
+                cwd=ROOT, text=True)
+            (dest / pathlib.Path(path).name).write_text(text)
+    return ['-iquote', str(dest)]
 
 
 def make_bench(tool, source_text, tmp, tag, extra=()):
@@ -1168,7 +1363,7 @@ def run(binary, tool, tmp):
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
-             'free', 'bc']
+             'free', 'bc', 'lsblk', 'dmesg']
     if '--tools' in sys.argv:
         tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
     base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
@@ -1181,12 +1376,14 @@ def main():
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
     rc = 0
+    base_iquote = snapshot_base_headers(base, tmp)
     for tool in tools:
         src = f'apps/maux/{tool}.c'
         base_src = subprocess.check_output(['git', 'show', f'{base}:{src}'],
                                            cwd=ROOT, text=True)
         new_src = (ROOT / src).read_text()
-        b_bin = make_bench(tool, base_src, tmp, f'{tool}-base')
+        b_bin = make_bench(tool, base_src, tmp, f'{tool}-base',
+                           extra=base_iquote)
         n_bin = make_bench(tool, new_src, tmp, f'{tool}-new')
         b_cyc, b_v = run(b_bin, tool, tmp)
         n_cyc, n_v = run(n_bin, tool, tmp)
@@ -1200,7 +1397,8 @@ def main():
                    if k not in ('s_writes', 'h_writes', 't_writes',
                                 'b_writes', 'g_writes', 'd_writes',
                                 'o_writes', 'v_writes', 'j_writes', 'f_writes', 'o_reads',
-                                'q_writes', 'x_writes', 'r_writes', 'f_writes', 'c_writes'))
+                                'q_writes', 'x_writes', 'r_writes', 'f_writes', 'c_writes',
+                                'k_writes', 'm_writes', 'm_reads'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '

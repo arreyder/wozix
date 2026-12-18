@@ -77,7 +77,29 @@ static inline unsigned lsblk_size(char *buf, unsigned cap, uint32_t blocks)
         buf[len] = '\0';
         return len;
     }
-    do { d[n = i++] = (char)('0' + (whole % 10u)); whole /= 10u; } while (whole && i < sizeof d);
+    /* A2-1783: two digits per /100 (pair table) instead of %10 per digit */
+    {
+        static const char lbk_dec2[] =
+            "00010203040506070809" "10111213141516171819"
+            "20212223242526272829" "30313233343536373839"
+            "40414243444546474849" "50515253545556575859"
+            "60616263646566676869" "70717273747576777879"
+            "80818283848586878889" "90919293949596979899";
+        while (whole >= 100u && i + 2u <= sizeof d) {
+            uint32_t qq = whole / 100u;
+            unsigned r = whole - qq * 100u;
+            d[i++] = lbk_dec2[r * 2 + 1];
+            d[i++] = lbk_dec2[r * 2];
+            whole = qq;
+        }
+        if (whole >= 10u && i + 2u <= sizeof d) {
+            d[i++] = lbk_dec2[whole * 2 + 1];
+            d[i++] = lbk_dec2[whole * 2];
+            whole = 0;
+        }
+    }
+    if (whole || !i)
+        do { d[n = i++] = (char)('0' + (whole % 10u)); whole /= 10u; } while (whole && i < sizeof d);
     while (i && len + 1u < cap) buf[len++] = d[--i];
     {
         const char *u = (kb >= 1024u) ? " MiB" : " KiB";

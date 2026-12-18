@@ -231,12 +231,18 @@ static inline int lf_log_stream(FILE *in, const char *file, long max, int pri,
 }
 
 /* Print the last nlines lines (nlines <= 0 = all) of file to out, then
- * truncate the file to zero when clear is set. */
+ * truncate the file to zero when clear is set.
+ * A2-1783: streaming backward-block tail.  The old code malloc'd the
+ * whole file (failing outright on large logs) and fputs()ed it; this
+ * scans backward in 512-byte blocks for the tail start, then emits
+ * [start, size) forward in blocks.  Output bytes and error returns
+ * (-1 on open/seek failures) are unchanged; a file shrinking mid-read
+ * now ends the emit early instead of printing a stale snapshot. */
 static inline int lf_tail(const char *file, long nlines, int clear, FILE *out)
 {
+    static char blk[512];
     FILE *in = fopen(file, "r");
-    char *buf;
-    long size, end, i, start = 0, seen = 0;
+    long size, end, start = 0, pos;
 
     if (!in)
         return -1;
@@ -249,37 +255,55 @@ static inline int lf_tail(const char *file, long nlines, int clear, FILE *out)
         fclose(in);
         return -1;
     }
-    fseek(in, 0, SEEK_SET);
-    buf = (char *)malloc((size_t)size + 1);
-    if (!buf) {
-        fclose(in);
-        return -1;
-    }
-    if (size > 0) {
-        size_t got = fread(buf, 1, (size_t)size, in);
-        if ((long)got < size)
-            size = (long)got;
-    }
-    buf[size] = '\0';
-    fclose(in);
 
     end = size;
-    if (end > 0 && buf[end - 1] == '\n')
-        --end;                             /* ignore the trailing newline */
+    if (end > 0) {
+        int ch = 0;
+        if (fseek(in, end - 1, SEEK_SET) == 0 && fread(blk, 1, 1, in) == 1)
+            ch = (unsigned char)blk[0];
+        if (ch == '\n')
+            --end;                             /* ignore the trailing newline */
+    }
     if (nlines > 0 && end > 0) {
-        i = end;
-        while (i > 0) {
-            --i;
-            if (buf[i] == '\n' && ++seen == nlines) {
-                start = i + 1;
+        long seen = 0;
+        pos = end;
+        while (pos > 0 && seen < nlines) {
+            long bstart = pos > (long)sizeof blk ? pos - (long)sizeof blk : 0;
+            long blen = pos - bstart;
+            long i;
+            if (fseek(in, bstart, SEEK_SET) != 0 ||
+                fread(blk, 1, (size_t)blen, in) != (size_t)blen) {
+                pos = bstart;   /* short read: treat as exhausted */
                 break;
             }
+            for (i = blen - 1; i >= 0; --i) {
+                if (blk[i] == '\n' && ++seen == nlines) {
+                    start = bstart + i + 1;
+                    break;
+                }
+            }
+            if (seen >= nlines)
+                break;
+            pos = bstart;
         }
         if (seen < nlines)
             start = 0;
     }
-    fputs(buf + start, out);
-    free(buf);
+
+    pos = start;
+    while (pos < size) {
+        long want = size - pos > (long)sizeof blk
+                        ? (long)sizeof blk : size - pos;
+        size_t got;
+        if (fseek(in, pos, SEEK_SET) != 0)
+            break;
+        got = fread(blk, 1, (size_t)want, in);
+        if (got == 0)
+            break;
+        fwrite(blk, 1, got, out);
+        pos += (long)got;
+    }
+    fclose(in);
     if (clear) {
         int tr = truncate(file, 0);
         (void)tr;                          /* best effort */
