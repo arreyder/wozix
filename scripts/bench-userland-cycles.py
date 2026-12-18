@@ -2276,8 +2276,158 @@ static void l_workload(unsigned rounds)
 """, [])
 
 
+
+# -------------------------------------------------- tr, cut, paste (A2-1816)
+# The native text-pipeline trio (A2-1757/A2-1771) ported onto the A2-1809
+# cycle-opt line.  Fixtures are ASCII so the decode fix is idempotent and the
+# import and the audited build must emit identical streams.
+
+def _arr(b):
+    return ','.join(str(x) for x in b)
+
+TR_IN = (b"the resilient 65C02 pipeline translates every byte! "
+         b"0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ\n" * 24)[:2048]
+CUT_IN = b''.join((b"user%04d:%d:alpha:%s\n"
+                   % (i, (i * 7) % 1000, b'x' * (i % 17 + 1)))
+                  for i in range(96))[:2048]
+PASTE_IN = b''.join(b"field %03d\n" % i for i in range(0, 2048 // 12))[:2048]
+if PASTE_IN.count(b'\n') % 2:
+    PASTE_IN = PASTE_IN[:PASTE_IN.rfind(b'\n')] + b'\n'
+
+WORKLOADS['tr'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char t_out[%d];
+static const unsigned char t_in[] = {%s};
+static unsigned long t_len, t_writes, t_reads, t_inpos, t_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++t_reads;
+    while (i < n && t_inpos < sizeof t_in)
+        q[i++] = t_in[t_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++t_writes;
+    for (i = 0; i < n; ++i) {
+        if (t_len < sizeof t_out)
+            t_out[t_len] = q[i];
+        ++t_len;
+    }
+    return (ssize_t)n;
+}
+
+static char t_a0[] = "tr", t_a1[] = "a-z", t_a2[] = "A-Z";
+static char *t_v1[] = { t_a0, t_a1, t_a2, 0 };
+
+static void t_workload(unsigned rounds)
+{
+    (void)rounds;
+    t_inpos = 0;
+    t_ret += (unsigned long)tr_prod_main(3, t_v1);
+}
+""" % (8192, _arr(TR_IN)), [])
+
+WORKLOADS['cut'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char c_out[%d];
+static const unsigned char c_in[] = {%s};
+static unsigned long c_len, c_writes, c_reads, c_inpos, c_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++c_reads;
+    while (i < n && c_inpos < sizeof c_in)
+        q[i++] = c_in[c_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++c_writes;
+    for (i = 0; i < n; ++i) {
+        if (c_len < sizeof c_out)
+            c_out[c_len] = q[i];
+        ++c_len;
+    }
+    return (ssize_t)n;
+}
+
+static char c_a0[] = "cut", c_ad[] = "-d:", c_af[] = "-f2";
+static char *c_v1[] = { c_a0, c_ad, c_af, 0 };
+
+static void c_workload(unsigned rounds)
+{
+    (void)rounds;
+    c_inpos = 0;
+    c_ret += (unsigned long)cut_prod_main(3, c_v1);
+}
+""" % (8192, _arr(CUT_IN)), [])
+
+WORKLOADS['paste'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char p_out[%d];
+static const unsigned char p_in[] = {%s};
+static unsigned long p_len, p_writes, p_reads, p_inpos, p_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++p_reads;
+    while (i < n && p_inpos < sizeof p_in)
+        q[i++] = p_in[p_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++p_writes;
+    for (i = 0; i < n; ++i) {
+        if (p_len < sizeof p_out)
+            p_out[p_len] = q[i];
+        ++p_len;
+    }
+    return (ssize_t)n;
+}
+
+static char p_a0[] = "paste", p_ad[] = "-";
+static char *p_v1[] = { p_a0, p_ad, p_ad, 0 };
+
+static void p_workload(unsigned rounds)
+{
+    (void)rounds;
+    p_inpos = 0;
+    p_ret += (unsigned long)paste_prod_main(3, p_v1);
+}
+""" % (4096, _arr(PASTE_IN)), [])
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
+        'tr': ['t_len', 't_writes', 't_reads', 't_ret', 't_out'],
+        'cut': ['c_len', 'c_writes', 'c_reads', 'c_ret', 'c_out'],
+        'paste': ['p_len', 'p_writes', 'p_reads', 'p_ret', 'p_out'],
         'tac': ['t_len', 't_writes', 't_ret', 't_out'],
         'base64': ['b_len', 'b_writes', 'b_ret', 'b_out'],
         'rgrep': ['g_len', 'g_writes', 'g_ret', 'g_out'],
@@ -2802,6 +2952,7 @@ static void p_workload(unsigned rounds)
 """, [])
 
 DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
+             'c_out': 8192, 'p_out': 4096,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
              'q_out': 4096, 'x_out': 8192, 'r_out': 4096, 'c_out': 8192,
@@ -2882,6 +3033,7 @@ def run(binary, tool, tmp):
 
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
+             'tr', 'cut', 'paste',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
              'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall', 'unzx02',
              'fatcp', 'dos33cp', 'pdcp', 'who', 'lsslot', 'tar', 'fsck',
@@ -2923,6 +3075,8 @@ def main():
                                 'k_writes', 'm_writes', 'm_reads', 'e_writes',
                                 'p_writes', 'w_writes', 'w_reads', 'z_puts', 'a_writes',
                                 'a_reads', 'o_writes', 'o_reads', 'y_writes',
+                                't_reads', 'c_writes', 'c_reads',
+                                'p_writes', 'p_reads',
                                 'y_reads', 'u_writes', 'u_reads', 'l_writes',
                                 'l_reads', 'tt_reads', 'tt_writes',
                                 'fk_zreads', 'p_kills'))

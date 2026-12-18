@@ -737,6 +737,8 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 
 # Unified Unix usability image: patched maux kernel + sbase ports + msh + native Unix utilities
 MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi ed
+# A2-1816 (ported from A2-1757/A2-1771 native text-pipeline line)
+MAUX_UNIX_APPS += tr cut paste
 MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
 maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
 $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk
