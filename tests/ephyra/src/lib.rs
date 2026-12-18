@@ -175,3 +175,5 @@ pub mod wave17_oz_sweep;
 pub mod msh_bigscript;
 pub mod msh_unified;
 pub mod stream_tools;
+pub mod service_heap;
+pub mod native_text_tools;

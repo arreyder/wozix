@@ -25,6 +25,8 @@
 //   e2e -> wpu_e2e_predictive_offload_contract
 //   muh -> msh_unified_headroom_prefix_contract   (A2-1765; Mpe is ROCK-160)
 //   stc -> stream_tools_cmp_strings_comm_cycle_contract (A2-1765)
+//   shg -> service_heap_guard_and_reclaim_contract (A2-1776)
+//   nst -> native_sbase_text_tools_cycle_contract (A2-1776)
 // --------------------------------------------------------------------------
 
 use ephyra::{GenExt, Source};
@@ -26709,3 +26711,141 @@ fn mutate_stc(c: &StcCase, g: &mut Source) -> StcCase {
 }
 pub fn stc_gen() -> impl ephyra::Gen<Value = StcCase> { gen_stc.with_shrink(shrink_stc).with_mutate(mutate_stc).boxed() }
 pub fn stc_shrink_candidates(c: &StcCase) -> Vec<StcCase> { let mut v = Vec::new(); let _ = shrink_stc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const SHG_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShgInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl ShgInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShgCase { pub inputs: Vec<ShgInput> }
+impl ShgCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > SHG_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                1 | 2 => { if i.p0 > 2 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                3 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                4 | 5 => { if i.p0 > 0 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn shg_witness_inputs() -> Vec<ShgInput> {
+    let mut v = Vec::new();
+    for p0 in 0..4u32 { v.push(ShgInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(ShgInput::new(1, p0, 0, 0, 0)); v.push(ShgInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { v.push(ShgInput::new(3, p0, 0, 0, 0)); }
+    v.push(ShgInput::new(4, 0, 0, 0, 0));
+    v.push(ShgInput::new(5, 0, 0, 0, 0));
+    v
+}
+fn shg_input(g: &mut Source) -> ShgInput {
+    let k = g.int(0u32..6) as u8;
+    match k {
+        0 => ShgInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        1 | 2 => ShgInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        3 => ShgInput::new(k, g.int(0u32..=5), 0, 0, 0),
+        _ => ShgInput::new(k, 0, 0, 0, 0),
+    }
+}
+fn gen_shg(g: &mut Source) -> ShgCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = shg_witness_inputs(); } else {
+        let n = g.int(1u32..=SHG_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(shg_input(g)); }
+    }
+    inputs.truncate(SHG_MAX_INPUTS);
+    let c = ShgCase { inputs };
+    if c.in_support() { c } else { ShgCase { inputs: shg_witness_inputs() } }
+}
+fn shrink_shg(c: &ShgCase, visitor: &mut dyn FnMut(ShgCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: ShgCase, visitor: &mut dyn FnMut(ShgCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_shg(c: &ShgCase, g: &mut Source) -> ShgCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = shg_input(g); }
+    else if m.inputs.len() < SHG_MAX_INPUTS { m.inputs.push(shg_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn shg_gen() -> impl ephyra::Gen<Value = ShgCase> { gen_shg.with_shrink(shrink_shg).with_mutate(mutate_shg).boxed() }
+pub fn shg_shrink_candidates(c: &ShgCase) -> Vec<ShgCase> { let mut v = Vec::new(); let _ = shrink_shg(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const NST_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NstInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl NstInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NstCase { pub inputs: Vec<NstInput> }
+impl NstCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > NST_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            match i.kind {
+                0 | 1 => { if i.p0 > 3 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                2 | 3 | 4 | 5 => { if i.p0 > 2 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                6 => { if i.p0 > 5 || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; } }
+                _ => return false,
+            }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64 + i.p1 as u64).sum::<u64>() }
+}
+pub fn nst_witness_inputs() -> Vec<NstInput> {
+    let mut v = Vec::new();
+    for p0 in 0..4u32 { v.push(NstInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..4u32 { v.push(NstInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(NstInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(NstInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(NstInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(NstInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..6u32 { v.push(NstInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn nst_input(g: &mut Source) -> NstInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 | 1 => NstInput::new(k, g.int(0u32..=3), 0, 0, 0),
+        2 | 3 | 4 | 5 => NstInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => NstInput::new(k, g.int(0u32..=5), 0, 0, 0),
+    }
+}
+fn gen_nst(g: &mut Source) -> NstCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = nst_witness_inputs(); } else {
+        let n = g.int(1u32..=NST_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(nst_input(g)); }
+    }
+    inputs.truncate(NST_MAX_INPUTS);
+    let c = NstCase { inputs };
+    if c.in_support() { c } else { NstCase { inputs: nst_witness_inputs() } }
+}
+fn shrink_nst(c: &NstCase, visitor: &mut dyn FnMut(NstCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: NstCase, visitor: &mut dyn FnMut(NstCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_nst(c: &NstCase, g: &mut Source) -> NstCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = nst_input(g); }
+    else if m.inputs.len() < NST_MAX_INPUTS { m.inputs.push(nst_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn nst_gen() -> impl ephyra::Gen<Value = NstCase> { gen_nst.with_shrink(shrink_nst).with_mutate(mutate_nst).boxed() }
+pub fn nst_shrink_candidates(c: &NstCase) -> Vec<NstCase> { let mut v = Vec::new(); let _ = shrink_nst(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

@@ -145,6 +145,8 @@ use crate::case::{
     Bs4Case, bs4_gen,
     MuhCase, muh_gen,
     StcCase, stc_gen,
+    ShgCase, shg_gen,
+    NstCase, nst_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2143,6 +2145,8 @@ find_arms! {
     "msh_bigscript_4k_buffer_contract" => bs4_gen(), Bs4Case, crate::msh_bigscript::run_bs4_clean;
     "msh_unified_headroom_prefix_contract" => muh_gen(), MuhCase, crate::msh_unified::run_muh_clean;
     "stream_tools_cmp_strings_comm_cycle_contract" => stc_gen(), StcCase, crate::stream_tools::run_stc_clean;
+    "service_heap_guard_and_reclaim_contract" => shg_gen(), ShgCase, crate::service_heap::run_shg_clean;
+    "native_sbase_text_tools_cycle_contract" => nst_gen(), NstCase, crate::native_text_tools::run_nst_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4901,7 +4905,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 165] = [
+const SLICES: [(&str, SliceFn); 167] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5067,6 +5071,8 @@ const SLICES: [(&str, SliceFn); 165] = [
     ("msh_bigscript_4k_buffer_contract", run_bs4_slice),
     ("msh_unified_headroom_prefix_contract", run_muh_slice),
     ("stream_tools_cmp_strings_comm_cycle_contract", run_stc_slice),
+    ("service_heap_guard_and_reclaim_contract", run_shg_slice),
+    ("native_sbase_text_tools_cycle_contract", run_nst_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -11110,6 +11116,92 @@ fn run_stc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("stream_tools_cmp_strings_comm_cycle_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_shg_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<ShgCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_service_heap_guard_and_reclaim_contract", seed, budget), shg_gen(), |case: ShgCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("shg_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::service_heap::run_shg_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::service_heap::shg_witness_case());
+    let modes = crate::service_heap::SHG_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::service_heap::run_shg(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::service_heap::run_shg(c, crate::service_heap::ShgMut::Clean),
+            crate::service_heap::run_shg(c, crate::service_heap::ShgMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("service_heap_guard_and_reclaim_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_nst_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<NstCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_native_sbase_text_tools_cycle_contract", seed, budget), nst_gen(), |case: NstCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("nst_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::native_text_tools::run_nst_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::native_text_tools::nst_witness_case());
+    let modes = crate::native_text_tools::NST_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::native_text_tools::run_nst(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::native_text_tools::run_nst(c, crate::native_text_tools::NstMut::Clean),
+            crate::native_text_tools::run_nst(c, crate::native_text_tools::NstMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("native_sbase_text_tools_cycle_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_wsu_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
