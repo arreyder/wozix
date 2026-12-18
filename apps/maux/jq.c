@@ -94,6 +94,17 @@ static int run_file(const char *path, const char *filter, int raw, int pretty)
         len += (unsigned)r;
     }
     close(fd);
+    {
+        /* A2-1658: a guest file is maux text (bit 7 set, CR line ends);
+         * stdin arrives already folded by rw.c, a FILE operand did not --
+         * that, not the heap, was the "jq: bad value" on `jq . FILE`.
+         * Fold the same way; plain-ASCII files pass unchanged. */
+        unsigned i;
+        for (i = 0; i < len; ++i) {
+            uint8_t c = (uint8_t)(g_in[i] & 0x7F);
+            g_in[i] = c == 0x0D ? '\n' : c;
+        }
+    }
     if (!len) {
         fprintf(stderr, "jq: empty input\n");
         return 1;
