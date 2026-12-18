@@ -106,11 +106,12 @@ fn build(mode: WmxMut) -> Result<WmxBuild, String> {
         cap_input_bit: dec_after(&modh, "#define WPU_CAP_INPUT_LEN (1u << "),
         gate_begin_max: bridge.contains("if (in_len > WPU_BRIDGE_EXEC_MAX || out_len > WPU_BRIDGE_EXEC_OUT_MAX)"),
         gate_begin_ceiling: bridge.contains("|| in_len > hdr.mem_ceiling)"),
-        gate_begin_state: {
-            let start = bridge.find("static int on_exec_begin").unwrap_or(0);
-            let end = bridge[start..].find("static int on_exec_chunk").map(|i| start + i).unwrap_or(bridge.len());
-            bridge[start..end].contains("if (b->loading || b->exec_staging)")
-        },
+        gate_begin_state: crate::probe_window::routine_window_contains(
+            &bridge,
+            "static int on_exec_begin",
+            "static int on_exec_chunk",
+            "if (b->loading || b->exec_staging)",
+        ),
         gate_chunk_len: bridge.contains("if (len < 3u || len > 2u + WPU_BRIDGE_EXEC_CHUNK_MAX)"),
         gate_chunk_offset: bridge.contains("if ((uint32_t)off != b->exec_got)"),
         gate_chunk_past: bridge.contains("if ((uint32_t)off + (uint32_t)n > b->exec_in_len)"),

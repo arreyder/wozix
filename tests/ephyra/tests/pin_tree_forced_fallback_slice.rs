@@ -75,6 +75,7 @@ fn forced_fallback_resolves_every_pinned_slice() {
     check("wpu_trace_wsp_and_wpuctl_contract", a2::wpu_trace_wsp_and_wpuctl::wtw_tree(), a2::wpu_trace_wsp_and_wpuctl::wtw_pins);
     check("wpu_pack_and_slots_contract", a2::wpu_pack_and_slots::wps_tree(), a2::wpu_pack_and_slots::wps_pins);
     check("wpu_multiframe_exec_contract", a2::wpu_multiframe_exec::wmx_tree(), a2::wpu_multiframe_exec::wmx_pins);
+    check("a2mux_phase34_lifecycle_and_geom_contract", a2::a2mux_phase34_lifecycle_and_geom::am4_tree(), a2::a2mux_phase34_lifecycle_and_geom::am4_pins);
     check("dmf", a2::dmf::dmf_tree(), a2::dmf::dmf_pins);
     check("dirty_cycle", a2::dirty_cycle::dc_tree(), a2::dirty_cycle::dc_pins);
     check("a2boot_select", a2::a2boot_select::ab_tree(), a2::a2boot_select::ab_pins);

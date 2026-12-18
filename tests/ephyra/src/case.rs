@@ -23552,3 +23552,56 @@ fn mutate_wmx(c: &WmxCase, g: &mut Source) -> WmxCase {
 pub fn wmx_gen() -> impl ephyra::Gen<Value = WmxCase> { gen_wmx.with_shrink(shrink_wmx).with_mutate(mutate_wmx).boxed() }
 pub fn wmx_shrink_candidates(c: &WmxCase) -> Vec<WmxCase> { let mut v = Vec::new(); let _ = shrink_wmx(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
+/// Upper bound on inputs per `Am4Case` (ROCK-123, A2-1605).
+pub const AM4_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Am4Input { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl Am4Input { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Am4Case { pub inputs: Vec<Am4Input> }
+impl Am4Case {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > AM4_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn am4_witness_inputs() -> Vec<Am4Input> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(Am4Input::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn am4_input(g: &mut Source) -> Am4Input { let k = g.int(0u32..4) as u8; Am4Input::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_am4(g: &mut Source) -> Am4Case {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = am4_witness_inputs(); } else {
+        let n = g.int(1u32..=AM4_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(am4_input(g)); }
+    }
+    inputs.truncate(AM4_MAX_INPUTS);
+    let c = Am4Case { inputs };
+    if c.in_support() { c } else { Am4Case { inputs: am4_witness_inputs() } }
+}
+fn shrink_am4(c: &Am4Case, visitor: &mut dyn FnMut(Am4Case) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: Am4Case, visitor: &mut dyn FnMut(Am4Case) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_am4(c: &Am4Case, g: &mut Source) -> Am4Case {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = am4_input(g); }
+    else if m.inputs.len() < AM4_MAX_INPUTS { m.inputs.push(am4_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn am4_gen() -> impl ephyra::Gen<Value = Am4Case> { gen_am4.with_shrink(shrink_am4).with_mutate(mutate_am4).boxed() }
+pub fn am4_shrink_candidates(c: &Am4Case) -> Vec<Am4Case> { let mut v = Vec::new(); let _ = shrink_am4(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+

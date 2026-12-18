@@ -2470,3 +2470,15 @@ spellings. All 82 slices pass `campaign --smoke` with the switch on.
   compatibility, `WPU_HOST_INPUT_LEN` (6) / `WPU_CAP_INPUT_LEN` (bit 5),
   and the wpuctl 248/249 single-vs-staged boundary with >4096 refusal.
   12 mutants.
+
+## A2-1605 slice (`a2mux_phase34_lifecycle_and_geom_contract` ROCK-123)
+
+- **`a2mux_phase34_lifecycle_and_geom_contract` (`src/a2mux_phase34_lifecycle_and_geom.rs`)**:
+  pins A2-1600 (`37aef2c4`) `apps/maux/a2mux.c` + `a2mux_core.h` +
+  `a2mux_session.h` + `scripts/test-a2mux-mame.sh`: child env
+  `TERM=vt100`/`COLUMNS`/`LINES` with inherited values dropped, dynamic
+  geometry clamped 40..200 x 12..80 (80x24 fallback, first-attach
+  window 0), `A2MUX2` record + 8+2 attach handshake, bounded `^A ,`
+  titles (15 chars), `ls` geometry summary, `kill` SIGTERM, stale reap,
+  `^A ?` help. Probes use the shared `probe_window` routine-window
+  helper. 12 mutants.
