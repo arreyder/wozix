@@ -23711,3 +23711,109 @@ fn mutate_am5(c: &Am5Case, g: &mut Source) -> Am5Case {
 pub fn am5_gen() -> impl ephyra::Gen<Value = Am5Case> { gen_am5.with_shrink(shrink_am5).with_mutate(mutate_am5).boxed() }
 pub fn am5_shrink_candidates(c: &Am5Case) -> Vec<Am5Case> { let mut v = Vec::new(); let _ = shrink_am5(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
 
+/// ROCK-126 (A2-1615) PIC case.
+pub const PIC_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PicInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl PicInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PicCase { pub inputs: Vec<PicInput> }
+impl PicCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > PIC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn pic_witness_inputs() -> Vec<PicInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(PicInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn pic_input(g: &mut Source) -> PicInput { let k = g.int(0u32..4) as u8; PicInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_pic(g: &mut Source) -> PicCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = pic_witness_inputs(); } else {
+        let n = g.int(1u32..=PIC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(pic_input(g)); }
+    }
+    inputs.truncate(PIC_MAX_INPUTS);
+    let c = PicCase { inputs };
+    if c.in_support() { c } else { PicCase { inputs: pic_witness_inputs() } }
+}
+fn shrink_pic(c: &PicCase, visitor: &mut dyn FnMut(PicCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: PicCase, visitor: &mut dyn FnMut(PicCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_pic(c: &PicCase, g: &mut Source) -> PicCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = pic_input(g); }
+    else if m.inputs.len() < PIC_MAX_INPUTS { m.inputs.push(pic_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn pic_gen() -> impl ephyra::Gen<Value = PicCase> { gen_pic.with_shrink(shrink_pic).with_mutate(mutate_pic).boxed() }
+pub fn pic_shrink_candidates(c: &PicCase) -> Vec<PicCase> { let mut v = Vec::new(); let _ = shrink_pic(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+/// ROCK-127 (A2-1615) RLE case.
+pub const RLE_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RleInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32, pub p4: u32, pub p5: u32, pub p6: u32, pub p7: u32 }
+impl RleInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32) -> Self { Self { kind, p0, p1, p2, p3, p4, p5, p6, p7 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RleCase { pub inputs: Vec<RleInput> }
+impl RleCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > RLE_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            if i.kind > 3 || [i.p1,i.p2,i.p3,i.p4,i.p5,i.p6,i.p7].iter().any(|v| *v != 0) { return false; }
+            if i.p0 > 5 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + (i.p0 > 0) as u64 + i.p0 as u64).sum::<u64>() }
+}
+pub fn rle_witness_inputs() -> Vec<RleInput> {
+    let mut v = Vec::new();
+    for k in 0..4u8 { for p0 in 0..=5u32 { v.push(RleInput::new(k, p0, 0,0,0,0,0,0,0)); } }
+    v
+}
+fn rle_input(g: &mut Source) -> RleInput { let k = g.int(0u32..4) as u8; RleInput::new(k, g.int(0u32..=5), 0,0,0,0,0,0,0) }
+fn gen_rle(g: &mut Source) -> RleCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = rle_witness_inputs(); } else {
+        let n = g.int(1u32..=RLE_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(rle_input(g)); }
+    }
+    inputs.truncate(RLE_MAX_INPUTS);
+    let c = RleCase { inputs };
+    if c.in_support() { c } else { RleCase { inputs: rle_witness_inputs() } }
+}
+fn shrink_rle(c: &RleCase, visitor: &mut dyn FnMut(RleCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: RleCase, visitor: &mut dyn FnMut(RleCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_rle(c: &RleCase, g: &mut Source) -> RleCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = rle_input(g); }
+    else if m.inputs.len() < RLE_MAX_INPUTS { m.inputs.push(rle_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn rle_gen() -> impl ephyra::Gen<Value = RleCase> { gen_rle.with_shrink(shrink_rle).with_mutate(mutate_rle).boxed() }
+pub fn rle_shrink_candidates(c: &RleCase) -> Vec<RleCase> { let mut v = Vec::new(); let _ = shrink_rle(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
