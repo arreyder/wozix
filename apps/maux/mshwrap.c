@@ -49,6 +49,20 @@ extern char **environ;
 /* SYS_FDSTAT wrapper (sdk/maux/common/fdstat.c); not in a public header. */
 extern int maux_fdstat(int fd);
 
+/* A2-1606: the console's ^C sweep signals the *console* foreground row, so a
+ * relay that owns the console must declare itself there or ^C evaporates.
+ * On SIGINT the relay forwards the ^C byte into its PTY master: the kernel's
+ * PTY arm then signals the foreground job the real shell declared on that
+ * pair (the child the user is watching). No kernel change needed. */
+static volatile sig_atomic_t got_int;
+static unsigned char fg_job[4];      /* SYS_TCSETFG: count + pids */
+
+static void mw_sigint(int sig)
+{
+    (void)sig;
+    got_int = 1;
+}
+
 static const char *mw_env(const char *name)
 {
     unsigned n = 0;
@@ -231,6 +245,11 @@ int main(int argc, char **argv)
         if (tcsetattr(0, TCSANOW, &raw) == 0)
             have_tty = 1;
     }
+    /* Declare the relay as the console's foreground job and forward ^C. */
+    fg_job[0] = 1;
+    fg_job[1] = (unsigned char)getpid();
+    (void)maux_syscall(17, fg_job);
+    signal(SIGINT, mw_sigint);
 
     last_key = mw_now();
     memset(&pr, 0, sizeof pr);
@@ -239,6 +258,12 @@ int main(int argc, char **argv)
         unsigned long now = mw_now();
         unsigned long deadline = 0;
         int r;
+
+        if (got_int) {
+            got_int = 0;
+            if (mw_write_all(master, "\003", 1) < 0)
+                break;              /* ^C into the relay PTY */
+        }
 
         /* Reap-check without blocking; a dead shell ends the relay. */
         {
@@ -321,6 +346,12 @@ int main(int argc, char **argv)
 
     if (have_tty)
         (void)tcsetattr(0, TCSANOW, &orig);
+    /* Release the console foreground row (count 0 clears it). */
+    {
+        static unsigned char clear[4];
+
+        (void)maux_syscall(17, clear);
+    }
     (void)kill(pid, SIGHUP);
     {
         int st;

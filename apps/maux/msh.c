@@ -703,11 +703,22 @@ static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
     if (pid == 0) {
         char *cp = xstrndup(cmd, len);
         close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);
-        is_tty = 0; _exit(eval_str_top(cp));
+        /* A2-1606: keep is_tty (do not clear it) so this child declares the
+         * job IT spawns -- x=$(sleep 3000) -- on the relay PTY.  ^C then kills
+         * that job, the child returns, and the pipe EOFs instead of hanging
+         * on a grandchild that still holds the write end.  A ^C that set
+         * `returning` exits 128 so the parent drops the rest of the line. */
+        {
+            int crc = eval_str_top(cp);
+
+            _exit(returning ? 128 : crc);
+        }
     }
     fg_job(pid);                        /* ^C while we read its output */
     close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);
     subst_rc = wait_one(pid);
+    if (subst_rc == 128)
+        returning = 1;              /* A2-1606: ^C inside $( ): drop the line */
     subst_dirty = 1;
     last_rc = subst_rc;
     n = (u16)strlen(res); while (n > 0 && res[n - 1] == '\n') res[--n] = 0;

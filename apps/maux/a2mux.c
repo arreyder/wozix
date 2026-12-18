@@ -44,6 +44,19 @@
 #include "a2mux_core.h"
 #include "pty_relay_core.h"
 
+/* A2-1606: the console's ^C sweep now reaches the relayed shell (mshwrap
+ * declares itself on the console), and the kernel's PTY arm signals the
+ * foreground job the shell declared -- a2mux itself.  Catch it and forward
+ * the ^C byte into the ACTIVE window, so the window shell's declared job is
+ * the one interrupted (and a2mux survives). */
+static volatile sig_atomic_t got_int;
+
+static void a2mux_sigint(int sig)
+{
+    (void)sig;
+    got_int = 1;
+}
+
 extern char **environ;
 
 #define A2MUX_DEFAULT_PREFIX 0x01       /* ^A */
@@ -403,6 +416,7 @@ int main(int argc, char **argv)
     a2mux_init(&core, prefix);
     build_child_env();
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, a2mux_sigint);
     signal(SIGTERM, on_stop);
     signal(SIGHUP, on_stop);
 
@@ -423,6 +437,13 @@ int main(int argc, char **argv)
         int fd_index[1 + A2MUX_MAXWIN];
         nfds_t np = 0;
         int r, k;
+
+        if (got_int) {
+            got_int = 0;
+            if (core.active >= 0 && core.alive[core.active])
+                (void)write_all(wins[core.active].master,
+                                (const unsigned char *)"\003", 1);
+        }
 
         pfds[np].fd = 0;
         pfds[np].events = POLLIN;
