@@ -22,10 +22,19 @@
 
 #define WP_HISTORY 3
 #define WP_QUEUE_DEPTH 8
+/* A2-1890: the firmware target overrides these two so its static context
+ * is sized for the capacity it actually inits (32) and for the 15-byte
+ * a2tr symbol families; the host tools/gates keep the 64/40 defaults. */
+#ifndef WP_MAX_CAPACITY
 #define WP_MAX_CAPACITY 64
+#endif
 #define WP_MAX_SYMS 8
+#ifndef WP_MAX_STR
 #define WP_MAX_STR 384
+#endif
+#ifndef WP_STR_LEN
 #define WP_STR_LEN 40
+#endif
 #define WP_MAX_STEPS 512
 #define WP_MAX_WORKLOADS 16
 #define WP_MAX_SERVED 64

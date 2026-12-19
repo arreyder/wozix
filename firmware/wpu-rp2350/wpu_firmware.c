@@ -43,6 +43,15 @@ static wpu_mmio_t wpu_window;
 #if defined(WPU_GH20_PREDICT) && WPU_GH20_PREDICT
 #include "wpu_gh20_predict.h"
 
+/* A2-1890: the target sizes the core tables for this context, so the
+ * inits and the interned a2tr symbol families must fit at compile time. */
+#if WP_STR_LEN < 15
+#error "WPU GH20 slot glue needs WP_STR_LEN >= 15 (a2tr-addr: + 4 hex)"
+#endif
+#if WP_MAX_CAPACITY < 32
+#error "WPU GH20 slot glue inits the predictor at capacity 32"
+#endif
+
 /*: watched passive-bus window (matches the A2-1876 capture window). */
 #define WPU_GH20_WINDOW_LO 0xC000u
 #define WPU_GH20_WINDOW_HI 0xC0FFu

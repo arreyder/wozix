@@ -6,7 +6,14 @@
 # rows that the A2-1879 direct-port test asserts.  Plain + ASan/UBSan,
 # x2 runs each.
 #
+# A2-1890 adds the predictor-ON `.uf2` budget gate: cross-build ON/OFF
+# (when the Pico SDK and arm-none-eabi-gcc are present; SKIP otherwise),
+# assert OFF byte-identity vs the A2-1882 baseline hash and the ON
+# text/bss ceilings, and compute the GH20 worst-case stack with the
+# vendored tools/a2stack.py over -fcallgraph-info=su data.
+#
 #   scripts/test-a21888-glue-replay.sh
+#   A2_SKIP_UF2_BUDGET=1 scripts/test-a21888-glue-replay.sh
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -65,6 +72,14 @@ gcc -std=c99 -O2 -Wall -Wextra -Werror $DEF $INC $SRC \
 build/a21888-glue-replay "$CAP"
 build/a21888-glue-replay "$CAP"
 
+echo "== A2-1888: target-config interning variant (WP_STR_LEN=16) =="
+# A2-1890: the firmware build sizes the pool slots at 16 bytes; the same
+# 6 configs must stay decision-identical with the shorter slots.
+# shellcheck disable=SC2086
+gcc -std=c99 -O2 -Wall -Wextra -Werror $DEF $INC -DWP_STR_LEN=16 $SRC \
+    -o build/a21888-glue-replay-len16 -lm
+build/a21888-glue-replay-len16 "$CAP"
+
 echo "== A2-1888: glue replay (ASan/UBSan x2) =="
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
 # shellcheck disable=SC2086
@@ -73,4 +88,72 @@ gcc -std=c99 -O1 -g -Wall -Wextra -Werror $SAN $DEF $INC $SRC \
 build/a21888-glue-replay-asan "$CAP"
 build/a21888-glue-replay-asan "$CAP"
 
-echo "test-a21888-glue-replay: PASS (plain + ASan/UBSan x2)"
+echo "== A2-1888: predictor-ON uf2 size/stack budget (CROSS-BUILD) =="
+# A2-1890 ceilings, measured on this branch after the size pass.
+A21888_OFF_SHA256=b889ba785572b7b0ae54177fe31be4f8ff7ae1d3bede7826d07b8b81532b1e31
+A21888_ON_TEXT_MAX=40992
+A21888_ON_BSS_MAX=103104
+A21888_ON_STACK_MAX=768
+PICO_SDK_PATH=${PICO_SDK_PATH:-~/wozix/tools/pico-sdk-2.1.1}
+if [ "${A2_SKIP_UF2_BUDGET:-0}" = "1" ]; then
+    echo "uf2 budget gate: SKIP (A2_SKIP_UF2_BUDGET=1)"
+elif command -v arm-none-eabi-gcc >/dev/null 2>&1 && \
+     command -v cmake >/dev/null 2>&1 && [ -d "$PICO_SDK_PATH" ]; then
+    UB=build/a21890-uf2-gate
+    rm -rf "$UB"
+    mkdir -p "$UB"
+    make -C firmware/wpu-rp2350 pico PICO_SDK_PATH="$PICO_SDK_PATH" \
+        WPU_GH20_PREDICT=OFF > "$UB/off-build.log" 2>&1 || {
+        echo "FAIL uf2 OFF build"; exit 1; }
+    UF2=firmware/wpu-rp2350/build/pico/wpu-rp2350-firmware.uf2
+    OFF_HASH=$(sha256sum "$UF2" | awk '{print $1}')
+    if [ "$OFF_HASH" != "$A21888_OFF_SHA256" ]; then
+        echo "FAIL uf2 OFF byte-identity: $OFF_HASH != $A21888_OFF_SHA256"
+        exit 1
+    fi
+    echo "   OFF uf2 byte-identical to the A2-1882 baseline"
+    make -C firmware/wpu-rp2350 pico PICO_SDK_PATH="$PICO_SDK_PATH" \
+        WPU_GH20_PREDICT=ON > "$UB/on-build.log" 2>&1 || {
+        echo "FAIL uf2 ON build"; exit 1; }
+    ON_ELF=firmware/wpu-rp2350/build/pico/wpu-rp2350-firmware.elf
+    ON_TEXT=$(arm-none-eabi-size "$ON_ELF" | tail -1 | awk '{print $1}')
+    ON_BSS=$(arm-none-eabi-size "$ON_ELF" | tail -1 | awk '{print $3}')
+    if [ "$ON_TEXT" -gt "$A21888_ON_TEXT_MAX" ] || \
+       [ "$ON_BSS" -gt "$A21888_ON_BSS_MAX" ]; then
+        echo "FAIL uf2 ON budget: text=$ON_TEXT (max $A21888_ON_TEXT_MAX)"
+        echo "                     bss=$ON_BSS (max $A21888_ON_BSS_MAX)"
+        exit 1
+    fi
+    echo "   ON text=$ON_TEXT / bss=$ON_BSS (ceilings $A21888_ON_TEXT_MAX / $A21888_ON_BSS_MAX)"
+    FLAGS_FILE=firmware/wpu-rp2350/build/pico/CMakeFiles/wpu-rp2350-firmware.dir/flags.make
+    # Drop the quoted metadata defines (PICO_PROGRAM_NAME=...): they only
+    # become string literals and the unquoted split would warn.
+    C_DEFINES=$(sed -n 's/^C_DEFINES = //p' "$FLAGS_FILE" |
+        tr ' ' '\n' | grep -v '"' | tr '\n' ' ')
+    C_INCLUDES=$(sed -n 's/^C_INCLUDES = //p' "$FLAGS_FILE")
+    C_FLAGS=$(sed -n 's/^C_FLAGS = //p' "$FLAGS_FILE")
+    CI="$UB/ci"
+    mkdir -p "$CI"
+    for f in tools/wpu-predictor/wpu_predictor.c \
+             firmware/wpu-rp2350/wpu_gh20_predict.c \
+             firmware/wpu-rp2350/wpu_firmware.c; do
+        ( cd "$CI" && \
+          # shellcheck disable=SC2086
+          arm-none-eabi-gcc $C_DEFINES $C_INCLUDES $C_FLAGS -Os \
+              -fcallgraph-info=su -c "$ROOT/$f" \
+              -o "$(basename "$f" .c).o" ) || {
+            echo "FAIL GH20 stack compile: $f"; exit 1; }
+    done
+    STACK=$(python3 tools/a2stack.py "$CI" -- \
+        wpu_bus_write wpu_bus_read wpu_gh20_watch |
+        awk '{ if ($2 + 0 > m) m = $2 + 0 } END { print m + 0 }')
+    if [ "$STACK" -gt "$A21888_ON_STACK_MAX" ]; then
+        echo "FAIL GH20 worst-case stack: $STACK B > $A21888_ON_STACK_MAX B"
+        exit 1
+    fi
+    echo "   GH20 worst-case stack: $STACK B (ceiling $A21888_ON_STACK_MAX B)"
+else
+    echo "uf2 budget gate: SKIP (arm-none-eabi-gcc/cmake/pico-sdk not found)"
+fi
+
+echo "test-a21888-glue-replay: PASS (plain + ASan/UBSan x2 + uf2 budget)"

@@ -64,17 +64,28 @@ target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
 
 # A2-1882: optional GH20 predictor in the real slot submit path.
 if (WPU_GH20_PREDICT)
-    target_sources(wpu-rp2350-firmware PRIVATE
-        ../wpu_mmio.c
-        ../wpu_firmware.c
-        ../wpu_gh20_predict.c
-        ../../../tools/wpu-predictor/wpu_predictor.c)
+    set(WPU_GH20_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_mmio.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_firmware.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_gh20_predict.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/wpu-predictor/wpu_predictor.c)
+    target_sources(wpu-rp2350-firmware PRIVATE ${WPU_GH20_SOURCES})
     target_include_directories(wpu-rp2350-firmware PRIVATE
         ..
         ../../../tools/wpu-predictor)
+    # A2-1882/A2-1888: link the flag-gated port.
+    # A2-1890 size budget: the slot glue inits the port at capacity 32 and
+    # interns only the 15-byte a2tr symbol families, so the target sizes
+    # its core tables for that (WP_MAX_CAPACITY=32, WP_STR_LEN=16) and the
+    # added sources are size-optimised (target Release is -O3).  The host
+    # gates build the same sources with the default 64/40 and must remain
+    # decision-identical.
     target_compile_definitions(wpu-rp2350-firmware PRIVATE
         WPU_GH20_PREDICT=1 WPU_RP2350=1
-        WP_FREESTANDING=1 WP_FREESTANDING_NO_SHIMS=1)
+        WP_FREESTANDING=1 WP_FREESTANDING_NO_SHIMS=1
+        WP_MAX_CAPACITY=32 WP_STR_LEN=16)
+    set_source_files_properties(${WPU_GH20_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-Os")
 endif()
 
 # The slot bus decoder is bench bring-up work: it feeds wpu_proto_feed() from
