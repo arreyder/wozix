@@ -44,13 +44,14 @@ GUEST_TEST := test/test_a2fpga_tap_guest.c
 
 # A2-1891 (GitHub #18 Phase 5) positive-path parity + seed-sweep gate.
 PARITY_TEST := test/test_a21891_host.c
-PARITY_HDR  := test/a21891_trace.h
+PARITY_HDR  := test/a21891_trace.h test/a21891_overflow_trace.h
 PARITY_VEC  := test/a21891_vectors.txt
+PARITY_OVF_VEC := test/a21891_overflow_vectors.txt
 
 # A2-1886 (GitHub #18 Phase 4) synthesis fit gate + P&R/timing probe.
 SYNTH_GATE := test/check_synth_stat.py
 PAR_GATE   := test/check_par_fmax.py
-PAR_SEEDS  ?= 5
+PAR_SEEDS  ?= 8
 PAR_MIN_MHZ ?= 108
 YOSYS   ?= $(shell command -v yosys 2>/dev/null)
 NEXTPNR ?= $(shell command -v nextpnr-himbaechel-gowin 2>/dev/null)
@@ -112,7 +113,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr clean
+.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean
 
 all: test
 
@@ -123,7 +124,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_a2tapctl_host build/test_a2tapctl_e2e \
       build/test_a21891_host \
       build/test_proactive build/test_proactive_sdk \
-      build/test_proactive_trace_parity
+      build/test_proactive_trace_parity build/test_a2fpga_coproc_window
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -142,11 +143,15 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_proactive
 	./build/test_proactive_sdk
 	./build/test_proactive_trace_parity
+	./build/test_a2fpga_coproc_window
 	sh test/check_gh18.sh
 	python3 -I -B $(SYNTH_GATE) --selftest
 	python3 -I -B $(PAR_GATE) --selftest
 	sh test/check-gowin-fit-selftest.sh
 	sh test/check-gowin-timing-selftest.sh
+	sh test/run_rtl_tb.sh --selftest
+	python3 -I -B test/check-probe-labels.py
+	sh test/check-fullcard-timing.sh --selftest
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
@@ -158,7 +163,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_a2tapctl_host_asan build/test_a2tapctl_e2e_asan \
            build/test_a21891_host_asan \
            build/test_proactive_asan \
-           build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan
+           build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan \
+           build/test_a2fpga_coproc_window_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -177,6 +183,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_sdk_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_trace_parity_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2fpga_coproc_window_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # A2-1891 positive-path parity gate: the committed a2tapctl CLI against
@@ -185,6 +192,12 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 # outputs must be byte-identical.
 parity-gate:
 	sh ../../scripts/test-a21891-parity.sh
+
+# A2-1903: GitHub #18 closeout -- run the full #18 gate set twice and
+# assert the normalized outputs are byte-identical, then print the
+# canonical digest (test/run_gh18_closeout.sh).
+gh18-closeout:
+	sh test/run_gh18_closeout.sh
 
 # A2-1862 cross-validation gate: reproducibility x2 (plain + ASan/UBSan),
 # golden-vector determinism + replay, retained-corpus byte-identical
@@ -208,6 +221,7 @@ synth-gate:
 # $(PAR_MIN_MHZ) MHz (2x the 54 MHz clk_logic constraint).
 par-gate:
 	mkdir -p build/synth
+	@echo "par-gate: NON-DEPLOYABLE-PROBE (standalone LFSR probe; not full-card a2fpga_core timing; never flash)"
 	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
 	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tap_pnr_top.v; hierarchy -top tap_pnr_top; synth_gowin -family gw2a -top tap_pnr_top -json build/synth/tap_pnr_top.json; stat" > build/synth/tap_pnr_top-synth.log 2>&1 || exit 1; \
 	  rm -f build/synth/par-seed-*.log; \
@@ -215,6 +229,10 @@ par-gate:
 	    $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/tap_pnr_top.cst --json build/synth/tap_pnr_top.json --write build/synth/tap_pnr_seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/tap_pnr_seed$$s-report.json > build/synth/par-seed-$$s.log 2>&1 || exit 1; \
 	    grep -E "Max frequency" build/synth/par-seed-$$s.log | tail -1; \
 	  done; \
+	  if command -v gowin_pack >/dev/null 2>&1; then \
+	    gowin_pack -d GW2A-18C -o build/synth/tap_pnr-NON-DEPLOYABLE-PROBE.fs build/synth/tap_pnr_seed1.json && \
+	    echo "par-gate: NON-DEPLOYABLE-PROBE bitstream build/synth/tap_pnr-NON-DEPLOYABLE-PROBE.fs (never flash)"; \
+	  else echo "par-gate: gowin_pack absent -- no probe bitstream written"; fi; \
 	  python3 -I -B $(PAR_GATE) --min-mhz $(PAR_MIN_MHZ) build/synth/par-seed-*.log; \
 	else echo "par-gate: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
 
@@ -223,6 +241,18 @@ par-gate:
 # timing closure against the A2N20v2 free budget (<=4/6 BSRAM, <=35% free
 # LUTs, <=25% free FFs, min Fmax >= 108 MHz).
 COPROC_GATE := test/check_coproc_pnr.py
+
+# GitHub #18 Gate 1: the full-card integrated timing boundary.  Always
+# SKIP/BLOCKED while the a2fpga_core card top / Gowin EDA are absent;
+# never PASS (the standalone probe numbers are NON-DEPLOYABLE-PROBE).
+fullcard-timing:
+	sh test/check-fullcard-timing.sh
+
+# Red-first gate for the five integrated single-slot RTL invariants:
+# the clean bench must PASS and five source mutants must each be caught
+# by their designated INV tag.
+coproc-invariants:
+	python3 -I -B test/check-coproc-invariants.py
 
 coproc-check:
 	mkdir -p build
@@ -233,6 +263,7 @@ coproc-check:
 
 coproc-pnr:
 	mkdir -p build/synth
+	@echo "coproc-pnr: NON-DEPLOYABLE-PROBE (standalone LFSR probe; not full-card a2fpga_core timing; never flash)"
 	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
 	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_coproc_top.v rtl/coproc_pnr_top.v; hierarchy -top coproc_pnr_top; synth_gowin -family gw2a -top coproc_pnr_top -json build/synth/coproc_pnr_top.json; stat" > build/synth/coproc-synth.log 2>&1 || exit 1; \
 	  rm -f build/synth/coproc-seed-*.log; \
@@ -240,6 +271,10 @@ coproc-pnr:
 	    $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/coproc_pnr_top.cst --json build/synth/coproc_pnr_top.json --write build/synth/coproc_seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/coproc_seed$$s-report.json > build/synth/coproc-seed-$$s.log 2>&1 || exit 1; \
 	    grep -E "Max frequency" build/synth/coproc-seed-$$s.log | tail -1; \
 	  done; \
+	  if command -v gowin_pack >/dev/null 2>&1; then \
+	    gowin_pack -d GW2A-18C -o build/synth/coproc_pnr-NON-DEPLOYABLE-PROBE.fs build/synth/coproc_seed1.json && \
+	    echo "coproc-pnr: NON-DEPLOYABLE-PROBE bitstream build/synth/coproc_pnr-NON-DEPLOYABLE-PROBE.fs (never flash)"; \
+	  else echo "coproc-pnr: gowin_pack absent -- no probe bitstream written"; fi; \
 	  python3 -I -B $(COPROC_GATE) --stat build/synth/coproc-synth.log --seeds build/synth/coproc-seed-*.log; \
 	else echo "coproc-pnr: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
 
@@ -309,15 +344,17 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	else echo "rtl-check: yosys not installed -- SYNTHESIS SKIPPED (no synthesis area claimed)"; fi
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -g2001 -o build/rtl-vectors/tb.vvp rtl/a2fpga_regs.v rtl/tb_a2fpga_regs.v && \
-	  vvp build/rtl-vectors/tb.vvp | tee build/rtl-vectors/tb-regs.log | grep -q "tb_a2fpga_regs: PASS" && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-regs.log 'tb_a2fpga_regs: PASS' -- vvp build/rtl-vectors/tb.vvp && \
 	  iverilog -g2001 -o build/rtl-vectors/tb_tap.vvp rtl/a2fpga_passive_tap.v rtl/tb_a2fpga_passive_tap.v && \
-	  vvp build/rtl-vectors/tb_tap.vvp | tee build/rtl-vectors/tb-tap.log | grep -q "tb_a2fpga_passive_tap: PASS" && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-tap.log 'tb_a2fpga_passive_tap: PASS' -- vvp build/rtl-vectors/tb_tap.vvp && \
 	  iverilog -g2001 -o build/rtl-vectors/tb_mmio.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
-	  vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt | tee build/rtl-vectors/tb-mmio.log | grep -q "tb_a2fpga_tap_mmio: PASS" && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt && \
 	  iverilog -g2001 -DE2E_RING_AW6 -o build/rtl-vectors/tb_mmio_e2e.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
-	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-io1.txt | tee build/rtl-vectors/tb-mmio-e2e1.log | grep -q "tb_a2fpga_tap_mmio: PASS" && \
-	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-slot1.txt | tee build/rtl-vectors/tb-mmio-e2e2.log | grep -q "tb_a2fpga_tap_mmio: PASS" && \
-	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=$(PARITY_VEC) | tee build/rtl-vectors/tb-mmio-parity.log | grep -q "tb_a2fpga_tap_mmio: PASS"; \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-e2e-io.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-io1.txt && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-e2e-slot.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-slot1.txt && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21891.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=$(PARITY_VEC) && \
+	  iverilog -g2001 -DE2E_RING_AW3 -o build/rtl-vectors/tb_mmio_ovf.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21896-ovf.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_ovf.vvp +VECTORS=$(PARITY_OVF_VEC); \
 	elif command -v verilator >/dev/null 2>&1; then \
 	  verilator --lint-only -Wall rtl/a2fpga_regs.v rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v && \
 	  echo "rtl-check: verilator lint OK (install iverilog for the testbench)"; \
@@ -326,7 +363,8 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	fi
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -g2005 -o build/coproc.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_top.v && \
-	  vvp build/coproc.vvp | tee build/coproc-rtl.log | grep -q "coproc-top: PASS"; \
+	  vvp build/coproc.vvp | tee build/coproc-rtl.log | grep -q "coproc-top: PASS" && \
+	  python3 -I -B test/check-coproc-invariants.py; \
 	else echo "rtl-check: iverilog not installed -- unified coproc cosim SKIPPED"; fi
 	@if [ -x $(MOS_MAUX) ]; then \
 	  $(MOS_MAUX) -Oz -Iinclude -c $(SDK_SRC) -o build/rtl-vectors/a2fpga_sdk_65c02.o && \
@@ -644,6 +682,22 @@ build/test_a2fpga_tap_guest: $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC) \
 	mkdir -p build
 	$(CC) $(CFLAGS) -I$(VENDOR_DIR) -o $@ $(MMIO_SRC) $(GUEST_SRC) \
 	    $(TAP_SRC) $(TRACE_SRC) $(GUEST_TEST) build/vrEmu6502.o
+
+build/test_a2fpga_coproc_window: $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC) \
+                                $(PRO_SRC) $(PRO_SDK_SRC) \
+                                test/test_a2fpga_coproc_window.c \
+                                $(MMIO_HDR) $(GUEST_HDR) $(TAP_HDR) $(PRO_HDR) $(PRO_SDK_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Iinclude -o $@ $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) \
+	    $(TRACE_SRC) $(PRO_SRC) $(PRO_SDK_SRC) test/test_a2fpga_coproc_window.c
+
+build/test_a2fpga_coproc_window_asan: $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC) \
+                                     $(PRO_SRC) $(PRO_SDK_SRC) \
+                                     test/test_a2fpga_coproc_window.c \
+                                     $(MMIO_HDR) $(GUEST_HDR) $(TAP_HDR) $(PRO_HDR) $(PRO_SDK_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -Iinclude -o $@ $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) \
+	    $(TRACE_SRC) $(PRO_SRC) $(PRO_SDK_SRC) test/test_a2fpga_coproc_window.c
 
 build/test_a2fpga_tap_guest_asan: $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC) \
                                   $(GUEST_TEST) $(MMIO_HDR) $(GUEST_HDR) $(TAP_HDR) \

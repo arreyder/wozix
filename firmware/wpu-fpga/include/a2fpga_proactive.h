@@ -32,8 +32,11 @@
  * that the CPU is doing, never instead of it.  The model never drives
  * a bus cycle and never writes RAM.
  *
- * Device window: the shared card side-port (`$C0CC-$C0CF`), ID byte
- * 0x50 on the EXT_IDX read so a driver can tell the two engines apart.
+ * Device window: the shared card side-port (`$C0CC-$C0CE`) in the
+ * proactive page of the single 16-byte slot window (`$C0C0-$C0CF`);
+ * write 0x01 to window offset 0xF to select that page (0x00 returns to
+ * the passive tap page).  ID byte 0x50 on the EXT_IDX read so a driver
+ * can tell the two engines apart.
  */
 #ifndef A2FPGA_PROACTIVE_H
 #define A2FPGA_PROACTIVE_H
@@ -53,6 +56,14 @@ extern "C" {
 #define A2F_PRO_EXT_IDX  0x0Cu
 #define A2F_PRO_EXT_DATA 0x0Du
 #define A2F_PRO_EXT_STAT 0x0Eu
+
+/* A2-1913 single-slot bank register: a write to 0xF selects the page of
+ * the shared 16-byte window -- 0x00 = passive tap page, 0x01 = this
+ * proactive side-port page.  In the tap page an 0xF store is a
+ * fail-closed DATA store, so the bank store cannot alias a register. */
+#define A2F_PRO_EXT_BANK     0x0Fu
+#define A2F_PRO_EXT_BANK_TAP 0x00u
+#define A2F_PRO_EXT_BANK_PRO 0x01u
 
 #define A2F_PRO_ID  0x50u /* read of EXT_IDX */
 #define A2F_PRO_VER 0x10u

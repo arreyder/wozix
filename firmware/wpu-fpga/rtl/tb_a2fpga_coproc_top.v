@@ -1,29 +1,29 @@
 /*
- * tb_a2fpga_coproc_top.v — coexistence / non-interference cosim for
- * rtl/a2fpga_coproc_top.v (A2-1902, GitHub #18 + #19 unified).
+ * tb_a2fpga_coproc_top.v — integrated single-slot cosim for the unified
+ * #18 + #19 coprocessor (A2-1902; single-slot invariants A2-1913).
  *
- * Proves that the passive tap and the proactive engine run on the SAME
- * Apple //e bus stream, behind the same slot-window decoder, without
- * disturbing each other:
+ * The testbench models the CARD-LEVEL slot decoder exactly: the top's
+ * `sel` is asserted only for `$C0C0-$C0CF` (slot 4), so `$C0D0-$C0DF`
+ * (slot 5, the physical A2Pico2) can never reach the mux.  Both engines
+ * run on the same passive //e bus stream behind the versioned bank
+ * register at window offset 0xF (0x01 -> proactive page, 0x00 -> tap
+ * page; other values fail closed).
  *
- *   Run A  tap armed (filter pass-all), proactive disarmed.
- *   Run B  tap re-armed, proactive armed; the same 200-cycle bus stream
- *          plus one trailing drain strobe, with window reads of BOTH
- *          engines interleaved every 16 cycles.
+ * The five integrated RTL invariants, each tagged INV1..INV5 in the
+ * output so an injected-failure mutant can be matched to the check it
+ * must trip (test/check-coproc-invariants.py):
  *
- * Checks:
- *   - tap_ring_count == 201 in both runs (every sensed cycle captured,
- *     no eviction, no overflow);
- *   - record 0 drained through the tap sub-page is byte-identical in
- *     A and B (flags/data/addr of the first cycle);
- *   - the proactive's CRC32, dirty bitmap, hits/range/moved/drops and
- *     status match the independent reference computed here from the
- *     same write stream (reflected poly 0xEDB88320, 64-byte dirty
- *     grain, window 0x2000..0x2FFF).
- *
- * The tap's own generated-vector cosim (tb_a2fpga_tap_mmio.v) and the
- * proactive's (tb_a2fpga_proactive.v) still run in `make rtl-check`;
- * this bench is the cross-engine interference proof.
+ *   INV1 exclusive responder ownership: each offset has exactly one
+ *        owner in each bank; the slot-5 window never answers.
+ *   INV2 default/absent behavior: reset state, unmapped offsets and
+ *        invalid bank writes fail closed.
+ *   INV3 both guest SDK operations: tap arm/capture/drain AND proactive
+ *        arm/snoop/readback through the one single-slot mux.
+ *   INV4 no bus drive outside the intended read window: data_oe is 0 on
+ *        writes, idle cycles, unmapped offsets, slot 5 and outside any
+ *        read of a mapped register.
+ *   INV5 reset/overflow isolation: a tap ring overflow or reset does
+ *        not corrupt the proactive result (and vice versa).
  *
  * Run:  iverilog -g2005 -o build/coproc.vvp rtl/a2fpga_passive_tap.v \
  *           rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v \
@@ -41,12 +41,13 @@ module tb_a2fpga_coproc_top;
     reg clk = 1'b0;
     reg reset_n = 1'b0;
 
-    /* shared slot window */
+    /* single slot window ($C0C0-$C0CF): 4-bit offset only */
     reg        sel = 1'b0;
-    reg [4:0]  off = 5'h00;
+    reg [3:0]  off = 4'h0;
     reg        we = 1'b0;
     reg [7:0]  wdata = 8'h00;
     wire [7:0] rdata;
+    wire       data_oe;
 
     /* passive //e bus pins (the bench only drives inputs) */
     reg [15:0] a2_addr = 16'h0000;
@@ -68,6 +69,7 @@ module tb_a2fpga_coproc_top;
     a2fpga_coproc_top #(.RING_AW(10), .SLOT(3'd4)) dut (
         .clk(clk), .reset_n(reset_n),
         .sel(sel), .off(off), .we(we), .wdata(wdata), .rdata(rdata),
+        .data_oe(data_oe),
         .a2_addr(a2_addr), .a2_data(a2_data), .a2_rw(a2_rw),
         .a2_ioselect(a2_io), .a2_devsel(a2_dev),
         .a2_irq(a2_irq), .a2_res(a2_res), .a2_sample(a2_sample),
@@ -87,50 +89,95 @@ module tb_a2fpga_coproc_top;
     reg [31:0] exp_crc;
     reg [7:0]  exp_dirty [0:31];
     reg [31:0] exp_hits, exp_range;
-    reg [7:0]  got;
+    reg [7:0]  got, got2, b0, b1, b2, b3, b4, b5, b6, b7;
+    reg        last_oe;
+    reg [7:0]  last_rd;
+    reg [31:0] snap_crc, snap_hits, snap_range, snap_moved;
+    reg [10:0] snap_ring;
+    reg [31:0] snap_ovf;
 
     always #5 clk = ~clk;   /* 100 MHz sim clock; the logic is 54 MHz */
 
     /* ------------------------------------------------------------------ */
-    /* Window helpers: sub-page 0 = tap, sub-page 1 = proactive           */
+    /* Card-level slot decoder: only $C0C0-$C0CF selects this card.       */
+    /* `low` is the low byte of the address; D0..DF is slot 5 (never us). */
     /* ------------------------------------------------------------------ */
-    task wr(input [4:0] o, input [7:0] v);
+    task card_wr(input [7:0] low, input [7:0] v);
         begin
-            @(negedge clk); sel = 1; off = o; we = 1; wdata = v;
-            @(posedge clk); #1;
-            @(negedge clk); sel = 0; we = 0;
+            @(negedge clk);
+            sel = (low >= 8'hC0) && (low <= 8'hCF);
+            off = low[3:0]; we = 1'b1; wdata = v;
+            #2;                      /* combinational response during the strobe */
+            last_oe = data_oe; last_rd = rdata;
+            @(posedge clk);          /* the edge consumes the write */
+            @(negedge clk);
+            sel = 1'b0; we = 1'b0; wdata = 8'h00;
         end
     endtask
 
-    task rd(input [4:0] o, output [7:0] v);
+    task card_rd(input [7:0] low, output [7:0] v);
         begin
-            @(negedge clk); sel = 1; off = o; we = 0;
-            @(posedge clk); #1; v = rdata;
-            @(negedge clk); sel = 0;
+            @(negedge clk);
+            sel = (low >= 8'hC0) && (low <= 8'hCF);
+            off = low[3:0]; we = 1'b0; wdata = 8'h00;
+            #2;                      /* the CPU reads the strobe response */
+            v = rdata; last_oe = data_oe; last_rd = rdata;
+            @(posedge clk);          /* the edge consumes the read strobe */
+            @(negedge clk);
+            sel = 1'b0;
         end
     endtask
 
-    task check_eq(input [7:0] got_v, input [7:0] want, input [8*24-1:0] what);
+    /* bank select + native-offset window helpers */
+    task tap_page(); begin card_wr(8'hCF, 8'h00); end endtask
+    task pro_page(); begin card_wr(8'hCF, 8'h01); end endtask
+    task twr(input [3:0] o, input [7:0] v);
+        begin tap_page(); card_wr(8'hC0 | {4'h0, o}, v); end
+    endtask
+    task trd(input [3:0] o, output [7:0] v);
+        begin tap_page(); card_rd(8'hC0 | {4'h0, o}, v); end
+    endtask
+    task pwr(input [7:0] idx, input [7:0] v);
+        begin pro_page(); card_wr(8'hCC, idx); card_wr(8'hCD, v); end
+    endtask
+    task prd(input [7:0] idx, output [7:0] v);
+        begin pro_page(); card_wr(8'hCC, idx); card_rd(8'hCD, v); end
+    endtask
+
+    /* full tap configuration back to a pass-all default (the INV4 write
+     * sweep deliberately scribbles every register, so re-config before
+     * arming rather than trusting reset leftovers) */
+    task tap_config_passall();
+        begin
+            twr(4'h4, 8'h00); twr(4'h5, 8'h00);   /* ADDR_LO/HI */
+            twr(4'h6, 8'h00);                     /* FILT: any R/W, any slot */
+            twr(4'h7, 8'h00);                     /* SLOT */
+            twr(4'h8, 8'h00); twr(4'h9, 8'h00);   /* REQ_MASK/VALUE */
+            twr(4'hA, 8'h00); twr(4'hB, 8'h00);   /* TRIG_MASK/VALUE */
+            twr(4'hC, 8'h00); twr(4'hD, 8'h00);   /* WINDOW_LO/HI */
+            twr(4'hE, 8'h00);                     /* IDX: virtual 0, no drain */
+        end
+    endtask
+
+    /* invariant-tagged comparisons */
+    task chk(input [7:0] got_v, input [7:0] want, input integer inv,
+             input [8*56-1:0] what);
         begin
             if (got_v !== want) begin
                 fails = fails + 1;
-                $display("FAIL: %0s got %02x want %02x", what, got_v, want);
+                $display("FAIL: INV%0d: %0s got %02x want %02x",
+                         inv, what, got_v, want);
             end
         end
     endtask
 
-    /* proactive side-port: index then data */
-    task pwrite(input [7:0] idx, input [7:0] v);
+    task chk_oe(input want, input integer inv, input [8*56-1:0] what);
         begin
-            wr(5'h1C, idx);
-            wr(5'h1D, v);
-        end
-    endtask
-
-    task pread(input [7:0] idx, output [7:0] v);
-        begin
-            wr(5'h1C, idx);
-            rd(5'h1D, v);
+            if (last_oe !== want) begin
+                fails = fails + 1;
+                $display("FAIL: INV%0d: %0s data_oe=%b want %b",
+                         inv, what, last_oe, want);
+            end
         end
     endtask
 
@@ -142,10 +189,35 @@ module tb_a2fpga_coproc_top;
             a2_io = 0; a2_dev = 0; a2_irq = 0; a2_res = 0;
             a2_sample = 1;
             @(posedge clk); #1;
+            /* passive cycle: the card must not drive the read bus */
+            if (data_oe !== 1'b0) begin
+                fails = fails + 1;
+                $display("FAIL: INV4: data_oe asserted during a sensed bus cycle");
+            end
             @(negedge clk);
             a2_sample = 0;
             /* park the pins at a non-write, out-of-window cycle so the
              * combinational snoop cannot re-enqueue during window access */
+            a2_rw = 1'b1; a2_addr = 16'h3000; a2_data = 8'h00;
+        end
+    endtask
+
+    /* hold a write on the sensed bus for `n` clocks with no snoop strobe:
+     * the tap captures nothing (sample=0) while the proactive enqueues
+     * one observation per clock and drops once its FIFO is full. */
+    task bus_hold(input [15:0] a, input [7:0] d, input integer n);
+        begin
+            @(negedge clk);
+            a2_addr = a; a2_data = d; a2_rw = 1'b0;
+            a2_sample = 0;
+            for (i = 0; i < n; i = i + 1) begin
+                @(posedge clk); #1;
+                if (data_oe !== 1'b0) begin
+                    fails = fails + 1;
+                    $display("FAIL: INV4: data_oe asserted during a held write");
+                end
+                @(negedge clk);
+            end
             a2_rw = 1'b1; a2_addr = 16'h3000; a2_data = 8'h00;
         end
     endtask
@@ -161,7 +233,6 @@ module tb_a2fpga_coproc_top;
             crc_byte = s;
         end
     endfunction
-
 
     /* drive the fixed 200-cycle stream; compute the reference on the fly */
     task run_stream(input compute_ref);
@@ -193,9 +264,9 @@ module tb_a2fpga_coproc_top;
                 end
                 bus_cycle(a, d, rw);
                 if ((i % 16) == 0) begin
-                    /* interleaved register reads of both engines */
-                    rd(5'h01, got);          /* tap STATUS (sub-page 0) */
-                    pread(8'h04, got);       /* proactive STATUS (sub-page 1) */
+                    /* interleaved register reads across BOTH bank pages */
+                    trd(4'h1, got);          /* tap STATUS */
+                    prd(8'h04, got);         /* proactive STATUS */
                 end
             end
             /* trailing drain strobe: read cycle, no write */
@@ -208,98 +279,278 @@ module tb_a2fpga_coproc_top;
         reset_n = 1;
         repeat (2) @(negedge clk);
 
-        /* --- configure the tap: filter pass-all, arm ------------------ */
-        wr(5'h06, 8'h00);          /* FILT: any R/W, any slot, no trigger */
-        wr(5'h00, 8'h01);          /* CTRL: ARM */
-        rd(5'h01, got);
-        check_eq(got, 8'h01, "tap STATUS armed");
-        rd(5'h02, got);
-        check_eq(got, 8'h54, "tap ID");
+        /* ============================================================ */
+        /* INV2 — default / absent behavior                              */
+        /* ============================================================ */
+        card_rd(8'hC2, got); chk(got, 8'h54, 2, "reset default: bank 0 tap ID");
+        chk_oe(1'b1, 2, "reset default: tap ID read answers");
+        card_rd(8'hC1, got); chk(got, 8'h00, 2, "reset default: tap disarmed");
+        card_rd(8'hC0, got); chk(got, 8'h00, 2, "reset default: tap CTRL reads 0");
 
-        /* --- Run A: tap only ------------------------------------------ */
-        run_stream(1'b0);
-        if (tap_ring_count !== 11'd201) begin
-            fails = fails + 1;
-            $display("FAIL: run A tap_ring_count %0d want 201", tap_ring_count);
+        pro_page();
+        for (i = 0; i < 12; i = i + 1) begin
+            card_rd(8'hC0 + i, got);
+            if (got !== 8'h00 || last_oe !== 1'b0) begin
+                fails = fails + 1;
+                $display("FAIL: INV2: bank1 unmapped 0x%02x answered (rdata=%02x oe=%b)",
+                         8'hC0 + i, got, last_oe);
+            end
         end
-        if (tap_overflow_sticky !== 1'b0 || tap_overflow_count !== 32'd0) begin
+        card_rd(8'hCF, got);
+        if (got !== 8'h00 || last_oe !== 1'b0) begin
             fails = fails + 1;
-            $display("FAIL: run A tap overflow");
+            $display("FAIL: INV2: bank1 0xF answered (rdata=%02x oe=%b)", got, last_oe);
         end
-        /* virtual count via the tap sub-page: R_IDX 0x00/0x01 */
-        wr(5'h0E, 8'h00); rd(5'h0F, got);
-        check_eq(got, 8'hC9, "run A tap count lo (201)");
-        wr(5'h0E, 8'h01); rd(5'h0F, got);
-        check_eq(got, 8'h00, "run A tap count hi");
-        pread(8'h04, got);         /* proactive STATUS while disarmed */
-        check_eq(got, 8'h00, "proactive disarmed status");
 
-        /* --- reset the tap ring and arm the proactive ----------------- */
-        wr(5'h00, 8'h04);          /* CTRL: RING_RESET */
-        wr(5'h00, 8'h01);          /* CTRL: ARM */
-        pwrite(8'h06, 8'h00);      /* BASE_LO = 0x00 */
-        pwrite(8'h07, 8'h20);      /* BASE_HI = 0x20 -> 0x2000 */
-        pwrite(8'h08, 8'h00);      /* LEN_LO = 0x00 */
-        pwrite(8'h09, 8'h10);      /* LEN_HI = 0x10 -> 0x1000 */
-        pwrite(8'h0A, 8'h01);      /* GEN = 1 */
-        pwrite(8'h0B, 8'h02);      /* IDTAG = 2 */
-        pwrite(8'h03, 8'h01);      /* CTRL: ARM */
-        pread(8'h04, got);
-        check_eq(got, 8'h07, "proactive armed status");
+        /* invalid bank values leave the bank unchanged (fail closed) */
+        card_wr(8'hCF, 8'h02);
+        card_rd(8'hC2, got); chk(got, 8'h00, 2, "invalid bank 0x02 keeps bank 1");
+        card_wr(8'hCF, 8'h00);
+        card_rd(8'hC2, got); chk(got, 8'h54, 2, "bank 0x00 returns to the tap page");
+        card_wr(8'hCF, 8'hFF);
+        card_rd(8'hC2, got); chk(got, 8'h54, 2, "invalid bank 0xFF keeps bank 0");
 
-        /* --- Run B: both engines -------------------------------------- */
+        /* an unmapped bank-1 write must not leak into the tap */
+        pro_page();
+        card_wr(8'hC0, 8'h01);           /* would be CTRL.ARM in bank 0 */
+        tap_page();
+        card_rd(8'hC1, got); chk(got & 8'h01, 8'h00, 2, "bank1 0x0 write does not arm tap");
+        chk_oe(1'b1, 2, "bank0 STATUS read answers");
+
+        /* ============================================================ */
+        /* INV1 — exclusive responder ownership + slot-5 isolation       */
+        /* ============================================================ */
+        tap_page();
+        card_wr(8'hCC, 8'h5A);           /* tap WINDOW_LO = 0x5A */
+        card_rd(8'hCC, got); chk(got, 8'h5A, 1, "bank0 0xC = tap WINDOW_LO");
+        card_rd(8'hC2, got); chk(got, 8'h54, 1, "bank0 0x2 = tap ID");
+
+        pro_page();
+        card_rd(8'hCC, got); chk(got, 8'h50, 1, "bank1 0xC = proactive ID (not tap WINDOW_LO)");
+        chk_oe(1'b1, 1, "bank1 0xC answers");
+        card_rd(8'hC2, got); chk(got, 8'h00, 1, "bank1 0x2 does not answer the tap ID");
+        chk_oe(1'b0, 1, "bank1 0x2 has no response");
+        card_rd(8'hC1, got); chk(got, 8'h00, 1, "bank1 0x1 does not answer the tap STATUS");
+        chk_oe(1'b0, 1, "bank1 0x1 has no response");
+
+        /* slot 5 ($C0D0-$C0DF) must never answer in either bank */
+        for (i = 0; i < 16; i = i + 1) begin
+            card_rd(8'hD0 + i[7:0], got);
+            if (got !== 8'h00 || last_oe !== 1'b0) begin
+                fails = fails + 1;
+                $display("FAIL: INV1: slot5 0x%02x answered (rdata=%02x oe=%b)",
+                         8'hD0 + i, got, last_oe);
+            end
+            card_wr(8'hD0 + i[7:0], 8'hAA);
+        end
+        /* a slot-5 write must not have changed the bank either */
+        pro_page();
+        card_wr(8'hD0, 8'h00);
+        card_rd(8'hC2, got); chk(got, 8'h00, 1, "slot5 write does not change the bank");
+        tap_page();
+
+        /* ============================================================ */
+        /* INV4 — no bus drive outside the intended read window          */
+        /* ============================================================ */
+        /* every write in the tap page: no response */
+        tap_page();
+        for (i = 0; i < 16; i = i + 1) begin
+            card_wr(8'hC0 + i[7:0], 8'hA5);
+            chk_oe(1'b0, 4, "tap-page write has no response");
+        end
+        /* every write in the proactive page: no response (unmapped writes
+         * are ignored; 0xC/0xD are the side-port's write path) */
+        pro_page();
+        for (i = 0; i < 12; i = i + 1) begin
+            card_wr(8'hC0 + i[7:0], 8'hA5);
+            chk_oe(1'b0, 4, "proactive-page write has no response");
+        end
+        /* idle cycles: sel low, no response */
+        @(negedge clk); sel = 1'b0; we = 1'b0; off = 4'h0;
+        @(posedge clk); #1;
+        chk_oe(1'b0, 4, "idle cycle has no response");
+        /* slot 5 reads: no response (also covered under INV1) */
+        card_rd(8'hD0, got); chk_oe(1'b0, 4, "slot 5 read has no response");
+        /* mapped read: the response strobe is asserted */
+        tap_page();
+        card_rd(8'hC2, got); chk_oe(1'b1, 4, "mapped read asserts data_oe");
+
+        /* ============================================================ */
+        /* Reset the engines to a clean state for INV3/INV5              */
+        /* ============================================================ */
+        twr(4'h0, 8'h04);                /* tap RING_RESET */
+        twr(4'h0, 8'h02);                /* tap STICKY_CLR */
+        pwr(8'h03, 8'h02);               /* proactive DISARM */
+
+        /* ============================================================ */
+        /* INV3 — both guest SDK operations through the one mux          */
+        /* ============================================================ */
+        tap_config_passall();
+        twr(4'h0, 8'h01);                /* tap CTRL: ARM */
+        card_rd(8'hC1, got); chk(got, 8'h01, 3, "tap armed through bank 0");
+
+        pwr(8'h06, 8'h00);               /* BASE_LO = 0x00 */
+        pwr(8'h07, 8'h20);               /* BASE_HI = 0x20 -> 0x2000 */
+        pwr(8'h08, 8'h00);               /* LEN_LO */
+        pwr(8'h09, 8'h10);               /* LEN_HI -> 0x1000 */
+        pwr(8'h0A, 8'h01);               /* GEN */
+        pwr(8'h0B, 8'h02);               /* IDTAG */
+        pwr(8'h03, 8'h01);               /* CTRL: ARM */
+        prd(8'h04, got); chk(got, 8'h07, 3, "proactive armed through bank 1");
+
         run_stream(1'b1);
-        if (tap_ring_count !== 11'd201) begin
-            fails = fails + 1;
-            $display("FAIL: run B tap_ring_count %0d want 201", tap_ring_count);
-        end
-        /* same virtual count as run A: the proactive cannot perturb capture */
-        wr(5'h0E, 8'h00); rd(5'h0F, got);
-        check_eq(got, 8'hC9, "run B tap count lo (201)");
-        wr(5'h0E, 8'h01); rd(5'h0F, got);
-        check_eq(got, 8'h00, "run B tap count hi");
 
-        /* --- proactive reference checks ------------------------------- */
+        /* tap: capture count via the native IDX/DATA drain index */
+        twr(4'hE, 8'h00); trd(4'hF, got); chk(got, 8'hC9, 3, "tap count lo (201)");
+        twr(4'hE, 8'h01); trd(4'hF, got); chk(got, 8'h00, 3, "tap count hi");
+
+        /* tap: drain record 0 through the same window (cycle[31:0],
+         * addr[15:0], data, flags order) */
+        twr(4'hE, 8'h80);                /* drain index 0, high bit = start */
+        trd(4'hF, b0); trd(4'hF, b1); trd(4'hF, b2); trd(4'hF, b3);
+        trd(4'hF, b4); trd(4'hF, b5); trd(4'hF, b6); trd(4'hF, b7);
+        $display("note: drain record0 bytes %02x %02x %02x %02x %02x %02x %02x %02x",
+                 b0, b1, b2, b3, b4, b5, b6, b7);
+        chk(b4, 8'h00, 3, "drain record0 addr lo");
+        chk(b5, 8'h20, 3, "drain record0 addr hi");
+        chk(b6, 8'h03, 3, "drain record0 data");
+        chk(b7, 8'h00, 3, "drain record0 flags");
+
+        /* proactive: CRC/dirty/counters vs the independent reference */
         if (pro_crc !== (exp_crc ^ 32'hFFFFFFFF)) begin
             fails = fails + 1;
-            $display("FAIL: proactive crc %08x want %08x",
+            $display("FAIL: INV3: proactive crc %08x want %08x",
                      pro_crc, exp_crc ^ 32'hFFFFFFFF);
         end
-        if (pro_hits !== exp_hits) begin
+        if (pro_hits !== exp_hits || pro_moved !== exp_hits) begin
             fails = fails + 1;
-            $display("FAIL: proactive hits %0d want %0d", pro_hits, exp_hits);
-        end
-        if (pro_moved !== exp_hits) begin
-            fails = fails + 1;
-            $display("FAIL: proactive moved %0d want %0d", pro_moved, exp_hits);
+            $display("FAIL: INV3: proactive hits/moved %0d/%0d want %0d",
+                     pro_hits, pro_moved, exp_hits);
         end
         if (pro_range !== exp_range) begin
             fails = fails + 1;
-            $display("FAIL: proactive range %0d want %0d", pro_range, exp_range);
+            $display("FAIL: INV3: proactive range %0d want %0d", pro_range, exp_range);
         end
         if (pro_drops !== 32'd0 || pro_fifo_len !== 5'd0) begin
             fails = fails + 1;
-            $display("FAIL: proactive drops=%0d fifo=%0d", pro_drops, pro_fifo_len);
+            $display("FAIL: INV3: proactive drops=%0d fifo=%0d", pro_drops, pro_fifo_len);
         end
-        check_eq(pro_status, 8'h07, "proactive final status");
-        check_eq(pro_errcode, 8'h00, "proactive errcode");
-
-        /* side-port readback: CRC bytes + dirty bitmap */
-        pread(8'h0C, got);
-        check_eq(got, (exp_crc ^ 32'hFFFFFFFF) & 8'hFF, "proactive CRC0");
-        pread(8'h0D, got);
-        check_eq(got, ((exp_crc ^ 32'hFFFFFFFF) >> 8) & 8'hFF, "proactive CRC1");
-        pread(8'h0E, got);
-        check_eq(got, ((exp_crc ^ 32'hFFFFFFFF) >> 16) & 8'hFF, "proactive CRC2");
-        pread(8'h0F, got);
-        check_eq(got, ((exp_crc ^ 32'hFFFFFFFF) >> 24) & 8'hFF, "proactive CRC3");
+        prd(8'h04, got); chk(got, 8'h07, 3, "proactive final status");
+        prd(8'h05, got); chk(got, 8'h00, 3, "proactive errcode");
+        prd(8'h0C, got); chk(got, (exp_crc ^ 32'hFFFFFFFF) & 8'hFF, 3, "proactive CRC0");
+        prd(8'h0D, got); chk(got, ((exp_crc ^ 32'hFFFFFFFF) >> 8) & 8'hFF, 3, "proactive CRC1");
+        prd(8'h0E, got); chk(got, ((exp_crc ^ 32'hFFFFFFFF) >> 16) & 8'hFF, 3, "proactive CRC2");
+        prd(8'h0F, got); chk(got, ((exp_crc ^ 32'hFFFFFFFF) >> 24) & 8'hFF, 3, "proactive CRC3");
         for (k = 0; k < 32; k = k + 1) begin
-            pread(8'h10 + k[7:0], got);
-            check_eq(got, exp_dirty[k], "proactive dirty byte");
+            prd(8'h10 + k[7:0], got);
+            chk(got, exp_dirty[k], 3, "proactive dirty byte");
         end
+
+        /* ============================================================ */
+        /* INV5 — reset / overflow isolation                             */
+        /* ============================================================ */
+        /* snapshot the healthy proactive result */
+        snap_crc = pro_crc;
+        snap_hits = pro_hits;
+        snap_range = pro_range;
+        snap_moved = pro_moved;
+        snap_ring = tap_ring_count;
+        snap_ovf = tap_overflow_count;
+
+        /* (a) proactive overflow while the tap is quiet: hold an
+         * in-window write with no snoop strobe -> FIFO fills, then drops */
+        bus_hold(WIN_BASE, 8'h55, 20);
+        if (pro_drops === 32'd0) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: proactive overflow did not register a drop");
+        end
+        if ((pro_status & 8'h10) == 8'h00) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: proactive overflow did not set OVERFLOW status");
+        end
+        /* the tap captured nothing during the held write (a2_sample=0) */
+        if (tap_ring_count !== snap_ring) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: proactive overflow perturbed the tap ring (%0d -> %0d)",
+                     snap_ring, tap_ring_count);
+        end
+
+        /* re-arm the proactive to a clean, valid result */
+        pwr(8'h03, 8'h01);
+        prd(8'h04, got); chk(got, 8'h07, 5, "proactive re-armed after its overflow");
+        /* re-run the same stream so the proactive result is valid again */
+        twr(4'h0, 8'h04); twr(4'h0, 8'h01);
+        run_stream(1'b1);
+        snap_crc = pro_crc;
+        snap_hits = pro_hits;
+        snap_range = pro_range;
+        snap_moved = pro_moved;
+        snap_ring = tap_ring_count;
+        snap_ovf = tap_overflow_count;
+
+        /* (b) tap ring overflow with out-of-window writes (the proactive
+         * only counts them as range, never as hits/CRC) */
+        for (i = 0; i < 1100; i = i + 1) begin
+            bus_cycle(16'h3000 + (i[7:0] & 8'hFF), (i * 11) & 8'hFF, 1'b0);
+        end
+        if (tap_overflow_sticky !== 1'b1) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: tap overflow sticky not set after 1100 captures");
+        end
+        if (tap_ring_count !== 11'd1024) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: tap ring count %0d want 1024", tap_ring_count);
+        end
+        /* 1,100 new captures on top of snap_ring records: the first
+         * (1024 - snap_ring) fill the ring, the rest overwrite. */
+        if (tap_overflow_count !== (snap_ovf + 32'd1100 - (32'd1024 - snap_ring))) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: tap overflow count %0d want %0d",
+                     tap_overflow_count, snap_ovf + 32'd1100 - (32'd1024 - snap_ring));
+        end
+        /* the proactive must be completely untouched by the tap overflow */
+        if (pro_crc !== snap_crc || pro_hits !== snap_hits ||
+            pro_moved !== snap_moved) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: tap overflow corrupted proactive crc/hits/moved");
+        end
+        if (pro_range !== (snap_range + 32'd1100)) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: proactive range %0d want %0d",
+                     pro_range, snap_range + 32'd1100);
+        end
+        prd(8'h0C, got); chk(got, snap_crc & 8'hFF, 5, "proactive CRC0 after tap overflow");
+        prd(8'h04, got); chk(got, 8'h07, 5, "proactive status after tap overflow");
+
+        /* (c) tap reset must not disturb the proactive */
+        twr(4'h0, 8'h04);                /* RING_RESET */
+        twr(4'h0, 8'h02);                /* STICKY_CLR */
+        if (tap_overflow_sticky !== 1'b0) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: tap overflow sticky not cleared by STICKY_CLR");
+        end
+        if (pro_crc !== snap_crc || pro_hits !== snap_hits ||
+            pro_moved !== snap_moved || pro_range !== (snap_range + 32'd1100)) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: tap reset corrupted the proactive result");
+        end
+        prd(8'h0C, got); chk(got, snap_crc & 8'hFF, 5, "proactive CRC0 after tap reset");
+
+        /* (d) proactive disarm must not disturb the tap */
+        tap_config_passall();
+        twr(4'h0, 8'h01);                /* tap ARM */
+        bus_cycle(16'h2000, 8'h77, 1'b0);
+        snap_ring = tap_ring_count;
+        pwr(8'h03, 8'h02);               /* proactive DISARM */
+        if (tap_ring_count !== snap_ring) begin
+            fails = fails + 1;
+            $display("FAIL: INV5: proactive disarm perturbed the tap ring");
+        end
+        twr(4'hE, 8'h00); trd(4'hF, got);
+        chk(got, (snap_ring[7:0]), 5, "tap count lo after proactive disarm");
 
         if (fails == 0) begin
-            $display("coproc-top: PASS (tap 201 records x2, proactive crc=%08x hits=%0d range=%0d)",
+            $display("coproc-top: PASS (INV1-5; tap 201 records x2, proactive crc=%08x hits=%0d range=%0d)",
                      exp_crc ^ 32'hFFFFFFFF, exp_hits, exp_range);
         end else begin
             $display("coproc-top: FAIL (%0d)", fails);

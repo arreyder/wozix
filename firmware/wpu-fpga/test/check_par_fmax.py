@@ -10,6 +10,10 @@ Usage:
   check_par_fmax.py --selftest
 
 Exit: 0 pass, 1 margin fail, 2 usage/parse error.
+
+NON-DEPLOYABLE-PROBE: the logs come from the standalone LFSR probe top
+(rtl/tap_pnr_top.v), not from the integrated a2fpga_core card design.
+The result is an open-source-fit estimate, never a card bitstream.
 """
 
 import re
@@ -90,8 +94,10 @@ def main(argv):
     ok, summary = evaluate(values, min_mhz)
     if ok:
         print("par-gate: PASS (%d seeds: %s)" % (len(values), summary))
+        print("par-gate: NON-DEPLOYABLE-PROBE (standalone LFSR probe; not full-card a2fpga_core timing; never flash)")
         return 0
     print("par-gate: FAIL (%d seeds: %s)" % (len(values), summary))
+    print("par-gate: NON-DEPLOYABLE-PROBE (standalone LFSR probe; not full-card a2fpga_core timing; never flash)")
     return 1
 
 

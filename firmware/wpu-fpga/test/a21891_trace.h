@@ -6,9 +6,12 @@
 #ifndef A21891_TRACE_H
 #define A21891_TRACE_H
 #include <stdint.h>
+#ifndef A21891_SAMPLE_T_DEFINED
+#define A21891_SAMPLE_T_DEFINED
+typedef struct { uint16_t addr; uint8_t data; uint8_t flags; } a21891_sample_t;
+#endif
 #define A21891_CAPACITY 64
 #define A21891_COUNT 22
-typedef struct { uint16_t addr; uint8_t data; uint8_t flags; } a21891_sample_t;
 static const a21891_sample_t a21891_trace[A21891_COUNT] = {
     { 0x0300u, 0xeau, 0x02u },
     { 0x0301u, 0xeau, 0x02u },

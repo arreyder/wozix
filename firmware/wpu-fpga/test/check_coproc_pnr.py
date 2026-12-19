@@ -21,6 +21,11 @@ usage: check_coproc_pnr.py --stat STAT.log --seeds SEED1.log [SEED2.log ...]
 exit: 0 pass, 1 over budget / timing fail, 2 bad usage/unreadable log.
 A stat log without a stat section (e.g. yosys absent) exits 0 with an
 explicit SKIP line so the gate stays usable without yosys.
+
+NON-DEPLOYABLE-PROBE: rtl/coproc_pnr_top.v is a standalone LFSR probe
+with no card pin constraints; the numbers are an open-source GW2A-18C
+fit estimate for the engines, never a full-card a2fpga_core timing
+result and never a flashable image.
 """
 
 import argparse
@@ -222,8 +227,10 @@ def main(argv):
     print("coproc-pnr: timing %s (%s)" % ("PASS" if tok else "FAIL", tsummary))
     if not ok or not tok:
         print("coproc-pnr: FAIL")
+        print("coproc-pnr: NON-DEPLOYABLE-PROBE (standalone LFSR probe; not full-card a2fpga_core timing; never flash)")
         return 1
     print("coproc-pnr: PASS")
+    print("coproc-pnr: NON-DEPLOYABLE-PROBE (standalone LFSR probe; not full-card a2fpga_core timing; never flash)")
     return 0
 
 

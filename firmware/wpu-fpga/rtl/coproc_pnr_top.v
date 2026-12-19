@@ -1,7 +1,9 @@
 /*
- * coproc_pnr_top.v — place-and-route / timing probe top for the unified
- * coprocessor (A2-1902, GitHub #18 + #19).  SYNTH/P&R PROBE ONLY — not
- * a card top.
+ * coproc_pnr_top.v — NON-DEPLOYABLE-PROBE: place-and-route / timing
+ * probe top for the unified coprocessor (A2-1902, single-slot rework
+ * A2-1913; GitHub #18 + #19).  SYNTH/P&R PROBE ONLY — not a card top.
+ * The routed JSON/bitstream must never be flashed to a Slot-4 card:
+ * it has no card pin constraints and no a2n20v2 integration.
  *
  * On the real A2N20v2 the tap and proactive ports are internal nets
  * behind the a2bridge CPLD, so this probe instantiates
@@ -37,9 +39,9 @@ module coproc_pnr_top (
 
     reg [31:0] lfsr;
 
-    /* Stimulus: one bit per sensed/register input; off[4] exercises both
-     * sub-pages so neither engine's decode is pruned. */
-    wire [4:0]  sel_off = lfsr[4:0];
+    /* Stimulus: one bit per sensed/register input; the bank writes at
+     * offset 0xF exercise both engine pages so neither decode is pruned. */
+    wire [3:0]  sel_off = lfsr[3:0];
     wire        sel     = lfsr[5];
     wire        we      = lfsr[6];
     wire [7:0]  wdata   = lfsr[15:8];
@@ -53,6 +55,7 @@ module coproc_pnr_top (
     wire        a2_smp  = lfsr[29];
 
     wire [7:0]  rdata;
+    wire        data_oe;
     wire [31:0] tap_overflow_count;
     wire        tap_overflow_sticky;
     wire [RING_AW:0] tap_ring_count;
@@ -66,6 +69,7 @@ module coproc_pnr_top (
     a2fpga_coproc_top #(.RING_AW(RING_AW), .SLOT(3'd4)) u_top (
         .clk(clk), .reset_n(reset_n),
         .sel(sel), .off(sel_off), .we(we), .wdata(wdata), .rdata(rdata),
+        .data_oe(data_oe),
         .a2_addr(a2_addr), .a2_data(a2_data), .a2_rw(a2_rw),
         .a2_ioselect(a2_io), .a2_devsel(a2_dev),
         .a2_irq(a2_irq), .a2_res(a2_res), .a2_sample(a2_smp),
@@ -95,7 +99,7 @@ module coproc_pnr_top (
             lfsr <= {lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1]};
             fold_tap <= tap_ring_count[3:0] ^ tap_ring_head[3:0] ^
                         tap_window_base[3:0] ^ rdata[3:0] ^
-                        {3'b000, tap_overflow_sticky};
+                        {3'b000, tap_overflow_sticky} ^ {3'b000, data_oe};
             fold_pro <= pro_crc[3:0] ^ pro_status[3:0] ^
                         pro_moved[3:0] ^ pro_hits[3:0] ^
                         pro_fifo_len[3:0];

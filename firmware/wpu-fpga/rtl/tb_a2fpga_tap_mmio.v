@@ -54,6 +54,8 @@ module tb_a2fpga_tap_mmio;
 
 `ifdef E2E_RING_AW6
     localparam TB_RING_AW = 6;
+`elsif E2E_RING_AW3
+    localparam TB_RING_AW = 3;
 `else
     localparam TB_RING_AW = 4;
 `endif
@@ -79,17 +81,20 @@ module tb_a2fpga_tap_mmio;
         end
     endtask
 
+    /* Sample rdata while sel is asserted and before the strobe edge, so
+     * reads with a side effect (virtual DATA auto-increment, drain phase)
+     * return the byte that was addressed, not the post-increment one. */
     task do_read(input [3:0] o, input [7:0] expected);
         begin
             @(negedge clk);
             sel = 1; off = o; we = 0;
-            @(posedge clk);
             #1;
             if (rdata !== expected) begin
                 failures = failures + 1;
                 $display("FAIL: read off=%0d got %02x want %02x", o, rdata,
                          expected);
             end
+            @(posedge clk);
             @(negedge clk);
             sel = 0;
         end
@@ -117,13 +122,13 @@ module tb_a2fpga_tap_mmio;
         begin
             @(negedge clk);
             sel = 1; off = R_DATA; we = 0;
-            @(posedge clk);
             #1;
             if (rdata !== expected) begin
                 failures = failures + 1;
                 $display("FAIL: drain byte got %02x want %02x", rdata,
                          expected);
             end
+            @(posedge clk);
             @(negedge clk);
             sel = 0;
             repeat (2) @(negedge clk);
@@ -132,44 +137,50 @@ module tb_a2fpga_tap_mmio;
 
     integer v0, v1, v2, v3, v4, v5, v6, v7;
     integer drain_n;
+    integer n; /* $fgets character count */
 
     initial begin
         if (!$value$plusargs("VECTORS=%s", vecfile)) begin
             $display("tb_a2fpga_tap_mmio: FAIL (no +VECTORS=<file>)");
-            $finish;
+            $fatal;
         end
         fd = $fopen(vecfile, "r");
         if (fd == 0) begin
             $display("tb_a2fpga_tap_mmio: FAIL (cannot open %0s)", vecfile);
-            $finish;
+            $fatal;
         end
 
         repeat (4) @(negedge clk);
         reset_n = 1;
         repeat (2) @(negedge clk);
 
-        while ($fgets(line, fd) != 0) begin
-            if (line[8*128-1 -: 8] == "W") begin
+        /* $fgets right-justifies the line in the register, so the first
+         * character is at byte (n-1), not at the MSB. Checking a fixed
+         * MSB byte made every branch miss and the replay vacuous. */
+        n = $fgets(line, fd);
+        while (n != 0) begin
+            if (line[8*(n-1) +: 8] == "W") begin
                 rc = $sscanf(line, "W %d %d", v0, v1);
                 if (rc == 2) do_write(v0[3:0], v1[7:0]);
-            end else if (line[8*128-1 -: 8] == "R") begin
+            end else if (line[8*(n-1) +: 8] == "R") begin
                 rc = $sscanf(line, "R %d %d", v0, v1);
                 if (rc == 2) do_read(v0[3:0], v1[7:0]);
-            end else if (line[8*128-1 -: 8] == "S") begin
+            end else if (line[8*(n-1) +: 8] == "S") begin
                 rc = $sscanf(line, "S %d %d %d %d %d %d %d %d", v0, v1, v2,
                              v3, v4, v5, v6, v7);
                 if (rc == 8) begin
                     do_sample(v1[15:0], v2[7:0], v3[0], v4[0], v5[0], v6[0],
                               v7[0]);
                 end
-            end else if (line[8*128-1 -: 8] == "D") begin
+            end else if (line[8*(n-1) +: 8] == "D") begin
                 rc = $sscanf(line, "D %d", v0);
                 drain_n = (rc == 1) ? v0 : 0;
                 do_drain;
-            end else if (line[8*128-1 -: 8] == "B") begin
+            end else if (line[8*(n-1) +: 8] == "B") begin
                 rc = $sscanf(line, "B %d", v0);
                 if (rc == 1) do_bread(v0[7:0]);
             end
+            n = $fgets(line, fd);
         end
         $fclose(fd);
 
@@ -177,6 +188,7 @@ module tb_a2fpga_tap_mmio;
             $display("tb_a2fpga_tap_mmio: PASS");
         end else begin
             $display("tb_a2fpga_tap_mmio: FAIL (%0d)", failures);
+            $fatal;
         end
         $finish;
     end

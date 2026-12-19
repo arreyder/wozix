@@ -56,6 +56,15 @@ extern "C" {
 #define A2F_MMIO_IDX        0xEu /* RW: virtual index; >=0x80 = drain start */
 #define A2F_MMIO_DATA       0xFu /* RW: virtual byte; reads auto-increment */
 
+/* A2-1913 single-slot bank register (write to A2F_MMIO_BANK).  The tap
+ * page and the proactive side-port page share the same 16-byte window
+ * ($C0C0-$C0CF); offset 0xF selects which page is visible.  A tap DATA
+ * store is otherwise fail-closed, so the bank store cannot alias a tap
+ * register. */
+#define A2F_MMIO_BANK       A2F_MMIO_DATA
+#define A2F_MMIO_BANK_TAP   0x00u
+#define A2F_MMIO_BANK_PRO   0x01u
+
 #define A2F_MMIO_ID_VALUE 0x54u /* 'T' */
 #define A2F_MMIO_VERSION  0x1u
 

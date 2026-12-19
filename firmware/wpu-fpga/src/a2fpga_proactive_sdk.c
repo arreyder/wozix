@@ -22,6 +22,18 @@ static uint8_t sdk_rd(a2f_pro_sdk_t *s, uint8_t ext_off)
     return s->io->read(s->io->ctx, (uint16_t)(PRO_SDK_WINDOW + ext_off));
 }
 
+/* A2-1913: the proactive side-port (0xC-0xE) is only visible in the
+ * proactive page of the shared single-slot window.  Every public entry
+ * selects that page first so the SDK cannot inherit the tap page.  The
+ * bank store is a tap DATA store in bank 0, which is fail-closed in the
+ * tap RTL and ignored by the engine model, so it is safe in both. */
+static void sdk_page_pro(a2f_pro_sdk_t *s)
+{
+    s->io->write(s->io->ctx,
+                 (uint16_t)(PRO_SDK_WINDOW + A2F_PRO_EXT_BANK),
+                 A2F_PRO_EXT_BANK_PRO);
+}
+
 /* one register access: index then data */
 static void sdk_wreg(a2f_pro_sdk_t *s, uint8_t idx, uint8_t v)
 {
@@ -96,6 +108,7 @@ int a2f_pro_sdk_probe(a2f_pro_sdk_t *s, const a2f_sdk_io_t *io)
     s->id = 0u;
     s->base = 0u;
     s->len = 0u;
+    sdk_page_pro(s);
     s->present = (sdk_rd(s, A2F_PRO_EXT_IDX) == A2F_PRO_SDK_ID) ? 1u : 0u;
     /* Same policy values as a2f_sdk_init (A2-1645 semantics): the
      * environment can force the software path even on a card-present
@@ -117,6 +130,7 @@ int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed)
     if (s == NULL || !s->present) {
         return A2F_PRO_SDK_ABSENT;
     }
+    sdk_page_pro(s);
     for (k = 0; k < 4; k++) {
         sdk_wreg(s, (uint8_t)(A2F_PRO_REG_SEED0 + k),
                  (uint8_t)((seed >> (8 * k)) & 0xFFu));
@@ -149,6 +163,7 @@ int a2f_pro_sdk_counters(a2f_pro_sdk_t *s, a2f_pro_sdk_counters_t *out)
         out->status = 0u;
         return A2F_PRO_SDK_ABSENT;
     }
+    sdk_page_pro(s);
     out->status = sdk_rreg(s, A2F_PRO_REG_STATUS);
     out->moved = sdk_rreg32(s, A2F_PRO_REG_MOVED0);
     out->hits = sdk_rreg32(s, A2F_PRO_REG_HITS0);
@@ -169,6 +184,7 @@ int a2fpga_proactive_arm(a2f_pro_sdk_t *s, uint16_t base, uint16_t len)
     if (!s->present) {
         return A2F_PRO_SDK_ABSENT;
     }
+    sdk_page_pro(s);
     if (len == 0u || len > A2F_PRO_SDK_MAX_LEN || base < 0x0200u) {
         return A2F_PRO_SDK_RANGE;
     }
@@ -216,6 +232,7 @@ int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
     if (!s->present) {
         return A2F_PRO_SDK_ABSENT;
     }
+    sdk_page_pro(s);
     st = sdk_rreg(s, A2F_PRO_REG_STATUS);
     if ((st & A2F_PRO_ST_ARMED) == 0u) {
         return A2F_PRO_SDK_NOTREADY;

@@ -171,6 +171,7 @@ module tb_a2fpga_passive_tap;
             $display("tb_a2fpga_passive_tap: PASS");
         end else begin
             $display("tb_a2fpga_passive_tap: FAIL (%0d)", failures);
+            $fatal;
         end
         $finish;
     end

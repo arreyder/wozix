@@ -6,6 +6,9 @@
 
 #include "a2fpga_tap_mmio.h"
 
+/* A2-1913: the tap registers are only visible in the tap page of the
+ * shared single-slot window.  Every public entry selects it first so the
+ * helper cannot inherit the proactive SDK's page. */
 static uint8_t reg_read(const a2f_guest_t *g, uint8_t off)
 {
     return g->bus.peek(g->bus.ctx, (uint16_t)(g->base + off));
@@ -16,11 +19,20 @@ static void reg_write(const a2f_guest_t *g, uint8_t off, uint8_t val)
     g->bus.poke(g->bus.ctx, (uint16_t)(g->base + off), val);
 }
 
+/* A2-1913: the tap registers are only visible in the tap page of the
+ * shared single-slot window.  Every public entry selects it first so the
+ * helper cannot inherit the proactive SDK's page. */
+static void tap_page(const a2f_guest_t *g)
+{
+    reg_write(g, A2F_MMIO_BANK, A2F_MMIO_BANK_TAP);
+}
+
 uint8_t a2f_guest_id(a2f_guest_t *g)
 {
     if (g == NULL) {
         return 0u;
     }
+    tap_page(g);
     return reg_read(g, A2F_MMIO_ID);
 }
 
@@ -36,6 +48,7 @@ int a2f_guest_init(a2f_guest_t *g, const a2f_guest_bus_t *bus, uint8_t slot)
     g->slot = slot;
     g->base = (uint16_t)(A2F_MMIO_SLOT_BASE + A2F_MMIO_SLOT_STRIDE * slot);
     g->armed = 0u;
+    tap_page(g);
     if (reg_read(g, A2F_MMIO_ID) != A2F_MMIO_ID_VALUE) {
         return A2F_GUEST_ERR_CARD;
     }
@@ -49,6 +62,7 @@ int a2f_guest_set_filter(a2f_guest_t *g, const a2f_guest_filter_t *f)
     if (g == NULL || f == NULL) {
         return A2F_GUEST_ERR_ARG;
     }
+    tap_page(g);
     if (f->rw_mode > (uint8_t)A2F_TAP_RW_WRITE_ONLY ||
         f->slot_mode > (uint8_t)A2F_TAP_SLOT_IO_OR_ROM ||
         f->trig_mode > (uint8_t)A2F_TRIG_WINDOW) {
@@ -87,6 +101,7 @@ int a2f_guest_reset(a2f_guest_t *g)
     if (g == NULL) {
         return A2F_GUEST_ERR_ARG;
     }
+    tap_page(g);
     reg_write(g, A2F_MMIO_CTRL, A2F_MMIO_CTRL_RING_RESET);
     g->armed = 0u;
     return A2F_GUEST_OK;
@@ -97,6 +112,7 @@ int a2f_guest_arm(a2f_guest_t *g)
     if (g == NULL) {
         return A2F_GUEST_ERR_ARG;
     }
+    tap_page(g);
     reg_write(g, A2F_MMIO_CTRL, A2F_MMIO_CTRL_ARM);
     g->armed = 1u;
     if ((reg_read(g, A2F_MMIO_STATUS) & A2F_MMIO_ST_ARMED) == 0u) {
@@ -111,6 +127,7 @@ int a2f_guest_clear_overflow(a2f_guest_t *g)
     if (g == NULL) {
         return A2F_GUEST_ERR_ARG;
     }
+    tap_page(g);
     reg_write(g, A2F_MMIO_CTRL, A2F_MMIO_CTRL_STICKY_CLR);
     return A2F_GUEST_OK;
 }
@@ -143,6 +160,7 @@ int a2f_guest_status(a2f_guest_t *g, a2f_guest_status_t *out)
     if (g == NULL || out == NULL) {
         return A2F_GUEST_ERR_ARG;
     }
+    tap_page(g);
     st = reg_read(g, A2F_MMIO_STATUS);
     out->armed = (uint8_t)((st & A2F_MMIO_ST_ARMED) ? 1u : 0u);
     out->overflow_sticky = (uint8_t)((st & A2F_MMIO_ST_OVERFLOW) ? 1u : 0u);

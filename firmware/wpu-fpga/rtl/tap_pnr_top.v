@@ -1,6 +1,8 @@
 /*
- * tap_pnr_top.v — place-and-route / timing probe top for the passive tap
- * (A2-1886, GitHub #18 Phase 4). SYNTH/P&R PROBE ONLY — not a card top.
+ * tap_pnr_top.v — NON-DEPLOYABLE-PROBE: place-and-route / timing probe
+ * top for the passive tap (A2-1886, GitHub #18 Phase 4). SYNTH/P&R
+ * PROBE ONLY — not a card top.  Its routed JSON/bitstream is NOT a card
+ * firmware image and must never be flashed to a Slot-4 card.
  *
  * On the real A2N20v2 the tap's ports are internal nets behind the
  * a2bridge CPLD, so this probe instantiates a2fpga_tap_mmio with
