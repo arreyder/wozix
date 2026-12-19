@@ -16,9 +16,16 @@
 # verdict (rc 0) and `pico-check` must fail (rc 1).
 #
 # Usage: scripts/check-wpu-cross.sh [--quiet]
+#
+# A2-1973 (P0 non-OS trunk consolidation): the A2-1912/A2-1929 frozen
+# `.uf2` digests embed `__DATE__`, so pin SOURCE_DATE_EPOCH
+# (2026-12-18T12:00:00Z) unless the caller set one; otherwise every
+# build on a later day reports different image digests.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1797595200}
+export SOURCE_DATE_EPOCH
 OUT="$ROOT/build/a21875-cross"
 FW="$ROOT/firmware/wpu-rp2350"
 LOG="$OUT/crosscheck.log"

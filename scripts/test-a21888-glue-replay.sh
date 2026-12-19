@@ -19,9 +19,16 @@
 #
 #   scripts/test-a21888-glue-replay.sh
 #   A2_SKIP_UF2_BUDGET=1 scripts/test-a21888-glue-replay.sh
+#
+# A2-1973 (P0 non-OS trunk consolidation): the OFF/ON `.uf2` pin below
+# embeds `__DATE__` from the A2-1912 qualification (Dec 18 2026), so a
+# build on any later day misses the byte-identity check.  Pin
+# SOURCE_DATE_EPOCH (2026-12-18T12:00:00Z) unless the caller set one.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1797595200}
+export SOURCE_DATE_EPOCH
 mkdir -p build
 
 CAP=build/a21888-captures
