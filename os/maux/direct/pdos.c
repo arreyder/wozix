@@ -519,7 +519,7 @@ static uint8_t access_of(const mx_inode_t *in)
     return in->mode & 0200 ? 0xE3 : 0x21;
 }
 
-static uint8_t type_of(const mx_inode_t *in)
+static NOINLINE uint8_t type_of(const mx_inode_t *in)
 {
     if ((in->mode & MX_IFMT) == MX_IFDIR)
         return 0x0F;
@@ -586,6 +586,30 @@ static void put_name(uint8_t *e, uint8_t stype, const char *name)
     }
 }
 
+/* A2-2031: read the inode fields a directory entry needs straight from the
+ * cached inode zone: one zone lookup, then only mode/gid/size/mtime. */
+static NOINLINE uint8_t dir_inode(uint16_t ino)
+{
+    uint16_t n;
+    const uint8_t *p;
+
+    if (ino < 1 || ino > pd.fs.s_ninodes)
+        return E_IO;
+    n = (uint16_t)(ino - 1);
+    p = mx_cache_get(&pd.fs, pd.fs.inode_tab_zone +
+                     (uint32_t)(n / MX_INODES_PER_ZONE));
+    if (!p)
+        return E_IO;
+    p += (uint32_t)(n % MX_INODES_PER_ZONE) * MX_INODE_SIZE;
+    node.mode = (uint16_t)(p[0] | (uint16_t)p[1] << 8);
+    node.gid = (uint16_t)(p[6] | (uint16_t)p[7] << 8);
+    node.size = (uint32_t)p[8] | (uint32_t)p[9] << 8 |
+                (uint32_t)p[10] << 16 | (uint32_t)p[11] << 24;
+    node.mtime = (uint32_t)p[16] | (uint32_t)p[17] << 8 |
+                 (uint32_t)p[18] << 16 | (uint32_t)p[19] << 24;
+    return 0;
+}
+
 /* Synthesize block k into stage. ref_node has loaded this directory inode.
  * A2-1977: NOINLINE -- with the dircur resume, LTO inlining this into its
  * one caller cost +344 B of Bank 59 text (over the fixed page); out of line
@@ -623,7 +647,7 @@ static NOINLINE uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
             continue;
         if (index++ < first)
             continue;
-        if (mx_read_inode(&pd.fs, d.ino, &node) != MX_OK)
+        if (dir_inode(d.ino))
             return E_IO;
         e = stage + 4 + slot * DIR_ENTRY;
         put_name(e, storage_of(&node), d.name);
@@ -1044,7 +1068,7 @@ static uint8_t do_get_prefix(void)
 static uint8_t tmpfs_route(uint8_t cmd);
 #endif
 
-static uint8_t do_setattr(void)
+static NOINLINE uint8_t do_setattr(void)
 {
     uint8_t e;
 
