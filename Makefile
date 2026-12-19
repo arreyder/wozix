@@ -353,6 +353,8 @@ $(A2BOOT)/stub-woz.bin: $(A2BOOT_SRC)/stub.S $(A2BOOT_SRC)/stub.ld $(LLVM_STAMP)
 .PHONY: a2boot
 a2boot: $(A2BOOT)/stage1.bin $(A2BOOT)/stage2.bin $(A2BOOT)/stub.bin $(A2BOOT)/stub-old.bin $(A2BOOT)/stub-woz.bin ## Direct Minix Boot loader, Phase A (A2-878)
 $(BIN)/maux-llvm/lsslot.bin: apps/maux/lsslot.c apps/maux/lsslot_rom.S sdk/maux/include/tinyfmt.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/lsslot.c apps/maux/lsslot_rom.S
 # A2-935: the A2PXE network boot loader. It takes the place of a2boot's stage 2 (stage 1 is
 # unchanged) on a 140 KiB ProDOS-order volume: scripts/build-a2pxe-image.sh.
 A2PXE := $(BUILD)/a2pxe
@@ -378,8 +380,6 @@ $(A2PXE)/a2bench.bin: $(A2PXE_SRC)/bench_stub.S $(A2PXE_SRC)/bench_stub.ld $(A2P
 	$(A2BOOT_CC) -I $(A2PXE_SRC) -DRESIDENT='"$(A2PXE)/a2bench.res"' -T $(A2PXE_SRC)/bench_stub.ld -o $@ $(A2PXE_SRC)/bench_stub.S
 .PHONY: a2pxe
 a2pxe: $(A2PXE)/a2pxe.bin $(A2PXE)/a2nbd.bin $(A2PXE)/a2bench.bin $(A2BOOT)/stage1.bin ## A2PXE network boot loader and its payloads, a2nbd and a2bench (A2-935, A2-938, A2-944)
-	@mkdir -p $(@D)
-	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/lsslot.c apps/maux/lsslot_rom.S
 # A2-876: mem's access stub is assembly. peek and poke are the same program
 # under another name (it looks at argv[0]).
 $(BIN)/maux-llvm/mem.bin: apps/maux/mem.c apps/maux/mem_asm.S $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
