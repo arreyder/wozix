@@ -58,8 +58,37 @@ typedef enum {
 typedef enum {
     WP_EV_NONE = 0,
     WP_EV_LRU = 1,
-    WP_EV_DECAY = 2
+    WP_EV_DECAY = 2,
+    WP_EV_PINNED_LRU = 3
 } wp_eviction;
+
+typedef enum {
+    WP_ADM_REFUSE = 0,
+    WP_ADM_REPLACE = 1
+} wp_admission;
+
+/*: A context whose best follower holds >= this share (q8) becomes pinned
+ * (pinned-lru protects it from cold-miss churn).  Primed contexts are
+ * pinned at birth; the flag is monotone. */
+#define WP_PIN_Q8 205
+
+/* ---- masked .a2tr passive-bus ingestion (A2-1873) ---------------------- */
+#define WP_A2TR_HEADER 48
+#define WP_A2TR_RECORD 8
+#define WP_A2TR_WINDOW_BASE 0xC000u
+#define WP_A2TR_WINDOW_LEN 0x100u
+#define WP_A2TR_PIN_READ 0x01u   /* raw R/W pin: 1 = READ (A2-1827) */
+#define WP_A2TR_SYNC 0x02u       /* opcode fetch -> masked */
+#define WP_A2TR_IRQ 0x04u
+#define WP_A2TR_RESET 0x08u
+#define WP_A2TR_IOSEL 0x10u
+#define WP_A2TR_DEVSEL 0x20u
+#define WP_A2TR_MARKER 0x40u     /* host-synthesized -> masked */
+#define WP_A2TR_RESERVED 0x80u   /* malformed: fail closed */
+#define WP_A2TR_MASKED (WP_A2TR_SYNC | WP_A2TR_MARKER)
+#define WP_A2TR_KNOWN (WP_A2TR_PIN_READ | WP_A2TR_SYNC | WP_A2TR_IRQ | \
+                       WP_A2TR_RESET | WP_A2TR_IOSEL | WP_A2TR_DEVSEL | \
+                       WP_A2TR_MARKER)
 
 typedef enum {
     WP_ADV_NONE = 0,
@@ -118,6 +147,7 @@ typedef struct {
 
 typedef struct {
     uint8_t used;
+    uint8_t pinned;             /* protected from pinned-lru churn */
     int16_t scope;              /* interned scope id or -1 */
     uint8_t order;              /* 1..WP_HISTORY */
     wp_sym ctx[WP_HISTORY];     /* ctx[0] oldest; 0..order-1 valid */
@@ -163,8 +193,11 @@ typedef struct {
     unsigned spec_mask;
     int capacity;               /* 1..WP_MAX_CAPACITY */
     wp_eviction eviction;
+    wp_admission admission;
     double cancel_cycles;
     wp_adversary adversary;
+    int priming;                /* contexts learned here are pinned */
+    long replaced;              /* queue admissions after cancellation */
 
     /* transition table (static; capacity <= WP_MAX_CAPACITY) */
     wp_entry tbl[WP_MAX_CAPACITY];
@@ -203,6 +236,7 @@ typedef struct {
 
 typedef struct {
     long specs, ready, accepted, misp, late, hits, refs[3], refused_queue;
+    long replaced;
     int table_entries;
     double guest, net, wasted;
 } wp_result;
@@ -232,6 +266,11 @@ void wp_state_init(wp_state *st, int mode, int abstraction, int topk,
                    int theta_q8, unsigned spec_mask, int capacity,
                    wp_eviction eviction, wp_adversary adversary,
                    double cancel_cycles);
+void wp_state_set_admission(wp_state *st, wp_admission admission);
+
+/* ---- masked .a2tr passive-bus ingestion (A2-1873) --------------------- */
+int wp_read_a2tr(wp_pool *p, const char *path, wp_workload *out,
+                 long *masked, long *dropped, unsigned long long *digest);
 void wp_note_write(wp_state *st, int16_t content);
 int wp_validate_ticket(const wp_spec *spec, uint8_t svc, int16_t content,
                        int16_t context, int16_t size, int32_t generation,

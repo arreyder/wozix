@@ -1,11 +1,14 @@
 # `wpu-predictor` — fixed-memory C99 predictor & demand-time validator (A2-1869)
 
 Static-allocation C99 implementation of the A2-1864 masked-feature
-service-chain predictor and validator (GitHub `#20` phase 2).  It is a
+service-chain predictor and validator (GitHub `#20` phases 2-3).  It is a
 faithful port of `scripts/wpu-predictor-masked-replay.py` for the held-out
-families, the adversarial ticket classes, the capacity/eviction sweep and
-the projected measured corpus; `scripts/test-a21869-parity.py` proves
-**bit-for-bit parity** (43/43 runs, plain and ASan/UBSan builds).
+families (including the A2-1873 bursty contention family), the adversarial
+ticket classes, the capacity/eviction sweep (`none`/`lru`/`decay`/
+`pinned-lru`), queue admission control (`refuse`/`replace`), the `.a2tr`
+passive-bus ingestion bridge and the projected measured corpus;
+`scripts/test-a21869-parity.py` proves **bit-for-bit parity** (58 replay
+runs + 2 `.a2tr` decode summaries, plain and ASan/UBSan builds).
 
 **HOST / MODEL only.**  This is an offline model of an RP2350/FPGA-side
 observer + predictor.  It performs no hardware I/O, no DMA, no unsolicited
@@ -21,6 +24,7 @@ build/wpu_predictor --footprint          # exact sizeof()/state-byte report
 build/wpu_predictor --sweep DIR/traces   # RAM/eviction/topk/cancel sweep
 build/wpu_predictor --parity DIR         # read DIR/runs.txt + traces/
 python3 -I -B scripts/test-a21869-parity.py   # differential + sanitizers
+make crosscheck          # Cortex-M33 freestanding check (SKIP w/o toolchain)
 ```
 
 `--parity DIR` reads the run matrix and projected corpus traces written by
@@ -61,7 +65,7 @@ prints to `DIR/parity-py.txt`.
 | `wp_entry` (one context) | 116 |
 | `wp_spec` (queue slot) | 56 |
 | `wp_step` (trace step) | 32 |
-| `wp_state` at capacity 16 / 32 / 64 | 5,088 / 6,944 / 10,656 |
+| `wp_state` at capacity 16 / 32 / 64 | 5,096 / 6,952 / 10,664 |
 | interned string pool (tool-side) | 15,360 |
 
 The predictor state contains no pointers and no dynamic allocation, so the

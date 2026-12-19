@@ -104,11 +104,35 @@ OBSERVATION_FEATURES = ("bus_read", "bus_write", "slot_submit",
 PREDICTOR_MODES = ("hints", "observation")
 
 #: Transition-table eviction policies for the bounded-capacity predictor
-#: (A2-1869).  ``none`` drops new contexts once full; ``lru`` evicts the
-#: least-recently-touched context; ``decay`` halves every count, drops empty
-#: contexts, then evicts the smallest total.  Ties break on the touch tick
-#: and then on insertion order, so every policy is deterministic.
-EVICTION_POLICIES = ("none", "lru", "decay")
+#: (A2-1869/A2-1873).  ``none`` drops new contexts once full; ``lru`` evicts
+#: the least-recently-touched context; ``decay`` halves every count, drops
+#: empty contexts, then evicts the smallest total; ``pinned-lru`` protects
+#: primed and high-confidence contexts (best-symbol share >= ``PIN_Q8``/256)
+#: and evicts the least-recently-touched unpinned context, falling back to
+#: plain LRU only when every context is pinned.  Ties break on the touch
+#: tick and then on insertion order, so every policy is deterministic.
+EVICTION_POLICIES = ("none", "lru", "decay", "pinned-lru")
+
+#: A context whose best follower holds at least this share (q8) of its
+#: observations becomes pinned; contexts created while priming are pinned
+#: from birth.  The flag is monotone (never cleared) in both
+#: implementations.
+PIN_Q8 = 205
+
+#: Queue admission policy when the eight-slot speculation queue is full:
+#: ``refuse`` counts the new speculation as refused (A2-1869 behaviour);
+#: ``replace`` cancels the oldest pending speculation (charged like a
+#: misprediction plus the cancellation cost) and admits the new one.
+ADMISSION_POLICIES = ("refuse", "replace")
+
+
+def fnv1a64(data, h=14695981039346656037):
+    """Deterministic 64-bit FNV-1a digest used by the A2-1873 .a2tr decode
+    summary (mirrored bit-for-bit by the C99 tool)."""
+    for b in data:
+        h ^= b
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
 
 
 class FeatureMaskError(ValueError):
@@ -532,6 +556,144 @@ def project_slot_submits(workloads):
     return out
 
 
+# --------------------------------------------------------------------------
+# 3c. Masked .a2tr passive-bus ingestion (A2-1873)
+# --------------------------------------------------------------------------
+
+A2TR_MAGIC = 0x32525441
+A2TR_HEADER_SIZE = 48
+A2TR_RECORD_SIZE = 8
+#: Watched window for the passive bus bridge (default: the $C0xx slot I/O
+#: page).  Records outside it are counted, never fed to the predictor.
+A2TR_WINDOW_BASE = 0xC000
+A2TR_WINDOW_LEN = 0x100
+
+#: Raw slot R/W pin level per A2-1827: HIGH = READ, LOW = WRITE.  The
+#: .a2tr dialect read here stores the *raw pin* in bit 0 (1 = READ).
+A2TR_PIN_READ = 0x01
+A2TR_FLAG_SYNC = 0x02      # opcode fetch: emu-oracle-only -> MASKED
+A2TR_FLAG_IRQ = 0x04       # observable
+A2TR_FLAG_RESET = 0x08     # observable
+A2TR_FLAG_IOSEL = 0x10     # observable
+A2TR_FLAG_DEVSEL = 0x20    # observable
+A2TR_FLAG_MARKER = 0x40    # host-synthesized marker -> MASKED
+A2TR_FLAG_RESERVED = 0x80  # malformed: fail closed
+A2TR_MASKED = A2TR_FLAG_SYNC | A2TR_FLAG_MARKER
+A2TR_KNOWN = (A2TR_PIN_READ | A2TR_FLAG_SYNC | A2TR_FLAG_IRQ |
+              A2TR_FLAG_RESET | A2TR_FLAG_IOSEL | A2TR_FLAG_DEVSEL |
+              A2TR_FLAG_MARKER)
+
+
+def write_a2tr(path, events):
+    """Write a v0.1 .a2tr file (48-byte header + 8-byte records):
+    [delta u32][address u16][data u8][flags u8], little-endian."""
+    import struct
+    total = sum(e[0] for e in events)
+    out = bytearray()
+    out += struct.pack("<IHHHHIQQQQ", A2TR_MAGIC, 1, A2TR_HEADER_SIZE,
+                       A2TR_RECORD_SIZE, 0, len(events), total, len(events),
+                       0, 0)
+    for delta, addr, data, flags in events:
+        out += struct.pack("<IHBB", delta, addr, data, flags)
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+def read_a2tr(path, base=A2TR_WINDOW_BASE, length=A2TR_WINDOW_LEN):
+    """Decode a raw-pin .a2tr file into observation-mode steps.
+
+    Returns ``(steps, masked, dropped, digest)`` or raises ``ValueError`` for
+    a malformed container/record.  Masking is strict: SYNC (opcode fetch) and
+    MARKER (host-synthesized) records are counted and never reach the
+    predictor; records outside the watched window are dropped; a reserved or
+    unknown flag bit, a bad magic/version/geometry or a truncated payload
+    fails closed.  The digest is FNV-1a 64 over ``kind,address,data`` per
+    emitted step (mirrored by the C99 tool).
+    """
+    import struct
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < A2TR_HEADER_SIZE:
+        raise ValueError("a2tr: short header")
+    magic, version, hlen, rsize, resv = struct.unpack_from("<IHHHH", data, 0)
+    if magic != A2TR_MAGIC:
+        raise ValueError("a2tr: bad magic")
+    if version != 1 or hlen != A2TR_HEADER_SIZE or rsize != A2TR_RECORD_SIZE:
+        raise ValueError("a2tr: bad version/geometry")
+    recorded = struct.unpack_from("<Q", data, 24)[0]
+    if len(data) != A2TR_HEADER_SIZE + recorded * A2TR_RECORD_SIZE:
+        raise ValueError("a2tr: truncated payload")
+    steps = []
+    masked = dropped = 0
+    digest = 14695981039346656037
+    for i in range(recorded):
+        delta, addr, dat, flags = struct.unpack_from(
+            "<IHBB", data, A2TR_HEADER_SIZE + i * A2TR_RECORD_SIZE)
+        if flags & A2TR_FLAG_RESERVED or (flags & ~A2TR_KNOWN):
+            raise ValueError("a2tr: bad flags 0x%02x" % flags)
+        if flags & A2TR_MASKED:
+            masked += 1
+            continue
+        if not (base <= addr < base + length):
+            dropped += 1
+            continue
+        is_read = bool(flags & A2TR_PIN_READ)
+        content = "a2tr:%04X" % addr
+        steps.append(Step("bus_read" if is_read else "bus_write",
+                          ("READ" if is_read else "WRITE", content),
+                          content=content, size=dat, cycles=float(delta),
+                          note=".a2tr passive record"))
+        digest ^= (1 if is_read else 0)
+        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        digest ^= addr & 0xFF
+        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        digest ^= (addr >> 8) & 0xFF
+        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        digest ^= dat
+        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return steps, masked, dropped, digest
+
+
+def a2tr_fixtures():
+    """Deterministic Phase-3 fixtures (raw-pin dialect).
+
+    ``a2tr-basic`` exercises both polarities, in-window and out-of-window
+    records and both masked classes; ``a2tr-window`` repeats a short pattern
+    at the window edges so the predictor has observable structure to learn.
+    """
+    pin, irq, res, io, dev = (A2TR_PIN_READ, A2TR_FLAG_IRQ,
+                              A2TR_FLAG_RESET, A2TR_FLAG_IOSEL,
+                              A2TR_FLAG_DEVSEL)
+    basic = [
+        (10, 0xC000, 0x01, pin | io),
+        (5, 0xC001, 0x02, dev),
+        (7, 0xC002, 0x03, pin),
+        (3, 0xC003, 0x04, pin | A2TR_FLAG_SYNC),      # masked
+        (4, 0xC004, 0x02, A2TR_FLAG_MARKER),          # masked
+        (6, 0x0300, 0x05, pin),                       # outside window
+        (8, 0xC080, 0x06, pin | io | irq),
+        (9, 0xC081, 0x07, dev | io),
+        (2, 0xC082, 0x08, pin | res),
+    ]
+    window = []
+    for r in range(4):
+        window.append((3 + r, 0xC0F0, 0x10 + r, pin | io))
+        window.append((5 + r, 0xC0F1, 0x20 + r, dev))
+        window.append((7 + r, 0xC0F2, 0x30 + r, pin | io | dev))
+        window.append((2 + r, 0xBF00, 0x40 + r, pin))   # outside window
+    window.append((9, 0xC0F0, 0x50, A2TR_FLAG_MARKER))  # masked
+    return {"a2tr-basic": basic, "a2tr-window": window}
+
+
+def build_a2tr_workload(path):
+    """Decode a fixture into a Workload (steps + measured cycle sum)."""
+    steps, masked, dropped, digest = read_a2tr(path)
+    w = Workload("a2tr", path, 0.0, "A2-1873 .a2tr fixture")
+    w.steps = steps
+    w.measured = sum(s.cycles for s in steps)
+    return w, masked, dropped, digest
+
+
 #: A2-1869 parity matrix: the exact runs the C99 tool and the reference must
 #: agree on, bit for bit.  Every held-out combination, the capacity/eviction
 #: sweep, top-K x fixed-point theta, the adversarial validation classes, the
@@ -552,13 +714,15 @@ def parity_specs():
         kw.setdefault("prime", 1)
         kw.setdefault("adversary", None)
         kw.setdefault("cancel_cycles", 0)
+        kw.setdefault("admission", "refuse")
+        kw.setdefault("file", None)
         kw.setdefault("rounds", 1)
-        kw["label"] = "r%02d-%s%s%s%s%s-k%d-tq%d-pr%d-%s-c%d-r%d" % (
-            len(specs), kw.get("family", "measured")[:9], kw["mode"][:5],
-            kw["abstraction"][:4], "c%s" % kw["capacity"],
+        kw["label"] = "r%02d-%s%s%s%s%s-k%d-tq%d-pr%d-%s-c%d-a%s-r%d" % (
+            len(specs), (kw.get("file") or kw.get("family", "measured"))[:9],
+            kw["mode"][:5], kw["abstraction"][:4], "c%s" % kw["capacity"],
             kw["eviction"][:3], kw["topk"], kw["theta_q8"], kw["prime"],
             (kw["adversary"] or "none")[:8], kw["cancel_cycles"],
-            kw["rounds"])
+            kw["admission"][:2], kw["rounds"])
         specs.append(kw)
 
     for fam in HELDOUT_FAMILIES:
@@ -578,6 +742,16 @@ def parity_specs():
         add(kind="measured", mode=mode, abstraction="concrete")
         add(kind="measured", mode=mode, abstraction="concrete", capacity=64,
             eviction="lru", topk=2, theta_q8=77, rounds=2)
+    # A2-1873: bursty queue contention and admission control.
+    for mode in PREDICTOR_MODES:
+        for adm in ADMISSION_POLICIES:
+            add(family="burst-mix", mode=mode, admission=adm)
+    for mode in PREDICTOR_MODES:
+        add(family="burst-mix", mode=mode, topk=4, theta_q8=77)
+    # A2-1873: masked .a2tr passive-bus ingestion (observation mode).
+    for name in a2tr_fixtures():
+        add(kind="a2tr", file=name, mode="observation",
+            abstraction="concrete")
     return specs
 
 
@@ -589,12 +763,13 @@ def parity_line(label, r):
     rv = r["refused_validation"]
     return ("%s specs=%d ready=%d accepted=%d misp=%d late=%d hits=%d "
             "ref_identity=%d ref_owner=%d ref_generation=%d refused_queue=%d "
-            "table=%d guest_milli=%d net_milli=%d wasted_milli=%d" %
+            "replaced=%d table=%d guest_milli=%d net_milli=%d "
+            "wasted_milli=%d" %
             (label, r["speculations"], r["ready"], r["accepted"],
              r["mispredicts"], r["late"], r["hits"], rv["identity"],
-             rv["owner"], rv["generation"], r["refused"], r["table_entries"],
-             _parity_milli(r["guest"]), _parity_milli(r["net_saved"]),
-             _parity_milli(r["wasted"])))
+             rv["owner"], rv["generation"], r["refused"], r["replaced"],
+             r["table_entries"], _parity_milli(r["guest"]),
+             _parity_milli(r["net_saved"]), _parity_milli(r["wasted"])))
 
 
 def _trace_token(value):
@@ -622,8 +797,9 @@ def write_trace(path, wl):
 
 
 def run_parity(outdir):
-    """Run the A2-1869 parity matrix and write runs.txt, the projected
-    measured traces and parity-py.txt into *outdir*.  Returns the lines."""
+    """Run the A2-1873 parity matrix and write runs.txt, the projected
+    measured traces, the .a2tr fixtures and parity-py.txt into *outdir*.
+    Returns the lines."""
     specs = parity_specs()
     traces = os.path.join(outdir, "traces")
     os.makedirs(traces, exist_ok=True)
@@ -632,21 +808,37 @@ def run_parity(outdir):
         write_trace(os.path.join(traces,
                                  "measured-%02d-%s.trace" % (i, wl.tool)),
                     wl)
+    a2tr_dir = os.path.join(outdir, "a2tr")
+    os.makedirs(a2tr_dir, exist_ok=True)
+    fixtures = a2tr_fixtures()
+    for name, events in sorted(fixtures.items()):
+        write_a2tr(os.path.join(a2tr_dir, name + ".a2tr"), events)
     with open(os.path.join(outdir, "runs.txt"), "w") as f:
-        f.write("# A2-1869 parity runs (label kind family mode abstraction "
-                "cap ev k tq prime adv cancel rounds)\n")
+        f.write("# A2-1873 parity runs (label kind family file mode "
+                "abstraction cap ev k tq prime adv cancel adm rounds)\n")
         for spec in specs:
-            f.write("RUN %s kind=%s family=%s mode=%s abst=%s cap=%s "
-                    "ev=%s k=%d tq=%d prime=%d adv=%s cancel=%d rounds=%d\n" %
+            f.write("RUN %s kind=%s family=%s file=%s mode=%s abst=%s "
+                    "cap=%s ev=%s k=%d tq=%d prime=%d adv=%s cancel=%d "
+                    "adm=%s rounds=%d\n" %
                     (spec["label"], spec["kind"],
-                     spec.get("family", "-"), spec["mode"],
-                     spec["abstraction"], spec["capacity"],
+                     spec.get("family", "-"), spec.get("file", "-"),
+                     spec["mode"], spec["abstraction"], spec["capacity"],
                      spec["eviction"], spec["topk"], spec["theta_q8"],
                      spec["prime"], spec["adversary"] or "none",
-                     spec["cancel_cycles"], spec["rounds"]))
+                     spec["cancel_cycles"], spec["admission"],
+                     spec["rounds"]))
     lines = []
     for spec in specs:
-        if spec["kind"] == "heldout":
+        if spec["kind"] == "a2tr":
+            wl, masked, dropped, digest = build_a2tr_workload(
+                os.path.join(a2tr_dir, spec["file"] + ".a2tr"))
+            lines.append("A2TR %s steps=%d masked=%d dropped=%d "
+                         "digest=%016x" %
+                         (spec["file"], len(wl.steps), masked, dropped,
+                          digest))
+            workloads = [wl]
+            prime_wls = [wl] if spec["prime"] else None
+        elif spec["kind"] == "heldout":
             workloads = [build_heldout(spec["family"], "eval")]
             prime_wls = [build_heldout(spec["family"], "train")] \
                 if spec["prime"] else None
@@ -662,6 +854,7 @@ def run_parity(outdir):
                         eviction=spec["eviction"],
                         adversary=spec["adversary"],
                         cancel_cycles=spec["cancel_cycles"],
+                        admission=spec["admission"],
                         spec_services=Predictor.SPECULATABLE_SERVICES)
         lines.append(parity_line(spec["label"],
                                  summarize(st, workloads, spec["rounds"])))
@@ -688,7 +881,7 @@ def run_parity(outdir):
 #: The predictor may be primed only on a train split; every eval content id
 #: is new, so there is zero train/test leakage.  These are documented
 #: deterministic *model* traces, not measured windows.
-HELDOUT_FAMILIES = ("http-get", "vfs-walk", "svc-mix")
+HELDOUT_FAMILIES = ("http-get", "vfs-walk", "svc-mix", "burst-mix")
 HELDOUT_SPLITS = ("train", "eval")
 HELDOUT_GUEST_TAIL = 250000.0
 
@@ -780,6 +973,42 @@ def _build_svc_mix(w, tag, services):
         _heldout_marker(w, ("CLOSE", job), content=job, role="mix-job")
 
 
+#: Service pattern of the burst family (shared by both splits): crc32
+#: holds 8/12 of the shared follow-up context, sha256 4/12.
+BURST_SERVICES = ("crc32", "crc32", "sha256", "crc32", "sha256", "crc32",
+                  "crc32", "crc32", "sha256", "crc32", "sha256", "crc32")
+
+
+def _build_burst(w, tag):
+    """Deterministic bursty/high-fanout contention family (A2-1873).
+
+    Two bursts of twelve jobs.  Each burst has a *scan* phase (twelve file
+    opens + reads with no demands between them) and a *drain* phase (submit
+    + demand + close per file).  Every scan read anticipates the job's
+    digest (one candidate at theta_q8=153, two at 77 -- sha256 holds 4/12
+    of the shared context, 4*256/12 = 85 >= 77), so with twelve scans the
+    eight-slot queue fills and queue admission control is exercised; the
+    drain consumes the anticipations.
+    """
+    w.steps.append(Step("marker", ("RUN", "burst-mix"),
+                        note="burst chain start"))
+    for b in range(1, 3):
+        files = ["%s-burst-%d-%02d" % (tag, b, i) for i in range(1, 13)]
+        # scan: open + read + submit each file with no demands between, so
+        # every read anticipates its own digest and the queue accumulates.
+        for i, fid in enumerate(files):
+            _heldout_marker(w, ("OPEN", fid), content=fid, role="burst-file")
+            _heldout_read(w, fid, 1024, "burst-file")
+            _heldout_submit(w, BURST_SERVICES[i], fid, 1024, "burst-file",
+                            "burst:dig", i + 1)
+        # drain: the demands arrive after the whole burst has been scanned.
+        for i, fid in enumerate(files):
+            _heldout_demand(w, BURST_SERVICES[i], fid, 1024, "burst-file",
+                            "burst:dig", i + 1)
+            _heldout_marker(w, ("CLOSE", fid), content=fid,
+                            role="burst-file")
+
+
 def build_heldout(family, split):
     """Build one held-out workload: *split* is ``train`` or ``eval``."""
     if family not in HELDOUT_FAMILIES:
@@ -796,6 +1025,9 @@ def build_heldout(family, split):
     elif family == "svc-mix":
         _build_svc_mix(w, tag, SVC_MIX_SERVICES[split])
         w.stage_count = 1
+    elif family == "burst-mix":
+        _build_burst(w, tag)
+        w.stage_count = 2
     else:
         _build_vfs(w, "%s-tree" % tag,
                    [("%s-file-%d" % (tag, i), size)
@@ -962,9 +1194,20 @@ class StrategyState(object):
     def _new_speculation(self, service, content, size, trigger_step,
                          context=None):
         if len(self.pending) >= MODEL["queue_depth"]:
-            self.refused += 1
-            self.wl_refused += 1
-            return None
+            if self.admission == "refuse":
+                self.refused += 1
+                self.wl_refused += 1
+                return None
+            # replace: cancel the oldest pending speculation (it already
+            # paid its marker store) and admit the newer, fresher one.
+            old = self.pending.pop(0)
+            self.replaced += 1
+            self.mispredicts += 1
+            self.wl_mispredicts += 1
+            self.wasted += self.spec_submit_cost()
+            self.wl_wasted += self.spec_submit_cost()
+            if self.cancel_cycles:
+                self.charge(self.cancel_cycles)
         key = result_key(service, content, size, context)
         for s in self.pending:
             if s.key == key:
@@ -1152,7 +1395,8 @@ class Predictor(StrategyState):
     def __init__(self, overhead_mult=1.0, theta=0.6, learn=True,
                  lookahead=None, mode="hints", topk=1, adversary=None,
                  abstraction="concrete", spec_services=None, capacity=None,
-                 eviction="none", theta_q8=None, cancel_cycles=0):
+                 eviction="none", theta_q8=None, cancel_cycles=0,
+                 admission="refuse"):
         StrategyState.__init__(self, overhead_mult, adversary=adversary)
         if mode not in PREDICTOR_MODES:
             raise ValueError("unknown predictor mode %r" % (mode,))
@@ -1168,10 +1412,16 @@ class Predictor(StrategyState):
         self.abstraction = abstraction
         self.spec_services = tuple(spec_services) if spec_services \
             else self.DIGEST_SERVICES
+        if admission not in ADMISSION_POLICIES:
+            raise ValueError("unknown admission policy %r" % (admission,))
         self.capacity = capacity          # context entries (None = unbounded)
         self.eviction = eviction
         self.theta_q8 = theta_q8          # fixed-point confidence (A2-1869)
         self.cancel_cycles = cancel_cycles
+        self.admission = admission
+        self.replaced = 0                 # queue admissions after eviction
+        self.pinned = set()               # context keys protected from churn
+        self.priming = False              # set during offline table passes
         self.hist = []                    # last HISTORY symbols (bounded)
         self.scope = None                 # chain scope = RUN marker tool
         self.table = {}                   # (scope, order) -> {ctx: {sym: n}}
@@ -1227,6 +1477,7 @@ class Predictor(StrategyState):
                 tbl[ctx][sym] = 1
             self.tick += 1
             self.last_used[key] = self.tick
+            self._maybe_pin(key)
             return
         if self.capacity is None:
             if len(tbl) < self.TABLE_CAP:
@@ -1234,6 +1485,9 @@ class Predictor(StrategyState):
                 self.entries.append(key)
                 self.tick += 1
                 self.last_used[key] = self.tick
+                if self.priming:
+                    self.pinned.add(key)
+                self._maybe_pin(key)
             return
         if len(self.entries) >= self.capacity and not self._evict():
             return
@@ -1242,6 +1496,21 @@ class Predictor(StrategyState):
         self.entries.append(key)
         self.tick += 1
         self.last_used[key] = self.tick
+        if self.priming:
+            self.pinned.add(key)
+        self._maybe_pin(key)
+
+    def _maybe_pin(self, key):
+        """Pin a context once its best follower holds >= PIN_Q8 of its
+        observations (monotone); primed contexts are pinned at birth."""
+        scope, order, ctx = key
+        dist = self.table.get((scope, order), {}).get(ctx)
+        if not dist:
+            return
+        total = sum(dist.values())
+        best = max(dist.values())
+        if total and (best * 256) // total >= PIN_Q8:
+            self.pinned.add(key)
 
     def _drop_entry(self, key, purge_bucket=False):
         scope, order, ctx = key
@@ -1252,6 +1521,7 @@ class Predictor(StrategyState):
             self.table.pop((scope, order), None)
         self.entries.remove(key)
         self.last_used.pop(key, None)
+        self.pinned.discard(key)
 
     def _evict(self):
         """Free one capacity slot; return True iff a slot is now free."""
@@ -1259,6 +1529,18 @@ class Predictor(StrategyState):
             return False
         if self.eviction == "lru":
             victim = min(self.entries,
+                         key=lambda k: (self.last_used.get(k, 0),
+                                        self.entries.index(k)))
+            self._drop_entry(victim)
+            return True
+        if self.eviction == "pinned-lru":
+            # Protect primed/high-confidence contexts: evict the LRU
+            # *unpinned* context; if every context is pinned, refuse the new
+            # one (drop-new admission) rather than churn a protected entry.
+            unpinned = [k for k in self.entries if k not in self.pinned]
+            if not unpinned:
+                return False
+            victim = min(unpinned,
                          key=lambda k: (self.last_used.get(k, 0),
                                         self.entries.index(k)))
             self._drop_entry(victim)
@@ -1380,8 +1662,17 @@ class Predictor(StrategyState):
         """Learn the transition table from offline passes (no cost model).
 
         Models a table persisted across boots: the measured replay then runs
-        with a cold shadow/result state but a warm chain table.
+        with a cold shadow/result state but a warm chain table.  Contexts
+        learned here are *pinned* (pinned-lru never churns them while an
+        unpinned context exists).
         """
+        self.priming = True
+        try:
+            self._prime_pass(workloads, rounds)
+        finally:
+            self.priming = False
+
+    def _prime_pass(self, workloads, rounds):
         for _ in range(rounds):
             for wl in workloads:
                 for step in wl.steps:
@@ -1513,14 +1804,14 @@ def replay_one(cls, workloads, rounds=1, overhead_mult=1.0, theta=0.6,
                learn=True, lookahead=None, prime=0, prime_workloads=None,
                mode="hints", topk=1, adversary=None, abstraction="concrete",
                spec_services=None, capacity=None, eviction="none",
-               theta_q8=None, cancel_cycles=0):
+               theta_q8=None, cancel_cycles=0, admission="refuse"):
     if cls is Predictor:
         st = cls(overhead_mult=overhead_mult, theta=theta, learn=learn,
                  lookahead=lookahead, mode=mode, topk=topk,
                  adversary=adversary, abstraction=abstraction,
                  spec_services=spec_services, capacity=capacity,
                  eviction=eviction, theta_q8=theta_q8,
-                 cancel_cycles=cancel_cycles)
+                 cancel_cycles=cancel_cycles, admission=admission)
     else:
         st = cls(overhead_mult=overhead_mult)
     if prime and isinstance(st, Predictor):
@@ -1588,6 +1879,8 @@ def summarize(st, workloads, rounds):
         "spec_services": list(st.spec_services) if isinstance(st, Predictor)
         else None,
         "capacity": st.capacity if isinstance(st, Predictor) else None,
+        "admission": st.admission if isinstance(st, Predictor) else None,
+        "replaced": st.replaced if isinstance(st, Predictor) else None,
         "eviction": st.eviction if isinstance(st, Predictor) else None,
         "table_entries": len(st.entries) if isinstance(st, Predictor)
         else None,

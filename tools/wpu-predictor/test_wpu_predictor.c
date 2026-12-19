@@ -548,6 +548,242 @@ static void test_forbidden_step(void)
     CHECK(a.specs == b.specs && a.accepted == b.accepted, "forbidden inert");
 }
 
+
+/* ------------------------------------------------------------------ */
+/* A2-1873: pinned-lru, admission control, burst contention, .a2tr      */
+/* ------------------------------------------------------------------ */
+
+static void patch_byte(const char *path, size_t off, uint8_t value)
+{
+    /* rewrite a single byte of the last fixture */
+    uint8_t buf[96];
+    size_t len = 0;
+    FILE *f = fopen(path, "rb");
+    len = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    if (off < len) {
+        buf[off] = value;
+        f = fopen(path, "wb");
+        fwrite(buf, 1, len, f);
+        fclose(f);
+    }
+}
+
+static int write_mini_a2tr(const char *path, int mode)
+{
+    uint8_t buf[48 + 5 * 8];
+    FILE *f;
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x41; buf[1] = 0x54; buf[2] = 0x52; buf[3] = 0x32;
+    buf[4] = 1;              /* version 1 */
+    buf[6] = 48;             /* header length */
+    buf[8] = 8;              /* record size */
+    if (mode == 0) {         /* minimal: 2 records */
+        buf[24] = 2;
+        buf[48] = 10;
+        buf[52] = 0x00; buf[53] = 0xC0; buf[54] = 0x01; buf[55] = 0x11;
+        buf[56] = 5;
+        buf[60] = 0x01; buf[61] = 0xC0; buf[62] = 0x02; buf[63] = 0x20;
+    } else {                 /* rich: read, masked, masked, outside, write */
+        buf[24] = 5;
+        buf[48] = 1;
+        buf[52] = 0x00; buf[53] = 0xC0; buf[54] = 0x03; buf[55] = 0x11;
+        buf[56] = 2;
+        buf[60] = 0x01; buf[61] = 0xC0; buf[62] = 0x04; buf[63] = 0x03;
+        buf[64] = 3;
+        buf[68] = 0x02; buf[69] = 0xC0; buf[70] = 0x05; buf[71] = 0x40;
+        buf[72] = 4;
+        buf[76] = 0x00; buf[77] = 0x03; buf[78] = 0x06; buf[79] = 0x01;
+        buf[80] = 5;
+        buf[84] = 0x01; buf[85] = 0xC0; buf[86] = 0x07; buf[87] = 0x20;
+    }
+    f = fopen(path, "wb");
+    if (f == NULL) {
+        return 0;
+    }
+    fwrite(buf, 1, mode == 0 ? (size_t)(48 + 2 * 8)
+                             : (size_t)(48 + 5 * 8), f);
+    fclose(f);
+    return 1;
+}
+
+static void test_pinned_lru(void)
+{
+    wp_state st;
+    wp_sym ctx, s1;
+    int i, ei;
+    wp_state_init(&st, 0, 0, 1, 153, WP_SPEC_MASK_ALL, 3, WP_EV_PINNED_LRU,
+                  WP_ADV_NONE, 0.0);
+    ctx = mk_sym(WP_SYM_RUN, WP_SVC_NONE, 1, -1, -1);
+    s1 = mk_sym(WP_SYM_OPEN, WP_SVC_NONE, 2, -1, -1);
+    st.priming = 1;
+    st.scope = 1; CHECK(wp_test_learn(&st, 1, &ctx, &s1) == 1, "pin 1");
+    st.scope = 2; CHECK(wp_test_learn(&st, 1, &ctx, &s1) == 1, "pin 2");
+    st.scope = 3; CHECK(wp_test_learn(&st, 1, &ctx, &s1) == 1, "pin 3");
+    st.priming = 0;
+    CHECK(st.nentries == 3, "three primed entries");
+    st.scope = 4;
+    CHECK(wp_test_learn(&st, 1, &ctx, &s1) == 0, "all-pinned drops new");
+    CHECK(st.nentries == 3, "pinned entries preserved");
+    for (i = 0; i < WP_MAX_CAPACITY; i++) {
+        if (st.tbl[i].used && st.tbl[i].scope == 2) {
+            st.tbl[i].pinned = 0;
+        }
+    }
+    CHECK(wp_test_learn(&st, 1, &ctx, &s1) == 1, "unpinned evicted first");
+    CHECK(st.nentries == 3, "entry count after unpinned eviction");
+    st.scope = 2;
+    CHECK(wp_table_find(&st, 1, &ctx, NULL) < 0, "unpinned scope gone");
+    /* confidence promotion: a 5:1 share is >= PIN_Q8/256 */
+    wp_state_init(&st, 0, 0, 1, 153, WP_SPEC_MASK_ALL, 8, WP_EV_PINNED_LRU,
+                  WP_ADV_NONE, 0.0);
+    st.scope = 7;
+    for (i = 0; i < 5; i++) {
+        wp_test_learn(&st, 1, &ctx, &s1);
+    }
+    ei = wp_table_find(&st, 1, &ctx, NULL);
+    CHECK(ei >= 0 && st.tbl[ei].pinned == 1, "confidence promotion");
+}
+
+static void test_burst_and_admission(void)
+{
+    wp_pool p;
+    wp_workload tr, ev;
+    wp_state st;
+    const wp_workload *pw[1];
+    p.n = 0;
+    CHECK(wp_build_heldout(&p, "burst-mix", "train", &tr) == 1,
+          "burst train build");
+    CHECK(wp_build_heldout(&p, "burst-mix", "eval", &ev) == 1,
+          "burst eval build");
+    CHECK(ev.n > 100, "burst step count");
+    pw[0] = &tr;
+    wp_state_init(&st, 0, 1, 1, 153, WP_SPEC_MASK_ALL, 64, WP_EV_NONE,
+                  WP_ADV_NONE, 0.0);
+    wp_state_set_admission(&st, WP_ADM_REFUSE);
+    wp_prime(&p, &st, pw, 1);
+    wp_run_workload(&p, &st, &ev);
+    CHECK(st.refused > 0, "burst fills the queue");
+    CHECK(st.replaced == 0, "refuse mode replaces nothing");
+    CHECK(st.accepted > 0, "burst anticipations accepted");
+    wp_state_init(&st, 0, 1, 1, 153, WP_SPEC_MASK_ALL, 64, WP_EV_NONE,
+                  WP_ADV_NONE, 0.0);
+    wp_state_set_admission(&st, WP_ADM_REPLACE);
+    wp_prime(&p, &st, pw, 1);
+    wp_run_workload(&p, &st, &ev);
+    CHECK(st.refused == 0, "replace mode never refuses");
+    CHECK(st.replaced > 0, "replace cancels the oldest");
+}
+
+static void test_a2tr(void)
+{
+    static const char path[] = "/tmp/wp-a2tr-mini.a2tr";
+    static const char rich[] = "/tmp/wp-a2tr-rich.a2tr";
+    wp_pool p;
+    wp_workload w;
+    long masked, dropped;
+    unsigned long long dg;
+    p.n = 0;
+    CHECK(write_mini_a2tr(path, 0), "write mini fixture");
+    CHECK(wp_read_a2tr(&p, path, &w, &masked, &dropped, &dg) == 1,
+          "read mini fixture");
+    CHECK(w.n == 2 && masked == 0 && dropped == 0, "mini counts");
+    CHECK(w.steps[0].kind == WP_K_BUS_READ, "raw pin 1 = READ (A2-1827)");
+    CHECK(w.steps[1].kind == WP_K_BUS_WRITE, "raw pin 0 = WRITE");
+    CHECK(w.steps[0].size == 1 && w.steps[1].size == 2, "data bytes");
+    CHECK(dg == 0x1f93f521226812c2ull, "FNV digest golden");
+    CHECK(write_mini_a2tr(rich, 1), "write rich fixture");
+    p.n = 0;
+    CHECK(wp_read_a2tr(&p, rich, &w, &masked, &dropped, &dg) == 1,
+          "read rich fixture");
+    CHECK(w.n == 2, "rich steps");
+    CHECK(masked == 2, "sync + marker masked");
+    CHECK(dropped == 1, "out-of-window record dropped");
+    /* malformed containers fail closed */
+    write_mini_a2tr(path, 0);
+    patch_byte(path, 0, 0x00);
+    CHECK(wp_read_a2tr(&p, path, &w, &masked, &dropped, &dg) == 0,
+          "bad magic");
+    write_mini_a2tr(path, 0);
+    patch_byte(path, 4, 9);
+    CHECK(wp_read_a2tr(&p, path, &w, &masked, &dropped, &dg) == 0,
+          "bad version");
+    write_mini_a2tr(path, 0);
+    patch_byte(path, 6, 40);
+    CHECK(wp_read_a2tr(&p, path, &w, &masked, &dropped, &dg) == 0,
+          "bad header length");
+    write_mini_a2tr(path, 0);
+    patch_byte(path, 8, 4);
+    CHECK(wp_read_a2tr(&p, path, &w, &masked, &dropped, &dg) == 0,
+          "bad record size");
+    write_mini_a2tr(path, 0);
+    patch_byte(path, 24, 9);
+    CHECK(wp_read_a2tr(&p, path, &w, &masked, &dropped, &dg) == 0,
+          "truncated payload");
+    write_mini_a2tr(path, 0);
+    patch_byte(path, 55, 0x91);   /* reserved bit set */
+    CHECK(wp_read_a2tr(&p, path, &w, &masked, &dropped, &dg) == 0,
+          "reserved flag");
+    remove(path);
+    remove(rich);
+}
+
+static void test_a2tr_fuzz(void)
+{
+    static const char path[] = "/tmp/wp-a2tr-fuzz.a2tr";
+    uint8_t buf[256];
+    int i, j, ok_count = 0;
+    for (i = 0; i < 400; i++) {
+        size_t len;
+        FILE *f;
+        rng_state = 0x5bd1e995u ^ (uint32_t)i;
+        if (i % 2 == 0) {
+            uint32_t n = rng_next() % 12u;
+            len = 48 + n * 8u;
+            memset(buf, 0, sizeof(buf));
+            buf[0] = 0x41; buf[1] = 0x54; buf[2] = 0x52; buf[3] = 0x32;
+            buf[4] = 1; buf[6] = 48; buf[8] = 8;
+            buf[24] = (uint8_t)n;
+            for (j = 0; j < (int)n; j++) {
+                uint8_t *r = buf + 48 + j * 8;
+                uint32_t d = rng_next() % 64u;
+                uint16_t addr = (uint16_t)(0xC000u + (rng_next() % 0x140u));
+                r[0] = (uint8_t)d;
+                r[4] = (uint8_t)(addr & 0xFFu);
+                r[5] = (uint8_t)(addr >> 8);
+                r[6] = (uint8_t)rng_next();
+                r[7] = (uint8_t)(rng_next() & 0x7Fu); /* known flags only */
+            }
+        } else {
+            len = 48 + (rng_next() % 120u);
+            for (j = 0; j < (int)len && j < (int)sizeof(buf); j++) {
+                buf[j] = (uint8_t)(rng_next() & 0xFFu);
+            }
+        }
+        f = fopen(path, "wb");
+        if (f == NULL) {
+            break;
+        }
+        fwrite(buf, 1, len, f);
+        fclose(f);
+        {
+            wp_pool p;
+            wp_workload w;
+            long m, d;
+            unsigned long long g;
+            int rc;
+            p.n = 0;
+            rc = wp_read_a2tr(&p, path, &w, &m, &d, &g);
+            CHECK(rc == 0 || rc == 1, "a2tr fuzz decodes without crash");
+            if (rc == 1) {
+                ok_count++;
+            }
+        }
+    }
+    remove(path);
+    CHECK(ok_count > 0, "a2tr fuzz exercised valid decodes");
+}
+
 int main(void)
 {
     test_masking();
@@ -561,6 +797,10 @@ int main(void)
     test_fuzz();
     test_determinism();
     test_forbidden_step();
+    test_pinned_lru();
+    test_burst_and_admission();
+    test_a2tr();
+    test_a2tr_fuzz();
     printf("A2-1869 C99 predictor tests: %d checks, %d failures\n", g_checks,
            g_failures);
     return g_failures == 0 ? 0 : 1;

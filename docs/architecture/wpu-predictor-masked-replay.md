@@ -1,7 +1,7 @@
 # WPU P1 — Masked-Feature Service-Chain Predictor & A2-1631 Replay Oracle
 
 Status: **HOST / MODEL complete (`A2-1828`, GitHub #20; extended by
-`A2-1864` and `A2-1869`)** — a deterministic trace-driven predictor/replay
+`A2-1864`, `A2-1869` and `A2-1873`)** — a deterministic trace-driven predictor/replay
 harness seeded from the measured A2-1631 workload corpus, with strict
 masked-feature enforcement (no CPU-only inputs), a matched three-strategy
 comparison (reactive / memoization / explicit-marker transition predictor),
@@ -12,7 +12,10 @@ confidence gating, explicit hints vs transparent bus-only observation, and
 a correctness-independent result-validation contract), and the `A2-1869`
 extension: a fixed-memory C99 predictor/validator with bit-for-bit parity,
 a strictly masked `slot_submit` projection of the measured corpus, and a
-exact RAM/eviction/contention sweep.
+exact RAM/eviction/contention sweep.  `A2-1873` adds the `pinned-lru`
+eviction policy, a bursty queue-contention family with admission control, a
+freestanding Cortex-M33 `CROSS-BUILD` check and the masked `.a2tr`
+passive-bus ingestion bridge (section 10).
 **0 `os/` bytes, 0 MAME boots**; every number here is a HOST model
 result, not an EMU or PHYSICAL measurement.
 
@@ -376,7 +379,7 @@ is refused with a generation mismatch and the guest falls back.
 ## 7. Reproduction
 
 ```
-# unit suite ×2 (deterministic; 94 tests)
+# unit suite ×2 (deterministic; 100 tests)
 python3 -I -B scripts/test-wpu-predictor-masked-replay.py
 python3 -I -B scripts/test-wpu-predictor-masked-replay.py
 
@@ -404,6 +407,9 @@ make -C tools/wpu-predictor
 ./tools/wpu-predictor/build/wpu_predictor --sweep build/a21869-parity/traces
 # differential + plain/ASan-x2 battery (bit-for-bit replay parity)
 python3 -I -B scripts/test-a21869-parity.py
+
+# A2-1873: Cortex-M33 freestanding crosscheck (SKIPs without the toolchain)
+make -C tools/wpu-predictor crosscheck
 
 # self-test and corpus listing
 python3 scripts/wpu-predictor-masked-replay.py --self-test
@@ -553,3 +559,101 @@ Findings (all MODEL):
 `net` figures are sums of model cycle costs and carry the corpus's own
 traffic scale (tens of millions of cycles); the parity harness pins them
 against the reference, not against a guest measurement.
+
+## 10. Phase 3: `pinned-lru`, queue contention, Cortex-M33 cross-build & `.a2tr` ingestion (A2-1873)
+
+All HOST / MODEL except the explicitly labelled `CROSS-BUILD` toolchain
+check.  The reference and the C99 tool implement every rule below
+identically; the 60-line differential matrix (58 replay runs + 2 `.a2tr`
+decode summaries) is byte-identical across x2 plain and x2 ASan/UBSan
+builds, and the C99 unit/fuzz suite reports 20,940 checks / 0 failures.
+
+### 10.1 `pinned-lru` eviction
+
+A context is **pinned** when it is learned during an offline priming pass,
+or when its best follower holds `PIN_Q8 = 205/256` (about 0.8) of its
+observed transitions (the flag is monotone).  `pinned-lru` evicts the
+least-recently-touched **unpinned** context and, when every context is
+pinned, drops the new one instead of churning a protected entry.  This is
+the A2-1869 finding's fix: at a hard 64-entry cap, plain LRU churned
+`vfs-walk`'s primed contexts and dropped anticipation from 6/6 to 0/6.
+
+| workload / mode | cap | none | lru | decay | pinned-lru |
+|---|---:|---:|---:|---:|---:|
+| vfs-walk / hints | 64 | 6/6, 214.8 M | 0/6, 151.8 M | 0/6, 151.8 M | **6/6, 214.8 M** |
+| vfs-walk / hints | 16 | 1/6, 156.2 M | 0/6, 151.8 M | 0/6, 151.8 M | **1/6, 156.2 M** |
+| vfs-walk / observation | 16 | 4/6, 199.0 M | 0/6, 151.8 M | 0/6, 151.8 M | **4/6, 199.0 M** |
+| http-get / hints | 16 | 3/6, 312.8 M | 0/6, 241.3 M | 0/6, 241.3 M | **3/6, 312.8 M** |
+| http-get / hints | 64 | 6/6, 316.5 M | 6/6, 316.5 M | 6/6, 316.5 M | 6/6, 316.5 M |
+
+(`accepted/6` and net cycles; `theta_q8=153`, K=1.  `accepted` counts the
+digest/copy anticipations of the six-demand eval split.)
+
+### 10.2 Bursty contention family and admission control
+
+`burst-mix` is the fourth held-out family: two bursts of twelve jobs, each
+a scan phase (open + read + submit per file, no demands between) followed
+by a drain phase (demand + close).  Every scan read anticipates its
+digest, so the eight-slot queue fills deterministically; `sha256` holds
+4/12 of the shared follow-up context, which is why K=2/`theta_q8=77` adds
+a second candidate.  Sweep rows (cap 64, eviction none, `theta_q8=153`,
+cancel 0; `refused` = queue-full refusals, `replaced` = oldest-ticket
+cancellations under replace admission):
+
+| mode | admission | K | specs | accepted | mispredicts | refused | replaced | net |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| hints | refuse | 1 | 16 | 7 | 8 | 55 | 0 | 652,368,000 |
+| hints | replace | 1 | 38 | 5 | 28 | 0 | 23 | 660,840,000 |
+| hints | refuse | 4 | 16 | 7 | 8 | 55 | 0 | 652,368,000 |
+| hints | replace | 4 | 38 | 5 | 28 | 0 | 23 | 660,840,000 |
+| observation | refuse | 1 | 14 | 10 | 4 | 20 | 0 | 671,320,000 |
+| observation | replace | 1 | 24 | 10 | 14 | 0 | 11 | 671,220,000 |
+
+Replace admission converts refusals into cancellations (each charged the
+speculative marker store, plus `cancel_cycles` when modelled); on this
+fanout it is net-positive in hints mode and net-negative in observation
+mode, where it discards fresher tickets.  `cancel=6` charges 6 cycles per
+cancelled ticket (48 cycles for the eight hints-mode mispredictions).
+
+### 10.3 Cortex-M33 freestanding cross-build (`CROSS-BUILD`)
+
+`make -C tools/wpu-predictor crosscheck` compiles `wpu_predictor.c` with
+`arm-none-eabi-gcc -ffreestanding -Os -mcpu=cortex-m33 -mthumb
+-fno-exceptions -fstack-usage -Wall -Wextra -Werror -DWP_FREESTANDING`
+(SKIPs cleanly without the toolchain):
+
+| item | bytes |
+|---|---:|
+| `.text` | 8,096 |
+| `.rodata` (+ `.rodata.str1.1`) | 256 (+319) |
+| `.data` / `.bss` | 0 / 0 |
+| libc/malloc imports (`nm -u`) | **none** (freestanding shims provide `memcpy`/`memset`/`memmove`/`strcmp`/`strlen`) |
+| compiler-runtime imports | ARM EABI soft-float helpers (`__aeabi_d*`), resolved by libgcc |
+| linked `-nostdlib -lgcc` ELF | text 10,420, undefined symbols **none** |
+
+Worst-case per-function stack (`-fstack-usage`): 584 B in the `build_burst`
+workload builder, 232 B in `wp_ranked_symbols` (the predictor core's worst),
+208 B in `wp_observe`; well under a 1 KiB task budget.  None of these are
+hardware measurements; they are toolchain artifacts of the host build.
+
+### 10.4 `.a2tr` ingestion contract (raw-pin dialect)
+
+`wp_read_a2tr()`/`read_a2tr()` decode v0.1 files: a 48-byte little-endian
+header (magic `A2TR`, version 1, header 48, record 8, reserved 0, then
+capacity/total/recorded/dropped/trigger fields) followed by 8-byte records
+`[delta u32][address u16][data u8][flags u8]`.  The R/W bit is the **raw
+slot pin** per A2-1827: high = READ, low = WRITE.  Masking is strict:
+
+* `SYNC` (opcode fetch, emu-oracle-only) and `MARKER` (host-synthesized)
+  records are counted as masked and never reach the predictor;
+* a record outside the watched window (default `$C000-$C0FF`) is counted
+  and dropped;
+* a reserved or unknown flag bit, bad magic/version/geometry or a truncated
+  payload fails the whole file closed.
+
+Emitted steps are bus events `(READ|WRITE, a2tr:ADDR)` with the record's
+delta as their cycle advance, so the predictor's observation mode consumes
+the passive bus timeline directly.  Decoding is deterministic and mirrored
+byte-for-byte in both implementations; each fixture also prints an FNV-1a 64
+digest over `(kind, address, data)` per step (two fixtures are part of the
+parity matrix, including the polarity and masking edge cases).

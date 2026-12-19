@@ -7,11 +7,80 @@
  */
 #include "wpu_predictor.h"
 
+#ifdef WP_FREESTANDING
+#include <stddef.h>
+#include <stdint.h>
+
+/* Freestanding runtime shim: a real firmware links its own libc, but the
+ * crosscheck build must resolve every reference inside the object so
+ * `nm -u` is empty.  GCC may lower struct copies/loops to these calls. */
+void *memcpy(void *d, const void *s, size_t n)
+{
+    unsigned char *dd = (unsigned char *)d;
+    const unsigned char *ss = (const unsigned char *)s;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        dd[i] = ss[i];
+    }
+    return d;
+}
+
+void *memmove(void *d, const void *s, size_t n)
+{
+    unsigned char *dd = (unsigned char *)d;
+    const unsigned char *ss = (const unsigned char *)s;
+    if (dd == ss || n == 0) {
+        return d;
+    }
+    if (dd < ss) {
+        size_t i;
+        for (i = 0; i < n; i++) {
+            dd[i] = ss[i];
+        }
+    } else {
+        size_t i = n;
+        while (i > 0) {
+            i--;
+            dd[i] = ss[i];
+        }
+    }
+    return d;
+}
+
+void *memset(void *d, int c, size_t n)
+{
+    unsigned char *dd = (unsigned char *)d;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        dd[i] = (unsigned char)c;
+    }
+    return d;
+}
+
+int strcmp(const char *a, const char *b)
+{
+    while (*a != '\0' && *a == *b) {
+        a++;
+        b++;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+size_t strlen(const char *s)
+{
+    size_t n = 0;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+#else
 #include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#endif
 
 /* ------------------------------------------------------------------ */
 /* names, interning, owners, masking                                   */
@@ -25,6 +94,9 @@ static const char *const WP_SVC_NAMES[] = {
 static const char *const WP_SYM_NAMES[] = {
     "RUN", "OPEN", "CLOSE", "GUEST", "READ", "WRITE", "DEMAND", "SUBMIT"
 };
+
+static void wp_put_str(char *d, size_t cap, size_t *o, const char *s);
+static void wp_put_num(char *d, size_t cap, size_t *o, int v, int width);
 
 int wp_intern(wp_pool *p, const char *s)
 {
@@ -40,7 +112,10 @@ int wp_intern(wp_pool *p, const char *s)
     if (p->n >= WP_MAX_STR) {
         return -1;
     }
-    snprintf(p->s[p->n], WP_STR_LEN, "%s", s);
+    {
+        size_t o = 0;
+        wp_put_str(p->s[p->n], WP_STR_LEN, &o, s);
+    }
     return p->n++;
 }
 
@@ -83,13 +158,44 @@ uint8_t wp_owner_of(uint8_t svc)
     }
 }
 
+static void wp_put_str(char *d, size_t cap, size_t *o, const char *s)
+{
+    while (*s != '\0' && *o + 1 < cap) {
+        d[(*o)++] = *s++;
+    }
+    d[*o] = '\0';
+}
+
+static void wp_put_num(char *d, size_t cap, size_t *o, int v, int width)
+{
+    char tmp[12];
+    int n = 0;
+    if (v < 0) {
+        v = 0;
+    }
+    do {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    while (n < width) {
+        tmp[n++] = '0';
+    }
+    while (n > 0 && *o + 1 < cap) {
+        d[(*o)++] = tmp[--n];
+    }
+    d[*o] = '\0';
+}
+
 int16_t wp_role_marker(wp_pool *p, int16_t role)
 {
     char buf[WP_STR_LEN];
+    size_t o = 0;
     if (role < 0 || role >= p->n) {
         return -1;
     }
-    snprintf(buf, sizeof(buf), "\x01%s", p->s[role]);
+    buf[o++] = '\x01';
+    buf[o] = '\0';
+    wp_put_str(buf, sizeof(buf), &o, p->s[role]);
     return (int16_t)wp_intern(p, buf);
 }
 
@@ -406,6 +512,26 @@ static int wp_evict(wp_state *st)
         st->nentries--;
         return 1;
     }
+    if (st->eviction == WP_EV_PINNED_LRU) {
+        /* Protect primed/high-confidence contexts: evict the LRU unpinned
+         * context; if every context is pinned, drop the new one instead of
+         * churning a protected entry. */
+        int best = -1;
+        for (i = 0; i < WP_MAX_CAPACITY; i++) {
+            if (!st->tbl[i].used || st->tbl[i].pinned) {
+                continue;
+            }
+            if (best < 0 || st->tbl[i].last_used < st->tbl[best].last_used) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            return 0;
+        }
+        st->tbl[best].used = 0;
+        st->nentries--;
+        return 1;
+    }
     for (i = 0; i < WP_MAX_CAPACITY; i++) {
         if (!st->tbl[i].used) {
             continue;
@@ -426,6 +552,22 @@ static int wp_evict(wp_state *st)
     return st->nentries < st->capacity;
 }
 
+static void wp_maybe_pin(wp_entry *e)
+{
+    long total = 0;
+    long best = 0;
+    int i;
+    for (i = 0; i < e->dist.n; i++) {
+        total += e->dist.count[i];
+        if (e->dist.count[i] > best) {
+            best = e->dist.count[i];
+        }
+    }
+    if (total > 0 && (best * 256L) / total >= WP_PIN_Q8) {
+        e->pinned = 1;
+    }
+}
+
 static int wp_table_add(wp_state *st, int order, const wp_sym *ctx,
                         const wp_sym *sym)
 {
@@ -443,6 +585,7 @@ static int wp_table_add(wp_state *st, int order, const wp_sym *ctx,
             d->n++;
         }
         st->tbl[i].last_used = ++st->tick;
+        wp_maybe_pin(&st->tbl[i]);
         return 1;
     }
     if (st->nentries >= st->capacity && !wp_evict(st)) {
@@ -468,7 +611,11 @@ static int wp_table_add(wp_state *st, int order, const wp_sym *ctx,
     e->dist.n = 1;
     e->dist.sym[0] = *sym;
     e->dist.count[0] = 1;
+    if (st->priming) {
+        e->pinned = 1;
+    }
     e->last_used = ++st->tick;
+    wp_maybe_pin(e);
     st->nentries++;
     return 1;
 }
@@ -587,11 +734,19 @@ void wp_state_init(wp_state *st, int mode, int abstraction, int topk,
     st->capacity = capacity < 1 ? 1
                   : (capacity > WP_MAX_CAPACITY ? WP_MAX_CAPACITY : capacity);
     st->eviction = eviction;
+    st->admission = WP_ADM_REFUSE;
     st->adversary = adversary;
     st->cancel_cycles = cancel_cycles;
+    st->priming = 0;
+    st->replaced = 0;
     st->scope = -1;
     st->nbind = 0;
     st->nserved = 0;
+}
+
+void wp_state_set_admission(wp_state *st, wp_admission admission)
+{
+    st->admission = admission;
 }
 
 void wp_note_write(wp_state *st, int16_t content)
@@ -725,7 +880,9 @@ static void wp_poison(wp_pool *p, wp_state *st, wp_spec *sp)
     }
     if (st->adversary == WP_ADV_WRONG_IDENTITY) {
         char buf[WP_STR_LEN];
-        snprintf(buf, sizeof(buf), "%s?", p->s[sp->content]);
+        size_t o = 0;
+        wp_put_str(buf, sizeof(buf), &o, p->s[sp->content]);
+        wp_put_str(buf, sizeof(buf), &o, "?");
         sp->content = (int16_t)wp_intern(p, buf);
     }
     if (st->adversary == WP_ADV_STALE || st->adversary == WP_ADV_ALL) {
@@ -740,8 +897,24 @@ static void wp_new_speculation(wp_pool *p, wp_state *st, uint8_t svc,
     wp_key k;
     wp_spec *sp;
     if (st->npending >= WP_QUEUE_DEPTH) {
-        st->refused++;
-        return;
+        if (st->admission == WP_ADM_REFUSE) {
+            st->refused++;
+            return;
+        } else {
+            int q;
+            /* replace: cancel the oldest pending speculation (already
+             * charged its marker store) and admit the fresher one */
+            for (q = 1; q < st->npending; q++) {
+                st->pending[q - 1] = st->pending[q];
+            }
+            st->npending--;
+            st->replaced++;
+            st->mispredicts++;
+            st->wasted += wp_spec_submit_cost(st);
+            if (st->cancel_cycles > 0.0) {
+                wp_charge(st, st->cancel_cycles);
+            }
+        }
     }
     k.svc = svc;
     k.content = content;
@@ -1057,6 +1230,7 @@ void wp_prime(wp_pool *p, wp_state *st, const wp_workload *const *wls,
               int nwl)
 {
     int w, i, order;
+    st->priming = 1;
     for (w = 0; w < nwl; w++) {
         const wp_workload *wl = wls[w];
         for (i = 0; i < wl->n; i++) {
@@ -1087,6 +1261,7 @@ void wp_prime(wp_pool *p, wp_state *st, const wp_workload *const *wls,
             st->hist[st->nhist++] = sym;
         }
     }
+    st->priming = 0;
     st->nhist = 0;
 }
 
@@ -1220,8 +1395,14 @@ static void build_http(wp_pool *p, wp_workload *w, const char *tag)
     for (i = 1; i <= 3; i++) {
         char body[WP_STR_LEN], resp[WP_STR_LEN];
         int16_t cbody, cresp;
-        snprintf(body, sizeof(body), "%s-body-%d", tag, i);
-        snprintf(resp, sizeof(resp), "%s-resp-%d", tag, i);
+        size_t o = 0;
+        wp_put_str(body, sizeof(body), &o, tag);
+        wp_put_str(body, sizeof(body), &o, "-body-");
+        wp_put_num(body, sizeof(body), &o, i, 1);
+        o = 0;
+        wp_put_str(resp, sizeof(resp), &o, tag);
+        wp_put_str(resp, sizeof(resp), &o, "-resp-");
+        wp_put_num(resp, sizeof(resp), &o, i, 1);
         cbody = (int16_t)wp_intern(p, body);
         cresp = (int16_t)wp_intern(p, resp);
         add_marker2(p, w, "OPEN", body, cbody, r_req);
@@ -1249,7 +1430,9 @@ static void build_vfs(wp_pool *p, wp_workload *w, const char *tag)
     char tree[WP_STR_LEN];
     int16_t ctree;
     int i;
-    snprintf(tree, sizeof(tree), "%s-tree", tag);
+    size_t o = 0;
+    wp_put_str(tree, sizeof(tree), &o, tag);
+    wp_put_str(tree, sizeof(tree), &o, "-tree");
     ctree = (int16_t)wp_intern(p, tree);
     add_marker2(p, w, "RUN", "vfs-walk", -1, -1);
     add_marker2(p, w, "OPEN", tree, ctree, r_dir);
@@ -1258,7 +1441,10 @@ static void build_vfs(wp_pool *p, wp_workload *w, const char *tag)
     for (i = 0; i < 3; i++) {
         char file[WP_STR_LEN];
         int16_t cfile, r;
-        snprintf(file, sizeof(file), "%s-file-%d", tag, i + 1);
+        size_t oo = 0;
+        wp_put_str(file, sizeof(file), &oo, tag);
+        wp_put_str(file, sizeof(file), &oo, "-file-");
+        wp_put_num(file, sizeof(file), &oo, i + 1, 1);
         cfile = (int16_t)wp_intern(p, file);
         r = (int16_t)wp_intern(p, roles[i]);
         add_marker2(p, w, "OPEN", file, cfile, r);
@@ -1289,13 +1475,55 @@ static void build_svc_mix(wp_pool *p, wp_workload *w, const char *tag,
     for (i = 0; i < 3; i++) {
         char job[WP_STR_LEN];
         int16_t cjob;
-        snprintf(job, sizeof(job), "%s-mix-%d", tag, i + 1);
+        size_t oo = 0;
+        wp_put_str(job, sizeof(job), &oo, tag);
+        wp_put_str(job, sizeof(job), &oo, "-mix-");
+        wp_put_num(job, sizeof(job), &oo, i + 1, 1);
         cjob = (int16_t)wp_intern(p, job);
         add_marker2(p, w, "OPEN", job, cjob, r_job);
         add_read(p, w, cjob, 1024, r_job);
         add_submit(p, w, svcs[i], cjob, 1024, r_job, ctx, i + 1);
         add_demand(p, w, svcs[i], cjob, 1024, r_job, ctx, i + 1);
         add_marker2(p, w, "CLOSE", job, cjob, r_job);
+    }
+}
+
+/*: A2-1873 burst family service pattern (crc32 8/12, sha256 4/12). */
+static const uint8_t WP_BURST_SVCS[12] = {
+    WP_SVC_CRC32, WP_SVC_CRC32, WP_SVC_SHA256, WP_SVC_CRC32, WP_SVC_SHA256,
+    WP_SVC_CRC32, WP_SVC_CRC32, WP_SVC_CRC32, WP_SVC_SHA256, WP_SVC_CRC32,
+    WP_SVC_SHA256, WP_SVC_CRC32
+};
+
+static void build_burst(wp_pool *p, wp_workload *w, const char *tag)
+{
+    int16_t role = (int16_t)wp_intern(p, "burst-file");
+    int16_t ctx = (int16_t)wp_intern(p, "burst:dig");
+    int b, i;
+    add_marker2(p, w, "RUN", "burst-mix", -1, -1);
+    for (b = 1; b <= 2; b++) {
+        char files[12][WP_STR_LEN];
+        int16_t cf[12];
+        for (i = 0; i < 12; i++) {
+            size_t o = 0;
+            wp_put_str(files[i], sizeof(files[i]), &o, tag);
+            wp_put_str(files[i], sizeof(files[i]), &o, "-burst-");
+            wp_put_num(files[i], sizeof(files[i]), &o, b, 1);
+            wp_put_str(files[i], sizeof(files[i]), &o, "-");
+            wp_put_num(files[i], sizeof(files[i]), &o, i + 1, 2);
+            cf[i] = (int16_t)wp_intern(p, files[i]);
+        }
+        for (i = 0; i < 12; i++) {
+            add_marker2(p, w, "OPEN", files[i], cf[i], role);
+            add_read(p, w, cf[i], 1024, role);
+            add_submit(p, w, WP_BURST_SVCS[i], cf[i], 1024, role, ctx,
+                       i + 1);
+        }
+        for (i = 0; i < 12; i++) {
+            add_demand(p, w, WP_BURST_SVCS[i], cf[i], 1024, role, ctx,
+                       i + 1);
+            add_marker2(p, w, "CLOSE", files[i], cf[i], role);
+        }
     }
 }
 
@@ -1309,6 +1537,8 @@ int wp_build_heldout(wp_pool *p, const char *family, const char *split,
         build_vfs(p, out, strcmp(split, "train") == 0 ? "T" : "E");
     } else if (strcmp(family, "svc-mix") == 0) {
         build_svc_mix(p, out, strcmp(split, "train") == 0 ? "T" : "E", split);
+    } else if (strcmp(family, "burst-mix") == 0) {
+        build_burst(p, out, strcmp(split, "train") == 0 ? "T" : "E");
     } else {
         return 0;
     }
@@ -1321,6 +1551,11 @@ int wp_build_heldout(wp_pool *p, const char *family, const char *split,
 /* ------------------------------------------------------------------ */
 /* trace parser (projected measured corpus)                            */
 /* ------------------------------------------------------------------ */
+
+#ifndef WP_FREESTANDING
+/* Host-only I/O: trace files, .a2tr files, the parity runner, footprint and
+ * sweep commands.  The freestanding crosscheck compiles the predictor core
+ * and the in-memory workload builders only (API declarations remain). */
 
 static int marker_kind_from_name(const char *name)
 {
@@ -1417,6 +1652,119 @@ int wp_parse_trace(wp_pool *p, const char *path, wp_workload *out)
 }
 
 /* ------------------------------------------------------------------ */
+/* masked .a2tr passive-bus ingestion (A2-1873)                        */
+/* ------------------------------------------------------------------ */
+
+/*: FNV-1a 64 over (read_bit, addr_lo, addr_hi, data) per emitted step;
+ * mirrored by the Python reference so a decode mismatch cannot hide. */
+static unsigned long long fnv_step(unsigned long long h, int is_read,
+                                   uint16_t addr, uint8_t dat)
+{
+    h ^= (unsigned long long)(is_read ? 1 : 0);
+    h *= 1099511628211ull;
+    h ^= (unsigned long long)(addr & 0xFFu);
+    h *= 1099511628211ull;
+    h ^= (unsigned long long)((addr >> 8) & 0xFFu);
+    h *= 1099511628211ull;
+    h ^= (unsigned long long)dat;
+    h *= 1099511628211ull;
+    return h;
+}
+
+static uint16_t rd_u16le(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int wp_read_a2tr(wp_pool *p, const char *path, wp_workload *out,
+                 long *masked, long *dropped, unsigned long long *digest)
+{
+    FILE *f = fopen(path, "rb");
+    uint8_t hdr[WP_A2TR_HEADER];
+    uint64_t recorded, i;
+    unsigned long long h = 14695981039346656037ull;
+    if (f == NULL) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    *masked = 0;
+    *dropped = 0;
+    if (fread(hdr, 1, WP_A2TR_HEADER, f) != WP_A2TR_HEADER) {
+        fclose(f);
+        return 0;
+    }
+    if (rd_u32le(hdr + 0) != 0x32525441u ||
+        rd_u16le(hdr + 4) != 1u ||
+        rd_u16le(hdr + 6) != WP_A2TR_HEADER ||
+        rd_u16le(hdr + 8) != WP_A2TR_RECORD ||
+        rd_u16le(hdr + 10) != 0u) {
+        fclose(f);
+        return 0;
+    }
+    recorded = (uint64_t)rd_u32le(hdr + 24) |
+               ((uint64_t)rd_u32le(hdr + 28) << 32);
+    for (i = 0; i < recorded; i++) {
+        uint8_t rec[WP_A2TR_RECORD];
+        uint32_t delta;
+        uint16_t addr;
+        uint8_t dat, flags;
+        if (fread(rec, 1, WP_A2TR_RECORD, f) != WP_A2TR_RECORD) {
+            fclose(f);
+            return 0;
+        }
+        delta = rd_u32le(rec + 0);
+        addr = rd_u16le(rec + 4);
+        dat = rec[6];
+        flags = rec[7];
+        if ((flags & WP_A2TR_RESERVED) || (flags & ~WP_A2TR_KNOWN)) {
+            fclose(f);
+            return 0;
+        }
+        if (flags & WP_A2TR_MASKED) {
+            (*masked)++;
+            continue;
+        }
+        if (!(addr >= WP_A2TR_WINDOW_BASE &&
+              addr < WP_A2TR_WINDOW_BASE + WP_A2TR_WINDOW_LEN)) {
+            (*dropped)++;
+            continue;
+        }
+        {
+            int is_read = (flags & WP_A2TR_PIN_READ) != 0;
+            char content[24];
+            wp_step *s2 = step_add(out);
+            size_t o = 0;
+            wp_put_str(content, sizeof(content), &o, "a2tr:");
+            /* four hex digits */
+            {
+                static const char hexd[] = "0123456789ABCDEF";
+                content[o++] = hexd[(addr >> 12) & 0xF];
+                content[o++] = hexd[(addr >> 8) & 0xF];
+                content[o++] = hexd[(addr >> 4) & 0xF];
+                content[o++] = hexd[addr & 0xF];
+                content[o] = '\0';
+            }
+            s2->kind = is_read ? WP_K_BUS_READ : WP_K_BUS_WRITE;
+            s2->content = (int16_t)wp_intern(p, content);
+            s2->sym1 = s2->content;
+            s2->size = (int16_t)dat;
+            s2->cycles = (double)delta;
+            h = fnv_step(h, is_read, addr, dat);
+        }
+    }
+    fclose(f);
+    finish_workload(out);
+    *digest = h;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* result + parity runner                                              */
 /* ------------------------------------------------------------------ */
 
@@ -1433,6 +1781,7 @@ static wp_result make_result(const wp_state *st, double baseline)
     r.refs[1] = st->ref_owner;
     r.refs[2] = st->ref_generation;
     r.refused_queue = st->refused;
+    r.replaced = st->replaced;
     r.table_entries = st->nentries;
     r.guest = st->guest;
     r.net = baseline - st->guest;
@@ -1448,11 +1797,12 @@ static long long milli(double x)
 static void print_result(const char *label, const wp_result *r)
 {
     printf("%s specs=%ld ready=%ld accepted=%ld misp=%ld late=%ld hits=%ld "
-           "ref_identity=%ld ref_owner=%ld ref_generation=%ld refused_queue=%ld "
-           "table=%d guest_milli=%lld net_milli=%lld wasted_milli=%lld\n",
+           "ref_identity=%ld ref_owner=%ld ref_generation=%ld "
+           "refused_queue=%ld replaced=%ld table=%d guest_milli=%lld "
+           "net_milli=%lld wasted_milli=%lld\n",
            label, r->specs, r->ready, r->accepted, r->misp, r->late,
            r->hits, r->refs[0], r->refs[1], r->refs[2], r->refused_queue,
-           r->table_entries, milli(r->guest), milli(r->net),
+           r->replaced, r->table_entries, milli(r->guest), milli(r->net),
            milli(r->wasted));
 }
 
@@ -1511,10 +1861,12 @@ struct run_spec {
     char label[200];
     char kind[16];
     char family[24];
+    char file[24];
     char mode[16];
     char abst[16];
     char ev[16];
     char adv[16];
+    char adm[12];
     int cap, k, tq, prime, cancel, rounds;
 };
 
@@ -1533,7 +1885,9 @@ static int parse_run_line(char *line, struct run_spec *rs)
     snprintf(rs->abst, sizeof(rs->abst), "role");
     snprintf(rs->ev, sizeof(rs->ev), "none");
     snprintf(rs->adv, sizeof(rs->adv), "none");
+    snprintf(rs->adm, sizeof(rs->adm), "refuse");
     snprintf(rs->family, sizeof(rs->family), "-");
+    snprintf(rs->file, sizeof(rs->file), "-");
     if (next_token(&cur, tok, sizeof(tok)) == NULL || strcmp(tok, "RUN") != 0) {
         return 0;
     }
@@ -1553,6 +1907,10 @@ static int parse_run_line(char *line, struct run_spec *rs)
             snprintf(rs->kind, sizeof(rs->kind), "%s", val);
         } else if (strcmp(tok, "family") == 0) {
             snprintf(rs->family, sizeof(rs->family), "%s", val);
+        } else if (strcmp(tok, "file") == 0) {
+            snprintf(rs->file, sizeof(rs->file), "%s", val);
+        } else if (strcmp(tok, "adm") == 0) {
+            snprintf(rs->adm, sizeof(rs->adm), "%s", val);
         } else if (strcmp(tok, "mode") == 0) {
             snprintf(rs->mode, sizeof(rs->mode), "%s", val);
         } else if (strcmp(tok, "abst") == 0) {
@@ -1675,6 +2033,26 @@ int wp_run_parity(wp_pool *p, const char *dir)
                 pwls = measured;
                 nprime = nwl;
             }
+        } else if (strcmp(rs.kind, "a2tr") == 0) {
+            char apath[2048];
+            long masked = 0, dropped = 0;
+            unsigned long long digest = 0;
+            snprintf(apath, sizeof(apath), "%.1980s/a2tr/%.40s.a2tr", dir,
+                     rs.file);
+            if (!wp_read_a2tr(p, apath, &eval_wl, &masked, &dropped,
+                              &digest)) {
+                fprintf(stderr, "wpu_predictor: bad a2tr %s\n", apath);
+                fclose(f);
+                return 2;
+            }
+            printf("A2TR %s steps=%d masked=%ld dropped=%ld digest=%016llx\n",
+                   rs.file, eval_wl.n, masked, dropped, digest);
+            wls = &eval_wl;
+            nwl = 1;
+            if (rs.prime) {
+                pwls = &eval_wl;
+                nprime = 1;
+            }
         } else {
             if (!wp_build_heldout(p, rs.family, "eval", &eval_wl) ||
                 !wp_build_heldout(p, rs.family, "train", &train_wl)) {
@@ -1695,6 +2073,8 @@ int wp_run_parity(wp_pool *p, const char *dir)
                       rs.tq, WP_SPEC_MASK_ALL, rs.cap, ev_from_name(rs.ev),
                       (wp_adversary)adv_from_name(rs.adv),
                       (double)rs.cancel);
+        wp_state_set_admission(&st, strcmp(rs.adm, "replace") == 0
+                                        ? WP_ADM_REPLACE : WP_ADM_REFUSE);
         replay_all(p, &st, wls, nwl, rs.rounds, pwls, nprime);
         res = make_result(&st, baseline_of(wls, nwl, rs.rounds));
         print_result(rs.label, &res);
@@ -1738,6 +2118,7 @@ static const char *ev_name(wp_eviction ev)
     switch (ev) {
     case WP_EV_LRU: return "lru";
     case WP_EV_DECAY: return "decay";
+    case WP_EV_PINNED_LRU: return "pinned-lru";
     default: return "none";
     }
 }
@@ -1746,7 +2127,8 @@ int wp_run_sweep(wp_pool *p, const char *tracedir)
 {
     static const char *const fams[3] = {"http-get", "vfs-walk", "svc-mix"};
     static const int caps[3] = {16, 32, 64};
-    static const wp_eviction evs[3] = {WP_EV_NONE, WP_EV_LRU, WP_EV_DECAY};
+    static const wp_eviction evs[4] = {WP_EV_NONE, WP_EV_LRU, WP_EV_DECAY,
+                                        WP_EV_PINNED_LRU};
     static const int topks[2] = {1, 4};
     static const int cancels[2] = {0, 6};
     wp_workload measured[WP_MAX_WORKLOADS];
@@ -1771,7 +2153,7 @@ int wp_run_sweep(wp_pool *p, const char *tracedir)
                 continue;
             }
             for (ci = 0; ci < 3; ci++) {
-                for (ei = 0; ei < 3; ei++) {
+                for (ei = 0; ei < 4; ei++) {
                     for (ki = 0; ki < 2; ki++) {
                         for (xi = 0; xi < 2; xi++) {
                             int state_bytes = (int)sizeof(wp_state) -
@@ -1797,6 +2179,40 @@ int wp_run_sweep(wp_pool *p, const char *tracedir)
                                    res.table_entries, state_bytes);
                         }
                     }
+                }
+            }
+        }
+    }
+    /* A2-1873: burst-mix admission control (refuse vs replace). */
+    for (mi = 0; mi < 2; mi++) {
+        for (xi = 0; xi < 2; xi++) {
+            for (ki = 0; ki < 2; ki++) {
+                int ai;
+                for (ai = 0; ai < 2; ai++) {
+                    wp_workload ev, tr;
+                    wp_state st;
+                    wp_result res;
+                    const wp_workload *pw[1];
+                    if (!wp_build_heldout(p, "burst-mix", "eval", &ev) ||
+                        !wp_build_heldout(p, "burst-mix", "train", &tr)) {
+                        continue;
+                    }
+                    pw[0] = &tr;
+                    wp_state_init(&st, mi, 1, topks[ki], 153,
+                                  WP_SPEC_MASK_ALL, 64, WP_EV_NONE,
+                                  WP_ADV_NONE, (double)cancels[xi]);
+                    wp_state_set_admission(&st, ai ? WP_ADM_REPLACE
+                                                   : WP_ADM_REFUSE);
+                    wp_prime(p, &st, pw, 1);
+                    wp_run_workload(p, &st, &ev);
+                    res = make_result(&st, baseline_of(&ev, 1, 1));
+                    printf("burst burst-mix %s role 64 none %d %d %s "
+                           "%ld %ld %ld %ld %ld %ld %lld %d %d\n",
+                           mi ? "observation" : "hints", topks[ki],
+                           cancels[xi], ai ? "replace" : "refuse",
+                           res.specs, res.ready, res.accepted, res.misp,
+                           res.refused_queue, res.replaced, milli(res.net),
+                           res.table_entries, (int)sizeof(wp_state));
                 }
             }
         }
@@ -1829,3 +2245,6 @@ int wp_run_sweep(wp_pool *p, const char *tracedir)
     }
     return 0;
 }
+
+
+#endif /* WP_FREESTANDING */

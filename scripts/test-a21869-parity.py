@@ -116,7 +116,12 @@ def main():
     check(py.returncode == 0, "reference --parity", py.stderr[-300:])
     py_lines = open(os.path.join(parity_dir, "parity-py.txt")).read()
     n_runs = len([l for l in py_lines.splitlines() if l.strip()])
-    check(n_runs == 43, "parity matrix has 43 runs", str(n_runs))
+    # A2-1873: 58 replay runs + 2 .a2tr decode summary lines.
+    check(n_runs == 60, "parity matrix has 58 runs + 2 a2tr summaries",
+          str(n_runs))
+    ck = run(["make", "-C", TOOL, "crosscheck"])
+    check(ck.returncode == 0, "cortex-m33 crosscheck (or SKIP)",
+          (ck.stdout + ck.stderr)[-300:])
 
     print("== A2-1869 differential: byte-identical replay (x2 plain) ==")
     for i in (1, 2):

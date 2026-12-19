@@ -14,6 +14,7 @@ CLI.  Run from anywhere::
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -567,7 +568,7 @@ class TestCLI(unittest.TestCase):
 class TestHeldOutCorpus(unittest.TestCase):
     def test_families_and_splits_are_pinned(self):
         self.assertEqual(W.HELDOUT_FAMILIES,
-                         ("http-get", "vfs-walk", "svc-mix"))
+                         ("http-get", "vfs-walk", "svc-mix", "burst-mix"))
         self.assertEqual(W.HELDOUT_SPLITS, ("train", "eval"))
 
     def test_split_content_ids_are_disjoint(self):
@@ -606,7 +607,8 @@ class TestHeldOutCorpus(unittest.TestCase):
             self.assertEqual(tr, ev, fam)
 
     def test_traces_carry_observable_slot_submits(self):
-        expect = {"http-get": 6, "vfs-walk": 6, "svc-mix": 3}
+        expect = {"http-get": 6, "vfs-walk": 6, "svc-mix": 3,
+                  "burst-mix": 24}
         for fam in W.HELDOUT_FAMILIES:
             subs = [s for s in W.build_heldout(fam, "eval").steps
                     if s.kind == "slot_submit"]
@@ -991,15 +993,133 @@ class TestA21869ProjectionAndBounds(unittest.TestCase):
         self.assertEqual(outs[0], outs[1])
 
     def test_parity_matrix_shape(self):
+        # A2-1873: 58 replay runs + 2 .a2tr decode summaries.
         specs = W.parity_specs()
-        self.assertEqual(len(specs), 43)
-        self.assertEqual(len({s["label"] for s in specs}), 43)
+        self.assertEqual(len(specs), 58)
+        self.assertEqual(len({s["label"] for s in specs}), 58)
         self.assertEqual({s["kind"] for s in specs},
-                         {"heldout", "measured"})
+                         {"heldout", "measured", "a2tr"})
         self.assertEqual({s["mode"] for s in specs},
                          set(W.PREDICTOR_MODES))
         self.assertEqual({s["eviction"] for s in specs},
                          set(W.EVICTION_POLICIES))
+        self.assertEqual({s["admission"] for s in specs},
+                         set(W.ADMISSION_POLICIES))
+        self.assertIn("burst-mix", {s.get("family") for s in specs})
+
+
+
+class TestA21873Phase3(unittest.TestCase):
+    """A2-1873: pinned-lru eviction, queue admission control, the bursty
+    contention family and the masked .a2tr ingestion bridge."""
+
+    def _heldout(self, fam, cap, eviction, mode="hints"):
+        train = W.build_heldout(fam, "train")
+        ev = W.build_heldout(fam, "eval")
+        st = W.replay_one(W.Predictor, [ev], 1, prime=1,
+                          prime_workloads=[train], mode=mode,
+                          abstraction="role", capacity=cap,
+                          eviction=eviction, theta_q8=153,
+                          spec_services=W.Predictor.SPECULATABLE_SERVICES)
+        return W.summarize(st, [ev], 1)
+
+    def test_pinned_lru_protects_primed_contexts(self):
+        lru = self._heldout("vfs-walk", 64, "lru")
+        pin = self._heldout("vfs-walk", 64, "pinned-lru")
+        self.assertEqual(lru["accepted"], 0)
+        self.assertGreaterEqual(pin["accepted"], 6)
+        self.assertGreater(pin["net_saved"], lru["net_saved"])
+        lru16 = self._heldout("http-get", 16, "lru")
+        pin16 = self._heldout("http-get", 16, "pinned-lru")
+        self.assertEqual(lru16["accepted"], 0)
+        self.assertGreaterEqual(pin16["accepted"], 3)
+
+    def test_pinned_lru_confidence_promotion(self):
+        st = W.Predictor(capacity=8, eviction="pinned-lru")
+        ctx = ("RUN", "t")
+        for _ in range(5):
+            st.scope = None
+            st.hist = [ctx]
+            st.nhist = 1
+            st._table_add(1, (ctx,), ("OPEN", "x"))
+        key = (None, 1, (ctx,))
+        self.assertIn(key, st.pinned)
+        self.assertGreaterEqual(len(st.entries), 1)
+
+    def test_burst_queue_contention_and_admission(self):
+        train = W.build_heldout("burst-mix", "train")
+        ev = W.build_heldout("burst-mix", "eval")
+        for adm in W.ADMISSION_POLICIES:
+            st = W.replay_one(W.Predictor, [ev], 1, prime=1,
+                              prime_workloads=[train], mode="hints",
+                              abstraction="role", capacity=64,
+                              eviction="none", theta_q8=153,
+                              admission=adm,
+                              spec_services=W.Predictor
+                              .SPECULATABLE_SERVICES)
+            r = W.summarize(st, [ev], 1)
+            if adm == "refuse":
+                self.assertGreater(r["refused"], 0)
+                self.assertEqual(r["replaced"], 0)
+                self.assertGreater(r["accepted"], 0)
+            else:
+                self.assertEqual(r["refused"], 0)
+                self.assertGreater(r["replaced"], 0)
+                self.assertGreater(r["mispredicts"], 0)
+
+    def test_a2tr_roundtrip_mask_and_polarity(self):
+        import tempfile
+        mini = [(10, 0xC000, 0x01, W.A2TR_PIN_READ | W.A2TR_FLAG_IOSEL),
+                (5, 0xC001, 0x02, W.A2TR_FLAG_DEVSEL)]
+        rich = [(1, 0xC000, 0x03, W.A2TR_PIN_READ | W.A2TR_FLAG_IOSEL),
+                (2, 0xC001, 0x04, W.A2TR_FLAG_SYNC),
+                (3, 0xC002, 0x05, W.A2TR_FLAG_MARKER),
+                (4, 0x0300, 0x06, W.A2TR_PIN_READ),
+                (5, 0xC003, 0x07, W.A2TR_FLAG_DEVSEL)]
+        d = tempfile.mkdtemp()
+        try:
+            mp = os.path.join(d, "mini.a2tr")
+            rp = os.path.join(d, "rich.a2tr")
+            W.write_a2tr(mp, mini)
+            W.write_a2tr(rp, rich)
+            steps, masked, dropped, digest = W.read_a2tr(mp)
+            self.assertEqual((len(steps), masked, dropped), (2, 0, 0))
+            self.assertEqual(steps[0].kind, "bus_read")   # raw pin HIGH
+            self.assertEqual(steps[1].kind, "bus_write")  # raw pin LOW
+            self.assertEqual(digest, 0x1f93f521226812c2)
+            steps, masked, dropped, _ = W.read_a2tr(rp)
+            self.assertEqual((len(steps), masked, dropped), (2, 2, 1))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_a2tr_malformed_fail_closed(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "x.a2tr")
+            W.write_a2tr(p, [(1, 0xC000, 1, W.A2TR_PIN_READ)])
+            data = bytearray(open(p, "rb").read())
+            for off, val in ((0, 0), (4, 9), (6, 40), (8, 4), (24, 9),
+                             (55, 0x91)):
+                bad = bytearray(data)
+                bad[off] = val
+                bp = os.path.join(d, "bad.a2tr")
+                with open(bp, "wb") as f:
+                    f.write(bytes(bad))
+                with self.assertRaises(ValueError):
+                    W.read_a2tr(bp)
+            with open(p, "wb") as f:
+                f.write(bytes(data[:40]))
+            with self.assertRaises(ValueError):
+                W.read_a2tr(p)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_a2tr_fixtures_are_deterministic(self):
+        a = W.a2tr_fixtures()
+        b = W.a2tr_fixtures()
+        self.assertEqual(digest(a), digest(b))
+        self.assertEqual(set(a), {"a2tr-basic", "a2tr-window"})
 
 
 if __name__ == "__main__":
