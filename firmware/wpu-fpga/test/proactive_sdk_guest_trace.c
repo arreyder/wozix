@@ -81,7 +81,12 @@ int run(void)
     a2f_pro_trace_begin(&t);
     while (a2f_pro_trace_next(&t, &addr, &data) != 0) {
         sdk_write((void *)0, addr, data);
-        sw = sw_step(sw, data);
+        /* A2-1893: fold only the bytes the armed window sees; the tape's
+         * out-of-window writes must not enter the software reference. */
+        if (addr >= A2F_PRO_TRACE_WIN_BASE &&
+            addr < (uint16_t)(A2F_PRO_TRACE_WIN_BASE + A2F_PRO_TRACE_WIN_LEN)) {
+            sw = sw_step(sw, data);
+        }
     }
     sw ^= 0xFFFFFFFFu;
 

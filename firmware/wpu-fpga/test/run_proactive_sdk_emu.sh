@@ -10,7 +10,12 @@
 set -eu
 runner=$1
 image=$2
+trace=${3:-}
 "$runner" "$image" card
 "$runner" "$image" absent
-echo "proactive-sdk-emu: PASS (vrEmu6502: model card + fail-closed fallback)"
+if [ -n "$trace" ]; then
+    # A2-1893: held-out trace parity through the real SDK objects.
+    "$runner" "$trace" trace
+fi
+echo "proactive-sdk-emu: PASS (vrEmu6502: model card + fail-closed fallback${trace:+ + held-out trace parity})"
 echo "proactive-sdk-emu: a2emu65 leg SKIPPED (no card model; open-bus semantics differ)"

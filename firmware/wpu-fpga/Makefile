@@ -45,11 +45,13 @@ PRO_CASES := test/bench_proactive_cases.h
 PRO_VEC_GEN := test/gen_proactive_vectors.c
 PRO_SDK_SRC  := src/a2fpga_proactive_sdk.c
 PRO_SDK_HDR  := include/a2fpga_proactive_sdk.h
+PRO_TRACE_HDR := include/a2fpga_proactive_trace.h
 PRO_SDK_TEST := test/test_a2fpga_proactive_sdk.c
 PRO_TRACE_TEST := test/test_proactive_trace_parity.c
 PRO_RTL   := rtl/a2fpga_proactive.v
 PRO_TB    := rtl/tb_a2fpga_proactive.v
 PRO_SDK_GUEST  := test/proactive_sdk_guest.c
+PRO_TRACE_GUEST := test/proactive_sdk_guest_trace.c
 PRO_SDK_START  := test/proactive_sdk_start.s
 PRO_SDK_RT     := test/proactive_sdk_rt.s
 PRO_SDK_EMU    := test/test_proactive_sdk_emu.c
@@ -314,6 +316,11 @@ build/proactive_sdk_sdk.o: $(PRO_SDK_SRC) $(PRO_SDK_HDR) $(PRO_HDR)
 	mkdir -p build
 	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c -o $@ $(PRO_SDK_SRC)
 
+build/proactive_sdk_guest_trace.o: $(PRO_TRACE_GUEST) $(PRO_SDK_HDR) \
+                                   $(PRO_TRACE_HDR) $(PRO_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c -o $@ $(PRO_TRACE_GUEST)
+
 build/proactive_sdk_start.o: $(PRO_SDK_START)
 	mkdir -p build
 	$(MOS_MAUX) -c -o $@ $(PRO_SDK_START)
@@ -331,6 +338,20 @@ build/proactive-sdk-guest.bin: build/proactive_sdk_guest.o build/proactive_sdk_s
 	python3 test/extract_flat_elf.py build/proactive-sdk-guest.elf \
 	    --vaddr 0x1000 --out $@
 
+# A2-1893: parity image -- replays the held-out tape through the same SDK
+# objects (rides the same indexed-address decode path as a2emu65).
+build/proactive-sdk-guest-trace.bin: build/proactive_sdk_guest_trace.o \
+                                     build/proactive_sdk_sdk.o \
+                                     build/proactive_sdk_start.o \
+                                     build/proactive_sdk_rt.o \
+                                     build/proactive-vectors/heldout/exp_crc.hex
+	$(PRO_LLD) --image-base=0 -Ttext=0x1000 --defsym=__stack=0x2FEF \
+	    $(PRO_RC_DEFS) -o build/proactive-sdk-guest-trace.elf \
+	    build/proactive_sdk_start.o build/proactive_sdk_guest_trace.o \
+	    build/proactive_sdk_sdk.o build/proactive_sdk_rt.o $(PRO_RT_LIBS)
+	python3 test/extract_flat_elf.py build/proactive-sdk-guest-trace.elf \
+	    --vaddr 0x1000 --out $@
+
 build/test_proactive_sdk_emu: $(PRO_SDK_EMU) $(PRO_CASES) $(HARNESS_HDR) \
                               $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) \
                               build/vrEmu6502.o $(RDC_HDR) $(CARD_HDR)
@@ -339,9 +360,10 @@ build/test_proactive_sdk_emu: $(PRO_SDK_EMU) $(PRO_CASES) $(HARNESS_HDR) \
 	    $(PRO_SDK_EMU) $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) build/vrEmu6502.o
 
 .PHONY: sdk-emu
-sdk-emu: build/proactive-sdk-guest.bin build/test_proactive_sdk_emu
+sdk-emu: build/proactive-sdk-guest.bin build/proactive-sdk-guest-trace.bin \
+         build/test_proactive_sdk_emu
 	sh $(PRO_SDK_SCRIPT) ./build/test_proactive_sdk_emu \
-	    build/proactive-sdk-guest.bin
+	    build/proactive-sdk-guest.bin build/proactive-sdk-guest-trace.bin
 
 # A2-1874: Gowin GW2AR-18 synthesis-prep fit (yosys synth_gowin).  This is
 # SYNTH-prep generic-primitive mapping only -- not placed-and-routed

@@ -39,23 +39,33 @@ rather than through hand-assembled drivers.  The pieces:
    the linker sees plain objects:
    `mos-maux-clang -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c`.
 2. **Startup + runtime** (`test/proactive_sdk_start.s`,
-   `test/proactive_sdk_rt.s`): `_start` is `sei/cld/ldx #$FD/txs/jsr
-   run/jmp self`.  The compiler's library calls need the LLVM-MOS
-   runtime: link `mos-platform/common/lib/libinit-stack.a` (defines
-   `__do_init_stack`) and `libcrt.a` (`__ashlqi3`/`__lshr*`), plus
+   `test/proactive_sdk_rt.s`): `_start` is `sei/cld/ldx #$FD/txs/lda
+   #<__stack/sta __rc0/lda #>__stack/sta __rc1/jsr run/jmp self`.  A
+   bare image has no crt0, so **it must initialize the soft-stack
+   pointer itself** (A2-1893: an uninitialized rc0/rc1 kept
+   frame-adjusted RAM residue, which for a long replay landed inside
+   the device window and corrupted the observed stream).  Do *not*
+   `jsr __do_init_stack`: `libinit-stack.a` provides it only as the
+   8-byte RTS-less init fragment the LLVM-MOS crt inlines, so a direct
+   call falls through into `.noinit`.  The compiler's library calls
+   need the LLVM-MOS runtime: link
+   `mos-platform/common/lib/libinit-stack.a` and `libcrt.a`
+   (`__ashlqi3`/`__lshr*`), plus
    `lib/clang/24/lib/mos-unknown-unknown/libclang_rt.builtins.a`; provide
    `__memset`/`__memcpy` with the **libcall ABI** (value in A, count in
    X low + `rc4` high, dst `rc2/3`) — the exact encodings are in
    `proactive_sdk_rt.s`, copied from a working maux binary.
-3. **Link flat at a known address**: `ld.lld --image-base=0 -Ttext=0x3000
-   --defsym=__stack=0x3FEF --defsym=__rc0..31=0..31 ...` (the `__rcN`
-   imaginary registers live in zero page).
+3. **Link flat at a known address**: `ld.lld --image-base=0 -Ttext=0x1000
+   --defsym=__stack=0x2FEF --defsym=__rc0..31=0..31 ...` (the `__rcN`
+   imaginary registers live in zero page; A2-1893 keeps the stack and
+   image strictly below the device windows).
 4. **Extract the load image**: `test/extract_flat_elf.py ELF --vaddr
-   0x3000 --out IMAGE` writes the PT_LOAD bytes and prints the halt
-   symbol address.
+   0x1000 --out IMAGE` writes every PT_LOAD byte and prints the halt
+   symbol address (the extractor must merge all segments: the halt/init
+   sections live in separate PT_LOADs).
 5. **Run it** from a small harness runner (e.g.
    `test/test_proactive_sdk_emu.c`): `mem_init()` with the device under
-   test, copy the image at `$3000`, `vrEmu6502SetPC(0x3000)`, tick (the
+   test, copy the image at `$1000`, `vrEmu6502SetPC(0x1000)`, tick (the
    `vrEmu6502Tick` core advances one *cycle*, so detect the `JMP self`
    park structurally, not by unchanged PC) while ticking a busy device.
 6. Guest results go to fixed cells (`$0300..`), which the runner reads

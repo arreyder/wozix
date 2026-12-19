@@ -316,7 +316,7 @@ static int run_trace(const char *path)
 int main(int argc, char **argv)
 {
     if (argc != 3) {
-        fprintf(stderr, "usage: %s IMAGE.bin card|absent\n", argv[0]);
+        fprintf(stderr, "usage: %s IMAGE.bin card|absent|trace\n", argv[0]);
         return 2;
     }
     if (strcmp(argv[2], "card") == 0) {
