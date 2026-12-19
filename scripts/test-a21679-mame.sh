@@ -19,11 +19,13 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"
+. "$ROOT/scripts/lib/mame-smoke.sh"
 stage_preflight_env "$ROOT" || exit 1
 export PYTHONDONTWRITEBYTECODE=1
 
 IMG=${A21679_IMG:-$ROOT/build/disks/maux-direct-workstation.hdv}
 OUT="$ROOT/build/a21679-mame"
+CONTAINER=${A21679_SMOKE_CONTAINER:-a2-1679-smoke}
 STAGE=0
 CHECK_ONLY=0
 FRAMES=18000
@@ -43,65 +45,22 @@ while [ $# -gt 0 ]; do
 done
 case "$OUT" in "$ROOT"/*) ;; *) echo "test-a21679-mame: --out must be under \$ROOT" >&2; exit 2 ;; esac
 [ -f "$IMG" ] || { echo "test-a21679-mame: no image $IMG" >&2; exit 1; }
-mkdir -p "$OUT"
-A2M="$ROOT/build/tools/a2minix"
-[ -x "$A2M" ] || { mkdir -p "$(dirname "$A2M")"; GOFLAGS=-buildvcs=false go build -o "$A2M" ./cmd/a2minix; }
-
-romsrc=""
-for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
-    [ -d "$c/apple2ee" ] && { romsrc=$c; break; }
-done
-[ -n "$romsrc" ] || { echo "test-a21679-mame: no MAME ROMs (apple2ee) found" >&2; exit 1; }
-if [ ! -d "$OUT/roms/mame/apple2ee" ] || ! cmp -s "$romsrc/apple2ee"/*.chr "$OUT/roms/mame/apple2ee"/*.chr 2>/dev/null; then
-    mkdir -p "$OUT/roms"
-    rm -rf "$OUT/roms/mame"
-    cp -a "$romsrc" "$OUT/roms/mame"
-fi
-export MAME_ROMPATH="$(realpath --relative-to="$ROOT" "$OUT/roms/mame")"
-
 say() { printf '%s\n' "$@"; }
 
 stage() {
-    local dir="$OUT/boot"
-    mkdir -p "$dir"
-    cp "$IMG" "$dir/card.hdv"
-    "$A2M" put "$dir/card.hdv" "$ROOT/scripts/a21679-smoke.msh" /root/a21679.msh --mode 0755 >/dev/null
-    "$A2M" cat "$dir/card.hdv" /root/a21679.msh | grep -q A21679-DONE ||
-        { echo "  staged script unreadable"; return 1; }
+    mame_smoke_stage "$IMG" "$ROOT/scripts/a21679-smoke.msh" a21679.msh || return 1
     say "  image $(stat -c %s "$IMG") B sha256 $(sha256sum "$IMG" | cut -d' ' -f1)"
-    say "  staged $dir/card.hdv"
+    say "  staged $MS_DIR/card.hdv"
 }
 
 run() {
-    local dir="$OUT/boot"
-    local k=""
-    k+=$'\r{w:600}\r{w:600}'
-    k+=$'msh /root/a21679.msh\r{w:'"$KEYS_WAIT"'}'
-    local args=(-i "$dir/card.hdv" -o "$dir/run" -p target -d apple2ee
-                -n a2-1679-smoke -f "$FRAMES" -t "$WALL"
-                -e A2_CAPS=off -e A2_KEY_DELAY=600 -e "A2_KEYS=$k")
-    printf 'MAME_ROMPATH=%q scripts/emu-run.sh' "$MAME_ROMPATH" > "$dir/run.cmd.txt"
-    printf ' %q' "${args[@]}" >> "$dir/run.cmd.txt"; printf '\n' >> "$dir/run.cmd.txt"
-    say "== A2-1679 smoke boot (container a2-1679-smoke) =="
-    scripts/emu-run.sh "${args[@]}" > "$dir/runner.log" 2>&1
-    local rc=$?
-    docker rm -f a2-1679-smoke >/dev/null 2>&1 || true
-    echo "  emu-run rc=$rc -> $dir/run/result.json"
-    extract || return 1
-    return $rc
+    mame_smoke_run "$CONTAINER" /root/a21679.msh "$FRAMES" "$WALL" "$KEYS_WAIT" || return 1
+    mame_smoke_extract a21679.log || return 1
+    return 0
 }
 
 extract() {
-    local dir="$OUT/boot"
-    [ -f "$dir/run/disk.hdv" ] || { echo "  no booted disk"; return 1; }
-    "$A2M" cat "$dir/run/disk.hdv" /root/a21679.log > "$dir/guest.raw" 2> "$dir/guest.log.err" || true
-    python3 -c 'import sys; d = bytes(b & 0x7f for b in open(sys.argv[1], "rb").read()); sys.stdout.buffer.write(d.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))' \
-        "$dir/guest.raw" > "$dir/guest.log" 2>/dev/null || true
-    if command -v fsck.minix >/dev/null 2>&1; then
-        fsck.minix -f "$dir/run/disk.hdv" > "$dir/fsck-minix.log" 2>&1 || true
-    fi
-    "$A2M" fsck "$dir/run/disk.hdv" > "$dir/a2minix-fsck.log" 2>&1 || true
-    return 0
+    mame_smoke_extract a21679.log
 }
 
 check() {
@@ -130,8 +89,13 @@ check() {
     return $failed
 }
 
+# init is cheap when cached and is required for --check-only too (it
+# resolves a2minix and MS_DIR); it does not boot anything.
+mame_smoke_init "$OUT" || exit 1
+
 if [ "$CHECK_ONLY" = 1 ]; then
-    extract && check && say "test-a21679-mame: PASS (0 boots)" && exit 0
+    mame_smoke_extract a21679.log && check &&
+        say "test-a21679-mame: PASS (0 boots)" && exit 0
     say "test-a21679-mame: FAIL (0 boots)"
     exit 1
 fi
@@ -140,7 +104,7 @@ stage || exit 1
 run || { say "test-a21679-mame: run failed"; exit 1; }
 say "== checks =="
 if check; then
-    say "  fsck: $(tail -1 "$OUT/boot/a2minix-fsck.log" 2>/dev/null || echo n/a)"
+    say "  fsck: $(tail -1 "$MS_DIR/a2minix-fsck.log" 2>/dev/null || echo n/a)"
     say "test-a21679-mame: PASS (MAME runs: 1)"
 else
     say "test-a21679-mame: FAIL (MAME runs: 1)"

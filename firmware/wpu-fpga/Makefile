@@ -96,6 +96,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_proactive
 	./build/test_proactive_sdk
 	sh test/check_gh18.sh
+	sh test/check-gowin-fit-selftest.sh
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
@@ -335,7 +336,7 @@ sdk-emu: build/proactive-sdk-guest.bin build/test_proactive_sdk_emu
 synth-gowin:
 	mkdir -p build
 	@if command -v yosys >/dev/null 2>&1; then \
-	  yosys -Q -p "read_verilog $(PRO_RTL); synth_gowin -top a2fpga_proactive; stat" \
+	  yosys -Q -p "read_verilog $(PRO_RTL); synth_gowin -top a2fpga_proactive" \
 	    > build/a2fpga_proactive_gowin.log 2>&1 || { \
 	      echo "synth-gowin: yosys failed (see build/a2fpga_proactive_gowin.log)"; exit 1; }; \
 	  python3 test/check-gowin-fit.py build/a2fpga_proactive_gowin.log; \

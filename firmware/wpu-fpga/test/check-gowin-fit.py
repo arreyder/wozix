@@ -47,11 +47,12 @@ def main() -> int:
         print("gowin-fit: cannot read %s (%s)" % (args.log, e), file=sys.stderr)
         return 2
 
-    # yosys prints the module stat twice (synth_gowin and the explicit
-    # `stat`); parse the LAST '=== a2fpga_proactive ===' block only.
+    # yosys may print the module stat more than once (synth_gowin plus an
+    # explicit `stat`, or nested passes); only the LAST '=== ... ==='
+    # block counts, so duplicate blocks can never be summed (A2-1883).
     block = []
-    for i, line in enumerate(lines):
-        if line.startswith("=== a2fpga_proactive ==="):
+    for line in lines:
+        if line.startswith("=== "):
             block = []
         else:
             block.append(line)
