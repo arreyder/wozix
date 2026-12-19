@@ -20,6 +20,7 @@ B = os.path.join(ROOT, 'build/a2boot')
 LLVM = os.path.join(ROOT, 'toolchains/.install/llvm-mos-repaired/bin')
 DRIVER = 0x0220
 BANK0, PER_BANK = 2, 64         # as fakesp.S
+PARK = 62                       # A2K_PARK_BANK(64); A2-2094 stages from $0800
 
 
 def main():
@@ -68,7 +69,11 @@ def main():
                  ('main', 0x0400, 1024),
                  ('main', 0x0052, 3),
                  ('aux0', 0x0400, 1024), ('main', 0x2000, len(stub)),
-                 ('aux1', 0x4000, len(auxseg)), ('lcb1', 0xD000, len(lc1seg))]
+                 ('aux1', 0x4000, len(auxseg)), ('lcb1', 0xD000, len(lc1seg)),
+                 # A2-2094: the park bank (A2K_PARK_BANK(64) = 62) -- the
+                 # staged MAIN segment must sit at $0800, never $0200-$07FF.
+                 ('aux%d' % PARK, 0x0200, 0x600),
+                 ('aux%d' % PARK, 0x0800, len(stub))]
         dumps += [('aux%d' % b, 0x4000, 256) for b in spot]
 
         def launch(handoff=None, max_cycles=60000000):
@@ -170,6 +175,17 @@ def main():
         at = (b - BANK0) * PER_BANK * 512
         if mem['aux%d' % b, 0x4000] != image[at:at + 256]:
             bad.append('bank %d was not restored after the memory test' % b)
+
+    # A2-2094: the parked MAIN segment must be staged at $0800 in the park
+    # bank so the loader's banked write never lands in the text window
+    # $0200-$07FF -- the window a write-snooping card mirrors to the text
+    # page (A2-2086).  The phase-A stub is code + zero padding, so the
+    # discriminating bytes are the nonzero code prefix at the staging base:
+    # pre-fix it sits at $0200 (in the window), post-fix at $0800.
+    if mem['aux%d' % PARK, 0x0800][:len(stub)] != stub:
+        bad.append('the MAIN segment is not parked at $0800 in bank %d' % PARK)
+    if mem['aux%d' % PARK, 0x0200][:0x100] == stub[:0x100]:
+        bad.append('the parked MAIN code still lands at $0200 in bank %d' % PARK)
 
     # A2-1294: the `bye -u N` handoff. stage 1 (stage1.S) reads $03E0-$03E2
     # at entry: magic $42 $59 and a unit 1..8 select the unit for every

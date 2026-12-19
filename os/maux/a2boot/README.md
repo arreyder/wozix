@@ -70,16 +70,18 @@ Sector 0: `A2K1`, version 1, segment count 1–8, u16 entry; from offset 16,
 2 reserved. Segment data follows from sector 1, each padded to 512 bytes.
 `a2boot_image.py kernel --out K --entry 0x2000 main:0x2000:FILE aux1:0x4000:FILE`
 
-- Main segments: anywhere in `$0800-$BFFF`; together at most 47.5 KiB
-  (46 KiB on a one-bank machine -- see below).
+- Main segments: anywhere in `$0800-$BFFF`; together at most 46 KiB
+  (the parking bank stages them from `$0800` -- see below).
 - Aux segments: `$0200-$BFFF`; not in the highest bank (main segments are
   parked there until the jump).
 - File size: at most 7 + 256 KiB (one indirect block).
 
-Main segments are staged in the parking bank and moved into place just before
-the jump. That bank is `banks-2`; on a **one-bank** machine it is aux bank 0,
-and a literal (version 1/2) image parks from `$0800` so the loader's own
-80-column text page (`$0400-$07FF`) is left alone (A2-1218). A version-3
+Main segments are staged from `$0800` in the parking bank and moved into place
+just before the jump. That bank is `banks-2`; on a **one-bank** machine it is
+aux bank 0. Parking from `$0800` on every bank count keeps the loader's own
+80-column text page (`$0400-$07FF`) out of the parked write -- a
+write-snooping card mirrors banked `$0400-$07FF` writes to the text page
+(A2-1218; A2-2086/A2-2094). A version-3
 image, whose VFS and tmpfs are placed top-relative, needs four banks; a
 version 1/2 image boots one bank (P6.10), which is how `/boot/wozix128` runs
 on a stock 128 KB enhanced //e.

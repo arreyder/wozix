@@ -380,7 +380,8 @@ static void test_top_load(void)
           "VFS in the top bank of 8");
     CHECK(aux[5][0x0400] == 0x33 && aux[5][0x04FF] == 0x33 && !aux[5][0x0500],
           "tmpfs in bank 5 of 8");
-    CHECK(aux[6][0x0200] == 0x11, "main parked in bank 6");
+    CHECK(aux[6][0x0800] == 0x11 && !aux[6][0x0400],
+          "main parked at $0800 in bank 6, out of the text window");
     memset(aux, 0, sizeof aux);
     CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_OK, "64-bank load");
     CHECK(aux[63][0x0200] == 0x22 && aux[61][0x0400] == 0x33,
@@ -441,8 +442,9 @@ static void test_select(const u8 *w128, long w128_len)
     volume_len = save_len;
 }
 
-/* A literal (version 1/2) image boots one aux bank: it parks in aux bank 0
- * from $0800, above the 80-column text page a2boot keeps writing. */
+/* Every image parks from $0800 in its parking bank (A2-2094): the
+ * $0200-$07FF text window must never receive parked kernel bytes -- on a
+ * one-bank machine the parking bank 0 IS the text page bank. */
 static void test_one_bank(void)
 {
     u8 h[512];
@@ -456,10 +458,10 @@ static void test_one_bank(void)
 
     CHECK(A2K_PARK_BANK(1) == 0 && A2K_STAGE_LO(1) == 0x0800,
           "one bank: park bank 0 at $0800");
-    CHECK(A2K_PARK_BANK(4) == 2 && A2K_STAGE_LO(4) == 0x0200,
-          "four banks: park bank 2 at $0200");
-    CHECK(A2K_PARK_BANK(128) == 126 && A2K_STAGE_LO(128) == 0x0200,
-          "128 banks unchanged");
+    CHECK(A2K_PARK_BANK(4) == 2 && A2K_STAGE_LO(4) == 0x0800,
+          "four banks: park bank 2 at $0800, above the text window");
+    CHECK(A2K_PARK_BANK(128) == 126 && A2K_STAGE_LO(128) == 0x0800,
+          "128 banks: park base $0800");
 
     /* version 2, main and LC bank 1: a kernel this loader can place on 1 */
     memset(h, 0, sizeof h);
@@ -534,15 +536,15 @@ static void test_load(const u8 *stub)
     CHECK(mx_open("/boot/maux", &f, meta) == MX_OK, "open");
     CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_OK, "load");
     CHECK(entry == 0x2000, "entry %04X", entry);
-    CHECK(moves[0].src == 0x0200 && moves[0].dst == 0x2000 &&
+    CHECK(moves[0].src == 0x0800 && moves[0].dst == 0x2000 &&
           moves[0].len == 12288 && !moves[1].len, "one move");
-    CHECK(!memcmp(aux[62] + 0x0200, stub + 512, 12288),
-          "main segment parked below the VFS");
+    CHECK(!memcmp(aux[62] + 0x0800, stub + 512, 12288),
+          "main segment parked above the text window");
     CHECK(!memcmp(aux[1] + 0x4000, stub + 512 + 12288, 2048),
           "aux segment in bank 1");
     CHECK(!memcmp(lc1, stub + 512 + 12288 + 2048, 256),
           "LC bank 1 segment");
-    CHECK(!aux[1][0x4000 + 2048] && !aux[62][0x0200 + 12288] &&
+    CHECK(!aux[1][0x4000 + 2048] && !aux[62][0x0800 + 12288] &&
           !lc1[256], "no overrun");
     mx_open("/boot/a2boot", &f, meta);
     CHECK(a2k_load(&f, 64, &entry, moves, data, meta, 1) == MX_EBADK,

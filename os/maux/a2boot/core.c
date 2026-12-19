@@ -236,7 +236,7 @@ u8 a2k_check(const u8 *hdr, u8 banks, u16 sectors, u8 lc)
 {
     const u8 *s = hdr + A2K_SEGS;
     u16 entry = get16(hdr + 6), need = 1, parked = 0;
-    u16 lo = A2K_STAGE_LO(banks);            /* parking start, $0800 on one bank */
+    u16 lo = A2K_STAGE_LO(banks);            /* parking start: always $0800 */
     u8 n = hdr[5], inside = 0, park = A2K_PARK_BANK(banks);
 
     if (hdr[0] != 'A' || hdr[1] != '2' || hdr[2] != 'K' || hdr[3] != '1' ||

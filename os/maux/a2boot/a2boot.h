@@ -118,15 +118,15 @@ typedef unsigned long u32;
 #define A2K_TMPFS_NONE 0xFF /* no tmpfs: no real bank number, no P1 index */
 /* The placement itself: the VFS is the top bank, the tmpfs two below it
  * (or none below A2K_TMPFS_BANKS), and the main segments park in banks-2.
- * With ONE aux bank the parking bank is aux bank 0 -- the bank the
- * 80-column text page ($0400-$07FF) also lives in -- so a one-bank image
- * parks above it: the page a2boot keeps writing while loading must not
- * land on parked kernel bytes (A2-1218).  Keep these the only copy of the
- * arithmetic. */
+ * Every image parks from $0800 (A2-2094): the $0200-$07FF text window must
+ * never receive parked kernel bytes.  On one bank the parking bank 0 IS the
+ * text page bank (A2-1218); on 4+ banks the parked bytes still landed in
+ * the window a write-snooping card mirrors to the text page (A2-2086).
+ * Keep these the only copy of the arithmetic. */
 #define A2K_VFS_BANK(banks)   ((u8)((banks) - 1))
 #define A2K_TMPFS_BANK(banks) ((banks) >= A2K_TMPFS_BANKS ? (u8)((banks) - 3) : A2K_TMPFS_NONE)
 #define A2K_PARK_BANK(banks)  ((u8)((banks) == 1 ? 0 : (banks) - 2))
-#define A2K_STAGE_LO(banks)   ((u16)((banks) == 1 ? 0x0800 : 0x0200))
+#define A2K_STAGE_LO(banks)   ((u16)0x0800)  /* always above the text window */
 #define A2K_AUX_VFS     1   /* version 3 aux bank byte: the VFS */
 #define A2K_AUX_TMPFS   2   /* version 3 aux bank byte: the tmpfs */
 #define A2K_MAXSEG    12    /* 9 used by the direct image; headroom */
