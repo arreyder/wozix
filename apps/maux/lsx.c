@@ -47,6 +47,16 @@
 #include "lsx_core.h"
 #include "tz.h"
 
+/* A2-1860: the A2-1841/1857 multi-column cells and the A2-1637 timezone
+ * -l together overflow the flat link by ~3.7 KB, so the target build links
+ * against link-lc.ld and runs list_dir and print_entry from the
+ * Language Card ($D000); .bss then overlays their low copy. Empty on host. */
+#ifdef LSX_USE_LC
+#define LSX_LC __attribute__((section(".lc.text"), noinline))
+#else
+#define LSX_LC
+#endif
+
 #ifndef LSX_PROG
 #define LSX_PROG "lsx"
 #endif
@@ -324,7 +334,7 @@ static void print_multi(const struct lx_cell *list, int n)
     }
 }
 
-static void print_entry(const char *display, const struct stat *st,
+LSX_LC static void print_entry(const char *display, const struct stat *st,
                         const char *fullpath)
 {
     if (opts.inode) {
@@ -402,9 +412,9 @@ static int join_path(char *dst, const char *dir, const char *name)
     return *name != '\0';
 }
 
-static void list_dir(const char *path, int depth, int base);
+LSX_LC static void list_dir(const char *path, int depth, int base);
 
-static void list_dir(const char *path, int depth, int base)
+LSX_LC static void list_dir(const char *path, int depth, int base)
 {
     DIR *d;
     struct dirent *de;
