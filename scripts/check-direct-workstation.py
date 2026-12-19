@@ -225,7 +225,10 @@ check(any(l.startswith('0300: 41 32 42 49') for l in sc),
       'mem reads the boot-info block', sc)
 check('ICANON ECHO OPOST' in sc and any('Super Serial Card' in l for l in sc),
       'stty', sc)
-check(any('0 users' in l for l in sc), 'who and w', sc)
+# A2-1616: the local-console wrapper records its session, so who lists the
+# console (root on tty1) and w counts it before anyone logs in.
+check(any(l.startswith('root') and 'tty1' in l for l in sc) and
+      any('1 user' in l for l in sc), 'who and w', sc)
 
 print('ed: guest line editor')
 eddisk = os.path.join(W, 'ed.hdv')
@@ -285,7 +288,16 @@ check(m and int(m[1]) - int(m[2]) == int(m[3]) == zfree,
 # A2-1390 folds cogsfetch into CLASSIC (201 + 1 = 202, this line was not
 # updated then); A2-1413 adds /bin/rand (202 + 1 = 203); A2-1429 adds sha256sum (203 + 1 = 204);
 # A2-1468 adds crtblank (204 + 1 = 205).
-check('207' in [l.strip() for l in sc], '207 programs in /bin (lab tools incl. nfscp, spflash, cogsbench, cogsfetch and rand, ed replacing the release ed, plus release tools, the QoL pack, the boot chime, A2-1153 prodoscp/fatcp, A2-1156 nfscp, A2-1468 crtblank/mshwrap and halt/reboot links)', sc)
+# A2-1601: derive the count from the card instead of the tally above (207 at
+# 8a579a39, 208 at 2ee2ca16); the guest's own `ls /bin | wc -w` stays the
+# assertion.
+bin_names = subprocess.run([A2M, 'ls', IMAGE, '/bin'],
+                           capture_output=True).stdout.decode('latin-1').split()
+check(str(len(bin_names)) in [l.strip() for l in sc],
+      '%d programs in /bin (lab tools incl. nfscp, spflash, cogsbench, cogsfetch and rand, '
+      'ed replacing the release ed, plus release tools, the QoL pack, the boot chime, '
+      'A2-1153 prodoscp/fatcp, A2-1156 nfscp, A2-1468 crtblank and halt/reboot links)'
+      % len(bin_names), sc)
 # A2-894: halt and reboot are hard links to shutdown and bye (one inode, two
 # names each), which is what makes /bin 170 rather than 168.
 rows = {}
@@ -441,7 +453,10 @@ check(log[:2] == [who, 'apple'], 'login apple: uid 1000, gid 100, whoami', log)
 check(any(l.startswith('apple') and 'tty1' in l for l in log),
       'who: login noted the session in /var/run/utmp', log)
 check('st=1' in log, 'apple cannot create a file in /root (0700)', log)
-check(log[log.index('st=1') + 1:][:3] ==
+# A2-1569: report the su check as a failure instead of crashing the whole
+# suite when a prior check (st=1) did not appear.
+st_i = log.index('st=1') if 'st=1' in log else -1
+check(st_i >= 0 and log[st_i + 1:][:3] ==
       ['uid=0(root) gid=0(root) groups=0(root)', 'st=0', who],
       "su, with root's password: a root shell that can; exit: apple again", log)
 check('lg=126' in log and 'cp=126' in log and 'bye=126' in log,
@@ -567,10 +582,14 @@ def on_items(items):
 def ps_rows(image, path):
     """The process rows saved by `ps >PATH` in the guest: (pid, state, ppid, command)."""
     rows = []
+    ni = 0                      # A2-1619/A2-1643: ` PID S BANK PPID  NI COMMAND`
     for l in guest_text(image, path):
-        f = l.split(None, 4)
-        if len(f) >= 5 and f[0].isdigit():
-            rows.append((int(f[0]), f[1], int(f[3]), f[4]))
+        if l.split()[:1] == ['PID']:
+            ni = 1 if 'NI' in l.split() else 0
+            continue
+        f = l.split(None, 4 + ni)
+        if len(f) >= 5 + ni and f[0].isdigit():
+            rows.append((int(f[0]), f[1], int(f[3]), f[4 + ni]))
     return rows
 
 
@@ -607,10 +626,13 @@ st, sc = run(disk, '--save', saved, *on_items([
 q0, q1, q2 = (ps_rows(saved, '/var/log/q%d' % i) for i in range(3))
 check(has_cmd(q0, 'sleep 3000') and not has_cmd(q0, 'sleep 3001'),
       'tty2 shell is up; tty1 has its job', show(q0))
+# A2-1569: an empty /var/log/s1 is a check failure, not an IndexError.
+s1 = guest_text(saved, '/var/log/s1')
+st1 = s1[0] if s1 else ''
 check(has_cmd(q1, 'sleep 3000') and not has_cmd(q1, 'sleep 3001') and
-      guest_text(saved, '/var/log/s1')[0] not in ('st=0', ''),
+      st1 not in ('st=0', ''),
       '^C on tty2 stopped its sleep (status %s) and left the one on tty1' %
-      guest_text(saved, '/var/log/s1')[0], show(q1))
+      st1, show(q1))
 check(not has_cmd(q2, 'sleep 3000') and has_cmd(q2, 'msh -i'),
       '^C on tty1 stopped its sleep; the tty2 shell is still there', show(q2))
 sane(st, sc, 'two consoles')
@@ -637,7 +659,9 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     # A2-1385 + A2-1402 (fold A2-1457): verbose-boot (+2.36M) and the mount
     # table/mount -a (+2.81M over the base card) stack on the 86.2M anchor
     # -> +91.36M; retune with a2-boot-cycle-delta.py if the serial check drifts.
-    '--ssc-in', '+100000000', '\\r',
+    # A2-1720: the A2-1637 timezone fold moves the prompt +8,885,000 cycles
+    # (a2-boot-cycle-delta.py: 69,385,000 -> 78,270,000 on the --ssc boot).
+    '--ssc-in', '+108885000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
     '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',
@@ -686,8 +710,9 @@ st, sc = run(disk, '--save', saved, *on_items([
     (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
     # A2-1544: wait for login's utmp record; +0 typed `who` before the session
     # existed once the console relay got faster.  The record is the readiness
-    # signal, not a sleep.
-    ('+0', 'while [ ! -s /var/run/utmp ]; do sleep 1; done; who >/var/log/w1; echo "ping from root" | write apple; echo wr=$? >/var/log/w2; echo MSG""WR'),
+    # signal, not a sleep.  A2-1616: the console wrapper's own record makes the
+    # file non-empty from boot, so wait for apple's row instead.
+    ('+0', 'while [ -z "$(who | grep apple)" ]; do sleep 1; done; who >/var/log/w1; echo "ping from root" | write apple; echo wr=$? >/var/log/w2; echo MSG""WR'),
     ('MSGWR', 'wall everybody listen; echo wl=$? >>/var/log/w2; echo MSG""WL'),
     ('MSGWL', 'echo hi | write nobody 2>/dev/null; echo wn=$? >>/var/log/w2; echo MSG""WN'),
     ('MSGWN', 'chvt 2'),
@@ -707,9 +732,14 @@ shutil.copyfile(IMAGE, disk)
 saved = os.path.join(W, 'mesg-after.hdv')
 st, sc = run(disk, '--save', saved, *on_items([
     (PROMPT, '(echo TTY2-RE""ADY; login -f apple) </dev/tty2 >/dev/tty2 2>&1 &'),
-    ('+0', 'while [ ! -s /var/run/utmp ]; do sleep 1; done; chvt 2'),
-    ('TTY2-READY', 'mesg n; echo mesg=$? >/home/apple/mesg-status; echo hi | write apple 2>/home/apple/mesg-error; echo wd=$? >>/home/apple/mesg-status'),
-    ('+0', 'mesg y; echo mesg=$? >>/home/apple/mesg-status; echo self | write apple; echo wy=$? >>/home/apple/mesg-status'),
+    ('+0', 'while [ -z "$(who | grep apple)" ]; do sleep 1; done; chvt 2'),
+    # A2-1606/A2-1643: short staged lines -- the long form dropped a typed
+    # byte through the console relay (`msg=1`).
+    ('TTY2-READY', 'true'),     # A2-1643: absorb the new shell's line-editor start
+    ('+0', 'mesg n; echo mesg=$? >/home/apple/mesg-status; echo hi | write apple 2>/home/apple/mesg-error'),
+    ('+0', 'echo wd=$? >>/home/apple/mesg-status'),
+    ('+0', 'mesg y; echo mesg=$? >>/home/apple/mesg-status; echo self | write apple'),
+    ('+0', 'echo wy=$? >>/home/apple/mesg-status'),
     ('+0', 'cp /var/run/utmp /home/apple/utmp-capture; echo ZZ""DONE')]), '--until', 'ZZDONE')
 w3, w4 = (guest_text(saved, '/home/apple/' + name) for name in ('mesg-status', 'mesg-error'))
 check('mesg=1' in w3 and 'wd=1' in w3 and 'mesg=0' in w3 and 'wy=0' in w3,
@@ -757,13 +787,19 @@ disk = os.path.join(W, 'clock.hdv')
 shutil.copyfile(IMAGE, disk)
 saved = os.path.join(W, 'clock-after.hdv')
 T = 1797017455                                       # 2026-12-11 19:30:55 UTC
+# A2-1606: stage apple's command file (typing it exceeded msh's line cap).
+cmds = os.path.join(W, 'apple-cmds')
+with open(cmds, 'w') as f:
+    f.write("settime 2030-01-01 2>/home/apple/e2; echo st=$? >/home/apple/s2\n")
+subprocess.run([A2M, 'put', disk, cmds, '/var/log/cmds', '--mode', '0644'], check=True)
 st, sc = run(disk, '--save', saved, *steps(
     'echo a >/var/log/before',
     'settime 2026-12-11 19:30:55; echo st=$? >/var/log/s1',
     'echo b >/var/log/after; mkdir /var/log/dir',
-    'sleep 10; echo c >>/var/log/after; date >/var/log/d1; ls -l /var/log >/var/log/l1; touch /var/log/t1',
+    'sleep 10; echo c >>/var/log/after; date >/var/log/d1',
+    'ls -l /var/log >/var/log/l1; touch /var/log/t1',
     'settime junk 2>/dev/null; echo st=$? >>/var/log/s1',
-    "echo 'settime 2030-01-01 2>/home/apple/e2; echo st=$? >/home/apple/s2' >/var/log/cmds; login -f apple </var/log/cmds",
+    'login -f apple </var/log/cmds',
     'sync'))
 sane(st, sc, 'clock')
 
@@ -826,14 +862,20 @@ print("the VFS bank's soft stack under a heavy workload (A2-906)")
 # mailbox sit just below it. A2-902's card touched 1,009 of the 1,024 bytes in
 # rm -r; the five path-splitting calls now share their buffers.
 bank = os.path.join(W, 'stack-banktop.bin')
-st, sc = run(IMAGE, '--bank', '63', bank, *steps(
-    'mkdir /root/a2-stack',
-    'mkdir -p /root/a2-stack/a/b/c/d/e/f/g/h/i/j; echo x >/root/a2-stack/a/b/c/d/e/f/g/h/i/j/file_with_a_long_name_0123456789',
-    'cd /root/a2-stack; mkdir d1 d9; i=0; while [ $i -lt 12 ]; do mkdir d1/s$i; echo data$i >d1/s$i/f; i=$((i+1)); done',
-    'cat /bin/[a-m]* >/root/a2-stack/huge; cat /root/a2-stack/huge /root/a2-stack/huge >/root/a2-stack/huge2; ln /root/a2-stack/huge /root/a2-stack/hl',
-    'mv /root/a2-stack/d1 /root/a2-stack/d9x; mkdir /root/a2-stack/e1; mv /root/a2-stack/d9x /root/a2-stack/e1/d9y; mv /root/a2-stack/d9 /root/a2-stack/e1/d9z; '
-    'mkdir /root/a2-stack/r1 /root/a2-stack/r2; echo q >/root/a2-stack/r1/f; mv /root/a2-stack/r1 /root/a2-stack/r2',
-    'rm /root/a2-stack/huge2 /root/a2-stack/huge /root/a2-stack/hl; rm -rf /root/a2-stack/e1 /root/a2-stack/r2; echo gone'))
+# A2-1606: the workload lines exceed msh's 127-character editor cap, so it is
+# a staged script (one typed step); the check still reads the console line.
+stack = os.path.join(W, 'stack.msh')
+with open(stack, 'w') as f:
+    f.write('mkdir /root/a2-stack\n')
+    f.write('mkdir -p /root/a2-stack/a/b/c/d/e/f/g/h/i/j; echo x >/root/a2-stack/a/b/c/d/e/f/g/h/i/j/file_with_a_long_name_0123456789\n')
+    f.write('cd /root/a2-stack; mkdir d1 d9; i=0; while [ $i -lt 12 ]; do mkdir d1/s$i; echo data$i >d1/s$i/f; i=$((i+1)); done\n')
+    f.write('cat /bin/[a-m]* >/root/a2-stack/huge; cat /root/a2-stack/huge /root/a2-stack/huge >/root/a2-stack/huge2; ln /root/a2-stack/huge /root/a2-stack/hl\n')
+    f.write('mv /root/a2-stack/d1 /root/a2-stack/d9x; mkdir /root/a2-stack/e1; mv /root/a2-stack/d9x /root/a2-stack/e1/d9y; mv /root/a2-stack/d9 /root/a2-stack/e1/d9z; mkdir /root/a2-stack/r1 /root/a2-stack/r2; echo q >/root/a2-stack/r1/f; mv /root/a2-stack/r1 /root/a2-stack/r2\n')
+    f.write('rm /root/a2-stack/huge2 /root/a2-stack/huge /root/a2-stack/hl; rm -rf /root/a2-stack/e1 /root/a2-stack/r2; echo gone\n')
+stackdisk = os.path.join(W, 'stack.hdv')
+shutil.copyfile(IMAGE, stackdisk)
+subprocess.run([A2M, 'put', stackdisk, stack, '/root/stack.msh', '--mode', '0755'], check=True)
+st, sc = run(stackdisk, '--bank', '63', bank, *steps('msh /root/stack.msh'))
 check('gone' in sc, 'the workload ran: deep tree, 600 KB file, mv of directories and files, rm -rf', sc)
 stk = open(bank, 'rb').read()[0xBC00:0xC000]
 low = next((i for i, b in enumerate(stk) if b), 1024)
@@ -917,13 +959,18 @@ saved = os.path.join(W, 'arith-after.hdv')
 avals = [0, 1, 7, -7, 12345, -12345, 32767, -32768]
 bvals = [1, 3, 10, 100, -3, 32767]
 cases = [(a, b) for a in avals for b in bvals]
-lines = []
-for i in range(0, len(cases), 5):       # sim.c takes 16 typed steps at most
-    lines.append('(' + '; '.join('echo $((%d / %d)) $((%d %% %d))' % (a, b, a, b)
-                                 for a, b in cases[i:i + 5]) + ') >>/tmp/arith')
-lines.append('echo $((0)) $((9)) $((10)) $((99)) $((100)) $((9999)) $((10000)) $((32767)) $((-32768)) >>/tmp/arith')
-lines.append(capture_cmd('/tmp/arith', '/root/arith-capture'))
-st, sc = run(disk, '--save', saved, *steps(*lines))
+# A2-1606: a typed line is capped at msh's 127-character editor line, so the
+# case list goes in a staged script (one typed step) instead of 5-per-line
+# typed commands whose tails were silently truncated.
+arith = os.path.join(W, 'arith.msh')
+with open(arith, 'w') as f:
+    for i in range(0, len(cases), 5):       # sim.c takes 16 typed steps at most
+        f.write('(' + '; '.join('echo $((%d / %d)) $((%d %% %d))' % (a, b, a, b)
+                                for a, b in cases[i:i + 5]) + ') >>/tmp/arith\n')
+    f.write('echo $((0)) $((9)) $((10)) $((99)) $((100)) $((9999)) $((10000)) $((32767)) $((-32768)) >>/tmp/arith\n')
+subprocess.run([A2M, 'put', disk, arith, '/root/arith.msh', '--mode', '0755'], check=True)
+st, sc = run(disk, '--save', saved, *steps('msh /root/arith.msh',
+                                           capture_cmd('/tmp/arith', '/root/arith-capture')))
 got = guest_text(saved, captured_path(saved, '/tmp/arith', '/root/arith-capture'))
 want = ['%d %d' % (c_div(a, b), a - b * c_div(a, b)) for a, b in cases]
 want.append('0 9 10 99 100 9999 10000 32767 -32768')
@@ -959,12 +1006,15 @@ def ppp_frame(proto, payload):
 disk = os.path.join(W, 'netd.hdv')
 shutil.copyfile(IMAGE, disk)
 ssc = os.path.join(W, 'ssc.out')
-st, sc = run(disk, '--ssc', ssc, *steps(
+netd_saved = os.path.join(W, 'netd-after.hdv')
+st, sc = run(disk, '--save', netd_saved, '--ssc', ssc, *steps(
     'netd -t -n 1 >/dev/null 2>&1; cat /var/run/netd.dbg',
     'netd -t -n 3 >/dev/null 2>&1; cat /var/run/netd.dbg',
     'service netd start; sleep 3; cat /var/run/netd.dbg',
     'ping -c 1 10.77.0.1 >/dev/null 2>&1 &',
-    'sleep 4; cat /var/run/netd.req; echo [req]; ls -l /var/run | grep netd.dbg'))
+    # A2-1606: never print netd.req (a cat races the daemon's truncate); copy
+    # it and read it back from the volume instead.
+    'sleep 4; echo [req]; ls -l /var/run | grep netd.dbg; cp /var/run/netd.req /var/log/req-capture'))
 dbgs = [l for l in sc if re.match(r'l\d+ p\d+ ', l)]
 loops = [int(re.match(r'l(\d+)', l)[1]) for l in dbgs]
 check(len(loops) >= 1 and loops[0] == 1, 'netd -t -n 1: a cold start writes netd.dbg', sc)
@@ -980,8 +1030,10 @@ check(any('netd: started' in line for line in sc) and sent,
       'service netd start after the probes: the daemon handles a request', sc)
 check(sent,
       'and it serves ping\'s request: the echo request 10.77.0.2 -> 10.77.0.1 goes out as a SLIP frame', sc)
-check('[req]' in sc and not any(re.match(r'ping \\d+\\.\\d+\\.\\d+\\.\\d+ \\d+ \\d+', l.strip()) for l in sc),
-      'netd.req was consumed (the request line is not left in the file)', sc)
+_req_lines = guest_text(netd_saved, captured_path(netd_saved, '/var/run/netd.req', '/var/log/req-capture'))
+check('[req]' in sc and not any(re.match(r'ping \\d+\\.\\d+\\.\\d+\\.\\d+ \\d+ \\d+', l.strip())
+                                for l in list(sc) + list(_req_lines)),
+      'netd.req was consumed (the request line is not left in the file)', _req_lines or sc)
 sane(st, sc, 'netd')
 
 # pppnetd's target xport_poll refused every fd open() hands out (`dev_fd < 8`), so it
@@ -991,16 +1043,22 @@ disk = os.path.join(W, 'ppp.hdv')
 shutil.copyfile(IMAGE, disk)
 ssc = os.path.join(W, 'ppp-ssc.out')
 conf_req = ppp_frame(0xC021, bytes([1, 0x37, 0, 4]))
-st, sc = run(disk, '--ssc', ssc, *(on_items([
-    (PROMPT, 'service getty stop; pppnetd -t -n 2 >/dev/null 2>&1; service pppnetd start'),  # A2-1247: free the SSC from AUTO getty first
-    ("service: unknown service 'pppnetd'", 'pppnetd -t -n 150 >/dev/null 2>&1; echo PP""DONE')]) + [
+ppp_saved = os.path.join(W, 'ppp-after.hdv')
+st, sc = run(disk, '--ssc', ssc, '--save', ppp_saved, *(on_items([
+    (PROMPT, 'service getty stop; pppnetd -t -n 2 >/dev/null 2>&1; service pppnetd start >/root/ppp-svc 2>&1'),  # A2-1247: free the SSC from AUTO getty first
+    ('+0', 'pppnetd -t -n 150 >/dev/null 2>&1; echo PP""DONE')]) + [
     '--ssc-in', 'n 150 >/dev', '',
     '--ssc-in', '+6000000', ''.join('\\x%02x' % b for b in conf_req),
     '--until', 'PPDONE']))
 wire = open(ssc, 'rb').read()
 check(bytes([0xC0, 0x21, 0x01]) in wire, 'pppnetd opens LCP: its own Configure-Request is on the wire', sc)
-check("service: unknown service 'pppnetd'" in sc,
-      'pppnetd is not a service (it is started by hand): service has no pppnetd to start', sc)
+# A2-1606: the service message scrolls off the 24-row screen once pppnetd
+# floods; it is captured on the volume and read back (screen kept as a fallback).
+_ppp_svc = guest_text(ppp_saved, '/root/ppp-svc')  # A2-1643: /var/run is tmpfs
+check("service: unknown service 'pppnetd'" in sc or
+      any("service: unknown service 'pppnetd'" in l for l in _ppp_svc),
+      'pppnetd is not a service (it is started by hand): service has no pppnetd to start',
+      _ppp_svc or sc)
 check(bytes([0xC0, 0x21, 0x02, 0x37]) in wire,
       'pppnetd reads the line: the peer\'s Configure-Request (id $37) is answered with a Configure-Ack', sc)
 sane(st, sc, 'pppnetd')

@@ -5,6 +5,8 @@
  * The 5x7 font covers A-Z, 0-9 and a little punctuation (banner_core.h); -w
  * refuses text that would not fit the given width (default 80).
  */
+
+#include "cli_help.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,6 +15,10 @@
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: banner [-w cols] <text>\n");
+        return 0;
+    }
     static char line[256];
     int i, cols = 80, r, n = 0;
     char text[BN_MAX_GLYPHS + 1];

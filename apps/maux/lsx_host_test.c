@@ -111,6 +111,17 @@ int main(void)
     check(strcmp(date, "----------------") == 0, "no date -> dashes");
     lsx_format_date(1700000000UL, date);
     check(strcmp(date, "2023-11-14 22:13") == 0, "epoch -> YYYY-MM-DD HH:MM");
+    /* A2-1637: the same stamp in a zone, DST aware.  2024-03-10 08:00 UTC
+     * is 03:00 CDT (-05:00) and 09:00 CET (+01:00); midnight UTC on
+     * 2024-01-01 shifts back a day at UTC-06:00. */
+    lsx_format_date_off(1710057600L, -5 * 3600L, date);
+    check(strcmp(date, "2024-03-10 03:00") == 0, "CDT stamp");
+    lsx_format_date_off(1710057600L, 3600L, date);
+    check(strcmp(date, "2024-03-10 09:00") == 0, "CET stamp");
+    lsx_format_date_off(1704067200L, -6 * 3600L, date);
+    check(strcmp(date, "2023-12-31 18:00") == 0, "negative shift crosses a day");
+    lsx_format_date_off(0, 0, date);
+    check(strcmp(date, "----------------") == 0, "no date stays dashes");
 
     /* ---- option parsing ---- */
     {

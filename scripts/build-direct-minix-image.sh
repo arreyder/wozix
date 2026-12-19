@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# POSIX-sh guard (A2-1574): this script uses bash arrays; under sh/dash it
+# would die with a cryptic syntax error. Keep this POSIX-clean and first.
+case "${BASH_VERSION:-}" in
+    "") echo "error: run via bash: bash scripts/build-direct-minix-image.sh [...]" >&2; exit 2 ;;
+esac
 # build-direct-minix-image.sh [--out FILE] [--cmdline "..."] [options] --
 # A2-879: a Minix v2 volume that boots maux with no ProDOS:
 #   block 0    a2boot stage 1        /boot/a2boot  stage 2
@@ -18,6 +23,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+. "$ROOT/scripts/lib/card-summary.sh"
 OUT="$ROOT/build/disks/maux-direct.hdv"
 CMDLINE=
 TOOLS_DIR=
@@ -98,6 +104,14 @@ make -s -j"$(stage_jobs)" "$B/stage1.bin" "$B/stage2.bin"
 go build -o "$ROOT/build/tools/a2minix" ./cmd/a2minix
 A2M="$ROOT/build/tools/a2minix"
 
+# A2-1547: a seed whose maux-patched .git dangles (a worktree pointer
+# into a deleted donor clone) fails every git step below with a cryptic
+# error; name the fix up front.
+git -C "$MP" rev-parse --git-dir >/dev/null 2>&1 || {
+    echo "kernel: $MP is not a usable git repo (re-run scripts/seed-worktree.sh $ROOT)" >&2
+    exit 1
+}
+
 kernel_stamp=$(
     {
         stamp_input "kernel-build" "$ROOT/scripts/build-direct-minix-image.sh"
@@ -119,6 +133,9 @@ base=$(git -C "$MP" rev-parse HEAD)
 git -C "$K" am --abort >/dev/null 2>&1 || true
 git -C "$K" fetch -q "$MP" HEAD
 git -C "$K" checkout -qf "$base"
+# A2-1547: a working tree that lost a tracked file makes `git am` die on
+# the missing file; restore any deletion from the checked-out base first.
+git -C "$K" ls-files --deleted -z | xargs -0 -r git -C "$K" checkout -q --
 kernel_patches=("$ROOT"/os/maux/direct/kernel/0*.patch)
 git -C "$K" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
     am -q "${kernel_patches[@]}"
@@ -411,3 +428,7 @@ for f in "$K/build/MAUXPLAY.SYSTEM" "$K/build/MAUXPLAY_KSEG" "$K/build/MAUXPLAY_
     printf '%10d B  %s  %s\n' "$(stat -c %s "$f")" \
         "$(sha256sum "$f" | cut -d' ' -f1)" "${f#"$ROOT"/}"
 done
+# CB-11 (A2-1582): the parseable final-card line, last so a tail cannot pick
+# an intermediate hash.  Callers that post-process (the workstation image)
+# print their own line for their final artifact.
+card_summary_line "$OUT"

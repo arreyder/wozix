@@ -1,0 +1,22 @@
+# A2-1670 /bin/wpupred smoke: CLI help, deterministic bench, file CRC32
+# and the WOZIX_NO_OFFLOAD switch. Results are written under /root
+# (persisted) and decoded by scripts/test-a21670-wpupred-mame.sh from the
+# run's disk copy. msh text is high-bit ASCII; the runner strips bit 7.
+
+wpupred -h > /root/a21670-help 2>&1
+echo H=$? >> /root/a21670-s
+wpupred --bench > /root/a21670-b4096a 2>&1
+echo B=$? >> /root/a21670-s
+wpupred --bench > /root/a21670-b4096b 2>&1
+echo B2=$? >> /root/a21670-s
+wpupred --bench 1024 > /root/a21670-b1024 2>&1
+echo B1=$? >> /root/a21670-s
+wpupred --no-offload --bench 512 > /root/a21670-bno 2>&1
+echo BN=$? >> /root/a21670-s
+wpupred /bin/true /bin/msh > /root/a21670-files 2>&1
+echo F=$? >> /root/a21670-s
+wpupred --no-offload /bin/true > /root/a21670-fileno 2>&1
+echo FN=$? >> /root/a21670-s
+wpupred /no/such/file > /root/a21670-miss 2>&1
+echo M=$? >> /root/a21670-s
+echo A21670-DONE > /root/a21670-done

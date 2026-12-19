@@ -7,6 +7,8 @@
  * header. A session whose user said `mesg n` is skipped unless root is
  * calling. Anyone may run it; what a terminal does with it is up to the
  * terminal (see write.c on locks). */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <pwd.h>
 #include <string.h>
@@ -46,6 +48,10 @@ static int send_to(const char *line, const char *buf, int n)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: wall [message...]\n");
+        return 0;
+    }
     static struct utmp_ent u[UT_MAX];
     static char body[320];
     char head[96], from[16], myline[8], name[8];

@@ -3,6 +3,8 @@
  *   seq [-w] [-s sep] FIRST LAST
  *   seq [-w] [-s sep] FIRST INCREMENT LAST
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -70,6 +72,10 @@ static void print_padded(long v, int width)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: seq [-w] [-s sep] [first [incr]] last\n", stderr);
+        return 0;
+    }
     const char *sep = "\n";
     int equal_width = 0;
     long first = 1, incr = 1, last = 1;

@@ -36,6 +36,8 @@
  * Build (Linux host): gcc -O2 -Wall -Wextra -DED_HOST -o build/host/ed \
  *     apps/maux/ed.c
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -697,6 +699,11 @@ int main(int argc, char *argv[])
     int ai;
     int quit = 0;
     int eof_dirty = 0;
+
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
 
     prompt_on = 0;
     promptbuf[0] = '\0';

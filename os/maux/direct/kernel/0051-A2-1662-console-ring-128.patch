@@ -1,0 +1,76 @@
+From 83df9272f5e512a5a3d65a94309abba365f0fa81 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 18 Dec 2026 10:00:00 -0600
+Subject: [PATCH] A2-1662: move the console type-ahead ring out of VC_STATE and grow it to 128 bytes
+
+The raw type-ahead ring lived inside VC_STATE, and VC_ST_SIZE (320)
+filled the annex reservation (VC_SLOT_RESV = 1280, $7000-$7500) with
+zero slack.  The boot suite's scripted lines are 130+ characters: the
+64-byte ring filled, the latch-hold left the next key in the keyboard
+latch until a slot freed, and under the tty2-login load (the wrapper
+relaying a screenful while the line is typed) a key could wait a whole
+ring-cycle -- cooked after the line's CR, so `wl=$?` arrived as `wl=?`
+with the `$` on the next line.
+
+The ring moves out of the struct to a 128-byte kernel-BSS array and
+VC_RAW_MASK becomes 127.  VC_ST_SIZE shrinks 320 -> 256, so the annex
+slots (VC_SLOT0..3 = VC_SLOT_ADDR + n*VC_ST_SIZE) stay inside the
+unchanged 1280-byte reservation and SIG_TBL_ADDR does not move.  The
+128-byte ring holds a whole scripted line, so the latch-hold no longer
+has to throttle mid-line.
+
+Gates: check-banked-kernel-abi, check-kernel-budget (>= 512 B flat
+free), and the boot suite's write/wall/mesg.
+---
+diff --git a/inc/tty.equ b/inc/tty.equ
+index 2e46b90..e79ffa6 100644
+--- a/inc/tty.equ
++++ b/inc/tty.equ
+@@ -24,7 +24,7 @@ TTY_BKN8    equ 2              ;native //e 80-column (aux half
+ *-- 253, not 254 (A2-735): the KBSS chain needed 1 B for the
+ *-- K_CUTDONE cell under the $0FF0 stall-stub wall (check-kbss).
+ TTY_OWBUF_SZ equ 253
+-VC_RAW_MASK equ 63
++VC_RAW_MASK equ 127
+ VC_COUNT    equ 4
+ 
+ *-- VC_ST_SIZE -- the per-console state struct's extent.
+@@ -47,7 +47,7 @@ VC_COUNT    equ 4
+ *-- 318->319 (VT102 slice 7): VC_AWM, autowrap (DECAWM).
+ *-- 319->320 (UltraTerm bold, merged 2026-09-13): VC_ATTRMODE,
+ *-- what the emphasis bit MEANS on the card (ESC [ ? 3001 h/l).
+-VC_ST_SIZE  equ 320
++VC_ST_SIZE  equ 256
+ *-- VC_DSC_N -- the DECSC block's length: VC_ROW..VC_ACS and
+ *-- VC_SAVE_ROW..VC_SAVE_ACS (tty.s), copied as one run by
+ *-- TTY_CRSR_SAVE/RSTR (tty2.s) and VCA_SLTCRSR (tty5.s).
+diff --git a/src/kernel/tty.s b/src/kernel/tty.s
+index 79763bc..b7e3583 100644
+--- a/src/kernel/tty.s
++++ b/src/kernel/tty.s
+@@ -792,7 +792,6 @@ VC_HIST_W   ds 1               ;ring write index (next slot)
+ VC_HIST_CUR ds 1               ;walk cursor, 0 = newest;
+                                ;$FF = not walking
+ VC_INBUF    ds 128
+-VC_RAW_BUF  ds 64
+ VC_OUTSHDW  ds 80              ;^L prompt-replay shadow -- see
+                                ;TTY_SHDW_TAP for the recording
+                                ;rule
+@@ -922,6 +921,17 @@ VC_RD_BUSY  ds 1
+ *-- tick's TTY_POLL captures but does not cook while this is set.
+ VC_CK_BUSY  ds 1
+ 
++*-- A2-1662: the raw type-ahead ring, moved OUT of VC_STATE and
++*-- doubled to 128 bytes.  It lived inside the struct, whose
++*-- VC_ST_SIZE (320) filled the annex reservation exactly; the
++*-- 130-character scripted lines the boot suite types outran the
++*-- 64-byte ring, and a key that had to wait for room (the
++*-- latch-hold) could be cooked a whole ring-cycle later --
++*-- past the line's CR.  Moving it out shrinks VC_ST_SIZE to 256
++*-- (the annex keeps its 1280-byte reservation, so SIG_TBL_ADDR
++*-- does not move) and the 128-byte ring keeps a burst whole.
++VC_RAW_BUF  ds 128
++
+ VC_SLT_LO   dfb <VC_SLOT0,<VC_SLOT1
+             dfb <VC_SLOT2,<VC_SLOT3
+ VC_SLT_HI   dfb >VC_SLOT0,>VC_SLOT1

@@ -1,0 +1,22 @@
+# A2-1645 /bin/time smoke: formatting, exit-status forwarding and the
+# WOZIX_NO_OFFLOAD plumbing.  Results are written under /root (persisted)
+# and decoded by scripts/test-a21645-time-mame.sh from the run's disk copy.
+# msh text is high-bit ASCII; the runner strips bit 7.
+
+time -h > /root/a21645-help 2>&1
+echo H=$? >> /root/a21645-s
+time -p true > /root/a21645-ptrue 2>&1
+echo PT=$? >> /root/a21645-s
+time -p false > /root/a21645-pfalse 2>&1
+echo PF=$? >> /root/a21645-s
+time /bin/true > /root/a21645-def 2>&1
+echo DF=$? >> /root/a21645-s
+time nosuchcmd1645 > /root/a21645-miss 2>&1
+echo NF=$? >> /root/a21645-s
+time -p /etc/hosts > /root/a21645-noexec 2>&1
+echo NE=$? >> /root/a21645-s
+time -p sha256sum /etc/hosts > /root/a21645-sha-on 2>&1
+echo SO=$? >> /root/a21645-s
+WOZIX_NO_OFFLOAD=1 time -p sha256sum /etc/hosts > /root/a21645-sha-off 2>&1
+echo SF=$? >> /root/a21645-s
+echo A21645-DONE > /root/a21645-done

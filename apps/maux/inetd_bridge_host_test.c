@@ -48,7 +48,10 @@ int shim_sock = -1;                 /* the accepted connection, guest fd 4 */
  * the PTY relay core is covered by pty_relay_host_test instead. */
 #define INETD_HOST_TEST 1
 #define main inetd_program_main
-#include "inetd.c"
+#ifndef INETD_SRC
+#define INETD_SRC "inetd.c"         /* -DINETD_SRC=<pre-fix copy> (A2-1531) */
+#endif
+#include INETD_SRC
 #undef main
 
 /* ------------------------------------------------------------------ */
@@ -151,6 +154,14 @@ static int cread_line(char *out, int cap)
 
 static void child_eval(const char *line)
 {
+    const char *lines = getenv("A2_BRIDGE_LINES");
+    if (lines && *lines) {
+        FILE *f = fopen(lines, "a");
+        if (f) {
+            fprintf(f, "%s\n", line);
+            fclose(f);
+        }
+    }
     marker();
     if (strcmp(line, "exit") == 0)
         _exit(0);
@@ -162,9 +173,53 @@ static void child_eval(const char *line)
     }
 }
 
+/* A2-1531: a child that outlives its session, the way a guest shell
+ * waiting on a foreground job (or a job that ignores EOF) does. */
+static int bridge_stubborn(void)
+{
+    const char *s = getenv("A2_BRIDGE_STUBBORN");
+    return s && *s && strcmp(s, "0") != 0;
+}
+
+static void child_linger(void)
+{
+    for (;;)
+        pause();
+}
+
+static void record_child_pid(void)
+{
+    const char *path = getenv("A2_BRIDGE_CHILD_PID");
+    FILE *f;
+
+    if (!path || !*path)
+        return;
+    f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%d\n", (int)getpid());
+        fclose(f);
+    }
+}
+
 static void child_main(char *const argv[])
 {
     int i, opt_i = 0;
+    record_child_pid();
+    {
+        /* A2-1533: record the exact bytes the child receives (the
+         * harness compares them with cmp after the run). */
+        const char *dump = getenv("A2_BRIDGE_DUMP");
+        if (dump && *dump) {
+            FILE *f = fopen(dump, "wb");
+            unsigned char c;
+            while (read(0, &c, 1) > 0)
+                if (f)
+                    fputc(c, f);
+            if (f)
+                fclose(f);
+            _exit(0);
+        }
+    }
     for (i = 0; argv && argv[i]; ++i)
         if (strcmp(argv[i], "-i") == 0)
             opt_i = 1;
@@ -180,13 +235,18 @@ static void child_main(char *const argv[])
         buf[n] = '\0';
         for (line = strtok_r(buf, "\n", &save); line; line = strtok_r(0, "\n", &save))
             child_eval(line);
+        if (bridge_stubborn())
+            child_linger();
         _exit(0);
     }
     for (;;) {
         char line[256];
         cwrite(1, "msh$ ", 5);
-        if (cread_line(line, (int)sizeof line) < 0)
+        if (cread_line(line, (int)sizeof line) < 0) {
+            if (bridge_stubborn())
+                child_linger();         /* A2-1531: EOF does not end it */
             _exit(0);
+        }
         child_eval(line);
     }
 }
@@ -219,8 +279,21 @@ int maux_spawn(const char *path, char *const argv[], const unsigned char *fdact,
     return (int)pid;
 }
 
+static int mock_listen_fail = 0, mock_listen_calls = 0;
+
 void net_prefer_ksock(int enabled) { (void)enabled; }
-int net_listen(unsigned port, unsigned *actual) { (void)port; (void)actual; errno = ENODEV; return -1; }
+int net_listen(unsigned port, unsigned *actual)
+{
+    ++mock_listen_calls;
+    if (mock_listen_fail > 0) {         /* A2-1531: a chip still settling */
+        --mock_listen_fail;
+        errno = EAGAIN;
+        return -1;
+    }
+    if (actual)
+        *actual = port;
+    return 1;
+}
 int net_listen_poll(unsigned id) { (void)id; return 0; }
 int net_listen_close(unsigned id) { (void)id; return 0; }
 int net_accept(unsigned listener) { (void)listener; errno = EAGAIN; return -1; }
@@ -320,7 +393,10 @@ static int rx_read(int fd, unsigned char *rx, int cap, int ms)
         if (got <= 0)
             break;
         n += (int)got;
-        if (find_bytes(rx, n, "HELLO") && find_bytes(rx, n, "msh$ "))
+        /* A2-1537: wait for the CRLF-terminated line, not just HELLO: a
+         * split between the text and its NVT CRLF made the CRLF check
+         * flake (the read stopped one byte short). */
+        if (find_bytes(rx, n, "HELLO\r\n") && find_bytes(rx, n, "msh$ "))
             break;
         end -= 50;
         if (end <= 0)
@@ -358,6 +434,246 @@ static void hexdump(const unsigned char *p, int n)
         printf("%02x", p[i]);
     printf("\n");
 }
+
+/* ------------------------------------------------------------------ */
+/* A2-1531: abrupt disconnect -> teardown -> a second session         */
+/* ------------------------------------------------------------------ */
+
+static int bridge_fork(int *client_fd, const struct inetd_service *svc, pid_t *out)
+{
+    int sv[2];
+    pid_t pid;
+    int i;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+        return -1;
+    pid = fork();
+    if (pid == 0) {
+        if (dup2(sv[1], 4) < 0)
+            _exit(2);
+        if (sv[1] != 4)
+            close(sv[1]);
+        close(sv[0]);
+        for (i = 5; i < 64; ++i)
+            close(i);
+        shim_sock = 4;
+        serve(0x104, svc);
+        _exit(0);
+    }
+    if (pid < 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return -1;
+    }
+    close(sv[1]);
+    *client_fd = sv[0];
+    *out = pid;
+    return 0;
+}
+
+static int wait_exit(pid_t pid, int ms)
+{
+    int i, st;
+
+    for (i = 0; i < ms / 50; ++i) {
+        if (waitpid(pid, &st, WNOHANG) == pid)
+            return 1;
+        msleep(50);
+    }
+    return waitpid(pid, &st, WNOHANG) == pid;
+}
+
+static pid_t read_child_pid(void)
+{
+    const char *path = getenv("A2_BRIDGE_CHILD_PID");
+    FILE *f;
+    int pid = 0;
+
+    if (!path || !*path)
+        return 0;
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (fscanf(f, "%d", &pid) != 1)
+        pid = 0;
+    fclose(f);
+    return (pid_t)pid;
+}
+
+static int child_alive(pid_t pid)
+{
+    if (pid <= 0)
+        return 0;
+    return kill(pid, 0) == 0;
+}
+
+static void kill_hard(pid_t pid)
+{
+    int st;
+
+    if (pid <= 0)
+        return;
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+}
+
+static int session_roundtrip(int fd, const char *cmd, const char *want)
+{
+    unsigned char rx[4096];
+    int n;
+
+    if (write(fd, "\xff\xfd\x03", 3) != 3)
+        return 0;
+    msleep(100);
+    if (write(fd, cmd, (int)strlen(cmd)) != (int)strlen(cmd))
+        return 0;
+    n = rx_read(fd, rx, (int)sizeof rx, 2000);
+    return find_bytes(rx, n, "msh$ ") && find_bytes(rx, n, want);
+}
+
+/* --expect reconnect: both sessions must relay and both torn down.
+ * --expect hang:      the pre-fix tree must stick in waitpid with the
+ *                     child still alive after the abrupt close. */
+static int run_reconnect(const char *expect, const struct inetd_service *svc)
+{
+    const char *marker_path = getenv("A2_BRIDGE_MARKER");
+    const char *pid_path = getenv("A2_BRIDGE_CHILD_PID");
+    pid_t b1 = -1, b2 = -1, c1, c2;
+    int s1, s2 = 0, s1_ok, b1_exited, c1_gone = 0, s2_ok = 0, b2_exited = 0;
+    int hang = strcmp(expect, "hang") == 0;
+
+    if (marker_path)
+        unlink(marker_path);
+    if (pid_path)
+        unlink(pid_path);
+
+    if (bridge_fork(&s1, svc, &b1) < 0) {
+        perror("fork");
+        return 2;
+    }
+    s1_ok = session_roundtrip(s1, "echo HELLO1\r\n", "HELLO1");
+    close(s1);                          /* no "exit": the peer just leaves */
+
+    b1_exited = wait_exit(b1, 3000);
+    c1 = read_child_pid();
+    c1_gone = c1 > 0 && !child_alive(c1);
+
+    if (!b1_exited)
+        kill_hard(b1);                  /* pre-fix: stuck in waitpid */
+    if (!c1_gone)
+        kill_hard(c1);
+
+    if (b1_exited) {
+        if (bridge_fork(&s2, svc, &b2) < 0) {
+            perror("fork");
+            return 2;
+        }
+        s2_ok = session_roundtrip(s2, "echo HELLO2\r\n", "HELLO2");
+        close(s2);
+        b2_exited = wait_exit(b2, 3000);
+        c2 = read_child_pid();
+        if (!b2_exited)
+            kill_hard(b2);
+        if (c2 > 0 && child_alive(c2))
+            kill_hard(c2);
+    }
+
+    printf("MODE=%s\n", expect);
+    printf("S1_RELAY=%d\n", s1_ok);
+    printf("S1_BRIDGE_EXITED=%d\n", b1_exited);
+    printf("S1_CHILD_GONE=%d\n", c1_gone);
+    printf("S2_RELAY=%d\n", s2_ok);
+    printf("S2_BRIDGE_EXITED=%d\n", b2_exited);
+
+    if (hang) {
+        check(s1_ok, "session 1 relayed while connected");
+        check(!b1_exited, "pre-fix serve() still stuck in waitpid after the disconnect");
+        check(!c1_gone, "pre-fix child survived the disconnect");
+    } else {
+        check(s1_ok, "session 1 relayed while connected");
+        check(b1_exited, "serve() returned after the abrupt disconnect");
+        check(c1_gone, "child signalled and reaped at session end");
+        check(s2_ok, "session 2 relayed on the re-armed listener");
+        check(b2_exited, "session 2 torn down cleanly too");
+    }
+    return fails ? 1 : 0;
+}
+
+/* --expect bytes: send A2_BRIDGE_IN (cut into A2_BRIDGE_SPLIT writes,
+ * default one) through the bridge and let the stand-in record what it
+ * received (A2_BRIDGE_DUMP) or the lines it evaluated (A2_BRIDGE_LINES).
+ * The byte/line content is asserted by the shell script with cmp/diff;
+ * here we check the bridge relayed and tore down cleanly. */
+static int run_bytes(const struct inetd_service *svc)
+{
+    const char *in_path = getenv("A2_BRIDGE_IN");
+    const char *split_s = getenv("A2_BRIDGE_SPLIT");
+    unsigned char data[512];
+    int n, split = split_s ? atoi(split_s) : 1, i, fd, exited;
+    pid_t pid = -1;
+    FILE *f;
+
+    if (!in_path || !*in_path) {
+        fprintf(stderr, "A2_BRIDGE_IN not set\n");
+        return 2;
+    }
+    f = fopen(in_path, "rb");
+    if (!f) {
+        fprintf(stderr, "cannot read %s\n", in_path);
+        return 2;
+    }
+    n = (int)fread(data, 1, sizeof data, f);
+    fclose(f);
+    if (split < 1)
+        split = 1;
+    if (bridge_fork(&fd, svc, &pid) < 0) {
+        perror("fork");
+        return 2;
+    }
+    if (split == 1) {
+        if (n && write(fd, data, (size_t)n) != n)
+            return 2;
+    } else {
+        int per = (n + split - 1) / split;
+        for (i = 0; i < n; i += per) {
+            int len = n - i < per ? n - i : per;
+            if (write(fd, data + i, (size_t)len) != len)
+                return 2;
+            msleep(30);
+        }
+    }
+    msleep(400);
+    close(fd);
+    exited = wait_exit(pid, 3000);
+    if (!exited)
+        kill_hard(pid);
+    printf("MODE=bytes\n");
+    printf("BYTES=%d\n", n);
+    printf("SPLIT=%d\n", split);
+    printf("BRIDGE_EXITED=%d\n", exited);
+    check(exited, "bridge returned after the stream");
+    return fails ? 1 : 0;
+}
+
+#ifndef A2_1531_PRE_FIX
+static int run_relisten(void)
+{
+    int id, calls;
+
+    mock_listen_fail = 2;               /* the chip's socket still CLOSING */
+    mock_listen_calls = 0;
+    id = relisten(23);
+    calls = mock_listen_calls;
+    mock_listen_fail = 0;
+    printf("MODE=relisten\n");
+    printf("RELISTEN_ID=%d\n", id);
+    printf("RELISTEN_CALLS=%d\n", calls);
+    check(id == 1, "relisten succeeds once the chip settles");
+    check(calls == 3, "relisten retries the failed binds");
+    return fails ? 1 : 0;
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -404,6 +720,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "no port-23 service in %s\n", conf_path);
         return 2;
     }
+
+    if (strcmp(expect, "hang") == 0 || strcmp(expect, "reconnect") == 0)
+        return run_reconnect(expect, &cfg.svc[idx]);
+    if (strcmp(expect, "bytes") == 0)
+        return run_bytes(&cfg.svc[idx]);
+#ifndef A2_1531_PRE_FIX
+    if (strcmp(expect, "relisten") == 0)
+        return run_relisten();
+#endif
 
     if (marker_path)
         unlink(marker_path);

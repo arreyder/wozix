@@ -12,6 +12,8 @@
  * Input may be Unix text (LF) or maux text (bit 7 set, $8D/$0D line ends);
  * output is ordinary SDK stdout. Lines longer than 255 bytes are an error.
  * If the whole input fits the buffer it is sorted in memory, no runs. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -281,6 +283,10 @@ static void merge(void)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: bsort [-r] [-T] [-v] [file...]\n");
+        return 0;
+    }
     int c, fd, i;
     clock_t t0 = clock(), t1;
     while ((c = getopt(argc, argv, "rTv")) != -1)

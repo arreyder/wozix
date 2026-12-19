@@ -24,12 +24,17 @@ static void command(uint8_t cmd) {
     unsigned i;
     if (hold_command) { chip[0x401]=cmd; return; }
     if (cmd == 0x10) chip[0x403]=0;
-    if (cmd == 1) chip[0x403]=chip[0x400]==1 ? 0x13 : 0x22;
+    if (cmd == 1) chip[0x403]=chip[0x400]==1 ? 0x13 : chip[0x400]==3 ? 0x32 : 0x22;
     if (cmd == 4) chip[0x403]=0x17;
     if (cmd == 0x20) {
         if (chip[0x400] == 2) {
             const uint8_t hdr[] = {10,42,0,1,0x12,0x34,(uint8_t)(n>>8),(uint8_t)n};
             for (i=0;i<8;i++) rxbyte(hdr[i]);
+        } else if (chip[0x400] == 3) {
+            /* A2-1636: real Sn_MR_IPRAW RX framing (W5100 datasheet 5.2.3):
+             * peer IP(4), length(2), then the IP payload alone. */
+            const uint8_t hdr[] = {10,42,0,7,(uint8_t)(n>>8),(uint8_t)n};
+            for (i=0;i<6;i++) rxbyte(hdr[i]);
         }
         while (txread != w) rxbyte(chip[0x4000+(txread++ & 2047)]);
         putword(0x426, (uint16_t)(rxwrite-rxread));
@@ -164,6 +169,11 @@ static void inject_udp(const uint8_t *d, unsigned n) {
     for (unsigned i=0;i<8;i++) rxbyte(h[i]);
     inject_raw(d,n);
 }
+static void inject_ipraw(const uint8_t *d, unsigned n) {
+    uint8_t h[6]={10,42,0,9,(uint8_t)(n>>8),(uint8_t)n};
+    for (unsigned i=0;i<6;i++) rxbyte(h[i]);
+    inject_raw(d,n);
+}
 static void setbuffer_(unsigned a, unsigned len) {
     ram[g_mb+28]=(uint8_t)a; ram[g_mb+29]=(uint8_t)(a>>8); ram[g_mb+30]=(uint8_t)len;
 }
@@ -217,7 +227,7 @@ static void sweep(int protocol) {
             memset(ram+BUF,0xEE,300); ram[BUF-1]=0x77; setbuffer_(BUF,L);
             memcpy(snap,chip,sizeof chip);
             ok=call(g_entry,5,true);
-            exp=(uint16_t)(off+L+(protocol==2?8:0));
+            exp=(uint16_t)(off+L+(protocol==2?8:protocol==3?6:0));
             checkf(ok && ram[g_mb+31]==L && !memcmp(ram+BUF,pat,L) && ram[BUF+L]==0xEE &&
                    ram[BUF-1]==0x77 && word(0x428)==exp && word(0x426)==0 && untouched(0,0,false),
                    "recv proto=%d L=%u off=%u (got %u, RX_RD %04x want %04x)", protocol, L, off,
@@ -264,7 +274,7 @@ static void extra_tests(void) {
     for (i=0;i<sizeof big;i++) big[i]=(uint8_t)(i*11+3);
 
     /* every length against every ring phase, both protocols */
-    sweep(1); sweep(2);
+    sweep(1); sweep(2); sweep(3);
 
     /* the whole path on every slot: the loops' own I/O operands are patched too, so a miss
      * would hit slot 3 (or the wrong slot) rather than the card */
@@ -324,7 +334,10 @@ static void extra_tests(void) {
                "recv buffer %04x+%u: %s reason %u", bufs[i].a, bufs[i].n, ok?"ok":"refused", rsn());
     }
     ram[g_mb+19]=3;
-    checkf(!call(g_entry,1,true) && rsn()==4, "open with mode 3: R_STATE");
+    checkf(call(g_entry,1,true) && chip[0x400]==3 && chip[0x414]==1 && chip[0x403]==0x32,
+           "open with mode 3 (IPRAW): Sn_PROTO=1 ICMP, SOCK_OPENED");
+    ram[g_mb+19]=4;
+    checkf(!call(g_entry,1,true) && rsn()==4, "open with mode 4: R_STATE");
     ram[g_mb+19]=0;
     checkf(!call(g_entry,1,true) && rsn()==4, "open with mode 0: R_STATE");
     setup(1); { ram[g_mb+19]=1; }
@@ -376,6 +389,36 @@ static void extra_tests(void) {
 
         setup(2); place(st); { uint8_t h[8]={10,42,0,1,0,1,0,200}; inject_raw(h,8); inject_raw(big,12); }
         checkf(call(g_entry,7,true) && word(0x428)==(uint16_t)(st+20) && word(0x426)==0, "a header that claims more than there is: drop takes what there is at %04x", st);
+    }
+    /* A2-1636: Sn_MR_IPRAW 6-byte RX header [IP(4)][length(2)] */
+    for (k=0;k<sizeof starts/sizeof *starts;k++) {
+        unsigned st=starts[k]; uint16_t want;
+        static const uint8_t echo[12]={0,0,0x55,0xAA,0x12,0x34,0,7,1,2,3,4};
+        setup(3); place(st); setbuffer_(BUF,64);
+        inject_ipraw(echo,12); inject_ipraw(echo,12);
+        memset(ram+g_mb+32,0,8); memset(ram+BUF,0,16);
+        checkf(call(g_entry,5,true) && ram[g_mb+31]==12 && !memcmp(ram+BUF,echo,12) &&
+               !memcmp(ram+g_mb+32,"\x0a\x2a\x00\x09\x00\x0c",6) &&
+               word(0x428)==(uint16_t)(st+18) && word(0x426)==18,
+               "IPRAW recv strips 6-byte header, peer IP+len, one packet at %04x", st);
+        checkf(call(g_entry,5,true) && ram[g_mb+31]==12 && word(0x428)==(uint16_t)(st+36) && word(0x426)==0,
+               "IPRAW second packet framed by the header length at %04x", st);
+        setup(3); place(st); setbuffer_(BUF,5);
+        inject_ipraw(big,100); inject_ipraw(echo,12);
+        checkf(!call(g_entry,5,true) && rsn()==7 && word(0x428)==(uint16_t)st, "IPRAW too big: refused, pending at %04x", st);
+        checkf(call(g_entry,7,true) && rsn()==0, "IPRAW drop at %04x", st);
+        want=(uint16_t)(st+106);
+        checkf(word(0x428)==want && word(0x426)==18, "IPRAW drop moves RX_RD past header+payload at %04x (%04x)", st, word(0x428));
+        setbuffer_(BUF,64);
+        checkf(call(g_entry,5,true) && ram[g_mb+31]==12 && !memcmp(ram+BUF,echo,12) && word(0x428)==(uint16_t)(want+18),
+               "IPRAW next packet intact after drop at %04x", st);
+        setup(3); place(st); { uint8_t h[6]={10,42,0,9,0,200}; inject_raw(h,6); inject_raw(big,12); }
+        checkf(call(g_entry,7,true) && word(0x428)==(uint16_t)(st+18) && word(0x426)==0,
+               "IPRAW damaged header: drop takes what there is at %04x", st);
+        setup(3); place(st); inject_raw(big,5); setbuffer_(BUF,64);
+        checkf(!call(g_entry,5,true) && rsn()==7 && word(0x428)==(uint16_t)st, "IPRAW shorter than a header: refused at %04x", st);
+        setup(3); place(st); inject_ipraw(big,0); setbuffer_(BUF,64);
+        checkf(call(g_entry,5,true) && ram[g_mb+31]==0 && word(0x428)==(uint16_t)(st+6), "IPRAW empty payload consumes header at %04x", st);
     }
     setup(2); place(0x30); inject_raw(big,40); ram[g_mb+19]=0;
     checkf(!call(g_entry,7,true) && rsn()==4 && word(0x428)==0x30, "drop with nothing open: R_STATE");
@@ -515,6 +558,45 @@ static void sk_udp_tests(void) {
     check(callx(hook,4,(uint8_t)h),"sk: close");
 }
 
+/* ---- A2-1613: kernel-socket (sk_*) IPRAW/ICMP ----
+ * Open proto 3: Sn_MR=3, Sn_PROTO=1, SR=SOCK_OPENED; STAT reports OUT;
+ * a bare ICMP echo request write moves whole; the model's SEND loopback
+ * returns them behind the chip's 6-byte [IP][len] RX header (A2-1636); the
+ * read strips it, returns the ICMP bytes, and aims Sn_DIPR at the sender; an idle read waits (EAGAIN) instead of ending. */
+static void sk_ipraw_tests(void) {
+    static const uint8_t echo_req[12]={8,0,0x12,0x34,0x12,0x34,0,7,1,2,3,4};
+    reset_chip(); card_slot=3; inject_at=0; contend=false; hold_command=0;
+    check(call(g_init,0,false),"sk_ipraw: init");
+    uint16_t hook=(uint16_t)(ram[0xE0FE]|ram[0xE0FF]<<8);
+    check(hook!=0,"sk_ipraw: socket hook installed by init");
+    memset(ram+0xE0E0,0,14);
+    memcpy(ram+0xE0E7,"\x0a\x2a\x00\x01",4);               /* peer 10.42.0.1 */
+    ram[0xE0ED]=3;                                        /* IPRAW */
+    bool ok=callx(hook,1,0);
+    int h=vrEmu6502GetAcc(cpu);
+    check(ok && h==0,"sk_ipraw: IPRAW open picks socket 0");
+    check(chip[0x400]==3 && chip[0x414]==1 && chip[0x403]==0x32,
+          "sk_ipraw: Sn_MR_IPRAW, Sn_PROTO=ICMP, SOCK_OPENED");
+    ok=callx(hook,0,(uint8_t)h);
+    check(ok && (vrEmu6502GetAcc(cpu)&2),"sk_ipraw: STAT reports OUT when open");
+    memcpy(ram+0x2000,echo_req,sizeof echo_req);
+    place(0x100);
+    sk_pb(0x2000,sizeof echo_req);
+    ok=callx(hook,3,(uint8_t)h);
+    checkf(ok && sk_len()==sizeof echo_req,"sk_ipraw: echo request written whole (%u moved)", sk_len());
+    /* The model looped the TX bytes into RX: an IP datagram for ping to read. */
+    memset(ram+0x3000,0,64);
+    sk_pb(0x3000,64);
+    ok=callx(hook,2,(uint8_t)h);
+    checkf(ok && sk_len()==sizeof echo_req && !memcmp(ram+0x3000,echo_req,sizeof echo_req),
+          "sk_ipraw: ICMP payload read back, 6-byte header stripped (%u moved)", sk_len());
+    checkf(!memcmp(chip+0x40C,"\x0a\x2a\x00\x07",4) && word(0x426)==0 && word(0x428)==0x100+6+sizeof echo_req,
+           "sk_ipraw: Sn_DIPR = sender IP, RX_RD past header+payload (%04x)", word(0x428));
+    sk_pb(0x3000,64);
+    check(!callx(hook,2,(uint8_t)h),"sk_ipraw: idle read waits, does not end");
+    check(callx(hook,4,(uint8_t)h),"sk_ipraw: close");
+}
+
 int main(int argc, char **argv) {
     FILE *f; size_t n; uint16_t init, entry, mb;
     static const uint8_t profile[]={10,42,0,1,255,255,255,0,2,0xA2,0x2E,0x19,0x83,1,10,42,0,2};
@@ -606,6 +688,7 @@ int main(int argc, char **argv) {
     streams();
     extra_tests();
     sk_udp_tests();
+    sk_ipraw_tests();
     check(c3_access==0 && bad_io==0,"slot 3 ROM never touched");
     check(max_masked<100,"no long interrupt-masked transfer");
     printf("w5100: %d checks, %d failed; max simulated masked cycles %u\n",checks,failures,max_masked);

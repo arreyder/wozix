@@ -14,6 +14,33 @@
 # (ROOT := $(abspath .), Makefile:8,10,40). Both are silent on the machine
 # where the runner was written and loud on a fresh checkout.
 
+# stage_preflight_ccache_guard
+#   CB-09 (A2-1584): a ccache whose cache dir exists but is not writable
+#   (the sandbox's read-only $HOME) failed image/build steps opaquely
+#   (A2-1550/A2-1553).  Export CCACHE_DISABLE=1 with a one-line note when
+#   the effective cache dir cannot be written; leave a usable ccache alone.
+stage_preflight_ccache_guard() {
+    [ "${CCACHE_DISABLE:-0}" = 1 ] && return 0
+    if [ -n "${CCACHE_DIR:-}" ]; then
+        if [ -e "$CCACHE_DIR" ] && [ ! -w "$CCACHE_DIR" ]; then
+            export CCACHE_DISABLE=1
+            echo "stage-preflight: CCACHE_DIR $CCACHE_DIR is not writable; CCACHE_DISABLE=1" >&2
+        elif [ ! -e "$CCACHE_DIR" ] && [ ! -w "$(dirname "$CCACHE_DIR")" ]; then
+            export CCACHE_DISABLE=1
+            echo "stage-preflight: CCACHE_DIR $CCACHE_DIR is missing and its parent is not writable; CCACHE_DISABLE=1" >&2
+        fi
+        return 0
+    fi
+    for _sp_cache in "$HOME/.ccache" "${XDG_CACHE_HOME:-$HOME/.cache}/ccache"; do
+        if [ -e "$_sp_cache" ] && [ ! -w "$_sp_cache" ]; then
+            export CCACHE_DISABLE=1
+            echo "stage-preflight: ccache dir $_sp_cache is not writable; CCACHE_DISABLE=1" >&2
+            return 0
+        fi
+    done
+    return 0
+}
+
 # stage_preflight_env ROOT
 #   Creates build/, exports the GOFLAGS the gate stages use, defaults the Go
 #   build/module caches into the ignored build/ tree (the default GOCACHE
@@ -31,7 +58,11 @@ stage_preflight_env() {
     export GOFLAGS="${GOFLAGS:--buildvcs=false}"
     export GOCACHE="${GOCACHE:-$STAGE_PREFLIGHT_ROOT/build/gocache}"
     export GOPATH="${GOPATH:-$STAGE_PREFLIGHT_ROOT/build/gopath}"
-    mkdir -p "$STAGE_PREFLIGHT_ROOT/build/reports"
+    # CB-09 (A2-1584): harnesses default TMPDIR into build/tmp but failed
+    # when it did not exist (A2-1552); the ccache guard keeps a read-only
+    # cache from failing the build opaquely (A2-1550/A2-1553).
+    mkdir -p "$STAGE_PREFLIGHT_ROOT/build/reports" "$STAGE_PREFLIGHT_ROOT/build/tmp"
+    stage_preflight_ccache_guard
     if [ ! -d "$STAGE_TOOLCHAINS" ]; then
         echo "stage-preflight: $STAGE_TOOLCHAINS missing -- link the toolchain" \
              "(wozix/toolchains/.install) or run the fetch script" >&2
@@ -166,6 +197,84 @@ stage_make() {
     shift
     make -C "$STAGE_PREFLIGHT_ROOT" -j"$(stage_jobs)" \
         "$STAGE_PREFLIGHT_ROOT/build/$_sp_target" "$@"
+}
+
+# stage_preflight_direct_image_hint ROOT -- A2-1571: when the direct-minix
+# image metadata (build/direct/maux/build/MAUXPLAY.SYSTEM) is missing, name
+# the exact prerequisites instead of letting test-65c02-code.sh --built or
+# build-direct-minix-image.sh fail later with a bare "run patched first".
+# Hint only: never fails, never builds anything.
+stage_preflight_direct_image_hint() {
+    _sp_root=${1:?stage_preflight_direct_image_hint: ROOT required}
+    _sp_sys="$_sp_root/build/direct/maux/build/MAUXPLAY.SYSTEM"
+    if [ ! -f "$_sp_sys" ]; then
+        echo "stage-preflight: $_sp_sys missing (fresh worktree?). Prerequisites:" >&2
+        echo "  1. seed the pristine pinned clone at third_party/src/maux" >&2
+        echo "     (os/maux/build.sh clones maux-os/maux @ 599db109a251b7e774198aaeadbb632b77592975;" >&2
+        echo "      an existing canonical clone may be copied there instead)" >&2
+        echo "  2. run: bash os/maux/build.sh patched" >&2
+        echo "     (applies third_party/patches/maux/*.patch; builds third_party/src/maux-patched/build/play.po)" >&2
+        echo "  3. then run the full gate once: sh scripts/test-65c02-code.sh" >&2
+        echo "     (--built reuses the image it stages; it does not build one)" >&2
+    fi
+}
+
+# stage_preflight_seed_maux_tree ROOT [SRCROOT] -- A2-1572: seed
+# third_party/src/{maux,maux-patched} under ROOT from SRCROOT (default:
+# the canonical wozix checkout) WITHOUT copying .git metadata,
+# so no dangling .git/worktrees pointers into the source tree survive.
+# Idempotent: an existing non-empty destination tree is left untouched.
+# Returns non-zero when neither source tree exists.
+# Mode --git (A2-1573): seed via a real clone + worktree inside ROOT so
+# image-build consumers (rev-parse/clone/am) work and no .git pointer
+# references SRCROOT; tar mode stays for source-only consumers.
+stage_preflight_seed_maux_tree() {
+    _sp_root=${1:?stage_preflight_seed_maux_tree: ROOT required}
+    _sp_src=${2:-~/wozix}
+    _sp_mode=${3:-tar}
+    _sp_seeded=0
+    if [ "$_sp_mode" = "--git" ]; then
+        # Real-repo mode for image-build consumers (git rev-parse/clone/am):
+        # clone the pristine tree, then worktree-add the patched tree from
+        # the destination clone at the source patched tip. Every .git
+        # pointer stays inside ROOT; nothing references SRCROOT.
+        _sp_from="$_sp_src/third_party/src/maux"
+        _sp_to="$_sp_root/third_party/src/maux"
+        if [ -d "$_sp_to" ] && [ -n "$(ls -A "$_sp_to" 2>/dev/null)" ]; then
+            _sp_seeded=1
+        elif [ -d "$_sp_from/.git" ] || [ -f "$_sp_from/.git" ]; then
+            mkdir -p "$_sp_root/third_party/src" || return 1
+            git clone -q --no-hardlinks "$_sp_from" "$_sp_to" || return 1
+            _sp_seeded=1
+        fi
+        _sp_pfrom="$_sp_src/third_party/src/maux-patched"
+        _sp_pto="$_sp_root/third_party/src/maux-patched"
+        if [ -d "$_sp_pto" ] && [ -n "$(ls -A "$_sp_pto" 2>/dev/null)" ]; then
+            _sp_seeded=1
+        elif [ -d "$_sp_to/.git" ] && [ -d "$_sp_pfrom" ]; then
+            _sp_tip=$(git -C "$_sp_pfrom" rev-parse HEAD) || return 1
+            git -C "$_sp_to" worktree add -q --detach "$_sp_pto" "$_sp_tip" || return 1
+            _sp_seeded=1
+        elif [ -d "$_sp_pfrom/.git" ] || [ -f "$_sp_pfrom/.git" ]; then
+            mkdir -p "$_sp_root/third_party/src" || return 1
+            git clone -q --no-hardlinks "$_sp_pfrom" "$_sp_pto" || return 1
+            _sp_seeded=1
+        fi
+        [ "$_sp_seeded" = 1 ]
+        return
+    fi
+    for _sp_t in maux maux-patched; do
+        _sp_from="$_sp_src/third_party/src/$_sp_t"
+        _sp_to="$_sp_root/third_party/src/$_sp_t"
+        if [ -d "$_sp_to" ] && [ -n "$(ls -A "$_sp_to" 2>/dev/null)" ]; then
+            continue
+        fi
+        [ -d "$_sp_from" ] || continue
+        mkdir -p "$_sp_to" || return 1
+        tar -C "$_sp_from" --exclude=.git -cf - . | tar -C "$_sp_to" -xf - || return 1
+        _sp_seeded=1
+    done
+    [ "$_sp_seeded" = 1 ]
 }
 
 # stage_jobs -- parallel make width. A2-875: nproc-4, at least 1 and at most

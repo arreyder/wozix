@@ -29,6 +29,8 @@ const char *maux_hw_slot_name(unsigned cls)
         return "w5100";
     case MAUX_HW_SLOT_NSC:
         return "nsc";
+    case MAUX_HW_SLOT_WPU:
+        return "wpu";
     default:
         return "-";
     }

@@ -9,6 +9,8 @@
  * here). Hardlinked files are counted once per reference (no dedup).
  * Symlinks are not followed. Exit 0, 1 on any unreadable entry, 2 usage.
  */
+
+#include "cli_help.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -96,6 +98,10 @@ static unsigned long du_walk(const char *path, int depth, int is_arg)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
+        tf_puts(2, "usage: du [-s] [-k] [path...]\n");
+        return 0;
+    }
     int first, nops, i;
 
     if (du_parse(argc, argv, &opts, &first, &nops) != 0) {

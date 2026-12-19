@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "rc_conf.h"
+#include "host_tmpdir.h"   /* A2-1720: $TMPDIR */
 
 static int checks, fails;   /* reap_daemons/count_daemon_procs are above */
 
@@ -315,6 +316,26 @@ static void test_fsck_conf(void)
         snprintf(line, sizeof line, "FSCK_IMAGE=%s\n", val);
         check(rc_conf_parse(line, &c) != 0, "fsck: an over-long image path is refused");
     }
+}
+
+/* A2-1616: LOGIN_REQUIRED, the session-policy key the console wrapper,
+ * getty and inetd honour through rc_login.h. */
+static void test_login_conf(void)
+{
+    struct rc_conf c;
+
+    check(rc_conf_parse("VIDMODE=80\n", &c) == 0 && c.login_required == 0,
+          "login: default is NO");
+    check(rc_conf_parse("LOGIN_REQUIRED=YES\n", &c) == 0 && c.login_required == 1,
+          "login: YES parses");
+    check(rc_conf_parse("login_required=no\n", &c) == 0 && c.login_required == 0,
+          "login: lowercase no parses");
+    check(rc_conf_parse("LOGIN_REQUIRED=1\n", &c) == 0 && c.login_required == 1,
+          "login: 1 parses as YES");
+    check(rc_conf_parse("LOGIN_REQUIRED=maybe\n", &c) != 0,
+          "login: a bad bool is a parse error");
+    check(rc_conf_parse("LOGIN_REQUIRED = YES\n", &c) == 0 && c.login_required == 1,
+          "login: spaces around '=' are fine");
 }
 
 /* A2-1105: read a daemon pid from the private pid dir (0 = none). */
@@ -697,7 +718,9 @@ int main(int argc, char *argv[])
         long v = (long)getpid();
         char rb[24];
         int k = 0;
-        const char *t = "/tmp/svctest-";
+        char tb[96];
+        const char *t = tb;
+        snprintf(tb, sizeof tb, "%s/svctest-", host_tmpdir());
         while (t[i] && i < 110) {
             TDIR[i] = t[i];
             ++i;
@@ -719,7 +742,14 @@ int main(int argc, char *argv[])
      * only with a service binary, but the directory is made either way so
      * every path that touches a pid file is inside it. */
     {
-        char tmpl[] = "/tmp/svctest-pid-XXXXXX";
+        char tmpl[160];
+        /* A2-1720: the pid dir goes through service -p, whose buffer is
+         * the guest's RC_RUNDIR_MAX (40): use $TMPDIR only when the
+         * mkdtemp path fits it, else the short /tmp default. */
+        const char *td = host_tmpdir();
+        if (strlen(td) + sizeof "/svctest-pid-XXXXXX" > RC_RUNDIR_MAX)
+            td = "/tmp";
+        snprintf(tmpl, sizeof tmpl, "%s/svctest-pid-XXXXXX", td);
         if (mkdtemp(tmpl)) {
             unsigned k = 0;
             while (tmpl[k] && k + 1 < sizeof PDIR) {
@@ -736,7 +766,7 @@ int main(int argc, char *argv[])
     check(strcmp(c.vidmode, "80") == 0 && c.enable_dmesg == 1 &&
               c.enable_timesync == 0 && c.enable_inetd == 0 && c.enable_crond == 0 &&
               c.timesync_host[0] == '\0' && c.timesync_cogs == 0 &&
-              c.syslog_host[0] == '\0', "defaults");
+              c.syslog_host[0] == '\0' && c.tz[0] == '\0', "defaults");
 
     /* comments / quotes / whitespace / unknown key */
     check(rc_conf_parse("# c\n\n  VIDMODE = 40  # inline\nENABLE_TIMESYNC=yes\n"
@@ -751,6 +781,23 @@ int main(int argc, char *argv[])
               "TIMESYNC_COGS rejects a non-bool");
     }
     check(c.enable_inetd == 1, "ENABLE_INETD=\"YES\" (double quotes stripped)");
+    {
+        struct rc_conf c4;
+        check(rc_conf_parse("TZ=CST6CDT\n", &c4) == 0 &&
+                  strcmp(c4.tz, "CST6CDT") == 0, "TZ= parses (A2-1637)");
+        check(rc_conf_parse("TZ=CET-1CEST,M3.5.0,M10.5.0/3\n", &c4) == 0 &&
+                  strcmp(c4.tz, "CET-1CEST,M3.5.0,M10.5.0/3") == 0,
+              "TZ= keeps a full POSIX rule");
+        {
+            char big[128];
+            unsigned i;
+            for (i = 0; i < sizeof big - 1; i++)
+                big[i] = 'A';
+            big[0] = 'T'; big[1] = 'Z'; big[2] = '=';
+            big[sizeof big - 1] = '\0';
+            check(rc_conf_parse(big, &c4) != 0, "TZ= rejects an over-long spec");
+        }
+    }
     {
         /* separate struct: rc_conf_parse resets to defaults first, so this
          * must not reuse the fixture under test below. */
@@ -880,6 +927,7 @@ int main(int argc, char *argv[])
 
     test_enable();
     test_fsck_conf();
+    test_login_conf();
     check(rc_service_lookup("../x") == 0, "traversal '../x' rejected");
     check(rc_service_lookup("") == 0, "empty name rejected");
     check(rc_service_lookup("abcdefghijk") == 0, "too-long name (11) rejected");

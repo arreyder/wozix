@@ -3,6 +3,7 @@
 //
 //	a2prof -trace T [-sym main=prog.lbl] [-sym aux.b03=x.elf] [-image prog.sys@2000]
 //	       [-pprof out.pb.gz] [-json out.json] [-annotate out.txt] [-mem io|zp|all]
+//	       [-folded out.txt]  (region:$PC cycles text for scripts/a2zp-advisor.py)
 //	a2prof diff -base a.json -new b.json [-thresholds t.json]
 package main
 
@@ -10,6 +11,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -36,6 +38,7 @@ func main() {
 	pp := flag.String("pprof", "", "write gzipped pprof protobuf")
 	js := flag.String("json", "", "write JSON summary (- = stdout)")
 	ann := flag.String("annotate", "", "write annotated assembly")
+	folded := flag.String("folded", "", "write folded region:$PC cycles text for scripts/a2zp-advisor.py --profile (- = stdout)")
 	annN := flag.Int("annotate-funcs", 40, "functions in annotated output")
 	mem := flag.String("mem", "io", "what the capture watched: io, zp or all")
 	cpu := flag.String("cpu", "65C02", "trace CPU model (65C02 or 6502)")
@@ -49,7 +52,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "a2prof: unsupported CPU model")
 		os.Exit(2)
 	}
-	if err := run(*cpu, *trace, syms, wins, drops, *image, *pp, *js, *ann, *annN, *mem, *rules); err != nil {
+	if err := run(*cpu, *trace, syms, wins, drops, *image, *pp, *js, *ann, *annN, *mem, *rules, *folded); err != nil {
 		fmt.Fprintln(os.Stderr, "a2prof:", err)
 		os.Exit(1)
 	}
@@ -83,7 +86,7 @@ func parseRange(s string) (uint32, uint32, error) {
 	return lo, hi, nil
 }
 
-func run(cpu, trace string, syms, wins, drops []string, image, pp, js, ann string, annN int, mem, rulesPath string) error {
+func run(cpu, trace string, syms, wins, drops []string, image, pp, js, ann string, annN int, mem, rulesPath, folded string) error {
 	st := prof.NewSymtab()
 	for _, s := range syms {
 		ctx, path, ok := strings.Cut(s, "=")
@@ -176,6 +179,22 @@ func run(cpu, trace string, syms, wins, drops []string, image, pp, js, ann strin
 		}
 		res.Annotate(out, annN)
 		if err := out.Close(); err != nil {
+			return err
+		}
+	}
+	if folded != "" {
+		// A2-1529: folded region:$PC cycles lines, consumed directly by
+		// scripts/a2zp-advisor.py --profile.  "-" writes to stdout.
+		out := io.Writer(os.Stdout)
+		if folded != "-" {
+			fh, err := os.Create(folded)
+			if err != nil {
+				return err
+			}
+			defer fh.Close()
+			out = fh
+		}
+		if err := res.Folded(out); err != nil {
 			return err
 		}
 	}

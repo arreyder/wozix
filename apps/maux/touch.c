@@ -10,6 +10,8 @@
  * existing files unchanged (missing files are still created).
  * Exit 0, 1 on any failure, 2 usage.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -33,6 +35,10 @@ static void note_once(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: touch [-c] path...\n");
+        return 0;
+    }
     struct touch_opts o;
     struct stat st;
     int first, i, rc = 0;

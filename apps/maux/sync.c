@@ -10,6 +10,8 @@
  * (it is not mounted); fsync failure on an opened root is also tolerated
  * because the SDK fsync is a documented no-op for non-file fds.
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include "tinyfmt.h"
@@ -27,6 +29,10 @@ static void fsync_path(const char *path)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: sync\n");
+        return 0;
+    }
     if (sync_parse(argc, argv) != 0) {
         tf_puts(2, "usage: sync\n");
         return 2;

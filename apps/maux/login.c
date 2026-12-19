@@ -15,6 +15,8 @@
  * getty starts it (getty -l) and root types it at the console. Boot still goes
  * straight to root's msh; nothing runs login unless asked. The -r option
  * gives the authenticated shell interactive input when stdin is a pipe. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -106,6 +108,10 @@ static void note_session(const struct pwdb_ent *e, const char *line)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: login [-f] [-r] [-l line] [user]\n");
+        return 0;
+    }
     static struct pwdb_ent e;
     char name[24], pass[PW_MAXLEN + 2];
     char ttybuf[8];

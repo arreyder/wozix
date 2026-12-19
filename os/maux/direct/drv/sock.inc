@@ -7,7 +7,7 @@ SK_LEN    = SK_PB+3             ; 16 bits: bytes asked for; bytes moved on retur
 SK_LPORT  = SK_PB+5             ; network byte order, 0 = the driver picks one
 SK_RADDR  = SK_PB+7
 SK_RPORT  = SK_PB+11
-SK_PROTO  = SK_PB+13            ; 1 TCP, 2 UDP
+SK_PROTO  = SK_PB+13            ; 1 TCP, 2 UDP, 3 IPRAW (ICMP)
 SK_HOOK   = $E0FE               ; the entry of the socket driver, 0 = none
 
 ; X is a handle: 0-3 a socket, 4-7 a listener (A2-986)

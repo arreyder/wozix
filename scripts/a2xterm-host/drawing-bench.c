@@ -194,6 +194,18 @@ unsigned char maux_syscall(unsigned char call, void *parm)
     return 0;
 }
 
+/* A2-1687: a2xterm resolves -d over the chip since A2-1626; the bench has no
+ * resolver, so pass the host through unchanged (the drawing stream it
+ * measures does not depend on it). */
+int maux_resolve_literal(const char *host, char *out, unsigned cap)
+{
+    unsigned n = (unsigned)strlen(host);
+    if (n >= cap)
+        return -1;
+    memcpy(out, host, n + 1);
+    return 0;
+}
+
 int maux_poll(unsigned char mask, unsigned long deadline)
 {
     (void)mask;

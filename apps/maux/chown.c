@@ -11,6 +11,8 @@
  * this tool surfaces as "operation not supported" per file.
  * Exit: 0 ok, 1 any file failed, 2 usage/unknown user or group.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -101,6 +103,10 @@ static int unsupported(int e)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
+        tf_puts(2, "usage: chown owner[:group] file...\n");
+        return 0;
+    }
     int i, rc = 0;
     struct chown_spec spec;
 

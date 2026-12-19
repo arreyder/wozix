@@ -11,6 +11,8 @@
  * STATUS transaction on the owned async service (heap, sockets, link/RSSI,
  * temperature, 5 V rail). Every row degrades to a clean absent/unavailable
  * line; nothing probes a bus and no kernel bytes are involved. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <kstat.h>
 #include <maux.h>
@@ -44,6 +46,7 @@ enum { SORT_CPU = 0, SORT_PID, SORT_MEM };
 
 struct prow {
     unsigned char slot, pid, ppid, state, bank, brk, fds;
+    signed char ni;             /* A2-1619: nice, SYS_CRED op 7 */
     unsigned long cpu_ticks;
     unsigned long delta_ticks;
     char cmd[36];
@@ -263,6 +266,10 @@ static int build_hw_panel(char (*frame)[TUI_DIFF_MAXCOLS + 1], int r0,
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: top [-b] [-c] [-n count] [-d secs] [-s cpu|pid|mem]\n");
+        return 0;
+    }
     int batch = 0, count = 0, delay = 1, sort_by = SORT_CPU, c;
     int rows_max = 24, iter = 0, have_prev = 0, tty_saved = 0, show_hw = 0;
     struct maux_kstat_sys prev_sys, cur_sys;
@@ -365,6 +372,11 @@ int main(int argc, char *argv[])
             list[nlist].ppid = kp.parent;
             list[nlist].state = kp.state;
             list[nlist].bank = kp.bank;
+            errno = 0;
+            {
+                int ni = maux_getpriority(kp.pid);
+                list[nlist].ni = (signed char)(ni == -1 && errno ? 0 : ni);
+            }
             list[nlist].brk = kp.brk_pages;
             list[nlist].fds = kp.open_fds;
             list[nlist].cpu_ticks = kp.cpu_ticks;
@@ -427,8 +439,8 @@ int main(int argc, char *argv[])
                      (unsigned)cur_sys.pipes_used, (unsigned)cur_sys.pipes_max);
             nrows++;
             snprintf(frame[nrows], sizeof frame[nrows],
-                     "%3s %3s %2s %3s %4s %2s %7s %4s %s",
-                     "PID", "PPID", "ST", "BNK", "BRK", "FD", "TIME", "%CPU", "COMMAND");
+                     "%3s %3s %2s %3s %3s %4s %2s %7s %4s %s",
+                     "PID", "PPID", "ST", "BNK", "NI", "BRK", "FD", "TIME", "%CPU", "COMMAND");
             nrows++;
 
             for (i = 0; i < show; ++i) {
@@ -443,9 +455,10 @@ int main(int argc, char *argv[])
                     strcpy(brkbuf, "-");
                 }
                 snprintf(frame[nrows], sizeof frame[nrows],
-                         "%3u %3u  %c %3u %4s %2u %7s %3u%% %.35s",
+                         "%3u %3u  %c %3u %3d %4s %2u %7s %3u%% %.35s",
                          (unsigned)list[i].pid, (unsigned)list[i].ppid,
                          state_ch(list[i].state), (unsigned)list[i].bank,
+                         (int)list[i].ni,
                          brkbuf, (unsigned)list[i].fds, tbuf, pct, list[i].cmd);
                 nrows++;
             }

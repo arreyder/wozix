@@ -6,9 +6,11 @@ its parent carries hg metadata, so every `go build` / `go test` run there needs
 -buildvcs=false: either in argv, in the call's env (`GOFLAGS=-buildvcs=false`,
 which cmd.Env or subprocess env= carries) or exported for the child.  Without
 it the toolchain stops with "multiple VCS detected" (A2-1448/A2-1460/A2-1466/
-A2-1505).  This guard scans the Python call sites under scripts/ and the Go
-exec.Command sites under cmd/ (plus any *_test.go) and reports every site that
-has neither form in its neighbourhood.
+A2-1505).  This guard scans the Python call sites under scripts/ and every Go
+exec.Command site in the repo (all *.go outside build/, third_party/,
+.git/, node_modules/ -- non-test sources outside cmd/ included, A2-1529)
+whose subcommand is go build or go test, and reports every site that has
+neither form in its neighbourhood.
 
 A line can opt out with the exact marker `# noqa: buildvcs` (line-scoped, so
 it cannot silently disable a whole file; the marker is searched in the site's
@@ -88,11 +90,10 @@ def python_files():
 
 
 def go_files():
-    found = set(_files(ROOT / 'cmd', '*.go'))
-    if ROOT.exists():
-        found.update(p for p in ROOT.rglob('*_test.go')
-                     if not any(part in SKIP_DIRS for part in p.parts))
-    return sorted(found)
+    # A2-1529: every Go source, not just cmd/ + *_test.go -- a go build
+    # exec.Command site in an internal/ helper or a non-test file must
+    # be caught before it breaks a multi-VCS worktree.
+    return _files(ROOT, '*.go')
 
 
 def selftest():

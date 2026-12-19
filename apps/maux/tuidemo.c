@@ -6,6 +6,8 @@
  * Prints "TUIDEMO OK" once the screen has been flushed, so a serial capture
  * can assert the demo reached the end.
  */
+
+#include "cli_help.h"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -14,6 +16,10 @@
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: tuidemo [-n]\n", stderr);
+        return 0;
+    }
     int wait = 1;
 
     if (argc > 1 && strcmp(argv[1], "-n") == 0)

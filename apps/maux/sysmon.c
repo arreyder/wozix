@@ -10,6 +10,8 @@
  * SYS_KSTAT the tool prints status=NOKSTAT and exits 0 (fail-soft:
  * dashboards must never break a login session).
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -124,6 +126,10 @@ static int pace(unsigned long dl)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: sysmon [-n frames]\n");
+        return 0;
+    }
     struct maux_kstat_sys prev, cur;
     struct maux_tickinfo ti;
     unsigned long elapsed = 0;

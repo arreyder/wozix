@@ -31,6 +31,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 . "$ROOT/scripts/lib/stage-preflight.sh"
+. "$ROOT/scripts/lib/card-summary.sh"
 stage_preflight_env "$ROOT" || exit 1
 
 # --- required-caller check (extracted by test-harness-failfast-host.sh) ---
@@ -65,7 +66,16 @@ export GOFLAGS="${GOFLAGS:--buildvcs=false}"
 # the playground card's tool set is the one list of "all the tools"
 TOOLS=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
 [ "$(echo $TOOLS | wc -w)" -ge 83 ] || { echo "no tool list" >&2; exit 1; }
-CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl cogsbench cogsfetch sha256sum mshwrap"
+# A2-1592: append-only, one group per line.  A single literal assignment
+# was rewritten wholesale by A2-1573 (adding wpuctl) and silently dropped
+# a2mux, so the image shipped without /bin/a2mux.  Keep every change an
+# append and never replace the whole value; test-harness-failfast-host.sh
+# checks the critical names are still staged.
+CLASSIC="stty mem peek poke getty a2mux who w login su passwd chpasswd"
+CLASSIC="$CLASSIC credtest sesstest settime resvtest lattest write wall"
+CLASSIC="$CLASSIC mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl"
+CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
+CLASSIC="$CLASSIC nice renice"            # A2-1619
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -97,6 +107,8 @@ stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
 
 # plain text: the lab tools and msh read it as it is
 cp etc/hosts etc/inetd.conf etc/route.conf etc/resolv.conf "$W/etc/"
+# A2-1637: /etc/timezone is written below from the rc.conf TZ= value, so
+# the key and the runtime file cannot drift at build time.
 
 # A2-1335: /etc/wozix-release -- the one build identity uname reads.
 # The format is the ROCK-62 contract: 40 lower-case hex git SHA, one
@@ -178,7 +190,19 @@ BOOT_VERBOSE=NO
 FSCK_ON_DIRTY=NO
 FSCK_AUTO_REPAIR=NO
 FSCK_IMAGE=/mnt/MINIX
+# A2-1616: NO keeps the dev/bench auto-msh$ console, serial getty and
+# port-23 telnet shell; YES runs /bin/login (name + password) on all
+# three. Read by /bin/msh (the console wrapper), getty and inetd.
+LOGIN_REQUIRED=NO
+# A2-1637: system timezone.  date/ls -l/w/logger/crond read $TZ, then
+# /etc/timezone, then UTC.  This key seeds /etc/timezone at build time;
+# `tzset SPEC` rewrites the file at runtime and /etc/rc exports it.
+TZ=UTC
 RC
+# A2-1637: seed /etc/timezone from the TZ= just written (tzset owns it after
+# the first boot).
+TZVAL=$(sed -n 's/^TZ=//p' "$W/etc/rc.conf" | head -n1)
+printf '%s\n' "${TZVAL:-UTC}" >"$W/etc/timezone"
 cat >"$W/etc/fstab" <<'FSTAB'
 # /etc/fstab -- mounts offered to `mount -a` at boot (A2-1391).
 # <device> <mount point> <type> <options>; noauto skips an entry.
@@ -199,6 +223,12 @@ warn() { echo "[WARN] $*"; echo "[WARN] $*" >>/var/log/dmesg; }
 fail() { echo "[FAIL] $*"; echo "[FAIL] $*" >>/var/log/dmesg; }
 rm -rf /tmp/* /var/run/*
 ok "Cleared /tmp and /var/run"
+# A2-1637: export the system timezone so interactive shells and every
+# program they run inherit it; /etc/timezone is what tzset writes.
+if [ -r /etc/timezone ]; then
+    TZ=$(cat /etc/timezone)
+    [ -n "$TZ" ] && export TZ
+fi
 # P6.8: opt-in dirty-superblock hook (FSCK_ON_DIRTY / FSCK_AUTO_REPAIR /
 # FSCK_IMAGE in /etc/rc.conf). The kernel reports a "/" that was not
 # unmounted cleanly at mount time; `service fsck` (C, in /bin/service)
@@ -284,6 +314,9 @@ A2M="$ROOT/build/tools/a2minix"
 printf 'Wozix: welcome -- sign the guestbook at /guestbook\n' >"$W/guestbook.seed"
 "$A2M" put "$OUT" "$W/guestbook.seed" /var/www/guestbook.txt --mode 0666
 rm -f "$W/guestbook.seed"
+# A2-1768: the A2CoGS offload A/B bench (source it on the guest, or drive it
+# from the host with scripts/bench-cogs-offload-ab.py over telnet).
+"$A2M" put "$OUT" scripts/cogs-ab-bench.msh /root/cogs-ab-bench.msh --mode 0644
 
 # who owns what (A2-893); a tool's gid is its load address, so only chmod
 "$A2M" chmod "$OUT" /tmp 1777
@@ -310,3 +343,6 @@ for t in $REQUIRED_CALLERS; do
         { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
+# CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
+# the mid-flow hash table above is intermediate (A2-1534).
+card_summary_line "$OUT"

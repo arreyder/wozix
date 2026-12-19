@@ -66,6 +66,14 @@ gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
 "$REPO_ROOT/build/lsx_host_test"
 echo "== host-scripts: rgrep --color contract (A2-1470) =="
 python3 "$REPO_ROOT/scripts/test-rgrep-color.py"
+echo "== host-scripts: /bin help contract (A2-1546) =="
+python3 -I -B "$REPO_ROOT/scripts/check-cli-help.py"
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$REPO_ROOT/apps/maux" \
+    "$REPO_ROOT/apps/maux/cli_help_host_test.c" -o "$REPO_ROOT/build/cli_help_host_test"
+"$REPO_ROOT/build/cli_help_host_test"
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$REPO_ROOT/apps/maux" \
+    "$REPO_ROOT/apps/maux/netstat_core_host_test.c" -o "$REPO_ROOT/build/netstat_core_host_test"
+"$REPO_ROOT/build/netstat_core_host_test"
 echo "== host-scripts: lsslot core: CRC-16 + switch decode (A2-894) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
     -I apps/maux apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"
@@ -144,6 +152,14 @@ echo "== host-scripts: crtidle core: config, console gate, deadline (A2-1494) ==
 gcc -std=c99 -Wall -Wextra -Werror -I apps/maux \
     apps/maux/crtidle_host_test.c -o "$REPO_ROOT/build/crtidle_host_test"
 "$REPO_ROOT/build/crtidle_host_test"
+echo "== host-scripts: /bin/time core + WOZIX_NO_OFFLOAD switch (A2-1645) =="
+bash "$REPO_ROOT/scripts/test-time.sh"
+echo "== host-scripts: /bin/wpupred core + portable WPU client (A2-1670) =="
+bash "$REPO_ROOT/scripts/test-wpupred.sh"
+echo "== host-scripts: masked service-chain predictor + A2-1631 replay (A2-1828) =="
+python3 -I -B "$REPO_ROOT/scripts/test-wpu-predictor-masked-replay.py"
+echo "== host-scripts: C99 fixed-memory predictor differential (A2-1869) =="
+python3 -I -B "$REPO_ROOT/scripts/test-a21869-parity.py"
 echo "== host-scripts: TUI dirty-row cache (A2-1082) =="
 gcc -O1 -fsanitize=address,undefined -I apps/maux -o build/tui-diff-host-test apps/maux/tui_diff_host_test.c
 build/tui-diff-host-test
@@ -197,6 +213,8 @@ python3 -I -B scripts/test-fd-bitmap.py
 echo "== host-scripts: direct kernel static dead-code audit (A2-1154) =="
 python3 -I -B scripts/check-dead-code.py --self-test
 python3 -I -B scripts/check-dead-code.py
+# A2-1601: poll-narrowing + feature-macro include-order guards (self-test + live)
+python3 -I -B scripts/check-65c02-code.py --self-test --source-scan
 echo "== host-scripts: RC1 doc-drift lint (A2-1170) =="
 python3 -I -B scripts/check-rc1-doc-drift.py --self-test
 python3 -I -B scripts/check-rc1-doc-drift.py

@@ -1,0 +1,30 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] sha256sum: honor WOZIX_NO_OFFLOAD/WOZIX_OFFLOAD on the CoGS HASH offer
+
+A2-1653 (P1-COPROC-OFFLOAD-3): gate the 0008 CoGS HASH offer on
+maux_offload_enabled() (sdk/maux wpu.h) so WOZIX_NO_OFFLOAD=1 forces
+the 65C02 software SHA-256. Digest bytes and output unchanged.
+---
+--- a/sha256sum.c
++++ b/sha256sum.c
+@@ -9,6 +9,7 @@
+ 
+ #include <cogs.h>
+ #include <cogs_port.h>
++#include <wpu.h>
+ #include <kstat.h>
+ #include <maux.h>
+ 
+@@ -86,7 +87,11 @@
+ 		weprintf("%s: read error:", f);
+ 		return 1;
+ 	}
+-	if (got <= COGS_HASH_AQ_MAX && cogs_sha256(cogssha_buf, got, md) == 0)
++/* A2-1653: honor the global offload override (WOZIX_NO_OFFLOAD=1 /
++ * WOZIX_OFFLOAD=0) so the CoGS HASH offer can be A/B'd against the
++ * 65C02 software SHA-256 with identical output. */
++	if (got <= COGS_HASH_AQ_MAX && maux_offload_enabled() &&
++	    cogs_sha256(cogssha_buf, got, md) == 0)
+ 		return 0;
+ 	/* Software: the slurped prefix first, then stream the rest. */
+ 	sha256_ops.init(sha256_ops.s);

@@ -14,10 +14,15 @@ bytes and printed output are unchanged; -c check mode stays upstream
 cryptcheck. pkg is deliberately not wired: it verifies arbitrary-size
 downloads through its own streaming SHA-256, which a one-shot HASH
 frame cannot replace.
+
+A2-1645 makes the offer ask maux_offload_enabled() first, so
+WOZIX_NO_OFFLOAD=1 (or WOZIX_OFFLOAD=0) in the environment forces this
+tool down the 65C02 path without any card I/O -- the A/B switch for
+`WOZIX_NO_OFFLOAD=1 time sha256sum big` on real silicon.
 ---
 --- a/sha256sum.c
 +++ b/sha256sum.c
-@@ -1,6 +1,16 @@
+@@ -1,6 +1,17 @@
  /* See LICENSE file for copyright and license details. */
 +#include <errno.h>
 +#include <fcntl.h>
@@ -31,10 +36,11 @@ frame cannot replace.
 +#include <cogs_port.h>
 +#include <kstat.h>
 +#include <maux.h>
++#include <offload.h>
  
  #include "crypt.h"
  #include "sha256.h"
-@@ -14,6 +24,118 @@
+@@ -14,6 +25,120 @@
  	&s,
  };
  
@@ -76,6 +82,8 @@ frame cannot replace.
 +	static struct cogs_aq aq;
 +	static struct cogs_port port;
 +
++	if (!maux_offload_enabled())
++		return -1;	/* WOZIX_NO_OFFLOAD=1: software path, no card I/O */
 +	if (len > COGS_HASH_AQ_MAX)
 +		return -1;
 +	if (cogs_open_default(&aq, &port, 0) != 0)
@@ -153,7 +161,7 @@ frame cannot replace.
  static void
  usage(void)
  {
-@@ -38,7 +160,10 @@
+@@ -38,7 +163,10 @@
  		usage();
  	} ARGEND
  

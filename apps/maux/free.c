@@ -3,11 +3,15 @@
  * Reports measured kernel bank counts from SYS_KSTAT (patch 0008). Each
  * Apple IIe RamWorks aux bank is 64 KiB physical (46 KiB $0800-$BEFF main
  * process window + 12 KiB $D000-$FEFF LC RAM). */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <kstat.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "free_core.h"
 
 static void print_val(unsigned long kb, char unit)
 {
@@ -21,6 +25,10 @@ static void print_val(unsigned long kb, char unit)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: free [-b|-k|-m]\n");
+        return 0;
+    }
     struct maux_kstat_sys ks;
     char unit = 'k';
     int c;
@@ -80,7 +88,7 @@ int main(int argc, char *argv[])
     print_val((unsigned long)pool_free * 64UL, unit);
     printf("  (%u/%u banks)\n", pool_used, pool_total);
 
-    printf("MainRAM:  64 KiB fixed (kernel flat + ProDOS MLI + video/io)\n");
+    fputs(FREE_MAINRAM_LINE, stdout);
     printf("Kernel:   OFT %u/%u open, Pipes %u/%u active\n",
            (unsigned)ks.oft_used, (unsigned)ks.oft_max,
            (unsigned)ks.pipes_used, (unsigned)ks.pipes_max);

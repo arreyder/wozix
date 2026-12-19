@@ -43,4 +43,6 @@ mkdir "$W/d"
 "$W/db" "$W/d"
 gcc $CFLAGS -o "$W/sess" apps/maux/sess_host_test.c
 "$W/sess"
+gcc $CFLAGS -o "$W/utmp" apps/maux/utmp_host_test.c
+"$W/utmp"
 echo "test-multiuser-host: PASS"

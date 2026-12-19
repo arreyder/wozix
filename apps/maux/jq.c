@@ -9,9 +9,13 @@
  *
  * Limits (see jq_core.h): input <= 4096 B, <= 256 nodes, nesting <= 24.
  */
+
+#include "cli_help.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "jq_core.h"
 
@@ -59,26 +63,48 @@ static int run_one(uint8_t *buf, unsigned len, const char *filter,
     return 0;
 }
 
+/* A2-1658: open/read, not fopen -- jq's __heap_start sits inside the 2 KiB
+ * soft-stack reserve, so stdio's FILE malloc had no heap: `jq . FILE` failed
+ * ("bad value") while stdin worked (the A2-1643 inetd pattern). */
 static int run_file(const char *path, const char *filter, int raw, int pretty)
 {
-    FILE *f = fopen(path, "rb");
     unsigned len = 0;
-    int ch;
+    int fd = open(path, O_RDONLY);
 
-    if (!f) {
+    if (fd < 0) {
         fprintf(stderr, "jq: cannot open %s\n", path);
         return 1;
     }
-    while ((ch = fgetc(f)) != EOF) {
+    for (;;) {
+        uint8_t extra;
+        ssize_t r;
+
+        if (len < JQ_IN_MAX)
+            r = read(fd, g_in + len, JQ_IN_MAX - len);
+        else
+            r = read(fd, &extra, 1);        /* probe for overflow */
+        if (r <= 0)
+            break;
         if (len >= JQ_IN_MAX) {
-            fclose(f);
+            close(fd);
             fprintf(stderr, "jq: input too large (max %u bytes)\n",
                     (unsigned)JQ_IN_MAX);
             return 1;
         }
-        g_in[len++] = (uint8_t)ch;
+        len += (unsigned)r;
     }
-    fclose(f);
+    close(fd);
+    {
+        /* A2-1658: a guest file is maux text (bit 7 set, CR line ends);
+         * stdin arrives already folded by rw.c, a FILE operand did not --
+         * that, not the heap, was the "jq: bad value" on `jq . FILE`.
+         * Fold the same way; plain-ASCII files pass unchanged. */
+        unsigned i;
+        for (i = 0; i < len; ++i) {
+            uint8_t c = (uint8_t)(g_in[i] & 0x7F);
+            g_in[i] = c == 0x0D ? '\n' : c;
+        }
+    }
     if (!len) {
         fprintf(stderr, "jq: empty input\n");
         return 1;
@@ -151,6 +177,10 @@ int jq_run(int argc, char *argv[])
 #ifndef JQ_TEST_MAIN
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: jq [-r] [-c] [filter] [file ...]\n", stderr);
+        return 0;
+    }
     return jq_run(argc, argv);
 }
 #endif

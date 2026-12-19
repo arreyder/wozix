@@ -2,9 +2,11 @@
  *
  *   lsx [-lani−dR1] [path...]
  *
- * Named lsx (not ls) so it never shadows the native maux `ls` on any
- * image; the native ls keeps its own device heuristics. This tool is
- * the testable C core the Minix root will want later.
+ * Named lsx so the C port can sit beside the native assembly `ls` on
+ * images that want both; the native ls keeps its own device heuristics.
+ * A2-1637: the direct-boot workstation image also stages this source as
+ * /bin/ls (apps/maux/ls.c includes this file), because `ls -l` is the
+ * timezone-aware long listing there.  This tool is the testable C core.
  *
  *   -l  long format: type+perms (incl. s/S/t/T), nlink, owner/group
  *       (names via /etc/passwd+/etc/group, numeric with -n or on lookup
@@ -20,6 +22,8 @@
  * Date dashes mean stat carried no date (st_mtime == 0 through GFI).
  * Exit: 0 ok, 1 any operand/entry error, 2 usage.
  */
+
+#include "cli_help.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +36,11 @@
 #include "tinyfmt.h"
 
 #include "lsx_core.h"
+#include "tz.h"
+
+#ifndef LSX_PROG
+#define LSX_PROG "lsx"
+#endif
 
 #define LSX_PATH_LEN 192
 
@@ -39,6 +48,7 @@ static char names[LSX_MAX_ENTRIES][LSX_NAME_CAP];
 static char path_pool[LSX_MAX_DEPTH + 1][LSX_PATH_LEN];
 static char link_buf[128];
 static struct lsx_opts opts;
+static struct maux_tz lsx_tz;   /* A2-1637: $TZ -> /etc/timezone -> UTC */
 static int color_on;   /* A2-1470: resolved --color gate */
 static int rc;
 static int operand_count;
@@ -119,7 +129,8 @@ static void print_entry(const char *display, const struct stat *st,
         tf_putc(1, ' ');
         tf_u32(1, (unsigned long)st->st_size);
         tf_putc(1, ' ');
-        lsx_format_date((unsigned long)st->st_mtime, date);
+        lsx_format_date_off((long)st->st_mtime,
+                            maux_tz_offset(&lsx_tz, (long)st->st_mtime), date);
         tf_puts(1, date);
         tf_putc(1, ' ');
     }
@@ -254,13 +265,18 @@ static void list_dir(const char *path, int depth)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
+        tf_puts(2, "usage: lsx [-lani-dR1] [--color[=auto|always|never]] [path...]\n");
+        return 0;
+    }
     int first, i, nops;
     int have_dirs = 0;
 
     if (lsx_parse(argc, argv, &opts, &first) != 0) {
-        tf_puts(2, "usage: lsx [-lani-dR1] [--color[=auto|always|never]] [path...]\n");
+        tf_puts(2, "usage: " LSX_PROG " [-lani-dR1] [--color[=auto|always|never]] [path...]\n");
         return 2;
     }
+    maux_tz_load(&lsx_tz, 0, 0);        /* A2-1637: local -l timestamps */
     color_on = color_gate_on(opts.color_mode, isatty(1), getenv("TERM"),
                              getenv("NO_COLOR") != (char *)0);
     rc = 0;

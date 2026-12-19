@@ -1,0 +1,31 @@
+From bf21188b8820e63095ae7674cde406f6b49432d8 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 18 Dec 2026 11:30:00 -0600
+Subject: [PATCH] A2-1676: TTK_CARRY's free-slot comment follows the 128-byte ring
+
+A2-1662 moved the raw type-ahead ring out of VC_STATE and grew it to
+128 bytes (VC_RAW_MASK 63 -> 127), but TTK_CARRY's comment still said
+"free slots = 63 - queued".  The arithmetic was already mask-relative;
+only the comment was stale.
+
+The A2-1676 trace work (evidence behavior-notes.txt) ruled TTK_CARRY
+out of the boot suite's delayed-key failure: it runs once, at the
+wrapper's startup, with an empty edit buffer (HD=0, TL=0, EDIT_LEN=0).
+The remaining delay is the ring's order under the tty2-login load --
+one key (e.g. the `h` of `while`, or the `w` of `wl=$?`) is cooked
+after the line's CR, with no TTY_PUSHKEY drops recorded.
+---
+diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
+index ef997fe..8370c8c 100644
+--- a/src/kernel/kdevblk.s
++++ b/src/kernel/kdevblk.s
+@@ -1136,7 +1136,8 @@ TTK_CARRY
+             sec
+             sbc   VC_RAW_HD
+             and   #VC_RAW_MASK
+-            eor   #VC_RAW_MASK    ;free slots = 63 - queued
++            eor   #VC_RAW_MASK    ;free slots = MASK - queued
++                                  ;(127 since A2-1662's ring)
+             cmp   VC_EDIT_LEN
+             bcc   :cap
+             lda   VC_EDIT_LEN

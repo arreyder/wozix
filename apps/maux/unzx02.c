@@ -10,6 +10,8 @@
  * removed when the stream is malformed, so a failed unpack leaves no
  * half-written file. Exit: 0 ok, 1 cannot open/decode/write, 2 usage.
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -85,6 +87,10 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     static char outname[96];
     const char *inpath = 0, *outpath = 0;
     static struct uz z;               /* the 4 KiB window lives in .bss */

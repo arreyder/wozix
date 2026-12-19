@@ -14,6 +14,8 @@
  * 0..9, bases 2..16, lines <= 511 bytes. Fractions beyond the cap are
  * truncated.
  */
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,19 +74,52 @@ static void run_line(const char *line)
     }
 }
 
-static void run_file(FILE *f)
+/* A2-1744: raw read replaces stdio here -- the guest libc fopen needs heap
+ * the process may not have (the A2-1643 inetd lesson) and the A2-1740
+ * smoke showed the same for service/jq.  maux text arrives high-bit set
+ * with CR ends, so mask + translate like the other text tools. */
+static void run_fd(int fd)
 {
-    while (fgets(g_line, (int)sizeof g_line, f)) {
-        if (!strchr(g_line, '\n') && !feof(f)) {
-            /* Over-long line: drain it, then fail it as one unit. */
-            int ch;
+    char buf[256];
+    unsigned len = 0;
+    int n, i, skip = 0;
 
-            fprintf(stderr, "bc: line too long\n");
-            do {
-                ch = fgetc(f);
-            } while (ch != EOF && ch != '\n');
-            continue;
+    for (;;) {
+        n = (int)read(fd, buf, sizeof buf);
+        if (n < 0) {
+            fprintf(stderr, "bc: read error\n");
+            return;
         }
+        if (n == 0)
+            break;
+        for (i = 0; i < n; ++i) {
+            char c = (char)(buf[i] & 0x7f);
+
+            if (c == '\r')
+                c = '\n';
+            if (c == '\n') {
+                if (!skip && len) {
+                    g_line[len] = 0;
+                    run_line(g_line);
+                }
+                skip = 0;
+                len = 0;
+                continue;
+            }
+            if (skip)
+                continue;
+            if (len <= BC_LINE_MAX)
+                g_line[len++] = c;
+            else {
+                /* Over-long line: fail it as one unit, skip to the end. */
+                fprintf(stderr, "bc: line too long\n");
+                skip = 1;
+                len = 0;
+            }
+        }
+    }
+    if (!skip && len) {
+        g_line[len] = 0;
         run_line(g_line);
     }
 }
@@ -105,15 +140,18 @@ int bc_run(int argc, char *argv[])
             return 0;
         }
         if (!strcmp(argv[i], "-") || argv[i][0] != '-') {
-            FILE *f = !strcmp(argv[i], "-") ? stdin : fopen(argv[i], "r");
+            int fd = 0;
 
-            if (!f) {
-                fprintf(stderr, "bc: cannot open %s\n", argv[i]);
-                return 1;
+            if (strcmp(argv[i], "-")) {
+                fd = open(argv[i], O_RDONLY);
+                if (fd < 0) {
+                    fprintf(stderr, "bc: cannot open %s\n", argv[i]);
+                    return 1;
+                }
             }
-            run_file(f);
-            if (f != stdin)
-                fclose(f);
+            run_fd(fd);
+            if (fd != 0)
+                close(fd);
             ++files;
         } else {
             fprintf(stderr, "bc: unknown flag %s\n", argv[i]);
@@ -121,7 +159,7 @@ int bc_run(int argc, char *argv[])
         }
     }
     if (!files)
-        run_file(stdin);
+        run_fd(0);
     return 0;
 }
 

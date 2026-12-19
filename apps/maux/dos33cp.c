@@ -1,4 +1,6 @@
 /* Read DOS-order 35-track DOS 3.3 images. B/A/I headers supply payload length. */
+
+#include "cli_help.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -99,6 +101,10 @@ done:
     return ok;
 }
 int main(int argc,char **argv) {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr,"usage: dos33cp -l image | -x image name output\n");
+        return 0;
+    }
     unsigned track,sector,nt,ns,i; char name[31]; int list;
     if(argc<3 || (strcmp(argv[1],"-l") && strcmp(argv[1],"-x"))) {
         fprintf(stderr,"usage: dos33cp -l image | -x image name output\n");return 2;

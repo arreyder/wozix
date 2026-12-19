@@ -579,17 +579,16 @@ extern const u8 __maux_lc_sig_ref[8];
 static const char *self_path = "/bin/msh";
 static NOINLINE void maux_lc_reload(void)
 {
-    /* A2-837/A2-1530: reload from the running binary named by argv[0]
-     * (self_path); fall back to PATH (find_cmd "msh") only when that path
-     * will not open.  The old /bin/msh could boot-prefix to the retired
-     * ProDOS volume (A2-837), and since A2-1494/A2-1516 PATH's "msh" is
-     * the console wrapper, whose bytes are not this LC build -- loading it
-     * made msh_fork's LC reload fail and killed every fork child (subst
-     * empty, rc=126).  cmd_path is free here: nothing live in it survives
-     * a fork.  The sig check below still pins the exact running build. */
+    /* A2-837/A2-1530/A2-1606: reload from the running binary named by
+     * argv[0] (self_path).  If that will not open, resolve the REAL shell
+     * (/bin/msh.real) before PATH's "msh": since A2-1494 /bin/msh is the
+     * mshwrap console wrapper, whose LC bytes are not this build -- loading
+     * it fails the signature check and every fork child _exit(126)s (empty
+     * $( ), dead subshells and & jobs).  cmd_path is free here: nothing
+     * live in it survives a fork.  The sig check below pins the build. */
     const char *sp = self_path;
     int fd = open(sp, O_RDONLY);
-    if (fd < 0 && find_cmd("msh", cmd_path))
+    if (fd < 0 && (find_cmd("msh.real", cmd_path) || find_cmd("msh", cmd_path)))
         fd = open(cmd_path, O_RDONLY);
     u16 rem = (u16)__maux_lc_size, off = 0;
     u8 *dst = (u8 *)__maux_lc_vma, i;
@@ -702,14 +701,14 @@ static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
         char *cp = xstrndup(cmd, len);
         int rc;
         close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);
-        /* A2-1544: keep is_tty so the substitution's own child is
-         * declared as the PTY foreground job.  The PTY ^C sweep kills
-         * the declared pid only; with just this fork child declared, a
-         * ^C left the job alive and holding the substitution pipe, so
-         * the parent's slurp_fd never saw EOF.  Propagate the
-         * interrupt as this child's own signal death (0x82) so the
-         * parent's wait_one drops the line. */
+        /* A2-1544/A2-1606: keep is_tty so the substitution's own child is
+         * declared as the PTY foreground job; ^C kills that job and the
+         * pipe EOFs.  A ^C that set `returning` or returned 128 propagates
+         * as this child's own signal death (0x82) so the parent's wait_one
+         * drops the rest of the line. */
         rc = eval_str_top(cp);
+        if (returning)
+            rc = 128;
         if (rc == 128)
             kill(getpid(), SIGINT);
         _exit(rc);
@@ -717,6 +716,8 @@ static NOINLINE char *run_cmdsubst(const char *cmd, u16 len)
     fg_job(pid);                        /* ^C while we read its output */
     close(pfd[1]); res = slurp_fd(pfd[0]); close(pfd[0]);
     subst_rc = wait_one(pid);
+    if (subst_rc == 128)
+        returning = 1;              /* A2-1606: ^C inside $( ): drop the line */
     subst_dirty = 1;
     last_rc = subst_rc;
     n = (u16)strlen(res); while (n > 0 && res[n - 1] == '\n') res[--n] = 0;
@@ -1151,6 +1152,9 @@ static LC_CODE int bi_test(int ac, char **av)
         char c = av[0][1]; b = av[1];
         if (c == 'z') r = (u8)(*b == 0);
         else if (c == 'n') r = (u8)(*b != 0);
+        /* A2-1606: `test -t FD` -- the POSIX tty predicate (PTY slaves
+         * included, see sdk/maux/common/fdops.c). */
+        else if (c == 't' && !av[0][2]) r = (u8)(isatty(parse_int(b)) > 0);
         else { fk = file_kind(b, &ne); r = (u8)(c == 'f' ? fk == 1 : c == 'd' ? fk == 2 : c == 's' ? (fk > 0 && ne) : fk > 0); }
     } else if (n >= 3) {
         a = av[0]; op = av[1]; b = av[2];

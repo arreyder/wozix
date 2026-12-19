@@ -14,6 +14,7 @@
  * Other paths serve files under -r, when configured and present.
  * Each client uses one slab slot for request and response bytes.
  */
+
 #include <fcntl.h>
 #include <errno.h>
 #include <dirent.h>
@@ -649,6 +650,10 @@ enum { AUTO, DIRECT, SERIAL };
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
+        tf_puts(2, "usage: httpd [-p <port> [--direct|--netd] [-n <count>]] [-r <dir>]\n");
+        return 0;
+    }
     int i, lfd, count = 0, want = AUTO;
     unsigned port = 0;
     long given;

@@ -6,6 +6,8 @@
  * decodes each datagram and prints one 80-column line. -c stops after count
  * datagrams; -f reads a different tap file.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -20,6 +22,10 @@
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: a2dump [-c count] [-f file]\n", stderr);
+        return 0;
+    }
     const char *path = NETD_TAP_PATH;
     int count = -1, i;
     static char text[A2DUMP_FILE_MAX];

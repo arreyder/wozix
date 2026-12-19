@@ -10,6 +10,8 @@
  * exact offset with the expected and actual byte and exits 1; success reports
  * KiB tested, passes done, and the 60 Hz tick delta.
  */
+
+#include "cli_help.h"
 #include <kstat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +35,10 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     unsigned char *buf;
     char line[80];
     unsigned long passes = 1, p, t0, t1;

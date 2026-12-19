@@ -155,6 +155,8 @@ stage_ssc() {
 stage_ksock() {
     # A2-982: the kernel's chip sockets against sim.c's W5100 socket model
     timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
+    # A2-1533: the telnet session on port 23 (PTY pairs, no console collision)
+    timeout 900 python3 -I -B scripts/test-maux-inetd-telnet-sim.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
 }
 
 stage_httpd() {
@@ -197,6 +199,9 @@ stage_microdrivers() {
     timeout 900 python3 -I -B scripts/check-cogs-boot.py "$W/sim" "$W/sp.bin" "$W/cogs" "$W/ws.hdv" "$ROOT"
     # A2-1494: CRT auto-blank through the /bin/msh wrapper (2 s staged timeout)
     timeout 900 python3 -I -B scripts/check-crtidle-sim.py "$W/sim" "$W/sp.bin" "$W/crtidle" "$W/ws.hdv" "$ROOT"
+    # A2-1546: every shipped option tool answers -h/--help in the sim; netstat's
+    # W5100 section degrades to its no-chip line on this card
+    timeout 1800 python3 -I -B scripts/check-cli-help-sim.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" --jobs 6
     # The original loader and slot-probe suites test a one-driver card and exact
     # I/O counts. Keep that fixture while testing the combined card above.
     cp "$W/ws.hdv" "$W/nsc-only.hdv"
@@ -227,6 +232,9 @@ stage_poll() {
     echo "== workstation: poll() and O_NONBLOCK =="
     mkdir -p "$W/poll"
     timeout 2400 python3 -I -B scripts/check-direct-poll.py "$W/sim" "$W/sp.bin" "$W/poll" "$W/ws.hdv" "$ROOT"
+    # A2-1619: nice/renice, ps and top NI on the booted card
+    echo "== workstation: nice/renice (A2-1619) =="
+    timeout 1800 python3 -I -B scripts/check-direct-nice-sim.py "$W/sim" "$W/sp.bin" "$W" "$W/ws.hdv"
 }
 
 stage_banks() {

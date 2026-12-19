@@ -1,0 +1,311 @@
+# wpu-rp2350 — host build + tests, with an optional Pico SDK cross-build hook.
+#
+#   make            build build/libwpu.a
+#   make test       plain + ASan/UBSan host tests (sanitizers skipped cleanly
+#                   when the host cc does not support them)
+#   make pico       Pico SDK cross-build; without PICO_SDK_PATH this prints an
+#                   explicit WPU-PICO-SKIP "not qualified" verdict and
+#                   succeeds, so host CI never needs the SDK
+#   make pico-check same, but fails when the SDK is missing (bench/qual runs)
+#   make clean
+#
+# The core has no host dependencies: the ring, the CRC and the protocol state
+# machine are the same objects linked into the RP2350 firmware.
+
+CC      ?= cc
+WPU_PICO_USB_STDIO ?= ON
+# A2-1882: link the GH20 chain predictor into the slot submit path.
+WPU_GH20_PREDICT ?= OFF
+AR      ?= ar
+CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -Werror -pedantic
+INCDIR   = include
+SRCDIR   = src
+BUILD    = build
+
+SRCS = $(SRCDIR)/wpu_crc.c \
+       $(SRCDIR)/wpu_ring.c \
+       $(SRCDIR)/wpu_proto.c \
+       $(SRCDIR)/wpu_board_a2pico2.c \
+       $(SRCDIR)/wpu_board_cogs.c \
+       $(SRCDIR)/wpu_board_cogs_open.c \
+       $(SRCDIR)/wpu_gpio_safe.c \
+       $(SRCDIR)/wpu_usb_cdc.c
+HDRS = $(INCDIR)/wpu_abi.h $(INCDIR)/wpu_bsp.h $(INCDIR)/wpu_usb_cdc.h \
+       $(INCDIR)/wpu_gpio_safe.h $(INCDIR)/w5500_spi_iface.h
+OBJS = $(BUILD)/wpu_crc.o \
+       $(BUILD)/wpu_ring.o \
+       $(BUILD)/wpu_proto.o \
+       $(BUILD)/wpu_board_a2pico2.o \
+       $(BUILD)/wpu_board_cogs.o \
+       $(BUILD)/wpu_board_cogs_open.o \
+       $(BUILD)/wpu_gpio_safe.o
+
+# A2-1900: the W5500 networking seam is its own archive so it can evolve and
+# be released independently of the WPU compute core (spec section 4).
+NET_SRCS = $(SRCDIR)/w5500_spi.c
+NET_LIB  = $(BUILD)/libwpu-net.a
+GPIO_SAFE_SRC = tests/test_wpu_gpio_safe.c
+NET_TEST_SRC  = tests/test_w5500_spi.c
+IND_TEST_SRC  = tests/test_w5500_independence.c
+IND_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
+TEST_SRC = test/test_wpu.c
+LIB      = $(BUILD)/libwpu.a
+
+# A2-1589: WSP_SVC_TRACE trace-capture bridge over the wpu-fpga a2trace_v1
+# core; the service object is part of the default build, the loopback test
+# drives real vrEmu6502 bus cycles through it.
+FPGA_DIR  = ../wpu-fpga
+FPGA_SRC  = $(FPGA_DIR)/src/a2fpga_capture.c $(FPGA_DIR)/src/a2fpga_replay.c
+FPGA_HDRS = $(FPGA_DIR)/include/a2fpga_trace.h \
+            $(FPGA_DIR)/include/a2fpga_capture.h $(FPGA_DIR)/include/a2fpga_replay.h
+VENDOR_DIR = ../../tools/vendor/vrEmu6502/src
+TRACE_OBJ  = $(BUILD)/wpu_trace_svc.o
+TRACE_LIB_SRC = $(SRCDIR)/wpu_trace_svc.c $(FPGA_SRC)
+TRACE_SRC  = tests/test_wpu_trace_wsp.c $(SRCS) $(TRACE_LIB_SRC)
+HARNESS_SRC = tests/host_trace_device.c
+TRACE_CFLAGS = -I$(INCDIR) -I$(FPGA_DIR)/include -I$(RT_DIR)/include \
+               -I$(VENDOR_DIR)
+VENDOR_TRACE_OBJ = $(BUILD)/vrEmu6502.o
+VENDOR_TRACE_ASAN_OBJ = $(BUILD)/vrEmu6502_asan.o
+
+# A2-1567: wpuctl client loopback (apps/maux/wpuctl_core.h) against the
+# device proto + wpu_rp2350_bridge + wpu-runtime sources.
+RT_DIR   = ../wpu-runtime
+LOOP_SRC = tests/test_wpuctl_loopback.c $(SRCS) \
+           $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
+           $(RT_DIR)/src/wpu_rp2350_bridge.c \
+           $(SRCDIR)/wpu_trace_svc.c $(FPGA_SRC)
+LOOP_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
+           $(RT_DIR)/include/wpu_rp2350_bridge.h ../../apps/maux/wpuctl_core.h
+
+# A2-1875: host CDC simulator + ASan build (bench CLI --loopback-pty).
+cdc-sim: build/wpu_cdc_sim build/wpu_cdc_sim_asan
+
+# A2-1870: USB CDC framed transport tests (adapter + bridge over the stream).
+CDC_SRC = tests/test_wpu_usb_cdc.c $(SRCS) \
+          $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
+          $(RT_DIR)/src/wpu_rp2350_bridge.c
+CDC_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
+           $(RT_DIR)/include/wpu_rp2350_bridge.h $(RT_DIR)/include/wpu_refmod.h
+CDC_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include
+
+# A2-1875: host CDC simulator for scripts/wpu-cdc-bench.py (stdin/stdout).
+CDC_LIB_SRC = $(SRCS) $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
+              $(RT_DIR)/src/wpu_rp2350_bridge.c
+CDC_SIM_SRC = tests/wpu_cdc_sim.c
+LOOP_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I$(FPGA_DIR)/include \
+              -I../../apps/maux
+WORKLOAD_SRCS = $(wildcard $(RT_DIR)/workloads/*.wpuasm)
+WORKLOAD_IMGS = $(patsubst $(RT_DIR)/workloads/%.wpuasm,$(BUILD)/workloads/%.wpu,$(WORKLOAD_SRCS))
+WASM = ../../tools/wpuasm.py
+
+# A2-1865: RP2350 (Cortex-M33) cross-compile pipeline.  Every
+# hardware-independent object that `make test` covers on the host is also
+# compiled for the target with the strict warning set, partial-linked, and
+# sized.  The full SDK/.uf2 link stays behind `make pico` and keeps the
+# explicit WPU-PICO-SKIP verdict until PICO_SDK_PATH is provisioned.
+CROSS_CC   ?= arm-none-eabi-gcc
+CROSS_SIZE ?= arm-none-eabi-size
+CROSS_DIR   = $(BUILD)/cross
+CROSS_CFLAGS = -mcpu=cortex-m33 -mthumb -Os -std=c11 -Wall -Wextra -Werror \
+               -pedantic -ffunction-sections -fdata-sections -DWPU_RP2350 \
+               -fstack-usage \
+               -I$(INCDIR) -I$(FPGA_DIR)/include -I$(RT_DIR)/include
+CROSS_FIRMWARE_SRCS = $(SRCS) $(NET_SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
+                      wpu_firmware.c $(FPGA_SRC) $(RT_DIR)/src/wpu_verify.c \
+                      $(RT_DIR)/src/wpu_vm.c $(RT_DIR)/src/wpu_rp2350_bridge.c
+
+# A2-1824: shared $C0nX profile decoder test (includes both maps + SDK).
+PROF_SRC = wpu_mmio.c test/test_wpu_profile.c
+PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
+
+.PHONY: all test test-plain test-sanitize test-asan pico pico-check crosscheck cdc-sim clean
+
+all: $(LIB) $(NET_LIB) $(TRACE_OBJ)
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/%.o: $(SRCDIR)/%.c $(HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(INCDIR) -c $< -o $@
+
+$(LIB): $(OBJS)
+	$(AR) rcs $@ $^
+
+$(NET_LIB): $(NET_SRCS) $(INCDIR)/w5500_spi_iface.h | $(BUILD)
+	$(CC) $(CFLAGS) -I$(INCDIR) -c $(NET_SRCS) -o $(BUILD)/w5500_spi.o
+	$(AR) rcs $@ $(BUILD)/w5500_spi.o
+
+# The trace service needs the wpu-fpga a2trace_v1 headers; it is not part
+# of libwpu.a so the core archive stays free of cross-pillar objects.
+# host_trace_device is the device side of the wpuctl trace e2e (the
+# script runs it with the host-compiled wpuctl binary).
+$(TRACE_OBJ): $(SRCDIR)/wpu_trace_svc.c $(HDRS) $(INCDIR)/wpu_trace_svc.h $(FPGA_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(INCDIR) -I$(FPGA_DIR)/include -c $< -o $@
+
+$(VENDOR_TRACE_OBJ): $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h | $(BUILD)
+	$(CC) -O2 -w -DVR_EMU_6502_STATIC -I$(VENDOR_DIR) -c -o $@ $<
+
+$(VENDOR_TRACE_ASAN_OBJ): $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h | $(BUILD)
+	$(CC) -O2 -w -DVR_EMU_6502_STATIC -I$(VENDOR_DIR) \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all -g -c -o $@ $<
+
+# A2-1586: assemble the wpuasm workload modules for the loopback suite.
+$(BUILD)/workloads/%.wpu: $(RT_DIR)/workloads/%.wpuasm $(WASM)
+	mkdir -p $(BUILD)/workloads
+	python3 $(WASM) asm $< -o $@
+
+test: test-plain test-sanitize
+
+RT_BRIDGE_SRC = $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
+                $(RT_DIR)/src/wpu_rp2350_bridge.c
+
+$(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
+    $(RT_BRIDGE_SRC) $(VENDOR_TRACE_OBJ) $(HDRS) $(FPGA_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) $(TRACE_CFLAGS) $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
+	    $(RT_BRIDGE_SRC) $(VENDOR_TRACE_OBJ) -o $@
+
+test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
+    $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device \
+    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) \
+    | $(BUILD)
+	@echo "== wpu host tests (plain) =="
+	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
+	$(BUILD)/test_wpu_plain
+	@echo "== wpuctl loopback tests (plain) =="
+	$(CC) $(CFLAGS) $(LOOP_CFLAGS) $(LOOP_SRC) -o $(BUILD)/test_wpuctl_loopback_plain
+	$(BUILD)/test_wpuctl_loopback_plain $(BUILD)/workloads
+	@echo "== wpu profile decoder tests (plain) =="
+	$(CC) $(CFLAGS) -I$(INCDIR) -I. -I../../sdk/maux/include $(PROF_SRC) -o $(BUILD)/test_wpu_profile_plain
+	$(BUILD)/test_wpu_profile_plain
+	@echo "== USB CDC framed transport tests (plain) =="
+	$(CC) $(CFLAGS) $(CDC_CFLAGS) $(CDC_SRC) -o $(BUILD)/test_wpu_usb_cdc_plain
+	$(BUILD)/test_wpu_usb_cdc_plain
+	@echo "== WSP trace bridge tests (plain) =="
+	$(CC) $(CFLAGS) $(TRACE_CFLAGS) $(TRACE_SRC) $(VENDOR_TRACE_OBJ) \
+	    -o $(BUILD)/test_wpu_trace_wsp_plain
+	$(BUILD)/test_wpu_trace_wsp_plain
+	@echo "== wpuctl trace device harness (built above) =="
+	ls -l $(BUILD)/host_trace_device >/dev/null
+	@echo "== bus-safe GPIO startup tests (plain) =="
+	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(GPIO_SAFE_SRC) \
+	    -o $(BUILD)/test_wpu_gpio_safe_plain
+	$(BUILD)/test_wpu_gpio_safe_plain
+	@echo "== W5500 SPI seam tests (plain) =="
+	$(CC) $(CFLAGS) -I$(INCDIR) $(NET_SRCS) $(NET_TEST_SRC) \
+	    -o $(BUILD)/test_w5500_spi_plain
+	$(BUILD)/test_w5500_spi_plain
+	@echo "== W5500/compute independence tests (plain) =="
+	$(CC) $(CFLAGS) $(IND_CFLAGS) $(SRCS) $(RT_BRIDGE_SRC) $(NET_SRCS) \
+	    $(IND_TEST_SRC) -o $(BUILD)/test_w5500_independence_plain
+	$(BUILD)/test_w5500_independence_plain
+
+# A2-1912: `test-asan` is the conventional alias for the sanitizer suite.
+test-asan: test-sanitize
+
+test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
+    $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
+    $(GPIO_SAFE_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) | $(BUILD)
+	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
+	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
+	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
+	        -o $(BUILD)/san_probe >/dev/null 2>&1; then \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(BUILD)/test_wpu_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(LOOP_CFLAGS) $(LOOP_SRC) -o $(BUILD)/test_wpuctl_loopback_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpuctl_loopback_san $(BUILD)/workloads && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -I$(INCDIR) -I. -I../../sdk/maux/include $(PROF_SRC) \
+	        -o $(BUILD)/test_wpu_profile_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_profile_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(CDC_CFLAGS) $(CDC_SRC) -o $(BUILD)/test_wpu_usb_cdc_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_usb_cdc_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(TRACE_CFLAGS) $(TRACE_SRC) $(VENDOR_TRACE_ASAN_OBJ) \
+	        -o $(BUILD)/test_wpu_trace_wsp_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_trace_wsp_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -I$(INCDIR) $(SRCS) $(GPIO_SAFE_SRC) \
+	        -o $(BUILD)/test_wpu_gpio_safe_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_gpio_safe_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -I$(INCDIR) $(NET_SRCS) $(NET_TEST_SRC) \
+	        -o $(BUILD)/test_w5500_spi_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_w5500_spi_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(IND_CFLAGS) $(SRCS) $(RT_BRIDGE_SRC) $(NET_SRCS) $(IND_TEST_SRC) \
+	        -o $(BUILD)/test_w5500_independence_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_w5500_independence_san; \
+	else \
+	    echo "sanitizers unavailable - skipped"; \
+	fi
+
+# Optional cross-build.  Host CI has no SDK: this target must stay green,
+# but its no-SDK outcome is an explicit SKIP verdict (A2-1824) -- never a
+# silent pass.  The WPU-PICO-SKIP token makes "not qualified"
+# greppable; `make pico-check` is the loud variant that fails instead
+# of skipping for bench/qualification runs.
+pico:
+ifeq ($(strip $(PICO_SDK_PATH)),)
+	@echo "WPU-PICO-SKIP: pico cross-build not qualified (PICO_SDK_PATH is not set); host CI stays green"
+else
+	@echo "pico: PICO_SDK_PATH=$(PICO_SDK_PATH), PICO_BOARD=pico2"
+	cmake -S pico -B $(BUILD)/pico -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO) -DWPU_GH20_PREDICT=$(WPU_GH20_PREDICT)
+	cmake --build $(BUILD)/pico --parallel
+	@echo "pico: cross-build OK (bench bring-up step; see docs/hardware/wpu/rp2350-bsp-architecture.md)"
+endif
+
+pico-check:
+ifeq ($(strip $(PICO_SDK_PATH)),)
+	@echo "WPU-PICO-SKIP: pico cross-build NOT QUALIFIED (PICO_SDK_PATH is not set)" >&2
+	@exit 1
+else
+	@echo "pico-check: PICO_SDK_PATH is set; the cross-build is required"
+endif
+
+# A2-1865: cross-compile every hardware-independent RP2350 source for
+# Cortex-M33 (-Os), partial-link the objects (no SDK needed for this step),
+# and report the exact .text/.rodata/.bss footprint.  `make pico` remains
+# the only path to a .uf2 and prints WPU-PICO-SKIP without the SDK.
+crosscheck:
+	@command -v $(CROSS_CC) >/dev/null 2>&1 || { \
+	    echo "crosscheck: $(CROSS_CC) not found (install gcc-arm-none-eabi)"; exit 2; }
+	@mkdir -p $(CROSS_DIR)
+	@n=0; objs=""; \
+	for s in $(CROSS_FIRMWARE_SRCS); do \
+	    o=$(CROSS_DIR)/$$(basename $$s .c).o; \
+	    $(CROSS_CC) $(CROSS_CFLAGS) -c $$s -o $$o || exit 1; \
+	    objs="$$objs $$o"; n=$$((n+1)); \
+	done; \
+	$(CROSS_CC) -mcpu=cortex-m33 -mthumb -nostdlib -r -o $(CROSS_DIR)/libwpu-rp2350.o $$objs || exit 1; \
+	echo "crosscheck: $$n objects compiled, 0 warnings (-mcpu=cortex-m33 -mthumb -Os)"; \
+	echo "crosscheck: -fstack-usage reports in $(CROSS_DIR)/*.su"; \
+	$(CROSS_SIZE) -A $(CROSS_DIR)/libwpu-rp2350.o > $(CROSS_DIR)/sizes.txt; \
+	if [ -z "$(PICO_SDK_PATH)" ]; then \
+	    echo "WPU-PICO-SKIP: full .uf2 link not qualified (PICO_SDK_PATH is not set); crosscheck sizes above"; \
+	else \
+	    echo "crosscheck: PICO_SDK_PATH set; run 'make pico' for the .uf2 link"; \
+	fi
+
+# A2-1875: host CDC simulator (plain + ASan/UBSan) for the bench CLI.
+build/wpu_cdc_sim: $(CDC_SIM_SRC) $(CDC_LIB_SRC) $(CDC_HDRS)
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(CDC_CFLAGS) -o $@ $(CDC_SIM_SRC) $(CDC_LIB_SRC)
+
+build/wpu_cdc_sim_asan: $(CDC_SIM_SRC) $(CDC_LIB_SRC) $(CDC_HDRS)
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -g \
+	    $(CDC_CFLAGS) -o $@ $(CDC_SIM_SRC) $(CDC_LIB_SRC)
+
+clean:
+	rm -rf $(BUILD)

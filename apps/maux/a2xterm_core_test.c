@@ -4,6 +4,21 @@
 #include "../../os/maux/x11/x11_proto.h"
 #include "a2xterm_core.h"
 static struct xt_grid g;
+/* A2-1626: maux_resolve_literal stand-in -- a literal is copied (no I/O),
+ * "xsrv" is an /etc/hosts hit, "dnshost" a DNS A answer, anything else
+ * fails closed (out untouched). */
+static int fake_calls;
+static int fake_res(const char *h,char *out,unsigned cap) {
+ const char *a=0; int dots=0; const char *p;
+ fake_calls++;
+ assert(cap>=16);
+ for(p=h;*p;p++) { if(*p=='.') dots++; else if(*p<'0'||*p>'9') break; }
+ if(!*p && dots==3) a=h;
+ else if(!strcmp(h,"xsrv")) a="203.0.113.20";
+ else if(!strcmp(h,"dnshost")) a="203.0.113.3";
+ if(!a) return -1;
+ strcpy(out,a); return 0;
+}
 static void feed(const char *s) {while(*s) xt_feed(&g,(unsigned char)*s++);}
 int main(void) {
  xt_init(&g);
@@ -134,6 +149,21 @@ int main(void) {
   assert(g.cells[0][1]==' '&&xt_dirty(&g,1,0));
   xt_clear_dirty_row(&g,0);
   assert(!xt_dirty(&g,1,0));
+ }
+ /* A2-1626: -d host:N resolution through an injected resolver. */
+ {
+  char o[48];
+  assert(xt_display_res("203.0.113.2:0",fake_res,o,sizeof o)==1 && !strcmp(o,"203.0.113.2:0"));
+  assert(fake_calls==1);                         /* a literal is the fake's no-I/O copy */
+  assert(xt_display_res("xsrv:1",fake_res,o,sizeof o)==1 && !strcmp(o,"203.0.113.20:1"));
+  assert(xt_display_res("dnshost:0.0",fake_res,o,sizeof o)==1 && !strcmp(o,"203.0.113.3:0.0"));
+  assert(xt_display_res("nowhere:2",fake_res,o,sizeof o)==-1);
+  fake_calls=0;
+  assert(xt_display_res(":0",fake_res,o,sizeof o)==0 && fake_calls==0);
+  assert(xt_display_res("xsrv:1",0,o,sizeof o)==0);
+  assert(xt_display_res("nocolon",fake_res,o,sizeof o)==0 && fake_calls==0);
+  assert(xt_display_res("xsrv:10.0",fake_res,o,16)==0 && fake_calls==1);  /* result too long */
+  assert(xt_display_res("averyveryverylonghostname:0",fake_res,o,12)==0 && fake_calls==1);
  }
  puts("a2xterm core: PASS");
  return 0;

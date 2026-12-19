@@ -132,16 +132,20 @@ def main():
             with open(probe, "w") as fh:
                 fh.write("#!/bin/sh\necho from-%s\n" % tag)
             os.chmod(probe, 0o755)
+        # A2-1698: RELATIVE PATH entries (msh runs with cwd=workdir).  msh
+        # caps a PATH element at 48 bytes (the guest's 64-byte path buffer);
+        # an absolute workdir under a long $TMPDIR overflowed that and every
+        # probe was "not found" -- the cache logic under test is unchanged.
         check("path-cache-first",
-              "PATH=%s/d1:/usr/bin:/bin; probe; probe" % workdir,
+              "PATH=d1:/usr/bin:/bin; probe; probe",
               "from-one\nfrom-one\n")
         check("path-cache-invalidate",
-              "PATH=%s/d1:/usr/bin:/bin; probe; "
-              "PATH=%s/d2:/usr/bin:/bin; probe" % (workdir, workdir),
+              "PATH=d1:/usr/bin:/bin; probe; "
+              "PATH=d2:/usr/bin:/bin; probe",
               "from-one\nfrom-two\n")
         check("path-cache-unset",
-              "PATH=%s/d1:/usr/bin:/bin; probe; unset PATH; "
-              "probe; echo rc=$?" % workdir,
+              "PATH=d1:/usr/bin:/bin; probe; unset PATH; "
+              "probe; echo rc=$?",
               "from-one\nrc=127\n")
 
         # whole script file, run as `msh script.sh`

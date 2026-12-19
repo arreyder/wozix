@@ -31,9 +31,13 @@
  * daemon loop against a2slipd -ppp on HOST. State dir comes from the
  * build's NETD_STATE_DIRS override.
  */
+
+/* A2-1569: the feature-test macro must precede every system header (the
+ * help header includes <string.h>). */
 #ifdef PPPNETD_HOST_SIM
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #ifndef PPPNETD_HOST_SIM
@@ -834,6 +838,10 @@ static int sim_connect(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        err_puts("usage: pppnetd [-b 9600|19200] [-d <dev>] [-n <rounds>] [-t]\n");
+        return 0;
+    }
     const char *dev = "/dev/ttya0";
     unsigned baud_ctl = 0x1E; /* 9600 8N1 */
     char *const text = output.text;

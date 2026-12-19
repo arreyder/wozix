@@ -17,6 +17,8 @@
  *   cogsbench [--slot 1..7] stream <host> <port> [-b BYTES] [-r]
  *   cogsbench [--slot 1..7] all <host> <port>
  */
+
+#include "cli_help.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -567,6 +569,10 @@ static int usage(void) {
 }
 
 int main(int argc, char **argv) {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     struct cb_args a;
     int rc;
 

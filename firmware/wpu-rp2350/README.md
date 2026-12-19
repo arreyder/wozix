@@ -1,0 +1,135 @@
+# wpu-rp2350 — WPU reference firmware/BSP (clean-room scaffold)
+
+Host-testable C11 core for the WPU (Wozix Peripheral Unit) wire/register ABI
+v0.1 and the two RP2350 board targets:
+
+| target | slot | posture |
+|---|---|---|
+| A2Pico2 reference peripheral | 5 | reversible UF2 overlay (SmartPort card today) |
+| CoGS carrier | 6 | owner-gated; the resident CoGS firmware is never overwritten implicitly |
+| CoGS open (A2-1900) | 6 | clean-slate spare Pico 2 WH; placeholder pin map + bus-safe startup; W5500 seam linked but disabled |
+
+See `docs/hardware/wpu/rp2350-bsp-architecture.md` for the slot-bus
+contract, the wire/register ABI, and what remains bench work.
+
+## Build and test (host, no SDK needed)
+
+```
+make            # build/libwpu.a
+make test       # plain + ASan/UBSan runs (sanitizers skipped if unsupported)
+make crosscheck # Cortex-M33 cross-compile of every hardware-independent source
+make pico       # cross-build hook (both firmware targets): prints WPU-PICO-SKIP "not qualified" when PICO_SDK_PATH is unset
+make pico-check # same but fails when the SDK is missing (bench/qualification runs)
+scripts/check-cogs-open-bsp.sh  # A2-1900 target gate: guard, host x2, cross, stack, .uf2
+```
+
+`make test` is deterministic: every run reports `test_wpu: 2151 checks,
+0 failures` (plus the loopback/CDC/trace/GPIO-safe/W5500 suites), with 0
+warnings under `-std=c11 -Wall -Wextra -Werror -pedantic`; `make test-asan`
+is the alias for the same suite under ASan/UBSan.  The A2-1900 suites are
+`test_wpu_gpio_safe` (40 checks), `test_w5500_spi` (51) and
+`test_w5500_independence` (100, canonical digest `67c2c9b5`).
+
+### RP2350 cross-compilation (A2-1865)
+
+`make crosscheck` (or `scripts/check-wpu-cross.sh`, which also asserts the
+`WPU-PICO-SKIP` contract) compiles the core, the MMIO window + firmware glue,
+the trace service and the `wpu-runtime` verifier/VM/bridge with
+`arm-none-eabi-gcc -mcpu=cortex-m33 -mthumb -Os` under the host-strict warning
+set, partial-links them with `-nostdlib -r`, and reports the exact footprint.
+Measured on GCC 14.2.1 (2026-12-19, A2-1912 consolidated head): **17
+objects, 0 warnings, `.text=13,192 .rodata=948 .data=0 .bss=36,896` (sum
+51,036 B)** for the RP2350 image minus the SDK/startup (A2-1900 reported
+13,188/51,032; the +4 B is the merged board dispatch). `make pico` with
+`WPU_GH20_PREDICT=ON` additionally links the GH20 predictor into the
+reference image; `scripts/check-wpu-cross.sh` builds and stack-gates OFF,
+ON and the cogs-open target. `make pico` still prints
+`WPU-PICO-SKIP: full .uf2 link not qualified` and stays green without the SDK;
+`make pico-check` fails loudly for qualification runs.
+
+Pinned standalone Pico 2 WH recipe (first build is an owner-present bench
+bring-up step; nothing here is flashed by automation):
+
+```sh
+# 1. pinned SDK (2.1.1, RP2350/Pico 2 support; clone with submodules)
+git clone --branch 2.1.1 --recurse-submodules \
+    https://github.com/raspberrypi/pico-sdk.git ~/pico-sdk/2.1.1
+git -C ~/pico-sdk/2.1.1 describe --tags        # must print 2.1.1
+export PICO_SDK_PATH=~/pico-sdk/2.1.1
+
+# 2. cross-build the firmware (WPU_PICO_USB_STDIO=ON for Pico 2 WH USB CDC)
+cmake -S firmware/wpu-rp2350/pico -B build/pico-rp2350 \
+      -DPICO_BOARD=pico2 -DWPU_PICO_USB_STDIO=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/pico-rp2350 --parallel
+ls -l build/pico-rp2350/wpu-rp2350-firmware.uf2
+
+# 3. flash: BOOTSEL, copy the .uf2 (owner-driven; A2Pico2 slot 5 overlay)
+```
+
+Host tools needed: `git`, `python3`, `cmake >= 3.13`, `arm-none-eabi-gcc`
+(`gcc-arm-none-eabi`), optionally `ninja`/`picotool` (the SDK builds
+`picotool` itself). The firmware links the module runtime
+(`wpu-runtime/src/{wpu_verify,wpu_vm,wpu_rp2350_bridge}.c`); the slot bus
+decoder remains bench bring-up work, so the image answers nothing on the
+slot bus until the GPIO map is probed.
+
+#### Standalone Pico 2 WH USB bring-up (A2-1876) — OWNER-GATED, physical only
+
+`pico/main_cdc.c` (A2-1877: unified A2-1875/A2-1876 entry) pumps the A2-1870 USB CDC framed transport (wpu_proto +
+wpu_rp2350_bridge) over USB stdio; `make pico` defaults to
+`WPU_PICO_USB_STDIO=ON` (UART stdio is then disabled so the CDC stream stays
+binary-clean). Verified HOST/CROSS-BUILD only (SDK 2.1.1 @ `bddd20f9`,
+reproducible `.uf2`); automation never flashes hardware.
+
+```sh
+PICO_SDK_PATH=~/wozix/tools/pico-sdk-2.1.1 make -C firmware/wpu-rp2350 pico
+# hold BOOTSEL while plugging the Pico 2 WH into USB; it mounts as RP2350
+cp firmware/wpu-rp2350/build/pico/wpu-rp2350-firmware.uf2 /media/$USER/RP2350/  # reboots; CDC appears as /dev/ttyACM*
+```
+
+## Layout
+
+| path | what |
+|---|---|
+| `include/wpu_abi.h` | wire/register constants, frame types, statuses, capability bits, wire helpers |
+| `include/wpu_bsp.h` | board descriptors, pin map, SPSC ring, protocol state machine |
+| `src/wpu_crc.c` | CRC-16/CCITT-FALSE (incremental + one-shot) |
+| `src/wpu_ring.c` | bounded lock-free SPSC byte ring (C11 atomics) |
+| `src/wpu_proto.c` | PING/CAPS/ECHO/RESET machine with fault + overflow recovery |
+| `src/wpu_board_a2pico2.c` | A2Pico2 descriptor, board lookup, CAPS encoder |
+| `src/wpu_board_cogs.c` | CoGS carrier descriptor, descriptor validation |
+| `src/wpu_board_cogs_open.c` | A2-1900 clean-slate open CoGS descriptor + placeholder pin map + continuity compile-time guard |
+| `include/wpu_gpio_safe.h`, `src/wpu_gpio_safe.c` | reset-to-bus-safe GPIO sequence (high-Z before bus lock; never drives) |
+| `include/w5500_spi_iface.h`, `src/w5500_spi.c` | hardware-independent W5500 SPI seam (own archive `build/libwpu-net.a`) |
+| `test/test_wpu.c` | deterministic unit/property tests, seeded corruption fuzz |
+| `tests/test_wpu_gpio_safe.c` | pin-state fake: zero premature bus drive, abort/failure paths |
+| `tests/test_w5500_spi.c`, `tests/w5500_spi_mock.h` | W5500 frame/probe/mock tests |
+| `tests/test_w5500_independence.c` | compute digest identical with networking disabled/enabled/faulted/absent |
+| `pico/CMakeLists.txt`, `pico/main_cogs_open.c` | Pico SDK (RP2350) cross-build hook for both firmware targets — first build is a bench step |
+
+## Guard rails
+
+- **No dynamic allocation** anywhere in the core; ring storage is static.
+- **No hard reset or flash op on the wire**: `RESET` is a soft protocol
+  reset. Firmware recovery is BOOTSEL + UF2, owner-driven.
+- **Unprobed pin maps**: the A2Pico2/CoGS descriptors ship with
+  `WPU_PINMAP_FLAG_UNPROBED`; do not build a bus decoder before the map is
+  read out on the bench.  The cogs-open descriptor additionally requires the
+  compiled-in continuity marker (`WPU_PINMAP_FLAG_CONTINUITY_VERIFIED`) and
+  a `NEEDS-PHYSICAL-CONTINUITY-CHECK` compile-time guard: defining
+  `WPU_COGS_OPEN_CONTINUITY_RECORD` while the placeholder map is in place
+  fails the build (A2-1900).
+- 0 production guest/kernel bytes: this directory links into nothing the
+  Apple II boots today.
+
+## Module-authoring pattern: length-free reductions (A2-1572/1573)
+
+The bridge zeroes linear memory up to the module's `mem_ceiling` and then
+copies the EXEC input at offset 0. A reduction over the *whole ceiling*
+(e.g. `REDUCE_SUM` or `XOR_FOLD` host calls with `len = mem_ceiling`)
+therefore needs no baked input length and no loop: trailing zero bytes
+are the identity element for both sum and xor. `wpuctl`'s built-in
+`sum`/`xor` reference modules (`apps/maux/wpuctl_core.h`) are exactly
+`PUSH 0; PUSH 256; CALL_HOST <reduce>; RET` with a 256-byte ceiling, so
+any `exec` input up to the frame bound reduces correctly. Prefer this
+shape for whole-buffer reductions over hand-written bytecode loops.

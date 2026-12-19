@@ -16,6 +16,8 @@
  * in the parent made msh report "oom" before the smoke ran a single tool
  * (A2-684 run 3), so the daemon is started by the shell instead.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <kstat.h>
@@ -403,6 +405,10 @@ static int send_request(int dev, int serial)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: netd [-b 9600|19200] [-d <dev>] [-n <rounds>] [-t]\n");
+        return 0;
+    }
     const char *dev = "/dev/ttya0";
     int serial;
     unsigned char baud_ctl = NET_BAUD_9600_8N1;

@@ -16,6 +16,8 @@
  * -h humanises the block counts. Exit: 0 ok, 1 report failed,
  * 2 usage.
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include "tinyfmt.h"
@@ -120,6 +122,10 @@ static int try_vfs_lane(const char *path, const struct df_opts *o)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
+        tf_puts(2, "usage: df [-h] [-i] [image]\n");
+        return 0;
+    }
     struct df_opts o;
     struct df_sb sb;
     struct df_usage zones_u, inodes_u;

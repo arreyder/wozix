@@ -36,10 +36,14 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "crtidle_core.h"
 #include "pty_relay_core.h"  /* pr_to_master: Enter -> $8D commit */
+#include "rc_login.h"        /* LOGIN_REQUIRED (A2-1616) */
+#include "ttyname.h"         /* tty_of_fd: the console's utmp line (A2-1616) */
+#include "utmp.h"            /* the console session record (A2-1616) */
 
 #define MW_REAL_SHELL "/bin/msh.real"
 #define MW_BLANKER    "/bin/crtblank"
@@ -138,6 +142,57 @@ static int mw_passthrough(int argc, char **argv)
  * this the console ^C swept an empty fg set and killed nothing. */
 static volatile unsigned char mw_intr;
 static void mw_on_int(int sig) { (void)sig; mw_intr = 1; }
+
+/* A2-1616: LOGIN_REQUIRED=YES sends the bare console to login instead of
+ * the unauthenticated msh$.  One exec, so the console fds pass through and
+ * login writes the session's own utmp record and runs the user's shell. */
+static int mw_exec_login(void)
+{
+    char *av[2];
+    char *empty_env[1];
+
+    av[0] = (char *)"/bin/login";
+    av[1] = 0;
+    empty_env[0] = 0;
+    execve("/bin/login", av, environ ? environ : empty_env);
+    return 127;
+}
+
+/* A2-1616: the console relay's utmp record, so who/w list the local console
+ * (tty1-tty4) beside the SSC getty (ttya0) and inetd's telnet ptysN
+ * sessions.  The pid is the real shell's, which lives as long as the
+ * session; the record is removed when the relay ends. */
+static const char *mw_utmp_path;
+static char mw_utmp_line[UT_LINE];
+
+static void mw_utmp_add(pid_t pid)
+{
+    struct utmp_ent e;
+    const char *user;
+    time_t now;
+
+    tty_of_fd(0, mw_utmp_line);
+    memset(&e, 0, sizeof e);
+    e.type = UT_USER;
+    e.pid = (unsigned char)pid;
+    /* The getty field is the session key: getty leads its own, login's
+     * record carries login's (its setsid), and a shell the wrapper relays
+     * carries whatever session it was started in (0 = the wrapper's own
+     * pid, the login.c/A2-896 convention).  mesg and write match by it. */
+    e.getty = (unsigned char)(getsid(getpid()) ? getsid(getpid()) : getpid());
+    strncpy(e.line, mw_utmp_line, UT_LINE - 1);
+    user = mw_env("USER");
+    strncpy(e.user, user && *user ? user : "root", UT_NAME - 1);
+    now = time(0);
+    e.login = now == (time_t)-1 ? 0 : (unsigned long)now;
+    mw_utmp_path = ut_write(&e);
+}
+
+static void mw_utmp_del(void)
+{
+    if (mw_utmp_path)
+        ut_update(mw_utmp_path, mw_utmp_line, 0);
+}
 
 static int mw_write_all(int fd, const char *buf, int n)
 {
@@ -257,6 +312,12 @@ int main(int argc, char **argv)
     if (!ci_is_local_console(maux_fdstat(0)) ||
         !ci_is_local_console(maux_fdstat(1)))
         return mw_passthrough(argc, argv);
+
+    /* A2-1616: an explicit login policy takes the bare console over before
+     * the relay's CRT-blank setup (login prompts, then runs the shell). */
+    if (rl_login_required())
+        return mw_exec_login();
+
     if (maux_ttygeo(0, &geo) != 0 || geo.cols != 80)
         return mw_passthrough(argc, argv);
 
@@ -302,6 +363,7 @@ int main(int argc, char **argv)
         return mw_passthrough(argc, argv);
     }
     close(slave);
+    mw_utmp_add(pid);
 
     prompt = mw_env("PS1");
     if (!prompt || !*prompt)
@@ -366,15 +428,15 @@ int main(int argc, char **argv)
         pfd[0].fd = 0; pfd[0].events = POLLIN; pfd[0].revents = 0;
         pfd[1].fd = master; pfd[1].events = POLLIN; pfd[1].revents = 0;
         {
-            int ms = -1;
-            if (pend_len)
+            /* int16_t-safe chunked timeout (ci_poll_ms): never narrow
+             * a wide unsigned computation into a 16-bit int here --
+             * the production 300 s timeout wrapped negative and
+             * poll() blocked forever (P1-MSHWRAP-16BIT-POLL-OVERFLOW).
+             * A 0 return just re-loops and re-checks expiry. */
+            int ms = (deadline && now)
+                         ? ci_poll_ms(timeout_s, last_key, now) : -1;
+            if (pend_len && (ms < 0 || ms > 20))
                 ms = 20;            /* flush the queue next round */
-            if (deadline && now) {
-                unsigned long left = ci_idle_ticks(last_key, now);
-                unsigned long tot = timeout_s * CI_TICKS_PER_SEC;
-                ms = left >= tot ? 0 :
-                     (int)(((tot - left) * 50UL + 2UL) / 3UL);
-            }
             r = poll(pfd, 2, ms);
         }
         if (r < 0) {
@@ -413,8 +475,15 @@ int main(int argc, char **argv)
     }
 
 console_eof:
+    mw_utmp_del();
     if (have_tty)
         (void)tcsetattr(0, TCSANOW, &orig);
+    /* Release the console foreground row (count 0 clears it). */
+    {
+        static unsigned char clear[4];
+
+        (void)maux_syscall(17, clear);
+    }
     (void)kill(pid, SIGHUP);
     {
         int st;

@@ -130,7 +130,8 @@ int maux_kstat_mask(struct maux_kstat_mask *out);
 #define MAUX_CAP_COGS     0x08      /* /lib/drv/cogs.drv is resident */
 #define MAUX_CAP_W5100    0x10      /* /lib/drv/w5100.drv is resident */
 #define MAUX_CAP_NSC      0x20      /* /lib/drv/nsc.drv is resident */
-#define MAUX_CAP_RESERVED 0x40
+#define MAUX_CAP_WPU      0x40      /* A2-1650: a2pico2-wpu $C0nX MMIO math/CRC window answers (sdk/maux/include/wpu.h) */
+#define MAUX_CAP_RESERVED 0x40      /* pre-A2-1650 name for the WPU bit */
 #define MAUX_CAP_RESERVED2 0x80
 
 #define MAUX_HW_SLOTS     8
@@ -138,6 +139,7 @@ int maux_kstat_mask(struct maux_kstat_mask *out);
 #define MAUX_HW_SLOT_COGS  1
 #define MAUX_HW_SLOT_W5100 2
 #define MAUX_HW_SLOT_NSC   3
+#define MAUX_HW_SLOT_WPU   4      /* A2-1650: wpu-rp2350 MMIO window */
 #define MAUX_HW_VER        1
 
 struct maux_kstat_hw {

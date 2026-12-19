@@ -18,6 +18,8 @@
  * (which would link stdio). Exit: the command's status, or 1 refused, 2
  * usage.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -198,6 +200,10 @@ static int resolve_cmd(const char *name, char *path, unsigned cap)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     static char path[WC_PATH_MAX];
     const char *target = "root", *who;
     static struct pwdb_ent cent, tent;

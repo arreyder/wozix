@@ -14,6 +14,8 @@
  * and it leaves the AY in reset.  No stdio: one write(2) for --check and
  * nothing else prints.
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -29,6 +31,10 @@ void chime_delay_ticks(uint16_t ticks)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        (void)write(2, "usage: chime [-q|--quiet] [--check]\n", 36);
+        return 0;
+    }
     static const char present_msg[] = "chime: mockingboard present\n";
     static const char absent_msg[] = "chime: mockingboard absent\n";
     char cmdline[CHIME_CMDLINE_MAX + 1];

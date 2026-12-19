@@ -12,6 +12,8 @@
  * are skipped. `route get` takes the longest-prefix match; like iproute2 it
  * takes an address, not a name (the shared resolver stays out of this binary).
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -96,6 +98,11 @@ static int route_get(const char *arg)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: route [-n] | route get <dest> | route show | "
+          "route add default gw <ip>\n", stderr);
+        return 0;
+    }
     netd_conf c;
     char text[512];
 

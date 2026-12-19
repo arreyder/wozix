@@ -27,7 +27,8 @@ compile only. The LLVM driver links with `--gc-sections`.
 
 | header | contents |
 |---|---|
-| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
+| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, nice (A2-1619), setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
+| `sys/resource.h` | getpriority/setpriority, `PRIO_PROCESS` only (A2-1619: SYS_CRED ops 7/8 of the direct-boot kernel; a nice is -20..+19, inherited by spawn and fork, and sets the process's timeslice; root may set anything, others only their own processes and only up; `<maux.h>` has maux_getpriority/maux_setpriority/maux_nice; other kernels: EINVAL) |
 | `errno.h` | each libc's own numbers, plus ENOTDIR EISDIR EPIPE ECHILD E2BIG ESRCH EPERM ENOTEMPTY ENAMETOOLONG EXDEV EROFS ENOTTY (cc65: 19-32; LLVM-MOS: Linux values). `strerror` knows all of them |
 | `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
 | `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask/chown/lchown (Phase 4b VFS, A2-732; ENOSYS on stock kernels) |
@@ -69,7 +70,17 @@ years 40-99 = 19xx); `st_atime` = `st_mtime`; `st_ctime` = creation time.
 **fstat** uses maux's FDSTAT: tty/device S_IFCHR, pipe S_IFIFO, block
 device S_IFBLK, file S_IFREG with the size from GET_EOF. No times or type.
 
-**mkdir** creates a ProDOS subdirectory (the mode is ignored). **rmdir**
+**mkdir** creates a ProDOS subdirectory (the mode is ignored). It is a
+**ProDOS MLI `CREATE`** call, so it only creates subdirectories on a
+ProDOS volume: on a Minix-root card (`mount` shows `/dev/s7d1 on / type
+minix2`) it does **not** create a Minix directory, and on the read-only
+ProDOS play volume it can report success while the later file write
+fails (A2-684). Do not use it to make a runtime directory. Stage the
+directory in the image, or write a plain file into an already-staged
+directory such as `/var/run` (where `netd` keeps its state); `a2mux`'s
+session rendezvous moved from `/var/run/a2mux/<name>` to a
+`/var/run/a2mux-<name>` file for exactly this reason (A2-1585).
+**rmdir**
 checks that the path is a directory (ENOTDIR) and maps ProDOS's refusal to
 destroy a non-empty directory to ENOTEMPTY. **unlink** = DESTROY (it also
 removes an empty directory; POSIX would refuse). **umask** does nothing

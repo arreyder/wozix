@@ -98,6 +98,7 @@ fi
 unset _a2_preflight _a2_out _a2_scan
 . "$ROOT/scripts/lib/stage-preflight.sh"
 . "$ROOT/scripts/lib/emu-container.sh"
+. "$ROOT/scripts/lib/emu-roms.sh"
 stage_preflight_env "$ROOT" || exit 1
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -170,11 +171,8 @@ stage() {
         [ "$sha" = "$PIN" ] || { echo "  image pin FAIL (expected $PIN)"; exit 1; }
         say "  image pin PASS"
     fi
-    local src=""
-    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
-        [ -d "$c/apple2ee" ] && { src=$c; break; }
-    done
-    [ -n "$src" ] || { echo "test-a2xterm-mame: no MAME ROMs" >&2; exit 1; }
+    local src
+    src=$(a2_mame_roms_require "$ROOT" test-a2xterm-mame) || exit 1
     mkdir -p "$OUT/roms" "$OUT/roms/sliproms/a2ssc" "$OUT/tools" \
         "$ROOT/build/tmp" "$ROOT/build/gocache"
     rm -rf "$OUT/roms/mame"

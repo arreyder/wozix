@@ -29,6 +29,8 @@
 #include <kstat.h>
 #endif
 
+#include <offload.h>
+
 static uint32_t sw_state;
 static uint32_t sw_counter;
 
@@ -88,7 +90,7 @@ int maux_random_bytes(void *buf, unsigned len)
     if (len == 0)
         return 0;
 #ifdef __clang__
-    if (cogs_aq_random_worthwhile(1, len)) {
+    if (maux_offload_enabled() && cogs_aq_random_worthwhile(1, len)) {
         struct maux_kstat_hw hw;
         if (maux_kstat_hw(&hw) == 0 && maux_hw_has(&hw, MAUX_CAP_COGS) &&
             card_random(p, len) == 0)

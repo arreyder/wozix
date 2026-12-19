@@ -2,7 +2,17 @@
  *   netstat [-s]
  * Queries the existing SYS_NET (call 28, patch 0005) read-only operations
  * NETOP_STATS and NETOP_AVAIL plus SYS_KSTAT (patch 0008) IPC pipe stats.
- * Does not initialize, lock, or alter the network stack. */
+ * Does not initialize, lock, or alter the network stack.
+ *
+ * A2-1546: adds -h/--help and the W5100 chip-socket summary. Presence and
+ * slot come from the SYS_KSTAT op-3 hardware map (patch 0039); the four
+ * sockets' mode, status, local port and peer are read through the chip's
+ * indirect registers exactly as w5100ctl does: interrupts are masked, MR
+ * and the address pair are saved and put back, and no register is written
+ * beyond that. A machine without op 3, without the driver, or without the
+ * chip degrades to one explanatory line, never an error. */
+#include "cli_help.h"
+#include "netstat_core.h"
 #include <errno.h>
 #include <kstat.h>
 #include <maux.h>
@@ -14,8 +24,112 @@
 #define NETOP_AVAIL   1
 #define NETOP_STATS   5
 
+/* ---- W5100 chip sockets -------------------------------------------------
+ * The Uthernet II is a WIZnet W5100 behind four slot registers: MR (mode),
+ * the indirect address pair and DR (data). Constant-address access only:
+ * an indexed store to a data port can perform a dummy read and advance the
+ * chip's pointer (w5100ctl's rule, copied here). */
+#define REG(a) (*(volatile unsigned char *)(a))
+#define RDCASE(s,b) case s: switch(reg) { \
+    case 0:return REG(b); case 1:return REG((b)+1); \
+    case 2:return REG((b)+2); default:return REG((b)+3); }
+#define STORE(a) __asm__ volatile("sta " a :: "a"(v) : "memory")
+#define WRCASE(s,a,b,c,d) case s: switch(reg) { \
+    case 0:STORE(a);break; case 1:STORE(b);break; \
+    case 2:STORE(c);break; default:STORE(d);break; } break
+
+static unsigned char rd(unsigned char slot, unsigned char reg)
+{
+    switch (slot) {
+    RDCASE(1,0xC094) RDCASE(2,0xC0A4) RDCASE(3,0xC0B4) RDCASE(4,0xC0C4)
+    RDCASE(5,0xC0D4) RDCASE(6,0xC0E4) RDCASE(7,0xC0F4)
+    default:return 0;
+    }
+}
+
+static __attribute__((noinline)) void wr(unsigned char slot, unsigned char reg,
+                                         unsigned char v)
+{
+    switch (slot) {
+    WRCASE(1,"$C094","$C095","$C096","$C097");
+    WRCASE(2,"$C0A4","$C0A5","$C0A6","$C0A7");
+    WRCASE(3,"$C0B4","$C0B5","$C0B6","$C0B7");
+    WRCASE(4,"$C0C4","$C0C5","$C0C6","$C0C7");
+    WRCASE(5,"$C0D4","$C0D5","$C0D6","$C0D7");
+    WRCASE(6,"$C0E4","$C0E5","$C0E6","$C0E7");
+    WRCASE(7,"$C0F4","$C0F5","$C0F6","$C0F7");
+    }
+}
+
+/* Snapshot all four sockets' register blocks through the indirect bus.
+ * Returns -1 for a slot that cannot hold the chip. */
+static int w5100_snapshot(unsigned char slot, unsigned char out[NS_SOCKETS][NS_SNAP])
+{
+    unsigned char flags, mr, hi, lo, s, i;
+
+    if (slot < 1 || slot > 7)
+        return -1;
+    /* The driver and this tool share MR and the address pair; the kernel is
+     * cooperative, so masking interrupts keeps another task's socket call
+     * from entering it between the save and the restore. */
+    __asm__ volatile("php\n\tpla\n\tsei" : "=a"(flags) :: "cc", "memory");
+    mr = rd(slot, 0) & 0x7f;
+    hi = rd(slot, 1);
+    lo = rd(slot, 2);
+    wr(slot, 0, 3);                 /* indirect bus, address auto-increment */
+    for (s = 0; s < NS_SOCKETS; s++) {
+        wr(slot, 1, s);             /* socket n's block starts at $n00 */
+        wr(slot, 2, 0);
+        for (i = 0; i < NS_SNAP; i++)
+            out[s][i] = rd(slot, 3);
+    }
+    wr(slot, 1, hi);
+    wr(slot, 2, lo);
+    wr(slot, 0, mr);
+    __asm__ volatile("pha\n\tplp" :: "a"(flags) : "cc", "memory");
+    return 0;
+}
+
+static void chip_sockets(void)
+{
+    struct maux_kstat_hw hw;
+    unsigned char snap[NS_SOCKETS][NS_SNAP];
+    unsigned char i;
+    int slot;
+
+    if (maux_kstat_hw(&hw) != 0) {
+        printf("\n%s\n", netstat_chip_absent(NS_ABSENT_NO_OP));
+        return;
+    }
+    if (!maux_hw_has(&hw, MAUX_CAP_W5100)) {
+        printf("\n%s\n", netstat_chip_absent(NS_ABSENT_NO_CHIP));
+        return;
+    }
+    slot = maux_hw_slot_of(&hw, MAUX_HW_SLOT_W5100);
+    if (slot < 1 || slot > 7) {
+        printf("\n%s\n", netstat_chip_absent(NS_ABSENT_NO_SLOT));
+        return;
+    }
+    printf("\nW5100 chip sockets (slot %d):\n", slot);
+    if (w5100_snapshot((unsigned char)slot, snap) != 0) {
+        puts("  snapshot failed");
+        return;
+    }
+    for (i = 0; i < NS_SOCKETS; i++) {
+        char line[64];
+
+        puts(netstat_fmt_sock(i, snap[i], line, sizeof line));
+    }
+}
+
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr,
+                "usage: netstat [-s]\n"
+                "  -s  summary only: skip the local IPC section\n");
+        return 0;
+    }
     unsigned char parm[6];
     unsigned char st[7];
     unsigned char e;
@@ -66,6 +180,8 @@ int main(int argc, char *argv[])
             puts("  line_lock: free (idle)");
         }
     }
+
+    chip_sockets();
 
     if (!summary_only) {
         puts("\nLocal IPC (kernel ring pipes):");

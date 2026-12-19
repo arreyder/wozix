@@ -88,6 +88,7 @@ int faccessat(int dirfd, const char *name, int mode, int flags);
 
 /* processes (common/posixproc.c, common/posixextra.c) */
 pid_t getpid(void);
+int nice(int inc);                /* A2-1619: <maux.h> maux_nice */
 pid_t getppid(void);
 uid_t getuid(void);
 int setuid(uid_t uid);                /* A2-893: root, or one's own */

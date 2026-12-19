@@ -11,6 +11,8 @@
  * kernels; ENOSYS/EPERM/ENOTSUP from chmod(2) is a clean diagnostic.
  * Exit: 0 ok, 1 any file failed, 2 usage.
  */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -25,6 +27,10 @@ static int unsupported(int e)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: chmod mode file...\n");
+        return 0;
+    }
     int i, rc = 0, seen_dashdash = 0;
     const char *mode_spec = (const char *)0;
     int mode_idx = -1;

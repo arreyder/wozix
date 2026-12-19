@@ -12,6 +12,8 @@
  * unused slots are skipped. Exit: 0 some matched, 1 none, 2 usage or no
  * process table. 0 kernel bytes: SYS_PSTAT is the existing ps interface.
  */
+
+#include "cli_help.h"
 #include <string.h>
 #include <unistd.h>
 
@@ -27,6 +29,10 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     static char cmd[96], name[PG_NAME_MAX];
     const char *pat = 0;
     struct maux_pstat probe;

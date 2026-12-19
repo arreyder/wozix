@@ -17,6 +17,14 @@ asm=sdk/maux/llvm-mos/crc16.s
 if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && git cat-file -e "$1:$asm" 2>/dev/null; }; then
     files+=("$asm")
 fi
+# A2-1556: a2xterm.c includes the shared help header (A2-1546), so the
+# copied tree needs it too; older baseline refs do not carry the file.
+head_h=apps/maux/cli_help.h
+if [ "$#" -eq 1 ] && git cat-file -e "$1:$head_h" 2>/dev/null; then
+    files+=("$head_h")
+elif [ "$#" -eq 0 ] && [ -f "$head_h" ]; then
+    files+=("$head_h")
+fi
 if [ "$#" -eq 1 ]; then
     DEFS+=(-DDRAW_BENCH_ANY)
     git archive "$1" "${files[@]}" | tar -x -C "$W"

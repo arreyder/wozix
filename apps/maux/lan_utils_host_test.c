@@ -20,6 +20,7 @@
 
 #include "lanfmt.h"
 #include "cogs_time.h"
+#include "host_tmpdir.h"           /* A2-1698 */
 
 static int checks, fails;
 
@@ -431,10 +432,11 @@ int main(void)
 
     /* ProDOS-legal temp path + clean overwrite of an existing output. */
     {
-        char dir[] = "/tmp/lan-test-XXXXXX";
-        char tpath[80], target[300], got[16];
+        char dir[512];
+        char tpath[640], target[600], got[16];
         FILE *w, *r;
         size_t n;
+        snprintf(dir, sizeof dir, "%s/lan-test-XXXXXX", host_tmpdir());
         check(mkdtemp(dir) != NULL, "mkdtemp for the temp-path test");
         check(lan_temp_path("/usr/log/download.bin", tpath, sizeof tpath) == 0 &&
                   strcmp(tpath, "/usr/log/httpget.tmp") == 0,

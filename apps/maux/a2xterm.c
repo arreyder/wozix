@@ -1,6 +1,7 @@
 /* a2xterm prototype: remote X11 terminal. The guest child runs on a
  * kernel PTY slave (A2-1383: isatty()==1, raw/canonical discipline,
  * kernel ^C/^D); the host mock-X11 build keeps its pipe child. */
+
 #ifdef A2XTERM_HOST
 #define _GNU_SOURCE
 #include "../../scripts/a2xterm-host/shim.h"
@@ -9,6 +10,9 @@
 #include <maux.h>
 #include <net.h>
 #endif
+/* A2-1569: _GNU_SOURCE must precede every system header (the help header
+ * includes <string.h>). */
+#include "cli_help.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +25,28 @@
 #include "pty_relay_core.h"
 #ifndef A2XTERM_HOST                /* guest: PTY slave child (A2-1383) */
 #include <pty.h>
+#endif
+#if !defined(A2XTERM_HOST) && !defined(A2XTERM_USE_LC)
+/* A2-1687: the LC build gets maux_resolve_literal from resolve.c (below,
+ * in the overlay); a plain guest build (the drawing bench) needs the
+ * declaration. Not included above the overlay: that moved 92 B of the
+ * resolver's state into flat .noinit and overflowed the shipped build. */
+#include <resolve.h>
+#endif
+#if !defined(A2XTERM_HOST) && defined(A2XTERM_USE_LC)
+/* A2-1626: the shared chip resolver (A2-1374/A2-1614), compiled into this unit so their code lands in the Language Card overlay
+ * instead of the flat $0800-$BDFF image (the archive members are then never
+ * pulled). Only text moves: rodata (the /etc/hosts and resolv.conf paths the
+ * kernel reads) and BSS stay in flat RAM, which the kernel can always see.
+ * resolve_core.h's static parsers are first defined here, so they go to the
+ * overlay too. Measured (-Oz, LTO): the resolver is +7,239 B of .lc, +816 B
+ * of BSS. The CoGS RESOLVE backend (resolve_cogs.c) is NOT linked: it would
+ * add +2,047 B .lc, +3,070 B flat text and +1,330 B BSS (heap_start $B738,
+ * over the $B700 gate even with the overlay full), so a2xterm resolves via
+ * /etc/hosts -> W5100 DNS and leaves anything else to the a2netgw gateway. */
+#pragma clang section text=".lc.text"
+#include "../../sdk/maux/common/resolve.c"
+#pragma clang section text=""
 #endif
 
 /* A2-1073: cell metrics are read in every drawing loop; clang-only so the
@@ -158,7 +184,10 @@ static XT_LC int draw(struct x11_conn *c,uint32_t w,uint32_t gc,uint32_t bg) {
  * no event can interleave with a reply. On any failure the palette
  * falls back to black/white extremes and monochrome output is
  * unchanged. Cost: 8 request/reply exchanges at startup. */
-static XT_LC void xt_alloc_palette(struct x11_conn *c) {
+/* A2-1626: back in flat RAM (XT_NOINLINE, was XT_LC): with the printf core
+ * gone the flat image has the room, and the overlay needs it for the
+ * resolver. Cold: runs once at startup. */
+static XT_NOINLINE void xt_alloc_palette(struct x11_conn *c) {
     static const unsigned char rgb[8][3]={
         {0,0,0},{205,0,0},{0,205,0},{205,205,0},
         {0,0,238},{205,0,205},{0,205,205},{229,229,229}};
@@ -174,6 +203,10 @@ static XT_LC void xt_alloc_palette(struct x11_conn *c) {
     xt_pal[0]=xt_def_bg; xt_pal[7]=xt_def_fg;
 }
 int main(int argc,char **argv) {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: a2xterm [-d display] [-e command] [-q] [-f font]\n", stderr);
+        return 0;
+    }
     struct x11_conn c; struct net_status st;
     /* Event scratch reuses req[96..127]: child pipe bytes in req are
      * already fed to the grid, and draw() rewrites req afterwards.
@@ -199,7 +232,27 @@ int main(int argc,char **argv) {
             fontname=argv[i];
         else {fputs("usage: a2xterm [-d display] [-e command] [-q] [-f font]\n",stderr); return 2;}
     }
-    if(x11_connect(&c,display,0,0,0,(char *)req,80)) {fprintf(stderr,"a2xterm: %s\n",(char *)req);return 1;}
+#ifndef A2XTERM_HOST
+    /* A2-1626: resolve the display host over the chip (/etc/hosts -> W5100
+     * DNS). A2-1614 measured the flat-linked resolver at +9,566 B against
+     * 1,429 B of heap-gate room; here the resolver's code is in .lc.text (see
+     * the top of this file) and the printf core is gone from the link, so the
+     * flat image shrank. The resolved display lives in req[80..127] (connect
+     * errors use req[0..79]). A name the chip cannot place keeps the gateway
+     * path: net_open falls back to a2netgw, which resolves it host-side. */
+    if(display) {
+        n=xt_display_res(display,maux_resolve_literal,(char *)req+80,48);
+        if(n>0) display=(const char *)req+80;
+        else if(n<0) {
+            /* fputs, not fprintf: the print core is ~4 KiB of this image */
+            fputs("a2xterm: cannot resolve ",stderr); fputs(display,stderr);
+            fputs(" over the chip; trying the gateway\n",stderr);
+        }
+    }
+#endif
+    if(x11_connect(&c,display,0,0,0,(char *)req,80)) {
+        fputs("a2xterm: ",stderr); fputs((char *)req,stderr); fputc('\n',stderr); return 1;
+    }
 #ifdef A2XTERM_HOST
     host_xfd=c.fd;
 #endif

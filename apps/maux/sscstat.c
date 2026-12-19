@@ -19,6 +19,8 @@
  * The register base is the same arithmetic net.c uses for the card's ACIA
  * window; this is a userland read of I/O space, so it costs 0 kernel bytes.
  */
+
+#include "cli_help.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -55,6 +57,10 @@ static int stats_rd(void *ctx, unsigned *irqs, unsigned *overruns, unsigned *dro
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     volatile unsigned char *base;
     struct ssc_probe p;
     char line[80];

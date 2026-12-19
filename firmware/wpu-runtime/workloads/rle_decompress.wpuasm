@@ -1,0 +1,140 @@
+; rle_decompress.wpuasm — decode (count, byte) run pairs (A2-1586/A2-1610).
+;
+; Input: u32 LE compressed length, then that many pair bytes.
+; Output at mem[0..result): expanded payload; result u32 = output length.
+;
+; A2-1610: the compressed copy lives above the 4 KiB input window
+; (scratch at 4096) and the output grows from 0, so every pair is checked
+; first: an expansion that would reach the scratch base traps ERR_BOUNDS
+; instead of silently corrupting the copy.  A compressed length above
+; 4092 traps the same way.  The 12,288-byte ceiling holds the input
+; window, the <=4,092-byte copy and the variable slots above it.
+;
+; Scratch: compressed copy at 4096; rp=8192, wp=8196, count=8200,
+; byte=8204, k=8208, i=8212, clen=8216 (u32 LE each).  The length prefix
+; is copied to a variable first: the output overwrites mem[0..4).
+.module_id 0xA262
+.mem_ceiling 12288
+.stack_ceiling 8
+.fuel 600000
+.caps out_len
+.entry 0
+
+    push 0
+    load32
+    push 4092
+    gt                      ; clen > 4092
+    jnz trap
+    push 0
+    load32
+    push 8216
+    store32                 ; clen = mem[0]
+    push 0
+    push 8212
+    store32                 ; i = 0
+dcopy_loop:
+    push 8212
+    load32
+    push 8216
+    load32
+    lt                      ; i < clen
+    jz dcopy_done
+    push 8212
+    load32
+    push 4
+    add
+    load8                   ; pair byte
+    push 8212
+    load32
+    push 4096
+    add
+    store8                  ; scratch[i] = byte
+    push 8212
+    load32
+    push 1
+    add
+    push 8212
+    store32                 ; i = i + 1
+    jmp dcopy_loop
+dcopy_done:
+    push 0
+    push 8192
+    store32                 ; rp = 0
+    push 0
+    push 8196
+    store32                 ; wp = 0
+decomp_loop:
+    push 8192
+    load32
+    push 8216
+    load32
+    lt                      ; rp < clen
+    jz decomp_done
+    push 8192
+    load32
+    push 4096
+    add
+    load8
+    push 8200
+    store32                 ; count = scratch[rp]
+    push 8192
+    load32
+    push 1
+    add
+    push 4096
+    add
+    load8
+    push 8204
+    store32                 ; byte = scratch[rp + 1]
+    push 8196
+    load32
+    push 8200
+    load32
+    add
+    push 4096
+    gt                      ; wp + count > scratch base
+    jnz trap
+    push 0
+    push 8208
+    store32                 ; k = 0
+expand_loop:
+    push 8208
+    load32
+    push 8200
+    load32
+    lt                      ; k < count
+    jz expand_done
+    push 8204
+    load32
+    push 8196
+    load32
+    store8                  ; mem[wp] = byte
+    push 8196
+    load32
+    push 1
+    add
+    push 8196
+    store32                 ; wp = wp + 1
+    push 8208
+    load32
+    push 1
+    add
+    push 8208
+    store32                 ; k = k + 1
+    jmp expand_loop
+expand_done:
+    push 8192
+    load32
+    push 2
+    add
+    push 8192
+    store32                 ; rp = rp + 2
+    jmp decomp_loop
+trap:
+    push 12288
+    load8                   ; ERR_BOUNDS: output would reach the scratch
+    ret
+decomp_done:
+    push 8196
+    load32
+    ret

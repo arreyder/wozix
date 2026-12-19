@@ -10,6 +10,7 @@
 #ifndef MAUX_LOGFMT_H
 #define MAUX_LOGFMT_H
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,18 +86,37 @@ static inline int lf_parse_pri(const char *s, int *pri)
     return 0;
 }
 
-/* Build the RFC 3164 line into out[cap]. Returns snprintf's length. */
+/* Build the RFC 3164 line into out[cap]. Returns snprintf's length.
+ * A2-1637: `stamp` is an optional preformatted local timestamp ("Dec 18
+ * 05:45:12 ", trailing space included) placed right after the priority,
+ * where RFC 3164 puts it; NULL keeps the timestamp-free wire format. */
+static inline int lf_format_line_at(char *out, unsigned cap, int pri,
+                                    const char *tag, const char *msg,
+                                    const char *stamp)
+{
+    return snprintf(out, cap, "<%d>%s%s %s: %s\n", pri, stamp ? stamp : "",
+                    LF_HOST, tag, msg);
+}
+
 static inline int lf_format_line(char *out, unsigned cap, int pri,
                                  const char *tag, const char *msg)
 {
-    return snprintf(out, cap, "<%d>%s %s: %s\n", pri, LF_HOST, tag, msg);
+    return lf_format_line_at(out, cap, pri, tag, msg, 0);
 }
 
 /* Build the RFC 3164 UDP datagram into out[cap] with NO trailing newline. */
+static inline int lf_format_udp_at(char *out, unsigned cap, int pri,
+                                   const char *tag, const char *msg,
+                                   const char *stamp)
+{
+    return snprintf(out, cap, "<%d>%s%s %s: %s", pri, stamp ? stamp : "",
+                    LF_HOST, tag, msg);
+}
+
 static inline int lf_format_udp(char *out, unsigned cap, int pri,
                                 const char *tag, const char *msg)
 {
-    return snprintf(out, cap, "<%d>%s %s: %s", pri, LF_HOST, tag, msg);
+    return lf_format_udp_at(out, cap, pri, tag, msg, 0);
 }
 
 /* Normalize a -H argument to "host:port", defaulting the port to 514.
@@ -136,8 +156,8 @@ static inline int lf_normalize_hostport(const char *in, char *out, unsigned cap)
 /* Send one fire-and-forget RFC 3164 datagram via net_send_udp. The datagram
  * is truncated safely to 192 - strlen(hostport) - 1 bytes so net_send_udp
  * never overflows one MaxPayload frame. Returns 0, or < 0 (net_send_udp). */
-static inline int lf_send_udp(const char *hostport, int pri, const char *tag,
-                              const char *msg)
+static inline int lf_send_udp_at(const char *hostport, int pri, const char *tag,
+                                 const char *msg, const char *stamp)
 {
     char buf[LF_LINE_MAX];
     unsigned hn = (unsigned)strlen(hostport);
@@ -148,8 +168,14 @@ static inline int lf_send_udp(const char *hostport, int pri, const char *tag,
     cap = LF_UDP_MAX - hn - 1;          /* max datagram bytes */
     if (cap > sizeof buf - 1)
         cap = sizeof buf - 1;
-    lf_format_udp(buf, cap + 1, pri, tag, msg);   /* truncates to cap bytes */
+    lf_format_udp_at(buf, cap + 1, pri, tag, msg, stamp);   /* truncates */
     return net_send_udp(hostport, buf, (unsigned)strlen(buf));
+}
+
+static inline int lf_send_udp(const char *hostport, int pri, const char *tag,
+                              const char *msg)
+{
+    return lf_send_udp_at(hostport, pri, tag, msg, 0);
 }
 
 /* mkdir the leading directory chain of an absolute path (for /usr, /usr/log). */
@@ -177,7 +203,6 @@ static inline void lf_mkparents(const char *file)
 static inline int lf_append_rotate(const char *file, const char *line, long max)
 {
     struct stat st;
-    FILE *f;
     long size = 0;
     long add = (long)strlen(line);
 
@@ -192,31 +217,43 @@ static inline int lf_append_rotate(const char *file, const char *line, long max)
             rename(file, bak);
         }
     }
-    f = fopen(file, "a");
-    if (!f)
-        return -1;
-    fputs(line, f);
-    fclose(f);
-    return 0;
+    {
+        int fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        int n = (int)strlen(line);
+        int w;
+
+        if (fd < 0)
+            return -1;
+        w = (int)write(fd, line, (unsigned)n);
+        close(fd);
+        return w == n ? 0 : -1;
+    }
 }
 
 /* Format + append one message; echo it too when echo != NULL. */
-static inline int lf_log_line(const char *file, long max, int pri,
-                              const char *tag, const char *msg, FILE *echo)
+static inline int lf_log_line_at(const char *file, long max, int pri,
+                                 const char *tag, const char *msg,
+                                 const char *stamp, FILE *echo)
 {
     char line[LF_LINE_MAX];
 
     lf_mkparents(file);
-    if (lf_format_line(line, sizeof line, pri, tag, msg) < 0)
+    if (lf_format_line_at(line, sizeof line, pri, tag, msg, stamp) < 0)
         return -1;
     if (echo)
         fputs(line, echo);
     return lf_append_rotate(file, line, max);
 }
 
+static inline int lf_log_line(const char *file, long max, int pri,
+                              const char *tag, const char *msg, FILE *echo)
+{
+    return lf_log_line_at(file, max, pri, tag, msg, 0, echo);
+}
+
 /* Log every line of in (strips CR/LF) -- the stdin-piping path. */
-static inline int lf_log_stream(FILE *in, const char *file, long max, int pri,
-                                const char *tag, FILE *echo)
+static inline int lf_log_stream_at(FILE *in, const char *file, long max, int pri,
+                                   const char *tag, const char *stamp, FILE *echo)
 {
     char buf[LF_LINE_MAX];
 
@@ -224,44 +261,60 @@ static inline int lf_log_stream(FILE *in, const char *file, long max, int pri,
         size_t n = strlen(buf);
         while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
             buf[--n] = '\0';
-        if (lf_log_line(file, max, pri, tag, buf, echo) < 0)
+        if (lf_log_line_at(file, max, pri, tag, buf, stamp, echo) < 0)
             return -1;
     }
     return 0;
+}
+
+static inline int lf_log_stream(FILE *in, const char *file, long max, int pri,
+                                const char *tag, FILE *echo)
+{
+    return lf_log_stream_at(in, file, max, pri, tag, 0, echo);
 }
 
 /* Print the last nlines lines (nlines <= 0 = all) of file to out, then
  * truncate the file to zero when clear is set. */
 static inline int lf_tail(const char *file, long nlines, int clear, FILE *out)
 {
-    FILE *in = fopen(file, "r");
+    struct stat st;
     char *buf;
     long size, end, i, start = 0, seen = 0;
+    int fd;
 
-    if (!in)
+    if (stat(file, &st) != 0)
         return -1;
-    if (fseek(in, 0, SEEK_END) != 0) {
-        fclose(in);
+    size = (long)st.st_size;
+    if (size < 0)
         return -1;
-    }
-    size = ftell(in);
-    if (size < 0) {
-        fclose(in);
+    fd = open(file, O_RDONLY);
+    if (fd < 0)
         return -1;
-    }
-    fseek(in, 0, SEEK_SET);
     buf = (char *)malloc((size_t)size + 1);
     if (!buf) {
-        fclose(in);
+        close(fd);
         return -1;
     }
     if (size > 0) {
-        size_t got = fread(buf, 1, (size_t)size, in);
-        if ((long)got < size)
-            size = (long)got;
+        long got = 0;
+
+        while (got < size) {
+            int r = (int)read(fd, buf + got, (unsigned long)(size - got));
+
+            if (r < 0) {
+                free(buf);
+                close(fd);
+                return -1;
+            }
+            if (r == 0)
+                break;
+            got += r;
+        }
+        if (got < size)
+            size = got;
     }
+    close(fd);
     buf[size] = '\0';
-    fclose(in);
 
     end = size;
     if (end > 0 && buf[end - 1] == '\n')

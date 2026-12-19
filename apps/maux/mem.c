@@ -8,6 +8,8 @@
  * kernel's, as a monitor would see it; -b names a RamWorks bank (a process's
  * bank is its pid). $D000-$FFFF shows whatever is banked in at the time.
  * The rules for what may be touched are in mem_core.h. */
+
+#include "cli_help.h"
 #include <unistd.h>
 
 #include <kstat.h>
@@ -122,6 +124,11 @@ static int machine(unsigned *banks)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "\nusage: mem [-b bank] [--io] ADDR [LEN] | "
+                   "peek ... ADDR | poke -w ... ADDR BYTE...\n");
+        return 0;
+    }
     static struct mem_req r;
     unsigned banks, i;
     const char *bad = mem_parse(argc, argv, &r);

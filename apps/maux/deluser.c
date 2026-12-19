@@ -9,6 +9,8 @@
  * Installed 0700 (root's tool); run it through doas. Exit: 0 ok, 1 refused
  * or a home that could not be removed, 2 usage.
  */
+
+#include "cli_help.h"
 #include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -71,6 +73,10 @@ static int ud_rmtree(const char *path, int depth)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     struct pwdb_ent e;
     const char *name = 0;
     int rmhome = 0, i, r;

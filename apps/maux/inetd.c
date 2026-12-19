@@ -28,7 +28,10 @@
  * scopes connections by req.Pid), so no extra child banks are needed for the
  * bridge; the child owns nothing on the gateway.
  */
+
+#include "cli_help.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <maux.h>
 #include <net.h>
 #include <signal.h>
@@ -40,8 +43,10 @@
 #include <unistd.h>
 
 #include "inetd_conf.h"
+#include "rc_login.h"          /* LOGIN_REQUIRED (A2-1616) */
 #include "telnetd_iac.h"
 #include "pty_relay_core.h"
+#include "utmp.h"              /* the telnet session record (A2-1616) */
 #ifndef INETD_HOST_TEST                /* the A2-1293 host bridge test drives pipes */
 #include <pty.h>
 #endif
@@ -154,11 +159,84 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
     return m;
 }
 
+/* A2-1531: the kernel PTY has no hangup: closing the master turns the
+ * slave's reads into EOF, but a child that never reads again (a shell
+ * waiting on a foreground job, a job that ignores EOF) outlives the
+ * session, and the old blocking waitpid() kept the accept loop away
+ * from the port for ever. Let the child go on its own for a moment
+ * (a slurping pipe child may still be evaluating its EOF batch), then
+ * SIGTERM, then SIGKILL on a deadline: no child that ignores EOF (or
+ * TERM) can hold the listener down. */
+#define INETD_GRACE_TICKS 2             /* ~1/30 s to leave by itself */
+#define INETD_REAP_TICKS 30             /* ~1/2 s before SIGKILL */
+static void child_terminate(pid_t pid)
+{
+    unsigned long start = (unsigned long)clock();
+    int st, termed = 0;
+
+    for (;;) {
+        unsigned long now;
+        pid_t w = waitpid(pid, &st, WNOHANG);
+
+        if (w == pid || (w < 0 && errno != EINTR))
+            break;                      /* exited on its own, reaped */
+        now = (unsigned long)clock();
+        if (!termed && (long)(now - (start + INETD_GRACE_TICKS)) >= 0) {
+            (void)kill(pid, SIGTERM);
+            termed = 1;
+        }
+        if ((long)(now - (start + INETD_REAP_TICKS)) >= 0) {
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
+        maux_poll(0, now + 1UL);        /* one tick */
+    }
+}
+
+/* A2-1531: after an abrupt peer FIN/RST the W5100 socket that held the
+ * session can still be CLOSING when the chip listener is re-armed; the
+ * driver's OPEN then fails R_STATE (sock-abi.md "OPEN checks the initial
+ * state"), which used to kill the daemon and leave port 23 dead until a
+ * manual restart. A brief bounded retry spans the settle. */
+static int relisten(unsigned port)
+{
+    int tries;
+
+    for (tries = 0; tries < 16; ++tries) {
+        int id = net_listen(port, NULL);
+
+        if (id >= 0)
+            return id;
+        maux_poll(0, (unsigned long)clock() + 1UL);  /* one tick */
+    }
+    return -1;
+}
+
 /* A2-1383: telnet services run on a kernel PTY slave (isatty() == 1,
  * 80x24, canonical/raw discipline, kernel ^C/^D) instead of pipes, so
  * vi/top/less/stty/passwd see a real terminal. Non-telnet services
  * (httpd and friends) keep pipes -- line discipline would corrupt
  * their byte stream. INETD_HOST_TEST keeps the A2-1293 pipe bridge. */
+/* A2-1616: LOGIN_REQUIRED=YES gates a telnet session through /bin/login.
+ * Only a service whose program is the shell is replaced -- an admin who
+ * configured telnetd or another daemon keeps it. */
+#ifndef INETD_HOST_TEST
+static int telnet_login_gated(const struct inetd_service *svc)
+{
+    const char *base = svc->prog;
+    const char *s = base;
+
+    while (*s)
+        if (*s++ == '/')
+            base = s;
+    if (strcmp(base, "msh") != 0 && strcmp(base, "msh.real") != 0)
+        return 0;
+    return rl_login_required();
+}
+#endif
+
 static void serve(int conn, const struct inetd_service *svc)
 {
     int to_child[2], from_child[2];
@@ -172,6 +250,9 @@ static void serve(int conn, const struct inetd_service *svc)
     pid_t pid;
     int i, telnet = is_telnet(svc);
     int out_cr = 0;                     /* untext: last byte was a line end */
+    int utmp_on = 0;                    /* telnet session record is live */
+    char utmp_line[UT_LINE];            /* "ptysN" */
+    const char *utmp_path = 0;          /* where it was written */
 
     memset(&pr, 0, sizeof pr);
 #ifndef INETD_HOST_TEST
@@ -185,29 +266,74 @@ static void serve(int conn, const struct inetd_service *svc)
             goto close_conn;
         }
         rd_fd = wr_fd;                  /* one master fd, read+write */
-        /* The slave is a tty, so the pipe workaround "-i" (msh would
-         * otherwise slurp a pipe to EOF) is dropped: without it msh
-         * stages raw mode itself and registers its fg jobs, which is
-         * what makes kernel ^C reach the running job. */
+        ut_pty_line(utmp_line, pty_idx);
         {
             int na = 0;
+            const char *prog = svc->prog;
 
-            for (i = 0; i < svc->nargs; ++i)
-                if (strcmp(svc->args[i], "-i") != 0)
-                    argv[na++] = (char *)svc->args[i];
+            if (telnet_login_gated(svc)) {
+                /* A2-1616: record the line so login names it, then run
+                 * login on the session's PTY instead of the shell. */
+                prog = "/bin/login";
+                argv[na++] = (char *)prog;
+                argv[na++] = (char *)"-r";
+                argv[na++] = (char *)"-l";
+                argv[na++] = utmp_line;
+            } else {
+                /* The slave is a tty, so the pipe workaround "-i" (msh
+                 * would otherwise slurp a pipe to EOF) is dropped:
+                 * without it msh stages raw mode itself and registers
+                 * its fg jobs, which is what makes kernel ^C reach the
+                 * running job. */
+                for (i = 0; i < svc->nargs; ++i)
+                    if (strcmp(svc->args[i], "-i") != 0)
+                        argv[na++] = (char *)svc->args[i];
+            }
             argv[na] = 0;
+            actions[0] = MAUX_FDACT_DUP; actions[1] = 0; actions[2] = (unsigned char)slave;
+            actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = (unsigned char)slave;
+            actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = (unsigned char)slave;
+            actions[9] = MAUX_FDACT_END; actions[10] = 0;
+            /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
+            pid = maux_spawn(prog, argv, actions, maux_environ);
         }
-        actions[0] = MAUX_FDACT_DUP; actions[1] = 0; actions[2] = (unsigned char)slave;
-        actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = (unsigned char)slave;
-        actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = (unsigned char)slave;
-        actions[9] = MAUX_FDACT_END; actions[10] = 0;
-        /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
-        pid = maux_spawn(svc->prog, argv, actions, maux_environ);
         close(slave);
         if (pid < 0) {
             close(wr_fd);
             fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
             goto close_conn;
+        }
+        /* A2-1616: the session's utmp record, so who/w list the telnet
+         * line (ptysN) while it is live.  login rewrites it with the
+         * real user when LOGIN_REQUIRED gated the session. */
+        {
+            struct utmp_ent e;
+            const char *user = getenv("USER");
+            unsigned n;
+
+            if (!user || !*user)
+                user = "root";
+            memset(&e, 0, sizeof e);
+            e.type = UT_USER;
+            e.pid = (unsigned char)pid;
+            e.getty = (unsigned char)getpid();
+            /* memset above pads the fields; keep the strncpy helper out of
+             * a tool whose whole image has ~1.4 KB of room. */
+            n = (unsigned)strlen(utmp_line);
+            if (n >= UT_LINE)
+                n = UT_LINE - 1;
+            memcpy(e.line, utmp_line, n);
+            n = (unsigned)strlen(user);
+            if (n >= UT_NAME)
+                n = UT_NAME - 1;
+            memcpy(e.user, user, n);
+            /* 0 = "no clock": who/w print --:-- (wc_clock).  time()
+             * drags the whole ProDOS-date module into a tool with ~5 KB
+             * of total headroom; login rewrites the record with the real
+             * time whenever LOGIN_REQUIRED gates the session. */
+            e.login = 0;
+            utmp_path = ut_append(&e);
+            utmp_on = 1;
         }
         goto spawned;
     }
@@ -341,14 +467,15 @@ spawned:
         }
     }
 session_end:
+    if (utmp_on && utmp_path)
+        ut_drop(utmp_path, utmp_line);          /* no stale telnet record */
     if (pty_active)
         close(wr_fd);                   /* the master; slave is the child's */
     else {
         close(to_child[1]);
         close(from_child[0]);
     }
-    while (waitpid(pid, 0, 0) < 0 && errno == EINTR) {
-    }
+    child_terminate(pid);               /* A2-1531: no unbounded waitpid */
 close_conn:
     net_set_conn((unsigned)conn);
     net_close();
@@ -356,11 +483,18 @@ close_conn:
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd]\n");
+        return 0;
+    }
     const char *conf = "/etc/inetd.conf";
     int once = 0, i, bound = 0, want = AUTO;
-    struct inetd_conf cfg;
+    /* A2-1616: static, not a 816-byte soft-stack frame -- the session utmp
+     * record and LOGIN_REQUIRED scan leave inetd ~1.4 KB of room below
+     * $BF00, and check-tool-stack wants frame + 256. */
+    static struct inetd_conf cfg;
     const char *err = 0;
-    FILE *f;
+    int fd;
     static char text[INETD_CONF_TEXT_MAX];
     size_t n;
 
@@ -378,13 +512,26 @@ int main(int argc, char *argv[])
             return 1;
         }
     }
-    f = fopen(conf, "r");
-    if (!f) {
+    /* A2-1643: open/read, not fopen -- fopen mallocs a FILE + buffer, and
+     * the folded image leaves __heap_start at or past the 2 KiB soft-stack
+     * reserve, so malloc had no heap: fopen failed and inetd exited at
+     * boot (no port-23 listener). inetd now allocates nothing. */
+    fd = open(conf, O_RDONLY);
+    if (fd < 0) {
         fprintf(stderr, "inetd: cannot read %s\n", conf);
         return 1;
     }
-    n = fread(text, 1, sizeof text - 1, f);
-    fclose(f);
+    n = 0;
+    for (;;) {
+        ssize_t r = read(fd, text + n, sizeof text - 1 - n);
+
+        if (r <= 0)
+            break;
+        n += (size_t)r;
+        if (n >= sizeof text - 1)
+            break;
+    }
+    close(fd);
     text[n] = '\0';
     if (inetd_parse(text, &cfg, &err) != 0) {
         fprintf(stderr, "inetd: %s: %s\n", conf, err ? err : "parse error");
@@ -461,7 +608,7 @@ int main(int argc, char *argv[])
                     if (once || stop)
                         goto done;
                     if (chip) {
-                        listeners[i] = net_listen(cfg.svc[i].port, NULL);
+                        listeners[i] = relisten(cfg.svc[i].port);
                         if (listeners[i] < 0) {
                             fprintf(stderr, "inetd: cannot reopen port %u\n", cfg.svc[i].port);
                             return 1;

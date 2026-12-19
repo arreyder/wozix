@@ -3,6 +3,8 @@
  * Installed alongside stock /bin/ps. Reports PID, PPID, STAT, BANK, BRK(KiB),
  * open FDs, measured CPU TIME (mm:ss.t), %CPU, optional WCHAN (-l), and CMD.
  * Falls back cleanly to SYS_PSTAT on kernels without patch 0008. */
+
+#include "cli_help.h"
 #include <kstat.h>
 #include <stdio.h>
 #include <string.h>
@@ -32,6 +34,10 @@ static void fmt_time(unsigned long ticks, char *buf)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: ups [-a|-e] [-l]\n");
+        return 0;
+    }
     struct maux_kstat_sys ks;
     struct maux_kstat_proc kp;
     struct maux_pstat ps;

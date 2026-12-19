@@ -132,8 +132,6 @@ static void test_deadline(void)
     check(ci_expired(300, base, base + 300UL * 60UL), "due exactly at deadline");
     check(ci_expired(2, base, base + 120UL), "due after 2 s");
     check(!ci_expired(0, base, base + 86400UL * 60UL * 4UL), "0 never due");
-    check(ci_poll_ms(300, base, base) == 300000, "poll budget is the full timeout");
-    check(ci_poll_ms(300, base, base + 60UL) == 299000, "poll budget ticks down");
     check(ci_poll_ms(300, base, base + 300UL * 60UL) == 0, "poll budget 0 when due");
     check(ci_poll_ms(0, base, base) == -1, "disabled: no poll budget");
     /* Tick wrap: activity just before the 32-bit wrap, now just after. */
@@ -142,6 +140,51 @@ static void test_deadline(void)
           "absolute deadline wraps masked to 32 bits");
     check(ci_expired(2, 0xFFFFFFF0UL, 200UL), "deadline survives tick wrap");
     check(!ci_expired(300, 0xFFFFFFF0UL, 200UL), "long timeout not due across wrap");
+}
+
+/* P1-MSHWRAP-16BIT-POLL-OVERFLOW: on the 16-bit guest int, the old
+ * 300000 ms budget narrowed to -27680 and poll() blocked forever.
+ * ci_poll_ms must stay int16_t-safe for the production defaults. */
+static void test_poll_ms(void)
+{
+    unsigned long base = 100000UL;
+    unsigned long t;
+    static const unsigned long prods[] = { 300UL, 600UL, 3600UL };
+    unsigned i;
+
+    for (i = 0; i < sizeof prods / sizeof prods[0]; ++i) {
+        int16_t ms = ci_poll_ms(prods[i], base, base);
+        check(ms >= 0 && ms <= 30000, "production default stays in [0,30000]");
+        check(ms == 30000, "production default clamps to 30000 at t=0");
+    }
+    check(ci_poll_ms(300, base, base + 270UL * 60UL) == 30000,
+          "300 s: 30 s left is exactly the clamp");
+    check(ci_poll_ms(300, base, base + 285UL * 60UL) == 15000,
+          "300 s: 15 s left passes through");
+    check(ci_poll_ms(600, base, base + 555UL * 60UL) == 30000,
+          "600 s: 45 s left clamps");
+    check(ci_poll_ms(600, base, base + 585UL * 60UL) == 15000,
+          "600 s: 15 s left passes through");
+    check(ci_poll_ms(3600, base, base + 3585UL * 60UL) == 15000,
+          "3600 s: 15 s left passes through");
+    check(ci_poll_ms(3600, base, base + 3600UL * 60UL) == 0,
+          "3600 s: due is 0");
+    /* Boundaries around the clamp. */
+    check(ci_poll_ms(29, base, base) == 29000, "29 s under the clamp");
+    check(ci_poll_ms(30, base, base) == 30000, "30 s exactly the clamp");
+    check(ci_poll_ms(31, base, base) == 30000, "31 s clamps");
+    check(ci_poll_ms(1, base, base) == 1000, "1 s");
+    check(ci_poll_ms(2, base, base + 1UL) == 1984, "2 s minus 1 tick rounds up");
+    check(ci_poll_ms(86400, base, base) == 30000, "one day clamps, no overflow");
+    check(ci_poll_ms(86400, base, base + 86400UL * 60UL - 60UL) == 1000,
+          "one day: last second");
+    /* Sweep: never negative, never above the clamp, for any elapsed. */
+    for (t = 0; t <= 3600UL * 60UL; t += 997UL) {
+        int16_t ms = ci_poll_ms(3600, base, base + t);
+        check(ms >= 0 && ms <= 30000, "3600 s sweep stays int16_t-safe");
+    }
+    check(sizeof(ci_poll_ms(300, base, base)) == sizeof(int16_t),
+          "ci_poll_ms returns int16_t");
 }
 
 static void test_should_blank(void)
@@ -176,6 +219,7 @@ int main(void)
     test_scan();
     test_kind();
     test_deadline();
+    test_poll_ms();
     test_should_blank();
     printf("crtidle_host_test: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;

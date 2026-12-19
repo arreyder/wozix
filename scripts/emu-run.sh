@@ -82,6 +82,37 @@ if [[ -n $expect_sha ]]; then
   fi
   echo "emu-run: sha256 preflight PASS $actual_sha"
 fi
+# CB-11 (A2-1582): resolve/validate the romset BEFORE wiping $out or
+# launching Docker.  A worktree's `$(dirname "$ROOT")` is the worktrees
+# directory, so the old implicit default lost the shared wozix
+# set and MAME failed after the container had started.  An explicitly set
+# MAME_ROMPATH/A2_MAME_ROMS is validated fail-fast; otherwise a usable
+# shared set is adopted when one exists (a real run with no set at all is
+# still refused before Docker).
+. "$ROOT/scripts/lib/emu-roms.sh"
+if [[ -n ${MAME_ROMPATH:-} || -n ${A2_MAME_ROMS:-} ]]; then
+  if [[ -z ${MAME_ROMPATH:-} ]]; then
+    MAME_ROMPATH=$(a2_mame_roms_require "$ROOT" emu-run) || exit 2
+  fi
+  rom_ok=0
+  while IFS= read -r _entry; do
+    [[ -n $_entry ]] || continue
+    _dir=$_entry
+    [[ $_dir = /* ]] || _dir=$ROOT/$_dir
+    [[ -f $_dir/$driver/342-0303-a.e8 ]] && rom_ok=1
+  done < <(printf '%s\n' "$MAME_ROMPATH" | tr ';' '\n')
+  if ((!rom_ok)); then
+    echo "emu-run: MAME_ROMPATH '$MAME_ROMPATH' has no usable $driver romset under $ROOT (need $driver/342-0303-a.e8; CB-11: set A2_MAME_ROMS or stage a set under build/roms/mame)" >&2
+    exit 2
+  fi
+  export MAME_ROMPATH
+elif romdir=$(a2_mame_roms_dir "$ROOT"); then
+  MAME_ROMPATH=$(realpath --relative-to="$ROOT" "$romdir")
+  export MAME_ROMPATH
+elif ((!preflight_only)); then
+  echo "emu-run: no usable $driver romset found (CB-11); set A2_MAME_ROMS or stage a set under build/roms/mame; candidates: $ROOT/roms/mame, $ROOT/build/roms/mame, the shared wozix/roms/mame" >&2
+  exit 2
+fi
 ((preflight_only)) && exit 0
 
 rm -rf "$out"

@@ -312,6 +312,72 @@ int main(void)
     check(maux_resolve("gw.test", &a) == -1 && gw_calls == 0,
           "gateway: disabled by the caller, the resolver fails closed");
 
+    printf("== client helper: maux_resolve_literal (A2-1614) ==\n");
+
+    /* The tools' bridge to the chip transports: a literal must be copied with
+     * no I/O at all, a name must resolve over the chip (hosts, then DNS), and
+     * a name that does not resolve must fail closed -- never 0.0.0.0, never a
+     * partial write, and never a single frame on the SSC gateway. */
+    {
+        char out[32];
+
+        reset_io();
+        maux_resolve_set_gateway(1);
+        maux_resolve_set_chip_backend(NULL);
+        memset(out, 'X', sizeof out);
+        check(maux_resolve_literal("1.2.3.4", out, sizeof out) == 0 &&
+              strcmp(out, "1.2.3.4") == 0 &&
+              udp_opens == 0 && cogs_calls == 0 && gw_calls == 0,
+              "literal: the client helper copies the dotted quad, no I/O");
+
+        reset_io();
+        check(maux_resolve_literal("host.test", out, sizeof out) == 0 &&
+              strcmp(out, "203.0.113.3") == 0 &&
+              udp_opens == 0 && cogs_calls == 0 && gw_calls == 0,
+              "hosts: the client helper takes /etc/hosts before any wire call");
+
+        reset_io();
+        maux_resolve_set_chip_backend(NULL);
+        check(maux_resolve_literal("fall.test", out, sizeof out) == 0 &&
+              strcmp(out, "203.0.113.7") == 0 &&
+              udp_opens == 1 && cogs_calls == 0,
+              "resolver: the client helper lands the chip DNS A answer");
+
+        /* The resolver's last chip step: with the W5100 gone, the installed
+         * CoGS backend answers and the SSC is still untouched. */
+        reset_io();
+        maux_resolve_set_chip_backend(fake_cogs);
+        udp_open_errno = ENODEV;
+        check(maux_resolve_literal("cogs.test", out, sizeof out) == 0 &&
+              strcmp(out, "203.0.113.4") == 0 &&
+              cogs_calls == 1 && gw_calls == 0,
+              "resolver: the client helper lands the CoGS backend answer");
+
+        reset_io();
+        maux_resolve_set_chip_backend(NULL);
+        udp_open_errno = ENODEV;
+        memset(out, 'X', sizeof out);
+        errno = 0;
+        check(maux_resolve_literal("nothing.test", out, sizeof out) == -1 &&
+              errno != 0 && out[0] == 'X',
+              "unresolved: the client helper fails closed and writes nothing");
+
+        /* The A2-1253 property: even with the gateway enabled, this helper is
+         * chip-only, so telnet can resolve a name without ever touching the
+         * SSC that carries a getty. */
+        reset_io();
+        maux_resolve_set_gateway(1);
+        udp_open_errno = ENODEV;
+        check(maux_resolve_literal("nothing.test", out, sizeof out) == -1 &&
+              gw_calls == 0,
+              "chip-only: the SSC gateway is never a client-helper step");
+
+        reset_io();
+        check(maux_resolve_literal("1.2.3.4", out, 8) == -1 && errno == EINVAL &&
+              out[0] == 'X',
+              "caps: a buffer under MAUX_RESOLVE_LITERAL_MAX is refused");
+    }
+
     printf("resolve fallback host test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

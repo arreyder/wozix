@@ -10,6 +10,8 @@
  *   n                  : repeat last search
  *   q                  : quit
  * When stdout is not a tty (e.g. piped), passes input straight through. */
+
+#include "cli_help.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <regex.h>
@@ -216,6 +218,10 @@ static int search_from(const char *pat, size_t start, size_t *found)
 
 int main(int argc, char *argv[])
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: less [-N] [-e] [file]\n");
+        return 0;
+    }
     int c, fd = 0, ttyfd = 0;
     const char *name = "(stdin)";
     struct winsize ws;

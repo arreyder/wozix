@@ -12,6 +12,8 @@
  * kernel bytes (held at zero by the Phase C budget), so this tool is the
  * userland equivalent -- `rand -s` is the entropy seed for /etc/rc.
  */
+
+#include "cli_help.h"
 #include <string.h>
 #include <unistd.h>
 
@@ -28,6 +30,10 @@ static int usage(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        usage();
+        return 0;
+    }
     static unsigned char buf[256];
     static char line[2 * sizeof buf + 1];
     unsigned long count = 16;

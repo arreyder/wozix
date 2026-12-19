@@ -44,8 +44,10 @@ static int color_gate_term_ansi(const char *term)
     return 0;
 }
 
-/* Resolve a mode: `tty` is isatty(1), `no_color` is NO_COLOR presence. */
-static int color_gate_on(int mode, int tty, const char *term, int no_color)
+/* Resolve a mode: `tty` is isatty(1), `no_color` is NO_COLOR presence.
+ * A2-1569: unused in host test TUs that include this header without a
+ * caller; the attribute has no codegen effect. */
+static __attribute__((unused)) int color_gate_on(int mode, int tty, const char *term, int no_color)
 {
     if (mode == COLOR_NEVER)
         return 0;

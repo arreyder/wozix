@@ -10,6 +10,8 @@
  * tool only speaks the wire and formats. The root is always mounted and
  * never unmounted. Exit: 0 ok, 1 failed, 2 usage.
  */
+
+#include "cli_help.h"
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -145,6 +147,10 @@ static int mount_all(void)
 
 int main(int argc, char **argv)
 {
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: mount [-a] [-t minix2] <dev> <dir>\n");
+        return 0;
+    }
     boot_slot();
     if (argc == 1) {
         unsigned i;

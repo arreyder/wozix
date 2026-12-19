@@ -24,8 +24,14 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"
 . "$ROOT/scripts/lib/emu-container.sh"
+. "$ROOT/scripts/lib/emu-roms.sh"
 stage_preflight_env "$ROOT" || exit 1
 export PYTHONDONTWRITEBYTECODE=1
+
+# HF-03 (A2-1580): MAME_ROMPATH must be repo-root-relative (emu-run.sh
+# mounts $ROOT at /work); derive it from --out instead of assuming the
+# default build/a2942-mame staging path.
+rel() { printf '%s' "${1#$ROOT/}"; }
 
 PLAY="~/wozix/play-maux.sh"
 IMG=""
@@ -83,18 +89,15 @@ stage() {
     fi
     printf '%s\n' "$sha" > "$OUT/promoted-sha.txt"
 
-    local src=""
-    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
-        [ -d "$c/apple2ee" ] && { src=$c; break; }
-    done
-    [ -n "$src" ] || { echo "test-a2942-mame: no MAME ROMs" >&2; exit 1; }
+    local src
+    src=$(a2_mame_roms_require "$ROOT" test-a2942-mame) || exit 1
     mkdir -p "$OUT/roms" "$OUT/roms/sliproms/a2ssc" "$OUT/tools" "$ROOT/build/tmp" "$ROOT/build/gocache"
     rm -rf "$OUT/roms/mame"
     cp -a "$src" "$OUT/roms/mame"
     A2SCREEN_FONT=$(ls "$OUT"/roms/mame/apple2ee/*.chr 2>/dev/null | head -1 || true)
     [ -n "$A2SCREEN_FONT" ] && [ -f "$A2SCREEN_FONT" ] || { echo "no video ROM under $OUT/roms/mame/apple2ee" >&2; exit 1; }
     python3 -c 'b=bytearray(2048); b[0x705],b[0x707],b[0x70b],b[0x70c]=0x38,0x18,0x01,0x31; open("'"$OUT"'/roms/sliproms/a2ssc/341-0065-a.bin","wb").write(b)'
-    export MAME_ROMPATH="build/a2942-mame/roms/mame;build/a2942-mame/roms/sliproms"
+    export MAME_ROMPATH="$(rel "$OUT")/roms/mame;$(rel "$OUT")/roms/sliproms"
     [ -x "$A2SCREEN" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2SCREEN" ./cmd/a2screen
     [ -x "$A2M" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2M" ./cmd/a2minix
     say "  roms staged at $OUT/roms; a2screen + a2minix ready"

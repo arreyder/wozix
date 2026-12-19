@@ -1,0 +1,86 @@
+From e5da4369604fa6a077380ce5f9846f3df052248d Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 18 Dec 2026 12:00:00 -0600
+Subject: [PATCH] A2-1682: claim the console drain atomically so the tick cannot cook under a reader
+
+A2-1612 set VC_CK_BUSY only around TTY_COOK1, so TTY_POLL's
+process-context caller (TTY_READ's :poll) and the tick could both pass
+the flag check before either set it.  The tick then cooked a line, the
+reader resumed at :more/:cook, cooked the next ring key over it, and
+VC_INBUF kept only the second -- one keystroke gone.  Under the
+tty2-login load that is the boot suite's write/wall `w` (w2 read
+`wr=0\rl=0\rwn=1`) and the mesg lines behind it; the wrapper's own
+read log shows the byte never arriving.
+
+The flag now covers the WHOLE drain, and the check that claims it runs
+under sei so the two contexts see one owner.  Every drain exit clears
+it: the line-pending return, the empty-ring cursor paint, and the
+cook loop's own exits.  TTY_KEYIN still runs first and unconditionally,
+so the tick keeps capturing keys while a reader drains.
+
+Gates: check-kernel-budget (561 B flat free), check-banked-kernel-abi,
+the boot suite's write/wall/mesg, and the console/tty host tests.
+---
+diff --git a/src/kernel/tty3.s b/src/kernel/tty3.s
+index f995cb6..fb90c74 100644
+--- a/src/kernel/tty3.s
++++ b/src/kernel/tty3.s
+@@ -557,32 +557,47 @@ TTY_POLL
+                                           ;latch holds one key
+                                           ;whatever the cooked
+                                           ;state below decides
+-            lda   VC_RD_BUSY              ;A2-1612: a reader is
+-            bne   :rdbusy                 ;mid-copy, or a cook
+-            lda   VC_CK_BUSY              ;is mid-flight: the
+-            bne   :rdbusy                 ;key is captured but
+-            lda   TTY_WR_BUSY             ;the cook must wait --
+-            beq   :drain                  ;re-entering it would
+-:rdbusy     rts                           ;lose the nested key
++*-- A2-1682: the WHOLE drain is one critical section, and the
++*-- check that claims it is atomic.  A2-1612 set VC_CK_BUSY only
++*-- around TTY_COOK1, so the tick could still preempt the
++*-- process-context poll (TTY_READ's :poll) between the :drain
++*-- check and :cook: the tick cooked a line, the reader resumed,
++*-- cooked the next key over it and VC_INBUF kept only the
++*-- second -- one keystroke gone (the boot suite's write/wall
++*-- `w`, the mesg lines behind it).  The flag now covers the
++*-- drain and is claimed under sei so both contexts see one
++*-- owner; every exit clears it.
++            php
++            sei
++            lda   VC_RD_BUSY              ;a reader is mid-copy?
++            bne   :busyplp
++            lda   VC_CK_BUSY              ;another poll mid-drain?
++            bne   :busyplp
++            lda   TTY_WR_BUSY             ;a write's island?
++            bne   :busyplp
++            lda   #1
++            sta   VC_CK_BUSY
++            plp
+ * -- Drain: cook ring keys until a line completes or the ring
+ * -- empties. One-key-per-poll made delivery tick-bound (~60
+ * -- keys/s) and a scripted typist outran it.
+ :drain      lda   VC_IN_POS
+             cmp   VC_IN_LEN
+             bcs   :more
++            stz   VC_CK_BUSY
+             rts                           ;line pending: keys
+                                           ;wait in the ring
+ :more       ldx   VC_RAW_HD
+             cpx   VC_RAW_TL
+             bne   :cook
++            stz   VC_CK_BUSY
+             jmp   TTY_CRSR_SHOW           ;ring empty: idle at
+                                           ;the prompt -- keep
+                                           ;the cursor painted
+-:cook       lda   #1
+-            sta   VC_CK_BUSY              ;A2-1612: the cook is
+-            jsr   TTY_COOK1               ;not re-entrant -- see
+-            stz   VC_CK_BUSY              ;the declaration
++:cook       jsr   TTY_COOK1
+             bra   :drain
++:busyplp    plp
++            rts
+ 
+ TTY_COOK1
+             jsr   TTY_CRSR_SHOW

@@ -1,0 +1,46 @@
+# Drive-4 boot 1 smoke template (from A2-1547): ramtest/ed/msh/VFS/df/mount/mshwrap/
+ramtest > /root/a2boot1-ram 2>&1
+echo RA=$? >> /root/a2boot1-s
+printf 'a\nED-OK\n.\nw /tmp/a2boot1-ed.txt\nq\n' | ed -s > /root/a2boot1-ed 2>&1
+echo ED=$? >> /root/a2boot1-s
+cat /tmp/a2boot1-ed.txt >> /root/a2boot1-ed 2>&1
+uname -a > /root/a2boot1-uname 2>&1
+echo UN=$? >> /root/a2boot1-s
+df > /root/a2boot1-df 2>&1
+echo DF=$? >> /root/a2boot1-s
+mount > /root/a2boot1-mount 2>&1
+echo MN=$? >> /root/a2boot1-s
+echo A2BOOT1-VFS > /root/a2boot1-vfs
+echo VW=$? >> /root/a2boot1-s
+cat /root/a2boot1-vfs > /root/a2boot1-vfsread 2>&1
+echo VR=$? >> /root/a2boot1-s
+rm /root/a2boot1-vfs
+echo VX=$? >> /root/a2boot1-s
+lsx / > /root/a2boot1-lsx 2>&1
+echo LS=$? >> /root/a2boot1-s
+top -b -c -n 1 > /root/a2boot1-top 2>&1
+echo TP=$? >> /root/a2boot1-s
+lsslot > /root/a2boot1-lsslot 2>&1
+echo SL=$? >> /root/a2boot1-s
+timeout 3 inetd -f /etc/inetd.conf > /root/a2boot1-inetd 2>&1
+echo IN=$? >> /root/a2boot1-s
+lsx /etc > /root/a2boot1-etc 2>&1
+echo E1=$? >> /root/a2boot1-s
+echo HI > /tmp/a2boot1-o
+cat /tmp/a2boot1-o > /root/a2boot1-red 2>&1
+echo E2=$? >> /root/a2boot1-s
+msh -c 'ls /etc' > /root/a2boot1-pass 2>&1
+echo E3=$? >> /root/a2boot1-s
+ls -l /bin/msh /bin/msh.real /bin/crtblank > /root/a2boot1-wrap 2>&1
+echo WP=$? >> /root/a2boot1-s
+crtblank --help > /root/a2boot1-crt 2>&1
+echo CB=$? >> /root/a2boot1-s
+cat /etc/rc.conf > /root/a2boot1-rcconf 2>&1
+echo A2BOOT1-DONE > /root/a2boot1-done
+echo A2BOOT1-DONE
+sync
+# bye is the ProDOS round trip; the sentinel just before it is the proof.
+echo A2BOOT1-BYEBYE > /root/a2boot1-byebye
+bye
+echo BY=$? >> /root/a2boot1-s
+echo A2BOOT1-END > /root/a2boot1-end

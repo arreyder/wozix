@@ -79,8 +79,10 @@ int lsx_parse(int argc, char **argv, struct lsx_opts *out, int *first)
 }
 
 /* A2-1470: SGR prefix for an entry kind (0=file,1=dir,2=symlink,
- * 3=executable) when color is on; "" when off. */
-static const char *lsx_color_escape(int kind, int on)
+ * 3=executable) when color is on; "" when off.  A2-1569: unused in host
+ * test TUs that include this header without a caller (a2mux_core.h sets
+ * the same precedent); the attribute has no codegen effect. */
+static __attribute__((unused)) const char *lsx_color_escape(int kind, int on)
 {
     if (!on)
         return "";
@@ -119,13 +121,15 @@ static void lsx_put2(char *p, unsigned v)
     p[1] = (char)('0' + (int)(v % 10u));
 }
 
-/* Fixed 16-char date "YYYY-MM-DD HH:MM" from epoch seconds (the SDK's
- * st_mtime is local wall time as epoch, minute resolution on ProDOS).
- * t==0 (no date carried through stat/GFI) renders as 16 dashes.
- * Civil-from-days algorithm (Hinnant), floor-divided for pre-1970. */
-void lsx_format_date(unsigned long t, char out[17])
+/* Fixed 16-char date "YYYY-MM-DD HH:MM" from epoch seconds and a zone
+ * offset in seconds east of UTC (A2-1637).  The SDK's st_mtime is UTC
+ * epoch (the kernel RTC is UTC; ProDOS keeps no zone), so `-l` shifts by
+ * maux_tz_offset before decomposing.  t==0 (no date carried through
+ * stat/GFI) renders as 16 dashes.  Civil-from-days algorithm (Hinnant),
+ * floor-divided for pre-1970. */
+void lsx_format_date_off(long t, long off, char out[17])
 {
-    long days, secs, z, era, doe, yoe, y, doy, mp, d, m;
+    long lt, days, secs, z, era, doe, yoe, y, doy, mp, d, m;
     unsigned hh, mm;
     char *p = out;
     int i;
@@ -136,8 +140,13 @@ void lsx_format_date(unsigned long t, char out[17])
         out[16] = '\0';
         return;
     }
-    days = (long)(t / 86400UL);
-    secs = (long)(t % 86400UL);
+    lt = t + off;
+    days = lt / 86400L;
+    secs = lt % 86400L;
+    if (secs < 0) {
+        secs += 86400L;
+        days--;
+    }
     hh = (unsigned)(secs / 3600);
     mm = (unsigned)((secs % 3600) / 60);
     z = days + 719468L;
@@ -164,6 +173,12 @@ void lsx_format_date(unsigned long t, char out[17])
     p[13] = ':';
     lsx_put2(p + 14, mm);
     out[16] = '\0';
+}
+
+/* The pre-A2-1637 call: UTC decomposition (off 0). */
+void lsx_format_date(unsigned long t, char out[17])
+{
+    lsx_format_date_off((long)t, 0, out);
 }
 
 /* Bounded insertion sort by bytewise name order (names are short; the

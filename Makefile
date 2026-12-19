@@ -152,7 +152,7 @@ $(BIN)/host/bench: $(BENCH_DEPS)
 MAUX_SDK := $(BUILD)/sdk/maux
 MAUX_HDRS := $(shell find sdk/maux/include -name '*.h')
 MAUX_SDK_SRC := $(wildcard sdk/maux/cc65/*.s sdk/maux/common/*.c sdk/maux/common/*.h) sdk/maux/cc65/maux.cfg $(MAUX_HDRS)
-MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random
+MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs posixproc ptime tty getopt str strerror getline bankmem net net_raw net_txbuf regex fmemopen fnmatch libgen kstat poll pollfd nonblock fileno posixextra at net_udp net_listen net_ping net_resolve ksock tui stub_link stub_symlink stub_readlink stub_chown stub_sync stub_utime pwd grp pwd_parse vfs_sys slab pty resolve route mount cogs_async hwcap random prio wpu_offload wpu_svc offload tz
 # A2-1384: modules that need inline asm with operands (the CoGS port layer's
 # absolute DATA/STATUS accesses and its interrupt mask), so LLVM-MOS only --
 # cc65 would not compile them. cogsctl is LLVM-only for the same reason.
@@ -181,7 +181,7 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/crt0-lc.S
 	rm -f $(MAUX_SDK)/libmaux.a.tmp
 	for c in $(MAUX_SDK_C) $(MAUX_LLVM_ONLY_C); do \
-	  opt=""; { [ "$$c" = regex ] || [ "$$c" = tui ]; } && opt="-Oz"; \
+	  opt=""; { [ "$$c" = regex ] || [ "$$c" = tui ] || [ "$$c" = tz ]; } && opt="-Oz"; \
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) $$opt -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/rw.o sdk/maux/llvm-mos/rw.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/ministdio.o sdk/maux/llvm-mos/ministdio.c
@@ -306,6 +306,14 @@ $(BIN)/maux-llvm/tar.bin: apps/maux/tar.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
+# A2-1643: inetd -Oz. The Drive-4 fold (A2-1531 relisten/child_terminate +
+# A2-1616 telnet utmp/LOGIN_REQUIRED) put -Os inetd at __heap_start $BBF6:
+# 778 B of room under main's 548 B frame + 256 B headroom (check-tool-stack
+# FAIL). -Oz is 1490 B smaller ($B624, 1468 B spare).
+$(BIN)/maux-llvm/inetd.bin: apps/maux/inetd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 # A2-310 app-local -Oz candidates (A2-309 advisory; no MAUX_NOSTDIO for byte-exactness)
 $(BIN)/maux-llvm/hexdump.bin: apps/maux/hexdump.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
@@ -346,11 +354,21 @@ $(BIN)/maux-llvm/mem.bin: apps/maux/mem.c apps/maux/mem_asm.S $(MAUX_APP_HDRS) $
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/mem.c apps/maux/mem_asm.S
 $(BIN)/maux-llvm/peek.bin $(BIN)/maux-llvm/poke.bin: $(BIN)/maux-llvm/mem.bin
 	cp $< $@
+# A2-1604: the cold CLI/session paths (usage, ls, kill, session records,
+# env setup, client relay) live in the Language Card overlay (.lc.text,
+# $D000+) like msh/awk/httpd/top/a2xterm, so the flat $0800-$BDFF image and
+# its $BE00 margin keep room for the server relay loop.  Host builds test
+# the same code with A2MUX_HOST, where the section attribute is inert.
+$(BIN)/maux-llvm/a2mux.bin: apps/maux/a2mux.c apps/maux/a2mux_core.h apps/maux/a2mux_session.h $(MAUX_APP_HDRS) \
+    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
+	@mkdir -p $(@D)
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2MUX_USE_LC"); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2MUX_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(BIN)/maux-llvm/w.bin $(BIN)/maux-llvm/login.bin $(BIN)/maux-llvm/su.bin $(BIN)/maux-llvm/passwd.bin $(BIN)/maux-llvm/chpasswd.bin $(BIN)/maux-llvm/credtest.bin $(BIN)/maux-llvm/sesstest.bin $(BIN)/maux-llvm/settime.bin $(BIN)/maux-llvm/resvtest.bin $(BIN)/maux-llvm/lattest.bin $(BIN)/maux-llvm/write.bin $(BIN)/maux-llvm/wall.bin $(BIN)/maux-llvm/mesg.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 .PHONY: classic-tools
-classic-tools: $(addprefix $(BIN)/maux-llvm/,$(addsuffix .bin,stty mem peek poke getty who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg)) ## Classic //e tools (A2-876)
+classic-tools: $(addprefix $(BIN)/maux-llvm/,$(addsuffix .bin,stty mem peek poke getty a2mux who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg)) ## Classic //e tools (A2-876)
 
 # A2-666: the remote-display apps link libx11-lite directly (it is not in the SDK).
 X11_SRC := os/maux/x11/x11_proto.c os/maux/x11/x11_client.c
@@ -371,8 +389,10 @@ $(BIN)/maux-llvm/a2xterm.bin: apps/maux/a2xterm.c apps/maux/a2xterm_core.h apps/
 # the flat $0800-$BDFF image at its A2-1470 size while the per-cell attrs
 # (+480 B of BSS) stay below the check-tool-stack ceiling. Host builds test
 # the same code with A2XTERM_HOST, where the section attribute is inert.
-	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2XTERM_USE_LC"); \
-	MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2XTERM_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
+# A2-1626: X11_NO_PRINTF drops the libc print core from this link (x11_client
+# builds its error text without snprintf) so the chip resolver fits the overlay.
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2XTERM_USE_LC -DX11_NO_PRINTF"); \
+	MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2XTERM_USE_LC -DX11_NO_PRINTF -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2xterm.c $(X11_SRC)
 # A2-663: netd links Batch A's cores directly (they are not in the SDK).
 $(BIN)/maux-llvm/netd.bin: apps/maux/netd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) \
     os/maux/netd/slip_crc.c os/maux/netd/vjhc.c os/maux/netd/ipv4_core.c os/maux/netd/checksum65.s \
@@ -450,6 +470,17 @@ $(BIN)/maux-llvm/touch.bin: apps/maux/touch.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libma
 $(BIN)/maux-llvm/lsx.bin: apps/maux/lsx.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/lsx.c
+# A2-1637: timezone tools.  date and tzset are tinyfmt-only (no stdio) so
+# they stay near the native date's 2.3 KiB instead of pulling mini-stdio in.
+$(BIN)/maux-llvm/date.bin $(BIN)/maux-llvm/tzset.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c apps/maux/date_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
+# A2-1637: the same C ls (timezone-aware -l) under its usual name for the
+# direct-boot workstation image; lsx.c is the one source, ls.c the name.
+$(BIN)/maux-llvm/ls.bin: apps/maux/ls.c apps/maux/lsx.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/ls.c
 # A2-705: identity tools (id/whoami/groups over the SDK pwd/grp database).
 $(BIN)/maux-llvm/id.bin: apps/maux/id.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
@@ -471,6 +502,30 @@ $(QOL_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/
 # screensaver (0 kernel bytes).  The pure core (apps/maux/crtblank_core.h) is
 # host-tested by apps/maux/crtblank_host_test.c.
 $(BIN)/maux-llvm/crtblank.bin: apps/maux/crtblank.c apps/maux/crtblank_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
+# A2-1567: /bin/wpuctl -- WPU RP2350 slot-peripheral client (probe/ping/
+# load/exec/unload/status) over the 3edc5edd wire ABI (0 kernel bytes).
+# The pure wire core is apps/maux/wpuctl_core.h; HOST loopback against
+# wpu_rp2350_bridge lives in firmware/wpu-rp2350/tests/test_wpuctl_loopback.c
+# (scripts/test-wpuctl-host.sh).
+# A2-1590: -Oz (not -Os) so the trace CLI fits the $BE00 userland budget;
+# app-local opt flag, no global option change (A2-173 precedent).
+$(BIN)/maux-llvm/wpuctl.bin: apps/maux/wpuctl.c apps/maux/wpuctl_core.h apps/maux/wpuctl_slot.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
+.PHONY: wpuctl
+wpuctl: $(BIN)/maux-llvm/wpuctl.bin ## WPU slot-peripheral client (A2-1567)
+	@n=$$(stat -c%s $<); printf 'wpuctl %6d B   $$BE00 margin %6d B\n' $$n $$((0xBE00-(0x0800+n)))
+
+# A2-1619: P2-PROCESS-NICE -- /bin/nice and /bin/renice over SYS_CRED ops 7/8
+# (tinyfmt only, no stdio). The argument grammar is apps/maux/nice_core.h,
+# host-tested by apps/maux/nice_host_test.c (scripts/test-unix-qol.sh).
+NICE_TOOLS := nice renice
+NICE_BINS := $(foreach a,$(NICE_TOOLS),$(BIN)/maux-llvm/$(a).bin)
+$(NICE_BINS): $(BIN)/maux-llvm/%.bin: apps/maux/%.c apps/maux/nice_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
@@ -551,6 +606,15 @@ $(BIN)/maux-llvm/top.bin: apps/maux/top.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(M
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_LC=1 -mcpu=mos65c02 -Oz -DTOP_USE_LC"); \
 	MAUX_LC=1 $(MAUX_LLVM) -Oz -DTOP_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $< $(COGS_LC_OBJS)
+
+# A2-1670: /bin/wpupred links the portable wpu_e2e_client from
+# firmware/wpu-e2e, so the demand/fallback code the host suite covers
+# is the same source the 65C02 runs. Window is slot 5 $C0D0 (override
+# with -DWPUPRED_WINDOW=...).
+WPU_E2E_DIR := firmware/wpu-e2e
+$(BIN)/maux-llvm/wpupred.bin: apps/maux/wpupred.c apps/maux/wpupred_core.h $(WPU_E2E_DIR)/src/wpu_e2e_client.c $(WPU_E2E_DIR)/include/wpu_e2e_client.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Os -I $(WPU_E2E_DIR)/include -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/wpupred.c $(WPU_E2E_DIR)/src/wpu_e2e_client.c
 
 $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
@@ -1034,7 +1098,7 @@ bench-report: test-sim emulator-test ## Combined size/cycles/stack report -> bui
 .PHONY: profile coverage benchmark benchmark-check benchmark-baseline profile-diff
 PROG ?= proftest
 PROFILE_FLAGS = -only $(PROG) $(if $(START),-start $(START)) $(if $(STOP),-stop $(STOP)) $(if $(MEM),-mem $(MEM))
-profile: disks $(TOOLS)/a2test ## Profile one program: PROG=name [START=boot|entry|mark|mark:N] [STOP=done|end|mark:N] [MEM=io|zp|all]
+profile: disks $(TOOLS)/a2test ## Profile one program: PROG=name [START=boot|entry|mark|mark:N] [STOP=done|end|mark:N] [MEM=io|zp|all]; ZP ranking: MEM=io + a2prof -folded + scripts/a2zp-advisor.py --profile (docs/profiling.md)
 	$(TOOLS)/a2test profile $(PROFILE_FLAGS)
 
 coverage: disks $(TOOLS)/a2test ## Code coverage of one program (PROG=name), from its profile
