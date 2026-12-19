@@ -372,6 +372,13 @@ $(BIN)/maux-llvm/a2mux.bin: apps/maux/a2mux.c apps/maux/a2mux_core.h apps/maux/a
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2MUX_USE_LC"); \
 	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2MUX_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-1947/A2-1968: find has no apps/maux/find.c -- it is the upstream maux
+# asm tool delivered by the local patch stack (0036 ABSROOT).  The card
+# builders stage this path as /bin/find, so give it a first-class target;
+# stage_make_tools() otherwise aborts the whole named-tool make on it.
+$(BIN)/maux-llvm/find.bin: third_party/src/maux-patched/build/find.bin
+	@mkdir -p $(@D)
+	cp $< $@
 $(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(BIN)/maux-llvm/w.bin $(BIN)/maux-llvm/login.bin $(BIN)/maux-llvm/su.bin $(BIN)/maux-llvm/passwd.bin $(BIN)/maux-llvm/chpasswd.bin $(BIN)/maux-llvm/credtest.bin $(BIN)/maux-llvm/sesstest.bin $(BIN)/maux-llvm/settime.bin $(BIN)/maux-llvm/resvtest.bin $(BIN)/maux-llvm/lattest.bin $(BIN)/maux-llvm/write.bin $(BIN)/maux-llvm/wall.bin $(BIN)/maux-llvm/mesg.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
