@@ -134,6 +134,17 @@ echo "== direct: kernel PTYs (A2-1381) =="
 python3 -I -B scripts/check-direct-pty.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
+# A2-2006: the native-80 console's aux half ($0400-$07FF) must be cleared
+# with $C073 forced and restored, both halves ending $A0 (a2emu65).
+echo "== direct: native-80 aux text page init (A2-2006) =="
+if command -v a2emu65 >/dev/null && [ -f build/direct/maux/build/MAUXPLAY.SYSTEM ]; then
+    python3 -I -B scripts/check-n8-aux-init.py \
+        --kernel build/direct/maux/build/MAUXPLAY.SYSTEM \
+        --listing build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+else
+    echo "check-n8-aux-init: SKIP (a2emu65 or the built kernel is absent)"
+fi
+
 echo "== direct: chip-socket OFT dispatch, close and dup (A2-1498) =="
 python3 -I -B scripts/check-direct-ksock-abi.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"

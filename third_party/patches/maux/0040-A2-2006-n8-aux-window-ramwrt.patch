@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agent-7 <agent-7@wozix.invalid>
+Date: Sat, 19 Dec 2026 13:10:19 -0600
+Subject: [PATCH] A2-2006: open the N8 aux window on RAMWRT too
+
+The native-80 backend reaches the aux text page ($0400-$07FF, the even
+display columns) through N8_AUX_ON: $C073=0 + 80STORE + PAGE2. A
+physical HDMI capture of the direct workstation card (main 69130757)
+shows that half holding power-on garbage, with even-column characters
+missing from the early __init boot lines while post-/etc/rc writes
+render cleanly -- the boot clear, the scroll fill and the even-column
+stores never reached the displayed aux half.
+
+Open the RAMWRT route as well inside the window, and put main routing
+back on close. On the genuine //e MMU this is a no-op (with 80STORE
+set, RAMRD/RAMWRT are ignored for $0400-$07FF and PAGE2 alone routes
+it -- procspawn3.s's own note), but any target that follows RAMWRT
+(a2emu65; the A2FPGA HDMI shadow per docs/hardware/target-config.md)
+now sees every aux store. RAMRD deliberately stays out of the window:
+it would also redirect instruction fetches for $0200-$BFFF (real //e
+and a2emu65 alike) away from the main-resident kernel, so the aux
+READS (N8_LOAD, the copy half of N8_SCRL_AUX/N8_SAUX_REV) ride the
+80STORE+PAGE2 route, which is exactly what it is for. $C073 is still
+forced to 0 for the window and restored by PRC_SEL_CRBNK on exit.
+
+Test: scripts/check-n8-aux-init.py -- pre-seeds Main and Aux Bank 0
+$0400-$07FF with garbage, leaves $C073=5, then runs the kernel's
+TTY_CLR_BODY + TTY_SCROLL + an even/odd character store on a2emu65 and
+asserts the 24x40 cells of both halves are all $A0 (with the test
+cells in the right halves). It reproduces the aux-garbage bug on the
+pre-fix build and passes on this one.
+---
+ src/kernel/tty5.s | 24 ++++++++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/tty5.s b/src/kernel/tty5.s
+index 2b07a39..22a1e22 100644
+--- a/src/kernel/tty5.s
++++ b/src/kernel/tty5.s
+@@ -66,8 +66,9 @@ N8_SETUP
+ * N8_AUX_ON / N8_AUX_OFF -- open/close the aux-half window.
+ * CALLER holds php/sei around the pair (a helper cannot own
+ * php/plp across its own rts). ON leaves the routing at aux
+-* bank 0; OFF restores main routing and the current process's
+-* sticky bank. OFF clobbers A/X/Y (PRC_SEL_CRBNK's PCB read).
++* bank 0 -- 80STORE+PAGE2 AND RAMWRT (A2-2006); OFF
++* restores main routing and the current process's sticky bank.
++* OFF clobbers A/X/Y (PRC_SEL_CRBNK's PCB read).
+ N8_AUX_ON
+             stz   BANKSEL                  ;the video scanner
+                                            ;reads bank 0 ONLY --
+@@ -76,9 +77,28 @@ N8_AUX_ON
+                                            ;else's bank
+             sta   SET80STORE
+             sta   PAGE2ON
++*-- A2-2006: open the RAMWRT route too. 80STORE+PAGE2 alone is
++*-- enough for the genuine //e MMU (with 80STORE set,
++*-- RAMRD/RAMWRT are IGNORED for $0400-$07FF and PAGE2 alone
++*-- routes it -- procspawn3.s's own note), but a target that
++*-- follows RAMWRT -- a2emu65, and the A2FPGA HDMI shadow per
++*-- docs/hardware/target-config.md -- never sees these stores:
++*-- the physical capture of main 69130757 shows the aux text
++*-- page left with power-on garbage and even-column characters
++*-- missing from the clear/scroll/boot lines.
++*-- NOT RAMRD: RAMRD also redirects instruction fetches for
++*-- $0200-$BFFF (real //e and a2emu65 alike), so a RAMRD
++*-- window around main-resident kernel code executes aux
++*-- bytes. The aux READS through this window (N8_LOAD, the
++*-- copy half of N8_SCRL_AUX/N8_SAUX_REV) ride the
++*-- 80STORE+PAGE2 route, which is exactly what it is for.
++*-- RAMWRT only affects writes and is safe around this code.
++            sta   RAMWRTAUX
+             rts
+ 
+ N8_AUX_OFF
++            sta   RAMWRTMAIN               ;A2-2006: close the
++                                           ;route (steady state)
+             sta   PAGE2OFF
+             sta   CLR80STORE               ;STEADY STATE is off
+                                            ;(mm.hw.equ) --
+-- 
+2.53.0
+
