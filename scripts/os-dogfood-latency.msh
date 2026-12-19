@@ -2,60 +2,85 @@
 # mkmark 2k+1 opens window k, mkmark 2k+2 closes it; every workload runs
 # under `time -p` (guest wall ticks to 0.01 s) with stderr appended to
 # lat-time.log.  Staged at /root/os-dogfood-latency.msh.
+#
+# A2-1945: the rc line now runs after the closing mark (rc is saved first),
+# so a window is exactly [msh line + /bin/time + command + matching exit];
+# the guest `time -p` real is the true command latency and window-minus-real
+# is the harness wrapper.  W13 (`time -p true`, marks 27/28) prices that
+# wrapper in the same boot, so the scorer can also report
+# window-minus-wrapper as a second, independent estimate of the command.
 D=/root/os-dogfood
 cd $D
 echo L-START > lat.log
 mkmark 1
 time -p uptime > lat-uptime.out 2>> lat-time.log
-echo W0 uptime rc=$? >> lat.log
+rc=$?
 mkmark 2
+echo W0 uptime rc=$rc >> lat.log
 mkmark 3
 time -p ls /bin > lat-ls.out 2>> lat-time.log
-echo W1 ls rc=$? >> lat.log
+rc=$?
 mkmark 4
+echo W1 ls rc=$rc >> lat.log
 mkmark 5
 time -p ls -1 /bin > lat-ls1.out 2>> lat-time.log
-echo W2 ls1 rc=$? >> lat.log
+rc=$?
 mkmark 6
+echo W2 ls1 rc=$rc >> lat.log
 mkmark 7
 time -p ls -al / > lat-lsal.out 2>> lat-time.log
-echo W3 lsal rc=$? >> lat.log
+rc=$?
 mkmark 8
+echo W3 lsal rc=$rc >> lat.log
 mkmark 9
 time -p timeout 60 du /bin > lat-du.out 2>> lat-time.log
-echo W4 du rc=$? >> lat.log
+rc=$?
 mkmark 10
+echo W4 du rc=$rc >> lat.log
 mkmark 11
 time -p tar -cf p4.tar /etc 2>> lat-time.log
-echo W5 tarcf rc=$? >> lat.log
+rc=$?
 mkmark 12
+echo W5 tarcf rc=$rc >> lat.log
 mkmark 13
 time -p tar -tf p4.tar > lat-tarlist.out 2>> lat-time.log
-echo W6 tartf rc=$? >> lat.log
+rc=$?
 mkmark 14
+echo W6 tartf rc=$rc >> lat.log
 mkmark 15
 time -p lsslot > lat-lsslot.out 2>> lat-time.log
-echo W7 lsslot rc=$? >> lat.log
+rc=$?
 mkmark 16
+echo W7 lsslot rc=$rc >> lat.log
 mkmark 17
 time -p cat /etc/hosts > lat-hosts.out 2>> lat-time.log
-echo W8 hosts rc=$? >> lat.log
+rc=$?
 mkmark 18
+echo W8 hosts rc=$rc >> lat.log
 mkmark 19
 time -p ps > lat-ps.out 2>> lat-time.log
-echo W9 ps rc=$? >> lat.log
+rc=$?
 mkmark 20
+echo W9 ps rc=$rc >> lat.log
 mkmark 21
 time -p df > lat-df.out 2>> lat-time.log
-echo W10 df rc=$? >> lat.log
+rc=$?
 mkmark 22
+echo W10 df rc=$rc >> lat.log
 mkmark 23
 time -p free > lat-free.out 2>> lat-time.log
-echo W11 free rc=$? >> lat.log
+rc=$?
 mkmark 24
+echo W11 free rc=$rc >> lat.log
 mkmark 25
 time -p id > lat-id.out 2>> lat-time.log
-echo W12 id rc=$? >> lat.log
+rc=$?
 mkmark 26
+echo W12 id rc=$rc >> lat.log
+mkmark 27
+time -p true > lat-cal.out 2>> lat-time.log
+rc=$?
+mkmark 28
+echo W13 wraptime rc=$rc >> lat.log
 sync
 echo L-DONE >> lat.log

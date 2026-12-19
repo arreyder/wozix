@@ -7,13 +7,22 @@ scoreboard and the per-command latency table.  ``--strict`` exits nonzero
 on any FAIL/BUDGET_FAIL so the same script works as a live diagnostic and
 as a release gate.
 
+A2-1945 F2: Pillar 4 budgets gate the guest's own ``time -p real`` -- the
+true command latency.  The mark window is reported as an EMU diagnostic:
+it also carries the harness wrapper (the /bin/time binary load, mkmark,
+the shell line), which is why A2-1928 saw a ~9 s window-minus-real gap on
+every command.  W13 (``time -p true``, marks 27/28) prices that wrapper in
+the same boot; ``est_cmd`` = window - wrapper is the second estimate.
+
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
+  scripts/os-dogfood-score.py --self-test
 """
 import argparse
 import json
 import os
 import re
 import sys
+from pathlib import Path
 
 # Pillar 1 rc expectations: zero / nonzero (a bare for/if argument kills msh
 # scripts, so all labels avoid reserved words -- A2-1928 F1).
@@ -35,6 +44,9 @@ P2_CHECKS = {
 }
 P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # Pillar 4: (open mark, close mark, label, rc-name, budget seconds).
+# Budgets gate the guest `time -p real` (true command latency); the window
+# is the EMU diagnostic.  W13 prices the harness wrapper (A2-1945 F2).
+CALIBRATION = (27, 28, 'wraptime', 'W13 wraptime', 8.0)
 WINDOWS = [
     (1, 2, 'uptime', 'W0 uptime', 3.0),
     (3, 4, 'ls /bin', 'W1 ls', 5.0),
@@ -90,13 +102,99 @@ def parse_rc(text):
     return out
 
 
+def _score_dir(run, extract, out, strict=False):
+    """Score one run in-process; return main()'s exit code."""
+    import contextlib
+    import io
+    argv = sys.argv
+    sys.argv = ['os-dogfood-score.py', '--run', str(run), '--extract', str(extract),
+                '--out', str(out)] + (['--strict'] if strict else [])
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return main()
+    finally:
+        sys.argv = argv
+
+
+def self_test():
+    """A2-1945: prove the Pillar 4 fix and the F1 check on synthetic data."""
+    import json as _json
+    import tempfile
+    T = Path(tempfile.mkdtemp(prefix='a21945-score-'))
+    run, ex, out = T / 'run', T / 'extract', T / 'out'
+    for d in (run, ex, out):
+        d.mkdir(parents=True)
+    # W0..W12 + W13: every window wall = real + 9.0 s of harness wrapper,
+    # so an inflated window must not fail a command whose real fits budget.
+    reals = [3.1, 73.6, 73.5, 16.6, 63.3, 57.8, 23.1, 9.8, 1.4, 2.2, 6.8, 3.8, 10.9, 0.5]
+    marks, t = [], 100.0
+    for i in range(13):
+        wall = reals[i] + 9.0
+        marks += [[2 * i + 1, t], [2 * i + 2, t + wall]]
+        t += wall + 0.5
+    marks += [[27, t], [28, t + 9.0]]
+    (run / 'result.json').write_text(_json.dumps(
+        {'marks': marks, 'cpu_clock': 1021800}))
+    (ex / 'lat-time.log').write_text(''.join(
+        'real %s\nuser 0.1\nsys 0.0\n' % v for v in reals))
+    rcs = ['W0 uptime rc=0', 'W1 ls rc=0', 'W2 ls1 rc=0', 'W3 lsal rc=0',
+           'W4 du rc=124', 'W5 tarcf rc=0', 'W6 tartf rc=0', 'W7 lsslot rc=0',
+           'W8 hosts rc=0', 'W9 ps rc=0', 'W10 df rc=0', 'W11 free rc=0',
+           'W12 id rc=0', 'W13 wraptime rc=0']
+    (ex / 'lat.log').write_text('L-START\n' + '\n'.join(rcs) + '\nL-DONE\n')
+    (ex / 'p1.log').write_text('P1-DONE\n')
+    (ex / 'p2.log').write_text('P2-TOOLS-DONE\nP2-TAR-DONE\nP2-SYS-DONE\nP2-DONE\n')
+    (ex / 'p3-f1.txt').write_text('F1-AFTER\nF1-DONE\n')
+
+    checks = []
+    def ck(cond, what):
+        checks.append((bool(cond), what))
+
+    rc_score = _score_dir(run, ex, out)
+    ck(rc_score == 0, 'non-strict score exits 0')
+    sb = _json.loads((out / 'scoreboard.json').read_text())
+    lat = {r['label']: r for r in sb['latency']}
+    hosts = lat['cat /etc/hosts']
+    ck(hosts['status'] == 'PASS', 'wrapper-inflated window W8 (wall 10.4 > 3.0) is PASS on real 1.4')
+    # marks are seconds in the 1,021,800 Hz MAME clock, wall_s divides by the
+    # nominal 1,023,000: allow the 0.1% time-base factor in these expectations.
+    ck(abs(hosts['overhead_s'] - 9.0) < 0.02, 'W8 overhead (wall - real) ~9.0')
+    ck(abs(hosts['wrapper_s'] - 8.5) < 0.02, 'W13 wrapper (wall - real) ~8.5')
+    ck(abs(hosts['command_est_s'] - 1.9) < 0.02, 'W8 est_cmd = wall - wrapper ~1.9')
+    ck(lat['du /bin']['status'] == 'FAIL', 'rc=124 du is FAIL')
+    ck(lat['uptime']['status'] == 'SLOW', 'real 3.1 > budget 3.0 is SLOW')
+    ck(lat['wraptime']['status'] == 'PASS', 'W13 calibration row is scored')
+    f1row = [r for r in sb['rows'] if r[1] == 'p3 F1 reserved-word survives']
+    ck(f1row and f1row[0][2] == 'PASS', 'F1 proof present is PASS')
+    ck(_score_dir(run, ex, out, strict=True) == 1, '--strict exits 1 on FAIL/SLOW')
+    (ex / 'p3-f1.txt').write_text('for\n')
+    _score_dir(run, ex, out)
+    sb2 = _json.loads((out / 'scoreboard.json').read_text())
+    f1row = [r for r in sb2['rows'] if r[1] == 'p3 F1 reserved-word survives']
+    ck(f1row and f1row[0][2] == 'FAIL', 'F1 proof absent (script died) is FAIL')
+
+    bad = sum(1 for ok, _ in checks if not ok)
+    for ok, what in checks:
+        print('  %s %s' % ('ok  ' if ok else 'FAIL', what))
+    if bad:
+        print('os-dogfood-score: SELF-TEST FAIL (%d/%d)' % (bad, len(checks)))
+        return 1
+    print('os-dogfood-score: SELF-TEST PASS (%d checks)' % len(checks))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--run', required=True)
-    ap.add_argument('--extract', required=True)
-    ap.add_argument('--out', required=True)
+    ap.add_argument('--run')
+    ap.add_argument('--extract')
+    ap.add_argument('--out')
     ap.add_argument('--strict', action='store_true')
+    ap.add_argument('--self-test', action='store_true')
     args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    if not (args.run and args.extract and args.out):
+        ap.error('--run/--extract/--out are required')
 
     s = Score()
     ex = args.extract
@@ -215,6 +313,12 @@ def main():
     for t in ('less', 'more', 'top', 'ed', 'evi', 'ctrlc'):
         ok = val('p3-%s.txt' % t) == 'p3-after-%s' % t
         s.add(3, 'p3 %s clean exit' % t, 'PASS' if ok else 'FAIL', val('p3-%s.txt' % t)[:30])
+    # A2-1945 F1: the probe script is separate, so a reserved-word regression
+    # fails here cleanly instead of aborting Pillar 2 (A2-1928: 22 UNRUN).
+    f1 = val('p3-f1.txt')
+    f1_ok = 'F1-AFTER' in f1 and 'F1-DONE' in f1
+    s.add(3, 'p3 F1 reserved-word survives', 'PASS' if f1_ok else 'FAIL',
+          f1.strip()[:40] or 'script died silently (A2-1928 F1)')
 
     # ---------------- Pillar 4 ----------------
     try:
@@ -231,7 +335,7 @@ def main():
     times = re.findall(r'^real\s+([0-9.]+)', lat_time or '', re.M)
     users = re.findall(r'^user\s+([0-9.]+)', lat_time or '', re.M)
     lat_rows = []
-    for i, (lo, hi, label, rcname, budget) in enumerate(WINDOWS):
+    for i, (lo, hi, label, rcname, budget) in enumerate(list(WINDOWS) + [CALIBRATION]):
         rc = rcl.get(rcname)
         cycles = wall = None
         if lo in marks and hi in marks:
@@ -239,11 +343,13 @@ def main():
             wall = cycles / 1023000.0
         real = float(times[i]) if i < len(times) else None
         user = float(users[i]) if i < len(users) else None
-        if rc is None and wall is None and not donel:
+        # A2-1945 F2: status gates the true command latency (guest real);
+        # the wrapper-inflated window is reported, not used as the budget.
+        if rc is None and wall is None and real is None:
             status = 'UNRUN'
-        elif rc != 0 or wall is None:
+        elif rc != 0 or real is None:
             status = 'FAIL'
-        elif wall > budget:
+        elif real > budget:
             status = 'SLOW'
         else:
             status = 'PASS'
@@ -253,8 +359,18 @@ def main():
                          'overhead_s': round(wall - real, 2) if (wall is not None and real is not None) else None,
                          'status': status})
         s.add(4, 'p4 %s' % label, status,
-              'rc=%s cycles=%s wall=%s budget=%s' % (rc, cycles,
-               '%.2f' % wall if wall is not None else 'missing', budget))
+              'rc=%s wall=%s real=%s budget=%s' % (rc,
+               '%.2f' % wall if wall is not None else 'missing',
+               real if real is not None else 'missing', budget))
+    # A2-1945 F2: the W13 window prices the harness wrapper (its guest real
+    # is a bare `true`); window-minus-wrapper is the second command estimate.
+    cal = lat_rows[-1]
+    calibrated = cal['wall_s'] is not None and cal['guest_real_s'] is not None
+    wrapper = round(cal['wall_s'] - cal['guest_real_s'], 2) if calibrated else None
+    for r in lat_rows:
+        r['wrapper_s'] = wrapper
+        r['command_est_s'] = (round(r['wall_s'] - wrapper, 2)
+                              if r['wall_s'] is not None and wrapper is not None else None)
 
     counts = s.counts()
     fails = [r for r in s.rows if r[2] == 'FAIL']
@@ -271,24 +387,32 @@ def main():
     for pillar, title in ((1, 'Pillar 1 VFS/POSIX invariants'),
                           (2, 'Pillar 2 coreutils & shell edges'),
                           (3, 'Pillar 3 local console UX ($C000 -> mshwrap -> msh.real)'),
-                          (4, 'Pillar 4 workload latency (mark windows, 1.023 MHz)')):
+                          (4, 'Pillar 4 workload latency (guest time -p real; EMU window diagnostic)')):
         rows = [r for r in s.rows if r[0] == pillar]
         p = sum(1 for r in rows if r[2] == 'PASS')
         lines.append('%s: %d/%d PASS' % (title, p, len(rows)))
+        if pillar == 4:
+            lines.append('  budget gates guest_s (time -p real, the true command latency);'
+                         ' wall_s is the EMU window (wrapper included)')
+            lines.append('  wraps = W13 window - W13 real (the harness wrapper);'
+                         ' est_cmd = wall_s - wraps (independent estimate)' if wrapper is not None
+                         else '  wraps = n/a (W13 calibration absent)')
         for _, name, st, detail in rows:
             if st != 'PASS':
                 lines.append('  %-5s %s %s' % (st, name, detail))
     lines.append('')
-    lines.append('%-16s %10s %10s %9s %9s %9s %8s  %s' % (
-        'command', 'cycles', 'wall_s', 'guest_s', 'guest_u', 'overhd_s', 'budget_s', 'status'))
+    lines.append('%-14s %10s %8s %8s %8s %8s %8s %6s  %s' % (
+        'command', 'cycles', 'wall_s', 'guest_s', 'overhd_s', 'wraps', 'est_cmd',
+        'budget', 'status'))
     for r in lat_rows:
-        lines.append('%-16s %10s %10s %9s %9s %9s %8s  %s' % (
+        lines.append('%-14s %10s %8s %8s %8s %8s %8s %6s  %s' % (
             r['label'],
             r['cycles'] if r['cycles'] is not None else 'MISSING',
             '%.2f' % r['wall_s'] if r['wall_s'] is not None else 'MISSING',
             r['guest_real_s'] if r['guest_real_s'] is not None else '-',
-            r['guest_user_s'] if r['guest_user_s'] is not None else '-',
             r['overhead_s'] if r['overhead_s'] is not None else '-',
+            r['wrapper_s'] if r['wrapper_s'] is not None else '-',
+            r['command_est_s'] if r['command_est_s'] is not None else '-',
             '%.2f' % r['budget_s'], r['status']))
     lines.append('')
     lines.append('FAILing checks: %d' % len(fails))

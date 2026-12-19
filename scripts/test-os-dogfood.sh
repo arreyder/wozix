@@ -2,7 +2,7 @@
 # A2-1928 — 4-Pillar Wozix OS Dogfood & Conformance Gate on the RC4 card.
 #
 #   scripts/test-os-dogfood.sh [--check-only DIR] [--image IMG] [--strict]
-#                              [--frames N] [--secs N] [--no-run]
+#                              [--frames N] [--secs N] [--no-run] [--self-test]
 #
 # One bounded headless `-nothrottle` MAME boot of a *scratch copy* of the
 # RC4 workstation card (scoped container, 0 leftovers), then a HOST-side
@@ -15,6 +15,14 @@
 #   --check-only DIR   re-score a retained run at 0 MAME boots
 #   --strict           exit nonzero on any FAIL/BUDGET_FAIL (release gate)
 #   --no-run           stage only (0 boots); prints the boot command
+#   --self-test        HOST-only: prove the F10 staged-script size guard
+#                      and that every staged source is <=2048 B (0 boots)
+#
+# A2-1945: Pillar 3 got sim.c-proven key choreography (less/more/ed/evi
+# clean exit, F1 reserved-word probe as its own script); Pillar 4 windows
+# now close before the `echo ... rc` line and add W13, a `time -p true`
+# wrapper calibration (the scorer scores the guest `time -p` real, the true
+# command latency, and reports the wrapper separately).
 #
 # MAME accounting: mame_invocations <= 1 (budget env A21928_FRAMES/SECS).
 # No /dev/ttyUSB0, no flashing, no push/PR/tag; the source card is read
@@ -28,11 +36,12 @@ export PYTHONDONTWRITEBYTECODE=1
 
 OUT="${A21928_OUT:-$ROOT/build/os-dogfood}"
 IMG="${A21928_CARD:-}"
-FRAMES="${A21928_FRAMES:-110000}"
+FRAMES="${A21928_FRAMES:-120000}"
 SECS="${A21928_SECS:-2100}"
 CONTAINER="${A21928_CONTAINER:-a2-1928-dogfood}"
 STRICT=0
 NO_RUN=0
+SELF_TEST=0
 CHECK_ONLY=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -40,9 +49,10 @@ while [ $# -gt 0 ]; do
         --image) IMG=$2; shift 2 ;;
         --strict) STRICT=1; shift ;;
         --no-run) NO_RUN=1; shift ;;
+        --self-test) SELF_TEST=1; shift ;;
         --frames) FRAMES=$2; shift 2 ;;
         --secs) SECS=$2; shift 2 ;;
-        *) echo "usage: $0 [--check-only DIR] [--image IMG] [--strict] [--no-run] [--frames N] [--secs N]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--check-only DIR] [--image IMG] [--strict] [--no-run] [--self-test] [--frames N] [--secs N]" >&2; exit 2 ;;
     esac
 done
 MAME_RUNS=0
@@ -54,6 +64,30 @@ check() {
 }
 cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
+
+# A2-1945 F10 (from A2-1935): a staged guest script must fit msh's 2048 B
+# slurp limit -- a 2405 B script hangs the shell and never executes.  The
+# guard is a function so --self-test can prove it still trips.
+stage_script_size() { [ "$2" -le 2048 ]; }
+
+if ((SELF_TEST)); then
+    ok=0
+    bad=0
+    stage_script_size accept-2048 2048 && ok=$((ok + 1)) || { echo "  FAIL 2048 B refused"; bad=1; }
+    if stage_script_size refuse-2049 2049; then echo "  FAIL 2049 B accepted"; bad=1; else ok=$((ok + 1)); fi
+    for s in os-dogfood-core.msh os-dogfood-tools.msh os-dogfood-tools2.msh \
+             os-dogfood-sys.msh os-dogfood-shell.msh os-dogfood-f1.msh \
+             os-dogfood-latency.msh; do
+        n=$(grep -v '^[[:space:]]*#' "scripts/$s" | wc -c)
+        stage_script_size "$s" "$n" && ok=$((ok + 1)) || { echo "  FAIL $s $n B > 2048 (F10)"; bad=1; }
+    done
+    if [ "$bad" = 0 ]; then
+        echo "test-os-dogfood --self-test: PASS ($ok checks: F10 guard 2048/2049, staged sizes)"
+        exit 0
+    fi
+    echo "test-os-dogfood --self-test: FAIL" >&2
+    exit 1
+fi
 
 if [ -n "$CHECK_ONLY" ]; then
     OUT=$(realpath -m "$CHECK_ONLY")
@@ -80,7 +114,8 @@ PY
     # Pillar 3 proof files at /root
     for f in p3-typed.txt p3-col0.txt p3-mid.txt p3-eol.txt p3-ctrlu.txt p3-nokill.txt \
              p3-tab.txt p3-wrap.txt p3-hist.txt p3-uptime.txt \
-             p3-less.txt p3-more.txt p3-top.txt p3-ed.txt p3-evi.txt p3-ctrlc.txt; do
+             p3-less.txt p3-more.txt p3-top.txt p3-ed.txt p3-evi.txt p3-ctrlc.txt \
+             p3-f1.txt; do
         "$a2m" cat "$run/disk.hdv" "/root/$f" > "$dest/$f.raw" 2>/dev/null || { rm -f "$dest/$f.raw"; continue; }
         python3 - "$dest/$f.raw" "$dest/$f" <<'PY'
 import sys
@@ -126,15 +161,22 @@ if [ -z "$CHECK_ONLY" ]; then
     # early match into a SIGPIPE failure.
     mkstat=$("$A2M" stat "$STAGED" /bin/mkmark)
     case "$mkstat" in *'aux: $0800'*) ;; *) echo "  /bin/mkmark lost its load address" >&2; exit 1 ;; esac
-    for s in os-dogfood-core.msh os-dogfood-tools.msh os-dogfood-tools2.msh os-dogfood-sys.msh os-dogfood-shell.msh os-dogfood-latency.msh; do
+    for s in os-dogfood-core.msh os-dogfood-tools.msh os-dogfood-tools2.msh os-dogfood-sys.msh os-dogfood-shell.msh os-dogfood-f1.msh os-dogfood-latency.msh; do
         grep -v '^[[:space:]]*#' "scripts/$s" > "$OUT/$s.staged"
         sb=$(stat -c %s "$OUT/$s.staged")
-        [ "$sb" -le 2048 ] || { echo "test-os-dogfood: $s is $sb B after comment strip (msh slurp limit 2048)" >&2; exit 1; }
+        stage_script_size "$s" "$sb" || { echo "test-os-dogfood: $s is $sb B after comment strip (A2-1935 F10: >2048 B hangs the guest shell)" >&2; exit 1; }
         "$A2M" put "$STAGED" "$OUT/$s.staged" "/root/$s" --mode 0755 >/dev/null || exit 1
         "$A2M" cat "$STAGED" "/root/$s" > "$OUT/$s.check" || exit 1
         cmp -s "$OUT/$s.staged" "$OUT/$s.check" || { echo "  staged $s differs" >&2; exit 1; }
         say "  staged /root/$s ($sb B)"
     done
+    # A2-1945 F9: ed and evi open real files, so their quit path is what the
+    # key choreography proves (a missing file is a different code path).
+    printf 'seed line\n' > "$OUT/p3-edit.txt"
+    printf 'vi seed\n' > "$OUT/p3-vi.txt"
+    "$A2M" put "$STAGED" "$OUT/p3-edit.txt" /root/p3-edit.txt --mode 0644 >/dev/null || exit 1
+    "$A2M" put "$STAGED" "$OUT/p3-vi.txt" /root/p3-vi.txt --mode 0644 >/dev/null || exit 1
+    say "  staged /root/p3-edit.txt, /root/p3-vi.txt (F9)"
     # Stage the interactive key stream (Pillar 3) + the script runs.
     K=$'\r\r{w:1200}'
     K+=$'echo p3-typed > /root/p3-typed.txt\r{w:600}'
@@ -152,11 +194,18 @@ if [ -z "$CHECK_ONLY" ]; then
     K+=$'msh /root/os-dogfood-tools2.msh\r{w:9000}'
     K+=$'msh /root/os-dogfood-sys.msh\r{w:15000}'
     K+=$'msh /root/os-dogfood-shell.msh\r{w:9000}'
+    # A2-1945 F1: its own script, so a reserved-word regression cannot abort
+    # Pillar 2; the probe writes /root/p3-f1.txt only when msh survives.
+    K+=$'msh /root/os-dogfood-f1.msh\r{w:3000}'
     K+=$'msh /root/os-dogfood-latency.msh\r{w:30000}'
-    K+=$'less /etc/profile\r{w:300}q{w:300}echo p3-after-less > /root/p3-less.txt\r{w:600}'
-    K+=$'more /etc/profile\r{w:300}q{w:300}echo p3-after-more > /root/p3-more.txt\r{w:600}'
+    # A2-1945 F9 (proven in sim.c, 0 boots): less and ed need the full
+    # spawn+load window (1800 frames) before the quit key; `more` auto-exits
+    # at EOF, so its old `q` was typed into the shell and corrupted the proof
+    # line; `ed` reads a line, so `Q` needs the Return.
+    K+=$'less /etc/profile\r{w:1800}q{w:600}echo p3-after-less > /root/p3-less.txt\r{w:600}'
+    K+=$'more /etc/profile\r{w:1800}echo p3-after-more > /root/p3-more.txt\r{w:600}'
     K+=$'top\r{w:600}q{w:600}echo p3-after-top > /root/p3-top.txt\r{w:600}'
-    K+=$'ed /root/p3-edit.txt\r{w:300}Q{w:300}echo p3-after-ed > /root/p3-ed.txt\r{w:600}'
+    K+=$'ed /root/p3-edit.txt\r{w:1800}Q\r{w:600}echo p3-after-ed > /root/p3-ed.txt\r{w:600}'
     K+=$'evi /root/p3-vi.txt\r{w:600}:q!\r{w:600}echo p3-after-evi > /root/p3-evi.txt\r{w:600}'
     K+=$'{k:ctrl-c}{w:600}echo p3-after-ctrlc > /root/p3-ctrlc.txt\r{w:600}'
     printf '%s' "$K" > "$OUT/keys.txt"

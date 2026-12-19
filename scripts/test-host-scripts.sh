@@ -221,6 +221,9 @@ python3 -I -B scripts/check-65c02-code.py --self-test --source-scan
 echo "== host-scripts: RC1 doc-drift lint (A2-1170) =="
 python3 -I -B scripts/check-rc1-doc-drift.py --self-test
 python3 -I -B scripts/check-rc1-doc-drift.py
+echo "== host-scripts: os-dogfood F1/F2/F9/F10 self-tests (A2-1945, 0 boots) =="
+python3 -I -B scripts/os-dogfood-score.py --self-test
+bash scripts/test-os-dogfood.sh --self-test
 # The direct gate may skip when its upstream release fixture is absent.
 if [ -f third_party/src/maux-patched/build/play.po ]; then
     echo "== host-scripts: direct memory attribution =="
