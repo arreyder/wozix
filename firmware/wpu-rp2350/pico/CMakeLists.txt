@@ -39,6 +39,13 @@ set(WPU_GH20_PREDICT OFF CACHE BOOL
 include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(wpu_rp2350 C CXX ASM)
 
+# A2-1898 (ported from A2-1877 87077a87): PICO_STACK_SIZE is a compile
+# definition consumed by crt0.S (a plain CMake cache variable never reached
+# the link: __StackTop-__StackBottom stayed 0x800).  The core-0 stack lives
+# in SCRATCH_Y (4 KiB), so 0x1000 is the whole bank; the 36 KiB wpu_verify
+# scratch moved to static storage instead.
+set(WPU_PICO_STACK_SIZE 0x1000 CACHE STRING "Core-0 main stack (A2-1898, <= 0x1000)")
+
 pico_sdk_init()
 
 add_executable(wpu-rp2350-firmware
@@ -61,6 +68,9 @@ target_include_directories(wpu-rp2350-firmware PRIVATE
     ../include
     ../../wpu-runtime/include)
 target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
+# A2-1898 (ported from A2-1877 87077a87): the stack size must reach the link.
+target_compile_definitions(wpu-rp2350-firmware PRIVATE
+    PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE})
 # A2-1882: optional GH20 predictor in the real slot submit path.
 if (WPU_GH20_PREDICT)
     set(WPU_GH20_SOURCES

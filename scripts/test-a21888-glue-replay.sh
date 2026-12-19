@@ -94,10 +94,12 @@ build/a21888-glue-replay-asan "$CAP"
 build/a21888-glue-replay-asan "$CAP"
 
 echo "== A2-1888: predictor-ON uf2 size/stack budget (CROSS-BUILD) =="
-# A2-1890 ceilings, measured on this branch after the size pass.
-A21888_OFF_SHA256=b889ba785572b7b0ae54177fe31be4f8ff7ae1d3bede7826d07b8b81532b1e31
-A21888_ON_TEXT_MAX=40992
-A21888_ON_BSS_MAX=103104
+# A2-1898 rebaseline (intentional): the ported A2-1877 verifier fix moves
+# the 36 KiB scratch to static storage (+36864 B bss, -24 B text) and sets
+# PICO_STACK_SIZE=0x1000 (stack span 2048 -> 4096 B).
+A21888_OFF_SHA256=96ea15cdd95634e1ae57903da2a7cd16d87345e624871ab9fa799cd0f06dcd57
+A21888_ON_TEXT_MAX=40968
+A21888_ON_BSS_MAX=139968
 A21888_ON_STACK_MAX=768
 PICO_SDK_PATH=${PICO_SDK_PATH:-~/wozix/tools/pico-sdk-2.1.1}
 if [ "${A2_SKIP_UF2_BUDGET:-0}" = "1" ]; then
@@ -116,7 +118,7 @@ elif command -v arm-none-eabi-gcc >/dev/null 2>&1 && \
         echo "FAIL uf2 OFF byte-identity: $OFF_HASH != $A21888_OFF_SHA256"
         exit 1
     fi
-    echo "   OFF uf2 byte-identical to the A2-1882 baseline"
+    echo "   OFF uf2 byte-identical to the A2-1898 baseline"
     make -C firmware/wpu-rp2350 pico PICO_SDK_PATH="$PICO_SDK_PATH" \
         WPU_GH20_PREDICT=ON > "$UB/on-build.log" 2>&1 || {
         echo "FAIL uf2 ON build"; exit 1; }
