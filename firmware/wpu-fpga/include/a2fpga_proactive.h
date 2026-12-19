@@ -21,6 +21,24 @@
  *   - generation: GEN, latched at ARM; reprogramming it invalidates
  *               (STALE) until the next ARM
  *
+ * A2-1911 sequential publication contract (CAPS.SEQ).  A write-event
+ * stream CRC is NOT in general the CRC of the final buffer contents:
+ * duplicates, holes, reordering and post-commit overwrites all make the
+ * stream digest diverge from the memory digest.  Hardware acceptance is
+ * therefore restricted to exactly one observed write at each
+ * consecutive expected address: base+0, base+1, ..., base+len-1, in
+ * that publication order, with no further in-window write after the
+ * window is complete.  Any deviation is a sticky SEQ/OVER fault (VALID
+ * cleared, software fallback required).  A completed publication also
+ * requires an unchanged bank/ownership identity: the observed bank tag
+ * (BANK register, default pinned main RAM) is latched at ARM and any
+ * switch to another (or unverifiable) bank invalidates (BANK fault);
+ * a 16-bit address alone can never identify a RamWorks/Aux bank.  The
+ * engine freezes the committed snapshot (LATCH register): a
+ * completed publication rejects further in-window writes, and any
+ * mutation, re-arm or bank change clears the latch and VALID, so a
+ * multi-byte readback can be re-checked by the driver.
+ *
  * plus the hardware hazards: observed writes that arrive faster than
  * the snoop pipeline drains them are dropped (OVERFLOW), and a query
  * made while the queue is not drained reports BUSY.  Any drop or
@@ -63,6 +81,7 @@ extern "C" {
 #define A2F_PRO_CAP_TAGS   0x04u
 #define A2F_PRO_CAP_FIFO   0x08u
 #define A2F_PRO_CAP_SEED   0x10u
+#define A2F_PRO_CAP_SEQ    0x20u /* A2-1911 sequential publication */
 
 /* CTRL (write-only) */
 #define A2F_PRO_CTRL_ARM    0x01u /* latch tags, reset result, start snoop */
@@ -83,6 +102,16 @@ extern "C" {
 #define A2F_PRO_ERR_LEN   1u /* zero, > A2F_PRO_MAX_LEN */
 #define A2F_PRO_ERR_RANGE 2u /* outside $0200-$BFFF or wraps */
 #define A2F_PRO_ERR_MOVED 3u /* armed contract register rewritten without ARM */
+#define A2F_PRO_ERR_SEQ   4u /* A2-1911: not the next expected address */
+#define A2F_PRO_ERR_OVER  5u /* A2-1911: write after publication done */
+#define A2F_PRO_ERR_BANK  6u /* A2-1911: bank unknown or switched */
+
+/* Bank/ownership identity: 0 is the pinned, exclusively owned main RAM
+ * that the ARM contract accepts.  Anything else is another bank the
+ * engine cannot verify from a 16-bit address; 0xFF is UNKNOWN and is
+ * refused at ARM (or invalidates immediately if observed while armed). */
+#define A2F_PRO_BANK_MAIN    0x00u
+#define A2F_PRO_BANK_UNKNOWN 0xFFu
 
 /* bus_event flags: bit 0 = write (mirrors A2F_FLAG_WRITE) */
 #define A2F_PRO_FLAG_WRITE 0x01u
@@ -92,6 +121,7 @@ extern "C" {
 #define A2F_PRO_EV_IGNORED  1u /* not armed / not valid / not a write */
 #define A2F_PRO_EV_RANGE    2u /* outside the armed window (legal, tracked) */
 #define A2F_PRO_EV_DROPPED  3u /* queue full: invalidated (fail-closed) */
+#define A2F_PRO_EV_FAULT    4u /* A2-1911: sequence/overwrite/bank fault */
 
 /* a2f_pro_query() codes */
 #define A2F_PRO_Q_NOTREADY 0u
@@ -142,7 +172,11 @@ enum {
     A2F_PRO_REG_HITS0 = 0x43,    /* RO 4: in-window writes accepted */
     A2F_PRO_REG_HITS1 = 0x44,
     A2F_PRO_REG_HITS2 = 0x45,
-    A2F_PRO_REG_HITS3 = 0x46
+    A2F_PRO_REG_HITS3 = 0x46,
+    A2F_PRO_REG_BANK = 0x47,     /* RW: live bank identity (latch at ARM) */
+    A2F_PRO_REG_WRITTEN0 = 0x48, /* RO 2: sequential bytes accepted (A2-1911) */
+    A2F_PRO_REG_WRITTEN1 = 0x49,
+    A2F_PRO_REG_LATCH = 0x4A     /* RO: committed digest latched (0/1) */
 };
 
 /* ------------------------------------------------------------------ */
@@ -195,6 +229,12 @@ typedef struct {
     uint32_t drops;        /* dropped writes (saturating) */
     uint32_t ignored;      /* events outside any armed window */
     uint32_t query_count;  /* model instrumentation */
+
+    /* A2-1911 sequential publication state */
+    uint16_t written;      /* consecutive bytes accepted (base + written) */
+    uint8_t  bank;         /* live bank identity (BANK register) */
+    uint8_t  bank_lat;     /* bank identity latched at ARM */
+    uint8_t  latched;      /* 1 once a complete publication is frozen */
 } a2f_proactive_t;
 
 /* ------------------------------------------------------------------ */
@@ -211,9 +251,17 @@ int a2f_pro_port_write(a2f_proactive_t *p, uint8_t ext_off, uint8_t v);
 int a2f_pro_port_read(a2f_proactive_t *p, uint8_t ext_off, uint8_t *out);
 
 /* Passive tap: offer one observed bus write to the engine.  Called in
- * addition to the real store; returns an A2F_PRO_EV_* code. */
+ * addition to the real store; returns an A2F_PRO_EV_* code.  Under the
+ * A2-1911 contract only the next expected address (base+written) is
+ * accepted; anything else faults closed (A2F_PRO_EV_FAULT). */
 int a2f_pro_bus_write(a2f_proactive_t *p, uint16_t addr, uint8_t data,
                       uint8_t flags);
+
+/* Observed bank/ownership change (equivalent to a BANK register write).
+ * While armed, any value other than the latched identity (or UNKNOWN)
+ * invalidates the result: the engine cannot verify a bank from a 16-bit
+ * address.  Returns 0, or -1 on NULL. */
+int a2f_pro_bank(a2f_proactive_t *p, uint8_t bank);
 
 /* Fabric cycle: drain one queued write (CRC + dirty update).  Returns
  * 1 when work was done, 0 when idle. */

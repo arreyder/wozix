@@ -160,6 +160,9 @@ static int run_guest(const char *path, int with_card)
     uint8_t present;
     uint8_t dirty0;
     uint8_t magic;
+    uint8_t neg_bitmap;
+    uint8_t neg_crc;
+    uint8_t neg_count;
     uint64_t cycles = 0u;
     uint64_t engine = 0u;
 
@@ -175,6 +178,9 @@ static int run_guest(const char *path, int with_card)
     present = B.main_ram[0x0305];
     dirty0 = B.main_ram[0x0306];
     magic = B.main_ram[0x030F];
+    neg_bitmap = B.main_ram[0x0318];
+    neg_crc = B.main_ram[0x0319];
+    neg_count = B.main_ram[0x031A];
 
     {
         uint8_t buf[256];
@@ -186,13 +192,22 @@ static int run_guest(const char *path, int with_card)
     }
 
     printf("sdk-emu %-6s: pc=halted crc=%08x expect=%08x via_hw=%u present=%u "
-           "dirty0=%02x magic=%02x cycles=%llu engine=%llu\n",
+           "dirty0=%02x magic=%02x negbit=%02x negcrc=%02x negn=%u "
+           "cycles=%llu engine=%llu\n",
            with_card ? "card" : "absent", crc, expect,
-           via_hw, present, dirty0, magic,
+           via_hw, present, dirty0, magic, neg_bitmap, neg_crc, neg_count,
            (unsigned long long)cycles, (unsigned long long)engine);
 
     if (crc != expect || magic != 0x5Au) {
         fprintf(stderr, "sdk-emu: FAIL (crc/magic)\n");
+        return 1;
+    }
+    /* A2-1911: every unsupported sequence fell back to software and the
+     * fallback CRC matched the local final-memory software CRC. */
+    if (neg_bitmap != 0u || neg_crc != 0x5Au || neg_count != 8u) {
+        fprintf(stderr, "sdk-emu: FAIL (A2-1911 negative battery: "
+                        "bitmap=%02x crc=%02x count=%u)\n",
+                neg_bitmap, neg_crc, neg_count);
         return 1;
     }
     if (with_card) {

@@ -80,6 +80,10 @@ module a2fpga_proactive #(
     localparam [7:0] ERR_LEN   = 8'h01;
     localparam [7:0] ERR_RANGE = 8'h02;
     localparam [7:0] ERR_MOVED = 8'h03;
+    localparam [7:0] ERR_SEQ   = 8'h04; /* A2-1911 */
+    localparam [7:0] ERR_OVER  = 8'h05; /* A2-1911 */
+    localparam [7:0] ERR_BANK  = 8'h06; /* A2-1911 */
+    localparam [7:0] BANK_UNKNOWN = 8'hFF;
 
     /* side-port nibble offsets */
     localparam [3:0] EXT_IDX  = 4'hC;
@@ -117,6 +121,10 @@ module a2fpga_proactive #(
     localparam [6:0] R_FIFO     = 7'h42;
     localparam [6:0] R_HITS0    = 7'h43;
     localparam [6:0] R_HITS3    = 7'h46;
+    localparam [6:0] R_BANK     = 7'h47;
+    localparam [6:0] R_WRITTEN0 = 7'h48;
+    localparam [6:0] R_WRITTEN1 = 7'h49;
+    localparam [6:0] R_LATCH    = 7'h4A;
 
     /* register file */
     reg  [7:0]  base_lo, base_hi, len_lo, len_hi;
@@ -126,6 +134,13 @@ module a2fpga_proactive #(
     reg  [7:0]  reg_idx;
     reg  [31:0] seed_r, crc_state;
     reg  [7:0]  dirty_b [0:31];   /* 256-bit dirty bitmap, byte-addressable */
+
+    /* A2-1911 sequential publication contract */
+    reg  [15:0] wr_cnt_r;   /* accepted sequential bytes */
+    reg  [15:0] exp_addr_r; /* next expected address (base + wr_cnt) */
+    reg         latched_r;  /* 1 = the publication is complete/frozen */
+    reg  [7:0]  bank_r;     /* live bank identity (BANK register) */
+    reg  [7:0]  bank_lat_r; /* bank identity latched at ARM */
 
     /* snoop FIFO: {addr, data} x 16 */
     reg  [15:0] fifo_addr [0:FIFO_DEPTH-1];
@@ -146,9 +161,11 @@ module a2fpga_proactive #(
     wire [15:0] len_w  = {len_hi, len_lo};
     wire        armed  = status_r[0];
     wire        valid  = status_r[1];
+    wire        bank_ok = (bank_r == bank_lat_r);
 
     assign status  = (status_r & ~(ST_READY | ST_BUSY)) |
-                     ((valid && (fifo_count == 5'd0)) ? ST_READY : 8'h00) |
+                     ((valid && (fifo_count == 5'd0) && latched_r)
+                          ? ST_READY : 8'h00) |
                      ((valid && (fifo_count != 5'd0)) ? ST_BUSY : 8'h00);
     assign errcode = errcode_r;
     assign moved   = moved_r;
@@ -179,18 +196,29 @@ module a2fpga_proactive #(
     /* verilator lint_on BLKSEQ */
 
     assign crc = crc_state ^ 32'hFFFFFFFF;
+    /* The frozen snapshot IS the digest: post-commit writes are rejected
+     * (crc_state cannot move) and any fault clears latched_r/VALID. */
+    wire [31:0] crc_rd = crc_state ^ 32'hFFFFFFFF;
 
     /* ------------------------------------------------------------------ */
     /* Bus observation (combinational decisions)                          */
     /* ------------------------------------------------------------------ */
 
-    wire in_window = armed && valid && (bus_addr >= base_lat) &&
-                     ((bus_addr - base_lat) < len_lat);
-    wire enq_ok    = bus_we && in_window && (fifo_count != FIFO_DEPTH);
-    wire drop_ev   = bus_we && in_window && (fifo_count == FIFO_DEPTH);
-    wire range_ev  = bus_we && armed && valid && !((bus_addr >= base_lat) &&
-                     ((bus_addr - base_lat) < len_lat));
-    wire deq       = snoop_adv && (fifo_count != 5'd0);
+    /* A2-1911: only the next expected address of a bank-pinned,
+     * incomplete publication may enter the queue. */
+    wire in_win   = armed && valid && (bus_addr >= base_lat) &&
+                    ((bus_addr - base_lat) < len_lat);
+    wire in_window = in_win && bank_ok;
+    wire expected = (bus_addr == exp_addr_r);
+    wire seq_ok   = bus_we && in_window && (wr_cnt_r != len_lat) && expected;
+    wire enq_ok   = seq_ok && (fifo_count != FIFO_DEPTH);
+    wire drop_ev  = seq_ok && (fifo_count == FIFO_DEPTH);
+    wire seq_ev   = bus_we && in_window && (wr_cnt_r != len_lat) && !expected;
+    wire over_ev  = bus_we && in_window && (wr_cnt_r == len_lat);
+    wire range_ev = bus_we && armed && valid && bank_ok &&
+                    !((bus_addr >= base_lat) &&
+                      ((bus_addr - base_lat) < len_lat));
+    wire deq      = snoop_adv && (fifo_count != 5'd0);
 
     wire [3:0]  tail = fifo_head + fifo_count[3:0];
     /* drain-time block index: low 6 bits are the in-block offset */
@@ -214,6 +242,34 @@ module a2fpga_proactive #(
         begin
             status_r  <= (status_r | ST_BADID) & ~ST_VALID;
             errcode_r <= ERR_MOVED;
+            latched_r <= 1'b0;
+        end
+    endtask
+
+    /* A2-1911 sequence faults (sticky ST_ERR + errcode, latch dropped) */
+    task do_fault_seq;
+        begin
+            status_r  <= (status_r | ST_ERR) & ~ST_VALID;
+            errcode_r <= ERR_SEQ;
+            latched_r <= 1'b0;
+        end
+    endtask
+
+    task do_fault_over;
+        begin
+            status_r  <= (status_r | ST_ERR) & ~ST_VALID;
+            errcode_r <= ERR_OVER;
+            latched_r <= 1'b0;
+        end
+    endtask
+
+    /* A bank identity change is a "the world moved" fault: the engine
+     * cannot verify a RamWorks/Aux bank from a 16-bit address. */
+    task do_fault_bank;
+        begin
+            status_r  <= (status_r | ST_STALE) & ~ST_VALID;
+            errcode_r <= ERR_BANK;
+            latched_r <= 1'b0;
         end
     endtask
 
@@ -222,16 +278,29 @@ module a2fpga_proactive #(
             if ((len_w == 16'd0) || (len_w > MAX_LEN)) begin
                 status_r  <= ST_ERR;
                 errcode_r <= ERR_LEN;
+                latched_r <= 1'b0;
+                wr_cnt_r  <= 16'd0;
             end else if ((base_w < 16'h0200) ||
                          (({1'b0, base_w} + {1'b0, len_w}) > 17'h0C000)) begin
                 status_r  <= ST_ERR;
                 errcode_r <= ERR_RANGE;
+                latched_r <= 1'b0;
+                wr_cnt_r  <= 16'd0;
+            end else if (bank_r == BANK_UNKNOWN) begin
+                status_r  <= ST_ERR;
+                errcode_r <= ERR_BANK;
+                latched_r <= 1'b0;
+                wr_cnt_r  <= 16'd0;
             end else begin
                 gen_lat_r  <= gen_r;
                 id_lat_r   <= idtag_r;
+                bank_lat_r <= bank_r;
                 base_lat   <= {base_hi, base_lo};
                 len_lat    <= {len_hi, len_lo};
                 crc_state  <= seed_r;
+                exp_addr_r <= {base_hi, base_lo};
+                latched_r  <= 1'b0;
+                wr_cnt_r   <= 16'd0;
                 for (k = 0; k < 32; k = k + 1) begin
                     dirty_b[k] <= 8'h00;
                 end
@@ -285,6 +354,10 @@ module a2fpga_proactive #(
                     idtag_r <= v;
                     if (armed && (v != id_lat_r)) do_fault_badid;
                 end
+                R_BANK: begin
+                    bank_r <= v;
+                    if (armed && (v != bank_lat_r)) do_fault_bank;
+                end
                 R_SEED0: begin
                     seed_r[7:0] <= v;
                     if (armed) do_fault_stale;
@@ -324,6 +397,11 @@ module a2fpga_proactive #(
             idtag_r <= 8'h00;
             gen_lat_r <= 8'h00;
             id_lat_r  <= 8'h00;
+            bank_r    <= 8'h00;
+            bank_lat_r <= 8'h00;
+            wr_cnt_r  <= 16'd0;
+            exp_addr_r <= 16'd0;
+            latched_r <= 1'b0;
             status_r  <= 8'h00;
             errcode_r <= ERR_NONE;
             reg_idx   <= 8'h00;
@@ -352,12 +430,26 @@ module a2fpga_proactive #(
                 end
                 fifo_head <= fifo_head + 4'd1;
                 moved_r   <= moved_r + 32'd1;
+                /* A2-1911: the last queued byte of a complete, valid
+                 * publication latches the committed digest. */
+                if (valid && (wr_cnt_r == len_lat) &&
+                    (fifo_count == 5'd1)) begin
+                    latched_r <= 1'b1;
+                end
             end
             /* observed write: enqueue or fail closed */
             if (enq_ok) begin
                 fifo_addr[tail] <= bus_addr;
                 fifo_data[tail] <= bus_wdata;
-                hits_r <= hits_r + 32'd1;
+                hits_r   <= hits_r + 32'd1;
+                wr_cnt_r <= wr_cnt_r + 16'd1;
+                exp_addr_r <= exp_addr_r + 16'd1;
+            end
+            if (seq_ev) begin
+                do_fault_seq;
+            end
+            if (over_ev) begin
+                do_fault_over;
             end
             if (range_ev) begin
                 range_r <= range_r + 32'd1;
@@ -365,6 +457,7 @@ module a2fpga_proactive #(
             if (drop_ev) begin
                 drops_r  <= drops_r + 32'd1;
                 status_r <= (status_r | ST_OVERFLOW) & ~ST_VALID;
+                latched_r <= 1'b0;
             end
             if (deq && enq_ok) begin
                 fifo_count <= fifo_count;
@@ -412,9 +505,13 @@ module a2fpga_proactive #(
             R_GEN_LAT: rdata = gen_lat_r;
             R_ID_LAT:  rdata = id_lat_r;
             R_FIFO:    rdata = {3'b000, fifo_count};
+            R_BANK:    rdata = bank_r;
+            R_WRITTEN0: rdata = wr_cnt_r[7:0];
+            R_WRITTEN1: rdata = wr_cnt_r[15:8];
+            R_LATCH:   rdata = {7'b0, latched_r};
             default: begin
                 if ((reg_idx[6:0] >= R_CRC0) && (reg_idx[6:0] <= R_CRC3)) begin
-                    rdata = crc[({1'b0, reg_idx[3:0]} - 4'd12) * 8 +: 8];
+                    rdata = crc_rd[({1'b0, reg_idx[3:0]} - 4'd12) * 8 +: 8];
                 end else if ((reg_idx[6:0] >= R_DIRTY0) &&
                              (reg_idx[6:0] <= R_DIRTY31)) begin
                     rdata = dirty_b[dirty_sel];

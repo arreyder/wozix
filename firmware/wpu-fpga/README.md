@@ -29,6 +29,37 @@ one-hot set (`bit[idx] <= 1`) costs an N-way write decode — ~2,800 LUTs
 at N=256 — while byte-addressable memory with a one-hot byte write costs
 tens; prefer the latter for wide bitmaps.
 
+## A2-1911 sequential publication contract
+
+The proactive engine's original contract accepted any in-range observed
+write into the FIFO and advanced the CRC in observation order, so a
+`READY` query was reported as the CRC of the *write-event stream* — not
+in general the CRC of the final buffer contents (peer review on GitHub
+#19).  It now enforces a narrow **sequential publication contract** in
+the C model, the RTL, the portable SDK and the bare-65C02 guest path:
+
+- exactly one observed write at each consecutive expected address
+  (`base`..`base+len-1`) in that order, no write after the window is
+  complete (sticky `ERR_SEQ` / `ERR_OVER` on any deviation);
+- the bank/ownership identity (BANK register, `$C0CC-$C0CF`, default 0 =
+pinned main RAM) is latched at ARM and any switch while armed
+  invalidates (`ERR_BANK`) — a 16-bit address can never identify a
+  RamWorks/Aux bank, and an unknown bank is refused at ARM;
+- a complete publication freezes the snapshot (LATCH register,
+  `WRITTEN`/len, `STATUS.READY`); the SDK re-reads STATUS/GEN/WRITTEN/
+  MOVED **before and after** the multi-byte CRC+dirty burst, so any
+  mutation, re-arm or bank switch interleaving the readback falls back
+to software;
+- the software fallback computes the CRC of the final memory with the
+  seed latched at ARM, so callers never observe a wrong digest.
+
+Gates: `build/test_proactive_seq` (red-first C model suite),
+`rtl/tb_a2fpga_proactive_seq.v` (the same scenarios against the RTL),
+the SDK `test_seq_negatives` and the guest negative battery in
+`test/proactive_sdk_guest.c` (`$0318` bitmap, checked by `make sdk-emu`).
+SYNTH-prep overhead: LUT1-4 2468→2727 (+2.1% of the A2N20v2 free
+budget), DFF 953→1008, **BSRAM 0**.
+
 ## Freestanding LLVM-MOS bare-65C02 harness recipe (A2-1868/A2-1874)
 
 Some SDK work must run as *real 65C02 object code* inside the vrEmu6502
