@@ -16,6 +16,7 @@
 /* --- Board targets ----------------------------------------------------- */
 #define WPU_BOARD_A2PICO2      0x0001u /* A2Pico2 reference peripheral, slot 5 */
 #define WPU_BOARD_COGS_CARRIER 0x0002u /* CoGS carrier, slot 6, owner-gated    */
+#define WPU_BOARD_COGS_OPEN    0x0003u /* clean-slate open CoGS (A2-1900)      */
 
 #define WPU_SLOT_A2PICO2 5u
 #define WPU_SLOT_COGS    6u
@@ -41,7 +42,13 @@ enum wpu_signal {
     WPU_SIG_COUNT
 };
 
-#define WPU_PINMAP_FLAG_UNPROBED 0x01u /* no bench-verified GPIO map yet   */
+/* A map is a *placeholder* while UNPROBED is set: every gpio entry must be
+ * treated as unknown and must not be touched (A2-1900).  A map may only be
+ * used to drive the bus when UNPROBED is clear AND CONTINUITY_VERIFIED is
+ * set -- the latter is the compiled-in marker of the metered per-net
+ * continuity record the clean-slate open CoGS target requires. */
+#define WPU_PINMAP_FLAG_UNPROBED              0x01u /* no bench-verified GPIO map yet */
+#define WPU_PINMAP_FLAG_CONTINUITY_VERIFIED   0x02u /* continuity record compiled in  */
 #define WPU_GPIO_MAX             48u   /* RP2350B package upper GPIO bound  */
 
 typedef struct {
@@ -72,6 +79,7 @@ typedef struct {
 
 const wpu_board_t *wpu_board_a2pico2(void);
 const wpu_board_t *wpu_board_cogs(void);
+const wpu_board_t *wpu_board_cogs_open(void);
 const wpu_board_t *wpu_board_find(uint16_t board_id);
 const char *wpu_board_name(uint16_t board_id);
 

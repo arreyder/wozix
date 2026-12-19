@@ -38,12 +38,20 @@ project(wpu_rp2350 C CXX ASM)
 # whole bank; the 36 KiB wpu_verify scratch moved to static storage instead.
 set(WPU_PICO_STACK_SIZE 0x1000 CACHE STRING "Core-0 main stack (A2-1877, <= 0x1000)")
 
+# A2-1900: the clean-slate open CoGS target (main_cogs_open.c) builds
+# alongside the reference target.  It shares the WPU core/runtime sources,
+# adds the bus-safe startup, the placeholder board descriptor and the W5500
+# seam, and emits its own .uf2/.elf/.map.  A missing SDK still fails this
+# configure loudly with the WPU-PICO-SKIP token (the Makefile's 'pico'
+# target keeps host CI green).
+set(WPU_BUILD_COGS_OPEN ON CACHE BOOL
+    "Build the clean-slate open CoGS firmware target (A2-1900)")
+
 pico_sdk_init()
 
-add_executable(wpu-rp2350-firmware
-    # A2-1877: single standalone USB CDC entry (A2-1875 main_cdc.c +
-    # A2-1876 pico_stdio_usb transport); see main_cdc.c header.
-    main_cdc.c
+# Shared hardware-independent objects: exactly what `make test` covers on
+# the host, so the cross-build cannot drift from the tested core.
+set(WPU_COMMON_SOURCES
     ../src/wpu_crc.c
     ../src/wpu_ring.c
     ../src/wpu_proto.c
@@ -56,6 +64,13 @@ add_executable(wpu-rp2350-firmware
     ../../wpu-runtime/src/wpu_verify.c
     ../../wpu-runtime/src/wpu_vm.c
     ../../wpu-runtime/src/wpu_rp2350_bridge.c
+)
+
+add_executable(wpu-rp2350-firmware
+    # A2-1877: single standalone USB CDC entry (A2-1875 main_cdc.c +
+    # A2-1876 pico_stdio_usb transport); see main_cdc.c header.
+    main_cdc.c
+    ${WPU_COMMON_SOURCES}
 )
 target_include_directories(wpu-rp2350-firmware PRIVATE
     ../include
@@ -78,3 +93,30 @@ else()
 endif()
 # A2-1876: emit .uf2/.bin/.map/.dis next to the .elf (picotool fetched by SDK).
 pico_add_extra_outputs(wpu-rp2350-firmware)
+
+if (WPU_BUILD_COGS_OPEN)
+    add_executable(wpu-rp2350-cogs-open-firmware
+        main_cogs_open.c
+        ../src/wpu_board_cogs_open.c
+        ../src/wpu_gpio_safe.c
+        # A2-1900: the W5500 seam is linked as its own module; it stays
+        # disabled until the continuity record gives it real SPI pins.
+        ../src/w5500_spi.c
+        ${WPU_COMMON_SOURCES}
+    )
+    target_include_directories(wpu-rp2350-cogs-open-firmware PRIVATE
+        ../include
+        ../../wpu-runtime/include)
+    target_link_libraries(wpu-rp2350-cogs-open-firmware PRIVATE pico_stdlib)
+    target_compile_definitions(wpu-rp2350-cogs-open-firmware PRIVATE
+        PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE})
+    target_compile_options(wpu-rp2350-cogs-open-firmware PRIVATE
+        -fstack-usage -fcallgraph-info=su)
+    pico_enable_stdio_usb(wpu-rp2350-cogs-open-firmware ${WPU_PICO_USB_STDIO})
+    if (WPU_PICO_USB_STDIO)
+        pico_enable_stdio_uart(wpu-rp2350-cogs-open-firmware 0)
+    else()
+        pico_enable_stdio_uart(wpu-rp2350-cogs-open-firmware 1)
+    endif()
+    pico_add_extra_outputs(wpu-rp2350-cogs-open-firmware)
+endif()

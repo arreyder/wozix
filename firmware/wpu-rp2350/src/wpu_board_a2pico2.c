@@ -45,6 +45,8 @@ const wpu_board_t *wpu_board_find(uint16_t board_id)
         return wpu_board_a2pico2();
     if (board_id == WPU_BOARD_COGS_CARRIER)
         return wpu_board_cogs();
+    if (board_id == WPU_BOARD_COGS_OPEN)
+        return wpu_board_cogs_open();
     return NULL;
 }
 
@@ -68,7 +70,11 @@ uint16_t wpu_caps_encode(const wpu_board_t *b, uint8_t out[WPU_CAPS_PAYLOAD_LEN]
         flags |= WPU_CAPS_FLAG_REVERSIBLE_BOOT;
     if (b->coGS_guard != 0u)
         flags |= WPU_CAPS_FLAG_OWNER_GATED;
-    if (b->pins != NULL && (b->pins->flags & WPU_PINMAP_FLAG_UNPROBED) == 0u)
+    /* "Probed" means the metered continuity record is compiled in, not
+     * merely that the placeholder flag was cleared (A2-1900). */
+    if (b->pins != NULL &&
+        (b->pins->flags & WPU_PINMAP_FLAG_UNPROBED) == 0u &&
+        (b->pins->flags & WPU_PINMAP_FLAG_CONTINUITY_VERIFIED) != 0u)
         flags |= WPU_CAPS_FLAG_PINMAP_PROBED;
 
     wpu_wr16(&out[WPU_CAPS_OFF_BOARD_ID], b->board_id);

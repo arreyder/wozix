@@ -97,8 +97,18 @@ int wpu_board_validate(const wpu_board_t *b, char *err, size_t errlen)
     }
     if (b->pins == NULL)
         return fail(err, errlen, "missing pin map");
-    if ((b->pins->flags & WPU_PINMAP_FLAG_UNPROBED) == 0u) {
+    if ((b->pins->flags & WPU_PINMAP_FLAG_UNPROBED) != 0u) {
+        /* A placeholder map must not claim continuity (A2-1900), and its
+         * GPIO entries are unknown by definition: nothing to range-check. */
+        if ((b->pins->flags & WPU_PINMAP_FLAG_CONTINUITY_VERIFIED) != 0u)
+            return fail(err, errlen, "unprobed map claims continuity");
+    } else {
         unsigned i, j;
+
+        /* A usable bus map must carry the compiled-in continuity marker:
+         * merely clearing UNPROBED is not a record (A2-1900). */
+        if ((b->pins->flags & WPU_PINMAP_FLAG_CONTINUITY_VERIFIED) == 0u)
+            return fail(err, errlen, "probed map without continuity record");
 
         for (i = 0; i < WPU_SIG_COUNT; i++) {
             if (b->pins->gpio[i] >= WPU_GPIO_MAX)

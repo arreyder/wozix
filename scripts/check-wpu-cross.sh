@@ -144,30 +144,46 @@ out=$(env -u PICO_SDK_PATH make -C "$FW" pico-check PICO_SDK_PATH= 2>&1); rc=$?
 { [ $rc -ne 0 ] && case "$out" in *WPU-PICO-SKIP*) true;; *) false;; esac; }
 note $? "make pico-check: WPU-PICO-SKIP and non-zero without the SDK"
 
-# --- A2-1884: linked-ELF stack gate (needs the real Pico SDK) --------------
-# __StackTop-__StackBottom from the linked firmware ELF must cover the worst
+# --- A2-1884/A2-1900: linked-ELF stack gates (need the real Pico SDK) -----
+# __StackTop-__StackBottom from each linked firmware ELF must cover the worst
 # modeled call chain (tools/a2stack.py over -fcallgraph-info=su .ci files,
 # with the registered bridge hook attached at its indirect call site) plus
 # WPU_STACK_MARGIN (default 1024 B for IRQ/SDK frames that are not modeled).
+# The .ci inputs are scoped to one target's CMakeFiles dir: both firmwares
+# link a `main`, so the whole build dir would merge two call graphs (A2-1900).
 MARGIN=${WPU_STACK_MARGIN:-1024}
+stack_gate() { # elf target-dir label
+    local stk worst
+
+    stk=$(arm-none-eabi-nm "$1" 2>/dev/null | awk '
+        $3=="__StackTop"{t=strtonum("0x"$1)} $3=="__StackBottom"{b=strtonum("0x"$1)}
+        END{if(t&&b) print t-b; else print 0}')
+    worst=$(python3 "$ROOT/tools/a2stack.py" \
+        --attach wpu_proto_feed.part.0=bridge_hook "$2" -- main \
+        2>"$OUT/a2stack-$3.err" | awk '{print $2; exit}')
+    echo "crosscheck elf-stack $3: __StackTop-__StackBottom=${stk} B; worst modeled=${worst:-?} B (+margin $MARGIN)"
+    [ "$stk" -gt 0 ] && [ -n "$worst" ] && [ "$stk" -ge $((worst + MARGIN)) ]
+}
 if [ -n "${PICO_SDK_PATH:-}" ]; then
     PB="$OUT/pico-elf"
     rm -rf "$PB"
     CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-12} \
         make -C "$FW" pico BUILD="$PB" >"$OUT/pico-elf.log" 2>&1
-    note $? "pico ELF build for the stack gate"
-    ELF="$PB/pico/wpu-rp2350-firmware.elf"
-    STK=$(arm-none-eabi-nm "$ELF" 2>/dev/null | awk '
-        $3=="__StackTop"{t=strtonum("0x"$1)} $3=="__StackBottom"{b=strtonum("0x"$1)}
-        END{if(t&&b) print t-b; else print 0}')
-    WORST=$(python3 "$ROOT/tools/a2stack.py" \
-        --attach wpu_proto_feed.part.0=bridge_hook "$PB/pico/CMakeFiles" -- main \
-        2>"$OUT/a2stack.err" | awk '{print $2; exit}')
-    echo "crosscheck elf-stack: __StackTop-__StackBottom=${STK} B; worst modeled=${WORST:-?} B (+margin $MARGIN)"
-    { [ "$STK" -gt 0 ] && [ -n "$WORST" ] && [ "$STK" -ge $((WORST + MARGIN)) ]; }
-    note $? "ELF stack $STK B >= worst modeled ${WORST:-?} + margin $MARGIN B"
+    note $? "pico ELF build for the stack gates"
+    stack_gate "$PB/pico/wpu-rp2350-firmware.elf" \
+        "$PB/pico/CMakeFiles/wpu-rp2350-firmware.dir" firmware
+    note $? "reference ELF stack covers its worst modeled chain + margin ${MARGIN} B"
+    COGS_ELF="$PB/pico/wpu-rp2350-cogs-open-firmware.elf"
+    if [ -f "$COGS_ELF" ]; then
+        stack_gate "$COGS_ELF" \
+            "$PB/pico/CMakeFiles/wpu-rp2350-cogs-open-firmware.dir" cogs-open
+        note $? "cogs-open ELF stack covers its worst modeled chain + margin ${MARGIN} B"
+    else
+        echo "WPU-COGS-OPEN-ELF-SKIP: cogs-open ELF missing (WPU_BUILD_COGS_OPEN=OFF?)"
+        note 1 "cogs-open ELF present in the SDK build"
+    fi
 else
-    echo "WPU-ELF-STACK-SKIP: linked-ELF stack gate not run (PICO_SDK_PATH is not set)"
+    echo "WPU-ELF-STACK-SKIP: linked-ELF stack gates not run (PICO_SDK_PATH is not set)"
 fi
 
 echo "check-wpu-cross: PASS=$pass FAIL=$fail"

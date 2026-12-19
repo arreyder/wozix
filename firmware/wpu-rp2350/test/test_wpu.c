@@ -111,6 +111,7 @@ static void test_boards(void)
 {
     const wpu_board_t *a = wpu_board_a2pico2();
     const wpu_board_t *c = wpu_board_cogs();
+    const wpu_board_t *o = wpu_board_cogs_open();
     wpu_board_t m;
     wpu_pinmap_t pm;
     char err[64];
@@ -140,8 +141,23 @@ static void test_boards(void)
     CHECK((c->caps & WPU_CAP_SMARTPORT) == 0u, "CoGS is not claimed as SmartPort");
     CHECK(wpu_board_validate(c, err, sizeof err) == 0, "CoGS validates");
 
+    /* A2-1900: clean-slate open CoGS target (placeholder pin map). */
+    CHECK(o->board_id == WPU_BOARD_COGS_OPEN, "cogs-open board id");
+    CHECK(o->slot == WPU_SLOT_COGS, "cogs-open slot 6");
+    CHECK(o->coGS_guard == 1u, "cogs-open keeps the resident-firmware guard");
+    CHECK((o->recovery & WPU_REC_OWNER_ONLY) != 0u,
+          "cogs-open recovery is owner-only");
+    CHECK((o->caps & WPU_CAP_OWNER_GATED_RESET) != 0u,
+          "cogs-open reset is owner-gated");
+    CHECK(o->pins != NULL &&
+              (o->pins->flags & WPU_PINMAP_FLAG_UNPROBED) != 0u &&
+              (o->pins->flags & WPU_PINMAP_FLAG_CONTINUITY_VERIFIED) == 0u,
+          "cogs-open pin map is an unverified placeholder");
+    CHECK(wpu_board_validate(o, err, sizeof err) == 0, "cogs-open validates");
+
     CHECK(wpu_board_find(WPU_BOARD_A2PICO2) == a, "find A2Pico2");
     CHECK(wpu_board_find(WPU_BOARD_COGS_CARRIER) == c, "find CoGS");
+    CHECK(wpu_board_find(WPU_BOARD_COGS_OPEN) == o, "find cogs-open");
     CHECK(wpu_board_find(0xFFFFu) == NULL, "find unknown is NULL");
     CHECK(strcmp(wpu_board_name(WPU_BOARD_COGS_CARRIER), c->name) == 0,
           "board name");
@@ -191,9 +207,31 @@ static void test_boards(void)
     memset(&pm, 0, sizeof pm);
     for (i = 0; i < WPU_SIG_COUNT; i++)
         pm.gpio[i] = (uint8_t)(i + 2u);
+    pm.flags = WPU_PINMAP_FLAG_CONTINUITY_VERIFIED;
     m = *a;
     m.pins = &pm;
     CHECK(wpu_board_validate(&m, err, sizeof err) == 0, "probed map validates");
+
+    /* A2-1900: clearing UNPROBED without the continuity record is not a
+     * probed map; and a placeholder may never claim continuity. */
+    pm.flags = 0u;
+    CHECK(wpu_board_validate(&m, err, sizeof err) == -1,
+          "probed map without continuity record");
+    pm.flags = WPU_PINMAP_FLAG_UNPROBED | WPU_PINMAP_FLAG_CONTINUITY_VERIFIED;
+    CHECK(wpu_board_validate(&m, err, sizeof err) == -1,
+          "unprobed map claiming continuity");
+    pm.flags = WPU_PINMAP_FLAG_CONTINUITY_VERIFIED;
+
+    /* CAPS reports PINMAP_PROBED only for a continuity-verified map. */
+    flags = 0u;
+    CHECK(wpu_caps_encode(&m, pl, &flags) == WPU_CAPS_PAYLOAD_LEN &&
+              (flags & WPU_CAPS_FLAG_PINMAP_PROBED) != 0u,
+          "probed map reports PINMAP_PROBED");
+    flags = 0u;
+    CHECK(wpu_caps_encode(o, pl, &flags) == WPU_CAPS_PAYLOAD_LEN &&
+              (flags & WPU_CAPS_FLAG_PINMAP_PROBED) == 0u,
+          "placeholder map does not report PINMAP_PROBED");
+
     pm.gpio[3] = pm.gpio[2];
     CHECK(wpu_board_validate(&m, err, sizeof err) == -1, "duplicate gpio");
     pm.gpio[3] = 5u;

@@ -25,13 +25,27 @@ SRCS = $(SRCDIR)/wpu_crc.c \
        $(SRCDIR)/wpu_proto.c \
        $(SRCDIR)/wpu_board_a2pico2.c \
        $(SRCDIR)/wpu_board_cogs.c \
+       $(SRCDIR)/wpu_board_cogs_open.c \
+       $(SRCDIR)/wpu_gpio_safe.c \
        $(SRCDIR)/wpu_usb_cdc.c
-HDRS = $(INCDIR)/wpu_abi.h $(INCDIR)/wpu_bsp.h $(INCDIR)/wpu_usb_cdc.h
+HDRS = $(INCDIR)/wpu_abi.h $(INCDIR)/wpu_bsp.h $(INCDIR)/wpu_usb_cdc.h \
+       $(INCDIR)/wpu_gpio_safe.h $(INCDIR)/w5500_spi_iface.h
 OBJS = $(BUILD)/wpu_crc.o \
        $(BUILD)/wpu_ring.o \
        $(BUILD)/wpu_proto.o \
        $(BUILD)/wpu_board_a2pico2.o \
-       $(BUILD)/wpu_board_cogs.o
+       $(BUILD)/wpu_board_cogs.o \
+       $(BUILD)/wpu_board_cogs_open.o \
+       $(BUILD)/wpu_gpio_safe.o
+
+# A2-1900: the W5500 networking seam is its own archive so it can evolve and
+# be released independently of the WPU compute core (spec section 4).
+NET_SRCS = $(SRCDIR)/w5500_spi.c
+NET_LIB  = $(BUILD)/libwpu-net.a
+GPIO_SAFE_SRC = tests/test_wpu_gpio_safe.c
+NET_TEST_SRC  = tests/test_w5500_spi.c
+IND_TEST_SRC  = tests/test_w5500_independence.c
+IND_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
 TEST_SRC = test/test_wpu.c
 LIB      = $(BUILD)/libwpu.a
 
@@ -95,7 +109,7 @@ CROSS_CFLAGS = -mcpu=cortex-m33 -mthumb -Os -std=c11 -Wall -Wextra -Werror \
                -pedantic -ffunction-sections -fdata-sections -DWPU_RP2350 \
                -fstack-usage \
                -I$(INCDIR) -I$(FPGA_DIR)/include -I$(RT_DIR)/include
-CROSS_FIRMWARE_SRCS = $(SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
+CROSS_FIRMWARE_SRCS = $(SRCS) $(NET_SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
                       wpu_firmware.c $(FPGA_SRC) $(RT_DIR)/src/wpu_verify.c \
                       $(RT_DIR)/src/wpu_vm.c $(RT_DIR)/src/wpu_rp2350_bridge.c
 
@@ -105,7 +119,7 @@ PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
 .PHONY: all test test-plain test-sanitize pico pico-check crosscheck cdc-sim clean
 
-all: $(LIB) $(TRACE_OBJ)
+all: $(LIB) $(NET_LIB) $(TRACE_OBJ)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -115,6 +129,10 @@ $(BUILD)/%.o: $(SRCDIR)/%.c $(HDRS) | $(BUILD)
 
 $(LIB): $(OBJS)
 	$(AR) rcs $@ $^
+
+$(NET_LIB): $(NET_SRCS) $(INCDIR)/w5500_spi_iface.h | $(BUILD)
+	$(CC) $(CFLAGS) -I$(INCDIR) -c $(NET_SRCS) -o $(BUILD)/w5500_spi.o
+	$(AR) rcs $@ $(BUILD)/w5500_spi.o
 
 # The trace service needs the wpu-fpga a2trace_v1 headers; it is not part
 # of libwpu.a so the core archive stays free of cross-pillar objects.
@@ -147,7 +165,8 @@ $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
 
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device \
-    $(CDC_HDRS) | $(BUILD)
+    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) \
+    | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
 	$(BUILD)/test_wpu_plain
@@ -166,9 +185,22 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	$(BUILD)/test_wpu_trace_wsp_plain
 	@echo "== wpuctl trace device harness (built above) =="
 	ls -l $(BUILD)/host_trace_device >/dev/null
+	@echo "== bus-safe GPIO startup tests (plain) =="
+	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(GPIO_SAFE_SRC) \
+	    -o $(BUILD)/test_wpu_gpio_safe_plain
+	$(BUILD)/test_wpu_gpio_safe_plain
+	@echo "== W5500 SPI seam tests (plain) =="
+	$(CC) $(CFLAGS) -I$(INCDIR) $(NET_SRCS) $(NET_TEST_SRC) \
+	    -o $(BUILD)/test_w5500_spi_plain
+	$(BUILD)/test_w5500_spi_plain
+	@echo "== W5500/compute independence tests (plain) =="
+	$(CC) $(CFLAGS) $(IND_CFLAGS) $(SRCS) $(RT_BRIDGE_SRC) $(NET_SRCS) \
+	    $(IND_TEST_SRC) -o $(BUILD)/test_w5500_independence_plain
+	$(BUILD)/test_w5500_independence_plain
 
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
-    $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(CDC_HDRS) | $(BUILD)
+    $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
+    $(GPIO_SAFE_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -193,7 +225,22 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	        $(TRACE_CFLAGS) $(TRACE_SRC) $(VENDOR_TRACE_ASAN_OBJ) \
 	        -o $(BUILD)/test_wpu_trace_wsp_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
-	        $(BUILD)/test_wpu_trace_wsp_san; \
+	        $(BUILD)/test_wpu_trace_wsp_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -I$(INCDIR) $(SRCS) $(GPIO_SAFE_SRC) \
+	        -o $(BUILD)/test_wpu_gpio_safe_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_gpio_safe_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -I$(INCDIR) $(NET_SRCS) $(NET_TEST_SRC) \
+	        -o $(BUILD)/test_w5500_spi_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_w5500_spi_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(IND_CFLAGS) $(SRCS) $(RT_BRIDGE_SRC) $(NET_SRCS) $(IND_TEST_SRC) \
+	        -o $(BUILD)/test_w5500_independence_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_w5500_independence_san; \
 	else \
 	    echo "sanitizers unavailable - skipped"; \
 	fi
