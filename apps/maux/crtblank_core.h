@@ -159,6 +159,85 @@ static void cb_mover_step(struct cb_mover *m, unsigned char cols,
     }
 }
 
+/* ---- modifier-key wake (A2-2010) --------------------------------------- */
+/*
+ * Enhanced //e modifier inputs (game-port PB lines, read-only):
+ *   $C061 bit7 = 1 while Open-Apple is pressed (active-high)
+ *   $C062 bit7 = 1 while Closed-Apple is pressed (active-high)
+ *   $C063 bit7 = 0 while Shift is pressed on IIe shift-key-mod hardware
+ *                (active-low; bit7 = 1 at rest).  Without the mod PB2 is
+ *                not driven by Shift at all, so its resting level is
+ *                whatever the board/pull hardware gives -- it must never
+ *                be treated as "pressed" on its own.  Hence the watch
+ *                below wakes only on a debounced transition into the
+ *                pressed state from the state sampled when the saver was
+ *                entered: a key already held (or a stuck/floating line)
+ *                at entry is the resting baseline and cannot wake until
+ *                it has been seen released and pressed again.
+ */
+#define CB_MOD_SHIFT  1
+#define CB_MOD_OPEN   2
+#define CB_MOD_CLOSED 4
+#define CB_MOD_ALL    (CB_MOD_SHIFT | CB_MOD_OPEN | CB_MOD_CLOSED)
+
+/* Normalise the three raw register bytes to a pressed-mask. */
+static unsigned char cb_mod_pressed(unsigned char c061, unsigned char c062,
+                                    unsigned char c063)
+{
+    unsigned char m = 0;
+
+    if ((c063 & 0x80u) == 0)
+        m |= CB_MOD_SHIFT;          /* active-low */
+    if (c061 & 0x80u)
+        m |= CB_MOD_OPEN;           /* active-high */
+    if (c062 & 0x80u)
+        m |= CB_MOD_CLOSED;         /* active-high */
+    return m;
+}
+
+struct cb_modwatch {
+    unsigned char armed;     /* bits seen released since seeding */
+    unsigned char cand;      /* candidate newly-pressed mask */
+    unsigned char count;     /* consecutive polls seeing cand */
+    int seeded;
+};
+
+static void cb_modwatch_seed(struct cb_modwatch *w, unsigned char pressed)
+{
+    w->armed = (unsigned char)~pressed & CB_MOD_ALL;
+    w->cand = 0;
+    w->count = 0;
+    w->seeded = 1;
+}
+
+/* Poll once with the current pressed-mask.  Returns 1 when an armed
+ * modifier has been seen pressed on CB_MOD_POLLS consecutive polls
+ * (debounce against a floating PB2), else 0.  The first poll after
+ * seeding only establishes the baseline. */
+#define CB_MOD_POLLS 2
+static int cb_modwatch_update(struct cb_modwatch *w, unsigned char pressed)
+{
+    unsigned char fresh;
+
+    if (!w->seeded) {
+        cb_modwatch_seed(w, pressed);
+        return 0;
+    }
+    w->armed |= (unsigned char)~pressed & CB_MOD_ALL;  /* re-arm on release */
+    fresh = (unsigned char)(pressed & w->armed);
+    if (!fresh) {
+        w->cand = 0;
+        w->count = 0;
+        return 0;
+    }
+    if (fresh != w->cand) {
+        w->cand = fresh;
+        w->count = 1;
+        return 0;
+    }
+    return ++w->count >= CB_MOD_POLLS;
+}
+
 /* ---- sequences and text ------------------------------------------------ */
 
 /* ESC[2J ESC[H -- erase all, home. */

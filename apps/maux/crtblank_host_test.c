@@ -205,8 +205,72 @@ static void test_sequences(void)
     }
 }
 
+static void test_modwatch(void)
+{
+    struct cb_modwatch w;
+    int i, woke;
+
+    /* Register decode: Open/Closed active-high, Shift active-low. */
+    check(cb_mod_pressed(0x00, 0x00, 0x80) == 0, "mod: all at rest -> none pressed");
+    check(cb_mod_pressed(0x80, 0x00, 0x80) == CB_MOD_OPEN, "mod: $C061 bit7 -> Open");
+    check(cb_mod_pressed(0x00, 0x80, 0x80) == CB_MOD_CLOSED, "mod: $C062 bit7 -> Closed");
+    check(cb_mod_pressed(0x00, 0x00, 0x00) == CB_MOD_SHIFT,
+          "mod: $C063 bit7 clear (active-low) -> Shift");
+    check(cb_mod_pressed(0x7F, 0xFF, 0xFF) == CB_MOD_CLOSED,
+          "mod: low bits ignored, only bit7 counts");
+    check(cb_mod_pressed(0x80, 0x80, 0x00) == CB_MOD_ALL, "mod: all three pressed");
+
+    /* (a) Steady resting state never wakes, however long it is polled. */
+    memset(&w, 0, sizeof w);
+    woke = 0;
+    for (i = 0; i < 100; ++i)
+        woke |= cb_modwatch_update(&w, 0);
+    check(!woke, "mod: steady resting state stays asleep (100 polls)");
+
+    /* (b) Each modifier, pressed after entry, wakes after debounce --
+     *     and a single-poll glitch (floating PB2) does not. */
+    {
+        static const unsigned char mods[3] = { CB_MOD_SHIFT, CB_MOD_OPEN, CB_MOD_CLOSED };
+        static const char *names[3] = { "Shift", "Open-Apple", "Closed-Apple" };
+        char what[64];
+        int k;
+
+        for (k = 0; k < 3; ++k) {
+            memset(&w, 0, sizeof w);
+            cb_modwatch_update(&w, 0);              /* seed at rest */
+            snprintf(what, sizeof what, "mod: %s press wakes (debounced)", names[k]);
+            check(!cb_modwatch_update(&w, mods[k]) &&
+                  cb_modwatch_update(&w, mods[k]), what);
+            memset(&w, 0, sizeof w);
+            cb_modwatch_update(&w, 0);
+            snprintf(what, sizeof what, "mod: %s single-poll glitch ignored", names[k]);
+            check(!cb_modwatch_update(&w, mods[k]) &&
+                  !cb_modwatch_update(&w, 0), what);
+        }
+    }
+
+    /* Held at entry (or a stuck/floating line reading "pressed"): the
+     * seeded baseline, so no wake until released and pressed again. */
+    memset(&w, 0, sizeof w);
+    woke = 0;
+    for (i = 0; i < 10; ++i)
+        woke |= cb_modwatch_update(&w, CB_MOD_ALL);
+    check(!woke, "mod: all-held-at-entry baseline never wakes spuriously");
+    check(!cb_modwatch_update(&w, 0), "mod: release after held-at-entry: no wake");
+    check(!cb_modwatch_update(&w, CB_MOD_OPEN) &&
+          cb_modwatch_update(&w, CB_MOD_OPEN),
+          "mod: re-press after release wakes");
+
+    /* Release alone never wakes (wake is on the press edge only). */
+    memset(&w, 0, sizeof w);
+    cb_modwatch_update(&w, CB_MOD_SHIFT);
+    check(!cb_modwatch_update(&w, 0) && !cb_modwatch_update(&w, 0),
+          "mod: release edge does not wake");
+}
+
 int main(void)
 {
+    test_modwatch();
     test_parse();
     test_seconds();
     test_mover();

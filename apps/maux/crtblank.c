@@ -7,9 +7,12 @@
  * spin, no CPU while idle), then protects the phosphor: the default mode
  * clears the screen; -m and/or -c draw a MouseText Apple glyph ($40 $41)
  * and/or a compact HH:MM clock that walks the screen one frame every 2 s,
- * so no cell holds a lit pixel.  Any key (or SIGINT/SIGTERM/SIGHUP) wakes
- * it: the screen is cleared and homed, termios and fd 1's mode are
- * restored, and it exits 0.
+ * so no cell holds a lit pixel.  Any key, a Shift / Open-Apple /
+ * Closed-Apple press (A2-2010, edge-detected from the entry baseline so
+ * a resting or floating line never wakes it spuriously, and consuming
+ * no console character), or SIGINT/SIGTERM/SIGHUP wakes it: the screen
+ * is cleared and homed, termios and fd 1's mode are restored, and it
+ * exits 0.
  *
  * -n starts the saver immediately (deterministic scripted runs, e.g. the
  * MAME smoke) and prints "crtblank: awake" after the wake.
@@ -81,7 +84,8 @@ static void cb_usage(int fd)
         "  -m          MouseText mode: a moving Apple glyph ($40 $41)\n"
         "  -c          clock mode: a moving HH:MM clock\n"
         "  -h          this help\n"
-        "Any key wakes; the screen is cleared and the terminal restored.\n");
+        "Any key (or Shift/Open-Apple/Closed-Apple) wakes; the screen is\n"
+        "cleared and the terminal restored.\n");
 }
 
 static unsigned long cb_now(void)
@@ -102,10 +106,22 @@ static unsigned long cb_clock_secs(void)
     return cb_now() / 60UL;
 }
 
+/* Enhanced //e modifier-key inputs (PB0/PB1/PB2, read-only; reading
+ * them has no strobe-clearing side effect -- $C010 is the strobe clear). */
+#define CB_PB_OPEN   (*(volatile unsigned char *)0xC061)
+#define CB_PB_CLOSED (*(volatile unsigned char *)0xC062)
+#define CB_PB_SHIFT  (*(volatile unsigned char *)0xC063)
+#define CB_MOD_SLICE_TICKS 30UL   /* 0.5 s between modifier samples */
+
+static unsigned char cb_mod_sample(void)
+{
+    return cb_mod_pressed(CB_PB_OPEN, CB_PB_CLOSED, CB_PB_SHIFT);
+}
+
 /* Wait for console input.  deadline is an absolute 60 Hz tick count, or 0
  * to block.  Returns 1 ready (the key is consumed), 0 on the deadline, -1
  * on a stop signal or error. */
-static int cb_wait(unsigned long deadline)
+static int cb_wait_once(unsigned long deadline)
 {
     int r;
     unsigned char ch;
@@ -148,6 +164,36 @@ static int cb_wait(unsigned long deadline)
     return 1;
 }
 
+/* cb_wait_once plus, when watch is non-NULL, modifier-key waking: the
+ * wait is sliced (<= CB_MOD_SLICE_TICKS per poll) so the PB lines are
+ * re-sampled while blocked, and a debounced press past the entry
+ * baseline returns 2 without consuming any console character.  With
+ * watch == NULL this is exactly the original single poll. */
+static int cb_wait(unsigned long deadline, struct cb_modwatch *watch)
+{
+    if (!watch || !cb_now())
+        return cb_wait_once(deadline);
+    if (!watch->seeded)
+        cb_modwatch_seed(watch, cb_mod_sample());
+    for (;;) {
+        unsigned long slice = deadline, now;
+        int r;
+
+        if (cb_stop)
+            return -1;
+        now = cb_now();
+        if (!deadline || deadline - now > CB_MOD_SLICE_TICKS)
+            slice = now + CB_MOD_SLICE_TICKS;
+        r = cb_wait_once(slice);
+        if (r != 0)
+            return r;
+        if (cb_modwatch_update(watch, cb_mod_sample()))
+            return 2;               /* modifier wake: no key consumed */
+        if (deadline && cb_now() >= deadline)
+            return 0;
+    }
+}
+
 static int cb_draw(const struct cb_cfg *cfg, const struct cb_mover *m)
 {
     char seq[24], text[CB_GLYPH_CLOCK_LEN + 1];
@@ -186,21 +232,27 @@ static int cb_draw(const struct cb_cfg *cfg, const struct cb_mover *m)
 }
 
 /* The saver itself: blank waits on one clear; glyph/clock redraw a frame
- * every CB_FRAME_TICKS.  Returns 1 on a key, -1 on a stop signal or error. */
+ * every CB_FRAME_TICKS.  Returns 1 on a key, 2 on a modifier press
+ * (A2-2010, no character consumed), -1 on a stop signal or error.  The
+ * modifier watch is seeded here, at saver entry, so its baseline is the
+ * resting state the user had when the saver blanked. */
 static int cb_run_saver(const struct cb_cfg *cfg, unsigned char cols,
                         unsigned char rows)
 {
     struct cb_mover m;
+    struct cb_modwatch watch;
     char seq[24];
     unsigned char width;
     int n, r;
     unsigned long next;
 
+    watch.seeded = 0;
+    watch.armed = watch.cand = watch.count = 0;
     if (cfg->flags == 0) {
         n = cb_s_clear(seq, sizeof seq);
         if (n < 0 || cb_out(seq, n) < 0)
             return -1;
-        return cb_wait(0);
+        return cb_wait(0, &watch);
     }
 
     if (cfg->flags & CB_GLYPH)
@@ -214,7 +266,7 @@ static int cb_run_saver(const struct cb_cfg *cfg, unsigned char cols,
             return -1;
         next = cb_now();
         next = next ? next + CB_FRAME_TICKS : 0UL;
-        r = cb_wait(next);
+        r = cb_wait(next, &watch);
         if (r != 0)
             return r;
         cb_mover_step(&m, cols, rows);
@@ -262,7 +314,7 @@ int main(int argc, char **argv)
 
         if (deadline)
             deadline += cfg.timeout * 60UL;
-        rc = cb_wait(deadline);
+        rc = cb_wait(deadline, NULL);   /* pre-saver idle: key/signal only */
         if (rc != 0)
             goto restore;       /* key before the saver (nothing drawn), or signal */
     }
