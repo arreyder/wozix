@@ -50,7 +50,7 @@ index bce505a..8e0551c 100644
  
  * -- the bank<->bank staging page (docs/MEMMAP.md K_BNCBF_SIZE).
  * -- K_BOUNCEBUF is NOT assembled here: it is a 256-byte
-@@ -128,6 +138,8 @@ BC_DSTHZ    sta   K_BC_DSTADDR+1
+@@ -128,9 +138,11 @@ BC_DSTHZ    sta   K_BC_DSTADDR+1
  BankCopyZ   lda   #1
              sta   K_BC_ZPAGE
              bra   BC_ENTRY
@@ -59,6 +59,9 @@ index bce505a..8e0551c 100644
  BC_ENTRY
 +            lda   #1                    ;A2-1807/A2-1860: in flight; shared by
 +            sta   K_BC_BUSY             ;both entries (A2-1821: was dead code)
+             ;-- capture incoming switch state (contract:
+             ;restore-exact,
+             ;-- see CONTRACT above) BEFORE touching anything --
 @@ -458,4 +470,5 @@ BC_RESTORE  ;-- restore-exact tail (CONTRACT above): 80STORE
              sta   SET80STORE
              bra   :done
