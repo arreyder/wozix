@@ -166,6 +166,9 @@ uint8_t wpu_bus_read(unsigned offset, unsigned delta)
     val = wpu_mmio_read(&wpu_window, offset);
 #if defined(WPU_GH20_PREDICT) && WPU_GH20_PREDICT
     wpu_gh20_cycle((uint16_t)(WPU_GH20_SLOT_BASE + offset), val, 1, delta);
+#else
+    (void)delta; /* A2-1894: the cycle delta is only consumed by the predictor;
+                  * GCC -Werror=unused-parameter under `make crosscheck` */
 #endif
     return val;
 }
@@ -175,6 +178,8 @@ void wpu_bus_write(unsigned offset, uint8_t val, unsigned delta)
     offset &= 0x0Fu;
 #if defined(WPU_GH20_PREDICT) && WPU_GH20_PREDICT
     wpu_gh20_cycle((uint16_t)(WPU_GH20_SLOT_BASE + offset), val, 0, delta);
+#else
+    (void)delta; /* A2-1894: see wpu_bus_read */
 #endif
     wpu_mmio_write(&wpu_window, offset, val);
 }
