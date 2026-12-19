@@ -228,3 +228,20 @@ Decisions made during the implementation, which differ from §3:
 
 Still open: **P2** (`emu-run.sh -H` integration and a guest `wpuctl` run) and **P3** (the
 first real `/dev/ttyACM0` run, which needs owner authorization).
+
+## 9. P2 results (A2-2020): first live HIL
+
+`scripts/test-mame-rp2350-hil.sh` runs one headless `apple2ee -sl6 "" -nothrottle` boot
+(`--network none`, container `a2-2020-hil`, no `--device`, only the FIFO dir, module dir and
+ROMs are mounted). `emulator/mame/wpuhil-p2.lua` plants a resident 65C02 routine at `$0300`
+that sends each staged frame through `STA $C0E6`, pops the reply with `LDA $C0E8`/`LDA $C0E7`
+into `$2000`, and waits for a go flag at `$02F7` between steps. PC is written once only:
+re-setting PC per step lost the jump after step 2 in the first boot. Default is the
+`host_cdc_daemon` PTY twin (mock). `--device /dev/ttyACM0` is the owner-authorized HIL mode.
+`--preflight-only` runs `scripts/wpuhil-client.py` over `-sock` with no MAME.
+
+**HIL** (real Pico 2 WH, `wpu-rp2350-firmware.uf2` `23b5bd14…`, unchanged): PING, CAPS
+(board `0001`, ABI `0001`, caps `0000077f`), ECHO 255, crc32.wpu LOAD + EXEC on `123456789`
+→ guest RAM `$2008` = `26 39 F4 CB` (**`0xCBF43926`**), bad-CRC → firmware `FAULT 05` → PING
+resync, type `$31` → bridge `FAULT E0` (not forwarded), final PING. 12/12 ok, 0 tap faults, 0
+timeouts/IO/underflow, 0 leftover containers, device released.

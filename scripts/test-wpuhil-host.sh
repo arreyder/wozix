@@ -8,6 +8,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 export TMPDIR="${TMPDIR:-$ROOT/.tmp}" GOTMPDIR="${GOTMPDIR:-$ROOT/.tmp}"
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"   # parent dir is an hg repo (A2-2020)
 mkdir -p "$TMPDIR"
 go vet ./internal/wpuhil ./cmd/a2wpuhil
 test -z "$(gofmt -l internal/wpuhil cmd/a2wpuhil)"
