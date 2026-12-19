@@ -47,6 +47,7 @@
 //   pes -> predictor_prime_eval_split_contract (A2-1880)
 //   dbr -> dirent_boundary_roundtrip (A2-1933)
 //   mes -> msh_edfix_staging_safety (A2-1933)
+//   fcp -> find_cmd_path_bound (A2-1943)
 //   wsa -> wpu_slot_addr_abi_contract (A2-1838)
 //   frp -> fpga_rw_polarity_observability_contract (A2-1838)
 // --------------------------------------------------------------------------
@@ -28489,3 +28490,81 @@ fn mutate_mes(c: &MesCase, g: &mut Source) -> MesCase {
 }
 pub fn mes_gen() -> impl ephyra::Gen<Value = MesCase> { gen_mes.with_shrink(shrink_mes).with_mutate(mutate_mes).boxed() }
 pub fn mes_shrink_candidates(c: &MesCase) -> Vec<MesCase> { let mut v = Vec::new(); let _ = shrink_mes(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+// --------------------------------------------------------------------------
+// A2-1943: ROCK-190 `find_cmd_path_bound` (fcp) -- deterministic host model
+// of msh.c find_cmd's cmd_path[65] staging with behavioural mutant injection.
+// --------------------------------------------------------------------------
+
+pub const FCP_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcpInput { pub kind: u8, pub a: u32, pub b: u32, pub c: u32 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FcpCase { pub inputs: Vec<FcpInput> }
+impl FcpCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > FCP_MAX_INPUTS { return false; }
+        self.inputs.iter().all(|i| i.kind <= 9 && i.a <= 255 && i.b <= 70 && i.c <= 63)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 1 + i.a as u64 + i.b as u64 + i.c as u64).sum()
+    }
+}
+fn fcp_input(g: &mut Source) -> FcpInput {
+    FcpInput {
+        kind: g.int(0u8..=9),
+        a: g.int(0u32..=255),
+        b: g.int(0u32..=70),
+        c: g.int(0u32..=63),
+    }
+}
+fn gen_fcp(g: &mut Source) -> FcpCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::find_cmd_path_bound::fcp_witness_inputs();
+    } else {
+        let n = g.int(1u32..=FCP_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(fcp_input(g)); }
+    }
+    inputs.truncate(FCP_MAX_INPUTS);
+    let c = FcpCase { inputs };
+    if c.in_support() { c } else { FcpCase { inputs: crate::find_cmd_path_bound::fcp_witness_inputs() } }
+}
+fn shrink_fcp(c: &FcpCase, visitor: &mut dyn FnMut(FcpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: FcpCase, visitor: &mut dyn FnMut(FcpCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..3u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].a == 0 { continue; } cand.inputs[idx].a = 0; }
+                1 => { if cand.inputs[idx].b == 0 { continue; } cand.inputs[idx].b = 0; }
+                _ => { if cand.inputs[idx].c == 0 { continue; } cand.inputs[idx].c = 0; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_fcp(c: &FcpCase, g: &mut Source) -> FcpCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = fcp_input(g);
+    } else if m.inputs.len() < FCP_MAX_INPUTS {
+        m.inputs.push(fcp_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn fcp_gen() -> impl ephyra::Gen<Value = FcpCase> { gen_fcp.with_shrink(shrink_fcp).with_mutate(mutate_fcp).boxed() }
+pub fn fcp_shrink_candidates(c: &FcpCase) -> Vec<FcpCase> { let mut v = Vec::new(); let _ = shrink_fcp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

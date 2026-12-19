@@ -88,7 +88,8 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "wpu_cdc_frame_link_contract", "predictor_prime_eval_split_contract",
                      "dirent_boundary_roundtrip", "msh_edfix_staging_safety",
                      "wpu_mmio_and_svc_offload_contract",
-                     "a2mux_phase5_lc_reload_and_margin_contract")
+                     "a2mux_phase5_lc_reload_and_margin_contract",
+                     "find_cmd_path_bound")
 
 
 def check(path):

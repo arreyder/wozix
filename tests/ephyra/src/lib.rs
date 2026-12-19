@@ -199,3 +199,4 @@ pub mod wpu_cdc_frame_link;
 pub mod predictor_prime_eval_split;
 pub mod dirent_boundary_roundtrip;
 pub mod msh_edfix_staging_safety;
+pub mod find_cmd_path_bound;

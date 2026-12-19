@@ -151,7 +151,7 @@ use crate::case::{
     Fd3Case, fd3_gen,
     Kd6Case, kd6_gen,
     AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen, FopCase, fop_gen, CsfCase, csf_gen, LmcCase, lmc_gen, PmrCase, pmr_gen, MpaCase, mpa_gen, LxrCase, lxr_gen, CdcCase, cdc_gen, PesCase, pes_gen,
-    DbrCase, dbr_gen, MesCase, mes_gen,
+    DbrCase, dbr_gen, MesCase, mes_gen, FcpCase, fcp_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2174,6 +2174,7 @@ find_arms! {
     "predictor_prime_eval_split_contract" => pes_gen(), PesCase, crate::predictor_prime_eval_split::run_pes_clean;
     "dirent_boundary_roundtrip" => dbr_gen(), DbrCase, crate::dirent_boundary_roundtrip::run_dbr_clean;
     "msh_edfix_staging_safety" => mes_gen(), MesCase, crate::msh_edfix_staging_safety::run_mes_clean;
+    "find_cmd_path_bound" => fcp_gen(), FcpCase, crate::find_cmd_path_bound::run_fcp_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4932,7 +4933,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 189] = [
+const SLICES: [(&str, SliceFn); 190] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5122,6 +5123,7 @@ const SLICES: [(&str, SliceFn); 189] = [
     ("predictor_prime_eval_split_contract", run_pes_slice),
     ("dirent_boundary_roundtrip", run_dbr_slice),
     ("msh_edfix_staging_safety", run_mes_slice),
+    ("find_cmd_path_bound", run_fcp_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -11872,6 +11874,50 @@ fn run_mes_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("msh_edfix_staging_safety", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_fcp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<FcpCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_find_cmd_path_bound", seed, budget), fcp_gen(), |case: FcpCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("fcp_k{}", inp.kind));
+                a.coverage.insert(format!("fcp_a{}", len_bucket(inp.a as u64)));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::find_cmd_path_bound::run_fcp_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::find_cmd_path_bound::fcp_witness_case());
+    let modes = crate::find_cmd_path_bound::FCP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::find_cmd_path_bound::run_fcp(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::find_cmd_path_bound::run_fcp(c, crate::find_cmd_path_bound::FcpMut::Clean),
+            crate::find_cmd_path_bound::run_fcp(c, crate::find_cmd_path_bound::FcpMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("find_cmd_path_bound", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_lxr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
