@@ -17,6 +17,16 @@ Usage:
 
 Refuses to overwrite an existing output unless --force is given.
 Generation is deterministic: identical inputs give identical bytes.
+
+Mutant authoring (A2-1880 feedback, also applies to the hand-written
+mutation tables these tests audit): a mutant's replacement literal must
+be disjoint from its anchor substring. When the model flag is derived
+with `src.contains(ANCHOR)`, a replacement such as `wpu_proto_feedx`
+for anchor `wpu_proto_feed` still contains the anchor and the mutant
+survives; use a literal that cannot contain the anchor (e.g.
+`wpu_prot0_feed`). When the anchor occurs more than once in a file,
+replace all occurrences, and check the derived flag cannot still be
+set by another spelling or comment containing the anchor.
 """
 import argparse
 import pathlib
