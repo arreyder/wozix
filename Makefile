@@ -364,14 +364,17 @@ $(A2PXE)/a2pxe.bin: $(addprefix $(A2PXE_SRC)/,crt.S main.c a2pxe.h a2pxe.ld) $(A
 # A2-938: a2nbd, a payload for a2pxe: 512-byte blocks of a disk image over UDP, and a2boot's
 # stage 2 from them. Linked at $4000 (a2pxed's default load address).
 $(A2PXE)/a2nbd.bin: $(addprefix $(A2PXE_SRC)/,nbd_crt.S nbd.c a2pxe.h a2nbd.h nbd.ld) $(A2BOOT_SRC)/a2boot.h $(LLVM_STAMP)
+	@mkdir -p $(@D)
 	$(A2BOOT_CC) -I $(A2PXE_SRC) -I $(A2BOOT_SRC) -T $(A2PXE_SRC)/nbd.ld -Wl,--gc-sections \
 	    -Wl,-Map=$(@:.bin=.map) -o $@ $(addprefix $(A2PXE_SRC)/,nbd_crt.S nbd.c) -lcrt
 # A2-944: a2bench, the lights-out resident control payload: the resident part linked at BN_BASE,
 # and a stub at $4000 (a2pxe's entry, a2pxed's default load address) that copies it there.
 $(A2PXE)/a2bench.res: $(addprefix $(A2PXE_SRC)/,bench_crt.S bench.c a2pxe.h a2bench.h bench.ld) $(A2BOOT_SRC)/a2boot.h $(LLVM_STAMP)
+	@mkdir -p $(@D)
 	$(A2BOOT_CC) -I $(A2PXE_SRC) -I $(A2BOOT_SRC) -T $(A2PXE_SRC)/bench.ld -Wl,--gc-sections \
 	    -Wl,-Map=$(@:.res=.map) -o $@ $(addprefix $(A2PXE_SRC)/,bench_crt.S bench.c) -lcrt
 $(A2PXE)/a2bench.bin: $(A2PXE_SRC)/bench_stub.S $(A2PXE_SRC)/bench_stub.ld $(A2PXE_SRC)/a2bench.h $(A2PXE)/a2bench.res $(LLVM_STAMP)
+	@mkdir -p $(@D)
 	$(A2BOOT_CC) -I $(A2PXE_SRC) -DRESIDENT='"$(A2PXE)/a2bench.res"' -T $(A2PXE_SRC)/bench_stub.ld -o $@ $(A2PXE_SRC)/bench_stub.S
 .PHONY: a2pxe
 a2pxe: $(A2PXE)/a2pxe.bin $(A2PXE)/a2nbd.bin $(A2PXE)/a2bench.bin $(A2BOOT)/stage1.bin ## A2PXE network boot loader and its payloads, a2nbd and a2bench (A2-935, A2-938, A2-944)
