@@ -115,8 +115,9 @@ what it was given), messages, exit codes, trailing whitespace.
 
 | suite | image | cases | status |
 |---|---|---|---|
-| `tests/diff/coreutils.json` | maux-ports | 55 cases, 25 of maux's native commands (cat head tail wc sort uniq tr cut grep sed nl fold expand paste comm join tsort basename dirname expr printf true false od cksum), `"input": "hicr"` (maux text) except byte tools | 51 PASS, 4 KNOWN (od's documented hex offsets) |
+| `tests/diff/coreutils.json` | maux-ports | 67 cases, 25 of maux's native commands (cat head tail wc sort uniq tr cut grep sed nl fold expand paste comm join tsort basename dirname expr printf true false od cksum), `"input": "hicr"` (maux text) except byte tools | 55-case baseline: 51 PASS, 4 KNOWN (od's documented hex offsets); A2-2092 added 12 option-matrix cases (head/tail -n, wc -w/-c, sort -n -r, grep -v -c / -i -v, cut -b/-s, tr -c/-d -s), not yet MAME-qualified |
 | `tests/diff/checksums.json` | maux-ports | vs GNU coreutils 9.7; 19: sha256sum (NIST vectors, padding boundaries 55/56/64/119, seeded random 3000 B, two files, missing file, stdin, `-c` ok/bad), sha1sum, md5sum | 19 PASS (2026-11-30) |
+| `tests/diff/native-extra.json` | maux-unix | 31 cases (A2-2092 added `du-s`, known ProDOS-block difference); HOST option matrix in `scripts/test-command-option-matrix-host.py` | not yet MAME-qualified |
 
 What difftest has found so far:
 - **SDK defect, fixed:** C programs crashed on maux's warm respawn (a second

@@ -18,7 +18,7 @@ pub const W15_REV: &str = "ae85af9e342b8a0542b163a9405014bc390f1f10";
 pub const W15_JQ_SHA: &str = "b43dbd6956779ef9852d479830c3248bae1d12d6061c5e134e15e9eb559c079c";
 pub const W15_CRON_SHA: &str = "f1bb3fbf606cc5aa8230fd4bcb3af86f29f0cc34f22ff2fe0960f2d26313d7cb";
 pub const W15_W5_SHA: &str = "e4237061187eef77b25fab9ff20922879fe659b95d9b3170a4725c9208d8a6f5";
-pub const W15_TEST_SHA: &str = "2db8938e61f1003d52bcf6786dfdba8146b77f15fa21f0caaa2520d473010b40";
+pub const W15_TEST_SHA: &str = "6158e52e4453bfdaa676693fa047cb61daebaa30106bbb0d17a82422fe065e53";
 
 const REL_JQ: &str = "apps/maux/jq.c";
 const REL_CRON: &str = "apps/maux/crontab.c";

@@ -825,6 +825,203 @@
     }
    },
    "known": "maux od defaults to a 4-digit hexadecimal offset column (POSIX: octal) and upper-case hex digits; offsets are 16-bit (maux docs/man/od.1: '-A ... x (4, the default)', 'do not use values above 65535')"
+  },
+  {
+   "name": "head-n1",
+   "args": [
+    "head",
+    "-n",
+    "1",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "tail-n1",
+   "args": [
+    "tail",
+    "-n",
+    "1",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   }
+  },
+  {
+   "name": "wc-w",
+   "args": [
+    "wc",
+    "-w",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "stdout": "fields"
+  },
+  {
+   "name": "wc-c",
+   "args": [
+    "wc",
+    "-c",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "stdout": "fields"
+  },
+  {
+   "name": "wc-wc",
+   "args": [
+    "wc",
+    "-w",
+    "-c",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "stdout": "fields"
+  },
+  {
+   "name": "sort-nr",
+   "args": [
+    "sort",
+    "-n",
+    "-r",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "10\n9\n100\n-3\n2\n"
+    }
+   }
+  },
+  {
+   "name": "grep-vc",
+   "args": [
+    "grep",
+    "-v",
+    "-c",
+    "the",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "grep",
+    "-v",
+    "-c",
+    "the",
+    "a"
+   ]
+  },
+  {
+   "name": "grep-iv",
+   "args": [
+    "grep",
+    "-i",
+    "-v",
+    "THE",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+    }
+   },
+   "ref_args": [
+    "grep",
+    "-i",
+    "-v",
+    "THE",
+    "a"
+   ]
+  },
+  {
+   "name": "cut-b",
+   "args": [
+    "cut",
+    "-b",
+    "1-3",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "abcdef\n123456\n"
+    }
+   }
+  },
+  {
+   "name": "cut-f-s",
+   "args": [
+    "cut",
+    "-d",
+    ":",
+    "-f",
+    "2",
+    "-s",
+    "a"
+   ],
+   "input": "hicr",
+   "files": {
+    "a": {
+     "text": "name:age\nann:31\nno_delim\nbob:4\n"
+    }
+   }
+  },
+  {
+   "name": "tr-c",
+   "args": [
+    "tr",
+    "-c",
+    "a-z",
+    "."
+   ],
+   "input": "hicr",
+   "stdin": {
+    "text": "abcABC"
+   }
+  },
+  {
+   "name": "tr-ds",
+   "args": [
+    "tr",
+    "-d",
+    "-s",
+    "l",
+    "o"
+   ],
+   "input": "hicr",
+   "stdin": {
+    "text": "hello world\n"
+   }
   }
  ]
 }

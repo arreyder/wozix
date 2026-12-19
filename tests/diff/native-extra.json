@@ -484,6 +484,25 @@
    "ref_args": [
     "gnuecho"
    ]
+  },
+  {
+   "name": "du-s",
+   "args": [
+    "/bin/du",
+    "-s",
+    "a"
+   ],
+   "ref_args": [
+    "gnudu",
+    "-s",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello\n"
+    }
+   },
+   "known": "maux du reports ProDOS blocks while GNU du reports allocated KiB blocks (same known difference as du-file); C apps/maux/du.c also lacks -a (A2-2092 finding)"
   }
  ]
 }

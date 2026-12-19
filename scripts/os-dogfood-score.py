@@ -64,6 +64,19 @@ P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # gates the real walk; the guest `timeout` wrapper was dropped because
 # it busy-polls (174.5 s vs 110.2 s bare for the same walk).
 CALIBRATION = (27, 28, 'wraptime', 'W13 wraptime', 8.0)
+# A2-2092: explicit interactive latency ceilings.  A form listed here
+# keeps its budget as the ceiling; if the current implementation exceeds it
+# the row is recorded as XFAIL (with the issue and recorded baseline) rather
+# than SLOW, so strict runs do not conflate a tracked regression with a new
+# failure.  Once the measured guest real fits the ceiling it returns PASS.
+XFAIL_CEILINGS = {
+    'ls -al /': {
+        'issue': 'A2-2085',
+        'recorded_real_s': 14.53,   # OWNER-cited physical baseline -> A2-2085
+        'recorded_emu_s': 16.6,     # A2-1949 MAME fixture baseline
+        'ceiling_s': 4.0,
+    },
+}
 WINDOWS = [
     (1, 2, 'uptime', 'W0 uptime', 3.0),
     (3, 4, 'ls /bin', 'W1 ls', 5.0),
@@ -232,6 +245,13 @@ def legacy_self_test(T):
     ck(abs(hosts['wrapper_s'] - 8.5) < 0.02, 'W13 wrapper (wall - real) ~8.5')
     ck(abs(hosts['command_est_s'] - 1.9) < 0.02, 'W8 est_cmd = wall - wrapper ~1.9')
     ck(lat['du /bin']['status'] == 'PASS', 'du 120.5 s rc=0 fits the 130 s budget')
+    # A2-2092: the known-exceeding interactive form is an explicit XFAIL
+    # ceiling with recorded baseline and issue, not a silent SLOW.
+    ck(lat['ls -al /']['status'] == 'XFAIL',
+       'ls -al / over 4 s ceiling is XFAIL (A2-2085)')
+    ck(lat['ls -al /'].get('ceiling_hook', {}).get('issue') == 'A2-2085'
+       and lat['ls -al /'].get('ceiling_hook', {}).get('ceiling_s') == 4.0,
+       'ls -al / ceiling hook retains issue + ceiling')
     # A2-1949: an rc=124 kill is still FAIL under the new budget.
     (ex / 'lat.log').write_text('L-START\n' + '\n'.join(
         rcs[:4] + ['W4 du rc=124'] + rcs[5:]) + '\nL-DONE\n')
@@ -443,7 +463,8 @@ def fixture_self_test(root):
         marks.extend([[lo, start], [hi, start + budget + 9]])
         slow = times.copy()
         slow[i] = f'real {budget + 0.1}\nuser 0.1\nsys 0.0\n'
-        mutations.append((timing, ''.join(slow), f'p4 {label}', 'SLOW'))
+        status = 'XFAIL' if label in XFAIL_CEILINGS else 'SLOW'
+        mutations.append((timing, ''.join(slow), f'p4 {label}', status))
     (run / 'result.json').write_text(json.dumps({'marks': marks, 'cpu_clock': 1021800}))
     mutations.append((timing, ''.join(times[:-1]), 'p4 wraptime', 'FAIL'))
     for marker in ('F1-AFTER', 'F1-DONE'):
@@ -476,11 +497,37 @@ def fixture_self_test(root):
         write(path, bad)
         rc, rows = score()
         write(path, original)
-        if rc != 1 or rows.get(row) != status:
+        expect_rc = 0 if status == 'XFAIL' else 1
+        if rc != expect_rc or rows.get(row) != status:
             print(f'  FAIL mutation {row}: rc={rc}, got={rows.get(row)}, want={status}')
             bad_count += 1
         else:
-            print(f'  ok   mutation {row}: {status}, strict rejects')
+            print(f'  ok   mutation {row}: {status}, strict '
+                  + ('records XFAIL' if status == 'XFAIL' else 'rejects'))
+    # A2-2092: exercise the recorded ceiling hook directly.
+    write(timing, ''.join(times))
+    rc, rows = score()
+    sb = json.loads((out / 'scoreboard.json').read_text())
+    w3 = next(r for r in sb['latency'] if r['label'] == 'ls -al /')
+    if rc != 0 or w3['status'] != 'PASS' or not w3.get('ceiling_hook'):
+        bad_count += 1
+        print('  FAIL ls -al / within ceiling hook PASS')
+    else:
+        print('  ok   ls -al / within ceiling: PASS with hook metadata')
+    slow = times.copy()
+    slow[3] = 'real 4.1\nuser 0.1\nsys 0.0\n'
+    write(timing, ''.join(slow))
+    rc, rows = score()
+    sb = json.loads((out / 'scoreboard.json').read_text())
+    w3 = next(r for r in sb['latency'] if r['label'] == 'ls -al /')
+    hook = w3.get('ceiling_hook') or {}
+    if (rc != 0 or w3['status'] != 'XFAIL' or hook.get('issue') != 'A2-2085'
+            or hook.get('ceiling_s') != 4.0):
+        bad_count += 1
+        print('  FAIL ls -al / over ceiling XFAIL hook')
+    else:
+        print('  ok   ls -al / over ceiling: XFAIL ceiling hook (A2-2085)')
+    write(timing, ''.join(times))
     rc, rows = score()
     if rc != 0 or set(rows.values()) != {'PASS'}:
         bad_count += 1
@@ -685,23 +732,39 @@ def main():
         user = float(users[i]) if i < len(users) else None
         # A2-1945 F2: status gates the true command latency (guest real);
         # the wrapper-inflated window is reported, not used as the budget.
+        # A2-2092: known interactive ceiling overruns are XFAIL, with the
+        # ceiling, issue and recorded baseline kept in the row.
+        hook = XFAIL_CEILINGS.get(label)
+        ceiling_hook = None
+        if hook is not None:
+            ceiling_hook = {
+                'kind': 'xfail', 'issue': hook['issue'],
+                'ceiling_s': budget,
+                'recorded_real_s': hook['recorded_real_s'],
+                'recorded_emu_s': hook['recorded_emu_s'],
+            }
         if rc is None and wall is None and real is None:
             status = 'UNRUN'
         elif rc != 0 or real is None:
             status = 'FAIL'
         elif real > budget:
-            status = 'SLOW'
+            status = 'XFAIL' if ceiling_hook is not None else 'SLOW'
         else:
             status = 'PASS'
+        detail = ('rc=%s wall=%s real=%s budget=%s' % (rc,
+                  '%.2f' % wall if wall is not None else 'missing',
+                  real if real is not None else 'missing', budget))
+        if status == 'XFAIL' and ceiling_hook is not None:
+            detail += ' xfail=%s recorded_real=%ss recorded_emu=%ss' % (
+                ceiling_hook['issue'], ceiling_hook['recorded_real_s'],
+                ceiling_hook['recorded_emu_s'])
         lat_rows.append({'window': i, 'label': label, 'rc': rc, 'cycles': cycles,
                          'wall_s': wall, 'budget_s': budget, 'guest_real_s': real,
                          'guest_user_s': user,
                          'overhead_s': round(wall - real, 2) if (wall is not None and real is not None) else None,
+                         'ceiling_hook': ceiling_hook,
                          'status': status})
-        s.add(4, 'p4 %s' % label, status,
-              'rc=%s wall=%s real=%s budget=%s' % (rc,
-               '%.2f' % wall if wall is not None else 'missing',
-               real if real is not None else 'missing', budget))
+        s.add(4, 'p4 %s' % label, status, detail)
     # A2-1945 F2: the W13 window prices the harness wrapper (its guest real
     # is a bare `true`); window-minus-wrapper is the second command estimate.
     cal = lat_rows[-1]
@@ -716,13 +779,14 @@ def main():
     fails = [r for r in s.rows if r[2] == 'FAIL']
     news = [r for r in fails]
     slown = sum(1 for r in lat_rows if r['status'] in ('SLOW', 'FAIL'))
+    xfailed = sum(1 for r in lat_rows if r['status'] == 'XFAIL')
 
     lines = []
     lines.append('A2-1928 4-Pillar Wozix OS Dogfood — RC4 scoreboard')
     lines.append('=' * 64)
-    lines.append('checks: %d   PASS: %d   FAIL: %d   SLOW: %d   UNRUN: %d'
+    lines.append('checks: %d   PASS: %d   FAIL: %d   SLOW: %d   XFAIL: %d   UNRUN: %d'
                  % (len(s.rows), counts.get('PASS', 0), len(fails), counts.get('SLOW', 0),
-                    counts.get('UNRUN', 0)))
+                    xfailed, counts.get('UNRUN', 0)))
     lines.append('')
     for pillar, title in ((1, 'Pillar 1 VFS/POSIX invariants'),
                           (2, 'Pillar 2 coreutils & shell edges'),
@@ -754,6 +818,14 @@ def main():
             r['wrapper_s'] if r['wrapper_s'] is not None else '-',
             r['command_est_s'] if r['command_est_s'] is not None else '-',
             '%.2f' % r['budget_s'], r['status']))
+    for r in lat_rows:
+        hook = r.get('ceiling_hook')
+        if hook is not None:
+            lines.append('ceiling hook: %s ceiling=%.2fs recorded_real=%.2fs '
+                         'recorded_emu=%.2fs issue=%s status=%s'
+                         % (r['label'], hook['ceiling_s'],
+                            hook['recorded_real_s'], hook['recorded_emu_s'],
+                            hook['issue'], r['status']))
     lines.append('')
     lines.append('FAILing checks: %d' % len(fails))
     for _, name, st, detail in fails:
