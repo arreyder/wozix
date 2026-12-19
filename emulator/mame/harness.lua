@@ -180,6 +180,44 @@ local key_mod = {
   opt = key_special and key_special.fields["Solid Apple"] or nil,
   shift = key_special and key_special.fields["Left Shift"] or nil,
 }
+local key_hold = {
+  shift = key_mod.shift,
+  open = key_special and key_special.fields["Open Apple"] or nil,
+  closed = key_mod.opt,
+}
+-- A2-2013: A2_SHIFT_MOD=on|off sets the //e "Shift key mod" config field
+-- (PB2 wired to Shift) when the driver has one; every config field whose
+-- name mentions shift is logged to OUT/modlog.txt either way.
+do
+  local want = os.getenv("A2_SHIFT_MOD")
+  local fh = io.open(out .. "/modlog.txt", "a")
+  for tag, p in pairs(manager.machine.ioport.ports) do
+    for name, f in pairs(p.fields) do
+      if name:lower():find("shift") then
+        local okb, before = pcall(function() return f.user_value end)
+        local oks, err = true, nil
+        if want and name:lower():find("mod") then
+          oks, err = pcall(function() f.user_value = (want == "on") and f.mask or 0 end)
+        end
+        local oka, after = pcall(function() return f.user_value end)
+        if fh then
+          fh:write(string.format("cfg %s %q mask=%02X user_value %s -> %s set_ok=%s %s\n", tag, name,
+            f.mask, tostring(okb and before), tostring(oka and after), tostring(oks), tostring(err or "")))
+        end
+      end
+    end
+  end
+  if fh then fh:close() end
+end
+local function mod_probe(tag)
+  local sp = manager.machine.devices[":maincpu"].spaces["program"]
+  local fh = io.open(out .. "/modlog.txt", "a")
+  if fh then
+    fh:write(string.format("%d %s C061=%02X C062=%02X C063=%02X\n", frame, tag,
+      sp:read_u8(0xc061), sp:read_u8(0xc062), sp:read_u8(0xc063)))
+    fh:close()
+  end
+end
 local function key_letter(ch)
   local want = ch .. "  " .. string.upper(ch)
   for _, tag in ipairs(key_ports) do
@@ -228,6 +266,20 @@ local function build_steps(text)
   end
   local i = 1
   while i <= #text do
+    -- A2-2013: {h:MOD:N} holds a lone modifier (shift/open/closed) for N
+    -- frames, no other key; the PB bytes $C061-$C063 are logged mid-hold
+    -- and after release to OUT/modlog.txt.
+    local hm, hn = text:match("^%{h:(%a+):(%d+)%}", i)
+    if hm then
+      local hf = key_hold[hm]
+      assert(hf, "A2_KEYS: no hold field for {h:" .. hm .. "}")
+      steps[#steps + 1] = { wait = tonumber(hn) // 2, fields = { hf }, value = 1 }
+      steps[#steps + 1] = { wait = tonumber(hn) - tonumber(hn) // 2, fields = {}, value = 0, probe = hm .. ":held" }
+      steps[#steps + 1] = { wait = 4, fields = { hf }, value = 0 }
+      steps[#steps + 1] = { wait = 4, fields = {}, value = 0, probe = hm .. ":released" }
+      i = i + #hm + #hn + 5
+      goto continue
+    end
     local token = text:match("^%{k:([%a%-]+)%}", i)
     if token then
       if key_fields[token] then
@@ -262,6 +314,7 @@ local function build_steps(text)
       end
       i = i + 1
     end
+    ::continue::
   end
   return steps
 end
@@ -316,6 +369,7 @@ local function key_action_step()
     if frame < key_act.at then return end
     local s = key_act.steps[key_act.i]
     for _, f in ipairs(s.fields) do f:set_value(s.value) end
+    if s.probe then mod_probe(s.probe) end
     key_act.i = key_act.i + 1
     key_act.at = frame + s.wait
     if key_act.i > #key_act.steps then key_act = nil end
