@@ -85,7 +85,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate clean
+.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate gh18-closeout clean
 
 all: test
 
@@ -147,6 +147,12 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 # outputs must be byte-identical.
 parity-gate:
 	sh ../../scripts/test-a21891-parity.sh
+
+# A2-1903: GitHub #18 closeout -- run the full #18 gate set twice and
+# assert the normalized outputs are byte-identical, then print the
+# canonical digest (test/run_gh18_closeout.sh).
+gh18-closeout:
+	sh test/run_gh18_closeout.sh
 
 # A2-1862 cross-validation gate: reproducibility x2 (plain + ASan/UBSan),
 # golden-vector determinism + replay, retained-corpus byte-identical

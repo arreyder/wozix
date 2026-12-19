@@ -649,3 +649,12 @@ WRITE flag instead of the raw active-low R/W pin on `S` vectors. The
 negative path (capacity-8 overflow: 14 evictions, `clear-ovf`, sticky
 bit, bad commands) is now a second three-way parity scenario, and the
 P&R sweep covers 8 seeds.
+
+**Closeout (A2-1903):** `make -C firmware/wpu-fpga gh18-closeout` runs
+the whole #18 gate set twice (`test`, `test-asan`, `rtl-check` incl. the
+injected-FAIL selftest, `parity-gate`, `synth-gate`, `par-gate` 8 seeds)
+and asserts the normalized outputs are byte-identical, then prints the
+canonical digest (`test/run_gh18_closeout.sh`). Two runs: gates PASS,
+parity A `8e86600c…` / B `b8ebe980…`, 5 mmio TB passes / 0 FAILs, seeds
+min 143.47 / median 155.30 / max 162.15 MHz, digest
+`3c92a0935d0b29659c548a4a7bbbe7e0d4471aca500fea91377ee6e7a42c67ba`.
