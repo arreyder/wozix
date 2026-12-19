@@ -228,9 +228,10 @@ python3 -I -B scripts/check-65c02-code.py --self-test --source-scan
 echo "== host-scripts: RC1 doc-drift lint (A2-1170) =="
 python3 -I -B scripts/check-rc1-doc-drift.py --self-test
 python3 -I -B scripts/check-rc1-doc-drift.py
-echo "== host-scripts: os-dogfood F1/F2/F9/F10 self-tests (A2-1945, 0 boots) =="
+echo "== host-scripts: os-dogfood F1/F2/F9/F10 self-tests (A2-1945/A2-1959, 0 boots) =="
 python3 -I -B scripts/os-dogfood-score.py --self-test
 bash scripts/test-os-dogfood.sh --self-test
+python3 -I -B scripts/check-a21944-slurp-heap.py
 echo "== host-scripts: timeout nap poll-count regression (A2-1951, a2emu65) =="
 python3 -I -B scripts/check-a21951-timeout-poll.py --self-test
 python3 -I -B scripts/check-a21951-timeout-poll.py

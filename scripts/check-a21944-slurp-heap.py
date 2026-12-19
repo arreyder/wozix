@@ -10,8 +10,12 @@ This extracts the allocator text verbatim from apps/maux/msh.c, the read
 chunk from slurp_fd and the heap window from build/bin/maux-llvm/msh.map
 (when built; else 9670 B, the A2-1944 window), replays the slurp, and asserts:
   - a 2,500 B script slurps with an empty heap and with 1,000 B live;
-  - prints the largest slurpable size (informational; a full fix needs an
-    exact presize, see the A2-1944 report).
+  - A2-1959: the dogfood SLURP_CAP (scripts/test-os-dogfood.sh, 3000 B)
+    slurps (green at cap, empty heap) and the documented ~3.4 KB ceiling
+    holds: largest slurp is within 3200..3500 B, a 3500 B script OOMs (red
+    just above), and the cap keeps >=256 B margin below the ceiling.
+    F10 is mitigated, not fixed; a full fix needs the owner-gated
+    LC-past-$BE00 or libmaux option.
 
     python3 -I -B scripts/check-a21944-slurp-heap.py [--msh-c PATH]
 """
@@ -35,6 +39,10 @@ chunk = int(re.search(r'read\(fd, fbuf, (\d+)\)', slurp).group(1))
 grow = re.search(r'u16 nc = \(u16\)\((.*?)\);', src).group(1)
 grow = grow.replace('b->n', 'n').replace(' n + ', ' k + ').replace('(n + n', '(n + k')
 window = 9670
+cap = 3000
+df = os.path.join(ROOT, 'scripts/test-os-dogfood.sh')
+if os.path.exists(df):
+    cap = int(re.search(r'^SLURP_CAP=(\d+)', open(df).read(), re.M).group(1))
 mp = os.path.join(ROOT, 'build/bin/maux-llvm/msh.map')
 if os.path.exists(mp):
     m = open(mp).read()
@@ -70,12 +78,18 @@ static int slurp(unsigned size, unsigned pre) {
 int main(int argc, char **argv) {
     unsigned s, best = 0;
     int ok = slurp(2500, 0) && slurp(2500, 1000);
-    for (s = 256; s < 9000; s += 64) if (slurp(s, 0)) best = s; else break;
+    int atcap, above;
+    for (s = 256; s < 9000; s += 16) if (slurp(s, 0)) best = s; else break;
+    atcap = slurp(@CAP@, 0); above = slurp(3500, 0);
     printf("window %d B, chunk %d B: 2500 B script %s; largest slurp (empty heap) ~%u B\n",
            @W@, @C@, ok ? "fits" : "OOMs", best);
+    printf("cap %d B %s; 3500 B %s; ceiling in 3200..3500: %s; margin %d B\n", @CAP@,
+           atcap ? "fits" : "OOMs", above ? "fits (unexpected)" : "OOMs",
+           best >= 3200 && best < 3500 ? "yes" : "no", (int)best - @CAP@);
+    ok = ok && atcap && !above && best >= 3200 && best < 3500 && (int)best - @CAP@ >= 256;
     return ok ? 0 : 1;
 }
-'''.replace('@W@', str(window)).replace('@C@', str(chunk)).replace('@ALLOC@', alloc)
+'''.replace('@W@', str(window)).replace('@C@', str(chunk)).replace('@CAP@', str(cap)).replace('@ALLOC@', alloc)
 with tempfile.TemporaryDirectory() as t:
     c = os.path.join(t, 'h.c'); exe = os.path.join(t, 'h')
     open(c, 'w').write(prog)

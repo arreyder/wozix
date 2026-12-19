@@ -16,7 +16,7 @@
 #   --strict           exit nonzero on any FAIL/BUDGET_FAIL (release gate)
 #   --no-run           stage only (0 boots); prints the boot command
 #   --self-test        HOST-only: prove the F10 staged-script size guard
-#                      and that every staged source is <=2048 B (0 boots)
+#                      and that every staged source is <=SLURP_CAP (3000) B (0 boots)
 #
 # A2-1945: Pillar 3 got sim.c-proven key choreography (less/more/ed/evi
 # clean exit, F1 reserved-word probe as its own script); Pillar 4 windows
@@ -65,24 +65,27 @@ check() {
 cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
 
-# A2-1945 F10 (from A2-1935): a staged guest script must fit msh's 2048 B
-# slurp limit -- a 2405 B script hangs the shell and never executes.  The
+# A2-1945 F10 (from A2-1935): a staged guest script must fit msh's slurp
+# limit.  A2-1944 (255 B reads) raised the HOST-modelled ceiling from 2176 B
+# to ~3392 B (scripts/check-a21944-slurp-heap.py); A2-1959 lifts the cap to
+# 3000 B, leaving ~390 B margin.  Full fix is owner-gated (LC/libmaux).  The
 # guard is a function so --self-test can prove it still trips.
-stage_script_size() { [ "$2" -le 2048 ]; }
+SLURP_CAP=3000
+stage_script_size() { [ "$2" -le "$SLURP_CAP" ]; }
 
 if ((SELF_TEST)); then
     ok=0
     bad=0
-    stage_script_size accept-2048 2048 && ok=$((ok + 1)) || { echo "  FAIL 2048 B refused"; bad=1; }
-    if stage_script_size refuse-2049 2049; then echo "  FAIL 2049 B accepted"; bad=1; else ok=$((ok + 1)); fi
+    stage_script_size accept-cap "$SLURP_CAP" && ok=$((ok + 1)) || { echo "  FAIL $SLURP_CAP B refused"; bad=1; }
+    if stage_script_size refuse-cap1 $((SLURP_CAP + 1)); then echo "  FAIL $((SLURP_CAP + 1)) B accepted"; bad=1; else ok=$((ok + 1)); fi
     for s in os-dogfood-core.msh os-dogfood-tools.msh os-dogfood-tools2.msh \
              os-dogfood-sys.msh os-dogfood-shell.msh os-dogfood-f1.msh \
              os-dogfood-latency.msh; do
         n=$(grep -v '^[[:space:]]*#' "scripts/$s" | wc -c)
-        stage_script_size "$s" "$n" && ok=$((ok + 1)) || { echo "  FAIL $s $n B > 2048 (F10)"; bad=1; }
+        stage_script_size "$s" "$n" && ok=$((ok + 1)) || { echo "  FAIL $s $n B > $SLURP_CAP (F10)"; bad=1; }
     done
     if [ "$bad" = 0 ]; then
-        echo "test-os-dogfood --self-test: PASS ($ok checks: F10 guard 2048/2049, staged sizes)"
+        echo "test-os-dogfood --self-test: PASS ($ok checks: F10 guard $SLURP_CAP/$((SLURP_CAP + 1)), staged sizes)"
         exit 0
     fi
     echo "test-os-dogfood --self-test: FAIL" >&2
@@ -164,7 +167,7 @@ if [ -z "$CHECK_ONLY" ]; then
     for s in os-dogfood-core.msh os-dogfood-tools.msh os-dogfood-tools2.msh os-dogfood-sys.msh os-dogfood-shell.msh os-dogfood-f1.msh os-dogfood-latency.msh; do
         grep -v '^[[:space:]]*#' "scripts/$s" > "$OUT/$s.staged"
         sb=$(stat -c %s "$OUT/$s.staged")
-        stage_script_size "$s" "$sb" || { echo "test-os-dogfood: $s is $sb B after comment strip (A2-1935 F10: >2048 B hangs the guest shell)" >&2; exit 1; }
+        stage_script_size "$s" "$sb" || { echo "test-os-dogfood: $s is $sb B after comment strip (F10: >$SLURP_CAP B cap; msh slurp ceiling ~3.4 KB, A2-1959)" >&2; exit 1; }
         "$A2M" put "$STAGED" "$OUT/$s.staged" "/root/$s" --mode 0755 >/dev/null || exit 1
         "$A2M" cat "$STAGED" "/root/$s" > "$OUT/$s.check" || exit 1
         cmp -s "$OUT/$s.staged" "$OUT/$s.check" || { echo "  staged $s differs" >&2; exit 1; }
