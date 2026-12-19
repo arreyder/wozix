@@ -1205,65 +1205,70 @@ void wp_flush_pending(wp_state *st)
     st->npending = 0;
 }
 
+void wp_replay_step(wp_pool *p, wp_state *st, const wp_step *s)
+{
+    if (s->content >= 0 && s->kind == WP_K_BUS_WRITE) {
+        wp_note_write(st, s->content);
+    }
+    wp_observe(p, st, s);
+    if (s->svc == WP_SVC_READ) {
+        begin_stream(st, s->content);
+    }
+    if (s->is_demand) {
+        wp_handle(p, st, s);
+    } else {
+        wp_charge(st, s->cycles);
+    }
+    if (s->content >= 0 &&
+        (s->kind == WP_K_BUS_READ || s->kind == WP_K_BUS_WRITE)) {
+        st->shadow[s->content] = 1;
+    }
+    settle_pending(st);
+}
+
 void wp_run_workload(wp_pool *p, wp_state *st, const wp_workload *wl)
 {
     int i;
     for (i = 0; i < wl->n; i++) {
-        const wp_step *s = &wl->steps[i];
-        if (s->content >= 0 && s->kind == WP_K_BUS_WRITE) {
-            wp_note_write(st, s->content);
-        }
-        wp_observe(p, st, s);
-        if (s->svc == WP_SVC_READ) {
-            begin_stream(st, s->content);
-        }
-        if (s->is_demand) {
-            wp_handle(p, st, s);
-        } else {
-            wp_charge(st, s->cycles);
-        }
-        if (s->content >= 0 &&
-            (s->kind == WP_K_BUS_READ || s->kind == WP_K_BUS_WRITE)) {
-            st->shadow[s->content] = 1;
-        }
-        settle_pending(st);
+        wp_replay_step(p, st, &wl->steps[i]);
     }
     wp_flush_pending(st);
+}
+
+void wp_prime_step(wp_pool *p, wp_state *st, const wp_step *s)
+{
+    wp_sym sym;
+    int order;
+    if (st->mode == 1 && s->kind == WP_K_MARKER) {
+        return;
+    }
+    if (!wp_feature_observable(s->kind)) {
+        return;
+    }
+    sym = wp_symbol_of(p, st, s);
+    if (sym.kind == WP_SYM_RUN) {
+        st->nhist = 0;
+        st->scope = sym.content;
+        st->nserved = 0;
+    }
+    for (order = 1; order <= WP_HISTORY && order <= st->nhist; order++) {
+        wp_table_add(st, order, st->hist + (st->nhist - order), &sym);
+    }
+    if (st->nhist == WP_HISTORY) {
+        memmove(st->hist, st->hist + 1, sizeof(wp_sym) * (WP_HISTORY - 1));
+        st->nhist--;
+    }
+    st->hist[st->nhist++] = sym;
 }
 
 void wp_prime(wp_pool *p, wp_state *st, const wp_workload *const *wls,
               int nwl)
 {
-    int w, i, order;
+    int w, i;
     st->priming = 1;
     for (w = 0; w < nwl; w++) {
-        const wp_workload *wl = wls[w];
-        for (i = 0; i < wl->n; i++) {
-            const wp_step *s = &wl->steps[i];
-            wp_sym sym;
-            if (st->mode == 1 && s->kind == WP_K_MARKER) {
-                continue;
-            }
-            if (!wp_feature_observable(s->kind)) {
-                continue;
-            }
-            sym = wp_symbol_of(p, st, s);
-            if (sym.kind == WP_SYM_RUN) {
-                st->nhist = 0;
-                st->scope = sym.content;
-                st->nserved = 0;
-            }
-            for (order = 1; order <= WP_HISTORY && order <= st->nhist;
-                 order++) {
-                wp_table_add(st, order, st->hist + (st->nhist - order),
-                             &sym);
-            }
-            if (st->nhist == WP_HISTORY) {
-                memmove(st->hist, st->hist + 1,
-                        sizeof(wp_sym) * (WP_HISTORY - 1));
-                st->nhist--;
-            }
-            st->hist[st->nhist++] = sym;
+        for (i = 0; i < wls[w]->n; i++) {
+            wp_prime_step(p, st, &wls[w]->steps[i]);
         }
     }
     st->priming = 0;

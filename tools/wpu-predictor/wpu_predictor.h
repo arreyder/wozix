@@ -278,7 +278,9 @@ int wp_validate_ticket(const wp_spec *spec, uint8_t svc, int16_t content,
                        uint8_t owner);
 wp_sym wp_symbol_of(wp_pool *p, const wp_state *st, const wp_step *s);
 int wp_observe(wp_pool *p, wp_state *st, const wp_step *s);
+void wp_replay_step(wp_pool *p, wp_state *st, const wp_step *s);
 void wp_run_workload(wp_pool *p, wp_state *st, const wp_workload *wl);
+void wp_prime_step(wp_pool *p, wp_state *st, const wp_step *s);
 void wp_flush_pending(wp_state *st);
 void wp_prime(wp_pool *p, wp_state *st, const wp_workload *const *wls,
               int nwl);

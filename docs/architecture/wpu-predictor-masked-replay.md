@@ -722,3 +722,53 @@ this dialect follows.  The Phase-4 captures are part of the differential
 matrix: 76 replay runs + 5 `.a2tr` decode summaries (2 fixtures + 3 eval
 captures) are byte-identical across ×2 plain and ×2 ASan/UBSan builds, and
 the C99 unit/fuzz suite still reports 20,940 checks / 0 failures.
+
+## 12. Firmware port: GH20 predictor in the WPU slot_submit path (A2-1879)
+
+`firmware/wpu-rp2350/wpu_gh20_predict.[ch]` integrates the tool core behind
+`-DWPU_GH20_PREDICT=1` (with the flag off the files are empty translation
+units, so firmware source lists can include them unconditionally).  The port
+owns no memory: the caller supplies a `wpu_gh20_t` (interned-string pool +
+`wp_state` + baseline counters) and feeds it three event classes that mirror
+the A2-1876 capture protocol:
+
+* `wpu_gh20_note_bus(addr, data, is_read, delta)` — a watched-window
+  passive bus cycle;
+* `wpu_gh20_note_submit(op, addr, hash, size, delta)` — a slot op
+  submission descriptor (op 1/2/3 = crc32/sha256/copy);
+* `wpu_gh20_note_demand(op, addr, hash, size, delta)` — the matching result
+  readback, returning 1 only when a ready, validated anticipation served it.
+
+`wpu_gh20_set_prime(1)` runs the offline learning pass (pinned contexts, no
+speculation or charging) exactly like the reference's `prime()`; the replay
+pass uses the extracted `wp_replay_step()` core function, so the port and
+the tool cannot drift (both call the same per-step engine, and `wp_prime`
+now uses `wp_prime_step()`).
+
+### 12.1 Host verification against the reference
+
+`scripts/test-a21879-fw-predictor.sh` generates the A2-1876 captures, writes
+the Python reference decisions into `build/a21879-golden.h` and runs the
+port test plain ×2 and ASan/UBSan ×2.  Each of six configuration rows
+(three families × the pinned-lru/`refuse`/`replace` combinations, plus a
+plain-lru control) is checked against the reference golden **and** against
+an in-binary `wp_prime` + `wp_run_workload` cross-check.  **12 checks /
+0 failures per run** (4 runs), all six rows decision-identical:
+vfs-walk 6 specs / 3 accepted / net 164,973; http-get 2 / 0 / 241,298;
+burst-mix refuse 13 / 8 / 654,446; replace 27 / 10 / 671,190.
+
+### 12.2 Cortex-M33 cross-build delta (CROSS-BUILD)
+
+Freestanding `-Os -mcpu=cortex-m33 -mthumb -fstack-usage
+-DWP_FREESTANDING -DWPU_GH20_PREDICT=1`:
+
+| object | .text | .bss | max stack |
+|---|---:|---:|---:|
+| tool core (`wpu_predictor.c`, flag on or off) | 8,727 | 0 | 584 B (`build_burst`) |
+| firmware port (`wpu_gh20_predict.c`) | **970** | **0** | **120 B** (`wpu_gh20_note_demand`) |
+
+The port object imports **no libc/malloc symbols**.  Budget: capacity-32
+state is 6,952 B and the caller-owned pool 15,360 B (capacity-64 state
+10,664 B); even the worst combination is ~26 KiB, far inside the RP2350's
+520 KiB SRAM, so the task's stop condition (cap-32 state must fit) does not
+trigger.
