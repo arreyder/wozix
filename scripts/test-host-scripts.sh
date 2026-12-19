@@ -278,6 +278,8 @@ echo "== host-scripts: Mockingboard boot chime (A2-1074) =="
 python3 -I -B scripts/test-boot-chime.py
 echo "== host-scripts: ZP allocation advisor (A2-1007) =="
 python3 -B scripts/test_a2zp_advisor.py
+echo "== host-scripts: wozix-sysupdate signed A/B OTA (A2-2039) =="
+bash scripts/test-wozix-sysupdate.sh
 echo "== host-scripts: classic //e tools (A2-876) =="
 sh scripts/test-classic-tools.sh
 echo "== host-scripts: test-*.sh HOST-safe guard (A2-1409) =="
