@@ -365,6 +365,15 @@ sdk-emu: build/proactive-sdk-guest.bin build/proactive-sdk-guest-trace.bin \
 	sh $(PRO_SDK_SCRIPT) ./build/test_proactive_sdk_emu \
 	    build/proactive-sdk-guest.bin build/proactive-sdk-guest-trace.bin
 
+# A2-1897: GH19 Phase-6 closeout chain -- HOST SDK parity, EMU guest
+# trace parity, RTL held-out tb, Fmax/fit gates, size/stack gates and the
+# three-way digest (see test/run_gh19_closeout.sh).  Deterministic: two
+# runs print identical gate lines and the same digest.
+.PHONY: gh19-closeout
+gh19-closeout: build/test_proactive_trace_parity build/test_proactive_sdk_emu \
+               build/proactive-sdk-guest.bin build/proactive-sdk-guest-trace.bin
+	sh test/run_gh19_closeout.sh
+
 # A2-1874: Gowin GW2AR-18 synthesis-prep fit (yosys synth_gowin).  This is
 # SYNTH-prep generic-primitive mapping only -- not placed-and-routed
 # PHYSICAL evidence.  Budget reference: A2-1862 A2N20v2 classic free
