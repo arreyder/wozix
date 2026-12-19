@@ -48,6 +48,7 @@
 //   dbr -> dirent_boundary_roundtrip (A2-1933)
 //   mes -> msh_edfix_staging_safety (A2-1933)
 //   fcp -> find_cmd_path_bound (A2-1943)
+//   mcp -> msh_cmd_pos_reserved (A2-1955)
 //   wsa -> wpu_slot_addr_abi_contract (A2-1838)
 //   frp -> fpga_rw_polarity_observability_contract (A2-1838)
 // --------------------------------------------------------------------------
@@ -28568,3 +28569,81 @@ fn mutate_fcp(c: &FcpCase, g: &mut Source) -> FcpCase {
 }
 pub fn fcp_gen() -> impl ephyra::Gen<Value = FcpCase> { gen_fcp.with_shrink(shrink_fcp).with_mutate(mutate_fcp).boxed() }
 pub fn fcp_shrink_candidates(c: &FcpCase) -> Vec<FcpCase> { let mut v = Vec::new(); let _ = shrink_fcp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+// --------------------------------------------------------------------------
+// A2-1955: ROCK-191 `msh_cmd_pos_reserved` (mcp) -- deterministic host model
+// of msh.c cmd_pos()/kw_at() reserved-word command position (A2-1944 F1).
+// --------------------------------------------------------------------------
+
+pub const MCP_MAX_INPUTS: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpInput { pub kind: u8, pub a: u32, pub b: u32, pub c: u32 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpCase { pub inputs: Vec<McpInput> }
+impl McpCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > MCP_MAX_INPUTS { return false; }
+        self.inputs.iter().all(|i| i.kind <= 11 && i.a <= 255 && i.b <= 63 && i.c <= 1)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 1 + i.a as u64 + i.b as u64 + i.c as u64).sum()
+    }
+}
+fn mcp_input(g: &mut Source) -> McpInput {
+    McpInput {
+        kind: g.int(0u8..=11),
+        a: g.int(0u32..=255),
+        b: g.int(0u32..=63),
+        c: g.int(0u32..=1),
+    }
+}
+fn gen_mcp(g: &mut Source) -> McpCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::msh_cmd_pos_reserved::mcp_witness_inputs();
+    } else {
+        let n = g.int(1u32..=MCP_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(mcp_input(g)); }
+    }
+    inputs.truncate(MCP_MAX_INPUTS);
+    let c = McpCase { inputs };
+    if c.in_support() { c } else { McpCase { inputs: crate::msh_cmd_pos_reserved::mcp_witness_inputs() } }
+}
+fn shrink_mcp(c: &McpCase, visitor: &mut dyn FnMut(McpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: McpCase, visitor: &mut dyn FnMut(McpCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..3u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].a == 0 { continue; } cand.inputs[idx].a = 0; }
+                1 => { if cand.inputs[idx].b == 0 { continue; } cand.inputs[idx].b = 0; }
+                _ => { if cand.inputs[idx].c == 0 { continue; } cand.inputs[idx].c = 0; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_mcp(c: &McpCase, g: &mut Source) -> McpCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = mcp_input(g);
+    } else if m.inputs.len() < MCP_MAX_INPUTS {
+        m.inputs.push(mcp_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn mcp_gen() -> impl ephyra::Gen<Value = McpCase> { gen_mcp.with_shrink(shrink_mcp).with_mutate(mutate_mcp).boxed() }
+pub fn mcp_shrink_candidates(c: &McpCase) -> Vec<McpCase> { let mut v = Vec::new(); let _ = shrink_mcp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
