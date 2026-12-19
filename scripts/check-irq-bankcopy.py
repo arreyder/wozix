@@ -264,7 +264,28 @@ def analyze(listing):
     cli_ok, cli_bad = cli_audit(records)
     return {'roots': roots, 'cut': sorted(cut), 'paths': paths,
             'has_target': TARGET in labels, 'gated_hooks': gated_hooks,
-            'cli_ok': cli_ok, 'cli_bad': cli_bad}
+            'cli_ok': cli_ok, 'cli_bad': cli_bad, 'busy': busy_setter(records)}
+
+
+def busy_setter(records):
+    """A2-1860 (A2-1821 blind spot): the K_BC_BUSY guard is only real if the
+    code that falls through from the shared BC_ENTRY label stores to it.
+    None = no K_BC_BUSY in the kernel (nothing to prove); True/False."""
+    srcs = [(r[0], r[2], dc.strip_comment(dc.source_of(r[5])) or '') for r in records]
+    if not any(re.search(r'\bK_BC_BUSY\b', s) for _f, _t, s in srcs):
+        return None
+    for i, (f, _t, s) in enumerate(srcs):
+        if s.split()[:1] != ['BC_ENTRY']:
+            continue
+        for f2, t2, s2 in srcs[i + 1:]:
+            tok = s2.split()[:1]
+            if f2 != f or (tok and dc.is_label_line(s2) and
+                           not tok[0].startswith((':', '_', 'ozunid_'))):
+                break
+            if t2 == 'Code' and re.search(r'\bsta\s+K_BC_BUSY\b', s2):
+                return True
+        return False
+    return False
 
 
 def report(r, stream=sys.stdout):
@@ -279,7 +300,14 @@ def report(r, stream=sys.stdout):
           % (r['cli_ok'], len(r['cli_bad'])), file=stream)
     for f, line, txt in r['cli_bad']:
         print('  FAIL unguarded cli: %s line %d: %s' % (f, line, txt), file=stream)
-    ok = r['has_target'] and r['roots'] and not r['paths'] and not r['cli_bad']
+    if r.get('busy') is not None:
+        print('  K_BC_BUSY setter on the BC_ENTRY fall-through: %s'
+              % ('present' if r['busy'] else 'MISSING'), file=stream)
+        if not r['busy']:
+            print('  FAIL K_BC_BUSY is read but never set on the BC_ENTRY path (A2-1821)',
+                  file=stream)
+    ok = r['has_target'] and r['roots'] and not r['paths'] and not r['cli_bad'] \
+        and r.get('busy') is not False
     print('check-irq-bankcopy: %s' % ('PASS' if ok else 'FAIL'), file=stream)
     return 0 if ok else 1
 
@@ -359,13 +387,30 @@ def self_test():
                 fails.append('cli audit: the bare cli was not caught (%s)' % r['cli_bad'])
             if not bare and r['cli_bad']:
                 fails.append('cli audit: false positive %s' % r['cli_bad'])
+    with tempfile.TemporaryDirectory(prefix='a2-irqbusy-') as tmp:
+        for live in (False, True):
+            dead = [('Code', 2, 'lda   #1'), ('Code', 3, 'sta   K_BC_BUSY')]
+            entry = (dead if live else []) + [('Code', 3, 'lda   RD80STORE')]
+            blocks = [('bankcopy.s', 'BankCopyZ',
+                       [('Code', 2, 'lda   #1'), ('Code', 3, 'sta   K_BC_ZPAGE'),
+                        ('Code', 2, 'bra   BC_ENTRY')] + ([] if live else dead)),
+                      ('bankcopy.s', 'BankCopy', [('Code', 3, 'stz   K_BC_ZPAGE')]),
+                      ('bankcopy.s', 'BC_ENTRY', entry + [('Code', 1, 'rts')]),
+                      ('tty.s', 'TICKR', [('Code', 3, 'lda   K_BC_BUSY'), ('Code', 1, 'rts')])]
+            p = os.path.join(tmp, 'b%d_Output.txt' % live)
+            _listing(blocks, p)
+            got = busy_setter(dc.parse_merlin(p)[0])
+            if got is not live:
+                fails.append('K_BC_BUSY setter: live=%s judged %s (A2-1821 dead-setter shape)'
+                             % (live, got))
     for f in fails:
         print('check-irq-bankcopy: SELF-TEST FAIL ' + f)
     if not fails:
         print('check-irq-bankcopy: SELF-TEST PASS (unguarded hook->poll->BankCopy caught; '
               'K_BC_BUSY-guarded call site cut; a call behind an unrelated bne stays '
               'unguarded; unrelated hook callee clean; cli audit: inc/sta K_NOSWITCH '
-              'regions and the cli/nop/nop/sei window pass, a bare cli fails)')
+              'regions and the cli/nop/nop/sei window pass, a bare cli fails; a K_BC_BUSY '
+              'set-store after bra BC_ENTRY (A2-1821) is dead, one after the label is live)')
     return 1 if fails else 0
 
 

@@ -54,11 +54,11 @@ index bce505a..8e0551c 100644
  BankCopyZ   lda   #1
              sta   K_BC_ZPAGE
              bra   BC_ENTRY
-+            lda   #1                    ;A2-1807: in flight (see K_BC_BUSY)
-+            sta   K_BC_BUSY
  
  BankCopy    stz   K_BC_ZPAGE     ;every OTHER caller in the tree
  BC_ENTRY
++            lda   #1                    ;A2-1807/A2-1860: in flight; shared by
++            sta   K_BC_BUSY             ;both entries (A2-1821: was dead code)
 @@ -458,4 +470,5 @@ BC_RESTORE  ;-- restore-exact tail (CONTRACT above): 80STORE
              sta   SET80STORE
              bra   :done
