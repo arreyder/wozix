@@ -61,14 +61,53 @@
 #define LSX_PROG "lsx"
 #endif
 
+/* A2-2085: crt0 zeroes .bss byte by byte (~27 cycles a byte in sim.c),
+ * and lsx's scratch tables are ~16 KB of it -- ~0.44 M cycles before
+ * main() on every run, even `ls` of an empty directory.  Every table
+ * tagged LSX_NOINIT is written before it is read (names/cells by the
+ * collector, path_pool by join_path, the I/O buffers by read()/readlink,
+ * the id tables by lsx_idtab_init), so on the target they live in the
+ * link script's .noinit (NOLOAD, never cleared).  Host builds keep the
+ * plain zeroed .bss. */
+#ifdef __mos__
+#define LSX_NOINIT __attribute__((section(".noinit")))
+#else
+#define LSX_NOINIT
+#endif
+
+
 /* A2-1841: the host differential suite counts lstat calls by compiling
  * with -DLSX_LSTAT=lsx_test_lstat, proving a plain listing stats nothing
  * per entry. */
 #ifndef LSX_LSTAT
 #define LSX_LSTAT lstat
 #else
+#define LSX_LSTAT_OVERRIDE 1
 extern int LSX_LSTAT(const char *path, struct stat *st);
 #endif
+
+/* A2-2085: an operand's type comes from GET_FILE_INFO alone
+ * (maux_lstat_type): the full lstat's OPEN+GET_EOF of a directory makes
+ * the Minix VFS synthesize the whole listing (~1.12 M cycles for /bin),
+ * and a directory operand never prints its size.  Host builds use the
+ * ordinary (or test-counting) lstat. */
+#ifndef LSX_TYPESTAT
+#if defined(__mos__) && !defined(LSX_LSTAT_OVERRIDE)
+#include <maux.h>
+#define LSX_TYPESTAT maux_lstat_type
+#define LSX_TYPESTAT_PARTIAL 1
+#else
+#define LSX_TYPESTAT LSX_LSTAT
+#endif
+#endif
+#ifndef LSX_TYPESTAT_PARTIAL
+#define LSX_TYPESTAT_PARTIAL 0
+#endif
+
+/* A2-2085: pass 1's directory flag per operand (a maux argv holds at most
+ * 63; on a host any operand past 64 is type-statted again in pass 2). */
+#define LSX_OPDIR_MAX 64
+static unsigned char lx_opdir[LSX_OPDIR_MAX];
 
 /* A2-1775: batched stdout.  print_entry issued a tinyfmt write per
  * fragment and per digit (~15-30 guest writes per long entry); fd-1
@@ -87,7 +126,7 @@ static const char lx_dec2[201] =
     "70717273747576777879"
     "80818283848586878889"
     "90919293949596979899";
-static char lx_buf[512];
+LSX_NOINIT static char lx_buf[512];
 static unsigned lx_len;
 
 static void lx_flush(void)
@@ -147,11 +186,12 @@ static void lx_u(unsigned long v)
  * listing clobber the outer level's pending siblings.)  A flat listing
  * still gets all LSX_MAX_ENTRIES slots; the budget is shared only while
  * directories are actually being recursed (depth < LSX_MAX_DEPTH). */
-static char names[LSX_MAX_ENTRIES][LSX_NAME_CAP];
-static char path_pool[LSX_MAX_DEPTH + 1][LSX_PATH_LEN];
-static char link_buf[128];
+LSX_NOINIT static char names[LSX_MAX_ENTRIES][LSX_NAME_CAP];
+LSX_NOINIT static char path_pool[LSX_MAX_DEPTH + 1][LSX_PATH_LEN];
+LSX_NOINIT static char link_buf[128];
 static struct lsx_opts opts;
 static struct maux_tz lsx_tz;   /* A2-1637: $TZ -> /etc/timezone -> UTC */
+static int lsx_tz_loaded;       /* A2-2085: loaded on the first dated -l line */
 static int color_on;   /* A2-1470: resolved --color gate */
 static int lx_multi;   /* A2-1841: resolved layout mode */
 static int lx_width;   /* A2-1841: resolved $COLUMNS width */
@@ -161,16 +201,16 @@ static int operand_count;
 /* A2-1841: render cells for the multi-column layout.  names[] stays the
  * primary store (lsx_add_name's cap is host-tested); the cells carry the
  * sortable name pointer plus the kind/ino/width the layout needs. */
-static struct lx_cell cells[LSX_MAX_ENTRIES];
+LSX_NOINIT static struct lx_cell cells[LSX_MAX_ENTRIES];
 
 /* A2-894: /etc/passwd and /etc/group are read once per run and parsed once into
  * these tables; print_owner then never touches the filesystem again. The old
  * path called getpwuid/getgrgid per entry, which re-walked both files 168
  * times for `lsx -l /bin`. */
 #define LSX_IDBUF 1024
-static char passwd_buf[LSX_IDBUF];
-static char group_buf[LSX_IDBUF];
-static struct lsx_idtab pw_tab, gr_tab;
+LSX_NOINIT static char passwd_buf[LSX_IDBUF];
+LSX_NOINIT static char group_buf[LSX_IDBUF];
+LSX_NOINIT static struct lsx_idtab pw_tab, gr_tab;
 static int pw_tried, gr_tried;
 
 static int slurp(const char *path, char *buf, int cap)
@@ -188,6 +228,17 @@ static int slurp(const char *path, char *buf, int cap)
     close(fd);
     buf[off] = '\0';
     return off;
+}
+
+/* A2-2085: the one "lsx: <what> '<path>'" diagnostic (flushes stdout first,
+ * sets rc 1); seven call sites used to spell it out inline. */
+__attribute__((noinline)) static void lx_diag(const char *what, const char *path)
+{
+    lx_flush();
+    tf_puts(2, what);
+    tf_puts(2, path);
+    tf_puts(2, "'\n");
+    rc = 1;
 }
 
 static void print_owner(unsigned long id, int is_group)
@@ -366,8 +417,20 @@ LSX_LC static void print_entry(const char *display, const struct stat *st,
             static char last_date[17];
             unsigned long minute = (unsigned long)st->st_mtime / 60UL;
             if (minute != last_min) {
-                lsx_format_date_off((long)st->st_mtime,      /* A2-1637 */
-                                    maux_tz_offset(&lsx_tz, (long)st->st_mtime), date);
+                long off = 0;
+                /* A2-2085: the zone is read on the first line that has a
+                 * date to shift -- a listing of undated entries (the
+                 * synthetic root, stat with no GFI date) never opens
+                 * /etc/timezone.  t == 0 renders dashes whatever the
+                 * offset, so skipping the lookup there changes nothing. */
+                if (st->st_mtime != 0) {
+                    if (!lsx_tz_loaded) {
+                        maux_tz_load(&lsx_tz, 0, 0);
+                        lsx_tz_loaded = 1;
+                    }
+                    off = maux_tz_offset(&lsx_tz, (long)st->st_mtime);
+                }
+                lsx_format_date_off((long)st->st_mtime, off, date); /* A2-1637 */
                 memcpy(last_date, date, sizeof last_date);
                 last_min = minute;
             } else {
@@ -423,11 +486,7 @@ LSX_LC static void list_dir(const char *path, int depth, int base)
 
     d = opendir(path);
     if (!d) {
-        lx_flush();
-        tf_puts(2, "lsx: cannot open '");
-        tf_puts(2, path);
-        tf_puts(2, "'\n");
-        rc = 1;
+        lx_diag("lsx: cannot open '", path);
         return;
     }
     if (opts.recursive && depth > 0) {
@@ -481,19 +540,11 @@ LSX_LC static void list_dir(const char *path, int depth, int base)
             if (opts.inode) {
                 struct stat st;
                 if (join_path(child, path, cl[i].name)) {
-                    lx_flush();
-                    tf_puts(2, "lsx: path too long at '");
-                    tf_puts(2, cl[i].name);
-                    tf_puts(2, "'\n");
-                    rc = 1;
+                    lx_diag("lsx: path too long at '", cl[i].name);
                     continue;
                 }
                 if (LSX_LSTAT(child, &st) != 0) {
-                    lx_flush();
-                    tf_puts(2, "lsx: cannot stat '");
-                    tf_puts(2, child);
-                    tf_puts(2, "'\n");
-                    rc = 1;
+                    lx_diag("lsx: cannot stat '", child);
                     continue;
                 }
                 cl[i].ino = (unsigned long)st.st_ino;
@@ -519,20 +570,12 @@ LSX_LC static void list_dir(const char *path, int depth, int base)
             const char *name = cl[i].name;
             struct stat st;
             if (join_path(child, path, name)) {
-                lx_flush();
-                tf_puts(2, "lsx: path too long at '");
-                tf_puts(2, name);
-                tf_puts(2, "'\n");
-                rc = 1;
+                lx_diag("lsx: path too long at '", name);
                 continue;
             }
             if (opts.long_fmt || opts.inode) {
                 if (LSX_LSTAT(child, &st) != 0) {
-                    lx_flush();
-                    tf_puts(2, "lsx: cannot stat '");
-                    tf_puts(2, child);
-                    tf_puts(2, "'\n");
-                    rc = 1;
+                    lx_diag("lsx: cannot stat '", child);
                     continue;
                 }
                 print_entry(name, &st, child);
@@ -594,7 +637,8 @@ int main(int argc, char **argv)
         tf_puts(2, "usage: " LSX_PROG " [-lani-dR1C] [--color[=auto|always|never]] [path...]\n");
         return 2;
     }
-    maux_tz_load(&lsx_tz, 0, 0);        /* A2-1637: local -l timestamps */
+    /* A2-1637 local -l timestamps: A2-2085 loads the zone lazily in
+     * print_entry, so plain listings never open /etc/timezone. */
     color_on = color_gate_on(opts.color_mode, isatty(1), getenv("TERM"),
                              getenv("NO_COLOR") != (char *)0);
     /* A2-1841: a terminal defaults to multi-column unless -l/-1 says
@@ -612,21 +656,24 @@ int main(int argc, char **argv)
         lx_flush();
         return rc;
     }
-    /* Pass 1: operands that are not descended (files, -d dirs, errors). */
+    /* Pass 1: operands that are not descended (files, -d dirs, errors).
+     * A2-2085: one type stat per operand (GET_FILE_INFO only on the
+     * target); pass 2 reads the directory bit cached here instead of
+     * statting every operand a second time.  Only a long-format line
+     * needs st_size, so only that re-stats in full. */
     {
         int ncell = 0;
         for (i = first; i < argc; i++) {
             struct stat st;
-            if (LSX_LSTAT(argv[i], &st) != 0) {
-                lx_flush();
-                tf_puts(2, "lsx: cannot access '");
-                tf_puts(2, argv[i]);
-                tf_puts(2, "'\n");
-                rc = 1;
+            int k = i - first;
+            if (LSX_TYPESTAT(argv[i], &st) != 0) {
+                lx_diag("lsx: cannot access '", argv[i]);
                 continue;
             }
             if ((st.st_mode & 0170000u) == 0040000u && !opts.dir_only) {
                 have_dirs = 1;
+                if (k < LSX_OPDIR_MAX)
+                    lx_opdir[k] = 1;
                 continue;
             }
             if (lx_multi) {
@@ -636,6 +683,12 @@ int main(int argc, char **argv)
                 lx_cell_width(&cells[ncell]);
                 ncell++;
             } else {
+#if LSX_TYPESTAT_PARTIAL
+                if (opts.long_fmt && LSX_LSTAT(argv[i], &st) != 0) {
+                    lx_diag("lsx: cannot access '", argv[i]);
+                    continue;
+                }
+#endif
                 print_entry(argv[i], &st, argv[i]);
             }
         }
@@ -645,11 +698,17 @@ int main(int argc, char **argv)
     /* Pass 2: descend directory operands in order. */
     if (have_dirs) {
         for (i = first; i < argc; i++) {
-            struct stat st;
-            if (LSX_LSTAT(argv[i], &st) != 0)
-                continue;
-            if ((st.st_mode & 0170000u) != 0040000u || opts.dir_only)
-                continue;
+            int k = i - first;
+            if (k < LSX_OPDIR_MAX) {
+                if (!lx_opdir[k])
+                    continue;
+            } else {
+                struct stat st;
+                if (LSX_TYPESTAT(argv[i], &st) != 0)
+                    continue;
+                if ((st.st_mode & 0170000u) != 0040000u || opts.dir_only)
+                    continue;
+            }
             if (operand_count > 1)
                 lx_ch('\n');
             list_dir(argv[i], 0, 0);

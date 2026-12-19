@@ -23,6 +23,12 @@ unsigned __fastcall__ maux_syscall_a(unsigned char call, void *parm);
  * have no exact errno, so check this for them. */
 unsigned char maux_oserror(void);
 
+/* A2-2085: lstat() minus st_size/st_blocks (GET_FILE_INFO only, no
+ * OPEN+GET_EOF).  On the Minix VFS a directory OPEN synthesizes the whole
+ * listing, so this is the cheap way to learn an operand's type. */
+struct stat;
+int maux_lstat_type(const char *path, struct stat *st);
+
 /* Phase 4b VFS-native metadata/rename (lab patch 0024, A2-732): wrappers
  * for SYS_VSETATTR (32) and SYS_VRENAME (33) in vfs_sys.o (linked only by
  * binaries that call them), plus SYS_CUTOVER (31). On a stock/pre-0024

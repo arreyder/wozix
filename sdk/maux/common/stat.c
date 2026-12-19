@@ -74,6 +74,33 @@ int lstat(const char *path, struct stat *st)
     return stat(path, st);          /* ProDOS has no links */
 }
 
+/* A2-2085: lstat() without st_size -- GET_FILE_INFO only.  stat() opens
+ * the file for GET_EOF, and on the Minix VFS opening a *directory*
+ * synthesizes its whole ProDOS-format listing: sim.c prices
+ * OPEN+GET_EOF+CLOSE of a 216-entry /bin at ~1.12 M cycles against ~39 K
+ * for GET_FILE_INFO.  Callers that only need the type/mode (ls deciding
+ * whether an operand is a directory) use this; st_size and st_blocks
+ * are left 0 and every other field matches stat().  Kept separate from
+ * stat() so no other tool's bytes change; LLVM-MOS only, since ld65 links
+ * whole objects and would grow every cc65 stat() user. */
+#ifndef __CC65__
+int maux_lstat_type(const char *path, struct stat *st)
+{
+    unsigned char e;
+    memset(st, 0, sizeof *st);
+    if ((e = maux_mkpath(maux_path, path)) != 0)
+        return maux_fail(e);
+    gfi[0] = 10;
+    gfi[1] = (unsigned char)(unsigned)maux_path;
+    gfi[2] = (unsigned)maux_path >> 8;
+    if ((e = maux_syscall(MLI_GETINFO, gfi)) != 0)
+        return maux_fail(e);
+    fill(st, gfi[3], gfi[4], gfi[7]);
+    st->st_auxtype = gfi[5] | (gfi[6] << 8);
+    return 0;
+}
+#endif
+
 int fstat(int fd, struct stat *st)
 {
     int t = maux_fdstat(fd);

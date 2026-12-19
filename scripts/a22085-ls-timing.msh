@@ -1,0 +1,35 @@
+# A2-2085: before/after ls latency in one boot.  /root/ls-base is the base
+# card's /bin/ls (7c4e5112), /bin/ls the A2-2085 build.  Every row runs
+# under `time -p` with its label first; stdout goes to a per-row file so
+# the host can compare base and head bytes.  Staged at /root/a22085.msh.
+cd /root
+echo A22085-START > /root/a22085.t
+echo ROW base-ls-root >> /root/a22085.t
+time -p /root/ls-base / > /root/o-base-root 2>> /root/a22085.t
+echo ROW head-ls-root >> /root/a22085.t
+time -p ls / > /root/o-head-root 2>> /root/a22085.t
+echo ROW base-ls-al-root >> /root/a22085.t
+time -p /root/ls-base -al / > /root/o-base-al 2>> /root/a22085.t
+echo ROW head-ls-al-root >> /root/a22085.t
+time -p ls -al / > /root/o-head-al 2>> /root/a22085.t
+echo ROW base-ls-an-root >> /root/a22085.t
+time -p /root/ls-base -an / > /root/o-base-an 2>> /root/a22085.t
+echo ROW head-ls-an-root >> /root/a22085.t
+time -p ls -an / > /root/o-head-an 2>> /root/a22085.t
+echo ROW base-ls-bin >> /root/a22085.t
+time -p /root/ls-base /bin > /root/o-base-bin 2>> /root/a22085.t
+echo ROW head-ls-bin >> /root/a22085.t
+time -p ls /bin > /root/o-head-bin 2>> /root/a22085.t
+echo ROW base-ls-1-bin >> /root/a22085.t
+time -p /root/ls-base -1 /bin > /root/o-base-1bin 2>> /root/a22085.t
+echo ROW head-ls-1-bin >> /root/a22085.t
+time -p ls -1 /bin > /root/o-head-1bin 2>> /root/a22085.t
+echo ROW base-ls-ld >> /root/a22085.t
+time -p /root/ls-base -ld / /bin /etc/passwd /nope > /root/o-base-ld 2>> /root/a22085.t
+echo ROW head-ls-ld >> /root/a22085.t
+time -p ls -ld / /bin /etc/passwd /nope > /root/o-head-ld 2>> /root/a22085.t
+echo ROW base-ls-ops >> /root/a22085.t
+time -p /root/ls-base -l /etc/passwd /nope /etc /tmp > /root/o-base-ops 2>> /root/a22085.t
+echo ROW head-ls-ops >> /root/a22085.t
+time -p ls -l /etc/passwd /nope /etc /tmp > /root/o-head-ops 2>> /root/a22085.t
+echo A22085-DONE >> /root/a22085.t
