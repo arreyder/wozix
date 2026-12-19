@@ -32,6 +32,12 @@ set(WPU_PICO_USB_STDIO OFF CACHE BOOL
 include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(wpu_rp2350 C CXX ASM)
 
+# A2-1875: the wpu_verify dataflow needs ~37 KiB of stack (worst case in the
+# -fstack-usage audit); the SDK default would overflow on the first LOAD_END.
+# A 48 KiB main stack keeps the module loader viable until the verifier
+# scratch moves to static/arena storage.
+set(PICO_STACK_SIZE 0xC000 CACHE STRING "Main stack size (A2-1875)")
+
 pico_sdk_init()
 
 add_executable(wpu-rp2350-firmware
@@ -58,3 +64,25 @@ target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
 # nothing on the wire, by construction.
 pico_enable_stdio_usb(wpu-rp2350-firmware ${WPU_PICO_USB_STDIO})
 pico_enable_stdio_uart(wpu-rp2350-firmware 1)
+
+# A2-1875: standalone Pico 2 WH USB CDC firmware.  The same core + module
+# runtime, but the transport is TinyUSB CDC (main_cdc.c) instead of the
+# Apple II slot window: a spare Pico 2 WH needs no //e at all.
+add_executable(wpu-rp2350-cdc
+    main_cdc.c
+    ../src/wpu_crc.c
+    ../src/wpu_ring.c
+    ../src/wpu_proto.c
+    ../src/wpu_board_a2pico2.c
+    ../src/wpu_board_cogs.c
+    ../src/wpu_usb_cdc.c
+    ../../wpu-runtime/src/wpu_verify.c
+    ../../wpu-runtime/src/wpu_vm.c
+    ../../wpu-runtime/src/wpu_rp2350_bridge.c
+)
+target_include_directories(wpu-rp2350-cdc PRIVATE
+    ../include
+    ../../wpu-runtime/include)
+target_link_libraries(wpu-rp2350-cdc PRIVATE pico_stdlib tinyusb_device)
+pico_enable_stdio_usb(wpu-rp2350-cdc 0)
+pico_enable_stdio_uart(wpu-rp2350-cdc 1)

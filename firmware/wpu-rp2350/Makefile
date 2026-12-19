@@ -84,6 +84,7 @@ CROSS_SIZE ?= arm-none-eabi-size
 CROSS_DIR   = $(BUILD)/cross
 CROSS_CFLAGS = -mcpu=cortex-m33 -mthumb -Os -std=c11 -Wall -Wextra -Werror \
                -pedantic -ffunction-sections -fdata-sections -DWPU_RP2350 \
+               -fstack-usage \
                -I$(INCDIR) -I$(FPGA_DIR)/include -I$(RT_DIR)/include
 CROSS_FIRMWARE_SRCS = $(SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
                       wpu_firmware.c $(FPGA_SRC) $(RT_DIR)/src/wpu_verify.c \
@@ -227,6 +228,7 @@ crosscheck:
 	done; \
 	$(CROSS_CC) -mcpu=cortex-m33 -mthumb -nostdlib -r -o $(CROSS_DIR)/libwpu-rp2350.o $$objs || exit 1; \
 	echo "crosscheck: $$n objects compiled, 0 warnings (-mcpu=cortex-m33 -mthumb -Os)"; \
+	echo "crosscheck: -fstack-usage reports in $(CROSS_DIR)/*.su"; \
 	$(CROSS_SIZE) -A $(CROSS_DIR)/libwpu-rp2350.o > $(CROSS_DIR)/sizes.txt; \
 	if [ -z "$(PICO_SDK_PATH)" ]; then \
 	    echo "WPU-PICO-SKIP: full .uf2 link not qualified (PICO_SDK_PATH is not set); crosscheck sizes above"; \

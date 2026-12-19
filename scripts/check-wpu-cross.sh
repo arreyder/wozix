@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
-# A2-1865 (GH16/#17): RP2350 cross-compilation gate.
+# A2-1865/A2-1875 (GH16/#17): RP2350 cross-compilation gate.
 #
 # Compiles every hardware-independent WPU firmware object (wpu-rp2350 core +
-# trace service + MMIO window + firmware glue + wpu-runtime verifier/VM/
-# bridge) with arm-none-eabi-gcc for -mcpu=cortex-m33 -mthumb -Os under the
-# host-strict warning set, partial-links them, and reports the exact
-# .text/.rodata/.bss footprint.  The full Pico SDK / .uf2 link is NOT part
-# of this gate: without PICO_SDK_PATH the `pico` target must print the
-# explicit WPU-PICO-SKIP verdict (rc 0) and `pico-check` must fail (rc 1).
+# trace service + MMIO window + firmware glue + USB CDC adapter + wpu-runtime
+# verifier/VM/bridge) with arm-none-eabi-gcc for
+# -mcpu=cortex-m33 -mthumb -Os -fstack-usage under the host-strict warning
+# set, partial-links them, and reports:
+#   - the object count and warning count (parsed, never hardcoded);
+#   - the exact .text/.rodata/.data/.bss footprint;
+#   - the worst-case per-function stack usage from the .su files;
+#   - the static SRAM budget (sections + CDC rings + bridge slots + arena)
+#     against the RP2350's 520 KiB SRAM.
+# The full Pico SDK / .uf2 link is NOT part of this gate: without
+# PICO_SDK_PATH the `pico` target must print the explicit WPU-PICO-SKIP
+# verdict (rc 0) and `pico-check` must fail (rc 1).
 #
 # Usage: scripts/check-wpu-cross.sh [--quiet]
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OUT="$ROOT/build/a21865-cross"
+OUT="$ROOT/build/a21875-cross"
 FW="$ROOT/firmware/wpu-rp2350"
 LOG="$OUT/crosscheck.log"
 QUIET=0
@@ -56,12 +62,10 @@ else
     note $? "no SDK: explicit WPU-PICO-SKIP .uf2 verdict"
 fi
 
-# Exact footprint: sum every .text*/.rodata*/.bss* section of the relocatable
-# link (function/data sections are on, so the sums are the real code/model
-# split).
-read -r T R B TOT < <(python3 - "$SIZES" <<'PY'
+# --- footprint: .text/.rodata/.data/.bss sums of the relocatable link -----
+read -r T R D B TOT < <(python3 - "$SIZES" <<'PY'
 import re, sys
-t = r = b = 0
+t = r = d = b = 0
 for line in open(sys.argv[1]):
     m = re.match(r'^(\.[A-Za-z0-9_.]+)\s+(\d+)\s', line)
     if not m:
@@ -71,13 +75,66 @@ for line in open(sys.argv[1]):
         t += size
     elif name.startswith('.rodata'):
         r += size
+    elif name.startswith('.data'):
+        d += size
     elif name.startswith('.bss'):
         b += size
-print(t, r, b, t + r + b)
+print(t, r, d, b, t + r + d + b)
 PY
 )
 note $([ "$TOT" -gt 0 ] && echo 0 || echo 1) "footprint parsed"
-echo "crosscheck sizes: .text=$T .rodata=$R .bss=$B (sum=$TOT B)"
+echo "crosscheck sizes: .text=$T .rodata=$R .data=$D .bss=$B (sum=$TOT B)"
+
+# --- worst-case stack: parse the -fstack-usage reports ---------------------
+# Format: <file>:<line>:<col>:<function>\t<bytes>\t<static|dynamic,bounded>
+read -r STACK_N STACK_MAX STACK_WORST < <(python3 - "$OUT/fw/cross" <<'PY'
+import glob, os, sys
+rows = []
+for path in sorted(glob.glob(os.path.join(sys.argv[1], '*.su'))):
+    for line in open(path, errors='replace'):
+        parts = line.rstrip('\n').split('\t')
+        if len(parts) != 3 or not parts[1].strip().isdigit():
+            continue
+        rows.append((int(parts[1]), parts[0].split(':')[-1]))
+rows.sort(reverse=True)
+if not rows:
+    print(0, 0, '-')
+else:
+    print(len(rows), rows[0][0], '{}={}B'.format(rows[0][1], rows[0][0]))
+PY
+)
+note $([ "$STACK_N" -gt 0 ] && echo 0 || echo 1) "stack usage parsed from $STACK_N functions"
+echo "crosscheck stack: worst=$STACK_MAX B ($STACK_WORST)"
+if [ "$STACK_MAX" -gt 8192 ]; then
+    echo "WARN crosscheck stack: worst=$STACK_MAX B exceeds the Pico SDK default stack; set PICO_STACK_SIZE (pico/CMakeLists.txt does, 48 KiB) or move the verifier scratch off-stack before the first .uf2 bring-up"
+fi
+
+# --- static SRAM budget: sections + CDC rings + bridge slots + arena -------
+PROBE_OBJ="$OUT/fw/cross/cross_sizes.o"
+arm-none-eabi-gcc -mcpu=cortex-m33 -mthumb -Os -std=c11 -Wall -Wextra \
+    -Werror -ffunction-sections -fdata-sections \
+    -I"$FW/include" -I"$FW/../wpu-runtime/include" \
+    -c "$FW/bench/cross_sizes.c" -o "$PROBE_OBJ" 2>"$OUT/probe.log"
+note $? "SRAM probe compiles"
+read -r SZ_CDC SZ_BRIDGE SZ_PROTO < <(python3 - "$PROBE_OBJ" <<'PY'
+import re, subprocess, sys
+nm = subprocess.run(['arm-none-eabi-nm', '--print-size', '--defined-only',
+                     sys.argv[1]], capture_output=True, text=True).stdout
+sizes = {}
+for line in nm.splitlines():
+    p = line.split()
+    if len(p) == 4:
+        sizes[p[3]] = int(p[1], 16)
+print(sizes.get('wpu_probe_usb_cdc', 0), sizes.get('wpu_probe_bridge', 0),
+      sizes.get('wpu_probe_proto', 0))
+PY
+)
+note $([ "$SZ_CDC" -gt 0 ] && [ "$SZ_BRIDGE" -gt 0 ] && echo 0 || echo 1) "probe sizes read"
+ARENA=65536 # WPU_MEM_MAX: the firmware's linear-memory arena
+STATIC=$((D + B + SZ_CDC + SZ_BRIDGE + ARENA))
+SRAM=532480 # RP2350: 520 KiB
+echo "crosscheck sram: static=$STATIC B (sections=$((D + B)), cdc=$SZ_CDC, bridge=$SZ_BRIDGE, arena=$ARENA) of $SRAM B; free=$((SRAM - STATIC)) B"
+note $([ "$STATIC" -gt 0 ] && [ "$STATIC" -lt "$SRAM" ] && echo 0 || echo 1) "static SRAM fits the RP2350 budget"
 
 # The SDK SKIP contract: pico stays green without the SDK, pico-check fails.
 out=$(make -C "$FW" pico 2>&1); rc=$?
