@@ -134,15 +134,27 @@ echo "== direct: kernel PTYs (A2-1381) =="
 python3 -I -B scripts/check-direct-pty.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
-# A2-2006: the native-80 console's aux half ($0400-$07FF) must be cleared
-# with $C073 forced and restored, both halves ending $A0 (a2emu65).
-echo "== direct: native-80 aux text page init (A2-2006) =="
+# A2-2006/A2-2025: the native-80 console's aux half ($0400-$07FF) must
+# be cleared with $C073 forced and restored, both halves ending $A0, and
+# the read windows (N8_LOAD, VCS_N8GATH, TT9_RRN8) must keep their
+# main-RAM saves out of aux bank 0 (a2emu65).
+echo "== direct: native-80 aux window read/write split (A2-2006/A2-2025) =="
 if command -v a2emu65 >/dev/null && [ -f build/direct/maux/build/MAUXPLAY.SYSTEM ]; then
     python3 -I -B scripts/check-n8-aux-init.py \
         --kernel build/direct/maux/build/MAUXPLAY.SYSTEM \
         --listing build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
 else
     echo "check-n8-aux-init: SKIP (a2emu65 or the built kernel is absent)"
+fi
+# A2-2025: every N8_AUX_ON write window may store only the (P_PTR2),y
+# glass cells -- a main-RAM store inside it lands in aux bank 0 (A2-2024).
+echo "== direct: N8 aux write windows store only the glass (A2-2025) =="
+if [ -d third_party/src/maux-patched/src/kernel ] && \
+   [ -f build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt ]; then
+    python3 -I -B scripts/check-n8-window-stores.py --self-test
+    python3 -I -B scripts/check-n8-window-stores.py
+else
+    echo "check-n8-window-stores: SKIP (patched kernel tree or listing absent)"
 fi
 
 echo "== direct: chip-socket OFT dispatch, close and dup (A2-1498) =="

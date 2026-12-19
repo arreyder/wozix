@@ -1,31 +1,32 @@
 #!/usr/bin/env python3
-"""A2-2006: native-80 (N8) aux-half init regression test on a2emu65.
+"""A2-2006/A2-2025: native-80 (N8) aux window regression test on a2emu65.
 
-The physical HDMI capture of the direct workstation card shows the native-80
-console's aux text page ($0400-$07FF, the even display columns) full of
-power-on garbage, with even-column characters missing from the early boot
-lines, while post-/etc/rc writes render cleanly in both columns.
+Four probes against the built kernel image:
 
-The kernel reaches its aux half through N8_AUX_ON (tty5.s): $C073=0 +
-80STORE($C001) + PAGE2($C055).  This test pre-seeds BOTH halves with
-non-$A0 garbage, leaves $C073=5 (a dirty RamWorks bank selection), runs the
-kernel's own clear / character-store / scroll path against the built kernel
-image, and asserts that Main $0400-$07FF AND Aux Bank 0 $0400-$07FF are
-$A0 afterwards -- the aux initialization the physical boot is missing.
+1. clear  -- the boot clear / scroll fill / even+odd character stores must
+   initialize Main AND Aux Bank 0 $0400-$07FF to $A0 (the A2-2006 physical
+   symptom: aux left with power-on garbage, even characters missing).
+   Pre-A2-2006 the aux half kept its seed; the A2-2006 RAMWRT write window
+   fixed it.
+2. load   -- N8_LOAD reads a glass cell and saves it in N8_BYTE (main RAM).
+   The A2-2024 rejection: with RAMWRT held across that window the N8_BYTE
+   store lands in aux bank 0, so the later main read is stale and aux
+   $621D is clobbered.  Assert: A/$03FF = the glass byte, main N8_BYTE =
+   that byte, aux0 $6200-$62FF untouched.
+3. gath   -- VCS_N8GATH gathers the glass row into VCS_ROWBUF (main RAM,
+   $0D7D).  Same rejection shape: the ROWBUF stores must stay main and
+   aux0 $0D00-$0DFF must be untouched, while the buffer gets the row.
+4. tty9   -- TT9_RRN8 gathers into TT9_RBUF ($0D2D): same assertions.
 
-Pre-fix this test FAILS on the aux-half assertion (a2emu65 models the aux
-route through RAMWRT only, so a PAGE2-only aux window never touches aux
-bank 0).  Post-fix, N8_AUX_ON forces RAMWRT=aux as well and the test passes.
-RAMRD deliberately stays out of the window: it would also redirect
-instruction fetches for $0200-$BFFF (real //e and a2emu65 alike) away from
-the main-resident kernel.  The aux-copy READS of the scroll (N8_SCRL_AUX)
-ride 80STORE+PAGE2, which a2emu65 does not model; this test therefore
-checks the fill/clear/store WRITE path (the window is the same) and keeps
-the expected screen all-$A0 so the result is MMU-agnostic.
+The fixture seeds both halves identically for the read probes, so the
+content assertions hold with or without an 80STORE/PAGE2 model in the
+emulator (a2emu65 routes aux by RAMRD/RAMWRT only).  The rejection probes
+assert what the rework guarantees on every target: no store inside an N8
+window reaches main RAM, and aux bank 0 is never a spill buffer.
 
 Usage:
     scripts/check-n8-aux-init.py --kernel IMAGE --listing LISTING
-        [--expect red|green] [--keep]
+        [--expect red|green] [--probe NAME] [--keep]
 """
 
 import argparse
@@ -40,28 +41,48 @@ A2EMU = shutil.which("a2emu65")
 STUB = 0x0300
 HALT = 0x0380
 BASE = 0x0400
-SIZE = 1024
 
 SYMS = [
     "TTY_CLR_BODY", "TTY_BKND", "TTY_ROWS", "TTY_COLS", "VC_ROW", "VC_COL",
     "VC_ATTR", "VC_ACS", "TTY_DSTBASE", "K_CURBANK", "TTY_WR_CELL",
     "TTY_SCROLL", "TTY_SCRL_TOP", "TTY_SCRL_BOT", "TTY_SCRL_N",
-    "N8_STORE",
+    "N8_LOAD", "N8_BYTE", "VCS_N8GATH", "VCS_ROWBUF", "TT9_RRN8",
+    "TT9_RBUF",
 ]
+
+
+def _eval_equ(expr):
+    """Merlin equates in the listing can be sums of $hex and decimals
+    (TT9_RBUF = {{{{$0A00}}+256}+256}+253)."""
+    e = expr.replace("{", "").replace("}", "").replace("$", "0x").strip()
+    if not re.fullmatch(r"[0-9A-Fa-fxX+\-*/() ]+", e):
+        return None
+    try:
+        return int(eval(e, {"__builtins__": {}}, {}))
+    except Exception:
+        return None
 
 
 def load_symbols(path):
     text = open(path, errors="replace").read()
     out = {}
     for name in SYMS:
-        m = re.search(r"^\s+%s\s+=\s+\$([0-9A-Fa-f]+)" % name, text, re.M)
-        if not m:
-            raise SystemExit("check-n8-aux-init: symbol %s not in %s" % (name, path))
-        out[name] = int(m.group(1), 16)
+        m = re.search(r"^\s+%s\s+=\s+\$([0-9A-Fa-f]+)\s*$" % name, text, re.M)
+        if m:
+            out[name] = int(m.group(1), 16)
+            continue
+        for m in re.finditer(r"^\s+%s\s+=\s+(.+?)\s*$" % name, text, re.M):
+            v = _eval_equ(m.group(1))
+            if v is not None:
+                out[name] = v
+                break
+        if name not in out:
+            raise SystemExit("check-n8-aux-init: symbol %s not in %s"
+                             % (name, path))
     return out
 
 
-def asm(stub, sym):
+def asm_helpers():
     def st16(v):
         return bytes([v & 0xFF, v >> 8])
 
@@ -71,10 +92,14 @@ def asm(stub, sym):
     def sta(a):
         return bytes([0x8D]) + st16(a)
 
-    code = b""
-    # Steady state: 80STORE off, PAGE2 off, RAMWRT main, bank 0.
-    code += lda(0x00) + sta(0xC000) + sta(0xC054) + sta(0xC004) + sta(0xC073)
-    # Kernel tty/console state as TTY_INIT leaves it for the N8 backend.
+    return st16, lda, sta
+
+
+def state_setup(sym):
+    """The console state TTY_INIT leaves for the N8 backend, plus the dirty
+    RamWorks bank the physical chain can leave behind ($C073=5)."""
+    st16, lda, sta = asm_helpers()
+    code = lda(0x00) + sta(0xC000) + sta(0xC054) + sta(0xC004) + sta(0xC073)
     code += lda(0x02) + sta(sym["TTY_BKND"])
     code += lda(0x18) + sta(sym["TTY_ROWS"])
     code += lda(0x50) + sta(sym["TTY_COLS"])
@@ -86,62 +111,204 @@ def asm(stub, sym):
     code += sta(sym["TTY_SCRL_TOP"])
     code += sta(sym["TTY_SCRL_N"])
     code += lda(0x18) + sta(sym["TTY_SCRL_BOT"])
-    # The dirty bank the physical chain can leave behind: the clear must not
-    # trust it, and must not leave it selected on exit.
     code += lda(0x05) + sta(0xC073)
-    # 1. The boot clear: fill BOTH halves with $A0.
+    return code
+
+
+def stub_clear(sym):
+    st16, lda, sta = asm_helpers()
+    code = state_setup(sym)
     code += b"\x20" + st16(sym["TTY_CLR_BODY"])
-    # 2. Scroll one row up: the vacated bottom row is filled with $A0 on
-    #    both halves (the fill writes go through the same aux window).
     code += b"\x20" + st16(sym["TTY_SCROLL"])
-    # 3. 'E' at (0,0) even half, 'O' at (0,1) main half.
     code += lda(0x00) + sta(sym["VC_ROW"])
     code += lda(ord("E")) + b"\x20" + st16(sym["TTY_WR_CELL"])
     code += lda(0x01) + sta(sym["VC_COL"])
     code += lda(ord("O")) + b"\x20" + st16(sym["TTY_WR_CELL"])
-    code += b"\x4C" + st16(HALT)
-    return code
+    return code + b"\x4C" + st16(HALT)
 
 
-def run(kernel, sym, keep):
-    tmp = tempfile.mkdtemp(prefix="a2-2006-fixture.")
-    try:
-        stub = asm(None, sym)
-        garbage = bytes([(i * 7 + 0x55) & 0xFF for i in range(SIZE)])
-        open(os.path.join(tmp, "stub"), "wb").write(stub)
-        open(os.path.join(tmp, "garb"), "wb").write(garbage)
-        cmd = [
-            A2EMU,
-            "--load", "main:0x%04X:%s/stub" % (STUB, tmp),
-            "--load", "main:0x2000:%s" % kernel,
-            "--load", "main:0x%04X:%s/garb" % (BASE, tmp),
-            "--load", "aux0:0x%04X:%s/garb" % (BASE, tmp),
-            "--pc", "0x%04X" % STUB,
-            "--halt-pc", "0x%04X" % HALT,
-            "--max-cycles", "4000000",
-            "--dump", "main:0x%04X:%d" % (BASE, SIZE),
-            "--dump", "aux0:0x%04X:%d" % (BASE, SIZE),
+def stub_load(sym):
+    st16, lda, sta = asm_helpers()
+    code = state_setup(sym)
+    code += b"\x20" + st16(sym["N8_LOAD"])
+    code += sta(0x03FF)                    # the returned A
+    return code + b"\x4C" + st16(HALT)
+
+
+def stub_gath(sym):
+    st16, _, _ = asm_helpers()
+    code = state_setup(sym)
+    code += b"\x20" + st16(sym["VCS_N8GATH"])
+    return code + b"\x4C" + st16(HALT)
+
+
+def stub_tty9(sym):
+    st16, _, _ = asm_helpers()
+    code = state_setup(sym)
+    code += b"\x20" + st16(sym["TT9_RRN8"])
+    return code + b"\x4C" + st16(HALT)
+
+
+def garbage(n, first):
+    return bytes([(i * 7 + first) & 0xFF for i in range(n)])
+
+
+def rowpat():
+    """A distinct byte per glass cell, identical in both halves."""
+    return bytes([(0x40 + i) & 0xFF for i in range(64)])
+
+
+ROWS = [0x00, 0x80, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380,
+        0x28, 0xA8, 0x128, 0x1A8, 0x228, 0x2A8, 0x328, 0x3A8,
+        0x50, 0xD0, 0x150, 0x1D0, 0x250, 0x2D0, 0x350, 0x3D0]
+
+
+def probe_clear(sym):
+    loads = [("main", BASE, garbage(1024, 0x55)), ("aux0", BASE, garbage(1024, 0x55))]
+    dumps = [("main", BASE, 1024), ("aux0", BASE, 1024)]
+
+    def check(d):
+        main = d[("main", BASE)]
+        aux = d[("aux0", BASE)]
+        cells = [r + c for r in ROWS for c in range(40)]
+        checks = [
+            ("aux0[$0400] char E (even col)", aux[0x000], ord("E") | 0x80),
+            ("main[$0400] char O (odd col)", main[0x000], ord("O") | 0x80),
+            ("aux0[$07D0] row 23 re-blank", aux[0x3D0], 0xA0),
+            ("main[$07D0] row 23 re-blank", main[0x3D0], 0xA0),
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode:
-            raise SystemExit("check-n8-aux-init: a2emu65 rc=%d\n%s%s"
-                             % (r.returncode, r.stdout, r.stderr))
-        dumps = {}
-        halt = ""
-        for line in r.stdout.splitlines():
-            if line.startswith("HALT="):
-                halt = line
-            m = re.match(r"(main|aux0):\$([0-9A-F]{4}):\s*(.*)$", line)
-            if m:
-                dumps[m.group(1)] = [int(t, 16) for t in m.group(3).split()]
-        if len(dumps.get("main", [])) != SIZE or len(dumps.get("aux0", [])) != SIZE:
-            raise SystemExit("check-n8-aux-init: short dump\n" + r.stdout)
-        return dumps, halt
-    finally:
-        if keep:
-            print("scratch kept:", tmp)
-        else:
-            shutil.rmtree(tmp, ignore_errors=True)
+        want_m = {0x000: ord("O") | 0x80}
+        want_a = {0x000: ord("E") | 0x80}
+        bad_m = [(i, main[i]) for i in cells if main[i] != want_m.get(i, 0xA0)]
+        bad_a = [(i, aux[i]) for i in cells if aux[i] != want_a.get(i, 0xA0)]
+        if bad_m:
+            checks.append(("main row cells not $A0 (%d, first $%04X)"
+                           % (len(bad_m), BASE + bad_m[0][0]), bad_m[0][1], 0xA0))
+        if bad_a:
+            checks.append(("aux0 row cells not $A0 (%d, first $%04X)"
+                           % (len(bad_a), BASE + bad_a[0][0]), bad_a[0][1], 0xA0))
+        return checks
+
+    return stub_clear(sym), loads, dumps, check
+
+
+def probe_load(sym):
+    # N8_BYTE lives inside the kernel image ($62xx): seed only that byte in
+    # main RAM, and the whole page in aux bank 0 (annex) to catch spills.
+    loads = [
+        ("main", BASE, bytes([0xC5]) * 64),
+        ("aux0", BASE, bytes([0xC5]) * 64),
+        ("main", sym["N8_BYTE"], bytes([0x11])),
+        ("aux0", 0x6200, bytes([0x00]) * 256),
+    ]
+    dumps = [("main", 0x03FF, 1), ("main", sym["N8_BYTE"], 1),
+             ("aux0", 0x6200, 256)]
+
+    def check(d):
+        ret = d[("main", 0x03FF)][0]
+        main = d[("main", sym["N8_BYTE"])][0]
+        aux = d[("aux0", 0x6200)]
+        off = sym["N8_BYTE"] - 0x6200
+        checks = [
+            ("N8_LOAD returns the glass byte", ret, 0xC5),
+            ("main N8_BYTE updated", main, 0xC5),
+            ("aux0 $%04X untouched" % sym["N8_BYTE"], aux[off], 0x00),
+        ]
+        bad = [i for i, v in enumerate(aux) if v != 0x00]
+        if bad:
+            checks.append(("aux0 $6200-$62FF clobbered (%d bytes, first $%04X)"
+                           % (len(bad), 0x6200 + bad[0]), aux[bad[0]], 0x00))
+        return checks
+
+    return stub_load(sym), loads, dumps, check
+
+
+def probe_gath(sym):
+    loads = [
+        ("main", BASE, rowpat()), ("aux0", BASE, rowpat()),
+        ("aux0", 0x0D00, bytes([0xAA]) * 256),
+        ("main", sym["VCS_ROWBUF"], bytes([0x55]) * 128),
+    ]
+    dumps = [("main", sym["VCS_ROWBUF"], 128), ("aux0", 0x0D00, 256)]
+
+    def check(d):
+        buf = d[("main", sym["VCS_ROWBUF"])]
+        aux = d[("aux0", 0x0D00)]
+        checks = [
+            ("ROWBUF[0] gathered from the glass", buf[0], 0x40),
+            ("ROWBUF[2] gathered from the glass", buf[2], 0x41),
+        ]
+        bad = [i for i, v in enumerate(aux) if v != 0xAA]
+        if bad:
+            checks.append(("aux0 $0D00-$0DFF clobbered (%d bytes, first $%04X)"
+                           % (len(bad), 0x0D00 + bad[0]), aux[bad[0]], 0xAA))
+        return checks
+
+    return stub_gath(sym), loads, dumps, check
+
+
+def probe_tty9(sym):
+    loads = [
+        ("main", BASE, rowpat()), ("aux0", BASE, rowpat()),
+        ("aux0", 0x0D00, bytes([0xAA]) * 256),
+        ("main", sym["TT9_RBUF"], bytes([0x55]) * 128),
+    ]
+    dumps = [("main", sym["TT9_RBUF"], 128), ("aux0", 0x0D00, 256)]
+
+    def check(d):
+        buf = d[("main", sym["TT9_RBUF"])]
+        aux = d[("aux0", 0x0D00)]
+        checks = [
+            ("TT9_RBUF[0] gathered from the glass", buf[0], 0x40),
+            ("TT9_RBUF[1] gathered from the glass", buf[1], 0x40),
+            ("TT9_RBUF[2] gathered from the glass", buf[2], 0x41),
+        ]
+        bad = [i for i, v in enumerate(aux) if v != 0xAA]
+        if bad:
+            checks.append(("aux0 $0D00-$0DFF clobbered (%d bytes, first $%04X)"
+                           % (len(bad), 0x0D00 + bad[0]), aux[bad[0]], 0xAA))
+        return checks
+
+    return stub_tty9(sym), loads, dumps, check
+
+
+PROBES = {
+    "clear": probe_clear,
+    "load": probe_load,
+    "gath": probe_gath,
+    "tty9": probe_tty9,
+}
+
+
+def run_emu(kernel, tmp, stub, loads, dumps):
+    open(os.path.join(tmp, "stub"), "wb").write(stub)
+    cmd = [A2EMU, "--load", "main:0x%04X:%s/stub" % (STUB, tmp),
+           "--load", "main:0x2000:%s" % kernel,
+           "--pc", "0x%04X" % STUB, "--halt-pc", "0x%04X" % HALT,
+           "--max-cycles", "4000000"]
+    for n, (region, addr, data) in enumerate(loads):
+        path = os.path.join(tmp, "seed%d" % n)
+        open(path, "wb").write(data)
+        cmd += ["--load", "%s:0x%04X:%s" % (region, addr, path)]
+    for region, addr, ln in dumps:
+        cmd += ["--dump", "%s:0x%04X:%d" % (region, addr, ln)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit("check-n8-aux-init: a2emu65 rc=%d\n%s%s"
+                         % (r.returncode, r.stdout, r.stderr))
+    out, halt = {}, ""
+    for line in r.stdout.splitlines():
+        if line.startswith("HALT="):
+            halt = line
+        m = re.match(r"(main|aux0):\$([0-9A-F]{4}):\s*(.*)$", line)
+        if m:
+            out[(m.group(1), int(m.group(2), 16))] = bytes(
+                int(t, 16) for t in m.group(3).split())
+    for region, addr, ln in dumps:
+        if len(out.get((region, addr), b"")) != ln:
+            raise SystemExit("check-n8-aux-init: short dump %s $%04X\n%s"
+                             % (region, addr, r.stdout))
+    return halt, out
 
 
 def main():
@@ -149,59 +316,44 @@ def main():
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--listing", required=True)
     ap.add_argument("--expect", choices=("red", "green"), default="green")
+    ap.add_argument("--probe", choices=sorted(PROBES))
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
     if not A2EMU:
         raise SystemExit("check-n8-aux-init: a2emu65 not on PATH")
 
     sym = load_symbols(a.listing)
-    dumps, halt = run(a.kernel, sym, a.keep)
-    main, aux = dumps["main"], dumps["aux0"]
-
+    names = [a.probe] if a.probe else sorted(PROBES)
     fails = []
-
-    def expect(label, got, want):
-        if got != want:
-            fails.append("%s = $%02X, want $%02X" % (label, got, want))
-
-    # TTY_ROW_LO: the 24 rows are 40-byte slices; the bytes between them in
-    # the 1 KB aperture are not console cells and keep whatever they held.
-    ROWS = [0x00, 0x80, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380,
-            0x28, 0xA8, 0x128, 0x1A8, 0x228, 0x2A8, 0x328, 0x3A8,
-            0x50, 0xD0, 0x150, 0x1D0, 0x250, 0x2D0, 0x350, 0x3D0]
-    cells = [r + c for r in ROWS for c in range(40)]
-
-    expect("aux0[$0400] char E (even col)", aux[0x000], ord("E") | 0x80)
-    expect("main[$0400] char O (odd col)", main[0x000], ord("O") | 0x80)
-    expect("aux0[$07D0] row 23 re-blank", aux[0x3D0], 0xA0)
-    expect("main[$07D0] row 23 re-blank", main[0x3D0], 0xA0)
-
-    want_main = {0x000: ord("O") | 0x80}
-    want_aux = {0x000: ord("E") | 0x80}
-    bad_m = [(i, main[i]) for i in cells if main[i] != want_main.get(i, 0xA0)]
-    bad_a = [(i, aux[i]) for i in cells if aux[i] != want_aux.get(i, 0xA0)]
-    if bad_m:
-        fails.append("main non-$A0 cells: %d (first $%04X=$%02X)"
-                     % (len(bad_m), BASE + bad_m[0][0], bad_m[0][1]))
-    if bad_a:
-        fails.append("aux0 non-$A0 cells: %d (first $%04X=$%02X)"
-                     % (len(bad_a), BASE + bad_a[0][0], bad_a[0][1]))
-    b = re.search(r"B=\$([0-9A-F]{2})", halt)
-    bank = int(b.group(1), 16) if b else -1
-    if bank != 0:
-        fails.append("RamWorks bank left at $%02X, want $00" % bank)
-
+    for name in names:
+        stub, loads, dumps, check = PROBES[name](sym)
+        tmp = tempfile.mkdtemp(prefix="a2-2006-%s." % name)
+        try:
+            halt, out = run_emu(a.kernel, tmp, stub, loads, dumps)
+        finally:
+            if a.keep:
+                print("scratch kept:", tmp)
+            else:
+                shutil.rmtree(tmp, ignore_errors=True)
+        b = re.search(r"B=\$([0-9A-F]{2})", halt)
+        bank = int(b.group(1), 16) if b else -1
+        fails += ["%s: %s = $%02X, want $%02X" % (name, label, got, want)
+                  for label, got, want in check(out) if got != want]
+        if bank != 0:
+            fails.append("%s: RamWorks bank left at $%02X, want $00"
+                         % (name, bank))
+        print("  %-5s halt: %s" % (name, halt))
     red = bool(fails)
     if a.expect == "red":
         ok = red
-        verdict = "REPRODUCED (aux not initialized)" if red else "UNEXPECTED PASS"
+        verdict = "REPRODUCED (%d failing checks)" % len(fails) if red \
+            else "UNEXPECTED PASS"
     else:
         ok = not red
-        verdict = "PASS (main+aux initialized)" if not red else "FAIL"
+        verdict = "PASS (all probes)" if not red else "FAIL"
     print("check-n8-aux-init: %s" % verdict)
     for f in fails:
         print("  !", f)
-    print("  halt: %s" % halt)
     return 0 if ok else 1
 
 

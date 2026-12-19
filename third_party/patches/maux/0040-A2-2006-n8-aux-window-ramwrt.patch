@@ -1,83 +1,189 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agent-7 <agent-7@wozix.invalid>
 Date: Sat, 19 Dec 2026 13:10:19 -0600
-Subject: [PATCH] A2-2006: open the N8 aux window on RAMWRT too
+Subject: [PATCH] A2-2006/A2-2025: split the N8 aux window: RAMWRT for writes,
+ PAGE2 for reads
 
 The native-80 backend reaches the aux text page ($0400-$07FF, the even
 display columns) through N8_AUX_ON: $C073=0 + 80STORE + PAGE2. A
 physical HDMI capture of the direct workstation card (main 69130757)
-shows that half holding power-on garbage, with even-column characters
-missing from the early __init boot lines while post-/etc/rc writes
-render cleanly -- the boot clear, the scroll fill and the even-column
-stores never reached the displayed aux half.
+shows that half holding power-on garbage with even-column characters
+missing from the early __init boot lines: a target that decodes aux by
+RAMWRT (a2emu65; the A2FPGA HDMI shadow per
+docs/hardware/target-config.md) never saw the clear/scroll/even-column
+stores, because 80STORE+PAGE2 alone routes only on the genuine //e MMU.
 
-Open the RAMWRT route as well inside the window, and put main routing
-back on close. On the genuine //e MMU this is a no-op (with 80STORE
-set, RAMRD/RAMWRT are ignored for $0400-$07FF and PAGE2 alone routes
-it -- procspawn3.s's own note), but any target that follows RAMWRT
-(a2emu65; the A2FPGA HDMI shadow per docs/hardware/target-config.md)
-now sees every aux store. RAMRD deliberately stays out of the window:
-it would also redirect instruction fetches for $0200-$BFFF (real //e
-and a2emu65 alike) away from the main-resident kernel, so the aux
-READS (N8_LOAD, the copy half of N8_SCRL_AUX/N8_SAUX_REV) ride the
-80STORE+PAGE2 route, which is exactly what it is for. $C073 is still
-forced to 0 for the window and restored by PRC_SEL_CRBNK on exit.
+A2-2006 added RAMWRT=aux to N8_AUX_ON for the whole window. A2-2024
+rejected that: RAMWRT stays on until OFF, so the read windows'
+main-RAM stores (N8_LOAD's N8_BYTE, VCS_N8GATH's VCS_ROWBUF,
+TT9_RRN8's TT9_RBUF) landed in aux bank 0 and the later main-RAM
+reads returned stale bytes.
 
-Test: scripts/check-n8-aux-init.py -- pre-seeds Main and Aux Bank 0
-$0400-$07FF with garbage, leaves $C073=5, then runs the kernel's
-TTY_CLR_BODY + TTY_SCROLL + an even/odd character store on a2emu65 and
-asserts the 24x40 cells of both halves are all $A0 (with the test
-cells in the right halves). It reproduces the aux-garbage bug on the
-pre-fix build and passes on this one.
+Rework (A2-2025): N8_AUX_ON/OFF (write window) keep RAMWRT=aux; the
+three read windows move to N8_AUXR_ON/OFF -- the original
+80STORE+PAGE2 open, no RAMWRT. The aux reads still ride PAGE2 (correct
+on the //e and MAME); the main-RAM saves stay main. RAMRD stays out of
+both windows: it also redirects instruction fetches for $0200-$BFFF.
+scripts/check-n8-window-stores.py lints that every write window's
+stores are the (P_PTR2),y glass stores, and
+scripts/check-n8-aux-init.py now probes N8_LOAD, VCS_N8GATH and
+TT9_RRN8 (red on the A2-2006 build, green here).
 ---
- src/kernel/tty5.s | 24 ++++++++++++++++++++++--
- 1 file changed, 22 insertions(+), 2 deletions(-)
+ src/kernel/tty5.s | 58 ++++++++++++++++++++++++++++++++++++++++-------
+ src/kernel/tty8.s |  7 ++++--
+ src/kernel/tty9.s |  7 ++++--
+ 3 files changed, 60 insertions(+), 12 deletions(-)
 
 diff --git a/src/kernel/tty5.s b/src/kernel/tty5.s
-index 2b07a39..22a1e22 100644
+index 2b07a39..37f43ae 100644
 --- a/src/kernel/tty5.s
 +++ b/src/kernel/tty5.s
-@@ -66,8 +66,9 @@ N8_SETUP
- * N8_AUX_ON / N8_AUX_OFF -- open/close the aux-half window.
- * CALLER holds php/sei around the pair (a helper cannot own
- * php/plp across its own rts). ON leaves the routing at aux
+@@ -63,11 +63,25 @@ N8_SETUP
+             tay
+             rts
+ 
+-* N8_AUX_ON / N8_AUX_OFF -- open/close the aux-half window.
+-* CALLER holds php/sei around the pair (a helper cannot own
+-* php/plp across its own rts). ON leaves the routing at aux
 -* bank 0; OFF restores main routing and the current process's
 -* sticky bank. OFF clobbers A/X/Y (PRC_SEL_CRBNK's PCB read).
-+* bank 0 -- 80STORE+PAGE2 AND RAMWRT (A2-2006); OFF
++* N8_AUX_ON / N8_AUX_OFF -- open/close the aux-half WRITE
++* window (A2-2006). CALLER holds php/sei around the pair (a
++* helper cannot own php/plp across its own rts). ON leaves the
++* routing at aux bank 0 -- 80STORE+PAGE2 AND RAMWRT; OFF
 +* restores main routing and the current process's sticky bank.
 +* OFF clobbers A/X/Y (PRC_SEL_CRBNK's PCB read).
++* ONLY windows whose stores are the (P_PTR2),y glass stores
++* may use this pair: with RAMWRT=aux a store to a main-RAM
++* buffer lands in AUX BANK 0 instead (A2-2024: N8_LOAD's
++* N8_BYTE save, VCS_N8GATH's VCS_ROWBUF, TT9_RRN8's TT9_RBUF),
++* and the later main-RAM read returns stale bytes. Read
++* windows use N8_AUXR_ON/OFF below. scripts/check-n8-window-
++* stores.py flags any absolute store outside $0400-$07FF
++* between this pair.
++* NOT RAMRD: RAMRD also redirects instruction fetches for
++* $0200-$BFFF (real //e and a2emu65 alike), so a RAMRD
++* window around main-resident kernel code executes aux
++* bytes. The aux READS through either window ride the
++* 80STORE+PAGE2 route.
  N8_AUX_ON
              stz   BANKSEL                  ;the video scanner
                                             ;reads bank 0 ONLY --
-@@ -76,9 +77,28 @@ N8_AUX_ON
+@@ -76,9 +90,17 @@ N8_AUX_ON
                                             ;else's bank
              sta   SET80STORE
              sta   PAGE2ON
-+*-- A2-2006: open the RAMWRT route too. 80STORE+PAGE2 alone is
-+*-- enough for the genuine //e MMU (with 80STORE set,
-+*-- RAMRD/RAMWRT are IGNORED for $0400-$07FF and PAGE2 alone
-+*-- routes it -- procspawn3.s's own note), but a target that
-+*-- follows RAMWRT -- a2emu65, and the A2FPGA HDMI shadow per
-+*-- docs/hardware/target-config.md -- never sees these stores:
-+*-- the physical capture of main 69130757 shows the aux text
-+*-- page left with power-on garbage and even-column characters
-+*-- missing from the clear/scroll/boot lines.
-+*-- NOT RAMRD: RAMRD also redirects instruction fetches for
-+*-- $0200-$BFFF (real //e and a2emu65 alike), so a RAMRD
-+*-- window around main-resident kernel code executes aux
-+*-- bytes. The aux READS through this window (N8_LOAD, the
-+*-- copy half of N8_SCRL_AUX/N8_SAUX_REV) ride the
-+*-- 80STORE+PAGE2 route, which is exactly what it is for.
-+*-- RAMWRT only affects writes and is safe around this code.
-+            sta   RAMWRTAUX
++            sta   RAMWRTAUX                ;A2-2006: a decode
++                                           ;that follows RAMWRT
++                                           ;(a2emu65, the A2FPGA
++                                           ;HDMI shadow) sees the
++                                           ;clear/scroll/even-
++                                           ;column stores too
              rts
  
  N8_AUX_OFF
-+            sta   RAMWRTMAIN               ;A2-2006: close the
-+                                           ;route (steady state)
++            sta   RAMWRTMAIN               ;close the route
++                                           ;(steady state)
              sta   PAGE2OFF
              sta   CLR80STORE               ;STEADY STATE is off
                                             ;(mm.hw.equ) --
+@@ -87,6 +109,25 @@ N8_AUX_OFF
+                                            ;depend on it
+             jmp   PRC_SEL_CRBNK
+ 
++* N8_AUXR_ON / N8_AUXR_OFF -- the aux-half READ window
++* (A2-2025). The original 80STORE+PAGE2 open, no RAMWRT: for
++* windows that READ the aux half and ALSO store to main RAM
++* (N8_LOAD's N8_BYTE save, the VC/TT9 row gathers). RAMWRT=aux
++* would route those stores into aux bank 0 and the main-RAM
++* read after the window would see stale bytes (A2-2024).
++* 80STORE+PAGE2 serves the reads; the stores stay main. Same
++* caller contract (php/sei; OFF clobbers A/X/Y).
++N8_AUXR_ON
++            stz   BANKSEL
++            sta   SET80STORE
++            sta   PAGE2ON
++            rts
++
++N8_AUXR_OFF
++            sta   PAGE2OFF
++            sta   CLR80STORE
++            jmp   PRC_SEL_CRBNK
++
+ * N8_STORE -- display byte A -> (VC_ROW, VC_COL).
+ N8_STORE
+             sta   N8_BYTE
+@@ -106,16 +147,17 @@ N8_STORE
+ 
+ * N8_LOAD -- A = display byte at (VC_ROW, VC_COL). The read
+ * half of the cursor's save/paint -- possible here because the
+-* 80STORE+PAGE2 route serves reads too.
++* 80STORE+PAGE2 route serves reads too. READ window: the
++* N8_BYTE save is a main-RAM store (A2-2025).
+ N8_LOAD
+             jsr   N8_SETUP
+             bcs   :main
+             php
+             sei
+-            jsr   N8_AUX_ON
++            jsr   N8_AUXR_ON
+             lda   (P_PTR2),y
+             sta   N8_BYTE
+-            jsr   N8_AUX_OFF
++            jsr   N8_AUXR_OFF
+             plp
+             lda   N8_BYTE
+             rts
+diff --git a/src/kernel/tty8.s b/src/kernel/tty8.s
+index 832f7c5..f207f79 100644
+--- a/src/kernel/tty8.s
++++ b/src/kernel/tty8.s
+@@ -534,7 +534,10 @@ VCS_N8GATH
+             jsr   TTY_ROW_DST_A
+             php
+             sei
+-            jsr   N8_AUX_ON
++            jsr   N8_AUXR_ON               ;READ window (A2-2025):
++                                           ;the ROWBUF stores stay
++                                           ;main, only the glass
++                                           ;read rides PAGE2
+             ldx   #0
+             ldy   #0
+ :auxlp      lda   (P_PTR2),y
+@@ -544,7 +547,7 @@ VCS_N8GATH
+             iny
+             cpy   #40
+             bne   :auxlp
+-            jsr   N8_AUX_OFF
++            jsr   N8_AUXR_OFF
+             plp
+             ldx   #1
+             ldy   #0
+diff --git a/src/kernel/tty9.s b/src/kernel/tty9.s
+index 019fd5f..125b415 100644
+--- a/src/kernel/tty9.s
++++ b/src/kernel/tty9.s
+@@ -634,7 +634,10 @@ TT9_RRN8    lda   VC_ROW
+             bne   :mainlp
+             php
+             sei
+-            jsr   N8_AUX_ON
++            jsr   N8_AUXR_ON               ;READ window (A2-2025):
++                                           ;TT9_RBUF stores stay
++                                           ;main, only the glass
++                                           ;read rides PAGE2
+             ldx   #0
+             ldy   #0
+ :auxlp      lda   (P_PTR2),y               ;even/aux half, ONE
+@@ -644,7 +647,7 @@ TT9_RRN8    lda   VC_ROW
+             inx
+             cpy   #40
+             bne   :auxlp
+-            jsr   N8_AUX_OFF
++            jsr   N8_AUXR_OFF
+             plp
+             rts
+ 
 -- 
 2.53.0
 
