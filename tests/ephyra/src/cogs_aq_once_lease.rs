@@ -235,11 +235,11 @@ fn patched(src: &str, mode: CaMut) -> Result<String, String> {
 
 fn build_exe(mode: CaMut) -> Result<PathBuf, String> {
     let tree = ca_tree()?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-ca-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let rd = |rel: &str| -> Result<String, String> {
         Ok(String::from_utf8_lossy(&std::fs::read(tree.join(rel)).map_err(|e| e.to_string())?).into_owned())
@@ -672,7 +672,7 @@ fn run_case(case: &CaCase, mode: CaMut) -> Result<CaRun, String> {
         static N: AtomicU64 = AtomicU64::new(0);
         N.fetch_add(1, Ordering::Relaxed)
     });
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-ca-{sp}.in"));
+    let in_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-ca-{sp}.in")));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
     // A2-1423: bounded watchdog -- a mutant that reintroduces the short

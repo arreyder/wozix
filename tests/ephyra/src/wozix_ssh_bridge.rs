@@ -198,7 +198,10 @@ fn patched_conf(src: &str, mode: WsbMut) -> Result<String, String> {
 
 // ---- driver ----------------------------------------------------------------
 
-const WSB_DRIVER: &str = r##"import importlib.util, io, os, re, socket, subprocess, sys, tempfile, types
+const WSB_DRIVER: &str = r##"import atexit, importlib.util, io, os, re, socket, subprocess, sys, tempfile, types
+
+_TMP = tempfile.TemporaryDirectory(prefix="wsb-run-")
+atexit.register(_TMP.cleanup)
 
 spec = importlib.util.spec_from_file_location("wozix_bridge", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
@@ -215,7 +218,7 @@ def hx(b):
     return b.hex() if isinstance(b, (bytes, bytearray)) else str(b).encode().hex()
 
 def auth_file(content):
-    fd, path = tempfile.mkstemp(prefix="wsb-auth-")
+    fd, path = tempfile.mkstemp(prefix="wsb-auth-", dir=_TMP.name)
     with os.fdopen(fd, "w") as f:
         f.write(content)
     return path
@@ -247,7 +250,7 @@ def dead_port():
     return port
 
 def do_slot(limit, live_mask, dead_mask):
-    root = tempfile.mkdtemp(prefix="wsb-slots-")
+    root = tempfile.mkdtemp(prefix="wsb-slots-", dir=_TMP.name)
     d = os.path.join(root, "slots")
     os.makedirs(d, exist_ok=True)
     dp = dead_pid()
@@ -269,7 +272,7 @@ def do_slot(limit, live_mask, dead_mask):
     return "3 %d %d %s %s" % (1 if ok else 0, idx, hx(before), hx(",".join(sorted(os.listdir(d)))))
 
 def do_bridge(scen):
-    root = tempfile.mkdtemp(prefix="wsb-bridge-")
+    root = tempfile.mkdtemp(prefix="wsb-bridge-", dir=_TMP.name)
     sdir = os.path.join(root, "slots")
     os.makedirs(sdir, exist_ok=True)
     args = types.SimpleNamespace(
@@ -369,11 +372,11 @@ fn build_check(mode: WsbMut) -> Result<WsbBuild, String> {
         .map_err(|e| format!("read {rel}: {e}"));
     let bridge = patched_bridge(&rd(REL_BRIDGE)?, mode)?;
     let conf = patched_conf(&rd(REL_CONF)?, mode)?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-wsb-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let bridge_src = dir.join("wozix-ssh-bridge.py");
     std::fs::write(&bridge_src, &bridge).map_err(|e| e.to_string())?;

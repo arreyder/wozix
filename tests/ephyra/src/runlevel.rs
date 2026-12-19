@@ -122,7 +122,7 @@ fn gcc_bin() -> String {
 }
 
 fn build_driver(tag: &str, header: &Path) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("a2ephyra-runlevel-{}-{tag}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-runlevel-{}-{tag}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("runlevel dir: {e}"))?;
     let src = dir.join("harness.c");
     std::fs::write(&src, HARNESS_C).map_err(|e| format!("write harness: {e}"))?;
@@ -158,7 +158,7 @@ fn mutated_header(header: &Path) -> Result<PathBuf, String> {
         ));
     }
     let patched = text.replace(needle, "return level >= 3;");
-    let dir = std::env::temp_dir().join(format!("a2ephyra-runlevel-mut-{}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-runlevel-mut-{}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mut dir: {e}"))?;
     let out = dir.join("rc_conf.h");
     std::fs::write(&out, patched).map_err(|e| format!("write patched header: {e}"))?;

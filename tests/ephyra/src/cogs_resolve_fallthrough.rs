@@ -222,11 +222,11 @@ fn patched(src: &str, mode: RfMut) -> Result<String, String> {
 
 fn build_exe(mode: RfMut) -> Result<PathBuf, String> {
     let tree = rf_tree()?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-rf-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     let fix = dir.join("fixtures");
     std::fs::create_dir_all(&fix).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(fix.join("hosts"), "203.0.113.3 host.test\n").map_err(|e| e.to_string())?;
@@ -431,7 +431,7 @@ fn run_case(case: &RfCase, mode: RfMut) -> Result<RfRun, String> {
         static N: AtomicU64 = AtomicU64::new(0);
         N.fetch_add(1, Ordering::Relaxed)
     });
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-rf-{sp}.in"));
+    let in_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-rf-{sp}.in")));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
     let timeout_ms: u64 = std::env::var("A2_RF_TIMEOUT_MS")

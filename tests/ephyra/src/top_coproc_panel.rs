@@ -401,11 +401,11 @@ fn build_check(mode: TpcMut) -> Result<TpcBuild, String> {
     let top = patched_top(&rd(REL_TOP)?, mode)?;
     let core = patched_core(&rd(REL_CORE)?, mode)?;
     let hwcap = patched_hwcap(&rd(REL_HWCAP)?, mode)?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-tpc-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     let apps = dir.join("apps");
     let sdk = dir.join("sdk");
     let common = dir.join("common");

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("a2ephyra-ticket-{}-{tag}", std::process::id()));
+    let p = a2_ephyra_adapter::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-ticket-{}-{tag}", std::process::id())));
     let _ = std::fs::remove_dir_all(&p);
     p
 }

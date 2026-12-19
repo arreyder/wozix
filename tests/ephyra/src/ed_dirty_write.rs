@@ -172,11 +172,11 @@ fn patch(text: &str, needle: &str, repl: &str, what: &str) -> Result<String, Str
 }
 
 fn build_dir(mode: EdwMut) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-edw-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ))
+    )))
 }
 
 fn build_exe(mode: EdwMut) -> Result<PathBuf, String> {
@@ -590,11 +590,11 @@ fn run_scenario(exe: &Path, mode: EdwMut, idx: usize, input: &crate::case::EdwIn
     use std::io::Write as _;
     static CTR: AtomicU64 = AtomicU64::new(0);
     let n = CTR.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-edw-{}-{}-{n}-{idx}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let (expected, init) = build_scenario(input.kind, input.a, input.b, input.c, input.d);

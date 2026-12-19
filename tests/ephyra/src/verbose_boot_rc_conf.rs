@@ -366,11 +366,11 @@ fn build_exe(mode: VbMut) -> Result<PathBuf, String> {
     let srcs = vb_read(&tree)?;
     let srcs = if mode == VbMut::Clean { srcs } else { vb_patched(srcs, mode)? };
     let fn_text = extract_publish_root_line(&srcs.pdos)?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-vb-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("rc_conf.h"), &srcs.rc).map_err(|e| e.to_string())?;
     let driver = DRIVER_TEMPLATE.replace("/* @@PUBLISH_ROOT_LINE@@ */", &fn_text);

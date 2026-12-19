@@ -237,28 +237,22 @@ fn timeout() -> Duration {
     Duration::from_millis(ms.max(50))
 }
 
-pub(crate) struct TempCase(pub(crate) PathBuf);
+pub(crate) struct TempCase(crate::tmp::TempDir);
 impl TempCase {
     pub(crate) fn new(tag: &str) -> Result<TempCase, String> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::tmp::TempDir::new(std::env::temp_dir().join(format!(
             "a2ephyra-{}-{tag}-{n}",
             std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("tempdir {}: {e}", dir.display()))?;
+        )))?;
         Ok(TempCase(dir))
     }
     pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-        let p = self.0.join(name);
+        let p = self.0.path().join(name);
         let mut f = std::fs::File::create(&p).map_err(|e| format!("write {}: {e}", p.display()))?;
         f.write_all(bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
         Ok(p)
-    }
-}
-impl Drop for TempCase {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -274,6 +268,7 @@ pub(crate) fn a2emu65_bin() -> String {
 const MAX_CHILD_OUTPUT: u64 = 1 << 20;
 
 pub(crate) fn run_child(cmd: &mut Command, tag: &str) -> Result<String, String> {
+    crate::tmp::suppress_core_dump(cmd);
     // A2-1135 guest-PC coverage: when a capture is active, every a2emu65
     // child gets `--profile`; assemblers/linkers sharing this helper do
     // not. The profile is ingested after the child exits (missing files

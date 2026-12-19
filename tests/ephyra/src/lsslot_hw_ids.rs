@@ -400,11 +400,11 @@ fn patch(text: &str, needle: &str, repl: &str, what: &str) -> Result<String, Str
 }
 
 fn build_dir(mode: LhiMut) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-lhi-{}-{}",
         std::process::id(),
         mode.tag()
-    ))
+    )))
 }
 
 /// The copied device-under-test sources after `mode` patched them.

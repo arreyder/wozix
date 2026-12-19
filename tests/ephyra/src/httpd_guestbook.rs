@@ -1569,7 +1569,7 @@ fn build_dir(mode: HgbMut) -> PathBuf {
         HgbMut::CounterConflate => "counter-conflate",
         HgbMut::TrimAlwaysSkip => "trim-always-skip",
     };
-    std::env::temp_dir().join(format!("a2-ephyra-hgb-{}-{tag}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-hgb-{}-{tag}", std::process::id())))
 }
 
 fn build_exe(mode: HgbMut) -> Result<PathBuf, String> {

@@ -138,7 +138,7 @@ fn build_base() -> Result<PathBuf, String> {
         return Err(format!("A2_DC_BASE={} does not exist", p.display()));
     }
     let tree = dc_tree()?;
-    let dir = std::env::temp_dir().join("a2-ephyra-dc-fixture");
+    let dir = crate::tmp::track_path(std::env::temp_dir().join("a2-ephyra-dc-fixture"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let a2m = dir.join("a2minix");
     if !a2m.exists() {
@@ -611,7 +611,7 @@ fn build_dir(mode: DcMut) -> PathBuf {
         DcMut::StateNotFault => "state-not-fault",
         DcMut::UnfixDropped => "unfix-dropped",
     };
-    std::env::temp_dir().join(format!("a2-ephyra-dc-{}-{tag}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-dc-{}-{tag}", std::process::id())))
 }
 
 fn build_exe(mode: DcMut) -> Result<PathBuf, String> {
@@ -688,7 +688,7 @@ fn exe(mode: DcMut) -> Result<&'static PathBuf, String> {
 fn work_dir() -> Result<PathBuf, String> {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-dc-work-{}-{n}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-dc-work-{}-{n}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     Ok(dir)
 }

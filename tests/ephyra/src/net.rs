@@ -264,7 +264,7 @@ fn net_build() -> Result<&'static NetBuild, String> {
                     return Err(format!("missing production source {}", netd.join(f).display()));
                 }
             }
-            let dir = std::env::temp_dir().join(format!("a2ephyra-net-{}", std::process::id()));
+            let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-net-{}", std::process::id())));
             std::fs::create_dir_all(&dir).map_err(|e| format!("net build dir: {e}"))?;
             let src = dir.join("harness.c");
             std::fs::write(&src, HARNESS_C).map_err(|e| format!("write harness: {e}"))?;

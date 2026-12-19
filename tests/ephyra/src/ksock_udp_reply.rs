@@ -776,7 +776,7 @@ fn patch_all(text: &str, needle: &str, repl: &str, what: &str) -> Result<String,
 const KUR_HARNESS: &str = include_str!("ksock_udp_reply/harness.c");
 
 fn build_dir(mode: KurMut) -> PathBuf {
-    std::env::temp_dir().join(format!("a2-ephyra-kur-{}-{}", std::process::id(), mode.tag()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-kur-{}-{}", std::process::id(), mode.tag())))
 }
 
 fn build_exe(mode: KurMut) -> Result<PathBuf, String> {

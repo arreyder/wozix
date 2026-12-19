@@ -60,7 +60,7 @@ fn mutations_all_killed_with_audit_log() {
         assert!(families.contains(want), "missing family {want}: {families:?}");
     }
     // Durable per-mutant audit log round-trips.
-    let path = std::env::temp_dir().join(format!("a2-dct-audit-{}.json", std::process::id()));
+    let path = a2_ephyra_adapter::tmp::track_path(std::env::temp_dir().join(format!("a2-dct-audit-{}.json", std::process::id())));
     std::fs::write(&path, serde_json::to_string_pretty(&audit).unwrap()).expect("audit write");
     let back: Vec<DctMutantAudit> =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("audit parse");

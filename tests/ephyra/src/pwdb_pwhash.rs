@@ -429,7 +429,7 @@ impl PwdbMut {
 }
 
 fn build_dir(mode: PwdbMut) -> PathBuf {
-    std::env::temp_dir().join(format!("a2-ephyra-pwp-{}-{}", std::process::id(), mode.tag()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pwp-{}-{}", std::process::id(), mode.tag())))
 }
 
 fn check_sha(what: &str, text: &str, want: &str) -> Result<(), String> {
@@ -596,10 +596,10 @@ static RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 
 fn run_script(exe: &Path, script: &str) -> Result<Vec<u8>, String> {
     let id = RUN_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-pwp-run-{}-{id}",
         std::process::id()
-    ));
+    )));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let mut child = Command::new(exe)

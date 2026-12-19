@@ -260,7 +260,7 @@ fn harness() -> Result<&'static Harness, String> {
             return Err("CPILC_SRC..END outside kernel image".into());
         }
         let page1 = &kernel[a..b];
-        let dir = std::env::temp_dir().join(format!("a2ephyra-kstat-harness-{}", std::process::id()));
+        let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-kstat-harness-{}", std::process::id())));
         std::fs::create_dir_all(&dir).map_err(|e| format!("harness dir: {e}"))?;
         let w = |name: &str, bytes: &[u8]| -> Result<PathBuf, String> {
             let p = dir.join(name);

@@ -251,7 +251,7 @@ sys.exit(0)
 "#;
 
 fn bc_reasons(bench_src: &str, tag: &str) -> Result<Vec<String>, String> {
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-bc-{}-{tag}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-bc-{}-{tag}", std::process::id())));
     let scripts = dir.join("scripts");
     std::fs::create_dir_all(&scripts).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(scripts.join("bench-cmd-audit.py"), bench_src).map_err(|e| e.to_string())?;

@@ -166,7 +166,7 @@ int main(void)
 "#;
 
 fn build_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("a2-ephyra-msh-{}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-msh-{}", std::process::id())))
 }
 
 fn build_exe(mode: MshMut) -> Result<PathBuf, String> {

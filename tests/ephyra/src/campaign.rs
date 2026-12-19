@@ -675,7 +675,7 @@ fn guest_config(name: &str, tests: u64) -> Config {
 }
 
 fn guest_profiles_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("a2-ephyra-guest-{}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-guest-{}", std::process::id())))
 }
 
 /// One slice's guest pass: `budget` cases from the shipped generator,

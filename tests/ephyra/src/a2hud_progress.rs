@@ -609,7 +609,7 @@ fn build_prepared(mode: AhpMut) -> Result<(PathBuf, PathBuf), String> {
     for p in mode.bin_patches() {
         p.apply(&mut bin, "a2flash.bin")?;
     }
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-ahpbin-{}-{}", std::process::id(), mode.tag()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-ahpbin-{}-{}", std::process::id(), mode.tag())));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let rp = dir.join("a2bench.res");
     let bp = dir.join("a2flash.bin");
@@ -1039,7 +1039,7 @@ pub fn run_ahp(case: &AhpCase, mode: AhpMut) -> Result<AhpRun, String> {
     let out_len = case.inputs.len() * SLOT;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-ahpdrv-{}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-ahpdrv-{}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let drv = dir.join(format!("driver-{n}.bin"));
     std::fs::write(&drv, &driver).map_err(|e| e.to_string())?;

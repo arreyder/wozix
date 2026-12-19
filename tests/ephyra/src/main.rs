@@ -132,6 +132,7 @@ fn validate_campaign_args(args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
+    a2_ephyra_adapter::tmp::disable_core_dumps_self();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(|s| s.as_str()), Some("--help" | "-h" | "help")) {
         print!("{TOP_USAGE}");
@@ -1321,8 +1322,8 @@ fn cmd_campaign(args: &[String]) -> i32 {
     }
     let out_path = match arg(args, "--out") {
         Some(p) => std::path::PathBuf::from(p),
-        None => std::env::temp_dir()
-            .join(format!("a2ephyra-campaign-{}", std::process::id()))
+        None => a2_ephyra_adapter::tmp::track_path(std::env::temp_dir()
+            .join(format!("a2ephyra-campaign-{}", std::process::id())))
             .join("campaign-manifest.json"),
     };
     if let Some(parent) = out_path.parent() {

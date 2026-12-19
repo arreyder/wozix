@@ -422,7 +422,7 @@ const ABW_HARNESS: &str = include_str!("a2benchctl_wire/harness.py");
 fn harness_path() -> Result<&'static PathBuf, String> {
     static P: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     P.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("a2-ephyra-abw-{}", std::process::id()));
+        let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-abw-{}", std::process::id())));
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         let p = dir.join("harness.py");
         std::fs::write(&p, ABW_HARNESS).map_err(|e| format!("write {}: {e}", p.display()))?;
@@ -442,11 +442,11 @@ fn module_copy(mode: AbwMut) -> Result<&'static PathBuf, String> {
             let src = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
             check_sha("tools/a2benchctl.py", src.as_bytes(), ABW_TOOL_SHA256)?;
             let patched = mode.apply(&src)?;
-            let dir = std::env::temp_dir().join(format!(
+            let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
                 "a2-ephyra-abw-mod-{}-{}",
                 std::process::id(),
                 mode.tag()
-            ));
+            )));
             std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
             let p = dir.join("a2benchctl.py");
             std::fs::write(&p, patched).map_err(|e| format!("write {}: {e}", p.display()))?;

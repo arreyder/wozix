@@ -173,7 +173,7 @@ fn gcc_bin() -> String {
 }
 
 fn build_driver(tag: &str, header: &Path) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("a2ephyra-zx02-{}-{tag}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-zx02-{}-{tag}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("zx02 dir: {e}"))?;
     let src = dir.join("harness.c");
     std::fs::write(&src, HARNESS_C).map_err(|e| format!("write harness: {e}"))?;
@@ -217,10 +217,10 @@ fn mutated_header(header: &Path, mode: Zx02Mode) -> Result<PathBuf, String> {
         ));
     }
     let patched = text.replace(needle, repl);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2ephyra-zx02-mut-{}-{mode:?}",
         std::process::id()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mut dir: {e}"))?;
     let out = dir.join("unzx02_core.h");
     std::fs::write(&out, patched).map_err(|e| format!("write patched header: {e}"))?;

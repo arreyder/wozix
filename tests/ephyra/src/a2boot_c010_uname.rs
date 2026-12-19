@@ -560,7 +560,7 @@ int main(void)
 const DRIVER_ABSENT_SHIM: &str = "#define ACU_ST_ABSENT_DEF 0\n";
 
 fn build_exe(mode: AcuMut) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-acu-build-{}-{}", std::process::id(), mode.tag()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-acu-build-{}-{}", std::process::id(), mode.tag())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let mut src = format!("{DRIVER_ABSENT_SHIM}{DRIVER_C}");
     match mode {
@@ -928,7 +928,7 @@ fn run_case(case: &AcuCase, mode: AcuMut) -> Result<AcuRun, String> {
     }
     static CTR: AtomicU64 = AtomicU64::new(0);
     let sp = std::process::id() as u64 * 1_000_000 + CTR.fetch_add(1, Ordering::Relaxed);
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-acu-{sp}.in"));
+    let in_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-acu-{sp}.in")));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
     let out = Command::new(exe_path).stdin(Stdio::from(fin)).output().map_err(|e| format!("spawn driver: {e}"))?;

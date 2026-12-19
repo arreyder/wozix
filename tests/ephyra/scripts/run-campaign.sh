@@ -1,17 +1,21 @@
 #!/bin/sh
 # A2-1100: bounded discovery campaign wrapper. Defaults: 150 cases/seed,
 # 2 fixed seeds. Use --smoke for a fast CI tier, --out PATH to place the
-# manifest (default: temp dir; never a tracked repo file).
+# manifest (default: ignored worktree build/campaign-manifests; never a
+# tracked repo file).
 set -eu
-# A2-1307: /tmp hygiene guard. Slice drivers build host helpers in
-# per-process /tmp/wozix-ephyra-* dirs and never clean them; at scale
-# they filled the host /tmp (228G, A2-1306). Prune dirs older than
-# 60 minutes (live runs keep theirs fresh), then fail fast below
-# 2 GiB free instead of dying mid-campaign.
-find /tmp -maxdepth 1 -name "a2-ephyra-*" -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+ulimit -c 0
+# A2-1307/A2-1999: /tmp hygiene guard. Slice drivers/harnesses now clean
+# their own scratch on PASS and FAIL; keep the emergency stale-scratch
+# prune only when free space is actually below the 2 GiB safety floor
+# so a normal run does not modify unrelated /tmp entries.
 tmp_avail_kb=$(df -Pk /tmp | awk 'NR==2 {print $4}')
 if [ "$tmp_avail_kb" -lt 2097152 ]; then
-    echo "run-campaign: /tmp has only ${tmp_avail_kb} KiB free (<2 GiB); freeing stale /tmp/wozix-ephyra-* (older than 60m) did not recover enough space" >&2
+    find /tmp -maxdepth 1 \( -name "a2-ephyra-*" -o -name "a2ephyra*" -o -name "a2-*-build*" -o -name "wsb-*" \) -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+    tmp_avail_kb=$(df -Pk /tmp | awk 'NR==2 {print $4}')
+fi
+if [ "$tmp_avail_kb" -lt 2097152 ]; then
+    echo "run-campaign: /tmp has only ${tmp_avail_kb} KiB free (<2 GiB); freeing stale ROCK harness scratch (older than 60m) did not recover enough space" >&2
     exit 1
 fi
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -35,9 +39,9 @@ if [ "${A2_SKIP_PREBUILD:-0}" != 1 ]; then
 fi
 ulimit -v 4194304
 # A2-1311: resolve and report the manifest path so callers (and
-# check-campaign-manifest.py with no argument) can find it. The
-# campaign binary prints the path it wrote, but a default --out is a
-# per-pid temp dir, so record the resolved path in a pointer file.
+# check-campaign-manifest.py with no argument) can find it. A2-1999:
+# give default runs a worktree-local ignored --out instead of leaving an
+# a2ephyra-campaign-* dir under /tmp; explicit --out stays untouched.
 manifest_out=""
 prev=""
 for a in "$@"; do
@@ -45,13 +49,17 @@ for a in "$@"; do
     case "$a" in --out=*) manifest_out="${a#--out=}" ;; esac
     prev="$a"
 done
+if [ -z "$manifest_out" ]; then
+    root=$(cd ../.. && pwd)
+    out_dir="$root/build/campaign-manifests"
+    mkdir -p "$out_dir"
+    manifest_out="$out_dir/campaign-$$.json"
+    set -- "$@" --out "$manifest_out"
+fi
 set +e
 cargo run --offline --quiet -- campaign "$@"
 status=$?
 set -e
-if [ -z "$manifest_out" ]; then
-    manifest_out=$(find "${TMPDIR:-/tmp}" -maxdepth 2 -path '*/a2ephyra-campaign-*/campaign-manifest.json' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-)
-fi
 if [ -n "$manifest_out" ]; then
     printf '%s\n' "$manifest_out" > "${TMPDIR:-/tmp}/a2-campaign-manifest.latest" 2>/dev/null || true
     echo "run-campaign: manifest: $manifest_out"

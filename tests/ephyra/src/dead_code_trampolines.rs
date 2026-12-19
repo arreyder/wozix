@@ -608,7 +608,7 @@ fn build_script(mode: DctMut) -> Result<DctScript, String> {
     if mode == DctMut::Clean && crate::sha256::sha256_hex(src.as_bytes()) != DCT_SCRIPT_SHA {
         return Err("dead_code_trampolines: pinned script does not hash".into());
     }
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-dct-script-{}-{}", std::process::id(), mode.tag()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-dct-script-{}-{}", std::process::id(), mode.tag())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let path = if mode == DctMut::Clean {
         tree.join(REL_SCRIPT)
@@ -634,7 +634,7 @@ struct DctReport {
 fn analyze_case(script: &Path, case: &DctCase) -> Result<DctReport, String> {
     static RUN: AtomicU64 = AtomicU64::new(0);
     let r = render(case);
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-dct-run-{}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-dct-run-{}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let tag = RUN.fetch_add(1, Ordering::Relaxed);
     let listing = dir.join(format!("listing-{tag}.txt"));

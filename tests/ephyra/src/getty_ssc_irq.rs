@@ -402,11 +402,11 @@ fn extract_holder(src: &str) -> Result<String, String> {
 }
 
 fn build_dir(mode: GirMut) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-gir-{}-{}",
         std::process::id(),
         mode.tag()
-    ))
+    )))
 }
 
 fn check_sha(what: &str, text: &str, want: &str) -> Result<(), String> {

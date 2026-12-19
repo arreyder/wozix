@@ -243,7 +243,7 @@ int main(void){
 "##;
 
 fn build_dir(mode: TioMut) -> PathBuf {
-    std::env::temp_dir().join(format!("a2-ephyra-tio-build-{}-{}", std::process::id(), mode.tag()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-tio-build-{}-{}", std::process::id(), mode.tag())))
 }
 
 fn build_exe(mode: TioMut) -> Result<PathBuf, String> {
@@ -722,7 +722,7 @@ fn run_case(case: &TioCase, mode: TioMut) -> Result<TioRun, String> {
 
     static CTR: AtomicU64 = AtomicU64::new(0);
     let sp = std::process::id() as u64 * 1_000_000 + CTR.fetch_add(1, Ordering::Relaxed);
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-tio-{sp}.in"));
+    let in_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-tio-{sp}.in")));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
     let out = Command::new(exe_path).stdin(Stdio::from(fin)).output().map_err(|e| format!("spawn driver: {e}"))?;

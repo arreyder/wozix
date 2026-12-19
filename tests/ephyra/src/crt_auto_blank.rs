@@ -413,7 +413,7 @@ fn build(mode: CabMut) -> Result<CabBuild, String> {
     let core = mutated(mode, REL_CORE, &rd(REL_CORE)?)?;
     let wrap = mutated(mode, REL_WRAP, &rd(REL_WRAP)?)?;
     let rcconf = mutated(mode, REL_RC, &rd(REL_RC)?)?;
-    let dir = std::env::temp_dir().join(format!("a2-cab-build-{}-{}", std::process::id(), mode.tag()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-cab-build-{}-{}", std::process::id(), mode.tag())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("crtidle_core.h"), &core).map_err(|e| e.to_string())?;
     let src = dir.join("driver.c");

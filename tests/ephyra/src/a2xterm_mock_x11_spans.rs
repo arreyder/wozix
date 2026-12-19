@@ -265,11 +265,11 @@ fn build_check(mode: XmMut) -> Result<PathBuf, String> {
     let src = std::fs::read_to_string(tree.join(REL_MOCK))
         .map_err(|e| format!("read {REL_MOCK}: {e}"))?;
     let src = patched(&src, mode)?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-xm-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("a2xterm-mock-x11.py"), &src).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("driver.py"), XM_DRIVER).map_err(|e| e.to_string())?;

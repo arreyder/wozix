@@ -588,7 +588,7 @@ fn build_dir(mode: ChimeMut) -> PathBuf {
         ChimeMut::Clean => "clean",
         ChimeMut::MissingLatchIdle => "missing-latch-idle",
     };
-    std::env::temp_dir().join(format!("a2-ephyra-chime-{}-{tag}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-chime-{}-{tag}", std::process::id())))
 }
 
 fn build_exe(mode: ChimeMut) -> Result<PathBuf, String> {

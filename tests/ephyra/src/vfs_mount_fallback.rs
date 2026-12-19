@@ -267,11 +267,11 @@ fn build_exe(mode: VfMut) -> Result<PathBuf, String> {
     let srcs = vf_read(&tree)?;
     let srcs = if mode == VfMut::Clean { srcs } else { vf_patched(srcs, mode)? };
     let fn_text = extract_path_enter(&srcs.pdos)?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-vf-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("mount_core.h"), &srcs.mc).map_err(|e| e.to_string())?;
     let driver = DRIVER_TEMPLATE.replace("/* @@PATH_ENTER@@ */", &fn_text);

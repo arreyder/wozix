@@ -96,7 +96,7 @@ pub enum NfsMut {
 }
 
 fn build_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("a2-ephyra-nfscp-{}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-nfscp-{}", std::process::id())))
 }
 
 fn patch_source(text: &str, mode: NfsMut) -> Result<String, String> {

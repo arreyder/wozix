@@ -49,7 +49,7 @@ fn all_mutations_kill_on_witness() {
         sigs.insert(a.killed_by.clone());
     }
     assert!(sigs.len() >= 5, "distinct signatures: {sigs:?}");
-    let path = std::env::temp_dir().join(format!("a2-sdr-audit-{}.json", std::process::id()));
+    let path = a2_ephyra_adapter::tmp::track_path(std::env::temp_dir().join(format!("a2-sdr-audit-{}.json", std::process::id())));
     write_audit_json(&audit, &path).expect("audit write");
     let back: Vec<SdrMutantAudit> =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("audit parse");

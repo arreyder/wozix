@@ -316,6 +316,9 @@ const DRIVER: &str = r##"/* ROCK-96 generated xport lifetime driver (A2-1504). *
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <cogs.h>
 #include <cogs_port.h>
 #include <kstat.h>
@@ -362,6 +365,11 @@ static int open_in_sibling(struct cogs_aq *aq, struct cogs_port *port, unsigned 
 }
 
 int main(void) {
+#ifdef __linux__
+    /* A2-1999: the crash mutants must not leave even a `coredumpctl ... none`
+       record; RLIMIT_CORE=0 is also set by the Rust pre_exec guard. */
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
     unsigned kind, p0, p1, p2, p3, p4, p5, p6, p7;
     while (scanf("%u %u %u %u %u %u %u %u %u", &kind, &p0, &p1, &p2, &p3, &p4, &p5, &p6, &p7) == 9) {
         (void)p1; (void)p2; (void)p3; (void)p4; (void)p5; (void)p6; (void)p7;
@@ -502,7 +510,7 @@ fn build(mode: XtMut) -> Result<XtBuild, String> {
     let port_h = rd(REL_PORT_H)?;
     let fetch = mutated(mode, REL_FETCH, &rd(REL_FETCH)?)?;
     let snippet = extract_port_snippet(&port)?;
-    let dir = std::env::temp_dir().join(format!("a2-xt-build-{}-{}", std::process::id(), mode.tag()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-xt-build-{}-{}", std::process::id(), mode.tag())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("cogs_open.c"), &open).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("cogs_async.c"), &async_c).map_err(|e| e.to_string())?;
@@ -613,6 +621,7 @@ pub struct XtRun {
 fn run_driver(build: &XtBuild, stdin: &[u8]) -> Result<String, String> {
     use std::io::Write;
     let mut cmd = Command::new(&build.bin);
+    crate::tmp::suppress_core_dump(&mut cmd);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if build.asan {
         cmd.env("ASAN_OPTIONS", "detect_stack_use_after_return=1:detect_leaks=0"); // leaks are not this slice's contract; LSan also cannot run under every sandbox ptrace policy

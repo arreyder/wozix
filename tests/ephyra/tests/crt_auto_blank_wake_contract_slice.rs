@@ -59,7 +59,7 @@ fn mutations_all_killed_with_audit_log() {
     for want in ["blank_cycle", "idle_clock", "env_precedence", "core_constants"] {
         assert!(families.contains(want), "missing family {want}: {families:?}");
     }
-    let path = std::env::temp_dir().join(format!("a2-cw-audit-{}.json", std::process::id()));
+    let path = a2_ephyra_adapter::tmp::track_path(std::env::temp_dir().join(format!("a2-cw-audit-{}.json", std::process::id())));
     write_audit_json(&audit, &path).expect("audit write");
     let back: Vec<CwMutantAudit> =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("audit parse");

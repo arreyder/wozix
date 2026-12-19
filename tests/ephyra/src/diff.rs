@@ -114,8 +114,8 @@ fn guests() -> Result<&'static Guests, String> {
             };
             let llvm = llvm_mos_bin()?;
             let ccbin = cc65_bin()?;
-            let dir = std::env::temp_dir()
-                .join(format!("a2ephyra-diff-{}", std::process::id()));
+            let dir = crate::tmp::track_path(std::env::temp_dir()
+                .join(format!("a2ephyra-diff-{}", std::process::id())));
             std::fs::create_dir_all(&dir).map_err(|e| format!("diff build dir: {e}"))?;
             let harness = dir.join("harness.c");
             std::fs::write(&harness, HARNESS_C).map_err(|e| format!("write harness: {e}"))?;
@@ -443,8 +443,8 @@ fn tiny_guests() -> Result<&'static TinyGuests, String> {
             };
             let llvm = llvm_mos_bin()?;
             let ccbin = cc65_bin()?;
-            let dir = std::env::temp_dir()
-                .join(format!("a2ephyra-tiny-{}", std::process::id()));
+            let dir = crate::tmp::track_path(std::env::temp_dir()
+                .join(format!("a2ephyra-tiny-{}", std::process::id())));
             std::fs::create_dir_all(&dir).map_err(|e| format!("tiny build dir: {e}"))?;
             let harness = dir.join("tiny_harness.c");
             std::fs::write(&harness, TINY_HARNESS_C).map_err(|e| format!("write tiny harness: {e}"))?;

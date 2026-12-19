@@ -279,11 +279,11 @@ fn mutate_w5100(mode: SiaMut) -> Result<String, String> {
 }
 
 fn build_dir(mode: SiaMut) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-sia-{}-{}",
         std::process::id(),
         mode.tag()
-    ))
+    )))
 }
 
 fn build_exe(mode: SiaMut) -> Result<PathBuf, String> {

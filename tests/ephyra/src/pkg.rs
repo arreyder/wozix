@@ -84,6 +84,38 @@ const HARNESS_C: &str = r##"
 #include "pkg.c"
 #undef main
 
+static char cleanup_root[512];
+
+static void cleanup_rm(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                char child[2048];
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                    continue;
+                snprintf(child, sizeof child, "%s/%s", path, de->d_name);
+                cleanup_rm(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+static void cleanup_root_dir(void)
+{
+    if (cleanup_root[0])
+        cleanup_rm(cleanup_root);
+}
+
 static int hv(int c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -187,6 +219,8 @@ int main(void)
     snprintf(root, sizeof root, "/tmp/a2ephyra-pkg-XXXXXX");
     if (!mkdtemp(root))
         return 2;
+    snprintf(cleanup_root, sizeof cleanup_root, "%s", root);
+    atexit(cleanup_root_dir);
     snprintf(cache, sizeof cache, "%s/cache", root);
     snprintf(origd, sizeof origd, "%s/origins", root);
     snprintf(bindir, sizeof bindir, "%s/bin", root);
@@ -427,7 +461,7 @@ fn gcc_bin() -> String {
 }
 
 fn build_driver(tag: &str, pkg_c: &Path, support_dir: &Path) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("a2ephyra-pkgdrv-{}-{tag}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-pkgdrv-{}-{tag}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("pkg dir: {e}"))?;
     let src = dir.join("harness.c");
     std::fs::write(&src, HARNESS_C).map_err(|e| format!("write harness: {e}"))?;
@@ -473,10 +507,10 @@ fn mutated_pkg(pkg_c: &Path, mode: PkgMode) -> Result<PathBuf, String> {
         ));
     }
     let patched = text.replace(needle, repl);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2ephyra-pkg-mut-{}-{mode:?}",
         std::process::id()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mut dir: {e}"))?;
     let out = dir.join("pkg.c");
     std::fs::write(&out, patched).map_err(|e| format!("write patched pkg.c: {e}"))?;

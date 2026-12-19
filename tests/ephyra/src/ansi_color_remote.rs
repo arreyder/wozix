@@ -367,11 +367,11 @@ fn build_check(mode: AncMut) -> Result<AncBuild, String> {
     let core = patched_core(&rd(REL_CORE)?, mode)?;
     let gate = patched_gate(&rd(REL_GATE)?, mode)?;
     let mock = patched_mock(&rd(REL_MOCK)?, mode)?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-anc-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("a2xterm_core.h"), &core).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("color_gate.h"), &gate).map_err(|e| e.to_string())?;

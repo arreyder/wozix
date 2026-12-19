@@ -442,7 +442,7 @@ fn write_temp(_orig: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
 }
 
 fn build_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("a2-ephyra-nfscp-{}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-nfscp-{}", std::process::id())))
 }
 
 fn build_exe(mode: NfsMut) -> Result<PathBuf, String> {

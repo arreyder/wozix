@@ -140,7 +140,7 @@ fn gcc_bin() -> String {
 }
 
 fn build_driver(tag: &str, header: &Path) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("a2ephyra-doas-{}-{tag}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-doas-{}-{tag}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("doas dir: {e}"))?;
     let src = dir.join("harness.c");
     std::fs::write(&src, HARNESS_C).map_err(|e| format!("write harness: {e}"))?;
@@ -176,7 +176,7 @@ fn mutated_header(header: &Path) -> Result<PathBuf, String> {
         ));
     }
     let patched = text.replace(needle, "for (i = n - 1; i >= 0; i--)\n        if (doas_match(&rules[i], user, groups, ngroups, target, cmd))\n            return i;");
-    let dir = std::env::temp_dir().join(format!("a2ephyra-doas-mut-{}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-doas-mut-{}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mut dir: {e}"))?;
     let out = dir.join("doas_core.h");
     std::fs::write(&out, patched).map_err(|e| format!("write patched header: {e}"))?;

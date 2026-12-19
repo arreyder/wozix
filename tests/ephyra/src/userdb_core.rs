@@ -336,7 +336,7 @@ int main(int argc, char **argv){
 "##;
 
 fn build_exe(mode: UdbMut) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-udb-build-{}-{}", std::process::id(), mode.tag()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-udb-build-{}-{}", std::process::id(), mode.tag())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let tree = udb_tree()?;
     let rd = |rel: &str| -> Result<String, String> {
@@ -748,9 +748,9 @@ fn run_case(case: &UdbCase, mode: UdbMut) -> Result<UdbRun, String> {
     }
     static CTR: AtomicU64 = AtomicU64::new(0);
     let sp = std::process::id() as u64 * 1_000_000 + CTR.fetch_add(1, Ordering::Relaxed);
-    let dir_path = std::env::temp_dir().join(format!("a2-ephyra-udb-{sp}"));
+    let dir_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-udb-{sp}")));
     std::fs::create_dir_all(&dir_path).map_err(|e| e.to_string())?;
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-udb-{sp}.in"));
+    let in_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-udb-{sp}.in")));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
     let out = Command::new(exe_path).arg(&dir_path).stdin(Stdio::from(fin)).output().map_err(|e| format!("spawn driver: {e}"))?;

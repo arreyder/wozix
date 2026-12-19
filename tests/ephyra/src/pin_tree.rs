@@ -85,7 +85,7 @@ pub fn git_tree_for(root: &Path, files: &[PinFile]) -> Result<PathBuf, String> {
             probe.rel, probe.sha
         )
     })?;
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-pin-{}", &probe.sha[..16]));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pin-{}", &probe.sha[..16])));
     if probe_ok(&dir, probe) && files.iter().all(|f| sha256_file(&dir.join(f.rel)) == f.sha) {
         return Ok(dir);
     }
@@ -221,7 +221,7 @@ pub fn materialize_from_git(rev: &str, files: &[PinFile]) -> Result<PathBuf, Str
         if !ok {
             continue;
         }
-        let dir = std::env::temp_dir().join(format!("a2-ephyra-pin-{}", &probe.sha[..16]));
+        let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pin-{}", &probe.sha[..16])));
         static TMPN: AtomicU64 = AtomicU64::new(0);
         for (rel, bytes) in &contents {
             let dest = dir.join(rel);
@@ -368,11 +368,11 @@ mod tests {
     fn forced_resolution_ignores_a_matching_candidate() {
         let root = crate::driver::root();
         let pin = git_tree_for(&root, PTY_FILES).expect("extract");
-        let fake = std::env::temp_dir().join(format!(
+        let fake = crate::tmp::track_path(std::env::temp_dir().join(format!(
             "a2-ephyra-fake-sibling-{}-{}",
             std::process::id(),
             PTY_FILES[0].sha
-        ));
+        )));
         std::fs::create_dir_all(&fake).expect("fake sibling dir");
         let probe_dst = fake.join(PTY_FILES[0].rel);
         std::fs::create_dir_all(probe_dst.parent().expect("probe parent"))
@@ -401,10 +401,10 @@ mod tests {
         // return the mixed tree, which used to fail pins only later).
         let root = crate::driver::root();
         let pin = git_tree_for(&root, PTY_FILES).expect("extract");
-        let fake = std::env::temp_dir().join(format!(
+        let fake = crate::tmp::track_path(std::env::temp_dir().join(format!(
             "a2-ephyra-drifted-sibling-{}",
             std::process::id()
-        ));
+        )));
         let _ = std::fs::remove_dir_all(&fake);
         for (i, f) in PTY_FILES.iter().enumerate() {
             let dst = fake.join(f.rel);

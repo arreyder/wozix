@@ -473,11 +473,11 @@ impl HcpMut {
 }
 
 fn build_dir(mode: HcpMut) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-hcp-{}-{}",
         std::process::id(),
         mode.tag()
-    ))
+    )))
 }
 
 fn check_sha(what: &str, text: &str, want: &str) -> Result<(), String> {

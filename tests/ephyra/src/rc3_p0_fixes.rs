@@ -560,7 +560,7 @@ fn build(mode: Rc3Mut) -> Result<Rc3Build, String> {
     let brk = extract_break_stmt(&port)?;
     let cap = extract_cap_expr(&inetd)?;
 
-    let dir = std::env::temp_dir().join(format!("a2-rc3-build-{}-{}", std::process::id(), mode.tag()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-rc3-build-{}-{}", std::process::id(), mode.tag())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("cogs_open.c"), &open).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("cogs_async.c"), &async_c).map_err(|e| e.to_string())?;

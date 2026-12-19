@@ -332,7 +332,7 @@ fn build_harness() -> Result<FdHarness, String> {
     let arts = fd_artifacts()?;
     let sym = fd_symbols(&arts.listing)?;
     let cc = cc65_bin()?;
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-fd-harness-{}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-fd-harness-{}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let src = dir.join("h.s");
     std::fs::write(&src, harness_source(&sym)).map_err(|e| format!("write h.s: {e}"))?;
@@ -481,7 +481,7 @@ fn kernel_copy(mode: FdMut) -> Result<PathBuf, String> {
             FdMut::FindStart4 => "find-start-4",
             FdMut::SetZeroRet => "set-zero-ret",
         };
-        let dir = std::env::temp_dir().join(format!("a2-ephyra-fd-{}", std::process::id()));
+        let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-fd-{}", std::process::id())));
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         let p = dir.join(format!("kernel.{tag}"));
         std::fs::write(&p, &img).map_err(|e| format!("write kernel: {e}"))?;

@@ -271,11 +271,11 @@ fn build_check(mode: CrtMut) -> Result<CrtBuild, String> {
         .map_err(|e| format!("read {rel}: {e}"));
     let core = patched_core(&rd(REL_CORE)?, mode)?;
     let csrc = patched_c(&rd(REL_C)?, mode)?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-crt-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let core_src = dir.join("crtblank_core.h");
     std::fs::write(&core_src, &core).map_err(|e| e.to_string())?;

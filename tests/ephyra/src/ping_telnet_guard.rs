@@ -259,11 +259,11 @@ fn patch(text: &str, needle: &str, repl: &str, what: &str) -> Result<String, Str
 }
 
 fn build_dir(mode: PtgMut) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-ptg-{}-{}",
         std::process::id(),
         mode.tag()
-    ))
+    )))
 }
 
 fn build_exe(mode: PtgMut) -> Result<PathBuf, String> {

@@ -25,6 +25,7 @@ pub mod perf;
 pub mod prodoscp_fatcp;
 pub mod ssc;
 pub mod sha256;
+pub mod tmp;
 pub mod net;
 pub mod proc;
 pub mod pkg;

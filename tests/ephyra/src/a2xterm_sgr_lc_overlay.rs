@@ -298,11 +298,11 @@ fn build_check(mode: AslMut) -> Result<AslBuild, String> {
     let core = patched_core(&rd(REL_CORE)?, mode)?;
     let csrc = patched_c(&rd(REL_C)?, mode)?;
     let stack = patched_stack(&rd(REL_STACK)?, mode)?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-asl-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let core_src = dir.join("a2xterm_core.h");
     std::fs::write(&core_src, &core).map_err(|e| e.to_string())?;

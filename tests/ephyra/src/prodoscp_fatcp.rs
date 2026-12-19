@@ -82,7 +82,7 @@ pub enum DfsMut {
 }
 
 fn build_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("a2-ephyra-dfs-{}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-dfs-{}", std::process::id())))
 }
 
 fn patch_source(name: &str, text: &str, mode: DfsMut) -> Result<String, String> {

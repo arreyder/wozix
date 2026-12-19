@@ -122,7 +122,7 @@ fn mutations_all_killed_with_audit_log() {
         // a `sig=build-error` kill never exercised the behaviour
         assert!(!a.killed_by.starts_with("build-error:"), "{}: {}", a.mutant, a.killed_by);
     }
-    let path = std::env::temp_dir().join(format!("a2-fwd-audit-{}.json", std::process::id()));
+    let path = a2_ephyra_adapter::tmp::track_path(std::env::temp_dir().join(format!("a2-fwd-audit-{}.json", std::process::id())));
     write_audit_json(&audit, &path).expect("audit write");
     let back: Vec<FwdMutantAudit> =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("audit parse");

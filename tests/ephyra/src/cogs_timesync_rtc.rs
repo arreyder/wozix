@@ -586,11 +586,11 @@ int main(void)
 "##;
 
 fn build_exe(mode: CtMut) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-ct-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     std::fs::write(dir.join("cogs_time.h"), patched_header(mode)?).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("driver.c"), DRIVER_C).map_err(|e| e.to_string())?;
@@ -856,7 +856,7 @@ fn run_case(case: &CtCase, mode: CtMut) -> Result<CtRun, String> {
     }
     static CTR: AtomicU64 = AtomicU64::new(0);
     let sp = std::process::id() as u64 * 1_000_000 + CTR.fetch_add(1, Ordering::Relaxed);
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-ct-{sp}.in"));
+    let in_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-ct-{sp}.in")));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
     let out = Command::new(exe_path)

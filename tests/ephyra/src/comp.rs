@@ -305,7 +305,7 @@ fn toolchain() -> Result<&'static Toolchain, String> {
     CACHE
         .get_or_init(|| {
             let llvm = llvm_mos_bin()?;
-            let dir = std::env::temp_dir().join(format!("a2ephyra-comp-{}", std::process::id()));
+            let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-comp-{}", std::process::id())));
             std::fs::create_dir_all(&dir).map_err(|e| format!("comp build dir: {e}"))?;
             Ok(Toolchain {
                 dir,

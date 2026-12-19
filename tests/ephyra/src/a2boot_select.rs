@@ -144,7 +144,7 @@ fn build_dir(mode: AbMut) -> PathBuf {
         AbMut::ParkUnderflow => "park-underflow",
         AbMut::StageLoWrong => "stage-lo-wrong",
     };
-    std::env::temp_dir().join(format!("a2-ephyra-ab-{}-{tag}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-ab-{}-{tag}", std::process::id())))
 }
 
 fn build_exe(mode: AbMut) -> Result<PathBuf, String> {
@@ -209,7 +209,7 @@ fn exe(mode: AbMut) -> Result<&'static PathBuf, String> {
 fn work_dir() -> Result<PathBuf, String> {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-ab-work-{}-{n}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-ab-work-{}-{n}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     Ok(dir)
 }

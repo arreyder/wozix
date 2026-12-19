@@ -426,11 +426,11 @@ fn build_fixture(mode: BczMut) -> Result<BczFixture, String> {
     let arts = bcz_artifacts()?;
     let syms = bcz_symbols(&arts.listing)?;
     let cc = cc65_bin()?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2ephyra-bcz-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let mut src = String::new();

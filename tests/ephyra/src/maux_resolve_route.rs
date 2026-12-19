@@ -633,11 +633,11 @@ fn build_exe(mode: MrrMut) -> Result<PathBuf, String> {
             .map_err(|e| format!("mrr {}: {e}", mode.tag()))?;
         *src = patched.into_bytes();
     }
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-mrr-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("clean {}: {e}", dir.display()))?;
     }
@@ -1727,7 +1727,7 @@ fn run_case(case: &MrrCase, mode: MrrMut) -> Result<MrrRun, String> {
         static CTR: AtomicU64 = AtomicU64::new(0);
         CTR.fetch_add(1, Ordering::Relaxed)
     };
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-mrr-{sp}.in"));
+    let in_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-mrr-{sp}.in")));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
     let out = Command::new(exe_path)

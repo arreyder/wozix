@@ -96,7 +96,7 @@ fn mutations_all_killed_with_audit_log() {
         assert!(!a.killed_by.starts_with("build-error:"), "{}: build-error kill: {}", a.mutant, a.killed_by);
         assert!(!a.killed_by.starts_with("jqr:struct:"), "{}: struct-only kill: {}", a.mutant, a.killed_by);
     }
-    let path = std::env::temp_dir().join(format!("a2-jqr-audit-{}.json", std::process::id()));
+    let path = a2_ephyra_adapter::tmp::track_path(std::env::temp_dir().join(format!("a2-jqr-audit-{}.json", std::process::id())));
     write_audit_json(&audit, &path).expect("audit write");
     let back: Vec<JqrMutantAudit> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("audit parse");
     assert_eq!(back, audit);

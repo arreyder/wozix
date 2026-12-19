@@ -230,7 +230,7 @@ fn vfs_build() -> Result<&'static VfsBuild, String> {
                     return Err(format!("missing production source {}", vfs_dir.join(f).display()));
                 }
             }
-            let dir = std::env::temp_dir().join(format!("a2ephyra-vfs-{}", std::process::id()));
+            let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-vfs-{}", std::process::id())));
             std::fs::create_dir_all(&dir).map_err(|e| format!("vfs build dir: {e}"))?;
             let src = dir.join("harness.c");
             std::fs::write(&src, HARNESS_C).map_err(|e| format!("write harness: {e}"))?;

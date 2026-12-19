@@ -370,11 +370,11 @@ fn build_check(mode: LscMut) -> Result<LscBuild, String> {
     let tree = lsc_tree()?;
     let rd = |rel: &str| std::fs::read_to_string(tree.join(rel))
         .map_err(|e| format!("read {rel}: {e}"));
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-lsc-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     let apps = dir.join("apps");
     let sdk = dir.join("sdk");
     for d in [&apps, &sdk] {

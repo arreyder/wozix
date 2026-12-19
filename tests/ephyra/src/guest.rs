@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn profile_parse_reads_locations() {
-        let dir = std::env::temp_dir().join(format!("a2ephyra-guest-{}", std::process::id()));
+        let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2ephyra-guest-{}", std::process::id())));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("p.json");
         std::fs::write(

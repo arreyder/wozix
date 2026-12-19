@@ -268,7 +268,7 @@ sys.exit(main())
 "#;
 
 fn bench_reasons(bench_src: &str, tag: &str) -> Result<Vec<String>, String> {
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-ps-{}-{tag}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-ps-{}-{tag}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let script = dir.join("bench.py");
     let driver = dir.join("driver.py");

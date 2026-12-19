@@ -739,11 +739,11 @@ int main(void)
 
 fn build_exe(mode: CcfMut) -> Result<PathBuf, String> {
     let tree = ccf_tree()?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-ccf-build-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let rd = |rel: &str| -> Result<String, String> {
         let p = tree.join(rel);
@@ -2088,7 +2088,7 @@ fn run_case(case: &CcfCase, mode: CcfMut) -> Result<CcfRun, String> {
     }
     static CTR: AtomicU64 = AtomicU64::new(0);
     let sp = std::process::id() as u64 * 1_000_000 + CTR.fetch_add(1, Ordering::Relaxed);
-    let in_path = std::env::temp_dir().join(format!("a2-ephyra-ccf-{sp}.in"));
+    let in_path = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-ccf-{sp}.in")));
     std::fs::write(&in_path, &input).map_err(|e| e.to_string())?;
     let fin = std::fs::File::open(&in_path).map_err(|e| e.to_string())?;
     let out = Command::new(exe_path)

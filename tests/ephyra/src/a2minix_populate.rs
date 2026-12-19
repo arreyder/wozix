@@ -128,7 +128,7 @@ fn build_dir(mode: AmnMut) -> PathBuf {
         AmnMut::ModeDropped => "mode-dropped",
         AmnMut::FileDropped => "file-dropped",
     };
-    std::env::temp_dir().join(format!("a2-ephyra-a2minix-{}-{tag}", std::process::id()))
+    crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-a2minix-{}-{tag}", std::process::id())))
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
@@ -381,11 +381,11 @@ fn parsed_count(stdout: &str) -> Option<usize> {
 
 fn case_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
+    crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-amn-{tag}-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
-    ))
+    )))
 }
 
 // ---- the independent Minix v2 reader (oracle) ----

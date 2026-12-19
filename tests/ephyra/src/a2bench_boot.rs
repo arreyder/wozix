@@ -450,11 +450,11 @@ const BB_HARNESS: &str = include_str!("a2bench_boot/harness.c");
 
 fn build_harness(mode: BbMut) -> Result<PathBuf, String> {
     let tree = bb_tree()?;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
         "a2-ephyra-bb-{}-{}",
         std::process::id(),
         mode.tag()
-    ));
+    )));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let read = |rel: &str| -> Result<String, String> {
         let p = tree.join(rel);
@@ -1119,11 +1119,11 @@ fn res_copy(mode: BbMut) -> Result<&'static PathBuf, String> {
                 }
                 res[off..off + 2].copy_from_slice(&repl);
             }
-            let dir = std::env::temp_dir().join(format!(
+            let dir = crate::tmp::track_path(std::env::temp_dir().join(format!(
                 "a2-ephyra-bbres-{}-{}",
                 std::process::id(),
                 mode.tag()
-            ));
+            )));
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let p = dir.join("a2bench.res");
             std::fs::write(&p, &res).map_err(|e| e.to_string())?;
@@ -1137,7 +1137,7 @@ fn guest_run(input: &BbInput, mode: BbMut) -> Result<String, String> {
     let res = res_copy(mode)?;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("a2-ephyra-bbr-{}-{n}", std::process::id()));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-bbr-{}-{n}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stub = dir.join("stub.bin");
     let card = dir.join("card.bin");
