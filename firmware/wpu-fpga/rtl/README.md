@@ -27,11 +27,18 @@ rtl/tb_a2fpga_tap_mmio.v      C-vs-RTL vector replay for the wrapper
 
 The passive-tap golden vectors are emitted by the host model
 (`test/test_a2fpga_passive_tap.c --emit-vectors`); the MMIO wrapper
-vectors come from `test/test_a2fpga_tap_guest.c --emit-mmio-vectors`.
-`make rtl-check` regenerates both twice, replays them through the
-`--check-*` modes, and runs all three testbenches under iverilog when it
-is installed. `--emit-mmio-vectors` is decimal so the Verilog bench can
-parse it with `%d`.
+vectors come from `test/test_a2fpga_tap_guest.c --emit-mmio-vectors` and
+the end-to-end guest run (`test/test_a2tapctl_e2e.c
+--emit-vectors-io/--emit-vectors-slot`, replayed with
+`-DE2E_RING_AW6`). `make rtl-check` regenerates all of them twice,
+replays them through the `--check-*` modes, and runs the testbenches
+under iverilog when it is installed. The vector files are decimal so the
+Verilog bench can parse them with `%d`.
+
+The guest CLI `guest/a2tapctl.c` (A2-1872) is built on the guest helper
+and compile-checked for 65C02 by `rtl-check`; `docs/hardware/wpu/
+a2fpga-passive-tap-synth.md` records the Yosys `synth_gowin -family
+gw2a` fit probe (4 BSRAM blocks at the default `RING_AW=10`).
 
 ## Contract owned by `a2fpga_regs.v`
 

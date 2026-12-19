@@ -40,8 +40,8 @@ module tb_a2fpga_tap_mmio;
 
     wire [31:0] overflow_count;
     wire        overflow_sticky;
-    wire [4:0]  ring_count;
-    wire [3:0]  ring_head;
+    wire [TB_RING_AW:0] ring_count;
+    wire [TB_RING_AW-1:0] ring_head;
 
     integer failures = 0;
     integer fd;
@@ -52,7 +52,13 @@ module tb_a2fpga_tap_mmio;
     localparam [3:0] R_CTRL = 4'h0, R_STATUS = 4'h1, R_ID = 4'h2,
                      R_CAPS = 4'h3, R_IDX = 4'hE, R_DATA = 4'hF;
 
-    a2fpga_tap_mmio #(.RING_AW(4), .SLOT(3'd4)) dut (
+`ifdef E2E_RING_AW6
+    localparam TB_RING_AW = 6;
+`else
+    localparam TB_RING_AW = 4;
+`endif
+
+    a2fpga_tap_mmio #(.RING_AW(TB_RING_AW), .SLOT(3'd4)) dut (
         .clk(clk), .reset_n(reset_n),
         .sel(sel), .off(off), .we(we), .wdata(wdata), .rdata(rdata),
         .a2_addr(a2_addr), .a2_data(a2_data), .a2_rw(a2_rw),

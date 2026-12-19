@@ -49,7 +49,8 @@ module a2fpga_tap_mmio #(
     output wire [31:0] overflow_count,
     output wire        overflow_sticky,
     output wire [RING_AW:0] ring_count,
-    output wire [RING_AW-1:0] ring_head
+    output wire [RING_AW-1:0] ring_head,
+    output wire [15:0]        window_base
 );
 
     /* Register offsets (mirror a2fpga_tap_mmio.h). */
@@ -66,6 +67,10 @@ module a2fpga_tap_mmio #(
     localparam [7:0] ST_ARMED = 8'h01, ST_OVERFLOW = 8'h02,
                      ST_HAVE_EVICTED = 8'h04, ST_RING_FULL = 8'h08;
     localparam [7:0] VR_MAX = 8'h10;
+    localparam [15:0] A2F_SLOT_BASE = 16'hC080;
+
+    /* $C080 + (slot << 4): the board decodes sel for this window. */
+    assign window_base = A2F_SLOT_BASE + (SLOT * 16'd16);
 
     /* ------------------------------------------------------------------ */
     /* Configuration shadow                                               */
@@ -93,6 +98,8 @@ module a2fpga_tap_mmio #(
     wire [RING_AW-1:0] tap_rd_addr;
     wire [15:0] tap_captured, tap_filtered, tap_triggers;
     wire [31:0] tap_cycle;
+    wire [31:0] tap_evicted_cycle;
+    wire        tap_have_evicted;
 
     a2fpga_passive_tap #(.RING_AW(RING_AW)) u_tap (
         .clk(clk),
@@ -102,6 +109,7 @@ module a2fpga_tap_mmio #(
         .a2_irq(a2_irq), .a2_res(a2_res),
         .a2_sample(tap_sample),
         .cycle_en(a2_sample), /* one timestamp per sensed bus cycle */
+        .sticky_clear(sticky_clear),
         .cfg_addr_en(cfg_addr_en), .cfg_addr_lo(cfg_addr_lo),
         .cfg_addr_hi(cfg_addr_hi), .cfg_rw_mode(cfg_rw_mode),
         .cfg_slot_mode(cfg_slot_mode), .cfg_slot(cfg_slot),
@@ -112,7 +120,8 @@ module a2fpga_tap_mmio #(
         .rd_addr(tap_rd_addr), .rd_data(tap_rd_data),
         .cycle_count(tap_cycle), .overflow_count(overflow_count),
         .overflow_sticky(overflow_sticky), .ring_count(ring_count),
-        .ring_head(ring_head), .evicted_cycle(), .have_evicted(),
+        .ring_head(ring_head),
+        .evicted_cycle(tap_evicted_cycle), .have_evicted(tap_have_evicted),
         .stat_captured(tap_captured), .stat_filtered(tap_filtered),
         .stat_triggers(tap_triggers)
     );
@@ -128,11 +137,18 @@ module a2fpga_tap_mmio #(
 
     assign tap_rd_addr = drain_index[RING_AW-1:0];
 
-    wire [15:0] count16 = ring_count;
+    /* evicted_cycle is kept for the A2-1862 tap testbench; the wrapper
+     * only needs the have_evicted flag. */
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_evicted = |tap_evicted_cycle;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [15:0] count16 = {{(15-RING_AW){1'b0}}, ring_count};
     wire [7:0]  drain_byte;
     reg  [7:0]  vr_byte;
     wire        ring_full = (ring_count == {1'b1, {RING_AW{1'b0}}}) ? 1'b1 : 1'b0;
     wire        drain_read = sel & ~we & (off == R_DATA);
+    wire        sticky_clear = sel & we & (off == R_CTRL) &
+                              ((wdata & CTRL_STICKY_CLR) != 8'h00);
 
     assign drain_byte = (drain_phase == 3'd0) ? drain_rec[7:0] :
                         (drain_phase == 3'd1) ? drain_rec[15:8] :
@@ -170,9 +186,10 @@ module a2fpga_tap_mmio #(
     /* ------------------------------------------------------------------ */
     always @* begin
         case (off)
-        R_STATUS: rdata = {4'b0, ring_full, (overflow_sticky ? 1'b1 : 1'b0),
-                           (u_tap.have_evicted ? 1'b1 : 1'b0),
-                           (armed ? 1'b1 : 1'b0)} & 8'h0F;
+        R_STATUS: rdata = (armed ? ST_ARMED : 8'h00) |
+                          (overflow_sticky ? ST_OVERFLOW : 8'h00) |
+                          (tap_have_evicted ? ST_HAVE_EVICTED : 8'h00) |
+                          (ring_full ? ST_RING_FULL : 8'h00);
         R_ID:     rdata = ID_VALUE;
         R_CAPS:   rdata = {VERSION[3:0], 4'b0} | {4'b0, RING_AW[3:0]};
         R_ADDR_LO: rdata = cfg_addr_lo[7:0];

@@ -51,6 +51,7 @@ module a2fpga_passive_tap #(
     input  wire        a2_res,      /* sensed RES level */
     input  wire        a2_sample,   /* capture strobe from the timing core */
     input  wire        cycle_en,    /* 1: advance the cycle counter this clock */
+    input  wire        sticky_clear,/* 1: clear the overflow sticky bit */
 
     /* Filter configuration */
     input  wire        cfg_addr_en,
@@ -88,12 +89,16 @@ module a2fpga_passive_tap #(
     localparam [RING_AW:0] RING_FULL = (1 << RING_AW);
 
     assign stat_captured = captured_count[15:0];
-    wire [31:0] filtered_count = seen_count - captured_count;
-    assign stat_filtered = filtered_count[15:0];
+    wire [15:0] filtered_count = seen_count[15:0] - captured_count[15:0];
+    assign stat_filtered = filtered_count;
     assign stat_triggers = trigger_count[15:0];
 
-    /* Inferred block RAM; 8 bytes per record. */
-    (* ram_style = "block" *) reg [63:0] ring [0:RING_DEPTH-1];
+    /* Inferred block RAM: the 8-byte record is split into two 32-bit
+     * memories so the Gowin flow can infer BSRAM (a single 64-bit-wide
+     * memory does not map to the 18 Kbit blocks). ring_lo packs
+     * {addr[15:0], data[7:0], flags[7:0]}, ring_hi holds the timestamp. */
+    (* ram_style = "block" *) reg [31:0] ring_lo [0:RING_DEPTH-1];
+    (* ram_style = "block" *) reg [31:0] ring_hi [0:RING_DEPTH-1];
 
     /* ------------------------------------------------------------------ */
     /* Physical flags only: no SYNC input exists on this module.          */
@@ -116,9 +121,9 @@ module a2fpga_passive_tap #(
                  ((cfg_rw_mode == 2'b01) && ~is_write) ||
                  ((cfg_rw_mode == 2'b10) && is_write);
 
-    wire [15:0] slot_io_lo  = SLOT_IO_BASE  + {cfg_slot, 4'b0000};
+    wire [15:0] slot_io_lo  = SLOT_IO_BASE  + (cfg_slot * 16'd16);
     wire [15:0] slot_io_hi  = slot_io_lo + 16'h000F;
-    wire [15:0] slot_rom_lo = SLOT_ROM_BASE + ((cfg_slot - 3'd1) << 8);
+    wire [15:0] slot_rom_lo = SLOT_ROM_BASE + ((cfg_slot * 16'd256) - 16'd256);
     wire [15:0] slot_rom_hi = slot_rom_lo + 16'h00FF;
 
     wire slot_io_hit = cfg_slot_any
@@ -154,7 +159,7 @@ module a2fpga_passive_tap #(
                      (cfg_trig_mode == 2'b01) ? trig_hit :
                      (trig_hit ? (cfg_window != 16'h0000) : window_open);
 
-    always @(posedge clk or negedge reset_n) begin
+    always @(posedge clk) begin
         if (!reset_n) begin
             window_remaining <= 16'h0000;
             window_open      <= 1'b0;
@@ -180,9 +185,10 @@ module a2fpga_passive_tap #(
     /* Timestamp + ring                                                   */
     /* ------------------------------------------------------------------ */
     wire [RING_AW-1:0] wr_idx = (ring_head + ring_count[RING_AW-1:0]);
-    wire [63:0] rec = {cycle_count, a2_addr, a2_data, pin_flags};
+    wire [31:0] rec_lo = {a2_addr, a2_data, pin_flags};
+    wire [31:0] rec_hi = cycle_count;
 
-    always @(posedge clk or negedge reset_n) begin
+    always @(posedge clk) begin
         if (!reset_n) begin
             cycle_count      <= 32'h00000000;
             overflow_count   <= 32'h00000000;
@@ -204,16 +210,21 @@ module a2fpga_passive_tap #(
             if (cycle_en) begin
                 cycle_count <= cycle_count + 32'h00000001;
             end
+            if (sticky_clear) begin
+                overflow_sticky <= 1'b0;
+            end
             if (capture) begin
                 captured_count <= captured_count + 32'h00000001;
                 if (ring_count < RING_FULL) begin
-                    ring[wr_idx] <= rec;
-                    ring_count   <= ring_count + 1'b1;
+                    ring_lo[wr_idx] <= rec_lo;
+                    ring_hi[wr_idx] <= rec_hi;
+                    ring_count      <= ring_count + 1'b1;
                 end else begin
-                    evicted_cycle   <= ring[ring_head][63:32];
+                    evicted_cycle   <= ring_hi[ring_head];
                     have_evicted    <= 1'b1;
                     ring_head       <= ring_head + 1'b1;
-                    ring[wr_idx]    <= rec;
+                    ring_lo[wr_idx] <= rec_lo;
+                    ring_hi[wr_idx] <= rec_hi;
                     overflow_count  <= overflow_count + 32'h00000001;
                     overflow_sticky <= 1'b1;
                 end
@@ -221,13 +232,10 @@ module a2fpga_passive_tap #(
         end
     end
 
-    /* Synchronous host read port with a write-through bypass. */
+    /* Synchronous host read port (registered; the wrapper's drain
+     * pipeline accounts for the one-cycle BRAM latency). */
     always @(posedge clk) begin
-        if (capture && (rd_addr == wr_idx)) begin
-            rd_data <= rec;
-        end else begin
-            rd_data <= ring[rd_addr];
-        end
+        rd_data <= {ring_hi[rd_addr], ring_lo[rd_addr]};
     end
 
 `ifdef A2FPGA_SIM

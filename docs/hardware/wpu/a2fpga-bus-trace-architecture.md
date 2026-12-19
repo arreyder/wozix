@@ -585,3 +585,23 @@ against the C register model (plain + ASan/UBSan), emits decimal golden
 vectors replayed by `rtl/tb_a2fpga_tap_mmio.v` for bit-for-bit
 C-vs-RTL parity, and produces the BSRAM packing/capture-window study
 (`docs/hardware/wpu/a2fpga-passive-tap-packing.md`).
+
+**Phase 3 (A2-1872):** `guest/a2tapctl.c` is a fail-closed 65C02
+diagnostic CLI (`status`, `arm [all|io|slot]`, `reset`, `clear-ovf`,
+`drain [max]`, `-s 0..7`, `-h`) built on the guest helper; it links at
+10,304 bytes ($0800-$3040) and is host-tested against the C register
+model (64 checks). `test/test_a2tapctl_e2e.c` runs a hand-assembled
+65C02 routine on vrEmu6502 whose bus routes `$C0C0-$C0CF` to the C MMIO
+device while every cycle is sensed by the tap; the routine programs the
+I/O-only and slot-only filters, arms, runs a workload, drains 16
+records through `$C0CE`/`$C0CF`, and the guest-drained bytes are
+byte-identical to the host model's `.a2tr`. The same run emits decimal
+golden vectors that `rtl/tb_a2fpga_tap_mmio.v` (compiled with
+`-DE2E_RING_AW6`) replays for end-to-end C-vs-RTL parity. The strict
+Verilator lint caught a missing `CTRL.STICKY_CLR` path in the RTL (now
+fixed), and the Yosys `synth_gowin -family gw2a` probe
+(`docs/hardware/wpu/a2fpga-passive-tap-synth.md`) shows the default
+1,024-record tap synthesizes to **4 BSRAM blocks / 446 DFF / 837 LUT**
+(1,396 LUT without ALU) against 6 free blocks and 12,176 free LUTs —
+while a single 64-bit-wide ring memory would have mapped to 62k FFs,
+which drove the two-32-bit-memory split.
