@@ -97,6 +97,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_proactive_sdk
 	sh test/check_gh18.sh
 	sh test/check-gowin-fit-selftest.sh
+	sh test/check-gowin-timing-selftest.sh
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
@@ -137,7 +138,7 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan \
 	# A2-1868: proactive RTL golden vectors (C contract) + cosim
 	rm -rf build/proactive-vectors
 	mkdir -p build/proactive-vectors/a build/proactive-vectors/b \
-	         build/proactive-vectors/asan
+	         build/proactive-vectors/asan build/proactive-vectors/heldout
 	./build/gen_proactive_vectors --out-dir build/proactive-vectors/a
 	./build/gen_proactive_vectors --out-dir build/proactive-vectors/b
 	for f in build/proactive-vectors/a/*; do \
@@ -147,12 +148,19 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan \
 	    --out-dir build/proactive-vectors/asan
 	for f in build/proactive-vectors/a/*; do \
 	  cmp "$$f" "build/proactive-vectors/asan/$$(basename $$f)"; done
+	./build/gen_proactive_vectors --heldout build/proactive-vectors/heldout
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -g2005 -DA2FPGA_SIM -o build/proactive.vvp $(PRO_RTL) $(PRO_TB) && \
 	  vvp build/proactive.vvp > build/proactive-rtl.log 2>&1 && \
 	  grep -q "proactive-rtl: PASS" build/proactive-rtl.log && \
 	  tail -2 build/proactive-rtl.log; \
 	else echo "rtl-check: iverilog not installed -- proactive RTL cosim SKIPPED (golden vectors + --check still ran)"; fi
+	@if command -v iverilog >/dev/null 2>&1; then \
+	  iverilog -g2005 -o build/proactive-tput.vvp $(PRO_RTL) \
+	    rtl/tb_a2fpga_proactive_tput.v && \
+	  vvp build/proactive-tput.vvp > build/proactive-tput.log 2>&1 && \
+	  grep -E "tput:|proactive-tput: PASS" build/proactive-tput.log; \
+	else echo "rtl-check: iverilog not installed -- held-out throughput check SKIPPED"; fi
 	@if command -v verilator >/dev/null 2>&1; then \
 	  verilator --lint-only -Wall $(PRO_RTL) && echo "rtl-check: verilator lint OK ($(PRO_RTL))"; \
 	else echo "rtl-check: verilator not installed -- RTL lint SKIPPED"; fi
@@ -341,6 +349,16 @@ synth-gowin:
 	      echo "synth-gowin: yosys failed (see build/a2fpga_proactive_gowin.log)"; exit 1; }; \
 	  python3 test/check-gowin-fit.py build/a2fpga_proactive_gowin.log; \
 	else echo "synth-gowin: yosys not installed -- SYNTH-prep SKIPPED"; fi
+	@if command -v nextpnr-himbaechel >/dev/null 2>&1; then \
+	  yosys -Q -p "read_verilog $(PRO_RTL); synth_gowin -top a2fpga_proactive -json build/a2fpga_proactive_gowin.json" >/dev/null 2>&1 && \
+	  nextpnr-himbaechel --device GW2AR-LV18QN88C8/I7 \
+	    --json build/a2fpga_proactive_gowin.json --freq 54 \
+	    --timing-allow-fail > build/a2fpga_proactive_timing.log 2>&1; \
+	  python3 test/check-gowin-timing.py build/a2fpga_proactive_timing.log; \
+	else python3 test/check-gowin-timing.py --skip "nextpnr-himbaechel/nextpnr-gowin absent; yosys sta needs a liberty file"; fi
+	@if command -v nextpnr-himbaechel >/dev/null 2>&1; then \
+	  grep -E "Max frequency" build/a2fpga_proactive_timing.log | head -5; \
+	else echo "timing-gowin: no place-and-route timing tool installed -- Fmax SKIPPED (SYNTH-prep only)"; fi
 
 build/gen_proactive_vectors: $(PRO_VEC_GEN) $(PRO_SRC) $(PRO_HDR)
 	mkdir -p build

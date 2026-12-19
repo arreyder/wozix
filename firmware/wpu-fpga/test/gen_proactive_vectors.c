@@ -461,13 +461,10 @@ static void case_busy_ready(void)
     case_end("ready", ncase);
 }
 
-static int generate(const char *dir)
+static int open_outputs(const char *dir)
 {
     char path[512];
 
-    nstim = 0u;
-    ncase = 0;
-    gen_fail = 0;
     snprintf(path, sizeof(path), "%s/stim.hex", dir);
     stim_f = fopen(path, "w");
     snprintf(path, sizeof(path), "%s/exp_crc.hex", dir);
@@ -504,6 +501,35 @@ static int generate(const char *dir)
         fprintf(stderr, "gen_proactive_vectors: cannot write %s\n", dir);
         return 1;
     }
+    return 0;
+}
+
+static void close_outputs(void)
+{
+    fclose(stim_f);
+    fclose(exp_crc_f);
+    fclose(exp_status_f);
+    fclose(exp_errcode_f);
+    fclose(exp_dirty_f);
+    fclose(exp_moved_f);
+    fclose(exp_hits_f);
+    fclose(exp_range_f);
+    fclose(exp_drops_f);
+    fclose(exp_fifo_f);
+    fclose(exp_gen_f);
+    fclose(exp_id_f);
+    fclose(exp_base_f);
+    fclose(exp_len_f);
+}
+
+static int generate(const char *dir)
+{
+    nstim = 0u;
+    ncase = 0;
+    gen_fail = 0;
+    if (open_outputs(dir) != 0) {
+        return 1;
+    }
 
     /* One power-on state, like the RTL: the tape is a single run. */
     (void)a2f_pro_init(&M, NULL);
@@ -523,20 +549,7 @@ static int generate(const char *dir)
     case_busy_ready();
 
     emit(OP_END, (uint32_t)ncase, 0u, 0u);
-    fclose(stim_f);
-    fclose(exp_crc_f);
-    fclose(exp_status_f);
-    fclose(exp_errcode_f);
-    fclose(exp_dirty_f);
-    fclose(exp_moved_f);
-    fclose(exp_hits_f);
-    fclose(exp_range_f);
-    fclose(exp_drops_f);
-    fclose(exp_fifo_f);
-    fclose(exp_gen_f);
-    fclose(exp_id_f);
-    fclose(exp_base_f);
-    fclose(exp_len_f);
+    close_outputs();
 
     printf("gen_proactive_vectors: %d cases, %u stimuli -> %s\n", ncase,
            nstim, dir);
@@ -546,6 +559,84 @@ static int generate(const char *dir)
     }
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* --heldout: deterministic held-out bus trace (A2-1885)               */
+/* ------------------------------------------------------------------ */
+
+/* An independent LCG, chosen so the trace shares no structure with the
+ * golden cases: ~80% in-window writes with one drain each, ~20%
+ * out-of-window, and every 700th event a 3-write burst (pipeline
+ * occupancy > 1) followed by three drains. */
+static uint32_t h_lcg;
+
+static uint32_t hrand(void)
+{
+    h_lcg = h_lcg * 1103515245u + 12345u;
+    return h_lcg >> 8;
+}
+
+static int generate_heldout(const char *dir)
+{
+    unsigned i;
+    unsigned inwin = 0u;
+    unsigned out = 0u;
+    unsigned bursts = 0u;
+
+    nstim = 0u;
+    ncase = 0;
+    gen_fail = 0;
+    if (open_outputs(dir) != 0) {
+        return 1;
+    }
+    h_lcg = 0x1885u;
+    (void)a2f_pro_init(&M, NULL);
+    arm(0x4000u, 0x4000u, 1u, 0x85u);
+
+    for (i = 0u; i < 4096u; i++) {
+        if (i != 0u && (i % 700u) == 0u) {
+            int k;
+            bursts++;
+            for (k = 0; k < 3; k++) {
+                uint32_t r = hrand();
+                g_busw((uint16_t)(0x4000u + (r % 0x4000u)),
+                       (uint8_t)(r >> 16));
+            }
+            inwin += 3u;
+            g_adv();
+            g_adv();
+            g_adv();
+            continue;
+        }
+        {
+            uint32_t r = hrand();
+            if ((r % 5u) == 0u) {
+                uint16_t a = (r & 1u) ? (uint16_t)(0x3F00u + (r % 0x100u))
+                                      : (uint16_t)(0x8000u + (r % 0x2000u));
+                g_busw(a, (uint8_t)(r >> 8));
+                out++;
+            } else {
+                g_busw((uint16_t)(0x4000u + (r % 0x4000u)),
+                       (uint8_t)(r >> 8));
+                inwin++;
+            }
+        }
+        g_adv();
+    }
+    case_end("heldout", 0);
+    emit(OP_END, (uint32_t)ncase, 0u, 0u);
+    close_outputs();
+
+    printf("gen_proactive_vectors --heldout: events=4096 inwin=%u out=%u "
+           "bursts=%u stimuli=%u -> %s\n", inwin, out, bursts, nstim, dir);
+    if (gen_fail != 0) {
+        fprintf(stderr, "gen_proactive_vectors: held-out self-checks "
+                        "failed\n");
+        return 1;
+    }
+    return 0;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* --check replay                                                      */
@@ -750,8 +841,11 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--check") == 0 && i + 1 < argc) {
             dir = argv[++i];
             return check(dir);
+        } else if (strcmp(argv[i], "--heldout") == 0 && i + 1 < argc) {
+            dir = argv[++i];
+            return generate_heldout(dir);
         } else {
-            fprintf(stderr, "usage: %s --out-dir DIR | --check DIR\n",
+            fprintf(stderr, "usage: %s --out-dir DIR | --check DIR | --heldout DIR\n",
                     argv[0]);
             return 2;
         }

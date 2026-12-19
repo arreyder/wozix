@@ -12,11 +12,15 @@ proactive bus-observed engine, GitHub #18/#19).
 | `Makefile` | `make test`, `test-asan`, `bench`, `rtl-check`, `synth-gowin`, `sdk-emu` |
 
 `make rtl-check` regenerates golden vectors, runs the C-vs-RTL cosim under
-iverilog, lints with verilator, runs the Yosys generic synthesis stat,
-compiles both SDK sources with the pinned LLVM-MOS and executes the SDK
-guest image in the vrEmu6502 harness.  `make synth-gowin` maps the
+iverilog, replays a held-out bus trace to record streaming throughput
+(cycles/request, queued cycles, peak FIFO occupancy, drops), lints with
+verilator, runs the Yosys generic synthesis stat, compiles both SDK
+sources with the pinned LLVM-MOS and executes the SDK guest image in the
+vrEmu6502 harness.  `make synth-gowin` maps the
 proactive RTL to Gowin GW2AR-18 primitives (**SYNTH-prep** only, no place
-and route).  A2N20v2 classic free budget (A2-1862): 12,176 LUT / 11,523
+and route) and runs the min-Fmax gate (`check-gowin-timing.py`; SKIP with
+the explicit reason when no nextpnr/Gowin timing tool is installed —
+`yosys sta` needs a liberty file).  A2N20v2 classic free budget (A2-1862): 12,176 LUT / 11,523
 FF / 6 BSRAM.  `make synth-gowin` now **fails** when the mapped LUT1-4 or
 DFF exceed 25%/15% of that free budget (MUX2_LUT5-8 reported separately).
 
