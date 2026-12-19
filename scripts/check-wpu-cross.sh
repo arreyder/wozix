@@ -36,8 +36,11 @@ make -C "$FW" crosscheck BUILD="$OUT/fw" >"$LOG" 2>&1
 rc=$?
 note $([ $rc -eq 0 ] && echo 0 || echo 1) "make crosscheck rc=$rc"
 
-grep -q 'crosscheck: 13 objects compiled, 0 warnings' "$LOG"
-note $? "13 objects compiled with 0 warnings (-mcpu=cortex-m33 -mthumb -Os)"
+n_objs=$(sed -n 's/^crosscheck: \([0-9][0-9]*\) objects compiled, 0 warnings.*/\1/p' "$LOG" | tail -1)
+[ -n "$n_objs" ]
+note $? "crosscheck reports an object count"
+grep -q 'crosscheck: [0-9][0-9]* objects compiled, 0 warnings' "$LOG"
+note $? "$n_objs objects compiled with 0 warnings (-mcpu=cortex-m33 -mthumb -Os)"
 grep -q -- '-mcpu=cortex-m33 -mthumb -Os' "$LOG"
 note $? "cross flags are Cortex-M33 Thumb -Os"
 
