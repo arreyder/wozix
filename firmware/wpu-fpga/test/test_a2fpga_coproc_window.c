@@ -163,7 +163,9 @@ int main(void)
     CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
     CHECK(s.present == 1u);
     CHECK(c.bank == 1u); /* the adapter selected the proactive page */
-    CHECK(a2fpga_proactive_arm(&s, 0x4000u, 256u) == A2F_PRO_SDK_OK);
+    /* A2-1931: #19 contract (A2-1911) commits only a complete sequential
+     * publication, so arm exactly the 32 bytes published below. */
+    CHECK(a2fpga_proactive_arm(&s, 0x4000u, 32u) == A2F_PRO_SDK_OK);
 
     for (i = 0; i < 32; i++) {
         buf[i] = (uint8_t)(i * 7u + 1u);

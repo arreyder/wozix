@@ -222,6 +222,28 @@ module tb_a2fpga_coproc_top;
         end
     endtask
 
+    /* A2-1931: drive `n` SEQUENTIAL in-window writes on consecutive clocks
+     * with no snoop strobe: under the #19 sequential-publication contract
+     * (A2-1911) each is the next expected byte, so the FIFO fills and the
+     * proactive drops (ERR_FIFO + OVERFLOW) while the tap captures nothing. */
+    task bus_burst(input [15:0] a, input integer n);
+        integer j;
+        begin
+            @(negedge clk);
+            a2_sample = 0; a2_rw = 1'b0;
+            for (j = 0; j < n; j = j + 1) begin
+                a2_addr = a + j[15:0]; a2_data = j[7:0];
+                @(posedge clk); #1;
+                if (data_oe !== 1'b0) begin
+                    fails = fails + 1;
+                    $display("FAIL: INV4: data_oe asserted during a burst write");
+                end
+                @(negedge clk);
+            end
+            a2_rw = 1'b1; a2_addr = 16'h3000; a2_data = 8'h00;
+        end
+    endtask
+
     /* reflected CRC32, one byte (independent of the RTL function) */
     function [31:0] crc_byte(input [31:0] st, input [7:0] b);
         reg [31:0] s;
@@ -240,16 +262,21 @@ module tb_a2fpga_coproc_top;
         reg [7:0]  d;
         reg        rw;
         reg        in_win;
+        reg [15:0] seq;
         begin
+            seq = 16'd0;
             exp_crc = 32'hFFFFFFFF;
             for (k = 0; k < 32; k = k + 1) exp_dirty[k] = 8'h00;
             exp_hits = 32'd0;
             exp_range = 32'd0;
             for (i = 0; i < N; i = i + 1) begin
-                a = ((i % 4) == 0) ? (WIN_BASE + ((i * 37) & 16'h0FFF))
-                                   : (16'h3000 + ((i * 53) & 16'h0FFF));
-                d = (i * 7 + 3) & 8'hFF;
+                /* A2-1931: in-window writes publish sequentially from
+                 * WIN_BASE (the #19 A2-1911 contract); 33 of them == LEN */
                 rw = ((i % 3) == 0) ? 1'b1 : 1'b0;
+                a = ((i % 4) == 0) ? (WIN_BASE + seq)
+                                   : (16'h3000 + ((i * 53) & 16'h0FFF));
+                if ((i % 4) == 0 && !rw) seq = seq + 16'd1;
+                d = (i * 7 + 3) & 8'hFF;
                 in_win = (i % 4) == 0;
                 if (compute_ref && !rw) begin
                     if (in_win) begin
@@ -391,12 +418,14 @@ module tb_a2fpga_coproc_top;
 
         pwr(8'h06, 8'h00);               /* BASE_LO = 0x00 */
         pwr(8'h07, 8'h20);               /* BASE_HI = 0x20 -> 0x2000 */
-        pwr(8'h08, 8'h00);               /* LEN_LO */
-        pwr(8'h09, 8'h10);               /* LEN_HI -> 0x1000 */
+        pwr(8'h08, 8'h21);               /* LEN_LO = 33 (A2-1931: exact */
+        pwr(8'h09, 8'h00);               /* sequential publication length) */
         pwr(8'h0A, 8'h01);               /* GEN */
         pwr(8'h0B, 8'h02);               /* IDTAG */
         pwr(8'h03, 8'h01);               /* CTRL: ARM */
-        prd(8'h04, got); chk(got, 8'h07, 3, "proactive armed through bank 1");
+        prd(8'h04, got); chk(got, 8'h03, 3, "proactive armed through bank 1");
+        prd(8'h4B, got);                 /* A2-1917 RO EPOCH via bank 1 */
+        prd(8'h4A, b0); chk(b0, 8'h00, 3, "proactive LATCH clear after ARM");
 
         run_stream(1'b1);
 
@@ -459,7 +488,8 @@ module tb_a2fpga_coproc_top;
 
         /* (a) proactive overflow while the tap is quiet: hold an
          * in-window write with no snoop strobe -> FIFO fills, then drops */
-        bus_hold(WIN_BASE, 8'h55, 20);
+        pwr(8'h03, 8'h01);               /* re-arm: fresh publication */
+        bus_burst(WIN_BASE, 20);
         if (pro_drops === 32'd0) begin
             fails = fails + 1;
             $display("FAIL: INV5: proactive overflow did not register a drop");
@@ -477,7 +507,7 @@ module tb_a2fpga_coproc_top;
 
         /* re-arm the proactive to a clean, valid result */
         pwr(8'h03, 8'h01);
-        prd(8'h04, got); chk(got, 8'h07, 5, "proactive re-armed after its overflow");
+        prd(8'h04, got); chk(got, 8'h03, 5, "proactive re-armed after its overflow");
         /* re-run the same stream so the proactive result is valid again */
         twr(4'h0, 8'h04); twr(4'h0, 8'h01);
         run_stream(1'b1);
