@@ -122,6 +122,24 @@ if [ -f build/test_passive_tap_asan ]; then
     fi
 fi
 
+# ---- 6. A2-1863 (GitHub #19): the proactive engine is engine-free -----
+PRO_HDR="include/a2fpga_proactive.h"
+for h in include/a2fpga_bulkio.h include/a2fpga_reducer.h; do
+    if grep -q -E "^[[:space:]]*#[[:space:]]*include[[:space:]]*[<\"]$h[>\"]" "$PRO_HDR"; then
+        bad "$PRO_HDR includes $h"
+    fi
+done
+if [ -f build/test_proactive ]; then
+    if nm -g build/test_proactive 2>/dev/null | grep -q -E ' a2f_(bulk|reducer)'; then
+        bad "proactive test binary links an active engine"
+    fi
+fi
+if [ -f build/bench_proactive ]; then
+    if nm -g build/bench_proactive 2>/dev/null | grep -q ' a2f_bulk'; then
+        bad "proactive bench binary defines bulkio engine symbols"
+    fi
+fi
+
 if [ "$fail" -ne 0 ]; then
     echo "check_gh18: FAIL"
     exit 1

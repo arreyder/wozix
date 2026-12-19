@@ -51,6 +51,52 @@ static const uint8_t PROLOGUE[6] = {
 
 #define HALT_ADDR    (LC_BASE + OFF_HALT)
 
+/* ------------------------------------------------------------------ */
+/* //e-lite LC map (A2-1868).                                         */
+/*                                                                    */
+/* The harness owns these LC regions; everything else in $E000-$E6FF  */
+/* and $E680-$E77F is free for case-specific code and cells, but a    */
+/* case cell must never land on a reserved region (A2-1863 lost two   */
+/* debug cycles to a pattern table on OFF_LOADER and query cells on   */
+/* OFF_HALT).  Cases adding cells call bh_lc_cell_conflict() from     */
+/* their fixture setup.                                               */
+/*                                                                    */
+/*   $E000-$E0FF  OFF_DRIVER   per-case port drivers                 */
+/*   $E200-$E6FF  OFF_COPY..OFF_ROWTAB  per-case routines            */
+/*   $E600-$E60F  OFF_LOADER   loader stub (PROLOGUE + JSR + JMP)    */
+/*   $E700-$E702  OFF_HALT     halt loop (run_to_halt break address) */
+/*   $E780-$E7EF  CELL_*       shared result cells                   */
+/*   free: $E100-$E1FF, $E610-$E6FF, $E740-$E77F                    */
+typedef struct {
+    uint16_t lo;
+    uint16_t hi;
+    const char *name;
+} bh_lc_region;
+
+__attribute__((unused)) static const bh_lc_region BH_LC_RESERVED[] = {
+    { LC_BASE + OFF_DRIVER, LC_BASE + OFF_COPY, "driver code" },
+    { LC_BASE + OFF_COPY, LC_BASE + OFF_LOADER, "case routines" },
+    { LC_BASE + OFF_LOADER, LC_BASE + OFF_LOADER + 0x10u, "loader stub" },
+    { LC_BASE + OFF_HALT, LC_BASE + OFF_HALT + 3u, "halt loop" },
+    { CELL_PROC, 0xE7F0u, "shared cells" },
+};
+
+/* Returns 0 when [lo, hi) misses every reserved region, else the 1-based
+ * index of the first conflict.  `hi` is exclusive. */
+__attribute__((unused)) static int bh_lc_cell_conflict(uint16_t lo,
+                                                       uint16_t hi)
+{
+    size_t i;
+    for (i = 0u; i < sizeof(BH_LC_RESERVED) / sizeof(BH_LC_RESERVED[0]);
+         i++) {
+        const bh_lc_region *r = &BH_LC_RESERVED[i];
+        if (lo < r->hi && r->lo < hi) {
+            return (int)i + 1;
+        }
+    }
+    return 0;
+}
+
 /* Device hook: the bench-specific device (bulkio, streaming reducer, ...)
  * plugs its window access and its cycle engine in here. */
 typedef struct bh_dev {
@@ -59,6 +105,10 @@ typedef struct bh_dev {
     int (*busy)(struct bh_dev *d);
     void (*tick)(struct bh_dev *d);
     void *ctx;
+    /* Optional passive tap (A2-1863): every write to the CPU RAM domain
+     * ($0200-$BFFF) is offered to the device *in addition* to the store;
+     * the tap must never change bus behaviour. NULL = not wired. */
+    void (*snoop)(struct bh_dev *d, uint16_t addr, uint8_t val);
 } bh_dev_t;
 
 typedef struct {
@@ -269,6 +319,9 @@ static void bus_write(void *ctx, uint16_t addr, uint8_t v)
     if (addr >= 0x0200u && h->store80) {
         h->store80_on_during_data++;
     }
+    if (addr < 0xC000u && h->dev != NULL && h->dev->snoop != NULL) {
+        h->dev->snoop((struct bh_dev *)h->dev, addr, v);
+    }
     if (h->ramwrt) {
         h->aux_ram[addr] = v;
     } else {
@@ -357,6 +410,12 @@ static void cpu_free(void)
     }
 }
 
+/* Cycle-accounting convention (A2-1868): run_to_halt() counts one tick
+ * per instruction executed from the loader PC and never counts the reset
+ * sequence.  run_image_instcycles() (and a2emu65) execute one extra
+ * vrEmu6502InstCycle() to complete reset, so the SAME image measures 2
+ * cycles higher there.  Benchmarks matching a2emu65 must use the
+ * canonical image path (build the image + run_image_instcycles). */
 static uint64_t run_to_halt(int with_engine)
 {
     uint64_t guard = 0u;

@@ -228,7 +228,7 @@ module tb_a2fpga_regs;
         end else begin
             $display("ok   LANECFG write");
         end
-        bus_write(4'hC, 8'h4A); /* LANE1_SEED */
+        bus_write(4'hC, 8'hCA); /* LANE1_SEED | AUTO (bit 7, A2-1868) */
         bus_write(4'hD, 8'h01);
         bus_write(4'hD, 8'h00);
         bus_write(4'hD, 8'h00);

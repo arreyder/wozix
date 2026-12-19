@@ -1,0 +1,854 @@
+/*
+ * gen_proactive_vectors.c -- A2-1868 (GitHub #19 Phase 2) golden-vector
+ * generator for rtl/a2fpga_proactive.v.
+ *
+ * The stimulus is produced by replaying deterministic sequences through
+ * the C contract (src/a2fpga_proactive.c), emitting one 36-bit record
+ * per model call.  The RTL testbench reads the same records and drives
+ * the module cycle-for-cycle; expected values are written as separate
+ * $readmemh files, one line per case.
+ *
+ * Record format (9 hex digits): [35:32] op, [31:16] a, [15:8] b, [7:0] c
+ *   0 idle           1 port write  a=ext_off, c=value
+ *   2 bus write      a=addr, c=data
+ *   3 snoop_adv      (a2f_pro_cycle)
+ *   4 port read      a=ext_off, c=expected rdata
+ *   5 case end       a=case id (0-based)
+ *   7 end of file    a=number of cases
+ *
+ * Usage:
+ *   gen_proactive_vectors --out-dir DIR       generate the vector set
+ *   gen_proactive_vectors --check DIR         replay and verify DIR
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "a2fpga_proactive.h"
+
+#define OP_IDLE   0u
+#define OP_PORTW  1u
+#define OP_BUSW   2u
+#define OP_ADV    3u
+#define OP_PORTR  4u
+#define OP_CASE   5u
+#define OP_END    7u
+
+#define MAX_CASES 64
+
+/* ------------------------------------------------------------------ */
+/* Snapshot of the contract's externally visible state                 */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t crc;
+    uint8_t  status;
+    uint8_t  errcode;
+    uint8_t  fifo;
+    uint8_t  gen_lat;
+    uint8_t  id_lat;
+    uint16_t base;
+    uint16_t len;
+    uint32_t moved, hits, range, drops;
+    uint8_t  dirty[A2F_PRO_DIRTY_REGS];
+} snap_t;
+
+static uint8_t wire_status(const a2f_proactive_t *p)
+{
+    uint8_t st = (uint8_t)(p->status & (uint8_t)~(A2F_PRO_ST_READY |
+                                                  A2F_PRO_ST_BUSY));
+    if (p->status & A2F_PRO_ST_VALID) {
+        st |= (p->fifo_len != 0u) ? A2F_PRO_ST_BUSY : A2F_PRO_ST_READY;
+    }
+    return st;
+}
+
+static void snapshot(const a2f_proactive_t *p, snap_t *s)
+{
+    memcpy(s->dirty, p->dirty, sizeof(s->dirty));
+    s->crc = p->crc_state ^ 0xFFFFFFFFu;
+    s->status = wire_status(p);
+    s->errcode = p->errcode;
+    s->fifo = p->fifo_len;
+    s->gen_lat = p->gen_lat;
+    s->id_lat = p->id_lat;
+    s->base = p->base;
+    s->len = p->len;
+    s->moved = p->moved;
+    s->hits = p->hits;
+    s->range = p->range;
+    s->drops = p->drops;
+}
+
+/* ------------------------------------------------------------------ */
+/* Generation                                                          */
+/* ------------------------------------------------------------------ */
+
+static a2f_proactive_t M;
+static FILE *stim_f;
+static FILE *exp_crc_f, *exp_status_f, *exp_errcode_f, *exp_dirty_f;
+static FILE *exp_moved_f, *exp_hits_f, *exp_range_f, *exp_drops_f;
+static FILE *exp_fifo_f, *exp_gen_f, *exp_id_f, *exp_base_f, *exp_len_f;
+static unsigned nstim;
+static int ncase;
+static int gen_fail;
+
+static void emit(uint32_t op, uint32_t a, uint32_t b, uint32_t c)
+{
+    unsigned long long w = ((unsigned long long)op << 32) |
+                           ((unsigned long long)(a & 0xFFFFu) << 16) |
+                           ((unsigned long long)(b & 0xFFu) << 8) |
+                           (unsigned long long)(c & 0xFFu);
+    fprintf(stim_f, "%09llx\n", w);
+    nstim++;
+}
+
+static void g_portw(uint8_t ext_off, uint8_t v)
+{
+    (void)a2f_pro_port_write(&M, ext_off, v);
+    emit(OP_PORTW, ext_off, 0u, v);
+}
+
+static void g_portr(uint8_t ext_off)
+{
+    uint8_t v = 0u;
+    (void)a2f_pro_port_read(&M, ext_off, &v);
+    emit(OP_PORTR, ext_off, 0u, v);
+}
+
+static void g_busw(uint16_t addr, uint8_t d)
+{
+    (void)a2f_pro_bus_write(&M, addr, d, A2F_PRO_FLAG_WRITE);
+    emit(OP_BUSW, addr, 0u, d);
+}
+
+static void g_adv(void)
+{
+    (void)a2f_pro_cycle(&M);
+    emit(OP_ADV, 0u, 0u, 0u);
+}
+
+static void g_idle(void)
+{
+    emit(OP_IDLE, 0u, 0u, 0u);
+}
+
+/* register access through the side-port */
+static void wreg(uint8_t idx, uint8_t v)
+{
+    g_portw(A2F_PRO_EXT_IDX, idx);
+    g_portw(A2F_PRO_EXT_DATA, v);
+}
+
+static void rreg(uint8_t idx)
+{
+    g_portw(A2F_PRO_EXT_IDX, idx);
+    g_portr(A2F_PRO_EXT_DATA);
+}
+
+static void arm(uint16_t base, uint16_t len, uint8_t gen, uint8_t id)
+{
+    wreg(A2F_PRO_REG_BASE_LO, (uint8_t)(base & 0xFFu));
+    wreg(A2F_PRO_REG_BASE_HI, (uint8_t)(base >> 8));
+    wreg(A2F_PRO_REG_LEN_LO, (uint8_t)(len & 0xFFu));
+    wreg(A2F_PRO_REG_LEN_HI, (uint8_t)(len >> 8));
+    wreg(A2F_PRO_REG_GEN, gen);
+    wreg(A2F_PRO_REG_IDTAG, id);
+    wreg(A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM);
+}
+
+static void set_seed(uint32_t seed)
+{
+    int k;
+    for (k = 0; k < 4; k++) {
+        wreg((uint8_t)(A2F_PRO_REG_SEED0 + k),
+             (uint8_t)((seed >> (8 * k)) & 0xFFu));
+    }
+}
+
+/* Full port-side observation of the result registers (also part of the
+ * stimulus, so the RTL's read mux and auto-increment are checked). */
+static void read_result_registers(void)
+{
+    uint8_t b;
+    rreg(A2F_PRO_REG_STATUS);
+    rreg(A2F_PRO_REG_CRC0);
+    rreg(A2F_PRO_REG_CRC1);
+    rreg(A2F_PRO_REG_CRC2);
+    rreg(A2F_PRO_REG_CRC3);
+    for (b = 0u; b < A2F_PRO_DIRTY_REGS; b++) {
+        rreg((uint8_t)(A2F_PRO_REG_DIRTY0 + b));
+    }
+    rreg(A2F_PRO_REG_MOVED0);
+    rreg(A2F_PRO_REG_MOVED1);
+    rreg(A2F_PRO_REG_MOVED2);
+    rreg(A2F_PRO_REG_MOVED3);
+    rreg(A2F_PRO_REG_DROPS0);
+    rreg(A2F_PRO_REG_RANGE0);
+    rreg(A2F_PRO_REG_HITS0);
+    rreg(A2F_PRO_REG_FIFO);
+}
+
+static void check_query(const char *what)
+{
+    uint32_t crc = 0u;
+    uint8_t dirty[A2F_PRO_DIRTY_REGS];
+    uint8_t reason = 0u;
+    int q = a2f_pro_query(&M, &crc, dirty, &reason);
+    snap_t s;
+
+    snapshot(&M, &s);
+    if (q == A2F_PRO_Q_READY) {
+        if (crc != s.crc || memcmp(dirty, s.dirty, sizeof(dirty)) != 0 ||
+            !(s.status & A2F_PRO_ST_READY)) {
+            fprintf(stderr, "check_query(%s): READY inconsistent\n", what);
+            gen_fail = 1;
+        }
+    } else if (q == A2F_PRO_Q_BUSY) {
+        if (!(s.status & A2F_PRO_ST_BUSY)) {
+            fprintf(stderr, "check_query(%s): BUSY inconsistent\n", what);
+            gen_fail = 1;
+        }
+    } else if (q == A2F_PRO_Q_INVALID) {
+        if (s.status & A2F_PRO_ST_VALID) {
+            fprintf(stderr, "check_query(%s): INVALID while VALID\n", what);
+            gen_fail = 1;
+        }
+    } else if (s.status & A2F_PRO_ST_ARMED) {
+        fprintf(stderr, "check_query(%s): NOTREADY while armed\n", what);
+        gen_fail = 1;
+    }
+    (void)reason;
+}
+
+static void print_dirty(FILE *f, const uint8_t d[A2F_PRO_DIRTY_REGS])
+{
+    int g;
+    /* MSB-first: one 64-char line loads into a 256-bit $readmemh word */
+    for (g = (int)A2F_PRO_DIRTY_REGS / 4 - 1; g >= 0; g--) {
+        unsigned w = ((unsigned)d[4 * g + 3] << 24) |
+                     ((unsigned)d[4 * g + 2] << 16) |
+                     ((unsigned)d[4 * g + 1] << 8) |
+                     (unsigned)d[4 * g];
+        fprintf(f, "%08x", w);
+    }
+    fprintf(f, "\n");
+}
+
+static void case_end(const char *name, int id)
+{
+    snap_t s;
+
+    /* Uniform full register readout: every case verifies the DIRTY and
+     * counter registers through the port (A2-1874 removed the direct
+     * dirty wire to drop the 256-way write decode). */
+    read_result_registers();
+    check_query(name);
+    snapshot(&M, &s);
+    if (id != ncase) {
+        fprintf(stderr, "case_end(%s): id %d != %d\n", name, id, ncase);
+        gen_fail = 1;
+    }
+    fprintf(exp_crc_f, "%08x\n", (unsigned)s.crc);
+    fprintf(exp_status_f, "%02x\n", s.status);
+    fprintf(exp_errcode_f, "%02x\n", s.errcode);
+    print_dirty(exp_dirty_f, s.dirty);
+    fprintf(exp_moved_f, "%08x\n", (unsigned)s.moved);
+    fprintf(exp_hits_f, "%08x\n", (unsigned)s.hits);
+    fprintf(exp_range_f, "%08x\n", (unsigned)s.range);
+    fprintf(exp_drops_f, "%08x\n", (unsigned)s.drops);
+    fprintf(exp_fifo_f, "%02x\n", s.fifo);
+    fprintf(exp_gen_f, "%02x\n", s.gen_lat);
+    fprintf(exp_id_f, "%02x\n", s.id_lat);
+    fprintf(exp_base_f, "%04x\n", s.base);
+    fprintf(exp_len_f, "%04x\n", s.len);
+    emit(OP_CASE, (uint32_t)id, 0u, 0u);
+    ncase++;
+}
+
+static uint8_t vec_byte(uint32_t i)
+{
+    return (uint8_t)(i * 7u + 3u);
+}
+
+static void case_ascending(unsigned n)
+{
+    char name[32];
+    uint32_t i;
+
+    snprintf(name, sizeof(name), "asc%u", n);
+    arm(0x4000u, (uint16_t)n, 0u, 0u);
+    for (i = 0u; i < n; i++) {
+        g_busw((uint16_t)(0x4000u + i), vec_byte(i));
+        g_adv();
+    }
+    case_end(name, ncase);
+}
+
+static void case_out_of_window(void)
+{
+    arm(0x4000u, 256u, 0u, 0u);
+    g_busw(0x3FFFu, 0xAAu);   /* below */
+    g_adv();
+    g_busw(0x4100u, 0xBBu);   /* above */
+    g_adv();
+    g_idle();                /* a bus read is not snooped */
+    g_busw(0x4000u, 0xCCu);  /* in window */
+    g_adv();
+    case_end("range", ncase);
+}
+
+static void case_stale_gen(void)
+{
+    arm(0x4000u, 256u, 7u, 9u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    g_busw(0x4001u, 2u);
+    g_adv();
+    wreg(A2F_PRO_REG_GEN, 8u); /* mid-stream generation change */
+    case_end("stale", ncase);
+    /* re-arm with the new generation: fresh result */
+    arm(0x4000u, 256u, 8u, 9u);
+    g_busw(0x4002u, 3u);
+    g_adv();
+    case_end("stale-rearmed", ncase);
+}
+
+static void case_bad_id(void)
+{
+    arm(0x4000u, 256u, 0u, 4u);
+    g_busw(0x4000u, 0x11u);
+    g_adv();
+    wreg(A2F_PRO_REG_IDTAG, 5u);
+    case_end("badid", ncase);
+    arm(0x4000u, 256u, 0u, 5u);
+    g_busw(0x4001u, 0x22u);
+    g_adv();
+    case_end("badid-rearmed", ncase);
+}
+
+static void case_window_moved(void)
+{
+    arm(0x4000u, 256u, 0u, 0u);
+    g_busw(0x4000u, 0x33u);
+    g_adv();
+    wreg(A2F_PRO_REG_LEN_HI, 2u); /* 256 -> 512 while armed */
+    case_end("moved", ncase);
+    arm(0x4000u, 512u, 0u, 0u);
+    g_busw(0x40FFu, 0x44u);
+    g_adv();
+    case_end("moved-rearmed", ncase);
+}
+
+static void case_overflow(void)
+{
+    int i;
+    arm(0x4000u, 256u, 0u, 0u);
+    for (i = 0; i < 17; i++) {
+        g_busw((uint16_t)(0x4000u + i), (uint8_t)i);
+    }
+    case_end("overflow", ncase);
+    for (i = 0; i < 16; i++) {
+        g_adv();
+    }
+    case_end("overflow-drained", ncase);
+    arm(0x4000u, 256u, 1u, 0u);
+    case_end("overflow-rearmed", ncase);
+}
+
+static void case_reorder(void)
+{
+    static const uint16_t addr[5] = { 0x4002u, 0x4000u, 0x4003u, 0x4001u,
+                                      0x4001u };
+    static const uint8_t val[5] = { 0x12u, 0x10u, 0x13u, 0x11u, 0x11u };
+    uint32_t expect;
+    int i;
+
+    arm(0x4000u, 256u, 0u, 0u);
+    for (i = 0; i < 5; i++) {
+        g_busw(addr[i], val[i]);
+        g_adv();
+    }
+    expect = a2f_pro_crc32(val, 5u);
+    if (((M.crc_state ^ 0xFFFFFFFFu)) != expect) {
+        fprintf(stderr, "reorder: model crc %08x != oracle %08x\n",
+                (unsigned)(M.crc_state ^ 0xFFFFFFFFu), (unsigned)expect);
+        gen_fail = 1;
+    }
+    case_end("reorder", ncase);
+}
+
+static void case_seed_multi(void)
+{
+    uint8_t part0[100], part1[200], combined[300];
+    uint32_t crc0;
+    int i;
+
+    for (i = 0; i < 100; i++) {
+        part0[i] = (uint8_t)(i & 0x3Fu);
+    }
+    for (i = 0; i < 200; i++) {
+        part1[i] = (uint8_t)(0x80u + i);
+    }
+    arm(0x4000u, 100u, 0u, 0u);
+    for (i = 0; i < 100; i++) {
+        g_busw((uint16_t)(0x4000u + i), part0[i]);
+        g_adv();
+    }
+    crc0 = M.crc_state ^ 0xFFFFFFFFu;
+    if (crc0 != a2f_pro_crc32(part0, 100u)) {
+        fprintf(stderr, "seed_multi: window 0 crc mismatch\n");
+        gen_fail = 1;
+    }
+    case_end("seed-window0", ncase);
+    set_seed(crc0 ^ 0xFFFFFFFFu);
+    arm(0x4100u, 200u, 0u, 0u);
+    for (i = 0; i < 200; i++) {
+        g_busw((uint16_t)(0x4100u + i), part1[i]);
+        g_adv();
+    }
+    memcpy(combined, part0, 100u);
+    memcpy(combined + 100u, part1, 200u);
+    if ((M.crc_state ^ 0xFFFFFFFFu) != a2f_pro_crc32(combined, 300u)) {
+        fprintf(stderr, "seed_multi: joined crc mismatch\n");
+        gen_fail = 1;
+    }
+    case_end("seed-window1", ncase);
+}
+
+static void case_burst_reads(void)
+{
+    int k;
+
+    arm(0x4000u, 64u, 0u, 0u);
+    g_busw(0x4000u, 0x42u);
+    g_adv();
+    /* CRC + DIRTY burst with auto-increment (one index write each) */
+    g_portw(A2F_PRO_EXT_IDX, A2F_PRO_REG_CRC0 | 0x80u);
+    for (k = 0; k < 8; k++) {
+        g_portr(A2F_PRO_EXT_DATA);
+    }
+    g_portw(A2F_PRO_EXT_IDX, A2F_PRO_REG_DIRTY0 | 0x80u);
+    for (k = 0; k < (int)A2F_PRO_DIRTY_REGS; k++) {
+        g_portr(A2F_PRO_EXT_DATA);
+    }
+    case_end("burst", ncase);
+}
+
+static void case_disarm(void)
+{
+    arm(0x4000u, 128u, 0u, 0u);
+    g_busw(0x4000u, 0x5Au);
+    g_adv();
+    case_end("armed", ncase);
+    wreg(A2F_PRO_REG_CTRL, A2F_PRO_CTRL_DISARM);
+    case_end("disarmed", ncase);
+    arm(0x4000u, 128u, 0u, 0u);
+    case_end("rearmed", ncase);
+}
+
+static void case_busy_ready(void)
+{
+    arm(0x4000u, 256u, 0u, 0u);
+    g_busw(0x4000u, 1u);
+    g_busw(0x4001u, 2u);
+    g_busw(0x4002u, 3u);
+    case_end("busy3", ncase);
+    g_adv();
+    case_end("busy2", ncase);
+    g_adv();
+    g_adv();
+    case_end("ready", ncase);
+}
+
+static int open_outputs(const char *dir)
+{
+    char path[512];
+
+    snprintf(path, sizeof(path), "%s/stim.hex", dir);
+    stim_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_crc.hex", dir);
+    exp_crc_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_status.hex", dir);
+    exp_status_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_errcode.hex", dir);
+    exp_errcode_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_dirty.hex", dir);
+    exp_dirty_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_moved.hex", dir);
+    exp_moved_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_hits.hex", dir);
+    exp_hits_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_range.hex", dir);
+    exp_range_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_drops.hex", dir);
+    exp_drops_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_fifo.hex", dir);
+    exp_fifo_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_gen.hex", dir);
+    exp_gen_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_id.hex", dir);
+    exp_id_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_base.hex", dir);
+    exp_base_f = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/exp_len.hex", dir);
+    exp_len_f = fopen(path, "w");
+    if (stim_f == NULL || exp_crc_f == NULL || exp_status_f == NULL ||
+        exp_errcode_f == NULL || exp_dirty_f == NULL || exp_moved_f == NULL ||
+        exp_hits_f == NULL || exp_range_f == NULL || exp_drops_f == NULL ||
+        exp_fifo_f == NULL || exp_gen_f == NULL || exp_id_f == NULL ||
+        exp_base_f == NULL || exp_len_f == NULL) {
+        fprintf(stderr, "gen_proactive_vectors: cannot write %s\n", dir);
+        return 1;
+    }
+    return 0;
+}
+
+static void close_outputs(void)
+{
+    fclose(stim_f);
+    fclose(exp_crc_f);
+    fclose(exp_status_f);
+    fclose(exp_errcode_f);
+    fclose(exp_dirty_f);
+    fclose(exp_moved_f);
+    fclose(exp_hits_f);
+    fclose(exp_range_f);
+    fclose(exp_drops_f);
+    fclose(exp_fifo_f);
+    fclose(exp_gen_f);
+    fclose(exp_id_f);
+    fclose(exp_base_f);
+    fclose(exp_len_f);
+}
+
+static int generate(const char *dir)
+{
+    nstim = 0u;
+    ncase = 0;
+    gen_fail = 0;
+    if (open_outputs(dir) != 0) {
+        return 1;
+    }
+
+    /* One power-on state, like the RTL: the tape is a single run. */
+    (void)a2f_pro_init(&M, NULL);
+
+    case_ascending(256u);
+    case_ascending(2048u);
+    case_ascending(16384u);
+    case_out_of_window();
+    case_stale_gen();
+    case_bad_id();
+    case_window_moved();
+    case_overflow();
+    case_reorder();
+    case_seed_multi();
+    case_burst_reads();
+    case_disarm();
+    case_busy_ready();
+
+    emit(OP_END, (uint32_t)ncase, 0u, 0u);
+    close_outputs();
+
+    printf("gen_proactive_vectors: %d cases, %u stimuli -> %s\n", ncase,
+           nstim, dir);
+    if (gen_fail != 0) {
+        fprintf(stderr, "gen_proactive_vectors: model self-checks failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* --heldout: deterministic held-out bus trace (A2-1885)               */
+/* ------------------------------------------------------------------ */
+
+/* An independent LCG, chosen so the trace shares no structure with the
+ * golden cases: ~80% in-window writes with one drain each, ~20%
+ * out-of-window, and every 700th event a 3-write burst (pipeline
+ * occupancy > 1) followed by three drains. */
+static uint32_t h_lcg;
+
+static uint32_t hrand(void)
+{
+    h_lcg = h_lcg * 1103515245u + 12345u;
+    return h_lcg >> 8;
+}
+
+static int generate_heldout(const char *dir)
+{
+    unsigned i;
+    unsigned inwin = 0u;
+    unsigned out = 0u;
+    unsigned bursts = 0u;
+
+    nstim = 0u;
+    ncase = 0;
+    gen_fail = 0;
+    if (open_outputs(dir) != 0) {
+        return 1;
+    }
+    h_lcg = 0x1885u;
+    (void)a2f_pro_init(&M, NULL);
+    arm(0x4000u, 0x4000u, 1u, 0x85u);
+
+    for (i = 0u; i < 4096u; i++) {
+        if (i != 0u && (i % 700u) == 0u) {
+            int k;
+            bursts++;
+            for (k = 0; k < 3; k++) {
+                uint32_t r = hrand();
+                g_busw((uint16_t)(0x4000u + (r % 0x4000u)),
+                       (uint8_t)(r >> 16));
+            }
+            inwin += 3u;
+            g_adv();
+            g_adv();
+            g_adv();
+            continue;
+        }
+        {
+            uint32_t r = hrand();
+            if ((r % 5u) == 0u) {
+                uint16_t a = (r & 1u) ? (uint16_t)(0x3F00u + (r % 0x100u))
+                                      : (uint16_t)(0x8000u + (r % 0x2000u));
+                g_busw(a, (uint8_t)(r >> 8));
+                out++;
+            } else {
+                g_busw((uint16_t)(0x4000u + (r % 0x4000u)),
+                       (uint8_t)(r >> 8));
+                inwin++;
+            }
+        }
+        g_adv();
+    }
+    case_end("heldout", 0);
+    emit(OP_END, (uint32_t)ncase, 0u, 0u);
+    close_outputs();
+
+    printf("gen_proactive_vectors --heldout: events=4096 inwin=%u out=%u "
+           "bursts=%u stimuli=%u -> %s\n", inwin, out, bursts, nstim, dir);
+    if (gen_fail != 0) {
+        fprintf(stderr, "gen_proactive_vectors: held-out self-checks "
+                        "failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* --check replay                                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t crc;
+    uint32_t moved, hits, range, drops;
+    uint8_t status, errcode, fifo, gen, id;
+    uint16_t base, len;
+    uint8_t dirty[A2F_PRO_DIRTY_REGS];
+    int got;
+} expect_t;
+
+static expect_t EXP[MAX_CASES];
+
+static int load_file(const char *dir, const char *name, FILE **out)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    *out = fopen(path, "r");
+    if (*out == NULL) {
+        fprintf(stderr, "check: cannot open %s\n", path);
+        return -1;
+    }
+    return 0;
+}
+
+/* One 64-hex-char dirty line = 8 groups of 8 hex digits, MSB first. */
+static int check_load(const char *dir, int *n_out)
+{
+    FILE *f;
+    unsigned v;
+    int n = 0;
+
+    memset(EXP, 0, sizeof(EXP));
+    if (load_file(dir, "exp_status.hex", &f) != 0) return -1;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].status = (uint8_t)v, n++;
+    fclose(f);
+    *n_out = n;
+    if (load_file(dir, "exp_errcode.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].errcode = (uint8_t)v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_crc.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].crc = v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_moved.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].moved = v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_hits.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].hits = v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_range.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].range = v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_drops.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].drops = v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_fifo.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].fifo = (uint8_t)v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_gen.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].gen = (uint8_t)v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_id.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].id = (uint8_t)v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_base.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].base = (uint16_t)v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_len.hex", &f) != 0) return -1;
+    n = 0;
+    while (fscanf(f, "%x", &v) == 1 && n < MAX_CASES) EXP[n].len = (uint16_t)v, n++;
+    fclose(f);
+    if (load_file(dir, "exp_dirty.hex", &f) != 0) return -1;
+    n = 0;
+    while (n < MAX_CASES) {
+        unsigned g[8];
+        int k;
+        if (fscanf(f, "%8x%8x%8x%8x%8x%8x%8x%8x", &g[0], &g[1], &g[2],
+                   &g[3], &g[4], &g[5], &g[6], &g[7]) != 8) {
+            break;
+        }
+        for (k = 0; k < 8; k++) {
+            unsigned w = g[k];
+            int base_byte = 28 - 4 * k;
+            EXP[n].dirty[base_byte + 3] = (uint8_t)(w >> 24);
+            EXP[n].dirty[base_byte + 2] = (uint8_t)(w >> 16);
+            EXP[n].dirty[base_byte + 1] = (uint8_t)(w >> 8);
+            EXP[n].dirty[base_byte + 0] = (uint8_t)w;
+        }
+        n++;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int check(const char *dir)
+{
+    char path[512];
+    FILE *f;
+    int fails = 0;
+    int total = 0;
+    unsigned long long w;
+    int k = 0;
+
+    if (check_load(dir, &total) != 0) {
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s/stim.hex", dir);
+    f = fopen(path, "r");
+    if (f == NULL) {
+        fprintf(stderr, "check: cannot open %s\n", path);
+        return 1;
+    }
+    (void)a2f_pro_init(&M, NULL); /* power-on: seed 0xFFFFFFFF, unarmed */
+    while (fscanf(f, "%llx", &w) == 1) {
+        uint32_t op = (uint32_t)(w >> 32);
+        uint32_t a = (uint32_t)((w >> 16) & 0xFFFFu);
+        uint32_t c = (uint32_t)(w & 0xFFu);
+        switch (op) {
+        case OP_IDLE:
+            break;
+        case OP_PORTW:
+            (void)a2f_pro_port_write(&M, (uint8_t)a, (uint8_t)c);
+            break;
+        case OP_BUSW:
+            (void)a2f_pro_bus_write(&M, (uint16_t)a, (uint8_t)c,
+                                    A2F_PRO_FLAG_WRITE);
+            break;
+        case OP_ADV:
+            (void)a2f_pro_cycle(&M);
+            break;
+        case OP_PORTR: {
+            uint8_t v = 0u;
+            (void)a2f_pro_port_read(&M, (uint8_t)a, &v);
+            if (v != (uint8_t)c) {
+                fprintf(stderr, "check: port read %02x -> %02x, expected "
+                                "%02x\n", a, v, c);
+                fails++;
+            }
+            break;
+        }
+        case OP_CASE: {
+            snap_t s;
+            int bad = 0;
+            if (k >= MAX_CASES || k >= total) {
+                fprintf(stderr, "check: more cases than expected files\n");
+                fails++;
+                k++;
+                break;
+            }
+            snapshot(&M, &s);
+            bad = (s.crc != EXP[k].crc) || (s.status != EXP[k].status) ||
+                  (s.errcode != EXP[k].errcode) || (s.fifo != EXP[k].fifo) ||
+                  (s.gen_lat != EXP[k].gen) || (s.id_lat != EXP[k].id) ||
+                  (s.base != EXP[k].base) || (s.len != EXP[k].len) ||
+                  (s.moved != EXP[k].moved) || (s.hits != EXP[k].hits) ||
+                  (s.range != EXP[k].range) || (s.drops != EXP[k].drops) ||
+                  (memcmp(s.dirty, EXP[k].dirty, sizeof(s.dirty)) != 0);
+            if (bad) {
+                fprintf(stderr, "check: case %d mismatch (crc %08x/%08x "
+                                "status %02x/%02x)\n", k, s.crc,
+                        EXP[k].crc, s.status, EXP[k].status);
+                fails++;
+            }
+            k++;
+            break;
+        }
+        case OP_END:
+            break;
+        default:
+            fprintf(stderr, "check: unknown op %u\n", op);
+            fails++;
+            break;
+        }
+    }
+    fclose(f);
+    printf("gen_proactive_vectors --check: %d cases replayed, %d failures\n",
+           k, fails);
+    return fails == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    const char *dir = "build/proactive-vectors";
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) {
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "--check") == 0 && i + 1 < argc) {
+            dir = argv[++i];
+            return check(dir);
+        } else if (strcmp(argv[i], "--heldout") == 0 && i + 1 < argc) {
+            dir = argv[++i];
+            return generate_heldout(dir);
+        } else {
+            fprintf(stderr, "usage: %s --out-dir DIR | --check DIR | --heldout DIR\n",
+                    argv[0]);
+            return 2;
+        }
+    }
+    return generate(dir);
+}
