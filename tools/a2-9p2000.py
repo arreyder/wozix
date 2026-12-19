@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""Host-side 9P2000 codec + minimal in-memory/loopback file server.
+
+Pure-host library for Apple II Lab experiments (A2-2082). Implements the
+wire format from Plan 9's 9P2000 protocol (little-endian):
+
+    size[4] type[1] tag[2] payload...
+
+Strings are length-prefixed (2 bytes, no NUL). Qids are 13 bytes
+(vers[4] path[8] type[1]). Stats follow the Rstat/Twstat layout.
+
+Scope: Tversion/Rversion, Tattach/Rattach, Twalk/Rwalk, Topen/Ropen,
+Tcreate/Rcreate, Tread/Rread, Twrite/Rwrite, Tclunk/Rclunk,
+Tremove/Rremove, Tstat/Rstat, Twstat/Rwstat, Tflush/Rflush, Rerror.
+
+The server is in-memory only (a small directory tree). Transports:
+direct in-process dispatch (loopback) and a loopback-only TCP server
+(127.0.0.1) for socket-level tests. No guest, no external network.
+
+Run tests:  python3 tools/test-a2-9p2000.py
+"""
+from __future__ import annotations
+
+import socket
+import struct
+import threading
+import time
+from dataclasses import dataclass, field
+
+__all__ = [
+    "NinePError", "ProtocolError", "Qid", "Stat", "Message",
+    "encode_message", "decode_message", "pack_str", "pack_qid", "pack_stat",
+    "InMemoryServer", "LoopbackClient", "serve_tcp_loopback",
+    "MESSAGES", "NOTAG", "NOFID", "QTDIR", "QTFILE",
+]
+
+NOTAG = 0xFFFF
+NOFID = 0xFFFFFFFF
+
+QTDIR = 0x80
+QTFILE = 0x00
+
+# message types
+MESSAGES = {
+    "Tversion": 100, "Rversion": 101, "Tauth": 102, "Rauth": 103,
+    "Tattach": 104, "Rattach": 105, "Terror": 106, "Rerror": 107,
+    "Tflush": 108, "Rflush": 109, "Twalk": 110, "Rwalk": 111,
+    "Topen": 112, "Ropen": 113, "Tcreate": 114, "Rcreate": 115,
+    "Tread": 116, "Rread": 117, "Twrite": 118, "Rwrite": 119,
+    "Tclunk": 120, "Rclunk": 121, "Tremove": 122, "Rremove": 123,
+    "Tstat": 124, "Rstat": 125, "Twstat": 126, "Rwstat": 127,
+}
+BY_TYPE = {v: k for k, v in MESSAGES.items()}
+
+# open modes (low 2 bits access; OTRUNC=0x10, ORCLOSE=0x40)
+OREAD, OWRITE, ORDWR, OEXEC = 0, 1, 2, 3
+OTRUNC, ORCLOSE = 0x10, 0x40
+
+DMDIR = 0x80000000
+DMAPPEND = 0x40000000
+DMEXCL = 0x20000000
+DMMOUNT = 0x10000000
+DMAUTH = 0x08000000
+DMSYMLINK = 0x02000000
+
+MAX_MSG = 1 << 20
+
+
+class NinePError(Exception):
+    """An Rerror from the peer (or raised locally as one)."""
+
+
+class ProtocolError(ValueError):
+    """Malformed wire bytes."""
+
+
+@dataclass
+class Qid:
+    vers: int = 0
+    path: int = 0
+    qtype: int = 0
+
+    def pack(self) -> bytes:
+        return struct.pack("<IQB", self.vers & 0xFFFFFFFF, self.path, self.qtype & 0xFF)
+
+    @staticmethod
+    def unpack(buf: bytes, off: int) -> tuple["Qid", int]:
+        if off + 13 > len(buf):
+            raise ProtocolError("truncated qid")
+        vers, path, qtype = struct.unpack_from("<IQB", buf, off)
+        return Qid(vers, path, qtype), off + 13
+
+    @property
+    def is_dir(self) -> bool:
+        return bool(self.qtype & QTDIR)
+
+
+def pack_str(s: str | bytes) -> bytes:
+    b = s.encode("utf-8", "surrogateescape") if isinstance(s, str) else bytes(s)
+    if len(b) > 0xFFFF:
+        raise ProtocolError("string too long")
+    return struct.pack("<H", len(b)) + b
+
+
+def _get_str(buf: bytes, off: int) -> tuple[str, int]:
+    if off + 2 > len(buf):
+        raise ProtocolError("truncated string length")
+    (n,) = struct.unpack_from("<H", buf, off)
+    off += 2
+    if off + n > len(buf):
+        raise ProtocolError("truncated string")
+    return buf[off:off + n].decode("utf-8", "surrogateescape"), off + n
+
+
+@dataclass
+class Stat:
+    type_: int = 0
+    dev: int = 0
+    qid: Qid = field(default_factory=Qid)
+    mode: int = 0
+    atime: int = 0
+    mtime: int = 0
+    length: int = 0
+    name: str = ""
+    uid: str = ""
+    gid: str = ""
+    muid: str = ""
+
+    def pack(self) -> bytes:
+        body = struct.pack("<HI", self.type_ & 0xFFFF, self.dev & 0xFFFFFFFF)
+        body += self.qid.pack()
+        body += struct.pack("<IIIQ", self.mode & 0xFFFFFFFF, self.atime & 0xFFFFFFFF,
+                            self.mtime & 0xFFFFFFFF, self.length)
+        body += pack_str(self.name) + pack_str(self.uid) + pack_str(self.gid) + pack_str(self.muid)
+        return struct.pack("<H", len(body)) + body  # size excludes itself
+
+    @staticmethod
+    def unpack(buf: bytes, off: int) -> tuple["Stat", int]:
+        if off + 2 > len(buf):
+            raise ProtocolError("truncated stat size")
+        (sz,) = struct.unpack_from("<H", buf, off)
+        end = off + 2 + sz
+        if end > len(buf):
+            raise ProtocolError("truncated stat")
+        p = off + 2
+        type_, dev = struct.unpack_from("<HI", buf, p); p += 6
+        qid, p = Qid.unpack(buf, p)
+        mode, atime, mtime, length = struct.unpack_from("<IIIQ", buf, p); p += 20
+        name, p = _get_str(buf, p)
+        uid, p = _get_str(buf, p)
+        gid, p = _get_str(buf, p)
+        muid, p = _get_str(buf, p)
+        if p != end:
+            raise ProtocolError(f"stat size mismatch: consumed {p-off} of {end-off}")
+        return Stat(type_, dev, qid, mode, atime, mtime, length, name, uid, gid, muid), end
+
+
+def pack_qid(q: Qid) -> bytes:
+    return q.pack()
+
+
+@dataclass
+class Message:
+    """A decoded 9P2000 message. `fields` holds type-specific values."""
+    type_name: str
+    tag: int
+    fields: dict = field(default_factory=dict)
+    raw: bytes = b""
+
+    @property
+    def type_id(self) -> int:
+        return MESSAGES[self.type_name]
+
+
+def encode_message(type_name: str, tag: int, **kw) -> bytes:
+    """Encode a message. Keyword args are per-type (see decode)."""
+    tid = MESSAGES[type_name]
+    p = b""
+    u32 = lambda v: struct.pack("<I", v & 0xFFFFFFFF)
+    u64 = lambda v: struct.pack("<Q", v)
+    if type_name in ("Tversion", "Rversion"):
+        p = u32(kw["msize"]) + pack_str(kw["version"])
+    elif type_name == "Tauth":
+        p = u32(kw["afid"]) + pack_str(kw["uname"]) + pack_str(kw["aname"])
+    elif type_name == "Rauth":
+        p = kw["aqid"].pack()
+    elif type_name == "Tattach":
+        p = u32(kw["fid"]) + u32(kw.get("afid", NOFID)) + pack_str(kw["uname"]) + pack_str(kw["aname"])
+    elif type_name == "Rattach":
+        p = kw["qid"].pack()
+    elif type_name in ("Rerror", "Terror"):
+        p = pack_str(kw["ename"])
+    elif type_name == "Tflush":
+        p = struct.pack("<H", kw["oldtag"])
+    elif type_name == "Rflush":
+        p = b""
+    elif type_name == "Twalk":
+        names = kw.get("wnames", [])
+        p = u32(kw["fid"]) + u32(kw["newfid"]) + struct.pack("<H", len(names))
+        for n in names:
+            p += pack_str(n)
+    elif type_name == "Rwalk":
+        qids = kw.get("wqlids", [])
+        p = struct.pack("<H", len(qids)) + b"".join(q.pack() for q in qids)
+    elif type_name == "Topen":
+        p = u32(kw["fid"]) + bytes([kw["mode"] & 0xFF])
+    elif type_name in ("Ropen", "Rcreate"):
+        p = kw["qid"].pack() + u32(kw["iounit"])
+    elif type_name == "Tcreate":
+        p = u32(kw["fid"]) + pack_str(kw["name"]) + u32(kw["perm"]) + bytes([kw["mode"] & 0xFF])
+    elif type_name == "Tread":
+        p = u32(kw["fid"]) + u64(kw["offset"]) + u32(kw["count"])
+    elif type_name == "Rread":
+        data = bytes(kw["data"])
+        p = u32(len(data)) + data
+    elif type_name == "Twrite":
+        data = bytes(kw["data"])
+        p = u32(kw["fid"]) + u64(kw["offset"]) + u32(len(data)) + data
+    elif type_name == "Rwrite":
+        p = u32(kw["count"])
+    elif type_name in ("Tclunk", "Tremove", "Tstat"):
+        p = u32(kw["fid"])
+    elif type_name in ("Rclunk", "Rremove", "Rwstat"):
+        p = b""
+    elif type_name == "Rstat":
+        p = kw["stat"].pack()
+    elif type_name == "Twstat":
+        p = u32(kw["fid"]) + kw["stat"].pack()
+    else:
+        raise ProtocolError(f"unknown message type {type_name}")
+    total = 4 + 1 + 2 + len(p)
+    return struct.pack("<IBH", total, tid, tag) + p
+
+
+def _need(buf: bytes, off: int, n: int) -> None:
+    if off + n > len(buf):
+        raise ProtocolError("truncated message")
+
+
+def decode_message(raw: bytes) -> Message:
+    if len(raw) < 7:
+        raise ProtocolError("message shorter than size+type+tag")
+    size, tid, tag = struct.unpack_from("<IBH", raw, 0)
+    if size != len(raw):
+        raise ProtocolError(f"size field {size} != actual {len(raw)}")
+    if size < 7 or size > MAX_MSG:
+        raise ProtocolError(f"bad size {size}")
+    name = BY_TYPE.get(tid)
+    if name is None:
+        raise ProtocolError(f"unknown type id {tid}")
+    buf, off, f = raw, 7, {}
+    def get_u32():
+        nonlocal off
+        _need(buf, off, 4); v = struct.unpack_from("<I", buf, off)[0]; off += 4; return v
+    def get_u64():
+        nonlocal off
+        _need(buf, off, 8); v = struct.unpack_from("<Q", buf, off)[0]; off += 8; return v
+    def get_u16():
+        nonlocal off
+        _need(buf, off, 2); v = struct.unpack_from("<H", buf, off)[0]; off += 2; return v
+    def get_str():
+        nonlocal off
+        s, off = _get_str(buf, off); return s
+    def get_qid():
+        nonlocal off
+        q, off = Qid.unpack(buf, off); return q
+    def get_byte():
+        nonlocal off
+        _need(buf, off, 1); v = buf[off]; off += 1; return v
+    if name in ("Tversion", "Rversion"):
+        f["msize"] = get_u32(); f["version"] = get_str()
+    elif name == "Tauth":
+        f["afid"] = get_u32(); f["uname"] = get_str(); f["aname"] = get_str()
+    elif name == "Rauth":
+        f["aqid"] = get_qid()
+    elif name == "Tattach":
+        f["fid"] = get_u32(); f["afid"] = get_u32(); f["uname"] = get_str(); f["aname"] = get_str()
+    elif name == "Rattach":
+        f["qid"] = get_qid()
+    elif name in ("Rerror", "Terror"):
+        f["ename"] = get_str()
+    elif name == "Tflush":
+        f["oldtag"] = get_u16()
+    elif name == "Rflush":
+        pass
+    elif name == "Twalk":
+        f["fid"] = get_u32(); f["newfid"] = get_u32()
+        n = get_u16(); f["wnames"] = [get_str() for _ in range(n)]
+    elif name == "Rwalk":
+        n = get_u16(); f["wqlids"] = [get_qid() for _ in range(n)]
+    elif name == "Topen":
+        f["fid"] = get_u32(); f["mode"] = get_byte()
+    elif name in ("Ropen", "Rcreate"):
+        f["qid"] = get_qid(); f["iounit"] = get_u32()
+    elif name == "Tcreate":
+        f["fid"] = get_u32(); f["name"] = get_str(); f["perm"] = get_u32(); f["mode"] = get_byte()
+    elif name == "Tread":
+        f["fid"] = get_u32(); f["offset"] = get_u64(); f["count"] = get_u32()
+    elif name == "Rread":
+        cnt = get_u32(); _need(buf, off, cnt); f["data"] = bytes(buf[off:off+cnt]); off += cnt
+        if cnt != len(f["data"]):
+            raise ProtocolError("Rread count mismatch")
+    elif name == "Twrite":
+        f["fid"] = get_u32(); f["offset"] = get_u64(); cnt = get_u32()
+        _need(buf, off, cnt); f["data"] = bytes(buf[off:off+cnt]); off += cnt
+    elif name == "Rwrite":
+        f["count"] = get_u32()
+    elif name in ("Tclunk", "Tremove", "Tstat"):
+        f["fid"] = get_u32()
+    elif name in ("Rclunk", "Rremove", "Rwstat"):
+        pass
+    elif name == "Rstat":
+        f["stat"], off = Stat.unpack(buf, off)
+    elif name == "Twstat":
+        f["fid"] = get_u32(); f["stat"], off = Stat.unpack(buf, off)
+    if off != len(buf):
+        raise ProtocolError(f"trailing bytes: consumed {off} of {len(buf)}")
+    return Message(name, tag, f, raw)
+
+
+# ---------------------------------------------------------------------------
+# In-memory file server
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _Node:
+    name: str
+    is_dir: bool
+    data: bytearray = field(default_factory=bytearray)
+    children: dict = field(default_factory=dict)
+    parent: object = None
+    qpath: int = 0
+    vers: int = 0
+    mode: int = 0
+    atime: int = 0
+    mtime: int = 0
+
+    @property
+    def qid(self) -> Qid:
+        return Qid(self.vers, self.qpath, QTDIR if self.is_dir else 0)
+
+    def stat(self, type_=0, dev=0) -> Stat:
+        return Stat(type_, dev, self.qid, self.mode, self.atime, self.mtime,
+                    0 if self.is_dir else len(self.data), self.name,
+                    "none", "none", "none")
+
+
+@dataclass
+class _Fid:
+    node: _Node
+    mode: int | None = None  # None = not open
+
+
+class InMemoryServer:
+    """Minimal 9P2000 server over an in-memory tree. Dispatch is pure."""
+
+    def __init__(self, msize: int = 65536):
+        self.msize = msize
+        self._next_qpath = 1
+        now = int(time.time())
+        self.root = self._node("", True, mode=DMDIR | 0o755, now=now)
+        self.root.parent = self.root
+        self.fids: dict[int, _Fid] = {}
+        self._lock = threading.Lock()
+
+    def _node(self, name, is_dir, mode=0o644, now=None):
+        n = _Node(name, is_dir, mode=(DMDIR | mode) if is_dir else mode,
+                  qpath=self._next_qpath, atime=now or int(time.time()),
+                  mtime=now or int(time.time()))
+        self._next_qpath += 1
+        return n
+
+    # -- helpers used by tests / embedding code ---------------------------
+    def add_dir(self, path: str) -> _Node:
+        """Create a directory path like 'a/b' (parents must exist)."""
+        node = self.root
+        for part in path.split("/"):
+            if not part:
+                continue
+            child = node.children.get(part)
+            if child is None:
+                child = self._node(part, True, 0o755)
+                child.parent = node
+                node.children[part] = child
+            node = child
+        return node
+
+    def add_file(self, path: str, data: bytes) -> _Node:
+        parent_name, _, name = path.rpartition("/")
+        parent = self.add_dir(parent_name) if parent_name else self.root
+        node = self._node(name, False)
+        node.data = bytearray(data)
+        node.parent = parent
+        parent.children[name] = node
+        return node
+
+    def read_file(self, path: str) -> bytes:
+        node = self.root
+        for part in path.split("/"):
+            if part:
+                node = node.children[part]
+        return bytes(node.data)
+
+    # -- dispatch ----------------------------------------------------------
+    def handle(self, raw: bytes) -> bytes | None:
+        """Process one message; return reply bytes or None on bad input
+        that cannot be tagged (short/bad-size frames)."""
+        try:
+            msg = decode_message(raw)
+        except ProtocolError:
+            return None
+        with self._lock:
+            try:
+                return self._dispatch(msg)
+            except NinePError as e:
+                return encode_message("Rerror", msg.tag, ename=str(e))
+
+    def _fid(self, fid: int) -> _Fid:
+        f = self.fids.get(fid)
+        if f is None:
+            raise NinePError("fid not found")
+        return f
+
+    def _dispatch(self, m: Message) -> bytes:
+        t, f = m.type_name, m.fields
+        if t == "Tversion":
+            ver = f["version"]
+            if ver != "9P2000":
+                # No common version: reply with our version per spec.
+                return encode_message("Rversion", m.tag, msize=self.msize, version="9P2000")
+            self.msize = min(self.msize, f["msize"])
+            return encode_message("Rversion", m.tag, msize=self.msize, version="9P2000")
+        if t == "Tattach":
+            if f["fid"] in self.fids:
+                raise NinePError("fid already in use")
+            self.fids[f["fid"]] = _Fid(self.root)
+            return encode_message("Rattach", m.tag, qid=self.root.qid)
+        if t == "Tauth":
+            raise NinePError("authentication not required")
+        if t == "Twalk":
+            return self._walk(m)
+        if t == "Topen":
+            return self._open(m)
+        if t == "Tcreate":
+            return self._create(m)
+        if t == "Tread":
+            fo = self._fid(f["fid"])
+            if fo.mode is None:
+                raise NinePError("fid not open")
+            if fo.node.is_dir:
+                names = sorted(fo.node.children)
+                blob = b"".join(
+                    _Dirent(fo.node.children[n]).pack() for n in names)
+                # Directory reads are offset-based over the packed blob.
+                off, cnt = f["offset"], f["count"]
+                data = blob[off:off + cnt] if off < len(blob) else b""
+                return encode_message("Rread", m.tag, data=data)
+            if (fo.mode & 3) == OWRITE:
+                raise NinePError("permission denied")
+            off, cnt = f["offset"], f["count"]
+            data = bytes(fo.node.data[off:off + cnt])
+            return encode_message("Rread", m.tag, data=data)
+        if t == "Twrite":
+            fo = self._fid(f["fid"])
+            if fo.mode is None:
+                raise NinePError("fid not open")
+            if fo.node.is_dir:
+                raise NinePError("is a directory")
+            if (fo.mode & 3) == OREAD:
+                raise NinePError("permission denied")
+            data = f["data"]; off = f["offset"]
+            end = off + len(data)
+            if end > len(fo.node.data):
+                fo.node.data.extend(b"\x00" * (end - len(fo.node.data)))
+            fo.node.data[off:end] = data
+            fo.node.mtime = int(time.time())
+            return encode_message("Rwrite", m.tag, count=len(data))
+        if t == "Tclunk":
+            self._fid(f["fid"]); del self.fids[f["fid"]]
+            return encode_message("Rclunk", m.tag)
+        if t == "Tremove":
+            fo = self._fid(f["fid"])
+            node = fo.node
+            if node is self.root:
+                raise NinePError("cannot remove root")
+            node.parent.children.pop(node.name, None)
+            del self.fids[f["fid"]]
+            return encode_message("Rremove", m.tag)
+        if t == "Tstat":
+            fo = self._fid(f["fid"])
+            return encode_message("Rstat", m.tag, stat=fo.node.stat())
+        if t == "Twstat":
+            fo = self._fid(f["fid"]); st = f["stat"]
+            # Only length (truncate) and mode are honoured; rest ignored.
+            if st.length != 0xFFFFFFFFFFFFFFFF and not fo.node.is_dir:
+                cur = fo.node.data
+                if st.length < len(cur):
+                    del cur[st.length:]
+                fo.node.data = cur
+            if st.mode != 0xFFFFFFFF:
+                fo.node.mode = st.mode
+            fo.node.mtime = int(time.time())
+            return encode_message("Rwstat", m.tag)
+        if t == "Tflush":
+            return encode_message("Rflush", m.tag)
+        raise NinePError(f"unimplemented message {t}")
+
+    def _walk(self, m: Message) -> bytes:
+        f = m.fields
+        src = self._fid(f["fid"])
+        node = src.node
+        qids: list[Qid] = []
+        for name in f["wnames"]:
+            if name in ("", "."):
+                qids.append(node.qid); continue
+            if name == "..":
+                node = node.parent or node
+                qids.append(node.qid); continue
+            if not node.is_dir:
+                break
+            child = node.children.get(name)
+            if child is None:
+                break
+            node = child
+            qids.append(node.qid)
+        if len(qids) == len(f["wnames"]):
+            # Success: clone into newfid.
+            if f["newfid"] != f["fid"]:
+                if f["newfid"] in self.fids:
+                    raise NinePError("fid already in use")
+                self.fids[f["newfid"]] = _Fid(node)
+        elif f["newfid"] != f["fid"] and len(qids) == 0 and f["wnames"]:
+            pass  # failed walk leaves newfid untouched (not created)
+        return encode_message("Rwalk", m.tag, wqlids=qids)
+
+    def _open(self, m: Message) -> bytes:
+        f = m.fields
+        fo = self._fid(f["fid"])
+        if fo.mode is not None:
+            raise NinePError("fid already open")
+        if not fo.node.is_dir and (f["mode"] & 3) == OEXEC:
+            raise NinePError("permission denied")
+        if not fo.node.is_dir and (f["mode"] & OTRUNC) and (f["mode"] & 3) != OREAD:
+            fo.node.data = bytearray()
+        fo.mode = f["mode"]
+        return encode_message("Ropen", m.tag, qid=fo.node.qid, iounit=0)
+
+    def _create(self, m: Message) -> bytes:
+        f = m.fields
+        fo = self._fid(f["fid"])
+        if not fo.node.is_dir:
+            raise NinePError("not a directory")
+        name = f["name"]
+        if "/" in name or name in ("", ".", ".."):
+            raise NinePError("invalid name")
+        if name in fo.node.children:
+            raise NinePError("file already exists")
+        is_dir = bool(f["perm"] & DMDIR)
+        node = self._node(name, is_dir, mode=f["perm"] & 0o7777)
+        node.parent = fo.node
+        fo.node.children[name] = node
+        fo.node = node
+        fo.mode = f["mode"]
+        return encode_message("Rcreate", m.tag, qid=node.qid, iounit=0)
+
+
+@dataclass
+class _Dirent:
+    node: _Node
+
+    def pack(self) -> bytes:
+        return self.node.stat().pack()
+
+
+# ---------------------------------------------------------------------------
+# Client (in-process loopback or socket)
+# ---------------------------------------------------------------------------
+
+class LoopbackClient:
+    """Client speaking to an InMemoryServer in-process (or via a
+    `send_raw(bytes)->bytes` transport callable)."""
+
+    def __init__(self, server: InMemoryServer | None = None, transport=None,
+                 msize: int = 65536):
+        if transport is None:
+            if server is None:
+                raise ValueError("need server or transport")
+            transport = server.handle
+        self._transport = transport
+        self.msize = msize
+        self._tag = 1
+        self.root_fid: int | None = None
+
+    def _call(self, type_name: str, **kw) -> Message:
+        tag = self._tag; self._tag = (self._tag + 1) % 0xFFFE + 1
+        reply_raw = self._transport(encode_message(type_name, tag, **kw))
+        if reply_raw is None:
+            raise NinePError("no reply (bad frame)")
+        m = decode_message(reply_raw)
+        if m.tag != tag:
+            raise ProtocolError(f"tag mismatch: sent {tag} got {m.tag}")
+        if m.type_name == "Rerror":
+            raise NinePError(m.fields["ename"])
+        return m
+
+    def version(self) -> tuple[int, str]:
+        m = self._call("Tversion", msize=self.msize, version="9P2000")
+        self.msize = m.fields["msize"]
+        return m.fields["msize"], m.fields["version"]
+
+    def attach(self, fid: int, uname="none", aname="") -> Qid:
+        m = self._call("Tattach", fid=fid, afid=NOFID, uname=uname, aname=aname)
+        self.root_fid = fid
+        return m.fields["qid"]
+
+    def walk(self, fid: int, newfid: int, names: list[str]) -> list[Qid]:
+        m = self._call("Twalk", fid=fid, newfid=newfid, wnames=list(names))
+        return m.fields["wqlids"]
+
+    def open(self, fid: int, mode: int = OREAD) -> Qid:
+        m = self._call("Topen", fid=fid, mode=mode)
+        return m.fields["qid"]
+
+    def create(self, fid: int, name: str, perm: int, mode: int = ORDWR) -> Qid:
+        m = self._call("Tcreate", fid=fid, name=name, perm=perm, mode=mode)
+        return m.fields["qid"]
+
+    def read(self, fid: int, offset: int, count: int) -> bytes:
+        m = self._call("Tread", fid=fid, offset=offset, count=count)
+        return m.fields["data"]
+
+    def read_all(self, fid: int, chunk: int = 8192) -> bytes:
+        out = bytearray(); off = 0
+        while True:
+            data = self.read(fid, off, chunk)
+            if not data:
+                return bytes(out)
+            out += data; off += len(data)
+
+    def write(self, fid: int, offset: int, data: bytes) -> int:
+        m = self._call("Twrite", fid=fid, offset=offset, data=data)
+        return m.fields["count"]
+
+    def clunk(self, fid: int) -> None:
+        self._call("Tclunk", fid=fid)
+
+    def remove(self, fid: int) -> None:
+        self._call("Tremove", fid=fid)
+
+    def stat(self, fid: int) -> Stat:
+        m = self._call("Tstat", fid=fid)
+        return m.fields["stat"]
+
+    def wstat(self, fid: int, stat: Stat) -> None:
+        self._call("Twstat", fid=fid, stat=stat)
+
+
+def _read_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("eof")
+        buf += chunk
+    return bytes(buf)
+
+
+def serve_tcp_loopback(server: InMemoryServer, host: str = "127.0.0.1",
+                       port: int = 0, ready=None):
+    """Serve `server` on a loopback TCP socket until `ready` Event is set
+    via shutdown. Returns (thread, bound_port). Loopback only: refuses
+    non-loopback hosts."""
+    import ipaddress
+    if not ipaddress.ip_address(host).is_loopback:
+        raise ValueError(f"refusing non-loopback host {host!r}")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, port))
+    srv.listen(4)
+    srv.settimeout(0.2)
+    bound = srv.getsockname()[1]
+    stop = ready if ready is not None else threading.Event()
+
+    def run():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(5)
+                try:
+                    while not stop.is_set():
+                        try:
+                            hdr = _read_exact(conn, 4)
+                        except (ConnectionError, socket.timeout, OSError):
+                            break
+                        (size,) = struct.unpack("<I", hdr)
+                        if size < 7 or size > MAX_MSG:
+                            break
+                        raw = hdr + _read_exact(conn, size - 4)
+                        reply = server.handle(raw)
+                        if reply is not None:
+                            conn.sendall(reply)
+                except OSError:
+                    pass
+        srv.close()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, bound, stop
+
+
+def tcp_transport(host: str, port: int):
+    """Return a send_raw transport over a loopback TCP connection."""
+    import ipaddress
+    if not ipaddress.ip_address(host).is_loopback:
+        raise ValueError(f"refusing non-loopback host {host!r}")
+    sock = socket.create_connection((host, port), timeout=5)
+
+    def send_raw(raw: bytes) -> bytes | None:
+        sock.sendall(raw)
+        hdr = _read_exact(sock, 4)
+        (size,) = struct.unpack("<I", hdr)
+        return hdr + _read_exact(sock, size - 4)
+
+    send_raw.sock = sock  # caller may close
+    return send_raw
+
+
+if __name__ == "__main__":
+    import sys
+    srv = InMemoryServer()
+    srv.add_file("hello.txt", b"hello 9p2000\n")
+    c = LoopbackClient(srv)
+    print("version:", c.version())
+    print("attach:", c.attach(0))
+    print("walk:", c.walk(0, 1, ["hello.txt"]))
+    c.open(1)
+    print("read:", c.read_all(1))
+    print("stat:", c.stat(1))
+    c.clunk(1); c.clunk(0)
+    sys.exit(0)
+
+
+
