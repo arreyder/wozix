@@ -2,8 +2,9 @@
  *
  *   du [-s] [-k] [path...]
  *
- * Walks each path with lstat(2)/opendir(3), summing st_blocks (512-byte
- * units) rounded up to 1 KiB per file. Prints one "<kb>\t<path>" line per
+ * Walks each path with opendir(3)/readdir(3), summing 512-byte blocks
+ * rounded up to 1 KiB per file (guest dirent blocks when present,
+ * lstat(2) otherwise; A2-1987). Prints one "<kb>\t<path>" line per
  * directory (and per file argument); -s prints only the per-argument
  * total. -k is accepted for compatibility (1K blocks are the only unit
  * here). Hardlinked files are counted once per reference (no dedup).
@@ -81,26 +82,31 @@ static void print_total(unsigned long kb, const char *path)
     if (write(1, du_line, (unsigned)n) < 0) {}
 }
 
-static unsigned long du_walk(const char *path, int depth, int is_arg)
+/* A2-1987: on the guest, readdir(3) already carries each entry's type
+ * and 512-byte block count from the directory block itself (sdk dir.c
+ * BLOCKS(e)/d_type, zero extra syscalls). The old walk issued lstat()
+ * per entry -- GET_FILE_INFO + OPEN + GET_EOF + CLOSE plus a kernel
+ * path re-walk from the root -- which dominated `du /bin` (212 files,
+ * ~143 s in RC5). Trust the dirent when it is meaningful: regular files
+ * always (a 0-blocks/nonzero-size entry falls back to lstat), and
+ * directories only with a nonzero block count (synthetic volume/root
+ * entries carry 0 and keep the old lstat accounting). Everything else
+ * (DT_UNKNOWN, links, devices) keeps the lstat path unchanged. Host
+ * builds have no d_blocks in dirent(3), so they keep the old path. */
+#if defined(__mos__) || defined(__CC65__)
+#define DU_DENT_BLOCKS 1
+#else
+#define DU_DENT_BLOCKS 0
+#endif
+
+static unsigned long du_walk(const char *path, int depth, int is_arg);
+
+/* Walk an already-stat'ed directory whose own space is `total` KiB. */
+static unsigned long du_walk_dir(const char *path, int depth, unsigned long total)
 {
-    struct stat st;
     DIR *d;
     struct dirent *de;
-    unsigned long total = 0;
 
-    if (lstat(path, &st) != 0) {
-        tf_puts(2, "du: cannot stat '");
-        tf_puts(2, path);
-        tf_puts(2, "'\n");
-        rc = 1;
-        return 0;
-    }
-    total += du_kb_from_blocks512((unsigned long)st.st_blocks);
-    if (!S_ISDIR(st.st_mode)) {
-        if (is_arg && !opts.summarize)
-            print_total(total, path);
-        return total;
-    }
     d = opendir(path);
     if (!d) {
         tf_puts(2, "du: cannot open '");
@@ -142,12 +148,48 @@ static unsigned long du_walk(const char *path, int depth, int is_arg)
                 child[n++] = name[k++];
         }
         child[n] = '\0';
+#if DU_DENT_BLOCKS
+        if (de->d_type == DT_REG &&
+            !(de->d_blocks == 0 && de->d_size != 0)) {
+            /* Free dirent blocks: no lstat, no path re-walk. Regular
+             * files under a directory are never printed (only summed),
+             * matching the old du_walk(is_arg=0) behaviour. */
+            total += du_kb_from_blocks512((unsigned long)de->d_blocks);
+            continue;
+        }
+        if (de->d_type == DT_DIR && de->d_blocks != 0) {
+            total += du_walk_dir(child, depth + 1,
+                                 du_kb_from_blocks512((unsigned long)de->d_blocks));
+            continue;
+        }
+#endif
         total += du_walk(child, depth + 1, 0);
     }
     closedir(d);
     if (!opts.summarize)
         print_total(total, path);
     return total;
+}
+
+static unsigned long du_walk(const char *path, int depth, int is_arg)
+{
+    struct stat st;
+    unsigned long total = 0;
+
+    if (lstat(path, &st) != 0) {
+        tf_puts(2, "du: cannot stat '");
+        tf_puts(2, path);
+        tf_puts(2, "'\n");
+        rc = 1;
+        return 0;
+    }
+    total += du_kb_from_blocks512((unsigned long)st.st_blocks);
+    if (!S_ISDIR(st.st_mode)) {
+        if (is_arg && !opts.summarize)
+            print_total(total, path);
+        return total;
+    }
+    return du_walk_dir(path, depth, total);
 }
 
 /* A2-1942 (F4): `du tarin` on the guest exited rc=1 with empty
