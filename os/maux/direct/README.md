@@ -118,7 +118,7 @@ overruns); `--ppp` remains open.
 | main `$1300-$1AFF` | LSEG: 261 B free (the ABI floor is 67 B) |
 | main `$2000-$A5B9` | flat kernel (34,233 B, the `--tmpfs` card build; the plain variant is a few bytes smaller); **559 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
-| main `$A800-$B3FF` | `__init` (code and strings to `$B3D8`: **39 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
+| main `$A800-$B3FF` | `__init` (code and strings to `$B3E2`: **29 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
 | main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
@@ -783,8 +783,8 @@ slot 3's ROM off also sets the //e's INTC8ROM, as its 80-column firmware does.
 
 **Space.** The arena is `$E200-$FEFF`, 7,424 bytes. `nsc.drv` is not resident:
 it asks nothing of the card once it has run (its image is overwritten by the next
-file or left to be). `__init` has **39 bytes free** below `$B400`: its code and
-strings are 3,033 of 3,072 bytes, after the BSS moved out into the io_buffer
+file or left to be). `__init` has **29 bytes free** below `$B400`: its code and
+strings are 3,043 of 3,072 bytes, after the BSS moved out into the io_buffer
 above (`direct.cfg`). `direct.s` is read before the kernel runs, so an ordinary
 bug in it is a boot failure: `scripts/check-direct-drv.py` boots 27 cards.
 

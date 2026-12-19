@@ -32,7 +32,7 @@ quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
 | Flat kernel | `$2000-$A5B9` | 34,233 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **559 B free** to `PT_HOLD` `$A7E8` |
 | Flat reserve | `$A521-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (711 B now) |
-| `__init` | `$A800-$B3D8` | **39 B free** to `$B400` (floor 3) |
+| `__init` | `$A800-$B3E2` | **29 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |
 

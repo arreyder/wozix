@@ -104,7 +104,7 @@ of both the limit and the caller's stack and IRQ paths.
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
 | KSEG, LC Bank 2 | $D400 | $DDF1 | $E000 | 527 |
 | Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D845 | $E000 | 1,979 |
-| __init, transient main | $A800 | $B3D8 | $B400 | 39 |
+| __init, transient main | $A800 | $B3E2 | $B400 | 29 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |
 
 LSEG is ordinary main RAM, callable with JSR/RTS under the main
