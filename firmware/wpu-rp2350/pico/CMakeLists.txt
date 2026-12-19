@@ -64,7 +64,8 @@ target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
 target_compile_definitions(wpu-rp2350-firmware PRIVATE
     PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE})
 # A2-1877: -fstack-usage under the real SDK for the stack audit (.su files).
-target_compile_options(wpu-rp2350-firmware PRIVATE -fstack-usage)
+# A2-1884: -fcallgraph-info=su feeds tools/a2stack.py for the linked-ELF stack gate.
+target_compile_options(wpu-rp2350-firmware PRIVATE -fstack-usage -fcallgraph-info=su)
 
 # The slot bus decoder is bench bring-up work: it feeds wpu_proto_feed() from
 # PIO/DMA once the GPIO map is probed.  Until then the firmware only answers
