@@ -37,6 +37,7 @@ python3 -I -B "$ROOT/scripts/check-a2bench12-realinit.py"
 scripts/build-a2pxe-image.sh --out "$W/a2pxe.po" >"$W/a2pxe-build.log"
 got=$(sha256sum "$W/a2pxe.po" | cut -c1-64)
 [[ $got == "$A2PXE_PO_SHA256" ]] || { echo "test-a2bench: a2pxe.po changed: $got"; exit 1; }
+mkdir -p "$ROOT/build/disks"
 cp "$W/a2pxe.po" "$ROOT/build/disks/a2pxe.po"
 echo "  a2pxe.po unchanged: $got"
 

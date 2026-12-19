@@ -32,6 +32,7 @@ LLVM_MOS_BINS := $(LLVM)/mos-common-clang $(LLVM)/ld.lld
 LLVM_STAMP := $(BUILD)/.llvm-mos-compiler.stamp
 LLVM_STAMP_DEPS := $(wildcard $(LLVM_MOS_BINS) $(LLVM))
 $(LLVM_STAMP): $(LLVM_STAMP_DEPS)
+	@mkdir -p $(@D)
 	@scripts/llvm-compiler-stamp.sh $(LLVM) $@
 MOSSIM := $(LLVM)/mos-sim
 ACX := $(TC)/bin/acx
