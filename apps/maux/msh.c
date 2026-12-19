@@ -1327,7 +1327,7 @@ static NOINLINE char *skip_compound(char *base, char *p)
             if ((p == base || is_sep(p[-1])) && is_sep(p[1])) {
                 if (*p == '{') ++d; else if (*p == '}') --d;
             }
-        } else if ((c = compound_kind(base, p)) == k || (u8)(k - 4) < 3 && (u8)(c - 4) < 3) ++d;
+        } else if ((c = compound_kind(base, p)) == k || ((u8)(k - 4) < 3 && (u8)(c - 4) < 3)) ++d;
         else if (kw_at(base, p, k == 3 ? "fi" : k == 7 ? "esac" : "done")) {
             p += (k == 3 ? 2 : 4); --d; continue;
         }
