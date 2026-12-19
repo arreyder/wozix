@@ -1,0 +1,90 @@
+# Pico SDK cross-build hook for the WPU RP2350 firmware (RP2350B/Pico 2).
+#
+# This file is NOT exercised by host CI, and the first cross-build is a bench
+# bring-up step with the owner present (see
+# docs/hardware/wpu/rp2350-bsp-architecture.md, "Bench bring-up").  It links
+# the same core objects that `make test` covers on the host, plus the bus
+# decoder that must be written against the probed GPIO map.
+#
+# A2-1824: a missing Pico SDK is surfaced as an explicit WPU-PICO-SKIP
+# "not qualified" verdict (the Makefile 'pico' target stays green for host
+# CI; a direct configure fails loudly with the same token; 'make pico-check'
+# is the loud variant for bench/qualification runs).
+cmake_minimum_required(VERSION 3.13)
+
+if (NOT DEFINED PICO_SDK_PATH AND DEFINED ENV{PICO_SDK_PATH})
+    set(PICO_SDK_PATH $ENV{PICO_SDK_PATH})
+endif()
+if (NOT DEFINED PICO_SDK_PATH OR "${PICO_SDK_PATH}" STREQUAL "")
+    message(FATAL_ERROR "WPU-PICO-SKIP: PICO_SDK_PATH is not set - pico cross-build not qualified (use: make -C firmware/wpu-rp2350 pico)")
+endif()
+if (NOT EXISTS "${PICO_SDK_PATH}/external/pico_sdk_import.cmake")
+    message(FATAL_ERROR "WPU-PICO-SKIP: no pico-sdk at ${PICO_SDK_PATH} - pico cross-build not qualified")
+endif()
+
+set(PICO_BOARD pico2 CACHE STRING "Board type (RP2350)")
+
+# A2-1865: route stdio over the Pico 2 WH USB CDC for standalone bring-up.
+# OFF keeps the default UART stdio (bench slot decode first).
+set(WPU_PICO_USB_STDIO OFF CACHE BOOL
+    "Enable USB CDC stdio on the Pico 2 WH dev target (A2-1865)")
+
+# A2-1882: link the GH20 chain predictor into the slot submit path.
+# OFF keeps the pre-A2-1882 image (the slot glue is not part of the
+# baseline target); ON adds the slot glue, the flag-gated port and the
+# static tool core (freestanding, pico-sdk newlib runtime).
+set(WPU_GH20_PREDICT OFF CACHE BOOL
+    "Enable the GH20 chain predictor in the slot submit path (A2-1882)")
+
+include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+project(wpu_rp2350 C CXX ASM)
+
+pico_sdk_init()
+
+add_executable(wpu-rp2350-firmware
+    # A2-1876: standalone USB CDC pump entry point.
+    main.c
+    ../src/wpu_crc.c
+    ../src/wpu_ring.c
+    ../src/wpu_proto.c
+    ../src/wpu_board_a2pico2.c
+    ../src/wpu_board_cogs.c
+    # A2-1870: standalone Pico 2 WH USB CDC framed transport.
+    ../src/wpu_usb_cdc.c
+    # A2-1865: the module runtime (wpu_mod_v1 verifier/VM) and the RP2350
+    # LOAD/EXEC bridge ship in the firmware image.
+    ../../wpu-runtime/src/wpu_verify.c
+    ../../wpu-runtime/src/wpu_vm.c
+    ../../wpu-runtime/src/wpu_rp2350_bridge.c
+)
+target_include_directories(wpu-rp2350-firmware PRIVATE
+    ../include
+    ../../wpu-runtime/include)
+target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
+
+# A2-1882: optional GH20 predictor in the real slot submit path.
+if (WPU_GH20_PREDICT)
+    target_sources(wpu-rp2350-firmware PRIVATE
+        ../wpu_mmio.c
+        ../wpu_firmware.c
+        ../wpu_gh20_predict.c
+        ../../../tools/wpu-predictor/wpu_predictor.c)
+    target_include_directories(wpu-rp2350-firmware PRIVATE
+        ..
+        ../../../tools/wpu-predictor)
+    target_compile_definitions(wpu-rp2350-firmware PRIVATE
+        WPU_GH20_PREDICT=1 WPU_RP2350=1
+        WP_FREESTANDING=1 WP_FREESTANDING_NO_SHIMS=1)
+endif()
+
+# The slot bus decoder is bench bring-up work: it feeds wpu_proto_feed() from
+# PIO/DMA once the GPIO map is probed.  Until then the firmware only answers
+# nothing on the wire, by construction.
+pico_enable_stdio_usb(wpu-rp2350-firmware ${WPU_PICO_USB_STDIO})
+if (WPU_PICO_USB_STDIO)
+    pico_enable_stdio_uart(wpu-rp2350-firmware 0)
+else()
+    pico_enable_stdio_uart(wpu-rp2350-firmware 1)
+endif()
+# A2-1876: emit .uf2/.bin/.map/.dis next to the .elf (picotool fetched by SDK).
+pico_add_extra_outputs(wpu-rp2350-firmware)

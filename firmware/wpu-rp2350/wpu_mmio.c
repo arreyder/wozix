@@ -64,25 +64,11 @@ uint32_t wpu_sw_crcposix_update(uint32_t crc, const uint8_t *buf, unsigned len)
     return crc;
 }
 
-void wpu_mmio_attach_predict(wpu_mmio_t *m, wpu_predict_t *pred)
-{
-    m->predict = pred;
-    m->predict_magic = WPU_PREDICT_MAGIC;
-}
-
 void wpu_mmio_reset(wpu_mmio_t *m)
 {
-    /* Only an attached (magic-tagged) predictor is touched: callers
-     * may reset a not-yet-initialized struct. Attachment survives. */
-    wpu_predict_t *pred = (m->predict_magic == WPU_PREDICT_MAGIC) ? m->predict : NULL;
     memset(m, 0, sizeof *m);
-    if (pred) {
-        m->predict = pred;
-        m->predict_magic = WPU_PREDICT_MAGIC;
-        wpu_predict_invalidate_all(pred, WPU_PRED_INV_RESET);
-    }
-    m->regs[WPU_REG_ID] = WPU_ID_VALUE;
-    m->regs[WPU_REG_STATUS] = WPU_STATUS_READY;
+    m->regs[WPU_MMIO_REG_ID] = WPU_ID_VALUE;
+    m->regs[WPU_MMIO_REG_STATUS] = WPU_STATUS_READY;
     m->crc16 = 0xFFFF;
     m->crc32 = 0xFFFFFFFFu;
     m->crc_engine = 32;
@@ -100,21 +86,21 @@ static void mmio_feed(wpu_mmio_t *m, uint8_t byte)
 
 static void mmio_exec(wpu_mmio_t *m, unsigned op)
 {
-    uint32_t a = get32(&m->regs[WPU_REG_A0]);
-    uint32_t b = get32(&m->regs[WPU_REG_B0]);
+    uint32_t a = get32(&m->regs[WPU_MMIO_REG_A0]);
+    uint32_t b = get32(&m->regs[WPU_MMIO_REG_B0]);
     uint32_t rem = 0;
     m->last_op = (uint8_t)op;
-    m->regs[WPU_REG_STATUS] &= (uint8_t)~WPU_STATUS_ERR;
+    m->regs[WPU_MMIO_REG_STATUS] &= (uint8_t)~WPU_STATUS_ERR;
     switch (op) {
     case WPU_OP_MUL:
-        put32(&m->regs[WPU_REG_R0], wpu_sw_mul32(a, b));
+        put32(&m->regs[WPU_MMIO_REG_R0], wpu_sw_mul32(a, b));
         break;
     case WPU_OP_DIVMOD: {
         uint32_t q = wpu_sw_divmod32(a, b, &rem);
         if (b == 0)
-            m->regs[WPU_REG_STATUS] |= WPU_STATUS_ERR;
-        put32(&m->regs[WPU_REG_R0], q);
-        put32(&m->regs[WPU_REG_B0], rem);   /* remainder reuses B */
+            m->regs[WPU_MMIO_REG_STATUS] |= WPU_STATUS_ERR;
+        put32(&m->regs[WPU_MMIO_REG_R0], q);
+        put32(&m->regs[WPU_MMIO_REG_B0], rem);   /* remainder reuses B */
         break; }
     case WPU_OP_CRC16_INIT:
         m->crc16 = 0xFFFF; m->crc_engine = 16; break;
@@ -122,49 +108,34 @@ static void mmio_exec(wpu_mmio_t *m, unsigned op)
         m->crc32 = 0xFFFFFFFFu; m->crc_engine = 32; break;
     case WPU_OP_CRC32_POSIX_INIT:
         m->crcposix = 0; m->crc_engine = 33; break;
-    case WPU_OP_UOV_BEGIN:
-        if (wpu_uov_svc_begin(&m->uov, a & 0xFF, b & 0xFF) != 0)
-            m->regs[WPU_REG_STATUS] |= WPU_STATUS_ERR;
-        break;
-    case WPU_OP_UOV_FINAL: {
-        int r = wpu_uov_svc_final(&m->uov);
-        put32(&m->regs[WPU_REG_R0], r == 1 ? 1u : r == 0 ? 0u : 0xFFFFFFFFu);
-        if (r < 0)
-            m->regs[WPU_REG_STATUS] |= WPU_STATUS_ERR;
-        break; }
     case WPU_OP_CRC_FINAL:
         if (m->crc_engine == 16)
-            put32(&m->regs[WPU_REG_R0], m->crc16);
+            put32(&m->regs[WPU_MMIO_REG_R0], m->crc16);
         else if (m->crc_engine == 33)
-            put32(&m->regs[WPU_REG_R0], ~m->crcposix);
+            put32(&m->regs[WPU_MMIO_REG_R0], ~m->crcposix);
         else
-            put32(&m->regs[WPU_REG_R0], m->crc32 ^ 0xFFFFFFFFu);
+            put32(&m->regs[WPU_MMIO_REG_R0], m->crc32 ^ 0xFFFFFFFFu);
         break;
     default: break;
     }
-    m->regs[WPU_REG_STATUS] |= WPU_STATUS_READY;
+    m->regs[WPU_MMIO_REG_STATUS] |= WPU_STATUS_READY;
 }
 
 void wpu_mmio_write(wpu_mmio_t *m, unsigned reg, uint8_t val)
 {
     if (reg >= WPU_WINDOW_LEN)
         return;
-    if (reg == WPU_REG_CTRL) {
+    if (reg == WPU_MMIO_REG_CTRL) {
         m->regs[reg] = (uint8_t)(val & 0x0F);
         if (val & WPU_CTRL_START)
-            mmio_exec(m, val & 0x0F);
+            mmio_exec(m, val & 0x07);
         return;
     }
-    if (reg == WPU_REG_FEED) {
-        if (m->uov.active) {
-            if (wpu_uov_svc_feed(&m->uov, val) != 0)
-                m->regs[WPU_REG_STATUS] |= WPU_STATUS_ERR;
-        } else {
-            mmio_feed(m, val);
-        }
+    if (reg == WPU_MMIO_REG_FEED) {
+        mmio_feed(m, val);
         return;
     }
-    if (reg == WPU_REG_ID || reg == WPU_REG_STATUS)
+    if (reg == WPU_MMIO_REG_ID || reg == WPU_MMIO_REG_STATUS)
         return;                 /* read-only */
     m->regs[reg] = val;
 }
@@ -173,9 +144,9 @@ uint8_t wpu_mmio_read(const wpu_mmio_t *m, unsigned reg)
 {
     if (reg >= WPU_WINDOW_LEN)
         return 0;
-    if (reg == WPU_REG_CTRL)
+    if (reg == WPU_MMIO_REG_CTRL)
         return m->last_op;
-    if (reg == WPU_REG_FEED)
+    if (reg == WPU_MMIO_REG_FEED)
         return 0;
     return m->regs[reg];
 }

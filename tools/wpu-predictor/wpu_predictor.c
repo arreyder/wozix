@@ -11,6 +11,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef WP_FREESTANDING_NO_SHIMS
+/* Firmware with its own libc (pico-sdk/newlib): use the platform runtime,
+ * declare it here because the freestanding branch does not include the
+ * hosted headers. */
+#include <string.h>
+#else
 /* Freestanding runtime shim: a real firmware links its own libc, but the
  * crosscheck build must resolve every reference inside the object so
  * `nm -u` is empty.  GCC may lower struct copies/loops to these calls. */
@@ -74,6 +80,7 @@ size_t strlen(const char *s)
     }
     return n;
 }
+#endif /* WP_FREESTANDING_NO_SHIMS */
 #else
 #include <dirent.h>
 #include <math.h>
