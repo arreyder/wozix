@@ -1915,15 +1915,27 @@ static i8 tty_raw(u8 on)
 }
 #endif
 
-/* n times the character c to the terminal */
-static NOINLINE void rep(char c, u8 n)
+/* A2-1921: a run of one character (BS moves, blank covers) is filled into
+ * fbuf -- idle while a line is typed (TAB's match list is built and consumed
+ * between keys) -- and written with one write(2), instead of one write per
+ * byte through the /bin/msh PTY relay.  eon is the staged byte count; every
+ * path flushes before returning. */
+static MSH_ZP u8 eon;
+
+static NOINLINE void ed_run(char c, u8 n)
 {
-    while (n--) outn(1, &c, 1);
+    memset(fbuf + eon, c, n);
+    eon += n;
+}
+static NOINLINE void ed_flush(void)
+{
+    outn(1, fbuf, eon);
+    eon = 0;
 }
 /* the cursor to column `to`: BS to go left, the text again to go right */
 static NOINLINE void ed_go(u8 to)
 {
-    if (ed_pos > to) { rep('\b', (u8)(ed_pos - to)); ed_pos = to; }
+    if (ed_pos > to) { ed_run('\b', (u8)(ed_pos - to)); ed_pos = to; ed_flush(); }
     if (ed_pos < to) { outn(1, line_buf + ed_pos, (u16)(to - ed_pos)); ed_pos = to; }
 }
 /* what changed: the text from column `from` (where the terminal's cursor is),
@@ -1931,8 +1943,9 @@ static NOINLINE void ed_go(u8 to)
 static NOINLINE void ed_fix(u8 from, u8 blanks)
 {
     outn(1, line_buf + from, (u16)(ed_len - from));
-    rep(' ', blanks);
-    rep('\b', (u8)(ed_len + blanks - ed_pos));
+    ed_run(' ', blanks);
+    ed_run('\b', (u8)(ed_len + blanks - ed_pos));
+    ed_flush();
 }
 /* the whole line is `a` now, the cursor at its end */
 static NOINLINE void ed_set(const char *a)
@@ -1950,12 +1963,43 @@ static NOINLINE char rd1(void)
     return read(0, &c, 1) > 0 ? c : 0;
 }
 
+/* delete the character at the cursor: the tail moves up (the NUL too) */
+static LC_CODE void ed_shift(void)
+{
+    u8 i;
+    for (i = ed_pos; i < ed_len; ++i) line_buf[i] = line_buf[i + 1];
+    --ed_len;
+}
+
 /* delete the character at the cursor: the tail moves up, a blank covers the last */
 static LC_CODE void ed_del(void)
 {
-    u8 i;
-    for (i = ed_pos; i < ed_len; ++i) line_buf[i] = line_buf[i + 1];    /* the NUL too */
-    --ed_len; ed_fix(ed_pos, 1);
+    ed_shift();
+    ed_fix(ed_pos, 1);
+}
+
+/* A2-1921: Backspace used to be 3 one-byte writes at the end of the line and
+ * 14 mid-line, each one a separate write(2) the PTY relay magnified into the
+ * visible cursor dance on the 60 Hz CRT.  Delete the character before the
+ * cursor and stage the whole repaint -- BS, the tail shifted up, one blank,
+ * BS back to the cursor -- in fbuf, then emit it with one write(2): "\b \b"
+ * (3 bytes) at the end of the line, tail+3 mid-line.  Only a tail longer than
+ * 126 bytes, whose repaint cannot fit one 256-byte buffer, takes a second
+ * write (the BS run alone). */
+static LC_CODE void ed_bs(void)
+{
+    u8 q = (u8)(ed_pos - 1), tail = (u8)(ed_len - ed_pos);
+
+    ed_pos = q;
+    ed_shift();
+    fbuf[0] = '\b';
+    memcpy(fbuf + 1, line_buf + q, tail);
+    fbuf[tail + 1] = ' ';
+    eon = (u8)(tail + 2);
+    if (eon > 128)
+        ed_flush();
+    ed_run('\b', (u8)(tail + 1));
+    ed_flush();
 }
 
 static LC_CODE int read_line_ed(const char *pr)
@@ -1972,7 +2016,7 @@ static LC_CODE int read_line_ed(const char *pr)
         if (c == '\t') {
             if (ed_pos == ed_len) tab_complete();
         } else if (c == 8 || c == 127) {
-            if (ed_pos) { ed_go((u8)(ed_pos - 1)); ed_del(); }
+            if (ed_pos) ed_bs();
         } else if (c == 21) ed_set("");
         else if (c == 1) ed_go(0);
         else if (c == 5) ed_go(ed_len);

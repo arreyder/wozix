@@ -50,7 +50,6 @@
 #define MW_BLANKER    "/bin/crtblank"
 #define MW_RC_CONF    "/etc/rc.conf"
 #define MW_PROFILE    "/etc/profile"
-#define MW_TAIL_MAX   64
 
 extern char **environ;
 /* SYS_FDSTAT wrapper (sdk/maux/common/fdstat.c); not in a public header. */
@@ -349,7 +348,7 @@ int main(int argc, char **argv)
     struct maux_ttygeo geo;
     struct termios orig, raw;
     const char *prompt;
-    char tail[MW_TAIL_MAX];
+    char tail[CI_TAIL_MAX];
     unsigned tail_len = 0;
     struct pr_state pr;
     unsigned long timeout_s, last_key;
@@ -507,26 +506,38 @@ int main(int argc, char **argv)
                              &last_key, &at_prompt) < 0)
             goto console_eof;
         if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-            char buf[128];
-            int n = (int)read(master, buf, sizeof buf);
-            unsigned i;
-            if (n < 0) {
-                if (errno == EAGAIN)
-                    continue;   /* raced with the poll: next round */
-                break;
-            }
-            if (n == 0)
-                break;          /* shell side EOF: it exited */
-            if (mw_write_all(1, buf, n) < 0)
-                break;
-            for (i = 0; i < (unsigned)n; ++i) {
-                if (tail_len == MW_TAIL_MAX) {
-                    memmove(tail, tail + 1, MW_TAIL_MAX - 1);
-                    tail_len = MW_TAIL_MAX - 1;
+            unsigned chunks = 0;
+            int eof = 0;
+
+            /* A2-1921: drain the shell's queued output in bounded bursts
+             * (up to 8 x 256 bytes) instead of one 128-byte chunk per outer
+             * pass, so a large read does not pause between chunks.  The
+             * console is still drained every outer pass and the burst is
+             * bounded, so type-ahead keys are never dropped; the tail
+             * updates in bulk (ci_tail_feed). */
+            while (!eof && chunks++ < 8) {
+                char buf[256];
+                int n = (int)read(master, buf, sizeof buf);
+
+                if (n < 0) {
+                    if (errno == EAGAIN)
+                        break;      /* raced with the poll: drained */
+                    eof = 1;
+                    break;
                 }
-                tail[tail_len++] = buf[i] & 0x7F;  /* slave output is maux text */
+                if (n == 0) {       /* shell side EOF: it exited */
+                    eof = 1;
+                    break;
+                }
+                if (mw_write_all(1, buf, n) < 0) {
+                    eof = 1;
+                    break;
+                }
+                ci_tail_feed(tail, &tail_len, buf, (unsigned)n);
+                at_prompt = ci_tail_is_prompt(tail, tail_len, prompt);
             }
-            at_prompt = ci_tail_is_prompt(tail, tail_len, prompt);
+            if (eof)
+                break;
         }
     }
 

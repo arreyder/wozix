@@ -89,6 +89,11 @@ echo "== host-scripts: lsslot core: CRC-16 + switch decode (A2-894) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
     -I apps/maux apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"
 "$REPO_ROOT/build/lsslot_host_test"
+echo "== host-scripts: lsslot output: buffered one write per line (A2-1921) =="
+gcc -std=gnu99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DLSS_HOST -Dmain=lsslot_main \
+    -I apps/maux -I sdk/maux/include apps/maux/lsslot_out_host_test.c \
+    -o "$REPO_ROOT/build/lsslot_out_host_test"
+"$REPO_ROOT/build/lsslot_out_host_test"
 echo "== host-scripts: spflash core: a2flash framing + root guard (A2-1296) =="
 gcc -std=c99 -Wall -Wextra -Werror -O2 \
     -I apps/maux apps/maux/spflash_host_test.c -o "$REPO_ROOT/build/spflash_host_test"
@@ -242,6 +247,8 @@ echo "== host-scripts: msh scripting matrix (A2-1000) =="
 python3 -I -B scripts/test-msh-scripts.py
 echo "== host-scripts: msh child fdaction list (A2-1160) =="
 bash scripts/test-msh-redir-host.sh
+echo "== host-scripts: console UX write counts: msh edits (A2-1921) =="
+python3 -I -B scripts/test-a21921-console-ux.py
 echo "== host-scripts: ed line editor (A2-1000) =="
 bash scripts/test-ed.sh
 echo "== host-scripts: flat /tmp tmpfs mkdir contract (A2-1251) =="
