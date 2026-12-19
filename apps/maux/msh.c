@@ -1919,7 +1919,8 @@ static i8 tty_raw(u8 on)
  * fbuf -- idle while a line is typed (TAB's match list is built and consumed
  * between keys) -- and written with one write(2), instead of one write per
  * byte through the /bin/msh PTY relay.  eon is the staged byte count; every
- * path flushes before returning. */
+ * path flushes before returning and keeps eon + n <= 255 (ed_fix flushes
+ * between its two runs, ed_bs before its BS run, ed_go stages from empty). */
 static MSH_ZP u8 eon;
 
 static NOINLINE void ed_run(char c, u8 n)
@@ -1944,6 +1945,16 @@ static NOINLINE void ed_fix(u8 from, u8 blanks)
 {
     outn(1, line_buf + from, (u16)(ed_len - from));
     ed_run(' ', blanks);
+    /* A2-1927: ed_fix is the only two-run stager.  The BS count below is
+     * `blanks` (ed_set), or `blanks` is 1 (ed_del) or 0 (insert) with the
+     * count <= 254, so `blanks + count` can pass 255 only when blanks > 127:
+     * exactly the Ctrl-U/history repaint of a line >128 chars that used to
+     * wrap eon and run past fbuf[256].  Flush the spaces first then -- an
+     * earlier, shorter write, the byte stream unchanged.  (The generic
+     * `count > 255 - blanks` form costs +26..30 B and does not fit under
+     * the 2 B this binary has under $BE00.) */
+    if (blanks > 127)
+        ed_flush();
     ed_run('\b', (u8)(ed_len + blanks - ed_pos));
     ed_flush();
 }

@@ -249,6 +249,8 @@ echo "== host-scripts: msh child fdaction list (A2-1160) =="
 bash scripts/test-msh-redir-host.sh
 echo "== host-scripts: console UX write counts: msh edits (A2-1921) =="
 python3 -I -B scripts/test-a21921-console-ux.py
+echo "== host-scripts: msh long-line boundary sweep: N=126..254 (A2-1927) =="
+python3 -I -B scripts/test-a21927-longline.py
 echo "== host-scripts: ed line editor (A2-1000) =="
 bash scripts/test-ed.sh
 echo "== host-scripts: flat /tmp tmpfs mkdir contract (A2-1251) =="
