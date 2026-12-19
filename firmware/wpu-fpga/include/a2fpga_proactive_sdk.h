@@ -50,7 +50,10 @@ typedef struct {
 
 #define A2F_PRO_SDK_ID 0x50u
 
-/* Probe EXT_IDX; always returns 0 (present may be 0). -1 on NULL. */
+/* Probe EXT_IDX; always returns 0 (present may be 0). -1 on NULL.
+ * Honors WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 exactly (A2-1645
+ * semantics, same values as a2f_sdk_init): present is forced to 0 and
+ * every entry point takes the fail-closed software path. */
 int a2f_pro_sdk_probe(a2f_pro_sdk_t *s, const a2f_sdk_io_t *io);
 
 /* Scenario entry points (the assignment names): arm a window with a

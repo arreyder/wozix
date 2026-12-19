@@ -52,7 +52,6 @@ module a2fpga_proactive #(
 
     /* direct observability (cosim + integration) */
     output wire [31:0]  crc,
-    output wire [255:0] dirty,
     output wire [7:0]   status,
     output wire [7:0]   errcode,
     output wire [31:0]  moved,
@@ -126,7 +125,7 @@ module a2fpga_proactive #(
     reg  [7:0]  status_r, errcode_r;
     reg  [7:0]  reg_idx;
     reg  [31:0] seed_r, crc_state;
-    reg  [255:0] dirty_r;
+    reg  [7:0]  dirty_b [0:31];   /* 256-bit dirty bitmap, byte-addressable */
 
     /* snoop FIFO: {addr, data} x 16 */
     reg  [15:0] fifo_addr [0:FIFO_DEPTH-1];
@@ -161,7 +160,6 @@ module a2fpga_proactive #(
     assign id_lat  = id_lat_r;
     assign base_live = base_lat;
     assign len_live  = len_lat;
-    assign dirty   = dirty_r;
 
     /* IEEE 802.3 reflected CRC32, one byte per snoop advance */
     /* verilator lint_off BLKSEQ */
@@ -234,7 +232,9 @@ module a2fpga_proactive #(
                 base_lat   <= {base_hi, base_lo};
                 len_lat    <= {len_hi, len_lo};
                 crc_state  <= seed_r;
-                dirty_r    <= {256{1'b0}};
+                for (k = 0; k < 32; k = k + 1) begin
+                    dirty_b[k] <= 8'h00;
+                end
                 fifo_head  <= 4'd0;
                 fifo_count <= 5'd0;
                 moved_r    <= 32'd0;
@@ -329,7 +329,9 @@ module a2fpga_proactive #(
             reg_idx   <= 8'h00;
             seed_r    <= 32'hFFFFFFFF;
             crc_state <= 32'hFFFFFFFF;
-            dirty_r   <= {256{1'b0}};
+            for (k = 0; k < 32; k = k + 1) begin
+                dirty_b[k] <= 8'h00;
+            end
             fifo_head <= 4'd0;
             fifo_count <= 5'd0;
             moved_r <= 32'd0;
@@ -345,7 +347,8 @@ module a2fpga_proactive #(
             if (deq) begin
                 crc_state <= crc_byte(crc_state, fifo_data[fifo_head]);
                 if (deq_blk < 11'd256) begin
-                    dirty_r[deq_blk[7:0]] <= 1'b1;
+                    dirty_b[deq_blk[7:3]] <= dirty_b[deq_blk[7:3]] |
+                                             (8'h01 << deq_blk[2:0]);
                 end
                 fifo_head <= fifo_head + 4'd1;
                 moved_r   <= moved_r + 32'd1;
@@ -389,8 +392,8 @@ module a2fpga_proactive #(
     /* Register read mux (combinational)                                  */
     /* ------------------------------------------------------------------ */
 
-    /* byte offset of a DIRTY index (0x10..0x2F); 8 bits exactly */
-    wire [7:0] dirty_sel = (reg_idx - 8'h10) << 3;
+    /* byte address of a DIRTY index (0x10..0x2F) */
+    wire [4:0] dirty_sel = reg_idx[4:0] - 5'h10;
 
     always @* begin
         rdata = 8'h00;
@@ -414,7 +417,7 @@ module a2fpga_proactive #(
                     rdata = crc[({1'b0, reg_idx[3:0]} - 4'd12) * 8 +: 8];
                 end else if ((reg_idx[6:0] >= R_DIRTY0) &&
                              (reg_idx[6:0] <= R_DIRTY31)) begin
-                    rdata = dirty_r[dirty_sel +: 8];
+                    rdata = dirty_b[dirty_sel];
                 end else if ((reg_idx[6:0] >= R_MOVED0) &&
                              (reg_idx[6:0] <= R_MOVED3)) begin
                     rdata = moved[((reg_idx[6:0] - R_MOVED0) & 7'h03) * 8 +: 8];

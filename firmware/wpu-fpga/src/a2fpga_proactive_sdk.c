@@ -97,6 +97,17 @@ int a2f_pro_sdk_probe(a2f_pro_sdk_t *s, const a2f_sdk_io_t *io)
     s->base = 0u;
     s->len = 0u;
     s->present = (sdk_rd(s, A2F_PRO_EXT_IDX) == A2F_PRO_SDK_ID) ? 1u : 0u;
+    /* Same policy values as a2f_sdk_init (A2-1645 semantics): the
+     * environment can force the software path even on a card-present
+     * machine.  Exact matches only. */
+    if (io->getenv != 0) {
+        const char *no = io->getenv(io->ctx, "WOZIX_NO_OFFLOAD");
+        const char *off = io->getenv(io->ctx, "WOZIX_OFFLOAD");
+        if ((no != 0 && no[0] == '1' && no[1] == '\0') ||
+            (off != 0 && off[0] == '0' && off[1] == '\0')) {
+            s->present = 0u;
+        }
+    }
     return 0;
 }
 

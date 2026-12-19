@@ -34,8 +34,22 @@ typedef struct {
     int present;        /* card answers the side-port ID */
     int id_override;    /* card answers a wrong ID */
     int drain_on_write; /* snoop pipeline keeps up with each store */
+    const char *env_no;  /* WOZIX_NO_OFFLOAD value */
+    const char *env_off; /* WOZIX_OFFLOAD value */
     uint8_t window[0x4000];
 } host_t;
+
+static const char *h_getenv(void *ctx, const char *name)
+{
+    host_t *h = (host_t *)ctx;
+    if (strcmp(name, "WOZIX_NO_OFFLOAD") == 0) {
+        return h->env_no;
+    }
+    if (strcmp(name, "WOZIX_OFFLOAD") == 0) {
+        return h->env_off;
+    }
+    return NULL;
+}
 
 static uint8_t h_read(void *ctx, uint16_t addr)
 {
@@ -112,7 +126,7 @@ static void test_happy_path(void)
     io.ctx = &h;
     io.read = h_read;
     io.write = h_write;
-    io.getenv = NULL;
+    io.getenv = h_getenv;
 
     CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
     CHECK(s.present == 1);
@@ -315,6 +329,49 @@ static void test_empty_window(void)
     CHECK(dirty[0] == 0u);
 }
 
+static void test_env_policy(void)
+{
+    host_t h;
+    a2f_pro_sdk_t s;
+    a2f_sdk_io_t io;
+    uint32_t crc = 0u;
+    uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS];
+    uint8_t via_hw = 9u;
+
+    host_init(&h);
+    io.ctx = &h;
+    io.read = h_read;
+    io.write = h_write;
+    io.getenv = h_getenv;
+
+    /* WOZIX_NO_OFFLOAD=1 hides a present card */
+    h.env_no = "1";
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(s.present == 0);
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 256u) == A2F_PRO_SDK_ABSENT);
+    publish(&h, WIN_BASE, 256u);
+    CHECK(a2fpga_proactive_snapshot(&s, h.window, 256u, &crc, dirty,
+                                    &via_hw) == A2F_PRO_SDK_OK);
+    CHECK(via_hw == 0u);
+    CHECK(crc == a2f_pro_sdk_sw_crc32(h.window, 256u));
+
+    /* WOZIX_OFFLOAD=0 likewise; other values are ignored */
+    h.env_no = NULL;
+    h.env_off = "0";
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(s.present == 0);
+    h.env_off = "1";
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(s.present == 1);
+    h.env_no = "yes";
+    h.env_off = NULL;
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(s.present == 1);
+    h.env_no = "";
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(s.present == 1);
+}
+
 int main(void)
 {
     test_happy_path();
@@ -324,6 +381,7 @@ int main(void)
     test_fifo_overflow_falls_back();
     test_arm_argument_validation();
     test_empty_window();
+    test_env_policy();
     printf("proactive-sdk: %d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
 }

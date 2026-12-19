@@ -38,7 +38,6 @@ module tb_a2fpga_proactive;
     reg        snoop_adv = 1'b0;
 
     wire [31:0]  crc;
-    wire [255:0] dirty;
     wire [7:0]   status;
     wire [7:0]   errcode;
     wire [31:0]  moved;
@@ -64,7 +63,6 @@ module tb_a2fpga_proactive;
     reg [31:0]  exp_hits [0:CASE_MAX-1];
     reg [31:0]  exp_range [0:CASE_MAX-1];
     reg [31:0]  exp_drops [0:CASE_MAX-1];
-    reg [255:0] exp_dirty [0:CASE_MAX-1];
 
     integer     i = 0;
     integer     ncase = 0;
@@ -86,7 +84,6 @@ module tb_a2fpga_proactive;
         .bus_wdata(bus_wdata),
         .snoop_adv(snoop_adv),
         .crc(crc),
-        .dirty(dirty),
         .status(status),
         .errcode(errcode),
         .moved(moved),
@@ -116,7 +113,6 @@ module tb_a2fpga_proactive;
         $readmemh("build/proactive-vectors/a/exp_hits.hex", exp_hits);
         $readmemh("build/proactive-vectors/a/exp_range.hex", exp_range);
         $readmemh("build/proactive-vectors/a/exp_drops.hex", exp_drops);
-        $readmemh("build/proactive-vectors/a/exp_dirty.hex", exp_dirty);
 
         /* one power-on reset, then the whole tape */
         reset_n = 1'b0;
@@ -181,10 +177,6 @@ module tb_a2fpga_proactive;
                             fails = fails + 1;
                             $display("case %0d crc %08x != %08x", ncase, crc,
                                      exp_crc[ncase]);
-                        end
-                        if (dirty !== exp_dirty[ncase]) begin
-                            fails = fails + 1;
-                            $display("case %0d dirty mismatch", ncase);
                         end
                         if (status !== exp_status[ncase]) begin
                             fails = fails + 1;

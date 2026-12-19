@@ -190,3 +190,34 @@ engine 256 ticks) and on an open-bus card (fail-closed fallback,
 `via_hw=0`) -- **a2emu65 is not used for the card path**: it has no card
 model and its `$C0xx` reads are not the //e's open bus, so the probe
 cannot distinguish a card there (recorded as a SKIP, not evidence).
+
+### A2-1874 Gowin synthesis-prep fit and `/bin/a2proactive` modes
+
+`make synth-gowin` (yosys `synth_gowin -top a2fpga_proactive; stat`)
+maps the RTL to Gowin GW2AR-18 primitives against the A2-1862 A2N20v2
+classic free budget (12,176 LUT / 11,523 FF / 6 BSRAM):
+
+| build | LUT1-4 | MUX2_LUT5-8 | DFF* | BSRAM |
+|---|---:|---:|---:|---:|
+| first pass | 4,791 | 3,458 | 953 | 0 |
+| **A2-1874 (retained)** | **2,468** | **921** | **953** | **0** |
+
+The 256-way one-hot write decode of the flat dirty bitmap was ~2,800
+LUTs; the bitmap is now byte-addressable (`dirty_b[0:31]`, one-hot byte
+write, 5-bit byte address on the read port) and the redundant direct
+`dirty[255:0]` output is gone — the generator emits a full register
+readout before every case end, so DIRTY is still verified through the
+port in all 23 cases (40,468 stimuli, cosim 0 failures). 4,791 LUTs was
+39% of the free budget (over the 25% trigger); 2,468 is 20.3% and DFF
+953 is 8.3% (under 15%).  **SYNTH-prep only — no place & route, no
+timing closure; BSRAM 0.**
+
+`/bin/a2proactive` (apps/maux) supports `--self-test` (two deterministic
+patterns checked against the local software CRC) and `--bench N` (N
+rounds with 60 Hz tick accounting), printing `via_hw=0|1`, `crc`,
+`expect`, `dirty0` and `status`; `WOZIX_NO_OFFLOAD=1` /
+`WOZIX_OFFLOAD=0` (exact values, `a2f_sdk_init` semantics) force the
+software path.  One bounded headless MAME boot of the staged `ws.hdv`
+(container `a2-1874-smoke`, 0 leftovers) on a stock Enhanced //e with no
+card: `card absent`, `SELFTEST PASS`, `BENCH PASS`, `via_hw=0`,
+`crc=78825239`, `ticks=80`.

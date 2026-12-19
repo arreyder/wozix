@@ -75,7 +75,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check clean
+.PHONY: all test test-asan bench rtl-check synth-gowin clean
 
 all: test
 
@@ -327,6 +327,19 @@ build/test_proactive_sdk_emu: $(PRO_SDK_EMU) $(PRO_CASES) $(HARNESS_HDR) \
 sdk-emu: build/proactive-sdk-guest.bin build/test_proactive_sdk_emu
 	sh $(PRO_SDK_SCRIPT) ./build/test_proactive_sdk_emu \
 	    build/proactive-sdk-guest.bin
+
+# A2-1874: Gowin GW2AR-18 synthesis-prep fit (yosys synth_gowin).  This is
+# SYNTH-prep generic-primitive mapping only -- not placed-and-routed
+# PHYSICAL evidence.  Budget reference: A2-1862 A2N20v2 classic free
+# 12,176 LUT / 11,523 FF / 6 BSRAM blocks.
+synth-gowin:
+	mkdir -p build
+	@if command -v yosys >/dev/null 2>&1; then \
+	  yosys -Q -p "read_verilog $(PRO_RTL); synth_gowin -top a2fpga_proactive; stat" \
+	    > build/a2fpga_proactive_gowin.log 2>&1 && \
+	  grep -A30 "=== a2fpga_proactive ===" build/a2fpga_proactive_gowin.log | \
+	    grep -E "LUT|DFF|MUX|BSRAM|Number of cells" ; \
+	else echo "synth-gowin: yosys not installed -- SYNTH-prep SKIPPED"; fi
 
 build/gen_proactive_vectors: $(PRO_VEC_GEN) $(PRO_SRC) $(PRO_HDR)
 	mkdir -p build

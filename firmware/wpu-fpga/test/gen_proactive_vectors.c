@@ -239,6 +239,10 @@ static void case_end(const char *name, int id)
 {
     snap_t s;
 
+    /* Uniform full register readout: every case verifies the DIRTY and
+     * counter registers through the port (A2-1874 removed the direct
+     * dirty wire to drop the 256-way write decode). */
+    read_result_registers();
     check_query(name);
     snapshot(&M, &s);
     if (id != ncase) {
@@ -278,7 +282,6 @@ static void case_ascending(unsigned n)
         g_busw((uint16_t)(0x4000u + i), vec_byte(i));
         g_adv();
     }
-    read_result_registers();
     case_end(name, ncase);
 }
 
@@ -292,7 +295,6 @@ static void case_out_of_window(void)
     g_idle();                /* a bus read is not snooped */
     g_busw(0x4000u, 0xCCu);  /* in window */
     g_adv();
-    read_result_registers();
     case_end("range", ncase);
 }
 
@@ -304,7 +306,6 @@ static void case_stale_gen(void)
     g_busw(0x4001u, 2u);
     g_adv();
     wreg(A2F_PRO_REG_GEN, 8u); /* mid-stream generation change */
-    read_result_registers();
     case_end("stale", ncase);
     /* re-arm with the new generation: fresh result */
     arm(0x4000u, 256u, 8u, 9u);
