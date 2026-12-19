@@ -323,23 +323,58 @@ int lsx_cols(const struct lx_cell *cells, int n, int width,
     return 1;
 }
 
-/* A2-1841: sort cells by bytewise name order, moving the whole cell (the
- * A2-894 entry cap is already enforced by the collector). */
+/* A2-2026: sort cells by bytewise name order with binary insertion over
+ * an 8-bit index array, then apply the permutation in place.  The old
+ * insertion sort shifted the whole struct lx_cell for every out-of-order
+ * entry (6.1K memcpy moves on /bin); this keeps index moves byte-sized,
+ * does O(n log n) strcmp() calls, and moves each cell at most once per
+ * permutation cycle.  The A2-894 entry cap is already enforced by the
+ * collector. */
+static unsigned char lx_sort_idx[LSX_MAX_ENTRIES];
+
 void lsx_sort_cells(struct lx_cell *cells, int n)
 {
-    int i, j;
+    int i, j, lo, hi, mid;
+    unsigned char key;
     if (!cells || n < 2)
         return;
     if (n > LSX_MAX_ENTRIES)
         n = LSX_MAX_ENTRIES;
+    for (i = 0; i < n; i++)
+        lx_sort_idx[i] = (unsigned char)i;
     for (i = 1; i < n; i++) {
-        struct lx_cell tmp = cells[i];
-        j = i - 1;
-        while (j >= 0 && strcmp(cells[j].name, tmp.name) > 0) {
-            cells[j + 1] = cells[j];
-            j--;
+        key = lx_sort_idx[i];
+        lo = 0;
+        hi = i;
+        while (lo < hi) {
+            mid = (lo + hi) >> 1;
+            if (strcmp(cells[lx_sort_idx[mid]].name,
+                       cells[key].name) <= 0)
+                lo = mid + 1;
+            else
+                hi = mid;
         }
-        cells[j + 1] = tmp;
+        for (j = i; j > lo; j--)
+            lx_sort_idx[j] = lx_sort_idx[j - 1];
+        lx_sort_idx[lo] = key;
+    }
+    for (i = 0; i < n; i++) {
+        int from;
+        struct lx_cell tmp;
+        if (lx_sort_idx[i] == (unsigned char)i)
+            continue;
+        tmp = cells[i];
+        j = i;
+        for (;;) {
+            from = lx_sort_idx[j];
+            lx_sort_idx[j] = (unsigned char)j;
+            if (from == i) {
+                cells[j] = tmp;
+                break;
+            }
+            cells[j] = cells[from];
+            j = from;
+        }
     }
 }
 

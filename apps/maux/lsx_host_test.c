@@ -231,6 +231,41 @@ int main(void)
         check(!strcmp(cs[2].name, "ccc") && cs[2].kind == 1 &&
               cs[2].ino == 3, "cells sort: tail fields follow");
     }
+    /* A2-2026: full 256-cell index sort keeps every field and stable order. */
+    {
+        static struct lx_cell cs[LSX_MAX_ENTRIES];
+        static char sn[LSX_MAX_ENTRIES][LSX_NAME_CAP];
+        int i2, sorted = 1;
+        for (i2 = 0; i2 < LSX_MAX_ENTRIES; i2++) {
+            int v = (i2 * 73 + 11) % LSX_MAX_ENTRIES;
+            snprintf(sn[i2], sizeof sn[i2], "n%03d", v);
+            cs[i2].name = sn[i2];
+            cs[i2].ino = (unsigned long)v;
+            cs[i2].kind = (unsigned char)(v & 3);
+            cs[i2].w = (unsigned char)(v & 7);
+        }
+        lsx_sort_cells(cs, LSX_MAX_ENTRIES);
+        for (i2 = 1; i2 < LSX_MAX_ENTRIES; i2++)
+            if (strcmp(cs[i2 - 1].name, cs[i2].name) > 0)
+                sorted = 0;
+        check(sorted, "256 cells sort in order");
+        check(!strcmp(cs[0].name, "n000") && cs[0].ino == 0 &&
+              cs[0].kind == 0 && cs[0].w == 0,
+              "cells sort: first cell metadata preserved");
+        check(!strcmp(cs[255].name, "n255") && cs[255].ino == 255 &&
+              cs[255].kind == 3 && cs[255].w == 7,
+              "cells sort: last cell metadata preserved");
+    }
+    {
+        struct lx_cell cs[4];
+        cs[0].name = "same"; cs[0].ino = 40; cs[0].kind = 1; cs[0].w = 1;
+        cs[1].name = "same"; cs[1].ino = 10; cs[1].kind = 2; cs[1].w = 2;
+        cs[2].name = "same"; cs[2].ino = 30; cs[2].kind = 3; cs[2].w = 3;
+        cs[3].name = "same"; cs[3].ino = 20; cs[3].kind = 0; cs[3].w = 4;
+        lsx_sort_cells(cs, 4);
+        check(cs[0].ino == 40 && cs[1].ino == 10 && cs[2].ino == 30 &&
+              cs[3].ino == 20, "cells sort is stable for duplicate names");
+    }
     {
         char *a5[] = { (char *)"lsx", (char *)"-C", (char *)"/bin" };
         char *a6[] = { (char *)"lsx", (char *)"-C1", (char *)"/bin" };
