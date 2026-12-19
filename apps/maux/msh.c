@@ -1277,7 +1277,10 @@ static LC_CODE int run_builtin(i8 id, int ac, char **av)
 /* A2-1944 (F1): a reserved word counts only in command position -- after a
  * separator or then/do/else/elif/{/! -- never as an argument (`echo for`
  * used to swallow the rest of the script as an unterminated loop). */
-static NOINLINE u8 cmd_pos(const char *base, const char *q)
+/* A2-1968: deliberately NOT NOINLINE -- inlining this into kw_at's call
+ * sites is 36 B smaller, and the consolidated msh is over the $BE00
+ * cold-load ceiling without it (the scan is per-keyword, not per-byte). */
+static u8 cmd_pos(const char *base, const char *q)
 {
     const char *t; u8 n, i; char c; u16 off;
     do { if (q == base) return 1; c = *--q; } while (is_ws(c));

@@ -205,8 +205,8 @@ MAUX_CL65 := sdk/maux/bin/maux-cl65
 MAUX_LC_BID = python3 scripts/lc-build-id.py --source $< --crt0 sdk/maux/llvm-mos/crt0-lc.S --ldscript sdk/maux/llvm-mos/link-lc.ld --lib $(MAUX_SDK)/libmaux.a --compiler $(LLVM)/mos-common-clang --linker $(LLVM)/ld.lld --driver $(MAUX_LLVM)
 $(BIN)/maux-llvm/msh.bin: apps/maux/msh.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
-	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -fno-builtin -DMSH_USE_LC"); \
-	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -fno-builtin -DMSH_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -fno-builtin -DMSH_USE_LC -Wl,-O2"); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -fno-builtin -DMSH_USE_LC -Wl,-O2 -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DAWK_USE_LC"); \
