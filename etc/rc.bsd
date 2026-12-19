@@ -1,0 +1,7 @@
+# /etc/rc.bsd -- maux single-pass boot (A2-539, M6 item #6).
+#
+# Reads /etc/rc.conf ONCE inside `/bin/service boot` and starts the enabled
+# services in order (vidmode, dmesg, timesync, inetd) with no per-service
+# shell fork. Source or run this from /etc/rc.
+
+/bin/service boot

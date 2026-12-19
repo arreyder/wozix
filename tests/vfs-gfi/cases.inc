@@ -1,0 +1,24 @@
+; A2-614 GFI cases: size bits 8-15, 16-23, then expected blocks lo, hi
+        .byte $00, $00, $01, $00 ; 0 B -> 1 blocks
+        .byte $00, $00, $01, $00 ; 1 B -> 1 blocks
+        .byte $01, $00, $01, $00 ; 511 B -> 1 blocks
+        .byte $02, $00, $02, $00 ; 512 B -> 2 blocks
+        .byte $02, $00, $02, $00 ; 513 B -> 2 blocks
+        .byte $03, $00, $02, $00 ; 1023 B -> 2 blocks
+        .byte $04, $00, $03, $00 ; 1024 B -> 3 blocks
+        .byte $FF, $00, $80, $00 ; 65535 B -> 128 blocks
+        .byte $00, $01, $81, $00 ; 65536 B -> 129 blocks
+        .byte $FB, $01, $FE, $00 ; 130047 B -> 254 blocks
+        .byte $FC, $01, $FF, $00 ; 130048 B -> 255 blocks
+        .byte $FD, $01, $FF, $00 ; 130559 B -> 255 blocks
+        .byte $FE, $01, $00, $01 ; 130560 B -> 256 blocks
+        .byte $FE, $01, $00, $01 ; 130561 B -> 256 blocks
+        .byte $FF, $01, $00, $01 ; 131071 B -> 256 blocks
+        .byte $00, $02, $01, $01 ; 131072 B -> 257 blocks
+        .byte $00, $02, $01, $01 ; 131073 B -> 257 blocks
+        .byte $20, $03, $91, $01 ; 204800 B -> 401 blocks
+        .byte $28, $00, $15, $00 ; 10240 B -> 21 blocks
+        .byte $93, $00, $4A, $00 ; 37647 B -> 74 blocks
+        .byte $FF, $7F, $00, $40 ; 8388607 B -> 16384 blocks
+        .byte $FE, $FF, $00, $80 ; 16776704 B -> 32768 blocks
+        .byte $FF, $FF, $00, $80 ; 16777215 B -> 32768 blocks

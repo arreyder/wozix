@@ -1,0 +1,538 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Agent 4 <agent-4@wozix.invalid>
+Date: Wed, 9 Dec 2026 12:00:00 -0600
+Subject: [PATCH] VFS: crash consistency via s_state VALID and strict metadata order (A2-681)
+
+On the A2-681 brief: every allocation persists bitmap before the
+initialized inode/zone before the pointer (dirent or zone entry) that
+references it; every free persists pointer removal before the bitmap
+clear; data blocks persist before the inode/indirect block that points
+at them. Full mx_flush barriers make every program point a consistent
+prefix, so a power cut can orphan (cleanable leak) but never dangle.
+
+- New rw_mark_dirty clears s_state VALID durably (one superblock
+  write) at the top of every mutating op; mx_sync restores VALID only
+  after everything is durable, so a clean power-off skips slow fsck.
+- Free paths (unlink/rmdir/truncate/drop) remove the pointer first,
+  then clear the bitmap, with a flush between; the inode update that
+  drops the last reference is itself durable.
+- Fresh directory zones are zeroed before the dirent lands; mkdir
+  orders bitmap, inode, then dirent; rw_write_data flushes fresh zones
+  before use and at end.
+- Host crash-injection oracle (CREATE/WRITE/TRUNC/UNLINK, cut after
+  every 512 B block write, a2minix fsck + fsck.minix on every image):
+  zero dangling/corrupt pointers on all cuts, at worst cleanable
+  leaks; s_state VALID after VFS_SYNC.
+
+---
+diff --git a/os/maux/vfs/minix_ro.h b/os/maux/vfs/minix_ro.h
+index 2203c1d..103985f 100644
+--- a/os/maux/vfs/minix_ro.h
++++ b/os/maux/vfs/minix_ro.h
+@@ -15,6 +15,7 @@
+ #include <stdint.h>
+ 
+ #define MX_MAGIC        0x2478u
++#define MINIX_VALID_FS  0x0001u      /* s_state: cleanly unmounted/synced */
+ #define MX_BLOCK512     512u
+ #define MX_ZONE_SIZE    1024u
+ #define MX_INODE_SIZE   64u
+diff --git a/os/maux/vfs/minix_rw.c b/os/maux/vfs/minix_rw.c
+index b530c8d..c0c3769 100644
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -89,6 +89,28 @@ static void rw_bit_free(uint8_t *map, uint32_t n)
+     map[n >> 3] &= (uint8_t)~(1u << (n & 7));
+ }
+ 
++/* A2-681 crash-consistency: bitmap bits are cleared only after the
++ * pointer removal that orphans the block/inode is durable, and the bit
++ * clear itself is made durable by the caller. Full mx_flush barriers
++ * carry the order: every program point is a consistent prefix, so any
++ * evicted subset is safe. */
++
++/* A2-681: clear VALID durably for the first dirty write of a generation.
++ * Called explicitly at the top of every mutating op (create/mkdir/write/
++ * truncate/unlink/rmdir/rename/set-gid): once per generation is enough,
++ * since later calls see s_state == 0 and skip the superblock write. Kept
++ * in this TU so mx_cache_get_mut stays byte-identical to 0009. */
++static int rw_mark_dirty(mx_fs_t *fs)
++{
++    uint8_t *sb = mx_cache_get_mut(fs, (uint32_t)1);
++    if (!sb)
++        return MX_EIO;
++    sb[18] = 0;
++    sb[19] = 0; /* s_state = dirty */
++    fs->s_state = 0;
++    return mx_flush(fs);
++}
++
+ static uint16_t rw_alloc_inode(mx_fs_t *fs)
+ {
+     uint8_t *m = mx_cache_get_mut(fs, (uint32_t)2);
+@@ -130,16 +152,19 @@ static uint32_t rw_zone_bit_from(mx_fs_t *fs, uint32_t hint)
+     return rw_bit_alloc(m, start, maxbit);
+ }
+ 
++/* A2-681: the cleared inode bit is durable; callers run this after the
++ * inode update that drops the last reference is itself durable. */
+ static void rw_free_inode(mx_fs_t *fs, uint16_t ino)
+ {
+     uint8_t *m;
+     if (ino < 1 || ino > fs->s_ninodes)
+         return;
+-    if (fs->imap_bits > 0 && ino >= fs->imap_bits)
+-        return;
+-    m = mx_cache_get_mut(fs, (uint32_t)2);
+-    if (m)
+-        rw_bit_free(m, ino);
++    if (fs->imap_bits == 0 || ino < fs->imap_bits) {
++        m = mx_cache_get_mut(fs, (uint32_t)2);
++        if (m)
++            rw_bit_free(m, ino);
++    }
++    mx_flush(fs);
+ }
+ 
+ static uint32_t rw_alloc_zone(mx_fs_t *fs)
+@@ -155,6 +180,8 @@ static uint32_t rw_alloc_zone(mx_fs_t *fs)
+     return bit ? (uint32_t)fs->s_firstdatazone + bit - 1 : 0;
+ }
+ 
++/* A2-681: the cleared zone bit is durable; callers run this after the
++ * pointer removal that orphaned the zone is itself durable. */
+ static void rw_free_zone(mx_fs_t *fs, uint32_t z)
+ {
+     uint8_t *m;
+@@ -162,11 +189,12 @@ static void rw_free_zone(mx_fs_t *fs, uint32_t z)
+     if (z < (uint32_t)fs->s_firstdatazone || z >= fs->s_zones)
+         return;
+     bit = z - (uint32_t)fs->s_firstdatazone + 1;
+-    if (fs->zmap_bits > 0 && bit >= fs->zmap_bits)
+-        return;
+-    m = mx_cache_get_mut(fs, (uint32_t)2 + (uint32_t)fs->s_imap_blocks);
+-    if (m)
+-        rw_bit_free(m, bit);
++    if (fs->zmap_bits == 0 || bit < fs->zmap_bits) {
++        m = mx_cache_get_mut(fs, (uint32_t)2 + (uint32_t)fs->s_imap_blocks);
++        if (m)
++            rw_bit_free(m, bit);
++    }
++    mx_flush(fs);
+ }
+ 
+ /* --- inode / zone mapping ------------------------------------------------ */
+@@ -202,6 +230,25 @@ static int rw_write_inode(mx_fs_t *fs, uint16_t ino, const mx_inode_t *in)
+     for (k = 0; k < 10; ++k)
+         wr32(p + 24 + k * 4, in->zone[k]);
+ #endif
++    /* A2-681: the inode (and every allocation, zeroing, or pointer removal
++     * that precedes this call in program order) is durable before any
++     * pointer or bitmap step that depends on it. A write-back eviction can
++     * persist any subset at any time; every program point is a consistent
++     * prefix, so any persisted subset is safe (at worst a cleanable leak). */
++    if (mx_flush(fs) != MX_OK)
++        return MX_EIO;
++    return MX_OK;
++}
++
++/* A2-681: drop one direct mapping durably (clear it, persist the inode,
++ * then clear and persist the bitmap bit). */
++static int rw_drop_direct(mx_fs_t *fs, mx_inode_t *in, uint16_t ino,
++                          uint32_t *slot, uint32_t z)
++{
++    *slot = 0;
++    if (rw_write_inode(fs, ino, in) != MX_OK)
++        return MX_EIO;
++    rw_free_zone(fs, z);
+     return MX_OK;
+ }
+ 
+@@ -298,6 +345,56 @@ static __attribute__((noinline)) uint32_t rw_next_zone(mx_fs_t *fs, mx_inode_t *
+     return (uint32_t)fs->s_firstdatazone + bit - 1u;
+ }
+ 
++/* One block of rw_write_data below, outlined so the loop and the block
++ * body each keep fewer live values on the 6502's small register file.
++ * noinline: without it the backend re-inlines this into its single caller
++ * and the combined frame spills just as badly as the inline loop did.
++ * Returns MX_OK, MX_ENOSPC, or MX_EIO. */
++static __attribute__((noinline)) int rw_write_block(mx_fs_t *fs, mx_inode_t *in, uint32_t block,
++                          uint32_t inblk, const uint8_t *q, uint32_t n)
++{
++    uint32_t z = 0;
++    uint8_t *p;
++    int fresh;
++    if (mx_zone_at(fs, in, block, &z) != MX_OK)
++        return MX_EIO;
++    fresh = (z == 0);
++    if (fresh) {
++        z = rw_next_zone(fs, in, block);
++        if (!z)
++            return MX_ENOSPC;
++        /* A2-681: a directory that grows into a reallocated zone must
++         * not expose the previous tenant's bytes as dirents: the whole
++         * fresh zone is zeroed first (regular-file zones carry opaque
++         * bytes the fsck never parses). */
++        if (mx_is_dir(in)) {
++            uint8_t *zp = mx_cache_get_mut(fs, z);
++            if (!zp)
++                return MX_EIO;
++            mx_zero(zp, 0u, MX_ZONE_SIZE);
++        }
++    }
++    p = mx_cache_get_mut(fs, z);
++    if (!p)
++        return MX_EIO;
++    {
++        uint8_t *d = p + inblk;
++        unsigned k = (unsigned)n;
++        unsigned k8 = k >> 3, kr = k & 7u;
++        while (k8--) {
++            *d++ = *q++; *d++ = *q++; *d++ = *q++; *d++ = *q++;
++            *d++ = *q++; *d++ = *q++; *d++ = *q++; *d++ = *q++;
++        }
++        while (kr--)
++            *d++ = *q++;
++    }
++    /* A2-681: a fresh zone's content is durable before rw_set_zone
++     * below references it. */
++    if (fresh && mx_flush(fs) != MX_OK)
++        return MX_EIO;
++    return rw_set_zone(fs, in, block, z);
++}
++
+ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
+                              const uint8_t *buf, uint32_t len)
+ {
+@@ -324,39 +421,23 @@ static int32_t rw_write_data(mx_fs_t *fs, mx_inode_t *in, uint32_t offset,
+         uint32_t block = pos / MX_ZONE_SIZE;
+         uint32_t inblk = pos % MX_ZONE_SIZE;
+         uint32_t n = MX_ZONE_SIZE - inblk;
+-        uint32_t z;
+-        uint8_t *p;
++        int r;
+         if (n > len - done)
+             n = len - done;
+         if (n > MX_GAP_BYTES) /* A2-614: bound each masked copy */
+             n = MX_GAP_BYTES;
+         mx_irq_gap();
+-        if (mx_zone_at(fs, in, block, &z) != MX_OK)
++        r = rw_write_block(fs, in, block, inblk, buf + done, n);
++        if (r == MX_ENOSPC)
++            return MX_ENOSPC;
++        if (r != MX_OK)
+             return MX_EIO;
+-        if (z == 0) {
+-            z = rw_next_zone(fs, in, block);
+-            if (!z)
+-                return MX_ENOSPC;
+-            if (rw_set_zone(fs, in, block, z) != MX_OK)
+-                return MX_EIO;
+-        }
+-        p = mx_cache_get_mut(fs, z);
+-        if (!p)
+-            return MX_EIO;
+-        {
+-            uint8_t *d = p + inblk;
+-            const uint8_t *q = buf + done;
+-            unsigned k = (unsigned)n;
+-            unsigned k8 = k >> 3, kr = k & 7u;
+-            while (k8--) {
+-                *d++ = *q++; *d++ = *q++; *d++ = *q++; *d++ = *q++;
+-                *d++ = *q++; *d++ = *q++; *d++ = *q++; *d++ = *q++;
+-            }
+-            while (kr--)
+-                *d++ = *q++;
+-        }
+         done += n;
+     }
++    /* A2-681: every data zone this write touched is durable before the
++     * inode update at the end of mx_write. */
++    if (mx_flush(fs) != MX_OK)
++        return MX_EIO;
+     if (offset + len > in->size)
+         in->size = offset + len;
+     return (int32_t)len;
+@@ -372,6 +453,9 @@ int32_t mx_write(mx_fs_t *fs, uint16_t ino, uint32_t offset, const void *buf, ui
+         return MX_EROFS;
+     if (len == 0)
+         return 0;
++    /* A2-681: the superblock VALID clear lands before any mutation. */
++    if (rw_mark_dirty(fs) != MX_OK)
++        return MX_EIO;
+     if (mx_read_inode(fs, ino, &in) != MX_OK)
+         return MX_EINVAL;
+     if (!mx_is_reg(&in) && !mx_is_dir(&in))
+@@ -387,51 +471,84 @@ int32_t mx_write(mx_fs_t *fs, uint16_t ino, uint32_t offset, const void *buf, ui
+ }
+ 
+ /* Free the single-indirect child blocks of a double-indirect master. The
+- * master block is re-fetched each step because rw_free_zone dirties the zmap
+- * slot and may evict the master's cache slot. */
+-static void rw_free_double_children(mx_fs_t *fs, uint32_t master)
++ * master block is re-fetched each step because the zmap slot dirtied by
++ * the bit clears may evict the master's cache slot.
++ * A2-681: strict per-entry order -- clear the entry, make the removal
++ * durable, and only then clear and persist the bitmap bit. */
++static int rw_free_double_children(mx_fs_t *fs, uint32_t master)
+ {
+     uint32_t k;
+     if (!mx_zone_valid(fs, master))
+-        return; /* 0 = hole, or out-of-range: never touch it */
++        return MX_OK; /* 0 = hole, or out-of-range: never touch it */
+     for (k = 0; k < MX_INDIRECT_PER; ++k) {
+         const uint8_t *p;
++        uint8_t *m;
++        uint32_t sub;
+         mx_irq_gap(); /* A2-614: 256 index entries */
+         p = mx_cache_get(fs, master);
+-        uint32_t sub;
+         if (!p)
+-            break;
++            return MX_EIO;
+         sub = rd32(p + k * 4u); /* Minix index blocks: consecutive uint32 */
+-        if (sub)
+-            rw_free_zone(fs, sub);
++        if (!sub)
++            continue;
++        m = mx_cache_get_mut(fs, master);
++        if (!m)
++            return MX_EIO;
++        wr32(m + k * 4u, 0);
++        if (mx_flush(fs) != MX_OK)
++            return MX_EIO;
++        rw_free_zone(fs, sub);
+     }
++    return MX_OK;
+ }
+ 
+ /* Free the data zones for logical blocks [from, to) and clear their
+- * mappings. Shared by rw_free_all_zones and mx_truncate (A2-572). */
+-static void rw_free_zone_range(mx_fs_t *fs, mx_inode_t *in, uint32_t from, uint32_t to)
++ * mappings. Shared by rw_free_all_zones and mx_truncate (A2-572).
++ * A2-681: strict per-block order -- clear the mapping, make the removal
++ * durable (index zone, then the inode itself), and only then clear and
++ * persist the bitmap bit. Holes (and unreadable mappings, left for fsck)
++ * are skipped exactly as before. */
++static int rw_free_zone_range(mx_fs_t *fs, mx_inode_t *in, uint32_t from, uint32_t to,
++                              uint16_t ino)
+ {
+     uint32_t b;
+     for (b = from; b < to; ++b) {
+         uint32_t z = 0;
+         mx_irq_gap(); /* A2-614: one gap per freed block */
+-        if (mx_zone_at(fs, in, b, &z) == MX_OK && z)
+-            rw_free_zone(fs, z);
+-        rw_set_zone(fs, in, b, 0);
++        if (mx_zone_at(fs, in, b, &z) != MX_OK || !z)
++            continue;
++        if (rw_set_zone(fs, in, b, 0) != MX_OK)
++            return MX_EIO;
++        if (rw_write_inode(fs, ino, in) != MX_OK)
++            return MX_EIO;
++        rw_free_zone(fs, z);
+     }
++    return MX_OK;
+ }
+ 
+-static void rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in)
++/* A2-681: every freed zone's mapping removal is durable (range entries via
++ * their own index writes, masters via the inode write below) before its
++ * bitmap bit is cleared and persisted. The caller persists the zeroed
++ * inode and clears the inode bit afterwards. */
++static int rw_free_all_zones(mx_fs_t *fs, mx_inode_t *in, uint16_t ino)
+ {
+     uint32_t nblocks = (in->size + MX_ZONE_SIZE - 1) / MX_ZONE_SIZE;
+-    rw_free_zone_range(fs, in, 0, nblocks);
+-    if (in->zone[7])
+-        rw_free_zone(fs, in->zone[7]);
++    if (rw_free_zone_range(fs, in, 0, nblocks, ino) != MX_OK)
++        return MX_EIO;
++    if (in->zone[7]) {
++        uint32_t z = in->zone[7];
++        if (rw_drop_direct(fs, in, ino, &in->zone[7], z) != MX_OK)
++            return MX_EIO;
++    }
+     if (mx_zone_valid(fs, in->zone[8])) {
+-        rw_free_double_children(fs, in->zone[8]);
+-        rw_free_zone(fs, in->zone[8]);
++        uint32_t z = in->zone[8];
++        if (rw_free_double_children(fs, z) != MX_OK)
++            return MX_EIO;
++        if (rw_drop_direct(fs, in, ino, &in->zone[8], z) != MX_OK)
++            return MX_EIO;
+     }
+     inode_zero(in);
++    return MX_OK;
+ }
+ 
+ /* --- path / directory helpers ------------------------------------------- */
+@@ -579,6 +696,9 @@ int mx_set_gid(mx_fs_t *fs, uint16_t ino, uint16_t gid)
+     int e = mx_read_inode(fs, ino, &in);
+     if (e != MX_OK)
+         return e;
++    /* A2-681: the superblock VALID clear lands before any mutation. */
++    if (rw_mark_dirty(fs) != MX_OK)
++        return MX_EIO;
+     in.gid = gid;
+     return rw_write_inode(fs, ino, &in);
+ }
+@@ -592,6 +712,9 @@ int mx_create(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+ 
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
++    /* A2-681: the superblock VALID clear lands before any mutation. */
++    if (rw_mark_dirty(fs) != MX_OK)
++        return MX_EIO;
+     e = rw_split(path, parent, sizeof parent, name, sizeof name);
+     if (e)
+         return e;
+@@ -637,6 +760,9 @@ int mx_mkdir(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+ 
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
++    /* A2-681: the superblock VALID clear lands before any mutation. */
++    if (rw_mark_dirty(fs) != MX_OK)
++        return MX_EIO;
+     e = rw_split(path, parent, sizeof parent, name, sizeof name);
+     if (e)
+         return e;
+@@ -660,11 +786,9 @@ int mx_mkdir(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+     ni.nlinks = 2;
+     ni.size = 2u * MX_DIRENT_SIZE;
+     ni.zone[0] = z;
+-    if (rw_write_inode(fs, nino, &ni) != MX_OK) {
+-        rw_free_zone(fs, z);
+-        rw_free_inode(fs, nino);
+-        return MX_EIO;
+-    }
++    /* A2-681: the initialized directory zone is written before the inode
++     * that references it, and both ride the write below ahead of the
++     * dirent. */
+     p = mx_cache_get_mut(fs, z);
+     if (!p) {
+         rw_free_zone(fs, z);
+@@ -679,6 +803,11 @@ int mx_mkdir(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+     wr16(p + MX_DIRENT_SIZE, pino);
+     p[MX_DIRENT_SIZE + 2] = '.';
+     p[MX_DIRENT_SIZE + 3] = '.';
++    if (rw_write_inode(fs, nino, &ni) != MX_OK) {
++        rw_free_zone(fs, z);
++        rw_free_inode(fs, nino);
++        return MX_EIO;
++    }
+ 
+     e = rw_dir_add(fs, pino, name, nino);
+     if (e) {
+@@ -701,6 +830,9 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
+     mx_inode_t in;
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
++    /* A2-681: the superblock VALID clear lands before any mutation. */
++    if (rw_mark_dirty(fs) != MX_OK)
++        return MX_EIO;
+     if (mx_read_inode(fs, ino, &in) != MX_OK)
+         return MX_EINVAL;
+     if (!mx_is_reg(&in))
+@@ -735,15 +867,21 @@ int mx_truncate(mx_fs_t *fs, uint16_t ino, uint32_t new_size)
+                 }
+             }
+         }
+-        rw_free_zone_range(fs, &in, keep, old);
++        /* A2-681: unmaps (durable per block above, then the masters
++         * below) before any bitmap bit is cleared. */
++        if (rw_free_zone_range(fs, &in, keep, old, ino) != MX_OK)
++            return MX_EIO;
+         if (keep <= MX_DIRECT_ZONES && in.zone[7]) {
+-            rw_free_zone(fs, in.zone[7]);
+-            in.zone[7] = 0;
++            uint32_t z = in.zone[7];
++            if (rw_drop_direct(fs, &in, ino, &in.zone[7], z) != MX_OK)
++                return MX_EIO;
+         }
+         if (keep <= (uint32_t)MX_DIRECT_ZONES + MX_INDIRECT_PER && mx_zone_valid(fs, in.zone[8])) {
+-            rw_free_double_children(fs, in.zone[8]);
+-            rw_free_zone(fs, in.zone[8]);
+-            in.zone[8] = 0;
++            uint32_t z = in.zone[8];
++            if (rw_free_double_children(fs, z) != MX_OK)
++                return MX_EIO;
++            if (rw_drop_direct(fs, &in, ino, &in.zone[8], z) != MX_OK)
++                return MX_EIO;
+         }
+         in.size = new_size;
+     }
+@@ -765,6 +903,9 @@ int mx_unlink(mx_fs_t *fs, const char *path)
+ 
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
++    /* A2-681: the superblock VALID clear lands before any mutation. */
++    if (rw_mark_dirty(fs) != MX_OK)
++        return MX_EIO;
+     e = rw_split(path, parent, sizeof parent, name, sizeof name);
+     if (e)
+         return e;
+@@ -786,7 +927,10 @@ int mx_unlink(mx_fs_t *fs, const char *path)
+     if (ci.nlinks > 0)
+         ci.nlinks = (uint16_t)(ci.nlinks - 1);
+     if (ci.nlinks == 0) {
+-        rw_free_all_zones(fs, &ci);
++        /* A2-681: dirent removal (above, durable via mx_write) ->
++         * zone unmaps -> zeroed inode -> bitmap bits. */
++        if (rw_free_all_zones(fs, &ci, cino) != MX_OK)
++            return MX_EIO;
+         rw_write_inode(fs, cino, &ci);
+         rw_free_inode(fs, cino);
+     } else {
+@@ -804,6 +948,9 @@ int mx_rmdir(mx_fs_t *fs, const char *path)
+ 
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
++    /* A2-681: the superblock VALID clear lands before any mutation. */
++    if (rw_mark_dirty(fs) != MX_OK)
++        return MX_EIO;
+     e = rw_split(path, parent, sizeof parent, name, sizeof name);
+     if (e)
+         return e;
+@@ -825,7 +972,8 @@ int mx_rmdir(mx_fs_t *fs, const char *path)
+     e = rw_dir_remove(fs, pino, name, &cino);
+     if (e)
+         return e;
+-    rw_free_all_zones(fs, &ci);
++    if (rw_free_all_zones(fs, &ci, cino) != MX_OK)
++        return MX_EIO;
+     rw_write_inode(fs, cino, &ci);
+     rw_free_inode(fs, cino);
+     if (mx_read_inode(fs, pino, &np) == MX_OK && np.nlinks > 0) {
+@@ -845,6 +993,9 @@ int mx_rename_samedir(mx_fs_t *fs, const char *old_path, const char *new_path)
+ 
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
++    /* A2-681: the superblock VALID clear lands before any mutation. */
++    if (rw_mark_dirty(fs) != MX_OK)
++        return MX_EIO;
+     e = rw_split(old_path, op, sizeof op, on, sizeof on);
+     if (e)
+         return e;
+@@ -885,11 +1036,19 @@ int mx_rename_samedir(mx_fs_t *fs, const char *old_path, const char *new_path)
+ int mx_sync(mx_fs_t *fs)
+ {
+     uint8_t *sb;
++    int e;
+     if (!fs || !fs->write_blk512)
+         return MX_EROFS;
++    /* A2-681: everything is durable before VALID is restored -- a crash
++     * before this point still finds s_state dirty and takes the fsck
++     * path, never a skipped check over a dirty image. */
++    e = mx_flush(fs);
++    if (e != MX_OK)
++        return e;
+     sb = mx_cache_get_mut(fs, (uint32_t)1);
+     if (!sb)
+         return MX_EIO;
+-    wr16(sb + 18, (uint16_t)1); /* s_state = clean */
++    wr16(sb + 18, MINIX_VALID_FS); /* s_state = clean */
++    fs->s_state = MINIX_VALID_FS;
+     return mx_flush(fs);
+ }

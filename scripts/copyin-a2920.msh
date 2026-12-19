@@ -1,0 +1,59 @@
+# A2-920 part 1: COPYIN_ENTRY in the Language Card ($E000), four bytes a
+# round (A2-909 @ c87d0cb).  Staged at /root/a2920.msh and run as
+# `msh /root/a2920.msh`.  Kept well under 4 KiB: msh slurps the whole script
+# into its ~9.7 KiB heap, so a bigger file dies with `msh: oom` before its
+# first echo.
+#
+# COPYIN_ENTRY is every file read and every syscall buffer (aux -> Main), so
+# the heavy readers below are the exercise: cksum of /bin/msh (46,425 B) and
+# /boot/maux (87,040 B) each cross ~170 and ~340 chained calls, and the
+# /root/sNN sweep pins the routine's own branches: s16/s17/s31 are under 32
+# bytes (the short 2x loop), s32 is the first long call, s33/s34/s35 are the
+# 1/2/3 tail bytes past the four-byte groups, s255 is one full call, s256 and
+# s257 add a tail, s300 is 255 + a 45-byte second call, s1024 and s4096 walk
+# the cross-bank stubs.  Their cksums are computed on the host over the same
+# bytes, so a single wrong byte anywhere in the path fails the check.
+echo A2920-START
+id
+echo A2920-ID
+uname -a
+echo A2920-UNAME
+lsslot
+echo A2920-LSSLOT
+lsblk
+echo A2920-LSBLK
+free
+echo A2920-FREE
+df /
+echo A2920-DF
+echo BIN=$(ls /bin | wc -l)
+echo A2920-BIN
+echo BINL=$(ls -l /bin | wc -l)
+echo A2920-BINL
+ls -l /bin/msh /boot/maux
+echo A2920-LS
+wc -c /bin/msh /boot/maux
+echo A2920-WC
+cksum /bin/msh
+echo A2920-CKMSH
+cksum /boot/maux
+echo A2920-CKMX
+true
+echo A2920-TRUE
+echo A2920-SWEEPW
+wc -c /root/s16 /root/s17 /root/s31 /root/s32 /root/s33 /root/s34 /root/s35 /root/s255 /root/s256 /root/s257 /root/s300 /root/s1024 /root/s4096
+echo A2920-SWEEPC
+cksum /root/s16 /root/s17 /root/s31 /root/s32 /root/s33 /root/s34 /root/s35 /root/s255 /root/s256 /root/s257 /root/s300 /root/s1024 /root/s4096
+echo A2920-TMPWRITE > /tmp/a2920.txt
+wc -c /tmp/a2920.txt
+cat /tmp/a2920.txt
+rm /tmp/a2920.txt
+ls /tmp/a2920.txt
+echo TMPLEFT=$(ls /tmp | wc -l)
+echo A2920-TMP
+credtest
+echo A2920-CRED
+resvtest
+echo A2920-RESV
+sync
+echo A2920-DONE

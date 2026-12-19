@@ -4,27 +4,14 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../include/maux.h"
-
-#ifdef __CC65__
-#define OSERROR _oserror
-#else
-extern unsigned char __oserror;
-#define OSERROR __oserror
-#endif
-int __fastcall__ __osmaperrno(unsigned char oserror);
+#include "internal.h"
 
 #define SYS_SPAWN 1
 #define SYS_WAIT  3
 #define SYS_PIPE  4
 #define SYS_DUP2  9
 
-static int fail(unsigned char code)
-{
-    OSERROR = code;
-    errno = __osmaperrno(code);
-    return -1;
-}
+#define fail maux_fail
 
 /* maux_syscall_a: low byte = A after the call, bit 8 = carry (error). */
 static int result(unsigned r)
@@ -32,11 +19,6 @@ static int result(unsigned r)
     if (r & 0x100)
         return fail((unsigned char)r);
     return r & 0xFF;
-}
-
-unsigned char maux_oserror(void)
-{
-    return OSERROR;
 }
 
 /* Bytes needed for a NULL-terminated vector's strings and pointers. */
@@ -122,13 +104,25 @@ int maux_pipe(int fds[2])
         return -1;
     fds[0] = out[0];
     fds[1] = out[1];
+    maux_nb_set(out[0], 0);
+    maux_nb_set(out[1], 0);
     return 0;
 }
 
 int maux_dup2(int oldfd, int newfd)
 {
     unsigned char parm[2];
+    int r;
+    if (oldfd < 0 || oldfd > 7 || newfd < 0 || newfd > 7) {
+        errno = EBADF;
+        return -1;
+    }
     parm[0] = (unsigned char)oldfd;
     parm[1] = (unsigned char)newfd;
-    return result(maux_syscall_a(SYS_DUP2, parm));
+    r = result(maux_syscall_a(SYS_DUP2, parm));
+    if (r >= 0) {
+        maux_rw_reset(newfd);
+        maux_nb_set(newfd, maux_nb_get(oldfd));     /* the flag follows the file (A2-961) */
+    }
+    return r;
 }

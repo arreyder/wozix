@@ -99,10 +99,14 @@ static void open_store(void)
     poolcap = bm_size(pool);
 }
 
+/* Input/run staging ends before output/merge starts. Reuse the first
+ * 512 bytes of the output block while forming runs. */
+static unsigned char obuf[2048];
+#define STAGE_SIZE 512u
+
 /* sorted buffer -> one run, written through a staging block */
 static void flush_run(void)
 {
-    static unsigned char stage[512];
     unsigned i, k = 0, n;
     if (!nlines)
         return;
@@ -116,15 +120,15 @@ static void flush_run(void)
     runoff[nruns++] = stored;
     for (i = 0; i < nlines; ++i) {
         n = lines[i][0] + 1u;
-        if (k + n > sizeof stage) {
-            store(stage, k);
+        if (k + n > STAGE_SIZE) {
+            store(obuf, k);
             k = 0;
         }
-        memcpy(stage + k, lines[i], n);
+        memcpy(obuf + k, lines[i], n);
         k += n;
     }
     if (k)
-        store(stage, k);
+        store(obuf, k);
     runoff[nruns] = stored;
     nlines = 0;
     blen = 0;
@@ -132,7 +136,6 @@ static void flush_run(void)
 
 /* output through one 2 KiB block: one write() per block, not per line
  * (each write is a maux WRITE, i.e. a ProDOS MLI call) */
-static unsigned char obuf[2048];
 static unsigned olen;
 
 static void oflush(void)

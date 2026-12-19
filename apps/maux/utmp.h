@@ -1,0 +1,156 @@
+/* utmp.h -- the login records getty writes and who and w read (A2-876).
+ *
+ * One 32-byte record per terminal line, encoded byte by byte so host tests
+ * and the 6502 agree on it. The file is small and rewritten whole; a line
+ * has one getty, so there is no locking. A record whose process has gone
+ * (getty killed) is for readers to drop: see utmp_alive in who and w. */
+#ifndef MAUX_UTMP_H
+#define MAUX_UTMP_H
+
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+
+#define UT_SIZE   32
+#define UT_MAX    8
+#define UT_MAGIC  0xA2
+#define UT_USER   1
+#define UT_LINE   10
+#define UT_NAME   12
+
+/* /var/run is on the read-only ProDOS volume on a ProDOS-root card, so the
+ * Minix mount is the second place (netd keeps its state the same way). */
+#ifndef UTMP_PATH0                      /* host tests use their own */
+#define UTMP_PATH0 "/var/run/utmp"
+#define UTMP_PATH1 "/mnt/MINIX/var/run/utmp"
+#endif
+static const char *const utmp_paths[2] = { UTMP_PATH0, UTMP_PATH1 };
+
+struct utmp_ent {
+    unsigned char type;             /* 0 = free, UT_USER */
+    unsigned char pid;              /* the session's shell */
+    unsigned char getty;            /* the getty that wrote the record */
+    char line[UT_LINE];             /* "ttya0", NUL padded */
+    char user[UT_NAME];
+    unsigned long login;            /* seconds since 1970; 0 = no clock */
+    unsigned char nomsg;            /* mesg n: write and wall leave it alone (A2-896) */
+};
+
+static void ut_encode(const struct utmp_ent *e, unsigned char *r)
+{
+    unsigned char i;
+
+    memset(r, 0, UT_SIZE);
+    r[0] = UT_MAGIC;
+    r[1] = e->type;
+    r[2] = e->pid;
+    r[3] = e->getty;
+    memcpy(r + 4, e->line, UT_LINE);
+    memcpy(r + 4 + UT_LINE, e->user, UT_NAME);
+    for (i = 0; i < 4; i++)
+        r[26 + i] = (unsigned char)(e->login >> (8 * i));
+    r[30] = e->nomsg;
+}
+
+/* 0 for a record that holds a session, -1 for anything else. */
+static int ut_decode(const unsigned char *r, struct utmp_ent *e)
+{
+    if (r[0] != UT_MAGIC || r[1] != UT_USER)
+        return -1;
+    e->type = r[1];
+    e->pid = r[2];
+    e->getty = r[3];
+    memcpy(e->line, r + 4, UT_LINE);
+    memcpy(e->user, r + 4 + UT_LINE, UT_NAME);
+    e->line[UT_LINE - 1] = 0;
+    e->user[UT_NAME - 1] = 0;
+    e->login = (unsigned long)r[26] | ((unsigned long)r[27] << 8) |
+               ((unsigned long)r[28] << 16) | ((unsigned long)r[29] << 24);
+    e->nomsg = r[30] == 1;
+    return 0;
+}
+
+/* The records in `path`, at most max. 0 for an empty or unreadable file;
+ * -1 only when it cannot be opened. A short tail is ignored. */
+static __attribute__((noinline)) int ut_read(const char *path, struct utmp_ent *out, int max)
+{
+    unsigned char r[UT_SIZE];
+    int fd = open(path, O_RDONLY);
+    int n = 0, got, have;
+
+    if (fd < 0)
+        return -1;
+    for (;;) {
+        for (have = 0; have < UT_SIZE; have += got) {
+            got = (int)read(fd, r + have, (unsigned)(UT_SIZE - have));
+            if (got <= 0)
+                break;
+        }
+        if (have < UT_SIZE || n >= max)
+            break;
+        if (!ut_decode(r, &out[n]))
+            n++;
+    }
+    close(fd);
+    return n;
+}
+
+/* The records of the first utmp that has any: 0 if the files are empty,
+ * -1 if there is none. */
+static __attribute__((noinline)) int ut_read_any(struct utmp_ent *out, int max)
+{
+    int i, n, found = -1;
+
+    for (i = 0; i < 2; i++) {
+        n = ut_read(utmp_paths[i], out, max);
+        if (n > 0)
+            return n;
+        if (!n)
+            found = 0;
+    }
+    return found;
+}
+
+/* Replace the record for `line` with *e, or drop it when e is NULL. */
+static int ut_update(const char *path, const char *line,
+                     const struct utmp_ent *e)
+{
+    static struct utmp_ent all[UT_MAX];
+    unsigned char r[UT_SIZE];
+    int n, i, fd, rc = 0;
+
+    n = ut_read(path, all, UT_MAX);
+    if (n < 0)
+        n = 0;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -1;
+    for (i = 0; i < n; i++) {
+        if (!strncmp(all[i].line, line, UT_LINE))
+            continue;
+        ut_encode(&all[i], r);
+        if (write(fd, r, UT_SIZE) != UT_SIZE)
+            rc = -1;
+    }
+    if (e) {
+        ut_encode(e, r);
+        if (write(fd, r, UT_SIZE) != UT_SIZE)
+            rc = -1;
+    }
+    close(fd);
+    return rc;
+}
+
+/* getty's write: the first path that takes it. Returns that path, so the
+ * record is removed from where it went, or NULL. */
+static const char *ut_write(const struct utmp_ent *e)
+{
+    int i;
+
+    for (i = 0; i < 2; i++)
+        if (!ut_update(utmp_paths[i], e->line, e))
+            return utmp_paths[i];
+    return 0;
+}
+
+#endif

@@ -4,20 +4,39 @@
 .proc http_snapshot
         ldx #http_size-1
 @copy:  lda http_template,x
-        jsr http_put
+        jsr tcp_replay_store
         dex
         cpx #$FF
         bne @copy
         lda rate_state
+.ifdef HIGHSPEED
+        beq @base_rate
+        lda rate_target
+        cmp #HS_CTRL_9600
+        beq @base_rate
+        cmp #HS_CTRL_115200
+        bne @fields
+        ldx #http_baud-http_template+5
+@fast:  lda hs_115200-(http_baud-http_template),x
+        jsr tcp_replay_store
+        dex
+        cpx #http_baud-http_template-1
+        bne @fast
+        jmp @fields
+@base_rate:
+        ldx #http_baud-http_template+5
+.else
         cmp #2
-        beq :+
+        beq @fields
         ldx #http_baud-http_template+4
+.endif
 @baud:  lda http_slow-(http_baud-http_template),x
-        jsr http_put
+        jsr tcp_replay_store
         dex
         cpx #http_baud-http_template-1
         bne @baud
-:       ldx #http_rx-http_template
+@fields:
+        ldx #http_rx-http_template
         lda net_rx+1
         jsr http_hex
         lda net_rx
@@ -61,37 +80,27 @@
         cmp #$3A
         bcc :+
         adc #6
-:       jsr http_put
+:       jsr tcp_replay_store
         inx
         rts
 .endproc
 
-.proc http_put
-        ldy tcp_slot
-        bne @second
-        sta http_data,x
-        rts
-@second:
-        sta http_data_second,x
-        rts
-.endproc
-
-.proc http_payload_byte
-        lda tcp_slot
-        bne @second
-        lda http_data,x
-        rts
-@second:
-        lda http_data_second,x
-        rts
-.endproc
+        .include "../net/tcp-replay.inc"
 
 .segment "RODATA"
+.ifdef HIGHSPEED
+http_slow: .byte " 9600 "
+.else
 http_slow: .byte " 9600"
+.endif
 http_template:
         .byte "HTTP/1.0 200 OK",13,10,"Content-Type: text/plain",13,10,13,10
         .byte "Apple IIe NMOS 6502",13,10,"SSC baud: "
-http_baud: .byte "19200",13,10,"IPv4 RX/TX: "
+http_baud: .byte "19200"
+.ifdef HIGHSPEED
+        .byte " "
+.endif
+        .byte 13,10,"IPv4 RX/TX: "
 http_rx:   .byte "0000/0000",13,10,"Uptime ticks (100ms hex): "
 http_time: .byte "0000",13,10,"Image bytes (hex): "
 http_image: .byte "0000",13,10,"Native entry: $"
@@ -99,5 +108,12 @@ http_entry: .byte "0000",13,10
 http_size = *-http_template
 .assert http_size <= 200, error, "HTTP response exceeds one TCP segment"
 .segment "DATA"
-http_data: .res http_size
-http_data_second: .res http_size
+.ifdef TCP_STREAM
+TCP_REPLAY_SIZE = TCP_MSS
+.else
+TCP_REPLAY_SIZE = http_size
+.endif
+tcp_replay_first: .res TCP_REPLAY_SIZE
+tcp_replay_second: .res TCP_REPLAY_SIZE
+http_data = tcp_replay_first
+http_data_second = tcp_replay_second

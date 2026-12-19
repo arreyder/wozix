@@ -1,0 +1,85 @@
+From 28d8bc4d06058a1057a92b86b151442481ad6284 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 16 Dec 2026 10:42:41 -0600
+Subject: [PATCH] Direct kernel: hold the line only for a byte actually in
+ flight (A2-1303)
+
+A2-1290's SER_HOLD enables the transmitter ($09), drains, then holds
+($01) on every call.  The $09 phase is a receive window to the peer,
+so in idle mode a sending peer dribbled bytes into the drain at every
+tick/syscall door; the reader never entered the idle-mode SER_WINDOW
+and the 32-byte blocking read lost 10 to overruns (check-direct-ssc-burst
+run_read, jumper-off).
+
+Track the one state the dance actually needs: a DATA byte written and
+TDRE not yet seen (SER_TXDIRTY, ser.s's flat state area -- LSEG has no
+spare byte).  SER_TXBYTE sets it, SER_TXWAIT clears it when the register
+empties, and SER_HOLD runs the A2-1290 enable/drain/hold only while it
+is set -- a clean hold is a bare $01, so the idle-mode window flow
+control is untouched.  The A2-1290 wedge path (hold with a byte in
+flight) is unchanged.
+---
+ src/kernel/ser.s | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index 142aac6..900bfe4 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -123,6 +123,8 @@ SER_TXBYTE  pha
+             pla
+             stx   :send+1          ;absolute DATA store: no dummy RX read
+ :send       sta   $C0A8
++            lda   #1               ;A2-1303: the byte is in flight
++            sta   SER_TXDIRTY      ;  until TDRE comes back
+             lda   SER_HELD
+             beq   :done
+             lda   P_IDX            ;keep TX enabled between bytes of one write
+@@ -145,6 +147,7 @@ SER_TXBYTE  pha
+ SER_TXWAIT  jsr   SER_SAMPLE
+             and   #SER_TDRE
+             beq   SER_TXWAIT
++            stz   SER_TXDIRTY      ;A2-1303: the register is empty
+             rts
+ * Reading STATUS clears the IRQ latch. During masked TX, take what
+ * the ACIA holds AND the character in flight at every sample: the
+@@ -313,7 +316,16 @@ SER_READ
+ *-- syscall and timer doors hold it across masked work, including MLI.
+ SER_CMD_ON  equ   $09      ;DTR, RX IRQ on, TX IRQ off, RTS low
+ SER_CMD_OFF equ   $01      ;the same with RTS high: stop sending
+-SER_HOLD    lda   #SER_CMD_ON       ;A2-1290: COMMAND $01 (RTS high)
++SER_HOLD    lda   SER_TXDIRTY      ;A2-1303: only a byte actually in
++            beq   :stop             ;  flight needs the A2-1290
++                                    ;  enable/drain/hold dance.  Doing
++                                    ;  it on every hold opened the line
++                                    ;  ($09) each tick, so a sending
++                                    ;  peer dribbled bytes into the
++                                    ;  drain and the idle-mode window
++                                    ;  (SER_TICK/SER_WINDOW) never
++                                    ;  caught the stream: overruns.
++            lda   #SER_CMD_ON       ;A2-1290: COMMAND $01 (RTS high)
+             jsr   SER_CMD           ;also stops our transmitter, so a
+                                     ;hold with a byte in flight wedges
+                                     ;TDRE forever (the next SER_TXBYTE
+@@ -328,9 +340,10 @@ SER_HOLD    lda   #SER_CMD_ON       ;A2-1290: COMMAND $01 (RTS high)
+                                     ;scratch, free here)
+ :hwait      jsr   SER_SAMPLE        ;reads STATUS and takes RX
+             and   #SER_TDRE
+-            bne   :stop             ;data register empty: safe to hold
++            bne   :clean            ;data register empty: safe to hold
+             dec   SER_SPANS
+             bne   :hwait
++:clean      stz   SER_TXDIRTY
+ :stop       lda   #1
+             sta   SER_HELD
+             lda   #SER_CMD_OFF
+@@ -366,4 +379,6 @@ SER_PTR     ds    2
+ SER_BYTE    ds    1
+ SER_FLOW    ds    1     ;1 = XOFF sent, XON owed
+ SER_NEW     ds    1     ;apple2-lab 0005: ISR queued bytes
++SER_TXDIRTY ds    1     ;A2-1303: 1 = a DATA byte is in flight
++                       ;(TDRE not seen since); flat, not LSEG
+ *-- SER_RING (256 B): inc/mm.kbss.equ, low main.
+-- 
+2.53.0
+

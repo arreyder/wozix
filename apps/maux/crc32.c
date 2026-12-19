@@ -1,0 +1,174 @@
+/* crc32 -- standard IEEE CRC-32 over files or stdin, offloaded to the
+ * A2FPGA Proactive Streaming Reducer (A2-1679).
+ *
+ * The polynomial and the init/final xor are the reducer's
+ * A2F_RDC_OP_CRC32 (reflected 0xEDB88320, init/final 0xFFFFFFFF), i.e.
+ * the zlib/PKZIP CRC-32 -- NOT the POSIX `cksum` algorithm (which is the
+ * non-reflected CRC-32/CKSUM with the length appended), so this is a
+ * separate tool and not a rewrite of /bin/cksum.
+ *
+ * The input is read in fixed RAM windows and each window is a seeded
+ * reducer op (A2-1683's CRC_SEED register): the running state is the
+ * previous window's final CRC xored with 0xFFFFFFFF, so the whole file
+ * streams with no crc32_combine() on the hot path.  When the card is
+ * absent or
+ * WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 (or --no-offload) is set, the SDK
+ * runs the identical 65C02 software path.  0 kernel bytes.
+ *
+ *   crc32 [--no-offload] [--lanes 1|2|4] [file ...]
+ *
+ * Output: one `<crc32> <bytes> <name>` line per input ("-" for stdin).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+
+#include "a2fpga_maux.h"
+#include "a2fpga_reducer.h" /* A2F_RDC_LANES_* */
+
+#include "crc32_core.h"
+
+/* One reducer window; the guest buffer is static (no allocation). */
+#define CRC32_CHUNK 4096u
+static uint8_t crc_buf[CRC32_CHUNK];
+
+static void usage(void)
+{
+    printf("usage: crc32 [--no-offload] [--lanes 1|2|4] [file ...]\n");
+    printf("  standard IEEE CRC-32 (zlib/PKZIP polynomial)\n");
+    printf("  --no-offload  force the 65C02 software path\n");
+    printf("  --lanes N     reducer lanes (default: card default)\n");
+    printf("  no file or \"-\": read stdin\n");
+    printf("env: WOZIX_NO_OFFLOAD=1 or WOZIX_OFFLOAD=0 forces software\n");
+}
+
+static uint8_t lanes_code(unsigned lanes)
+{
+    if (lanes == 2u) {
+        return A2F_RDC_LANES_2;
+    }
+    if (lanes == 4u) {
+        return A2F_RDC_LANES_4;
+    }
+    return A2F_RDC_LANES_1;
+}
+
+/* CRC-32 of an open fd through the SDK.  Each 4 KiB window is a seeded
+ * reducer op (A2-1683): the running state is the previous window's final
+ * CRC xored with 0xFFFFFFFF, so there is no crc32_combine on the hot path.
+ * Returns 0, or -1 on a read error.  *out is the final CRC, *bytes the
+ * length consumed. */
+static int crc_fd(a2f_sdk_t *sdk, int fd, uint32_t *out, uint32_t *bytes)
+{
+    uint32_t st = 0xFFFFFFFFu; /* pre-final-xor running state */
+    uint32_t nbytes = 0u;
+
+    for (;;) {
+        ssize_t n = read(fd, crc_buf, (unsigned)CRC32_CHUNK);
+        uint32_t fin = 0u;
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (a2f_sdk_crc32_seed(sdk, (uint16_t)(uintptr_t)crc_buf, (uint16_t)n,
+                               A2F_SDK_SPACE_MAIN, st, &fin) != 0) {
+            return -1;
+        }
+        st = fin ^ 0xFFFFFFFFu;
+        nbytes += (uint32_t)n;
+    }
+    *out = st ^ 0xFFFFFFFFu; /* crc32("") == 0 */
+    *bytes = nbytes;
+    return 0;
+}
+
+static int crc_named(a2f_sdk_t *sdk, const char *name, int fd)
+{
+    uint32_t crc = 0u;
+    uint32_t bytes = 0u;
+    if (crc_fd(sdk, fd, &crc, &bytes) != 0) {
+        fprintf(stderr, "crc32: %s: read error\n", name);
+        return 1;
+    }
+    printf("%08lx %lu %s\n", (unsigned long)crc, (unsigned long)bytes, name);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    a2f_sdk_t sdk;
+    a2f_sdk_io_t io;
+    int no_offload = 0;
+    unsigned lanes = 0u;
+    int files = 0;
+    int rc = 0;
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            usage();
+            return 0;
+        } else if (strcmp(a, "--no-offload") == 0) {
+            no_offload = 1;
+        } else if (strcmp(a, "--lanes") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "crc32: --lanes needs 1, 2 or 4\n");
+                return 2;
+            }
+            lanes = (unsigned)atoi(argv[++i]);
+            if (lanes != 1u && lanes != 2u && lanes != 4u) {
+                fprintf(stderr, "crc32: --lanes must be 1, 2 or 4\n");
+                return 2;
+            }
+        } else if (a[0] == '-' && a[1] != '\0') {
+            fprintf(stderr, "crc32: unknown option %s\n", a);
+            usage();
+            return 2;
+        }
+    }
+
+    if (a2f_maux_sdk_init(&sdk, &io) != 0) {
+        fprintf(stderr, "crc32: SDK init failed\n");
+        return 2;
+    }
+    if (lanes != 0u) {
+        (void)a2f_sdk_set_lanes(&sdk, lanes_code(lanes));
+    }
+    if (no_offload) {
+        sdk.offload_disabled = 1u;
+    }
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            continue; /* option */
+        }
+        if (strcmp(a, "-") == 0) {
+            rc |= crc_named(&sdk, "-", 0);
+            files = 1;
+        } else {
+            int fd = open(a, O_RDONLY);
+            if (fd < 0) {
+                fprintf(stderr, "crc32: %s: cannot open\n", a);
+                rc = 1;
+            } else {
+                rc |= crc_named(&sdk, a, fd);
+                close(fd);
+            }
+            files = 1;
+        }
+    }
+    if (!files) {
+        rc |= crc_named(&sdk, "-", 0);
+    }
+    return rc;
+}

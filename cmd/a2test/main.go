@@ -4,6 +4,11 @@
 //	a2test sim  [-report FILE]   sim65 + mos-sim benchmarks vs host oracle
 //	a2test emu  [-report FILE]   boot every test image in MAME, check results
 //	a2test report [-out FILE]    combine reports into a Markdown table
+//
+//	a2test difftest [-spec FILE] [-report FILE] [-image FILE] [-out FILE]
+//	                             native commands vs Linux host; -image
+//	                             overrides the suite's disk image, -out
+//	                             writes a Markdown summary (both optional)
 //	a2test publish -root DIR IMAGE...   immutable, checksummed image publish
 //	a2test tnfs-check -addr H:P -root DIR   fetch every latest image over TNFS, verify sha256
 //
@@ -55,7 +60,7 @@ func p(parts ...string) string { return filepath.Join(append([]string{root}, par
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff|netbench|netbench-check [flags]")
+		fmt.Fprintln(os.Stderr, "usage: a2test sim|emu|difftest|compat|report|publish|tnfs-check|benchmark|bench-diff|netbench|netbench-check|scale-audit|a2cc-peer [flags]")
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
@@ -69,7 +74,14 @@ func main() {
 	repeat := fs.Int("repeat", 1, "netbench: captures per workload")
 	soak := fs.Bool("soak", false, "netbench: include extended transfers and lifecycle cases")
 	window := fs.Int("window", 1, "netbench: serial reply credit window (1 to 8)")
-	netDisk := fs.String("disk", p("build", "disks", "maux-pool.po"), "netbench: play image to copy for each capture")
+	netDisk := fs.String("disk", p("build", "disks", "maux-pool.po"), "netbench/scale-audit: play image to copy for each capture")
+	scaleFrames := fs.Int("frames", 0, "scale-audit: extended diagnostic frame budget")
+	peerSerial := fs.String("serial", "", "scale-audit/a2cc-peer: physical serial device (9600 8N1) host-peer mode")
+	peerListen := fs.String("listen", "", "scale-audit/a2cc-peer: loopback TCP bridge host:port host-peer mode")
+	peerTimeout := fs.Duration("timeout", 180*time.Second, "scale-audit/a2cc-peer: host-peer wait bound")
+	a2ccPort := fs.Int("cc-port", 7700, "a2cc-peer: ccsvc loopback port (0 = ephemeral)")
+	a2ccCache := fs.String("cache", "", "a2cc-peer: explicit cache dir (default fresh temp)")
+	a2ccRoot := fs.String("cc-root", root, "a2cc-peer: worktree root for ccsvc (sdk, toolchains)")
 	benchJSON := fs.String("json", p("build", "reports", "benchmark.json"), "benchmark: JSON results")
 	base := fs.String("base", p("benchmarks", "baseline.json"), "bench-diff: baseline results")
 	newer := fs.String("new", p("build", "reports", "benchmark.json"), "bench-diff: new results")
@@ -78,9 +90,14 @@ func main() {
 	pmem := fs.String("mem", "io", "profile: io | zp | all (memory watched)")
 	pcov := fs.Bool("coverage", false, "profile: print code coverage")
 	th := fs.String("thresholds", p("benchmarks", "thresholds.json"), "bench-diff: thresholds")
-	spec := fs.String("spec", "", "difftest: suite spec (tests/diff/*.json)")
+	spec := fs.String("spec", "", "difftest/unix-accept: suite spec")
+	uaShell := fs.String("shell", "", "unix-accept: override shell binary (e.g. sh or msh)")
+	diskImage := fs.String("image", "", "unix-accept/difftest: override disk image path")
+	pbSrc := fs.String("src", "benchmarks/workloads/prime_cc.c", "profile-build: C source file to compile & profile")
+	pbOpt := fs.String("opt", "-O2", "profile-build: optimization flag")
 	fs.Parse(os.Args[2:])
-	if slices.Contains([]string{"emu", "profile", "coverage", "benchmark", "netbench"}, cmd) {
+	hostPeer := (cmd == "scale-audit" || cmd == "a2cc-peer") && (*peerSerial != "" || *peerListen != "")
+	if !hostPeer && slices.Contains([]string{"emu", "profile", "profile-build", "coverage", "benchmark", "netbench", "scale-audit"}, cmd) {
 		lock, err := lockEmulatorReports()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -92,13 +109,42 @@ func main() {
 	var code int
 	switch cmd {
 	case "difftest":
-		code = runDifftest(*spec, *report)
+		// -image and -out are global flags shared with other subcommands;
+		// only honor -out here when it was explicitly passed, so default
+		// runs keep writing nothing but the JSON report. -image already
+		// defaults to "" (unset).
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		mdOut := ""
+		if visited["out"] {
+			mdOut = *out
+		}
+		code = runDifftest(*spec, *report, *diskImage, mdOut)
+	case "unix-accept":
+		code = runUnixAccept(*spec, *report, *uaShell, *diskImage)
+	case "profile-build":
+		code = runProfileBuild(*pbSrc, *pbOpt)
 	case "compat":
 		code = runCompat(p("build", "disks", "maux-ports.po"), p("docs", "compat-matrix.md"))
 	case "sim":
 		code = runSim(*report)
+	case "cases":
+		// The registered emulator case names, one per line (integration
+		// gate manifest check, docs/integration/gate.md).
+		for _, c := range emuCases {
+			fmt.Println(c.Name)
+		}
+		return
 	case "emu":
 		code = runEmu(*report, *jobs, *only)
+	case "a2cc-peer":
+		code = runA2CCPeer(*peerSerial, *peerListen, *report, *peerTimeout, *a2ccPort, *a2ccCache, *a2ccRoot)
+	case "scale-audit":
+		if hostPeer {
+			code = runScaleAuditPeer(*peerSerial, *peerListen, *report, *peerTimeout)
+		} else {
+			code = runScaleAudit(*report, *netDisk, *scaleFrames)
+		}
 	case "netbench":
 		code = runNetBench(*report, *jobs, *repeat, *only, *soak, *window, *netDisk)
 	case "netbench-check":
@@ -255,30 +301,47 @@ func runSim(reportPath string) int {
 
 // ---------------------------------------------------------------- emu
 
+func caseWallBudget(c emuCase) time.Duration {
+	if c.WallSeconds > 0 {
+		return time.Duration(c.WallSeconds) * time.Second
+	}
+	return 5 * time.Minute
+}
+
+func applyCaseTimeBudget(c emuCase, o *emu.Options) {
+	if c.Seconds > 0 {
+		o.Seconds = c.Seconds
+	}
+}
+
 type emuCase struct {
-	Name      string
-	Frames    int
-	Tool      string
-	Payload   string          // expected mailbox payload (non-bench)
-	Screen    []string        // substrings expected on the 40-col text page
-	Switches  map[string]bool // expected display soft-switch state
-	Bench     bool
-	Profile   string
-	RomPath   string
-	Disk      string   // default build/disks/<Name>.po; else a repo-relative or absolute path
-	Env       []string // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
-	MemDump   string
-	Keys      string                       // typed after A2_KEY_DELAY frames
-	Post      func(r *emu.Result) []string // extra checks (replace the mailbox checks)
-	NMOS      bool                         // diskless A2MON on the stock apple2e driver
-	Monitor   bool                         // run `a2mon selftest` against the live serial socket
-	NetGW     bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
-	TCPGW     string                       // native TCP fixture, with URLs substituted into Keys
-	MonArgs   []string                     // extra a2mon flags (e.g. -resident)
-	Uthernet  bool                         // emu-run -U: Uthernet + private TAP network
-	Speed     int                          // throttle (x real time); networked cases need real time
-	MonExpect []string                     // substrings the selftest output must contain
-	MonReject []string                     // ...and must not contain
+	Name        string
+	Frames      int
+	Seconds     int // optional case-specific MAME ceiling, after fixture defaults
+	WallSeconds int // optional case-specific wall-clock deadline
+	Tool        string
+	Payload     string          // expected mailbox payload (non-bench)
+	Screen      []string        // substrings expected on the 40-col text page
+	Switches    map[string]bool // expected display soft-switch state
+	Bench       bool
+	Profile     string
+	RomPath     string
+	Disk        string   // default build/disks/<Name>.po; else a repo-relative or absolute path
+	Env         []string // harness variables (A2_CAPS=off, A2_KEY_DELAY=...)
+	MemDump     string
+	Keys        string                       // typed after A2_KEY_DELAY frames
+	Post        func(r *emu.Result) []string // extra checks (replace the mailbox checks)
+	NMOS        bool                         // diskless A2MON on the stock apple2e driver
+	Monitor     bool                         // run `a2mon selftest` against the live serial socket
+	NetGW       bool                         // serve internal/netgw + a test HTTP server on the serial socket; @HTTP@ in Keys = its URL
+	TCPGW       string                       // native TCP fixture, with URLs substituted into Keys
+	MonArgs     []string                     // extra a2mon flags (e.g. -resident)
+	Uthernet    bool                         // emu-run -U: Uthernet + private TAP network
+	Speed       int                          // throttle (x real time); networked cases need real time
+	MonExpect   []string                     // substrings the selftest output must contain
+	MonReject   []string                     // ...and must not contain
+	MonTool     string                       // host tool for Monitor cases (default a2mon)
+	MonCommand  string                       // monitor subcommand; default selftest
 }
 
 var emuCases = []emuCase{
@@ -350,6 +413,75 @@ var emuCases = []emuCase{
 			}
 			return bad
 		}},
+	{Name: "maux-sdk-posix2", Frames: 3600, Disk: "build/disks/maux-sdk.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1800"},
+		Keys: "cposix2\r{w:1200}lcposix2\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			if n := strings.Count(txt, "CPOSIX2 OK"); n != 2 {
+				bad = append(bad, fmt.Sprintf("CPOSIX2 OK seen %d times, want 2 (cc65, LLVM-MOS)", n))
+			}
+			if strings.Contains(txt, "FAIL") {
+				bad = append(bad, "a check failed (see screen)")
+			}
+			return bad
+		}},
+	mauxSDKPollCase("stock", "NOSYS 1 checks (OK)"),
+	mauxSDKPollCase("patched", "OK 25 checks"),
+	// Interactive msh (apps/maux/msh.c): launches msh interactively, tests
+	// prompt, arithmetic, pipeline, and clean exit back to stock sh.
+	{Name: "maux-msh", Frames: 3600, Disk: "build/disks/maux-unix.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1800"},
+		Keys: "msh\r{w:400}echo MSH-OK $((6*7))\r{w:400}printf 'b\\na\\n' | sort\r{w:400}exit\r{w:300}echo BACK-OK\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{"msh$", "MSH-OK 42", "BACK-OK"} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			return bad
+		}},
+	// Native sysadmin tools backed by SYS_KSTAT (patch 0008): uptime, free,
+	// ups, top -b, vmstat, iostat, and read-only netstat.
+	{Name: "maux-sysadmin", Frames: 6000, Disk: "build/disks/maux-unix.po",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=2400"},
+		Keys: "uptime; free; ups -e; top -b -n 2 -d 1; vmstat 1 2; iostat; netstat; echo SYSADMIN-OK\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{"prodos-mli", "ipc-pipe", "Network transport", "SYSADMIN-OK"} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			if strings.Contains(txt, "SYS_KSTAT unavailable") {
+				bad = append(bad, "SYS_KSTAT unavailable on patched kernel")
+			}
+			return bad
+		}},
+	// End-to-end native maux workstation + remote compilation workflow:
+	// msh + vi + evi + cc (real TCP over SSC/a2netgw -> Linux a2cc) +
+	// ZX02-4K + CRC-32 + cc65 & llvm-mos + cache hit + edit/recompile +
+	// diagnostics + native /bin/make orchestration.
+	{Name: "maux-dev-e2e", Frames: 45000, Disk: "build/disks/maux-unix.po", TCPGW: "a2cc",
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=18000", "A2_SSC_IRQ=on"},
+		Keys: "msh\r{w:180}" +
+			"export CC_SERVER=@A2CC@\r{w:30}" +
+			"vi /tmp/v.c\r{w:180}i/* vi ok */\x1b:wq\r{w:180}" +
+			"evi /tmp/h.c\r{w:180}i#include <stdio.h>\rint main(void){\r  printf(\"Hello, world!\\n\");\rreturn 0;\r}\x1b:wq\r{w:180}" +
+			"printf 'int main(){return nope;}\\n' >/tmp/b.c\r{w:60}" +
+			"printf 'all: /tmp/hm\\n\\n/tmp/hm: /tmp/h.c\\n\\tcc --compiler=cc65 -O2 --window=8 /tmp/h.c -o /tmp/hm\\n' >/tmp/mk\r{w:60}" +
+			"printf 'cc --compiler=cc65 -O2 --window=8 /tmp/h.c -o /tmp/h1 >/tmp/l1 && /tmp/h1 >/tmp/o1\\n' >/tmp/d.sh\r{w:60}" +
+			"printf 'cc --compiler=llvm-mos -O2 --window=8 /tmp/h.c -o /tmp/h2 >/tmp/l2 && /tmp/h2 >/tmp/o2\\n' >>/tmp/d.sh\r{w:60}" +
+			"printf 'cc --compiler=cc65 -O2 --window=8 /tmp/h.c -o /tmp/h3 >/tmp/l3\\nevi +3 /tmp/h.c\\n' >>/tmp/d.sh\r{w:60}" +
+			"printf 'cc --compiler=cc65 -O2 --window=8 /tmp/h.c -o /tmp/h1 >/tmp/l4 && /tmp/h1 >/tmp/o3\\n' >>/tmp/d.sh\r{w:60}" +
+			"printf 'cc --window=8 /tmp/b.c -o /tmp/b 2>/tmp/be; echo $? >/tmp/br\\nmake -f /tmp/mk && /tmp/hm >/tmp/mo\\n' >>/tmp/d.sh\r{w:60}" +
+			"msh /tmp/d.sh\r{w:18500}:%s/world/Apple IIe/g\r:wq\r",
+		Speed: 4,
+		Post:  checkDevE2E},
 	// Ports (ports/): sbase sha256sum on a 4 KiB fixture, checked against
 	// the host's own hash of the same file. Also the profile base for
 	// `make profile PROG=maux-sha256sum`.
@@ -391,6 +523,7 @@ var emuCases = []emuCase{
 			}
 			return []string{"ps | wc -l line not found on screen"}
 		}},
+	mauxByeCase(),
 	mauxBanksCase(8), mauxBanksCase(16), mauxBanksCase(32), mauxBanksCase(64), mauxBanksCase(128),
 	// bsort (apps/maux/bsort.c): 1200 lines (~31 KB, 3 runs) through the
 	// data pool, output read back from the disk image and checked against
@@ -413,7 +546,7 @@ var emuCases = []emuCase{
 		Post:  checkNetConcurrent},
 	{Name: "maux-tcp", Frames: 13500, Disk: "build/disks/maux-pool.po", TCPGW: "echo",
 		Env:   []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=6000", "A2_SSC_IRQ=on"},
-		Keys:  "lctcp ticks > /tmp/base\r{w:480}anc -v @ECHO@ /tmp/netin /tmp/one > /tmp/log1 &\r{w:60}lanc -v @ECHO@ /tmp/netin /tmp/two > /tmp/log2 &\r{w:60}lctcp ticks > /tmp/ticks &\r{w:0}lbsort -v /tmp/w1 > /tmp/w1s\r",
+		Keys:  "lctcp ticks > /tmp/base\r{w:480}anc -v @ECHO@ /tmp/netin /tmp/one > /tmp/log1 2>&1 &\r{w:60}lanc -v @ECHO@ /tmp/netin /tmp/two > /tmp/log2 2>&1 &\r{w:60}lctcp ticks > /tmp/ticks &\r{w:0}lbsort -v /tmp/w1 > /tmp/w1s\r",
 		Speed: 4,
 		Post:  checkTCPEcho},
 	{Name: "maux-tcp-lifecycle", Frames: 4800, Disk: "build/disks/maux-pool.po", TCPGW: "life",
@@ -596,9 +729,13 @@ func mauxBanksCase(n int) emuCase {
 	if n < 128 {
 		env = append(env, fmt.Sprintf("A2_RW_BANKS=%d", n))
 	}
-	return emuCase{Name: fmt.Sprintf("maux-banks-%d", n), Frames: 900 + 300*k, Disk: "build/disks/maux-patched.po",
+	// `wc` is run once first so the pipeline's wc spawn is a warm lazy-free
+	// hit (no file load). A cold, preemptible wc load (patch 0013) otherwise
+	// lets ps scan the process table before wc's PCB exists: ps then lists one
+	// process fewer (A2-371), a test race rather than a bank leak.
+	return emuCase{Name: fmt.Sprintf("maux-banks-%d", n), Frames: 1050 + 300*k, Disk: "build/disks/maux-patched.po",
 		Env:  env,
-		Keys: strings.Repeat("sleep 300 &\r", k) + "ps | wc -l\r{w:900}" + strings.Repeat("sleep 300 &\r", 3) + "echo BANKS-DONE\r",
+		Keys: "wc -l </dev/null\r{w:150}" + strings.Repeat("sleep 300 &\r", k) + "ps | wc -l\r{w:900}" + strings.Repeat("sleep 300 &\r", 3) + "echo BANKS-DONE\r",
 		Post: func(r *emu.Result) []string {
 			txt := r.ScreenText()
 			var bad []string
@@ -718,6 +855,7 @@ type emuCaseResult struct {
 	RegionCycles map[string]uint64    `json:"region_cycles,omitempty"`
 	Gateway      *netgw.Stats         `json:"gateway,omitempty"`
 	Scheduler    map[string]tickProbe `json:"scheduler,omitempty"`
+	ScaleAudit   *scaleEvidence       `json:"scale_audit,omitempty"`
 }
 
 type emuReport struct {
@@ -732,9 +870,23 @@ func runEmu(reportPath string, jobs int, only string) int {
 	cases := emuCases
 	if only != "" {
 		cases = nil
-		for _, c := range emuCases {
-			if slices.Contains(strings.Split(only, ","), c.Name) {
+		// Supplemental probes are available by explicit name without
+		// becoming a workload in the existing gate or case manifest.
+		available := append(slices.Clone(emuCases), netdTransportSmoke())
+		available = append(available, conditionCases()...)
+		available = append(available, mauxMinixCase())
+		available = append(available, mauxMinixRWCase())
+		names := strings.Split(only, ",")
+		for _, c := range available {
+			if slices.Contains(names, c.Name) {
 				cases = append(cases, c)
+			}
+		}
+		// An unknown name must not silently select nothing and pass.
+		for _, n := range names {
+			if !slices.ContainsFunc(available, func(c emuCase) bool { return c.Name == n }) {
+				fmt.Fprintf(os.Stderr, "a2test emu: unknown case %q\n", n)
+				return 2
 			}
 		}
 	}
@@ -786,7 +938,7 @@ func runCase(c emuCase, want map[string]uint16) emuCaseResult {
 
 func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 	res := emuCaseResult{check: check{Name: c.Name}}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), caseWallBudget(c))
 	defer cancel()
 	img := p("build", "disks", c.Name+".po")
 	if c.Disk != "" {
@@ -865,7 +1017,12 @@ func runCaseAt(c emuCase, want map[string]uint16, outDir string) emuCaseResult {
 		}
 		defer tcp.stop()
 	}
+	applyCaseTimeBudget(c, &opts)
 	r, err := emu.Run(ctx, opts)
+	if tcp != nil && tcp.scale != nil {
+		evidence := tcp.scale.snapshot()
+		res.ScaleAudit = &evidence
+	}
 	if err != nil {
 		res.Status, res.Detail = "fail", err.Error()
 		if errors.Is(err, emu.ErrNoROMs) {
@@ -1332,7 +1489,15 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 		"-o", p("build", "reports", c.Name+"-selftest.json")}, c.MonArgs...)
 	monCtx, stopMonitor := context.WithCancel(ctx)
 	defer stopMonitor()
-	mon := exec.CommandContext(monCtx, p("build", "tools", "a2mon"), append(args, "selftest")...)
+	tool := "a2mon"
+	if c.MonTool != "" {
+		tool = c.MonTool
+	}
+	command := c.MonCommand
+	if command == "" {
+		command = "selftest"
+	}
+	mon := exec.CommandContext(monCtx, p("build", "tools", tool), append(args, command)...)
 	mon.Stdout, mon.Stderr = &out, &out
 	if err := mon.Start(); err != nil {
 		return fail(err.Error())
@@ -1412,4 +1577,128 @@ func runMonitorCase(ctx context.Context, c emuCase, opts emu.Options, res emuCas
 		res.Screen = er.r.Text40
 	}
 	return res
+}
+
+// mauxByeCase (A2-581, default since A2-582): `bye /mnt/MAUX/TENANT.SYSTEM`,
+// then the relaunched shell answers `ls` and `echo`, on the target
+// (Mockingboard) tier. It needs maux patch 0017: without it TMR_REARM leaves
+// K_IRQ_HOOK on TIMER_ISR_NOP after bye, T1 is never acked and the machine
+// sits in an IRQ storm (A2-581). The checks mirror maux check_mame.py's bye
+// phase: the return line, the tenant's BYE.MARK, and a shell that answers
+// afterwards. (The mouse VBL tier that check_mame.py uses needs the a2mouse
+// romset, which roms/mame does not carry.)
+func mauxByeCase() emuCase {
+	return emuCase{Name: "maux-bye", Frames: 2700, Disk: "build/disks/maux-patched.po", Profile: "target",
+		Env:  []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=1200"},
+		Keys: "pwd\r{w:200}bye /mnt/MAUX/TENANT.SYSTEM\r{w:900}ls /mnt/MAUX\r{w:300}echo BYE-ALIVE\r",
+		Post: func(r *emu.Result) []string {
+			var bad []string
+			rows := map[string]bool{}
+			for _, l := range r.Screen {
+				rows[strings.ToLower(strings.TrimSpace(l))] = true
+			}
+			blob := strings.ToLower(r.ScreenText())
+			if !rows["welcome back."] {
+				bad = append(bad, "missing the return line 'Welcome back.'")
+			}
+			if !strings.Contains(blob, "bye.mark") {
+				bad = append(bad, "missing the tenant's BYE.MARK in ls /mnt/MAUX")
+			}
+			if !rows["bye-alive"] {
+				bad = append(bad, "shell did not answer after bye (no BYE-ALIVE row)")
+			}
+			return bad
+		}}
+}
+
+// mauxMinixRWCase (A2-625): the read-write Minix mount (maux patches 0021 +
+// 0022, VFS b59-patches through 0008) on the same card. Writes a new file
+// with a redirect (CREATE, OPEN, SET_EOF 0, WRITE, CLOSE) and reads it back,
+// copies the ProDOS /bin/sh onto the mount and cksums the copy, truncates and
+// rewrites an existing file through a redirect, removes the new file, and
+// checks ProDOS still reads and writes in the same session. Post then runs
+// scripts/check-minix-rw-run.py on the run's unit 2: both fscks clean and
+// every file's bytes as expected. Opt-in by name (-only maux-minix-rw). STK
+// taps as in maux-minix, for the write path's stack high-water mark.
+func mauxMinixRWCase() emuCase {
+	return emuCase{Name: "maux-minix-rw", Frames: 15000, Disk: "build/disks/maux-minix-card.hdv", Profile: "target",
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1500", "A2_POST_FRAMES=1500",
+			"A2_TIMELINE_BOOT=1", "A2_TIMELINE_REGISTERS=1", "A2_TIMELINE=STK:0140:C0",
+			// instruction trace over the first writes (CREATE/OPEN/SET_EOF/
+			// WRITE/CLOSE, the read-back, cp's start) for the masked stretches
+			"A2_PROFILE=/work/build/emu/maux-minix-rw/trace.log",
+			"A2_PROFILE_START=frame:2700", "A2_PROFILE_STOP=frame:4300"},
+		Keys: "cat /mnt/MINIX/HELLO\r{w:400}cksum /mnt/MINIX/BIN/MID.BIN\r{w:900}" +
+			"echo x > /mnt/MINIX/NEW\r{w:600}cat /mnt/MINIX/NEW\r{w:300}" +
+			"cp /bin/sh /mnt/MINIX/SH.CP\r{w:4000}cksum /mnt/MINIX/SH.CP\r{w:3000}" +
+			"echo trunc > /mnt/MINIX/HELLO\r{w:600}cat /mnt/MINIX/HELLO\r{w:300}" +
+			"rm /mnt/MINIX/NEW\r{w:400}cat /mnt/MINIX/NEW\r{w:300}" +
+			"echo PRODOS-OK > /tmp/p; cat /tmp/p\r{w:400}echo RW-DONE\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{
+				"hello from pdcp",
+				"3071606712 10240 /mnt/MINIX/BIN/MID.BIN",
+				"1483591091 37647 /mnt/MINIX/SH.CP",
+				"trunc",
+				"cat: cannot open /mnt/MINIX/NEW",
+				"PRODOS-OK",
+				"RW-DONE",
+			} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			out, err := exec.Command("python3", "-B", "scripts/check-minix-rw-run.py", r.OutDir).CombinedOutput()
+			if err != nil {
+				bad = append(bad, "unit-2 host check failed:\n"+string(out))
+			}
+			return bad
+		}}
+}
+
+// mauxMinixCase (A2-587): the read-only Minix v2 mount (maux patch 0018 +
+// the VRES/VBOOT glue) on the A2-582 single-card layout, built by
+// scripts/build-maux-vfs.sh: unit 1 = the play volume with VBOOT, VRES and
+// B59VFS, unit 2 = an a2minix import-po image. Opt-in by name (-only
+// maux-minix): its disk is not a Makefile product. Reads a one-block and a
+// ten-block Minix file (cksum against the host), sizes one through
+// find -size (GET_FILE_INFO + OPEN + GET_EOF), lists one (ls -l), and checks
+// the error paths (missing file, write refused) and that ProDOS still reads
+// and writes in the same session. The STK taps record every main page-1
+// write (the whole stack page) for the stack high-water mark.
+func mauxMinixCase() emuCase {
+	return emuCase{Name: "maux-minix", Frames: 6600, Disk: "build/disks/maux-minix-card.hdv", Profile: "target",
+		Env: []string{"A2_CAPS=off", "A2_KEY_DELAY=1500", "A2_POST_FRAMES=1500",
+			"A2_TIMELINE_BOOT=1", "A2_TIMELINE_REGISTERS=1", "A2_TIMELINE=STK:0140:C0"},
+		Keys: "cat /mnt/MINIX/HELLO\r{w:400}cksum /mnt/MINIX/BIN/MID.BIN\r{w:900}" +
+			"find /mnt/MINIX/BIN/MID.BIN -size 10240c\r{w:600}ls -l /mnt/MINIX/HELLO\r{w:400}" +
+			"cat /mnt/MINIX/NOPE\r{w:300}echo x > /mnt/MINIX/HELLO\r{w:300}" +
+			"echo PRODOS-OK > /tmp/p; cat /tmp/p\r{w:400}echo MINIX-DONE\r",
+		Post: func(r *emu.Result) []string {
+			txt := r.ScreenText()
+			var bad []string
+			for _, want := range []string{
+				"hello from pdcp",
+				"3071606712 10240 /mnt/MINIX/BIN/MID.BIN",
+				"cat: cannot open /mnt/MINIX/NOPE",
+				"PRODOS-OK",
+				"MINIX-DONE",
+			} {
+				if !strings.Contains(txt, want) {
+					bad = append(bad, "screen lacks "+want)
+				}
+			}
+			found := false
+			for _, l := range r.Screen {
+				if strings.TrimSpace(l) == "/mnt/MINIX/BIN/MID.BIN" {
+					found = true
+				}
+			}
+			if !found {
+				bad = append(bad, "find -size 10240c did not print the path")
+			}
+			return bad
+		}}
 }

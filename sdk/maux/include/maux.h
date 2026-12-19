@@ -23,6 +23,66 @@ unsigned __fastcall__ maux_syscall_a(unsigned char call, void *parm);
  * have no exact errno, so check this for them. */
 unsigned char maux_oserror(void);
 
+/* Phase 4b VFS-native metadata/rename (lab patch 0024, A2-732): wrappers
+ * for SYS_VSETATTR (32) and SYS_VRENAME (33) in vfs_sys.o (linked only by
+ * binaries that call them), plus SYS_CUTOVER (31). On a stock/pre-0024
+ * kernel every call fails cleanly with ENOSYS. Path arguments are taken
+ * as ordinary C strings; the length-prefixed wire encoding is internal.
+ *
+ * maux_vsetattr applies the fields named by a.mask (VSA_M_* bits) to the
+ * Minix file at a.path. Unmasked fields are ignored by the engine but
+ * the 14-byte wire block always carries every field. */
+#define VSA_M_MODE  1
+#define VSA_M_UID   2
+#define VSA_M_GID   4
+#define VSA_M_MTIME 8
+struct maux_vsetattr {
+    const char *path;
+    unsigned int mask;    /* VSA_M_* bits */
+    unsigned int mode;    /* VSA_M_MODE */
+    unsigned int uid;     /* VSA_M_UID */
+    unsigned int gid;     /* VSA_M_GID */
+    unsigned long mtime;  /* VSA_M_MTIME, seconds */
+};
+int maux_vsetattr(const struct maux_vsetattr *a);
+/* Set the system clock to Unix seconds (root only; the direct kernel's pdos
+ * takes it as a setattr with this as its whole mask and no file). */
+#define VSA_M_CLOCK 0x80
+int maux_settime(unsigned long secs);
+/* Flush the file layer and mark the volume clean (anyone; the same way, with
+ * VSA_M_SYNC as the whole mask). sync(2) is this. */
+#define VSA_M_SYNC 0x40
+int maux_syncfs(void);
+/* Cross-directory VFS rename (Bank-59 VFS_RENAME $0A). */
+int maux_vrename(const char *from, const char *to);
+/* VFS statfs (Bank-59 VFS_STATFS $10, SYS_VSTATFS 34): the mounted
+ * Minix fs's geometry. The path only selects the mount -- the op always
+ * reads the mount root, so any servable VFS path returns the same block.
+ * 28-byte LE mx_statfs_t: total/free blocks, total/free inodes,
+ * block_size, s_state, first_data_zone, reserved. Since A2-1355 the
+ * reserved word carries the mounted-root identity stamped by the
+ * Bank-59 handler: LE bytes [root_slot 1..7, root_unit 1..8, 'S', 'P'],
+ * or 0 when the integrator recorded none (old kernel) -- decode it
+ * fail-closed, never guess. In-memory size
+ * varies (64-bit `long` on the host); the wire block is always 28
+ * and every field crosses through explicit LE get/put. */
+struct maux_vstatfs {
+    unsigned long total_blocks;
+    unsigned long free_blocks;
+    unsigned long total_inodes;
+    unsigned long free_inodes;
+    unsigned int block_size;
+    unsigned int s_state;
+    unsigned long first_data_zone;
+    unsigned long reserved;
+};
+int maux_vstatfs(const char *path, struct maux_vstatfs *out);
+/* VFS hard link (Bank-59 VFS_LINK $11, SYS_VLINK 35): OLD must exist,
+ * NEW must not. The engine takes OLD in PTR1, NEW in PTR2. */
+int maux_vlink(const char *oldpath, const char *newpath);
+/* Retire ProDOS and switch to the VFS image (SYS_CUTOVER, no parm). */
+int maux_cutover(void);
+
 #define MAUX_ERR_NOMEM  0xE0
 #define MAUX_ERR_INVAL  0xE1
 #define MAUX_ERR_NOSYS  0xE2
@@ -70,6 +130,51 @@ int maux_pipe(int fds[2]);
 
 /* maux_dup2: make newfd refer to what oldfd refers to; returns newfd. */
 int maux_dup2(int oldfd, int newfd);
+
+/* Per-fd binary mode for fds 0-2 (default 0 = maux text translation).
+ * Returns previous mode (0 or 1), or -1/EBADF on invalid fd. fds 3+ are
+ * always binary (returns 1). */
+int __fastcall__ maux_set_binary(int fd, int on);
+int __fastcall__ maux_get_binary(int fd);
+
+/* ---- readiness polling (SYS_POLL, call 30, patch 0010) -----------------
+ * maux_poll: wait for any descriptor in mask (bit n = fd n, fds 0-7) to
+ * become ready, or until the 32-bit absolute 60 Hz tick deadline is
+ * reached (deadline == 0 means no timeout: block until ready or signal).
+ * For a non-blocking readiness check, pass the current tick count (e.g.
+ * from maux_tick()).
+ *
+ * Ready conditions (kernel v1, procpoll.s):
+ *   - pipe read end: bytes buffered OR no writer remaining (EOF)
+ *   - /dev/ttya0 (SSC): receive ring non-empty
+ *   - /dev/null, regular files, block devices: always ready
+ *   - pipe write end: always ready; on the direct-boot kernel with patch
+ *     0013 (A2-961), only with PIPE_BUF (128) bytes of room, or no reader
+ * <poll.h> has POSIX poll() over this (POLLIN/OUT/ERR/HUP/NVAL, timeouts in
+ * milliseconds, gateway connections).
+ *   - console tty, direct-boot kernel only (A2-885): the console is on
+ *     screen and a line (one byte when !ICANON) or an EOF is waiting
+ *   - closed fd, or a console on other kernels: fails with -1, errno =
+ *     EINVAL (maux_oserror() == MAUX_ERR_INVAL); no partial result.
+ *   - kernel without patch 0010 (or timer disabled with nonzero deadline):
+ *     fails with -1, errno = ENOSYS (maux_oserror() == MAUX_ERR_NOSYS).
+ *   - held signal while blocked: dispatches signal handlers and returns -1,
+ *     errno = EINTR (maux_oserror() == MAUX_ERR_INTR).
+ *
+ * Returns: bitmask of ready fds (1..255), 0 if the deadline passed with no
+ * descriptor ready, or -1 on error with errno and maux_oserror() set. */
+#define MAUX_POLL_FD(fd) ((unsigned char)(1u << (fd)))
+int maux_poll(unsigned char mask, unsigned long deadline);
+
+/* ---- randomness (A2-1397) ----------------------------------------------
+ * A seed/entropy source for userland PRNGs. When the SYS_KSTAT op-3 map
+ * proves a resident CoGS the bytes come from the card's RANDOM ($31)
+ * hardware TRNG over the owned async service; otherwise (no card, older
+ * kernel, busy FIFO lease, any card error) a splitmix-style software mixer
+ * over SYS_TICK, the pid and a call counter takes over. The fallback is a
+ * seed source, not a CSPRNG; both paths return success. */
+int maux_random_bytes(void *buf, unsigned len);   /* 0, or -1/EINVAL */
+unsigned long maux_random_seed(void);             /* 32 bits, never fails */
 
 /* ---- directories -------------------------------------------------------
  * A ProDOS directory read through maux (OPEN + READ of 512-byte blocks,

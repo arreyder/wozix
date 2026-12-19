@@ -1,0 +1,193 @@
+{
+  "suite": "core",
+  "image": "build/disks/maux-ports.po",
+  "shell": "sh",
+  "frames": 24000,
+  "cases": [
+    {
+      "name": "pipe-printf-sort-uniq",
+      "category": "pipeline",
+      "script": "printf 'pear\\napple\\npear\\norange\\n' | sort | uniq -c\n",
+      "compare_linux": true,
+      "stdout": "fields"
+    },
+    {
+      "name": "pipe-5stage-pipeline",
+      "category": "pipeline",
+      "files": {
+        "input.txt": {
+          "text": "alpha:10:pattern\nbeta:20:skip\ngamma:30:pattern\nalpha:40:pattern\nbeta:50:pattern\nalpha:60:skip\n"
+        }
+      },
+      "script": "cat input.txt | grep pattern | cut -d: -f1 | sort | uniq -c\n",
+      "compare_linux": true,
+      "stdout": "fields"
+    },
+    {
+      "name": "pipe-find-xargs-wc",
+      "category": "pipeline",
+      "files": {
+        "a.txt": {"text": "one\ntwo\n"},
+        "b.txt": {"text": "three\nfour\nfive\n"}
+      },
+      "script": "find . -type f -name '*.txt' | xargs wc -l | grep total\n",
+      "compare_linux": false,
+      "expect_status": 0,
+      "expect_contains": ["5", "total"]
+    },
+    {
+      "name": "redir-sed-output",
+      "category": "redirection",
+      "files": {
+        "input.txt": {"text": "old value\nkeep line\nold and old again\n"}
+      },
+      "script": "sed 's/old/new/g' input.txt > output.txt\ncat output.txt\n",
+      "compare_linux": true
+    },
+    {
+      "name": "pipe-large-sort-head",
+      "category": "pipe-buffer",
+      "files": {
+        "large.txt": {
+          "repeat": "zebra 09\napple 01\nmango 05\nberry 02\npeach 07\n",
+          "count": 30
+        }
+      },
+      "script": "sort large.txt | head -n 20\n",
+      "compare_linux": true,
+      "stderr": "ignore"
+    },
+    {
+      "name": "redir-stdout-stderr",
+      "category": "redirection",
+      "script": "echo out-line > stdout.txt\ncat nonexistent.txt > out2.txt 2> stderr.txt\nrc=$?\necho rc=$rc\ncat stdout.txt\ntest -s stderr.txt && echo has-stderr\nrm -f stderr.txt\n",
+      "compare_linux": true,
+      "files": {}
+    },
+    {
+      "name": "pipe-gt-buffer-4stage",
+      "category": "pipe-buffer",
+      "files": {
+        "big.txt": {
+          "repeat": "line abcdefghijklmnopqrstuvwxyz 0123456789\n",
+          "count": 80
+        }
+      },
+      "script": "cat big.txt | tr a-z A-Z | grep LINE | wc -l\n",
+      "compare_linux": true,
+      "stdout": "fields"
+    },
+    {
+      "name": "pipe-slow-producer",
+      "category": "slow-io",
+      "script": "(echo first; sleep 1; echo second; sleep 1; echo third) | cat\n",
+      "compare_linux": true
+    },
+    {
+      "name": "pipe-broken-early-head",
+      "category": "epipe",
+      "files": {
+        "many.txt": {
+          "repeat": "row 0123456789 abcdefghijklmnop\n",
+          "count": 60
+        }
+      },
+      "script": "cat many.txt | head -n 3\n",
+      "compare_linux": true,
+      "stderr": "ignore"
+    },
+    {
+      "name": "exit-status-propagation",
+      "category": "exit-status",
+      "script": "true; echo t=$?\nfalse; echo f=$?\ntrue && echo and-ok\nfalse || echo or-ok\n! false && echo neg-ok\n(exit 7); echo sub=$?\n",
+      "compare_linux": true
+    },
+    {
+      "name": "fd-inherit-and-close",
+      "category": "fd",
+      "script": "exec 3>fd3.txt\necho via-fd3 >&3\nexec 3>&-\ncat fd3.txt\n(echo to-err >&2) 2>&1\n",
+      "compare_linux": true
+    },
+    {
+      "name": "bg-jobs-wait",
+      "category": "background",
+      "script": "(sleep 1; echo bg-one > b1.txt) &\np1=$!\n(sleep 1; echo bg-two > b2.txt) &\np2=$!\nwait $p1\nwait $p2\ncat b1.txt b2.txt\n",
+      "compare_linux": true
+    },
+    {
+      "name": "process-cleanup-loop",
+      "category": "cleanup",
+      "script": "for i in 1 2 3 4 5 6 7 8 9 10; do\n  echo $i | cat > /dev/null\ndone\nps | grep '[d]efunct' && echo LEAKED || echo CLEAN\n",
+      "compare_linux": false,
+      "expect_status": 0,
+      "expect_stdout": "CLEAN\n"
+    },
+    {
+      "name": "fs-error-handling",
+      "category": "fs-error",
+      "script": "cat no.such.file 2>e1; echo r1=$?\nmkdir sub1 && echo x > sub1/f && rmdir sub1 2>e2; echo r2=$?\nmkdir sub1 2>e3; echo r3=$?\ntest -s e1 && test -s e2 && test -s e3 && echo errs-ok\n",
+      "compare_linux": false,
+      "expect_status": 0,
+      "expect_contains": ["errs-ok"]
+    },
+    {
+      "name": "script-quoting-vars-glob",
+      "category": "scripting",
+      "files": {
+        "f1.dat": {"text": "1\n"},
+        "f2.dat": {"text": "2\n"}
+      },
+      "script": "Q='it'\\''s'\necho \"Q=$Q\"\nA=1; B=2; C=3; D=4; E=5; F=6; G=7; H=8; I=9; J=10\necho \"$A $E $I $J\"\necho $((3 * 7 + 4))\nfor f in *.dat; do echo \"file=$f\"; done\n",
+      "compare_linux": true
+    },
+    {
+      "name": "script-functions-and-pipe-while",
+      "category": "scripting",
+      "script": "add() {\n  echo $(( $1 + $2 ))\n  return 0\n}\nadd 17 25\nprintf 'x\\ny\\nz\\n' | while read line; do\n  echo \"got:$line\"\ndone\n",
+      "compare_linux": true
+    },
+    {
+      "name": "script-nested-cmdsub-heredoc",
+      "category": "scripting",
+      "script": "echo $(echo $(echo nested-ok))\ncat <<EOF\nhello heredoc\nline two\nEOF\n",
+      "compare_linux": true
+    },
+    {
+      "name": "resource-exhaustion-recovery",
+      "category": "exhaustion",
+      "script": "pids=\"\"\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do\n  sleep 1 &\n  pids=\"$pids $!\"\ndone 2>/dev/null\nwait\necho recovered-ok\n",
+      "compare_linux": false,
+      "expect_status": 0,
+      "expect_contains": ["recovered-ok"]
+    },
+    {
+      "name": "tar-roundtrip-ustar",
+      "category": "utilities",
+      "script": "mkdir tdir\nmkdir tdir/sub\nprintf 'hello tar\\n' > tdir/a.txt\nprintf 'nested file\\n' > tdir/sub/b.txt\ntar -cf arch.tar tdir\ntar -tf arch.tar | sort\nmkdir out\ntar -xf arch.tar -C out\nrm arch.tar\ncat out/tdir/a.txt out/tdir/sub/b.txt\n",
+      "compare_linux": true
+    },
+    {
+      "name": "awk-pipeline-histogram",
+      "category": "utilities",
+      "files": {
+        "sales.txt": {"text": "apple:3\npear:5\napple:7\norange:2\npear:4\n"}
+      },
+      "script": "cat sales.txt | awk -F: '{sum[$1]+=$2} END {for (k in sum) print k, sum[k]}' | sort\n",
+      "compare_linux": true
+    },
+    {
+      "name": "unix-tools-compose",
+      "category": "utilities",
+      "script": "seq 1 4 | tac | rev | less\nprintf 'hello\\n' | base64 | base64 -d\nprintf 'alpha\\nbeta\\n' > sp.txt\ntac sp.txt | sponge sp.txt\ncat sp.txt\n",
+      "compare_linux": true
+    },
+    {
+      "name": "sysadmin-tools-kstat",
+      "category": "sysadmin",
+      "script": "uptime\nfree\nups -e\ntop -b -n 2 -d 1\nvmstat 1 2\niostat\nnetstat\n",
+      "compare_linux": false,
+      "expect_status": 0,
+      "expect_contains": ["cpu(meas):", "ProcBanks:", "DataPool:", "COMMAND", "top - up", "prodos-mli", "ipc-pipe", "Network transport"]
+    }
+  ]
+}

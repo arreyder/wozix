@@ -1,0 +1,307 @@
+{
+ "suite": "coreutils-ext",
+ "image": "build/disks/maux-unix.po",
+ "reference_versions": [
+  "rev",
+  "which",
+  "mktemp",
+  "tac",
+  "stat"
+ ],
+ "cases": [
+  {
+   "name": "rev-stdin",
+   "args": [
+    "rev"
+   ],
+   "stdin": {
+    "text": "the quick brown fox\njumps over\nthe lazy dog\n"
+   }
+  },
+  {
+   "name": "rev-stdin-empty",
+   "args": [
+    "rev"
+   ],
+   "stdin": {
+    "text": ""
+   }
+  },
+  {
+   "name": "rev-stdin-no-newline",
+   "args": [
+    "rev"
+   ],
+   "stdin": {
+    "text": "one\ntwo\nthree"
+   }
+  },
+  {
+   "name": "rev-two-files",
+   "args": [
+    "rev",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "hello\nworld\n12345\n"
+    },
+    "b": {
+     "text": "AB\nCD\n"
+    }
+   }
+  },
+  {
+   "name": "rev-missing",
+   "args": [
+    "rev",
+    "nope"
+   ]
+  },
+  {
+   "name": "rev-utf8-points",
+   "args": [
+    "rev",
+    "u"
+   ],
+   "files": {
+    "u": {
+     "text": "café\n"
+    }
+   },
+   "known": "maux rev reverses by UTF-8 code point (ports fix-utf8-point); reference util-linux rev errors on non-ASCII bytes under the harness LC_ALL=C locale"
+  },
+  {
+   "name": "which-noargs",
+   "args": [
+    "which"
+   ],
+   "known": "sbase prints usage to stderr and exits 1; GNU which is silent with exit 1"
+  },
+  {
+   "name": "which-missing",
+   "args": [
+    "which",
+    "nope-zzz"
+   ],
+   "known": "sbase exit 2 when nothing found vs GNU exit 1; sbase reports the miss on stderr, GNU which is silent"
+  },
+  {
+   "name": "which-two-missing",
+   "args": [
+    "which",
+    "nope-zzz",
+    "also-nope"
+   ],
+   "known": "same 2-vs-1 trichotomy with no stdout on either side; sbase lists each miss on stderr"
+  },
+  {
+   "name": "mktemp-template-nox",
+   "args": [
+    "mktemp",
+    "foo"
+   ]
+  },
+  {
+   "name": "mktemp-two-templates",
+   "args": [
+    "mktemp",
+    "a.XXXXXX",
+    "b.XXXXXX"
+   ]
+  },
+  {
+   "name": "mktemp-bad-flag",
+   "args": [
+    "mktemp",
+    "--badflag"
+   ]
+  },
+  {
+   "name": "mktemp-success",
+   "args": [
+    "mktemp",
+    "mytmp.XXXXXX"
+   ],
+   "known": "mkstemp names are random on both sides; exit 0 and file creation agree"
+  },
+  {
+   "name": "mktemp-dir",
+   "args": [
+    "mktemp",
+    "-d",
+    "mydir.XXXXXX"
+   ],
+   "known": "mkdtemp names are random on both sides; exit 0 and directory creation agree"
+  },
+  {
+   "name": "mktemp-dryrun",
+   "args": [
+    "mktemp",
+    "-u",
+    "dry.XXXXXX"
+   ],
+   "known": "dry-run names are random on both sides; no file left behind either side"
+  },
+  {
+   "name": "tac-empty-file",
+   "args": [
+    "tac",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": ""
+    }
+   }
+  },
+  {
+   "name": "tac-empty-stdin",
+   "args": [
+    "tac"
+   ],
+   "stdin": {
+    "text": ""
+   }
+  },
+  {
+   "name": "tac-single-line",
+   "args": [
+    "tac",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "solo\n"
+    }
+   }
+  },
+  {
+   "name": "tac-two-files",
+   "args": [
+    "tac",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "hello\nworld\n12345\n"
+    },
+    "b": {
+     "text": "AB\nCD\n"
+    }
+   }
+  },
+  {
+   "name": "tac-missing",
+   "args": [
+    "tac",
+    "nope"
+   ]
+  },
+  {
+   "name": "stat-c-name",
+   "args": [
+    "stat",
+    "-c",
+    "%n",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello world\n"
+    }
+   }
+  },
+  {
+   "name": "stat-c-size",
+   "args": [
+    "stat",
+    "-c",
+    "%s",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello world\n"
+    }
+   }
+  },
+  {
+   "name": "stat-c-type",
+   "args": [
+    "stat",
+    "-c",
+    "%F",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello world\n"
+    }
+   }
+  },
+  {
+   "name": "stat-c-two-files",
+   "args": [
+    "stat",
+    "-c",
+    "%n %s",
+    "a",
+    "b"
+   ],
+   "files": {
+    "a": {
+     "text": "hello world\n"
+    },
+    "b": {
+     "text": "x\n"
+    }
+   }
+  },
+  {
+   "name": "stat-missing",
+   "args": [
+    "stat",
+    "nope"
+   ]
+  },
+  {
+   "name": "stat-noargs",
+   "args": [
+    "stat"
+   ]
+  },
+  {
+   "name": "stat-c-ids",
+   "args": [
+    "stat",
+    "-c",
+    "%u %g",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello world\n"
+    }
+   },
+   "known": "maux reports uid/gid 0; host reports the file owner"
+  },
+  {
+   "name": "stat-c-blocks",
+   "args": [
+    "stat",
+    "-c",
+    "%b",
+    "a"
+   ],
+   "files": {
+    "a": {
+     "text": "hello world\n"
+    }
+   },
+   "known": "maux counts ceiling(size/512) ProDOS blocks; host reports filesystem-allocated 512-byte blocks"
+  }
+ ]
+}

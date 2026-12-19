@@ -1,0 +1,21 @@
+# Built binaries and objects (HOST tools only -- never guest bytes)
+/a2emu65
+*.o
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Backups / temp artifacts
+*.orig-bak
+*.tmp
+
+# vendor/cp2 is a binary vendor drop: only the documentation, the license
+# text and the sample rc are versioned.  The .NET runtime (DLLs, native
+# libraries, `cp2`, `createdump`, deps/runtimeconfig json) is intentionally
+# not tracked; drop a copy into vendor/cp2/ locally if you need the binary.
+/vendor/cp2/*
+!/vendor/cp2/README.md
+!/vendor/cp2/Manual-cp2.md
+!/vendor/cp2/LegalStuff.txt
+!/vendor/cp2/sample.cp2rc

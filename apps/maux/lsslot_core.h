@@ -1,0 +1,276 @@
+/* lsslot_core.h -- pure C slot-ROM signature decoding (A2-648, A2-1477).
+ *
+ * Faithful to apps/ramworks/hwprobe.s's documented scan (the same values the
+ * commissioning runbook describes), which reads only side-effect-free offsets
+ * first and touches $Cn01/$Cn03 only for the Disk II/SmartPort pattern.
+ * Host-testable: the decision table is a pure function of the four bytes.
+ *
+ * A2-1477: the class table and the card names live in slot_sig.h, shared with
+ * the top -c Slots: row; this header keeps the bus probes whose access is
+ * injected (W5100, 6522 VIA) and the A2Pico2 page recognizer (which needs the
+ * CRC below).  The LSS_* names are aliases so existing callers and tests keep
+ * working. */
+#ifndef LSSLOT_CORE_H
+#define LSSLOT_CORE_H
+
+#include <stdint.h>
+
+#include "slot_sig.h"
+
+#define LSS_NONE      SLOT_SIG_NONE
+#define LSS_SMARTPORT SLOT_SIG_SMARTPORT
+#define LSS_DISKII    SLOT_SIG_DISKII
+#define LSS_PRODOSBLK SLOT_SIG_PRODOSBLK
+#define LSS_SSC       SLOT_SIG_SSC
+#define LSS_MOUSE     SLOT_SIG_MOUSE
+#define LSS_PRINTER   SLOT_SIG_PRINTER
+#define LSS_PASCAL    SLOT_SIG_PASCAL
+#define LSS_A2PICO    SLOT_SIG_A2PICO
+#define LSS_COGS      SLOT_SIG_COGS
+#define LSS_W5100     SLOT_SIG_W5100
+#define LSS_MB        SLOT_SIG_MB
+#define LSS_NSC       SLOT_SIG_NSC
+
+static inline const char *lss_name(unsigned type)
+{
+    return slot_sig_name(type);
+}
+
+/* Classify one slot from its ROM bytes. b01/b03 are used only after the
+ * side-effect-free pattern matched (see hwprobe.s's ordering note).  A2-1477:
+ * the table (Tech Note #8 firmware IDs, ProDOS block family) is
+ * slot_sig_classify, shared with top -c. */
+static inline unsigned lss_classify(uint8_t b01, uint8_t b03, uint8_t b05, uint8_t b07, uint8_t b0b, uint8_t b0c)
+{
+    return slot_sig_classify(b01, b03, b05, b07, b0b, b0c);
+}
+
+/* ---- A2-934: the A2Pico softSP and the Uthernet II -------------------------
+ *
+ * softSP is a SmartPort card ($Cn01/03/05/07 = $20 $00 $03 $00 like any other) whose
+ * ROM page carries "6ASoftSP" in its tail; its block entry is $Cn00 + [$CnFF] ($0A on
+ * the bench card, so $C50A, and the SmartPort dispatch three bytes on, $C50D). Only
+ * pure reads of the card's own ROM page, and only once the SmartPort signature matched:
+ * lsslot -v reads that page for its CRC anyway. */
+static inline int lss_softsp(const volatile unsigned char *page)
+{
+    return slot_sig_softsp(page);
+}
+
+/* The Uthernet II is a WIZnet W5100 behind four registers in the slot's device-select page,
+ * $C080 + 16 * slot + 4 to + 7: the mode register MR (bit 0 IND, bit 1 AI, bit 7 RST), the
+ * indirect address pair IDM_AR0/IDM_AR1 and the data port IDM_DR. The card has no ROM, so
+ * the ROM scan shows nothing there (and in slot 3 the //e's internal 80-column ROM answers
+ * at $C3xx whatever is plugged in): the registers are all there is to look at.
+ *
+ * lss_w5100 reads the three it will change, sets MR to IND|AI, reads the retry time RTR
+ * ($0017-$0018) and the retry count RCR ($0019) through the address pair, and puts MR and
+ * the address back (MR without bit 7, the chip's reset: it never reads as set on a W5100, and
+ * is never written): six writes to + 4 to + 6 and nothing else, no access outside the four
+ * registers. A reset chip has RTR = $07D0 and RCR = $08; anything else (including a W5100
+ * whose driver changed them) is "not seen", and so is a bus that floats or a card that
+ * merely remembers what is written to it. The caller does not call this for a slot whose
+ * ROM it recognised: a Disk II's phases, an SSC's registers and the rest are not ours to
+ * write. The access macros are the test's hook. */
+#ifndef LSS_IO_RD
+#define LSS_IO_RD(io, r)    ((io)[(r)])
+#define LSS_IO_WR(io, r, v) ((io)[(r)] = (unsigned char)(v))
+#endif
+#define LSS_W5100_MR   4
+#define LSS_W5100_AR0  5
+#define LSS_W5100_AR1  6
+#define LSS_W5100_DR   7
+#define LSS_W5100_RTR  0x07D0u
+#define LSS_W5100_RCR  0x08u
+
+static inline int lss_w5100(volatile unsigned char *io, unsigned *rtr, unsigned *rcr)
+{
+    unsigned char mr = LSS_IO_RD(io, LSS_W5100_MR);
+    unsigned char a0 = LSS_IO_RD(io, LSS_W5100_AR0);
+    unsigned char a1 = LSS_IO_RD(io, LSS_W5100_AR1);
+    unsigned char hi, lo, rc;
+
+    LSS_IO_WR(io, LSS_W5100_MR, 0x03);          /* indirect bus, address auto-increment */
+    LSS_IO_WR(io, LSS_W5100_AR0, 0x00);
+    LSS_IO_WR(io, LSS_W5100_AR1, 0x17);         /* RTR */
+    hi = LSS_IO_RD(io, LSS_W5100_DR);
+    lo = LSS_IO_RD(io, LSS_W5100_DR);
+    rc = LSS_IO_RD(io, LSS_W5100_DR);           /* RCR, $0019 */
+    LSS_IO_WR(io, LSS_W5100_AR0, a0);
+    LSS_IO_WR(io, LSS_W5100_AR1, a1);
+    LSS_IO_WR(io, LSS_W5100_MR, mr & 0x7F);     /* RST (bit 7) reads 0 on a W5100: never send it */
+    *rtr = (unsigned)((hi << 8) | lo);
+    *rcr = rc;
+    return *rtr == LSS_W5100_RTR && *rcr == LSS_W5100_RCR;
+}
+
+/* ---- A2-1250: the Mockingboard's 6522 VIA ----------------------------------
+ *
+ * The physical //e's Slot 4 A2FPGA Multicard (HD Video + Mockingboard) showed
+ * "none": the card carries no ROM, so the $Cn05/$Cn07 signature scan has
+ * nothing to read, and it is not a W5100 either.
+ *
+ * The VIA is found the way the kernel's own TIMER_PRB_MB does it -- the method
+ * viaprobe.c documents as proven: T1L-L ($Cn06) is a LATCH, it reads back what
+ * is written to it, while an empty slot returns the //e video scanner on the
+ * floating bus and cannot echo two distinct values in a row. The saved byte is
+ * written back before returning, so a running T1 is not disturbed.
+ *
+ * The base is the card's own $Cn00 page -- the same one TIMER_PRB_MB ($C406),
+ * viaprobe.c's via_base() and chime.c use -- because that is where the bench's
+ * Slot 4 A2FPGA Multicard answers; the sim's --mockingboard models it there
+ * too (os/maux/a2boot/test/sim.c).
+ *
+ * What this probe deliberately does NOT touch, and why (the kernel's 60 Hz
+ * scheduler owns Slot 4 VIA #1's T1 in free-run mode):
+ *   - T1C-L ($Cn04) is never READ: that read is TIMER_ISR_MB's IRQ ack, so a
+ *     tool doing it would steal a tick (viaprobe.c's rule). This is also why
+ *     a "T1C-L ticking" probe is not used here.
+ *   - T1C-H ($Cn05) is never written: that write transfers the latches into the
+ *     counter and restarts it.
+ *   - ACR ($Cn0B), IER writes ($Cn0E), PCR ($Cn0C) and the ports are never
+ *     written, so no timer mode and no sound state is mutated. The IER READ is
+ *     the second half of the signature: a 6522 returns the enabled bits with
+ *     bit 7 set at all times (viaprobe.c's via_kernel_owned relies on it),
+ *     which a bus with nothing driving it does not hold after the echo above.
+ *
+ * The probe runs only for a slot the ROM scan and the W5100 probe both called
+ * NONE, and never for slot 3 with the internal 80-column ROM mapped (the VIA's
+ * page is the ROM there, so there is nothing to echo and nothing to poke).
+ * An SSC, a Disk II/SmartPort ROM and a softSP are never written to either.
+ * lss_wants_via below is that rule, and the host test checks it.
+ */
+#define LSS_VIA_T1LL   0x06
+#define LSS_VIA_IER    0x0E
+#define LSS_VIA_ECHO1  0xA5
+#define LSS_VIA_ECHO2  0x5A
+
+static inline int lss_via(volatile unsigned char *p)
+{
+    unsigned char latch = LSS_IO_RD(p, LSS_VIA_T1LL);
+    int ok = 0;
+
+    LSS_IO_WR(p, LSS_VIA_T1LL, LSS_VIA_ECHO1);
+    if (LSS_IO_RD(p, LSS_VIA_T1LL) == LSS_VIA_ECHO1) {
+        LSS_IO_WR(p, LSS_VIA_T1LL, LSS_VIA_ECHO2);
+        if (LSS_IO_RD(p, LSS_VIA_T1LL) == LSS_VIA_ECHO2)
+            ok = (LSS_IO_RD(p, LSS_VIA_IER) & 0x80) != 0;
+    }
+    LSS_IO_WR(p, LSS_VIA_T1LL, latch);      /* put the latch back: T1 untouched */
+    return ok;
+}
+
+/* A2-1250: the slots the VIA probe is for. A slot whose ROM matched (SSC, Disk
+ * II, SmartPort, any card with a signature) is never written to, neither is one
+ * the W5100 probe already claimed, and neither is the slot 3 whose $C3xx is the
+ * //e's internal 80-column ROM. Pure, so the host test can hold the rule. */
+static inline int lss_wants_via(unsigned type, int w5100, int internal)
+{
+    return type == LSS_NONE && !w5100 && !internal;
+}
+
+/* $FBB3/$FBC0 = the //e ROM bytes: $06 and $E0 are the enhanced pair. */
+static inline const char *lss_rom(uint8_t fbb3, uint8_t fbc0)
+{
+    if (fbb3 == 0x06 && fbc0 == 0xE0) return "IIe enhanced";
+    if (fbb3 == 0x06) return "IIe (unenhanced)";
+    if (fbb3 == 0xEA && fbc0 == 0x00) return "IIe (enhanced, EA/00 pair)";
+    return "unknown";
+}
+
+/* ---- A2-894: lsslot -v helpers -----------------------------------------
+ * CRC-16/CCITT-FALSE (poly $1021, init $FFFF, no reflection, no final xor)
+ * over a bus page. The pointer is volatile and the loop only reads, so it is
+ * safe over ROM and slot-ROM space; the host test uses the same function on a
+ * plain buffer ("123456789" must give $29B1, the standard check value). */
+static inline unsigned lss_crc_update(unsigned crc, const volatile unsigned char *p, int n)
+{
+    int i;
+    /* Byte fold (A2-1050): the eight CCITT steps collapsed into one
+     * update, same algebra as slip_crc16/net.c crc16(). */
+    for (i = 0; i < n; i++) {
+        unsigned x = (crc >> 8) ^ p[i];
+        x ^= x >> 4;
+        crc = ((crc << 8) ^ (x << 12) ^ (x << 5) ^ x) & 0xFFFFu;
+    }
+    return crc;
+}
+
+static inline unsigned lss_crc16(const volatile unsigned char *p, int n)
+{
+    return lss_crc_update(0xFFFFu, p, n);
+}
+
+/* ---- A2-1373/A2-1477: the A2Pico2 SmartPort ROM ----------------------------
+ *
+ * The bench A2Pico2 (A2retroNET-Link firmware) is a SmartPort card whose ROM
+ * page is not the softSP layout. Its page's CRC-16/CCITT-FALSE is $B67E (the
+ * same CRC `lsslot -v` prints), and a page carrying an "A2Pico" or "A2retro"
+ * ASCII tag is accepted as well (the open firmware's own banner strings).
+ * Pure: the page is the only input, and every read is a plain read of the
+ * card's own $Cn00-$CnFF ROM. */
+#define LSS_A2PICO2_CRC 0xB67Eu
+
+__attribute__((noinline, used))
+static int lss_a2pico2(const volatile unsigned char *page)
+{
+    static const char *const tags[] = { "A2Pico", "A2retro" };
+    unsigned k;
+
+    if (lss_crc16(page, 256) == LSS_A2PICO2_CRC)
+        return 1;
+    for (k = 0; k < sizeof tags / sizeof tags[0]; k++) {
+        const char *tag = tags[k];
+        unsigned len = 0, i;
+
+        while (tag[len])
+            len++;
+        for (i = 0; i + len <= 256; i++) {
+            unsigned j;
+
+            for (j = 0; j < len; j++)
+                if (page[i + j] != (unsigned char)tag[j])
+                    break;
+            if (j == len)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* The named //e softswitches in the $C011-$C01F status page, in address
+ * order. `bit` is the status bit and 1 means "selected" for every one of
+ * them; the addresses follow the lab's own probes (RD80STORE = $C018 etc.).
+ * LCBANK2 and LCRAM are bit 7 of $C011 and $C012 respectively. */
+struct lss_sw {
+    unsigned char addr;                 /* low byte: $11 .. $1F */
+    unsigned char bit;
+    const char *name;
+};
+
+static const struct lss_sw lss_switches[] = {
+    { 0x11, 0x80, "LCBANK2" },
+    { 0x12, 0x80, "LCRAM"   },
+    { 0x13, 0x80, "RAMRD"   },
+    { 0x14, 0x80, "RAMWRT"  },
+    { 0x16, 0x80, "ALTZP"   },
+    { 0x18, 0x80, "80STORE" },
+    { 0x1A, 0x80, "TEXT"    },
+    { 0x1B, 0x80, "MIXED"   },
+    { 0x1C, 0x80, "PAGE2"   },
+    { 0x1D, 0x80, "HIRES"   },
+    { 0x1E, 0x80, "ALTCHAR" },
+    { 0x1F, 0x80, "80COL"   },
+};
+
+#define LSS_NSWITCH ((int)(sizeof lss_switches / sizeof lss_switches[0]))
+
+/* One named switch out of a page read from $C011 (sw[0] = $C011). */
+static inline int lss_switch_on(const unsigned char *sw, int i)
+{
+    if (!sw || i < 0 || i >= LSS_NSWITCH)
+        return 0;
+    return (sw[lss_switches[i].addr - 0x11] & lss_switches[i].bit) != 0;
+}
+
+#endif

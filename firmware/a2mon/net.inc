@@ -5,6 +5,10 @@
 .ifdef NATIVE_TCP
         .include "../net/tcp.inc"
         .include "http.inc"
+.ifdef TCP_STREAM
+        .include "../net/stream-bench.inc"
+        .export tcp_bench_receive, tcp_bench_send, tcp_replay_byte, tcp_queue, tcp_load, tcp_save
+.endif
         .export tcp_init, ip_tcp, tcp_checksum, tcp_sequenced, tcp_emit, tcp_elapsed, http_snapshot
 .endif
         .export ipv4_packet, ip_checksum, ip_icmp, ip_udp, ip_reply_header, udp_checksum

@@ -1,0 +1,483 @@
+/* inetd -- minimal maux internet super-server (M6 item #5).
+ *
+ *   inetd [-f /etc/inetd.conf] [-1] [--direct|--netd]
+ *
+ * Reads /etc/inetd.conf (inetd_conf.h), opens one TCP listener per entry
+ * (net_listen), and for each accepted connection spawns the configured
+ * program: telnet services get a kernel PTY slave (A2-1383, see serve()),
+ * other services get pipes. Either way the bridge is full duplex:
+ * bridging socket and child in
+ * TRUE FULL DUPLEX: net_poll() for the socket and
+ * maux_poll(MAUX_POLL_FD(from_child[0]), deadline) for the child (pipe read
+ * ends ARE pollable on maux; the console is not). Port 23 or a program named
+ * *telnetd* enables the server-side RFC 854 filter (telnetd_iac.h).
+ * -1 serves one connection then exits cleanly (deterministic MAME runs).
+ *
+ * A2-1246: transport follows the httpd --direct/--netd pattern:
+ *   (default)     a one-service config binds the W5100 directly when a
+ *                 socket driver is present, and falls back to the a2netgw
+ *                 serial gateway otherwise (multi-service configs keep the
+ *                 gateway, which has room for many listeners).
+ *   --direct      require chip sockets for every listener; a bind that
+ *                 falls back (no chip/driver) is a startup error. The chip
+ *                 has four sockets, so up to three listeners is the sane
+ *                 ceiling (a session needs one of them for its connection).
+ *   --netd        force the serial gateway even when a chip is present.
+ *
+ * inetd keeps ownership of the accepted connID under its own PID (the gateway
+ * scopes connections by req.Pid), so no extra child banks are needed for the
+ * bridge; the child owns nothing on the gateway.
+ */
+#include <errno.h>
+#include <maux.h>
+#include <net.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "inetd_conf.h"
+#include "telnetd_iac.h"
+#include "pty_relay_core.h"
+#ifndef INETD_HOST_TEST                /* the A2-1293 host bridge test drives pipes */
+#include <pty.h>
+#endif
+
+/* listeners[i] is the listener bound for cfg.svc[i], or -1 when that slot
+ * failed to bind, so listeners[i] ALWAYS maps 1:1 to &cfg.svc[i]. */
+static int listeners[INETD_MAX_SERVICES];
+static volatile sig_atomic_t stop;
+
+/* A2-1246: transport selection (the httpd --direct/--netd pattern). */
+enum { AUTO, DIRECT, NETD };
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    stop = 1;
+}
+
+static int write_all(int fd, const unsigned char *p, unsigned n)
+{
+    unsigned off = 0;
+    while (off < n) {
+        int w = write(fd, p + off, n - off);
+        if (w <= 0)
+            return -1;
+        off += (unsigned)w;
+    }
+    return 0;
+}
+
+/* Socket -> child. On a PTY the bytes must pass pr_to_master first
+ * (CRLF folds to the kernel's $8D commit, ^C/^D stay plain); on a
+ * pipe the IAC-filtered bytes go through untouched. */
+static int child_write(struct pr_state *pr, int use_pty, int fd,
+                       const unsigned char *p, unsigned n)
+{
+    if (!use_pty)
+        return write_all(fd, p, n);
+    while (n) {
+        unsigned char tmp[128];
+        unsigned chunk = n > sizeof tmp ? sizeof tmp : n;
+        unsigned m = pr_to_master(pr, p, chunk, tmp);
+
+        if (m && write_all(fd, tmp, m) < 0)
+            return -1;
+        p += chunk;
+        n -= chunk;
+    }
+    return 0;
+}
+
+static unsigned net_write_all(const unsigned char *p, unsigned n)
+{
+    unsigned off = 0;
+    while (off < n) {
+        int w = net_write(p + off, n - off);
+        if (w <= 0)
+            return off;
+        off += (unsigned)w;
+    }
+    return off;
+}
+
+/* A2-1083: the inbound IAC filter is the identity while it is at rest and
+ * the chunk holds no CR (line-ending fold) or IAC (command). Detecting
+ * that lets the bridge hand a whole read to the child in one write
+ * instead of looping one byte and one write per byte. */
+static int ib_has_ctl(const unsigned char *p, int n)
+{
+    int i;
+
+    for (i = 0; i < n; ++i)
+        if (p[i] == '\r' || p[i] == TD_IAC)
+            return 1;
+    return 0;
+}
+
+static int is_telnet(const struct inetd_service *svc)
+{
+    const char *base;
+    if (svc->port == 23)
+        return 1;
+    base = strrchr(svc->prog, '/');
+    base = base ? base + 1 : svc->prog;
+    return strstr(base, "telnetd") != 0;
+}
+
+/* A2-1293: a child's fds 0-2 are pipes, so maux programs write "maux
+ * text" there -- ASCII with bit 7 set and CR as the newline (the same
+ * discipline getty_core.h names). Fold it back to 7-bit text with '\n'
+ * line ends; the telnet escape below turns those into NVT CRLF. A CR LF
+ * pair is one line end, and NULs are dropped. */
+static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
+                       int *last_cr)
+{
+    unsigned i, m = 0;
+
+    for (i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)(in[i] & 0x7F);
+        if (c == '\n' && *last_cr) {
+            *last_cr = 0;
+            continue;
+        }
+        *last_cr = (c == '\r');
+        if (c == '\r' || c == '\n')
+            out[m++] = '\n';
+        else if (c)
+            out[m++] = c;
+    }
+    return m;
+}
+
+/* A2-1383: telnet services run on a kernel PTY slave (isatty() == 1,
+ * 80x24, canonical/raw discipline, kernel ^C/^D) instead of pipes, so
+ * vi/top/less/stty/passwd see a real terminal. Non-telnet services
+ * (httpd and friends) keep pipes -- line discipline would corrupt
+ * their byte stream. INETD_HOST_TEST keeps the A2-1293 pipe bridge. */
+static void serve(int conn, const struct inetd_service *svc)
+{
+    int to_child[2], from_child[2];
+    int wr_fd = -1, rd_fd = -1;         /* socket->child / child->socket */
+    char *argv[INETD_MAX_ARGS + 1];
+    unsigned char actions[11];
+    unsigned char buf[128], out[2], rpy[4];
+    struct td_iac iac;
+    struct pr_state pr;
+    int pty_active = 0;
+    pid_t pid;
+    int i, telnet = is_telnet(svc);
+    int out_cr = 0;                     /* untext: last byte was a line end */
+
+    memset(&pr, 0, sizeof pr);
+#ifndef INETD_HOST_TEST
+    if (telnet) {
+        pty_active = 1;
+        int slave = -1, pty_idx = -1;
+
+        if (pty_open_any(&wr_fd, &slave, &pty_idx) < 0) {
+            /* Fail closed: all four pairs busy, drop the session. */
+            fprintf(stderr, "inetd: no free PTY pair for %s\n", svc->prog);
+            goto close_conn;
+        }
+        rd_fd = wr_fd;                  /* one master fd, read+write */
+        /* The slave is a tty, so the pipe workaround "-i" (msh would
+         * otherwise slurp a pipe to EOF) is dropped: without it msh
+         * stages raw mode itself and registers its fg jobs, which is
+         * what makes kernel ^C reach the running job. */
+        {
+            int na = 0;
+
+            for (i = 0; i < svc->nargs; ++i)
+                if (strcmp(svc->args[i], "-i") != 0)
+                    argv[na++] = (char *)svc->args[i];
+            argv[na] = 0;
+        }
+        actions[0] = MAUX_FDACT_DUP; actions[1] = 0; actions[2] = (unsigned char)slave;
+        actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = (unsigned char)slave;
+        actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = (unsigned char)slave;
+        actions[9] = MAUX_FDACT_END; actions[10] = 0;
+        /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
+        pid = maux_spawn(svc->prog, argv, actions, maux_environ);
+        close(slave);
+        if (pid < 0) {
+            close(wr_fd);
+            fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
+            goto close_conn;
+        }
+        goto spawned;
+    }
+#endif
+    if (pipe(to_child) < 0) {
+        fprintf(stderr, "inetd: pipe failed\n");
+        goto close_conn;
+    }
+    if (pipe(from_child) < 0) {
+        close(to_child[0]);
+        close(to_child[1]);
+        fprintf(stderr, "inetd: pipe failed\n");
+        goto close_conn;
+    }
+    wr_fd = to_child[1];
+    rd_fd = from_child[0];
+    for (i = 0; i < svc->nargs; ++i)
+        argv[i] = (char *)svc->args[i];
+    argv[svc->nargs] = 0;
+    /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
+    actions[0] = MAUX_FDACT_DUP; actions[1] = 0; actions[2] = to_child[0];
+    actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = from_child[1];
+    actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = from_child[1];
+    actions[9] = MAUX_FDACT_END; actions[10] = 0;
+    pid = maux_spawn(svc->prog, argv, actions, maux_environ);
+    close(to_child[0]);
+    close(from_child[1]);
+    if (pid < 0) {
+        close(to_child[1]);
+        close(from_child[0]);
+        fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
+        goto close_conn;
+    }
+#ifndef INETD_HOST_TEST
+spawned:
+#endif
+    net_set_conn((unsigned)conn);
+    td_init(&iac);
+    if (telnet) {
+        unsigned char init[6];
+        (void)net_write_all(init, td_initial(init));
+    }
+
+    for (;;) {
+        int flags;
+        unsigned long tick;
+        if (stop)
+            break;
+        flags = net_poll();
+        if (flags < 0)
+            break;
+        if (flags & NET_POLL_NVAL)
+            break;
+        if (flags & (NET_POLL_IN | NET_POLL_ERR)) {
+            int r = net_read(buf, sizeof buf);
+            if (r <= 0)
+                break;                      /* client EOF / error */
+            if (iac.state == TDS_DATA && !ib_has_ctl(buf, r)) {
+                /* A2-1083: identity chunk -- one write, not r. */
+                if (child_write(&pr, pty_active, wr_fd, buf, (unsigned)r) < 0)
+                    goto session_end;
+            } else {
+                /* A2-1083: the filter can rewrite or swallow bytes, so run
+                 * it per byte, but collect its output and hand the child
+                 * one write per flush instead of one write per byte. */
+                unsigned char obuf[sizeof buf * 2];
+                unsigned on = 0;
+
+                for (i = 0; i < r; ++i) {
+                    unsigned ol, rl;
+                    td_feed(&iac, buf[i], out, &ol, rpy, &rl);
+                    if (ol) {
+                        if (on + 2 > sizeof obuf) {
+                            if (child_write(&pr, pty_active, wr_fd, obuf, on) < 0)
+                                goto session_end;
+                            on = 0;
+                        }
+                        obuf[on++] = out[0];
+                        if (ol > 1)
+                            obuf[on++] = out[1];
+                    }
+                    if (rl)
+                        (void)net_write_all(rpy, rl);
+                }
+                if (on && child_write(&pr, pty_active, wr_fd, obuf, on) < 0)
+                    goto session_end;
+            }
+        } else if (flags & (NET_POLL_HUP | NET_POLL_FIN)) {
+            break;                          /* client closed */
+        }
+
+        /* child -> client: block up to ~1 tick for child output */
+        tick = (unsigned long)clock() + 1UL;
+        {
+            int pr = maux_poll(MAUX_POLL_FD(rd_fd), tick);
+            if (pr < 0 && errno == EINTR) {
+                if (stop)
+                    break;
+            } else if (pr > 0) {
+                int n = read(rd_fd, buf, sizeof buf);
+                if (n == 0)
+                    break;                  /* child closed stdout: end */
+                if (!telnet) {
+                    /* A2-1083: td_escape is the identity -- one write. */
+                    if (net_write_all(buf, (unsigned)n) == 0)
+                        goto session_end;
+                } else {
+                    /* A2-1293: decode the child's maux text first, then
+                     * A2-1083: only 0xFF and '\n' expand; write the bytes
+                     * between them in one call each. */
+                    unsigned char abuf[sizeof buf];
+                    unsigned an = untext(buf, (unsigned)n, abuf, &out_cr);
+                    unsigned j, k = 0;
+
+                    for (j = 0; j < an; ++j) {
+                        if (abuf[j] == TD_IAC || abuf[j] == '\n') {
+                            if (j > k && net_write_all(abuf + k, j - k) == 0)
+                                goto session_end;
+                            {
+                                unsigned el = td_escape(abuf[j], out, 1);
+                                if (net_write_all(out, el) == 0)
+                                    goto session_end;
+                            }
+                            k = j + 1;
+                        }
+                    }
+                    if (j > k && net_write_all(abuf + k, j - k) == 0)
+                        goto session_end;
+                }
+            }
+        }
+    }
+session_end:
+    if (pty_active)
+        close(wr_fd);                   /* the master; slave is the child's */
+    else {
+        close(to_child[1]);
+        close(from_child[0]);
+    }
+    while (waitpid(pid, 0, 0) < 0 && errno == EINTR) {
+    }
+close_conn:
+    net_set_conn((unsigned)conn);
+    net_close();
+}
+
+int main(int argc, char *argv[])
+{
+    const char *conf = "/etc/inetd.conf";
+    int once = 0, i, bound = 0, want = AUTO;
+    struct inetd_conf cfg;
+    const char *err = 0;
+    FILE *f;
+    static char text[INETD_CONF_TEXT_MAX];
+    size_t n;
+
+    for (i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-1") == 0)
+            once = 1;
+        else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc)
+            conf = argv[++i];
+        else if (strcmp(argv[i], "--direct") == 0)
+            want = DIRECT;
+        else if (strcmp(argv[i], "--netd") == 0)
+            want = NETD;
+        else {
+            fprintf(stderr, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd]\n");
+            return 1;
+        }
+    }
+    f = fopen(conf, "r");
+    if (!f) {
+        fprintf(stderr, "inetd: cannot read %s\n", conf);
+        return 1;
+    }
+    n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = '\0';
+    if (inetd_parse(text, &cfg, &err) != 0) {
+        fprintf(stderr, "inetd: %s: %s\n", conf, err ? err : "parse error");
+        return 1;
+    }
+    if (cfg.n == 0) {
+        fprintf(stderr, "inetd: %s has no services\n", conf);
+        return 1;
+    }
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    /* A chip session needs four pipe fds plus its accepted socket.
+     * A single-service configuration can lend the listener's fd to serve().
+     * A2-1246: --direct asks for the chip for every listener; --netd forces
+     * the gateway; AUTO keeps the single-service chip preference. */
+    net_prefer_ksock(want == DIRECT || (want == AUTO && cfg.n == 1));
+    for (i = 0; i < cfg.n; ++i) {
+        unsigned actual = 0;
+        int id = net_listen((unsigned)cfg.svc[i].port, &actual);
+        listeners[i] = id;
+        if (id < 0) {
+            fprintf(stderr, "inetd: listen :%u failed\n", cfg.svc[i].port);
+        } else {
+            ++bound;
+            printf("inetd: %s on port %u (listener %d)\n", cfg.svc[i].prog, actual, id);
+        }
+    }
+    fflush(stdout);
+    if (bound == 0) {
+        fprintf(stderr, "inetd: no listeners bound\n");
+        return 1;
+    }
+    if (want == DIRECT && bound != cfg.n) {
+        for (i = 0; i < cfg.n; ++i)
+            if (listeners[i] >= 0)
+                net_listen_close((unsigned)listeners[i]);
+        fprintf(stderr, "inetd: --direct needs chip sockets for every listener\n");
+        return 1;
+    }
+    if (want == DIRECT) {
+        /* net_listen falls back to the gateway on ENODEV/ENOSYS/EINVAL;
+         * --direct must not silently accept that fallback. */
+        for (i = 0; i < cfg.n; ++i)
+            if (listeners[i] >= 0 && !NET_IS_CHIP((unsigned)listeners[i]))
+                break;
+        if (i < cfg.n) {
+            for (i = 0; i < cfg.n; ++i)
+                if (listeners[i] >= 0)
+                    net_listen_close((unsigned)listeners[i]);
+            fprintf(stderr, "inetd: --direct: no chip socket (gateway fallback refused)\n");
+            return 1;
+        }
+    }
+
+    while (!stop) {
+        int served = 0;
+        for (i = 0; i < cfg.n; ++i) {        /* listeners[i] <-> cfg.svc[i] */
+            int fl;
+            if (listeners[i] < 0)
+                continue;
+            fl = net_listen_poll((unsigned)listeners[i]);
+            if (fl > 0 && (fl & NET_POLL_IN)) {
+                int conn = net_accept((unsigned)listeners[i]);
+                if (conn > 0) {
+                    int chip = NET_IS_CHIP((unsigned)conn);
+                    if (chip) {
+                        net_listen_close((unsigned)listeners[i]);
+                        listeners[i] = -1;
+                    }
+                    serve(conn, &cfg.svc[i]);
+                    served = 1;
+                    if (once || stop)
+                        goto done;
+                    if (chip) {
+                        listeners[i] = net_listen(cfg.svc[i].port, NULL);
+                        if (listeners[i] < 0) {
+                            fprintf(stderr, "inetd: cannot reopen port %u\n", cfg.svc[i].port);
+                            return 1;
+                        }
+                    }
+                }
+            } else if (fl < 0 && errno == ENOSYS) {
+                maux_poll(0, (unsigned long)clock() + 1UL);   /* no SYS_POLL */
+            }
+        }
+        if (!served)
+            maux_poll(0, (unsigned long)clock() + 1UL);
+    }
+done:
+    for (i = 0; i < cfg.n; ++i)
+        if (listeners[i] >= 0)
+            net_listen_close((unsigned)listeners[i]);
+    return 0;
+}

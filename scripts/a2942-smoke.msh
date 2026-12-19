@@ -1,0 +1,21 @@
+# A2-942: the promotion smoke, staged at /root/a2942-smoke.msh and typed as
+# one command (`msh /root/a2942-smoke.msh`), with sync + shutdown inside it so
+# nothing is ever typed while a script runs (the A2-940/A2-941 lesson).
+# Proves the promoted card boots to 80-column msh$, loaded /lib/drv/nsc.drv,
+# lists the slots cleanly and closes the volume cleanly.
+echo PROMO-BOOT-OK
+echo P01
+uname -a
+echo P02
+lsslot
+echo P03
+dmesg | grep Driver
+echo P04
+free
+echo P05
+df /
+echo P06
+lsx -l /bin | wc -l
+echo PROMO-DONE
+sync
+shutdown

@@ -1,0 +1,79 @@
+From bcafd3fc36c8d5e1f17a0ee722259ffef7f335a6 Mon Sep 17 00:00:00 2001
+From: wozix-maintainer <maintainer@wozix.invalid>
+Date: Tue, 8 Dec 2026 09:12:19 -0600
+Subject: [PATCH] VFS: inode decode as a 64-byte copy, gaps before inode reads
+ and the lookup copy (A2-614)
+
+---
+ os/maux/vfs/minix_ro.c | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/os/maux/vfs/minix_ro.c b/os/maux/vfs/minix_ro.c
+index aaebc75..79e0daf 100644
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -16,6 +16,19 @@ void mx_zero(uint8_t *p, unsigned from, unsigned to)
+     }
+ }
+ 
++/* A2-614: 64-byte copy, 8x unrolled (libc memcpy costs ~1,390 cycles for an
++ * inode on the 6502; this is about half). */
++static void mx_copy64(void *dst, const void *src)
++{
++    uint8_t *o = (uint8_t *)dst;
++    const uint8_t *q = (const uint8_t *)src;
++    uint8_t k = 8;
++    while (k--) {
++        *o++ = *q++; *o++ = *q++; *o++ = *q++; *o++ = *q++;
++        *o++ = *q++; *o++ = *q++; *o++ = *q++; *o++ = *q++;
++    }
++}
++
+ static uint16_t rd16(const uint8_t *p)
+ {
+     return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+@@ -227,12 +240,21 @@ int mx_read_inode(mx_fs_t *fs, uint16_t ino, mx_inode_t *out)
+         return MX_EINVAL;
+     if (ino < 1 || ino > fs->s_ninodes)
+         return MX_EINVAL;
++    mx_irq_gap(); /* A2-614 */
+     zoff = (uint32_t)(ino - 1) / MX_INODES_PER_ZONE;
+     off = ((uint32_t)(ino - 1) % MX_INODES_PER_ZONE) * MX_INODE_SIZE;
+     z = mx_cache_get(fs, fs->inode_tab_zone + zoff);
+     if (!z)
+         return MX_EIO;
+     p = z + off;
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    /* A2-614: mx_inode_t is the on-disk v2 inode, field for field, so on a
++     * little-endian CPU (the 6502 and the hosts) decoding is a copy. The
++     * field-by-field rd16/rd32 path cost 3,260 masked cycles per call. */
++    _Static_assert(sizeof(mx_inode_t) == MX_INODE_SIZE, "mx_inode_t != on-disk inode");
++    (void)k;
++    mx_copy64(out, p);
++#else
+     out->mode   = rd16(p + 0);
+     out->nlinks = rd16(p + 2);
+     out->uid    = rd16(p + 4);
+@@ -243,6 +265,7 @@ int mx_read_inode(mx_fs_t *fs, uint16_t ino, mx_inode_t *out)
+     out->ctime  = rd32(p + 20);
+     for (k = 0; k < 10; ++k)
+         out->zone[k] = rd32(p + 24 + k * 4);
++#endif
+     return MX_OK;
+ }
+ 
+@@ -516,7 +539,9 @@ int mx_lookup(mx_fs_t *fs, const char *path, uint16_t *ino_out, mx_inode_t *inod
+     }
+     if (ino_out)
+         *ino_out = cur;
+-    if (inode_out)
+-        *inode_out = curin;
++    if (inode_out) {
++        mx_irq_gap(); /* A2-614 */
++        mx_copy64(inode_out, &curin);
++    }
+     return MX_OK;
+ }
+-- 
+2.53.0
+

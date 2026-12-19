@@ -29,13 +29,40 @@ unsigned long maux_prodos_time(unsigned date, unsigned time)
     return ((unsigned long)days * 24 + ((time >> 8) & 0x1F)) * 3600UL + (time & 0x3F) * 60UL;
 }
 
+/* Tick count; mode 0 or 3 in byte 0 means no tick source (it never moves). */
+static int ticks(unsigned long *now)
+{
+    void *parm[1];
+    unsigned char e;
+    parm[0] = tick;
+    if ((e = maux_syscall(SYS_TICK, parm)) != 0)
+        return maux_fail(e);
+    *now = tick[1] | ((unsigned)tick[2] << 8) | ((unsigned long)tick[3] << 16)
+           | ((unsigned long)tick[4] << 24);
+    if (tick[0] == 0 || tick[0] == 3) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return 0;
+}
+
 int clock_gettime(clockid_t id, struct timespec *tp)
 {
     unsigned char c[4];
     void *parm[1];
     unsigned long t;
     unsigned char e;
+#ifdef CLOCK_MONOTONIC
+    if (id == CLOCK_MONOTONIC) {
+        if (ticks(&t) < 0)
+            return -1;
+        tp->tv_sec = (time_t)(t / 60UL);
+        tp->tv_nsec = (long)((t % 60UL) * 16666667UL);
+        return 0;
+    }
+#else
     (void)id;
+#endif
     parm[0] = c;
     if ((e = maux_syscall(SYS_CLOCK, parm)) != 0)
         return maux_fail(e);
@@ -65,23 +92,6 @@ unsigned long __clocks_per_sec(void)
 }
 #endif
 
-/* Tick count; mode 0 or 3 in byte 0 means no tick source (it never moves). */
-static int ticks(unsigned long *now)
-{
-    void *parm[1];
-    unsigned char e;
-    parm[0] = tick;
-    if ((e = maux_syscall(SYS_TICK, parm)) != 0)
-        return maux_fail(e);
-    *now = tick[1] | ((unsigned)tick[2] << 8) | ((unsigned long)tick[3] << 16)
-           | ((unsigned long)tick[4] << 24);
-    if (tick[0] == 0 || tick[0] == 3) {
-        errno = ENOSYS;
-        return -1;
-    }
-    return 0;
-}
-
 clock_t clock(void)
 {
     unsigned long now;
@@ -95,12 +105,8 @@ static int sleep_ticks(unsigned long n)
     if (ticks(&target) < 0)
         return -1;
     target += n;
-    while ((e = maux_syscall(SYS_SLPUNTIL, &target)) != 0) {
-        if (e != MAUX_ERR_INTR)
-            return maux_fail(e);
-        errno = EINTR;
-        return -1;
-    }
+    while ((e = maux_syscall(SYS_SLPUNTIL, &target)) != 0)
+        return maux_fail(e);        /* runs maux_intr_hook on MAUX_ERR_INTR */
     return 0;
 }
 

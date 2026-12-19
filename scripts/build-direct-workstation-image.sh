@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# build-direct-workstation-image.sh [--out FILE] [--cmdline TEXT] -- A2-882:
+# the ProDOS-free maux workstation card, 16 MiB of Minix v2:
+#   a2boot and the direct kernel (build-direct-minix-image.sh)
+#   /bin   the patched maux release tools, then the 84 lab tools of the
+#          playground card and the classic //e tools over them
+#   /etc   rc, rc.conf, motd, passwd, group, doas.conf, hosts, inetd.conf
+#   users  root (password "root") and apple, uid 1000 (password "apple"); the
+#          console still boots to root's msh. /tmp is 1777, /root 0700,
+#          /home/apple apple's, su, passwd and doas are set-user-ID root,
+#          login, chpasswd, adduser, deluser, bye, shutdown, mount, umount
+#          and fsck are root's alone (A2-893, A2-1070)
+#   /usr   the release manual pages
+# It boots to /bin/msh. Needs os/maux/build.sh patched to have run.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+OUT="$ROOT/build/disks/maux-direct-workstation.hdv"
+CMDLINE=
+REBUILD=
+STAMP_SHA=
+STAMP_UTC=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) OUT=$2; shift 2 ;;
+        --cmdline) CMDLINE=$2; shift 2 ;;
+        --stamp-sha) STAMP_SHA=$2; shift 2 ;;   # A2-1335, default HEAD
+        --stamp-utc) STAMP_UTC=$2; shift 2 ;;   # A2-1335, default now/SOURCE_DATE_EPOCH
+        --rebuild) REBUILD=--rebuild; shift ;;   # A2-1191: no stage reuse
+        *) echo "usage: $0 [--out FILE] [--cmdline TEXT] [--stamp-sha HEX] [--stamp-utc UTC] [--rebuild]" >&2; exit 2 ;;
+    esac
+done
+. "$ROOT/scripts/lib/stage-preflight.sh"
+stage_preflight_env "$ROOT" || exit 1
+
+# --- required-caller check (extracted by test-harness-failfast-host.sh) ---
+# A2-1441 (A2-1429 feedback): a tool-list edit must not silently drop a
+# required /bin caller.  REQUIRED_CALLERS are always required in the
+# populated tools tree; sha256sum is required only when it was actually
+# built (build/bin/maux-llvm/sha256sum.bin exists non-empty).
+# A2-1526: the Step-B callers are crtblank (the mshwrap blanker execs
+# /bin/crtblank) and mshwrap (staged as /bin/msh too); a list edit used
+# to be able to drop either while the card still built.
+REQUIRED_CALLERS="cogsfetch httpget rand timesync host crtblank mshwrap"
+check_required_callers() {  # $1 = populated tools dir, $2 = build bin dir
+    local dir=$1 bindir=${2:-} t missing=""
+    [ -n "$dir" ] && [ -d "$dir" ] || {
+        echo "workstation: required-caller check needs a tools dir (got '$dir')" >&2; return 2; }
+    for t in $REQUIRED_CALLERS; do
+        [ -s "$dir/$t" ] || missing="$missing $t"
+    done
+    if [ -n "$bindir" ] && [ -s "$bindir/sha256sum.bin" ] && [ ! -s "$dir/sha256sum" ]; then
+        missing="$missing sha256sum"
+    fi
+    if [ -n "$missing" ]; then
+        echo "workstation: missing required /bin caller(s):$missing (in $dir)" >&2
+        return 1
+    fi
+    return 0
+}
+# --- end required-caller check ---
+export PYTHONDONTWRITEBYTECODE=1
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+
+# the playground card's tool set is the one list of "all the tools"
+TOOLS=$(sed -n 's/^TOOLS="\(.*\)"$/\1/p' scripts/build-playground-card.sh)
+[ "$(echo $TOOLS | wc -w)" -ge 83 ] || { echo "no tool list" >&2; exit 1; }
+CLASSIC="stty mem peek poke getty who w login su passwd chpasswd credtest sesstest settime resvtest lattest write wall mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl cogsbench cogsfetch sha256sum mshwrap"
+W="$ROOT/build/workstation"
+rm -rf "$W"
+mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
+
+echo "== $(echo $TOOLS $CLASSIC | wc -w) tools, -j$(stage_jobs) =="
+stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
+    tail -30 "$W/tools.log"; exit 1; }
+for t in $TOOLS $CLASSIC; do
+    cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
+done
+# A2-1494: /bin/msh is the console wrapper; the real shell is staged
+# beside it as /bin/msh.real (the wrapper passes through to it for any
+# argument or non-console session, and relays at the local console).
+# A2-1521: re-wired after the kernel PTY slave-inherit fix.
+cp "build/bin/maux-llvm/msh.bin" "$W/tools/msh.real"
+cp "build/bin/maux-llvm/mshwrap.bin" "$W/tools/msh"
+# The shared list supplies both serial stacks. Keep a list edit from
+# silently dropping one while still meeting the tool count above.
+for t in netd pppnetd service ifconfig route nslookup ping nc httpget; do
+    [ -s "$W/tools/$t" ] || { echo "workstation: missing /bin/$t" >&2; exit 1; }
+done
+# A2-1441: required-caller presence in the populated tree (incl. the CoGS
+# Step B callers), plus sha256sum when built. Fails the build, not a boot.
+check_required_callers "$W/tools" "$ROOT/build/bin/maux-llvm" || exit 1
+echo "  required callers present: $REQUIRED_CALLERS"
+# The two peers run on the host. Keep them beside this checkout's card.
+stage_make tools/a2netgw "$ROOT/build/tools/a2slipd" >>"$W/tools.log" 2>&1 ||
+    { tail -30 "$W/tools.log"; exit 1; }
+
+# plain text: the lab tools and msh read it as it is
+cp etc/hosts etc/inetd.conf etc/route.conf etc/resolv.conf "$W/etc/"
+
+# A2-1335: /etc/wozix-release -- the one build identity uname reads.
+# The format is the ROCK-62 contract: 40 lower-case hex git SHA, one
+# space, then a UTC timestamp.  SOURCE_DATE_EPOCH keeps the image
+# byte-reproducible when a gate builds it twice.
+[ -n "$STAMP_SHA" ] || STAMP_SHA=$(git rev-parse --verify HEAD)
+if [ -z "$STAMP_UTC" ]; then
+    if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+        STAMP_UTC=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ) ||
+            { echo "build-direct-workstation: bad SOURCE_DATE_EPOCH" >&2; exit 1; }
+    else
+        STAMP_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    fi
+fi
+printf '%s\n' "$STAMP_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
+    { echo "build-direct-workstation: stamp SHA must be 40 lower-case hex" >&2; exit 1; }
+printf '%s\n' "$STAMP_UTC" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ||
+    { echo "build-direct-workstation: stamp UTC must be YYYY-MM-DDTHH:MM:SSZ" >&2; exit 1; }
+printf '%s %s\n' "$STAMP_SHA" "$STAMP_UTC" >"$W/etc/wozix-release"
+# name:hash:uid:gid:gecos:dir:shell. The hashes are scripts/a2pw.py's, with
+# fixed salts so the card is the same every build.
+ROOT_HASH=$(python3 -I scripts/a2pw.py hash 'rT.0' root)
+APPLE_HASH=$(python3 -I scripts/a2pw.py hash 'aP.1' apple)
+cat >"$W/etc/passwd" <<PW
+# /etc/passwd -- name:hash:uid:gid:gecos:dir:shell. A hash is \$ and 15 characters
+# (apps/maux/pwhash.h); * or x is a locked account; empty, no password.
+# Change one with passwd (yours) or chpasswd (root's).
+root:$ROOT_HASH:0:0:Super User:/root:/bin/msh
+bin:*:1:1:System Binaries:/bin:/bin/false
+apple:$APPLE_HASH:1000:100:Apple User:/home/apple:/bin/msh
+PW
+cat >"$W/etc/group" <<'GR'
+# /etc/group -- name:password:gid:members
+root:x:0:
+bin:x:1:
+wheel:x:10:apple
+users:x:100:apple
+GR
+# A2-1070: the default doas policy -- apple is in wheel and root is named,
+# so either may doas after typing their own password. maux has one id per
+# process, so a set-user-ID doas cannot tell who ran it; nopass would trust
+# $LOGNAME, and this card does not use it. First matching rule wins.
+cat >"$W/etc/doas.conf" <<'DOAS'
+# /etc/doas.conf -- first matching rule wins; anything else is denied.
+permit :wheel
+permit root
+DOAS
+cat >"$W/etc/rc.conf" <<'RC'
+DEFAULT_RUNLEVEL=2
+VIDMODE=
+# A2-1494: CRT auto-blank after this many idle seconds at the local
+# console prompt (0 disables; invalid -> 300).  Read by the /bin/msh
+# wrapper; $CRTBLANK_TIMEOUT overrides it.
+CRTBLANK_TIMEOUT=300
+ENABLE_DMESG=NO
+# A2-1361: set the wall clock from the A2CoGS card's NTP time at boot.
+# The probe is read-only and a missing card is a fast, clean no-op.
+ENABLE_TIMESYNC=YES
+TIMESYNC_COGS=YES
+TIMESYNC_HOST=
+# A2-1246: AUTO keeps the level-2 preset and starts inetd at boot when
+# the machine has >= 8 probed banks AND a socket chip (Uthernet II), so a
+# 4 MB RamWorks workstation gets the /etc/inetd.conf port-23 shell. NO
+# turns it off everywhere.
+ENABLE_INETD=AUTO
+ENABLE_CROND=NO
+ENABLE_NETD=NO
+ENABLE_GETTY=AUTO
+GETTY_ARGS="9600 8n1"
+SYSLOG_HOST=
+# A2-1385: YES makes service(1) write /var/run/boot.verbose at boot, so
+# /etc/rc sources /etc/rc.verbose (console and /var/log/boot.log); NO is
+# the terse default.
+BOOT_VERBOSE=NO
+# P6.8: boot-time dirty-superblock policy (0 kernel bytes). The kernel
+# already warns when "/" was not unmounted cleanly at mount; FSCK_ON_DIRTY=YES
+# adds an /etc/rc check of FSCK_IMAGE (read-only, or fsck -p when
+# FSCK_AUTO_REPAIR=YES). Off by default: a clean boot is silent.
+FSCK_ON_DIRTY=NO
+FSCK_AUTO_REPAIR=NO
+FSCK_IMAGE=/mnt/MINIX
+RC
+cat >"$W/etc/fstab" <<'FSTAB'
+# /etc/fstab -- mounts offered to `mount -a` at boot (A2-1391).
+# <device> <mount point> <type> <options>; noauto skips an entry.
+# The kernel mounts "/" itself; its row here is a no-op for `mount -a`.
+# The slot is the lab card's SmartPort slot (lsslot names it at boot).
+/dev/s7d1  /  minix2  rw
+#/dev/s7d2  /mnt  minix2  rw
+#/dev/s7d3  /home  minix2  rw
+FSTAB
+cat >"$W/etc/rc" <<'RC'
+# /etc/rc -- direct boot (A2-882). The kernel has reported the hardware; this
+# reports what is started, to the screen and to /var/log/dmesg.
+# A2-1385: BOOT_VERBOSE=YES in /etc/rc.conf makes service(1) write
+# /var/run/boot.verbose; the extra bring-up pass then comes from
+# /etc/rc.verbose, so a terse boot keeps this script's size and timing.
+ok() { echo "[ OK ] $*"; echo "[ OK ] $*" >>/var/log/dmesg; }
+warn() { echo "[WARN] $*"; echo "[WARN] $*" >>/var/log/dmesg; }
+fail() { echo "[FAIL] $*"; echo "[FAIL] $*" >>/var/log/dmesg; }
+rm -rf /tmp/* /var/run/*
+ok "Cleared /tmp and /var/run"
+# P6.8: opt-in dirty-superblock hook (FSCK_ON_DIRTY / FSCK_AUTO_REPAIR /
+# FSCK_IMAGE in /etc/rc.conf). The kernel reports a "/" that was not
+# unmounted cleanly at mount time; `service fsck` (C, in /bin/service)
+# checks FSCK_IMAGE read-only, or preens it with `fsck -p` when asked.
+# Silent and inert unless FSCK_ON_DIRTY=YES, so a clean boot is unchanged.
+# The policy lives in service(1) rather than in shell so the one-pass
+# rc.conf parse stays in C -- an awk/read loop here measured tens of
+# millions of cycles of extra boot and shifted the fixed-cycle serial
+# tests.
+service fsck || warn "dirty volume: run fsck -p (or set FSCK_AUTO_REPAIR=YES)"
+mount -a || warn "mounting /etc/fstab"
+# P4.2: the Buddy Holly boot chime. Silent and instant when slot 4 is
+# empty, and skipped when /boot/cmdline (which chime reads itself) says
+# nochime; the kernel's timer probe uses the same card, so there is
+# nothing to start.
+chime
+if service boot; then ok "Services (/etc/rc.conf)"; else fail "Services"; fi
+# A2-1385: the verbose pass (runlevel, daemons/PIDs, routes, drivers) is a
+# separate sourced file: only a verbose boot loads it.
+if [ -r /var/run/boot.verbose ]; then . /etc/rc.verbose; fi
+motd
+RC
+cat >"$W/etc/rc.verbose" <<'RCV'
+# /etc/rc.verbose -- A2-1385: the BOOT_VERBOSE=YES bring-up pass, sourced by
+# /etc/rc when /var/run/boot.verbose exists (written by `service boot`).
+# lg() prints one line to the console/dmesg through ok() and appends it to
+# /var/log/boot.log; the raw tables (routes, drivers) are mirrored too. Every
+# line is under 78 columns.
+cat /var/log/dmesg >/var/log/boot.log
+lg() { l="$1"; ok "$l"; echo "[ OK ] $l" >>/var/log/boot.log; }
+r=$(service runlevel)
+lg "$r"
+for s in inetd crond netd getty httpd gopherd; do
+    p=""
+    if [ -r /tmp/$s.pid ]; then read p < /tmp/$s.pid; fi
+    if [ -n "$p" ]; then lg "$s pid $p"; else lg "$s off"; fi
+done
+lg "Routes (/etc/route.conf)"
+route show
+route show >>/var/log/boot.log
+lg "Drivers (/var/log/dmesg)"
+rgrep -E '^\[ OK \] Driver' /var/log/dmesg
+rgrep -E '^\[ OK \] Driver' /var/log/dmesg >>/var/log/boot.log
+if rgrep -q 'TIMESYNC_COGS=YES' /etc/rc.conf 2>/dev/null; then
+    lg "timesync: CoGS NTP"
+fi
+RCV
+cat >"$W/etc/motd" <<'MOTD'
+
+Wozix on Minix v2, booted directly: no ProDOS.
+TAB completes commands and file names. "ls /bin" lists the tools.
+"dmesg" shows the boot log; "bye" reboots.
+
+MOTD
+# motd is also read with cat: maux text (high bit, CR) shows right both ways
+python3 -I - "$W/etc/motd" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+open(sys.argv[1], 'wb').write(bytes(0x8D if c == 10 else c | 0x80 for c in data))
+PY
+
+# A2-929: the boot-time micro-drivers, in /lib/drv
+scripts/build-direct-drivers.sh "$W/drv" >"$W/drv.log"
+args=(--out "$OUT" --tools "$W/tools" --etc "$W/etc" --drv "$W/drv" --usr
+      --tmpfs --zones 16384 --inodes 1024 --mkdir /root --mkdir /usr/log
+      --mkdir /usr/pkg --mkdir /home --mkdir /home/apple)
+[ -z "$CMDLINE" ] || args+=(--cmdline "$CMDLINE")
+[ -z "$REBUILD" ] || args+=("$REBUILD")
+scripts/build-direct-minix-image.sh "${args[@]}"
+# A2-894: the //e's usual verbs exist as hard links (one inode, two names, so
+# nothing drifts and no extra zone is spent): halt -> shutdown, reboot -> bye.
+# Made before the modes below: the inode is root's 0700 under both names.
+A2M="$ROOT/build/tools/a2minix"
+"$A2M" ln "$OUT" /bin/shutdown /bin/halt
+"$A2M" ln "$OUT" /bin/bye /bin/reboot
+"$A2M" ls -l "$OUT" /bin | grep -E ' (halt|reboot)$'
+
+# A2-1075: the live guestbook on the persistent Minix volume (Bank 58 holds
+# /tmp and /var/run; this file is on the disk, world-writable so any user's
+# httpd can append to it).  /var already exists in the base volume, so the
+# mkdir is best-effort and then the seed is placed.
+"$A2M" mkdir "$OUT" /var/www 2>/dev/null || true
+printf 'Wozix: welcome -- sign the guestbook at /guestbook\n' >"$W/guestbook.seed"
+"$A2M" put "$OUT" "$W/guestbook.seed" /var/www/guestbook.txt --mode 0666
+rm -f "$W/guestbook.seed"
+
+# who owns what (A2-893); a tool's gid is its load address, so only chmod
+"$A2M" chmod "$OUT" /tmp 1777
+"$A2M" chmod "$OUT" /root 0700
+"$A2M" chown "$OUT" /home/apple 1000 100
+"$A2M" chmod "$OUT" /home/apple 0755
+"$A2M" chmod "$OUT" /bin/su 4755
+"$A2M" chmod "$OUT" /bin/passwd 4755
+"$A2M" chmod "$OUT" /bin/mesg 4755
+"$A2M" chmod "$OUT" /bin/login 0700
+"$A2M" chmod "$OUT" /bin/chpasswd 0700
+# A2-1070: doas is set-user-ID root; the account editors are root's alone
+"$A2M" chmod "$OUT" /bin/doas 4755
+for t in adduser deluser; do "$A2M" chmod "$OUT" /bin/$t 0700; done
+for t in bye shutdown mount umount fsck; do "$A2M" chmod "$OUT" /bin/$t 0700; done
+echo "tools in /bin: $("$A2M" ls "$OUT" /bin | wc -l)"
+# A2-1441: the populated tree is not enough -- prove the callers landed
+# in the image's /bin too (same fail-fast contract, before any boot).
+# A2-1457: capture the listing first -- piping into `grep -q` under
+# pipefail turns a successful early match into a SIGPIPE failure.
+bin_listing=$("$A2M" ls -l "$OUT" /bin)
+for t in $REQUIRED_CALLERS; do
+    grep -Eq " ${t}\$" <<<"$bin_listing" ||
+        { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
+done
+echo "  required callers present in image /bin: $REQUIRED_CALLERS"

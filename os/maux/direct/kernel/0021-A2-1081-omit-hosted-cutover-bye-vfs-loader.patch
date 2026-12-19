@@ -1,0 +1,810 @@
+From 30f73a7a02c55b60231ed4335abd76c117b31b98 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Mon, 14 Dec 2026 20:33:42 -0600
+Subject: [PATCH] Direct kernel: omit the hosted cutover/bye/VFS-loader dead
+ code (A2-1081)
+
+The direct image never cuts over, never loads KSEG/LSEG from disk (the
+image stages them), and wires SYS_BYE straight to DV_REBOOT, so the
+hosted KSEG-file loader, the post-cutover VFS wrappers, the ProDOS
+case-word engine and the bye round-trip helpers are all unreachable in
+this build. Remove them and their last referrers:
+
+- procdev.s: KSEG_LOAD/KL_*/K_BOOTPFX/KSEG_RELOAD/KSEG_LD3, the
+  SF_LK_*/VFS_PROBE link helpers, K_VFSERR/VFS_BNAME/VFS_BOOT/VFS_DISP,
+  the VFS_SYNC..CSEG_XFER wrapper bodies (CSEG_CLSA/OPGO/RNEW and
+  VFS_GO/HOOK stay -- reachable from live callers), PC_W/PC_SLOT/
+  PC_ENT/PC_DIR + PCASE_DO/PCASE_WR, and CSEG_RN_TRAMP now refuses
+  directly (K_CUTDONE is never set in direct).
+- kdevblk.s: PCASE_MASK (only PCASE_DO called it).
+- procspawn3.s: drop the CSEG_VOPEN call (CSEG is not staged).
+- playtest.s: drop the procbye.s/kbye.s/byelaunch.s/cutstage.s puts
+  and the CSEG org block (cutseg.s is not assembled).
+
+Hosted/ProDOS builds keep every one of these; only the direct build
+omits them.
+---
+ src/kernel/kdevblk.s |  44 ----
+ src/kernel/procdev.s | 588 +------------------------------------------
+ src/test/playtest.s  |  23 +-
+ 3 files changed, 14 insertions(+), 641 deletions(-)
+
+diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
+index 9d7fcbf..aa1a004 100644
+--- a/src/kernel/kdevblk.s
++++ b/src/kernel/kdevblk.s
+@@ -1256,47 +1256,3 @@ PRC_TTYGEO_SG
+ :ok         jsr   PRC_RET_OK0
+             rts
+ 
+-*---------------------------------------------------------------
+-* PCASE_MASK -- docs/PRODOS-CASE.md. Build the GS/OS case word
+-* for the LAST component of the pathname in PRC_PATHBUF slot
+-* PC_SLOT (0 = CREATE's path, PRC_PATH2OFF = RENAME's new name):
+-* bit 15-n set when character n (1-based, counted from the
+-* component's first character) is a lowercase letter. OUT:
+-* PC_W (procdev.s, flat), 0 when the name has no lowercase
+-* letter; the caller sets the bit-15 flag (a flat OR is cheaper
+-* than 16 B of the segment's last 79). A '/' restarts the
+-* count. Pure compute -- reads main RAM, no MLI, no LC switch;
+-* P_PTR1 is the running bit, P_PTR2 the last index (kernel
+-* scratch, dead at this point of PRC_CREAT/PRC_RENAME).
+-*---------------------------------------------------------------
+-PCASE_MASK  ldx   PC_SLOT
+-            lda   PRC_PATHBUF,x
+-            clc
+-            adc   PC_SLOT
+-            sta   P_PTR2
+-:init       stz   PC_W
+-            stz   PC_W+1
+-            stz   P_PTR1
+-            lda   #$40
+-            sta   P_PTR1+1
+-:next       cpx   P_PTR2
+-            beq   :mdone
+-            inx
+-            lda   PRC_PATHBUF,x
+-            and   #$7F
+-            cmp   #'/'
+-            beq   :init
+-            cmp   #'a'
+-            bcc   :adv
+-            cmp   #$7B
+-            bcs   :adv
+-            lda   PC_W
+-            ora   P_PTR1
+-            sta   PC_W
+-            lda   PC_W+1
+-            ora   P_PTR1+1
+-            sta   PC_W+1
+-:adv        lsr   P_PTR1+1
+-            ror   P_PTR1
+-            bra   :next
+-:mdone      rts
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 3eba4bd..8d703c1 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -34,201 +34,10 @@
+ * -- nas-librel's own export checker refuses to export an EQUATE
+ * -- another module (or the top-level manifest) references
+ * -- (2026-09-27, coordinator review, check-nas-librel) --
+-* -- KSEG_MAXPG/K_HALT_KSEG stay here since only this file uses
+-* -- them.
+-KSEG_MAXPG  equ   12           ;3072 B = 12 pages, the
+-                                ;hardware ceiling (KSEG_LOAD's
+-                                ;own oversize check)
+-K_HALT_KSEG equ   $4B          ;'K' -- K_HALT_MARK reason byte
+-
+-*---------------------------------------------------------------
+-* KSEG_LOAD -- ONE loader for both `/MAUX/BYERES` and the KSEG
+-* segment file (docs/KSEG.md "The loader" -- PBY_LOAD_RES
+-* generalised; coordinator review 2026-09-27: "ONE loader, not
+-* two", consolidating what was briefly a second, parallel
+-* mechanism). Opens the path the CALLER has already pointed
+-* PML_OPN_PARMS+MLI_PATHLO/HI at directly (count-prefixed, ANY
+-* convention -- ASCII case doesn't matter to the MLI, TRM 2.1)
+-* --
+-* no caller-side copy into PRC_PATHBUF at all; this routine
+-* restores the pointer to PRC_PATHBUF (every OTHER kernel
+-* opener's assumption) immediately after the OPEN call, so
+-* nothing else in the kernel can observe the redirection. Reads
+-* up to KL_MAXPG 256-byte pages into KL_DESTHI:00, stopping at
+-* the first ZERO-byte read.
+-*
+-* EVERY FILE THIS ROUTINE LOADS MUST BE PADDED TO A 256-BYTE
+-* BOUNDARY (byeres.bin already is, by its own trailing `ds`;
+-* split_kseg.py pads MAUXPLAY_KSEG the same way) -- this is what
+-* lets the read loop drop the old partial-last-page copy path
+-* entirely: a short-but-nonzero read cannot legitimately happen
+-* and is treated as a plain MLI error like any other short read
+-* would be (`:rderr`, via the `bne` fallthrough below), not a
+-* silent truncation.
+-*
+-* IN:  PML_OPN_PARMS+MLI_PATHLO/HI (path pointer, caller-set),
+-*      KL_DESTHI (destination page), KL_MAXPG (ceiling in pages
+-* --
+-*      KSEG_MAXPG for the segment, 3 for byeres.bin's fixed 768
+-* B).
+-* OUT: carry CLEAR, KL_PGCNT = whole 256-B pages loaded (0 is
+-*      legal; callers needing a nonzero minimum check it
+-*      themselves); or carry SET, A = the real MLI/kernel error
+-* --
+-*      PRC_FAIL_A is NOT called here (a boot-time caller wants
+-*      PRC_HALT_CORE; PBY_LOAD_RES calls PRC_FAIL_A itself). A
+-*      full KL_MAXPG pages with no zero terminator is ERR_INVAL
+-*      (oversize).
+-* Clobbers A, X, Y.
+-*---------------------------------------------------------------
+-KSEG_LOAD
+-* -- the caller writes the path pointer DIRECTLY into
+-* -- PML_OPN_PARMS+MLI_PATHLO/HI (no KL_PATHLO/KL_PATHHI
+-* -- intermediary -- coordinator review 2026-09-27, one fewer
+-* -- copy: both callers already build the address as an
+-* -- immediate, so targeting the real field costs them nothing
+-* -- extra and saves this routine 8 B + 2 B of cells).
+-            jsr   PRC_ALLC_IBF
+-            bcc   :ibfok
+-            rts                     ;PRC_ALLC_IBF already set
+-                                    ;carry+A; nothing to unwind
+-                                    ;(the path pointer is fixed
+-                                    ;up on the NEXT call -- no
+-                                    ;one else reads it first)
+-:ibfok      sta   PRC_IOBUF_ID
+-            stz   PML_OPN_PARMS+MLI_IOBUFLO
+-            jsr   PRC_IBF_HI_A
+-            sta   PML_OPN_PARMS+MLI_IOBUFHI
+-            jsr   PMLI_OPN_CALL
+-            pha
+-* -- restore the shared OPEN parmlist's path pointer to
+-* -- PRC_PATHBUF (every OTHER opener's assumption) BEFORE any
+-* -- exit -- one write, not a save/restore pair, since it is
+-* -- always this same fixed value between calls.
+-            lda   #<PRC_PATHBUF
+-            sta   PML_OPN_PARMS+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PML_OPN_PARMS+MLI_PATHHI
+-            pla
+-            beq   :openok
+-            pha
+-            lda   PRC_IOBUF_ID
+-            jsr   PRC_FR_IBF_A
+-            pla
+-            sec
+-            rts
+-
+-:openok     lda   PML_OPN_PARMS+MLI_OPEN_REF
+-            sta   KL_REF
+-            sta   PMLI_RD_PARMS+MLI_REF
+-
+-* -- select Apple bank 2, write-enabled: double read latches
+-* -- write-enable, same idiom every LC writer in this tree opens
+-* -- with (docs/LANGUAGE-CARD.md). Harmless when KL_DESTHI names
+-* -- a main-memory page (BYERES's own $D1 IS the LC, always).
+-            lda   LCBANK1_RAM
+-            lda   LCBANK1_RAM
+-
+-            lda   #<PMLI_XFER_BUF
+-            sta   PMLI_RD_PARMS+MLI_BUFLO
+-            lda   #>PMLI_XFER_BUF
+-            sta   PMLI_RD_PARMS+MLI_BUFHI
+-            stz   PMLI_RD_PARMS+MLI_REQLO
+-            lda   #1
+-            sta   PMLI_RD_PARMS+MLI_REQHI   ;256 = $0100
+-            stz   KL_PGCNT
+-:chunk      stz   PMLI_RD_PARMS+MLI_TRANSLO
+-            stz   PMLI_RD_PARMS+MLI_TRANSHI
+-            jsr   PMLI_RD_CALL
+-            beq   :readok
+-* -- MLI_ERR_EOF ($4C) is READ's own "you are at the end of the
+-* -- file" status -- a REAL nonzero MLI status, not a generic
+-* -- failure (MEASURED 2026-09-27: a padded, whole-256-page file
+-* -- makes the lap AFTER the last real page come back this way,
+-* -- trans_count 0/0 -- treating it as a plain error halted
+-* -- every boot with K_HALT_MARK $4C until this check was
+-* -- added). A real EOF status transfers 0 bytes by definition,
+-* -- so it is safe to fall straight into :readok's OWN
+-* -- trans_count==0/0 test below rather than branching around it
+-* -- separately -- one shared check instead of two, folded in
+-* -- 2026-09-27 to win back headroom bytes without weakening
+-* -- either check.
+-            cmp   #MLI_ERR_EOF
+-            bne   :close            ;a real, non-EOF MLI error
+-                                    ;-- A already holds it;
+-                                    ;:close's own `pha` is the
+-                                    ;only push
+-:readok     lda   PMLI_RD_PARMS+MLI_TRANSLO
+-            bne   :close            ;not 0 or 256 -- treat as
+-                                    ;the same class of error a
+-                                    ;real MLI failure would be
+-                                    ;(A is stale -- named risk,
+-                                    ;see notes)
+-            lda   PMLI_RD_PARMS+MLI_TRANSHI
+-            beq   :done             ;0/0 this lap -- clean EOF,
+-                                    ;the padding convention's
+-                                    ;whole point
+-            lda   KL_PGCNT
+-            cmp   KL_MAXPG
+-            bcs   :oversize
+-            clc
+-            adc   KL_DESTHI
+-            sta   :cdst+2
+-            ldy   #0
+-:cfull      lda   PMLI_XFER_BUF,y
+-:cdst       sta   $0000,y
+-            iny
+-            bne   :cfull
+-            inc   KL_PGCNT
+-            bra   :chunk
+-* -- REAL BUG, found by boot-testing 2026-09-27: a first fix
+-* -- gave :done its OWN separate close+free tail so CLC could be
+-* -- set AFTER the calls, but that duplicated the 4-instruction
+-* -- close+free pair and cost the pinned headroom floor. Read
+-* -- the two routines instead of guessing again (procfd2.s):
+-* -- PCLS_RAWREF_A stores A into the CLOSE parm list and falls
+-* -- straight into the MLI call -- carry on return is literally
+-* -- the MLI call's own status flag, SET whenever the close
+-* -- itself errors. PRC_FR_IBF_A is worse: on its taken branch
+-* -- (A non-zero, the common case here) it runs `sec` as part of
+-* -- computing `sbc #1`, so carry comes back SET on that path
+-* -- regardless of anything -- it is not even trying to signal
+-* -- success/failure, that's incidental to the subtract. Neither
+-* -- routine's carry can be trusted, confirming the original bug
+-* -- and ruling out any fix that relies on carry surviving the
+-* -- calls. Fix: stash the verdict on the STACK (0 = clean EOF,
+-* -- else the real MLI/kernel error byte) BEFORE the shared
+-* -- calls, run the ONE shared close+free pair, then derive
+-* -- carry from the stashed byte AFTERWARD -- pla leaves the
+-* -- real error code in A for the failure return too, exactly
+-* -- matching KSEG_LOAD's OUT contract (A = the real error).
+-:oversize   lda   #ERR_INVAL
+-:close      pha                     ;stash the real error
+-                                    ;(nonzero)
+-            bra   :tail
+-:done       pha                     ;A is already 0 here --
+-                                    ;reached only via the
+-                                    ;trans_count==0/0 test
+-                                    ;above, never independently
+-:tail       lda   KL_REF
+-            jsr   PCLS_RAWREF_A
+-            lda   PRC_IOBUF_ID
+-            jsr   PRC_FR_IBF_A
+-            pla
+-            bne   :lfail
+-            clc
+-            rts
+-:lfail      sec
+-            rts
+-
+-*-- K_CUTDONE -- 1-byte cutover-complete flag (A2-735): a KBSS
+-*-- STATE cell (inc/mm.kbss.equ), zeroed by PRC_INIT, set once
+-*-- by CSEG_CUT's success tail. Readers: the 32/33 trampolines
+-*-- below, CSEG_STAGE's reload guard, P13's VFS-tag gate.
+-KL_DESTHI   ds    1
+-KL_MAXPG    ds    1
++* -- KL_PGCNT stays only for cutseg.s's CSEG_CUT copy loop (the
++* -- CSEG is still assembled; the direct image never stages it, so
++* -- nothing in the image writes or reads this cell).
+ KL_PGCNT    ds    1
+-KL_REF      ds    1
+ 
+ *---------------------------------------------------------------
+ * KSEG_CALL -- the segment trampoline (docs/KSEG.md "The
+@@ -315,50 +124,11 @@ KSEG_CALL
+             ora   #0
+             rts
+ 
+-*---------------------------------------------------------------
+-* K_BOOTPFX -- the boot volume's ProDOS prefix PLUS the "KSEG"
+-* suffix, captured/built ONCE at boot (KSEG_BOOT) so the same
+-* ready-to-open path serves the initial segment load and every
+-* reload after a `bye` tenant returns (PRC_INIT does not change
+-* the prefix before this runs; this is the FIRST MLI call it
+-* issues). Length byte + up to 21 content bytes
+-* ("/VOLNAME/KSEG" -- a ProDOS volume name is 1-15 chars, so
+-* both slashes + 15 + "KSEG" is the true ceiling).
+-*---------------------------------------------------------------
+-K_BOOTPFX   ds    22
+-
+ *-- K_MNT -- one byte per unit nibble (DSSS0000 >> 4): 2 = a
+ *-- Disk ][ the user MOUNTED (docs/VROOT.md). Fast units need
+ *-- no entry.
+ K_MNT       ds    16
+ 
+-*---------------------------------------------------------------
+-* KSEG_RELOAD -- the reload entry, reached two ways: PRC_INIT's
+-* own KSEG_BOOT (below, boot time, AFTER K_BOOTPFX is built) and
+-* BB_KSGVEC_A (kbye.s stamps this address into the resident,
+-* byeres.s, which jumps here directly on the way back in from a
+-* `bye` round trip -- K_BOOTPFX does not change between calls,
+-* so no prefix rebuild here). Halts (K_HALT_KSEG) rather than
+-* failing a syscall: a missing or truncated segment on the way
+-* back in from `bye` has no live process to report the failure
+-* to via the ordinary path.
+-*---------------------------------------------------------------
+-KSEG_RELOAD
+-            lda   #>KSEG_ORG
+-            ldx   #KSEG_MAXPG
+-            ldy   #'K'
+-            jsr   KSEG_LD3
+-*-- the play-only low segment (docs/LOOP-S1.md): same prefix
+-*-- with the tag letter swapped. The CSEG (cutover) segment is
+-*-- deliberately NOT loaded here (A2-727): the native LC common
+-*-- $E000-$FEFF is ProDOS's resident code for the whole
+-*-- pre-cutover era, and 0023's boot-time load clobbered it
+-*-- (the A2-724 root cause). It loads on the first SYS_CUTOVER
+-*-- call via CSEG_ENTER/CSEG_STAGE below.
+-            lda   #>LSEG_ORG
+-            ldx   #LSEG_MAXPG
+-            ldy   #'L'
+-            jmp   KSEG_LD3
+ 
+ *-- CSEG_ENTER -- SYS_CUTOVER's flat half (kdisp.s entry 31).
+ *-- KSEG_CALL selects the segment bank -- read RAM +
+@@ -406,11 +176,7 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
+             jmp   PRC_FAIL_A
+ :ret        rts
+ CSEG_RN_TRAMP
+-            lda   K_CUTDONE
+-            beq   CSEG_REFUSE
+-            jsr   KSEG_CALL
+-            da    CSEG_RN
+-            rts                   ;A2-843: not REFUSE
++            jmp   CSEG_REFUSE     ;direct: no cutover, so no CSEG
+ *-- A2-747: the kdisp 34/35 guards are GONE -- CSEG_SF/
+ *-- CSEG_LK run FLAT below (after CSEG_REFUSE), probe via
+ *-- the VFS_PROBE gate both ways (pre-cutover direct
+@@ -527,67 +293,8 @@ CSEG_LK     lda   #5                    ;direct: link(old, new)
+             jmp   PRC_FAIL_A
+ :ret        rts
+ 
+-SF_LK_FAIL  jmp   PRC_FAIL_A
+-SF_LK_BADVFS lda  #MLIE_NOVOL       ;no VFS mount serves it
+-            jmp   PRC_FAIL_A
+-SF_LK_BADPC lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
+-SF_LK_PROBE ldy   #VH_GFI
+-            jsr   VFS_PROBE
+-            bcs   SF_LK_BADVFS
+-            rts
+-
+-
+-*-- VFS_PROBE -- VFS_DISP default-tail probe gate (A2-741):
+-*-- pre-cutover the LC common is ProDOS's, so the probe
+-*-- stays flat (jmp VSEG_PATH, Y untouched, zero $E000
+-*-- entry); post-cutover it routes through CSEG_VPROBE
+-*-- for the / -> /mnt/MINIX/ fallback. IN: Y = VH op,
+-*-- DST slot set (the VSEG_PATH/CSEG_VPROBE contract).
+-*-- OUT: C = hit/miss, VREQ+2/3 posted on hit -- both
+-*-- paths. Y rides P_PTR1 across KSEG_CALL (clobbers
+-*-- A/X/Y, P_TMP/P_TMP2; P_PTR1 is VPROBE-owned scratch
+-*-- on entry -- its documented clobber set). Entered by
+-*-- jmp (VFS_DISP tail): the direct path tail-jmps
+-*-- VSEG_PATH (its rts unwinds the VFS_DISP caller's
+-*-- frame, as before); the cutover path rts's here
+-*-- after KSEG_CALL returns (C preserved by KSEG_CALL,
+-*-- which re-selects bank 2 without disturbing it).
+-VFS_PROBE   lda   K_CUTDONE
+-            beq   :direct
+-            sty   P_PTR1
+-            jsr   KSEG_CALL
+-            da    CSEG_VPROBE_Y
+-            rts
+ :direct     jmp   VSEG_PATH
+ 
+-*-- KSEG_LD3 -- load K_BOOTPFX with its file tag letter
+-*-- replaced (Y: 'K' KSEG, 'L' LSEG, 'C' CSEG -- the tag sits
+-*-- 3 bytes from the end, so the same slot serves all three;
+-*-- every load sets its own tag, so no restore pass is needed
+-*-- and a stale tag can never misroute a later load), page A,
+-*-- at most X pages; halts (K_HALT_KSEG) on any failure, like
+-*-- the KSEG_ONE it absorbs (PBY_LOAD_RES calls KSEG_LOAD
+-*-- directly, so no other caller needs the old entry).
+-*-- IN: A = dest page, X = max pages, Y = tag letter. Out:
+-*-- C = 0 (or halt). Clobbers A/X/Y.
+-KSEG_LD3    sta   KL_DESTHI
+-            tya                     ;tag letter -> A
+-            ldy   K_BOOTPFX         ;prefix length
+-            sta   K_BOOTPFX-3,y     ;swap tag in
+-            stx   KL_MAXPG
+-            lda   #<K_BOOTPFX
+-            sta   PML_OPN_PARMS+MLI_PATHLO
+-            lda   #>K_BOOTPFX
+-            sta   PML_OPN_PARMS+MLI_PATHHI
+-            jsr   KSEG_LOAD
+-            bcs   :kfail
+-            lda   KL_PGCNT
+-            beq   :kfail             ;zero pages = missing
+-                                    ;file: halt, don't limp on
+-            rts
+-:kfail      lda   #K_HALT_KSEG
+-            jmp   PRC_HALT_CORE
+ 
+ *---------------------------------------------------------------
+ * KSEG_BOOT -- PRC_INIT's ONE call site (process.s),
+@@ -606,40 +313,9 @@ KSEG_LD3    sta   KL_DESTHI
+ KSEG_BOOT   rts                          ;direct: KSEG and LSEG are
+                                          ;already in place
+ K_VFSVEC    da    VFS_NO
+-K_VFSERR    dfb   0
+ VFS_NO      sec
+             rts
+ VFS_HOOK    jmp   (K_VFSVEC)
+-VFS_BNAME   str   'VBOOT'
+-
+-VFS_BOOT    lda   K_VFSBANK
+-            beq   :out
+-            lda   #<VFS_BNAME
+-            sta   PML_OPN_PARMS+MLI_PATHLO
+-            lda   #>VFS_BNAME
+-            sta   PML_OPN_PARMS+MLI_PATHHI
+-            lda   #>VFS_BOUNCE
+-            sta   KL_DESTHI
+-            lda   #2
+-            sta   KL_MAXPG
+-            jsr   KSEG_LOAD
+-            bcs   :err
+-* -- the binding check: VRES is assembled against a listing
+-            lda   #<VFS_END
+-            ldx   #>VFS_END
+-            jsr   VFS_BOUNCE        ;VBOOT
+-            bcs   :err
+-            inc   VREQ+1            ;A2-625: ref 1 = read-write
+-            jsr   VFS_GO            ;the staged MOUNT
+-            bne   :err
+-            lda   #<VFS_DISP
+-            sta   K_VFSVEC
+-            lda   #>VFS_DISP
+-            sta   K_VFSVEC+1
+-            lda   #0
+-:err        sta   K_VFSERR
+-:out        rts
+-
+ * -- VFS_GO: the staged VREQ through VSEG_REQ, held like an MLI
+ * -- call (K_NOSWITCH, cleared by VSEG_REQ), $C073 back to
+ * -- K_CURBANK. A/Z = error.
+@@ -650,29 +326,6 @@ VFS_GO      inc   K_NOSWITCH
+ * -- sits under the SmartPort firmware and its IRQ
+             jmp   VSEG_REQ
+ 
+-VFS_DISP    cpy   #VH_RDCH
+-            beq   :rdch
+-            cpy   #VH_EOF
+-            beq   :eof
+-            cpy   #VH_CLOSE
+-            beq   :cls
+-            cpy   #VH_WRCH
+-            beq   :wrch
+-            cpy   #VH_TRUNC
+-            beq   :trnc
+-            cpy   #VH_SYNC
+-            beq   :sync
+-            cpy   #VH_CREAT
+-            bcs   :mod              ;6 CREATE, 8 UNLINK
+-            jmp   VFS_PROBE         ;A2-741: K_CUTDONE-gated
+-:rdch       jmp   CSEG_RDCH
+-:eof        jmp   CSEG_EOF
+-:cls        jmp   CSEG_CLS
+-:wrch       jmp   CSEG_WRCH
+-:trnc       jmp   CSEG_TRNC
+-:sync       jmp   CSEG_SYNC
+-:mod        jmp   CSEG_MOD
+-
+ * -- VFS wrappers -- BOOT-RESIDENT FLAT (A2-744): the bodies
+ * -- 0024 moved into LC COMMON (cutseg.s) are back in flat,
+ * -- so pre-cutover /mnt/MINIX/* ops and ProDOS CREATE/
+@@ -681,86 +334,16 @@ VFS_DISP    cpy   #VH_RDCH
+ * -- names (VFS_DISP/procfd2 references unchanged); the
+ * -- VFS_* aliases are the jsr entry points flat callers
+ * -- use. VFS_GO stays flat (the island entry every
+-* -- wrapper tail-calls). MOD probes via the K_CUTDONE-
+-* -- gated VFS_PROBE (0025 wiring, A2-744): direct probe
+-* -- pre-cutover, CSEG_VPROBE / fallback post-cutover.
++* -- wrapper tail-calls). A2-1081: the hosted wrapper set is gone;
++* -- CSEG_CLSA/OPGO/RNEW + VFS_GO stay (reachable from live
++* -- callers), and VFS_SYNC stays only because cutseg.s calls it.
+ VFS_SYNC
+ CSEG_SYNC   lda   #$0D              ;VFS_SYNC
+             bra   CSEG_OPGO
+-VFS_CLS
+-CSEG_CLS    lda   OFT_REFNUM,x
+ CSEG_CLSA   tay
+             lda   #5                ;VFS_CLOSE
+ CSEG_OPGO   jsr   CSEG_RNEW
+             jmp   VFS_GO
+-VFS_EOF
+-CSEG_EOF    ldy   OFT_REFNUM,x
+-            lda   #$0E              ;VFS_SEEK
+-            jsr   CSEG_RNEW
+-            dec   VREQ+15
+-            jsr   VFS_GO
+-            ldx   #2
+-:cp         lda   VREQ+6,x
+-            sta   PML_GTF_PARMS+MLI_EOFLO,x
+-            dex
+-            bpl   :cp
+-            rts
+-VFS_TRNC
+-CSEG_TRNC   ldy   OFT_REFNUM,x
+-            lda   #$0C              ;VFS_TRUNC
+-            jsr   CSEG_RNEW
+-            ldx   #2
+-:cp         lda   PRC_PARM+MLI_EOFLO,x
+-            sta   VREQ+6,x
+-            dex
+-            bpl   :cp
+-            jmp   VFS_GO
+-VFS_MOD
+-CSEG_MOD    phy
+-            ldy   #VH_GFI
+-            jsr   VFS_PROBE             ;A2-744: gated probe
+-            ply
+-            bcs   :ret
+-            sty   VREQ
+-            lda   PRC_PARM+5        ;CREATE aux_type -> MXM_D0
+-            sta   VREQ+6
+-            lda   PRC_PARM+6
+-            sta   VREQ+7
+-            jsr   VFS_GO
+-            jsr   PRC_RET_MLI_A
+-            clc
+-:ret        rts
+-VFS_RDCH
+-CSEG_RDCH   ldx   #0
+-            lda   #3                ;VFS_READ
+-            bra   CSEG_XFER
+-VFS_WRCH
+-CSEG_WRCH   ldx   #PMLI_WR_PARMS-PMLI_RD_PARMS
+-            lda   #4                ;VFS_WRITE
+-CSEG_XFER   phx
+-            jsr   VSEG_NEW
+-            ply
+-            ldx   #0
+-:cp         lda   PMLI_RD_PARMS+MLI_BUFLO,y
+-            sta   VREQ+4,x
+-            iny
+-            inx
+-            cpx   #4
+-            bcc   :cp
+-            lda   PMLI_RD_PARMS+MLI_REF-4,y
+-            and   #$7F
+-            sta   VREQ+1
+-            phy
+-            jsr   VFS_GO
+-            ply
+-            ora   #0
+-            bne   :ret
+-            lda   VREQ+6
+-            sta   PMLI_RD_PARMS+MLI_TRANSLO-4,y
+-            lda   VREQ+7
+-            sta   PMLI_RD_PARMS+MLI_TRANSLO-3,y
+-            lda   #0
+-:ret        rts
+ CSEG_RNEW   jsr   VSEG_NEW
+             tya
+             and   #$7F
+@@ -913,167 +496,18 @@ PMLI_BLK_RET
+             rts
+ 
+ *---------------------------------------------------------------
+-* PCASE_CREAT / PCASE_RENAME -- docs/PRODOS-CASE.md. ProDOS 2.4
+-* stores every name upper case and stamps $24/$00 into the two
+-* bytes GS/OS redefined as a per-character lowercase mask, so a
+-* name typed `Makefile` is listed `MAKEFILE`. This records the
+-* typed case the GS/OS way after the MLI call has succeeded:
+-* the 16-bit word at directory-entry +$1C (bit 15 = flags
+-* present, bit 15-n = char n is lowercase), and for a
+-* directory ALSO at +$1A of its own key block (the header).
+-* PRC_CREAT / PRC_RENAME tail-jump here instead of to
+-* PRC_RET_MLI_A: A/Z = the MLI result. Failing to record is
+-* silent -- the create or rename itself stands, as it does on
+-* a GS/OS that is short of buffers.
+-*
+-* HOW THE ENTRY IS FOUND, with no directory scan: OPEN the
+-* object just made, read its FCB (ProDOS bank 1 $D800 +
+-* (ref-1)*32: +1 unit, +2/+3 the directory block holding the
+-* entry, +6 its 1-based entry number, header = 1; measured
+-* 2.4, docs/PRODOS-CASE-NOTES.md M1), CLOSE, then ONE
+-* read-modify-write of that block. The FCB layout is internal
+-* to ProDOS; docs/LOOP-S0-NOTES.md already accepts the same
+-* dependency for /dev/loop.
+-*
+-* RENAME always rewrites: 2.4 KEEPS the old name's positional
+-* mask, so `mv Chm XYZ` would otherwise read back `Xyz`. A
+-* CREATE of a name with no lowercase writes nothing (the entry
+-* carries the $24 stamp, bit 15 clear, which already means "no
+-* flags").
+-*
+-* Flat, not in KSEG: needs the flat MLI wrappers and the FCB in
+-* ProDOS's own LC bank. The two block wrappers leave $C083
+-* selected (they serve segment callers), so every block call
+-* here re-selects LCBANK2_RAM, the kernel's steady state.
++* PCASE_CREAT / PCASE_RENAME -- direct: Minix keeps case, so the
++* typed case is already on disk and both entries are no-ops that
++* return the MLI result (the hosted ProDOS case-word engine and
++* its PC_W/PC_SLOT/PC_ENT/PC_DIR cells were removed by A2-1081).
+ *---------------------------------------------------------------
+-PC_W        ds    2                ;case word (PCASE_MASK)
+-PC_SLOT     ds    1                ;0 create / 65 rename
+-PC_ENT      ds    1                ;1-based entry no. (FCB+6)
+-PC_DIR      ds    1                ;0 = the entry is a directory
+ 
+ PCASE_CREAT                             ;direct: Minix keeps case
+ PCASE_RENAME
+             jmp   PRC_RET_MLI_A
+-PCASE_DO    jsr   KSEG_CALL        ;PC_W from the last component
+-            da    PCASE_MASK
+-            lda   PC_W
+-            ora   PC_W+1
+-            beq   :nolow
+-            lda   PC_W+1
+-            ora   #$80             ;bit 15: "case flags present"
+-            sta   PC_W+1
+-            bra   :open
+-:nolow      lda   PC_SLOT
+-            bne   :open
+-:out0       rts                    ;create, no lowercase: no-op
+-:open       jsr   PRC_ALLC_IBF
+-            bcs   :out0
+-            sta   PRC_IOBUF_ID
+-            lda   #3               ;PRC_PARM is dead by now
+-            sta   PRC_PARM
+-            clc
+-            lda   #<PRC_PATHBUF
+-            adc   PC_SLOT
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            adc   #0
+-            sta   PRC_PARM+MLI_PATHHI
+-            stz   PRC_PARM+MLI_IOBUFLO
+-            lda   PRC_IOBUF_ID
+-            jsr   PRC_IBF_HI_A
+-            sta   PRC_PARM+MLI_IOBUFHI
+-            jsr   PMLI_OPEN_USR
+-            beq   :opened
+-            lda   PRC_IOBUF_ID
+-            jmp   PRC_FR_IBF_A
+-:opened     lda   LCBANK2_RAM      ;ProDOS's bank, for the FCB
+-            lda   LCBANK2_RAM
+-            lda   PRC_PARM+MLI_OPEN_REF
+-            pha
+-            dec   a
+-            asl   a
+-            asl   a
+-            asl   a
+-            asl   a
+-            asl   a
+-            tax
+-            lda   $D801,x          ;FCB: unit
+-            sta   PML_RDBLK_PRM+MLI_BLK_UNIT
+-*-- +2/+3 is the directory's KEY block; +4/+5 is the block that
+-*-- HOLDS this entry (measured on a 2-block dir,
+-*-- scripts/measure_case.py m5)
+-            lda   $D804,x          ;    the entry block
+-            sta   PML_RDBLK_PRM+MLI_BLK_NUMLO
+-            lda   $D805,x
+-            sta   PML_RDBLK_PRM+MLI_BLK_NUMHI
+-            lda   $D806,x          ;    ... and the entry in it
+-            sta   PC_ENT
+-            pla
+-            jsr   PCLS_RAWREF_A
+-            lda   PRC_IOBUF_ID
+-            jsr   PRC_FR_IBF_A
+-*-- the one read-modify-write. READ_BLOCK and WRITE_BLOCK share
+-*-- one parmlist (PML_RDBLK_PRM), so the block set up above is
+-*-- written back by the same fields.
+-            jsr   PCASE_RD
+-            bcs   :out
+-            lda   #4               ;P_PTR1 = the entry
+-            sta   P_PTR1
+-            lda   #>PMLI_XFER_BUF
+-            sta   P_PTR1+1
+-            ldx   PC_ENT
+-            dex
+-:mul        beq   :muld
+-            clc
+-            lda   P_PTR1
+-            adc   #39
+-            sta   P_PTR1
+-            bcc   :nc
+-            inc   P_PTR1+1
+-:nc         dex
+-            bra   :mul
+-:muld       ldy   #0
+-            lda   (P_PTR1),y
+-            and   #$F0
+-            eor   #$D0
+-            sta   PC_DIR
+-            ldy   #$1D
+-            lda   (P_PTR1),y       ;old word: bit 15 = a mask
+-            ora   PC_W+1
+-            bpl   :out             ;neither side has one
+-            lda   PC_W+1
+-            sta   (P_PTR1),y
+-            dey
+-            lda   PC_W
+-            sta   (P_PTR1),y
+-            lda   PC_DIR
+-            bne   :wr1
+-            ldy   #$11             ;a directory: keep its key
+-            lda   (P_PTR1),y       ;block for the header word
+-            sta   P_PTR2
+-            iny
+-            lda   (P_PTR1),y
+-            sta   P_PTR2+1
+-:wr1        jsr   PCASE_WR
+-            bcs   :out
+-            lda   PC_DIR
+-            bne   :out
+-            lda   P_PTR2
+-            sta   PML_RDBLK_PRM+MLI_BLK_NUMLO
+-            lda   P_PTR2+1
+-            sta   PML_RDBLK_PRM+MLI_BLK_NUMHI
+-            jsr   PCASE_RD
+-            bcs   :out
+-            lda   PC_W             ;header word: block +$1A
+-            sta   PMLI_XFER_BUF+$1A
+-            lda   PC_W+1
+-            sta   PMLI_XFER_BUF+$1B
+-            jsr   PCASE_WR
+-:out        rts
+ 
+ PCASE_RD    jsr   PMLI_RDBLK_CL
+             bra   PCASE_BANK
+-PCASE_WR    jsr   PMLI_WRBLK_CL
+ PCASE_BANK  lda   LCBANK2_RAM      ;carry (the MLI error) kept
+             lda   LCBANK2_RAM
+             rts
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index ffa21af..d287378 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -85,15 +85,6 @@ K_IRQ_HOOK  ds    2
+             put   ../kernel/procpoll.s
+             put   ../kernel/procfile2.s
+             put   ../kernel/procfile3.s
+-* -- byeres.bin is NOT putbin'd here any more (2026-09-25): it
+-* -- is DATA loaded from /mnt/MAUX/BYERES at `bye` time
+-* -- (procbye.s's PBY_LOAD_RES), not always-resident image
+-* -- bytes -- see that file's header for why.
+-* -- build_play_image.py stages build/byeres.bin onto the
+-* -- volume; play-image's own
+-* -- Makefile rule depends on it directly now, not through this
+-* -- assembly.
+-            put   ../kernel/procbye.s
+             put   ../kernel/procfile5.s
+ * -- vroot.s sits HERE, where every stub manifest puts it
+ * -- (after procdevs.s, which follows procfile5.s): LIBK's
+@@ -180,29 +171,21 @@ K_IRQ_HOOK  ds    2
+ * -- the true tail is what makes the cut a plain byte slice.
+ KSEG_LOW
+             org   KSEG_ORG
+-            put   ../kernel/byelaunch.s
+-* -- docs/KSEG.md "PRC_BYE MOVES" (coordinator review of commit
+-* -- 5edd6d3): PRC_BYE/PRC_RAMRECONN/PRC_RAMREDISC, moved from
+-* -- procbye.s -- see src/kernel/kbye.s's own header for the two
+-* -- rule refinements that make this legal.
+-            put   ../kernel/kbye.s
+ * -- docs/KSEG.md "Landing /dev on it": the OFT_BLK body
+ * -- routines (docs/DEV-BLOCK.md), moved from the flat image
+ * -- into
+ * -- the segment 2026-09-27 -- see src/kernel/kdevblk.s's own
+ * -- header for the full audit against the nine segment rules.
+             put   ../kernel/kdevblk.s
+-* -- A2-727: the SYS_CUTOVER load stage (cutstage.s). It needs
+-* -- the segment bank's write-enable to stage the cutover file
+-* -- into the common region, which KSEG_CALL provides; it lives
+-* -- here so the flat image does not pay for it.
+-            put   ../kernel/cutstage.s
+ KSEG_END
+ * -- CSEG (A2-707, docs/CSEG.md): the LC COMMON cutover
+ * -- segment, $E000-$FEFF, laid down CONTIGUOUSLY after the
+ * -- KSEG block and cut off by split_kseg.py into MAUXPLAY_CSEG.
+ * -- Common (unbanked), so the IRQ wrapper and the SYS_CUTOVER
+ * -- handler run identically under either $D-bank select.
++* -- A2-1081: cutseg.s is still assembled (the CSEG is never staged
++* -- in the direct image), so the block stays to keep split_kseg
++* -- and the segment's own symbol references valid.
+ CSEG_LOW
+             org   CSEG_ORG
+             put   ../kernel/cutseg.s

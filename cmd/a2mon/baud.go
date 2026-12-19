@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"syscall"
 	"time"
 
 	"go.bug.st/serial"
@@ -12,9 +13,22 @@ import (
 	"apple2-lab/internal/serialtrace"
 )
 
-type serialMode interface{ SetMode(*serial.Mode) error }
+type serialMode interface {
+	SetMode(*serial.Mode) error
+	Drain() error
+}
 
 func changeBaud(port serialMode, rate int) error {
+	for {
+		err := port.Drain()
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("drain before setting %d baud: %w", rate, err)
+		}
+		break
+	}
 	return port.SetMode(&serial.Mode{BaudRate: rate, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit})
 }
 
@@ -36,7 +50,12 @@ func passiveRecovery(c *a2mon.Client, port serialMode) error {
 	return err
 }
 
-func negotiate(c *a2mon.Client, port serialMode, fault string) (bool, error) {
+func negotiate(c *a2mon.Client, port serialMode, fault string, rate int, engine bool) (bool, error) {
+	ctrl := byte(a2mon.Ctrl19200)
+	if rate == 115200 {
+		ctrl = a2mon.Ctrl115200
+	}
+	label := fmt.Sprintf("%d baud", rate)
 	var nonce [4]byte
 	before, err := c.Baud(a2mon.BaudQuery, nonce)
 	if err != nil {
@@ -48,9 +67,14 @@ func negotiate(c *a2mon.Client, port serialMode, fault string) (bool, error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return false, err
 	}
-	transcript.Emit(serialtrace.Event{Kind: "operation", Operation: "19200 baud", Text: "Prepare at 9600, synchronize and confirm"})
+	transcript.Emit(serialtrace.Event{Kind: "operation", Operation: label, Text: "Prepare at 9600, synchronize and confirm"})
 	start := time.Now()
-	prepared, err := c.Baud(a2mon.BaudPrepare, nonce)
+	var prepared a2mon.BaudState
+	if engine {
+		prepared, err = c.BaudPrepareV2(nonce, ctrl, a2mon.HSEngine)
+	} else {
+		prepared, err = c.Baud(a2mon.BaudPrepare, nonce)
+	}
 	if err != nil {
 		return false, errors.Join(err, passiveRecovery(c, port))
 	}
@@ -60,7 +84,7 @@ func negotiate(c *a2mon.Client, port serialMode, fault string) (bool, error) {
 	if fault == "abandon" {
 		return false, passiveRecovery(c, port)
 	}
-	if err := changeBaud(port, 19200); err != nil {
+	if err := changeBaud(port, rate); err != nil {
 		return false, errors.Join(err, passiveRecovery(c, port))
 	}
 	time.Sleep(125 * time.Millisecond)
@@ -78,12 +102,12 @@ func negotiate(c *a2mon.Client, port serialMode, fault string) (bool, error) {
 	if err != nil {
 		return false, errors.Join(err, passiveRecovery(c, port))
 	}
-	if confirmed.State != 2 || confirmed.Control != 0x1f || confirmed.Command != 0x0b ||
+	if confirmed.State != 2 || confirmed.Control != ctrl || confirmed.Command != 0x0b ||
 		confirmed.EntryCommand != before.EntryCommand || confirmed.EntryControl != before.EntryControl {
-		return false, errors.Join(fmt.Errorf("unexpected 19200 UART state: %+v", confirmed), passiveRecovery(c, port))
+		return false, errors.Join(fmt.Errorf("unexpected %d UART state: %+v", rate, confirmed), passiveRecovery(c, port))
 	}
-	transcript.Emit(serialtrace.Event{Kind: "session", Operation: "19200 baud confirmed", Result: "ok", Duration: time.Since(start)})
-	fmt.Printf("UART command $%02X/$%02X, control $%02X->$%02X, 19200 confirmed in %s\n",
-		before.Command, confirmed.Command, before.Control, confirmed.Control, time.Since(start).Round(time.Millisecond))
+	transcript.Emit(serialtrace.Event{Kind: "session", Operation: label + " confirmed", Result: "ok", Duration: time.Since(start)})
+	fmt.Printf("UART command $%02X/$%02X, control $%02X->$%02X, %d confirmed in %s\n",
+		before.Command, confirmed.Command, before.Control, confirmed.Control, rate, time.Since(start).Round(time.Millisecond))
 	return true, nil
 }

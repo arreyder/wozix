@@ -1,0 +1,112 @@
+# firmware/wpu-fpga — A2FPGA card models, RTL and tests
+
+Executable contracts, synthesizable RTL and matched benchmarks for the
+A2FPGA card (bulk-I/O engine, streaming reducer, passive bus tap and the
+proactive bus-observed engine, GitHub #18/#19).
+
+| path | what |
+|---|---|
+| `include/`, `src/` | host models (capture/replay, bulkio, reducer, proactive, SDK) |
+| `rtl/` | synthesizable Verilog-2001 + self-checking testbenches |
+| `test/` | unit suites, golden-vector generators, A/B benches, harness |
+| `Makefile` | `make test`, `test-asan`, `bench`, `rtl-check`, `synth-gowin`, `sdk-emu` |
+
+`make rtl-check` regenerates golden vectors, runs the C-vs-RTL cosim under
+iverilog, replays a held-out bus trace to record streaming throughput
+(cycles/request, queued cycles, peak FIFO occupancy, drops), lints with
+verilator, runs the Yosys generic synthesis stat, compiles both SDK
+sources with the pinned LLVM-MOS and executes the SDK guest image in the
+vrEmu6502 harness.  `make synth-gowin` maps the
+proactive RTL to Gowin GW2AR-18 primitives (**SYNTH-prep** only, no place
+and route) and runs the min-Fmax gate (`check-gowin-timing.py`; SKIP with
+the explicit reason when no nextpnr/Gowin timing tool is installed —
+`yosys sta` needs a liberty file).  A2N20v2 classic free budget (A2-1862): 12,176 LUT / 11,523
+FF / 6 BSRAM.  `make synth-gowin` now **fails** when the mapped LUT1-4 or
+DFF exceed 25%/15% of that free budget (MUX2_LUT5-8 reported separately).
+
+**RTL sizing rule (A2-1874/A2-1881):** a flat N-bit register with a
+one-hot set (`bit[idx] <= 1`) costs an N-way write decode — ~2,800 LUTs
+at N=256 — while byte-addressable memory with a one-hot byte write costs
+tens; prefer the latter for wide bitmaps.
+
+## A2-1911 sequential publication contract
+
+The proactive engine's original contract accepted any in-range observed
+write into the FIFO and advanced the CRC in observation order, so a
+`READY` query was reported as the CRC of the *write-event stream* — not
+in general the CRC of the final buffer contents (peer review on GitHub
+#19).  It now enforces a narrow **sequential publication contract** in
+the C model, the RTL, the portable SDK and the bare-65C02 guest path:
+
+- exactly one observed write at each consecutive expected address
+  (`base`..`base+len-1`) in that order, no write after the window is
+  complete (sticky `ERR_SEQ` / `ERR_OVER` on any deviation);
+- the bank/ownership identity (BANK register, `$C0CC-$C0CF`, default 0 =
+pinned main RAM) is latched at ARM and any **signalled** switch while
+  armed invalidates (`ERR_BANK`) — a 16-bit address can never identify a
+  RamWorks/Aux bank, and an unknown bank is refused at ARM.  Only
+  signalled switches are visible: the integrator must wire `BANK` to the
+  real bank state, or the guest must call `a2fpga_proactive_bank()` on
+  every softswitch bank change; an unsignalled switch is invisible
+  (unsupported discipline, pinned by the P5b test);
+- a complete publication freezes the snapshot (LATCH register,
+  `WRITTEN`/len, `STATUS.READY`); the SDK re-reads STATUS/GEN/WRITTEN/
+  MOVED/**EPOCH** **before and after** the multi-byte CRC+dirty burst, so
+  any mutation, re-arm (EPOCH increments on every ARM, so a raw re-arm
+  reusing GEN is still caught) or bank switch interleaving the readback
+  falls back to software;
+- the software fallback computes the CRC of the final memory with the
+  seed latched at ARM, so callers never observe a wrong digest.
+
+Gates: `build/test_proactive_seq` (red-first C model suite),
+`rtl/tb_a2fpga_proactive_seq.v` (the same scenarios against the RTL),
+the SDK `test_seq_negatives` and the guest negative battery in
+`test/proactive_sdk_guest.c` (`$0318` bitmap, checked by `make sdk-emu`).
+SYNTH-prep overhead: LUT1-4 2468→2727 (+2.1% of the A2N20v2 free
+budget), DFF 953→1008, **BSRAM 0**.
+
+## Freestanding LLVM-MOS bare-65C02 harness recipe (A2-1868/A2-1874)
+
+Some SDK work must run as *real 65C02 object code* inside the vrEmu6502
+`//e-lite` harness (the `test/bench_harness.h` bus, RAM and device hooks)
+rather than through hand-assembled drivers.  The pieces:
+
+1. **Compile for the bare target** with the pinned toolchain, no LTO so
+   the linker sees plain objects:
+   `mos-maux-clang -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c`.
+2. **Startup + runtime** (`test/proactive_sdk_start.s`,
+   `test/proactive_sdk_rt.s`): `_start` is `sei/cld/ldx #$FD/txs/lda
+   #<__stack/sta __rc0/lda #>__stack/sta __rc1/jsr run/jmp self`.  A
+   bare image has no crt0, so **it must initialize the soft-stack
+   pointer itself** (A2-1893: an uninitialized rc0/rc1 kept
+   frame-adjusted RAM residue, which for a long replay landed inside
+   the device window and corrupted the observed stream).  Do *not*
+   `jsr __do_init_stack`: `libinit-stack.a` provides it only as the
+   8-byte RTS-less init fragment the LLVM-MOS crt inlines, so a direct
+   call falls through into `.noinit`.  The compiler's library calls
+   need the LLVM-MOS runtime: link
+   `mos-platform/common/lib/libinit-stack.a` and `libcrt.a`
+   (`__ashlqi3`/`__lshr*`), plus
+   `lib/clang/24/lib/mos-unknown-unknown/libclang_rt.builtins.a`; provide
+   `__memset`/`__memcpy` with the **libcall ABI** (value in A, count in
+   X low + `rc4` high, dst `rc2/3`) — the exact encodings are in
+   `proactive_sdk_rt.s`, copied from a working maux binary.
+3. **Link flat at a known address**: `ld.lld --image-base=0 -Ttext=0x1000
+   --defsym=__stack=0x2FEF --defsym=__rc0..31=0..31 ...` (the `__rcN`
+   imaginary registers live in zero page; A2-1893 keeps the stack and
+   image strictly below the device windows).
+4. **Extract the load image**: `test/extract_flat_elf.py ELF --vaddr
+   0x1000 --out IMAGE` writes every PT_LOAD byte and prints the halt
+   symbol address (the extractor must merge all segments: the halt/init
+   sections live in separate PT_LOADs).
+5. **Run it** from a small harness runner (e.g.
+   `test/test_proactive_sdk_emu.c`): `mem_init()` with the device under
+   test, copy the image at `$1000`, `vrEmu6502SetPC(0x1000)`, tick (the
+   `vrEmu6502Tick` core advances one *cycle*, so detect the `JMP self`
+   park structurally, not by unchanged PC) while ticking a busy device.
+6. Guest results go to fixed cells (`$0300..`), which the runner reads
+   from `B.main_ram`; `make sdk-emu` runs both the model-card and
+   open-bus modes.
+
+The same recipe was used for the A2-1868 proactive SDK image (card path
+`crc=78825239 via_hw=1`, open-bus path fail-closed `via_hw=0`).

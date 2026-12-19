@@ -1,0 +1,394 @@
+From 6aa48dd62c149bac250e4aaef968e5dde06af8a4 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Mon, 14 Dec 2026 13:45:18 -0600
+Subject: [PATCH] A2-1059 SCH_SWITCH state column and folded tails
+
+The SCH_SWITCH pop filter reads the annex PCB state before it can
+dispatch a queued pid. A2-1032 measured a main-RAM state column
+saving 22.95-34.73% there and reverted it only for flat headroom.
+This lands it: two repeated instruction tails (15 call sites in
+procfile.s/procfile3.s/procdev.s) fold into shared stubs to pay for
+the 49-byte K_STATE_SHD column, and the column is kept coherent at
+the RUNQ_PUSH/RUNQ_PUSHF, PRC_ZOMB, PRC_STOP, PRC_FG_SWP-stop and
+SCH_SLEEP transitions. Flat headroom 75 -> 126 B, image
+34,717 -> 34,666 B.
+---
+ src/kernel/procdev.s    | 15 ++-------
+ src/kernel/process2.s   |  5 +++
+ src/kernel/procfile.s   | 68 +++++++++++++++++++++--------------------
+ src/kernel/procfile3.s  | 40 +++---------------------
+ src/kernel/procspawn2.s |  2 ++
+ src/kernel/sched.s      | 35 ++++++++++++++++-----
+ src/kernel/sched2.s     |  2 ++
+ 7 files changed, 80 insertions(+), 87 deletions(-)
+
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 2675abc..3eba4bd 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -393,10 +393,7 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
+             bne   :badpc
+             jsr   PCPY_MLI_PATH         ;path -> slot 0
+             bcs   :ret                  ;posted
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++            jsr   PRC_PBUF_PARM
+             inc   K_NOSWITCH
+             cli
+             jsr   MLI
+@@ -473,10 +470,7 @@ CSEG_SF     lda   #5                    ;direct: statfs is a call to
+             sta   PRC_PARM+7
+             jsr   PCPY_MLI_PATH         ;path -> slot 0
+             bcs   :ret                  ;posted
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+1
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+2
++            jsr   PRC_PBUF_PARM
+             lda   #<PMLI_XFER_BUF       ;staged in Main
+             sta   PRC_PARM+3
+             lda   #>PMLI_XFER_BUF
+@@ -516,10 +510,7 @@ CSEG_LK     lda   #5                    ;direct: link(old, new)
+             bcs   :ret                  ;posted
+             jsr   PCPY_MLI_RAW          ;old -> slot 0
+             bcs   :ret                  ;posted
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLK_OLD
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLK_OLD+1
++            jsr   PRC_PBUF_PARM
+             lda   #<PRC_PATHBUF+PRC_PATH2OFF
+             sta   PRC_PARM+MLK_NEW
+             lda   #>PRC_PATHBUF+PRC_PATH2OFF
+diff --git a/src/kernel/process2.s b/src/kernel/process2.s
+index 8ec3f1e..f0febe6 100644
+--- a/src/kernel/process2.s
++++ b/src/kernel/process2.s
+@@ -279,6 +279,8 @@ PRC_ZOMB
+             sta   (K_PCB_PTR),y
+             sta   RAMWRTMAIN
+             ply                          ;wait shadow (main):
++            lda   #PCB_ZOMBIE            ;A2-1059: state column,
++            sta   K_STATE_SHD,y          ;Y = pid (main RAM)
+             lda   #0                     ;after the bracket; a
+             sta   K_WAIT_SHD,y           ;victim may be BLOCKED
+ *-- A2-095: abandon a suspended load on owner death.
+@@ -696,6 +698,9 @@ PRC_STOP    lda   K_CURPID
+             ldy   #PCB_WCHAN
+             sta   (K_PCB_PTR),y
+             sta   RAMWRTMAIN
++            ldx   K_CURPID             ;A2-1059: state column
++            lda   #PCB_STOPPED
++            sta   K_STATE_SHD,x
+             lda   PRC_STOP_PAR         ;wake a fg-waiting parent
+             beq   :noparent            ;root tier: none
+             jsr   SCH_WAKEUP
+diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
+index db2de23..a95f504 100644
+--- a/src/kernel/procfile.s
++++ b/src/kernel/procfile.s
+@@ -89,10 +89,7 @@ PRC_CREAT
+ * -- program is exactly this call (liba CREAT: CREATE, whose
+ * -- $47 is ignored, then OPEN and SET_EOF 0).
+             jsr   LZ_INVAL_PB
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++            jsr   PRC_PBUF_PARM
+             jsr   PMLI_CRT_CALL
+             jmp   PCASE_CREAT      ;PRODOS-CASE.md: records
+                                    ;the typed case, then falls
+@@ -120,10 +117,7 @@ PRC_UNLINK
+ * -- so the raw buffer can never match (docs/KGAPS-NOTES.md).
+ * -- The PRC_FILE_BUSY call above made the canonical form.
+             jsr   LZ_INVAL_CN
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++            jsr   PRC_PBUF_PARM
+             jsr   PML_DSTRY_CLL
+             jmp   PRC_RET_MLI_A
+ 
+@@ -160,10 +154,7 @@ PRC_RENAME
+             adc   #0
+             sta   P_PTR1+1
+             jsr   LZ_INVAL
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++            jsr   PRC_PBUF_PARM
+             clc
+             lda   #<PRC_PATHBUF
+             adc   #PRC_PATH2OFF
+@@ -246,10 +237,7 @@ PRC_SETPFX
+ :xl         jsr   VR_XLATE_P
+             bcc   :realsp
+             rts
+-:realsp     lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++:realsp     jsr   PRC_PBUF_PARM
+ *-- THE CALLER'S PID IS CAPTURED BEFORE THE MLI CALL, not read
+ *-- back after it. PMLI_SPFX_CL clears K_NOSWITCH on the way
+ *-- out, so a context switch may land between SET_PREFIX
+@@ -349,10 +337,7 @@ PRC_PIN_BOOT
+ PRC_CWD_STORE
+             lda   #1               ;GET_PREFIX: param_count 1 +
+             sta   PRC_PARM         ;  a buffer pointer
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++            jsr   PRC_PBUF_PARM
+             stz   PRC_PATHBUF      ;0 if the MLI writes none
+             jsr   PMLI_GPFX_CL
+             bne   :nostore
+@@ -427,10 +412,7 @@ PRC_GETPFX
+             dey
+             bpl   :cpcwd
+             bra   :gotpfx
+-:askmli     lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++:askmli     jsr   PRC_PBUF_PARM
+             stz   PRC_PATHBUF     ;0 if MLI writes none
+             jsr   PMLI_GPFX_CL
+             beq   :gotpfx
+@@ -447,15 +429,7 @@ PRC_PB_OUT  jsr   PRC_SEL_CRBNK
+             lda   #<PRC_PATHBUF
+             sta   K_BC_SRCADDR
+             lda   #>PRC_PATHBUF
+-            jsr   BC_SRCHZ
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_DSTKIND
+-            lda   PRC_USER_PTR
+-            sta   K_BC_DSTADDR
+-            lda   PRC_USER_PTR+1
+-            sta   K_BC_DSTADDR+1
+-            lda   P_BANK
+-            sta   K_BC_DSTBANK
++            jsr   PRC_BCDST_USER
+             lda   PRC_PATHBUF     ;length byte, plus itself
+             inc
+             jsr   BC_LENZ
+@@ -483,3 +457,31 @@ PRC_PB_OUT  jsr   PRC_SEL_CRBNK
+ * -- "steady state" -- KSEG_CALL's trampoline comment,
+ * -- procdev.s),
+ * -- it does not evict it.
++
++*---------------------------------------------------------------
++* A2-1059 -- two shared tails folded out of the flat image to pay
++* for the K_STATE_SHD state column (P3.2). Both bodies are the
++* exact instruction sequences they replace, so A, X, Y and the
++* flags are unchanged; the only cost is a jsr/rts pair (12
++* cycles) per call. Their call sites live in procfile.s,
++* procfile3.s and procdev.s -- all co-put with this file by every
++* manifest that includes any of them.
++*---------------------------------------------------------------
++PRC_PBUF_PARM
++            lda   #<PRC_PATHBUF
++            sta   PRC_PARM+MLI_PATHLO
++            lda   #>PRC_PATHBUF
++            sta   PRC_PARM+MLI_PATHHI
++            rts
++
++PRC_BCDST_USER
++            jsr   BC_SRCHZ
++            lda   #BC_KIND_BANK
++            sta   K_BC_DSTKIND
++            lda   PRC_USER_PTR
++            sta   K_BC_DSTADDR
++            lda   PRC_USER_PTR+1
++            sta   K_BC_DSTADDR+1
++            lda   P_BANK
++            sta   K_BC_DSTBANK
++            rts
+diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
+index 97972b8..151773c 100644
+--- a/src/kernel/procfile3.s
++++ b/src/kernel/procfile3.s
+@@ -69,15 +69,7 @@ PRC_CLOCK
+             lda   #<PRC_CLKBUF
+             sta   K_BC_SRCADDR
+             lda   #>PRC_CLKBUF
+-            jsr   BC_SRCHZ
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_DSTKIND
+-            lda   PRC_USER_PTR
+-            sta   K_BC_DSTADDR
+-            lda   PRC_USER_PTR+1
+-            sta   K_BC_DSTADDR+1
+-            lda   P_BANK
+-            sta   K_BC_DSTBANK
++            jsr   PRC_BCDST_USER
+             lda   #4
+             jsr   BC_LENZ
+             jsr   BankCopy
+@@ -204,15 +196,7 @@ PRC_VCSCAN  lda   #0
+             lda   #<PRC_VCSBUF
+             sta   K_BC_SRCADDR
+             lda   #>PRC_VCSBUF
+-            jsr   BC_SRCHZ
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_DSTKIND
+-            lda   PRC_USER_PTR
+-            sta   K_BC_DSTADDR
+-            lda   PRC_USER_PTR+1
+-            sta   K_BC_DSTADDR+1
+-            lda   P_BANK
+-            sta   K_BC_DSTBANK
++            jsr   PRC_BCDST_USER
+             lda   #VC_COUNT
+             jsr   BC_LENZ
+             jsr   BankCopy
+@@ -242,15 +226,7 @@ PRC_TICK
+             lda   #<PRC_TICKBUF
+             sta   K_BC_SRCADDR
+             lda   #>PRC_TICKBUF
+-            jsr   BC_SRCHZ
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_DSTKIND
+-            lda   PRC_USER_PTR
+-            sta   K_BC_DSTADDR
+-            lda   PRC_USER_PTR+1
+-            sta   K_BC_DSTADDR+1
+-            lda   P_BANK
+-            sta   K_BC_DSTBANK
++            jsr   PRC_BCDST_USER
+             lda   #5
+             jsr   BC_LENZ
+             jsr   BankCopy
+@@ -471,10 +447,7 @@ PRC_OPEN
+             bcc   :bufok
+             rts
+ :bufok      sta   PRC_IOBUF_ID
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++            jsr   PRC_PBUF_PARM
+             stz   PRC_PARM+MLI_IOBUFLO
+             lda   PRC_IOBUF_ID
+             jsr   PRC_IBF_HI_A
+@@ -940,10 +913,7 @@ PRC_SETFI
+ * -- aux_type is the load base a retained bank was tagged with,
+ * -- and chtyp keeps the mtime: the tag must go (lazyfree.s).
+             jsr   LZ_INVAL_PB
+-            lda   #<PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHLO
+-            lda   #>PRC_PATHBUF
+-            sta   PRC_PARM+MLI_PATHHI
++            jsr   PRC_PBUF_PARM
+             stz   PRC_PARM+MLI_SFI_NULL
+             stz   PRC_PARM+MLI_SFI_NULL+1
+             stz   PRC_PARM+MLI_SFI_NULL+2
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index 99a96be..63375e5 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -392,6 +392,8 @@ PRC_FG_SWP
+             sta   K_WAIT_SHD,x           ;A = 0: leaves the wait
+                                          ;shadow (main, after
+                                          ;the bracket)
++            lda   #PCB_STOPPED           ;A2-1059: state column
++            sta   K_STATE_SHD,x          ;(X = victim pid)
+             phx
+             txa
+             jsr   PRC_TMD_RST
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index 9499264..808bb49 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -102,6 +102,23 @@ K_PAR_SHD  ds PCB_COUNT+1    ;per pid: its PCB_PARENT while the
+                              ;Writers: SCH_INIT (zero), PPCB_WR_
+                              ;PAR (spawn, fork), PRC_REAP_ONE
+                              ;(clear). docs/WAIT-1-NOTES.md
++K_STATE_SHD ds PCB_COUNT+1   ;A2-1059 P3.2: per pid, the last
++                             ;PCB_STATE written for it. The
++                             ;SCH_SWITCH pop filter reads THIS
++                             ;instead of the annex PCB (A2-1032's
++                             ;22.95-34.73% win, unblocked by the
++                             ;folded tails in procfile.s).
++                             ;Main RAM, FLAT, straight-indexed:
++                             ;pid is the cell. Writers: SCH_INIT
++                             ;(zero), RUNQ_PUSH/RUNQ_PUSHF
++                             ;(RUNNABLE), PRC_ZOMB (ZOMBIE),
++                             ;PRC_STOP and PRC_FG_SWP (STOPPED),
++                             ;SCH_SLEEP (BLOCKED). Every other
++                             ;transition INTO RUNNABLE pushes
++                             ;through RUNQ_PUSH/RUNQ_PUSHF, so the
++                             ;column stays coherent by
++                             ;construction; anything that can
++                             ;strand a queued pid clears it here.
+ K_TICK_HOOK    ds  2         ;optional per-tick poll hook.
+                              ;Defaults to a no-op; process.s
+                              ;installs TTY_POLL when a tty-
+@@ -280,6 +297,8 @@ SCH_INIT  stz   RUNQ_HEAD
+             ldx   #PCB_COUNT              ;nobody is BLOCKED
+ :zshd       stz   K_WAIT_SHD-1,x          ;main: AFTER bracket
+             stz   K_PAR_SHD,x             ;no slot has a parent
++            stz   K_STATE_SHD,x           ;A2-1059: no slot is
++                                          ;runnable either
+             dex
+             bne   :zshd
+             rts
+@@ -413,6 +432,9 @@ PCB_RD_FIELDS
+ * See K.SCHED.TXT: "RUNQ_PUSH (A = pid) / RUNQ_POP (-> A ="
+ RUNQ_PUSH   ldx   RUNQ_TAIL
+             sta   RUNQ,x
++            tax                           ;A2-1059: a pushed pid
++            lda   #PCB_RUNNABLE           ;is runnable by
++            sta   K_STATE_SHD,x           ;contract
+             inc   RUNQ_TAIL
+             lda   RUNQ_TAIL
+             cmp   #RUNQ_CAP
+@@ -427,6 +449,9 @@ RUNQ_PUSHF  ldx   RUNQ_HEAD
+ :n          dex
+             stx   RUNQ_HEAD
+             sta   RUNQ,x
++            tax                           ;A2-1059: ditto, the
++            lda   #PCB_RUNNABLE           ;front-queue twin
++            sta   K_STATE_SHD,x
+             rts
+ 
+ RUNQ_POP    lda   RUNQ_HEAD
+@@ -712,13 +737,9 @@ SCH_SWITCH
+ * -- for that state is the converse: never RUNQ_PUSH a stopped
+ * -- pid, or it is popped and skipped here forever. SYS_CONT is
+ * -- the one path that pushes one, after marking it RUNNABLE.
+-:statechk   lda   K_SW_INPID          ;(the :idleonly entry
+-            jsr   PCB_PTR_FOR             ;arrives with A=0)
+-            stz   BANKSEL
+-            lda   #PCB_STATE
+-            ldx   #1
+-            jsr   PCB_RD_FIELDS
+-            lda   K_PCB_SCRATCH
++:statechk   stz   BANKSEL                 ;A2-1059: main-RAM
++            ldx   K_SW_INPID              ;state column -- no
++            lda   K_STATE_SHD,x           ;annex read (A2-1032)
+             cmp   #PCB_RUNNABLE
+             bne   :pop
+ :havein     lda   K_SCHD_RQ
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index 4684957..6185371 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -125,6 +125,8 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
+             ldx   K_CURPID                        ;the wait
+             lda   K_SW_CHAN                       ;shadow, main
+             sta   K_WAIT_SHD,x                    ;memory: AFTER
++            lda   #PCB_BLOCKED                    ;A2-1059: state
++            sta   K_STATE_SHD,x                   ;column, X = pid
+                                                   ;the bracket
+             lda   #0                              ;requeue=0:
+                                                   ;blocked, NOT
+-- 
+2.53.0
+

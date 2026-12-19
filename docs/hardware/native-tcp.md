@@ -144,10 +144,10 @@ and UDP, transfer ownership, malformed A2MON recovery and EXIT.
 The native image occupied 10,240 bytes at `$8400–$ABFF`. The whole
 image range was restored by readback and UART settings returned to
 `$0B/$1E`.
-[Direct checks](../../build/reports/physical-observability.qoMjBB/tcp-selftest.json),
-[physical capture](../../build/reports/native-ipv4-tun.Jklq4J/tun-ipv4.pcap),
-[independent checksum audit](../../build/reports/native-ipv4-tun.Jklq4J/packets-verified.json),
-[TCP and TUN measurements](../../build/reports/native-ipv4-tun.Jklq4J/tun.json)
+[Direct checks](../../../apple2-lab/build/reports/physical-observability.qoMjBB/tcp-selftest.json),
+[physical capture](../../../apple2-lab/build/reports/native-ipv4-tun.Jklq4J/tun-ipv4.pcap),
+[independent checksum audit](../../../apple2-lab/build/reports/native-ipv4-tun.Jklq4J/packets-verified.json),
+[TCP and TUN measurements](../../../apple2-lab/build/reports/native-ipv4-tun.Jklq4J/tun.json)
 
 ## Matched NMOS MAME profiles
 
@@ -172,10 +172,13 @@ polling. The matched TCP SYN framing fixture used 14,246 cycles
 on receive and about 61,000 for dispatch and the emulated reply.
 The latter intervals are CPU cycles spent partly waiting on the
 peripheral. An A2TOP rotation took 9,558 emulated cycles for 32
-fields. A physical workload comparison is required to quantify its
-end-to-end overhead.
-[Reference core pprof](../../build/prof/native-tcp-reference-tcp-core/profile.pb.gz),
-[optimized core pprof](../../build/prof/native-tcp-tcp-core/profile.pb.gz),
-[UDP wire profile](../../build/prof/native-wire-ipv4/summary.json),
-[TCP wire profile](../../build/prof/native-wire-tcp/summary.json),
-[dashboard profile](../../build/prof/a2top-tcp/summary.json)
+fields. On the standalone physical TCP image, the matched
+dashboard-on and -off four-curl runs averaged 359.5 and 360.5 ms
+respectively. This difference is below the observed run-to-run
+latency variation.
+[Physical dashboard-off control](../../../apple2-lab/build/reports/native-ipv4-tun.l7GmsV/tun.json)
+[Reference core pprof](../../../apple2-lab/build/prof/native-tcp-reference-tcp-core/profile.pb.gz),
+[optimized core pprof](../../../apple2-lab/build/prof/native-tcp-tcp-core/profile.pb.gz),
+[UDP wire profile](../../../apple2-lab/build/prof/native-wire-ipv4/summary.json),
+[TCP wire profile](../../../apple2-lab/build/prof/native-wire-tcp/summary.json),
+[dashboard profile](../../../apple2-lab/build/prof/a2top-tcp/summary.json)

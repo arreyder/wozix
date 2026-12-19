@@ -1,0 +1,9 @@
+# A2-925 churn chunk 2: files f20..f29, one fresh msh heap (a 50-iteration
+# loop in one heap dies with msh: oom around iteration 30).
+b=20
+i=0
+while [ $i -lt 10 ]; do
+    echo v$((b+i)) > /tmp/soak/f$((b+i))
+    i=$((i+1))
+done
+echo CHUNK-2=$i

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -174,8 +175,12 @@ func TestHTTPFetchStatusAndErrors(t *testing.T) {
 		t.Fatalf("open: %d %d", st, id)
 	}
 	got, st := c.readAll(id)
-	if st != StSuccess && st != StEOF || !bytes.Equal(got, body) {
-		t.Fatalf("big: status %d, %d bytes (want %d)", st, len(got), len(body))
+	// A2-680: the guest sees the HTTP head the Go client consumed, so httpget
+	// (and -I) can parse the status line and the real headers.
+	head, tail, ok := bytes.Cut(got, []byte("\r\n\r\n"))
+	if st != StSuccess && st != StEOF || !ok || !bytes.Equal(tail, body) ||
+		!bytes.HasPrefix(head, []byte("HTTP/1.0 200 OK\r\n")) {
+		t.Fatalf("big: status %d, %d bytes (want a 200 head + %d body bytes)", st, len(got), len(body))
 	}
 	if r := c.do(CmdStatus, id); r.Payload[3] != StateEOF || r.Payload[5] != 200 {
 		t.Fatalf("status after EOF: %v", r.Payload)
@@ -216,7 +221,8 @@ func TestTLSIsVerified(t *testing.T) {
 	c2 := &client{t: t, g: g2, pid: 1}
 	c2.hello()
 	_, id = c2.open(srv.URL)
-	if got, _ := c2.readAll(id); string(got) != "secure" {
+	if got, _ := c2.readAll(id); !bytes.HasPrefix(got, []byte("HTTP/1.0 200 OK\r\n")) ||
+		!bytes.HasSuffix(got, []byte("\r\n\r\nsecure")) {
 		t.Fatalf("trusted: %q", got)
 	}
 }
@@ -565,4 +571,397 @@ func TestReadEOFStillAllowsTCPWrite(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("peer did not see local FIN")
 	}
+}
+
+func TestServeCreditAndUnsentAccounting(t *testing.T) {
+	g := newGW(t, Config{Policy: local})
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.Serve(gw)
+	}()
+	defer func() {
+		apple.Close()
+		<-done
+	}()
+
+	req1 := Encode(Frame{Svc: SvcNet, Pid: 3, Seq: 1, Cmd: CmdHello})
+	if _, err := apple.Write(req1); err != nil {
+		t.Fatal(err)
+	}
+	// Drain full HELLO reply one credit at a time.
+	var dec Decoder
+	var hello *Frame
+	var helloWireLen uint64
+	for hello == nil {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		helloWireLen++
+		var err error
+		hello, err = dec.Feed(b[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for g.Stats().PendingUnsent != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s := g.Stats(); s.Credits != helloWireLen || s.ReplyBytes != helloWireLen || s.PendingUnsent != 0 {
+		t.Fatalf("after full HELLO: %+v (want credits=replyBytes=%d, pendingUnsent=0)", s, helloWireLen)
+	}
+
+	// Send STATS request, grant 3 credits (partial reply), then supersede with replay.
+	req2 := Encode(Frame{Svc: SvcNet, Pid: 3, Seq: 2, Cmd: CmdStats, Epoch: hello.Epoch})
+	if _, err := apple.Write(req2); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Supersede with replay of seq 2 and grant 2 credits, then close wire.
+	if _, err := apple.Write(req2); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apple.Close()
+	<-done
+
+	s := g.Stats()
+	if s.Credits != helloWireLen+5 || s.ReplyBytes != helloWireLen+5 {
+		t.Fatalf("credits/replyBytes mismatch: %+v", s)
+	}
+	if s.PendingUnsent == 0 {
+		t.Fatalf("expected non-zero PendingUnsent from superseded and closed partial replies: %+v", s)
+	}
+}
+
+// ---- P14 counter-gate tests -------------------------------------------------
+
+func servePipe(t *testing.T, cfg Config) net.Conn {
+	t.Helper()
+	g := newGW(t, cfg)
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); g.Serve(gw) }()
+	t.Cleanup(func() { apple.Close(); <-done })
+	return apple
+}
+
+func drainBytes(t *testing.T, apple net.Conn, n int) []byte {
+	t.Helper()
+	out := make([]byte, 0, n)
+	var buf [1]byte
+	for i := 0; i < n; i++ {
+		apple.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(apple, buf[:]); err != nil {
+			t.Fatalf("reply byte %d/%d: %v", i+1, n, err)
+		}
+		out = append(out, buf[0])
+	}
+	return out
+}
+
+func assertNoByte(t *testing.T, apple net.Conn, d time.Duration) {
+	t.Helper()
+	apple.SetReadDeadline(time.Now().Add(d))
+	var b [1]byte
+	if _, err := apple.Read(b[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("unexpected byte %02x (err %v)", b[0], err)
+	}
+}
+
+// TestServeCounterGateReleasesBurst: credits banked while paused must each
+// release one reply byte (the old boolean collapsed the burst to one). Uses an
+// explicit MaxCredit: 2 since the default is now the strict P14 window=1.
+func TestServeCounterGateReleasesBurst(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local, MaxCredit: 2})
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apple.Write([]byte{XOFF, Credit, Credit}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	assertNoByte(t, apple, 40*time.Millisecond) // paused: nothing leaves
+	if _, err := apple.Write([]byte{XON}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 2)
+	assertNoByte(t, apple, 40*time.Millisecond) // exactly 2 credits -> no 3rd byte
+}
+
+// TestServeCounterGateBoundsStaleCreditsAtOne: a flood of idle credits is
+// dropped on the next request (P14 A2-479 cross-frame reset), so a stale
+// accumulation cannot emit any premature byte; a fresh credit then releases one.
+func TestServeCounterGateBoundsStaleCreditsAtOne(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local})
+	for i := 0; i < 100; i++ {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	assertNoByte(t, apple, 50*time.Millisecond) // stale credits dropped: no burst
+	if _, err := apple.Write([]byte{Credit}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 1)
+	assertNoByte(t, apple, 40*time.Millisecond) // exactly 1 credit -> no 2nd byte
+}
+
+// TestServeCounterGateDropsCreditsOnSupersede: a new request drops the credits
+// banked for the superseded reply.
+func TestServeCounterGateDropsCreditsOnSupersede(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local, MaxCredit: 2})
+	req := Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})
+	if _, err := apple.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apple.Write([]byte{XOFF, Credit, Credit}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if _, err := apple.Write(req); err != nil { // supersede
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if _, err := apple.Write([]byte{XON}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	assertNoByte(t, apple, 40*time.Millisecond) // stale credits dropped
+	if _, err := apple.Write([]byte{Credit}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 1)
+	assertNoByte(t, apple, 40*time.Millisecond)
+}
+
+// TestServeSequentialOddLengthReplyNoBleed: an odd-length reply (HELLO) leaves
+// the guest with a trailing credit; the following request must emit no reply
+// byte before the guest grants its post-frame credit. The gateway drops banked
+// credits on every new request (A2-479).
+func TestServeSequentialOddLengthReplyNoBleed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "x")
+	}))
+	defer srv.Close()
+	apple := servePipe(t, Config{Policy: local})
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	var dec Decoder
+	var h *Frame
+	for h == nil {
+		if _, err := apple.Write([]byte{Credit}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		apple.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		h, _ = dec.Feed(b[0])
+	}
+	if _, err := apple.Write([]byte{Credit}); err != nil { // trailing credit
+		t.Fatal(err)
+	}
+	open := Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 2, Cmd: CmdOpen, Epoch: h.Epoch, Payload: []byte("r" + srv.URL)})
+	if _, err := apple.Write(open); err != nil {
+		t.Fatal(err)
+	}
+	assertNoByte(t, apple, 60*time.Millisecond) // no premature byte for OPEN
+	if _, err := apple.Write([]byte{Credit}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 1)
+}
+
+// An opted-in receiver grants eight bytes while paused. Resume releases no
+// more than eight, including when extra credits are offered.
+func TestServeWindowEightBounded(t *testing.T) {
+	apple := servePipe(t, Config{Policy: local, MaxCredit: 8})
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apple.Write(append([]byte{XOFF}, bytes.Repeat([]byte{Credit}, 12)...)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	assertNoByte(t, apple, 40*time.Millisecond)
+	if _, err := apple.Write([]byte{XON}); err != nil {
+		t.Fatal(err)
+	}
+	drainBytes(t, apple, 8)
+	assertNoByte(t, apple, 40*time.Millisecond)
+}
+
+// Each window reconstructs a complete escaped frame without dropping bytes.
+// Credits never exceed the configured window and the decoder checks its CRC.
+func TestServeWindowFrames(t *testing.T) {
+	for _, window := range []int{1, 2, 8} {
+		t.Run(fmt.Sprintf("window-%d", window), func(t *testing.T) {
+			apple := servePipe(t, Config{Policy: local, MaxCredit: window})
+			if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+				t.Fatal(err)
+			}
+			var decoder Decoder
+			var frame *Frame
+			remaining := 0
+			for frame == nil {
+				if remaining == 0 {
+					if _, err := apple.Write(bytes.Repeat([]byte{Credit}, window)); err != nil {
+						t.Fatal(err)
+					}
+					remaining = window
+				}
+				var one [1]byte
+				if _, err := io.ReadFull(apple, one[:]); err != nil {
+					t.Fatal(err)
+				}
+				remaining--
+				var err error
+				frame, err = decoder.Feed(one[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if frame.Cmd != CmdHello|0x80 || frame.Pid != 1 || len(frame.Payload) == 0 {
+				t.Fatalf("bad reply %+v", frame)
+			}
+		})
+	}
+}
+
+type partialWriteConn struct{ net.Conn }
+
+func (c partialWriteConn) Write(p []byte) (int, error) {
+	if len(p) > 2 {
+		p = p[:2]
+	}
+	return c.Conn.Write(p)
+}
+
+func TestServeWindowPartialWrites(t *testing.T) {
+	g := newGW(t, Config{Policy: local, MaxCredit: 8})
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); _ = g.Serve(partialWriteConn{gw}) }()
+	defer func() { apple.Close(); <-done }()
+	if _, err := apple.Write(Encode(Frame{Svc: SvcNet, Pid: 1, Seq: 1, Cmd: CmdHello})); err != nil {
+		t.Fatal(err)
+	}
+	var d Decoder
+	var frame *Frame
+	left := 0
+	for frame == nil {
+		if left == 0 {
+			if _, err := apple.Write(bytes.Repeat([]byte{Credit}, 8)); err != nil {
+				t.Fatal(err)
+			}
+			left = 8
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(apple, b[:]); err != nil {
+			t.Fatal(err)
+		}
+		left--
+		var err error
+		frame, err = d.Feed(b[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if frame.Cmd != CmdHello|0x80 || frame.Pid != 1 {
+		t.Fatalf("bad frame %+v", frame)
+	}
+}
+
+// A streamed response spans many escaped READ frames and window refills.
+func TestServeWindowEightLargeReply(t *testing.T) {
+	body := make([]byte, 8320)
+	for i := range body {
+		body[i] = byte(i)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) }))
+	defer srv.Close()
+	g := newGW(t, Config{Policy: local, MaxCredit: 8})
+	c := &client{t: t, g: g, pid: 7}
+	c.hello()
+	st, id := c.open(srv.URL)
+	if st != StSuccess {
+		t.Fatalf("open %d", st)
+	}
+	apple, gw := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); _ = g.Serve(gw) }()
+	defer func() { apple.Close(); <-done }()
+	var out []byte
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c.seq++
+		request := Encode(Frame{Svc: SvcNet, Pid: c.pid, Seq: c.seq, Cmd: CmdRead, Conn: id, Epoch: c.epoch, Payload: []byte{MaxRead}})
+		if _, err := apple.Write(request); err != nil {
+			t.Fatal(err)
+		}
+		var d Decoder
+		var response *Frame
+		remaining := 0
+		for response == nil {
+			if remaining == 0 {
+				if _, err := apple.Write(bytes.Repeat([]byte{Credit}, 8)); err != nil {
+					t.Fatal(err)
+				}
+				remaining = 8
+			}
+			var one [1]byte
+			_ = apple.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.ReadFull(apple, one[:]); err != nil {
+				t.Fatal(err)
+			}
+			remaining--
+			var err error
+			response, err = d.Feed(one[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if response.Seq != c.seq || response.Cmd != CmdRead|0x80 || len(response.Payload) < 2 {
+			t.Fatalf("reply %+v", response)
+		}
+		out = append(out, response.Payload[2:]...)
+		if response.Payload[1]&RdEOF != 0 {
+			if !bytes.HasSuffix(out, body) || !bytes.HasPrefix(out, []byte("HTTP/")) {
+				t.Fatalf("stream mismatch: got %d bytes", len(out))
+			}
+			return
+		}
+		if len(response.Payload) == 2 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	t.Fatalf("stream timed out after %d bytes", len(out))
 }

@@ -20,6 +20,7 @@ type tunReport struct {
 	Network        a2mon.NetStats  `json:"network"`
 	TCP            *a2mon.TCPStats `json:"tcp,omitempty"`
 	Monitor        a2mon.TopStats  `json:"monitor"`
+	Engine         *a2mon.HSStatus `json:"engine,omitempty"`
 	Management     ipTiming        `json:"management"`
 	ActiveMgmt     ipTiming        `json:"management_queued_during_ip"`
 	Exchanges      uint64          `json:"exchanges"`
@@ -28,6 +29,8 @@ type tunReport struct {
 	InjectionDrops uint64          `json:"host_receive_backpressure_drops"`
 	MaxPacketWork  time.Duration   `json:"max_link_exchange_ns"`
 	MaxCreditInUse uint64          `json:"max_link_credits_in_use"`
+	MaxActiveGap   time.Duration   `json:"max_active_management_gap_ns"`
+	MaxFlight      uint8           `json:"sampled_max_target_pending_bytes"`
 }
 
 // Existing TUN device. The namespace creator sets its addresses, ownership,
@@ -56,7 +59,7 @@ func attachTUN(name string, mtu int) (int, error) {
 	return fd, nil
 }
 
-func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Duration, nativeTCP bool, activePort uint16, mtu int) (rep tunReport, failure error) {
+func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Duration, nativeTCP bool, activePort uint16, mtu, rate int) (rep tunReport, failure error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if duration > 0 {
@@ -129,6 +132,7 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 	var (
 		management, activeManagement []time.Duration
 		lastMgmt                     time.Time
+		lastDraw                     time.Time
 		activeStart                  time.Time
 		sinceMgmt                    int
 	)
@@ -145,6 +149,10 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 				return err
 			}
 			rep.TCP = &stats
+			rep.MaxFlight = max(rep.MaxFlight, stats.Buffered)
+		}
+		if active {
+			rep.MaxActiveGap = max(rep.MaxActiveGap, time.Since(lastMgmt))
 		}
 		if len(management) < 4096 {
 			management = append(management, time.Since(start))
@@ -153,6 +161,12 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 			activeManagement = append(activeManagement, time.Since(activeStart))
 		}
 		sinceMgmt, lastMgmt = 0, time.Now()
+		if top && rate == 115200 && time.Since(lastDraw) >= time.Second {
+			if err := c.HSRedraw(); err != nil {
+				return err
+			}
+			lastDraw = time.Now()
+		}
 		transcript.Emit(serialtrace.Event{Kind: "target_counters", Mode: "a2mon", Operation: "IPv4 bridge counters",
 			Counters: map[string]uint64{"ip_host_oversize_drops": rep.HostDrops,
 				"ip_host_receive_backpressure_drops": rep.InjectionDrops, "ip_bridge_credits_peak": rep.MaxCreditInUse}})
@@ -247,5 +261,8 @@ func bridgeTUN(c *a2mon.Client, name, capture string, top bool, duration time.Du
 		return rep, err
 	}
 	rep.Monitor, err = c.Dashboard(a2mon.TopSnapshot)
+	if err == nil && rate == 115200 {
+		rep.Engine, err = c.HSInfo()
+	}
 	return rep, err
 }

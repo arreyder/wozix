@@ -1,0 +1,40 @@
+echo "A2946-BEGIN"
+id
+echo "A2946-TOOLS"
+lsx -l /bin/netd /bin/pppnetd /bin/ping /bin/nc /bin/httpget /bin/ifconfig /bin/netstat /bin/a2dump
+echo "A2946-NETD-PROBE"
+netd -t -n 1 2>&1
+echo "A2946-NETD-START"
+service netd start 2>&1
+sleep 6
+echo "A2946-CONF"
+cat /var/run/netd.conf
+echo "A2946-DBG0"
+cat /var/run/netd.dbg 2>&1
+echo "A2946-PING"
+ping -c 1 10.77.0.1
+echo "A2946-DBG1"
+cat /var/run/netd.dbg 2>&1
+echo "A2946-TAP"
+cat /var/run/netd.tap 2>&1
+echo "A2946-STAT1"
+cat /var/run/netd.stat
+echo "A2946-HTTPGET"
+httpget http://10.77.0.1:80/
+echo "A2946-NC-RST"
+out=$(nc -z 10.77.0.1 9999 2>&1); rc=$?
+echo "A2946-NC-RST-OUT=$out"
+echo "A2946-NC-RST-RC=$rc"
+echo "A2946-DBG2"
+cat /var/run/netd.dbg 2>&1
+echo "A2946-STAT"
+cat /var/run/netd.stat
+echo "A2946-IFCONFIG"
+ifconfig
+echo "A2946-NETSTAT"
+netstat
+echo "A2946-SERIAL"
+dmesg
+echo "A2946-DONE"
+sync
+shutdown

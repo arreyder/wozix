@@ -1,0 +1,39 @@
+# A2-937 part 2: direct networking through the host a2netgw, reply window 1.
+# Staged at /root/a2937-2.msh and run as `msh /root/a2937-2.msh`.
+# NET_REPLY_WINDOW=1 is explicit: A2-927 measured that windows >1 let the
+# gateway emit contiguous reply bytes, which overruns the 6551 on this card
+# (sscstat overruns +1 on the first reply) and falls back to one byte after a
+# ~15 s timeout.  The card's default is 1; this run pins it.
+#
+# Download 1 uses `httpget -o`: the tool writes the body itself, raw, so the
+# file is byte-exact.  `-o` renames its temp `<dir>/httpget.tmp` over the
+# target and ignores the rename's return (A2-925 found the rename failing and
+# the raw body left in the temp), so the temp is copied to the target as well;
+# `test -f` guards both outcomes.
+#
+# Download 2 uses the shell's `>` redirect, which writes maux text (bit 7 on
+# every byte, CR for LF), so the host sees it console-encoded and decodes it:
+# the two paths together show both the byte-exact download and the shell's
+# documented text transform.  The mock port must stay under 32768: httpget
+# keeps its port in a 16-bit int, so a larger one formats negative into the
+# URL and the gateway refuses it with StInvalidDevspec (A2-926).
+export NET_REPLY_WINDOW=1
+echo N01
+sscstat
+ping -c 2 127.0.0.1
+echo PING-RC=$?
+echo N02
+httpget -o /root/a2937-dl1.bin http://127.0.0.1:@MOCKPORT@/a2937.bin
+echo HTTP1-RC=$?
+test -f /root/httpget.tmp && cp /root/httpget.tmp /root/a2937-dl1.bin
+test -f /root/httpget.tmp && rm /root/httpget.tmp
+cksum /root/a2937-dl1.bin
+echo N03
+httpget http://127.0.0.1:@MOCKPORT@/a2937.bin > /tmp/a2937-dl2
+echo HTTP2-RC=$?
+cp /tmp/a2937-dl2 /root/a2937-dl2.bin
+rm /tmp/a2937-dl2
+cksum /root/a2937-dl2.bin
+echo N04
+sscstat
+echo A2937-NET-DONE

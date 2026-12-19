@@ -1,0 +1,45 @@
+/* who -- the sessions getty recorded (A2-876). Prints nothing when there is
+ * no utmp, and leaves out records whose shell has gone. */
+#include <tinyfmt.h>
+
+#include "utmp.h"
+#include "who_proc.h"
+
+static void column(const char *s, unsigned width)
+{
+    unsigned n = 0;
+
+    while (s[n])
+        n++;
+    tf_write(1, s, n);
+    do
+        tf_putc(1, ' ');
+    while (++n < width);
+}
+
+int main(void)
+{
+    static struct utmp_ent u[UT_MAX];
+    static struct wc_proc p[WC_MAX];
+    int n = ut_read_any(u, UT_MAX), np, i, head = 0;
+
+    if (n <= 0)
+        return 0;
+    np = wc_load(p);
+    for (i = 0; i < n; i++) {
+        char pid[11], when[6];
+
+        if (!wc_alive(p, np, u[i].pid))
+            continue;
+        if (!head++)
+            tf_puts(1, "USER     TTY    PID LOGIN\n");
+        wc_num(pid, u[i].pid);
+        wc_clock(u[i].login, when);
+        column(u[i].user, 9);
+        column(u[i].line, 7);
+        column(pid, 4);
+        tf_puts(1, when);
+        tf_nl(1);
+    }
+    return 0;
+}

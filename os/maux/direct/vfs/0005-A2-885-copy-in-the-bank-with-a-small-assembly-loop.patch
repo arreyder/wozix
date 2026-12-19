@@ -1,0 +1,60 @@
+A2-885: copy inside the VFS bank with a small assembly loop
+
+mx_copy moves every byte of every file read and write. Compiled from C it
+cost about 30 cycles a byte in 254 B; this is about 15 in under 50.
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -33,6 +33,7 @@
+ /* Variable-length twin of mx_copy64 (A2-725): the read/write data paths
+  * each carried their own copy of this loop. Callers bound n to
+  * MX_GAP_BYTES and place mx_irq_gap() themselves, as before. */
++#ifndef __mos__ /* A2-885: the 65C02 build has it in b59stub.s */
+ void mx_copy(void *dst, const void *src, unsigned n)
+ {
+     uint8_t *o = (uint8_t *)dst;
+@@ -45,6 +46,7 @@
+     while (kr--)
+         *o++ = *q++;
+ }
++#endif
+ 
+ static uint16_t rd16(const uint8_t *p)
+ {
+--- a/os/maux/vfs/b59stub.s
++++ b/os/maux/vfs/b59stub.s
+@@ -279,3 +279,34 @@
+ ; but keep A:X as the int result.
+ rest45: ldx     #0
+         rts
++
++; mx_copy(dst $02/$03, src $04/$05, n = A | X << 8), no overlap (A2-885):
++; the C version took twice the cycles and five times the room.
++        .section .text.mx_copy,"ax",@progbits
++        .globl  mx_copy
++mx_copy:
++        sta     $06             ; odd bytes past the whole pages
++        cpx     #0
++        beq     2f
++        ldy     #0
++1:      lda     ($04),y
++        sta     ($02),y
++        iny
++        lda     ($04),y
++        sta     ($02),y
++        iny
++        bne     1b
++        inc     $05
++        inc     $03
++        dex
++        bne     1b
++2:      ldy     $06             ; the rest, from the top down
++        beq     5f
++        bra     4f
++3:      lda     ($04),y
++        sta     ($02),y
++4:      dey
++        bne     3b
++        lda     ($04)
++        sta     ($02)
++5:      rts

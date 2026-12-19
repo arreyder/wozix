@@ -1,0 +1,6 @@
+# /etc/rc.ux -- M6 workstation login fragment (example; append to /etc/rc
+# or run once per session). Prefers 80 columns when the console allows it,
+# then prints the message of the day. Every step is best-effort: a missing
+# vidmode/motd binary or a 40-column-only console must never break login.
+vidmode 80 >/dev/null 2>&1
+motd

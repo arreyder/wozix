@@ -1,0 +1,336 @@
+From 2640889fb325bbba7110b6ddce63980ed6733d66 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 16 Dec 2026 23:31:12 -0600
+Subject: [PATCH] Direct kernel: SYS_KSTAT op 3, the hardware capability map
+ (A2-1384)
+
+One syscall now answers "which coprocessors and expansion
+capabilities does this machine have, and in which slot", so a
+userland tool picks its native path or falls back cleanly to the
+65C02 implementation (or ENODEV) without probing the bus itself.
+
+- src/kernel/ksthw.s: KST_HW_K, the KSEG (LC bank 2) routine. It
+  builds the 16-byte record in KST_OUT from cells the kernel
+  already measures -- SER_PRESENT (serial), K_TIMER_MODE == 2
+  (mockingboard VIA), KST_BNK_TOT >= 16 (RamWorks class) -- and
+  from a scan of the micro-driver arena ($E200-$FEFF): a resident
+  /lib/drv image IS the capability, so a card whose driver failed
+  its init is never advertised. A driver that publishes a mailbox
+  at header+24 names its own slot in mailbox[0] (cogs and w5100
+  both do), which fills the per-slot class map at +8..+15. It
+  writes no card register and reads none, touches no softswitch,
+  allocates nothing and restores the caller's interrupt state.
+- src/kernel/prockstat.s: op 3 dispatches through KSEG_CALL to
+  KST_HW_K and reuses KST_COPYOUT for the caller-bank copy (16
+  bytes). Ops 0/1/2 unchanged.
+- inc/sc.proc.equ: KSTAT_HW = 3.
+- src/test/playtest.s + Makefile: the module goes in the KSEG
+  manifest and its dependency list.
+
+The flat kernel grows 10 B (KSEG_LOW $A2F2 -> $A2FC; 1260 B free
+against the 512 B floor); the routine lives in the KSEG, which
+keeps 774 B free. The SDK side is sdk/maux/common/hwcap.c and
+maux_kstat_hw() in kstat.c; the host unit tests are
+sdk/maux/common/test/kstat_hw_host_test.c.
+---
+ Makefile               |   1 +
+ inc/sc.proc.equ        |   1 +
+ src/kernel/ksthw.s     | 208 +++++++++++++++++++++++++++++++++++++++++
+ src/kernel/prockstat.s |  13 ++-
+ src/test/playtest.s    |   3 +
+ 5 files changed, 225 insertions(+), 1 deletion(-)
+ create mode 100644 src/kernel/ksthw.s
+
+diff --git a/Makefile b/Makefile
+index 3aff6d4..7056d0b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2012,6 +2012,7 @@ PLAYTEST_DEPS    := $(SRC)/test/playtest.s $(SRC)/test/playtestb.s \
+                      $(SRC)/kernel/mouse.s $(SRC)/kernel/timer.s \
+                      $(SRC)/kernel/byelaunch.s $(SRC)/kernel/kdevblk.s \
+                     $(SRC)/kernel/kstmask.s \
++                    $(SRC)/kernel/ksthw.s \
+                      $(SRC)/kernel/kbye.s $(SRC)/kernel/loopseg.s \
+                      $(SRC)/kernel/cutstage.s $(SRC)/kernel/cutseg.s \
+                      $(KERNEL_PROC_MODS)
+diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
+index 13e9be8..5ce5887 100644
+--- a/inc/sc.proc.equ
++++ b/inc/sc.proc.equ
+@@ -500,6 +500,7 @@ MLK_NEW     equ   3
+ KSTAT_SYS   equ   0
+ KSTAT_PROC  equ   1
+ KSTAT_MASK  equ   2             ;A2-1103 P4.11a: batched scan
++KSTAT_HW    equ   3             ;A2-1384: hardware capability map
+ 
+ * -- $1B-$64 deliberately unassigned -- room to grow without
+ * renegotiating -- MLI_RANGE_LO (src/kernel/entry.s).
+diff --git a/src/kernel/ksthw.s b/src/kernel/ksthw.s
+new file mode 100644
+index 0000000..63ca1bb
+--- /dev/null
++++ b/src/kernel/ksthw.s
+@@ -0,0 +1,208 @@
++*---------------------------------------------------------------
++* ksthw.s -- SYS_KSTAT op 3: the hardware capability map.
++* (A2-1384 Issue-14 Phase B: one syscall answers which
++* coprocessors and expansion capabilities this machine has.)
++*
++* The record is 16 bytes in KST_OUT, the same flat staging
++* buffer ops 0/1/2 use; the flat op-3 path then runs
++* KST_COPYOUT (16) exactly as op 2 does for 8:
++*
++*   +0    record version, 1
++*   +1    MAUX_CAP_* bits (sdk/maux/include/kstat.h)
++*   +2    caps high byte, reserved 0
++*   +3    probed aux banks (KST_BNK_TOT)
++*   +4    60 Hz timer source (K_TIMER_MODE)
++*   +5    resident micro-driver images found in the LC arena
++*   +6,+7 reserved, 0
++*   +8..15 slot class by slot number 0..7:
++*         0 none, 1 CoGS, 2 W5100, 3 No-Slot Clock
++*
++* EVERY bit is provable from a kernel cell or from an image that
++* is already resident -- nothing here writes to a card, and
++* nothing is probed that a driver has not already proven:
++*
++*   SERIAL    SER_PRESENT, set by ser.s's own boot probe
++*   MB        K_TIMER_MODE == 2 (the mockingboard VIA is the tick)
++*   RAMWORKS  KST_BNK_TOT >= 16
++*   COGS      /lib/drv/cogs.drv  \
++*   W5100     /lib/drv/w5100.drv  > found by the arena scan below
++*   NSC       /lib/drv/nsc.drv    /
++*
++* The arena scan is the whole discovery mechanism: __init copies
++* each micro-driver image to a page of the LC's free high RAM
++* ($E200-$FEFF, drv.inc) and the image starts with the 24-byte
++* header, magic "A2DV" then the NUL-padded name at +16. A
++* resident image therefore IS the capability, and a driver that
++* failed its init was never left in the arena (or cleared its
++* header), so a card that is absent cannot be advertised. A
++* driver that publishes a mailbox at header+24 (cogs and w5100
++* both do) names its own slot in mailbox[0]; the others stay
++* MAUX_HW_SLOT_NONE, which is what the SDK decodes as "present
++* but slot not published".
++*
++* docs/KSEG.md's nine segment rules: this is segment code. It
++* touches no softswitch at all -- no RAMRD, no ALTZP, no BANKSEL,
++* no $C0xx I/O read and no write, so rules 1/2/3 hold trivially;
++* it allocates nothing (`ds`-free, rule 4), keeps every datum in
++* ZP scratch or KST_OUT (rule 5), reads only main memory and the
++* already-mapped LC arena at $E2xx-$FExx, and returns with `rts`
++* (rule 6) after restoring the caller's interrupt state.
++*
++* Clobbers A, X, Y, P_TMP (the arena header pointer), K_PCB_PTR
++* (the mailbox pointer), K_PCB_TMP (the arena page) and
++* K_PCB_TMP2 (the slot class) -- the same scratch kstmask.s
++* documents as dead on this path (KSEG_CALL has already consumed
++* P_TMP).
++*---------------------------------------------------------------
++HWCAP_SERIAL   equ   $01
++HWCAP_MB       equ   $02
++HWCAP_RAMWORKS equ   $04
++HWCAP_COGS     equ   $08
++HWCAP_W5100    equ   $10
++HWCAP_NSC      equ   $20
++
++HWSLOT_COGS    equ   1
++HWSLOT_W5100   equ   2
++
++HWCAP_BANKS_OK equ   16          ;1 MB+ of aux banks: RamWorks class
++HWARENA_FIRST  equ   $E2         ;drv.inc DRV_PAGE
++HWARENA_LAST   equ   $FE         ;the last page whose header can fit
++
++KST_HW_K
++            php
++            sei
++            ldx   #15
++:z          stz   KST_OUT,x      ;main (RAMWRT stays main throughout)
++            dex
++            bpl   :z
++            lda   #1
++            sta   KST_OUT+0      ;record version
++            lda   KST_BNK_TOT
++            sta   KST_OUT+3
++            cmp   #HWCAP_BANKS_OK
++            bcc   :nrw
++            lda   KST_OUT+1
++            ora   #HWCAP_RAMWORKS
++            sta   KST_OUT+1
++:nrw        lda   K_TIMER_MODE
++            sta   KST_OUT+4
++            cmp   #2             ;2 = MB VIA (mm.hw.equ)
++            bne   :nmb
++            lda   KST_OUT+1
++            ora   #HWCAP_MB
++            sta   KST_OUT+1
++:nmb        lda   SER_PRESENT
++            beq   :nser
++            lda   KST_OUT+1
++            ora   #HWCAP_SERIAL
++            sta   KST_OUT+1
++:nser       lda   #HWARENA_FIRST
++            sta   K_PCB_TMP      ;the arena page under the scan
++:page       stz   P_TMP          ;header at page+0
++            lda   K_PCB_TMP
++            sta   P_TMP+1
++            ldy   #0
++            lda   (P_TMP),y      ;"A2DV": five bytes of BRA
++            cmp   #'A'           ;trampoline, because :next is
++            beq   :m1            ;past a bne's reach from here
++            jmp   :next
++:m1         iny
++            lda   (P_TMP),y
++            cmp   #'2'
++            beq   :m2
++            jmp   :next
++:m2         iny
++            lda   (P_TMP),y
++            cmp   #'D'
++            beq   :m3
++            jmp   :next
++:m3         iny
++            lda   (P_TMP),y
++            cmp   #'V'
++            beq   :named
++            jmp   :next
++:named      ldy   #16            ;the name, as drv.inc writes it
++            lda   (P_TMP),y
++            cmp   #'c'
++            beq   :cogs
++            cmp   #'w'
++            beq   :w5100
++            cmp   #'n'
++            beq   :nsc
++            jmp   :count
++:cogs       iny
++            lda   (P_TMP),y
++            cmp   #'o'
++            bne   :count
++            iny
++            lda   (P_TMP),y
++            cmp   #'g'
++            bne   :count
++            iny
++            lda   (P_TMP),y
++            cmp   #'s'
++            bne   :count
++            lda   KST_OUT+1
++            ora   #HWCAP_COGS
++            sta   KST_OUT+1
++            lda   #HWSLOT_COGS
++            jmp   :map
++:w5100      iny
++            lda   (P_TMP),y
++            cmp   #'5'
++            bne   :count
++            iny
++            lda   (P_TMP),y
++            cmp   #'1'
++            bne   :count
++            iny
++            lda   (P_TMP),y
++            cmp   #'0'
++            bne   :count
++            iny
++            lda   (P_TMP),y
++            cmp   #'0'
++            bne   :count
++            lda   KST_OUT+1
++            ora   #HWCAP_W5100
++            sta   KST_OUT+1
++            lda   #HWSLOT_W5100
++            jmp   :map
++:nsc        iny
++            lda   (P_TMP),y
++            cmp   #'s'
++            bne   :count
++            iny
++            lda   (P_TMP),y
++            cmp   #'c'
++            bne   :count
++            lda   KST_OUT+1
++            ora   #HWCAP_NSC
++            sta   KST_OUT+1
++            jmp   :count        ;the clock is slot-independent: no map entry
++:map        sta   K_PCB_TMP2     ;the class, then the driver's own slot
++            ldy   #24           ;header+24: the mailbox word
++            lda   (P_TMP),y
++            sta   K_PCB_PTR
++            iny
++            lda   (P_TMP),y
++            sta   K_PCB_PTR+1
++            ldy   #0
++            lda   (K_PCB_PTR),y ;mailbox[0]: slot, 0 = absent
++            beq   :count
++            cmp   #8
++            bcs   :count
++            clc
++            adc   #8            ;KST_OUT+8+slot
++            tay
++            lda   K_PCB_TMP2
++            sta   KST_OUT,y
++:count      inc   KST_OUT+5
++:next       inc   K_PCB_TMP
++            lda   K_PCB_TMP
++            cmp   #HWARENA_LAST+1
++            beq   :done
++            jmp   :page
++:done       plp
++            lda   #0
++            rts
+diff --git a/src/kernel/prockstat.s b/src/kernel/prockstat.s
+index 781cdc3..d9129f7 100644
+--- a/src/kernel/prockstat.s
++++ b/src/kernel/prockstat.s
+@@ -7,6 +7,8 @@
+ *   op 0 (KSTAT_SYS):  50-byte struct maux_kstat_sys
+ *   op 1 (KSTAT_PROC): 12-byte struct maux_kstat_proc
+ *   op 2 (KSTAT_MASK): 8-byte {mask[6], count, 0} batched scan
++*   op 3 (KSTAT_HW):   16-byte hardware capability map + slot
++*     classes (A2-1384, KSEG: src/kernel/ksthw.s)
+ *     (A2-1103, KSEG: src/kernel/kstmask.s)
+ * Hot paths: K_SYS_LO (9 cyc inline in entry.s), K_SW_COUNT/HI
+ * (0 extra cyc in sched.s), KSTAT_TICK (~37 cyc direct IRQ).
+@@ -191,7 +193,7 @@ KSTAT_SYSCALL
+             bne   :notproc
+             jmp   KST_OPPROC
+ :notproc    cmp   #KSTAT_MASK          ;A2-1103: the batched
+-            bne   :inval           ;state scan, in the KSEG
++            bne   :nothw           ;state scan, in the KSEG
+             php                    ;(LC bank 2). KSEG_CALL
+             sei                    ;patches its own JSR, so
+             jsr   KSEG_CALL        ;IRQs stay masked through
+@@ -201,6 +203,15 @@ KSTAT_SYSCALL
+             jmp   KST_COPYOUT      ;8 bytes staged in KST_OUT,
+                                    ;the copyout is shared with
+                                    ;op 0/1
++:nothw      cmp   #KSTAT_HW            ;A2-1384: the boot-discovered
++            bne   :inval               ;hardware capability map,
++            php                        ;also in the KSEG (src/
++            sei                        ;kernel/ksthw.s). It writes
++            jsr   KSEG_CALL            ;no card register and reads
++            da    KST_HW_K             ;none: a resident driver
++            plp                        ;image is the capability.
++            lda   #16                  ;16 bytes staged in KST_OUT,
++            jmp   KST_COPYOUT          ;copied out by the shared tail
+ :inval      lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+ 
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index 8bd0d62..7be42a4 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -186,6 +186,9 @@ KSEG_LOW
+ * -- A2-1103 P4.11a: SYS_KSTAT op 2, the batched annex state
+ * -- scan (src/kernel/kstmask.s). Same nine-rule audit there.
+             put   ../kernel/kstmask.s
++* -- A2-1384: SYS_KSTAT op 3, the hardware capability map
++* -- (src/kernel/ksthw.s). Same nine-rule audit there.
++            put   ../kernel/ksthw.s
+ KSEG_END
+ * -- CSEG (A2-707, docs/CSEG.md): the LC COMMON cutover
+ * -- segment, $E000-$FEFF, laid down CONTIGUOUSLY after the
+-- 
+2.53.0
+

@@ -1,0 +1,80 @@
+# Non-destructive native maux commissioning runner (A2-007).
+# Usage: msh /etc/commish.sh -p <pool> [-s] [--allow-zero-pool] [--allow-coop-timer]
+sflag=""
+cflag=""
+pool=""
+zallow=0
+while [ -n "$1" ]; do
+  if [ "x$1" = "x-s" ]; then sflag="-s"; shift
+  elif [ "x$1" = "x-p" ]; then pool="$2"; shift 2
+  elif [ "x$1" = "x--allow-zero-pool" ]; then zallow=1; shift
+  elif [ "x$1" = "x--allow-coop-timer" ]; then cflag="--allow-coop-timer"; shift
+  else shift
+  fi
+done
+if [ -z "$pool" ]; then
+  echo "COMMISH_PREREQ status=FAIL reason=missing_expected_pool"
+  echo "COMMISH FAILED"
+  exit 2
+fi
+if [ "$pool" = "0" ] && [ "$zallow" != "1" ]; then
+  echo "COMMISH_PREREQ status=FAIL reason=zero_pool_requires_flag"
+  echo "COMMISH FAILED"
+  exit 2
+fi
+pass=0
+fail=0
+wh=0
+obs=0
+rq() {
+  if [ "$2" = "0" ]; then
+    echo "COMMISH_STEP class=PREREQ name=$1 status=PASS"
+    pass=$((pass + 1))
+  elif [ "$2" = "2" ]; then
+    echo "COMMISH_STEP class=PREREQ name=$1 status=WITHHELD rc=2"
+    wh=$((wh + 1))
+  else
+    echo "COMMISH_STEP class=PREREQ name=$1 status=FAIL rc=$2"
+    fail=$((fail + 1))
+  fi
+}
+ob() {
+  echo "COMMISH_STEP class=OBS name=$1 rc=$2"
+  obs=$((obs + 1))
+}
+echo "=== COMMISH[PREREQ]:cdiag ==="
+cdiag $sflag $cflag
+rq cdiag $?
+echo "=== COMMISH[PREREQ]:pool-match ==="
+ap=$(cdiag --pool)
+echo "POOL_CHECK expected=$pool actual=$ap"
+if [ "$ap" = "$pool" ]; then rq pool-match 0; else rq pool-match 1; fi
+echo "=== COMMISH[OBS]:free ==="
+free
+ob free $?
+echo "=== COMMISH[OBS]:uptime ==="
+uptime
+ob uptime $?
+echo "=== COMMISH[OBS]:netstat ==="
+netstat
+ob netstat $?
+echo "=== COMMISH[PREREQ]:cpipeleak ==="
+cpipeleak
+rq cpipeleak $?
+echo "=== COMMISH[PREREQ]:cbank ==="
+lcbank "$pool"
+rq cbank $?
+echo "=== COMMISH[PREREQ]:filestress ==="
+filestress 5 8
+rq filestress $?
+echo "=== COMMISH[PREREQ]:polltest ==="
+polltest
+rq polltest $?
+echo "=== COMMISH[PREREQ]:ctrunc ==="
+ctrunc
+rq ctrunc $?
+echo "COMMISH_SUMMARY pass=$pass fail=$fail wh=$wh obs=$obs exp_pool=$pool act_pool=$ap"
+if [ "$fail" != "0" ]; then echo "COMMISH FAILED"; exit 1; fi
+if [ "$wh" != "0" ]; then echo "COMMISH WITHHELD"; exit 2; fi
+echo "COMMISH OK"
+exit 0

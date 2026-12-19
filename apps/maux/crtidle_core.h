@@ -1,0 +1,245 @@
+/* crtidle_core.h -- pure, host-testable core for CRT auto-blanking (A2-1494).
+ *
+ * No SDK calls and no I/O: apps/maux/msh.c includes this for the guest idle
+ * hook and apps/maux/crtidle_host_test.c drives exactly the same code on
+ * the host (scripts/test-host-scripts.sh, the crtidle section).  It holds
+ *
+ *   - the CRTBLANK_TIMEOUT value parser (default 300 s, 0 disables,
+ *     values above one day clamp to 86400, anything invalid falls back
+ *     to the default),
+ *   - a byte-wise /etc/rc.conf scanner for the CRTBLANK_TIMEOUT= key
+ *     (fed one byte at a time, so msh needs no stdio and no file buffer),
+ *   - the local-console test: SYS_FDSTAT on an Apple IIe console fd
+ *     returns its device byte, $80-$83 for the four console ttys; the
+ *     serial port is $85 and PTY ends are $86-$8D, so those can never
+ *     be mistaken for the local 80-column console (A2-1381, patch 0039),
+ *   - the idle-deadline arithmetic on the 60 Hz tick (wrap-safe).
+ *
+ * The blanker itself is /bin/crtblank (A2-1468): msh only decides when
+ * to launch it, with -n -m -c, and redraws the prompt after it exits.
+ */
+#ifndef CRTIDLE_CORE_H
+#define CRTIDLE_CORE_H
+
+#define CI_DEFAULT_TIMEOUT 300UL
+#define CI_MAX_TIMEOUT     86400UL     /* one day */
+#define CI_TICKS_PER_SEC   60UL        /* the maux tick rate */
+
+/* Console fd device bytes (SYS_FDSTAT, inc/sc.devfd.equ): FD_TTY0..3. */
+#define CI_FDST_CON0 0x80
+#define CI_FDST_CON3 0x83
+
+/* ---- value parsing ----------------------------------------------------- */
+
+/* "SECONDS" as digits only (leading zeros allowed).  0 is valid and means
+ * disabled; values above CI_MAX_TIMEOUT clamp to it.  Returns 1 on
+ * success (*out set); on any invalid input (NULL, empty, a sign, spaces,
+ * trailing junk) returns 0 and sets *out to the default, so a bad knob
+ * can never disable blanking or blank instantly. */
+static int ci_parse_timeout(const char *s, unsigned long *out)
+{
+    unsigned long v = 0;
+    unsigned i;
+
+    if (!s || !s[0]) {
+        *out = CI_DEFAULT_TIMEOUT;
+        return 0;
+    }
+    for (i = 0; s[i]; ++i) {
+        unsigned long d;
+        if (s[i] < '0' || s[i] > '9') {
+            *out = CI_DEFAULT_TIMEOUT;
+            return 0;
+        }
+        d = (unsigned long)(s[i] - '0');
+        if (v > CI_MAX_TIMEOUT / 10UL ||
+            (v == CI_MAX_TIMEOUT / 10UL && d > CI_MAX_TIMEOUT % 10UL))
+            v = CI_MAX_TIMEOUT;         /* clamp, keep consuming digits */
+        else
+            v = v * 10UL + d;
+    }
+    *out = v;
+    return 1;
+}
+
+/* ---- /etc/rc.conf key scanner ------------------------------------------ */
+
+/* Byte-at-a-time matcher for a CRTBLANK_TIMEOUT= assignment at the start
+ * of a line (start of text or just after '\n').  phase: 0 = matching the
+ * key at a line start, 1 = reading the value, 2 = done.  The first
+ * assignment wins. */
+struct ci_scan {
+    unsigned char idx;      /* matched key bytes so far (phase 0) */
+    unsigned char phase;
+    unsigned char ndigits;  /* value digits seen (phase 1) */
+    unsigned char bad;      /* value had no digits before a non-digit */
+    unsigned char found;    /* a complete assignment was seen */
+    unsigned long val;      /* clamped value */
+};
+
+#define CI_KEY "CRTBLANK_TIMEOUT="
+#define CI_KEY_LEN 17u
+
+static void ci_scan_init(struct ci_scan *s)
+{
+    s->idx = 0;
+    s->phase = 0;
+    s->ndigits = 0;
+    s->bad = 0;
+    s->found = 0;
+    s->val = 0;
+}
+
+static void ci_scan_feed(struct ci_scan *s, char c)
+{
+    /* Guest text files may arrive as raw maux text (high bit set, CR line
+     * endings): normalize so the matcher sees plain ASCII lines. */
+    c &= 0x7F;
+    if (s->phase == 2)
+        return;
+    if (s->phase == 3) {                /* skipping to the end of a line */
+        if (c == '\n' || c == '\r') {
+            s->phase = 0;
+            s->idx = 0;
+        }
+        return;
+    }
+    if (s->phase == 1) {
+        if (c >= '0' && c <= '9') {
+            unsigned long d = (unsigned long)(c - '0');
+            if (s->val > CI_MAX_TIMEOUT / 10UL ||
+                (s->val == CI_MAX_TIMEOUT / 10UL &&
+                 d > CI_MAX_TIMEOUT % 10UL))
+                s->val = CI_MAX_TIMEOUT;
+            else
+                s->val = s->val * 10UL + d;
+            ++s->ndigits;
+            return;
+        }
+        if (!s->ndigits)
+            s->bad = 1;
+        s->found = 1;
+        s->phase = 2;
+        return;
+    }
+    /* phase 0: at a line start, match the key byte for byte */
+    if (c == CI_KEY[s->idx]) {
+        if (++s->idx == CI_KEY_LEN) {
+            s->phase = 1;
+            s->idx = 0;
+        }
+        return;
+    }
+    /* mismatch: this line cannot be the assignment; skip to its end */
+    s->idx = 0;
+    if (c == '\n' || c == '\r')
+        return;
+    s->phase = 3;
+}
+
+/* End-of-input: a value running to EOF (no trailing newline) counts. */
+static void ci_scan_finish(struct ci_scan *s)
+{
+    if (s->phase == 1) {
+        if (!s->ndigits)
+            s->bad = 1;
+        s->found = 1;
+        s->phase = 2;
+    }
+}
+
+/* The scanned timeout: the clamped value when a valid assignment was
+ * found, else the default.  Returns 1 iff a valid assignment was found. */
+static int ci_scan_timeout(const struct ci_scan *s, unsigned long *out)
+{
+    if (s->found && !s->bad && s->ndigits) {
+        *out = s->val;
+        return 1;
+    }
+    *out = CI_DEFAULT_TIMEOUT;
+    return 0;
+}
+
+/* ---- console kind and idle deadline ------------------------------------ */
+
+/* SYS_FDSTAT kind of the local Apple IIe console (fd device byte
+ * FD_TTY0..FD_TTY3).  Serial ($85), PTY master/slave ($86-$8D), pipes,
+ * files and sockets are all not the local console. */
+static int ci_is_local_console(int fdstat_kind)
+{
+    return fdstat_kind >= CI_FDST_CON0 && fdstat_kind <= CI_FDST_CON3;
+}
+
+/* Idle ticks elapsed since `since`, wrap-safe on the 32-bit tick (the
+ * mask is a no-op where unsigned long is 32 bits and keeps the host
+ * test, where it is 64, honest). */
+static unsigned long ci_idle_ticks(unsigned long since, unsigned long now)
+{
+    return (now - since) & 0xFFFFFFFFUL;
+}
+
+/* 1 when the idle deadline has passed.  A zero timeout disables
+ * blanking entirely and is never due. */
+static int ci_expired(unsigned long timeout_s, unsigned long since,
+                      unsigned long now)
+{
+    if (!timeout_s)
+        return 0;
+    return ci_idle_ticks(since, now) >= timeout_s * CI_TICKS_PER_SEC;
+}
+
+/* Milliseconds until the deadline (0 once due), clamped to int range
+ * for poll(). */
+static int ci_poll_ms(unsigned long timeout_s, unsigned long since,
+                      unsigned long now)
+{
+    unsigned long left;
+
+    if (!timeout_s)
+        return -1;
+    left = timeout_s * CI_TICKS_PER_SEC;
+    if (ci_idle_ticks(since, now) >= left)
+        return 0;
+    left -= ci_idle_ticks(since, now);
+    left = (left * 1000UL + CI_TICKS_PER_SEC - 1UL) / CI_TICKS_PER_SEC;
+    return (int)(left > 2000000000UL ? 2000000000UL : left);
+}
+
+/* Absolute tick deadline for SYS_POLL (call 30), wrap-safe by the same
+ * subtraction in ci_expired. */
+static unsigned long ci_deadline(unsigned long timeout_s, unsigned long since)
+{
+    return (since + timeout_s * CI_TICKS_PER_SEC) & 0xFFFFFFFFUL;
+}
+
+/* Prompt detection for the wrapper relay (A2-1494): 1 when the last
+ * tail_len output bytes (the tail buffer holds the most recent output)
+ * end with the shell prompt.  The wrapper only blanks at a clean
+ * prompt, so echoed partial lines and command output never match. */
+static int ci_tail_is_prompt(const char *tail, unsigned tail_len,
+                             const char *prompt)
+{
+    unsigned plen = 0, i;
+
+    if (!tail || !prompt)
+        return 0;
+    while (prompt[plen])
+        ++plen;
+    if (!plen || tail_len < plen)
+        return 0;
+    for (i = 0; i < plen; ++i)
+        if (tail[tail_len - plen + i] != prompt[i])
+            return 0;
+    return 1;
+}
+
+/* The full gate: blank only on the local console, only when enabled,
+ * only once idle past the deadline. */
+static int ci_should_blank(unsigned long timeout_s, int fdstat_kind,
+                           unsigned long since, unsigned long now)
+{
+    return timeout_s != 0 && ci_is_local_console(fdstat_kind) &&
+           ci_expired(timeout_s, since, now);
+}
+
+#endif /* CRTIDLE_CORE_H */

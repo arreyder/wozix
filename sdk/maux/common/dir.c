@@ -1,19 +1,30 @@
 /* Directory reading for maux programs: OPEN the directory, READ 512-byte
  * blocks, walk the 39-byte entries (ProDOS 8 TRM ch. B.2; maux docs/
- * SYSCALL.md item 7). Same walk as maux's src/liba/readdir.s, including
- * the case decoding. Each open directory is a malloc'd struct holding one
- * fd (maux allows 8 per process) and one block. */
+ * SYSCALL.md item 7), PLUS synthetic directory support for "/", "/dev",
+ * and "/mnt" via SYS_VROOT, SYS_DEVLIST and MLI_ONLINE (matching maux's
+ * liba/readsyn.s without polling unmounted 5.25" Disk II drives). */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <dirent.h>
-#include "../include/maux.h"
+#include "internal.h"
+
+#define SYN_NONE 0
+#define SYN_ROOT 0x80
+#define SYN_DEV  0x81
+#define SYN_MNT  0x82
+
+static const char *const dev_fixed[7] = {
+    "tty", "tty0", "tty1", "tty2", "tty3", "ttya0", "null"
+};
 
 struct maux_dir {
     int fd;
-    unsigned char entlen, epb;  /* entry length, entries per block */
-    unsigned fcount, seen;      /* active entries promised / returned */
+    unsigned char syn;          /* SYN_NONE or SYN_ROOT/DEV/MNT */
+    unsigned char entlen, epb;  /* entry length, entries per block (or syn idx/phase) */
+    unsigned fcount, seen;      /* active entries promised / returned (or devcnt) */
     unsigned char slot;         /* next entry slot in blk (0-based) */
     unsigned index;             /* entries walked, for d_ino */
     unsigned char blk[512];
@@ -50,15 +61,69 @@ static int start(struct maux_dir *d)
     return 0;
 }
 
+/* Classify path via SYS_VROOT op 5; returns SYN_ROOT/DEV/MNT or 0. */
+static unsigned char classify_syn(const char *path)
+{
+    unsigned char p[4];
+    unsigned r;
+    if (maux_mkpath(maux_path, path) != 0)
+        return 0;
+    p[0] = 5;
+    p[1] = (unsigned char)(unsigned)maux_path;
+    p[2] = (unsigned)maux_path >> 8;
+    p[3] = 0;
+    r = maux_syscall_a(SYS_VROOT, p);
+    if (!(r & 0x100)) {
+        unsigned char c = (unsigned char)(r & 0xFF);
+        if (c >= SYN_ROOT && c <= SYN_MNT)
+            return c;
+    }
+    /* Fallback for stock kernels where VROOT op 5 may return ERR_INVAL */
+    if (maux_path[0] == 1 && maux_path[1] == '/')
+        return SYN_ROOT;
+    if (maux_path[0] == 4 && maux_path[1] == '/') {
+        char a = maux_path[2] | 0x20, b = maux_path[3] | 0x20, c = maux_path[4] | 0x20;
+        if (a == 'd' && b == 'e' && c == 'v')
+            return SYN_DEV;
+        if (a == 'm' && b == 'n' && c == 't')
+            return SYN_MNT;
+    }
+    return 0;
+}
+
+static void syn_init(struct maux_dir *d, unsigned char mode)
+{
+    void *dp[1];
+    unsigned r;
+    d->fd = -1;
+    d->syn = mode;
+    d->entlen = 0;
+    d->epb = 0;
+    d->index = 0;
+    d->fcount = 0;
+    if (mode == SYN_DEV || mode == SYN_MNT) {
+        dp[0] = d->blk;
+        r = maux_syscall_a(SYS_DEVLIST, dp);
+        if (!(r & 0x100))
+            d->fcount = r & 0xFF;
+    }
+}
+
 MAUX_DIR *maux_opendir(const char *path)
 {
     struct maux_dir *d;
+    unsigned char syn;
     int err;
-    /* (cc65 rejects sizeof *d in d's own initializer) */
     if ((d = malloc(sizeof(struct maux_dir))) == 0) {
         errno = ENOMEM;
         return 0;
     }
+    syn = classify_syn(path);
+    if (syn) {
+        syn_init(d, syn);
+        return d;
+    }
+    d->syn = SYN_NONE;
     if ((d->fd = open(path, O_RDONLY)) < 0) {
         free(d);
         return 0;
@@ -70,6 +135,88 @@ MAUX_DIR *maux_opendir(const char *path)
         return 0;
     }
     return d;
+}
+
+/* Produce next synthetic entry name and type; returns 1 if valid, 0 at EOF. */
+static int syn_next(struct maux_dir *d, char *outname, unsigned char *dtype,
+                    unsigned char *ptype, unsigned char *stype)
+{
+    unsigned char p[4], onbuf[32], n, i;
+    if (d->syn == SYN_ROOT) {
+        p[0] = 0;                       /* VROOT op 0: ROW */
+        p[1] = (unsigned char)(unsigned)onbuf;
+        p[2] = (unsigned)onbuf >> 8;
+        p[3] = d->entlen++;
+        if (maux_syscall(SYS_VROOT, p) != 0 || onbuf[0] == 0)
+            return 0;
+        n = (unsigned char)(onbuf[0] - 1);
+        if (n > 15)
+            n = 15;
+        for (i = 0; i < n; ++i)
+            outname[i] = (char)(onbuf[1 + i] & 0x7F);
+        outname[n] = 0;
+        *dtype = DT_DIR;
+        *ptype = 0x0F;
+        *stype = 0x0D;
+        ++d->index;
+        return 1;
+    }
+    if (d->syn == SYN_MNT) {
+        while (d->entlen < d->fcount) {
+            unsigned char u = d->blk[d->entlen++];
+            if ((u & 3) == 1)
+                continue;               /* unmounted Disk II: never poll */
+            p[0] = 2;
+            p[1] = u & 0xF0;
+            p[2] = (unsigned char)(unsigned)onbuf;
+            p[3] = (unsigned)onbuf >> 8;
+            if (maux_syscall(MLI_ONLINE, p) != 0)
+                continue;
+            n = onbuf[0] & 0x0F;
+            if (!n)
+                continue;
+            for (i = 0; i < n; ++i)
+                outname[i] = (char)(onbuf[1 + i] & 0x7F);
+            outname[n] = 0;
+            *dtype = DT_DIR;
+            *ptype = 0x0F;
+            *stype = 0x0F;
+            ++d->index;
+            return 1;
+        }
+        return 0;
+    }
+    if (d->syn == SYN_DEV) {
+        if (d->epb == 0) {
+            if (d->entlen < 7) {
+                strcpy(outname, dev_fixed[d->entlen++]);
+                *dtype = DT_CHR;
+                *ptype = 0;
+                *stype = 0;
+                ++d->index;
+                return 1;
+            }
+            d->epb = 1;
+            d->entlen = 0;
+        }
+        if (d->entlen < d->fcount) {
+            unsigned char u = d->blk[d->entlen++];
+            unsigned char sl = (u >> 4) & 7;
+            unsigned char dr = (u & 0x80) ? 2 : 1;
+            outname[0] = 's';
+            outname[1] = (char)('0' + sl);
+            outname[2] = 'd';
+            outname[3] = (char)('0' + dr);
+            outname[4] = 0;
+            *dtype = DT_BLK;
+            *ptype = 0;
+            *stype = 0;
+            ++d->index;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
 }
 
 /* Next active entry, or 0 (errno 0 at the end). */
@@ -118,7 +265,19 @@ static void name(char *dst, const unsigned char *e)
 
 struct maux_dirent *maux_readdir(MAUX_DIR *d)
 {
-    unsigned char *e = next(d);
+    unsigned char *e;
+    if (d->syn) {
+        unsigned char dt, pt, st;
+        if (!syn_next(d, d->ent.m.d_name, &dt, &pt, &st))
+            return 0;
+        d->ent.m.d_type = pt;
+        d->ent.m.d_storage = st;
+        d->ent.m.d_aux = 0;
+        d->ent.m.d_size = 0;
+        d->ent.m.d_blocks = 0;
+        return &d->ent.m;
+    }
+    e = next(d);
     if (!e)
         return 0;
     name(d->ent.m.d_name, e);
@@ -132,7 +291,7 @@ struct maux_dirent *maux_readdir(MAUX_DIR *d)
 
 int maux_closedir(MAUX_DIR *d)
 {
-    int r = close(d->fd);
+    int r = d->syn ? 0 : close(d->fd);
     free(d);
     return r;
 }
@@ -145,7 +304,21 @@ DIR *opendir(const char *path)
 
 struct dirent *readdir(DIR *d)
 {
-    unsigned char *e = next(d);
+    unsigned char *e;
+    if (d->syn) {
+        unsigned char dt, pt, st;
+        if (!syn_next(d, d->ent.p.d_name, &dt, &pt, &st))
+            return 0;
+        d->ent.p.d_ino = d->index;
+        d->ent.p.d_type = dt;
+        d->ent.p.d_ptype = pt;
+        d->ent.p.d_storage = st;
+        d->ent.p.d_blocks = 0;
+        d->ent.p.d_size = 0;
+        d->ent.p.d_auxtype = 0;
+        return &d->ent.p;
+    }
+    e = next(d);
     if (!e)
         return 0;
     name(d->ent.p.d_name, e);
@@ -166,6 +339,12 @@ int closedir(DIR *d)
 
 void rewinddir(DIR *d)
 {
+    if (d->syn) {
+        d->entlen = 0;
+        d->epb = 0;
+        d->index = 0;
+        return;
+    }
     lseek(d->fd, 0, SEEK_SET);
     start(d);
 }

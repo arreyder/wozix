@@ -21,6 +21,9 @@
 #define S_ISREG(m)  (((m) & S_IFMT) == S_IFREG)
 #define S_ISLNK(m)  0
 #define S_ISSOCK(m) 0
+#define S_ISUID 04000
+#define S_ISGID 02000
+#define S_ISVTX 01000
 #define S_IRWXU 0700
 #define S_IRUSR 0400
 #define S_IWUSR 0200
@@ -29,6 +32,10 @@
 #define S_IRWXO 0007
 
 struct stat {
+    /* Zero except as set below: stat() never assigns st_dev (directories
+     * and regular files read as device 0); only fstat() sets it, for
+     * character devices. Do not use stat().st_dev to identify a mounted
+     * root/boot unit -- it is always 0 there (A2-1299). */
     dev_t st_dev;
     ino_t st_ino;
     mode_t st_mode;
@@ -51,7 +58,13 @@ struct stat {
 int stat(const char *path, struct stat *st);
 int lstat(const char *path, struct stat *st);
 int fstat(int fd, struct stat *st);
+int fstatat(int dirfd, const char *path, struct stat *st, int flags);
 int mkdir(const char *path, ...);
+int mkdirat(int dirfd, const char *path, mode_t mode);
 mode_t umask(mode_t mask);
 int chmod(const char *path, mode_t mode);
+/* ownership (A2-701): ENOSYS stubs until the VFS setattr path lands;
+ * (uid_t)-1 / (gid_t)-1 leaves that side unchanged, per POSIX. */
+int chown(const char *path, uid_t uid, gid_t gid);
+int lchown(const char *path, uid_t uid, gid_t gid);
 #endif

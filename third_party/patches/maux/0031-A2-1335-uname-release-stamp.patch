@@ -1,0 +1,300 @@
+From fb199dd18b4b095a9b412838b7607c49a47107ca Mon Sep 17 00:00:00 2001
+From: agent-8 <agent-8@wozix.invalid>
+Date: Wed, 16 Dec 2026 15:41:56 -0600
+Subject: [PATCH] uname: read /etc/wozix-release build stamp (A2-1335)
+
+---
+ src/bin/uname.s | 254 +++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 252 insertions(+), 2 deletions(-)
+
+diff --git a/src/bin/uname.s b/src/bin/uname.s
+index acbb603..03a585b 100644
+--- a/src/bin/uname.s
++++ b/src/bin/uname.s
+@@ -143,9 +143,10 @@ START       lda   #<OPTLIST
+             jsr   PRFLD
+ :ckv        lda   VFLAG
+             beq   :ckm
++            jsr   BUILDVER
+             jsr   PRSEP
+-            lda   #<VERSTR
+-            ldx   #>VERSTR
++            lda   VERPTR
++            ldx   VERPTR+1
+             jsr   PRFLD
+ :ckm        lda   MFLAG
+             beq   :fin
+@@ -208,7 +209,233 @@ PRSEP       lda   NEEDSP
+             jsr   PUTS
+ :nosp       rts
+ 
++*---------------------------------------------------------------
++* A2-1335: /etc/wozix-release build stamp.
++*
++* The release (RELSTR) stays the fixed "1.0" placeholder; the
++* VERSION field is the build identity.  A valid release file is
++* exactly 61 bytes after trailing CR/LF are stripped:
++*
++*     <40 lower-hex sha> <YYYY-MM-DDTHH:MM:SSZ>
++*
++* and renders as 1.0+g<sha8>+<HHMM>.  Absent, unreadable or
++* malformed input leaves VERPTR on the exact "1.0" fallback.
++* The read is bounded at 127 bytes (the ProDOS/Minix file can be
++* longer; a longer line is malformed by shape, not truncated into
++* a false valid stamp).
++*
++* Uses ONLY liba -- no direct syscalls, no raw gate address.
++*---------------------------------------------------------------
++BUILDVER    lda   #<VERSTR
++            sta   VERPTR
++            lda   #>VERSTR
++            sta   VERPTR+1
++            jsr   VINIT
++            lda   #<WRELPATH
++            sta   PTR0
++            lda   #>WRELPATH
++            sta   PTR0+1
++            lda   #<PATHBUF
++            sta   PTR1
++            lda   #>PATHBUF
++            sta   PTR1+1
++            jsr   MKPATH
++            bcs   BVFAIL
++            lda   #<OPARM
++            ldx   #>OPARM
++            jsr   SC_OPEN
++            bcs   BVFAIL
++            stz   UOK
++            lda   OPARM_REF
++            sta   RPARM_REF
++            lda   #<RPARM
++            ldx   #>RPARM
++            jsr   SC_READ
++            bcs   :close
++            lda   RPARM_TRANS
++            sta   ULEN
++            lda   RPARM_TRANS+1
++            sta   ULEN+1
++            lda   #1
++            sta   UOK
++:close      lda   OPARM_REF
++            sta   CPARM_REF
++            lda   #<CPARM
++            ldx   #>CPARM
++            jsr   SC_CLOSE
++            lda   UOK
++            bne   BPARSE
++BVFAIL      rts
++
++* -- BPARSE: strip the line ending and validate the 61-byte shape.
++BPARSE      lda   ULEN+1
++            bne   :done
++            lda   ULEN
++            beq   :done
++:trim       ldy   ULEN
++            dey
++            lda   URAW,y
++            cmp   #$8A
++            beq   :pop
++            cmp   #$8D
++            beq   :pop
++            cmp   #$0A
++            beq   :pop
++            cmp   #$0D
++            beq   :pop
++            bra   :shape
++:pop        dec   ULEN
++            bne   :trim
++            bra   :done
++:shape      lda   ULEN
++            cmp   #61
++            bne   :done
++            lda   URAW+40
++            cmp   #$20
++            bne   :done
++            ldx   #39
++:shaloop    lda   URAW,x
++            jsr   ISHEX
++            bcc   :done
++            dex
++            bpl   :shaloop
++            jmp   BUTCRANGE
++:done       rts
++
++* -- BUTCRANGE: exact UTC punctuation and calendar/clock ranges.
++BUTCRANGE   ldx   #0
++:utcloop    lda   UTCFMT,x
++            beq   :utcdig
++            cmp   URAW+41,x
++            bne   :done
++            bra   :utcnext
++:utcdig     lda   URAW+41,x
++            jsr   ISDIG
++            bcc   :done
++:utcnext    inx
++            cpx   #20
++            bne   :utcloop
++            ldy   #0
++:rloop      ldx   UTRANGE,y
++            jsr   D2
++            sta   UTMP
++            iny
++            lda   UTMP
++            cmp   UTRANGE,y
++            bcc   :done
++            iny
++            lda   UTMP
++            cmp   UTRANGE,y
++            beq   :rnext
++            bcs   :done
++:rnext      iny
++            cpy   #15
++            bne   :rloop
++            jmp   BRENDER
++:done       rts
++
++* -- BRENDER: 1.0+g<sha8>+<HHMM> in high-bit liba text.
++BRENDER     ldx   #0
++:pfx        lda   VPFX,x
++            sta   VERBUF,x
++            inx
++            cpx   #5
++            bne   :pfx
++            ldx   #0
++:cpsha      lda   URAW,x
++            ora   #$80
++            sta   VERBUF+5,x
++            inx
++            cpx   #8
++            bne   :cpsha
++            lda   #$AB                  ;'+'
++            sta   VERBUF+13
++            lda   URAW+52
++            ora   #$80
++            sta   VERBUF+14
++            lda   URAW+53
++            ora   #$80
++            sta   VERBUF+15
++            lda   URAW+55
++            ora   #$80
++            sta   VERBUF+16
++            lda   URAW+56
++            ora   #$80
++            sta   VERBUF+17
++            stz   VERBUF+18
++            lda   #<VERBUF
++            sta   VERPTR
++            lda   #>VERBUF
++            sta   VERPTR+1
++            rts
++
++* -- VINIT: the constant parmlist fields, stored not emitted.
++VINIT       lda   #OPEN_RO
++            sta   OPARM
++            lda   #<PATHBUF
++            sta   OPARM_PATH
++            lda   #>PATHBUF
++            sta   OPARM_PATH+1
++            lda   #PCOUNT_READ
++            sta   RPARM
++            lda   #<URAW
++            sta   RPARM_BUF
++            lda   #>URAW
++            sta   RPARM_BUF+1
++            lda   #127
++            sta   RPARM_REQ
++            stz   RPARM_REQ+1
++            lda   #PCOUNT_CLOSE
++            sta   CPARM
++            rts
++
++* -- ISHEX: carry set for 0-9/a-f, clear otherwise.  A preserved.
++ISHEX       cmp   #$30
++            bcc   :no
++            cmp   #$3A
++            bcc   :yes
++            cmp   #$61
++            bcc   :no
++            cmp   #$67
++            bcc   :yes
++:no         clc
++            rts
++:yes        sec
++            rts
++
++* -- ISDIG: carry set for 0-9, clear otherwise.  A preserved.
++ISDIG       cmp   #$30
++            bcc   :no
++            cmp   #$3A
++            bcs   :no
++            sec
++            rts
++:no         clc
++            rts
++
++* -- D2: URAW[40+X] * 10 + URAW[41+X] (two ASCII digits).
++*    X is the offset of the ones digit; A = value, X preserved.
++D2          lda   URAW+40,x
++            and   #$0F
++            asl   a
++            sta   UTMP
++            asl   a
++            asl   a
++            clc
++            adc   UTMP
++            sta   UTMP
++            lda   URAW+41,x
++            and   #$0F
++            clc
++            adc   UTMP
++            rts
++
+ USAGE       asc   "usage: uname [-snrvma]"
++UTCFMT      dfb   0,0,0,0,$2D,0,0,$2D,0,0,$54,0,0,$3A,0,0,$3A,0,0,$5A
++UTRANGE     dfb   6,1,12, 9,1,31, 12,0,23, 15,0,59, 18,0,59
++WRELPATH    asc   "/etc/wozix-release"
++            dfb   0
++VPFX        asc   "1.0+g"
+             dfb   $8D,$00
+ SPACECH     asc   " "
+             dfb   0
+@@ -224,6 +451,7 @@ MACHSTR     asc   "65c02"
+             dfb   0
+ 
+             put   ../liba/string.s
++            put   ../liba/mli.s
+             put   ../liba/stdio.s
+             put   ../liba/stdiofl.s
+             put   ../liba/print.s
+@@ -250,6 +478,28 @@ RFLAG       ds    1
+ VFLAG       ds    1
+ MFLAG       ds    1
+ NEEDSP      ds    1
++* -- A2-1335 release-stamp reader.  Every field below is
++*    write-before-read: VERPTR by BUILDVER, UOK/ULEN by the
++*    open/read path, URAW by SC_READ, and the parmlists by
++*    VINIT or immediately before each call.
++VERPTR      ds    2
++VERBUF      ds    24
++UOK         ds    1
++ULEN        ds    2
++UTMP        ds    1
++PATHBUF     ds    65
++URAW        ds    128
++OPARM       ds    1
++OPARM_PATH  ds    2
++OPARM_IOBUF ds    2
++OPARM_REF   ds    1
++RPARM       ds    1
++RPARM_REF   ds    1
++RPARM_BUF   ds    2
++RPARM_REQ   ds    2
++RPARM_TRANS ds    2
++CPARM       ds    1
++CPARM_REF   ds    1
+ * -- ARENA-END TRIPWIRE: `*` inside `dum` is this arena's end;
+ * -- $BF00 tops the process window. check_modules' image-window
+ * -- gate cannot see this -- a `dum` arena emits no bytes.
+-- 
+2.53.0
+

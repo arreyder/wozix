@@ -27,16 +27,23 @@ compile only. The LLVM driver links with `--gc-sections`.
 
 | header | contents |
 |---|---|
-| `unistd.h` | read/write/lseek/close, dup/dup2/pipe/isatty, unlink/rmdir/chdir/getcwd/access, getpid/fork/exec*/\_exit, sleep/usleep, getopt, `environ` |
+| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
 | `errno.h` | each libc's own numbers, plus ENOTDIR EISDIR EPIPE ECHILD E2BIG ESRCH EPERM ENOTEMPTY ENAMETOOLONG EXDEV EROFS ENOTTY (cc65: 19-32; LLVM-MOS: Linux values). `strerror` knows all of them |
 | `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
-| `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask |
+| `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask/chown/lchown (Phase 4b VFS, A2-732; ENOSYS on stock kernels) |
+| `utime.h` | `struct utimbuf`, utime/utimes (Phase 4b VFS, A2-732; ENOSYS on stock kernels) |
+| `pwd.h`/`grp.h` | `struct passwd`/`struct group`, getpwnam/getpwuid/getgrnam/getgrgid + set/get/end iteration over /etc/passwd + /etc/group (A2-705; static results) |
 | `sys/wait.h` | wait/waitpid, `WIFEXITED` & co. (Linux status layout) |
-| `dirent.h` | opendir/readdir/closedir/rewinddir; `d_type` DT_DIR/DT_REG |
+| `sys/ioctl.h` | `struct winsize`, `TIOCGWINSZ`, `ioctl()` over `SYS_TTYGEO` |
+| `pty.h` | kernel PTYs (A2-1381): `PTY_PAIRS`, `pty_open_pair()` over `/dev/pty0..3` + `/dev/ptym0..3` |
+| `dirent.h` | opendir/readdir/closedir/rewinddir (incl. synthetic `/`, `/dev`, `/mnt`); `d_type` DT_DIR/DT_REG/DT_CHR/DT_BLK |
+| `fnmatch.h` | `fnmatch()` (iterative, no recursion) |
+| `libgen.h` | `basename()`, `dirname()` |
 | `signal.h` | signal/raise/kill, `maux_sigpending`, `maux_sigdispatch` |
 | `termios.h` | tcgetattr/tcsetattr for ICANON, ECHO, OPOST |
-| `strings.h` | strcasecmp/strncasecmp |
-| `llvm/time.h`, `llvm/string.h` | LLVM-MOS only: `clock_t`, `CLOCKS_PER_SEC` (60), `clock_gettime`; strdup/strndup/strnlen |
+| `strings.h` | strcasecmp/strncasecmp/strlcpy/strlcat/strsep/memmem |
+| `kstat.h` | `maux_pstat`, `maux_pstat_cmd`, `maux_tick`, `maux_ttygeo`, `maux_devlist`, `maux_kstat_sys`, `maux_kstat_proc` |
+| `llvm/*.h` | LLVM-MOS overlays: `time.h` (`CLOCK_MONOTONIC`, `clock_gettime`), `string.h` (`strdup`/`strndup`/`strnlen`/`strlcpy`/`strlcat`/`strsep`/`memmem`), `stdio.h` (`getline`/`getdelim`/`fdopen`/`fileno`/`fmemopen`/`popen`/`pclose`), `limits.h` (`PATH_MAX`/`NAME_MAX`/`PIPE_BUF`/`OPEN_MAX`), `fcntl.h` (`F_DUPFD`/`fcntl`), `stdlib.h` (`putenv`/`setenv`/`unsetenv`/`mkstemp`/`realpath`) |
 
 ## Semantics, call by call
 
@@ -65,13 +72,63 @@ device S_IFBLK, file S_IFREG with the size from GET_EOF. No times or type.
 **mkdir** creates a ProDOS subdirectory (the mode is ignored). **rmdir**
 checks that the path is a directory (ENOTDIR) and maps ProDOS's refusal to
 destroy a non-empty directory to ENOTEMPTY. **unlink** = DESTROY (it also
-removes an empty directory; POSIX would refuse). **rename** = RENAME (same
-directory only in ProDOS). **chmod** maps 0400 to read and 0200 to
-write/rename/destroy in the access byte. **umask** does nothing (returns
-022). **access** derives from the stat mode.
+removes an empty directory; POSIX would refuse). **umask** does nothing
+(returns 022). **access** derives from the stat mode.
+
+**Phase 4b VFS wiring (A2-732, lab patch 0024).** `rename`, `chmod`,
+`chown`, `lchown`, `utime` and `utimes` try the Bank-59 syscalls first
+(`SYS_VRENAME` 33 cross-directory; `SYS_VSETATTR` 32 with `VSA_M_*` mask
+bits for mode/uid/gid/mtime; wrappers `maux_vrename`/`maux_vsetattr`/
+`maux_cutover` and the `rename`/`chmod` entry points in
+`common/vfs_sys.c`, 0 B for non-callers -- deliberately not in `fs.c`,
+whose every consumer would otherwise pull the wrappers). `rename` and
+`chmod` fall back transparently to the ProDOS MLI paths when the kernel
+answers `ENOSYS` (stock/pre-0024) or `MLIE_NOVOL` (path not on a VFS
+mount); the ProDOS `chmod` mapping is 0400→read, 0200→write/rename/
+destroy in the access byte. `chown`/`lchown` honour `(uid_t)-1`/
+`(gid_t)-1` as leave-unchanged (mask bit clear) and have no MLI fallback;
+`utime`/`utimes` resolve NULL times via `time(NULL)`. On stock kernels
+all of them fail cleanly with `ENOSYS`, preserving the old stub behavior.
+
+**Phase 5 VFS wiring (A2-738, lab patch 0025).** `link` and the
+`df` Minix lane try the Bank-59 syscalls first (`SYS_VLINK` 35,
+OLD in `PTR1` / NEW in `PTR2` -- the mended 0025 order;
+`SYS_VSTATFS` 34, which always reads the mount root into the
+28-byte `mx_statfs_t`; wrappers `maux_vlink`/`maux_vstatfs`
+in `common/vfs_sys.c`, 0 B for non-callers). `link` has no MLI
+fallback -- ProDOS has no hard links -- and fails cleanly with
+`ENOSYS` on stock/pre-0025 kernels (the old stub value, which
+`ln` already reports). `df` tries `maux_vstatfs` per operand
+and falls back to the image-file reader transparently on the
+raw `$E2` (stock kernel) or `$45` (path not on a VFS mount),
+never on `errno`: a miss ON the mount is also `ENOENT` and
+must report, not fall through. Block counts scale through
+the struct's own `block_size`; inode counts need no scaling.
+
+**ENOSYS stubs (A2-701, remaining).** `symlink` and `readlink`
+are declared with POSIX prototypes but still fail with `ENOSYS`
+(per-call objects `common/stub_*.c`, 0 B for non-callers). `sync` is a
+void no-op stub; `/bin/sync` pairs it with best-effort `fsync`. ProDOS
+has no links; userland handles the `ENOSYS` diagnostic paths
+(`ln`/`readlink`/`chown`/`touch` print “operation not supported”).
+
 
 **open** (from the earlier layer): `O_CREAT` makes a TXT file; ProDOS
 files have no permissions to set. Up to 8 fds per process (maux).
+
+***at()** (`openat`/`fstatat`/`unlinkat`/`renameat`/`mkdirat`, N13,
+`sdk/maux/common/at.c`, zero new syscalls): `AT_FDCWD` and absolute paths
+dispatch to the plain calls; anything else fails without touching the
+filesystem — `EBADF` for a bad dirfd, `ENOTDIR` for a non-directory dirfd,
+`ENOTSUP` for a valid directory dirfd with a relative path (the kernel
+resolves every path against the prefix, never against an fd).
+`AT_REMOVEDIR` makes `unlinkat()` dispatch to `rmdir()`; `AT_SYMLINK_NOFOLLOW`
+selects `lstat()` (identical to `stat`: ProDOS has no links).
+`renameat()` inherits plain `rename()`'s ProDOS restriction: MLI_RENAME edits
+a directory entry in place, so both paths must live in the same directory — a
+cross-directory `renameat()` fails and leaves the source file untouched. No
+`AT_EMPTY_PATH`. Guest coverage: `apps/maux/cattest.c` (MAME); host
+dispatch/error coverage: `apps/maux/cattest_host_test.c`.
 
 **dup** finds the lowest closed fd with FDSTAT and DUP2s into it.
 **isatty** is FDSTAT's device bit (ENOTTY otherwise).
@@ -128,13 +185,79 @@ flags and `c_cc` are accepted and ignored.
 **getopt** is the SDK's on both toolchains (POSIX, no GNU permutation:
 options stop at the first operand).
 
-**Text convention on fds 0-2.** As for maux's own programs, fds 0-2 carry
-maux text: bit 7 set and `$8D` line ends. `write` maps `\n` to `$8D` and
-sets bit 7; `read` clears bit 7 and maps `$8D` to `\n`. So `\r` and `\n`
-written to stdout are indistinguishable afterwards, and binary data piped
-through stdin/stdout is not byte-exact (bit 7 is lost on input). Files and
-pipes opened as fds 3+ are raw. Programs that must hash or copy stdin
-exactly cannot do so yet (a per-fd binary mode is planned).
+**Pipes, `write()` and `PIPE_BUF`.** maux's kernel pipe ring holds at most
+255 bytes (`PIPE_BYTES` in `0..255`), and `PRC_WRITE` transfers
+`min(req, 255 - PIPE_BYTES)` per syscall (blocking only when `PIPE_BYTES == 255`).
+Both SDK toolchains (`sdk/maux/llvm-mos/rw.c` and `sdk/maux/cc65/maux.s`)
+loop in `write()` on blocking descriptors (both raw fds 3+/binary fds and
+translated text fds 0–2) until all `count` bytes are written or an error
+occurs; on error after partial progress, `write()` returns the byte count
+already transferred and reports `-1`/`errno` (e.g. `EPIPE`) on the next call.
+**`O_NONBLOCK` (A2-961, direct-boot kernel).** `fcntl(fd, F_SETFL,
+O_NONBLOCK)` makes `read` and `write` on a pipe, a console or `/dev/ttya0`
+fail `EAGAIN` where they would wait; a write of up to `PIPE_BUF` is all or
+`EAGAIN`, a longer one takes the room there is. The SDK keeps the flag (the
+kernel is told with each call, and does the check and the transfer in one
+masked body), so it follows `dup`/`dup2` but **not** a `spawn`ed program, and
+it is not shared between processes holding the same pipe. On other kernels
+`F_SETFL` with `O_NONBLOCK` fails `ENOSYS`; a direct-boot kernel older than
+patch `0013` accepts it and still waits. A count above 32,767 is cut to that.
+The N19 kernel patch
+(`third_party/patches/maux/0015-kernel-pipe-atomic-128.patch`) makes a write
+of `1..PIPE_BUF` bytes atomic: `PRC_WRITE` blocks on `PIPE_WR_CHAN` until
+`room >= req` (or returns `ERR_PIPE` if the last reader closes) and then
+writes all `req` bytes contiguously in one masked (`SEI`) kernel body.
+Requests larger than `PIPE_BUF` keep the streaming `min(req, room)` behavior,
+so `PIPE_BUF` is now defined as **`128`** (the largest atomic size the 255 B
+ring can guarantee without a head-of-line reservation); qualified in MAME 0.285
+(A2-467). The prior `PIPE_BUF = 1` claim was empirically verified for 64-byte
+and 200-byte records, which could interleave. In cc65,
+`maux.s` `dosys` invokes `$FF00` via `JSR` (not `JMP`) so kernel `PRC_BLCK_RTRY`
+rewinds to `JSR $FF00` rather than re-entering `dosys` with corrupted `req`,
+and maps kernel errors through `___mappederrno` so `errno` reflects POSIX
+codes (`EPIPE`, `EBADF`, etc.).
+
+**Readiness polling (`maux_poll`, `<maux.h>`, syscall 30 / patch 0010).**
+`int maux_poll(unsigned char mask, unsigned long deadline)` wraps kernel
+`SYS_POLL` (call 30) on both cc65 and LLVM-MOS without altering syscall 30
+semantics. `mask` selects descriptors 0–7 (`MAUX_POLL_FD(fd)`); `deadline`
+is an absolute 32-bit 60 Hz `K_VBL_TICKS` timestamp (`0` blocks with no
+timeout; passing the current tick count from `maux_tick()` performs a
+non-blocking check). Ready conditions: pipe read end with buffered bytes or
+no remaining writer (EOF), `/dev/ttya0` with buffered RX bytes, and always
+ready for `/dev/null`, regular files, block devices, and pipe write ends.
+Closed descriptors and console ttys fail atomically with `-1` / `EINVAL`
+(`MAUX_ERR_INVAL`, no partial result); kernels without patch 0010 (or
+cooperative timer mode with a nonzero deadline) fail with `-1` / `ENOSYS`
+(`MAUX_ERR_NOSYS`); held signals dispatch registered handlers via
+`maux_fail()` and return `-1` / `EINTR` (`MAUX_ERR_INTR`).
+
+**`poll()` (`<poll.h>`, A2-961).** `POLLIN`, `POLLOUT`, `POLLHUP`,
+`POLLERR`, `POLLNVAL`; timeout in milliseconds, rounded up to 60 Hz ticks
+(0 looks, negative waits). On the direct-boot kernel with patch `0013`: a
+pipe read end reports `POLLIN` for bytes or end of file and `POLLHUP` with no
+writer (both at end of file, as BSD); a write end reports `POLLOUT` with
+`PIPE_BUF` bytes of room and `POLLERR` with no reader. Gateway connections and
+listeners (`<net.h>`) are `NET_FD(id)` (LLVM-MOS; `POLLNVAL` under cc65):
+with one in the set, `poll` asks the gateway over the serial line and sleeps
+2 to 16 ticks between asks. With `O_NONBLOCK` on `NET_FD(id)`, `net_read`,
+`net_write` and `net_accept` fail `EAGAIN` instead of waiting (or returning
+0); `net_open` still waits for the connection. There are no receiving UDP
+sockets (`net_send_udp` only sends), so there is nothing to poll for UDP.
+A pipe read end asked about without `POLLIN` while it holds data is looked at
+every other tick.
+
+**Text and binary modes on fds 0-2.** By default, fds 0-2 carry maux text
+(bit 7 set and `$8D` line ends: `write` maps `\n` to `$8D` and sets bit 7;
+`read` clears bit 7 and maps `$8D` to `\n`) for seamless interoperability
+with maux's native assembly utilities. Programs that read or write raw binary
+streams on stdin/stdout (`tar`, `hexdump`, `base64`, `sha256sum`) call
+`maux_set_binary(fd, 1)` (declared in `<maux.h>`) to switch any of fds 0-2
+into untranslated byte-exact pass-through mode (`maux_get_binary(fd)` queries
+the mode). Files and pipes opened as fds 3+ are always raw. `close()` now
+forwards all fds 0-7 to `SYS_CLOSE` (allowing pipe EOF signaling on redirected
+fds 0-2), and `lseek()` succeeds on fds 0-2 when redirected to a regular file
+(`FDST_FILE`). Consecutive slashes (`//`) are collapsed before MLI calls.
 
 **Warm respawn.** A program may be restarted in its old bank without being
 reloaded; the SDK restores `.data` itself (README, "Warm respawn"). Code
@@ -167,7 +290,7 @@ under LLVM-MOS's stdio (1.2 KB of heap left).
 
 ## Not provided
 
-`mmap`, sockets, `select`/`poll`, `pthread`, users/groups (`getuid`...),
+`mmap`, BSD sockets (the gateway API of `<net.h>` instead), `select`, `pthread`, real/effective uid and gid pairs (the direct-boot kernel carries one uid and gid per process, A2-893: `getuid`/`geteuid` and `getgid`/`getegid` return it, `setuid`/`setgid` work for root or to the same id; other kernels return 0 and refuse the calls),
 links, `setjmp` across processes, locale, wide characters, `long long` on
 cc65 (cc65 has no 64-bit integer type; LLVM-MOS does), floating point on
 cc65 (LLVM-MOS has soft float).

@@ -1,0 +1,40 @@
+From 491e07cbb68a6f68d2cab705030def52364a8440 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 17 Dec 2026 02:08:31 -0600
+Subject: [PATCH] A2-1410: PRC_INC_OBJ_A pops the type, not the index
+
+A2-1381's PTY arm of PRC_INC_OBJ_A pushed the type tag first and the OFT index second, then popped once with pla before the OFT_PTYS test. PLA returns the LAST push -- the OFT index -- so the test could never match: every increment of a slave end took the master branch (PTY_MREF++ instead of PTY_SREF++) and left the type tag in X. Live: a2xterm's spawned child duped the slave (OFT_REFCNT up, PTY_SREF flat), the parent's close(slave) dropped PTY_SREF to 0, the kernel reported the slave gone, and the master poll/read answered EOF before the child ever wrote. Push X first, then A.
+---
+ src/kernel/procfd2.s | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+index 562bfe5..e98e5a8 100644
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -128,18 +128,18 @@ PRC_INC_OBJ_A
+             tay
+             lda   OFT_TYPE,x
+             bra   :ptyok
+-:ptyinc     pha                           ;the type tag
+-            phx                           ;the OFT index
++:ptyinc     phx                           ;A2-1410: X FIRST, then A -- pla must
++            pha                           ;get the TYPE back, plx the index.
+             lda   OFT_PIPE,x
+             tax                           ;X = pair
+-            pla
++            pla                           ;the type tag (was popped as X before)
+             cmp   #OFT_PTYS
+             beq   :ptyincs
+             inc   PTY_MREF,x
+             bra   :ptyincd
+ :ptyincs    inc   PTY_SREF,x
+ :ptyincd    jsr   PRC_PTY_SYNC
+-            plx
++            plx                           ;the OFT index
+             lda   OFT_TYPE,x
+             tay
+             bra   :done
+-- 
+2.53.0
+

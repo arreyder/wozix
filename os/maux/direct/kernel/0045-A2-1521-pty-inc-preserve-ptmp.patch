@@ -1,0 +1,42 @@
+From e7af03ca72dc875403d2d275ab5e5bad265c2a0a Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Thu, 17 Dec 2026 12:45:00 -0600
+Subject: [PATCH] A2-1521: PRC_INC_OBJ_A preserves P_TMP/P_TMP2 across PTY_SYNC
+
+B1_CALL builds its inline return pointer in P_TMP/P_TMP2, so the PTY
+arm's PRC_PTY_SYNC (a B1_CALL) destroys whatever a caller holds
+there.  PRC_DFLT_FDS (spawn's 0/1/2 copy) and FRK_DUP_FDS (fork)
+hold the child's fd object in P_TMP2 across PRC_INC_OBJ_A and then
+store it with PRC_SET_FDOBJ: the child got a garbage object, so a
+shell running on a PTY slave (mshwrap's relay, A2-1494/A2-1516)
+spawned external commands whose fds pointed nowhere -- every child
+write was lost while the shell's own fds stayed valid.  Save and
+restore both cells around the segment sync; the fd-action DUP path
+was unaffected because it re-reads its object.
+
+Gates: check-banked-kernel-abi, check-kernel-budget, the PTY relay
+end-to-end in sim.c, and the hardened check-crtidle-sim.
+---
+ src/kernel/procfd2.s | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
+--- a/src/kernel/procfd2.s
++++ b/src/kernel/procfd2.s
+@@ -138,7 +138,15 @@
+             inc   PTY_MREF,x
+             bra   :ptyincd
+ :ptyincs    inc   PTY_SREF,x
+-:ptyincd    jsr   PRC_PTY_SYNC
++:ptyincd    lda   P_TMP               ;A2-1521: B1_CALL (PRC_PTY_SYNC)
++            pha                           ;owns P_TMP/P_TMP2, and the
++            lda   P_TMP2                  ;fd-copy callers hold the
++            pha                           ;child's object there.
++            jsr   PRC_PTY_SYNC
++            pla
++            sta   P_TMP2
++            pla
++            sta   P_TMP
+             plx                           ;the OFT index
+             lda   OFT_TYPE,x
+             tay

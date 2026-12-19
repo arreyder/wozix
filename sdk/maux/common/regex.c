@@ -560,43 +560,141 @@ struct vm {
     unsigned char *pcs[2];      /* thread program counters */
     regoff_t *caps[2];          /* ncap per thread */
     unsigned char cnt[2];
-    unsigned char *mark;        /* generation stamp per pc */
-    unsigned gen;
-    unsigned short *stamp;
+    unsigned char gen;
+    unsigned char *stamp;
 };
+
+/* Lazily allocated once on first regexec() (after regcomp() has freed its
+ * compiler scratch), then reused across all subsequent regexec() calls:
+ * zero per-line malloc/free overhead and 8-bit generation stamps on 6502. */
+static unsigned char *vm_pcs0;
+static unsigned char *vm_pcs1;
+static unsigned char *vm_stamp;
+static unsigned char vm_gen = 1;
+static unsigned char vm_stk[MAXPROG];
+
+static int vm_ensure_bufs(void)
+{
+    if (!vm_pcs0) {
+        vm_pcs0 = malloc(3 * MAXPROG);
+        if (!vm_pcs0)
+            return 0;
+        vm_pcs1 = vm_pcs0 + MAXPROG;
+        vm_stamp = vm_pcs1 + MAXPROG;
+        memset(vm_stamp, 0, MAXPROG);
+        vm_gen = 1;
+    }
+    return 1;
+}
+
+/* Fast-path addthread when no submatch captures are needed (REG_NOSUB or
+ * nmatch == 0): zero malloc, zero memcpy, zero sp*nc multiplication. */
+static int addthread_nosub(struct vm *v, int l, unsigned char pc0,
+                           const char *s, const char *start, int eflags)
+{
+    unsigned char sp = 0;
+    struct prog *pg = v->pg;
+    unsigned char gen = v->gen;
+    unsigned char *pcs = v->pcs[l];
+    unsigned char cnt = v->cnt[l];
+    unsigned char *st = vm_stamp;
+    vm_stk[sp++] = pc0;
+    while (sp) {
+        unsigned char pc = vm_stk[--sp];
+        for (;;) {
+            struct inst *in;
+            if (st[pc] == gen)
+                break;
+            st[pc] = gen;
+            in = &pg->in[pc];
+            if (in->op == I_MATCH) {
+                v->cnt[l] = cnt;
+                return 1;
+            }
+            if (in->op == I_JMP || in->op == I_SAVE) {
+                pc = in->x;
+                continue;
+            }
+            if (in->op == I_SPLIT) {
+                vm_stk[sp++] = in->y;
+                pc = in->x;
+                continue;
+            }
+            if (in->op == I_BOL) {
+                if ((s == start && !(eflags & REG_NOTBOL)) ||
+                    ((pg->flags & REG_NEWLINE) && s > start && s[-1] == '\n')) {
+                    pc = in->x;
+                    continue;
+                }
+                break;
+            }
+            if (in->op == I_EOL) {
+                if ((!*s && !(eflags & REG_NOTEOL)) ||
+                    ((pg->flags & REG_NEWLINE) && *s == '\n')) {
+                    pc = in->x;
+                    continue;
+                }
+                break;
+            }
+            pcs[cnt++] = pc;
+            break;
+        }
+    }
+    v->cnt[l] = cnt;
+    return 0;
+}
+
+/* Check whether pattern is unconditionally anchored at start-of-string (^). */
+static int is_bol_anchored(const struct prog *pg)
+{
+    unsigned char pc, lim = 8;
+    if (pg->flags & REG_NEWLINE)
+        return 0;
+    pc = pg->in[MAXPROG - 1].op;
+    while (lim--) {
+        const struct inst *in = &pg->in[pc];
+        if (in->op == I_BOL)
+            return 1;
+        if (in->op == I_SAVE || in->op == I_JMP) {
+            pc = in->x;
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
 
 /* add thread pc (with caps c) to list l, following SPLIT/JMP/SAVE/BOL/EOL
  * iteratively with an explicit stack */
 static void addthread(struct vm *v, int l, unsigned char pc0, const regoff_t *c0, regoff_t pos,
                       const char *s, const char *start, int eflags, regoff_t *work)
 {
-    static unsigned char stk[MAXPROG];  /* static: not reentrant, and the */
     static regoff_t cur[20];            /* 6502 / cc65 frames are small */
     regoff_t *cstk = work;      /* MAXPROG x ncap saved capture sets */
     unsigned sp = 0;
     struct prog *pg = v->pg;
     unsigned char nc = v->ncap;
     memcpy(cur, c0, nc * sizeof(regoff_t));
-    stk[sp] = pc0;
+    vm_stk[sp] = pc0;
     memcpy(cstk, cur, nc * sizeof(regoff_t));
     ++sp;
     while (sp) {
         unsigned char pc;
         struct inst *in;
         --sp;
-        pc = stk[sp];
+        pc = vm_stk[sp];
         memcpy(cur, cstk + sp * nc, nc * sizeof(regoff_t));
         for (;;) {
             if (v->stamp[pc] == v->gen)
                 break;
-            v->stamp[pc] = (unsigned short)v->gen;
+            v->stamp[pc] = v->gen;
             in = &pg->in[pc];
             if (in->op == I_JMP) {
                 pc = in->x;
                 continue;
             }
             if (in->op == I_SPLIT) {
-                stk[sp] = in->y;
+                vm_stk[sp] = in->y;
                 memcpy(cstk + sp * nc, cur, nc * sizeof(regoff_t));
                 ++sp;
                 pc = in->x;
@@ -637,54 +735,116 @@ int regexec(const regex_t *re, const char *s, size_t nmatch, regmatch_t m[], int
     static struct vm v;
     static regoff_t best[20], init[20];
     regoff_t *work;
-    int found = 0, l = 0;
+    int found = 0, l = 0, anchored;
     unsigned i, nprog, nc;
     const char *p = s;
     regoff_t pos = 0, bstart = -1;
+    unsigned char startpc;
     if (!pg)
         return REG_BADPAT;
+    if (!vm_ensure_bufs())
+        return REG_ESPACE;
     if (pg->flags & REG_NOSUB)
         nmatch = 0;
+    nprog = pg->n;
+    startpc = pg->in[MAXPROG - 1].op;
+    anchored = is_bol_anchored(pg);
+    v.pg = pg;
+    v.pcs[0] = vm_pcs0;
+    v.pcs[1] = vm_pcs1;
+    v.stamp = vm_stamp;
+    v.cnt[0] = v.cnt[1] = 0;
+    v.gen = vm_gen;
+
+    /* Zero-allocation, zero-capture fast path for REG_NOSUB / nmatch == 0 */
+    if (nmatch == 0) {
+        for (;;) {
+            if (!anchored || p == s) {
+                if (++v.gen == 0) {
+                    memset(vm_stamp, 0, MAXPROG);
+                    v.gen = 1;
+                }
+                for (i = 0; i < v.cnt[l]; ++i)
+                    vm_stamp[v.pcs[l][i]] = v.gen;
+                if (addthread_nosub(&v, l, startpc, p, s, eflags)) {
+                    vm_gen = v.gen;
+                    return 0;
+                }
+            }
+            if (!v.cnt[l]) {
+                if (anchored) {
+                    vm_gen = v.gen;
+                    return REG_NOMATCH;
+                }
+                if (!*p)
+                    break;
+                ++p;
+                continue;
+            }
+            if (!*p)
+                break;
+            if (++v.gen == 0) {
+                memset(vm_stamp, 0, MAXPROG);
+                v.gen = 1;
+            }
+            v.cnt[!l] = 0;
+            {
+                unsigned char ch = (unsigned char)*p;
+                unsigned char *curpcs = v.pcs[l];
+                unsigned char ncur = v.cnt[l];
+                for (i = 0; i < ncur; ++i) {
+                    struct inst *in = &pg->in[curpcs[i]];
+                    int ok = 0;
+                    switch (in->op) {
+                    case I_CHAR: ok = ch == in->arg; break;
+                    case I_ANY: ok = 1; break;
+                    case I_ANYNL: ok = ch != '\n'; break;
+                    case I_SET: ok = (pg->set[in->arg][ch >> 3] >> (ch & 7)) & 1; break;
+                    }
+                    if (ok && addthread_nosub(&v, !l, in->x, p + 1, s, eflags)) {
+                        vm_gen = v.gen;
+                        return 0;
+                    }
+                }
+            }
+            ++p;
+            l = !l;
+        }
+        vm_gen = v.gen;
+        return REG_NOMATCH;
+    }
+
     nc = 2 * (unsigned)(nmatch > (size_t)pg->nsub + 1 ? pg->nsub + 1 : nmatch);
     if (nc < 2)
         nc = 2;                 /* always track the overall match */
-    nprog = pg->n;
-    v.pg = pg;
     v.ncap = (unsigned char)nc;
-    v.pcs[0] = malloc(2 * nprog);
     v.caps[0] = malloc(2 * nprog * nc * sizeof(regoff_t));
-    v.stamp = calloc(nprog, sizeof *v.stamp);
     work = malloc(MAXPROG * nc * sizeof(regoff_t));
-    if (!v.pcs[0] || !v.caps[0] || !v.stamp || !work) {
-        free(v.pcs[0]);
+    if (!v.caps[0] || !work) {
         free(v.caps[0]);
-        free(v.stamp);
         free(work);
         return REG_ESPACE;
     }
-    v.pcs[1] = v.pcs[0] + nprog;
     v.caps[1] = v.caps[0] + nprog * nc;
-    v.cnt[0] = v.cnt[1] = 0;
-    v.gen = 1;
     for (i = 0; i < nc; ++i)
         init[i] = -1;
     /* leftmost-longest: a new thread starts at each position only until a
      * match has been found; among matches from the earliest start keep the
      * longest */
     for (;;) {
-        if (!found) {
-            ++v.gen;
-            /* keep existing threads' stamps: re-stamp them so a new start
-             * at a pc already live is dropped (lower priority) */
+        if (!found && (!anchored || p == s)) {
+            if (++v.gen == 0) {
+                memset(vm_stamp, 0, MAXPROG);
+                v.gen = 1;
+            }
             for (i = 0; i < v.cnt[l]; ++i)
-                v.stamp[v.pcs[l][i]] = (unsigned short)v.gen;
-            addthread(&v, l, pg->in[MAXPROG - 1].op, init, pos, p, s, eflags, work);
+                v.stamp[v.pcs[l][i]] = v.gen;
+            addthread(&v, l, startpc, init, pos, p, s, eflags, work);
         }
-        if (v.gen > 0xFFF0) {   /* 16-bit stamps: renumber before they wrap */
-            memset(v.stamp, 0, nprog * sizeof *v.stamp);
+        if (++v.gen == 0) {
+            memset(vm_stamp, 0, MAXPROG);
             v.gen = 1;
         }
-        ++v.gen;
         v.cnt[!l] = 0;
         for (i = 0; i < v.cnt[l]; ++i) {
             unsigned char pc = v.pcs[l][i];
@@ -717,12 +877,11 @@ int regexec(const regex_t *re, const char *s, size_t nmatch, regmatch_t m[], int
         ++p;
         ++pos;
         l = !l;
-        if (!v.cnt[l] && found)
+        if (!v.cnt[l] && (found || anchored))
             break;
     }
-    free(v.pcs[0]);
+    vm_gen = v.gen;
     free(v.caps[0]);
-    free(v.stamp);
     free(work);
     if (!found)
         return REG_NOMATCH;

@@ -1,0 +1,90 @@
+From e61f42eac0dd4823d42561bf59e8db4e97b2b572 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Tue, 15 Dec 2026 15:14:12 -0600
+Subject: [PATCH] Direct kernel: 16x unroll of the spawn bank stamp (A2-1186)
+
+PRC_STMP_BANK copies the 256-byte FFP_SYSC_ENT template into the child
+bank's $FF00 page on every spawn and every fork-deep copy. The shipped
+byte loop (lda/sta/iny/bne) runs 14 cyc/B; the 16x unroll keeps the same
+order and length with assembly-time base operands, so the measured body
+drops to 11.25 cyc/B (19.5% fewer cycles for the routine, a2emu65:
+3,694 -> 2,974) for +105 flat bytes.
+---
+ src/kernel/procspawn3.s | 54 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/procspawn3.s b/src/kernel/procspawn3.s
+index 56ef9c3..36ebfc4 100644
+--- a/src/kernel/procspawn3.s
++++ b/src/kernel/procspawn3.s
+@@ -385,6 +385,11 @@ PRC_LD_FL_IMG
+ *-- Same shape as CWD_READ's wrong-bank defect: latent for
+ *-- months because the garbage happened to be zeros.
+ *-- X is untouched by the copy loop, so it costs nothing.
++*-- A2-1186: the 256-byte page copy is 16x unrolled with assembly-time
++*-- base operands (no self-modification, no page-advance code). The body
++*-- measures 19.5% fewer cycles (bench-spawn-stamp.py, a2emu65) and runs
++*-- on every spawn and fork; the loop order and the 256-byte length are
++*-- unchanged.
+ PRC_STMP_BANK
+             sta   P_BANK
+             tax
+@@ -393,8 +398,53 @@ PRC_STMP_BANK
+             lda   LCBANK2_RAM
+             sta   ALTZPAUX
+             ldy   #0
+-:cp         lda   FFP_SYSC_ENT,y
+-            sta   $FF00,y
++:cp         lda   FFP_SYSC_ENT+0,y
++            sta   $FF00+0,y
++            lda   FFP_SYSC_ENT+1,y
++            sta   $FF00+1,y
++            lda   FFP_SYSC_ENT+2,y
++            sta   $FF00+2,y
++            lda   FFP_SYSC_ENT+3,y
++            sta   $FF00+3,y
++            lda   FFP_SYSC_ENT+4,y
++            sta   $FF00+4,y
++            lda   FFP_SYSC_ENT+5,y
++            sta   $FF00+5,y
++            lda   FFP_SYSC_ENT+6,y
++            sta   $FF00+6,y
++            lda   FFP_SYSC_ENT+7,y
++            sta   $FF00+7,y
++            lda   FFP_SYSC_ENT+8,y
++            sta   $FF00+8,y
++            lda   FFP_SYSC_ENT+9,y
++            sta   $FF00+9,y
++            lda   FFP_SYSC_ENT+10,y
++            sta   $FF00+10,y
++            lda   FFP_SYSC_ENT+11,y
++            sta   $FF00+11,y
++            lda   FFP_SYSC_ENT+12,y
++            sta   $FF00+12,y
++            lda   FFP_SYSC_ENT+13,y
++            sta   $FF00+13,y
++            lda   FFP_SYSC_ENT+14,y
++            sta   $FF00+14,y
++            lda   FFP_SYSC_ENT+15,y
++            sta   $FF00+15,y
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
++            iny
+             iny
+             bne   :cp
+             txa
+-- 
+2.53.0
+

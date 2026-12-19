@@ -1,22 +1,34 @@
-/* rgrep -- a small grep on the SDK's regex engine (sdk/maux/common/regex.c):
- *   rgrep [-E] [-i] [-v] [-c] [-n] [-q] pattern [file...]
+/* rgrep -- POSIX grep on the SDK's regex engine (sdk/maux/common/regex.c):
+ *   rgrep [-E|-F] [-i] [-v] [-c] [-n] [-q] [-l] [-h|-H] [-e pat]... [-f file] [pattern] [file...]
  * Exit 0 if a line was selected, 1 if none, 2 on error (as POSIX grep).
  * Reads maux text (bit 7 set, $8D) and Unix text; lines up to 255 bytes
  * (longer lines are split). Unbuffered output through write(). */
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <regex.h>
-#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "color_gate.h"
 
-static regex_t re;
-static char inv, count, num, quiet, multi;
+#define MAX_PATS 16
+
+static regex_t res[MAX_PATS];
+static char *fixed_pats[MAX_PATS];
+static int npats = 0;
+static char inv, count, num, quiet, fixed, icase, list_files, force_h, force_H, multi;
+static int color_on;   /* A2-1470: resolved --color gate */
 static unsigned long matches;
 
 static void out(const char *s, unsigned n)
 {
-    write(1, s, n);
+    if (write(1, s, n) < 0) {}
+}
+
+static void errs(const char *s)
+{
+    if (write(2, s, (unsigned)strlen(s)) < 0) {}
 }
 
 static void outnum(unsigned long v)
@@ -30,12 +42,185 @@ static void outnum(unsigned long v)
     out(b + i, 10 - i);
 }
 
+static int fixed_match(const char *line, const char *pat)
+{
+    size_t plen = strlen(pat);
+    const char *p;
+    if (plen == 0)
+        return 1;
+    if (!icase)
+        return strstr(line, pat) != NULL;
+    for (p = line; *p; ++p) {
+        size_t j = 0;
+        while (j < plen && p[j] &&
+               tolower((unsigned char)p[j]) == tolower((unsigned char)pat[j]))
+            ++j;
+        if (j == plen)
+            return 1;
+    }
+    return 0;
+}
+
+static int line_matches(const char *line)
+{
+    int i;
+    for (i = 0; i < npats; ++i) {
+        if (fixed) {
+            if (fixed_match(line, fixed_pats[i]))
+                return 1;
+        } else {
+            if (regexec(&res[i], line, 0, 0, 0) == 0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int add_pattern(const char *pat, int flags)
+{
+    int e;
+    char msg[64];
+    if (npats >= MAX_PATS) {
+        errs("rgrep: too many patterns\n");
+        return 2;
+    }
+    if (fixed) {
+        char *cp = malloc(strlen(pat) + 1);
+        if (!cp) {
+            errs("rgrep: out of memory\n");
+            return 2;
+        }
+        strcpy(cp, pat);
+        fixed_pats[npats++] = cp;
+        return 0;
+    }
+    if ((e = regcomp(&res[npats], pat, flags)) != 0) {
+        regerror(e, &res[npats], msg, sizeof msg);
+        errs("rgrep: ");
+        errs(msg);
+        errs("\n");
+        return 2;
+    }
+    ++npats;
+    return 0;
+}
+
+static int load_patfile(const char *path, int flags)
+{
+    static char in[128], line[128];
+    int fd = open(path, O_RDONLY);
+    unsigned len = 0;
+    int n, i, r;
+    if (fd < 0) {
+        errs("rgrep: ");
+        errs(path);
+        errs(": ");
+        errs(strerror(errno));
+        errs("\n");
+        return 2;
+    }
+    for (;;) {
+        n = read(fd, in, sizeof in);
+        if (n < 0) {
+            close(fd);
+            return 2;
+        }
+        for (i = 0; i <= n; ++i) {
+            char ch;
+            if (i == n) {
+                if (n) break;
+                if (!len) goto done;
+                ch = '\n';
+            } else {
+                ch = in[i] & 0x7F;
+            }
+            if (ch == '\r') ch = '\n';
+            if (ch != '\n' && len < sizeof line - 1) {
+                line[len++] = ch;
+                continue;
+            }
+            line[len] = 0;
+            r = add_pattern(line, flags);
+            if (r) {
+                close(fd);
+                return r;
+            }
+            len = 0;
+        }
+        if (!n) break;
+    }
+done:
+    close(fd);
+    return 0;
+}
+
+/* A2-1470: emit a selected line, wrapping every match in bold red
+ * SGR when color is on (GNU grep style). Matches are located with the
+ * same engines line_matches uses; an empty match advances one byte so
+ * the loop always terminates. */
+static void out_match_at(const char *line, unsigned start, unsigned len)
+{
+    out(line + start, len);
+}
+
+static void out_colored(const char *line, unsigned len)
+{
+    unsigned pos = 0;
+    int i;
+    if (!color_on || inv) {
+        out(line, len);
+        return;
+    }
+    for (;;) {
+        unsigned best_start = (unsigned)-1, best_len = 0;
+        for (i = 0; i < npats; ++i) {
+            if (fixed) {
+                const char *pat = fixed_pats[i];
+                unsigned plen = (unsigned)strlen(pat), j;
+                for (j = pos; j + plen <= len; ++j) {
+                    unsigned k = 0;
+                    while (k < plen &&
+                           (icase ? tolower((unsigned char)line[j + k]) ==
+                                    tolower((unsigned char)pat[k])
+                                  : line[j + k] == pat[k]))
+                        ++k;
+                    if (k == plen) {
+                        if (j < best_start) { best_start = j; best_len = plen; }
+                        break;
+                    }
+                }
+            } else {
+                regmatch_t m;
+                if (regexec(&res[i], line + pos, 1, &m, 0) == 0 &&
+                    m.rm_so >= 0 && (unsigned)m.rm_so + pos < best_start) {
+                    best_start = pos + (unsigned)m.rm_so;
+                    best_len = (unsigned)(m.rm_eo - m.rm_so);
+                }
+            }
+        }
+        if (best_start == (unsigned)-1)
+            break;
+        if (best_start > pos)
+            out(line + pos, best_start - pos);
+        out("\033[01;31m", 8);
+        out_match_at(line, best_start, best_len);
+        out("\033[0m", 4);
+        pos = best_start + (best_len ? best_len : 1);
+        if (pos > len)
+            break;
+    }
+    if (pos < len)
+        out(line + pos, len - pos);
+}
+
 static int scan(int fd, const char *name)
 {
     static char in[256], line[256];
     unsigned len = 0;
     unsigned long lineno = 0, c = 0;
     int n, i;
+    int show_name = force_H ? 1 : force_h ? 0 : multi;
+
     for (;;) {
         n = read(fd, in, sizeof in);
         if (n < 0)
@@ -58,12 +243,18 @@ static int scan(int fd, const char *name)
             }
             line[len] = 0;
             ++lineno;
-            if ((regexec(&re, line, 0, 0, 0) == 0) != inv) {
+            if (line_matches(line) != inv) {
                 ++c;
                 if (quiet)
                     return 1;
+                if (list_files) {
+                    out(name, strlen(name));
+                    out("\n", 1);
+                    matches += c;
+                    return 0;
+                }
                 if (!count) {
-                    if (multi) {
+                    if (show_name) {
                         out(name, strlen(name));
                         out(":", 1);
                     }
@@ -71,7 +262,7 @@ static int scan(int fd, const char *name)
                         outnum(lineno);
                         out(":", 1);
                     }
-                    out(line, len);
+                    out_colored(line, len);
                     out("\n", 1);
                 }
             }
@@ -82,7 +273,7 @@ static int scan(int fd, const char *name)
     }
 done:
     if (count) {
-        if (multi) {
+        if (show_name) {
             out(name, strlen(name));
             out(":", 1);
         }
@@ -96,36 +287,91 @@ done:
 int main(int argc, char *argv[])
 {
     int c, flags = REG_NOSUB, e, i, fd, bad = 0;
-    char msg[64];
-    while ((c = getopt(argc, argv, "Eivcnq")) != -1)
+    const char *epats[MAX_PATS];
+    const char *fpats[4];
+    int ne = 0, nf = 0, cmode = COLOR_AUTO, ci;
+
+    /* A2-1470: pull --color[=...] out before getopt (the SDK getopt
+     * has no long options). Removal shifts argv left in place. */
+    for (ci = 1; ci < argc; ci++) {
+        if (strcmp(argv[ci], "--") == 0)
+            break;
+        if (!strncmp(argv[ci], "--color", 7) &&
+            (argv[ci][7] == '\0' || argv[ci][7] == '=')) {
+            int m = color_gate_parse(argv[ci][7] == '=' ? argv[ci] + 8 : (char *)0);
+            int k;
+            if (m < 0) {
+                errs("usage: rgrep [--color[=auto|always|never]] [-EFivcnqlhH] [-e pat] [-f file] [pattern] [file...]\n");
+                return 2;
+            }
+            cmode = m;
+            for (k = ci; k + 1 < argc; k++)
+                argv[k] = argv[k + 1];
+            argc--;
+            ci--;
+        }
+    }
+    color_on = color_gate_on(cmode, isatty(1), getenv("TERM"),
+                             getenv("NO_COLOR") != (char *)0);
+    if (color_on)
+        flags &= ~REG_NOSUB;   /* need match spans for highlighting */
+
+    while ((c = getopt(argc, argv, "EFivcnqlhHe:f:")) != -1)
         switch (c) {
-        case 'E': flags |= REG_EXTENDED; break;
-        case 'i': flags |= REG_ICASE; break;
+        case 'E': flags |= REG_EXTENDED; fixed = 0; break;
+        case 'F': fixed = 1; break;
+        case 'i': flags |= REG_ICASE; icase = 1; break;
         case 'v': inv = 1; break;
         case 'c': count = 1; break;
         case 'n': num = 1; break;
         case 'q': quiet = 1; break;
+        case 'l': list_files = 1; break;
+        case 'h': force_h = 1; force_H = 0; break;
+        case 'H': force_H = 1; force_h = 0; break;
+        case 'e':
+            if (ne < MAX_PATS) epats[ne++] = optarg;
+            break;
+        case 'f':
+            if (nf < 4) fpats[nf++] = optarg;
+            break;
         default:
-            fprintf(stderr, "usage: rgrep [-Eivcnq] pattern [file...]\n");
+            errs("usage: rgrep [-EFivcnqlhH] [-e pat] [-f file] [pattern] [file...]\n");
             return 2;
         }
-    if (optind >= argc) {
-        fprintf(stderr, "usage: rgrep [-Eivcnq] pattern [file...]\n");
-        return 2;
+
+    for (i = 0; i < ne; ++i)
+        if (add_pattern(epats[i], flags))
+            return 2;
+    for (i = 0; i < nf; ++i)
+        if (load_patfile(fpats[i], flags))
+            return 2;
+
+    if (ne == 0 && nf == 0) {
+        if (optind >= argc) {
+            errs("usage: rgrep [-EFivcnqlhH] [-e pat] [-f file] [pattern] [file...]\n");
+            return 2;
+        }
+        if (add_pattern(argv[optind++], flags))
+            return 2;
     }
-    if ((e = regcomp(&re, argv[optind++], flags)) != 0) {
-        regerror(e, &re, msg, sizeof msg);
-        fprintf(stderr, "rgrep: %s\n", msg);
-        return 2;
-    }
+
     multi = argc - optind > 1;
     if (optind == argc) {
         if (scan(0, "(standard input)") > 0)
             return 0;
     } else
         for (i = optind; i < argc; ++i) {
+            if (strcmp(argv[i], "-") == 0) {
+                if (scan(0, "(standard input)") > 0)
+                    return 0;
+                continue;
+            }
             if ((fd = open(argv[i], O_RDONLY)) < 0) {
-                fprintf(stderr, "rgrep: %s: %s\n", argv[i], strerror(errno));
+                errs("rgrep: ");
+                errs(argv[i]);
+                errs(": ");
+                errs(strerror(errno));
+                errs("\n");
                 bad = 1;
                 continue;
             }

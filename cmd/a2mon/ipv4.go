@@ -150,6 +150,7 @@ type ipTiming struct {
 	Packets int     `json:"packets"`
 	P50MS   float64 `json:"p50_ms"`
 	P95MS   float64 `json:"p95_ms"`
+	P99MS   float64 `json:"p99_ms"`
 	MaxMS   float64 `json:"max_ms"`
 	Goodput float64 `json:"payload_bytes_per_second_per_direction"`
 }
@@ -163,7 +164,7 @@ func timing(samples []time.Duration, payload int) ipTiming {
 	q := func(percent int) float64 {
 		return float64(samples[(len(samples)*percent+99)/100-1]) / float64(time.Millisecond)
 	}
-	return ipTiming{Payload: payload, Packets: len(samples), P50MS: q(50), P95MS: q(95), MaxMS: q(100),
+	return ipTiming{Payload: payload, Packets: len(samples), P50MS: q(50), P95MS: q(95), P99MS: q(99), MaxMS: q(100),
 		Goodput: float64(payload*len(samples)) / elapsed.Seconds()}
 }
 

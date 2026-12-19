@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# test-direct-minix.sh -- A2-879: the ProDOS-free maux kernel. HOST only.
+#   1. the file layer (pdos.c) on the host against a real a2minix volume
+#   2. the image: built twice the same, fsck'd
+#   3. in a2emu65: bye/reboot teardown (the glue's dv_reboot), and SSC RTS/CTS
+#      flow control (the kernel's routines)
+#   4. boot, shell commands, boot options and bye in the typing harness
+# SKIPs when the patched maux release volume has not been built
+# (os/maux/build.sh patched).
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+if [ ! -f third_party/src/maux-patched/build/play.po ]; then
+    echo "test-direct-minix: SKIP (run os/maux/build.sh patched first)"
+    exit 0
+fi
+. "$ROOT/scripts/lib/stage-preflight.sh"
+stage_preflight_env "$ROOT" || exit 1
+export PYTHONDONTWRITEBYTECODE=1
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+W="$ROOT/build/direct-test"
+L="$ROOT/toolchains/.install/llvm-mos-repaired/bin"
+TC="$ROOT/toolchains/.install/cc65/bin"
+VR="${A2_VRCPU:-$ROOT/tools/vendor/vrEmu6502/src}"
+rm -rf "$W"
+mkdir -p "$W" build/tools
+
+echo "== direct: the file layer on the host =="
+go build -o build/tools/a2minix ./cmd/a2minix
+A2M="$ROOT/build/tools/a2minix"
+scripts/direct-vfs-src.sh "$W/vfs"
+V="$W/vfs/os/maux/vfs"
+gcc -std=gnu99 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -I "$V" -I os/maux/direct -I os/maux/direct/test -o "$W/pdos_test" os/maux/direct/pdos_test.c \
+    os/maux/direct/pdos.c "$V/minix_rw.c" "$V/minix_ro.c"
+"$A2M" mkfs -2 -n 30 -i 256 -z 4096 "$W/t.minix" >/dev/null
+for d in bin etc tmp mnt home; do "$A2M" mkdir "$W/t.minix" /$d >/dev/null; done
+printf 'hello world\n' >"$W/motd"
+: >"$W/rc"
+head -c 3000 /dev/zero >"$W/sh"
+"$A2M" put "$W/t.minix" "$W/motd" /etc/motd --mode 0644 >/dev/null
+"$A2M" put "$W/t.minix" "$W/rc" /etc/rc --mode 0644 >/dev/null
+"$A2M" put "$W/t.minix" "$W/sh" /bin/sh --mode 0755 --gid 0x800 >/dev/null
+# A2-1391: a second volume for the mount-table tests (unit 2 -> /mnt)
+"$A2M" mkfs -2 -n 30 -i 256 -z 4096 "$W/t2.minix" >/dev/null
+printf 'second volume\n' >"$W/b.txt"
+"$A2M" put "$W/t2.minix" "$W/b.txt" /b.txt --mode 0644 >/dev/null
+"$W/pdos_test" "$W/t.minix" mount "$W/t2.minix"
+for g in "-i 250 -z 20001" "-i 8190 -z 9000" "-i 100 -z 8193" "-i 33 -z 24577"; do
+    # the free counts on bitmaps of other sizes (more map blocks, odd ends)
+    "$A2M" mkfs -2 -n 30 $g "$W/g.minix" >/dev/null
+    "$A2M" mkdir "$W/g.minix" /tmp >/dev/null
+    "$W/pdos_test" "$W/g.minix" count
+done
+"$A2M" fsck "$W/t.minix" >/dev/null
+if command -v fsck.minix >/dev/null; then fsck.minix -f "$W/t.minix" >/dev/null; fi
+
+echo "== direct: image =="
+scripts/build-direct-minix-image.sh --out "$W/direct.hdv" >"$W/build.log" 2>&1 ||
+    { tail -30 "$W/build.log"; exit 1; }
+scripts/build-direct-minix-image.sh --out "$W/again.hdv" >>"$W/build.log" 2>&1
+cmp "$W/direct.hdv" "$W/again.hdv" ||
+    { echo "test-direct-minix: volume not reproducible"; exit 1; }
+echo "  built twice, same bytes"
+
+echo "== direct: the VFS bank's soft stack (A2-906) =="
+python3 -I -B scripts/check-b59-stack.py build/direct/obj/b59.bin.elf \
+    toolchains/.install/llvm-mos-repaired/bin/llvm-objdump 800
+
+echo "== direct: the mount table's Main anchor (A2-1391) =="
+python3 -I -B scripts/check-direct-mount.py
+
+echo "== direct: the VFS bank's assembly helpers =="
+scripts/test-b59-asm.sh
+
+echo "== direct: COPYIN_ENTRY, in the Language Card (a2emu65, A2-909) =="
+python3 -I -B scripts/test-copyin.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt build/direct/obj/copyin.lc
+
+echo "== direct: COPYOUT_ENTRY (a2emu65) =="
+python3 -I -B scripts/test-copyout.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/obj/kbind.inc
+
+echo "== direct: the password hash and /etc/passwd updates (A2-893) =="
+scripts/test-multiuser-host.sh
+
+echo "== direct: bye / reboot teardown =="
+python3 -I -B scripts/check-direct-reboot.py build/direct/obj \
+    build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+
+echo "== direct: SSC RTS/CTS =="
+python3 -I -B scripts/check-direct-serial.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
+echo "== direct: LSEG2, \$D000 below KSEG (a2emu65, A2-964) =="
+python3 -I -B scripts/check-banked-kernel-abi.py
+python3 -I -B scripts/check-direct-lseg2.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
+echo "== direct: Apple LC bank 1 island (A2-1085) =="
+python3 -I -B scripts/check-bank1-map.py
+python3 -I -B scripts/check-banked-kernel-abi.py --self-test
+python3 -I -B scripts/check-direct-bank1.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
+echo "== direct: kernel PTYs (A2-1381) =="
+python3 -I -B scripts/check-direct-pty.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
+echo "== direct: chip-socket OFT dispatch, close and dup (A2-1498) =="
+python3 -I -B scripts/check-direct-ksock-abi.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
+echo "== direct: OFT_* tag uniqueness (A2-1509) =="
+python3 -I -B scripts/check-oft-tags.py
+
+echo "== direct: SYS_KSTAT op 2 batched scan + op 3 capability map (A2-1103/A2-1384) =="
+python3 -I -B scripts/check-direct-kstat-mask.py build/direct/maux/build/MAUXPLAY.SYSTEM \
+    build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
+
+echo "== direct: boot and shell =="
+if [ ! -f "$VR/vrEmu6502.c" ]; then
+    echo "direct boot: SKIP (no vrEmu6502 at $VR)"
+else
+    gcc -std=gnu99 -O2 -Wall -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
+        os/maux/a2boot/test/sim.c "$VR/vrEmu6502.c" 2>"$W/sim.log" ||
+        { cat "$W/sim.log"; exit 1; }
+    "$L/mos-common-clang" -mcpu=mos65c02 -nostdlib -T os/maux/direct/test/sp.ld \
+        -o "$W/sp.bin" os/maux/direct/test/sp.S
+    for v in "cols40|cols=40" "single|single verbose" "quiet|quiet" \
+             "serial|console=serial baud=9600" "timeroff|timer=off nodrv=mouse,ssc"; do
+        scripts/build-direct-minix-image.sh --out "$W/${v%%|*}.hdv" \
+            --cmdline "${v#*|}" >>"$W/build.log" 2>&1
+    done
+    timeout 1800 python3 -I -B scripts/check-direct-boot.py "$W/sim" \
+        "$W/sp.bin" "$W" "$ROOT"
+    # A2-1294: `bye -u N` -- the real bye.bin's argument parsing in
+    # a2emu65, then the chain boot end to end in the typing harness
+    timeout 600 python3 -I -B scripts/check-bye-args.py \
+        build/direct/maux/build/bye.bin
+    timeout 2400 python3 -I -B scripts/check-bye-unit.py "$W/sim" \
+        "$W/sp.bin" "$W" "$W/direct.hdv" "$ROOT" \
+        build/direct/maux/build/MAUXPLAY.SYSTEM \
+        build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+fi
+echo "test-direct-minix: PASS"

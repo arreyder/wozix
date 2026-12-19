@@ -1,0 +1,34 @@
+# A2-926 phase A: baseline + nested msh.  Staged at /root/soak-a2925.msh.
+# The harness runs each phase as its own console command, so the prompt-level
+# measurements that follow a phase (free/ps here, sync/df after the churn) are
+# taken after msh has reaped that phase's children -- the A2-925 lesson.
+# Keep every staged script well under 2 KiB and every loop <=10 iterations.
+log=/root/soak-a2925.log
+echo SOAK-BEGIN
+echo BASE-PB=$(free | grep ProcBanks)
+echo BASE-PS=$(ps | grep -c msh)
+echo BASE-DFB=$(df / | head -2 | tail -1)
+echo BASE-DFI=$(df / | tail -1)
+echo BASE-SSC=$(sscstat | grep serial)
+echo "== baseline free/ps" >> $log
+free >> $log
+ps >> $log
+echo NEST-BEGIN
+msh /root/soak-a2925-n1.msh
+echo N1-RC=$?
+msh -c 'exit 3'
+echo C3-RC=$?
+msh -c 'echo NEST-CMD-OK'
+echo CMD-RC=$?
+export A2925=soakenv
+echo NEST-VAR=$(msh -c 'echo $A2925')
+echo OUTER-ENVC=$(env | wc -l)
+echo NEST-ENVC=$(msh -c 'env | wc -l')
+echo OUTER-PATH=$PATH
+echo NEST-PATH=$(msh -c 'echo $PATH')
+echo OUTER-HOME=$HOME
+echo NEST-HOME=$(msh -c 'echo $HOME')
+echo "== after the nested mshes" >> $log
+free >> $log
+ps >> $log
+echo NEST-DONE

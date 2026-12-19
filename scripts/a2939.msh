@@ -1,0 +1,22 @@
+# A2-939: the DOS 3.3 reader on the unified Direct Minix workstation card.
+# Staged at /root/a2939.msh and run as `msh /root/a2939.msh`.
+# The fixture at /root/fixture.do is a 140 KB DOS-order image with one
+# catalog entry (HELLO, binary, 200 bytes, load $2000); the host's dos33cp
+# produced the listing oracle and the extracted bytes this run is compared
+# against.  dos33cp writes its output file itself (raw), so the extraction is
+# byte-exact and the guest cksum is the plain host cksum.  Kept well under
+# 2 KiB: msh slurps the whole script into its ~9.8 KiB heap (A2-925: 2874 B
+# died with `msh: oom`).
+echo A2939-BOOT-OK
+echo D01
+uname -a
+echo D02
+dos33cp -l /root/fixture.do
+echo D03
+dos33cp -x /root/fixture.do HELLO /tmp/dosfile
+echo EXTRACT-RC=$?
+cksum /tmp/dosfile
+echo D04
+cp /tmp/dosfile /root/dosfile.bin
+ls -l /tmp/dosfile
+echo A2939-DOS-DONE

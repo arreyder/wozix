@@ -23,6 +23,7 @@ import (
 const tcpFixtureBytes = 768
 
 type tcpFixture struct {
+	scale *scaleRecorder
 	stats func() netgw.Stats
 	check func(netgw.Stats) []string
 	stop  func()
@@ -72,8 +73,10 @@ func startTCPFixture(ctx context.Context, o *emu.Options, mode string) (*tcpFixt
 		return startTCPLifecycle(ctx, o)
 	case "restart":
 		return startTCPRestart(ctx, o)
-	case "scale":
-		return startTCPScale(ctx, o)
+	case "scale", "scale-audit":
+		return startTCPScale(ctx, o, mode == "scale-audit")
+	case "a2cc":
+		return startA2CCFixture(ctx, o)
 	default:
 		return nil, fmt.Errorf("unknown TCP fixture mode %q", mode)
 	}
@@ -82,6 +85,11 @@ func startTCPFixture(ctx context.Context, o *emu.Options, mode string) (*tcpFixt
 func configureNetProfile(o *emu.Options) error {
 	if spec := os.Getenv("A2_TIMELINE"); spec != "" {
 		o.Env = append(o.Env, "A2_TIMELINE="+spec)
+		for _, k := range []string{"A2_TIMELINE_BOOT", "A2_TIMELINE_REGISTERS", "A2_TIMELINE_ALL_BANKS", "A2_TIMELINE_SNAPSHOT", "A2_TIMELINE_SNAPSHOT_EVENTS"} {
+			if v := os.Getenv(k); v != "" {
+				o.Env = append(o.Env, k+"="+v)
+			}
+		}
 	}
 	if window := os.Getenv("A2_NET_PROFILE"); window != "" {
 		first, last, ok := strings.Cut(window, ":")
@@ -152,18 +160,73 @@ func startTCPEcho(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 		echo.Close()
 		return nil, err
 	}
-	g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: []netgw.Rule{tcpRule(echo)}}, BufSize: 256, OutSize: 64})
+	var traceMu sync.Mutex
+	var traceBuf strings.Builder
+	traceOn := os.Getenv("A2_TIMELINE") != "" && o.OutDir != ""
+	t0 := time.Now()
+	tracef := func(f string, a ...any) {
+		if !traceOn {
+			return
+		}
+		traceMu.Lock()
+		fmt.Fprintf(&traceBuf, "+%.6fs ", time.Since(t0).Seconds())
+		fmt.Fprintf(&traceBuf, f, a...)
+		traceBuf.WriteByte('\n')
+		traceMu.Unlock()
+	}
+	flushTrace := func() {
+		if !traceOn {
+			return
+		}
+		traceMu.Lock()
+		text := traceBuf.String()
+		traceMu.Unlock()
+		_ = os.WriteFile(filepath.Join(o.OutDir, "netgw.log"), []byte(text), 0o644)
+	}
+	g := netgw.New(netgw.Config{Policy: netgw.Policy{Allow: []netgw.Rule{tcpRule(echo)}}, BufSize: 256, OutSize: 64, Log: tracef})
 	go func() {
 		c, err := l.Accept()
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { c.Close() })
-			g.Serve(c)
+			var rw io.ReadWriteCloser = c
+			if traceOn {
+				rw = &wireTraceConn{ReadWriteCloser: c, logf: tracef}
+			}
+			g.Serve(rw)
+			flushTrace()
 			stop()
 		}
 	}()
 	useSerialFixture(o, l)
 	o.Keys = strings.ReplaceAll(o.Keys, "@ECHO@", tcpURL(echo))
-	return &tcpFixture{stats: g.Stats, check: checkTCPEchoStats, stop: func() { l.Close(); g.Close(); echo.Close() }}, nil
+	return &tcpFixture{stats: g.Stats, check: func(s netgw.Stats) []string { flushTrace(); return checkTCPEchoStats(s) }, stop: func() { l.Close(); g.Close(); echo.Close(); flushTrace() }}, nil
+}
+
+type wireTraceConn struct {
+	io.ReadWriteCloser
+	logf func(string, ...any)
+}
+
+func (w *wireTraceConn) Read(p []byte) (int, error) {
+	n, err := w.ReadWriteCloser.Read(p)
+	if n > 0 {
+		w.logf("wire<-apple (%dB): % x", n, p[:n])
+	}
+	if err != nil {
+		w.logf("wire<-apple err: %v", err)
+	}
+	return n, err
+}
+
+func (w *wireTraceConn) Write(p []byte) (int, error) {
+	n, err := w.ReadWriteCloser.Write(p)
+	if n > 0 {
+		w.logf("wire->apple (%dB): % x", n, p[:n])
+	}
+	if err != nil {
+		w.logf("wire->apple err: %v", err)
+	}
+	return n, err
 }
 
 func checkTCPEcho(r *emu.Result) []string {
@@ -172,11 +235,71 @@ func checkTCPEcho(r *emu.Result) []string {
 		return []string{err.Error()}
 	}
 	bad := checkNetFiles(r, map[string][]byte{"TMP/ONE": data[:tcpFixtureBytes], "TMP/TWO": data[:tcpFixtureBytes]})
-	stats := regexp.MustCompile(`SSC: \d+ IRQs, 0 overruns, 0 drops`)
-	if len(stats.FindAllString(r.ScreenText(), -1)) != 2 {
-		bad = append(bad, "both TCP clients must report zero SSC overruns and ring drops")
-	}
+	bad = append(bad, checkTCPClientLogs(readTCPClientLogs(r))...)
 	return append(bad, checkBsort(r)...)
+}
+
+// The two TCP clients run concurrently and write their verbose summaries to
+// stderr. On the shared console those writes interleave mid-line ("0 dro" +
+// the other client's text), so a contiguous-string match on the screen
+// falsely failed runs where both transfers were clean (A2-374). The case
+// therefore redirects each client's stdout and stderr to its own file and
+// the check reads those files: one summary per client, never interleaved.
+var tcpClientLogPaths = []string{"TMP/LOG1", "TMP/LOG2"}
+
+var (
+	tcpStatsLine = regexp.MustCompile(`(?m)^anc: tx (\d+) rx (\d+), (\d+) ticks, (\d+) frames$`)
+	tcpSSCLine   = regexp.MustCompile(`(?m)^SSC: (\d+) IRQs, (\d+) overruns, (\d+) drops$`)
+	tcpFailLine  = regexp.MustCompile(`(?m)^anc: .*\(status \d+\)$`)
+)
+
+func readTCPClientLogs(r *emu.Result) map[string]string {
+	logs := map[string]string{}
+	data, err := os.ReadFile(filepath.Join(r.OutDir, "disk.hdv"))
+	if err != nil {
+		return logs
+	}
+	disk := &prodos.Image{Data: data}
+	files, err := disk.Walk()
+	if err != nil {
+		return logs
+	}
+	for _, path := range tcpClientLogPaths {
+		if text, ok := readDiskText(disk, files, path); ok {
+			logs[path] = text
+		}
+	}
+	return logs
+}
+
+// checkTCPClientLogs fails closed: each client log must exist, hold exactly
+// one well-formed transfer summary and one SSC counter line with zero
+// overruns and zero ring drops, and no error line. A truncated, duplicated
+// or garbled line is a failure, never a pass.
+func checkTCPClientLogs(logs map[string]string) []string {
+	var bad []string
+	for _, path := range tcpClientLogPaths {
+		text, ok := logs[path]
+		if !ok {
+			bad = append(bad, path+" was not written")
+			continue
+		}
+		if m := tcpFailLine.FindString(text); m != "" {
+			bad = append(bad, fmt.Sprintf("%s: client failed: %q", path, m))
+		}
+		if n := len(tcpStatsLine.FindAllString(text, -1)); n != 1 {
+			bad = append(bad, fmt.Sprintf("%s: want exactly one transfer summary, found %d", path, n))
+		}
+		ssc := tcpSSCLine.FindAllStringSubmatch(text, -1)
+		if len(ssc) != 1 {
+			bad = append(bad, fmt.Sprintf("%s: want exactly one SSC counter line, found %d", path, len(ssc)))
+			continue
+		}
+		if ssc[0][2] != "0" || ssc[0][3] != "0" {
+			bad = append(bad, fmt.Sprintf("%s: SSC reports %s overruns, %s drops (want 0, 0)", path, ssc[0][2], ssc[0][3]))
+		}
+	}
+	return bad
 }
 
 type tickProbe struct {
@@ -237,6 +360,7 @@ func checkTCPMessage(message string) func(*emu.Result) []string {
 // a peer that sends a binary prefix then resets, and a closed TCP port.
 func startTCPLifecycle(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	var holdClosed atomic.Int32
+	var resetTrigger, resetSent atomic.Int32
 	hold, err := tcpListen(func(c *net.TCPConn) {
 		if _, err := io.Copy(io.Discard, c); err == nil {
 			holdClosed.Add(1)
@@ -248,7 +372,10 @@ func startTCPLifecycle(ctx context.Context, o *emu.Options) (*tcpFixture, error)
 	reset, err := tcpListen(func(c *net.TCPConn) {
 		var trigger [1]byte
 		if _, err := io.ReadFull(c, trigger[:]); err == nil {
-			c.Write([]byte{0, 0x7E, 0xFF, 0x16, 0x13})
+			resetTrigger.Store(int32(trigger[0]))
+			if n, err := c.Write([]byte{0, 0x7E, 0xFF, 0x16, 0x13}); err == nil {
+				resetSent.Store(int32(n))
+			}
 			time.Sleep(250 * time.Millisecond)
 			c.SetLinger(0)
 		}
@@ -289,10 +416,14 @@ func startTCPLifecycle(ctx context.Context, o *emu.Options) (*tcpFixture, error)
 	return &tcpFixture{
 		stats: g.Stats, stop: func() { l.Close(); g.Close(); reset.Close(); hold.Close() },
 		check: func(s netgw.Stats) []string {
+			var bad []string
 			if s.Active != 0 || s.IdleClosed != 1 || s.BytesToApple != 5 || s.BytesFromApple != 1 || holdClosed.Load() != 5 {
-				return []string{fmt.Sprintf("lifecycle counters differ (hold sockets closed %d): %+v", holdClosed.Load(), s)}
+				bad = append(bad, fmt.Sprintf("lifecycle counters differ (hold sockets closed %d): %+v", holdClosed.Load(), s))
 			}
-			return nil
+			if trigger, sent := resetTrigger.Load(), resetSent.Load(); trigger != '!' || sent != 5 {
+				bad = append(bad, fmt.Sprintf("reset peer saw trigger %#02x and sent %d bytes, want '!' and 5 bytes", trigger, sent))
+			}
+			return bad
 		},
 	}, nil
 }
@@ -303,18 +434,20 @@ func startTCPRestart(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	if _, err := os.Stat(p("build", "tools", "a2netgw")); err != nil {
 		return nil, fmt.Errorf("build a2netgw before the restart test: %w", err)
 	}
-	var triggered atomic.Bool
+	var triggerByte atomic.Int32
 	crash, err := tcpListen(func(c *net.TCPConn) {
 		var trigger [1]byte
 		if _, err := io.ReadFull(c, trigger[:]); err == nil {
-			triggered.Store(true)
+			// Encode presence independently of the byte's value.
+			triggerByte.Store(int32(trigger[0]) + 1)
 			io.Copy(io.Discard, c)
 		}
 	})
 	if err != nil {
 		return nil, err
 	}
-	echo, err := tcpListen(func(c *net.TCPConn) { io.Copy(c, c) })
+	var replacementPeer scaleRecorder
+	echo, err := tcpListen(replacementPeer.echo)
 	if err != nil {
 		crash.Close()
 		return nil, err
@@ -382,7 +515,7 @@ func startTCPRestart(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 				// first read. Cut the worker before the credit-paced reply.
 				if worker == first {
 					for _, b := range buf[:n] {
-						if f, _ := decoder.Feed(b); f != nil && f.Cmd == netgw.CmdRead && triggered.Load() {
+						if f, _ := decoder.Feed(b); f != nil && f.Cmd == netgw.CmdRead && triggerByte.Load() != 0 {
 							killOnce.Do(func() { close(cut) })
 						}
 					}
@@ -399,10 +532,14 @@ func startTCPRestart(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	return &tcpFixture{
 		stop: func() { cancel(); l.Close(); crash.Close(); echo.Close() },
 		check: func(netgw.Stats) []string {
+			var bad []string
 			if !killed.Load() || !restarted.Load() {
-				return []string{"the gateway worker was not killed and replaced"}
+				bad = append(bad, "the gateway worker was not killed and replaced")
 			}
-			return nil
+			if trigger := triggerByte.Load() - 1; trigger != '!' {
+				bad = append(bad, fmt.Sprintf("pre-restart peer saw trigger %d, want %d ('!')", trigger, '!'))
+			}
+			return append(bad, checkReplacementEcho(replacementPeer.snapshot().Peers)...)
 		},
 	}, nil
 }
@@ -443,12 +580,28 @@ func startGatewayProcess(ctx context.Context, wire io.Writer, peers ...net.Liste
 	return &gatewayProcess{proc: cmd, input: in, done: done}, nil
 }
 
-func startTCPScale(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
+func startTCPScale(ctx context.Context, o *emu.Options, record bool) (*tcpFixture, error) {
+	var audit *scaleRecorder
+	if record {
+		audit = &scaleRecorder{}
+		if spec := os.Getenv("A2_TIMELINE"); spec != "" {
+			o.Env = append(o.Env, "A2_TIMELINE="+spec, "A2_TIMELINE_BOOT=1", "A2_TIMELINE_ALL_BANKS=1", "A2_TIMELINE_REGISTERS=1")
+		}
+	}
 	release := make(chan struct{})
 	echo, err := tcpListen(func(c *net.TCPConn) {
+		if audit != nil {
+			audit.mu.Lock()
+			audit.PeerAccepted++
+			audit.mu.Unlock()
+		}
 		select {
 		case <-release:
-			io.Copy(c, c)
+			if audit != nil {
+				audit.echo(c)
+			} else {
+				io.Copy(c, c)
+			}
 		case <-ctx.Done():
 		}
 	})
@@ -465,7 +618,11 @@ func startTCPScale(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 		c, err := l.Accept()
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { c.Close() })
-			g.Serve(c)
+			if audit != nil {
+				g.Serve(&scaleSerial{ReadWriteCloser: c, audit: audit})
+			} else {
+				g.Serve(c)
+			}
 			stop()
 		}
 	}()
@@ -487,7 +644,7 @@ func startTCPScale(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 	useSerialFixture(o, l)
 	o.Keys = strings.ReplaceAll(o.Keys, "@SCALE@", strconv.Itoa(tcpRule(echo).Ports[0]))
 	return &tcpFixture{
-		stats: g.Stats, stop: func() { l.Close(); g.Close(); echo.Close() },
+		scale: audit, stats: g.Stats, stop: func() { l.Close(); g.Close(); echo.Close() },
 		check: func(s netgw.Stats) []string {
 			if s.MaxActive != 8 || s.NoBuffers != 1 || s.Active != 0 || s.Opens != 9 || s.BytesToApple != 9 || s.BytesFromApple != 9 {
 				return []string{fmt.Sprintf("TCP scale counters differ: %+v", s)}
@@ -495,4 +652,16 @@ func startTCPScale(ctx context.Context, o *emu.Options) (*tcpFixture, error) {
 			return nil
 		},
 	}, nil
+}
+
+// An echo successfully written to the replacement peer socket establishes the
+// peer-side exchange and FIN. It cannot attest to the guest's final read.
+func checkReplacementEcho(peers []scalePeer) []string {
+	if len(peers) == 1 {
+		r := peers[0]
+		if r.Prefix == "52" && r.ReceivedBytes == 1 && r.EchoedBytes == 1 && r.EOF && r.Error == "" {
+			return nil
+		}
+	}
+	return []string{fmt.Sprintf("post-restart peer must receive and echo exactly 'R' and see EOF: %+v", peers)}
 }

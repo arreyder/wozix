@@ -1,0 +1,42 @@
+# A2-926 phase B: 50x Minix churn.  Staged at /root/soak-a2925-p2.msh.
+# Every count is `ls <dir> | wc -l`: msh caps a command at MAX_ARGS=24, so a
+# glob over 50 files is silently truncated (the A2-925 `CHURN-CREATED=23`).
+# The five creation chunks each run ten iterations in their own fresh heap
+# (a 50-iteration loop in one heap dies with `msh: oom` around iteration 30).
+log=/root/soak-a2925.log
+mkdir /tmp/soak
+echo CHURN-BEGIN
+msh /root/soak-a2925-p20.msh
+echo P20-RC=$?
+msh /root/soak-a2925-p21.msh
+echo P21-RC=$?
+msh /root/soak-a2925-p22.msh
+echo P22-RC=$?
+msh /root/soak-a2925-p23.msh
+echo P23-RC=$?
+msh /root/soak-a2925-p24.msh
+echo P24-RC=$?
+echo CHURN-CREATED=$(ls /tmp/soak | wc -l)
+mkdir /tmp/soak/sub
+mv /tmp/soak/f[0-9] /tmp/soak/sub/
+mv /tmp/soak/f1[0-9] /tmp/soak/sub/
+mv /tmp/soak/f2[0-9] /tmp/soak/sub/
+mv /tmp/soak/f3[0-9] /tmp/soak/sub/
+mv /tmp/soak/f4[0-9] /tmp/soak/sub/
+mv /tmp/soak/sub/f0 /tmp/soak/sub/renamed0
+echo CHURN-RENAMED=$(ls /tmp/soak/sub | wc -l)
+mkdir /tmp/soak/dir1
+cp -r /tmp/soak/sub /tmp/soak/dir1/copy
+echo CHURN-COPIED=$(ls /tmp/soak/dir1/copy | wc -l)
+echo "== churn cksums (50 files + the rename, host-verified)" >> $log
+cksum /tmp/soak/sub/f[0-9] >> $log
+cksum /tmp/soak/sub/f1[0-9] >> $log
+cksum /tmp/soak/sub/f2[0-9] >> $log
+cksum /tmp/soak/sub/f3[0-9] >> $log
+cksum /tmp/soak/sub/f4[0-9] >> $log
+cksum /tmp/soak/sub/renamed0 >> $log
+echo CHURN-LEFT=$(ls /tmp/soak | wc -l)
+rm -rf /tmp/soak
+echo CHURN-DONE
+echo CHURN-AFTER-DFB=$(df / | head -2 | tail -1)
+echo CHURN-AFTER-DFI=$(df / | tail -1)

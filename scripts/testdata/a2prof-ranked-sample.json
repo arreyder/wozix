@@ -1,0 +1,31 @@
+{
+  "cpu_model": "65C02",
+  "window": {"first_cycle": 1000, "last_cycle": 21000},
+  "cycles": 10000,
+  "instructions": 1000,
+  "by_class": {},
+  "by_context": {},
+  "functions": [
+    {"name": "smc_target", "flat_cycles": 10000, "cum_cycles": 10000,
+     "flat_insns": 1000, "calls": 2},
+    {"name": "other", "flat_cycles": 5, "cum_cycles": 5,
+     "flat_insns": 5, "calls": 1}
+  ],
+  "opcodes": [],
+  "min_sp": "$01F0",
+  "stack_bytes_used_from_ff": 15,
+  "interrupts": 0,
+  "interrupt_entry_cycles": 0,
+  "interrupt_masked_cycles": 0,
+  "max_interrupt_masked_run_cycles": 0,
+  "brk": 0,
+  "returns_above_window": 0,
+  "stack_jump_returns": 0,
+  "stack_page_switches": 0,
+  "discontinuities": 0,
+  "ramworks_bank_switches": [],
+  "io_accesses": {},
+  "zero_page": {"addresses_used": 0, "watched": false},
+  "memory_watched": false,
+  "notes": ["synthetic A2-1443 fixture: ranked functions only, no per-PC cycles"]
+}

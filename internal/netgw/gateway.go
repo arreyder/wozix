@@ -31,6 +31,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -74,15 +75,33 @@ const (
 	CmdShutdown = 'D'
 	CmdPoll     = 'P'
 	CmdStats    = 'T'
+	// CmdSendU sends one fire-and-forget UDP datagram (N13 remote syslog).
+	// Payload: "host:port" NUL datagram-bytes, total bounded by MaxPayload.
+	CmdSendU = 'U'
+	// CmdListen / CmdAccept are the inbound TCP listener foundation for
+	// M6 inetd/telnetd; both fail closed unless Config.AllowListen is set.
+	CmdListen = 'L'
+	CmdAccept = 'A'
+	// CmdPing is a fail-closed reachability/RTT probe (M6 ping); it dials
+	// only when Config.AllowPing is set.
+	CmdPing = 'G'
+	// CmdResolve resolves one hostname (A2-650, for the maux host(1)
+	// client). Payload: the name. Reply: StSuccess + "address\x00..." (up to
+	// MaxPayload), or a fail status when the lookup fails.
+	// Unprivileged: a plain name lookup (no dial), so no Allow gate and no
+	// capability bit; fail-closed on any lookup failure.
+	CmdResolve = 'N'
 )
 
 // Capability bits reported by HELLO (and by the Apple-side library).
 const (
-	CapTCP   = 1 << 0
-	CapHTTP  = 1 << 1
-	CapHTTPS = 1 << 2 // TLS terminated and verified by the gateway
-	CapPoll  = 1 << 3
-	CapHalf  = 1 << 4 // shutdown(SHUT_WR)
+	CapTCP    = 1 << 0
+	CapHTTP   = 1 << 1
+	CapHTTPS  = 1 << 2 // TLS terminated and verified by the gateway
+	CapPoll   = 1 << 3
+	CapHalf   = 1 << 4 // shutdown(SHUT_WR)
+	CapListen = 1 << 6 // CmdListen/CmdAccept (only when AllowListen)
+	CapPing   = 1 << 7 // CmdPing (only when AllowPing)
 )
 
 // MaxRead is the most data one READ reply carries (2 bytes of status+flags
@@ -123,8 +142,31 @@ type Config struct {
 	IdleTimeout  time.Duration // close a connection nobody asked about for this long (120s)
 	DialTimeout  time.Duration // (10s)
 	WriteTimeout time.Duration // bound a stalled remote TCP write (30s)
-	RootCAs      *x509.CertPool
-	Log          func(string, ...any)
+	// MaxCredit bounds how many reply-byte credits a paused or idle client may
+	// bank before they are dropped. 1 matches the SDK's strict window=1 pacing
+	// (A2-479: the 6551 shift register is wire-clocked, so any contiguous burst
+	// > 1 can overrun across a kernel SEI stretch); configurable for tests.
+	MaxCredit int
+	RootCAs   *x509.CertPool
+	Log       func(string, ...any)
+
+	// Inbound listeners (CmdListen/CmdAccept). Fail closed: no listener
+	// can be opened unless AllowListen is set.
+	AllowListen bool   // default false
+	ListenBind  string // bind address; default "127.0.0.1" (loopback only)
+	ListenMax   int    // max concurrent listeners; default 4 when <= 0
+	// ListenTCP can supply a prebound TCP socket. Nil uses net.Listen.
+	ListenTCP func(address string) (net.Listener, error)
+
+	// Reachability probe (CmdPing). Fail closed: no ping unless AllowPing.
+	AllowPing   bool          // default false
+	PingTimeout time.Duration // per-probe budget; default 2s when <= 0
+	// PingProbe is an optional hook (tests / a different probe); nil uses the
+	// default unprivileged TCP-connect RTT probe.
+	PingProbe func(ctx context.Context, target string) (uint16, error)
+	// ICMPProbe is an optional hook (tests) for the bare-host ICMP probe; nil
+	// uses the default unprivileged IPv4 ICMP Echo (SOCK_DGRAM/IPPROTO_ICMP).
+	ICMPProbe func(ctx context.Context, ip string) (uint16, error)
 }
 
 func (c *Config) defaults() {
@@ -149,12 +191,25 @@ func (c *Config) defaults() {
 	if c.WriteTimeout == 0 {
 		c.WriteTimeout = 30 * time.Second
 	}
+	if c.MaxCredit == 0 {
+		c.MaxCredit = 1
+	}
+	if c.ListenBind == "" {
+		c.ListenBind = "127.0.0.1"
+	}
+	if c.ListenMax <= 0 {
+		c.ListenMax = 4
+	}
+	if c.PingTimeout <= 0 {
+		c.PingTimeout = 2 * time.Second
+	}
 }
 
 // Stats are cumulative counters plus the current connection count.
 type Stats struct {
 	Requests, Replays, BadFrames, Opens, Denied, IdleClosed, Resets uint64
 	BytesToApple, BytesFromApple                                    uint64
+	Credits, ReplyBytes, PendingUnsent                              uint64
 	Active                                                          int
 	MaxActive                                                       int
 	MaxRxBuffered, MaxTxBuffered                                    uint64
@@ -187,23 +242,28 @@ type conn struct {
 
 // Gateway serves the serial network protocol.
 type Gateway struct {
-	requestMu sync.Mutex // serialize transactions with restart and shutdown
-	cfg       Config
-	client    *http.Client
-	dial      func(ctx context.Context, network, addr string) (net.Conn, error)
-	mu        sync.Mutex
-	epoch     uint32
-	sessions  map[byte]*session
-	conns     map[byte]*conn
-	next      byte
-	stats     Stats
-	downTill  time.Time
-	stop      chan struct{}
-	closed    bool
-	toApple   atomic.Uint64
-	fromApp   atomic.Uint64
-	maxRx     atomic.Uint64
-	maxTx     atomic.Uint64
+	requestMu  sync.Mutex // serialize transactions with restart and shutdown
+	cfg        Config
+	client     *http.Client
+	dial       func(ctx context.Context, network, addr string) (net.Conn, error)
+	mu         sync.Mutex
+	epoch      uint32
+	sessions   map[byte]*session
+	conns      map[byte]*conn
+	listeners  map[byte]*listener
+	next       byte
+	stats      Stats
+	downTill   time.Time
+	stop       chan struct{}
+	closed     bool
+	toApple    atomic.Uint64
+	fromApp    atomic.Uint64
+	credits    atomic.Uint64
+	replyBytes atomic.Uint64
+	unsent     atomic.Uint64
+	inFlight   atomic.Uint64
+	maxRx      atomic.Uint64
+	maxTx      atomic.Uint64
 }
 
 // New starts a gateway (and its idle reaper; Close stops it).
@@ -213,7 +273,8 @@ func New(cfg Config) *Gateway {
 	for i := range cfg.Policy.Allow {
 		cfg.Policy.Allow[i].Ports = slices.Clone(cfg.Policy.Allow[i].Ports)
 	}
-	g := &Gateway{cfg: cfg, sessions: map[byte]*session{}, conns: map[byte]*conn{}, stop: make(chan struct{})}
+	g := &Gateway{cfg: cfg, sessions: map[byte]*session{}, conns: map[byte]*conn{},
+		listeners: map[byte]*listener{}, stop: make(chan struct{})}
 	g.dial = cfg.Policy.Dialer(cfg.DialTimeout, nil)
 	tr := &http.Transport{
 		DialContext:            g.dial,
@@ -287,6 +348,7 @@ func (g *Gateway) Restart() {
 func (g *Gateway) restart() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.closeListenersLocked()
 	for _, c := range g.conns {
 		g.closeLocked(c)
 	}
@@ -313,6 +375,8 @@ func (g *Gateway) Stats() Stats {
 	s := g.stats
 	s.Active = len(g.conns)
 	s.BytesToApple, s.BytesFromApple = g.toApple.Load(), g.fromApp.Load()
+	s.Credits, s.ReplyBytes = g.credits.Load(), g.replyBytes.Load()
+	s.PendingUnsent = g.unsent.Load() + g.inFlight.Load()
 	s.MaxRxBuffered, s.MaxTxBuffered = g.maxRx.Load(), g.maxTx.Load()
 	return s
 }
@@ -386,15 +450,29 @@ func (g *Gateway) handle(req *Frame) Frame {
 	if req.Cmd == CmdHello {
 		// A HELLO from a pid means any earlier process with that pid is
 		// gone (maux reuses a pid only after its owner was reaped), so its
-		// connections are orphans: close them.
+		// connections AND listeners are orphans: close them. Reaping the
+		// listeners lets a restarted inetd rebind its well-known port
+		// immediately (no EADDRINUSE) and stops a leaked listener from
+		// wedging ListenMax.
 		for _, c := range g.conns {
 			if c.pid == req.Pid {
 				g.closeLocked(c)
 			}
 		}
+		for _, l := range g.listeners {
+			if l.pid == req.Pid {
+				g.closeListenerLocked(l)
+			}
+		}
 		g.sessions[req.Pid] = &session{}
 		g.mu.Unlock()
 		caps := CapTCP | CapHTTP | CapHTTPS | CapPoll | CapHalf
+		if g.cfg.AllowListen {
+			caps |= CapListen
+		}
+		if g.cfg.AllowPing {
+			caps |= CapPing
+		}
 		return reply(req, StSuccess, Version, MaxRead, byte(g.cfg.MaxConns), byte(g.cfg.MaxPerPid), byte(caps), byte(caps>>8))
 	}
 	s := g.sessions[req.Pid]
@@ -447,6 +525,31 @@ func (g *Gateway) exec(req *Frame) Frame {
 	case CmdStats:
 		s := g.Stats()
 		return reply(req, StSuccess, byte(s.Active), byte(s.Opens), byte(s.Opens>>8), byte(s.Replays), byte(s.Replays>>8), byte(s.Denied), byte(s.IdleClosed))
+	case CmdListen:
+		st, id, port := g.listen(req.Pid, p)
+		if st != StSuccess {
+			return reply(req, st)
+		}
+		return reply(req, StSuccess, id, byte(port), byte(port>>8))
+	case CmdAccept:
+		st, id := g.accept(req.Pid, req.Conn)
+		return reply(req, st, id)
+	case CmdClose:
+		if g.closeListener(req.Pid, req.Conn) {
+			return reply(req, StSuccess)
+		}
+		c := g.owned(req)
+		if c == nil {
+			return reply(req, StNotConnected)
+		}
+		g.mu.Lock()
+		g.closeLocked(c)
+		g.mu.Unlock()
+		return reply(req, StSuccess)
+	case CmdPing:
+		return reply(req, g.ping(p)...)
+	case CmdResolve:
+		return reply(req, g.resolve(p)...)
 	case CmdPoll:
 		if len(p) >= MaxPayload {
 			return reply(req, StInvalidCommand)
@@ -456,17 +559,14 @@ func (g *Gateway) exec(req *Frame) Frame {
 			out = append(out, g.pollOne(req.Pid, id))
 		}
 		return reply(req, out...)
+	case CmdSendU:
+		return reply(req, g.sendUDP(p))
 	}
 	c := g.owned(req)
 	if c == nil {
 		return reply(req, StNotConnected)
 	}
 	switch req.Cmd {
-	case CmdClose:
-		g.mu.Lock()
-		g.closeLocked(c)
-		g.mu.Unlock()
-		return reply(req, StSuccess)
 	case CmdStatus:
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -543,6 +643,17 @@ func (g *Gateway) exec(req *Frame) Frame {
 
 func (g *Gateway) pollOne(pid, id byte) byte {
 	g.mu.Lock()
+	if l := g.listeners[id]; l != nil {
+		if l.pid != pid {
+			g.mu.Unlock()
+			return PollNval
+		}
+		g.mu.Unlock()
+		if len(l.ch) > 0 {
+			return PollIn // an inbound connection is queued for CmdAccept
+		}
+		return 0
+	}
 	c := g.conns[id]
 	g.mu.Unlock()
 	if c == nil || c.pid != pid {
@@ -632,17 +743,7 @@ func (g *Gateway) open(pid byte, spec string) (byte, byte) {
 		g.stats.NoBuffers++
 		return StNoBuffers, 0
 	}
-	id := g.next
-	for {
-		id++
-		if id == 0 {
-			id = 1
-		}
-		if g.conns[id] == nil {
-			break
-		}
-	}
-	g.next = id
+	id := g.allocIDLocked()
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &conn{id: id, pid: pid, tcp: scheme == "tcp", cancel: cancel, last: time.Now()}
 	c.cond = sync.NewCond(&c.mu)
@@ -687,6 +788,52 @@ func errCode(err error) byte {
 		return StSocketTimeout
 	}
 	return StGeneral
+}
+
+// sendUDP implements CmdSendU: one fire-and-forget UDP datagram (N13
+// remote syslog). Payload is "host:port" NUL datagram-bytes; both parts are
+// required and the whole frame is already bounded by MaxPayload. The payload
+// is sent with a single Write (one Write is one datagram on the wire; a
+// second Write would be a second datagram, so partial writes are errors,
+// never retried). Dialing goes through the policy Dialer like TCP, and
+// errors map through errCode like every other opcode. No sessions, no
+// credits, no stats changes: existing TCP opcodes are untouched.
+func (g *Gateway) sendUDP(p []byte) byte {
+	i := bytes.IndexByte(p, 0)
+	if i <= 0 || i+1 >= len(p) {
+		return StInvalidDevspec
+	}
+	host, ps, err := net.SplitHostPort(string(p[:i]))
+	if err != nil || host == "" {
+		return StInvalidDevspec
+	}
+	port, err := strconv.Atoi(ps)
+	if err != nil || port < 1 || port > 65535 {
+		return StInvalidDevspec
+	}
+	msg := p[i+1:]
+	to := g.cfg.DialTimeout
+	if to <= 0 {
+		to = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), to)
+	defer cancel()
+	c, err := g.dial(ctx, "udp", net.JoinHostPort(host, ps))
+	if err != nil {
+		return errCode(err)
+	}
+	defer c.Close()
+	if wd := g.cfg.WriteTimeout; wd > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(wd))
+	}
+	n, err := c.Write(msg)
+	if err != nil {
+		return errCode(err)
+	}
+	if n != len(msg) {
+		return StGeneral
+	}
+	return StSuccess
 }
 
 func httpCode(code int) byte {
@@ -799,7 +946,14 @@ func (g *Gateway) runHTTP(ctx context.Context, c *conn, u string) {
 	c.mu.Lock()
 	c.state = StateOpen
 	c.mu.Unlock()
-	g.pump(c, resp.Body)
+	// A2-680: the guest sees the raw HTTP response, exactly as a FujiNet N:
+	// read would. Go's client consumed the real status line and headers, so
+	// rebuild them from resp (httpget parses the head to learn the status).
+	var head bytes.Buffer
+	fmt.Fprintf(&head, "HTTP/1.0 %s\r\n", resp.Status)
+	_ = resp.Header.Write(&head)
+	head.WriteString("\r\n")
+	g.pump(c, io.MultiReader(bytes.NewReader(head.Bytes()), resp.Body))
 }
 
 func (g *Gateway) runTCP(ctx context.Context, c *conn, addr string) {
@@ -813,6 +967,12 @@ func (g *Gateway) runTCP(ctx context.Context, c *conn, addr string) {
 		c.fail(errCode(err))
 		return
 	}
+	g.serveConn(c, rc)
+}
+
+// serveConn drives an established net.Conn (freshly dialed by runTCP or
+// accepted by a listener) through the shared read/write/poll machinery.
+func (g *Gateway) serveConn(c *conn, rc net.Conn) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -875,40 +1035,515 @@ func (g *Gateway) Serve(rw io.ReadWriteCloser) error {
 	defer rw.Close()
 	reader := bufio.NewReader(rw)
 	var pending []byte
+	var pendingReq *Frame
+	var pendingLen, txCredits, txWritten int
 	var generation uint32
-	var paused, credit bool
-	dec := &Decoder{Flow: func(xon bool) { paused = !xon }}
+	var paused bool
+	var creditCount int // P14: replies are released one byte per credit byte
+	defer func() {
+		if len(pending) > 0 {
+			g.unsent.Add(uint64(len(pending)))
+			g.inFlight.Store(0)
+			if pendingReq != nil {
+				g.logf("serve close unsent: pid %d seq %d cmd %c conn %d sent %d/%d unsent %d credits %d paused %v",
+					pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, len(pending), txCredits, paused)
+			}
+		}
+	}()
+	dec := &Decoder{Flow: func(xon bool) {
+		paused = !xon
+		g.logf("serve flow: xon=%v pending=%d", xon, len(pending))
+	}}
 	for {
 		b, err := reader.ReadByte()
 		if err != nil {
 			return err
 		}
 		if b == Credit {
-			credit = true
+			g.credits.Add(1)
+			txCredits++
+			if creditCount < g.cfg.MaxCredit {
+				creditCount++
+			}
 		} else if f, err := dec.Feed(b); err != nil {
 			g.mu.Lock()
 			g.stats.BadFrames++
 			g.mu.Unlock()
+			g.logf("serve bad frame byte=%02x", b)
 		} else if f != nil {
-			pending, paused, credit = nil, false, false
+			if len(pending) > 0 {
+				g.unsent.Add(uint64(len(pending)))
+				if pendingReq != nil {
+					g.logf("serve superseded: pid %d seq %d cmd %c conn %d sent %d/%d unsent %d credits %d paused %v -> by pid %d seq %d cmd %c conn %d",
+						pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, len(pending), txCredits, paused,
+						f.Pid, f.Seq, f.Cmd, f.Conn)
+				}
+			}
+			// P14 (A2-479): drop any banked credits on EVERY new request, so an
+			// unconsumed trailing credit from an odd-length reply frame can never
+			// leak a premature byte into the next reply before the guest enters
+			// receive_frame().
+			creditCount = 0
+			pending, pendingReq, pendingLen, txCredits, txWritten = nil, nil, 0, 0, 0
+			paused = false
+			g.inFlight.Store(0)
 			if r, ok := g.Handle(f); ok {
 				pending = Encode(r)
+				reqCopy := *f
+				pendingReq = &reqCopy
+				pendingLen = len(pending)
 				generation = r.Epoch
+				g.inFlight.Store(uint64(len(pending)))
+				g.logf("serve req: pid %d seq %d cmd %c conn %d reply_len %d status %d",
+					f.Pid, f.Seq, f.Cmd, f.Conn, pendingLen, r.Payload[0])
 			}
 		}
-		if credit && !paused && len(pending) > 0 {
+		// P14 counter gate: each $16 credit releases exactly one reply byte (the
+		// old boolean collapsed a burst of credits arriving while paused or idle
+		// down to a single send). Bounded by MaxCredit and dropped on supersede.
+		for creditCount > 0 && !paused && len(pending) > 0 {
 			g.mu.Lock()
 			stale := generation != g.epoch
 			g.mu.Unlock()
 			if stale {
+				g.unsent.Add(uint64(len(pending)))
 				pending = nil
-				continue
+				g.inFlight.Store(0)
+				creditCount = 0
+				break
 			}
-			if _, err := rw.Write(pending[:1]); err != nil {
+			n := creditCount
+			if n > len(pending) {
+				n = len(pending)
+			}
+			written, err := rw.Write(pending[:n])
+			if err != nil {
 				return err
 			}
-			pending = pending[1:]
-			credit = false
+			if written <= 0 || written > n {
+				return io.ErrShortWrite
+			}
+			g.replyBytes.Add(uint64(written))
+			txWritten += written
+			pending = pending[written:]
+			creditCount -= written
+			g.inFlight.Store(uint64(len(pending)))
+			if len(pending) == 0 && pendingReq != nil {
+				g.logf("serve done: pid %d seq %d cmd %c conn %d sent %d/%d credits %d",
+					pendingReq.Pid, pendingReq.Seq, pendingReq.Cmd, pendingReq.Conn, txWritten, pendingLen, txCredits)
+			}
 		}
 	}
+}
+
+// ---- inbound TCP listeners (CmdListen/CmdAccept) -------------------------
+
+// listener is an open inbound TCP listener owned by one pid. Accepted
+// connections queue on ch (bounded by ListenMax) until CmdAccept promotes
+// one into a normal conn slot.
+type listener struct {
+	id     byte
+	pid    byte
+	ln     net.Listener
+	ch     chan net.Conn
+	cancel context.CancelFunc
+}
+
+// allocIDLocked reserves a connection/listener id free in both tables.
+// Caller holds g.mu.
+func (g *Gateway) allocIDLocked() byte {
+	id := g.next
+	for {
+		id++
+		if id == 0 {
+			id = 1
+		}
+		if g.conns[id] == nil && g.listeners[id] == nil {
+			break
+		}
+	}
+	g.next = id
+	return id
+}
+
+func drainListener(l *listener) {
+	for {
+		select {
+		case rc := <-l.ch:
+			rc.Close()
+		default:
+			return
+		}
+	}
+}
+
+func (g *Gateway) runListen(ctx context.Context, l *listener) {
+	for {
+		rc, err := l.ln.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case l.ch <- rc:
+		case <-ctx.Done():
+			rc.Close()
+			return
+		default:
+			rc.Close() // queue full: refuse rather than block the acceptor
+		}
+	}
+}
+
+// listen opens a TCP listener bound to cfg.ListenBind and returns
+// (status, listenerID, actualPort). port 0 asks the OS for an ephemeral port.
+func (g *Gateway) listen(pid byte, p []byte) (byte, byte, int) {
+	if !g.cfg.AllowListen {
+		return StAccessDenied, 0, 0
+	}
+	if len(p) != 2 {
+		return StInvalidDevspec, 0, 0
+	}
+	port := int(binary.LittleEndian.Uint16(p))
+	g.mu.Lock()
+	if len(g.listeners) >= g.cfg.ListenMax {
+		g.mu.Unlock()
+		return StNoBuffers, 0, 0
+	}
+	g.mu.Unlock()
+	address := net.JoinHostPort(g.cfg.ListenBind, strconv.Itoa(port))
+	listen := g.cfg.ListenTCP
+	if listen == nil {
+		listen = func(address string) (net.Listener, error) { return net.Listen("tcp", address) }
+	}
+	ln, err := listen(address)
+	if err != nil {
+		return errCode(err), 0, 0
+	}
+	g.mu.Lock()
+	if len(g.listeners) >= g.cfg.ListenMax {
+		g.mu.Unlock()
+		ln.Close()
+		return StNoBuffers, 0, 0
+	}
+	id := g.allocIDLocked()
+	ctx, cancel := context.WithCancel(context.Background())
+	l := &listener{id: id, pid: pid, ln: ln, ch: make(chan net.Conn, g.cfg.ListenMax), cancel: cancel}
+	g.listeners[id] = l
+	g.mu.Unlock()
+	go g.runListen(ctx, l)
+	actual := 0
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+		actual = ta.Port
+	}
+	g.logf("pid %d: listener %d on %s:%d", pid, id, g.cfg.ListenBind, actual)
+	return StSuccess, id, actual
+}
+
+// accept promotes one queued listener connection into a normal conn slot
+// (reusing serveConn). Non-blocking: (StSuccess, 0) means "nothing queued".
+func (g *Gateway) accept(pid, lid byte) (byte, byte) {
+	g.mu.Lock()
+	l := g.listeners[lid]
+	if l == nil || l.pid != pid {
+		g.mu.Unlock()
+		return StNotConnected, 0
+	}
+	g.mu.Unlock()
+	select {
+	case rc := <-l.ch:
+		g.mu.Lock()
+		if len(g.conns) >= g.cfg.MaxConns {
+			g.mu.Unlock()
+			rc.Close()
+			return StNoBuffers, 0
+		}
+		id := g.allocIDLocked()
+		_, cancel := context.WithCancel(context.Background())
+		c := &conn{id: id, pid: pid, tcp: true, cancel: cancel, last: time.Now()}
+		c.cond = sync.NewCond(&c.mu)
+		g.conns[id] = c
+		g.stats.Opens++
+		if len(g.conns) > g.stats.MaxActive {
+			g.stats.MaxActive = len(g.conns)
+		}
+		g.mu.Unlock()
+		go g.serveConn(c, rc)
+		g.logf("pid %d: listener %d accepted conn %d", pid, lid, id)
+		return StSuccess, id
+	default:
+		return StSuccess, 0
+	}
+}
+
+// closeListener tears down listener lid (owned by pid) and any queued
+// sockets. Returns false when lid is not a listener owned by pid, so the
+// caller falls back to the normal conn-close path.
+// closeListenerLocked tears one listener down: cancel the acceptor goroutine,
+// close the socket and drain any queued sockets. Caller holds g.mu.
+func (g *Gateway) closeListenerLocked(l *listener) {
+	delete(g.listeners, l.id)
+	l.cancel()
+	l.ln.Close()
+	drainListener(l)
+}
+
+func (g *Gateway) closeListener(pid, lid byte) bool {
+	g.mu.Lock()
+	l := g.listeners[lid]
+	if l == nil || l.pid != pid {
+		g.mu.Unlock()
+		return false
+	}
+	g.closeListenerLocked(l)
+	g.mu.Unlock()
+	return true
+}
+
+// closeListenersLocked tears down every listener (restart/Close/CmdHello
+// orphan reap). Caller holds g.mu.
+func (g *Gateway) closeListenersLocked() {
+	for _, l := range g.listeners {
+		g.closeListenerLocked(l)
+	}
+}
+
+// ---- reachability probe (CmdPing) ----------------------------------------
+
+// ping answers a fail-closed reachability/RTT probe.
+//
+// An explicit ASCII "host:port" is an unprivileged TCP connect (immediately
+// closed) with PingTimeout as the budget. A bare "host" (no port) is an
+// unprivileged IPv4 ICMP Echo Request/Reply: Linux admits
+// SOCK_DGRAM/IPPROTO_ICMP to any process whose group is inside
+// net.ipv4.ping_group_range, so this needs no root.
+//
+// Reply is [StSuccess, rttLo, rttHi] for a TCP probe and
+// [StSuccess, rttLo, rttHi, ip0, ip1, ip2, ip3] for ICMP (the first three
+// bytes stay backward compatible with older 3-byte parsers), or a single
+// status byte on failure.
+func (g *Gateway) ping(p []byte) []byte {
+	if !g.cfg.AllowPing {
+		return []byte{StAccessDenied}
+	}
+	if len(p) < 1 || len(p) > MaxPayload-1 {
+		return []byte{StInvalidDevspec}
+	}
+	for _, b := range p {
+		if b <= ' ' || b == 0x7F { // no whitespace/control in the spec
+			return []byte{StInvalidDevspec}
+		}
+	}
+	target := string(p)
+
+	// A colon that separates a host and a port keeps the TCP-connect probe.
+	if host, ps, err := net.SplitHostPort(target); err == nil {
+		if host == "" || ps == "" {
+			return []byte{StInvalidDevspec}
+		}
+		return g.pingTCP(host, ps, target)
+	}
+	// A colon that is not a valid host:port (and is not an IPv6 literal we
+	// probe) is malformed; ICMP here is IPv4 only.
+	if strings.Contains(target, ":") {
+		return []byte{StInvalidDevspec}
+	}
+	return g.pingICMP(target)
+}
+
+// pingTCP is the explicit-port probe: an unprivileged connect, closed at once.
+func (g *Gateway) pingTCP(host, ps, target string) []byte {
+	port, err := strconv.Atoi(ps)
+	if err != nil || port < 1 || port > 65535 {
+		return []byte{StInvalidDevspec}
+	}
+	if !g.cfg.Policy.MayAllow(host, port) {
+		g.mu.Lock()
+		g.stats.Denied++
+		g.mu.Unlock()
+		return []byte{StAccessDenied}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.PingTimeout)
+	defer cancel()
+
+	if g.cfg.PingProbe != nil {
+		ms, err := g.cfg.PingProbe(ctx, target)
+		if err != nil {
+			return []byte{errCode(err)}
+		}
+		return []byte{StSuccess, byte(ms), byte(ms >> 8)}
+	}
+
+	start := time.Now()
+	c, err := g.dial(ctx, "tcp", net.JoinHostPort(host, ps))
+	if err != nil {
+		return []byte{errCode(err)}
+	}
+	c.Close()
+	ms := uint16(time.Since(start) / time.Millisecond)
+	return []byte{StSuccess, byte(ms), byte(ms >> 8)}
+}
+
+// pingICMP is the bare-host probe: resolve to IPv4 and send a real ICMP Echo.
+func (g *Gateway) pingICMP(host string) []byte {
+	// Cheap pre-check before resolving. Port 80 stands in for "any port": a
+	// rule with no Ports matches every port, so a bare CIDR such as
+	// 0.0.0.0/0 admits ICMP. A host rule also passes here.
+	if !g.cfg.Policy.MayAllow(host, 80) {
+		g.mu.Lock()
+		g.stats.Denied++
+		g.mu.Unlock()
+		return []byte{StAccessDenied}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.PingTimeout)
+	defer cancel()
+
+	ip, err := resolveIPv4(ctx, host)
+	if err != nil {
+		return []byte{errCode(err)}
+	}
+	// The resolved address must be allowed too: a host rule admits a name
+	// only while it resolves to a public address (DNS-rebinding protection).
+	if !g.cfg.Policy.AllowAddr(host, ip, 80) {
+		g.mu.Lock()
+		g.stats.Denied++
+		g.mu.Unlock()
+		return []byte{StAccessDenied}
+	}
+
+	var ms uint16
+	if g.cfg.ICMPProbe != nil {
+		ms, err = g.cfg.ICMPProbe(ctx, ip.String())
+	} else {
+		ms, err = icmpEcho(ctx, ip)
+	}
+	if err != nil {
+		return []byte{errCode(err)}
+	}
+	b := ip.As4()
+	return []byte{StSuccess, byte(ms), byte(ms >> 8), b[0], b[1], b[2], b[3]}
+}
+
+// resolveIPv4 turns a host name or literal into one IPv4 address.
+func resolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
+	if a, err := netip.ParseAddr(host); err == nil {
+		if a.Is4() {
+			return a, nil
+		}
+		if a.Is4In6() {
+			return a.Unmap(), nil
+		}
+		return netip.Addr{}, fmt.Errorf("%s: no IPv4 address", host)
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	for _, a := range ips {
+		if a.Is4() {
+			return a, nil
+		}
+	}
+	return netip.Addr{}, fmt.Errorf("%s: no IPv4 address", host)
+}
+
+// icmpEcho sends one unprivileged IPv4 ICMP Echo Request and waits for the
+// matching Echo Reply, returning the RTT in milliseconds. The SOCK_DGRAM
+// IPPROTO_ICMP socket is the "ping socket" Linux grants any process in
+// net.ipv4.ping_group_range; the kernel owns the identifier.
+func icmpEcho(ctx context.Context, a netip.Addr) (uint16, error) {
+	ip4 := a.As4()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_ICMP)
+	if err != nil {
+		return 0, err
+	}
+	defer syscall.Close(fd)
+	sa := &syscall.SockaddrInet4{Addr: ip4}
+	pkt := makeICMPEcho(uint16(os.Getpid()&0xFFFF), 1)
+	start := time.Now()
+	if err := syscall.Sendto(fd, pkt, 0, sa); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 1500)
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			remain := time.Until(dl)
+			if remain <= 0 {
+				return 0, context.DeadlineExceeded
+			}
+			tv := syscall.NsecToTimeval(remain.Nanoseconds())
+			_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+		}
+		n, from, err := syscall.Recvfrom(fd, buf, 0)
+		if err != nil {
+			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK || err == syscall.EINTR {
+				continue
+			}
+			return 0, err
+		}
+		if fa, ok := from.(*syscall.SockaddrInet4); !ok || fa.Addr != ip4 {
+			continue
+		}
+		if n >= 8 && buf[0] == 0 && buf[1] == 0 { // Echo Reply
+			return uint16(time.Since(start) / time.Millisecond), nil
+		}
+	}
+}
+
+// makeICMPEcho builds an 8-byte ICMP Echo Request header plus a small payload,
+// checksum included.
+func makeICMPEcho(id, seq uint16) []byte {
+	p := make([]byte, 16)
+	p[0] = 8 // Echo Request
+	binary.BigEndian.PutUint16(p[4:6], id)
+	binary.BigEndian.PutUint16(p[6:8], seq)
+	copy(p[8:], "a2netgw\x00")
+	binary.BigEndian.PutUint16(p[2:4], icmpChecksum(p))
+	return p
+}
+
+// icmpChecksum is the RFC 1071 Internet checksum over b.
+func icmpChecksum(b []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(b[i])<<8 | uint32(b[i+1])
+	}
+	if len(b)%2 == 1 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+// resolve answers CmdResolve: the payload is a hostname, the reply is the
+// resolved addresses, NUL-separated, bounded by MaxPayload. It is a plain,
+// unprivileged name lookup (no dial, no capability bit): it holds no
+// connection state and takes no option beyond the gateway's own resolver,
+// so unlike CmdPing it needs no Allow gate. Failures -- including a name
+// with no addresses -- return StServerGeneral, fail-closed.
+func (g *Gateway) resolve(p []byte) []byte {
+	name := strings.TrimSpace(string(p))
+	if name == "" || len(name) > 255 {
+		return []byte{StInvalidCommand}
+	}
+	addrs, err := net.LookupHost(name)
+	if err != nil || len(addrs) == 0 {
+		return []byte{StServerGeneral}
+	}
+	out := make([]byte, 0, MaxPayload)
+	for _, a := range addrs {
+		if len(out)+len(a)+1 > MaxPayload {
+			break
+		}
+		out = append(out, a...)
+		out = append(out, 0)
+	}
+	if len(out) == 0 {
+		return []byte{StServerGeneral}
+	}
+	return append([]byte{StSuccess}, out...)
 }

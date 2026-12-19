@@ -1,0 +1,97 @@
+/* pdos.h -- ProDOS 8 MLI calls served from a Minix v2 file system (A2-879).
+ *
+ * The direct-boot kernel has no ProDOS. Its file code still speaks the MLI
+ * ($BF00: JSR, command, parameter-list pointer), so this layer implements
+ * those calls natively on minix_ro/minix_rw. Paths are Minix paths from "/";
+ * there is no volume name. Files are Minix inodes; a ProDOS refnum is an
+ * index into the table here.
+ *
+ * Differences from ProDOS that callers can see:
+ *  - SET_MARK past EOF is allowed (POSIX lseek); a later WRITE leaves a hole.
+ *  - a directory reads as synthesized ProDOS directory blocks; names are
+ *    verbatim (each entry's case word is marked valid with no bits set) and
+ *    cut at 15 characters.
+ *  - there is no clock: SET_FILE_INFO and CREATE do not write dates.
+ *  - aux_type is the inode's group id (the a2minix convention); file_type is
+ *    $0F for a directory, $06 for an executable file, else $04.
+ */
+#ifndef PDOS_H
+#define PDOS_H
+
+#include <stdint.h>
+#include "minix_rw.h"
+#include "mount_core.h"
+
+#define PD_MAXFD 8
+#define PD_PATH_MAX 64          /* ProDOS pathname length */
+
+#define PD_MOUNT 0xF0           /* private: parms = 6 bytes (u24 device blocks,
+                                 * +4 the $54 VFS bank, +5 the $53 tmpfs
+                                 * bank or $FF); on a successful mount
+                                 * parms+6..10 get the boot log facts --
+                                 * inodes u16 LE, VFS bank, tmpfs bank and
+                                 * the clean flag (A2-1385) */
+/* A2-1391: the SYS_VROOT MOUNT/UMOUNT/MNTROW calls the kernel forwards to
+ * the Bank-59 mount table. The parmlist is the 4-byte SYS_VROOT block
+ * {op, path/out pointer(2), unit/arg} -- op 1 mounts, op 2 unmounts, op 6
+ * copies the MXM_SLOTS unit bytes to the pointer. */
+#define PD_MMOUNT 0xF1
+#define PD_UMOUNT 0xF2
+#define PD_MNTLST 0xF3
+/* private: the kernel's SETATTR syscall (octal chmod, chown): parms = count 6,
+ * path, mask (1 mode, 2 uid, 4 gid, 8 mtime), mode, uid, gid, mtime (u32) */
+#define PD_SETATTR 0xD8
+/* private: hard link (parms = count 2, old path, new path) and statfs
+ * (count 2, path, address for the 24-byte block: total, free, inodes, free
+ * inodes as u32, block size, state as u16, first data zone u32) */
+#define PD_LINK    0xDA
+#define PD_STATFS  0xDB
+#define PD_STATFS_LEN 28        /* mx_statfs_t (A2-726); 24 before A2-1391,
+                                 * which dropped the reserved root identity */
+/* PD_SETATTR with this as its whole mask is not a file: it sets the clock to
+ * mtime (root only; the path is not looked at), the kernel passing it on as it
+ * does any other. PD_MOUNT answers E_DIRTY (0xDD) when the volume was not
+ * clean. */
+#define PD_SA_CLOCK 0x80
+/* ... and this alone is a sync: flush everything and write VALID back (anyone). */
+#define PD_SA_SYNC  0x40
+
+typedef struct {
+    uint16_t ino;               /* 0 = free */
+    uint16_t nfiles;            /* directories: entries */
+    uint32_t pos;
+    uint8_t flags;              /* PD_F_* */
+    uint8_t mnt;                /* which mount table slot the inode is on */
+} pd_fd_t;
+
+/* A2-1402: cur/mnt/mounted/slot come FIRST so their offsets do not move
+ * with MX_CACHE_SLOTS (the 65C02 mount helpers address them absolutely). */
+typedef struct {
+    uint8_t cur;                /* 0: table slot pd.fs holds now (0xFF = none) */
+    uint8_t mnt[MXM_SLOTS];     /* 1: units, 0 root, 1 /mnt, 2 /home; 0 = off */
+    uint8_t mounted;            /* 4 */
+    uint8_t slot;               /* 5: boot slot, for ON_LINE */
+    mx_fs_t fs;                 /* 6 */
+    pd_fd_t fd[PD_MAXFD];
+    char prefix[PD_PATH_MAX + 2];       /* "/.../", always ends in '/' */
+} pd_t;
+
+/* The one instance: absolute addressing is far smaller 6502 code than a
+ * pointer passed around. */
+extern pd_t pd;
+
+/* Main memory, supplied by the caller (the bank stubs, or a test). Return
+ * nonzero for an address that may not be touched. */
+int pd_cin(void *dst, uint16_t src, uint16_t len);
+int pd_cout(uint16_t dst, const void *src, uint16_t len);
+
+void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn);
+
+/* Who makes the next calls: pid, uid and gid (A2-893). uid 0 is root. */
+void pd_who(uint8_t pid, uint16_t uid, uint8_t gid);
+
+/* One MLI call: parms is the Main address of the parameter list. Returns the
+ * ProDOS error code, 0 for success. */
+uint8_t pd_call(uint8_t cmd, uint16_t parms);
+
+#endif /* PDOS_H */

@@ -1,0 +1,190 @@
+A2-890: the free count, the directory scan and the name copy in assembly
+
+mx_count_free, mx_dir_scan's entry loop, mx_readdir's name copy and mx_copy64
+are now calls into os/maux/direct/b59asm.s (mx_count_free, mx_dirfind,
+mx_namecpy, mx_copy): the compiled C of these needed 3-5 times the room
+(mx_count_free alone was 521 bytes: the compiler spills a dozen values across
+its three calls). The host builds keep the C of mx_count_free and the C
+references of the other two (b59ref.h); test-b59-asm.sh runs the assembly
+under mos-sim against the references and a fake cache. A gap is opened once per
+64 bytes of bitmap and once per zone of directory (the in-cache directory walk
+of 0007 had none). mx_dir_step, which the write path walks directories with,
+reads from the cached zone as well, so mx_read has no caller left in the direct
+build and the linker drops its 1.2 KB.
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -2,6 +2,16 @@
+ #include <stddef.h>
+ #include "minix_ro.h"
+ 
++/* A2-890: hot loops in assembly (os/maux/direct/b59asm.s); the host builds keep
++ * C versions (the free count below, b59ref.h for the others). */
++#ifdef __mos__
++int mx_count_free(mx_fs_t *fs, uint32_t map_zone0, uint32_t nbits, uint32_t *out);
++int mx_dirfind(const uint8_t *zone, unsigned first, unsigned end, const uint8_t *name, uint8_t nlen);
++uint8_t mx_namecpy(char *dst, const uint8_t *src);
++#else
++#include "b59ref.h"
++#endif
++
+ __attribute__((weak)) void mx_irq_gap(void) {}
+ 
+ /* Zero p[from..to) with an interrupt gap before every MX_GAP_BYTES. */
+@@ -21,13 +31,7 @@
+  * inode on the 6502; this is about half). */
+ void mx_copy64(void *dst, const void *src)
+ {
+-    uint8_t *o = (uint8_t *)dst;
+-    const uint8_t *q = (const uint8_t *)src;
+-    uint8_t k = 8;
+-    while (k--) {
+-        *o++ = *q++; *o++ = *q++; *o++ = *q++; *o++ = *q++;
+-        *o++ = *q++; *o++ = *q++; *o++ = *q++; *o++ = *q++;
+-    }
++    mx_copy(dst, src, 64);
+ }
+ 
+ /* Variable-length twin of mx_copy64 (A2-725): the read/write data paths
+@@ -266,6 +270,7 @@
+  * map_zone0 (A2-726). Bit n lives at byte (n>>3), bit (n&7) of bitmap
+  * zone (n>>13) — the rw_bit_alloc layout. mx_irq_gap() every 64 bits,
+  * as in the allocators, bounds the masked stretch. */
++#ifndef __mos__
+ static __attribute__((noinline)) int mx_count_free(mx_fs_t *fs, uint32_t map_zone0, uint32_t nbits,
+                          uint32_t *out)
+ {
+@@ -296,6 +301,7 @@
+     *out = count;
+     return MX_OK;
+ }
++#endif
+ 
+ static uint32_t mx_bitmap_max(uint32_t total, uint32_t bits)
+ {
+@@ -593,7 +599,8 @@
+ 
+ /* A2-888: the cached zone holding byte pos of dir (0 for a hole), so the
+  * directory walks read entries in place, not through mx_read's copy. */
+-static int mx_dir_zone(mx_fs_t *fs, const mx_inode_t *dir, uint32_t pos, const uint8_t **zp)
++static __attribute__((noinline)) int mx_dir_zone(mx_fs_t *fs, const mx_inode_t *dir, uint32_t pos,
++                                                const uint8_t **zp)
+ {
+     uint32_t z;
+ 
+@@ -612,10 +619,10 @@
+ {
+     if (!fs || !dir || !pos || !out)
+         return MX_EINVAL;
++    mx_irq_gap();
+     while (*pos <= dir->size && dir->size - *pos >= MX_DIRENT_SIZE) {
+         const uint8_t *raw;
+         uint16_t ino;
+-        uint8_t i, n;
+         if (mx_dir_zone(fs, dir, *pos, &raw) != MX_OK)
+             return MX_EIO;
+         if (raw)
+@@ -626,14 +633,7 @@
+         ino = rd16(raw);
+         if (ino == 0)
+             continue;
+-        n = 0;
+-        for (i = 0; i < MX_NAME_MAX; ++i) {
+-            if (raw[2 + i] == 0)
+-                break;
+-            out->name[n++] = (char)raw[2 + i];
+-        }
+-        out->name[n] = '\0';
+-        out->name_len = n;
++        out->name_len = mx_namecpy(out->name, raw + 2);
+         out->ino = ino;
+         return 1;
+     }
+@@ -644,12 +644,19 @@
+  * RW insert/remove/rename paths (A2-572 size reduction). */
+ int mx_dir_step(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, uint8_t *raw)
+ {
+-    int32_t r;
++    const uint8_t *zone;
++    unsigned k;
+     if (!(*pos <= dir->size && dir->size - *pos >= MX_DIRENT_SIZE))
+         return 0;
+-    r = mx_read(fs, dir, *pos, raw, MX_DIRENT_SIZE);
+-    if (r != (int32_t)MX_DIRENT_SIZE)
+-        return r < 0 ? (int)r : MX_EIO;
++    mx_irq_gap();
++    if (mx_dir_zone(fs, dir, *pos, &zone) != MX_OK)
++        return MX_EIO;
++    if (zone) {
++        mx_copy(raw, zone + (unsigned)(*pos % MX_ZONE_SIZE), MX_DIRENT_SIZE);
++    } else {
++        for (k = 0; k < MX_DIRENT_SIZE; ++k)
++            raw[k] = 0;                         /* a hole holds no entries */
++    }
+     *pos += MX_DIRENT_SIZE;
+     return 1;
+ }
+@@ -657,43 +664,30 @@
+ int mx_dir_scan(mx_fs_t *fs, const mx_inode_t *dir, const char *name, unsigned nlen,
+                 uint32_t *pos_out, uint16_t *ino_out)
+ {
+-    uint32_t pos = 0;
+-    const uint8_t *zone = (const uint8_t *)0;
+-    unsigned inz = MX_ZONE_SIZE;                /* entry offset in zone; zone is stale at 1024 */
+-    for (;;) {
+-        const uint8_t *raw;
+-        uint16_t ino;
+-        if (!(pos <= dir->size && dir->size - pos >= MX_DIRENT_SIZE))
+-            return MX_ENOENT;
+-        if (inz >= MX_ZONE_SIZE) {              /* next zone: look it up once */
+-            if (mx_dir_zone(fs, dir, pos, &zone) != MX_OK)
+-                return MX_EIO;
+-            inz = 0;
+-        }
+-        raw = zone ? zone + inz : (const uint8_t *)0;
+-        inz += MX_DIRENT_SIZE;
+-        pos += MX_DIRENT_SIZE;
+-        if (!raw)
++    uint32_t zbase;
++
++    for (zbase = 0; dir->size >= zbase + MX_DIRENT_SIZE; zbase += MX_ZONE_SIZE) {
++        const uint8_t *zone;
++        uint32_t left = dir->size - zbase;
++        unsigned end = left > MX_ZONE_SIZE ? MX_ZONE_SIZE : (unsigned)left;
++        int off;
++
++        if (mx_dir_zone(fs, dir, zbase, &zone) != MX_OK)
++            return MX_EIO;
++        if (!zone)
+             continue;                           /* a hole holds no entries */
+-        ino = rd16(raw);
+-        if (ino != 0) {
+-            uint8_t n = 0, i;
+-            int eq;
+-            while (n < MX_NAME_MAX && raw[2 + n])
+-                ++n;
+-            eq = (n == nlen);
+-            if (eq)
+-                for (i = 0; i < nlen; ++i)
+-                    if (raw[2 + i] != (uint8_t)name[i]) { eq = 0; break; }
+-            if (eq) {
+-                if (pos_out)
+-                    *pos_out = pos - MX_DIRENT_SIZE;
+-                if (ino_out)
+-                    *ino_out = ino;
+-                return MX_OK;
+-            }
++        mx_irq_gap();
++        end &= ~(MX_DIRENT_SIZE - 1u);          /* whole entries only */
++        off = mx_dirfind(zone, 0, end, (const uint8_t *)name, (uint8_t)nlen);
++        if (off >= 0) {
++            if (pos_out)
++                *pos_out = zbase + (unsigned)off;
++            if (ino_out)
++                *ino_out = rd16(zone + off);
++            return MX_OK;
+         }
+     }
++    return MX_ENOENT;
+ }
+ 
+ /* A2-614 proposal: always inline (one hardware-stack frame less, 6 B, on the

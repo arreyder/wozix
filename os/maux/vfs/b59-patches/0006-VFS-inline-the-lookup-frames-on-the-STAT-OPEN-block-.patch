@@ -1,0 +1,52 @@
+From 6fe409d0787c971d427db2f776fc29612b8a3061 Mon Sep 17 00:00:00 2001
+From: Agent 3 <agent-3@wozix.invalid>
+Date: Tue, 8 Dec 2026 09:25:59 -0600
+Subject: [PATCH] VFS: inline the lookup frames on the STAT/OPEN block-read
+ path (A2-622)
+
+---
+ os/maux/vfs/minix_ro.c | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/os/maux/vfs/minix_ro.c b/os/maux/vfs/minix_ro.c
+index 79e0daf..2ca3be8 100644
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -444,8 +444,20 @@ int mx_dir_scan(mx_fs_t *fs, const mx_inode_t *dir, const char *name, unsigned n
+     uint32_t pos = 0;
+     uint8_t raw[MX_DIRENT_SIZE];
+     int32_t r;
+-    while ((r = mx_dir_step(fs, dir, &pos, raw)) == 1) {
+-        uint16_t ino = rd16(raw);
++    for (;;) {
++        uint16_t ino;
++        /* A2-614 proposal: mx_dir_step inlined here (3 B of stack less). */
++        if (!(pos <= dir->size && dir->size - pos >= MX_DIRENT_SIZE)) {
++            r = 0;
++            break;
++        }
++        r = mx_read(fs, dir, pos, raw, MX_DIRENT_SIZE);
++        if (r != (int32_t)MX_DIRENT_SIZE) {
++            r = r < 0 ? r : MX_EIO;
++            break;
++        }
++        pos += MX_DIRENT_SIZE;
++        ino = rd16(raw);
+         if (ino != 0) {
+             uint8_t n = 0, i;
+             int eq;
+@@ -469,7 +481,10 @@ int mx_dir_scan(mx_fs_t *fs, const mx_inode_t *dir, const char *name, unsigned n
+     return MX_ENOENT;
+ }
+ 
+-static int mx_dir_lookup(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
++/* A2-614 proposal: always inline (one hardware-stack frame less, 6 B, on the
++ * lookup -> block-read path that the SmartPort firmware IRQ lands in). */
++static inline __attribute__((always_inline))
++int mx_dir_lookup(mx_fs_t *fs, const mx_inode_t *dir, const char *name,
+                          unsigned nlen, uint16_t *ino_out, mx_inode_t *inode_out)
+ {
+     uint16_t ino = 0;
+-- 
+2.53.0
+

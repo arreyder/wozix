@@ -1,0 +1,5 @@
+# A2-925 nested level 2: run by level 1; runs level 3.
+echo NEST-LEVEL-2
+msh /root/soak-a2925-n3.msh
+echo N3-RC=$?
+echo NEST-LEVEL-2-DONE

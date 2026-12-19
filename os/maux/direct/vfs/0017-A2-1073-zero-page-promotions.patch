@@ -1,0 +1,56 @@
+A2-1073: promote Bank-59 VFS state to zero page
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -187,7 +187,20 @@
+ /* Shared fetch behind mx_cache_get/_mut (A2-725): identical walk and
+  * eviction; mut additionally marks the slot dirty so mx_flush writes
+  * it back. Returns the 1 KiB slot data or NULL. */
+-uint8_t mx_lookup_dirty;
++/* A2-1073 wave 2: zero-page promotions (a2zp-advisor). The direct b59 ZP
++ * region starts at $A0 (outside SmartPort's $60-$9F clobber zone); the bank's
++ * ZP is not zeroed at load, so only state written before it is read moves.
++ * mx_uid is written by pd_who before the first request that reads it, and
++ * mx_lookup_dirty is self-healing (a garbage value only costs one drop_lookup).
++ * mx_gid stays in RAM: pd_cout copies from &mx_gid, and the b59_copy_* hooks
++ * require $0200 <= p <= $C000. clang-only so host builds are unchanged. */
++#if defined(__clang__)
++#define MXZP __attribute__((section(".zp.bss")))
++#else
++#define MXZP
++#endif
++
++MXZP uint8_t mx_lookup_dirty;
+ 
+ static uint8_t *mx_cache_fetch(mx_fs_t *fs, uint32_t zone, uint8_t mut)
+ {
+@@ -666,8 +679,8 @@
+     return 1;
+ }
+ 
+-uint16_t mx_uid;
+-uint16_t mx_gid;
++MXZP uint16_t mx_uid;
++uint16_t mx_gid;    /* copy source: stays RAM (A2-1073) */
+ 
+ __attribute__((noinline)) uint8_t mx_perm(const mx_inode_t *in, uint8_t want)
+ {
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -52,7 +52,15 @@
+  * top byte 0 = none: the times of a new or changed inode stay as they were).
+  * rw_touch stamps from byte `from` of the inode: 12 atime, mtime and ctime
+  * (new), 16 mtime and ctime (written), 20 ctime alone. */
+-uint32_t mx_now;
++/* A2-1073: mx_now is written by pdos clock_now() before any rw_touch read;
++ * clang-only so host builds are unchanged. */
++#if defined(__clang__)
++#define MXZP __attribute__((section(".zp.bss")))
++#else
++#define MXZP
++#endif
++
++MXZP uint32_t mx_now;
+ 
+ static __attribute__((noinline)) void rw_touch(mx_inode_t *in, uint8_t from)
+ {

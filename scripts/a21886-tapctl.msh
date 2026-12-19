@@ -1,0 +1,8 @@
+echo A21886-BEGIN > /root/a21886-smoke.log
+/bin/a2tapctl status >> /root/a21886-smoke.log
+echo rc=$? >> /root/a21886-smoke.log
+/bin/a2tapctl -h >> /root/a21886-smoke.log
+echo rc=$? >> /root/a21886-smoke.log
+/bin/a2tapctl -s 9 status >> /root/a21886-smoke.log
+echo rc=$? >> /root/a21886-smoke.log
+echo A21886-DONE >> /root/a21886-smoke.log

@@ -42,15 +42,28 @@ networking qualification baseline.
 | FTDI 16 ms and 1 ms latency | The TCP baseline used the observed 16 ms setting. Future comparisons must restore it after the test. |
 | Transient Applesoft character loss | Bootstrap requires exact echoes and verifies uploaded RAM. A failed echo stops provisioning. |
 
-## Proposed integration sequence
+## Integration outcome
+
+The isolated branch `integration/ssc-native-tcp` uses the
+networking checkpoint `cee138d` and the SSC handoff `4ed0d58`.
+The memory conflict was resolved in the linker layout and
+foreground dispatch contract. The combined image passed physical
+19200 packet tests, 115200 streaming tests and interleaving of
+TCP, IP datagram staging and streamed WRITE at 115200. The host
+drains queued serial bytes before switching baud and leaves the
+adapter at its existing latency setting. The FTDI 1 ms A/B and
+RFC 1144 remain separate experiments. Retain the original
+9600 recovery image and both independently buildable images.
+[Layout and evidence](../hardware/ssc-native-memory.md)
+
+## Integration sequence and follow-up
 
 1. Record exact branch tips, firmware hashes and hardware owner.
    Reproduce both test suites independently. Run the two qualified
    recovery-image hash gates. Retain direct wire captures and raw
    19200 Linux traffic as the comparison set.
-2. Extract the FTDI latency lifecycle as an optional host transport
-   component first. Share the device-wide physical lease, keep its
-   original adapter setting and restore it after closing the port.
+2. For a future FTDI latency experiment, share the device-wide
+   physical lease and preserve the original adapter setting.
    Exercise normal exit, signals and crash recovery before enabling
    it for network sessions. Measure 16 ms and 1 ms at 19200 using
    the same packet sizes and curl fixture.

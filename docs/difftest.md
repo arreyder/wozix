@@ -5,7 +5,11 @@ suite) runs each case's command line on maux 1.0 in MAME and on the Linux
 host, then compares what both did. Results: a table on stdout and
 `build/reports/difftest-SUITE.json` (machine-readable, one object per case
 with both sides' stdout, stderr, status and files, the verdict and every
-mismatch). Exit status 1 if any case FAILs or ERRORs.
+mismatch). Exit status 1 if any case FAILs or ERRORs. Two optional flags:
+`-image FILE` runs the guest side from an explicit disk image instead of the
+suite's `image` (absolute as-is; relative resolves from the caller's working
+directory), and `-out FILE` additionally writes the result table as Markdown
+(parent directories created; nothing extra is written when `-out` is omitted).
 
 ## How a run works
 
@@ -57,6 +61,24 @@ anything else rather than renaming it. Arguments must be printable and
 single-quote-free (maux `sh` quoting); the runner refuses otherwise.
 Random fixtures use Go's `math/rand` with the given seed, so they are the
 same on every run and on both sides.
+
+### maux `sh` builtins shadow bare command names
+
+maux `sh` runs a bare `test`, `[`, `cd`, `exit`, `export`, ... as a
+**builtin** (`testeval.s` and friends), so a bare name never reaches the
+`/BIN` port binary -- a `test` case would silently exercise the shell
+builtin, not the sbase port. To differential-test a shipped port, invoke
+it by absolute path on the maux side and keep the bare name as the host
+reference via `ref_args`:
+
+```json
+{"name": "test-str-eq", "args": ["/bin/test", "abc", "=", "abc"],
+ "ref_args": ["test", "abc", "=", "abc"]}
+```
+
+`args` is the maux `sh` command line; `ref_args` (when present, else
+`args`) is the host reference command line. Use this for every port whose
+name is also a shell builtin (`test`, `[`, `echo`, `printf`, `pwd`, ...).
 
 ## What is compared, and what may be normalised
 

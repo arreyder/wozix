@@ -1,0 +1,24 @@
+A2-888: count the writes to the volume
+
+mx_wgen is bumped by every writable cache access, which is how every change to
+the volume (data, inode, bitmap, directory entry) reaches the cache. pdos.c
+remembers the paths it resolved last and drops them when this changes.
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -168,8 +168,15 @@
+ /* Shared fetch behind mx_cache_get/_mut (A2-725): identical walk and
+  * eviction; mut additionally marks the slot dirty so mx_flush writes
+  * it back. Returns the 1 KiB slot data or NULL. */
++/* A2-888: counts the writable cache accesses (every change to the volume goes
++ * through one), so a caller that remembers something about its contents can
++ * tell that it may be stale. */
++uint16_t mx_wgen;
++
+ static uint8_t *mx_cache_fetch(mx_fs_t *fs, uint32_t zone, int mut)
+ {
++    if (mut)
++        ++mx_wgen;
+     int i;
+     mx_cache_slot_t *s = fs->cache; /* pointer walk: no i*sizeof indexing */
+     for (i = 0; i < (int)MX_CACHE_SLOTS; ++i, ++s) {

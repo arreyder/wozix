@@ -1,0 +1,235 @@
+#!/bin/sh
+# host-scripts gate stage (A2-455): fast, MAME-free HOST checks that run in
+# both quick and full gate modes. Fails fast on the first failure.
+#
+# Runs, in order:
+#   1. scripts/test-physical-slot-guards.sh .   (needs built *-s2.bin firmware;
+#      A2_SERIAL_LOCK isolated to a mktemp path, cleaned up on exit)
+#   2. scripts/test-llvm-compiler-stamp.sh      (self-contained, /tmp only)
+#   3. python3 -m unittest ... test_check_bench_media.py
+#   4. python3 -m unittest ... test_a2pxe*.py
+#
+# Usage: scripts/test-host-scripts.sh   (run from anywhere; resolves the
+# repo root from its own path). Exit 0 iff every suite passes.
+set -eu
+# A2-620: the go builds below run in a tree whose parent is an hg store, so
+# `go build` finds two VCSs and refuses to stamp without this. The test-m7-*.sh
+# scripts export it the same way (A2-599 observation).
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+# A2-640: several suites below build Go tools. The default Go build cache
+# lives under $HOME, which is read-only in the lab sandbox, so default it
+# (and the module cache) into the ignored build/ tree unless the caller
+# already set them (explicit env still wins, as with GOFLAGS elsewhere).
+export GOCACHE="${GOCACHE:-$REPO_ROOT/build/gocache}"
+export GOPATH="${GOPATH:-$REPO_ROOT/build/gopath}"
+# Worktrees nested in the hg-managed repos root confuse Go's VCS stamping
+# (go build fails with "multiple VCS detected"); the tools built here need
+# no stamping, so default it off (explicit GOFLAGS still wins).
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+A2_SERIAL_LOCK=$(mktemp "${TMPDIR:-/tmp}/a2-host-scripts-lock.XXXXXX")
+export A2_SERIAL_LOCK
+trap 'rm -f "$A2_SERIAL_LOCK"' EXIT INT TERM
+cd "$REPO_ROOT"
+
+# A2-459: the guard suite needs all 11 *-s2.bin, but the gate's `stage build`
+# runs with the default SSC_SLOT=3. Build the owner-iie firmware here so this
+# helper passes on a fresh checkout too (~0.2 s no-op when already built).
+echo "== host-scripts: mame-target firmware =="
+make MACHINE_PROFILE=mame-target firmware stream-firmware
+
+echo "== host-scripts: slot guards =="
+echo "SKIP: scripts/test-physical-slot-guards.sh (excluded from public repo: private lab infrastructure)"
+echo "== host-scripts: compiler stamp =="
+bash scripts/test-llvm-compiler-stamp.sh
+echo "== host-scripts: maux SDK header parity =="
+bash scripts/test-maux-sdk-headers.sh
+bash scripts/test-maux-slab.sh
+bash scripts/test-maux-reentrancy.sh
+sh scripts/test-maux-spawn.sh
+echo "== host-scripts: maux errno mapping (A2-595) =="
+bash scripts/test-maux-osmaperrno.sh
+echo "== host-scripts: net.c reply offsets for ping/resolve (A2-678) =="
+bash "$REPO_ROOT/scripts/test-net-window.sh"
+bash scripts/test-maux-net-reply.sh
+echo "== host-scripts: jq-lite + bc-lite unit tests (A2-649) =="
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DJQ_TEST_MAIN \
+    -I apps/maux apps/maux/jq_host_test.c apps/maux/jq.c -o "$REPO_ROOT/build/jq_host_test"
+"$REPO_ROOT/build/jq_host_test"
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DBC_TEST_MAIN \
+    -I apps/maux apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"
+"$REPO_ROOT/build/bc_host_test"
+echo "== host-scripts: lsx core: entry cap + uid/gid cache (A2-894) =="
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
+    -I apps/maux apps/maux/lsx_host_test.c -o "$REPO_ROOT/build/lsx_host_test"
+"$REPO_ROOT/build/lsx_host_test"
+echo "== host-scripts: rgrep --color contract (A2-1470) =="
+python3 "$REPO_ROOT/scripts/test-rgrep-color.py"
+echo "== host-scripts: lsslot core: CRC-16 + switch decode (A2-894) =="
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
+    -I apps/maux apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"
+"$REPO_ROOT/build/lsslot_host_test"
+echo "== host-scripts: spflash core: a2flash framing + root guard (A2-1296) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 \
+    -I apps/maux apps/maux/spflash_host_test.c -o "$REPO_ROOT/build/spflash_host_test"
+"$REPO_ROOT/build/spflash_host_test"
+echo "== host-scripts: cogsctl core: A2CoGS framing + introspection (A2-1360) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 \
+    -I apps/maux apps/maux/cogsctl_host_test.c -o "$REPO_ROOT/build/cogsctl_host_test"
+"$REPO_ROOT/build/cogsctl_host_test"
+echo "== host-scripts: spflash chunked loopback: python sender <-> C core (A2-1298) =="
+python3 "$REPO_ROOT/scripts/test-spflash-loopback.py"
+echo "== host-scripts: cogsbench core + peer loopback (A2-1362) =="
+python3 -I -B "$REPO_ROOT/scripts/test-cogsbench.py"
+echo "== host-scripts: top -c coprocessor panel core + fixture (A2-1469) =="
+python3 -I -B "$REPO_ROOT/scripts/test-top-coproc.py"
+echo "== host-scripts: spflash default-LTO link guard (A2-1299) =="
+# The default LTO link once silently deleted the whole receiver past the
+# root guard (stat().st_dev is always 0 for a directory, so detection
+# always refused and downstream code was legitimately dead). Build with
+# the default flags (NO -fno-lto) and require the chunk symbol and the
+# listening string in the linked ELF, so a silent drop fails loudly.
+mkdir -p "$REPO_ROOT/build/bin/maux-llvm"
+"$REPO_ROOT/sdk/maux/bin/mos-maux-clang" -Os -Wall -Wextra \
+    -o "$REPO_ROOT/build/bin/maux-llvm/spflash.bin" "$REPO_ROOT/apps/maux/spflash.c"
+LLVM_NM="$REPO_ROOT/toolchains/.install/llvm-mos-repaired/bin/llvm-nm"
+"$LLVM_NM" "$REPO_ROOT/build/bin/maux-llvm/spflash.bin.elf" | grep -q 'spflash_data_chunk' || {
+    echo "FAIL: spflash_data_chunk missing from default-LTO link" >&2; exit 1; }
+grep -aq 'listening udp' "$REPO_ROOT/build/bin/maux-llvm/spflash.bin" || {
+    echo "FAIL: receiver main path missing from default-LTO link" >&2; exit 1; }
+echo "spflash LTO guard: PASS ($(stat -c %s "$REPO_ROOT/build/bin/maux-llvm/spflash.bin") B)"
+echo "== host-scripts: Native IP-over-Serial cores (A2-661) =="
+bash scripts/test-ip-serial-core.sh --stage-only
+echo "== host-scripts: IP-over-Serial tools (A2-663) =="
+bash scripts/test-ip-serial-tools.sh --stage-only
+echo "== host-scripts: shared resolver + route table (A2-1374) =="
+bash scripts/test-maux-mount.sh --stage-only
+bash scripts/test-maux-resolve-route.sh --stage-only
+echo "== host-scripts: PPP core + linkmon (A2-677) =="
+bash scripts/test-ppp.sh --stage-only
+echo "== host-scripts: TCP core (A2-711) =="
+bash scripts/test-tcp-core.sh --stage-only
+echo "== host-scripts: libx11-lite remote display (A2-666) =="
+bash scripts/test-x11.sh --stage-only
+bash scripts/test-a2xterm.sh
+bash scripts/test-x11-keyboard-bench.sh
+bash scripts/test-x11-drawing-bench.sh
+echo "== host-scripts: Fun & Demo tools (A2-670) =="
+bash scripts/test-maux-demo.sh --stage-only
+bash scripts/test-httpd-24x7.sh
+echo "== host-scripts: wozix Stage-1 SSH bridge (A2-1075) =="
+python3 -I -B tests/wozix/ssh-bridge-test.py
+echo "== host-scripts: wozix Stage-1 SSH bridge contract (A2-1471) =="
+python3 -I -B scripts/test-wozix-ssh-bridge.py
+echo "== host-scripts: wozix first-commit audit (A2-1075) =="
+echo "SKIP: scripts/check-wozix-release-audit.py (excluded from public repo: private lab infrastructure)"
+echo "== host-scripts: Minix userland pack (A2-697) =="
+bash scripts/test-maux-minix-userland.sh --stage-only
+echo "== host-scripts: Unix QoL pack (A2-1070) =="
+bash scripts/test-unix-qol.sh
+echo "== host-scripts: text/archive tools (A2-1080) =="
+bash scripts/test-tar-equivalence.sh
+echo "== host-scripts: nfscp NFSv2 client (A2-1156) =="
+python3 -I -B scripts/test-nfscp.py
+echo "== host-scripts: a2trace symbol binding (A2-1068) =="
+python3 -I -B scripts/test_a2trace_sym.py
+echo "== host-scripts: remote static-repo pkg (A2-1076) =="
+bash scripts/test-pkg-remote.sh
+echo "== host-scripts: crtblank core: CLI, bounds, sequences (A2-1468) =="
+gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I apps/maux \
+    apps/maux/crtblank_host_test.c -o "$REPO_ROOT/build/crtblank_host_test"
+"$REPO_ROOT/build/crtblank_host_test"
+echo "== host-scripts: crtidle core: config, console gate, deadline (A2-1494) =="
+gcc -std=c99 -Wall -Wextra -Werror -I apps/maux \
+    apps/maux/crtidle_host_test.c -o "$REPO_ROOT/build/crtidle_host_test"
+"$REPO_ROOT/build/crtidle_host_test"
+echo "== host-scripts: TUI dirty-row cache (A2-1082) =="
+gcc -O1 -fsanitize=address,undefined -I apps/maux -o build/tui-diff-host-test apps/maux/tui_diff_host_test.c
+build/tui-diff-host-test
+echo "== host-scripts: 24/7 daemons (A2-1083) =="
+bash scripts/test-maux-inetd.sh --stage-only
+echo "== host-scripts: inetd telnet bridge simulation (A2-1293) =="
+bash scripts/test-maux-inetd-bridge-host.sh
+echo "== host-scripts: PTY clients relay + allocation (A2-1383) =="
+bash scripts/test-pty-clients-host.sh
+echo "== host-scripts: SYS_KSTAT op 2 batched scan (A2-1103) =="
+bash scripts/test-kstat-batch.sh
+echo "== host-scripts: service-manager runlevels (P5.1, A2-1105) =="
+bash scripts/test-maux-service.sh --stage-only
+echo "== host-scripts: dirty-mount fsck hook (P6.8, A2-1211) =="
+python3 -I -B scripts/test-dirty-mount-fsck.py
+echo "== host-scripts: NUC-CI failure watcher + ci pipeline (A2-1111) =="
+echo "SKIP: scripts/test_ci_failure_watcher.py (excluded from public repo: private lab infrastructure)"
+echo "SKIP: scripts/test_woodpecker_pipeline.py (excluded from public repo: private lab infrastructure)"
+echo "== host-scripts: bench-media suites =="
+python3 -I -B scripts/test_check_bench_media.py
+echo "== host-scripts: a2pxe suites =="
+python3 -W error -B -m unittest discover -s scripts -p 'test_a2pxe*.py'
+echo "== host-scripts: emu-run /work guard =="
+sh scripts/test-emu-run-guard.sh
+echo "== host-scripts: kernel budget =="
+python3 -W error -B -m unittest discover -s scripts -p 'test_check_kernel_budget.py'
+echo "== host-scripts: spmask (A2-817) =="
+python3 -I -B scripts/check-spmask.py
+echo "== host-scripts: vfs trampolines + df routing (A2-843) =="
+python3 -I -B scripts/check-vfs-tramp.py
+python3 -I -B scripts/check-df-vfs.py
+python3 -I -B scripts/check-vr-mnt.py
+echo "== host-scripts: a2boot Direct Minix Boot (A2-878) =="
+bash scripts/test-dos33cp.sh
+bash scripts/test-prodoscp.sh
+bash scripts/test-fatcp.sh
+bash scripts/test-a2boot.sh
+
+# A2-932: a2boot's Disk II floppy bootstrap and its GCR 6-and-2 decoder
+echo "== a2boot Disk II floppy =="
+bash scripts/test-a2boot-floppy.sh
+echo "== host-scripts: ProDOS-free maux kernel (A2-879) =="
+python3 -W error -B -m unittest discover -s scripts -p 'test_check_lc_map.py'
+bash scripts/test-direct-minix.sh
+echo "== host-scripts: SCH_WAKE1 bitmap real-binary gate (A2-1181) =="
+python3 -I -B scripts/test-wakeup-bitmap.py
+echo "== host-scripts: PRC_WAIT_CORE child-count gate (A2-1184) =="
+python3 -I -B scripts/test-waitcore-childcount.py
+echo "== host-scripts: per-pid FD bitmap gate (A2-1198) =="
+python3 -I -B scripts/test-fd-bitmap.py
+echo "== host-scripts: direct kernel static dead-code audit (A2-1154) =="
+python3 -I -B scripts/check-dead-code.py --self-test
+python3 -I -B scripts/check-dead-code.py
+echo "== host-scripts: RC1 doc-drift lint (A2-1170) =="
+python3 -I -B scripts/check-rc1-doc-drift.py --self-test
+python3 -I -B scripts/check-rc1-doc-drift.py
+# The direct gate may skip when its upstream release fixture is absent.
+if [ -f third_party/src/maux-patched/build/play.po ]; then
+    echo "== host-scripts: direct memory attribution =="
+    python3 -I -B scripts/report-memory-attribution.py --kernel-only
+fi
+echo "== host-scripts: ProDOS-free workstation card (A2-882) =="
+bash scripts/test-direct-workstation.sh
+echo "== host-scripts: msh TAB and size (A2-882) =="
+bash scripts/test-msh.sh
+echo "== host-scripts: msh scripting matrix (A2-1000) =="
+python3 -I -B scripts/test-msh-scripts.py
+echo "== host-scripts: msh child fdaction list (A2-1160) =="
+bash scripts/test-msh-redir-host.sh
+echo "== host-scripts: ed line editor (A2-1000) =="
+bash scripts/test-ed.sh
+echo "== host-scripts: flat /tmp tmpfs mkdir contract (A2-1251) =="
+bash scripts/test-tmpfs-flat.sh
+echo "== host-scripts: Mockingboard boot chime (A2-1074) =="
+python3 -I -B scripts/test-boot-chime.py
+echo "== host-scripts: ZP allocation advisor (A2-1007) =="
+python3 -B scripts/test_a2zp_advisor.py
+echo "== host-scripts: classic //e tools (A2-876) =="
+sh scripts/test-classic-tools.sh
+echo "== host-scripts: test-*.sh HOST-safe guard (A2-1409) =="
+python3 -I -B scripts/check-test-scripts-host-safe.py
+echo "== host-scripts: lab hygiene (A2-875) =="
+sh scripts/test-lab-hygiene.sh
+echo "== host-scripts: cutover scratch verify (A2-872) =="
+python3 -I -B scripts/check-cseg-verify.py
+echo "== host-scripts: M7 Phase 5 script/checker contract (A2-845) =="
+python3 -B scripts/test_m7_phase5_contract.py
+python3 -B scripts/test_check_m7_phase5_run.py
+echo "host-scripts: ALL PASS"

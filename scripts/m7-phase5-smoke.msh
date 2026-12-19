@@ -1,0 +1,44 @@
+# M7 Phase 5 qualification, PRE-cutover half (P markers). Staged as
+# BIN/P5SMOKE; it runs the cutover, then /bin/P5POST. Rationale and
+# expected end state: check-m7-phase5-run.py. Keep <= 2200 B.
+pass=0
+fail=0
+hit() { echo "P5_$1=$2"; if [ "$2" = PASS ]; then pass=$((pass+1)); else fail=$((fail+1)); fi; }
+run() { out=$($@ 2>&1); rc=$?; echo "$out"; }
+chk() { case "$out" in *"$2"*) hit "$1" PASS ;; *) hit "$1" FAIL ;; esac; }
+okr() { if [ "$rc" = "$2" ]; then hit "$1" PASS; else hit "$1" FAIL; fi; }
+echo P5DATA > /mnt/MINIX/P5A
+echo P5DATA > /mnt/MINIX/P5M
+run df /mnt/MINIX
+echo DGM=$out
+run df /mnt/MINIX/bin/sh
+chk DF_MINIX_ROW 32768
+run df -k /mnt/MINIX
+chk DF_MINIX_K 16384
+run df /mnt/MAUX
+chk DF_PRODOS "% /mnt/MAUX"
+run df /nope
+chk DF_NOPE "cannot access"
+run df /mnt/MINIX/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+chk DF_OVERLONG "cannot access"
+run ln /mnt/MINIX/P5A /mnt/MINIX/P5B
+okr LN_LINK 0
+run cat /mnt/MINIX/P5B
+chk LN_CAT P5DATA
+run ln /onlyone
+okr LN_USAGE 2
+run ln /mnt/MAUX/a /mnt/MAUX/b
+chk LN_PRODOS "cannot link"
+run mv /mnt/MINIX/P5M /mnt/MINIX/P5N
+okr MV_ORDER 0
+run df /dev/console
+chk DF_CONSOLE "cannot access"
+run df /mnt
+chk DF_MNT "% /mnt/MAUX"
+out=$(/bin/cutover 2>&1)
+rc=$?
+export P5CUTMSG="$out"
+if [ "$rc" = 0 ]; then export P5_C_CUTOVER=PASS; pass=$((pass+1)); else export P5_C_CUTOVER=FAIL; fail=$((fail+1)); fi
+export P5PRE="P5PRE ok=$pass fail=$fail"
+export
+/mnt/MINIX/bin/msh /mnt/MINIX/bin/P5POST

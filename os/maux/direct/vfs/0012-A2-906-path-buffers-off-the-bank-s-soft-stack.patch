@@ -1,0 +1,156 @@
+A2-906: create, mkdir, link, unlink and rmdir keep their path buffers off the stack
+
+This bank's soft stack is 1 KiB, and the call chain __bank59_run -> mx_rmdir ->
+rw_dir_remove -> rw_dir_write_ent -> mx_write -> ... needed 1,183 bytes by the
+call graph (1,009 reached by `rm -r` on the A2-902 card; the rest would run
+into the register save and the mailbox at $BBD0). Each of the five carried a
+256-byte parent path and a 31-byte name. They now share one pair (130 bytes:
+pdos's paths are at most 129; mx_rename keeps its own statics, since it
+calls unlink and rmdir). The worst chain is 607 bytes.
+
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@ -2,7 +2,15 @@
+  * Freestanding, zero-malloc, 16-bit-safe. See minix_rw.h. */
+ #include "minix_rw.h"
+ 
+-#define RW_PATH_MAX 256
++#define RW_PATH_MAX 130
++
++/* A2-906: this bank's soft stack is 1 KiB and the call chain rmdir ->
++ * dir_remove -> dir_write_ent -> mx_write -> ... did not fit with a parent
++ * path and a name on the frame of each of create, mkdir, link, unlink and
++ * rmdir (256 + 31 bytes each). They share these two instead; none calls
++ * another of them, and mx_rename, which calls unlink and rmdir, keeps its own
++ * (rw_pathbuf, rw_oldname, rw_newname). pdos's longest path is 129. */
++static char rw_ppath[RW_PATH_MAX], rw_pname[MX_NAME_MAX + 1];
+ 
+ static uint16_t rd16(const uint8_t *p)
+ {
+@@ -821,12 +829,11 @@
+ 
+ int mx_create(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+ {
+-    char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+     uint16_t pino = 0, nino = 0;
+     mx_inode_t ni;
+     int e;
+ 
+-    e = rw_prep_new(fs, path, parent, sizeof parent, name, sizeof name,
++    e = rw_prep_new(fs, path, rw_ppath, sizeof rw_ppath, rw_pname, sizeof rw_pname,
+                     &pino, &nino);
+     if (e)
+         return e;
+@@ -844,7 +851,7 @@
+         rw_free_inode(fs, nino);
+         return MX_EIO;
+     }
+-    e = rw_dir_add(fs, pino, name, nino);
++    e = rw_dir_add(fs, pino, rw_pname, nino);
+     if (e) {
+         rw_free_inode(fs, nino);
+         return e;
+@@ -856,14 +863,13 @@
+ 
+ int mx_mkdir(mx_fs_t *fs, const char *path, uint16_t mode, uint16_t *ino_out)
+ {
+-    char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+     uint16_t pino = 0, nino = 0;
+     mx_inode_t ni;
+     uint32_t z;
+     int e;
+     uint8_t *p;
+ 
+-    e = rw_prep_new(fs, path, parent, sizeof parent, name, sizeof name,
++    e = rw_prep_new(fs, path, rw_ppath, sizeof rw_ppath, rw_pname, sizeof rw_pname,
+                     &pino, &nino);
+     if (e)
+         return e;
+@@ -903,7 +909,7 @@
+         return MX_EIO;
+     }
+ 
+-    e = rw_dir_add(fs, pino, name, nino);
++    e = rw_dir_add(fs, pino, rw_pname, nino);
+     if (e) {
+         rw_free_zone(fs, z);
+         rw_free_inode(fs, nino);
+@@ -968,23 +974,22 @@
+ 
+ int mx_unlink(mx_fs_t *fs, const char *path)
+ {
+-    char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+     uint16_t pino = 0, cino = 0;
+     mx_inode_t ci;
+     int e;
+ 
+-    e = rw_prep_parent(fs, path, parent, sizeof parent, name, sizeof name,
++    e = rw_prep_parent(fs, path, rw_ppath, sizeof rw_ppath, rw_pname, sizeof rw_pname,
+                        &pino);
+     if (e)
+         return e;
+-    e = rw_dir_remove(fs, pino, name, &cino);
++    e = rw_dir_remove(fs, pino, rw_pname, &cino);
+     if (e)
+         return e;
+     if (mx_read_inode(fs, cino, &ci) != MX_OK)
+         return MX_EIO;
+     if (mx_is_dir(&ci)) {
+         /* put the entry back: refuse directories (EISDIR) */
+-        rw_dir_add(fs, pino, name, cino);
++        rw_dir_add(fs, pino, rw_pname, cino);
+         return MX_EISDIR;
+     }
+     if (ci.nlinks > 0)
+@@ -1001,12 +1006,11 @@
+ 
+ int mx_rmdir(mx_fs_t *fs, const char *path)
+ {
+-    char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+     uint16_t pino = 0, cino = 0;
+     mx_inode_t pin, ci;
+     int e, empty;
+ 
+-    e = rw_prep_split(fs, path, parent, sizeof parent, name, sizeof name);
++    e = rw_prep_split(fs, path, rw_ppath, sizeof rw_ppath, rw_pname, sizeof rw_pname);
+     if (e)
+         return e;
+     e = mx_lookup(fs, path, &cino, &ci);
+@@ -1021,10 +1025,10 @@
+         return MX_EIO;
+     if (!empty)
+         return MX_ENOTEMPTY;
+-    e = mx_lookup(fs, parent, &pino, &pin);
++    e = mx_lookup(fs, rw_ppath, &pino, &pin);
+     if (e)
+         return e;
+-    e = rw_dir_remove(fs, pino, name, &cino);
++    e = rw_dir_remove(fs, pino, rw_pname, &cino);
+     if (e)
+         return e;
+     e = rw_release_inode(fs, cino, &ci);
+@@ -1177,14 +1181,13 @@
+  * never dangling). A rw_dir_add failure rolls the count back. */
+ int mx_link(mx_fs_t *fs, const char *old_path, const char *new_path)
+ {
+-    char parent[RW_PATH_MAX], name[MX_NAME_MAX + 1];
+     uint16_t pino = 0, oino = 0, xino = 0;
+     mx_inode_t oi, tmp;
+     int e;
+ 
+     /* Dirty-mark + split NEW + parent lookup/is-dir (rw_prep_parent;
+      * its ENOENT precedes the old-path ENOENT — same code). */
+-    e = rw_prep_parent(fs, new_path, parent, sizeof parent, name, sizeof name,
++    e = rw_prep_parent(fs, new_path, rw_ppath, sizeof rw_ppath, rw_pname, sizeof rw_pname,
+                        &pino);
+     if (e)
+         return e;
+@@ -1202,7 +1205,7 @@
+      * before the dirent lands (the A2-681 program-order barrier). */
+     if (rw_write_inode(fs, oino, &oi) != MX_OK)
+         return MX_EIO;
+-    e = rw_dir_add(fs, pino, name, oino);
++    e = rw_dir_add(fs, pino, rw_pname, oino);
+     if (e) {
+         /* Roll back the link count before reporting the failure
+          * (rw_write_inode flushes, as above). */

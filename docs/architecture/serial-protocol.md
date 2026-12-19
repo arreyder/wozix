@@ -189,3 +189,27 @@ SOF $7E | seq u8 | cmd u8 | len u16le | payload[len] | crc16-ccitt (seq..payload
   ALTZP, LC state, INTCXROM, RAMWorks bank).
 * All host access goes through `apple2-mcp` leases; the serial device is
   opened exclusively.
+
+## High-speed extension (experimental, `HIGHSPEED` builds only)
+
+The optional `$9000` image `a2mon-top-hs-s3.bin` adds this on top of
+v1. Nothing changes for hosts that do not use it.
+Research, cycle budgets and physical results:
+[115200 on the SSC](../research/ssc-115200.md).
+
+| item | extension |
+|---|---|
+| HELLO | flag bit 6 = high-speed extension |
+| `$0E` prepare v2 | subcommand 1, `nonce(4) control(1) flags(1)`. Control is `$1F` (19200) or `$10` (115200: divisor select `0000`, XTAL1/16). Flags: bit 0 = byte-time engine (forced on at 115200), bit 1 = RTS-gated idle drawing. Control outside those values gets status 6. The 5-byte prepare keeps its v1 meaning (19200, old engine) |
+| `$11` INFO | subcommand 0 → version, engine on, flags, target control, active control, engine frames (16), engine CRC/length rejections (16), image size (16) |
+| `$11` READ | subcommand 1, `addr(2) len(2) flags(1)` → back-to-back frames `[status][offset lo hi][data ≤ 247]` covering the range. Status 1 for a zero length or a wrap, 2 for I/O without the flag. Missing data is requested again with a new SEQ |
+| `$11` REDRAW | subcommand 2 → repaints every A2TOP field while the host waits (status 6 with the dashboard off) |
+| `$11` WBEGIN | subcommand 3, `addr(2) len(2)` → opens a streamed WRITE into `[addr, addr+len)`. The range must lie in `$0200–$BFFF` and clear of the monitor (status 3 or 2 otherwise). The reply carries credits (data frames per burst, 16), chunk size (247) and guard flags (1) |
+| `$12` data frame | `SEQ $12 LEN offlo offhi chk data[LEN-3]`. `chk` = `LEN + offlo + offhi + $5A` and is outside the CRC; like every byte it is escaped when it equals `$7D`/`$7E`. Each frame is bounds-checked and then stored directly; no reply. The host sends the requested number of extra raw `$7E` flags after each frame |
+| `$11` WACK | subcommand 4 → the number of CRC-good frames since the last WACK, bad frames, refused frames, and the good offsets (2 bytes each); then clears. A same-SEQ retry replays the reply |
+| `$11` WEND | subcommand 5 → closes the stream; totals of good and bad frames |
+| `$11` VERIFY | subcommand 6, `addr(2) len(2) flags(1)` → CRC-16/CCITT-FALSE of the range (32 cycles per byte). Same range rules as READ |
+| `$11` DECOMP | subcommand 7, `src(2) slen(2) dst(2) dlen(2)` → bounded ZX02 decode from the staging buffer into whole validated output pages. The reply is output length (2) and output CRC (2). A decoder refusal is status 1 with the reason (1 output, 2 input, 3 back-reference) and then 1 |
+| watchdogs | idle ~28.5 s after the last complete frame; 6–8 s while confirmation is pending; transmit stall ~2.6 s. Each returns to Applesoft with the entry registers restored |
+
+Command codes `$0F` and `$10` are left for the native IPv4 work.

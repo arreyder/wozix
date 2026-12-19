@@ -21,9 +21,18 @@
 *.woz
 *.nib
 
+# Python bytecode (keep the VCS stamp clean without -B)
+__pycache__/
+*.pyc
+
 # Local/machine state
 /.env
 /.env.*
 *.local.json
 /state/
 *.log
+internal-logs/
+internal-logs/
+internal-logs/
+internal-logs/
+internal-logs/

@@ -1,0 +1,82 @@
+A2-888: mx_read resolves a zone once and counts in 16 bits
+
+mx_read did the 32-bit divide and modulo, the zone lookup and the cache search
+for every 128-byte piece: about 1,800 cycles each, 8 times a zone. It now
+resolves a zone once (through mx_zone_at, the inline direct-zone shortcut is
+gone: once a zone it is not worth its code) and copies it in pieces counted
+in 16 bits; the gap before each piece is unchanged.
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -541,41 +541,44 @@
+     if (len > ino->size - offset)
+         len = ino->size - offset;
+ 
++    /* A2-888: one zone at a time. The 32-bit arithmetic, the zone lookup and
++     * the cache search happen once per 1 KiB, not once per MX_GAP_BYTES
++     * piece; the pieces inside a zone count in 16 bits. */
+     while (done < len) {
+-        uint32_t pos = offset + done;
++        uint32_t pos = offset + done, rem = len - done;
+         uint32_t block = pos / MX_ZONE_SIZE;
+-        uint32_t inblk = pos % MX_ZONE_SIZE;
+-        uint32_t n = MX_ZONE_SIZE - inblk;
++        unsigned inblk = (unsigned)(pos % MX_ZONE_SIZE);
++        unsigned n = MX_ZONE_SIZE - inblk;      /* 1..1024 */
+         uint32_t z;
++        const uint8_t *p = (const uint8_t *)0;
+ 
+-        if (n > len - done)
+-            n = len - done;
+-        if (n > MX_GAP_BYTES) /* A2-614: bound each masked copy */
+-            n = MX_GAP_BYTES;
+-        mx_irq_gap();
+-        /* A2-725 fast path: direct zones resolve inline (the common
+-         * case), replicating the former mx_zone_at direct branch;
+-         * indirect/double blocks take the shared walk. */
+-        if (block < MX_DIRECT_ZONES) {
+-            z = ino->zone[block];
+-            if (!mx_zone_valid(fs, z))
+-                return MX_EIO;
+-        } else if (mx_zone_at(fs, ino, block, &z) != MX_OK)
++        if (rem < n)
++            n = (unsigned)rem;
++        if (mx_zone_at(fs, ino, block, &z) != MX_OK)    /* once a zone: cheap enough */
+             return MX_EIO;
+-        {
+-            uint8_t *o = out + done;
+-            if (z == 0) {
+-                unsigned k = (unsigned)n; /* n <= 1024: 16-bit counter is exact */
+-                while (k--)
+-                    *o++ = 0;        /* sparse hole */
++        if (z) {
++            p = mx_cache_get(fs, z);
++            if (!p)
++                return MX_EIO;
++            p += inblk;
++        }
++        done += n;
++        while (n) {
++            unsigned c = n > MX_GAP_BYTES ? MX_GAP_BYTES : n;
++
++            mx_irq_gap();                       /* A2-614: bound each masked copy */
++            if (p) {
++                mx_copy(out, p, c);
++                p += c;
+             } else {
+-                const uint8_t *p = mx_cache_get(fs, z);
+-                if (!p)
+-                    return MX_EIO;
+-                mx_copy(o, p + inblk, (unsigned)n);
++                unsigned k = c;
++                uint8_t *o = out;
++                while (k--)
++                    *o++ = 0;                   /* sparse hole */
+             }
++            out += c;
++            n -= c;
+         }
+-        done += n;
+     }
+     return (int32_t)done;
+ }

@@ -1,0 +1,199 @@
+#!/bin/sh
+# stage-preflight.sh -- shared fresh-checkout preflight for HOST-only stage
+# runners (A2-634). Sourced, not executed:
+#
+#   . "$ROOT/scripts/lib/stage-preflight.sh"
+#   stage_preflight_env "$ROOT"          # build/ dir, GOFLAGS, toolchain check
+#   stage_make bin/maux-llvm/iotop.bin   # absolute Makefile target
+#
+# Why it exists: the same class of failure has bitten five times (A2-600,
+# A2-601, A2-602, A2-610/A2-612/A2-627, A2-633). A runner that assumes the
+# caller's worktree already has build/ dies in the compiler-stamp rule with
+# "Directory nonexistent"; a runner that spells a Makefile target relative to
+# the repo root can never match, because $(BIN) is absolute
+# (ROOT := $(abspath .), Makefile:8,10,40). Both are silent on the machine
+# where the runner was written and loud on a fresh checkout.
+
+# stage_preflight_env ROOT
+#   Creates build/, exports the GOFLAGS the gate stages use, defaults the Go
+#   build/module caches into the ignored build/ tree (the default GOCACHE
+#   lives under $HOME, which is read-only in the lab sandbox), links the
+#   canonical toolchain install if the gitignored link is absent (A2-701),
+#   and fails closed if it still cannot be found. Sets STAGE_PREFLIGHT_ROOT.
+stage_preflight_env() {
+    STAGE_PREFLIGHT_ROOT=${1:?stage-preflight: repo root required}
+    # A2-701: provision the toolchain link ourselves before checking for
+    # it. Calling the link helper later was useless (this function failed
+    # first on a cold checkout) and every runner had to know the order;
+    # linking here makes env-first runners (all current users) just work.
+    stage_preflight_link_toolchain "$STAGE_PREFLIGHT_ROOT" || return 1
+    STAGE_TOOLCHAINS="$STAGE_PREFLIGHT_ROOT/toolchains/.install"
+    export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+    export GOCACHE="${GOCACHE:-$STAGE_PREFLIGHT_ROOT/build/gocache}"
+    export GOPATH="${GOPATH:-$STAGE_PREFLIGHT_ROOT/build/gopath}"
+    mkdir -p "$STAGE_PREFLIGHT_ROOT/build/reports"
+    if [ ! -d "$STAGE_TOOLCHAINS" ]; then
+        echo "stage-preflight: $STAGE_TOOLCHAINS missing -- link the toolchain" \
+             "(wozix/toolchains/.install) or run the fetch script" >&2
+        return 1
+    fi
+    return 0
+}
+
+# stage_preflight_link_toolchain ROOT [TOOLCHAINS]
+#   A detached scratch worktree has no toolchains/.install (it is gitignored),
+#   so a build there fails with "ca65: No such file or directory". Link the
+#   canonical install in if the link is missing. Idempotent.
+stage_preflight_link_toolchain() {
+    _sp_root=${1:?stage-preflight: repo root required}
+    _sp_src=${2:-~/wozix/toolchains/.install}
+    _sp_dst="$_sp_root/toolchains/.install"
+    if [ ! -e "$_sp_dst" ] && [ -d "$_sp_src" ]; then
+        mkdir -p "$_sp_root/toolchains"
+        ln -sfn "$_sp_src" "$_sp_dst"
+    fi
+    [ -d "$_sp_dst" ] || {
+        echo "stage-preflight: no toolchain at $_sp_dst and none to link from $_sp_src" >&2
+        return 1
+    }
+    return 0
+}
+
+# stage_preflight_build_tools ROOT [TARGET...]
+#   A detached scratch worktree has no build/tools/ either: its stages and the
+#   VFS e2e stage shell out to a2disk/a2scan, and they fail with a bare
+#   "No such file or directory" if the tools are missing. Build them in the
+#   scratch (default: the tools the stage runners use). Idempotent.
+stage_preflight_build_tools() {
+    _sp_root=${1:?stage-preflight: repo root required}
+    shift || true
+    [ $# -gt 0 ] || set -- tools/a2disk
+    _sp_src_root="${STAGE_PREFLIGHT_ROOT:?call stage_preflight_env first}"
+    for _sp_t in "$@"; do
+        if [ -x "$_sp_root/build/$_sp_t" ]; then continue; fi
+        # Build in the caller's tree -- a scratch worktree may predate the tool
+        # rules or have its own Makefile without them -- then install the binary
+        # into the scratch, which is where its stages look for it.
+        if [ ! -x "$_sp_src_root/build/$_sp_t" ]; then
+            ( cd "$_sp_src_root" && GOFLAGS="${GOFLAGS:--buildvcs=false}" make "$_sp_src_root/build/$_sp_t" ) ||
+                { echo "stage-preflight: cannot build $_sp_t" >&2; return 1; }
+        fi
+        mkdir -p "$_sp_root/build/$(dirname "$_sp_t")"
+        cp -p "$_sp_src_root/build/$_sp_t" "$_sp_root/build/$_sp_t"
+    done
+    return 0
+}
+
+# stage_preflight_seed_cache SRC_ROOT DST_ROOT [FILE...]
+#   Copies pinned third-party cache files from a tree that has them into a
+#   scratch that does not (a scratch has no third_party/cache). Every sha is
+#   checked against the pin in scripts/fetch-third-party.sh before the copy, and
+#   the copy is a copy -- never a symlink to another agent's third_party/src
+#   (A2-637's isolation finding). Idempotent.
+stage_preflight_seed_cache() {
+    _sp_src=${1:?stage-preflight: source root required}
+    _sp_dst=${2:?stage-preflight: destination root required}
+    shift 2
+    _sp_pins="$_sp_src/scripts/fetch-third-party.sh"
+    [ -f "$_sp_pins" ] || _sp_pins="${STAGE_PREFLIGHT_ROOT:-}/scripts/fetch-third-party.sh"
+    [ -f "$_sp_pins" ] || {
+        echo "stage-preflight: no fetch-third-party.sh to read pins from" >&2
+        return 1
+    }
+    [ $# -gt 0 ] || set -- ProDOS_2_4_3.po
+    for _sp_f in "$@"; do
+        _sp_want=$(sed -n "s/^ *\"$_sp_f|.*|\([0-9a-f]\{64\}\)\"$/\1/p" "$_sp_pins" | head -1)
+        [ -n "$_sp_want" ] || {
+            echo "stage-preflight: $_sp_f is not pinned in $_sp_pins" >&2
+            return 1
+        }
+        if [ -f "$_sp_dst/third_party/cache/$_sp_f" ] &&
+            [ "$(sha256sum "$_sp_dst/third_party/cache/$_sp_f" | cut -d' ' -f1)" = "$_sp_want" ]; then
+            continue
+        fi
+        [ -f "$_sp_src/third_party/cache/$_sp_f" ] || {
+            echo "stage-preflight: no $_sp_f in $_sp_src/third_party/cache" >&2
+            return 1
+        }
+        _sp_got=$(sha256sum "$_sp_src/third_party/cache/$_sp_f" | cut -d' ' -f1)
+        [ "$_sp_got" = "$_sp_want" ] || {
+            echo "stage-preflight: $_sp_f sha256 $_sp_got != pin $_sp_want" >&2
+            return 1
+        }
+        mkdir -p "$_sp_dst/third_party/cache"
+        cp -p "$_sp_src/third_party/cache/$_sp_f" "$_sp_dst/third_party/cache/$_sp_f"
+        echo "stage-preflight: seeded $_sp_f into $_sp_dst (sha256 $_sp_want)"
+    done
+    return 0
+}
+
+# stage_build_b59 B59WT PINFILE LOG
+#   Builds B59WT's Bank-59 image through its e2e stage. A2-875: that stage
+#   writes the image and then fails assembling its own loader (B59IMG
+#   overflows MAIN). The card needs only the image, so a failure is accepted
+#   when the image is the one pinned for this patch series; otherwise the
+#   image is removed, so a rerun cannot pick it up.
+stage_build_b59() {
+    _sp_bin="$1/build/m7e2e/bank59_vfs.bin"
+    if ( cd "$1" && GOFLAGS=-buildvcs=false bash scripts/test-m7-vfs-e2e.sh --stage-only ) >>"$3" 2>&1; then
+        return 0
+    fi
+    _sp_want=$(cat "$2" 2>/dev/null)
+    _sp_got=$(sha256sum "$_sp_bin" 2>/dev/null | cut -d' ' -f1)
+    if [ -n "$_sp_want" ] && [ "$_sp_got" = "$_sp_want" ]; then
+        echo "stage-preflight: e2e stage failed after writing the pinned Bank-59 image; continuing" >>"$3"
+        return 0
+    fi
+    rm -f "$_sp_bin"
+    echo "stage-preflight: Bank-59 build failed and left no pinned image (want ${_sp_want:-<no pin>}, got ${_sp_got:-<none>}; see $3)" >&2
+    return 1
+}
+
+# stage_make TARGET
+#   Runs make with TARGET resolved under the repo's build/ directory, i.e. the
+#   absolute spelling $(BIN) demands. One target per call: call it twice for
+#   two binaries. Call stage_preflight_env first.
+#   A2-640: -C into the root first, so an off-cwd caller cannot silently
+#   no-op: without a makefile GNU make treats an existing absolute target
+#   as up to date and the script would then validate stale binaries.
+#   A2-872: runs in parallel, stage_jobs wide.
+stage_make() {
+    [ -n "${STAGE_PREFLIGHT_ROOT:-}" ] || {
+        echo "stage-preflight: call stage_preflight_env first" >&2
+        return 1
+    }
+    _sp_target=$1
+    shift
+    make -C "$STAGE_PREFLIGHT_ROOT" -j"$(stage_jobs)" \
+        "$STAGE_PREFLIGHT_ROOT/build/$_sp_target" "$@"
+}
+
+# stage_jobs -- parallel make width. A2-875: nproc-4, at least 1 and at most
+# 12, so cores stay free for MAME's serial pacing and the terminals.
+# A2_MAKE_JOBS overrides.
+stage_jobs() {
+    [ -n "${A2_MAKE_JOBS:-}" ] && { echo "$A2_MAKE_JOBS"; return; }
+    _sp_j=$(($(nproc 2>/dev/null || echo 1) - 4))
+    [ "$_sp_j" -ge 1 ] || _sp_j=1
+    [ "$_sp_j" -le 12 ] || _sp_j=12
+    echo "$_sp_j"
+}
+
+# stage_make_tools NAME...
+#   Builds build/bin/maux-llvm/NAME.bin for every NAME in one parallel make,
+#   after the SDK archive and crt0 every link reads. Fails if any tool fails.
+stage_make_tools() {
+    [ -n "${STAGE_PREFLIGHT_ROOT:-}" ] || {
+        echo "stage-preflight: call stage_preflight_env first" >&2
+        return 1
+    }
+    [ $# -gt 0 ] || { echo "stage-preflight: no tools named" >&2; return 1; }
+    make -C "$STAGE_PREFLIGHT_ROOT" -j"$(stage_jobs)" -Otarget \
+        "$STAGE_PREFLIGHT_ROOT/build/sdk/maux/libmaux.a" \
+        "$STAGE_PREFLIGHT_ROOT/build/sdk/maux/crt0.o" || return 1
+    for _sp_t in "$@"; do   # names -> absolute targets, in place
+        set -- "$@" "$STAGE_PREFLIGHT_ROOT/build/bin/maux-llvm/$_sp_t.bin"
+        shift
+    done
+    make -C "$STAGE_PREFLIGHT_ROOT" -j"$(stage_jobs)" -Otarget "$@"
+}

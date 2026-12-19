@@ -1,0 +1,166 @@
+From: Apple II Lab <apple2-lab@wozix.invalid>
+Subject: [PATCH] Direct kernel: service IRQs across mapped file and socket copies
+
+--- a/src/kernel/timer.s
++++ b/src/kernel/timer.s
+@@ -414,10 +414,11 @@
+ * -- main context is a kernel bug -- park it visibly (the old
+ * -- ROM path fell into the monitor; we no longer have one).
+             tsx
+-            lda   $0104,x                     ;stacked P: entry
+-                                              ;SP+1 -> P; our 3
+-                                              ;pushes make it
+-                                              ;SP+4
++            inx
++            inx
++            inx
++            inx
++            lda   $0100,x        ;stacked P, even across page-1 wrap
+             and   #$10
+             bne   :brkpark
+ * -- A2-724 (B1+B2) / A2-803: the caller-bank restore lives at
+@@ -468,11 +469,7 @@
+ * -- stub, which is also what keeps this module linkable
+ * -- without a tty). X/Y are ours to preserve -- the ROM chain
+ * -- saves only A (at $45).
+-:tty        phx
+-            phy
+-            jsr   :hook
+-            ply
+-            plx
++:tty        jsr   :hook           ;outer IRQ frame already saves X/Y
+             bra   :c800
+ :hook       jmp   (K_TICK_HOOK)
+ * -- The vector fetch at $C3FA is a slot-3 access (Videx IRQ
+@@ -488,7 +485,12 @@
+ * -- level 2026-08-19 (docs/SYSCALL.md 7.8 audit note).
+ :c800       lda   CLRC8ROM
+             lda   SP_IOSEL
+-            ply
++            bit   $C012           ;RDLCRAM: the ROM fallback has no LC exit
++            bpl   :resume
++            lda   $E0F9           ;BULK_MODE: only a mapped bulk window uses it
++            beq   :resume
++            jmp   $E109           ;BULK_IRQ_EXIT (os/maux/direct/bulkio.inc)
++:resume     ply
+             plx
+             pla
+ * -- A2-803: gated caller-bank restore -- three NOPs here,
+@@ -526,9 +528,9 @@
+             sei
+             lda   LCBANK2_RAM                   ;write-enable
+             lda   LCBANK2_RAM                   ;(double read)
+-            lda   #<MAIN_IRQ_SHIM
++            lda   #<$E100         ;BULK_IRQ (os/maux/direct/bulkio.inc)
+             sta   $FFFE
+-            lda   #>MAIN_IRQ_SHIM
++            lda   #>$E100
+             sta   $FFFF
+ *-- No re-protect: write-enable is the steady state now
+ *-- (docs/LANGUAGE-CARD.md).
+--- a/src/kernel/procfile2.s
++++ b/src/kernel/procfile2.s
+@@ -70,30 +70,11 @@
+             ora   PMLI_RD_PARMS+MLI_TRANSHI
+             bne   :hasbytes
+             jmp   :done
+-:hasbytes
+-            jsr   PRC_SEL_CRBNK
+-            sta   P_BANK
+-            lda   #BC_KIND_MAIN
+-            sta   K_BC_SRCKIND
+-            lda   #<PMLI_XFER_BUF
+-            sta   K_BC_SRCADDR
+-            lda   #>PMLI_XFER_BUF
+-            jsr   BC_SRCHZ
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_DSTKIND
+-            lda   PRC_USER_PTR
+-            sta   K_BC_DSTADDR
+-            lda   PRC_USER_PTR+1
+-            sta   K_BC_DSTADDR+1
+-            lda   P_BANK
+-            sta   K_BC_DSTBANK
+-            lda   PMLI_RD_PARMS+MLI_TRANSLO
+-            sta   K_BC_LEN
+-            lda   PMLI_RD_PARMS+MLI_TRANSHI
+-            sta   K_BC_LEN+1
+-            jsr   BankCopy
+-            lda   K_BC_ERR
+-            beq   :copied
++:hasbytes   lda   PMLI_RD_PARMS+MLI_TRANSHI
++            ldy   PMLI_RD_PARMS+MLI_TRANSLO
++            ldx   #2              ;main disk buffer -> caller's bank
++            jsr   PRC_FILE_BULK
++            bcc   :copied
+             lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+ :copied     jsr   PADV_FL_PTRS
+@@ -139,31 +120,12 @@
+             ora   PRC_REMAIN+1
+             bne   :more
+             jmp   :done
+-:more
+-            jsr   PRC_PCK_CHUNK
+-            jsr   PRC_SEL_CRBNK
+-            sta   P_BANK
+-            lda   #BC_KIND_BANK
+-            sta   K_BC_SRCKIND
+-            lda   PRC_USER_PTR
+-            sta   K_BC_SRCADDR
+-            lda   PRC_USER_PTR+1
+-            sta   K_BC_SRCADDR+1
+-            lda   P_BANK
+-            sta   K_BC_SRCBANK
+-            lda   #BC_KIND_MAIN
+-            sta   K_BC_DSTKIND
+-            lda   #<PMLI_XFER_BUF
+-            sta   K_BC_DSTADDR
+-            lda   #>PMLI_XFER_BUF
+-            jsr   BC_DSTHZ
+-            lda   PRC_CHUNK
+-            sta   K_BC_LEN
++:more       jsr   PRC_PCK_CHUNK
+             lda   PRC_CHUNK+1
+-            sta   K_BC_LEN+1
+-            jsr   BankCopy
+-            lda   K_BC_ERR
+-            beq   :copied
++            ldy   PRC_CHUNK
++            ldx   #0              ;caller's bank -> main disk buffer
++            jsr   PRC_FILE_BULK
++            bcc   :copied
+             lda   #ERR_INVAL
+             jmp   PRC_FAIL_A
+ :copied     lda   #<PMLI_XFER_BUF
+@@ -204,6 +166,30 @@
+             sta   PRC_PARM+MLI_TRANSHI
+             jmp   PCPO_MLIPARM
+ 
++* File transfer bounds: never let the mapped window reach I/O.
++* A:Y = count, X = direction. Permit an exclusive end of $C000.
++PRC_FILE_BULK
++            sta   P_TMP
++            lda   PRC_USER_PTR+1
++            cmp   #2              ;no access to kernel ZP or hardware stack
++            bcc   :fault
++            tya
++            clc
++            adc   PRC_USER_PTR
++            sta   P_TMP2
++            lda   P_TMP
++            adc   PRC_USER_PTR+1
++            bcs   :fault
++            cmp   #$C0
++            bcc   :copy
++            bne   :fault
++            lda   P_TMP2
++            bne   :fault
++:copy       lda   P_TMP
++            jmp   $E106           ;BULK_FILE (os/maux/direct/bulkio.inc)
++:fault      sec
++            rts
++
+ *---------------------------------------------------------------
+ * The spawn fdactions list: PRC_FDA_CHECK (validate, before
+ * anything exists) and PRC_FDACTIONS (replay, after). Moved here

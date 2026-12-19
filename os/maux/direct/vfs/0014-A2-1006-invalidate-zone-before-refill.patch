@@ -1,0 +1,11 @@
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -156,6 +156,8 @@
+     int e = mx_flush_slot(fs, s);
+     if (e != MX_OK)
+         return e;
++    /* The first read can overwrite the victim even if the second fails. */
++    s->valid = 0;
+     if (fs->read_blk512(fs->ctx, zone * (uint32_t)2, s->data) != 0)
+         return MX_EIO;
+     if (fs->read_blk512(fs->ctx, zone * (uint32_t)2 + (uint32_t)1,

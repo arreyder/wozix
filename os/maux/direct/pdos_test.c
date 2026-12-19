@@ -1,0 +1,1207 @@
+/* pdos_test.c -- host test of pdos.c: MLI calls against a real a2minix image,
+ * with a fake 64 KiB Main memory. usage: pdos_test IMAGE (modified in place)
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "pdos.h"
+#include "kbind.h"
+
+static uint8_t mainm[0x10000];
+static uint8_t *img;
+static long img_len;
+static uint8_t *img2;                 /* the second volume (mount tests) */
+static long img2_len;
+static int checks, failed;
+static unsigned block_reads;
+static uint32_t fail_read_block = UINT32_MAX;
+
+/* A2-1391: the unit the VFS last published (vfsp1.up_args reads $12FC). The
+ * block callbacks route it: 1 = the root image, 2..4 = the second image. */
+#define TEST_SP_UNIT 0x12FC
+static uint8_t *unit_img(void)
+{
+    uint8_t u = mainm[TEST_SP_UNIT];
+    if (u == 0 || u == 1)
+        return img;
+    if (img2 && u >= 2 && u <= 4)
+        return img2;
+    return NULL;
+}
+
+#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; \
+    printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
+    printf("\n"); } } while (0)
+
+static int rd(void *ctx, uint32_t blk, uint8_t *buf)
+{
+    uint8_t *im = unit_img();
+    long len = im == img2 ? img2_len : img_len;
+    (void)ctx;
+    if (!im || blk == fail_read_block || (long)(blk + 1) * 512 > len)
+        return -5;
+    block_reads++;
+    memcpy(buf, im + blk * 512, 512);
+    return 0;
+}
+
+static int boot_writes;
+
+static int wr(void *ctx, uint32_t blk, const uint8_t *buf)
+{
+    uint8_t *im = unit_img();
+    long len = im == img2 ? img2_len : img_len;
+    (void)ctx;
+    if (!im)
+        return -5;
+    if (blk < 2) {
+        boot_writes++;
+        return 0;                   /* count them, keep the pattern */
+    }
+    if ((long)(blk + 1) * 512 > len)
+        return -5;
+    memcpy(im + blk * 512, buf, 512);
+    return 0;
+}
+
+/* the 6502 side refuses I/O and language-card pages */
+int pd_cin(void *dst, uint16_t src, uint16_t len)
+{
+    if ((uint32_t)src + len > 0xC000)
+        return -1;
+    memcpy(dst, mainm + src, len);
+    return 0;
+}
+
+int pd_cout(uint16_t dst, const void *src, uint16_t len)
+{
+    if ((uint32_t)dst + len > 0xC000)
+        return -1;
+    memcpy(mainm + dst, src, len);
+    return 0;
+}
+
+/* -- the kernel's side: parameter lists at $1000, paths at $1100 --------- */
+
+#define PARMS 0x1000
+#define PATH1 0x1100
+#define PATH2 0x1180
+#define BUF   0x4000
+
+static void pstr(uint16_t at, const char *s)
+{
+    mainm[at] = (uint8_t)strlen(s);
+    memcpy(mainm + at + 1, s, strlen(s));
+}
+
+static void p16(uint16_t at, uint16_t v)
+{
+    mainm[at] = (uint8_t)v;
+    mainm[at + 1] = (uint8_t)(v >> 8);
+}
+
+static uint16_t g16(uint16_t at)
+{
+    return (uint16_t)(mainm[at] | mainm[at + 1] << 8);
+}
+
+static uint8_t mli_path(uint8_t cmd, uint8_t count, const char *path)
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = count;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    return pd_call(cmd, PARMS);
+}
+
+static int op(const char *path)         /* ref, or -error */
+{
+    uint8_t e = mli_path(0xC8, 3, path);
+
+    return e ? -e : mainm[PARMS + 5];
+}
+
+static uint8_t io(uint8_t cmd, int ref, uint16_t buf, uint16_t req,
+                  uint16_t *done)
+{
+    uint8_t e;
+
+    mainm[PARMS] = 4;
+    mainm[PARMS + 1] = (uint8_t)ref;
+    p16(PARMS + 2, buf);
+    p16(PARMS + 4, req);
+    p16(PARMS + 6, 0xAAAA);
+    e = pd_call(cmd, PARMS);
+    if (done)
+        *done = g16(PARMS + 6);
+    return e;
+}
+
+static uint8_t byref(uint8_t cmd, uint8_t count, int ref)
+{
+    mainm[PARMS] = count;
+    mainm[PARMS + 1] = (uint8_t)ref;
+    return pd_call(cmd, PARMS);
+}
+
+static uint8_t mark(uint8_t cmd, int ref, uint32_t *v)
+{
+    uint8_t e;
+
+    mainm[PARMS] = 2;
+    mainm[PARMS + 1] = (uint8_t)ref;
+    mainm[PARMS + 2] = (uint8_t)*v;
+    mainm[PARMS + 3] = (uint8_t)(*v >> 8);
+    mainm[PARMS + 4] = (uint8_t)(*v >> 16);
+    e = pd_call(cmd, PARMS);
+    *v = g16(PARMS + 2) | (uint32_t)mainm[PARMS + 4] << 16;
+    return e;
+}
+
+static uint8_t create(const char *path, uint8_t type, uint16_t aux,
+                      uint8_t storage)
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = 7;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    mainm[PARMS + 3] = 0xC3;
+    mainm[PARMS + 4] = type;
+    p16(PARMS + 5, aux);
+    mainm[PARMS + 7] = storage;
+    return pd_call(0xC0, PARMS);
+}
+
+static uint8_t rename2(const char *a, const char *b)
+{
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    p16(PARMS + 3, PATH2);
+    pstr(PATH1, a);
+    pstr(PATH2, b);
+    return pd_call(0xC2, PARMS);
+}
+
+static uint8_t gfi(const char *path) { return mli_path(0xC4, 10, path); }
+
+/* Force the ordinary zone cache cold without changing file metadata. */
+static void evict_zones(void)
+{
+    for (unsigned i = 1; i <= MX_CACHE_SLOTS; i++)
+        CHECK(mx_cache_get(&pd.fs, pd.fs.s_zones - i), "read unrelated zone");
+    block_reads = 0;
+}
+
+static void check_failed_zone_fill(void)
+{
+    uint32_t old = pd.fs.s_zones - MX_CACHE_SLOTS;
+    uint32_t incoming = old - 1;
+    uint8_t *old_data = img + old * 1024;
+    uint8_t *incoming_data = img + incoming * 1024;
+    const uint8_t *data;
+
+    memset(old_data, 0x6a, 1024);
+    memset(incoming_data, 0x95, 1024);
+    for (uint32_t zone = old; zone < pd.fs.s_zones; ++zone)
+        CHECK(mx_cache_get(&pd.fs, zone), "warm zone %u", zone);
+    fail_read_block = incoming * 2 + 1;
+    CHECK(!mx_cache_get(&pd.fs, incoming), "second half read must fail");
+    fail_read_block = UINT32_MAX;
+    data = mx_cache_get(&pd.fs, old);
+    CHECK(data && !memcmp(data, old_data, 1024),
+          "old zone is never served under a partially overwritten cache tag");
+    data = mx_cache_get(&pd.fs, incoming);
+    CHECK(data && !memcmp(data, incoming_data, 1024),
+          "retry loads both halves of the incoming zone");
+}
+
+static void check_lookup_cache(void)
+{
+    const char *old = "/tmp/cache-old", *new = "/tmp/cache-new";
+    const char *dir = "/tmp/cache-dir";
+    uint32_t size;
+    uint16_t done;
+    int fd;
+
+    CHECK(gfi("/etc/motd") == 0 && gfi("/etc/rc") == 0, "warm alternating paths");
+    evict_zones();
+    CHECK(gfi("/etc/motd") == 0 && gfi("/etc/rc") == 0 && block_reads == 2,
+          "two cached paths only read their shared inode zone: %u blocks", block_reads);
+
+    fd = op("/etc/motd");
+    CHECK(fd > 0 && io(0xCA, fd, BUF, 1, &done) == 0 && done == 1,
+          "warm descriptor inode");
+    evict_zones();
+    CHECK(io(0xCA, fd, BUF, 1, &done) == 0 && done == 1 &&
+          mainm[BUF] == 'e' && block_reads == 2,
+          "cached inode only reads file data: %u blocks", block_reads);
+    CHECK(byref(0xCC, 1, fd) == 0, "close warm descriptor");
+
+    CHECK(create(old, 0x04, 0, 1) == 0, "create cached test file");
+    fd = op(old);
+    size = 99;
+    CHECK(fd > 0 && mark(0xD1, fd, &size) == 0 && size == 0, "cache zero EOF");
+    mainm[BUF] = 'x';
+    CHECK(io(0xCB, fd, BUF, 1, &done) == 0 && done == 1, "extend via write");
+    CHECK(mark(0xD1, fd, &size) == 0 && size == 1, "EOF refreshed after write");
+    size = 0;
+    CHECK(mark(0xD0, fd, &size) == 0, "truncate warm inode");
+    CHECK(mark(0xD1, fd, &size) == 0 && size == 0, "EOF refreshed after truncate");
+    CHECK(byref(0xCC, 1, fd) == 0, "close cache test file");
+
+    CHECK(gfi(old) == 0 && gfi("/etc/rc") == 0, "warm source, then another path");
+    CHECK(rename2(old, new) == 0 && gfi(old) == 0x46 && gfi(new) == 0,
+          "rename invalidates non-last path");
+    CHECK(mli_path(0xC1, 1, new) == 0 && gfi(new) == 0x46, "unlink invalidates path");
+    CHECK(create(dir, 0x0F, 0, 0x0D) == 0 && gfi(dir) == 0, "mkdir visible");
+    CHECK(mli_path(0xC1, 1, dir) == 0 && gfi(dir) == 0x46, "rmdir invalidates path");
+}
+
+/* A directory as maux's libc reads it: 512 bytes at a time, entry length and
+ * count from the header. Fills names "a b c "; returns the file count. */
+static int listdir(const char *path, char *names, int *blocks)
+{
+    int ref = op(path), n = 0, count, slot = 1;
+    uint16_t done;
+
+    names[0] = 0;
+    *blocks = 0;
+    if (ref < 0)
+        return ref;
+    if (io(0xCA, ref, BUF, 512, &done) || done != 512)
+        return -999;
+    *blocks = 1;
+    count = g16(BUF + 4 + 0x21);
+    CHECK(mainm[BUF + 4 + 0x1F] == 39 && mainm[BUF + 4 + 0x20] == 13,
+          "header geometry %u/%u", mainm[BUF + 4 + 0x1F],
+          mainm[BUF + 4 + 0x20]);
+    while (n < count) {
+        uint8_t *e;
+
+        if (slot == 13) {
+            if (io(0xCA, ref, BUF, 512, &done) || done != 512)
+                return -998;
+            (*blocks)++;
+            slot = 0;
+        }
+        e = mainm + BUF + 4 + 39 * slot++;
+        if (!(e[0] >> 4))
+            continue;
+        strncat(names, (char *)e + 1, e[0] & 15);
+        strcat(names, " ");
+        CHECK(e[0x1D] == 0x80 && !e[0x1C], "case word: verbatim");
+        n++;
+    }
+    CHECK(io(0xCA, ref, BUF, 512, &done) == 0x4C && !done, "directory EOF");
+    byref(0xCC, 1, ref);
+    return n;
+}
+
+/* STATFS free counts against a plain count of the image's bitmaps */
+static void check_counts(void)
+{
+    mx_statfs_t sf;
+    uint32_t k, imax = pd.fs.s_ninodes, zmax = pd.fs.s_zones - pd.fs.s_firstdatazone;
+    uint32_t ifree = 0, zfree = 0;
+    const uint8_t *imap = img + 2 * 1024u;
+    const uint8_t *zmap = imap + (size_t)pd.fs.s_imap_blocks * 1024u;
+
+    if (imax >= pd.fs.imap_bits)
+        imax = pd.fs.imap_bits - 1;
+    if (zmax >= pd.fs.zmap_bits)
+        zmax = pd.fs.zmap_bits - 1;
+    for (k = 1; k <= imax; k++)
+        ifree += !(imap[k >> 3] >> (k & 7) & 1);
+    for (k = 1; k <= zmax; k++)
+        zfree += !(zmap[k >> 3] >> (k & 7) & 1);
+    CHECK(mx_statfs(&pd.fs, &sf) == MX_OK &&
+          sf.free_inodes == ifree && sf.free_blocks == zfree,
+          "statfs counts %u/%u free, the bitmaps say %u/%u",
+          (unsigned)sf.free_blocks, (unsigned)sf.free_inodes,
+          (unsigned)zfree, (unsigned)ifree);
+}
+
+/* -- who is asking: uid, gid, rwx, sticky, set-user-ID (A2-893) ----------- */
+
+/* the glue's credentials for each caller */
+static uint16_t t_uid[16];
+static uint8_t t_gid[16];
+
+static void as(uint8_t pid, uint16_t uid, uint8_t gid)
+{
+    t_uid[pid] = uid;
+    t_gid[pid] = gid;
+}
+
+static void who(uint8_t pid) { pd_who(pid, t_uid[pid], t_gid[pid]); }
+
+static uint8_t setattr(const char *path, uint8_t mask, uint16_t mode,
+                       uint16_t uid, uint16_t gid)
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = 6;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    mainm[PARMS + 3] = mask;
+    p16(PARMS + 4, mode);
+    p16(PARMS + 6, uid);
+    p16(PARMS + 8, gid);
+    return pd_call(0xD8, PARMS);
+}
+
+/* open for reading (the kernel's PRC_ROI says so) or for writing */
+static int opn(const char *path, int ro)
+{
+    mainm[KB_ROI] = ro ? KB_OFTF_RO : 0;
+    return op(path);
+}
+
+/* the loader's open: its own parameter list address */
+static int run(const char *path)
+{
+    uint8_t e;
+
+    memset(mainm + KB_LOADER, 0, 6);
+    mainm[KB_LOADER] = 3;
+    p16(KB_LOADER + 1, PATH1);
+    pstr(PATH1, path);
+    e = pd_call(0xC8, KB_LOADER);
+    return e ? -e : mainm[KB_LOADER + 5];
+}
+
+static int owner_is(const char *path, uint16_t uid, uint16_t gid)
+{
+    uint16_t i;
+    mx_inode_t in;
+    uint16_t ou = mx_uid;
+    uint16_t og = mx_gid;
+    int e;
+
+    mx_uid = 0;                             /* look as root */
+    e = mx_lookup(&pd.fs, path, &i, &in);
+    mx_uid = ou;
+    mx_gid = og;
+    return e == MX_OK && in.uid == uid && in.gid == gid;
+}
+
+static void check_perms(void)
+{
+    enum { ROOT = 1, ALICE = 5, BOB = 6, CAROL = 7 };
+    uint16_t done;
+    int ref;
+
+    as(ROOT, 0, 0);
+    as(ALICE, 1000, 100);
+    as(BOB, 1001, 100);                     /* alice's group */
+    as(CAROL, 1002, 200);                   /* neither */
+    who(ROOT);
+    CHECK(create("/pub", 0x0F, 0, 0x0D) == 0, "perm: mkdir /pub");
+    CHECK(create("/pub/f", 0x04, 0, 1) == 0, "perm: create /pub/f");
+    CHECK(create("/pub/g", 0x04, 0, 1) == 0, "perm: create /pub/g");
+    CHECK(create("/pub/shared", 0x0F, 0, 0x0D) == 0, "perm: mkdir shared");
+    CHECK(create("/pub/d", 0x0F, 0, 0x0D) == 0, "perm: mkdir d");
+    CHECK(create("/pub/d/x", 0x04, 0, 1) == 0, "perm: create d/x");
+    CHECK(owner_is("/pub/f", 0, 0), "perm: root owns what root creates");
+    CHECK(setattr("/pub/f", 7, 0640, 1000, 100) == 0, "perm: chown+chmod f");
+    CHECK(setattr("/pub/g", 7, 0604, 1000, 100) == 0, "perm: chown+chmod g");
+    CHECK(setattr("/pub/shared", 1, 0777, 0, 0) == 0, "perm: shared 0777");
+    CHECK(setattr("/pub/d", 7, 0700, 1000, 100) == 0, "perm: d 0700 alice");
+
+    /* owner, group, other, and root */
+    who(ALICE);
+    CHECK((ref = opn("/pub/f", 1)) >= 1, "perm: owner reads 0640");
+    byref(0xCC, 1, ref);
+    CHECK((ref = opn("/pub/f", 0)) >= 1 &&
+          io(0xCB, ref, BUF, 1, &done) == 0, "perm: owner writes 0640");
+    byref(0xCC, 1, ref);
+    who(BOB);
+    CHECK((ref = opn("/pub/f", 1)) >= 1, "perm: group reads 0640");
+    byref(0xCC, 1, ref);
+    CHECK((ref = opn("/pub/f", 0)) >= 1 && io(0xCB, ref, BUF, 1, &done) == 0x4E,
+          "perm: group may not write 0640 (the open is for either)");
+    byref(0xCC, 1, ref);
+    CHECK(opn("/pub/f", 0) >= 1 && opn("/pub/f", 0) >= 1, "perm: open twice");
+    byref(0xCC, 1, 0);
+    mainm[KB_ROI] = KB_OFTF_AP;
+    CHECK(op("/pub/f") == -0x4E, "perm: append intent is for writing");
+    mainm[KB_ROI] = 0;
+    who(CAROL);
+    CHECK(opn("/pub/f", 1) == -0x4E, "perm: other may not read 0640");
+    CHECK(opn("/pub/g", 1) >= 1, "perm: other reads 0604");
+    byref(0xCC, 1, 0);
+    who(BOB);
+    CHECK(opn("/pub/g", 1) == -0x4E, "perm: the group's bits, not other's");
+    who(ROOT);
+    CHECK((ref = opn("/pub/f", 1)) >= 1 && opn("/pub/f", 0) >= 1 &&
+          opn("/pub/g", 0) >= 1, "perm: root opens anything");
+    byref(0xCC, 1, 0);
+
+    /* a write that comes after the mode was taken away */
+    who(ALICE);
+    ref = opn("/pub/f", 0);
+    who(ROOT);
+    setattr("/pub/f", 1, 0440, 0, 0);
+    who(ALICE);
+    CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "perm: write after chmod 0440");
+    CHECK(io(0xCA, ref, BUF, 1, &done) == 0, "perm: still reads");
+    who(ROOT);
+    setattr("/pub/f", 1, 0200, 0, 0);       /* write-only, owner alice */
+    who(ALICE);
+    CHECK(io(0xCA, ref, BUF, 1, &done) == 0x4E, "perm: read after chmod 0200");
+    byref(0xCC, 1, 0);
+    who(ROOT);
+    setattr("/pub/f", 1, 0640, 0, 0);
+
+    /* search permission on the way: the path cache must not hand a root
+     * lookup to someone else */
+    who(ROOT);
+    CHECK((ref = opn("/pub/d/x", 1)) >= 1, "perm: root walks d");
+    byref(0xCC, 1, ref);
+    CHECK(gfi("/etc/motd") == 0, "perm: warm another root path before changing caller");
+    who(BOB);
+    CHECK(opn("/pub/d/x", 1) == -0x4E && opn("/pub/d/x", 0) == -0x4E,
+          "perm: no search on d (cache)");
+    CHECK(gfi("/pub/d/x") == 0x4E, "perm: no search on d (info)");
+    who(ALICE);
+    CHECK((ref = opn("/pub/d/x", 1)) >= 1, "perm: its owner walks d");
+    byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC6, 1, "/pub/d") == 0, "perm: owner cd d");
+    mli_path(0xC6, 1, "/");
+    who(BOB);
+    CHECK(mli_path(0xC6, 1, "/pub/d") == 0x4E, "perm: no cd d");
+    CHECK(mli_path(0xC6, 1, "/pub") == 0, "perm: cd /pub");
+    mli_path(0xC6, 1, "/");
+
+    /* creating and removing needs write and search in the directory */
+    CHECK(create("/pub/new", 0x04, 0, 1) == 0x4E, "perm: bob cannot create in /pub");
+    CHECK(create("/pub/shared/b", 0x04, 0, 1) == 0, "perm: bob creates in shared");
+    CHECK(owner_is("/pub/shared/b", 1001, 100), "perm: the new file is bob's");
+    CHECK(create("/pub/shared/b2", 0x04, 0x0777, 1) == 0 &&
+          owner_is("/pub/shared/b2", 1001, 100), "perm: aux is not a gid for a text file");
+    CHECK(create("/pub/shared/b3", 0x06, 0x0800, 1) == 0 &&
+          owner_is("/pub/shared/b3", 1001, 0x0800), "perm: but a program's load address");
+    CHECK(create("/pub/d/y", 0x04, 0, 1) == 0x4E, "perm: no create in d");
+    CHECK(mli_path(0xC1, 1, "/pub/d/x") == 0x4E, "perm: no destroy in d");
+    CHECK(rename2("/pub/f", "/pub/h") == 0x4E, "perm: no rename in /pub");
+    who(ROOT);
+    CHECK(create("/pub/rd", 0x0F, 0, 0x0D) == 0, "perm: mkdir /pub/rd");
+    who(BOB);
+    CHECK(mli_path(0xC1, 1, "/pub/rd") == 0x4E, "perm: no rmdir in /pub");
+    who(ROOT);
+    CHECK(mli_path(0xC1, 1, "/pub/rd") == 0, "perm: root removes it");
+    who(BOB);
+    who(CAROL);
+    CHECK(mli_path(0xC1, 1, "/pub/shared/b") == 0, "perm: not sticky: anyone removes");
+    who(BOB);
+    CHECK(mli_path(0xC1, 1, "/pub/shared/b2") == 0, "perm: and its owner");
+
+    /* a sticky directory: /tmp is 01777 */
+    who(ROOT);
+    CHECK(setattr("/tmp", 1, 01777, 0, 0) == 0, "perm: /tmp sticky");
+    who(BOB);
+    CHECK(create("/tmp/bf", 0x04, 0, 1) == 0, "perm: bob creates in /tmp");
+    who(ALICE);
+    CHECK(mli_path(0xC1, 1, "/tmp/bf") == 0x4E, "perm: sticky: no destroy of bob's");
+    CHECK(rename2("/tmp/bf", "/tmp/af") == 0x4E, "perm: sticky: no rename of bob's");
+    CHECK(create("/tmp/af", 0x04, 0, 1) == 0, "perm: alice creates in /tmp");
+    CHECK(rename2("/tmp/af", "/tmp/bf") == 0x4E, "perm: sticky: no rename over bob's");
+    CHECK(rename2("/tmp/af", "/tmp/af2") == 0, "perm: sticky: rename her own");
+    who(BOB);
+    CHECK(mli_path(0xC1, 1, "/tmp/af2") == 0x4E, "perm: sticky: bob not alice's");
+    CHECK(mli_path(0xC1, 1, "/tmp/bf") == 0, "perm: sticky: bob removes his own");
+    who(ROOT);
+    CHECK(mli_path(0xC1, 1, "/tmp/af2") == 0, "perm: sticky: root removes any");
+    who(BOB);                           /* a move between directories */
+    CHECK(create("/tmp/bx", 0x04, 0, 1) == 0, "perm: sticky: bob's file to move");
+    who(ALICE);
+    CHECK(rename2("/tmp/bx", "/pub/shared/bx") == 0x4E,
+          "perm: sticky: not move bob's file out");
+    who(BOB);
+    CHECK(rename2("/tmp/bx", "/pub/bx") == 0x4E, "perm: not move into a directory it may not write");
+    CHECK(rename2("/tmp/bx", "/pub/shared/bx") == 0, "perm: but his own into one he may");
+    CHECK(mli_path(0xC1, 1, "/pub/shared/bx") == 0, "perm: and remove it");
+    who(ALICE);
+    CHECK(rename2("/pub/f", "/pub/shared/f2") == 0x4E,
+          "perm: not move her own file out of a directory she may not write");
+    who(BOB);
+    CHECK(create("/pub/shared/bd", 0x0F, 0, 0x0D) == 0 &&
+          owner_is("/pub/shared/bd", 1001, 100), "perm: a directory it makes is its own");
+    CHECK(mli_path(0xC1, 1, "/pub/shared/bd") == 0, "perm: and removes");
+    who(ROOT);
+    CHECK(setattr("/tmp", 2, 0, 1000, 0) == 0, "perm: alice owns /tmp");
+    who(BOB);
+    create("/tmp/bf", 0x04, 0, 1);
+    who(ALICE);
+    CHECK(mli_path(0xC1, 1, "/tmp/bf") == 0, "perm: sticky: the directory's owner removes");
+    who(ROOT);
+    setattr("/tmp", 2, 0, 0, 0);
+
+    /* chmod, chown, set file info */
+    who(BOB);
+    CHECK(setattr("/pub/f", 1, 0666, 0, 0) == 0x4E, "perm: bob cannot chmod alice's");
+    CHECK(mli_path(0xC3, 7, "/pub/f") == 0x4E, "perm: bob cannot set its info");
+    who(ALICE);
+    CHECK(setattr("/pub/f", 1, 0660, 0, 0) == 0, "perm: alice chmods her own");
+    CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 0x4E, "perm: alice cannot give it away");
+    CHECK(setattr("/pub/f", 4, 0, 0, 100) == 0 && owner_is("/pub/f", 1000, 100),
+          "perm: but a gid (the aux type) is its owner's to set");
+    CHECK(setattr("/pub/f", 6, 0, 1000, 100) == 0x4E, "perm: with a uid, root's");
+    who(BOB);
+    CHECK(setattr("/pub/f", 4, 0, 0, 100) == 0x4E, "perm: and not another's");
+    who(ALICE);
+    who(ROOT);
+    CHECK(setattr("/pub/f", 2, 0, 1001, 0) == 0 && owner_is("/pub/f", 1001, 100),
+          "perm: root gives it away");
+    CHECK(setattr("/pub/f", 7, 0640, 1000, 100) == 0, "perm: and back");
+
+    /* the loader: x, no r needed; set-user-ID goes to the kernel */
+    CHECK(create("/pub/x", 0x06, 0x0800, 1) == 0, "perm: create /pub/x");
+    CHECK((ref = opn("/pub/x", 0)) >= 1 && io(0xCB, ref, BUF, 4, &done) == 0,
+          "perm: fill /pub/x");
+    byref(0xCC, 1, ref);
+    CHECK(setattr("/pub/x", 7, 0711, 1000, 100) == 0, "perm: x 0711");
+    CHECK(create("/pub/su", 0x06, 0x0800, 1) == 0, "perm: create /pub/su");
+    CHECK(setattr("/pub/su", 7, 04755, 0, 0) == 0, "perm: su 04755");
+    CHECK(create("/pub/sg", 0x06, 0x0800, 1) == 0, "perm: create /pub/sg");
+    CHECK(setattr("/pub/sg", 7, 02755, 0, 5) == 0, "perm: sg 02755 (not honoured: a gid is a load address)");
+    who(CAROL);
+    CHECK(run("/pub/f") == -0x4E, "perm: no x: not run");
+    CHECK((ref = run("/pub/x")) >= 1, "perm: other runs 0711");
+    CHECK(io(0xCA, ref, BUF, 4, &done) == 0 && done == 4,
+          "perm: the loader reads without r (%u)", done);
+    byref(0xCC, 1, ref);
+    CHECK(opn("/pub/x", 1) == -0x4E, "perm: but nobody else reads it");
+    /* the kernel's look at a program (the loader's, and the warm-spawn probe that
+     * never opens the file): the same x, the same set-user-ID note */
+    mainm[KB_XGFI] = 1;
+    memset(mainm + KB_SUID, 0xEE, 4);
+    CHECK(gfi("/pub/f") == 0x4E, "perm: a look at a program asks for x");
+    CHECK(gfi("/pub/x") == 0 && mainm[KB_SUID] == 0xEE, "perm: x for other: ok, no note");
+    CHECK(gfi("/pub/su") == 0 && mainm[KB_SUID] == CAROL && mainm[KB_SUID + 1] == 0 &&
+          mainm[KB_SUID + 3] == 200, "perm: set-user-ID is noted by the look too");
+    mainm[KB_XGFI] = 0;
+    memset(mainm + KB_SUID, 0xEE, 4);
+    CHECK(gfi("/pub/f") == 0 && gfi("/pub/su") == 0 && mainm[KB_SUID] == 0xEE,
+          "perm: an ordinary stat asks for neither");
+    memset(mainm + KB_SUID, 0xEE, 4);
+    CHECK((ref = run("/pub/x")) >= 1 && mainm[KB_SUID] == 0xEE,
+          "perm: a plain program leaves K_SUID alone");
+    byref(0xCC, 1, ref);
+    CHECK((ref = run("/pub/su")) >= 1 && mainm[KB_SUID] == CAROL &&
+          mainm[KB_SUID + 1] == 0 && mainm[KB_SUID + 2] == 0 &&
+          mainm[KB_SUID + 3] == 200, "perm: set-user-ID: root, her own gid");
+    byref(0xCC, 1, ref);
+    memset(mainm + KB_SUID, 0xEE, 4);
+    CHECK((ref = run("/pub/sg")) >= 1 && mainm[KB_SUID] == 0xEE,
+          "perm: set-group-ID does nothing");
+    byref(0xCC, 1, 0);
+
+    who(ROOT);
+    byref(0xCC, 1, 0);
+}
+
+
+/* -- the clock and the volume's state (A2-902) ---------------------------- */
+
+static uint16_t sb_state(void)          /* VALID, as the volume has it */
+{
+    return (uint16_t)(img[1024 + 18] | img[1024 + 19] << 8);
+}
+
+static void set_ticks(uint32_t t)
+{
+    for (int i = 0; i < 4; i++)
+        mainm[KB_TICKS + i] = (uint8_t)(t >> (8 * i));
+}
+
+static uint8_t set_clock(uint32_t t)    /* SETATTR with the clock bit alone */
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = 6;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, "/");
+    mainm[PARMS + 3] = PD_SA_CLOCK;
+    p16(PARMS + 10, (uint16_t)t);
+    p16(PARMS + 12, (uint16_t)(t >> 16));
+    return pd_call(PD_SETATTR, PARMS);
+}
+
+static uint32_t times_of(const char *path, uint32_t *a, uint32_t *c)
+{
+    uint16_t i;
+    mx_inode_t n;
+
+    if (mx_lookup(&pd.fs, path, &i, &n) != MX_OK)
+        return 0xFFFFFFFFu;
+    if (a)
+        *a = n.atime;
+    if (c)
+        *c = n.ctime;
+    return n.mtime;
+}
+
+static void check_clock(void)
+{
+    const uint32_t T = 1797017455ul;     /* 2026-12-11 19:30:55 UTC */
+    uint32_t a, c, m;
+    uint16_t done;
+    int ref;
+
+    who(0);
+    set_ticks(6000);                     /* 100 s since boot */
+    CHECK(create("/tmp/c0", 0x04, 0, 1) == 0, "create before the clock");
+    CHECK(times_of("/tmp/c0", &a, &c) == 0 && a == 0 && c == 0,
+          "no clock: the times stay 0");
+    CHECK(pd_call(0x82, PARMS) == 0 && !g16(0xBF90) && !g16(0xBF92),
+          "no clock: GET_TIME leaves the global page empty");
+
+    as(5, 1000, 100);
+    who(5);
+    CHECK(set_clock(T) == 0x4E, "an ordinary user may not set the clock");
+    who(0);
+    CHECK(set_clock(T) == 0, "root sets it");
+    CHECK(create("/tmp/c1", 0x04, 0, 1) == 0, "create after the clock");
+    m = times_of("/tmp/c1", &a, &c);
+    CHECK(m == T && a == T && c == T, "a new file: all three times are now (%lu %lu %lu)",
+          (unsigned long)a, (unsigned long)m, (unsigned long)c);
+    CHECK(times_of("/tmp", 0, 0) == T, "its directory's mtime moved with the entry");
+
+    set_ticks(6000 + 60 * 7);            /* 7 s later */
+    ref = op("/tmp/c1");
+    CHECK(ref >= 1, "open c1");
+    memcpy(mainm + BUF, "x", 1);
+    CHECK(io(0xCB, ref, BUF, 1, &done) == 0 && done == 1, "write one byte");
+    byref(0xCC, 1, ref);
+    m = times_of("/tmp/c1", &a, &c);
+    CHECK(m == T + 7 && c == T + 7 && a == T, "a write: mtime and ctime move, atime stays (%lu %lu %lu)",
+          (unsigned long)a, (unsigned long)m, (unsigned long)c);
+    CHECK(g16(0xBF90) == (26 << 9 | 12 << 5 | 11) && mainm[0xBF92] == 31 && mainm[0xBF93] == 19,
+          "CLOSE refreshed the global page: 2026-12-11 19:31 (%04X %u:%u)", g16(0xBF90),
+          mainm[0xBF93], mainm[0xBF92]);
+
+    set_ticks(6000 + 60 * 70);           /* a minute and a bit on */
+    CHECK(setattr("/tmp/c1", 1, 0600, 0, 0) == 0, "chmod");
+    m = times_of("/tmp/c1", &a, &c);
+    CHECK(m == T + 7 && c == T + 70 && a == T, "chmod: ctime only (%lu %lu)", (unsigned long)m, (unsigned long)c);
+    CHECK(pd_call(0x82, PARMS) == 0 && mainm[0xBF92] == 32,
+          "GET_TIME: now 19:32");
+    CHECK(gfi("/tmp/c1") == 0 && g16(PARMS + 10) == (26 << 9 | 12 << 5 | 11) &&
+          mainm[PARMS + 12] == 31 && mainm[PARMS + 13] == 19,
+          "GET_FILE_INFO shows it: modified 19:31");
+    CHECK(mx_setattr(&pd.fs, "/tmp/c1", MX_SA_MTIME, 0, 0, 0, 1000000000ul) == MX_OK &&
+          times_of("/tmp/c1", &a, &c) == 1000000000ul && c == 1000000000ul,
+          "an explicit mtime (touch) still wins");
+}
+
+static void check_state(void)
+{
+    int ref;
+
+    CHECK(sb_state() == 0, "mounted: the volume is dirty (%u)", sb_state());
+    CHECK(create("/tmp/s1", 0x04, 0, 1) == 0 && sb_state() == 0,
+          "a change leaves it dirty (not marked clean after every call)");
+    ref = op("/tmp/s1");
+    CHECK(ref >= 1, "open s1");
+    CHECK(byref(0xCD, 1, ref) == 0 && sb_state() == 0, "FLUSH of one file: still dirty");
+    CHECK(byref(0xCD, 1, 0) == 0 && sb_state() == 1, "FLUSH of all (sync): clean");
+    CHECK(create("/tmp/s2", 0x04, 0, 1) == 0 && sb_state() == 0, "a change after it: dirty again");
+    as(5, 1000, 100);
+    who(5);
+    memset(mainm + PARMS, 0, 32);               /* sync(2): SETATTR, the sync bit alone */
+    mainm[PARMS] = 6;
+    mainm[PARMS + 3] = PD_SA_SYNC;
+    CHECK(pd_call(PD_SETATTR, PARMS) == 0 && sb_state() == 1, "sync(2), by anyone: clean");
+    who(0);
+    CHECK(create("/tmp/s2b", 0x04, 0, 1) == 0 && sb_state() == 0, "and dirty by the next change");
+    CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "CLOSE of all (bye, shutdown): clean");
+
+    /* a volume left dirty is reported at the mount, a clean one is not */
+    CHECK(create("/tmp/s3", 0x04, 0, 1) == 0 && sb_state() == 0, "dirty once more");
+    pd_init(rd, wr);
+    pd.slot = 7;
+    memset(mainm + PARMS, 0, 4);
+    mainm[PARMS + 4] = 63;                       /* A2-1385: vfs, no tmpfs */
+    mainm[PARMS + 5] = 0xFF;
+    CHECK(pd_call(PD_MOUNT, PARMS) == 0xDD && pd.mounted && sb_state() == 0 &&
+          g16(PARMS + 6) == pd.fs.s_ninodes && mainm[PARMS + 8] == 63 &&
+          mainm[PARMS + 9] == 0xFF && mainm[PARMS + 10] == 0,
+          "mounting a dirty volume: mounted, and says so (E_DIRTY)");
+    CHECK(gfi("/tmp/s3") == 0, "and it works");
+    CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "synced");
+    pd_init(rd, wr);
+    pd.slot = 7;
+    mainm[PARMS + 4] = 63;
+    mainm[PARMS + 5] = 61;
+    CHECK(pd_call(PD_MOUNT, PARMS) == 0 && sb_state() == 0 &&
+          g16(PARMS + 6) == pd.fs.s_ninodes && mainm[PARMS + 8] == 63 &&
+          mainm[PARMS + 9] == 61 && mainm[PARMS + 10] == 1,
+          "mounting a clean one: no word, and dirty from then on");
+    CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "and clean at the end (the fsck below wants it)");
+}
+
+/* -- A2-1391: the mount table, through the private MLI calls ------------ */
+
+static uint8_t mnt_op(uint8_t op, const char *path, uint8_t unit)
+{
+    mainm[PARMS] = op;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    mainm[PARMS + 3] = unit;
+    return pd_call(op == 1 ? PD_MMOUNT : PD_UMOUNT, PARMS);
+}
+
+static uint8_t mnt_list(void)
+{
+    memset(mainm + PARMS, 0, 4);
+    mainm[PARMS] = 6;
+    p16(PARMS + 1, BUF);
+    return pd_call(PD_MNTLST, PARMS);
+}
+
+static void check_mounts(void)
+{
+    uint16_t done;
+    uint32_t res;
+    int ref, ref2;
+
+    mli_path(0xC6, 1, "/");                    /* a known cwd */
+    /* A2-1412: a fixed point with no volume must fall back to the root */
+    CHECK(create("/home/pre", 0x04, 0, 1) == 0,
+          "create under an unmounted /home");
+    ref = op("/home/pre");
+    CHECK(ref >= 1, "open it back on the root: %d", ref);
+    if (ref >= 1)
+        byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC1, 1, "/home/pre") == 0, "drop it");
+    CHECK(mnt_list() == 0, "PD_MNTLST works");
+    CHECK(mainm[BUF] == 1 && !mainm[BUF + 1] && !mainm[BUF + 2],
+          "root unit 1, /mnt and /home off");
+
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, "/");
+    p16(PARMS + 3, BUF);
+    CHECK(pd_call(0xDB, PARMS) == 0, "statfs /");
+    res = (uint32_t)mainm[BUF + 24] | (uint32_t)mainm[BUF + 25] << 8 |
+          (uint32_t)mainm[BUF + 26] << 16 | (uint32_t)mainm[BUF + 27] << 24;
+    CHECK(res == 0x50530107u, "statfs reserved = slot 7 unit 1 'SP' (%08lx)",
+          (unsigned long)res);
+
+    CHECK(mnt_op(1, "/mnt", 2) == 0, "mount unit 2 at /mnt");
+    CHECK(mnt_list() == 0 && mainm[BUF] == 1 && mainm[BUF + 1] == 2,
+          "the table shows root 1 and /mnt 2");
+    ref = op("/mnt/b.txt");
+    CHECK(ref >= 1, "open /mnt/b.txt: %d", ref);
+    CHECK(io(0xCA, ref, BUF, 13, &done) == 0 && done == 13 &&
+          !memcmp(mainm + BUF, "second volume", 13), "read the second volume");
+    ref2 = op("/etc/motd");
+    CHECK(ref2 >= 1, "open the root while /mnt is mounted");
+    {
+        uint32_t back = 0;
+        CHECK(mark(0xCE, ref, &back) == 0, "rewind the mounted fd");
+    }
+    CHECK(io(0xCA, ref, BUF, 6, &done) == 0 && !memcmp(mainm + BUF, "second", 6),
+          "the mounted fd reads its own volume after a switch");
+    CHECK(io(0xCA, ref2, BUF, 5, &done) == 0 && !memcmp(mainm + BUF, "hello", 5),
+          "the root fd reads the root after a switch");
+    CHECK(byref(0xCC, 1, ref) == 0 && byref(0xCC, 1, ref2) == 0, "both close");
+
+    CHECK(mnt_op(2, "/mnt", 0) == 0, "umount /mnt");
+    CHECK(mnt_list() == 0 && !mainm[BUF + 1], "the /mnt slot is clear");
+    CHECK(op("/mnt/b.txt") == -0x46, "/mnt is the root's again");
+
+    CHECK(mnt_op(2, "/", 0) == 0x50, "root-umount guard (EBUSY)");
+    CHECK(mnt_op(2, "/nope", 0) == 0x46, "umount of a non-point (ENOENT)");
+    CHECK(mnt_op(2, "/mnt", 0) == 0x46, "umount of an unmounted point (ENOENT)");
+    CHECK(mnt_op(1, "/mnt", 0) == 0x53, "unit 0 refused (EINVAL)");
+    CHECK(mnt_op(1, "/mnt", 9) == 0x53, "unit 9 refused (EINVAL)");
+    CHECK(mnt_op(1, "/var", 2) == 0x53, "a non-point is refused (EINVAL)");
+    CHECK(mnt_op(1, "/mnt/x", 2) == 0x53, "a nested path is refused (EINVAL)");
+
+    CHECK(mnt_op(1, "/mnt", 2) == 0, "mount unit 2 again");
+    CHECK(mnt_op(1, "/mnt", 3) == 0x50, "the point twice (EBUSY)");
+    CHECK(mnt_op(1, "/home", 2) == 0x50, "the unit twice (EBUSY)");
+    ref = op("/mnt/b.txt");
+    CHECK(mnt_op(2, "/mnt", 0) == 0x50, "umount with a file open (EBUSY)");
+    byref(0xCC, 1, ref);
+    CHECK(mnt_op(2, "/mnt", 0) == 0, "umount after the close");
+
+    CHECK(mnt_op(1, "/home", 5) == 0x27, "unit 5 has no volume (E_IO)");
+    CHECK(mnt_list() == 0 && !mainm[BUF + 2], "no /home entry after the failure");
+    ref = op("/etc/motd");
+    CHECK(ref >= 1, "the root still works after the failed mount");
+    byref(0xCC, 1, ref);
+
+    CHECK(mnt_op(1, "/mnt", 2) == 0, "mount 2 /mnt");
+    CHECK(mnt_op(1, "/home", 3) == 0, "mount 3 /home");
+    CHECK(mnt_list() == 0 && mainm[BUF + 1] == 2 && mainm[BUF + 2] == 3,
+          "both additional mounts listed");
+    CHECK(mnt_op(1, "/mnt", 4) == 0x50, "the table is full (EBUSY)");
+    CHECK(mnt_op(2, "/mnt", 0) == 0 && mnt_op(2, "/home", 0) == 0,
+          "both unmounted");
+    CHECK(mnt_list() == 0 && !mainm[BUF + 1] && !mainm[BUF + 2],
+          "only the root remains");
+    /* A2-1412: the create/delete under /home left dirty zones; sync so the
+     * saved image is clean (the shell fsck after this test wants s_state=1) */
+    CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "final sync is clean");
+}
+
+int main(int argc, char **argv)
+{
+    char names[4096];
+    uint16_t done;
+    uint32_t v;
+    int ref, ref2, n, blocks, i;
+    FILE *f;
+    int do_mounts = 0;
+
+    if (argc < 2 || argc > 4 || !(f = fopen(argv[1], "rb"))) {
+        fprintf(stderr, "usage: pdos_test IMAGE [count | mount IMAGE2]\n");
+        return 2;
+    }
+    fseek(f, 0, SEEK_END);
+    img_len = ftell(f);
+    rewind(f);
+    img = malloc((size_t)img_len);
+    if (fread(img, 1, (size_t)img_len, f) != (size_t)img_len)
+        return 2;
+    fclose(f);
+    memset(img, 0xA5, 1024);        /* a boot block: stage 1 lives there */
+    if (argc == 4) {
+        if (strcmp(argv[2], "mount") || !(f = fopen(argv[3], "rb")))
+            return 2;
+        fseek(f, 0, SEEK_END);
+        img2_len = ftell(f);
+        rewind(f);
+        img2 = malloc((size_t)img2_len);
+        if (fread(img2, 1, (size_t)img2_len, f) != (size_t)img2_len)
+            return 2;
+        fclose(f);
+        memset(img2, 0xA5, 1024);
+        do_mounts = 1;
+    }
+
+    pd_init(rd, wr);
+    pd.slot = 7;
+    mainm[TEST_SP_UNIT] = 1;        /* the glue stages the boot unit */
+    CHECK(gfi("/") == 0x27, "a call before the mount");
+    memset(mainm + PARMS, 0, 4);
+    mainm[PARMS + 4] = 7;                        /* A2-1385: the placement */
+    mainm[PARMS + 5] = 5;
+    CHECK(pd_call(PD_MOUNT, PARMS) == 0, "mount");
+    CHECK(g16(PARMS + 6) == pd.fs.s_ninodes && mainm[PARMS + 8] == 7 &&
+          mainm[PARMS + 9] == 5 && mainm[PARMS + 10] == 1,
+          "mount publishes inodes/vfs/tmpfs/clean: ino=%u vfs=%u tmpfs=%u clean=%u",
+          g16(PARMS + 6), mainm[PARMS + 8], mainm[PARMS + 9], mainm[PARMS + 10]);
+
+    check_counts();
+    if (argc == 3)                  /* only that, on another geometry */
+        return failed ? 1 : 0;
+
+    check_failed_zone_fill();
+    check_lookup_cache();
+
+    CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");
+    CHECK(mx_setattr(&pd.fs, "/etc/dated", MX_SA_MTIME, 0, 0, 0,
+                     1796999400ul) == MX_OK, "date it");   /* 2026-12-11 14:30 */
+
+    /* open, read, marks */
+    ref = op("/etc/motd");
+    CHECK(ref >= 1, "open /etc/motd: %d", ref);
+    CHECK(io(0xCA, ref, BUF, 5, &done) == 0 && done == 5 &&
+          !memcmp(mainm + BUF, "hello", 5), "read 5");
+    v = 0;
+    CHECK(mark(0xCF, ref, &v) == 0 && v == 5, "GET_MARK %u", (unsigned)v);
+    v = 0;
+    CHECK(mark(0xD1, ref, &v) == 0 && v == 12, "GET_EOF %u", (unsigned)v);
+    v = 6;
+    CHECK(mark(0xCE, ref, &v) == 0, "SET_MARK");
+    CHECK(io(0xCA, ref, BUF, 100, &done) == 0 && done == 6 &&
+          !memcmp(mainm + BUF, "world\n", 6), "read after seek: %u", done);
+    CHECK(io(0xCA, ref, BUF, 100, &done) == 0x4C && done == 0, "EOF");
+    CHECK(io(0xCA, ref, 0xBFFF, 100, &done) == 0x4C, "EOF touches no buffer");
+    v = 0;
+    mark(0xCE, ref, &v);
+    CHECK(io(0xCA, ref, 0xBFFF, 100, &done) == 0x53, "buffer into I/O");
+    CHECK(byref(0xCC, 1, ref) == 0, "close");
+    CHECK(io(0xCA, ref, BUF, 1, &done) == 0x43, "read after close");
+    CHECK(op("/nope") == -0x46, "open missing: %d", op("/nope"));
+    CHECK(op("/etc/motd/x") == -0xEC, "a file as a directory");
+
+    /* paths: high bits, doubled and trailing slashes, the prefix */
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = 1;
+    p16(PARMS + 1, BUF);
+    CHECK(pd_call(0xC7, PARMS) == 0 && mainm[BUF] == 1 &&
+          mainm[BUF + 1] == '/', "prefix is / after mount");
+    CHECK(mli_path(0xC6, 1, "/etc/") == 0, "SET_PREFIX /etc/");
+    mainm[PARMS] = 1;
+    p16(PARMS + 1, BUF);
+    CHECK(pd_call(0xC7, PARMS) == 0 && mainm[BUF] == 5 &&
+          !memcmp(mainm + BUF + 1, "/etc/", 5), "GET_PREFIX /etc/");
+    CHECK((ref = op("motd")) >= 1, "relative open");
+    byref(0xCC, 1, ref);
+    CHECK((ref = op("\xAF" "etc\xAF\xAF" "motd")) >= 1, "high-bit path");
+    byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC6, 1, "motd") == 0xEC, "SET_PREFIX to a file");
+    CHECK(mli_path(0xC6, 1, "..") == 0, "SET_PREFIX ..");
+    CHECK(mli_path(0xC6, 1, "/") == 0, "SET_PREFIX /");
+    CHECK(op("") == -0x40, "empty path");
+
+    /* A2-888: the remembered path must not outlive a change to what it names */
+    {
+        uint8_t e1, e2;
+        int r;
+
+        CHECK(create("/tmp/pc", 0x04, 0, 1) == 0, "path cache: create /tmp/pc");
+        CHECK((r = op("/tmp/pc")) >= 1, "path cache: open it");
+        byref(0xCC, 1, r);
+        CHECK((r = op("/tmp/pc")) >= 1, "path cache: open it again (remembered)");
+        byref(0xCC, 1, r);
+        CHECK(mli_path(0xC1, 1, "/tmp/pc") == 0, "path cache: destroy it");
+        e1 = (uint8_t)-op("/tmp/pc");
+        CHECK(e1 == 0x46, "path cache: gone after the destroy, not found (%02X)", e1);
+        CHECK(create("/tmp/pc", 0x04, 0, 1) == 0, "path cache: create it again");
+        CHECK(rename2("/tmp/pc", "/tmp/pc2") == 0, "path cache: rename it");
+        e1 = (uint8_t)-op("/tmp/pc");
+        e2 = (r = op("/tmp/pc2")) >= 1 ? 0 : (uint8_t)-r;
+        CHECK(e1 == 0x46 && !e2, "path cache: the old name is gone, the new one opens (%02X %02X)", e1, e2);
+        if (r >= 1)
+            byref(0xCC, 1, r);
+        CHECK(mli_path(0xC1, 1, "/tmp/pc2") == 0, "path cache: remove it");
+    }
+
+    /* create, write, append, read back */
+    CHECK(create("/tmp/new", 0x04, 0, 1) == 0, "create");
+    CHECK(create("/tmp/new", 0x04, 0, 1) == 0x47, "create again");
+    CHECK(create("/nodir/x", 0x04, 0, 1) == 0x46, "create in a missing dir");
+    ref = op("/tmp/new");
+    for (i = 0; i < 3000; i++)
+        mainm[BUF + i] = (uint8_t)(i * 7);
+    CHECK(io(0xCB, ref, BUF, 3000, &done) == 0 && done == 3000, "write 3000");
+    v = 9000;
+    CHECK(mark(0xCE, ref, &v) == 0, "seek past EOF");
+    CHECK(io(0xCB, ref, BUF, 10, &done) == 0 && done == 10, "write after hole");
+    v = 0;
+    CHECK(mark(0xD1, ref, &v) == 0 && v == 9010, "EOF %u", (unsigned)v);
+    v = 2999;
+    mark(0xCE, ref, &v);
+    CHECK(io(0xCA, ref, BUF + 4000, 3, &done) == 0 && done == 3 &&
+          mainm[BUF + 4000] == (uint8_t)(2999 * 7) && !mainm[BUF + 4001],
+          "read into the hole");
+    {   /* whole zones of hole, from the middle of one (A2-888: a read goes
+         * from the cache slot to the caller, a hole from a cleared stage) */
+        int bad = 0;
+
+        memset(mainm + BUF + 6000, 0xA5, 2000);
+        v = 4100;
+        mark(0xCE, ref, &v);
+        CHECK(io(0xCA, ref, BUF + 6000, 1900, &done) == 0 && done == 1900,
+              "read 1900 across hole zones");
+        for (i = 0; i < 1900; i++)
+            bad += mainm[BUF + 6000 + i] != 0;
+        CHECK(!bad && mainm[BUF + 6000 + 1900] == 0xA5, "the hole reads zero, no further");
+        v = 8999;                               /* the last hole byte, then the data */
+        mark(0xCE, ref, &v);
+        CHECK(io(0xCA, ref, BUF + 6000, 11, &done) == 0 && done == 11 &&
+              !mainm[BUF + 6000] && mainm[BUF + 6001] == (uint8_t)(0 * 7),
+              "from the hole into the data after it");
+    }
+    v = 100;
+    CHECK(mark(0xD0, ref, &v) == 0, "SET_EOF 100");
+    v = 0;
+    mark(0xD1, ref, &v);
+    CHECK(v == 100, "truncated to %u", (unsigned)v);
+    CHECK(byref(0xCD, 1, ref) == 0 && byref(0xCC, 1, ref) == 0,
+          "flush, close");
+    CHECK(gfi("/tmp/new") == 0 && mainm[PARMS + 3] == 0xE3 &&
+          mainm[PARMS + 4] == 0x04 && mainm[PARMS + 7] == 1 &&
+          g16(PARMS + 8) == 1, "GFI of the new file");
+
+    /* attributes: aux is gid, type BIN sets x, no write access = read only */
+    CHECK(create("/tmp/prog", 0x06, 0x0800, 1) == 0, "create BIN");
+    CHECK(gfi("/tmp/prog") == 0 && mainm[PARMS + 4] == 0x06 &&
+          g16(PARMS + 5) == 0x0800, "BIN with aux $0800");
+    CHECK(gfi("/bin/sh") == 0 && g16(PARMS + 5) == 0x0800 &&
+          mainm[PARMS + 4] == 0x06, "/bin/sh loads at $0800");
+    memset(mainm + PARMS, 0, 16);
+    mainm[PARMS] = 7;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, "/tmp/prog");
+    mainm[PARMS + 3] = 0x01;                    /* read only */
+    mainm[PARMS + 4] = 0x04;
+    p16(PARMS + 5, 0x1234);
+    p16(PARMS + 10, (26 << 9) | (12 << 5) | 11);
+    mainm[PARMS + 12] = 30;
+    mainm[PARMS + 13] = 14;
+    CHECK(pd_call(0xC3, PARMS) == 0, "SET_FILE_INFO");
+    CHECK(gfi("/tmp/prog") == 0 && mainm[PARMS + 3] == 0x21 &&
+          mainm[PARMS + 4] == 0x04 && g16(PARMS + 5) == 0x1234,
+          "attributes read back");
+    CHECK(!g16(PARMS + 10) && !g16(PARMS + 12), "no clock: dates not written");
+    /* a2minix put with no time: zero; a dated inode converts */
+    CHECK(gfi("/etc/dated") == 0 &&
+          g16(PARMS + 10) == ((26 << 9) | (12 << 5) | 11) &&
+          mainm[PARMS + 12] == 30 && mainm[PARMS + 13] == 14,
+          "date conversion: %04x %02u:%02u", g16(PARMS + 10),
+          mainm[PARMS + 13], mainm[PARMS + 12]);
+    mainm[KB_ROI] = 0;
+    ref = op("/tmp/prog");
+    CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "write to read only");
+    CHECK(mli_path(0xC1, 1, "/tmp/prog") == 0x4E, "destroy read only");
+    byref(0xCC, 1, ref);
+
+    /* SETATTR: mode, owner, group and time at once, by path */
+    memset(mainm + PARMS, 0, 14);
+    mainm[PARMS] = 6;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, "/etc/rc");
+    mainm[PARMS + 3] = 7;
+    p16(PARMS + 4, 0600);
+    p16(PARMS + 6, 12);
+    p16(PARMS + 8, 34);
+    CHECK(pd_call(PD_SETATTR, PARMS) == 0, "SETATTR");
+    {
+        uint16_t i2 = 0;
+        mx_inode_t st;
+
+        CHECK(mx_lookup(&pd.fs, "/etc/rc", &i2, &st) == MX_OK &&
+              (st.mode & 07777) == 0600 && st.uid == 12 && st.gid == 34,
+              "mode %o uid %u gid %u", st.mode & 07777, st.uid, st.gid);
+    }
+    pstr(PATH1, "/nope");
+    CHECK(pd_call(PD_SETATTR, PARMS) == 0x46, "SETATTR on a missing file");
+    mainm[PARMS] = 5;
+    CHECK(pd_call(PD_SETATTR, PARMS) == 0x04, "SETATTR parameter count");
+
+    /* hard link and statfs by path */
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    p16(PARMS + 3, PATH2);
+    pstr(PATH1, "/etc/motd");
+    pstr(PATH2, "/tmp/motd2");
+    CHECK(pd_call(PD_LINK, PARMS) == 0, "LINK");
+    CHECK(pd_call(PD_LINK, PARMS) == 0x47, "LINK over an existing name");
+    {
+        uint16_t i1 = 0, i2 = 0;
+        mx_inode_t st;
+
+        CHECK(mx_lookup(&pd.fs, "/etc/motd", &i1, &st) == MX_OK &&
+              mx_lookup(&pd.fs, "/tmp/motd2", &i2, &st) == MX_OK &&
+              i1 == i2 && st.nlinks == 2, "one inode, two names");
+    }
+    CHECK(mli_path(0xC1, 1, "/tmp/motd2") == 0, "drop the second name");
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    p16(PARMS + 3, BUF);
+    pstr(PATH1, "/tmp");
+    memset(mainm + BUF, 0xEE, 32);
+    CHECK(pd_call(PD_STATFS, PARMS) == 0, "STATFS");
+    /* A2-1391: the wire grew to the full 28-byte mx_statfs_t, so the
+     * reserved word now carries the mounted-root identity (A2-1355). */
+    CHECK((g16(BUF) | (uint32_t)g16(BUF + 2) << 16) == 4096 &&
+          (g16(BUF + 4) | (uint32_t)g16(BUF + 6) << 16) < 4096 &&
+          g16(BUF + 8) == 256 && g16(BUF + 16) == 1024 &&
+          mainm[BUF + 24] == 7 && mainm[BUF + 25] == 1 &&
+          mainm[BUF + 26] == 'S' && mainm[BUF + 27] == 'P',
+          "statfs block: %u blocks, %u free, %u B, root %u/%u",
+          g16(BUF), g16(BUF + 4), g16(BUF + 16),
+          mainm[BUF + 24], mainm[BUF + 25]);
+    pstr(PATH1, "/nope");
+    CHECK(pd_call(PD_STATFS, PARMS) == 0x46, "STATFS of a missing path");
+
+    /* directories */
+    n = listdir("/etc", names, &blocks);
+    CHECK(n == 3 && strstr(names, "motd ") && strstr(names, "rc "),
+          "ls /etc: %d '%s'", n, names);
+    CHECK(create("/tmp/d", 0x0F, 0, 0x0D) == 0, "mkdir");
+    n = listdir("/tmp/d", names, &blocks);
+    CHECK(n == 0 && blocks == 1, "empty directory: %d", n);
+    for (i = 0; i < 40; i++) {
+        char p[32];
+
+        sprintf(p, "/tmp/d/file%02d", i);
+        CHECK(create(p, 0x04, 0, 1) == 0, "create %s", p);
+    }
+    n = listdir("/tmp/d", names, &blocks);
+    CHECK(n == 40 && blocks == 4 && !strncmp(names, "file00 file01 ", 14) &&
+          strstr(names, "file39 "), "40 files: %d in %d blocks", n, blocks);
+    {
+        uint8_t blk2[512];
+        uint32_t at = 1024;
+
+        ref = op("/tmp/d");
+        mark(0xCE, ref, &at);                   /* block 2, cold */
+        io(0xCA, ref, BUF, 512, &done);
+        memcpy(blk2, mainm + BUF, 512);
+        at = 0;
+        mark(0xCE, ref, &at);
+        for (i = 0; i < 3; i++)                 /* 0, 1, 2 in order */
+            io(0xCA, ref, BUF, 512, &done);
+        CHECK(!memcmp(blk2, mainm + BUF, 512), "block 2 either way");
+        at = 512;
+        mark(0xCE, ref, &at);                   /* back to 1 */
+        io(0xCA, ref, BUF, 512, &done);
+        io(0xCA, ref, BUF, 512, &done);
+        CHECK(!memcmp(blk2, mainm + BUF, 512), "block 2 after a re-read");
+        byref(0xCC, 1, ref);
+    }
+    CHECK(mli_path(0xC6, 1, "/tmp/d") == 0 &&
+          listdir(".", names, &blocks) == 40, "ls . in a subdirectory");
+    mli_path(0xC6, 1, "/");
+    ref = op("/tmp/d");
+    v = 0;
+    CHECK(mark(0xD1, ref, &v) == 0 && v == 2048, "directory EOF %u",
+          (unsigned)v);
+    CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "write to a directory");
+    byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC1, 1, "/tmp/d") == 0xEE, "destroy a full directory");
+
+    /* rename, destroy, open limit */
+    CHECK(rename2("/tmp/new", "/tmp/renamed") == 0, "rename");
+    CHECK(op("/tmp/new") == -0x46 && (ref = op("/tmp/renamed")) >= 1,
+          "old gone, new there");
+    CHECK(mli_path(0xC1, 1, "/tmp/renamed") == 0x4E, "destroy an open file");
+    byref(0xCC, 1, ref);
+    CHECK(mli_path(0xC1, 1, "/tmp/renamed") == 0, "destroy");
+    CHECK(gfi("/tmp/renamed") == 0x46, "destroyed");
+    CHECK(mli_path(0xC1, 1, "/") == 0x4E, "destroy the root");
+    for (i = 0; i < 8; i++)
+        CHECK((ref2 = op("/etc/motd")) == i + 1, "ref %d", ref2);
+    CHECK(op("/etc/motd") == -0x42, "ninth open");
+    CHECK(byref(0xCC, 1, 0) == 0 && op("/etc/motd") == 1, "close all");
+    byref(0xCC, 1, 0);
+
+    /* the volume, ON_LINE, bad calls */
+    CHECK(gfi("/") == 0 && mainm[PARMS + 4] == 0x0F &&
+          mainm[PARMS + 7] == 0x0F && g16(PARMS + 5) &&
+          g16(PARMS + 8) < g16(PARMS + 5), "volume GFI: %u of %u",
+          g16(PARMS + 8), g16(PARMS + 5));
+    mainm[PARMS] = 2;
+    mainm[PARMS + 1] = 0;
+    p16(PARMS + 2, BUF);
+    CHECK(pd_call(0xC5, PARMS) == 0 && mainm[BUF] == 0x74 &&
+          !memcmp(mainm + BUF + 1, "ROOT", 4) && !mainm[BUF + 16], "ON_LINE");
+    CHECK(mli_path(0xC4, 3, "/etc") == 0x04, "wrong parameter count");
+    CHECK(pd_call(0x65, PARMS) == 0x01, "QUIT is not ours");
+    CHECK(pd_call(0x80, PARMS) == 0x28, "READ_BLOCK");
+
+    who(0);
+    check_perms();
+    who(0);
+    check_clock();
+    check_state();
+    if (do_mounts)
+        check_mounts();
+    CHECK(!boot_writes, "the boot block was written %d times", boot_writes);
+
+    f = fopen(argv[1], "wb");
+    fwrite(img, 1, (size_t)img_len, f);
+    fclose(f);
+    printf("pdos: %s (%d checks, %d failed)\n", failed ? "FAIL" : "PASS",
+           checks, failed);
+    return failed != 0;
+}
