@@ -15,6 +15,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "cli_help.h"
+
 #define INBLK 4096
 
 /* A2-1759: buffers are file-scope so the 4 KiB block never lands on the
@@ -158,6 +160,15 @@ int main(int argc, char *argv[])
 	struct line ln[2];
 	const char *path[2];
 	int have[2], files = 0, i, ret = 0;
+
+	/* A2-1860: the A2-1546 help contract (check-cli-help-sim) for the
+	 * native C port: -h/--help print the usage and exit 0. */
+	if (cli_help(argc, argv, CLI_H_PLAIN)) {
+		static const char help[] = "usage: comm [-123] file1 file2\n";
+
+		(void)!write(1, help, sizeof help - 1);
+		return 0;
+	}
 
 	shown = 7;
 	for (i = 1; i < argc; i++) {

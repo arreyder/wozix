@@ -20,6 +20,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "cli_help.h"
+
 #define INBLK 4096
 
 static int fd[2];
@@ -112,6 +114,15 @@ int main(int argc, char *argv[])
 	const char *name[2], *path[2];
 	int lflag = 0, sflag = 0, differ = 0, i, files = 0;
 	unsigned long pos = 1, line = 1;
+
+	/* A2-1860: the A2-1546 help contract (check-cli-help-sim) for the
+	 * native C port: -h/--help print the usage and exit 0. */
+	if (cli_help(argc, argv, CLI_H_PLAIN)) {
+		static const char help[] = "usage: cmp [-l | -s] file1 file2\n";
+
+		(void)!write(1, help, sizeof help - 1);
+		return 0;
+	}
 
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i];

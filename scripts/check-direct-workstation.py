@@ -1128,8 +1128,12 @@ check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)
 st, sc = run(IMAGE, '--reboot', '--settle', '150000000', '--on', PROMPT,
              'echo kept >/root/k; bye\\r', '--on', PROMPT,
              'cat /root/k; echo E""ND1\\r', '--until', 'END1')
+# A2-1860: /etc/rc clears the screen before the motd (A2FPGA HDMI shadow
+# sync), so the [ OK ] boot lines are in /var/log/dmesg, not on glass: the
+# rebooted card proves itself with the motd banner and a live prompt.
 check(st['rebooted'] == '1' and 'kept' in sc and
-      '[ OK ] Starting /bin/msh' in sc and
+      any('booted directly: no ProDOS' in l for l in sc) and
+      any(l.strip().startswith(PROMPTS) for l in sc) and
       not any('for ProDOS' in l for l in sc),
       'bye boots the card again into msh; the file is still there', sc)
 

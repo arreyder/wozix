@@ -138,7 +138,11 @@ def main():
             raise RuntimeError('no X11 fixture port')
         with xserver:
             xserver.listen(1)
-            xserver.settimeout(90)
+            # A2-1860: wall-clock accept window. The guest reaches a2xterm
+            # (R3) after boot + netrawt + telnet; with the A2-1814 profile pass
+            # in every /bin/msh start that crossed 90 s on this host (no setup
+            # reply), so the window matches the 240 s the conn already gets.
+            xserver.settimeout(240)
             reserved, gp = suite['listener'](reserve=True)
             received = []
 
@@ -183,7 +187,7 @@ def main():
                 reserved.close()
                 tel.close()
                 web.close()
-            assert suite['status'](read) == {'R1': '0', 'R2': '0', 'R3': '0', 'R4': '0'}, text
+            assert suite['status'](read) == {'R1': '0', 'R2': '0', 'R3': '0', 'R4': '0'}, (suite['status'](read), read('/root/x11'), text)
             # nget writes the gateway's reconstructed HTTP response, headers included.
             raw = read('/root/nget') or b''
             headers, sep, response = raw.partition(b'\r\n\r\n')
