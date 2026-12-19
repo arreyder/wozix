@@ -55,6 +55,18 @@ printf 'second volume\n' >"$W/b.txt"
 # A2-1920: the SDK reader against the same synthesized blocks (head green,
 # base red, plain + ASan/UBSan)
 bash scripts/test-a21920-dir.sh
+# A2-1937: readdir() amplification instrument (ported from A2-1925). A
+# packed 212-entry directory and a scattered-inode one are listed through
+# the libc path with a cold zone cache; the VFS 512-byte block-read count
+# is printed and bounded.  On this base (A2-1920) the synthesized entries
+# are the wide 56-byte shape (9 per block) and make_dirblk rescans the
+# directory per block; ceilings are the measured values, see the report.
+"$A2M" mkfs -2 -n 30 -i 256 -z 4096 "$W/p.minix" >/dev/null
+"$A2M" mkdir "$W/p.minix" /tmp >/dev/null
+"$W/pdos_test" "$W/p.minix" dirperf
+"$A2M" mkfs -2 -n 30 -i 2048 -z 8192 "$W/f.minix" >/dev/null
+"$A2M" mkdir "$W/f.minix" /tmp >/dev/null
+"$W/pdos_test" "$W/f.minix" dirfrag
 for g in "-i 250 -z 20001" "-i 8190 -z 9000" "-i 100 -z 8193" "-i 33 -z 24577"; do
     # the free counts on bitmaps of other sizes (more map blocks, odd ends)
     "$A2M" mkfs -2 -n 30 $g "$W/g.minix" >/dev/null

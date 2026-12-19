@@ -62,7 +62,8 @@ gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DJQ_TEST_MAIN \
     apps/maux/jq_host_test.c apps/maux/jq.c -o "$REPO_ROOT/build/jq_host_test"
 "$REPO_ROOT/build/jq_host_test"
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DBC_TEST_MAIN \
-    -I apps/maux apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"
+    -iquote sdk/maux/include -I apps/maux \
+    apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"
 "$REPO_ROOT/build/bc_host_test"
 echo "== host-scripts: lsx core: entry cap + uid/gid cache (A2-894) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \

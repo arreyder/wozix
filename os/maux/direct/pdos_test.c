@@ -864,6 +864,46 @@ static void check_mounts(void)
     CHECK(byref(0xCC, 1, 0) == 0 && sb_state() == 1, "final sync is clean");
 }
 
+/* A2-1925, ported by A2-1937: readdir() amplification. The directory is
+ * created through the MLI path (spread over NLOCAL entries with FILL fillers
+ * between them, so a scattered inode table can be modelled), then listed
+ * through the same 512-byte block reads maux's libc uses (listdir), with a
+ * cold zone cache.  Prints the VFS 512-byte block-read count: the physical
+ * cost driver.
+ *
+ * On this base (A2-1920) synthesized entries are always the wide 56-byte
+ * shape (9 per block) and make_dirblk rescans the directory per block, so
+ * the floors are 254 (packed) and 450 (scattered) block reads. */
+static void check_dirperf(int fill, int name_frag)
+{
+    static char names[4096];
+    char path[64], jpath[64];
+    int i, j, n, blocks;
+
+    CHECK(create("/tmp/perf", 0x0F, 0, 0x0D) == 0, "mkdir /tmp/perf");
+    if (fill > 0)
+        CHECK(create("/tmp/fill", 0x0F, 0, 0x0D) == 0, "mkdir /tmp/fill");
+    for (i = 1; i <= 212; i++) {
+        snprintf(path, sizeof path, "/tmp/perf/%s%03d", name_frag ? "long-name-" : "f", i);
+        CHECK(create(path, 0x04, 0, 1) == 0, "create %s", path);
+        for (j = 0; j < fill; j++) {
+            snprintf(jpath, sizeof jpath, "/tmp/fill/x%03d_%03d", i, j);
+            CHECK(create(jpath, 0x04, 0, 1) == 0, "create %s", jpath);
+        }
+    }
+    evict_zones();
+    block_reads = 0;
+    n = listdir("/tmp/perf", names, &blocks);
+    CHECK(n == 212, "dirperf entries: %d", n);
+    printf("DIRPERF fill=%d frag=%d entries=%d blocks=%d block_reads=%u\n",
+           fill, name_frag, n, blocks, (unsigned)block_reads);
+    /* A2-1937 ceilings from the measured values on fac443d3: packed 254,
+     * scattered 450.  The bound catches a return to a per-entry cache walk
+     * (2 reads an entry would be >400 packed) and any loss of zone caching. */
+    CHECK(block_reads <= (fill ? 470u : 270u),
+          "dirperf block reads %u over budget", (unsigned)block_reads);
+}
+
 int main(int argc, char **argv)
 {
     char names[4096];
@@ -874,7 +914,7 @@ int main(int argc, char **argv)
     int do_mounts = 0;
 
     if (argc < 2 || argc > 4 || !(f = fopen(argv[1], "rb"))) {
-        fprintf(stderr, "usage: pdos_test IMAGE [count | mount IMAGE2]\n");
+        fprintf(stderr, "usage: pdos_test IMAGE [count | dirperf | dirfrag | mount IMAGE2]\n");
         return 2;
     }
     fseek(f, 0, SEEK_END);
@@ -912,6 +952,14 @@ int main(int argc, char **argv)
           "mount publishes inodes/vfs/tmpfs/clean: ino=%u vfs=%u tmpfs=%u clean=%u",
           g16(PARMS + 6), mainm[PARMS + 8], mainm[PARMS + 9], mainm[PARMS + 10]);
 
+    if (argc == 3 && !strcmp(argv[2], "dirperf")) {
+        check_dirperf(0, 0);
+        return failed ? 1 : 0;
+    }
+    if (argc == 3 && !strcmp(argv[2], "dirfrag")) {
+        check_dirperf(8, 0);
+        return failed ? 1 : 0;
+    }
     check_counts();
     if (argc == 3)                  /* only that, on another geometry */
         return failed ? 1 : 0;
