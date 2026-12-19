@@ -35,6 +35,13 @@ RDC_BENCH := test/bench_reducer_ab.c
 RDC_CASES := test/bench_reducer_cases.h
 # A2-1679: the vrEmu6502 matched A/B gate form of the reducer benchmark.
 EMU65_RDC_TEST := test/a2fpga_emu65_reducer_test.c
+
+# A2-1863 (GitHub #19) proactive bus-observed accelerator
+PRO_SRC   := src/a2fpga_proactive.c
+PRO_HDR   := include/a2fpga_proactive.h
+PRO_TEST  := test/test_a2fpga_proactive.c
+PRO_BENCH := test/bench_proactive_ab.c
+PRO_CASES := test/bench_proactive_cases.h
 CRC32_CORE_TEST := test/crc32_core_host_test.c
 TRACE_SRC := src/a2fpga_capture.c src/a2fpga_replay.c
 HARNESS_HDR := test/bench_harness.h
@@ -56,7 +63,8 @@ all: test
 
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
-      build/test_emu65_reducer build/test_crc32_core build/test_gh18
+      build/test_emu65_reducer build/test_crc32_core build/test_gh18 \
+      build/test_proactive
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -67,6 +75,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_emu65_reducer
 	./build/test_crc32_core
 	./build/test_gh18
+	./build/test_proactive
 	sh test/check_gh18.sh
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
@@ -74,7 +83,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/a2trace_asan build/test_bulkio_asan build/test_reducer_asan \
            build/test_sdk_asan build/test_fpgabench_asan \
            build/test_emu65_reducer_asan build/test_crc32_core_asan \
-           build/test_gh18_asan
+           build/test_gh18_asan build/test_proactive_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -85,6 +94,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_emu65_reducer_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_crc32_core_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_gh18_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
@@ -121,9 +131,11 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan
 # for reproducibility and under ASan/UBSan; cross-checks a2emu65 when the
 # tool is on PATH.
 bench: build/bench_bulkio build/bench_bulkio_asan build/bench_reducer \
-       build/bench_reducer_asan
+       build/bench_reducer_asan build/bench_proactive \
+       build/bench_proactive_asan
 	sh test/run_bulkio_bench.sh ./build/bench_bulkio ./build/bench_bulkio_asan $(A2EMU65)
 	sh test/run_reducer_bench.sh ./build/bench_reducer ./build/bench_reducer_asan $(A2EMU65)
+	sh test/run_proactive_bench.sh ./build/bench_proactive ./build/bench_proactive_asan $(A2EMU65)
 
 build/test_bulkio: $(BULKIO_SRC) $(BULKIO_TEST) $(BULKIO_HDR)
 	mkdir -p build
@@ -221,6 +233,32 @@ build/bench_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(RDC_BENCH) \
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -Itest -I$(VENDOR_DIR) -o $@ $(RDC_SRC) $(TRACE_SRC) \
 	    $(RDC_BENCH) build/vrEmu6502_asan.o
+
+build/test_proactive: $(PRO_SRC) $(PRO_TEST) $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_SRC) $(PRO_TEST)
+
+build/test_proactive_asan: $(PRO_SRC) $(PRO_TEST) $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_SRC) $(PRO_TEST)
+
+# The proactive 3-way bench links the reducer engine for the offload
+# column and the trace/replay core for a2f_crc32, but no bulkio engine.
+build/bench_proactive: $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) $(PRO_BENCH) \
+                       $(PRO_CASES) $(HARNESS_HDR) build/vrEmu6502.o \
+                       $(PRO_HDR) $(RDC_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) -o $@ \
+	    $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) $(PRO_BENCH) build/vrEmu6502.o
+
+build/bench_proactive_asan: $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) $(PRO_BENCH) \
+                            $(PRO_CASES) $(HARNESS_HDR) \
+                            build/vrEmu6502_asan.o $(PRO_HDR) $(RDC_HDR) \
+                            $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) -o $@ \
+	    $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) $(PRO_BENCH) \
+	    build/vrEmu6502_asan.o
 
 build/vrEmu6502.o: $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h
 	mkdir -p build

@@ -59,6 +59,10 @@ typedef struct bh_dev {
     int (*busy)(struct bh_dev *d);
     void (*tick)(struct bh_dev *d);
     void *ctx;
+    /* Optional passive tap (A2-1863): every write to the CPU RAM domain
+     * ($0200-$BFFF) is offered to the device *in addition* to the store;
+     * the tap must never change bus behaviour. NULL = not wired. */
+    void (*snoop)(struct bh_dev *d, uint16_t addr, uint8_t val);
 } bh_dev_t;
 
 typedef struct {
@@ -268,6 +272,9 @@ static void bus_write(void *ctx, uint16_t addr, uint8_t v)
     }
     if (addr >= 0x0200u && h->store80) {
         h->store80_on_during_data++;
+    }
+    if (addr < 0xC000u && h->dev != NULL && h->dev->snoop != NULL) {
+        h->dev->snoop((struct bh_dev *)h->dev, addr, v);
     }
     if (h->ramwrt) {
         h->aux_ram[addr] = v;

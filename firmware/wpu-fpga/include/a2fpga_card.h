@@ -19,6 +19,7 @@
 #ifndef A2FPGA_CARD_H
 #define A2FPGA_CARD_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
