@@ -55,6 +55,7 @@ Usage::
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -101,6 +102,13 @@ OBSERVATION_FEATURES = ("bus_read", "bus_write", "slot_submit",
 #: Valid predictor input modes: explicit software hints (all observable
 #: features) or transparent bus-only observation (no ``marker`` events).
 PREDICTOR_MODES = ("hints", "observation")
+
+#: Transition-table eviction policies for the bounded-capacity predictor
+#: (A2-1869).  ``none`` drops new contexts once full; ``lru`` evicts the
+#: least-recently-touched context; ``decay`` halves every count, drops empty
+#: contexts, then evicts the smallest total.  Ties break on the touch tick
+#: and then on insertion order, so every policy is deterministic.
+EVICTION_POLICIES = ("none", "lru", "decay")
 
 
 class FeatureMaskError(ValueError):
@@ -487,6 +495,181 @@ def baseline_cycles(workload):
     return sum(s.cycles for s in workload.steps)
 
 
+def project_slot_submits(workloads):
+    """A2-1869: deterministic, strictly masked *slot_submit projection* of a
+    trace whose service demands were only recorded as explicit software
+    markers (the measured A2-1631 corpus).
+
+    Immediately before every non-read demand the projection inserts the
+    observable fast-MMIO submission traffic for that service (a slot I/O op
+    write carrying the service, content id and size in its register
+    writes).  The semantic demand/dispatch markers themselves stay
+    marker-only: in ``hints`` mode the predictor sees both, in
+    ``observation`` mode only the submit is visible -- which is exactly what
+    makes the two modes comparable on the measured corpus.  The projection
+    adds no cycles (the service cost stays on the demand step), consumes no
+    CPU-only feature, and is a pure function of the input (deterministic).
+    """
+    out = []
+    for wl in workloads:
+        nw = Workload(wl.tool, wl.cmd, wl.measured, wl.provenance)
+        nw.family = wl.family
+        nw.stage_count = wl.stage_count
+        nw.read_cpu = wl.read_cpu
+        nw.copy_cpu = wl.copy_cpu
+        nw.compute_cpu = wl.compute_cpu
+        nw.guest_only = wl.guest_only
+        for st in wl.steps:
+            if st.is_demand and st.service != "read":
+                nw.steps.append(Step("slot_submit",
+                                     ("SUBMIT", st.service, st.content),
+                                     content=st.content, size=st.size,
+                                     cycles=0.0, context=st.context,
+                                     stage=st.stage, role=st.role,
+                                     note="projected observable submit"))
+            nw.steps.append(st)
+        out.append(nw)
+    return out
+
+
+#: A2-1869 parity matrix: the exact runs the C99 tool and the reference must
+#: agree on, bit for bit.  Every held-out combination, the capacity/eviction
+#: sweep, top-K x fixed-point theta, the adversarial validation classes, the
+#: cancellation-cost model and the projected measured corpus (both input
+#: modes, rounds 1 and 2).  The list is written to ``runs.txt`` and read by
+#: the C driver, so both sides execute the identical matrix.
+def parity_specs():
+    specs = []
+
+    def add(**kw):
+        kw.setdefault("kind", "heldout")
+        kw.setdefault("mode", "hints")
+        kw.setdefault("abstraction", "role")
+        kw.setdefault("capacity", 64)
+        kw.setdefault("eviction", "none")
+        kw.setdefault("topk", 1)
+        kw.setdefault("theta_q8", 153)
+        kw.setdefault("prime", 1)
+        kw.setdefault("adversary", None)
+        kw.setdefault("cancel_cycles", 0)
+        kw.setdefault("rounds", 1)
+        kw["label"] = "r%02d-%s%s%s%s%s-k%d-tq%d-pr%d-%s-c%d-r%d" % (
+            len(specs), kw.get("family", "measured")[:9], kw["mode"][:5],
+            kw["abstraction"][:4], "c%s" % kw["capacity"],
+            kw["eviction"][:3], kw["topk"], kw["theta_q8"], kw["prime"],
+            (kw["adversary"] or "none")[:8], kw["cancel_cycles"],
+            kw["rounds"])
+        specs.append(kw)
+
+    for fam in HELDOUT_FAMILIES:
+        for mode in PREDICTOR_MODES:
+            for abst in ("concrete", "role"):
+                add(family=fam, mode=mode, abstraction=abst)
+    for cap in (16, 32, 64):
+        for ev in EVICTION_POLICIES:
+            add(family="http-get", capacity=cap, eviction=ev)
+    for k in (1, 2, 3, 4):
+        for tq in (77, 153, 230):
+            add(family="svc-mix", topk=k, theta_q8=tq)
+    for adv in (None, "wrong_owner", "wrong_identity", "stale", "all"):
+        add(family="http-get", topk=4, theta_q8=0, adversary=adv)
+    add(family="http-get", topk=2, cancel_cycles=6)
+    for mode in PREDICTOR_MODES:
+        add(kind="measured", mode=mode, abstraction="concrete")
+        add(kind="measured", mode=mode, abstraction="concrete", capacity=64,
+            eviction="lru", topk=2, theta_q8=77, rounds=2)
+    return specs
+
+
+def _parity_milli(x):
+    return int(math.floor(x * 1000.0 + 0.5))
+
+
+def parity_line(label, r):
+    rv = r["refused_validation"]
+    return ("%s specs=%d ready=%d accepted=%d misp=%d late=%d hits=%d "
+            "ref_identity=%d ref_owner=%d ref_generation=%d refused_queue=%d "
+            "table=%d guest_milli=%d net_milli=%d wasted_milli=%d" %
+            (label, r["speculations"], r["ready"], r["accepted"],
+             r["mispredicts"], r["late"], r["hits"], rv["identity"],
+             rv["owner"], rv["generation"], r["refused"], r["table_entries"],
+             _parity_milli(r["guest"]), _parity_milli(r["net_saved"]),
+             _parity_milli(r["wasted"])))
+
+
+def _trace_token(value):
+    return "_" if value is None else str(value).replace(" ", "_")
+
+
+def write_trace(path, wl):
+    with open(path, "w") as f:
+        f.write("# A2-1869 projected trace v1 (%s)\n" % wl.tool)
+        f.write("WORKLOAD %s %d\n" % (wl.tool, len(wl.steps)))
+        for st in wl.steps:
+            head = st.symbol[0] if st.symbol else "-"
+            svc = st.service
+            if svc is None and st.symbol and st.symbol[0] == "SUBMIT":
+                svc = st.symbol[1]   # the observable op's service
+            content = st.content
+            if st.symbol and len(st.symbol) > 1 and \
+                    st.symbol[0] in ("RUN", "OPEN", "CLOSE", "GUEST"):
+                content = st.symbol[1]
+            f.write("%s %s %s %s %d %s %s %s %s\n" % (
+                st.kind, _trace_token(head), _trace_token(svc),
+                _trace_token(content), st.size, float.hex(st.cycles),
+                _trace_token(st.context), _trace_token(st.stage),
+                _trace_token(st.role)))
+
+
+def run_parity(outdir):
+    """Run the A2-1869 parity matrix and write runs.txt, the projected
+    measured traces and parity-py.txt into *outdir*.  Returns the lines."""
+    specs = parity_specs()
+    traces = os.path.join(outdir, "traces")
+    os.makedirs(traces, exist_ok=True)
+    measured = project_slot_submits(build_corpus())
+    for i, wl in enumerate(measured):
+        write_trace(os.path.join(traces,
+                                 "measured-%02d-%s.trace" % (i, wl.tool)),
+                    wl)
+    with open(os.path.join(outdir, "runs.txt"), "w") as f:
+        f.write("# A2-1869 parity runs (label kind family mode abstraction "
+                "cap ev k tq prime adv cancel rounds)\n")
+        for spec in specs:
+            f.write("RUN %s kind=%s family=%s mode=%s abst=%s cap=%s "
+                    "ev=%s k=%d tq=%d prime=%d adv=%s cancel=%d rounds=%d\n" %
+                    (spec["label"], spec["kind"],
+                     spec.get("family", "-"), spec["mode"],
+                     spec["abstraction"], spec["capacity"],
+                     spec["eviction"], spec["topk"], spec["theta_q8"],
+                     spec["prime"], spec["adversary"] or "none",
+                     spec["cancel_cycles"], spec["rounds"]))
+    lines = []
+    for spec in specs:
+        if spec["kind"] == "heldout":
+            workloads = [build_heldout(spec["family"], "eval")]
+            prime_wls = [build_heldout(spec["family"], "train")] \
+                if spec["prime"] else None
+        else:
+            workloads = measured
+            prime_wls = None
+        st = replay_one(Predictor, workloads, spec["rounds"],
+                        prime=spec["prime"], prime_workloads=prime_wls,
+                        mode=spec["mode"], topk=spec["topk"],
+                        theta_q8=spec["theta_q8"],
+                        abstraction=spec["abstraction"],
+                        capacity=spec["capacity"],
+                        eviction=spec["eviction"],
+                        adversary=spec["adversary"],
+                        cancel_cycles=spec["cancel_cycles"],
+                        spec_services=Predictor.SPECULATABLE_SERVICES)
+        lines.append(parity_line(spec["label"],
+                                 summarize(st, workloads, spec["rounds"])))
+    with open(os.path.join(outdir, "parity-py.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return lines
+
+
 # --------------------------------------------------------------------------
 # 3b. Held-out workload trace families (A2-1864)
 # --------------------------------------------------------------------------
@@ -666,6 +849,7 @@ class StrategyState(object):
     def __init__(self, overhead_mult=1.0, adversary=None):
         self.overhead_mult = overhead_mult
         self.adversary = adversary
+        self.cancel_cycles = 0
         self.t = 0.0
         self.shadow = set()               # content ids fully observed
         self.results = {}                 # result_key -> True
@@ -857,13 +1041,16 @@ def settle_pending(state, now):
 
 
 def flush_pending(state, count_wasted=True):
-    """End of round: unmatched speculations are mispredictions (already paid)."""
+    """End of round: unmatched speculations are mispredictions (already paid).
+    Each cancellation may also cost the modelled abort cost."""
     for spec in state.pending:
         if count_wasted:
             state.mispredicts += 1
             state.wl_mispredicts += 1
             state.wasted += state.spec_submit_cost()
             state.wl_wasted += state.spec_submit_cost()
+            if state.cancel_cycles:
+                state.charge(state.cancel_cycles)
     state.pending = []
 
 
@@ -964,12 +1151,15 @@ class Predictor(StrategyState):
 
     def __init__(self, overhead_mult=1.0, theta=0.6, learn=True,
                  lookahead=None, mode="hints", topk=1, adversary=None,
-                 abstraction="concrete", spec_services=None):
+                 abstraction="concrete", spec_services=None, capacity=None,
+                 eviction="none", theta_q8=None, cancel_cycles=0):
         StrategyState.__init__(self, overhead_mult, adversary=adversary)
         if mode not in PREDICTOR_MODES:
             raise ValueError("unknown predictor mode %r" % (mode,))
         if abstraction not in ("concrete", "role"):
             raise ValueError("unknown abstraction %r" % (abstraction,))
+        if eviction not in EVICTION_POLICIES:
+            raise ValueError("unknown eviction policy %r" % (eviction,))
         self.theta = theta
         self.learn = learn
         self.lookahead = self.LOOKAHEAD if lookahead is None else lookahead
@@ -978,9 +1168,16 @@ class Predictor(StrategyState):
         self.abstraction = abstraction
         self.spec_services = tuple(spec_services) if spec_services \
             else self.DIGEST_SERVICES
+        self.capacity = capacity          # context entries (None = unbounded)
+        self.eviction = eviction
+        self.theta_q8 = theta_q8          # fixed-point confidence (A2-1869)
+        self.cancel_cycles = cancel_cycles
         self.hist = []                    # last HISTORY symbols (bounded)
         self.scope = None                 # chain scope = RUN marker tool
         self.table = {}                   # (scope, order) -> {ctx: {sym: n}}
+        self.entries = []                 # context keys, insertion order
+        self.last_used = {}               # context key -> touch tick
+        self.tick = 0
         self.bind = {}                    # role -> most recent concrete id
         self.served = set()               # result_keys already demanded
 
@@ -1014,12 +1211,78 @@ class Predictor(StrategyState):
 
     def _learn(self, sym):
         for order in range(1, min(self.HISTORY, len(self.hist)) + 1):
-            ctx = tuple(self.hist[-order:])
-            tbl = self.table.setdefault((self.scope, order), {})
-            if ctx in tbl:
-                tbl[ctx][sym] = tbl[ctx].get(sym, 0) + 1
-            elif len(tbl) < self.TABLE_CAP:
+            self._table_add(order, tuple(self.hist[-order:]), sym)
+
+    def _table_add(self, order, ctx, sym):
+        """Add one observed transition, honoring the bounded capacity and
+        the eviction policy.  Deterministic by construction (insertion-order
+        entries list + monotone touch tick); the A2-1869 C tool mirrors this
+        function exactly."""
+        key = (self.scope, order, ctx)
+        tbl = self.table.setdefault((self.scope, order), {})
+        if ctx in tbl:
+            if sym in tbl[ctx]:
+                tbl[ctx][sym] += 1
+            elif len(tbl[ctx]) < 8:
+                tbl[ctx][sym] = 1
+            self.tick += 1
+            self.last_used[key] = self.tick
+            return
+        if self.capacity is None:
+            if len(tbl) < self.TABLE_CAP:
                 tbl[ctx] = {sym: 1}
+                self.entries.append(key)
+                self.tick += 1
+                self.last_used[key] = self.tick
+            return
+        if len(self.entries) >= self.capacity and not self._evict():
+            return
+        tbl = self.table.setdefault((self.scope, order), {})
+        tbl[ctx] = {sym: 1}
+        self.entries.append(key)
+        self.tick += 1
+        self.last_used[key] = self.tick
+
+    def _drop_entry(self, key, purge_bucket=False):
+        scope, order, ctx = key
+        bucket = self.table.get((scope, order))
+        if bucket is not None and ctx in bucket:
+            del bucket[ctx]
+        if purge_bucket and bucket is not None and not bucket:
+            self.table.pop((scope, order), None)
+        self.entries.remove(key)
+        self.last_used.pop(key, None)
+
+    def _evict(self):
+        """Free one capacity slot; return True iff a slot is now free."""
+        if self.eviction == "none":
+            return False
+        if self.eviction == "lru":
+            victim = min(self.entries,
+                         key=lambda k: (self.last_used.get(k, 0),
+                                        self.entries.index(k)))
+            self._drop_entry(victim)
+            return True
+        for key in list(self.entries):          # decay: halve every count
+            scope, order, ctx = key
+            dist = self.table.get((scope, order), {}).get(ctx)
+            if dist is None:
+                continue
+            for s in list(dist):
+                dist[s] //= 2
+                if dist[s] <= 0:
+                    del dist[s]
+            if not dist:
+                self._drop_entry(key, purge_bucket=True)
+        if len(self.entries) >= self.capacity:
+            victim = min(self.entries,
+                         key=lambda k: (
+                             sum(self.table.get((k[0], k[1]), {})
+                                 .get(k[2], {}).values()),
+                             self.last_used.get(k, 0),
+                             self.entries.index(k)))
+            self._drop_entry(victim)
+        return len(self.entries) < self.capacity
 
     def _sym_content(self, step):
         if self.abstraction == "role" and step.role is not None:
@@ -1045,6 +1308,15 @@ class Predictor(StrategyState):
             return (step.symbol[0], content)
         return step.symbol
 
+    def _pass_theta(self, count, total):
+        """Confidence test.  With ``theta_q8`` set (A2-1869) both the
+        reference and the C tool compare the *integer* floor
+        ``count * 256 / total`` against the fixed-point threshold, so the
+        decision is exact and platform-independent."""
+        if self.theta_q8 is not None:
+            return (count * 256) // total >= self.theta_q8
+        return count / float(total) >= self.theta
+
     def _ranked_symbols(self, hist, k):
         """Top-*k* next symbols for *hist* above ``theta``; the longest
         context with data wins.  For k == 1 this is the historical argmax
@@ -1059,7 +1331,7 @@ class Predictor(StrategyState):
             total = sum(dist.values())
             ranked = sorted(dist.items(), key=lambda kv: (kv[1], kv[0]))
             out = [sym for sym, count in reversed(ranked)
-                   if count / float(total) >= self.theta]
+                   if self._pass_theta(count, total)]
             if out:
                 return out[:k]
         return []
@@ -1183,6 +1455,8 @@ class Predictor(StrategyState):
                 self.wl_mispredicts += 1
                 self.wasted += self.spec_submit_cost()
                 self.wl_wasted += self.spec_submit_cost()
+                if self.cancel_cycles:
+                    self.charge(self.cancel_cycles)
                 match = None
         paid = None
         if service == "read":
@@ -1238,12 +1512,15 @@ ORDER = ("reactive", "memo", "predictor")
 def replay_one(cls, workloads, rounds=1, overhead_mult=1.0, theta=0.6,
                learn=True, lookahead=None, prime=0, prime_workloads=None,
                mode="hints", topk=1, adversary=None, abstraction="concrete",
-               spec_services=None):
+               spec_services=None, capacity=None, eviction="none",
+               theta_q8=None, cancel_cycles=0):
     if cls is Predictor:
         st = cls(overhead_mult=overhead_mult, theta=theta, learn=learn,
                  lookahead=lookahead, mode=mode, topk=topk,
                  adversary=adversary, abstraction=abstraction,
-                 spec_services=spec_services)
+                 spec_services=spec_services, capacity=capacity,
+                 eviction=eviction, theta_q8=theta_q8,
+                 cancel_cycles=cancel_cycles)
     else:
         st = cls(overhead_mult=overhead_mult)
     if prime and isinstance(st, Predictor):
@@ -1309,6 +1586,13 @@ def summarize(st, workloads, rounds):
         "topk": st.topk if isinstance(st, Predictor) else None,
         "abstraction": st.abstraction if isinstance(st, Predictor) else None,
         "spec_services": list(st.spec_services) if isinstance(st, Predictor)
+        else None,
+        "capacity": st.capacity if isinstance(st, Predictor) else None,
+        "eviction": st.eviction if isinstance(st, Predictor) else None,
+        "table_entries": len(st.entries) if isinstance(st, Predictor)
+        else None,
+        "theta_q8": st.theta_q8 if isinstance(st, Predictor) else None,
+        "cancel_cycles": st.cancel_cycles if isinstance(st, Predictor)
         else None,
         "saved_by_kind": {k: round(v, 3) for k, v in sorted(st.saved.items())},
         "per_workload": st.per_workload,
@@ -1621,10 +1905,22 @@ def main(argv):
                     choices=("concrete", "role"),
                     help="symbol abstraction: concrete ids or abstract roles")
     ap.add_argument("--list", action="store_true", help="list the corpus")
+    ap.add_argument("--parity", action="store_true",
+                    help="write/run the A2-1869 C-vs-reference parity "
+                         "matrix (runs.txt + traces + parity-py.txt)")
+    ap.add_argument("--parity-out", default="build/a21869-parity",
+                    help="parity output directory (default "
+                         "build/a21869-parity)")
+    ap.add_argument("--project-submits", action="store_true",
+                    help="replay the measured corpus through the A2-1869 "
+                         "slot_submit projection")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if args.parity:
+        print("\n".join(run_parity(args.parity_out)))
+        return 0
     if args.list:
         for tool, cmd, cyc, prov in WINDOWS:
             print("%-10s %12d  %s  (%s)" % (tool, cyc, cmd, prov))
@@ -1648,7 +1944,8 @@ def main(argv):
             print()
             print(format_validation(validation))
         return 0
-    workloads = build_corpus()
+    workloads = project_slot_submits(build_corpus()) \
+        if args.project_submits else build_corpus()
     chosen = [STRATEGIES[k] for k in ORDER if args.strategy in ("all", k)]
     rows = []
     for cls in chosen:

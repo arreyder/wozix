@@ -1,15 +1,18 @@
 # WPU P1 — Masked-Feature Service-Chain Predictor & A2-1631 Replay Oracle
 
 Status: **HOST / MODEL complete (`A2-1828`, GitHub #20; extended by
-`A2-1864`)** — a deterministic trace-driven predictor/replay harness seeded
-from the measured A2-1631 workload corpus, with strict masked-feature
-enforcement (no CPU-only inputs), a matched three-strategy comparison
-(reactive / memoization / explicit-marker transition predictor), break-even
-sensitivity, and the `A2-1864` extension: independent held-out workload
-trace families with zero train/test leakage, multi-stage chains with
-context-sensitive memoization, top-K candidate preparation with confidence
-gating, explicit hints vs transparent bus-only observation, and a
-correctness-independent result-validation contract.
+`A2-1864` and `A2-1869`)** — a deterministic trace-driven predictor/replay
+harness seeded from the measured A2-1631 workload corpus, with strict
+masked-feature enforcement (no CPU-only inputs), a matched three-strategy
+comparison (reactive / memoization / explicit-marker transition predictor),
+break-even sensitivity, the `A2-1864` extension (independent held-out
+workload trace families with zero train/test leakage, multi-stage chains
+with context-sensitive memoization, top-K candidate preparation with
+confidence gating, explicit hints vs transparent bus-only observation, and
+a correctness-independent result-validation contract), and the `A2-1869`
+extension: a fixed-memory C99 predictor/validator with bit-for-bit parity,
+a strictly masked `slot_submit` projection of the measured corpus, and a
+exact RAM/eviction/contention sweep.
 **0 `os/` bytes, 0 MAME boots**; every number here is a HOST model
 result, not an EMU or PHYSICAL measurement.
 
@@ -373,7 +376,7 @@ is refused with a generation mismatch and the guest falls back.
 ## 7. Reproduction
 
 ```
-# unit suite ×2 (deterministic; 89 tests)
+# unit suite ×2 (deterministic; 94 tests)
 python3 -I -B scripts/test-wpu-predictor-masked-replay.py
 python3 -I -B scripts/test-wpu-predictor-masked-replay.py
 
@@ -392,6 +395,15 @@ python3 scripts/wpu-predictor-masked-replay.py --sensitivity
 # validation contract (text + deterministic JSON)
 python3 scripts/wpu-predictor-masked-replay.py --held-out
 python3 scripts/wpu-predictor-masked-replay.py --held-out --json
+
+# A2-1869 fixed-memory C99 predictor/validator: parity matrix + traces
+python3 scripts/wpu-predictor-masked-replay.py --parity --parity-out build/a21869-parity
+make -C tools/wpu-predictor
+./tools/wpu-predictor/build/wpu_predictor --parity build/a21869-parity
+./tools/wpu-predictor/build/wpu_predictor --footprint
+./tools/wpu-predictor/build/wpu_predictor --sweep build/a21869-parity/traces
+# differential + plain/ASan-x2 battery (bit-for-bit replay parity)
+python3 -I -B scripts/test-a21869-parity.py
 
 # self-test and corpus listing
 python3 scripts/wpu-predictor-masked-replay.py --self-test
@@ -420,3 +432,124 @@ python3 scripts/wpu-predictor-masked-replay.py --list
 * Observation mode is only defined for traces that model the slot
   submission as an observable event; the A2-1631 capture does not, so the
   hints/observation head-to-head is measured on the held-out families.
+
+## 9. Fixed-memory C99 predictor & validator (A2-1869)
+
+`tools/wpu-predictor/` is a static-allocation C99 port of the predictor, the
+demand-time validator and the held-out workload families
+(`wpu_predictor.[ch]`, `wpu_predictor_main.c`, `test_wpu_predictor.c`,
+`Makefile`, `README.md`).  It consumes no dynamic memory, has no pointer
+members in its state tables and performs no hardware I/O; every cost and
+feature rule is the A2-1864 reference's.  The port was developed against a
+differential harness, and the harness is part of the deliverable:
+
+```
+python3 scripts/wpu-predictor-masked-replay.py --parity --parity-out build/a21869-parity
+./tools/wpu-predictor/build/wpu_predictor --parity build/a21869-parity
+cmp build/a21869-parity/parity-py.txt <(./tools/wpu-predictor/build/wpu_predictor --parity build/a21869-parity)
+```
+
+### 9.1 Parity matrix (HOST / MODEL, 43 runs, byte-identical)
+
+The reference writes `runs.txt`, the projected measured traces and
+`parity-py.txt`; the C tool reads the same matrix/traces and prints the same
+canonical lines.  The matrix covers:
+
+* all three held-out families x hints/observation x concrete/role
+  (12 runs);
+* capacity 16/32/64 x eviction none/lru/decay on `http-get` (9 runs);
+* top-K 1..4 x `theta_q8` 77/153/230 on `svc-mix` (12 runs);
+* the adversarial classes none/wrong-owner/wrong-identity/stale/all at
+  `theta_q8=0` and topk 4 on `http-get` (5 runs);
+* the cancellation model at `cancel=6` (1 run);
+* the projected measured corpus in both input modes, one pass and a
+  two-round steady state (4 runs).
+
+**Result: 43/43 lines byte-identical, x2 with the plain `-O2 -Werror` build
+and x2 with an ASan/UBSan `-fno-sanitize-recover=all` build.**  The C99
+unit + deterministic-fuzz suite (masking, symbol identity, table
+insert/evict for all three policies, fixed-point ranking, queue bound,
+validation classes, end-to-end held-out runs, real staleness, 3,000 random
+adversarial replays) reports **20,503 checks / 0 failures** on every run.
+Two real defects were caught by the differential and fixed: a role-marker
+binding that read the bind table with the marker id instead of the role id,
+and a matched-ticket swap-removal that later read the wrong queue slot for
+the `late` wait (both produced plausible but non-identical cycle totals).
+
+### 9.2 Measured-corpus `slot_submit` projection
+
+The A2-1631 capture recorded service demands as explicit software markers
+and modelled no physical submission, so its bus-only replay is undefined.
+`project_slot_submits()` (reference) inserts, immediately before every
+non-read demand, the observable fast-MMIO op write for that service
+(kind `slot_submit`, carrying service/content/size; zero cycles — the
+service cost stays on the demand step).  The semantic markers stay
+marker-only: hints mode sees both, observation mode only the submit.  The
+projection is a pure function (deterministic) and consumes no CPU-only
+feature; the C tool reads the resulting trace files.
+
+### 9.3 Static RAM footprint (exact `sizeof`, HOST MODEL)
+
+`wpu_predictor --footprint` (x86-64 gcc; the state contains no pointers or
+`long`, so Cortex-M33 sizes match modulo ABI padding):
+
+| item | bytes |
+|---|---:|
+| `wp_sym` (one symbol) | 8 |
+| `wp_dist` (one context's distribution) | 82 |
+| `wp_entry` (one context entry) | 116 |
+| `wp_spec` (one queue slot) | 56 |
+| `wp_step` (one trace step) | 32 |
+| `wp_state`, capacity 16 / 32 / 64 | 5,088 / 6,944 / 10,656 |
+| interned string pool (tool-side, separate) | 15,360 |
+
+The predictor state at the maximum 64-context capacity is **10,656 B**
+= 2.0% of the RP2350's 520 KiB SRAM (MODEL: that ratio is arithmetic, not a
+synthesis or board measurement); the table itself is 7,424 B.  The string
+pool is a tool-side constant that a real firmware would size to its
+vocabulary.
+
+### 9.4 Capacity, eviction, top-K and cancellation sweep (`--sweep`)
+
+216 held-out rows (family x mode x capacity x eviction x top-K x
+cancellation) plus 8 projected-measured rows.  Selected MODEL results
+(`theta_q8=153`; `net` in cycles):
+
+| family / mode | cap | eviction | topk | specs | accepted | mispredicts | net saved |
+|---|---:|---|---:|---:|---:|---:|---:|
+| http-get / hints | 16 | none | 1 | 3 | 3 | 0 | 312,789,840 |
+| http-get / hints | 32 | none | 1 | 6 | 6 | 0 | 316,467,000 |
+| http-get / hints | 64 | none | 1 | 6 | 6 | 0 | 316,467,000 |
+| http-get / observation | 16 | none | 1 | 6 | 6 | 0 | 316,467,000 |
+| vfs-walk / hints | 16 | none | 1 | 1 | 1 | 0 | 156,185,840 |
+| vfs-walk / hints | 64 | none | 1 | 6 | 6 | 0 | 214,811,000 |
+| vfs-walk / hints | 64 | lru | 1 | 0 | 0 | 0 | 151,849,840 |
+| vfs-walk / observation | 64 | none | 1 | 6 | 6 | 0 | 214,811,000 |
+| svc-mix / hints | 64 | none | 1 | 5 | 0 | 2 | 141,052,000 |
+| svc-mix / observation | 64 | none | 1 | 3 | 0 | 2 | 117,220,000 |
+
+Findings (all MODEL):
+
+* **Capacity is the first budget decision.** `http-get` needs a 32-entry
+  table for all six anticipations (16 entries still get 3/6 =
+  312.8 M vs 316.5 M net); `vfs-walk` needs the full 64 (16 entries keep
+  only 1/6).
+* **LRU is not automatically safe.** With a hard 64-entry cap the online
+  table exceeds capacity on `vfs-walk`, and LRU eviction churns exactly the
+  contexts the prime pass needs, dropping all anticipation
+  (0 specs, 151.8 M net); eviction `none` (drop-new) keeps the oldest —
+  primed — contexts and preserves 6/6.  Decay shows the same regressions
+  where the table overflows.
+* **Cancellation is real but small in this trace set.** `cancel=6` costs
+  6 cycles per misprediction: 36 cycles for the six measured-corpus
+  mispredicts, 48 for the eight at topk=4.
+* **No queue contention under 4 candidates.** Refusals are 0 in every
+  sweep row; the eight-slot queue bound is exercised by the fuzz suite
+  instead (queue-full refusals are counted, not charged).
+* On the projected measured corpus, hints mode is suppressed by LRU
+  churn (0 specs), while observation mode reaches 14-16 specs / 7 accepted
+  / 6-8 mispredicts (24.67 G net of 92.9 G baseline).
+
+`net` figures are sums of model cycle costs and carry the corpus's own
+traffic scale (tens of millions of cycles); the parity harness pins them
+against the reference, not against a guest measurement.

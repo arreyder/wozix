@@ -935,5 +935,72 @@ class TestCLIHeldOut(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
 
 
+
+class TestA21869ProjectionAndBounds(unittest.TestCase):
+    """A2-1869: projection, fixed-point theta, bounded-table determinism and
+    the shape of the C-parity matrix."""
+
+    def test_projection_inserts_observable_submits_only(self):
+        measured = W.project_slot_submits(W.build_corpus())
+        base_all = W.build_corpus()
+        for wl, base in zip(measured, base_all):
+            subs = [s for s in wl.steps if s.kind == "slot_submit"]
+            demands = [s for s in base.steps
+                       if s.is_demand and s.service != "read"]
+            self.assertEqual(len(subs), len(demands), wl.tool)
+            for s in subs:
+                self.assertIsNone(s.service)
+                self.assertEqual(s.cycles, 0.0)
+                self.assertIn(s.symbol[1], ("crc32", "sha256", "copy"))
+                self.assertIn(s.kind, W.OBSERVATION_FEATURES)
+            self.assertAlmostEqual(W.baseline_cycles(wl), base.measured,
+                                   delta=1e-6, msg=wl.tool)
+
+    def test_projection_is_deterministic(self):
+        a = [s.to_json() for wl in W.project_slot_submits(W.build_corpus())
+             for s in wl.steps]
+        b = [s.to_json() for wl in W.project_slot_submits(W.build_corpus())
+             for s in wl.steps]
+        self.assertEqual(digest(a), digest(b))
+
+    def test_theta_q8_fixed_point(self):
+        st = W.Predictor(theta_q8=153)
+        self.assertTrue(st._pass_theta(6, 10))     # 153 >= 153
+        self.assertFalse(st._pass_theta(5, 10))    # 128 < 153
+        st.theta_q8 = 77
+        self.assertTrue(st._pass_theta(4, 10))     # 102 >= 77
+        self.assertFalse(st._pass_theta(3, 10))    # 76 < 77
+        self.assertTrue(st._pass_theta(1, 3))      # 85 >= 77
+        self.assertFalse(st._pass_theta(1, 4))     # 64 < 77
+
+    def test_bounded_table_is_deterministic(self):
+        train = W.build_heldout("http-get", "train")
+        ev = W.build_heldout("http-get", "eval")
+        outs = []
+        for _ in range(2):
+            st = W.replay_one(W.Predictor, [ev], 1, prime=1,
+                              prime_workloads=[train], mode="hints",
+                              abstraction="role", capacity=16,
+                              eviction="lru", theta_q8=153,
+                              spec_services=W.Predictor
+                              .SPECULATABLE_SERVICES)
+            r = W.summarize(st, [ev], 1)
+            outs.append(digest({k: r[k] for k in
+                                ("speculations", "accepted", "mispredicts",
+                                 "guest", "net_saved", "table_entries")}))
+        self.assertEqual(outs[0], outs[1])
+
+    def test_parity_matrix_shape(self):
+        specs = W.parity_specs()
+        self.assertEqual(len(specs), 43)
+        self.assertEqual(len({s["label"] for s in specs}), 43)
+        self.assertEqual({s["kind"] for s in specs},
+                         {"heldout", "measured"})
+        self.assertEqual({s["mode"] for s in specs},
+                         set(W.PREDICTOR_MODES))
+        self.assertEqual({s["eviction"] for s in specs},
+                         set(W.EVICTION_POLICIES))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
