@@ -185,6 +185,7 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) $$opt -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/rw.o sdk/maux/llvm-mos/rw.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/ministdio.o sdk/maux/llvm-mos/ministdio.c
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -DOUT_BUF_SIZE=64u -c -o $(MAUX_SDK)/llvm/ministdio64.o sdk/maux/llvm-mos/ministdio.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/llvm/crc16.o sdk/maux/llvm-mos/crc16.s
 	$(LLVM)/llvm-ar rcsD $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(MAUX_SDK)/llvm/ministdio.o $(MAUX_SDK)/llvm/crc16.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C) $(MAUX_LLVM_ONLY_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
@@ -463,6 +464,12 @@ $(BIN)/maux-llvm/mount.bin: apps/maux/mount.c apps/maux/mount_tool.h os/maux/dir
 $(BIN)/maux-llvm/umount.bin: apps/maux/umount.c apps/maux/mount_tool.h os/maux/direct/mount_core.h $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -I os/maux/direct -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/umount.c
+# A2-1930: these link the 64 B ministdio (MAUX_STDIO_BUF=64), not the 255 B default.
+# ping and fsck have no soft-stack room for +191 B (10 B / 137 B spare at RC4).
+# netd never writes stdout; its +191 B .bss shift moves the SSC burst phase
+# enough that check-direct-ssc-burst drops 8 frames (jumper-off slip 9600/176).
+# Make does not track the env: rm the .bin to relink after changing this list.
+$(BIN)/maux-llvm/ping.bin $(BIN)/maux-llvm/fsck.bin $(BIN)/maux-llvm/netd.bin: export MAUX_STDIO_BUF := 64
 # A2-699: pack 2 (read-only fsck + du + touch), same tinyfmt -Oz recipe.
 $(BIN)/maux-llvm/fsck.bin: apps/maux/fsck.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)

@@ -1,7 +1,14 @@
 /* getgrnam/getgrgid/getgrent over /etc/group (A2-705).
  * Whole-file slurp (1 KiB static) + static result storage incl. a
  * NULL-terminated gr_mem array (max MAUX_GRP_MAX_MEMBERS names).
- * Missing/unreadable file = no entries. */
+ * Missing/unreadable file = no entries.
+ *
+ * A2-1930 cache contract: /etc/group is slurped at most once per process and
+ * every lookup (getgrnam/getgrgid/getgrent) reuses that copy, including
+ * a cached "file missing" result. setgrent() drops the cache and re-reads
+ * the file; endgrent() drops it so the next lookup re-reads. A process that
+ * rewrites /etc/group and wants to see the change must call setgrent()
+ * or endgrent() first (no SDK tool does this today). */
 #include <fcntl.h>
 #include <grp.h>
 #include <unistd.h>
@@ -13,6 +20,7 @@
 static char grp_file[GRP_FILE_MAX];
 static int grp_file_len;
 static int grp_iter_off;
+static signed char grp_state; /* 0 not loaded, 1 loaded, -1 missing */
 
 static struct group result;
 static char r_name[MAUX_PWD_NAME_MAX];
@@ -38,6 +46,14 @@ static int grp_slurp(void)
     grp_file[n] = '\0';
     grp_file_len = n;
     return 0;
+}
+
+/* Load once; later calls reuse the cached copy (or cached miss). */
+static int grp_load(void)
+{
+    if (!grp_state)
+        grp_state = grp_slurp() == 0 ? 1 : -1;
+    return grp_state > 0 ? 0 : -1;
 }
 
 static void grp_copy(char *dst, int cap, const char *src)
@@ -97,7 +113,7 @@ static struct group *grp_emit(const struct maux_grp_fields *f)
 struct group *getgrnam(const char *name)
 {
     struct maux_grp_fields f;
-    if (!name || grp_slurp() != 0)
+    if (!name || grp_load() != 0)
         return (struct group *)0;
     if (maux_grp_find_name(grp_file, grp_file_len, name, &f) != 0)
         return (struct group *)0;
@@ -107,7 +123,7 @@ struct group *getgrnam(const char *name)
 struct group *getgrgid(gid_t gid)
 {
     struct maux_grp_fields f;
-    if (grp_slurp() != 0)
+    if (grp_load() != 0)
         return (struct group *)0;
     if (maux_grp_find_gid(grp_file, grp_file_len, (unsigned)gid, &f) != 0)
         return (struct group *)0;
@@ -116,14 +132,15 @@ struct group *getgrgid(gid_t gid)
 
 void setgrent(void)
 {
-    (void)grp_slurp();
+    grp_state = 0;
+    (void)grp_load();
     grp_iter_off = 0;
 }
 
 struct group *getgrent(void)
 {
     struct maux_grp_fields f;
-    if (grp_file_len <= 0 && grp_slurp() != 0)
+    if (grp_load() != 0)
         return (struct group *)0;
     if (maux_grp_next(grp_file, grp_file_len, &grp_iter_off, &f) != 0)
         return (struct group *)0;
@@ -134,4 +151,5 @@ void endgrent(void)
 {
     grp_iter_off = 0;
     grp_file_len = 0;
+    grp_state = 0;
 }

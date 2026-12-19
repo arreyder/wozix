@@ -30,7 +30,15 @@ static struct _FILE m_in  = { 0, 0, 0 };
 static struct _FILE m_out = { 1, 0, 0 };
 static struct _FILE m_err = { 2, 0, 0 };
 
-static unsigned char out_buf[64];
+/* A2-1930: 255 B (was 64) so an 80-col line -- and mshwrap's PTY relay of
+ * it -- is one write(1) instead of two. 255 keeps out_len 8-bit (no code
+ * growth). Tools with no soft-stack room for +191 B (check-tool-stack) link
+ * the 64 B build instead: MAUX_STDIO_BUF=64 in mos-maux-clang selects
+ * ministdio64.o, compiled from this file with -DOUT_BUF_SIZE=64u. */
+#ifndef OUT_BUF_SIZE
+#define OUT_BUF_SIZE 255u
+#endif
+static unsigned char out_buf[OUT_BUF_SIZE];
 static unsigned char out_len;
 
 __attribute__((weak)) FILE *stdin  = &m_in;
@@ -71,7 +79,7 @@ __attribute__((weak)) int fputc(int c, FILE *f)
         return EOF;
     if (f->fd == 1) {
         out_buf[out_len++] = ch;
-        if (ch == '\n' || out_len == sizeof out_buf)
+        if (ch == '\n' || out_len == OUT_BUF_SIZE)
             if (flush_stdout() == EOF)
                 return EOF;
         return ch;

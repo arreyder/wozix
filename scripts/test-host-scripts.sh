@@ -50,6 +50,8 @@ bash scripts/test-maux-reentrancy.sh
 sh scripts/test-maux-spawn.sh
 echo "== host-scripts: maux errno mapping (A2-595) =="
 bash scripts/test-maux-osmaperrno.sh
+# A2-1930: pwd/grp single-slurp cache, ministdio 255 B stdout buffer, which single stat
+bash scripts/test-a21930-sdk-io.sh
 echo "== host-scripts: net.c reply offsets for ping/resolve (A2-678) =="
 bash "$REPO_ROOT/scripts/test-net-window.sh"
 bash scripts/test-maux-net-reply.sh

@@ -1,6 +1,13 @@
 /* getpwnam/getpwuid/getpwent over /etc/passwd (A2-705).
  * Whole-file slurp (2 KiB static) + static result storage, POSIX
- * non-reentrant semantics. Missing/unreadable file = no entries. */
+ * non-reentrant semantics. Missing/unreadable file = no entries.
+ *
+ * A2-1930 cache contract: /etc/passwd is slurped at most once per process and
+ * every lookup (getpwnam/getpwuid/getpwent) reuses that copy, including
+ * a cached "file missing" result. setpwent() drops the cache and re-reads
+ * the file; endpwent() drops it so the next lookup re-reads. A process that
+ * rewrites /etc/passwd and wants to see the change must call setpwent()
+ * or endpwent() first (no SDK tool does this today). */
 #include <fcntl.h>
 #include <pwd.h>
 #include <unistd.h>
@@ -12,6 +19,7 @@
 static char pwd_file[PWD_FILE_MAX];
 static int pwd_file_len;
 static int pwd_iter_off;
+static signed char pwd_state; /* 0 not loaded, 1 loaded, -1 missing */
 
 static struct passwd result;
 static char r_name[MAUX_PWD_NAME_MAX];
@@ -38,6 +46,14 @@ static int pwd_slurp(void)
     pwd_file[n] = '\0';
     pwd_file_len = n;
     return 0;
+}
+
+/* Load once; later calls reuse the cached copy (or cached miss). */
+static int pwd_load(void)
+{
+    if (!pwd_state)
+        pwd_state = pwd_slurp() == 0 ? 1 : -1;
+    return pwd_state > 0 ? 0 : -1;
 }
 
 static void pwd_copy(char *dst, int cap, const char *src)
@@ -70,7 +86,7 @@ static struct passwd *pwd_emit(const struct maux_pwd_fields *f)
 struct passwd *getpwnam(const char *name)
 {
     struct maux_pwd_fields f;
-    if (!name || pwd_slurp() != 0)
+    if (!name || pwd_load() != 0)
         return (struct passwd *)0;
     if (maux_pwd_find_name(pwd_file, pwd_file_len, name, &f) != 0)
         return (struct passwd *)0;
@@ -80,7 +96,7 @@ struct passwd *getpwnam(const char *name)
 struct passwd *getpwuid(uid_t uid)
 {
     struct maux_pwd_fields f;
-    if (pwd_slurp() != 0)
+    if (pwd_load() != 0)
         return (struct passwd *)0;
     if (maux_pwd_find_uid(pwd_file, pwd_file_len, (unsigned)uid, &f) != 0)
         return (struct passwd *)0;
@@ -89,14 +105,15 @@ struct passwd *getpwuid(uid_t uid)
 
 void setpwent(void)
 {
-    (void)pwd_slurp();
+    pwd_state = 0;
+    (void)pwd_load();
     pwd_iter_off = 0;
 }
 
 struct passwd *getpwent(void)
 {
     struct maux_pwd_fields f;
-    if (pwd_file_len <= 0 && pwd_slurp() != 0)
+    if (pwd_load() != 0)
         return (struct passwd *)0;
     if (maux_pwd_next(pwd_file, pwd_file_len, &pwd_iter_off, &f) != 0)
         return (struct passwd *)0;
@@ -107,4 +124,5 @@ void endpwent(void)
 {
     pwd_iter_off = 0;
     pwd_file_len = 0;
+    pwd_state = 0;
 }
