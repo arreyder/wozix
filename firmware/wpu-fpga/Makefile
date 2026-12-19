@@ -42,8 +42,16 @@ GUEST_SRC  := src/a2fpga_tap_guest.c
 GUEST_HDR  := include/a2fpga_tap_guest.h
 GUEST_TEST := test/test_a2fpga_tap_guest.c
 
+# A2-1891 (GitHub #18 Phase 5) positive-path parity + seed-sweep gate.
+PARITY_TEST := test/test_a21891_host.c
+PARITY_HDR  := test/a21891_trace.h
+PARITY_VEC  := test/a21891_vectors.txt
+
 # A2-1886 (GitHub #18 Phase 4) synthesis fit gate + P&R/timing probe.
 SYNTH_GATE := test/check_synth_stat.py
+PAR_GATE   := test/check_par_fmax.py
+PAR_SEEDS  ?= 5
+PAR_MIN_MHZ ?= 108
 YOSYS   ?= $(shell command -v yosys 2>/dev/null)
 NEXTPNR ?= $(shell command -v nextpnr-himbaechel-gowin 2>/dev/null)
 
@@ -76,7 +84,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate clean
+.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate clean
 
 all: test
 
@@ -84,7 +92,8 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
       build/test_emu65_reducer build/test_crc32_core build/test_gh18 \
       build/test_passive_tap build/test_a2fpga_tap_guest \
-      build/test_a2tapctl_host build/test_a2tapctl_e2e
+      build/test_a2tapctl_host build/test_a2tapctl_e2e \
+      build/test_a21891_host
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -99,8 +108,10 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_a2fpga_tap_guest
 	./build/test_a2tapctl_host
 	./build/test_a2tapctl_e2e
+	./build/test_a21891_host
 	sh test/check_gh18.sh
 	python3 -I -B $(SYNTH_GATE) --selftest
+	python3 -I -B $(PAR_GATE) --selftest
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
@@ -109,7 +120,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_emu65_reducer_asan build/test_crc32_core_asan \
            build/test_gh18_asan build/test_passive_tap_asan \
            build/test_a2fpga_tap_guest_asan \
-           build/test_a2tapctl_host_asan build/test_a2tapctl_e2e_asan
+           build/test_a2tapctl_host_asan build/test_a2tapctl_e2e_asan \
+           build/test_a21891_host_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -124,7 +136,15 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2fpga_tap_guest_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2tapctl_host_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2tapctl_e2e_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_a21891_host_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
+
+# A2-1891 positive-path parity gate: the committed a2tapctl CLI against
+# the tap MMIO model fed the held-out trace, run on the host, on 65C02
+# under a2emu65, and through the RTL testbench; all three drained
+# outputs must be byte-identical.
+parity-gate:
+	sh ../../scripts/test-a21891-parity.sh
 
 # A2-1862 cross-validation gate: reproducibility x2 (plain + ASan/UBSan),
 # golden-vector determinism + replay, retained-corpus byte-identical
@@ -142,15 +162,20 @@ synth-gate:
 	  python3 -I -B $(SYNTH_GATE) build/synth/synth-gate.log; \
 	else echo "synth-gate: yosys not installed -- skipped (parser selftest still runs in make test)"; fi
 
-# A2-1886 P&R/timing probe: synthesize rtl/tap_pnr_top.v and place-and-route
-# it for the production GW2AR-18 with nextpnr-himbaechel-gowin, reporting
-# the achieved Fmax against the 54 MHz clk_logic domain.
+# A2-1886/A2-1891 P&R/timing gate: synthesize rtl/tap_pnr_top.v, then
+# place-and-route it for the production GW2AR-18 across $(PAR_SEEDS) seeds
+# with nextpnr-himbaechel-gowin and fail if the minimum Fmax drops below
+# $(PAR_MIN_MHZ) MHz (2x the 54 MHz clk_logic constraint).
 par-gate:
 	mkdir -p build/synth
 	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
-	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tap_pnr_top.v; hierarchy -top tap_pnr_top; synth_gowin -family gw2a -top tap_pnr_top -json build/synth/tap_pnr_top.json; stat" > build/synth/tap_pnr_top-synth.log 2>&1 && \
-	  $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/tap_pnr_top.cst --json build/synth/tap_pnr_top.json --write build/synth/tap_pnr.json --freq 54 --timing-allow-fail --report build/synth/tap_pnr-report.json > build/synth/nextpnr.log 2>&1 && \
-	  grep -E "Max frequency" build/synth/nextpnr.log | tail -1 && echo "par-gate: PASS"; \
+	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tap_pnr_top.v; hierarchy -top tap_pnr_top; synth_gowin -family gw2a -top tap_pnr_top -json build/synth/tap_pnr_top.json; stat" > build/synth/tap_pnr_top-synth.log 2>&1 || exit 1; \
+	  rm -f build/synth/par-seed-*.log; \
+	  for s in $$(seq 1 $(PAR_SEEDS)); do \
+	    $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/tap_pnr_top.cst --json build/synth/tap_pnr_top.json --write build/synth/tap_pnr_seed$$s.json --freq 54 --timing-allow-fail --seed $$s --report build/synth/tap_pnr_seed$$s-report.json > build/synth/par-seed-$$s.log 2>&1 || exit 1; \
+	    grep -E "Max frequency" build/synth/par-seed-$$s.log | tail -1; \
+	  done; \
+	  python3 -I -B $(PAR_GATE) --min-mhz $(PAR_MIN_MHZ) build/synth/par-seed-*.log; \
 	else echo "par-gate: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
@@ -189,7 +214,8 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	  vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt && \
 	  iverilog -g2001 -DE2E_RING_AW6 -o build/rtl-vectors/tb_mmio_e2e.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
 	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-io1.txt && \
-	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-slot1.txt; \
+	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-slot1.txt && \
+	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=$(PARITY_VEC); \
 	elif command -v verilator >/dev/null 2>&1; then \
 	  verilator --lint-only -Wall rtl/a2fpga_regs.v rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v && \
 	  echo "rtl-check: verilator lint OK (install iverilog for the testbench)"; \
@@ -384,6 +410,21 @@ build/test_a2tapctl_e2e_asan: $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC) \
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -I$(VENDOR_DIR) -o $@ $(MMIO_SRC) $(GUEST_SRC) \
 	    $(TAP_SRC) $(TRACE_SRC) $(TAPCTL_E2E) build/vrEmu6502_asan.o
+
+build/test_a21891_host: $(PARITY_TEST) $(PARITY_HDR) $(MMIO_SRC) $(GUEST_SRC) \
+                        $(TAP_SRC) $(TRACE_SRC) $(TAPCTL_SRC) $(TAPCTL_HDR) \
+                        $(MMIO_HDR) $(GUEST_HDR) $(TAP_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PARITY_TEST) $(TAPCTL_SRC) $(MMIO_SRC) \
+	    $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC)
+
+build/test_a21891_host_asan: $(PARITY_TEST) $(PARITY_HDR) $(MMIO_SRC) \
+                             $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC) \
+                             $(TAPCTL_SRC) $(TAPCTL_HDR) $(MMIO_HDR) \
+                             $(GUEST_HDR) $(TAP_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PARITY_TEST) $(TAPCTL_SRC) $(MMIO_SRC) \
+	    $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC)
 
 build/test_plain: $(SRC) $(TEST_SRC) $(HDRS)
 	mkdir -p build

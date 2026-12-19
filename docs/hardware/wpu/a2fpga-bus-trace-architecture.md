@@ -616,3 +616,16 @@ synthesis is guarded by `make synth-gate` (BSRAM ≤ 4, LUT ≤ 2000, DFF ≤
 `make par-gate` re-runs the P&R probe. `a2tapctl` was packaged and
 smoke-booted once under MAME on a stock slot 4: it fails closed with
 `no A2FPGA tap card (id != 0x54)` and `rc=4` (0 leftover containers).
+
+**Phase 5 (A2-1891):** the positive path is now parity-checked three
+ways on a held-out `a2trace_v1` trace (`a2trace gen --scene irq-rti
+--capacity 64 --records 24 --seed 7`, 22 records): the committed
+`a2tapctl` CLI runs against the MMIO model on the **host**, on **65C02
+under a2emu65** (`test/a21891_guest_parity.c`, output dumped from
+`$4000`), and through the **RTL testbench** (`test/a21891_vectors.txt`
+replayed by `tb_a2fpga_tap_mmio`); all three drained outputs are
+byte-identical (978 bytes, sha256 `8e86600c…`). The MMIO model is
+silicon-shaped, so the trace's emu-oracle `SYNC` bits are stripped in
+the expected records and vectors. `make parity-gate` runs the gate;
+`par-gate` is now a 5-seed sweep that fails below 108 MHz (min 139.16 /
+median 148.99 / max 157.80 MHz).
