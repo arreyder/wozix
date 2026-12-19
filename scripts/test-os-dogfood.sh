@@ -13,10 +13,10 @@
 # files the edited command lines write.
 #
 #   --check-only DIR   re-score a retained run at 0 MAME boots
-#   --strict           exit nonzero on any FAIL/BUDGET_FAIL (release gate)
+#   --strict           exit nonzero on any FAIL/SLOW/UNRUN (release gate)
 #   --no-run           stage only (0 boots); prints the boot command
-#   --self-test        HOST-only: prove the F10 staged-script size guard
-#                      and that every staged source is <=SLURP_CAP (3000) B (0 boots)
+#   --self-test        HOST-only: run scorer known-good/known-bad fixtures
+#                      and the F10 script size checks (0 boots)
 #
 # A2-1945: Pillar 3 got sim.c-proven key choreography (less/more/ed/evi
 # clean exit, F1 reserved-word probe as its own script); Pillar 4 windows
@@ -63,7 +63,6 @@ check() {
     if [ "$1" = 0 ]; then echo "  ok   $2"; else echo "  FAIL $2 ${3:-}"; FAILED=$((FAILED + 1)); fi
 }
 cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
-trap cleanup EXIT INT TERM
 
 # A2-1945 F10 (from A2-1935): a staged guest script must fit msh's slurp
 # limit.  A2-1944 (255 B reads) raised the HOST-modelled ceiling from 2176 B
@@ -84,6 +83,7 @@ if ((SELF_TEST)); then
         n=$(grep -v '^[[:space:]]*#' "scripts/$s" | wc -c)
         stage_script_size "$s" "$n" && ok=$((ok + 1)) || { echo "  FAIL $s $n B > $SLURP_CAP (F10)"; bad=1; }
     done
+    python3 scripts/os-dogfood-score.py --self-test || bad=1
     if [ "$bad" = 0 ]; then
         echo "test-os-dogfood --self-test: PASS ($ok checks: F10 guard $SLURP_CAP/$((SLURP_CAP + 1)), staged sizes)"
         exit 0
@@ -93,14 +93,16 @@ if ((SELF_TEST)); then
 fi
 
 if [ -n "$CHECK_ONLY" ]; then
-    OUT=$(realpath -m "$CHECK_ONLY")
+    OUT=$CHECK_ONLY
 fi
+OUT=$(realpath -m "$OUT")
 case "$OUT" in "$ROOT"/*) ;; *) echo "test-os-dogfood: --out/--check-only must be under \$ROOT" >&2; exit 2 ;; esac
 
 extract() {
     local run="$1" dest="$2" a2m="$3"
     [ -f "$run/disk.hdv" ] || { echo "test-os-dogfood: no booted disk at $run/disk.hdv" >&2; return 1; }
-    mkdir -p "$dest"
+    rm -rf -- "$dest" || return 1
+    mkdir -p "$dest" || return 1
     local f
     # guest logs under /root/os-dogfood (a2minix ls prints bare names)
     "$a2m" ls "$run/disk.hdv" /root/os-dogfood 2>/dev/null | while read -r f; do
@@ -229,6 +231,9 @@ if [ -z "$CHECK_ONLY" ]; then
         say "      -f $FRAMES -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=5400 -e A2_POST_FRAMES=4000 -k \"\$(cat $(rel "$OUT/keys.txt"))\""
         exit 0
     fi
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     say "== run: 1 boot (container $CONTAINER, frames $FRAMES, secs $SECS) =="
     [ -z "$(docker ps -a --format '{{.Names}}' | grep -x "$CONTAINER" || true)" ] || docker rm -f "$CONTAINER" >/dev/null 2>&1
     MAME_RUNS=1
@@ -239,6 +244,7 @@ if [ -z "$CHECK_ONLY" ]; then
     docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
     say "  emu-run rc=$rc -> $OUT/boot/run/result.json"
     check $rc "MAME boot completed"
+    ((rc == 0)) || exit "$rc"
     extract "$OUT/boot/run" "$OUT/extract" "$A2M" || exit 1
 else
     MAME_RUNS=0

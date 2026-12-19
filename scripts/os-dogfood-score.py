@@ -4,7 +4,7 @@
 Reads the harness result.json (mark windows + cpu_clock) and the guest
 files extracted by scripts/test-os-dogfood.sh, then prints the executive
 scoreboard and the per-command latency table.  ``--strict`` exits nonzero
-on any FAIL/BUDGET_FAIL so the same script works as a live diagnostic and
+on any FAIL/SLOW/UNRUN so the same script works as a live diagnostic and
 as a release gate.
 
 A2-1945 F2: Pillar 4 budgets gate the guest's own ``time -p real`` -- the
@@ -183,11 +183,9 @@ def _score_dir(run, extract, out, strict=False, replay=False):
         sys.argv = argv
 
 
-def self_test():
-    """A2-1945: prove the Pillar 4 fix and the F1 check on synthetic data."""
+def legacy_self_test(T):
+    """Retain the wrapper arithmetic and replay regression tests."""
     import json as _json
-    import tempfile
-    T = Path(tempfile.mkdtemp(prefix='a21945-score-'))
     run, ex, out = T / 'run', T / 'extract', T / 'out'
     for d in (run, ex, out):
         d.mkdir(parents=True)
@@ -297,6 +295,205 @@ def self_test():
         return 1
     print('os-dogfood-score: SELF-TEST PASS (%d checks)' % len(checks))
     return 0
+
+
+def fixture_self_test(root):
+    """Exercise the real strict scorer with one good fixture and one mutation per row."""
+    run, ex, out = (root / name for name in ('run', 'extract', 'out'))
+    for directory in (run, ex, out):
+        directory.mkdir(parents=True)
+
+    # Independent fixture values, including boundary cases. Keep the expected
+    # row names explicit so a dropped scorer check fails the coverage check.
+    files = {
+        'p1-cat.out': ('hello', 'wrong', 'p1 cat content'),
+        'p1-eisdir.err': ('Is a directory', 'No such file', 'p1 eisdir message'),
+        'p1-stat.out': ('Access: (0755/rwxr-xr-x)', 'Access: (0644/rw-r--r--)',
+                        'p1 chmod 755 took effect'),
+        'big-4k-plus': ('x' * 4097, 'x' * 4096, 'p1 big-4k-plus >4 KiB'),
+        'empty-file': ('', 'x', 'p1 empty-file 0 B'),
+        'p2-glob.out': ('a b c d', 'a b c', 'p2 glob lists 4 files'),
+        'p2-pipe.out': ('4097', '4096', 'p2 pipe bytes >4096'),
+        'p2-sorted': ('a b c', 'c b a', 'p2 sorted a,b,c'),
+        'p2-tarlist.out': ('tarin/a.txt', 'tarin/b.txt', 'p2 tarlist paths'),
+        'p2-uname.out': ('Wozix', 'maux', 'p2 uname Wozix'),
+        'p2-which.out': ('/bin/ls', '/bin/cat', 'p2 which ls'),
+        'p2-find.out': ('tarin', 'other', 'p2 find tarin'),
+        'p2-strings.out': ('hello', 'other', 'p2 strings hello'),
+        'p3-typed.txt': ('p3-typed', 'wrong', 'p3 typed'),
+        'p3-col0.txt': ('p3-col0', 'wrong', 'p3 col-0 delete'),
+        'p3-eol.txt': ('slot 7', '', 'p3 eol delete ran lsslot'),
+        'p3-mid.txt': ('slot 7', '', 'p3 mid-line delete ran lsslot'),
+        'p3-ctrlu.txt': ('p3-ctrlu', 'wrong', 'p3 ^U killed line, ran ctrlu'),
+        'p3-nokill.txt': (None, 'unexpected', 'p3 ^U nokill absent'),
+        'p3-tab.txt': ('slot 7', '', 'p3 tab completion ran lsslot'),
+        'p3-wrap.txt': ('0123456789' * 9, '0123456789' * 8, 'p3 90-char line wrap'),
+        'p3-hist.txt': ('p3-hist\np3-hist', 'p3-hist', 'p3 history rerun twice'),
+        'p3-uptime.txt': ('00:01', '', 'p3 uptime captured'),
+        'p3-f1.txt': ('F1-AFTER\nF1-DONE', 'for', 'p3 F1 reserved-word survives'),
+    }
+    for name in ('less', 'more', 'top', 'ed', 'evi', 'ctrlc'):
+        files[f'p3-{name}.txt'] = (f'p3-after-{name}', '', f'p3 {name} clean exit')
+    for name, value in (
+        ('quote', "it's quoted"), ('arith', '14'), ('var', 'dogfood'),
+        ('head', '1'), ('tail', '3'), ('if', 'yes'), ('arith2', '14'),
+        ('var2', 'dogfood'), ('quote2', "it's quoted"),
+    ):
+        filename = f'p2-{name}.out'
+        files[filename] = (value, 'wrong', f'p2 {filename} == {value!r}')
+    for name in ('for', 'for2'):
+        filename = f'p2-{name}.out'
+        files[filename] = ('1 2 3', '1 2', f'p2 {filename} == 1,2,3')
+
+    mutations = []
+
+    def write(path, value):
+        if value is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(value)
+
+    for filename, (good, bad, row) in files.items():
+        path = ex / filename
+        write(path, good)
+        mutations.append((path, bad, row, 'FAIL'))
+
+    for name in ('a', 'abcdefghijklmn', 'abcdefghijklmno', 'abcdefghijklmnop',
+                 'cogs-ab-bench.msh', 'abcdefghijklmnopqrstuvwxyzabc',
+                 'abcdefghijklmnopqrstuvwxyzabcd', 'empty-file', 'big-4k-plus',
+                 'MiXeD-Case.Name'):
+        path = ex / name
+        if not path.exists():
+            path.touch()
+        mutations.append((path, None, f'p1 exists {name}', 'FAIL'))
+
+    def log_fixture(filename, entries):
+        path = ex / filename
+        good = '\n'.join(line for line, _, _, _ in entries) + '\n'
+        path.write_text(good)
+        for line, bad, row, status in entries:
+            modified = good.replace(line + '\n', bad + '\n' if bad else '')
+            mutations.append((path, modified, row, status))
+
+    # These labels and exit codes come from the guest scripts, independently
+    # of the scorer's expectation sets.
+    p1_success = (
+        'cp', 'readdir', 'dot', 'dotdot', 'mv-same', 'mv-cross', 'moved-stat',
+        'open-before-unlink', 'unlink', 'rmdir-empty', 'chmod', 'stat', 'lsl',
+        'lstat one.copy', 'lstat one.txt', 'lstat sub', 'openread one.copy',
+        'openread one.txt',
+    )
+    p1_refused = ('open-after-unlink', 'rmdir-nonempty', 'enoent', 'eisdir',
+                  'enotdir', 'openread sub')
+    p2_success = (
+        'quote', 'arith', 'var', 'loop', 'glob', 'wc', 'head', 'tail', 'sort',
+        'grep', 'cmp', 'pipe', 'catbig', 'sort2', 'comm', 'cut', 'tr', 'tar-cf',
+        'tar-tf', 'tar-a', 'tar-b', 'du', 'df', 'ps', 'id', 'which', 'lsslot',
+        'free', 'date', 'uname', 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings',
+    )
+    p1 = [(f'P1 {name} rc=0', f'P1 {name} rc=1', f'p1 {name} rc=0', 'FAIL')
+          for name in p1_success]
+    p1 += [(f'P1 {name} rc=1', f'P1 {name} rc=0', f'p1 {name} refused', 'FAIL')
+           for name in p1_refused]
+    log_fixture('p1.log', p1 + [('P1-DONE', '', 'P1-DONE', 'UNRUN')])
+    p2 = [(f'P2 {name} rc=0', f'P2 {name} rc=1', f'p2 {name} rc=0', 'FAIL')
+          for name in p2_success]
+    p2.append(('P2 stderr-null rc=1', 'P2 stderr-null rc=0',
+               'p2 stderr-null rc=1', 'FAIL'))
+    p2 += [(name, '', name, 'UNRUN') for name in
+           ('P2-TOOLS-DONE', 'P2-TAR-DONE', 'P2-SYS-DONE', 'P2-DONE')]
+    log_fixture('p2.log', p2)
+    log_fixture('p2-sh.log', [(f'P2 {name} ran', '', f'p2 {name} ran', 'FAIL')
+                             for name in ('sh-for', 'sh-if', 'sh-arith',
+                                          'sh-var', 'sh-quote')])
+
+    # Independent budget witnesses. A mistaken change to the production
+    # budget must fail at least one of the boundary or over-budget tests.
+    windows = [
+        (1, 2, 'uptime', 'W0 uptime', 3.0),
+        (3, 4, 'ls /bin', 'W1 ls', 5.0),
+        (5, 6, 'ls -1 /bin', 'W2 ls1', 5.0),
+        (7, 8, 'ls -al /', 'W3 lsal', 4.0),
+        (9, 10, 'du /bin', 'W4 du', 130.0),
+        (11, 12, 'tar -cf /etc', 'W5 tarcf', 40.0),
+        (13, 14, 'tar -tf', 'W6 tartf', 25.0),
+        (15, 16, 'lsslot', 'W7 lsslot', 10.0),
+        (17, 18, 'cat /etc/hosts', 'W8 hosts', 3.0),
+        (19, 20, 'ps', 'W9 ps', 5.0),
+        (21, 22, 'df', 'W10 df', 5.0),
+        (23, 24, 'free', 'W11 free', 3.0),
+        (25, 26, 'id', 'W12 id', 3.0),
+        (27, 28, 'wraptime', 'W13 wraptime', 8.0),
+    ]
+    log_fixture('lat.log', [(f'{rcname} rc=0', f'{rcname} rc=124',
+                             f'p4 {label}', 'FAIL')
+                            for _, _, label, rcname, _ in windows])
+    # Each good command sits exactly on its budget. EMU windows include
+    # nine seconds of wrapper overhead, which must not count toward it.
+    times = [f'real {budget}\nuser 0.1\nsys 0.0\n'
+             for _, _, _, _, budget in windows]
+    timing = ex / 'lat-time.log'
+    timing.write_text(''.join(times))
+    marks = []
+    for i, (lo, hi, label, _, budget) in enumerate(windows):
+        start = i * 200
+        marks.extend([[lo, start], [hi, start + budget + 9]])
+        slow = times.copy()
+        slow[i] = f'real {budget + 0.1}\nuser 0.1\nsys 0.0\n'
+        mutations.append((timing, ''.join(slow), f'p4 {label}', 'SLOW'))
+    (run / 'result.json').write_text(json.dumps({'marks': marks, 'cpu_clock': 1021800}))
+    mutations.append((timing, ''.join(times[:-1]), 'p4 wraptime', 'FAIL'))
+    for marker in ('F1-AFTER', 'F1-DONE'):
+        mutations.append((ex / 'p3-f1.txt', marker, 'p3 F1 reserved-word survives', 'FAIL'))
+    mutations.append((ex / 'p2.log', (ex / 'p2.log').read_text().replace('P2-TOOLS-DONE\n', ''),
+                      'p2 stderr-null rc=1', 'FAIL'))
+
+    def score():
+        rc = _score_dir(run, ex, out, strict=True)
+        rows = json.loads((out / 'scoreboard.json').read_text())['rows']
+        statuses = {row[1]: row[2] for row in rows}
+        if len(rows) != len(statuses):
+            raise AssertionError('duplicate scoreboard row')
+        return rc, statuses
+
+    rc, rows = score()
+    expected = {row for _, _, row, _ in mutations}
+    # 136 rows are defined by the guest gate. Check the set as well as
+    # the count, so accidental missing checks and untested additions fail.
+    if rc != 0 or set(rows) != expected or len(rows) != 136 or set(rows.values()) != {'PASS'}:
+        print(f'  FAIL known-good: rc={rc}, checks={len(rows)}, '
+              f'missing={sorted(expected - rows.keys())}, '
+              f'uncovered={sorted(rows.keys() - expected)}, '
+              f'nonpass={sorted(k for k, v in rows.items() if v != "PASS")}')
+        return 1
+    print(f'  ok   known-good strict PASS ({len(rows)} rows)')
+    bad_count = 0
+    for path, bad, row, status in mutations:
+        original = path.read_text() if path.exists() else None
+        write(path, bad)
+        rc, rows = score()
+        write(path, original)
+        if rc != 1 or rows.get(row) != status:
+            print(f'  FAIL mutation {row}: rc={rc}, got={rows.get(row)}, want={status}')
+            bad_count += 1
+        else:
+            print(f'  ok   mutation {row}: {status}, strict rejects')
+    rc, rows = score()
+    if rc != 0 or set(rows.values()) != {'PASS'}:
+        bad_count += 1
+        print('  FAIL restored fixture')
+    print(f'fixture self-test: {len(mutations)} mutations, {bad_count} failures')
+    return int(bad_count != 0)
+
+
+def self_test():
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix='a2-dogfood-score-') as directory:
+        root = Path(directory)
+        legacy = legacy_self_test(root / 'legacy')
+        fixtures = fixture_self_test(root / 'fixtures')
+        return int(bool(legacy or fixtures))
 
 
 def main():
@@ -567,7 +764,7 @@ def main():
                    'mame_boots': 0}, f, indent=1)
     print(text, end='')
 
-    bad = len(fails) + sum(1 for r in lat_rows if r['status'] == 'SLOW')
+    bad = sum(counts.get(status, 0) for status in ('FAIL', 'SLOW', 'UNRUN'))
     return 1 if (args.strict and bad) else 0
 
 

@@ -59,27 +59,17 @@ def check(path):
          "invalid ci v2 clone.disable: true present (rejected by v3.21.0)")
     need("apple2-lab:dev" in text, "apple2-lab:dev image missing")
 
-    abi = step("tier1-abi-gates")
-    need("event: [push, pull_request]" in abi or "event: [push]" in abi,
-         "tier1-abi-gates: push event missing")
+    trunk = step("trunk-ci")
+    need("branch: main" in trunk and "event: [push]" in trunk,
+         "trunk-ci: main push event missing")
+    need("bash scripts/test-trunk-ci.sh --full" in trunk,
+         "trunk-ci: full gate missing")
+    need("CARGO_HOME" in trunk, "trunk-ci: Cargo cache missing")
+    runner = (Path(path).parent / "scripts/test-trunk-ci.sh").read_text()
     for script in ("check-banked-kernel-abi.py", "check-lc-map.py",
-                   "check-tool-stack.py"):
-        need(script in abi, "tier1-abi-gates: %s missing" % script)
-    need("apple2-lab:dev" in abi, "tier1-abi-gates: image not apple2-lab:dev")
-
-    smoke = step("tier1-rock-smoke")
-    need("cargo test" in smoke, "tier1-rock-smoke: cargo test missing")
-    need("--manifest-path tests/ephyra/Cargo.toml" in smoke,
-         "tier1-rock-smoke: --manifest-path missing")
-    need("CARGO_HOME" in smoke, "tier1-rock-smoke: Cargo cache missing")
-
-    manifest = step("tier1-ephyra-manifest")
-    need("campaign" in manifest and "--cases" in manifest,
-         "tier1-ephyra-manifest: campaign smoke missing")
-    need("tests/ephyra/campaign-manifest.json" in manifest,
-         "tier1-ephyra-manifest: explicit manifest path missing")
-    need("check-campaign-manifest.py" in manifest,
-         "tier1-ephyra-manifest: explicit manifest check missing")
+                   "check-bank1-map.py", "check-tool-stack.py",
+                   "check-campaign-manifest.py", "cargo test"):
+        need(script in runner, "trunk-ci runner: %s missing" % script)
 
     nightly = step("tier3-nightly-rock-campaign")
     need("event: [cron]" in nightly, "tier3: cron event missing")
