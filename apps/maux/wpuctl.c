@@ -464,7 +464,7 @@ static int wr_bytes(FILE *f, const uint8_t *buf, uint16_t n)
 static int cmd_trace_drain(wpuctl_t *c, const char *path)
 {
     uint8_t hdr[WCTL_TR_HEADER_LEN];
-    wpuctl_trace_status_t st;
+    wpuctl_trace_status_t st = {0};
     uint32_t start = 0u;
     uint32_t total = 0u;
     FILE *f;
@@ -621,7 +621,7 @@ int main(int argc, char **argv)
             return 0;
         }
         if (strcmp(sub, "status") == 0) {
-            wpuctl_trace_status_t st;
+            wpuctl_trace_status_t st = {0};
             int rc;
             if (i < argc) {
                 usage();
