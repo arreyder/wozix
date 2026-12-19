@@ -39,9 +39,18 @@
 #define PD_F_WRITTEN 0x02
 #define PD_F_EXEC    0x04       /* opened by the loader: read without r */
 
-#define DIR_ENTRY 39            /* one ProDOS directory entry */
-#define DIR_PER   13            /* entries in a 512-byte block */
+/* A2-1920: a Minix v2 name can reach 30 characters, but the standard ProDOS
+ * entry has room for 15.  The synthesized entries are therefore always the
+ * wide shape: the standard 39 bytes plus a 17-byte continuation (e[39] =
+ * the full length 16..30, e[40..54] = characters 16..30, e[55] reserved).
+ * The header publishes the geometry (entry length $23, entries per block
+ * $24), so a reader that only knows the standard 15 characters still walks
+ * every block correctly and just sees a shorter name. */
+#define DIR_ENTRY 56            /* one wide ProDOS directory entry */
+#define DIR_PER   9             /* entries in a 512-byte block */
 #define NAME15    15
+#define EXT_LEN   39            /* e[39]: full name length 16..30 */
+#define EXT_NAME  40            /* e[40..54]: characters 16..30 */
 #define NOINLINE  __attribute__((noinline))
 /* A2-1029: zero-page promotion (proof-first, a2zp-advisor). Only
  * per-call transient scalars written before read are promoted, into
@@ -72,7 +81,7 @@ static union {
 #define path2 scratch.path.second
 /* A2-1073 wave 2: more pdos scalars into the b59 ZP region. The bank's ZP
  * is not zeroed at load, so only state written before it is read moves:
- * drop_lookup() (run by the boot PD_MOUNT) zeroes rc_next/ref_ino/dircur.ino,
+ * drop_lookup() (run by the boot PD_MOUNT) zeroes rc_next/ref_ino,
  * find()/pd_who() write before their readers, and the read-before-write
  * cases (mx_lookup_dirty self-heals; mx_uid only costs a drop_paths) are
  * benign. Buffers whose address reaches the b59_copy_in/out hooks (arg,
@@ -267,12 +276,6 @@ static PD_ZP uint8_t rc_next;   /* A2-1073: zeroed by drop_paths at PD_MOUNT */
 static PD_ZP uint16_t ref_ino;  /* A2-1073: zeroed by drop_lookup before first scan */
 static mx_inode_t ref_inode;
 
-/* The directory scan can resume at the next synthetic ProDOS block. */
-static PD_ZP struct {
-    uint16_t ino, k;
-    uint32_t pos;
-} dircur;                       /* A2-1073: dircur.ino zeroed at PD_MOUNT; k/pos guarded */
-
 static NOINLINE void drop_paths(void)
 {
     uint8_t i;
@@ -286,7 +289,6 @@ NOINLINE void drop_lookup(void)
 {
     drop_paths();
     ref_ino = 0;
-    dircur.ino = 0;
     mx_lookup_dirty = 0;
 }
 
@@ -551,13 +553,28 @@ static NOINLINE uint16_t dir_blocks(uint16_t nfiles)
     return (uint16_t)((nfiles + DIR_PER) / DIR_PER);    /* + the header */
 }
 
+/* Copy up to 30 characters into the wide entry: the standard 15 at e[1..15]
+ * and the continuation at e[40..54] with its length in e[39] (A2-1920).
+ * The Minix core hands over at most MX_NAME_MAX characters, so the loops
+ * stop at the NUL. */
 static void put_name(uint8_t *e, uint8_t stype, const char *name)
 {
-    uint8_t n;
+    uint8_t n = 0;
+    uint8_t *p = e + 1;
 
-    for (n = 0; n < NAME15 && name[n]; n++)
-        e[1 + n] = (uint8_t)name[n];
+    while (name[n] && n < NAME15) {
+        *p++ = (uint8_t)name[n];
+        n++;
+    }
     e[0] = (uint8_t)(stype << 4 | n);
+    if (name[n]) {
+        p = e + EXT_NAME;
+        while (name[n]) {
+            *p++ = (uint8_t)name[n];
+            n++;
+        }
+        e[EXT_LEN] = n;
+    }
 }
 
 /* Synthesize block k into stage. ref_node has loaded this directory inode. */
@@ -571,10 +588,12 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
     uint8_t *e;
 
     clear(stage, STAGE);
-    if (k && k == dircur.k && f->ino == dircur.ino) {
-        pos = dircur.pos;                       /* carry on where we were */
-        index = first;
-    }
+    /* A2-1920: this used to resume a sequential walk at dircur.pos (the
+     * A2-888 optimization).  Bank 59 keeps only 22 B below the fixed page,
+     * and the wide-entry name continuation needs more than that, so the
+     * block synthesis rescans the directory from the start; the scan skips
+     * entries without reading their inodes, and mx_readdir reads from the
+     * cached zone.  Correct for any block order, just not free. */
     wr16(stage, k);                             /* previous block */
     wr16(stage + 2, k + 1 < dir_blocks(f->nfiles) ? k + 2 : 0);
     if (!k) {
@@ -606,9 +625,6 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
         wr16(e + 0x25, f->ino);
         slot++;
     }
-    dircur.ino = f->ino;
-    dircur.k = (uint16_t)(k + 1);
-    dircur.pos = pos;
     return 0;
 }
 
@@ -686,7 +702,6 @@ static uint8_t do_open(void)
     f->mnt = pd.cur;
     f->pos = 0;
     f->flags = run ? PD_F_EXEC : 0;
-    dircur.ino = 0;
     if (mx_is_dir(&node)) {
         f->flags = PD_F_DIR;
         f->nfiles = count_files(&node);

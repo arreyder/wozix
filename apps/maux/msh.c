@@ -366,17 +366,24 @@ static NOINLINE void dir_walk(const char *dir, void (*cb)(const char *name))
     if (read(fd, blk, 512) != 512 || (blk[4] & 0xF0) < 0xE0) { free(blk); close(fd); return; }
     entlen = blk[0x23]; epb = blk[0x24]; fcnt = (u16)(blk[0x25] | ((u16)blk[0x26] << 8)); slot = 1;
     while (seen < fcnt) {
-        static char dnm[16]; u8 *e, n, i; u16 cm;
+        /* A2-1920: a direct-boot Minix directory holding a name over 15
+         * characters is synthesized with 56-byte entries; e[39] is the full
+         * length and e[40..54] the characters after the standard 15.  The
+         * merged loop keeps the added code small (msh is within 100 B of the
+         * $BE00 ceiling at RC4; see the A2-1920 report). */
+        static char dnm[31]; u8 *e, n, i; u16 cm; const u8 *p;
         if (slot >= epb) { if (read(fd, blk, 512) != 512) break; slot = 0; }
         e = blk + 4 + (u16)slot * entlen; ++slot;
         if (!(e[0] & 0xF0)) continue;
         ++seen; n = (u8)(e[0] & 0x0F);
+        p = e + 1;
+        if (entlen >= 40 && e[39] > 15) n = e[39] > 30 ? 30 : e[39];
         /* GS/OS case word (bytes $1C/$1D): bit 15 = valid, then one bit per
          * character, set = lower case. Without it a name is ProDOS upper case
          * and is folded; a Minix directory sets it with no bits (verbatim). */
         cm = (u16)(e[0x1C] | ((u16)e[0x1D] << 8));
         if (!(cm & 0x8000)) cm = 0xFFFF;
-        for (i = 0; i < n; ++i) { char c = (char)(e[1 + i] & 0x7F); cm <<= 1; dnm[i] = ((cm & 0x8000) && c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c; }
+        for (i = 0; i < n; ++i) { char c; if (i == 15) p = e + 40; c = (char)(*p++ & 0x7F); cm <<= 1; dnm[i] = ((cm & 0x8000) && c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c; }
         dnm[n] = 0; cb(dnm);
     }
     free(blk); close(fd);

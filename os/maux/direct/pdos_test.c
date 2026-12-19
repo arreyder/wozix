@@ -259,11 +259,15 @@ static void check_lookup_cache(void)
 }
 
 /* A directory as maux's libc reads it: 512 bytes at a time, entry length and
- * count from the header. Fills names "a b c "; returns the file count. */
+ * count from the header. Fills names "a b c "; returns the file count.
+ * A2-1920: every synthesized entry is the wide 56-byte shape (the standard
+ * 39 plus the continuation); e[39] is the full name length and e[40..54]
+ * the characters after the standard 15. */
 static int listdir(const char *path, char *names, int *blocks)
 {
     int ref = op(path), n = 0, count, slot = 1;
     uint16_t done;
+    uint8_t entlen, epb;
 
     names[0] = 0;
     *blocks = 0;
@@ -273,23 +277,36 @@ static int listdir(const char *path, char *names, int *blocks)
         return -999;
     *blocks = 1;
     count = g16(BUF + 4 + 0x21);
-    CHECK(mainm[BUF + 4 + 0x1F] == 39 && mainm[BUF + 4 + 0x20] == 13,
-          "header geometry %u/%u", mainm[BUF + 4 + 0x1F],
-          mainm[BUF + 4 + 0x20]);
+    entlen = mainm[BUF + 4 + 0x1F];
+    epb = mainm[BUF + 4 + 0x20];
+    /* A2-1920: the synthesized entries are always the wide 56-byte shape
+     * (the standard 39 plus the 30-char name continuation). */
+    CHECK(entlen == 56 && epb == 9, "header geometry %u/%u", entlen, epb);
     while (n < count) {
-        uint8_t *e;
+        uint8_t *e, len, i;
+        char *w;
 
-        if (slot == 13) {
+        if (slot == epb) {
             if (io(0xCA, ref, BUF, 512, &done) || done != 512)
                 return -998;
             (*blocks)++;
             slot = 0;
         }
-        e = mainm + BUF + 4 + 39 * slot++;
+        e = mainm + BUF + 4 + (int)entlen * slot++;
         if (!(e[0] >> 4))
             continue;
-        strncat(names, (char *)e + 1, e[0] & 15);
-        strcat(names, " ");
+        w = names + strlen(names);
+        len = (uint8_t)(e[0] & 15);
+        for (i = 0; i < len; i++)
+            *w++ = (char)e[1 + i];
+        if (entlen >= 40 && e[39] > 15) {
+            uint8_t full = e[39] > 30 ? 30 : e[39];
+
+            for (i = 15; i < full; i++)
+                *w++ = (char)e[40 + i - 15];
+        }
+        *w++ = ' ';
+        *w = 0;
         CHECK(e[0x1D] == 0x80 && !e[0x1C], "case word: verbatim");
         n++;
     }
@@ -1117,6 +1134,29 @@ int main(int argc, char **argv)
     n = listdir("/etc", names, &blocks);
     CHECK(n == 3 && strstr(names, "motd ") && strstr(names, "rc "),
           "ls /etc: %d '%s'", n, names);
+    /* A2-1920: Minix v2 boundary-length names (1, 14, 15, 16, 17, 29, 30),
+     * synthesized into wide entries and returned whole */
+    n = listdir("/wide", names, &blocks);
+    CHECK(n == 7 && blocks == 1 &&
+          strstr(names, "a ") &&
+          strstr(names, "abcdefghijklmn ") &&
+          strstr(names, "abcdefghijklmno ") &&
+          strstr(names, "abcdefghijklmnop ") &&
+          strstr(names, "cogs-ab-bench.msh ") &&
+          strstr(names, "abcdefghijklmnopqrstuvwxyz123 ") &&
+          strstr(names, "abcdefghijklmnopqrstuvwxyz1234 "),
+          "boundary names: %d in %d blocks '%s'", n, blocks, names);
+    CHECK(create("/tmp/w", 0x0F, 0, 0x0D) == 0, "mkdir wide");
+    for (i = 0; i < 12; i++) {
+        char p[40];
+
+        sprintf(p, "/tmp/w/longname-%02d-tail.dat", i);
+        CHECK(create(p, 0x04, 0, 1) == 0, "create %s", p);
+    }
+    n = listdir("/tmp/w", names, &blocks);
+    CHECK(n == 12 && blocks == 2 && strstr(names, "longname-00-tail.dat ") &&
+          strstr(names, "longname-11-tail.dat "),
+          "wide multi-block: %d in %d blocks", n, blocks);
     CHECK(create("/tmp/d", 0x0F, 0, 0x0D) == 0, "mkdir");
     n = listdir("/tmp/d", names, &blocks);
     CHECK(n == 0 && blocks == 1, "empty directory: %d", n);
@@ -1127,7 +1167,7 @@ int main(int argc, char **argv)
         CHECK(create(p, 0x04, 0, 1) == 0, "create %s", p);
     }
     n = listdir("/tmp/d", names, &blocks);
-    CHECK(n == 40 && blocks == 4 && !strncmp(names, "file00 file01 ", 14) &&
+    CHECK(n == 40 && blocks == 5 && !strncmp(names, "file00 file01 ", 14) &&
           strstr(names, "file39 "), "40 files: %d in %d blocks", n, blocks);
     {
         uint8_t blk2[512];
@@ -1154,7 +1194,7 @@ int main(int argc, char **argv)
     mli_path(0xC6, 1, "/");
     ref = op("/tmp/d");
     v = 0;
-    CHECK(mark(0xD1, ref, &v) == 0 && v == 2048, "directory EOF %u",
+    CHECK(mark(0xD1, ref, &v) == 0 && v == 2560, "directory EOF %u",
           (unsigned)v);
     CHECK(io(0xCB, ref, BUF, 1, &done) == 0x4E, "write to a directory");
     byref(0xCC, 1, ref);

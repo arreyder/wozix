@@ -17,7 +17,8 @@
 struct dirent {
     ino_t d_ino;            /* entry index in the directory (1-based) */
     unsigned char d_type;   /* DT_DIR or DT_REG */
-    char d_name[16];        /* NUL-terminated, case-decoded */
+    char d_name[31];        /* NUL-terminated, case-decoded; Minix v2 names
+                             * reach 30 characters (ProDOS: 15) */
     /* ProDOS extras */
     unsigned char d_ptype;
     unsigned char d_storage;

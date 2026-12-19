@@ -243,7 +243,14 @@ static unsigned char *next(struct maux_dir *d)
     return e;
 }
 
-static void name(char *dst, const unsigned char *e)
+/* Case-decode an entry name into dst (31 bytes).  The entry stride decides
+ * whether the A2-1920 wide continuation exists: a direct-boot Minix
+ * directory holding a name longer than 15 characters is synthesized with
+ * 56-byte entries whose e[39] is the full length (16..30) and e[40..54] the
+ * characters after the standard 15.  Standard 39-byte ProDOS entries (a
+ * real ProDOS volume, or a direct directory of short names) have no
+ * continuation and behave exactly as before. */
+static void name(char *dst, const unsigned char *e, unsigned char entlen)
 {
     unsigned char len = e[0] & 0x0F, i;
     unsigned flags = e[0x1C] | (e[0x1D] << 8);
@@ -255,6 +262,14 @@ static void name(char *dst, const unsigned char *e)
         if ((flags & 0x8000) && c >= 'A' && c <= 'Z')
             c |= 0x20;
         dst[i] = c;
+    }
+    if (entlen >= 40 && e[39] > 15) {
+        unsigned char full = e[39];
+        if (full > 30)
+            full = 30;
+        for (i = 15; i < full; ++i)
+            dst[i] = (char)(e[40 + i - 15] & 0x7F);
+        len = full;
     }
     dst[len] = 0;
 }
@@ -280,7 +295,7 @@ struct maux_dirent *maux_readdir(MAUX_DIR *d)
     e = next(d);
     if (!e)
         return 0;
-    name(d->ent.m.d_name, e);
+    name(d->ent.m.d_name, e, d->entlen);
     d->ent.m.d_storage = e[0] >> 4;
     d->ent.m.d_type = e[0x10];
     d->ent.m.d_blocks = BLOCKS(e);
@@ -321,7 +336,7 @@ struct dirent *readdir(DIR *d)
     e = next(d);
     if (!e)
         return 0;
-    name(d->ent.p.d_name, e);
+    name(d->ent.p.d_name, e, d->entlen);
     d->ent.p.d_ino = d->index;
     d->ent.p.d_storage = e[0] >> 4;
     d->ent.p.d_ptype = e[0x10];

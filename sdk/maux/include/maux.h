@@ -198,7 +198,7 @@ unsigned long maux_random_seed(void);             /* 32 bits, never fails */
  * "/", "/dev" and "/mnt" have no ProDOS directory and are not supported
  * (maux's own liba walks them in user space). */
 struct maux_dirent {
-    char d_name[16];            /* NUL-terminated */
+    char d_name[31];            /* NUL-terminated; Minix v2 names reach 30 */
     unsigned char d_type;       /* ProDOS file type ($0F = directory) */
     unsigned char d_storage;    /* storage type ($D = subdirectory) */
     unsigned d_aux;             /* aux type */

@@ -32,6 +32,11 @@ static int ud_rmtree(const char *path, int depth)
 {
     DIR *d;
     struct dirent *e;
+    /* A2-1920: child sits at function scope, not in the loop.  The wider
+     * struct dirent (d_name[31]) made ld.lld's Greedy Register Allocator
+     * assert in SplitKit.cpp:743 (enterIntvAfter) on the in-loop form; the
+     * buffer is fully written before each use either way. */
+    char child[96];
     int rc = 0;
 
     if (depth > UD_MAX_DEPTH)
@@ -40,7 +45,6 @@ static int ud_rmtree(const char *path, int depth)
     if (!d)
         return -1;
     while ((e = readdir(d)) != 0) {
-        char child[96];
         unsigned n = (unsigned)strlen(path), en = (unsigned)strlen(e->d_name);
         int isdir = e->d_type == DT_DIR;
 

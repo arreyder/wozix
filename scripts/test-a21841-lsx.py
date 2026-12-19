@@ -125,6 +125,17 @@ __attribute__((destructor)) static void a21841_report(void)
 
 # A2-1857: exact head-only expected output for the nested -R regression
 # fixtures (operands are relative, so these run with cwd=FIX).
+# A2-1920 boundary lengths: 1, 14, 15, 16, 17, 29, 30.
+BOUNDARY_NAMES = [
+    "a",
+    "abcdefghijklmn",
+    "abcdefghijklmno",
+    "abcdefghijklmnop",
+    "cogs-ab-bench.msh",
+    "abcdefghijklmnopqrstuvwxyz123",
+    "abcdefghijklmnopqrstuvwxyz1234",
+]
+
 RDIR_R = "\n".join(
     ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
      "hotel", "india", "juliet", "sub", "zdir", "", "rdir/sub:",
@@ -213,7 +224,16 @@ def make_fixtures():
     for n in ["x1", "x2"]:
         _w(os.path.join(deep, "aa", "aa1", n))
     _w(os.path.join(deep, "zz", "z1"))
-    return many, bin168, eight, five, rdir, rdir2, deep
+
+    # A2-1920: Minix v2 boundary-length names (1, 14, 15, 16, 17, 29, 30).
+    # The live //e bug listed "cogs-ab-bench.m" (15 chars) and then failed
+    # lstat; a host filesystem accepts every length, so this proves lsx's
+    # own buffers and path joins keep 16-30 character names whole.
+    bnd = os.path.join(FIX, "bnd")
+    os.makedirs(bnd)
+    for n in BOUNDARY_NAMES:
+        _w(os.path.join(bnd, n))
+    return many, bin168, eight, five, rdir, rdir2, deep, bnd
 
 
 def visible_entries(path):
@@ -272,7 +292,7 @@ def main():
     checks = 0
     failures = []
     os.makedirs(OUT, exist_ok=True)
-    many, bin168, eight, five, rdir, rdir2, deep = make_fixtures()
+    many, bin168, eight, five, rdir, rdir2, deep, bnd = make_fixtures()
 
     base_hdr = os.path.join(OUT, "base-hdr")
     os.makedirs(base_hdr, exist_ok=True)
@@ -336,6 +356,35 @@ def main():
         check(r.returncode == 0 and got == expected and not r.stderr,
               f"head-only -R {name} exact nested+sibling output",
               f"rc={r.returncode} err={r.stderr[:120]!r} got={got!r}")
+
+    # ---- 1c) boundary-length names (A2-1920) ----------------------------
+    print("== boundary-length names (A2-1920) ==")
+    bnd_sorted = "\n".join(sorted(BOUNDARY_NAMES)) + "\n"
+    for args in ([], ["-1"], ["-C"], ["-a"], ["-i"], ["-l"], ["-R"], ["-al"]):
+        r = run([head] + args + [bnd], env=clean_env(COLUMNS="80"))
+        txt = r.stdout.decode("latin1")
+        err = r.stderr.decode("latin1")
+        check(r.returncode == 0 and not err and "cannot stat" not in err,
+              f"boundary: lsx {' '.join(args) or '(plain)'} rc 0, no stat error",
+              f"rc={r.returncode} err={err[:160]!r}")
+        for name in BOUNDARY_NAMES:
+            if len(name) > 15:
+                check(name in txt,
+                      f"boundary: {name!r} is whole in "
+                      f"lsx {' '.join(args) or '(plain)'}",
+                      f"out={txt[:200]!r}")
+    r = run([head, "-1", bnd], env=clean_env())
+    check(r.stdout.decode("latin1") == bnd_sorted,
+          "boundary: -1 lists exactly the boundary names, sorted")
+    r = run([head, "-l", bnd], env=clean_env())
+    lines = [ln for ln in r.stdout.decode("latin1").split("\n") if ln]
+    check([ln.rsplit(" ", 1)[-1] for ln in lines] == sorted(BOUNDARY_NAMES),
+          "boundary: -l shows every full name as the last field")
+    # the host oracle agrees byte for byte for -1 (LC_ALL=C ordering)
+    g = run([ls, "-1", "--color=never", "--quoting-style=literal", bnd],
+            env=clean_env(LC_ALL="C"))
+    check(run([head, "-1", bnd], env=clean_env()).stdout == g.stdout,
+          "boundary: -1 matches the GNU ls oracle")
 
     # ---- 2) GNU ls -C column-assignment parity --------------------------
     print("== GNU ls -C parity ==")
@@ -479,6 +528,13 @@ def main():
     check(rc == 0 and "runtime error" not in tty_err and
           "AddressSanitizer" not in tty_err,
           "sanitizer clean: pty default")
+    for args in (["-l", bnd], ["-R", bnd], ["-al", bnd]):
+        r = run([asan] + args, env=asan_env)
+        err = r.stderr.decode("latin1")
+        bad = ("runtime error" in err or "AddressSanitizer" in err or
+               "LeakSanitizer" in err or "UndefinedBehaviorSanitizer" in err)
+        check(r.returncode == 0 and not bad,
+              f"sanitizer clean: lsx {' '.join(args)} (boundary)", err[:200])
     for name, expected in (("rdir", RDIR_R), ("rdir2", RDIR2_R),
                            ("deep", DEEP_R)):
         r = run([asan, "-R", name], env=asan_env, cwd=FIX)

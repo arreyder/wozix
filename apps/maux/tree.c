@@ -132,7 +132,7 @@ static void tr_walk(int depth)
     cur = readdir(d);
     for (;;) {
         struct dirent *next;
-        char name[16];
+        char name[31];           /* A2-1920: Minix v2 names reach 30 chars */
         unsigned char dtype, isdir;
         int last, restore;
 

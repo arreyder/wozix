@@ -47,6 +47,8 @@ static const struct md_ent kids_root[] = {
     { "alpha", DT_REG, 0 },
     { "sub", DT_DIR, kids_sub },
     { "zeta", DT_REG, 0 },
+    /* A2-1920: a Minix v2 30-character name must survive tree's copy */
+    { "abcdefghijklmnopqrstuvwxyz1234", DT_REG, 0 },
     { 0, 0, 0 }
 };
 
@@ -210,9 +212,10 @@ static const char *want(const char *root)
              "|   |-- inner\n"
              "|   |   `-- leaf\n"
              "|   `-- note\n"
-             "`-- zeta\n"
+             "|-- zeta\n"
+             "`-- abcdefghijklmnopqrstuvwxyz1234\n"
              "\n"
-             "2 directories, 4 files\n", root);
+             "2 directories, 5 files\n", root);
     return buf;
 }
 
