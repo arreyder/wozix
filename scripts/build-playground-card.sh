@@ -59,7 +59,7 @@ say() { echo "$@" | tee -a "$LOG"; }
 # conformance programs (which are not things to run from a playground prompt).
 # The build loop is tolerant: a tool that will not build is recorded as excluded
 # rather than failing the card (A2-641 item 1).
-TOOLS="anc awk base64 bsort cksum cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump crond crontab clear xhello xsysmon linkmon httpd banner fortune rand gopher gopherd ask chmod chown ln readlink sync df fsck du mount umount touch lsx id whoami groups pppnetd ed doas adduser deluser pgrep pkill which watch tree unzx02 chime nfscp spflash crtblank time date ls tzset cut paste tr cmp comm wc"
+TOOLS="anc awk base64 bsort cksum cbank cc cdiag dmesg evi free hexdump httpget inetd iostat iotop less logger motd msh netstat nget pdcp ping pkg rgrep seq service stat sysmon tac tar telnet timesync top ups uptime utime viaprobe vidmode vmstat host hostname lsslot lsblk nc sscstat ramtest blkbench mktemp tuidemo jq bc netd ifconfig route nslookup a2dump crond crontab clear xhello xsysmon linkmon httpd banner fortune rand gopher gopherd ask chmod chown ln readlink sync df fsck du mount umount touch lsx id whoami groups pppnetd ed doas adduser deluser pgrep pkill which watch tree unzx02 chime nfscp spflash crtblank time date ls tzset cut paste tr cmp comm wc find"
 EXCLUDE="bankbench cattest cfile chello cmemstress cpipeleak cpipeatom cpoll cposix cposix2 cproc cstdio ctcp ctrunc"
 
 say "== 1. patched kernel (third_party/patches/maux) =="
@@ -178,8 +178,13 @@ say "  unit1: $UNIT1 $(stat -c %s "$UNIT1") B"
 say "== 5. tools + etc into unit 1 BIN/ =="
 MISSING=""
 PRESENT=""
+FINDSTAGED=""
 for t in $TOOLS; do
-    if [ -f "$ROOT/apps/maux/$t.c" ]; then PRESENT="$PRESENT $t"
+    if [ "$t" = find ] && [ -f "$ROOT/third_party/src/maux-patched/build/find.bin" ]; then
+        # A2-1947: find has no apps/maux/find.c -- it is the upstream
+        # maux asm tool delivered by the patch stack (0036 ABSROOT).
+        FINDSTAGED=1
+    elif [ -f "$ROOT/apps/maux/$t.c" ]; then PRESENT="$PRESENT $t"
     else MISSING="$MISSING $t"; fi
 done
 # A2-872: compile in parallel; the imports below stay serial (one image).
@@ -190,6 +195,11 @@ for t in $PRESENT; do
     say "  BIN/$(echo "$t" | tr a-z A-Z): $(stat -c %s "$BIN") B sha256 $(sha256sum "$BIN" | cut -d' ' -f1)"
 done
 [ -z "$MISSING" ] || say "  (no source for:$MISSING -- not staged)"
+if [ -n "$FINDSTAGED" ]; then
+    FBIN="$ROOT/third_party/src/maux-patched/build/find.bin"
+    "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x0800 --dir=BIN -n FIND "$FBIN" >/dev/null
+    say "  BIN/FIND: $(stat -c %s "$FBIN") B sha256 $(sha256sum "$FBIN" | cut -d' ' -f1) (patched maux-patched find.bin)"
+fi
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.CONF "$ROOT/etc/rc.conf" >/dev/null
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n RC.BSD "$ROOT/etc/rc.bsd" >/dev/null
 "$ACX" import -f -d "$UNIT1" --raw -t BIN -a 0x1000 --dir=ETC -n HOSTS "$ROOT/etc/hosts" >/dev/null
@@ -363,6 +373,15 @@ for t in $TOOLS; do
         say "  FAIL: BIN/$NAME differs from the built binary"; FAILED=1
     fi
 done
+if [ -n "$FINDSTAGED" ]; then
+    "$ACX" export --raw -d "$UNIT1" -o "$O/FIND.bin" "BIN/FIND" >/dev/null 2>&1 ||
+        { say "  FAIL: cannot export BIN/FIND"; FAILED=1; }
+    if cmp -s "$O/FIND.bin" "$ROOT/third_party/src/maux-patched/build/find.bin"; then
+        say "  BIN/FIND byte-identical to third_party/src/maux-patched/build/find.bin"
+    else
+        say "  FAIL: BIN/FIND differs from the patched find.bin"; FAILED=1
+    fi
+fi
 "$A2MINIX" export "$UNIT2" "$O/unit2-out" --manifest "$O/unit2-manifest.txt" >>"$LOG" 2>&1
 "$A2MINIX" diff "$UNIT2" "$O/unit2-manifest.txt" >>"$LOG" 2>&1 || {
     say "  FAIL: unit 2 does not round-trip through its manifest"; FAILED=1; }
@@ -393,6 +412,10 @@ say "== 8. manifest =="
         printf '%-18s %10d  %s  %s\n' "$n" "$(stat -c %s "$p")" "$(sha256sum "$p" | cut -d' ' -f1)" "$(basename "$p")"
     done
     printf '%-18s %10d  %s  a2minix mkfs+put (unit 2)\n' "MINIX-UNIT2" "$(stat -c %s "$UNIT2")" "$(sha256sum "$UNIT2" | cut -d' ' -f1)"
+    if [ -n "$FINDSTAGED" ]; then
+        FBIN="$ROOT/third_party/src/maux-patched/build/find.bin"
+        printf '%-18s %10d  %s  %s\n' "BIN/FIND" "$(stat -c %s "$FBIN")" "$(sha256sum "$FBIN" | cut -d' ' -f1)" "$(git -C "$ROOT" log -1 --format=%h -- third_party/patches/maux/0036-A2-1946-find-absroot-relative-start.patch)"
+    fi
 } > "$MANIFEST"
 say "  manifest: $MANIFEST"
 say "== kernel/bank59 budget =="
