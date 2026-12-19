@@ -83,6 +83,52 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(raw[7:11], struct.pack("<I", 1024))
         self.assertEqual(raw[11:], b"\x06\x009P2000")
 
+    def test_qid_exact_bytes_from_spec(self):
+        # 9P2000 stat(5)/fcall.h: qid = type[1] vers[4] path[8] (A2-2087).
+        q = p9.Qid(vers=0x11223344, path=0x5566778899AABBCC, qtype=0x80)
+        spec = struct.pack("<BIQ", 0x80, 0x11223344, 0x5566778899AABBCC)
+        self.assertEqual(q.pack(), spec)
+        got, end = p9.Qid.unpack(spec, 0)
+        self.assertEqual((got.qtype, got.vers, got.path),
+                         (0x80, 0x11223344, 0x5566778899AABBCC))
+        self.assertEqual(end, 13)
+
+    def test_qid_bearing_messages_exact_bytes(self):
+        # Build expected frames from the spec with struct.pack only,
+        # independent of the codec under test (red-first for A2-2087).
+        spec_qid = struct.pack("<BIQ", 0x80, 0xA1B2C3D4, 0x0102030405060708)
+        q = p9.Qid(vers=0xA1B2C3D4, path=0x0102030405060708, qtype=0x80)
+        def frame(tid, tag, payload):
+            return struct.pack("<IBH", 7 + len(payload), tid, tag) + payload
+        # Rattach(105): qid
+        raw = p9.encode_message("Rattach", 9, qid=q)
+        self.assertEqual(raw, frame(105, 9, spec_qid))
+        m = p9.decode_message(frame(105, 9, spec_qid))
+        self.assertEqual(m.fields["qid"], q)
+        # Rwalk(111): nwqid[2] + each qid
+        raw = p9.encode_message("Rwalk", 3, wqlids=[q, q])
+        self.assertEqual(raw, frame(111, 3, struct.pack("<H", 2) + spec_qid + spec_qid))
+        m = p9.decode_message(frame(111, 3, struct.pack("<H", 1) + spec_qid))
+        self.assertEqual(m.fields["wqlids"], [q])
+        # Ropen(113) / Rcreate(115): qid + iounit[4]
+        for name, tid in (("Ropen", 113), ("Rcreate", 115)):
+            raw = p9.encode_message(name, 4, qid=q, iounit=8192)
+            self.assertEqual(raw, frame(tid, 4, spec_qid + struct.pack("<I", 8192)))
+            m = p9.decode_message(frame(tid, 4, spec_qid + struct.pack("<I", 77)))
+            self.assertEqual(m.fields["qid"], q)
+            self.assertEqual(m.fields["iounit"], 77)
+        # Rstat(125): stat = size[2](excl. itself) type[2] dev[4] qid mode[4] ...
+        body = (struct.pack("<HI", 3, 1) + spec_qid
+                + struct.pack("<IIIQ", p9.DMDIR | 0o755, 111, 222, 0)
+                + b"".join(p9.pack_str(s) for s in ("dir", "u", "g", "m")))
+        stat_blob = struct.pack("<H", len(body)) + body
+        st = p9.Stat(3, 1, q, p9.DMDIR | 0o755, 111, 222, 0, "dir", "u", "g", "m")
+        raw = p9.encode_message("Rstat", 5, stat=st)
+        self.assertEqual(raw, frame(125, 5, stat_blob))
+        m = p9.decode_message(frame(125, 5, stat_blob))
+        self.assertEqual(m.fields["stat"].qid, q)
+        self.assertEqual(m.fields["stat"].name, "dir")
+
     def test_rejects_bad_frames(self):
         good = p9.encode_message("Tclunk", 1, fid=1)
         with self.assertRaises(p9.ProtocolError):
@@ -181,11 +227,34 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.srv.read_file("hello.txt"), b"hello")
         self.assertEqual(self.c.stat(1).mode & 0o777, 0o600)
 
+    def test_open_dir_for_write_rejected(self):
+        self.c.walk(0, 1, ["dir"])
+        with self.assertRaises(p9.NinePError):
+            self.c.open(1, p9.OWRITE)
+        with self.assertRaises(p9.NinePError):
+            self.c.open(1, p9.ORDWR)
+
+    def test_open_otrunc_without_write_rejected(self):
+        self.c.walk(0, 1, ["hello.txt"])
+        with self.assertRaises(p9.NinePError):
+            self.c.open(1, p9.OREAD | p9.OTRUNC)
+        self.assertEqual(self.srv.read_file("hello.txt"), b"hello 9p2000\n")
+        # with write permission it truncates
+        q = self.c.walk(0, 2, ["hello.txt"])
+        self.c.open(2, p9.OWRITE | p9.OTRUNC)
+        self.assertEqual(self.srv.read_file("hello.txt"), b"")
+
+    def test_orclose_removes_on_clunk(self):
+        self.c.walk(0, 1, ["hello.txt"])
+        self.c.open(1, p9.OWRITE | p9.ORCLOSE)
+        self.c.clunk(1)
+        self.assertEqual(self.c.walk(0, 2, ["hello.txt"]), [])
+
     def test_version_negotiation(self):
         srv = p9.InMemoryServer()
         raw = srv.handle(p9.encode_message("Tversion", 1, msize=999999, version="9P2000.u"))
         m = p9.decode_message(raw)
-        self.assertEqual(m.fields["version"], "9P2000")  # no common version
+        self.assertEqual(m.fields["version"], "unknown")  # no common version (version(5))
 
 
 class TcpLoopbackTests(unittest.TestCase):

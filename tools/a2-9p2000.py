@@ -7,7 +7,7 @@ wire format from Plan 9's 9P2000 protocol (little-endian):
     size[4] type[1] tag[2] payload...
 
 Strings are length-prefixed (2 bytes, no NUL). Qids are 13 bytes
-(vers[4] path[8] type[1]). Stats follow the Rstat/Twstat layout.
+(type[1] vers[4] path[8]). Stats follow the Rstat/Twstat layout.
 
 Scope: Tversion/Rversion, Tattach/Rattach, Twalk/Rwalk, Topen/Ropen,
 Tcreate/Rcreate, Tread/Rread, Twrite/Rwrite, Tclunk/Rclunk,
@@ -81,13 +81,14 @@ class Qid:
     qtype: int = 0
 
     def pack(self) -> bytes:
-        return struct.pack("<IQB", self.vers & 0xFFFFFFFF, self.path, self.qtype & 0xFF)
+        # 9P2000 qid: type[1] vers[4] path[8] (stat(5), fcall.h QIDSZ).
+        return struct.pack("<BIQ", self.qtype & 0xFF, self.vers & 0xFFFFFFFF, self.path)
 
     @staticmethod
     def unpack(buf: bytes, off: int) -> tuple["Qid", int]:
         if off + 13 > len(buf):
             raise ProtocolError("truncated qid")
-        vers, path, qtype = struct.unpack_from("<IQB", buf, off)
+        qtype, vers, path = struct.unpack_from("<BIQ", buf, off)
         return Qid(vers, path, qtype), off + 13
 
     @property
@@ -426,8 +427,8 @@ class InMemoryServer:
         if t == "Tversion":
             ver = f["version"]
             if ver != "9P2000":
-                # No common version: reply with our version per spec.
-                return encode_message("Rversion", m.tag, msize=self.msize, version="9P2000")
+                # No common version: version(5) requires "unknown".
+                return encode_message("Rversion", m.tag, msize=self.msize, version="unknown")
             self.msize = min(self.msize, f["msize"])
             return encode_message("Rversion", m.tag, msize=self.msize, version="9P2000")
         if t == "Tattach":
@@ -476,7 +477,11 @@ class InMemoryServer:
             fo.node.mtime = int(time.time())
             return encode_message("Rwrite", m.tag, count=len(data))
         if t == "Tclunk":
-            self._fid(f["fid"]); del self.fids[f["fid"]]
+            fo = self._fid(f["fid"])
+            # ORCLOSE: remove the file when the fid is clunked.
+            if fo.mode is not None and (fo.mode & ORCLOSE) and fo.node is not self.root:
+                fo.node.parent.children.pop(fo.node.name, None)
+            del self.fids[f["fid"]]
             return encode_message("Rclunk", m.tag)
         if t == "Tremove":
             fo = self._fid(f["fid"])
@@ -538,9 +543,14 @@ class InMemoryServer:
         fo = self._fid(f["fid"])
         if fo.mode is not None:
             raise NinePError("fid already open")
-        if not fo.node.is_dir and (f["mode"] & 3) == OEXEC:
+        access = f["mode"] & 3
+        if fo.node.is_dir and access in (OWRITE, ORDWR):
+            raise NinePError("permission denied")  # illegal to write a directory (open(5))
+        if not fo.node.is_dir and access == OEXEC:
             raise NinePError("permission denied")
-        if not fo.node.is_dir and (f["mode"] & OTRUNC) and (f["mode"] & 3) != OREAD:
+        if (f["mode"] & OTRUNC) and access not in (OWRITE, ORDWR):
+            raise NinePError("permission denied")  # truncation requires write permission
+        if not fo.node.is_dir and (f["mode"] & OTRUNC):
             fo.node.data = bytearray()
         fo.mode = f["mode"]
         return encode_message("Ropen", m.tag, qid=fo.node.qid, iounit=0)
