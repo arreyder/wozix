@@ -1,0 +1,86 @@
+// Command a2wpuhil is the host bridge of the MAME <-> RP2350 HIL path
+// (A2-2008, plan docs/architecture/mame-rp2350-hil-bridge.md). It owns the
+// CDC device exclusively, emulates the WPU v0.1 slot register file, and serves
+// the MAME Lua tap (emulator/mame/wpuhil.lua) over a FIFO pair and/or a UNIX
+// socket in one directory that is the only thing bind-mounted into Docker.
+//
+//	a2wpuhil -dir <shared-dir> -device /dev/ttyACM0 [-lock F] [-sock] [-trace F]
+//	a2wpuhil -dir <shared-dir> -device /dev/pts/N -allow-pty   # host_cdc_daemon twin
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"apple2-lab/internal/wpuhil"
+)
+
+func main() {
+	dir := flag.String("dir", "", "shared directory for req.fifo/rsp.fifo (and wpuhil.sock)")
+	dev := flag.String("device", "", "CDC device (/dev/ttyACM*), or /dev/pts/N with -allow-pty")
+	lock := flag.String("lock", "", "extra exclusive lock file")
+	allowPTY := flag.Bool("allow-pty", false, "accept a pseudo-terminal backend (host twin)")
+	sock := flag.Bool("sock", false, "also serve <dir>/wpuhil.sock")
+	trace := flag.String("trace", "", "write every register access to this file")
+	timeout := flag.Duration("timeout", 250*time.Millisecond, "per-frame response budget")
+	flag.Parse()
+	if *dir == "" || *dev == "" {
+		flag.Usage()
+		os.Exit(2)
+	}
+	be, err := wpuhil.OpenDevice(*dev, wpuhil.DeviceOpts{LockPath: *lock, AllowPTY: *allowPTY})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer be.Close()
+	id, err := wpuhil.Identify(be, 2*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Printf("IDENT board=%04x abi=%04x caps=%08x slot=%d\n", id.BoardID, id.ABI, id.Caps, id.Slot)
+	rf := wpuhil.NewRegFile(be, id.ABI, *timeout)
+	if *trace != "" {
+		tf, err := os.Create(*trace)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		defer tf.Close()
+		rf.Log = tf
+	}
+	if err := wpuhil.MakeFifos(*dir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	rq, rs := wpuhil.FifoPaths(*dir)
+	defer os.Remove(rq)
+	defer os.Remove(rs)
+	stop := make(chan struct{})
+	errc := make(chan error, 2)
+	go func() { errc <- wpuhil.ServeFifos(rf, *dir, stop) }()
+	if *sock {
+		go func() { errc <- wpuhil.ServeUnix(rf, filepath.Join(*dir, "wpuhil.sock"), stop) }()
+	}
+	fmt.Println("READY")
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case <-sig:
+	case err = <-errc:
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+	}
+	close(stop)
+	c := rf.C
+	fmt.Printf("STATS reads=%d writes=%d forwarded=%d refused=%d malformed=%d timeouts=%d io=%d rx_underflow=%d tx_overflow=%d resets=%d\n",
+		c.Reads, c.Writes, c.FramesForwarded, c.FramesRefused, c.FramesMalformedLocal,
+		c.Timeouts, c.IOErrors, c.RXUnderflow, c.TXOverflow, c.SoftResets)
+}

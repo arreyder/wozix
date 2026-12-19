@@ -190,3 +190,41 @@ bridge-local STATUS diverging from the firmware.
 - `docker-ps-after.txt` (empty).
 
 Each one is labelled **HIL**, which is EMU plus a real device: a new class, distinct from PHYSICAL.
+
+## 8. P0/P1 results (A2-2008)
+
+Implemented in:
+
+- `internal/wpuhil` (register file, framing, device backend, FIFO/UNIX server);
+- `cmd/a2wpuhil`;
+- `emulator/mame/wpuhil.lua`, with the probe `emulator/mame/wpuhil-smoke.lua`;
+- the HOST gate `scripts/test-wpuhil-host.sh`.
+
+P0 smoke run, **EMU**, against the **host_cdc_daemon PTY twin**, not a device. Run under MAME
+0.285, `apple2ee -sl6 "" -nothrottle`, `--network none`, with only the FIFO directory shared:
+
+| P0 item | Result |
+|---|---|
+| (a) The read tap's return value replaces the bus value | **yes**: `LDA $C0E0/$C0E1` read `57 50` |
+| (b) The write tap sees the offset and value | **yes**: SCRATCH `$5A` round trip |
+| (c) Transport | Lua `io.open` on a FIFO pair works. The `emu.file` socket path was not needed and was not tried |
+| (d) Taps per access | exactly 1 for `LDA abs`, `STA abs`, `LDA abs,X` with no page cross. The trace shows 10 TX writes and 10 RX pops for a 10-byte frame, and 0 accesses during ROM boot |
+| Lockstep | RXCNT = 10 on the first read after the last TX byte. A PING reply `57 50 01 81 33 00 00 00 C1 AD` came back through RX |
+
+Decisions made during the implementation, which differ from §3:
+
+- **The tap transport is a FIFO pair.** A UNIX socket (`-sock`) is also served, for Go and
+  Python clients.
+- **The bridge rejects these locally and never forwards them:**
+  - leading non-magic bytes (counted once per run);
+  - bad version and length > 256 (a local `FAULT`, then a resync like `wpu_proto`'s);
+  - types off the allowlist, which are core `01-04` plus bridge hooks `20-2A`. These get a
+    `FAULT` with status `$E0`, and the rest of the declared frame is discarded.
+- **Bad CRC is still forwarded**, so the firmware's own `FAULT`/resync path answers.
+- **Device policy** allows only `/dev/ttyACM*`, plus `/dev/pts/*` with `-allow-pty`.
+  `/dev/ttyUSB*` is refused by name. The bridge takes an exclusive `flock` on the tty and on an
+  optional lock file, and sets `TIOCEXCL`. The line is raw at 115200 with `HUPCL` cleared, and
+  no code path sets 1200 baud.
+
+Still open: **P2** (`emu-run.sh -H` integration and a guest `wpuctl` run) and **P3** (the
+first real `/dev/ttyACM0` run, which needs owner authorization).
