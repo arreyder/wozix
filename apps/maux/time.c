@@ -13,6 +13,12 @@
  *   WOZIX_NO_OFFLOAD=1 time sha256sum big   (65C02 software)
  *   time sha256sum big                      (card path when present)
  * is a real A/B on the same machine.  time itself is pure 65C02.
+ *
+ * A2-2000: the wrapper no longer wakes on every 60 Hz tick.  It hands the
+ * child a write-only pipe fd and blocks on the read end, so the kernel
+ * reports EOF the moment the child exits; the poll deadline only resamples
+ * the child's billed ticks every TC_SAMPLE_TICKS (~0.5 s) for `user`.
+ * A2-1982 measured the old per-tick poll stealing ~65 s of a 14.7 s `ls`.
  */
 #include <errno.h>
 #include <stdlib.h>
@@ -28,6 +34,11 @@
 #include "time_core.h"
 
 #define USAGE "usage: time [-p] command [args...]\n"
+
+/* time_core.h pins the fdaction encoding it shares with the host test;
+ * these fail the compile if the SDK's encoder ever renumbers. */
+typedef char tc_fdact_dup_abi[(MAUX_FDACT_DUP == TC_FDACT_DUP) ? 1 : -1];
+typedef char tc_fdact_end_abi[(MAUX_FDACT_END == TC_FDACT_END) ? 1 : -1];
 
 static void report(int posix, uint32_t real_cs, uint32_t user_cs, uint32_t sys_cs)
 {
@@ -46,7 +57,7 @@ static void report(int posix, uint32_t real_cs, uint32_t user_cs, uint32_t sys_c
  * not-found refusals with its own codes, so errno alone cannot tell "no
  * such command" (127) from "found but not executable" (126) -- exactly the
  * probe msh's find_cmd uses.  Returns the pid, or -1 with errno. */
-static int spawn_cmd(char *const argv[])
+static int spawn_cmd(char *const argv[], const unsigned char *fdact)
 {
     const char *file = argv[0];
     const char *p, *e;
@@ -58,7 +69,7 @@ static int spawn_cmd(char *const argv[])
     if (strchr(file, '/')) {
         if (stat(file, &sb) != 0)
             return -1;                  /* ENOENT -> 127, else 126 */
-        return maux_spawn(file, argv, 0, maux_environ);
+        return maux_spawn(file, argv, fdact, maux_environ);
     }
     if ((p = getenv("PATH")) == 0 || !*p)
         p = "/bin";
@@ -74,7 +85,7 @@ static int spawn_cmd(char *const argv[])
             if (stat(buf, &sb) != 0) {
                 if (errno != ENOENT)
                     saved = errno;
-            } else if ((pid = maux_spawn(buf, argv, 0, maux_environ)) >= 0) {
+            } else if ((pid = maux_spawn(buf, argv, fdact, maux_environ)) >= 0) {
                 return pid;
             } else {
                 return -1;              /* found but not startable */
@@ -87,10 +98,53 @@ static int spawn_cmd(char *const argv[])
     return -1;
 }
 
+/* A2-2000: the maux back ends of the pure child-wait loop in time_core.h.
+ * The four poll-loop syscalls keep the semantics the old inline loop
+ * called; gw_waitblock is the blocking waitpid the loop falls back to
+ * when the tick source vanishes mid-run. */
+static int gw_waitpid(int pid, int *st) { return waitpid(pid, st, WNOHANG); }
+
+static int gw_kstat(int pid, uint32_t *ticks)
+{
+    struct maux_kstat_proc ps;
+
+    if (maux_kstat_proc((unsigned char)pid, &ps) != 0)
+        return -1;
+    *ticks = (uint32_t)ps.cpu_ticks;
+    return 0;
+}
+
+static int gw_tick(uint32_t *now)
+{
+    struct maux_tickinfo ti;
+
+    if (maux_tick(&ti) != 0)
+        return -1;
+    *now = (uint32_t)ti.ticks;
+    return 0;
+}
+
+static int gw_poll(int fd, uint32_t deadline)
+{
+    return maux_poll(MAUX_POLL_FD(fd), (unsigned long)deadline);
+}
+
+static int gw_waitblock(int pid, int *st)
+{
+    int r;
+
+    while ((r = waitpid(pid, st, 0)) != pid && errno == EINTR)
+        ;
+    return r;
+}
+
 int main(int argc, char **argv)
 {
     struct maux_tickinfo ti;
     int posix = 0, sep = 0, have_tick, i, pid, st = 0;
+    int pipefd[2] = { -1, -1 };
+    unsigned char fdact[4];
+    const unsigned char *acts = 0;
     unsigned long t0 = 0, t1 = 0, user_ticks = 0;
 
     if (cli_help(argc, argv, CLI_H_PLAIN)) {
@@ -113,17 +167,53 @@ int main(int argc, char **argv)
         return 2;
     }
     have_tick = maux_tick(&ti) == 0;
-    if (have_tick)
+    if (have_tick) {
         t0 = ti.ticks;
-    if ((pid = spawn_cmd(&argv[i])) < 0) {
+        /* A2-2000: the blocking-wait pipe.  The child inherits the write
+         * end as fd TC_PIPE_CHILD_FD, the parent keeps the read end and
+         * closes its own copy, so the read end reports EOF the moment the
+         * child exits.  Anything that cannot give us that pair (no pipe,
+         * an fd the kernel's fdaction check would refuse) keeps the
+         * pre-A2-2000 per-tick poll loop below. */
+        if (maux_pipe(pipefd) == 0) {
+            if (tc_fdact_dup3((unsigned char)pipefd[1], fdact) == 4) {
+                acts = fdact;
+            } else {
+                close(pipefd[0]);
+                close(pipefd[1]);
+                pipefd[0] = pipefd[1] = -1;
+            }
+        }
+    }
+    if ((pid = spawn_cmd(&argv[i], acts)) < 0) {
         int missing = errno == ENOENT;
+        if (pipefd[0] >= 0) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
         (void)!write(2, "time: ", 6);
         (void)!write(2, argv[i], strlen(argv[i]));
         (void)!write(2, missing ? ": command not found\n" : ": cannot execute\n",
                      strlen(missing ? ": command not found\n" : ": cannot execute\n"));
         return missing ? 127 : 126;
     }
-    if (have_tick) {
+    if (pipefd[0] >= 0)
+        close(pipefd[1]);               /* the child holds the only writer */
+
+    if (have_tick && pipefd[0] >= 0) {
+        struct tc_wait_ops ops;
+        struct tc_wait_result w;
+
+        ops.wait_nohang = gw_waitpid;
+        ops.kstat_ticks = gw_kstat;
+        ops.tick = gw_tick;
+        ops.poll_pipe = gw_poll;
+        ops.wait_block = gw_waitblock;
+        tc_wait_child(&ops, pid, pipefd[0], (uint32_t)t0, &w);
+        close(pipefd[0]);
+        st = w.st;
+        user_ticks = (unsigned long)w.user_ticks;
+    } else if (have_tick) {
         for (;;) {
             struct maux_kstat_proc ps;
             int r = waitpid(pid, &st, WNOHANG);
