@@ -80,10 +80,10 @@ note $([ "$TOT" -gt 0 ] && echo 0 || echo 1) "footprint parsed"
 echo "crosscheck sizes: .text=$T .rodata=$R .bss=$B (sum=$TOT B)"
 
 # The SDK SKIP contract: pico stays green without the SDK, pico-check fails.
-out=$(make -C "$FW" pico 2>&1); rc=$?
+out=$(env -u PICO_SDK_PATH make -C "$FW" pico PICO_SDK_PATH= 2>&1); rc=$?
 { [ $rc -eq 0 ] && case "$out" in *WPU-PICO-SKIP*) true;; *) false;; esac; }
 note $? "make pico: WPU-PICO-SKIP and rc=0 without the SDK"
-out=$(make -C "$FW" pico-check 2>&1); rc=$?
+out=$(env -u PICO_SDK_PATH make -C "$FW" pico-check PICO_SDK_PATH= 2>&1); rc=$?
 { [ $rc -ne 0 ] && case "$out" in *WPU-PICO-SKIP*) true;; *) false;; esac; }
 note $? "make pico-check: WPU-PICO-SKIP and non-zero without the SDK"
 

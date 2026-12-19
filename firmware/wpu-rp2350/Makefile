@@ -13,6 +13,7 @@
 # machine are the same objects linked into the RP2350 firmware.
 
 CC      ?= cc
+WPU_PICO_USB_STDIO ?= ON
 AR      ?= ar
 CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -Werror -pedantic
 INCDIR   = include
@@ -198,7 +199,7 @@ ifeq ($(strip $(PICO_SDK_PATH)),)
 	@echo "WPU-PICO-SKIP: pico cross-build not qualified (PICO_SDK_PATH is not set); host CI stays green"
 else
 	@echo "pico: PICO_SDK_PATH=$(PICO_SDK_PATH), PICO_BOARD=pico2"
-	cmake -S pico -B $(BUILD)/pico -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=pico2
+	cmake -S pico -B $(BUILD)/pico -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO)
 	cmake --build $(BUILD)/pico --parallel
 	@echo "pico: cross-build OK (bench bring-up step; see docs/hardware/wpu/rp2350-bsp-architecture.md)"
 endif

@@ -35,6 +35,8 @@ project(wpu_rp2350 C CXX ASM)
 pico_sdk_init()
 
 add_executable(wpu-rp2350-firmware
+    # A2-1876: standalone USB CDC pump entry point.
+    main.c
     ../src/wpu_crc.c
     ../src/wpu_ring.c
     ../src/wpu_proto.c
@@ -57,4 +59,10 @@ target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
 # PIO/DMA once the GPIO map is probed.  Until then the firmware only answers
 # nothing on the wire, by construction.
 pico_enable_stdio_usb(wpu-rp2350-firmware ${WPU_PICO_USB_STDIO})
-pico_enable_stdio_uart(wpu-rp2350-firmware 1)
+if (WPU_PICO_USB_STDIO)
+    pico_enable_stdio_uart(wpu-rp2350-firmware 0)
+else()
+    pico_enable_stdio_uart(wpu-rp2350-firmware 1)
+endif()
+# A2-1876: emit .uf2/.bin/.map/.dis next to the .elf (picotool fetched by SDK).
+pico_add_extra_outputs(wpu-rp2350-firmware)

@@ -61,7 +61,21 @@ Host tools needed: `git`, `python3`, `cmake >= 3.13`, `arm-none-eabi-gcc`
 `picotool` itself). The firmware links the module runtime
 (`wpu-runtime/src/{wpu_verify,wpu_vm,wpu_rp2350_bridge}.c`); the slot bus
 decoder remains bench bring-up work, so the image answers nothing on the
-wire until the GPIO map is probed.
+slot bus until the GPIO map is probed.
+
+#### Standalone Pico 2 WH USB bring-up (A2-1876) — OWNER-GATED, physical only
+
+`pico/main.c` pumps the A2-1870 USB CDC framed transport (wpu_proto +
+wpu_rp2350_bridge) over USB stdio; `make pico` defaults to
+`WPU_PICO_USB_STDIO=ON` (UART stdio is then disabled so the CDC stream stays
+binary-clean). Verified HOST/CROSS-BUILD only (SDK 2.1.1 @ `bddd20f9`,
+reproducible `.uf2`); automation never flashes hardware.
+
+```sh
+PICO_SDK_PATH=~/wozix/tools/pico-sdk-2.1.1 make -C firmware/wpu-rp2350 pico
+# hold BOOTSEL while plugging the Pico 2 WH into USB; it mounts as RP2350
+cp firmware/wpu-rp2350/build/pico/wpu-rp2350-firmware.uf2 /media/$USER/RP2350/  # reboots; CDC appears as /dev/ttyACM*
+```
 
 ## Layout
 
