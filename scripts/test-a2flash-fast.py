@@ -28,13 +28,17 @@ class FakeApple:
     rewinds for a gap, optional dropped datagrams, optional refusal of the no-CRC flag, and
     an answer delay (`rtt`) applied on a timer so the receive loop itself is never the limit."""
 
-    def __init__(self, rtt=0.0, refuse_nocrc=False, drop=None):
+    def __init__(self, rtt=0.0, refuse_nocrc=False, drop=None, mute_after=None,
+                 crc_reject=False, short_write=None):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(('127.0.0.1', 0))
         self.sock.settimeout(0.05)
         self.port = self.sock.getsockname()[1]
         self.rtt, self.refuse_nocrc = rtt, refuse_nocrc
         self.drop = dict(drop or {})            # seq -> answers to swallow
+        self.mute_after = mute_after            # A2-2069: seq >= this gets no answer at all
+        self.crc_reject = crc_reject            # A2-2069: every DATA answered E_CRC, nothing written
+        self.short_write = short_write          # A2-2069: FINISH reports this many blocks
         self.starts, self.data, self.got = [], {}, []
         self.start, self.expect = None, 0
         # A2-2046: the largest DATA burst the host ever saw in one quiet window.  This is
@@ -124,6 +128,11 @@ class FakeApple:
                 blocks = start[3]
                 self.reply('A', 0, bytes((0, blocks & 255, (blocks >> 8) & 255, 0)), to)
         elif kind == 'D':
+            if self.mute_after is not None and seq >= self.mute_after:
+                return                                              # the Apple went silent
+            if self.crc_reject:
+                self.reply('E', seq, bytes((7, 0, 0, 0)), to)       # E_CRC: rejected, not written
+                return
             if self.drop.get(seq, 0):
                 self.drop[seq] -= 1
                 return                                              # swallowed
@@ -137,6 +146,8 @@ class FakeApple:
                 self.reply('E', seq, bytes((6, 0, self.expect & 255, self.expect >> 8)), to)
         elif kind == 'F' and self.start:
             n = min(self.expect * 2, self.start[3])
+            if self.short_write is not None:
+                n = self.short_write
             self.reply('A', seq, bytes((0, n & 255, n >> 8)), to)
 
     def image(self):
@@ -180,7 +191,7 @@ class Fast(unittest.TestCase):
 
     def stats(self, out):
         line = [l for l in out.splitlines() if 'stats: ' in l][0]
-        return dict(kv.split('=', 1) for kv in line.split('stats: ')[1].split())
+        return dict(kv.split('=', 1) for kv in line.split('stats: ')[1].split() if '=' in kv)
 
     def test_frame_roundtrip_and_bad_crc_rejected(self):
         f = a2flash.frame('D', 7, b'abc')
@@ -244,6 +255,63 @@ class Fast(unittest.TestCase):
         self.assertEqual([s[1] for s in self.apple.starts], [a2flash.FL_NOCRC, 0])
         self.assertIn('falling back', out)
         self.assert_identical(path, out)
+
+    def test_no_crc_window_matches_default_bytes(self):
+        # A2-2069: the fastest path (no CRC, windowed) must reconstruct the same image as
+        # the default stop-and-wait CRC path, not merely the same source file.
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(['--unit', '2', path])
+        self.assertEqual(rc, 0, out + err)
+        self.assert_identical(path, out)
+        default = self.apple.image()
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--no-crc', '--window', '8', '--stats', path])
+        self.assertEqual(rc, 0, out + err)
+        self.assert_identical(path, out)
+        self.assertEqual(self.apple.image(), default)
+        self.assertEqual(self.apple.starts, [(2, a2flash.FL_NOCRC, 0, 64)])
+        s = self.stats(out)
+        self.assertEqual(s['crc'], 'off')
+        self.assertEqual(int(s['window']), 8)
+        self.assertEqual(int(s['resent']), 0)
+
+    def test_no_crc_window_recovers_a_dropped_datagram(self):
+        # A2-2069: a transport that drops a checksum-failed datagram (the modeled no-crc
+        # protection) is recovered by the rewind path with the image still byte-exact.
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--no-crc', '--window', '8', '--stats', path],
+                                        drop={5: 1})
+        self.assertEqual(rc, 0, out + err)
+        self.assert_identical(path, out)
+        s = self.stats(out)
+        self.assertEqual(s['crc'], 'off')
+        self.assertGreaterEqual(int(s['rewinds']), 1)
+
+    def test_window_fails_closed_when_the_apple_goes_mute(self):
+        # A2-2069: a silent Apple must end the windowed transfer (exit 3, no success claim)
+        # within the --retries budget, not resend forever.
+        path = self.image(64)                       # 32 datagrams
+        rc, out, err, took = self.run_tool(['--unit', '2', '--window', '8', path], mute_after=4)
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn('stopped answering', out)
+        self.assertNotIn('written in', out)
+        self.assertLess(took, 15)
+
+    def test_window_fails_closed_when_no_datagram_writes(self):
+        # A2-2069: a link that only ever produces CRC rejections is a mismatch, not a
+        # transfer: the tool gives up (exit 3) and never claims the image was written.
+        path = self.image(8)
+        rc, out, err, took = self.run_tool(['--unit', '2', '--window', '4', path], crc_reject=True)
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn('keeps rejecting', out)
+        self.assertNotIn('written in', out)
+        self.assertLess(took, 15)
+
+    def test_window_short_write_is_not_success(self):
+        # A2-2069: the fast path keeps the default mode's fail-closed FINISH check.
+        path = self.image(8)
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--window', '4', path], short_write=3)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('the Apple wrote 3 blocks of 8', out)
 
     def test_bad_window_refused_before_sending(self):
         for value in ('-1', '0', '33', 'x'):

@@ -13,8 +13,9 @@ N data datagrams in flight instead of one at a time: the per-datagram CRC-16 sta
 transfer is still verified, and the round trip leaves all but every Nth datagram. The Apple's
 rewind answer (E_SEQ) drives loss recovery; a transfer that keeps drawing rewinds narrows the
 window back to one (the safe fallback). An Apple that refuses the no-CRC flag is retried
-CRC-checked. --stats adds one summary line (datagrams sent/resent, round-trip waits, window,
-CRC mode) at the end.
+CRC-checked. A window that stops making progress -- silence, or nothing but CRC rejections --
+gives up after --retries consecutive rounds (exit 3) instead of resending forever. --stats adds
+one summary line (datagrams sent/resent, round-trip waits, window, CRC mode) at the end.
 
 Exit: 0 written, 1 refused or failed, 2 usage, 3 no answer."""
 import argparse
@@ -164,9 +165,10 @@ def pipelined(apple, image, a, say, packets):
     that draws two rewinds narrows the window back to one (the safe fallback)."""
     window, acked, next_seq, done, shown = a.window, 0, 0, set(), 0
     last_want = None
+    stuck = 0                                       # A2-2069: rounds with no forward progress
 
     def handle(kind, seq, body):
-        nonlocal window, acked, next_seq, done, last_want
+        nonlocal window, acked, next_seq, done, last_want, stuck
         if seq in done or not acked <= seq < next_seq:
             return                                  # a stale answer
         if kind == 'A':
@@ -174,6 +176,7 @@ def pipelined(apple, image, a, say, packets):
             while acked in done:                    # slide over the answers that arrived early
                 done.discard(acked)
                 acked += 1
+            stuck = 0
         elif body and body[0] == E_SEQ and len(body) >= 4 and apple.rewinds < 20:
             want = body[2] | body[3] << 8           # the one the Apple wants
             if want >= acked and want != last_want:
@@ -181,10 +184,15 @@ def pipelined(apple, image, a, say, packets):
                 if want < next_seq:                 # beyond it was sent: this one costs a burst
                     apple.rewinds += 1
                 acked, next_seq, done = want, want, set()
+                stuck = 0
                 if apple.rewinds >= 2 and window > 1:
                     window = 1
                     say('the Apple keeps rewinding: the window is back to one datagram')
         elif body and body[0] == E_CRC:
+            stuck += 1
+            if stuck >= a.retries:                  # A2-2069: never fail open, never loop forever
+                raise NoAnswer('the Apple keeps rejecting datagram %d (window %d, %d of %d datagrams acknowledged)'
+                               % (seq, window, acked, packets))
             apple.resent += 1
             apple.send('D', seq, image[seq * PACKET:(seq + 1) * PACKET])
         else:
@@ -196,6 +204,10 @@ def pipelined(apple, image, a, say, packets):
             next_seq += 1
         got = apple.wait(time.monotonic() + a.timeout)
         if got is None:                             # the oldest one is what a rewind wants
+            stuck += 1
+            if stuck >= a.retries:                  # A2-2069: a silent Apple ends the transfer
+                raise NoAnswer('the Apple stopped answering (window %d, %d of %d datagrams acknowledged)'
+                               % (window, acked, packets))
             apple.resent += 1
             apple.send('D', acked, image[acked * PACKET:(acked + 1) * PACKET])
             continue
