@@ -39,10 +39,12 @@ P1_ZERO = {
     'cp', 'readdir', 'dot', 'dotdot', 'mv-same', 'mv-cross', 'moved-stat',
     'open-before-unlink', 'unlink', 'rmdir-empty', 'chmod', 'stat', 'lsl',
     'lstat one.copy', 'lstat one.txt', 'lstat sub', 'openread one.copy',
-    'openread one.txt', 'openread sub',
+    'openread one.txt',
 }
 P1_NONZERO = {
     'open-after-unlink', 'rmdir-nonempty', 'enoent', 'eisdir', 'enotdir',
+    # A2-1969 F7: cat refuses directory operands with EISDIR.
+    'openread sub',
 }
 P2_CHECKS = {
     # A2-1980: 'stderr-null' moved out -- it needs rc=1 + survival, below.
@@ -370,6 +372,11 @@ def main():
           'PASS' if os.path.exists(empty) and os.path.getsize(empty) == 0 else 'FAIL')
     cat = read(os.path.join(ex, 'p1-cat.out')) or ''
     s.add(1, 'p1 cat content', 'PASS' if cat.strip() == 'hello' else 'FAIL', repr(cat[:40]))
+    # A2-1969 F7: the refusal must name EISDIR, not only exit nonzero.
+    if 'eisdir' in rc1:
+        err = read(os.path.join(ex, 'p1-eisdir.err')) or ''
+        s.add(1, 'p1 eisdir message',
+              'PASS' if 'Is a directory' in err else 'FAIL', repr(err.strip()[:40]))
     stat = read(os.path.join(ex, 'p1-stat.out')) or ''
     m = re.search(r'Access: \((\d{4})', stat)
     s.add(1, 'p1 chmod 755 took effect', 'PASS' if m and m.group(1) == '0755' else 'FAIL',

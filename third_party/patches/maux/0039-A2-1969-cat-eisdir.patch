@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agent-6 <agent-6@wozix.invalid>
+Date: Sat, 19 Dec 2026 08:54:34 -0600
+Subject: [PATCH] cat: refuse a directory argument with EISDIR (A2-1969 F7)
+
+The kernel OPEN accepts a directory and READ then returns 0 bytes, so
+`cat DIR` printed nothing and exited 0 (A2-1928 Pillar 1 eisdir).  GFI
+the path before OPEN and refuse storage_type STYP_DIR ($0D) / the
+volume directory ($0F) with `cat: NAME: Is a directory` on stderr and
+exit status 1; a failed GFI falls through to OPEN so ENOENT keeps its
+existing message.  cat.bin 1751 -> 1861 bytes (+110).
+---
+ src/bin/cat.s | 76 +++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 71 insertions(+), 5 deletions(-)
+
+diff --git a/src/bin/cat.s b/src/bin/cat.s
+index 396f334..9e521d4 100644
+--- a/src/bin/cat.s
++++ b/src/bin/cat.s
+@@ -6,10 +6,15 @@
+ * copy stdin (fd 0) to stdout instead (classic V6 `cat` no-args
+ * behavior). Each FILE is opened O_RDONLY; a file that fails to
+ * open prints "cat: cannot open <name>" to stderr (fd 2) and is
+-* SKIPPED -- cat continues with the remaining arguments. No
+-* flags (no -n, -v, -s, ...). Exit status: 0 if every named file
+-* opened successfully, 1 if any file failed to open (stdin-copy
+-* mode always exits 0 -- there's nothing to fail to open).
++* SKIPPED -- cat continues with the remaining arguments. A
++* DIRECTORY is refused with "cat: <name>: Is a directory"
++* (A2-1969 F7: the kernel open accepts a directory and READ
++* then returns 0 bytes, so the tool checks S_ISDIR itself via
++* GET_FILE_INFO before OPEN -- POSIX EISDIR). No flags (no -n,
++* -v, -s, ...). Exit status: 0 if every named file opened
++* successfully, 1 if any file failed to open or was a directory
++* (stdin-copy mode always exits 0 -- there's nothing to fail to
++* open).
+ *
+ * REWORKED this round against the RATIFIED ABI
+ * (docs/SYSCALL.md): file calls are now real ProDOS MLI
+@@ -163,7 +168,23 @@ START       jsr   INITPARMS
+             sta   PTR1+1
+             jsr   MKPATH                 ;liba string -> MLI
+                                          ;pathname
+-            lda   #<OPARM
++*-- A2-1969 F7: a DIRECTORY is not a readable file.  The
++*-- kernel's OPEN accepts one and READ then returns 0 bytes,
++*-- so `cat DIR` used to print nothing and exit 0 (A2-1928
++*-- P1 eisdir).  GFI the path first and refuse storage_type
++*-- STYP_DIR ($0D; $0F is the volume directory -- the same
++*-- pair cp.s tests); a failed GFI (ENOENT etc) falls through
++*-- to OPEN so its existing error path reports it.
++            lda   #<GFIPARM
++            ldx   #>GFIPARM
++            jsr   SC_GFI
++            bcs   :openit
++            lda   GFIPARM_STYP
++            cmp   #STYP_DIR
++            beq   :isdir
++            cmp   #$0F
++            beq   :isdir
++:openit     lda   #<OPARM
+             ldx   #>OPARM
+             jsr   SC_OPEN
+             bcs   :openerr
+@@ -195,6 +216,32 @@ START       jsr   INITPARMS
+             lda   #1
+             sta   ERRFLAG
+ 
++*-- A2-1969: the EISDIR refusal shares the openerr shape --
++*-- prefix, the argument, suffix, CR, ERRFLAG -- with its own
++*-- two strings so the message names the real error.
++:isdir      lda   #<DIRMSG
++            sta   PTR0
++            lda   #>DIRMSG
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   ARGIDX
++            jsr   GETARG                 ;re-fetch -- PUTS above
++                                         ;clobbered PTR0
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #<DIRSUF
++            sta   PTR0
++            lda   #>DIRSUF
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #$8D
++            ldx   #FD_STDERR
++            jsr   PUTC
++            lda   #1
++            sta   ERRFLAG
++
+ :nextarg    lda   ARGIDX
+             clc
+             adc   #1
+@@ -315,6 +362,25 @@ INITPARMS   lda   #OPEN_RO             ;read intent: cat only
+ 
+ ERRMSG      asc   "cat: cannot open "
+             dfb   $00
++DIRMSG      asc   "cat: "
++            dfb   $00
++DIRSUF      asc   ": Is a directory"
++            dfb   $00
++*-- GFI parmlist (SC_GFI, SYS_GFI $C4), PCOUNT_GFI-shaped
++*-- (inc/mli.equ); GFIPARM_PATH points at PATHBUF, which MKPATH
++*-- rewrites before every SC_GFI.  The result fields are
++*-- written by the kernel; only GFIPARM_STYP is read back.
++GFIPARM       dfb   PCOUNT_GFI
++GFIPARM_PATH  da    PATHBUF
++GFIPARM_ACC   dfb   0
++GFIPARM_FTYP  dfb   0
++GFIPARM_AUX   da    0
++GFIPARM_STYP  dfb   0
++GFIPARM_BLKS  da    0
++GFIPARM_MDATE da    0
++GFIPARM_MTIME da    0
++GFIPARM_CDATE da    0
++GFIPARM_CTIME da    0
+ 
+             put   ../liba/string.s
+             put   ../liba/mli.s

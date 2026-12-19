@@ -55,7 +55,7 @@ rmdir emptydir
 echo P1 rmdir-empty rc=$? >> p1.log
 cat missing-file >/dev/null 2>&1
 echo P1 enoent rc=$? >> p1.log
-cat nest >/dev/null 2>&1
+cat nest >/dev/null 2>p1-eisdir.err
 echo P1 eisdir rc=$? >> p1.log
 ls nest/one.txt/x >/dev/null 2>&1
 echo P1 enotdir rc=$? >> p1.log
