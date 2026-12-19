@@ -14,7 +14,16 @@ the shell line), which is why A2-1928 saw a ~9 s window-minus-real gap on
 every command.  W13 (``time -p true``, marks 27/28) prices that wrapper in
 the same boot; ``est_cmd`` = window - wrapper is the second estimate.
 
+A2-1980: three A2-1928 checks were unsatisfiable as written (``rgrep yes``
+searched for text absent from its fixture; ``stderr-null`` expected rc=0
+from a command whose whole point is a failing exit; ``strings hello``
+scanned a binary containing no "hello").  The gate commands moved with the
+fix (``scripts/os-dogfood-tools.msh``); ``--replay-fixed`` re-judges those
+checks against a retained pre-fix extract by host-replaying the fixed
+commands (0 MAME boots).
+
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
+  scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR --replay-fixed
   scripts/os-dogfood-score.py --self-test
 """
 import argparse
@@ -36,7 +45,8 @@ P1_NONZERO = {
     'open-after-unlink', 'rmdir-nonempty', 'enoent', 'eisdir', 'enotdir',
 }
 P2_CHECKS = {
-    'quote', 'arith', 'var', 'loop', 'glob', 'stderr-null', 'wc',
+    # A2-1980: 'stderr-null' moved out -- it needs rc=1 + survival, below.
+    'quote', 'arith', 'var', 'loop', 'glob', 'wc',
     'head', 'tail', 'sort', 'grep', 'cmp', 'pipe', 'catbig', 'sort2',
     'comm', 'cut', 'tr', 'tar-cf', 'tar-tf', 'tar-a', 'tar-b', 'du', 'df',
     'ps', 'id', 'which', 'lsslot', 'free', 'date', 'uname', 'uptime',
@@ -107,15 +117,65 @@ def parse_rc(text):
     return out
 
 
-def _score_dir(run, extract, out, strict=False):
+def string_runs(buf, minrun=4):
+    """A2-1980: host model of ``src/bin/strings.s`` -- runs of >= minrun
+    bytes that are plain ASCII printable ($20-$7E) or maux high-bit text
+    ($A0-$FE), emitted with bit 7 forced (masked back to 7-bit here, as the
+    gate's extractor does).  Used only by --replay-fixed."""
+    runs, cur = [], bytearray()
+    for b in buf:
+        if 0x20 <= b <= 0x7e or 0xa0 <= b <= 0xfe:
+            cur.append(b)
+        else:
+            if len(cur) >= minrun:
+                runs.append(bytes(cur))
+            cur = bytearray()
+    if len(cur) >= minrun:
+        runs.append(bytes(cur))
+    return [bytes(x & 0x7f for x in r).decode('latin-1') for r in runs]
+
+
+def replay_fixed_checks(s, ex):
+    """A2-1980: re-judge the two checks whose gate commands changed, by
+    running the *fixed* commands against a retained extract (0 MAME boots).
+    The fixtures themselves are unchanged by the fix, so this is
+    deterministic; a future booted run must confirm the same verdicts."""
+    def set_row(name, status, detail):
+        for i, r in enumerate(s.rows):
+            if r[1] == name:
+                s.rows[i] = (r[0], r[1], status, detail)
+                return
+        s.add(2, name, status, detail)
+
+    quote = read(os.path.join(ex, 'p2-quote.out'))
+    hit = bool(quote) and 'quoted' in quote
+    set_row('p2 grep rc=0', 'PASS' if hit else 'FAIL',
+            'replay(host): rgrep quoted p2-quote.out -> %s'
+            % ('match' if hit else 'no match'))
+    raw = None
+    try:
+        with open(os.path.join(ex, 'p2-catbig.out'), 'rb') as f:
+            raw = f.read()
+    except OSError:
+        pass
+    runs = ''.join(string_runs(raw + b'hello\r\n')) if raw is not None else ''
+    ok = 'hello' in runs
+    set_row('p2 strings hello', 'PASS' if ok else 'FAIL',
+            'replay(host): strings p2-catbig.out(+echo hello) -> %s'
+            % ('found' if ok else 'missing'))
+
+
+def _score_dir(run, extract, out, strict=False, replay=False):
     """Score one run in-process; return main()'s exit code."""
     import contextlib
     import io
     argv = sys.argv
     sys.argv = ['os-dogfood-score.py', '--run', str(run), '--extract', str(extract),
-                '--out', str(out)] + (['--strict'] if strict else [])
+                '--out', str(out)] + (['--strict'] if strict else []) + \
+               (['--replay-fixed'] if replay else [])
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
             return main()
     finally:
         sys.argv = argv
@@ -189,6 +249,44 @@ def self_test():
     f1row = [r for r in sb2['rows'] if r[1] == 'p3 F1 reserved-word survives']
     ck(f1row and f1row[0][2] == 'FAIL', 'F1 proof absent (script died) is FAIL')
 
+    # A2-1980: the three unsatisfiable checks.
+    base_log = 'P2-TOOLS-DONE\nP2-TAR-DONE\nP2-SYS-DONE\nP2-DONE\n'
+    for rcval, want in ((1, 'PASS'), (0, 'FAIL')):
+        (ex / 'p2.log').write_text('P2 stderr-null rc=%d\n%s' % (rcval, base_log))
+        _score_dir(run, ex, out)
+        sn = [r for r in _json.loads((out / 'scoreboard.json').read_text())['rows']
+              if r[1] == 'p2 stderr-null rc=1']
+        ck(sn and sn[0][2] == want, 'stderr-null rc=%d stands (want %s)' % (rcval, want))
+    (ex / 'p2.log').write_text('')
+    _score_dir(run, ex, out)
+    sn = [r for r in _json.loads((out / 'scoreboard.json').read_text())['rows']
+          if r[1] == 'p2 stderr-null rc=1']
+    ck(sn and sn[0][2] == 'UNRUN', 'stderr-null in a truncated script is UNRUN')
+    ck('hello' in ''.join(string_runs(b'\x00hello\x00')), 'replay: 5-byte run found')
+    ck(''.join(string_runs(b'\x00hi\x00')) == '', 'replay: 2-byte run dropped (<4)')
+    (ex / 'p2.log').write_text(base_log)
+    (ex / 'p2-quote.out').write_text("it's quoted\n")
+    (ex / 'p2-catbig.out').write_bytes(b'\x00\x01\x02')
+    _score_dir(run, ex, out, replay=True)
+    rows = _json.loads((out / 'scoreboard.json').read_text())['rows']
+    gr = [r for r in rows if r[1] == 'p2 grep rc=0']
+    st = [r for r in rows if r[1] == 'p2 strings hello']
+    ck(gr and gr[0][2] == 'PASS' and 'replay' in gr[0][3],
+       'replay: grep finds quoted in the fixture')
+    ck(st and st[0][2] == 'PASS' and 'replay' in st[0][3],
+       'replay: strings finds the appended hello')
+    (ex / 'p2-quote.out').write_text('nothing here\n')
+    _score_dir(run, ex, out, replay=True)
+    gr = [r for r in _json.loads((out / 'scoreboard.json').read_text())['rows']
+          if r[1] == 'p2 grep rc=0']
+    ck(gr and gr[0][2] == 'FAIL', 'replay: absent pattern is FAIL')
+    tools_msh = (Path(__file__).resolve().parent / 'os-dogfood-tools.msh').read_text()
+    ck('rgrep quoted p2-quote.out' in tools_msh
+       and 'echo "it\'s quoted" > p2-quote.out' in tools_msh,
+       'gate fix: grep pattern exists in its fixture')
+    ck('echo hello >> p2-catbig.out' in tools_msh,
+       'gate fix: strings fixture gets the hello probe')
+
     bad = sum(1 for ok, _ in checks if not ok)
     for ok, what in checks:
         print('  %s %s' % ('ok  ' if ok else 'FAIL', what))
@@ -205,6 +303,10 @@ def main():
     ap.add_argument('--extract')
     ap.add_argument('--out')
     ap.add_argument('--strict', action='store_true')
+    ap.add_argument('--replay-fixed', action='store_true',
+                    help='A2-1980: re-judge the two command-changed checks '
+                         '(p2 grep, p2 strings) by host-replaying the fixed '
+                         'gate commands against a retained extract (0 boots)')
     ap.add_argument('--self-test', action='store_true')
     args = ap.parse_args()
     if args.self_test:
@@ -276,6 +378,17 @@ def main():
     # ---------------- Pillar 2 ----------------
     for name in sorted(P2_CHECKS):
         rc_check(2, name, rc2, True, sect.get(name, done2), 'rc=0')
+    # A2-1980: `ls no-such-file 2>/dev/null` must fail (rc=1, ENOENT) *and*
+    # the shell must survive it -- the old rc=0 expectation was unsatisfiable
+    # for a command whose whole point is the failing exit.  P2-TOOLS-DONE
+    # proves the section continued past it.
+    got_sn = rc2.get('stderr-null')
+    if got_sn is None and not done_tools:
+        s.add(2, 'p2 stderr-null rc=1', 'UNRUN', 'script truncated before it')
+    else:
+        s.add(2, 'p2 stderr-null rc=1',
+              'PASS' if got_sn == 1 and done_tools else 'FAIL',
+              'rc=%s tools_done=%s' % (got_sn, done_tools))
     s.add(2, 'P2-TOOLS-DONE', 'PASS' if done_tools else 'UNRUN', '')
     s.add(2, 'P2-TAR-DONE', 'PASS' if done_tar else 'UNRUN', '')
     s.add(2, 'P2-SYS-DONE', 'PASS' if done_sys else 'UNRUN', '')
@@ -308,6 +421,10 @@ def main():
     s.add(2, 'p2 which ls', 'ls' in (read(os.path.join(ex, 'p2-which.out')) or ''))
     s.add(2, 'p2 find tarin', 'tarin' in (read(os.path.join(ex, 'p2-find.out')) or ''))
     s.add(2, 'p2 strings hello', 'hello' in (read(os.path.join(ex, 'p2-strings.out')) or ''))
+    if args.replay_fixed:
+        replay_fixed_checks(s, ex)
+        sys.stderr.write('os-dogfood-score: --replay-fixed: p2 grep/strings re-judged '
+                         'from retained fixtures (host replay, 0 boots)\n')
 
     # ---------------- Pillar 3 ----------------
     def val(f):

@@ -26,7 +26,9 @@ tail -1 p2-for.out > p2-tail.out
 echo P2 tail rc=$? >> p2.log
 sort p2-for.out > p2-sort.out
 echo P2 sort rc=$? >> p2.log
-rgrep yes p2-quote.out > p2-grep.out
+# A2-1980: the fixture is `it's quoted`; search a pattern it contains.
+# (The old `rgrep yes` could never match, so rc=1 was correct-but-unsatisfiable.)
+rgrep quoted p2-quote.out > p2-grep.out
 echo P2 grep rc=$? >> p2.log
 cmp p2-for.out p2-for.out
 echo P2 cmp rc=$? >> p2.log
@@ -34,6 +36,9 @@ cat big-4k-plus | wc -c > p2-pipe.out
 echo P2 pipe rc=$? >> p2.log
 cat big-4k-plus > p2-catbig.out
 echo P2 catbig rc=$? >> p2.log
+# A2-1980: embed a text run so `strings p2-catbig.out` has the "hello"
+# probe the scorer looks for (the awk binary alone contains none).
+echo hello >> p2-catbig.out
 echo b > p2-unsorted
 echo c >> p2-unsorted
 echo a >> p2-unsorted

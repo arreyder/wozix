@@ -200,16 +200,27 @@ if [ -z "$CHECK_ONLY" ]; then
     # A2-1945 F1: its own script, so a reserved-word regression cannot abort
     # Pillar 2; the probe writes /root/p3-f1.txt only when msh survives.
     K+=$'msh /root/os-dogfood-f1.msh\r{w:3000}'
-    K+=$'msh /root/os-dogfood-latency.msh\r{w:30000}'
+    # A2-1969: the latency script needs ~580 s of emulated time (its own
+    # W0..W13 waits plus the ~120 s du walk); the old 500 s wait let the
+    # shell still be running it when the F9 tool block was typed, so the
+    # whole interactive sequence sat in the console type-ahead and chunks
+    # were lost (boot 1: less; boot 2: ed/evi).  700 s leaves ~120 s idle.
+    K+=$'msh /root/os-dogfood-latency.msh\r{w:42000}'
     # A2-1945 F9 (proven in sim.c, 0 boots): less and ed need the full
     # spawn+load window (1800 frames) before the quit key; `more` auto-exits
     # at EOF, so its old `q` was typed into the shell and corrupted the proof
     # line; `ed` reads a line, so `Q` needs the Return.
-    K+=$'less /etc/profile\r{w:1800}q{w:600}echo p3-after-less > /root/p3-less.txt\r{w:600}'
-    K+=$'more /etc/profile\r{w:1800}echo p3-after-more > /root/p3-more.txt\r{w:600}'
-    K+=$'top\r{w:600}q{w:600}echo p3-after-top > /root/p3-top.txt\r{w:600}'
-    K+=$'ed /root/p3-edit.txt\r{w:1800}Q\r{w:600}echo p3-after-ed > /root/p3-ed.txt\r{w:600}'
-    K+=$'evi /root/p3-vi.txt\r{w:600}:q!\r{w:600}echo p3-after-evi > /root/p3-evi.txt\r{w:600}'
+    # A2-1969: the proof is part of the SAME shell line (`cmd; echo proof`)
+    # instead of a separately typed line.  In the A2-1969 MAME boot less's
+    # tty read-ahead swallowed the buffered proof line when it exited on `q`
+    # (the latency script before it overran its frame wait, so `q` and the
+    # proof line were both queued when less first read); with the echo inside
+    # the shell's own line it cannot be eaten -- only the quit key is stdin.
+    K+=$'less /etc/profile; echo p3-after-less > /root/p3-less.txt\r{w:1800}q{w:600}'
+    K+=$'more /etc/profile; echo p3-after-more > /root/p3-more.txt\r{w:1800}'
+    K+=$'top; echo p3-after-top > /root/p3-top.txt\r{w:600}q{w:600}'
+    K+=$'ed /root/p3-edit.txt; echo p3-after-ed > /root/p3-ed.txt\r{w:1800}Q\r{w:600}'
+    K+=$'evi /root/p3-vi.txt; echo p3-after-evi > /root/p3-evi.txt\r{w:600}:q!\r{w:600}'
     K+=$'{k:ctrl-c}{w:600}echo p3-after-ctrlc > /root/p3-ctrlc.txt\r{w:600}'
     printf '%s' "$K" > "$OUT/keys.txt"
     if ((NO_RUN)); then
