@@ -66,7 +66,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "maux_resolve_clients_contract", "mshwrap_test_t_sigint_contract",
                      "userland_polish_contract", "process_nice_contract",
                      "timezone_parser_and_consumers_contract", "coproc_offload_hotspot_map_contract",
-                     "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
+                     "time_cmd_and_offload_switch_contract",
                      "wpu_pqc_uov_verify_contract", "wpu_e2e_predictive_offload_contract", "wpu_shake_uov_contract", "a2fpga_reducer_rtl_contract", "wpu_bus_snoop_coherence_contract", "bank1_pty_busy_refusal_contract", "fpga_crc_seed_streaming_contract", "wpu_wpupred_multibank_contract", "fpga_multilane_reducer_contract", "wpu_multiwindow_prefetch_contract", "drive4_master_fold_contract", "harness_failfast_and_a2xterm_scorer_contract", "userland_cycle_opt_waves12_contract", "tinyfmt_wave9_headroom_contract", "direct_pty_console_busy_contract", "tinyfmt_wave10_headroom_contract", "cycle_opt_service_sysmon_top_contract",
                      "cycle_opt_ed_and_lc_bench_contract", "pty_pair0_isolation_contract",
                      "headroom_tinyfmt_net_wave11_contract", "guest_fopen_raw_io_contract",
@@ -86,7 +86,8 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "ls_multicol_fast_stat_contract", "predictor_masked_replay_contract",
                      "msh_prefix_env_assignment_contract", "lsx_recursive_slice_contract",
                      "wpu_cdc_frame_link_contract", "predictor_prime_eval_split_contract",
-                     "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
+                     "dirent_boundary_roundtrip", "msh_edfix_staging_safety",
+                     "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 
 

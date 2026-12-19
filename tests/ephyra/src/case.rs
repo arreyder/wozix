@@ -45,6 +45,8 @@
 //   lxr -> lsx_recursive_slice_contract (A2-1866)
 //   cdc -> wpu_cdc_frame_link_contract (A2-1880)
 //   pes -> predictor_prime_eval_split_contract (A2-1880)
+//   dbr -> dirent_boundary_roundtrip (A2-1933)
+//   mes -> msh_edfix_staging_safety (A2-1933)
 //   wsa -> wpu_slot_addr_abi_contract (A2-1838)
 //   frp -> fpga_rw_polarity_observability_contract (A2-1838)
 // --------------------------------------------------------------------------
@@ -28325,3 +28327,165 @@ fn mutate_pes(c: &PesCase, g: &mut Source) -> PesCase {
 }
 pub fn pes_gen() -> impl ephyra::Gen<Value = PesCase> { gen_pes.with_shrink(shrink_pes).with_mutate(mutate_pes).boxed() }
 pub fn pes_shrink_candidates(c: &PesCase) -> Vec<PesCase> { let mut v = Vec::new(); let _ = shrink_pes(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+// --------------------------------------------------------------------------
+// A2-1933: ROCK-188 `dirent_boundary_roundtrip` (dbr) and ROCK-189
+// `msh_edfix_staging_safety` (mes).  Both are deterministic host models
+// with behavioural mutant injection (no external tree).
+// --------------------------------------------------------------------------
+
+pub const DBR_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbrInput { pub kind: u8, pub n: u32, pub holes: u32, pub seed: u32 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbrCase { pub inputs: Vec<DbrInput> }
+impl DbrCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > DBR_MAX_INPUTS { return false; }
+        self.inputs.iter().all(|i| {
+            i.kind <= 9
+                && i.n <= crate::dirent_boundary_roundtrip::DBR_MAX_N
+                && i.holes <= crate::dirent_boundary_roundtrip::DBR_MAX_HOLES
+                && i.seed <= 8
+        })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 1 + i.n as u64 + i.holes as u64 + i.seed as u64).sum()
+    }
+}
+fn dbr_input(g: &mut Source) -> DbrInput {
+    DbrInput {
+        kind: g.int(0u8..=9),
+        n: g.int(0u32..=crate::dirent_boundary_roundtrip::DBR_MAX_N),
+        holes: g.int(0u32..=crate::dirent_boundary_roundtrip::DBR_MAX_HOLES),
+        seed: g.int(0u32..=8),
+    }
+}
+fn gen_dbr(g: &mut Source) -> DbrCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::dirent_boundary_roundtrip::dbr_witness_inputs();
+    } else {
+        let n = g.int(1u32..=DBR_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(dbr_input(g)); }
+    }
+    inputs.truncate(DBR_MAX_INPUTS);
+    let c = DbrCase { inputs };
+    if c.in_support() { c } else { DbrCase { inputs: crate::dirent_boundary_roundtrip::dbr_witness_inputs() } }
+}
+fn shrink_dbr(c: &DbrCase, visitor: &mut dyn FnMut(DbrCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: DbrCase, visitor: &mut dyn FnMut(DbrCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..3u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].n == 0 { continue; } cand.inputs[idx].n = 0; }
+                1 => { if cand.inputs[idx].holes == 0 { continue; } cand.inputs[idx].holes = 0; }
+                _ => { if cand.inputs[idx].seed == 0 { continue; } cand.inputs[idx].seed = 0; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_dbr(c: &DbrCase, g: &mut Source) -> DbrCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = dbr_input(g);
+    } else if m.inputs.len() < DBR_MAX_INPUTS {
+        m.inputs.push(dbr_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn dbr_gen() -> impl ephyra::Gen<Value = DbrCase> { gen_dbr.with_shrink(shrink_dbr).with_mutate(mutate_dbr).boxed() }
+pub fn dbr_shrink_candidates(c: &DbrCase) -> Vec<DbrCase> { let mut v = Vec::new(); let _ = shrink_dbr(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const MES_MAX_INPUTS: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MesInput { pub kind: u8, pub a: u32, pub b: u32, pub c: u32 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MesCase { pub inputs: Vec<MesInput> }
+impl MesCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > MES_MAX_INPUTS { return false; }
+        self.inputs.iter().all(|i| {
+            i.kind <= 7
+                && i.a <= crate::msh_edfix_staging_safety::MES_MAX_LINE as u32
+                && i.b <= crate::msh_edfix_staging_safety::MES_MAX_LINE as u32
+                && i.c <= 3
+        })
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 1 + i.a as u64 + i.b as u64 + i.c as u64).sum()
+    }
+}
+fn mes_input(g: &mut Source) -> MesInput {
+    MesInput {
+        kind: g.int(0u8..=7),
+        a: g.int(0u32..=crate::msh_edfix_staging_safety::MES_MAX_LINE as u32),
+        b: g.int(0u32..=crate::msh_edfix_staging_safety::MES_MAX_LINE as u32),
+        c: g.int(1u32..=3),
+    }
+}
+fn gen_mes(g: &mut Source) -> MesCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::msh_edfix_staging_safety::mes_witness_inputs();
+    } else {
+        let n = g.int(1u32..=MES_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(mes_input(g)); }
+    }
+    inputs.truncate(MES_MAX_INPUTS);
+    let c = MesCase { inputs };
+    if c.in_support() { c } else { MesCase { inputs: crate::msh_edfix_staging_safety::mes_witness_inputs() } }
+}
+fn shrink_mes(c: &MesCase, visitor: &mut dyn FnMut(MesCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: MesCase, visitor: &mut dyn FnMut(MesCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..3u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].a == 0 { continue; } cand.inputs[idx].a = 0; }
+                1 => { if cand.inputs[idx].b == 0 { continue; } cand.inputs[idx].b = 0; }
+                _ => { if cand.inputs[idx].c <= 1 { continue; } cand.inputs[idx].c = 1; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_mes(c: &MesCase, g: &mut Source) -> MesCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = mes_input(g);
+    } else if m.inputs.len() < MES_MAX_INPUTS {
+        m.inputs.push(mes_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn mes_gen() -> impl ephyra::Gen<Value = MesCase> { gen_mes.with_shrink(shrink_mes).with_mutate(mutate_mes).boxed() }
+pub fn mes_shrink_candidates(c: &MesCase) -> Vec<MesCase> { let mut v = Vec::new(); let _ = shrink_mes(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
