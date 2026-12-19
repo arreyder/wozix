@@ -19,6 +19,10 @@
 #define ALTCHARON   IO(0xC00F)
 #define PAGE1ON     IO(0xC054)
 #define PAGE2ON     IO(0xC055)
+#define RAMRDON     IO(0xC003)
+#define RAMRDOFF    IO(0xC002)
+#define RAMWRTON    IO(0xC005)
+#define RAMWRTOFF   IO(0xC004)
 #define BI          ((volatile u8 *)BI_ADDR)
 #define INFO        ((volatile u8 *)PX_INFO)
 
@@ -119,11 +123,15 @@ static void put_cell(u8 x, u8 y, u8 ch)
     if (cols == 80) {
         at += x >> 1;
         if (!(x & 1)) {
-            PAGE2ON = 0;
+            PAGE2ON = 0;                /* display page 2 (even columns) */
+            RAMWRTON = 0;               /* CPU writes Aux for even columns (A2-2018) */
             *(volatile u8 *)at = ch;
+            RAMWRTOFF = 0;
             PAGE1ON = 0;
             return;
         }
+        PAGE1ON = 0;                    /* select Main explicitly (A2-2018) */
+        RAMWRTOFF = 0;
     } else {
         at += x;
     }
@@ -203,19 +211,53 @@ static u8 have_aux(void)
 {
     u8 ok = 0;
 
+    /* Probe CPU Aux access (A2-2018): set the PAGE display latch and
+     * RAMWRT together, so the probe works whether the machine ties
+     * CPU text-page access to PAGE2 (80STORE on) or to RAMWRT.
+     * Write-only: RAMRD stays off, so instruction fetch from the
+     * resident $8000+ part is never redirected to Aux (the trap
+     * bench_crt.S works around with its stack-page trampoline).
+     * No Aux RAM (aliasing): the Aux store lands on Main and clobbers
+     * its byte; with Aux RAM, Main keeps its byte. */
     STORE80ON = 0;
+    RAMRDOFF = 0;
+    RAMWRTOFF = 0;
     PAGE1ON = 0;
-    *(volatile u8 *)0x0400 = 0x11;
+    *(volatile u8 *)0x0400 = 0x11;          /* Main $0400 */
     PAGE2ON = 0;
-    *(volatile u8 *)0x0400 = 0x22;
-    if (*(volatile u8 *)0x0400 == 0x22) {
-        *(volatile u8 *)0x0400 = 0x33;
-        PAGE1ON = 0;
-        if (*(volatile u8 *)0x0400 == 0x11)
-            ok = 1;
-    }
+    RAMWRTON = 0;
+    *(volatile u8 *)0x0400 = 0x22;          /* Aux $0400 (or alias) */
+    RAMWRTOFF = 0;
     PAGE1ON = 0;
+    if (*(volatile u8 *)0x0400 == 0x11)     /* Main untouched: Aux is separate */
+        ok = 1;
     return ok;
+}
+
+/* A2BENCH 1.2 (A2-2015 section 2, A2-2018): clear BOTH text pages
+ * linearly, RamWorks bank 0, before any row drawing. PAGE1/PAGE2
+ * ($C054/$C055) select the display page; CPU writes to Aux need
+ * RAMWRT ($C005). Write-only clear, so RAMRD stays off and
+ * instruction fetch from >= $0200 is never redirected to Aux. */
+static void fill_text_page(void)
+{
+    volatile u8 *p = (volatile u8 *)0x0400;
+
+    do
+        *p++ = 0xA0;
+    while (p < (volatile u8 *)0x0800);
+}
+
+static void clear_both_pages(void)
+{
+    IO(0xC073) = 0;             /* RamWorks bank 0 */
+    IO(0xC001) = 0;             /* 80STORE on */
+    PAGE2ON = 0;                /* PAGE2 display: Aux $0400-$07FF */
+    RAMWRTON = 0;               /* CPU writes Aux */
+    fill_text_page();
+    RAMWRTOFF = 0;              /* CPU writes Main */
+    PAGE1ON = 0;                /* PAGE1 display: Main $0400-$07FF */
+    fill_text_page();
 }
 
 static void screen_setup(void)
@@ -230,6 +272,7 @@ static void screen_setup(void)
         COL80ON = 0;
         if (enhanced)
             ALTCHARON = 0;
+        clear_both_pages();             /* A2BENCH 1.2: bank 0, both pages $A0 */
     } else {
         cols = 40;
         IO(0xC00C) = 0;

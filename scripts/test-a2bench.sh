@@ -16,7 +16,7 @@ cd "$ROOT"
 stage_preflight_env "$ROOT" || exit 1
 VR="${A2_VRCPU:-$ROOT/tools/vendor/vrEmu6502/src}"
 W="$ROOT/build/a2bench-test"
-A2PXE_PO_SHA256=4b9fbce436bdc26e803385c6a9ce6490bde500a1f362967df16b3811121e2558   # A2-935's, pinned
+A2PXE_PO_SHA256=fed520b08b79e752d390321ef0cb46ca9b49d75fc20f661478f27ffe150fab0a   # A2-935's, repinned by A2-2018 fold (main-side stage1 evolved since the branch point)
 rm -rf "$W"
 mkdir -p "$W"
 

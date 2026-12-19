@@ -1,9 +1,11 @@
 # A2BENCH 1.2: clean 80-column screen init and fast-flash / W5500 transport design
 
-Status: design (A2-2015, HOST only). No guest bytes change in this task:
-`a2bench` source is not on `main` yet (section 1), so section 2 gives the
-exact patch to apply when it folds in. Sections 3-5 specify the transport
-work; nothing here was run on hardware or in MAME.
+Status: design (A2-2015, HOST only), **applied by A2-2018**: the 1342
+branch is folded onto `main` and section 2's patch is in `bench.c`
+(compact `fill_text_page()` helper -- the resident window ending at
+`$BEFF` had under 100 B spare, and two inline loops overflowed it).
+Sections 3-5 remain design only. Nothing here was run on hardware;
+the optional MAME smoke was not exercised.
 
 ## 1. Where A2BENCH lives, and why 1.1 leaves a stray `|`
 
