@@ -121,6 +121,8 @@ sys.exit(1 if fails else 0)
 PY
 
 rc=$?
+# Pure-host unittest suite (fake serial + PTY loopback, tools/test-a2hid.py).
+python3 tools/test-a2hid.py || rc=1
 # Byte-identical determinism: dry-run output twice must match exactly.
 python3 tools/a2hid.py --dry-run "Deterministic-123!" --key ctrl-c --key up > "$TMPD/one.txt" || rc=1
 python3 tools/a2hid.py --dry-run "Deterministic-123!" --key ctrl-c --key up > "$TMPD/two.txt" || rc=1

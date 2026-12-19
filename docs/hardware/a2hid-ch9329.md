@@ -27,7 +27,11 @@ run before the next key is sent (fail closed, exit 3).
 Apple mapping: OpenApple = Left-GUI (0x08), SolidApple = Right-GUI (0x80).
 Control bytes 0x01–0x1A map to Ctrl-A..Ctrl-Z except Tab, Enter, Esc, and
 Backspace (0x08/0x7F); named keys cover arrows, Esc, Tab, Enter, Backspace,
-Delete, and `ctrl-<letter>` / `shift-<letter>` / `openapple-<key>`.
+Delete, F1–F12, Home/End/PageUp/PageDown/Insert, and
+`ctrl-<letter>` / `shift-<letter>` / `alt-<letter>` / `openapple-<key>` /
+`solidapple-<key>`. Frame encode and HID-report construction reject
+out-of-byte-range commands, keycodes, and modifiers, and frame data over
+255 bytes.
 
 ## Use
 
@@ -40,4 +44,6 @@ scripts/test-a2hid.sh                               # PTY loopback + unit tests
 
 `Ctrl-OpenApple-Reset` is refused (exit 1) unless `--allow-reset-combo` is
 passed, because it resets the machine. Exit codes: 0 sent, 1 refused,
-2 usage, 3 device/reply failure.
+2 usage, 3 device/reply failure (including a device that cannot be opened).
+Pure-host tests need no hardware: `python3 tools/test-a2hid.py` uses a fake
+in-memory serial transport plus a PTY loopback.

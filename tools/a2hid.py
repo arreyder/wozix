@@ -47,6 +47,8 @@ KEY_1, KEY_0 = 0x1E, 0x27
 KEY_ENTER, KEY_ESC, KEY_BACKSPACE, KEY_TAB, KEY_SPACE = 0x28, 0x29, 0x2A, 0x2B, 0x2C
 KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP = 0x4F, 0x50, 0x51, 0x52
 KEY_DELETE = 0x4C
+KEY_INSERT, KEY_HOME, KEY_PAGEUP, KEY_END, KEY_PAGEDOWN = 0x49, 0x4A, 0x4B, 0x4D, 0x4E
+KEY_F1 = 0x3A  # F1..F12 are consecutive: 0x3A..0x45
 # Unverified on bench wiring: the IIe reset key has no HID boot keycode.
 KEY_RESET = KEY_DELETE
 RESET_COMBO = (MOD_LCTRL | MOD_LGUI, KEY_RESET)
@@ -71,7 +73,10 @@ KEY_NAMES = {
     "up": (0, KEY_UP), "down": (0, KEY_DOWN), "left": (0, KEY_LEFT), "right": (0, KEY_RIGHT),
     "ctrl-openapple-reset": RESET_COMBO, "ctrl-reset": (MOD_LCTRL, KEY_RESET),
     "openapple-reset": (MOD_LGUI, KEY_RESET),
+    "insert": (0, KEY_INSERT), "home": (0, KEY_HOME), "pageup": (0, KEY_PAGEUP),
+    "end": (0, KEY_END), "pagedown": (0, KEY_PAGEDOWN),
 }
+KEY_NAMES.update({f"f{n}": (0, KEY_F1 + n - 1) for n in range(1, 13)})
 
 
 class Refused(Exception):
@@ -91,7 +96,12 @@ def checksum(data):
 
 
 def encode_frame(cmd, data=b""):
-    body = HDR + bytes((cmd, len(data))) + bytes(data)
+    if not 0 <= cmd <= 0xFF:
+        raise ValueError(f"command out of byte range: {cmd!r}")
+    data = bytes(data)
+    if len(data) > 0xFF:
+        raise ValueError(f"frame data too long: {len(data)} bytes (max 255)")
+    body = HDR + bytes((cmd, len(data))) + data
     return body + bytes((checksum(body),))
 
 
@@ -114,6 +124,11 @@ def hid_report(modifier=0, keys=()):
     keys = list(keys)
     if len(keys) > 6:
         raise ValueError("boot keyboard report holds at most 6 keys")
+    if not 0 <= modifier <= 0xFF:
+        raise ValueError(f"modifier out of byte range: {modifier!r}")
+    for key in keys:
+        if not 0 <= key <= 0xFF:
+            raise ValueError(f"keycode out of byte range: {key!r}")
     return bytes((modifier, 0)) + bytes(keys + [0] * (6 - len(keys)))
 
 
@@ -162,6 +177,8 @@ def parse_key_name(name):
         return [(MOD_LCTRL, KEY_A + ord(name[5]) - ord("a"))]
     if name.startswith("shift-") and len(name) == 7 and "a" <= name[6] <= "z":
         return [(MOD_LSHIFT, KEY_A + ord(name[6]) - ord("a"))]
+    if name.startswith("alt-") and len(name) == 5 and "a" <= name[4] <= "z":
+        return [(MOD_LALT, KEY_A + ord(name[4]) - ord("a"))]
     if name.startswith("openapple-") and len(name) > 10:
         sub = parse_key_name(name[len("openapple-"):])
         return [(m | MOD_LGUI, k) for (m, k) in sub]
@@ -199,7 +216,10 @@ class SerialTransport:
 
     def __init__(self, path, timeout=1.0):
         self.path, self.timeout = path, timeout
-        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        except OSError as exc:
+            raise DeviceError(f"cannot open {path}: {exc.strerror or exc}") from exc
         try:
             attrs = termios.tcgetattr(self.fd)
             attrs[0] = attrs[1] = 0
@@ -213,11 +233,18 @@ class SerialTransport:
             termios.tcflush(self.fd, termios.TCIOFLUSH)
         except termios.error:
             pass  # not a tty (regular file): still allow write/read
+        except BaseException:
+            os.close(self.fd)
+            raise
 
     def write(self, data):
         view = memoryview(data)
         while view:
-            n = os.write(self.fd, view)
+            try:
+                n = os.write(self.fd, view)
+            except OSError as exc:
+                raise DeviceError(
+                    f"write to {self.path} failed: {exc.strerror or exc}") from exc
             view = view[n:]
 
     def read_frame(self, cmd):
@@ -228,7 +255,11 @@ class SerialTransport:
             ready, _, _ = select.select([self.fd], [], [], wait)
             if not ready:
                 break
-            chunk = os.read(self.fd, 64)
+            try:
+                chunk = os.read(self.fd, 64)
+            except OSError as exc:
+                raise DeviceError(
+                    f"read from {self.path} failed: {exc.strerror or exc}") from exc
             if not chunk:
                 break
             buf += chunk
@@ -312,7 +343,11 @@ def main(argv=None):
         for frame in frames:
             print(frame.hex())
         return 0
-    transport = SerialTransport(args.pty or args.device)
+    try:
+        transport = SerialTransport(args.pty or args.device)
+    except DeviceError as exc:
+        print(f"a2hid: {exc}", file=sys.stderr)
+        return 3
     try:
         send_events(transport, events, delay_ms=args.delay_ms,
                     allow_reset_combo=args.allow_reset_combo)
