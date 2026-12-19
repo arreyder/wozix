@@ -28791,3 +28791,145 @@ fn mutate_tnv(c: &TnvCase, g: &mut Source) -> TnvCase {
 }
 pub fn tnv_gen() -> impl ephyra::Gen<Value = TnvCase> { gen_tnv.with_shrink(shrink_tnv).with_mutate(mutate_tnv).boxed() }
 pub fn tnv_shrink_candidates(c: &TnvCase) -> Vec<TnvCase> { let mut v = Vec::new(); let _ = shrink_tnv(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+// --------------------------------------------------------------------------
+// A2-1986: ROCK-194 `find_wide_dirent_readdirw` (fwd) -- the wide READDIRW
+// record layout of readdir.s (A2-1972), and ROCK-195
+// `msh_cmd_pos_word_boundary` (mcb) -- cmd_pos()'s word boundary (A2-1975).
+// --------------------------------------------------------------------------
+
+pub const FWD_MAX_INPUTS: usize = 16;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FwdInput { pub kind: u8, pub a: u32, pub b: u32, pub c: u32 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FwdCase { pub inputs: Vec<FwdInput> }
+impl FwdCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > FWD_MAX_INPUTS { return false; }
+        self.inputs.iter().all(|i| i.kind <= 10 && i.a <= 255 && i.b <= 15 && i.c <= 3)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 1 + i.a as u64 + i.b as u64 + i.c as u64).sum()
+    }
+}
+fn fwd_input(g: &mut Source) -> FwdInput {
+    FwdInput { kind: g.int(0u8..=10), a: g.int(0u32..=255), b: g.int(0u32..=15), c: g.int(0u32..=3) }
+}
+fn gen_fwd(g: &mut Source) -> FwdCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::find_wide_dirent_readdirw::fwd_witness_inputs();
+    } else {
+        let n = g.int(1u32..=FWD_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(fwd_input(g)); }
+    }
+    inputs.truncate(FWD_MAX_INPUTS);
+    let c = FwdCase { inputs };
+    if c.in_support() { c } else { FwdCase { inputs: crate::find_wide_dirent_readdirw::fwd_witness_inputs() } }
+}
+fn shrink_fwd(c: &FwdCase, visitor: &mut dyn FnMut(FwdCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: FwdCase, visitor: &mut dyn FnMut(FwdCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..3u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].a == 0 { continue; } cand.inputs[idx].a = 0; }
+                1 => { if cand.inputs[idx].b == 0 { continue; } cand.inputs[idx].b = 0; }
+                _ => { if cand.inputs[idx].c == 0 { continue; } cand.inputs[idx].c = 0; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_fwd(c: &FwdCase, g: &mut Source) -> FwdCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = fwd_input(g);
+    } else if m.inputs.len() < FWD_MAX_INPUTS {
+        m.inputs.push(fwd_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn fwd_gen() -> impl ephyra::Gen<Value = FwdCase> { gen_fwd.with_shrink(shrink_fwd).with_mutate(mutate_fwd).boxed() }
+pub fn fwd_shrink_candidates(c: &FwdCase) -> Vec<FwdCase> { let mut v = Vec::new(); let _ = shrink_fwd(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const MCB_MAX_INPUTS: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McbInput { pub kind: u8, pub a: u32, pub b: u32, pub c: u32 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McbCase { pub inputs: Vec<McbInput> }
+impl McbCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > MCB_MAX_INPUTS { return false; }
+        self.inputs.iter().all(|i| i.kind <= 16 && i.a <= 255 && i.b <= 3 && i.c <= 3)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 1 + i.a as u64 + i.b as u64 + i.c as u64).sum()
+    }
+}
+fn mcb_input(g: &mut Source) -> McbInput {
+    McbInput { kind: g.int(0u8..=16), a: g.int(0u32..=255), b: g.int(0u32..=3), c: g.int(0u32..=3) }
+}
+fn gen_mcb(g: &mut Source) -> McbCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::msh_cmd_pos_word_boundary::mcb_witness_inputs();
+    } else {
+        let n = g.int(1u32..=MCB_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(mcb_input(g)); }
+    }
+    inputs.truncate(MCB_MAX_INPUTS);
+    let c = McbCase { inputs };
+    if c.in_support() { c } else { McbCase { inputs: crate::msh_cmd_pos_word_boundary::mcb_witness_inputs() } }
+}
+fn shrink_mcb(c: &McbCase, visitor: &mut dyn FnMut(McbCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: McbCase, visitor: &mut dyn FnMut(McbCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..3u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].a == 0 { continue; } cand.inputs[idx].a = 0; }
+                1 => { if cand.inputs[idx].b == 0 { continue; } cand.inputs[idx].b = 0; }
+                _ => { if cand.inputs[idx].c == 0 { continue; } cand.inputs[idx].c = 0; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_mcb(c: &McbCase, g: &mut Source) -> McbCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = mcb_input(g);
+    } else if m.inputs.len() < MCB_MAX_INPUTS {
+        m.inputs.push(mcb_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn mcb_gen() -> impl ephyra::Gen<Value = McbCase> { gen_mcb.with_shrink(shrink_mcb).with_mutate(mutate_mcb).boxed() }
+pub fn mcb_shrink_candidates(c: &McbCase) -> Vec<McbCase> { let mut v = Vec::new(); let _ = shrink_mcb(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

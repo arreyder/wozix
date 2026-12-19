@@ -92,7 +92,8 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "find_cmd_path_bound",
                      "msh_cmd_pos_reserved",
                      "direct_drv_stride",
-                     "timeout_nap_and_vfs_mode")
+                     "timeout_nap_and_vfs_mode",
+                     "find_wide_dirent_readdirw", "msh_cmd_pos_word_boundary")
 
 
 def check(path):

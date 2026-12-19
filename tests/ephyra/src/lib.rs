@@ -203,3 +203,5 @@ pub mod find_cmd_path_bound;
 pub mod msh_cmd_pos_reserved;
 pub mod direct_drv_stride;
 pub mod timeout_nap_and_vfs_mode;
+pub mod find_wide_dirent_readdirw;
+pub mod msh_cmd_pos_word_boundary;

@@ -153,6 +153,7 @@ use crate::case::{
     AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen, FopCase, fop_gen, CsfCase, csf_gen, LmcCase, lmc_gen, PmrCase, pmr_gen, MpaCase, mpa_gen, LxrCase, lxr_gen, CdcCase, cdc_gen, PesCase, pes_gen,
     DbrCase, dbr_gen, MesCase, mes_gen, FcpCase, fcp_gen, McpCase, mcp_gen,
     DdsCase, dds_gen, TnvCase, tnv_gen,
+    FwdCase, fwd_gen, McbCase, mcb_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2179,6 +2180,8 @@ find_arms! {
     "msh_cmd_pos_reserved" => mcp_gen(), McpCase, crate::msh_cmd_pos_reserved::run_mcp_clean;
     "direct_drv_stride" => dds_gen(), DdsCase, crate::direct_drv_stride::run_dds_clean;
     "timeout_nap_and_vfs_mode" => tnv_gen(), TnvCase, crate::timeout_nap_and_vfs_mode::run_tnv_clean;
+    "find_wide_dirent_readdirw" => fwd_gen(), FwdCase, crate::find_wide_dirent_readdirw::run_fwd_clean;
+    "msh_cmd_pos_word_boundary" => mcb_gen(), McbCase, crate::msh_cmd_pos_word_boundary::run_mcb_clean;
 }
 
 /// Run one slice under its mutation control and capture the shrunk
@@ -4937,7 +4940,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 193] = [
+const SLICES: [(&str, SliceFn); 195] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5131,6 +5134,8 @@ const SLICES: [(&str, SliceFn); 193] = [
     ("msh_cmd_pos_reserved", run_mcp_slice),
     ("direct_drv_stride", run_dds_slice),
     ("timeout_nap_and_vfs_mode", run_tnv_slice),
+    ("find_wide_dirent_readdirw", run_fwd_slice),
+    ("msh_cmd_pos_word_boundary", run_mcb_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -12057,6 +12062,94 @@ fn run_tnv_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("timeout_nap_and_vfs_mode", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_fwd_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<FwdCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_find_wide_dirent_readdirw", seed, budget), fwd_gen(), |case: FwdCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("fwd_k{}", inp.kind));
+                a.coverage.insert(format!("fwd_a{}", len_bucket(inp.a as u64)));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::find_wide_dirent_readdirw::run_fwd_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::find_wide_dirent_readdirw::fwd_witness_case());
+    let modes = crate::find_wide_dirent_readdirw::FWD_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::find_wide_dirent_readdirw::run_fwd(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::find_wide_dirent_readdirw::run_fwd(c, crate::find_wide_dirent_readdirw::FwdMut::Clean),
+            crate::find_wide_dirent_readdirw::run_fwd(c, crate::find_wide_dirent_readdirw::FwdMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("find_wide_dirent_readdirw", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+fn run_mcb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<McbCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_msh_cmd_pos_word_boundary", seed, budget), mcb_gen(), |case: McbCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("mcb_k{}", inp.kind));
+                a.coverage.insert(format!("mcb_a{}", len_bucket(inp.a as u64)));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::msh_cmd_pos_word_boundary::run_mcb_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::msh_cmd_pos_word_boundary::mcb_witness_case());
+    let modes = crate::msh_cmd_pos_word_boundary::MCB_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::msh_cmd_pos_word_boundary::run_mcb(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::msh_cmd_pos_word_boundary::run_mcb(c, crate::msh_cmd_pos_word_boundary::McbMut::Clean),
+            crate::msh_cmd_pos_word_boundary::run_mcb(c, crate::msh_cmd_pos_word_boundary::McbMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("msh_cmd_pos_word_boundary", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_lxr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
