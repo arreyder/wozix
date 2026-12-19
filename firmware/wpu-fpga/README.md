@@ -17,7 +17,13 @@ compiles both SDK sources with the pinned LLVM-MOS and executes the SDK
 guest image in the vrEmu6502 harness.  `make synth-gowin` maps the
 proactive RTL to Gowin GW2AR-18 primitives (**SYNTH-prep** only, no place
 and route).  A2N20v2 classic free budget (A2-1862): 12,176 LUT / 11,523
-FF / 6 BSRAM.
+FF / 6 BSRAM.  `make synth-gowin` now **fails** when the mapped LUT1-4 or
+DFF exceed 25%/15% of that free budget (MUX2_LUT5-8 reported separately).
+
+**RTL sizing rule (A2-1874/A2-1881):** a flat N-bit register with a
+one-hot set (`bit[idx] <= 1`) costs an N-way write decode — ~2,800 LUTs
+at N=256 — while byte-addressable memory with a one-hot byte write costs
+tens; prefer the latter for wide bitmaps.
 
 ## Freestanding LLVM-MOS bare-65C02 harness recipe (A2-1868/A2-1874)
 

@@ -336,9 +336,9 @@ synth-gowin:
 	mkdir -p build
 	@if command -v yosys >/dev/null 2>&1; then \
 	  yosys -Q -p "read_verilog $(PRO_RTL); synth_gowin -top a2fpga_proactive; stat" \
-	    > build/a2fpga_proactive_gowin.log 2>&1 && \
-	  grep -A30 "=== a2fpga_proactive ===" build/a2fpga_proactive_gowin.log | \
-	    grep -E "LUT|DFF|MUX|BSRAM|Number of cells" ; \
+	    > build/a2fpga_proactive_gowin.log 2>&1 || { \
+	      echo "synth-gowin: yosys failed (see build/a2fpga_proactive_gowin.log)"; exit 1; }; \
+	  python3 test/check-gowin-fit.py build/a2fpga_proactive_gowin.log; \
 	else echo "synth-gowin: yosys not installed -- SYNTH-prep SKIPPED"; fi
 
 build/gen_proactive_vectors: $(PRO_VEC_GEN) $(PRO_SRC) $(PRO_HDR)
