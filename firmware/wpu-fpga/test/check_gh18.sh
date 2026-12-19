@@ -100,6 +100,28 @@ if [ -f build/test_reducer ]; then
     fi
 fi
 
+# ---- 5. passive tap (A2-1862): passivity, oracle gating, ring cap --
+TAP_HDR=include/a2fpga_passive_tap.h
+AUDIT=../../docs/hardware/wpu/a2fpga-hardware-toolchain-audit.md
+require "$TAP_HDR" "PASSIVE ONLY" "tap header states the passive invariant"
+require "$TAP_HDR" "a2f_tap_set_oracle_sync" "tap header gates the HOST oracle path"
+require "$TAP_HDR" "A2F_TAP_RING_RECORDS_MAX" "tap header exposes the BSRAM ring cap"
+require "$TAP_HDR" "GW2AR-LV18QN88C8/I7" "tap header names the production part"
+require "$AUDIT" "GW2AR-LV18QN88C8/I7" "audit names the production part"
+require "$AUDIT" "1,728 records" "audit states the real BSRAM ring cap"
+require "$DOC" "synthesis baseline" "doc defers the tap numbers to a synthesis baseline"
+forbid "$TAP_HDR" "a2fpga_bulkio.h" "tap header must not include the active engine"
+if [ -f build/test_passive_tap ]; then
+    if nm -g build/test_passive_tap 2>/dev/null | grep -q ' a2f_bulk'; then
+        bad "passive tap test binary links bulkio symbols"
+    fi
+fi
+if [ -f build/test_passive_tap_asan ]; then
+    if nm -g build/test_passive_tap_asan 2>/dev/null | grep -q ' a2f_bulk'; then
+        bad "passive tap ASan binary links bulkio symbols"
+    fi
+fi
+
 if [ "$fail" -ne 0 ]; then
     echo "check_gh18: FAIL"
     exit 1

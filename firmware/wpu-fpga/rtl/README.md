@@ -10,7 +10,19 @@ rtl/a2fpga_regs.v      synthesis-oriented Verilog-2001 register file,
                        LC-refusal / hostile-state capture invariants
 rtl/tb_a2fpga_regs.v   self-checking register-file testbench (probe,
                        descriptor latches, LC refusal, state capture)
+rtl/a2fpga_passive_tap.v      passive cycle-timestamped bus-event ring
+                              with the address/R-W/slot/flag/trigger
+                              filter (A2-1862); input-only bus pins,
+                              8-byte timestamped records, overflow
+                              counter + sticky bit, eviction shadow
+rtl/tb_a2fpga_passive_tap.v   self-checking ring/overflow/filter
+                              testbench for the tap
 ```
+
+The passive-tap golden vectors are emitted by the host model
+(`test/test_a2fpga_passive_tap.c --emit-vectors`); `make rtl-check`
+regenerates them twice, replays them through `--check-vectors`, and runs
+both testbenches under iverilog when it is installed.
 
 ## Contract owned by `a2fpga_regs.v`
 

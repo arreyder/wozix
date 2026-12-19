@@ -27,6 +27,13 @@ BENCH_SRC  := test/bench_bulkio_ab.c
 GH18_SRC := test/test_a2fpga_gh18.c
 GH18_SH  := test/check_gh18.sh
 
+# A2-1862 (GitHub #18) passive cycle-timestamped tap + filter + device
+# headroom baseline.
+TAP_SRC  := src/a2fpga_passive_tap.c
+TAP_HDR  := include/a2fpga_passive_tap.h
+TAP_TEST := test/test_a2fpga_passive_tap.c
+TAP_SH   := test/run_passive_tap.sh
+
 # A2-1656 streaming reducer
 RDC_SRC   := src/a2fpga_reducer.c
 RDC_HDR   := include/a2fpga_reducer.h
@@ -50,13 +57,14 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check clean
+.PHONY: all test test-asan bench rtl-check tap-gate clean
 
 all: test
 
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
-      build/test_emu65_reducer build/test_crc32_core build/test_gh18
+      build/test_emu65_reducer build/test_crc32_core build/test_gh18 \
+      build/test_passive_tap
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -67,6 +75,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_emu65_reducer
 	./build/test_crc32_core
 	./build/test_gh18
+	./build/test_passive_tap
 	sh test/check_gh18.sh
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
@@ -74,7 +83,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/a2trace_asan build/test_bulkio_asan build/test_reducer_asan \
            build/test_sdk_asan build/test_fpgabench_asan \
            build/test_emu65_reducer_asan build/test_crc32_core_asan \
-           build/test_gh18_asan
+           build/test_gh18_asan build/test_passive_tap_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -85,13 +94,20 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_emu65_reducer_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_crc32_core_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_gh18_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_passive_tap_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
+
+# A2-1862 cross-validation gate: reproducibility x2 (plain + ASan/UBSan),
+# golden-vector determinism + replay, retained-corpus byte-identical
+# re-encode, and the optional a2emu65 fetch-sequence cross-check.
+tap-gate: build/test_passive_tap build/test_passive_tap_asan
+	sh $(TAP_SH) ./build/test_passive_tap ./build/test_passive_tap_asan $(A2EMU65)
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
 # them through the models (with an independent SW-oracle check), run the
 # Verilog testbench when iverilog/verilator exists, and prove the SDK
 # compiles for 65C02 with the pinned toolchain.
-rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan
+rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_tap
 	mkdir -p build/rtl-vectors
 	./build/gen_rtl_vectors --out build/rtl-vectors/run1.txt
 	./build/gen_rtl_vectors --out build/rtl-vectors/run2.txt
@@ -101,11 +117,17 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/gen_rtl_vectors_asan --out build/rtl-vectors/asan.txt
 	cmp build/rtl-vectors/run1.txt build/rtl-vectors/asan.txt
 	ASAN_OPTIONS=detect_leaks=0 ./build/gen_rtl_vectors_asan --check build/rtl-vectors/vectors.txt
+	./build/test_passive_tap --emit-vectors build/rtl-vectors/tap1.txt
+	./build/test_passive_tap --emit-vectors build/rtl-vectors/tap2.txt
+	cmp build/rtl-vectors/tap1.txt build/rtl-vectors/tap2.txt
+	./build/test_passive_tap --check-vectors build/rtl-vectors/tap1.txt
 	@if command -v iverilog >/dev/null 2>&1; then \
-	  iverilog -o build/rtl-vectors/tb.vvp rtl/a2fpga_regs.v rtl/tb_a2fpga_regs.v && \
-	  vvp build/rtl-vectors/tb.vvp; \
+	  iverilog -g2001 -o build/rtl-vectors/tb.vvp rtl/a2fpga_regs.v rtl/tb_a2fpga_regs.v && \
+	  vvp build/rtl-vectors/tb.vvp && \
+	  iverilog -g2001 -o build/rtl-vectors/tb_tap.vvp rtl/a2fpga_passive_tap.v rtl/tb_a2fpga_passive_tap.v && \
+	  vvp build/rtl-vectors/tb_tap.vvp; \
 	elif command -v verilator >/dev/null 2>&1; then \
-	  verilator --lint-only -Wall rtl/a2fpga_regs.v && \
+	  verilator --lint-only -Wall rtl/a2fpga_regs.v rtl/a2fpga_passive_tap.v && \
 	  echo "rtl-check: verilator lint OK (install iverilog for the testbench)"; \
 	else \
 	  echo "rtl-check: iverilog/verilator not installed -- vectors validated against the C models only"; \
@@ -238,6 +260,20 @@ build/test_gh18: $(SRC) $(GH18_SRC) $(HDRS) $(CARD_HDR)
 build/test_gh18_asan: $(SRC) $(GH18_SRC) $(HDRS) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(GH18_SRC)
+
+# A2-1862: the passive tap links the passive capture/replay core plus
+# the vendored vrEmu6502 real-trace fixture; it needs no bulkio engine.
+build/test_passive_tap: $(TAP_SRC) $(TAP_HDR) $(TRACE_SRC) $(TAP_TEST) \
+                        build/vrEmu6502.o
+	mkdir -p build
+	$(CC) $(CFLAGS) -I$(VENDOR_DIR) -o $@ $(TAP_SRC) $(TRACE_SRC) $(TAP_TEST) \
+	    build/vrEmu6502.o
+
+build/test_passive_tap_asan: $(TAP_SRC) $(TAP_HDR) $(TRACE_SRC) $(TAP_TEST) \
+                            build/vrEmu6502_asan.o
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -I$(VENDOR_DIR) -o $@ $(TAP_SRC) $(TRACE_SRC) \
+	    $(TAP_TEST) build/vrEmu6502_asan.o
 
 build/test_plain: $(SRC) $(TEST_SRC) $(HDRS)
 	mkdir -p build

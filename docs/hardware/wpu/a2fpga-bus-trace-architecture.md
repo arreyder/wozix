@@ -224,6 +224,20 @@ later assignment and must re-budget). If synthesis exceeds 2,500 LUT, the
 first cuts are trigger-window generality and the DEVSEL replica decode —
 never the passive-only input buffers or the drop counter.
 
+**A2-1862 correction — the real part (see
+`a2fpga-hardware-toolchain-audit.md`).** The production A2N20v2 carries a
+Gowin **GW2AR-18** (`GW2AR-LV18QN88C8/I7`), not a generic 10k-LUT part:
+20,736 LUT4, 15,750 registers, 46 BSRAM blocks (103.5 KiB), 24 DSP. The
+committed classic-build PnR report (Gowin V1.9.12.01, 2026-08-08) shows
+Logic 8,560 (42%), Register 4,227 (27%), **BSRAM 40/46 (87%)**, DSP 14/24;
+the Enhanced build of the same FPGA uses **BSRAM 46/46**. So the tap's
+2,500 LUT / 1,200 FF fits the free logic/registers, but the **64 KiB /
+8,192-record ring is infeasible**: only 6 BSRAM blocks (13.5 KiB) are
+free, capping the ring at **1,728 records** (`A2F_TAP_RING_RECORDS_MAX`).
+Both PLLs and all long-wire clocks are already consumed; the tap must
+stay in the existing 54 MHz `clk_logic` domain. `A2F_BUDGET_VERIFIED`
+remains 0 until the tap itself is synthesized.
+
 ## 8. Host core status and next steps
 
 Done (HOST, A2-1559): format constants, filter/trigger/ring capturer with
@@ -246,14 +260,23 @@ the passive tap/reducer decoupled from the A2-1652 bulkio engine
 (`a2fpga_card.h`, engine-free links), and the fabric/BRAM numbers marked
 unverified pending a synthesis baseline.
 
+Done (HOST/RTL-sim, A2-1862, GitHub #18): the passive cycle-timestamped
+bus tap + configurable filter model and RTL reference
+(`rtl/a2fpga_passive_tap.v`), the device headroom baseline from the real
+PnR report, the `--emit-vectors`/`--check-vectors` golden-vector gate,
+and a cross-validation harness (`test/test_a2fpga_passive_tap.c` +
+`test/run_passive_tap.sh`) fed by real vrEmu6502 65C02 bus cycles and
+retained `a2trace_v1` corpora (§15).
+
 Not done (separate assignments, owner authorization required where noted):
-RTL capture core and pin constraints; **any synthesis baseline** (so
-every LUT/BRAM number above stays unverified); PHI2 sampling-point
-selection and the inferred-opcode-fetch rule; host transfer path; physical-bench capture
-on the Enhanced //e (bench lease + serial rules apply; `/dev/ttyUSB0` was
-not touched by this task); correlation of a bench trace against
-`a2emu65`/MAME oracles (the HOST bridge models the bus, it does not run
-the full //e machine model).
+bitstream synthesis/P&R of the tap itself and pin constraints (so every
+LUT/BRAM number for the tap stays unverified and `A2F_BUDGET_VERIFIED`
+stays 0); PHI2 sampling-point selection and the inferred-opcode-fetch
+rule; host transfer path; physical-bench capture on the Enhanced //e
+(bench lease + serial rules apply; `/dev/ttyUSB0` was not touched by
+this task); correlation of a bench trace against `a2emu65`/MAME oracles
+(the HOST bridge models the bus, it does not run the full //e machine
+model).
 
 ## 9. `a2trace` host CLI (A2-1588)
 
@@ -496,3 +519,48 @@ No bus driving of any kind (§2); no modification of kernel, OS, or apps
 guest bytes (this task touches 0 files under `os/` or `apps/`); no
 cycle-exact PHI2 modeling in the host core; no claimed relationship
 between replay statistics and wall-clock time beyond reconstructed cycles.
+
+## 15. Passive tap RTL + cross-validation (A2-1862)
+
+`include/a2fpga_passive_tap.h` + `src/a2fpga_passive_tap.c` are the
+executable hardware reference; `rtl/a2fpga_passive_tap.v` +
+`rtl/tb_a2fpga_passive_tap.v` are the synthesis-oriented Verilog-2001
+form, run by `make rtl-check` when iverilog/verilator is present. The tap
+is shaped like hardware rather than like the software capturer:
+
+- `a2f_tap_sample()` takes **raw sensed pin levels only**
+  (`a2f_tap_pins_t`: addr, data, raw R/W pin, IOSEL/DEVSEL, IRQ, RES).
+  There is no PC, no CPU-internal state, and no SYNC input: the RTL port
+  list exposes every bus signal as `input wire` and has no bus output at
+  all. `A2F_FLAG_SYNC` enters a record only through the explicitly
+  gated HOST oracle path (`a2f_tap_set_oracle_sync`, default off) that
+  models the A2-1588 bridge; `A2F_FLAG_MARKER` is never sampled.
+- The ring stores **8-byte absolute-timestamp records**
+  (`{cycle[31:0], addr[15:0], data[7:0], flags[7:0]}`); one 32-bit
+  `evicted_cycle` shadow register preserves the oldest survivor's delta
+  across overwrites, so `a2f_tap_drain()`/`a2f_tap_serialize()` are
+  byte-identical to `a2f_capture_t` for the same accepted stream.
+- The filter adds **normalized R/W polarity** (any / read-only /
+  write-only) and **slot `$C080+` / `$C100+` decode** (slot 0-7 or any;
+  slot 0 has no ROM window) to the address range, flag mask and
+  off/only/window trigger. Slot windows: I/O `$C080+16*slot..+15`, ROM
+  `$C100+256*(slot-1)..+255`.
+- Overflow is hardware status: `overflow_count` + sticky bit, never an
+  in-band record; the v0.1 ring cap is corrected to
+  `A2F_TAP_RING_RECORDS_MAX` = 1,728 by `a2f_device_headroom_check()`.
+
+`test/test_a2fpga_passive_tap.c` cross-validates, on real traces:
+
+| Section | What it proves |
+|---|---|
+| A | 100% observable-event parity on a vrEmu6502 65C02 trace; no SYNC/MARKER without the oracle path; oracle SYNC count == opcode fetch count; IOSEL/DEVSEL classes; raw-pin round trips |
+| B | 14-config filter matrix (range, R/W polarity, slot 4 I/O + ROM, any-slot I/O, flag masks, trigger only/window) with 100% selection parity against an independent predicate; slot-map edge cases |
+| C | overflow counter/sticky/survivor order and exact surviving deltas; filtered gaps accumulate into the next captured delta |
+| D | ring integrity across capacities {1,2,7,64,1728} and 32-bit cycle wrap, with **byte-identical serialization** against `a2f_capture_t` |
+| E | retained `a2trace_v1` corpus replay -> byte-identical re-encode (`--corpus FILE...`) |
+| F | deterministic golden vectors (`--emit-vectors`/`--check-vectors`) for the RTL testbench |
+
+`test/run_passive_tap.sh` adds reproducibility x2 (plain + ASan/UBSan),
+vector determinism, corpus re-encode and the optional `a2emu65` fetch
+cross-check (`--dump-program2`/`--emit-fetches` vs `a2emu65 --trace`).
+All of it is HOST/RTL-sim evidence: no synthesis, no bitstream, no card.
