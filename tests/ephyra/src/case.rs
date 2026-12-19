@@ -49,6 +49,8 @@
 //   mes -> msh_edfix_staging_safety (A2-1933)
 //   fcp -> find_cmd_path_bound (A2-1943)
 //   mcp -> msh_cmd_pos_reserved (A2-1955)
+//   dds -> direct_drv_stride (A2-1967)
+//   tnv -> timeout_nap_and_vfs_mode (A2-1967)
 //   wsa -> wpu_slot_addr_abi_contract (A2-1838)
 //   frp -> fpga_rw_polarity_observability_contract (A2-1838)
 // --------------------------------------------------------------------------
@@ -28647,3 +28649,145 @@ fn mutate_mcp(c: &McpCase, g: &mut Source) -> McpCase {
 }
 pub fn mcp_gen() -> impl ephyra::Gen<Value = McpCase> { gen_mcp.with_shrink(shrink_mcp).with_mutate(mutate_mcp).boxed() }
 pub fn mcp_shrink_candidates(c: &McpCase) -> Vec<McpCase> { let mut v = Vec::new(); let _ = shrink_mcp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+// --------------------------------------------------------------------------
+// A2-1967: ROCK-192 `direct_drv_stride` (dds) -- stride-aware /lib/drv walk
+// and ROCK-193 `timeout_nap_and_vfs_mode` (tnv) -- napped timeout watchdog
+// plus VFS chmod mode persistence.
+// --------------------------------------------------------------------------
+
+pub const DDS_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DdsInput { pub kind: u8, pub a: u32, pub b: u32, pub c: u32 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DdsCase { pub inputs: Vec<DdsInput> }
+impl DdsCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > DDS_MAX_INPUTS { return false; }
+        self.inputs.iter().all(|i| i.kind <= 11 && i.a <= 255 && i.b <= 63 && i.c <= 63)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 1 + i.a as u64 + i.b as u64 + i.c as u64).sum()
+    }
+}
+fn dds_input(g: &mut Source) -> DdsInput {
+    DdsInput { kind: g.int(0u8..=11), a: g.int(0u32..=255), b: g.int(0u32..=63), c: g.int(0u32..=63) }
+}
+fn gen_dds(g: &mut Source) -> DdsCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::direct_drv_stride::dds_witness_inputs();
+    } else {
+        let n = g.int(1u32..=DDS_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(dds_input(g)); }
+    }
+    inputs.truncate(DDS_MAX_INPUTS);
+    let c = DdsCase { inputs };
+    if c.in_support() { c } else { DdsCase { inputs: crate::direct_drv_stride::dds_witness_inputs() } }
+}
+fn shrink_dds(c: &DdsCase, visitor: &mut dyn FnMut(DdsCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: DdsCase, visitor: &mut dyn FnMut(DdsCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..3u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].a == 0 { continue; } cand.inputs[idx].a = 0; }
+                1 => { if cand.inputs[idx].b == 0 { continue; } cand.inputs[idx].b = 0; }
+                _ => { if cand.inputs[idx].c == 0 { continue; } cand.inputs[idx].c = 0; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_dds(c: &DdsCase, g: &mut Source) -> DdsCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = dds_input(g);
+    } else if m.inputs.len() < DDS_MAX_INPUTS {
+        m.inputs.push(dds_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn dds_gen() -> impl ephyra::Gen<Value = DdsCase> { gen_dds.with_shrink(shrink_dds).with_mutate(mutate_dds).boxed() }
+pub fn dds_shrink_candidates(c: &DdsCase) -> Vec<DdsCase> { let mut v = Vec::new(); let _ = shrink_dds(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const TNV_MAX_INPUTS: usize = 24;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TnvInput { pub kind: u8, pub a: u32, pub b: u32, pub c: u32 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TnvCase { pub inputs: Vec<TnvInput> }
+impl TnvCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > TNV_MAX_INPUTS { return false; }
+        self.inputs.iter().all(|i| i.kind <= 11 && i.a <= 255 && i.b <= 63 && i.c <= 63)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 1 + i.a as u64 + i.b as u64 + i.c as u64).sum()
+    }
+}
+fn tnv_input(g: &mut Source) -> TnvInput {
+    TnvInput { kind: g.int(0u8..=11), a: g.int(0u32..=255), b: g.int(0u32..=63), c: g.int(0u32..=63) }
+}
+fn gen_tnv(g: &mut Source) -> TnvCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::timeout_nap_and_vfs_mode::tnv_witness_inputs();
+    } else {
+        let n = g.int(1u32..=TNV_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(tnv_input(g)); }
+    }
+    inputs.truncate(TNV_MAX_INPUTS);
+    let c = TnvCase { inputs };
+    if c.in_support() { c } else { TnvCase { inputs: crate::timeout_nap_and_vfs_mode::tnv_witness_inputs() } }
+}
+fn shrink_tnv(c: &TnvCase, visitor: &mut dyn FnMut(TnvCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: TnvCase, visitor: &mut dyn FnMut(TnvCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..3u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].a == 0 { continue; } cand.inputs[idx].a = 0; }
+                1 => { if cand.inputs[idx].b == 0 { continue; } cand.inputs[idx].b = 0; }
+                _ => { if cand.inputs[idx].c == 0 { continue; } cand.inputs[idx].c = 0; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_tnv(c: &TnvCase, g: &mut Source) -> TnvCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = tnv_input(g);
+    } else if m.inputs.len() < TNV_MAX_INPUTS {
+        m.inputs.push(tnv_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn tnv_gen() -> impl ephyra::Gen<Value = TnvCase> { gen_tnv.with_shrink(shrink_tnv).with_mutate(mutate_tnv).boxed() }
+pub fn tnv_shrink_candidates(c: &TnvCase) -> Vec<TnvCase> { let mut v = Vec::new(); let _ = shrink_tnv(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

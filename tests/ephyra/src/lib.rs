@@ -201,3 +201,5 @@ pub mod dirent_boundary_roundtrip;
 pub mod msh_edfix_staging_safety;
 pub mod find_cmd_path_bound;
 pub mod msh_cmd_pos_reserved;
+pub mod direct_drv_stride;
+pub mod timeout_nap_and_vfs_mode;
