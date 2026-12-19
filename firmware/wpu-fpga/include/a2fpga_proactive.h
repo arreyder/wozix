@@ -32,8 +32,18 @@
  * cleared, software fallback required).  A completed publication also
  * requires an unchanged bank/ownership identity: the observed bank tag
  * (BANK register, default pinned main RAM) is latched at ARM and any
- * switch to another (or unverifiable) bank invalidates (BANK fault);
- * a 16-bit address alone can never identify a RamWorks/Aux bank.  The
+ * **signalled** switch to another (or unverifiable) bank invalidates
+ * (BANK fault).  A 16-bit address alone can never identify a RamWorks/
+ * Aux bank, so a switch that is NOT signalled to the engine (no BANK
+ * register write / a2f_pro_bank() call) is invisible and the stream is
+ * accepted as if it were the pinned bank: an unsupported discipline.
+ * Integrator rule: wire the BANK register to the real bank state, or
+ * have the guest signal every softswitch bank change.  The
+ * The ARM epoch (EPOCH register) increments on every successful ARM;
+ * a raw multi-byte reader compares it before/after its readback so a
+ * re-arm that reuses the same GEN/WRITTEN/MOVED values is still
+ * detectable (the SDK does the same in a2fpga_proactive_query).
+ *
  * engine freezes the committed snapshot (LATCH register): a
  * completed publication rejects further in-window writes, and any
  * mutation, re-arm or bank change clears the latch and VALID, so a
@@ -105,6 +115,7 @@ extern "C" {
 #define A2F_PRO_ERR_SEQ   4u /* A2-1911: not the next expected address */
 #define A2F_PRO_ERR_OVER  5u /* A2-1911: write after publication done */
 #define A2F_PRO_ERR_BANK  6u /* A2-1911: bank unknown or switched */
+#define A2F_PRO_ERR_FIFO  7u /* A2-1917: FIFO overflow dropped a write */
 
 /* Bank/ownership identity: 0 is the pinned, exclusively owned main RAM
  * that the ARM contract accepts.  Anything else is another bank the
@@ -176,7 +187,8 @@ enum {
     A2F_PRO_REG_BANK = 0x47,     /* RW: live bank identity (latch at ARM) */
     A2F_PRO_REG_WRITTEN0 = 0x48, /* RO 2: sequential bytes accepted (A2-1911) */
     A2F_PRO_REG_WRITTEN1 = 0x49,
-    A2F_PRO_REG_LATCH = 0x4A     /* RO: committed digest latched (0/1) */
+    A2F_PRO_REG_LATCH = 0x4A,    /* RO: committed digest frozen (0/1) */
+    A2F_PRO_REG_EPOCH = 0x4B     /* RO: ARM epoch (A2-1917) */
 };
 
 /* ------------------------------------------------------------------ */
@@ -235,6 +247,7 @@ typedef struct {
     uint8_t  bank;         /* live bank identity (BANK register) */
     uint8_t  bank_lat;     /* bank identity latched at ARM */
     uint8_t  latched;      /* 1 once a complete publication is frozen */
+    uint8_t  epoch;        /* successful ARM count (A2-1917) */
 } a2f_proactive_t;
 
 /* ------------------------------------------------------------------ */

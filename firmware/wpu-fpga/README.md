@@ -42,14 +42,19 @@ the C model, the RTL, the portable SDK and the bare-65C02 guest path:
   (`base`..`base+len-1`) in that order, no write after the window is
   complete (sticky `ERR_SEQ` / `ERR_OVER` on any deviation);
 - the bank/ownership identity (BANK register, `$C0CC-$C0CF`, default 0 =
-pinned main RAM) is latched at ARM and any switch while armed
-  invalidates (`ERR_BANK`) — a 16-bit address can never identify a
-  RamWorks/Aux bank, and an unknown bank is refused at ARM;
+pinned main RAM) is latched at ARM and any **signalled** switch while
+  armed invalidates (`ERR_BANK`) — a 16-bit address can never identify a
+  RamWorks/Aux bank, and an unknown bank is refused at ARM.  Only
+  signalled switches are visible: the integrator must wire `BANK` to the
+  real bank state, or the guest must call `a2fpga_proactive_bank()` on
+  every softswitch bank change; an unsignalled switch is invisible
+  (unsupported discipline, pinned by the P5b test);
 - a complete publication freezes the snapshot (LATCH register,
   `WRITTEN`/len, `STATUS.READY`); the SDK re-reads STATUS/GEN/WRITTEN/
-  MOVED **before and after** the multi-byte CRC+dirty burst, so any
-  mutation, re-arm or bank switch interleaving the readback falls back
-to software;
+  MOVED/**EPOCH** **before and after** the multi-byte CRC+dirty burst, so
+  any mutation, re-arm (EPOCH increments on every ARM, so a raw re-arm
+  reusing GEN is still caught) or bank switch interleaving the readback
+  falls back to software;
 - the software fallback computes the CRC of the final memory with the
   seed latched at ARM, so callers never observe a wrong digest.
 

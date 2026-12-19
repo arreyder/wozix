@@ -487,6 +487,7 @@ static void test_fifo_overflow(void)
           A2F_PRO_EV_IGNORED);
     CHECK((rstat(&dev) & A2F_PRO_ST_OVERFLOW) != 0u);
     CHECK((rstat(&dev) & A2F_PRO_ST_VALID) == 0u);
+    CHECK(rreg(&dev, A2F_PRO_REG_ERRCODE) == A2F_PRO_ERR_FIFO);
     CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_INVALID);
     CHECK((reason & A2F_PRO_ST_OVERFLOW) != 0u);
     while (a2f_pro_cycle(&dev) != 0) {

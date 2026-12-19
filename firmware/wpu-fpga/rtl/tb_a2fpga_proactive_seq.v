@@ -53,6 +53,7 @@ module tb_a2fpga_proactive_seq;
     localparam [7:0] R_CRC0     = 7'h0C;
     localparam [7:0] R_BANK     = 7'h47;
     localparam [7:0] R_LATCH    = 7'h4A;
+    localparam [7:0] R_EPOCH    = 7'h4B;
     localparam [7:0] EXT_IDX    = 4'hC;
     localparam [7:0] EXT_DATA   = 4'hD;
     localparam [7:0] ERR_NONE   = 8'h00;
@@ -268,6 +269,36 @@ module tb_a2fpga_proactive_seq;
         if (b !== 8'h00) begin
             fails = fails + 1;
             $display("proactive-seq: FAIL latch=%02x after mutation", b);
+        end
+
+        /* A2-1917 P5b: an UNSIGNALLED bank switch is invisible to the
+         * engine -- the 16-bit stream is accepted READY.  Unsupported
+         * discipline (requires a real bank tap); pinned here. */
+        portw(R_BANK, BANK_MAIN);
+        arm(16'h4000, 16'h0004, 8'h02, 8'h00);
+        busw(16'h4000, 8'h10); adv;
+        busw(16'h4001, 8'h11); adv;
+        busw(16'h4002, 8'h12); adv;
+        busw(16'h4003, 8'h13); adv;
+        check_ready("p5b-unsignalled-bank");
+        check_errcode(ERR_NONE);
+
+        /* A2-1917 P7: EPOCH changes on every ARM, so a raw reader can
+         * detect a re-arm that reuses GEN inside a multi-byte readback. */
+        portr(R_EPOCH, b);
+        begin : p7
+            reg [7:0] ep0, ep1;
+            portr(R_EPOCH, ep0);
+            portw(R_CTRL, 8'h01); /* raw re-arm, same GEN */
+            busw(16'h4000, 8'hA0); adv;
+            busw(16'h4001, 8'hA1); adv;
+            busw(16'h4002, 8'hA2); adv;
+            busw(16'h4003, 8'hA3); adv;
+            portr(R_EPOCH, ep1);
+            if (ep0 === ep1) begin
+                fails = fails + 1;
+                $display("proactive-seq: FAIL p7 raw re-arm epoch unchanged (%02x)", ep0);
+            end
         end
 
         /* positive: a complete publication is READY and latched */

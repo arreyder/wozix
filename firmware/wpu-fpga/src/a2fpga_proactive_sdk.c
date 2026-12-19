@@ -245,6 +245,8 @@ int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
     uint8_t gen1;
     uint16_t wr0;
     uint16_t wr1;
+    uint8_t ep0;
+    uint8_t ep1;
     uint32_t mv0;
     uint32_t mv1;
     uint8_t ndirty;
@@ -275,6 +277,7 @@ int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
         return A2F_PRO_SDK_NOTREADY;
     }
     gen0 = sdk_rreg(s, A2F_PRO_REG_GEN_LAT);
+    ep0 = sdk_rreg(s, A2F_PRO_REG_EPOCH);
     mv0 = sdk_rreg32(s, A2F_PRO_REG_MOVED0);
 
     /* CRC digest via an auto-increment burst */
@@ -303,9 +306,11 @@ int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
      * or fault interleaving the multi-byte burst invalidates. */
     st2 = sdk_rreg(s, A2F_PRO_REG_STATUS);
     gen1 = sdk_rreg(s, A2F_PRO_REG_GEN_LAT);
+    ep1 = sdk_rreg(s, A2F_PRO_REG_EPOCH);
     wr1 = sdk_rreg16(s, A2F_PRO_REG_WRITTEN0);
     mv1 = sdk_rreg32(s, A2F_PRO_REG_MOVED0);
-    if (st2 != st || gen1 != gen0 || wr1 != wr0 || mv1 != mv0 ||
+    if (st2 != st || gen1 != gen0 || ep1 != ep0 || wr1 != wr0 ||
+        mv1 != mv0 ||
         (st2 & (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID |
                 A2F_PRO_ST_READY)) !=
             (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID | A2F_PRO_ST_READY)) {

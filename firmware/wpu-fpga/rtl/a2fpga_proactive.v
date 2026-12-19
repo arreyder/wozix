@@ -83,6 +83,7 @@ module a2fpga_proactive #(
     localparam [7:0] ERR_SEQ   = 8'h04; /* A2-1911 */
     localparam [7:0] ERR_OVER  = 8'h05; /* A2-1911 */
     localparam [7:0] ERR_BANK  = 8'h06; /* A2-1911 */
+    localparam [7:0] ERR_FIFO  = 8'h07; /* A2-1917 */
     localparam [7:0] BANK_UNKNOWN = 8'hFF;
 
     /* side-port nibble offsets */
@@ -125,6 +126,7 @@ module a2fpga_proactive #(
     localparam [6:0] R_WRITTEN0 = 7'h48;
     localparam [6:0] R_WRITTEN1 = 7'h49;
     localparam [6:0] R_LATCH    = 7'h4A;
+    localparam [6:0] R_EPOCH    = 7'h4B;
 
     /* register file */
     reg  [7:0]  base_lo, base_hi, len_lo, len_hi;
@@ -141,6 +143,7 @@ module a2fpga_proactive #(
     reg         latched_r;  /* 1 = the publication is complete/frozen */
     reg  [7:0]  bank_r;     /* live bank identity (BANK register) */
     reg  [7:0]  bank_lat_r; /* bank identity latched at ARM */
+    reg  [7:0]  epoch_r;    /* successful ARM count (A2-1917) */
 
     /* snoop FIFO: {addr, data} x 16 */
     reg  [15:0] fifo_addr [0:FIFO_DEPTH-1];
@@ -301,6 +304,7 @@ module a2fpga_proactive #(
                 exp_addr_r <= {base_hi, base_lo};
                 latched_r  <= 1'b0;
                 wr_cnt_r   <= 16'd0;
+                epoch_r    <= epoch_r + 8'd1;
                 for (k = 0; k < 32; k = k + 1) begin
                     dirty_b[k] <= 8'h00;
                 end
@@ -402,6 +406,7 @@ module a2fpga_proactive #(
             wr_cnt_r  <= 16'd0;
             exp_addr_r <= 16'd0;
             latched_r <= 1'b0;
+            epoch_r   <= 8'h00;
             status_r  <= 8'h00;
             errcode_r <= ERR_NONE;
             reg_idx   <= 8'h00;
@@ -457,6 +462,7 @@ module a2fpga_proactive #(
             if (drop_ev) begin
                 drops_r  <= drops_r + 32'd1;
                 status_r <= (status_r | ST_OVERFLOW) & ~ST_VALID;
+                errcode_r <= ERR_FIFO;
                 latched_r <= 1'b0;
             end
             if (deq && enq_ok) begin
@@ -530,6 +536,8 @@ module a2fpga_proactive #(
                 end else if ((reg_idx[6:0] >= R_HITS0) &&
                              (reg_idx[6:0] <= R_HITS3)) begin
                     rdata = hits[((reg_idx[6:0] - R_HITS0) & 7'h03) * 8 +: 8];
+                end else if (reg_idx[6:0] == R_EPOCH) begin
+                    rdata = epoch_r;
                 end
             end
         endcase

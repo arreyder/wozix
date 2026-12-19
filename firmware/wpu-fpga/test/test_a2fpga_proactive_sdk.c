@@ -38,9 +38,12 @@ typedef struct {
     const char *env_off; /* WOZIX_OFFLOAD value */
     uint8_t last_idx;    /* last index written to the card */
     int inject_on_crc_read; /* A2-1911 readback-interrupt hook */
+    int inject_mode;     /* 1 = post-commit write, 2 = raw re-arm+republish */
     int injected;
     uint16_t inject_addr;
     uint8_t inject_val;
+    uint16_t inject_base;
+    uint16_t inject_len;
     uint8_t window[0x4000];
 } host_t;
 
@@ -77,7 +80,19 @@ static uint8_t h_read(void *ctx, uint16_t addr)
         if (h->inject_on_crc_read && !h->injected &&
             h->last_idx == (A2F_PRO_REG_CRC0 | 0x80u)) {
             h->injected = 1;
-            h_write(ctx, h->inject_addr, h->inject_val);
+            if (h->inject_mode == 2) {
+                /* A2-1917 P7: a raw re-arm reusing GEN, then a
+                 * same-length republish with a different payload */
+                uint16_t i;
+                h_write(ctx, 0xC0CCu, A2F_PRO_REG_CTRL);
+                h_write(ctx, 0xC0CDu, A2F_PRO_CTRL_ARM);
+                for (i = 0u; i < h->inject_len; i++) {
+                    h_write(ctx, (uint16_t)(h->inject_base + i),
+                            (uint8_t)(0xA0u + i));
+                }
+            } else {
+                h_write(ctx, h->inject_addr, h->inject_val);
+            }
         }
         return v;
     }
@@ -391,14 +406,15 @@ static void test_env_policy(void)
     CHECK(s.present == 1);
 }
 
-static void expect_sw_fallback(host_t *h, a2f_pro_sdk_t *s, uint16_t len,
-                               const char *what)
+static void expect_sw_fallback(host_t *h, a2f_pro_sdk_t *s, uint16_t off,
+                               uint16_t len, const char *what)
 {
     uint32_t crc = 0u;
     uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS];
     uint8_t via_hw = 9u;
+    const uint8_t *buf = h->window + off;
 
-    CHECK(a2fpga_proactive_snapshot(s, h->window, len, &crc, dirty,
+    CHECK(a2fpga_proactive_snapshot(s, buf, len, &crc, dirty,
                                     &via_hw) == A2F_PRO_SDK_OK);
     if (via_hw != 0u) {
         printf("RED %s:131: %s reported a hardware snapshot (old "
@@ -406,7 +422,7 @@ static void expect_sw_fallback(host_t *h, a2f_pro_sdk_t *s, uint16_t len,
     }
     CHECK(via_hw == 0u);
     /* the fallback is the exact final-memory CRC (seed latched at ARM) */
-    CHECK(crc == a2f_pro_sdk_sw_crc32_seed(h->window, len, s->seed_lat));
+    CHECK(crc == a2f_pro_sdk_sw_crc32_seed(buf, len, s->seed_lat));
 }
 
 /* A2-1911: every unsupported sequence must take the software fallback. */
@@ -425,12 +441,12 @@ static void test_seq_negatives(void)
 
     /* 1. zero writes */
     CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 256u) == A2F_PRO_SDK_OK);
-    expect_sw_fallback(&h, &s, 256u, "zero-writes");
+    expect_sw_fallback(&h, &s, 0u, 256u, "zero-writes");
 
     /* 2. partial stream */
     CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 256u) == A2F_PRO_SDK_OK);
     publish(&h, WIN_BASE, 255u);
-    expect_sw_fallback(&h, &s, 256u, "partial");
+    expect_sw_fallback(&h, &s, 0u, 256u, "partial");
 
     /* 3. duplicate + hole with an identical total count */
     CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 4u) == A2F_PRO_SDK_OK);
@@ -438,7 +454,7 @@ static void test_seq_negatives(void)
     h_write(&h, WIN_BASE + 1u, 0x22u);
     h_write(&h, WIN_BASE + 1u, 0x33u); /* duplicate */
     h_write(&h, WIN_BASE + 3u, 0x44u); /* hole at +2 */
-    expect_sw_fallback(&h, &s, 4u, "duplicate-hole");
+    expect_sw_fallback(&h, &s, 0u, 4u, "duplicate-hole");
 
     /* 4. out-of-order */
     CHECK(a2fpga_proactive_arm(&s, WIN_BASE + 0x10u, 4u) ==
@@ -447,7 +463,7 @@ static void test_seq_negatives(void)
     h_write(&h, WIN_BASE + 0x12u, 0x33u); /* skips +0x11 */
     h_write(&h, WIN_BASE + 0x11u, 0x22u);
     h_write(&h, WIN_BASE + 0x13u, 0x44u);
-    expect_sw_fallback(&h, &s, 4u, "reorder");
+    expect_sw_fallback(&h, &s, 0x10u, 4u, "reorder");
 
     /* 5. overwrite after publication */
     CHECK(a2fpga_proactive_arm(&s, WIN_BASE + 0x20u, 4u) ==
@@ -456,7 +472,7 @@ static void test_seq_negatives(void)
     CHECK(a2fpga_proactive_query(&s, NULL, NULL) == A2F_PRO_SDK_OK);
     h_write(&h, WIN_BASE + 0x20u, 0x99u);
     CHECK(a2fpga_proactive_query(&s, NULL, NULL) == A2F_PRO_SDK_INVALID);
-    expect_sw_fallback(&h, &s, 4u, "post-commit-overwrite");
+    expect_sw_fallback(&h, &s, 0x20u, 4u, "post-commit-overwrite");
 
     /* 6. the same logical address in another (or unverifiable) bank */
     CHECK(a2fpga_proactive_arm(&s, WIN_BASE + 0x30u, 4u) ==
@@ -464,12 +480,12 @@ static void test_seq_negatives(void)
     h_write(&h, WIN_BASE + 0x30u, 0x11u);
     CHECK(a2fpga_proactive_bank(&s, 1u) == A2F_PRO_SDK_OK);
     CHECK(a2fpga_proactive_query(&s, NULL, NULL) == A2F_PRO_SDK_INVALID);
-    expect_sw_fallback(&h, &s, 4u, "bank-switch");
+    expect_sw_fallback(&h, &s, 0x30u, 4u, "bank-switch");
     CHECK(a2fpga_proactive_bank(&s, A2F_PRO_BANK_UNKNOWN) ==
           A2F_PRO_SDK_OK);
     CHECK(a2fpga_proactive_arm(&s, WIN_BASE + 0x30u, 4u) ==
           A2F_PRO_SDK_INVALID); /* unknown bank: ARM refused */
-    expect_sw_fallback(&h, &s, 4u, "bank-unknown-arm");
+    expect_sw_fallback(&h, &s, 0x30u, 4u, "bank-unknown-arm");
     CHECK(a2fpga_proactive_bank(&s, A2F_PRO_BANK_MAIN) == A2F_PRO_SDK_OK);
 
     /* 7. stale / reused generation tag */
@@ -478,7 +494,7 @@ static void test_seq_negatives(void)
     publish(&h, WIN_BASE + 0x40u, 4u);
     h_write(&h, 0xC0CCu, A2F_PRO_REG_GEN);
     h_write(&h, 0xC0CDu, (uint8_t)(s.gen + 1u));
-    expect_sw_fallback(&h, &s, 4u, "stale-reused-gen");
+    expect_sw_fallback(&h, &s, 0x40u, 4u, "stale-reused-gen");
 
     /* seed mismatch: a fallback honors the seed latched at ARM */
     CHECK(a2f_pro_sdk_set_seed(&s, 0x12345678u) == A2F_PRO_SDK_OK);
@@ -503,10 +519,26 @@ static void test_seq_negatives(void)
           A2F_PRO_SDK_OK);
     publish(&h, WIN_BASE + 0x60u, 256u);
     h.inject_on_crc_read = 1;
+    h.injected = 0;
     h.inject_addr = WIN_BASE + 0x60u;
     h.inject_val = 0xEEu;
-    expect_sw_fallback(&h, &s, 256u, "readback-interrupt");
+    expect_sw_fallback(&h, &s, 0x60u, 256u, "readback-interrupt");
     h.inject_on_crc_read = 0;
+    h.inject_mode = 0;
+
+    /* P7 (A2-1917): a raw re-arm that REUSES GEN plus a same-length
+     * republish inside the readback burst; EPOCH must catch it. */
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE + 0x70u, 256u) ==
+          A2F_PRO_SDK_OK);
+    publish(&h, WIN_BASE + 0x70u, 256u);
+    h.inject_on_crc_read = 1;
+    h.injected = 0;
+    h.inject_mode = 2;
+    h.inject_base = WIN_BASE + 0x70u;
+    h.inject_len = 256u;
+    expect_sw_fallback(&h, &s, 0x70u, 256u, "raw-rearm-epoch");
+    h.inject_on_crc_read = 0;
+    h.inject_mode = 0;
 }
 
 int main(void)

@@ -20,9 +20,11 @@
  * A2-1911 sequential publication contract.  The hardware path is only
  * taken when the card reports a COMMITTED sequential publication:
  * STATUS.READY, WRITTEN == len, LATCH == 1, no BUSY, and the STATUS /
- * GEN_LAT / WRITTEN / MOVED registers are unchanged across the
+ * GEN_LAT / WRITTEN / MOVED / EPOCH registers are unchanged across the
  * multi-byte CRC+dirty readback (any mutation, re-arm or bank switch
- * interleaving the burst invalidates).  A partial/duplicate/reordered/
+ * interleaving the burst invalidates; EPOCH increments on every ARM, so
+ * a raw re-arm that reuses GEN/WRITTEN/MOVED is still caught).  A
+ * partial/duplicate/reordered/
  * post-commit-mutated stream, a bank identity change, or a buffer
  * length that does not match the ARM falls back to the software CRC,
  * which honors the seed latched at ARM (a mismatched seed can therefore
@@ -84,9 +86,12 @@ int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed);
 
 /* Declare the bank/ownership identity the card is watching (A2-1911).
  * The engine never infers a bank from a 16-bit address; the declared
- * value is latched at ARM and any change while armed invalidates.  The
- * default is A2F_PRO_BANK_MAIN (pinned main RAM); A2F_PRO_BANK_UNKNOWN
- * is refused.  Returns A2F_PRO_SDK_ABSENT without a card. */
+ * value is latched at ARM and any **signalled** change while armed
+ * invalidates.  A softswitch bank change that is not signalled here (or
+ * wired to the BANK register on real hardware) is invisible to the
+ * engine -- unsupported discipline.  The default is A2F_PRO_BANK_MAIN
+ * (pinned main RAM); A2F_PRO_BANK_UNKNOWN is refused.  Returns
+ * A2F_PRO_SDK_ABSENT without a card. */
 int a2fpga_proactive_bank(a2f_pro_sdk_t *s, uint8_t bank);
 
 /* A2-1889: the streaming counters the card exposes (write counts since

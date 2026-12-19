@@ -106,6 +106,7 @@ static void pro_arm(a2f_proactive_t *p)
     p->drops = 0u;
     p->written = 0u;
     p->latched = 0u;
+    p->epoch++; /* A2-1917: every ARM is observable to a raw reader */
     p->status = A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID;
 }
 
@@ -204,6 +205,7 @@ static int pro_read_reg(const a2f_proactive_t *p, uint8_t idx, uint8_t *out)
     case A2F_PRO_REG_WRITTEN0: *out = (uint8_t)(p->written & 0xFFu); break;
     case A2F_PRO_REG_WRITTEN1: *out = (uint8_t)(p->written >> 8); break;
     case A2F_PRO_REG_LATCH:   *out = p->latched; break;
+    case A2F_PRO_REG_EPOCH:   *out = p->epoch; break;
     default:                  *out = 0u; break;
     }
     return 0;
@@ -421,7 +423,7 @@ int a2f_pro_bus_write(a2f_proactive_t *p, uint16_t addr, uint8_t data,
         /* The snoop cannot stall the CPU: the write is lost and the
          * snapshot is no longer trustworthy.  Fail closed. */
         p->drops++;
-        pro_sticky_fault(p, A2F_PRO_ST_OVERFLOW, p->errcode);
+        pro_sticky_fault(p, A2F_PRO_ST_OVERFLOW, A2F_PRO_ERR_FIFO);
         return A2F_PRO_EV_DROPPED;
     }
     {

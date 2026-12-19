@@ -196,6 +196,7 @@ static void read_result_registers(void)
     rreg(A2F_PRO_REG_WRITTEN0);
     rreg(A2F_PRO_REG_WRITTEN1);
     rreg(A2F_PRO_REG_LATCH);
+    rreg(A2F_PRO_REG_EPOCH);
 }
 
 static void check_query(const char *what)

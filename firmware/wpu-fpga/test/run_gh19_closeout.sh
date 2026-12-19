@@ -95,6 +95,9 @@ for pair in "build/proactive-sdk-guest.elf build/proactive-sdk-guest.bin" \
         layout_note=FAIL; fail=1; }
 done
 echo "gh19-closeout: gate5 size/stack        tools=$tool_note layout=$layout_note"
+if [ "$tool_note" != "PASS" ]; then
+    echo "gh19-closeout: hint: gate5 needs build/bin/maux-llvm -- run 'make tools' first (scripts/check-tool-stack.py)"
+fi
 
 # --- supplementary: a2emu65 vs model on the fail-closed path ----------
 ./build/test_proactive_sdk_emu build/proactive-sdk-guest.bin absent \

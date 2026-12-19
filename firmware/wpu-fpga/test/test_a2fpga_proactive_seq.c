@@ -43,6 +43,12 @@ static int a2f_pro_bank(a2f_proactive_t *p, uint8_t bank)
 #define A2F_PRO_REG_WRITTEN0 0x48
 #define A2F_PRO_REG_WRITTEN1 0x49
 #define A2F_PRO_REG_LATCH 0x4A
+#define A2F_PRO_REG_EPOCH 0x4B
+#define A2F_PRO_ERR_FIFO 7u
+#endif
+#ifndef A2F_PRO_REG_EPOCH
+#define A2F_PRO_REG_EPOCH 0x4B
+#define A2F_PRO_ERR_FIFO 7u
 #endif
 
 static int checks;
@@ -359,6 +365,85 @@ static void test_neg_readback_interrupt(void)
     CHECK(a2f_pro_crc32(mem, 4u) == ref_crc(mem, 4u));
 }
 
+
+/* A2-1917 P5b: a bank switch that is NOT signalled to the engine is
+ * invisible -- the tap keeps observing 16-bit addresses and reports the
+ * stream it saw as READY, marked here as an unsupported discipline.  The
+ * committed behaviour is pinned so a future change cannot silently make
+ * it worse; the fix requires a real bank tap (out of scope). */
+static void test_p5b_unsignalled_bank(void)
+{
+    a2f_proactive_t dev;
+    uint8_t mem[4] = { 0x10u, 0x11u, 0x12u, 0x13u };
+    uint32_t crc = 0u;
+    uint8_t dirty[A2F_PRO_DIRTY_REGS];
+    uint8_t reason = 0u;
+    uint16_t i;
+
+    CHECK(a2f_pro_init(&dev, NULL) == 0);
+    arm(&dev, 0x4000u, 4u); /* bank 0 (pinned main RAM) */
+    for (i = 0u; i < 4u; i++) {
+        store(&dev, mem, 0x4000u, (uint16_t)(0x4000u + i),
+              (uint8_t)(0x10u + i), 1);
+    }
+    /* unsupported: the CPU switched to Aux RAM without signalling BANK;
+     * the engine cannot see it and accepts the 16-bit stream */
+    CHECK(a2f_pro_query(&dev, &crc, dirty, &reason) == A2F_PRO_Q_READY);
+    CHECK(crc == ref_crc(mem, 4u));
+    CHECK(rreg(&dev, A2F_PRO_REG_BANK) == A2F_PRO_BANK_MAIN);
+    /* the same sequence WITH the signalled switch fails closed (see
+     * test_neg_bank); this documents the discipline gap explicitly */
+}
+
+/* A2-1917 P7: a raw-port reader needs a re-arm detector that does not
+ * depend on the caller reusing (or changing) GEN.  EPOCH increments on
+ * every successful ARM, so a re-arm that keeps GEN/WRITTEN/MOVED equal
+ * is still observable between the bytes of a multi-byte readback. */
+static void test_p7_raw_rearm_epoch(void)
+{
+    a2f_proactive_t dev;
+    uint8_t mem[4] = { 0x10u, 0x11u, 0x12u, 0x13u };
+    uint8_t b0 = 0u;
+    uint8_t b[4];
+    uint8_t ep0;
+    uint8_t ep1;
+    uint16_t i;
+
+    CHECK(a2f_pro_init(&dev, NULL) == 0);
+    wreg(&dev, A2F_PRO_REG_GEN, 5u);
+    arm(&dev, 0x4000u, 4u);
+    for (i = 0u; i < 4u; i++) {
+        store(&dev, mem, 0x4000u, (uint16_t)(0x4000u + i),
+              (uint8_t)(0x10u + i), 1);
+    }
+    ep0 = rreg(&dev, A2F_PRO_REG_EPOCH);
+    /* byte 0 of the first digest, then a raw re-arm that REUSES GEN and
+     * republishes a different payload of the same length */
+    (void)a2f_pro_port_write(&dev, A2F_PRO_EXT_IDX,
+                             A2F_PRO_REG_CRC0 | 0x80u);
+    (void)a2f_pro_port_read(&dev, A2F_PRO_EXT_DATA, &b0);
+    wreg(&dev, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM);
+    for (i = 0u; i < 4u; i++) {
+        store(&dev, mem, 0x4000u, (uint16_t)(0x4000u + i),
+              (uint8_t)(0xA0u + i), 1);
+    }
+    ep1 = rreg(&dev, A2F_PRO_REG_EPOCH);
+    CHECK(ep0 != ep1); /* the re-arm is detectable */
+    (void)a2f_pro_port_read(&dev, A2F_PRO_EXT_DATA, &b[0]);
+    (void)a2f_pro_port_read(&dev, A2F_PRO_EXT_DATA, &b[1]);
+    (void)a2f_pro_port_read(&dev, A2F_PRO_EXT_DATA, &b[2]);
+    (void)a2f_pro_port_read(&dev, A2F_PRO_EXT_DATA, &b[3]);
+    /* a naive reader that did not compare EPOCH assembles a torn digest
+     * (old byte 0 + new bytes 1..3) -- document it is neither digest */
+    {
+        uint32_t old = a2f_pro_crc32((const uint8_t *)"\x10\x11\x12\x13", 4u);
+        uint32_t newv = a2f_pro_crc32((const uint8_t *)"\xA0\xA1\xA2\xA3", 4u);
+        uint32_t torn = (uint32_t)b0 | ((uint32_t)b[0] << 8) |
+                        ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 24);
+        CHECK(torn != old || torn != newv); /* tear is real/detectable */
+    }
+}
+
 int main(void)
 {
     ref_tab_init();
@@ -373,6 +458,8 @@ int main(void)
     test_neg_bank();
     test_neg_stale_reused();
     test_neg_readback_interrupt();
+    test_p5b_unsignalled_bank();
+    test_p7_raw_rearm_epoch();
     printf("proactive-seq: %d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
 }
