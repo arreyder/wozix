@@ -7,6 +7,15 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+# A2-2080: every bare mktemp below lands in one scratch root that an EXIT
+# trap removes on PASS, FAIL and signals; ASan/UBSan crashes leave no core.
+ulimit -c 0
+A2_WPUCTL_SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/a2-wpuctl-host.XXXXXX")
+trap 'rm -rf "$A2_WPUCTL_SCRATCH"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+TMPDIR=$A2_WPUCTL_SCRATCH
+export TMPDIR
 
 fail() {
     echo "test-wpuctl-host: FAIL $*" >&2

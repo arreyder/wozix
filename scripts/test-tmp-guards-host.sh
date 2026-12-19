@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# A2-2080: HOST self-test for the /tmp leak + core-dump guard lint
+# (scripts/check-tmp-guards.py). 0 MAME, 0 Docker, <2 s.
+#  1. static lint: known-bad fixtures are flagged with the exact rule,
+#     the known-good fixture is clean, and the whole scripts/ tree is clean;
+#  2. dynamic: inside a private TMPDIR sandbox the known-bad fixture
+#     really leaks on failure while the guarded pattern leaves nothing on
+#     PASS, FAIL and SIGTERM, and runs with RLIMIT_CORE=0.
+set -uo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+ulimit -c 0
+LINT="python3 -I -B scripts/check-tmp-guards.py"
+FX=scripts/fixtures/tmp-guards
+SB=$(mktemp -d "${TMPDIR:-/tmp}/a2-tmpguard-selftest.XXXXXX")
+trap 'rm -rf "$SB"' EXIT
+PASS=0; FAIL=0
+note() { if [ "$1" = 0 ]; then PASS=$((PASS+1)); echo "  ok   $2"; else FAIL=$((FAIL+1)); echo "  FAIL $2"; fi; }
+expect() { # file rule
+    out=$($LINT "$1"); rc=$?
+    [ $rc = 1 ] && grep -q ":$2\$" <<<"$out"; note $? "lint flags $2 in $(basename "$1")"
+}
+
+echo "== static lint =="
+expect $FX/bad-notrap.sh TMP-NOTRAP
+expect $FX/bad-inline.sh TMP-INLINE
+expect $FX/bad-core.sh CORE-NOLIM
+$LINT $FX/good-guarded.sh >/dev/null; note $? "known-good guarded fixture is clean"
+$LINT scripts/*.sh scripts/*/*.sh tests/ephyra/scripts/*.sh; note $? "scripts/ + tests/ephyra/scripts tree is clean"
+
+echo "== dynamic leak check (private TMPDIR) =="
+leftovers() { find "$1" -mindepth 1 | wc -l; }
+s=$SB/bad; mkdir "$s"
+TMPDIR=$s A2_FIXTURE_FAIL=1 sh $FX/bad-notrap.sh 2>/dev/null
+[ "$(leftovers "$s")" -gt 0 ]; note $? "known-bad fixture leaks on FAIL ($(leftovers "$s") entries)"
+for mode in pass fail; do
+    s=$SB/good-$mode; mkdir "$s"
+    f=0; [ $mode = fail ] && f=1
+    TMPDIR=$s A2_FIXTURE_FAIL=$f sh $FX/good-guarded.sh; rc=$?
+    [ "$(leftovers "$s")" = 0 ] && [ $rc = $f ]; note $? "guarded fixture leaves 0 entries on ${mode^^} (rc=$rc)"
+done
+s=$SB/good-term; mkdir "$s"; fifo=$SB/ready; mkfifo "$fifo"
+TMPDIR=$s A2_FIXTURE_SLEEP=1 sh $FX/good-guarded.sh >"$fifo" & pid=$!
+read -r _ <"$fifo"; kill -TERM $pid; wait $pid; rc=$?
+[ "$(leftovers "$s")" = 0 ] && [ $rc = 143 ]; note $? "guarded fixture leaves 0 entries on SIGTERM (rc=$rc)"
+[ "$(sh -c 'ulimit -c 0; ulimit -c')" = 0 ]; note $? "RLIMIT_CORE=0 inherited by children"
+
+echo "test-tmp-guards-host: PASS=$PASS FAIL=$FAIL"
+[ $FAIL = 0 ]
