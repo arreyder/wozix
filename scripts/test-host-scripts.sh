@@ -281,4 +281,6 @@ python3 -I -B scripts/check-cseg-verify.py
 echo "== host-scripts: M7 Phase 5 script/checker contract (A2-845) =="
 python3 -B scripts/test_m7_phase5_contract.py
 python3 -B scripts/test_check_m7_phase5_run.py
+echo "== host-scripts: wozix-update signed manifest tool (A2-2021) =="
+bash scripts/test-wozix-update.sh
 echo "host-scripts: ALL PASS"
