@@ -1,5 +1,5 @@
 //! ROCK Slice 184 `msh_prefix_env_assignment_contract` (A2-1866):
-//! pin A2-1848 (`31b4f250`) -- POSIX `VAR=val cmd` prefixes in
+//! pin A2-1848 (`3e219f48`) -- POSIX `VAR=val cmd` prefixes in
 //! `exec_simple` route external programs through `/bin/env` so the
 //! child alone sees the assignments; builtins/functions (judged on
 //! the unexpanded name) ignore prefixes; pipeline stages spawn
@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const MPA_REV: &str = "ae85af9e";
+pub const MPA_REV: &str = "3e219f48";
 pub const MPA_MSH_SHA: &str = "0a2c15d564637c0929e9e7280e33545d6e2c05199ce992c8926a0feb1f15a98f";
 pub const MPA_TEST_SHA: &str = "522a1eb8bc331821d54beb2ae8c9f0bd0236600957ae0e4e1201ad140f0f4836";
 pub const MPA_SIM_SHA: &str = "ecaa77883809d23001c7cd037adeff2593bede788cc61a3a5dfd2913b6caecc7";

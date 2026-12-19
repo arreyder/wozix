@@ -1,5 +1,5 @@
 //! ROCK Slice 173 `tar_fsck_pkill_cycle_opt_contract` (A2-1815):
-//! pin A2-1809 (`ccdf63b5`) -- fsck indirect-block caches keyed in
+//! pin A2-1809 (`02aa9e49`) -- fsck indirect-block caches keyed in
 //! `zone_buf`/`dir_buf` with invalidation on every other writer and
 //! per-`fsck_run` reset; pkill `strstr` prefilter in name mode and
 //! `pg_name` skip in `-f` mode; tar 4 KiB chunked `read_full`/
@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const TFP_REV: &str = "ae85af9e";
+pub const TFP_REV: &str = "02aa9e49";
 pub const TFP_FSCK_SHA: &str = "43f1b39bf18104f2b7d04811433b1a35b8296c6105acacd82fa1816784dbcb8e";
 pub const TFP_PKILL_SHA: &str = "a6b01c42834920f1437c5b65eae1216626f773a9260e3e77ecf76159e2c8690b";
 pub const TFP_TAR_SHA: &str = "61e61b69ef669ba3b9a19692dad8467b189b87b17ebd4128e42c4058e78e46f1";

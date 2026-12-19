@@ -1,5 +1,5 @@
 //! ROCK Slice 182 `ls_multicol_fast_stat_contract` (A2-1853): pin
-//! A2-1841 (`5bba68de`) -- `lsx` POSIX multi-column layout when
+//! A2-1841 (`5024c522`) -- `lsx` POSIX multi-column layout when
 //! `isatty(1)` and neither `-l` nor `-1` is set (`$COLUMNS`, 80
 //! default, `-C` forces columns, visible width ignoring ANSI SGR),
 //! the `d_type`/`d_ptype` zero-`lstat` fast path on plain `ls`, and
@@ -10,12 +10,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const LMC_REV: &str = "ae85af9e";
+pub const LMC_REV: &str = "5024c522";
 pub const LMC_CORE_SHA: &str = "3d209d5c68a6afd7f0d6f404c001d1ac87506e245a030c8a5091bc43417d0909";
 pub const LMC_LSX_SHA: &str = "40c457e4be23db84eaa1bfccb841f22cbec178441957c93bf9e047571734723e";
 pub const LMC_HOST_TEST_SHA: &str = "500fec096d89aa754b15b2d2e2b9b024e4bc53bd30a2f53de4f0eaadf6ceae38";
-pub const LMC_PY_SHA: &str = "af311e5a474d1cd54e11fc289977d617af8da2266f6965c529cc7269f227d1ba";
-pub const LMC_MAME_SHA: &str = "59974c30cad302cac4baf3f6c65b92b66875be48f15d523a920b299c9b72bb15";
+pub const LMC_PY_SHA: &str = "b5c04e44e43f19f7dcfb774e6fc87b6a2cf000a69fc46943f2c6f7dcdb6b0382";
+pub const LMC_MAME_SHA: &str = "817f8a35ab8b3d65c261cd50fd6d0979b67f4ff24f38507dcba43926579e8d9e";
 pub const LMC_MSH_SHA: &str = "793a311337b1d36a3296d6a0d471ebf8cc12e447a8d9a550fcceb53419d21fe2";
 
 const REL_CORE: &str = "apps/maux/lsx_core.h";

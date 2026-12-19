@@ -1,5 +1,5 @@
 //! ROCK Slice 181 `cogs_sha256_frame_cap_contract` (A2-1849): pin
-//! A2-1832 (`75ad7940`, GH14) -- the HASH $30 one-shot frame cap
+//! A2-1832 (`2b6367b1`, GH14) -- the HASH $30 one-shot frame cap
 //! (2,045 B = 2,048 payload minus 3-byte algo+len header), the
 //! `cogs_aq_submit` FRAME_MAX-3 bound that prevents the 3-byte
 //! buffer overflow, zero-copy `cogs_aq_hash_frame`, the
@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const CSF_REV: &str = "ae85af9e";
+pub const CSF_REV: &str = "2b6367b1";
 pub const CSF_SHA_C: &str = "2425c8d8ef8d07d1a9cad719c18c22672b8b29af7fa906eb3c69336ef3a8cf13";
 pub const CSF_SHA_H: &str = "ee570a54f26f89795a333d2691385cf000ac4489cd27415b01b0c056759f83b8";
 pub const CSF_COGS_H: &str = "b5789fcaab186b41d97dc207af6f2ca3cae02774c9163ca442ce8eea52a45e1f";

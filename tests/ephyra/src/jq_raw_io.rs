@@ -1,7 +1,7 @@
 //! ROCK Slice 168 `jq_raw_io_no_stdio_contract` (A2-1793): pin A2-1785
 //! (`1f055cd4`) -- `jq`'s stdio -> raw-I/O conversion, the change that
 //! unwrapped `__heap_default_limit` and unblocked the A2-1781 MAME
-//! qualification of `b72c5242`.
+//! qualification of `562a60c7`.
 //!
 //! Per-key observables: the probe-one-past read boundary (`<= JQ_IN_MAX`
 //! accepted, `> JQ_IN_MAX` rejected, one read past the limit so a
@@ -24,7 +24,7 @@ pub const JQR_REV: &str = "ae85af9e";
 pub const JQR_JQ_SHA: &str = "0cf9d2a99dc50e9c341dcf8a53494621341987d5dd6fe7e24452cc84eee8b7aa";
 pub const JQR_CORE_SHA: &str = "9dd672d3f2f81419ad1c75e8b2e7e413de1c88350a91fbe874de2f434f512168";
 pub const JQR_STACK_SHA: &str = "314ff890b50ab51b97df856d82236eab3abea25a0ace27b3330a04f223a63517";
-pub const JQR_EQ_SHA: &str = "c5fa5c94d901efc76f72546509aa21626f1c8cfde2037def045f3d83680367bd";
+pub const JQR_EQ_SHA: &str = "8e6a1c9b90489b9e8a3a26c6d2f69c8a768220c1384c2f8bd02abccff5faee13";
 pub const JQR_HOST_SHA: &str = "29254788e2048e9a8bd440e30604760797a0f026f61e4f5de4f805231efffd23";
 pub const JQR_SMOKE_SHA: &str = "36cfce3ac95fc02cec62e9915ec823a7d64d8a48d14a5e8809c9482bcbbef4d0";
 pub const JQR_PROBE_SHA: &str = "15a1ed4603596454df7a0825e50eddee4ec325f767d7f5a999e5d40516eef10c";

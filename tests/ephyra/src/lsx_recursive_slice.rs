@@ -1,5 +1,5 @@
 //! ROCK Slice 185 `lsx_recursive_slice_contract` (A2-1866): pin
-//! A2-1857 (`a900db9a`) -- the `list_dir(path, depth, base)`
+//! A2-1857 (`2f2d95d2`) -- the `list_dir(path, depth, base)`
 //! recursion invariant: `names[]`/`cells[]` are one shared store
 //! sliced by absolute `base` across the recursion chain so a nested
 //! listing can never clobber an outer level's pending siblings
@@ -11,12 +11,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const LXR_REV: &str = "ae85af9e";
+pub const LXR_REV: &str = "2f2d95d2";
 pub const LXR_LSX_SHA: &str = "608ae9392e389da1bd72f2506a28aff3862444fd2075f64aaa3a28845c6e6829";
 pub const LXR_CORE_SHA: &str = "3d209d5c68a6afd7f0d6f404c001d1ac87506e245a030c8a5091bc43417d0909";
 pub const LXR_HOST_TEST_SHA: &str = "500fec096d89aa754b15b2d2e2b9b024e4bc53bd30a2f53de4f0eaadf6ceae38";
 pub const LXR_PLAYBOOK_SHA: &str = "090bb6c2c36dccc7123fbba9761f2a33f81c99ae1224ca470a022184ee44af59";
-pub const LXR_PY_SHA: &str = "57c000dc4e809320e8c92ec06f4fd1a39b0f62f6b5cee865e568e50ab8d9ba9e";
+pub const LXR_PY_SHA: &str = "12819808948fccd54563283d3ddf70feef5a8faff362cdecc730bdc8695ae1ca";
 
 const REL_LSX: &str = "apps/maux/lsx.c";
 const REL_CORE: &str = "apps/maux/lsx_core.h";

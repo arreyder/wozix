@@ -202,7 +202,7 @@ pub fn assert_kstat_case(case: &KstatCase, mutate: bool) {
     require(r.checks.mask_parity, "kstat:mask_parity", "op-2 mask != case table in kernel bit order");
     require(r.checks.count_popcount, "kstat:count_popcount", "op-2 count != popcount(mask)");
     require(r.checks.reserved_zero, "kstat:reserved_zero", "op-2 reserved byte nonzero");
-    require(r.checks.op3_inval, "kstat:op3_inval", "op 3 did not report ERR_INVAL");
+    require(r.checks.unknown_op_inval, "kstat:unknown_op_inval", "unknown op did not report ERR_INVAL");
     require(r.checks.irq_result, "kstat:irq_result", "IRQ run op-2 result != baseline");
     require(r.checks.irq_ramrd_main, "kstat:irq_ramrd_main", "IRQ handler observed RAMRD aux");
     require(

@@ -5,7 +5,7 @@
 //!
 //! One harness run drives the real flat `KSTAT_SYSCALL` handler: op 1 over
 //! all 48 slots (the PRC_PSTAT read path), one op 2 (`KST_MASK_K` in the
-//! KSEG), and the op-3 error tail. Fixture annex state bytes live in aux
+//! KSEG), and the unknown-op error tail. Fixture annex state bytes live in aux
 //! bank 0 at `$0800 + 16*pid + PCB_STATE`; both paths write their records
 //! into aux0 buffers, and the Rust oracle checks bit-for-bit parity against
 //! the case table plus the kernel's shift-loop mask order.
@@ -147,8 +147,8 @@ pub(crate) fn kstat_symbols(arts: &KstatArtifacts) -> Result<KstatSymbols, Strin
 }
 
 /// Harness, port of `check-direct-kstat-mask.py`: 48 op-1 calls (parms
-/// advance 4 bytes each), one op 2, one op 3; the op-2/op-3 runs use the
-/// last parm block. RES+2/RES+3 are the loop counters (the handler's ABI
+/// advance 4 bytes each), one op 2, and one invalid op 4.
+/// RES+2/RES+3 are the loop counters (the handler's ABI
 /// leaves A/X/Y to the callee), RES+16/RES+17 count IRQs and RAMRD-aux
 /// observations.
 const HARNESS: &str = r#"
@@ -202,7 +202,7 @@ start:  sei
         cli
         jsr KSTAT_SYSCALL
         sei
-        lda #<(PARMS+4*49)      ; op 3 parm block: the ERR_INVAL tail
+        lda #<(PARMS+4*49)      ; op 4 parm block: the ERR_INVAL tail
         sta K_PARMLO
         lda #>(PARMS+4*49)
         sta K_PARMHI
@@ -364,8 +364,8 @@ pub struct KstatChecks {
     pub count_popcount: bool,
     /// reserved byte is zero.
     pub reserved_zero: bool,
-    /// op 3 reports ERR_INVAL through K_RESULT_ERR.
-    pub op3_inval: bool,
+    /// Unknown op 4 reports ERR_INVAL through K_RESULT_ERR.
+    pub unknown_op_inval: bool,
     /// The IRQ run's op-2 result equals the uninterrupted baseline.
     pub irq_result: bool,
     /// The IRQ handler never observed RAMRD aux.
@@ -452,14 +452,17 @@ pub fn run_kstat(case: &KstatCase, mutate: bool) -> Result<KstatResult, String> 
         arts.kseg.clone()
     };
 
-    // Parms: op-1 blocks, op-2 block, op-3 block.
+    // Parms: op-1 blocks, op-2 block, unknown-op block.
     let mut parms = Vec::new();
     for slot in 0..48u16 {
         let dest = 0x1000 + 12 * slot;
         parms.extend([1, slot as u8, (dest & 0xFF) as u8, (dest >> 8) as u8]);
     }
     parms.extend([2, 0, 0x00, 0x13]); // op 2 -> aux0:$1300
-    parms.extend([3, 0, 0x00, 0x13]); // op 3
+    // A2-1384 assigned op 3 to the hardware capability map.
+    // Use the same unknown op as check-direct-kstat-mask.py and a
+    // separate destination so a future opcode cannot overwrite the mask.
+    parms.extend([4, 0, 0x10, 0x13]); // unknown op
     let f_parms = tmp.write("parms", &parms)?;
 
     // Fixture annex: pid + state at the 16-byte stride.
@@ -539,7 +542,7 @@ pub fn run_kstat(case: &KstatCase, mutate: bool) -> Result<KstatResult, String> 
         mask_parity: got_mask == want,
         count_popcount: got_count as u32 == want_count,
         reserved_zero: deciding.get(7).copied() == Some(0),
-        op3_inval: base.res.get(1).copied() == Some(1),
+        unknown_op_inval: base.res.get(1).copied() == Some(1),
         irq_result: irq_run
             .as_ref()
             .map_or(true, |r| r.op2.get(0..6) == base.op2.get(0..6)),
@@ -553,7 +556,7 @@ pub fn run_kstat(case: &KstatCase, mutate: bool) -> Result<KstatResult, String> 
         ("mask_parity", checks.mask_parity),
         ("count_popcount", checks.count_popcount),
         ("reserved_zero", checks.reserved_zero),
-        ("op3_inval", checks.op3_inval),
+        ("unknown_op_inval", checks.unknown_op_inval),
         ("irq_result", checks.irq_result),
         ("irq_ramrd_main", checks.irq_ramrd_main),
     ];

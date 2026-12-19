@@ -100,7 +100,7 @@ pub fn cc65_bin() -> Result<PathBuf, String> {
 const B1_SYMBOLS: &[&str] = &[
     "B1_CALL", "B1_FDSTAT", "B1_DUP2", "B1_DUP2_SET", "K_CURBANK", "K_CURPID", "K_PARMLO",
     "K_PARMHI", "K_RESULT", "K_RESULT_ERR", "P_TMP", "P_TMP2", "P_FD", "P_OBJ", "K_CLSERR",
-    "OFT_TYPE", "OFT_REFCNT", "CPILC_SRC", "CPILC_SRC_END", "P_COUNT", "P_PID", "K_CPY_PROC", "K_CPY_MAIN",
+    "OFT_TYPE", "OFT_PIPE", "OFT_REFCNT", "CPILC_SRC", "CPILC_SRC_END", "P_COUNT", "P_PID", "K_CPY_PROC", "K_CPY_MAIN",
     "K_CPY_LEN", "K_CPY_ERR",
 ];
 
@@ -123,6 +123,18 @@ pub(crate) fn bank1_symbols(arts: &Bank1Artifacts) -> Result<Bank1Symbols, Strin
             let mut map = BTreeMap::new();
             for name in B1_SYMBOLS {
                 map.insert(*name, parse_equ(&text, name)?);
+            }
+            // The A2-1381 ABI adds PTY-specific FDSTAT return values.
+            // Older pinned kernels have neither device constant.
+            let ptym = parse_equ(&text, "FD_PTYM0");
+            let ptys = parse_equ(&text, "FD_PTYS0");
+            match (ptym, ptys) {
+                (Ok(master), Ok(slave)) => {
+                    map.insert("FD_PTYM0", master);
+                    map.insert("FD_PTYS0", slave);
+                }
+                (Err(_), Err(_)) => (),
+                _ => return Err("incomplete FDSTAT PTY device constants".into()),
             }
             let syms = Bank1Symbols { map };
             // Same layout assertion as the Python gate.
@@ -182,6 +194,7 @@ start:  sei
         sta K_PARMHI
         lda $0402               ; per-case OFT type byte (main:$0402)
         sta OFT_TYPE+2          ; fd 1 -> OFT 2
+        stz OFT_PIPE+2          ; model PTY pair 0 explicitly
 
 ; 1: fdstat from bank 1
         bit BANK1
@@ -616,15 +629,22 @@ pub fn run_b1(case: &B1Case, mutate: bool) -> Result<B1Result, String> {
     let fin = irq_run.as_ref().unwrap_or(&base);
     let res = &deciding;
     let get = |i: usize| res.get(i).copied().unwrap_or(0xFF);
+    // A2-1381 maps PTY master/slave OFT tags 7/8 to the encoded device
+    // handle (pair 0 in this fixture); other OFT tags are returned as-is.
+    let expected_fdstat = match case.oft_type {
+        7 => syms.map.get("FD_PTYM0").map(|&v| v as u8).unwrap_or(7),
+        8 => syms.map.get("FD_PTYS0").map(|&v| v as u8).unwrap_or(8),
+        other => other,
+    };
     let checks = B1Checks {
-        fdstat_result: get(0) == case.oft_type && get(1) == 0,
+        fdstat_result: get(0) == expected_fdstat && get(1) == 0,
         bank1_restore: get(2) == 0,
-        fdstat_bank2_result: get(3) == case.oft_type,
+        fdstat_bank2_result: get(3) == expected_fdstat,
         bank2_restore: get(4) == 0x80,
         dup2_result: get(5) == 0xE1 && get(6) == 1,
         dup2_bank_restore: get(7) == 0,
         dup2set_col: fin.col0 == 0x80,
-        irq_window_ok: get(8) == case.oft_type
+        irq_window_ok: get(8) == expected_fdstat
             && get(9) == 0
             && res.get(10) == base.res.get(10)
             && fin.zp == base.zp
