@@ -43,6 +43,8 @@
 //   pmr -> predictor_masked_replay_contract (A2-1853)
 //   mpa -> msh_prefix_env_assignment_contract (A2-1866)
 //   lxr -> lsx_recursive_slice_contract (A2-1866)
+//   cdc -> wpu_cdc_frame_link_contract (A2-1880)
+//   pes -> predictor_prime_eval_split_contract (A2-1880)
 //   wsa -> wpu_slot_addr_abi_contract (A2-1838)
 //   frp -> fpga_rw_polarity_observability_contract (A2-1838)
 // --------------------------------------------------------------------------
@@ -28176,3 +28178,150 @@ fn mutate_lxr(c: &LxrCase, g: &mut Source) -> LxrCase {
 }
 pub fn lxr_gen() -> impl ephyra::Gen<Value = LxrCase> { gen_lxr.with_shrink(shrink_lxr).with_mutate(mutate_lxr).boxed() }
 pub fn lxr_shrink_candidates(c: &LxrCase) -> Vec<LxrCase> { let mut v = Vec::new(); let _ = shrink_lxr(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const CDC_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl CdcInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcCase { pub inputs: Vec<CdcInput> }
+impl CdcCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > CDC_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 4,
+                1 => i.p0 <= 4,
+                2 => i.p0 <= 2,
+                3 => i.p0 <= 0,
+                4 => i.p0 <= 1,
+                5 => i.p0 <= 1,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn cdc_witness_inputs() -> Vec<CdcInput> {
+    let mut v = Vec::new();
+    for p0 in 0..5u32 { v.push(CdcInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..5u32 { v.push(CdcInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(CdcInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..1u32 { v.push(CdcInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(CdcInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(CdcInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(CdcInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn cdc_input(g: &mut Source) -> CdcInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 | 1 => CdcInput::new(k, g.int(0u32..=4), 0, 0, 0),
+        2 => CdcInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => CdcInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_cdc(g: &mut Source) -> CdcCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = cdc_witness_inputs(); } else {
+        let n = g.int(1u32..=CDC_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(cdc_input(g)); }
+    }
+    inputs.truncate(CDC_MAX_INPUTS);
+    let c = CdcCase { inputs };
+    if c.in_support() { c } else { CdcCase { inputs: cdc_witness_inputs() } }
+}
+fn shrink_cdc(c: &CdcCase, visitor: &mut dyn FnMut(CdcCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: CdcCase, visitor: &mut dyn FnMut(CdcCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_cdc(c: &CdcCase, g: &mut Source) -> CdcCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = cdc_input(g); }
+    else if m.inputs.len() < CDC_MAX_INPUTS { m.inputs.push(cdc_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn cdc_gen() -> impl ephyra::Gen<Value = CdcCase> { gen_cdc.with_shrink(shrink_cdc).with_mutate(mutate_cdc).boxed() }
+pub fn cdc_shrink_candidates(c: &CdcCase) -> Vec<CdcCase> { let mut v = Vec::new(); let _ = shrink_cdc(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+pub const PES_MAX_INPUTS: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PesInput { pub kind: u8, pub p0: u32, pub p1: u32, pub p2: u32, pub p3: u32 }
+impl PesInput { fn new(kind: u8, p0: u32, p1: u32, p2: u32, p3: u32) -> Self { Self { kind, p0, p1, p2, p3 } } }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PesCase { pub inputs: Vec<PesInput> }
+impl PesCase {
+    pub fn in_support(&self) -> bool {
+        if self.inputs.is_empty() || self.inputs.len() > PES_MAX_INPUTS { return false; }
+        for i in &self.inputs {
+            let ok = match i.kind {
+                0 => i.p0 <= 2,
+                1 => i.p0 <= 2,
+                2 => i.p0 <= 2,
+                3 => i.p0 <= 1,
+                4 => i.p0 <= 1,
+                5 => i.p0 <= 2,
+                6 => i.p0 <= 1,
+                _ => return false,
+            };
+            if !ok || i.p1 != 0 || i.p2 != 0 || i.p3 != 0 { return false; }
+        }
+        true
+    }
+    pub fn size(&self) -> u64 { self.inputs.len() as u64 * 2 + self.inputs.iter().map(|i| 1 + i.p0 as u64).sum::<u64>() }
+}
+pub fn pes_witness_inputs() -> Vec<PesInput> {
+    let mut v = Vec::new();
+    for p0 in 0..3u32 { v.push(PesInput::new(0, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(PesInput::new(1, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(PesInput::new(2, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(PesInput::new(3, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(PesInput::new(4, p0, 0, 0, 0)); }
+    for p0 in 0..3u32 { v.push(PesInput::new(5, p0, 0, 0, 0)); }
+    for p0 in 0..2u32 { v.push(PesInput::new(6, p0, 0, 0, 0)); }
+    v
+}
+fn pes_input(g: &mut Source) -> PesInput {
+    let k = g.int(0u32..7) as u8;
+    match k {
+        0 | 1 | 2 | 5 => PesInput::new(k, g.int(0u32..=2), 0, 0, 0),
+        _ => PesInput::new(k, g.int(0u32..=1), 0, 0, 0),
+    }
+}
+fn gen_pes(g: &mut Source) -> PesCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 { inputs = pes_witness_inputs(); } else {
+        let n = g.int(1u32..=PES_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(pes_input(g)); }
+    }
+    inputs.truncate(PES_MAX_INPUTS);
+    let c = PesCase { inputs };
+    if c.in_support() { c } else { PesCase { inputs: pes_witness_inputs() } }
+}
+fn shrink_pes(c: &PesCase, visitor: &mut dyn FnMut(PesCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: PesCase, visitor: &mut dyn FnMut(PesCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 { for idx in 0..c.inputs.len() { let mut cand = c.clone(); cand.inputs.remove(idx); if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } } }
+    for idx in 0..c.inputs.len() { if c.inputs[idx].p0 == 0 { continue; } let mut cand = c.clone(); cand.inputs[idx].p0 = 0; if emit(cand, visitor).is_break() { return ControlFlow::Break(()); } }
+    ControlFlow::Continue(())
+}
+fn mutate_pes(c: &PesCase, g: &mut Source) -> PesCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 { let i = g.int(0usize..m.inputs.len()); m.inputs[i] = pes_input(g); }
+    else if m.inputs.len() < PES_MAX_INPUTS { m.inputs.push(pes_input(g)); }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn pes_gen() -> impl ephyra::Gen<Value = PesCase> { gen_pes.with_shrink(shrink_pes).with_mutate(mutate_pes).boxed() }
+pub fn pes_shrink_candidates(c: &PesCase) -> Vec<PesCase> { let mut v = Vec::new(); let _ = shrink_pes(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

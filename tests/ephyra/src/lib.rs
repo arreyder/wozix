@@ -195,3 +195,5 @@ pub mod ls_multicol_fast_stat;
 pub mod predictor_masked_replay;
 pub mod msh_prefix_env_assignment;
 pub mod lsx_recursive_slice;
+pub mod wpu_cdc_frame_link;
+pub mod predictor_prime_eval_split;

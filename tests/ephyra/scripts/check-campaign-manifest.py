@@ -85,6 +85,7 @@ REQUIRED_SLICES = ("copy", "bank1", "b1c", "kstat", "diff", "proc", "vfs",
                      "fpga_observability_polarity_contract", "cogs_sha256_frame_cap_contract",
                      "ls_multicol_fast_stat_contract", "predictor_masked_replay_contract",
                      "msh_prefix_env_assignment_contract", "lsx_recursive_slice_contract",
+                     "wpu_cdc_frame_link_contract", "predictor_prime_eval_split_contract",
                      "time_cmd_and_offload_switch_contract", "wpu_mmio_and_svc_offload_contract",
                      "a2mux_phase5_lc_reload_and_margin_contract")
 
