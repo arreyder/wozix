@@ -37,15 +37,33 @@ class FakeApple:
         self.drop = dict(drop or {})            # seq -> answers to swallow
         self.starts, self.data, self.got = [], {}, []
         self.start, self.expect = None, 0
+        # A2-2046: the largest DATA burst the host ever saw in one quiet window.  This is
+        # the host-side evidence of pipelining: stop-and-wait can only ever deliver one
+        # datagram per burst, a window delivers up to `window` of them at once.  Unlike
+        # the tool's `waits` (a poll-drain count), it does not depend on how the tool's
+        # process happens to be scheduled against the host's send loop.
+        self.burst_max = 0
         self.stop = False
         self.replies, self.lock = [], threading.Lock()
         self.thread = threading.Thread(target=self.serve, daemon=True)
-        self.flusher = threading.Thread(target=self.flush, daemon=True)
+        # A2-2046: the answer timer only exists for tests that need a modeled round trip
+        # (`rtt`); the default path answers in the receive thread.  The old 0.5 ms flush
+        # timer made `waits` a function of host scheduling, so a loaded machine inflated
+        # the windowed wait count past the pipelining bound.
+        self.flusher = (threading.Thread(target=self.flush, daemon=True)
+                        if rtt > 0 else None)
         self.thread.start()
-        self.flusher.start()
+        if self.flusher:
+            self.flusher.start()
 
     def reply(self, kind, seq, body, to):
         data = a2flash.frame(kind, seq, body)
+        if self.rtt <= 0:
+            try:
+                self.sock.sendto(data, to)
+            except OSError:
+                return
+            return
         with self.lock:
             heapq.heappush(self.replies, (time.monotonic() + self.rtt, data, to))
 
@@ -70,35 +88,56 @@ class FakeApple:
                 continue
             except OSError:
                 return
-            got = a2flash.parse(raw)
-            if got is None:
-                continue
-            kind, seq, body = got
-            self.got.append((kind, seq))
-            if kind == 'S':
-                start = struct.unpack('<BBHH', body)
-                self.starts.append(start)
-                if self.refuse_nocrc and start[1] & a2flash.FL_NOCRC:
-                    self.reply('E', 0, bytes((1, 0, 0, 0)), to)     # bad request
-                else:
-                    self.start = start
-                    blocks = start[3]
-                    self.reply('A', 0, bytes((0, blocks & 255, (blocks >> 8) & 255, 0)), to)
-            elif kind == 'D':
-                if self.drop.get(seq, 0):
-                    self.drop[seq] -= 1
-                    continue
-                if seq == self.expect:
-                    self.data[seq] = body
-                    self.expect += 1
-                    self.reply('A', seq, b'', to)
-                elif seq < self.expect:
-                    self.reply('A', seq, b'', to)                    # already written
-                else:
-                    self.reply('E', seq, bytes((6, 0, self.expect & 255, self.expect >> 8)), to)
-            elif kind == 'F' and self.start:
-                n = min(self.expect * 2, self.start[3])
-                self.reply('A', seq, bytes((0, n & 255, n >> 8)), to)
+            # A2-2046: give the rest of a window burst a 2 ms quiet period to land, then
+            # answer the whole batch.  The gap between datagrams of one burst is
+            # microseconds, so this collects the window (and rejects the load-dependent
+            # fragmentation that used to inflate the windowed wait count).
+            raw_batch = [(raw, to)]
+            while True:
+                self.sock.settimeout(0.002)
+                try:
+                    raw_batch.append(self.sock.recvfrom(2048))
+                except (socket.timeout, BlockingIOError):
+                    break
+                except OSError:
+                    return
+            self.sock.settimeout(0.05)
+            parsed = [a2flash.parse(r) for r, _ in raw_batch]
+            self.burst_max = max(self.burst_max,
+                                 sum(1 for g in parsed if g and g[0] == 'D'))
+            for raw, to in raw_batch:
+                self.handle(raw, to)
+
+    def handle(self, raw, to):
+        got = a2flash.parse(raw)
+        if got is None:
+            return
+        kind, seq, body = got
+        self.got.append((kind, seq))
+        if kind == 'S':
+            start = struct.unpack('<BBHH', body)
+            self.starts.append(start)
+            if self.refuse_nocrc and start[1] & a2flash.FL_NOCRC:
+                self.reply('E', 0, bytes((1, 0, 0, 0)), to)         # bad request
+            else:
+                self.start = start
+                blocks = start[3]
+                self.reply('A', 0, bytes((0, blocks & 255, (blocks >> 8) & 255, 0)), to)
+        elif kind == 'D':
+            if self.drop.get(seq, 0):
+                self.drop[seq] -= 1
+                return                                              # swallowed
+            if seq == self.expect:
+                self.data[seq] = body
+                self.expect += 1
+                self.reply('A', seq, b'', to)
+            elif seq < self.expect:
+                self.reply('A', seq, b'', to)                        # already written
+            else:
+                self.reply('E', seq, bytes((6, 0, self.expect & 255, self.expect >> 8)), to)
+        elif kind == 'F' and self.start:
+            n = min(self.expect * 2, self.start[3])
+            self.reply('A', seq, bytes((0, n & 255, n >> 8)), to)
 
     def image(self):
         return b''.join(self.data[i] for i in range(self.expect))
@@ -106,7 +145,8 @@ class FakeApple:
     def close(self):
         self.stop = True
         self.thread.join(2)
-        self.flusher.join(2)
+        if self.flusher:
+            self.flusher.join(2)
         self.sock.close()
 
 
@@ -164,7 +204,10 @@ class Fast(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assert_identical(path, out)
         self.assertEqual(int(self.stats(out)['window']), 8)
-        self.assertLessEqual(int(self.stats(out)['waits']), 12)     # 32 datagrams, not 32 waits
+        self.assertEqual(int(self.stats(out)['resent']), 0)        # clean link, no retransmits
+        # A2-2046: a whole window has to be in flight at once.  Measured on the host so a
+        # loaded machine cannot turn the assertion into a scheduler test ("waits" did).
+        self.assertGreaterEqual(self.apple.burst_max, 8)
 
     def test_window_32_is_byte_identical(self):
         path = self.image(96)
@@ -216,20 +259,33 @@ class Fast(unittest.TestCase):
     def test_stats_counts_round_trips(self):
         path = self.image(64)                       # 32 datagrams
         _, one, _, _ = self.run_tool(['--unit', '2', '--stats', path])
+        one_burst = self.apple.burst_max
         _, win, _, _ = self.run_tool(['--unit', '2', '--window', '16', '--stats', path])
-        self.assertEqual(int(self.stats(one)['waits']), 33)         # 32 D + 1 finish
-        self.assertLessEqual(int(self.stats(win)['waits']), 18)
-        self.assertLess(int(self.stats(win)['waits']), int(self.stats(one)['waits']))
+        one_s, win_s = self.stats(one), self.stats(win)
+        # Stop-and-wait spends one round trip on every datagram, and can never have more
+        # than one DATA datagram in flight.
+        self.assertEqual(int(one_s['waits']), 33)                   # 32 D + 1 finish
+        self.assertEqual(one_burst, 1)
+        # The window moves the same datagrams with no retransmits, and the host must have
+        # seen a whole window of them at once: the pipelining proof is host-side, so it
+        # survives host load (a2flash.py's `waits` is a poll-drain count and is not).
+        self.assertEqual(int(win_s['sent']), int(one_s['sent']))
+        self.assertEqual(int(win_s['resent']), 0)
+        self.assertGreaterEqual(self.apple.burst_max, 16)
+        self.assertLess(int(win_s['waits']), 33)
 
     def test_window_cuts_measured_round_trip_time(self):
         # 128 KiB = 128 datagrams; 4 ms of network each way, answers delivered on a timer.
+        # A2-2046: window 32 (the protocol maximum) keeps the comparison to four network
+        # rounds, so per-round host scheduling under load cannot dominate the fixed 4 ms
+        # of modeled latency; the structural speedup is ~32x, the floor stays meaningful.
         path = self.image(256)
         rc, out, err, slow = self.run_tool(['--unit', '2', path], rtt=0.004)
         self.assertEqual(rc, 0, out + err)
-        rc, out, err, fast = self.run_tool(['--unit', '2', '--window', '16', path], rtt=0.004)
+        rc, out, err, fast = self.run_tool(['--unit', '2', '--window', '32', path], rtt=0.004)
         self.assertEqual(rc, 0, out + err)
         self.assert_identical(path, out)
-        print('  round trip 4 ms, 128 KiB: window 1 %.3f s, window 16 %.3f s (%.1fx)'
+        print('  round trip 4 ms, 128 KiB: window 1 %.3f s, window 32 %.3f s (%.1fx)'
               % (slow, fast, slow / fast))
         self.assertGreater(slow, fast * 5)
 
