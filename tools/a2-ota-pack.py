@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""a2-ota-pack -- signed A/B OTA bundle pack/verify (A2-2106).
+
+Thin HOST entry point over the canonical implementation in
+``wozix-sysupdate.py`` (manifest/2, Ed25519 via ``openssl pkeyutl
+-rawin``, everything else Python stdlib).  This wrapper adds only the
+*bundle* concept: a directory holding ``manifest.json`` plus the
+payload as ``image.hdv``.  All signing, hashing, schema, slot-binding
+and rollback rules live in ``wozix-sysupdate.py`` and in
+``docs/architecture/wozix-ota-ab.md`` / ``wozix-sysupdate-ab.md``;
+nothing cryptographic is reimplemented here, so the two tools can
+never disagree about what is valid.
+
+    a2-ota-pack.py keygen     --out-key release.pem --out-pub release.pub
+    a2-ota-pack.py pack       --image wozix.hdv --slot B --commit <40-hex>
+                              --source-date-epoch N --rollback-index N
+                              --signing-key release.pem [--version V]
+                              --out m.json [--bundle-dir DIR]
+    a2-ota-pack.py verify     (--manifest m.json --image wozix.hdv
+                               | --bundle-dir DIR)
+                              --slot B --pubkey release.pub [--bcb bcb.bin]
+    a2-ota-pack.py bcb-init|bcb-show|bcb-stage|bcb-boot|bcb-commit ...
+
+Exit: 0 ok, 1 refused / verification failed, 2 usage (see sysupdate).
+HOST only: never opens a card, serial device or emulator.
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "wozix-sysupdate.py")
+BUNDLE_MANIFEST = "manifest.json"
+BUNDLE_IMAGE = "image.hdv"
+PASSTHROUGH = {"keygen", "bcb-init", "bcb-show", "bcb-stage", "bcb-boot", "bcb-commit"}
+
+
+def run_sysupdate(args):
+    """Run the canonical tool with *args*; return its exit code."""
+    p = subprocess.run([sys.executable, TOOL] + args)
+    return p.returncode
+
+
+def _pop_value(args, flag):
+    """Remove ``flag value`` from args; return value or None."""
+    if flag in args:
+        i = args.index(flag)
+        if i + 1 >= len(args):
+            print("a2-ota-pack: %s needs a value" % flag, file=sys.stderr)
+            raise SystemExit(2)
+        value = args[i + 1]
+        del args[i:i + 2]
+        return value
+    return None
+
+
+def do_pack(args):
+    bundle = _pop_value(args, "--bundle-dir")
+    rc = run_sysupdate(["pack"] + args)
+    if rc != 0:
+        return rc
+    if bundle:
+        out = _pop_value(args, "--out")
+        image = _pop_value(list(args), "--image")  # read-only peek
+        if not out:
+            print("a2-ota-pack: --bundle-dir requires --out MANIFEST", file=sys.stderr)
+            return 2
+        os.makedirs(bundle, exist_ok=True)
+        shutil.copyfile(out, os.path.join(bundle, BUNDLE_MANIFEST))
+        shutil.copyfile(image, os.path.join(bundle, BUNDLE_IMAGE))
+        print("bundle: %s (%s + %s)" % (bundle, BUNDLE_MANIFEST, BUNDLE_IMAGE))
+    return 0
+
+
+def do_verify(args):
+    bundle = _pop_value(args, "--bundle-dir")
+    if bundle:
+        if "--manifest" in args or "--image" in args:
+            print("a2-ota-pack: --bundle-dir replaces --manifest/--image", file=sys.stderr)
+            return 2
+        args += ["--manifest", os.path.join(bundle, BUNDLE_MANIFEST),
+                 "--image", os.path.join(bundle, BUNDLE_IMAGE)]
+    return run_sysupdate(["verify"] + args)
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    cmd, args = argv[0], argv[1:]
+    if cmd == "pack":
+        return do_pack(args)
+    if cmd == "verify":
+        return do_verify(args)
+    if cmd in PASSTHROUGH:
+        return run_sysupdate([cmd] + args)
+    print("a2-ota-pack: unknown command %r (pack|verify|keygen|bcb-*)" % cmd,
+          file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

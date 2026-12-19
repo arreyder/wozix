@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Pure-HOST tests for tools/a2-ota-pack.py (A2-2106).
+
+Drives the wrapper CLI (which delegates to wozix-sysupdate.py) over
+seeded keys and a deterministic 16 MiB payload: valid bundle,
+tampering, truncation, wrong/attacker keys, wrong slot, and the BCB
+rollback lifecycle. No card, serial device or emulator is touched.
+Exit 0 iff every check passes.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "a2-ota-pack.py")
+SIZE = 16_777_216
+COMMIT = "1234567890abcdef1234567890abcdef12345678"
+
+fails = []
+
+
+def run(args):
+    p = subprocess.run([sys.executable, TOOL] + args,
+                       capture_output=True, text=True)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def check(name, cond, detail=""):
+    print("%s %s %s" % ("ok  " if cond else "FAIL", name, detail[:120]))
+    if not cond:
+        fails.append(name)
+
+
+def make_image(path, tag=b"A2-2106"):
+    block = tag * 512
+    chunk = (block * (65536 // 512))[:65536]
+    with open(path, "wb") as f:
+        for _ in range(SIZE // 65536):
+            f.write(chunk)
+
+
+def pack_args(image, slot, key, out, rbi=5):
+    return ["pack", "--image", image, "--slot", slot, "--commit", COMMIT,
+            "--source-date-epoch", "1766000000", "--rollback-index", str(rbi),
+            "--signing-key", key, "--out", out]
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="a2ota-") as d:
+        img = os.path.join(d, "wozix.hdv")
+        make_image(img)
+        key, pub = os.path.join(d, "rel.pem"), os.path.join(d, "rel.pub")
+        akey, apub = os.path.join(d, "atk.pem"), os.path.join(d, "atk.pub")
+        rc, _, err = run(["keygen", "--out-key", key, "--out-pub", pub])
+        check("keygen", rc == 0, err)
+        rc, _, err = run(["keygen", "--out-key", akey, "--out-pub", apub])
+        check("keygen-attacker", rc == 0, err)
+
+        man = os.path.join(d, "m.json")
+        bundle = os.path.join(d, "bundle")
+        rc, out, err = run(pack_args(img, "B", key, man) + ["--bundle-dir", bundle])
+        check("pack+bundle", rc == 0 and os.path.isfile(os.path.join(bundle, "manifest.json"))
+              and os.path.isfile(os.path.join(bundle, "image.hdv")), err or out)
+        rc, out, err = run(["verify", "--bundle-dir", bundle, "--slot", "B", "--pubkey", pub])
+        check("verify bundle ok", rc == 0, err or out)
+        # deterministic re-pack
+        man2 = os.path.join(d, "m2.json")
+        rc, _, err = run(pack_args(img, "B", key, man2))
+        check("re-pack byte-identical", rc == 0 and
+              open(man, "rb").read() == open(man2, "rb").read(), err)
+
+        def verify(m=man, i=img, slot="B", pk=pub, extra=()):
+            return run(["verify", "--manifest", m, "--image", i, "--slot", slot,
+                        "--pubkey", pk] + list(extra))
+
+        # tamper: flipped payload byte
+        bad = os.path.join(d, "bad.hdv")
+        shutil.copyfile(img, bad)
+        with open(bad, "r+b") as f:
+            f.seek(12345); f.write(b"\xFF")
+        check("tampered image refused", verify(i=bad)[0] == 1)
+        # tamper: edited signed body (chunk 0 digest)
+        doc = json.load(open(man))
+        doc["chunks"][0] = "0" * 64
+        tman = os.path.join(d, "t.json"); json.dump(doc, open(tman, "w"))
+        check("tampered manifest refused", verify(m=tman)[0] == 1)
+        # tamper: re-targeted slot in signed body
+        doc = json.load(open(man)); doc["target"]["slot"] = "A"
+        json.dump(doc, open(tman, "w"))
+        check("slot-edited manifest refused", verify(m=tman, slot="A")[0] == 1)
+        # wrong key / attacker-signed manifest
+        check("wrong pubkey refused", verify(pk=apub)[0] == 1)
+        aman = os.path.join(d, "a.json")
+        rc, _, _ = run(pack_args(img, "B", akey, aman))
+        check("attacker-signed refused under trusted key",
+              rc == 0 and verify(m=aman)[0] == 1)
+        # wrong slot
+        check("wrong slot refused", verify(slot="A")[0] == 1)
+        # truncation: image 1 byte short, half image, cut manifest
+        trunc = os.path.join(d, "trunc.hdv")
+        with open(img, "rb") as f:
+            data = f.read(SIZE - 1)
+        open(trunc, "wb").write(data)
+        check("truncated image refused", verify(i=trunc)[0] == 1)
+        open(trunc, "wb").write(data[:SIZE // 2])
+        check("half image refused", verify(i=trunc)[0] == 1)
+        raw = open(man, "rb").read()
+        open(tman, "wb").write(raw[:len(raw) // 2])
+        check("truncated manifest refused", verify(m=tman)[0] == 1)
+
+        # BCB lifecycle + rollback
+        bcb = os.path.join(d, "bcb.bin")
+        rc, _, err = run(["bcb-init", "--out", bcb, "--active", "A"])
+        check("bcb-init", rc == 0, err)
+        rc, _, err = run(["bcb-stage", "--bcb", bcb, "--manifest", man, "--image", img,
+                          "--slot", "B", "--pubkey", pub])
+        check("bcb-stage B rbi=5", rc == 0, err)
+        rc, out, err = run(["bcb-boot", "--bcb", bcb])
+        check("bcb-boot pending B", rc == 0 and "B" in out, err or out)
+        rc, _, err = run(["bcb-commit", "--bcb", bcb])
+        check("bcb-commit raises min_rollback", rc == 0, err)
+        # B is now active, so the BCB verifier refuses it as a write target
+        check("committed (now active) slot refused with BCB",
+              verify(extra=["--bcb", bcb])[0] == 1)
+        # older rollback_index, validly signed, must be refused under BCB
+        old = os.path.join(d, "old.json")
+        rc, _, _ = run(pack_args(img, "A", key, old, rbi=3))
+        check("old rbi packs (valid signature)", rc == 0)
+        check("old rbi refused with BCB (rollback)",
+              verify(m=old, slot="A", extra=["--bcb", bcb])[0] == 1)
+        check("old rbi verifies without BCB (signature only)",
+              verify(m=old, slot="A")[0] == 0)
+        # staging into the now-active slot B must be refused
+        rc, _, _ = run(["bcb-stage", "--bcb", bcb, "--manifest", man, "--image", img,
+                        "--slot", "B", "--pubkey", pub])
+        check("stage into active slot refused", rc == 1)
+        # truncated BCB refused
+        tb = os.path.join(d, "tbcb.bin")
+        open(tb, "wb").write(open(bcb, "rb").read()[:511])
+        check("truncated BCB refused", verify(extra=["--bcb", tb])[0] == 1)
+
+    print("test-a2-ota-pack: %s (%d failures)" % ("FAIL" if fails else "PASS", len(fails)))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
