@@ -62,6 +62,9 @@ LOOP_SRC = tests/test_wpuctl_loopback.c $(SRCS) \
 LOOP_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
            $(RT_DIR)/include/wpu_rp2350_bridge.h ../../apps/maux/wpuctl_core.h
 
+# A2-1875: host CDC simulator + ASan build (bench CLI --loopback-pty).
+cdc-sim: build/wpu_cdc_sim build/wpu_cdc_sim_asan
+
 # A2-1870: USB CDC framed transport tests (adapter + bridge over the stream).
 CDC_SRC = tests/test_wpu_usb_cdc.c $(SRCS) \
           $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
@@ -69,6 +72,11 @@ CDC_SRC = tests/test_wpu_usb_cdc.c $(SRCS) \
 CDC_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
            $(RT_DIR)/include/wpu_rp2350_bridge.h $(RT_DIR)/include/wpu_refmod.h
 CDC_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include
+
+# A2-1875: host CDC simulator for scripts/wpu-cdc-bench.py (stdin/stdout).
+CDC_LIB_SRC = $(SRCS) $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
+              $(RT_DIR)/src/wpu_rp2350_bridge.c
+CDC_SIM_SRC = tests/wpu_cdc_sim.c
 LOOP_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I$(FPGA_DIR)/include \
               -I../../apps/maux
 WORKLOAD_SRCS = $(wildcard $(RT_DIR)/workloads/*.wpuasm)
@@ -85,6 +93,7 @@ CROSS_SIZE ?= arm-none-eabi-size
 CROSS_DIR   = $(BUILD)/cross
 CROSS_CFLAGS = -mcpu=cortex-m33 -mthumb -Os -std=c11 -Wall -Wextra -Werror \
                -pedantic -ffunction-sections -fdata-sections -DWPU_RP2350 \
+               -fstack-usage \
                -I$(INCDIR) -I$(FPGA_DIR)/include -I$(RT_DIR)/include
 CROSS_FIRMWARE_SRCS = $(SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
                       wpu_firmware.c $(FPGA_SRC) $(RT_DIR)/src/wpu_verify.c \
@@ -94,7 +103,7 @@ CROSS_FIRMWARE_SRCS = $(SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
 PROF_SRC = wpu_mmio.c test/test_wpu_profile.c
 PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
-.PHONY: all test test-plain test-sanitize pico pico-check crosscheck clean
+.PHONY: all test test-plain test-sanitize pico pico-check crosscheck cdc-sim clean
 
 all: $(LIB) $(TRACE_OBJ)
 
@@ -228,12 +237,23 @@ crosscheck:
 	done; \
 	$(CROSS_CC) -mcpu=cortex-m33 -mthumb -nostdlib -r -o $(CROSS_DIR)/libwpu-rp2350.o $$objs || exit 1; \
 	echo "crosscheck: $$n objects compiled, 0 warnings (-mcpu=cortex-m33 -mthumb -Os)"; \
+	echo "crosscheck: -fstack-usage reports in $(CROSS_DIR)/*.su"; \
 	$(CROSS_SIZE) -A $(CROSS_DIR)/libwpu-rp2350.o > $(CROSS_DIR)/sizes.txt; \
 	if [ -z "$(PICO_SDK_PATH)" ]; then \
 	    echo "WPU-PICO-SKIP: full .uf2 link not qualified (PICO_SDK_PATH is not set); crosscheck sizes above"; \
 	else \
 	    echo "crosscheck: PICO_SDK_PATH set; run 'make pico' for the .uf2 link"; \
 	fi
+
+# A2-1875: host CDC simulator (plain + ASan/UBSan) for the bench CLI.
+build/wpu_cdc_sim: $(CDC_SIM_SRC) $(CDC_LIB_SRC) $(CDC_HDRS)
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(CDC_CFLAGS) -o $@ $(CDC_SIM_SRC) $(CDC_LIB_SRC)
+
+build/wpu_cdc_sim_asan: $(CDC_SIM_SRC) $(CDC_LIB_SRC) $(CDC_HDRS)
+	mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -g \
+	    $(CDC_CFLAGS) -o $@ $(CDC_SIM_SRC) $(CDC_LIB_SRC)
 
 clean:
 	rm -rf $(BUILD)

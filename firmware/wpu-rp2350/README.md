@@ -65,7 +65,7 @@ slot bus until the GPIO map is probed.
 
 #### Standalone Pico 2 WH USB bring-up (A2-1876) — OWNER-GATED, physical only
 
-`pico/main.c` pumps the A2-1870 USB CDC framed transport (wpu_proto +
+`pico/main_cdc.c` (A2-1877: unified A2-1875/A2-1876 entry) pumps the A2-1870 USB CDC framed transport (wpu_proto +
 wpu_rp2350_bridge) over USB stdio; `make pico` defaults to
 `WPU_PICO_USB_STDIO=ON` (UART stdio is then disabled so the CDC stream stays
 binary-clean). Verified HOST/CROSS-BUILD only (SDK 2.1.1 @ `bddd20f9`,

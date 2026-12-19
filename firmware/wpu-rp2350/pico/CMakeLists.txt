@@ -32,11 +32,18 @@ set(WPU_PICO_USB_STDIO OFF CACHE BOOL
 include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(wpu_rp2350 C CXX ASM)
 
+# A2-1877: PICO_STACK_SIZE is a compile definition consumed by crt0.S (the
+# A2-1875 CMake cache variable never reached the link: __StackTop-__StackBottom
+# stayed 0x800).  The core-0 stack lives in SCRATCH_Y (4 KiB), so 0x1000 is the
+# whole bank; the 36 KiB wpu_verify scratch moved to static storage instead.
+set(WPU_PICO_STACK_SIZE 0x1000 CACHE STRING "Core-0 main stack (A2-1877, <= 0x1000)")
+
 pico_sdk_init()
 
 add_executable(wpu-rp2350-firmware
-    # A2-1876: standalone USB CDC pump entry point.
-    main.c
+    # A2-1877: single standalone USB CDC entry (A2-1875 main_cdc.c +
+    # A2-1876 pico_stdio_usb transport); see main_cdc.c header.
+    main_cdc.c
     ../src/wpu_crc.c
     ../src/wpu_ring.c
     ../src/wpu_proto.c
@@ -54,6 +61,10 @@ target_include_directories(wpu-rp2350-firmware PRIVATE
     ../include
     ../../wpu-runtime/include)
 target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
+target_compile_definitions(wpu-rp2350-firmware PRIVATE
+    PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE})
+# A2-1877: -fstack-usage under the real SDK for the stack audit (.su files).
+target_compile_options(wpu-rp2350-firmware PRIVATE -fstack-usage)
 
 # The slot bus decoder is bench bring-up work: it feeds wpu_proto_feed() from
 # PIO/DMA once the GPIO map is probed.  Until then the firmware only answers
