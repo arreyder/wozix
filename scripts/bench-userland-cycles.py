@@ -2546,6 +2546,131 @@ static void p_workload(unsigned rounds)
 }
 """ % (4096, _arr(PASTE_IN)), [])
 
+# ------------------------------------------------------------- wc (A2-1831)
+# The native wc port has no apps/maux twin at the base commit, so the
+# baseline is the sbase port source built with the same workload
+# (sbase_objects), exactly like A2-1771's original measurement.
+WC_IN = (b"alpha bravo charlie delta echo foxtrot golf hotel india juliet\n"
+         * 32)[:2048]
+
+WORKLOADS['wc'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char wc_out[%(out)d];
+static const unsigned char wc_in[] = {%(in)s};
+static unsigned long wc_len, wc_writes, wc_reads, wc_inpos, wc_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++wc_reads;
+    while (i < n && wc_inpos < sizeof wc_in)
+        q[i++] = wc_in[wc_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++wc_writes;
+    for (i = 0; i < n; ++i) {
+        if (wc_len < sizeof wc_out)
+            wc_out[wc_len] = q[i];
+        ++wc_len;
+    }
+    return (ssize_t)n;
+}
+
+static char wc_a0[] = "wc", wc_al[] = "-l";
+static char *wc_v1[] = { wc_a0, wc_al, 0 };
+
+static void w_workload(unsigned rounds)
+{
+    (void)rounds;
+    wc_inpos = 0;
+    wc_ret += (unsigned long)wc_prod_main(2, wc_v1);
+}
+""" % {'out': 2048, 'in': _arr(WC_IN)}, [])
+
+# --------------------------------------------------------- iostat (A2-1831)
+# iostat reads SYS_KSTAT/SYS_DEVLIST and formats four rows per iteration;
+# the workload stubs both calls with a deterministic counter ramp (the
+# established lsblk/who pattern) and captures the stdout stream.
+WORKLOADS['iostat'] = ("""
+#include <unistd.h>
+#include <kstat.h>
+
+static volatile unsigned char io_out[%(out)d];
+static volatile unsigned char *io_sink;
+static unsigned long io_len, io_writes, io_ret;
+static unsigned io_call;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++io_writes;
+    for (i = 0; i < n; ++i) {
+        if (io_len < sizeof io_out)
+            io_out[io_len] = q[i];
+        ++io_len;
+    }
+    return (ssize_t)n;
+}
+
+int maux_devlist(unsigned char *buf, unsigned maxn)
+{
+    if (maxn < 2) return 0;
+    buf[0] = 0x61;  /* slot 6 drive 1 */
+    buf[1] = 0x62;  /* slot 6 drive 2 */
+    return 2;
+}
+
+int maux_kstat_sys(struct maux_kstat_sys *s)
+{
+    unsigned k = ++io_call;
+    s->ticks = 3600UL * k;
+    s->idle_ticks = 1800UL * k;
+    s->kern_ticks = 600UL * k;
+    s->switches = 10UL * k;
+    s->syscalls = 100UL * k;
+    s->mli_reads = 40UL * k;
+    s->mli_writes = 20UL * k;
+    s->pipe_reads = 7UL * k;
+    s->pipe_writes = 5UL * k;
+    s->spawns = 2; s->forks = 1;
+    s->timer_mode = 1;
+    s->banks_total = 32; s->banks_free = 24; s->banks_lazy = 3;
+    s->pool_total = 8; s->pool_free = 5;
+    s->oft_used = 6; s->oft_max = 16;
+    s->pipes_used = 3; s->pipes_max = 12;
+    return 0;
+}
+
+unsigned sleep(unsigned secs) { (void)secs; return 0; }
+
+static char io_a0[] = "iostat", io_a1[] = "1", io_a2[] = "3";
+static char *io_v1[] = { io_a0, io_a1, io_a2, 0 };
+
+static void i_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        io_call = 0;
+        io_len = 0;
+        io_ret += (unsigned long)iostat_prod_main(3, io_v1);
+    }
+    io_sink = io_out;
+    __asm__ volatile("" ::: "memory");
+    if (io_len) io_ret += (unsigned long)io_sink[(io_len < sizeof io_out ? io_len : sizeof io_out) - 1];
+}
+""" % {'out': 4096}, [])
+
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
         'cmp': ['c_len1', 'c_len2', 'c_reads', 'c_writes', 'c_ret', 'c_out1', 'c_out2'],
@@ -2579,7 +2704,9 @@ DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'lsslot': ['l_len', 'l_writes', 'l_ret', 'l_out'],
         'tar': ['tt_len', 'tt_reads', 'tt_writes', 'tt_ret', 'tt_out'],
         'fsck': ['fk_ret', 'fk_zreads'],
-        'pkill': ['p_len', 'p_writes', 'p_ret', 'p_kills', 'p_out']}
+        'pkill': ['p_len', 'p_writes', 'p_ret', 'p_kills', 'p_out'],
+        'wc': ['wc_len', 'wc_writes', 'wc_reads', 'wc_ret', 'wc_out'],
+        'iostat': ['io_len', 'io_writes', 'io_ret', 'io_out']}
 # ------------------------------------------------- tar (A2-1809) -------
 WORKLOADS['tar'] = ("""
 #include <unistd.h>
@@ -3286,7 +3413,8 @@ DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 'c_out1': 4096, 'c_out2': 256, 'm_out1'
              'k_out': 4096, 'm_out': 8192, 'e_out': 8192, 'p_out': 8192,
              'w_out': 8192, 'z_out': 8192, 'a_out': 16384,
              'o_out': 16384, 'y_out': 16384, 'u_out': 8192,
-             'l_out': 8192, 'tt_out': 8192}
+             'l_out': 8192, 'tt_out': 8192,
+             'wc_out': 2048, 'io_out': 4096}
 
 
 def symbols(elf):
@@ -3315,7 +3443,53 @@ def snapshot_base_headers(base, tmp):
     return ['-iquote', str(dest)]
 
 
-def make_bench(tool, source_text, tmp, tag, extra=()):
+SBASE_TOOLS = ('wc',)
+SBASE_SHIM = '''/* A2-1771 baseline shim: libutf lowerrune.c/upperrune.c are generated with
+ * `int` return types and do not build against the int32 Rune port patch, and
+ * the libutf is*rune.c tables are not part of the port libutil.a.  The ASCII
+ * predicates below are the C-locale ones; the bench fixtures are ASCII, so
+ * the baseline keeps sbase's control flow and differs only in the class
+ * table depth. */
+#include <stdio.h>
+#include "utf.h"
+/* the emulator has no maux kernel, so the sbase mains' trailing
+ * fshut()/fclose() would issue a real close() syscall and trap; the
+ * output already left through the write() stub. */
+int fclose(FILE *fp) { (void)fp; return 0; }
+Rune tolowerrune(Rune r) { return (r >= 'A' && r <= 'Z') ? r + 32 : r; }
+Rune toupperrune(Rune r) { return (r >= 'a' && r <= 'z') ? r - 32 : r; }
+int islowerrune(Rune r) { return r >= 'a' && r <= 'z'; }
+int isupperrune(Rune r) { return r >= 'A' && r <= 'Z'; }
+int isalpharune(Rune r) { return islowerrune(r) || isupperrune(r); }
+int isdigitrune(Rune r) { return r >= '0' && r <= '9'; }
+int isalnumrune(Rune r) { return isalpharune(r) || isdigitrune(r); }
+int isblankrune(Rune r) { return r == ' ' || r == '\\t'; }
+int iscntrlrune(Rune r) { return r < 0x20 || r == 0x7F; }
+int isgraphrune(Rune r) { return r > 0x20 && r < 0x7F; }
+int isprintrune(Rune r) { return r >= 0x20 && r < 0x7F; }
+int ispunctrune(Rune r) { return isgraphrune(r) && !isalnumrune(r); }
+int isspacerune(Rune r) { return r == ' ' || (r >= '\\t' && r <= '\\r'); }
+int isxdigitrune(Rune r) { return isdigitrune(r) || (tolowerrune(r) >= 'a' && tolowerrune(r) <= 'f'); }
+'''
+
+
+def sbase_objects(tool, tmp):
+    """port-tree objects the sbase baseline needs on top of libutil.a"""
+    lib = ROOT / 'build/ports/sbase/libutil.a'
+    if not lib.exists():
+        r = subprocess.run(['make', str(lib)], cwd=ROOT,
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f'sbase baseline: {lib} missing and make failed\n'
+                     f'{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
+    src = ROOT / 'build/ports/sbase/src'
+    shim = tmp / 'sbase_rune_shim.c'
+    shim.write_text(SBASE_SHIM)
+    return ['-I', 'build/ports/sbase/src', '-I', 'build/ports/sbase/src/libutf',
+            str(shim), str(lib)]
+
+
+def make_bench(tool, source_text, tmp, tag, extra=(), sbase=False):
     workload, flags = WORKLOADS[tool]
     body = (f'/* generated A2-1696 bench for {tool} */\n'
             f'#define main {tool}_prod_main\n'
@@ -3329,9 +3503,11 @@ def make_bench(tool, source_text, tmp, tag, extra=()):
     src = tmp / f'{tag}.c'
     src.write_text(body)
     out = tmp / f'{tag}.bin'
-    args = ([CLANG] + list(flags) + list(extra) +
-            ['-I', 'apps/maux', '-Wl,--allow-multiple-definition',
-             '-Oz', '-o', str(out), str(src)])
+    args = ([CLANG] + list(flags) + list(extra))
+    if sbase:
+        args += sbase_objects(tool, tmp)
+    args += ['-I', 'apps/maux', '-Wl,--allow-multiple-definition',
+             '-Oz', '-o', str(out), str(src)]
     r = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f'{tool}: build failed\n{r.stdout}\n{r.stderr}')
@@ -3360,7 +3536,7 @@ def run(binary, tool, tmp):
 
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
-             'tr', 'cut', 'paste', 'cmp', 'comm',
+             'tr', 'cut', 'paste', 'cmp', 'comm', 'wc', 'iostat',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
              'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall', 'unzx02',
              'fatcp', 'dos33cp', 'pdcp', 'who', 'lsslot', 'tar', 'fsck',
@@ -3380,11 +3556,21 @@ def main():
     base_iquote = snapshot_base_headers(base, tmp)
     for tool in tools:
         src = f'apps/maux/{tool}.c'
-        base_src = subprocess.check_output(['git', 'show', f'{base}:{src}'],
-                                           cwd=ROOT, text=True)
+        if tool in SBASE_TOOLS:
+            # no apps/maux source at the base: the baseline is the sbase
+            # port source built with the same workload (A2-1771 pattern).
+            p = ROOT / 'build/ports/sbase/src' / f'{tool}.c'
+            if not p.exists():
+                sbase_objects(tool, tmp)   # triggers the make above
+            base_src = p.read_text()
+            b_bin = make_bench(tool, base_src, tmp, f'{tool}-base',
+                               extra=base_iquote, sbase=True)
+        else:
+            base_src = subprocess.check_output(['git', 'show', f'{base}:{src}'],
+                                               cwd=ROOT, text=True)
+            b_bin = make_bench(tool, base_src, tmp, f'{tool}-base',
+                               extra=base_iquote)
         new_src = (ROOT / src).read_text()
-        b_bin = make_bench(tool, base_src, tmp, f'{tool}-base',
-                           extra=base_iquote)
         n_bin = make_bench(tool, new_src, tmp, f'{tool}-new',
                            extra=NEW_FLAGS.get(tool, ()))
         b_cyc, b_v = run(b_bin, tool, tmp)
@@ -3407,7 +3593,8 @@ def main():
                                 'pa_writes', 'pa_reads',
                                 'y_reads', 'u_writes', 'u_reads', 'l_writes',
                                 'l_reads', 'tt_reads', 'tt_writes',
-                                'fk_zreads', 'p_kills'))
+                                'fk_zreads', 'p_kills', 'io_writes',
+                                'wc_writes', 'wc_reads'))
         pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
         print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
               f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '

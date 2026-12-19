@@ -229,6 +229,21 @@ static void och(unsigned char c)
     obuf[olen++] = c;
 }
 
+/* A2-1831: bulk write for the fused translate fast path (same partial-write
+ * loop as oflush, but from the caller's buffer). */
+static void owrite(const unsigned char *p, unsigned n)
+{
+    unsigned off = 0;
+    while (off < n) {
+        ssize_t w = write(1, p + off, n - off);
+        if (w <= 0) {
+            perror("tr: write");
+            exit(1);
+        }
+        off += (unsigned)w;
+    }
+}
+
 int main(int argc, char *argv[])
 {
     struct set s1, s2;
@@ -360,6 +375,18 @@ int main(int argc, char *argv[])
         ssize_t rd;
         while ((rd = read(0, ibuf, sizeof ibuf)) > 0) {
             ssize_t k;
+            /* A2-1831: fused decode+translate fast path for the common
+             * `tr SET1 SET2` form (no -d/-s): one pass over the chunk with
+             * no per-byte flag tests and one bulk write, instead of the
+             * decode pass + the general per-byte loop through och(). */
+            if (sets[1] && !dflag && !sflag) {
+                for (k = 0; k < rd; k++) {
+                    unsigned char c = (unsigned char)(ibuf[k] & 0x7F);
+                    ibuf[k] = map_tab[c == '\r' ? '\n' : c];
+                }
+                owrite(ibuf, (unsigned)rd);
+                continue;
+            }
             /* A2-1816: decode maux text on raw reads (bit 7 set, 0x8D/0x0D
              * -> LF), exactly as rw.c does for fds 0-2 (A2-1782). */
             for (k = 0; k < rd; k++) {
