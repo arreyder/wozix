@@ -40,6 +40,8 @@ add_executable(wpu-rp2350-firmware
     ../src/wpu_proto.c
     ../src/wpu_board_a2pico2.c
     ../src/wpu_board_cogs.c
+    # A2-1870: standalone Pico 2 WH USB CDC framed transport.
+    ../src/wpu_usb_cdc.c
     # A2-1865: the module runtime (wpu_mod_v1 verifier/VM) and the RP2350
     # LOAD/EXEC bridge ship in the firmware image.
     ../../wpu-runtime/src/wpu_verify.c

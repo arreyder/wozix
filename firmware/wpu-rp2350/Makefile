@@ -23,8 +23,9 @@ SRCS = $(SRCDIR)/wpu_crc.c \
        $(SRCDIR)/wpu_ring.c \
        $(SRCDIR)/wpu_proto.c \
        $(SRCDIR)/wpu_board_a2pico2.c \
-       $(SRCDIR)/wpu_board_cogs.c
-HDRS = $(INCDIR)/wpu_abi.h $(INCDIR)/wpu_bsp.h
+       $(SRCDIR)/wpu_board_cogs.c \
+       $(SRCDIR)/wpu_usb_cdc.c
+HDRS = $(INCDIR)/wpu_abi.h $(INCDIR)/wpu_bsp.h $(INCDIR)/wpu_usb_cdc.h
 OBJS = $(BUILD)/wpu_crc.o \
        $(BUILD)/wpu_ring.o \
        $(BUILD)/wpu_proto.o \
@@ -59,6 +60,14 @@ LOOP_SRC = tests/test_wpuctl_loopback.c $(SRCS) \
            $(SRCDIR)/wpu_trace_svc.c $(FPGA_SRC)
 LOOP_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
            $(RT_DIR)/include/wpu_rp2350_bridge.h ../../apps/maux/wpuctl_core.h
+
+# A2-1870: USB CDC framed transport tests (adapter + bridge over the stream).
+CDC_SRC = tests/test_wpu_usb_cdc.c $(SRCS) \
+          $(RT_DIR)/src/wpu_verify.c $(RT_DIR)/src/wpu_vm.c \
+          $(RT_DIR)/src/wpu_rp2350_bridge.c
+CDC_HDRS = $(HDRS) $(RT_DIR)/include/wpu_mod.h \
+           $(RT_DIR)/include/wpu_rp2350_bridge.h $(RT_DIR)/include/wpu_refmod.h
+CDC_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include
 LOOP_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I$(FPGA_DIR)/include \
               -I../../apps/maux
 WORKLOAD_SRCS = $(wildcard $(RT_DIR)/workloads/*.wpuasm)
@@ -127,7 +136,8 @@ $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
 	    $(RT_BRIDGE_SRC) $(VENDOR_TRACE_OBJ) -o $@
 
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
-    $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device | $(BUILD)
+    $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device \
+    $(CDC_HDRS) | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
 	$(BUILD)/test_wpu_plain
@@ -137,6 +147,9 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	@echo "== wpu profile decoder tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) -I. -I../../sdk/maux/include $(PROF_SRC) -o $(BUILD)/test_wpu_profile_plain
 	$(BUILD)/test_wpu_profile_plain
+	@echo "== USB CDC framed transport tests (plain) =="
+	$(CC) $(CFLAGS) $(CDC_CFLAGS) $(CDC_SRC) -o $(BUILD)/test_wpu_usb_cdc_plain
+	$(BUILD)/test_wpu_usb_cdc_plain
 	@echo "== WSP trace bridge tests (plain) =="
 	$(CC) $(CFLAGS) $(TRACE_CFLAGS) $(TRACE_SRC) $(VENDOR_TRACE_OBJ) \
 	    -o $(BUILD)/test_wpu_trace_wsp_plain
@@ -145,7 +158,7 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	ls -l $(BUILD)/host_trace_device >/dev/null
 
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
-    $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) | $(BUILD)
+    $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(CDC_HDRS) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -162,6 +175,10 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	        -o $(BUILD)/test_wpu_profile_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_profile_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(CDC_CFLAGS) $(CDC_SRC) -o $(BUILD)/test_wpu_usb_cdc_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_usb_cdc_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
 	        $(TRACE_CFLAGS) $(TRACE_SRC) $(VENDOR_TRACE_ASAN_OBJ) \
 	        -o $(BUILD)/test_wpu_trace_wsp_san && \
