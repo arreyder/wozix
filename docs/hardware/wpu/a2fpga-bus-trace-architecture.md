@@ -589,7 +589,7 @@ C-vs-RTL parity, and produces the BSRAM packing/capture-window study
 **Phase 3 (A2-1872):** `guest/a2tapctl.c` is a fail-closed 65C02
 diagnostic CLI (`status`, `arm [all|io|slot]`, `reset`, `clear-ovf`,
 `drain [max]`, `-s 0..7`, `-h`) built on the guest helper; it links at
-10,304 bytes ($0800-$3040) and is host-tested against the C register
+10,308 bytes ($0800-$3044) and is host-tested against the C register
 model (64 checks). `test/test_a2tapctl_e2e.c` runs a hand-assembled
 65C02 routine on vrEmu6502 whose bus routes `$C0C0-$C0CF` to the C MMIO
 device while every cycle is sensed by the tap; the routine programs the
@@ -627,5 +627,25 @@ replayed by `tb_a2fpga_tap_mmio`); all three drained outputs are
 byte-identical (978 bytes, sha256 `8e86600c…`). The MMIO model is
 silicon-shaped, so the trace's emu-oracle `SYNC` bits are stripped in
 the expected records and vectors. `make parity-gate` runs the gate;
-`par-gate` is now a 5-seed sweep that fails below 108 MHz (min 139.16 /
-median 148.99 / max 157.80 MHz).
+`par-gate` is an 8-seed sweep that fails below 108 MHz (min 143.47 /
+median 155.30 / max 162.15 MHz, identical across repeated runs).
+
+**Phase 6 (A2-1896):** `make rtl-check` is now honest. The regression
+gate captures every testbench log and rejects any line carrying a FAIL
+token (`test/run_rtl_tb.sh` + `test/check_rtl_log.py`, with a
+`--selftest` that injects a FAIL and asserts rejection); the
+testbenches also `$fatal` on their FAIL paths, so `vvp`'s post-`$stop`
+exit 0 can no longer hide a failure. Two real defects were fixed:
+`tb_a2fpga_regs` wrote `LANE1_SEED` without the `0x80` AUTO bit (so the
+seed never latched), and `tb_a2fpga_tap_mmio` had never tested anything
+— `$fgets` right-justifies its register, so the fixed-MSB command
+decode missed every line and the replay silently passed. Making that
+replay real exposed and fixed four C-vs-RTL divergences: the drain byte
+order was reversed (flags first instead of cycle first), virtual DATA
+reads did not auto-increment the index, the drain did not deactivate
+after the ring was consumed, and the drain did not offset by the ring
+head (wrong records after wrap). The parity generator also emitted the
+WRITE flag instead of the raw active-low R/W pin on `S` vectors. The
+negative path (capacity-8 overflow: 14 evictions, `clear-ovf`, sticky
+bit, bad commands) is now a second three-way parity scenario, and the
+P&R sweep covers 8 seeds.

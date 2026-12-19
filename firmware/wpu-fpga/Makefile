@@ -44,13 +44,14 @@ GUEST_TEST := test/test_a2fpga_tap_guest.c
 
 # A2-1891 (GitHub #18 Phase 5) positive-path parity + seed-sweep gate.
 PARITY_TEST := test/test_a21891_host.c
-PARITY_HDR  := test/a21891_trace.h
+PARITY_HDR  := test/a21891_trace.h test/a21891_overflow_trace.h
 PARITY_VEC  := test/a21891_vectors.txt
+PARITY_OVF_VEC := test/a21891_overflow_vectors.txt
 
 # A2-1886 (GitHub #18 Phase 4) synthesis fit gate + P&R/timing probe.
 SYNTH_GATE := test/check_synth_stat.py
 PAR_GATE   := test/check_par_fmax.py
-PAR_SEEDS  ?= 5
+PAR_SEEDS  ?= 8
 PAR_MIN_MHZ ?= 108
 YOSYS   ?= $(shell command -v yosys 2>/dev/null)
 NEXTPNR ?= $(shell command -v nextpnr-himbaechel-gowin 2>/dev/null)
@@ -112,6 +113,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	sh test/check_gh18.sh
 	python3 -I -B $(SYNTH_GATE) --selftest
 	python3 -I -B $(PAR_GATE) --selftest
+	sh test/run_rtl_tb.sh --selftest
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
@@ -207,15 +209,17 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	cmp build/rtl-vectors/e2e-slot1.txt build/rtl-vectors/e2e-slot2.txt
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -g2001 -o build/rtl-vectors/tb.vvp rtl/a2fpga_regs.v rtl/tb_a2fpga_regs.v && \
-	  vvp build/rtl-vectors/tb.vvp && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-regs.log 'tb_a2fpga_regs: PASS' -- vvp build/rtl-vectors/tb.vvp && \
 	  iverilog -g2001 -o build/rtl-vectors/tb_tap.vvp rtl/a2fpga_passive_tap.v rtl/tb_a2fpga_passive_tap.v && \
-	  vvp build/rtl-vectors/tb_tap.vvp && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-tap.log 'tb_a2fpga_passive_tap: PASS' -- vvp build/rtl-vectors/tb_tap.vvp && \
 	  iverilog -g2001 -o build/rtl-vectors/tb_mmio.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
-	  vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt && \
 	  iverilog -g2001 -DE2E_RING_AW6 -o build/rtl-vectors/tb_mmio_e2e.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
-	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-io1.txt && \
-	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-slot1.txt && \
-	  vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=$(PARITY_VEC); \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-e2e-io.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-io1.txt && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-e2e-slot.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-slot1.txt && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21891.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=$(PARITY_VEC) && \
+	  iverilog -g2001 -DE2E_RING_AW3 -o build/rtl-vectors/tb_mmio_ovf.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
+	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21896-ovf.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_ovf.vvp +VECTORS=$(PARITY_OVF_VEC); \
 	elif command -v verilator >/dev/null 2>&1; then \
 	  verilator --lint-only -Wall rtl/a2fpga_regs.v rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v && \
 	  echo "rtl-check: verilator lint OK (install iverilog for the testbench)"; \

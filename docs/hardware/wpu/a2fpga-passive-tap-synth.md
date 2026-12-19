@@ -118,15 +118,21 @@ Apicula/nextpnr release process) and the card-level pin constraints.
 - The parser/verdict **selftest** (`check_synth_stat.py --selftest`,
   5 cases) runs inside `make test` and needs no synthesis tool.
 - `make -C firmware/wpu-fpga par-gate` re-runs the P&R probe across
-  `PAR_SEEDS` (default 5) nextpnr seeds and fails if the **minimum**
+  `PAR_SEEDS` (default 8) nextpnr seeds and fails if the **minimum**
   Fmax drops below `PAR_MIN_MHZ` (default 108 = 2x the 54 MHz
-  constraint). Measured seed sweep: min 139.16 / median 148.99 / max
-  157.80 MHz. It skips cleanly when nextpnr is absent.
-- `make -C firmware/wpu-fpga parity-gate` runs the A2-1891 positive-path
-  parity (held-out `irq-rti` trace): the committed `a2tapctl` CLI against
-  the MMIO model on the host, on 65C02 under `a2emu65`, and through the
-  RTL testbench; all three drained outputs are byte-identical
-  (sha256 `8e86600c…`, 978 bytes, 22 records).
+  constraint). Measured 8-seed sweep (identical across two runs): min
+  143.47 / median 155.30 / max 162.15 MHz. It skips cleanly when
+  nextpnr is absent.
+- `make -C firmware/wpu-fpga parity-gate` runs the A2-1891/A2-1896 parity
+  (held-out `irq-rti` trace): the committed `a2tapctl` CLI against the
+  MMIO model on the host, on 65C02 under `a2emu65`, and through the RTL
+  testbench. Scenario A (capacity 64, positive path) is byte-identical
+  at sha256 `8e86600c…` (978 bytes); scenario B (capacity 8, overflow +
+  clear-ovf + bad commands) is byte-identical at sha256 `b8ebe980…`
+  (915 bytes). `rtl-check` replays both vector sets (RING_AW 6 and 3)
+  through `test/run_rtl_tb.sh`, which rejects any `FAIL` line — the
+  `tb_a2fpga_tap_mmio` replay was vacuous before A2-1896 (see the
+  architecture doc).
 
 ## 6. What this does and does not prove
 

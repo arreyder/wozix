@@ -135,7 +135,10 @@ module a2fpga_tap_mmio #(
     reg               drain_valid;
     reg [63:0]        drain_rec;
 
-    assign tap_rd_addr = drain_index[RING_AW-1:0];
+    /* The drain walks logical records; the ring is circular, so the
+     * physical address is (oldest head + logical index) mod depth
+     * (matches a2f_tap_get in the C model). */
+    assign tap_rd_addr = drain_index[RING_AW-1:0] + ring_head;
 
     /* evicted_cycle is kept for the A2-1862 tap testbench; the wrapper
      * only needs the have_evicted flag. */
@@ -150,14 +153,18 @@ module a2fpga_tap_mmio #(
     wire        sticky_clear = sel & we & (off == R_CTRL) &
                               ((wdata & CTRL_STICKY_CLR) != 8'h00);
 
-    assign drain_byte = (drain_phase == 3'd0) ? drain_rec[7:0] :
-                        (drain_phase == 3'd1) ? drain_rec[15:8] :
-                        (drain_phase == 3'd2) ? drain_rec[23:16] :
-                        (drain_phase == 3'd3) ? drain_rec[31:24] :
-                        (drain_phase == 3'd4) ? drain_rec[39:32] :
-                        (drain_phase == 3'd5) ? drain_rec[47:40] :
-                        (drain_phase == 3'd6) ? drain_rec[55:48] :
-                                                drain_rec[63:56];
+    /* Drain byte order must match the C model / guest helper:
+     * cycle[7:0], cycle[15:8], cycle[23:16], cycle[31:24],
+     * addr[7:0], addr[15:8], data, flags. drain_rec is
+     * {cycle[31:0], addr[15:0], data[7:0], flags[7:0]}. */
+    assign drain_byte = (drain_phase == 3'd0) ? drain_rec[39:32] :
+                        (drain_phase == 3'd1) ? drain_rec[47:40] :
+                        (drain_phase == 3'd2) ? drain_rec[55:48] :
+                        (drain_phase == 3'd3) ? drain_rec[63:56] :
+                        (drain_phase == 3'd4) ? drain_rec[23:16] :
+                        (drain_phase == 3'd5) ? drain_rec[31:24] :
+                        (drain_phase == 3'd6) ? drain_rec[15:8] :
+                                                drain_rec[7:0];
 
     always @* begin
         case (idx)
@@ -285,6 +292,12 @@ module a2fpga_tap_mmio #(
                 endcase
             end
 
+            /* Virtual DATA reads auto-increment the index (A2F_MMIO_VR_MAX
+             * wraps), matching a2f_mmio_read. Drain reads do not. */
+            if (sel && !we && (off == R_DATA) && !drain_active) begin
+                idx <= (idx + 8'd1) % VR_MAX;
+            end
+
             if (drain_active) begin
                 drain_rec <= tap_rd_data;
                 drain_valid <= 1'b1;
@@ -293,6 +306,12 @@ module a2fpga_tap_mmio #(
                         drain_phase <= 3'd0;
                         drain_index <= drain_index + 1'b1;
                         drain_valid <= 1'b0; /* reload after the address step */
+                        /* Deactivate once the whole ring is drained, so
+                         * later DATA reads are virtual again (the C model
+                         * does the same in drain_byte()). */
+                        if ((drain_index + 16'd1) >= count16) begin
+                            drain_active <= 1'b0;
+                        end
                     end else begin
                         drain_phase <= drain_phase + 3'd1;
                     end
