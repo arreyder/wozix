@@ -650,6 +650,13 @@ negative path (capacity-8 overflow: 14 evictions, `clear-ovf`, sticky
 bit, bad commands) is now a second three-way parity scenario, and the
 P&R sweep covers 8 seeds.
 
+Canonical defect count (A2-1915): **8 testbench/RTL defects** = 7
+hidden `tb_a2fpga_tap_mmio`/RTL defects (vacuous command decode,
+`rdata` sampled after the strobe edge, `-DE2E_RING_AW3` ignored, and
+the four drain divergences above) + 1 `tb_a2fpga_regs` LANE1_SEED bug.
+The parity-generator `S`-vector R/W fix is a fixture-generator bug,
+counted separately.
+
 **Closeout (A2-1903):** `make -C firmware/wpu-fpga gh18-closeout` runs
 the whole #18 gate set twice (`test`, `test-asan`, `rtl-check` incl. the
 injected-FAIL selftest, `parity-gate`, `synth-gate`, `par-gate` 8 seeds)
@@ -658,3 +665,7 @@ canonical digest (`test/run_gh18_closeout.sh`). Two runs: gates PASS,
 parity A `8e86600c…` / B `b8ebe980…`, 5 mmio TB passes / 0 FAILs, seeds
 min 143.47 / median 155.30 / max 162.15 MHz, digest
 `3c92a0935d0b29659c548a4a7bbbe7e0d4471aca500fea91377ee6e7a42c67ba`.
+A fresh checkout needs no other step: the target builds the maux SDK
+runtime (`make maux-sdk`, for the 65C02 parity harness) and the held-out
+trace once before the two-run assertion, and each gate's `make` rc must
+be 0 in both runs in addition to its PASS marker (A2-1915).

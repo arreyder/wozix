@@ -145,7 +145,11 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 # the tap MMIO model fed the held-out trace, run on the host, on 65C02
 # under a2emu65, and through the RTL testbench; all three drained
 # outputs must be byte-identical.
+# A2-1915: the 65C02 harness links sdk/maux/lib/libmaux.a, so build the
+# maux SDK runtime first (a no-op once built; quiet so a fresh tree and a
+# warm tree print the same gate output).
 parity-gate:
+	$(MAKE) -s -C ../.. maux-sdk >/dev/null
 	sh ../../scripts/test-a21891-parity.sh
 
 # A2-1903: GitHub #18 closeout -- run the full #18 gate set twice and

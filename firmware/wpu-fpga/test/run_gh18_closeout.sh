@@ -31,12 +31,18 @@ normalize() {
 
 run_gate() {
     name=$1; label=$2; shift 2
-    "$@" > "$out/$name-run1.raw" 2>&1 || true
-    "$@" > "$out/$name-run2.raw" 2>&1 || true
+    rc1=0; rc2=0
+    "$@" > "$out/$name-run1.raw" 2>&1 || rc1=$?
+    "$@" > "$out/$name-run2.raw" 2>&1 || rc2=$?
     normalize "$out/$name-run1.raw" > "$out/$name-run1.log"
     normalize "$out/$name-run2.raw" > "$out/$name-run2.log"
     note=PASS
-    if [ ! -s "$out/$name-run1.log" ]; then
+    if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+        # A2-1915: a gate's own make rc is authoritative; the marker
+        # check below is an additional requirement, not a substitute.
+        note="FAIL (rc $rc1/$rc2)"
+        fail=1
+    elif [ ! -s "$out/$name-run1.log" ]; then
         note="FAIL (empty output)"
         fail=1
     elif ! cmp -s "$out/$name-run1.log" "$out/$name-run2.log"; then
@@ -52,11 +58,20 @@ run_gate() {
     par-gate)             marker="par-gate: PASS" ;;
     *)                    marker="" ;;
     esac
-    if [ -n "$marker" ] && ! grep -qF "$marker" "$out/$name-run1.log"; then
+    if [ "$note" = PASS ] && [ -n "$marker" ] && ! grep -qF "$marker" "$out/$name-run1.log"; then
         note="FAIL (missing $marker)"
         fail=1
     fi
     echo "gh18-closeout: $label $note"
+}
+
+# A2-1915: one-time prerequisites, built before the two-run assertion so
+# a fresh checkout and a warm tree produce identical gate output: the
+# maux SDK runtime (65C02 parity harness link) and the held-out trace.
+( cd ../.. && make -s maux-sdk && python3 -I -B scripts/gen-a21891-parity.py --check ) \
+    > "$out/prereq.log" 2>&1 || {
+    echo "gh18-closeout: prerequisites FAIL (see $out/prereq.log)" >&2
+    exit 1
 }
 
 echo "gh18-closeout: == run 1/2 and 2/2 (identical-output assertion) =="
