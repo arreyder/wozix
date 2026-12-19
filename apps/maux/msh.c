@@ -538,7 +538,22 @@ static NOINLINE u8 find_cmd(const char *cmd, char *out)
 {
     const char *p;
     if (!cmd || !*cmd) return 0;
-    if (strchr(cmd, '/')) { strcpy(out, cmd); return (u8)(file_kind(out, 0) == 1); }
+    /* A2-1938: `out` is cmd_path[65] and neither copy below was bounded, so
+     * a path-form token >64 chars or a PATH-scan token longer than the
+     * 64-k room left overflowed it (ASAN global-buffer-overflow on HOST;
+     * adjacent BSS corruption on the //e).  Reject instead of copying: a
+     * >64-char path cannot exist (maux_path is shorter), and a no-slash
+     * command name is a single directory entry, whose length field is the
+     * low 4 bits (dir_walk: `n = e[0] & 0x0F`), so >15 chars can never
+     * name a real file.  With n <= 15 the PATH scan needs no further check:
+     * k is capped at 48 (+1 for '/') and 49+15+1 == sizeof(cmd_path).
+     * Over-length tokens are rejected as "not found" (a distinct
+     * ENAMETOOLONG message would cost ~25 B msh.bin does not have). */
+    if (strchr(cmd, '/')) {
+        if (strlen(cmd) > (u16)(sizeof(cmd_path) - 1)) return 0;
+        strcpy(out, cmd); return (u8)(file_kind(out, 0) == 1);
+    }
+    if (strlen(cmd) > (u16)(sizeof(fc_name) - 1)) return 0;
     if (fc_valid && fc_gen == path_gen && streq(fc_name, cmd)) { strcpy(out, fc_path); return 1; }
     p = vget("PATH"); if (!p || !*p) p = "/bin";
     while (*p) {
@@ -547,10 +562,8 @@ static NOINLINE u8 find_cmd(const char *cmd, char *out)
         if (k && out[k - 1] != '/') out[k++] = '/';
         strcpy(out + k, cmd);
         if (file_kind(out, 0) == 1) {
-            if (strlen(cmd) < sizeof(fc_name)) {
-                strcpy(fc_name, cmd); strcpy(fc_path, out);
-                fc_gen = path_gen; fc_valid = 1;
-            }
+            strcpy(fc_name, cmd); strcpy(fc_path, out);   /* n <= 15 here */
+            fc_gen = path_gen; fc_valid = 1;
             return 1;
         }
         if (*p == ':') ++p;
