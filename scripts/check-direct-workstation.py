@@ -666,7 +666,9 @@ st, sc = run(disk, '--save', saved, '--ssc', ssc, *(on_items([
     # -> +91.36M; retune with a2-boot-cycle-delta.py if the serial check drifts.
     # A2-1720: the A2-1637 timezone fold moves the prompt +8,885,000 cycles
     # (a2-boot-cycle-delta.py: 69,385,000 -> 78,270,000 on the --ssc boot).
-    '--ssc-in', '+108885000', '\\r',
+    # A2-1860: the RC4 fold (A2-1814 /etc/profile pass, userland line) moves
+    # it +1,535,000 more (a2-boot-cycle-delta.py: 74,935,000 -> 76,470,000).
+    '--ssc-in', '+110420000', '\\r',
     '--ssc-in', '+30000000', 'sleep 3000\\r',
     '--ssc-in', '+70000000', '\\x03',
     '--ssc-in', '+15000000', 'echo SER""OK; sleep 3002 &\\r',
@@ -849,7 +851,8 @@ sane(st, sc, 'dirty mount')
 st, sc = run(disk, '--save', saved, *steps('echo x >/root/y; sync'))
 r = subprocess.run([A2M, 'fsck', saved], capture_output=True, text=True)
 check(r.returncode == 0, 'after sync: clean (%s)' % (r.stdout + r.stderr).strip()[-60:])
-st, sc = run(saved, *steps('ls /root'))
+# A2-1860: -1, one name per line (ls is multi-column on a tty since A2-1841).
+st, sc = run(saved, *steps('ls -1 /root'))
 check(not any('WARNING' in l for l in sc) and 'y' in sc, 'and it mounts without a word', sc)
 st, sc = run(disk, '--save', saved, '--on', PROMPT, 'echo x >/root/y; shutdown\\r',
              '--until', 'safe to reset')
@@ -857,7 +860,7 @@ r = subprocess.run([A2M, 'fsck', saved], capture_output=True, text=True)
 check(r.returncode == 0 and not any('WARNING' in l for l in sc),
       'shutdown: halted with the volume clean', sc)
 st, sc = run(disk, '--reboot', '--settle', '150000000', '--on', PROMPT,
-             'echo x >/root/y; bye\\r', '--on', PROMPT, 'ls /root; echo E""ND1\\r',
+             'echo x >/root/y; bye\\r', '--on', PROMPT, 'ls -1 /root; echo E""ND1\\r',
              '--until', 'END1')
 check(st['rebooted'] == '1' and 'y' in sc and not any('WARNING' in l for l in sc),
       'bye: the card boots again and finds the volume clean', sc)
@@ -1128,10 +1131,10 @@ check(st['cols'] == '40', 'cols=40 survives /etc/rc', sc)
 st, sc = run(IMAGE, '--reboot', '--settle', '150000000', '--on', PROMPT,
              'echo kept >/root/k; bye\\r', '--on', PROMPT,
              'cat /root/k; echo E""ND1\\r', '--until', 'END1')
-# A2-1860: /etc/rc clears the screen before the motd (A2FPGA HDMI shadow
-# sync), so the [ OK ] boot lines are in /var/log/dmesg, not on glass: the
-# rebooted card proves itself with the motd banner and a live prompt.
+# A2-1860: the rebooted card proves itself with the motd banner and a live
+# prompt as well as its [ OK ] line (robust to a screen clear before motd).
 check(st['rebooted'] == '1' and 'kept' in sc and
+      '[ OK ] Starting /bin/msh' in sc and
       any('booted directly: no ProDOS' in l for l in sc) and
       any(l.strip().startswith(PROMPTS) for l in sc) and
       not any('for ProDOS' in l for l in sc),

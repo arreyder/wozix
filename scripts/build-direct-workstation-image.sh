@@ -250,9 +250,6 @@ if service boot; then ok "Services (/etc/rc.conf)"; else fail "Services"; fi
 # A2-1385: the verbose pass (runlevel, daemons/PIDs, routes, drivers) is a
 # separate sourced file: only a verbose boot loads it.
 if [ -r /var/run/boot.verbose ]; then . /etc/rc.verbose; fi
-# A2-1860: clear before the motd so the A2FPGA HDMI shadow of text RAM
-# starts in sync with the console (the boot log stays in /var/log/dmesg).
-clear
 motd
 RC
 cat >"$W/etc/rc.verbose" <<'RCV'
