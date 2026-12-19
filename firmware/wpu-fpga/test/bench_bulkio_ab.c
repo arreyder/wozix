@@ -24,181 +24,12 @@
 /* mkstemp()/write() for the optional a2emu65 image */
 #define _POSIX_C_SOURCE 200809L
 
-#define VR_EMU_6502_STATIC
-#include "vrEmu6502.h"
+#include "bench_harness.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-#include "a2fpga_bulkio.h"
-
-/* The deterministic fixture prologue from test/vr6502_fixture.h: vrEmu6502
- * never initializes the flags/SP registers, so every fixture run must set
- * I/D/C and SP=$FD itself before its body (A2-1596). */
-static const uint8_t PROLOGUE[6] = {
-    0x78,       /* SEI  */
-    0xD8,       /* CLD  */
-    0x18,       /* CLC  */
-    0xA2, 0xFD, /* LDX #$FD */
-    0x9A        /* TXS  */
-};
-
-/* ------------------------------------------------------------------ */
-/* Harness memory map                                                  */
-/* ------------------------------------------------------------------ */
-
-#define LC_BASE      0xE000u
-#define OFF_DRIVER   0x0000u
-#define OFF_COPY     0x0200u
-#define OFF_FILL     0x0300u
-#define OFF_SCROLL   0x0400u
-#define OFF_ROWTAB   0x0500u
-#define OFF_LOADER   0x0600u
-#define OFF_HALT     0x0700u
-
-#define CELL_PROC    0xE780u /* 4 bytes: PROC[0], PROC[2] */
-#define CELL_PAGES   0xE784u
-#define CELL_FIRST   0xE785u
-#define CELL_MODE    0xE786u
-#define CELL_PAT     0xE787u
-#define CELL_SRC     0xE788u
-#define CELL_DST     0xE78Au
-#define CELL_LEN     0xE78Cu
-#define CELL_MODEOP  0xE78Eu
-#define CELL_CTRL    0xE78Fu
-
-#define HALT_ADDR    (LC_BASE + OFF_HALT)
-
-typedef struct {
-    uint8_t main_ram[65536];
-    uint8_t aux_ram[65536];
-    uint8_t lc_hi[0x2000]; /* $E000-$FFFF LC RAM */
-    uint8_t ramrd;
-    uint8_t ramwrt;
-    uint8_t store80;
-    a2f_bulkio_t bulk;
-    a2f_bulkio_bus_t bus;
-    VrEmu6502 *cpu;
-    int halted;
-    uint64_t cpu_ticks;
-    uint64_t engine_ticks;
-    uint32_t bad_access;
-    uint32_t store80_on_during_data;
-} bench_t;
-
-static bench_t B;
-
-/* ------------------------------------------------------------------ */
-/* Mini assembler (one routine per buffer, absolute labels)            */
-/* ------------------------------------------------------------------ */
-
-typedef struct {
-    uint8_t buf[512];
-    size_t len;
-    struct fix {
-        size_t pos;
-        uint16_t abs_pc;
-        int label;
-        int off;
-        int is16;
-        int lo;
-    } fix[64];
-    int nfix;
-    uint16_t label[24];
-    int have[24];
-} asmt;
-
-static void a_init(asmt *a)
-{
-    memset(a, 0, sizeof(*a));
-}
-
-static void a_raw(asmt *a, uint8_t b)
-{
-    if (a->len < sizeof(a->buf)) {
-        a->buf[a->len++] = b;
-    }
-}
-
-static void a_imm(asmt *a, uint8_t op, uint8_t v)
-{
-    a_raw(a, op);
-    a_raw(a, v);
-}
-
-static void a_lbl(asmt *a, int id, uint16_t base)
-{
-    a->label[id] = (uint16_t)(base + a->len);
-    a->have[id] = 1;
-}
-
-static void a_abs(asmt *a, uint8_t op, uint16_t addr)
-{
-    a_raw(a, op);
-    a_raw(a, (uint8_t)(addr & 0xFFu));
-    a_raw(a, (uint8_t)(addr >> 8));
-}
-
-/* op label+off (absolute) */
-static void a_absl(asmt *a, uint8_t op, int id, int off, uint16_t base)
-{
-    struct fix *f;
-    a_raw(a, op);
-    f = &a->fix[a->nfix++];
-    f->pos = a->len;
-    f->abs_pc = (uint16_t)(base + a->len);
-    f->label = id;
-    f->off = off;
-    f->is16 = 1;
-    f->lo = 1;
-    a_raw(a, 0u);
-    f = &a->fix[a->nfix++];
-    f->pos = a->len;
-    f->abs_pc = (uint16_t)(base + a->len);
-    f->label = id;
-    f->off = off;
-    f->is16 = 1;
-    f->lo = 0;
-    a_raw(a, 0u);
-}
-
-static void a_branch(asmt *a, uint8_t op, int id, uint16_t base)
-{
-    struct fix *f;
-    a_raw(a, op);
-    f = &a->fix[a->nfix++];
-    f->pos = a->len;
-    f->abs_pc = (uint16_t)(base + (uint16_t)a->len + 1u);
-    f->label = id;
-    f->off = 0;
-    f->is16 = 0;
-    a_raw(a, 0u);
-}
-
-static int a_finish(asmt *a)
-{
-    int i;
-    for (i = 0; i < a->nfix; i++) {
-        struct fix *f = &a->fix[i];
-        if (!a->have[f->label]) {
-            return -1;
-        }
-        if (f->is16) {
-            uint16_t addr = (uint16_t)(a->label[f->label] + f->off);
-            a->buf[f->pos] = f->lo ? (uint8_t)(addr & 0xFFu)
-                                   : (uint8_t)(addr >> 8);
-        } else {
-            int disp = (int)a->label[f->label] - (int)f->abs_pc;
-            if (disp < -128 || disp > 127) {
-                return -1;
-            }
-            a->buf[f->pos] = (uint8_t)(int8_t)disp;
-        }
-    }
-    return 0;
-}
 
 /* ------------------------------------------------------------------ */
 /* 65C02 routines                                                      */
@@ -436,248 +267,43 @@ static int emit_driver(asmt *a, uint16_t base)
     return a_finish(a);
 }
 
-/* ------------------------------------------------------------------ */
-/* Bus + run loop                                                      */
-/* ------------------------------------------------------------------ */
-
-static uint8_t bus_read(void *ctx, uint16_t addr)
-{
-    bench_t *h = (bench_t *)ctx;
-    if (addr >= A2F_BULKIO_BASE && addr < A2F_BULKIO_BASE + A2F_BULKIO_REGS) {
-        uint8_t v = 0u;
-        a2f_bulkio_read(&h->bulk, (uint8_t)(addr - A2F_BULKIO_BASE), &v);
-        return v;
-    }
-    if (addr == A2F_BULKIO_SW_RDRAMRD) {
-        return (uint8_t)(h->ramrd ? 0x80u : 0u);
-    }
-    if (addr == A2F_BULKIO_SW_RDRAMWRT) {
-        return (uint8_t)(h->ramwrt ? 0x80u : 0u);
-    }
-    if (addr == A2F_BULKIO_SW_RD80STORE) {
-        return (uint8_t)(h->store80 ? 0x80u : 0u);
-    }
-    if (addr >= 0xC000u && addr <= 0xC0FFu) {
-        return 0u;
-    }
-    if (addr >= 0xE000u) {
-        return h->lc_hi[addr - 0xE000u];
-    }
-    if (addr >= 0xD000u) {
-        return 0u;
-    }
-    if (addr >= 0x0200u && h->store80) {
-        h->store80_on_during_data++;
-    }
-    return h->ramrd ? h->aux_ram[addr] : h->main_ram[addr];
-}
-
-static void bus_write(void *ctx, uint16_t addr, uint8_t v)
-{
-    bench_t *h = (bench_t *)ctx;
-    if (addr >= A2F_BULKIO_BASE && addr < A2F_BULKIO_BASE + A2F_BULKIO_REGS) {
-        a2f_bulkio_write(&h->bulk, (uint8_t)(addr - A2F_BULKIO_BASE), v);
-        return;
-    }
-    if (addr == A2F_BULKIO_SW_80STORE_OFF) {
-        h->store80 = 0u;
-        return;
-    }
-    if (addr == A2F_BULKIO_SW_80STORE_ON) {
-        h->store80 = 1u;
-        return;
-    }
-    if (addr == A2F_BULKIO_SW_RAMRD_OFF || addr == A2F_BULKIO_SW_RAMRD_ON) {
-        h->ramrd = (uint8_t)(addr == A2F_BULKIO_SW_RAMRD_ON);
-        return;
-    }
-    if (addr == A2F_BULKIO_SW_RAMWRT_OFF || addr == A2F_BULKIO_SW_RAMWRT_ON) {
-        h->ramwrt = (uint8_t)(addr == A2F_BULKIO_SW_RAMWRT_ON);
-        return;
-    }
-    if (addr >= 0xC000u && addr <= 0xC0FFu) {
-        h->bad_access++;
-        return;
-    }
-    if (addr >= 0xE000u) {
-        h->lc_hi[addr - 0xE000u] = v;
-        return;
-    }
-    if (addr >= 0x0200u && h->store80) {
-        h->store80_on_during_data++;
-    }
-    if (h->ramwrt) {
-        h->aux_ram[addr] = v;
-    } else {
-        h->main_ram[addr] = v;
-    }
-}
-
-static uint8_t vbus_read(uint16_t addr, bool isDbg)
-{
-    (void)isDbg;
-    return bus_read(&B, addr);
-}
-
-static void vbus_write(uint16_t addr, uint8_t v)
-{
-    bus_write(&B, addr, v);
-}
-
-static uint8_t pat_of(uint32_t i)
-{
-    return (uint8_t)(0x5Au + (uint8_t)(i * 7u) + (uint8_t)(i >> 8));
-}
-
-static void mem_init(void)
-{
-    uint32_t i;
-    memset(&B, 0, sizeof(B));
-    for (i = 0u; i < 65536u; i++) {
-        B.main_ram[i] = pat_of(i);
-        B.aux_ram[i] = (uint8_t)(pat_of(i) ^ 0xA5u);
-    }
-    B.bus.ctx = &B;
-    B.bus.read = bus_read;
-    B.bus.write = bus_write;
-    a2f_bulkio_init(&B.bulk, &B.bus);
-    B.store80 = 1u; /* hostile but legal: the engine clears and restores */
-}
-
-static void loader_init(uint16_t entry)
-{
-    uint8_t *p = &B.lc_hi[OFF_LOADER];
-    memcpy(p, PROLOGUE, sizeof(PROLOGUE));
-    p[6] = 0x20; /* JSR entry */
-    p[7] = (uint8_t)(entry & 0xFFu);
-    p[8] = (uint8_t)(entry >> 8);
-    p[9] = 0x4C; /* JMP halt */
-    p[10] = (uint8_t)(HALT_ADDR & 0xFFu);
-    p[11] = (uint8_t)(HALT_ADDR >> 8);
-    B.lc_hi[OFF_HALT] = 0x4C;
-    B.lc_hi[OFF_HALT + 1] = (uint8_t)(HALT_ADDR & 0xFFu);
-    B.lc_hi[OFF_HALT + 2] = (uint8_t)(HALT_ADDR >> 8);
-}
-
-/* LDY #len, LDX #x, JSR entry, JMP halt */
-static void loader_init_regs(uint8_t lenlo, uint8_t x, uint16_t entry)
-{
-    uint8_t *p = &B.lc_hi[OFF_LOADER];
-    memcpy(p, PROLOGUE, sizeof(PROLOGUE));
-    p[6] = 0xA0;
-    p[7] = lenlo;
-    p[8] = 0xA2;
-    p[9] = x;
-    p[10] = 0x20;
-    p[11] = (uint8_t)(entry & 0xFFu);
-    p[12] = (uint8_t)(entry >> 8);
-    p[13] = 0x4C;
-    p[14] = (uint8_t)(HALT_ADDR & 0xFFu);
-    p[15] = (uint8_t)(HALT_ADDR >> 8);
-}
-
-static void cpu_init(uint16_t entry)
-{
-    B.cpu = vrEmu6502New(CPU_W65C02, vbus_read, vbus_write);
-    B.halted = 0;
-    B.cpu_ticks = 0u;
-    B.engine_ticks = 0u;
-    loader_init(entry);
-    vrEmu6502SetPC(B.cpu, (uint16_t)(LC_BASE + OFF_LOADER));
-}
-
-static void cpu_free(void)
-{
-    if (B.cpu != NULL) {
-        vrEmu6502Destroy(B.cpu);
-        B.cpu = NULL;
-    }
-}
-
-static uint64_t run_to_halt(int with_engine)
-{
-    uint64_t guard = 0u;
-    while (!B.halted && guard < 100000000u) {
-        guard++;
-        if (vrEmu6502GetPC(B.cpu) == HALT_ADDR) {
-            B.halted = 1; /* stop before the halt loop's own instruction */
-            break;
-        }
-        if (with_engine && (B.bulk.status & A2F_BULK_ST_BUSY) != 0u) {
-            a2f_bulkio_cycle(&B.bulk);
-            B.engine_ticks++;
-            continue; /* the CPU is stretched by the engine's bus cycle */
-        }
-        vrEmu6502Tick(B.cpu);
-        B.cpu_ticks++;
-    }
-    return B.cpu_ticks + B.engine_ticks;
-}
-
-/* The exact a2emu65 accounting: same reset prologue, same break-before-
- * halt instruction loop, vrEmu6502InstCycle per instruction. Used by the
- * cross-check so the two tools can be compared cycle for cycle. */
-static uint64_t run_image_instcycles(const uint8_t *code, uint16_t load,
-                                     size_t len, uint16_t pc, uint16_t halt)
-{
-    uint64_t cycles = 0u;
-    VrEmu6502 *cpu;
-    memcpy(B.main_ram + load, code, len);
-    cpu = vrEmu6502New(CPU_W65C02, vbus_read, vbus_write);
-    vrEmu6502Reset(cpu);
-    vrEmu6502InstCycle(cpu); /* complete the reset sequence like a2emu65 */
-    vrEmu6502SetPC(cpu, pc);
-    while (cycles < 20000000u) {
-        if (vrEmu6502GetPC(cpu) == halt) {
-            break;
-        }
-        cycles += vrEmu6502InstCycle(cpu);
-    }
-    vrEmu6502Destroy(cpu);
-    return cycles;
-}
 
 /* ------------------------------------------------------------------ */
-/* Case runners                                                        */
+/* bulkio device binding                                               */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-    uint64_t sw_cycles;
-    uint64_t hw_wall;
-    uint64_t hw_cpu;
-    uint64_t hw_engine;
-    uint16_t eff;
-    int ok;
-    int err;
-} result_t;
+static a2f_bulkio_t g_bulk;
 
-static uint8_t snap_main[65536];
-static uint8_t snap_aux[65536];
-
-static void snapshot_ram(void)
+static int bwin_read(bh_dev_t *d, uint8_t off, uint8_t *out)
 {
-    memcpy(snap_main, B.main_ram, sizeof(snap_main));
-    memcpy(snap_aux, B.aux_ram, sizeof(snap_aux));
+    return a2f_bulkio_read((a2f_bulkio_t *)d->ctx, off, out);
 }
 
-/* Compare the full Main+Aux images except the $0100-$01FF stack page:
- * the two sides' JSR/return-address scratch differs by construction and
- * the model's operand window starts at $0200 anyway. */
-static int ram_matches(void)
+static int bwin_write(bh_dev_t *d, uint8_t off, uint8_t val)
 {
-    unsigned k;
-    for (k = 0u; k < 65536u; k++) {
-        if (k >= 0x0100u && k <= 0x01FFu) {
-            continue;
-        }
-        if (snap_main[k] != B.main_ram[k] || snap_aux[k] != B.aux_ram[k]) {
-            return 0;
-        }
-    }
-    return 1;
+    return a2f_bulkio_write((a2f_bulkio_t *)d->ctx, off, val);
 }
 
-/* dir_aux = 0: src Main -> dst Aux; dir_aux = 1: src Aux -> dst Main. */
+static int bbusy(bh_dev_t *d)
+{
+    a2f_bulkio_t *b = (a2f_bulkio_t *)d->ctx;
+    return (b->status & A2F_BULK_ST_BUSY) != 0u ? 1 : 0;
+}
+
+static void btick(bh_dev_t *d)
+{
+    a2f_bulkio_cycle((a2f_bulkio_t *)d->ctx);
+}
+
+static bh_dev_t g_bulk_dev = { bwin_read, bwin_write, NULL, NULL, bbusy, btick, &g_bulk };
+
+static void bench_mem_init(void)
+{
+    mem_init();
+    a2f_bulkio_init(&g_bulk, &B.bus);
+    g_bulk_dev.ctx = &g_bulk;
+}
+
 static void run_copy_case(uint16_t src, uint16_t dst, uint16_t n, int dir_aux,
                           result_t *r)
 {
@@ -693,7 +319,7 @@ static void run_copy_case(uint16_t src, uint16_t dst, uint16_t n, int dir_aux,
                   CELL_MODE) != 0) {
         return;
     }
-    mem_init();
+    bench_mem_init();
     memcpy(&B.lc_hi[OFF_COPY], as.buf, as.len);
     if (!dir_aux) {
         B.lc_hi[CELL_PROC - LC_BASE + 0u] = (uint8_t)(dst & 0xFFu);
@@ -718,7 +344,7 @@ static void run_copy_case(uint16_t src, uint16_t dst, uint16_t n, int dir_aux,
     if (emit_driver(&as, base) != 0) {
         return;
     }
-    mem_init();
+    bench_mem_init();
     memcpy(&B.lc_hi[OFF_DRIVER], as.buf, as.len);
     B.lc_hi[CELL_SRC - LC_BASE] = (uint8_t)(src & 0xFFu);
     B.lc_hi[CELL_SRC - LC_BASE + 1u] = (uint8_t)(src >> 8);
@@ -734,8 +360,8 @@ static void run_copy_case(uint16_t src, uint16_t dst, uint16_t n, int dir_aux,
     r->hw_wall = run_to_halt(1);
     r->hw_cpu = B.cpu_ticks;
     r->hw_engine = B.engine_ticks;
-    r->err = (B.bulk.status & A2F_BULK_ST_ERR) ? 1 : 0;
-    r->eff = B.bulk.moved;
+    r->err = (g_bulk.status & A2F_BULK_ST_ERR) ? 1 : 0;
+    r->eff = g_bulk.moved;
     cpu_free();
     r->ok = ram_matches();
     (void)i;
@@ -754,7 +380,7 @@ static void run_fill_case(uint16_t dst, uint16_t n, int aux, uint8_t pat,
     if (emit_fill(&as, base, CELL_PROC, CELL_PAGES, CELL_FIRST, pat) != 0) {
         return;
     }
-    mem_init();
+    bench_mem_init();
     memcpy(&B.lc_hi[OFF_FILL], as.buf, as.len);
     B.lc_hi[CELL_PROC - LC_BASE] = (uint8_t)(dst & 0xFFu);
     B.lc_hi[CELL_PROC - LC_BASE + 1u] = (uint8_t)(dst >> 8);
@@ -770,7 +396,7 @@ static void run_fill_case(uint16_t dst, uint16_t n, int aux, uint8_t pat,
     if (emit_driver(&as, base) != 0) {
         return;
     }
-    mem_init();
+    bench_mem_init();
     memcpy(&B.lc_hi[OFF_DRIVER], as.buf, as.len);
     B.lc_hi[CELL_DST - LC_BASE] = (uint8_t)(dst & 0xFFu);
     B.lc_hi[CELL_DST - LC_BASE + 1u] = (uint8_t)(dst >> 8);
@@ -784,8 +410,8 @@ static void run_fill_case(uint16_t dst, uint16_t n, int aux, uint8_t pat,
     r->hw_wall = run_to_halt(1);
     r->hw_cpu = B.cpu_ticks;
     r->hw_engine = B.engine_ticks;
-    r->err = (B.bulk.status & A2F_BULK_ST_ERR) ? 1 : 0;
-    r->eff = B.bulk.moved;
+    r->err = (g_bulk.status & A2F_BULK_ST_ERR) ? 1 : 0;
+    r->eff = g_bulk.moved;
     cpu_free();
     r->ok = ram_matches();
 }
@@ -804,7 +430,7 @@ static void run_scroll_case(uint16_t page, result_t *r)
                     CELL_PAT) != 0) {
         return;
     }
-    mem_init();
+    bench_mem_init();
     for (row = 0u; row < 24u; row++) {
         uint16_t addr = a2f_bulkio_text_addr(page, row, 0u);
         B.lc_hi[OFF_ROWTAB + row * 2u] = (uint8_t)(addr & 0xFFu);
@@ -823,7 +449,7 @@ static void run_scroll_case(uint16_t page, result_t *r)
     if (emit_driver(&as, base) != 0) {
         return;
     }
-    mem_init();
+    bench_mem_init();
     B.lc_hi[CELL_PAT - LC_BASE] = 0xA0u;
     B.lc_hi[CELL_MODEOP - LC_BASE] =
         (uint8_t)(A2F_BULK_OP_SCROLL |
@@ -834,8 +460,8 @@ static void run_scroll_case(uint16_t page, result_t *r)
     r->hw_wall = run_to_halt(1);
     r->hw_cpu = B.cpu_ticks;
     r->hw_engine = B.engine_ticks;
-    r->err = (B.bulk.status & A2F_BULK_ST_ERR) ? 1 : 0;
-    r->eff = B.bulk.moved;
+    r->err = (g_bulk.status & A2F_BULK_ST_ERR) ? 1 : 0;
+    r->eff = g_bulk.moved;
     cpu_free();
     r->ok = ram_matches();
 }
@@ -1049,6 +675,7 @@ int main(int argc, char **argv)
                                            1024u, 4096u };
     static const unsigned fill_sizes[] = { 64u, 256u, 1024u };
 
+    bh_default_dev = &g_bulk_dev;
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) {
             json = 1;
@@ -1153,7 +780,7 @@ int main(int argc, char **argv)
              * InstCycle accounting: the two tools must agree exactly. */
             uint64_t inproc;
             uint8_t image[0x400];
-            mem_init();
+            bench_mem_init();
             if (build_copy_image(256u, 0, image) != 0) {
                 fprintf(stderr, "cross-check image build failed\n");
                 return 1;

@@ -25,8 +25,9 @@ scripts/check-cogs-open-bsp.sh  # A2-1900 target gate: guard, host x2, cross, st
 
 `make test` is deterministic: every run reports `test_wpu: 2151 checks,
 0 failures` (plus the loopback/CDC/trace/GPIO-safe/W5500 suites), with 0
-warnings under `-std=c11 -Wall -Wextra -Werror -pedantic`.  The A2-1900
-suites are `test_wpu_gpio_safe` (40 checks), `test_w5500_spi` (51) and
+warnings under `-std=c11 -Wall -Wextra -Werror -pedantic`; `make test-asan`
+is the alias for the same suite under ASan/UBSan.  The A2-1900 suites are
+`test_wpu_gpio_safe` (40 checks), `test_w5500_spi` (51) and
 `test_w5500_independence` (100, canonical digest `67c2c9b5`).
 
 ### RP2350 cross-compilation (A2-1865)
@@ -36,9 +37,13 @@ suites are `test_wpu_gpio_safe` (40 checks), `test_w5500_spi` (51) and
 the trace service and the `wpu-runtime` verifier/VM/bridge with
 `arm-none-eabi-gcc -mcpu=cortex-m33 -mthumb -Os` under the host-strict warning
 set, partial-links them with `-nostdlib -r`, and reports the exact footprint.
-Measured on GCC 14.2.1 (2026-12-19, A2-1900): **17 objects, 0 warnings,
-`.text=13,188 .rodata=948 .data=0 .bss=36,896` (sum 51,032 B)** for the
-RP2350 image minus the SDK/startup. `make pico` still prints
+Measured on GCC 14.2.1 (2026-12-19, A2-1912 consolidated head): **17
+objects, 0 warnings, `.text=13,192 .rodata=948 .data=0 .bss=36,896` (sum
+51,036 B)** for the RP2350 image minus the SDK/startup (A2-1900 reported
+13,188/51,032; the +4 B is the merged board dispatch). `make pico` with
+`WPU_GH20_PREDICT=ON` additionally links the GH20 predictor into the
+reference image; `scripts/check-wpu-cross.sh` builds and stack-gates OFF,
+ON and the cogs-open target. `make pico` still prints
 `WPU-PICO-SKIP: full .uf2 link not qualified` and stays green without the SDK;
 `make pico-check` fails loudly for qualification runs.
 

@@ -29,14 +29,21 @@ set(PICO_BOARD pico2 CACHE STRING "Board type (RP2350)")
 set(WPU_PICO_USB_STDIO OFF CACHE BOOL
     "Enable USB CDC stdio on the Pico 2 WH dev target (A2-1865)")
 
+# A2-1882: link the GH20 chain predictor into the slot submit path.
+# OFF keeps the pre-A2-1882 image (the slot glue is not part of the
+# baseline target); ON adds the slot glue, the flag-gated port and the
+# static tool core (freestanding, pico-sdk newlib runtime).
+set(WPU_GH20_PREDICT OFF CACHE BOOL
+    "Enable the GH20 chain predictor in the slot submit path (A2-1882)")
+
 include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(wpu_rp2350 C CXX ASM)
 
-# A2-1877: PICO_STACK_SIZE is a compile definition consumed by crt0.S (the
-# A2-1875 CMake cache variable never reached the link: __StackTop-__StackBottom
+# A2-1877/A2-1898: PICO_STACK_SIZE is a compile definition consumed by crt0.S
+# (a plain CMake cache variable never reached the link: __StackTop-__StackBottom
 # stayed 0x800).  The core-0 stack lives in SCRATCH_Y (4 KiB), so 0x1000 is the
 # whole bank; the 36 KiB wpu_verify scratch moved to static storage instead.
-set(WPU_PICO_STACK_SIZE 0x1000 CACHE STRING "Core-0 main stack (A2-1877, <= 0x1000)")
+set(WPU_PICO_STACK_SIZE 0x1000 CACHE STRING "Core-0 main stack (A2-1877/A2-1898, <= 0x1000)")
 
 # A2-1900: the clean-slate open CoGS target (main_cogs_open.c) builds
 # alongside the reference target.  It shares the WPU core/runtime sources,
@@ -66,9 +73,10 @@ set(WPU_COMMON_SOURCES
     ../../wpu-runtime/src/wpu_rp2350_bridge.c
 )
 
+# A2-1877: single standalone USB CDC entry (A2-1875 main_cdc.c +
+# A2-1876 pico_stdio_usb transport); see main_cdc.c header.  A2-1912 folded
+# the A2-1882/A2-1888 GH20 predictor self-test into this entry.
 add_executable(wpu-rp2350-firmware
-    # A2-1877: single standalone USB CDC entry (A2-1875 main_cdc.c +
-    # A2-1876 pico_stdio_usb transport); see main_cdc.c header.
     main_cdc.c
     ${WPU_COMMON_SOURCES}
 )
@@ -78,6 +86,33 @@ target_include_directories(wpu-rp2350-firmware PRIVATE
 target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
 target_compile_definitions(wpu-rp2350-firmware PRIVATE
     PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE})
+
+# A2-1882: optional GH20 predictor in the real slot submit path.
+if (WPU_GH20_PREDICT)
+    set(WPU_GH20_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_mmio.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_firmware.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_gh20_predict.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/wpu-predictor/wpu_predictor.c)
+    target_sources(wpu-rp2350-firmware PRIVATE ${WPU_GH20_SOURCES})
+    target_include_directories(wpu-rp2350-firmware PRIVATE
+        ..
+        ../../../tools/wpu-predictor)
+    # A2-1882/A2-1888: link the flag-gated port.
+    # A2-1890 size budget: the slot glue inits the port at capacity 32 and
+    # interns only the 15-byte a2tr symbol families, so the target sizes
+    # its core tables for that (WP_MAX_CAPACITY=32, WP_STR_LEN=16) and the
+    # added sources are size-optimised (target Release is -O3).  The host
+    # gates build the same sources with the default 64/40 and must remain
+    # decision-identical.
+    target_compile_definitions(wpu-rp2350-firmware PRIVATE
+        WPU_GH20_PREDICT=1 WPU_RP2350=1
+        WP_FREESTANDING=1 WP_FREESTANDING_NO_SHIMS=1
+        WP_MAX_CAPACITY=32 WP_STR_LEN=16)
+    set_source_files_properties(${WPU_GH20_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-Os")
+endif()
+
 # A2-1877: -fstack-usage under the real SDK for the stack audit (.su files).
 # A2-1884: -fcallgraph-info=su feeds tools/a2stack.py for the linked-ELF stack gate.
 target_compile_options(wpu-rp2350-firmware PRIVATE -fstack-usage -fcallgraph-info=su)

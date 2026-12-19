@@ -307,6 +307,8 @@ typedef struct {
     uint32_t capture_lut;  /* passive tap (0 when not built) */
     uint32_t bulkio_lut;
     uint32_t bulkio_ff;
+    uint32_t reducer_lut;  /* streaming reducer (A2-1656); 0 when absent */
+    uint32_t reducer_ff;
 } a2f_budget_plan_t;
 
 /* Config-guarded budget check: returns 1 when the summed LUTs fit

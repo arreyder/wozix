@@ -743,7 +743,7 @@ int a2f_budget_plan_check(const a2f_budget_plan_t *plan)
         return 0;
     }
     total = plan->video_lut + plan->mockingboard_lut + plan->capture_lut +
-            plan->bulkio_lut;
+            plan->bulkio_lut + plan->reducer_lut;
     return (total <= plan->fabric_lut) ? 1 : 0;
 }
 

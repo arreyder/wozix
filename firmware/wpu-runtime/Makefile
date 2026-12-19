@@ -18,7 +18,8 @@ RP2350_DIR := ../wpu-rp2350
 BRIDGE_SRC := src/wpu_rp2350_bridge.c \
 	$(RP2350_DIR)/src/wpu_crc.c $(RP2350_DIR)/src/wpu_ring.c \
 	$(RP2350_DIR)/src/wpu_proto.c $(RP2350_DIR)/src/wpu_board_a2pico2.c \
-	$(RP2350_DIR)/src/wpu_board_cogs.c
+	$(RP2350_DIR)/src/wpu_board_cogs.c \
+	$(RP2350_DIR)/src/wpu_board_cogs_open.c
 BRIDGE_TEST_SRC := test/test_wpu_bridge.c
 BRIDGE_HDRS := include/wpu_rp2350_bridge.h include/wpu_mod.h \
 	$(RP2350_DIR)/include/wpu_abi.h $(RP2350_DIR)/include/wpu_bsp.h

@@ -169,10 +169,24 @@ if [ -n "${PICO_SDK_PATH:-}" ]; then
     rm -rf "$PB"
     CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-12} \
         make -C "$FW" pico BUILD="$PB" >"$OUT/pico-elf.log" 2>&1
-    note $? "pico ELF build for the stack gates"
+    note $? "pico ELF build for the stack gates (OFF)"
     stack_gate "$PB/pico/wpu-rp2350-firmware.elf" \
         "$PB/pico/CMakeFiles/wpu-rp2350-firmware.dir" firmware
-    note $? "reference ELF stack covers its worst modeled chain + margin ${MARGIN} B"
+    note $? "OFF reference ELF stack covers its worst modeled chain + margin ${MARGIN} B"
+
+    # A2-1912: the GH20 predictor target builds from the same consolidated
+    # head into its own tree; gate its linked-ELF stack independently
+    # (A2-1884/A2-1894).
+    PB_ON="$OUT/pico-elf-on"
+    rm -rf "$PB_ON"
+    CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-12} \
+        make -C "$FW" pico BUILD="$PB_ON" WPU_GH20_PREDICT=ON \
+        >"$OUT/pico-elf-on.log" 2>&1
+    note $? "pico ELF build with the GH20 predictor (WPU_GH20_PREDICT=ON)"
+    stack_gate "$PB_ON/pico/wpu-rp2350-firmware.elf" \
+        "$PB_ON/pico/CMakeFiles/wpu-rp2350-firmware.dir" firmware-on
+    note $? "predictor-ON ELF stack covers its worst modeled chain + margin ${MARGIN} B"
+
     COGS_ELF="$PB/pico/wpu-rp2350-cogs-open-firmware.elf"
     if [ -f "$COGS_ELF" ]; then
         stack_gate "$COGS_ELF" \
@@ -184,6 +198,16 @@ if [ -n "${PICO_SDK_PATH:-}" ]; then
     fi
 else
     echo "WPU-ELF-STACK-SKIP: linked-ELF stack gates not run (PICO_SDK_PATH is not set)"
+fi
+
+# A2-1912: record the three image digests on the consolidated head (the
+# report and the physical-test proposal pin these; nothing is flashed).
+if [ -n "${PICO_SDK_PATH:-}" ]; then
+    for img in "$OUT/pico-elf/pico/wpu-rp2350-firmware.uf2" \
+               "$OUT/pico-elf-on/pico/wpu-rp2350-firmware.uf2" \
+               "$OUT/pico-elf/pico/wpu-rp2350-cogs-open-firmware.uf2"; do
+        [ -f "$img" ] && echo "crosscheck image: $(sha256sum "$img" | awk '{print $1}')  $(basename "$img")  $(stat -c %s "$img") B  [$(dirname "$img" | sed "s|$OUT/||")]"
+    done
 fi
 
 echo "check-wpu-cross: PASS=$pass FAIL=$fail"

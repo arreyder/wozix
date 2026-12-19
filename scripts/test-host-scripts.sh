@@ -154,6 +154,12 @@ gcc -std=c99 -Wall -Wextra -Werror -I apps/maux \
 "$REPO_ROOT/build/crtidle_host_test"
 echo "== host-scripts: /bin/time core + WOZIX_NO_OFFLOAD switch (A2-1645) =="
 bash "$REPO_ROOT/scripts/test-time.sh"
+echo "== host-scripts: /bin/wpupred core + portable WPU client (A2-1670) =="
+bash "$REPO_ROOT/scripts/test-wpupred.sh"
+echo "== host-scripts: masked service-chain predictor + A2-1631 replay (A2-1828) =="
+python3 -I -B "$REPO_ROOT/scripts/test-wpu-predictor-masked-replay.py"
+echo "== host-scripts: C99 fixed-memory predictor differential (A2-1869) =="
+python3 -I -B "$REPO_ROOT/scripts/test-a21869-parity.py"
 echo "== host-scripts: TUI dirty-row cache (A2-1082) =="
 gcc -O1 -fsanitize=address,undefined -I apps/maux -o build/tui-diff-host-test apps/maux/tui_diff_host_test.c
 build/tui-diff-host-test

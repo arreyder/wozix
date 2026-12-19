@@ -187,9 +187,10 @@ int wpu_verify(const uint8_t *mod, size_t len)
     /* Pass 1: decode the whole code region; it must tile exactly.
      * Record instruction boundaries and validate opcode/jump/host
      * operands for every instruction, reachable or not. */
-    /* A2-1877: verifier scratch (36 KiB) lives in static storage, not on the
-     * stack: the RP2350 main stack is 2 KiB (SCRATCH_Y).  Every element
-     * read is initialised first in this call; not reentrant/thread-safe. */
+    /* A2-1877/A2-1898: verifier scratch (36 KiB) lives in static storage,
+     * not on the stack: the RP2350 main stack is 4 KiB (SCRATCH_Y,
+     * WPU_PICO_STACK_SIZE in pico/CMakeLists.txt).  Every element read is
+     * initialised first in this call; not reentrant/thread-safe. */
     static uint8_t boundary[WPU_CODE_MAX];
     memset(boundary, 0, sizeof(boundary));
     for (uint32_t pc = 0; pc < hdr.code_len;) {
@@ -233,6 +234,7 @@ int wpu_verify(const uint8_t *mod, size_t len)
     /* Pass 2: stack-depth dataflow from the entrypoint. Each reachable
      * pc must be reached with one consistent depth that never exceeds
      * the stack ceiling and never underflows an instruction. */
+    /* A2-1898: static like pass 1's boundary (see above). */
     static int32_t depth[WPU_CODE_MAX];
     static uint32_t work[WPU_CODE_MAX];
     for (uint32_t i = 0; i < hdr.code_len; i++)

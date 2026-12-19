@@ -231,7 +231,6 @@ static void test_boards(void)
     CHECK(wpu_caps_encode(o, pl, &flags) == WPU_CAPS_PAYLOAD_LEN &&
               (flags & WPU_CAPS_FLAG_PINMAP_PROBED) == 0u,
           "placeholder map does not report PINMAP_PROBED");
-
     pm.gpio[3] = pm.gpio[2];
     CHECK(wpu_board_validate(&m, err, sizeof err) == -1, "duplicate gpio");
     pm.gpio[3] = 5u;

@@ -45,7 +45,7 @@ back identity or counters.
 | `$C0C9` | `ROW` (scroll rows−1; 0 or 23) | latched `ROW` |
 | `$C0CA` | `STRIDE` (scroll row bytes; 0 or 40) | latched `STRIDE` |
 | `$C0CB` | `IRQ_ACK` (write 1 clears) | `IRQ` state (0/1) |
-| `$C0CC–$C0CF` | reserved (ignored) | 0 |
+| `$C0CC–$C0CF` | reserved (A2-1656: streaming-reducer side-port) | 0 |
 
 **`CTRL`** — `START` `$01`, `ABORT` `$02`, `IRQ_EN` `$04`, `LC_EN`
 `$08` (caller proves the LC is mapped and write-enabled), `OVL_SAFE`

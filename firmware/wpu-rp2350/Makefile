@@ -14,6 +14,8 @@
 
 CC      ?= cc
 WPU_PICO_USB_STDIO ?= ON
+# A2-1882: link the GH20 chain predictor into the slot submit path.
+WPU_GH20_PREDICT ?= OFF
 AR      ?= ar
 CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -Werror -pedantic
 INCDIR   = include
@@ -117,7 +119,7 @@ CROSS_FIRMWARE_SRCS = $(SRCS) $(NET_SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
 PROF_SRC = wpu_mmio.c test/test_wpu_profile.c
 PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
-.PHONY: all test test-plain test-sanitize pico pico-check crosscheck cdc-sim clean
+.PHONY: all test test-plain test-sanitize test-asan pico pico-check crosscheck cdc-sim clean
 
 all: $(LIB) $(NET_LIB) $(TRACE_OBJ)
 
@@ -198,6 +200,9 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    $(IND_TEST_SRC) -o $(BUILD)/test_w5500_independence_plain
 	$(BUILD)/test_w5500_independence_plain
 
+# A2-1912: `test-asan` is the conventional alias for the sanitizer suite.
+test-asan: test-sanitize
+
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
     $(GPIO_SAFE_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) | $(BUILD)
@@ -255,7 +260,7 @@ ifeq ($(strip $(PICO_SDK_PATH)),)
 	@echo "WPU-PICO-SKIP: pico cross-build not qualified (PICO_SDK_PATH is not set); host CI stays green"
 else
 	@echo "pico: PICO_SDK_PATH=$(PICO_SDK_PATH), PICO_BOARD=pico2"
-	cmake -S pico -B $(BUILD)/pico -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO)
+	cmake -S pico -B $(BUILD)/pico -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO) -DWPU_GH20_PREDICT=$(WPU_GH20_PREDICT)
 	cmake --build $(BUILD)/pico --parallel
 	@echo "pico: cross-build OK (bench bring-up step; see docs/hardware/wpu/rp2350-bsp-architecture.md)"
 endif
