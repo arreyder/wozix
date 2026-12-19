@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include "tinyfmt.h"
 
 #include "du_core.h"
@@ -106,12 +107,18 @@ static unsigned long du_walk(const char *path, int depth, int is_arg)
         tf_puts(2, path);
         tf_puts(2, "'\n");
         rc = 1;
+        /* A2-1942 (F4): still emit this directory's own total so a
+         * failed open does not swallow valid entries already walked. */
+        if (!opts.summarize)
+            print_total(total, path);
         return total;
     }
     while ((de = readdir(d)) != (struct dirent *)0) {
         const char *name = de->d_name;
         char *child;
         unsigned n = 0;
+        if (name[0] == '\0')
+            continue;
         if (name[0] == '.' && (name[1] == '\0' ||
             (name[1] == '.' && name[2] == '\0')))
             continue;
@@ -143,6 +150,45 @@ static unsigned long du_walk(const char *path, int depth, int is_arg)
     return total;
 }
 
+/* A2-1942 (F4): `du tarin` on the guest exited rc=1 with empty
+ * stdout (A2-1928). The kernel VFS probe gates on absolute virtual
+ * paths (the same CSEG_VPROBE class as chmod F8), while plain
+ * relative operands pass through the SDK unchanged. Absolutize each
+ * operand against getcwd() before walking so every lstat/opendir
+ * (and every constructed child path) is absolute on the guest.
+ * Printed paths for relative operands become absolute; this keeps
+ * the operand name in the output. On getcwd failure or overflow the
+ * operand is walked unchanged. */
+static char du_abs[DU_PATH_LEN + 64];
+
+static const char *du_absolutize(const char *path)
+{
+    char cwd[64];
+    unsigned n = 0, k;
+
+    if (!path || path[0] == '/')
+        return path;
+    if (getcwd(cwd, sizeof cwd) == (char *)0)
+        return path;
+    while (cwd[n] && n < sizeof du_abs - 1) {
+        du_abs[n] = cwd[n];
+        n++;
+    }
+    if (n > 1 && du_abs[n - 1] == '/')
+        --n;
+    if ((n == 0 || du_abs[n - 1] != '/') && n < sizeof du_abs - 1)
+        du_abs[n++] = '/';
+    if (n == 0)
+        du_abs[n++] = '/';
+    for (k = 0; path[k]; k++) {
+        if (n >= sizeof du_abs - 1)
+            return path;
+        du_abs[n++] = path[k];
+    }
+    du_abs[n] = '\0';
+    return du_abs;
+}
+
 int main(int argc, char **argv)
 {
     if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
@@ -163,7 +209,7 @@ int main(int argc, char **argv)
         return rc;
     }
     for (i = first; i < argc; i++) {
-        unsigned long t = du_walk(argv[i], 0, 1);
+        unsigned long t = du_walk(du_absolutize(argv[i]), 0, 1);
         if (opts.summarize)
             print_total(t, argv[i]);
     }

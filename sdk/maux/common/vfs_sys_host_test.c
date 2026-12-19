@@ -86,6 +86,42 @@ unsigned char maux_syscall(unsigned char call, void *parm)
         memcpy(c->bytes, parm, (size_t)n);
     if (call == MLI_GETINFO && parm)
         ((unsigned char *)parm)[3] = 0x01;   /* preset access byte: read on */
+    if (call == MLI_GETPFX && parm) {
+        /* A2-1942: chmod absolutizes relative names via GETPFX. Answer
+         * without consuming the script. The shipped code stores only
+         * the low 16 bits of its static BSS prefix buffer in the parm
+         * block (the 16-bit target shape), so recover the real buffer
+         * by scanning BSS for the slot whose low 16 bits match and
+         * whose bytes are zero or already hold this prefix. Fill it
+         * with the Pascal prefix "/root/os-dogfood" (dogfood cwd). */
+        extern char __bss_start, _end;
+        unsigned char *pp = (unsigned char *)parm;
+        unsigned stored = pp[1] | (pp[2] << 8);
+        static const char want[] = "/root/os-dogfood";
+        size_t i, last = (size_t)(&_end - &__bss_start);
+        for (i = 0; i + 65 <= last; i++) {
+            unsigned char *cand = (unsigned char *)&__bss_start + i;
+            unsigned j;
+            int plausible;
+            if (((unsigned)(uintptr_t)cand & 0xFFFFu) != stored)
+                continue;
+            plausible = 1;
+            for (j = 0; j < 65; j++) {
+                unsigned char wb = (j == 0) ? (unsigned char)(sizeof want - 1)
+                    : (j < sizeof want) ? (unsigned char)want[j - 1] : 0;
+                if (cand[j] != 0 && cand[j] != wb) {
+                    plausible = 0;
+                    break;
+                }
+            }
+            if (!plausible)
+                continue;
+            cand[0] = (unsigned char)(sizeof want - 1);
+            memcpy(cand + 1, want, sizeof want - 1);
+            return 0;
+        }
+        return 0xE2;    /* no plausible buffer: GETPFX fails */
+    }
     if (g_iscript < g_nscript)
         return g_script[g_iscript++];
     return 0;
@@ -483,16 +519,33 @@ static void test_chmod_paths(void)
           "chmod VFS block: mask MODE, mode 0755");
 
     mock_reset(enosys_fb, 3);
-    check(chmod("/x", 0644) == 0, "chmod ENOSYS falls back, returns 0");
-    check(g_ncalls == 3 && g_calls[1].nr == MLI_GETINFO && g_calls[2].nr == MLI_SETINFO,
-          "chmod ENOSYS fallback sequence: VSETATTR, GETINFO, SETINFO");
+    /* A2-1942: 0644 is unrepresentable via the ProDOS access-byte
+     * fallback, so ENOSYS must fail honestly (supersedes the pre-F8
+     * expectation of a silent fallback returning 0). */
+    check(chmod("/x", 0644) == -1 && errno == ENOSYS, "chmod ENOSYS + 0644 unrepresentable: honest ENOSYS");
+    check(g_ncalls == 1, "chmod ENOSYS + 0644: no GETINFO/SETINFO fallback issued");
+    mock_reset(enosys_fb, 3);
+    check(chmod("/x", 0777) == 0, "chmod ENOSYS + 0777 representable falls back, 0");
     check(g_calls[2].bytes[0] == 7, "chmod fallback SETINFO pcount == 7");
     check(g_calls[2].bytes[3] == 0xC3,
-          "chmod fallback access byte: read|write|rename|destroy (0644) == $C3");
+          "chmod fallback access byte: read|write|rename|destroy (0777) == $C3");
 
     mock_reset(novol_fb, 3);
-    check(chmod("/x", 0644) == 0 && g_ncalls == 3,
-          "chmod MLIE_NOVOL falls back to ProDOS");
+    check(chmod("/x", 0777) == 0 && g_ncalls == 3,
+          "chmod MLIE_NOVOL falls back to ProDOS (0777)");
+    mock_reset(novol_fb, 1);
+    check(chmod("/x", 0755) == -1 && errno == ENOSYS && g_ncalls == 1,
+          "chmod MLIE_NOVOL + 0755 unrepresentable: -1/ENOSYS, no fallback");
+    /* A2-1942 F8 core: relative name absolutized via GETPFX so the
+     * kernel VFS probe sees an absolute path and 0755 reaches
+     * mx_setattr instead of the lossy ProDOS fallback. */
+    mock_reset(ok, 1);
+    check(chmod("a", 0755) == 0, "chmod relative a 0755 returns 0");
+    check(g_ncalls == 2 && g_calls[0].nr == MLI_GETPFX && g_calls[1].nr == SYS_VSETATTR,
+          "chmod relative: GETPFX then SYS_VSETATTR only");
+    check(path_at(g_calls[1].bytes, 1, "/root/os-dogfood/a") &&
+          rd16(g_calls[1].bytes + VSA_OFF_MODE) == 0755,
+          "chmod relative: VSETATTR path absolute, mode 0755");
 
     mock_reset(hard, 1);
     check(chmod("/bin/x", 0644) == -1 && errno == EACCES && g_ncalls == 1,

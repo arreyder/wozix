@@ -224,13 +224,76 @@ int rename(const char *from, const char *to)
     return e ? maux_fail(e) : 0;
 }
 
+/* A2-1942 (F8): the cutseg VFS probe (CSEG_VPROBE/VFS_PROBE) gates
+ * SYS_VSETATTR on an ABSOLUTE virtual path; a plain relative name such
+ * as "a" fails the probe and returns MLIE_NOVOL even on the Minix root.
+ * chmod() then fell into the ProDOS GETINFO/SETINFO fallback, whose
+ * access byte can only express owner write + exec-by-type, so e.g.
+ * chmod 755 on a 0777 file returned 0 without changing any mode bit
+ * the caller asked for (A2-1928/A2-1935 dogfood F8). Absolutize a
+ * relative name against the MLI prefix here (no fs.o pull: GETPFX is a
+ * direct MLI call, the same shape getcwd() in fs.c uses) so VSETATTR
+ * reaches the kernel's mx_setattr with the full mode. On any GETPFX
+ * failure or overflow the original name is used unchanged. */
+static char chmod_abs[129];
+
+static const char *chmod_absolutize(const char *name)
+{
+    static unsigned char pfx[65];
+    unsigned char p[3];
+    unsigned n = 0, i, k;
+
+    if (!name || name[0] == '/')
+        return name;
+    p[0] = 1;
+    p[1] = (unsigned char)(unsigned)pfx;
+    p[2] = (unsigned)(unsigned)pfx >> 8;
+    if (maux_syscall(MLI_GETPFX, p) != 0)
+        return name;
+    for (i = 0; i < pfx[0]; i++) {
+        if (n >= sizeof chmod_abs - 1)
+            return name;
+        chmod_abs[n++] = (char)(pfx[1 + i] & 0x7F);
+    }
+    if (n > 1 && chmod_abs[n - 1] == '/')
+        --n;
+    if (n == 0 || chmod_abs[n - 1] != '/') {
+        if (n >= sizeof chmod_abs - 1)
+            return name;
+        chmod_abs[n++] = '/';
+    }
+    for (k = 0; name[k]; k++) {
+        if (n >= sizeof chmod_abs - 1)
+            return name;
+        chmod_abs[n++] = name[k];
+    }
+    chmod_abs[n] = '\0';
+    return chmod_abs;
+}
+
+/* A2-1942 (F8): the ProDOS fallback can only reproduce modes whose
+ * group and other classes exactly equal the owner class (access byte
+ * carries read/write for all classes alike; the kernel's SET_INFO
+ * rewrites only write bits + exec-by-type). Anything else (0755,
+ * 0644, 0600, ...) silently keeping the old group/other bits while
+ * returning 0 is the F8 bug: fail honestly with ENOSYS instead. */
+static int chmod_fallback_representable(mode_t mode)
+{
+    unsigned owner = ((unsigned)mode >> 6) & 7u;
+    unsigned group = ((unsigned)mode >> 3) & 7u;
+    unsigned other = (unsigned)mode & 7u;
+
+    return group == owner && other == owner;
+}
+
 /* ProDOS access byte: $80 destroy, $40 rename, $02 write, $01 read. */
 int chmod(const char *name, mode_t mode)
 {
     struct maux_vsetattr a;
     unsigned char g[18], e;
+    const char *absname = chmod_absolutize(name);
 
-    a.path = name;
+    a.path = absname;
     a.mask = VSA_M_MODE;
     a.mode = mode;
     a.uid = 0;
@@ -240,7 +303,9 @@ int chmod(const char *name, mode_t mode)
         return 0;
     if (!vfs_fallback())
         return -1;              /* errno already set by maux_vsetattr */
-    if ((e = maux_mkpath(maux_path, name)) != 0)
+    if (!chmod_fallback_representable(mode))
+        return maux_fail(MAUX_ERR_NOSYS);   /* honest ENOSYS, not silent 0 */
+    if ((e = maux_mkpath(maux_path, absname)) != 0)
         return maux_fail(e);
     g[0] = 10;
     g[1] = (unsigned char)(unsigned)maux_path;
