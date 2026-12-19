@@ -5,7 +5,9 @@ Zero-dependency Python 3. Targets the exact firmware/wpu-runtime ISA and
 header format (wpu_mod.h): 48-byte header, 8-byte import entries, then
 bytecode. Assembling the wpuctl built-in `sum`/`xor` sources reproduces
 the built-in images byte-for-byte (verified by scripts/test-wpuctl-host.sh
-against images dumped from the C core).
+against images dumped from the C core).  The A2-1586 offload workloads
+(firmware/wpu-runtime/workloads/*.wpuasm) are assembled with this tool
+and exercised by the firmware host suites.
 
 Usage:
   wpuasm.py asm <in.wpuasm> -o <out.wpu> [--module-id <hex|dec>]
@@ -18,7 +20,8 @@ Assembly syntax (one instruction per line; ';' and '#' start comments):
   .stack_ceiling 8
   .fuel 1000
   .entry 0
-  .caps reduce             (names: crc32 xor_fold mem_read mem_write reduce;
+  .caps reduce             (names: crc32 xor_fold mem_read mem_write reduce
+                            input_len out_len;
                             '+' or '|' separated, or a number)
   .import REDUCE_SUM reduce
   loop:
@@ -45,6 +48,8 @@ CAPS_BITS = {
     "mem_read": (1 << 2),
     "mem_write": (1 << 3),
     "reduce": (1 << 4),
+    "input_len": (1 << 5),
+    "out_len": (1 << 6),
 }
 HOST_CALLS = {
     "CRC32": 1,
@@ -52,6 +57,7 @@ HOST_CALLS = {
     "MEM_READ": 3,
     "MEM_WRITE": 4,
     "REDUCE_SUM": 5,
+    "INPUT_LEN": 6,
 }
 HOST_NAMES = {v: k for k, v in HOST_CALLS.items()}
 

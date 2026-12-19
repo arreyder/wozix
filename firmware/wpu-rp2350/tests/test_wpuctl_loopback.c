@@ -9,6 +9,7 @@
 #include "wpu_bsp.h"
 #include "wpu_mod.h"
 #include "wpu_rp2350_bridge.h"
+#include "wpu_trace_svc.h"
 #include "wpuctl_core.h"
 
 #include <stdio.h>
@@ -50,6 +51,7 @@ static void check_constants(void)
     CHECK(WCTL_BR_EXEC == WPU_BR_T_EXEC);
     CHECK(WCTL_BR_UNLOAD == WPU_BR_T_UNLOAD);
     CHECK(WCTL_BST_NO_MODULE == WPU_BST_NO_MODULE);
+    CHECK(WPU_BST_VM_FAULT == 0x27u && WPU_BST_OVERFLOW == 0x25u);
     CHECK(WCTL_BST_VERIFY == WPU_BST_VERIFY);
     CHECK(WCTL_BST_FUEL == WPU_BST_FUEL);
     CHECK(WCTL_MOD_MAX == WPU_BRIDGE_MOD_MAX);
@@ -65,6 +67,25 @@ static void check_constants(void)
     CHECK(WCTL_LIST_OFF_FLAGS == WPU_BR_LIST_OFF_FLAGS);
     CHECK(WCTL_LIST_OFF_SLOT == WPU_BR_LIST_OFF_SLOT);
     CHECK(WCTL_LIST_FLAG_LOADED == WPU_BR_LIST_FLAG_LOADED);
+    CHECK(WCTL_CAP_TRACE == WPU_CAP_TRACE);
+    CHECK(WCTL_TR_ARM == WPU_TR_T_ARM && WCTL_TR_STATUS == WPU_TR_T_STATUS);
+    CHECK(WCTL_TR_DRAIN == WPU_TR_T_DRAIN && WCTL_TR_RESET == WPU_TR_T_RESET);
+    CHECK(WCTL_TR_RSP(WCTL_TR_ARM) == WPU_TR_RSP(WPU_TR_T_ARM));
+    CHECK(WCTL_TRST_BAD_PAYLOAD == WPU_TRST_BAD_PAYLOAD &&
+          WCTL_TRST_BAD_FILTER == WPU_TRST_BAD_FILTER &&
+          WCTL_TRST_BAD_INDEX == WPU_TRST_BAD_INDEX &&
+          WCTL_TRST_BAD_CHUNK == WPU_TRST_BAD_CHUNK);
+    CHECK(WCTL_TR_ARM_LEN == WPU_TR_ARM_LEN &&
+          WCTL_TR_STATUS_LEN == WPU_TR_STATUS_LEN &&
+          WCTL_TR_DRAIN_REQ_LEN == WPU_TR_DRAIN_REQ_LEN &&
+          WCTL_TR_DRAIN_RSP_HDR == WPU_TR_DRAIN_RSP_HDR &&
+          WCTL_TR_DRAIN_MAX_RECORDS == WPU_TR_DRAIN_MAX_RECORDS &&
+          WCTL_TR_RECORD_LEN == A2F_RECORD_SIZE &&
+          WCTL_TR_HEADER_LEN == A2F_HEADER_SIZE);
+    CHECK(WCTL_TR_ARM_OFF_WINDOW == WPU_TR_ARM_OFF_WINDOW &&
+          WCTL_TR_ST_OFF_CAPTURED == WPU_TR_ST_OFF_CAPTURED);
+    CHECK(WCTL_TR_FIELD_IO_MODE == WPU_TR_FIELD_IO_MODE &&
+          WCTL_TR_FIELD_TRIG_MODE == WPU_TR_FIELD_TRIG_MODE);
     CHECK(wctl_crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u);
     /* CRC-16/CCITT-FALSE standard check value. */
     CHECK(wctl_crc16((const uint8_t *)"123456789", 9) == 0x29B1u);
@@ -102,7 +123,7 @@ static uint8_t rx_storage[RING_CAP], tx_storage[RING_CAP];
 static wpu_ring_t rx_ring, tx_ring;
 static wpu_proto_t proto;
 static wpu_bridge_t bridge;
-static uint8_t arena[4096];
+static uint8_t arena[16384];
 
 typedef struct {
     int present;          /* 0 = empty slot: bytes vanish, nothing answers */
@@ -149,14 +170,14 @@ static int loop_get(void *vctx, uint8_t *out)
     return 1;
 }
 
-static void setup(int present)
+static void setup_cap(int present, uint32_t fuel_cap)
 {
     memset(rx_storage, 0, sizeof rx_storage);
     memset(tx_storage, 0, sizeof tx_storage);
     CHECK(wpu_ring_init(&rx_ring, rx_storage, RING_CAP) == 0);
     CHECK(wpu_ring_init(&tx_ring, tx_storage, RING_CAP) == 0);
     wpu_proto_init(&proto, wpu_board_a2pico2());
-    wpu_bridge_init(&bridge, arena, sizeof arena, 0);
+    wpu_bridge_init(&bridge, arena, sizeof arena, fuel_cap);
     CHECK(wpu_bridge_attach(&bridge, &proto) == 0);
     loop_ctx.present = present;
     loop_ctx.corrupt_at_put = -1;
@@ -167,6 +188,11 @@ static void setup(int present)
     bus.put = loop_put;
     bus.get = loop_get;
     wpuctl_init(&client, &bus);
+}
+
+static void setup(int present)
+{
+    setup_cap(present, 0u);
 }
 
 /* --- module builder (same layout as test_wpu_bridge.c) --------------------- */
@@ -229,7 +255,9 @@ static size_t build(uint8_t *mod, uint32_t id, const uint8_t *code,
     return off + code_len;
 }
 
-static uint8_t mod_crc[1024], mod_add[1024], mod_loop[1024];
+static uint8_t mod_crc[1024], mod_add[1024], mod_loop[1024], mod_lsum[1024];
+static uint16_t len_lsum = 0u;
+#define WL_LSUM_ID 0xA205u
 static size_t len_crc, len_add, len_loop;
 static cb_t cb;
 
@@ -253,6 +281,21 @@ static void build_modules(void)
     cb.n = 0;
     emit_imm(&cb, WPU_OP_JMP, 0);
     len_loop = build(mod_loop, 0xA203, cb.b, cb.n, NULL, 0, 0, 64, 1000);
+
+    /* A2-1598 length-aware sum: sums mem[0..INPUT_LEN). */
+    {
+        static const wpu_import_t imp_lsum[] = {
+            {WPU_HOST_REDUCE_SUM, WPU_CAP_REDUCE},
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_REDUCE_SUM);
+        emit(&cb, WPU_OP_RET);
+        len_lsum = (uint16_t)build(mod_lsum, WL_LSUM_ID, cb.b, cb.n, imp_lsum,
+                                   2, WPU_CAP_REDUCE | WPU_CAP_INPUT_LEN, 4096,
+                                   100000);
+    }
 }
 
 /* --- scenarios -------------------------------------------------------------- */
@@ -639,8 +682,701 @@ static void scenario_missing_slot(void)
     CHECK(wpuctl_list(&client, mods, 2, &count, NULL) == WCTL_E_NODEV);
 }
 
-int main(void)
+/* --- A2-1586 workload modules: host references + end-to-end scenario ------- */
+
+#define WL_ADLER_ID 0xA260u
+#define WL_COMP_ID 0xA261u
+#define WL_DEC_ID 0xA262u
+
+static uint32_t wl_ref_adler32(const uint8_t *p, uint16_t n)
 {
+    uint32_t a = 1u, b = 0u;
+    uint16_t i;
+    for (i = 0u; i < n; i++) {
+        a = (a + p[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+static uint16_t wl_ref_compress(const uint8_t *in, uint16_t n, uint8_t *out)
+{
+    uint16_t rp = 0u, wp = 0u;
+    while (rp < n) {
+        uint8_t byte = in[rp];
+        uint16_t run = 1u;
+        while ((uint16_t)(rp + run) < n && in[rp + run] == byte && run < 255u)
+            run++;
+        out[wp++] = (uint8_t)run;
+        out[wp++] = byte;
+        rp = (uint16_t)(rp + run);
+    }
+    return wp;
+}
+
+static int wl_read_file(const char *path, uint8_t *buf, uint16_t cap,
+                        uint16_t *n)
+{
+    FILE *f = fopen(path, "rb");
+    size_t got;
+    if (!f)
+        return -1;
+    got = fread(buf, 1, cap, f);
+    if (ferror(f) || !feof(f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    *n = (uint16_t)got;
+    return 0;
+}
+
+static uint8_t wl_adler[4096], wl_comp[4096], wl_dec[4096];
+static uint16_t wl_adler_n, wl_comp_n, wl_dec_n;
+
+static void wl_load_images(const char *dir)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/adler32.wpu", dir);
+    if (wl_read_file(path, wl_adler, (uint16_t)sizeof wl_adler, &wl_adler_n) != 0) {
+        printf("test_wpuctl_loopback: cannot read %s\n", path);
+        exit(1);
+    }
+    snprintf(path, sizeof path, "%s/rle_compress.wpu", dir);
+    if (wl_read_file(path, wl_comp, (uint16_t)sizeof wl_comp, &wl_comp_n) != 0) {
+        printf("test_wpuctl_loopback: cannot read %s\n", path);
+        exit(1);
+    }
+    snprintf(path, sizeof path, "%s/rle_decompress.wpu", dir);
+    if (wl_read_file(path, wl_dec, (uint16_t)sizeof wl_dec, &wl_dec_n) != 0) {
+        printf("test_wpuctl_loopback: cannot read %s\n", path);
+        exit(1);
+    }
+}
+
+static void scenario_workloads(void)
+{
+    uint8_t in[4u + 244u];
+    uint8_t out[WCTL_EXEC_OUT_MAX];
+    uint8_t ref[2u * 244u];
+    uint8_t bad[4096];
+    uint32_t result = 0u;
+    uint16_t got = 0u, ref_n = 0u, count = 0u;
+    wpuctl_module_t mods[4];
+    uint16_t i;
+    int rc;
+
+    /* --- adler32: empty, 1 byte, max payload ---------------------------- */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    wctl_wr32(in, 0u);
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 4u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 1u); /* Adler-32 of empty = 1 */
+    wctl_wr32(in, 1u);
+    in[4] = 0xFFu;
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 5u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == wl_ref_adler32(in + 4, 1u));
+    for (i = 0u; i < 244u; i++)
+        in[4u + i] = (uint8_t)(i * 7u + 3u);
+    wctl_wr32(in, 244u);
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 248u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == wl_ref_adler32(in + 4, 244u));
+    CHECK(wpuctl_list(&client, mods, 4u, &count, NULL) == WCTL_OK && count == 1u);
+    CHECK(mods[0].module_id == WL_ADLER_ID && mods[0].exec_count == 3u);
+
+    /* --- rle_compress: empty, 1 byte, 244-run, incompressible ----------- */
+    CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
+    wctl_wr32(in, 0u);
+    rc = wpuctl_exec(&client, WL_COMP_ID, in, 4u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 0u && got == 0u);
+    wctl_wr32(in, 1u);
+    in[4] = 0x5Au;
+    ref_n = wl_ref_compress(in + 4, 1u, ref);
+    rc = wpuctl_exec(&client, WL_COMP_ID, in, 5u, ref_n, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == ref_n && got == ref_n &&
+          memcmp(out, ref, ref_n) == 0);
+    memset(in + 4, 'A', 244u);
+    wctl_wr32(in, 244u);
+    ref_n = wl_ref_compress(in + 4, 244u, ref);
+    CHECK(ref_n == 2u);
+    rc = wpuctl_exec(&client, WL_COMP_ID, in, 248u, ref_n, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 2u && memcmp(out, ref, 2u) == 0);
+    for (i = 0u; i < 126u; i++)
+        in[4u + i] = (uint8_t)(i * 31u + 5u);
+    wctl_wr32(in, 126u);
+    ref_n = wl_ref_compress(in + 4, 126u, ref);
+    CHECK(ref_n == 252u);
+    rc = wpuctl_exec(&client, WL_COMP_ID, in, 130u, ref_n, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 252u && got == 252u &&
+          memcmp(out, ref, 252u) == 0);
+
+    /* --- rle_decompress: 200-run, 244-run, 120-byte incompressible ------ */
+    CHECK(wpuctl_load(&client, wl_dec, wl_dec_n) == WCTL_OK);
+    memset(in + 4, 'A', 200u);
+    ref_n = wl_ref_compress(in + 4, 200u, ref);
+    CHECK(ref_n == 2u);
+    wctl_wr32(in, ref_n);
+    memcpy(in + 4u, ref, ref_n);
+    rc = wpuctl_exec(&client, WL_DEC_ID, in, (uint16_t)(4u + ref_n), 200u,
+                     &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 200u && got == 200u);
+    for (i = 0u; i < 200u; i++)
+        CHECK(out[i] == 'A');
+    memset(in + 4, 'A', 244u);
+    ref_n = wl_ref_compress(in + 4, 244u, ref);
+    wctl_wr32(in, ref_n);
+    memcpy(in + 4u, ref, ref_n);
+    rc = wpuctl_exec(&client, WL_DEC_ID, in, (uint16_t)(4u + ref_n), 244u,
+                     &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 244u && got == 244u);
+    for (i = 0u; i < 244u; i++)
+        CHECK(out[i] == 'A');
+    for (i = 0u; i < 120u; i++)
+        in[4u + i] = (uint8_t)(i * 13u + 1u);
+    ref_n = wl_ref_compress(in + 4, 120u, ref);
+    CHECK(ref_n == 240u);
+    wctl_wr32(in, ref_n);
+    memcpy(in + 4u, ref, ref_n);
+    rc = wpuctl_exec(&client, WL_DEC_ID, in, (uint16_t)(4u + ref_n), 120u,
+                     &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 120u && got == 120u);
+    for (i = 0u; i < 120u; i++)
+        CHECK(out[i] == (uint8_t)(i * 13u + 1u));
+
+    /* --- fault isolation ------------------------------------------------ */
+    /* bridge fuel cap: adler32 declares 100000 fuel, the cap is 1000 */
+    setup_cap(1, 1000u);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    wctl_wr32(in, 4u);
+    in[4] = 'A';
+    in[5] = 'B';
+    in[6] = 'C';
+    in[7] = 'D';
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 8u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WPU_BST_FUEL &&
+          client.last_subcode == WPU_ERR_FUEL);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+    /* a module inside the cap still runs on the same bridge */
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    rc = wpuctl_exec(&client, 0xA204u, NULL, 0u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == 42u);
+
+    /* VM bounds fault: 0xFFFFFFFF length prefix traps inside the VM.
+     * Fresh bridge at the default fuel cap so the fuel gate cannot mask
+     * the VM fault. */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    wctl_wr32(in, 0xFFFFFFFFu);
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 8u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WPU_BST_VM_FAULT &&
+          client.last_subcode == WPU_ERR_BOUNDS);
+    /* the module stays loaded and the next valid exec works */
+    wctl_wr32(in, 4u);
+    rc = wpuctl_exec(&client, WL_ADLER_ID, in, 8u, 0u, &result, out, &got);
+    CHECK(rc == WCTL_OK && result == wl_ref_adler32(in + 4, 4u));
+
+    /* verifier rejection frees the slot; the bridge stays responsive */
+    memcpy(bad, wl_adler, wl_adler_n);
+    bad[0] ^= 0xFFu;
+    rc = wpuctl_load(&client, bad, wl_adler_n);
+    CHECK(rc == WCTL_E_REJECTED && client.last_status == WPU_BST_VERIFY &&
+          client.last_subcode == WPU_ERR_FORMAT);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    CHECK(wpuctl_unload(&client, WL_ADLER_ID) == WCTL_OK);
+}
+
+/* --- WSP_SVC_TRACE scenario (A2-1590) ------------------------------------- */
+static a2f_event_t trace_store[256];
+static wpu_trace_svc_t trace_svc;
+
+static void scenario_trace(void)
+{
+    static uint8_t drained[WCTL_TR_DRAIN_MAX_RECORDS * WCTL_TR_RECORD_LEN];
+    static uint8_t direct[65584];
+    static uint8_t wire[65584];
+    static a2f_event_t evs[256];
+    wpuctl_trace_filter_t f;
+    wpuctl_trace_status_t st;
+    size_t direct_len = 0u, wire_len = 0u;
+    uint32_t next = 0u, total = 0u, i;
+    a2f_header_t hdr;
+    int rc;
+
+    /* Fresh proto with the trace service attached (this scenario speaks
+     * WSP_SVC_TRACE + legacy commands only). */
+    memset(rx_storage, 0, sizeof rx_storage);
+    memset(tx_storage, 0, sizeof tx_storage);
+    CHECK(wpu_ring_init(&rx_ring, rx_storage, RING_CAP) == 0);
+    CHECK(wpu_ring_init(&tx_ring, tx_storage, RING_CAP) == 0);
+    wpu_proto_init(&proto, wpu_board_a2pico2());
+    CHECK(wpu_trace_svc_init(&trace_svc, trace_store, 256u) == 0);
+    CHECK(wpu_trace_svc_attach(&trace_svc, &proto) == 0);
+    loop_ctx.present = 1;
+    loop_ctx.corrupt_at_put = -1;
+    loop_ctx.flip_resp_at = -1;
+    loop_ctx.puts = 0;
+    loop_ctx.resp_gets = 0;
+    bus.ctx = &loop_ctx;
+    bus.put = loop_put;
+    bus.get = loop_get;
+    wpuctl_init(&client, &bus);
+
+    /* ARM a SYNC-only capture through the client core. */
+    memset(&f, 0, sizeof f);
+    f.required_mask = WCTL_TR_FLAG_SYNC;
+    f.required_value = WCTL_TR_FLAG_SYNC;
+    CHECK(wpuctl_trace_arm(&client, &f) == WCTL_OK);
+
+    /* Deterministic event run: 50 opcode fetches, $C0xx/RAM traffic and
+     * an IRQ/RTI tail. Only the 53 SYNC records may be captured. */
+    for (i = 0u; i < 100u; i++) {
+        uint16_t addr = (uint16_t)(0x2000u + i);
+        uint8_t flags = A2F_FLAG_WRITE;
+        uint8_t data = (uint8_t)i;
+        if ((i & 1u) == 0u) {
+            addr = (uint16_t)(0x0300u + (i & 0x1Fu));
+            flags = A2F_FLAG_SYNC;
+            data = 0xEAu;
+        } else if ((i % 4u) == 1u) {
+            addr = (uint16_t)(0xC000u + i);
+            flags = A2F_FLAG_IOSEL;
+        }
+        wpu_trace_svc_push(&trace_svc, (uint32_t)(i * 2u + 2u), addr, data,
+                           flags);
+    }
+    wpu_trace_svc_push(&trace_svc, 230u, 0x0300u, 0x58u,
+                       A2F_FLAG_SYNC | A2F_FLAG_IRQ);
+    wpu_trace_svc_push(&trace_svc, 232u, 0xFFFEu, 0x00u, A2F_FLAG_IRQ);
+    wpu_trace_svc_push(&trace_svc, 234u, 0x0400u, 0x40u,
+                       A2F_FLAG_SYNC | A2F_FLAG_IRQ);
+    wpu_trace_svc_push(&trace_svc, 236u, 0x0404u, 0xA9u, A2F_FLAG_SYNC);
+
+    CHECK(wpuctl_trace_status(&client, &st) == WCTL_OK);
+    CHECK(st.armed == 1u && st.capacity_records == 256u);
+    CHECK(st.ring_count == 53u &&
+          st.ring_count == (uint16_t)a2f_capture_count(&trace_svc.cap));
+    CHECK(st.capacity_records == 256u);
+
+    /* Drain through the core, rebuild the a2trace_v1 file and compare
+     * with the direct serializer. */
+    for (;;) {
+        uint32_t got_start = 0u;
+        uint16_t count = 0u;
+        uint8_t last = 0u;
+        rc = wpuctl_trace_drain_chunk(&client, next,
+                                      (uint8_t)WCTL_TR_DRAIN_MAX_RECORDS,
+                                      &got_start, &count, &last, drained,
+                                      (uint16_t)sizeof drained);
+        CHECK(rc == WCTL_OK && got_start == next);
+        if (rc != WCTL_OK)
+            break;
+        for (i = 0u; i < count; i++) {
+            const uint8_t *r = &drained[i * WCTL_TR_RECORD_LEN];
+            evs[total + i].delta_cycles = wctl_rd32(r);
+            evs[total + i].address = wctl_rd16(r + 4);
+            evs[total + i].data = r[6];
+            evs[total + i].flags = r[7];
+        }
+        total += count;
+        next += count;
+        if (last != 0u || count == 0u)
+            break;
+    }
+    CHECK(total == st.ring_count);
+
+    wpuctl_trace_header_build(&st, wire);
+    for (i = 0u; i < total; i++)
+        a2f_event_encode(&evs[i],
+                         &wire[WCTL_TR_HEADER_LEN + i * A2F_RECORD_SIZE]);
+    wire_len = WCTL_TR_HEADER_LEN + (size_t)total * A2F_RECORD_SIZE;
+    CHECK(a2f_capture_serialize(&trace_svc.cap, direct, sizeof direct,
+                                &direct_len) == 0);
+    CHECK(direct_len == wire_len &&
+          memcmp(direct, wire, direct_len) == 0);
+    CHECK(a2f_trace_check(wire, wire_len, &hdr, NULL).code == A2F_CHECK_OK);
+    CHECK(hdr.recorded == (uint64_t)total && hdr.capacity_records == 256u);
+    CHECK(hdr.total_cycles ==
+          ((uint64_t)st.total_lo | ((uint64_t)st.total_hi << 32)));
+
+    /* Service error paths over the real wire. */
+    memset(&f, 0, sizeof f);
+    f.io_mode = 9u;
+    rc = wpuctl_trace_arm(&client, &f);
+    CHECK(rc == WCTL_E_REJECTED &&
+          client.last_status == WCTL_TRST_BAD_FILTER &&
+          client.last_subcode == WCTL_TR_FIELD_IO_MODE);
+    CHECK(wpuctl_trace_status(&client, &st) == WCTL_OK);
+    rc = wpuctl_trace_drain_chunk(&client, 100000u, 1u, NULL, NULL, NULL,
+                                  drained, (uint16_t)sizeof drained);
+    CHECK(rc == WCTL_E_REJECTED &&
+          client.last_status == WCTL_TRST_BAD_INDEX);
+    rc = wpuctl_trace_drain_chunk(&client, 0u,
+                                  (uint8_t)(WCTL_TR_DRAIN_MAX_RECORDS + 1u),
+                                  NULL, NULL, NULL, drained,
+                                  (uint16_t)sizeof drained);
+    CHECK(rc == WCTL_E_BADARG);
+
+    /* Re-arm restarts the ring; RESET clears and disarms; legacy PING
+     * still works with the trace hook attached. */
+    memset(&f, 0, sizeof f);
+    CHECK(wpuctl_trace_arm(&client, &f) == WCTL_OK);
+    CHECK(a2f_capture_count(&trace_svc.cap) == 0u);
+    CHECK(wpuctl_trace_reset(&client) == WCTL_OK);
+    CHECK(trace_svc.armed == 0u && a2f_capture_count(&trace_svc.cap) == 0u);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
+/* --- multi-module coexistence (A2-1597) ----------------------------------- */
+static void scenario_multi_modules(void)
+{
+    wpuctl_module_t mods[4];
+    uint16_t count = 0u;
+    uint8_t slots = 0u;
+    uint32_t result = 0u;
+    uint8_t out[8];
+    uint16_t got = 0u;
+    const wpuctl_module_t *e;
+    uint8_t in[8];
+    uint16_t hits = 0u, i;
+
+    setup(1);
+
+    /* three distinct modules co-resident in the three bridge slots */
+    CHECK(wpuctl_load(&client, mod_crc, (uint16_t)len_crc) == WCTL_OK);
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK);
+    CHECK(count == 3u && slots == WPU_BRIDGE_SLOTS);
+    e = find_mod(mods, count, 0xA201);
+    CHECK(e != NULL && e->slot == 0u);
+    e = find_mod(mods, count, 0xA204);
+    CHECK(e != NULL && e->slot == 1u);
+    e = find_mod(mods, count, WL_ADLER_ID);
+    CHECK(e != NULL && e->slot == 2u);
+
+    /* each co-resident module executes with its known vector */
+    CHECK(wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9u, 0u,
+                      &result, out, &got) == WCTL_OK);
+    CHECK(result == wctl_crc32((const uint8_t *)"123456789", 9u));
+    CHECK(wpuctl_exec(&client, 0xA204, NULL, 0u, 0u, &result, out, &got) ==
+          WCTL_OK);
+    CHECK(result == 42u);
+    memset(in, 0, sizeof in);
+    wctl_wr32(in, 4u);
+    in[4] = 'A';
+    in[5] = 'B';
+    in[6] = 'C';
+    in[7] = 'D';
+    CHECK(wpuctl_exec(&client, WL_ADLER_ID, in, 8u, 0u, &result, out, &got) ==
+          WCTL_OK);
+    CHECK(result == wl_ref_adler32(in + 4, 4u));
+
+    /* unload the middle slot and reload it: count recovers, slot reused */
+    CHECK(wpuctl_unload(&client, 0xA204) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 2u);
+    CHECK(find_mod(mods, count, 0xA204) == NULL);
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 3u);
+    e = find_mod(mods, count, 0xA204);
+    CHECK(e != NULL && e->slot == 1u);
+    CHECK(wpuctl_exec(&client, 0xA204, NULL, 0u, 0u, &result, out, &got) ==
+              WCTL_OK &&
+          result == 42u);
+
+    /* duplicate id replaces in place: still three entries, one 0xA201 */
+    CHECK(wpuctl_load(&client, mod_crc, (uint16_t)len_crc) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 3u);
+    for (i = 0u; i < count; i++) {
+        if (mods[i].module_id == 0xA201u) {
+            hits++;
+        }
+    }
+    CHECK(hits == 1u);
+    CHECK(wpuctl_exec(&client, 0xA201, (const uint8_t *)"123456789", 9u, 0u,
+                      &result, out, &got) == WCTL_OK);
+    CHECK(result == wctl_crc32((const uint8_t *)"123456789", 9u));
+
+    /* slot-full: a fourth distinct id evicts round-robin; the evicted
+     * module reloads and runs again, the table stays consistent */
+    CHECK(wpuctl_load(&client, mod_loop, (uint16_t)len_loop) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 3u);
+    CHECK(find_mod(mods, count, 0xA203) != NULL);
+    CHECK(find_mod(mods, count, 0xA204) == NULL);
+    CHECK(wpuctl_unload(&client, 0xA203) == WCTL_OK);
+    CHECK(wpuctl_load(&client, mod_add, (uint16_t)len_add) == WCTL_OK);
+    CHECK(wpuctl_list(&client, mods, 4, &count, &slots) == WCTL_OK &&
+          count == 3u);
+    CHECK(wpuctl_exec(&client, 0xA204, NULL, 0u, 0u, &result, out, &got) ==
+              WCTL_OK &&
+          result == 42u);
+}
+
+/* --- streaming EXEC staging (A2-1598) ------------------------------------- */
+typedef struct {
+    uint8_t *buf;
+    uint16_t cap;
+    uint16_t got;
+} sink_t;
+
+static int sink_collect(void *ctx, uint16_t off, const uint8_t *src,
+                        uint16_t n)
+{
+    sink_t *s = (sink_t *)ctx;
+
+    if ((uint32_t)off + (uint32_t)n > s->cap)
+        return -1;
+    memcpy(s->buf + off, src, n);
+    s->got = (uint16_t)(off + n);
+    return 0;
+}
+
+/* A2-1602: staged output (EXEC_READ) — identity over the length-aware
+ * module at every size, then a genuine RLE transform against the host
+ * reference compressor, plus the out_len bounds rejections. */
+static void scenario_stream_out(void)
+{
+    static uint8_t in[WCTL_EXEC_STREAM_MAX];
+    static uint8_t ref[4096];
+    static uint8_t got_buf[WCTL_EXEC_STREAM_MAX];
+    static const uint16_t outs[] = {252u, 253u, 512u, 1024u, 4096u};
+    static const uint16_t raws[] = {1024u, 3072u};
+    sink_t sink;
+    uint32_t result = 0u;
+    uint16_t got = 0u, ref_n, i;
+    size_t k;
+
+    /* 1. identity output: EXEC_END inline <=252, EXEC_READ above */
+    setup(1);
+    CHECK(wpuctl_load(&client, mod_lsum, len_lsum) == WCTL_OK);
+    for (k = 0u; k < sizeof(outs) / sizeof(outs[0]); k++) {
+        uint16_t out_len = outs[k];
+
+        for (i = 0u; i < out_len; i++)
+            in[i] = (uint8_t)(i * 7u + 1u);
+        sink.buf = got_buf;
+        sink.cap = (uint16_t)sizeof got_buf;
+        sink.got = 0u;
+        result = 0u;
+        got = 0u;
+        CHECK(wpuctl_exec_stream_sink(&client, WL_LSUM_ID, out_len, out_len,
+                                      wctl_mem_src, in, &result, sink_collect,
+                                      &sink, &got) == WCTL_OK);
+        CHECK(got == out_len && sink.got == out_len &&
+              memcmp(got_buf, in, out_len) == 0);
+    }
+
+    /* 2. genuine transform: host-compressed RLE -> module decompress */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_dec, wl_dec_n) == WCTL_OK);
+    for (k = 0u; k < sizeof(raws) / sizeof(raws[0]); k++) {
+        uint16_t raw = raws[k];
+
+        for (i = 0u; i < raw; i++)
+            ref[i] = (uint8_t)(i / 16u); /* 16-byte runs */
+        ref_n = wl_ref_compress(ref, raw, in + 4u);
+        CHECK(ref_n != 0u && ref_n <= 928u);
+        wctl_wr32(in, ref_n);
+        sink.buf = got_buf;
+        sink.cap = (uint16_t)sizeof got_buf;
+        sink.got = 0u;
+        result = 0u;
+        got = 0u;
+        CHECK(wpuctl_exec_stream_sink(&client, WL_DEC_ID,
+                                      (uint32_t)(4u + ref_n), raw,
+                                      wctl_mem_src, in, &result, sink_collect,
+                                      &sink, &got) == WCTL_OK);
+        CHECK(result == raw && got == raw && sink.got == raw &&
+              memcmp(got_buf, ref, raw) == 0);
+    }
+
+    /* 3. bounds: client-side ceiling and the bridge mem_ceiling gate */
+    CHECK(wpuctl_exec_stream_sink(&client, WL_DEC_ID, 4u,
+                                  (uint16_t)(WCTL_EXEC_OUT_STREAM_MAX + 1u),
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_E_BADARG);
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    /* wl_adler mem_ceiling is 2048: out_len 2049 must be rejected */
+    CHECK(wpuctl_exec_stream_sink(&client, WL_ADLER_ID, 4u, 2049u,
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_E_REJECTED);
+    /* the device stays healthy after the rejected stream */
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
+/* A2-1607: unpadded variable-length output — the module's result is the
+ * actual produced length, which differs from both in_len and max_out. */
+static void scenario_var_out(void)
+{
+    static uint8_t in[WCTL_EXEC_STREAM_MAX];
+    static uint8_t ref[4096];
+    static uint8_t ref_comp[4096];
+    static uint8_t got_buf[WCTL_EXEC_STREAM_MAX];
+    sink_t sink;
+    uint32_t result = 0u;
+    uint16_t got = 0u, ref_n, i;
+
+    /* 1. compress: 1008 B raw -> actual 126 B (< in_len 1012, max 1024).
+     * The module copies its payload to scratch 1024, so the staged
+     * payload must end below 1024 (1008 + 4 prefix). */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
+    for (i = 0u; i < 1008u; i++)
+        ref[i] = (uint8_t)(i / 16u);
+    ref_n = wl_ref_compress(ref, 1008u, ref_comp);
+    CHECK(ref_n == 126u);
+    wctl_wr32(in, 1008u);
+    memcpy(in + 4u, ref, 1008u);
+    sink.buf = got_buf;
+    sink.cap = (uint16_t)sizeof got_buf;
+    sink.got = 0u;
+    CHECK(wpuctl_exec_stream_sink(&client, WL_COMP_ID, 1012u, 1024u,
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_OK);
+    CHECK(result == ref_n && got == ref_n && sink.got == ref_n &&
+          memcmp(got_buf, ref_comp, ref_n) == 0);
+
+    /* 2. decompress: host-compressed 3072 B (384 B) -> actual 3072 B */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_dec, wl_dec_n) == WCTL_OK);
+    for (i = 0u; i < 3072u; i++)
+        ref[i] = (uint8_t)(i / 16u);
+    ref_n = wl_ref_compress(ref, 3072u, in + 4u);
+    CHECK(ref_n == 384u);
+    wctl_wr32(in, ref_n);
+    sink.buf = got_buf;
+    sink.cap = (uint16_t)sizeof got_buf;
+    sink.got = 0u;
+    CHECK(wpuctl_exec_stream_sink(&client, WL_DEC_ID, (uint32_t)(4u + ref_n),
+                                  3072u, wctl_mem_src, in, &result,
+                                  sink_collect, &sink, &got) == WCTL_OK);
+    CHECK(result == 3072u && got == 3072u && sink.got == 3072u &&
+          memcmp(got_buf, ref, 3072u) == 0);
+
+    /* 3. full 4 KiB: 4092 B raw -> actual 512 B, then back to 4092 B */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
+    for (i = 0u; i < 4092u; i++)
+        ref[i] = (uint8_t)(i / 16u);
+    ref_n = wl_ref_compress(ref, 4092u, ref_comp);
+    CHECK(ref_n == 512u);
+    wctl_wr32(in, 4092u);
+    memcpy(in + 4u, ref, 4092u);
+    sink.buf = got_buf;
+    sink.cap = (uint16_t)sizeof got_buf;
+    sink.got = 0u;
+    CHECK(wpuctl_exec_stream_sink(&client, WL_COMP_ID, 4096u, 4096u,
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_OK);
+    CHECK(result == ref_n && got == ref_n && sink.got == ref_n &&
+          memcmp(got_buf, ref_comp, ref_n) == 0);
+
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_dec, wl_dec_n) == WCTL_OK);
+    wctl_wr32(in, ref_n);
+    memcpy(in + 4u, ref_comp, ref_n);
+    sink.buf = got_buf;
+    sink.cap = (uint16_t)sizeof got_buf;
+    sink.got = 0u;
+    CHECK(wpuctl_exec_stream_sink(&client, WL_DEC_ID, (uint32_t)(4u + ref_n),
+                                  4092u, wctl_mem_src, in, &result,
+                                  sink_collect, &sink, &got) == WCTL_OK);
+    CHECK(result == 4092u && got == 4092u && sink.got == 4092u &&
+          memcmp(got_buf, ref, 4092u) == 0);
+
+    /* 4. actual > max_out is rejected and the device stays healthy */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_comp, wl_comp_n) == WCTL_OK);
+    wctl_wr32(in, 1008u);
+    CHECK(wpuctl_exec_stream_sink(&client, WL_COMP_ID, 1012u, 100u,
+                                  wctl_mem_src, in, &result, sink_collect,
+                                  &sink, &got) == WCTL_E_REJECTED);
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
+static void scenario_stream_exec(void)
+{
+    static uint8_t in[WCTL_EXEC_STREAM_MAX];
+    static const uint16_t sizes[2] = {512u, 1024u};
+    uint8_t out[4];
+    uint16_t got = 0u;
+    uint32_t result = 0u;
+    size_t s;
+
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+
+    /* staged inputs (length-prefixed adler32 module, mem_ceiling 2048) */
+    for (s = 0u; s < 2u; s++) {
+        uint16_t total = sizes[s];
+        uint16_t payload = (uint16_t)(total - 4u);
+        uint16_t i;
+
+        wctl_wr32(in, payload);
+        for (i = 0u; i < payload; i++)
+            in[4u + i] = (uint8_t)(i * 13u + 1u);
+        result = 0u;
+        CHECK(wpuctl_exec_stream(&client, WL_ADLER_ID, in, total, 0u, &result,
+                                 out, &got) == WCTL_OK);
+        CHECK(got == 0u && result == wl_ref_adler32(in + 4, payload));
+    }
+
+    /* 4 KiB staged input over a 4096-ceiling length-aware module */
+    {
+        uint32_t expect = 0u;
+        uint16_t i;
+
+        setup(1);
+        CHECK(wpuctl_load(&client, mod_lsum, len_lsum) == WCTL_OK);
+        for (i = 0u; i < WCTL_EXEC_STREAM_MAX; i++)
+            in[i] = (uint8_t)(i * 11u + 7u);
+        for (i = 0u; i < WCTL_EXEC_STREAM_MAX; i++)
+            expect += in[i];
+        CHECK(wpuctl_exec_stream(&client, WL_LSUM_ID, in,
+                                 WCTL_EXEC_STREAM_MAX, 0u, &result, out,
+                                 &got) == WCTL_OK);
+        CHECK(result == expect);
+    }
+
+    /* 248/249 boundary: single-frame vs EXEC_BEGIN/CHUNK/END */
+    setup(1);
+    CHECK(wpuctl_load(&client, wl_adler, wl_adler_n) == WCTL_OK);
+    {
+        uint16_t payload = 244u; /* total 248 */
+        uint16_t i;
+
+        wctl_wr32(in, payload);
+        for (i = 0u; i < payload; i++)
+            in[4u + i] = (uint8_t)(i * 5u + 3u);
+        CHECK(wpuctl_exec_stream(&client, WL_ADLER_ID, in, 248u, 0u, &result,
+                                 out, &got) == WCTL_OK);
+        CHECK(result == wl_ref_adler32(in + 4, payload));
+
+        payload = 245u; /* total 249 -> staged */
+        wctl_wr32(in, payload);
+        for (i = 0u; i < payload; i++)
+            in[4u + i] = (uint8_t)(i * 5u + 3u);
+        CHECK(wpuctl_exec_stream(&client, WL_ADLER_ID, in, 249u, 0u, &result,
+                                 out, &got) == WCTL_OK);
+        CHECK(result == wl_ref_adler32(in + 4, payload));
+    }
+
+    /* >4096 is rejected client-side before any wire traffic */
+    CHECK(wpuctl_exec_stream(&client, WL_ADLER_ID, in,
+                             WCTL_EXEC_STREAM_MAX + 1u, 0u, &result, out,
+                             &got) == WCTL_E_BADARG);
+    /* the device stays healthy after the rejected stream */
+    CHECK(wpuctl_ping(&client) == WCTL_OK);
+}
+
+int main(int argc, char **argv)
+{
+    const char *wldir = argc > 1 ? argv[1] : "build/workloads";
     const char *dump = getenv("WPUCTL_DUMP_BUILTIN_DIR");
     if (dump) {
         static uint8_t img[WCTL_BUILTIN_SUM_LEN];
@@ -660,13 +1396,20 @@ int main(void)
     check_constants();
     check_helpers();
     build_modules();
+    wl_load_images(wldir);
     scenario_happy();
     scenario_list();
+    scenario_multi_modules();
+    scenario_stream_exec();
+    scenario_stream_out();
+    scenario_var_out();
     scenario_builtin();
     scenario_bench_xor();
     scenario_file_module();
     scenario_rejections();
     scenario_missing_slot();
+    scenario_workloads();
+    scenario_trace();
     printf("test_wpuctl_loopback: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

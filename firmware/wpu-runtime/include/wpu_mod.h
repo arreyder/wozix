@@ -40,7 +40,12 @@ enum {
 #define WPU_CAP_MEM_READ (1u << 2)
 #define WPU_CAP_MEM_WRITE (1u << 3)
 #define WPU_CAP_REDUCE (1u << 4)
-#define WPU_CAP_KNOWN_MASK 0x1fu
+#define WPU_CAP_INPUT_LEN (1u << 5) /* host call 6: staged EXEC input length */
+#define WPU_CAP_OUT_LEN (1u << 6) /* A2-1607: the module result is the actual
+                                     staged output length (<= the EXEC_BEGIN
+                                     max_out_len); without it the declared
+                                     max_out_len bytes are returned */
+#define WPU_CAP_KNOWN_MASK 0x7fu
 
 /* Sandboxed host calls. Operands are popped from the operand stack;
  * raw host pointers never cross the boundary -- only offsets into the
@@ -50,7 +55,8 @@ enum {
     WPU_HOST_XOR_FOLD = 2,  /* (addr,len) -> xor of all bytes */
     WPU_HOST_MEM_READ = 3,  /* (addr) -> mem8[addr] */
     WPU_HOST_MEM_WRITE = 4, /* (addr,val) -> (nothing) */
-    WPU_HOST_REDUCE_SUM = 5 /* (addr,len) -> sum of all bytes */
+    WPU_HOST_REDUCE_SUM = 5, /* (addr,len) -> sum of all bytes */
+    WPU_HOST_INPUT_LEN = 6   /* () -> staged EXEC input length (A2-1598) */
 };
 
 /* Bytecode opcodes. PUSH/JMP/JZ/JNZ/CALL_HOST carry one little-endian
@@ -128,16 +134,23 @@ typedef struct {
     uint32_t pc;
     uint32_t fuel_left;
     uint64_t steps;
+    /* Staged EXEC input length (A2-1598); set from the in_len argument
+     * of wpu_vm_exec()/wpu_vm_run() and returned by WPU_HOST_INPUT_LEN. */
+    uint32_t in_len;
 } wpu_vm_t;
 
 /* Execute a module already accepted by wpu_verify(). Traps are still
  * enforced at runtime (fuel, bounds, stack, divide-by-zero) as
- * defence in depth. On WPU_OK, *result_out receives the RET value. */
+ * defence in depth. `in_len` is the staged EXEC input length exposed to
+ * WPU_HOST_INPUT_LEN (0 for direct/standalone runs). On WPU_OK,
+ * *result_out receives the RET value. */
 int wpu_vm_exec(const uint8_t *mod, size_t len, uint8_t *mem,
-                size_t mem_cap, wpu_vm_t *vm, uint32_t *result_out);
+                size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
+                uint32_t *result_out);
 
 /* Verify, then execute. This is the normal entry point. */
 int wpu_vm_run(const uint8_t *mod, size_t len, uint8_t *mem,
-               size_t mem_cap, wpu_vm_t *vm, uint32_t *result_out);
+               size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
+               uint32_t *result_out);
 
 #endif /* WPU_MOD_H */

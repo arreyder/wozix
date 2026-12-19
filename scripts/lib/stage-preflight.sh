@@ -14,6 +14,33 @@
 # (ROOT := $(abspath .), Makefile:8,10,40). Both are silent on the machine
 # where the runner was written and loud on a fresh checkout.
 
+# stage_preflight_ccache_guard
+#   CB-09 (A2-1584): a ccache whose cache dir exists but is not writable
+#   (the sandbox's read-only $HOME) failed image/build steps opaquely
+#   (A2-1550/A2-1553).  Export CCACHE_DISABLE=1 with a one-line note when
+#   the effective cache dir cannot be written; leave a usable ccache alone.
+stage_preflight_ccache_guard() {
+    [ "${CCACHE_DISABLE:-0}" = 1 ] && return 0
+    if [ -n "${CCACHE_DIR:-}" ]; then
+        if [ -e "$CCACHE_DIR" ] && [ ! -w "$CCACHE_DIR" ]; then
+            export CCACHE_DISABLE=1
+            echo "stage-preflight: CCACHE_DIR $CCACHE_DIR is not writable; CCACHE_DISABLE=1" >&2
+        elif [ ! -e "$CCACHE_DIR" ] && [ ! -w "$(dirname "$CCACHE_DIR")" ]; then
+            export CCACHE_DISABLE=1
+            echo "stage-preflight: CCACHE_DIR $CCACHE_DIR is missing and its parent is not writable; CCACHE_DISABLE=1" >&2
+        fi
+        return 0
+    fi
+    for _sp_cache in "$HOME/.ccache" "${XDG_CACHE_HOME:-$HOME/.cache}/ccache"; do
+        if [ -e "$_sp_cache" ] && [ ! -w "$_sp_cache" ]; then
+            export CCACHE_DISABLE=1
+            echo "stage-preflight: ccache dir $_sp_cache is not writable; CCACHE_DISABLE=1" >&2
+            return 0
+        fi
+    done
+    return 0
+}
+
 # stage_preflight_env ROOT
 #   Creates build/, exports the GOFLAGS the gate stages use, defaults the Go
 #   build/module caches into the ignored build/ tree (the default GOCACHE
@@ -31,7 +58,11 @@ stage_preflight_env() {
     export GOFLAGS="${GOFLAGS:--buildvcs=false}"
     export GOCACHE="${GOCACHE:-$STAGE_PREFLIGHT_ROOT/build/gocache}"
     export GOPATH="${GOPATH:-$STAGE_PREFLIGHT_ROOT/build/gopath}"
-    mkdir -p "$STAGE_PREFLIGHT_ROOT/build/reports"
+    # CB-09 (A2-1584): harnesses default TMPDIR into build/tmp but failed
+    # when it did not exist (A2-1552); the ccache guard keeps a read-only
+    # cache from failing the build opaquely (A2-1550/A2-1553).
+    mkdir -p "$STAGE_PREFLIGHT_ROOT/build/reports" "$STAGE_PREFLIGHT_ROOT/build/tmp"
+    stage_preflight_ccache_guard
     if [ ! -d "$STAGE_TOOLCHAINS" ]; then
         echo "stage-preflight: $STAGE_TOOLCHAINS missing -- link the toolchain" \
              "(wozix/toolchains/.install) or run the fetch script" >&2

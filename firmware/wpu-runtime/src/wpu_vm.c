@@ -27,6 +27,7 @@ static uint32_t host_required_cap(uint32_t host_id)
     case WPU_HOST_MEM_READ: return WPU_CAP_MEM_READ;
     case WPU_HOST_MEM_WRITE: return WPU_CAP_MEM_WRITE;
     case WPU_HOST_REDUCE_SUM: return WPU_CAP_REDUCE;
+    case WPU_HOST_INPUT_LEN: return WPU_CAP_INPUT_LEN;
     default: return 0;
     }
 }
@@ -56,6 +57,10 @@ static int do_host_call(uint32_t hid, wpu_vm_t *vm, uint8_t *mem,
 {
     *pushes = 1;
     *push_val = 0;
+    if (hid == WPU_HOST_INPUT_LEN) {
+        *push_val = vm->in_len; /* no operands, no fuel charge */
+        return WPU_OK;
+    }
     if (hid == WPU_HOST_MEM_READ) {
         if (vm->sp < 1)
             return WPU_ERR_TRAP;
@@ -121,7 +126,8 @@ static int do_host_call(uint32_t hid, wpu_vm_t *vm, uint8_t *mem,
     } while (0)
 
 int wpu_vm_exec(const uint8_t *mod, size_t len, uint8_t *mem,
-                size_t mem_cap, wpu_vm_t *vm, uint32_t *result_out)
+                size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
+                uint32_t *result_out)
 {
     wpu_header_t hdr;
     const uint8_t *code = NULL;
@@ -133,6 +139,7 @@ int wpu_vm_exec(const uint8_t *mod, size_t len, uint8_t *mem,
     if (mem_cap < hdr.mem_ceiling)
         return WPU_ERR_BOUNDS;
     memset(vm, 0, sizeof(*vm));
+    vm->in_len = in_len;
     vm->pc = hdr.entrypoint;
     vm->fuel_left = hdr.fuel_budget;
 
@@ -252,10 +259,11 @@ int wpu_vm_exec(const uint8_t *mod, size_t len, uint8_t *mem,
 }
 
 int wpu_vm_run(const uint8_t *mod, size_t len, uint8_t *mem,
-               size_t mem_cap, wpu_vm_t *vm, uint32_t *result_out)
+               size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
+               uint32_t *result_out)
 {
     int rc = wpu_verify(mod, len);
     if (rc != WPU_OK)
         return rc;
-    return wpu_vm_exec(mod, len, mem, mem_cap, vm, result_out);
+    return wpu_vm_exec(mod, len, mem, mem_cap, vm, in_len, result_out);
 }

@@ -30,6 +30,13 @@ import subprocess
 import sys
 import tempfile
 
+USAGE = 'usage: check-direct-ksock-abi.py KERNEL LISTING TOOLCHAIN_BIN'
+if len(sys.argv) == 2 and sys.argv[1] in ('-h', '--help'):
+    print(__doc__.strip())
+    raise SystemExit(0)
+if len(sys.argv) != 4:
+    print(USAGE, file=sys.stderr)
+    raise SystemExit(2)
 KERNEL, LISTING, TC = sys.argv[1:4]
 NAMES = ['PRC_SET_FDOBJ', 'PRC_READ', 'PRC_WRITE', 'PRC_CLOSE', 'PRC_INC_OBJ_A',
          'PRC_PTY_OPEN', 'PRC_GET_FDOBJ',

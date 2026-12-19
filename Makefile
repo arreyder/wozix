@@ -510,9 +510,11 @@ $(BIN)/maux-llvm/crtblank.bin: apps/maux/crtblank.c apps/maux/crtblank_core.h $(
 # The pure wire core is apps/maux/wpuctl_core.h; HOST loopback against
 # wpu_rp2350_bridge lives in firmware/wpu-rp2350/tests/test_wpuctl_loopback.c
 # (scripts/test-wpuctl-host.sh).
+# A2-1590: -Oz (not -Os) so the trace CLI fits the $BE00 userland budget;
+# app-local opt flag, no global option change (A2-173 precedent).
 $(BIN)/maux-llvm/wpuctl.bin: apps/maux/wpuctl.c apps/maux/wpuctl_core.h apps/maux/wpuctl_slot.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ $<
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 
 .PHONY: wpuctl
 wpuctl: $(BIN)/maux-llvm/wpuctl.bin ## WPU slot-peripheral client (A2-1567)

@@ -31,6 +31,13 @@ import subprocess
 import sys
 import tempfile
 
+USAGE = 'usage: check-direct-pty.py KERNEL LISTING TOOLCHAIN_BIN'
+if len(sys.argv) == 2 and sys.argv[1] in ('-h', '--help'):
+    print(__doc__.strip())
+    raise SystemExit(0)
+if len(sys.argv) != 4:
+    print(USAGE, file=sys.stderr)
+    raise SystemExit(2)
 KERNEL, LISTING, TC = sys.argv[1:4]
 NAMES = ['PRC_PTY_OPEN', 'PRC_SET_FDOBJ', 'B1_CALL', 'PRC_TTYGEO',
          'PRC_TTYMODE', 'PRC_TCSETFG', 'PRC_READ', 'PRC_WRITE',

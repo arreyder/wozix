@@ -84,7 +84,7 @@ static uint8_t rx_storage[RING_CAP], tx_storage[RING_CAP];
 static wpu_ring_t rx, tx;
 static wpu_proto_t proto;
 static wpu_bridge_t bridge;
-static uint8_t arena[4096];
+static uint8_t arena[16384];
 static uint8_t seq_next;
 
 typedef struct {
@@ -176,10 +176,13 @@ static int drain(void)
 }
 
 /* Send a command, drain, and return its response frame (or NULL). */
+static uint8_t last_seq; /* sequence of the most recent cmd() request */
+
 static frame_t *cmd(uint8_t type, const uint8_t *pl, uint16_t len)
 {
     uint8_t seq = seq_next++;
 
+    last_seq = seq;
     send_frame(type, seq, pl, len);
     drain(); /* resets nframes, then parses this batch's responses */
     if (nframes > 0)
@@ -190,6 +193,57 @@ static frame_t *cmd(uint8_t type, const uint8_t *pl, uint16_t len)
 static frame_t *ping(void)
 {
     return cmd(WPU_T_PING, NULL, 0);
+}
+
+/* A2-1823: every response must echo its request type and sequence, so a
+ * stale response can never be matched to a newer request. */
+static void check_rsp(const frame_t *r, uint8_t req_type, uint8_t status)
+{
+    CHECK(r != NULL && r->type == WPU_BR_RSP(req_type) &&
+          r->seq == last_seq && r->status == status);
+}
+
+/* LIST_MODULES helper: returns the entry count and optionally fills the
+ * id/exec-count/slot arrays; asserts the documented frame shape and that
+ * every listed entry is a loaded slot. */
+static int list_ids(uint32_t *ids, uint16_t *counts, uint8_t *slots)
+{
+    frame_t *r = cmd(WPU_BR_T_LIST_MODULES, NULL, 0);
+    int n, i;
+
+    CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_LIST_MODULES) &&
+          r->seq == last_seq && r->status == WPU_BST_OK && r->len >= 2u);
+    if (r == NULL || r->status != WPU_BST_OK || r->len < 2u)
+        return -1;
+    n = (int)r->payload[1];
+    CHECK(r->payload[0] == (uint8_t)WPU_BRIDGE_SLOTS);
+    CHECK(r->len == (uint16_t)(2u + (uint16_t)n * WPU_BR_LIST_ENTRY_LEN));
+    if (n < 0 || n > (int)WPU_BRIDGE_SLOTS)
+        return -1;
+    for (i = 0; i < n; i++) {
+        const uint8_t *e = r->payload + 2u + (size_t)i * WPU_BR_LIST_ENTRY_LEN;
+
+        if (ids != NULL)
+            ids[i] = wpu_rd32(e + WPU_BR_LIST_OFF_MOD_ID);
+        if (counts != NULL)
+            counts[i] = wpu_rd16(e + WPU_BR_LIST_OFF_EXEC_COUNT);
+        if (slots != NULL)
+            slots[i] = e[WPU_BR_LIST_OFF_SLOT];
+        CHECK((e[WPU_BR_LIST_OFF_FLAGS] & WPU_BR_LIST_FLAG_LOADED) != 0u);
+        CHECK(e[WPU_BR_LIST_OFF_SLOT] < WPU_BRIDGE_SLOTS);
+    }
+    return n;
+}
+
+static int has_id(const uint32_t *ids, int n, uint32_t id)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (ids[i] == id)
+            return 1;
+    }
+    return 0;
 }
 
 static void check_ping_ok(void)
@@ -260,9 +314,99 @@ static frame_t *unload_mod(uint32_t id)
     return cmd(WPU_BR_T_UNLOAD, pl, sizeof pl);
 }
 
+/* --- multi-frame EXEC helpers (A2-1598) --------------------------------- */
+static frame_t *exec_begin(uint32_t id, uint16_t in_len, uint16_t out_len)
+{
+    uint8_t pl[8];
+
+    put32(pl, id);
+    put16(pl + 4, in_len);
+    put16(pl + 6, out_len);
+    return cmd(WPU_BR_T_EXEC_BEGIN, pl, sizeof pl);
+}
+
+static frame_t *exec_chunk(uint16_t off, const uint8_t *data, uint16_t n)
+{
+    uint8_t pl[2 + 250];
+
+    put16(pl, off);
+    if (n != 0u)
+        memcpy(pl + 2, data, n);
+    return cmd(WPU_BR_T_EXEC_CHUNK, pl, (uint16_t)(2u + n));
+}
+
+static frame_t *exec_end(void)
+{
+    return cmd(WPU_BR_T_EXEC_END, NULL, 0);
+}
+
+static frame_t *exec_read(uint16_t off, uint16_t req)
+{
+    uint8_t pl[4];
+
+    put16(pl, off);
+    put16(pl + 2, req);
+    return cmd(WPU_BR_T_EXEC_READ, pl, sizeof pl);
+}
+
+static frame_t *exec_staged_out(uint32_t id, const uint8_t *in, uint16_t len,
+                                uint16_t max_out);
+
+/* Stage and run `len` bytes in <=250-byte chunks; returns the END frame. */
+static frame_t *exec_staged(uint32_t id, const uint8_t *in, uint16_t len)
+{
+    return exec_staged_out(id, in, len, 0u);
+}
+
+static frame_t *exec_staged_out(uint32_t id, const uint8_t *in, uint16_t len,
+                                uint16_t max_out)
+{
+    frame_t *r = exec_begin(id, len, max_out);
+    uint16_t off = 0u;
+
+    if (r == NULL || r->status != WPU_BST_OK)
+        return r;
+    while (off < len) {
+        uint32_t remain = (uint32_t)len - (uint32_t)off;
+        uint16_t n = (uint16_t)(remain < 250u ? remain : 250u);
+
+        r = exec_chunk(off, in + off, n);
+        if (r == NULL || r->status != WPU_BST_OK)
+            return r;
+        off = (uint16_t)(off + n);
+    }
+    return exec_end();
+}
+
+/* Drain `total` staged bytes into `out` (strictly increasing offsets). */
+static void drain_into(uint16_t total, uint8_t *out)
+{
+    uint16_t got = 0u;
+
+    while (got < total) {
+        uint32_t remain = (uint32_t)total - (uint32_t)got;
+        uint16_t req = (uint16_t)(remain < WPU_BRIDGE_EXEC_READ_MAX
+                                      ? remain
+                                      : WPU_BRIDGE_EXEC_READ_MAX);
+        frame_t *r = exec_read(got, req);
+
+        CHECK(r != NULL && r->status == WPU_BST_OK &&
+              r->len == (uint16_t)(2u + req) && wpu_rd16(r->payload) == got);
+        if (r == NULL || r->status != WPU_BST_OK)
+            return;
+        memcpy(out + got, r->payload + 2, req);
+        got = (uint16_t)(got + req);
+    }
+}
+
 /* --- scenarios -------------------------------------------------------------- */
 static uint8_t mod_crc[8192], mod_xor[8192], mod_loop[8192], mod_add[8192];
-static size_t len_crc, len_xor, len_loop, len_add;
+static uint8_t mod_lsum[8192], mod_var[8192];
+static uint8_t mod_alt[8192], mod_alt2[8192];
+static size_t len_crc, len_xor, len_loop, len_add, len_lsum, len_var;
+static size_t len_alt, len_alt2;
+#define MOD_LSUM_ID 0xA205u
+#define MOD_VAR_ID 0xA206u
 static cb_t cb;
 
 static void build_modules(void)
@@ -297,6 +441,49 @@ static void build_modules(void)
     emit(&cb, WPU_OP_ADD);
     emit(&cb, WPU_OP_RET);
     len_add = build(mod_add, 0xA204, cb.b, cb.n, NULL, 0, 0, 64, 1000);
+
+    /* A2-1598 length-aware sum: sums mem[0..INPUT_LEN) so multi-frame
+     * staging is observable over the whole payload. */
+    {
+        static const wpu_import_t imp_lsum[] = {
+            {WPU_HOST_REDUCE_SUM, WPU_CAP_REDUCE},
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_REDUCE_SUM);
+        emit(&cb, WPU_OP_RET);
+        len_lsum = build(mod_lsum, MOD_LSUM_ID, cb.b, cb.n, imp_lsum, 2,
+                         WPU_CAP_REDUCE | WPU_CAP_INPUT_LEN, 4096, 100000);
+    }
+
+    /* A2-1823 lifecycle: two constant-result images sharing the 0xA204
+     * id with mod_add (result 7) and the 0xA205 id (result 9), so an
+     * atomic replacement is distinguishable from the replaced module. */
+    cb.n = 0;
+    emit_imm(&cb, WPU_OP_PUSH, 7);
+    emit(&cb, WPU_OP_RET);
+    len_alt = build(mod_alt, 0xA204u, cb.b, cb.n, NULL, 0u, 0u, 64u, 1000u);
+
+    cb.n = 0;
+    emit_imm(&cb, WPU_OP_PUSH, 9);
+    emit(&cb, WPU_OP_RET);
+    len_alt2 = build(mod_alt2, 0xA205u, cb.b, cb.n, NULL, 0u, 0u, 64u, 1000u);
+
+    /* A2-1607 variable-length output: the result is the actual produced
+     * length (in_len / 2), which may differ from the declared max. */
+    {
+        static const wpu_import_t imp_var[] = {
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit_imm(&cb, WPU_OP_PUSH, 1);
+        emit(&cb, WPU_OP_SHR);
+        emit(&cb, WPU_OP_RET);
+        len_var = build(mod_var, MOD_VAR_ID, cb.b, cb.n, imp_var, 1,
+                        WPU_CAP_INPUT_LEN | WPU_CAP_OUT_LEN, 4096, 100000);
+    }
 }
 
 static void scenario_multi_module(void)
@@ -329,6 +516,435 @@ static void scenario_multi_module(void)
     CHECK(r != NULL && r->status == WPU_BST_OK);
     r = unload_mod(0xA201);
     CHECK(r != NULL && r->status == WPU_BST_NO_MODULE);
+}
+
+static void scenario_multi_exec(void)
+{
+    static uint8_t payload[4096];
+    frame_t *r;
+    uint32_t expect = 0u;
+    uint16_t i;
+
+    for (i = 0u; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(i * 7u + 1u);
+
+    /* 1. the length-aware module runs every staged size correctly */
+    {
+        static const uint16_t sizes[] = {64u, 256u, 512u, 1024u, 4096u};
+        size_t k;
+
+        for (k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+            uint16_t len = sizes[k];
+
+            setup(0u);
+            CHECK(load_image(MOD_LSUM_ID, mod_lsum, len_lsum, 200)->status ==
+                  WPU_BST_OK);
+            r = exec_staged(MOD_LSUM_ID, payload, len);
+            CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+                  r->status == WPU_BST_OK && r->len == 4u);
+            expect = 0u;
+            for (i = 0u; i < len; i++)
+                expect += payload[i];
+            CHECK(r != NULL && r->len == 4u &&
+                  wpu_rd32(r->payload) == expect);
+        }
+    }
+
+    /* 2. bounds/order/state rejections */
+    setup(0u);
+    CHECK(load_image(MOD_LSUM_ID, mod_lsum, len_lsum, 200)->status ==
+          WPU_BST_OK);
+
+    r = exec_chunk(0u, payload, 10u);
+    CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_CHUNK) &&
+          r->status == WPU_BST_BAD_STATE);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    r = exec_begin(MOD_LSUM_ID, (uint16_t)(WPU_BRIDGE_EXEC_MAX + 1u), 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
+    r = exec_begin(MOD_LSUM_ID, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    /* out-of-order first chunk clears the staging state */
+    r = exec_chunk(5u, payload, 5u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_OFFSET);
+    r = exec_chunk(0u, payload, 5u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    /* oversize chunk beyond the declared total */
+    r = exec_begin(MOD_LSUM_ID, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    r = exec_chunk(0u, payload, 11u);
+    CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
+    /* truncated END */
+    r = exec_begin(MOD_LSUM_ID, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 5u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_TRUNCATED);
+    /* unloaded id */
+    r = exec_begin(0xDEADu, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_NO_MODULE);
+    /* a fresh BEGIN after every error works */
+    r = exec_staged(MOD_LSUM_ID, payload, 10u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 4u);
+
+    /* 3. EXEC/LOAD interleaving is rejected and recovers */
+    r = load_begin(0xA999u, 64u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    r = exec_begin(MOD_LSUM_ID, 10u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    r = cmd(WPU_BR_T_LOAD_END, NULL, 0);
+    CHECK(r != NULL && r->status == WPU_BST_TRUNCATED);
+    r = exec_staged(MOD_LSUM_ID, payload, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_mod(MOD_LSUM_ID, payload, 16u, 0u) != NULL);
+
+    /* 4. reset while staging: state and arena recover */
+    r = exec_begin(MOD_LSUM_ID, 32u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(cmd(WPU_BR_T_RESET_ALL, NULL, 0)->status == WPU_BST_OK);
+    r = exec_chunk(0u, payload, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+}
+
+/* A2-1602: staged output (EXEC_READ) across the 252/253 boundary and
+ * every documented rejection, byte-for-byte against the staged input. */
+static void scenario_stream_out(void)
+{
+    static uint8_t payload[4096];
+    static const uint16_t outs[] = {252u, 253u, 512u, 1024u, 4096u};
+    frame_t *r;
+    uint16_t i;
+    size_t k;
+
+    for (i = 0u; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(i * 7u + 1u);
+
+    /* 1. every output size: inline <=252, staged >252, byte-for-byte */
+    for (k = 0u; k < sizeof(outs) / sizeof(outs[0]); k++) {
+        uint16_t out_len = outs[k];
+        uint16_t off = 0u;
+
+        setup(0u);
+        CHECK(load_image(MOD_LSUM_ID, mod_lsum, len_lsum, 200)->status ==
+              WPU_BST_OK);
+        r = exec_begin(MOD_LSUM_ID, out_len, out_len);
+        CHECK(r != NULL && r->status == WPU_BST_OK);
+        while (off < out_len) {
+            uint32_t remain = (uint32_t)out_len - (uint32_t)off;
+            uint16_t n = (uint16_t)(remain < 250u ? remain : 250u);
+
+            r = exec_chunk(off, payload + off, n);
+            CHECK(r != NULL && r->status == WPU_BST_OK);
+            off = (uint16_t)(off + n);
+        }
+        r = exec_end();
+        CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+              r->status == WPU_BST_OK);
+        if (out_len <= WPU_BRIDGE_EXEC_OUT_MAX) {
+            CHECK(r->len == (uint16_t)(4u + out_len));
+            CHECK(memcmp(r->payload + 4, payload, out_len) == 0);
+        } else {
+            uint16_t got = 0u;
+
+            CHECK(r->len == 6u && wpu_rd16(r->payload + 4) == out_len);
+            while (got < out_len) {
+                uint32_t remain = (uint32_t)out_len - (uint32_t)got;
+                uint16_t req = (uint16_t)(remain < WPU_BRIDGE_EXEC_READ_MAX
+                                              ? remain
+                                              : WPU_BRIDGE_EXEC_READ_MAX);
+
+                r = exec_read(got, req);
+                CHECK(r != NULL &&
+                      r->type == WPU_BR_RSP(WPU_BR_T_EXEC_READ) &&
+                      r->status == WPU_BST_OK);
+                CHECK(r->len == (uint16_t)(2u + req) &&
+                      wpu_rd16(r->payload) == got &&
+                      memcmp(r->payload + 2, payload + got, req) == 0);
+                got = (uint16_t)(got + req);
+            }
+            r = exec_read(0u, 1u); /* drained */
+            CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+        }
+    }
+
+    /* 2. rejections: no output, bad shape, bad offset, over ceiling */
+    setup(0u);
+    CHECK(load_image(MOD_LSUM_ID, mod_lsum, len_lsum, 200)->status ==
+          WPU_BST_OK);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    r = exec_begin(MOD_LSUM_ID, 4u,
+                   (uint16_t)(WPU_BRIDGE_EXEC_OUT_STREAM_MAX + 1u));
+    CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
+    r = exec_begin(0xA201u, 4u, 65u); /* mod_crc mem_ceiling is 64 */
+    CHECK(r != NULL && r->status == WPU_BST_NO_MODULE);
+    CHECK(load_image(0xA201u, mod_crc, len_crc, 200)->status == WPU_BST_OK);
+    r = exec_begin(0xA201u, 4u, 65u);
+    CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
+
+    /* 3. a rejected read keeps the staged output readable */
+    r = exec_begin(MOD_LSUM_ID, 300u, 300u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(250u, payload + 250, 50u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 6u);
+    r = exec_read(1u, 4u); /* out of order */
+    CHECK(r != NULL && r->status == WPU_BST_BAD_OFFSET);
+    r = exec_read(0u, 0u); /* zero length */
+    CHECK(r != NULL && r->status == WPU_BST_BAD_PAYLOAD);
+    r = exec_read(0u, (uint16_t)(WPU_BRIDGE_EXEC_READ_MAX + 1u));
+    CHECK(r != NULL && r->status == WPU_BST_BAD_PAYLOAD);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_OK &&
+          wpu_rd16(r->payload) == 0u &&
+          memcmp(r->payload + 2, payload, 4u) == 0);
+    r = exec_read(4u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+
+    /* 4. new BEGIN / single-frame EXEC / UNLOAD / RESET_ALL invalidate */
+    r = exec_begin(MOD_LSUM_ID, 16u, 300u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    CHECK(exec_chunk(0u, payload, 16u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 6u);
+    CHECK(exec_mod(MOD_LSUM_ID, payload, 16u, 0u) != NULL);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+
+    r = exec_begin(MOD_LSUM_ID, 16u, 300u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 16u)->status == WPU_BST_OK);
+    CHECK(exec_end() != NULL);
+    CHECK(unload_mod(MOD_LSUM_ID)->status == WPU_BST_OK);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+
+    CHECK(load_image(MOD_LSUM_ID, mod_lsum, len_lsum, 200)->status ==
+          WPU_BST_OK);
+    r = exec_begin(MOD_LSUM_ID, 16u, 300u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 16u)->status == WPU_BST_OK);
+    CHECK(exec_end() != NULL);
+    CHECK(cmd(WPU_BR_T_RESET_ALL, NULL, 0)->status == WPU_BST_OK);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+}
+
+/* A2-1607: the module reports the actual produced length; the declared
+ * out_len is only the max.  Inline <=252, staged above, OVERFLOW when the
+ * module produces more than the declared max. */
+static void scenario_var_out(void)
+{
+    static uint8_t payload[4096];
+    static const uint16_t ins[] = {504u, 1024u, 4096u};
+    frame_t *r;
+    uint16_t i;
+    size_t k;
+
+    for (i = 0u; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(i * 7u + 1u);
+
+    for (k = 0u; k < sizeof(ins) / sizeof(ins[0]); k++) {
+        uint16_t in_len = ins[k];
+        uint16_t actual = (uint16_t)(in_len / 2u);
+        uint16_t max_out = (actual <= WPU_BRIDGE_EXEC_OUT_MAX)
+                               ? (uint16_t)WPU_BRIDGE_EXEC_OUT_MAX
+                               : in_len;
+        uint16_t off = 0u;
+
+        setup(0u);
+        CHECK(load_image(MOD_VAR_ID, mod_var, len_var, 200)->status ==
+              WPU_BST_OK);
+        r = exec_begin(MOD_VAR_ID, in_len, max_out);
+        CHECK(r != NULL && r->status == WPU_BST_OK);
+        while (off < in_len) {
+            uint32_t remain = (uint32_t)in_len - (uint32_t)off;
+            uint16_t n = (uint16_t)(remain < 250u ? remain : 250u);
+
+            r = exec_chunk(off, payload + off, n);
+            CHECK(r != NULL && r->status == WPU_BST_OK);
+            off = (uint16_t)(off + n);
+        }
+        r = exec_end();
+        CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+              r->status == WPU_BST_OK);
+        if (actual <= WPU_BRIDGE_EXEC_OUT_MAX) {
+            CHECK(r->len == (uint16_t)(4u + actual) &&
+                  wpu_rd32(r->payload) == actual &&
+                  memcmp(r->payload + 4, payload, actual) == 0);
+        } else {
+            uint16_t got = 0u;
+
+            CHECK(r->len == 6u && wpu_rd16(r->payload + 4) == actual);
+            while (got < actual) {
+                uint32_t remain = (uint32_t)actual - (uint32_t)got;
+                uint16_t req = (uint16_t)(remain < WPU_BRIDGE_EXEC_READ_MAX
+                                              ? remain
+                                              : WPU_BRIDGE_EXEC_READ_MAX);
+
+                r = exec_read(got, req);
+                CHECK(r != NULL && r->status == WPU_BST_OK &&
+                      r->len == (uint16_t)(2u + req) &&
+                      wpu_rd16(r->payload) == got &&
+                      memcmp(r->payload + 2, payload + got, req) == 0);
+                got = (uint16_t)(got + req);
+            }
+            CHECK(exec_read(0u, 1u)->status == WPU_BST_BAD_STATE);
+        }
+    }
+
+    /* max_out smaller than the produced length: OVERFLOW, state cleared */
+    setup(0u);
+    CHECK(load_image(MOD_VAR_ID, mod_var, len_var, 200)->status ==
+          WPU_BST_OK);
+    r = exec_begin(MOD_VAR_ID, 1024u, 100u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(250u, payload + 250, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(500u, payload + 500, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(750u, payload + 750, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(1000u, payload + 1000, 24u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_OVERFLOW);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+    /* the overflow reset the bridge cleanly: a fresh valid exec works */
+    r = exec_staged_out(MOD_VAR_ID, payload, 16u, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 4u + 8u);
+
+    /* truncated staging aborts, then a fresh BEGIN recovers */
+    r = exec_begin(MOD_VAR_ID, 100u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 10u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_TRUNCATED);
+    r = exec_staged_out(MOD_VAR_ID, payload, 16u, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+
+    /* out-of-range EXEC_READ offset, then a fresh BEGIN recovers */
+    r = exec_staged_out(MOD_VAR_ID, payload, 1024u, 1024u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 6u);
+    r = exec_read(999u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_OFFSET);
+    r = exec_read(0u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    r = exec_begin(MOD_VAR_ID, 16u, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 16u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+
+    /* max_out larger than the produced length: staged actual bytes */
+    setup(0u);
+    CHECK(load_image(MOD_VAR_ID, mod_var, len_var, 200)->status ==
+          WPU_BST_OK);
+    r = exec_begin(MOD_VAR_ID, 1024u, 4096u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(250u, payload + 250, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(500u, payload + 500, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(750u, payload + 750, 250u)->status == WPU_BST_OK);
+    CHECK(exec_chunk(1000u, payload + 1000, 24u)->status == WPU_BST_OK);
+    r = exec_end();
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 6u &&
+          wpu_rd16(r->payload + 4) == 512u);
+    r = exec_read(0u, 248u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 250u &&
+          memcmp(r->payload + 2, payload, 248u) == 0);
+    r = exec_read(248u, 248u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 250u);
+    r = exec_read(496u, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 18u &&
+          memcmp(r->payload + 2, payload + 496, 16u) == 0);
+    r = exec_read(512u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_BAD_STATE);
+}
+
+static uint32_t ref_rle(const uint8_t *in, uint32_t n, uint8_t *out)
+{
+    uint32_t rp = 0u, wp = 0u;
+
+    while (rp < n) {
+        uint8_t byte = in[rp];
+        uint32_t run = 1u;
+
+        while (rp + run < n && in[rp + run] == byte && run < 255u)
+            run++;
+        out[wp++] = (uint8_t)run;
+        out[wp++] = byte;
+        rp += run;
+    }
+    return wp;
+}
+
+static int read_file(const char *path, uint8_t *buf, size_t cap, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    size_t n;
+
+    if (f == NULL)
+        return -1;
+    n = fread(buf, 1, cap, f);
+    (void)fclose(f);
+    *len = n;
+    return n == 0u ? -1 : 0;
+}
+
+/* A2-1610: the full 4 KiB RLE round-trip through the bridge, byte-for-byte
+ * against the host reference (the workload images come from the caller). */
+static void scenario_rle_4k(const char *dir)
+{
+    static uint8_t comp_img[8192], dec_img[8192];
+    static uint8_t raw[4096], refc[8192], in[4u + 4096u], got[4096];
+    size_t comp_len = 0u, dec_len = 0u;
+    uint32_t refn, i;
+    char path[512];
+    frame_t *r;
+
+    if (dir == NULL)
+        return;
+    snprintf(path, sizeof path, "%s/rle_compress.wpu", dir);
+    CHECK(read_file(path, comp_img, sizeof comp_img, &comp_len) == 0);
+    snprintf(path, sizeof path, "%s/rle_decompress.wpu", dir);
+    CHECK(read_file(path, dec_img, sizeof dec_img, &dec_len) == 0);
+    if (failures != 0)
+        return;
+
+    /* 4092 B of 16-byte runs -> 512 B compressed */
+    for (i = 0u; i < 4092u; i++)
+        raw[i] = (uint8_t)(i / 16u);
+    refn = ref_rle(raw, 4092u, refc);
+    CHECK(refn == 512u);
+
+    /* compress: staged 4096 B input, max_out 4096, actual 512 */
+    setup(0u);
+    CHECK(load_image(0xA261u, comp_img, (uint16_t)comp_len, 200)->status ==
+          WPU_BST_OK);
+    wpu_wr32(in, 4092u);
+    memcpy(in + 4u, raw, 4092u);
+    r = exec_staged_out(0xA261u, in, 4096u, 4096u);
+    CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+          r->status == WPU_BST_OK && r->len == 6u &&
+          wpu_rd16(r->payload + 4) == 512u);
+    memset(got, 0, sizeof got);
+    drain_into(512u, got);
+    CHECK(memcmp(got, refc, 512u) == 0);
+
+    /* decompress: staged 516 B input, max_out 4092, actual 4092 */
+    setup(0u);
+    CHECK(load_image(0xA262u, dec_img, (uint16_t)dec_len, 200)->status ==
+          WPU_BST_OK);
+    wpu_wr32(in, 512u);
+    memcpy(in + 4u, refc, 512u);
+    r = exec_staged_out(0xA262u, in, 516u, 4092u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == 6u &&
+          wpu_rd16(r->payload + 4) == 4092u);
+    memset(got, 0, sizeof got);
+    drain_into(4092u, got);
+    CHECK(memcmp(got, raw, 4092u) == 0);
 }
 
 static void scenario_corruption_and_recovery(void)
@@ -468,6 +1084,244 @@ static void scenario_fuel_cap(void)
     check_ping_ok();
 }
 
+/* A2-1823 (GitHub #17): the module's mem_ceiling bounds the whole EXEC
+ * window -- in_len and out_len -- on the single-frame path too, and a
+ * rejected EXEC must never read arena bytes above the ceiling left there
+ * by a prior job.  Red first: a 64 B-ceiling module asked for 65 output
+ * bytes used to return the previous job's mem[64] as a leak. */
+static void scenario_output_ceiling_isolation(void)
+{
+    static uint8_t marker[256], zeros[64], big[65];
+    static const char nine[] = "123456789";
+    frame_t *r;
+    uint16_t i;
+
+    for (i = 0u; i < sizeof marker; i++)
+        marker[i] = (uint8_t)(0xA5u ^ (uint8_t)(i * 3u));
+    memset(big, 0x5A, sizeof big);
+    memset(zeros, 0, sizeof zeros);
+
+    setup(0u);
+    CHECK(load_image(0xA201u, mod_crc, len_crc, 200)->status == WPU_BST_OK);
+    CHECK(load_image(MOD_LSUM_ID, mod_lsum, len_lsum, 200)->status ==
+          WPU_BST_OK);
+    /* Prior large job seeds recognizable bytes above byte 64. */
+    r = exec_staged_out(MOD_LSUM_ID, marker, 256u, 0u);
+    CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+          r->status == WPU_BST_OK);
+
+    /* Boundary PASS: out_len == ceiling (64) stays inline and clean. */
+    r = exec_mod(0xA201u, (const uint8_t *)nine, 9u, 64u);
+    CHECK(r != NULL && r->status == WPU_BST_OK &&
+          r->len == (uint16_t)(4u + 64u) &&
+          wpu_rd32(r->payload) == 0xCBF43926u);
+    CHECK(r != NULL && memcmp(r->payload + 4, nine, 9u) == 0 &&
+          memcmp(r->payload + 4 + 9, zeros, 64u - 9u) == 0);
+
+    /* Boundary FAIL: one byte past the ceiling is OVERFLOW before the VM
+     * runs, so the prior job's mem[64..] can never leak. */
+    r = exec_mod(0xA201u, (const uint8_t *)nine, 9u, 65u);
+    if (r != NULL && r->status == WPU_BST_OK)
+        printf("leak: out_len=65 > ceiling=64 ran; response mem[64]=0x%02x "
+               "(prior job marker=0x%02x)\n",
+               r->payload[4u + 64u], marker[64u]);
+    check_rsp(r, WPU_BR_T_EXEC, WPU_BST_OVERFLOW);
+    CHECK(r != NULL && r->len == 1u && r->payload[0] == WPU_OK);
+    /* ... and further out: the frame ceiling is not the module ceiling. */
+    check_rsp(exec_mod(0xA201u, (const uint8_t *)nine, 9u, 252u),
+              WPU_BR_T_EXEC, WPU_BST_OVERFLOW);
+
+    /* in_len boundary: 64 PASS, 65 OVERFLOW. */
+    check_rsp(exec_mod(0xA201u, big, 64u, 0u), WPU_BR_T_EXEC, WPU_BST_OK);
+    check_rsp(exec_mod(0xA201u, big, 65u, 0u), WPU_BR_T_EXEC, WPU_BST_OVERFLOW);
+
+    /* The larger-ceiling module still receives its own window, so the
+     * check is per module, not a global shrink. */
+    r = exec_mod(MOD_LSUM_ID, marker, 65u, 65u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && r->len == (4u + 65u));
+
+    /* The rejected EXEC left the small module loaded and runnable. */
+    r = exec_mod(0xA201u, (const uint8_t *)nine, 9u, 9u);
+    CHECK(r != NULL && r->status == WPU_BST_OK &&
+          wpu_rd32(r->payload) == 0xCBF43926u);
+
+    /* The staged path enforces the same ceiling at BEGIN, before the
+     * arena window is zeroed or any output can be read back. */
+    r = exec_begin(0xA201u, 9u, 64u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(exec_chunk(0u, (const uint8_t *)nine, 9u)->status == WPU_BST_OK);
+    check_rsp(exec_end(), WPU_BR_T_EXEC_END, WPU_BST_OK);
+    check_rsp(exec_begin(0xA201u, 9u, 65u), WPU_BR_T_EXEC_BEGIN,
+              WPU_BST_OVERFLOW);
+    check_rsp(exec_read(0u, 4u), WPU_BR_T_EXEC_READ, WPU_BST_BAD_STATE);
+    check_rsp(exec_mod(0xA201u, (const uint8_t *)nine, 9u, 64u),
+              WPU_BR_T_EXEC, WPU_BST_OK);
+}
+
+/* A2-1823 (GitHub #17): the load lifecycle is stage -> verify -> publish.
+ * A malformed or aborted upload (replacement, fresh id, or would-be
+ * eviction) leaves the published set untouched; modules stay executable
+ * while their own replacement is staged; the eviction cursor advances
+ * only on a successful publish; UNLOAD cancels the in-flight load of its
+ * id and clears any published copy.  Red first: LOAD_BEGIN used to clear
+ * the target slot immediately, so every failure above evicted the module
+ * and a failed would-be eviction advanced the cursor. */
+static void scenario_atomic_load_lifecycle(void)
+{
+    static uint8_t bad[8192];
+    uint32_t ids[WPU_BRIDGE_SLOTS + 1];
+    uint16_t counts[WPU_BRIDGE_SLOTS + 1];
+    frame_t *r;
+    int n;
+
+    /* 1. rejected replacement (bad code CRC) keeps the old module. */
+    setup(0u);
+    CHECK(load_image(0xA204u, mod_add, len_add, 250)->status == WPU_BST_OK);
+    memcpy(bad, mod_xor, len_xor);
+    bad[len_xor - 1u] ^= 0xA5u;
+    r = load_image(0xA204u, bad, len_xor, 31);
+    check_rsp(r, WPU_BR_T_LOAD_END, WPU_BST_VERIFY);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 42u);
+    n = list_ids(ids, NULL, NULL);
+    CHECK(n == 1 && ids[0] == 0xA204u);
+
+    /* 2. truncated replacement keeps it; overrunning chunk too. */
+    r = load_begin(0xA204u, (uint16_t)len_add);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(load_chunk(0u, mod_add, 6u)->status == WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_LOAD_END, NULL, 0), WPU_BR_T_LOAD_END,
+              WPU_BST_TRUNCATED);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 42u);
+    r = load_begin(0xA204u, 4u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    check_rsp(load_chunk(0u, mod_add, 16u), WPU_BR_T_LOAD_CHUNK,
+              WPU_BST_OVERFLOW);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 42u);
+
+    /* 3. the module runs while its own replacement is staged; UNLOAD of
+     * the id aborts the staging and clears the published copy. */
+    r = load_begin(0xA204u, (uint16_t)len_alt);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(load_chunk(0u, mod_alt, 4u)->status == WPU_BST_OK);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 42u);
+    check_rsp(unload_mod(0xA204u), WPU_BR_T_UNLOAD, WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_LOAD_END, NULL, 0), WPU_BR_T_LOAD_END,
+              WPU_BST_BAD_STATE);
+    check_rsp(exec_mod(0xA204u, NULL, 0u, 0u), WPU_BR_T_EXEC,
+              WPU_BST_NO_MODULE);
+    CHECK(list_ids(ids, NULL, NULL) == 0);
+
+    /* 4. a failed would-be eviction keeps all three modules and does not
+     * advance the eviction cursor; the next successful load evicts the
+     * slot the failed one had reserved. */
+    setup(0u);
+    CHECK(load_image(0xA201u, mod_crc, len_crc, 250)->status == WPU_BST_OK);
+    CHECK(load_image(0xA202u, mod_xor, len_xor, 250)->status == WPU_BST_OK);
+    CHECK(load_image(0xA203u, mod_loop, len_loop, 250)->status == WPU_BST_OK);
+    CHECK(list_ids(ids, NULL, NULL) == 3);
+    r = load_begin(0xA205u, 64u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(load_chunk(0u, mod_alt2, 4u)->status == WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_LOAD_END, NULL, 0), WPU_BR_T_LOAD_END,
+              WPU_BST_TRUNCATED);
+    CHECK(list_ids(ids, NULL, NULL) == 3);
+    r = exec_mod(0xA201u, (const uint8_t *)"123456789", 9u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK); /* reserved victim lives */
+    CHECK(load_image(0xA205u, mod_alt2, len_alt2, 250)->status == WPU_BST_OK);
+    n = list_ids(ids, NULL, NULL);
+    CHECK(n == 3);
+    CHECK(!has_id(ids, n, 0xA201u)); /* this publish evicted slot 0 */
+    CHECK(has_id(ids, n, 0xA202u));  /* the abort did not move the cursor */
+    CHECK(has_id(ids, n, 0xA203u));
+    CHECK(has_id(ids, n, 0xA205u));
+    /* the evicted id is stale: NO_MODULE, echoing type and sequence */
+    check_rsp(exec_mod(0xA201u, (const uint8_t *)"123456789", 9u, 0u),
+              WPU_BR_T_EXEC, WPU_BST_NO_MODULE);
+    check_rsp(unload_mod(0xA201u), WPU_BR_T_UNLOAD, WPU_BST_NO_MODULE);
+
+    /* 5. in-place replacement publishes once, drops the old result, and
+     * resets the exec counter. */
+    setup(0u);
+    CHECK(load_image(0xA204u, mod_add, len_add, 250)->status == WPU_BST_OK);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 42u);
+    n = list_ids(ids, counts, NULL);
+    CHECK(n == 1 && counts[0] == 1u);
+    CHECK(load_image(0xA204u, mod_alt, len_alt, 250)->status == WPU_BST_OK);
+    n = list_ids(ids, counts, NULL);
+    CHECK(n == 1 && ids[0] == 0xA204u && counts[0] == 0u);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 7u);
+
+    /* 6. UNLOAD of a different id does not disturb the staged load. */
+    setup(0u);
+    CHECK(load_image(0xA204u, mod_add, len_add, 250)->status == WPU_BST_OK);
+    CHECK(load_image(0xA202u, mod_xor, len_xor, 250)->status == WPU_BST_OK);
+    r = load_begin(0xA204u, (uint16_t)len_alt);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(load_chunk(0u, mod_alt, 4u)->status == WPU_BST_OK);
+    check_rsp(unload_mod(0xA202u), WPU_BR_T_UNLOAD, WPU_BST_OK);
+    CHECK(load_chunk(4u, mod_alt + 4u,
+                     (uint16_t)(len_alt - 4u))->status == WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_LOAD_END, NULL, 0), WPU_BR_T_LOAD_END,
+              WPU_BST_OK);
+    n = list_ids(ids, NULL, NULL);
+    CHECK(n == 1 && ids[0] == 0xA204u);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 7u);
+
+    /* 7. RESET_ALL mid-load publishes nothing and clears the set. */
+    setup(0u);
+    CHECK(load_image(0xA204u, mod_add, len_add, 250)->status == WPU_BST_OK);
+    r = load_begin(0xA204u, (uint16_t)len_alt);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(load_chunk(0u, mod_alt, 4u)->status == WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_RESET_ALL, NULL, 0), WPU_BR_T_RESET_ALL,
+              WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_LOAD_END, NULL, 0), WPU_BR_T_LOAD_END,
+              WPU_BST_BAD_STATE);
+    check_rsp(load_chunk(0u, mod_alt, 4u), WPU_BR_T_LOAD_CHUNK,
+              WPU_BST_BAD_STATE);
+    CHECK(list_ids(ids, NULL, NULL) == 0);
+    CHECK(load_image(0xA204u, mod_alt, len_alt, 250)->status == WPU_BST_OK);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 7u);
+
+    /* 8. a second LOAD_BEGIN while one is in flight is BAD_STATE and does
+     * not disturb the staging; a cancelled id is not a module. */
+    setup(0u);
+    r = load_begin(0xA204u, (uint16_t)len_add);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    CHECK(load_chunk(0u, mod_add, 4u)->status == WPU_BST_OK);
+    check_rsp(load_begin(0xA204u, (uint16_t)len_add), WPU_BR_T_LOAD_BEGIN,
+              WPU_BST_BAD_STATE);
+    check_rsp(load_begin(0xA205u, 4u), WPU_BR_T_LOAD_BEGIN,
+              WPU_BST_BAD_STATE);
+    CHECK(load_chunk(4u, mod_add + 4u,
+                     (uint16_t)(len_add - 4u))->status == WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_LOAD_END, NULL, 0), WPU_BR_T_LOAD_END,
+              WPU_BST_OK);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 42u);
+
+    /* 9. UNLOAD cancels a fresh in-flight id with no published copy. */
+    setup(0u);
+    r = load_begin(0xA205u, 64u);
+    CHECK(r != NULL && r->status == WPU_BST_OK);
+    check_rsp(unload_mod(0xA205u), WPU_BR_T_UNLOAD, WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_LOAD_END, NULL, 0), WPU_BR_T_LOAD_END,
+              WPU_BST_BAD_STATE);
+    check_rsp(load_chunk(0u, mod_alt2, 4u), WPU_BR_T_LOAD_CHUNK,
+              WPU_BST_BAD_STATE);
+    CHECK(list_ids(ids, NULL, NULL) == 0);
+    check_rsp(exec_mod(0xA205u, NULL, 0u, 0u), WPU_BR_T_EXEC,
+              WPU_BST_NO_MODULE);
+}
+
 /* --- seeded fuzz ------------------------------------------------------------ */
 static uint32_t rng_state = 0xA21564u;
 
@@ -599,13 +1453,19 @@ static void scenario_fuzz(void)
     check_ping_ok();
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     build_modules();
     scenario_multi_module();
+    scenario_multi_exec();
+    scenario_stream_out();
+    scenario_var_out();
+    scenario_rle_4k(argc > 1 ? argv[1] : NULL);
     scenario_corruption_and_recovery();
     scenario_verify_fuel_overflow();
     scenario_fuel_cap();
+    scenario_output_ceiling_isolation();
+    scenario_atomic_load_lifecycle();
     scenario_fuzz();
     printf("wpu-bridge: %d checks, %d failures\n", checks, failures);
     return failures != 0;

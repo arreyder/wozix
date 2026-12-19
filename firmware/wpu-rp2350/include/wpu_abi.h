@@ -90,6 +90,7 @@
 #define WPU_CAP_OWNER_GATED_RESET (1u << 7)
 #define WPU_CAP_SLOT_ROM_SHADOW   (1u << 8)
 #define WPU_CAP_SMARTPORT         (1u << 9)
+#define WPU_CAP_TRACE             (1u << 10) /* WSP_SVC_TRACE relay (A2-1589) */
 
 /* --- CAPS response payload (20 bytes, little-endian) ------------------- */
 #define WPU_CAPS_PAYLOAD_LEN 20u
@@ -150,6 +151,17 @@ static inline void wpu_wr32(uint8_t *p, uint32_t v)
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
     p[2] = (uint8_t)((v >> 16) & 0xFFu);
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static inline uint64_t wpu_rd64(const uint8_t *p)
+{
+    return (uint64_t)wpu_rd32(p) | ((uint64_t)wpu_rd32(p + 4) << 32);
+}
+
+static inline void wpu_wr64(uint8_t *p, uint64_t v)
+{
+    wpu_wr32(p, (uint32_t)(v & 0xFFFFFFFFu));
+    wpu_wr32(p + 4, (uint32_t)(v >> 32));
 }
 
 #endif /* WPU_ABI_H */

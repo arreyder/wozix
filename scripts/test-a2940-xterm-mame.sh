@@ -31,6 +31,9 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"
 . "$ROOT/scripts/lib/emu-container.sh"
+. "$ROOT/scripts/lib/emu-roms.sh"
+# HF-03: MAME_ROMPATH is repo-root-relative (emu-run mounts $ROOT at /work).
+rel() { printf '%s' "${1#$ROOT/}"; }
 stage_preflight_env "$ROOT" || exit 1
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -108,18 +111,15 @@ stage() {
         [ "$sha" = "$PIN" ] || { echo "  card pin FAIL (expected $PIN)"; exit 1; }
         say "  card pin PASS"
     fi
-    local src=""
-    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" "$(dirname "$ROOT")/wozix/roms/mame"; do
-        [ -d "$c/apple2ee" ] && { src=$c; break; }
-    done
-    [ -n "$src" ] || { echo "test-a2940-xterm-mame: no MAME ROMs" >&2; exit 1; }
+    local src
+    src=$(a2_mame_roms_require "$ROOT" test-a2940-xterm-mame) || exit 1
     mkdir -p "$OUT/roms" "$OUT/roms/sliproms/a2ssc" "$OUT/tools" "$ROOT/build/tmp" "$ROOT/build/gocache"
     rm -rf "$OUT/roms/mame"
     cp -a "$src" "$OUT/roms/mame"
     A2SCREEN_FONT=$(ls "$OUT"/roms/mame/apple2ee/*.chr 2>/dev/null | head -1 || true)
     [ -n "$A2SCREEN_FONT" ] && [ -f "$A2SCREEN_FONT" ] || { echo "no video ROM under $OUT/roms/mame/apple2ee" >&2; exit 1; }
     python3 -c 'b=bytearray(2048); b[0x705],b[0x707],b[0x70b],b[0x70c]=0x38,0x18,0x01,0x31; open("'"$OUT"'/roms/sliproms/a2ssc/341-0065-a.bin","wb").write(b)'
-    export MAME_ROMPATH="build/a2940-xterm/roms/mame;build/a2940-xterm/roms/sliproms"
+    export MAME_ROMPATH="$(rel "$OUT")/roms/mame;$(rel "$OUT")/roms/sliproms"
     [ -x "$A2SCREEN" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2SCREEN" ./cmd/a2screen
     [ -x "$A2M" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2M" ./cmd/a2minix
     [ -x "$A2GW" ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" go build -o "$A2GW" ./cmd/a2netgw

@@ -23,6 +23,7 @@ esac
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+. "$ROOT/scripts/lib/card-summary.sh"
 OUT="$ROOT/build/disks/maux-direct.hdv"
 CMDLINE=
 TOOLS_DIR=
@@ -427,3 +428,7 @@ for f in "$K/build/MAUXPLAY.SYSTEM" "$K/build/MAUXPLAY_KSEG" "$K/build/MAUXPLAY_
     printf '%10d B  %s  %s\n' "$(stat -c %s "$f")" \
         "$(sha256sum "$f" | cut -d' ' -f1)" "${f#"$ROOT"/}"
 done
+# CB-11 (A2-1582): the parseable final-card line, last so a tail cannot pick
+# an intermediate hash.  Callers that post-process (the workstation image)
+# print their own line for their final artifact.
+card_summary_line "$OUT"
