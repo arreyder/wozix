@@ -71,7 +71,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Bank | Role | Layout at `25847e4` |
 |---|---|---|
-| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BABB`, **277 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries); the plain build ends `$B91D` (691 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
+| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BB1F`, **177 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B); the plain build ends `$B96B` (613 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 12,380 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$325C`); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
 

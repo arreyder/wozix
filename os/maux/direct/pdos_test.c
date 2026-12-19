@@ -898,9 +898,10 @@ static void check_dirperf(int fill, int name_frag)
     printf("DIRPERF fill=%d frag=%d entries=%d blocks=%d block_reads=%u\n",
            fill, name_frag, n, blocks, (unsigned)block_reads);
     /* A2-1937 ceilings from the measured values on fac443d3: packed 254,
-     * scattered 450.  The bound catches a return to a per-entry cache walk
-     * (2 reads an entry would be >400 packed) and any loss of zone caching. */
-    CHECK(block_reads <= (fill ? 470u : 270u),
+     * scattered 450.  A2-1977 restored the dircur resume: packed 62,
+     * scattered 272, so the packed bound now also catches a return to the
+     * per-block rescan (254) as well as a per-entry cache walk. */
+    CHECK(block_reads <= (fill ? 290u : 80u),
           "dirperf block reads %u over budget", (unsigned)block_reads);
 }
 

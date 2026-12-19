@@ -59,8 +59,8 @@ bash scripts/test-a21920-dir.sh
 # packed 212-entry directory and a scattered-inode one are listed through
 # the libc path with a cold zone cache; the VFS 512-byte block-read count
 # is printed and bounded.  On this base (A2-1920) the synthesized entries
-# are the wide 56-byte shape (9 per block) and make_dirblk rescans the
-# directory per block; ceilings are the measured values, see the report.
+# are the wide 56-byte shape (9 per block) and make_dirblk resumes the
+# walk per block (A2-1977); ceilings are the measured values, see the report.
 "$A2M" mkfs -2 -n 30 -i 256 -z 4096 "$W/p.minix" >/dev/null
 "$A2M" mkdir "$W/p.minix" /tmp >/dev/null
 "$W/pdos_test" "$W/p.minix" dirperf
