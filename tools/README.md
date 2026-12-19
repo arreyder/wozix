@@ -70,6 +70,22 @@ writes exclusively under a fresh temp directory, and checks:
 
 Exit status 0 = all checks PASS.
 
+## a2stack.py — worst-case stack from call-graph info (A2-1884)
+
+Max-cost call path over `-fcallgraph-info=su` `.ci` files; indirect calls
+are flagged `UNMODELED` on stderr and add 0 B unless `--attach CALLER=CALLEE`
+models the known target. `make test` also runs `test-a2stack.py` (fixture).
+
+- **RP2350 (arm-none-eabi-gcc):** compile with `-fstack-usage
+  -fcallgraph-info=su` (the pico CMake target does), then
+  `python3 tools/a2stack.py --attach wpu_proto_feed.part.0=bridge_hook
+  build/.../pico/CMakeFiles -- main`. `scripts/check-wpu-cross.sh` gates
+  `__StackTop-__StackBottom` ≥ worst + `WPU_STACK_MARGIN` (default 1024)
+  when `PICO_SDK_PATH` is set, else prints `WPU-ELF-STACK-SKIP`.
+- **LLVM-MOS:** clang-based mos does not emit GCC `.ci`; feed it `.ci` from
+  a compiler that does, and audit the soft stack and the 256-byte JSR stack
+  separately (see the llvm-mos-optimization skill).
+
 ## Vendored code
 
 * `vendor/vrEmu6502/` -- Troy Schrapel's **vrEmu6502** 6502/65C02 emulator

@@ -39,6 +39,7 @@ vrEmu6502.o: vendor/vrEmu6502/src/vrEmu6502.c vendor/vrEmu6502/src/vrEmu6502.h
 
 test: a2emu65
 	python3 test-local-tools.py
+	python3 test-a2stack.py
 
 clean:
 	rm -f $(ALL) $(OBJ)

@@ -61,7 +61,6 @@ target_include_directories(wpu-rp2350-firmware PRIVATE
     ../include
     ../../wpu-runtime/include)
 target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
-
 # A2-1882: optional GH20 predictor in the real slot submit path.
 if (WPU_GH20_PREDICT)
     set(WPU_GH20_SOURCES
@@ -87,6 +86,13 @@ if (WPU_GH20_PREDICT)
     set_source_files_properties(${WPU_GH20_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-Os")
 endif()
+
+# A2-1877: -fstack-usage under the real SDK for the stack audit (.su files).
+# A2-1884 (cherry-picked): -fcallgraph-info=su feeds tools/a2stack.py for the
+# linked-ELF stack gate; this branch did not carry the A2-1877
+# PICO_STACK_SIZE definition (the linked-ELF gate reads the span the SDK
+# already links: __StackTop-__StackBottom).
+target_compile_options(wpu-rp2350-firmware PRIVATE -fstack-usage -fcallgraph-info=su)
 
 # The slot bus decoder is bench bring-up work: it feeds wpu_proto_feed() from
 # PIO/DMA once the GPIO map is probed.  Until then the firmware only answers
