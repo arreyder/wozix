@@ -23,6 +23,10 @@
  *                       so and WRITE goes to the in-memory copy (the disk
  *                       FILE is never written back), which is what the
  *                       `bye -u N` chain boot needs to mount it as root
+ *     --unit2-rw FILE   the same, writable (A2-958); --save-unit2 FILE writes it there when
+ *                       stopping
+ *     --net1            (with --w5100) the W5100's socket 1 is a UDP socket on the loopback:
+ *                       "SIMNET1 udp 127.0.0.1:PORT"; it answers whoever sent last (A2-958)
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
  *     --ssc-wire FILE DELAY  paced 9600/19200 8N1 peer, DELAY cycles after RX IRQ enabled
@@ -134,6 +138,8 @@
 #include <time.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 
 #include "vrEmu6502.h"
@@ -154,6 +160,11 @@ static long volume_len;
 static uint8_t *unit2;
 static long unit2_len;
 static int unit2_rw;                    /* --unit2-rw: A2-1294 */
+static const char *unit2_save;
+/* the W5100's socket 1 (--net1): registers $05xx, TX ring $4800, RX ring $6800 */
+static int net1_fd = -1;
+static struct sockaddr_in net1_peer;
+static bool net1_known;
 static uint8_t sp_cmd, sp_lo, sp_err;
 static bool lcwrite;
 static int prewrite;
@@ -679,6 +690,12 @@ static void w5_command(int n, uint8_t cmd)
         break;
     case 0x20: {                                        /* SEND */
         uint16_t end = w5_get16(W5R(n, 0x24)), at = s->tx_sent, len = (uint16_t)(end - at), i;
+        uint8_t out1[2048];
+        bool net1 = n == 1 && net1_fd >= 0 && net1_known && len <= sizeof out1;
+
+        if (net1)
+            for (i = 0; i < len; i++)
+                out1[i] = w5_mem[0x4800 + ((at + i) & 2047)];
         if (udp) {
             s->dport = w5_get16(W5R(n, 0x10));
             if (s->dport == 7 && w5_room(n) >= 8u + len) {
@@ -688,7 +705,9 @@ static void w5_command(int n, uint8_t cmd)
         }
         for (i = 0; i < len; i++) {
             uint8_t v = w5_mem[0x4000 + 0x800 * n + ((at + i) & 2047)];
-            if (s->peer) {
+            if (net1) {
+                /* collected above; sent after the loop */
+            } else if (s->peer) {
                 w5_to_peer(n, v);
             } else if (s->http) {
                 if (!s->http->first)
@@ -708,6 +727,8 @@ static void w5_command(int n, uint8_t cmd)
             else if (s->dport == 7) s->q[s->qt++ % sizeof s->q] = v;
             else { s->sunk++; s->sum += v; }
         }
+        if (net1)
+            (void)sendto(net1_fd, out1, len, 0, (struct sockaddr *)&net1_peer, sizeof net1_peer);
         s->tx_sent = end;
         s->sends++;
         s->ack_at = cycles + (s->http ? s->http->ack : s->dport == 3 ? 300000 : 200);
@@ -720,9 +741,43 @@ static void w5_command(int n, uint8_t cmd)
     w5_sizes(n);
 }
 
+/* socket 1 (--net1, A2-958): a datagram that fits the 2 KiB ring goes in behind its
+ * UDP header; else it is lost. Answers whoever sent last. */
+static void pump_udp1(void)
+{
+    uint8_t in[2048];
+    struct sockaddr_in from;
+    socklen_t fl;
+    ssize_t got;
+    size_t i;
+
+    while (net1_fd >= 0) {
+        uint8_t hdr[8] = { 10, 42, 0, 1 };
+
+        fl = sizeof from;
+        got = recvfrom(net1_fd, in, sizeof in, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+        if (got < 0)
+            break;
+        if (w5_mem[W5R(1, 3)] != 0x22 || (size_t)got + 8 > (size_t)w5_room(1))
+            continue;
+        net1_peer = from;
+        net1_known = true;
+        hdr[4] = (uint8_t)(ntohs(from.sin_port) >> 8);
+        hdr[5] = (uint8_t)ntohs(from.sin_port);
+        hdr[6] = (uint8_t)(got >> 8);
+        hdr[7] = (uint8_t)got;
+        for (i = 0; i < 8 + (size_t)got; i++)
+            w5_rx(1, i < 8 ? hdr[i] : in[i - 8]);
+        w5_mem[W5R(1, 2)] |= 0x04;
+        w5_sizes(1);
+    }
+}
+
 static void w5_pump(void)
 {
     int n;
+
+    pump_udp1();
     for (n = 0; n < 4; n++) {
         struct w5sock *s = &w5s[n];
         uint8_t *sr = &w5_mem[W5R(n, 3)], *ir = &w5_mem[W5R(n, 2)];
@@ -1478,6 +1533,24 @@ int main(int argc, char **argv)
             mockingboard = true;
         } else if (!strcmp(argv[i], "--unit2-rw")) {
             unit2_rw = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-' && !unit2) {
+                unit2 = malloc(sizeof volume);
+                if (!unit2)
+                    return 2;
+                unit2_len = load(argv[++i], unit2, sizeof volume);
+            }
+        } else if (!strcmp(argv[i], "--save-unit2") && i + 1 < argc) {
+            unit2_save = argv[++i];
+        } else if (!strcmp(argv[i], "--net1")) {
+            struct sockaddr_in me = { .sin_family = AF_INET };
+            socklen_t ml = sizeof me;
+
+            me.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            net1_fd = socket(AF_INET, SOCK_DGRAM, 0);
+            if (net1_fd < 0 || bind(net1_fd, (struct sockaddr *)&me, sizeof me) < 0 ||
+                getsockname(net1_fd, (struct sockaddr *)&me, &ml) < 0)
+                return 2;
+            fprintf(stderr, "SIMNET1 udp 127.0.0.1:%u\n", ntohs(me.sin_port));
         } else if (!strcmp(argv[i], "--unit2") && i + 1 < argc) {
             unit2 = malloc(sizeof volume);
             if (!unit2)
@@ -1574,7 +1647,7 @@ int main(int argc, char **argv)
     vrEmu6502SetPC(cpu, 0x220);
     while (cycles < limit) {
         static unsigned long long w5_next;
-        if (w5_net && cycles >= w5_next) {
+        if ((w5_net || net1_fd >= 0) && cycles >= w5_next) {
             w5_pump();
             w5_next = cycles + 64;
         }
@@ -1884,6 +1957,12 @@ int main(int argc, char **argv)
     }
     if (ssc)
         fclose(ssc);
+    if (unit2_save && unit2) {
+        FILE *f = fopen(unit2_save, "wb");
+
+        if (!f || fwrite(unit2, 1, (size_t)unit2_len, f) != (size_t)unit2_len || fclose(f))
+            return 2;
+    }
     if (save) {
         FILE *f = fopen(save, "wb");
 

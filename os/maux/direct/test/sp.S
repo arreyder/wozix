@@ -7,28 +7,70 @@
 ; $C080 + 16 * n; scripts/build-sp-card.sh builds it), and, with -DSOFTSP, the layout of the
 ; A2Pico softSP on the bench: the signature $20 $00 $03 $00, the block entry at $Cn0A and
 ; the SmartPort dispatch at $Cn0D ($CnFF = $0A), and "6ASoftSP" in the page's tail.
+;
+; A2-944: with -DBOOT the card has a boot ROM, as a real one does: entered at $Cn00 (the
+; signature is harmless code), it branches to $Cn40, reads block 0 of unit 1 to $0800 and enters
+; it with X = slot * 16, as the firmware boots a card. (scripts/build-sp-card.sh --boot)
 #ifndef SLOT
 #define SLOT 7
 #endif
 IO = 0xC080 + SLOT * 16
         .section .rom,"ax",@progbits
         .byte   $A2, $20, $A2, $00, $A2, $03, $A2, $00  ; the signature
+#ifdef BOOT
+#define BOOTJUMP        bra boot
+#else
+#define BOOTJUMP        .zero 2
+#endif
 #ifdef SOFTSP
-        .zero   2
+        BOOTJUMP
         .byte   $38, $60, $EA   ; $Cn0A block driver, unused
         .globl  smartport
 smartport:                      ; $Cn0D
         jmp     serve
+#ifdef BOOT
+        .org    $40
+boot:   ldx     #6
+bl:     lda     blist,x
+        sta     $0200,x
+        dex
+        bpl     bl
+        jsr     smartport
+        .byte   1
+        .word   $0200
+        bcs     bfail
+        ldx     #SLOT * 16
+        jmp     $0801
+bfail:  jmp     bfail
+blist:  .byte   3, 1, $00, $08, 0, 0, 0
+#endif
         .org    $F0
         .ascii  "6ASoftSP"
         .org    $FF
         .byte   $0A             ; $CnFF
 #else
-        .zero   $18
+        BOOTJUMP
+        .zero   $16
         .byte   $38, $60, $EA   ; $Cn20 block driver, unused
         .globl  smartport
 smartport:                      ; $Cn23
         jmp     serve
+#ifdef BOOT
+        .org    $40
+boot:   ldx     #6
+bl:     lda     blist,x
+        sta     $0200,x
+        dex
+        bpl     bl
+        jsr     smartport
+        .byte   1
+        .word   $0200
+        bcs     bfail
+        ldx     #SLOT * 16
+        jmp     $0801
+bfail:  jmp     bfail
+blist:  .byte   3, 1, $00, $08, 0, 0, 0
+#endif
         .org    $FF
         .byte   $20             ; $CnFF
 #endif

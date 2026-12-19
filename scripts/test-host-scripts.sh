@@ -123,6 +123,14 @@ LLVM_NM="$REPO_ROOT/toolchains/.install/llvm-mos-repaired/bin/llvm-nm"
 grep -aq 'listening udp' "$REPO_ROOT/build/bin/maux-llvm/spflash.bin" || {
     echo "FAIL: receiver main path missing from default-LTO link" >&2; exit 1; }
 echo "spflash LTO guard: PASS ($(stat -c %s "$REPO_ROOT/build/bin/maux-llvm/spflash.bin") B)"
+echo "== host-scripts: A2PXE network boot loader and a2pxed (A2-935) =="
+bash scripts/test-a2pxe.sh
+echo "== host-scripts: a2nbd, blocks over the network (A2-938) =="
+bash scripts/test-a2nbd.sh
+echo "== host-scripts: a2bench, lights-out control (A2-944) =="
+bash scripts/test-a2bench.sh
+echo "== host-scripts: a2flash, a disk image to the SmartPort card over the network (A2-958) =="
+bash scripts/test-a2flash.sh
 echo "== host-scripts: Native IP-over-Serial cores (A2-661) =="
 bash scripts/test-ip-serial-core.sh --stage-only
 echo "== host-scripts: IP-over-Serial tools (A2-663) =="
