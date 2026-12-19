@@ -1,6 +1,7 @@
 # A2FPGA Proactive Bus-Observed Accelerator — Specification v1.0 (GitHub #19)
 
-Status: **HOST model + matched 3-way A/B complete (`A2-1863`), RTL unimplemented.**
+Status: **HOST model (`A2-1863`) + synthesizable RTL cosim (`A2-1868`);
+no synthesis baseline on real silicon (Yosys generic-cell stat only).**
 The register contract below is the executable model
 (`firmware/wpu-fpga/include/a2fpga_proactive.h`,
 `firmware/wpu-fpga/src/a2fpga_proactive.c`), its unit/fuzz suite
@@ -151,3 +152,41 @@ wrong result.
 - `make test`, `make test-asan`, `make bench`, `make rtl-check` PASS
   with `check_gh18.sh` extended to assert the proactive engine links no
   bulkio/reducer symbols and includes no active-engine header.
+
+## 7. RTL and 65C02 SDK (A2-1868)
+
+`rtl/a2fpga_proactive.v` is a Verilog-2001 implementation of this
+contract with **zero bus-mastering**: inputs are the card window
+($C0CC-$C0CF), the passive bus observation (`bus_we/addr/wdata`) and a
+`snoop_adv` pipeline clock-enable (one pulse pops one FIFO entry, the
+same pacing as `a2f_pro_cycle()`).  The commit-time window is latched at
+ARM, faults are sticky until ARM, and the counters wrap like the C
+`uint32_t` fields.
+
+`test/gen_proactive_vectors.c` drives the C contract to produce 23
+golden cases / 38,848 cycle-exact records (256 B, 2 KiB, 16 KiB streams,
+out-of-window writes, stale generation, bad identity, window
+reprogramming, 16-entry FIFO overflow, reorder/overlap, seeded
+multi-window CRC and auto-increment bursts).  `rtl/tb_a2fpga_proactive.v`
+replays them against the RTL and compares every register read plus the
+direct `crc`/`dirty`/`status`/counter wires: **PASS, 0 failures**.
+`make rtl-check` also runs verilator lint (clean, `-Wall`) and a Yosys
+`synth` stat (8,450 generic cells, 9,002 wire bits, 24 ports) --
+generic-cell evidence only, no timing/area claim.
+
+`include/a2fpga_proactive_sdk.h` + `src/a2fpga_proactive_sdk.c` provide
+the linkable 65C02 client (`a2fpga_proactive_arm`,
+`a2fpga_proactive_query`, `a2fpga_proactive_snapshot`) on the
+`a2f_sdk_io_t` transport.  The snapshot wrapper is fail-closed: any
+absent/BUSY/INVALID result falls back to an identical software CRC32
+plus a conservative full-range dirty bitmap.  The host suite runs the
+SDK against the model (64 checks x2, plain + ASan/UBSan); the pinned
+LLVM-MOS compiles both SDK sources; `/bin/a2proactive` (apps/maux) links
+the SDK through the maux userland transport and passes the repo's
+`check-tool-stack.py` and `test-65c02-code.sh` gates.  A bare-metal
+65C02 image (`test/proactive_sdk_guest.c`, flat $3000) executes the SDK
+in the vrEmu6502 harness on the model card (crc `78825239`, `via_hw=1`,
+engine 256 ticks) and on an open-bus card (fail-closed fallback,
+`via_hw=0`) -- **a2emu65 is not used for the card path**: it has no card
+model and its `$C0xx` reads are not the //e's open bus, so the probe
+cannot distinguish a card there (recorded as a SKIP, not evidence).

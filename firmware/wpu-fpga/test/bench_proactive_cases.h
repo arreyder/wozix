@@ -68,11 +68,41 @@ static void psnoop(bh_dev_t *d, uint16_t addr, uint8_t val)
                             A2F_PRO_FLAG_WRITE);
 }
 
-static bh_dev_t g_pro_dev = { pwin_read, pwin_write, pbusy, ptick, &g_pro,
-                              psnoop };
+static bh_dev_t g_pro_dev = {
+    .win_read = pwin_read,
+    .win_write = pwin_write,
+    .busy = pbusy,
+    .tick = ptick,
+    .ctx = &g_pro,
+    .snoop = psnoop
+};
+
+/* Fixture-time LC placement assertion (A2-1868): the hard-coded cell
+ * bands below must miss every harness-reserved region. */
+static int pro_cell_conflict(void)
+{
+    if (bh_lc_cell_conflict(PRO_PAT_ADDR, (uint16_t)(PRO_PAT_ADDR + 16u)) != 0) {
+        return 1;
+    }
+    if (bh_lc_cell_conflict(PRO_MASK_ADDR,
+                            (uint16_t)(PRO_MASK_ADDR + 32u)) != 0) {
+        return 2;
+    }
+    if (bh_lc_cell_conflict(PRO_QSTAT,
+                            (uint16_t)(PRO_QDIRTY + 32u)) != 0) {
+        return 3;
+    }
+    return 0;
+}
 
 static void pro_mem_init(void)
 {
+    int bad = pro_cell_conflict();
+    if (bad != 0) {
+        fprintf(stderr, "proactive bench: LC cell conflict #%d with a "
+                        "harness-reserved region\n", bad);
+        abort();
+    }
     bh_default_dev = &g_pro_dev;
     mem_init();
     (void)a2f_pro_init(&g_pro, &B.bus);

@@ -576,6 +576,20 @@ $(BIN)/maux-llvm/fpgabench.bin: apps/maux/fpgabench.c apps/maux/fpgabench_core.h
 	    -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/fpgabench.c $(A2FPGA_SDK_SRC) \
 	    $(A2FPGA_MAUX_SRC)
 
+# A2-1868: /bin/a2proactive -- probe/arm/publish/snapshot through the
+# proactive SDK with the fail-closed 65C02 software fallback.
+$(BIN)/maux-llvm/a2proactive.bin: apps/maux/a2proactive.c \
+    firmware/wpu-fpga/src/a2fpga_proactive_sdk.c \
+    $(A2FPGA_SDK_SRC) $(A2FPGA_MAUX_SRC) $(A2FPGA_SDK_HDRS) \
+    firmware/wpu-fpga/include/a2fpga_proactive_sdk.h \
+    firmware/wpu-fpga/include/a2fpga_proactive.h $(MAUX_APP_HDRS) \
+    $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Ifirmware/wpu-fpga/include \
+	    -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2proactive.c \
+	    firmware/wpu-fpga/src/a2fpga_proactive_sdk.c \
+	    $(A2FPGA_SDK_SRC) $(A2FPGA_MAUX_SRC)
+
 # A2-1679: /bin/crc32 -- the standard IEEE CRC-32 over files/stdin, offloaded
 # to the A2FPGA streaming reducer (chunked + crc32_combine) with the SDK's
 # automatic 65C02 software fallback.  0 kernel bytes.
@@ -725,7 +739,7 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 	mv $@.tmp $@
 
 # Unified Unix usability image: patched maux kernel + sbase ports + msh + native Unix utilities
-MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi ed
+MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi ed a2proactive
 MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
 maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
 $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk

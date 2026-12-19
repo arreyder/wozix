@@ -1,0 +1,459 @@
+/*
+ * a2fpga_proactive.v -- A2FPGA proactive bus-observed accelerator RTL
+ * (GitHub #19 Phase 2, A2-1868).
+ *
+ * Synthesizable Verilog-2001 for the passive engine whose executable
+ * contract is firmware/wpu-fpga/src/a2fpga_proactive.c: it snoops
+ * observed 65C02 writes into an armed window and maintains a streaming
+ * IEEE CRC32 plus a 256-bit (64 B granularity) dirty bitmap, with the
+ * fail-closed GEN/IDTAG/BASE/LEN contract.
+ *
+ * Zero bus-mastering.  The module has no DMA request/acknowledge, no
+ * softswitch outputs and no path that writes RAM: the only inputs are
+ * the clock/reset, the card-window register accesses ($C0CC-$C0CF) and
+ * the passive bus observation (bus_we/addr/wdata).  RAM is never
+ * written; the snoop is strictly additive.
+ *
+ * Pacing.  The C model drains one queued observation per a2f_pro_cycle()
+ * call, so the RTL exposes `snoop_adv` as the snoop pipeline's clock
+ * enable: one pulse pops exactly one FIFO entry.  In a real integration
+ * this is the pipeline's own advance/backpressure signal; the cosim
+ * testbench pulses it exactly where the C sequence called
+ * a2f_pro_cycle(), which makes the two implementations cycle-exact.
+ *
+ * Register semantics are those of include/a2fpga_proactive.h (indexed
+ * side-port with EXT_IDX bit 7 auto-increment; sticky faults clear only
+ * on ARM; counters wrap like the C uint32_t fields).
+ */
+`default_nettype none
+
+module a2fpga_proactive #(
+    parameter [7:0] ID   = 8'h50,
+    parameter [7:0] VER  = 8'h10,
+    parameter [7:0] CAPS = 8'h1F,
+    parameter [15:0] MAX_LEN = 16'h4000,
+    parameter [4:0] FIFO_DEPTH = 5'd16
+) (
+    input  wire         clk,
+    input  wire         reset_n,
+
+    /* slot-4 window access ($C0C0-$C0CF); only off 0x0C/0x0D/0x0E used */
+    input  wire         sel,
+    input  wire [3:0]   off,
+    input  wire         we,
+    input  wire [7:0]   wdata,
+    output reg  [7:0]   rdata,
+
+    /* passive bus observation (never drives) */
+    input  wire         bus_we,
+    input  wire [15:0]  bus_addr,
+    input  wire [7:0]   bus_wdata,
+    input  wire         snoop_adv,
+
+    /* direct observability (cosim + integration) */
+    output wire [31:0]  crc,
+    output wire [255:0] dirty,
+    output wire [7:0]   status,
+    output wire [7:0]   errcode,
+    output wire [31:0]  moved,
+    output wire [31:0]  hits,
+    output wire [31:0]  range,
+    output wire [31:0]  drops,
+    output wire [4:0]   fifo_len,
+    output wire [7:0]   gen_lat,
+    output wire [7:0]   id_lat,
+    output wire [15:0]  base_live,
+    output wire [15:0]  len_live
+);
+
+    /* STATUS bits */
+    localparam [7:0] ST_ARMED    = 8'h01;
+    localparam [7:0] ST_VALID    = 8'h02;
+    localparam [7:0] ST_READY    = 8'h04;
+    localparam [7:0] ST_BUSY     = 8'h08;
+    localparam [7:0] ST_OVERFLOW = 8'h10;
+    localparam [7:0] ST_STALE    = 8'h20;
+    localparam [7:0] ST_BADID    = 8'h40;
+    localparam [7:0] ST_ERR      = 8'h80;
+
+    /* ERRCODE values */
+    localparam [7:0] ERR_NONE  = 8'h00;
+    localparam [7:0] ERR_LEN   = 8'h01;
+    localparam [7:0] ERR_RANGE = 8'h02;
+    localparam [7:0] ERR_MOVED = 8'h03;
+
+    /* side-port nibble offsets */
+    localparam [3:0] EXT_IDX  = 4'hC;
+    localparam [3:0] EXT_DATA = 4'hD;
+
+    /* register indices */
+    localparam [6:0] R_ID       = 7'h00;
+    localparam [6:0] R_VER      = 7'h01;
+    localparam [6:0] R_CAPS     = 7'h02;
+    localparam [6:0] R_CTRL     = 7'h03;
+    localparam [6:0] R_STATUS   = 7'h04;
+    localparam [6:0] R_ERRCODE  = 7'h05;
+    localparam [6:0] R_BASE_LO  = 7'h06;
+    localparam [6:0] R_BASE_HI  = 7'h07;
+    localparam [6:0] R_LEN_LO   = 7'h08;
+    localparam [6:0] R_LEN_HI   = 7'h09;
+    localparam [6:0] R_GEN      = 7'h0A;
+    localparam [6:0] R_IDTAG    = 7'h0B;
+    localparam [6:0] R_CRC0     = 7'h0C;
+    localparam [6:0] R_CRC3     = 7'h0F;
+    localparam [6:0] R_DIRTY0   = 7'h10;
+    localparam [6:0] R_DIRTY31  = 7'h2F;
+    localparam [6:0] R_MOVED0   = 7'h30;
+    localparam [6:0] R_MOVED3   = 7'h33;
+    localparam [6:0] R_DROPS0   = 7'h34;
+    localparam [6:0] R_DROPS3   = 7'h37;
+    localparam [6:0] R_RANGE0   = 7'h38;
+    localparam [6:0] R_RANGE3   = 7'h3B;
+    localparam [6:0] R_SEED0    = 7'h3C;
+    localparam [6:0] R_SEED1    = 7'h3D;
+    localparam [6:0] R_SEED2    = 7'h3E;
+    localparam [6:0] R_SEED3    = 7'h3F;
+    localparam [6:0] R_GEN_LAT  = 7'h40;
+    localparam [6:0] R_ID_LAT   = 7'h41;
+    localparam [6:0] R_FIFO     = 7'h42;
+    localparam [6:0] R_HITS0    = 7'h43;
+    localparam [6:0] R_HITS3    = 7'h46;
+
+    /* register file */
+    reg  [7:0]  base_lo, base_hi, len_lo, len_hi;
+    reg  [15:0] base_lat, len_lat; /* window latched at ARM (C p->base/len) */
+    reg  [7:0]  gen_r, idtag_r, gen_lat_r, id_lat_r;
+    reg  [7:0]  status_r, errcode_r;
+    reg  [7:0]  reg_idx;
+    reg  [31:0] seed_r, crc_state;
+    reg  [255:0] dirty_r;
+
+    /* snoop FIFO: {addr, data} x 16 */
+    reg  [15:0] fifo_addr [0:FIFO_DEPTH-1];
+    reg  [7:0]  fifo_data [0:FIFO_DEPTH-1];
+    reg  [3:0]  fifo_head;
+    reg  [4:0]  fifo_count;
+
+    /* counters (wrap like the C uint32_t fields) */
+    reg  [31:0] moved_r, hits_r, range_r, drops_r;
+
+    integer k;
+
+    /* ------------------------------------------------------------------ */
+    /* Derived views                                                      */
+    /* ------------------------------------------------------------------ */
+
+    wire [15:0] base_w = {base_hi, base_lo};
+    wire [15:0] len_w  = {len_hi, len_lo};
+    wire        armed  = status_r[0];
+    wire        valid  = status_r[1];
+
+    assign status  = (status_r & ~(ST_READY | ST_BUSY)) |
+                     ((valid && (fifo_count == 5'd0)) ? ST_READY : 8'h00) |
+                     ((valid && (fifo_count != 5'd0)) ? ST_BUSY : 8'h00);
+    assign errcode = errcode_r;
+    assign moved   = moved_r;
+    assign hits    = hits_r;
+    assign range   = range_r;
+    assign drops   = drops_r;
+    assign fifo_len = fifo_count;
+    assign gen_lat = gen_lat_r;
+    assign id_lat  = id_lat_r;
+    assign base_live = base_lat;
+    assign len_live  = len_lat;
+    assign dirty   = dirty_r;
+
+    /* IEEE 802.3 reflected CRC32, one byte per snoop advance */
+    /* verilator lint_off BLKSEQ */
+    function [31:0] crc_byte;
+        input [31:0] st;
+        input [7:0]  b;
+        reg   [31:0] s;
+        integer      i;
+        begin
+            s = st ^ {24'h000000, b};
+            for (i = 0; i < 8; i = i + 1) begin
+                s = s[0] ? ((s >> 1) ^ 32'hEDB88320) : (s >> 1);
+            end
+            crc_byte = s;
+        end
+    endfunction
+    /* verilator lint_on BLKSEQ */
+
+    assign crc = crc_state ^ 32'hFFFFFFFF;
+
+    /* ------------------------------------------------------------------ */
+    /* Bus observation (combinational decisions)                          */
+    /* ------------------------------------------------------------------ */
+
+    wire in_window = armed && valid && (bus_addr >= base_lat) &&
+                     ((bus_addr - base_lat) < len_lat);
+    wire enq_ok    = bus_we && in_window && (fifo_count != FIFO_DEPTH);
+    wire drop_ev   = bus_we && in_window && (fifo_count == FIFO_DEPTH);
+    wire range_ev  = bus_we && armed && valid && !((bus_addr >= base_lat) &&
+                     ((bus_addr - base_lat) < len_lat));
+    wire deq       = snoop_adv && (fifo_count != 5'd0);
+
+    wire [3:0]  tail = fifo_head + fifo_count[3:0];
+    /* drain-time block index: low 6 bits are the in-block offset */
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [15:0] deq_off = fifo_addr[fifo_head] - base_lat;
+    wire [10:0] deq_blk = {1'b0, deq_off[15:6]};
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    /* ------------------------------------------------------------------ */
+    /* Tasks: ARM and sticky faults (same as the C pro_arm/pro_sticky_fault)    */
+    /* ------------------------------------------------------------------ */
+
+    task do_fault_stale;
+        begin
+            status_r  <= (status_r | ST_STALE) & ~ST_VALID;
+            errcode_r <= ERR_MOVED;
+        end
+    endtask
+
+    task do_fault_badid;
+        begin
+            status_r  <= (status_r | ST_BADID) & ~ST_VALID;
+            errcode_r <= ERR_MOVED;
+        end
+    endtask
+
+    task do_arm;
+        begin
+            if ((len_w == 16'd0) || (len_w > MAX_LEN)) begin
+                status_r  <= ST_ERR;
+                errcode_r <= ERR_LEN;
+            end else if ((base_w < 16'h0200) ||
+                         (({1'b0, base_w} + {1'b0, len_w}) > 17'h0C000)) begin
+                status_r  <= ST_ERR;
+                errcode_r <= ERR_RANGE;
+            end else begin
+                gen_lat_r  <= gen_r;
+                id_lat_r   <= idtag_r;
+                base_lat   <= {base_hi, base_lo};
+                len_lat    <= {len_hi, len_lo};
+                crc_state  <= seed_r;
+                dirty_r    <= {256{1'b0}};
+                fifo_head  <= 4'd0;
+                fifo_count <= 5'd0;
+                moved_r    <= 32'd0;
+                hits_r     <= 32'd0;
+                range_r    <= 32'd0;
+                drops_r    <= 32'd0;
+                status_r   <= ST_ARMED | ST_VALID;
+                errcode_r  <= ERR_NONE;
+            end
+        end
+    endtask
+
+    task do_reg_write;
+        input [6:0] idx;
+        input [7:0] v;
+        begin
+            case (idx)
+                R_CTRL: begin
+                    if (v[0]) begin
+                        do_arm;
+                    end else if (v[1]) begin
+                        status_r   <= status_r & ~ST_ARMED;
+                        fifo_head  <= 4'd0;
+                        fifo_count <= 5'd0;
+                    end
+                end
+                R_BASE_LO: begin
+                    base_lo <= v;
+                    if (armed && (v != base_lo)) do_fault_stale;
+                end
+                R_BASE_HI: begin
+                    base_hi <= v;
+                    if (armed && (v != base_hi)) do_fault_stale;
+                end
+                R_LEN_LO: begin
+                    len_lo <= v;
+                    if (armed && (v != len_lo)) do_fault_stale;
+                end
+                R_LEN_HI: begin
+                    len_hi <= v;
+                    if (armed && (v != len_hi)) do_fault_stale;
+                end
+                R_GEN: begin
+                    gen_r <= v;
+                    if (armed && (v != gen_lat_r)) do_fault_stale;
+                end
+                R_IDTAG: begin
+                    idtag_r <= v;
+                    if (armed && (v != id_lat_r)) do_fault_badid;
+                end
+                R_SEED0: begin
+                    seed_r[7:0] <= v;
+                    if (armed) do_fault_stale;
+                end
+                R_SEED1: begin
+                    seed_r[15:8] <= v;
+                    if (armed) do_fault_stale;
+                end
+                R_SEED2: begin
+                    seed_r[23:16] <= v;
+                    if (armed) do_fault_stale;
+                end
+                R_SEED3: begin
+                    seed_r[31:24] <= v;
+                    if (armed) do_fault_stale;
+                end
+                default: begin
+                    /* RO or unused: ignored */
+                end
+            endcase
+        end
+    endtask
+
+    /* ------------------------------------------------------------------ */
+    /* Sequential core                                                    */
+    /* ------------------------------------------------------------------ */
+
+    always @(posedge clk or negedge reset_n) begin
+        if (!reset_n) begin
+            base_lo <= 8'h00;
+            base_hi <= 8'h00;
+            base_lat <= 16'h0000;
+            len_lat  <= 16'h0000;
+            len_lo  <= 8'h00;
+            len_hi  <= 8'h00;
+            gen_r   <= 8'h00;
+            idtag_r <= 8'h00;
+            gen_lat_r <= 8'h00;
+            id_lat_r  <= 8'h00;
+            status_r  <= 8'h00;
+            errcode_r <= ERR_NONE;
+            reg_idx   <= 8'h00;
+            seed_r    <= 32'hFFFFFFFF;
+            crc_state <= 32'hFFFFFFFF;
+            dirty_r   <= {256{1'b0}};
+            fifo_head <= 4'd0;
+            fifo_count <= 5'd0;
+            moved_r <= 32'd0;
+            hits_r  <= 32'd0;
+            range_r <= 32'd0;
+            drops_r <= 32'd0;
+            for (k = 0; k < FIFO_DEPTH; k = k + 1) begin
+                fifo_addr[k] <= 16'h0000;
+                fifo_data[k] <= 8'h00;
+            end
+        end else begin
+            /* snoop pipeline: pop one queued observation */
+            if (deq) begin
+                crc_state <= crc_byte(crc_state, fifo_data[fifo_head]);
+                if (deq_blk < 11'd256) begin
+                    dirty_r[deq_blk[7:0]] <= 1'b1;
+                end
+                fifo_head <= fifo_head + 4'd1;
+                moved_r   <= moved_r + 32'd1;
+            end
+            /* observed write: enqueue or fail closed */
+            if (enq_ok) begin
+                fifo_addr[tail] <= bus_addr;
+                fifo_data[tail] <= bus_wdata;
+                hits_r <= hits_r + 32'd1;
+            end
+            if (range_ev) begin
+                range_r <= range_r + 32'd1;
+            end
+            if (drop_ev) begin
+                drops_r  <= drops_r + 32'd1;
+                status_r <= (status_r | ST_OVERFLOW) & ~ST_VALID;
+            end
+            if (deq && enq_ok) begin
+                fifo_count <= fifo_count;
+            end else if (deq) begin
+                fifo_count <= fifo_count - 5'd1;
+            end else if (enq_ok) begin
+                fifo_count <= fifo_count + 5'd1;
+            end
+
+            /* card-window register access */
+            if (sel && (off == EXT_IDX) && we) begin
+                reg_idx <= wdata;
+            end else if (sel && (off == EXT_DATA)) begin
+                if (we) begin
+                    do_reg_write(reg_idx[6:0], wdata);
+                end
+                if (reg_idx[7]) begin
+                    reg_idx <= {reg_idx[7], reg_idx[6:0] + 7'd1};
+                end
+            end
+        end
+    end
+
+    /* ------------------------------------------------------------------ */
+    /* Register read mux (combinational)                                  */
+    /* ------------------------------------------------------------------ */
+
+    /* byte offset of a DIRTY index (0x10..0x2F); 8 bits exactly */
+    wire [7:0] dirty_sel = (reg_idx - 8'h10) << 3;
+
+    always @* begin
+        rdata = 8'h00;
+        case (reg_idx[6:0])
+            R_ID:      rdata = ID;
+            R_VER:     rdata = VER;
+            R_CAPS:    rdata = CAPS;
+            R_STATUS:  rdata = status;
+            R_ERRCODE: rdata = errcode_r;
+            R_BASE_LO: rdata = base_lo;
+            R_BASE_HI: rdata = base_hi;
+            R_LEN_LO:  rdata = len_lo;
+            R_LEN_HI:  rdata = len_hi;
+            R_GEN:     rdata = gen_r;
+            R_IDTAG:   rdata = idtag_r;
+            R_GEN_LAT: rdata = gen_lat_r;
+            R_ID_LAT:  rdata = id_lat_r;
+            R_FIFO:    rdata = {3'b000, fifo_count};
+            default: begin
+                if ((reg_idx[6:0] >= R_CRC0) && (reg_idx[6:0] <= R_CRC3)) begin
+                    rdata = crc[({1'b0, reg_idx[3:0]} - 4'd12) * 8 +: 8];
+                end else if ((reg_idx[6:0] >= R_DIRTY0) &&
+                             (reg_idx[6:0] <= R_DIRTY31)) begin
+                    rdata = dirty_r[dirty_sel +: 8];
+                end else if ((reg_idx[6:0] >= R_MOVED0) &&
+                             (reg_idx[6:0] <= R_MOVED3)) begin
+                    rdata = moved[((reg_idx[6:0] - R_MOVED0) & 7'h03) * 8 +: 8];
+                end else if ((reg_idx[6:0] >= R_DROPS0) &&
+                             (reg_idx[6:0] <= R_DROPS3)) begin
+                    rdata = drops[((reg_idx[6:0] - R_DROPS0) & 7'h03) * 8 +: 8];
+                end else if ((reg_idx[6:0] >= R_RANGE0) &&
+                             (reg_idx[6:0] <= R_RANGE3)) begin
+                    rdata = range[((reg_idx[6:0] - R_RANGE0) & 7'h03) * 8 +: 8];
+                end else if ((reg_idx[6:0] >= R_SEED0) &&
+                             (reg_idx[6:0] <= R_SEED3)) begin
+                    rdata = seed_r[((reg_idx[6:0] - R_SEED0) & 7'h03) * 8 +: 8];
+                end else if ((reg_idx[6:0] >= R_HITS0) &&
+                             (reg_idx[6:0] <= R_HITS3)) begin
+                    rdata = hits[((reg_idx[6:0] - R_HITS0) & 7'h03) * 8 +: 8];
+                end
+            end
+        endcase
+    end
+
+    /* ------------------------------------------------------------------ */
+    /* Simulation-only assertions (A2FPGA_SIM)                            */
+    /* ------------------------------------------------------------------ */
+
+`ifdef A2FPGA_SIM
+    always @(posedge clk) begin
+        if (reset_n) begin
+            if (fifo_count > FIFO_DEPTH) begin
+                $display("a2fpga_proactive: FIFO overrun (%0d)", fifo_count);
+                $stop;
+            end
+            if (enq_ok && drop_ev) begin
+                $display("a2fpga_proactive: enqueue and drop simultaneously");
+                $stop;
+            end
+            /* VALID without ARMED is legal: DISARM freezes the result. */
+        end
+    end
+`endif
+
+endmodule
+`default_nettype wire

@@ -1,0 +1,88 @@
+/*
+ * a2fpga_proactive_sdk.h -- portable 65C02/host client for the A2FPGA
+ * proactive bus-observed accelerator (GitHub #19 Phase 2, A2-1868).
+ *
+ * Same contract and transport style as a2fpga_sdk.h: C99/65C02-portable,
+ * no allocation, and every card access goes through a caller-supplied
+ * a2f_sdk_io_t byte transport.  On a maux guest the transport pokes the
+ * slot-4 window; on the host it wraps the executable model; the unit
+ * suite drives both paths, and the fail-closed wrapper
+ *
+ *   a2fpga_proactive_snapshot()
+ *
+ * returns a hardware result when the engine is present and READY, and
+ * silently recomputes it in software (with a conservative full-range
+ * dirty bitmap) when the card is absent, BUSY, INVALID (stale
+ * generation, identity mismatch, FIFO overflow) or an ARM is refused --
+ * so callers always get a correct answer and learn which path ran via
+ * the `via_hw` out-parameter.
+ */
+#ifndef A2FPGA_PROACTIVE_SDK_H
+#define A2FPGA_PROACTIVE_SDK_H
+
+#include <stdint.h>
+
+#include "a2fpga_sdk.h" /* a2f_sdk_io_t transport */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Result codes */
+#define A2F_PRO_SDK_OK        0
+#define A2F_PRO_SDK_ABSENT   (-1) /* card/engine not present */
+#define A2F_PRO_SDK_NOTREADY (-2) /* unarmed or still draining */
+#define A2F_PRO_SDK_INVALID  (-3) /* fail-closed: stale/id/overflow/err */
+#define A2F_PRO_SDK_RANGE    (-4) /* ARM arguments outside the contract */
+#define A2F_PRO_SDK_IO       (-5) /* transport answered nonsense */
+
+#define A2F_PRO_SDK_DIRTY_REGS 32u
+#define A2F_PRO_SDK_MAX_LEN    0x4000u
+
+typedef struct {
+    const a2f_sdk_io_t *io;
+    uint8_t  present; /* EXT_IDX answered A2F_PRO_SDK_ID */
+    uint8_t  gen;     /* generation tag, bumped on each ARM */
+    uint8_t  id;      /* identity tag (caller may set before ARM) */
+    uint16_t base;    /* window of the last ARM */
+    uint16_t len;
+} a2f_pro_sdk_t;
+
+#define A2F_PRO_SDK_ID 0x50u
+
+/* Probe EXT_IDX; always returns 0 (present may be 0). -1 on NULL. */
+int a2f_pro_sdk_probe(a2f_pro_sdk_t *s, const a2f_sdk_io_t *io);
+
+/* Scenario entry points (the assignment names): arm a window with a
+ * fresh generation tag; query the streamed CRC32 and dirty bitmap. */
+int a2fpga_proactive_arm(a2f_pro_sdk_t *s, uint16_t base, uint16_t len);
+int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
+                           uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS]);
+
+/* Set the CRC running seed (pre-final-xor state) for the next ARM. */
+int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed);
+
+/* Fail-closed wrapper: the caller has published `buf` (len bytes into
+ * the armed window) through normal stores.  Queries the card; on any
+ * non-OK result recomputes the CRC32 in software over `buf` and fills a
+ * conservative full-range dirty bitmap.  Returns A2F_PRO_SDK_OK and
+ * sets *via_hw to 1 (hardware) or 0 (software fallback). */
+int a2fpga_proactive_snapshot(a2f_pro_sdk_t *s, const uint8_t *buf,
+                              uint16_t len, uint32_t *crc,
+                              uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS],
+                              uint8_t *via_hw);
+
+/* Software primitives (also the fallback paths). */
+uint32_t a2f_pro_sdk_sw_crc32(const uint8_t *buf, uint16_t len);
+void a2f_pro_sdk_sw_dirty(uint16_t len,
+                          uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS]);
+
+/* Bit test helper for the returned bitmap (`block` is the 64-byte index) */
+int a2f_pro_sdk_dirty_test(const uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS],
+                           uint16_t block);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* A2FPGA_PROACTIVE_SDK_H */

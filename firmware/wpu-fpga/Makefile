@@ -42,6 +42,24 @@ PRO_HDR   := include/a2fpga_proactive.h
 PRO_TEST  := test/test_a2fpga_proactive.c
 PRO_BENCH := test/bench_proactive_ab.c
 PRO_CASES := test/bench_proactive_cases.h
+PRO_VEC_GEN := test/gen_proactive_vectors.c
+PRO_SDK_SRC  := src/a2fpga_proactive_sdk.c
+PRO_SDK_HDR  := include/a2fpga_proactive_sdk.h
+PRO_SDK_TEST := test/test_a2fpga_proactive_sdk.c
+PRO_RTL   := rtl/a2fpga_proactive.v
+PRO_TB    := rtl/tb_a2fpga_proactive.v
+PRO_SDK_GUEST  := test/proactive_sdk_guest.c
+PRO_SDK_START  := test/proactive_sdk_start.s
+PRO_SDK_RT     := test/proactive_sdk_rt.s
+PRO_SDK_EMU    := test/test_proactive_sdk_emu.c
+PRO_SDK_SCRIPT := test/run_proactive_sdk_emu.sh
+PRO_LLVM  := ../../toolchains/.install/llvm-mos-repaired
+PRO_LLD   := $(PRO_LLVM)/bin/ld.lld
+PRO_RT_LIBS := $(PRO_LLVM)/mos-platform/common/lib/libinit-stack.a \
+               $(PRO_LLVM)/mos-platform/common/lib/libcrt.a \
+               $(PRO_LLVM)/lib/clang/24/lib/mos-unknown-unknown/libclang_rt.builtins.a
+PRO_RC_DEFS := $(foreach i,0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 \
+               20 21 22 23 24 25 26 27 28 29 30 31,--defsym=__rc$(i)=$(i))
 CRC32_CORE_TEST := test/crc32_core_host_test.c
 TRACE_SRC := src/a2fpga_capture.c src/a2fpga_replay.c
 HARNESS_HDR := test/bench_harness.h
@@ -64,7 +82,7 @@ all: test
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
       build/test_emu65_reducer build/test_crc32_core build/test_gh18 \
-      build/test_proactive
+      build/test_proactive build/test_proactive_sdk
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -76,6 +94,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_crc32_core
 	./build/test_gh18
 	./build/test_proactive
+	./build/test_proactive_sdk
 	sh test/check_gh18.sh
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
@@ -83,7 +102,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/a2trace_asan build/test_bulkio_asan build/test_reducer_asan \
            build/test_sdk_asan build/test_fpgabench_asan \
            build/test_emu65_reducer_asan build/test_crc32_core_asan \
-           build/test_gh18_asan build/test_proactive_asan
+           build/test_gh18_asan build/test_proactive_asan \
+           build/test_proactive_sdk_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -95,13 +115,15 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_crc32_core_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_gh18_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_sdk_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
 # them through the models (with an independent SW-oracle check), run the
 # Verilog testbench when iverilog/verilator exists, and prove the SDK
 # compiles for 65C02 with the pinned toolchain.
-rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan
+rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan \
+           build/gen_proactive_vectors build/gen_proactive_vectors_asan
 	mkdir -p build/rtl-vectors
 	./build/gen_rtl_vectors --out build/rtl-vectors/run1.txt
 	./build/gen_rtl_vectors --out build/rtl-vectors/run2.txt
@@ -111,6 +133,32 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/gen_rtl_vectors_asan --out build/rtl-vectors/asan.txt
 	cmp build/rtl-vectors/run1.txt build/rtl-vectors/asan.txt
 	ASAN_OPTIONS=detect_leaks=0 ./build/gen_rtl_vectors_asan --check build/rtl-vectors/vectors.txt
+	# A2-1868: proactive RTL golden vectors (C contract) + cosim
+	rm -rf build/proactive-vectors
+	mkdir -p build/proactive-vectors/a build/proactive-vectors/b \
+	         build/proactive-vectors/asan
+	./build/gen_proactive_vectors --out-dir build/proactive-vectors/a
+	./build/gen_proactive_vectors --out-dir build/proactive-vectors/b
+	for f in build/proactive-vectors/a/*; do \
+	  cmp "$$f" "build/proactive-vectors/b/$$(basename $$f)"; done
+	./build/gen_proactive_vectors --check build/proactive-vectors/a
+	ASAN_OPTIONS=detect_leaks=0 ./build/gen_proactive_vectors_asan \
+	    --out-dir build/proactive-vectors/asan
+	for f in build/proactive-vectors/a/*; do \
+	  cmp "$$f" "build/proactive-vectors/asan/$$(basename $$f)"; done
+	@if command -v iverilog >/dev/null 2>&1; then \
+	  iverilog -g2005 -DA2FPGA_SIM -o build/proactive.vvp $(PRO_RTL) $(PRO_TB) && \
+	  vvp build/proactive.vvp > build/proactive-rtl.log 2>&1 && \
+	  grep -q "proactive-rtl: PASS" build/proactive-rtl.log && \
+	  tail -2 build/proactive-rtl.log; \
+	else echo "rtl-check: iverilog not installed -- proactive RTL cosim SKIPPED (golden vectors + --check still ran)"; fi
+	@if command -v verilator >/dev/null 2>&1; then \
+	  verilator --lint-only -Wall $(PRO_RTL) && echo "rtl-check: verilator lint OK ($(PRO_RTL))"; \
+	else echo "rtl-check: verilator not installed -- RTL lint SKIPPED"; fi
+	@if command -v yosys >/dev/null 2>&1; then \
+	  yosys -p "read_verilog $(PRO_RTL); synth -top a2fpga_proactive; stat" > build/proactive-synth.log 2>&1 && \
+	  tail -4 build/proactive-synth.log; \
+	else echo "rtl-check: yosys not installed -- SYNTHESIS SKIPPED (no synthesis area claimed)"; fi
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -o build/rtl-vectors/tb.vvp rtl/a2fpga_regs.v rtl/tb_a2fpga_regs.v && \
 	  vvp build/rtl-vectors/tb.vvp; \
@@ -122,9 +170,16 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan
 	fi
 	@if [ -x $(MOS_MAUX) ]; then \
 	  $(MOS_MAUX) -Oz -Iinclude -c $(SDK_SRC) -o build/rtl-vectors/a2fpga_sdk_65c02.o && \
-	  echo "rtl-check: SDK 65C02 compile OK"; \
+	  $(MOS_MAUX) -Oz -Iinclude -c $(PRO_SDK_SRC) -o build/rtl-vectors/a2fpga_proactive_sdk_65c02.o && \
+	  echo "rtl-check: SDK 65C02 compile OK (a2fpga_sdk + a2fpga_proactive_sdk)"; \
 	else \
 	  echo "rtl-check: 65C02 toolchain not present -- SDK portability compile skipped"; \
+	fi
+	@if [ -x $(MOS_MAUX) ] && [ -x $(PRO_LLD) ] && \
+	   [ -f $(PRO_LLVM)/mos-platform/common/lib/libinit-stack.a ]; then \
+	  $(MAKE) --no-print-directory sdk-emu; \
+	else \
+	  echo "rtl-check: 65C02 toolchain not present -- SDK guest-image execution SKIPPED"; \
 	fi
 
 # Matched A/B cycle benchmark (vrEmu6502 vs the bulkio model), run twice
@@ -234,9 +289,66 @@ build/bench_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(RDC_BENCH) \
 	$(CC) $(ASAN_CFLAGS) -Itest -I$(VENDOR_DIR) -o $@ $(RDC_SRC) $(TRACE_SRC) \
 	    $(RDC_BENCH) build/vrEmu6502_asan.o
 
+# A2-1868: bare-metal 65C02 SDK guest image (flat $3000) + vrEmu6502
+# runner.  Needs the pinned LLVM-MOS; rtl-check guards on it.
+build/proactive_sdk_guest.o: $(PRO_SDK_GUEST) $(PRO_SDK_HDR) $(PRO_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c -o $@ $(PRO_SDK_GUEST)
+
+build/proactive_sdk_sdk.o: $(PRO_SDK_SRC) $(PRO_SDK_HDR) $(PRO_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c -o $@ $(PRO_SDK_SRC)
+
+build/proactive_sdk_start.o: $(PRO_SDK_START)
+	mkdir -p build
+	$(MOS_MAUX) -c -o $@ $(PRO_SDK_START)
+
+build/proactive_sdk_rt.o: $(PRO_SDK_RT)
+	mkdir -p build
+	$(MOS_MAUX) -c -o $@ $(PRO_SDK_RT)
+
+build/proactive-sdk-guest.bin: build/proactive_sdk_guest.o build/proactive_sdk_sdk.o \
+                               build/proactive_sdk_start.o build/proactive_sdk_rt.o
+	$(PRO_LLD) --image-base=0 -Ttext=0x3000 --defsym=__stack=0x3FEF \
+	    $(PRO_RC_DEFS) -o build/proactive-sdk-guest.elf \
+	    build/proactive_sdk_start.o build/proactive_sdk_guest.o \
+	    build/proactive_sdk_sdk.o build/proactive_sdk_rt.o $(PRO_RT_LIBS)
+	python3 test/extract_flat_elf.py build/proactive-sdk-guest.elf \
+	    --vaddr 0x3000 --out $@
+
+build/test_proactive_sdk_emu: $(PRO_SDK_EMU) $(PRO_CASES) $(HARNESS_HDR) \
+                              $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) \
+                              build/vrEmu6502.o $(RDC_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) -o $@ \
+	    $(PRO_SDK_EMU) $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) build/vrEmu6502.o
+
+.PHONY: sdk-emu
+sdk-emu: build/proactive-sdk-guest.bin build/test_proactive_sdk_emu
+	sh $(PRO_SDK_SCRIPT) ./build/test_proactive_sdk_emu \
+	    build/proactive-sdk-guest.bin
+
+build/gen_proactive_vectors: $(PRO_VEC_GEN) $(PRO_SRC) $(PRO_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_VEC_GEN) $(PRO_SRC)
+
+build/gen_proactive_vectors_asan: $(PRO_VEC_GEN) $(PRO_SRC) $(PRO_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_VEC_GEN) $(PRO_SRC)
+
 build/test_proactive: $(PRO_SRC) $(PRO_TEST) $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(PRO_SRC) $(PRO_TEST)
+
+build/test_proactive_sdk: $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC) \
+                          $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC)
+
+build/test_proactive_sdk_asan: $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC) \
+                               $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC)
 
 build/test_proactive_asan: $(PRO_SRC) $(PRO_TEST) $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
