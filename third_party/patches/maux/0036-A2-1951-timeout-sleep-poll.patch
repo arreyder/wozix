@@ -1,0 +1,171 @@
+From 33c5004412ac64c510132f14fbf8f3ac4beb82f6 Mon Sep 17 00:00:00 2001
+From: agent-8 <agent-8@wozix.invalid>
+Date: Sat, 19 Dec 2026 01:24:31 -0600
+Subject: [PATCH] A2-1951: timeout: nap between WJ_NOHANG polls instead of
+ busy-polling
+
+The watchdog polled back to back, so a long child paid for the
+watchdog's CPU: `timeout 240 du /bin` took 174.5 s of guest time
+against 110.2 s for the bare walk (A2-1949), a 58 % overhead.
+
+TO_NAP now blocks the process on SYS_SLPUNTIL until now+TO_NAPSTEP
+(4 ticks, ~67 ms) between polls -- sleep.s's own primitive; a blocked
+process takes no share of any quantum.  Every nap error (no tick
+source, ERR_NOSYS, held signal) returns and the loop polls again,
+i.e. the pre-patch behavior, so the poll path is never lost; the
+pre-spawn mode check still refuses a tickless machine before any
+child exists.  Deadline lateness is bounded by TO_NAPSTEP ticks plus
+one syscall round.
+
+sim.c on the RC4 card, `time -p` real: 174.76 s -> 109.23 s (bare
+110.16 s), rc=0, total 3093 /bin; the rc=124 kill path is unchanged.
+a2emu65 check-a21951-timeout-poll: 15360 -> 120 polls (bound 124,
+red first).
+---
+ src/bin/timeout.s    | 37 +++++++++++++++++++++++++++++++++++--
+ src/bin/timeoutaux.s | 36 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/src/bin/timeout.s b/src/bin/timeout.s
+index 85e8bb2..eeca8bf 100644
+--- a/src/bin/timeout.s
++++ b/src/bin/timeout.s
+@@ -24,6 +24,24 @@
+ * JOB_REAP's own line for line). SYS_TICK mode 0 (no tick
+ * source) is sleep.s's own refusal, exit 125 here too.
+ *
++* A2-1951: THE POLLS ARE SPACED BY NAPS. The original loop
++* polled back to back, so it took a share of every quantum and
++* a long child paid for it: `timeout 240 du /bin` consumed
++* 174.5 s of guest time against 110.2 s for the bare walk
++* (A2-1949 evidence) -- the watchdog stole ~58 % of the CPU it
++* was watching. Between polls TO_NAP now blocks the process on
++* SYS_SLPUNTIL until now+TO_NAPSTEP ticks (sleep.s's own
++* primitive), and a blocked process takes no share of any
++* quantum. A nap error (no tick source, held signal) just
++* falls back to the next poll, i.e. the old behavior, so the
++* poll path is never lost; the pre-spawn mode check still
++* refuses a tickless machine before any child exists. The cost
++* of the change is DEADLINE LATENESS: the kill now lands at
++* the first poll after the target, i.e. within TO_NAPSTEP ticks
++* (~67 ms) plus one syscall round, instead of within the poll
++* syscall itself; the sim timing row states the measured
++* tolerance.
++*
+ * NO HOST ORACLE (this Mac has no `timeout`): every
+ * check-posixutil row is hand-authored from the XCU text.
+ *
+@@ -77,6 +95,9 @@
+             put   ../../inc/mli.equ
+ 
+ TICKS_HZ    equ   60
++TO_NAPSTEP  equ   4          ;A2-1951: ticks between WJ_NOHANG
++                             ;polls (~67 ms); see the header's
++                             ;nap paragraph for the tradeoff
+ TO_MAXVAL   equ   9999       ;raw decimal value cap (sleep.s's
+                              ;own MAXSECS)
+ TO_ARGVMAX  equ   32         ;child argv cap, env.s's own
+@@ -309,7 +330,7 @@ START       lda   #<OPTLIST
+             jmp   :done
+ :nothing    jsr   SAMPLE
+             jsr   TO_REACHD
+-            bcc   :poll
++            bcc   :nap
+ *-- deadline reached: signal, then the -k grace path.
+             lda   TO_PID
+             ldx   TO_SIGNO
+@@ -320,6 +341,11 @@ START       lda   #<OPTLIST
+             bne   :kgrace
+             jmp   :finalwt
+ 
++*-- A2-1951: yield between polls instead of spinning; carry
++*-- errors inside TO_NAP just fall back to the poll.
++:nap        jsr   TO_NAP
++            jmp   :poll
++
+ :kgrace     jsr   SAMPLE
+             ldx   #0
+ :kmtlp      lda   TICKBUF+1,x
+@@ -354,10 +380,13 @@ START       lda   #<OPTLIST
+             jmp   :done
+ :knothin    jsr   SAMPLE
+             jsr   TO_REACHK
+-            bcc   :kpoll
++            bcc   :knap
+             lda   TO_PID
+             ldx   #9                  ;KILL -- force
+             jsr   SC_KILL
++            jmp   :finalwt
++:knap       jsr   TO_NAP
++            jmp   :kpoll
+ :finalwt    lda   #<WSTATUS
+             sta   PTR0
+             lda   #>WSTATUS
+@@ -391,6 +420,7 @@ START       lda   #<OPTLIST
+             put   ../liba/getopt.s
+             put   ../liba/syscalls.s
+             put   ../liba/syscallp.s
++            put   ../liba/syssleep.s
+             put   ../liba/spawnwhy.s
+             put   ../liba/pathtab.s
+             put   ../liba/pathres.s
+@@ -438,6 +468,9 @@ TO_FCNT     ds    1              ;tenths left to add
+ TICKBUF     ds    5
+ TARGET      ds    4
+ KTARGET     ds    4
++TO_NAPTGT   ds    4              ;A2-1951: TO_NAP's own absolute
++                                 ;tick target (separate from both
++                                 ;deadlines)
+ WJSTAT      ds    2
+ WSTATUS     ds    1
+ TO_ENVLST   ds    TO_ENVCAP*2+2
+diff --git a/src/bin/timeoutaux.s b/src/bin/timeoutaux.s
+index 7fc52dd..04f72c4 100644
+--- a/src/bin/timeoutaux.s
++++ b/src/bin/timeoutaux.s
+@@ -149,6 +149,42 @@ SAMPLE      lda   #<TICKBUF
+                                           ;than poll on garbage
+ :ok         rts
+ 
++*---------------------------------------------------------------
++* TO_NAP -- A2-1951: block this process on SYS_SLPUNTIL until
++* TICKBUF (just sampled) + TO_NAPSTEP ticks, so the poll loop
++* yields the CPU instead of taking a share of every quantum.
++* A blocked process takes no share of any quantum (SYS_SLPUNTIL,
++* sleep.s's own primitive and its SLEEP-1-NOTES argument).
++*
++* EVERY ERROR IS A NO-OP: no tick source (TICKBUF's own mode 0,
++* which SAMPLE forces on a failed SC_TICK), ERR_NOSYS, or a held
++* signal's ERR_INTR just return, and the caller polls again --
++* the pre-patch behavior, never a lost poll. The tickless case
++* is already refused before any child is spawned, so this is a
++* mid-run safety net, not the primary guard.
++* CLOBBERS: A, X, Y, PTR0.
++*---------------------------------------------------------------
++TO_NAP      jsr   SAMPLE
++            lda   TICKBUF
++            beq   :out                ;no tick source: do not block
++            clc
++            lda   TICKBUF+1
++            adc   #TO_NAPSTEP
++            sta   TO_NAPTGT
++            lda   TICKBUF+2
++            adc   #0
++            sta   TO_NAPTGT+1
++            lda   TICKBUF+3
++            adc   #0
++            sta   TO_NAPTGT+2
++            lda   TICKBUF+4
++            adc   #0
++            sta   TO_NAPTGT+3
++            lda   #<TO_NAPTGT
++            ldx   #>TO_NAPTGT
++            jsr   SC_SLPUNTIL
++:out        rts
++
+ *---------------------------------------------------------------
+ * TO_REACHD -- carry SET when TICKBUF has reached TARGET (a
+ * 32-bit unsigned compare, sleep.s's REACHED, high byte first).
+-- 
+2.53.0
+

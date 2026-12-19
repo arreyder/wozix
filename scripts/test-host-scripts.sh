@@ -224,6 +224,9 @@ python3 -I -B scripts/check-rc1-doc-drift.py
 echo "== host-scripts: os-dogfood F1/F2/F9/F10 self-tests (A2-1945, 0 boots) =="
 python3 -I -B scripts/os-dogfood-score.py --self-test
 bash scripts/test-os-dogfood.sh --self-test
+echo "== host-scripts: timeout nap poll-count regression (A2-1951, a2emu65) =="
+python3 -I -B scripts/check-a21951-timeout-poll.py --self-test
+python3 -I -B scripts/check-a21951-timeout-poll.py
 # The direct gate may skip when its upstream release fixture is absent.
 if [ -f third_party/src/maux-patched/build/play.po ]; then
     echo "== host-scripts: direct memory attribution =="
