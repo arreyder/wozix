@@ -9,8 +9,13 @@
 # A2-1890 adds the predictor-ON `.uf2` budget gate: cross-build ON/OFF
 # (when the Pico SDK and arm-none-eabi-gcc are present; SKIP otherwise),
 # assert OFF byte-identity vs the A2-1882 baseline hash and the ON
-# text/bss ceilings, and compute the GH20 worst-case stack with the
-# vendored tools/a2stack.py over -fcallgraph-info=su data.
+# text/bss ceilings.
+# A2-1894 (integrates A2-1884's linked-ELF stack gate): the target build's
+# own -fcallgraph-info=su data feeds tools/a2stack.py, with the registered
+# bridge hook attached at the protocol feeder's indirect call site
+# (wpu_bridge_attach installs bridge_hook) and the GH20 tap entry as an
+# extra root; __StackTop-__StackBottom must cover the worst modeled chain
+# plus WPU_STACK_MARGIN (default 1024 B).
 #
 #   scripts/test-a21888-glue-replay.sh
 #   A2_SKIP_UF2_BUDGET=1 scripts/test-a21888-glue-replay.sh
@@ -125,35 +130,43 @@ elif command -v arm-none-eabi-gcc >/dev/null 2>&1 && \
         exit 1
     fi
     echo "   ON text=$ON_TEXT / bss=$ON_BSS (ceilings $A21888_ON_TEXT_MAX / $A21888_ON_BSS_MAX)"
-    FLAGS_FILE=firmware/wpu-rp2350/build/pico/CMakeFiles/wpu-rp2350-firmware.dir/flags.make
-    # Drop the quoted metadata defines (PICO_PROGRAM_NAME=...): they only
-    # become string literals and the unquoted split would warn.
-    C_DEFINES=$(sed -n 's/^C_DEFINES = //p' "$FLAGS_FILE" |
-        tr ' ' '\n' | grep -v '"' | tr '\n' ' ')
-    C_INCLUDES=$(sed -n 's/^C_INCLUDES = //p' "$FLAGS_FILE")
-    C_FLAGS=$(sed -n 's/^C_FLAGS = //p' "$FLAGS_FILE")
-    CI="$UB/ci"
-    mkdir -p "$CI"
-    for f in tools/wpu-predictor/wpu_predictor.c \
-             firmware/wpu-rp2350/wpu_gh20_predict.c \
-             firmware/wpu-rp2350/wpu_firmware.c; do
-        ( cd "$CI" && \
-          # shellcheck disable=SC2086
-          arm-none-eabi-gcc $C_DEFINES $C_INCLUDES $C_FLAGS -Os \
-              -fcallgraph-info=su -c "$ROOT/$f" \
-              -o "$(basename "$f" .c).o" ) || {
-            echo "FAIL GH20 stack compile: $f"; exit 1; }
-    done
-    STACK=$(python3 tools/a2stack.py "$CI" -- \
-        wpu_bus_write wpu_bus_read wpu_gh20_watch |
+    # A2-1894: the A2-1884 linked-ELF stack gate.  The target build emits
+    # -fcallgraph-info=su for every TU, so the worst modeled chain comes
+    # from the real build (no side compile); the registered bridge hook is
+    # attached at the protocol feeder's indirect call site and the GH20 tap
+    # entry is an extra root.
+    python3 tools/test-a2stack.py > "$UB/a2stack-selftest.txt" 2>&1 || {
+        echo "FAIL a2stack self-test"; cat "$UB/a2stack-selftest.txt"; exit 1; }
+    CM=firmware/wpu-rp2350/build/pico/CMakeFiles
+    GH20_STACK=$(python3 tools/a2stack.py "$CM" -- \
+        wpu_bus_write wpu_bus_read wpu_gh20_watch 2>/dev/null |
         awk '{ if ($2 + 0 > m) m = $2 + 0 } END { print m + 0 }')
-    if [ "$STACK" -gt "$A21888_ON_STACK_MAX" ]; then
-        echo "FAIL GH20 worst-case stack: $STACK B > $A21888_ON_STACK_MAX B"
+    if [ "$GH20_STACK" -gt "$A21888_ON_STACK_MAX" ]; then
+        echo "FAIL GH20 worst-case stack: $GH20_STACK B > $A21888_ON_STACK_MAX B"
         exit 1
     fi
-    echo "   GH20 worst-case stack: $STACK B (ceiling $A21888_ON_STACK_MAX B)"
+    echo "   GH20 worst-case stack: $GH20_STACK B (ceiling $A21888_ON_STACK_MAX B)"
+    STK=$(arm-none-eabi-nm "$ON_ELF" | awk '
+        $3=="__StackTop"{t=strtonum("0x"$1)}
+        $3=="__StackBottom"{b=strtonum("0x"$1)}
+        END{if (t && b) print t-b; else print 0}')
+    STACK_MARGIN=${WPU_STACK_MARGIN:-1024}
+    python3 tools/a2stack.py --attach wpu_proto_feed.part.0=bridge_hook \
+        "$CM" -- main wpu_gh20_watch > "$UB/a2stack-on.txt" \
+        2> "$UB/a2stack-on.err" || {
+        echo "FAIL a2stack over the ON build"; cat "$UB/a2stack-on.err"; exit 1; }
+    STACK=$(awk '{ if ($2 + 0 > m) m = $2 + 0 } END { print m + 0 }' \
+        "$UB/a2stack-on.txt")
+    echo "   ON linked-ELF stack=${STK} B; worst modeled=${STACK} B (+margin ${STACK_MARGIN} B): headroom $((STK - STACK - STACK_MARGIN)) B"
+    echo "   worst path: $(grep '^main ' "$UB/a2stack-on.txt" | cut -d' ' -f3-)"
+    if [ "$STK" -lt $((STACK + STACK_MARGIN)) ]; then
+        echo "FAIL ON linked-ELF stack: ${STK} B < ${STACK} + ${STACK_MARGIN} B modeled"
+        echo "     pre-existing on this branch: the synchronous USB EXEC path"
+        echo "     runs the 36 KiB wpu_verify scratch (fixed on the A2-1877 line)"
+        exit 1
+    fi
 else
     echo "uf2 budget gate: SKIP (arm-none-eabi-gcc/cmake/pico-sdk not found)"
 fi
 
-echo "test-a21888-glue-replay: PASS (plain + ASan/UBSan x2 + uf2 budget)"
+echo "test-a21888-glue-replay: PASS (plain + ASan/UBSan x2 + uf2 budget + linked-ELF stack)"
