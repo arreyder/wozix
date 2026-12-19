@@ -21,8 +21,14 @@
 /* A2-1556: the shared helper is static in a header, so include sites that
  * compile it without a caller (the -D*_TEST_MAIN host-test TUs) would trip
  * -Wunused-function; a2mux_core.h sets the same precedent.  The attribute
- * has no codegen effect. */
-static __attribute__((unused)) int cli_help(int argc, char **argv, int reserved_h)
+ * has no codegen effect.  A2-1870: cc65 does not parse GNU attributes, so
+ * the C89 compiler gets the plain declaration. */
+#if defined(__CC65__)
+#define CLI_HELP_UNUSED
+#else
+#define CLI_HELP_UNUSED __attribute__((unused))
+#endif
+static CLI_HELP_UNUSED int cli_help(int argc, char **argv, int reserved_h)
 {
     int i;
 

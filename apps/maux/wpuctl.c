@@ -27,6 +27,9 @@
 #include "wpuctl_core.h"
 #include "wpuctl_slot.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 /* Built-in images only (80 B); external .wmod files are streamed from
  * disk in bounded 250-byte chunks, so no 4208-byte image buffer is held
  * (A2-1598 keeps the 65C02 soft-stack budget healthy). */
@@ -40,11 +43,40 @@ static union {
 #define io_buf io_store.buf
 #define mod_entries io_store.entries
 
+/* Raw guest I/O (A2-1744): the shipped tools must not call libc fopen(),
+ * which allocates from a process heap that can be absent on the card. */
+static int fd_read_full(int fd, uint8_t *dst, uint16_t n)
+{
+    uint16_t got = 0u;
+
+    while (got < n) {
+        int r = (int)read(fd, dst + got, (unsigned)(n - got));
+
+        if (r <= 0)
+            return -1;
+        got = (uint16_t)(got + (uint16_t)r);
+    }
+    return 0;
+}
+
+static int fd_write_all(int fd, const uint8_t *src, uint16_t n)
+{
+    while (n > 0u) {
+        int w = (int)write(fd, src, n);
+
+        if (w <= 0)
+            return -1;
+        src += w;
+        n = (uint16_t)(n - (uint16_t)w);
+    }
+    return 0;
+}
+
 /* Bounded file source for streamed module load / EXEC staging. The first
  * `pre_len` bytes (a module header) were already read into `pre` and are
  * served from there; everything else streams sequentially. */
 typedef struct {
-    FILE *f;
+    int fd;
     uint8_t pre[12];
     uint16_t pre_len;
 } file_src_t;
@@ -58,27 +90,22 @@ static int file_src_read(void *ctx, uint16_t off, uint8_t *dst, uint16_t n)
         dst[got] = fs->pre[off + got];
         got++;
     }
-    if (got < n &&
-        fread(dst + got, 1, (size_t)(n - got), fs->f) != (size_t)(n - got)) {
+    if (got < n && fd_read_full(fs->fd, dst + got, (uint16_t)(n - got)) != 0)
         return -1;
-    }
     return 0;
 }
 
 typedef struct {
-    FILE *f;
+    int fd;
 } file_sink_t;
 
 static int file_sink_write(void *ctx, uint16_t off, const uint8_t *src,
                            uint16_t n)
 {
     file_sink_t *fs = (file_sink_t *)ctx;
-    uint16_t i;
 
     (void)off; /* strictly increasing, sequential */
-    for (i = 0u; i < n; i++)
-        (void)fputc(src[i], fs->f);
-    return 0;
+    return fd_write_all(fs->fd, src, n);
 }
 
 static int file_size(const char *path, uint32_t *out)
@@ -102,17 +129,17 @@ static int streamed_load(wpuctl_t *c, const char *path, uint32_t *id_out,
 
     if (file_size(path, &sz) != 0 || sz < 12u || sz > WCTL_MOD_MAX)
         return WCTL_E_BADARG;
-    fs.f = fopen(path, "rb");
-    if (fs.f == NULL)
+    fs.fd = open(path, O_RDONLY);
+    if (fs.fd < 0)
         return WCTL_E_IO;
     fs.pre_len = 12u;
-    if (fread(fs.pre, 1, sizeof(fs.pre), fs.f) != sizeof(fs.pre)) {
-        (void)fclose(fs.f);
+    if (fd_read_full(fs.fd, fs.pre, (uint16_t)sizeof(fs.pre)) != 0) {
+        (void)close(fs.fd);
         return WCTL_E_IO;
     }
     rc = wpuctl_load_from(c, wctl_rd32(fs.pre + WCTL_MOD_ID_OFF),
                           (uint16_t)sz, file_src_read, &fs);
-    (void)fclose(fs.f);
+    (void)close(fs.fd);
     if (rc == WCTL_OK) {
         if (id_out != NULL)
             *id_out = wctl_rd32(fs.pre + WCTL_MOD_ID_OFF);
@@ -447,16 +474,11 @@ static void print_trace_status(const wpuctl_trace_status_t *st)
            (unsigned)st->last_error);
 }
 
-/* Byte-at-a-time so the guest link never pulls the buffered fwrite
- * path (a2-1590: fwrite + snprintf pushed wpuctl 9 KiB over $BE00). */
-static int wr_bytes(FILE *f, const uint8_t *buf, uint16_t n)
+/* Raw fd so the guest link never pulls the buffered fwrite path (a2-1590:
+ * fwrite + snprintf pushed wpuctl 9 KiB over $BE00). */
+static int wr_bytes(int fd, const uint8_t *buf, uint16_t n)
 {
-    uint16_t i;
-    for (i = 0; i < n; i++) {
-        if (fputc(buf[i], f) == EOF)
-            return -1;
-    }
-    return 0;
+    return fd_write_all(fd, buf, n);
 }
 
 /* Walk TRACE_DRAIN_CHUNK and write the a2trace_v1 file. Returns 0 on
@@ -467,19 +489,19 @@ static int cmd_trace_drain(wpuctl_t *c, const char *path)
     wpuctl_trace_status_t st = {0};
     uint32_t start = 0u;
     uint32_t total = 0u;
-    FILE *f;
+    int fd;
     int rc;
 
     rc = wpuctl_trace_status(c, &st);
     if (report_rc("trace drain", c, rc) != 0)
         return -1;
-    f = fopen(path, "wb");
-    if (!f) {
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
         fprintf(stderr, "wpuctl: cannot write %s\n", path);
         return -1;
     }
     wpuctl_trace_header_build(&st, hdr);
-    rc = wr_bytes(f, hdr, (uint16_t)WCTL_TR_HEADER_LEN);
+    rc = wr_bytes(fd, hdr, (uint16_t)WCTL_TR_HEADER_LEN);
     while (rc == 0) {
         uint32_t chunk_start = 0u;
         uint16_t count = 0u;
@@ -491,7 +513,7 @@ static int cmd_trace_drain(wpuctl_t *c, const char *path)
         if (rc != WCTL_OK)
             break;
         if (count > 0u &&
-            wr_bytes(f, io_buf,
+            wr_bytes(fd, io_buf,
                      (uint16_t)(count * WCTL_TR_RECORD_LEN)) != 0) {
             rc = WCTL_E_IO;
             break;
@@ -501,7 +523,7 @@ static int cmd_trace_drain(wpuctl_t *c, const char *path)
         if (last != 0u || count == 0u)
             break;
     }
-    if (fclose(f) != 0 && rc == 0)
+    if (close(fd) != 0 && rc == 0)
         rc = WCTL_E_IO;
     if (rc != WCTL_OK) {
         if (rc == WCTL_E_IO)
@@ -771,9 +793,9 @@ int main(int argc, char **argv)
         int max_set = 0;
         int use_file = 0;
         int rc;
-        fs.f = NULL;
+        fs.fd = -1;
         fs.pre_len = 0;
-        os.f = NULL;
+        os.fd = -1;
         if (i >= argc || parse_id(argv[i], &id) != 0) {
             fprintf(stderr, "wpuctl: exec takes a module id\n");
             return 2;
@@ -825,8 +847,8 @@ int main(int argc, char **argv)
                     }
                     src = io_buf;
                 } else {
-                    fs.f = fopen(argv[i + 1], "rb");
-                    if (fs.f == NULL) {
+                    fs.fd = open(argv[i + 1], O_RDONLY);
+                    if (fs.fd < 0) {
                         fprintf(stderr, "wpuctl: cannot read exec input %s\n",
                                 argv[i + 1]);
                         return 1;
@@ -868,11 +890,11 @@ int main(int argc, char **argv)
                     : ((in_len > WCTL_EXEC_OUT_MAX) ? (uint16_t)WCTL_EXEC_OUT_MAX
                                                     : in_len);
             if (out_path != NULL) {
-                os.f = fopen(out_path, "wb");
-                if (os.f == NULL)
+                os.fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (os.fd < 0)
                     rc = WCTL_E_IO;
             }
-            if (out_path == NULL || os.f != NULL) {
+            if (out_path == NULL || os.fd >= 0) {
                 if (use_file || out_path != NULL) {
                     rc = wpuctl_exec_stream_from(
                         &client, id, (uint32_t)in_len, out_len,
@@ -889,15 +911,15 @@ int main(int argc, char **argv)
                         rc = wpuctl_exec_read_out(&client, got,
                                                   file_sink_write, &os);
                     } else if (got != 0u) {
-                        for (k = 0u; k < got; k++)
-                            (void)fputc(io_buf[k], os.f);
+                        (void)k;
+                        (void)fd_write_all(os.fd, io_buf, got);
                     }
                 }
             }
-            if (os.f != NULL)
-                (void)fclose(os.f);
+            if (os.fd >= 0)
+                (void)close(os.fd);
             if (use_file)
-                (void)fclose(fs.f);
+                (void)close(fs.fd);
         }
         if (report_rc("exec", &client, rc) != 0)
             return 1;

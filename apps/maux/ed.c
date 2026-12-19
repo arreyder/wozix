@@ -696,13 +696,14 @@ static int usage(void)
 
 int main(int argc, char *argv[])
 {
+    int ai;
+    int quit = 0;
+    int eof_dirty = 0;
+
     if (cli_help(argc, argv, CLI_H_PLAIN)) {
         usage();
         return 0;
     }
-    int ai;
-    int quit = 0;
-    int eof_dirty = 0;
 
     prompt_on = 0;
     promptbuf[0] = '\0';
