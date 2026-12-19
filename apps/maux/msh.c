@@ -236,7 +236,7 @@ static NOINLINE char *xstrndup(const char *s, u16 n)
 static NOINLINE char *xstrdup(const char *s) { return xstrndup(s, (u16)strlen(s)); }
 static NOINLINE u8 streq(const char *a, const char *b) { return (u8)(strcmp(a, b) == 0); }
 
-static void sb_init(SB *b) { b->d = 0; b->n = b->c = 0; }
+static NOINLINE void sb_init(SB *b) { b->d = 0; b->n = b->c = 0; }
 /* A2-821: sb_n can be entered frameless (sibling jmp) on the
  * failed-open exit path; its epilogue then pops stack residue.
  * sb_n is now a NOINLINE trampoline planting a real jsr frame
@@ -1289,7 +1289,7 @@ static u8 cmd_pos(const char *base, const char *q)
     for (t = "\4then\2do\4else\4elif\1{\1!"; (n = (u8)*t); t += n + 1) {
         if (n > off + 1) continue;
         for (i = 0; i < n && q[1 - n + i] == t[1 + i]; ++i) {}
-        if (i == n) return 1;
+        if (i == n && (n == off + 1 || is_sep(q[-n]))) return 1;
     }
     return 0;
 }

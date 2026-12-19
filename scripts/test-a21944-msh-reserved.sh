@@ -27,6 +27,9 @@ check() {  # name, script, expected stdout
 for w in for if while until case do done then fi esac else elif in; do
     check "echo $w" "echo $w\necho AFTER\n" "$w\nAFTER"
 done
+for pair in 'xthen if' 'xdo for' 'xelse while' 'xelif until'; do
+    check "prefix $pair" "echo $pair\necho AFTER\n" "$pair\nAFTER"
+done
 printf 'a for b\nif x\n' > "$T/g"
 check "grep for" "grep for $T/g\necho AFTER\n" "a for b\nAFTER"
 check "grep if" "grep if $T/g; echo AFTER\n" "if x\nAFTER"
