@@ -478,8 +478,10 @@ class InMemoryServer:
             return encode_message("Rwrite", m.tag, count=len(data))
         if t == "Tclunk":
             fo = self._fid(f["fid"])
-            # ORCLOSE: remove the file when the fid is clunked.
-            if fo.mode is not None and (fo.mode & ORCLOSE) and fo.node is not self.root:
+            # ORCLOSE: remove the file when the fid is clunked.  Never a
+            # directory: open(5) makes remove-on-close of a directory illegal.
+            if (fo.mode is not None and (fo.mode & ORCLOSE)
+                    and fo.node is not self.root and not fo.node.is_dir):
                 fo.node.parent.children.pop(fo.node.name, None)
             del self.fids[f["fid"]]
             return encode_message("Rclunk", m.tag)

@@ -250,6 +250,21 @@ class ServerTests(unittest.TestCase):
         self.c.clunk(1)
         self.assertEqual(self.c.walk(0, 2, ["hello.txt"]), [])
 
+    def test_orclose_dir_open_survives_clunk(self):
+        # open(5): illegal to remove a directory on close (A2-2098/A2-2102)
+        self.c.walk(0, 1, ["dir"])
+        self.c.open(1, p9.OREAD | p9.ORCLOSE)
+        self.c.clunk(1)
+        q = self.c.walk(0, 2, ["dir", "sub"])
+        self.assertEqual(len(q), 2)  # dir and its child still walkable
+
+    def test_orclose_created_dir_survives_clunk(self):
+        self.c.walk(0, 1, ["dir"])
+        self.c.create(1, "newdir", p9.DMDIR | 0o755, p9.OREAD | p9.ORCLOSE)
+        self.c.clunk(1)
+        q = self.c.walk(0, 2, ["dir", "newdir"])
+        self.assertEqual(len(q), 2)  # created dir still walkable
+
     def test_version_negotiation(self):
         srv = p9.InMemoryServer()
         raw = srv.handle(p9.encode_message("Tversion", 1, msize=999999, version="9P2000.u"))
