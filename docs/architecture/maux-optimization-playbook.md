@@ -54,6 +54,56 @@ A2-1065 section are HOST microbenchmarks, not MAME measurements.
 | 37 | **Eight stride-32 `stz abs,x` lanes clear the sec-21 zero page** | HOST | A2-1200 HOST a2emu65 (production `PRC_ZERO_PG` + `BankCopyZ` zero path, two dest alignments; re-proved on the combined `0029`–`0034` tree at A2-1207): routine **2,333 → 1,863 cyc (20.15% fewer)**, fill body 8.375 → **5.875 cyc/B**; `MAUXPLAY.SYSTEM` +136 B (flat 1,654 → **1,518 B**, floor 512). Two lane counts measured and rejected: stride-64 **14.40%** (<15%) and stride-16 **17.45%** (its ~346 B patch eats the fill saving). | Direct kernel `src/kernel/bankcopy.s` `BC_ZPAGE` via `os/maux/direct/kernel/0034-A2-1200-zero-page-fill.patch`; `scripts/bench-zero-page.py`. | Give each lane its own patched `stz abs,x` base and share one `inx`/`cpx #32` across 32 bytes. Patch the bases while RAMWRT is still **main** — under the child's window a patch store lands in the child bank, not in this code. Keep the `$C000` guard and the 80STORE bracket untouched. |
 | 39 † | **Negative-entry caching in the `pdos` `resolved[]` path cache (0 slot trade)** | HOST | A2-1568 HOST: a `0xFFFF` sentinel in `resolved[i].ino` latches missing short paths (≤27 chars) and `drop_paths()` clears it with the positives. Card bench (`bench-b59-cache.py`, ×2 byte-identical JSON): `path-miss` 10,228,469 cyc / 280 rd → **6,942,910 / 82** (**−32.1% cyc, −70.7% reads**); every other workload's reads equal (invalidate −3.8%) and cycles within ±0.8% layout noise; `PROBE-INV` passes. Cost **+18 B** (B59 end `$BB9E` → `$BBB0`, 32 B margin / 16 B usable; plain `$BA05` → `$BA17`); soft stack 677 → 680 B; all ABI floors unchanged. | Direct Minix `os/maux/direct/pdos.c` `find()` (`RC_NEG`); A2-1022's `resolved[RC_SLOTS=4]`; A2-1558's `path-miss` finding. | One sentinel in an existing cache beats any new table: the negative case is what the positive cache could not express, and every mutating VFS call already drops the whole table (`drop_lookup()` → `drop_paths()`). Keep the `RC_LEN` short-path limit. |
 
+| 40 | **Two decimal digits per 100-division with a "00".."99" pair table** | HOST | A2-1696 HOST a2emu65 digit microbenchmark over 1..100 (600k values): **1,295 → 312 cycles/value (4.2x)**; in the `seq 1 100`/`-w`/`-s` workload the whole tool goes 15,538,053 → 8,816,768 cyc (**−43.3%**) with a byte-identical 32 KiB output stream, and the same change batches the output so the guest `write()` count drops **9,552 → 96** (`seq.bin` +883 B, `$BF00` room 37,864 B; `check-tool-stack` PASS). | `apps/maux/seq.c` (`udigits`, `och`/`oflush`/`oputs`) | Any decimal formatter on 65C02 whose per-digit `%10`//`10` pair costs a full `__udivmodsi4` (~250 cyc): divide by 100 instead and take two digits from a 200-byte table. Batch short output — `fputs(sep, stdout)` cost seq one real maux `write()` per number. |
+| 41 | **Batch a per-field `printf` row into one buffered `write()`** | HOST | A2-1696 HOST a2emu65 `hexdump` over all 7 modes with full and short rows: 18,300,836 → 6,649,423 cyc (**−63.7%**), byte-identical 15,408-byte stream, guest `write()` calls **800 → 224**. Direct `rb_hexw`/`rb_oct`/`rb_dec` digit emission into a 128-byte row buffer replaces a `printf` per 2-byte group plus `putchar`/`fputs` per byte (`hexdump.bin` +2,127 B, `$BF00` room 27,760 B; `check-tool-stack` PASS). | `apps/maux/hexdump.c` (`print_row`, `rb_*`) | Any row/record formatter that calls `printf` per field: re-parsing the format string and pushing through ministdio costs more than the digits themselves. |
+| 42 | **Incremental digit maintenance for `+1` sequences** | HOST | A2-1763 HOST a2emu65 (`bench-userland-cycles.py --base d29aa0a6`, ×2 identical): `seq 1 100`/`-w`/`-s` workload 8,816,768 → 7,265,518 cyc (**−17.6%**) on top of pattern #40, byte-identical stream, writes 96 → 48 (`seq.bin` 8,188 → 9,304 B; stack room 36,546 B, PASS). Carry-incremented LSB-first digits replace a pair-table division per number when `incr==1` and `first>=0`; direct stores into the 512-byte output buffer (one capacity check per number). | `apps/maux/seq.c` (incremental path in `main`) | Monotone unit-step generators/formatters: maintain the digit array and carry instead of re-dividing every term. |
+| 43 | **Accumulate formatted rows and read ahead in blocks** | HOST | A2-1763 HOST a2emu65 ×2: `hexdump` all modes 6,669,784 → 5,535,266 cyc (**−17.0%**) on top of pattern #41, byte-identical stream, writes 224 → 31 (`hexdump.bin` 17,698 → 17,110 B, PASS). 512-byte row accumulation (one `write()` per ~7 rows), 256-byte read-ahead slicing 16-byte rows, constant-shift digit emission, hoisted mode dispatch, direct pad runs. | `apps/maux/hexdump.c` (`print_row`, `rb_*`, `read_chunk`) | Stream formatters with small fixed records: buffer several records per `write()`, read blocks not records, and hoist mode branches out of per-field loops. |
+| 44 | **Fold normalization into the backward emit pass; batch reversed lines** | HOST | A2-1763 HOST a2emu65 ×2: `tac` 2 KiB fixture ×16: 20,662,110 → 18,628,443 cyc (**−9.8%** stub-measured — the per-byte capture stub dominates; real maux `write()` costs far more per call) with output calls **32,720 → 32** (≈1000× fewer guest writes; ≥2× syscall-throughput win) and 2 KiB reads vs 512 B (`tac.bin` 13,350 → 13,306 B, PASS). Raw bytes are stored once; high-bit strip + CR→LF happen while each reversed line is copied into the 1 KiB output batch, removing one full normalization pass and the per-line `fwrite()`. | `apps/maux/tac.c` (`tac_fd`, `oflush`) | Reverse-order line tools: read in large blocks, scan backwards once, and normalize on emit instead of in a separate pre-pass. |
+
+| 45 | **8-bit group decomposition + decode table for base64** | HOST | A2-1766 HOST a2emu65 ×2 (`bench-userland-cycles.py --base ebde2d91`): encode+decode 58,256,972 → 54,291,902 cyc (**−6.8%** stub-measured; the volatile per-byte capture stub dominates both builds) with guest writes **2,606 → 225** and reads 255 B → 1 KiB blocks (`base64.bin` 13,676 → 14,280 B, PASS). Supersedes the A2-1696 buffering-only rejection (−2.2%): buffering plus byte-sized encode decomposition (no 32-bit shifts), a lazily built 128-entry decode table, and byte-wise decode reconstruction. | `apps/maux/base64.c` (`emit3` inline group, `b64dec`, `do_decode`) | Bit-packing codecs on 65C02: decompose groups in native 8-bit ops and table-drive the inverse map; batch output in ≥512 B blocks. |
+| 46 | **Batch selected-line output; cache fixed-pattern lengths; pre-lower icase patterns** | HOST | A2-1766 HOST a2emu65 ×2: mixed regex/fixed/icase/count workload 156,414,148 → 156,235,013 cyc (**−0.1%** — `regexec`/`regcomp` dominate this mix per the A2-1080 profile: addthread 51%, regexec 38%) with guest writes **2,336 → 128** (18×) and reads 256 B → 1 KiB (`rgrep.bin` 33,591 → 34,436 B, PASS; tightest room 8,832 B). Segment writes (name/colon/number/line/newline) accumulate in a 512 B buffer flushed at every `scan()` exit; `fixed_lens[]` removes per-line `strlen(pat)`; icase fixed patterns are lowered once at `add_pattern` so the scan lowercases only the line side; `outnum` uses the /100 pair table. The fixed-string paths carry the cycle win; the regex path is engine-bound. | `apps/maux/rgrep.c` (`out`/`oflush`, `fixed_match`, `add_pattern`, `outnum`) | Line filters: one buffered output stream per scan, never re-measure or re-case a pattern per line. |
+| 47 | **Format a whole status line, then one write()** | HOST | A2-1766 HOST a2emu65 ×2 on the `print_total` path: 1,315,038 → 1,105,240 cyc (**−16.0%**), writes **672 → 96** (one per line; `du.bin` 11,786 → 12,506 B, PASS). tinyfmt's `tf_u32` issued a 1-byte `write()` per digit plus separate tab/path/newline writes; the line is now assembled in a static 224 B buffer with pair-table digits and written once (over-long argv paths fall back to a prefix flush + slow tail). Directory-walk syscalls (`lstat`/`readdir`) are unchanged and remain du's real cost on device. | `apps/maux/du.c` (`print_total`) | Any tinyfmt/report tool: never let a per-digit helper reach `write()`; format into a line buffer first. |
+
+| 48 | **Manual field formatting instead of printf per row** | HOST | A2-1770 HOST a2emu65 ×2 (de-biased harness): `vmstat` 9,114,559 → 3,963,766 cyc (**−56.5%**), writes 160 → 80, byte-identical rows at every width. Pair-table right-aligned fields into one row buffer + one `write()` per row; headers are single writes. The `printf` format re-parse dominated the whole row cost. | `apps/maux/vmstat.c` (`vs_u`, `vs_flush`) | Any periodic reporter built on `printf` with fixed numeric columns: render fields directly, keep the exact widths, flush once per row. |
+| 49 | **Batch a tree-walk report's whole output into one write()** | HOST | A2-1770 HOST a2emu65 ×2: `df` `print_rows` 2,390,589 → 1,951,444 cyc (**−18.4%**), writes **1,392 → 48** (one per report; extends pattern #47 from per-line to per-report). All tinyfmt fragments and per-digit writes replaced by pair-table formatting into a 512 B static buffer. | `apps/maux/df.c` (`print_rows`, `df_num`) | Short multi-line reports (df/du/stat family): one buffer for the whole report, one write. |
+| 50 | **Batch callback-per-char output + block input for jq** | HOST | A2-1770 HOST a2emu65 ×2: `jq` (parse+query+print over `run_one`) 12,015,127 → 9,287,147 cyc (**−22.7%**), writes **416 → 80**. The `jq_print` per-char callback and raw-string `putchar` loop now append to a 512 B buffer flushed per document; input reads via `fread()` blocks instead of `fgetc()` per byte (same ≤4096 B / empty-input semantics). `jq_host_test` 44/44 both builds. | `apps/maux/jq.c` (`put`, `put_raw`, `read_all`) | Recursive-descent printers with char callbacks: buffer behind the callback, block-read the input. |
+| 51 | **De-biased bench capture: memcpy + escape/readback drain** | HOST | A2-1770 HOST a2emu65: harness capture stubs now `memcpy` into non-volatile buffers and drain via volatile-sink assignment + memory barrier + one readback byte, so the capture copy no longer dominates I/O-heavy tools. Re-verified A2-1766 under the de-biased harness (`631e227e` vs `ebde2d91`): base64 −6.8% → **−8.1%**, du −16.0% → **−26.1%**, rgrep −0.1% (unchanged; regex-engine-bound). A plain `memcpy` capture without the readback is eliminated as dead by the compiler (symbols vanish) — the readback is load-bearing. | `scripts/bench-userland-cycles.py` (all workloads) | Any a2emu65 harness capturing guest output: escape + readback keeps the buffer alive at memcpy cost instead of per-byte volatile cost. |
+
+| 52 | **Format the whole stat record, then one write()** | HOST | A2-1775 HOST a2emu65 ×2: `stat` (default + `-c` forms) 5,981,334 → 2,143,070 cyc (**−64.2%**), writes 272 → 80 (one per file). `printf`/`fputs`/`putchar` per field replaced by pair-table decimal/octal/hex rendering into a 512 B buffer (flush-on-full preserves long names); `%-10lu`/`%-6lu` left-justified widths and `%03o` access bits byte-identical. | `apps/maux/stat.c` (st_u/st_oct/st_hex, print_fmt, print_default) | Single-record formatters (`stat`, `file`, `id`): render the entire record locally, write once. |
+| 53 | **Batch tinyfmt listings; cache the formatted minute** | HOST | A2-1775 HOST a2emu65 ×2: `lsx` long/short/color/inode entries 8,827,712 → 6,252,478 cyc (**−29.2%**), writes **3,584 → 160** (one per entry). All fd-1 tinyfmt fragments/per-digit writes replaced by a 512 B append buffer (flushed per entry, before fd-2 diagnostics, and at exits); the civil-date conversion is cached per displayed minute because listing entries cluster. | `apps/maux/lsx.c` (lx_ch/lx_str/lx_u, print_entry date cache) | Directory listers: batch per entry and cache per-minute formatted timestamps. |
+| 54 | **Emit tree prefixes straight into the output buffer** | HOST | A2-1775 HOST a2emu65 ×2: `tree` walk+summary 1,663,148 → 1,545,267 cyc (**−7.1%**), writes **592 → 16** (37× fewer; ≥2× syscall-throughput win — remaining cost is `opendir`/`readdir` and path pushes). Prefix segments append directly to the 512 B output buffer instead of building `pre[]` then copying; summary digits use the pair table. Segment widths are 4 chars (`"\|   "` / `"    "`), matching `tr_prefix`. | `apps/maux/tree.c` (tr_ch/tr_str/tr_u, tr_walk) | Recursive printers: never materialize a prefix string just to copy it into output. |
+
+| 55 | **Render the whole free(1) table in one buffer** | HOST | A2-1779 HOST a2emu65 ×2: `free` (-b/-k/-m) 11,784,386 → 4,696,853 cyc (**−60.1%**), writes **480 → 48** (one per report). `printf("%10lu")` per field replaced by pair-table width-10 rendering into a 512 B buffer; header `%10s` columns and `(u/t banks)` suffixes byte-identical. | `apps/maux/free.c` (fr_u/fr_u_str, print_val) | Fixed-table reporters: one buffer, one write, pair-table numbers. |
+| 56 | **Batch bc output behind its emit callback; decimal fast path in bc_print** | HOST | A2-1779 HOST a2emu65 ×2: `bc` arithmetic workload 10,334,495 → 7,905,856 cyc (**−23.5%** combined; driver-only matched delta −12.6% under the shared new header, header-only −12.5% — see note). Per-char `putchar` callback now appends to a 512 B buffer flushed per statement and before stderr diagnostics; `bc_print` base-10 path uses /100 pair-table integer digits and direct padded decimal fraction digits instead of per-digit uint32/uint64 divisions. `bc_host_test` 41/41 both builds. Note: the bench harness compiles the base `bc.c` against the working-tree `bc_core.h`, so the x2 suite delta (−12.6%) under-measures the header half; the combined figure comes from the three-point chain (orig/orig 10,334,495 → orig-driver/new-header 9,047,652 → new/new 7,905,856), each point byte-identical. | `apps/maux/bc.c` (put buffer), `apps/maux/bc_core.h` (bc_print base-10 path) | Calculator/printer tools: buffer behind the emit callback; special-case base 10 in number printing. |
+| 57 | **Unit-step-down digit maintenance for seq** | HOST | A2-1779 HOST a2emu65 ×2 on the extended workload (upward + downward + general cases): `seq` 10,499,912 → 9,647,576 cyc (**+8.1%**; seq was already optimized upward in A2-1763/#42). `incr==-1` now maintains magnitude digits with borrow (non-negative range) or carry (non-positive range, sign per value) in a loop kept separate from the `incr==1` loop so the hot upward path pays no sign/index overhead — a merged sign-aware loop measured −2.1% (slower) and was split. | `apps/maux/seq.c` (incr==-1 maintained-digit loop) | Unit-step generators: separate the step-direction loops; never add per-digit sign math to the hot direction. |
+
+| 58 | **Snapshot base headers into bench base builds (-iquote)** | HOST | A2-1783: `bench-userland-cycles.py` now snapshots `apps/maux/*.h` from the base sha into `tmp/base-headers` and passes `-iquote` for base builds only, so quote-includes resolve to base headers ahead of `-I apps/maux`. Verified on bc vs `b72c5242`: one-pass delta became the true combined **−23.5%** (10,334,495 → 7,905,856), matching the A2-1779 three-point chain exactly. Angle includes are unaffected by `-iquote`, as intended. | `scripts/bench-userland-cycles.py` (`snapshot_base_headers`) | Any harness comparing against a base sha while headers evolve: snapshot the base's headers, never share the working tree's. |
+| 59 | **Streaming backward-block tail for dmesg (no whole-file malloc)** | HOST | A2-1783 HOST a2emu65 ×2: `dmesg`/`lf_tail` 20,628,178 → 8,004,878 cyc (**−61.2%**), byte-identical tail output on all shapes (empty/one-line/no-trailing/blank/5000-line/clear/missing). `lf_tail` scans backward in 512 B blocks for the tail start and emits `[start,size)` forward in blocks instead of malloc+fread+fputs of the whole file — tail requests touch only the last blocks, and multi-MiB logs no longer need an equal-sized heap block. `logger_host_test` 29/29 under both headers. | `apps/maux/logfmt.h` (`lf_tail`) | File-tail printers on constrained heaps: seek from the end, never materialize the whole file. |
+| 60 | **One buffered line per lsblk device; pair-table size digits** | HOST | A2-1783 HOST a2emu65 ×2: `lsblk` 2,493,890 → 1,224,626 cyc (**−50.9%**), byte-identical streams. `printf` per device replaced by buffer appends + one `write()`; `lsblk_size` uses /100 pair-table digits. Caution recorded: ministdio `printf("%-14s")` emits **no padding** (verified in the bench stream), so the buffered version replicates the unpadded bytes for target fidelity — host glibc printf pads, and host-side comparisons must expect that libc difference. | `apps/maux/lsblk.c` (report), `apps/maux/lsblk_core.h` (lsblk_size) | Device-table reporters: match the target libc's actual format behavior byte-for-byte, not the C standard's. |
+| 61 | **Literal-prefix prefilter before regexec (rgrep)** | HOST | A2-1787 HOST a2emu65 ×2 vs `6c199a2d`: `rgrep` 150,717,698 → 87,440,845 cyc (**−42.0%**), byte-identical streams, writes 128 → 128. At `add_pattern` time the guaranteed literal prefix is extracted (leading literal run up to the first metacharacter or optionally-quantified char: `*`/`?`/`{0` after a char stops the prefix *before* that char; `+` keeps the char; a leading `^` is skipped; `\`, `[`, `.`, `|` etc. stop it). Any match must contain the prefix as a substring, so lines failing a `strstr` (or the icase search, prefix pre-lowered for `REG_ICASE`) skip `regexec` entirely; the color path gates identically. Empty prefix ⇒ no prefilter (e.g. `a*`, `^a*` stay correct). SDK `regexec` was the whole cost (A2-1080 profile); fixed-string modes already used `strstr`. | `apps/maux/rgrep.c` (`build_prefix`, `pref_ok`) | Regex line filters: extract a *necessary-condition* literal prefix at compile time and substring-test before invoking the engine; quantifier semantics (`*`/`?`/`{0}` make a char non-guaranteed) are the correctness trap. |
+| 62 | **base64: decode quantum fast path + group-counted wrap** | HOST | A2-1787 HOST a2emu65 ×2 vs `6c199a2d`: `base64` 42,078,281 → 34,176,812 cyc (**−18.8%**), byte-identical streams, writes 225 → 225. Decode: when `qn==0` and the next 4 input bytes are all alphabet chars, emit the quantum directly (no per-char whitespace/`=`/pad/qn branches); every other shape falls through to the unchanged per-char path. Encode: when `wrap%4==0` and `col` starts group-aligned, count groups-to-wrap (`gleft`) with one test per group instead of four per-char wrap checks. Traps recorded: the chunk-boundary `emit3` group advances `col` outside the counter, so `gleft` must be resynced from `col` after `emit3` (first attempt measured −17.0% with `output=DIFFER` — drifted newlines at every 1024-byte read boundary). | `apps/maux/base64.c` (`do_decode` fast path, `do_encode` gleft) | Block codecs with periodic insertion (wrap): count *groups* between insertions when the period is group-aligned, and resync any counter that a side path (remainder completion) can advance. |
+| 63 | **ed substitute search: cached length + first-byte skip** | HOST | A2-1792 HOST a2emu65 ×2 vs `ddfe8068` (new `ed` bench workload driving `insert_file_lines_norm` + `substitute_line` + `print_line`): `ed` 48,104,959 → 33,583,929 cyc (**−30.2%**), byte-identical streams, writes 3,648 → 3,648. `find_sub` took the line length as a parameter instead of `strlen(s)` on every call (the global-substitute counting pass rescans once per match, so the old code paid a full strlen per match), and positions whose first byte differs from `old[0]` skip the `memcmp` call. `oldlen==0` keeps the old return-`from` semantics via an explicit guard. (A2-1792 substitutes `ed` for the nonexistent `diff`/`sed`/`split` — see report.) | `apps/maux/ed.c` (`find_sub`, `substitute_line`) | Substring search inside a counted multi-pass replace: hoist strlen out of the per-match loop and gate the memcmp on a first-byte test. |
+| 64 | **pgrep: cmd-substring prefilter, lazy name, buffered hits** | HOST | A2-1792 HOST a2emu65 ×2 vs `ddfe8068` (new `pgrep` workload stubbing `maux_pstat`/`maux_pstat_cmd` over a 41-slot fake table): `pgrep` 3,604,786 → 2,715,137 cyc (**−24.7%**), byte-identical streams, writes **1,095 → 16**. In name mode a match implies the pattern occurs in the full cmdline (name ⊆ cmd), so `strstr(cmd, pat)` gates `pg_name` extraction + match (also valid for `-x`); in `-f` mode the name is no longer extracted unconditionally. Hit lines (`pid`, optional space+name/cmd, newline) accumulate in a 512 B buffer flushed at 384 B and at end instead of 3–4 `tf_` writes per hit. `pg_match` in `pgrep_core.h` gained the same first-byte skip (shared with `pkill`; `pgrep_host_test` still 10/10). | `apps/maux/pgrep.c` (scan loop), `apps/maux/pgrep_core.h` (`pg_match`) | Table-scan reporters: prefilter on the cheap superset string (full cmdline) before extracting/matching the derived field (name), and buffer per-hit formatted output. |
+| 65 | **wall: block stdin read + one send per terminal** | HOST | A2-1792 HOST a2emu65 ×2 vs `ddfe8068` (new `wall` workload stubbing `read`/`open`/`maux_pstat`/`maux_fdstat`/`getuid`/`getpwuid` over a 2-record utmp fixture): `wall` 5,496,198 → 4,129,555 cyc (**−24.9%**), byte-identical per-terminal streams, reads **4,864 → 80**, writes 128 → 64. Stdin was read one byte per `read()` syscall (300 B message = 300 syscalls/round); now block reads fill the 317 B body hole, stopping at EOF/error/full exactly as before. Header+body per terminal went from two open/write/close triples to one combined 512 B write; counted-as-sent semantics preserved (success iff the whole combined buffer was written). | `apps/maux/wall.c` (stdin branch, `send_both`) | Broadcast-to-fd tools: never read stdin byte-wise when a bounded body buffer exists; coalesce header+body into one write per destination. |
+| 66 | **unzx02: ring-index walk + per-run bounds in the ZX02 hot loops** | HOST | A2-1795 HOST a2emu65 ×2 vs `7acd40f7` (new `unzx02` workload: in-tree Go encoder fixture, 4,113 B raw → 144 B stream, decoded via core callbacks): `unzx02` 27,595,357 → 22,345,488 cyc (**−19.0%**), byte-identical output, puts 65,808 → 65,808. `uz_copy` walked the source with an incrementing 16-bit ring index (was a 32-bit `(dpos-off)&mask` recompute per byte); both copy and literal loops emit through a cached 16-bit `wpos` and advance the 32-bit `dpos` once per run (was a 32-bit increment + `>= UZ_MAX_OUT` compare per byte). Runs crossing `UZ_MAX_OUT` keep the original per-byte `uz_out` loop so partial-emission-then-error side effects are unchanged; on put failure the window/`wpos`/`dpos` state matches the old loop exactly. Host test (full + in-test truncated/one-byte/empty checks) 4/4 on base and new cores. | `apps/maux/unzx02_core.h` (`uz_copy`, literal run, `wpos`) | LZ copy loops on 16-bit targets: carry ring indices as incrementing 16-bit state, hoist 32-bit position/bounds arithmetic to per-run checks, and keep the slow path for the boundary case only. |
+| 67 | **fatcp: one-sector FAT cache + buffered ls lines** | HOST | A2-1797 HOST a2emu65 ×2 vs `b515d015` (new `fatcp` workload: procedural FAT16 image served by the read stub — BPB/FAT/root/subdir/data sectors generated on demand, ~4,100 clusters): `fatcp` 236,819,791 → 157,571,506 cyc (**−33.5%**), byte-identical streams, reads **3,784 → 3,004**, writes 944 → 932. `fat_next` re-read the FAT sector (lseek+read) on every chain hop; a one-sector cache in its own buffer (invalidated by `mount()`) serves the ~256 entries sharing a sector. `list_dir` lines assemble in a 512 B buffer flushed via `fwrite(stdout)` instead of `printf` per entry — `fwrite`, not raw `write(1)`: main's `printf("\\%s\n")` header is still in the stdio buffer when `list_dir` runs, and a raw write jumps ahead of it (caught by host difftest; the bench's write-through ministdio hid it). | `apps/maux/fatcp.c` (`fat_next` cache, `list_dir`/`ls_flush`) | Image readers: cache the FAT/allocation-table sector across chain hops (in a buffer separate from the shared sector buffer); when mixing buffered formatting with stdio, flush through the same stream (`fwrite`), never raw `write(1)`. |
+| 68 | **pdcp: buffered ls entry formatting** | HOST | A2-1797 HOST a2emu65 ×2 vs `b515d015` (new `pdcp` workload stubbing the kernel `prodos_ro` core over a canned 40-entry table — `nfscp` was substituted per its network-stub clause, see report): `pdcp` 13,002,714 → 5,256,433 cyc (**−59.6%**), byte-identical streams, writes 400 → 104. `print_entry`'s `printf("%-3s %7lu  $%04X  %s%s\n")` per entry replaced by manual field formatting (type pad, width-7 decimal, 4-digit hex) into a 512 B buffer flushed before every `cmd_ls` return and when near-full; raw `write(1)` is safe here because `print_entry` was pdcp's only stdout `printf`. Width-padding loop trap recorded: incrementing the digit count while padding corrupts the digit emission (caught as bench `output=DIFFER`). | `apps/maux/pdcp.c` (`print_entry`/`pflush`, `cmd_ls` flush sites) | Catalog/list formatters on ministdio: hand-format fields into a local buffer and write once per flush; keep the digit count and pad count in separate variables. |
+| 69 | **df: byte-popcount free-bit counting** | HOST | A2-1800 HOST a2emu65 ×2 vs `8d476cb9` (`df` workload extended with `df_count_free` over a generated 8 KiB bitmap, 60,000 + 65,535 bits): `df` 53,422,603 → 28,690,407 cyc (**−46.3%**), byte-identical streams/counters. `df_count_free` tested bits one at a time via `df_bmap_bit` (index+shift+compare per bit over up to hundreds of thousands of bits); now full bytes contribute `8-popcount[byte]` from a 256-entry table and only the <8-bit tail loops per bit. Brute-force oracle driver (14 nvalid values incl. 0/7/8/9/boundaries + NULL) passes on both cores. | `apps/maux/df_core.h` (`df_count_free`, `df_pop8`) | Bitmap counters: count per byte with a popcount table, never per bit; keep the tail on the original per-bit test. |
+| 70 | **lsslot: byte-table CRC-16/CCITT-FALSE** | HOST | A2-1800 HOST a2emu65 ×2 vs `8d476cb9` (new `lsslot` workload: stubbed `lss_read_page` pattern pages, verbose+plain rounds; ROM CRC covers 12 KiB/round): `lsslot` 30,734,545 → 23,560,517 cyc (**−23.3%**), byte-identical streams, writes 1,784 → 1,784. The A2-1050 byte-fold update replaced by the standard 256-entry table (`crc = (crc<<8) ^ tab[((crc>>8)^b)&0xFF]`, one volatile read per byte as before). `lsslot_host_test` PASS on both cores (check value `123456789` → $29B1, empty → $FFFF). (`awk` was substituted by `lsslot` per clause: awk needs the LC link (`crt0-lc.o`/`link-lc.ld`) and overflows the plain bench link by ~1.2 KiB even with an empty workload.) | `apps/maux/lsslot_core.h` (`lss_crc_update`, `lss_crc_tab`) | CRC loops over ROM/pages: byte table beats the algebraic fold on 65C02; verify against the standard check value before/after. |
+| 71 | **who: buffered lines + pair-step wc_num (syscall-throughput win)** | HOST | A2-1800 HOST a2emu65 ×2 vs `8d476cb9` (new `who` workload: encoded utmp fixture served on fd 42, stubbed `maux_pstat`/`maux_kstat_proc`; `stat` substituted by `who` per clause — stat was already buffered in A2-1775, −64.2%): `who` 1,500,275 → 1,372,527 cyc (**−8.5%** cycles, below the cycle bar) with writes **688 → 16 (43×)** — the ≥2× syscall-throughput criterion. Lines assemble in a 256 B buffer (column do-while padding replicated exactly, incl. the at-width trailing space); `wc_num` in `who_core.h` emits two digits per /100 division via pair table (shared with `w`, guest-build-verified). Remaining cycles are the utmp/proc stub traffic, which dominates this workload. | `apps/maux/who.c` (line buffer), `apps/maux/who_core.h` (`wc_num`, `wc_dec2`) | Tiny reporters: buffer whole lines even when formatting is not the bottleneck — the write-count win is the deliverable; replicate column padding quirks byte-for-byte. |
+| 72 | **fsck: indirect-block zone-read caches in fc_zone_at** | HOST | A2-1809 HOST a2emu65 ×2 vs `0002fc7c` (new `fsck` workload: procedural Minix-v2 image, 33 inodes incl. a 303-block file behind single+double indirect; drives `fsck_run`): `fsck` 322,741,010 → 186,839,270 cyc (**−42.1%**), zone reads **6,528 → 1,200** per 16 rounds, verdict counters identical (clean image). `fc_zone_at` caches the last single-indirect block (`zone_buf`/`ind_key`), double-indirect master (`ind_key2`) and sub-block (`dir_buf`/`ind_key3`); every other `zone_buf`/`dir_buf` writer clears the keys first, and keys reset per `fsck_run`. The tally loop is unchanged, so the fault multiset matches by construction. Bitmap zero/copy loops became `memset`/`memcpy`. Key fields only, no new buffers: the fsck stack-gate spare was 563 B at base and is 137 B now. | `apps/maux/fsck_core.h` | Cache inside the resolver (`fc_zone_at`), not the caller; count ctx bytes against the recursion gate before adding buffers. |
+| 73 | **pkill: strstr prefilter + skip pg_name in -f mode** | HOST | A2-1809 HOST a2emu65 ×2 vs `0002fc7c` (new `pkill` workload: stubbed `maux_pstat`/`maux_pstat_cmd`/`kill`/`getpid`, name/`-f`/`-x`/`-9` rounds): `pkill` 1,519,228 → 1,205,932 cyc (**−20.6%**), kill attempts identical (140), output same. Mirrors the A2-1792 pgrep gate (#64): in name mode `strstr(cmd, pat)` gates `pg_name` extraction + match (sound under `-x`: `name == pat` implies the pattern occurs in `cmd`); in `-f` mode the name is never extracted. | `apps/maux/pkill.c` | Same loop shape as pgrep: apply the pgrep gate verbatim rather than re-deriving it. |
+| 74 | **tar: 4 KiB data chunks (syscall-throughput win)** | HOST | A2-1809 HOST a2emu65 ×2 vs `0002fc7c` (new `tar` workload: procedural ustar stream on fd 42, list/extract/filter rounds): cycles 259,811,476 → 257,157,240 (**−1.0%** only — stub memcpy dominates the harness) but `read()` calls **3,888 → 1,440 (2.70×)** and `write()` **1,509 → 744 (2.03×)** per matched rounds — the ≥2× syscall-throughput criterion. Two changes: `read_full`/`write_full` lose their internal 512-byte caps (callers bound `n`; headers stay 512 into `tar_hdr`), and the extract/list data loop moves the padded member size in 4 KiB chunks through `tar_blk[4096]` instead of one block per call. Host round-trips byte-identical (create/list/extract/truncated/bad-checksum). | `apps/maux/tar.c` | Raising the request size does nothing while a helper caps chunks internally — read `read_full`/`write_full` before chunking callers; harness cycles understate syscall wins when stubs memcpy per byte. |
+| 75 | **tr: native table-driven byte stream (port of A2-1757)** | HOST | A2-1757 HOST a2emu65 ×2 vs the matched sbase baseline (2,048 B class fixture, 1 KiB chunks): `tr` 7,995,850 → 1,416,172 cyc (**−82.3%**), writes 2,048 → 2, reads 2,049 → 3, byte-identical stream. Ported to the A2-1809 cycle-opt line at A2-1816 (source unchanged from `30ee8ed6`); the audit's maux-decode fix is a correctness gate costing ~8% (1,530,830 cyc) and is retained. 15,160 → 15,462 B. | `apps/maux/tr.c` | 256-byte delete/translate/squeeze tables, one lookup per byte over 1 KiB chunks; a repeated string1 character pairs by order and last-wins (GNU), and `[c*]` may not appear in string1. |
+| 76 | **cut: native range-intersection stream (port of A2-1757)** | HOST | A2-1757 HOST a2emu65 ×2 vs the matched sbase baseline (96-line `userNNNN:...` fixture): `cut -d: -f2` 2,754,229 → 1,647,435 cyc (**−40.2%**), writes 74 → 1, reads 27 → 4, byte-identical stream. Ported at A2-1816; decode fix ~7% (1,763,607 cyc) retained as a correctness gate. 21,626 → 21,754 B. | `apps/maux/cut.c` | byte/char mode intersects ranges with each line segment (no line buffer); field mode memchr-splits one line and re-inserts the delimiter; POSIX/GNU field semantics (sbase omits the delimiter). |
+| 77 | **paste: native per-file line fan-in (port of A2-1771)** | HOST | A2-1771 HOST a2emu65 ×2 vs the matched sbase baseline (2,048 B even-line fixture, `paste - -`): 4,879,963 → 1,992,359 cyc (**−59.2%**), writes 86 → 2, reads 23 → 6, byte-identical stream. Ported at A2-1816; decode fix ~6% (2,119,488 cyc) retained as a correctness gate. 17,317 → 17,373 B. | `apps/maux/paste.c` | per-input 512 B readers, one buffered line per input, a cyclic delimiter list (`\n \t \r \\ \0`), `-s` serial mode, all inputs opened before output. |
+| 78 | **bc: raw fd input + tinyfmt diagnostics (drop stdio/`fopen`)** | HOST | A2-1822 HOST a2emu65 x2 (`bc` core workload, `output=same`): `bc.bin` 35,751 -> **26,686 B** (**-9,065 B, -25.4%**; stdio's `fopen`/`fgets`/`fprintf` pull-in gone), soft-stack room 8,684 -> **17,994 B**, `check-tool-stack` PASS.  Also fixes the real bugs: `fopen`+`fgets` read fd>=3 card files with the storage bytes (rw.c decodes fds 0-2 only) and needed guest heap (the A2-1744 class). | `apps/maux/bc.c` (`run_fd`/`rd_getc`, `tf_puts(2,...)`) | Any remaining stdio holdout: one `fopen` or `fprintf` keeps the whole pull-in; a chunk reader that decodes once per 256 B is cheaper than the library it replaces. |
+| 79 | **tree: dot-entry-aware last-child detection (connector fix, +10.1% side effect)** | HOST | A2-1822 HOST a2emu65 x2 vs `9d93d3db` (tree workload): **1,545,267 -> 1,389,042 cyc (+10.1%)**, writes 16 unchanged; the stream changes by design (nested last children now print `` `-- `` like `tree --charset=ascii`; the workload run has such entries, so `output=DIFFER` is the fix, and the 90-case host differential pins the new format).  The old raw `readdir` peek counted `.`/`..` as entries, so `last` depended on per-directory hash order and nested last children printed `|--`. | `apps/maux/tree.c` (`tr_walk`) | Any walker that peeks `readdir` for "last": skip `.`/`..` before deciding, or the connector depends on directory hash order. |
+| 80 | **lsx: multi-column default + dirent-carried kinds (no per-entry stat)** | HOST + EMU | A2-1841 HOST a2emu65 x2 vs `cb37ef38` (new /bin-sized listing workload: fake `opendir`/`readdir` + stubbed `lstat`, 16 rounds): `lsx` 27,847,251 -> 18,156,302 cyc (**-34.8%**), stream byte-identical (`x_len`/`x_out`/`x_ret` same), writes **2,848 -> 64**, per-entry lstat **2,688 -> 0**.  A plain listing defaults to column-major multi-column on a tty (`-C` forces it on a pipe; `-1`/`-l` keep one per line) with `$COLUMNS` (80 default, clamped 255) as the width; the color/recurse kind comes from the dirent (`d_type` + the ProDOS `d_ptype` exec convention), so no entry is stat'ed, and `-l`/`-i` still stat exactly once per entry.  The 512 B buffer no longer flushes per entry, so a directory leaves in directory-sized write() chunks.  `lsx.bin` 22,167 -> 26,309 B, `$BF00` room 9,837 -> 3,641 B, soft-stack frame 112 B (`list_dir`). | `apps/maux/lsx.c`, `apps/maux/lsx_core.h` (`lsx_cols`, `lsx_parse_width`, `lsx_sort_cells`) | A directory walker already receives the entry kind from `readdir`: color and recursion must use it instead of re-stat'ing every entry.  Layout math: pick the largest column count whose `ceil(n/cols)` grid fits **and render rows from the same grid the widths came from**. |
+| 81 | **cut: bulk per-line assembly (port of the A2-1833 trial)** | HOST + EMU | A2-1851 HOST a2emu65 x2 vs `5bba68de` (field-mode `cut -d: -f2` workload): 1,763,607 -> 1,460,354 cyc (**-17.2%**), stream byte-identical, reads 4 / writes 1 unchanged.  `read_line` assembles whole runs (`memchr` + `memcpy`) out of the existing 512 B decoded `rbuf` instead of storing one byte per call, and `line_room()` grows once per run behind a 0x8000 guard -- which also closes the A2-1844 16-bit `cap * 2` wrap class (`realloc(line, 0)` frees the live buffer) on this line.  22,076 B. | `apps/maux/cut.c` (`line_room`, `read_line`) | A per-byte line store is the whole reader cost on 65C02; move runs with memchr/memcpy and grow once. |
+| 82 | **paste: per-input bulk line reader (port of the A2-1837 trial)** | HOST + EMU | A2-1851 HOST a2emu65 x2 vs `5bba68de` (`paste - -` workload): 2,119,488 -> 1,748,355 cyc (**-17.5%**), stream byte-identical, reads 6 / writes 2 unchanged.  The same run-based reader per input stream (`line_room(s, need)`, `memchr`/`memcpy`) with the 0x8000 guard; one `line_room` call per run, not per byte.  18,172 B. | `apps/maux/paste.c` (`line_room`, `read_line`) | The cut reader shape applies per input stream; carry its wrap guard with it. |
+| 83 | **vmstat: 16-bit digits, shifted KiB fields, bounded row builder, strict delay/count** | HOST + EMU | A2-1851 HOST a2emu65 x2 vs `5bba68de` (fixture-driven kstat workload, 3 rows x 16 rounds): 3,632,001 -> 2,123,509 cyc (**-41.5%**), stream byte-identical, writes 80 -> 80.  `vs_u` takes a 16-bit `unsigned / 100` + `% 100` path below 0x10000 and drops the 32-bit `q * 100UL` multiply (once the workload stopped doing its own 32-bit math, the div/mul helpers were the largest libcall group: __udivmodhi4 11.5% + __udivmodsi4 6.7% + __udivsi3 6.1% + __mulsi3 5%); the four KiB memory fields use `<< 6` instead of `* 64UL`; `vs_ch` is always_inline and flushes at the buffer edge (192 B); percentages go through `vs_pct` (no `dus * 100` overflow above 42,949,672 ticks); delay/count are strictly parsed into 32-bit unsigned (atoi garbage, the 16-bit count wrap and the sleep() 16-bit bound), and `-h`/`--help` plus tinyfmt diagnostics remove stdio (15,337 -> **14,042 B**, 0 printf symbols). | `apps/maux/vmstat.c` | Pair-table digits are the cost: 16-bit divmod for the common case, shift instead of a 32-bit multiply for KiB fields, and validate numeric args instead of atoi. |
+
 † #38 is A2-1549's Bank-59 1-slot slot-trade row on the `a76995ce` lineage; this branch is based on the `a74d8213` 2-slot baseline.
 
 **Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
@@ -82,6 +132,14 @@ IRQ-masked call. Add it to the Proven table only after a matched benchmark.
 | **Mirror scheduler readiness in a flat PID bitmap** | HOST | A six-byte bitmap reuses the existing poll masks. The fixture-seeded lookup saved 20.88–31.94% and left 69 B flat below `PT_HOLD`. That leaves 6 B for lifecycle code within the 63 B floor. The lookup fixture excludes bitmap maintenance. The existing `LSEG2` call path cannot serve the tick-context writers. | A2-1039 (HOST linked profiles and writer audit) |
 | **Manual `sysmon_uptime` formatter replacing `snprintf`** | HOST | A2-1082 HOST mos-sim proved the hand-written `%lu:%02u:%02u` **42% slower** than the SDK libc `snprintf` (1,289,240,466 vs 905,493,123 cycles, 12 vals ×20000, identical output): the bounds-checked manual loop loses to the optimized libc formatter on this once-per-frame path. Reverted before commit; do not retry a bounds-checked manual uptime formatter without a leaner design. | A2-1082 (HOST, `scripts/bench-tui-redraw.py` guard row) |
 | **Operand-unrolled `bulkio.s` copy loop** | HOST + EMU | The A2-1033 `_shape` hotspot is 3,267 single-page copies of 91–102 B average (the page-advance `inc` count equals the call count in all five windows). A ×4/×8 self-modified `lda/sta abs,x` unroll needs 16–32 extra operand stores (~64–128 cycles) and 8–16 operand increments per page, so the 12.25–12.75 cyc/B steady state is largely eaten by per-call patching: modeled ≈ 7–12% for the observed sizes (a regression below ~32 B), below the 15% bar. The 256-B LC page cannot hold even the ×4 body without relocating the pre-flip callers, and `LSEG2` is ABI-floor reserved. | A2-1057 (measured 15.0 cyc/B + ~177 cycles/call baseline with `scripts/bench-bulkio-copy.py`; A2-1033 `ranked`/`annotated` windows) |
+| **`base64` encode output buffering** | HOST | A2-1696 HOST a2emu65 with the real ministdio path (only `write`/`read` stubbed): encode+decode of a 512 B fixture ×16 rounds went 9,337,023 → 9,128,189 cyc (**−2.2%**, under the 15% bar) even though the guest `write()` count fell 320 → 80 and the 32 KiB stream stayed byte-identical. The per-character `putchar` is already cheap inside ministdio's 64-byte buffer and the base64 arithmetic dominates, so the design was reverted and no `base64.c` bytes changed. (Superseded in part by pattern #45/A2-1766, which kept the buffering and added 8-bit decomposition + decode table.) | A2-1696 (HOST, `scripts/bench-userland-cycles.py` with the then-patched `base64.c`; the patch was reverted, so the measurement is recorded in `reports/agent-9/evidence/A2-1696/README.md`) |
+| **`bsort` sort-algorithm replacement (custom quicksort / mergesorts / inlined compare)** | HOST | A2-1770 HOST a2emu65: SDK `qsort` + `memcmp` comparator beat every replacement on the matched workload — inlined-comparison quicksort **lost records** (pivot-slot swap bug; host-correct but mos-wrong variant also lost records via struct-copy idioms), bottom-up mergesort **+26.6% slower**, keyed mergesort (packed 4-byte prefix keys) **+42.3% slower** once correct, hand byte-loop comparator **−5.0% slower** (SDK `memcmp` is asm-tuned). All reverted; bsort keeps only the 512 B → 2 KiB read block (reads 144 → 48, cycles +1.2%). Do not retry sort replacement without new evidence; `df` was substituted per A2-1770. | A2-1770 (HOST, `scripts/bench-userland-cycles.py --tools bsort`) |
+
+| **`vmstat` formatter forced inlining (`always_inline` on the field renderers)** | HOST | A2-1783 HOST a2emu65: marking `vs_u`/`vs_ch` `always_inline` made the already-optimized vmstat row **29.2% slower** (3,963,766 → 5,120,507 cyc; code growth/register pressure on 65C02 -Oz outweighs call overhead at 16 fields/row). Reverted; vmstat has no further measured headroom at this workload (A2-1770 pattern #48 stands). | A2-1783 (HOST, `scripts/bench-userland-cycles.py --tools vmstat`) |
+| **`bsort` run-copy read + single-run streaming merge (no ≥15% headroom left)** | HOST | A2-1787 HOST a2emu65 ×2 vs `6c199a2d`: `bsort` 37,769,907 → 37,741,504 cyc (**−0.1%**, reads 48 → 48, writes 32 → 32, streams identical). The bench workload drives `readfd`+`qsort`+`emit` directly and never calls `merge()`, so (a) run-copy `readfd` (scan to next `\n`/`\r`/high-bit byte, `memcpy` the plain run) is bench-neutral on 6–28-byte lines — kept as principled-neutral with identical die points, and (b) the single-run streaming merge (records emitted straight from 512 B fetch blocks, block-straddling records carried + topped up) is **not measured by the harness at all** — host-verified correct only (incl. 1500-line multi-run and 200-byte straddle cases). Sort space remains exhausted per the A2-1770 row above; do not retry bsort micro-opts without a bench workload that drives `merge()`/`main()`. `iotop`/`netstat` substitution was considered and not taken: neither has a bench workload and both are dominated by SDK syscall stubs (`maux_syscall`/`maux_kstat_*`) plus ministdio fixed-text output, so no matched a2emu65 measurement exists to prove ≥15%. | A2-1787 (HOST, `scripts/bench-userland-cycles.py --base 6c199a2d --tools bsort`) |
+| **`hexdump` unchecked row stores / chunked `rb_s` / hex-pair table (post-A2-1763 space exhausted)** | HOST | A2-1795 HOST a2emu65 vs `7acd40f7`: (a) macro `rb_ch` + 128 B entry-headroom flush + chunked-`memcpy` `rb_s` measured **+0.9% slower** (4,096,364 → 4,134,015 cyc, writes **31 → 36** — the entry flush splits row accumulation earlier than the old flush-at-512, and `strlen`+`memcpy` per 2–4-char literal costs more than per-char stores); (b) hex-pair table alone in `rb_hexw(digits==2)` measured **−0.2%**. Both reverted; hexdump keeps its A2-1763 form (row builder, constant shifts) with no further measured headroom. Named substitutes `df`/`stat` were already buffered-formatted in A2-1770/A2-1775 (#48/#52). | A2-1795 (HOST, `scripts/bench-userland-cycles.py --base 7acd40f7 --tools hexdump`) |
+| **`du` memcpy path building (hoisted prefix length)** | HOST | A2-1795 HOST a2emu65 vs `7acd40f7`: hoisting the parent-prefix length out of the `readdir` loop and building child paths with `memcpy` (plus bounded `memcpy` in `print_total`) measured **−0.6%** (972,954 → 979,102 cyc, writes 96 → 96, streams identical) — on the bench fixture's short paths the `memcpy` call overhead exceeds the per-byte copy loop it replaces, and `lstat`/`readdir` stub traffic dominates the walk. Reverted; du keeps its A2-1766 form. | A2-1795 (HOST, `scripts/bench-userland-cycles.py --base 7acd40f7 --tools du`) |
+| **`dos33cp` extract micro-opts (pointer-walked T/S list, sequential-seek skip)** | HOST | A2-1797 HOST a2emu65 vs `b515d015`: kept win is the buffered `-l` list + single-pass `name_of` (**−11.2%**, 71,399,493 → 63,392,349 cyc, writes 2,160 → 1,624, reads 1,720 → 1,720, streams identical — below the 15% bar, disclosed). Two further variants measured worse and were reverted: pointer-walked T/S entries + sequential-sector seek-skip in `getsec` dropped the win to −9.1% (71,399,493 → 64,898,445 cyc; the bench lseek stub is cheap and the pointer walk did not help mos codegen). Extract is dominated by per-sector seek+read (256 B units, fragmented by design) and the fixture generator; do not retry extract micro-opts without a workload whose read stub is not the bottleneck. | A2-1797 (HOST, `scripts/bench-userland-cycles.py --base b515d015 --tools dos33cp`) |
 
 The A2-1033 `mx_cache_fetch` hotspot is a slot search. Cache hits return a
 pointer and misses refill through the block-read hooks. Neither path
@@ -123,6 +181,12 @@ against host expectations, and stack and softswitch state at exit.
 | 8x unroll of SmartPort/pipe legs on the unified build (A2-1231) | HOST | **Rejected (below the 15% bar, LC page breach):** `spblk.s` has no copy loop (the firmware fills the buffer); the 512 B kernel leg is `COPYOUT_ENTRY` calls of 254+254+4 and a pipe transfer is the `COPYIN`+`COPYOUT` pair, both already 4x. Assembled 8x clones of both routines (identical zp ABI, trampolines added where the wider body broke branch range) measured on `30ebfe0` at **+1.48% to +3.41%** per leg (512 B: COPYIN 6,872->6,770, COPYOUT 6,999->6,776 cyc; pipe pair 13,871->13,546, **+2.34%**) and **negative at 64 B** (patch overhead). `copyin8` is **252 B** against the 192 B `$E000` window / `$E0C0` socket-mailbox wall in `copyin.s`; `copyout8` is 261 B against the 175 B baseline. Baseline reproduce: pipe pair 1,837 / 3,421 / 6,574 cyc at 64/128/254 B, matching A2-1200. | `scripts/bench-p24-sp-pipe.py` · A2-1231 |
 | Stride-64 zero-page fill (A2-1200) | HOST | **Rejected (below bar):** four patched `stz abs,x` bases, X = 0..63: routine **1,997 cyc (14.40%)** against the shipped fill's 2,333; the `cpx #64` terminator costs more than the two extra lanes save. | A2-1200 (`scripts/bench-zero-page.py`) |
 | Stride-16 zero-page fill (A2-1200) | HOST | **Rejected (dominated):** sixteen patched bases: routine **1,926 cyc (17.45%)** — over the bar, but the 16-operand patch (~+346 B against stride-32's ~+170 B) loses to stride-32's **20.15%**, which is what landed. | A2-1200 (`scripts/bench-zero-page.py`) |
+| tr mode-specialized stream loops (A2-1816) | HOST | **Rejected (below the 15% bar):** hoisting the loop-invariant `dflag`/`sets[1]`/`sflag` checks out of the byte loop into five mode-specialized loops measured 1,530,830 → **1,473,927 cyc (+3.7%)** on the matched `tr` workload with byte-identical streams and 0 audit failures — a strict improvement, but the Proof-First rule retains only ≥15% cycle or ≥2× syscall wins, so it was reverted cleanly and this row records the shape. | A2-1816 (`scripts/bench-userland-cycles.py --tools tr`) |
+| Fusing the maux decode pass into the tr/cut/paste stream loops (A2-1816) | HOST | **Rejected on inspection (not built):** the mandated decode is a separate pass over each raw chunk; measured cost is 6.4–8.1% of the audited total (tr +124 cyc/B, cut +116, paste +127 per byte). Fusing it into the byte loops of the *specialized* form (above) can recover at most that pass cost minus the per-byte mask/branch it adds to every loop, i.e. <11% even in combination — under the bar. | A2-1816 (measured decode deltas + the specialization trial above) |
+| jq branchless ASCII scan before the decode rewrite (A2-1819) | HOST | **Rejected (measured regression):** a two-accumulator scan (`hi |= b; cr &= b^0x0D`) gating the decode rewrite measured 11,425,033 -> **11,697,668 cyc** on the extended `jq` workload -- **worse than the plain decode pass** (11,512,573, -0.8%): the scan's two shift/and accumulator updates per byte cost more on 65C02 than mask+compare+branch+store. Reverted. | A2-1819 (`scripts/bench-userland-cycles.py --tools jq`) |
+| hexdump/stat further core trials (A2-1819) | HOST | **Not retried (space already measured):** A2-1795 measured hexdump's post-A2-1763 candidates (unchecked row stores + chunked `rb_s` **+0.9% slower**; hex-pair table -0.2%) and stat's formatter was single-record buffered at A2-1775 (-64.2%); both tools' remains are row/store loops already at constant shifts and direct stores, so no >=15% or >=2x candidate exists without retrying dead ends. | A2-1795/A2-1775 rows; A2-1819 audit |
+| bc/seq/tree further core trials (A2-1822) | HOST | **Not retried (space already measured):** the three tools own prior rows (bc A2-1722 per-digit guard + `bc_div64` fast paths; seq A2-1696/A2-1763 pair-table/incremental digits; tree A2-1775 buffered per-line emission).  The measured import-vs-head deltas are +0.2%/-0.0%/-10.1% for bc/seq/tree, and the tree +10.1% is the connector fix (output intentionally changed), not an optimization; no >=15% or >=2x syscall candidate exists in the remaining loops. | A2-1722/A2-1696/A2-1763/A2-1775 rows; A2-1822 bench |
+| fsck inode-table cache + rewritten `fc_count_inode_zones` (dedicated `itab_buf`/`ind_buf`, then `zone_buf` variant) | HOST | **Rejected (stack gate):** +2,048 B ctx buffers → `check-tool-stack` FAIL (room 2,032 vs need 4,673); the buffer-free rewrite still grew `fc_count_inode_zones` 770 → 2,310 B of text → FAIL (room 3,802 vs need 4,622). Landed instead: key-only indirect caches inside `fc_zone_at` (#72), which keep the same read counts. | A2-1809 (HOST a2emu65 + `check-tool-stack.py`) |
 
 The generated bank cases assume a controlled caller and fixed buffers.
 Their timing includes the baseline parameter setup and candidate calls.
@@ -1135,6 +1199,297 @@ soft stack went 677 → 680 B (limit 800), and every ABI floor is unchanged.
 The retained state is the `a74d8213` 2-slot baseline plus this cache; the
 a76995ce 1-slot trade on the A2-1549 lineage is not part of it (and A2-1558
 measured that trade as a loss on 8/9 workloads).
+
+### A2-1696 userland cycle optimization: `seq` digits + output batching, `hexdump` row batching (HOST, agent-9) — RETAINED ×2
+
+`scripts/bench-userland-cycles.py` compiles the base commit's source and the
+working tree's with the same appended workload (a2emu65, `--halt-pc $0780`),
+keeps each tool's stdout path real (ministdio `putchar`/`fputs`) and replaces
+only `write`/`read` with stubs that capture the byte stream into a 32 KiB
+.bss buffer.  The whole stream and its length must match byte for byte; the
+`write` counter is the guest syscall count.  This is the honest form of the
+A2-1080 harness for I/O-heavy tools: a stub `putchar` would hide that
+`fputs(sep, stdout)` is one real `write()` per record, and a real maux
+`write()` costs far more than the stub call, so the cycle delta is a floor.
+
+| tool | workload (tool-owned code) | base cycles | final | Δ | guest writes | size |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| seq | `seq 1 100`, `seq -w 1 100`, `seq -s , 1 100` ×16 | 15,538,053 | 8,816,768 | **−43.3%** | 9,552 → 96 | 7,359 → 8,242 B |
+| hexdump | all 7 modes × 16-byte and 5-byte rows ×16 | 18,300,836 | 6,649,423 | **−63.7%** | 800 → 224 | 15,913 → 18,040 B |
+
+Both keep a byte-identical 32 KiB output stream (dump-compared) and pass
+`scripts/test-a21696-equivalence.sh` (191 host differential checks: base vs
+new gcc builds over the full argument/mode/fixture battery, the host
+coreutils `seq` oracle, and a hard-coded `hexdump -C` golden).
+`check-tool-stack.py` PASS (109 tools); `test-65c02-code.sh` PASS and
+`--built` ×2 PASS with 0 failures (the one warning is the pre-existing
+`w5100.drv` page advisory).
+
+**The digit microbenchmark.**  Isolated `uint16` digits of 1..100 in
+`a2emu65` (600k values): the classic `u % 10; u /= 10;` loop costs **1,295
+cycles/value**; two digits per `u / 100` + a 200-byte `"00".."99"` table
+costs **312 (4.2x)**.  The place-value 8/4/2/1 subtraction tables (`go_u`,
+A2-1083 pattern #29) were tried first and were *slower* than the division
+loop here (~600 cycles/number extra) because each place re-indexes four
+tables; the pair table does one division per two digits, so it wins without
+any 32-bit path change (values above `$FFFF` keep the same shape over
+`unsigned long`).
+
+**The batching wins.**  `seq` previously emitted one `putchar` per digit and
+`fputs(sep, stdout)` per number — and ministdio's `fputs` flushes the pending
+buffer and issues a `write()` (A2-1083 pattern #30), so a `seq 1 100` cost
+~100 syscalls plus a flush every 64 bytes.  A 256-byte tool-local buffer
+(`och`/`oflush`/`oputs`) drops that to one `write` per buffer.  `hexdump`
+called `printf` per 2-byte group and per byte with `putchar`/`fputs`
+scattered through the row; a 128-byte row builder with direct hex/octal/
+decimal emission (`rb_hexw`/`rb_oct`/`rb_dec`) and one `write` per row
+delivers the same bytes for −63.7%.
+
+**Rejected.**  The same buffering on `base64`'s encoder measured only −2.2%
+(the per-character `putchar` is cheap inside ministdio's buffer and the
+base64 math dominates); reverted, see the Rejected table.
+
+### A2-1816 — native `cut`/`paste`/`tr` ported to the cycle-opt line + fd>=3 decode/ASan audit (HOST, agent-9)
+
+The A2-1809 tip (`ccdf63b5`) has no `apps/maux/{cut,paste,tr}.c`: the only implementations in the
+tree are the sbase sources, and the sbase port set does not build them (exactly the A2-1716
+screening). The native replacements were built by A2-1757/A2-1771 on their own line (native-ports
+tip `30ee8ed6`, independently MAME-screened by A2-1784 but never packaged into the card TOOLS).
+This task ports the trio unchanged onto the A2-1809 line -- `MAUX_UNIX_APPS` and the playground
+card `TOOLS` list (the A2-1784 packaging gap) -- and re-audits it against the current SDK and the
+maux text contract, then attempts the Proof-First cycle bar.
+
+**Audit:** `scripts/test-a21816-tools.py` runs 116 cases per variant (plain host `cc` + 
+ASan/UBSan) against the `LC_ALL=C` coreutils oracle.  Inputs are either raw or maux-storage encoded
+(every byte | 0x80, LF -> CR); the oracle is GNU on the decode, so an undecoded read path fails.
+Coverage: flags (`-b/-c/-f/-d/-s/-n/-t/-cCds`), open/single/reverse ranges, tab/colon/csv/space/dash
+delimiters, class and repeat sets, escapes, empty and blank lines, no trailing newline, 1,024/2,049
+byte and 4 KiB lines, high-bit bytes, stdin + fd>=3 single/multi/mixed file operands, error paths
+and `-h`.  The clean import failed 18 checks; after the fixes the suite is **232 checks, 0
+failures** (plain + sanitizer), with no ASan/UBSan diagnostic in any case.
+
+**Fix 1 -- maux decode on raw reads (all three tools).**  A raw `read()` returns ProDOS storage
+bytes; each tool now masks 0x7F and maps CR -> LF per chunk, exactly as `rw.c` does for fds 0-2
+(A2-1782).  A `paste - -` and a `cut -f` on a file operand otherwise emit the raw high-bit/CR
+bytes.  Cost vs the import on the matched ASCII workload (decode is idempotent there): tr +8.1%,
+cut +7.1%, paste +6.4%; syscall counts unchanged.  Retained as a correctness gate.
+
+**Fix 2 -- `tr` string pairing.**  The port built the map by sweeping bytes 0..255 in *ascending*
+order, so `tr 'a\tb' XYZ` mapped `a`/TAB/`b` as Y/X/Z instead of X/Y/Z by written order, and
+`set_add` dropped duplicate characters so `tr aa xy` mapped `a`->`x` (GNU: last pairing wins,
+`y`).  The expansion list now keeps order and duplicates; the map pairs `s1.v[k]` with
+`s2.v[k]` (padded last, `-t` truncates); the complement path still scans ascending.  `[c*]` in
+string1 now errors as GNU does (the unbounded form cannot appear there; `[c*n]` is unchanged).
+`SETMAX` 256 -> 1,024 so long class/repeat expansions pair correctly (main frame 2,575 B, room
+27,818 B).
+
+**Fix 3 -- `cut` empty-line UB.**  A blank line returns `len == 0` with `line` still NULL; the
+port called `memchr(NULL, delim, 0)` (nominal UB; UBSan flags it).  Guarded to `len ? ... : NULL`.
+
+**Proof-First trials (all below the bar, reverted).**  Mode-specialized `tr` stream loops: +3.7%
+(1,530,830 -> 1,473,927 cyc, streams identical).  Fused decode: bounded by the 6.4-8.1% separate
+pass, so <11% combined -- rejected on inspection.  No >=15% cycle or >=2x syscall win exists in
+these three already table-driven byte loops; both rows are in the Rejected table.
+
+**Measurements (this line, `a2emu65` x2, `output=same`).**  Import `3b814817` vs audited head:
+
+| tool | import cyc | audited cyc | delta | writes | reads | bin |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| tr | 1,416,172 | 1,530,830 | +8.1% (decode gate) | 2 | 3 | 15,462 B |
+| cut | 1,647,435 | 1,763,607 | +7.1% (decode gate) | 1 | 4 | 21,754 B |
+| paste | 1,992,359 | 2,119,488 | +6.4% (decode gate) | 2 | 6 | 17,373 B |
+
+vs sbase (captured by A2-1757/A2-1771 on the native-ports line, Proven rows 75-77): tr -82.3%,
+cut -40.2%, paste -59.2%, byte-identical.  `check-tool-stack.py` PASS (3 tools; tr main frame
+2,575 B in room 27,818); `test-65c02-code.sh --built` PASS with the one pre-existing `w5100.drv`
+warning; 0 `os/` bytes.  The tools are staged in `/bin` by the card `TOOLS` list now, so a guest
+image rebuild picks them up.
+
+### A2-1819 -- hexdump / jq / stat re-audit: fd>=3 decode + skip-past-EOF offset parity (HOST, agent-9)
+
+A Proof-First re-audit of three already-optimized tools (hexdump A2-1696/A2-1763, jq A2-1770/A2-1785, stat A2-1775) with host oracles instead of base-vs-head only: /usr/bin/hexdump for the binary tool, jq 1.6 for the documented single-document filter subset, GNU `stat -c` for the shared specifiers. `scripts/test-a21819-tools.py` runs 134 cases (plain + ASan/UBSan) = **268 checks, 0 failures x2**; the import failed 9.
+
+**Fix 1 -- jq fd>=3/raw-read decode.** `read_all` copied `read()` bytes into the parser untouched, so every guest file operand and encoded stdin (`b4..8d` storage) was rejected as a parse error. It now decodes each chunk like `rw.c` does for fds 0-2 (A2-1782). The existing bench drove `run_one()` directly and could not see it, so the workload gained one `read_all()`-driven round: measured cost **-0.8%** (11,425,033 -> 11,512,573 cyc, `output=same`), i.e. ~27 cyc/byte of input, retained as a correctness gate. The A2-1785 raw-I/O fix had kept the tool's `.bss`/link budget; the decode adds 32 B (28,820 -> 28,852).
+
+**Fix 2 -- hexdump trailing-offset parity.** Host hexdump prints the final offset even when `-s` consumed the whole input (`-s 100` on 17 B -> `0000011`), and prints nothing when the dump is disabled by `-n 0`; the tool gated on `off > skip_off` and printed nothing in both cases. The tail now gates on "any byte consumed and `max_len != 0`" -- byte-identical to host on the `-s`/`-n` combination matrix.
+
+**Findings closed with no action:** truncating reads (no short-read loop bug); 4096/4097 input boundary; deep-nesting/malformed JSON errors; `-c %b` (ProDOS 512-byte blocks, documented divergence); duplicate keys and exponent lexemes (documented jq-lite contracts, pinned golden); object `.[]` (documented subset); long-name `stat -c` flush path; unknown format specifiers pass through verbatim.
+
+**Optimization trials: none retained (bar 15%).** The jq ASCII-scan trial regressed vs the plain decode (-2.4% vs base, +1.6% vs the fix); hexdump/stat cores were not retried (A2-1795/A2-1775 measured that space). No syscall headroom either: hexdump 31 writes / 15,408 B, jq 96 writes, stat 80 writes are already one write per record/buffer.
+
+**Measurements (this line, a2emu65 x2, output=same).** Import `20a0a1db` vs audited head:
+
+| tool | import cyc | audited cyc | delta | writes | ret | bin |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| hexdump | 4,096,364 | 4,096,364 | +0.0% (tail flag) | 31 | 16 | 17,162 B |
+| jq | 11,425,033 | 11,512,573 | +0.8% (decode gate) | 96 | 10 | 28,852 B |
+| stat | 2,143,070 | 2,143,070 | +0.0% (unchanged) | 80 | 7,153 | 16,279 B |
+
+`check-tool-stack` PASS x2 (8 tools; jq frame 569 in room 7,282 -- the tightest, so watch it); `test-65c02-code.sh --built` PASS x2; 0 `os/` bytes.
+
+### A2-1822 -- bc raw-I/O conversion + tree connector fix (HOST, agent-9)
+
+Re-audit of three already-optimized tools with host oracles: /usr/bin/bc (compatible subset; documented divergences golden-pinned), /usr/bin/seq, and a transformed `tree --charset=ascii --sort=none -a` (body compared, summary recomposed for the maux convention: directories exclude the root, "files" plural).  `scripts/test-a21822-tools.py`: 90 cases x plain + ASan/UBSan = **180 checks, 0 failures x2**; the import fails 10 (2 bc decode + 1 NUL + 7 tree connectors).
+
+**Fix 1 -- bc raw fd input + decode (the fd>=3 bug).**  `bc file` went through `fopen`/`fgets`; rw.c decodes text for fds 0-2 only, so a card text file reached the parser as ProDOS storage bytes (and `fopen` was the A2-1744 heap class).  `run_fd`/`rd_getc` now read by chunk and decode each (mask 0x7F, 0x8D/0x0D -> LF), with fgets' line-cap semantics preserved; diagnostics moved to `tinyfmt`, dropping stdio entirely: `bc.bin` **35,751 -> 26,686 B (-25.4%)**, stack room 8,684 -> 17,994 B.  The NUL-byte behavior changes with the fix (the old `strchr` on a NUL-carrying line reported a spurious "line too long"; the tool now evaluates the pre-NUL statement) -- golden-pinned.
+
+**Fix 2 -- tree connectors.**  `tr_walk` peeked the raw next `readdir` entry to decide `last`, counting `.`/`..`; per-directory hash order meant a last real child printed `|--` whenever a dot entry followed it (nested levels always did).  The walk now skips dot entries before deciding, matching `tree --charset=ascii` at every level.  Side effect measured: **+10.1%** cycles (1,545,267 -> 1,389,042) with the intended stream change.
+
+**seq:** no finding; all supported forms match GNU (including `-w -1 3` and empty separators) and the divergent diagnostics are golden-pinned (zero increment, non-integer args, usage).
+
+**Optimization trials: none retained (bar 15%).**  The remaining core loops are already at the A2-1696/A2-1722/A2-1775 shapes; the Rejected row records the screen.  bc's measured core delta is +0.2% (the workload drives `run_line`, not the I/O path) and seq's is 0.0%.
+
+**Measurements (this line, a2emu65 x2).**  Import `9d93d3db` vs audited head:
+
+| tool | import cyc | audited cyc | delta | writes | bin |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| bc | 7,905,856 | 7,922,029 | +0.2% (core-only window) | 320 | 26,686 B (-25.4%) |
+| seq | 9,647,576 | 9,647,576 | +0.0% (unchanged) | 112 | 10,555 B |
+| tree | 1,545,267 | 1,389,042 | **-10.1%** (fix changes output) | 16 | 11,983 B |
+
+`check-tool-stack` PASS x2 (11 tools; bc frame 651 in room 17,994); `test-65c02-code.sh --built` PASS x2 (0 failures, 1 pre-existing `w5100.drv` warning); 0 `os/` bytes.
+
+## A2-1835 (2026-12-18) -- the SDK `readdir()` single-slot trap (HOST + EMU)
+
+`A2-1826` rejected the then-tip solely because `apps/maux/tree.c` held a `struct dirent *`
+across the lookahead `readdir()` added by the A2-1822 connector fix.  `sdk/maux/common/dir.c`
+returns **one per-DIR slot** (`&d->ent.p`) from every call -- the previous pointer's bytes are
+overwritten -- while glibc returns a distinct buffer per entry, so the host differential
+(`scripts/test-a21822-tools.py`) stayed green.  On guest the listing shifted by one entry and
+duplicated the last (`tree /bin`: `basename` missing, `reboot` twice with 212 unique of 212).
+
+**Rule:** copy `d_name`/`d_type` out of the struct **before** the next `readdir()` on the same
+DIR; never keep two live `struct dirent *` from one DIR.  A lookahead that advances the
+iterator must carry only the *fact* of the next entry (or a copied name), not the pointer.
+The four call sites that recurse (`tar`, `du`, `deluser`, `cpx`-style tests) are safe because
+the recursion opens a **different** DIR, and every non-tree caller uses the entry before the
+next call; the A2-1835 audit found no other instance.
+
+**Test shape:** `apps/maux/tree_readdir_host_test.c` links the real `tree.c` against a mock
+`opendir/readdir/closedir` whose `readdir` returns one shared per-DIR `struct dirent`, with a
+`dots` mode for both POSIX-style and ProDOS-style listings;
+`scripts/test-a21835-tree-readdir.sh` builds it plain and under ASan/UBSan and also builds the
+pre-fix revision, requiring the mock run to **mismatch** (reproduction) and the fixed run to
+match.  `A2-1835` MAME smoke: `/bin/tree` staged over a workstation card walked `/bin`
+(212 entries) and matched `a2minix ls /bin` exactly, while the base binary staged as
+`/root/tree-base` shifted/duplicated -- one `-nothrottle` boot, `scorecard.txt` 0 failed.
+
+**Staging note:** direct-workstation binaries carry their load address in **gid** (2048 =
+`$0800`, `a2minix populate --exec-aux '$0800'`); a plain `a2minix put --mode 0755` leaves
+gid 0 and the loader refuses the file (msh rc 126).
+
+### A2-1841 — lsx multi-column default + fast-stat listing (HOST + EMU, agent-9)
+
+Owner P1 `P1-LS-MULTICOL-FAST-STAT`, off `cb37ef38` (A2-1835 tip; carry A2-1637/A2-1775).
+The brief says `apps/maux/ls.c`; no such file has ever existed on any ref -- the shipped
+POSIX lister is `apps/maux/lsx.c` (named `lsx` so it never shadows the native `ls`), and that
+is the file this task changed (`git log --all -- apps/maux/ls.c` is empty).
+
+**Multi-column default.**  A plain listing is column-major multi-column when stdout is a
+terminal (unless `-l`/`-1`); `-C` forces it on a pipe and `-1`/`-C` are last-wins.
+`$COLUMNS` (80 default, strict digits, zero/garbage/overflow fall back, above 255 clamps)
+sets the width.  `lsx_cols` picks the largest column count whose `ceil(n/cols)` grid fits in
+the width; the renderer must use that **same** grid.  The first draft searched rows upward
+and returned only `cols`, so the caller re-derived a different row count -- a 5-column layout
+chosen at 7 rows was rendered at 6 rows, which silently dropped cells and printed huge pads.
+The fix iterates columns downward (the reference shape) and both sides derive
+`rows = ceil(n/cols)`.  Widths never count ANSI SGR escapes, so `--color=always` keeps the
+same columns as `--color=never`; a single overlong name still occupies its own line.
+
+**Fast stat.**  `readdir` already returns `d_type` (and, on ProDOS, `d_ptype`) for every
+entry, so a plain listing needs no `lstat` at all: the color class comes from the dirent
+(`DT_DIR` -> dir, `$06`/`$FF` ptype -> executable, `DT_LNK` -> symlink) and `-R` decides
+recursion from the same kind.  `-l`/`-i` keep their exact one-stat-per-entry metadata, and a
+`DT_UNKNOWN` (host filesystems) costs one fallback stat only when color or `-R` needs it.
+`-i` in multi-column mode reuses the same stat pass and stores the inode in the cell.
+The 512 B output buffer no longer flushes per entry: a 168-entry directory leaves in about
+four `write()` calls.
+
+**Verification.**  `scripts/test-a21841-lsx.py` (wired into `scripts/test-host-scripts.sh`)
+builds the head tool, the base tool from `cb37ef38`, an ASan/UBSan build and an
+`lstat`-counting build (`-DLSX_LSTAT=...`), then runs **200 checks** (x2): base/head byte
+parity for every one-per-line mode, column-assignment parity with the host coreutils `ls -C`
+oracle (uutils coreutils 0.10.0 here; recorded in the report) across six fixtures and twelve
+widths, tty-vs-pipe via a pty, `$COLUMNS` edge values, color-width invariants, and the exact
+lstat counts (plain/`-1`/`-C`/`-R` = 0; `-l`/`-i` = one per entry).  `lsx_host_test.c` gained
+the `lsx_cols`/`lsx_parse_width`/`lsx_sort_cells`/`-C` unit cases.
+
+**Caveat (host test builds only).**  glibc's `struct dirent` has no ProDOS `d_ptype`, so a
+host fast path cannot see the exec bit and colors executables as plain files; the guest uses
+the exact mapping `stat.c` uses for `S_IXUSR`.  The differential suite's color assertions are
+width/parity based for that reason.
+
+**Gates.**  `check-tool-stack` PASS x2 (lsx frame 112 B, room 3,641 B); `test-65c02-code.sh
+--built` PASS x2; `check-cli-help.py` PASS; bench x2 byte-identical; `git diff --stat
+cb37ef38 -- os/` empty.  `lsx.bin` 26,309 B.
+
+| vmstat further micro-trials (A2-1851) | HOST | **Not attempted after the retained win:** the post-change profile of the fixture workload is `vs_u` 29.4% (16-bit divmod already), `vs_ch` 15.0% (now always_inline), harness `__bss_size`/`__memset` 16.6% and stub `memcpy` 7.7%; the tool-side remainder is the 32-bit path for the two counter fields above 0xFFFF, which needs a 3-digit pair table to move -- below the bar once the harness overhead is subtracted. | A2-1851 profile |
+
+### A2-1851 — cut/paste bulk readers ported + vmstat 16-bit audit (HOST + EMU, agent-9)
+
+Proof-first audit off `5bba68de` (A2-1841 tip).  Two of the three tools had a **proven sibling-line
+win not present on this line**: A2-1833's cut bulk `read_line` (-17.2%) and A2-1837's paste reader
+(-17.5%) live on branches that do not descend from A2-1816's chain, and the A2-1844 16-bit
+`cap * 2` wrap fix lived on a third branch.  `git merge-base --is-ancestor` plus
+`git log --all -- apps/maux/<tool>.c` identified the state per file; the ports landed as the
+sibling sources (the reader blocks were the only diff vs this base) and the ports' own
+`line_room` 0x8000 guard covers the A2-1844 wrap class.
+
+**vmstat** needed real work.  Its bench workload was doing the 32-bit arithmetic itself
+(`v_tick * 30`, `v_tick / 3`), so the profile attributed ~58% to `__udivsi3`/`__mulsi3` that
+mostly was not vmstat; the workload now serves fixed snapshots.  The remaining profile drove the
+changes: 16-bit divmod digits for values below 0x10000, `% 100` instead of the `q * 100UL`
+multiply, `<< 6` for the four `* 64UL` KiB fields, `always_inline` on `vs_ch`, a 192-byte
+bounded row builder, an overflow-free percentage helper, strict `delay`/`count` parsing into
+32-bit unsigned (atoi silently read garbage as 0 and `(unsigned)` wrapped >65535), a usage/help
+path, and tinyfmt diagnostics replacing the last stdio pull-in (15,337 -> 14,042 B).  Bench
+-41.5%; `output=same` x2.
+
+**Tests.**  `scripts/test-a21851-tools.py` ports the A2-1844 cut/paste corpus (73 cases: ranges,
+delimiters, `-s`/`-n`, chunk boundaries, >32 KiB lines, encoded stdin and fd>=3 operands, error
+paths, `-h`) and adds 13 vmstat cases against a generated kstat/pstat/sleep harness (basic,
+zero-dt, huge 10-digit counters and >4e9-tick percentages, kstat failure, no-count, invalid
+delay/count, help).  **172 checks, 0 failures x2** (plain + ASan/UBSan), wired into
+`scripts/test-host-scripts.sh`.
+
+**Gates.**  `check-tool-stack` PASS x2 (rooms: cut 20,262 B, paste 17,619 B,
+vmstat 32,124 B); `test-65c02-code.sh --built` PASS x2; `check-cli-help` PASS
+(vmstat now participates); bench x2 byte-identical; `git diff --stat 5bba68de HEAD -- os/`
+empty.  Bins: cut 22,076 / paste 18,172 / vmstat 14,042 B.
+
+### A2-1857 — recursion-safe lsx -R slices (A2-1841 follow-up, HOST + EMU, agent-9)
+
+Agent 6's A2-1856 qualification rejected `70e2ffb0` for a reproducible guest regression:
+`lsx -R /root/ldir` returned rc 1 (`cannot open '/root/ldir/sfile2'`) and never recursed the
+sibling `zdir`, while the `cb37ef38` base recursed both.  Cause: A2-1841 sorted a global
+`cells[]` of **pointers into the shared global `names[]`** and drove recursion from it, so a
+nested `list_dir` overwrote the outer level's pending names (and stale kinds).  A 2-entry
+subdirectory could turn a later sibling into a stale name; a many-entry subdirectory silently
+dropped later siblings in the base too (both shared the single global).
+
+**Fix.**  `list_dir(path, depth, base)` takes the **absolute slot** of this level's names,
+writes through `lsx_add_name(names, &next, ...)` (so the existing `LSX_MAX_ENTRIES` check bounds
+the whole chain), and hands nested calls `next` -- the slot after its own names.  A child can
+never touch a name an outer level reads after the call returns.  A flat listing still gets all
+256 slots; only the active recursion chain (depth < 4) shares the budget.  The first variant
+(`base + count` with a local count) cost **1.9%** of the A2-1841 head (18.51M vs 18.16M); the
+absolute-slot form measures **27,847,251 -> 18,175,262 (+34.7%, output=same**, writes 2848->64,
+lstat 2688->0), preserving the win.
+
+**Regression coverage.**  `test-a21841-lsx.py` gained head-only exact expected output for three
+nested fixtures -- `rdir` (the A2-1856 guest shape), `rdir2` (a 20-entry nested sub, more than
+the whole outer directory) and `deep` (multi-level nesting with a trailing sibling) -- plus the
+same runs under ASan/UBSan: 206 checks x2, 0 failures.  The last two are deterministic whatever
+the host readdir order; on the unfixed source the suite reports 4 failures.  On the guest the
+harness `test-a21857-lsx-mame.sh` showed head == base == exact ldir transcript and head exact on
+ldir2 while the base still drops `zdir` (the shared bug).
+
+**Lessons.**  A base/head parity test cannot see a bug the base also has; a head-only expected
+output is the tool for a shared-global recursion bug.  A recursion-safe store does not need
+per-depth copies -- an absolute slot plus one bounded global array is enough, and keeping the
+existing bound check inside the collector avoids per-entry arithmetic.  The bench workload TU is
+appended to both sides, so an ABI change needs a switch (`NEW_FLAGS`/`-DA2_LSX_SLICES` here),
+not a product-source marker.
 
 ## Maintenance Rule
 - Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).

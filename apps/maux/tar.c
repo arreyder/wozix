@@ -28,7 +28,7 @@ static int write_full(int fd, const void *buf, size_t n)
 {
     const unsigned char *p = (const unsigned char *)buf;
     while (n > 0) {
-        unsigned chunk = n > 512 ? 512U : (unsigned)n;
+        unsigned chunk = (unsigned)n;
         int w = write(fd, p, chunk);
         if (w <= 0)
             return -1;
@@ -42,8 +42,10 @@ static int read_full(int fd, void *buf, size_t n)
 {
     unsigned char *p = (unsigned char *)buf;
     size_t got = 0;
+    /* A2-1809: no artificial 512-byte cap -- callers bound n by their
+     * buffer (headers 512, data chunks 4096 into tar_blk). */
     while (got < n) {
-        unsigned chunk = (n - got) > 512 ? 512U : (unsigned)(n - got);
+        unsigned chunk = (unsigned)(n - got);
         int r = read(fd, p + got, chunk);
         if (r < 0)
             return -1;
@@ -145,7 +147,7 @@ static int fill_header(unsigned char *hdr, const char *name, int isdir,
 
 /* Shared non-overlapping I/O buffers in BSS (keeps software stack HWM well
  * below maux's 2,048 B stack reserve, even during recursive directory archiving). */
-static unsigned char tar_blk[512];
+static unsigned char tar_blk[4096];
 static unsigned char tar_hdr[512];
 static char tar_name[256];
 
@@ -385,23 +387,32 @@ static int read_archive(int infd, int extract, char **want, int nwant)
         }
 
         rem = size;
-        while (rem > 0) {
-            unsigned take = rem > 512 ? 512U : (unsigned)rem;
-            n = read_full(infd, blk, 512);
-            if (n < 512) {
-                fprintf(stderr, "tar: unexpected EOF\n");
-                if (outfd >= 0) close(outfd);
-                return 1;
-            }
-            if (outfd >= 0) {
-                if (write_full(outfd, blk, take) < 0) {
-                    fprintf(stderr, "tar: write %s: %s\n", name, strerror(errno));
-                    ret = 1;
-                    close(outfd);
-                    outfd = -1;
+        {
+            /* A2-1809: move data in 4 KiB chunks over the padded member
+             * size instead of one 512-byte block per read/write call.
+             * The padded tail (in `left` only) is read and discarded,
+             * never written. */
+            unsigned long left = size + ((512UL - (size & 511UL)) & 511UL);
+            while (left > 0) {
+                unsigned chunk = left > 4096UL ? 4096U : (unsigned)left;
+                unsigned take = rem > chunk ? chunk : (unsigned)rem;
+                n = read_full(infd, blk, chunk);
+                if (n < (int)chunk) {
+                    fprintf(stderr, "tar: unexpected EOF\n");
+                    if (outfd >= 0) close(outfd);
+                    return 1;
                 }
+                if (outfd >= 0 && take > 0) {
+                    if (write_full(outfd, blk, take) < 0) {
+                        fprintf(stderr, "tar: write %s: %s\n", name, strerror(errno));
+                        ret = 1;
+                        close(outfd);
+                        outfd = -1;
+                    }
+                }
+                rem -= take;
+                left -= chunk;
             }
-            rem -= take;
         }
         if (outfd >= 0)
             close(outfd);

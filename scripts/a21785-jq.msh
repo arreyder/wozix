@@ -1,0 +1,33 @@
+# A2-1785 MAME smoke: jq's raw-I/O path on the A2-1775 workstation card.
+# The A2-1781 blocker was that jq.bin could not even link (stdio's pull-in
+# overflowed the ram region); this script runs the file path that stdio
+# broke (`jq FILTER FILE` printed "jq: bad value", A2-1643) plus the error
+# branches, then the A2-1781 subjects stat/lsx/tree.  Keep it small: msh on
+# this line slurps the whole script into one allocation.
+S=/root/a21785-s
+true > $S
+jq -c . /root/a21785.json > /root/a21785-file 2>&1
+echo JF=$? >> $S
+jq -c .a[1] /root/a21785.json > /root/a21785-filt 2>&1
+echo JQ=$? >> $S
+jq -c . < /root/a21785.json > /root/a21785-stdin 2>&1
+echo JP=$? >> $S
+jq -c . /root/a21785-missing > /root/a21785-miss 2>&1
+echo JM=$? >> $S
+jq -c . /root/a21785-empty > /root/a21785-emptyout 2>&1
+echo JE=$? >> $S
+jq -c .bad.. /root/a21785.json > /root/a21785-badf 2>&1
+echo JB=$? >> $S
+jq -c . /root/a21785-big > /root/a21785-bigout 2>&1
+echo JT=$? >> $S
+jq -h > /root/a21785-h 2>&1
+echo JH=$? >> $S
+stat /root/a21785.json > /root/a21785-stat 2>&1
+echo ST=$? >> $S
+lsx /root > /root/a21785-lsx 2>&1
+echo LX=$? >> $S
+tree /root > /root/a21785-tree 2>&1
+echo TR=$? >> $S
+echo A21785-DONE > /root/a21785-done
+sync
+bye

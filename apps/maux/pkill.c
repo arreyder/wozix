@@ -83,8 +83,22 @@ int main(int argc, char **argv)
             continue;
         if (maux_pstat_cmd((unsigned char)i, cmd, sizeof cmd) < 0)
             continue;
-        pg_name(cmd, name, sizeof name);
-        if (pg_match(fflag ? cmd : name, pat, xflag)) {
+        /* A2-1809 (mirrors the A2-1792 pgrep gate): the name is a
+         * substring of the command line, so strstr(cmd, pat) gates the
+         * pg_name extraction + match; in -f mode the name is never
+         * extracted. Sound under -x too: name == pat implies the
+         * pattern occurs in cmd. */
+        if (fflag) {
+            if (!pg_match(cmd, pat, xflag))
+                continue;
+        } else {
+            if (!strstr(cmd, pat))
+                continue;
+            pg_name(cmd, name, sizeof name);
+            if (!pg_match(name, pat, xflag))
+                continue;
+        }
+        {
             if (kill(st.pid, sig) == 0) {
                 hits++;
             } else {

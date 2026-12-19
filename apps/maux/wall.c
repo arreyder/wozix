@@ -31,19 +31,29 @@ static int alive(unsigned char pid)
            s.state != MAUX_PCB_ZOMBIE;
 }
 
-static int send_to(const char *line, const char *buf, int n)
+/* A2-1792: header+body go out in ONE open/write/close (was two of
+ * each per terminal).  Success semantics match the old
+ * `!send_to(head) && !send_to(body)` pair: counted iff the whole
+ * combined buffer was written. */
+static int send_both(const char *line, const char *head, int hn,
+                     const char *body, int bn)
 {
+    static char both[512];
     char path[16];
     int fd, put;
 
+    if (hn + bn > (int)sizeof both)
+        return -1;
+    memcpy(both, head, (unsigned)hn);
+    memcpy(both + hn, body, (unsigned)bn);
     strcpy(path, "/dev/");
     strncat(path, line, 9);
     fd = open(path, O_WRONLY);
     if (fd < 0)
         return -1;
-    put = (int)write(fd, buf, (unsigned)n);
+    put = (int)write(fd, both, (unsigned)(hn + bn));
     close(fd);
-    return put == n ? 0 : -1;
+    return put == hn + bn ? 0 : -1;
 }
 
 int main(int argc, char **argv)
@@ -72,12 +82,14 @@ int main(int argc, char **argv)
         len += k;
     }
     if (argc == 1) {                    /* standard input, to end of file */
+        /* A2-1792: block reads (was one read() syscall per byte) */
         while (len < (int)sizeof body - 3) {
-            int got = (int)read(0, body + len, 1);
+            int got = (int)read(0, body + len,
+                                (unsigned)((int)sizeof body - 3 - len));
 
-            if (got != 1)
+            if (got <= 0)
                 break;
-            len++;
+            len += got;
         }
     }
     {   /* the message as terminal lines: its newlines are line ends */
@@ -104,7 +116,7 @@ int main(int argc, char **argv)
         if (!alive(u[i].pid) || !msg_line_ok(u[i].line) ||
             !msg_allowed(u[i].nomsg, root))
             continue;
-        if (!send_to(u[i].line, head, hlen) && !send_to(u[i].line, body, len))
+        if (!send_both(u[i].line, head, hlen, body, len))
             sent++;
     }
     for (k = 1; k <= 4; k++) {          /* the consoles no session is on */
@@ -115,7 +127,7 @@ int main(int argc, char **argv)
         for (i = 0; i < n; i++)
             if (!strcmp(u[i].line, name) && alive(u[i].pid))
                 covered = 1;
-        if (!covered && !send_to(name, head, hlen) && !send_to(name, body, len))
+        if (!covered && !send_both(name, head, hlen, body, len))
             sent++;
     }
     return sent ? 0 : 1;

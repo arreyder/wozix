@@ -25,12 +25,59 @@ static char path_pool[DU_MAX_DEPTH][DU_PATH_LEN];
 static struct du_opts opts;
 static int rc;
 
+/* A2-1766: one formatted line, one write().  tinyfmt's tf_u32 issued a
+ * 1-byte write() per digit and tf_puts/tf_putc two more, so every printed
+ * entry cost ~10 guest writes; the line is now assembled in a static
+ * buffer (pair-table digits, pattern #40 family) and written once. */
+static const char du_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char du_line[224];
+
 static void print_total(unsigned long kb, const char *path)
 {
-    tf_u32(1, kb);
-    tf_putc(1, '\t');
-    tf_puts(1, path);
-    tf_nl(1);
+    char dig[20];
+    int nd = 0, n = 0;
+    unsigned long v = kb;
+    if (v == 0) {
+        dig[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            dig[nd++] = du_dec2[r * 2 + 1];
+            dig[nd++] = du_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            dig[nd++] = du_dec2[r * 2 + 1];
+            dig[nd++] = du_dec2[r * 2];
+        } else {
+            dig[nd++] = (char)('0' + (int)v);
+        }
+    }
+    while (nd > 0)
+        du_line[n++] = dig[--nd];
+    du_line[n++] = '\t';
+    while (*path && n < (int)sizeof du_line - 2)
+        du_line[n++] = *path++;
+    if (*path) {   /* over-long argv path: flush prefix, slow tail */
+        if (write(1, du_line, (unsigned)n) < 0) {}
+        tf_puts(1, path);
+        tf_nl(1);
+        return;
+    }
+    du_line[n++] = '\n';
+    if (write(1, du_line, (unsigned)n) < 0) {}
 }
 
 static unsigned long du_walk(const char *path, int depth, int is_arg)

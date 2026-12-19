@@ -13,14 +13,122 @@
 
 #include "free_core.h"
 
+/* A2-1779: whole report rendered into one static buffer, one write().
+ * The printf("%10lu") per field re-parsed its format per number and
+ * ministdio flushed per call; fields now render with pair-table
+ * digits at the same width 10. */
+static const char fr_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char fr_buf[512];
+static unsigned fr_len;
+
+static void fr_ch(char c)
+{
+    if (fr_len == sizeof fr_buf) {
+        if (write(1, fr_buf, fr_len) < 0) {}
+        fr_len = 0;
+    }
+    fr_buf[fr_len++] = c;
+}
+
+static void fr_str(const char *s)
+{
+    while (*s)
+        fr_ch(*s++);
+}
+
+static void fr_u(unsigned long v)   /* right-aligned in width 10 */
+{
+    char d[20];
+    int nd = 0, pad;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            d[nd++] = fr_dec2[r * 2 + 1];
+            d[nd++] = fr_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            d[nd++] = fr_dec2[r * 2 + 1];
+            d[nd++] = fr_dec2[r * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)v);
+        }
+    }
+    pad = 10 - nd;
+    while (pad-- > 0)
+        fr_ch(' ');
+    while (nd > 0)
+        fr_ch(d[--nd]);
+}
+
+/* right-aligned string in width 10 (printf %10s) */
+static void fr_u_str(const char *s)
+{
+    unsigned n = (unsigned)strlen(s);
+    while (n < 10) {
+        fr_ch(' ');
+        ++n;
+    }
+    fr_str(s);
+}
+
+/* plain unsigned decimal, no padding (printf %u) */
+static void fr_u_plain(unsigned long v)
+{
+    char d[20];
+    int nd = 0;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            d[nd++] = fr_dec2[r * 2 + 1];
+            d[nd++] = fr_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            d[nd++] = fr_dec2[r * 2 + 1];
+            d[nd++] = fr_dec2[r * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)v);
+        }
+    }
+    while (nd > 0)
+        fr_ch(d[--nd]);
+}
+
+static void fr_flush(void)
+{
+    if (fr_len) {
+        if (write(1, fr_buf, fr_len) < 0) {}
+        fr_len = 0;
+    }
+}
+
 static void print_val(unsigned long kb, char unit)
 {
     if (unit == 'b')
-        printf("%10lu", kb * 1024UL);
+        fr_u(kb * 1024UL);
     else if (unit == 'm')
-        printf("%10lu", kb / 1024UL);
+        fr_u(kb / 1024UL);
     else
-        printf("%10lu", kb);
+        fr_u(kb);
 }
 
 int main(int argc, char *argv[])
@@ -63,8 +171,14 @@ int main(int argc, char *argv[])
     pool_free = ks.pool_free;
     pool_used = (pool_total > pool_free) ? (pool_total - pool_free) : 0;
 
-    printf("              %10s %10s %10s %10s %10s\n",
-           "total", "used", "free", "cached", "available");
+    fr_len = 0;
+    fr_str("              ");
+    fr_u_str("total"); fr_ch(' ');
+    fr_u_str("used"); fr_ch(' ');
+    fr_u_str("free"); fr_ch(' ');
+    fr_u_str("cached"); fr_ch(' ');
+    fr_u_str("available");
+    fr_ch('\n');
 
     tot_kb = (unsigned long)proc_total * 64UL;
     used_kb = (unsigned long)proc_used * 64UL;
@@ -72,25 +186,40 @@ int main(int argc, char *argv[])
     lazy_kb = (unsigned long)proc_lazy * 64UL;
     avail_kb = free_kb + lazy_kb;
 
-    fputs("ProcBanks:", stdout);
-    print_val(tot_kb, unit);  putchar(' ');
-    print_val(used_kb, unit); putchar(' ');
-    print_val(free_kb, unit); putchar(' ');
-    print_val(lazy_kb, unit); putchar(' ');
+    fr_str("ProcBanks:");
+    print_val(tot_kb, unit);  fr_ch(' ');
+    print_val(used_kb, unit); fr_ch(' ');
+    print_val(free_kb, unit); fr_ch(' ');
+    print_val(lazy_kb, unit); fr_ch(' ');
     print_val(avail_kb, unit);
-    printf("  (%u/%u banks)\n", proc_used, proc_total);
+    fr_str("  (");
+    fr_u_plain(proc_used);
+    fr_ch('/');
+    fr_u_plain(proc_total);
+    fr_str(" banks)\n");
 
-    fputs("DataPool: ", stdout);
-    print_val((unsigned long)pool_total * 64UL, unit); putchar(' ');
-    print_val((unsigned long)pool_used * 64UL, unit);  putchar(' ');
-    print_val((unsigned long)pool_free * 64UL, unit);  putchar(' ');
-    print_val(0UL, unit);                              putchar(' ');
+    fr_str("DataPool: ");
+    print_val((unsigned long)pool_total * 64UL, unit); fr_ch(' ');
+    print_val((unsigned long)pool_used * 64UL, unit);  fr_ch(' ');
+    print_val((unsigned long)pool_free * 64UL, unit);  fr_ch(' ');
+    print_val(0UL, unit);                              fr_ch(' ');
     print_val((unsigned long)pool_free * 64UL, unit);
-    printf("  (%u/%u banks)\n", pool_used, pool_total);
+    fr_str("  (");
+    fr_u_plain(pool_used);
+    fr_ch('/');
+    fr_u_plain(pool_total);
+    fr_str(" banks)\n");
 
-    fputs(FREE_MAINRAM_LINE, stdout);
-    printf("Kernel:   OFT %u/%u open, Pipes %u/%u active\n",
-           (unsigned)ks.oft_used, (unsigned)ks.oft_max,
-           (unsigned)ks.pipes_used, (unsigned)ks.pipes_max);
+    fr_str(FREE_MAINRAM_LINE);
+    fr_str("Kernel:   OFT ");
+    fr_u_plain(ks.oft_used);
+    fr_ch('/');
+    fr_u_plain(ks.oft_max);
+    fr_str(" open, Pipes ");
+    fr_u_plain(ks.pipes_used);
+    fr_ch('/');
+    fr_u_plain(ks.pipes_max);
+    fr_str(" active\n");
+    fr_flush();
     return 0;
 }

@@ -29,6 +29,12 @@ gcc $CFLAGS -o "$W/rc_login" apps/maux/rc_login_host_test.c
 "$W/rc_login"
 gcc $CFLAGS -o "$W/tree" apps/maux/tree_host_test.c
 "$W/tree"
+# A2-1835: tree.c against a single-slot readdir mock (sdk/maux semantics).
+gcc $CFLAGS -idirafter sdk/maux/include -Dmain=tree_main -c apps/maux/tree.c -o "$W/tree-walk.o"
+gcc $CFLAGS -idirafter sdk/maux/include -c apps/maux/tree_readdir_host_test.c -o "$W/tree-walk-test.o"
+gcc $CFLAGS -o "$W/tree-readdir" "$W/tree-walk.o" "$W/tree-walk-test.o"
+"$W/tree-readdir" /a21835
+"$W/tree-readdir" /nodots
 gcc $CFLAGS -o "$W/doas" apps/maux/doas_host_test.c
 "$W/doas"
 gcc $CFLAGS -o "$W/userdb" apps/maux/userdb_host_test.c

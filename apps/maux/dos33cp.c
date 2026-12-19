@@ -31,16 +31,37 @@ static int mark(unsigned t,unsigned s) {
     seen[n>>3]|=(unsigned char)(1u<<(n&7)); return 0;
 }
 static void name_of(const unsigned char *e,char name[31]) {
-    int i,n=30;
-    for(i=0;i<30;i++) name[i]=(char)(e[i+3]&127);
-    while(n && name[n-1]==' ') --n;
-    name[n]=0;
+    /* A2-1797: single pass remembering the last non-space index
+     * (was copy-all-30 then a separate trim scan). */
+    int i,end=-1;
+    for(i=0;i<30;i++) {
+        char c=(char)(e[i+3]&127);
+        name[i]=c;
+        if(c!=' ') end=i;
+    }
+    name[end+1]=0;
 }
 static int same_name(const char *a,const char *b) {
     while(*a && *b) {
         if(toupper((unsigned char)*a++)!=toupper((unsigned char)*b++)) return 0;
     }
     return *a==*b;
+}
+/* A2-1797: -l lines assembled in a 512 B buffer, one write per flush
+ * (was a printf per entry); byte-identical to "%02X %5u %s\n". */
+static char lbuf[512];
+static unsigned llen;
+static const char hexd2[]="0123456789ABCDEF";
+static void lflush(void) {
+    if(llen) {
+        unsigned n=0;
+        while(n<llen) {
+            int k=write(1,lbuf+n,llen-n);
+            if(k<=0) break;
+            n+=(unsigned)k;
+        }
+        llen=0;
+    }
 }
 static int write_bytes(int out,const unsigned char *p,unsigned size) {
     unsigned n=0; int k;
@@ -116,18 +137,32 @@ int main(int argc,char **argv) {
        cat[0x36]!=0 || cat[0x37]!=1) {fprintf(stderr,"dos33cp: invalid VTOC\n");return 1;}
     track=cat[1];sector=cat[2];memset(seen,0,sizeof seen);
     while(track) {
-        if(mark(track,sector)||getsec(track,sector,cat)) {fprintf(stderr,"dos33cp: invalid catalog\n");return 1;}
+        if(mark(track,sector)||getsec(track,sector,cat)) {if(list) lflush();fprintf(stderr,"dos33cp: invalid catalog\n");return 1;}
         nt=cat[1];ns=cat[2];
         for(i=0;i<7;i++) {
             const unsigned char *e=cat+11+i*35;
             if(e[0]==0 || e[0]==255) continue;
             name_of(e,name);
-            if(list) printf("%02X %5u %s\n",e[2],(unsigned)e[33]|((unsigned)e[34]<<8),name);
+            if(list) {
+                unsigned v=(unsigned)e[33]|((unsigned)e[34]<<8);
+                char dig[6]; int nd=0,j;
+                if(llen>sizeof lbuf-40) lflush();
+                lbuf[llen++]=hexd2[e[2]>>4];
+                lbuf[llen++]=hexd2[e[2]&15];
+                lbuf[llen++]=' ';
+                do { dig[nd++]=(char)('0'+(int)(v%10u)); v/=10u; } while(v);
+                for(j=nd;j<5;j++) lbuf[llen++]=' ';
+                while(nd>0) lbuf[llen++]=dig[--nd];
+                lbuf[llen++]=' ';
+                for(j=0;name[j];j++) lbuf[llen++]=name[j];
+                lbuf[llen++]='\n';
+            }
             else if(same_name(name,argv[3])) {int rc=extract(e[0],e[1],e[2]&127,argv[4]);close(fd);return rc?1:0;}
         }
         track=nt;sector=ns;
     }
     close(fd);
     if(!list) {fprintf(stderr,"dos33cp: file not found\n");return 1;}
+    lflush();
     return 0;
 }

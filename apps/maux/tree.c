@@ -21,6 +21,72 @@
 
 #include "tree_core.h"
 
+/* A2-1775: batched stdout.  Every line previously cost separate
+ * tinyfmt writes for prefix, name, and newline (plus one write per
+ * summary digit); fd-1 output now accumulates in a 512-byte buffer
+ * flushed when full and at main() exit.  fd-2 diagnostics flush it
+ * first to preserve ordering. */
+static const char tr_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char tr_buf[512];
+static unsigned tr_olen;
+
+static void tr_flush(void)
+{
+    if (tr_olen) {
+        if (write(1, tr_buf, tr_olen) < 0) {}
+        tr_olen = 0;
+    }
+}
+
+static void tr_ch(char c)
+{
+    if (tr_olen == sizeof tr_buf)
+        tr_flush();
+    tr_buf[tr_olen++] = c;
+}
+
+static void tr_str(const char *s)
+{
+    while (*s)
+        tr_ch(*s++);
+}
+
+static void tr_u(unsigned long v)
+{
+    char d[20];
+    int nd = 0;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            d[nd++] = tr_dec2[r * 2 + 1];
+            d[nd++] = tr_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            d[nd++] = tr_dec2[r * 2 + 1];
+            d[nd++] = tr_dec2[r * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)v);
+        }
+    }
+    while (nd > 0)
+        tr_ch(d[--nd]);
+}
+
 static char tr_path[TR_MAX_PATH];
 static unsigned tr_len;
 static unsigned char tr_anc[TR_MAX_DEPTH];
@@ -56,6 +122,7 @@ static void tr_walk(int depth)
 
     d = opendir(tr_path);
     if (!d) {
+        tr_flush();
         tf_puts(2, "tree: ");
         tf_puts(2, tr_path);
         tf_puts(2, ": cannot read\n");
@@ -63,16 +130,40 @@ static void tr_walk(int depth)
         return;
     }
     cur = readdir(d);
-    while (cur) {
+    for (;;) {
         struct dirent *next;
-        char name[16], pre[TR_MAX_DEPTH * 4 + 8];
-        unsigned char isdir;
+        char name[16];
+        unsigned char dtype, isdir;
         int last, restore;
 
+        /* A2-1822: skip "." and ".." before deciding whether the current
+         * entry is the last one.  The old raw peek made `last` depend on
+         * whether readdir happened to return a dot entry right after a real
+         * one -- per-directory hash order means a last real child printed
+         * "|-- " whenever a dot entry followed it (nested levels always
+         * did).  Peeking the next *real* entry fixes the connectors. */
+        while (cur && (!strcmp(cur->d_name, ".") ||
+                       !strcmp(cur->d_name, "..")))
+            cur = readdir(d);
+        if (!cur)
+            break;
+        /* A2-1835: sdk/maux readdir() returns one shared per-DIR slot
+         * (&d->ent.p), so copy the entry out BEFORE the lookahead readdir()
+         * can overwrite it.  Holding `cur` across the peek printed the
+         * *next* entry's name (shifted list, duplicated last entry) on
+         * guest; glibc's per-entry buffers hid that on the host. */
         memcpy(name, cur->d_name, sizeof name);
         name[sizeof name - 1] = 0;
-        isdir = (unsigned char)(cur->d_type == DT_DIR);
-        if (cur->d_type == DT_UNKNOWN) {
+        dtype = (unsigned char)cur->d_type;
+
+        next = readdir(d);
+        while (next && (!strcmp(next->d_name, ".") ||
+                        !strcmp(next->d_name, "..")))
+            next = readdir(d);
+        last = next == 0;
+
+        isdir = (unsigned char)(dtype == DT_DIR);
+        if (dtype == DT_UNKNOWN) {
             struct stat st;
             int r = tr_push(name);
 
@@ -81,18 +172,15 @@ static void tr_walk(int depth)
             if (r)
                 tr_path[tr_len = (unsigned)r] = 0;
         }
-        next = readdir(d);
-        last = next == 0;
-        if (!strcmp(name, ".") || !strcmp(name, "..")) {
-            if (last)
-                break;
-            cur = next;
-            continue;
-        }
-        if (tr_prefix(pre, sizeof pre, tr_anc, depth, last) == 0) {
-            tf_puts(1, pre);
-            tf_puts(1, name);
-            tf_nl(1);
+        /* A2-1775: prefix appended straight into the output buffer
+         * (same bytes as tr_prefix into pre[] + tr_str, one less pass) */
+        {
+            unsigned di;
+            for (di = 1; di < (unsigned)depth; ++di)
+                tr_str(tr_anc[di - 1] ? "    " : "|   ");
+            tr_str(last ? "`-- " : "|-- ");
+            tr_str(name);
+            tr_ch('\n');
         }
         if (isdir) {
             tr_dirs++;
@@ -154,13 +242,14 @@ int main(int argc, char **argv)
     strcpy(tr_path, dir);
     while (tr_len > 1 && tr_path[tr_len - 1] == '/')
         tr_path[--tr_len] = 0;
-    tf_puts(1, tr_path);
-    tf_nl(1);
+    tr_str(tr_path);
+    tr_ch('\n');
     tr_walk(1);
-    tf_nl(1);
-    tf_u32(1, tr_dirs);
-    tf_puts(1, " directories, ");
-    tf_u32(1, tr_files);
-    tf_puts(1, " files\n");
+    tr_ch('\n');
+    tr_u(tr_dirs);
+    tr_str(" directories, ");
+    tr_u(tr_files);
+    tr_str(" files\n");
+    tr_flush();
     return tr_errors ? 1 : 0;
 }

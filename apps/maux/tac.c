@@ -10,16 +10,36 @@
 #include <string.h>
 #include <unistd.h>
 
+/* A2-1763: static 2 KiB read chunk and 1 KiB output batch.  The old path
+ * used a 512-byte stack chunk (four times the read() calls) and one
+ * fwrite() per line; reversed lines now accumulate in obuf and leave in
+ * one write() per batch.  Both buffers are static so neither costs soft
+ * stack. */
+static char tbuf[2048];
+static char obuf[1024];
+static size_t olen;
+static int oerr;
+
+static void oflush(void)
+{
+    if (olen) {
+        if (write(1, obuf, olen) != (ssize_t)olen)
+            oerr = 1;
+        olen = 0;
+    }
+}
+
 static int tac_fd(int fd, const char *name)
 {
     char *buf = NULL;
     size_t cap = 0, len = 0;
-    char tmp[512];
-    int n, i;
-    size_t end, start;
+    int n;
+    size_t end;
 
+    olen = 0;
+    oerr = 0;
     for (;;) {
-        n = read(fd, tmp, sizeof tmp);
+        n = read(fd, tbuf, sizeof tbuf);
         if (n < 0) {
             fprintf(stderr, "tac: %s: %s\n", name, strerror(errno));
             free(buf);
@@ -28,7 +48,7 @@ static int tac_fd(int fd, const char *name)
         if (n == 0)
             break;
         if (len + (size_t)n > cap) {
-            size_t ncap = cap ? cap * 2 : 1024;
+            size_t ncap = cap ? cap * 2 : 4096;
             char *nb;
             while (ncap < len + (size_t)n)
                 ncap *= 2;
@@ -41,12 +61,11 @@ static int tac_fd(int fd, const char *name)
             buf = nb;
             cap = ncap;
         }
-        for (i = 0; i < n; ++i) {
-            char c = tmp[i] & 0x7F;
-            if (c == '\r')
-                c = '\n';
-            buf[len++] = c;
-        }
+        /* A2-1763: store raw bytes; normalization (strip high bit,
+         * CR becomes LF) is folded into the backward emit pass below,
+         * removing one full pass over the data. */
+        memcpy(buf + len, tbuf, (size_t)n);
+        len += (size_t)n;
     }
 
     if (len == 0) {
@@ -54,34 +73,64 @@ static int tac_fd(int fd, const char *name)
         return 0;
     }
 
+    /* Emit lines from the end backwards, batched through obuf.  A line
+     * separator is any byte whose normalized form is '\n' (raw LF, raw
+     * CR, or either with the high bit set); q walks to the separator
+     * that starts the last line and the segment is normalized into
+     * obuf on the way out. */
     end = len;
-    /* Find lines separated by '\n' from end backwards */
     while (end > 0) {
-        size_t p = end - 1;
-        /* If current chunk ends with '\n', step before it to find previous '\n' */
-        if (buf[p] == '\n') {
-            if (p == 0) {
-                start = 0;
+        char *base = buf;
+        char *q = buf + end - 1;
+        size_t start;
+        {
+            char qc = (char)(*q & 0x7F);
+            if (qc == '\n' || qc == '\r') {
+                if (q == base) {
+                    start = 0;
+                } else {
+                    --q;
+                    while (q > base) {
+                        char c = (char)(*q & 0x7F);
+                        if (c == '\n' || c == '\r')
+                            break;
+                        --q;
+                    }
+                    qc = (char)(*q & 0x7F);
+                    start = (qc == '\n' || qc == '\r')
+                        ? (size_t)(q - base) + 1 : 0;
+                }
             } else {
-                --p;
-                while (p > 0 && buf[p] != '\n')
-                    --p;
-                start = (buf[p] == '\n') ? p + 1 : 0;
+                while (q > base) {
+                    char c = (char)(*q & 0x7F);
+                    if (c == '\n' || c == '\r')
+                        break;
+                    --q;
+                }
+                qc = (char)(*q & 0x7F);
+                start = (qc == '\n' || qc == '\r')
+                    ? (size_t)(q - base) + 1 : 0;
             }
-        } else {
-            while (p > 0 && buf[p] != '\n')
-                --p;
-            start = (buf[p] == '\n') ? p + 1 : 0;
         }
-        if (fwrite(buf + start, 1, end - start, stdout) != end - start) {
-            fprintf(stderr, "tac: write error\n");
-            free(buf);
-            return 1;
+        {
+            char *p = buf + start, *stop = buf + end;
+            while (p < stop) {
+                char c = (char)(*p++ & 0x7F);
+                char oc = (c == '\r') ? '\n' : c;
+                if (olen == sizeof obuf)
+                    oflush();
+                obuf[olen++] = oc;
+            }
         }
         end = start;
     }
 
+    oflush();
     free(buf);
+    if (oerr) {
+        fprintf(stderr, "tac: write error\n");
+        return 1;
+    }
     return 0;
 }
 
