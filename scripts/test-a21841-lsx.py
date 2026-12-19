@@ -79,6 +79,10 @@ def build(tag, source, extra=(), base_headers=False):
     if base_headers:
         cmd += ["-iquote", os.path.join(OUT, "base-hdr")]
     cmd += list(extra) + [src, "-o", os.path.join(OUT, tag)]
+    if "maux_tz_load" in source:
+        # A2-1860: the RC4 lsx keeps A2-1637's timezone-aware -l, so it links
+        # the SDK's tz.c like scripts/test-tz-host.py does.
+        cmd.append(os.path.join(ROOT, "sdk", "maux", "common", "tz.c"))
     r = run(cmd)
     if r.returncode != 0:
         print(r.stderr.decode("utf-8", "replace"))
