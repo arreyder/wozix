@@ -88,7 +88,7 @@ if pos('WARNING: / was not unmounted cleanly') >= 0:
     report('note', 'boot: dirty-volume warning on the glass', 'the card was left mounted by an earlier run')
 else:
     report('ok', 'boot: no dirty-volume warning')
-if any(re.match(r'^\s*msh\$', ln) for ln in lines[:begin if begin > 0 else len(lines)]):
+if any(re.match(r'^\s*(?:msh|a2e0)\$', ln) for ln in lines[:begin if begin > 0 else len(lines)]):
     report('ok', 'boot: a live msh$ prompt before the script')
 else:
     report('FAIL', 'boot: a live msh$ prompt before the script')

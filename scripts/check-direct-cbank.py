@@ -61,7 +61,7 @@ def boot(name, card_opts, commands):
     bootfile.write_bytes(disk.read_bytes()[:512])
     args = [SIM, str(bootfile), SPROM, str(disk), '--mockingboard', *card_opts,
             '--settle', '12000000', '--max', '1500000000']
-    wait = 'msh$'
+    wait = 'a2e0$'  # A2-1814: /etc/profile PS1
     for i, command in enumerate(commands, 1):
         args += ['--on', wait, command + '; echo E""ND%d\\r' % i]
         wait = 'END%d' % i

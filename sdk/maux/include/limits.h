@@ -50,7 +50,7 @@
 #define PATH_MAX 64
 #endif
 #ifndef NAME_MAX
-#define NAME_MAX 15
+#define NAME_MAX 30
 #endif
 #ifndef LINE_MAX
 #define LINE_MAX 256

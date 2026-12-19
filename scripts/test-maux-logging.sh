@@ -48,11 +48,18 @@ done
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
-# Host unit test for the shared logfmt core (gcc, no MAME).
+# Host unit test for the shared logfmt core (gcc, no MAME).  A2-1818: the
+# RFC 3164 host field (hn_read_path/lf_set_host, apple2e fallback) is part of
+# this test, so run it plain and under ASan/UBSan.
 echo "== logfmt host test (gcc -std=c99 -Wall -Wextra -Werror) =="
 gcc -std=c99 -Wall -Wextra -Werror -O2 -o "$ROOT/build/logger_host_test" \
     "$ROOT/apps/maux/logger_host_test.c"
 "$ROOT/build/logger_host_test" || { echo "test-maux-logging: logfmt host test failed" >&2; exit 1; }
+echo "== logfmt host test (ASan/UBSan) =="
+gcc -std=c99 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -o "$ROOT/build/logger_host_test.asan" \
+    "$ROOT/apps/maux/logger_host_test.c"
+"$ROOT/build/logger_host_test.asan" || { echo "test-maux-logging: logfmt ASan/UBSan host test failed" >&2; exit 1; }
 
 mkdir -p "$ROOT/build"
 make "$LOG_BIN" "$DMESG_BIN" "$A2DISK" >/dev/null

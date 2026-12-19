@@ -62,7 +62,7 @@ def main():
     # --- 1. the first boot --------------------------------------------------
     i_mount = first(r"^\[ OK \] Mounted / \(minix v2, read-write\)$")
     i_msh = first(r"^\[ OK \] Starting /bin/msh$")
-    i_prompt = first(r"^msh\$ ")
+    i_prompt = first(r"^(?:msh|a2e0)\$ ")
     if i_mount is None or i_msh is None or i_prompt is None:
         bad("the first boot did not reach a live msh$ prompt (mount %s, /bin/msh %s, prompt %s)"
             % (i_mount, i_msh, i_prompt))

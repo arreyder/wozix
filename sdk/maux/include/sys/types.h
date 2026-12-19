@@ -13,6 +13,17 @@
 #if !defined(__mos__) && !defined(__CC65__)
 #include_next <sys/types.h>
 #define _MAUX_HOST_POSIX_TYPES 1
+/* A2-1972: glibc's blksize_t typedef is __USE_MISC/__USE_XOPEN_EXTENDED
+ * only, and this header set is compiled with -std=c99 (no default
+ * feature macros) by the host gates -- so the host header included
+ * above often does NOT define it, and sys/stat.h's st_blksize then
+ * fails with "unknown type name blksize_t". Supply the maux width in
+ * exactly that case; when a host TU enables the feature macros
+ * (e.g. -D_DEFAULT_SOURCE) glibc's own typedef is taken instead and
+ * there is no duplicate. Cross builds never enter this block. */
+#if !defined(__USE_MISC) && !defined(__USE_XOPEN_EXTENDED)
+typedef unsigned blksize_t;
+#endif
 #endif
 #ifndef _HAVE_size_t
 #define _HAVE_size_t

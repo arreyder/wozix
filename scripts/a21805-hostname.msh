@@ -1,0 +1,22 @@
+# A2-1805 MAME smoke: hostname / uname / host on the a2e0 workstation card.
+# /etc/hostname = a2e0 must reach hostname(1), uname -n (the 0035 maux
+# patch) and the hosts lookups; /etc/hosts keeps apple2e resolving.
+S=/root/a21805-s
+true > $S
+hostname > /root/a21805-hostname 2>&1
+echo H=$? >> $S
+uname -n > /root/a21805-unamen 2>&1
+echo N=$? >> $S
+uname -a > /root/a21805-unamea 2>&1
+echo A=$? >> $S
+host a2e0 > /root/a21805-hostwoz0 2>&1
+echo W=$? >> $S
+host a2e0.wozix.org > /root/a21805-hostfqdn 2>&1
+echo F=$? >> $S
+host apple2e > /root/a21805-hostapple2e 2>&1
+echo E=$? >> $S
+echo A21805-DONE > /root/a21805-done
+sync
+echo A21805-BYEBYE > /root/a21805-byebye
+bye
+echo BY=$? >> $S

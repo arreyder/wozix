@@ -62,7 +62,7 @@ class Card:
         shutil.copyfile(self.base, disk)
         self.put(self.tmp / 'h.msh', '/etc/h.msh', disk=disk)
         return [self.sim, self.tmp / 'boot', self.sprom, disk, '--mockingboard',
-                '--max', '900000000', '--on', 'msh$', r'msh /etc/h.msh\r',
+                '--max', '900000000', '--on', 'a2e0$', r'msh /etc/h.msh\r',
                 '--until', 'HTTPDDONE', *chip]
 
     def run(self, script, chip):

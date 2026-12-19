@@ -212,9 +212,65 @@ static void test_prompt(void)
     check(!ci_tail_is_prompt("msh$ ", 5, NULL), "NULL prompt");
 }
 
+/* A2-1921: mshwrap now feeds the relay tail in bulk (ci_tail_feed).  The
+ * bulk form must equal the byte-at-a-time rule -- drop the oldest byte when
+ * full, append with the high bit masked -- for every chunk split. */
+static void ref_tail_feed(char *tail, unsigned *len, const char *buf, unsigned n)
+{
+    unsigned i;
+
+    for (i = 0; i < n; ++i) {
+        if (*len == CI_TAIL_MAX) {
+            memmove(tail, tail + 1, CI_TAIL_MAX - 1);
+            *len = CI_TAIL_MAX - 1;
+        }
+        tail[(*len)++] = (char)(buf[i] & 0x7F);
+    }
+}
+
+static void test_tail_feed(void)
+{
+    unsigned char src[700];
+    unsigned i, k, bad = 0;
+
+    for (i = 0; i < sizeof src; ++i)
+        src[i] = (unsigned char)(i * 7u + (i >> 3) + 0x80u);   /* high bit set: maux text */
+    for (k = 1; k <= CI_TAIL_MAX + 2; ++k) {
+        char a[CI_TAIL_MAX], b[CI_TAIL_MAX];
+        unsigned la = 0, lb = 0, off = 0;
+
+        while (off < sizeof src) {
+            unsigned n = (unsigned)(sizeof src - off) < k ? (unsigned)(sizeof src - off) : k;
+            ci_tail_feed(a, &la, (const char *)src + off, n);
+            ref_tail_feed(b, &lb, (const char *)src + off, n);
+            if (la != lb || memcmp(a, b, la)) {
+                bad = 1;
+                break;
+            }
+            off += n;
+        }
+        if (bad)
+            break;
+    }
+    check(!bad, "tail feed: bulk equals the byte-at-a-time rule for every split");
+
+    {
+        char t[CI_TAIL_MAX];
+        unsigned len = 0;
+
+        ci_tail_feed(t, &len, "x", 1);
+        ci_tail_feed(t, &len, "msh$ ", 5);
+        check(len == 6 && ci_tail_is_prompt(t, len, "msh$ "),
+              "tail feed: a prompt split across chunks is still seen");
+        ci_tail_feed(t, &len, "more output", 11);
+        check(!ci_tail_is_prompt(t, len, "msh$ "), "tail feed: later output is no prompt");
+    }
+}
+
 int main(void)
 {
     test_prompt();
+    test_tail_feed();
     test_parse();
     test_scan();
     test_kind();

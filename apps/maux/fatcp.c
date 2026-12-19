@@ -51,14 +51,28 @@ static int rd(unsigned long lba, unsigned char *p) {
     return 0;
 }
 
+/* A2-1797: one-sector FAT cache.  fat_next used to lseek+read the FAT
+ * sector on every hop (256 entries share a sector on FAT16); the chain
+ * walk now re-reads only when the entry's sector changes.  The cache
+ * lives in its own buffer (the shared `sec` holds directory/data), and
+ * mount() invalidates it. */
+static unsigned char fatbuf[SEC];
+static unsigned long fatbuf_lba;
+static int fatbuf_ok;
+
 /* next cluster in the chain; 0 error, else the entry (EOC included) */
 static unsigned long fat_next(unsigned long c) {
-    unsigned long off, val;
+    unsigned long off, val, flba;
     if (c < 2 || c >= clusters + 2) return 0;
     off = (unsigned long)reserved * SEC + (is32 ? c * 4 : c * 2);
-    if (rd(part + off / SEC, sec)) return 0;
+    flba = part + off / SEC;
+    if (!fatbuf_ok || fatbuf_lba != flba) {
+        if (rd(flba, fatbuf)) return 0;
+        fatbuf_lba = flba;
+        fatbuf_ok = 1;
+    }
     off %= SEC;
-    val = is32 ? (le32(sec + off) & 0x0FFFFFFFUL) : le16(sec + off);
+    val = is32 ? (le32(fatbuf + off) & 0x0FFFFFFFUL) : le16(fatbuf + off);
     if (is32 ? val >= EOC32 : val >= EOC16) return 1;     /* end of chain */
     if (is32 ? val == 0x0FFFFFF7UL : val == 0xFFF7UL) return 0; /* bad */
     if (val < 2 || val >= clusters + 2) return 0;
@@ -110,6 +124,7 @@ static int mount(void) {
     clusters = (dsk - (reserved + nfats * fatsz + root_secs)) / spc;
     if (!is32 && clusters < 4085) return -1;     /* FAT12: not supported */
     if (clusters < 2) return -1;
+    fatbuf_ok = 0;                               /* A2-1797: see fat_next */
     return 0;
 }
 
@@ -238,6 +253,21 @@ static int resolve(const char *path, unsigned char *e) {
     }
 }
 
+/* A2-1797: ls lines assembled in a 512 B buffer (one write per flush)
+ * instead of a printf per entry; byte-identical to "%c %8lu %s\n". */
+static char lsbuf[512];
+static unsigned lslen;
+
+static void ls_flush(void) {
+    /* fwrite (not raw write): main's printf("\\%s\n") header is still
+     * in the stdio buffer when list_dir runs; a raw write would jump
+     * ahead of it and reorder the output. */
+    if (lslen) {
+        if (fwrite(lsbuf, 1, lslen, stdout) != lslen) {}
+        lslen = 0;
+    }
+}
+
 static int list_dir(unsigned long first, int root) {
     struct walk w;
     unsigned char e[32];
@@ -245,11 +275,32 @@ static int list_dir(unsigned long first, int root) {
     char nm[13];
     walk_first(&w, first, root);
     while ((rc = walk_next(&w, e)) == 0) {
+        unsigned long sz;
+        char dig[11];
+        int nd = 0, i;
+        unsigned nl;
         if (!live(e)) continue;
         name_of(e, nm);
-        printf("%c %8lu %s\n", (e[11] & ATTR_DIR) ? 'd' : '-',
-               (unsigned long)le32(e + 28), nm);
+        if (lslen > sizeof lsbuf - 24)
+            ls_flush();
+        lsbuf[lslen++] = (e[11] & ATTR_DIR) ? 'd' : '-';
+        lsbuf[lslen++] = ' ';
+        sz = (unsigned long)le32(e + 28);
+        do {
+            dig[nd++] = (char)('0' + (int)(sz % 10UL));
+            sz /= 10UL;
+        } while (sz);
+        for (i = nd; i < 8; ++i)
+            lsbuf[lslen++] = ' ';
+        while (nd > 0)
+            lsbuf[lslen++] = dig[--nd];
+        lsbuf[lslen++] = ' ';
+        nl = 0;
+        while (nm[nl])
+            lsbuf[lslen++] = nm[nl++];
+        lsbuf[lslen++] = '\n';
     }
+    ls_flush();
     return rc < 0 ? -1 : 0;
 }
 

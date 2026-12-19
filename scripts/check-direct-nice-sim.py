@@ -20,7 +20,7 @@ import subprocess
 import sys
 
 SIM, ROM, W, IMAGE = sys.argv[1:5]
-PROMPT = 'msh$'
+PROMPT = 'a2e0$'  # A2-1814: /etc/profile PS1
 fails = []
 
 

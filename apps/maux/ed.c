@@ -571,13 +571,20 @@ static int repl_len(const char *repl, int matched_len)
     return n;
 }
 
-static int find_sub(const char *s, const char *old, int oldlen, int from)
+/* A2-1792: slen is passed in (was a strlen(s) on every call -- the
+ * global-substitute counting pass alone rescans the line per match);
+ * positions whose first byte differs skip the memcmp call entirely. */
+static int find_sub(const char *s, int slen, const char *old, int oldlen, int from)
 {
     int i;
-    int slen = (int)strlen(s);
+    char c0;
 
+    if (oldlen == 0)
+        return from <= slen ? from : -1;
+    c0 = old[0];
     for (i = from; i + oldlen <= slen; ++i) {
-        if (memcmp(s + i, old, (size_t)oldlen) == 0)
+        if (s[i] == c0 &&
+            (oldlen == 1 || memcmp(s + i, old, (size_t)oldlen) == 0))
             return i;
     }
     return -1;
@@ -599,14 +606,14 @@ static int substitute_line(int lno, const char *old, int oldlen,
     int rpos = 0;
 
     rlen = repl_len(repl, oldlen);
-    pos = find_sub(line, old, oldlen, 0);
+    pos = find_sub(line, slen, old, oldlen, 0);
     if (pos < 0)
         return 0;
     ++matches;
     if (global_flag) {
         int from = pos + oldlen;
         int nxt;
-        while ((nxt = find_sub(line, old, oldlen, from)) >= 0) {
+        while ((nxt = find_sub(line, slen, old, oldlen, from)) >= 0) {
             ++matches;
             from = nxt + oldlen;
         }
@@ -640,7 +647,7 @@ static int substitute_line(int lno, const char *old, int oldlen,
         rpos = pos + oldlen;
         if (!global_flag)
             break;
-        pos = find_sub(line, old, oldlen, rpos);
+        pos = find_sub(line, slen, old, oldlen, rpos);
         if (pos < 0)
             break;
     }

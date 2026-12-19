@@ -120,7 +120,7 @@ build_keys() {
 # echo of a marker must not answer for its output
 MARK_NAMES=(boot prompt cdx92y3 cdx2y ct923y afteru hm923z ss923w sso923w dl923 sw923
             a1 a2 a3 rc0 ps free df count halt)
-MARK_RES=('^\[ OK \] Starting /bin/msh$' '^msh[$]$' '^CDX92Y3$' '^CDX2Y$' '^CT923Y$'
+MARK_RES=('^\[ OK \] Starting /bin/msh$' '^(a2e0|msh)[$]$' '^CDX92Y3$' '^CDX2Y$' '^CT923Y$'
           '^AFTERU$' '^HM923Z$' '^SS923W$' '^SSO923W$' '^DL923$' '^SW923$'
           '^3 1 -3 -1$' '^123 45$' '^32767 -32768 15$' '^RC=0$'
           '^ PID S BANK PPID  NI COMMAND$' '^ProcBanks: .*$'

@@ -1,0 +1,14 @@
+/* /etc/profile -- shell init for the maux workstation (A2-1814,
+ * P2-a2e0-PS1-PROMPT).
+ *
+ * Read by /bin/msh (the console/serial/telnet wrapper, apps/maux/mshwrap.c)
+ * before it runs /bin/msh.real, so the interactive prompt on the console,
+ * the SSC serial getty and inetd's port-23 telnet session is the same.
+ *
+ * Format: KEY=VALUE lines; blank lines and '#' comments are ignored, an
+ * optional "export " prefix is accepted and one layer of matching quotes
+ * is stripped.  An inherited variable wins: a script or test harness that
+ * passes its own PS1 in the environment overrides this default, and msh
+ * itself never reads the file (0 msh.bin bytes, A2-1814).
+ */
+PS1="a2e0$ "

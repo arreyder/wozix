@@ -68,17 +68,12 @@ int main(int argc, char *argv[])
     }
 
     {
-        char raw[256], out[HN_MAX + 1];
-        int fd = open(HN_PATH, O_RDONLY);
+        char out[HN_MAX + 1];
 
-        if (fd >= 0) {
-            int n = (int)read(fd, raw, sizeof raw);
-            close(fd);
-            if (n > 0 && hn_trim(raw, (unsigned)n, out, sizeof out) > 0) {
-                tf_puts(1, out);
-                tf_nl(1);
-                return 0;
-            }
+        if (hn_read(out, sizeof out) > 0) {   /* A2-1818: shared reader */
+            tf_puts(1, out);
+            tf_nl(1);
+            return 0;
         }
     }
     tf_puts(1, HN_FALLBACK);

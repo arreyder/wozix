@@ -30,7 +30,7 @@ def run(tmp, sim, sprom, card, command, chip):
     subprocess.run([tmp.a2minix, 'put', disk, tmp / 'ks.msh', '/etc/ks.msh'], check=True)
     out = subprocess.run(
         [sim, tmp / 'boot', sprom, disk, '--mockingboard', '--max', '900000000',
-         '--on', 'msh$', r'msh /etc/ks.msh\r', '--until', 'KSDONE', *chip],
+         '--on', 'a2e0$', r'msh /etc/ks.msh\r', '--until', 'KSDONE', *chip],
         capture_output=True, check=True, timeout=600).stdout.decode('latin1')
     screen = '\n'.join(m[1].rstrip() for m in re.finditer(r'(?m)^SCREEN +\d+\|(.*)$', out))
     sinks = [(int(a), int(b)) for a, b in re.findall(r'(?m)^W5NET \d .*sunk=(\d+) sum=(\d+)', out)]

@@ -77,7 +77,7 @@ echo "== maux SDK headers under LLVM-MOS (mos-maux-clang) =="
 cat >"$TMP/limits.c" <<'C'
 #include <limits.h>
 typedef char a2_path_max [(PATH_MAX == 64) ? 1 : -1];
-typedef char a2_name_max [(NAME_MAX == 15) ? 1 : -1];
+typedef char a2_name_max [(NAME_MAX == 30) ? 1 : -1];  /* A2-1920: 30-char Minix v2 names */
 typedef char a2_open_max [(OPEN_MAX == 8) ? 1 : -1];
 typedef char a2_pipe_buf [(PIPE_BUF >= 1) ? 1 : -1];
 C

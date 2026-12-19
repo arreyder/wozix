@@ -27,7 +27,7 @@ def boot(name, chip=3, cmdline=None, commands=()):
             '--max', '1500000000', '--save', saved]
     if chip:
         args += ['--w5100', str(chip), '03', '1234']
-    wait = 'msh$'
+    wait = 'a2e0$'  # A2-1814: /etc/profile PS1
     for i, command in enumerate(commands, 1):
         args += ['--on', wait, command + '; echo E""ND%d\\r' % i]
         wait = 'END%d' % i

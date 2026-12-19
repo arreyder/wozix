@@ -99,12 +99,12 @@ of both the limit and the caller's stack and IRQ paths.
 
 | Area | Start | End | Limit | Free / floor |
 |---|---|---|---|---:|
-| Flat main kernel | $2000 | `KSEG_LOW` $A56B | PT_HOLD $A7E8 | **637** |
+| Flat main kernel | $2000 | `KSEG_LOW` $A5B9 | PT_HOLD $A7E8 | **559** |
 | LSEG, main low RAM | $1300 | $19FB | $1B00 | 261 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
 | KSEG, LC Bank 2 | $D400 | $DDF1 | $E000 | 527 |
 | Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D845 | $E000 | 1,979 |
-| __init, transient main | $A800 | $B3D8 | $B400 | 39 |
+| __init, transient main | $A800 | $B3E2 | $B400 | 29 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |
 
 LSEG is ordinary main RAM, callable with JSR/RTS under the main

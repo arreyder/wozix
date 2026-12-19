@@ -1,9 +1,15 @@
-# cogs-ab-bench.msh -- A2-1768 A2CoGS offload A/B (source it: . /root/cogs-ab-bench.msh)
-# Each case runs offload ON, then OFF (export WOZIX_NO_OFFLOAD=1; msh drops
-# VAR=x cmd prefixes). Output: @@AB case mode / output / time / @@RC rc.
+# cogs-ab-bench.msh -- A2-1768/A2-1825 A2CoGS offload A/B (source it: . /root/cogs-ab-bench.msh)
+# One source run = @@AB-BEGIN ... @@AB-END with each case offload ON, then OFF
+# (export WOZIX_NO_OFFLOAD=1; msh drops VAR=x cmd prefixes). Each mode first
+# probes the card: "@@ABC <mode> card" + the ping rc (0 = a card answered).
+# Output: @@AB case mode / output / time / @@RC rc.
 # Optional: export AB_HOST=name AB_NTP=host AB_URL=https://...
+echo "@@AB-BEGIN"
 for m in on off; do
 if [ $m = off ]; then export WOZIX_NO_OFFLOAD=1; else unset WOZIX_NO_OFFLOAD; fi
+echo "@@ABC $m card"
+cogsctl ping 2>&1 >/dev/null
+echo "@@RC $?"
 echo "@@AB sha-motd $m"
 time sha256sum /etc/motd 2>&1
 echo "@@RC $?"

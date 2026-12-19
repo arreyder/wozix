@@ -9,8 +9,10 @@
  * Differences from ProDOS that callers can see:
  *  - SET_MARK past EOF is allowed (POSIX lseek); a later WRITE leaves a hole.
  *  - a directory reads as synthesized ProDOS directory blocks; names are
- *    verbatim (each entry's case word is marked valid with no bits set) and
- *    cut at 15 characters.
+ *    verbatim (each entry's case word is marked valid with no bits set).  A
+ *    directory whose entries all fit ProDOS's 15 characters uses the
+ *    standard 39-byte entries; one holding a longer Minix v2 name (up to 30)
+ *    uses 56-byte entries with the continuation at e[39..54] (A2-1920).
  *  - there is no clock: SET_FILE_INFO and CREATE do not write dates.
  *  - aux_type is the inode's group id (the a2minix convention); file_type is
  *    $0F for a directory, $06 for an executable file, else $04.

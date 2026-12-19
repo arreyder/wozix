@@ -51,12 +51,64 @@ static void entry_type(const pd_entry_t *e, char *out)
     }
 }
 
+/* A2-1797: ls lines assembled in a 512 B buffer (one write per flush)
+ * instead of a printf per entry; byte-identical to
+ * "%-3s %7lu  $%04X  %s%s\n".  cmd_ls flushes before every return. */
+static char pbuf[512];
+static unsigned plen;
+
+static void pflush(void)
+{
+    if (plen) {
+        (void)!write(1, pbuf, plen);
+        plen = 0;
+    }
+}
+
 static void print_entry(const pd_entry_t *e)
 {
     char t[5];
+    char dig[11];
+    unsigned nd = 0, tn = 0, v;
+    uint32_t sz;
+
     entry_type(e, t);
-    printf("%-3s %7lu  $%04X  %s%s\n", t, (unsigned long)e->eof,
-           (unsigned)e->aux_type, e->name, pd_is_dir(e) ? "/" : "");
+    if (plen > sizeof pbuf - 48)
+        pflush();
+    while (t[tn]) {
+        pbuf[plen++] = t[tn++];
+    }
+    while (tn < 3) {
+        pbuf[plen++] = ' ';
+        ++tn;
+    }
+    pbuf[plen++] = ' ';
+    sz = e->eof;
+    do {
+        dig[nd++] = (char)('0' + (int)(sz % 10u));
+        sz /= 10u;
+    } while (sz);
+    for (v = nd; v < 7; ++v)   /* %7lu: space-pad to width 7 */
+        pbuf[plen++] = ' ';
+    while (nd > 0)
+        pbuf[plen++] = dig[--nd];
+    pbuf[plen++] = ' ';
+    pbuf[plen++] = ' ';
+    pbuf[plen++] = '$';
+    v = e->aux_type;
+    pbuf[plen++] = "0123456789ABCDEF"[(v >> 12) & 0xFu];
+    pbuf[plen++] = "0123456789ABCDEF"[(v >> 8) & 0xFu];
+    pbuf[plen++] = "0123456789ABCDEF"[(v >> 4) & 0xFu];
+    pbuf[plen++] = "0123456789ABCDEF"[v & 0xFu];
+    pbuf[plen++] = ' ';
+    pbuf[plen++] = ' ';
+    tn = 0;
+    while (e->name[tn]) {
+        pbuf[plen++] = e->name[tn++];
+    }
+    if (pd_is_dir(e))
+        pbuf[plen++] = '/';
+    pbuf[plen++] = '\n';
 }
 
 static int cmd_ls(pd_fs_t *fs, const char *path)
@@ -71,6 +123,7 @@ static int cmd_ls(pd_fs_t *fs, const char *path)
         }
         if (!pd_is_dir(&dir)) {
             print_entry(&dir);
+            pflush();
             return 0;
         }
     } else if (pd_root(fs, &dir) != PD_OK) {
@@ -78,6 +131,7 @@ static int cmd_ls(pd_fs_t *fs, const char *path)
     }
     while (pd_readdir(fs, &dir, &pos, &c) == 1)
         print_entry(&c);
+    pflush();
     return 0;
 }
 

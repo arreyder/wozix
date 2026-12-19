@@ -34,7 +34,7 @@ import subprocess
 import sys
 
 SIM, W, IMAGE, ROOT = sys.argv[1:5]
-PROMPT = 'msh$'
+PROMPT = 'a2e0$'  # A2-1814: /etc/profile PS1
 fails = []
 os.makedirs(W, exist_ok=True)
 

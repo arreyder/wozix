@@ -78,7 +78,7 @@ class Card:
             self.put(self.tmp / 'cmdline', '/boot/cmdline', '--mode', '644', disk=disk)
         out = subprocess.run(
             [self.sim, self.tmp / 'boot', self.sprom, disk, '--mockingboard',
-             '--max', '900000000', '--on', 'msh$', r'msh /etc/c.msh\r', '--until', 'CLIDONE',
+             '--max', '900000000', '--on', 'a2e0$', r'msh /etc/c.msh\r', '--until', 'CLIDONE',
              '--save', saved, *chip],
             capture_output=True, check=True, timeout=900, pass_fds=fds).stdout.decode('latin1')
 

@@ -16,6 +16,8 @@
 #define LSX_NAME_CAP    32                  /* Minix names are ≤30 chars */
 #define LSX_MAX_DEPTH   4
 #define LSX_IDTAB_MAX   32                  /* users/groups we can name-cache */
+#define LSX_MAX_COLS    64                  /* A2-1841: widest layout we lay out */
+#define LSX_MAX_WIDTH   255                 /* A2-1841: $COLUMNS clamp (16-bit-safe) */
 
 struct lsx_opts {
     int long_fmt;                           /* -l */
@@ -25,7 +27,21 @@ struct lsx_opts {
     int dir_only;                           /* -d */
     int recursive;                          /* -R */
     int one_per_line;                       /* -1 (the console default too) */
+    int multi_col;                          /* -C (A2-1841: also the tty default) */
     int color_mode;                         /* A2-1470: COLOR_AUTO/ALWAYS/NEVER */
+};
+
+/* A2-1841: one renderable cell for the multi-column layout.  `name` is
+ * the display text (a listing name or an operand path), `kind` the color
+ * class (0 file, 1 dir, 2 symlink, 3 exec, LX_KIND_UNKNOWN = not derivable
+ * from the dirent), `ino` the stat inode for -i, and `w` the cell's
+ * display width in characters -- ANSI SGR escapes are never counted. */
+#define LX_KIND_UNKNOWN 4
+struct lx_cell {
+    const char *name;
+    unsigned long ino;
+    unsigned char kind;
+    unsigned char w;
 };
 
 /* Parse [-lani−dR1]... [--] [path...]. *first = first operand index. */
@@ -41,6 +57,7 @@ int lsx_parse(int argc, char **argv, struct lsx_opts *out, int *first)
     out->dir_only = 0;
     out->recursive = 0;
     out->one_per_line = 0;
+    out->multi_col = 0;
     out->color_mode = COLOR_AUTO;
     while (i < argc) {
         const char *a = argv[i];
@@ -68,7 +85,10 @@ int lsx_parse(int argc, char **argv, struct lsx_opts *out, int *first)
             case 'n': out->numeric = 1; break;
             case 'd': out->dir_only = 1; break;
             case 'R': out->recursive = 1; break;
-            case '1': out->one_per_line = 1; break;
+            /* -1 and -C are order-dependent: the last one wins, like the
+             * reference (A2-1841). */
+            case '1': out->one_per_line = 1; out->multi_col = 0; break;
+            case 'C': out->multi_col = 1; out->one_per_line = 0; break;
             default: return -1;
             }
         }
@@ -224,6 +244,103 @@ int lsx_add_name(char names[][LSX_NAME_CAP], int *count, const char *name)
     names[*count][k] = '\0';
     (*count)++;
     return 1;
+}
+
+/* A2-1841: $COLUMNS -> a usable layout width.  Strict decimal digits
+ * only; unset, empty, non-numeric, zero and absurd values return the
+ * fallback (GNU ls prints a diagnostic and falls back too), and values
+ * past LSX_MAX_WIDTH clamp so the 16-bit layout arithmetic cannot
+ * overflow. */
+int lsx_parse_width(const char *s, int fallback)
+{
+    unsigned long v = 0;
+    int i, digits = 0;
+    if (!s || !*s)
+        return fallback;
+    for (i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return fallback;
+        v = v * 10UL + (unsigned long)(s[i] - '0');
+        digits = 1;
+        if (v > 100000UL)
+            return fallback;
+    }
+    if (!digits || v == 0)
+        return fallback;
+    if (v > (unsigned long)LSX_MAX_WIDTH)
+        v = (unsigned long)LSX_MAX_WIDTH;
+    return (int)v;
+}
+
+/* A2-1841: column-major layout (fill down, then across) matching the
+ * reference `ls -C`.  Searches one row at a time upward -- the fewest
+ * rows (most columns) whose padded total fits `width` wins, so the
+ * chosen column count is ceil(n/rows) and no column is ever empty.
+ * colw[] receives each column's display width; cells[i].w is the cell's
+ * display width with ANSI escapes excluded.  Returns the column count
+ * (>= 1).  All arithmetic stays in 16-bit range: cols <= LSX_MAX_COLS,
+ * rows <= LSX_MAX_ENTRIES, and the running total is bounded by
+ * LSX_MAX_COLS * (LSX_MAX_WIDTH + 2). */
+int lsx_cols(const struct lx_cell *cells, int n, int width,
+             unsigned char *colw, int cap)
+{
+    int cols, rows, c, i;
+    if (n <= 0 || cap <= 0 || !cells || !colw)
+        return 1;
+    if (width < 1)
+        width = 1;
+    if (width > LSX_MAX_WIDTH)
+        width = LSX_MAX_WIDTH;
+    if (n < cap)
+        cap = n;                            /* never more columns than cells */
+    /* Largest column count first, rows = ceil(n/cols) for that grid (the
+     * reference ls -C shape: a trailing column may be short or, for some
+     * counts, empty).  The first grid whose padded total fits wins. */
+    for (cols = cap; cols >= 2; cols--) {
+        rows = (n + cols - 1) / cols;
+        {
+            int total = 0, ok = 1;
+            for (c = 0; c < cols && ok; c++) {
+                int lo = c * rows, hi = lo + rows, w = 0;
+                if (hi > n)
+                    hi = n;
+                for (i = lo; i < hi; i++)
+                    if (cells[i].w > w)
+                        w = cells[i].w;
+                total += w;
+                if (c + 1 < cols)
+                    total += 2;
+                if (total > width)
+                    ok = 0;
+                else
+                    colw[c] = (unsigned char)w;
+            }
+            if (ok)
+                return cols;
+        }
+    }
+    colw[0] = 0;                            /* single column: no padding */
+    return 1;
+}
+
+/* A2-1841: sort cells by bytewise name order, moving the whole cell (the
+ * A2-894 entry cap is already enforced by the collector). */
+void lsx_sort_cells(struct lx_cell *cells, int n)
+{
+    int i, j;
+    if (!cells || n < 2)
+        return;
+    if (n > LSX_MAX_ENTRIES)
+        n = LSX_MAX_ENTRIES;
+    for (i = 1; i < n; i++) {
+        struct lx_cell tmp = cells[i];
+        j = i - 1;
+        while (j >= 0 && strcmp(cells[j].name, tmp.name) > 0) {
+            cells[j + 1] = cells[j];
+            j--;
+        }
+        cells[j + 1] = tmp;
+    }
 }
 
 /* ---- uid/gid name cache (A2-894) ----------------------------------------

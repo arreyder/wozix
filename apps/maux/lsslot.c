@@ -44,6 +44,7 @@
 #include <kstat.h>
 
 #include "lsslot_core.h"
+#define TF_BUFFERED   /* A2-1921: stage fd 1 and write once per line, not once per piece */
 #include "tinyfmt.h"
 
 extern void lss_read_page(unsigned char page);
@@ -61,8 +62,23 @@ unsigned lss_rom_crc(void)
     return crc;
 }
 
+#ifdef LSS_HOST
+/* A2-1921 host harness (apps/maux/lsslot_out_host_test.c): the bus is the
+ * harness's lss_host_mem, so the whole scan runs on the host.  The guest
+ * build keeps the real soft switches and slot space. */
+extern unsigned char lss_host_mem[0x10000];
+#define LSS_PTR(addr) ((volatile unsigned char *)&lss_host_mem[addr])
+#define C017      lss_host_mem[0xC017]
+#define CLRROM    lss_host_mem[0xCFFF]
+#define INTC3ROM  lss_host_mem[0xC00A]
+#define SLOTC3ROM lss_host_mem[0xC00B]
+#else
+#define LSS_PTR(addr) ((volatile unsigned char *)(addr))
 #define C017 (*(volatile unsigned char *)0xC017)
 #define CLRROM (*(volatile unsigned char *)0xCFFF)
+#define INTC3ROM  (*(volatile unsigned char *)0xC00Au)
+#define SLOTC3ROM (*(volatile unsigned char *)0xC00Bu)
+#endif
 
 /* One pure bus read: the value is returned, nothing is written back. The
  * A2-657 audit found `p[x] = p[x]` here, which the compiler faithfully
@@ -92,6 +108,9 @@ static void dec2(int fd, unsigned v)
 
 static unsigned char cogs_rd(unsigned char slot, unsigned char reg)
 {
+#ifdef LSS_HOST
+    return lss_host_mem[0xC000u + ((unsigned)slot << 4) + reg];
+#else
     unsigned char v = 0;
 
     switch ((unsigned char)(0x80 + (slot << 4) + reg)) {
@@ -99,6 +118,7 @@ static unsigned char cogs_rd(unsigned char slot, unsigned char reg)
     COGS_SLOT(D) COGS_SLOT(E) COGS_SLOT(F)
     }
     return v;
+#endif
 }
 
 /* cogs.drv's presence test: eight samples of ID/VERSION/STATUS, reads +1/+5/+6 only.
@@ -124,11 +144,13 @@ static int cogs_present(unsigned char slot, unsigned char *id0,
  * $C00A selects the internal $C3xx ROM (the chip's socket), and $C00B puts slot 3's
  * own ROM back when that was the selected one. The 128 reads are the chip's own
  * protocol; a bus without a chip answers with the ROM's bit and fails the BCD checks. */
-#define INTC3ROM  (*(volatile unsigned char *)0xC00Au)
-#define SLOTC3ROM (*(volatile unsigned char *)0xC00Bu)
 
 static int nsc_read_clock(unsigned char reg[8])
 {
+#ifdef LSS_HOST
+    (void)reg;
+    return 0;                   /* the mock bus has no No-Slot Clock */
+#else
     unsigned char had_slot3 = C017;
     int ok;
 
@@ -137,6 +159,7 @@ static int nsc_read_clock(unsigned char reg[8])
     if (had_slot3 & 0x80u)
         SLOTC3ROM = 0;
     return ok;
+#endif
 }
 
 /* A2-894: the live $C011-$C01F page, named. Two lines keep it readable on a
@@ -225,15 +248,15 @@ int main(int argc, char **argv)
     }
     if (verbose) {
         unsigned char sw[15];
-        volatile unsigned char *page = (volatile unsigned char *)0xC000u;
+        volatile unsigned char *page = LSS_PTR(0xC000u);
         for (i = 0; i < 15; i++)
             sw[i] = page[0x11 + i];     /* pure reads, $C011-$C01F */
         sw_summary(sw);
     }
 
     for (slot = 1; slot <= 7; ++slot) {
-        volatile unsigned char *p = (volatile unsigned char *)(0xC000u + (slot << 8));
-        volatile unsigned char *io = (volatile unsigned char *)(0xC080u + (slot << 4));
+        volatile unsigned char *p = LSS_PTR(0xC000u + (slot << 8));
+        volatile unsigned char *io = LSS_PTR(0xC080u + (slot << 4));
         unsigned char b01 = 0, b03 = 0, b05 = 0, b07 = 0, b0b = 0, b0c = 0;
         unsigned char cogs_id = 0, cogs_ver = 0, cogs_sta = 0;
         unsigned type = LSS_NONE, rtr = 0, rcr = 0;
@@ -392,5 +415,6 @@ int main(int argc, char **argv)
     }
     (void)CLRROM;                       /* any $CFFF access (even a read)
                                          * deselects a selected $C800 ROM */
+    (void)tf_flush();                   /* nothing pending after a '\n', but never leave a tail */
     return 0;
 }

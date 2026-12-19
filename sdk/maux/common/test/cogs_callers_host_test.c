@@ -407,7 +407,7 @@ static void test_sha256sum(void)
     };
     static const unsigned lens[3] = { 0, 3, COGS_HASH_AQ_MAX };
     unsigned char want[COGS_HASH_DIGEST], md[COGS_HASH_DIGEST];
-    static unsigned char big[COGS_HASH_AQ_MAX + 1];
+    static unsigned char big[COGS_HASH_MAX + 1];
     unsigned i;
 
     for (i = 0; i < sizeof sha_vec; ++i)
@@ -435,13 +435,15 @@ static void test_sha256sum(void)
               "sha256: success closes the session");
     }
 
-    /* Over the owned service's frame cap: refused before the FIFO is
-     * touched -- the caller's cue to use the 65C02 software engine. */
+    /* Over the card's one-shot HASH frame (A2-1832: hash_once now sends
+     * the full COGS_HASH_MAX frame without the 1,040-byte staging copy):
+     * refused before the FIFO is touched -- the caller's cue to use the
+     * 65C02 software engine. */
     memset(&aq, 0, sizeof aq);
     memset(&f, 0, sizeof f);
     check(cogs_aq_open(&aq, &XPORT, &f) == 0, "sha256: cap session opens");
-    check(cogs_aq_hash_once(&aq, big, COGS_HASH_AQ_MAX + 1, md, 1000, NULL) == -1 &&
-          f.sn == 0, "sha256: over the service frame falls back without a send");
+    check(cogs_aq_hash_once(&aq, big, COGS_HASH_MAX + 1, md, 1000, NULL) == -1 &&
+          f.sn == 0, "sha256: over the card's HASH frame falls back without a send");
     check(aq.state == COGS_AQ_CLOSED && f.lease == 0 && f.acq == f.rel,
           "sha256: cap fallback closes the session");
 

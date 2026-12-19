@@ -22,6 +22,7 @@
 #include <time.h>
 
 #include "tz.h"
+#include "hostname_core.h"   /* A2-1818: /etc/hostname first-token read */
 #include "logfmt.h"
 
 /* A2-1637: the RFC 3164 local timestamp "Mmm dd HH:MM:SS " (16 bytes with
@@ -61,6 +62,15 @@ int main(int argc, char *argv[])
     struct maux_tz tz;
 
     remote[0] = '\0';
+    {
+        /* A2-1818: name the machine from /etc/hostname (first token); the
+         * formatter keeps LF_HOST "apple2e" when the file is missing or
+         * empty.  One read, before any line is built. */
+        char hb[LF_HOST_MAX];
+
+        if (hn_read(hb, sizeof hb) > 0)
+            lf_set_host(hb);
+    }
     maux_tz_load(&tz, 0, 0);
     if (lf_stamp(stamp, &tz) == 0)
         sp = stamp;

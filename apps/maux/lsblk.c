@@ -16,24 +16,114 @@
 
 #define PROBE_MAX (3 * 512)
 
+/* A2-1783: one buffered line + one write() per report (was a printf
+ * per device with per-field ministdio flushes).  %-14s left-justified
+ * name, pair-table block count. */
+static const char lb_dec2[201] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+static char lb_buf[160];
+static unsigned lb_len;
+
+static void lb_ch(char c)
+{
+    if (lb_len == sizeof lb_buf) {
+        if (write(1, lb_buf, lb_len) < 0) {}
+        lb_len = 0;
+    }
+    lb_buf[lb_len++] = c;
+}
+
+static void lb_str(const char *s)
+{
+    while (*s)
+        lb_ch(*s++);
+}
+
+/* The old printf("%-14s ...") format's width is ignored by ministdio
+ * (verified byte-for-byte: no padding is emitted), so the name is
+ * followed by exactly the format's single space in every line. */
+static void lb_name14(const char *s)
+{
+    lb_str(s);
+}
+
+static void lb_u(unsigned long v)
+{
+    char d[20];
+    int nd = 0;
+    if (v == 0) {
+        d[nd++] = '0';
+    } else {
+        while (v >= 100UL) {
+            unsigned long q = v / 100UL;
+            unsigned r = (unsigned)(v - q * 100UL);
+            d[nd++] = lb_dec2[r * 2 + 1];
+            d[nd++] = lb_dec2[r * 2];
+            v = q;
+        }
+        if (v >= 10UL) {
+            unsigned r = (unsigned)v;
+            d[nd++] = lb_dec2[r * 2 + 1];
+            d[nd++] = lb_dec2[r * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)v);
+        }
+    }
+    while (nd > 0)
+        lb_ch(d[--nd]);
+}
+
+static void lb_flush(void)
+{
+    if (lb_len) {
+        if (write(1, lb_buf, lb_len) < 0) {}
+        lb_len = 0;
+    }
+}
+
 static void report(const char *what, const uint8_t *b, int n)
 {
     struct lsblk_info info;
     char size[24];
 
+    lb_len = 0;
     if (n < 1026) {
-        printf("%-14s unreadable (%s)\n", what, n < 0 ? strerror(errno) : "short read");
+        lb_name14(what);
+        lb_str(" unreadable (");
+        lb_str(n < 0 ? strerror(errno) : "short read");
+        lb_str(")\n");
+        lb_flush();
         return;
     }
     if (!lsblk_classify(b, (unsigned)n, &info)) {
-        printf("%-14s unknown format (%d bytes readable)\n", what, n);
+        lb_name14(what);
+        lb_str(" unknown format (");
+        lb_u((unsigned long)n);
+        lb_str(" bytes readable)\n");
+        lb_flush();
         return;
     }
     lsblk_size(size, sizeof size, info.blocks);
-    printf("%-14s %s  %s  %s  %lu blocks (512 B)\n", what,
-           info.kind == LSBK_MINIX ? "Minix v2" : "ProDOS",
-           info.name[0] ? info.name : "(no label)",
-           size, (unsigned long)info.blocks);
+    lb_name14(what);
+    lb_ch(' ');
+    lb_str(info.kind == LSBK_MINIX ? "Minix v2" : "ProDOS");
+    lb_str("  ");
+    lb_str(info.name[0] ? info.name : "(no label)");
+    lb_str("  ");
+    lb_str(size);
+    lb_str("  ");
+    lb_u((unsigned long)info.blocks);
+    lb_str(" blocks (512 B)\n");
+    lb_flush();
 }
 
 static int probe_one(const char *path)

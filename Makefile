@@ -158,7 +158,7 @@ MAUX_SDK_C := fileio osmaperrno fdstat fdops envinit env proc pid dir stat fs po
 # cc65 would not compile them. cogsctl is LLVM-only for the same reason.
 # A2-1397 adds the shared session opener and the resolver's CoGS backend;
 # random.c is dual (its card half is #ifdef __clang__, software half cc65).
-MAUX_LLVM_ONLY_C := cogs_port cogs_open resolve_cogs
+MAUX_LLVM_ONLY_C := cogs_port cogs_open resolve_cogs cogs_sha
 MAUX_CC65_INC := -I sdk/maux/include
 MAUX_LLVM_INC := -I sdk/maux/include/llvm -I sdk/maux/include
 $(MAUX_SDK)/maux.lib: $(MAUX_SDK_SRC) Makefile
@@ -185,6 +185,7 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) $$opt -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/rw.o sdk/maux/llvm-mos/rw.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/ministdio.o sdk/maux/llvm-mos/ministdio.c
+	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -DOUT_BUF_SIZE=64u -c -o $(MAUX_SDK)/llvm/ministdio64.o sdk/maux/llvm-mos/ministdio.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/llvm/crc16.o sdk/maux/llvm-mos/crc16.s
 	$(LLVM)/llvm-ar rcsD $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/llvm/rw.o $(MAUX_SDK)/llvm/ministdio.o $(MAUX_SDK)/llvm/crc16.o $(addprefix $(MAUX_SDK)/llvm/,$(addsuffix .o,$(MAUX_SDK_C) $(MAUX_LLVM_ONLY_C)))
 	mv $(MAUX_SDK)/libmaux.a.tmp $(MAUX_SDK)/libmaux.a
@@ -204,8 +205,8 @@ MAUX_CL65 := sdk/maux/bin/maux-cl65
 MAUX_LC_BID = python3 scripts/lc-build-id.py --source $< --crt0 sdk/maux/llvm-mos/crt0-lc.S --ldscript sdk/maux/llvm-mos/link-lc.ld --lib $(MAUX_SDK)/libmaux.a --compiler $(LLVM)/mos-common-clang --linker $(LLVM)/ld.lld --driver $(MAUX_LLVM)
 $(BIN)/maux-llvm/msh.bin: apps/maux/msh.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
-	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -fno-builtin -DMSH_USE_LC"); \
-	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -fno-builtin -DMSH_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -fno-builtin -DMSH_USE_LC -Wl,-O2"); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -fno-builtin -DMSH_USE_LC -Wl,-O2 -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/awk.bin: apps/maux/awk.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DAWK_USE_LC"); \
@@ -318,6 +319,13 @@ $(BIN)/maux-llvm/inetd.bin: apps/maux/inetd.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS)
 $(BIN)/maux-llvm/hexdump.bin: apps/maux/hexdump.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-1839: native file-comparison ports (raw maux I/O, MAUX_NOSTDIO)
+$(BIN)/maux-llvm/cmp.bin: apps/maux/cmp.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+$(BIN)/maux-llvm/comm.bin: apps/maux/comm.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/bsort.bin: apps/maux/bsort.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
@@ -344,7 +352,7 @@ $(A2BOOT)/stub-woz.bin: $(A2BOOT_SRC)/stub.S $(A2BOOT_SRC)/stub.ld $(LLVM_STAMP)
 	$(A2BOOT_CC) -DWOZ128 -T $(A2BOOT_SRC)/stub.ld -o $@ $<
 .PHONY: a2boot
 a2boot: $(A2BOOT)/stage1.bin $(A2BOOT)/stage2.bin $(A2BOOT)/stub.bin $(A2BOOT)/stub-old.bin $(A2BOOT)/stub-woz.bin ## Direct Minix Boot loader, Phase A (A2-878)
-$(BIN)/maux-llvm/lsslot.bin: apps/maux/lsslot.c apps/maux/lsslot_rom.S $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/lsslot.bin: apps/maux/lsslot.c apps/maux/lsslot_rom.S sdk/maux/include/tinyfmt.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/lsslot.c apps/maux/lsslot_rom.S
 # A2-876: mem's access stub is assembly. peek and poke are the same program
@@ -364,6 +372,13 @@ $(BIN)/maux-llvm/a2mux.bin: apps/maux/a2mux.c apps/maux/a2mux_core.h apps/maux/a
 	@mkdir -p $(@D)
 	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DA2MUX_USE_LC"); \
 	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DA2MUX_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-1947/A2-1968: find has no apps/maux/find.c -- it is the upstream maux
+# asm tool delivered by the local patch stack (0036 ABSROOT).  The card
+# builders stage this path as /bin/find, so give it a first-class target;
+# stage_make_tools() otherwise aborts the whole named-tool make on it.
+$(BIN)/maux-llvm/find.bin: third_party/src/maux-patched/build/find.bin
+	@mkdir -p $(@D)
+	cp $< $@
 $(BIN)/maux-llvm/stty.bin $(BIN)/maux-llvm/getty.bin $(BIN)/maux-llvm/who.bin $(BIN)/maux-llvm/w.bin $(BIN)/maux-llvm/login.bin $(BIN)/maux-llvm/su.bin $(BIN)/maux-llvm/passwd.bin $(BIN)/maux-llvm/chpasswd.bin $(BIN)/maux-llvm/credtest.bin $(BIN)/maux-llvm/sesstest.bin $(BIN)/maux-llvm/settime.bin $(BIN)/maux-llvm/resvtest.bin $(BIN)/maux-llvm/lattest.bin $(BIN)/maux-llvm/write.bin $(BIN)/maux-llvm/wall.bin $(BIN)/maux-llvm/mesg.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
@@ -456,6 +471,12 @@ $(BIN)/maux-llvm/mount.bin: apps/maux/mount.c apps/maux/mount_tool.h os/maux/dir
 $(BIN)/maux-llvm/umount.bin: apps/maux/umount.c apps/maux/mount_tool.h os/maux/direct/mount_core.h $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -I os/maux/direct -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/umount.c
+# A2-1930: these link the 64 B ministdio (MAUX_STDIO_BUF=64), not the 255 B default.
+# ping and fsck have no soft-stack room for +191 B (10 B / 137 B spare at RC4).
+# netd never writes stdout; its +191 B .bss shift moves the SSC burst phase
+# enough that check-direct-ssc-burst drops 8 frames (jumper-off slip 9600/176).
+# Make does not track the env: rm the .bin to relink after changing this list.
+$(BIN)/maux-llvm/ping.bin $(BIN)/maux-llvm/fsck.bin $(BIN)/maux-llvm/netd.bin: export MAUX_STDIO_BUF := 64
 # A2-699: pack 2 (read-only fsck + du + touch), same tinyfmt -Oz recipe.
 $(BIN)/maux-llvm/fsck.bin: apps/maux/fsck.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
@@ -467,9 +488,11 @@ $(BIN)/maux-llvm/touch.bin: apps/maux/touch.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libma
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/touch.c
 # A2-704: lsx (POSIX-style ls; named lsx so it never shadows native ls).
-$(BIN)/maux-llvm/lsx.bin: apps/maux/lsx.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+# A2-1860: Language Card link (multi-column cells + timezone -l overflow flat).
+$(BIN)/maux-llvm/lsx.bin: apps/maux/lsx.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
-	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/lsx.c
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DLSX_USE_LC"); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DLSX_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 # A2-1637: timezone tools.  date and tzset are tinyfmt-only (no stdio) so
 # they stay near the native date's 2.3 KiB instead of pulling mini-stdio in.
 $(BIN)/maux-llvm/date.bin $(BIN)/maux-llvm/tzset.bin: $(BIN)/maux-llvm/%.bin: apps/maux/%.c apps/maux/date_core.h $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
@@ -478,9 +501,10 @@ $(BIN)/maux-llvm/date.bin $(BIN)/maux-llvm/tzset.bin: $(BIN)/maux-llvm/%.bin: ap
 
 # A2-1637: the same C ls (timezone-aware -l) under its usual name for the
 # direct-boot workstation image; lsx.c is the one source, ls.c the name.
-$(BIN)/maux-llvm/ls.bin: apps/maux/ls.c apps/maux/lsx.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+$(BIN)/maux-llvm/ls.bin: apps/maux/ls.c apps/maux/lsx.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/link-lc.ld $(MAUX_LLVM) scripts/lc-build-id.py
 	@mkdir -p $(@D)
-	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/ls.c
+	bid=$$($(MAUX_LC_BID) --flags "MAUX_NOSTDIO=1 MAUX_LC=1 -mcpu=mos65c02 -Oz -DLSX_USE_LC"); \
+	MAUX_NOSTDIO=1 MAUX_LC=1 $(MAUX_LLVM) -Oz -DLSX_USE_LC -Wl,--defsym=__maux_lc_build_id=0x$$bid -Wl,-Map=$(@:.bin=.map) -o $@ $<
 # A2-705: identity tools (id/whoami/groups over the SDK pwd/grp database).
 $(BIN)/maux-llvm/id.bin: apps/maux/id.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
@@ -755,8 +779,8 @@ $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 # Ports: upstream C utilities built unmodified as native maux commands
 # (ports/*/README.md has provenance). Sources: scripts/fetch-ports.sh.
 SBASE := third_party/src/sbase
-PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink
-SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 sha512 ealloc strlcpy strlcat reallocarray concat getlines linecmp parseoffset strsep strtonum unescape writeall
+PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink grep sort
+SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 sha512 ealloc strlcpy strlcat reallocarray concat getlines linecmp parseoffset strsep strtonum unescape writeall strcasestr eregcomp memmem
 SBASE_LIBUTF := fgetrune fputrune rune utf utftorunestr runetype
 PORTS := $(BUILD)/ports
 SBASE_PATCHES := $(sort $(wildcard ports/sbase/patches/*.patch))
@@ -803,7 +827,11 @@ $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/ra
 	mv $@.tmp $@
 
 # Unified Unix usability image: patched maux kernel + sbase ports + msh + native Unix utilities
-MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi ed a2proactive
+MAUX_UNIX_APPS := msh bsort rgrep awk tar seq hexdump base64 tac stat less uptime free ups top vmstat iostat netstat cc evi ed wc a2proactive
+# A2-1816 (ported from A2-1757/A2-1771 native text-pipeline line)
+MAUX_UNIX_APPS += tr cut paste
+# A2-1839 (ported from A2-1759/A2-1782)
+MAUX_UNIX_APPS += cmp comm
 MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
 maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
 $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk

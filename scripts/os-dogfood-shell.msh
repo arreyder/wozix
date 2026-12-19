@@ -1,0 +1,20 @@
+# A2-1928 Pillar 2 (part D): shell language features on RC4.
+# Kept in its own small script: A2-1928 F1 found that a redirected for/if
+# inside a larger script silently truncates msh, so the compound features
+# are isolated here and the whole script is host-validated first.
+D=/root/os-dogfood
+cd $D
+echo P2-SH-START > p2-sh.log
+for i in 1 2 3; do echo $i; done > p2-for2.out
+echo P2 sh-for ran >> p2-sh.log
+if true; then echo yes; fi > p2-if.out
+echo P2 sh-if ran >> p2-sh.log
+echo $((2+3*4)) > p2-arith2.out
+echo P2 sh-arith ran >> p2-sh.log
+VAR=dogfood
+export VAR
+echo $VAR > p2-var2.out
+echo P2 sh-var ran >> p2-sh.log
+echo "it's quoted" > p2-quote2.out
+echo P2 sh-quote ran >> p2-sh.log
+echo P2-DONE >> p2.log

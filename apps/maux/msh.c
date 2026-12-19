@@ -236,7 +236,7 @@ static NOINLINE char *xstrndup(const char *s, u16 n)
 static NOINLINE char *xstrdup(const char *s) { return xstrndup(s, (u16)strlen(s)); }
 static NOINLINE u8 streq(const char *a, const char *b) { return (u8)(strcmp(a, b) == 0); }
 
-static void sb_init(SB *b) { b->d = 0; b->n = b->c = 0; }
+static NOINLINE void sb_init(SB *b) { b->d = 0; b->n = b->c = 0; }
 /* A2-821: sb_n can be entered frameless (sibling jmp) on the
  * failed-open exit path; its epilogue then pops stack residue.
  * sb_n is now a NOINLINE trampoline planting a real jsr frame
@@ -366,17 +366,24 @@ static NOINLINE void dir_walk(const char *dir, void (*cb)(const char *name))
     if (read(fd, blk, 512) != 512 || (blk[4] & 0xF0) < 0xE0) { free(blk); close(fd); return; }
     entlen = blk[0x23]; epb = blk[0x24]; fcnt = (u16)(blk[0x25] | ((u16)blk[0x26] << 8)); slot = 1;
     while (seen < fcnt) {
-        static char dnm[16]; u8 *e, n, i; u16 cm;
+        /* A2-1920: a direct-boot Minix directory holding a name over 15
+         * characters is synthesized with 56-byte entries; e[39] is the full
+         * length and e[40..54] the characters after the standard 15.  The
+         * merged loop keeps the added code small (msh is within 100 B of the
+         * $BE00 ceiling at RC4; see the A2-1920 report). */
+        static char dnm[31]; u8 *e, n, i; u16 cm; const u8 *p;
         if (slot >= epb) { if (read(fd, blk, 512) != 512) break; slot = 0; }
         e = blk + 4 + (u16)slot * entlen; ++slot;
         if (!(e[0] & 0xF0)) continue;
         ++seen; n = (u8)(e[0] & 0x0F);
+        p = e + 1;
+        if (entlen >= 40 && e[39] > 15) n = e[39] > 30 ? 30 : e[39];
         /* GS/OS case word (bytes $1C/$1D): bit 15 = valid, then one bit per
          * character, set = lower case. Without it a name is ProDOS upper case
          * and is folded; a Minix directory sets it with no bits (verbatim). */
         cm = (u16)(e[0x1C] | ((u16)e[0x1D] << 8));
         if (!(cm & 0x8000)) cm = 0xFFFF;
-        for (i = 0; i < n; ++i) { char c = (char)(e[1 + i] & 0x7F); cm <<= 1; dnm[i] = ((cm & 0x8000) && c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c; }
+        for (i = 0; i < n; ++i) { char c; if (i == 15) p = e + 40; c = (char)(*p++ & 0x7F); cm <<= 1; dnm[i] = ((cm & 0x8000) && c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c; }
         dnm[n] = 0; cb(dnm);
     }
     free(blk); close(fd);
@@ -531,7 +538,22 @@ static NOINLINE u8 find_cmd(const char *cmd, char *out)
 {
     const char *p;
     if (!cmd || !*cmd) return 0;
-    if (strchr(cmd, '/')) { strcpy(out, cmd); return (u8)(file_kind(out, 0) == 1); }
+    /* A2-1938: `out` is cmd_path[65] and neither copy below was bounded, so
+     * a path-form token >64 chars or a PATH-scan token longer than the
+     * 64-k room left overflowed it (ASAN global-buffer-overflow on HOST;
+     * adjacent BSS corruption on the //e).  Reject instead of copying: a
+     * >64-char path cannot exist (maux_path is shorter), and a no-slash
+     * command name is a single directory entry, whose length field is the
+     * low 4 bits (dir_walk: `n = e[0] & 0x0F`), so >15 chars can never
+     * name a real file.  With n <= 15 the PATH scan needs no further check:
+     * k is capped at 48 (+1 for '/') and 49+15+1 == sizeof(cmd_path).
+     * Over-length tokens are rejected as "not found" (a distinct
+     * ENAMETOOLONG message would cost ~25 B msh.bin does not have). */
+    if (strchr(cmd, '/')) {
+        if (strlen(cmd) > (u16)(sizeof(cmd_path) - 1)) return 0;
+        strcpy(out, cmd); return (u8)(file_kind(out, 0) == 1);
+    }
+    if (strlen(cmd) > (u16)(sizeof(fc_name) - 1)) return 0;
     if (fc_valid && fc_gen == path_gen && streq(fc_name, cmd)) { strcpy(out, fc_path); return 1; }
     p = vget("PATH"); if (!p || !*p) p = "/bin";
     while (*p) {
@@ -540,10 +562,8 @@ static NOINLINE u8 find_cmd(const char *cmd, char *out)
         if (k && out[k - 1] != '/') out[k++] = '/';
         strcpy(out + k, cmd);
         if (file_kind(out, 0) == 1) {
-            if (strlen(cmd) < sizeof(fc_name)) {
-                strcpy(fc_name, cmd); strcpy(fc_path, out);
-                fc_gen = path_gen; fc_valid = 1;
-            }
+            strcpy(fc_name, cmd); strcpy(fc_path, out);   /* n <= 15 here */
+            fc_gen = path_gen; fc_valid = 1;
             return 1;
         }
         if (*p == ':') ++p;
@@ -554,7 +574,11 @@ static NOINLINE u8 find_cmd(const char *cmd, char *out)
 static NOINLINE char *slurp_fd(int fd)
 {
     SB b; int n; sb_init(&b);
-    while ((n = read(fd, fbuf, 128)) > 0) {
+    /* A2-1944 (F10): read 255 B at a time.  Each sb_n regrow allocates
+     * old+chunk+33 before freeing old, and the guarded heap only coalesces
+     * backward, so 128 B steps crept the ~9.6 KiB heap's frontier until a
+     * ~2.2 KiB script OOMed (scripts/check-a21944-slurp-heap.py). */
+    while ((n = read(fd, fbuf, 255)) > 0) {
 #ifndef MSH_HOST
         if (fd >= 3) {
             u8 i;
@@ -1250,21 +1274,40 @@ static LC_CODE int run_builtin(i8 id, int ac, char **av)
 }
 
 /* ---- Syntax scanner ---- */
+/* A2-1944 (F1): a reserved word counts only in command position -- after a
+ * separator or then/do/else/elif/{/! -- never as an argument (`echo for`
+ * used to swallow the rest of the script as an unterminated loop). */
+/* A2-1968: deliberately NOT NOINLINE -- inlining this into kw_at's call
+ * sites is 36 B smaller, and the consolidated msh is over the $BE00
+ * cold-load ceiling without it (the scan is per-keyword, not per-byte). */
+static u8 cmd_pos(const char *base, const char *q)
+{
+    const char *t; u8 n, i; char c; u16 off;
+    do { if (q == base) return 1; c = *--q; } while (is_ws(c));
+    if (c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '\n') return 1;
+    off = (u16)(q - base);
+    for (t = "\4then\2do\4else\4elif\1{\1!"; (n = (u8)*t); t += n + 1) {
+        if (n > off + 1) continue;
+        for (i = 0; i < n && q[1 - n + i] == t[1 + i]; ++i) {}
+        if (i == n && (n == off + 1 || is_sep(q[-n]))) return 1;
+    }
+    return 0;
+}
+
 static NOINLINE u8 kw_at(const char *base, const char *p, const char *kw)
 {
     u16 kl = (u16)strlen(kw);
-    return (u8)((p == base || is_sep(p[-1])) && !strncmp(p, kw, kl) && is_sep(p[kl]));
+    return (u8)((p == base || is_sep(p[-1])) && !strncmp(p, kw, kl) && is_sep(p[kl]) &&
+                ((kw[0] == 'i' && kw[1] == 'n') || cmd_pos(base, p)));
 }
 
 static NOINLINE u8 compound_kind(const char *base, const char *p)
 {
+    const char *t; u8 k = 3;
     if (*p == '(') return 1;
     if (*p == '{' && is_sep(p[1])) return 2;
-    if (kw_at(base, p, "if"))    return 3;
-    if (kw_at(base, p, "while")) return 4;
-    if (kw_at(base, p, "until")) return 5;
-    if (kw_at(base, p, "for"))   return 6;
-    if (kw_at(base, p, "case"))  return 7;
+    for (t = "if\0while\0until\0for\0case\0"; *t; t += strlen(t) + 1, ++k)
+        if (kw_at(base, p, t)) return k;
     return 0;
 }
 
@@ -1277,27 +1320,19 @@ static NOINLINE char *skip_qcmt(char *base, char *p)
 
 static NOINLINE char *skip_compound(char *base, char *p)
 {
-    u8 k = compound_kind(base, p), d = 1;
+    u8 k = compound_kind(base, p), d = 1, c;
     if (!k) return p;
-    p += (k <= 2 ? 1 : k == 3 ? 2 : k == 6 ? 3 : k == 7 ? 4 : 5);
+    ++p; /* A2-1944: a keyword's 2nd char never starts a keyword match */
     while (*p && d) {
         char *nx = skip_qcmt(base, p); if (nx) { p = nx; continue; }
-        if (k == 1) { if (*p == '(') ++d; else if (*p == ')') --d; ++p; continue; }
-        if (k == 2) {
-            if (*p == '{' && (p == base || is_sep(p[-1])) && is_sep(p[1])) ++d;
-            else if (*p == '}' && (p == base || is_sep(p[-1])) && is_sep(p[1])) --d;
-            ++p; continue;
-        }
-        if (k == 3) {
-            if (kw_at(base, p, "if")) { ++d; p += 2; continue; }
-            if (kw_at(base, p, "fi")) { --d; p += 2; continue; }
-        } else if (k == 7) {
-            if (kw_at(base, p, "case")) { ++d; p += 4; continue; }
-            if (kw_at(base, p, "esac")) { --d; p += 4; continue; }
-        } else {
-            if (kw_at(base, p, "while") || kw_at(base, p, "until")) { ++d; p += 5; continue; }
-            if (kw_at(base, p, "for")) { ++d; p += 3; continue; }
-            if (kw_at(base, p, "done")) { --d; p += 4; continue; }
+        if (k == 1) { if (*p == '(') ++d; else if (*p == ')') --d; }
+        else if (k == 2) {
+            if ((p == base || is_sep(p[-1])) && is_sep(p[1])) {
+                if (*p == '{') ++d; else if (*p == '}') --d;
+            }
+        } else if ((c = compound_kind(base, p)) == k || ((u8)(k - 4) < 3 && (u8)(c - 4) < 3)) ++d;
+        else if (kw_at(base, p, k == 3 ? "fi" : k == 7 ? "esac" : "done")) {
+            p += (k == 3 ? 2 : 4); --d; continue;
         }
         ++p;
     }
@@ -1420,7 +1455,21 @@ static NOINLINE int exec_simple(char *s, i8 in_pipe, pid_t *pipe_pid)
 
     if (pipe_pid) *pipe_pid = -1;
     if (parse_scmd(s, sc) < 0) { rc = 2; goto done; }
-    if (pipe_pid && (sc->na || !sc->nw)) goto done;
+    if (pipe_pid && !sc->nw) goto done;
+    /* A2-1848: POSIX `VAR=val cmd`. For a program (not a builtin or
+     * function, judged on the unexpanded name) the command runs as
+     * `env NAME=val... cmd args`: the assignment words are expanded like
+     * arguments (so quote a value with IFS characters: A="a b" cmd) and
+     * /bin/env (src/bin/env.s, XCU env: operands shadow the inherited
+     * environment, UTILITY resolved on PATH) applies it to that child
+     * alone, so nothing reaches the shell's variables. A2-1832 found the
+     * prefixes parsed and then dropped; an in-shell envp overlay cost
+     * ~450-600 B of LLVM-MOS code against msh.real's 153 B under $BE00;
+     * this costs 60 B. */
+    if (sc->na && sc->nw && find_builtin(sc->words[0]) < 0 && !ffind(sc->words[0])) {
+        av[ac++] = xstrdup("env");
+        expand_words(sc->assigns, sc->na, av, &ac);
+    }
     expand_words(sc->words, sc->nw, av, &ac);
     if (pipe_pid) {
         if (ac > 0 && find_builtin(av[0]) < 0 && !ffind(av[0])) {
@@ -1894,15 +1943,28 @@ static i8 tty_raw(u8 on)
 }
 #endif
 
-/* n times the character c to the terminal */
-static NOINLINE void rep(char c, u8 n)
+/* A2-1921: a run of one character (BS moves, blank covers) is filled into
+ * fbuf -- idle while a line is typed (TAB's match list is built and consumed
+ * between keys) -- and written with one write(2), instead of one write per
+ * byte through the /bin/msh PTY relay.  eon is the staged byte count; every
+ * path flushes before returning and keeps eon + n <= 255 (ed_fix flushes
+ * between its two runs, ed_bs before its BS run, ed_go stages from empty). */
+static MSH_ZP u8 eon;
+
+static NOINLINE void ed_run(char c, u8 n)
 {
-    while (n--) outn(1, &c, 1);
+    memset(fbuf + eon, c, n);
+    eon += n;
+}
+static NOINLINE void ed_flush(void)
+{
+    outn(1, fbuf, eon);
+    eon = 0;
 }
 /* the cursor to column `to`: BS to go left, the text again to go right */
 static NOINLINE void ed_go(u8 to)
 {
-    if (ed_pos > to) { rep('\b', (u8)(ed_pos - to)); ed_pos = to; }
+    if (ed_pos > to) { ed_run('\b', (u8)(ed_pos - to)); ed_pos = to; ed_flush(); }
     if (ed_pos < to) { outn(1, line_buf + ed_pos, (u16)(to - ed_pos)); ed_pos = to; }
 }
 /* what changed: the text from column `from` (where the terminal's cursor is),
@@ -1910,8 +1972,19 @@ static NOINLINE void ed_go(u8 to)
 static NOINLINE void ed_fix(u8 from, u8 blanks)
 {
     outn(1, line_buf + from, (u16)(ed_len - from));
-    rep(' ', blanks);
-    rep('\b', (u8)(ed_len + blanks - ed_pos));
+    ed_run(' ', blanks);
+    /* A2-1927: ed_fix is the only two-run stager.  The BS count below is
+     * `blanks` (ed_set), or `blanks` is 1 (ed_del) or 0 (insert) with the
+     * count <= 254, so `blanks + count` can pass 255 only when blanks > 127:
+     * exactly the Ctrl-U/history repaint of a line >128 chars that used to
+     * wrap eon and run past fbuf[256].  Flush the spaces first then -- an
+     * earlier, shorter write, the byte stream unchanged.  (The generic
+     * `count > 255 - blanks` form costs +26..30 B and does not fit under
+     * the 2 B this binary has under $BE00.) */
+    if (blanks > 127)
+        ed_flush();
+    ed_run('\b', (u8)(ed_len + blanks - ed_pos));
+    ed_flush();
 }
 /* the whole line is `a` now, the cursor at its end */
 static NOINLINE void ed_set(const char *a)
@@ -1929,12 +2002,43 @@ static NOINLINE char rd1(void)
     return read(0, &c, 1) > 0 ? c : 0;
 }
 
+/* delete the character at the cursor: the tail moves up (the NUL too) */
+static LC_CODE void ed_shift(void)
+{
+    u8 i;
+    for (i = ed_pos; i < ed_len; ++i) line_buf[i] = line_buf[i + 1];
+    --ed_len;
+}
+
 /* delete the character at the cursor: the tail moves up, a blank covers the last */
 static LC_CODE void ed_del(void)
 {
-    u8 i;
-    for (i = ed_pos; i < ed_len; ++i) line_buf[i] = line_buf[i + 1];    /* the NUL too */
-    --ed_len; ed_fix(ed_pos, 1);
+    ed_shift();
+    ed_fix(ed_pos, 1);
+}
+
+/* A2-1921: Backspace used to be 3 one-byte writes at the end of the line and
+ * 14 mid-line, each one a separate write(2) the PTY relay magnified into the
+ * visible cursor dance on the 60 Hz CRT.  Delete the character before the
+ * cursor and stage the whole repaint -- BS, the tail shifted up, one blank,
+ * BS back to the cursor -- in fbuf, then emit it with one write(2): "\b \b"
+ * (3 bytes) at the end of the line, tail+3 mid-line.  Only a tail longer than
+ * 126 bytes, whose repaint cannot fit one 256-byte buffer, takes a second
+ * write (the BS run alone). */
+static LC_CODE void ed_bs(void)
+{
+    u8 q = (u8)(ed_pos - 1), tail = (u8)(ed_len - ed_pos);
+
+    ed_pos = q;
+    ed_shift();
+    fbuf[0] = '\b';
+    memcpy(fbuf + 1, line_buf + q, tail);
+    fbuf[tail + 1] = ' ';
+    eon = (u8)(tail + 2);
+    if (eon > 128)
+        ed_flush();
+    ed_run('\b', (u8)(tail + 1));
+    ed_flush();
 }
 
 static LC_CODE int read_line_ed(const char *pr)
@@ -1951,7 +2055,7 @@ static LC_CODE int read_line_ed(const char *pr)
         if (c == '\t') {
             if (ed_pos == ed_len) tab_complete();
         } else if (c == 8 || c == 127) {
-            if (ed_pos) { ed_go((u8)(ed_pos - 1)); ed_del(); }
+            if (ed_pos) ed_bs();
         } else if (c == 21) ed_set("");
         else if (c == 1) ed_go(0);
         else if (c == 5) ed_go(ed_len);

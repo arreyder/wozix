@@ -1,0 +1,13 @@
+# A2-1814 MAME smoke: the /etc/profile PS1 on the a2e0 workstation card.
+# The interactive prompt must be `a2e0$ ' on the console, and the old
+# identity tools must still agree: hostname(1) = a2e0, uname -n = a2e0.
+S=/root/a21814-s
+true > $S
+hostname > /root/a21814-h 2>&1
+echo H=$? >> $S
+uname -n > /root/a21814-n 2>&1
+echo N=$? >> $S
+echo A21814-DONE > /root/a21814-done
+sync
+echo A21814-BYEBYE > /root/a21814-byebye
+halt

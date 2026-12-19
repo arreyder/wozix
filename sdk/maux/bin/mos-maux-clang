@@ -24,9 +24,17 @@ if [ $link = 1 ]; then
     ldscript="$sdk/llvm-mos/link.ld"
     crt="$lib/crt0.o"
   fi
+  # A2-1930: MAUX_STDIO_BUF=64 links the 64 B ministdio (tools too tight for
+  # the default 255 B stdout buffer); it pre-empts libmaux.a(ministdio.o).
+  stdio=
+  case ${MAUX_STDIO_BUF:-} in
+    '') ;;
+    64) stdio="$lib/llvm/ministdio64.o" ;;
+    *) echo "mos-maux-clang: MAUX_STDIO_BUF must be 64 or unset" >&2; exit 1 ;;
+  esac
   exec "$llvm/mos-common-clang" -T "$ldscript" \
     -Wl,"$undef" \
-    -Wl,--gc-sections "$crt" "$@" \
+    -Wl,--gc-sections "$crt" $stdio "$@" \
     -Wl,--start-group "$lib/libmaux.a" -lc -Wl,--end-group \
     -linit-stack -lzero-bss -lcopy-zp-data -lexit-custom
 fi

@@ -1,0 +1,266 @@
+/* dir_host_test.c -- host test for the SDK directory reader
+ * (sdk/maux/common/dir.c) against the synthesized ProDOS directory blocks a
+ * direct-boot kernel serves (os/maux/direct/pdos.c).  A2-1920.
+ *
+ * The blocks are built by hand in a temp file and read through the real
+ * opendir()/readdir()/closedir() and maux_opendir()/maux_readdir() paths:
+ *
+ *   * narrow: the standard 39-byte entry, 13 per block, names up to 15
+ *     characters (a real ProDOS volume, or a Minix directory of short names);
+ *   * wide: the A2-1920 extension -- a directory holding a Minix name longer
+ *     than 15 characters is synthesized with 56-byte entries, e[39] = full
+ *     length (16..30), e[40..54] = characters 16..30, 9 per block;
+ *   * boundary lengths 1, 14, 15, 16, 17 ("cogs-ab-bench.msh"), 29, 30;
+ *   * multi-block walking with the wide geometry (block 0 holds 8 entries,
+ *     every later block 9).
+ *
+ * Exit 0 with "dir-host: PASS (N checks)" only when every name comes back
+ * whole; the A2-1920 driver script also runs this binary against the base
+ * revision of dir.c and requires it to fail there (the pre-fix reader
+ * truncates every wide name at 15 characters).
+ */
+#include <dirent.h>
+#include <maux.h>       /* maux_opendir()/maux_readdir(): the same reader */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* The SDK internal symbols dir.c references.  This test only opens real
+ * host files, so the synthetic-directory helpers never run: maux_mkpath
+ * reports failure (a nonzero error) and classify_syn() gives up before any
+ * syscall. */
+unsigned char maux_path[65];
+int _errno;                     /* the SDK errno.h maps errno to this */
+unsigned char maux_mkpath(unsigned char *dst, const char *name)
+{
+    (void)dst;
+    (void)name;
+    return 0x01;
+}
+unsigned char maux_syscall(unsigned char call, void *parm)
+{
+    (void)call;
+    (void)parm;
+    return 0xE2;                /* ERR_NOSYS */
+}
+unsigned maux_syscall_a(unsigned char call, void *parm)
+{
+    (void)call;
+    (void)parm;
+    return 0x100;               /* error bit set: no synthetic directory */
+}
+
+static int checks, failures;
+
+static void check(int ok, const char *what)
+{
+    checks++;
+    if (ok) {
+        printf("  ok   %s\n", what);
+    } else {
+        failures++;
+        printf("  FAIL %s\n", what);
+    }
+}
+
+#define BLK 512
+#define NARROW_ENTRY 39
+#define NARROW_PER 13
+#define WIDE_ENTRY 56
+#define WIDE_PER 9
+
+/* Entry names used by the fixtures; the wide list mixes the boundary lengths
+ * with five more long names so the second block is exercised. */
+static const char *wide_names[] = {
+    "a",
+    "abcdefghijklmn",               /* 14 */
+    "abcdefghijklmno",              /* 15 */
+    "abcdefghijklmnop",             /* 16 */
+    "cogs-ab-bench.msh",            /* 17: the live //e failure */
+    "abcdefghijklmnopqrstuvwxyz123",  /* 29 */
+    "abcdefghijklmnopqrstuvwxyz1234", /* 30 */
+    "longname-00-tail.dat",
+    "longname-01-tail.dat",
+    "longname-02-tail.dat",
+    "longname-03-tail.dat",
+    "longname-04-tail.dat",
+};
+#define NWIDE ((int)(sizeof(wide_names) / sizeof(wide_names[0])))
+
+/* One synthesized entry at e.  The kernel writes the same fields:
+ * storage/name-length, name, type, blocks, EOF, case word, aux; the wide
+ * continuation is e[39] (full length) and e[40..] (chars 16..). */
+static void put_entry(unsigned char *e, int entry, const char *name, int idx)
+{
+    unsigned len = (unsigned)strlen(name), i;
+    unsigned n = len > 15u ? 15u : len;
+
+    for (i = 0; i < n; i++)
+        e[1 + i] = (unsigned char)name[i];
+    e[0] = (unsigned char)(0x10 | n);            /* storage 1, name length */
+    e[0x10] = 0x04;                              /* file type */
+    e[0x13] = 1;                                 /* blocks */
+    e[0x14] = 0;
+    e[0x15] = (unsigned char)(idx + 1);          /* EOF, distinct per entry */
+    e[0x1D] = 0x80;                              /* case word valid, verbatim */
+    e[0x1F] = (unsigned char)idx;
+    if (entry >= 40 && len > 15u) {
+        e[39] = (unsigned char)len;
+        for (i = 15; i < len; i++)
+            e[40 + i - 15] = (unsigned char)name[i];
+    }
+}
+
+/* Write a directory of nnames entries with the given geometry (entry length
+ * and entries per block); the first block holds per-1 entries after its
+ * header, later blocks per.  Returns the number of 512-byte blocks. */
+static int write_dir(const char *path, const char **names, int nnames,
+                     int entry, int per)
+{
+    FILE *f = fopen(path, "wb");
+    unsigned char blk[BLK];
+    int done = 0, k = 0;
+
+    if (!f)
+        return -1;
+    while (done < nnames) {
+        int slot = k ? 0 : 1, cap = k ? per : per - 1, i;
+
+        memset(blk, 0, sizeof blk);
+        blk[4] = 0xE4;                           /* header: storage $E, "ROOT" */
+        memcpy(blk + 5, "ROOT", 4);
+        blk[4 + 0x1F] = (unsigned char)entry;    /* header entry length */
+        blk[4 + 0x20] = (unsigned char)per;      /* entries per block */
+        blk[4 + 0x21] = (unsigned char)nnames;
+        blk[4 + 0x22] = (unsigned char)(nnames >> 8);
+        blk[4 + 0x1D] = 0x80;
+        for (i = 0; i < cap && done < nnames; i++, done++, slot++)
+            put_entry(blk + 4 + (unsigned)entry * (unsigned)slot,
+                      entry, names[done], done);
+        if (fwrite(blk, 1, sizeof blk, f) != sizeof blk) {
+            fclose(f);
+            return -1;
+        }
+        k++;
+    }
+    fclose(f);
+    return k;
+}
+
+/* Read every name through the POSIX entry points and join them with '\n'. */
+static int read_names(const char *path, char *out, unsigned cap)
+{
+    DIR *d = opendir(path);
+    struct dirent *de;
+    unsigned used = 0;
+
+    out[0] = 0;
+    if (!d)
+        return -1;
+    while ((de = readdir(d)) != 0) {
+        unsigned n = (unsigned)strlen(de->d_name);
+
+        if (used + n + 2 > cap) {
+            closedir(d);
+            return -2;
+        }
+        memcpy(out + used, de->d_name, n);
+        used += n;
+        out[used++] = '\n';
+        out[used] = 0;
+    }
+    closedir(d);
+    return 0;
+}
+
+int main(void)
+{
+    char path[256], got[4096];
+    const char *narrow[] = { "abc", "abcdefghijklmno", "a2345678901234" };
+    char expect[4096];
+    unsigned i;
+    int n;
+
+    snprintf(path, sizeof path, "%s/dir-host-%ld.dat", "/tmp",
+             (long)getpid());
+
+    /* --- narrow geometry: standard ProDOS entries --------------------- */
+    n = write_dir(path, narrow, 3, NARROW_ENTRY, NARROW_PER);
+    check(n == 1, "narrow fixture is one block");
+    check(read_names(path, got, sizeof got) == 0, "narrow directory opens");
+    check(!strcmp(got, "abc\nabcdefghijklmno\na2345678901234\n"),
+          "narrow names (1, 15, 14) come back whole");
+    {
+        DIR *d = opendir(path);
+        struct dirent *de;
+
+        if (d) {
+            de = readdir(d);
+            check(de && strlen(de->d_name) == 3 && !strcmp(de->d_name, "abc"),
+                  "narrow d_name is NUL-terminated");
+            while ((de = readdir(d)) != 0)
+                ;
+            rewinddir(d);
+            de = readdir(d);
+            check(de && !strcmp(de->d_name, "abc"), "rewinddir restarts");
+            closedir(d);
+        } else {
+            check(0, "narrow directory reopens");
+        }
+    }
+
+    /* --- wide geometry: the A2-1920 long-name extension ---------------- */
+    n = write_dir(path, wide_names, NWIDE, WIDE_ENTRY, WIDE_PER);
+    check(n == 2, "wide fixture spans two blocks");
+    check(read_names(path, got, sizeof got) == 0, "wide directory opens");
+    expect[0] = 0;
+    for (i = 0; i < (unsigned)NWIDE; i++) {
+        strcat(expect, wide_names[i]);
+        strcat(expect, "\n");
+    }
+    check(!strcmp(got, expect), "wide names come back whole (all 12)");
+    check(strstr(got, "cogs-ab-bench.msh\n") != 0,
+          "the live //e 17-character name is whole");
+    check(strstr(got, "abcdefghijklmnopqrstuvwxyz1234\n") != 0,
+          "a 30-character name is whole");
+    check(strstr(got, "abcdefghijklmnop\n") != 0,
+          "a 16-character name is whole");
+
+    /* --- maux_readdir shares the reader -------------------------------- */
+    {
+        MAUX_DIR *d = maux_opendir(path);
+        struct maux_dirent *me;
+        int count = 0, ok = 1;
+
+        if (d) {
+            while ((me = maux_readdir(d)) != 0) {
+                if (count >= NWIDE || strcmp(me->d_name, wide_names[count]))
+                    ok = 0;
+                count++;
+            }
+            maux_closedir(d);
+        }
+        check(d != 0 && ok && count == NWIDE,
+              "POSIX and maux dirents carry the same names");
+    }
+
+    /* --- the extension is only honoured when the geometry says so ------ */
+    {
+        /* 16-char name in a 39-byte entry (a reader that does not check the
+         * entry length would read past the entry): must stay 15 chars. */
+        static const char *one[] = { "abcdefghijklmnop" };
+        unsigned char e[64];
+
+        memset(e, 0, sizeof e);
+        put_entry(e, 0, one[0], 0);
+        check(e[39] == 0 && (e[0] & 15) == 15 && e[40] == 0,
+              "a narrow entry never carries the continuation");
+    }
+
+    unlink(path);
+    printf("dir-host: %s (%d checks, %d failures)\n",
+           failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}

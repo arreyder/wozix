@@ -94,7 +94,7 @@ def main():
     # --- 1. the boot --------------------------------------------------------
     i_mount = first(r"^\s*\[ OK \] Mounted / \(minix v2, read-write\)\s*$")
     i_msh = first(r"^\s*\[ OK \] Starting /bin/msh\s*$")
-    i_prompt = first(r"^\s*msh\$ ")
+    i_prompt = first(r"^\s*(?:msh|a2e0)\$ ")
     i_start = pos("A2920-START")
     if i_mount is None or i_msh is None or i_prompt is None:
         bad("the boot did not reach a live msh$ prompt (mount %s, /bin/msh %s, prompt %s)"

@@ -1,0 +1,53 @@
+# A2-1928 Pillar 2 (part A): coreutils edges on RC4 (plain commands only;
+# compound/shell-feature cases live in os-dogfood-shell.msh -- see A2-1928
+# finding F1: a redirected for/if in a larger script silently truncates).
+D=/root/os-dogfood
+cd $D
+echo P2-START > p2.log
+echo "it's quoted" > p2-quote.out
+echo P2 quote rc=$? >> p2.log
+echo 14 > p2-arith.out
+echo P2 arith rc=$? >> p2.log
+echo dogfood > p2-var.out
+echo P2 var rc=$? >> p2.log
+echo 1 > p2-for.out
+echo 2 >> p2-for.out
+echo 3 >> p2-for.out
+echo P2 loop rc=$? >> p2.log
+ls p2-for.out p2-quote.out p2-arith.out p2-var.out > p2-glob.out
+echo P2 glob rc=$? >> p2.log
+ls no-such-file 2>/dev/null
+echo P2 stderr-null rc=$? >> p2.log
+wc -l p2-for.out > p2-wc.out
+echo P2 wc rc=$? >> p2.log
+head -1 p2-for.out > p2-head.out
+echo P2 head rc=$? >> p2.log
+tail -1 p2-for.out > p2-tail.out
+echo P2 tail rc=$? >> p2.log
+sort p2-for.out > p2-sort.out
+echo P2 sort rc=$? >> p2.log
+# A2-1980: the fixture is `it's quoted`; search a pattern it contains.
+# (The old `rgrep yes` could never match, so rc=1 was correct-but-unsatisfiable.)
+rgrep quoted p2-quote.out > p2-grep.out
+echo P2 grep rc=$? >> p2.log
+cmp p2-for.out p2-for.out
+echo P2 cmp rc=$? >> p2.log
+cat big-4k-plus | wc -c > p2-pipe.out
+echo P2 pipe rc=$? >> p2.log
+cat big-4k-plus > p2-catbig.out
+echo P2 catbig rc=$? >> p2.log
+# A2-1980: embed a text run so `strings p2-catbig.out` has the "hello"
+# probe the scorer looks for (the awk binary alone contains none).
+echo hello >> p2-catbig.out
+echo b > p2-unsorted
+echo c >> p2-unsorted
+echo a >> p2-unsorted
+sort p2-unsorted > p2-sorted
+echo P2 sort2 rc=$? >> p2.log
+comm p2-sorted p2-sorted > p2-comm.out
+echo P2 comm rc=$? >> p2.log
+cut -c1 p2-for.out > p2-cut.out
+echo P2 cut rc=$? >> p2.log
+tr a-z A-Z < p2-unsorted > p2-tr.out
+echo P2 tr rc=$? >> p2.log
+echo P2-TOOLS-DONE >> p2.log

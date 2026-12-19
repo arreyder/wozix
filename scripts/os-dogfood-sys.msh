@@ -1,0 +1,35 @@
+# A2-1928 Pillar 2 (part B): system info tools + scans on RC4.
+# Staged at /root/os-dogfood-sys.msh; appends to the p2.log of part A.
+D=/root/os-dogfood
+cd $D
+du tarin > p2-du.out
+echo P2 du rc=$? >> p2.log
+df > p2-df.out
+echo P2 df rc=$? >> p2.log
+ps > p2-ps.out
+echo P2 ps rc=$? >> p2.log
+id > p2-id.out
+echo P2 id rc=$? >> p2.log
+which ls > p2-which.out
+echo P2 which rc=$? >> p2.log
+lsslot > p2-lsslot.out
+echo P2 lsslot rc=$? >> p2.log
+free > p2-free.out
+echo P2 free rc=$? >> p2.log
+date > p2-date.out
+echo P2 date rc=$? >> p2.log
+uname -a > p2-uname.out
+echo P2 uname rc=$? >> p2.log
+uptime > p2-uptime.out
+echo P2 uptime rc=$? >> p2.log
+dmesg > p2-dmesg.out
+echo P2 dmesg rc=$? >> p2.log
+stat p2-catbig.out > p2-stat.out
+echo P2 stat rc=$? >> p2.log
+grep -c hello p1-cat.out > p2-grepc.out
+echo P2 grepc rc=$? >> p2.log
+find tarin > p2-find.out
+echo P2 find rc=$? >> p2.log
+strings p2-catbig.out > p2-strings.out
+echo P2 strings rc=$? >> p2.log
+echo P2-SYS-DONE >> p2.log

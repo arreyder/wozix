@@ -28,7 +28,7 @@ def boot(name, slot=None, extra=(), cmdline=None, commands=(), other=()):
     if slot:
         args += ['--cogs', str(slot), *extra]
     args += other
-    wait = 'msh$'
+    wait = 'a2e0$'  # A2-1814: /etc/profile PS1
     for i, command in enumerate(commands, 1):
         # A2-1633: pace the marker.  A command with a long output (cogsctl's
         # usage is ~300 bytes) can still be draining through the wrapper's

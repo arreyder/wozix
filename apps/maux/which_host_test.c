@@ -51,6 +51,24 @@ int main(void)
     CHECK(wc_join("/bin", "ls", out, 4) == -1, "a too-small buffer is refused");
     CHECK(wc_join("", "abcdef", out, 4) == -1, "a too-long name is refused");
 
+    /* A2-1930: the single-stat predicate equals the old stat+access rule
+     * (S_ISREG && (mode & 0111) && SDK access(X_OK) <=> owner x bit). */
+    {
+        unsigned m;
+        int bad = 0;
+        for (m = 0; m < 0x10000u; m++) {
+            int isreg = (m & 0xF000u) == 0x8000u;
+            int old = isreg && (m & 0111u) && (m & 0100u);
+            if (old != wc_mode_is_command(m))
+                bad++;
+        }
+        CHECK(!bad, "single-stat predicate == stat+access over all modes (%d differ)", bad);
+        CHECK(wc_mode_is_command(0x8000u | 0755u), "0755 regular file is a command");
+        CHECK(!wc_mode_is_command(0x8000u | 0011u), "group/other-x only is refused (SDK access)");
+        CHECK(!wc_mode_is_command(0x4000u | 0755u), "a directory is refused");
+        CHECK(!wc_mode_is_command(0x8000u | 0644u), "no x bit is refused");
+    }
+
     printf("which_core: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

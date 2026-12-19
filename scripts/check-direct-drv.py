@@ -33,7 +33,7 @@ SIM, ROM, W, IMAGE, ROOT = sys.argv[1:6]
 A2M = os.path.join(ROOT, 'build/tools/a2minix')
 CC65 = os.path.join(ROOT, 'toolchains/.install/cc65/bin')
 DRVDIR = os.path.join(ROOT, 'os/maux/direct/drv')
-PROMPT = 'msh$'
+PROMPT = 'a2e0$'  # A2-1814: /etc/profile PS1
 fails = []
 os.makedirs(W, exist_ok=True)
 

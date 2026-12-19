@@ -15,20 +15,36 @@
  * truncated.
  */
 #include <fcntl.h>
-#include <unistd.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "tinyfmt.h"
 #include "bc_core.h"
 
 static bc_ctx g_c;
 static char g_line[BC_LINE_MAX + 2];
 
+/* A2-1779: batched output behind the per-char callback (512-byte
+ * buffer, flushed after every printed statement, before every stderr
+ * diagnostic, and at bc_run exits). */
+static unsigned char bc_buf[512];
+static unsigned bc_len;
+
+static void bc_flush(void)
+{
+    if (bc_len) {
+        if (write(1, bc_buf, bc_len) < 0) {}
+        bc_len = 0;
+    }
+}
+
 static void put(void *ctx, char ch)
 {
     (void)ctx;
-    putchar(ch);
+    if (bc_len == sizeof bc_buf)
+        bc_flush();
+    bc_buf[bc_len++] = (unsigned char)ch;
 }
 
 /* Run all ;-separated statements on one line. */
@@ -50,12 +66,17 @@ static void run_line(const char *line)
                 ps.ctx = &g_c;
                 ps.p = stmt;
                 if (bc_stmt(&ps, &out, &is_expr) < 0) {
-                    fprintf(stderr, "bc: %s\n", g_c.err);
+                    bc_flush();
+                    tf_puts(2, "bc: ");
+                    tf_puts(2, g_c.err);
+                    tf_putc(2, '\n');
                 } else if (ps.tok.type != BC_T_END) {
-                    fprintf(stderr, "bc: trailing characters\n");
+                    bc_flush();
+                    tf_puts(2, "bc: trailing characters\n");
                 } else if (is_expr) {
                     bc_print(&g_c, out, put, 0);
-                    putchar('\n');
+                    put(0, '\n');
+                    bc_flush();
                 }
                 n = 0;
             }
@@ -67,66 +88,85 @@ static void run_line(const char *line)
             if (n < sizeof stmt - 1)
                 stmt[n++] = ch;
             else {
-                fprintf(stderr, "bc: line too long\n");
+                bc_flush();
+                tf_puts(2, "bc: line too long\n");
                 return;
             }
         }
     }
 }
 
-/* A2-1744: raw read replaces stdio here -- the guest libc fopen needs heap
- * the process may not have (the A2-1643 inetd lesson) and the A2-1740
- * smoke showed the same for service/jq.  maux text arrives high-bit set
- * with CR ends, so mask + translate like the other text tools. */
+/* A2-1822: raw input with the maux text decode.  fopen()/fgets() read fd>=3
+ * files with the storage bytes untouched (rw.c decodes fds 0-2 only), so
+ * `bc file` on a card file was a parse error; the libc fopen also needed
+ * guest heap (the A2-1744/A2-1785 class).  Decode each chunk exactly as
+ * rw.c does for fds 0-2 (A2-1782): mask 0x7F, 0x0D/0x8D -> LF. */
+struct rd {
+    int fd;
+    unsigned char buf[256];
+    unsigned pos, len;
+};
+
+static int rd_getc(struct rd *r)
+{
+    if (r->pos >= r->len) {
+        int n = (int)read(r->fd, r->buf, sizeof r->buf);
+        unsigned i;
+
+        if (n <= 0)
+            return -1;
+        for (i = 0; i < (unsigned)n; i++) {
+            unsigned char c = (unsigned char)(r->buf[i] & 0x7F);
+            r->buf[i] = (unsigned char)(c == '\r' ? '\n' : c);
+        }
+        r->len = (unsigned)n;
+        r->pos = 0;
+    }
+    return r->buf[r->pos++];
+}
+
+/* fgets() line semantics: collect up to sizeof g_line - 1 chars into
+ * g_line; a longer line is diagnosed once and drained (fgets' "no newline
+ * and not EOF" case). */
 static void run_fd(int fd)
 {
-    char buf[256];
-    unsigned len = 0;
-    int n, i, skip = 0;
+    struct rd r;
+    unsigned n = 0;
 
+    r.fd = fd;
+    r.pos = r.len = 0;
     for (;;) {
-        n = (int)read(fd, buf, sizeof buf);
-        if (n < 0) {
-            fprintf(stderr, "bc: read error\n");
-            return;
-        }
-        if (n == 0)
-            break;
-        for (i = 0; i < n; ++i) {
-            char c = (char)(buf[i] & 0x7f);
+        int ch = rd_getc(&r);
 
-            if (c == '\r')
-                c = '\n';
-            if (c == '\n') {
-                if (!skip && len) {
-                    g_line[len] = 0;
-                    run_line(g_line);
-                }
-                skip = 0;
-                len = 0;
-                continue;
-            }
-            if (skip)
-                continue;
-            if (len <= BC_LINE_MAX)
-                g_line[len++] = c;
-            else {
-                /* Over-long line: fail it as one unit, skip to the end. */
-                fprintf(stderr, "bc: line too long\n");
-                skip = 1;
-                len = 0;
-            }
+        if (n == sizeof g_line - 1) {
+            int drain = ch;
+
+            bc_flush();
+            tf_puts(2, "bc: line too long\n");
+            while (drain >= 0 && drain != '\n')
+                drain = rd_getc(&r);
+            n = 0;
+            continue;
         }
-    }
-    if (!skip && len) {
-        g_line[len] = 0;
-        run_line(g_line);
+        if (ch < 0) {
+            if (n) {
+                g_line[n] = 0;
+                run_line(g_line);
+            }
+            break;
+        }
+        g_line[n++] = (char)ch;
+        if (ch == '\n') {
+            g_line[n] = 0;
+            run_line(g_line);
+            n = 0;
+        }
     }
 }
 
 static void usage(void)
 {
-    fputs("usage: bc [file ...]\n", stderr);
+    tf_puts(2, "usage: bc [file ...]\n");
 }
 
 int bc_run(int argc, char *argv[])
@@ -140,21 +180,22 @@ int bc_run(int argc, char *argv[])
             return 0;
         }
         if (!strcmp(argv[i], "-") || argv[i][0] != '-') {
-            int fd = 0;
+            int fd = !strcmp(argv[i], "-") ? 0 : open(argv[i], O_RDONLY);
 
-            if (strcmp(argv[i], "-")) {
-                fd = open(argv[i], O_RDONLY);
-                if (fd < 0) {
-                    fprintf(stderr, "bc: cannot open %s\n", argv[i]);
-                    return 1;
-                }
+            if (fd < 0) {
+                tf_puts(2, "bc: cannot open ");
+                tf_puts(2, argv[i]);
+                tf_putc(2, '\n');
+                return 1;
             }
             run_fd(fd);
             if (fd != 0)
                 close(fd);
             ++files;
         } else {
-            fprintf(stderr, "bc: unknown flag %s\n", argv[i]);
+            tf_puts(2, "bc: unknown flag ");
+            tf_puts(2, argv[i]);
+            tf_putc(2, '\n');
             return 2;
         }
     }

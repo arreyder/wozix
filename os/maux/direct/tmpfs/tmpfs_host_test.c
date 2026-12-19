@@ -75,7 +75,8 @@ uint8_t __file_pages[0x10000] __attribute__((aligned(0x10000)));
 
 /* -- the MLI create parameter block -------------------------------------- */
 
-enum { ROOT_FS = 0x01, MISSING = 0x46, DUP = 0x47, ACCESS = 0x4e, PARAM = 0x53 };
+enum { ROOT_FS = 0x01, MISSING = 0x46, DUP = 0x47, ACCESS = 0x4e, PARAM = 0x53,
+       NOTDIR = 0xec, NOTEMPTY = 0xee };
 
 #define PARMS   0x2000u         /* where the parameter list lives in Main */
 #define PATHBUF 0x3000u         /* where the pathname lives in Main */
@@ -112,6 +113,58 @@ static void mli_create(const char *path, uint8_t access, uint8_t file_type,
     host_main[0xf7] = (uint8_t)PARMS; host_main[0xf8] = (uint8_t)(PARMS >> 8);
 }
 
+/* A2-1820: path-only lists ($C1 DESTROY, $C4 GET_FILE_INFO, $C8 OPEN, $C2 RENAME). */
+static void mli_path(uint8_t pcount, const char *path)
+{
+    uint16_t pp = put_path(path);
+    uint8_t *p = host_main + PARMS;
+
+    memset(p, 0, 18);
+    p[0] = pcount;
+    p[1] = (uint8_t)pp; p[2] = (uint8_t)(pp >> 8);
+    p[3] = 0x00; p[4] = 0x50;      /* OPEN's io_buffer ($5000): unused here */
+    host_main[0xf7] = (uint8_t)PARMS; host_main[0xf8] = (uint8_t)(PARMS >> 8);
+}
+
+static void mli_rename(const char *from, const char *to)
+{
+    size_t n = strlen(to);
+    mli_path(2, from);
+    host_main[0x3100] = (uint8_t)n;
+    memcpy(host_main + 0x3101, to, n);
+    host_main[PARMS + 3] = 0x00; host_main[PARMS + 4] = 0x31;
+}
+
+/* ls: OPEN path, READ the first 512-byte directory block to $4000, CLOSE.
+ * Returns 1 if `name` is an entry in that block (storage nibble != 0). */
+static int ls_has(const char *dir, const char *name, int *ok)
+{
+    uint8_t ref, *b = host_main + 0x4000;
+
+    *ok = 0;
+    mli_path(3, dir);
+    if (backend_call(0xc8))
+        return 0;
+    ref = host_main[PARMS + 5];
+    memset(host_main + PARMS, 0, 8);
+    host_main[PARMS] = 4; host_main[PARMS + 1] = ref;
+    host_main[PARMS + 2] = 0x00; host_main[PARMS + 3] = 0x40;   /* buffer $4000 */
+    host_main[PARMS + 4] = 0x00; host_main[PARMS + 5] = 0x02;   /* 512 bytes */
+    uint8_t e = backend_call(0xca);
+    host_main[PARMS] = 1; host_main[PARMS + 1] = ref;
+    backend_call(0xcc);
+    if (e)
+        return 0;
+    *ok = 1;
+    for (unsigned k = 1; k < 13; ++k) {        /* entry 0 is the header */
+        const uint8_t *it = b + 4 + 39 * k;
+        unsigned len = it[0] & 0x0f;
+        if ((it[0] >> 4) && len == strlen(name) && !memcmp(it + 1, name, len))
+            return 1;
+    }
+    return 0;
+}
+
 static void boot(void)
 {
     /* the kernel's $BF10 cells: uid at +5, gid at +7 (backend_call) */
@@ -123,29 +176,81 @@ static void boot(void)
 
 int main(void)
 {
-    printf("== tmpfs Bank-58 backend on the host (A2-1251) ==\n");
+    printf("== tmpfs Bank-58 backend on the host (A2-1251, A2-1820 directories) ==\n");
 
     CHECK(((uintptr_t)__file_pages & 0xffff) == 0,
           "the page pool is 64 KiB-aligned (page 0): %p", (void *)__file_pages);
 
     boot();
 
-    /* 1. the mkdir case: CREATE with FTYPE_DIR ($0F) is refused */
+    /* A2-1820: one level of directories.  mkdir /tmp/a2t is created and
+     * reports as a directory ($0D storage, $0F type). */
     mli_create("/tmp/a2t", 0xe3, 0x0f, 0, 0x0d);
-    CHECK(backend_call(0xc0) == ACCESS, "mkdir /tmp/a2t -> ACCESS ($4E)");
+    CHECK(backend_call(0xc0) == 0, "mkdir /tmp/a2t -> 0 (was ACCESS before A2-1820)");
+    mli_create("/tmp/a2t", 0xe3, 0x0f, 0, 0x0d);
+    CHECK(backend_call(0xc0) == DUP, "mkdir /tmp/a2t again -> DUP ($47)");
+    mli_path(10, "/tmp/a2t");
+    CHECK(backend_call(0xc4) == 0 && host_main[PARMS + 4] == 0x0f &&
+          host_main[PARMS + 7] == 0x0d,
+          "GET_FILE_INFO /tmp/a2t -> type $0F storage $0D (got %02X/%02X)",
+          host_main[PARMS + 4], host_main[PARMS + 7]);
+    int ok;
+    CHECK(ls_has("/tmp", "A2T", &ok) || ls_has("/tmp", "a2t", &ok),
+          "/tmp lists a2t (ok=%d)", ok);
 
-    /* 2. either directory byte alone is enough (pdos.c tests both) */
-    boot();
-    mli_create("/tmp/a2t", 0xe3, 0x00, 0, 0x0d);
-    CHECK(backend_call(0xc0) == ACCESS, "storage_type $0D alone -> ACCESS");
-    boot();
-    mli_create("/tmp/a2t", 0xe3, 0x0f, 0, 0x01);
-    CHECK(backend_call(0xc0) == ACCESS, "file_type $0F alone -> ACCESS");
+    /* a file inside it lands in the directory, not at the top */
+    mli_create("/tmp/a2t/f1", 0xe3, 0x04, 0, 0x01);
+    CHECK(backend_call(0xc0) == 0, "create /tmp/a2t/f1 -> 0");
+    CHECK(ls_has("/tmp/a2t", "f1", &ok) && ok, "/tmp/a2t lists f1");
+    CHECK(!ls_has("/tmp", "f1", &ok) && ok, "/tmp does NOT list f1 (scoped)");
+    CHECK(!ls_has("/tmp", "a2t/f1", &ok), "the flat name never leaks into /tmp");
 
-    /* 3. /var/run is the second flat root, same rule */
-    boot();
+    /* deeper trees stay refused; a missing parent is MISSING */
+    mli_create("/tmp/a2t/sub", 0xe3, 0x0f, 0, 0x0d);
+    CHECK(backend_call(0xc0) == ACCESS, "mkdir /tmp/a2t/sub -> ACCESS (one level)");
+    mli_create("/tmp/nope/f", 0xe3, 0x04, 0, 0x01);
+    CHECK(backend_call(0xc0) == MISSING, "create /tmp/nope/f -> MISSING ($46)");
+    mli_create("/tmp/a2t/x/y", 0xe3, 0x04, 0, 0x01);
+    CHECK(backend_call(0xc0) == MISSING, "create /tmp/a2t/x/y -> MISSING");
+
+    /* rename stays inside the directory */
+    mli_rename("/tmp/a2t/f1", "/tmp/a2t/f2");
+    CHECK(backend_call(0xc2) == 0, "rename /tmp/a2t/f1 -> /tmp/a2t/f2 -> 0");
+    mli_rename("/tmp/a2t/f2", "/tmp/f2");
+    CHECK(backend_call(0xc2) == PARAM, "rename out of the directory -> PARAM");
+    mli_rename("/tmp/a2t", "/tmp/a2u");
+    CHECK(backend_call(0xc2) == ACCESS, "rename of a directory -> ACCESS");
+
+    /* rmdir: refused while not empty, then succeeds */
+    mli_path(1, "/tmp/a2t");
+    CHECK(backend_call(0xc1) == NOTEMPTY, "rmdir /tmp/a2t (not empty) -> NOTEMPTY ($EE)");
+    /* SET_PREFIX probe ($C6, cd): a directory is 0, a file NOTDIR */
+    mli_path(1, "/tmp/a2t/../a2t");
+    CHECK(backend_call(0xc6) == 0, "cd /tmp/a2t/../a2t -> 0");
+    CHECK(!strcmp((char *)host_main + 0x0820, "/tmp/a2t/"),
+          "SET_PREFIX leaves the normalised prefix at $0820 (got \"%s\")",
+          (char *)host_main + 0x0820);
+    strcpy((char *)host_main + 0x0820, "/");
+    mli_path(1, "/tmp/a2t/f2");
+    CHECK(backend_call(0xc6) == NOTDIR, "cd /tmp/a2t/f2 (a file) -> NOTDIR ($EC)");
+    mli_path(1, "/tmp/zz");
+    CHECK(backend_call(0xc6) == MISSING, "cd /tmp/zz -> MISSING");
+    mli_path(1, "/usr");
+    CHECK(backend_call(0xc6) == ROOT_FS, "cd /usr is not the tmpfs's -> E_CALL");
+    mli_path(1, "/tmp/a2t/f2");
+    CHECK(backend_call(0xc1) == 0, "rm /tmp/a2t/f2 -> 0");
+    mli_path(1, "/tmp/a2t");
+    CHECK(backend_call(0xc1) == 0, "rmdir /tmp/a2t (empty) -> 0");
+    mli_path(10, "/tmp/a2t");
+    CHECK(backend_call(0xc4) == MISSING, "/tmp/a2t is gone -> MISSING");
+    mli_path(1, "/tmp");
+    CHECK(backend_call(0xc1) == ACCESS, "the /tmp mount root is never removed");
+
+    /* /var/run is the second root, same rules */
     mli_create("/var/run/lock", 0xe3, 0x0f, 0, 0x0d);
-    CHECK(backend_call(0xc0) == ACCESS, "mkdir /var/run/lock -> ACCESS");
+    CHECK(backend_call(0xc0) == 0, "mkdir /var/run/lock -> 0");
+    mli_path(1, "/var/run/lock");
+    CHECK(backend_call(0xc1) == 0, "rmdir /var/run/lock -> 0");
 
     /* 4. a plain file under /tmp is created (the backend works) */
     boot();
@@ -153,12 +258,6 @@ int main(void)
     CHECK(backend_call(0xc0) == 0, "create /tmp/plain -> 0");
     mli_create("/tmp/plain", 0xe3, 0x04, 0, 0x01);
     CHECK(backend_call(0xc0) == DUP, "create /tmp/plain again -> DUP ($47)");
-
-    /* 5. a nested name never resolves: the table is flat, so any '/'
-     *    after the mount is ENOENT, not a directory walk */
-    boot();
-    mli_create("/tmp/a2t/sub", 0xe3, 0x0f, 0, 0x0d);
-    CHECK(backend_call(0xc0) == MISSING, "mkdir /tmp/a2t/sub -> MISSING ($46)");
 
     /* 6. a path outside /tmp and /var/run is not the tmpfs's call:
      *    ROOT_FS ($01) is E_CALL, and pdos.c then routes it to Minix */

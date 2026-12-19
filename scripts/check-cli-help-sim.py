@@ -53,7 +53,7 @@ def run_boot(sim, rom, image, command, work):
         disk = os.path.join(t, 'card.hdv')
         shutil.copyfile(image, disk)
         args = [sim, boot, rom, disk, '--mockingboard', '--max', '4000000000',
-                '--on', 'msh$', command + '; echo D""ONE\\r',
+                '--on', 'a2e0$', command + '; echo D""ONE\\r',
                 '--until', 'DONE']
         out = subprocess.run(args, capture_output=True,
                              timeout=3600).stdout.decode('latin-1')

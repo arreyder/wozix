@@ -64,4 +64,13 @@ static inline int wc_join(const char *dir, const char *name, char *out, unsigned
     return 0;
 }
 
+/* A2-1930: one stat() per candidate. The SDK access(X_OK) is itself a
+ * stat() plus an owner-execute (0100) test, so "regular file, any x bit,
+ * access(X_OK) == 0" reduces exactly to "regular file with 0100 set".
+ * 0xF000/0x8000 are the SDK S_IFMT/S_IFREG (same values as on the host). */
+static inline int wc_mode_is_command(unsigned mode)
+{
+    return (mode & 0xF000u) == 0x8000u && (mode & 0100u) != 0;
+}
+
 #endif /* WHICH_CORE_H */

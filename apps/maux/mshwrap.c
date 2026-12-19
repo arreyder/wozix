@@ -40,6 +40,7 @@
 #include <unistd.h>
 
 #include "crtidle_core.h"
+#include "profile_core.h"   /* /etc/profile KEY=VALUE lines (A2-1814) */
 #include "pty_relay_core.h"  /* pr_to_master: Enter -> $8D commit */
 #include "rc_login.h"        /* LOGIN_REQUIRED (A2-1616) */
 #include "ttyname.h"         /* tty_of_fd: the console's utmp line (A2-1616) */
@@ -48,7 +49,7 @@
 #define MW_REAL_SHELL "/bin/msh.real"
 #define MW_BLANKER    "/bin/crtblank"
 #define MW_RC_CONF    "/etc/rc.conf"
-#define MW_TAIL_MAX   64
+#define MW_PROFILE    "/etc/profile"
 
 extern char **environ;
 /* SYS_FDSTAT wrapper (sdk/maux/common/fdstat.c); not in a public header. */
@@ -101,6 +102,59 @@ static unsigned long mw_timeout(void)
     if (ci_scan_timeout(&s, &v))
         return v;
     return CI_DEFAULT_TIMEOUT;
+}
+
+/* A2-1814 (P2-a2e0-PS1-PROMPT): source /etc/profile assignments into the
+ * environment before any mode runs, so the relay's own prompt and every
+ * spawned shell -- console relay, `-i` telnet passthrough, the serial
+ * getty pipes and login's /bin/msh -- see the image's PS1 ("a2e0$ ").
+ * setenv(..., 0) never clobbers an inherited variable, so an explicit
+ * PS1 override (a script, a test harness) wins. */
+static void mw_apply_profile(void)
+{
+    char line[128];
+    unsigned len = 0;
+    int fd, drop = 0;
+
+    fd = open(MW_PROFILE, O_RDONLY);
+    if (fd < 0)
+        return;
+    for (;;) {
+        char chunk[96];
+        int n = (int)read(fd, chunk, sizeof chunk), i;
+
+        if (n <= 0)
+            break;
+        for (i = 0; i < n; ++i) {
+            char c = chunk[i];
+
+            if (c == '\n') {
+                if (!drop) {
+                    char k[32], v[96];
+
+                    line[len] = 0;
+                    if (pf_parse_line(line, (int)len, k, sizeof k,
+                                      v, sizeof v))
+                        (void)setenv(k, v, 0);
+                }
+                len = 0;
+                drop = 0;
+            } else if (!drop) {
+                if (len < sizeof line - 1)
+                    line[len++] = c;
+                else
+                    drop = 1;   /* overlong line: wait for its newline */
+            }
+        }
+    }
+    if (!drop && len) {
+        char k[32], v[96];
+
+        line[len] = 0;
+        if (pf_parse_line(line, (int)len, k, sizeof k, v, sizeof v))
+            (void)setenv(k, v, 0);
+    }
+    close(fd);
 }
 
 static unsigned long mw_now(void)
@@ -294,7 +348,7 @@ int main(int argc, char **argv)
     struct maux_ttygeo geo;
     struct termios orig, raw;
     const char *prompt;
-    char tail[MW_TAIL_MAX];
+    char tail[CI_TAIL_MAX];
     unsigned tail_len = 0;
     struct pr_state pr;
     unsigned long timeout_s, last_key;
@@ -304,6 +358,7 @@ int main(int argc, char **argv)
     pid_t pid;
 
     (void)argc;
+    mw_apply_profile();
     if (argc > 1)
         return mw_passthrough(argc, argv);
 
@@ -451,26 +506,38 @@ int main(int argc, char **argv)
                              &last_key, &at_prompt) < 0)
             goto console_eof;
         if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-            char buf[128];
-            int n = (int)read(master, buf, sizeof buf);
-            unsigned i;
-            if (n < 0) {
-                if (errno == EAGAIN)
-                    continue;   /* raced with the poll: next round */
-                break;
-            }
-            if (n == 0)
-                break;          /* shell side EOF: it exited */
-            if (mw_write_all(1, buf, n) < 0)
-                break;
-            for (i = 0; i < (unsigned)n; ++i) {
-                if (tail_len == MW_TAIL_MAX) {
-                    memmove(tail, tail + 1, MW_TAIL_MAX - 1);
-                    tail_len = MW_TAIL_MAX - 1;
+            unsigned chunks = 0;
+            int eof = 0;
+
+            /* A2-1921: drain the shell's queued output in bounded bursts
+             * (up to 8 x 256 bytes) instead of one 128-byte chunk per outer
+             * pass, so a large read does not pause between chunks.  The
+             * console is still drained every outer pass and the burst is
+             * bounded, so type-ahead keys are never dropped; the tail
+             * updates in bulk (ci_tail_feed). */
+            while (!eof && chunks++ < 8) {
+                char buf[256];
+                int n = (int)read(master, buf, sizeof buf);
+
+                if (n < 0) {
+                    if (errno == EAGAIN)
+                        break;      /* raced with the poll: drained */
+                    eof = 1;
+                    break;
                 }
-                tail[tail_len++] = buf[i] & 0x7F;  /* slave output is maux text */
+                if (n == 0) {       /* shell side EOF: it exited */
+                    eof = 1;
+                    break;
+                }
+                if (mw_write_all(1, buf, n) < 0) {
+                    eof = 1;
+                    break;
+                }
+                ci_tail_feed(tail, &tail_len, buf, (unsigned)n);
+                at_prompt = ci_tail_is_prompt(tail, tail_len, prompt);
             }
-            at_prompt = ci_tail_is_prompt(tail, tail_len, prompt);
+            if (eof)
+                break;
         }
     }
 

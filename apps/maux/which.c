@@ -10,21 +10,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include "tinyfmt.h"
 #include "which_core.h"
 
 #define WC_DEFAULT_PATH "/bin:/usr/bin"
 
-/* A command is a regular file with any execute bit set that access() also
- * accepts (the kernel checks the credential against the bits). */
+/* A command is a regular file the SDK access(X_OK) accepts. That access()
+ * is a stat() plus an owner-execute test, so one stat() answers both
+ * (A2-1930: was stat() + access(), two lookups per PATH candidate). */
 static int wc_is_command(const char *path)
 {
     struct stat st;
 
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
-           (st.st_mode & 0111) != 0 && access(path, X_OK) == 0;
+    return stat(path, &st) == 0 && wc_mode_is_command((unsigned)st.st_mode);
 }
 
 int main(int argc, char **argv)

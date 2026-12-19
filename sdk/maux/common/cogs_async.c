@@ -73,7 +73,7 @@ int cogs_aq_submit(struct cogs_aq *aq, unsigned char op, unsigned char want_op,
         errno = EBUSY;
         return -1;
     }
-    if (len > COGS_AQ_FRAME_MAX || (len && !payload)) {
+    if (len > COGS_AQ_FRAME_MAX - 3u || (len && !payload)) {
         errno = EINVAL;
         return -1;
     }
@@ -82,12 +82,32 @@ int cogs_aq_submit(struct cogs_aq *aq, unsigned char op, unsigned char want_op,
     aq->buf[2] = (unsigned char)(len >> 8);
     if (len)
         memcpy(aq->buf + 3, payload, len);
-    if (aq->x->send(aq->ctx, aq->buf, 3 + len) != 0) {
+    return cogs_aq_submit_frame(aq, want_op, aq->buf, 3 + len, timeout_ms);
+}
+
+int cogs_aq_submit_frame(struct cogs_aq *aq, unsigned char want_op,
+                         const unsigned char *frame, unsigned flen,
+                         unsigned timeout_ms)
+{
+    if (!aq || aq->state == COGS_AQ_CLOSED) {
+        errno = EBADF;
+        return -1;
+    }
+    if (aq->state == COGS_AQ_BUSY) {
+        errno = EBUSY;
+        return -1;
+    }
+    if (!frame || flen < 3u || flen - 3u > COGS_TX_PAYLOAD_MAX ||
+        (unsigned)(frame[1] | (frame[2] << 8)) != flen - 3u) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (aq->x->send(aq->ctx, frame, flen) != 0) {
         aq->last_err = (unsigned char)errno;
         aq->state = COGS_AQ_FAILED;
         return -1;
     }
-    aq->pend_op = op;
+    aq->pend_op = frame[0];
     aq->want_op = want_op;
     aq->card_err = 0;
     aq->state = COGS_AQ_BUSY;
@@ -219,21 +239,44 @@ int cogs_aq_hash_worthwhile(int hw_has_cogs, unsigned len)
  * hold the card's 2,048-byte maximum (and rejects the frame size as "too
  * many local variables"). The service is single-owner by contract, so one
  * scratch frame is enough. */
-static unsigned char hash_req[3 + COGS_HASH_MAX];
+static unsigned char hash_req[COGS_HASH_HDR + COGS_HASH_MAX];
 
 int cogs_aq_hash_once(struct cogs_aq *aq, const unsigned char *data,
                       unsigned len, unsigned char *md, unsigned deadline_ms,
                       void (*idle)(void))
 {
+    if (!aq || !md || len > COGS_HASH_MAX || (len && !data)) {
+        if (aq)
+            cogs_aq_close(aq);
+        return -1;
+    }
+    if (len)
+        memcpy(hash_req + COGS_HASH_HDR, data, len);
+    return cogs_aq_hash_frame(aq, hash_req, len, md, deadline_ms, idle);
+}
+
+int cogs_aq_hash_frame(struct cogs_aq *aq, unsigned char *frame,
+                       unsigned len, unsigned char *md, unsigned deadline_ms,
+                       void (*idle)(void))
+{
     struct cogs_aq_event ev;
-    int r, rlen;
+    int r;
+    unsigned plen = 3u + len;
 
     if (!aq || !md)
         return -1;
-    rlen = cogs_aq_hash_build(data, len, hash_req, sizeof hash_req);
-    if (rlen < 0 ||
-        cogs_aq_submit(aq, COGS_HASH_OP, COGS_HASH_REPLY, hash_req,
-                       (unsigned)rlen, deadline_ms) != 0) {
+    if (!frame || len > COGS_HASH_MAX) {
+        cogs_aq_close(aq);
+        return -1;
+    }
+    frame[0] = COGS_HASH_OP;
+    frame[1] = (unsigned char)plen;
+    frame[2] = (unsigned char)(plen >> 8);
+    frame[3] = 0;                       /* algo 0: SHA-256 */
+    frame[4] = (unsigned char)len;
+    frame[5] = (unsigned char)(len >> 8);
+    if (cogs_aq_submit_frame(aq, COGS_HASH_REPLY, frame, 3u + plen,
+                             deadline_ms) != 0) {
         cogs_aq_close(aq);
         return -1;
     }

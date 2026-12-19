@@ -18,8 +18,8 @@
 #if PATH_MAX != 64
 #error "maux SDK <limits.h>: PATH_MAX must be 64"
 #endif
-#if NAME_MAX != 15
-#error "maux SDK <limits.h>: NAME_MAX must be 15"
+#if NAME_MAX != 30
+#error "maux SDK <limits.h>: NAME_MAX must be 30"
 #endif
 #endif
 
@@ -98,7 +98,7 @@ int main(void)
         lim = PATH_MAX;
         check(lim == 64, "limits PATH_MAX 64");
         lim = NAME_MAX;
-        check(lim == 15, "limits NAME_MAX 15");
+        check(lim == 30, "limits NAME_MAX 30");
         lim = LINE_MAX;
         check(lim == 256, "limits LINE_MAX 256");
         lim = PIPE_BUF;

@@ -1,0 +1,19 @@
+# A2-1857 MAME smoke guest script: lsx -R on nested+sibling trees.
+# Head is /bin/lsx; the base revision (cb37ef38) is /root/lsx-base.
+# ldir mirrors the A2-1856 guest fixture (sub with 2 files, then zdir);
+# ldir2 has a 20-entry sub (more than the outer directory) so the
+# shared names[] sibling bug is exercised too.  Outputs land on the
+# volume for host-side scoring.  Keep it small: msh slurps the script.
+S=/root/a21857-s
+true > $S
+lsx -R /root/ldir > /root/a21857-h1.log 2>&1
+echo H1=$? >> $S
+/root/lsx-base -R /root/ldir > /root/a21857-b1.log 2>&1
+echo B1=$? >> $S
+lsx -R /root/ldir2 > /root/a21857-h2.log 2>&1
+echo H2=$? >> $S
+/root/lsx-base -R /root/ldir2 > /root/a21857-b2.log 2>&1
+echo B2=$? >> $S
+echo A21857-DONE >> $S
+sync
+bye

@@ -1,0 +1,10 @@
+# A2-1945 F1 regression probe: msh used to end a script silently when an
+# argument was a reserved word (A2-1928 F1: kw_at() accepted any separator
+# before for/if/while/until/case, so `echo for` started a compound and the
+# rest of the script was swallowed, rc 0).  Run as its own script so a
+# regression cannot abort Pillar 2: on RC4 this dies at line 5 and writes no
+# file; a fixed msh prints `for`, then `AFTER`, and writes both lines.
+echo for
+echo AFTER
+echo F1-AFTER > /root/p3-f1.txt
+echo F1-DONE >> /root/p3-f1.txt

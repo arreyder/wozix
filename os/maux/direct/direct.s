@@ -887,8 +887,9 @@ shell:
 ; has a header (magic, load address, size, init) and is copied, a page at a
 ; time, to its link address (on a page boundary) in the card's free RAM
 ; ($E000-$FEFF) with the card write-enabled, then its init is called. Read through the MLI like any file, so before the kernel
-; runs. Only the first directory block (12 files) is looked at. A file named in
-; a nodrv= word of the command line (nodrv=nsc, nodrv=all) is not opened.
+; runs. Only the first directory block (8 wide or 12 narrow files) is looked
+; at. A file named in a nodrv= word of the command line (nodrv=nsc, nodrv=all)
+; is not opened.
 ; What happened goes in drvlog, which bootmsg copies into the boot log.
 DRV_PAGE    = $E2               ; the first page of the arena, above COPYIN_LC ($E000-$E0BF);
                                 ; it ends at $FF00
@@ -917,24 +918,27 @@ drvload:
         .word p_close
         plp
         bcs @out
-        lda #<(dirbuf+4+39)     ; the entries, after the directory's own header
-        sta dent
-        lda #>(dirbuf+4+39)
+        lda #<(dirbuf+4)        ; A2-1958: the directory's own (header) entry
+        sta dent                ; first; it names ROOT/DIR and drventry skips it
+        lda #>(dirbuf+4)
         sta dent+1
+        lda dirbuf+4+$20        ; its $24 entries per block (13 narrow, 9 wide)
+        sta dent_max
 @next:  lda dent                ; DP is not kept across the MLI calls
         sta DP
         lda dent+1
         sta DP+1
-        lda (DP)                ; a free slot ends the list, and the byte after the
-        beq @out                ; 12th (the block's last) is one
+        lda (DP)                ; a free slot ends the list
+        beq @out
         jsr drventry
-        clc
-        lda dent
-        adc #39
+        lda dirbuf+4+$1F        ; its $23 entry length (39 narrow, 56 wide: the
+        clc                     ; A2-1920 wide directory entries); walk with it
+        adc dent
         sta dent
         bcc :+
         inc dent+1
-:       bra @next
+:       dec dent_max            ; and no further than the block's slots
+        bne @next
 @out:   rts
 
 ; the file at DP: "NAME.drv" (a directory of that name is opened, read and
@@ -1478,6 +1482,7 @@ filbuf:   .res 256
 path:     .res 32
 pat:      .res 24
 dent:     .res 2                ; the directory entry, kept across the MLI calls
+dent_max: .res 1                ; A2-1958: the block's $24 slots left to walk
 dnext:    .res 1                ; the first free page of the arena
 dn:       .res 1
 dn3:      .res 1

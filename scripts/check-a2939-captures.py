@@ -96,7 +96,7 @@ def main():
 
     # ------------------------------------------------------------- 1. markers
     marks = ["boot-prompt", "boot-ok", "d01", "d02", "d03", "d04", "dos-done", "halted"]
-    res = {"boot-prompt": r"^msh\$ ", "boot-ok": r"^A2939-BOOT-OK$",
+    res = {"boot-prompt": r"^(?:msh|a2e0)\$ ", "boot-ok": r"^A2939-BOOT-OK$",
            "dos-done": r"^A2939-DOS-DONE$",
            "halted": r"^System halted -- it is safe to reset\.$"}
     for n in marks:

@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# A2-1818 bounded MAME self-smoke: logger must name the machine from
+# /etc/hostname (a2e0 on the workstation card) instead of hardcoding
+# apple2e. One -nothrottle headless boot, scoped container a2-1818-smoke,
+# 0 leftovers.
+#
+#   scripts/test-a21818-logger-mame.sh [--card IMG] [--frames N] [--secs N]
+#                                      [--stage-only] [--check-only DIR]
+#
+# Scoring is host-side from the run's disk copy: clean boot, logger rc=0,
+# /usr/log/messages carries a a2e0 boot line and no apple2e literal, a
+# custom -f log carries a2e0, clean bye sentinel, fsck, 0 leftover
+# containers.
+set -uo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+. "$ROOT/scripts/lib/emu-container.sh"
+IMG="${A21818_CARD:-$ROOT/build/disks/a2-1818-ws.hdv}"
+OUT="$ROOT/build/a21818-smoke"
+FRAMES="${A21818_FRAMES:-16000}"
+SECS="${A21818_SECS:-420}"
+STAGE_ONLY=0
+CHECK_ONLY=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --card) IMG=$2; shift 2 ;;
+    --frames) FRAMES=$2; shift 2 ;;
+    --secs) SECS=$2; shift 2 ;;
+    --stage-only) STAGE_ONLY=1; shift ;;
+    --check-only) CHECK_ONLY=$2; shift 2 ;;
+    *) echo "usage: $0 [--card IMG] [--frames N] [--secs N] [--stage-only] [--check-only DIR]" >&2; exit 2 ;;
+    esac
+done
+if [ -n "$CHECK_ONLY" ]; then
+    OUT="$CHECK_ONLY"
+    [ -f "$OUT/run/disk.hdv" ] || { echo "test-a21818-logger: no $OUT/run/disk.hdv" >&2; exit 1; }
+    IMG="${IMG:-$OUT/card.hdv}"
+fi
+[ -f "$IMG" ] || { echo "test-a21818-logger: no card $IMG (build it first)" >&2; exit 1; }
+mkdir -p "$OUT"
+A2M="$ROOT/build/tools/a2minix"
+if [ ! -x "$A2M" ]; then
+    mkdir -p "$ROOT/build/tools" "$ROOT/build/tmp"
+    ( cd "$ROOT" && GOFLAGS="${GOFLAGS:--buildvcs=false}" GOCACHE="$ROOT/build/gocache" \
+        TMPDIR="$ROOT/build/tmp" go build -buildvcs=false -o "$A2M" ./cmd/a2minix ) >/dev/null 2>&1 ||
+        { echo "test-a21818-logger: no a2minix" >&2; exit 1; }
+fi
+if [ -z "$CHECK_ONLY" ]; then
+    CARD="$OUT/card.hdv"
+    cp "$IMG" "$CARD"
+    "$A2M" put "$CARD" scripts/a21818-logger.msh /root/a21818-logger.msh --mode 0755 >/dev/null
+    "$A2M" cat "$CARD" /root/a21818-logger.msh >"$OUT/staged.msh" || { echo "staged script unreadable" >&2; exit 1; }
+    cmp -s "$OUT/staged.msh" scripts/a21818-logger.msh || { echo "staged script differs" >&2; exit 1; }
+    echo "card: $(basename "$IMG") $(sha256sum "$IMG" | cut -d' ' -f1) $(stat -c %s "$IMG") B"
+    echo "staged card: $(sha256sum "$CARD" | cut -d' ' -f1)"
+fi
+if ((STAGE_ONLY)); then
+    echo "test-a21818-logger: STAGE OK (0 MAME invocations)"
+    exit 0
+fi
+CONTAINER="a2-1818-smoke"
+if [ -n "$CHECK_ONLY" ]; then
+    DISK="$OUT/run/disk.hdv"
+    echo "== check-only: re-scoring $OUT at 0 MAME boots =="
+else
+    ROMSRC=""
+    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" \
+             "$(dirname "$ROOT")/wozix/roms/mame"; do
+        [ -d "$c/apple2ee" ] && { ROMSRC=$c; break; }
+    done
+    [ -n "$ROMSRC" ] || { echo "test-a21818-logger: no MAME ROMs" >&2; exit 1; }
+    rm -rf "$OUT/roms"
+    mkdir -p "$OUT/roms"
+    cp -a "$ROMSRC" "$OUT/roms/mame"
+    export MAME_ROMPATH="$(realpath --relative-to="$ROOT" "$OUT/roms/mame")"
+    KEYS=$'\r\rmsh /root/a21818-logger.msh\r'
+    echo "run:  scripts/emu-run.sh -n $CONTAINER -i $CARD -o $OUT/run -p target -f $FRAMES -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=4000 -e A2_POST_FRAMES=2000 -k <boot+smoke>"
+    trap 'emu_container_cleanup' EXIT INT TERM
+    rm -rf "$OUT/run"
+    scripts/emu-run.sh -n "$CONTAINER" -i "$CARD" -o "$OUT/run" -p target \
+        -f "$FRAMES" -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=4000 \
+        -e A2_POST_FRAMES=2000 -k "$KEYS" >"$OUT/emu.log" 2>&1
+    run_rc=$?
+    DISK="$OUT/run/disk.hdv"
+    [ -f "$DISK" ] || { echo "test-a21818-logger: no run disk (rc=$run_rc, see $OUT/emu.log)" >&2; exit 1; }
+fi
+SC="$OUT/scorecard.txt"
+: >"$SC"
+FAILED=0
+check() {
+    if [ "$1" = 0 ]; then echo "  ok   $2" >>"$SC"; else echo "  FAIL $2 ${3:-}" >>"$SC"; FAILED=$((FAILED + 1)); fi
+}
+guest_text() {
+    "$A2M" cat "$DISK" "$1" 2>/dev/null | python3 -c 'import sys;d=sys.stdin.buffer.read();d=bytes(b&0x7f for b in d).replace(b"\r", b"\n");sys.stdout.write(d.decode("ascii","replace"))'
+}
+dump() { echo "-- $1:" >>"$SC"; guest_text "$2" | head -c "${3:-200}" | sed 's/^/   /' >>"$SC"; echo >>"$SC"; }
+echo "== console (informational) ==" >>"$SC"
+if [ -f "$OUT/run/screen.txt" ]; then
+    grep -E 'msh\$|A21818|System halted' "$OUT/run/screen.txt" | head -6 >>"$SC" || true
+fi
+guest_text /var/log/dmesg | grep -q 'Starting /bin/msh'
+check $? "clean boot: /etc/rc reached Starting /bin/msh (dmesg)"
+guest_text /root/a21818-done | grep -q 'A21818-DONE'
+check $? "guest script reached A21818-DONE sentinel"
+s="$(guest_text /root/a21818-s)"
+echo "== guest rc summary: $(echo "$s" | tr '\n' ' ')" >>"$SC"
+rc_of() { echo "$s" | sed -n "s/^$1=\([0-9]*\)$/\1/p" | head -1; }
+[ "$(rc_of L)" = 0 ] && guest_text /usr/log/messages | grep -q 'a2e0 boot: hello'
+check $? "logger rc=0 and /usr/log/messages names a2e0 [L=$(rc_of L)]"
+guest_text /usr/log/messages | grep -q 'apple2e'
+[ $? != 0 ]
+check $? "no apple2e literal left in the log line"
+[ "$(rc_of M)" = 0 ] && guest_text /usr/log/smoke.log | grep -q 'a2e0 smoke: line-one'
+check $? "custom -f log names a2e0 [M=$(rc_of M)]"
+guest_text /root/a21818-byebye | grep -q 'A21818-BYEBYE'
+check $? "clean bye (A21818-BYEBYE sentinel)"
+dump logger-console /root/a21818-logger 160
+dump messages /usr/log/messages 200
+dump smoke-log /usr/log/smoke.log 160
+"$A2M" fsck "$DISK" >"$OUT/a2minix-fsck.log" 2>&1
+frc=$?
+fout=$(cat "$OUT/a2minix-fsck.log")
+if [ $frc = 0 ]; then
+    check 0 "a2minix fsck clean after the smoke"
+elif printf '%s' "$fout" | grep -q 'found 1 problem' && printf '%s' "$fout" | grep -q 's_state=0'; then
+    check 0 "a2minix fsck: only the honest mounted-volume state after bye"
+else
+    check 1 "a2minix fsck state" "(see $OUT/a2minix-fsck.log)"
+fi
+emu_container_cleanup
+left=$(docker ps -a --filter name="$CONTAINER" --format '{{.Names}}' | wc -l)
+check "$([ "$left" = 0 ] && echo 0 || echo 1)" "0 leftover $CONTAINER containers" "(left=$left)"
+echo "== leftover $CONTAINER containers: $left ==" >>"$SC"
+echo "== checks: $FAILED failed ==" >>"$SC"
+cat "$SC"
+if [ "$FAILED" = 0 ]; then echo "test-a21818-logger-mame: PASS"; exit 0; fi
+echo "test-a21818-logger-mame: FAIL ($FAILED checks; see $SC)" >&2
+exit 1

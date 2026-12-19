@@ -142,6 +142,15 @@ stage_sim() {
 stage_boot() {
     timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
         "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT" --tmpfs
+    # A2-1820: directories under the tmpfs /tmp (mkdir, mktemp -d, rmdir)
+    timeout 1000 python3 -I -B scripts/check-tmp-mkdir-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/tmpdir" "$W/ws.hdv"
+    # A2-1832 (GitHub #14): sha256sum digests + WOZIX_OFFLOAD_TRACE provenance
+    timeout 1900 python3 -I -B scripts/check-sha256-trace-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/shatrace" "$W/ws.hdv"
+    # A2-1848: msh VAR=val cmd prefixes reach the child, never the shell
+    timeout 1600 python3 -I -B scripts/check-msh-prefix-env-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/pfxenv" "$W/ws.hdv"
 }
 
 stage_ssc() {

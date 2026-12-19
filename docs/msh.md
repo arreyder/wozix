@@ -33,6 +33,10 @@
 - Line length cap 255 bytes (`MAX_LINE`); max 40 expanded arguments per command (`MAX_ARGS`); max 9 pipeline stages (`MAX_PIPE`, matching kernel `PIPE_COUNT = 8`); max 16 tracked background PIDs (`MAX_JOBS`).
 - Interactive line editor supports end-of-line editing, Backspace, Ctrl-U, history recall, and Tab completion (mid-line cursor insertion omitted to keep binary size < 46.5 KiB with >= 8 KiB heap).
 
+## Known limits
+
+- **Script size (F10): mitigated, ceiling ~3.4 KB; a full fix needs an owner-gated LC/libmaux option.** `slurp_fd` grows the script buffer one 255 B `read()` at a time (A2-1944; was 128 B), and the guarded allocator in the 9670 B heap window (`$983A..$BE00`) coalesces only backward, so the largest script that slurps with an empty heap is ~3.4 KB (HOST model; was ~2.2 KB). `scripts/test-os-dogfood.sh` caps staged guest scripts at `SLURP_CAP=3000` B, and `scripts/check-a21944-slurp-heap.py` asserts the cap fits, 3500 B OOMs and the margin stays >=256 B (A2-1959). In-binary fixes (grow-in-place, allocator hint, `exec_cmd` reclaim) all exceeded the `$BE00` ceiling by >=107 B (A2-1953/1956/1957); loading msh past `$BE00` into the LC or resizing libmaux is not authorized.
+
 ## Verification
 
 - **Host differential check:** `gcc -O2 -DMSH_HOST -o build/host/msh apps/maux/msh.c` verified against `/bin/sh` (`dash`).

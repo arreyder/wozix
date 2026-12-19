@@ -50,20 +50,31 @@ bash scripts/test-maux-reentrancy.sh
 sh scripts/test-maux-spawn.sh
 echo "== host-scripts: maux errno mapping (A2-595) =="
 bash scripts/test-maux-osmaperrno.sh
+# A2-1930: pwd/grp single-slurp cache, ministdio 255 B stdout buffer, which single stat
+bash scripts/test-a21930-sdk-io.sh
 echo "== host-scripts: net.c reply offsets for ping/resolve (A2-678) =="
 bash "$REPO_ROOT/scripts/test-net-window.sh"
 bash scripts/test-maux-net-reply.sh
 echo "== host-scripts: jq-lite + bc-lite unit tests (A2-649) =="
+# A2-1785: jq.c is raw-I/O now (open/read/write + tinyfmt.h), so the host
+# build needs the SDK's quoted-include root; -iquote keeps <unistd.h> the
+# host's (the guest build gets the SDK's through -I sdk/maux/include).
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DJQ_TEST_MAIN \
-    -I apps/maux apps/maux/jq_host_test.c apps/maux/jq.c -o "$REPO_ROOT/build/jq_host_test"
+    -iquote sdk/maux/include -I apps/maux \
+    apps/maux/jq_host_test.c apps/maux/jq.c -o "$REPO_ROOT/build/jq_host_test"
 "$REPO_ROOT/build/jq_host_test"
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DBC_TEST_MAIN \
-    -I apps/maux apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"
+    -iquote sdk/maux/include -I apps/maux \
+    apps/maux/bc_host_test.c apps/maux/bc.c -o "$REPO_ROOT/build/bc_host_test"
 "$REPO_ROOT/build/bc_host_test"
 echo "== host-scripts: lsx core: entry cap + uid/gid cache (A2-894) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
     -I apps/maux apps/maux/lsx_host_test.c -o "$REPO_ROOT/build/lsx_host_test"
 "$REPO_ROOT/build/lsx_host_test"
+echo "== host-scripts: lsx multi-column differential (A2-1841) =="
+python3 -I -B "$REPO_ROOT/scripts/test-a21841-lsx.py"
+echo "== host-scripts: cut/paste/vmstat audit (A2-1851) =="
+python3 -I -B "$REPO_ROOT/scripts/test-a21851-tools.py"
 echo "== host-scripts: rgrep --color contract (A2-1470) =="
 python3 "$REPO_ROOT/scripts/test-rgrep-color.py"
 echo "== host-scripts: /bin help contract (A2-1546) =="
@@ -78,6 +89,11 @@ echo "== host-scripts: lsslot core: CRC-16 + switch decode (A2-894) =="
 gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
     -I apps/maux apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"
 "$REPO_ROOT/build/lsslot_host_test"
+echo "== host-scripts: lsslot output: buffered one write per line (A2-1921) =="
+gcc -std=gnu99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DLSS_HOST -Dmain=lsslot_main \
+    -I apps/maux -I sdk/maux/include apps/maux/lsslot_out_host_test.c \
+    -o "$REPO_ROOT/build/lsslot_out_host_test"
+"$REPO_ROOT/build/lsslot_out_host_test"
 echo "== host-scripts: spflash core: a2flash framing + root guard (A2-1296) =="
 gcc -std=c99 -Wall -Wextra -Werror -O2 \
     -I apps/maux apps/maux/spflash_host_test.c -o "$REPO_ROOT/build/spflash_host_test"
@@ -218,6 +234,13 @@ python3 -I -B scripts/check-65c02-code.py --self-test --source-scan
 echo "== host-scripts: RC1 doc-drift lint (A2-1170) =="
 python3 -I -B scripts/check-rc1-doc-drift.py --self-test
 python3 -I -B scripts/check-rc1-doc-drift.py
+echo "== host-scripts: os-dogfood F1/F2/F9/F10 self-tests (A2-1945/A2-1959, 0 boots) =="
+python3 -I -B scripts/os-dogfood-score.py --self-test
+bash scripts/test-os-dogfood.sh --self-test
+python3 -I -B scripts/check-a21944-slurp-heap.py
+echo "== host-scripts: timeout nap poll-count regression (A2-1951, a2emu65) =="
+python3 -I -B scripts/check-a21951-timeout-poll.py --self-test
+python3 -I -B scripts/check-a21951-timeout-poll.py
 # The direct gate may skip when its upstream release fixture is absent.
 if [ -f third_party/src/maux-patched/build/play.po ]; then
     echo "== host-scripts: direct memory attribution =="
@@ -231,6 +254,12 @@ echo "== host-scripts: msh scripting matrix (A2-1000) =="
 python3 -I -B scripts/test-msh-scripts.py
 echo "== host-scripts: msh child fdaction list (A2-1160) =="
 bash scripts/test-msh-redir-host.sh
+echo "== host-scripts: console UX write counts: msh edits (A2-1921) =="
+python3 -I -B scripts/test-a21921-console-ux.py
+echo "== host-scripts: msh long-line boundary sweep: N=126..254 (A2-1927) =="
+python3 -I -B scripts/test-a21927-longline.py
+echo "== host-scripts: msh find_cmd bounds (A2-1938) =="
+python3 -I -B scripts/test-a21938-findcmd.py
 echo "== host-scripts: ed line editor (A2-1000) =="
 bash scripts/test-ed.sh
 echo "== host-scripts: flat /tmp tmpfs mkdir contract (A2-1251) =="

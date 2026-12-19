@@ -226,6 +226,36 @@ static unsigned long ci_deadline(unsigned long timeout_s, unsigned long since)
     return (since + timeout_s * CI_TICKS_PER_SEC) & 0xFFFFFFFFUL;
 }
 
+/* ---- relay tail (A2-1921) --------------------------------------------- */
+
+/* mshwrap keeps the last CI_TAIL_MAX bytes of shell output to recognise a
+ * clean prompt.  The rule is the byte-at-a-time one -- drop the oldest byte
+ * when full, append the new one with the maux text bit masked off -- applied
+ * in bulk: the same tail for any chunk split, one shift per chunk instead of
+ * a 63-byte memmove per byte.  crtidle_host_test.c checks the two agree for
+ * every split. */
+#define CI_TAIL_MAX 64
+
+static void ci_tail_feed(char *tail, unsigned *len, const char *buf, unsigned n)
+{
+    unsigned drop, i;
+
+    if (n >= CI_TAIL_MAX) {
+        for (i = 0; i < CI_TAIL_MAX; ++i)
+            tail[i] = (char)(buf[n - CI_TAIL_MAX + i] & 0x7F);
+        *len = CI_TAIL_MAX;
+        return;
+    }
+    drop = *len + n > CI_TAIL_MAX ? *len + n - CI_TAIL_MAX : 0;
+    if (drop) {
+        for (i = drop; i < *len; ++i)
+            tail[i - drop] = tail[i];
+        *len -= drop;
+    }
+    for (i = 0; i < n; ++i)
+        tail[(*len)++] = (char)(buf[i] & 0x7F);
+}
+
 /* Prompt detection for the wrapper relay (A2-1494): 1 when the last
  * tail_len output bytes (the tail buffer holds the most recent output)
  * end with the shell prompt.  The wrapper only blanks at a clean

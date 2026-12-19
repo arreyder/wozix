@@ -2,13 +2,14 @@
 """a2-boot-cycle-delta.py -- retune serial `--ssc-in` boot anchors (CB-02).
 
 When a boot-time change (a new service, an rc.conf addition, more boot
-chatter) lengthens or shortens the path to the `msh$` prompt, the
+chatter) lengthens or shortens the path to the shell prompt (`msh$` on older
+cards, `a2e0$` with A2-1814's /etc/profile), the
 cycle-absolute `--ssc-in '+<N>'` anchors in
 scripts/check-direct-workstation.py miss their windows.  The retune
 recipe (A2-1361/A2-1402):
 
   1. run the sim to the prompt on baseline and candidate trees:
-       sim.c --until 'msh$'   (log carries a final `STATE cycles=<N>`)
+       sim.c --until 'a2e0$'  (log carries a final `STATE cycles=<N>`)
   2. python3 scripts/a2-boot-cycle-delta.py BASELINE.log CANDIDATE.log
   3. add the reported delta to the FIRST `--ssc-in '+<N>'` anchor (later
      relative anchors keep their spacing).
@@ -58,7 +59,7 @@ def last_state_cycles(path):
     if found is None:
         raise BootCycleError(
             f"{path}: no STATE cycles= line found "
-            "(was this log produced with --until 'msh$'?)")
+            "(was this log produced with --until 'a2e0$'/'msh$'?)")
     return found
 
 
