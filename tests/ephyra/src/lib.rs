@@ -193,3 +193,5 @@ pub mod fpga_observability_polarity;
 pub mod cogs_sha256_frame_cap;
 pub mod ls_multicol_fast_stat;
 pub mod predictor_masked_replay;
+pub mod msh_prefix_env_assignment;
+pub mod lsx_recursive_slice;

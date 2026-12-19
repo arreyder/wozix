@@ -150,7 +150,7 @@ use crate::case::{
     JqrCase, jqr_gen,
     Fd3Case, fd3_gen,
     Kd6Case, kd6_gen,
-    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen, FopCase, fop_gen, CsfCase, csf_gen, LmcCase, lmc_gen, PmrCase, pmr_gen,
+    AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen, FopCase, fop_gen, CsfCase, csf_gen, LmcCase, lmc_gen, PmrCase, pmr_gen, MpaCase, mpa_gen, LxrCase, lxr_gen,
     WrtCase, wrt_gen,
     MriCase, mri_gen,
     LhiCase, LhiInput, lhi_gen,
@@ -2167,6 +2167,8 @@ find_arms! {
     "cogs_sha256_frame_cap_contract" => csf_gen(), CsfCase, crate::cogs_sha256_frame_cap::run_csf_clean;
     "ls_multicol_fast_stat_contract" => lmc_gen(), LmcCase, crate::ls_multicol_fast_stat::run_lmc_clean;
     "predictor_masked_replay_contract" => pmr_gen(), PmrCase, crate::predictor_masked_replay::run_pmr_clean;
+    "msh_prefix_env_assignment_contract" => mpa_gen(), MpaCase, crate::msh_prefix_env_assignment::run_mpa_clean;
+    "lsx_recursive_slice_contract" => lxr_gen(), LxrCase, crate::lsx_recursive_slice::run_lxr_clean;
     "wpu_slot_addr_abi_contract" => wsa_gen(), WsaCase, crate::wpu_slot_addr_abi::run_wsa_clean;
     "fpga_rw_polarity_observability_contract" => frp_gen(), FrpCase, crate::fpga_rw_polarity_observability::run_frp_clean;
 }
@@ -4927,7 +4929,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 183] = [
+const SLICES: [(&str, SliceFn); 185] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5111,6 +5113,8 @@ const SLICES: [(&str, SliceFn); 183] = [
     ("cogs_sha256_frame_cap_contract", run_csf_slice),
     ("ls_multicol_fast_stat_contract", run_lmc_slice),
     ("predictor_masked_replay_contract", run_pmr_slice),
+    ("msh_prefix_env_assignment_contract", run_mpa_slice),
+    ("lsx_recursive_slice_contract", run_lxr_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -11641,6 +11645,94 @@ fn run_lmc_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     finish("ls_multicol_fast_stat_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
+
+
+fn run_mpa_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<MpaCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_msh_prefix_env_assignment_contract", seed, budget), mpa_gen(), |case: MpaCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("mpa_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::msh_prefix_env_assignment::run_mpa_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::msh_prefix_env_assignment::mpa_witness_case());
+    let modes = crate::msh_prefix_env_assignment::MPA_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::msh_prefix_env_assignment::run_mpa(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::msh_prefix_env_assignment::run_mpa(c, crate::msh_prefix_env_assignment::MpaMut::Clean),
+            crate::msh_prefix_env_assignment::run_mpa(c, crate::msh_prefix_env_assignment::MpaMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("msh_prefix_env_assignment_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_lxr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<LxrCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_lsx_recursive_slice_contract", seed, budget), lxr_gen(), |case: LxrCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("lxr_k{}", inp.kind));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::lsx_recursive_slice::run_lxr_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::lsx_recursive_slice::lxr_witness_case());
+    let modes = crate::lsx_recursive_slice::LXR_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::lsx_recursive_slice::run_lxr(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::lsx_recursive_slice::run_lxr(c, crate::lsx_recursive_slice::LxrMut::Clean),
+            crate::lsx_recursive_slice::run_lxr(c, crate::lsx_recursive_slice::LxrMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("lsx_recursive_slice_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
 
 fn run_pmr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
     let budget = profile().cases(per_seed);
