@@ -58,7 +58,11 @@ static uint8_t wire_status(const a2f_proactive_t *p)
     uint8_t st = (uint8_t)(p->status & (uint8_t)~(A2F_PRO_ST_READY |
                                                   A2F_PRO_ST_BUSY));
     if (p->status & A2F_PRO_ST_VALID) {
-        st |= (p->fifo_len != 0u) ? A2F_PRO_ST_BUSY : A2F_PRO_ST_READY;
+        if (p->fifo_len != 0u) {
+            st |= A2F_PRO_ST_BUSY;
+        } else if (p->latched) {
+            st |= A2F_PRO_ST_READY;
+        }
     }
     return st;
 }
@@ -187,6 +191,12 @@ static void read_result_registers(void)
     rreg(A2F_PRO_REG_RANGE0);
     rreg(A2F_PRO_REG_HITS0);
     rreg(A2F_PRO_REG_FIFO);
+    /* A2-1911 sequential-publication state */
+    rreg(A2F_PRO_REG_BANK);
+    rreg(A2F_PRO_REG_WRITTEN0);
+    rreg(A2F_PRO_REG_WRITTEN1);
+    rreg(A2F_PRO_REG_LATCH);
+    rreg(A2F_PRO_REG_EPOCH);
 }
 
 static void check_query(const char *what)
@@ -215,8 +225,13 @@ static void check_query(const char *what)
             gen_fail = 1;
         }
     } else if (s.status & A2F_PRO_ST_ARMED) {
-        fprintf(stderr, "check_query(%s): NOTREADY while armed\n", what);
-        gen_fail = 1;
+        /* A2-1911: an armed, drained but incomplete publication reports
+         * NOTREADY on purpose (written < len). */
+        if (s.fifo != 0u) {
+            fprintf(stderr, "check_query(%s): NOTREADY with a queued fifo\n",
+                    what);
+            gen_fail = 1;
+        }
     }
     (void)reason;
 }
@@ -358,24 +373,134 @@ static void case_overflow(void)
 
 static void case_reorder(void)
 {
-    static const uint16_t addr[5] = { 0x4002u, 0x4000u, 0x4003u, 0x4001u,
-                                      0x4001u };
-    static const uint8_t val[5] = { 0x12u, 0x10u, 0x13u, 0x11u, 0x11u };
-    uint32_t expect;
-    int i;
-
-    arm(0x4000u, 256u, 0u, 0u);
-    for (i = 0; i < 5; i++) {
-        g_busw(addr[i], val[i]);
-        g_adv();
-    }
-    expect = a2f_pro_crc32(val, 5u);
-    if (((M.crc_state ^ 0xFFFFFFFFu)) != expect) {
-        fprintf(stderr, "reorder: model crc %08x != oracle %08x\n",
-                (unsigned)(M.crc_state ^ 0xFFFFFFFFu), (unsigned)expect);
+    /* A2-1911: a duplicated/holed/reordered stream is a CPU pattern the
+     * tap may observe but must never accept as a buffer snapshot. */
+    arm(0x4000u, 4u, 0u, 0u);
+    g_busw(0x4000u, 0x10u); /* expected */
+    g_adv();
+    g_busw(0x4002u, 0x12u); /* hole at 0x4001 -> SEQ fault */
+    g_adv();
+    g_busw(0x4001u, 0x11u); /* ignored after the fault */
+    g_adv();
+    g_busw(0x4000u, 0x11u); /* overwrite of an accepted byte: ignored */
+    g_adv();
+    if (M.written != 1u || M.errcode != A2F_PRO_ERR_SEQ ||
+        (M.status & A2F_PRO_ST_VALID) != 0u) {
+        fprintf(stderr, "reorder: model did not fault (written=%u err=%u)\n",
+                (unsigned)M.written, (unsigned)M.errcode);
         gen_fail = 1;
     }
     case_end("reorder", ncase);
+}
+
+/* A2-1911: the unsupported sequences, one case each, plus the positive
+ * complete publication.  Every negative must end invalid/not-ready. */
+static void case_seq_contract(void)
+{
+    /* 1. zero writes */
+    arm(0x4000u, 4u, 0u, 0u);
+    case_end("seq-zero", ncase);
+
+    /* 2. partial stream */
+    arm(0x4000u, 4u, 0u, 0u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    g_busw(0x4001u, 2u);
+    g_adv();
+    g_busw(0x4002u, 3u);
+    g_adv();
+    case_end("seq-partial", ncase);
+
+    /* 3. duplicate + hole (total count equals len) */
+    arm(0x4000u, 4u, 0u, 0u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    g_busw(0x4001u, 2u);
+    g_adv();
+    g_busw(0x4001u, 3u); /* duplicate */
+    g_adv();
+    g_busw(0x4003u, 4u); /* hole at 0x4002 */
+    g_adv();
+    case_end("seq-dup-hole", ncase);
+
+    /* 4. out-of-order */
+    arm(0x4000u, 4u, 0u, 0u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    g_busw(0x4002u, 3u);
+    g_adv();
+    case_end("seq-reorder", ncase);
+
+    /* 5. post-commit overwrite */
+    arm(0x4000u, 2u, 0u, 0u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    g_busw(0x4001u, 2u);
+    g_adv();
+    g_busw(0x4000u, 9u);
+    g_adv();
+    case_end("seq-overwrite", ncase);
+
+    /* 6. bank switch while armed / unknown bank at ARM */
+    arm(0x4000u, 4u, 0u, 0u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    wreg(A2F_PRO_REG_BANK, 1u); /* another bank: unverifiable */
+    case_end("seq-bank", ncase);
+    wreg(A2F_PRO_REG_BANK, A2F_PRO_BANK_MAIN);
+    wreg(A2F_PRO_REG_BANK, A2F_PRO_BANK_UNKNOWN);
+    arm(0x4000u, 4u, 0u, 0u);
+    case_end("seq-bank-unknown", ncase);
+    wreg(A2F_PRO_REG_BANK, A2F_PRO_BANK_MAIN);
+
+    /* 7. stale / reused generation tag */
+    arm(0x4000u, 2u, 7u, 0u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    wreg(A2F_PRO_REG_GEN, 6u); /* reuse of an older tag */
+    case_end("seq-stale-tag", ncase);
+
+    /* 8. mutation interleaving a multi-byte readback */
+    arm(0x4000u, 2u, 0u, 0u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    g_busw(0x4001u, 2u);
+    g_adv();
+    wreg(A2F_PRO_EXT_IDX, A2F_PRO_REG_CRC0 | 0x80u);
+    g_portr(A2F_PRO_EXT_DATA); /* byte 0 of the latched digest */
+    g_busw(0x4000u, 9u);       /* post-commit store between bytes */
+    g_adv();
+    g_portr(A2F_PRO_EXT_DATA);
+    g_portr(A2F_PRO_EXT_DATA);
+    g_portr(A2F_PRO_EXT_DATA);
+    case_end("seq-readback", ncase);
+
+    /* positive: exact sequential publication of a small window */
+    arm(0x4000u, 4u, 0u, 0u);
+    g_busw(0x4000u, 0x11u);
+    g_adv();
+    g_busw(0x4001u, 0x22u);
+    g_adv();
+    g_busw(0x4002u, 0x33u);
+    g_adv();
+    g_busw(0x4003u, 0x44u);
+    g_adv();
+    if (M.written != 4u || M.latched != 1u ||
+        (M.crc_state ^ 0xFFFFFFFFu) !=
+            a2f_pro_crc32((const uint8_t *)"\x11\x22\x33\x44", 4u)) {
+        fprintf(stderr, "seq-positive: model did not commit\n");
+        gen_fail = 1;
+    }
+    case_end("seq-positive", ncase);
+
+    /* a mutation after the commit must drop the latch again */
+    g_busw(0x4003u, 0x55u);
+    g_adv();
+    if (M.latched != 0u || (M.status & A2F_PRO_ST_VALID) != 0u) {
+        fprintf(stderr, "seq-post-commit: latch survived a mutation\n");
+        gen_fail = 1;
+    }
+    case_end("seq-post-commit", ncase);
 }
 
 static void case_seed_multi(void)
@@ -449,7 +574,7 @@ static void case_disarm(void)
 
 static void case_busy_ready(void)
 {
-    arm(0x4000u, 256u, 0u, 0u);
+    arm(0x4000u, 3u, 0u, 0u);
     g_busw(0x4000u, 1u);
     g_busw(0x4001u, 2u);
     g_busw(0x4002u, 3u);
@@ -543,6 +668,7 @@ static int generate(const char *dir)
     case_window_moved();
     case_overflow();
     case_reorder();
+    case_seq_contract();
     case_seed_multi();
     case_burst_reads();
     case_disarm();
@@ -565,9 +691,16 @@ static int generate(const char *dir)
 /* ------------------------------------------------------------------ */
 
 /* An independent LCG, chosen so the trace shares no structure with the
- * golden cases: ~80% in-window writes with one drain each, ~20%
- * out-of-window, and every 700th event a 3-write burst (pipeline
- * occupancy > 1) followed by three drains. */
+ * golden cases.  A2-1911: the tape is a SEQUENTIAL publication of a
+ * 3287-byte window at $4000 -- one in-window store at each consecutive
+ * address, with ~20% out-of-window noise ($3Fxx/$8xxx, tracked but
+ * never accepted) and five 3-write bursts that leave the snoop pipeline
+ * occupancy > 1.  An event stream that skipped/repeated/reordered an
+ * address would be an unsupported sequence for the contract, so the
+ * held-out tape deliberately does not. */
+#define A2F_PRO_HOLDOUT_EVENTS 4096u
+#define A2F_PRO_HOLDOUT_LEN    3287u  /* in-window sequential stores */
+
 static uint32_t h_lcg;
 
 static uint32_t hrand(void)
@@ -582,6 +715,7 @@ static int generate_heldout(const char *dir)
     unsigned inwin = 0u;
     unsigned out = 0u;
     unsigned bursts = 0u;
+    unsigned off = 0u;
 
     nstim = 0u;
     ncase = 0;
@@ -591,44 +725,54 @@ static int generate_heldout(const char *dir)
     }
     h_lcg = 0x1885u;
     (void)a2f_pro_init(&M, NULL);
-    arm(0x4000u, 0x4000u, 1u, 0x85u);
+    arm(0x4000u, (uint16_t)A2F_PRO_HOLDOUT_LEN, 1u, 0x85u);
 
-    for (i = 0u; i < 4096u; i++) {
-        if (i != 0u && (i % 700u) == 0u) {
-            int k;
-            bursts++;
-            for (k = 0; k < 3; k++) {
-                uint32_t r = hrand();
-                g_busw((uint16_t)(0x4000u + (r % 0x4000u)),
-                       (uint8_t)(r >> 16));
-            }
-            inwin += 3u;
-            g_adv();
-            g_adv();
+    for (i = 0u; i < A2F_PRO_HOLDOUT_EVENTS; i++) {
+        uint32_t r;
+        if ((i % 5u) == 4u) {
+            r = hrand();
+            g_busw((r & 1u) ? (uint16_t)(0x3F00u + (r % 0x100u))
+                            : (uint16_t)(0x8000u + (r % 0x2000u)),
+                   (uint8_t)(r >> 8));
+            out++;
             g_adv();
             continue;
         }
-        {
-            uint32_t r = hrand();
-            if ((r % 5u) == 0u) {
-                uint16_t a = (r & 1u) ? (uint16_t)(0x3F00u + (r % 0x100u))
-                                      : (uint16_t)(0x8000u + (r % 0x2000u));
-                g_busw(a, (uint8_t)(r >> 8));
-                out++;
-            } else {
-                g_busw((uint16_t)(0x4000u + (r % 0x4000u)),
-                       (uint8_t)(r >> 8));
+        r = hrand();
+        g_busw((uint16_t)(0x4000u + off), (uint8_t)(r >> 8));
+        off++;
+        inwin++;
+        if ((i % 700u) == 650u) {
+            int k;
+            bursts++;
+            for (k = 0; k < 2; k++) {
+                r = hrand();
+                g_busw((uint16_t)(0x4000u + off), (uint8_t)(r >> 8));
+                off++;
                 inwin++;
             }
+            g_adv();
+            g_adv();
+            g_adv();
+        } else {
+            g_adv();
         }
-        g_adv();
+    }
+    if (off != A2F_PRO_HOLDOUT_LEN || inwin != A2F_PRO_HOLDOUT_LEN ||
+        M.written != A2F_PRO_HOLDOUT_LEN || M.latched != 1u ||
+        (M.status & A2F_PRO_ST_VALID) == 0u) {
+        fprintf(stderr, "gen_proactive_vectors --heldout: publication "
+                        "incomplete (off=%u written=%u latched=%u)\n",
+                off, (unsigned)M.written, (unsigned)M.latched);
+        gen_fail = 1;
     }
     case_end("heldout", 0);
     emit(OP_END, (uint32_t)ncase, 0u, 0u);
     close_outputs();
 
-    printf("gen_proactive_vectors --heldout: events=4096 inwin=%u out=%u "
-           "bursts=%u stimuli=%u -> %s\n", inwin, out, bursts, nstim, dir);
+    printf("gen_proactive_vectors --heldout: events=%u inwin=%u out=%u "
+           "bursts=%u stimuli=%u -> %s\n", (unsigned)A2F_PRO_HOLDOUT_EVENTS,
+           inwin, out, bursts, nstim, dir);
     if (gen_fail != 0) {
         fprintf(stderr, "gen_proactive_vectors: held-out self-checks "
                         "failed\n");
@@ -636,7 +780,6 @@ static int generate_heldout(const char *dir)
     }
     return 0;
 }
-
 
 /* ------------------------------------------------------------------ */
 /* --check replay                                                      */

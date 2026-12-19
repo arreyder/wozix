@@ -380,13 +380,18 @@ int main(int argc, char **argv)
 
     printf("\nsnoop headroom (the observed-write engine work is hidden in the "
            "publish phase)\n");
+    printf("  (cycle_accounting charges the engine 1 cycle/write; the RTL "
+           "stream rate is 1.999 cycles/req (A2-1911 tput), so the "
+           "RTL-effective headroom is ~half -- A2-1916/A2-1917)\n");
     for (s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
         const prow_t *r = &rows[s];
-        printf("  n=%-7u publish_cpu=%llu snoop_eng=%llu headroom=%.1fx "
+        double hr = (double)r->write_cpu / (double)r->write_eng;
+        printf("  n=%-7u publish_cpu=%llu snoop_eng=%llu "
+               "headroom_cycle=%.1fx headroom_rtl_eff=%.1fx "
                "drained_at_5%%_of_publish=%s\n",
                r->n, (unsigned long long)r->write_cpu,
                (unsigned long long)r->write_eng,
-               (double)r->write_cpu / (double)r->write_eng,
+               hr, hr / 1.999,
                (r->write_eng * 20u <= r->write_cpu) ? "yes" : "no");
     }
 

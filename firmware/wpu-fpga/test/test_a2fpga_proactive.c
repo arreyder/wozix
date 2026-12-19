@@ -251,7 +251,7 @@ static void test_geometry(void)
     CHECK(rreg(&dev, A2F_PRO_REG_ERRCODE) == A2F_PRO_ERR_NONE);
 
     /* a failed ARM clears the previous result */
-    fill_stream(&dev, 0x8000u, 64u);
+    fill_stream(&dev, 0x8000u, 0x4000u);
     CHECK(audit_ready(&dev, NULL, NULL) == A2F_PRO_Q_READY);
     arm(&dev, 0x0100u, 16u);
     CHECK(audit_ready(&dev, NULL, NULL) == A2F_PRO_Q_NOTREADY);
@@ -349,21 +349,26 @@ static void test_seed_and_multiwindow(void)
 static void test_reorder_overlap(void)
 {
     a2f_proactive_t dev;
-    uint8_t seq[5] = { 0x12u, 0x10u, 0x13u, 0x11u, 0x11u }; /* write order */
+    uint8_t mem[256];
     uint8_t dirty[A2F_PRO_DIRTY_REGS];
     uint32_t got = 0u;
+    uint8_t reason = 0u;
+    int q;
 
     CHECK(a2f_pro_init(&dev, NULL) == 0);
+    memset(mem, 0, sizeof(mem));
     arm(&dev, 0x4000u, 256u);
-    write_at(&dev, 0x4002u, 0x12u);
-    write_at(&dev, 0x4000u, 0x10u);
-    write_at(&dev, 0x4003u, 0x13u);
-    write_at(&dev, 0x4001u, 0x11u);
-    write_at(&dev, 0x4001u, 0x11u); /* overlapping rewrite */
-    CHECK(audit_ready(&dev, &got, dirty) == A2F_PRO_Q_READY);
-    CHECK(got == ref_crc(seq, 5u, 0xFFFFFFFFu));
-    CHECK(dirty[0] == 0x01u); /* block 0 only */
-    CHECK(dirty[1] == 0x00u);
+    /* A2-1911: an out-of-order store is a CPU store, so the memory
+     * changes, but the engine must never present the stream digest as
+     * the buffer digest. */
+    mem[2] = 0x12u;
+    CHECK(a2f_pro_bus_write(&dev, 0x4002u, 0x12u, A2F_PRO_FLAG_WRITE) ==
+          A2F_PRO_EV_FAULT);
+    q = a2f_pro_query(&dev, &got, dirty, &reason);
+    CHECK(q != A2F_PRO_Q_READY);
+    CHECK((rstat(&dev) & A2F_PRO_ST_VALID) == 0u);
+    CHECK(rreg(&dev, A2F_PRO_REG_ERRCODE) == A2F_PRO_ERR_SEQ);
+    CHECK(a2f_pro_crc32(mem, 256u) == ref_crc(mem, 256u, 0xFFFFFFFFu));
 }
 
 static void test_range_and_ignore(void)
@@ -374,7 +379,7 @@ static void test_range_and_ignore(void)
     uint32_t before;
 
     CHECK(a2f_pro_init(&dev, NULL) == 0);
-    arm(&dev, 0x4000u, 256u);
+    arm(&dev, 0x4000u, 1u); /* a one-byte publication */
     write_at(&dev, 0x4000u, 0xAAu);
     before = get_crc(&dev);
     CHECK(a2f_pro_bus_write(&dev, 0x3FFFu, 0x01u, A2F_PRO_FLAG_WRITE) ==
@@ -399,7 +404,7 @@ static void test_busy_then_ready(void)
     uint8_t reason = 0u;
 
     CHECK(a2f_pro_init(&dev, NULL) == 0);
-    arm(&dev, 0x4000u, 256u);
+    arm(&dev, 0x4000u, 1u);
     CHECK(a2f_pro_bus_write(&dev, 0x4000u, 0x5Au, A2F_PRO_FLAG_WRITE) ==
           A2F_PRO_EV_ACCEPTED);
     CHECK(a2f_pro_busy(&dev) == 1);
@@ -430,7 +435,15 @@ static void test_fail_closed_gen_id_moved(void)
     CHECK(a2f_pro_bus_write(&dev, 0x4001u, 2u, A2F_PRO_FLAG_WRITE) ==
           A2F_PRO_EV_IGNORED);
     arm(&dev, 0x4000u, 256u); /* re-arm with gen=8 restores */
+    write_at(&dev, 0x4000u, 1u);
     CHECK((rstat(&dev) & A2F_PRO_ST_VALID) != 0u);
+    CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_NOTREADY);
+    {
+        uint16_t i;
+        for (i = 1u; i < 256u; i++) {
+            write_at(&dev, (uint16_t)(0x4000u + i), (uint8_t)i);
+        }
+    }
     CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_READY);
 
     /* identity */
@@ -474,6 +487,7 @@ static void test_fifo_overflow(void)
           A2F_PRO_EV_IGNORED);
     CHECK((rstat(&dev) & A2F_PRO_ST_OVERFLOW) != 0u);
     CHECK((rstat(&dev) & A2F_PRO_ST_VALID) == 0u);
+    CHECK(rreg(&dev, A2F_PRO_REG_ERRCODE) == A2F_PRO_ERR_FIFO);
     CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_INVALID);
     CHECK((reason & A2F_PRO_ST_OVERFLOW) != 0u);
     while (a2f_pro_cycle(&dev) != 0) {
@@ -481,7 +495,8 @@ static void test_fifo_overflow(void)
     CHECK((uint32_t)rreg(&dev, A2F_PRO_REG_DROPS0) == 1u);
     /* fail-closed survives the drain; re-arm clears it */
     CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_INVALID);
-    arm(&dev, 0x4000u, 256u);
+    arm(&dev, 0x4000u, 16u);
+    fill_stream(&dev, 0x4000u, 16u);
     CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_READY);
     CHECK((uint32_t)rreg(&dev, A2F_PRO_REG_DROPS0) == 0u);
 }
@@ -493,15 +508,17 @@ static void test_disarm(void)
     uint8_t reason = 0u;
 
     CHECK(a2f_pro_init(&dev, NULL) == 0);
-    arm(&dev, 0x4000u, 256u);
+    arm(&dev, 0x4000u, 1u);
     write_at(&dev, 0x4000u, 0x11u);
     wreg(&dev, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_DISARM);
     CHECK((rstat(&dev) & A2F_PRO_ST_ARMED) == 0u);
     CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_NOTREADY);
     CHECK(a2f_pro_bus_write(&dev, 0x4001u, 0x22u, A2F_PRO_FLAG_WRITE) ==
           A2F_PRO_EV_IGNORED);
-    arm(&dev, 0x4000u, 256u);
+    arm(&dev, 0x4000u, 1u);
     CHECK((rstat(&dev) & A2F_PRO_ST_ARMED) != 0u);
+    CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_NOTREADY);
+    write_at(&dev, 0x4000u, 0x33u); /* republish after re-arm */
     CHECK(a2f_pro_query(&dev, NULL, dirty, &reason) == A2F_PRO_Q_READY);
 }
 
@@ -513,7 +530,7 @@ static void test_register_bursts(void)
     uint8_t dirty[A2F_PRO_DIRTY_REGS];
 
     CHECK(a2f_pro_init(&dev, NULL) == 0);
-    arm(&dev, 0x4000u, 64u);
+    arm(&dev, 0x4000u, 1u);
     write_at(&dev, 0x4000u, 0x42u);
     crc = a2f_pro_crc32((const uint8_t *)"\x42", 1u);
 
@@ -567,7 +584,7 @@ static uint32_t fuzz_rand(void)
 static void test_fuzz(void)
 {
     a2f_proactive_t dev;
-    uint32_t oracle_crc_state = 0xFFFFFFFFu;
+    uint32_t oracle_state = 0xFFFFFFFFu;
     uint8_t oracle_dirty[A2F_PRO_DIRTY_REGS];
     uint16_t q_addr[A2F_PRO_FIFO_DEPTH];
     uint8_t q_data[A2F_PRO_FIFO_DEPTH];
@@ -575,59 +592,62 @@ static void test_fuzz(void)
     uint16_t cur_len = 256u;
     int qhead = 0;
     int qlen = 0;
+    int written = 0;
     int faulted = 0;
     int armed = 0;
     int iter;
 
     CHECK(a2f_pro_init(&dev, NULL) == 0);
     memset(oracle_dirty, 0, sizeof(oracle_dirty));
+    set_window(&dev, cur_base, cur_len);
+    wreg(&dev, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM);
+    armed = 1;
 
-    for (iter = 0; iter < 40000; iter++) {
+    for (iter = 0; iter < 60000; iter++) {
         uint32_t act = fuzz_rand() % 100u;
         uint32_t r = fuzz_rand();
-        uint16_t addr = (r & 1u)
-                            ? (uint16_t)(0x3F00u + (fuzz_rand() % 0x300u))
-                            : (uint16_t)(cur_base +
-                                         (fuzz_rand() % (cur_len ? cur_len
-                                                                  : 1u)));
-        uint8_t data = (uint8_t)fuzz_rand();
+        uint8_t st = rstat(&dev);
 
-        if (act < 55u) { /* observed write */
-            int ev = a2f_pro_bus_write(&dev, addr, data, A2F_PRO_FLAG_WRITE);
-            uint8_t st = rstat(&dev);
-            if (!faulted && armed && (st & A2F_PRO_ST_VALID) != 0u &&
-                (ev == A2F_PRO_EV_ACCEPTED || ev == A2F_PRO_EV_RANGE)) {
+        if (act < 50u) { /* publish the next expected byte */
+            if (armed && !faulted && (st & A2F_PRO_ST_VALID) != 0u &&
+                written < (int)cur_len) {
+                uint16_t addr = (uint16_t)(cur_base + (uint16_t)written);
+                uint8_t data = (uint8_t)r;
+                int ev = a2f_pro_bus_write(&dev, addr, data,
+                                           A2F_PRO_FLAG_WRITE);
                 if (ev == A2F_PRO_EV_ACCEPTED) {
                     if (qlen < (int)A2F_PRO_FIFO_DEPTH) {
-                        int tail = (qhead + qlen) % (int)A2F_PRO_FIFO_DEPTH;
+                        int tail = (qhead + qlen) %
+                                   (int)A2F_PRO_FIFO_DEPTH;
                         q_addr[tail] = addr;
                         q_data[tail] = data;
                         qlen++;
                     } else {
-                        CHECK(0); /* model must have rejected this */
+                        CHECK(0);
                     }
+                    written++;
+                } else {
+                    CHECK(0);
+                }
+                if ((rstat(&dev) & A2F_PRO_ST_VALID) == 0u) {
+                    faulted = 1;
                 }
             }
-            if (ev == A2F_PRO_EV_DROPPED) {
-                faulted = 1;
-            }
-            if ((st & A2F_PRO_ST_VALID) == 0u && armed) {
-                faulted = 1;
-            }
-        } else if (act < 75u) { /* drain one */
-            if (a2f_pro_cycle(&dev) != 0 && qlen > 0) {
-                oracle_crc_state = ref_crc_update(oracle_crc_state,
-                                                  q_data[qhead]);
-                {
+        } else if (act < 70u) { /* drain one */
+            if (a2f_pro_cycle(&dev) != 0) {
+                CHECK(qlen > 0);
+                if (qlen > 0) {
                     uint32_t block = ((uint32_t)q_addr[qhead] -
                                       (uint32_t)cur_base) / 64u;
+                    oracle_state = ref_crc_update(oracle_state,
+                                                  q_data[qhead]);
                     oracle_dirty[block >> 3] |=
                         (uint8_t)(1u << (block & 7u));
+                    qhead = (qhead + 1) % (int)A2F_PRO_FIFO_DEPTH;
+                    qlen--;
                 }
-                qhead = (qhead + 1) % (int)A2F_PRO_FIFO_DEPTH;
-                qlen--;
             }
-        } else if (act < 85u) { /* re-arm with a random legal window */
+        } else if (act < 80u) { /* re-arm with a random legal window */
             uint16_t base = (uint16_t)(0x0200u + (fuzz_rand() % 0xBE00u));
             uint32_t len = 1u + (fuzz_rand() % 0x5000u);
             if ((uint32_t)base + len - 1u > A2F_BUS_RAM_HI ||
@@ -637,38 +657,39 @@ static void test_fuzz(void)
             }
             set_window(&dev, base, (uint16_t)len);
             wreg(&dev, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM);
-            {
-                uint8_t st = rstat(&dev);
-                if ((st & (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) ==
-                    (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) {
-                    cur_base = base;
-                    cur_len = (uint16_t)len;
-                    oracle_crc_state = 0xFFFFFFFFu;
-                    memset(oracle_dirty, 0, sizeof(oracle_dirty));
-                    qhead = 0;
-                    qlen = 0;
-                    faulted = 0;
-                    armed = 1;
+            st = rstat(&dev);
+            if ((st & (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) ==
+                (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) {
+                cur_base = base;
+                cur_len = (uint16_t)len;
+                oracle_state = 0xFFFFFFFFu;
+                memset(oracle_dirty, 0, sizeof(oracle_dirty));
+                qhead = 0;
+                qlen = 0;
+                written = 0;
+                faulted = 0;
+                armed = 1;
+            }
+        } else if (act < 88u) { /* non-sequential store: must fault */
+            if (armed && (st & A2F_PRO_ST_VALID) != 0u) {
+                uint32_t off = (uint32_t)(r % (cur_len ? cur_len : 1u));
+                if ((int)off == written) {
+                    off = (off + 1u) % (cur_len ? cur_len : 1u);
+                }
+                (void)a2f_pro_bus_write(&dev,
+                    (uint16_t)(cur_base + (uint16_t)off), (uint8_t)r,
+                    A2F_PRO_FLAG_WRITE);
+                if ((rstat(&dev) & A2F_PRO_ST_VALID) == 0u) {
+                    faulted = 1;
+                } else {
+                    CHECK(0); /* an unsupported sequence stayed valid */
                 }
             }
-        } else if (act < 90u) { /* fault attempt: bump gen */
+        } else if (act < 93u) { /* contract change: bump GEN */
             uint8_t g = rreg(&dev, A2F_PRO_REG_GEN);
             wreg(&dev, A2F_PRO_REG_GEN, (uint8_t)(g + 1u));
             if (armed && (rstat(&dev) & A2F_PRO_ST_VALID) == 0u) {
                 faulted = 1;
-            }
-        } else if (act < 95u) { /* drain everything */
-            while (a2f_pro_cycle(&dev) != 0 && qlen > 0) {
-                oracle_crc_state = ref_crc_update(oracle_crc_state,
-                                                  q_data[qhead]);
-                {
-                    uint32_t block = ((uint32_t)q_addr[qhead] -
-                                      (uint32_t)cur_base) / 64u;
-                    oracle_dirty[block >> 3] |=
-                        (uint8_t)(1u << (block & 7u));
-                }
-                qhead = (qhead + 1) % (int)A2F_PRO_FIFO_DEPTH;
-                qlen--;
             }
         } else { /* query */
             uint32_t crc = 0u;
@@ -678,7 +699,8 @@ static void test_fuzz(void)
             if (q == A2F_PRO_Q_READY) {
                 CHECK(!faulted);
                 CHECK(qlen == 0);
-                CHECK(crc == (oracle_crc_state ^ 0xFFFFFFFFu));
+                CHECK(written == (int)cur_len);
+                CHECK(crc == (oracle_state ^ 0xFFFFFFFFu));
                 CHECK(memcmp(dirty, oracle_dirty, sizeof(dirty)) == 0);
             } else if (q == A2F_PRO_Q_INVALID) {
                 CHECK(faulted);
@@ -686,18 +708,16 @@ static void test_fuzz(void)
             }
         }
 
-        /* The model and the oracle must agree on the running state after
-         * every action (when no fault is pending). */
-        {
-            uint8_t st = rstat(&dev);
-            if ((st & (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) ==
-                (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID) && !faulted) {
-                CHECK(a2f_pro_busy(&dev) == (qlen > 0 ? 1 : 0));
-            }
+        /* The model and the oracle must agree after every action. */
+        st = rstat(&dev);
+        if (armed && !faulted && (st & A2F_PRO_ST_VALID) != 0u) {
+            CHECK(a2f_pro_busy(&dev) == (qlen > 0 ? 1 : 0));
+            CHECK((st & A2F_PRO_ST_READY) != 0u ||
+                  !(written == (int)cur_len && qlen == 0));
         }
     }
-    printf("fuzz: %d iterations, qlen=%d faulted=%d armed=%d\n",
-           iter, qlen, faulted, armed);
+    printf("fuzz: %d iterations, qlen=%d written=%d faulted=%d armed=%d\n",
+           iter, qlen, written, faulted, armed);
 }
 
 int main(void)

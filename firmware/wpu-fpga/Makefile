@@ -123,7 +123,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_passive_tap build/test_a2fpga_tap_guest \
       build/test_a2tapctl_host build/test_a2tapctl_e2e \
       build/test_a21891_host \
-      build/test_proactive build/test_proactive_sdk \
+      build/test_proactive build/test_proactive_seq build/test_proactive_sdk \
       build/test_proactive_trace_parity build/test_a2fpga_coproc_window
 	./build/test_plain
 	./build/test_bridge
@@ -141,6 +141,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_a2tapctl_e2e
 	./build/test_a21891_host
 	./build/test_proactive
+	./build/test_proactive_seq
 	./build/test_proactive_sdk
 	./build/test_proactive_trace_parity
 	./build/test_a2fpga_coproc_window
@@ -162,7 +163,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_a2fpga_tap_guest_asan \
            build/test_a2tapctl_host_asan build/test_a2tapctl_e2e_asan \
            build/test_a21891_host_asan \
-           build/test_proactive_asan \
+           build/test_proactive_asan build/test_proactive_seq_asan \
            build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan \
            build/test_a2fpga_coproc_window_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
@@ -181,6 +182,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2tapctl_e2e_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a21891_host_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_seq_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_sdk_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_trace_parity_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2fpga_coproc_window_asan
@@ -328,6 +330,13 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	  grep -q "proactive-rtl: PASS" build/proactive-rtl.log && \
 	  tail -2 build/proactive-rtl.log; \
 	else echo "rtl-check: iverilog not installed -- proactive RTL cosim SKIPPED (golden vectors + --check still ran)"; fi
+	@if command -v iverilog >/dev/null 2>&1; then \
+	  iverilog -g2005 -DA2FPGA_SIM -o build/proactive-seq.vvp $(PRO_RTL) \
+	    rtl/tb_a2fpga_proactive_seq.v && \
+	  vvp build/proactive-seq.vvp > build/proactive-seq-rtl.log 2>&1 && \
+	  grep -q "proactive-seq-rtl: PASS" build/proactive-seq-rtl.log && \
+	  tail -2 build/proactive-seq-rtl.log; \
+	else echo "rtl-check: iverilog not installed -- proactive seq contract TB SKIPPED"; fi
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -g2005 -o build/proactive-tput.vvp $(PRO_RTL) \
 	    rtl/tb_a2fpga_proactive_tput.v && \
@@ -593,6 +602,16 @@ build/gen_proactive_vectors_asan: $(PRO_VEC_GEN) $(PRO_SRC) $(PRO_HDR)
 build/test_proactive: $(PRO_SRC) $(PRO_TEST) $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(PRO_SRC) $(PRO_TEST)
+
+build/test_proactive_seq: $(PRO_SRC) test/test_a2fpga_proactive_seq.c \
+                           $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_SRC) test/test_a2fpga_proactive_seq.c
+
+build/test_proactive_seq_asan: $(PRO_SRC) test/test_a2fpga_proactive_seq.c \
+                               $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_SRC) test/test_a2fpga_proactive_seq.c
 
 build/test_proactive_sdk: $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC) \
                           $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)

@@ -1,6 +1,9 @@
 # A2FPGA Proactive Streaming Reducer — Specification v1.0
 
 Status: **HOST model + matched A/B complete (`A2-1656`), RTL unimplemented.**
+See `a2fpga-proactive-spec.md` for the GitHub #19 *passive bus-observed*
+mode (A2-1863) that reuses this side-port layout and adds generation/
+identity/range tags with fail-closed invalidation.
 The register map below is shared by the executable model
 (`firmware/wpu-fpga/include/a2fpga_reducer.h`, `src/a2fpga_reducer.c`),
 its unit suite (`test/test_a2fpga_reducer.c`, 19,093 checks) and the

@@ -16,6 +16,19 @@
  * generation, identity mismatch, FIFO overflow) or an ARM is refused --
  * so callers always get a correct answer and learn which path ran via
  * the `via_hw` out-parameter.
+ *
+ * A2-1911 sequential publication contract.  The hardware path is only
+ * taken when the card reports a COMMITTED sequential publication:
+ * STATUS.READY, WRITTEN == len, LATCH == 1, no BUSY, and the STATUS /
+ * GEN_LAT / WRITTEN / MOVED / EPOCH registers are unchanged across the
+ * multi-byte CRC+dirty readback (any mutation, re-arm or bank switch
+ * interleaving the burst invalidates; EPOCH increments on every ARM, so
+ * a raw re-arm that reuses GEN/WRITTEN/MOVED is still caught).  A
+ * partial/duplicate/reordered/
+ * post-commit-mutated stream, a bank identity change, or a buffer
+ * length that does not match the ARM falls back to the software CRC,
+ * which honors the seed latched at ARM (a mismatched seed can therefore
+ * never produce a wrong digest).
  */
 #ifndef A2FPGA_PROACTIVE_SDK_H
 #define A2FPGA_PROACTIVE_SDK_H
@@ -44,11 +57,17 @@ typedef struct {
     uint8_t  present; /* EXT_IDX answered A2F_PRO_SDK_ID */
     uint8_t  gen;     /* generation tag, bumped on each ARM */
     uint8_t  id;      /* identity tag (caller may set before ARM) */
+    uint8_t  bank;    /* bank/ownership identity declared to the card */
+    uint32_t seed;    /* CRC running seed for the NEXT ARM (A2-1911) */
+    uint32_t seed_lat;/* seed latched at ARM (software fallback uses it) */
     uint16_t base;    /* window of the last ARM */
     uint16_t len;
 } a2f_pro_sdk_t;
 
 #define A2F_PRO_SDK_ID 0x50u
+
+/* The SDK implements the A2-1911 sequential publication contract. */
+#define A2F_PRO_SDK_CONTRACT_V2 1
 
 /* Probe EXT_IDX; always returns 0 (present may be 0). -1 on NULL.
  * Honors WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 exactly (A2-1645
@@ -64,6 +83,16 @@ int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
 
 /* Set the CRC running seed (pre-final-xor state) for the next ARM. */
 int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed);
+
+/* Declare the bank/ownership identity the card is watching (A2-1911).
+ * The engine never infers a bank from a 16-bit address; the declared
+ * value is latched at ARM and any **signalled** change while armed
+ * invalidates.  A softswitch bank change that is not signalled here (or
+ * wired to the BANK register on real hardware) is invisible to the
+ * engine -- unsupported discipline.  The default is A2F_PRO_BANK_MAIN
+ * (pinned main RAM); A2F_PRO_BANK_UNKNOWN is refused.  Returns
+ * A2F_PRO_SDK_ABSENT without a card. */
+int a2fpga_proactive_bank(a2f_pro_sdk_t *s, uint8_t bank);
 
 /* A2-1889: the streaming counters the card exposes (write counts since
  * ARM).  `moved` is the drained/observed count (the RTL tape's `adv`),
@@ -92,8 +121,12 @@ int a2fpga_proactive_snapshot(a2f_pro_sdk_t *s, const uint8_t *buf,
                               uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS],
                               uint8_t *via_hw);
 
-/* Software primitives (also the fallback paths). */
+/* Software primitives (also the fallback paths).  The seeded variant
+ * runs `seed` (the pre-final-xor running state) through the buffer and
+ * returns the digest, so a fallback can never observe a wrong CRC. */
 uint32_t a2f_pro_sdk_sw_crc32(const uint8_t *buf, uint16_t len);
+uint32_t a2f_pro_sdk_sw_crc32_seed(const uint8_t *buf, uint16_t len,
+                                   uint32_t seed);
 void a2f_pro_sdk_sw_dirty(uint16_t len,
                           uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS]);
 

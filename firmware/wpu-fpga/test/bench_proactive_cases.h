@@ -287,7 +287,14 @@ static int pro_run_arm(uint16_t len, uint64_t *cycles, int *armed)
     cpu_init(base);
     *cycles = run_to_halt(0);
     cpu_free();
-    *armed = (a2f_pro_query(&g_pro, NULL, NULL, NULL) == A2F_PRO_Q_READY);
+    /* A2-1911: a successful ARM is ARMED|VALID with no writes yet (a
+     * query is NOTREADY until the sequential publication completes). */
+    {
+        uint8_t st = 0u;
+        (void)a2f_pro_port_read(&g_pro, A2F_PRO_EXT_STAT, &st);
+        *armed = ((st & (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) ==
+                  (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) ? 1 : 0;
+    }
     return 0;
 }
 

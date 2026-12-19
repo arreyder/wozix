@@ -47,6 +47,20 @@ static void pro_sticky_fault(a2f_proactive_t *p, uint8_t bit, uint8_t err)
     p->errcode = err;
     p->status &= (uint8_t)~A2F_PRO_ST_VALID;
     p->status &= (uint8_t)~A2F_PRO_ST_READY;
+    p->latched = 0u; /* a faulted engine has no committed snapshot */
+}
+
+/* A2-1911 fail-closed sequence faults: sticky ST_ERR bit + errcode, and
+ * the committed latch is dropped (a partial/duplicate/reordered stream
+ * has no snapshot to read back). */
+static void pro_fault_seq(a2f_proactive_t *p, uint8_t err)
+{
+    pro_sticky_fault(p, A2F_PRO_ST_ERR, err);
+}
+
+static void pro_fault_bank(a2f_proactive_t *p)
+{
+    pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_BANK);
 }
 
 static void pro_arm(a2f_proactive_t *p)
@@ -57,6 +71,8 @@ static void pro_arm(a2f_proactive_t *p)
     p->len = (uint16_t)((uint16_t)p->len_lo | ((uint16_t)p->len_hi << 8));
     p->status = 0u;
     p->errcode = A2F_PRO_ERR_NONE;
+    p->written = 0u;
+    p->latched = 0u;
 
     if (p->len == 0u || p->len > A2F_PRO_MAX_LEN) {
         p->status = A2F_PRO_ST_ERR;
@@ -69,9 +85,17 @@ static void pro_arm(a2f_proactive_t *p)
         p->errcode = A2F_PRO_ERR_RANGE;
         return;
     }
+    if (p->bank == A2F_PRO_BANK_UNKNOWN) {
+        /* unverifiable bank identity: never accept a window we cannot
+         * pin to exclusively owned main RAM */
+        p->status = A2F_PRO_ST_ERR;
+        p->errcode = A2F_PRO_ERR_BANK;
+        return;
+    }
 
     p->gen_lat = p->gen;
     p->id_lat = p->idtag;
+    p->bank_lat = p->bank;
     p->crc_state = p->seed;
     memset(p->dirty, 0, sizeof(p->dirty));
     p->fifo_head = 0u;
@@ -80,6 +104,9 @@ static void pro_arm(a2f_proactive_t *p)
     p->hits = 0u;
     p->range = 0u;
     p->drops = 0u;
+    p->written = 0u;
+    p->latched = 0u;
+    p->epoch++; /* A2-1917: every ARM is observable to a raw reader */
     p->status = A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID;
 }
 
@@ -90,7 +117,7 @@ static uint8_t pro_status(const a2f_proactive_t *p)
     if (st & A2F_PRO_ST_VALID) {
         if (p->fifo_len != 0u) {
             st |= A2F_PRO_ST_BUSY;
-        } else {
+        } else if (p->latched) {
             st |= A2F_PRO_ST_READY;
         }
     }
@@ -135,6 +162,8 @@ static int pro_read_reg(const a2f_proactive_t *p, uint8_t idx, uint8_t *out)
         return 0;
     }
     if (idx >= A2F_PRO_REG_CRC0 && idx <= A2F_PRO_REG_CRC3) {
+        /* the frozen snapshot IS the digest: post-commit writes are
+         * rejected (crc_state cannot move) and faults clear latched */
         *out = pro_reg32_byte(pro_digest(p), idx, A2F_PRO_REG_CRC0);
         return 0;
     }
@@ -172,6 +201,11 @@ static int pro_read_reg(const a2f_proactive_t *p, uint8_t idx, uint8_t *out)
     case A2F_PRO_REG_GEN_LAT: *out = p->gen_lat; break;
     case A2F_PRO_REG_ID_LAT:  *out = p->id_lat; break;
     case A2F_PRO_REG_FIFO:    *out = p->fifo_len; break;
+    case A2F_PRO_REG_BANK:    *out = p->bank; break;
+    case A2F_PRO_REG_WRITTEN0: *out = (uint8_t)(p->written & 0xFFu); break;
+    case A2F_PRO_REG_WRITTEN1: *out = (uint8_t)(p->written >> 8); break;
+    case A2F_PRO_REG_LATCH:   *out = p->latched; break;
+    case A2F_PRO_REG_EPOCH:   *out = p->epoch; break;
     default:                  *out = 0u; break;
     }
     return 0;
@@ -240,6 +274,12 @@ static int pro_write_reg(a2f_proactive_t *p, uint8_t idx, uint8_t v)
         p->idtag = v;
         if (armed && v != p->id_lat) {
             pro_sticky_fault(p, A2F_PRO_ST_BADID, A2F_PRO_ERR_MOVED);
+        }
+        return 0;
+    case A2F_PRO_REG_BANK:
+        p->bank = v;
+        if (armed && v != p->bank_lat) {
+            pro_fault_bank(p);
         }
         return 0;
     default:
@@ -318,6 +358,18 @@ int a2f_pro_port_read(a2f_proactive_t *p, uint8_t ext_off, uint8_t *out)
     }
 }
 
+int a2f_pro_bank(a2f_proactive_t *p, uint8_t bank)
+{
+    if (p == NULL) {
+        return -1;
+    }
+    p->bank = bank;
+    if ((p->status & A2F_PRO_ST_ARMED) != 0u && bank != p->bank_lat) {
+        pro_fault_bank(p);
+    }
+    return 0;
+}
+
 int a2f_pro_bus_write(a2f_proactive_t *p, uint16_t addr, uint8_t data,
                       uint8_t flags)
 {
@@ -336,19 +388,42 @@ int a2f_pro_bus_write(a2f_proactive_t *p, uint16_t addr, uint8_t data,
         return A2F_PRO_EV_IGNORED;
     }
     if ((uint32_t)addr < (uint32_t)p->base) {
+        if (p->bank != p->bank_lat) {
+            pro_fault_bank(p);
+            return A2F_PRO_EV_FAULT;
+        }
         p->range++;
         return A2F_PRO_EV_RANGE;
     }
     off = (uint32_t)addr - (uint32_t)p->base;
     if (off >= (uint32_t)p->len) {
+        if (p->bank != p->bank_lat) {
+            pro_fault_bank(p);
+            return A2F_PRO_EV_FAULT;
+        }
         p->range++;
         return A2F_PRO_EV_RANGE;
+    }
+    /* A2-1911: bank identity must be pinned and unchanged for any
+     * in-window acceptance (a 16-bit address cannot identify a bank). */
+    if (p->bank != p->bank_lat) {
+        pro_fault_bank(p);
+        return A2F_PRO_EV_FAULT;
+    }
+    /* exactly one write at each consecutive expected address */
+    if (p->written == p->len) {
+        pro_fault_seq(p, A2F_PRO_ERR_OVER);
+        return A2F_PRO_EV_FAULT;
+    }
+    if (addr != (uint16_t)((uint32_t)p->base + (uint32_t)p->written)) {
+        pro_fault_seq(p, A2F_PRO_ERR_SEQ);
+        return A2F_PRO_EV_FAULT;
     }
     if (p->fifo_len >= A2F_PRO_FIFO_DEPTH) {
         /* The snoop cannot stall the CPU: the write is lost and the
          * snapshot is no longer trustworthy.  Fail closed. */
         p->drops++;
-        pro_sticky_fault(p, A2F_PRO_ST_OVERFLOW, p->errcode);
+        pro_sticky_fault(p, A2F_PRO_ST_OVERFLOW, A2F_PRO_ERR_FIFO);
         return A2F_PRO_EV_DROPPED;
     }
     {
@@ -358,6 +433,7 @@ int a2f_pro_bus_write(a2f_proactive_t *p, uint16_t addr, uint8_t data,
         p->fifo_data[tail] = data;
         p->fifo_len++;
         p->hits++;
+        p->written++;
     }
     return A2F_PRO_EV_ACCEPTED;
 }
@@ -382,6 +458,12 @@ int a2f_pro_cycle(a2f_proactive_t *p)
         p->dirty[block >> 3] |= (uint8_t)(1u << (block & 7u));
     }
     p->moved++;
+    /* A2-1911: a complete, fully drained sequential publication latches
+     * the committed digest for a stable multi-byte readback. */
+    if ((p->status & A2F_PRO_ST_VALID) != 0u &&
+        p->written == p->len && p->fifo_len == 0u && !p->latched) {
+        p->latched = 1u; /* complete publication frozen */
+    }
     return 1;
 }
 
@@ -416,8 +498,15 @@ int a2f_pro_query(const a2f_proactive_t *p, uint32_t *crc,
         }
         return A2F_PRO_Q_BUSY;
     }
+    if (!p->latched) {
+        /* a partial stream (written < len) is not a snapshot */
+        if (reason != NULL) {
+            *reason = 0u;
+        }
+        return A2F_PRO_Q_NOTREADY;
+    }
     if (crc != NULL) {
-        *crc = pro_digest(p);
+        *crc = pro_digest(p); /* frozen: post-commit writes are rejected */
     }
     if (dirty != NULL) {
         for (i = 0u; i < A2F_PRO_DIRTY_REGS; i++) {
