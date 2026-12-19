@@ -3,6 +3,12 @@
 
     python3 tools/a2tnfs.py --host 127.0.0.1 --port 16345 ls /MNT
     python3 tools/a2tnfs.py --host 127.0.0.1 --port 16345 cat /MNT/HELLO.TXT
+    python3 tools/a2tnfs.py --host 127.0.0.1 --port 16345 put local.bin /MNT/X.BIN
+    python3 tools/a2tnfs.py --host 127.0.0.1 --port 16345 --retries 5 stat /MNT
+
+Retries: on timeout the identical packet (same seq) is resent up to
+--retries times; stale-seq replies are ignored. Servers should cache
+the last response per seq so a resent WRITE is replayed, not re-run.
 
 TNFS is the UDP filesystem protocol spoken by FujiNet tnfsd servers
 (conventionally port 16345). This module is host-only: it never boots a
@@ -37,6 +43,7 @@ import argparse
 import socket
 import struct
 import sys
+import time
 
 CMD_MOUNT = 0x00
 CMD_OPEN = 0x01
@@ -57,6 +64,8 @@ ERR_NOENT = -2
 ERR_BADF = -3
 ERR_INVAL = -4
 ERR_EXIST = -5
+ERR_NAMES = {0: "ok", ERR_GENERIC: "generic", ERR_NOENT: "noent",
+             ERR_BADF: "badf", ERR_INVAL: "inval", ERR_EXIST: "exist"}
 
 MODE_READ, MODE_WRITE, MODE_CREATE, MODE_APPEND = 1, 2, 4, 8
 SEEK_SET, SEEK_CUR, SEEK_END = 0, 1, 2
@@ -73,7 +82,7 @@ class TnfsError(Exception):
     def __init__(self, code, cmd=None):
         self.code = code
         self.cmd = cmd
-        super().__init__(f"tnfs error {code} on cmd {cmd}")
+        super().__init__(f"tnfs error {code} ({ERR_NAMES.get(code, 'unknown')}) on cmd {cmd}")
 
 
 class TnfsNetworkError(OSError):
@@ -177,9 +186,41 @@ class TnfsFile:
         self.close()
 
 
+class TnfsDir:
+    def __init__(self, client, dirid, path):
+        self.client, self.dirid, self.path = client, dirid, path
+        self.closed = False
+
+    def readdir(self, count=0xFF):
+        if self.closed:
+            raise TnfsError(ERR_BADF, CMD_READDIR)
+        body = self.client._call(CMD_READDIR, _hdr(self.client.session, self.dirid) + bytes([count]))
+        entries, off = [], 0
+        while off < len(body):
+            if off + 5 > len(body):
+                raise CodecError("truncated READDIR entry")
+            typ = body[off]
+            size = struct.unpack_from("<I", body, off + 1)[0]
+            name, off = _read_cstr(body, off + 5)
+            entries.append((name.decode("utf-8", "replace"), typ, size))
+        return entries
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.client._call(CMD_CLOSEDIR, _hdr(self.client.session, self.dirid))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
 class TnfsClient:
-    def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, timeout=2.0, sock=None):
+    def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, timeout=2.0, sock=None, retries=3):
         self.host, self.port, self.timeout = host, port, timeout
+        self.retries = max(0, int(retries))
         self.sock = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(timeout)
         self.seq = 0
@@ -189,18 +230,49 @@ class TnfsClient:
         self.sock.close()
 
     def _call(self, cmd, payload=b""):
+        """One request/response exchange with UDP-loss retries.
+
+        A timeout resends the identical packet (same seq), so a seq-aware
+        server can replay its cached response instead of re-executing --
+        this matters for WRITE, where naive re-execution would append
+        twice. Packets with a stale seq/cmd are ignored until the
+        per-attempt deadline; a truncated (<3 byte) packet fails closed
+        with CodecError. Exhausted retries raise TnfsNetworkError.
+        """
         seq = self.seq
         self.seq = (self.seq + 1) & 0xFF
         pkt = encode_request(seq, cmd, payload)
-        try:
-            self.sock.sendto(pkt, (self.host, self.port))
-            data, _ = self.sock.recvfrom(MAX_PACKET)
-        except OSError as e:
-            raise TnfsNetworkError(str(e)) from e
-        err, body = decode_response(data, seq, cmd)
-        if err != 0:
-            raise TnfsError(err, cmd)
-        return body
+        last = None
+        for _attempt in range(self.retries + 1):
+            try:
+                self.sock.sendto(pkt, (self.host, self.port))
+            except OSError as e:
+                last = e
+                continue
+            deadline = time.monotonic() + self.timeout
+            while True:
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    break
+                self.sock.settimeout(remain)
+                try:
+                    data, _ = self.sock.recvfrom(MAX_PACKET)
+                except socket.timeout:
+                    break
+                except OSError as e:
+                    last = e
+                    break
+                if len(data) < 3:
+                    raise CodecError(f"truncated response ({len(data)} bytes)")
+                if data[0] != seq or data[1] != (cmd | RES_FLAG):
+                    continue  # stale/duplicate from an earlier exchange
+                err, body = decode_response(data, seq, cmd)
+                self.sock.settimeout(self.timeout)
+                if err != 0:
+                    raise TnfsError(err, cmd)
+                return body
+        self.sock.settimeout(self.timeout)
+        raise TnfsNetworkError(f"no response to cmd {cmd} after {self.retries + 1} attempt(s): {last}")
 
     def _need_session(self):
         if self.session is None:
@@ -232,24 +304,12 @@ class TnfsClient:
         r = self._call(CMD_OPENDIR, struct.pack("<H", self.session) + _cstr(path))
         if len(r) != 2:
             raise CodecError("short OPENDIR response")
-        return struct.unpack("<H", r)[0]
+        return TnfsDir(self, struct.unpack("<H", r)[0], path)
 
     def listdir(self, path, count=0xFF):
         """Open dir, read all entries, close dir. Returns [(name, type, size)]."""
-        dirid = self.opendir(path)
-        try:
-            body = self._call(CMD_READDIR, _hdr(self.session, dirid) + bytes([count]))
-        finally:
-            self._call(CMD_CLOSEDIR, _hdr(self.session, dirid))
-        entries, off = [], 0
-        while off < len(body):
-            if off + 5 > len(body):
-                raise CodecError("truncated READDIR entry")
-            typ = body[off]
-            size = struct.unpack_from("<I", body, off + 1)[0]
-            name, off = _read_cstr(body, off + 5)
-            entries.append((name.decode("utf-8", "replace"), typ, size))
-        return entries
+        with self.opendir(path) as d:
+            return d.readdir(count)
 
     def stat(self, path):
         self._need_session()
@@ -265,14 +325,18 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--timeout", type=float, default=2.0)
+    p.add_argument("--retries", type=int, default=3, help="UDP resends per request (same seq)")
     p.add_argument("--server", default="", help="tnfsd server name/path sent at mount")
     p.add_argument("--mountpoint", default="/")
     sub = p.add_subparsers(dest="op", required=True)
     for name in ("ls", "cat", "stat"):
         s = sub.add_parser(name)
         s.add_argument("path")
+    s = sub.add_parser("put", help="write a local file (or stdin with '-') to a remote path")
+    s.add_argument("local")
+    s.add_argument("path")
     a = p.parse_args(argv)
-    c = TnfsClient(a.host, a.port, a.timeout)
+    c = TnfsClient(a.host, a.port, a.timeout, retries=a.retries)
     try:
         c.mount(a.server, a.mountpoint)
         if a.op == "ls":
@@ -281,6 +345,14 @@ def main(argv=None):
         elif a.op == "cat":
             with c.open(a.path) as f:
                 sys.stdout.buffer.write(f.read_all())
+        elif a.op == "put":
+            data = sys.stdin.buffer.read() if a.local == "-" else open(a.local, "rb").read()
+            with c.open(a.path, MODE_WRITE | MODE_CREATE) as f:
+                for off in range(0, len(data), 1024) or [0]:
+                    chunk = data[off:off + 1024]
+                    if chunk and f.write(chunk) != len(chunk):
+                        raise TnfsNetworkError("short write on put")
+            print(f"wrote {len(data)} bytes to {a.path}")
         else:
             st = c.stat(a.path)
             print(f"mode={st['mode']:#x} size={st['size']} dir={st['is_dir']}")

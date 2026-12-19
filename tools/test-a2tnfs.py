@@ -44,6 +44,11 @@ class FakeTnfsd(threading.Thread):
         self.next_fd = 1
         self.stop_evt = threading.Event()
         self.malformed = False
+        self.drop_responses = 0   # next N responses are silently dropped (UDP loss)
+        self.stale_first = False  # send a wrong-seq packet before the real reply
+        self._last_req = None     # seq-aware replay cache: identical resend -> cached reply
+        self._last_resp = None
+        self.requests = 0
 
     def stop(self):
         self.stop_evt.set()
@@ -61,7 +66,20 @@ class FakeTnfsd(threading.Thread):
             if self.malformed:
                 self.sock.sendto(b"\x00\x00", addr)
                 continue
-            self.sock.sendto(self.handle(data), addr)
+            self.requests += 1
+            if data == self._last_req and self._last_resp is not None:
+                resp = self._last_resp  # replay: do not re-execute (WRITE safety)
+            else:
+                resp = self.handle(data)
+                self._last_req, self._last_resp = data, resp
+            if self.drop_responses > 0:
+                self.drop_responses -= 1
+                continue
+            if self.stale_first:
+                self.stale_first = False
+                self.sock.sendto(bytes([(data[0] + 1) & 0xFF, data[1] | 0x80, 0]), addr)
+            if resp:
+                self.sock.sendto(resp, addr)
 
     def handle(self, data):
         if len(data) < 2:
@@ -289,6 +307,58 @@ class ClientTests(unittest.TestCase):
         finally:
             c2.close()
 
+    def test_retry_after_dropped_response(self):
+        c = TnfsClient("127.0.0.1", self.srv.port, timeout=0.3, retries=3)
+        try:
+            self.assertEqual(c.mount("tnfsd://127.0.0.1", "/"), self.srv.session)
+            self.srv.drop_responses = 2  # lose the next 2 replies outright
+            with c.open("/HELLO.TXT") as f:
+                self.assertEqual(f.read_all(), b"Hello, TNFS!\n")
+        finally:
+            c.close()
+
+    def test_retries_exhausted_raise_network_error(self):
+        c = TnfsClient("127.0.0.1", self.srv.port, timeout=0.2, retries=2)
+        try:
+            c.mount("tnfsd://127.0.0.1", "/")
+            self.srv.drop_responses = 99
+            with self.assertRaises(m.TnfsNetworkError):
+                c.stat("/HELLO.TXT")
+        finally:
+            self.srv.drop_responses = 0
+            c.close()
+
+    def test_stale_seq_packet_ignored(self):
+        self.srv.stale_first = True
+        with self.c.open("/HELLO.TXT") as f:
+            self.assertEqual(f.read_all(), b"Hello, TNFS!\n")
+
+    def test_write_resend_not_double_applied(self):
+        c = TnfsClient("127.0.0.1", self.srv.port, timeout=0.3, retries=3)
+        try:
+            c.mount("tnfsd://127.0.0.1", "/")
+            with c.open("/DROP.TXT", m.MODE_WRITE | m.MODE_CREATE) as f:
+                self.srv.drop_responses = 1  # lose the WRITE reply once
+                self.assertEqual(f.write(b"once"), 4)
+            with c.open("/DROP.TXT") as f:
+                self.assertEqual(f.read_all(), b"once")  # not b"onceonce"
+        finally:
+            c.close()
+
+    def test_opendir_handle_and_closed_dir(self):
+        with self.c.opendir("/") as d:
+            names = {n for n, _t, _s in d.readdir()}
+            self.assertIn("HELLO.TXT", names)
+        with self.assertRaises(m.TnfsError) as cm:
+            d.readdir()
+        self.assertEqual(cm.exception.code, m.ERR_BADF)
+
+    def test_error_code_names(self):
+        with self.assertRaises(m.TnfsError) as cm:
+            self.c.stat("/NOPE")
+        self.assertEqual(cm.exception.code, m.ERR_NOENT)
+        self.assertIn("noent", str(cm.exception))
+
     def test_cli_ls_cat_stat(self):
         tool = os.path.join(os.path.dirname(__file__), "a2tnfs.py")
         base = [sys.executable, tool, "--host", "127.0.0.1", "--port", str(self.srv.port)]
@@ -300,6 +370,23 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(r.stdout, b"Hello, TNFS!\n")
         r = subprocess.run(base + ["stat", "/NOPE"], capture_output=True, text=True, timeout=10)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        # put: stdin and local-file forms, then cat the bytes back
+        r = subprocess.run(base + ["put", "-", "/PUT.TXT"], input=b"via-stdin",
+                           capture_output=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = subprocess.run(base + ["cat", "/PUT.TXT"], capture_output=True, timeout=10)
+        self.assertEqual(r.stdout, b"via-stdin")
+        import tempfile
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(b"via-file\x00\xff")
+            local = tf.name
+        try:
+            r = subprocess.run(base + ["put", local, "/PUT2.BIN"], capture_output=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = subprocess.run(base + ["cat", "/PUT2.BIN"], capture_output=True, timeout=10)
+            self.assertEqual(r.stdout, b"via-file\x00\xff")
+        finally:
+            os.unlink(local)
 
 
 if __name__ == "__main__":
