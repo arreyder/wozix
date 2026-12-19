@@ -41,7 +41,7 @@ steps = [
 saved = os.path.join(W, 'pfx-after.hdv')
 args = [SIM, boot, SPROM, card, '--mockingboard', '--settle', '12000000',
         '--max', '3000000000', '--save', saved]
-wait = 'msh$'
+wait = 'a2e0$'  # A2-1814 PS1
 for i, c in enumerate(steps, 1):
     args += ['--on', wait, c + '; echo E""ND%d\\r' % i]
     wait = 'END%d' % i
