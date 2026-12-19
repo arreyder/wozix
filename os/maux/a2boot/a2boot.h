@@ -100,15 +100,10 @@ typedef unsigned long u32;
 /* A2K_MIN_BANKS is the STRUCTURAL floor: below it the placement (VFS at
  * banks-1, parking at banks-2, tmpfs at banks-3) has no room for the
  * annex, the pid bank and the VFS at once.  A card this small loads and
- * boots, but cannot schedule a shell.  The OPERATIONAL floor is 10 banks
- * (640 KiB) on the unified card (A2-1612): the VFS + the idle process +
- * the console wrapper + a shell + a foreground program.  A2-1122 pinned
- * 7 banks (448 KiB) for the same shape before the wrapper (A2-1516),
- * getty and the rc services existed; those moved the floor past 8 banks,
- * where the card still boots to msh but the smoke's second shell cannot
- * start (check-a21122-banks.py pins both sides).  8 banks (512 KiB) add
- * the tmpfs (A2-1122).  4 banks / 256 KiB is routed to Wozix-128's
- * process swapping. */
+ * boots, but cannot schedule a shell.  The OPERATIONAL floor is 7 banks
+ * (448 KiB): the VFS + the idle process + a shell + a foreground program;
+ * 8 banks (512 KiB) add the tmpfs (A2-1122).  4 banks / 256 KiB is routed
+ * to Wozix-128's process swapping. */
 #define A2K_MIN_BANKS 4     /* 256 KiB: the structural floor (loads, no shell) */
 #define A2K_TMPFS_BANKS 8   /* 512 KiB: VFS + tmpfs + room for processes */
 /* The loader leaves the placement in main zero page for the kernel: the

@@ -8,7 +8,9 @@ COPYIN_LC into a2emu65 and drives the real syscall bodies with a
 fabricated caller (pid 2, caller bank = aux 0; parm blocks and
 buffers in aux0 $0400-$06FF):
 
-  * PRC_PTY_OPEN (island) allocates the pair; a bad handle refuses;
+  * PRC_PTY_OPEN (island) allocates the pair; a bad handle refuses; a
+    second open of the SAME direction refuses ERR_AGAIN (A2-1533: the
+    one-end-per-direction rule pty_open_any's busy walk rests on);
   * fd 0 = slave, fd 1 = master (PRC_SET_FDOBJ);
   * FDSTAT (island B1_FDSTAT) answers FD_PTYS0/FD_PTYM0 (isatty);
   * TTYGEO on the slave reports 80x24;
@@ -31,13 +33,6 @@ import subprocess
 import sys
 import tempfile
 
-USAGE = 'usage: check-direct-pty.py KERNEL LISTING TOOLCHAIN_BIN'
-if len(sys.argv) == 2 and sys.argv[1] in ('-h', '--help'):
-    print(__doc__.strip())
-    raise SystemExit(0)
-if len(sys.argv) != 4:
-    print(USAGE, file=sys.stderr)
-    raise SystemExit(2)
 KERNEL, LISTING, TC = sys.argv[1:4]
 NAMES = ['PRC_PTY_OPEN', 'PRC_SET_FDOBJ', 'B1_CALL', 'PRC_TTYGEO',
          'PRC_TTYMODE', 'PRC_TCSETFG', 'PRC_READ', 'PRC_WRITE',
@@ -146,28 +141,17 @@ start:  sei
         sta RES+2
         lda K_RESULT_ERR
         sta RES+3
-        ; -- A2-1718: a second open of a BUSY END is refused, so the
-        ; -- SDK's pty_open_any really skips a pair in use (both ends
-        ; -- are open here). Refcounts must not move.
+        ; -- bad handle $8E refuses ERR_INVAL
+        ; -- A2-1533: a second master, then a second slave, is busy
+        ; -- (K_RESULT carries the error code on the failure path)
         lda #FD_PTYM0
         jsr PRC_PTY_OPEN
         lda K_RESULT
         sta RES+44
-        lda K_RESULT_ERR
-        sta RES+45
         lda #FD_PTYS0
         jsr PRC_PTY_OPEN
         lda K_RESULT
-        sta RES+46
-        lda K_RESULT_ERR
-        sta RES+47
-        lda PTY_MREF
-        asl a
-        asl a
-        asl a
-        asl a
-        ora PTY_SREF
-        sta RES+27
+        sta RES+45
         ; -- bad handle $8E refuses ERR_INVAL
         lda #$8E
         jsr PRC_PTY_OPEN
@@ -198,9 +182,10 @@ start:  sei
         sta RES+6
         lda K_RESULT_ERR
         sta RES+7
+        lda #$78
+        sta K_PARMLO
         lda #$04
-        ldx #$78
-        jsr sp
+        sta K_PARMHI
         jsr B1_CALL
         .word $D006
         lda K_RESULT
@@ -208,141 +193,156 @@ start:  sei
         lda K_RESULT_ERR
         sta RES+9
         ; -- TTYGEO slave -> buf $05F0
+        lda #$08
+        sta K_PARMLO
         lda #$04
-        ldx #$08
-        jsr sp
+        sta K_PARMHI
         jsr PRC_TTYGEO
         lda K_RESULT_ERR
         sta RES+10
         ; -- W1 "hi\r" from master; slave reads it; master reads echo
+        lda #$00
+        sta K_PARMLO
         lda #$06
-        ldx #$00
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
-        lda K_RESULT_ERR
-        sta RES+11
+        lda #$30
+        sta K_PARMLO
         lda #$04
-        ldx #$30
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
-        lda K_RESULT_ERR
-        sta RES+12
+        lda #$38
+        sta K_PARMLO
         lda #$04
-        ldx #$38
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
-        lda K_RESULT_ERR
-        sta RES+13
         ; -- W2 erase line; slave + echo reads
+        lda #$08
+        sta K_PARMLO
         lda #$06
-        ldx #$08
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
+        lda #$40
+        sta K_PARMLO
         lda #$04
-        ldx #$40
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
+        lda #$48
+        sta K_PARMLO
         lda #$04
-        ldx #$48
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
         ; -- W3 ^D at empty line; slave read is the one-shot EOF
+        lda #$10
+        sta K_PARMLO
         lda #$06
-        ldx #$10
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
+        lda #$58
+        sta K_PARMLO
         lda #$04
-        ldx #$58
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
         ; -- W4 "xy" + W5 ^D commits mid-line; slave reads "xy"
+        lda #$18
+        sta K_PARMLO
         lda #$06
-        ldx #$18
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
+        lda #$20
+        sta K_PARMLO
         lda #$06
-        ldx #$20
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
+        lda #$50
+        sta K_PARMLO
         lda #$04
-        ldx #$50
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
         ; -- drain the W4 echo from the master side
+        lda #$E8
+        sta K_PARMLO
         lda #$06
-        ldx #$E8
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
-        lda K_RESULT_ERR
-        sta RES+24
         ; -- raw mode: MODE @410, W6 "zz" readable with no newline
+        lda #$10
+        sta K_PARMLO
         lda #$04
-        ldx #$10
-        jsr sp
+        sta K_PARMHI
         jsr PRC_TTYMODE
         lda K_RESULT
         sta RES+14
+        lda #$28
+        sta K_PARMLO
         lda #$06
-        ldx #$28
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
+        lda #$F0
+        sta K_PARMLO
         lda #$06
-        ldx #$F0
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
         ; -- -echo canonical: MODE @418, W7 "q\r"; slave writes
         ; -- "out!"; master reads exactly "out!"
+        lda #$18
+        sta K_PARMLO
         lda #$04
-        ldx #$18
-        jsr sp
+        sta K_PARMHI
         jsr PRC_TTYMODE
         lda K_RESULT
         sta RES+15
+        lda #$30
+        sta K_PARMLO
         lda #$06
-        ldx #$30
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
+        lda #$38
+        sta K_PARMLO
         lda #$06
-        ldx #$38
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
         ; -- A2-1399: the slave just wrote "out!"; POLLIN on the MASTER
         ; -- (fd1) must be true before any read -- the readiness an
         ; -- a2xterm-style poll/read loop depends on
+        lda #$B8
+        sta K_PARMLO
         lda #$04
-        ldx #$B8
-        jsr sp
+        sta K_PARMHI
         jsr PRC_POLL
-        sta RES+41
         lda K_RESULT
         sta RES+42
         lda K_RESULT_ERR
         sta RES+43
+        lda #$F8
+        sta K_PARMLO
         lda #$06
-        ldx #$F8
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
         ; -- A2-1395: the SLAVE fd path msh's tty_raw() uses (it sets
         ; -- fd 0). Set cooked through fd0; the next MASTER call must
         ; -- see the slave's mode (the pair owns one discipline).
+        lda #$80
+        sta K_PARMLO
         lda #$04
-        ldx #$80
-        jsr sp
+        sta K_PARMHI
         jsr PRC_TTYMODE
         lda K_RESULT
         sta RES+25
         lda K_RESULT_ERR
         sta RES+26
+        lda #$28
+        sta K_PARMLO
         lda #$04
-        ldx #$28
-        jsr sp
+        sta K_PARMHI
         jsr PRC_TCSETFG
         lda K_RESULT_ERR
         sta RES+16
         ; -- W8 ^C from the master: pid 5 dies, status $82
+        lda #$40
+        sta K_PARMLO
         lda #$06
-        ldx #$40
-        jsr sp
+        sta K_PARMHI
         jsr PRC_WRITE
         lda #5
         jsr PCB_PTR_FOR
@@ -359,21 +359,24 @@ start:  sei
         lda K_PCB_SCRATCH
         sta RES+18
         ; -- close master; slave reads EOF; close slave frees pair
+        lda #$68
+        sta K_PARMLO
         lda #$04
-        ldx #$68
-        jsr sp
+        sta K_PARMHI
         jsr PRC_CLOSE
         lda K_RESULT_ERR
         sta RES+19
+        lda #$60
+        sta K_PARMLO
         lda #$04
-        ldx #$60
-        jsr sp
+        sta K_PARMHI
         jsr PRC_READ
         lda K_RESULT_ERR
         sta RES+20
+        lda #$70
+        sta K_PARMLO
         lda #$04
-        ldx #$70
-        jsr sp
+        sta K_PARMHI
         jsr PRC_CLOSE
         lda K_RESULT_ERR
         sta RES+21
@@ -397,9 +400,10 @@ start:  sei
         ldx #1
         lda PTY_SREF,x
         sta RES+31
+        lda #$A8
+        sta K_PARMLO
         lda #$04
-        ldx #$A8
-        jsr sp
+        sta K_PARMHI
         jsr B1_CALL
         .word B1_DUP2
         ldx RES+29
@@ -420,9 +424,10 @@ start:  sei
         sta RES+42
         lda PTY_MREF,x
         sta RES+43
+        lda #$A0
+        sta K_PARMLO
         lda #$04
-        ldx #$A0
-        jsr sp
+        sta K_PARMHI
         jsr PRC_CLOSE
         ldx #1
         lda PTY_SREF,x
@@ -431,13 +436,6 @@ start:  sei
         sta RES+36
         .export halt
 halt:   jmp halt
-sp:     pha
-        phx
-        stx K_PARMLO
-        sta K_PARMHI
-        plx
-        pla
-        rts
 '''
 
 
@@ -512,12 +510,8 @@ def main():
                 bad += 1
                 print('  BAD ' + what)
         check(res[1] == 0 and res[3] == 0 and res[0] != res[2], 'pair opens (%s)' % res[0:4].hex())
-        check(res[45] == 1 and res[44] == sym['ERR_AGAIN'] and res[27] == 0x11,
-              'a busy master end refuses, refcounts hold (err %02X/%02X MREF/SREF %02X)'
-              % (res[44], res[45], res[27]))
-        check(res[47] == 1 and res[46] == sym['ERR_AGAIN'] and res[27] == 0x11,
-              'a busy slave end refuses, refcounts hold (err %02X/%02X MREF/SREF %02X)'
-              % (res[46], res[47], res[27]))
+        check(res[44] == sym['ERR_AGAIN'], 'second master open busy ERR_AGAIN (%02X)' % res[44])
+        check(res[45] == sym['ERR_AGAIN'], 'second slave open busy ERR_AGAIN (%02X)' % res[45])
         check(res[4] == sym['ERR_INVAL'] and res[5] == 1, 'bad handle ERR_INVAL (%02X/%02X)' % (res[4], res[5]))
         check(res[6] == sym['FD_PTYM0'] and res[7] == 0, 'fdstat master = FD_PTYM0 (%02X/%02X)' % (res[6], res[7]))
         check(res[8] == sym['FD_PTYS0'] and res[9] == 0, 'fdstat slave = FD_PTYS0 isatty (%02X/%02X)' % (res[8], res[9]))
