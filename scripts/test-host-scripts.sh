@@ -280,6 +280,8 @@ echo "== host-scripts: ZP allocation advisor (A2-1007) =="
 python3 -B scripts/test_a2zp_advisor.py
 echo "== host-scripts: wozix-sysupdate signed A/B OTA (A2-2039) =="
 bash scripts/test-wozix-sysupdate.sh
+echo "== host-scripts: wozix-sysupdate unit tests (A2-2071) =="
+bash scripts/test-wozix-sysupdate-unit.sh
 echo "== host-scripts: classic //e tools (A2-876) =="
 sh scripts/test-classic-tools.sh
 echo "== host-scripts: test-*.sh HOST-safe guard (A2-1409) =="

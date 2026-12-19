@@ -87,18 +87,22 @@ def _ossl(args, **kw):
 def ed_sign(key, payload):
     with tempfile.TemporaryDirectory(prefix="wzsu.") as d:
         i, o = os.path.join(d, "in"), os.path.join(d, "sig")
-        open(i, "wb").write(payload)
+        with open(i, "wb") as fh:
+            fh.write(payload)
         p = _ossl(["pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", i, "-out", o])
         if p.returncode:
             raise Fail("sign failed: %s" % p.stderr.decode(errors="replace").strip())
-        return open(o, "rb").read()
+        with open(o, "rb") as fh:
+            return fh.read()
 
 
 def ed_verify(pub, payload, sig):
     with tempfile.TemporaryDirectory(prefix="wzsu.") as d:
         i, s = os.path.join(d, "in"), os.path.join(d, "sig")
-        open(i, "wb").write(payload)
-        open(s, "wb").write(sig)
+        with open(i, "wb") as fh:
+            fh.write(payload)
+        with open(s, "wb") as fh:
+            fh.write(sig)
         return _ossl(["pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pub,
                       "-in", i, "-sigfile", s]).returncode == 0
 
