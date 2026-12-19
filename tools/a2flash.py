@@ -8,7 +8,13 @@ The Apple side is os/maux/a2flash (a2flash.bin, at $4000; $4003 is its subroutin
 Unit 1 is what booted the machine: it is written only with --allow-unit1, and the Apple refuses
 it too without being told. Every datagram carries a CRC-16 that the Apple checks before it
 writes; --no-crc has it rely on the UDP checksum instead (1.5 to 2 times faster on the model;
-that the W5100 drops a datagram with a bad one is assumed, not verified).
+that the W5100 drops a datagram with a bad one is assumed, not verified). --window N keeps up to
+N data datagrams in flight instead of one at a time: the per-datagram CRC-16 stays on, so the
+transfer is still verified, and the round trip leaves all but every Nth datagram. The Apple's
+rewind answer (E_SEQ) drives loss recovery; a transfer that keeps drawing rewinds narrows the
+window back to one (the safe fallback). An Apple that refuses the no-CRC flag is retried
+CRC-checked. --stats adds one summary line (datagrams sent/resent, round-trip waits, window,
+CRC mode) at the end.
 
 Exit: 0 written, 1 refused or failed, 2 usage, 3 no answer."""
 import argparse
@@ -61,6 +67,42 @@ class Apple:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.timeout, self.retries = timeout, retries
         self.resent = 0
+        self.sent = 0
+        self.waits = 0
+        self.rewinds = 0
+
+    def send(self, kind, seq, body=b''):
+        """One datagram, no wait (the pipelined path)."""
+        self.sent += 1
+        self.sock.sendto(frame(kind, seq, body), self.addr)
+
+    def wait(self, deadline):
+        """One checked answer, or None at the deadline; stale and damaged ones are skipped."""
+        self.waits += 1
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            self.sock.settimeout(left)
+            try:
+                got = parse(self.sock.recv(2048))
+            except socket.timeout:
+                return None
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+                continue
+            if got:
+                return got
+
+    def poll(self):
+        """An answer that is already here, or None, without waiting (draining a burst)."""
+        self.sock.settimeout(0)
+        try:
+            return parse(self.sock.recv(2048))
+        except (socket.timeout, BlockingIOError):
+            return None
+        except ConnectionRefusedError:
+            return None
 
     def exchange(self, kind, seq, body=b'', retries=None):
         """Send until it is answered: ('A', body) or ('E', body). A damaged one is sent again."""
@@ -68,6 +110,8 @@ class Apple:
         for attempt in range(retries or self.retries):
             if attempt:
                 self.resent += 1
+            self.sent += 1
+            self.waits += 1
             self.sock.sendto(data, self.addr)
             end = time.monotonic() + self.timeout
             while True:
@@ -98,33 +142,103 @@ def refusal(body):
     return Refused(text)
 
 
+def start_flags(a):
+    return (FL_UNIT1 if a.allow_unit1 else 0) | (FL_NOCRC if a.no_crc else 0)
+
+
+def do_start(apple, a, say, blocks):
+    """START, with the safe fallback: an Apple that refuses the no-CRC flag gets CRC back."""
+    start = struct.pack('<BBHH', a.unit, start_flags(a), a.first_block, blocks)
+    kind, body = apple.exchange('S', 0, start, retries=a.start_retries)
+    if kind == 'E' and a.no_crc and body and body[0] == 1:
+        say('the Apple answered "bad request" to the no-CRC flag: falling back to CRC-checked datagrams')
+        a.no_crc = False
+        start = struct.pack('<BBHH', a.unit, start_flags(a), a.first_block, blocks)
+        kind, body = apple.exchange('S', 0, start, retries=a.start_retries)
+    return kind, body
+
+
+def pipelined(apple, image, a, say, packets):
+    """Up to `window` data datagrams per round trip; the CRC-16 stays on. The Apple ACKs
+    before it writes, so a clean link keeps the window full; E_SEQ rewinds it, and a transfer
+    that draws two rewinds narrows the window back to one (the safe fallback)."""
+    window, acked, next_seq, done, shown = a.window, 0, 0, set(), 0
+    last_want = None
+
+    def handle(kind, seq, body):
+        nonlocal window, acked, next_seq, done, last_want
+        if seq in done or not acked <= seq < next_seq:
+            return                                  # a stale answer
+        if kind == 'A':
+            done.add(seq)
+            while acked in done:                    # slide over the answers that arrived early
+                done.discard(acked)
+                acked += 1
+        elif body and body[0] == E_SEQ and len(body) >= 4 and apple.rewinds < 20:
+            want = body[2] | body[3] << 8           # the one the Apple wants
+            if want >= acked and want != last_want:
+                last_want = want
+                if want < next_seq:                 # beyond it was sent: this one costs a burst
+                    apple.rewinds += 1
+                acked, next_seq, done = want, want, set()
+                if apple.rewinds >= 2 and window > 1:
+                    window = 1
+                    say('the Apple keeps rewinding: the window is back to one datagram')
+        elif body and body[0] == E_CRC:
+            apple.resent += 1
+            apple.send('D', seq, image[seq * PACKET:(seq + 1) * PACKET])
+        else:
+            raise refusal(body)
+
+    while acked < packets:
+        while next_seq < packets and next_seq < acked + window:
+            apple.send('D', next_seq, image[next_seq * PACKET:(next_seq + 1) * PACKET])
+            next_seq += 1
+        got = apple.wait(time.monotonic() + a.timeout)
+        if got is None:                             # the oldest one is what a rewind wants
+            apple.resent += 1
+            apple.send('D', acked, image[acked * PACKET:(acked + 1) * PACKET])
+            continue
+        while got:                                  # a burst of answers: one wait, not N
+            handle(*got)
+            got = apple.poll()
+        percent = acked * 100 // packets
+        if percent >= shown + 20:
+            shown = percent - percent % 20
+            say('%d%%' % shown)
+
+
 def flash(apple, image, a, say):
     blocks = len(image) // 512
     packets = (blocks + 1) // 2
-    flags = (FL_UNIT1 if a.allow_unit1 else 0) | (FL_NOCRC if a.no_crc else 0)
-    start = struct.pack('<BBHH', a.unit, flags, a.first_block, blocks)
-    kind, body = apple.exchange('S', 0, start, retries=a.start_retries)
+    kind, body = do_start(apple, a, say, blocks)
     if kind == 'E':
         raise refusal(body)
     size = body[1] | body[2] << 8 | body[3] << 16
     say('unit %d holds %d blocks; writing %d from block %d%s' %
         (a.unit, size, blocks, a.first_block, ', CRC off' if a.no_crc else ''))
     apple.resent = 0                # START may go unanswered while the payload is still starting
+    apple.sent = 0
+    apple.waits = 0
+    apple.rewinds = 0
     began = time.monotonic()
-    seq, rewinds, shown = 0, 0, 0
-    while seq < packets:
-        kind, body = apple.exchange('D', seq, image[seq * PACKET:(seq + 1) * PACKET])
-        if kind == 'A':
-            seq += 1
-        elif body and body[0] == E_SEQ and len(body) >= 4 and rewinds < 20:
-            rewinds += 1
-            seq = body[2] | body[3] << 8        # the one the Apple wants
-        else:
-            raise refusal(body)
-        percent = seq * 100 // packets
-        if percent >= shown + 20:
-            shown = percent - percent % 20
-            say('%d%%' % shown)
+    if a.window > 1:
+        pipelined(apple, image, a, say, packets)
+    else:
+        seq, shown = 0, 0
+        while seq < packets:
+            kind, body = apple.exchange('D', seq, image[seq * PACKET:(seq + 1) * PACKET])
+            if kind == 'A':
+                seq += 1
+            elif body and body[0] == E_SEQ and len(body) >= 4 and apple.rewinds < 20:
+                apple.rewinds += 1
+                seq = body[2] | body[3] << 8        # the one the Apple wants
+            else:
+                raise refusal(body)
+            percent = seq * 100 // packets
+            if percent >= shown + 20:
+                shown = percent - percent % 20
+                say('%d%%' % shown)
     kind, body = apple.exchange('F', packets)
     if kind == 'E':
         raise refusal(body)
@@ -133,6 +247,10 @@ def flash(apple, image, a, say):
         raise Refused('the Apple wrote %d blocks of %d' % (written, blocks))
     took = max(time.monotonic() - began, 1e-9)
     say('%d blocks written in %.2f s (%.1f KB/s), %d sent again' % (blocks, took, blocks / 2 / took, apple.resent))
+    if a.stats:
+        say('stats: sent=%d resent=%d waits=%d rewinds=%d window=%d crc=%s timeout=%g retries=%d' %
+            (apple.sent, apple.resent, apple.waits, apple.rewinds, a.window,
+             'off (--no-crc)' if a.no_crc else 'on', a.timeout, a.retries))
 
 
 class Bench:
@@ -179,6 +297,9 @@ def main(argv=None):
     ap.add_argument('--host', default='192.0.2.2', help='the Uthernet II')
     ap.add_argument('--port', type=number, default=PORT)
     ap.add_argument('--no-crc', action='store_true', help='rely on the UDP checksum (faster)')
+    ap.add_argument('--window', type=number, default=1,
+                    help='data datagrams kept in flight, 1 to 32 (1 = one at a time)')
+    ap.add_argument('--stats', action='store_true', help='one summary line at the end')
     ap.add_argument('--timeout', type=float, default=0.5)
     ap.add_argument('--retries', type=int, default=20)
     ap.add_argument('--launch', action='store_true', help='load and start a2flash.bin through a2bench')
@@ -201,6 +322,8 @@ def main(argv=None):
         ap.error('at most 65535 blocks, --first-block included')
     if not 1 <= a.unit <= 127:
         ap.error('--unit is 1 to 127')
+    if not 1 <= a.window <= 32:
+        ap.error('--window is 1 to 32')
     if a.unit == 1 and not a.allow_unit1:
         ap.error('unit 1 is what booted the machine: --allow-unit1 if it is really meant')
     try:

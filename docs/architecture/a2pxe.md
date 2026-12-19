@@ -339,8 +339,16 @@ this processor, which alone caps the rate near 30 KB/s before the wire and the c
 W5100 dropping a datagram whose UDP checksum is wrong, which is **assumed: not checked against its datasheet or on
 the card** (the Ethernet frame check covers the wire itself). The slower, checked transfer is the default.
 
-**Test.** `scripts/test-a2flash.sh` (HOST): `a2flash.bin` twice from scratch; `os/maux/a2flash/test/a2flash_test.c`,
-the payload on a W65C02 with a model W5100 and SmartPort (damaged, repeated and reordered data, every refusal, write
-errors, a silent host, the zero page a card may trash, cycle counts); `scripts/test-a2flash.py` (10 tests of the host
-tool); `scripts/check-a2flash.py`, a2pxe to a2bench to `a2flash.py --launch` onto the simulator's writable unit 2
-(`sim.c --net1 --unit2-rw`). Not tested on hardware or in MAME.
+`--window N` (1 to 32, default 1) keeps up to N data datagrams in flight instead of one at a time: the per-datagram
+CRC-16 stays on, so the transfer is still verified, and the round trip leaves all but every Nth datagram. The Apple
+ACKs before it writes, so a clean link keeps the window full; its `E_SEQ` rewind drives loss recovery, and a transfer
+that draws two rewinds narrows the window back to one (the safe fallback). An Apple that refuses the no-CRC flag is
+retried CRC-checked. `--stats` prints one line (sent, resent, waits, rewinds, window, CRC mode). On the scripted
+Apple at a 4 ms round trip, 128 KiB takes 0.09 s at `--window 16` against 0.64 s at the default (6.6-6.8x).
+
+**Test.** `scripts/test-a2flash.sh` (HOST, no MAME, no device): `scripts/test-a2flash.py` (10 tests: framing, refusals,
+damaged/repeated/stale answers, a silent Apple, the stop-and-wait transfer) and `scripts/test-a2flash-fast.py`
+(A2-2037, 11 tests: pipelined windows are byte-identical, loss recovery, the window fallback, the no-CRC fallback,
+and a measured round-trip cut). The payload suites on the OS branches (`os/maux/a2flash/test/a2flash_test.c` on a
+W65C02 with a model W5100/SmartPort, and `scripts/check-a2flash.py` through a2bench onto the simulator's unit 2)
+remain there. Not tested on hardware or in MAME.

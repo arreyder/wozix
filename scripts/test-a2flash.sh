@@ -6,6 +6,8 @@
 #   2. os/maux/a2flash/test/a2flash_test.c: the payload on a W65C02 with a model W5100 (socket 1)
 #      and SmartPort: damaged, repeated and reordered data, refusals, errors, cycle counts
 #      scripts/test-a2flash.py: the host tool against a scripted Apple
+#      scripts/test-a2flash-fast.py (A2-2037): pipelined windows and --no-crc, byte-identical
+#      images, loss recovery, the window fallback, and a measured round-trip cut
 #   3. scripts/check-a2flash.py: a2pxe.po, a2bench.bin, a2flash.py --launch, to the sim's unit 2
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -33,6 +35,7 @@ CFLAGS=(-std=gnu99 -O2 -DVR_EMU_6502_STATIC -I "$VR")
 cc "${CFLAGS[@]}" -Wall -Wextra -Wno-maybe-uninitialized -o "$W/a2flash_test" os/maux/a2flash/test/a2flash_test.c "$VR/vrEmu6502.c"
 "$W/a2flash_test" build/a2flash/a2flash.bin
 python3 -I -B scripts/test-a2flash.py
+python3 -I -B scripts/test-a2flash-fast.py
 
 echo "== a2flash: a2pxe -> a2bench -> a2flash -> the SmartPort card's unit 2 =="
 cc "${CFLAGS[@]}" -o "$W/sim" os/maux/a2boot/test/sim.c "$VR/vrEmu6502.c"
