@@ -34,6 +34,14 @@ TAP_HDR  := include/a2fpga_passive_tap.h
 TAP_TEST := test/test_a2fpga_passive_tap.c
 TAP_SH   := test/run_passive_tap.sh
 
+# A2-1871 (GitHub #18 Phase 2) slot-register MMIO wrapper + 65C02 guest
+# helper + C-vs-RTL golden vectors.
+MMIO_SRC   := src/a2fpga_tap_mmio.c
+MMIO_HDR   := include/a2fpga_tap_mmio.h
+GUEST_SRC  := src/a2fpga_tap_guest.c
+GUEST_HDR  := include/a2fpga_tap_guest.h
+GUEST_TEST := test/test_a2fpga_tap_guest.c
+
 # A2-1656 streaming reducer
 RDC_SRC   := src/a2fpga_reducer.c
 RDC_HDR   := include/a2fpga_reducer.h
@@ -64,7 +72,7 @@ all: test
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
       build/test_emu65_reducer build/test_crc32_core build/test_gh18 \
-      build/test_passive_tap
+      build/test_passive_tap build/test_a2fpga_tap_guest
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -76,6 +84,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_crc32_core
 	./build/test_gh18
 	./build/test_passive_tap
+	./build/test_a2fpga_tap_guest
 	sh test/check_gh18.sh
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
@@ -83,7 +92,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/a2trace_asan build/test_bulkio_asan build/test_reducer_asan \
            build/test_sdk_asan build/test_fpgabench_asan \
            build/test_emu65_reducer_asan build/test_crc32_core_asan \
-           build/test_gh18_asan build/test_passive_tap_asan
+           build/test_gh18_asan build/test_passive_tap_asan \
+           build/test_a2fpga_tap_guest_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -95,6 +105,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_crc32_core_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_gh18_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_passive_tap_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2fpga_tap_guest_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # A2-1862 cross-validation gate: reproducibility x2 (plain + ASan/UBSan),
@@ -107,7 +118,8 @@ tap-gate: build/test_passive_tap build/test_passive_tap_asan
 # them through the models (with an independent SW-oracle check), run the
 # Verilog testbench when iverilog/verilator exists, and prove the SDK
 # compiles for 65C02 with the pinned toolchain.
-rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_tap
+rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_tap \
+           build/test_a2fpga_tap_guest
 	mkdir -p build/rtl-vectors
 	./build/gen_rtl_vectors --out build/rtl-vectors/run1.txt
 	./build/gen_rtl_vectors --out build/rtl-vectors/run2.txt
@@ -121,20 +133,28 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	./build/test_passive_tap --emit-vectors build/rtl-vectors/tap2.txt
 	cmp build/rtl-vectors/tap1.txt build/rtl-vectors/tap2.txt
 	./build/test_passive_tap --check-vectors build/rtl-vectors/tap1.txt
+	./build/test_a2fpga_tap_guest --emit-mmio-vectors build/rtl-vectors/mmio1.txt
+	./build/test_a2fpga_tap_guest --emit-mmio-vectors build/rtl-vectors/mmio2.txt
+	cmp build/rtl-vectors/mmio1.txt build/rtl-vectors/mmio2.txt
+	./build/test_a2fpga_tap_guest --check-mmio-vectors build/rtl-vectors/mmio1.txt
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -g2001 -o build/rtl-vectors/tb.vvp rtl/a2fpga_regs.v rtl/tb_a2fpga_regs.v && \
 	  vvp build/rtl-vectors/tb.vvp && \
 	  iverilog -g2001 -o build/rtl-vectors/tb_tap.vvp rtl/a2fpga_passive_tap.v rtl/tb_a2fpga_passive_tap.v && \
-	  vvp build/rtl-vectors/tb_tap.vvp; \
+	  vvp build/rtl-vectors/tb_tap.vvp && \
+	  iverilog -g2001 -o build/rtl-vectors/tb_mmio.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
+	  vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt; \
 	elif command -v verilator >/dev/null 2>&1; then \
-	  verilator --lint-only -Wall rtl/a2fpga_regs.v rtl/a2fpga_passive_tap.v && \
+	  verilator --lint-only -Wall rtl/a2fpga_regs.v rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v && \
 	  echo "rtl-check: verilator lint OK (install iverilog for the testbench)"; \
 	else \
 	  echo "rtl-check: iverilog/verilator not installed -- vectors validated against the C models only"; \
 	fi
 	@if [ -x $(MOS_MAUX) ]; then \
 	  $(MOS_MAUX) -Oz -Iinclude -c $(SDK_SRC) -o build/rtl-vectors/a2fpga_sdk_65c02.o && \
-	  echo "rtl-check: SDK 65C02 compile OK"; \
+	  $(MOS_MAUX) -Oz -Iinclude -c $(GUEST_SRC) -o build/rtl-vectors/a2fpga_tap_guest_65c02.o && \
+	  $(MOS_MAUX) -Oz -Iinclude -c $(MMIO_SRC) -o build/rtl-vectors/a2fpga_tap_mmio_65c02.o && \
+	  echo "rtl-check: SDK + tap guest/MMIO 65C02 compile OK"; \
 	else \
 	  echo "rtl-check: 65C02 toolchain not present -- SDK portability compile skipped"; \
 	fi
@@ -274,6 +294,20 @@ build/test_passive_tap_asan: $(TAP_SRC) $(TAP_HDR) $(TRACE_SRC) $(TAP_TEST) \
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -I$(VENDOR_DIR) -o $@ $(TAP_SRC) $(TRACE_SRC) \
 	    $(TAP_TEST) build/vrEmu6502_asan.o
+
+build/test_a2fpga_tap_guest: $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC) \
+                             $(GUEST_TEST) $(MMIO_HDR) $(GUEST_HDR) $(TAP_HDR) \
+                             build/vrEmu6502.o
+	mkdir -p build
+	$(CC) $(CFLAGS) -I$(VENDOR_DIR) -o $@ $(MMIO_SRC) $(GUEST_SRC) \
+	    $(TAP_SRC) $(TRACE_SRC) $(GUEST_TEST) build/vrEmu6502.o
+
+build/test_a2fpga_tap_guest_asan: $(MMIO_SRC) $(GUEST_SRC) $(TAP_SRC) $(TRACE_SRC) \
+                                  $(GUEST_TEST) $(MMIO_HDR) $(GUEST_HDR) $(TAP_HDR) \
+                                  build/vrEmu6502_asan.o
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -I$(VENDOR_DIR) -o $@ $(MMIO_SRC) $(GUEST_SRC) \
+	    $(TAP_SRC) $(TRACE_SRC) $(GUEST_TEST) build/vrEmu6502_asan.o
 
 build/test_plain: $(SRC) $(TEST_SRC) $(HDRS)
 	mkdir -p build

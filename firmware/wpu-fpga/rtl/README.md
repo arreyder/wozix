@@ -17,12 +17,21 @@ rtl/a2fpga_passive_tap.v      passive cycle-timestamped bus-event ring
                               counter + sticky bit, eviction shadow
 rtl/tb_a2fpga_passive_tap.v   self-checking ring/overflow/filter
                               testbench for the tap
+rtl/a2fpga_tap_mmio.v         slot-register wrapper around the tap
+                              (A2-1871): 16-byte window at
+                              $C080+(slot<<4), filter/status/overflow/
+                              drain registers, ARM/RESET/sticky-clear,
+                              BRAM-latency drain pipeline
+rtl/tb_a2fpga_tap_mmio.v      C-vs-RTL vector replay for the wrapper
 ```
 
 The passive-tap golden vectors are emitted by the host model
-(`test/test_a2fpga_passive_tap.c --emit-vectors`); `make rtl-check`
-regenerates them twice, replays them through `--check-vectors`, and runs
-both testbenches under iverilog when it is installed.
+(`test/test_a2fpga_passive_tap.c --emit-vectors`); the MMIO wrapper
+vectors come from `test/test_a2fpga_tap_guest.c --emit-mmio-vectors`.
+`make rtl-check` regenerates both twice, replays them through the
+`--check-*` modes, and runs all three testbenches under iverilog when it
+is installed. `--emit-mmio-vectors` is decimal so the Verilog bench can
+parse it with `%d`.
 
 ## Contract owned by `a2fpga_regs.v`
 

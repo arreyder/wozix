@@ -564,3 +564,24 @@ is shaped like hardware rather than like the software capturer:
 vector determinism, corpus re-encode and the optional `a2emu65` fetch
 cross-check (`--dump-program2`/`--emit-fetches` vs `a2emu65 --trace`).
 All of it is HOST/RTL-sim evidence: no synthesis, no bitstream, no card.
+
+**Phase 2 (A2-1871):** `rtl/a2fpga_tap_mmio.v` wraps the tap in a
+16-byte slot-register window at `$C080 + (slot << 4)` (default
+`RING_AW=10` = 1,024 records = 4 BSRAM blocks, leaving 2 of the 6 free
+blocks). Registers: CTRL (ARM / sticky-clear / ring-reset), STATUS, ID
+(`0x54`), CAPS, address range, FILT (normalized R/W + slot mode + any +
+trigger mode), SLOT, required/trigger masks and values, window, and an
+IDX/DATA pair for the virtual counters (`count`, `overflow`, `cycle`,
+`captured`, `filtered`, `triggers`) plus a byte-wise ring drain
+(`IDX >= 0x80` starts the drain; DATA auto-advances through the 8-byte
+records with a BRAM-latency pipeline). The tap gained `cycle_en` (one
+timestamp per sensed bus cycle) and low-16-bit counter outputs so the
+wrapper can mirror the C model exactly. `include/a2fpga_tap_mmio.h` +
+`src/a2fpga_tap_mmio.c` are the C twin; `include/a2fpga_tap_guest.h` +
+`src/a2fpga_tap_guest.c` are the fail-closed 65C02 control/drain helper
+(slot 0-7 binding, card-ID check, reserved-encoding rejection,
+bounds-checked drain). `test/test_a2fpga_tap_guest.c` runs the guest
+against the C register model (plain + ASan/UBSan), emits decimal golden
+vectors replayed by `rtl/tb_a2fpga_tap_mmio.v` for bit-for-bit
+C-vs-RTL parity, and produces the BSRAM packing/capture-window study
+(`docs/hardware/wpu/a2fpga-passive-tap-packing.md`).

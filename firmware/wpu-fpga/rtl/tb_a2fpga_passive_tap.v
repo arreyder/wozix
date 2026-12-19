@@ -58,6 +58,7 @@ module tb_a2fpga_passive_tap;
         .a2_addr(a2_addr), .a2_data(a2_data), .a2_rw(a2_rw),
         .a2_ioselect(a2_ioselect), .a2_devsel(a2_devsel),
         .a2_irq(a2_irq), .a2_res(a2_res), .a2_sample(a2_sample),
+        .cycle_en(1'b1),
         .cfg_addr_en(cfg_addr_en), .cfg_addr_lo(cfg_addr_lo),
         .cfg_addr_hi(cfg_addr_hi), .cfg_rw_mode(cfg_rw_mode),
         .cfg_slot_mode(cfg_slot_mode), .cfg_slot(cfg_slot),

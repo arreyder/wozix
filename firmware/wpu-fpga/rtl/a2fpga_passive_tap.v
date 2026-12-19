@@ -50,6 +50,7 @@ module a2fpga_passive_tap #(
     input  wire        a2_irq,      /* sensed IRQ level */
     input  wire        a2_res,      /* sensed RES level */
     input  wire        a2_sample,   /* capture strobe from the timing core */
+    input  wire        cycle_en,    /* 1: advance the cycle counter this clock */
 
     /* Filter configuration */
     input  wire        cfg_addr_en,
@@ -77,11 +78,19 @@ module a2fpga_passive_tap #(
     output reg  [RING_AW:0]   ring_count,
     output reg  [RING_AW-1:0] ring_head,
     output reg  [31:0]        evicted_cycle,
-    output reg                have_evicted
+    output reg                have_evicted,
+    output wire [15:0]        stat_captured,
+    output wire [15:0]        stat_filtered,
+    output wire [15:0]        stat_triggers
 );
 
     localparam integer RING_DEPTH = (1 << RING_AW);
     localparam [RING_AW:0] RING_FULL = (1 << RING_AW);
+
+    assign stat_captured = captured_count[15:0];
+    wire [31:0] filtered_count = seen_count - captured_count;
+    assign stat_filtered = filtered_count[15:0];
+    assign stat_triggers = trigger_count[15:0];
 
     /* Inferred block RAM; 8 bytes per record. */
     (* ram_style = "block" *) reg [63:0] ring [0:RING_DEPTH-1];
@@ -134,6 +143,9 @@ module a2fpga_passive_tap #(
                     ((pin_flags & cfg_trig_mask) ==
                      (cfg_trig_value & cfg_trig_mask));
 
+    reg [31:0] seen_count;      /* armed sample strobes */
+    reg [31:0] captured_count;  /* records ever written */
+    reg [31:0] trigger_count;   /* filter-passing trigger matches */
     reg [15:0] window_remaining;
     reg        window_open;
     /* In window mode the trigger event itself is captured (when the
@@ -179,9 +191,21 @@ module a2fpga_passive_tap #(
             ring_head        <= {RING_AW{1'b0}};
             evicted_cycle    <= 32'h00000000;
             have_evicted     <= 1'b0;
+            seen_count       <= 32'h00000000;
+            captured_count   <= 32'h00000000;
+            trigger_count    <= 32'h00000000;
         end else begin
-            cycle_count <= cycle_count + 32'h00000001;
+            if (a2_sample) begin
+                seen_count <= seen_count + 32'h00000001;
+            end
+            if (a2_sample && filter_pass && trig_hit) begin
+                trigger_count <= trigger_count + 32'h00000001;
+            end
+            if (cycle_en) begin
+                cycle_count <= cycle_count + 32'h00000001;
+            end
             if (capture) begin
+                captured_count <= captured_count + 32'h00000001;
                 if (ring_count < RING_FULL) begin
                     ring[wr_idx] <= rec;
                     ring_count   <= ring_count + 1'b1;
