@@ -30,7 +30,7 @@ normalize() {
     # walltime/CPU/alloced on every lint run; those lines are not gate
     # results and must not make the two runs differ).
     grep -vE '^(make\[|make: |cc |mkdir |install |    )' "$1" |
-        grep -vE '^- Verilator:|^End of script\.|^ *$'
+        grep -vE '^- Verilator:|^End of script\.|^Time spent:|^ *$'
 }
 
 run_gate() {
