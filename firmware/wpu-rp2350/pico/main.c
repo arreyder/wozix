@@ -15,14 +15,7 @@
 #include "wpu_rp2350_bridge.h"
 #include "wpu_mod.h"
 
-#if defined(WPU_GH20_PREDICT) && WPU_GH20_PREDICT
-/* A2-1882: the slot path is compiled into the image so the GH20
- * predictor runs where the 65C02 slot decode will call it; keep the
- * entry points reachable until the bus decoder is wired. */
-void wpu_firmware_init(void);
-extern uint8_t wpu_bus_read(unsigned offset);
-extern void wpu_bus_write(unsigned offset, uint8_t val);
-#endif
+#include "wpu_firmware.h"
 
 static wpu_usb_cdc_t usb;
 static wpu_bridge_t bridge;
@@ -35,9 +28,23 @@ int main(void)
     if (wpu_usb_cdc_init(&usb, wpu_board_a2pico2()) != 0)
         for (;;) tight_loop_contents();
 #if defined(WPU_GH20_PREDICT) && WPU_GH20_PREDICT
-    wpu_firmware_init();
-    wpu_bus_write(2u, 0x04u);      /* CRC32-INIT: a real slot submit */
-    (void)wpu_bus_read(0xCu);      /* R0 readback: the matching demand */
+    /* A2-1882/A2-1888: the slot path is compiled into the image so the
+     * GH20 predictor runs where the 65C02 slot decode will call it.
+     * Boot self-test: one crc32 descriptor submit (role $C020, hash
+     * $1234, 64 bytes) and its matching 7-byte readback, i.e. the
+     * A2-1876 capture protocol in miniature. */
+    {
+        static const uint8_t desc[7] = {1u, 0x20u, 0xC0u, 0x34u, 0x12u,
+                                        0x40u, 0x00u};
+        unsigned k;
+        wpu_firmware_init();
+        for (k = 0u; k < 7u; k++) {
+            wpu_bus_write(k, desc[k], 0u);
+        }
+        for (k = 0u; k < 7u; k++) {
+            (void)wpu_bus_read(8u + k, 0u);
+        }
+    }
 #endif
     wpu_bridge_init(&bridge, arena, sizeof(arena), 0u);
     if (wpu_bridge_attach(&bridge, wpu_usb_cdc_proto(&usb)) != 0)

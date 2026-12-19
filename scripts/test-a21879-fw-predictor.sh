@@ -86,4 +86,7 @@ else
     echo "crosscheck: SKIP (arm-none-eabi-gcc not found)"
 fi
 
+echo "== A2-1879: A2-1888 glue replay parity (sibling gate) =="
+"$ROOT/scripts/test-a21888-glue-replay.sh"
+
 echo "test-a21879-fw-predictor: PASS (plain + ASan/UBSan x2)"
