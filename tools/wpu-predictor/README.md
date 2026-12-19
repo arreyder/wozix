@@ -7,8 +7,10 @@ families (including the A2-1873 bursty contention family), the adversarial
 ticket classes, the capacity/eviction sweep (`none`/`lru`/`decay`/
 `pinned-lru`), queue admission control (`refuse`/`replace`), the `.a2tr`
 passive-bus ingestion bridge and the projected measured corpus;
-`scripts/test-a21869-parity.py` proves **bit-for-bit parity** (58 replay
-runs + 2 `.a2tr` decode summaries, plain and ASan/UBSan builds).
+`scripts/test-a21869-parity.py` proves **bit-for-bit parity** (76 replay
+runs + 5 `.a2tr` decode summaries, plain and ASan/UBSan builds).  A2-1876
+adds the bus-only descriptor/readback protocol decode and the deterministic
+held-out captures (`scripts/a21876-phase4.py --gen DIR`).
 
 **HOST / MODEL only.**  This is an offline model of an RP2350/FPGA-side
 observer + predictor.  It performs no hardware I/O, no DMA, no unsolicited

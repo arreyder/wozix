@@ -130,6 +130,7 @@ typedef struct {
     int16_t role;      /* interned role id or -1 */
     int16_t size;      /* bytes */
     int is_demand;     /* svc != NONE */
+    uint8_t proto;     /* .a2tr protocol step (descriptor/readback) */
     double cycles;     /* software-path cost */
 } wp_step;
 

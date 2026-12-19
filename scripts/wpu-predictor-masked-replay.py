@@ -165,10 +165,10 @@ class ObservableEvent(object):
     """
 
     __slots__ = ("kind", "symbol", "t", "service", "content", "size",
-                 "context", "stage", "role")
+                 "context", "stage", "role", "proto")
 
     def __init__(self, kind, symbol, t=0, service=None, content=None, size=0,
-                 context=None, stage=None, role=None):
+                 context=None, stage=None, role=None, proto=False):
         self.kind = check_feature(kind)
         self.symbol = symbol
         self.t = t
@@ -178,6 +178,7 @@ class ObservableEvent(object):
         self.context = context
         self.stage = stage
         self.role = role
+        self.proto = proto
 
     @property
     def is_demand(self):
@@ -378,10 +379,11 @@ class Workload(object):
 
 class Step(object):
     __slots__ = ("kind", "symbol", "content", "service", "size", "cycles",
-                 "note", "context", "stage", "role")
+                 "note", "context", "stage", "role", "proto")
 
     def __init__(self, kind, symbol, content=None, service=None, size=0,
-                 cycles=0.0, note="", context=None, stage=None, role=None):
+                 cycles=0.0, note="", context=None, stage=None, role=None,
+                 proto=False):
         self.kind = check_feature(kind)   # observable event kind (masked)
         self.symbol = symbol        # ("RUN", tool) / ("OPEN", c) / ...
         self.content = content
@@ -392,6 +394,7 @@ class Step(object):
         self.context = context      # stage identity (context-sensitive key)
         self.stage = stage          # stage index within a multi-stage chain
         self.role = role            # abstract type for held-out generalization
+        self.proto = proto          # .a2tr protocol step (submit/readback)
 
     @property
     def is_demand(self):
@@ -402,7 +405,7 @@ class Step(object):
                 "service": self.service, "content": self.content,
                 "size": self.size, "cycles": self.cycles,
                 "context": self.context, "stage": self.stage,
-                "role": self.role}
+                "role": self.role, "proto": self.proto}
 
 
 def _guest_step(cycles, note):
@@ -583,6 +586,37 @@ A2TR_KNOWN = (A2TR_PIN_READ | A2TR_FLAG_SYNC | A2TR_FLAG_IRQ |
               A2TR_FLAG_RESET | A2TR_FLAG_IOSEL | A2TR_FLAG_DEVSEL |
               A2TR_FLAG_MARKER)
 
+# A2-1876 capture protocol (all records are passive bus cycles; no
+# hand-edited files).  A service submission is a 7-byte descriptor write
+# burst and the result demand is the matching 7-byte readback burst:
+#   descriptor (writes $C0C0..$C0C6):
+#     [op][addr_lo][addr_hi][hash_lo][hash_hi][size_lo][size_hi]
+#   readback  (reads  $C0C8..$C0CE): same seven fields.
+# op: 1 = crc32, 2 = sha256, 3 = copy.  The addr field is the role-stable
+# content address (learning) and the hash field is the concrete content
+# identity (validation); the reader emits role-abstracted steps so the
+# predictor learns the chain on roles and validates on the hash.
+A2TR_DESC_LO = 0xC0C0
+A2TR_DESC_HI = 0xC0C6
+A2TR_RB_LO = 0xC0C8
+A2TR_RB_HI = 0xC0CE
+A2TR_OP_CRC32 = 1
+A2TR_OP_SHA256 = 2
+A2TR_OP_COPY = 3
+A2TR_OP_BY_SERVICE = {"crc32": A2TR_OP_CRC32, "sha256": A2TR_OP_SHA256,
+                      "copy": A2TR_OP_COPY}
+A2TR_SERVICE_BY_OP = {v: k for k, v in A2TR_OP_BY_SERVICE.items()}
+
+
+def _a2tr_proto_step(kind, addr, content, svc, size, cycles, demand):
+    """Build one decoded protocol step (role = role-stable address)."""
+    role = "a2tr-addr:%04X" % addr
+    return Step(kind, ("SUBMIT" if not demand else "DEMAND", svc, content),
+                content=content, service=(svc if demand else None),
+                size=size, cycles=cycles, role=role, proto=True,
+                note=("a2tr readback demand" if demand
+                      else "a2tr descriptor submit"))
+
 
 def write_a2tr(path, events):
     """Write a v0.1 .a2tr file (48-byte header + 8-byte records):
@@ -597,6 +631,13 @@ def write_a2tr(path, events):
         out += struct.pack("<IHBB", delta, addr, data, flags)
     with open(path, "wb") as f:
         f.write(out)
+
+
+def _a2tr_digest_feed(h, *vals):
+    for v in vals:
+        h ^= v & 0xFF
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
 
 
 def read_a2tr(path, base=A2TR_WINDOW_BASE, length=A2TR_WINDOW_LEN):
@@ -626,6 +667,10 @@ def read_a2tr(path, base=A2TR_WINDOW_BASE, length=A2TR_WINDOW_LEN):
     steps = []
     masked = dropped = 0
     digest = 14695981039346656037
+    desc = []          # descriptor accumulator (bus writes)
+    desc_cycles = 0.0
+    rb = []            # readback accumulator (bus reads)
+    rb_cycles = 0.0
     for i in range(recorded):
         delta, addr, dat, flags = struct.unpack_from(
             "<IHBB", data, A2TR_HEADER_SIZE + i * A2TR_RECORD_SIZE)
@@ -638,20 +683,154 @@ def read_a2tr(path, base=A2TR_WINDOW_BASE, length=A2TR_WINDOW_LEN):
             dropped += 1
             continue
         is_read = bool(flags & A2TR_PIN_READ)
+        if (not is_read) and A2TR_DESC_LO <= addr <= A2TR_DESC_HI:
+            desc.append(dat)
+            desc_cycles += delta
+            if len(desc) == 7:
+                op, a = desc[0], desc[1] | (desc[2] << 8)
+                h = desc[3] | (desc[4] << 8)
+                n = desc[5] | (desc[6] << 8)
+                svc = A2TR_SERVICE_BY_OP.get(op)
+                if svc is not None and a:
+                    steps.append(_a2tr_proto_step(
+                        "slot_submit", a, "a2tr-op:%04X" % h, svc, n,
+                        desc_cycles, False))
+                    digest = _a2tr_digest_feed(
+                        digest, 2, a & 0xFF, a >> 8, h & 0xFF, h >> 8)
+                desc = []
+                desc_cycles = 0.0
+            continue
+        if is_read and A2TR_RB_LO <= addr <= A2TR_RB_HI:
+            rb.append(dat)
+            rb_cycles += delta
+            if len(rb) == 7:
+                op, a = rb[0], rb[1] | (rb[2] << 8)
+                h = rb[3] | (rb[4] << 8)
+                n = rb[5] | (rb[6] << 8)
+                svc = A2TR_SERVICE_BY_OP.get(op)
+                if svc is not None and a:
+                    steps.append(_a2tr_proto_step(
+                        "marker", a, "a2tr-op:%04X" % h, svc, n,
+                        rb_cycles, True))
+                    digest = _a2tr_digest_feed(
+                        digest, 3, a & 0xFF, a >> 8, h & 0xFF, h >> 8)
+                rb = []
+                rb_cycles = 0.0
+            continue
         content = "a2tr:%04X" % addr
-        steps.append(Step("bus_read" if is_read else "bus_write",
-                          ("READ" if is_read else "WRITE", content),
-                          content=content, size=dat, cycles=float(delta),
-                          note=".a2tr passive record"))
-        digest ^= (1 if is_read else 0)
-        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
-        digest ^= addr & 0xFF
-        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
-        digest ^= (addr >> 8) & 0xFF
-        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
-        digest ^= dat
-        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        if is_read:
+            steps.append(Step("bus_read", ("READ", content),
+                              content=content, size=dat,
+                              cycles=float(delta),
+                              role="a2tr-addr:%04X" % addr,
+                              note=".a2tr passive bus read"))
+        else:
+            steps.append(Step("bus_write", ("WRITE", content),
+                              content=content, size=dat,
+                              cycles=float(delta),
+                              role="a2tr-addr:%04X" % addr,
+                              note=".a2tr passive bus write"))
+        digest = _a2tr_digest_feed(
+            digest, 1 if is_read else 0, addr & 0xFF, addr >> 8, dat)
     return steps, masked, dropped, digest
+
+
+PHASE4_FAMILIES = ("vfs-walk", "http-get", "burst-mix")
+
+
+def phase4_role_addrs(workloads):
+    """Deterministic role -> watched-window address allocator (linear
+    probing over $C020-$C0FF so distinct roles never collide)."""
+    table = {}
+    used = set()
+    for wl in workloads:
+        for step in wl.steps:
+            role = step.role
+            if role is None or role in table:
+                continue
+            addr = 0xC020 + (fnv1a64(role.encode("ascii")) % 0xE0)
+            while addr in used:
+                addr += 1
+                if addr > 0xC0FF:
+                    addr = 0xC020
+            used.add(addr)
+            table[role] = addr
+    return table
+
+
+def _phase4_hash16(text):
+    return fnv1a64(text.encode("ascii")) & 0xFFFF
+
+
+def phase4_gen_capture(wl, addrs, path):
+    """Emit the passive-bus record stream for one held-out workload
+    (A2-1876 capture protocol; no hand-edited records)."""
+    recs = []
+    idx = 0
+    for step in wl.steps:
+        idx += 1
+        cyc = int(step.cycles)
+        if step.is_demand and step.service == "read":
+            recs.append((cyc, addrs[step.role],
+                         _phase4_hash16(step.content) & 0xFF,
+                         A2TR_PIN_READ | A2TR_FLAG_IOSEL))
+        elif step.kind == "slot_submit":
+            op = A2TR_OP_BY_SERVICE[step.symbol[1]]
+            a = addrs[step.role]
+            h = _phase4_hash16(step.content)
+            fields = (op, a & 0xFF, a >> 8, h & 0xFF, h >> 8,
+                      step.size & 0xFF, step.size >> 8)
+            for k, val in enumerate(fields):
+                recs.append((cyc if k == 0 else 0, A2TR_DESC_LO + k, val,
+                             A2TR_FLAG_DEVSEL))
+        elif step.is_demand and step.service != "read":
+            op = A2TR_OP_BY_SERVICE[step.service]
+            a = addrs[step.role]
+            h = _phase4_hash16(step.content)
+            fields = (op, a & 0xFF, a >> 8, h & 0xFF, h >> 8,
+                      step.size & 0xFF, step.size >> 8)
+            for k, val in enumerate(fields):
+                recs.append((cyc if k == 0 else 0, A2TR_RB_LO + k, val,
+                             A2TR_PIN_READ | A2TR_FLAG_IOSEL))
+        elif step.kind == "bus_write":
+            recs.append((cyc, addrs[step.role],
+                         _phase4_hash16(step.content) & 0xFF,
+                         A2TR_FLAG_DEVSEL))
+        elif step.kind == "marker" and step.symbol[0] == "RUN":
+            recs.append((0, 0xC000, 0x00,
+                         A2TR_PIN_READ | A2TR_FLAG_SYNC))
+        elif step.kind == "marker" and step.symbol[0] == "GUEST":
+            recs.append((0, 0x0000, 0x01, A2TR_FLAG_MARKER))
+        if idx % 17 == 0:
+            recs.append((0, 0x0200 + (idx % 0x40), idx & 0xFF,
+                         A2TR_PIN_READ))
+    write_a2tr(path, recs)
+    return len(recs)
+
+
+def phase4_captures(outdir):
+    """Write the deterministic train/eval captures for the three held-out
+    families; returns the manifest records (also written as JSON)."""
+    os.makedirs(outdir, exist_ok=True)
+    manifest = []
+    for fam in PHASE4_FAMILIES:
+        train = build_heldout(fam, "train")
+        ev = build_heldout(fam, "eval")
+        addrs = phase4_role_addrs([train, ev])
+        for split, wl in (("train", train), ("eval", ev)):
+            name = "%s-%s.a2tr" % (split, fam)
+            path = os.path.join(outdir, name)
+            n = phase4_gen_capture(wl, addrs, path)
+            steps, masked, dropped, digest = read_a2tr(path)
+            manifest.append({"file": name, "family": fam, "split": split,
+                             "records": n, "steps": len(steps),
+                             "masked": masked, "dropped": dropped,
+                             "digest": "%016x" % digest,
+                             "measured": round(sum(x.cycles
+                                                   for x in steps), 3)})
+    with open(os.path.join(outdir, "manifest.json"), "w") as f:
+        json.dump({"captures": manifest}, f, indent=2, sort_keys=True)
+    return manifest
 
 
 def a2tr_fixtures():
@@ -716,13 +895,14 @@ def parity_specs():
         kw.setdefault("cancel_cycles", 0)
         kw.setdefault("admission", "refuse")
         kw.setdefault("file", None)
+        kw.setdefault("primefile", None)
         kw.setdefault("rounds", 1)
-        kw["label"] = "r%02d-%s%s%s%s%s-k%d-tq%d-pr%d-%s-c%d-a%s-r%d" % (
+        kw["label"] = "r%02d-%s%s%s%s%s-k%d-tq%d-pr%d-%s-c%d-%s-r%d" % (
             len(specs), (kw.get("file") or kw.get("family", "measured"))[:9],
             kw["mode"][:5], kw["abstraction"][:4], "c%s" % kw["capacity"],
             kw["eviction"][:3], kw["topk"], kw["theta_q8"], kw["prime"],
             (kw["adversary"] or "none")[:8], kw["cancel_cycles"],
-            kw["admission"][:2], kw["rounds"])
+            kw["admission"][:3], kw["rounds"])
         specs.append(kw)
 
     for fam in HELDOUT_FAMILIES:
@@ -752,6 +932,18 @@ def parity_specs():
     for name in a2tr_fixtures():
         add(kind="a2tr", file=name, mode="observation",
             abstraction="concrete")
+    # A2-1876: held-out captures with a strict prime/eval split -- the eval
+    # capture is primed on the train capture only (never on itself).
+    for fam in PHASE4_FAMILIES:
+        for ev in EVICTION_POLICIES:
+            add(kind="a2tr", file="eval-%s" % fam,
+                primefile="train-%s" % fam, mode="observation",
+                abstraction="role", capacity=64, eviction=ev)
+        for adm in ("refuse", "replace"):
+            add(kind="a2tr", file="eval-%s" % fam,
+                primefile="train-%s" % fam, mode="observation",
+                abstraction="role", capacity=64, eviction="pinned-lru",
+                admission=adm)
     return specs
 
 
@@ -813,31 +1005,43 @@ def run_parity(outdir):
     fixtures = a2tr_fixtures()
     for name, events in sorted(fixtures.items()):
         write_a2tr(os.path.join(a2tr_dir, name + ".a2tr"), events)
+    phase4_captures(a2tr_dir)
     with open(os.path.join(outdir, "runs.txt"), "w") as f:
         f.write("# A2-1873 parity runs (label kind family file mode "
                 "abstraction cap ev k tq prime adv cancel adm rounds)\n")
         for spec in specs:
-            f.write("RUN %s kind=%s family=%s file=%s mode=%s abst=%s "
-                    "cap=%s ev=%s k=%d tq=%d prime=%d adv=%s cancel=%d "
-                    "adm=%s rounds=%d\n" %
+            f.write("RUN %s kind=%s family=%s file=%s primefile=%s "
+                    "mode=%s abst=%s cap=%s ev=%s k=%d tq=%d prime=%d "
+                    "adv=%s cancel=%d adm=%s rounds=%d\n" %
                     (spec["label"], spec["kind"],
                      spec.get("family", "-"), spec.get("file", "-"),
+                     spec.get("primefile") or "-",
                      spec["mode"], spec["abstraction"], spec["capacity"],
                      spec["eviction"], spec["topk"], spec["theta_q8"],
                      spec["prime"], spec["adversary"] or "none",
                      spec["cancel_cycles"], spec["admission"],
                      spec["rounds"]))
     lines = []
+    printed_a2tr = set()
     for spec in specs:
         if spec["kind"] == "a2tr":
             wl, masked, dropped, digest = build_a2tr_workload(
                 os.path.join(a2tr_dir, spec["file"] + ".a2tr"))
-            lines.append("A2TR %s steps=%d masked=%d dropped=%d "
-                         "digest=%016x" %
-                         (spec["file"], len(wl.steps), masked, dropped,
-                          digest))
+            if spec["file"] not in printed_a2tr:
+                printed_a2tr.add(spec["file"])
+                lines.append("A2TR %s steps=%d masked=%d dropped=%d "
+                             "digest=%016x" %
+                             (spec["file"], len(wl.steps), masked, dropped,
+                              digest))
             workloads = [wl]
-            prime_wls = [wl] if spec["prime"] else None
+            if spec.get("primefile"):
+                pwl, _, _, _ = build_a2tr_workload(
+                    os.path.join(a2tr_dir, spec["primefile"] + ".a2tr"))
+            elif spec["prime"]:
+                pwl = wl
+            else:
+                pwl = None
+            prime_wls = [pwl] if pwl is not None else None
         elif spec["kind"] == "heldout":
             workloads = [build_heldout(spec["family"], "eval")]
             prime_wls = [build_heldout(spec["family"], "train")] \
@@ -1226,7 +1430,13 @@ class StrategyState(object):
         # read).  Otherwise the exec is deferred to shadow onset.
         if content in self.shadow or (trigger_step is not None
                                       and trigger_step.service == "read"
-                                      and trigger_step.content == content):
+                                      and trigger_step.content == content) \
+                or (trigger_step is not None and trigger_step.proto
+                    and not trigger_step.is_demand
+                    and trigger_step.content == content):
+            # A .a2tr protocol descriptor makes the op fully observable at
+            # submission time, so the worker starts there; the concrete
+            # content only ever appears in protocol steps, never in shadow.
             start_speculation(spec, self.t, self.gen.get(content, 0))
         return spec
 
@@ -1830,7 +2040,7 @@ def replay_one(cls, workloads, rounds=1, overhead_mult=1.0, theta=0.6,
                                      service=step.service,
                                      content=step.content, size=step.size,
                                      context=step.context, stage=step.stage,
-                                     role=step.role)
+                                     role=step.role, proto=step.proto)
                 st.observe(ev)
                 if step.service == "read":
                     begin_stream(st, step.content, st.t)

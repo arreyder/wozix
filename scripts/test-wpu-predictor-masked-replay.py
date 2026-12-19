@@ -993,10 +993,11 @@ class TestA21869ProjectionAndBounds(unittest.TestCase):
         self.assertEqual(outs[0], outs[1])
 
     def test_parity_matrix_shape(self):
-        # A2-1873: 58 replay runs + 2 .a2tr decode summaries.
+        # A2-1876: 76 replay runs + 5 .a2tr decode summaries.
         specs = W.parity_specs()
-        self.assertEqual(len(specs), 58)
-        self.assertEqual(len({s["label"] for s in specs}), 58)
+        self.assertEqual(len(specs), 76)
+        self.assertEqual(len({s["label"] for s in specs}), 76)
+        self.assertTrue(any(s.get("primefile") for s in specs))
         self.assertEqual({s["kind"] for s in specs},
                          {"heldout", "measured", "a2tr"})
         self.assertEqual({s["mode"] for s in specs},
@@ -1120,6 +1121,65 @@ class TestA21873Phase3(unittest.TestCase):
         b = W.a2tr_fixtures()
         self.assertEqual(digest(a), digest(b))
         self.assertEqual(set(a), {"a2tr-basic", "a2tr-window"})
+
+
+
+class TestA21876Phase4(unittest.TestCase):
+    """A2-1876: deterministic .a2tr captures with a strict prime/eval split."""
+
+    def test_captures_are_deterministic_and_disjoint(self):
+        import tempfile
+        d1 = tempfile.mkdtemp()
+        d2 = tempfile.mkdtemp()
+        try:
+            m1 = W.phase4_captures(d1)
+            m2 = W.phase4_captures(d2)
+            self.assertEqual(digest(m1), digest(m2))
+            for rec in m1:
+                a = open(os.path.join(d1, rec["file"]), "rb").read()
+                b = open(os.path.join(d2, rec["file"]), "rb").read()
+                self.assertEqual(a, b, rec["file"])
+            # strict split: train and eval captures are distinct files
+            names = {r["file"] for r in m1}
+            for fam in W.PHASE4_FAMILIES:
+                self.assertIn("train-%s.a2tr" % fam, names)
+                self.assertIn("eval-%s.a2tr" % fam, names)
+                a = open(os.path.join(d1, "train-%s.a2tr" % fam), "rb").read()
+                b = open(os.path.join(d1, "eval-%s.a2tr" % fam), "rb").read()
+                self.assertNotEqual(a, b, fam)
+        finally:
+            shutil.rmtree(d1, ignore_errors=True)
+            shutil.rmtree(d2, ignore_errors=True)
+
+    def test_capture_chain_anticipates_eval_after_train_prime(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        try:
+            W.phase4_captures(d)
+            acc = 0
+            for fam in W.PHASE4_FAMILIES:
+                train, _, _, _ = W.build_a2tr_workload(
+                    os.path.join(d, "train-%s.a2tr" % fam))
+                ev, _, _, _ = W.build_a2tr_workload(
+                    os.path.join(d, "eval-%s.a2tr" % fam))
+                st = W.replay_one(W.Predictor, [ev], 1, prime=1,
+                                  prime_workloads=[train],
+                                  mode="observation", abstraction="role",
+                                  capacity=64, eviction="pinned-lru",
+                                  theta_q8=153,
+                                  spec_services=W.Predictor
+                                  .SPECULATABLE_SERVICES)
+                r = W.summarize(st, [ev], 1)
+                self.assertGreater(r["speculations"], 0, fam)
+                self.assertEqual(r["refused_validation"]["identity"] +
+                                 r["refused_validation"]["owner"] +
+                                 r["refused_validation"]["generation"], 0,
+                                 fam)
+                acc += r["accepted"]
+            self.assertGreater(acc, 0)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        # the RTL-sim tap reference records raw pin polarity 1 = READ
 
 
 if __name__ == "__main__":

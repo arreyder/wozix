@@ -116,8 +116,9 @@ def main():
     check(py.returncode == 0, "reference --parity", py.stderr[-300:])
     py_lines = open(os.path.join(parity_dir, "parity-py.txt")).read()
     n_runs = len([l for l in py_lines.splitlines() if l.strip()])
-    # A2-1873: 58 replay runs + 2 .a2tr decode summary lines.
-    check(n_runs == 60, "parity matrix has 58 runs + 2 a2tr summaries",
+    # A2-1876: 76 replay runs + 5 .a2tr decode summaries (2 fixtures +
+    # 3 capture eval files).
+    check(n_runs == 81, "parity matrix has 76 runs + 5 a2tr summaries",
           str(n_runs))
     ck = run(["make", "-C", TOOL, "crosscheck"])
     check(ck.returncode == 0, "cortex-m33 crosscheck (or SKIP)",

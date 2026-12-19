@@ -657,3 +657,68 @@ the passive bus timeline directly.  Decoding is deterministic and mirrored
 byte-for-byte in both implementations; each fixture also prints an FNV-1a 64
 digest over `(kind, address, data)` per step (two fixtures are part of the
 parity matrix, including the polarity and masking edge cases).
+
+## 11. Phase 4: held-out evaluation on generated `.a2tr` captures (A2-1876)
+
+### 11.1 Capture protocol and generation
+
+The Phase-3 `.a2tr` bridge gained a **bus-only service protocol** so that a
+passive capture can drive the whole predictor path (submit + demand) with no
+hand-edited records.  All records stay raw-pin passive bus cycles
+(A2-1827: high = READ, low = WRITE); a submission is a 7-byte descriptor
+write burst and the matching demand is the 7-byte readback burst:
+
+```
+descriptor (writes $C0C0..$C0C6): [op][addr_lo][addr_hi][hash_lo][hash_hi][size_lo][size_hi]
+readback  (reads  $C0C8..$C0CE): the same seven fields
+op: 1 = crc32, 2 = sha256, 3 = copy
+```
+
+The **addr** field is the role-stable content address (used for learning,
+shared between the train and eval captures of a family) and the **hash**
+field is the concrete content identity (used by the validator).  The
+decoder therefore emits role-abstracted steps whose concrete content is the
+hash; a descriptor submission starts the speculative worker immediately
+(the op is fully observable at submission), so the later readback either
+matches a ready ticket or is refused.  A SYNC record per dispatch marker
+and a MARKER record per guest tail exercise masking; periodic out-of-window
+records exercise the window filter.  Records outside the two protocol
+windows keep the Phase-3 semantics, so the A2-1873 fixtures and their
+digests are unchanged.
+
+`scripts/a21876-phase4.py --gen DIR` (backed by
+`phase4_captures()` in the reference so `--parity` writes identical bytes)
+generates the six held-out captures — `train/`eval-`vfs-walk`,
+`http-get`, `burst-mix` — deterministically: running it twice produces
+byte-identical files and manifests, no record is hand-edited, and the
+train/eval captures of a family are disjoint files with disjoint concrete
+hashes (strict prime/eval split).
+
+### 11.2 Held-out tables (MODEL, `theta_q8=153`, K=1, capacity 64)
+
+Capture summary: vfs-walk 16 steps / 2 masked / 1 dropped / 448,971 cycles;
+http-get 18 / 2 / 1 / 478,137; burst-mix 72 / 2 / 7 / 1,718,128.
+
+| family | eviction | admission | specs | accepted | mispredicts | refused | replaced | net |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| vfs-walk | any | any | 6 | 3 | 3 | 0 | 0 | 164,973 |
+| http-get | any | any | 2 | 0 | 2 | 0 | 0 | 241,298 |
+| burst-mix | none/lru/decay/pinned-lru | refuse | 13 | 8 | 5 | 12 | 0 | 654,446 |
+| burst-mix | none/lru/decay/pinned-lru | replace | 27 | 10 | 17 | 0 | 14 | 671,190 |
+
+Eviction policy does not change these captures' results (the tables stay
+small); admission control does, and only on the burst capture.  The
+http-get capture anticipates only two transitions at this confidence
+threshold — the capture path is stricter than the model path (the
+readback demand follows its descriptor directly), which is reported rather
+than tuned away.
+
+### 11.3 RTL-sim reference and parity
+
+The A2-1871 passive-tap testbench (`tb_a2fpga_passive_tap.v`, run read-only
+with `iverilog` in a temporary directory) reports **PASS**, confirming the
+raw-pin polarity (`a2_rw = 1` = READ) and the tap's capture semantics that
+this dialect follows.  The Phase-4 captures are part of the differential
+matrix: 76 replay runs + 5 `.a2tr` decode summaries (2 fixtures + 3 eval
+captures) are byte-identical across ×2 plain and ×2 ASan/UBSan builds, and
+the C99 unit/fuzz suite still reports 20,940 checks / 0 failures.

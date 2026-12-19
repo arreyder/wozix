@@ -936,7 +936,12 @@ static void wp_new_speculation(wp_pool *p, wp_state *st, uint8_t svc,
     wp_charge(st, wp_spec_submit_cost(st));
     if (st->shadow[content] ||
         (trigger != NULL && trigger->is_demand &&
-         trigger->svc == WP_SVC_READ && trigger->content == content)) {
+         trigger->svc == WP_SVC_READ && trigger->content == content) ||
+        (trigger != NULL && trigger->proto && !trigger->is_demand &&
+         trigger->content == content)) {
+        /* A .a2tr protocol descriptor makes the op fully observable at
+         * submission, so the worker starts there (the concrete content
+         * never appears in the watched-window shadow). */
         start_speculation(sp, st->t, st->gen[content]);
     }
 }
@@ -1657,6 +1662,17 @@ int wp_parse_trace(wp_pool *p, const char *path, wp_workload *out)
 
 /*: FNV-1a 64 over (read_bit, addr_lo, addr_hi, data) per emitted step;
  * mirrored by the Python reference so a decode mismatch cannot hide. */
+static unsigned long long fnv_feed(unsigned long long h, const uint8_t *b,
+                                   int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
 static unsigned long long fnv_step(unsigned long long h, int is_read,
                                    uint16_t addr, uint8_t dat)
 {
@@ -1689,6 +1705,11 @@ int wp_read_a2tr(wp_pool *p, const char *path, wp_workload *out,
     uint8_t hdr[WP_A2TR_HEADER];
     uint64_t recorded, i;
     unsigned long long h = 14695981039346656037ull;
+    uint8_t desc[7], rb[7];
+    int ndesc = 0, nrb = 0;
+    double desc_cycles = 0.0, rb_cycles = 0.0;
+    static const uint8_t op_svc[4] = {WP_SVC_NONE, WP_SVC_CRC32,
+                                      WP_SVC_SHA256, WP_SVC_COPY};
     if (f == NULL) {
         return 0;
     }
@@ -1714,6 +1735,7 @@ int wp_read_a2tr(wp_pool *p, const char *path, wp_workload *out,
         uint32_t delta;
         uint16_t addr;
         uint8_t dat, flags;
+        int is_read;
         if (fread(rec, 1, WP_A2TR_RECORD, f) != WP_A2TR_RECORD) {
             fclose(f);
             return 0;
@@ -1735,13 +1757,121 @@ int wp_read_a2tr(wp_pool *p, const char *path, wp_workload *out,
             (*dropped)++;
             continue;
         }
+        is_read = (flags & WP_A2TR_PIN_READ) != 0;
+        if (!is_read && addr >= 0xC0C0u && addr <= 0xC0C6u) {
+            desc[ndesc++] = dat;
+            desc_cycles += (double)delta;
+            if (ndesc == 7) {
+                int op = desc[0];
+                uint16_t a = (uint16_t)(desc[1] | (desc[2] << 8));
+                uint16_t hh = (uint16_t)(desc[3] | (desc[4] << 8));
+                uint16_t nn = (uint16_t)(desc[5] | (desc[6] << 8));
+                if (op >= 1 && op <= 3 && a != 0) {
+                    char role[24], content[24];
+                    size_t o = 0;
+                    wp_step *s2 = step_add(out);
+                    wp_put_str(role, sizeof(role), &o, "a2tr-addr:");
+                    {
+                        static const char hexd[] = "0123456789ABCDEF";
+                        role[o++] = hexd[(a >> 12) & 0xF];
+                        role[o++] = hexd[(a >> 8) & 0xF];
+                        role[o++] = hexd[(a >> 4) & 0xF];
+                        role[o++] = hexd[a & 0xF];
+                        role[o] = '\0';
+                    }
+                    o = 0;
+                    wp_put_str(content, sizeof(content), &o, "a2tr-op:");
+                    {
+                        static const char hexd[] = "0123456789ABCDEF";
+                        content[o++] = hexd[(hh >> 12) & 0xF];
+                        content[o++] = hexd[(hh >> 8) & 0xF];
+                        content[o++] = hexd[(hh >> 4) & 0xF];
+                        content[o++] = hexd[hh & 0xF];
+                        content[o] = '\0';
+                    }
+                    s2->kind = WP_K_SLOT_SUBMIT;
+                    s2->svc = op_svc[op];
+                    s2->content = (int16_t)wp_intern(p, content);
+                    s2->role = (int16_t)wp_intern(p, role);
+                    s2->size = (int16_t)nn;
+                    s2->cycles = desc_cycles;
+                    s2->proto = 1;
+                    {
+                        uint8_t dg[5];
+                        dg[0] = 2;
+                        dg[1] = (uint8_t)(a & 0xFF);
+                        dg[2] = (uint8_t)(a >> 8);
+                        dg[3] = (uint8_t)(hh & 0xFF);
+                        dg[4] = (uint8_t)(hh >> 8);
+                        h = fnv_feed(h, dg, 5);
+                    }
+                }
+                ndesc = 0;
+                desc_cycles = 0.0;
+            }
+            continue;
+        }
+        if (is_read && addr >= 0xC0C8u && addr <= 0xC0CEu) {
+            rb[nrb++] = dat;
+            rb_cycles += (double)delta;
+            if (nrb == 7) {
+                int op = rb[0];
+                uint16_t a = (uint16_t)(rb[1] | (rb[2] << 8));
+                uint16_t hh = (uint16_t)(rb[3] | (rb[4] << 8));
+                uint16_t nn = (uint16_t)(rb[5] | (rb[6] << 8));
+                if (op >= 1 && op <= 3 && a != 0) {
+                    char role[24], content[24];
+                    size_t o = 0;
+                    wp_step *s2 = step_add(out);
+                    wp_put_str(role, sizeof(role), &o, "a2tr-addr:");
+                    {
+                        static const char hexd[] = "0123456789ABCDEF";
+                        role[o++] = hexd[(a >> 12) & 0xF];
+                        role[o++] = hexd[(a >> 8) & 0xF];
+                        role[o++] = hexd[(a >> 4) & 0xF];
+                        role[o++] = hexd[a & 0xF];
+                        role[o] = '\0';
+                    }
+                    o = 0;
+                    wp_put_str(content, sizeof(content), &o, "a2tr-op:");
+                    {
+                        static const char hexd[] = "0123456789ABCDEF";
+                        content[o++] = hexd[(hh >> 12) & 0xF];
+                        content[o++] = hexd[(hh >> 8) & 0xF];
+                        content[o++] = hexd[(hh >> 4) & 0xF];
+                        content[o++] = hexd[hh & 0xF];
+                        content[o] = '\0';
+                    }
+                    s2->kind = WP_K_MARKER;
+                    s2->svc = op_svc[op];
+                    s2->is_demand = 1;
+                    s2->content = (int16_t)wp_intern(p, content);
+                    s2->role = (int16_t)wp_intern(p, role);
+                    s2->size = (int16_t)nn;
+                    s2->cycles = rb_cycles;
+                    s2->proto = 1;
+                    {
+                        uint8_t dg[5];
+                        dg[0] = 3;
+                        dg[1] = (uint8_t)(a & 0xFF);
+                        dg[2] = (uint8_t)(a >> 8);
+                        dg[3] = (uint8_t)(hh & 0xFF);
+                        dg[4] = (uint8_t)(hh >> 8);
+                        h = fnv_feed(h, dg, 5);
+                    }
+                }
+                nrb = 0;
+                rb_cycles = 0.0;
+            }
+            continue;
+        }
         {
-            int is_read = (flags & WP_A2TR_PIN_READ) != 0;
             char content[24];
-            wp_step *s2 = step_add(out);
             size_t o = 0;
+            wp_step *s2 = step_add(out);
+            char rolebuf[24];
+            size_t orole = 0;
             wp_put_str(content, sizeof(content), &o, "a2tr:");
-            /* four hex digits */
             {
                 static const char hexd[] = "0123456789ABCDEF";
                 content[o++] = hexd[(addr >> 12) & 0xF];
@@ -1750,9 +1880,19 @@ int wp_read_a2tr(wp_pool *p, const char *path, wp_workload *out,
                 content[o++] = hexd[addr & 0xF];
                 content[o] = '\0';
             }
+            wp_put_str(rolebuf, sizeof(rolebuf), &orole, "a2tr-addr:");
+            {
+                static const char hexd[] = "0123456789ABCDEF";
+                rolebuf[orole++] = hexd[(addr >> 12) & 0xF];
+                rolebuf[orole++] = hexd[(addr >> 8) & 0xF];
+                rolebuf[orole++] = hexd[(addr >> 4) & 0xF];
+                rolebuf[orole++] = hexd[addr & 0xF];
+                rolebuf[orole] = '\0';
+            }
             s2->kind = is_read ? WP_K_BUS_READ : WP_K_BUS_WRITE;
             s2->content = (int16_t)wp_intern(p, content);
             s2->sym1 = s2->content;
+            s2->role = (int16_t)wp_intern(p, rolebuf);
             s2->size = (int16_t)dat;
             s2->cycles = (double)delta;
             h = fnv_step(h, is_read, addr, dat);
@@ -1862,6 +2002,7 @@ struct run_spec {
     char kind[16];
     char family[24];
     char file[24];
+    char primefile[24];
     char mode[16];
     char abst[16];
     char ev[16];
@@ -1888,6 +2029,7 @@ static int parse_run_line(char *line, struct run_spec *rs)
     snprintf(rs->adm, sizeof(rs->adm), "refuse");
     snprintf(rs->family, sizeof(rs->family), "-");
     snprintf(rs->file, sizeof(rs->file), "-");
+    snprintf(rs->primefile, sizeof(rs->primefile), "-");
     if (next_token(&cur, tok, sizeof(tok)) == NULL || strcmp(tok, "RUN") != 0) {
         return 0;
     }
@@ -1909,6 +2051,8 @@ static int parse_run_line(char *line, struct run_spec *rs)
             snprintf(rs->family, sizeof(rs->family), "%s", val);
         } else if (strcmp(tok, "file") == 0) {
             snprintf(rs->file, sizeof(rs->file), "%s", val);
+        } else if (strcmp(tok, "primefile") == 0) {
+            snprintf(rs->primefile, sizeof(rs->primefile), "%s", val);
         } else if (strcmp(tok, "adm") == 0) {
             snprintf(rs->adm, sizeof(rs->adm), "%s", val);
         } else if (strcmp(tok, "mode") == 0) {
@@ -2045,11 +2189,43 @@ int wp_run_parity(wp_pool *p, const char *dir)
                 fclose(f);
                 return 2;
             }
-            printf("A2TR %s steps=%d masked=%ld dropped=%ld digest=%016llx\n",
-                   rs.file, eval_wl.n, masked, dropped, digest);
+            {
+                static char printed[32][24];
+                static int nprinted = 0;
+                int pi, seen = 0;
+                for (pi = 0; pi < nprinted; pi++) {
+                    if (strcmp(printed[pi], rs.file) == 0) {
+                        seen = 1;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (nprinted < 32) {
+                        snprintf(printed[nprinted++],
+                                 sizeof(printed[0]), "%s", rs.file);
+                    }
+                    printf("A2TR %s steps=%d masked=%ld dropped=%ld "
+                           "digest=%016llx\n", rs.file, eval_wl.n, masked,
+                           dropped, digest);
+                }
+            }
             wls = &eval_wl;
             nwl = 1;
-            if (rs.prime) {
+            if (strcmp(rs.primefile, "-") != 0) {
+                char ppath[2048];
+                long m2 = 0, d2 = 0;
+                unsigned long long g2 = 0;
+                snprintf(ppath, sizeof(ppath),
+                         "%.1980s/a2tr/%.40s.a2tr", dir, rs.primefile);
+                if (!wp_read_a2tr(p, ppath, &train_wl, &m2, &d2, &g2)) {
+                    fprintf(stderr, "wpu_predictor: bad a2tr prime %s\n",
+                            ppath);
+                    fclose(f);
+                    return 2;
+                }
+                pwls = &train_wl;
+                nprime = 1;
+            } else if (rs.prime) {
                 pwls = &eval_wl;
                 nprime = 1;
             }
