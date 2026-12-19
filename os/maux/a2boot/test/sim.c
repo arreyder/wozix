@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* sim.c -- test fixture: enough of an Apple //e to boot a2boot (A2-878) and
  * the ProDOS-free maux kernel (A2-879) and to type at them. a2emu65 cannot
  * type, and has no disk, timer, 80STORE or PAGE2.
@@ -27,6 +28,14 @@
  *                       stopping
  *     --net1            (with --w5100) the W5100's socket 1 is a UDP socket on the loopback:
  *                       "SIMNET1 udp 127.0.0.1:PORT"; it answers whoever sent last (A2-958)
+ *     --net PORT        socket 0 of the W5100 as UDP on the loopback to a host server at
+ *                       PORT (A2-935); --net-ctl: datagrams not the server's are the
+ *                       controller's (A2-944), faults armable by "ARM KIND N" lines
+ *     --net-wait MS     how long to wait for a first answer (default 300)
+ *     --fill ADDR LEN BYTE  main memory ADDR.. starts as BYTE, not zero (A2-944)
+ *     --bridge          standard input is a control channel (RESET/QUIT/ARM lines;
+ *                       end of file is QUIT); prints "SIMNET udp ..." for --net
+ *     --ssc-pty         the SSC's far end is a pty this sim owns: "SIMSSC NAME" (A2-944)
  *     --ssc FILE        a Super Serial Card in slot 2: what is sent goes to
  *                       FILE; COMMAND and CONTROL are printed (STATE line)
  *     --ssc-wire FILE DELAY  paced 9600/19200 8N1 peer, DELAY cycles after RX IRQ enabled
@@ -140,6 +149,10 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include "vrEmu6502.h"
@@ -165,6 +178,33 @@ static const char *unit2_save;
 static int net1_fd = -1;
 static struct sockaddr_in net1_peer;
 static bool net1_known;
+/* --net/--bridge/--ssc-pty (A2-944, ported by A2-2023): socket 0 as a real loopback
+ * UDP socket, stdin control channel, SSC far end a pty. */
+static int net_fd = -1;
+static struct sockaddr_in net_peer;
+static unsigned net_wait_ms = 300;
+static bool bridge, net_ctl, quit_req, ctl_eof;
+static int ssc_fd = -1;
+static unsigned bridge_resets;
+static unsigned net_tx, net_rx, net_lost_tx, net_lost_rx, net_corrupted, net_spoofed, net_dups;
+static int drop_tx[16], n_drop_tx, drop_rx[16], n_drop_rx, corrupt_rx[16], n_corrupt_rx,
+           spoof_rx[16], n_spoof_rx, dup_rx[16], n_dup_rx, spoof_port_rx[16], n_spoof_port_rx;
+static unsigned ctl_rx, ctl_tx, ctl_lost_rx, ctl_lost_tx, ctl_bad_rx, ctl_bad_tx, ctl_dups;
+static int cf_drop_rx[16], n_cf_drop_rx, cf_corrupt_rx[16], n_cf_corrupt_rx, cf_dup_rx[16], n_cf_dup_rx,
+           cf_drop_tx[16], n_cf_drop_tx, cf_corrupt_tx[16], n_cf_corrupt_tx;
+static uint8_t net_srv_ip[4];
+static unsigned net_srv_port;
+static bool net_srv_known;
+static unsigned ssc_rx_n, ssc_tx_n;
+static int sscf_drop_rx[16], n_sscf_drop_rx, sscf_corrupt_rx[16], n_sscf_corrupt_rx,
+           sscf_drop_tx[16], n_sscf_drop_tx, sscf_corrupt_tx[16], n_sscf_corrupt_tx;
+static bool listed(const int *l, int n, unsigned k)
+{
+    while (n--)
+        if ((unsigned)l[n] == k)
+            return true;
+    return false;
+}
 static uint8_t sp_cmd, sp_lo, sp_err;
 static bool lcwrite;
 static int prewrite;
@@ -302,6 +342,7 @@ static uint8_t *cell(uint16_t a, bool writing)
     return aux && banks > 0 ? &auxm[bank % banks][a] : &mainm[a];
 }
 
+static void idle_check(void);
 static uint8_t switches(uint16_t a)
 {
     if (a == 0xC000) {
@@ -346,9 +387,12 @@ static uint8_t switches(uint16_t a)
     }
     if (a == 0xC083 + 16 * (unsigned)spslot)
         return sp_err;
-    if (ssc && a == 0xC0A9)             /* transmitter empty; a byte in; no carrier */
+    if ((ssc || ssc_fd >= 0) && a == 0xC0A9) { /* transmitter empty; a byte in; no carrier */
+        if (ssc_fd >= 0 && sscqh == sscqt)
+            idle_check();
         return (uint8_t)(0x10 | (sscqh != sscqt ? 0x08 : 0) |
                          (dcd_lost ? 0x20 : 0));
+    }
     return 0;
 }
 
@@ -640,6 +684,7 @@ static void w5_arrive(int n, uint16_t port)
         s->q[s->qt++ % sizeof s->q] = (uint8_t)(k * 31 + i * 7);
 }
 
+static void w5_net0_send(const uint8_t *buf, size_t n);
 static void w5_command(int n, uint8_t cmd)
 {
     struct w5sock *s = &w5s[n];
@@ -692,10 +737,14 @@ static void w5_command(int n, uint8_t cmd)
         uint16_t end = w5_get16(W5R(n, 0x24)), at = s->tx_sent, len = (uint16_t)(end - at), i;
         uint8_t out1[2048];
         bool net1 = n == 1 && net1_fd >= 0 && net1_known && len <= sizeof out1;
+        bool net0 = n == 0 && net_fd >= 0 && len <= sizeof out1;
 
         if (net1)
             for (i = 0; i < len; i++)
                 out1[i] = w5_mem[0x4800 + ((at + i) & 2047)];
+        if (net0)
+            for (i = 0; i < len; i++)
+                out1[i] = w5_mem[0x4000 + ((at + i) & 2047)];
         if (udp) {
             s->dport = w5_get16(W5R(n, 0x10));
             if (s->dport == 7 && w5_room(n) >= 8u + len) {
@@ -705,7 +754,7 @@ static void w5_command(int n, uint8_t cmd)
         }
         for (i = 0; i < len; i++) {
             uint8_t v = w5_mem[0x4000 + 0x800 * n + ((at + i) & 2047)];
-            if (net1) {
+            if (net1 || net0) {
                 /* collected above; sent after the loop */
             } else if (s->peer) {
                 w5_to_peer(n, v);
@@ -729,6 +778,8 @@ static void w5_command(int n, uint8_t cmd)
         }
         if (net1)
             (void)sendto(net1_fd, out1, len, 0, (struct sockaddr *)&net1_peer, sizeof net1_peer);
+        if (net0)
+            w5_net0_send(out1, len);
         s->tx_sent = end;
         s->sends++;
         s->ack_at = cycles + (s->http ? s->http->ack : s->dport == 3 ? 300000 : 200);
@@ -771,6 +822,312 @@ static void pump_udp1(void)
         w5_mem[W5R(1, 2)] |= 0x04;
         w5_sizes(1);
     }
+}
+
+/* one datagram into socket 0's receive ring behind its UDP header, from SIP:SPORT */
+static void w5_deliver_net(const uint8_t *d, size_t n, const uint8_t *sip, unsigned sport, bool server)
+{
+    uint8_t frame[8 + 2048];
+    size_t i;
+    bool again, corrupt;
+    unsigned k, reps;
+
+    if (n > 2048)
+        n = 2048;
+    if (server) {
+        k = ++net_rx;
+        again = listed(dup_rx, n_dup_rx, k);
+        corrupt = listed(corrupt_rx, n_corrupt_rx, k);
+        if (listed(drop_rx, n_drop_rx, k)) {
+            net_lost_rx++;
+            return;
+        }
+    } else {
+        k = ++ctl_rx;
+        again = listed(cf_dup_rx, n_cf_dup_rx, k);
+        corrupt = listed(cf_corrupt_rx, n_cf_corrupt_rx, k);
+        if (listed(cf_drop_rx, n_cf_drop_rx, k)) {
+            ctl_lost_rx++;
+            return;
+        }
+    }
+    if (n + 8 > (size_t)w5_room(0))
+        return;
+    memcpy(frame, sip, 4);
+    if (server && listed(spoof_rx, n_spoof_rx, k)) {
+        static const uint8_t other[4] = { 10, 42, 0, 99 };
+
+        memcpy(frame, other, 4);
+        net_spoofed++;
+    }
+    frame[4] = (uint8_t)(sport >> 8);
+    frame[5] = (uint8_t)sport;
+    if (server && listed(spoof_port_rx, n_spoof_port_rx, k)) {
+        frame[5]++;
+        net_spoofed++;
+    }
+    frame[6] = (uint8_t)(n >> 8);
+    frame[7] = (uint8_t)n;
+    memcpy(frame + 8, d, n);
+    if (corrupt) {
+        frame[8 + n / 2] ^= 0x10;
+        if (server)
+            net_corrupted++;
+        else
+            ctl_bad_rx++;
+    }
+    reps = again && n + 8 <= (size_t)w5_room(0) / 2 ? 2 : 1;
+    if (again && reps == 2) {
+        if (server)
+            net_dups++;
+        else
+            ctl_dups++;
+    }
+    for (unsigned r = 0; r < reps; r++)
+        for (i = 0; i < 8 + n; i++)
+            w5_rx(0, frame[i]);
+    w5_mem[W5R(0, 2)] |= 0x04;              /* RECV */
+    w5_sizes(0);
+}
+
+static void net_arrived(const uint8_t *d, size_t n, const struct sockaddr_in *from)
+{
+    static const uint8_t ctl_ip[4] = { 10, 42, 0, 77 };
+
+    if (!net_ctl || from->sin_port == net_peer.sin_port) {
+        if (net_srv_known)
+            w5_deliver_net(d, n, net_srv_ip, net_srv_port, true);
+        else
+            w5_deliver_net(d, n, w5_mem + W5R(0, 0x0C), w5_get16(W5R(0, 0x10)), true);
+    } else {
+        w5_deliver_net(d, n, ctl_ip, ntohs(from->sin_port), false);
+    }
+}
+
+static void pump_udp0(void)
+{
+    uint8_t in[2048];
+    struct sockaddr_in from;
+    socklen_t fl;
+    ssize_t got;
+
+    while (net_fd >= 0) {
+        fl = sizeof from;
+        got = recvfrom(net_fd, in, sizeof in, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+        if (got < 0)
+            break;
+        net_arrived(in, (size_t)got, &from);
+    }
+}
+
+/* socket 0 SEND over the loopback: to the server (and wait for its answers, as the
+ * branch harness did) or to the controller at the guest's destination port */
+static void w5_net0_send(const uint8_t *buf, size_t n)
+{
+    struct sockaddr_in to;
+    bool to_server, sent = false;
+    unsigned dport = w5_get16(W5R(0, 0x10));
+    size_t i;
+
+    if (!net_srv_known) {
+        memcpy(net_srv_ip, w5_mem + W5R(0, 0x0C), 4);
+        net_srv_port = dport;
+        net_srv_known = true;
+    }
+    to_server = !net_ctl || (!memcmp(net_srv_ip, w5_mem + W5R(0, 0x0C), 4) && net_srv_port == dport);
+    if (to_server)
+        net_tx++;
+    if (net_fd < 0)
+        return;
+    if (!to_server) {
+        unsigned k = ++ctl_tx;
+        uint8_t out[2048];
+
+        to = net_peer;
+        to.sin_port = htons((uint16_t)dport);
+        if (listed(cf_drop_tx, n_cf_drop_tx, k)) {
+            ctl_lost_tx++;
+        } else {
+            memcpy(out, buf, n);
+            if (listed(cf_corrupt_tx, n_cf_corrupt_tx, k) && n > 12) {
+                out[n / 2] ^= 0x10;
+                ctl_bad_tx++;
+            }
+            if (sendto(net_fd, out, n, 0, (struct sockaddr *)&to, sizeof to) < 0)
+                ;
+        }
+        return;
+    }
+    if (listed(drop_tx, n_drop_tx, net_tx)) {
+        net_lost_tx++;
+    } else {
+        sent = sendto(net_fd, buf, n, 0, (struct sockaddr *)&net_peer, sizeof net_peer) >= 0;
+    }
+    if (!sent)
+        return;
+    for (i = 0; ; i++) {
+        struct pollfd pf = { net_fd, POLLIN, 0 };
+        struct sockaddr_in from;
+        socklen_t fl = sizeof from;
+        int r = poll(&pf, 1, i ? 20 : (int)net_wait_ms);
+        ssize_t got;
+        uint8_t in[2048];
+
+        if (r <= 0)
+            break;
+        got = recvfrom(net_fd, in, sizeof in, 0, (struct sockaddr *)&from, &fl);
+        if (got < 0) {
+            if (errno == ECONNREFUSED)
+                continue;
+            break;
+        }
+        net_arrived(in, (size_t)got, &from);
+    }
+}
+
+static void pump_ssc_pty(void)
+{
+    uint8_t b[512];
+    ssize_t got;
+    size_t i;
+
+    while (ssc_fd >= 0 && (got = read(ssc_fd, b, sizeof b)) > 0)
+        for (i = 0; i < (size_t)got; i++) {
+            unsigned n = ++ssc_rx_n;
+            uint8_t c = b[i];
+
+            if (listed(sscf_drop_rx, n_sscf_drop_rx, n)) {
+                continue;
+            }
+            if (listed(sscf_corrupt_rx, n_sscf_corrupt_rx, n))
+                c ^= 0x20;
+            if (sscqt - sscqh < 256)
+                sscq[sscqt++ % 256] = c;
+        }
+}
+
+static void do_reset_bridge(void)
+{
+    uint16_t to = 0xE000;
+
+    bridge_resets++;
+    ramrd = ramwrt = altzp = store80 = page2 = col80 = lcread = false;
+    lcbank2 = true;
+    if (mainm[0x3F4] == (uint8_t)(mainm[0x3F3] ^ 0xA5))
+        to = (uint16_t)(mainm[0x3F2] | mainm[0x3F3] << 8);
+    vrEmu6502SetPC(cpu, to);
+}
+
+static void arm_one(int *list, int *n, unsigned now, unsigned after)
+{
+    if (*n < 16)
+        list[(*n)++] = (int)(now + after);
+}
+
+static void ctl_arm(const char *spec)
+{
+    char kind[32];
+    unsigned after;
+
+    if (sscanf(spec, "%31s %u", kind, &after) != 2 || !after)
+        return;
+    if (!strcmp(kind, "ctl-drop-rx"))
+        arm_one(cf_drop_rx, &n_cf_drop_rx, ctl_rx, after);
+    else if (!strcmp(kind, "ctl-corrupt-rx"))
+        arm_one(cf_corrupt_rx, &n_cf_corrupt_rx, ctl_rx, after);
+    else if (!strcmp(kind, "ctl-dup-rx"))
+        arm_one(cf_dup_rx, &n_cf_dup_rx, ctl_rx, after);
+    else if (!strcmp(kind, "ctl-drop-tx"))
+        arm_one(cf_drop_tx, &n_cf_drop_tx, ctl_tx, after);
+    else if (!strcmp(kind, "ctl-corrupt-tx"))
+        arm_one(cf_corrupt_tx, &n_cf_corrupt_tx, ctl_tx, after);
+    else if (!strcmp(kind, "ssc-drop-rx"))
+        arm_one(sscf_drop_rx, &n_sscf_drop_rx, ssc_rx_n, after);
+    else if (!strcmp(kind, "ssc-corrupt-rx"))
+        arm_one(sscf_corrupt_rx, &n_sscf_corrupt_rx, ssc_rx_n, after);
+    else if (!strcmp(kind, "ssc-drop-tx"))
+        arm_one(sscf_drop_tx, &n_sscf_drop_tx, ssc_tx_n, after);
+    else if (!strcmp(kind, "ssc-corrupt-tx"))
+        arm_one(sscf_corrupt_tx, &n_sscf_corrupt_tx, ssc_tx_n, after);
+}
+
+static char ctl_line[64];
+static size_t ctl_len;
+
+static void ctl_pump(void)
+{
+    char buf[64];
+    ssize_t got, i;
+
+    if (!bridge || ctl_eof)
+        return;
+    for (;;) {
+        got = read(0, buf, sizeof buf);
+        if (got > 0) {
+            for (i = 0; i < got; i++) {
+                if (buf[i] == '\n') {
+                    ctl_line[ctl_len] = 0;
+                    if (!strcmp(ctl_line, "RESET"))
+                        do_reset_bridge();
+                    else if (!strcmp(ctl_line, "QUIT"))
+                        quit_req = true;
+                    else if (!strncmp(ctl_line, "ARM ", 4))
+                        ctl_arm(ctl_line + 4);
+                    ctl_len = 0;
+                } else if (ctl_len < sizeof ctl_line - 1) {
+                    ctl_line[ctl_len++] = buf[i];
+                }
+            }
+            continue;
+        }
+        if (got == 0) {
+            ctl_eof = true;
+            quit_req = true;
+        }
+        break;
+    }
+}
+
+static unsigned idle_polls;
+
+/* The program has polled an empty receiver a few hundred times: wait for the host
+ * (a datagram, a byte on the pty, a line on standard input) instead of running on,
+ * so guest poll-counted quiet periods track wall time (A2-944, ported A2-2023). */
+static void idle_check(void)
+{
+    struct pollfd pf[4];
+    int n = 0;
+
+    if (!bridge || ++idle_polls < 300)
+        return;
+    idle_polls = 0;
+    if (quit_req)
+        return;
+    if (net_fd >= 0)
+        pf[n++] = (struct pollfd){ net_fd, POLLIN, 0 };
+    if (net1_fd >= 0)
+        pf[n++] = (struct pollfd){ net1_fd, POLLIN, 0 };
+    if (ssc_fd >= 0)
+        pf[n++] = (struct pollfd){ ssc_fd, POLLIN, 0 };
+    if (!ctl_eof)
+        pf[n++] = (struct pollfd){ 0, POLLIN, 0 };
+    if (!n)
+        return;
+    {
+        struct timespec t0, t1;
+        long us;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        poll(pf, (nfds_t)n, 20);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
+        if (us > 0)
+            cycles += (unsigned long long)us;
+    }
+    pump_udp0();
+    pump_udp1();
+    pump_ssc_pty();
+    ctl_pump();
 }
 
 static void w5_pump(void)
@@ -953,17 +1310,33 @@ static bool slot_dev(uint16_t a, bool writing, uint8_t v, uint8_t *out)
         case 5: if (writing) w5_ar0 = v; else *out = w5_ar0; break;
         case 6: if (writing) w5_ar1 = v; else *out = w5_ar1; break;
         default:                            /* IDM_DR, the data port, auto-increment on MR bit 1 */
-            if (w5_net && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 1)
+            if ((w5_net || net_fd >= 0 || net1_fd >= 0) && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 1)
                 w5_command((at >> 8) - 4, v);   /* accepted at once: CR reads 0 */
-            else if (w5_net && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 2)
+            else if ((w5_net || net_fd >= 0 || net1_fd >= 0) && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 2)
                 w5_mem[at] &= (uint8_t)~v;      /* Sn_IR: a 1 clears */
             else if (writing) {
                 w5_mem[at] = v;
-                if (w5_net && at >= 0x400 && at < 0x800 &&
+                if ((w5_net || net_fd >= 0 || net1_fd >= 0) && at >= 0x400 && at < 0x800 &&
                     ((at & 0xFF) == 0x29 || (at & 0xFF) == 0x25))
                     w5_sizes((at >> 8) - 4);
-            } else
-                *out = w5_mem[at];
+            } else {
+                if (at >= 0x400 && at < 0x800 && (at & 0xFF) >= 0x26 && (at & 0xFF) <= 0x27 &&
+                    (bridge && (net_fd >= 0 || net1_fd >= 0))) {
+                    unsigned r16 = w5_get16(W5R((at >> 8) - 4, 0x26));
+
+                    if (!r16) {
+                        idle_check();
+                        /* the value as it was before the pump, as the branch
+                         * harness returned it: a delivery landing between the
+                         * guest's hi and lo reads must not tear the pair */
+                        *out = (uint8_t)(at & 1 ? r16 : r16 >> 8);
+                    } else {
+                        idle_polls = 0;
+                        *out = w5_mem[at];
+                    }
+                } else
+                    *out = w5_mem[at];
+            }
             if (w5_mr & 2) {
                 at = (at + 1) & 0x7FFF;
                 w5_ar0 = (uint8_t)(at >> 8);
@@ -1020,7 +1393,7 @@ static uint8_t rd(uint16_t a, bool dbg)
         rx_over = rx_full = false;
         return rx_byte;
     }
-    if (a == 0xC0A8 && ssc && !dbg)     /* the receiver's data register */
+    if (a == 0xC0A8 && (ssc || ssc_fd >= 0) && !dbg) /* the receiver's data register */
         return sscqh != sscqt ? sscq[sscqh++ % 256] : 0;
     if (a < 0xC100)
         return dbg ? 0 : switches(a);
@@ -1193,6 +1566,18 @@ static void wr(uint16_t a, uint8_t v)
             break;
         }
         if (ssc) fputc(v, ssc);
+        if (ssc_fd >= 0) {
+            unsigned long nn = ++ssc_tx_n;
+
+            if (!listed(sscf_drop_tx, n_sscf_drop_tx, (unsigned)nn)) {
+                uint8_t b = v;
+
+                if (listed(sscf_corrupt_tx, n_sscf_corrupt_tx, (unsigned)nn))
+                    b ^= 0x40;
+                if (write(ssc_fd, &b, 1) < 0)
+                    ;
+            }
+        }
         if (wire) {
             ssc_tx_stalled = false;
             /* One byte can wait in the transmit data register behind the shifter. */
@@ -1541,6 +1926,76 @@ int main(int argc, char **argv)
             }
         } else if (!strcmp(argv[i], "--save-unit2") && i + 1 < argc) {
             unit2_save = argv[++i];
+        } else if (!strcmp(argv[i], "--net")) {
+            struct sockaddr_in me;
+
+            net_fd = socket(AF_INET, SOCK_DGRAM, 0);
+            memset(&me, 0, sizeof me);
+            me.sin_family = AF_INET;
+            me.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (net_fd < 0 || bind(net_fd, (struct sockaddr *)&me, sizeof me) < 0)
+                return 2;
+            net_peer = me;
+            net_peer.sin_port = htons((uint16_t)atoi(argv[++i]));
+            fcntl(net_fd, F_SETFL, fcntl(net_fd, F_GETFL) | O_NONBLOCK);
+        } else if (!strcmp(argv[i], "--net-ctl")) {
+            net_ctl = true;
+        } else if (!strcmp(argv[i], "--net-wait") && i + 1 < argc) {
+            net_wait_ms = (unsigned)atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-drop-tx") && i + 1 < argc && n_drop_tx < 16) {
+            drop_tx[n_drop_tx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-drop-rx") && i + 1 < argc && n_drop_rx < 16) {
+            drop_rx[n_drop_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-corrupt-rx") && i + 1 < argc && n_corrupt_rx < 16) {
+            corrupt_rx[n_corrupt_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-spoof-rx") && i + 1 < argc && n_spoof_rx < 16) {
+            spoof_rx[n_spoof_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-spoof-port-rx") && i + 1 < argc && n_spoof_port_rx < 16) {
+            spoof_port_rx[n_spoof_port_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-dup-rx") && i + 1 < argc && n_dup_rx < 16) {
+            dup_rx[n_dup_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-ctl-drop-rx") && i + 1 < argc && n_cf_drop_rx < 16) {
+            cf_drop_rx[n_cf_drop_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-ctl-corrupt-rx") && i + 1 < argc && n_cf_corrupt_rx < 16) {
+            cf_corrupt_rx[n_cf_corrupt_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-ctl-dup-rx") && i + 1 < argc && n_cf_dup_rx < 16) {
+            cf_dup_rx[n_cf_dup_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-ctl-drop-tx") && i + 1 < argc && n_cf_drop_tx < 16) {
+            cf_drop_tx[n_cf_drop_tx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--net-ctl-corrupt-tx") && i + 1 < argc && n_cf_corrupt_tx < 16) {
+            cf_corrupt_tx[n_cf_corrupt_tx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--ssc-pty")) {
+            struct termios t;
+            int slave;
+            char *name;
+
+            ssc_fd = posix_openpt(O_RDWR | O_NOCTTY);
+            if (ssc_fd < 0 || grantpt(ssc_fd) < 0 || unlockpt(ssc_fd) < 0 || !(name = ptsname(ssc_fd)))
+                return 2;
+            slave = open(name, O_RDWR | O_NOCTTY);
+            tcgetattr(slave, &t);
+            cfmakeraw(&t);
+            tcsetattr(slave, TCSANOW, &t);
+            fcntl(ssc_fd, F_SETFL, fcntl(ssc_fd, F_GETFL) | O_NONBLOCK);
+            fprintf(stderr, "SIMSSC %s\n", name);
+            fflush(stderr);
+        } else if (!strcmp(argv[i], "--ssc-drop-rx") && i + 1 < argc && n_sscf_drop_rx < 16) {
+            sscf_drop_rx[n_sscf_drop_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--ssc-corrupt-rx") && i + 1 < argc && n_sscf_corrupt_rx < 16) {
+            sscf_corrupt_rx[n_sscf_corrupt_rx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--ssc-drop-tx") && i + 1 < argc && n_sscf_drop_tx < 16) {
+            sscf_drop_tx[n_sscf_drop_tx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--ssc-corrupt-tx") && i + 1 < argc && n_sscf_corrupt_tx < 16) {
+            sscf_corrupt_tx[n_sscf_corrupt_tx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--fill") && i + 3 < argc) {
+            unsigned long at = strtoul(argv[i + 1], NULL, 0), n = strtoul(argv[i + 2], NULL, 0);
+
+            if (at + n <= 0xC000)
+                memset(mainm + at, (int)strtoul(argv[i + 3], NULL, 0), n);
+            i += 3;
+        } else if (!strcmp(argv[i], "--bridge")) {
+            bridge = true;
+            fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
         } else if (!strcmp(argv[i], "--net1")) {
             struct sockaddr_in me = { .sin_family = AF_INET };
             socklen_t ml = sizeof me;
@@ -1577,11 +2032,22 @@ int main(int argc, char **argv)
     memset(mainm + 0xC100, 0, 0xF00);
     load(argv[1], mainm + 0x800, 512);
     load(argv[2], mainm + 0xC000 + spslot * 0x100, 0x400);
-    if (ssc) {                          /* the SSC's identification bytes */
+    if (ssc || ssc_fd >= 0) {           /* the SSC's identification bytes */
         mainm[0xC205] = 0x38;
         mainm[0xC207] = 0x18;
         mainm[0xC20B] = 0x01;
         mainm[0xC20C] = 0x31;
+    }
+    if (bridge) {
+        signal(SIGPIPE, SIG_IGN);
+        if (net_fd >= 0) {
+            struct sockaddr_in me;
+            socklen_t ml = sizeof me;
+
+            getsockname(net_fd, (struct sockaddr *)&me, &ml);
+            fprintf(stderr, "SIMNET udp 127.0.0.1:%u\n", ntohs(me.sin_port));
+        }
+        fflush(stderr);
     }
     if (cogs_slot && cogs_slot != 3) {  /* slot 3's ROM is the 80-column firmware */
         uint8_t *rom = mainm + 0xC000 + cogs_slot * 0x100;
@@ -1615,6 +2081,11 @@ int main(int argc, char **argv)
     mainm[0xFF00] = 0x4C;
     mainm[0xFF01] = 0x00;
     mainm[0xFF02] = 0xFF;
+    mainm[0xFDED] = 0x6C;                       /* COUT: JMP (CSW), as the ROM has it (A2-944) */
+    mainm[0xFDEE] = 0x36;
+    mainm[0xFDEF] = 0x00;
+    mainm[0xFB2F] = 0x60;                       /* INIT and HOME, which the A2PXE fallbacks */
+    mainm[0xFC58] = 0x60;                       /* call (A2-935): return */
     if (d2_on) {                                /* what the slot 6 ROM does */
         static const uint8_t go6[5] = { 0xA2, 0x60, 0x4C, 0x01, 0x08 };
 
@@ -1647,9 +2118,16 @@ int main(int argc, char **argv)
     vrEmu6502SetPC(cpu, 0x220);
     while (cycles < limit) {
         static unsigned long long w5_next;
-        if ((w5_net || net1_fd >= 0) && cycles >= w5_next) {
+        if ((w5_net || net_fd >= 0 || net1_fd >= 0) && cycles >= w5_next) {
             w5_pump();
             w5_next = cycles + 64;
+        }
+        if (bridge && !(cycles % 2000)) {
+            pump_udp0();
+            pump_ssc_pty();
+            ctl_pump();
+            if (quit_req)
+                break;
         }
         if (ssc_in_fd >= 0 && sscqh == sscqt && !(cycles % 2000)) {
             struct pollfd pf = { ssc_in_fd, POLLIN, 0 };
@@ -1969,6 +2447,23 @@ int main(int argc, char **argv)
         fwrite(volume, 1, (size_t)volume_len, f);
         fclose(f);
     }
+    if (w5_slot) {
+        const uint8_t *m = w5_mem;
+
+        printf("NET tx=%u rx=%u lost_tx=%u lost_rx=%u corrupted=%u spoofed=%u dups=%u "
+               "mac=%02X:%02X:%02X:%02X:%02X:%02X ip=%u.%u.%u.%u mask=%u.%u.%u.%u gw=%u.%u.%u.%u "
+               "dip=%u.%u.%u.%u dport=%u sport=%u rmsr=%02X tmsr=%02X s0mr=%02X sr=%02X rx_wr=%u\n",
+               net_tx, net_rx, net_lost_tx, net_lost_rx, net_corrupted, net_spoofed, net_dups,
+               m[9], m[10], m[11], m[12], m[13], m[14], m[15], m[16], m[17], m[18],
+               m[5], m[6], m[7], m[8], m[1], m[2], m[3], m[4],
+               m[0x40C], m[0x40D], m[0x40E], m[0x40F], m[0x410] << 8 | m[0x411],
+               m[0x404] << 8 | m[0x405], m[0x1A], m[0x1B], m[0x400], m[0x403], w5s[0].rx_wr);
+    }
+    if (bridge)
+        printf("CTL udp_rx=%u udp_tx=%u lost_rx=%u lost_tx=%u bad_rx=%u bad_tx=%u dups=%u "
+               "ssc_rx=%u ssc_tx=%u ssc_lost_rx=%u ssc_bad_rx=%u ssc_lost_tx=%u ssc_bad_tx=%u resets=%u\n",
+               ctl_rx, ctl_tx, ctl_lost_rx, ctl_lost_tx, ctl_bad_rx, ctl_bad_tx, ctl_dups,
+               ssc_rx_n, ssc_tx_n, 0u, 0u, 0u, 0u, bridge_resets);
     screen(s);
     printf("STATE cols=%d rd=%d wr=%d zp=%d bank=%d 80store=%d pc=%04X "
            "cycles=%llu typed=%d/%d rebooted=%d minsp=%02X "
