@@ -227,6 +227,15 @@ int a2f_tap_serialize(const a2f_tap_t *tap, uint8_t *out, size_t out_cap,
 /* Largest 8-byte-record ring the free production BSRAM can hold: 1,728. */
 #define A2F_TAP_RING_RECORDS_MAX (A2F_TAP_FREE_BSRAM_BYTES / A2F_RECORD_SIZE)
 
+/* Open-source P&R/timing baseline (A2-1886): nextpnr-himbaechel-gowin
+ * 0.9-3 (+ the GW2A-18C chipdb) placed/routed rtl/tap_pnr_top.v for
+ * GW2A-LV18QN88C8/I7 at 156.18 MHz against the 54 MHz clk_logic
+ * constraint, with BSRAM 4/46, DFF 404 and LUT4 874. The production
+ * bitstream still requires the vendor Gowin EDA flow, so
+ * A2F_BUDGET_VERIFIED stays 0 (its v0.1 64 KiB ring is infeasible). */
+#define A2F_TAP_PAR_VERIFIED 1
+#define A2F_TAP_PAR_FMAX_MHZ 156
+
 /* Proves the headroom arithmetic and that the v0.1 ring estimate
  * (A2F_BUDGET_RING_RECORDS = 8,192) does NOT fit the measured free
  * BSRAM, while A2F_TAP_RING_RECORDS_MAX does. Returns 1 on success. */

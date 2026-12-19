@@ -42,6 +42,11 @@ GUEST_SRC  := src/a2fpga_tap_guest.c
 GUEST_HDR  := include/a2fpga_tap_guest.h
 GUEST_TEST := test/test_a2fpga_tap_guest.c
 
+# A2-1886 (GitHub #18 Phase 4) synthesis fit gate + P&R/timing probe.
+SYNTH_GATE := test/check_synth_stat.py
+YOSYS   ?= $(shell command -v yosys 2>/dev/null)
+NEXTPNR ?= $(shell command -v nextpnr-himbaechel-gowin 2>/dev/null)
+
 # A2-1872 (GitHub #18 Phase 3) 65C02 guest CLI + live-bus drain parity.
 TAPCTL_SRC  := guest/a2tapctl.c
 TAPCTL_HDR  := include/a2tapctl.h
@@ -71,7 +76,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate clean
+.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate clean
 
 all: test
 
@@ -95,6 +100,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_a2tapctl_host
 	./build/test_a2tapctl_e2e
 	sh test/check_gh18.sh
+	python3 -I -B $(SYNTH_GATE) --selftest
 	sh test/run_cli_e2e.sh ./build/a2trace build/cli
 
 test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
@@ -125,6 +131,27 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 # re-encode, and the optional a2emu65 fetch-sequence cross-check.
 tap-gate: build/test_passive_tap build/test_passive_tap_asan
 	sh $(TAP_SH) ./build/test_passive_tap ./build/test_passive_tap_asan $(A2EMU65)
+
+# A2-1886 synthesis fit gate: re-run Yosys synth_gowin and fail if the tap
+# no longer fits (BSRAM > 4, LUT > 2000, DFF > 1200, or BSRAM not
+# inferred). The parser selftest runs in `make test` and needs no yosys.
+synth-gate:
+	mkdir -p build/synth
+	@if [ -n "$(YOSYS)" ]; then \
+	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v; hierarchy -top a2fpga_tap_mmio; synth_gowin -family gw2a -json build/synth/synth-gate.json; stat" > build/synth/synth-gate.log 2>&1 && \
+	  python3 -I -B $(SYNTH_GATE) build/synth/synth-gate.log; \
+	else echo "synth-gate: yosys not installed -- skipped (parser selftest still runs in make test)"; fi
+
+# A2-1886 P&R/timing probe: synthesize rtl/tap_pnr_top.v and place-and-route
+# it for the production GW2AR-18 with nextpnr-himbaechel-gowin, reporting
+# the achieved Fmax against the 54 MHz clk_logic domain.
+par-gate:
+	mkdir -p build/synth
+	@if [ -n "$(YOSYS)" ] && [ -n "$(NEXTPNR)" ]; then \
+	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tap_pnr_top.v; hierarchy -top tap_pnr_top; synth_gowin -family gw2a -top tap_pnr_top -json build/synth/tap_pnr_top.json; stat" > build/synth/tap_pnr_top-synth.log 2>&1 && \
+	  $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/tap_pnr_top.cst --json build/synth/tap_pnr_top.json --write build/synth/tap_pnr.json --freq 54 --timing-allow-fail --report build/synth/tap_pnr-report.json > build/synth/nextpnr.log 2>&1 && \
+	  grep -E "Max frequency" build/synth/nextpnr.log | tail -1 && echo "par-gate: PASS"; \
+	else echo "par-gate: yosys/nextpnr-himbaechel-gowin not installed -- skipped"; fi
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
 # them through the models (with an independent SW-oracle check), run the

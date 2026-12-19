@@ -605,3 +605,14 @@ fixed), and the Yosys `synth_gowin -family gw2a` probe
 (1,396 LUT without ALU) against 6 free blocks and 12,176 free LUTs —
 while a single 64-bit-wide ring memory would have mapped to 62k FFs,
 which drove the two-32-bit-memory split.
+
+**Phase 4 (A2-1886):** the open-source flow was completed end to end:
+`nextpnr-himbaechel-gowin` 0.9-3 (+ the GW2A-18C chipdb) places and
+routes `rtl/tap_pnr_top.v` for `GW2A-LV18QN88C8/I7` at **156.18 MHz**
+against the 54 MHz `clk_logic` constraint (BSRAM 4/46, DFF 404, LUT4
+874), and `gowin_pack` emits a 6.9 MB `.fs` (never flashed). The
+synthesis is guarded by `make synth-gate` (BSRAM ≤ 4, LUT ≤ 2000, DFF ≤
+1200, BSRAM inferred) with a parser selftest in `make test`, and
+`make par-gate` re-runs the P&R probe. `a2tapctl` was packaged and
+smoke-booted once under MAME on a stock slot 4: it fails closed with
+`no A2FPGA tap card (id != 0x54)` and `rc=4` (0 leftover containers).

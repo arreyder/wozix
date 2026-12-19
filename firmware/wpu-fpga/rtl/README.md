@@ -23,6 +23,10 @@ rtl/a2fpga_tap_mmio.v         slot-register wrapper around the tap
                               drain registers, ARM/RESET/sticky-clear,
                               BRAM-latency drain pipeline
 rtl/tb_a2fpga_tap_mmio.v      C-vs-RTL vector replay for the wrapper
+rtl/tap_pnr_top.v             P&R/timing probe top (A2-1886): the
+                              wrapper driven by an internal LFSR with
+                              only clk/reset/4 status pins
+rtl/tap_pnr_top.cst           probe pin constraints (card clk=4, S1=88)
 ```
 
 The passive-tap golden vectors are emitted by the host model
@@ -38,7 +42,10 @@ Verilog bench can parse them with `%d`.
 The guest CLI `guest/a2tapctl.c` (A2-1872) is built on the guest helper
 and compile-checked for 65C02 by `rtl-check`; `docs/hardware/wpu/
 a2fpga-passive-tap-synth.md` records the Yosys `synth_gowin -family
-gw2a` fit probe (4 BSRAM blocks at the default `RING_AW=10`).
+gw2a` fit probe (4 BSRAM blocks at the default `RING_AW=10`) and the
+A2-1886 `nextpnr-himbaechel-gowin` P&R/timing result (156 MHz vs the
+54 MHz logic clock). `make synth-gate` and `make par-gate` re-run the
+two gates; `test/check_synth_stat.py --selftest` runs in `make test`.
 
 ## Contract owned by `a2fpga_regs.v`
 

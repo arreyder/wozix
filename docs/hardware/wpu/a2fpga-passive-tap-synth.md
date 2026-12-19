@@ -1,10 +1,11 @@
 # A2FPGA Passive Tap — GW2AR-18 Synthesis & Resource-Fit Probe (A2-1872, GitHub #18 Phase 3)
 
-Status: **SYNTH** (real open-source synthesis: Yosys `synth_gowin
--family gw2a`) plus **RTL-sim** lint. **No P&R, no timing, no
-bitstream, no PHYSICAL.** `A2F_BUDGET_VERIFIED` stays **0** because no
-vendor placed-and-routed result exists; the numbers below are
-synthesis cell counts, not a fit report.
+Status: **SYNTH + P&R/TIMING** (real open-source flow: Yosys
+`synth_gowin -family gw2a` + `nextpnr-himbaechel-gowin` 0.9-3 with the
+GW2A-18C chipdb) plus **RTL-sim** lint. **No vendor P&R, no flash, no
+PHYSICAL.** `A2F_BUDGET_VERIFIED` stays **0** (it guards the v0.1
+budget block, whose 64 KiB ring is infeasible); the open-source fit
+baseline is recorded below and in `A2F_TAP_PAR_VERIFIED`.
 
 ## 1. Toolchain probe (2026-12-19)
 
@@ -13,8 +14,9 @@ synthesis cell counts, not a fit report.
 | **Yosys 0.52** | **installed during A2-1872** (`apt-get install yosys`) | `synth_gowin -family gw2a` cell mapping + `stat` |
 | **Verilator 5.032** | **installed during A2-1872** | strict `--lint-only -Wall` (clean, 0 warnings) |
 | Icarus Verilog 12.0 | installed (A2-1862) | RTL testbenches (`make rtl-check`) |
-| Gowin EDA (`gw_sh`) | absent | the only supported bitstream flow for the A2N20v2; required for P&R/timing |
-| `nextpnr-himbaechel` 0.9-3 | apt candidate, not installed | open P&R research path; needs an Apicula chipdb + pin constraints |
+| Gowin EDA (`gw_sh`) | absent | the vendor bitstream flow for the A2N20v2; not required for the open-source fit below |
+| **nextpnr-himbaechel-gowin 0.9-3** | **installed during A2-1886** (+ `nextpnr-himbaechel-gowin-chipdb` with `chipdb-GW2A-18C.bin`) | open P&R + timing for GW2A-18C |
+| **gowin_pack (apycula 0.29)** | **installed during A2-1886** | packs the routed JSON into a `.fs` bitstream (never flashed) |
 
 Commands (from `firmware/wpu-fpga/`):
 
@@ -69,12 +71,65 @@ as the A2-1871 packing study predicted.
   lint warnings were cleaned up. `verilator --lint-only -Wall` is now
   **clean (0 warnings)**.
 
-## 4. What this does and does not prove
+## 4. P&R and timing (A2-1886, nextpnr-himbaechel-gowin)
+
+Because the wrapper's ~110 I/O bits are internal nets behind the
+a2bridge CPLD on the real card (and the QN88 package cannot expose them
+anyway), the P&R probe uses `rtl/tap_pnr_top.v`: it instantiates
+`a2fpga_tap_mmio` (RING_AW=10) and drives the slot window, sensed bus
+pins and filter configuration from an internal LFSR, folding the live
+status/readback logic into 4 output pins so nothing is pruned. Only
+`clk`, `reset_n` and `status_out[3:0]` are package pins
+(`rtl/tap_pnr_top.cst`, card pins clk=4/S1=88 + spare pins).
+
+```sh
+yosys -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v \
+          rtl/tap_pnr_top.v; hierarchy -top tap_pnr_top; \
+          synth_gowin -family gw2a -top tap_pnr_top \
+          -json build/synth/tap_pnr_top.json; stat"
+nextpnr-himbaechel-gowin --device GW2A-LV18QN88C8/I7 \
+    --vopt family=GW2A-18C --vopt cst=rtl/tap_pnr_top.cst \
+    --json build/synth/tap_pnr_top.json --write build/synth/tap_pnr.json \
+    --freq 54 --timing-allow-fail --report build/synth/tap_pnr-report.json
+gowin_pack -d GW2A-18C -o build/synth/tap_pnr.fs build/synth/tap_pnr.json
+```
+
+| Result | Value |
+|---|---|
+| **Fmax (`u_tap.clk`)** | **156.18 MHz** achieved vs **54 MHz** constraint (`clk_logic` domain) — PASS, 2.9x margin |
+| Critical path | 6.40 ns (3.29 ns logic + 3.11 ns routing), ending at a `ring_head` DFFRE CE |
+| Utilization | BSRAM **4/46**, DFF 404/15,552, LUT4 874/20,736, ALU 252, IOB 6/384, rPLL 0/2, BUFG 1/24 |
+| Bitstream | `build/synth/tap_pnr.fs`, 6.9 MB, sha256 `5fc62f7c467ae77397075d5a395dd331db62bb6a0c13f54f133ab5ba23985f54` (packed, **never flashed**) |
+
+The 54 MHz target is the A2FPGA `clk_logic` domain (27 MHz input × 2);
+the 1 MHz-class 65C02 bus is sampled by the existing timing core, so
+the achieved Fmax leaves the full bus-cycle budget untouched. This is
+an **open-source mapping** of the probe top, not the vendor bitstream;
+a production flash still requires Gowin EDA (or an owner-authorized
+Apicula/nextpnr release process) and the card-level pin constraints.
+
+## 5. Regression gates (A2-1886)
+
+- `make -C firmware/wpu-fpga synth-gate` re-runs `synth_gowin` and
+  fails if BSRAM > 4, LUT1-4 > 2000, DFF > 1200 or BSRAM is not
+  inferred (`test/check_synth_stat.py`; measured default:
+  `bsram=4/4 lut=837/2000 dff=446/1200`). It skips cleanly when yosys
+  is absent.
+- The parser/verdict **selftest** (`check_synth_stat.py --selftest`,
+  5 cases) runs inside `make test` and needs no synthesis tool.
+- `make -C firmware/wpu-fpga par-gate` re-runs the P&R probe and prints
+  the achieved Fmax; it skips cleanly when nextpnr is absent.
+
+## 6. What this does and does not prove
 
 - **Proves:** the RTL maps to a small LUT/FF/BSRAM footprint that fits
   the measured free resources of the production GW2AR-18, with the ring
   consuming exactly the 4 BSRAM blocks the host model budgets.
-- **Does not prove:** timing closure (no SDC-driven P&R), placement,
-  power, or that the vendor flow produces the same mapping. A real
-  bitstream still requires Gowin EDA (or a validated Apicula/nextpnr
-  flow) and an owner-authorized synthesis/P&R assignment.
+- **Proves:** the tap logic (filter/ring/counters/drain) synthesizes to
+  4 BSRAM blocks and places/routes on the GW2A-18C chipdb at
+  **156 MHz** against the 54 MHz logic clock, with the ring consuming
+  exactly the 4 blocks the host model budgets.
+- **Does not prove:** vendor-flow equivalence, card-level pin/timing
+  closure, power, or that the packed `.fs` boots real silicon. A
+  production flash still requires Gowin EDA (or an owner-authorized
+  Apicula/nextpnr release process) and the card-level constraints.
