@@ -67,6 +67,10 @@ build/wpu-bench-asan: $(BENCH_SRC) $(SRC) include/wpu_mod.h include/wpu_refmod.h
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(SRC) $(BENCH_SRC)
 
+build/wpu-bridge-bench: test/bench_bridge_3way.c $(SRC) $(BRIDGE_SRC) $(BRIDGE_HDRS) include/wpu_refmod.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(BRIDGE_SRC) test/bench_bridge_3way.c
+
 build/test_bridge_plain: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC)
