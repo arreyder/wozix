@@ -153,40 +153,6 @@ fn ahp_probe_all(root: &Path, files: &[crate::pin_tree::PinFile]) -> bool {
         })
 }
 
-/// llvm-mos-repaired bin dir (for `mos-common-clang`): the shared
-/// helper first, then the canonical integ install.
-fn ahp_llvm_mos_bin() -> Result<PathBuf, String> {
-    if let Ok(d) = crate::diff::llvm_mos_bin() {
-        if d.join("mos-common-clang").exists() {
-            return Ok(d);
-        }
-    }
-    let root = crate::driver::root();
-    if let Some(apple) = root.parent().and_then(|p| p.parent()) {
-        let d = apple.join("wozix/toolchains/.install/llvm-mos-repaired/bin");
-        if d.join("mos-common-clang").exists() {
-            return Ok(d);
-        }
-    }
-    Err("mos-common-clang not found (set A2_LLVM_MOS_BIN)".to_string())
-}
-
-/// cc65 bin dir (for `ca65`/`ld65`): the shared helper first, then the
-/// canonical integ install.
-fn ahp_cc65_bin() -> Result<PathBuf, String> {
-    if let Ok(d) = crate::bank1::cc65_bin() {
-        return Ok(d);
-    }
-    let root = crate::driver::root();
-    if let Some(apple) = root.parent().and_then(|p| p.parent()) {
-        let d = apple.join("wozix/toolchains/.install/cc65/bin");
-        if d.join("ca65").exists() && d.join("ld65").exists() {
-            return Ok(d);
-        }
-    }
-    Err("ca65/ld65 not found (set A2_CC65_BIN)".to_string())
-}
-
 fn ahp_run(cmd: &mut Command, what: &str) -> Result<(), String> {
     let out = cmd.output().map_err(|e| format!("{what}: spawn: {e}"))?;
     if out.status.success() {
@@ -203,7 +169,7 @@ fn ahp_run(cmd: &mut Command, what: &str) -> Result<(), String> {
 /// Rebuild `a2bench.res` from the materialized tracked sources with
 /// the pinned Makefile recipe (A2-1356 `Makefile`, `a2bench.res` rule).
 fn ahp_build_res(tree: &Path, out: &Path) -> Result<(), String> {
-    let clang = ahp_llvm_mos_bin()?.join("mos-common-clang");
+    let clang = crate::driver::llvm_mos_bin()?.join("mos-common-clang");
     let mut c = Command::new(&clang);
     c.current_dir(tree)
         .env("SOURCE_DATE_EPOCH", "1767225600")
@@ -221,7 +187,7 @@ fn ahp_build_res(tree: &Path, out: &Path) -> Result<(), String> {
 /// Rebuild `a2flash.bin` from the materialized tracked sources
 /// (`scripts/build-a2flash.sh` recipe at A2-1356, cc65 only).
 fn ahp_build_bin(tree: &Path, out: &Path) -> Result<(), String> {
-    let bin = ahp_cc65_bin()?;
+    let bin = crate::driver::cc65_bin()?;
     let obj = out.with_extension("rebuild.o");
     let mut ca = Command::new(bin.join("ca65"));
     ca.current_dir(tree)
@@ -237,36 +203,6 @@ fn ahp_build_bin(tree: &Path, out: &Path) -> Result<(), String> {
     let r = ahp_run(&mut ld, "a2flash.bin rebuild (ld65)");
     let _ = std::fs::remove_file(&obj);
     r
-}
-
-/// Ensure one built artifact under `tree/build/...` exists with its
-/// pinned SHA-256, rebuilding deterministically when absent/stale.
-/// The rebuild lands in a pid-unique temp file and is rename-published
-/// only after its SHA matches the pin (fail closed otherwise).
-fn ahp_ensure_artifact(
-    tree: &Path,
-    rel: &str,
-    want_sha: &str,
-    build: fn(&Path, &Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let dst = tree.join(rel);
-    let have = |p: &Path| crate::sha256::sha256_hex(&std::fs::read(p).unwrap_or_default()) == want_sha;
-    if have(&dst) {
-        return Ok(());
-    }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = dst.with_extension(format!("rebuild{}-{}.tmp", std::process::id(), want_sha.len()));
-    let _ = std::fs::remove_file(&tmp);
-    build(tree, &tmp)?;
-    if !have(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "rebuild of {rel} does not match its pin {want_sha} (toolchain or sources drifted)"
-        ));
-    }
-    std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())
 }
 
 fn resolve_ahp_tree() -> Result<PathBuf, String> {
@@ -292,8 +228,8 @@ fn resolve_ahp_tree() -> Result<PathBuf, String> {
     // rebuild the two untracked artifacts deterministically in-test
     // and verify every pin before publishing the tree.
     let dir = crate::pin_tree::materialize_from_git(AHP_REV, AHP_TRACKED_FILES)?;
-    ahp_ensure_artifact(&dir, "build/a2pxe/a2bench.res", AHP_RES_SHA, ahp_build_res)?;
-    ahp_ensure_artifact(&dir, "build/a2flash/a2flash.bin", AHP_BIN_SHA, ahp_build_bin)?;
+    crate::pin_tree::ensure_built_artifact(&dir, "build/a2pxe/a2bench.res", AHP_RES_SHA, ahp_build_res)?;
+    crate::pin_tree::ensure_built_artifact(&dir, "build/a2flash/a2flash.bin", AHP_BIN_SHA, ahp_build_bin)?;
     if !ahp_probe_all(&dir, &all) {
         return Err("materialized a2-1356 tree failed pin verification".to_string());
     }

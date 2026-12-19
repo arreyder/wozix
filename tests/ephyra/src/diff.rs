@@ -67,29 +67,9 @@ int main(void) {
 }
 "#;
 
+/// Delegates to the shared resolver (`driver::llvm_mos_bin`, A2-1910).
 pub(crate) fn llvm_mos_bin() -> Result<PathBuf, String> {
-    if let Ok(v) = std::env::var("A2_LLVM_MOS_BIN") {
-        let d = PathBuf::from(v);
-        if d.join("mos-sim-clang").exists() {
-            return Ok(d);
-        }
-        return Err(format!("A2_LLVM_MOS_BIN={} has no mos-sim-clang", d.display()));
-    }
-    let r = root();
-    let mut cands = vec![r.join("toolchains/.install/llvm-mos-repaired/bin")];
-    if let Some(p) = r.parent() {
-        cands.push(p.join("a2-1085/toolchains/.install/llvm-mos-repaired/bin"));
-        cands.push(p.join("a2-1065/toolchains/.install/llvm-mos-repaired/bin"));
-    }
-    for c in &cands {
-        if c.join("mos-sim-clang").exists() {
-            return Ok(c.clone());
-        }
-    }
-    Err(format!(
-        "mos-sim-clang not found in any of {} (set A2_LLVM_MOS_BIN)",
-        cands.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
+    crate::driver::llvm_mos_bin()
 }
 
 fn mos_sim_bin() -> String {

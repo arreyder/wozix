@@ -91,34 +91,10 @@ pub fn bank1_artifacts() -> Result<Bank1Artifacts, String> {
     Ok(a)
 }
 
-/// cc65 bin directory holding `ca65`/`ld65`: `$A2_CC65_BIN`, then this
-/// worktree's or the sibling `a2-1085`/`a2-1065` toolchain installs.
+/// cc65 bin directory holding `ca65`/`ld65`: delegates to the shared
+/// resolver (`driver::cc65_bin`, A2-1910).
 pub fn cc65_bin() -> Result<PathBuf, String> {
-    if let Ok(v) = std::env::var("A2_CC65_BIN") {
-        let d = PathBuf::from(v);
-        if d.join("ca65").exists() {
-            return Ok(d);
-        }
-        return Err(format!("A2_CC65_BIN={} has no ca65", d.display()));
-    }
-    let r = root();
-    let mut cands = vec![r.join("toolchains/.install/cc65/bin")];
-    if let Some(p) = r.parent() {
-        cands.push(p.join("a2-1085/toolchains/.install/cc65/bin"));
-        cands.push(p.join("a2-1065/toolchains/.install/cc65/bin"));
-    }
-    if let Ok(v) = std::env::var("PATH") {
-        let _ = v; // ca65 is not expected on PATH; toolchain dirs above are authoritative
-    }
-    for c in &cands {
-        if c.join("ca65").exists() && c.join("ld65").exists() {
-            return Ok(c.clone());
-        }
-    }
-    Err(format!(
-        "ca65/ld65 not found in any of {} (set A2_CC65_BIN)",
-        cands.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
+    crate::driver::cc65_bin()
 }
 
 const B1_SYMBOLS: &[&str] = &[

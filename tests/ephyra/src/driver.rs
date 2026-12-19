@@ -42,6 +42,69 @@ pub(crate) fn root() -> PathBuf {
     p.canonicalize().unwrap_or(p)
 }
 
+/// Shared cc65 bin resolution (A2-1910): `$A2_CC65_BIN`, then this
+/// worktree's, the sibling `a2-1085`/`a2-1065`, and finally the
+/// canonical integ installs (read-only candidates).
+pub fn cc65_bin() -> Result<PathBuf, String> {
+    if let Ok(v) = std::env::var("A2_CC65_BIN") {
+        let d = PathBuf::from(v);
+        if d.join("ca65").exists() {
+            return Ok(d);
+        }
+        return Err(format!("A2_CC65_BIN={} has no ca65", d.display()));
+    }
+    let r = root();
+    let mut cands = vec![r.join("toolchains/.install/cc65/bin")];
+    if let Some(p) = r.parent() {
+        cands.push(p.join("a2-1085/toolchains/.install/cc65/bin"));
+        cands.push(p.join("a2-1065/toolchains/.install/cc65/bin"));
+        if let Some(apple) = p.parent() {
+            cands.push(apple.join("wozix/toolchains/.install/cc65/bin"));
+        }
+    }
+    for c in &cands {
+        if c.join("ca65").exists() && c.join("ld65").exists() {
+            return Ok(c.clone());
+        }
+    }
+    Err(format!(
+        "ca65/ld65 not found in any of {} (set A2_CC65_BIN)",
+        cands.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// Shared llvm-mos-repaired bin resolution (A2-1910):
+/// `$A2_LLVM_MOS_BIN`, then this worktree's, the sibling
+/// `a2-1085`/`a2-1065`, and finally the canonical integ installs
+/// (read-only candidates).
+pub fn llvm_mos_bin() -> Result<PathBuf, String> {
+    if let Ok(v) = std::env::var("A2_LLVM_MOS_BIN") {
+        let d = PathBuf::from(v);
+        if d.join("mos-sim-clang").exists() {
+            return Ok(d);
+        }
+        return Err(format!("A2_LLVM_MOS_BIN={} has no mos-sim-clang", d.display()));
+    }
+    let r = root();
+    let mut cands = vec![r.join("toolchains/.install/llvm-mos-repaired/bin")];
+    if let Some(p) = r.parent() {
+        cands.push(p.join("a2-1085/toolchains/.install/llvm-mos-repaired/bin"));
+        cands.push(p.join("a2-1065/toolchains/.install/llvm-mos-repaired/bin"));
+        if let Some(apple) = p.parent() {
+            cands.push(apple.join("wozix/toolchains/.install/llvm-mos-repaired/bin"));
+        }
+    }
+    for c in &cands {
+        if c.join("mos-sim-clang").exists() {
+            return Ok(c.clone());
+        }
+    }
+    Err(format!(
+        "mos-sim-clang not found in any of {} (set A2_LLVM_MOS_BIN)",
+        cands.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ")
+    ))
+}
+
 fn pick(env: &str, candidates: &[PathBuf]) -> PathBuf {
     if let Ok(v) = std::env::var(env) {
         return PathBuf::from(v);

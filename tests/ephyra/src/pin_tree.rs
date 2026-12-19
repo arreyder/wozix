@@ -287,6 +287,46 @@ pub fn resolve_pinned_tree_forced(
         .map_err(|e| format!("forced git-object fallback for {}; {e}", probe.rel))
 }
 
+/// Ensure one built (untracked) artifact at `tree/rel` exists with
+/// its pinned SHA-256, rebuilding deterministically via `build` when
+/// absent or stale (A2-1910; promoted from ROCK-67 `a2hud_progress`).
+/// The rebuild lands in a pid-unique temp file in the destination
+/// directory and is rename-published only after its SHA-256 matches
+/// `want_sha`; a mismatch fails closed (toolchain or sources drifted)
+/// and the temp file is removed. An already-correct artifact is left
+/// untouched, so a cached materialization is reused across runs.
+pub fn ensure_built_artifact(
+    tree: &Path,
+    rel: &str,
+    want_sha: &str,
+    build: fn(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    fn sha_ok(p: &Path, want: &str) -> bool {
+        crate::sha256::sha256_hex(&std::fs::read(p).unwrap_or_default()) == want
+    }
+    let dst = tree.join(rel);
+    if sha_ok(&dst, want_sha) {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = dst.with_extension(format!("rebuild{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let built = build(tree, &tmp);
+    if let Err(e) = built {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if !sha_ok(&tmp, want_sha) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "rebuild of {rel} does not match its pin {want_sha} (toolchain or sources drifted)"
+        ));
+    }
+    std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
