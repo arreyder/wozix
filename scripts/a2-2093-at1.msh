@@ -1,0 +1,19 @@
+# A2-2093: ROCK Bridge Acceptance Test #1, guest side.
+# Staged at /root/at1.msh by scripts/test-a2-2093-rock-bridge-at1.sh and run
+# as `msh /root/at1.msh`; the host reads /root/at1.log back off the card copy.
+#
+# Only the unmodified /bin/wpuctl is used:
+#   status  proves the slot-6 mock card answers (board/abi/caps)
+#   run     loads crc32.wpu, executes it on "123456789", unloads it again
+#   list    the module table is empty afterwards -- the unload really happened
+#
+# The shell's `>` writes maux text (bit 7 set), so the host decodes the log.
+echo AT1-BEGIN > /root/at1.log
+wpuctl --slot 6 status >> /root/at1.log 2>&1
+echo AT1-STATUS-RC=$? >> /root/at1.log
+wpuctl --slot 6 run /root/crc32.wpu --hex 313233343536373839 >> /root/at1.log 2>&1
+echo AT1-RUN-RC=$? >> /root/at1.log
+wpuctl --slot 6 list >> /root/at1.log 2>&1
+echo AT1-LIST-RC=$? >> /root/at1.log
+echo AT1-END >> /root/at1.log
+sync

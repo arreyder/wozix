@@ -52,6 +52,9 @@
 --   A2_MARK         hex address of the timing-mark byte (default 037C). Every
 --                   non-zero write is timestamped with emulated time, giving
 --                   exact per-region timings without on-target timers.
+--   A2_HARNESS_EXTRA path of one more Lua script loaded at startup, next to
+--                   the harness (e.g. emulator/mame/wpuhil.lua for a slot-6
+--                   WPU HIL run).  Unset or empty: nothing changes.
 --
 -- Outputs in A2_OUT:
 --   result.json   frame counts, mailbox bytes, 40-col text lines, soft switches
@@ -117,6 +120,12 @@ local cpu_clock = tonumber(os.getenv("A2_CPU_CLOCK") or "1021800")
 
 local machine = manager.machine
 local cpu = machine.devices[":maincpu"]
+
+-- A2-2093: an opt-in extra autoboot script, so a run can add machine taps
+-- (the WPU HIL slot tap) without a second harness.  Loaded once, right here,
+-- before any frame callback can fire.
+local extra_script = os.getenv("A2_HARNESS_EXTRA")
+if extra_script and extra_script ~= "" then dofile(extra_script) end
 local mem = cpu.spaces["program"]
 local function stage_nmos(path, address, limit)
   assert(machine.system.name == "apple2e", "NMOS fixture requires the apple2e driver")
