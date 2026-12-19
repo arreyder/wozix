@@ -65,11 +65,26 @@ WORKLOAD_SRCS = $(wildcard $(RT_DIR)/workloads/*.wpuasm)
 WORKLOAD_IMGS = $(patsubst $(RT_DIR)/workloads/%.wpuasm,$(BUILD)/workloads/%.wpu,$(WORKLOAD_SRCS))
 WASM = ../../tools/wpuasm.py
 
+# A2-1865: RP2350 (Cortex-M33) cross-compile pipeline.  Every
+# hardware-independent object that `make test` covers on the host is also
+# compiled for the target with the strict warning set, partial-linked, and
+# sized.  The full SDK/.uf2 link stays behind `make pico` and keeps the
+# explicit WPU-PICO-SKIP verdict until PICO_SDK_PATH is provisioned.
+CROSS_CC   ?= arm-none-eabi-gcc
+CROSS_SIZE ?= arm-none-eabi-size
+CROSS_DIR   = $(BUILD)/cross
+CROSS_CFLAGS = -mcpu=cortex-m33 -mthumb -Os -std=c11 -Wall -Wextra -Werror \
+               -pedantic -ffunction-sections -fdata-sections -DWPU_RP2350 \
+               -I$(INCDIR) -I$(FPGA_DIR)/include -I$(RT_DIR)/include
+CROSS_FIRMWARE_SRCS = $(SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
+                      wpu_firmware.c $(FPGA_SRC) $(RT_DIR)/src/wpu_verify.c \
+                      $(RT_DIR)/src/wpu_vm.c $(RT_DIR)/src/wpu_rp2350_bridge.c
+
 # A2-1824: shared $C0nX profile decoder test (includes both maps + SDK).
 PROF_SRC = wpu_mmio.c test/test_wpu_profile.c
 PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
-.PHONY: all test test-plain test-sanitize pico pico-check clean
+.PHONY: all test test-plain test-sanitize pico pico-check crosscheck clean
 
 all: $(LIB) $(TRACE_OBJ)
 
@@ -178,6 +193,29 @@ ifeq ($(strip $(PICO_SDK_PATH)),)
 else
 	@echo "pico-check: PICO_SDK_PATH is set; the cross-build is required"
 endif
+
+# A2-1865: cross-compile every hardware-independent RP2350 source for
+# Cortex-M33 (-Os), partial-link the objects (no SDK needed for this step),
+# and report the exact .text/.rodata/.bss footprint.  `make pico` remains
+# the only path to a .uf2 and prints WPU-PICO-SKIP without the SDK.
+crosscheck:
+	@command -v $(CROSS_CC) >/dev/null 2>&1 || { \
+	    echo "crosscheck: $(CROSS_CC) not found (install gcc-arm-none-eabi)"; exit 2; }
+	@mkdir -p $(CROSS_DIR)
+	@n=0; objs=""; \
+	for s in $(CROSS_FIRMWARE_SRCS); do \
+	    o=$(CROSS_DIR)/$$(basename $$s .c).o; \
+	    $(CROSS_CC) $(CROSS_CFLAGS) -c $$s -o $$o || exit 1; \
+	    objs="$$objs $$o"; n=$$((n+1)); \
+	done; \
+	$(CROSS_CC) -mcpu=cortex-m33 -mthumb -nostdlib -r -o $(CROSS_DIR)/libwpu-rp2350.o $$objs || exit 1; \
+	echo "crosscheck: $$n objects compiled, 0 warnings (-mcpu=cortex-m33 -mthumb -Os)"; \
+	$(CROSS_SIZE) -A $(CROSS_DIR)/libwpu-rp2350.o > $(CROSS_DIR)/sizes.txt; \
+	if [ -z "$(PICO_SDK_PATH)" ]; then \
+	    echo "WPU-PICO-SKIP: full .uf2 link not qualified (PICO_SDK_PATH is not set); crosscheck sizes above"; \
+	else \
+	    echo "crosscheck: PICO_SDK_PATH set; run 'make pico' for the .uf2 link"; \
+	fi
 
 clean:
 	rm -rf $(BUILD)

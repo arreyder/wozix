@@ -16,13 +16,52 @@ contract, the wire/register ABI, and what remains bench work.
 ```
 make            # build/libwpu.a
 make test       # plain + ASan/UBSan runs (sanitizers skipped if unsupported)
+make crosscheck # Cortex-M33 cross-compile of every hardware-independent source
 make pico       # cross-build hook: prints WPU-PICO-SKIP "not qualified" when PICO_SDK_PATH is unset
 make pico-check # same but fails when the SDK is missing (bench/qualification runs)
 ```
 
-`make test` is deterministic: every run reports
-`test_wpu: 2139 checks, 0 failures`, with 0 warnings under
-`-std=c11 -Wall -Wextra -Werror -pedantic`.
+`make test` is deterministic: every run reports `test_wpu: 2139 checks,
+0 failures`, with 0 warnings under `-std=c11 -Wall -Wextra -Werror -pedantic`.
+
+### RP2350 cross-compilation (A2-1865)
+
+`make crosscheck` (or `scripts/check-wpu-cross.sh`, which also asserts the
+`WPU-PICO-SKIP` contract) compiles the core, the MMIO window + firmware glue,
+the trace service and the `wpu-runtime` verifier/VM/bridge with
+`arm-none-eabi-gcc -mcpu=cortex-m33 -mthumb -Os` under the host-strict warning
+set, partial-links them with `-nostdlib -r`, and reports the exact footprint.
+Measured on GCC 14.2.1 (2026-12-19): **13 objects, 0 warnings,
+`.text=12,126 .rodata=780 .bss=32` (sum 12,938 B)** for the RP2350 image
+minus the SDK/startup. `make pico` still prints
+`WPU-PICO-SKIP: full .uf2 link not qualified` and stays green without the SDK;
+`make pico-check` fails loudly for qualification runs.
+
+Pinned standalone Pico 2 WH recipe (first build is an owner-present bench
+bring-up step; nothing here is flashed by automation):
+
+```sh
+# 1. pinned SDK (2.1.1, RP2350/Pico 2 support; clone with submodules)
+git clone --branch 2.1.1 --recurse-submodules \
+    https://github.com/raspberrypi/pico-sdk.git ~/pico-sdk/2.1.1
+git -C ~/pico-sdk/2.1.1 describe --tags        # must print 2.1.1
+export PICO_SDK_PATH=~/pico-sdk/2.1.1
+
+# 2. cross-build the firmware (WPU_PICO_USB_STDIO=ON for Pico 2 WH USB CDC)
+cmake -S firmware/wpu-rp2350/pico -B build/pico-rp2350 \
+      -DPICO_BOARD=pico2 -DWPU_PICO_USB_STDIO=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/pico-rp2350 --parallel
+ls -l build/pico-rp2350/wpu-rp2350-firmware.uf2
+
+# 3. flash: BOOTSEL, copy the .uf2 (owner-driven; A2Pico2 slot 5 overlay)
+```
+
+Host tools needed: `git`, `python3`, `cmake >= 3.13`, `arm-none-eabi-gcc`
+(`gcc-arm-none-eabi`), optionally `ninja`/`picotool` (the SDK builds
+`picotool` itself). The firmware links the module runtime
+(`wpu-runtime/src/{wpu_verify,wpu_vm,wpu_rp2350_bridge}.c`); the slot bus
+decoder remains bench bring-up work, so the image answers nothing on the
+wire until the GPIO map is probed.
 
 ## Layout
 

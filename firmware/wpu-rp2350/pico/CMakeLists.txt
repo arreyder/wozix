@@ -24,6 +24,11 @@ endif()
 
 set(PICO_BOARD pico2 CACHE STRING "Board type (RP2350)")
 
+# A2-1865: route stdio over the Pico 2 WH USB CDC for standalone bring-up.
+# OFF keeps the default UART stdio (bench slot decode first).
+set(WPU_PICO_USB_STDIO OFF CACHE BOOL
+    "Enable USB CDC stdio on the Pico 2 WH dev target (A2-1865)")
+
 include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
 project(wpu_rp2350 C CXX ASM)
 
@@ -35,12 +40,19 @@ add_executable(wpu-rp2350-firmware
     ../src/wpu_proto.c
     ../src/wpu_board_a2pico2.c
     ../src/wpu_board_cogs.c
+    # A2-1865: the module runtime (wpu_mod_v1 verifier/VM) and the RP2350
+    # LOAD/EXEC bridge ship in the firmware image.
+    ../../wpu-runtime/src/wpu_verify.c
+    ../../wpu-runtime/src/wpu_vm.c
+    ../../wpu-runtime/src/wpu_rp2350_bridge.c
 )
-target_include_directories(wpu-rp2350-firmware PRIVATE ../include)
+target_include_directories(wpu-rp2350-firmware PRIVATE
+    ../include
+    ../../wpu-runtime/include)
 target_link_libraries(wpu-rp2350-firmware PRIVATE pico_stdlib)
 
 # The slot bus decoder is bench bring-up work: it feeds wpu_proto_feed() from
 # PIO/DMA once the GPIO map is probed.  Until then the firmware only answers
 # nothing on the wire, by construction.
-pico_enable_stdio_usb(wpu-rp2350-firmware 0)
+pico_enable_stdio_usb(wpu-rp2350-firmware ${WPU_PICO_USB_STDIO})
 pico_enable_stdio_uart(wpu-rp2350-firmware 1)
