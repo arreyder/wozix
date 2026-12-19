@@ -300,10 +300,11 @@ def shell_checks(tmp):
     # No seed script anywhere: refuse with a clear error, no side effects
     empty = tmp / "empty-cwd"
     empty.mkdir()
-    r = run(["env", "A2_SEED_SCRIPT=", "sh", TOOLS / "a2-seed-worktree",
+    r = run(["env", "A2_SEED_SCRIPT=", f"A2_SEED_MAIN={tmp / 'no-such-main'}",
+             "sh", TOOLS / "a2-seed-worktree",
              str(tmp / "no-such-target")], cwd=empty)
-    ok = r.returncode != 0 and "no scripts/seed-worktree.sh found" in (
-        r.stdout + r.stderr)
+    ok = (r.returncode != 0 and "no scripts/seed-worktree.sh found" in (
+        r.stdout + r.stderr) and not (tmp / "no-such-target").exists())
     check("a2-seed-worktree refuses when unresolved", ok,
           (r.stdout + r.stderr).strip()[:80])
 
