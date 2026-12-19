@@ -23,6 +23,8 @@ Legs (every number is reproduced from sources in this tree):
              atomically, loads the reducer and byte-scanner, probes the
              output ceiling and fails closed on unload -- plain and under
              ASan/UBSan, byte-identical transcripts.
+             With `--device PATH` the same client drives real hardware
+             (/dev/ttyACM*) and the leg is tagged PHYSICAL.
   5. BUILD   CROSS-BUILD: `.uf2` OFF vs ON (WPU_GH20_PREDICT) sizes plus
              the linked-ELF a2stack margins (Pico SDK 2.1.1; an unset
              PICO_SDK_PATH is the explicit WPU-PICO-SKIP verdict).
@@ -54,6 +56,7 @@ TAG_MODEL = "MODEL"
 TAG_HOST = "HOST"
 TAG_EMU = "EMU(a2emu65)"
 TAG_CROSS = "CROSS-BUILD"
+TAG_PHYS = "PHYSICAL"
 
 # --- WSP wire constants (must match firmware/wpu-rp2350/include/wpu_abi.h) --
 MAGIC0, MAGIC1, WIRE_VERSION = 0x57, 0x50, 0x01
@@ -530,34 +533,43 @@ def list_modules(cli):
     return mods
 
 
-def run_swap_choreography(daemon, work, tag):
-    """Drive the whole module swap sequence; returns the transcript."""
+def run_swap_choreography(daemon, work, tag, device=None):
+    """Drive the whole module swap sequence; returns the transcript.
+
+    With `device` set the client talks to that already-open character device
+    (a real /dev/ttyACM* or a mock PTY slave) instead of launching the PTY
+    twin; there is no daemon stdout on that path, so the CDC counters come
+    back empty and the caller tags the leg PHYSICAL.
+    """
     mods_dir = work / "modules"
     mods_dir.mkdir(parents=True, exist_ok=True)
     run([daemon, "emit-modules", mods_dir])
     images = {p.stem: p.read_bytes() for p in sorted(mods_dir.glob("*.wpu"))}
 
-    env = {**os.environ}
-    if tag == "asan":
-        env["ASAN_OPTIONS"] = "detect_leaks=0:halt_on_error=1"
-        env["UBSAN_OPTIONS"] = "halt_on_error=1"
-    proc = subprocess.Popen([str(daemon), "pty", "--seconds", "120"],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, env=env)
-    lines, pty_path = [], None
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        ln = proc.stdout.readline()
-        if not ln:
-            break
-        lines.append(ln.strip())
-        if ln.startswith("PTY "):
-            pty_path = ln.split()[1]
-        if ln.strip() == "READY":
-            break
-    if pty_path is None:
-        proc.kill()
-        raise RuntimeError("daemon did not print a PTY path")
+    proc = None
+    lines, pty_path = [], device
+    if device is None:
+        env = {**os.environ}
+        if tag == "asan":
+            env["ASAN_OPTIONS"] = "detect_leaks=0:halt_on_error=1"
+            env["UBSAN_OPTIONS"] = "halt_on_error=1"
+        proc = subprocess.Popen([str(daemon), "pty", "--seconds", "120"],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True, env=env)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            ln = proc.stdout.readline()
+            if not ln:
+                break
+            lines.append(ln.strip())
+            if ln.startswith("PTY "):
+                pty_path = ln.split()[1]
+            if ln.strip() == "READY":
+                break
+        if pty_path is None:
+            proc.kill()
+            raise RuntimeError("daemon did not print a PTY path")
 
     transcript = []
     try:
@@ -692,13 +704,15 @@ def run_swap_choreography(daemon, work, tag):
             raise RuntimeError("protocol unhealthy after unload-all")
         cli.close()
     finally:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            out_tail, err = proc.communicate(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out_tail, err = proc.communicate()
-        lines.extend(out_tail.splitlines())
+        err = ""
+        if proc is not None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                out_tail, err = proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out_tail, err = proc.communicate()
+            lines.extend(out_tail.splitlines())
     stats = {}
     for ln in lines:
         if ln.startswith("STATS "):
@@ -748,13 +762,19 @@ def leg_swap(work):
 
 
 def leg_swap_device(device, work):
-    """Same choreography against a real /dev/ttyACM* (owner-authorized)."""
+    """Same choreography against a real /dev/ttyACM* (owner-authorized).
+
+    Tagged PHYSICAL: the bytes came from real Pico 2 WH silicon, not from
+    the host PTY twin; CDC counters are unavailable on this path.
+    """
     w = work / "swap-device"
     w.mkdir(parents=True, exist_ok=True)
     daemon = build_daemon(work)
-    out = run_swap_choreography_device(daemon, device, w)
-    return {"tag": TAG_HOST, "mode": "device", "device": device,
-            "digest": out}
+    out = run_swap_choreography(daemon, w, "device", device=device)
+    digest = sha256_text(json.dumps(out, sort_keys=True))
+    return {"tag": TAG_PHYS, "mode": "device", "device": device,
+            "digest": digest, "steps": len(out["steps"]),
+            "caps": out["caps"], "stats": out["stats"]}
 
 
 # ===========================================================================
@@ -869,30 +889,6 @@ def build_daemon_legacy(work):  # pragma: no cover - compatibility helper
     return build_daemon(work)
 
 
-def run_swap_choreography_device(daemon, device, work):
-    """Device mode: the real /dev/ttyACM* is the device; no twin."""
-    mods_dir = work / "modules"
-    mods_dir.mkdir(parents=True, exist_ok=True)
-    run([daemon, "emit-modules", mods_dir])
-    images = {p.stem: p.read_bytes() for p in sorted(mods_dir.glob("*.wpu"))}
-    cli = WspClient(device)
-    try:
-        steps = []
-        steps.append(cli.request(T_PING, b"", T_PING | RSP))
-        caps = cli.request(T_CAPS, b"", T_CAPS | RSP)
-        steps.append(caps)
-        load_module(cli, images["crc32"])
-        r = exec_module(cli, MOD_CRC_ID, b"123456789")
-        if struct.unpack_from("<I", r["payload"], 0)[0] != 0xCBF43926:
-            raise RuntimeError("device crc32 mismatch")
-        steps.append(r)
-        return sha256_text(json.dumps(
-            [{"type": s["type"], "status": s["status"]} for s in steps],
-            sort_keys=True))
-    finally:
-        cli.close()
-
-
 # ===========================================================================
 # Table + main
 # ===========================================================================
@@ -954,15 +950,25 @@ def print_table(rep):
               (r["case"], r["sw_cycles"], r["mmio_cycles"], r["speedup"]))
 
     s = rep["swap"]
-    print("\n[4] live module swap over PTY USB-CDC loopback  [%s]" % s["tag"])
-    print("    %d protocol steps, plain == ASan/UBSan, digest %s" %
-          (s["steps"], s["digest"][:16]))
-    print("    board caps: %s (slot %d)" %
-          (",".join(s["caps"]["caps_bits"]), s["caps"]["slot"]))
-    print("    CDC stats: in=%s out=%s rx_overflow=%s tx_backpressure=%s" %
-          (s["stats"].get("in"), s["stats"].get("out"),
-           s["stats"].get("rx_overflow"),
-           s["stats"].get("tx_backpressure")))
+    if s.get("mode") == "device":
+        print("\n[4] live module swap over the physical /dev/ttyACM* link  "
+              "[%s]" % s["tag"])
+        print("    %d protocol steps, digest %s" %
+              (s["steps"], s["digest"][:16]))
+        print("    board caps: %s (slot %d)" %
+              (",".join(s["caps"]["caps_bits"]), s["caps"]["slot"]))
+        print("    CDC stats: n/a (external device)")
+    else:
+        print("\n[4] live module swap over PTY USB-CDC loopback  [%s]" %
+              s["tag"])
+        print("    %d protocol steps, plain == ASan/UBSan, digest %s" %
+              (s["steps"], s["digest"][:16]))
+        print("    board caps: %s (slot %d)" %
+              (",".join(s["caps"]["caps_bits"]), s["caps"]["slot"]))
+        print("    CDC stats: in=%s out=%s rx_overflow=%s tx_backpressure=%s" %
+              (s["stats"].get("in"), s["stats"].get("out"),
+               s["stats"].get("rx_overflow"),
+               s["stats"].get("tx_backpressure")))
 
     b = rep["build"]
     print("\n[5] firmware images  [%s]" % b["tag"])

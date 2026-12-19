@@ -30,6 +30,7 @@ Every number carries the same strict labels the GH #20 closeout uses:
 | **MODEL** | measured on the reference model / held-out workload model |
 | **EMU(a2emu65)** | executed on the cycle-accurate 65C02 emulator |
 | **CROSS-BUILD** | compiled/linked by `arm-none-eabi-gcc` / the Pico SDK; not executed |
+| **PHYSICAL** | executed against the real Pico 2 WH over `/dev/ttyACM*` (owner-gated; never used by `--check`) |
 
 ## Leg 1 — strategies on the A2-1631 corpus (MODEL)
 
@@ -94,8 +95,9 @@ exposes on `/dev/ttyACM*`):
 The whole choreography is executed twice — plain and under
 `-fsanitize=address,undefined` — and the two transcripts and CDC byte
 counters must be identical (ASan/UBSan clean).  With `--device` the
-client talks to real hardware instead; the owner-gated flashing recipe
-is in `firmware/wpu-rp2350/README.md`.
+client runs the same full choreography against real hardware instead and
+the leg is tagged **PHYSICAL** (no host CDC counters are available there);
+the owner-gated flashing recipe is in `firmware/wpu-rp2350/README.md`.
 
 ## Leg 5 — firmware images (CROSS-BUILD)
 
