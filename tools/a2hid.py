@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""a2hid -- drive a CH9329 USB-HID keyboard module from the host (A2-2035).
+"""a2hid -- drive a CH9329 USB-HID module from the host (A2-2035/A2-2105).
 
     a2hid.py --dry-run "HELLO"
     a2hid.py --device /dev/ttyACM0 --delay-ms 12 "HELLO\r"
     a2hid.py --pty /dev/pts/3 --key ctrl-a --key up
+    a2hid.py --dry-run --mouse-move=10,-5 --mouse-click left --mouse-wheel 1
 
-The CH9329 speaks a small framed serial protocol. Every frame is
-``0x57 0xAB CMD LEN DATA... SUM`` where SUM is the low byte of the sum of
-all preceding bytes. Sending a key is CMD_SEND_KB_GENERAL_DATA (0x02)
-with the 8-byte USB HID boot-keyboard report (modifier, reserved,
-key1..key6). Each key press is always paired with an all-zero release
-report so a key can never stick on the Apple IIe.
+The CH9329 protocol transmission-mode frame is
+``0x57 0xAB ADDR CMD LEN DATA... SUM`` where SUM is the low byte of the
+sum of all preceding bytes (header, address, command, length and data).
+ADDR defaults to 0x00, data is limited to 64 bytes, and a success reply
+uses ``CMD | 0x80`` with a one-byte status (0 = OK); ``CMD | 0xC0`` marks
+an error reply. Keyboard commands carry the 8-byte USB HID boot-keyboard
+report (modifier, reserved, key1..key6). Each key press is paired with an
+all-zero release report so a key can never stick on the Apple IIe.
+Relative and absolute mouse reports follow the CH9329 5-byte and 7-byte
+layouts documented in docs/hardware/a2hid-ch9329.md.
 
 Apple //e mapping notes: OpenApple is the HID Left-GUI modifier (0x08)
-and SolidApple is Left-Alt (0x04), matching common //e-to-USB adapters.
+and SolidApple is Right-GUI (0x80), matching common //e-to-USB adapters.
 Ctrl-A..Ctrl-Z are control bytes 0x01..0x1A except Tab, Enter, Esc and
 Backspace keep their dedicated keys. The Ctrl-OpenApple-Reset combo is
 refused unless --allow-reset-combo is given; its exact keycode on the
@@ -29,7 +34,18 @@ import termios
 import time
 
 HDR = b"\x57\xab"
+DEFAULT_ADDR = 0x00
+BROADCAST_ADDR = 0xFF
+MAX_DATA = 64
+
+CMD_GET_INFO = 0x01
 CMD_SEND_KB_GENERAL_DATA = 0x02
+CMD_SEND_KB_MEDIA_DATA = 0x03
+CMD_SEND_MS_ABS_DATA = 0x04
+CMD_SEND_MS_REL_DATA = 0x05
+CMD_SEND_CUSTOM_HID_DATA = 0x06
+REPLY_OK_MASK = 0x80
+REPLY_ERR_MASK = 0xC0
 
 MOD_LCTRL = 0x01
 MOD_LSHIFT = 0x02
@@ -52,6 +68,16 @@ KEY_F1 = 0x3A  # F1..F12 are consecutive: 0x3A..0x45
 # Unverified on bench wiring: the IIe reset key has no HID boot keycode.
 KEY_RESET = KEY_DELETE
 RESET_COMBO = (MOD_LCTRL | MOD_LGUI, KEY_RESET)
+
+MOUSE_LEFT = 0x01
+MOUSE_RIGHT = 0x02
+MOUSE_MIDDLE = 0x04
+MOUSE_BUTTONS = {"left": MOUSE_LEFT, "right": MOUSE_RIGHT, "middle": MOUSE_MIDDLE}
+MOUSE_REL_REPORT_ID = 0x01
+MOUSE_ABS_REPORT_ID = 0x02
+MOUSE_REL_DATA_LEN = 5
+MOUSE_ABS_DATA_LEN = 7
+MOUSE_ABS_MAX = 4095
 
 # US-layout printable punctuation: char -> (keycode, needs_shift)
 _PUNCT = {
@@ -91,45 +117,126 @@ class DeviceError(Exception):
     pass
 
 
+def _byte(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFF:
+        raise ValueError(f"{name} out of byte range: {value!r}")
+    return value
+
+
+def _int8(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or not -128 <= value <= 127:
+        raise ValueError(f"{name} out of signed byte range: {value!r}")
+    return value & 0xFF
+
+
+def _mouse_buttons(buttons):
+    if (isinstance(buttons, bool) or not isinstance(buttons, int)
+            or not 0 <= buttons <= (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE)):
+        raise ValueError(f"mouse buttons out of range: {buttons!r}")
+    return buttons
+
+
 def checksum(data):
     return sum(data) & 0xFF
 
 
-def encode_frame(cmd, data=b""):
-    if not 0 <= cmd <= 0xFF:
-        raise ValueError(f"command out of byte range: {cmd!r}")
-    data = bytes(data)
-    if len(data) > 0xFF:
-        raise ValueError(f"frame data too long: {len(data)} bytes (max 255)")
-    body = HDR + bytes((cmd, len(data))) + data
+def encode_frame(cmd, data=b"", addr=DEFAULT_ADDR):
+    """Build one CH9329 command frame: 57 AB ADDR CMD LEN DATA SUM."""
+    cmd = _byte(cmd, "command")
+    addr = _byte(addr, "address")
+    if isinstance(data, (int, str)):
+        raise ValueError(f"frame data must be bytes-like: {type(data).__name__}")
+    try:
+        data = bytes(data)
+    except TypeError as exc:
+        raise ValueError(f"frame data must be bytes-like: {type(data).__name__}") from exc
+    if len(data) > MAX_DATA:
+        raise ValueError(f"frame data too long: {len(data)} bytes (max {MAX_DATA})")
+    body = HDR + bytes((addr, cmd, len(data))) + data
     return body + bytes((checksum(body),))
 
 
-def decode_frame(buf):
-    """(cmd, data) for one whole checked frame, else FrameError. Fail closed."""
+def decode_packet(buf):
+    """(addr, cmd, data) for one whole checked frame, else FrameError."""
     buf = bytes(buf)
-    if len(buf) < 5:
+    if len(buf) < 6:
         raise FrameError(f"frame too short: {len(buf)} bytes")
     if buf[:2] != HDR:
         raise FrameError(f"bad header: {buf[:2].hex()}")
-    cmd, length = buf[2], buf[3]
-    if length != len(buf) - 5:
-        raise FrameError(f"length byte {length} != actual {len(buf) - 5}")
+    addr, cmd, length = buf[2], buf[3], buf[4]
+    if length > MAX_DATA:
+        raise FrameError(f"length byte {length} exceeds max {MAX_DATA}")
+    if length != len(buf) - 6:
+        raise FrameError(f"length byte {length} != actual {len(buf) - 6}")
     if checksum(buf[:-1]) != buf[-1]:
         raise FrameError("checksum mismatch")
-    return cmd, buf[4:-1]
+    return addr, cmd, buf[5:-1]
+
+
+def decode_frame(buf, expected_addr=None):
+    """(cmd, data) for one whole checked frame, else FrameError.
+
+    If ``expected_addr`` is given, reject frames addressed elsewhere.
+    """
+    addr, cmd, data = decode_packet(buf)
+    if expected_addr is not None and addr != expected_addr:
+        raise FrameError(
+            f"unexpected address 0x{addr:02x} (want 0x{expected_addr:02x})")
+    return cmd, data
 
 
 def hid_report(modifier=0, keys=()):
+    """8-byte USB HID boot-keyboard report (modifier, reserved, 6 keys)."""
+    modifier = _byte(modifier, "modifier")
     keys = list(keys)
     if len(keys) > 6:
         raise ValueError("boot keyboard report holds at most 6 keys")
-    if not 0 <= modifier <= 0xFF:
-        raise ValueError(f"modifier out of byte range: {modifier!r}")
-    for key in keys:
-        if not 0 <= key <= 0xFF:
-            raise ValueError(f"keycode out of byte range: {key!r}")
+    keys = [_byte(key, "keycode") for key in keys]
     return bytes((modifier, 0)) + bytes(keys + [0] * (6 - len(keys)))
+
+
+def mouse_rel_report(buttons=0, dx=0, dy=0, wheel=0):
+    """5-byte CH9329 relative mouse report (CMD_SEND_MS_REL_DATA)."""
+    buttons = _mouse_buttons(buttons)
+    return bytes((
+        MOUSE_REL_REPORT_ID,
+        buttons,
+        _int8(dx, "dx"),
+        _int8(dy, "dy"),
+        _int8(wheel, "wheel"),
+    ))
+
+
+def mouse_abs_report(buttons=0, x=0, y=0, wheel=0):
+    """7-byte CH9329 absolute mouse report (CMD_SEND_MS_ABS_DATA)."""
+    buttons = _mouse_buttons(buttons)
+    for value, name in ((x, "x"), (y, "y")):
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not 0 <= value <= MOUSE_ABS_MAX):
+            raise ValueError(f"{name} out of range 0..{MOUSE_ABS_MAX}: {value!r}")
+    wheel = _int8(wheel, "wheel")
+    return bytes((
+        MOUSE_ABS_REPORT_ID,
+        buttons,
+        x & 0xFF, (x >> 8) & 0xFF,
+        y & 0xFF, (y >> 8) & 0xFF,
+        wheel,
+    ))
+
+
+def mouse_rel_frame(buttons=0, dx=0, dy=0, wheel=0):
+    return encode_frame(CMD_SEND_MS_REL_DATA, mouse_rel_report(buttons, dx, dy, wheel))
+
+
+def mouse_abs_frame(buttons=0, x=0, y=0, wheel=0):
+    return encode_frame(CMD_SEND_MS_ABS_DATA, mouse_abs_report(buttons, x, y, wheel))
+
+
+def mouse_click_frames(button="left"):
+    if button not in MOUSE_BUTTONS:
+        raise ValueError(f"unknown mouse button: {button!r}")
+    code = MOUSE_BUTTONS[button]
+    return [mouse_rel_frame(code, 0, 0, 0), mouse_rel_frame(0, 0, 0, 0)]
 
 
 def is_reset_combo(modifier, keys):
@@ -211,10 +318,35 @@ def events_to_frames(events, allow_reset_combo=False):
     return frames
 
 
+def validate_reply(raw, cmd, expected_addr=DEFAULT_ADDR):
+    """Decode and validate a CH9329 reply frame; fail closed with DeviceError."""
+    try:
+        rcmd, data = decode_frame(raw, expected_addr=expected_addr)
+    except FrameError as exc:
+        raise DeviceError(f"malformed reply: {exc}") from exc
+    error_cmd = (cmd | REPLY_ERR_MASK) & 0xFF
+    ok_cmd = (cmd | REPLY_OK_MASK) & 0xFF
+    if rcmd == error_cmd:
+        status = f"0x{data[0]:02x}" if data else "missing"
+        raise DeviceError(
+            f"CH9329 error reply cmd 0x{rcmd:02x} (status {status})")
+    if rcmd != ok_cmd:
+        raise DeviceError(
+            f"unexpected reply cmd 0x{rcmd:02x} (want 0x{ok_cmd:02x})")
+    if len(data) != 1:
+        raise DeviceError(f"reply data length {len(data)} != 1")
+    if data[0] != 0:
+        raise DeviceError(
+            f"CH9329 command 0x{cmd:02x} failed: status 0x{data[0]:02x}")
+    return data
+
+
 class SerialTransport:
     """Raw tty transport on a device path (serial device or PTY slave)."""
 
     def __init__(self, path, timeout=1.0):
+        if timeout <= 0:
+            raise ValueError("timeout must be > 0")
         self.path, self.timeout = path, timeout
         try:
             self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
@@ -236,6 +368,7 @@ class SerialTransport:
         except BaseException:
             os.close(self.fd)
             raise
+        self.closed = False
 
     def write(self, data):
         view = memoryview(data)
@@ -245,6 +378,8 @@ class SerialTransport:
             except OSError as exc:
                 raise DeviceError(
                     f"write to {self.path} failed: {exc.strerror or exc}") from exc
+            if n <= 0:
+                raise DeviceError(f"write to {self.path} made no progress")
             view = view[n:]
 
     def read_frame(self, cmd):
@@ -263,23 +398,89 @@ class SerialTransport:
             if not chunk:
                 break
             buf += chunk
-            if len(buf) >= 5 and buf[3] == len(buf) - 5:
-                break
+            idx = buf.find(HDR)
+            if idx < 0:
+                buf = buf[-1:] if buf.endswith(HDR[:1]) else b""
+                continue
+            if idx:
+                buf = buf[idx:]
+            if len(buf) < 5:
+                continue
+            length = buf[4]
+            if length > MAX_DATA:
+                raise DeviceError(
+                    f"malformed reply from {self.path}: length byte {length} exceeds {MAX_DATA}")
+            total = length + 6
+            if len(buf) < total:
+                continue
+            frame = buf[:total]
+            try:
+                return validate_reply(frame, cmd)
+            except DeviceError as exc:
+                raise DeviceError(f"reply from {self.path}: {exc}") from exc
         if not buf:
             raise DeviceError(f"no reply from {self.path}")
-        try:
-            rcmd, data = decode_frame(buf)
-        except FrameError as exc:
-            raise DeviceError(f"malformed reply from {self.path}: {exc}") from exc
-        if rcmd != cmd:
-            raise DeviceError(f"unexpected reply cmd 0x{rcmd:02x} (want 0x{cmd:02x})")
-        return data
+        raise DeviceError(f"malformed reply from {self.path}: incomplete frame")
 
     def close(self):
-        os.close(self.fd)
+        if not self.closed:
+            os.close(self.fd)
+            self.closed = True
+
+
+class MockSerialTransport:
+    """In-memory mock CH9329 serial transport for deterministic tests.
+
+    ``replies`` may hold raw reply frames consumed one per ``read_frame``;
+    with ``auto_ack=True`` (default) an empty queue synthesizes a valid
+    ``cmd | 0x80`` success reply. ``fail_after`` raises DeviceError on the
+    Nth (0-based) write; ``fail_write=True`` fails every write.
+    """
+
+    def __init__(self, replies=(), auto_ack=True, fail_after=None, fail_write=False):
+        if fail_after is not None and fail_after < 0:
+            raise ValueError("fail_after must be >= 0 or None")
+        self.written = []
+        self.replies = [bytes(r) for r in replies]
+        self.auto_ack = auto_ack
+        self.fail_after = fail_after
+        self.fail_write = fail_write
+        self.closed = False
+
+    def write(self, data):
+        if self.closed:
+            raise DeviceError("write on closed mock transport")
+        if self.fail_write or (self.fail_after is not None
+                               and len(self.written) >= self.fail_after):
+            raise DeviceError("mock write failure")
+        try:
+            frame = bytes(data)
+        except TypeError as exc:
+            raise DeviceError("mock write data must be bytes-like") from exc
+        try:
+            decode_packet(frame)
+        except FrameError as exc:
+            raise DeviceError(f"mock write malformed frame: {exc}") from exc
+        self.written.append(frame)
+
+    def read_frame(self, cmd):
+        if self.closed:
+            raise DeviceError("read on closed mock transport")
+        if self.replies:
+            raw = self.replies.pop(0)
+        elif self.auto_ack:
+            raw = encode_frame((cmd | REPLY_OK_MASK) & 0xFF, b"\x00")
+        else:
+            raise DeviceError("no reply queued")
+        return validate_reply(raw, cmd)
+
+    def close(self):
+        self.closed = True
 
 
 class DryRunTransport:
+    """No-device transport for --dry-run; records frames and fakes success."""
+
     def __init__(self):
         self.frames = []
 
@@ -287,25 +488,49 @@ class DryRunTransport:
         self.frames.append(bytes(data))
 
     def read_frame(self, cmd):
-        data = encode_frame(cmd, b"\x00")
-        decode_frame(data)  # self-check, never fails silently
+        raw = encode_frame((cmd | REPLY_OK_MASK) & 0xFF, b"\x00")
+        validate_reply(raw, cmd)
         return b"\x00"
 
     def close(self):
         pass
 
 
-def send_events(transport, events, delay_ms=0, allow_reset_combo=False, log=None):
-    frames = events_to_frames(events, allow_reset_combo=allow_reset_combo)
-    press = frames[0::2]
-    for i, frame in enumerate(frames):
+def send_frames(transport, frames, delay_ms=0, log=None):
+    """Send frames in order, waiting for and validating each CH9329 reply."""
+    if delay_ms < 0:
+        raise ValueError("delay_ms must be >= 0")
+    ordered = []
+    for frame in frames:
+        frame = bytes(frame)
+        try:
+            cmd, _ = decode_frame(frame)
+        except FrameError as exc:
+            raise ValueError(f"invalid frame: {exc}") from exc
+        ordered.append((frame, cmd))
+    for i, (frame, cmd) in enumerate(ordered):
         transport.write(frame)
-        transport.read_frame(CMD_SEND_KB_GENERAL_DATA)
+        transport.read_frame(cmd)
         if log is not None:
             log(frame)
-        if delay_ms and i % 2 == 1 and press and i // 2 < len(press) - 1:
+        if delay_ms and i < len(ordered) - 1:
             time.sleep(delay_ms / 1000.0)
-    return frames
+    return [frame for frame, _ in ordered]
+
+
+def send_events(transport, events, delay_ms=0, allow_reset_combo=False, log=None):
+    frames = events_to_frames(events, allow_reset_combo=allow_reset_combo)
+    return send_frames(transport, frames, delay_ms=delay_ms, log=log)
+
+
+def _parse_pair(spec, name):
+    parts = spec.split(",")
+    if len(parts) != 2:
+        raise ValueError(f"{name} expects two comma-separated integers: {spec!r}")
+    try:
+        return int(parts[0], 10), int(parts[1], 10)
+    except ValueError as exc:
+        raise ValueError(f"{name} expects two integers: {spec!r}") from exc
 
 
 def main(argv=None):
@@ -313,10 +538,19 @@ def main(argv=None):
     ap.add_argument("text", nargs="?", default="", help="text to type (escapes allowed)")
     ap.add_argument("--key", action="append", default=[], metavar="NAME",
                     help="named key (e.g. up, ctrl-c, ctrl-u, esc, enter); repeatable")
+    ap.add_argument("--mouse-move", action="append", default=[], metavar="DX,DY",
+                    help="relative mouse move in signed pixels (repeatable)")
+    ap.add_argument("--mouse-abs", action="append", default=[], metavar="X,Y",
+                    help="absolute mouse move in CH9329 0..4095 coordinates (repeatable)")
+    ap.add_argument("--mouse-click", action="append", choices=sorted(MOUSE_BUTTONS),
+                    default=[], metavar="BUTTON",
+                    help="mouse click: left, right or middle (repeatable)")
+    ap.add_argument("--mouse-wheel", action="append", type=int, default=[],
+                    metavar="STEPS", help="mouse wheel steps, signed (repeatable)")
     ap.add_argument("--device", help="serial device, e.g. /dev/ttyACM0")
     ap.add_argument("--pty", help="PTY slave path for loopback testing")
     ap.add_argument("--dry-run", action="store_true", help="print frames, send nothing")
-    ap.add_argument("--delay-ms", type=int, default=0, help="delay between keys")
+    ap.add_argument("--delay-ms", type=int, default=0, help="delay between frames")
     ap.add_argument("--allow-reset-combo", action="store_true",
                     help="allow Ctrl-OpenApple-Reset (bench wiring unverified)")
     args = ap.parse_args(argv)
@@ -329,16 +563,25 @@ def main(argv=None):
         events = text_to_events(text)
         for name in args.key:
             events.extend(parse_key_name(name))
-    except ValueError as exc:
-        print(f"a2hid: {exc}", file=sys.stderr)
-        return 2
-    if not events:
-        ap.error("nothing to send")
-    try:
         frames = events_to_frames(events, allow_reset_combo=args.allow_reset_combo)
+        for spec in args.mouse_move:
+            dx, dy = _parse_pair(spec, "--mouse-move")
+            frames.append(mouse_rel_frame(0, dx, dy, 0))
+        for spec in args.mouse_abs:
+            x, y = _parse_pair(spec, "--mouse-abs")
+            frames.append(mouse_abs_frame(0, x, y, 0))
+        for button in args.mouse_click:
+            frames.extend(mouse_click_frames(button))
+        for steps in args.mouse_wheel:
+            frames.append(mouse_rel_frame(0, 0, 0, steps))
     except Refused as exc:
         print(f"a2hid: {exc}", file=sys.stderr)
         return 1
+    except ValueError as exc:
+        print(f"a2hid: {exc}", file=sys.stderr)
+        return 2
+    if not frames:
+        ap.error("nothing to send")
     if args.dry_run:
         for frame in frames:
             print(frame.hex())
@@ -349,8 +592,7 @@ def main(argv=None):
         print(f"a2hid: {exc}", file=sys.stderr)
         return 3
     try:
-        send_events(transport, events, delay_ms=args.delay_ms,
-                    allow_reset_combo=args.allow_reset_combo)
+        send_frames(transport, frames, delay_ms=args.delay_ms)
     except (Refused, DeviceError) as exc:
         print(f"a2hid: {exc}", file=sys.stderr)
         return 3 if isinstance(exc, DeviceError) else 1

@@ -1,5 +1,5 @@
 #!/bin/bash
-# test-a2hid.sh -- deterministic host tests for tools/a2hid.py (A2-2035).
+# test-a2hid.sh -- deterministic host tests for tools/a2hid.py (A2-2035/A2-2105).
 # Mock PTY/loopback only: no serial hardware, no /dev/ttyACM*, no MAME.
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -8,7 +8,7 @@ TMPD=$(mktemp -d /tmp/a2hid-test-XXXXXX) || exit 1
 cleanup() { rm -rf "$TMPD"; }
 trap cleanup EXIT
 
-python3 - <<'PY'
+python3 -B - <<'PY'
 import importlib.util, os, pty, select, subprocess, sys, threading, time
 sys.path.insert(0, "tools")
 spec = importlib.util.spec_from_file_location("a2hid", "tools/a2hid.py")
@@ -20,15 +20,21 @@ def check(name, cond, extra=""):
 
 # Frame codec: exact bytes, checksum = sum & 0xFF over all preceding bytes.
 f = m.encode_frame(0x02, m.hid_report(0, (0x04,)))
-exp = bytes([0x57,0xAB,0x02,0x08, 0x00,0x00,0x04,0,0,0,0,0])
+exp = bytes([0x57,0xAB,0x00,0x02,0x08, 0x00,0x00,0x04,0,0,0,0,0])
 exp += bytes([sum(exp) & 0xFF])
 check("frame exact bytes+checksum", f == exp, f.hex())
 check("decode roundtrip", m.decode_frame(f) == (0x02, m.hid_report(0,(0x04,))))
 for name, bad in [("bad header", b"\x00\xab"+f[2:]), ("bad checksum", f[:-1]+b"\x00"),
-                  ("truncated", f[:-1]), ("bad length", f[:3]+b"\x09"+f[4:]), ("empty", b"")]:
+                  ("truncated", f[:-1]), ("bad length", f[:4]+b"\x09"+f[5:]), ("empty", b"")]:
     try: m.decode_frame(bad); ok = False
     except m.FrameError: ok = True
     check(f"decode rejects {name}", ok)
+try: m.decode_frame(f, expected_addr=1); ok = False
+except m.FrameError: ok = True
+check("decode rejects wrong address", ok)
+check("mouse rel report", m.mouse_rel_report(1, 10, -5, 1) == bytes([1,1,10,0xFB,1]))
+check("mouse abs report", m.mouse_abs_report(2, 0x123, 0x0ABC, -1) == bytes([2,2,0x23,1,0xBC,10,0xFF]))
+check("mouse click frames", len(m.mouse_click_frames("left")) == 2)
 
 # HID report shape
 check("report 8 bytes", len(m.hid_report(3,(1,2))) == 8 and m.hid_report(3,(1,2))[2:] == bytes([1,2,0,0,0,0]))
@@ -66,9 +72,12 @@ check("reset combo override", len(m.events_to_frames(combo, allow_reset_combo=Tr
 t = m.DryRunTransport()
 sent = m.send_events(t, m.text_to_events("Hi"), delay_ms=1)
 check("dry-run transport frames", len(sent) == 4 and len(t.frames) == 4)
-r = subprocess.run([sys.executable,"tools/a2hid.py","--dry-run","Hi"],capture_output=True,text=True)
+r = subprocess.run([sys.executable,"-B","tools/a2hid.py","--dry-run","Hi"],capture_output=True,text=True)
 lines = r.stdout.strip().splitlines()
-check("cli dry-run", r.returncode == 0 and len(lines) == 4 and all(len(x)==26 for x in lines), r.stderr)
+check("cli dry-run", r.returncode == 0 and len(lines) == 4 and all(len(x)==28 for x in lines), r.stderr)
+r_mouse = subprocess.run([sys.executable,"-B","tools/a2hid.py","--dry-run","--mouse-move=10,-5","--mouse-click","left","--mouse-wheel","1","--mouse-abs","100,200"],capture_output=True,text=True)
+mouse_lines = r_mouse.stdout.strip().splitlines()
+check("cli mouse dry-run", r_mouse.returncode == 0 and len(mouse_lines) == 5, r_mouse.stderr)
 r2 = subprocess.run([sys.executable,"tools/a2hid.py","--dry-run","--key","ctrl-openapple-reset"],
                     capture_output=True,text=True)
 check("cli reset refused exit1", r2.returncode == 1, str(r2.returncode))
@@ -89,14 +98,14 @@ def responder():
         except OSError: break
         if not chunk: break
         buf += chunk
-        while len(buf) >= 5:
-            ln = buf[3]
-            if len(buf) < ln + 5: break
-            frame, buf = buf[:ln+5], buf[ln+5:]
+        while len(buf) >= 6:
+            ln = buf[4]
+            if len(buf) < ln + 6: break
+            frame, buf = buf[:ln+6], buf[ln+6:]
             received.append(frame)
             try:
                 cmd, data = m.decode_frame(frame)
-                os.write(master, m.encode_frame(cmd, b"\x00"))
+                os.write(master, m.encode_frame((cmd | 0x80) & 0xFF, b"\x00"))
             except m.FrameError as e:
                 errors.append(str(e)); os.write(master, b"\xde\xad\xbe\xef")
 th = threading.Thread(target=responder, daemon=True); th.start()
@@ -121,11 +130,11 @@ sys.exit(1 if fails else 0)
 PY
 
 rc=$?
-# Pure-host unittest suite (fake serial + PTY loopback, tools/test-a2hid.py).
-python3 tools/test-a2hid.py || rc=1
+# Pure-host unittest suite (mock serial + PTY loopback, tools/test-a2hid.py).
+python3 -B tools/test-a2hid.py || rc=1
 # Byte-identical determinism: dry-run output twice must match exactly.
-python3 tools/a2hid.py --dry-run "Deterministic-123!" --key ctrl-c --key up > "$TMPD/one.txt" || rc=1
-python3 tools/a2hid.py --dry-run "Deterministic-123!" --key ctrl-c --key up > "$TMPD/two.txt" || rc=1
+python3 -B tools/a2hid.py --dry-run "Deterministic-123!" --key ctrl-c --key up > "$TMPD/one.txt" || rc=1
+python3 -B tools/a2hid.py --dry-run "Deterministic-123!" --key ctrl-c --key up > "$TMPD/two.txt" || rc=1
 if cmp -s "$TMPD/one.txt" "$TMPD/two.txt"; then echo "PASS dry-run byte-identical x2"; else echo "FAIL dry-run differs"; rc=1; fi
 [ $rc -eq 0 ] && echo "test-a2hid: PASS" || echo "test-a2hid: FAIL"
 exit $rc

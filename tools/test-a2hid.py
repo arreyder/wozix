@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Pure-host unit tests for tools/a2hid.py (A2-2066, originally A2-2035).
+"""Pure-host unit tests for tools/a2hid.py (A2-2105, expanded from A2-2066).
 
-No real serial devices: a fake in-memory transport stands in for the
-CH9329, and the PTY loopback uses pty.openpty(). Run directly
-(``python3 tools/test-a2hid.py``) or via scripts/test-a2hid.sh.
+No real serial devices: MockSerialTransport (in a2hid.py) and an in-memory
+fake stand in for the CH9329, and the PTY loopback uses pty.openpty().
+Run directly (``python3 -B tools/test-a2hid.py``) or via
+``scripts/test-a2hid.sh``.
 """
 import os
 import pty
@@ -22,16 +23,16 @@ A2HID = os.path.join(TOOLS, "a2hid.py")
 
 
 def run_cli(*args):
-    return subprocess.run([sys.executable, A2HID, *args],
+    return subprocess.run([sys.executable, "-B", A2HID, *args],
                           capture_output=True, text=True, timeout=30)
 
 
 class FakeSerialTransport:
-    """In-memory fake serial: records writes, plays back queued replies."""
+    """Minimal old-style fake transport for compatibility-style tests."""
 
     def __init__(self, replies=()):
         self.written = []
-        self.replies = list(replies)  # raw reply bytes, one per read_frame
+        self.replies = list(replies)
         self.closed = False
 
     def write(self, data):
@@ -40,44 +41,63 @@ class FakeSerialTransport:
     def read_frame(self, cmd):
         if not self.replies:
             raise m.DeviceError("no reply queued")
-        try:
-            rcmd, data = m.decode_frame(self.replies.pop(0))
-        except m.FrameError as exc:  # like SerialTransport: fail closed
-            raise m.DeviceError(f"malformed reply: {exc}") from exc
-        if rcmd != cmd:
-            raise m.DeviceError(f"unexpected reply cmd 0x{rcmd:02x}")
-        return data
+        return m.validate_reply(self.replies.pop(0), cmd)
 
     def close(self):
         self.closed = True
 
 
 def ok_replies(n, cmd=m.CMD_SEND_KB_GENERAL_DATA):
-    return [m.encode_frame(cmd, b"\x00")] * n
+    return [m.encode_frame((cmd | m.REPLY_OK_MASK) & 0xFF, b"\x00")] * n
 
 
 class FrameCodecTest(unittest.TestCase):
     def test_exact_bytes_and_checksum(self):
-        frame = m.encode_frame(0x02, m.hid_report(0, (0x04,)))
-        prefix = bytes([0x57, 0xAB, 0x02, 0x08, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0])
+        frame = m.encode_frame(m.CMD_SEND_KB_GENERAL_DATA,
+                               m.hid_report(0, (0x04,)))
+        prefix = bytes([0x57, 0xAB, 0x00, 0x02, 0x08,
+                        0x00, 0x00, 0x04, 0, 0, 0, 0, 0])
         self.assertEqual(frame, prefix + bytes([sum(prefix) & 0xFF]))
+        self.assertEqual(len(frame), 14)  # 6 overhead + 8 data
+        self.assertEqual(m.decode_packet(frame), (0, 2, m.hid_report(0, (4,))))
 
-    def test_roundtrip(self):
-        for cmd, data in [(0x02, bytes(8)), (0x00, b""), (0xFF, b"\x01\x02")]:
-            self.assertEqual(m.decode_frame(m.encode_frame(cmd, data)), (cmd, data))
+    def test_roundtrip_and_address(self):
+        for addr, cmd, data in [(0x00, 0x02, bytes(8)),
+                                (0x01, 0x01, b""),
+                                (0xFF, 0x05, bytes(range(5))),
+                                (0x00, 0x00, bytes(64))]:
+            frame = m.encode_frame(cmd, data, addr=addr)
+            self.assertEqual(m.decode_frame(frame), (cmd, data))
+            self.assertEqual(m.decode_packet(frame), (addr, cmd, data))
+            self.assertEqual(m.decode_frame(frame, expected_addr=addr), (cmd, data))
+            if addr != 0x01:
+                with self.assertRaises(m.FrameError):
+                    m.decode_frame(frame, expected_addr=0x01)
 
     def test_decode_rejects_malformed(self):
         good = m.encode_frame(0x02, b"\x00")
-        bads = [b"", b"\x57", b"\x00\xab" + good[2:], good[:-1] + b"\x00",
-                good[:-1], good[:3] + b"\x09" + good[4:], good + b"\x00"]
+        bads = [
+            b"", b"\x57", b"\x57\xab\x00\x02\x00",  # too short
+            b"\x00\xab" + good[2:],                  # bad header
+            good[:-1] + b"\x00",                     # bad checksum
+            good[:-1],                               # truncated
+            good + b"\x00",                          # trailing byte
+            good[:4] + b"\x09" + good[5:],           # length mismatch
+            good[:4] + bytes([m.MAX_DATA + 1]) + good[5:],  # over-length
+        ]
         for bad in bads:
             with self.assertRaises(m.FrameError, msg=bad.hex()):
                 m.decode_frame(bad)
 
     def test_encode_rejects_out_of_range(self):
-        for cmd, data in [(-1, b""), (256, b""), (0x02, bytes(256))]:
-            with self.assertRaises(ValueError):
-                m.encode_frame(cmd, data)
+        for cmd, data, addr in [
+            (-1, b"", 0), (256, b"", 0), (True, b"", 0),
+            (0x02, bytes(m.MAX_DATA + 1), 0), (0x02, bytes(256), 0),
+            (0x02, b"", -1), (0x02, b"", 256), (0x02, b"", True),
+            (0x02, "hello", 0), (0x02, 5, 0),
+        ]:
+            with self.assertRaises(ValueError, msg=repr((cmd, data, addr))):
+                m.encode_frame(cmd, data, addr=addr)
 
     def test_checksum_is_sum_low_byte(self):
         self.assertEqual(m.checksum(b"\xff\xff"), 0xFE)
@@ -96,8 +116,9 @@ class KeymapTest(unittest.TestCase):
             self.assertEqual(m.char_to_events(ch), [want], repr(ch))
 
     def test_unmapped_char_rejected(self):
-        with self.assertRaises(ValueError):
-            m.char_to_events("é")
+        for ch in ["é", "€"]:
+            with self.assertRaises(ValueError):
+                m.char_to_events(ch)
 
     def test_named_keys(self):
         cases = {"ctrl-c": (1, 0x06), "ctrl-u": (1, 0x18), "shift-a": (2, 0x04),
@@ -117,9 +138,66 @@ class KeymapTest(unittest.TestCase):
         self.assertEqual(m.hid_report(3, (1, 2)),
                          bytes([3, 0, 1, 2, 0, 0, 0, 0]))
         for kwargs in [dict(keys=tuple(range(7))), dict(modifier=256),
-                       dict(modifier=-1), dict(keys=(256,)), dict(keys=(-1,))]:
+                       dict(modifier=-1), dict(keys=(256,)), dict(keys=(-1,)),
+                       dict(keys=(True,)), dict(modifier=True)]:
             with self.assertRaises(ValueError, msg=str(kwargs)):
                 m.hid_report(**kwargs)
+
+
+class MouseTest(unittest.TestCase):
+    def test_relative_report_exact(self):
+        self.assertEqual(m.mouse_rel_report(), bytes([1, 0, 0, 0, 0]))
+        self.assertEqual(m.mouse_rel_report(m.MOUSE_LEFT, 10, -5, 1),
+                         bytes([1, 1, 10, 0xFB, 1]))
+        self.assertEqual(m.mouse_rel_report(0x07, 127, -128, -1),
+                         bytes([1, 7, 127, 0x80, 0xFF]))
+        self.assertEqual(m.mouse_rel_report(m.MOUSE_RIGHT | m.MOUSE_MIDDLE, -1, 1, 0),
+                         bytes([1, 6, 0xFF, 1, 0]))
+
+    def test_relative_frame_exact(self):
+        frame = m.mouse_rel_frame(m.MOUSE_LEFT, 10, -5, 1)
+        self.assertEqual(m.decode_frame(frame, expected_addr=0),
+                         (m.CMD_SEND_MS_REL_DATA, bytes([1, 1, 10, 0xFB, 1])))
+        self.assertEqual(len(frame), 11)  # 6 overhead + 5 data
+        self.assertEqual(frame[2:5], bytes([0, 5, 5]))
+
+    def test_absolute_report_exact(self):
+        self.assertEqual(m.mouse_abs_report(), bytes([2, 0, 0, 0, 0, 0, 0]))
+        self.assertEqual(m.mouse_abs_report(m.MOUSE_RIGHT, 0x123, 0x0ABC, -1),
+                         bytes([2, 2, 0x23, 0x01, 0xBC, 0x0A, 0xFF]))
+        self.assertEqual(m.mouse_abs_report(7, 4095, 4095, 127),
+                         bytes([2, 7, 0xFF, 0x0F, 0xFF, 0x0F, 0x7F]))
+        frame = m.mouse_abs_frame(m.MOUSE_MIDDLE, 100, 200, 3)
+        self.assertEqual(m.decode_frame(frame, expected_addr=0),
+                         (m.CMD_SEND_MS_ABS_DATA,
+                          bytes([2, 4, 100, 0, 200, 0, 3])))
+        self.assertEqual(len(frame), 13)  # 6 overhead + 7 data
+        self.assertEqual(frame[2:5], bytes([0, 4, 7]))
+
+    def test_mouse_validation(self):
+        for buttons in [-1, 8, True, 1.0]:
+            with self.assertRaises(ValueError, msg=repr(buttons)):
+                m.mouse_rel_report(buttons=buttons)
+            with self.assertRaises(ValueError, msg=repr(buttons)):
+                m.mouse_abs_report(buttons=buttons)
+        for kwargs in [dict(dx=128), dict(dx=-129), dict(dy=128),
+                       dict(dy=-129), dict(wheel=128), dict(wheel=-129),
+                       dict(dx=True), dict(dy="1")]:
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                m.mouse_rel_report(**kwargs)
+        for kwargs in [dict(x=-1), dict(x=4096), dict(y=-1), dict(y=4096),
+                       dict(x=True), dict(y="1"), dict(wheel=128)]:
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                m.mouse_abs_report(**kwargs)
+        with self.assertRaises(ValueError):
+            m.mouse_click_frames("bogus")
+
+    def test_click_frames(self):
+        for button, code in m.MOUSE_BUTTONS.items():
+            frames = m.mouse_click_frames(button)
+            self.assertEqual(len(frames), 2)
+            self.assertEqual(m.decode_frame(frames[0])[1], bytes([1, code, 0, 0, 0]))
+            self.assertEqual(m.decode_frame(frames[1])[1], bytes([1, 0, 0, 0, 0]))
 
 
 class EventsTest(unittest.TestCase):
@@ -128,6 +206,7 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(len(frames), 4)
         for rel in frames[1::2]:
             self.assertEqual(m.decode_frame(rel)[1], bytes(8))
+        self.assertEqual(m.decode_frame(frames[0])[0], m.CMD_SEND_KB_GENERAL_DATA)
 
     def test_reset_combo_refused_and_override(self):
         combo = m.parse_key_name("ctrl-openapple-reset")
@@ -135,40 +214,92 @@ class EventsTest(unittest.TestCase):
             m.events_to_frames(combo)
         self.assertEqual(
             len(m.events_to_frames(combo, allow_reset_combo=True)), 2)
-        # The same combo spelled via the openapple- prefix is also refused.
         with self.assertRaises(m.Refused):
             m.events_to_frames(m.parse_key_name("openapple-ctrl-reset"))
 
 
-class FakeSerialTest(unittest.TestCase):
-    def test_send_events_over_fake_serial(self):
+class MockTransportTest(unittest.TestCase):
+    def test_send_events_auto_ack(self):
+        mock = m.MockSerialTransport()
+        sent = m.send_events(mock, m.text_to_events("Hi"))
+        self.assertEqual(mock.written, sent)
+        self.assertEqual(len(sent), 4)
+        self.assertEqual(len(mock.replies), 0)
+        self.assertEqual(m.decode_frame(sent[0])[0], m.CMD_SEND_KB_GENERAL_DATA)
+
+    def test_send_mouse_frames_auto_ack(self):
+        mock = m.MockSerialTransport()
+        frames = [m.mouse_rel_frame(1, 10, -5, 1),
+                  m.mouse_abs_frame(0, 100, 200, 0)]
+        self.assertEqual(m.send_frames(mock, frames), frames)
+        self.assertEqual(mock.written, frames)
+        self.assertEqual(m.decode_frame(mock.written[0])[0], m.CMD_SEND_MS_REL_DATA)
+        self.assertEqual(m.decode_frame(mock.written[1])[0], m.CMD_SEND_MS_ABS_DATA)
+
+    def test_queued_reply_and_validation_failures(self):
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        good = m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00")
+        self.assertEqual(m.MockSerialTransport([good]).read_frame(cmd), b"\x00")
+        for raw in [
+            m.encode_frame(cmd | m.REPLY_ERR_MASK, b"\x00"),
+            m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x01"),
+            m.encode_frame(cmd | m.REPLY_OK_MASK, b""),
+            m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00\x00"),
+            m.encode_frame(0x03 | m.REPLY_OK_MASK, b"\x00"),
+            b"\xde\xad\xbe\xef",
+        ]:
+            mock = m.MockSerialTransport([raw], auto_ack=False)
+            with self.assertRaises(m.DeviceError, msg=raw.hex()):
+                mock.read_frame(cmd)
+        with self.assertRaises(m.DeviceError):
+            m.MockSerialTransport(auto_ack=False).read_frame(cmd)
+
+    def test_mock_write_and_close_failures(self):
+        for kwargs in [dict(fail_write=True), dict(fail_after=0)]:
+            mock = m.MockSerialTransport(**kwargs)
+            with self.assertRaises(m.DeviceError, msg=str(kwargs)):
+                mock.write(m.events_to_frames(m.text_to_events("A"))[0])
+        mock = m.MockSerialTransport(fail_after=1)
+        frames = m.events_to_frames(m.text_to_events("A"))
+        mock.write(frames[0])
+        with self.assertRaises(m.DeviceError):
+            mock.write(frames[1])
+        mock = m.MockSerialTransport()
+        with self.assertRaises(m.DeviceError):
+            mock.write(b"bad")
+        mock.close()
+        with self.assertRaises(m.DeviceError):
+            mock.write(m.events_to_frames(m.text_to_events("A"))[0])
+        with self.assertRaises(m.DeviceError):
+            mock.read_frame(m.CMD_SEND_KB_GENERAL_DATA)
+        with self.assertRaises(ValueError):
+            m.MockSerialTransport(fail_after=-1)
+
+    def test_send_frames_delay_and_invalid(self):
+        mock = m.MockSerialTransport()
+        frame = m.mouse_rel_frame(0, 1, 0, 0)
+        with self.assertRaises(ValueError):
+            m.send_frames(mock, [frame], delay_ms=-1)
+        with self.assertRaises(ValueError):
+            m.send_frames(mock, [b"bad"], delay_ms=0)
+        self.assertEqual(m.send_frames(mock, [frame]), [frame])
+
+    def test_old_style_fake(self):
         fake = FakeSerialTransport(ok_replies(4))
         sent = m.send_events(fake, m.text_to_events("Hi"))
         self.assertEqual(fake.written, sent)
-        self.assertEqual(len(sent), 4)
-
-    def test_malformed_reply_fails_closed(self):
         fake = FakeSerialTransport([b"\xde\xad\xbe\xef"])
         with self.assertRaises(m.DeviceError):
             m.send_events(fake, m.text_to_events("ABC"))
-        self.assertEqual(len(fake.written), 1)  # second key never sent
-
-    def test_wrong_cmd_reply_fails_closed(self):
-        fake = FakeSerialTransport(ok_replies(1, cmd=0x99))
-        with self.assertRaises(m.DeviceError):
-            m.send_events(fake, m.text_to_events("A"))
         self.assertEqual(len(fake.written), 1)
-
-    def test_missing_reply_fails_closed(self):
-        fake = FakeSerialTransport()
-        with self.assertRaises(m.DeviceError):
-            m.send_events(fake, m.text_to_events("A"))
 
 
 class MissingDeviceTest(unittest.TestCase):
     def test_open_missing_path_is_device_error(self):
         with self.assertRaises(m.DeviceError):
             m.SerialTransport("/nonexistent-dir-a2hid/a2hid-nope")
+        with self.assertRaises(ValueError):
+            m.SerialTransport("/nonexistent-dir-a2hid/a2hid-nope", timeout=0)
 
     def test_cli_missing_device_exits_3(self):
         r = run_cli("--device", "/nonexistent-dir-a2hid/a2hid-nope", "A")
@@ -177,7 +308,7 @@ class MissingDeviceTest(unittest.TestCase):
 
 
 class PtyLoopbackTest(unittest.TestCase):
-    def test_pty_loopback(self):
+    def _run_pty(self, frames):
         master, slave = pty.openpty()
         received, errors, stop = [], [], threading.Event()
 
@@ -194,15 +325,19 @@ class PtyLoopbackTest(unittest.TestCase):
                 if not chunk:
                     break
                 buf += chunk
-                while len(buf) >= 5:
-                    ln = buf[3]
-                    if len(buf) < ln + 5:
+                while len(buf) >= 6:
+                    if buf[:2] != m.HDR:
+                        buf = buf[1:]
+                        continue
+                    ln = buf[4]
+                    if len(buf) < ln + 6:
                         break
-                    frame, buf = buf[:ln + 5], buf[ln + 5:]
+                    frame, buf = buf[:ln + 6], buf[ln + 6:]
                     received.append(frame)
                     try:
                         cmd, _ = m.decode_frame(frame)
-                        os.write(master, m.encode_frame(cmd, b"\x00"))
+                        os.write(master, m.encode_frame(
+                            (cmd | m.REPLY_OK_MASK) & 0xFF, b"\x00"))
                     except m.FrameError as exc:
                         errors.append(str(exc))
                         os.write(master, b"\xde\xad\xbe\xef")
@@ -212,19 +347,69 @@ class PtyLoopbackTest(unittest.TestCase):
         try:
             transport = m.SerialTransport(os.ttyname(slave), timeout=2.0)
             try:
-                m.send_events(transport, m.text_to_events("OK"), delay_ms=1)
+                m.send_frames(transport, frames, delay_ms=1)
             finally:
                 transport.close()
-            time.sleep(0.3)
+            time.sleep(0.2)
         finally:
             stop.set()
             thread.join(timeout=2)
             os.close(master)
             os.close(slave)
+        return received, errors
+
+    def test_pty_keyboard_loopback(self):
+        frames = m.events_to_frames(m.text_to_events("OK"))
+        received, errors = self._run_pty(frames)
         self.assertEqual(errors, [])
-        self.assertEqual(len(received), 4)
+        self.assertEqual(received, frames)
         for rel in received[1::2]:
             self.assertEqual(m.decode_frame(rel)[1], bytes(8))
+
+    def test_pty_mouse_loopback(self):
+        frames = [m.mouse_rel_frame(m.MOUSE_LEFT, 10, -5, 1),
+                  m.mouse_abs_frame(0, 100, 200, 0)]
+        received, errors = self._run_pty(frames)
+        self.assertEqual(errors, [])
+        self.assertEqual(received, frames)
+
+    def test_pty_no_reply_timeout(self):
+        master, slave = pty.openpty()
+        try:
+            transport = m.SerialTransport(os.ttyname(slave), timeout=0.05)
+            try:
+                with self.assertRaises(m.DeviceError):
+                    transport.read_frame(m.CMD_SEND_KB_GENERAL_DATA)
+            finally:
+                transport.close()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_pty_bad_replies_fail_closed(self):
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        good = m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00")
+        bad_replies = [
+            m.encode_frame(cmd | m.REPLY_ERR_MASK, b"\x00"),
+            m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x02"),
+            m.encode_frame(cmd | m.REPLY_OK_MASK, b""),
+            m.encode_frame(0x03 | m.REPLY_OK_MASK, b"\x00"),
+            good[:-1] + b"\x00",
+            m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00", addr=0x01),
+        ]
+        for raw in bad_replies:
+            master, slave = pty.openpty()
+            try:
+                os.write(master, raw)
+                transport = m.SerialTransport(os.ttyname(slave), timeout=0.2)
+                try:
+                    with self.assertRaises(m.DeviceError, msg=raw.hex()):
+                        transport.read_frame(cmd)
+                finally:
+                    transport.close()
+            finally:
+                os.close(master)
+                os.close(slave)
 
 
 class CliTest(unittest.TestCase):
@@ -233,15 +418,54 @@ class CliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.strip().splitlines()
         self.assertEqual(len(lines), 4)
-        self.assertTrue(all(len(x) == 26 for x in lines))
+        self.assertTrue(all(len(x) == 28 for x in lines))
+        for line in lines:
+            self.assertEqual(m.decode_frame(bytes.fromhex(line))[0],
+                             m.CMD_SEND_KB_GENERAL_DATA)
 
     def test_dry_run_deterministic(self):
         args = ["--dry-run", "Deterministic-123!", "--key", "ctrl-c", "--key", "up"]
         self.assertEqual(run_cli(*args).stdout, run_cli(*args).stdout)
 
-    def test_reset_refused_exit_1(self):
+    def test_mouse_cli_dry_run(self):
+        r = run_cli("--dry-run", "--mouse-move=10,-5", "--mouse-click", "left",
+                    "--mouse-wheel", "1", "--mouse-abs", "100,200")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 5)
+        decoded = [m.decode_frame(bytes.fromhex(x)) for x in lines]
+        self.assertEqual(decoded[0], (m.CMD_SEND_MS_REL_DATA,
+                                      bytes([1, 0, 10, 0xFB, 0])))
+        self.assertEqual(decoded[1], (m.CMD_SEND_MS_ABS_DATA,
+                                      bytes([2, 0, 100, 0, 200, 0, 0])))
+        self.assertEqual(decoded[2], (m.CMD_SEND_MS_REL_DATA,
+                                      bytes([1, 1, 0, 0, 0])))
+        self.assertEqual(decoded[3], (m.CMD_SEND_MS_REL_DATA,
+                                      bytes([1, 0, 0, 0, 0])))
+        self.assertEqual(decoded[4], (m.CMD_SEND_MS_REL_DATA,
+                                      bytes([1, 0, 0, 0, 1])))
+
+    def test_mouse_cli_errors_exit_2(self):
+        bad_args = [
+            ["--dry-run", "--mouse-move=1"],
+            ["--dry-run", "--mouse-move=bad,1"],
+            ["--dry-run", "--mouse-move=-129,0"],
+            ["--dry-run", "--mouse-wheel", "128"],
+            ["--dry-run", "--mouse-abs", "4096,0"],
+            ["--dry-run", "--mouse-wheel", "-129"],
+        ]
+        for args in bad_args:
+            r = run_cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stderr))
+            self.assertIn("a2hid:", r.stderr)
+
+    def test_reset_refused_exit_1_and_override(self):
         r = run_cli("--dry-run", "--key", "ctrl-openapple-reset")
         self.assertEqual(r.returncode, 1, r.stderr)
+        r = run_cli("--dry-run", "--allow-reset-combo",
+                    "--key", "ctrl-openapple-reset")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(r.stdout.strip().splitlines()), 2)
 
     def test_bad_key_exit_2(self):
         r = run_cli("--dry-run", "--key", "bogus")
@@ -249,6 +473,8 @@ class CliTest(unittest.TestCase):
 
     def test_no_transport_exit_2(self):
         self.assertEqual(run_cli("Hi").returncode, 2)
+        self.assertEqual(run_cli("--dry-run").returncode, 2)
+        self.assertEqual(run_cli("--dry-run", "--delay-ms", "-1", "A").returncode, 2)
 
 
 if __name__ == "__main__":
