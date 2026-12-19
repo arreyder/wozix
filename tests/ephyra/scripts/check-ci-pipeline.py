@@ -5,11 +5,9 @@ Stdlib only (no PyYAML), so it runs in any CI image. It asserts the
 ci v3 wiring the ROCK gate needs, without touching the live
 instance:
 
-* the ROCK steps run in `apple2-lab:dev` and pass
-  `--manifest-path tests/ephyra/Cargo.toml`,
-* Tier 1 carries the ABI / `>=512 B` flat-reserve / stack gates, the
-  explicit `tests/ephyra/campaign-manifest.json` check and the
-  `cargo test` smoke with the `CARGO_HOME` cache,
+* the main-push trunk runner uses `apple2-lab:dev`, the `CARGO_HOME`
+  cache, ABI / flat-reserve / stack gates, the campaign manifest check
+  and the ROCK `cargo test` gate,
 * Tier 3 runs `a2-ephyra campaign --cases 300` on the nightly cron and
   leaves `--failure-ticket-dir` tickets,
 * a `when: status: [failure]` step emits the A2-1111-schema ticket into
@@ -31,7 +29,13 @@ DEFAULT = HERE.parent.parent.parent.parent / ".ci.yml"
 def step_blocks(text):
     blocks = {}
     current = None
+    in_steps = False
     for line in text.splitlines():
+        if line == "steps:":
+            in_steps = True
+            continue
+        if not in_steps:
+            continue
         m = re.match(r"^  - name: (\S+)\s*$", line)
         if m:
             current = m.group(1)
