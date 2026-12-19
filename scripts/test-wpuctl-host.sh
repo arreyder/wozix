@@ -410,4 +410,24 @@ grep -q "bash scripts/build-direct-minix-image.sh" "$guard_out"
 rm -f "$guard_out"
 echo "bash guard: PASS"
 
+echo "== A2-1870: host-pipe module exec + fail-closed silent card =="
+# The host_trace_device run above already executed wpu-pack modules over the
+# pipe with this exact guest binary; assert the crc32 exec result explicitly.
+grep -q 'result 3421780262 (0xcbf43926)' "$E2E/harness.log" ||
+    fail "wpu-pack crc32 module exec result missing from the pipe e2e"
+# A silent card (fds 3/4 closed) must fail closed with a bounded run, not
+# spin: the guest transport polls under budget and reports ENODEV.
+silent=$(mktemp)
+start_ms=$(date +%s%N)
+if build/wpuctl-host/wpuctl_host probe 3>"$silent" 4</dev/null >"$silent" 2>&1; then
+    cat "$silent"; rm -f "$silent"; fail "probe against a silent card exited 0"
+fi
+elapsed_ms=$(( ($(date +%s%N) - start_ms) / 1000000 ))
+grep -qi 'no WPU card\|timed out\|failed' "$silent" ||
+    { cat "$silent"; rm -f "$silent"; fail "silent card: no clean diagnostic"; }
+[ "$elapsed_ms" -lt 30000 ] ||
+    { rm -f "$silent"; fail "silent card probe took ${elapsed_ms} ms"; }
+rm -f "$silent"
+echo "host-pipe module exec + fail-closed silent card: PASS (${elapsed_ms} ms)"
+
 echo "test-wpuctl-host: PASS"

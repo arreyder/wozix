@@ -408,9 +408,14 @@ static size_t len_alt, len_alt2;
 /* A2-1865 (GH16/#17): streaming CRC-32 scanner + its same-id replacement. */
 static uint8_t mod_scrc[8192], mod_scrc_alt[8192];
 static size_t len_scrc, len_scrc_alt;
+/* A2-1870 (GH16/#17): 3rd bounded compute module -- byte-scanner -- and a
+ * valid-CRC malformed-bytecode image. */
+static uint8_t mod_scan[8192], mod_bad[8192];
+static size_t len_scan, len_bad;
 #define MOD_LSUM_ID 0xA205u
 #define MOD_VAR_ID 0xA206u
 #define MOD_SCRC_ID 0xA207u
+#define MOD_SCAN_ID 0xA208u
 static cb_t cb;
 
 static void build_modules(void)
@@ -500,6 +505,71 @@ static void build_modules(void)
         len_scrc_alt = build(mod_scrc_alt, MOD_SCRC_ID, cb.b, cb.n, imp_slen,
                              1, WPU_CAP_INPUT_LEN, 4096, 100000);
     }
+
+    /* A2-1870: bounded byte-scanner (count of nonzero bytes over
+     * mem[0..INPUT_LEN)) with a real loop and jump fixups; scratch lives
+     * above the 4096-byte input window (ceiling 8192). */
+    {
+        static const wpu_import_t imp_scan[] = {
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        size_t p_done, p_skip, p_loop, l_loop, l_skip, l_done;
+
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit_imm(&cb, WPU_OP_PUSH, 4096); /* r = INPUT_LEN */
+        emit(&cb, WPU_OP_STORE32);
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_PUSH, 4100); /* i = 0 */
+        emit(&cb, WPU_OP_STORE32);
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_PUSH, 4104); /* c = 0 */
+        emit(&cb, WPU_OP_STORE32);
+        l_loop = cb.n;
+        emit_imm(&cb, WPU_OP_PUSH, 4100); /* i */
+        emit(&cb, WPU_OP_LOAD32);
+        emit_imm(&cb, WPU_OP_PUSH, 4096); /* r */
+        emit(&cb, WPU_OP_LOAD32);
+        emit(&cb, WPU_OP_LT);             /* i < r */
+        emit_imm(&cb, WPU_OP_JZ, 0);
+        p_done = cb.n - 4u;
+        emit_imm(&cb, WPU_OP_PUSH, 4100);
+        emit(&cb, WPU_OP_LOAD32);
+        emit(&cb, WPU_OP_LOAD8);          /* mem[i] */
+        emit_imm(&cb, WPU_OP_JZ, 0);
+        p_skip = cb.n - 4u;
+        emit_imm(&cb, WPU_OP_PUSH, 4104); /* c + 1 */
+        emit(&cb, WPU_OP_LOAD32);
+        emit_imm(&cb, WPU_OP_PUSH, 1);
+        emit(&cb, WPU_OP_ADD);
+        emit_imm(&cb, WPU_OP_PUSH, 4104);
+        emit(&cb, WPU_OP_STORE32);
+        l_skip = cb.n;
+        emit_imm(&cb, WPU_OP_PUSH, 4100); /* i + 1 */
+        emit(&cb, WPU_OP_LOAD32);
+        emit_imm(&cb, WPU_OP_PUSH, 1);
+        emit(&cb, WPU_OP_ADD);
+        emit_imm(&cb, WPU_OP_PUSH, 4100);
+        emit(&cb, WPU_OP_STORE32);
+        emit_imm(&cb, WPU_OP_JMP, 0);
+        p_loop = cb.n - 4u;
+        l_done = cb.n;
+        emit_imm(&cb, WPU_OP_PUSH, 4104); /* return c */
+        emit(&cb, WPU_OP_LOAD32);
+        emit(&cb, WPU_OP_RET);
+        put32(cb.b + p_done, (uint32_t)l_done);
+        put32(cb.b + p_skip, (uint32_t)l_skip);
+        put32(cb.b + p_loop, (uint32_t)l_loop);
+        len_scan = build(mod_scan, MOD_SCAN_ID, cb.b, cb.n, imp_scan, 1,
+                         WPU_CAP_INPUT_LEN, 8192, 100000);
+    }
+
+    /* A2-1870: malformed bytecode with a *valid* code CRC -- the verifier
+     * must reject the opcode itself. */
+    cb.n = 0;
+    emit(&cb, 0xFFu);
+    emit(&cb, WPU_OP_RET);
+    len_bad = build(mod_bad, 0xA209u, cb.b, cb.n, NULL, 0u, 0u, 64u, 1000u);
 
     /* A2-1607 variable-length output: the result is the actual produced
      * length (in_len / 2), which may differ from the declared max. */
@@ -1634,6 +1704,78 @@ static void scenario_two_module_gh16_17(void)
     check_rsp(unload_mod(0xDEADBEEFu), WPU_BR_T_UNLOAD, WPU_BST_NO_MODULE);
 }
 
+/* A2-1870: 3rd replaceable module + eviction order + malformed-bytecode
+ * rejection + fuel exhaustion across a 3-module working set. */
+static void scenario_three_module_scan(void)
+{
+    static uint8_t ban[96];
+    uint32_t ids[WPU_BRIDGE_SLOTS + 1];
+    uint16_t counts[WPU_BRIDGE_SLOTS + 1];
+    uint32_t want = 0u;
+    frame_t *r;
+    int n, i;
+
+    for (i = 0; i < (int)sizeof(ban); i++) {
+        ban[i] = (uint8_t)(i * 7u + 1u);
+        if (ban[i] != 0u)
+            want++;
+    }
+
+    /* three slots resident; a fourth publish evicts the round-robin slot */
+    setup(0u);
+    CHECK(load_image(MOD_SCRC_ID, mod_scrc, len_scrc, 128)->status ==
+          WPU_BST_OK);
+    CHECK(load_image(0xA201u, mod_crc, len_crc, 250)->status == WPU_BST_OK);
+    CHECK(load_image(MOD_SCAN_ID, mod_scan, len_scan, 250)->status ==
+          WPU_BST_OK);
+    n = list_ids(ids, counts, NULL);
+    CHECK(n == 3 && has_id(ids, n, MOD_SCRC_ID) &&
+          has_id(ids, n, MOD_SCAN_ID) && has_id(ids, n, 0xA201u));
+    r = exec_mod(MOD_SCAN_ID, ban, sizeof(ban), 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == want);
+    r = exec_mod(0xA201u, (const uint8_t *)"123456789", 9u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) ==
+          0xCBF43926u);
+
+    /* 4th publish: evicts slot 0 (the first-published scanning CRC module) */
+    CHECK(load_image(0xA204u, mod_add, len_add, 250)->status == WPU_BST_OK);
+    n = list_ids(ids, counts, NULL);
+    CHECK(n == 3 && has_id(ids, n, MOD_SCAN_ID) &&
+          has_id(ids, n, 0xA201u) && has_id(ids, n, 0xA204u) &&
+          !has_id(ids, n, MOD_SCRC_ID));
+    check_rsp(exec_mod(MOD_SCRC_ID, ban, sizeof(ban), 0u), WPU_BR_T_EXEC,
+              WPU_BST_NO_MODULE);
+    r = exec_mod(MOD_SCAN_ID, ban, sizeof(ban), 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == want);
+    r = exec_mod(0xA204u, NULL, 0u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == 42u);
+
+    /* malformed bytecode with a valid CRC is refused and moves nothing */
+    check_rsp(load_image(0xA209u, mod_bad, len_bad, 250),
+              WPU_BR_T_LOAD_END, WPU_BST_VERIFY);
+    n = list_ids(ids, counts, NULL);
+    CHECK(n == 3 && has_id(ids, n, MOD_SCAN_ID) && has_id(ids, n, 0xA201u) &&
+          has_id(ids, n, 0xA204u));
+    r = exec_mod(MOD_SCAN_ID, ban, sizeof(ban), 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == want);
+
+    /* the next valid publish evicts the *next* slot: the scanner survives */
+    CHECK(load_image(MOD_SCRC_ID, mod_scrc, len_scrc, 250)->status ==
+          WPU_BST_OK);
+    n = list_ids(ids, counts, NULL);
+    CHECK(n == 3 && has_id(ids, n, MOD_SCAN_ID) &&
+          has_id(ids, n, 0xA204u) && has_id(ids, n, MOD_SCRC_ID) &&
+          !has_id(ids, n, 0xA201u));
+    r = exec_mod(MOD_SCAN_ID, ban, sizeof(ban), 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == want);
+
+    /* fuel exhaustion stays bounded and keeps the module resident */
+    setup(0u);
+    CHECK(load_image(0xA203u, mod_loop, len_loop, 250)->status == WPU_BST_OK);
+    check_rsp(exec_mod(0xA203u, NULL, 0u, 0u), WPU_BR_T_EXEC, WPU_BST_FUEL);
+    CHECK(list_ids(ids, counts, NULL) == 1 && ids[0] == 0xA203u);
+}
+
 int main(int argc, char **argv)
 {
     build_modules();
@@ -1648,6 +1790,7 @@ int main(int argc, char **argv)
     scenario_output_ceiling_isolation();
     scenario_atomic_load_lifecycle();
     scenario_two_module_gh16_17();
+    scenario_three_module_scan();
     scenario_fuzz();
     printf("wpu-bridge: %d checks, %d failures\n", checks, failures);
     return failures != 0;
