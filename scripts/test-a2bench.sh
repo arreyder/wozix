@@ -31,6 +31,9 @@ done
 [[ ${sums[0]} == "${sums[1]}" ]] || { echo "test-a2bench: a2bench.bin is not reproducible"; exit 1; }
 echo "  built twice: $(stat -c %s "$ROOT/build/a2pxe/a2bench.bin") B, SHA-256 ${sums[0]}"
 echo "  resident part $(stat -c %s "$ROOT/build/a2pxe/a2bench.res") B at \$8000"
+echo "== a2bench: A2BENCH 1.2 screen init (A2-2018/A2-2050) =="
+python3 -I -B "$ROOT/scripts/check-a2bench12-screenemu.py"
+python3 -I -B "$ROOT/scripts/check-a2bench12-realinit.py"
 scripts/build-a2pxe-image.sh --out "$W/a2pxe.po" >"$W/a2pxe-build.log"
 got=$(sha256sum "$W/a2pxe.po" | cut -c1-64)
 [[ $got == "$A2PXE_PO_SHA256" ]] || { echo "test-a2bench: a2pxe.po changed: $got"; exit 1; }
