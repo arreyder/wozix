@@ -46,8 +46,12 @@ USAGE = ("usage: a2tapctl [-s 0..7] "
          "<status|arm [all|io|slot]|reset|clear-ovf|drain [max]>")
 
 
-def run(cmd):
-    subprocess.run(cmd, check=True, cwd=ROOT)
+def run(cmd, quiet=False):
+    # quiet: discard stdout so a one-time side effect (building a2trace,
+    # generating the held-out trace) cannot change this script's output
+    # between a fresh and a warm tree (A2-1915). stderr still surfaces.
+    subprocess.run(cmd, check=True, cwd=ROOT,
+                   stdout=subprocess.DEVNULL if quiet else None)
 
 
 def ensure_trace():
@@ -56,9 +60,10 @@ def ensure_trace():
     os.makedirs(os.path.dirname(TRACE), exist_ok=True)
     a2trace = os.path.join(ROOT, "firmware/wpu-fpga/build/a2trace")
     if not os.path.exists(a2trace):
-        run(["make", "-C", "firmware/wpu-fpga", "build/a2trace"])
+        run(["make", "-s", "-C", "firmware/wpu-fpga", "build/a2trace"],
+            quiet=True)
     run([a2trace, "gen", TRACE, "--scene", SCENE, "--capacity", str(CAPACITY),
-         "--records", str(RECORDS), "--seed", str(SEED)])
+         "--records", str(RECORDS), "--seed", str(SEED)], quiet=True)
 
 
 def decode(path):
