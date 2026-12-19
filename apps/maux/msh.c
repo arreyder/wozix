@@ -574,7 +574,11 @@ static NOINLINE u8 find_cmd(const char *cmd, char *out)
 static NOINLINE char *slurp_fd(int fd)
 {
     SB b; int n; sb_init(&b);
-    while ((n = read(fd, fbuf, 128)) > 0) {
+    /* A2-1944 (F10): read 255 B at a time.  Each sb_n regrow allocates
+     * old+chunk+33 before freeing old, and the guarded heap only coalesces
+     * backward, so 128 B steps crept the ~9.6 KiB heap's frontier until a
+     * ~2.2 KiB script OOMed (scripts/check-a21944-slurp-heap.py). */
+    while ((n = read(fd, fbuf, 255)) > 0) {
 #ifndef MSH_HOST
         if (fd >= 3) {
             u8 i;
@@ -1270,21 +1274,37 @@ static LC_CODE int run_builtin(i8 id, int ac, char **av)
 }
 
 /* ---- Syntax scanner ---- */
+/* A2-1944 (F1): a reserved word counts only in command position -- after a
+ * separator or then/do/else/elif/{/! -- never as an argument (`echo for`
+ * used to swallow the rest of the script as an unterminated loop). */
+static NOINLINE u8 cmd_pos(const char *base, const char *q)
+{
+    const char *t; u8 n, i; char c; u16 off;
+    do { if (q == base) return 1; c = *--q; } while (is_ws(c));
+    if (c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '\n') return 1;
+    off = (u16)(q - base);
+    for (t = "\4then\2do\4else\4elif\1{\1!"; (n = (u8)*t); t += n + 1) {
+        if (n > off + 1) continue;
+        for (i = 0; i < n && q[1 - n + i] == t[1 + i]; ++i) {}
+        if (i == n) return 1;
+    }
+    return 0;
+}
+
 static NOINLINE u8 kw_at(const char *base, const char *p, const char *kw)
 {
     u16 kl = (u16)strlen(kw);
-    return (u8)((p == base || is_sep(p[-1])) && !strncmp(p, kw, kl) && is_sep(p[kl]));
+    return (u8)((p == base || is_sep(p[-1])) && !strncmp(p, kw, kl) && is_sep(p[kl]) &&
+                ((kw[0] == 'i' && kw[1] == 'n') || cmd_pos(base, p)));
 }
 
 static NOINLINE u8 compound_kind(const char *base, const char *p)
 {
+    const char *t; u8 k = 3;
     if (*p == '(') return 1;
     if (*p == '{' && is_sep(p[1])) return 2;
-    if (kw_at(base, p, "if"))    return 3;
-    if (kw_at(base, p, "while")) return 4;
-    if (kw_at(base, p, "until")) return 5;
-    if (kw_at(base, p, "for"))   return 6;
-    if (kw_at(base, p, "case"))  return 7;
+    for (t = "if\0while\0until\0for\0case\0"; *t; t += strlen(t) + 1, ++k)
+        if (kw_at(base, p, t)) return k;
     return 0;
 }
 
@@ -1297,27 +1317,19 @@ static NOINLINE char *skip_qcmt(char *base, char *p)
 
 static NOINLINE char *skip_compound(char *base, char *p)
 {
-    u8 k = compound_kind(base, p), d = 1;
+    u8 k = compound_kind(base, p), d = 1, c;
     if (!k) return p;
-    p += (k <= 2 ? 1 : k == 3 ? 2 : k == 6 ? 3 : k == 7 ? 4 : 5);
+    ++p; /* A2-1944: a keyword's 2nd char never starts a keyword match */
     while (*p && d) {
         char *nx = skip_qcmt(base, p); if (nx) { p = nx; continue; }
-        if (k == 1) { if (*p == '(') ++d; else if (*p == ')') --d; ++p; continue; }
-        if (k == 2) {
-            if (*p == '{' && (p == base || is_sep(p[-1])) && is_sep(p[1])) ++d;
-            else if (*p == '}' && (p == base || is_sep(p[-1])) && is_sep(p[1])) --d;
-            ++p; continue;
-        }
-        if (k == 3) {
-            if (kw_at(base, p, "if")) { ++d; p += 2; continue; }
-            if (kw_at(base, p, "fi")) { --d; p += 2; continue; }
-        } else if (k == 7) {
-            if (kw_at(base, p, "case")) { ++d; p += 4; continue; }
-            if (kw_at(base, p, "esac")) { --d; p += 4; continue; }
-        } else {
-            if (kw_at(base, p, "while") || kw_at(base, p, "until")) { ++d; p += 5; continue; }
-            if (kw_at(base, p, "for")) { ++d; p += 3; continue; }
-            if (kw_at(base, p, "done")) { --d; p += 4; continue; }
+        if (k == 1) { if (*p == '(') ++d; else if (*p == ')') --d; }
+        else if (k == 2) {
+            if ((p == base || is_sep(p[-1])) && is_sep(p[1])) {
+                if (*p == '{') ++d; else if (*p == '}') --d;
+            }
+        } else if ((c = compound_kind(base, p)) == k || (u8)(k - 4) < 3 && (u8)(c - 4) < 3) ++d;
+        else if (kw_at(base, p, k == 3 ? "fi" : k == 7 ? "esac" : "done")) {
+            p += (k == 3 ? 2 : 4); --d; continue;
         }
         ++p;
     }
