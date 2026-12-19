@@ -405,8 +405,12 @@ static uint8_t mod_lsum[8192], mod_var[8192];
 static uint8_t mod_alt[8192], mod_alt2[8192];
 static size_t len_crc, len_xor, len_loop, len_add, len_lsum, len_var;
 static size_t len_alt, len_alt2;
+/* A2-1865 (GH16/#17): streaming CRC-32 scanner + its same-id replacement. */
+static uint8_t mod_scrc[8192], mod_scrc_alt[8192];
+static size_t len_scrc, len_scrc_alt;
 #define MOD_LSUM_ID 0xA205u
 #define MOD_VAR_ID 0xA206u
+#define MOD_SCRC_ID 0xA207u
 static cb_t cb;
 
 static void build_modules(void)
@@ -469,6 +473,33 @@ static void build_modules(void)
     emit_imm(&cb, WPU_OP_PUSH, 9);
     emit(&cb, WPU_OP_RET);
     len_alt2 = build(mod_alt2, 0xA205u, cb.b, cb.n, NULL, 0u, 0u, 64u, 1000u);
+
+    /* A2-1865: streaming length-aware CRC-32 scanner (the Q16.16/byte-
+     * scanner class): reduce exactly the staged window with the CRC32
+     * engine, so multi-frame EXEC input of any legal size is covered. */
+    {
+        static const wpu_import_t imp_scrc[] = {
+            {WPU_HOST_CRC32, WPU_CAP_CRC32},
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_CRC32);
+        emit(&cb, WPU_OP_RET);
+        len_scrc = build(mod_scrc, MOD_SCRC_ID, cb.b, cb.n, imp_scrc, 2,
+                         WPU_CAP_CRC32 | WPU_CAP_INPUT_LEN, 4096, 100000);
+
+        /* same id, same ceiling, different bounded result (the staged
+         * length) so an atomic replacement is observable. */
+        static const wpu_import_t imp_slen[] = {
+            {WPU_HOST_INPUT_LEN, WPU_CAP_INPUT_LEN}};
+        cb.n = 0;
+        emit_imm(&cb, WPU_OP_PUSH, 0);
+        emit_imm(&cb, WPU_OP_CALL_HOST, WPU_HOST_INPUT_LEN);
+        emit(&cb, WPU_OP_RET);
+        len_scrc_alt = build(mod_scrc_alt, MOD_SCRC_ID, cb.b, cb.n, imp_slen,
+                             1, WPU_CAP_INPUT_LEN, 4096, 100000);
+    }
 
     /* A2-1607 variable-length output: the result is the actual produced
      * length (in_len / 2), which may differ from the declared max. */
@@ -1453,6 +1484,156 @@ static void scenario_fuzz(void)
     check_ping_ok();
 }
 
+/* Independent bitwise CRC-32/IEEE (zlib polynomial) oracle; it shares no
+ * table engine with the runtime. */
+static uint32_t oracle_crc32(const uint8_t *p, size_t n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    size_t i;
+    int k;
+
+    for (i = 0u; i < n; i++) {
+        c ^= p[i];
+        for (k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static uint16_t count_of(const uint32_t *ids, const uint16_t *counts, int n,
+                         uint32_t id)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        if (ids[i] == id)
+            return counts[i];
+    return 0xFFFFu;
+}
+
+/* A2-1865 (GH16/#17): the two-module, zero-reflash lifecycle this branch
+ * exists to demonstrate -- two independent bounded compute modules are
+ * loaded, executed over multi-frame EXEC staging, replaced atomically,
+ * isolated by ceiling, cancelled via RESET_ALL and unloaded by owner id,
+ * with PING/CAPS/ECHO answered throughout. */
+static void scenario_two_module_gh16_17(void)
+{
+    static uint8_t payload[4096];
+    static uint8_t bad[8192];
+    const uint8_t echo_in[5] = {0x57, 0x50, 0x55, 0x00, 0xFF};
+    uint32_t ids[WPU_BRIDGE_SLOTS + 1];
+    uint16_t counts[WPU_BRIDGE_SLOTS + 1];
+    uint32_t want;
+    frame_t *r;
+    int n;
+    uint16_t i;
+
+    for (i = 0u; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 7u + 1u);
+    want = oracle_crc32(payload, sizeof payload);
+
+    /* 1. two independent bounded compute modules resident at once: the
+     * streaming CRC-32 scanner (4 KiB ceiling) and the 64-byte reducer. */
+    setup(0u);
+    CHECK(load_image(MOD_SCRC_ID, mod_scrc, len_scrc, 128)->status ==
+          WPU_BST_OK);
+    CHECK(load_image(0xA201u, mod_crc, len_crc, 250)->status == WPU_BST_OK);
+    n = list_ids(ids, counts, NULL);
+    CHECK(n == 2 && has_id(ids, n, MOD_SCRC_ID) && has_id(ids, n, 0xA201u));
+    CHECK(count_of(ids, counts, n, MOD_SCRC_ID) == 0u &&
+          count_of(ids, counts, n, 0xA201u) == 0u);
+
+    /* PING/CAPS/ECHO keep working with the bridge hook attached */
+    check_ping_ok();
+    r = cmd(WPU_T_CAPS, NULL, 0);
+    CHECK(r != NULL && r->type == WPU_T_CAPS_RSP && r->seq == last_seq &&
+          r->status == WPU_ST_OK && r->len == WPU_CAPS_PAYLOAD_LEN);
+    r = cmd(WPU_T_ECHO, echo_in, sizeof echo_in);
+    CHECK(r != NULL && r->type == WPU_T_ECHO_RSP && r->seq == last_seq &&
+          r->len == sizeof echo_in &&
+          memcmp(r->payload, echo_in, sizeof echo_in) == 0);
+
+    /* 2. streaming CRC-32 over the full 4096 staged bytes (17 CHUNK frames
+     * + BEGIN/END); the result matches the independent oracle. */
+    r = exec_staged(MOD_SCRC_ID, payload, (uint16_t)sizeof payload);
+    CHECK(r != NULL && r->type == WPU_BR_RSP(WPU_BR_T_EXEC_END) &&
+          r->status == WPU_BST_OK && r->len == 4u &&
+          wpu_rd32(r->payload) == want);
+    n = list_ids(ids, counts, NULL);
+    CHECK(count_of(ids, counts, n, MOD_SCRC_ID) == 1u &&
+          count_of(ids, counts, n, 0xA201u) == 0u);
+    r = exec_mod(0xA201u, (const uint8_t *)"123456789", 9u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK &&
+          wpu_rd32(r->payload) == 0xCBF43926u);
+    r = exec_staged(MOD_SCRC_ID, payload, (uint16_t)sizeof payload);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == want);
+    n = list_ids(ids, counts, NULL);
+    CHECK(count_of(ids, counts, n, MOD_SCRC_ID) == 2u &&
+          count_of(ids, counts, n, 0xA201u) == 1u);
+
+    /* 3. atomic generation: a malformed same-id replacement verifies
+     * nowhere near the slot; a valid one swaps the image, resets only
+     * that id's exec counter and leaves the other module alone. */
+    memcpy(bad, mod_scrc_alt, len_scrc_alt);
+    bad[len_scrc_alt - 1u] ^= 0xA5u;
+    check_rsp(load_image(MOD_SCRC_ID, bad, len_scrc_alt, 64),
+              WPU_BR_T_LOAD_END, WPU_BST_VERIFY);
+    r = exec_staged(MOD_SCRC_ID, payload, (uint16_t)sizeof payload);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == want);
+    CHECK(load_image(MOD_SCRC_ID, mod_scrc_alt, len_scrc_alt, 250)->status ==
+          WPU_BST_OK);
+    r = exec_staged(MOD_SCRC_ID, payload, (uint16_t)sizeof payload);
+    CHECK(r != NULL && r->status == WPU_BST_OK &&
+          wpu_rd32(r->payload) == (uint32_t)sizeof payload);
+    n = list_ids(ids, counts, NULL);
+    CHECK(n == 2 && count_of(ids, counts, n, MOD_SCRC_ID) == 1u &&
+          count_of(ids, counts, n, 0xA201u) == 1u);
+
+    /* 4. ceiling isolation: the 64-byte reducer refuses an in/out above
+     * its own mem_ceiling before the VM runs; the resident pair still
+     * executes afterwards. */
+    check_rsp(exec_begin(0xA201u, 65u, 0u), WPU_BR_T_EXEC_BEGIN,
+              WPU_BST_OVERFLOW);
+    check_rsp(exec_begin(0xA201u, 9u, 65u), WPU_BR_T_EXEC_BEGIN,
+              WPU_BST_OVERFLOW);
+    r = exec_mod(0xA201u, (const uint8_t *)"123456789", 9u, 0u);
+    CHECK(r != NULL && r->status == WPU_BST_OK &&
+          wpu_rd32(r->payload) == 0xCBF43926u);
+    r = exec_staged(MOD_SCRC_ID, payload, 16u);
+    CHECK(r != NULL && r->status == WPU_BST_OK &&
+          wpu_rd32(r->payload) == 16u);
+
+    /* 5. cancellation: RESET_ALL aborts the in-flight staged EXEC,
+     * unloads both modules and zeroes the arena; the device still
+     * answers PING and reloads. */
+    CHECK(exec_begin(MOD_SCRC_ID, (uint16_t)sizeof payload, 0u)->status ==
+          WPU_BST_OK);
+    CHECK(exec_chunk(0u, payload, 250u)->status == WPU_BST_OK);
+    check_rsp(cmd(WPU_BR_T_RESET_ALL, NULL, 0), WPU_BR_T_RESET_ALL,
+              WPU_BST_OK);
+    check_rsp(exec_end(), WPU_BR_T_EXEC_END, WPU_BST_BAD_STATE);
+    CHECK(list_ids(ids, counts, NULL) == 0);
+    check_rsp(exec_mod(MOD_SCRC_ID, payload, 16u, 0u), WPU_BR_T_EXEC,
+              WPU_BST_NO_MODULE);
+    check_ping_ok();
+    CHECK(load_image(MOD_SCRC_ID, mod_scrc, len_scrc, 250)->status ==
+          WPU_BST_OK);
+    CHECK(load_image(0xA201u, mod_crc, len_crc, 250)->status == WPU_BST_OK);
+    r = exec_staged(MOD_SCRC_ID, payload, (uint16_t)sizeof payload);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == want);
+
+    /* 6. ownership: unload is per id; the survivor keeps running, and a
+     * second unload / unknown id answers NO_MODULE. */
+    check_rsp(unload_mod(0xA201u), WPU_BR_T_UNLOAD, WPU_BST_OK);
+    check_rsp(exec_mod(0xA201u, (const uint8_t *)"123456789", 9u, 0u),
+              WPU_BR_T_EXEC, WPU_BST_NO_MODULE);
+    r = exec_staged(MOD_SCRC_ID, payload, (uint16_t)sizeof payload);
+    CHECK(r != NULL && r->status == WPU_BST_OK && wpu_rd32(r->payload) == want);
+    check_rsp(unload_mod(MOD_SCRC_ID), WPU_BR_T_UNLOAD, WPU_BST_OK);
+    check_rsp(unload_mod(MOD_SCRC_ID), WPU_BR_T_UNLOAD, WPU_BST_NO_MODULE);
+    check_rsp(unload_mod(0xDEADBEEFu), WPU_BR_T_UNLOAD, WPU_BST_NO_MODULE);
+}
+
 int main(int argc, char **argv)
 {
     build_modules();
@@ -1466,6 +1647,7 @@ int main(int argc, char **argv)
     scenario_fuel_cap();
     scenario_output_ceiling_isolation();
     scenario_atomic_load_lifecycle();
+    scenario_two_module_gh16_17();
     scenario_fuzz();
     printf("wpu-bridge: %d checks, %d failures\n", checks, failures);
     return failures != 0;
