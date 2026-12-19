@@ -276,6 +276,14 @@ static PD_ZP uint8_t rc_next;   /* A2-1073: zeroed by drop_paths at PD_MOUNT */
 static PD_ZP uint16_t ref_ino;  /* A2-1073: zeroed by drop_lookup before first scan */
 static mx_inode_t ref_inode;
 
+/* The directory scan can resume at the next synthetic ProDOS block (A2-888,
+ * restored by A2-1977: without it every block rescanned from the start and
+ * `ls /bin` paid a quadratic walk). */
+static PD_ZP struct {
+    uint16_t ino, k;
+    uint32_t pos;
+} dircur;                       /* A2-1073: dircur.ino zeroed at PD_MOUNT; k/pos guarded */
+
 static NOINLINE void drop_paths(void)
 {
     uint8_t i;
@@ -289,6 +297,7 @@ NOINLINE void drop_lookup(void)
 {
     drop_paths();
     ref_ino = 0;
+    dircur.ino = 0;
     mx_lookup_dirty = 0;
 }
 
@@ -577,8 +586,11 @@ static void put_name(uint8_t *e, uint8_t stype, const char *name)
     }
 }
 
-/* Synthesize block k into stage. ref_node has loaded this directory inode. */
-static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
+/* Synthesize block k into stage. ref_node has loaded this directory inode.
+ * A2-1977: NOINLINE -- with the dircur resume, LTO inlining this into its
+ * one caller cost +344 B of Bank 59 text (over the fixed page); out of line
+ * the resume costs +99 B. */
+static NOINLINE uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
 {
     uint16_t first = k ? (uint16_t)(DIR_PER - 1 + (k - 1) * DIR_PER) : 0;
     uint16_t index = 0;
@@ -588,12 +600,13 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
     uint8_t *e;
 
     clear(stage, STAGE);
-    /* A2-1920: this used to resume a sequential walk at dircur.pos (the
-     * A2-888 optimization).  Bank 59 keeps only 22 B below the fixed page,
-     * and the wide-entry name continuation needs more than that, so the
-     * block synthesis rescans the directory from the start; the scan skips
-     * entries without reading their inodes, and mx_readdir reads from the
-     * cached zone.  Correct for any block order, just not free. */
+    /* A2-1977: resume the sequential walk where block k-1 ended (A2-888).
+     * Any other order (a seek, a reopen, another directory) rescans from
+     * the start, which is correct for any block order, just not free. */
+    if (k && k == dircur.k && f->ino == dircur.ino) {
+        pos = dircur.pos;
+        index = first;
+    }
     wr16(stage, k);                             /* previous block */
     wr16(stage + 2, k + 1 < dir_blocks(f->nfiles) ? k + 2 : 0);
     if (!k) {
@@ -625,6 +638,9 @@ static uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
         wr16(e + 0x25, f->ino);
         slot++;
     }
+    dircur.ino = f->ino;
+    dircur.k = (uint16_t)(k + 1);
+    dircur.pos = pos;
     return 0;
 }
 
@@ -702,6 +718,7 @@ static uint8_t do_open(void)
     f->mnt = pd.cur;
     f->pos = 0;
     f->flags = run ? PD_F_EXEC : 0;
+    dircur.ino = 0;
     if (mx_is_dir(&node)) {
         f->flags = PD_F_DIR;
         f->nfiles = count_files(&node);
