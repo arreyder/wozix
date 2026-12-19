@@ -30,6 +30,7 @@
 
 #include "a2fpga_maux.h"
 #include "a2fpga_proactive_sdk.h"
+#include "a2fpga_proactive_trace.h"
 #include "kstat.h"
 
 static uint8_t buf[256];
@@ -69,6 +70,38 @@ static int run_case(a2f_pro_sdk_t *s, uint8_t (*pat)(unsigned), unsigned n,
     }
     if (via_hw_out != NULL) {
         *via_hw_out = via_hw;
+    }
+    return 0;
+}
+
+/* A2-1889: replay the A2-1885 held-out trace and print the streaming
+ * counters so a later PHYSICAL run can compare against the RTL numbers
+ * (req/adv/hits/range/drops); stall and max_occ are RTL-sim-only. */
+static int counters_mode(a2f_pro_sdk_t *s, uint16_t base, uint16_t len)
+{
+    a2f_pro_trace_t t;
+    a2f_pro_sdk_counters_t cnt;
+    uint16_t addr;
+    uint8_t data;
+    unsigned req = 0u;
+    int rc;
+
+    (void)a2fpga_proactive_arm(s, base, len);
+    a2f_pro_trace_begin(&t);
+    while (a2f_pro_trace_next(&t, &addr, &data) != 0) {
+        s->io->write(s->io->ctx, addr, data);
+        req++;
+    }
+    rc = a2f_pro_sdk_counters(s, &cnt);
+    if (rc == A2F_PRO_SDK_OK) {
+        printf("a2proactive: counters req=%u adv=%lu hits=%lu range=%lu "
+               "drops=%lu fifo=%u stall=n/a max_occ=n/a\n",
+               req, (unsigned long)cnt.moved, (unsigned long)cnt.hits,
+               (unsigned long)cnt.range, (unsigned long)cnt.drops,
+               (unsigned)cnt.fifo);
+    } else {
+        printf("a2proactive: counters req=%u card absent -- adv/hits/"
+               "range/drops/stall/max_occ n/a\n", req);
     }
     return 0;
 }
@@ -197,9 +230,12 @@ int main(int argc, char **argv)
         }
         return bench(&s, base, len, rounds);
     }
+    if (argc > 1 && strcmp(argv[1], "--counters") == 0) {
+        return counters_mode(&s, base, len);
+    }
     if (argc > 1 && (strcmp(argv[1], "--help") == 0 ||
                      strcmp(argv[1], "-h") == 0)) {
-        printf("usage: a2proactive [--self-test | --bench [N] | --help]\n");
+        printf("usage: a2proactive [--self-test | --bench [N] | --counters | --help]\n");
         printf("  256-byte window snapshot via the A2FPGA proactive engine\n");
         printf("  env: WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD=0 force software\n");
         return 0;

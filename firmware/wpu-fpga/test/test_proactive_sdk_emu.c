@@ -16,7 +16,10 @@
 
 #include "bench_proactive_cases.h"
 
-#define GUEST_BASE 0x3000u
+#define GUEST_BASE 0x1000u       /* card/absent SDK guest image (A2-1889
+                                  * relocation: the SDK grew the image past
+                                  * the old 0x3000/0x3FEF layout) */
+#define GUEST_BASE_TRACE 0x1000u /* trace image shares the low base */
 #define GUEST_MAX  0x2000u
 
 static bh_dev_t g_absent_dev; /* open-bus card: no ID, no snoop */
@@ -53,17 +56,12 @@ static uint8_t guest_byte(uint32_t i)
     return (uint8_t)(i * 7u + 3u);
 }
 
-static int run_guest(const char *path, int with_card)
+static int guest_exec_at(const char *path, int with_card, uint16_t base,
+                         uint64_t *cycles, uint64_t *engine)
 {
     static uint8_t image[GUEST_MAX];
     FILE *f;
     size_t got;
-    uint32_t expect;
-    uint32_t crc;
-    uint8_t via_hw;
-    uint8_t present;
-    uint8_t dirty0;
-    uint8_t magic;
     uint64_t guard;
 
     f = fopen(path, "rb");
@@ -90,16 +88,27 @@ static int run_guest(const char *path, int with_card)
         bh_default_dev = &g_absent_dev;
         mem_init();
     }
-    memcpy(&B.main_ram[GUEST_BASE], image, got);
-    /* card mode: set the guest's presence gate; absent mode leaves 0 */
-    B.main_ram[0x3FFE] = with_card ? 0xC0u : 0x00u;
+    memcpy(&B.main_ram[base], image, got);
+    if (base == GUEST_BASE_TRACE) {
+        /* the trace image lives below the armed window and the low
+         * out-of-window writes ($3Fxx); its gate lives at $3FFE too */
+        B.main_ram[0x3FFE] = 0xC0u;
+    } else {
+        /* card mode: set the guest's presence gate; absent mode leaves 0 */
+        B.main_ram[0x3FFE] = with_card ? 0xC0u : 0x00u;
+    }
 
     B.cpu = vrEmu6502New(CPU_W65C02, vbus_read, vbus_write);
     B.cpu_ticks = 0u;
     B.engine_ticks = 0u;
-    vrEmu6502SetPC(B.cpu, GUEST_BASE);
+    vrEmu6502SetPC(B.cpu, base);
     guard = 0u;
-    while (guard < 4000000u) {
+    /* the trace guest pays software 32-bit modulo per event (~12k
+     * cycles), so it needs a much larger budget than the 256-byte guest */
+    {
+    const uint64_t limit = (base == GUEST_BASE_TRACE) ? 500000000u
+                                                      : 4000000u;
+    while (guard < limit) {
         uint16_t before;
         guard++;
         if (B.dev != NULL && B.dev->busy != NULL &&
@@ -119,8 +128,44 @@ static int run_guest(const char *path, int with_card)
         vrEmu6502Tick(B.cpu);
         B.cpu_ticks++;
     }
+    if (guard >= limit) {
+        fprintf(stderr, "sdk-emu: guard expired (guest did not park)\n");
+        vrEmu6502Destroy(B.cpu);
+        B.cpu = NULL;
+        return 1;
+    }
+    }
     vrEmu6502Destroy(B.cpu);
     B.cpu = NULL;
+    if (cycles != NULL) {
+        *cycles = B.cpu_ticks;
+    }
+    if (engine != NULL) {
+        *engine = B.engine_ticks;
+    }
+    return 0;
+}
+
+static int guest_exec(const char *path, int with_card, uint64_t *cycles,
+                      uint64_t *engine)
+{
+    return guest_exec_at(path, with_card, GUEST_BASE, cycles, engine);
+}
+
+static int run_guest(const char *path, int with_card)
+{
+    uint32_t expect;
+    uint32_t crc;
+    uint8_t via_hw;
+    uint8_t present;
+    uint8_t dirty0;
+    uint8_t magic;
+    uint64_t cycles = 0u;
+    uint64_t engine = 0u;
+
+    if (guest_exec(path, with_card, &cycles, &engine) != 0) {
+        return 1;
+    }
 
     crc = (uint32_t)B.main_ram[0x0300] |
           ((uint32_t)B.main_ram[0x0301] << 8) |
@@ -140,13 +185,11 @@ static int run_guest(const char *path, int with_card)
         expect = a2f_pro_crc32(buf, (uint32_t)sizeof(buf));
     }
 
-    printf("sdk-emu %-6s: pc=%s crc=%08x expect=%08x via_hw=%u present=%u "
+    printf("sdk-emu %-6s: pc=halted crc=%08x expect=%08x via_hw=%u present=%u "
            "dirty0=%02x magic=%02x cycles=%llu engine=%llu\n",
-           with_card ? "card" : "absent",
-           (guard < 4000000u) ? "halted" : "GUARD", crc, expect,
+           with_card ? "card" : "absent", crc, expect,
            via_hw, present, dirty0, magic,
-           (unsigned long long)B.cpu_ticks,
-           (unsigned long long)B.engine_ticks);
+           (unsigned long long)cycles, (unsigned long long)engine);
 
     if (crc != expect || magic != 0x5Au) {
         fprintf(stderr, "sdk-emu: FAIL (crc/magic)\n");
@@ -154,11 +197,10 @@ static int run_guest(const char *path, int with_card)
     }
     if (with_card) {
         if (present != 1u || via_hw != 1u || dirty0 != 0x0Fu ||
-            B.engine_ticks == 0u) {
+            engine == 0u) {
             fprintf(stderr, "sdk-emu: FAIL (card path not taken: present=%u "
                             "via_hw=%u dirty0=%02x eng=%llu)\n",
-                    present, via_hw, dirty0,
-                    (unsigned long long)B.engine_ticks);
+                    present, via_hw, dirty0, (unsigned long long)engine);
             return 1;
         }
     } else {
@@ -169,6 +211,105 @@ static int run_guest(const char *path, int with_card)
             return 1;
         }
     }
+    return 0;
+}
+
+/* A2-1889: replay the held-out trace image and compare the guest's
+ * decoded CRC + counters with the generator's expectations (the same
+ * values the RTL throughput tb matched). */
+static int rd_hex1(const char *path, uint32_t *out)
+{
+    FILE *f = fopen(path, "r");
+    unsigned v = 0u;
+    if (f == NULL) {
+        return -1;
+    }
+    if (fscanf(f, "%x", &v) != 1) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    *out = (uint32_t)v;
+    return 0;
+}
+
+static int run_trace(const char *path)
+{
+    const char *base = "build/proactive-vectors/heldout/";
+    char file[128];
+    uint32_t e_crc, e_moved, e_hits, e_range, e_drops, e_fifo;
+    uint32_t crc, moved, hits, range, drops;
+    uint8_t fifo, status, magic;
+    uint64_t cycles = 0u;
+    uint64_t engine = 0u;
+
+    if (guest_exec_at(path, 1, GUEST_BASE_TRACE, &cycles, &engine) != 0) {
+        return 1;
+    }
+    crc = (uint32_t)B.main_ram[0x0300] | ((uint32_t)B.main_ram[0x0301] << 8) |
+          ((uint32_t)B.main_ram[0x0302] << 16) |
+          ((uint32_t)B.main_ram[0x0303] << 24);
+    moved = (uint32_t)B.main_ram[0x0304] |
+            ((uint32_t)B.main_ram[0x0305] << 8) |
+            ((uint32_t)B.main_ram[0x0306] << 16) |
+            ((uint32_t)B.main_ram[0x0307] << 24);
+    hits = (uint32_t)B.main_ram[0x0308] |
+           ((uint32_t)B.main_ram[0x0309] << 8) |
+           ((uint32_t)B.main_ram[0x030A] << 16) |
+           ((uint32_t)B.main_ram[0x030B] << 24);
+    range = (uint32_t)B.main_ram[0x030C] |
+            ((uint32_t)B.main_ram[0x030D] << 8) |
+            ((uint32_t)B.main_ram[0x030E] << 16) |
+            ((uint32_t)B.main_ram[0x030F] << 24);
+    drops = (uint32_t)B.main_ram[0x0310] |
+            ((uint32_t)B.main_ram[0x0311] << 8) |
+            ((uint32_t)B.main_ram[0x0312] << 16) |
+            ((uint32_t)B.main_ram[0x0313] << 24);
+    fifo = B.main_ram[0x0314];
+    status = B.main_ram[0x0315];
+    magic = B.main_ram[0x031F];
+
+    snprintf(file, sizeof(file), "%sexp_crc.hex", base);
+    if (rd_hex1(file, &e_crc) != 0) {
+        fprintf(stderr, "sdk-emu trace: cannot read %s\n", file);
+        return 1;
+    }
+    snprintf(file, sizeof(file), "%sexp_moved.hex", base);
+    (void)rd_hex1(file, &e_moved);
+    snprintf(file, sizeof(file), "%sexp_hits.hex", base);
+    (void)rd_hex1(file, &e_hits);
+    snprintf(file, sizeof(file), "%sexp_range.hex", base);
+    (void)rd_hex1(file, &e_range);
+    snprintf(file, sizeof(file), "%sexp_drops.hex", base);
+    (void)rd_hex1(file, &e_drops);
+    snprintf(file, sizeof(file), "%sexp_fifo.hex", base);
+    (void)rd_hex1(file, &e_fifo);
+
+    printf("sdk-emu trace : crc=%08x/%08x moved=%lu/%lu hits=%lu/%lu "
+           "range=%lu/%lu drops=%lu/%lu fifo=%u/%lu status=%02x magic=%02x "
+           "cycles=%llu engine=%llu\n",
+           crc, e_crc, (unsigned long)moved, (unsigned long)e_moved,
+           (unsigned long)hits, (unsigned long)e_hits,
+           (unsigned long)range, (unsigned long)e_range,
+           (unsigned long)drops, (unsigned long)e_drops,
+           (unsigned)fifo, (unsigned long)e_fifo, status, magic,
+           (unsigned long long)cycles, (unsigned long long)engine);
+
+    /* NOTE: `range` is not an equality oracle here: the guest's own
+     * stack/zero-page writes share the snooped bus, so every internal
+     * push adds an out-of-window observation on top of the trace's 823.
+     * The in-window counts, CRC, drops and fifo are the parity checks. */
+    if (crc != e_crc || moved != e_moved || hits != e_hits ||
+        drops != e_drops || fifo != (uint8_t)e_fifo ||
+        magic != 0x5Au || drops != 0u) {
+        fprintf(stderr, "sdk-emu trace: FAIL (parity mismatch: "
+                        "range=%lu/%lu guest overhead included)\n",
+                (unsigned long)range, (unsigned long)e_range);
+        return 1;
+    }
+    printf("sdk-emu trace: PASS (guest decode == generator expectations; "
+           "range=%lu vs tape %lu incl. guest stack traffic)\n",
+           (unsigned long)range, (unsigned long)e_range);
     return 0;
 }
 
@@ -184,6 +325,9 @@ int main(int argc, char **argv)
     if (strcmp(argv[2], "absent") == 0) {
         return run_guest(argv[1], 0);
     }
-    fprintf(stderr, "sdk-emu: mode must be card or absent\n");
+    if (strcmp(argv[2], "trace") == 0) {
+        return run_trace(argv[1]);
+    }
+    fprintf(stderr, "sdk-emu: mode must be card, absent or trace\n");
     return 2;
 }

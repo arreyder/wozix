@@ -124,6 +124,40 @@ int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed)
     return A2F_PRO_SDK_OK;
 }
 
+static uint32_t sdk_rreg32(a2f_pro_sdk_t *s, uint8_t idx)
+{
+    uint32_t v = 0u;
+    int k;
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(idx | 0x80u)); /* auto-increment */
+    for (k = 0; k < 4; k++) {
+        v |= (uint32_t)sdk_rd(s, A2F_PRO_EXT_DATA) << (8 * k);
+    }
+    return v;
+}
+
+int a2f_pro_sdk_counters(a2f_pro_sdk_t *s, a2f_pro_sdk_counters_t *out)
+{
+    if (s == NULL || out == NULL || s->io == NULL) {
+        return -1;
+    }
+    if (!s->present) {
+        out->moved = 0u;
+        out->hits = 0u;
+        out->range = 0u;
+        out->drops = 0u;
+        out->fifo = 0u;
+        out->status = 0u;
+        return A2F_PRO_SDK_ABSENT;
+    }
+    out->status = sdk_rreg(s, A2F_PRO_REG_STATUS);
+    out->moved = sdk_rreg32(s, A2F_PRO_REG_MOVED0);
+    out->hits = sdk_rreg32(s, A2F_PRO_REG_HITS0);
+    out->range = sdk_rreg32(s, A2F_PRO_REG_RANGE0);
+    out->drops = sdk_rreg32(s, A2F_PRO_REG_DROPS0);
+    out->fifo = sdk_rreg(s, A2F_PRO_REG_FIFO);
+    return A2F_PRO_SDK_OK;
+}
+
 int a2fpga_proactive_arm(a2f_pro_sdk_t *s, uint16_t base, uint16_t len)
 {
     uint8_t st;

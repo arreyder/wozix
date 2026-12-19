@@ -30,21 +30,31 @@ def main() -> int:
     phentsize = struct.unpack_from("<H", data, 0x2A)[0]
     phnum = struct.unpack_from("<H", data, 0x2C)[0]
 
-    flat = None
+    # Merge EVERY PT_LOAD at or above --vaddr: the linker can place the
+    # halt/init sections in separate segments, and dropping them left the
+    # guest parking in unloaded RAM (A2-1889).
+    segs = []
+    hi = args.vaddr
     for i in range(phnum):
         off = phoff + i * phentsize
         p_type, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _f, _a = \
             struct.unpack_from("<IIIIIIII", data, off)
-        if p_type != 1:  # PT_LOAD
+        if p_type != 1 or p_filesz == 0:  # only real PT_LOAD content
             continue
-        if p_vaddr <= args.vaddr < p_vaddr + p_filesz:
-            start = p_offset + (args.vaddr - p_vaddr)
-            flat = data[start:start + (p_filesz - (args.vaddr - p_vaddr))]
-            break
-    if flat is None:
-        print("extract_flat_elf: no PT_LOAD containing %#x" % args.vaddr,
+        if p_vaddr + p_filesz <= args.vaddr:
+            continue
+        segs.append((p_vaddr, p_offset, p_filesz))
+        hi = max(hi, p_vaddr + p_filesz)
+    if not segs:
+        print("extract_flat_elf: no PT_LOAD at or above %#x" % args.vaddr,
               file=sys.stderr)
         return 1
+    flat = bytearray(hi - args.vaddr)
+    for p_vaddr, p_offset, p_filesz in segs:
+        src = p_offset + max(0, args.vaddr - p_vaddr)
+        dst = max(0, p_vaddr - args.vaddr)
+        n = p_filesz - max(0, args.vaddr - p_vaddr)
+        flat[dst:dst + n] = data[src:src + n]
     with open(args.out, "wb") as f:
         f.write(flat)
 

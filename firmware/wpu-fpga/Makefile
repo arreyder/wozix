@@ -46,6 +46,7 @@ PRO_VEC_GEN := test/gen_proactive_vectors.c
 PRO_SDK_SRC  := src/a2fpga_proactive_sdk.c
 PRO_SDK_HDR  := include/a2fpga_proactive_sdk.h
 PRO_SDK_TEST := test/test_a2fpga_proactive_sdk.c
+PRO_TRACE_TEST := test/test_proactive_trace_parity.c
 PRO_RTL   := rtl/a2fpga_proactive.v
 PRO_TB    := rtl/tb_a2fpga_proactive.v
 PRO_SDK_GUEST  := test/proactive_sdk_guest.c
@@ -82,7 +83,8 @@ all: test
 test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_bulkio build/test_reducer build/test_sdk build/test_fpgabench \
       build/test_emu65_reducer build/test_crc32_core build/test_gh18 \
-      build/test_proactive build/test_proactive_sdk
+      build/test_proactive build/test_proactive_sdk \
+      build/test_proactive_trace_parity
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -95,6 +97,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_gh18
 	./build/test_proactive
 	./build/test_proactive_sdk
+	./build/test_proactive_trace_parity
 	sh test/check_gh18.sh
 	sh test/check-gowin-fit-selftest.sh
 	sh test/check-gowin-timing-selftest.sh
@@ -105,7 +108,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_sdk_asan build/test_fpgabench_asan \
            build/test_emu65_reducer_asan build/test_crc32_core_asan \
            build/test_gh18_asan build/test_proactive_asan \
-           build/test_proactive_sdk_asan
+           build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -118,6 +121,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_gh18_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_sdk_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_trace_parity_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # Machine-checked RTL handoff: regenerate the golden vectors twice, replay
@@ -125,7 +129,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 # Verilog testbench when iverilog/verilator exists, and prove the SDK
 # compiles for 65C02 with the pinned toolchain.
 rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan \
-           build/gen_proactive_vectors build/gen_proactive_vectors_asan
+           build/gen_proactive_vectors build/gen_proactive_vectors_asan \
+           build/test_proactive_trace_parity
 	mkdir -p build/rtl-vectors
 	./build/gen_rtl_vectors --out build/rtl-vectors/run1.txt
 	./build/gen_rtl_vectors --out build/rtl-vectors/run2.txt
@@ -149,6 +154,7 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan \
 	for f in build/proactive-vectors/a/*; do \
 	  cmp "$$f" "build/proactive-vectors/asan/$$(basename $$f)"; done
 	./build/gen_proactive_vectors --heldout build/proactive-vectors/heldout
+	./build/test_proactive_trace_parity
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -g2005 -DA2FPGA_SIM -o build/proactive.vvp $(PRO_RTL) $(PRO_TB) && \
 	  vvp build/proactive.vvp > build/proactive-rtl.log 2>&1 && \
@@ -318,12 +324,12 @@ build/proactive_sdk_rt.o: $(PRO_SDK_RT)
 
 build/proactive-sdk-guest.bin: build/proactive_sdk_guest.o build/proactive_sdk_sdk.o \
                                build/proactive_sdk_start.o build/proactive_sdk_rt.o
-	$(PRO_LLD) --image-base=0 -Ttext=0x3000 --defsym=__stack=0x3FEF \
+	$(PRO_LLD) --image-base=0 -Ttext=0x1000 --defsym=__stack=0x2FEF \
 	    $(PRO_RC_DEFS) -o build/proactive-sdk-guest.elf \
 	    build/proactive_sdk_start.o build/proactive_sdk_guest.o \
 	    build/proactive_sdk_sdk.o build/proactive_sdk_rt.o $(PRO_RT_LIBS)
 	python3 test/extract_flat_elf.py build/proactive-sdk-guest.elf \
-	    --vaddr 0x3000 --out $@
+	    --vaddr 0x1000 --out $@
 
 build/test_proactive_sdk_emu: $(PRO_SDK_EMU) $(PRO_CASES) $(HARNESS_HDR) \
                               $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) \
@@ -381,6 +387,25 @@ build/test_proactive_sdk_asan: $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC) \
                                $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC)
+
+# A2-1889: HOST parity of the SDK decode path against the held-out tape.
+build/proactive-vectors/heldout/exp_crc.hex: build/gen_proactive_vectors
+	mkdir -p build/proactive-vectors/heldout
+	./build/gen_proactive_vectors --heldout build/proactive-vectors/heldout
+
+build/test_proactive_trace_parity: $(PRO_TRACE_TEST) \
+                                   build/proactive-vectors/heldout/exp_crc.hex \
+                                   $(PRO_SDK_SRC) $(PRO_SRC) $(PRO_SDK_HDR) \
+                                   $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_TRACE_TEST) $(PRO_SDK_SRC) $(PRO_SRC)
+
+build/test_proactive_trace_parity_asan: $(PRO_TRACE_TEST) \
+                                        build/proactive-vectors/heldout/exp_crc.hex \
+                                        $(PRO_SDK_SRC) $(PRO_SRC) $(PRO_SDK_HDR) \
+                                        $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_TRACE_TEST) $(PRO_SDK_SRC) $(PRO_SRC)
 
 build/test_proactive_asan: $(PRO_SRC) $(PRO_TEST) $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build

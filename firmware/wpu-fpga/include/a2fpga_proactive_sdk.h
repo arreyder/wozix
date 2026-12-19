@@ -65,6 +65,23 @@ int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
 /* Set the CRC running seed (pre-final-xor state) for the next ARM. */
 int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed);
 
+/* A2-1889: the streaming counters the card exposes (write counts since
+ * ARM).  `moved` is the drained/observed count (the RTL tape's `adv`),
+ * `hits` the in-window writes, `range` the out-of-window writes, `drops`
+ * the overflow losses (0 = healthy) and `fifo` the queued writes at read
+ * time.  RTL-sim-only metrics (stall cycles, peak occupancy) are not part
+ * of the register map.  Returns A2F_PRO_SDK_ABSENT without a card. */
+typedef struct {
+    uint32_t moved;
+    uint32_t hits;
+    uint32_t range;
+    uint32_t drops;
+    uint8_t  fifo;
+    uint8_t  status;
+} a2f_pro_sdk_counters_t;
+
+int a2f_pro_sdk_counters(a2f_pro_sdk_t *s, a2f_pro_sdk_counters_t *out);
+
 /* Fail-closed wrapper: the caller has published `buf` (len bytes into
  * the armed window) through normal stores.  Queries the card; on any
  * non-OK result recomputes the CRC32 in software over `buf` and fills a
