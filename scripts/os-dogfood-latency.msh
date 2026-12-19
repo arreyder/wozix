@@ -9,6 +9,16 @@
 # is the harness wrapper.  W13 (`time -p true`, marks 27/28) prices that
 # wrapper in the same boot, so the scorer can also report
 # window-minus-wrapper as a second, independent estimate of the command.
+#
+# A2-1949: W4's 60 s timeout killed `du /bin` mid-walk (rc=124, the last
+# Pillar 4 FAIL).  sim.c measured the walk: 212 entries in ~118-123 M
+# cycles = 110-120 s with an instant disk, i.e. slow traversal, not a
+# hang.  The guest `timeout` busy-polls SC_WAITJOB(WJ_NOHANG) and steals
+# CPU from a long child (sim: `timeout 240 du /bin` 174.5 s vs bare
+# `du /bin` 110.2 s), so timing a long command through it would gate the
+# poll overhead, not the command.  Like every other row here, W4 is now
+# the bare command; the phase wait bounds the script and a future hang
+# shows up as a truncated L-DONE instead of a fake rc=124.
 D=/root/os-dogfood
 cd $D
 echo L-START > lat.log
@@ -33,7 +43,7 @@ rc=$?
 mkmark 8
 echo W3 lsal rc=$rc >> lat.log
 mkmark 9
-time -p timeout 60 du /bin > lat-du.out 2>> lat-time.log
+time -p du /bin > lat-du.out 2>> lat-time.log
 rc=$?
 mkmark 10
 echo W4 du rc=$rc >> lat.log

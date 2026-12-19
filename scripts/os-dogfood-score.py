@@ -46,13 +46,18 @@ P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # Pillar 4: (open mark, close mark, label, rc-name, budget seconds).
 # Budgets gate the guest `time -p real` (true command latency); the window
 # is the EMU diagnostic.  W13 prices the harness wrapper (A2-1945 F2).
+# A2-1949: W4 `du /bin` walks 212 entries; sim.c measured 110-120 s
+# cycle-exact (instant disk), so the old 60 s timeout always killed it
+# (rc=124) and the 75 s budget could never be met.  Budget 130 s now
+# gates the real walk; the guest `timeout` wrapper was dropped because
+# it busy-polls (174.5 s vs 110.2 s bare for the same walk).
 CALIBRATION = (27, 28, 'wraptime', 'W13 wraptime', 8.0)
 WINDOWS = [
     (1, 2, 'uptime', 'W0 uptime', 3.0),
     (3, 4, 'ls /bin', 'W1 ls', 5.0),
     (5, 6, 'ls -1 /bin', 'W2 ls1', 5.0),
     (7, 8, 'ls -al /', 'W3 lsal', 4.0),
-    (9, 10, 'du /bin', 'W4 du', 75.0),
+    (9, 10, 'du /bin', 'W4 du', 130.0),
     (11, 12, 'tar -cf /etc', 'W5 tarcf', 40.0),
     (13, 14, 'tar -tf', 'W6 tartf', 25.0),
     (15, 16, 'lsslot', 'W7 lsslot', 10.0),
@@ -126,7 +131,9 @@ def self_test():
         d.mkdir(parents=True)
     # W0..W12 + W13: every window wall = real + 9.0 s of harness wrapper,
     # so an inflated window must not fail a command whose real fits budget.
-    reals = [3.1, 73.6, 73.5, 16.6, 63.3, 57.8, 23.1, 9.8, 1.4, 2.2, 6.8, 3.8, 10.9, 0.5]
+    # A2-1949: W4 is a *finished* du (real 120.5 <= budget 130), not the
+    # old rc=124 kill; the rc=124 FAIL case is re-checked below.
+    reals = [3.1, 73.6, 73.5, 16.6, 120.5, 57.8, 23.1, 9.8, 1.4, 2.2, 6.8, 3.8, 10.9, 0.5]
     marks, t = [], 100.0
     for i in range(13):
         wall = reals[i] + 9.0
@@ -138,7 +145,7 @@ def self_test():
     (ex / 'lat-time.log').write_text(''.join(
         'real %s\nuser 0.1\nsys 0.0\n' % v for v in reals))
     rcs = ['W0 uptime rc=0', 'W1 ls rc=0', 'W2 ls1 rc=0', 'W3 lsal rc=0',
-           'W4 du rc=124', 'W5 tarcf rc=0', 'W6 tartf rc=0', 'W7 lsslot rc=0',
+           'W4 du rc=0', 'W5 tarcf rc=0', 'W6 tartf rc=0', 'W7 lsslot rc=0',
            'W8 hosts rc=0', 'W9 ps rc=0', 'W10 df rc=0', 'W11 free rc=0',
            'W12 id rc=0', 'W13 wraptime rc=0']
     (ex / 'lat.log').write_text('L-START\n' + '\n'.join(rcs) + '\nL-DONE\n')
@@ -161,7 +168,16 @@ def self_test():
     ck(abs(hosts['overhead_s'] - 9.0) < 0.02, 'W8 overhead (wall - real) ~9.0')
     ck(abs(hosts['wrapper_s'] - 8.5) < 0.02, 'W13 wrapper (wall - real) ~8.5')
     ck(abs(hosts['command_est_s'] - 1.9) < 0.02, 'W8 est_cmd = wall - wrapper ~1.9')
-    ck(lat['du /bin']['status'] == 'FAIL', 'rc=124 du is FAIL')
+    ck(lat['du /bin']['status'] == 'PASS', 'du 120.5 s rc=0 fits the 130 s budget')
+    # A2-1949: an rc=124 kill is still FAIL under the new budget.
+    (ex / 'lat.log').write_text('L-START\n' + '\n'.join(
+        rcs[:4] + ['W4 du rc=124'] + rcs[5:]) + '\nL-DONE\n')
+    _score_dir(run, ex, out)
+    lat2 = {r['label']: r for r in _json.loads(
+        (out / 'scoreboard.json').read_text())['latency']}
+    ck(lat2['du /bin']['status'] == 'FAIL',
+       'rc=124 du is FAIL under the 130 s budget')
+    (ex / 'lat.log').write_text('L-START\n' + '\n'.join(rcs) + '\nL-DONE\n')
     ck(lat['uptime']['status'] == 'SLOW', 'real 3.1 > budget 3.0 is SLOW')
     ck(lat['wraptime']['status'] == 'PASS', 'W13 calibration row is scored')
     f1row = [r for r in sb['rows'] if r[1] == 'p3 F1 reserved-word survives']
