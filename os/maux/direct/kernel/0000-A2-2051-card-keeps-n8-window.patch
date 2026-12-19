@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agent-3 <agent-3@wozix.invalid>
+Date: Sat, 19 Dec 2026 16:02:06 -0600
+Subject: [PATCH] A2-2051: direct card keeps the qualified A2-2025 N8 window
+ bytes
+
+Reverts play patch 0041 (third_party/patches/maux) before the direct
+stack so the pinned card kernel (34,258 B, card 82546bc2) is
+source-identical. Drop this patch when a card qualification adopts
+the fall-through.
+---
+ src/kernel/tty5.s | 46 +++++++++++++++++++++++-----------------------
+ 1 file changed, 23 insertions(+), 23 deletions(-)
+
+diff --git a/src/kernel/tty5.s b/src/kernel/tty5.s
+index 2e1df26..37f43ae 100644
+--- a/src/kernel/tty5.s
++++ b/src/kernel/tty5.s
+@@ -83,17 +83,31 @@ N8_SETUP
+ * bytes. The aux READS through either window ride the
+ * 80STORE+PAGE2 route.
+ N8_AUX_ON
++            stz   BANKSEL                  ;the video scanner
++                                           ;reads bank 0 ONLY --
++                                           ;and BANKSEL is
++                                           ;sticky with someone
++                                           ;else's bank
++            sta   SET80STORE
++            sta   PAGE2ON
+             sta   RAMWRTAUX                ;A2-2006: a decode
+                                            ;that follows RAMWRT
+                                            ;(a2emu65, the A2FPGA
+                                            ;HDMI shadow) sees the
+                                            ;clear/scroll/even-
+-                                           ;column stores too.
+-                                           ;A2-2051: set FIRST,
+-                                           ;then fall into the
+-                                           ;read-window open --
+-                                           ;no store between
+-                                           ;(sei held by caller)
++                                           ;column stores too
++            rts
++
++N8_AUX_OFF
++            sta   RAMWRTMAIN               ;close the route
++                                           ;(steady state)
++            sta   PAGE2OFF
++            sta   CLR80STORE               ;STEADY STATE is off
++                                           ;(mm.hw.equ) --
++                                           ;fork/BankCopy and
++                                           ;S1's sabotage gate
++                                           ;depend on it
++            jmp   PRC_SEL_CRBNK
+ 
+ * N8_AUXR_ON / N8_AUXR_OFF -- the aux-half READ window
+ * (A2-2025). The original 80STORE+PAGE2 open, no RAMWRT: for
+@@ -102,30 +116,16 @@ N8_AUX_ON
+ * would route those stores into aux bank 0 and the main-RAM
+ * read after the window would see stale bytes (A2-2024).
+ * 80STORE+PAGE2 serves the reads; the stores stay main. Same
+-* caller contract (php/sei; OFF clobbers A/X/Y). A2-2051: the
+-* write pair falls through into this pair (play tree -19 B).
++* caller contract (php/sei; OFF clobbers A/X/Y).
+ N8_AUXR_ON
+-            stz   BANKSEL                  ;the video scanner
+-                                           ;reads bank 0 ONLY --
+-                                           ;and BANKSEL is
+-                                           ;sticky with someone
+-                                           ;else's bank
++            stz   BANKSEL
+             sta   SET80STORE
+             sta   PAGE2ON
+             rts
+ 
+-N8_AUX_OFF
+-            sta   RAMWRTMAIN               ;close the route
+-                                           ;(steady state), then
+-                                           ;fall into the read-
+-                                           ;window close
+ N8_AUXR_OFF
+             sta   PAGE2OFF
+-            sta   CLR80STORE               ;STEADY STATE is off
+-                                           ;(mm.hw.equ) --
+-                                           ;fork/BankCopy and
+-                                           ;S1's sabotage gate
+-                                           ;depend on it
++            sta   CLR80STORE
+             jmp   PRC_SEL_CRBNK
+ 
+ * N8_STORE -- display byte A -> (VC_ROW, VC_COL).
+-- 
+2.53.0
+

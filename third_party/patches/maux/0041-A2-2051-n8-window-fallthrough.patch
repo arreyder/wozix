@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agent-3 <agent-3@wozix.invalid>
+Date: Sat, 19 Dec 2026 16:01:58 -0600
+Subject: [PATCH] A2-2051: N8 write window falls through into the read window
+ (play flat -19 B)
+
+N8_AUX_ON now sets RAMWRTAUX first and falls into N8_AUXR_ON;
+N8_AUX_OFF clears RAMWRTMAIN and falls into N8_AUXR_OFF. Same
+softswitch set per window (no store between the switches, caller
+holds sei). Reclaims the A2-2025 overflow of PT_HOLD (-17 B).
+The direct card build reverts this first (os/maux/direct/kernel/
+0000-*) so the qualified card bytes stay pinned.
+---
+ src/kernel/tty5.s | 46 +++++++++++++++++++++++-----------------------
+ 1 file changed, 23 insertions(+), 23 deletions(-)
+
+diff --git a/src/kernel/tty5.s b/src/kernel/tty5.s
+index 37f43ae..2e1df26 100644
+--- a/src/kernel/tty5.s
++++ b/src/kernel/tty5.s
+@@ -83,31 +83,17 @@ N8_SETUP
+ * bytes. The aux READS through either window ride the
+ * 80STORE+PAGE2 route.
+ N8_AUX_ON
+-            stz   BANKSEL                  ;the video scanner
+-                                           ;reads bank 0 ONLY --
+-                                           ;and BANKSEL is
+-                                           ;sticky with someone
+-                                           ;else's bank
+-            sta   SET80STORE
+-            sta   PAGE2ON
+             sta   RAMWRTAUX                ;A2-2006: a decode
+                                            ;that follows RAMWRT
+                                            ;(a2emu65, the A2FPGA
+                                            ;HDMI shadow) sees the
+                                            ;clear/scroll/even-
+-                                           ;column stores too
+-            rts
+-
+-N8_AUX_OFF
+-            sta   RAMWRTMAIN               ;close the route
+-                                           ;(steady state)
+-            sta   PAGE2OFF
+-            sta   CLR80STORE               ;STEADY STATE is off
+-                                           ;(mm.hw.equ) --
+-                                           ;fork/BankCopy and
+-                                           ;S1's sabotage gate
+-                                           ;depend on it
+-            jmp   PRC_SEL_CRBNK
++                                           ;column stores too.
++                                           ;A2-2051: set FIRST,
++                                           ;then fall into the
++                                           ;read-window open --
++                                           ;no store between
++                                           ;(sei held by caller)
+ 
+ * N8_AUXR_ON / N8_AUXR_OFF -- the aux-half READ window
+ * (A2-2025). The original 80STORE+PAGE2 open, no RAMWRT: for
+@@ -116,16 +102,30 @@ N8_AUX_OFF
+ * would route those stores into aux bank 0 and the main-RAM
+ * read after the window would see stale bytes (A2-2024).
+ * 80STORE+PAGE2 serves the reads; the stores stay main. Same
+-* caller contract (php/sei; OFF clobbers A/X/Y).
++* caller contract (php/sei; OFF clobbers A/X/Y). A2-2051: the
++* write pair falls through into this pair (play tree -19 B).
+ N8_AUXR_ON
+-            stz   BANKSEL
++            stz   BANKSEL                  ;the video scanner
++                                           ;reads bank 0 ONLY --
++                                           ;and BANKSEL is
++                                           ;sticky with someone
++                                           ;else's bank
+             sta   SET80STORE
+             sta   PAGE2ON
+             rts
+ 
++N8_AUX_OFF
++            sta   RAMWRTMAIN               ;close the route
++                                           ;(steady state), then
++                                           ;fall into the read-
++                                           ;window close
+ N8_AUXR_OFF
+             sta   PAGE2OFF
+-            sta   CLR80STORE
++            sta   CLR80STORE               ;STEADY STATE is off
++                                           ;(mm.hw.equ) --
++                                           ;fork/BankCopy and
++                                           ;S1's sabotage gate
++                                           ;depend on it
+             jmp   PRC_SEL_CRBNK
+ 
+ * N8_STORE -- display byte A -> (VC_ROW, VC_COL).
+-- 
+2.53.0
+
