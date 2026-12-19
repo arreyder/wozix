@@ -2548,6 +2548,8 @@ static void p_workload(unsigned rounds)
 
 DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
         'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
+        'cmp': ['c_len1', 'c_len2', 'c_reads', 'c_writes', 'c_ret', 'c_out1', 'c_out2'],
+        'comm': ['m_len1', 'm_len2', 'm_reads', 'm_writes', 'm_ret', 'm_out1', 'm_out2'],
         'tr': ['t_len', 't_writes', 't_reads', 't_ret', 't_out'],
         'cut': ['c_len', 'c_writes', 'c_reads', 'c_ret', 'c_out'],
         'paste': ['pa_len', 'pa_writes', 'pa_reads', 'pa_ret', 'pa_out'],
@@ -3074,7 +3076,209 @@ static void p_workload(unsigned rounds)
 }
 """, [])
 
-DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192,
+WORKLOADS['cmp'] = ("""
+#include <unistd.h>
+
+#define C_N 4096
+static unsigned char c_fa[C_N], c_fb[C_N];
+static unsigned char c_out1[4096];
+static unsigned char c_out2[256];
+static unsigned long c_len1, c_len2, c_reads, c_writes;
+static volatile unsigned long c_ret;
+static unsigned long c_oa, c_ob;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned char *src;
+    unsigned long *off;
+    unsigned long i;
+
+    ++c_reads;
+    if (fd == 3) { src = c_fa; off = &c_oa; }
+    else { src = c_fb; off = &c_ob; }
+    if (*off >= C_N)
+        return 0;
+    if (n > C_N - *off)
+        n = C_N - *off;
+    for (i = 0; i < n; ++i)
+        q[i] = src[*off + i];
+    *off += n;
+    return (ssize_t)n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    unsigned char *dst = (fd == 1) ? c_out1 : c_out2;
+    unsigned long *len = (fd == 1) ? &c_len1 : &c_len2;
+    size_t i;
+
+    ++c_writes;
+    for (i = 0; i < n; ++i) {
+        if (*len < ((fd == 1) ? sizeof c_out1 : sizeof c_out2))
+            dst[*len] = q[i];
+        ++*len;
+    }
+    return (ssize_t)n;
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)flags;
+    if (path[0] == 'f' && path[1] == '1')
+        return 3;
+    if (path[0] == 'f' && path[1] == '2')
+        return 4;
+    return -1;
+}
+
+int close(int fd) { (void)fd; return 0; }
+
+static void c_setup(void)
+{
+    unsigned i;
+    unsigned long s = 0x1234;
+
+    for (i = 0; i < C_N; ++i) {
+        unsigned char v;
+
+        s = s * 1103515245UL + 12345UL;
+        /* decode-neutral bytes (A2-1839): the base revision predates the
+         * A2-1782 maux text decode, so keep every byte < 0x80 with no CR;
+         * otherwise the two revisions correctly disagree on line counts
+         * and the A/B would measure semantics, not block I/O. */
+        v = (unsigned char)((s >> 16) & 0x7F);
+        c_fa[i] = (v == 0x0D) ? 0x2E : v;
+    }
+    for (i = 0; i < C_N; ++i)
+        c_fb[i] = c_fa[i];
+    c_fb[C_N - 1] ^= 0x01;      /* differ only at the last byte, so both
+                                 * builds must read all 4096 bytes first */
+}
+
+static char *c_v[] = { "cmp", "f1", "f2", 0 };
+
+static void c_workload(unsigned rounds)
+{
+    unsigned r;
+
+    c_setup();
+    for (r = 0; r < rounds; ++r) {
+        c_oa = c_ob = 0;
+        c_len1 = c_len2 = 0;
+        c_ret += (unsigned long)cmp_prod_main(3, c_v);
+    }
+}
+""" % {'out': OUT}, [])
+
+WORKLOADS['comm'] = ("""
+#include <unistd.h>
+
+#define M_LINES 128
+#define M_W 32
+#define M_N (M_LINES * M_W)
+static unsigned char m_fa[M_N], m_fb[M_N];
+static unsigned long m_na, m_nb;
+static unsigned char m_out1[8192];
+static unsigned char m_out2[256];
+static unsigned long m_len1, m_len2, m_reads, m_writes;
+static volatile unsigned long m_ret;
+static unsigned long m_oa, m_ob;
+
+static unsigned m_line(unsigned char *dst, unsigned k, char col)
+{
+    unsigned i;
+
+    if (k %% 3 == 1 && col == 'b')
+        return 0;
+    if (k %% 3 == 2 && col == 'a')
+        return 0;
+    dst[0] = (unsigned char)(k %% 3 == 0 ? 'c' : col);
+    dst[1] = (unsigned char)('0' + (k / 100) %% 10);
+    dst[2] = (unsigned char)('0' + (k / 10) %% 10);
+    dst[3] = (unsigned char)('0' + k %% 10);
+    for (i = 4; i < M_W - 1; ++i)
+        dst[i] = (unsigned char)(' ' + ((k + i) %% 40));
+    dst[M_W - 1] = 10;
+    return M_W;
+}
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = (unsigned char *)p;
+    unsigned char *src;
+    unsigned long *off, *len;
+    unsigned long i;
+
+    ++m_reads;
+    if (fd == 3) { src = m_fa; off = &m_oa; len = &m_na; }
+    else { src = m_fb; off = &m_ob; len = &m_nb; }
+    if (*off >= *len)
+        return 0;
+    if (n > *len - *off)
+        n = *len - *off;
+    for (i = 0; i < n; ++i)
+        q[i] = src[*off + i];
+    *off += n;
+    return (ssize_t)n;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    unsigned char *dst = (fd == 1) ? m_out1 : m_out2;
+    unsigned long *len = (fd == 1) ? &m_len1 : &m_len2;
+    size_t i;
+
+    ++m_writes;
+    for (i = 0; i < n; ++i) {
+        if (*len < ((fd == 1) ? sizeof m_out1 : sizeof m_out2))
+            dst[*len] = q[i];
+        ++*len;
+    }
+    return (ssize_t)n;
+}
+
+int open(const char *path, int flags, ...)
+{
+    (void)flags;
+    if (path[0] == 'f' && path[1] == '1')
+        return 3;
+    if (path[0] == 'f' && path[1] == '2')
+        return 4;
+    return -1;
+}
+
+int close(int fd) { (void)fd; return 0; }
+
+static void m_setup(void)
+{
+    unsigned k;
+
+    m_na = m_nb = 0;
+    for (k = 0; k < M_LINES; ++k) {
+        m_na += m_line(m_fa + m_na, k, 'a');
+        m_nb += m_line(m_fb + m_nb, k, 'b');
+    }
+}
+
+static char *m_v[] = { "comm", "f1", "f2", 0 };
+
+static void c_workload(unsigned rounds)
+{
+    unsigned r;
+
+    m_setup();
+    for (r = 0; r < rounds; ++r) {
+        m_oa = m_ob = 0;
+        m_len1 = m_len2 = 0;
+        m_ret += (unsigned long)comm_prod_main(3, m_v);
+    }
+}
+""" % {'out': OUT}, [])
+
+DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 'c_out1': 4096, 'c_out2': 256, 'm_out1': 8192, 'm_out2': 256, 't_out': 8192,
              'c_out': 8192, 'pa_out': 4096,
              'b_out': 8192, 'g_out': 6144, 'd_out': 8192,
              'o_out': 2048, 'v_out': 4096, 'j_out': 4096, 'f_out': 4096,
@@ -3156,7 +3360,7 @@ def run(binary, tool, tmp):
 
 def main():
     tools = ['seq', 'hexdump', 'tac', 'base64', 'rgrep', 'du',
-             'tr', 'cut', 'paste',
+             'tr', 'cut', 'paste', 'cmp', 'comm',
              'bsort', 'vmstat', 'jq', 'df', 'stat', 'lsx', 'tree',
              'free', 'bc', 'lsblk', 'dmesg', 'ed', 'pgrep', 'wall', 'unzx02',
              'fatcp', 'dos33cp', 'pdcp', 'who', 'lsslot', 'tar', 'fsck',

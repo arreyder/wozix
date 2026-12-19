@@ -65,6 +65,51 @@ static void st_u(unsigned long v)
     int nd = 0;
     if (v == 0) {
         d[nd++] = '0';
+    } else if (v <= 65535UL) {
+        /* A2-1842: 16-bit fast path -- unsigned division is __udivhi3,
+         * the 32-bit loop pays __udivsi3 per two digits. */
+        unsigned w = (unsigned)v;
+        while (w >= 100u) {
+            unsigned q = w / 100u;
+            unsigned r = w - q * 100u;
+            d[nd++] = st_dec2[r * 2 + 1];
+            d[nd++] = st_dec2[r * 2];
+            w = q;
+        }
+        if (w >= 10u) {
+            d[nd++] = st_dec2[w * 2 + 1];
+            d[nd++] = st_dec2[w * 2];
+        } else {
+            d[nd++] = (char)('0' + (int)w);
+        }
+    } else if (v <= 6553599UL) {
+        /* A2-1842: one long division by 10,000, then two pair lookups.
+         * The plain loop paid __udivsi3 per two digits; this pays one for
+         * the whole number plus 16-bit arithmetic. */
+        unsigned long q = v / 10000UL;
+        unsigned r = (unsigned)(v - q * 10000UL);
+        unsigned r1 = r / 100u;
+        unsigned r2 = r - r1 * 100u;
+        unsigned w = (unsigned)q;
+        /* digits are stored little-endian and reversed on output: the 4
+         * low digits of r come first, then the quotient's digits. */
+        d[nd++] = st_dec2[r2 * 2 + 1];
+        d[nd++] = st_dec2[r2 * 2];
+        d[nd++] = st_dec2[r1 * 2 + 1];
+        d[nd++] = st_dec2[r1 * 2];
+        while (w >= 100u) {
+            unsigned qq = w / 100u;
+            unsigned rr = w - qq * 100u;
+            d[nd++] = st_dec2[rr * 2 + 1];
+            d[nd++] = st_dec2[rr * 2];
+            w = qq;
+        }
+        if (w >= 10u) {
+            d[nd++] = st_dec2[w * 2 + 1];
+            d[nd++] = st_dec2[w * 2];
+        } else if (w != 0) {
+            d[nd++] = (char)('0' + (int)w);
+        }
     } else {
         while (v >= 100UL) {
             unsigned long q = v / 100UL;
