@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""A2-1928 — score a 4-Pillar Wozix OS dogfood run (HOST, 0 boots).
+
+Reads the harness result.json (mark windows + cpu_clock) and the guest
+files extracted by scripts/test-os-dogfood.sh, then prints the executive
+scoreboard and the per-command latency table.  ``--strict`` exits nonzero
+on any FAIL/BUDGET_FAIL so the same script works as a live diagnostic and
+as a release gate.
+
+  scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
+"""
+import argparse
+import json
+import os
+import re
+import sys
+
+# Pillar 1 rc expectations: zero / nonzero (a bare for/if argument kills msh
+# scripts, so all labels avoid reserved words -- A2-1928 F1).
+P1_ZERO = {
+    'cp', 'readdir', 'dot', 'dotdot', 'mv-same', 'mv-cross', 'moved-stat',
+    'open-before-unlink', 'unlink', 'rmdir-empty', 'chmod', 'stat', 'lsl',
+    'lstat one.copy', 'lstat one.txt', 'lstat sub', 'openread one.copy',
+    'openread one.txt', 'openread sub',
+}
+P1_NONZERO = {
+    'open-after-unlink', 'rmdir-nonempty', 'enoent', 'eisdir', 'enotdir',
+}
+P2_CHECKS = {
+    'quote', 'arith', 'var', 'loop', 'glob', 'stderr-null', 'wc',
+    'head', 'tail', 'sort', 'grep', 'cmp', 'pipe', 'catbig', 'sort2',
+    'comm', 'cut', 'tr', 'tar-cf', 'tar-tf', 'tar-a', 'tar-b', 'du', 'df',
+    'ps', 'id', 'which', 'lsslot', 'free', 'date', 'uname', 'uptime',
+    'dmesg', 'stat', 'grepc', 'find', 'strings',
+}
+P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
+# Pillar 4: (open mark, close mark, label, rc-name, budget seconds).
+WINDOWS = [
+    (1, 2, 'uptime', 'W0 uptime', 3.0),
+    (3, 4, 'ls /bin', 'W1 ls', 5.0),
+    (5, 6, 'ls -1 /bin', 'W2 ls1', 5.0),
+    (7, 8, 'ls -al /', 'W3 lsal', 4.0),
+    (9, 10, 'du /bin', 'W4 du', 75.0),
+    (11, 12, 'tar -cf /etc', 'W5 tarcf', 40.0),
+    (13, 14, 'tar -tf', 'W6 tartf', 25.0),
+    (15, 16, 'lsslot', 'W7 lsslot', 10.0),
+    (17, 18, 'cat /etc/hosts', 'W8 hosts', 3.0),
+    (19, 20, 'ps', 'W9 ps', 5.0),
+    (21, 22, 'df', 'W10 df', 5.0),
+    (23, 24, 'free', 'W11 free', 3.0),
+    (25, 26, 'id', 'W12 id', 3.0),
+]
+
+
+class Score:
+    def __init__(self):
+        self.rows = []        # (pillar, check, status, detail)
+
+    def add(self, pillar, check, status, detail=''):
+        if status is True:
+            status = 'PASS'
+        elif status is False:
+            status = 'FAIL'
+        self.rows.append((pillar, check, status, detail))
+
+    def counts(self):
+        c = {}
+        for _, _, st, _ in self.rows:
+            c[st] = c.get(st, 0) + 1
+        return c
+
+
+def read(path):
+    try:
+        with open(path, 'rb') as f:
+            return f.read().decode('utf-8', 'replace')
+    except OSError:
+        return None
+
+
+def parse_rc(text):
+    out = {}
+    for line in (text or '').splitlines():
+        m = re.match(r'\s*(?:P1|P2)\s+(.+?)\s+rc=(-?\d+)\s*$', line)
+        if m:
+            out[m.group(1)] = int(m.group(2))
+        m = re.match(r'\s*W(\d+)\s+(\S+)\s+rc=(-?\d+)\s*$', line)
+        if m:
+            out['W%s %s' % (m.group(1), m.group(2))] = int(m.group(3))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--run', required=True)
+    ap.add_argument('--extract', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--strict', action='store_true')
+    args = ap.parse_args()
+
+    s = Score()
+    ex = args.extract
+    p1 = read(os.path.join(ex, 'p1.log'))
+    p2 = read(os.path.join(ex, 'p2.log'))
+    p2sh = read(os.path.join(ex, 'p2-sh.log'))
+    lat = read(os.path.join(ex, 'lat.log'))
+    lat_time = read(os.path.join(ex, 'lat-time.log'))
+    rc1 = parse_rc(p1)
+    rc2 = parse_rc(p2)
+    rcl = parse_rc(lat)
+    done1 = 'P1-DONE' in (p1 or '')
+    done2 = 'P2-DONE' in (p2 or '')
+    done_tools = 'P2-TOOLS-DONE' in (p2 or '')
+    done_tar = 'P2-TAR-DONE' in (p2 or '')
+    done_sys = 'P2-SYS-DONE' in (p2 or '')
+    sect = {}
+    for name in ('quote', 'arith', 'var', 'loop', 'glob', 'stderr-null', 'wc', 'head',
+                 'tail', 'sort', 'grep', 'cmp', 'pipe', 'catbig', 'sort2', 'comm', 'cut', 'tr'):
+        sect[name] = done_tools
+    for name in ('tar-cf', 'tar-tf', 'tar-a', 'tar-b'):
+        sect[name] = done_tar
+    for name in ('du', 'df', 'ps', 'id', 'which', 'lsslot', 'free', 'date', 'uname',
+                 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings'):
+        sect[name] = done_sys
+    donel = 'L-DONE' in (lat or '')
+
+    def rc_check(pillar, key, text, expect_zero, done, suffix):
+        got = text.get(key)
+        label = 'p%s %s %s' % (pillar, key, suffix)
+        if got is None and not done:
+            s.add(pillar, label, 'UNRUN', 'script truncated before it')
+            return
+        ok = (got == 0) if expect_zero else (got is not None and got != 0)
+        s.add(pillar, label, 'PASS' if ok else 'FAIL', 'rc=%s' % got)
+
+    # ---------------- Pillar 1 ----------------
+    for name in sorted(P1_ZERO):
+        rc_check(1, name, rc1, True, done1, 'rc=0')
+    for name in sorted(P1_NONZERO):
+        rc_check(1, name, rc1, False, done1, 'refused')
+    s.add(1, 'P1-DONE', 'PASS' if done1 else 'UNRUN', '')
+    names = set(os.listdir(ex)) if os.path.isdir(ex) else set()
+    for n in ('a', 'abcdefghijklmn', 'abcdefghijklmno', 'abcdefghijklmnop',
+              'cogs-ab-bench.msh', 'abcdefghijklmnopqrstuvwxyzabc',
+              'abcdefghijklmnopqrstuvwxyzabcd', 'empty-file', 'big-4k-plus',
+              'MiXeD-Case.Name'):
+        s.add(1, 'p1 exists %s' % n, 'PASS' if n in names else 'FAIL')
+    big = os.path.join(ex, 'big-4k-plus')
+    s.add(1, 'p1 big-4k-plus >4 KiB',
+          'PASS' if os.path.exists(big) and os.path.getsize(big) > 4096 else 'FAIL',
+          '%s B' % (os.path.getsize(big) if os.path.exists(big) else 'missing'))
+    empty = os.path.join(ex, 'empty-file')
+    s.add(1, 'p1 empty-file 0 B',
+          'PASS' if os.path.exists(empty) and os.path.getsize(empty) == 0 else 'FAIL')
+    cat = read(os.path.join(ex, 'p1-cat.out')) or ''
+    s.add(1, 'p1 cat content', 'PASS' if cat.strip() == 'hello' else 'FAIL', repr(cat[:40]))
+    stat = read(os.path.join(ex, 'p1-stat.out')) or ''
+    m = re.search(r'Access: \((\d{4})', stat)
+    s.add(1, 'p1 chmod 755 took effect', 'PASS' if m and m.group(1) == '0755' else 'FAIL',
+          m.group(1) if m else stat.splitlines()[0] if stat else '')
+
+    # ---------------- Pillar 2 ----------------
+    for name in sorted(P2_CHECKS):
+        rc_check(2, name, rc2, True, sect.get(name, done2), 'rc=0')
+    s.add(2, 'P2-TOOLS-DONE', 'PASS' if done_tools else 'UNRUN', '')
+    s.add(2, 'P2-TAR-DONE', 'PASS' if done_tar else 'UNRUN', '')
+    s.add(2, 'P2-SYS-DONE', 'PASS' if done_sys else 'UNRUN', '')
+    for name in sorted(P2_SH_CHECKS):
+        ok = ('P2 %s ran' % name) in (p2sh or '')
+        if not ok and not done2 and not (p2sh or ''):
+            s.add(2, 'p2 %s ran' % name, 'UNRUN', 'shell script did not run')
+        else:
+            s.add(2, 'p2 %s ran' % name, 'PASS' if ok else 'FAIL',
+                  (p2sh or '').strip()[:60])
+    s.add(2, 'P2-DONE', 'PASS' if done2 else 'UNRUN', '')
+    for f, want in (('p2-quote.out', "it's quoted"), ('p2-arith.out', '14'),
+                    ('p2-var.out', 'dogfood'), ('p2-head.out', '1'),
+                    ('p2-tail.out', '3'), ('p2-if.out', 'yes'),
+                    ('p2-arith2.out', '14'), ('p2-var2.out', 'dogfood'),
+                    ('p2-quote2.out', "it's quoted")):
+        got = (read(os.path.join(ex, f)) or '').strip()
+        s.add(2, 'p2 %s == %r' % (f, want), 'PASS' if got == want else 'FAIL', repr(got[:40]))
+    for f, want in (('p2-for.out', ['1', '2', '3']), ('p2-for2.out', ['1', '2', '3'])):
+        got = (read(os.path.join(ex, f)) or '').split()
+        s.add(2, 'p2 %s == 1,2,3' % f, 'PASS' if got == want else 'FAIL', repr(got[:5]))
+    glob = read(os.path.join(ex, 'p2-glob.out')) or ''
+    s.add(2, 'p2 glob lists 4 files', len(glob.split()) >= 4, '%d' % len(glob.split()))
+    p = (read(os.path.join(ex, 'p2-pipe.out')) or '').strip()
+    s.add(2, 'p2 pipe bytes >4096', p.isdigit() and int(p) > 4096, p)
+    s.add(2, 'p2 sorted a,b,c', (read(os.path.join(ex, 'p2-sorted')) or '').split() == ['a', 'b', 'c'])
+    s.add(2, 'p2 tarlist paths', 'tarin/a.txt' in (read(os.path.join(ex, 'p2-tarlist.out')) or ''))
+    uname = read(os.path.join(ex, 'p2-uname.out')) or ''
+    s.add(2, 'p2 uname Wozix', 'Wozix' in uname, uname.strip()[:60])
+    s.add(2, 'p2 which ls', 'ls' in (read(os.path.join(ex, 'p2-which.out')) or ''))
+    s.add(2, 'p2 find tarin', 'tarin' in (read(os.path.join(ex, 'p2-find.out')) or ''))
+    s.add(2, 'p2 strings hello', 'hello' in (read(os.path.join(ex, 'p2-strings.out')) or ''))
+
+    # ---------------- Pillar 3 ----------------
+    def val(f):
+        return (read(os.path.join(ex, f)) or '').strip()
+    s.add(3, 'p3 typed', 'PASS' if val('p3-typed.txt') == 'p3-typed' else 'FAIL')
+    s.add(3, 'p3 col-0 delete', 'PASS' if val('p3-col0.txt') == 'p3-col0' else 'FAIL')
+    s.add(3, 'p3 eol delete ran lsslot', 'PASS' if len(val('p3-eol.txt')) > 0 else 'FAIL')
+    s.add(3, 'p3 mid-line delete ran lsslot', 'PASS' if len(val('p3-mid.txt')) > 0 else 'FAIL')
+    s.add(3, 'p3 ^U killed line, ran ctrlu', 'PASS' if val('p3-ctrlu.txt') == 'p3-ctrlu' else 'FAIL')
+    s.add(3, 'p3 ^U nokill absent', 'PASS' if not os.path.exists(os.path.join(ex, 'p3-nokill.txt')) else 'FAIL')
+    s.add(3, 'p3 tab completion ran lsslot', 'PASS' if len(val('p3-tab.txt')) > 0 else 'FAIL')
+    wrap = '012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789'
+    s.add(3, 'p3 90-char line wrap', 'PASS' if val('p3-wrap.txt') == wrap else 'FAIL',
+          repr(val('p3-wrap.txt')[:30]))
+    s.add(3, 'p3 history rerun twice', 'PASS' if val('p3-hist.txt').splitlines().count('p3-hist') == 2 else 'FAIL',
+          repr(val('p3-hist.txt')[:40]))
+    s.add(3, 'p3 uptime captured', 'PASS' if len(val('p3-uptime.txt')) > 0 else 'FAIL',
+          val('p3-uptime.txt')[:40])
+    for t in ('less', 'more', 'top', 'ed', 'evi', 'ctrlc'):
+        ok = val('p3-%s.txt' % t) == 'p3-after-%s' % t
+        s.add(3, 'p3 %s clean exit' % t, 'PASS' if ok else 'FAIL', val('p3-%s.txt' % t)[:30])
+
+    # ---------------- Pillar 4 ----------------
+    try:
+        with open(os.path.join(args.run, 'result.json')) as f:
+            result = json.load(f)
+    except OSError:
+        result = {}
+    marks = {}
+    for entry in result.get('marks', []):
+        v = int(entry[0])
+        if v not in marks:
+            marks[v] = float(entry[1])
+    clock = float(result.get('cpu_clock', 1021800))
+    times = re.findall(r'^real\s+([0-9.]+)', lat_time or '', re.M)
+    users = re.findall(r'^user\s+([0-9.]+)', lat_time or '', re.M)
+    lat_rows = []
+    for i, (lo, hi, label, rcname, budget) in enumerate(WINDOWS):
+        rc = rcl.get(rcname)
+        cycles = wall = None
+        if lo in marks and hi in marks:
+            cycles = round((marks[hi] - marks[lo]) * clock)
+            wall = cycles / 1023000.0
+        real = float(times[i]) if i < len(times) else None
+        user = float(users[i]) if i < len(users) else None
+        if rc is None and wall is None and not donel:
+            status = 'UNRUN'
+        elif rc != 0 or wall is None:
+            status = 'FAIL'
+        elif wall > budget:
+            status = 'SLOW'
+        else:
+            status = 'PASS'
+        lat_rows.append({'window': i, 'label': label, 'rc': rc, 'cycles': cycles,
+                         'wall_s': wall, 'budget_s': budget, 'guest_real_s': real,
+                         'guest_user_s': user,
+                         'overhead_s': round(wall - real, 2) if (wall is not None and real is not None) else None,
+                         'status': status})
+        s.add(4, 'p4 %s' % label, status,
+              'rc=%s cycles=%s wall=%s budget=%s' % (rc, cycles,
+               '%.2f' % wall if wall is not None else 'missing', budget))
+
+    counts = s.counts()
+    fails = [r for r in s.rows if r[2] == 'FAIL']
+    news = [r for r in fails]
+    slown = sum(1 for r in lat_rows if r['status'] in ('SLOW', 'FAIL'))
+
+    lines = []
+    lines.append('A2-1928 4-Pillar Wozix OS Dogfood — RC4 scoreboard')
+    lines.append('=' * 64)
+    lines.append('checks: %d   PASS: %d   FAIL: %d   SLOW: %d   UNRUN: %d'
+                 % (len(s.rows), counts.get('PASS', 0), len(fails), counts.get('SLOW', 0),
+                    counts.get('UNRUN', 0)))
+    lines.append('')
+    for pillar, title in ((1, 'Pillar 1 VFS/POSIX invariants'),
+                          (2, 'Pillar 2 coreutils & shell edges'),
+                          (3, 'Pillar 3 local console UX ($C000 -> mshwrap -> msh.real)'),
+                          (4, 'Pillar 4 workload latency (mark windows, 1.023 MHz)')):
+        rows = [r for r in s.rows if r[0] == pillar]
+        p = sum(1 for r in rows if r[2] == 'PASS')
+        lines.append('%s: %d/%d PASS' % (title, p, len(rows)))
+        for _, name, st, detail in rows:
+            if st != 'PASS':
+                lines.append('  %-5s %s %s' % (st, name, detail))
+    lines.append('')
+    lines.append('%-16s %10s %10s %9s %9s %9s %8s  %s' % (
+        'command', 'cycles', 'wall_s', 'guest_s', 'guest_u', 'overhd_s', 'budget_s', 'status'))
+    for r in lat_rows:
+        lines.append('%-16s %10s %10s %9s %9s %9s %8s  %s' % (
+            r['label'],
+            r['cycles'] if r['cycles'] is not None else 'MISSING',
+            '%.2f' % r['wall_s'] if r['wall_s'] is not None else 'MISSING',
+            r['guest_real_s'] if r['guest_real_s'] is not None else '-',
+            r['guest_user_s'] if r['guest_user_s'] is not None else '-',
+            r['overhead_s'] if r['overhead_s'] is not None else '-',
+            '%.2f' % r['budget_s'], r['status']))
+    lines.append('')
+    lines.append('FAILing checks: %d' % len(fails))
+    for _, name, st, detail in fails:
+        lines.append('  %-5s %s %s' % (st, name, detail))
+    text = '\n'.join(lines) + '\n'
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, 'scoreboard.txt'), 'w') as f:
+        f.write(text)
+    with open(os.path.join(args.out, 'scoreboard.json'), 'w') as f:
+        json.dump({'counts': counts, 'rows': s.rows, 'latency': lat_rows,
+                   'mame_boots': 0}, f, indent=1)
+    print(text, end='')
+
+    bad = len(fails) + sum(1 for r in lat_rows if r['status'] == 'SLOW')
+    return 1 if (args.strict and bad) else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

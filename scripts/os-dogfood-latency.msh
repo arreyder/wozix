@@ -1,0 +1,61 @@
+# A2-1928 Pillar 4: real-workload latency windows on RC4.
+# mkmark 2k+1 opens window k, mkmark 2k+2 closes it; every workload runs
+# under `time -p` (guest wall ticks to 0.01 s) with stderr appended to
+# lat-time.log.  Staged at /root/os-dogfood-latency.msh.
+D=/root/os-dogfood
+cd $D
+echo L-START > lat.log
+mkmark 1
+time -p uptime > lat-uptime.out 2>> lat-time.log
+echo W0 uptime rc=$? >> lat.log
+mkmark 2
+mkmark 3
+time -p ls /bin > lat-ls.out 2>> lat-time.log
+echo W1 ls rc=$? >> lat.log
+mkmark 4
+mkmark 5
+time -p ls -1 /bin > lat-ls1.out 2>> lat-time.log
+echo W2 ls1 rc=$? >> lat.log
+mkmark 6
+mkmark 7
+time -p ls -al / > lat-lsal.out 2>> lat-time.log
+echo W3 lsal rc=$? >> lat.log
+mkmark 8
+mkmark 9
+time -p timeout 60 du /bin > lat-du.out 2>> lat-time.log
+echo W4 du rc=$? >> lat.log
+mkmark 10
+mkmark 11
+time -p tar -cf p4.tar /etc 2>> lat-time.log
+echo W5 tarcf rc=$? >> lat.log
+mkmark 12
+mkmark 13
+time -p tar -tf p4.tar > lat-tarlist.out 2>> lat-time.log
+echo W6 tartf rc=$? >> lat.log
+mkmark 14
+mkmark 15
+time -p lsslot > lat-lsslot.out 2>> lat-time.log
+echo W7 lsslot rc=$? >> lat.log
+mkmark 16
+mkmark 17
+time -p cat /etc/hosts > lat-hosts.out 2>> lat-time.log
+echo W8 hosts rc=$? >> lat.log
+mkmark 18
+mkmark 19
+time -p ps > lat-ps.out 2>> lat-time.log
+echo W9 ps rc=$? >> lat.log
+mkmark 20
+mkmark 21
+time -p df > lat-df.out 2>> lat-time.log
+echo W10 df rc=$? >> lat.log
+mkmark 22
+mkmark 23
+time -p free > lat-free.out 2>> lat-time.log
+echo W11 free rc=$? >> lat.log
+mkmark 24
+mkmark 25
+time -p id > lat-id.out 2>> lat-time.log
+echo W12 id rc=$? >> lat.log
+mkmark 26
+sync
+echo L-DONE >> lat.log

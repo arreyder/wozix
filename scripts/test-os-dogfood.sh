@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# A2-1928 — 4-Pillar Wozix OS Dogfood & Conformance Gate on the RC4 card.
+#
+#   scripts/test-os-dogfood.sh [--check-only DIR] [--image IMG] [--strict]
+#                              [--frames N] [--secs N] [--no-run]
+#
+# One bounded headless `-nothrottle` MAME boot of a *scratch copy* of the
+# RC4 workstation card (scoped container, 0 leftovers), then a HOST-side
+# score.  Pillar 1 (VFS invariants), Pillar 2 (coreutils/shell edges) and
+# Pillar 4 (mark-window latency with `time -p`) run as staged msh scripts
+# under /root/os-dogfood; Pillar 3 (local $C000 console UX through
+# mshwrap -> msh.real) is driven by the harness keyboard and proved by
+# files the edited command lines write.
+#
+#   --check-only DIR   re-score a retained run at 0 MAME boots
+#   --strict           exit nonzero on any FAIL/BUDGET_FAIL (release gate)
+#   --no-run           stage only (0 boots); prints the boot command
+#
+# MAME accounting: mame_invocations <= 1 (budget env A21928_FRAMES/SECS).
+# No /dev/ttyUSB0, no flashing, no push/PR/tag; the source card is read
+# only (mame-smoke stages a copy).
+set -uo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+export PYTHONDONTWRITEBYTECODE=1
+
+. "$ROOT/scripts/lib/mame-smoke.sh"
+
+OUT="${A21928_OUT:-$ROOT/build/os-dogfood}"
+IMG="${A21928_CARD:-}"
+FRAMES="${A21928_FRAMES:-110000}"
+SECS="${A21928_SECS:-2100}"
+CONTAINER="${A21928_CONTAINER:-a2-1928-dogfood}"
+STRICT=0
+NO_RUN=0
+CHECK_ONLY=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check-only) CHECK_ONLY=$2; shift 2 ;;
+        --image) IMG=$2; shift 2 ;;
+        --strict) STRICT=1; shift ;;
+        --no-run) NO_RUN=1; shift ;;
+        --frames) FRAMES=$2; shift 2 ;;
+        --secs) SECS=$2; shift 2 ;;
+        *) echo "usage: $0 [--check-only DIR] [--image IMG] [--strict] [--no-run] [--frames N] [--secs N]" >&2; exit 2 ;;
+    esac
+done
+MAME_RUNS=0
+FAILED=0
+say() { printf '%s\n' "$@"; }
+rel() { printf '%s' "${1#$ROOT/}"; }
+check() {
+    if [ "$1" = 0 ]; then echo "  ok   $2"; else echo "  FAIL $2 ${3:-}"; FAILED=$((FAILED + 1)); fi
+}
+cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+trap cleanup EXIT INT TERM
+
+if [ -n "$CHECK_ONLY" ]; then
+    OUT=$(realpath -m "$CHECK_ONLY")
+fi
+case "$OUT" in "$ROOT"/*) ;; *) echo "test-os-dogfood: --out/--check-only must be under \$ROOT" >&2; exit 2 ;; esac
+
+extract() {
+    local run="$1" dest="$2" a2m="$3"
+    [ -f "$run/disk.hdv" ] || { echo "test-os-dogfood: no booted disk at $run/disk.hdv" >&2; return 1; }
+    mkdir -p "$dest"
+    local f
+    # guest logs under /root/os-dogfood (a2minix ls prints bare names)
+    "$a2m" ls "$run/disk.hdv" /root/os-dogfood 2>/dev/null | while read -r f; do
+        [ -n "$f" ] || continue
+        case "$f" in */*) continue ;; esac
+        "$a2m" cat "$run/disk.hdv" "/root/os-dogfood/$f" > "$dest/$f.raw" 2>/dev/null || { rm -f "$dest/$f.raw"; continue; }
+        python3 - "$dest/$f.raw" "$dest/$f" <<'PY'
+import sys
+d = bytes(b & 0x7f for b in open(sys.argv[1], 'rb').read())
+open(sys.argv[2], 'wb').write(d.replace(b'\r\n', b'\n').replace(b'\r', b'\n'))
+PY
+        rm -f "$dest/$f.raw"
+    done
+    # Pillar 3 proof files at /root
+    for f in p3-typed.txt p3-col0.txt p3-mid.txt p3-eol.txt p3-ctrlu.txt p3-nokill.txt \
+             p3-tab.txt p3-wrap.txt p3-hist.txt p3-uptime.txt \
+             p3-less.txt p3-more.txt p3-top.txt p3-ed.txt p3-evi.txt p3-ctrlc.txt; do
+        "$a2m" cat "$run/disk.hdv" "/root/$f" > "$dest/$f.raw" 2>/dev/null || { rm -f "$dest/$f.raw"; continue; }
+        python3 - "$dest/$f.raw" "$dest/$f" <<'PY'
+import sys
+d = bytes(b & 0x7f for b in open(sys.argv[1], 'rb').read())
+open(sys.argv[2], 'wb').write(d.replace(b'\r\n', b'\n').replace(b'\r', b'\n'))
+PY
+        rm -f "$dest/$f.raw"
+    done
+    "$a2m" cat "$run/disk.hdv" /usr/log/dmesg > "$dest/usr-log-dmesg.raw" 2>/dev/null && \
+        python3 - "$dest/usr-log-dmesg.raw" "$dest/usr-log-dmesg" <<'PY' || rm -f "$dest/usr-log-dmesg.raw"
+import sys
+d = bytes(b & 0x7f for b in open(sys.argv[1], 'rb').read())
+open(sys.argv[2], 'wb').write(d.replace(b'\r\n', b'\n').replace(b'\r', b'\n'))
+PY
+    rm -f "$dest/usr-log-dmesg.raw"
+    return 0
+}
+
+if [ -z "$CHECK_ONLY" ]; then
+    say "== stage: tools, ROMs, scratch card (HOST, 0 boots) =="
+    mame_smoke_init "$OUT" || exit 1
+    # shellcheck disable=SC1090
+    [ -x build/tools/a2minix ] || GOFLAGS=-buildvcs=false GOCACHE="$ROOT/build/gocache" TMPDIR="$ROOT/build/tmp" \
+        go build -buildvcs=false -o build/tools/a2minix ./cmd/a2minix || { echo "no a2minix" >&2; exit 1; }
+    A2M="$ROOT/build/tools/a2minix"
+    MK="$OUT/mkmark.bin"
+    [ -x sdk/maux/bin/mos-maux-clang ] || { echo "test-os-dogfood: no maux SDK; run 'make maux-sdk' first" >&2; exit 1; }
+    MAUX_NOSTDIO=1 sdk/maux/bin/mos-maux-clang -Oz -o "$MK" tests/prof/mkmark.c || { echo "no mkmark" >&2; exit 1; }
+    say "  mkmark $(stat -c %s "$MK") B"
+    if [ -z "$IMG" ]; then
+        for c in "$ROOT/build/disks/maux-direct-workstation.hdv" \
+                 "$(dirname "$ROOT")/a2-1860/build/disks/maux-direct-workstation.hdv" \
+                 "$HOME/wozix/worktrees/a2-1860/build/disks/maux-direct-workstation.hdv"; do
+            [ -f "$c" ] && { IMG="$c"; break; }
+        done
+    fi
+    [ -n "$IMG" ] && [ -f "$IMG" ] || { echo "test-os-dogfood: no card (--image or A21928_CARD)" >&2; exit 1; }
+    say "  source card: $IMG ($(sha256sum "$IMG" | cut -c1-16)…)"
+    STAGED="$OUT/boot/card-staged.hdv"
+    cp "$IMG" "$STAGED" || exit 1
+    "$A2M" put "$STAGED" "$MK" /bin/mkmark --mode 0755 --uid 0 --gid 2048 >/dev/null || exit 1
+    # A2-1457: capture first -- a2minix | grep -q under pipefail turns an
+    # early match into a SIGPIPE failure.
+    mkstat=$("$A2M" stat "$STAGED" /bin/mkmark)
+    case "$mkstat" in *'aux: $0800'*) ;; *) echo "  /bin/mkmark lost its load address" >&2; exit 1 ;; esac
+    for s in os-dogfood-core.msh os-dogfood-tools.msh os-dogfood-tools2.msh os-dogfood-sys.msh os-dogfood-shell.msh os-dogfood-latency.msh; do
+        grep -v '^[[:space:]]*#' "scripts/$s" > "$OUT/$s.staged"
+        sb=$(stat -c %s "$OUT/$s.staged")
+        [ "$sb" -le 2048 ] || { echo "test-os-dogfood: $s is $sb B after comment strip (msh slurp limit 2048)" >&2; exit 1; }
+        "$A2M" put "$STAGED" "$OUT/$s.staged" "/root/$s" --mode 0755 >/dev/null || exit 1
+        "$A2M" cat "$STAGED" "/root/$s" > "$OUT/$s.check" || exit 1
+        cmp -s "$OUT/$s.staged" "$OUT/$s.check" || { echo "  staged $s differs" >&2; exit 1; }
+        say "  staged /root/$s ($sb B)"
+    done
+    # Stage the interactive key stream (Pillar 3) + the script runs.
+    K=$'\r\r{w:1200}'
+    K+=$'echo p3-typed > /root/p3-typed.txt\r{w:600}'
+    K+=$'lsslotx{k:delete} > /root/p3-eol.txt\r{w:600}'
+    K+=$'{k:delete}{k:delete}echo p3-col0 > /root/p3-col0.txt\r{w:600}'
+    K+=$'lsslotX > /root/p3-mid.txt{k:ctrl-a}{k:right}{k:right}{k:right}{k:right}{k:right}{k:right}{k:right}{k:delete}\r{w:600}'
+    K+=$'echo p3-hist >> /root/p3-hist.txt\r{w:600}'
+    K+=$'{k:up}\r{w:600}'
+    K+=$'echo p3-kill-me > /root/p3-nokill.txt{k:opt-u}echo p3-ctrlu > /root/p3-ctrlu.txt\r{w:600}'
+    K+=$'lssl\t > /root/p3-tab.txt\r{w:600}'
+    K+=$'echo 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 > /root/p3-wrap.txt\r{w:600}'
+    K+=$'uptime > /root/p3-uptime.txt\r{w:600}'
+    K+=$'msh /root/os-dogfood-core.msh\r{w:15000}'
+    K+=$'msh /root/os-dogfood-tools.msh\r{w:15000}'
+    K+=$'msh /root/os-dogfood-tools2.msh\r{w:9000}'
+    K+=$'msh /root/os-dogfood-sys.msh\r{w:15000}'
+    K+=$'msh /root/os-dogfood-shell.msh\r{w:9000}'
+    K+=$'msh /root/os-dogfood-latency.msh\r{w:30000}'
+    K+=$'less /etc/profile\r{w:300}q{w:300}echo p3-after-less > /root/p3-less.txt\r{w:600}'
+    K+=$'more /etc/profile\r{w:300}q{w:300}echo p3-after-more > /root/p3-more.txt\r{w:600}'
+    K+=$'top\r{w:600}q{w:600}echo p3-after-top > /root/p3-top.txt\r{w:600}'
+    K+=$'ed /root/p3-edit.txt\r{w:300}Q{w:300}echo p3-after-ed > /root/p3-ed.txt\r{w:600}'
+    K+=$'evi /root/p3-vi.txt\r{w:600}:q!\r{w:600}echo p3-after-evi > /root/p3-evi.txt\r{w:600}'
+    K+=$'{k:ctrl-c}{w:600}echo p3-after-ctrlc > /root/p3-ctrlc.txt\r{w:600}'
+    printf '%s' "$K" > "$OUT/keys.txt"
+    if ((NO_RUN)); then
+        say "  --no-run: staged; boot command:"
+        say "    scripts/emu-run.sh -n $CONTAINER -i $(rel "$STAGED") -o $(rel "$OUT/boot/run") -p target -d apple2ee \\"
+        say "      -f $FRAMES -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=5400 -e A2_POST_FRAMES=4000 -k \"\$(cat $(rel "$OUT/keys.txt"))\""
+        exit 0
+    fi
+    say "== run: 1 boot (container $CONTAINER, frames $FRAMES, secs $SECS) =="
+    [ -z "$(docker ps -a --format '{{.Names}}' | grep -x "$CONTAINER" || true)" ] || docker rm -f "$CONTAINER" >/dev/null 2>&1
+    MAME_RUNS=1
+    scripts/emu-run.sh -n "$CONTAINER" -i "$STAGED" -o "$OUT/boot/run" -p target -d apple2ee \
+        -f "$FRAMES" -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=5400 -e A2_POST_FRAMES=4000 \
+        -k "$K" > "$OUT/boot/emu.log" 2>&1
+    rc=$?
+    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    say "  emu-run rc=$rc -> $OUT/boot/run/result.json"
+    check $rc "MAME boot completed"
+    extract "$OUT/boot/run" "$OUT/extract" "$A2M" || exit 1
+else
+    MAME_RUNS=0
+    A2M="$ROOT/build/tools/a2minix"
+    [ -x "$A2M" ] || { echo "test-os-dogfood: --check-only needs build/tools/a2minix" >&2; exit 1; }
+    extract "$OUT/boot/run" "$OUT/extract" "$A2M" || exit 1
+fi
+
+say "== score =="
+STRICT_ARG=()
+((STRICT)) && STRICT_ARG=(--strict)
+python3 scripts/os-dogfood-score.py --run "$OUT/boot/run" --extract "$OUT/extract" --out "$OUT" "${STRICT_ARG[@]}"
+src=$?
+echo "test-os-dogfood: MAME boots=$MAME_RUNS rc=$src (strict=$STRICT)"
+exit "$src"

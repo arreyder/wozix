@@ -1,0 +1,68 @@
+# A2-1928 Pillar 1: VFS/POSIX invariants on the RC4 workstation card.
+# Staged at /root/os-dogfood-core.msh and run by scripts/test-os-dogfood.sh.
+# Comments are stripped before staging; logs land in /root/os-dogfood.
+D=/root/os-dogfood
+mkdir $D
+cd $D
+echo P1-START > p1.log
+# boundary-length names: 1, 14, 15, 16, 17, 29, 30 bytes
+touch a
+touch abcdefghijklmn
+touch abcdefghijklmno
+touch abcdefghijklmnop
+touch cogs-ab-bench.msh
+touch abcdefghijklmnopqrstuvwxyzabc
+touch abcdefghijklmnopqrstuvwxyzabcd
+: > empty-file
+cat /bin/awk > big-4k-plus
+touch MiXeD-Case.Name
+mkdir nest
+mkdir nest/sub
+mkdir nest/sub/deep
+echo hello > nest/one.txt
+echo nested > nest/sub/two.txt
+cp nest/one.txt nest/one.copy
+echo P1 cp rc=$? >> p1.log
+# golden readdir -> lstat -> open/read invariant over every readdir name
+for f in $(ls -1 nest); do
+stat nest/$f >/dev/null 2>&1
+echo P1 lstat $f rc=$? >> p1.log
+cat nest/$f >/dev/null 2>&1
+echo P1 openread $f rc=$? >> p1.log
+done
+ls -1 nest > p1-nest-ls.out
+echo P1 readdir rc=$? >> p1.log
+stat . >/dev/null 2>&1
+echo P1 dot rc=$? >> p1.log
+stat .. >/dev/null 2>&1
+echo P1 dotdot rc=$? >> p1.log
+mv nest/one.copy nest/renamed.txt
+echo P1 mv-same rc=$? >> p1.log
+mv nest/renamed.txt nest/sub/moved.txt
+echo P1 mv-cross rc=$? >> p1.log
+stat nest/sub/moved.txt >/dev/null 2>&1
+echo P1 moved-stat rc=$? >> p1.log
+cat nest/one.txt > p1-cat.out 2>&1
+echo P1 open-before-unlink rc=$? >> p1.log
+rm nest/one.txt
+echo P1 unlink rc=$? >> p1.log
+cat nest/one.txt >/dev/null 2>&1
+echo P1 open-after-unlink rc=$? >> p1.log
+rmdir nest/sub 2>/dev/null
+echo P1 rmdir-nonempty rc=$? >> p1.log
+mkdir emptydir
+rmdir emptydir
+echo P1 rmdir-empty rc=$? >> p1.log
+cat missing-file >/dev/null 2>&1
+echo P1 enoent rc=$? >> p1.log
+cat nest >/dev/null 2>&1
+echo P1 eisdir rc=$? >> p1.log
+ls nest/one.txt/x >/dev/null 2>&1
+echo P1 enotdir rc=$? >> p1.log
+chmod 755 a
+echo P1 chmod rc=$? >> p1.log
+stat a > p1-stat.out 2>&1
+echo P1 stat rc=$? >> p1.log
+ls -l a > p1-ls-l.out 2>&1
+echo P1 lsl rc=$? >> p1.log
+echo P1-DONE >> p1.log
