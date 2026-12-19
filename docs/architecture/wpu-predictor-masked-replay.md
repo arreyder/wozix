@@ -1,10 +1,15 @@
 # WPU P1 — Masked-Feature Service-Chain Predictor & A2-1631 Replay Oracle
 
-Status: **HOST / MODEL complete (`A2-1828`, GitHub #20)** — a deterministic
-trace-driven predictor/replay harness seeded from the measured A2-1631
-workload corpus, with strict masked-feature enforcement (no CPU-only
-inputs), a matched three-strategy comparison (reactive / memoization /
-explicit-marker transition predictor) and break-even sensitivity.
+Status: **HOST / MODEL complete (`A2-1828`, GitHub #20; extended by
+`A2-1864`)** — a deterministic trace-driven predictor/replay harness seeded
+from the measured A2-1631 workload corpus, with strict masked-feature
+enforcement (no CPU-only inputs), a matched three-strategy comparison
+(reactive / memoization / explicit-marker transition predictor), break-even
+sensitivity, and the `A2-1864` extension: independent held-out workload
+trace families with zero train/test leakage, multi-stage chains with
+context-sensitive memoization, top-K candidate preparation with confidence
+gating, explicit hints vs transparent bus-only observation, and a
+correctness-independent result-validation contract.
 **0 `os/` bytes, 0 MAME boots**; every number here is a HOST model
 result, not an EMU or PHYSICAL measurement.
 
@@ -182,6 +187,140 @@ because it also gets copy DMA and speculative readiness.
   i.e. the drift costs ≈96 K cycles — the wasted-work penalty is real
   but bounded by the marker store.
 
+### 5.5 Held-out workload trace families (A2-1864)
+
+The measured A2-1631 corpus stays the *training* trace.  Three deterministic
+**held-out** model families are never part of it, and each is built twice
+with **disjoint content ids** (a `train` split and an `eval` split) while the
+abstract *roles* are shared, so generalization can be primed on train and
+measured on eval with **zero train/test leakage**:
+
+| family | chain | stages |
+|---|---|---|
+| `http-get` | per request: read request body (1,528 B) -> sha256 etag -> response body write -> copy to socket buffer (512 B) | 2 |
+| `vfs-walk` | read directory (512 B) -> per file (512/4,096/1,528 B): read -> crc32 -> copy to buffer | 2 |
+| `svc-mix` | per job (1,024 B): read -> **one** digest whose service alternates by occurrence; the *ambiguity probe* for confidence/top-K | 1 |
+
+Every family emits observable `slot_submit` steps (a service submission is a
+slot I/O op write, visible on the A2-1827 physical layer), so transparent
+observation mode has a well-defined input.  `train`/`eval` differ only in
+content ids: `*-T*` vs `*-E*`.  The unit suite asserts the id sets are
+disjoint, the roles are shared, and no held-out scope is a measured corpus
+tool.
+
+Held-out eval split, primed on the family train split unless stated
+(the `concrete` abstraction keeps the ids and is the leakage-free control):
+
+| family | source / mode / abstraction | specs | ready % | accepted | mispredicts | net saved | saved % |
+|---|---|---:|---:|---:|---:|---:|---:|
+| http-get | family train / hints / role | 6 | 66.67 | 6 | 0 | 316,467 | 43.46 |
+| http-get | family train / **observation** / role | 6 | 66.67 | 6 | 0 | 316,467 | 43.46 |
+| http-get | family train / hints / concrete | 1 | 0 | 0 | 1 | 241,308 | 33.14 |
+| http-get | other family train / hints / role | 4 | 44.44 | 4 | 0 | 291,417 | 40.02 |
+| http-get | A2-1631 measured corpus / hints / role | 4 | 44.44 | 4 | 0 | 291,417 | 40.02 |
+| http-get | none (cold, online learning only) | 4 | 44.44 | 4 | 0 | 291,417 | 40.02 |
+| vfs-walk | family train / hints / role | 6 | 60.00 | 6 | 0 | 214,811 | 30.73 |
+| vfs-walk | family train / observation / role | 6 | 60.00 | 6 | 0 | 214,811 | 30.73 |
+| vfs-walk | family train / hints / concrete | 1 | 0 | 0 | 1 | 151,840 | 21.72 |
+| vfs-walk | other family / corpus / none | 0 | 0 | 0 | 0 | 151,850 | 21.73 |
+| svc-mix | family train / hints / role | 5 | 0 | 0 | 2 | 141,052 | 27.67 |
+| svc-mix | none (cold) / hints / role | 3 | 0 | 0 | 2 | 122,752 | 24.08 |
+
+The controls are the point: priming on a source that shares neither content
+nor scope (the other family's train split, or the measured corpus) produces
+exactly the cold, online-learning-only result -- **there is no free transfer**.
+What transfers is the *role-abstracted* chain pattern: the same transition
+table learned on `*-T*` ids anticipates the `*-E*` chain, while concrete ids
+never match (one stale speculation, zero accepted).
+
+### 5.6 Multi-stage chains and context-sensitive memoization
+
+A result identity is `(service, content, size, context)` where `context` is
+the upstream stage identity (`result_key()`); the measured corpus carries
+`context=None` and keeps its historical 3-tuple keys.  The memoization
+strategy keys its result cache on the same identity, so the same
+`(service, content, size)` computed for two different stages is two
+results -- a repeat within the same context still hits, a cross-context
+lookalike is a miss (unit-tested).  Held-out chains exercise this across two
+stages (`http-get` etag -> response, `vfs-walk` digest -> buffer copy); all
+six demands in each eval split are anticipated and accepted with the role
+abstraction.
+
+### 5.7 Explicit hints vs transparent bus-only observation
+
+`--mode observation` gives the predictor **only** physically observable bus
+and slot-I/O events (`bus_read`, `bus_write`, `slot_submit`,
+`slot_readback`); the semantic `marker` hints (RUN/OPEN/CLOSE/DEMAND) are
+invisible.  CPU-only features are still refused fail-closed in both modes
+(A2-1827: no PC/register/opcode-fetch snooping).  On the held-out chains the
+two modes reach the same readiness because every anticipated stage depends
+on freshly observed input, so the worker starts at input visibility either
+way; the hints only fire earlier.  The measured A2-1631 trace cannot be
+replayed in observation mode as captured: its digest demands were recorded
+as explicit markers and it models no `slot_submit` step, so a bus-only
+observer has no symbol for the service at all -- the held-out families add
+the submit events precisely to make the comparison well-defined.
+
+### 5.8 Confidence gating and top-K candidate preparation (`svc-mix`)
+
+`svc-mix` makes the transition genuinely ambiguous: after the shared
+`READ(mix-job)` context the follower is crc32 with p = 2/3 and sha256 with
+p = 1/3 (train), while eval alternates sha256, crc32, sha256.  A threshold
+above 1/3 can only pick the majority; top-K preparation keeps both alive.
+
+| mode | K | theta | specs | ready % | accepted | mispredicts | wasted | net saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| hints | 1 | 0.90 | 4 | 0 | 0 | 1 | 10 | 141,062 |
+| hints | 1 | 0.60 | 5 | 0 | 0 | 2 | 20 | 141,052 |
+| hints | 1 | 0.30 | 6 | 0 | 0 | 3 | 30 | 141,042 |
+| hints | 2 | 0.30 | 6 | 33.33 | 2 | 3 | 30 | **147,186** |
+| observation | 1 | 0.30 | 4 | 16.67 | 1 | 3 | 30 | 126,838 |
+| observation | 2 | 0.30 | 6 | 50.00 | 3 | 3 | 30 | **151,282** |
+| observation | 1 | 0.90 | 1 | 0 | 0 | 1 | 10 | 110,846 |
+
+Lowering theta alone only spends more marker stores on the majority service;
+K >= 2 is what converts the minority stage into a hit (up to all three jobs
+in observation mode).  On the deterministic `http-get`/`vfs-walk` chains K
+and theta change nothing: every context has a single follower, so there is
+nothing for the extra candidates to prepare -- the trade-off is real but
+regime-dependent.
+
+### 5.9 Correctness-independent validation contract
+
+Acceptance is **not** gated by confidence.  Every completed anticipation is
+checked at demand time against the demand's own identity, owner and input
+generation:
+
+* **identity** -- `(service, content, size, context)` must equal the demand
+  (a wrong content, size or stage context is refused);
+* **ownership** -- the result's producer must be the service's expected
+  owner (`crc32`/`read` -> `wpu0`, `sha256` -> `cogs0`, `copy` -> `dma0`);
+* **generation / freshness** -- the input generation recorded **when the
+  worker started consuming** must equal the generation at demand time: a
+  watched-window write between start and demand supersedes the result.
+
+A failed check is charged as a misprediction (the marker store is already
+paid) and the demand falls back to the ordinary software/reactive path, so
+the guest never observes a wrong-owner, stale or wrong-identity value.  The
+study runs the held-out HTTP eval with a deliberately eager predictor
+(`topk=4`, `theta=0.0`: every candidate is speculated) and poisons each
+ticket class at creation:
+
+| adversary | specs | accepted | identity ref. | owner ref. | generation ref. | net saved |
+|---|---:|---:|---:|---:|---:|---:|
+| none | 6 | 6 | 0 | 0 | 0 | 316,467 |
+| wrong owner | 6 | **0** | 0 | 6 | 0 | 241,258 |
+| wrong identity | 8 | **0** | 0 | 0 | 0 | 241,238 |
+| stale generation | 6 | **0** | 0 | 0 | 6 | 241,258 |
+| all | 6 | **0** | 0 | 6 | 0 | 241,258 |
+
+A wrong-identity ticket's key never matches, so it is flushed as an
+unmatched misprediction rather than counted as an identity refusal; the
+identity branch is pinned directly by `validate_ticket()` unit vectors and
+by the context tests.  The real (non-poisoned) staleness path is exercised
+by a synthetic chain that writes the input after the read: the anticipation
+is refused with a generation mismatch and the guest falls back.
+
 ## 6. Findings
 
 1. **The wallet is read/copy service, not tool arithmetic** — the
@@ -208,11 +347,33 @@ because it also gets copy DMA and speculative readiness.
    speculation (sha256 into a cksum chain) — observed during bring-up;
    the unit suite's drift test exercises a wrong-service misfire of the
    same shape and pins the 10-cycle wasted-work accounting.
+6. **Generalization requires abstraction, and the controls prove it**: a
+   transition table keyed on concrete content ids does not transfer to new
+   ids (1 stale anticipation, 0 accepted); the same table keyed on the
+   chain's *roles* anticipates the full eval chain (6/6 accepted, 0
+   mispredicts) while priming on a disjoint family or the measured corpus
+   does exactly nothing above online learning.  Held-out evaluation without
+   a leakage-free control table would have measured nothing.
+7. **A stage identity is part of the result**: keying memoization on
+   `(service, content, size)` alone reuses a digest computed for a different
+   upstream stage; `context` makes the cross-stage lookalike a miss and the
+   same-stage repeat a hit.
+8. **Confidence gates and candidate breadth are different levers**: theta
+   decides *whether* to prepare the ranked candidates, top-K decides *how
+   many*.  On ambiguous chains, lowering theta alone only buys more majority
+   mispredictions; K >= 2 is what recovers the minority stage.  On
+   deterministic chains neither lever has anything to work with.
+9. **Validation must not trust the predictor**: with `theta=0.0` and
+   `topk=4` every candidate is speculated, yet all six poisoned ticket
+   classes (wrong owner / wrong identity / stale generation) are refused at
+   demand time and the guest falls back — correctness is independent of how
+   confident the predictor was, and the refusal classes are counted
+   separately.
 
 ## 7. Reproduction
 
 ```
-# unit suite ×2 (deterministic; 54 tests)
+# unit suite ×2 (deterministic; 89 tests)
 python3 -I -B scripts/test-wpu-predictor-masked-replay.py
 python3 -I -B scripts/test-wpu-predictor-masked-replay.py
 
@@ -226,6 +387,11 @@ python3 scripts/wpu-predictor-masked-replay.py --replay --prime 2 --rounds 2
 
 # break-even / lookahead / drift sensitivity
 python3 scripts/wpu-predictor-masked-replay.py --sensitivity
+
+# A2-1864 held-out generalization, confidence/top-K sweep and the
+# validation contract (text + deterministic JSON)
+python3 scripts/wpu-predictor-masked-replay.py --held-out
+python3 scripts/wpu-predictor-masked-replay.py --held-out --json
 
 # self-test and corpus listing
 python3 scripts/wpu-predictor-masked-replay.py --self-test
@@ -242,7 +408,15 @@ python3 scripts/wpu-predictor-masked-replay.py --list
   measured totals and every derived quantity.
 * The result cache is unbounded (favourable to memo); `Memo(capacity=)`
   exists and eviction is unit-tested.  Queue depth is the card's 8.
-* No RNG anywhere: every run is byte-identical (asserted ×2).
+* No RNG anywhere: every run is byte-identical (asserted ×2; the held-out
+  JSON output is byte-compared).
 * Ready-at-demand counts a demand served without a guest-side stream or
   wait; `late` counts a guest wait for a pending speculation; `hits`
   includes shadow read serves for both cache-bearing strategies.
+* The held-out families are *documented synthetic model traces* (A2-1864),
+  not measured windows: they exist to measure generalization, ambiguity and
+  validation, not to claim guest cycles.  `svc-mix`'s service alternation is
+  deliberately ambiguous at the shared context — that is its purpose.
+* Observation mode is only defined for traces that model the slot
+  submission as an observable event; the A2-1631 capture does not, so the
+  hints/observation head-to-head is measured on the held-out families.

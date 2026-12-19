@@ -21,6 +21,20 @@ service-call history.  CPU-only state (``cpu_pc``, ``cpu_regs``,
 :func:`ObservableEvent.observe` (fail closed); see ``FORBIDDEN_FEATURES``
 and the ``--self-test`` negative vectors.
 
+A2-1864 (GitHub #20 follow-up) extends this with:
+
+  * independent held-out workload trace families (``http-get``,
+    ``vfs-walk``, ``svc-mix``) trained only on a disjoint train split, so
+    generalization is measured with zero train/test leakage;
+  * multi-stage chains with context-sensitive result identity
+    (``result_key``) and context-aware memoization;
+  * top-K speculative candidate preparation and confidence gating
+    (``--topk``, ``--theta``);
+  * explicit hints vs transparent bus-only observation (``--mode``);
+  * a correctness-independent validation contract (identity, ownership,
+    input generation/freshness) that refuses stale/wrong-owner tickets
+    under adversarial mispredictions (``--adversary`` test hook).
+
 Costs (all guest 65C02 cycles; model parameters, documented in
 ``docs/architecture/wpu-predictor-masked-replay.md``):
 
@@ -45,7 +59,7 @@ import os
 import subprocess
 import sys
 
-VERSION = 1
+VERSION = 2
 
 # --------------------------------------------------------------------------
 # 1. Strict feature masking (fail closed on any CPU-only feature)
@@ -77,6 +91,17 @@ FORBIDDEN_FEATURES = (
     "cpu_write_buffer",       # write-buffer contents
 )
 
+#: Transparent bus-only observation mode may consume *only* these physically
+#: observable events (A2-1827 matrix: slot bus cycles and slot I/O writes).
+#: Explicit software hints (the semantic ``marker`` feature) are invisible to
+#: it -- that is the point of the hints-vs-observation comparison.
+OBSERVATION_FEATURES = ("bus_read", "bus_write", "slot_submit",
+                        "slot_readback")
+
+#: Valid predictor input modes: explicit software hints (all observable
+#: features) or transparent bus-only observation (no ``marker`` events).
+PREDICTOR_MODES = ("hints", "observation")
+
 
 class FeatureMaskError(ValueError):
     """Raised when an unmasked/CPU-only feature reaches the predictor."""
@@ -107,15 +132,20 @@ class ObservableEvent(object):
     cannot mutate the event list behind the predictor's back.
     """
 
-    __slots__ = ("kind", "symbol", "t", "service", "content", "size")
+    __slots__ = ("kind", "symbol", "t", "service", "content", "size",
+                 "context", "stage", "role")
 
-    def __init__(self, kind, symbol, t=0, service=None, content=None, size=0):
+    def __init__(self, kind, symbol, t=0, service=None, content=None, size=0,
+                 context=None, stage=None, role=None):
         self.kind = check_feature(kind)
         self.symbol = symbol
         self.t = t
         self.service = service
         self.content = content
         self.size = size
+        self.context = context
+        self.stage = stage
+        self.role = role
 
     @property
     def is_demand(self):
@@ -129,7 +159,8 @@ class ObservableEvent(object):
     def to_json(self):
         return {"kind": self.kind, "symbol": self.symbol, "t": self.t,
                 "service": self.service, "content": self.content,
-                "size": self.size}
+                "size": self.size, "context": self.context,
+                "stage": self.stage, "role": self.role}
 
 
 # --------------------------------------------------------------------------
@@ -183,6 +214,50 @@ def exec_cycles(service, size):
 def sw_cycles(service, size):
     s = SERVICES[service]
     return s["sw_fixed"] + s["sw_per_b"] * size
+
+
+#: Expected producer (worker/core) for each service class.  A completed result
+#: whose owner differs from the demand's expected owner is *never* accepted,
+#: no matter how confident the predictor was.
+OWNER_BY_SERVICE = {
+    "crc32": "wpu0",
+    "sha256": "cogs0",
+    "copy": "dma0",
+    "read": "wpu0",
+}
+
+#: Validation refusal classes.  Acceptance requires identity (which result,
+#: including stage context), ownership (which producer) and input generation
+#: (freshness: the input was not superseded after the result was computed) to
+#: all match, independent of predictor confidence.
+VALIDATION_REASONS = ("identity", "owner", "generation")
+
+
+def result_key(service, content, size, context=None):
+    """Result identity.  Context-sensitive memoization: the same
+    ``(service, content, size)`` computed for two different upstream stages
+    is *not* the same result.  The measured A2-1631 corpus carries no context
+    (``None``), so its keys keep the historical 3-tuple shape."""
+    if context is None:
+        return (service, content, size)
+    return (service, content, size, context)
+
+
+def validate_ticket(ticket, service, content, size, context, generation,
+                    owner):
+    """Correctness-independent acceptance check.
+
+    Returns ``(True, None)`` or ``(False, reason)``.  This runs at demand
+    time for every pending ticket and never consults predictor confidence or
+    the transition-table probability that created it.
+    """
+    if ticket.key != result_key(service, content, size, context):
+        return False, "identity"
+    if ticket.owner != owner:
+        return False, "owner"
+    if ticket.generation != generation:
+        return False, "generation"
+    return True, None
 
 
 # --------------------------------------------------------------------------
@@ -252,13 +327,16 @@ class Workload(object):
     """One measured window replayed as a deterministic service-chain trace."""
 
     __slots__ = ("tool", "cmd", "measured", "provenance", "steps",
-                 "read_cpu", "copy_cpu", "compute_cpu", "guest_only")
+                 "read_cpu", "copy_cpu", "compute_cpu", "guest_only",
+                 "family", "stage_count")
 
     def __init__(self, tool, cmd, measured, provenance):
         self.tool = tool
         self.cmd = cmd
         self.measured = measured
         self.provenance = provenance
+        self.family = "training"
+        self.stage_count = 0
         self.steps = []
         self.read_cpu = 0.0
         self.copy_cpu = 0.0
@@ -268,10 +346,10 @@ class Workload(object):
 
 class Step(object):
     __slots__ = ("kind", "symbol", "content", "service", "size", "cycles",
-                 "note")
+                 "note", "context", "stage", "role")
 
     def __init__(self, kind, symbol, content=None, service=None, size=0,
-                 cycles=0.0, note=""):
+                 cycles=0.0, note="", context=None, stage=None, role=None):
         self.kind = check_feature(kind)   # observable event kind (masked)
         self.symbol = symbol        # ("RUN", tool) / ("OPEN", c) / ...
         self.content = content
@@ -279,6 +357,9 @@ class Step(object):
         self.size = size
         self.cycles = cycles        # baseline (software) cost
         self.note = note
+        self.context = context      # stage identity (context-sensitive key)
+        self.stage = stage          # stage index within a multi-stage chain
+        self.role = role            # abstract type for held-out generalization
 
     @property
     def is_demand(self):
@@ -287,7 +368,9 @@ class Step(object):
     def to_json(self):
         return {"kind": self.kind, "symbol": list(self.symbol),
                 "service": self.service, "content": self.content,
-                "size": self.size, "cycles": self.cycles}
+                "size": self.size, "cycles": self.cycles,
+                "context": self.context, "stage": self.stage,
+                "role": self.role}
 
 
 def _guest_step(cycles, note):
@@ -405,20 +488,174 @@ def baseline_cycles(workload):
 
 
 # --------------------------------------------------------------------------
+# 3b. Held-out workload trace families (A2-1864)
+# --------------------------------------------------------------------------
+
+#: Two held-out families, disjoint from the measured A2-1631 *training*
+#: corpus:
+#:
+#:   ``http-get``  request-handling chains -- read the request body, sha256
+#:                 it (etag), then copy the response body into the socket
+#:                 buffer;
+#:   ``vfs-walk``  VFS/syscall access chains -- read the directory, then per
+#:                 file: read, crc32, copy the block to the tool buffer.
+#:
+#: Each family is built twice, a *train* split and an *eval* split, with
+#: disjoint content ids (``*-T*`` vs ``*-E*``) and byte-identical structure.
+#: The predictor may be primed only on a train split; every eval content id
+#: is new, so there is zero train/test leakage.  These are documented
+#: deterministic *model* traces, not measured windows.
+HELDOUT_FAMILIES = ("http-get", "vfs-walk", "svc-mix")
+HELDOUT_SPLITS = ("train", "eval")
+HELDOUT_GUEST_TAIL = 250000.0
+
+#: ``svc-mix`` is the *ambiguity* probe: all its jobs share one role, so the
+#: observable context is identical while the service that follows alternates
+#: by occurrence (train: crc32, crc32, sha256; eval: sha256, crc32, sha256).
+#: A confidence gate above 1/3 can only pick the majority; top-K candidate
+#: preparation is what recovers the minority stage.
+SVC_MIX_SERVICES = {"train": ("crc32", "crc32", "sha256"),
+                    "eval": ("sha256", "crc32", "sha256")}
+
+
+def _heldout_marker(w, sym, content=None, role=None):
+    w.steps.append(Step("marker", sym, content=content, role=role,
+                        note="held-out marker"))
+
+
+def _heldout_read(w, content, size, role):
+    w.steps.append(Step("bus_read", ("READ", content), content=content,
+                        service="read", size=size,
+                        cycles=250.0 + 35.0 * size, role=role,
+                        note="held-out content read"))
+
+
+def _heldout_submit(w, service, content, size, role, context, stage):
+    # A service submission is a slot I/O op write: physically observable in
+    # both predictor modes (A2-1827 physical layer).  It carries no cost of
+    # its own; the demand step carries the software cost.
+    w.steps.append(Step("slot_submit", ("SUBMIT", service, content),
+                        content=content, size=size, cycles=0.0, role=role,
+                        context=context, stage=stage,
+                        note="observable slot submit"))
+
+
+def _heldout_demand(w, service, content, size, role, context, stage):
+    w.steps.append(Step("marker", ("DEMAND", service, content),
+                        content=content, service=service, size=size,
+                        cycles=sw_cycles(service, size), role=role,
+                        context=context, stage=stage,
+                        note="held-out %s demand" % service))
+
+
+def _build_http(w, ids):
+    """ids: [(body_id, resp_id), ...] -- one request chain per pair."""
+    w.steps.append(Step("marker", ("RUN", "http-get"),
+                        note="request goroutine start"))
+    for body, resp in ids:
+        _heldout_marker(w, ("OPEN", body), content=body, role="req-body")
+        _heldout_read(w, body, 1528, "req-body")
+        _heldout_submit(w, "sha256", body, 1528, "req-body", "http:etag", 1)
+        _heldout_demand(w, "sha256", body, 1528, "req-body", "http:etag", 1)
+        _heldout_marker(w, ("CLOSE", body), content=body, role="req-body")
+        _heldout_marker(w, ("OPEN", resp), content=resp, role="resp-body")
+        # the response body becomes visible on the watched window
+        w.steps.append(Step("bus_write", ("WRITE", resp), content=resp,
+                            role="resp-body", note="response visible"))
+        _heldout_submit(w, "copy", resp, 512, "resp-body", "http:resp", 2)
+        _heldout_demand(w, "copy", resp, 512, "resp-body", "http:resp", 2)
+        _heldout_marker(w, ("CLOSE", resp), content=resp, role="resp-body")
+
+
+def _build_vfs(w, tree, files):
+    """tree: directory id; files: [(file_id, size), ...]."""
+    w.steps.append(Step("marker", ("RUN", "vfs-walk"),
+                        note="tree walk start"))
+    _heldout_marker(w, ("OPEN", tree), content=tree, role="vfs-dir")
+    _heldout_read(w, tree, 512, "vfs-dir")
+    _heldout_marker(w, ("CLOSE", tree), content=tree, role="vfs-dir")
+    for role, (fid, size) in zip(("vfs-file-1", "vfs-file-2", "vfs-file-3"),
+                                 files):
+        _heldout_marker(w, ("OPEN", fid), content=fid, role=role)
+        _heldout_read(w, fid, size, role)
+        _heldout_submit(w, "crc32", fid, size, role, "vfs:crc", 1)
+        _heldout_demand(w, "crc32", fid, size, role, "vfs:crc", 1)
+        _heldout_submit(w, "copy", fid, size, role, "vfs:copy", 2)
+        _heldout_demand(w, "copy", fid, size, role, "vfs:copy", 2)
+        _heldout_marker(w, ("CLOSE", fid), content=fid, role=role)
+
+
+def _build_svc_mix(w, tag, services):
+    w.steps.append(Step("marker", ("RUN", "svc-mix"),
+                        note="mixed-service job start"))
+    for i, service in enumerate(services):
+        job = "%s-mix-%d" % (tag, i + 1)
+        _heldout_marker(w, ("OPEN", job), content=job, role="mix-job")
+        _heldout_read(w, job, 1024, "mix-job")
+        _heldout_submit(w, service, job, 1024, "mix-job", "mix:dig", i + 1)
+        _heldout_demand(w, service, job, 1024, "mix-job", "mix:dig", i + 1)
+        _heldout_marker(w, ("CLOSE", job), content=job, role="mix-job")
+
+
+def build_heldout(family, split):
+    """Build one held-out workload: *split* is ``train`` or ``eval``."""
+    if family not in HELDOUT_FAMILIES:
+        raise ValueError("unknown held-out family %r" % (family,))
+    if split not in HELDOUT_SPLITS:
+        raise ValueError("unknown held-out split %r" % (split,))
+    tag = "T" if split == "train" else "E"
+    w = Workload(family, "held-out %s chain (%s)" % (family, split), 0,
+                 "A2-1864 held-out model trace (%s split)" % split)
+    if family == "http-get":
+        _build_http(w, [("%s-body-%d" % (tag, i), "%s-resp-%d" % (tag, i))
+                        for i in (1, 2, 3)])
+        w.stage_count = 2
+    elif family == "svc-mix":
+        _build_svc_mix(w, tag, SVC_MIX_SERVICES[split])
+        w.stage_count = 1
+    else:
+        _build_vfs(w, "%s-tree" % tag,
+                   [("%s-file-%d" % (tag, i), size)
+                    for i, size in ((1, 512), (2, 4096), (3, 1528))])
+        w.stage_count = 2
+    w.family = family
+    w.steps.append(_guest_step(HELDOUT_GUEST_TAIL, "held-out guest-only work"))
+    w.measured = sum(s.cycles for s in w.steps)
+    return w
+
+
+def heldout_content_ids(family):
+    """Every content id a family can ever mention (both splits)."""
+    ids = set()
+    for split in HELDOUT_SPLITS:
+        for step in build_heldout(family, split).steps:
+            if step.content:
+                ids.add(step.content)
+    return ids
+
+
+# --------------------------------------------------------------------------
 # 4. Strategies
 # --------------------------------------------------------------------------
 
 
 class Speculation(object):
-    __slots__ = ("key", "service", "content", "size", "start", "end")
+    __slots__ = ("key", "service", "content", "size", "context", "owner",
+                 "generation", "start", "end", "rejected", "poisoned")
 
-    def __init__(self, key, service, content, size):
+    def __init__(self, key, service, content, size, context=None,
+                 owner=None, generation=0):
         self.key = key
         self.service = service
         self.content = content
         self.size = size
+        self.context = context
+        self.owner = owner
+        self.generation = generation
         self.start = None
         self.end = None
+        self.rejected = False
+        self.poisoned = False
 
 
 class StrategyState(object):
@@ -426,11 +663,13 @@ class StrategyState(object):
 
     name = "base"
 
-    def __init__(self, overhead_mult=1.0):
+    def __init__(self, overhead_mult=1.0, adversary=None):
         self.overhead_mult = overhead_mult
+        self.adversary = adversary
         self.t = 0.0
         self.shadow = set()               # content ids fully observed
-        self.results = {}                 # (service, content) -> True
+        self.results = {}                 # result_key -> True
+        self.gen = {}                     # content -> input generation
         self.pending = []                 # open Speculation objects
         self.guest_cycles = 0.0
         self.demands = 0
@@ -442,6 +681,10 @@ class StrategyState(object):
         self.refused = 0
         self.mispredicts = 0
         self.wasted = 0.0
+        self.accepted = 0                 # tickets that passed validation
+        self.refused_identity = 0
+        self.refused_owner = 0
+        self.refused_generation = 0
         self.saved = {}                   # service -> saved cycles (float)
         self.per_workload = []
         self.wl = None
@@ -451,6 +694,10 @@ class StrategyState(object):
         self.wl_spec = 0
         self.wl_mispredicts = 0
         self.wl_wasted = 0.0
+        self.wl_accepted = 0
+        self.wl_refused_identity = 0
+        self.wl_refused_owner = 0
+        self.wl_refused_generation = 0
 
     # -- helpers ---------------------------------------------------------
     def charge(self, cycles):
@@ -467,6 +714,27 @@ class StrategyState(object):
 
     def spec_submit_cost(self):
         return self.overhead_mult * MODEL["spec_submit_cycles"]
+
+    def expected_owner(self, service):
+        """The producer a result for *service* must come from."""
+        return OWNER_BY_SERVICE.get(service, "unknown")
+
+    def note_write(self, content):
+        """A watched-window write to *content*: any result computed from an
+        earlier generation is stale from this moment on."""
+        if content:
+            self.gen[content] = self.gen.get(content, 0) + 1
+
+    def _refuse(self, reason):
+        if reason == "identity":
+            self.refused_identity += 1
+            self.wl_refused_identity += 1
+        elif reason == "owner":
+            self.refused_owner += 1
+            self.wl_refused_owner += 1
+        else:
+            self.refused_generation += 1
+            self.wl_refused_generation += 1
 
     def _save(self, service, cpu, paid):
         self.saved[service] = self.saved.get(service, 0.0) + (cpu - paid)
@@ -488,6 +756,10 @@ class StrategyState(object):
         self.wl_wasted = 0.0
         self.wl_mispredicts = 0
         self.wl_refused = 0
+        self.wl_accepted = 0
+        self.wl_refused_identity = 0
+        self.wl_refused_owner = 0
+        self.wl_refused_generation = 0
 
     def end_workload(self, rnd):
         self.per_workload.append({
@@ -497,18 +769,26 @@ class StrategyState(object):
             "hits": self.wl_hits, "misses": self.wl_misses,
             "late": self.wl_late, "speculations": self.wl_spec,
             "mispredicts": self.wl_mispredicts, "wasted": self.wl_wasted,
+            "accepted": self.wl_accepted,
+            "refused": {"identity": self.wl_refused_identity,
+                        "owner": self.wl_refused_owner,
+                        "generation": self.wl_refused_generation},
         })
 
-    def _new_speculation(self, service, content, size, trigger_step):
+    def _new_speculation(self, service, content, size, trigger_step,
+                         context=None):
         if len(self.pending) >= MODEL["queue_depth"]:
             self.refused += 1
             self.wl_refused += 1
             return None
-        key = (service, content, size)
+        key = result_key(service, content, size, context)
         for s in self.pending:
             if s.key == key:
                 return None
-        spec = Speculation(key, service, content, size)
+        spec = Speculation(key, service, content, size, context=context,
+                           owner=self.expected_owner(service),
+                           generation=self.gen.get(content, 0))
+        self._poison(spec)
         self.pending.append(spec)
         self.speculations += 1
         self.wl_spec += 1
@@ -520,14 +800,45 @@ class StrategyState(object):
         if content in self.shadow or (trigger_step is not None
                                       and trigger_step.service == "read"
                                       and trigger_step.content == content):
-            start_speculation(spec, self.t)
+            start_speculation(spec, self.t, self.gen.get(content, 0))
+        return spec
+
+    def _poison(self, spec):
+        """Adversarial test hook: corrupt a ticket *before* guest-side
+        validation sees it.  ``adversary`` is None in every production run;
+        the unit suite sets it to prove that no permissive path accepts a
+        stale, wrong-owner or wrong-identity result just because the
+        predictor was confident (or because ``theta`` was lowered)."""
+        if spec is None:
+            return spec
+        if self.adversary is None:
+            return spec
+        spec.poisoned = True
+        if self.adversary == "wrong_owner":
+            spec.owner = "rogue0"
+        elif self.adversary == "wrong_identity":
+            spec.content = str(spec.content) + "?"
+            spec.key = result_key(spec.service, spec.content, spec.size,
+                                  spec.context)
+        elif self.adversary == "stale":
+            # a genuinely older generation: never equal to a real one
+            spec.generation = self.gen.get(spec.content, 0) - 1
+        elif self.adversary == "all":
+            spec.owner = "rogue0"
+            spec.generation = self.gen.get(spec.content, 0) - 1
         return spec
 
 
-def start_speculation(spec, now):
+def start_speculation(spec, now, generation=None):
+    """Start the worker.  Freshness is recorded from the input generation at
+    *start* -- the moment the worker actually consumes the streamed input --
+    so an anticipation created before its input became visible (e.g. at an
+    OPEN hint) records the post-write generation it really consumed."""
     if spec.start is None:
         spec.start = now
         spec.end = now + exec_cycles(spec.service, spec.size)
+        if generation is not None and not spec.poisoned:
+            spec.generation = generation
 
 
 def begin_stream(state, content, now):
@@ -535,14 +846,14 @@ def begin_stream(state, content, now):
     so deferred speculations for that content may start executing."""
     for spec in state.pending:
         if spec.start is None and spec.content == content:
-            start_speculation(spec, now)
+            start_speculation(spec, now, state.gen.get(spec.content, 0))
 
 
 def settle_pending(state, now):
     """Start any deferred speculations whose content became visible."""
     for spec in state.pending:
         if spec.start is None and spec.content in state.shadow:
-            start_speculation(spec, now)
+            start_speculation(spec, now, state.gen.get(spec.content, 0))
 
 
 def flush_pending(state, count_wasted=True):
@@ -608,7 +919,8 @@ class Memo(StrategyState):
                 if served < cpu:
                     paid = served
         elif service in ("crc32", "sha256") \
-                and (service, step.content, step.size) in self.results:
+                and result_key(service, step.content, step.size,
+                               step.context) in self.results:
             if self.readback_cost() < cpu:
                 paid = self.readback_cost()
         if paid is not None:
@@ -623,7 +935,10 @@ class Memo(StrategyState):
             self.misses += 1
             self.wl_misses += 1
         if service in ("crc32", "sha256"):
-            self._insert((service, step.content, step.size))
+            # Context-sensitive memoization: the same (service, content, size)
+            # computed for a different upstream stage is a different result.
+            self._insert(result_key(service, step.content, step.size,
+                                    step.context))
         return cost
 
 
@@ -641,47 +956,99 @@ class Predictor(StrategyState):
     HISTORY = 3
     LOOKAHEAD = 6
     TABLE_CAP = 4096
+    #: A2-1828 default: precompute only hash/CRC digests (the historical
+    #: pinned comparison).  ``spec_services`` can widen the candidate set:
+    #: the held-out multi-stage study also speculates the copy stage.
     DIGEST_SERVICES = ("crc32", "sha256")
+    SPECULATABLE_SERVICES = ("crc32", "sha256", "copy")
 
     def __init__(self, overhead_mult=1.0, theta=0.6, learn=True,
-                 lookahead=None):
-        StrategyState.__init__(self, overhead_mult)
+                 lookahead=None, mode="hints", topk=1, adversary=None,
+                 abstraction="concrete", spec_services=None):
+        StrategyState.__init__(self, overhead_mult, adversary=adversary)
+        if mode not in PREDICTOR_MODES:
+            raise ValueError("unknown predictor mode %r" % (mode,))
+        if abstraction not in ("concrete", "role"):
+            raise ValueError("unknown abstraction %r" % (abstraction,))
         self.theta = theta
         self.learn = learn
         self.lookahead = self.LOOKAHEAD if lookahead is None else lookahead
+        self.mode = mode
+        self.topk = max(1, int(topk))
+        self.abstraction = abstraction
+        self.spec_services = tuple(spec_services) if spec_services \
+            else self.DIGEST_SERVICES
         self.hist = []                    # last HISTORY symbols (bounded)
         self.scope = None                 # chain scope = RUN marker tool
         self.table = {}                   # (scope, order) -> {ctx: {sym: n}}
+        self.bind = {}                    # role -> most recent concrete id
+        self.served = set()               # result_keys already demanded
 
     # -- transition model ------------------------------------------------
+    def _visible(self, step):
+        """Transparent observation mode sees only slot bus traffic and I/O
+        (A2-1827 physical layer); explicit software marker hints are
+        invisible to it.  Both modes still refuse CPU-only features."""
+        if self.mode == "observation" \
+                and step.kind not in OBSERVATION_FEATURES:
+            return False
+        return True
+
     def observe(self, step):
         check_feature(step.kind)          # fail closed on unmasked input
+        if not self._visible(step):
+            return
+        if step.role is not None and step.content is not None:
+            self.bind[step.role] = step.content
         sym = self._symbol(step)
         if sym[0] == "RUN":
             self.hist = []                # RUN marker scopes the chain
             self.scope = sym[1]
+            self.served = set()           # a new chain may demand it again
         if self.learn:
-            for order in range(1, min(self.HISTORY, len(self.hist)) + 1):
-                ctx = tuple(self.hist[-order:])
-                tbl = self.table.setdefault((self.scope, order), {})
-                if ctx in tbl:
-                    tbl[ctx][sym] = tbl[ctx].get(sym, 0) + 1
-                elif len(tbl) < self.TABLE_CAP:
-                    tbl[ctx] = {sym: 1}
+            self._learn(sym)
         self.hist.append(sym)
         if len(self.hist) > self.HISTORY:
             del self.hist[0]
         self._speculate(step)
 
+    def _learn(self, sym):
+        for order in range(1, min(self.HISTORY, len(self.hist)) + 1):
+            ctx = tuple(self.hist[-order:])
+            tbl = self.table.setdefault((self.scope, order), {})
+            if ctx in tbl:
+                tbl[ctx][sym] = tbl[ctx].get(sym, 0) + 1
+            elif len(tbl) < self.TABLE_CAP:
+                tbl[ctx] = {sym: 1}
+
+    def _sym_content(self, step):
+        if self.abstraction == "role" and step.role is not None:
+            return ("ROLE", step.role)
+        return step.content
+
     def _symbol(self, step):
+        content = self._sym_content(step)
         if step.is_demand:
             # demand identity includes the size: the tar header checksum
             # (512 B) and a whole-file cksum of the same content differ
-            return ("DEMAND", step.service, step.content, step.size)
+            sym = ("DEMAND", step.service, content, step.size)
+            if step.context is not None:
+                return sym + (step.context,)
+            return sym
+        if step.kind == "slot_submit" and len(step.symbol) >= 2:
+            sym = ("SUBMIT", step.symbol[1], content, step.size)
+            if step.context is not None:
+                return sym + (step.context,)
+            return sym
+        if self.abstraction == "role" and step.role is not None and \
+                step.content is not None and step.symbol:
+            return (step.symbol[0], content)
         return step.symbol
 
-    def _next_symbol(self, hist):
-        """Argmax next symbol for *hist*; longest context with data wins."""
+    def _ranked_symbols(self, hist, k):
+        """Top-*k* next symbols for *hist* above ``theta``; the longest
+        context with data wins.  For k == 1 this is the historical argmax
+        (ties broken like ``max(..., key=(count, sym))``)."""
         for order in range(self.HISTORY, 0, -1):
             if len(hist) < order:
                 continue
@@ -690,25 +1057,52 @@ class Predictor(StrategyState):
             if not dist:
                 continue
             total = sum(dist.values())
-            sym, count = max(dist.items(), key=lambda kv: (kv[1], kv[0]))
-            if count / float(total) >= self.theta:
-                return sym
+            ranked = sorted(dist.items(), key=lambda kv: (kv[1], kv[0]))
+            out = [sym for sym, count in reversed(ranked)
+                   if count / float(total) >= self.theta]
+            if out:
+                return out[:k]
+        return []
+
+    def _next_symbol(self, hist):
+        """Argmax next symbol for *hist*; longest context with data wins."""
+        ranked = self._ranked_symbols(hist, 1)
+        return ranked[0] if ranked else None
+
+    def _as_demand(self, sym):
+        """Extract a speculatable (service, content, size, context) from a
+        DEMAND or SUBMIT symbol, else None."""
+        if sym and len(sym) >= 4 and sym[0] in ("DEMAND", "SUBMIT") \
+                and sym[1] in self.spec_services:
+            context = sym[4] if len(sym) > 4 else None
+            return (sym[1], sym[2], sym[3], context)
         return None
 
-    def _predict_demand(self):
-        """Roll the most likely transitions forward, return the first digest
-        demand within the bounded lookahead (non-digest demands are skipped:
-        they are handled reactively without speculation)."""
-        hist = list(self.hist)
-        for _ in range(self.lookahead):
-            sym = self._next_symbol(hist)
-            if sym is None:
-                return None
-            if sym[0] == "DEMAND":
-                if sym[1] in self.DIGEST_SERVICES:
-                    return sym
-            hist.append(sym)
-        return None
+    def _predict_demands(self):
+        """Roll the most likely transitions forward and return up to
+        ``topk`` distinct digest demands/submissions within the bounded
+        lookahead (non-digest demands are skipped: they are handled
+        reactively without speculation).  Candidate 1 is the historical
+        single-path result."""
+        out = []
+        seen = set()
+        for sym0 in self._ranked_symbols(self.hist, self.topk):
+            hist = list(self.hist)
+            sym = sym0
+            for _ in range(self.lookahead):
+                dem = self._as_demand(sym)
+                if dem is not None and dem not in seen:
+                    seen.add(dem)
+                    out.append(dem)
+                    break
+                hist.append(sym)
+                nxt = self._ranked_symbols(hist, 1)
+                if not nxt:
+                    break
+                sym = nxt[0]
+            if len(out) >= self.topk:
+                break
+        return out
 
     def prime(self, workloads, rounds):
         """Learn the transition table from offline passes (no cost model).
@@ -719,35 +1113,42 @@ class Predictor(StrategyState):
         for _ in range(rounds):
             for wl in workloads:
                 for step in wl.steps:
+                    if not self._visible(step):
+                        continue
                     sym = self._symbol(step)
                     if sym[0] == "RUN":
                         self.hist = []
                         self.scope = sym[1]
-                    for order in range(1, min(self.HISTORY, len(self.hist)) + 1):
-                        ctx = tuple(self.hist[-order:])
-                        tbl = self.table.setdefault((self.scope, order), {})
-                        if ctx in tbl:
-                            tbl[ctx][sym] = tbl[ctx].get(sym, 0) + 1
-                        elif len(tbl) < self.TABLE_CAP:
-                            tbl[ctx] = {sym: 1}
+                    if self.learn:
+                        self._learn(sym)
                     self.hist.append(sym)
                     if len(self.hist) > self.HISTORY:
                         del self.hist[0]
         self.hist = []
 
+    def _bind_content(self, content):
+        """Resolve a role-abstracted candidate to the most recent concrete
+        content id observed for that role in the current chain."""
+        if isinstance(content, tuple) and content and content[0] == "ROLE":
+            return self.bind.get(content[1])
+        return content
+
     def _speculate(self, step):
         if not self.hist:
             return
-        sym = self._predict_demand()
-        if sym is None:
-            return
-        _, service, content, size = sym
-        if not size:
-            return
-        for s in self.pending:
-            if s.key == (service, content, size):
-                return
-        self._new_speculation(service, content, size, step)
+        for service, content, size, context in self._predict_demands():
+            if not size:
+                continue
+            content = self._bind_content(content)
+            if content is None:
+                continue
+            key = result_key(service, content, size, context)
+            if key in self.served:
+                continue                  # already demanded in this chain
+            if any(s.key == key for s in self.pending):
+                continue
+            self._new_speculation(service, content, size, step,
+                                  context=context)
 
     # -- demand handling -------------------------------------------------
     def handle(self, step):
@@ -755,13 +1156,34 @@ class Predictor(StrategyState):
         self.wl_demands += 1
         cpu = step.cycles
         service = step.service
+        key = result_key(service, step.content, step.size, step.context)
+        self.served.add(key)              # this identity has been demanded
         match = None
         for s in self.pending:
-            if s.key == (service, step.content, step.size):
+            if s.key == key:
                 match = s
                 break
-        ready_spec = match if (match is not None and match.start is not None
-                              and match.end <= self.t + 1e-9) else None
+        ready_spec = None
+        pending_match = None              # validated ticket, maybe not ready
+        if match is not None:
+            ok, reason = validate_ticket(
+                match, service, step.content, step.size, step.context,
+                self.gen.get(step.content, 0), self.expected_owner(service))
+            if ok:
+                pending_match = match
+                if match.start is not None and match.end <= self.t + 1e-9:
+                    ready_spec = match
+            else:
+                # Validation is independent of confidence: a wrong-owner,
+                # stale or wrong-identity ticket is refused even when it was
+                # the top-ranked candidate, and it is charged as a miss.
+                self._refuse(reason)
+                self.pending.remove(match)
+                self.mispredicts += 1
+                self.wl_mispredicts += 1
+                self.wasted += self.spec_submit_cost()
+                self.wl_wasted += self.spec_submit_cost()
+                match = None
         paid = None
         if service == "read":
             if step.content in self.shadow:
@@ -770,8 +1192,8 @@ class Predictor(StrategyState):
                     paid = served
         elif ready_spec is not None:
             paid = self.readback_cost()
-        if match is not None:
-            self.pending.remove(match)
+        if pending_match is not None:
+            self.pending.remove(pending_match)
         if paid is not None:
             self._save(service, cpu, paid)
             cost = self.charge(paid)
@@ -779,6 +1201,9 @@ class Predictor(StrategyState):
             self.wl_ready += 1
             self.hits += 1
             self.wl_hits += 1
+            if ready_spec is not None:
+                self.accepted += 1
+                self.wl_accepted += 1
         else:
             options = [("software", cpu)]
             if service in ("crc32", "sha256", "copy"):
@@ -788,8 +1213,8 @@ class Predictor(StrategyState):
                                                self.overhead_mult)
                                 + exec_cycles(service, step.size)
                                 + self.readback_cost()))
-            if match is not None and match.start is not None:
-                options.append(("late", max(0.0, match.end - self.t)
+            if pending_match is not None and pending_match.start is not None:
+                options.append(("late", max(0.0, pending_match.end - self.t)
                                 + self.readback_cost()))
             kind, paid = min(options, key=lambda kv: (kv[1], kv[0]))
             if kind == "late":
@@ -811,10 +1236,16 @@ ORDER = ("reactive", "memo", "predictor")
 
 
 def replay_one(cls, workloads, rounds=1, overhead_mult=1.0, theta=0.6,
-               learn=True, lookahead=None, prime=0, prime_workloads=None):
-    st = cls(overhead_mult=overhead_mult, theta=theta, learn=learn,
-             lookahead=lookahead) if cls is Predictor \
-        else cls(overhead_mult=overhead_mult)
+               learn=True, lookahead=None, prime=0, prime_workloads=None,
+               mode="hints", topk=1, adversary=None, abstraction="concrete",
+               spec_services=None):
+    if cls is Predictor:
+        st = cls(overhead_mult=overhead_mult, theta=theta, learn=learn,
+                 lookahead=lookahead, mode=mode, topk=topk,
+                 adversary=adversary, abstraction=abstraction,
+                 spec_services=spec_services)
+    else:
+        st = cls(overhead_mult=overhead_mult)
     if prime and isinstance(st, Predictor):
         st.prime(prime_workloads if prime_workloads else workloads, prime)
         st.hist = []
@@ -822,9 +1253,16 @@ def replay_one(cls, workloads, rounds=1, overhead_mult=1.0, theta=0.6,
         for wl in workloads:
             st.begin_workload(wl)
             for step in wl.steps:
+                # A watched-window write establishes the new input
+                # generation *as it is observed*: an anticipation triggered
+                # by the write consumes the post-write generation.
+                if step.content and step.kind == "bus_write":
+                    st.note_write(step.content)
                 ev = ObservableEvent(step.kind, step.symbol, t=st.t,
                                      service=step.service,
-                                     content=step.content, size=step.size)
+                                     content=step.content, size=step.size,
+                                     context=step.context, stage=step.stage,
+                                     role=step.role)
                 st.observe(ev)
                 if step.service == "read":
                     begin_stream(st, step.content, st.t)
@@ -861,6 +1299,17 @@ def summarize(st, workloads, rounds):
         "refused": st.refused,
         "mispredicts": st.mispredicts,
         "wasted": round(st.wasted, 3),
+        "accepted": st.accepted,
+        "refused_validation": {
+            "identity": st.refused_identity,
+            "owner": st.refused_owner,
+            "generation": st.refused_generation,
+        },
+        "mode": st.mode if isinstance(st, Predictor) else None,
+        "topk": st.topk if isinstance(st, Predictor) else None,
+        "abstraction": st.abstraction if isinstance(st, Predictor) else None,
+        "spec_services": list(st.spec_services) if isinstance(st, Predictor)
+        else None,
         "saved_by_kind": {k: round(v, 3) for k, v in sorted(st.saved.items())},
         "per_workload": st.per_workload,
     }
@@ -872,8 +1321,8 @@ def summarize(st, workloads, rounds):
 
 
 def format_summary(rows, rounds):
-    out = ["A2-1828 masked predictor / A2-1631 replay (HOST/MODEL, rounds=%d)"
-           % rounds,
+    out = ["A2-1828/1864 masked predictor / A2-1631 replay (HOST/MODEL,"
+           " rounds=%d)" % rounds,
            "%-10s %14s %9s %8s %7s %7s %6s %7s %6s" %
            ("strategy", "net_saved", "saved%", "ready%", "hits", "misses",
             "late", "misp", "spec")]
@@ -973,6 +1422,159 @@ def run_sensitivity(workloads, overheads):
 
 
 # --------------------------------------------------------------------------
+# 6b. Held-out generalization, confidence gating & validation (A2-1864)
+# --------------------------------------------------------------------------
+
+
+def _heldout_row(family, trained_on, mode, abstraction, st, wl):
+    r = summarize(st, [wl], 1)
+    return {
+        "family": family,
+        "trained_on": trained_on,
+        "mode": mode,
+        "abstraction": abstraction,
+        "spec_services": r["spec_services"],
+        "topk": st.topk,
+        "theta": st.theta,
+        "adversary": st.adversary,
+        "speculations": r["speculations"],
+        "hits": r["hits"],
+        "misses": r["misses"],
+        "ready_pct": r["ready_pct"],
+        "mispredicts": r["mispredicts"],
+        "wasted": r["wasted"],
+        "accepted": r["accepted"],
+        "refused_validation": r["refused_validation"],
+        "net_saved": r["net_saved"],
+        "net_saved_pct": r["net_saved_pct"],
+    }
+
+
+def run_heldout(rounds=1, theta=0.6, topk=1):
+    """Generalization on the held-out families, zero train/test leakage.
+
+    Prime sources: the family's own *train* split (the honest generalization
+    case), the *other* family's train split, and the measured A2-1631 corpus.
+    Every eval content id is new in all three cases.
+    """
+    rows = []
+    corpus = build_corpus()
+    for fam in HELDOUT_FAMILIES:
+        train = build_heldout(fam, "train")
+        ev = build_heldout(fam, "eval")
+        other = build_heldout(
+            [f for f in HELDOUT_FAMILIES if f != fam][0], "train")
+        sources = (("same-family train split", [train]),
+                   ("other-family train split", [other]),
+                   ("A2-1631 measured corpus", corpus),
+                   ("none (cold)", None))
+        for trained_on, prime_wls in sources:
+            for mode in PREDICTOR_MODES:
+                for abst in ("concrete", "role"):
+                    if prime_wls is None and abst != "role":
+                        continue
+                    st = replay_one(Predictor, [ev], rounds,
+                                    prime=(1 if prime_wls else 0),
+                                    prime_workloads=prime_wls, mode=mode,
+                                    topk=topk, abstraction=abst, theta=theta,
+                                    spec_services=Predictor
+                                    .SPECULATABLE_SERVICES)
+                    rows.append(_heldout_row(fam, trained_on, mode, abst, st,
+                                             ev))
+    return rows
+
+
+def run_heldout_sweep(rounds=1):
+    """Confidence gating and top-K candidate preparation on the held-out
+    eval split, primed on the family train split."""
+    rows = []
+    for fam in HELDOUT_FAMILIES:
+        train = build_heldout(fam, "train")
+        ev = build_heldout(fam, "eval")
+        for mode in PREDICTOR_MODES:
+            for topk in (1, 2, 4):
+                for theta in (0.3, 0.6, 0.9):
+                    st = replay_one(Predictor, [ev], rounds, prime=1,
+                                    prime_workloads=[train], mode=mode,
+                                    topk=topk, theta=theta,
+                                    abstraction="role",
+                                    spec_services=Predictor
+                                    .SPECULATABLE_SERVICES)
+                    rows.append(_heldout_row(fam, "same-family train split",
+                                             mode, "role", st, ev))
+    return rows
+
+
+def run_validation(rounds=1):
+    """Correctness-independent validation contract study.
+
+    Runs the held-out HTTP eval split with a deliberately eager predictor
+    (``topk=4``, ``theta=0.0``: every candidate is speculated) and poisons
+    each ticket class in turn.  Result identity, ownership and input
+    generation/freshness must hold for every accepted ticket, no matter how
+    confident the predictor was; a poisoned class must accept exactly zero.
+    """
+    train = build_heldout("http-get", "train")
+    ev = build_heldout("http-get", "eval")
+    rows = []
+    for adv in (None, "wrong_owner", "wrong_identity", "stale", "all"):
+        st = replay_one(Predictor, [ev], rounds, prime=1,
+                        prime_workloads=[train], mode="hints", topk=4,
+                        theta=0.0, adversary=adv, abstraction="role",
+                        spec_services=Predictor.SPECULATABLE_SERVICES)
+        r = _heldout_row("http-get", "same-family train split", "hints",
+                         "role", st, ev)
+        r["adversary"] = adv
+        rows.append(r)
+    return rows
+
+
+def format_heldout(rows):
+    out = ["A2-1864 held-out generalization (HOST/MODEL; every eval content"
+           " id is new)",
+           "%-9s %-24s %-11s %-8s %5s %7s %6s %6s %4s %6s %12s" %
+           ("family", "trained-on", "mode", "abstr", "specs", "hits",
+            "ready%", "misp", "acc", "ref", "net_saved")]
+    for r in rows:
+        ref = sum(r["refused_validation"].values())
+        out.append("%-9s %-24s %-11s %-8s %5d %7d %5.1f%% %6d %4d %6d %12.0f"
+                   % (r["family"], r["trained_on"], r["mode"],
+                      r["abstraction"], r["speculations"], r["hits"],
+                      r["ready_pct"], r["mispredicts"], r["accepted"],
+                      ref, r["net_saved"]))
+    return "\n".join(out)
+
+
+def format_sweep(rows):
+    out = ["A2-1864 confidence gating / top-K sweep (held-out eval split,"
+           " primed on the train split)",
+           "%-9s %-11s %4s %5s %7s %6s %4s %6s %12s" %
+           ("family", "mode", "K", "theta", "specs", "ready%", "misp",
+            "waste", "net_saved")]
+    for r in rows:
+        out.append("%-9s %-11s %4d %5.2f %7d %5.1f%% %4d %6.0f %12.0f"
+                   % (r["family"], r["mode"], r["topk"], r["theta"],
+                      r["speculations"], r["ready_pct"],
+                      r["mispredicts"], r["wasted"], r["net_saved"]))
+    return "\n".join(out)
+
+
+def format_validation(rows):
+    out = ["A2-1864 validation contract (held-out HTTP eval; topk=4,"
+           " theta=0.0 -- every candidate is speculated)",
+           "%-16s %6s %8s %8s %8s %8s %12s" %
+           ("adversary", "specs", "accepted", "id-ref", "own-ref",
+            "gen-ref", "net_saved")]
+    for r in rows:
+        rv = r["refused_validation"]
+        out.append("%-16s %6d %8d %8d %8d %8d %12.0f" %
+                   (r["adversary"] or "none", r["speculations"],
+                    r["accepted"], rv["identity"], rv["owner"],
+                    rv["generation"], r["net_saved"]))
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
 # 7. CLI
 # --------------------------------------------------------------------------
 
@@ -1003,6 +1605,21 @@ def main(argv):
                     help="scale slot submission/serve costs (sensitivity)")
     ap.add_argument("--sensitivity", action="store_true",
                     help="overhead/confidence/rounds sweep")
+    ap.add_argument("--held-out", action="store_true", dest="held_out",
+                    help="held-out generalization, confidence/top-K sweep and "
+                         "the validation contract study")
+    ap.add_argument("--mode", default="hints", choices=PREDICTOR_MODES,
+                    help="predictor input mode: hints (explicit markers) or "
+                         "observation (transparent bus-only tap)")
+    ap.add_argument("--topk", type=int, default=1,
+                    help="speculative candidates per prediction (default 1)")
+    ap.add_argument("--adversary", default=None,
+                    choices=("wrong_owner", "wrong_identity", "stale",
+                             "all"),
+                    help="test hook: corrupt speculative tickets")
+    ap.add_argument("--abstraction", default="concrete",
+                    choices=("concrete", "role"),
+                    help="symbol abstraction: concrete ids or abstract roles")
     ap.add_argument("--list", action="store_true", help="list the corpus")
     args = ap.parse_args(argv)
 
@@ -1015,18 +1632,45 @@ def main(argv):
     if args.sensitivity:
         print(run_sensitivity(build_corpus(), (0.5, 1.0, 2.0, 4.0)))
         return 0
+    if args.held_out:
+        heldout = run_heldout(args.rounds, theta=args.theta, topk=args.topk)
+        sweep = run_heldout_sweep(args.rounds)
+        validation = run_validation(args.rounds)
+        if args.json:
+            print(json.dumps({"version": VERSION, "rounds": args.rounds,
+                              "heldout": heldout, "sweep": sweep,
+                              "validation": validation},
+                             indent=2, sort_keys=True))
+        else:
+            print(format_heldout(heldout))
+            print()
+            print(format_sweep(sweep))
+            print()
+            print(format_validation(validation))
+        return 0
     workloads = build_corpus()
     chosen = [STRATEGIES[k] for k in ORDER if args.strategy in ("all", k)]
     rows = []
     for cls in chosen:
-        st = replay_one(cls, workloads, args.rounds,
-                        overhead_mult=args.overhead_mult, theta=args.theta,
-                        lookahead=args.lookahead, prime=args.prime)
+        if cls is Predictor:
+            st = replay_one(cls, workloads, args.rounds,
+                            overhead_mult=args.overhead_mult,
+                            theta=args.theta, lookahead=args.lookahead,
+                            prime=args.prime, mode=args.mode,
+                            topk=args.topk, adversary=args.adversary,
+                            abstraction=args.abstraction)
+        else:
+            st = replay_one(cls, workloads, args.rounds,
+                            overhead_mult=args.overhead_mult,
+                            theta=args.theta, lookahead=args.lookahead,
+                            prime=args.prime)
         rows.append(summarize(st, workloads, args.rounds))
     if args.json:
         print(json.dumps({"version": VERSION, "rounds": args.rounds,
                           "theta": args.theta, "prime": args.prime,
                           "overhead_mult": args.overhead_mult,
+                          "mode": args.mode, "topk": args.topk,
+                          "abstraction": args.abstraction,
                           "corpus_total": CORPUS_TOTAL,
                           "a2_1631_seven_window_total":
                               A2_1631_SEVEN_WINDOW_TOTAL,

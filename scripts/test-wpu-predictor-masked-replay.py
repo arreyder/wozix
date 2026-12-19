@@ -564,5 +564,376 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(a.stdout, b.stdout)
 
 
+class TestHeldOutCorpus(unittest.TestCase):
+    def test_families_and_splits_are_pinned(self):
+        self.assertEqual(W.HELDOUT_FAMILIES,
+                         ("http-get", "vfs-walk", "svc-mix"))
+        self.assertEqual(W.HELDOUT_SPLITS, ("train", "eval"))
+
+    def test_split_content_ids_are_disjoint(self):
+        for fam in W.HELDOUT_FAMILIES:
+            tr = {s.content for s in W.build_heldout(fam, "train").steps
+                  if s.content}
+            ev = {s.content for s in W.build_heldout(fam, "eval").steps
+                  if s.content}
+            self.assertTrue(tr, fam)
+            self.assertEqual(tr & ev, set(), fam)
+
+    def test_heldout_scopes_are_disjoint_from_the_measured_corpus(self):
+        training = {w[0] for w in W.WINDOWS}
+        runs = set()
+        for fam in W.HELDOUT_FAMILIES:
+            self.assertNotIn(fam, training, fam)
+            for step in W.build_heldout(fam, "train").steps:
+                if step.kind == "marker" and step.symbol[0] == "RUN":
+                    runs.add(step.symbol[1])
+        self.assertEqual(runs, set(W.HELDOUT_FAMILIES))
+
+    def test_measured_equals_baseline(self):
+        for fam in W.HELDOUT_FAMILIES:
+            for split in W.HELDOUT_SPLITS:
+                wl = W.build_heldout(fam, split)
+                self.assertAlmostEqual(W.baseline_cycles(wl), wl.measured,
+                                       delta=1e-6, msg=("%s/%s" % (fam, split)))
+
+    def test_roles_are_shared_across_splits(self):
+        for fam in W.HELDOUT_FAMILIES:
+            tr = {s.role for s in W.build_heldout(fam, "train").steps
+                  if s.role}
+            ev = {s.role for s in W.build_heldout(fam, "eval").steps
+                  if s.role}
+            self.assertTrue(tr, fam)
+            self.assertEqual(tr, ev, fam)
+
+    def test_traces_carry_observable_slot_submits(self):
+        expect = {"http-get": 6, "vfs-walk": 6, "svc-mix": 3}
+        for fam in W.HELDOUT_FAMILIES:
+            subs = [s for s in W.build_heldout(fam, "eval").steps
+                    if s.kind == "slot_submit"]
+            self.assertEqual(len(subs), expect[fam], fam)
+            self.assertTrue(all(s.size for s in subs), fam)
+
+    def test_svc_mix_service_pattern(self):
+        self.assertEqual(W.SVC_MIX_SERVICES["train"],
+                         ("crc32", "crc32", "sha256"))
+        self.assertEqual(W.SVC_MIX_SERVICES["eval"],
+                         ("sha256", "crc32", "sha256"))
+
+    def test_content_ids_helper_covers_both_splits(self):
+        for fam in W.HELDOUT_FAMILIES:
+            ids = W.heldout_content_ids(fam)
+            for split in W.HELDOUT_SPLITS:
+                ids_wl = {s.content
+                          for s in W.build_heldout(fam, split).steps
+                          if s.content}
+                self.assertTrue(ids_wl <= ids, fam)
+
+    def test_heldout_build_is_deterministic(self):
+        for fam in W.HELDOUT_FAMILIES:
+            a = digest([s.to_json()
+                        for s in W.build_heldout(fam, "eval").steps])
+            b = digest([s.to_json()
+                        for s in W.build_heldout(fam, "eval").steps])
+            self.assertEqual(a, b, fam)
+
+
+def _heldout_eval(fam, abstraction="role", mode="hints", prime=True,
+                  topk=1, theta=0.6, adversary=None):
+    train = W.build_heldout(fam, "train")
+    ev = W.build_heldout(fam, "eval")
+    st = W.replay_one(W.Predictor, [ev], 1, prime=(1 if prime else 0),
+                      prime_workloads=[train] if prime else None,
+                      mode=mode, topk=topk, theta=theta,
+                      adversary=adversary, abstraction=abstraction,
+                      spec_services=W.Predictor.SPECULATABLE_SERVICES)
+    return W.summarize(st, [ev], 1)
+
+
+class TestRoleAbstraction(unittest.TestCase):
+    def test_role_abstraction_generalizes_within_family(self):
+        for fam in ("http-get", "vfs-walk"):
+            r = _heldout_eval(fam, "role")
+            self.assertEqual(r["speculations"], 6, fam)
+            self.assertEqual(r["accepted"], 6, fam)
+            self.assertEqual(r["mispredicts"], 0, fam)
+            self.assertEqual(sum(r["refused_validation"].values()), 0, fam)
+
+    def test_concrete_ids_do_not_transfer(self):
+        for fam in ("http-get", "vfs-walk"):
+            r = _heldout_eval(fam, "concrete")
+            self.assertEqual(r["accepted"], 0, fam)
+            self.assertLessEqual(r["speculations"], 1, fam)
+
+    def test_no_cross_family_or_corpus_transfer(self):
+        # priming on a source that shares no content and no scope must leave
+        # only the online within-workload learning, i.e. the cold run
+        corpus = W.build_corpus()
+        for fam in W.HELDOUT_FAMILIES:
+            ev = W.build_heldout(fam, "eval")
+            cold = _heldout_eval(fam, "role", prime=False)
+            other = [f for f in W.HELDOUT_FAMILIES if f != fam][0]
+            for src in ([W.build_heldout(other, "train")], corpus):
+                st = W.replay_one(W.Predictor, [ev], 1, prime=1,
+                                  prime_workloads=src, mode="hints",
+                                  abstraction="role",
+                                  spec_services=W.Predictor
+                                  .SPECULATABLE_SERVICES)
+                r = W.summarize(st, [ev], 1)
+                self.assertEqual(
+                    (r["speculations"], r["accepted"], r["mispredicts"]),
+                    (cold["speculations"], cold["accepted"],
+                     cold["mispredicts"]), fam)
+
+    def test_observation_mode_sees_only_physical_traffic(self):
+        kinds = []
+        orig = W.Predictor._visible
+
+        def spy(self, step):
+            visible = orig(self, step)
+            if visible:
+                kinds.append(step.kind)
+            return visible
+
+        W.Predictor._visible = spy
+        try:
+            W.replay_one(W.Predictor,
+                         [W.build_heldout("http-get", "eval")], 1,
+                         mode="observation", abstraction="role",
+                         spec_services=W.Predictor.SPECULATABLE_SERVICES)
+        finally:
+            W.Predictor._visible = orig
+        self.assertNotIn("marker", kinds)
+        self.assertNotIn("service_history", kinds)
+        self.assertTrue(set(kinds) <= set(W.OBSERVATION_FEATURES))
+
+    def test_observation_still_predicts_visible_chains(self):
+        for fam in ("http-get", "vfs-walk"):
+            r = _heldout_eval(fam, "role", mode="observation")
+            self.assertEqual(r["accepted"], 6, fam)
+            self.assertEqual(r["mispredicts"], 0, fam)
+
+    def test_observation_table_has_no_semantic_markers(self):
+        ev = W.build_heldout("http-get", "eval")
+        st = W.replay_one(W.Predictor, [ev], 1, mode="observation",
+                          abstraction="role",
+                          spec_services=W.Predictor.SPECULATABLE_SERVICES)
+        banned = ("RUN", "OPEN", "CLOSE", "GUEST")
+        for (scope, order), tbl in st.table.items():
+            for ctx, dist in tbl.items():
+                for sym in list(ctx) + list(dist):
+                    if sym:
+                        self.assertNotIn(sym[0], banned, sym)
+        for sym in st.hist:
+            self.assertNotIn(sym[0], banned, sym)
+        self.assertTrue(st.table)
+
+
+class TestTopKAndConfidence(unittest.TestCase):
+    def test_topk_recovers_the_minority_stage(self):
+        k1 = _heldout_eval("svc-mix", topk=1, theta=0.6)
+        k2 = _heldout_eval("svc-mix", topk=2, theta=0.3)
+        self.assertEqual(k1["accepted"], 0)
+        self.assertGreaterEqual(k2["accepted"], 2)
+        self.assertGreater(k2["net_saved"], k1["net_saved"])
+        self.assertGreaterEqual(k2["mispredicts"], 1)
+
+    def test_confidence_threshold_is_monotone(self):
+        lo = _heldout_eval("svc-mix", topk=1, theta=0.3)
+        hi = _heldout_eval("svc-mix", topk=1, theta=0.9)
+        self.assertGreaterEqual(lo["speculations"], hi["speculations"])
+        self.assertEqual(hi["speculations"], 4)
+
+    def test_default_topk_is_one(self):
+        self.assertEqual(W.Predictor().topk, 1)
+        self.assertEqual(W.Predictor().spec_services,
+                         W.Predictor.DIGEST_SERVICES)
+
+    def test_ranked_symbols_respects_k_and_theta(self):
+        st = W.Predictor()
+        st.scope = "s"
+        st.theta = 0.0
+        st.table[("s", 1)] = {(("A",),): {("X",): 3, ("Y",): 2,
+                                              ("Z",): 1}}
+        self.assertEqual(st._ranked_symbols([("A",)], 3),
+                         [("X",), ("Y",), ("Z",)])
+        st.theta = 0.3
+        self.assertEqual(st._ranked_symbols([("A",)], 3), [("X",), ("Y",)])
+        st.theta = 0.5
+        self.assertEqual(st._ranked_symbols([("A",)], 3), [("X",)])
+        self.assertEqual(st._ranked_symbols([("A",)], 1), [("X",)])
+
+    def test_queue_bound_with_topk(self):
+        st = W.Predictor(topk=4)
+        for i in range(W.MODEL["queue_depth"] + 2):
+            st._new_speculation("crc32", "f%d" % i, 64, None)
+        self.assertEqual(len(st.pending), W.MODEL["queue_depth"])
+
+
+class TestValidationContract(unittest.TestCase):
+    def test_result_key_is_context_sensitive(self):
+        self.assertEqual(W.result_key("crc32", "x", 4), ("crc32", "x", 4))
+        self.assertEqual(W.result_key("crc32", "x", 4, "A"),
+                         ("crc32", "x", 4, "A"))
+        self.assertNotEqual(W.result_key("crc32", "x", 4, "A"),
+                            W.result_key("crc32", "x", 4, "B"))
+
+    def test_validate_ticket_classes(self):
+        spec = W.Speculation(("crc32", "x", 64, "A"), "crc32", "x", 64,
+                             context="A", owner="wpu0", generation=2)
+        self.assertEqual(
+            W.validate_ticket(spec, "crc32", "x", 64, "A", 2, "wpu0"),
+            (True, None))
+        self.assertEqual(
+            W.validate_ticket(spec, "crc32", "y", 64, "A", 2, "wpu0"),
+            (False, "identity"))
+        self.assertEqual(
+            W.validate_ticket(spec, "crc32", "x", 64, "B", 2, "wpu0"),
+            (False, "identity"))
+        self.assertEqual(
+            W.validate_ticket(spec, "crc32", "x", 64, "A", 2, "cogs0"),
+            (False, "owner"))
+        self.assertEqual(
+            W.validate_ticket(spec, "crc32", "x", 64, "A", 3, "wpu0"),
+            (False, "generation"))
+
+    def test_owner_map(self):
+        self.assertEqual(W.OWNER_BY_SERVICE["crc32"], "wpu0")
+        self.assertEqual(W.OWNER_BY_SERVICE["sha256"], "cogs0")
+        self.assertEqual(W.OWNER_BY_SERVICE["copy"], "dma0")
+
+    def test_run_validation_poison_classes(self):
+        rows = {r["adversary"]: r for r in W.run_validation()}
+        self.assertGreater(rows[None]["accepted"], 0)
+        for adv in ("wrong_owner", "wrong_identity", "stale", "all"):
+            self.assertEqual(rows[adv]["accepted"], 0, adv)
+            self.assertGreater(rows[adv]["speculations"], 0, adv)
+        self.assertGreater(rows["wrong_owner"]["refused_validation"]["owner"],
+                           0)
+        self.assertGreater(rows["stale"]
+                           ["refused_validation"]["generation"], 0)
+        self.assertGreater(rows["all"]["refused_validation"]["owner"], 0)
+
+    def test_validation_is_confidence_independent(self):
+        train = W.build_heldout("http-get", "train")
+        ev = W.build_heldout("http-get", "eval")
+        for adv, honest in ((None, True), ("stale", False),
+                            ("wrong_owner", False),
+                            ("wrong_identity", False)):
+            st = W.replay_one(W.Predictor, [ev], 1, prime=1,
+                              prime_workloads=[train], mode="hints", topk=4,
+                              theta=0.0, adversary=adv, abstraction="role",
+                              spec_services=W.Predictor
+                              .SPECULATABLE_SERVICES)
+            r = W.summarize(st, [ev], 1)
+            if honest:
+                self.assertGreater(r["accepted"], 0)
+            else:
+                self.assertEqual(r["accepted"], 0, adv)
+
+    def test_context_sensitive_memoization(self):
+        w = W.Workload("ctx-memo", "synthetic", 0, "test")
+        for ctx in ("A", "B", "A"):
+            w.steps.append(W.Step("marker", ("DEMAND", "crc32", "x"),
+                                  content="x", service="crc32", size=64,
+                                  cycles=W.sw_cycles("crc32", 64),
+                                  context=ctx))
+        w.measured = W.baseline_cycles(w)
+        st = W.replay_one(W.Memo, [w], 1)
+        # A first use (miss), B is a *different* result (miss), A repeats (hit)
+        self.assertEqual(st.hits, 1)
+        self.assertEqual(st.misses, 2)
+
+    def test_stale_generation_from_a_real_write(self):
+        def chain(with_write):
+            w = W.Workload("stale-probe", "synthetic", 0, "test")
+            w.steps = [
+                W.Step("marker", ("RUN", "stale-probe")),
+                W.Step("bus_read", ("READ", "X"), content="X",
+                       service="read", size=64, cycles=100000),
+            ]
+            if with_write:
+                w.steps.append(W.Step("bus_write", ("WRITE", "X"),
+                                      content="X"))
+            w.steps.append(W.Step("marker", ("DEMAND", "crc32", "X"),
+                                  content="X", service="crc32", size=64,
+                                  cycles=W.sw_cycles("crc32", 64)))
+            w.measured = W.baseline_cycles(w)
+            return w
+        st = W.replay_one(W.Predictor, [chain(True)], 1, prime=1,
+                          prime_workloads=[chain(False)], mode="hints",
+                          abstraction="concrete",
+                          spec_services=("crc32", "sha256"))
+        r = W.summarize(st, [chain(True)], 1)
+        self.assertEqual(r["speculations"], 1)
+        self.assertEqual(r["accepted"], 0)
+        self.assertEqual(r["refused_validation"]["generation"], 1)
+        self.assertGreaterEqual(r["mispredicts"], 1)
+        self.assertEqual(r["guest"], r["baseline"] - r["net_saved"])
+
+
+class TestObservationMode(unittest.TestCase):
+    def test_observation_features_are_physical(self):
+        self.assertEqual(set(W.OBSERVATION_FEATURES),
+                         {"bus_read", "bus_write", "slot_submit",
+                          "slot_readback"})
+        for name in W.OBSERVATION_FEATURES:
+            self.assertIn(name, W.OBSERVABLE_FEATURES)
+        self.assertNotIn("marker", W.OBSERVATION_FEATURES)
+
+    def test_observation_predictor_still_masks_cpu_features(self):
+        st = W.Predictor(mode="observation")
+        with self.assertRaises(W.FeatureMaskError):
+            st.observe(W.ObservableEvent("cpu_pc", ("X",)))
+
+    def test_unknown_mode_rejected(self):
+        with self.assertRaises(ValueError):
+            W.Predictor(mode="telepathy")
+
+
+class TestCLIHeldOut(unittest.TestCase):
+    def test_held_out_text(self):
+        p = run_cli("--held-out")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("held-out generalization", p.stdout)
+        self.assertIn("validation contract", p.stdout)
+        self.assertIn("svc-mix", p.stdout)
+
+    def test_held_out_json_shape(self):
+        p = run_cli("--held-out", "--json")
+        self.assertEqual(p.returncode, 0)
+        d = json.loads(p.stdout)
+        self.assertEqual(d["version"], W.VERSION)
+        self.assertTrue(d["heldout"])
+        self.assertTrue(d["sweep"])
+        self.assertTrue(d["validation"])
+        self.assertEqual({r["family"] for r in d["heldout"]},
+                         set(W.HELDOUT_FAMILIES))
+        self.assertEqual({r["adversary"] for r in d["validation"]},
+                         {None, "wrong_owner", "wrong_identity", "stale",
+                          "all"})
+        for row in d["validation"]:
+            self.assertIn("refused_validation", row)
+            self.assertIn("accepted", row)
+
+    def test_held_out_deterministic_x2(self):
+        a = run_cli("--held-out", "--json")
+        b = run_cli("--held-out", "--json")
+        self.assertEqual(a.returncode, 0)
+        self.assertEqual(a.stdout, b.stdout)
+
+    def test_replay_mode_and_topk_flags(self):
+        p = run_cli("--replay", "--json", "--mode", "observation",
+                    "--topk", "2")
+        self.assertEqual(p.returncode, 0)
+        d = json.loads(p.stdout)
+        self.assertEqual(d["mode"], "observation")
+        self.assertEqual(d["topk"], 2)
+        self.assertEqual(d["results"][-1]["mode"], "observation")
+
+    def test_unknown_mode_rejected(self):
+        p = run_cli("--replay", "--mode", "telepathy")
+        self.assertEqual(p.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
