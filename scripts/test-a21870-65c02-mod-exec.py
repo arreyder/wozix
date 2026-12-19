@@ -197,7 +197,8 @@ def main():
                    input_bytes, win, rsp)
     got_req = parse_dump(out, "main", 0x2100, len(req))
     res = parse_dump(out, "main", 0x20, 16)
-    ok = (got_req == req and res[0] == 0 and res[1] == len(req) and
+    pos_status = res[0]
+    ok = (pos_status == 0 and got_req == req and res[1] == len(req) and
           struct.unpack_from("<H", res, 2)[0] == crc16(req[:-2]) and
           struct.unpack_from("<I", res, 4)[0] == result and
           res[8] == len(rsp) and res[9] == 1)
@@ -235,7 +236,7 @@ def main():
     report = {"task": "A2-1870", "kind": "EMU(a2emu65)",
               "oracle": {"req_bytes": len(req), "rsp_bytes": len(rsp),
                          "result": "0x%08x" % result},
-              "positive": {"status": int(res[0]), "pass": bool(ok),
+              "positive": {"status": int(pos_status), "pass": bool(ok),
                            "cycles": cycles,
                            "request_bytes": len(req),
                            "response_len": len(rsp)},
