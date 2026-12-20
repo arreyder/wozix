@@ -261,9 +261,12 @@ ck(canonical_only_result["verdict"] == "FAIL",
    "known-bad HTTP p50 regression fails canonical verdict")
 ck(canonical_only_result["canonical_counts"]["FAIL"] > 0,
    "known-bad HTTP p50 regression produces canonical FAIL rows")
-ck(all(all(row["status"] == "PASS" for row in run["contracts"])
-       for run in canonical_only_result["runs"]),
-   "legacy A2-2185 contracts alone would miss the HTTP p50 regression")
+# A2-2361: shipped scenario table now carries all 36 latency cells, so
+# the legacy contracts alone also catch the HTTP p50 regression.
+ck(any(row["metric"] == "p50_s" and row["status"] == "FAIL"
+       for run in canonical_only_result["runs"]
+       for row in run["contracts"]),
+   "legacy A2-2185 contracts now catch the HTTP p50 regression (A2-2361)")
 ck(any(row["metric"] == "p50_s" and row["status"] == "FAIL"
        for run in canonical_only_result["runs"]
        for row in run["canonical_contracts"]),
@@ -469,10 +472,10 @@ with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
     rc = a2tail.main(["--validate"])
 validation_out = json.loads(out.getvalue()) if rc == 0 else {}
 ck(rc == 0 and validation_out.get("valid") is True and
-   validation_out.get("contracts") == 29 and
+   validation_out.get("contracts") == 48 and
    validation_out.get("canonical_contracts") == 36 and
    validation_out.get("canonical_schema") == "a2-perf-contracts-v1",
-   "CLI --validate reports legacy 29 + canonical 36 contracts")
+   "CLI --validate reports legacy 48 + canonical 36 contracts")
 
 out1, out2 = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out1):
