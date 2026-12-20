@@ -30,7 +30,8 @@ __all__ = [
     "MESSAGES", "BY_TYPE", "NOTAG", "NOFID", "QTDIR", "QTFILE",
     "OREAD", "OWRITE", "ORDWR", "OEXEC", "OTRUNC", "ORCLOSE",
     "DMDIR", "DMAPPEND", "DMEXCL", "DMMOUNT", "DMAUTH", "DMSYMLINK",
-    "MIN_MSIZE", "MAX_MSG", "MAXWELEM", "MAX_FILE_SIZE", "main",
+    "MIN_MSIZE", "MAX_MSG", "MAXWELEM", "MAX_FILE_SIZE",
+    "MAX_READ_BYTES", "main",
 ]
 
 _IMPL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -69,8 +70,10 @@ MIN_MSIZE = _impl.MIN_MSIZE
 MAX_MSG = _impl.MAX_MSG
 MAXWELEM = _impl.MAXWELEM
 MAX_FILE_SIZE = _impl.MAX_FILE_SIZE
+MAX_READ_BYTES = _impl.MAX_READ_BYTES
 pack_str = _impl.pack_str
 pack_qid = _impl.pack_qid
+pack_stat = _impl.pack_stat
 
 
 def _check_tag(tag, type_name, label="tag"):
@@ -149,6 +152,9 @@ class LoopbackClient(_impl.LoopbackClient):
         reply_raw = self._transport(raw)
         if reply_raw is None:
             raise NinePError("no reply (bad frame)")
+        if not isinstance(reply_raw, (bytes, bytearray, memoryview)):
+            raise ProtocolError(
+                f"reply must be bytes-like, got {type(reply_raw).__name__}")
         if len(reply_raw) > self.msize:
             raise ProtocolError(
                 f"reply size {len(reply_raw)} exceeds msize {self.msize}")
