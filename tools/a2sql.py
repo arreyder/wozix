@@ -21,6 +21,7 @@ Run tests:  python3 tools/test-a2sql.py
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import struct
@@ -165,6 +166,8 @@ def encode_table(columns, rows) -> bytes:
     record_size = sum(c.width for c in cols)
     if not 1 <= record_size <= MAX_RECORD_BYTES:
         raise SqlError("invalid record size")
+    if isinstance(rows, (str, bytes, bytearray, memoryview)):
+        raise SqlError("rows must be an iterable of rows, not a string")
     try:
         row_list = list(rows)
     except TypeError as exc:
@@ -174,6 +177,9 @@ def encode_table(columns, rows) -> bytes:
             f"table exceeds {MAX_FILE_BYTES}-byte file limit")
     records: list[bytes] = []
     for index, row in enumerate(row_list):
+        if isinstance(row, (str, bytes, bytearray, memoryview)):
+            raise SqlError(f"row {index}: expected a sequence of values, "
+                           "not a string")
         try:
             values = tuple(row)
         except TypeError as exc:
@@ -544,7 +550,13 @@ class Database:
     """Directory of ``<TABLE>.a2sql`` flat files."""
 
     def __init__(self, directory="."):
-        self.directory = Path(directory)
+        if not isinstance(directory, (str, os.PathLike)):
+            raise SqlError("database directory must be a path string")
+        try:
+            self.directory = Path(directory)
+        except (TypeError, ValueError) as exc:
+            raise SqlError(
+                f"invalid database directory {directory!r}") from exc
 
     def path(self, table: str) -> Path:
         return self.directory / f"{_norm_ident(table)}.a2sql"
@@ -663,16 +675,29 @@ def main(argv=None) -> int:
         description="Minimal flat-file SQL reference for a 64K-class guest.")
     parser.add_argument("-d", "--dir", default=".",
                         help="database directory (default: .)")
+    parser.add_argument("--json", action="store_true",
+                        help="emit machine-readable JSON instead of TSV")
     parser.add_argument("sql", nargs="*",
                         help="one SQL statement (stdin if omitted)")
     args = parser.parse_args(argv)
-    sql = " ".join(args.sql) if args.sql else sys.stdin.read()
     try:
+        sql = " ".join(args.sql) if args.sql else sys.stdin.read()
         result = Database(args.dir).execute(sql)
-    except SqlError as exc:
-        print(f"a2sql: {exc}", file=sys.stderr)
+    except (SqlError, UnicodeError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        else:
+            print(f"a2sql: {exc}", file=sys.stderr)
         return 2
-    if result is not None:
+    if args.json:
+        if result is not None:
+            print(json.dumps({
+                "columns": list(result.columns),
+                "rows": [list(row) for row in result.rows],
+            }))
+        else:
+            print(json.dumps({"status": "ok"}))
+    elif result is not None:
         print("\t".join(result.columns))
         for row in result.rows:
             print("\t".join(str(v) for v in row))
