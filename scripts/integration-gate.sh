@@ -10,6 +10,7 @@
 #     full:  quick + every emulator case, difftests, Unix acceptance,
 #            benchmark regression
 set -uo pipefail
+ulimit -c 0  # RLIMIT_CORE=0 (A2-2222): no core dumps from mandatory gates
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 mode=${1:-full}

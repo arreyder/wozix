@@ -28,6 +28,7 @@
 # No /dev/ttyUSB0, no flashing, no push/PR/tag; the source card is read
 # only (mame-smoke stages a copy).
 set -uo pipefail
+ulimit -c 0  # RLIMIT_CORE=0 (A2-2222): no core dumps from mandatory gates
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 export PYTHONDONTWRITEBYTECODE=1
