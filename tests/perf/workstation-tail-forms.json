@@ -1,0 +1,738 @@
+{
+  "contracts": {
+    "contracts": [
+      {
+        "baseline": 0.12,
+        "ceiling": 0.14,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p50_s",
+        "name": "interactive.p50.1user",
+        "objective": 0.09,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 1,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.17,
+        "ceiling": 0.19,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "interactive.p95.1user",
+        "objective": 0.13,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 1,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.19,
+        "ceiling": 0.21,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p99_s",
+        "name": "interactive.p99.1user",
+        "objective": 0.15,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 1,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.22,
+        "ceiling": 0.25,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "http.p95.1user",
+        "objective": 0.17,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 1,
+        "workload": "http"
+      },
+      {
+        "baseline": 0.15,
+        "ceiling": 0.17,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p50_s",
+        "name": "interactive.p50.2user",
+        "objective": 0.12,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 2,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.27,
+        "ceiling": 0.3,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "interactive.p95.2user",
+        "objective": 0.21,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 2,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.29,
+        "ceiling": 0.32,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p99_s",
+        "name": "interactive.p99.2user",
+        "objective": 0.23,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 2,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.34,
+        "ceiling": 0.38,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "http.p95.2user",
+        "objective": 0.27,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 2,
+        "workload": "http"
+      },
+      {
+        "baseline": 0.2,
+        "ceiling": 0.22,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p50_s",
+        "name": "interactive.p50.3user",
+        "objective": 0.16,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 3,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.35,
+        "ceiling": 0.39,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "interactive.p95.3user",
+        "objective": 0.28,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 3,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.39,
+        "ceiling": 0.43,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p99_s",
+        "name": "interactive.p99.3user",
+        "objective": 0.31,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 3,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.5,
+        "ceiling": 0.55,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "http.p95.3user",
+        "objective": 0.4,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 3,
+        "workload": "http"
+      },
+      {
+        "baseline": 0.27,
+        "ceiling": 0.3,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p50_s",
+        "name": "interactive.p50.4user",
+        "objective": 0.21,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.45,
+        "ceiling": 0.5,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "interactive.p95.4user",
+        "objective": 0.36,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.47,
+        "ceiling": 0.52,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p99_s",
+        "name": "interactive.p99.4user",
+        "objective": 0.37,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.79,
+        "ceiling": 0.87,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "http.p95.4user",
+        "objective": 0.63,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "http"
+      },
+      {
+        "baseline": 1.0,
+        "direction": "higher",
+        "floor": 0.9,
+        "kind": "workstation-throughput",
+        "metric": "throughput_ops_s",
+        "name": "interactive.throughput.1user",
+        "objective": 1.1,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "ops/s",
+        "users": 1,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 2.0,
+        "direction": "higher",
+        "floor": 1.8,
+        "kind": "workstation-throughput",
+        "metric": "throughput_ops_s",
+        "name": "interactive.throughput.2user",
+        "objective": 2.2,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "ops/s",
+        "users": 2,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 3.0,
+        "direction": "higher",
+        "floor": 2.7,
+        "kind": "workstation-throughput",
+        "metric": "throughput_ops_s",
+        "name": "interactive.throughput.3user",
+        "objective": 3.3,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "ops/s",
+        "users": 3,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 4.0,
+        "direction": "higher",
+        "floor": 3.6,
+        "kind": "workstation-throughput",
+        "metric": "throughput_ops_s",
+        "name": "interactive.throughput.4user",
+        "objective": 4.4,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "ops/s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 5.12,
+        "direction": "higher",
+        "floor": 4.6,
+        "kind": "workstation-throughput",
+        "metric": "throughput_ops_s",
+        "name": "http.throughput.4user",
+        "objective": 5.64,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "req/s",
+        "users": 4,
+        "workload": "http"
+      },
+      {
+        "baseline": 8.75,
+        "ceiling": 9.63,
+        "direction": "lower",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "fs.p95.4user",
+        "objective": 7.0,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "fs"
+      },
+      {
+        "baseline": 21.93,
+        "direction": "higher",
+        "floor": 19.73,
+        "kind": "workstation-throughput",
+        "metric": "throughput_entries_s",
+        "name": "fs.entries.throughput.4user",
+        "objective": 24.13,
+        "qualified": true,
+        "qualified_by": "A2-2208/A2-2185",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1: generic workload metrics under rotating command-form probes",
+        "tolerance_pct": 10.0,
+        "unit": "entries/s",
+        "users": 4,
+        "workload": "fs"
+      },
+      {
+        "baseline": 0.45,
+        "ceiling": 0.5,
+        "direction": "lower",
+        "form": "ls -a /",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "form.p95.4user:ls -a /",
+        "objective": 0.36,
+        "qualified": true,
+        "qualified_by": "A2-2208",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1; form 'ls -a /' flags -a; command aligns with canonical dogfood:ls -a / convention (baseline here is deterministic model, not MAME)",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.45,
+        "ceiling": 0.5,
+        "direction": "lower",
+        "form": "ls -l /",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "form.p95.4user:ls -l /",
+        "objective": 0.36,
+        "qualified": true,
+        "qualified_by": "A2-2208",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1; form 'ls -l /' flags -l; command aligns with canonical dogfood:ls -l / convention (baseline here is deterministic model, not MAME)",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.42,
+        "ceiling": 0.47,
+        "direction": "lower",
+        "form": "ls -al /",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "form.p95.4user:ls -al /",
+        "objective": 0.33,
+        "qualified": true,
+        "qualified_by": "A2-2208",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1; form 'ls -al /' flags -al; command aligns with canonical dogfood:ls -al / convention (baseline here is deterministic model, not MAME)",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.4,
+        "ceiling": 0.44,
+        "direction": "lower",
+        "form": "ls -d /",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "form.p95.4user:ls -d /",
+        "objective": 0.32,
+        "qualified": true,
+        "qualified_by": "A2-2208",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1; form 'ls -d /' flags -d",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.4,
+        "ceiling": 0.44,
+        "direction": "lower",
+        "form": "ls -C /",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "form.p95.4user:ls -C /",
+        "objective": 0.32,
+        "qualified": true,
+        "qualified_by": "A2-2208",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1; form 'ls -C /' flags -C",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.42,
+        "ceiling": 0.47,
+        "direction": "lower",
+        "form": "ls -R /etc",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "form.p95.4user:ls -R /etc",
+        "objective": 0.33,
+        "qualified": true,
+        "qualified_by": "A2-2208",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1; form 'ls -R /etc' flags -R",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.47,
+        "ceiling": 0.52,
+        "direction": "lower",
+        "form": "du -s /bin",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "form.p95.4user:du -s /bin",
+        "objective": 0.37,
+        "qualified": true,
+        "qualified_by": "A2-2208",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1; form 'du -s /bin' flags -s; command aligns with canonical dogfood:du /bin convention (baseline here is deterministic model, not MAME)",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      },
+      {
+        "baseline": 0.45,
+        "ceiling": 0.5,
+        "direction": "lower",
+        "form": "wc -l /etc/motd",
+        "kind": "workstation-tail-latency",
+        "metric": "p95_s",
+        "name": "form.p95.4user:wc -l /etc/motd",
+        "objective": 0.36,
+        "qualified": true,
+        "qualified_by": "A2-2208",
+        "source": "A2-2208 deterministic 60 Hz model, seed 2208, form mix workstation-concurrency-tail-forms-v1; form 'wc -l /etc/motd' flags -l",
+        "tolerance_pct": 10.0,
+        "unit": "s",
+        "users": 4,
+        "workload": "interactive"
+      }
+    ],
+    "max_tolerance_pct": 25.0,
+    "note": "Three-value objective / qualified baseline / enforced regression bound per A2-2179/scripts/os-dogfood-score.py conventions (tolerance <=25%, latency ceiling rounded up to 0.01 s, throughput floor rounded down to 0.01). Includes explicit per-form p95 ceilings for the interactive command-form matrix at users=4.",
+    "schema": "a2-tail-contracts-v1"
+  },
+  "description": "Interactive responsiveness under concurrent HTTP requests + background FS traversal + 1..4 users, rotating explicit command-form probes with command flags (`ls -a/-l/-al/-d/-C/-R`, `du -s`, `wc -l`) and per-form p95 explicit ceilings; deterministic 60 Hz model.",
+  "duration_s": 60.0,
+  "interactive_forms": [
+    {
+      "base_service_s": 0.1,
+      "dogfood_contract": "dogfood:ls -a /",
+      "flags": [
+        "-a"
+      ],
+      "jitter_s": 0.01,
+      "name": "ls -a /",
+      "note": "list root including dot entries"
+    },
+    {
+      "base_service_s": 0.11,
+      "dogfood_contract": "dogfood:ls -l /",
+      "flags": [
+        "-l"
+      ],
+      "jitter_s": 0.01,
+      "name": "ls -l /",
+      "note": "long listing of root"
+    },
+    {
+      "base_service_s": 0.13,
+      "dogfood_contract": "dogfood:ls -al /",
+      "flags": [
+        "-al"
+      ],
+      "jitter_s": 0.01,
+      "name": "ls -al /",
+      "note": "interactive root long listing with dots"
+    },
+    {
+      "base_service_s": 0.09,
+      "flags": [
+        "-d"
+      ],
+      "jitter_s": 0.01,
+      "name": "ls -d /",
+      "note": "directory entry only"
+    },
+    {
+      "base_service_s": 0.1,
+      "flags": [
+        "-C"
+      ],
+      "jitter_s": 0.01,
+      "name": "ls -C /",
+      "note": "columnar listing"
+    },
+    {
+      "base_service_s": 0.14,
+      "flags": [
+        "-R"
+      ],
+      "jitter_s": 0.02,
+      "name": "ls -R /etc",
+      "note": "recursive /etc listing"
+    },
+    {
+      "base_service_s": 0.16,
+      "dogfood_contract": "dogfood:du /bin",
+      "flags": [
+        "-s"
+      ],
+      "jitter_s": 0.02,
+      "name": "du -s /bin",
+      "note": "summary /bin traversal"
+    },
+    {
+      "base_service_s": 0.08,
+      "flags": [
+        "-l"
+      ],
+      "jitter_s": 0.01,
+      "name": "wc -l /etc/motd",
+      "note": "line count of /etc/motd"
+    }
+  ],
+  "mame_rock": {
+    "clock": {
+      "source": "MAME Lua/TAS markers or ROCK trace emulated seconds; host monotonic clock only for capture timestamps",
+      "unit": "seconds"
+    },
+    "commands": {
+      "fs": "Separate guest shell running background `du /bin` traversals (~212 entries, 0.12 traversals/s); wrap each traversal with TAIL-FS-START/END; record entries.",
+      "http": "Host-loopback HTTP GET workload at 5 requests/s against the guest HTTP service; wrap each request with TAIL-HTTP-START/END; record response bytes.",
+      "interactive": "Per-user guest shell probes rotating through interactive_forms (e.g. `time -p ls -al /`, `ls -a /`, `ls -l /`, `ls -d /`, `ls -C /`, `ls -R /etc`, `du -s /bin`, `wc -l /etc/motd`); wrap each with TAIL-INTERACTIVE-START/END and record the form name in each interactive sample.",
+      "skip": "Emit TAIL-SKIP <reason> and write complete=false or skipped=true when MAME/ROCK or a required workload/user run is unavailable; never emit a pass."
+    },
+    "interactive_forms": [
+      {
+        "flags": [
+          "-a"
+        ],
+        "name": "ls -a /"
+      },
+      {
+        "flags": [
+          "-l"
+        ],
+        "name": "ls -l /"
+      },
+      {
+        "flags": [
+          "-al"
+        ],
+        "name": "ls -al /"
+      },
+      {
+        "flags": [
+          "-d"
+        ],
+        "name": "ls -d /"
+      },
+      {
+        "flags": [
+          "-C"
+        ],
+        "name": "ls -C /"
+      },
+      {
+        "flags": [
+          "-R"
+        ],
+        "name": "ls -R /etc"
+      },
+      {
+        "flags": [
+          "-s"
+        ],
+        "name": "du -s /bin"
+      },
+      {
+        "flags": [
+          "-l"
+        ],
+        "name": "wc -l /etc/motd"
+      }
+    ],
+    "markers": {
+      "end": "TAIL-END",
+      "fs_end": "TAIL-FS-END",
+      "fs_start": "TAIL-FS-START",
+      "http_end": "TAIL-HTTP-END",
+      "http_start": "TAIL-HTTP-START",
+      "interactive_end": "TAIL-INTERACTIVE-END",
+      "interactive_start": "TAIL-INTERACTIVE-START",
+      "skip": "TAIL-SKIP",
+      "start": "TAIL-START"
+    },
+    "required": true,
+    "required_workloads": [
+      "fs",
+      "http",
+      "interactive"
+    ],
+    "samples_schema": "a2-tail-samples-v1",
+    "sampling": {
+      "duration_s": 60.0,
+      "fs_traversals_per_s": 0.12,
+      "http_requests_per_s": 5.0,
+      "interactive_forms": [
+        "ls -a /",
+        "ls -l /",
+        "ls -al /",
+        "ls -d /",
+        "ls -C /",
+        "ls -R /etc",
+        "du -s /bin",
+        "wc -l /etc/motd"
+      ],
+      "interactive_probes_per_user": 58,
+      "required_runs": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "warmup_s": 2.0
+    },
+    "schema": "a2-tail-mame-rock-spec-v1",
+    "skip_policy": "Any TAIL-SKIP marker, complete=false, skipped run/workload, missing required user count (1..4), or missing required workload yields verdict SKIP (exit 3, passed=false). SKIP must never be counted as PASS; strict CI must fail on SKIP.",
+    "target": "MAME 0.285 / ROCK workload runner",
+    "users": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "workload_source": "docs/architecture/workstation-tail-latency.md#interactive-command-form-ceilings-a2-2208"
+  },
+  "model": {
+    "fs": {
+      "base_service_s": 1.0,
+      "entries_per_traversal": 212,
+      "jitter_s": 0.1,
+      "traversal_rate_per_s": 0.12
+    },
+    "http": {
+      "arrival_rate_per_s": 5.0,
+      "base_service_s": 0.06,
+      "jitter_s": 0.01,
+      "response_bytes": 512
+    },
+    "interactive": {
+      "base_service_s": 0.11,
+      "jitter_s": 0.01,
+      "period_s": 1.0,
+      "phase_s": 0.15,
+      "user_stagger_s": 0.02
+    }
+  },
+  "name": "workstation-concurrency-tail-forms-v1",
+  "quantum_hz": 60,
+  "schema": "a2-tail-scenario-v1",
+  "seed": 2208,
+  "users": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "warmup_s": 2.0
+}
