@@ -1126,7 +1126,10 @@ class ZorkCliTests(unittest.TestCase):
             rb = subprocess.run([PY, "-I", "-B", TOOL, badp, "--validate"],
                                 capture_output=True, text=True)
             self.assertEqual(rb.returncode, 1)
-            self.assertIn("a2zm:", rb.stderr)
+            # --validate is a JSON-emitting mode: errors are JSON objects.
+            err = json.loads(rb.stderr)
+            self.assertEqual(err["status"], "error")
+            self.assertIn("version", err["error"])
             rm = subprocess.run([PY, "-I", "-B", TOOL, os.path.join(tmp, "no.z3"),
                                  "--validate"], capture_output=True, text=True)
             self.assertEqual(rm.returncode, 2)

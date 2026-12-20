@@ -1,11 +1,11 @@
-# a2hid — CH9329 UART HID host reference (A2-2164, extended A2-2258 / A2-2371 / A2-2394 / A2-2450)
+# a2hid — CH9329 UART HID host reference (A2-2164, extended A2-2258 / A2-2371 / A2-2394 / A2-2450 / A2-2479)
 
 Status: **HOST reference/design only**. No guest, kernel, syscall, or ABI
 change. The stdlib-only reference is `tools/a2hid.py` (unit test oracle
 `tools/test-a2hid.py`, 63 tests, independent golden-vector suite
 `tools/test-a2hid-protocol.py`, 27 tests, edge/hardening suite
 `tools/test-a2hid-hardening.py`, 41 tests, and regression/edge suite
-`tools/test-a2hid-regressions.py`, 45 tests; all wired into
+`tools/test-a2hid-regressions.py`, 51 tests; all wired into
 `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`).
 The implementation landed earlier (A2-2035/A2-2066/A2-2105/A2-2140); this
 note records the host reference contract and A2-2164 adds the architecture
@@ -15,8 +15,10 @@ option, and negative malformed/timeout coverage. A2-2371 and A2-2394 add
 strict frame-data/checksum/transport/CLI type and bounds guards (including
 bounded 1-hour timeout/delay ceilings and pre-I/O validation). A2-2450 adds
 independent checksum/framing and reply-status matrices, report-codec
-boundaries, stray-header PTY resync, and strict CLI `--`/empty-transport/
-option-abbreviation handling. Bench wiring assumptions live in
+boundaries, stray-header PTY resync, strict CLI `--`/empty-transport/
+option-abbreviation handling, and A2-2479 iterative key-prefix parsing,
+bounded iterable consumption, pre-reset event type validation, and NUL-path/
+timeout port guards. Bench wiring assumptions live in
 `docs/hardware/a2hid-ch9329.md`.
 
 ## 1. Goal and device model
@@ -51,9 +53,12 @@ Datasheet V1.0 transmission mode 0, little-endian integers where multi-byte:
 `encode_frame(cmd, data, addr=0x00)` builds `57 AB ADDR CMD LEN DATA SUM`,
 rejecting booleans/non-integers, out-of-byte commands/addresses, non-byte
 data (including `int`/`str` and boolean elements in iterables) and payloads
-over 64 bytes with `ValueError`. `checksum(data)` is `sum(data) & 0xFF` over
-bytes-like data or a byte iterable; it rejects non-integer/boolean elements
-and non-iterable input with `ValueError`. Decoders:
+over 64 bytes with `ValueError`. Arbitrary data iterables are consumed only
+through byte 65 and fail closed without materializing oversized/infinite
+generators (A2-2479). `checksum(data)` is `sum(data) & 0xFF` over
+bytes-like data or a byte iterable; it streams iterables without building a
+list and rejects non-integer/boolean elements and non-iterable input with
+`ValueError`. Decoders:
 
 - `decode_packet(buf)` -> `(addr, cmd, data)` for exactly one frame;
 - `decode_frame(buf, expected_addr=None)` -> `(cmd, data)`, rejecting a
@@ -77,7 +82,9 @@ or trailing bytes. There is no partial-frame acceptance.
 | `CMD_SEND_CUSTOM_HID_DATA` | `0x06` | constant only |
 
 - **Keyboard** (`hid_report(modifier=0, keys=())`, `decode_hid_report`):
-  `[modifier, reserved=0, key1..key6]`, 8 bytes, at most 6 keycodes.
+  `[modifier, reserved=0, key1..key6]`, 8 bytes, at most 6 keycodes
+  (A2-2479 consumes arbitrary key iterables only through the 7th key,
+  failing closed without materializing oversized/infinite generators).
   Modifiers: Left-Ctrl `0x01`, Left-Shift `0x02`, Left-Alt `0x04`,
   Left-GUI `0x08` (OpenApple), Right-Ctrl `0x10`, Right-Shift `0x20`,
   Right-Alt `0x40`, Right-GUI `0x80` (SolidApple). `events_to_frames`
@@ -144,7 +151,12 @@ Every command frame expects one reply frame at the same address:
   `ctrl-<letter>`, `shift-<letter>`, `alt-<letter>`, `openapple-<key>`,
   `solidapple-<key>` (e.g. `ctrl-c`, `ctrl-u`, `openapple-reset`).
   Single-letter keys preserve case after `openapple-`/`solidapple-`
-  prefixes too, so `openapple-A` is OpenApple+Shift+A.
+  prefixes too, so `openapple-A` is OpenApple+Shift+A. A2-2479 strips
+  `openapple-`/`solidapple-` prefixes iteratively (after checking named
+  keys), so deeply repeated prefixes cannot leak `RecursionError`; invalid
+  suffixes still raise `ValueError` (CLI JSON error, exit 2). Event
+  modifier/key bytes are validated before reset-combo detection, so
+  malformed event descriptors raise `ValueError`, never `Refused`.
 - **Reset guard:** `ctrl-openapple-reset` / `openapple-ctrl-reset` map to
   `RESET_COMBO = (MOD_LCTRL | MOD_LGUI, KEY_RESET)` and raise `Refused`
   unless `--allow-reset-combo` is given; the release report is still emitted
@@ -169,10 +181,13 @@ Every command frame expects one reply frame at the same address:
   synthesizes valid OK replies; rejects invalid commands with `DeviceError`;
   no device path is opened.
 - `SerialTransport`: raw tty transport on `--device` or `--pty` for real
-  hardware or a PTY slave; reads framed replies against a finite timeout
-  deadline (0 < timeout <= 3600 s), rejects invalid commands before waiting,
-  writes bytes-like data only, fails closed on closed-transport use, and
-  fails closed on malformed/partial replies.
+  hardware or a PTY slave; validates the timeout before opening and rejects
+  invalid/NUL/nonexistent paths as `DeviceError`, reads framed replies
+  against a finite timeout deadline (0 < timeout <= 3600 s), rejects
+  invalid commands before waiting, writes bytes-like data only, fails
+  closed on closed-transport use, and fails closed on malformed/partial
+  replies. A2-2479 adds NUL-path/timeout guard tests (pure host, no real
+  port opened).
 - `tools/test-a2hid.py` (63 tests) uses `MockSerialTransport`, the
   old-style `FakeSerialTransport`, and an `os.openpty()` **fake PTY**
   loopback for `SerialTransport`. A2-2258 adds frame report decoder tests,
@@ -199,17 +214,21 @@ Every command frame expects one reply frame at the same address:
   guards, pre-I/O `send_frames` log/frame/delay guards, prefixed-key case
   preservation, strict mock/dry-run reply and command guards, serial
   closed/invalid-command guards, and bounded timeout/delay CLI errors.
-- `tools/test-a2hid-regressions.py` (45 tests, A2-2418/A2-2450) adds
-  probed regression edges (fail-closed button types, checksum iterables,
-  interior-zero HID key slots, `\N`/octal escapes, reset-combo exactness,
-  generator inputs, dribbled/header-split PTY replies, regular-file EOF
-  guards, unicode-digit strict-parser rejection) plus A2-2450 independent
-  checksum/frame boundary matrices (all-byte checksum oracle, address/
-  command/length matrix, header/length/checksum single faults), exhaustive
-  reply-status propagation, report-codec boundary matrices, stray-header
-  PTY resync, and strict CLI `--`/empty-transport/option-abbreviation
-  handling. Run via `scripts/test-a2hid.sh`, `scripts/test-host-scripts.sh`,
-  and `scripts/test-trunk-ci.sh --host-only`.
+- `tools/test-a2hid-regressions.py` (51 tests, A2-2418/A2-2450/A2-2479)
+  adds probed regression edges (fail-closed button types, checksum
+  iterables, interior-zero HID key slots, `\N`/octal escapes, reset-combo
+  exactness, generator inputs, dribbled/header-split PTY replies,
+  regular-file EOF guards, unicode-digit strict-parser rejection) plus
+  A2-2450 independent checksum/frame boundary matrices (all-byte checksum
+  oracle, address/command/length matrix, header/length/checksum single
+  faults), exhaustive reply-status propagation, report-codec boundary
+  matrices, stray-header PTY resync, and strict CLI `--`/empty-transport/
+  option-abbreviation handling; A2-2479 adds 6 bounded hardening tests
+  covering 1500-deep modifier prefixes (API + CLI JSON envelope), bounded
+  frame/HID-key generator consumption (65/7), pre-reset event byte
+  validation, and NUL-path/timeout port guards. Run via
+  `scripts/test-a2hid.sh`, `scripts/test-host-scripts.sh`, and
+  `scripts/test-trunk-ci.sh --host-only`.
 - CLI: `python3 -I -B tools/a2hid.py` supports `--dry-run`, `--device`,
   `--pty`, `--delay-ms` (0..3600000 ms), `--timeout-ms` (default 1000,
   1..3600000 ms), repeatable `--key`, `--mouse-move`, `--mouse-abs`,
@@ -227,7 +246,7 @@ Every command frame expects one reply frame at the same address:
   `scripts/test-trunk-ci.sh --host-only` run `tools/test-a2hid.py`,
   `tools/test-a2hid-protocol.py`, `tools/test-a2hid-hardening.py` and
   `tools/test-a2hid-regressions.py`
-  (A2-2164/A2-2188/A2-2228/A2-2258/A2-2323/A2-2371/A2-2394/A2-2418/A2-2450).
+  (A2-2164/A2-2188/A2-2228/A2-2258/A2-2323/A2-2371/A2-2394/A2-2418/A2-2450/A2-2479).
 
 ## 5. Limits and scope
 
@@ -236,7 +255,10 @@ Every command frame expects one reply frame at the same address:
   bytes; coordinates `0..4095`; signed deltas/wheel `-128..127`; buttons
   `0..7`; byte fields `0..255` (bools rejected everywhere); reply timeout
   finite `0 < timeout <= 3600 s` (`--timeout-ms` 1..3600000); frame delay
-  finite `0..3600000 ms`.
+  finite `0..3600000 ms`; arbitrary frame-data/HID-key iterables are
+  consumed at most 65/7 items respectively before rejecting over-limit
+  input, and openapple-/solidapple- prefix nesting is iterative (no
+  recursion depth failure).
 - The host reference produces/consumes frames and validates replies; it
   does not verify CH9329 timing, USB enumeration, Apple IIe keyboard
   translation at the guest, or physical wiring.
@@ -255,12 +277,15 @@ Every command frame expects one reply frame at the same address:
   CLI/JSON error guards. A2-2418/A2-2450 add the 45-test regressions suite
   (A2-2450 includes 11 framing/checksum/reply/CLI edge tests and fixes
   `--`/empty-transport/abbreviation CLI parsing) and host-scripts wiring;
-  trunk CI host-only gates all four suites. No duplicate rewrite and 0
-  guest bytes.
+  trunk CI host-only gates all four suites. A2-2479 extends the regressions
+  suite to 51 tests, fixes deep modifier-prefix `RecursionError`, bounds
+  frame/HID iterable consumption before materialization, validates event
+  byte fields before the reset predicate, and adds NUL-path/timeout port
+  guards. No duplicate rewrite and 0 guest bytes.
 - **Tested:** `python3 -I -B -W error::ResourceWarning tools/test-a2hid.py`
   63/63 tests, `tools/test-a2hid-protocol.py` 27/27 tests,
   `tools/test-a2hid-hardening.py` 41/41 tests, and
-  `tools/test-a2hid-regressions.py` 45/45 tests repeatedly plus
+  `tools/test-a2hid-regressions.py` 51/51 tests repeatedly plus
   `bash scripts/test-a2hid.sh` PASS and `scripts/test-trunk-ci.sh
   --host-only`; syntax, CLI dry-run/failure/timeout paths, host-scripts
   syntax, tmp-guards lint, diff checks, scope/guest-empty, merge-tree and

@@ -24,6 +24,9 @@ absolute command frames have strict frame-level decoders, and
 bounded 1..3600000); ``--delay-ms`` is bounded 0..3600000. Frame data,
 checksums, reply frames and transports reject booleans, non-byte values,
 non-finite/out-of-range timeouts/delays and invalid commands fail-closed.
+Deep OpenApple/SolidApple key prefixes are parsed iteratively; frame-data
+and HID-key iterables are consumed only up to their protocol bounds (65/7)
+so oversized or infinite generators fail closed without materialization.
 
 Apple //e mapping notes: OpenApple is the HID Left-GUI modifier (0x08)
 and SolidApple is Right-GUI (0x80), matching common //e-to-USB adapters.
@@ -179,13 +182,13 @@ def checksum(data):
             f"checksum data must be bytes-like or byte iterable, "
             f"got {type(data).__name__}")
     try:
-        items = list(data)
+        iterator = iter(data)
     except TypeError as exc:
         raise ValueError(
             f"checksum data must be bytes-like or byte iterable, "
             f"got {type(data).__name__}") from exc
     total = 0
-    for item in items:
+    for item in iterator:
         total += _byte(item, "checksum data byte")
     return total & 0xFF
 
@@ -229,14 +232,25 @@ def encode_frame(cmd, data=b"", addr=DEFAULT_ADDR):
         if isinstance(data, (str, int)) or isinstance(data, bool):
             raise ValueError(
                 f"frame data must be bytes-like or byte iterable: {type(data).__name__}")
-        try:
-            items = list(data)
-        except TypeError as exc:
-            raise ValueError(
-                f"frame data must be bytes-like or byte iterable: {type(data).__name__}") from exc
-        if len(items) > MAX_DATA:
-            raise ValueError(
-                f"frame data too long: {len(items)} bytes (max {MAX_DATA})")
+        if isinstance(data, (list, tuple)):
+            if len(data) > MAX_DATA:
+                raise ValueError(
+                    f"frame data too long: {len(data)} bytes (max {MAX_DATA})")
+            items = data
+        else:
+            try:
+                iterator = iter(data)
+            except TypeError as exc:
+                raise ValueError(
+                    f"frame data must be bytes-like or byte iterable: {type(data).__name__}") from exc
+            # Bound generator/iterable consumption before materializing it.
+            items = []
+            for item in iterator:
+                if len(items) >= MAX_DATA:
+                    raise ValueError(
+                        f"frame data too long: exceeds {MAX_DATA} bytes "
+                        f"(max {MAX_DATA})")
+                items.append(item)
         payload = bytes(_byte(item, "frame data byte") for item in items)
     if len(payload) > MAX_DATA:
         raise ValueError(f"frame data too long: {len(payload)} bytes (max {MAX_DATA})")
@@ -278,13 +292,18 @@ def hid_report(modifier=0, keys=()):
     """8-byte USB HID boot-keyboard report (modifier, reserved, 6 keys)."""
     modifier = _byte(modifier, "modifier")
     try:
-        keys = list(keys)
+        iterator = iter(keys)
     except TypeError as exc:
         raise ValueError(
             f"keys must be an iterable of keycodes: {type(keys).__name__}") from exc
-    if len(keys) > 6:
-        raise ValueError("boot keyboard report holds at most 6 keys")
-    keys = [_byte(key, "keycode") for key in keys]
+    # Bound generator/iterable consumption at the 7th key instead of
+    # materializing an arbitrarily large or infinite key iterable.
+    ordered = []
+    for key in iterator:
+        if len(ordered) >= 6:
+            raise ValueError("boot keyboard report holds at most 6 keys")
+        ordered.append(key)
+    keys = [_byte(key, "keycode") for key in ordered]
     return bytes((modifier, 0)) + bytes(keys + [0] * (6 - len(keys)))
 
 
@@ -503,29 +522,47 @@ def parse_key_name(name):
     if not isinstance(name, str):
         raise ValueError(f"key name must be str, got {type(name).__name__}")
     stripped = name.strip()
-    if len(stripped) == 1:
-        # Preserve case: a single uppercase letter is the shifted key
-        # (char_to_events adds Left-Shift); lowercasing first would
-        # silently drop the shift.
-        return char_to_events(stripped)
-    name = stripped.lower()
-    if name in KEY_NAMES:
-        return [KEY_NAMES[name]]
-    if len(name) == 1:
-        return char_to_events(name)
-    if name.startswith("ctrl-") and len(name) == 6 and "a" <= name[5] <= "z":
-        return [(MOD_LCTRL, KEY_A + ord(name[5]) - ord("a"))]
-    if name.startswith("shift-") and len(name) == 7 and "a" <= name[6] <= "z":
-        return [(MOD_LSHIFT, KEY_A + ord(name[6]) - ord("a"))]
-    if name.startswith("alt-") and len(name) == 5 and "a" <= name[4] <= "z":
-        return [(MOD_LALT, KEY_A + ord(name[4]) - ord("a"))]
-    if name.startswith("openapple-") and len(name) > 10:
-        sub = parse_key_name(stripped[len("openapple-"):])
-        return [(m | MOD_LGUI, k) for (m, k) in sub]
-    if name.startswith("solidapple-") and len(name) > 11:
-        sub = parse_key_name(stripped[len("solidapple-"):])
-        return [(m | MOD_RGUI, k) for (m, k) in sub]
-    raise ValueError(f"unknown key name: {name!r}")
+    modifier = 0
+    base = None
+    # Match named keys before stripping prefixes (so e.g. ``openapple-reset``
+    # stays the KEY_NAMES combo), then strip openapple-/solidapple- prefixes
+    # iteratively rather than recursively: deeply repeated prefixes fail
+    # closed as ValueError instead of leaking RecursionError.
+    while True:
+        name = stripped.lower()
+        if name in KEY_NAMES:
+            base = [KEY_NAMES[name]]
+            break
+        if len(stripped) > 10 and stripped[:10].lower() == "openapple-":
+            modifier |= MOD_LGUI
+            stripped = stripped[10:].strip()
+            continue
+        if len(stripped) > 11 and stripped[:11].lower() == "solidapple-":
+            modifier |= MOD_RGUI
+            stripped = stripped[11:].strip()
+            continue
+        break
+    if base is None:
+        if len(stripped) == 1:
+            # Preserve case: a single uppercase letter is the shifted key
+            # (char_to_events adds Left-Shift); lowercasing first would
+            # silently drop the shift.
+            base = char_to_events(stripped)
+        else:
+            name = stripped.lower()
+            if len(name) == 1:
+                base = char_to_events(name)
+            elif name.startswith("ctrl-") and len(name) == 6 and "a" <= name[5] <= "z":
+                base = [(MOD_LCTRL, KEY_A + ord(name[5]) - ord("a"))]
+            elif name.startswith("shift-") and len(name) == 7 and "a" <= name[6] <= "z":
+                base = [(MOD_LSHIFT, KEY_A + ord(name[6]) - ord("a"))]
+            elif name.startswith("alt-") and len(name) == 5 and "a" <= name[4] <= "z":
+                base = [(MOD_LALT, KEY_A + ord(name[4]) - ord("a"))]
+            else:
+                raise ValueError(f"unknown key name: {name!r}")
+    if modifier:
+        return [(m | modifier, k) for (m, k) in base]
+    return base
 
 
 def text_to_events(text):
@@ -557,6 +594,10 @@ def events_to_frames(events, allow_reset_combo=False):
             raise ValueError(
                 f"event must be a (modifier, key) pair, got {event!r}")
         modifier, key = event
+        # Validate byte fields before the reset predicate so malformed
+        # modifier/key types fail as ValueError rather than Refused.
+        modifier = _byte(modifier, "modifier")
+        key = _byte(key, "keycode")
         if is_reset_combo(modifier, (key,)) and not allow_reset_combo:
             raise Refused(
                 "refusing Ctrl-OpenApple-Reset; pass --allow-reset-combo to override")

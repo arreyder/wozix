@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for tools/a2hid.py edges probed under A2-2418/A2-2450.
+"""Regression tests for tools/a2hid.py edges probed under A2-2418/A2-2450/A2-2479.
 
 Covers gaps left by test-a2hid.py / test-a2hid-protocol.py /
 test-a2hid-hardening.py: mouse_click_frames fail-closed button types
@@ -13,8 +13,9 @@ replies, regular-file SerialTransport EOF/closed guards, and the
 matching CLI exit codes. A2-2450 adds independent checksum/frame
 boundary matrices, exhaustive reply-status/report-codec boundaries,
 stray-header PTY resync, and strict CLI ``--``/empty-transport/option-
-abbreviation handling (including the fixed pre-scan leaks). No real
-serial devices are opened.
+abbreviation handling (including the fixed pre-scan leaks). A2-2479
+adds bounded-iterable/key-prefix depth, reset-modifier type, and
+NUL-path/timeout port guards. No real serial devices are opened.
 Run directly: ``python3 -I -B tools/test-a2hid-regressions.py``.
 """
 import json
@@ -560,6 +561,116 @@ class A2_2450CliOptionTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         doc = json.loads(r.stdout)
         self.assertEqual(doc["frames_hex"], plain.stdout.strip().splitlines())
+
+
+class A2_2479BoundedHardeningTest(unittest.TestCase):
+    """A2-2479: iterative key prefixes, bounded iterables and reset guards."""
+
+    def test_deep_modifier_prefixes_are_iterative_and_do_not_recurse(self):
+        depth = 1500
+        self.assertEqual(
+            m.parse_key_name("openapple-" * depth + "A"),
+            [(m.MOD_LGUI | m.MOD_LSHIFT, m.KEY_A)])
+        mixed = "openapple-solidapple-" * 800 + "ctrl-z"
+        self.assertEqual(
+            m.parse_key_name(mixed),
+            [(m.MOD_LGUI | m.MOD_RGUI | m.MOD_LCTRL, m.KEY_Z)])
+        for bad in ("openapple-" * 1200, "openapple-" * 1200 + "bogus"):
+            with self.assertRaises(ValueError, msg=repr(bad[:34])):
+                m.parse_key_name(bad)
+
+    def test_cli_deep_prefixed_key_json_envelope(self):
+        key = "openapple-" * 1500 + "A"
+        r = run_cli("--json", "--dry-run", "--key", key)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["count"], 2)
+        frames = [bytes.fromhex(x) for x in doc["frames_hex"]]
+        self.assertEqual(m.decode_keyboard_frame(frames[0]),
+                         (0, m.MOD_LGUI | m.MOD_LSHIFT, (m.KEY_A,)))
+        self.assertEqual(m.decode_keyboard_frame(frames[1]), (0, 0, ()))
+        bad_key = "openapple-" * 1500 + "bogus"
+        rb = run_cli("--json", "--dry-run", "--key", bad_key)
+        self.assertEqual(rb.returncode, 2, rb.stderr)
+        self.assertEqual(rb.stdout, "")
+        self.assertNotIn("Traceback", rb.stderr)
+        doc = json.loads(rb.stderr)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["exit_code"], 2)
+        self.assertIn("unknown key name", doc["error"])
+
+    def test_encode_frame_bounds_iterable_before_materializing(self):
+        class CountingKeys:
+            def __init__(self, count):
+                self.count = count
+                self.consumed = 0
+
+            def __iter__(self):
+                for _ in range(self.count):
+                    self.consumed += 1
+                    yield 0x04
+
+        over = CountingKeys(100000)
+        with self.assertRaisesRegex(ValueError, "too long"):
+            m.encode_frame(m.CMD_SEND_KB_GENERAL_DATA, over)
+        self.assertEqual(over.consumed, m.MAX_DATA + 1)
+        exact = CountingKeys(m.MAX_DATA)
+        frame = m.encode_frame(m.CMD_SEND_CUSTOM_HID_DATA, exact)
+        self.assertEqual(exact.consumed, m.MAX_DATA)
+        self.assertEqual(m.decode_packet(frame),
+                         (0, m.CMD_SEND_CUSTOM_HID_DATA, b"\x04" * m.MAX_DATA))
+        with self.assertRaisesRegex(ValueError, "65 bytes"):
+            m.encode_frame(m.CMD_SEND_CUSTOM_HID_DATA, [0x04] * 65)
+
+    def test_hid_report_bounds_iterable_before_materializing(self):
+        class CountingKeys:
+            def __init__(self, count):
+                self.count = count
+                self.consumed = 0
+
+            def __iter__(self):
+                for _ in range(self.count):
+                    self.consumed += 1
+                    yield 0x04
+
+        over = CountingKeys(100000)
+        with self.assertRaisesRegex(ValueError, "at most 6 keys"):
+            m.hid_report(0, over)
+        self.assertEqual(over.consumed, 7)
+        exact = CountingKeys(6)
+        self.assertEqual(m.hid_report(0, exact),
+                         bytes((0, 0, 4, 4, 4, 4, 4, 4)))
+        self.assertEqual(exact.consumed, 6)
+        with self.assertRaisesRegex(ValueError, "at most 6 keys"):
+            m.hid_report(0, (4, 4, 4, 4, 4, 4, 4))
+
+    def test_events_validate_modifier_and_key_before_reset_guard(self):
+        bad_events = (
+            (9.0, m.KEY_RESET),
+            (9, float(m.KEY_RESET)),
+            (True, m.KEY_A),
+            (m.MOD_LCTRL, True),
+            (256, m.KEY_A),
+            (-1, m.KEY_A),
+            (m.MOD_LCTRL, 256),
+        )
+        for event in bad_events:
+            with self.assertRaises(ValueError, msg=repr(event)):
+                m.events_to_frames([event])
+        event = (m.RESET_COMBO[0], m.KEY_RESET)
+        with self.assertRaises(m.Refused):
+            m.events_to_frames([event])
+        self.assertEqual(len(m.events_to_frames([event], allow_reset_combo=True)), 2)
+
+    def test_serial_port_nul_and_timeout_guards_remain_fail_closed(self):
+        for bad_path in ("", "\x00", "bad\x00path", None, 0, 123, 1.5, [], object()):
+            with self.assertRaises(m.DeviceError, msg=repr(bad_path)):
+                m.SerialTransport(bad_path, timeout=0.1)
+        for bad_timeout in (0, -0.1, True, False, "1", None, float("nan"),
+                            float("inf"), m.MAX_TIMEOUT_S + 0.001, 10 ** 400):
+            with self.assertRaises(ValueError, msg=repr(bad_timeout)):
+                m.SerialTransport("\x00", timeout=bad_timeout)
 
 
 if __name__ == "__main__":
