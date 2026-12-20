@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""a2_tnfs_client -- host-side FujiNet TNFS 1.3 client CLI (A2-2210/A2-2245).
+"""a2_tnfs_client -- host-side FujiNet TNFS 1.3 client CLI (A2-2210/A2-2245/A2-2276).
 
 A one-shot, host-only UDP TNFS client layered on the strict wire codec and
 reference UDP client from tools/a2_tnfs_oracle.py (A2-2186).  Every command
@@ -9,34 +9,43 @@ locally and fail closed before a socket or session is opened.
 
 Commands (global options first):
   mount                         MOUNT/UMOUNT probe (session, version, retry_ms)
+  umount                        MOUNT/UMOUNT session-lifecycle probe
   open PATH                     OPEN, STAT, CLOSE (fd + metadata)
   read PATH [--output FILE]     OPEN/READ.../CLOSE (JSON hex or file bytes)
+  checksum PATH                 OPEN/READ.../CLOSE and SHA-256/CRC32 digest
+                                [--expect-sha256 HEX] [--expect-crc32 HEX]
   write PATH --data TEXT | --data-hex HEX | --input FILE
                                 OPEN(create/truncate by default)/WRITE.../CLOSE/STAT
   dir PATH [--opendirx ...]     OPENDIR/READDIR or OPENDIRX/READDIRX listing
+                                (alias: readdir)
   stat PATH                     STAT metadata (mode, size, timestamps)
 
 Global options: --host (default 127.0.0.1), --port (default 16384),
---timeout, --retries, --mountpoint, --user, --password, --version (1.3).
-Exit: 0 ok, 1 TNFS status error, 2 usage/codec/local validation error,
-3 transport/network error.  Output is deterministic JSON on stdout; errors
-go to stderr prefixed with a2-tnfs-client:.
+--timeout, --retries, --mountpoint, --user, --password, --version (1.3),
+--json (output is always JSON; flag accepted explicitly for scripts).
+Exit: 0 ok, 1 TNFS status error or checksum mismatch, 2 usage/codec/local
+validation error, 3 transport/network error.  Output is deterministic JSON
+on stdout; errors go to stderr prefixed with a2-tnfs-client:.
 
 Examples:
   python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 mount
+  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 umount
   python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 stat /
   python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 read /HELLO.TXT
+  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 checksum /HELLO.TXT --expect-sha256 <64-hex>
   python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 write /NEW.TXT --data hi
-  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 dir / --opendirx --wildcard '*.TXT'
+  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 readdir / --opendirx --wildcard '*.TXT'
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib
 import importlib.util
 import json
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -59,8 +68,10 @@ def _load_oracle():
 oracle = _load_oracle()
 
 SCHEMA_MOUNT = "a2-tnfs-client-mount-v1"
+SCHEMA_UMOUNT = "a2-tnfs-client-umount-v1"
 SCHEMA_OPEN = "a2-tnfs-client-open-v1"
 SCHEMA_READ = "a2-tnfs-client-read-v1"
+SCHEMA_CHECKSUM = "a2-tnfs-client-checksum-v1"
 SCHEMA_DIR = "a2-tnfs-client-dir-v1"
 SCHEMA_STAT = "a2-tnfs-client-stat-v1"
 SCHEMA_WRITE = "a2-tnfs-client-write-v1"
@@ -70,6 +81,10 @@ DEFAULT_WRITE_FLAGS = oracle.O_WRONLY | oracle.O_CREAT | oracle.O_TRUNC
 
 class ClientError(ValueError):
     """Local argument or operation validation error (exit 2)."""
+
+
+class ChecksumError(ValueError):
+    """--expect-sha256/--expect-crc32 payload mismatch (exit 1)."""
 
 
 def parse_version(text: str) -> tuple[int, int]:
@@ -116,6 +131,14 @@ def _arg_timeout(text: str) -> float:
     if not (0.001 <= value <= 60.0):
         raise argparse.ArgumentTypeError("--timeout: expected 0.001..60 seconds")
     return value
+
+
+def _arg_digest(text: str, length: int, name: str) -> str:
+    if (not isinstance(text, str) or len(text) != length * 2 or
+            any(c not in "0123456789abcdefABCDEF" for c in text)):
+        raise argparse.ArgumentTypeError(
+            "%s: expected exactly %d hex characters" % (name, length * 2))
+    return text.lower()
 
 
 def validate_path(path: str, what: str = "path") -> str:
@@ -248,6 +271,18 @@ def cmd_mount(args: argparse.Namespace) -> dict:
     return result
 
 
+def cmd_umount(args: argparse.Namespace) -> dict:
+    with connected(args) as (_client, info):
+        session = int(info["session"])
+    result = _base_result(SCHEMA_UMOUNT, args)
+    result.update({
+        "mountpoint": args.mountpoint,
+        "session": session,
+        "umounted": True,
+    })
+    return result
+
+
 def cmd_stat(args: argparse.Namespace) -> dict:
     path = validate_path(args.path)
     with connected(args) as (client, _info):
@@ -283,27 +318,34 @@ def cmd_open(args: argparse.Namespace) -> dict:
     return result
 
 
+def _read_file(client: Any, path: str, chunk_size: int,
+               max_bytes: int) -> tuple[bytes, int]:
+    """OPEN/READ.../CLOSE path; return (bytes, READ replies observed)."""
+    fd = client.open(path, oracle.O_RDONLY)
+    parts = []
+    total = 0
+    reads = 0
+    try:
+        while True:
+            part = client.read(fd, chunk_size)
+            if not part:
+                break
+            reads += 1
+            total += len(part)
+            if total > max_bytes:
+                raise ClientError(
+                    "read of %s exceeds --max-bytes %d" % (path, max_bytes))
+            parts.append(part)
+    finally:
+        client.close_file(fd)
+    return b"".join(parts), reads
+
+
 def cmd_read(args: argparse.Namespace) -> dict:
     path = validate_path(args.path)
     output = Path(args.output) if args.output is not None else None
     with connected(args) as (client, _info):
-        fd = client.open(path, oracle.O_RDONLY)
-        chunks = []
-        total = 0
-        try:
-            while True:
-                chunk = client.read(fd, args.chunk)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > args.max_bytes:
-                    raise ClientError(
-                        "read of %s exceeds --max-bytes %d" %
-                        (path, args.max_bytes))
-                chunks.append(chunk)
-        finally:
-            client.close_file(fd)
-    data = b"".join(chunks)
+        data, _reads = _read_file(client, path, args.chunk, args.max_bytes)
     if output is not None:
         try:
             output.write_bytes(data)
@@ -316,6 +358,37 @@ def cmd_read(args: argparse.Namespace) -> dict:
         "bytes": len(data),
         "output": str(output) if output is not None else None,
         "data_hex": None if output is not None else data.hex(),
+    })
+    return result
+
+
+def cmd_checksum(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
+    with connected(args) as (client, _info):
+        data, reads = _read_file(client, path, args.chunk, args.max_bytes)
+    sha256 = hashlib.sha256(data).hexdigest()
+    crc32 = "%08x" % (zlib.crc32(data) & 0xFFFFFFFF)
+    mismatches = []
+    if args.expect_sha256 is not None and args.expect_sha256 != sha256:
+        mismatches.append("sha256 expected %s got %s" %
+                          (args.expect_sha256, sha256))
+    if args.expect_crc32 is not None and args.expect_crc32 != crc32:
+        mismatches.append("crc32 expected %s got %s" %
+                          (args.expect_crc32, crc32))
+    if mismatches:
+        raise ChecksumError("checksum mismatch on %s: %s" %
+                            (path, "; ".join(mismatches)))
+    result = _base_result(SCHEMA_CHECKSUM, args)
+    result.update({
+        "path": path,
+        "bytes": len(data),
+        "chunks": reads,
+        "sha256": sha256,
+        "crc32": crc32,
+        "expected_sha256": args.expect_sha256,
+        "expected_crc32": args.expect_crc32,
+        "verified": (args.expect_sha256 is not None or
+                     args.expect_crc32 is not None),
     })
     return result
 
@@ -420,9 +493,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--password", default="", help="MOUNT password (default empty)")
     p.add_argument("--version", default="%d.%d" % oracle.PROTOCOL_VERSION,
                    help="protocol version MAJOR.MINOR (default 1.3)")
+    p.add_argument("--json", action="store_true",
+                   help="emit JSON output (default; accepted explicitly)")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("mount", help="MOUNT/UMOUNT probe and print session metadata")
+    sub.add_parser("umount", help="MOUNT/UMOUNT session-lifecycle probe")
 
     p_stat = sub.add_parser("stat", help="STAT a path")
     p_stat.add_argument("path")
@@ -470,7 +546,29 @@ def _build_parser() -> argparse.ArgumentParser:
                          help="WRITE chunk size 1..%d (default %d)" %
                          (oracle.MAX_IO_BYTES, oracle.MAX_IO_BYTES))
 
-    p_dir = sub.add_parser("dir", help="list a directory (plain or OPENDIRX)")
+    p_csum = sub.add_parser(
+        "checksum", help="OPEN/READ a file and compute SHA-256 and CRC32")
+    p_csum.add_argument("path")
+    p_csum.add_argument("--chunk",
+                        type=lambda s: _arg_int(s, 1, oracle.MAX_IO_BYTES,
+                                                "--chunk"),
+                        default=oracle.MAX_IO_BYTES,
+                        help="READ chunk size 1..%d (default %d)" %
+                        (oracle.MAX_IO_BYTES, oracle.MAX_IO_BYTES))
+    p_csum.add_argument("--max-bytes",
+                        type=lambda s: _arg_int(s, 1, 1 << 32, "--max-bytes"),
+                        default=DEFAULT_MAX_BYTES,
+                        help="refuse reads above this many bytes")
+    p_csum.add_argument("--expect-sha256", default=None,
+                        type=lambda s: _arg_digest(s, 32, "--expect-sha256"),
+                        help="fail (exit 1) unless SHA-256 matches 64 hex digits")
+    p_csum.add_argument("--expect-crc32", default=None,
+                        type=lambda s: _arg_digest(s, 4, "--expect-crc32"),
+                        help="fail (exit 1) unless CRC32 matches 8 hex digits")
+
+    p_dir = sub.add_parser(
+        "dir", aliases=["readdir"],
+        help="list a directory (plain or OPENDIRX; alias: readdir)")
     p_dir.add_argument("path")
     p_dir.add_argument("--opendirx", action="store_true",
                        help="use OPENDIRX/READDIRX instead of OPENDIR/READDIR")
@@ -491,15 +589,19 @@ def _build_parser() -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> dict:
     if args.command == "mount":
         return cmd_mount(args)
+    if args.command == "umount":
+        return cmd_umount(args)
     if args.command == "stat":
         return cmd_stat(args)
     if args.command == "open":
         return cmd_open(args)
     if args.command == "read":
         return cmd_read(args)
+    if args.command == "checksum":
+        return cmd_checksum(args)
     if args.command == "write":
         return cmd_write(args)
-    if args.command == "dir":
+    if args.command in ("dir", "readdir"):
         return cmd_dir(args)
     raise ClientError("unknown command %r" % args.command)
 
@@ -518,6 +620,9 @@ def main(argv: list[str] | None = None) -> int:
         result = run(args)
     except oracle.TnfsStatusError as exc:
         print("a2-tnfs-client: %s" % _status_error(exc), file=sys.stderr)
+        return 1
+    except ChecksumError as exc:
+        print("a2-tnfs-client: %s" % exc, file=sys.stderr)
         return 1
     except oracle.TnfsTransportError as exc:
         print("a2-tnfs-client: transport: %s" % exc, file=sys.stderr)
