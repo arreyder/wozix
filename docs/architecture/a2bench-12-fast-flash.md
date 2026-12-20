@@ -2,7 +2,7 @@
 
 Status: **A2BENCH 1.2 screen fix applied on `main`** (A2-2015 design;
 A2-2018 patch `3a5a35b0`, realinit gate `4d2cef7b`) and the **host fast-flash
-mode implemented** (A2-2037/A2-2046/A2-2069); the Slot-6 W5500/CoGS transport
+mode implemented** (A2-2037/A2-2046/A2-2069, hardened A2-2287); the Slot-6 W5500/CoGS transport
 is **design + host reference/tests** (A2-2201, corrected in
 [a2cogs-slot6-transport.md](a2cogs-slot6-transport.md)), and the guest Slot-6
 shim plus guest windowed `D` negotiation remain follow-up work. No hardware or
@@ -132,18 +132,21 @@ The host `tools/a2flash.py` now has:
 - `--stats`: sent/resent/waits/rewinds/window/CRC summary.
 - `--json`: one deterministic result object on stdout (progress on stderr; schema
   `a2flash-result-v1`; requested/effective window and no-CRC fields, no elapsed-time values);
-  runtime refusal/error paths emit a single `ok:false` object with the same exit codes.
-- Fail-closed host validation: `--timeout` finite > 0, `--retries` >= 1, `--port` 1..65535 and
-  `--unit` 1..127 are checked before any datagram; an `E_SEQ` target must name an already-sent
-  datagram; `--allow-unit1` sets `FL_UNIT1` only for unit 1.
+  runtime refusal/error paths emit a single `ok:false` object with the same exit codes, the
+  requested/effective mode and sent/resent/rewinds progress; CLI/validation errors (including
+  the Unit-1 gate) emit a single `ok:false`, `status: "invalid"` object with exit 2.
+- Fail-closed host validation: `--timeout` finite, > 0 and <= 300 s, `--retries` 1..1000,
+  `--window` 1..32, `--port` 1..65535 and `--unit` 1..127 are checked before any datagram; an
+  `E_SEQ` target must name an already-sent datagram; `--allow-unit1` sets `FL_UNIT1` only for
+  unit 1.
 
 The guest `os/maux/a2flash/a2flash.s` still has the original stop-and-wait DATA
 handler with `FL_UNIT1`/`FL_NOCRC`; it does not yet implement a `FL_WINDOW`
 START flag, in-flight acceptance, or the guest Slot-6 shim. The host window
 tests use a scripted Apple, so they verify the host protocol and fail-closed
 behaviour, not real W5100/W5500 RX-ring capacity. Host tests on `main` are 11
-A2-958 tests + 25 fast tests (`scripts/test-a2flash-fast.py`, A2-2037/A2-2046/
-A2-2069/A2-2226/A2-2257) + the CoGS host tests (`tools/test-a2cogs_slot6.py`, 19 tests, A2-2201).
+A2-958 tests + 30 fast tests (`scripts/test-a2flash-fast.py`, A2-2037/A2-2046/
+A2-2069/A2-2226/A2-2257/A2-2287) + the CoGS host tests (`tools/test-a2cogs_slot6.py`, 22 tests, A2-2201/A2-2250).
 
 ## 5. Estimated 16 MiB Drive-4 flash time
 

@@ -17,10 +17,12 @@ CRC-checked. A window that stops making progress -- silence, or nothing but CRC 
 gives up after --retries consecutive rounds (exit 3) instead of resending forever. --stats adds
 one summary line (datagrams sent/resent, round-trip waits, window, CRC mode) at the end.
 --json prints one deterministic JSON result object on stdout (progress goes to stderr; no
-elapsed-time fields) and keeps the same exit codes. --timeout must be finite and positive,
---retries at least 1, and --port 1..65535, all validated before any datagram is sent; an
-E_SEQ answer may only ask for a datagram already sent. --allow-unit1 sets FL_UNIT1 only for
-unit 1.
+elapsed-time fields) and keeps the same exit codes; usage/validation errors also emit one
+ok:false JSON object (status "invalid", exit 2), and runtime failure objects include the
+requested/effective mode plus sent/resent/rewind progress counters. --timeout must be finite,
+positive and at most 300 seconds, --retries 1..1000, --window 1..32, --port 1..65535 and
+--unit 1..127, all validated before any datagram is sent; an E_SEQ answer may only ask for
+a datagram already sent. --allow-unit1 sets FL_UNIT1 only for unit 1.
 
 Exit: 0 written, 1 refused or failed, 2 usage, 3 no answer.
 
@@ -49,6 +51,17 @@ ERRORS = {1: 'bad request', 2: 'unit refused', 3: 'no such unit', 4: 'the image 
           9: 'no session', 10: 'aborted'}
 E_SEQ, E_CRC = 6, 7
 RESULT_SCHEMA = 'a2flash-result-v1'
+MAX_TIMEOUT = 300.0
+MAX_RETRIES = 1000
+
+
+def emit_invalid(message, unit=None, blocks=None):
+    """A machine-readable validation/usage failure for --json mode (exit 2)."""
+    doc = {'schema': RESULT_SCHEMA, 'ok': False, 'status': 'invalid',
+           'error': message, 'unit': unit, 'blocks': blocks}
+    print(json.dumps(doc, sort_keys=True, separators=(',', ':')), flush=True)
+    print('a2flash: ' + message, file=sys.stderr, flush=True)
+    raise SystemExit(2)
 
 
 class Refused(Exception):
@@ -353,6 +366,7 @@ def pipelined(apple, image, a, say, packets):
     before it writes, so a clean link keeps the window full; E_SEQ rewinds it, and a transfer
     that draws two rewinds narrows the window back to one (the safe fallback)."""
     window, acked, next_seq, done, shown = a.window, 0, 0, set(), 0
+    a.window_effective = window
     last_want = None
     stuck = 0                                       # A2-2069: rounds with no forward progress
 
@@ -377,6 +391,7 @@ def pipelined(apple, image, a, say, packets):
                 stuck = 0
                 if apple.rewinds >= 2 and window > 1:
                     window = 1
+                    a.window_effective = 1
                     say('the Apple keeps rewinding: the window is back to one datagram')
         elif body and body[0] == E_CRC:
             stuck += 1
@@ -414,6 +429,7 @@ def pipelined(apple, image, a, say, packets):
 def flash(apple, image, a, say):
     blocks = len(image) // 512
     packets = (blocks + 1) // 2
+    a.window_effective = 1
     kind, body = do_start(apple, a, say, blocks)
     if kind == 'E':
         raise refusal(body)
@@ -428,6 +444,7 @@ def flash(apple, image, a, say):
     window = 1
     if a.window > 1:
         window = pipelined(apple, image, a, say, packets)
+        a.window_effective = window
     else:
         seq, shown = 0, 0
         while seq < packets:
@@ -514,8 +531,17 @@ class Bench:
 
 
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_requested = '--json' in raw_argv
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            if json_requested:
+                emit_invalid(message)
+            super().error(message)
+
     number = lambda s: int(s, 0)
-    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap = Parser(description=__doc__.split('\n')[0])
     ap.add_argument('image')
     ap.add_argument('--unit', type=number, required=True, help='the SmartPort unit in slot 5')
     ap.add_argument('--allow-unit1', action='store_true', help='unit 1 is what booted the machine')
@@ -540,20 +566,30 @@ def main(argv=None):
                              file=(sys.stderr if a.json else sys.stdout), flush=True)
     a.start_retries = a.retries
     a.no_crc_requested = bool(a.no_crc)
+    a.window_effective = 1
+
+    def fail_usage(message, unit=None, blocks=None):
+        if json_requested:
+            emit_invalid(message, unit, blocks)
+        ap.error(message)
+
     if a.cogs and a.launch:
-        ap.error('--launch uses a2bench over UDP; --cogs cannot be combined with --launch')
+        fail_usage('--launch uses a2bench over UDP; --cogs cannot be combined with --launch',
+                   unit=a.unit)
     if not 1 <= a.window <= 32:
-        ap.error('--window is 1 to 32')
-    if not math.isfinite(a.timeout) or a.timeout <= 0:
-        ap.error('--timeout must be positive and finite')
-    if a.retries < 1:
-        ap.error('--retries must be at least 1')
+        fail_usage('--window is 1 to 32', unit=a.unit)
+    if not math.isfinite(a.timeout) or not 0 < a.timeout <= MAX_TIMEOUT:
+        fail_usage('--timeout must be positive, finite and at most %g seconds' % MAX_TIMEOUT,
+                   unit=a.unit)
+    if not 1 <= a.retries <= MAX_RETRIES:
+        fail_usage('--retries must be 1 to %d' % MAX_RETRIES, unit=a.unit)
     if not 1 <= a.port <= 0xFFFF:
-        ap.error('--port is 1 to 65535')
+        fail_usage('--port is 1 to 65535', unit=a.unit)
     if a.unit == 1 and not a.allow_unit1:
-        ap.error('unit 1 is what booted the machine: --allow-unit1 if it is really meant')
+        fail_usage('unit 1 is what booted the machine: --allow-unit1 if it is really meant',
+                   unit=a.unit)
     if not 1 <= a.unit <= 127:
-        ap.error('--unit is 1 to 127')
+        fail_usage('--unit is 1 to 127', unit=a.unit)
     try:
         with open(a.image, 'rb') as f:
             image = f.read()
@@ -561,11 +597,14 @@ def main(argv=None):
             with open(a.payload, 'rb') as f:
                 payload = f.read()
     except OSError as e:
-        ap.error(str(e))
+        fail_usage(str(e), unit=a.unit)
+    blocks = len(image) // 512
     if not image or len(image) % 512:
-        ap.error('%s is %d bytes, not a whole number of 512-byte blocks' % (a.image, len(image)))
-    if not 0 <= a.first_block or a.first_block + len(image) // 512 > 0xFFFF:
-        ap.error('at most 65535 blocks, --first-block included')
+        fail_usage('%s is %d bytes, not a whole number of 512-byte blocks' % (a.image, len(image)),
+                   unit=a.unit, blocks=blocks)
+    if not 0 <= a.first_block or a.first_block + blocks > 0xFFFF:
+        fail_usage('at most 65535 blocks, --first-block included',
+                   unit=a.unit, blocks=blocks)
 
     def emit(result):
         if a.json:
@@ -574,7 +613,16 @@ def main(argv=None):
     def emit_failure(status, error):
         if a.json:
             emit({'schema': RESULT_SCHEMA, 'ok': False, 'status': status, 'error': error,
-                  'unit': a.unit, 'blocks': len(image) // 512})
+                  'unit': a.unit, 'blocks': blocks,
+                  'flags': start_flags(a),
+                  'no_crc': bool(getattr(a, 'no_crc', False)),
+                  'no_crc_requested': bool(getattr(a, 'no_crc_requested', False)),
+                  'window_requested': a.window,
+                  'window_effective': getattr(a, 'window_effective', 1),
+                  'timeout': a.timeout, 'retries': a.retries,
+                  'sent': getattr(apple, 'sent', 0) if apple is not None else 0,
+                  'resent': getattr(apple, 'resent', 0) if apple is not None else 0,
+                  'rewinds': getattr(apple, 'rewinds', 0) if apple is not None else 0})
 
     apple = None
     try:

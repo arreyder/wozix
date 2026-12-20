@@ -104,10 +104,10 @@ CoGS TCP stream, rather than inventing a UDP command the firmware does not have:
   START/DATA/FINISH exchange through `CogsApple` (same `send`/`wait`/`poll`
   interface as the UDP `Apple`). `AfStream` extracts AF frames from arbitrary
   stream chunks.
-- `--window`, `--no-crc`, `--stats`, `--retries`, unit-1 `--allow-unit1` gating
-  and the exit codes (0/1/2/3) are shared with the UDP path. `--cogs` refuses
-  `--launch` because `--launch` drives A2BENCH over UDP; a2bench's own Slot-6
-  host path is future work.
+- `--window`, `--no-crc`, `--stats`, `--json`, `--timeout`/`--retries` bounded
+  validation, unit-1 `--allow-unit1` gating and the exit codes (0/1/2/3) are
+  shared with the UDP path. `--cogs` refuses `--launch` because `--launch` drives
+  A2BENCH over UDP; a2bench's own Slot-6 host path is future work.
 - This is an explicit bench/private-network listener (default bind `0.0.0.0`);
   pass `--bind 10.42.0.1` or `127.0.0.1` to restrict it. No card flashing is
   performed by the host tool or its tests.
