@@ -858,8 +858,10 @@ PORT_BINS := $(foreach a,$(PORTS_SBASE),$(BIN)/ports/$(a).bin)
 ports: $(DISKS)/maux-ports.po ## Native maux commands ported from upstream C (ports/), on a maux image
 $(DISKS)/maux-ports.po: $(DISKS)/maux-sdk.po $(PORT_BINS) benchmarks/fixtures/rand4k.bin $(TOOLS)/a2disk
 	cp $< $@.tmp
+	# A2-2316: the maux 1.0 release image already ships BIN/grep and BIN/sort;
+	# the sbase ports replace them (same -f overwrite as maux-unix.po).
 	for a in $(PORTS_SBASE); do \
-	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
+	  $(TC)/bin/acx import -f -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
 	$(TC)/bin/acx import -d $@.tmp --raw -t BIN --dir=TMP -n RAND4K benchmarks/fixtures/rand4k.bin >/dev/null
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
