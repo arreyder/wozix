@@ -33,6 +33,13 @@
  *                       controller's (A2-944), faults armable by "ARM KIND N" lines
  *     --net-wait MS     how long to wait for a first answer (default 300)
  *     --fill ADDR LEN BYTE  main memory ADDR.. starts as BYTE, not zero (A2-944)
+ *     --dirty-fill PATTERN  A2-2120: pre-fill auxiliary RAM banks 1..banks-1
+ *                       (process ZP, stack, heap, .bss, .noinit) at $0000-$BFFF
+ *                       before boot; bank 0 is the kernel annex, not process
+ *                       RAM. PATTERN is a byte 0xNN, alt (0xAA/0x55 alternating
+ *                       by address), or lfsr (8-bit LFSR, seed 1, taps 0xB8).
+ *                       Loaded text/rodata/data overwrite their bytes; crt0
+ *                       clears .bss; .noinit stays poisoned.
  *     --bridge          standard input is a control channel (RESET/QUIT/ARM lines;
  *                       end of file is QUIT); prints "SIMNET udp ..." for --net
  *     --ssc-pty         the SSC's far end is a pty this sim owns: "SIMSSC NAME" (A2-944)
@@ -1666,6 +1673,28 @@ static long load(const char *path, uint8_t *to, long max)
     return n;
 }
 
+/* A2-2120: dirty-memory poison patterns for auxiliary RAM banks. */
+enum dirty_mode { DIRTY_NONE, DIRTY_BYTE, DIRTY_ALT, DIRTY_LFSR };
+
+static void dirty_fill(uint8_t *mem, size_t n, int mode, uint8_t byte)
+{
+    size_t i;
+
+    if (mode == DIRTY_BYTE) {
+        memset(mem, byte, n);
+    } else if (mode == DIRTY_ALT) {
+        for (i = 0; i < n; i++)
+            mem[i] = (i & 1) ? 0x55 : 0xAA;
+    } else if (mode == DIRTY_LFSR) {
+        uint8_t x = 0x01;
+
+        for (i = 0; i < n; i++) {
+            mem[i] = x;
+            x = (uint8_t)((x >> 1) ^ ((x & 1) ? 0xB8 : 0));
+        }
+    }
+}
+
 static uint8_t bcd(int n)
 {
     return (uint8_t)((n / 10) << 4 | n % 10);
@@ -1743,7 +1772,8 @@ int main(int argc, char **argv)
     const char *bankfile = NULL, *profile = NULL;
     unsigned long long consumed = 0;
     long poison = -1, poisonlen = 0;
-    int dumpbank = 0, reboot = 0;
+    int dumpbank = 0, reboot = 0, dirty_mode = DIRTY_NONE;
+    uint8_t dirty_byte = 0;
     unsigned long long settle = 0, typed_at = 0;
     long trap = -1, halt = -1;
     int lastpc = -1;
@@ -1987,6 +2017,24 @@ int main(int argc, char **argv)
             sscf_drop_tx[n_sscf_drop_tx++] = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--ssc-corrupt-tx") && i + 1 < argc && n_sscf_corrupt_tx < 16) {
             sscf_corrupt_tx[n_sscf_corrupt_tx++] = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--dirty-fill") && i + 1 < argc) {
+            const char *arg = argv[++i];
+            char *end;
+            unsigned long v;
+
+            if (!strcmp(arg, "alt") || !strcmp(arg, "alternating")) {
+                dirty_mode = DIRTY_ALT;
+            } else if (!strcmp(arg, "lfsr")) {
+                dirty_mode = DIRTY_LFSR;
+            } else {
+                v = strtoul(arg, &end, 0);
+                if (!*arg || *end || v > 0xFF) {
+                    fprintf(stderr, "sim: --dirty-fill wants 0x00..0xFF, alt, or lfsr\n");
+                    return 2;
+                }
+                dirty_mode = DIRTY_BYTE;
+                dirty_byte = (uint8_t)v;
+            }
         } else if (!strcmp(argv[i], "--fill") && i + 3 < argc) {
             unsigned long at = strtoul(argv[i + 1], NULL, 0), n = strtoul(argv[i + 2], NULL, 0);
 
@@ -2028,6 +2076,14 @@ int main(int argc, char **argv)
         } else {
             return 2;
         }
+    }
+    if (dirty_mode != DIRTY_NONE) {
+        int b;
+
+        /* Bank 0 is the kernel annex and must keep its boot state; every
+         * other aux bank is a process bank on the 64-bank direct card. */
+        for (b = 1; b < banks && b < 128; b++)
+            dirty_fill(auxm[b], 0xC000, dirty_mode, dirty_byte);
     }
     memset(mainm + 0xC100, 0, 0xF00);
     load(argv[1], mainm + 0x800, 512);
