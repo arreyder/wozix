@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""a2_tnfs_client -- host-side FujiNet TNFS 1.3 client CLI (A2-2210).
+"""a2_tnfs_client -- host-side FujiNet TNFS 1.3 client CLI (A2-2210/A2-2245).
 
 A one-shot, host-only UDP TNFS client layered on the strict wire codec and
 reference UDP client from tools/a2_tnfs_oracle.py (A2-2186).  Every command
 mounts a session, performs one operation, unmounts and closes its UDP socket;
-no guest, kernel, SDK, card or hardware is touched.
+no guest, kernel, SDK, card or hardware is touched.  Wire paths are validated
+locally and fail closed before a socket or session is opened.
 
 Commands (global options first):
   mount                         MOUNT/UMOUNT probe (session, version, retry_ms)
-  open PATH                     OPEN O_RDONLY, STAT, CLOSE (fd + metadata)
+  open PATH                     OPEN, STAT, CLOSE (fd + metadata)
   read PATH [--output FILE]     OPEN/READ.../CLOSE (JSON hex or file bytes)
+  write PATH --data TEXT | --data-hex HEX | --input FILE
+                                OPEN(create/truncate by default)/WRITE.../CLOSE/STAT
   dir PATH [--opendirx ...]     OPENDIR/READDIR or OPENDIRX/READDIRX listing
   stat PATH                     STAT metadata (mode, size, timestamps)
 
@@ -23,6 +26,7 @@ Examples:
   python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 mount
   python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 stat /
   python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 read /HELLO.TXT
+  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 write /NEW.TXT --data hi
   python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 dir / --opendirx --wildcard '*.TXT'
 """
 from __future__ import annotations
@@ -59,7 +63,9 @@ SCHEMA_OPEN = "a2-tnfs-client-open-v1"
 SCHEMA_READ = "a2-tnfs-client-read-v1"
 SCHEMA_DIR = "a2-tnfs-client-dir-v1"
 SCHEMA_STAT = "a2-tnfs-client-stat-v1"
+SCHEMA_WRITE = "a2-tnfs-client-write-v1"
 DEFAULT_MAX_BYTES = 1024 * 1024
+DEFAULT_WRITE_FLAGS = oracle.O_WRONLY | oracle.O_CREAT | oracle.O_TRUNC
 
 
 class ClientError(ValueError):
@@ -112,6 +118,74 @@ def _arg_timeout(text: str) -> float:
     return value
 
 
+def validate_path(path: str, what: str = "path") -> str:
+    """Validate a wire path locally; reject traversal, relative, NUL, oversize."""
+    if not isinstance(path, str):
+        raise ClientError("%s must be a string" % what)
+    if "\x00" in path:
+        raise ClientError("%s contains NUL: %r" % (what, path))
+    if not path.startswith("/"):
+        raise ClientError("%s must be absolute: %r" % (what, path))
+    try:
+        raw = path.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ClientError("%s is not valid UTF-8" % what) from exc
+    if len(raw) > oracle.MAX_PATH_BYTES:
+        raise ClientError("%s too long (%d > %d bytes)" % (
+            what, len(raw), oracle.MAX_PATH_BYTES))
+    if ".." in path:
+        raise ClientError("%s may not contain '..': %r" % (what, path))
+    return path
+
+
+def _write_data(args: argparse.Namespace) -> bytes:
+    chosen = (int(args.data is not None) + int(args.data_hex is not None) +
+              int(args.input is not None))
+    if chosen != 1:
+        raise ClientError(
+            "write requires exactly one of --data, --data-hex, or --input")
+    if args.input is not None:
+        try:
+            return Path(args.input).read_bytes()
+        except OSError as exc:
+            raise ClientError("cannot read input %s: %s" %
+                              (args.input, exc)) from exc
+    if args.data_hex is not None:
+        try:
+            return bytes.fromhex(args.data_hex)
+        except (TypeError, ValueError) as exc:
+            raise ClientError("--data-hex must be valid hex") from exc
+    if not isinstance(args.data, str):
+        raise ClientError("--data must be text")
+    try:
+        return args.data.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ClientError("--data is not valid UTF-8") from exc
+
+
+def _write_flags(flags: Any) -> int:
+    if isinstance(flags, bool) or not isinstance(flags, int) or not 0 <= flags <= 0xFFFF:
+        raise ClientError("write --flags must be an integer 0..0xffff")
+    if flags & ~oracle.ALLOWED_OPEN_FLAGS:
+        raise ClientError("write --flags 0x%04x has unsupported bits" % flags)
+    if (flags & oracle.O_ACCMODE) not in (oracle.O_WRONLY, oracle.O_RDWR):
+        raise ClientError("write --flags must select O_WRONLY or O_RDWR")
+    return flags
+
+
+def _write_mode(mode: Any) -> int:
+    if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 0o7777:
+        raise ClientError("--mode must be an octal create mode 0..07777")
+    return mode
+
+
+def _write_chunk(chunk: Any) -> int:
+    if (isinstance(chunk, bool) or not isinstance(chunk, int) or
+            not 1 <= chunk <= oracle.MAX_IO_BYTES):
+        raise ClientError("--chunk must be 1..%d" % oracle.MAX_IO_BYTES)
+    return chunk
+
+
 def _stat_dict(st: Any) -> dict:
     return {
         "mode": int(st.mode),
@@ -130,6 +204,7 @@ def _stat_dict(st: Any) -> dict:
 @contextlib.contextmanager
 def connected(args: argparse.Namespace):
     """Open a UDP client, MOUNT, yield (client, mount_info), then UMOUNT/close."""
+    validate_path(args.mountpoint, "mountpoint")
     c = oracle.TnfsOracleClient(
         args.host, args.port, timeout=args.timeout, retries=args.retries)
     primary_exc = None
@@ -174,19 +249,21 @@ def cmd_mount(args: argparse.Namespace) -> dict:
 
 
 def cmd_stat(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
     with connected(args) as (client, _info):
-        st = client.stat(args.path)
+        st = client.stat(path)
     result = _base_result(SCHEMA_STAT, args)
-    result["path"] = args.path
+    result["path"] = path
     result["stat"] = _stat_dict(st)
     return result
 
 
 def cmd_open(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
     with connected(args) as (client, _info):
-        fd = client.open(args.path, args.flags, args.mode)
+        fd = client.open(path, args.flags, args.mode)
         try:
-            st = client.stat(args.path)
+            st = client.stat(path)
         except Exception:
             try:
                 client.close_file(fd)
@@ -196,7 +273,7 @@ def cmd_open(args: argparse.Namespace) -> dict:
         client.close_file(fd)
     result = _base_result(SCHEMA_OPEN, args)
     result.update({
-        "path": args.path,
+        "path": path,
         "fd": int(fd),
         "flags": int(args.flags),
         "mode": int(args.mode),
@@ -207,9 +284,10 @@ def cmd_open(args: argparse.Namespace) -> dict:
 
 
 def cmd_read(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
     output = Path(args.output) if args.output is not None else None
     with connected(args) as (client, _info):
-        fd = client.open(args.path, oracle.O_RDONLY)
+        fd = client.open(path, oracle.O_RDONLY)
         chunks = []
         total = 0
         try:
@@ -221,7 +299,7 @@ def cmd_read(args: argparse.Namespace) -> dict:
                 if total > args.max_bytes:
                     raise ClientError(
                         "read of %s exceeds --max-bytes %d" %
-                        (args.path, args.max_bytes))
+                        (path, args.max_bytes))
                 chunks.append(chunk)
         finally:
             client.close_file(fd)
@@ -234,7 +312,7 @@ def cmd_read(args: argparse.Namespace) -> dict:
                               (output, exc)) from exc
     result = _base_result(SCHEMA_READ, args)
     result.update({
-        "path": args.path,
+        "path": path,
         "bytes": len(data),
         "output": str(output) if output is not None else None,
         "data_hex": None if output is not None else data.hex(),
@@ -242,7 +320,53 @@ def cmd_read(args: argparse.Namespace) -> dict:
     return result
 
 
+def cmd_write(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
+    flags = _write_flags(args.flags)
+    mode = _write_mode(args.mode)
+    chunk_size = _write_chunk(args.chunk)
+    data = _write_data(args)
+    with connected(args) as (client, _info):
+        fd = client.open(path, flags, mode)
+        written = 0
+        chunks = 0
+        primary_exc = None
+        try:
+            for off in range(0, len(data), chunk_size):
+                part = data[off:off + chunk_size]
+                count = client.write(fd, part)
+                if count != len(part):
+                    raise ClientError(
+                        "short WRITE at offset %d: %d != %d" %
+                        (off, count, len(part)))
+                written += count
+                chunks += 1
+        except BaseException as exc:  # noqa: BLE001 - close fd, keep primary
+            primary_exc = exc
+            raise
+        finally:
+            try:
+                client.close_file(fd)
+            except Exception:
+                if primary_exc is None:
+                    raise
+        st = client.stat(path)
+    result = _base_result(SCHEMA_WRITE, args)
+    result.update({
+        "path": path,
+        "flags": int(flags),
+        "mode": int(mode),
+        "mode_octal": "0o%o" % int(mode),
+        "bytes": len(data),
+        "chunks": chunks,
+        "written": written,
+        "stat": _stat_dict(st),
+    })
+    return result
+
+
 def cmd_dir(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
     x_defaults = (args.diropt == 0 and args.dirsort == 0 and
                   args.max_results == 0 and args.wildcard == "" and
                   args.batch == 0)
@@ -252,7 +376,7 @@ def cmd_dir(args: argparse.Namespace) -> dict:
     with connected(args) as (client, _info):
         if args.opendirx:
             _handle, total, entries = client.listdirx(
-                args.path, diropt=args.diropt, dirsort=args.dirsort,
+                path, diropt=args.diropt, dirsort=args.dirsort,
                 max_results=args.max_results, wildcard=args.wildcard,
                 batch=args.batch)
             rows = [{
@@ -263,12 +387,12 @@ def cmd_dir(args: argparse.Namespace) -> dict:
                 "ctime": int(e.ctime),
             } for e in entries]
         else:
-            names = client.listdir(args.path)
+            names = client.listdir(path)
             total = len(names)
             rows = [{"name": n} for n in names]
     result = _base_result(SCHEMA_DIR, args)
     result.update({
-        "path": args.path,
+        "path": path,
         "opendirx": bool(args.opendirx),
         "total": int(total),
         "count": len(rows),
@@ -303,7 +427,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_stat = sub.add_parser("stat", help="STAT a path")
     p_stat.add_argument("path")
 
-    p_open = sub.add_parser("open", help="OPEN O_RDONLY, STAT and CLOSE a path")
+    p_open = sub.add_parser("open", help="OPEN, STAT and CLOSE a path")
     p_open.add_argument("path")
     p_open.add_argument("--flags", type=lambda s: _arg_int(s, 0, 0xFFFF, "--flags"),
                         default=oracle.O_RDONLY,
@@ -325,6 +449,26 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="refuse reads above this many bytes")
     p_read.add_argument("--output", default=None,
                         help="write raw file bytes to FILE (JSON omits data_hex)")
+
+    p_write = sub.add_parser("write", help="OPEN/WRITE.../CLOSE and STAT a file")
+    p_write.add_argument("path")
+    src = p_write.add_mutually_exclusive_group(required=True)
+    src.add_argument("--data", default=None, help="UTF-8 text payload")
+    src.add_argument("--data-hex", default=None, help="hex-encoded bytes payload")
+    src.add_argument("--input", default=None, help="read raw payload from local FILE")
+    p_write.add_argument("--flags",
+                         type=lambda s: _arg_int(s, 0, 0xFFFF, "--flags"),
+                         default=DEFAULT_WRITE_FLAGS,
+                         help="OPEN flags number (default 0x%x O_WRONLY|O_CREAT|O_TRUNC)" %
+                         DEFAULT_WRITE_FLAGS)
+    p_write.add_argument("--mode", type=_arg_octal_mode, default=0o644,
+                         help="OPEN create mode in octal (default 0644)")
+    p_write.add_argument("--chunk",
+                         type=lambda s: _arg_int(s, 1, oracle.MAX_IO_BYTES,
+                                                 "--chunk"),
+                         default=oracle.MAX_IO_BYTES,
+                         help="WRITE chunk size 1..%d (default %d)" %
+                         (oracle.MAX_IO_BYTES, oracle.MAX_IO_BYTES))
 
     p_dir = sub.add_parser("dir", help="list a directory (plain or OPENDIRX)")
     p_dir.add_argument("path")
@@ -353,6 +497,8 @@ def run(args: argparse.Namespace) -> dict:
         return cmd_open(args)
     if args.command == "read":
         return cmd_read(args)
+    if args.command == "write":
+        return cmd_write(args)
     if args.command == "dir":
         return cmd_dir(args)
     raise ClientError("unknown command %r" % args.command)
