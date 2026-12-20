@@ -88,8 +88,11 @@ PTY loopback for `SerialTransport` and CLI timeout/negative checks;
 `tools/test-a2hid-protocol.py` (27 tests) adds independent golden-frame and
 malformed/timeout vectors; `tools/test-a2hid-hardening.py` (41 tests) adds
 protocol edge, stream, type-guard, escape, pre-I/O, bounded timeout/delay
-and JSON/PTY error-path coverage (A2-2323/A2-2371/A2-2394).
-All three suites are wired into `scripts/test-host-scripts.sh` (A2-2164)
+and JSON/PTY error-path coverage (A2-2323/A2-2371/A2-2394);
+`tools/test-a2hid-regressions.py` (45 tests) adds probed regression and
+A2-2450 checksum/framing/reply-status/report-codec/PTY-resync and strict
+CLI `--`/empty-transport/option-abbreviation coverage.
+All four suites are wired into `scripts/test-host-scripts.sh` (A2-2164)
 and `scripts/test-trunk-ci.sh --host-only` (A2-2228/A2-2258/A2-2323);
 `scripts/test-a2hid.sh` adds shell-level dry-run determinism and fake-port
 checks.

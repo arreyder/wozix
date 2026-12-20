@@ -940,8 +940,15 @@ def _cli_error(exc, code, json_mode):
 
 def main(argv=None):
     effective = list(sys.argv[1:]) if argv is None else list(argv)
-    json_mode = "--json" in effective
-    ap = _Parser(description=__doc__.splitlines()[0], json_mode=json_mode)
+    # Flags after the argparse ``--`` separator are positional text (or
+    # option values), never mode switches.  Disable prefix abbreviations so
+    # option parsing is exact and matches this pre-scan.
+    option_tokens = (
+        effective[:effective.index("--")]
+        if "--" in effective else effective)
+    json_mode = "--json" in option_tokens
+    ap = _Parser(description=__doc__.splitlines()[0], json_mode=json_mode,
+                 allow_abbrev=False)
     ap.add_argument("text", nargs="?", default="", help="text to type (escapes allowed)")
     ap.add_argument("--key", action="append", default=[], metavar="NAME",
                     help="named key (e.g. up, ctrl-c, ctrl-u, esc, enter); repeatable")
@@ -974,7 +981,8 @@ def main(argv=None):
         ap.error("--timeout-ms must be > 0")
     if args.timeout_ms > MAX_TIMEOUT_MS:
         ap.error(f"--timeout-ms must be <= {MAX_TIMEOUT_MS}")
-    transports = [bool(args.dry_run), bool(args.device), bool(args.pty)]
+    transports = [
+        bool(args.dry_run), args.device is not None, args.pty is not None]
     if sum(transports) > 1:
         ap.error("--dry-run, --device and --pty are mutually exclusive")
     if not any(transports):
@@ -1007,7 +1015,7 @@ def main(argv=None):
                 "ok": True, "dry_run": True, "count": len(frames),
                 "timeout_ms": args.timeout_ms, "delay_ms": args.delay_ms,
                 "frames_hex": [frame.hex() for frame in frames]}
-            if "--mock" in effective:
+            if "--mock" in option_tokens:
                 doc["mock"] = True
             print(json.dumps(doc))
         else:
@@ -1015,7 +1023,8 @@ def main(argv=None):
                 print(frame.hex())
         return 0
     try:
-        transport = SerialTransport(args.pty or args.device,
+        transport_path = args.pty if args.pty is not None else args.device
+        transport = SerialTransport(transport_path,
                                     timeout=args.timeout_ms / 1000.0)
     except DeviceError as exc:
         return _cli_error(exc, 3, json_mode)
