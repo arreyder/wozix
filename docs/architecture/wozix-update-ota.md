@@ -61,9 +61,9 @@ manifests.
 
 ```
 wozix-update.py pack   --image wozix.hdv --commit <40-hex> --source-date-epoch N \
-                       [--version V] [--signing-key release.pem] [--out m.json]
+                       [--version V] [--signing-key release.pem] [--out m.json] [--json]
 wozix-update.py verify --manifest m.json --image wozix.hdv \
-                       [--pubkey release.pub] [--allow-unsigned]
+                       [--pubkey release.pub] [--allow-unsigned] [--json]
 wozix-update.py diff   --old old.json --new new.json \
                        [--old-image old.hdv --new-image new.hdv] [--json]
 ```
@@ -80,6 +80,13 @@ wozix-update.py diff   --old old.json --new new.json \
   speedup over the full 32,768-block flash (the numbers the writer needs to
   decide how much of Drive 4 to rewrite).
 
+`--json` on pack/verify emits one compact canonical `wozix-update/result/1`
+object on success (including `manifest_schema`, `manifest_sha256`,
+`image_sha256`, `key_id`, `slot`, `rollback_index`, and `bcb_view` when a BCB
+was checked). `pack --json` requires `--out` so the manifest file and JSON
+result do not share stdout; a refusal still exits 1 with stderr diagnostics
+and no success JSON.
+
 ## Signed A/B OTA front door (`manifest/2`, A2-2241)
 
 `manifest/1` is a single-image release manifest without slot or rollback
@@ -93,9 +100,9 @@ packer/verifier.
 ```
 wozix-update.py pack   --image wozix.hdv --commit <40-hex> --source-date-epoch N \
                        --slot A|B --rollback-index N --signing-key release.pem \
-                       [--version V] [--keyring kr.json] [--out slot.json]
+                       [--version V] [--keyring kr.json] [--out slot.json] [--json]
 wozix-update.py verify --manifest slot.json --image wozix.hdv --slot A|B \
-                       (--pubkey release.pub | --keyring kr.json) [--bcb bcb.bin]
+                       (--pubkey release.pub | --keyring kr.json) [--bcb bcb.bin] [--json]
 wozix-update.py diff   --old old.json --new new.json \
                        [--old-image old.hdv --new-image new.hdv] [--json]
 ```
@@ -146,13 +153,15 @@ It covers manifest/1 pack/verify/diff positives and fail-closed negatives
 signed manifest), asserts byte-deterministic pack and verify output, and
 leaks no `/tmp` files. It is wired into `scripts/test-host-scripts.sh`.
 
-`tools/test-wozix-update.py` (HOST, ~9 s, A2-2241): deterministic unit/CLI
-suite using seeded Ed25519 keys and deterministic 16 MiB images under one
-auto-cleaned temporary directory. It covers manifest/1 schema/canonical/diff
-basics plus signed A/B manifest/2 pack/verify determinism and fail-closed
-negative signature, hash, missing/unknown/attacker key, wrong-slot,
-active-slot, below-floor rollback, keyring rotation/revocation, schema
-confusion and argument-guard cases. It is wired into both
-`scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
+`tools/test-wozix-update.py` (HOST, ~14 s, A2-2241/A2-2270): deterministic
+unit/CLI suite using seeded Ed25519 keys and deterministic 16 MiB images
+under one auto-cleaned temporary directory. It covers manifest/1
+schema/canonical/diff basics plus signed A/B manifest/2 pack/verify
+determinism and fail-closed negative signature, hash, missing/unknown/attacker
+key, wrong-slot, active-slot, below-floor rollback, keyring
+rotation/revocation, schema confusion, argument guards, and `--json`
+pack/verify results for both manifest/1 and delegated manifest/2 (including
+empty stdout on refusals). It is wired into both `scripts/test-host-scripts.sh`
+and `scripts/test-trunk-ci.sh --host-only`.
 `wozix-ota-bridge.py` remains the explicit manifest/1 → slot-package
 conversion tool ([wozix-ota-bridge.md](wozix-ota-bridge.md)).

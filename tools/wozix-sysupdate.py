@@ -22,11 +22,16 @@ a card, a serial device or an emulator.
                                    [--bcb bcb.bin]
     wozix-sysupdate.py bcb-init    --out bcb.bin [--active A]
     wozix-sysupdate.py bcb-show    --bcb bcb.bin
+    wozix-sysupdate.py bcb-validate --bcb bcb.bin  (CRC/schema + rollback metadata invariants)
     wozix-sysupdate.py bcb-stage   --bcb bcb.bin --manifest m.json --image i.hdv
                                    --slot B (--pubkey release.pub | --keyring keyring.json)
     wozix-sysupdate.py bcb-boot    --bcb bcb.bin       (one simulated boot attempt)
     wozix-sysupdate.py bcb-commit  --bcb bcb.bin       (booted slot reports healthy)
 
+Every command accepts ``--json``.  ``bcb-show``/``keyring-show`` always emit
+JSON views; the other commands emit one compact canonical
+``wozix-sysupdate/result/1`` object on success (``pack --json`` requires
+``--out`` so the manifest file and the JSON result do not collide on stdout).
 Exit: 0 ok, 1 refused / verification failed, 2 usage.
 """
 import argparse
@@ -43,6 +48,7 @@ import tempfile
 import zlib
 
 SCHEMA = "wozix-sysupdate/manifest/2"
+RESULT_SCHEMA = "wozix-sysupdate/result/1"
 PRODUCT = "wozix"
 DEVICE = "drive4"
 SLOTS = ("A", "B")
@@ -84,6 +90,16 @@ class Fail(Exception):
 
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def emit_json(obj):
+    print(canonical(obj).decode("ascii"))
+
+
+def result(command, **fields):
+    out = {"schema": RESULT_SCHEMA, "command": command, "ok": True}
+    out.update(fields)
+    return out
 
 
 def signed_body(m):
@@ -218,7 +234,8 @@ def validate_schema(m):
 
 
 def load_manifest(path):
-    raw = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        raw = fh.read()
     try:
         m = json.loads(raw.decode("ascii"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -373,25 +390,34 @@ def bcb_unpack(raw):
         raise Fail("BCB is %d bytes, expected %d (truncated)" % (len(raw), BCB_SIZE))
     if struct.unpack("<I", raw[-4:])[0] != zlib.crc32(raw[:-4]) & 0xFFFFFFFF:
         raise Fail("BCB CRC32 mismatch")
-    magic, ver, active, booted, _, minrb = HDR.unpack_from(raw, 0)
+    magic, ver, active, booted, pad, minrb = HDR.unpack_from(raw, 0)
     if magic != BCB_MAGIC or ver != BCB_VERSION or active > 1 or booted not in (0, 1, BOOTED_NONE):
         raise Fail("BCB header invalid")
+    if pad != 0:
+        raise Fail("BCB header reserved pad is nonzero")
     slots = []
     for i in range(2):
-        st, tries, _, rbi, sha = SLOT.unpack_from(raw, HDR.size + i * SLOT.size)
+        st, tries, spad, rbi, sha = SLOT.unpack_from(raw, HDR.size + i * SLOT.size)
         if st not in ST_NAMES or tries > MAX_TRIES:
             raise Fail("BCB slot %s invalid" % SLOTS[i])
+        if spad != 0:
+            raise Fail("BCB slot %s reserved pad is nonzero" % SLOTS[i])
         slots.append({"state": st, "tries": tries, "rbi": rbi, "sha256": sha.hex()})
+    used = HDR.size + 2 * SLOT.size
+    if raw[used:BCB_SIZE - 4] != bytes(BCB_SIZE - 4 - used):
+        raise Fail("BCB reserved bytes are nonzero")
     return {"active": active, "booted": booted, "min_rollback": minrb, "slots": slots}
 
 
 def bcb_read(p):
-    return bcb_unpack(open(p, "rb").read())
+    with open(p, "rb") as fh:
+        return bcb_unpack(fh.read())
 
 
 def bcb_write(p, b):
     tmp = p + ".new"
-    open(tmp, "wb").write(bcb_pack(b))
+    with open(tmp, "wb") as fh:
+        fh.write(bcb_pack(b))
     os.replace(tmp, p)  # single 512-byte block write on the guest
 
 
@@ -402,6 +428,42 @@ def bcb_view(b):
             "slots": {SLOTS[i]: {"state": ST_NAMES[s["state"]], "tries": s["tries"],
                                  "rollback_index": s["rbi"], "sha256": s["sha256"]}
                       for i, s in enumerate(b["slots"])}}
+
+
+def validate_bcb_metadata(b):
+    """Check rollback/boot metadata invariants (wozix-ota-guest.md section 2.1).
+
+    CRC/schema validation happens in bcb_unpack; this gate refuses a
+    CRC-valid BCB whose active/min_rollback/tries fields are inconsistent.
+    """
+    ai = b["active"]
+    active = b["slots"][ai]
+    if active["state"] != ST_GOOD:
+        raise Fail("BCB active slot %s is %s, expected good"
+                   % (SLOTS[ai], ST_NAMES[active["state"]]))
+    if active["tries"] != 0:
+        raise Fail("BCB active slot %s has tries=%d, expected 0"
+                   % (SLOTS[ai], active["tries"]))
+    if b["min_rollback"] != active["rbi"]:
+        raise Fail("BCB min_rollback %d does not match active slot rollback_index %d"
+                   % (b["min_rollback"], active["rbi"]))
+    pending = []
+    for i, s in enumerate(b["slots"]):
+        if s["state"] == ST_PENDING:
+            pending.append(SLOTS[i])
+            if s["rbi"] < b["min_rollback"]:
+                raise Fail("BCB pending slot %s rollback_index %d < min_rollback %d"
+                           % (SLOTS[i], s["rbi"], b["min_rollback"]))
+        elif s["tries"] != 0:
+            raise Fail("BCB slot %s is %s with tries=%d, expected 0"
+                       % (SLOTS[i], ST_NAMES[s["state"]], s["tries"]))
+    if len(pending) > 1:
+        raise Fail("BCB has more than one pending slot: %s" % ",".join(pending))
+    if b["booted"] != BOOTED_NONE:
+        bs = b["slots"][b["booted"]]
+        if bs["state"] not in (ST_PENDING, ST_GOOD):
+            raise Fail("BCB booted slot %s is %s, expected pending or good"
+                       % (SLOTS[b["booted"]], ST_NAMES[bs["state"]]))
 
 
 def boot_select(b):
@@ -434,7 +496,11 @@ def cmd_keygen(a):
     q = _ossl(["pkey", "-in", a.out_key, "-pubout", "-out", a.out_pub])
     if p.returncode or q.returncode:
         raise Fail("keygen failed")
-    print("key_id %s" % key_id(a.out_pub))
+    kid = key_id(a.out_pub)
+    if a.json:
+        emit_json(result("keygen", key_id=kid, out_key=a.out_key, out_pub=a.out_pub))
+    else:
+        print("key_id %s" % kid)
 
 
 def cmd_pack(a):
@@ -462,32 +528,66 @@ def cmd_pack(a):
     validate_schema(m)
     data = canonical(m) + b"\n"
     if a.out:
-        open(a.out, "wb").write(data)
+        with open(a.out, "wb") as fh:
+            fh.write(data)
     else:
         sys.stdout.buffer.write(data)
+    if a.json:
+        emit_json(result("pack", manifest_schema=SCHEMA,
+                         manifest_sha256=hashlib.sha256(data).hexdigest(),
+                         out=a.out, slot=m["target"]["slot"],
+                         rollback_index=m["release"]["rollback_index"],
+                         commit=m["release"]["commit"],
+                         image_sha256=m["image"]["sha256"], key_id=kid,
+                         source_date_epoch=m["release"]["source_date_epoch"],
+                         version=m["release"].get("version")))
 
 
 def cmd_verify(a):
     m = load_manifest(a.manifest)
     bcb = bcb_read(a.bcb) if a.bcb else None
+    if bcb is not None:
+        validate_bcb_metadata(bcb)
     kr = load_keyring(a.keyring) if a.keyring else None
     whole = verify_manifest(m, a.image, a.slot, pub=a.pubkey, bcb=bcb, keyring=kr)
-    print("OK slot=%s rollback_index=%d sha256=%s" % (a.slot, m["release"]["rollback_index"], whole))
+    if a.json:
+        emit_json(result("verify", manifest_schema=SCHEMA, slot=a.slot,
+                         rollback_index=m["release"]["rollback_index"],
+                         sha256=whole, key_id=m["signature"]["key_id"],
+                         bcb_view=bcb_view(bcb) if bcb is not None else None))
+    else:
+        print("OK slot=%s rollback_index=%d sha256=%s" % (a.slot, m["release"]["rollback_index"], whole))
 
 
 def cmd_bcb_init(a):
     act = SLOTS.index(check_slot(a.active))
     slots = [{"state": ST_EMPTY, "tries": 0, "rbi": 0, "sha256": "00" * 32} for _ in SLOTS]
     slots[act] = {"state": ST_GOOD, "tries": 0, "rbi": 0, "sha256": "00" * 32}
-    bcb_write(a.out, {"active": act, "booted": BOOTED_NONE, "min_rollback": 0, "slots": slots})
+    b = {"active": act, "booted": BOOTED_NONE, "min_rollback": 0, "slots": slots}
+    bcb_write(a.out, b)
+    if a.json:
+        emit_json(result("bcb-init", out=a.out, bcb_view=bcb_view(b)))
 
 
 def cmd_bcb_show(a):
     print(json.dumps(bcb_view(bcb_read(a.bcb)), sort_keys=True))
 
 
+def cmd_bcb_validate(a):
+    b = bcb_read(a.bcb)
+    validate_bcb_metadata(b)
+    if a.json:
+        emit_json(result("bcb-validate", bcb=a.bcb, bcb_view=bcb_view(b)))
+    else:
+        v = bcb_view(b)
+        print("OK bcb active=%s booted=%s min_rollback=%d slot_A=%s slot_B=%s"
+              % (v["active"], v["booted"] or "none", v["min_rollback"],
+                 v["slots"]["A"]["state"], v["slots"]["B"]["state"]))
+
+
 def cmd_bcb_stage(a):
     b = bcb_read(a.bcb)
+    validate_bcb_metadata(b)
     m = load_manifest(a.manifest)
     kr = load_keyring(a.keyring) if a.keyring else None
     whole = verify_manifest(m, a.image, a.slot, pub=a.pubkey, bcb=b, keyring=kr)
@@ -495,20 +595,31 @@ def cmd_bcb_stage(a):
     b["slots"][i] = {"state": ST_PENDING, "tries": MAX_TRIES,
                      "rbi": m["release"]["rollback_index"], "sha256": whole}
     bcb_write(a.bcb, b)
-    print("staged slot=%s pending tries=%d" % (a.slot, MAX_TRIES))
+    if a.json:
+        emit_json(result("bcb-stage", bcb=a.bcb, slot=a.slot,
+                         rollback_index=m["release"]["rollback_index"],
+                         sha256=whole, pending_tries=MAX_TRIES,
+                         bcb_view=bcb_view(b)))
+    else:
+        print("staged slot=%s pending tries=%d" % (a.slot, MAX_TRIES))
 
 
 def cmd_bcb_boot(a):
     b = bcb_read(a.bcb)
+    validate_bcb_metadata(b)
     i = boot_select(b)
     bcb_write(a.bcb, b)
     if i is None:
         raise Fail("no bootable slot")
-    print("boot slot=%s" % SLOTS[i])
+    if a.json:
+        emit_json(result("bcb-boot", slot=SLOTS[i], bcb=a.bcb, bcb_view=bcb_view(b)))
+    else:
+        print("boot slot=%s" % SLOTS[i])
 
 
 def cmd_bcb_commit(a):
     b = bcb_read(a.bcb)
+    validate_bcb_metadata(b)
     i = b["booted"]
     if i == BOOTED_NONE or b["slots"][i]["state"] not in (ST_PENDING, ST_GOOD):
         raise Fail("nothing booted to commit")
@@ -517,13 +628,20 @@ def cmd_bcb_commit(a):
     b["active"] = i
     b["min_rollback"] = max(b["min_rollback"], s["rbi"])
     bcb_write(a.bcb, b)
-    print("committed slot=%s min_rollback=%d" % (SLOTS[i], b["min_rollback"]))
+    if a.json:
+        emit_json(result("bcb-commit", slot=SLOTS[i], min_rollback=b["min_rollback"],
+                         bcb=a.bcb, bcb_view=bcb_view(b)))
+    else:
+        print("committed slot=%s min_rollback=%d" % (SLOTS[i], b["min_rollback"]))
 
 
 def cmd_keyring_init(a):
     rec = key_record_from_file(a.pubkey, "active")
     write_keyring(a.out, {"schema": KEYRING_SCHEMA, "product": PRODUCT, "keys": [rec]})
-    print("keyring %s key_id %s status active" % (a.out, rec["key_id"]))
+    if a.json:
+        emit_json(result("keyring-init", out=a.out, key_id=rec["key_id"], status="active"))
+    else:
+        print("keyring %s key_id %s status active" % (a.out, rec["key_id"]))
 
 
 def cmd_keyring_add(a):
@@ -533,7 +651,11 @@ def cmd_keyring_add(a):
         raise Fail("key %s already in keyring" % rec["key_id"])
     kr["keys"].append(rec)
     write_keyring(a.keyring, kr)
-    print("added key_id %s status %s" % (rec["key_id"], rec["status"]))
+    if a.json:
+        emit_json(result("keyring-add", keyring=a.keyring, key_id=rec["key_id"],
+                         status=rec["status"]))
+    else:
+        print("added key_id %s status %s" % (rec["key_id"], rec["status"]))
 
 
 def cmd_keyring_rotate(a):
@@ -548,7 +670,11 @@ def cmd_keyring_rotate(a):
             retired += 1
     kr["keys"].append(rec)
     write_keyring(a.keyring, kr)
-    print("rotated: active key_id %s; retired %d key(s)" % (rec["key_id"], retired))
+    if a.json:
+        emit_json(result("keyring-rotate", keyring=a.keyring,
+                         active_key_id=rec["key_id"], retired=retired))
+    else:
+        print("rotated: active key_id %s; retired %d key(s)" % (rec["key_id"], retired))
 
 
 def cmd_keyring_revoke(a):
@@ -558,7 +684,11 @@ def cmd_keyring_revoke(a):
         raise Fail("key_id %s not found in keyring" % a.key_id)
     rec["status"] = "revoked"
     write_keyring(a.keyring, kr)
-    print("revoked key_id %s" % rec["key_id"])
+    if a.json:
+        emit_json(result("keyring-revoke", keyring=a.keyring, key_id=rec["key_id"],
+                         status="revoked"))
+    else:
+        print("revoked key_id %s" % rec["key_id"])
 
 
 def cmd_keyring_show(a):
@@ -569,22 +699,28 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="wozix-sysupdate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("keygen"); p.add_argument("--out-key", required=True); p.add_argument("--out-pub", required=True)
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_keygen)
     p = sub.add_parser("keyring-init")
     p.add_argument("--pubkey", required=True); p.add_argument("--out", required=True)
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_keyring_init)
     p = sub.add_parser("keyring-add")
     p.add_argument("--keyring", required=True); p.add_argument("--pubkey", required=True)
     p.add_argument("--status", choices=KEY_STATUSES, default="active")
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_keyring_add)
     p = sub.add_parser("keyring-rotate")
     p.add_argument("--keyring", required=True); p.add_argument("--pubkey", required=True)
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_keyring_rotate)
     p = sub.add_parser("keyring-revoke")
     p.add_argument("--keyring", required=True); p.add_argument("--key-id", required=True, dest="key_id")
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_keyring_revoke)
     p = sub.add_parser("keyring-show")
     p.add_argument("--keyring", required=True)
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_keyring_show)
     p = sub.add_parser("pack")
     for k in ("--image", "--slot", "--commit", "--signing-key"):
@@ -592,6 +728,7 @@ def main(argv=None):
     p.add_argument("--source-date-epoch", type=int, required=True)
     p.add_argument("--rollback-index", type=int, required=True)
     p.add_argument("--version"); p.add_argument("--out"); p.add_argument("--keyring")
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_pack)
     for name, fn in (("verify", cmd_verify), ("bcb-stage", cmd_bcb_stage)):
         p = sub.add_parser(name)
@@ -603,12 +740,18 @@ def main(argv=None):
             p.add_argument("--bcb")
         else:
             p.add_argument("--bcb", required=True)
+        p.add_argument("--json", action="store_true")
         p.set_defaults(fn=fn)
     p = sub.add_parser("bcb-init"); p.add_argument("--out", required=True); p.add_argument("--active", default="A")
+    p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_bcb_init)
-    for name, fn in (("bcb-show", cmd_bcb_show), ("bcb-boot", cmd_bcb_boot), ("bcb-commit", cmd_bcb_commit)):
-        p = sub.add_parser(name); p.add_argument("--bcb", required=True); p.set_defaults(fn=fn)
+    for name, fn in (("bcb-show", cmd_bcb_show), ("bcb-validate", cmd_bcb_validate),
+                     ("bcb-boot", cmd_bcb_boot), ("bcb-commit", cmd_bcb_commit)):
+        p = sub.add_parser(name); p.add_argument("--bcb", required=True)
+        p.add_argument("--json", action="store_true"); p.set_defaults(fn=fn)
     a = ap.parse_args(argv)
+    if a.cmd == "pack" and a.json and not a.out:
+        ap.error("pack --json requires --out (manifest to file, JSON result to stdout)")
     try:
         a.fn(a)
     except Fail as exc:

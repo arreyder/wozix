@@ -81,8 +81,14 @@ before the next one is written.
 | 508 | u32 CRC32 of bytes 0–507 | |
 
 The guest rejects a BCB that has the wrong length, a bad CRC, a bad magic or
-version, or an out-of-range field. In that case it boots only a slot it can
-prove good. Otherwise it enters recovery.
+version, a reserved pad/reserved byte that is nonzero, or an out-of-range
+field. In that case it boots only a slot it can prove good. Otherwise it
+enters recovery. The host `bcb-validate` command additionally enforces the
+rollback/boot metadata invariants of
+[wozix-ota-guest.md](wozix-ota-guest.md) §2.1: active slot is `good` with
+`tries = 0`, `min_rollback` equals the active slot's `rollback_index`, at
+most one `pending` slot, pending `rollback_index >= min_rollback`, non-pending
+`tries = 0`, and a `booted` slot is `pending` or `good`.
 
 ## 4. Update and rollback rules
 
@@ -130,10 +136,19 @@ prove good. Otherwise it enters recovery.
 `tools/wozix-sysupdate.py` provides these commands: `keygen`, `keyring-init`,
 `keyring-add`, `keyring-rotate`, `keyring-revoke`, `keyring-show`, `pack`,
 `verify` (`--bcb` turns on the rollback and active-slot rules), `bcb-init`,
-`bcb-show`, `bcb-stage`, `bcb-boot` and `bcb-commit`. `pack` accepts optional
-`--keyring` to require an `active` signing key; `verify` and `bcb-stage`
-accept exactly one of `--pubkey` or `--keyring`. Its only dependencies are
-Python 3 and `openssl` (pkeyutl `-rawin`).
+`bcb-show`, `bcb-validate`, `bcb-stage`, `bcb-boot` and `bcb-commit`. `pack`
+accepts optional `--keyring` to require an `active` signing key; `verify` and
+`bcb-stage` accept exactly one of `--pubkey` or `--keyring`. Its only
+dependencies are Python 3 and `openssl` (pkeyutl `-rawin`).
+
+Every command accepts `--json`. `bcb-show` and `keyring-show` always emit
+their JSON views; the other commands emit one compact canonical
+`wozix-sysupdate/result/1` object on success (`command`, `ok`, and
+command-specific fields such as `slot`, `rollback_index`, `sha256`,
+`key_id`, `manifest_sha256`, `bcb_view`). `pack --json` requires `--out` so
+the manifest file and the JSON result never share stdout. Failures remain
+non-zero exit 1 with the diagnostic on stderr and no success JSON on stdout;
+usage errors exit 2.
 
 Exit codes: 0 ok, 1 refused, 2 usage.
 
@@ -150,7 +165,11 @@ It covers:
 
 `tools/test-wozix-sysupdate.py` also covers the keyring schema, canonical
 keyring output, active/retired/revoked verification, the active-key `pack`
-gate, rotation and CLI fail-closed errors.
+gate, rotation and CLI fail-closed errors, plus (A2-2270) `--json` results
+for the CLI surface, tampered payload/signature rejection with no JSON on
+failure, the distinct downgrade/rollback guard through `verify --bcb` and
+`bcb-stage`, `bcb-validate` metadata invariants, strict BCB reserved-byte
+checks, and the committed golden BCB snapshots.
 
 ## 7. Out of scope / next steps
 
