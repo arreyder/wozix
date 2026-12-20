@@ -119,6 +119,17 @@ what it was given), messages, exit codes, trailing whitespace.
 | `tests/diff/checksums.json` | maux-ports | vs GNU coreutils 9.7; 19: sha256sum (NIST vectors, padding boundaries 55/56/64/119, seeded random 3000 B, two files, missing file, stdin, `-c` ok/bad), sha1sum, md5sum | 19 PASS (2026-11-30) |
 | `tests/diff/native-extra.json` | maux-unix | 40 cases (A2-2092 added `du-s`, known ProDOS-block difference; A2-2306 added bounded `ls` `-1`/`-d`/`-l`/`-a`/`-al`/`-R` and directory `du -s`/`-a` cases with host-reference/coverage checks in `cmd/a2test/difftest_native_extra_test.go`); HOST option matrix in `scripts/test-command-option-matrix-host.py` | not yet MAME-qualified |
 
+A2-2407: `scripts/test-cmd-options-diff-host.py` (previously not called
+by any gate) now validates the coreutils/rgrep/option-matrix option specs,
+host-runs all 176 option-case GNU references, and runs in both
+`test-trunk-ci.sh --host-only`/`--full` and `test-host-scripts.sh`. The
+HOST option matrix (`scripts/test-command-option-matrix-host.py`) adds
+missing valid combinations (sort `-ru`/`-nu`/`-rnu`, grep/rgrep
+`-i -v`/`-v -n`/`-i -c`, cut default-tab `-f` and `-b -n`/`-c` lists,
+tr `-C` and `-c -s`, wc `-m`/`-lm`/`-lwm`, tar `-cvf`/`-xvf`), explicit
+head/tail `-n`/`-c`/default rows, and a required-coverage audit for every
+Owner P1 command flag.
+
 What difftest has found so far:
 - **SDK defect, fixed:** C programs crashed on maux's warm respawn (a second
   run of the same program reuses its bank without reloading the image,
