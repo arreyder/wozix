@@ -170,6 +170,8 @@ echo "== host-scripts: a2tail workstation concurrency tail-latency harness (A2-2
 python3 -I -B "$REPO_ROOT/tools/test-a2tail.py"
 echo "== host-scripts: a2tail canonical a2-perf-contracts-v1 projection (A2-2203) =="
 python3 -I -B "$REPO_ROOT/scripts/test-a2tail-canonical-host.py"
+echo "== host-scripts: a2tail-live concurrent workload p50/p95/p99 (A2-2267) =="
+echo "SKIP: tools/test-a2tail-live.py (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: wozix Stage-1 SSH bridge (A2-1075) =="
 python3 -I -B tests/wozix/ssh-bridge-test.py
 echo "== host-scripts: wozix Stage-1 SSH bridge contract (A2-1471) =="
