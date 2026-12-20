@@ -347,8 +347,10 @@ retried CRC-checked. `--stats` prints one line (sent, resent, waits, rewinds, wi
 Apple at a 4 ms round trip, 128 KiB takes 0.09 s at `--window 16` against 0.64 s at the default (6.6-6.8x).
 
 **Test.** `scripts/test-a2flash.sh` (HOST, no MAME, no device): `scripts/test-a2flash.py` (10 tests: framing, refusals,
-damaged/repeated/stale answers, a silent Apple, the stop-and-wait transfer) and `scripts/test-a2flash-fast.py`
-(A2-2037, 11 tests: pipelined windows are byte-identical, loss recovery, the window fallback, the no-CRC fallback,
-and a measured round-trip cut). The payload suites on the OS branches (`os/maux/a2flash/test/a2flash_test.c` on a
-W65C02 with a model W5100/SmartPort, and `scripts/check-a2flash.py` through a2bench onto the simulator's unit 2)
-remain there. Not tested on hardware or in MAME.
+damaged/repeated/stale answers, a silent Apple, the stop-and-wait transfer), `scripts/test-a2flash-fast.py`
+(A2-2037/A2-2046/A2-2069, 16 tests: pipelined windows are byte-identical, loss recovery, the window fallback,
+the no-CRC fallback, fail-closed mute/bad-CRC/short-write cases, and a measured round-trip cut), and
+`tools/test-a2cogs_slot6.py` (A2-2201, Slot-6 CoGS probe/W5500 transport model plus `a2flash.py --cogs`
+AF-over-TCP host tests; see `docs/architecture/a2cogs-slot6-transport.md`). The payload suites on the OS branches
+(`os/maux/a2flash/test/a2flash_test.c` on a W65C02 with a model W5100/SmartPort, and `scripts/check-a2flash.py`
+through a2bench onto the simulator's unit 2) remain there. Not tested on hardware or in MAME.

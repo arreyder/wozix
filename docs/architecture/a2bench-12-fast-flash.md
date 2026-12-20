@@ -1,21 +1,22 @@
 # A2BENCH 1.2: clean 80-column screen init and fast-flash / W5500 transport design
 
-Status: design (A2-2015, HOST only), **applied by A2-2018**: the 1342
-branch is folded onto `main` and section 2's patch is in `bench.c`
-(compact `fill_text_page()` helper -- the resident window ending at
-`$BEFF` had under 100 B spare, and two inline loops overflowed it).
-Sections 3-5 remain design only. Nothing here was run on hardware;
-the optional MAME smoke was not exercised.
+Status: **A2BENCH 1.2 screen fix applied on `main`** (A2-2015 design;
+A2-2018 patch `3a5a35b0`, realinit gate `4d2cef7b`) and the **host fast-flash
+mode implemented** (A2-2037/A2-2046/A2-2069); the Slot-6 W5500/CoGS transport
+is **design + host reference/tests** (A2-2201, corrected in
+[a2cogs-slot6-transport.md](a2cogs-slot6-transport.md)), and the guest Slot-6
+shim plus guest windowed `D` negotiation remain follow-up work. No hardware or
+MAME boot was run for this design. `a2bench.bin` builds reproducibly from
+`main` (12,826 B at the A2-2201 check); see `scripts/test-a2bench.sh`.
 
 ## 1. Where A2BENCH lives, and why 1.1 leaves a stray `|`
 
-`a2bench.bin` is built from `os/maux/a2pxe/bench.c` on branch
-`feat/a2-1342-a2bench-by-handoff` (with `a2bench.h`, `bench_crt.S`). That
-branch, not `main` (`b285228f`), is where the 1.2 screen patch applies;
-`main` has only the ephyra-side `a2bench_boot` / `a2bench_by_handoff`
-harnesses and `tools/a2benchctl.py` / `tools/a2flash.py`.
+`a2bench.bin` is built from `os/maux/a2pxe/bench.c` (with `a2bench.h`,
+`bench_crt.S`). The original `feat/a2-1342-a2bench-by-handoff` branch was
+folded onto `main` by A2-2018, so the 1.2 screen patch and the
+`scripts/check-a2bench12-realinit.py` gate are present on the main tree.
 
-Root cause (HOST evidence, `feat/a2-1342-a2bench-by-handoff:os/maux/a2pxe/bench.c`):
+Root cause (HOST evidence, `os/maux/a2pxe/bench.c` at the 1342 branch point):
 
 - `screen_setup()` sets 80STORE (`$C001`) and then clears rows 0-23 through
   `clear_row()` -> `put_cell()`. `put_cell()` switches columns with
@@ -44,11 +45,12 @@ bytes untouched (`aux0=False`), while Main cleared.
 
 ## 2. The 1.2 screen-init fix (exact patch for `bench.c`)
 
-Apply in `os/maux/a2pxe/bench.c` on `feat/a2-1342-a2bench-by-handoff`
-when that branch folds into `main`. Call `clear_both_pages()` at the top
-of the 80-column branch of `screen_setup()`, before the `clear_row()`
-loop (the loop then repaints row text over a known-clean page, and
-`status_line()` can no longer inherit a foreign byte):
+The patch below was applied in `os/maux/a2pxe/bench.c` by A2-2018
+(`clear_both_pages()` at the top of the 80-column branch of
+`screen_setup()`, before the `clear_row()` loop; the loop then repaints
+row text over a known-clean page, and `status_line()` can no longer
+inherit a foreign byte). The current source uses a compact
+`fill_text_page()` helper to fit the resident window:
 
 ```c
 /* A2BENCH 1.2: clear BOTH text pages linearly, bank 0, before any row
@@ -93,125 +95,77 @@ work, not run here (0 MAME boots by brief).
 
 ## 3. Slot-6 A2CoGS W5500 transport, alongside Slot-3 W5100
 
-Today both a2bench (socket 0) and a2flash (socket 1, UDP 6504) use the
-Slot-3 Uthernet II W5100, whose slot comes from the a2pxe netboot block
-(`$0380`) and whose per-socket window is 2 KB after reset.
+The original A2-2015 sketch assumed a Slot-6 UDP `CONNECT/SEND/RECEIVE` opcode
+set. The card's Technical Reference (firmware 1.51) does **not** expose UDP or a
+receive opcode: A2CoGS is an RP2350/W5500 bridge whose bus interface is sixteen
+I/O registers plus a frame FIFO, with sockets 0..3 as outbound TCP only
+(`CONNECT $10`, `SEND $11`, `DATA $91`, `CLOSE $12`; 2048-byte host payload,
+1024-byte DATA events, no listen/accept). The corrected design is in
+[a2cogs-slot6-transport.md](a2cogs-slot6-transport.md):
 
-The A2CoGS card in Slot 6 carries a W5500 behind its RP2350 bridge. The
-guest does not drive W5500 registers directly; it sends bridge frames
-over the card's two FIFOs (`$C080 + slot*16`, payload at most 2048 bytes,
-`os/maux/direct/drv/cogs-abi.md`), and the card's firmware owns the
-W5500 sockets. A2BENCH 1.2 therefore adds a standalone Slot-6 transport
-in the same spirit as `bench_crt.S`'s Slot-5 SmartPort call -- a small
-bare-metal shim, not the kernel `cogs.drv` (which is an LC kernel
-driver and cannot be linked into a2bench's resident window):
+- Probe Slot 6 first (ID `$A2`, steady VERSION not `$00/$FF/$A2`, STATUS not
+  `$FF`, then PING `NET` cap), resynchronise the FIFOs before first use and
+  after any timeout/parse error, and fall back to Slot-3 W5100 unchanged when
+  the probe fails (then Slot-2 SSC).
+- Carry the existing self-delimiting AF frames over one CoGS TCP stream
+  (AF-over-CoGS-TCP): host acts as TCP listener, the card connects with
+  `CONNECT`, `SEND` carries at most 2047 data bytes, `DATA` events carry at most
+  1024 bytes, and the AF length/CRC-16 separates frames across TCP coalescing;
+  a2bench's `A2` frames have the same shape.
+- Host side is implemented as `tools/a2flash.py --cogs` (`CogsApple`/`AfStream`);
+  the probe/wire/card model is `tools/a2cogs_slot6.py`. The 65C02 guest shim and
+  `BR_INFO` capability bit 5 (`CAP_COGS`) remain future guest work, and the
+  resident A2BENCH window has under 100 B spare, so its size/ABI placement must
+  be planned explicitly.
 
-1. Probe: read the ID register (`$A2` at `+5`, never `$FF/$00`), then
-   PING. A W5100 in the same slot fails this probe (its `+5` is an
-   address byte), so Slot 3 and Slot 6 are distinguishable by
-   construction. Resynchronise (CONTROL flush bits) before first use
-   and after any timeout, per the CoGS ABI: the FIFOs are not trusted
-   to be at a frame boundary, and other firmware (e.g. the kernel
-   TIMER_PROBE AppleMouse scan) can leave a partial frame queued.
-2. Select transport by capability, in order: Slot-6 W5500 if probe
-   passes, else Slot-3 W5100 (current behaviour), else SSC serial.
-   Report the choice in a new `BR_INFO` capability bit (bit 5,
-   "W5500/CoGS up") next to the existing W5100/SSC bits, keeping
-   `a2benchctl.py` able to name the transport it is talking to.
-3. Datagram contract the shim must provide, matching what
-   `bench.c`/`a2flash.s` already consume from the W5100: open UDP
-   socket on local port 6504, send one datagram to (ip, port), receive
-   one datagram with a poll timeout, remembering the sender for the
-   reply. Frame opcodes for CONNECT/SEND/RECEIVE on the CoGS must be
-   taken from the A2CoGS Technical Reference (`docs/hardware/a2cogs/techref.md`
-   in the lab directory, outside this repo) at implementation
-   time; this design deliberately does not invent opcode numbers.
-   The kernel driver's known limitation applies unchanged: the card
-   has a small number of client sockets, and a read of one socket
-   must not consume another socket's bytes -- the a2bench shim reads
-   only its own socket, and a2flash keeps using its own.
-4. Failure isolation: with the CoGS card absent or the Ethernet link
-   down, Slot-3 W5100 behaviour is byte-for-byte today's behaviour.
-   Nothing in the Slot-3 path changes.
+## 4. Pipelined fast-flash protocol (implemented on the host side)
 
-## 4. Pipelined fast-flash protocol (compatible with `tools/a2flash.py`)
+The host `tools/a2flash.py` now has:
 
-Current protocol (`tools/a2flash.py`, `os/maux/a2flash/a2flash.s`):
-`AF` frames (`type, flags, seq, len, body, crc16`), 1024-byte `D`
-datagrams (2 SmartPort blocks), strictly stop-and-wait: the host waits
-for each `A` before sending the next `D`, and the Apple answers `A`
-*before* writing the blocks. Measured HOST rates for 512 KiB (docs/
-architecture/a2pxe.md): 19.5 KB/s CRC-checked, 34.5 KB/s `--no-crc` --
-a table CRC-16 costs about 33 cycles/byte at 1.02 MHz, which alone
-caps checked throughput near 30 KB/s. A 16 MiB Drive-4 image therefore
-takes about 900 s checked (16 MiB at ~19 KB/s) on the model rates,
-against a target of < 120 s (needs >= 140 KB/s sustained).
+- `--window N` (1..32, default 1): up to N data datagrams in flight; a clean
+  link keeps the window full because the Apple ACKs before writing. `E_SEQ`
+  drives rewind recovery; two rewinds narrow the window to one. A stalled window
+  fails closed after `--retries` rounds (exit 3, A2-2069).
+- `--no-crc`: opt-in START flag 2; the Apple may refuse it and the host retries
+  CRC-checked. It relies on the transport checksum and is not silently enabled
+  for windowed mode; `--cogs` keeps the same explicit flag.
+- `--stats`: sent/resent/waits/rewinds/window/CRC summary.
 
-1.2 changes, all behind the existing START handshake so old hosts and
-old guests still inter-operate (a host that does not negotiate falls
-back to stop-and-wait):
-
-- **Sliding window.** START gains a flags bit (`FL_WINDOW`) and the
-  reply gains one byte: max in-flight datagrams the Apple will take
-  (W5500: up to 8, bounded by its RX ring and the 2048-byte FIFO
-  payload; W5100: 2, bounded by its 2 KB socket window). The host may
-  have that many `D` datagrams outstanding; the Apple answers each
-  with `A seq` as it is *accepted into its ring*, still before the
-  SmartPort write, preserving today's "a failed block write surfaces
-  on the next answer" property. Out-of-order or duplicate `seq` keeps
-  today's semantics: duplicates re-`A` without rewriting, a gap gets
-  `E_SEQ` with the wanted number and the host rewinds (`rewinds`
-  counter and 20-rewind cap unchanged).
-- **Larger datagrams where the transport allows.** W5500/CoGS payload
-  cap is 2048 bytes, so `D` bodies stay 1024 bytes on Slot 6 (4 blocks
-  per datagram is *not* possible without exceeding the FIFO payload
-  once the 10-byte header is counted -- 1024 data + header fits, 2048
-  would not). The win on Slot 6 is the window plus the card-side fast
-  path, not datagram size. On Slot 3 the datagram also stays 1024
-  bytes; the window is 2.
-- **`--no-crc` stays opt-in** and gains a precondition: it may only be
-  negotiated when the transport is Slot-6 W5500 (where the offload
-  checks the UDP checksum in hardware) or explicitly forced. The
-  current "assumed, not verified" W5100 UDP-checksum reliance is not
-  silently extended to the windowed mode, where a corrupt datagram
-  would be ACKed into the ring before anyone could refuse it. The
-  Ethernet FCS still covers the wire in both modes.
-- **Credit-based backpressure.** If the Apple ring is full it simply
-  does not `A`; the host's existing per-datagram timeout retransmit
-  covers loss, and the window bounds how far ahead of the SmartPort
-  writes the host can run (window * 2 blocks), so a mid-flash abort
-  leaves at most that many unwritten blocks -- reported honestly by
-  FINISH's blocks-written count, as today.
+The guest `os/maux/a2flash/a2flash.s` still has the original stop-and-wait DATA
+handler with `FL_UNIT1`/`FL_NOCRC`; it does not yet implement a `FL_WINDOW`
+START flag, in-flight acceptance, or the guest Slot-6 shim. The host window
+tests use a scripted Apple, so they verify the host protocol and fail-closed
+behaviour, not real W5100/W5500 RX-ring capacity. Host tests on `main` are 10
+A2-958 tests + 16 fast tests (`scripts/test-a2flash-fast.py`, A2-2037/A2-2046/
+A2-2069) + the new CoGS host tests (`tools/test-a2cogs_slot6.py`, A2-2201).
 
 ## 5. Estimated 16 MiB Drive-4 flash time
 
-16 MiB = 16384 KiB = 32768 blocks = 16384 datagrams of 1024 bytes.
-Target < 120 s means >= 136.5 KiB/s end-to-end (data bytes only).
+The table from A2-2015 remains a **model estimate, not a bench measurement**:
+the SmartPort card write time is assumed (3000 cycles/block is not measured), and
+Slot-6 CoGS is a TCP stream, not a hardware UDP offload. On Slot-3 W5100 the
+host window removes most RTT serialisation, but the guest's per-datagram CRC and
+single-datagram event loop remain limits until the guest window path is built.
 
 | mode | bottleneck | est. rate | 16 MiB time |
 |---|---|---|---|
-| 1.1 today, CRC checked, stop-and-wait | CRC (~33 cy/B) + per-datagram RTT in series with SmartPort writes | ~19 KB/s (measured model) | ~900 s |
-| 1.1 today, `--no-crc`, stop-and-wait | RTT still serialises wire and card | ~34 KB/s (measured model) | ~480 s |
-| 1.2 W5100 Slot 3, window 2, `--no-crc` | SmartPort card write time per block (assumed 3000 cy/block on the model = ~340 blocks/s = ~167 KB/s ceiling) | ~120-150 KB/s | ~110-135 s |
-| 1.2 W5500 Slot 6, window 8, `--no-crc` (HW checksum) | SmartPort card write time; wire and CRC offloaded | ~150-167 KB/s (card-bound ceiling) | ~100-110 s |
-
-Honest bounds: the card's per-block time is *assumed, not measured*
-(the same caveat as the existing a2pxe.md table), so the < 120 s
-target holds only if the real card sustains roughly 3000 cycles/block
-or better. If the card is slower, 1.2 still lands at the card ceiling
-instead of the CRC/RTT ceiling -- a 5-8x improvement -- but the
-< 120 s figure is a target to measure on the bench, not a proven
-result. CRC-checked windowed mode on Slot 6 remains available when
-the extra safety is worth roughly 30 KB/s of CPU CRC cost.
+| 1.1 stop-and-wait, CRC checked | CRC + per-datagram RTT + SmartPort writes | ~19 KB/s (model) | ~900 s |
+| 1.1 stop-and-wait, `--no-crc` | RTT still serialises wire and card | ~34 KB/s (model) | ~480 s |
+| host window + `--no-crc` (guest stop-and-wait today) | guest CRC/loop remains; host window alone is not end-to-end | not yet measured | not proven |
+| future guest window / Slot-6 CoGS TCP | SmartPort write time (assumed 3000 cy/block = ~167 KB/s ceiling) | ~120-167 KB/s if card-bound | ~100-135 s target |
 
 ## 6. Follow-ups (not in this task)
 
-1. Fold `feat/a2-1342-a2bench-by-handoff` into `main`, apply section 2,
-   rebuild a2bench, and gate on EMU (chain-boot from Wozix, assert the
-   `Commands` row byte-exact) then physical HDMI.
-2. Implement the Slot-6 shim (section 3) behind the capability bit;
-   HOST-test against the existing CoGS simulator model before bench.
-3. Implement windowed `D` in `a2flash.s` + `tools/a2flash.py`
-   negotiation; extend `os/maux/a2flash/test/a2flash_test.c` with
-   reordered-in-window and ring-full cases; measure cycles/block on
-   the simulator to replace the assumed card time.
+1. ~~Fold `feat/a2-1342-a2bench-by-handoff`, apply section 2, gate screen
+   init~~ — landed (`3a5a35b0`, `4d2cef7b`); `a2bench.bin` builds reproducibly
+   and both `check-a2bench12-screenemu.py` and `check-a2bench12-realinit.py`
+   pass on `main`. Physical HDMI/EMU smoke remains a bench/follow-up gate.
+2. Implement the Slot-6 CoGS guest shim behind the proposed `BR_INFO` bit 5;
+   host wire/reference tests are done in A2-2201 (`tools/a2cogs_slot6.py`,
+   `tools/test-a2cogs_slot6.py`, `tools/a2flash.py --cogs`). A2BENCH
+   `a2benchctl.py` Slot-6 host support and the guest shim remain.
+3. Implement `FL_WINDOW`/in-flight ring negotiation in `a2flash.s`, extend
+   `os/maux/a2flash/test/a2flash_test.c` with reordered-in-window/ring-full
+   cases, and measure cycles/block on the simulator or bench to replace the
+   assumed card time. The host `--window`/`--no-crc` fast mode (including the
+   A2-2069 fail-closed fixes) is already on `main`.
