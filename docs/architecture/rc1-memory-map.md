@@ -30,8 +30,8 @@ quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
 | LSEG | `$1300-$19FB` | **261 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A5ED` | 34,285 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **507 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$A5ED-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (507 B now) |
+| Flat kernel | `$2000-$A5DC` | 34,268 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **524 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$A5DC-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (524 B now) |
 | `__init` | `$A800-$B3E2` | **29 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |
