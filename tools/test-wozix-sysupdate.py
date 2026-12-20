@@ -644,7 +644,7 @@ class KeyringEd25519Tests(unittest.TestCase):
 
 @unittest.skipUnless(OPENSSL, "openssl not available")
 class AbOtaJsonHardeningTests(unittest.TestCase):
-    """A2-2270: signed A/B OTA --json output and rollback-metadata validation."""
+    """A2-2270/A2-2329: signed A/B OTA --json and rollback-metadata validation."""
 
     @classmethod
     def setUpClass(cls):
@@ -1127,6 +1127,218 @@ class AbOtaJsonHardeningTests(unittest.TestCase):
             self.assertEqual((r["schema"], r["command"], r["ok"]),
                              (su.RESULT_SCHEMA, cmd, True))
             self.assertEqual(r["slot"], "B")
+
+    def test_bcb_dry_run_previews_without_writing(self):
+        # A2-2329: --dry-run validates and previews BCB mutations without I/O.
+        bcbp = os.path.join(self.d, "dry.bin")
+        p = self.run_tool("bcb-init", "--out", bcbp, "--active", "A",
+                          "--dry-run", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["schema"], r["command"], r["ok"]),
+                         (su.RESULT_SCHEMA, "bcb-init", True))
+        self.assertIs(r["dry_run"], True)
+        self.assertIs(r["bcb_written"], False)
+        self.assertEqual(r["bcb_view"]["active"], "A")
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["state"], "empty")
+        self.assertFalse(os.path.exists(bcbp))
+
+        sentinel = os.path.join(self.d, "sentinel.bin")
+        with open(sentinel, "wb") as fh:
+            fh.write(b"keep-this-bcb")
+        p = self.run_tool("bcb-init", "--out", sentinel, "--active", "B",
+                          "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(),
+                         "dry-run bcb-init active=B (bcb not written)")
+        self.assertEqual(self.read_file(sentinel), b"keep-this-bcb")
+
+        p = self.run_tool("bcb-init", "--out", bcbp, "--active", "A", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertNotIn("dry_run", r)
+        self.assertNotIn("bcb_written", r)
+        initial = self.read_file(bcbp)
+        mb, p = self.pack("dry-b3.json", slot="B", rbi=3)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+        p = self.run_tool("bcb-stage", "--bcb", bcbp, "--manifest", mb,
+                          "--image", self.img, "--slot", "B",
+                          "--pubkey", self.rel_pub, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(),
+                         "dry-run staged slot=B pending tries=3 (bcb unchanged)")
+        self.assertEqual(self.read_file(bcbp), initial)
+        p = self.run_tool("bcb-stage", "--bcb", bcbp, "--manifest", mb,
+                          "--image", self.img, "--slot", "B",
+                          "--pubkey", self.rel_pub, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["slot"], r["rollback_index"],
+                          r["pending_tries"]), ("bcb-stage", "B", 3, 3))
+        self.assertIs(r["dry_run"], True)
+        self.assertIs(r["bcb_written"], False)
+        self.assertEqual(r["sha256"], self.whole)
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["state"], "pending")
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["tries"], 3)
+        self.assertEqual(self.read_file(bcbp), initial)
+
+        p = self.run_tool("bcb-stage", "--bcb", bcbp, "--manifest", mb,
+                          "--image", self.img, "--slot", "B",
+                          "--pubkey", self.rel_pub, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rr = json.loads(p.stdout)
+        self.assertNotIn("dry_run", rr)
+        self.assertNotIn("bcb_written", rr)
+        self.assertEqual(rr["bcb_view"], r["bcb_view"])
+        staged = self.read_file(bcbp)
+        self.assertNotEqual(staged, initial)
+
+        p = self.run_tool("bcb-boot", "--bcb", bcbp, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "dry-run boot slot=B (bcb unchanged)")
+        self.assertEqual(self.read_file(bcbp), staged)
+        p = self.run_tool("bcb-boot", "--bcb", bcbp, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["slot"]), ("bcb-boot", "B"))
+        self.assertIs(r["dry_run"], True)
+        self.assertIs(r["bcb_written"], False)
+        self.assertEqual(r["bcb_view"]["booted"], "B")
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["tries"], 2)
+        p = self.run_tool("bcb-boot", "--bcb", bcbp, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), r)
+        self.assertEqual(self.read_file(bcbp), staged)
+        p = self.run_tool("bcb-boot", "--bcb", bcbp, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rr = json.loads(p.stdout)
+        self.assertEqual(rr["bcb_view"], r["bcb_view"])
+        self.assertNotIn("dry_run", rr)
+        booted = self.read_file(bcbp)
+        self.assertNotEqual(booted, staged)
+
+        p = self.run_tool("bcb-commit", "--bcb", bcbp, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(),
+                         "dry-run committed slot=B min_rollback=3 (bcb unchanged)")
+        self.assertEqual(self.read_file(bcbp), booted)
+        p = self.run_tool("bcb-commit", "--bcb", bcbp, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["slot"], r["min_rollback"]),
+                         ("bcb-commit", "B", 3))
+        self.assertIs(r["dry_run"], True)
+        self.assertIs(r["bcb_written"], False)
+        self.assertEqual(r["bcb_view"]["active"], "B")
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["state"], "good")
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["tries"], 0)
+        self.assertEqual(self.read_file(bcbp), booted)
+        p = self.run_tool("bcb-commit", "--bcb", bcbp, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rr = json.loads(p.stdout)
+        self.assertEqual(rr["bcb_view"], r["bcb_view"])
+        self.assertNotIn("dry_run", rr)
+        self.assertNotEqual(self.read_file(bcbp), booted)
+
+    def test_bcb_dry_run_refusals_and_cli_guards(self):
+        bcbp = os.path.join(self.d, "dry-refuse.bin")
+        p = self.run_tool("bcb-init", "--out", bcbp, "--active", "A", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        initial = self.read_file(bcbp)
+
+        p = self.run_tool("bcb-commit", "--bcb", bcbp, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        err = json.loads(p.stderr)
+        self.assertEqual(set(err), {"error", "error_type"})
+        self.assertIn("nothing booted", err["error"])
+        self.assertEqual(self.read_file(bcbp), initial)
+        p = self.run_tool("bcb-commit", "--bcb", bcbp, "--dry-run")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        self.assertTrue(p.stderr.startswith("FAIL: "))
+        self.assertIn("nothing booted", p.stderr)
+        self.assertEqual(self.read_file(bcbp), initial)
+
+        ma1, p = self.pack("dry-a1.json", slot="A", rbi=1)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("bcb-stage", "--bcb", bcbp, "--manifest", ma1,
+                          "--image", self.img, "--slot", "A",
+                          "--pubkey", self.rel_pub, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        err = json.loads(p.stderr)
+        self.assertEqual(set(err), {"error", "error_type"})
+        self.assertIn("active slot", err["error"])
+        self.assertEqual(self.read_file(bcbp), initial)
+
+        mb3, p = self.pack("dry-b3.json", slot="B", rbi=3)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(self.read_file(mb3).decode("ascii"))
+        doc["release"]["rollback_index"] = 99
+        tampered = self.write_json("dry-tampered.json", doc)
+        p = self.run_tool("bcb-stage", "--bcb", bcbp, "--manifest", tampered,
+                          "--image", self.img, "--slot", "B",
+                          "--pubkey", self.rel_pub, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        err = json.loads(p.stderr)
+        self.assertIn("signature", err["error"].lower())
+        self.assertEqual(self.read_file(bcbp), initial)
+
+        flip = os.path.join(self.d, "dry-flip.hdv")
+        shutil.copyfile(self.img, flip)
+        with open(flip, "r+b") as fh:
+            fh.seek(12345)
+            byte = fh.read(1)
+            fh.seek(12345)
+            fh.write(bytes([byte[0] ^ 0xFF]))
+        p = self.run_tool("bcb-stage", "--bcb", bcbp, "--manifest", mb3,
+                          "--image", flip, "--slot", "B",
+                          "--pubkey", self.rel_pub, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        err = json.loads(p.stderr)
+        self.assertIn("sha256", err["error"].lower())
+        self.assertEqual(self.read_file(bcbp), initial)
+
+        for args in (["bcb-stage", "--bcb", bcbp, "--manifest", mb3,
+                      "--image", self.img, "--slot", "B",
+                      "--pubkey", self.rel_pub],
+                     ["bcb-boot", "--bcb", bcbp],
+                     ["bcb-commit", "--bcb", bcbp]):
+            p = self.run_tool(*args)
+            self.assertEqual(p.returncode, 0, p.stderr)
+        committed = self.read_file(bcbp)
+        ma2, p = self.pack("dry-a2.json", slot="A", rbi=2)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("bcb-stage", "--bcb", bcbp, "--manifest", ma2,
+                          "--image", self.img, "--slot", "A",
+                          "--pubkey", self.rel_pub, "--dry-run", "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        err = json.loads(p.stderr)
+        self.assertIn("rollback refused", err["error"])
+        self.assertEqual(self.read_file(bcbp), committed)
+
+        for cmd, extra in (("bcb-show", ["--bcb", bcbp]),
+                           ("bcb-validate", ["--bcb", bcbp]),
+                           ("verify", ["--manifest", mb3, "--image", self.img,
+                                       "--slot", "B", "--pubkey", self.rel_pub])):
+            p = self.run_tool(cmd, *extra, "--dry-run")
+            self.assertEqual(p.returncode, 2, (cmd, p.stdout, p.stderr))
+            self.assertEqual(p.stdout, "")
+            self.assertIn("unrecognized arguments", p.stderr)
+        self.assertEqual(self.read_file(bcbp), committed)
+
+        nope = os.path.join(self.d, "dry-bad-init.bin")
+        p = self.run_tool("bcb-init", "--out", nope, "--active", "C",
+                          "--dry-run", "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        self.assertEqual(json.loads(p.stderr)["error_type"], "Fail")
+        self.assertFalse(os.path.exists(nope))
 
 
 if __name__ == "__main__":

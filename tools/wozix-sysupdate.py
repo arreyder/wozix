@@ -20,13 +20,19 @@ a card, a serial device or an emulator.
     wozix-sysupdate.py verify      --manifest m.json --image wozix.hdv --slot B
                                    (--pubkey release.pub | --keyring keyring.json)
                                    [--bcb bcb.bin]
-    wozix-sysupdate.py bcb-init    --out bcb.bin [--active A]
+    wozix-sysupdate.py bcb-init    --out bcb.bin [--active A] [--dry-run]
     wozix-sysupdate.py bcb-show    --bcb bcb.bin
     wozix-sysupdate.py bcb-validate --bcb bcb.bin  (CRC/schema + rollback metadata invariants)
     wozix-sysupdate.py bcb-stage   --bcb bcb.bin --manifest m.json --image i.hdv
                                    --slot B (--pubkey release.pub | --keyring keyring.json)
-    wozix-sysupdate.py bcb-boot    --bcb bcb.bin       (one simulated boot attempt)
-    wozix-sysupdate.py bcb-commit  --bcb bcb.bin       (booted slot reports healthy)
+                                   [--dry-run]
+    wozix-sysupdate.py bcb-boot    --bcb bcb.bin [--dry-run]  (one simulated boot attempt)
+    wozix-sysupdate.py bcb-commit  --bcb bcb.bin [--dry-run]  (booted slot reports healthy)
+
+``--dry-run`` on the mutating BCB commands (``bcb-init``/``bcb-stage``/
+``bcb-boot``/``bcb-commit``) performs all validation and computes the
+resulting BCB view without creating or modifying the BCB file; JSON
+results add ``dry_run: true`` and ``bcb_written: false``.
 
 Every command accepts ``--json``.  ``bcb-show``/``keyring-show`` always emit
 JSON views; the other commands emit one compact canonical
@@ -569,14 +575,24 @@ def cmd_verify(a):
         print("OK slot=%s rollback_index=%d sha256=%s" % (a.slot, m["release"]["rollback_index"], whole))
 
 
+def _dry_run_result(command, dry_run, **fields):
+    out = result(command, **fields)
+    if dry_run:
+        out.update({"dry_run": True, "bcb_written": False})
+    return out
+
+
 def cmd_bcb_init(a):
     act = SLOTS.index(check_slot(a.active))
     slots = [{"state": ST_EMPTY, "tries": 0, "rbi": 0, "sha256": "00" * 32} for _ in SLOTS]
     slots[act] = {"state": ST_GOOD, "tries": 0, "rbi": 0, "sha256": "00" * 32}
     b = {"active": act, "booted": BOOTED_NONE, "min_rollback": 0, "slots": slots}
-    bcb_write(a.out, b)
+    if not a.dry_run:
+        bcb_write(a.out, b)
     if a.json:
-        emit_json(result("bcb-init", out=a.out, bcb_view=bcb_view(b)))
+        emit_json(_dry_run_result("bcb-init", a.dry_run, out=a.out, bcb_view=bcb_view(b)))
+    elif a.dry_run:
+        print("dry-run bcb-init active=%s (bcb not written)" % SLOTS[act])
 
 
 def cmd_bcb_show(a):
@@ -604,12 +620,17 @@ def cmd_bcb_stage(a):
     i = SLOTS.index(a.slot)
     b["slots"][i] = {"state": ST_PENDING, "tries": MAX_TRIES,
                      "rbi": m["release"]["rollback_index"], "sha256": whole}
-    bcb_write(a.bcb, b)
+    validate_bcb_metadata(b)
+    if not a.dry_run:
+        bcb_write(a.bcb, b)
     if a.json:
-        emit_json(result("bcb-stage", bcb=a.bcb, slot=a.slot,
-                         rollback_index=m["release"]["rollback_index"],
-                         sha256=whole, pending_tries=MAX_TRIES,
-                         bcb_view=bcb_view(b)))
+        emit_json(_dry_run_result("bcb-stage", a.dry_run, bcb=a.bcb, slot=a.slot,
+                                  rollback_index=m["release"]["rollback_index"],
+                                  sha256=whole, pending_tries=MAX_TRIES,
+                                  bcb_view=bcb_view(b)))
+    elif a.dry_run:
+        print("dry-run staged slot=%s pending tries=%d (bcb unchanged)"
+              % (a.slot, MAX_TRIES))
     else:
         print("staged slot=%s pending tries=%d" % (a.slot, MAX_TRIES))
 
@@ -618,11 +639,16 @@ def cmd_bcb_boot(a):
     b = bcb_read(a.bcb)
     validate_bcb_metadata(b)
     i = boot_select(b)
-    bcb_write(a.bcb, b)
+    validate_bcb_metadata(b)
+    if not a.dry_run:
+        bcb_write(a.bcb, b)
     if i is None:
         raise Fail("no bootable slot")
     if a.json:
-        emit_json(result("bcb-boot", slot=SLOTS[i], bcb=a.bcb, bcb_view=bcb_view(b)))
+        emit_json(_dry_run_result("bcb-boot", a.dry_run, slot=SLOTS[i],
+                                  bcb=a.bcb, bcb_view=bcb_view(b)))
+    elif a.dry_run:
+        print("dry-run boot slot=%s (bcb unchanged)" % SLOTS[i])
     else:
         print("boot slot=%s" % SLOTS[i])
 
@@ -637,10 +663,16 @@ def cmd_bcb_commit(a):
     s["state"], s["tries"] = ST_GOOD, 0
     b["active"] = i
     b["min_rollback"] = max(b["min_rollback"], s["rbi"])
-    bcb_write(a.bcb, b)
+    validate_bcb_metadata(b)
+    if not a.dry_run:
+        bcb_write(a.bcb, b)
     if a.json:
-        emit_json(result("bcb-commit", slot=SLOTS[i], min_rollback=b["min_rollback"],
-                         bcb=a.bcb, bcb_view=bcb_view(b)))
+        emit_json(_dry_run_result("bcb-commit", a.dry_run, slot=SLOTS[i],
+                                  min_rollback=b["min_rollback"], bcb=a.bcb,
+                                  bcb_view=bcb_view(b)))
+    elif a.dry_run:
+        print("dry-run committed slot=%s min_rollback=%d (bcb unchanged)"
+              % (SLOTS[i], b["min_rollback"]))
     else:
         print("committed slot=%s min_rollback=%d" % (SLOTS[i], b["min_rollback"]))
 
@@ -750,14 +782,18 @@ def main(argv=None):
             p.add_argument("--bcb")
         else:
             p.add_argument("--bcb", required=True)
+            p.add_argument("--dry-run", action="store_true")
         p.add_argument("--json", action="store_true")
         p.set_defaults(fn=fn)
     p = sub.add_parser("bcb-init"); p.add_argument("--out", required=True); p.add_argument("--active", default="A")
+    p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_bcb_init)
     for name, fn in (("bcb-show", cmd_bcb_show), ("bcb-validate", cmd_bcb_validate),
                      ("bcb-boot", cmd_bcb_boot), ("bcb-commit", cmd_bcb_commit)):
         p = sub.add_parser(name); p.add_argument("--bcb", required=True)
+        if name in ("bcb-boot", "bcb-commit"):
+            p.add_argument("--dry-run", action="store_true")
         p.add_argument("--json", action="store_true"); p.set_defaults(fn=fn)
     a = ap.parse_args(argv)
     if a.cmd == "pack" and a.json and not a.out:

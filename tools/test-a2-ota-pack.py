@@ -181,6 +181,18 @@ def main():
         check("bcb-validate --json passthrough",
               rc == 0 and val_json.get("command") == "bcb-validate"
               and val_json.get("bcb_view", {}).get("active") == "A", err or out)
+        bcb_before = open(bcb, "rb").read()
+        rc, out, err = run(["bcb-stage", "--bcb", bcb, "--manifest", man, "--image", img,
+                            "--slot", "B", "--pubkey", pub, "--dry-run", "--json"])
+        try:
+            dry_json = json.loads(out)
+        except ValueError:
+            dry_json = {}
+        check("bcb-stage --dry-run passthrough leaves BCB",
+              rc == 0 and dry_json.get("command") == "bcb-stage"
+              and dry_json.get("dry_run") is True
+              and dry_json.get("bcb_written") is False
+              and open(bcb, "rb").read() == bcb_before, err or out)
         rc, _, err = run(["bcb-stage", "--bcb", bcb, "--manifest", man, "--image", img,
                           "--slot", "B", "--pubkey", pub])
         check("bcb-stage B rbi=5", rc == 0, err)

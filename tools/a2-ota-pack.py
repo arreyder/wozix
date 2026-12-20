@@ -23,6 +23,7 @@ never disagree about what is valid.
                               --slot B (--pubkey release.pub | --keyring keyring.json)
                               [--bcb bcb.bin]
     a2-ota-pack.py bcb-init|bcb-show|bcb-validate|bcb-stage|bcb-boot|bcb-commit ...
+    # mutating bcb-* commands accept --dry-run (validated preview, no BCB write)
 
 All commands accept the canonical ``wozix-sysupdate.py`` ``--json`` flag and
 pass it through unchanged; with ``pack --json --bundle-dir`` the bundle note
