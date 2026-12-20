@@ -1,17 +1,24 @@
-# Workstation concurrency tail-latency harness (A2-2185)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203)
 
 Status: **HOST harness/scenario design only**. No guest, kernel, syscall, ABI,
 or card bytes change; no MAME boot is required. The executable harness is
-`tools/a2tail.py`, its suite is `tools/test-a2tail.py` (26 test methods,
-wired into `scripts/test-host-scripts.sh`), and the scenario/contract/
-MAME-ROCK spec is `tests/perf/workstation-tail-latency.json`.
+`tools/a2tail.py`, its suite is `tools/test-a2tail.py` (28 test methods,
+wired into `scripts/test-host-scripts.sh`), the scenario/legacy-contract/
+MAME-ROCK spec is `tests/perf/workstation-tail-latency.json`, and the A2-2203
+canonical-schema latency table is `tests/perf/workstation-tail-contracts.json`
+(host suite `scripts/test-a2tail-canonical-host.py`, wired into
+`scripts/test-host-scripts.sh`).
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
 filesystem traversal, and **1..4 interactive users**, reporting
 **p50/p95/p99 tail latency plus throughput** and gating regressions with the
 three-value (objective / qualified baseline / enforced bound) format aligned
-with A2-2179 `a2-perf-contracts-v1`.
+with A2-2179 `a2-perf-contracts-v1`. A2-2203 adds a canonical
+`a2-perf-contracts-v1` latency projection covering all 36 p50/p95/p99 cells
+across interactive, HTTP and FS workloads x 1..4 users, validated through the
+existing `scripts/os-dogfood-score.py` contract validator and ceiling
+algorithm without modifying the A2-2195 ratchet or A2-2193 files.
 
 ## 1. What is measured
 
@@ -66,11 +73,12 @@ show the intended shape: interactive tail latency rises with concurrent
 users and background HTTP/FS traffic while interactive throughput scales
 1..4 probes/s.
 
-## 3. Three-value contracts (A2-2179-aligned)
+## 3. Three-value contracts (A2-2179-aligned + A2-2203 canonical projection)
 
-`contracts.schema` is `a2-tail-contracts-v1`, using the A2-2179
-`objective` / `baseline` / enforced-bound conventions and
-`max_tolerance_pct: 25.0`:
+The legacy scenario block `contracts.schema` is `a2-tail-contracts-v1`,
+using the A2-2179 `objective` / `baseline` / enforced-bound conventions and
+`max_tolerance_pct: 25.0` (retained for throughput floors and backward
+compatibility with A2-2185):
 
 - **Lower-is-better latency contracts** (`kind: workstation-tail-latency`,
   `unit: s`, `direction: lower`): `objective < baseline < ceiling`, where
@@ -95,16 +103,59 @@ users and background HTTP/FS traffic while interactive throughput scales
   validation also requires `users == [1,2,3,4]`, 60 Hz, warmup < duration,
   positive model parameters, and a complete `mame_rock` spec.
 
-The shipped scenario has **23 contracts**: interactive p50/p95/p99 for each
-user count 1..4, HTTP p95 for each user count, interactive throughput at
-1..4 users, HTTP req/s at 4 users, FS p95 at 4 users, and FS entries/s at
-4 users. Every contract is `qualified: true` with `qualified_by: A2-2185`
-and a source note.
+The shipped scenario has **23 legacy contracts**: interactive p50/p95/p99
+for each user count 1..4, HTTP p95 for each user count, interactive
+throughput at 1..4 users, HTTP req/s at 4 users, FS p95 at 4 users, and FS
+entries/s at 4 users. Every legacy contract is `qualified: true` with
+`qualified_by: A2-2185` and a source note.
+
+### 3.1 Canonical `a2-perf-contracts-v1` latency projection (A2-2203)
+
+`tests/perf/workstation-tail-contracts.json` is a separate canonical
+`a2-perf-contracts-v1` table (`max_tolerance_pct: 25.0`, 36 lower-is-better
+latency contracts): every combination of `p50_s`/`p95_s`/`p99_s`, workloads
+`interactive`/`http`/`fs`, and users `1..4`. Each contract has the canonical
+required fields (`name`, `kind`, `unit`, `objective`, `baseline`,
+`tolerance_pct`, `ceiling`, `qualified`, `qualified_by`, `source`) plus
+scenario mapping fields (`workload`, `metric`, `users`, `direction`):
+
+- Baselines are exact 60 Hz model ticks for seed 2185:
+  `baseline = round(metric_s * 60)`, `objective = floor(3 * baseline / 4)`
+  (25% aspirational target), `tolerance_pct = 10.0`, and
+  `ceiling = scripts/os-dogfood-score.py compute_ceiling(baseline, 10, "cycles")`.
+  One cycle is one 60 Hz model tick (`1 cycle = 1/60 s`), so all 36 baseline
+  rows are exact integers from the model without rounding loss.
+- `kind` is `rock-perf-guardrail`, `unit` is `cycles`, and names start with
+  `rock:workstation-tail.`. This is the canonical schema's lower-is-better
+  cycle variant; it validates unchanged on trunk and with A2-2195's
+  kind/unit/name-prefix closure without touching `scripts/perf-contracts.json`,
+  `scripts/os-dogfood-score.py`, or the ratchet helpers. These are host-model
+  latency contracts, not ROCK guest anchors; the ROCK `include_str!` table is
+  unchanged and only `a2tail.py` evaluates this separate file.
+- Validation reuses the canonical scorer directly: `a2tail.py` lazily loads
+  `scripts/os-dogfood-score.py` (stdlib `importlib`, no `__pycache__` writes)
+  and calls `validate_contract_doc` plus `compute_ceiling`. Tail-only closed
+  checks then enforce exact 36-cell coverage, names, integer cycle values,
+  scenario/quantum binding, and no XFAIL fields. `load_contracts` /
+  `--check-contracts` remain dogfood-window-bound by design, so they are not
+  used to load this separate table; no shared contract or ratchet file changes.
+- Scoring converts metrics with
+  `measured_cycles = round(metric_s * quantum_hz, 6)` and enforces
+  `measured_cycles <= ceiling` with objective-miss reporting and no XFAIL.
+  Each run emits `canonical_contracts` rows with cycle and second conversions
+  (`measured_cycles`, `measured_s`, `baseline_s`, `objective_s`, `ceiling_s`);
+  result JSON adds `canonical_contracts_schema`
+  (`a2-perf-contracts-v1`), `canonical_contracts_defined` (36), and
+  `canonical_counts`. Canonical `FAIL`/`SKIP` rows participate in run/overall
+  verdict precedence exactly like legacy rows.
+
+`--canonical-contracts FILE` overrides the table path. `--validate` reports
+both `contracts: 23` and `canonical_contracts: 36` with
+`canonical_schema: a2-perf-contracts-v1`.
 
 Per-run and overall verdict precedence is `FAIL` > `SKIP` > `PASS`.
 Overall result JSON includes `verdict`, `passed` (true only for PASS),
-`counts`, contract rows with measured/objective/baseline/bound/status/
-objective_met/reason, and per-run metrics.
+`counts`, legacy contract rows, canonical contract rows, and per-run metrics.
 
 ## 4. MAME/ROCK-capable scenario spec and sample ingestion
 
@@ -176,54 +227,73 @@ python3 -I -B tools/a2tail.py --sim                 # default CI mode
 python3 -I -B tools/a2tail.py --sim --seed 2185
 python3 -I -B tools/a2tail.py --samples FILE        # measured MAME/ROCK JSON
 python3 -I -B tools/a2tail.py --self-test
+python3 -I -B tools/a2tail.py --validate --canonical-contracts FILE
 python3 -I -B tools/test-a2tail.py
+python3 -I -B scripts/test-a2tail-canonical-host.py
 ```
 
 Exit codes: `0` PASS, `1` FAIL, `2` validation/usage error, `3` SKIP.
 `--sim` emits sorted deterministic JSON and never touches sockets,
-subprocesses, hardware, or the guest tree. `--self-test` runs 22 compact
-checks (known-good deterministic pass/invariants, known-bad overload FAIL,
-SKIP-never-PASS). `tools/test-a2tail.py` adds 26 test methods covering
-scenario/contract mutation rejection, three-value derivation, boundary
-pass/fail, XFAIL bounds, model determinism/invariants, known-bad overload/
-latency mutation, sample scoring PASS/FAIL/SKIP/error, failed samples,
-missing runs/workloads/users, and AST import/hygiene checks (stdlib-only,
-no network/subprocess imports).
+subprocesses, hardware, or the guest tree. `--self-test` runs 27 compact
+checks (known-good deterministic pass/invariants, 36/36 canonical pass,
+known-bad overload FAIL including canonical FAIL, SKIP-never-PASS including
+zero canonical PASS rows). `tools/test-a2tail.py` adds 28 test methods
+covering scenario/contract mutation rejection, three-value derivation,
+boundary pass/fail, XFAIL bounds, model determinism/invariants, known-bad
+overload/latency mutation, canonical schema/36-cell coverage, a canonical-only
+HTTP p50 regression the legacy 23 contracts miss, sample scoring
+PASS/FAIL/SKIP/error, failed samples, missing runs/workloads/users, and AST
+import/hygiene checks (stdlib-only, no network/subprocess imports).
+`scripts/test-a2tail-canonical-host.py` adds **81 checks** covering canonical
+schema reuse through the real os-dogfood scorer, all 36 cells/ceilings,
+fail-closed mutation rejection, known-good/known-bad model and sample
+fixtures, canonical SKIP semantics, deterministic CLI modes and import
+hygiene.
 
-`scripts/test-host-scripts.sh` adds a stage running
-`python3 -I -B "$REPO_ROOT/tools/test-a2tail.py"`; no `SKIP` outcome from a
-required check is counted as `PASS`.
+`scripts/test-host-scripts.sh` adds stages running
+`python3 -I -B "$REPO_ROOT/tools/test-a2tail.py"` and
+`python3 -I -B "$REPO_ROOT/scripts/test-a2tail-canonical-host.py"`; no `SKIP`
+outcome from a required check is counted as `PASS`.
 
 ## Proven / Tested / Trusted / Out of Scope
 
 - **Proven (HOST):** deterministic 60 Hz tick model and scenario/contract
   definitions produce repeatable per-user p50/p95/p99 latencies and
-  throughput for interactive + HTTP + background FS workloads; 23
+  throughput for interactive + HTTP + background FS workloads; 23 legacy
   three-value contracts enforce objective/baseline/ceiling (latency) and
-  objective/baseline/floor (throughput) with tolerance <=25%, fail-closed
-  validation, and `SKIP` never counted as `PASS`; both known-good and
+  objective/baseline/floor (throughput), and the A2-2203 canonical
+  `a2-perf-contracts-v1` table adds all 36 p50/p95/p99 x workload x user
+  cells with scorer-derived integer cycle ceilings; fail-closed validation,
+  canonical scorer reuse, and `SKIP` never counted as `PASS`; known-good and
   known-bad model/sample self-tests are wired into host-scripts.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
-  missing coverage/users/fields/sequences, boolean rejection), byte-
-  identical sim runs, seed override determinism, model invariants
+  missing coverage/users/fields/sequences, boolean rejection), canonical
+  schema/coverage/name/kind/unit/bool/ceiling/xfail mutation rejections and
+  real `os-dogfood-score.py` `validate_contract_doc`/`compute_ceiling` reuse,
+  byte-identical sim runs, seed override determinism, model invariants
   (`p50<=p95<=p99<=max`, positive throughput, incomplete=0 at baseline),
   p95 growth with user count, known-bad overload and slower interactive
-  models FAIL with ceiling reasons, throughput-floor failures, failed
-  `ok:false` samples FAIL, SKIP variants (complete=false, missing run,
-  skipped run, skipped workload, missing interactive user) never PASS,
-  CLI exit codes 0/1/2/3, `--self-test` 22/22 checks, AST stdlib-only
-  import/no-network proof, twice deterministic suite, host-scripts wiring,
-  tmp-guards, diff-check.
+  models FAIL legacy and canonical gates with ceiling reasons, canonical-only
+  HTTP p50 regression caught when legacy contracts pass, throughput-floor
+  failures, failed `ok:false` samples FAIL, SKIP variants (complete=false,
+  missing run, skipped run, skipped workload, missing interactive user) never
+  PASS and canonical SKIP rows never PASS, CLI exit codes 0/1/2/3,
+  `--self-test` 27/27 checks, AST stdlib-only import/no-network proof, twice
+  deterministic suites (28 tool tests + 81 canonical host checks),
+  host-scripts wiring, tmp-guards, diff-check.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
   measurements. A future MAME/ROCK adapter must emit `a2-tail-samples-v1`
   with the specified markers and emulated-seconds timebase to turn the
-  scenario into real evidence.
+  scenario into real evidence. The canonical table uses the existing
+  os-dogfood scorer validator/ceiling authority; it does not change
+  `scripts/perf-contracts.json`, A2-2195 ratchet helpers, or A2-2193 files.
 - **Out of Scope:** booting MAME or ROCK in this HOST task; physical
   hardware/serial/network measurements; guest/kernel/ABI changes or
   builds; changing A2-2179's `scripts/os-dogfood-score.py` or
-  `scripts/perf-contracts.json`; tuning the model parameters against real
-  MAME traces; source-level profiling; merging/folding/pushing (branch
-  staged for non-author verify+fold).
+  `scripts/perf-contracts.json`; changing A2-2195 ratchet or A2-2193
+  artifacts; tuning the model parameters against real MAME traces;
+  source-level profiling; merging/folding/pushing (branch staged for
+  non-author verify+fold).

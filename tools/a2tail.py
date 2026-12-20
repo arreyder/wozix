@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""a2tail -- workstation concurrency tail-latency harness (A2-2185).
+"""a2tail -- workstation concurrency tail-latency harness (A2-2185/A2-2203).
 
 Host-only harness and deterministic discrete-event model for interactive
 responsiveness under concurrent load: HTTP requests + background filesystem
 traversal + 1..4 interactive users.  It reports p50/p95/p99 latency and
 throughput per workload and gates them with three-value contracts
 (objective / qualified baseline / enforced regression bound) aligned with
-the A2-2179 perf-contract conventions.
+the A2-2179 perf-contract conventions.  A2-2203 adds the canonical
+``a2-perf-contracts-v1`` latency projection (all p50/p95/p99 cells across
+interactive, HTTP and FS workloads for 1..4 users), validated through the
+``scripts/os-dogfood-score.py`` contract validator and ceiling arithmetic.
 
 Two input modes share one evaluator:
 
@@ -27,6 +30,7 @@ Run tests:  python3 -I -B tools/test-a2tail.py
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import random
@@ -39,7 +43,10 @@ from typing import Any
 __all__ = [
     "TailError", "SCENARIO_SCHEMA", "SAMPLES_SCHEMA", "RESULT_SCHEMA",
     "CONTRACTS_SCHEMA", "MAME_ROCK_SPEC_SCHEMA", "REQUIRED_WORKLOADS",
-    "REQUIRED_METRICS", "load_scenario", "validate_scenario",
+    "REQUIRED_METRICS", "CANONICAL_CONTRACTS_SCHEMA",
+    "CANONICAL_CONTRACTS_PATH", "CANONICAL_SCORER_PATH",
+    "default_canonical_contracts_path", "load_canonical_contracts",
+    "validate_canonical_contracts", "load_scenario", "validate_scenario",
     "validate_contracts", "compute_ceiling", "compute_floor",
     "simulate_scenario", "evaluate_samples", "evaluate_result",
     "percentile", "self_test",
@@ -50,6 +57,12 @@ SAMPLES_SCHEMA = "a2-tail-samples-v1"
 RESULT_SCHEMA = "a2-tail-result-v1"
 CONTRACTS_SCHEMA = "a2-tail-contracts-v1"
 MAME_ROCK_SPEC_SCHEMA = "a2-tail-mame-rock-spec-v1"
+CANONICAL_CONTRACTS_SCHEMA = "a2-perf-contracts-v1"
+CANONICAL_CONTRACT_KIND = "rock-perf-guardrail"
+CANONICAL_CONTRACT_UNIT = "cycles"
+CANONICAL_CONTRACT_PREFIX = "rock:"
+CANONICAL_SCORER_PATH = (Path(__file__).resolve().parents[1] /
+                         "scripts" / "os-dogfood-score.py")
 REQUIRED_WORKLOADS = ("fs", "http", "interactive")
 SCHED_PRIORITY = ("interactive", "http", "fs")
 REQUIRED_METRICS = ("p50_s", "p95_s", "p99_s")
@@ -64,6 +77,16 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_ERROR = 2
 EXIT_SKIP = 3
+
+_CANONICAL_SCORER = None
+
+
+def default_canonical_contracts_path() -> Path:
+    return (Path(__file__).resolve().parents[1] / "tests" / "perf" /
+            "workstation-tail-contracts.json")
+
+
+CANONICAL_CONTRACTS_PATH = default_canonical_contracts_path()
 
 
 class TailError(ValueError):
@@ -296,6 +319,197 @@ def validate_contracts(doc: Any, where: str = "contracts") -> list:
 
 
 # ---------------------------------------------------------------------------
+# canonical a2-perf-contracts-v1 latency projection (A2-2203)
+
+def _load_canonical_scorer():
+    """Load scripts/os-dogfood-score.py lazily without writing __pycache__."""
+    global _CANONICAL_SCORER
+    if _CANONICAL_SCORER is None:
+        prev_bytecode = sys.dont_write_bytecode
+        try:
+            sys.dont_write_bytecode = True
+            spec = importlib.util.spec_from_file_location(
+                "a2_dogfood_score_canonical", CANONICAL_SCORER_PATH)
+            if spec is None or spec.loader is None:
+                raise TailError("cannot load canonical scorer %s" %
+                                CANONICAL_SCORER_PATH)
+            scorer = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(scorer)
+        except TailError:
+            raise
+        except Exception as exc:
+            raise TailError("cannot load canonical scorer %s: %s" %
+                            (CANONICAL_SCORER_PATH, exc)) from exc
+        finally:
+            sys.dont_write_bytecode = prev_bytecode
+        for attr in ("validate_contract_doc", "compute_ceiling"):
+            if not callable(getattr(scorer, attr, None)):
+                raise TailError("canonical scorer %s missing %s" %
+                                (CANONICAL_SCORER_PATH, attr))
+        _CANONICAL_SCORER = scorer
+    return _CANONICAL_SCORER
+
+
+def validate_canonical_contracts(doc: Any, scenario_name: str | None = None,
+                                 quantum_hz: int | None = None) -> list:
+    """Validate the separate canonical ``a2-perf-contracts-v1`` table.
+
+    Reuses ``scripts/os-dogfood-score.py`` ``validate_contract_doc`` and
+    ``compute_ceiling`` as the schema/ceiling authority.  Latency metrics
+    are expressed as 60 Hz model cycles (1 cycle = 1/60 s) using the
+    canonical ``rock-perf-guardrail``/``cycles`` variant and ``rock:`` name
+    prefix so the same document validates unchanged on trunk and with the
+    A2-2195 kind/unit/prefix closure.  The shared ``perf-contracts.json``
+    and ratchet code are not modified.
+    """
+    if not isinstance(doc, dict):
+        raise TailError("canonical contracts: expected an object")
+    scorer = _load_canonical_scorer()
+    try:
+        errors = list(scorer.validate_contract_doc(doc))
+    except Exception as exc:
+        raise TailError("canonical contracts: scorer validation failed: %s" %
+                        exc) from exc
+    if errors:
+        raise TailError("canonical contracts: " +
+                        "; ".join(str(err) for err in errors))
+    if doc.get("schema") != CANONICAL_CONTRACTS_SCHEMA:
+        raise TailError("canonical contracts.schema: expected %r" %
+                        CANONICAL_CONTRACTS_SCHEMA)
+    hz = doc.get("model_quantum_hz")
+    if isinstance(hz, bool) or not isinstance(hz, int) or hz != DEFAULT_QUANTUM_HZ:
+        raise TailError("canonical contracts.model_quantum_hz: expected %d" %
+                        DEFAULT_QUANTUM_HZ)
+    if quantum_hz is not None:
+        expected_hz = _integer(quantum_hz, "quantum_hz", 1)
+        if expected_hz != hz:
+            raise TailError("canonical contracts.model_quantum_hz %d != "
+                            "scenario quantum_hz %d" % (hz, expected_hz))
+    scenario = doc.get("scenario")
+    if not isinstance(scenario, str) or not scenario:
+        raise TailError("canonical contracts.scenario: expected non-empty string")
+    if scenario_name is not None and scenario != scenario_name:
+        raise TailError("canonical contracts.scenario: %r != scenario %r" %
+                        (scenario, scenario_name))
+    raw_contracts = doc.get("contracts")
+    if not isinstance(raw_contracts, list) or not raw_contracts:
+        raise TailError("canonical contracts.contracts: expected non-empty list")
+    expected_combos = set()
+    for workload in REQUIRED_WORKLOADS:
+        for metric in REQUIRED_METRICS:
+            for users in VALID_USERS:
+                expected_combos.add((workload, metric, users))
+    contracts = []
+    seen_combos = set()
+    names = set()
+    for index, raw in enumerate(raw_contracts):
+        what = "canonical contracts.contracts[%d]" % index
+        if not isinstance(raw, dict):
+            raise TailError("%s: expected an object" % what)
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.startswith(CANONICAL_CONTRACT_PREFIX):
+            raise TailError("%s.name: must start with %r" %
+                            (what, CANONICAL_CONTRACT_PREFIX))
+        if name in names:
+            raise TailError("%s.name: duplicate contract %s" % (what, name))
+        names.add(name)
+        kind = raw.get("kind")
+        if kind != CANONICAL_CONTRACT_KIND:
+            raise TailError("%s.kind: expected %r" %
+                            (what, CANONICAL_CONTRACT_KIND))
+        unit = raw.get("unit")
+        if unit != CANONICAL_CONTRACT_UNIT:
+            raise TailError("%s.unit: expected %r" %
+                            (what, CANONICAL_CONTRACT_UNIT))
+        if raw.get("direction") != "lower":
+            raise TailError("%s.direction: expected lower" % what)
+        workload = raw.get("workload")
+        if workload not in REQUIRED_WORKLOADS:
+            raise TailError("%s.workload: expected one of %s" %
+                            (what, ", ".join(REQUIRED_WORKLOADS)))
+        metric = raw.get("metric")
+        if metric not in REQUIRED_METRICS:
+            raise TailError("%s.metric: expected one of %s" %
+                            (what, ", ".join(REQUIRED_METRICS)))
+        users = _integer(raw.get("users"), what + ".users", 1, 4)
+        expected_name = "rock:workstation-tail.%s.%s.%duser" % (
+            workload, metric, users)
+        if name != expected_name:
+            raise TailError("%s.name: expected %r" % (what, expected_name))
+        combo = (workload, metric, users)
+        if combo in seen_combos:
+            raise TailError("%s: duplicate coverage for %s/%s/%duser" %
+                            (what, workload, metric, users))
+        seen_combos.add(combo)
+        if (raw.get("xfail_issue") is not None or
+                "recorded_real_s" in raw or "recorded_emu_s" in raw):
+            raise TailError("%s: xfail fields are not allowed in tail "
+                            "latency contracts" % what)
+        if raw.get("qualified") is not True:
+            raise TailError("%s.qualified: must be true" % what)
+        qualified_by = raw.get("qualified_by")
+        source = raw.get("source")
+        if not isinstance(qualified_by, str) or not qualified_by:
+            raise TailError("%s.qualified_by: expected non-empty string" % what)
+        if not isinstance(source, str) or not source:
+            raise TailError("%s.source: expected non-empty string" % what)
+        for field in ("objective", "baseline", "ceiling"):
+            value = raw.get(field)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise TailError("%s.%s: expected a positive integer cycle count" %
+                                (what, field))
+        objective = raw["objective"]
+        baseline = raw["baseline"]
+        ceiling = raw["ceiling"]
+        tolerance = _number(raw.get("tolerance_pct"), what + ".tolerance_pct")
+        if tolerance <= 0 or tolerance > MAX_TOLERANCE_PCT:
+            raise TailError("%s.tolerance_pct: must be in (0, %s]" %
+                            (what, MAX_TOLERANCE_PCT))
+        try:
+            want_ceiling = scorer.compute_ceiling(
+                baseline, tolerance, CANONICAL_CONTRACT_UNIT)
+        except Exception as exc:
+            raise TailError("%s: canonical ceiling error: %s" %
+                            (what, exc)) from exc
+        if ceiling != want_ceiling:
+            raise TailError("%s.ceiling: %s != canonical compute_ceiling %s" %
+                            (what, ceiling, want_ceiling))
+        if not objective < baseline < ceiling:
+            raise TailError("%s: expected objective < baseline < ceiling" % what)
+        contracts.append(Contract(
+            name=name, kind=kind, unit=unit, direction="lower",
+            workload=workload, metric=metric, users=users,
+            objective=float(objective), baseline=float(baseline),
+            tolerance_pct=tolerance, bound=float(ceiling),
+            qualified=True, qualified_by=qualified_by, source=source,
+            xfail_issue=None))
+    if seen_combos != expected_combos:
+        missing = sorted(expected_combos - seen_combos)
+        extra = sorted(seen_combos - expected_combos)
+        raise TailError("canonical contracts: coverage mismatch "
+                        "missing=%s extra=%s" % (missing, extra))
+    return contracts
+
+
+def load_canonical_contracts(path: str | Path | None = None,
+                             scenario_name: str | None = None,
+                             quantum_hz: int | None = None) -> list:
+    p = Path(path) if path is not None else default_canonical_contracts_path()
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TailError("cannot read canonical contracts %s: %s" %
+                        (p, exc)) from exc
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise TailError("cannot parse canonical contracts %s: %s" %
+                        (p, exc)) from exc
+    return validate_canonical_contracts(doc, scenario_name=scenario_name,
+                                        quantum_hz=quantum_hz)
+
+
+# ---------------------------------------------------------------------------
 # scenario validation
 
 def _validate_workload_params(model: Any) -> None:
@@ -380,7 +594,7 @@ def _validate_mame_rock(spec: Any, scenario_users: list) -> None:
                             "non-empty string" % key)
 
 
-def validate_scenario(doc: Any) -> dict:
+def validate_scenario(doc: Any, canonical_path: str | Path | None = None) -> dict:
     """Validate a full scenario document and return normalized metadata."""
     if not isinstance(doc, dict):
         raise TailError("scenario: expected an object")
@@ -407,12 +621,17 @@ def validate_scenario(doc: Any) -> dict:
     _validate_workload_params(doc.get("model"))
     contracts = validate_contracts(doc.get("contracts"), "scenario.contracts")
     _validate_mame_rock(doc.get("mame_rock"), users)
+    canonical_contracts = load_canonical_contracts(
+        canonical_path, scenario_name=name, quantum_hz=quantum_hz)
     return {"name": name, "seed": seed, "users": list(users),
             "duration_s": duration, "warmup_s": warmup,
-            "contracts": contracts}
+            "quantum_hz": quantum_hz, "contracts": contracts,
+            "canonical_schema": CANONICAL_CONTRACTS_SCHEMA,
+            "canonical_contracts": canonical_contracts}
 
 
-def load_scenario(path: str | Path) -> dict:
+def load_scenario(path: str | Path,
+                  canonical_path: str | Path | None = None) -> dict:
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError as exc:
@@ -421,7 +640,7 @@ def load_scenario(path: str | Path) -> dict:
         doc = json.loads(text)
     except json.JSONDecodeError as exc:
         raise TailError("cannot parse scenario %s: %s" % (path, exc)) from exc
-    validate_scenario(doc)
+    validate_scenario(doc, canonical_path=canonical_path)
     return doc
 
 
@@ -726,12 +945,47 @@ def _eval_contract(contract: Contract, measured: float) -> dict:
     return row
 
 
+def _canonical_skip_row(contract: Contract, reason: str) -> dict:
+    return {
+        "name": contract.name,
+        "kind": contract.kind,
+        "workload": contract.workload,
+        "metric": contract.metric,
+        "users": contract.users,
+        "unit": contract.unit,
+        "cycles_per_second": DEFAULT_QUANTUM_HZ,
+        "direction": contract.direction,
+        "objective": contract.objective,
+        "baseline": contract.baseline,
+        "tolerance_pct": contract.tolerance_pct,
+        "ceiling": contract.bound,
+        "status": "SKIP",
+        "reason": reason,
+    }
+
+
+def _eval_canonical_contract(contract: Contract, metric_s: float,
+                             hz: int) -> dict:
+    measured_cycles = round(metric_s * hz, 6)
+    row = _eval_contract(contract, measured_cycles)
+    row["measured_cycles"] = row["measured"]
+    row["measured_s"] = round(metric_s, 6)
+    row["cycles_per_second"] = hz
+    row["objective_s"] = round(contract.objective / hz, 6)
+    row["baseline_s"] = round(contract.baseline / hz, 6)
+    row["ceiling_s"] = round(contract.bound / hz, 6)
+    return row
+
+
 def evaluate_result(scenario_doc: dict, mode: str, target: str,
                     raw_runs: list, skipped: list | None = None,
-                    errors: list | None = None) -> dict:
-    """Evaluate raw runs against scenario contracts and assign verdicts."""
-    validation = validate_scenario(scenario_doc)
+                    errors: list | None = None,
+                    canonical_path: str | Path | None = None) -> dict:
+    """Evaluate raw runs against scenario and canonical contracts."""
+    validation = validate_scenario(scenario_doc, canonical_path=canonical_path)
     contracts = validation["contracts"]
+    canonical_contracts = validation["canonical_contracts"]
+    canonical_hz = int(validation.get("quantum_hz", DEFAULT_QUANTUM_HZ))
     seed = validation["seed"]
     runs_out = []
     skipped = list(skipped or [])
@@ -745,6 +999,7 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
                 "users": users,
                 "verdict": "SKIP",
                 "contracts": [],
+                "canonical_contracts": [],
                 "reasons": ["missing required run for users=%d (SKIP != PASS)" % users],
             })
             continue
@@ -755,6 +1010,7 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
                 "users": users,
                 "verdict": "SKIP",
                 "contracts": [],
+                "canonical_contracts": [],
                 "reasons": ["skipped: %s (SKIP != PASS)" % reason],
             })
             continue
@@ -809,7 +1065,32 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
                 continue
             measured = _metric_value(run, contract)
             rows.append(_eval_contract(contract, measured))
-        for row in rows:
+        canonical_rows = []
+        for contract in canonical_contracts:
+            if contract.users != users:
+                continue
+            if (contract.workload in missing or
+                    contract.workload in skipped_workloads or
+                    (contract.workload == "interactive" and
+                     missing_interactive_user)):
+                if (contract.workload in missing or
+                        contract.workload in skipped_workloads):
+                    skip_reason = ("required workload %s missing/skipped "
+                                   "(SKIP != PASS)" % contract.workload)
+                else:
+                    skip_reason = "missing interactive user samples (SKIP != PASS)"
+                canonical_rows.append(_canonical_skip_row(contract, skip_reason))
+                continue
+            if contract.workload not in run.get("metrics", {}):
+                canonical_rows.append(_canonical_skip_row(
+                    contract,
+                    "no metrics for %s (SKIP != PASS)" % contract.workload))
+                continue
+            measured_s = _metric_value(run, contract)
+            canonical_rows.append(_eval_canonical_contract(
+                contract, measured_s, canonical_hz))
+        all_rows = rows + canonical_rows
+        for row in all_rows:
             if row["status"] == "FAIL":
                 reasons.append("%s: %s" % (row["name"], row.get("reason", "FAIL")))
         for wname, wm in run.get("metrics", {}).items():
@@ -818,10 +1099,10 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
                 reasons.append("%s has %d incomplete samples" %
                                (wname, wm["incomplete"]))
         reasons.extend(eval_errors)
-        has_fail = (any(r["status"] == "FAIL" for r in rows) or
+        has_fail = (any(r["status"] == "FAIL" for r in all_rows) or
                     incomplete > 0 or bool(eval_errors))
         has_skip = (bool(missing) or bool(skipped_workloads) or
-                    any(r["status"] == "SKIP" for r in rows))
+                    any(r["status"] == "SKIP" for r in all_rows))
         verdict = "FAIL" if has_fail else ("SKIP" if has_skip else "PASS")
         runs_out.append({
             "users": users,
@@ -829,12 +1110,18 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
             "metrics": run.get("metrics", {}),
             "interactive_samples_by_user": run.get("interactive_samples_by_user", {}),
             "contracts": rows,
+            "canonical_contracts": canonical_rows,
             "reasons": reasons,
             "verdict": verdict,
         })
     counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
+    canonical_counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
     for run in runs_out:
         counts[run["verdict"]] = counts.get(run["verdict"], 0) + 1
+        for row in run.get("canonical_contracts", []):
+            status = row.get("status")
+            if status in canonical_counts:
+                canonical_counts[status] += 1
     if counts["FAIL"]:
         verdict = "FAIL"
     elif counts["SKIP"] or skipped or errors:
@@ -849,6 +1136,9 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
         "seed": seed,
         "runs": runs_out,
         "counts": counts,
+        "canonical_contracts_schema": CANONICAL_CONTRACTS_SCHEMA,
+        "canonical_contracts_defined": len(canonical_contracts),
+        "canonical_counts": canonical_counts,
         "skipped": skipped,
         "errors": errors,
         "verdict": verdict,
@@ -857,14 +1147,15 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
     return result
 
 
-def simulate_scenario(scenario_doc: dict, seed: int | None = None) -> dict:
-    validation = validate_scenario(scenario_doc)
+def simulate_scenario(scenario_doc: dict, seed: int | None = None,
+                      canonical_path: str | Path | None = None) -> dict:
+    validation = validate_scenario(scenario_doc, canonical_path=canonical_path)
     use_seed = validation["seed"] if seed is None else _integer(seed, "seed", 0)
     raw_runs = []
     for users in VALID_USERS:
         raw_runs.append(_run_model(scenario_doc, users, use_seed))
     result = evaluate_result(scenario_doc, "sim", "deterministic-60hz-model",
-                             raw_runs)
+                             raw_runs, canonical_path=canonical_path)
     result["seed"] = use_seed
     return result
 
@@ -919,9 +1210,10 @@ def _validate_sample_records(run: Any, what: str, users: int) -> list:
     return records
 
 
-def evaluate_samples(scenario_doc: dict, doc: Any) -> dict:
+def evaluate_samples(scenario_doc: dict, doc: Any,
+                     canonical_path: str | Path | None = None) -> dict:
     """Evaluate a measured ``a2-tail-samples-v1`` document."""
-    validation = validate_scenario(scenario_doc)
+    validation = validate_scenario(scenario_doc, canonical_path=canonical_path)
     if not isinstance(doc, dict):
         raise TailError("samples: expected an object")
     if doc.get("schema") != SAMPLES_SCHEMA:
@@ -1038,22 +1330,23 @@ def evaluate_samples(scenario_doc: dict, doc: Any) -> dict:
             "interactive_samples_by_user": by_user,
         })
     return evaluate_result(scenario_doc, "samples", target, built,
-                           skipped=skipped, errors=[])
+                           skipped=skipped, errors=[],
+                           canonical_path=canonical_path)
 
 
 # ---------------------------------------------------------------------------
 # self-test (known-good / known-bad)
 
-def _selftest_checks(doc: dict) -> list:
+def _selftest_checks(doc: dict, canonical_path: str | Path | None = None) -> list:
     """Return list of (ok, description) for tool-level self-test."""
     checks = []
 
     def ck(cond: bool, what: str) -> None:
         checks.append((bool(cond), what))
 
-    validation = validate_scenario(doc)
-    good1 = simulate_scenario(doc)
-    good2 = simulate_scenario(doc)
+    validation = validate_scenario(doc, canonical_path=canonical_path)
+    good1 = simulate_scenario(doc, canonical_path=canonical_path)
+    good2 = simulate_scenario(doc, canonical_path=canonical_path)
     ck(good1 == good2, "known-good sim deterministic (same seed -> identical result)")
     ck(good1["verdict"] == "PASS" and good1["passed"] is True,
        "known-good scenario passes all three-value contracts")
@@ -1075,6 +1368,12 @@ def _selftest_checks(doc: dict) -> list:
     ck(all(r["metrics"]["interactive"]["throughput_ops_s"] > 0
            for r in good1["runs"]),
        "interactive throughput reported for every user count")
+    ck(validation.get("canonical_schema") == CANONICAL_CONTRACTS_SCHEMA,
+       "canonical a2-perf-contracts-v1 table validated via os-dogfood scorer")
+    ck(len(validation.get("canonical_contracts", [])) == 36,
+       "canonical latency contracts cover 36 p50/p95/p99 x workload x user cells")
+    ck(good1.get("canonical_counts") == {"PASS": 36, "FAIL": 0, "SKIP": 0},
+       "known-good scenario passes all canonical latency contracts")
 
     # Known-bad: overloaded background FS/HTTP model must FAIL contracts.
     bad_doc = json.loads(json.dumps(doc))
@@ -1082,29 +1381,35 @@ def _selftest_checks(doc: dict) -> list:
     bad_doc["model"]["fs"]["traversal_rate_per_s"] = 2.0
     bad_doc["model"]["http"]["arrival_rate_per_s"] = 35.0
     bad_doc["model"]["http"]["base_service_s"] = 0.3
-    bad = simulate_scenario(bad_doc)
+    bad = simulate_scenario(bad_doc, canonical_path=canonical_path)
     ck(bad["verdict"] == "FAIL" and bad["passed"] is False,
        "known-bad overload model FAILs regression contracts")
     ck(any(r["verdict"] == "FAIL" for r in bad["runs"]),
        "known-bad overload has at least one FAIL run")
+    ck(bad.get("canonical_counts", {}).get("FAIL", 0) > 0,
+       "known-bad overload FAILs canonical latency contracts")
 
     # Known-bad: skipped/missing samples never count as PASS.
     eng = {"schema": SAMPLES_SCHEMA, "scenario": doc["name"], "target": "MAME-test"}
     skipped_doc = dict(eng, complete=False, skip_reason="MAME boot not requested",
                        runs=[])
-    skipped = evaluate_samples(doc, skipped_doc)
+    skipped = evaluate_samples(doc, skipped_doc, canonical_path=canonical_path)
     ck(skipped["verdict"] == "SKIP" and skipped["passed"] is False,
        "SKIP is never PASS (incomplete sample doc -> SKIP)")
     ck(skipped["counts"]["PASS"] == 0, "SKIP result has zero PASS runs")
     ck(skipped["counts"]["SKIP"] == 4, "SKIP result counts all missing runs as SKIP")
+    ck(skipped.get("canonical_counts", {}).get("PASS", 0) == 0,
+       "SKIP result has zero canonical PASS contracts")
 
     return checks
 
 
-def self_test(scenario_doc: dict | None = None) -> list:
+def self_test(scenario_doc: dict | None = None,
+              canonical_path: str | Path | None = None) -> list:
     if scenario_doc is None:
-        scenario_doc = load_scenario(default_scenario_path())
-    return _selftest_checks(scenario_doc)
+        scenario_doc = load_scenario(default_scenario_path(),
+                                     canonical_path=canonical_path)
+    return _selftest_checks(scenario_doc, canonical_path=canonical_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1123,6 +1428,9 @@ def main(argv: list | None = None) -> int:
     parser.add_argument("--scenario", metavar="FILE",
                         default=str(default_scenario_path()),
                         help="scenario/contract/MAME-ROCK spec JSON")
+    parser.add_argument("--canonical-contracts", metavar="FILE",
+                        default=None,
+                        help="canonical a2-perf-contracts-v1 latency table JSON")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sim", action="store_true",
                       help="run deterministic 60 Hz model (default)")
@@ -1136,20 +1444,25 @@ def main(argv: list | None = None) -> int:
                         help="override scenario seed in --sim mode")
     args = parser.parse_args(argv)
     try:
-        scenario_doc = load_scenario(args.scenario)
+        scenario_doc = load_scenario(args.scenario,
+                                     canonical_path=args.canonical_contracts)
         if args.validate:
-            v = validate_scenario(scenario_doc)
+            v = validate_scenario(scenario_doc,
+                                  canonical_path=args.canonical_contracts)
             print(json.dumps({
                 "schema": SCENARIO_SCHEMA,
                 "scenario": v["name"],
                 "valid": True,
                 "users": v["users"],
                 "contracts": len(v["contracts"]),
+                "canonical_schema": v["canonical_schema"],
+                "canonical_contracts": len(v["canonical_contracts"]),
                 "mame_rock_required": True,
             }, sort_keys=True))
             return EXIT_PASS
         if args.self_test:
-            checks = self_test(scenario_doc)
+            checks = self_test(scenario_doc,
+                               canonical_path=args.canonical_contracts)
             failed = [what for ok, what in checks if not ok]
             for ok, what in checks:
                 print("  %s %s" % ("ok  " if ok else "FAIL", what))
@@ -1168,12 +1481,14 @@ def main(argv: list | None = None) -> int:
             except json.JSONDecodeError as exc:
                 raise TailError("cannot parse samples %s: %s" %
                                 (args.samples, exc)) from exc
-            result = evaluate_samples(scenario_doc, raw)
+            result = evaluate_samples(scenario_doc, raw,
+                                      canonical_path=args.canonical_contracts)
             print(json.dumps(result, indent=2, sort_keys=True))
             return _exit_for_verdict(result["verdict"])
         if args.seed is not None and args.seed < 0:
             raise TailError("seed must be >= 0")
-        result = simulate_scenario(scenario_doc, seed=args.seed)
+        result = simulate_scenario(scenario_doc, seed=args.seed,
+                                   canonical_path=args.canonical_contracts)
         print(json.dumps(result, indent=2, sort_keys=True))
         return _exit_for_verdict(result["verdict"])
     except TailError as exc:
