@@ -1,4 +1,4 @@
-# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390 / A2-2413)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390 / A2-2413 / A2-2443)
 
 Status: **HOST harness/scenario design and live/mock measurement only**. No
 guest, kernel, syscall, ABI, or card bytes change; no MAME boot is required.
@@ -42,7 +42,14 @@ the 1..4-user live/mock matrix and raw sample sets: closed-schema
 nearest-rank p50/p95/p99 + throughput scoring
 (`a2-tail-live-profile-score-v1` / `a2-tail-live-sample-score-v1`), and
 fail-closed missing/malformed/regressed validation wired through
-`scripts/test-workstation-tail-latency-host.py`.
+`scripts/test-workstation-tail-latency-host.py`. A2-2443 closes the offline
+raw-sample CLI gap in that same scoring layer: a closed
+`a2-tail-live-samples-v1` workload samples document (`users`, `wall_s`, and
+non-empty `interactive`/`http`/`fs` sample arrays) is bounded-JSON loaded,
+validated, and scored through `--score-samples FILE --profiles FILE` with
+deterministic nearest-rank p50/p95/p99 + throughput output
+(`a2-tail-live-sample-score-v1`) and exit `0`/`1`/`2` semantics matching
+`--score-matrix`.
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
@@ -464,7 +471,7 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 matrix/hygiene tests
   mode soak JSON is byte-identical and performs no I/O, threads, or clock
   reads.
 
-## 8. Profile ceiling/floor scoring (A2-2413)
+## 8. Profile ceiling/floor and raw-sample scoring (A2-2413 / A2-2443)
 
 `tests/perf/workstation-tail-live-profiles.json` (`a2-tail-live-profiles-v1`)
 defines closed per-user profiles for users **1..4** and workloads
@@ -481,6 +488,8 @@ qualification targets.
 ```sh
 python3 -I -B tools/a2tail-live.py --mock --all-users --ops-per-user 20 --json > matrix.json
 python3 -I -B tools/a2tail-live.py --score-matrix matrix.json \
+    --profiles tests/perf/workstation-tail-live-profiles.json --json
+python3 -I -B tools/a2tail-live.py --score-samples samples.json \
     --profiles tests/perf/workstation-tail-live-profiles.json --json
 python3 -I -B tools/test-a2tail-live.py
 python3 -I -B scripts/test-workstation-tail-latency-host.py
@@ -507,6 +516,20 @@ python3 -I -B scripts/test-workstation-tail-latency-host.py
   measurement options cannot be combined with scoring. `--score-matrix` and
   `--profiles` require each other, and scoring performs no sockets, threads,
   clock reads or temporary-file I/O.
+- **A2-2443 raw sample documents:** `validate_sample_document(doc)` accepts
+  only the closed `a2-tail-live-samples-v1` object with exact keys
+  `schema`, `users` (1..4), `wall_s` (finite >= 0), and `workloads` holding
+  exactly `interactive`/`http`/`fs` non-empty finite non-negative sample
+  arrays (total <=100000, booleans rejected); `load_samples_file(path)`
+  reads strict UTF-8 JSON up to 4 MiB with duplicate-key and
+  non-finite-constant rejection; `score_sample_document(doc, profiles)`
+  validates and delegates to `score_profile_samples` for deterministic
+  nearest-rank p50/p95/p99 + throughput scoring. `--score-samples FILE
+  --profiles FILE [--json]` exposes this offline path (profile scoring
+  result schema `a2-tail-live-sample-score-v1`, same exit `0`/`1`/`2`
+  contract, mutually exclusive with `--score-matrix` and measurement
+  options, no sockets/threads/clock reads/temporary-file I/O during
+  scoring).
 - `scripts/test-workstation-tail-latency-host.py` is the dedicated HOST unit
   suite (deterministic percentile/sample math, profile validation mutations,
   matrix consistency/malformed/regression cases, boundary pass/fail, CLI
@@ -550,7 +573,9 @@ python3 -I -B scripts/test-workstation-tail-latency-host.py
   samples, deterministic nearest-rank p50/p95/p99 + throughput checks,
   fail-closed missing/malformed/regressed handling, bounded `--score-matrix`
   CLI mode, and the wired `scripts/test-workstation-tail-latency-host.py`
-  suite.
+  suite; A2-2443 adds the closed `a2-tail-live-samples-v1` raw workload
+  samples document loader/validator and deterministic `--score-samples`
+  scoring CLI in the same host-only-wired suite.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -588,7 +613,10 @@ python3 -I -B scripts/test-workstation-tail-latency-host.py
   checks, p50/p95/p99/throughput regressions, matrix pass-failure
   propagation, missing/inconsistent/malformed report rejection, raw-sample
   percentile and regression cases, CLI exit 0/1/2 behavior, no-I/O purity,
-  and doc/wiring hygiene.
+  and doc/wiring hygiene; A2-2443 adds closed raw-sample document
+  validation/loading mutations, exact metric equality with the raw API,
+  regression/fail-closed cases, and deterministic `--score-samples` CLI
+  exit 0/1/2 coverage in the same host-only-wired suite.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
