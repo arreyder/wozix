@@ -35,7 +35,7 @@ if ! strace -f -e trace=openat -o "$S/strace-probe.log" true 2>/dev/null; then
   STRACE=0
   echo "SKIP strace unavailable/ptrace denied; checks 08-09 will SKIP"
 fi
-GW_CMD="timeout --foreground 20 python3 '$GW' --host 127.0.0.1 --port $PORT \
+GW_CMD="timeout --foreground -k 5 20 python3 '$GW' --host 127.0.0.1 --port $PORT \
     --lock-file '$S/lock' --exit-wait 1"
 if [ "$STRACE" = 1 ]; then
   ( sleep 3; printf 'hello\r'; sleep 0.7; printf 'exit\r'; sleep 3 ) | \
