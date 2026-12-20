@@ -27,16 +27,32 @@ PORT=$(cat "$S/port" 2>/dev/null) || { echo "FAIL mock console did not start"; e
 # TCSAFLUSH and would discard early input), then "hello" then the guest "exit"
 # command.  The trailing sleep keeps script(1)'s stdin open until the session
 # ends.
-( sleep 3; printf 'hello\r'; sleep 0.7; printf 'exit\r'; sleep 3 ) | \
-  strace -f -e trace=openat -o "$S/strace.log" \
-  script -qec "timeout 20 python3 '$GW' --host 127.0.0.1 --port $PORT \
-      --lock-file '$S/lock' --exit-wait 1" /dev/null \
-  > "$S/out" 2> "$S/err"
+# strace proves checks 08/09 (no serial opens; pty actually used).  Some
+# sandboxes deny ptrace (A2-2260): there strace cannot attach at all, so run
+# without it and let the checker SKIP 08/09 instead of failing every check.
+STRACE=1
+if ! strace -f -e trace=openat -o "$S/strace-probe.log" true 2>/dev/null; then
+  STRACE=0
+  echo "SKIP strace unavailable/ptrace denied; checks 08-09 will SKIP"
+fi
+GW_CMD="timeout 20 python3 '$GW' --host 127.0.0.1 --port $PORT \
+    --lock-file '$S/lock' --exit-wait 1"
+if [ "$STRACE" = 1 ]; then
+  ( sleep 3; printf 'hello\r'; sleep 0.7; printf 'exit\r'; sleep 3 ) | \
+    strace -f -e trace=openat -o "$S/strace.log" \
+    script -qec "$GW_CMD" /dev/null \
+    > "$S/out" 2> "$S/err"
+else
+  ( sleep 3; printf 'hello\r'; sleep 0.7; printf 'exit\r'; sleep 3 ) | \
+    script -qec "$GW_CMD" /dev/null \
+    > "$S/out" 2> "$S/err"
+fi
 rc=$?
 
-python3 - "$S" "$rc" <<'PY' > "$S/checks" 2>&1
+python3 - "$S" "$rc" "$STRACE" <<'PY' > "$S/checks" 2>&1
 import os, sys
 S, rc = sys.argv[1], int(sys.argv[2])
+have_strace = len(sys.argv) > 3 and sys.argv[3] == "1"
 def rb(name):
     p = os.path.join(S, name)
     return open(p, "rb").read() if os.path.exists(p) else b""
@@ -57,8 +73,12 @@ tests = [
     ("09 pty stand-in actually used", b"/dev/ptmx" in st or b"/dev/pts/" in st),
 ]
 for name, cond in tests:
+    if not have_strace and name[:2] in ("08", "09"):
+        print("SKIP " + name + " (strace/ptrace unavailable)")
+        continue
     print(("PASS " if cond else "FAIL ") + name)
-sys.exit(1 if any(not c for _, c in tests) else 0)
+sys.exit(1 if any(not c for n, c in tests
+                  if have_strace or n[:2] not in ("08", "09")) else 0)
 PY
 crc=$?
 cat "$S/checks"
