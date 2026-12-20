@@ -2,6 +2,7 @@
 """Host unit tests for tools/a2sql.py (A2-2153)."""
 from __future__ import annotations
 
+import json
 import os
 import struct
 import subprocess
@@ -377,6 +378,36 @@ class CliTests(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertEqual(r.stdout, "")
             self.assertIn("a2sql:", r.stderr)
+
+    def test_encode_rejects_string_rows_and_bad_directory(self):
+        cols = [a2sql.Column("A", "TEXT", 4), a2sql.Column("B", "TEXT", 4)]
+        for rows in ("AB", b"AB", [b"AB"], ["AB"], [bytearray(b"AB")]):
+            with self.assertRaises(a2sql.SqlError, msg=repr(rows)):
+                a2sql.encode_table(cols, rows)
+        for bad_dir in (None, 123, b"/tmp"):
+            with self.assertRaises(a2sql.SqlError, msg=repr(bad_dir)):
+                a2sql.Database(bad_dir)
+
+    def test_cli_json_output_and_errors(self):
+        with tempfile.TemporaryDirectory(prefix="a2sql-json-") as tmp:
+            def run(*sql):
+                return subprocess.run(
+                    [sys.executable, "-I", "-B", TOOL, "--json",
+                     "-d", tmp, *sql],
+                    capture_output=True, text=True, timeout=20)
+            r = run("CREATE TABLE T (ID INT, NAME TEXT(4))")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), {"status": "ok"})
+            r = run("INSERT INTO T VALUES (1, 'Ada')")
+            self.assertEqual(json.loads(r.stdout), {"status": "ok"})
+            r = run("SELECT * FROM T")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), {
+                "columns": ["ID", "NAME"], "rows": [[1, "Ada"]]})
+            r = run("SELECT * FROM NOPE")
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("error", json.loads(r.stderr))
 
 
 if __name__ == "__main__":

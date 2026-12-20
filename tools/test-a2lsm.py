@@ -611,6 +611,48 @@ class DiskAndCliTests(unittest.TestCase):
                 "616c706861\t6f6e65\n67616d6d61\t7468726565\n")
         self.assertFalse(os.path.exists(tmp))
 
+    def test_noniterable_inputs_raise_lsm_error(self):
+        for bad in (None, 123):
+            with self.assertRaises(lsm.LsmError, msg=repr(bad)):
+                lsm.encode_sstable(bad)
+            with self.assertRaises(lsm.LsmError, msg=repr(bad)):
+                lsm.bloom_filter(bad)
+        with self.assertRaises(lsm.LsmError):
+            lsm.bloom_filter(b"abc")
+        with self.assertRaises(lsm.LsmError):
+            lsm.DiskFS(None)
+        with self.assertRaises(lsm.LsmError):
+            lsm.DiskFS(b"/tmp/a2lsm-bytes-dir")
+
+    def test_cli_json_output_and_errors(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2273-cli-") as tmp:
+            store_dir = os.path.join(tmp, "store")
+
+            def run(*args):
+                return self.run_tool("--json", "--dir", store_dir, *args)
+            res = run("put", "alpha", "one")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout.decode("utf-8")),
+                             {"command": "put", "status": "ok"})
+            res = run("get", "alpha")
+            self.assertEqual(json.loads(res.stdout.decode("utf-8")), {
+                "key_hex": b"alpha".hex(), "value_hex": b"one".hex()})
+            res = run("scan")
+            self.assertEqual(json.loads(res.stdout.decode("utf-8")), {
+                "entries": [[b"alpha".hex(), b"one".hex()]]})
+            res = run("get", "missing")
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(res.stdout, b"")
+            self.assertEqual(json.loads(res.stderr.decode("utf-8")),
+                             {"error": "key not found"})
+            res = run("get", "k" * 33)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("error",
+                          json.loads(res.stderr.decode("utf-8")))
+            res = run("del", "alpha")
+            self.assertEqual(json.loads(res.stdout.decode("utf-8")),
+                             {"command": "del", "status": "ok"})
+
     def test_stdlib_only_imports(self):
         with open(MODULE_PATH, "r", encoding="utf-8") as handle:
             tree = ast.parse(handle.read(), MODULE_PATH)
