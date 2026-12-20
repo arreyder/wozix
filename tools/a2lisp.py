@@ -17,6 +17,7 @@ reference.  Run tests:  python3 tools/test-a2lisp.py
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from dataclasses import dataclass
@@ -225,9 +226,13 @@ class _Reader:
         if not token:
             raise LispError("unexpected character")
         if _INT_TOKEN.fullmatch(token):
-            value = int(token)
-            if not FIXNUM_MIN <= value <= FIXNUM_MAX:
-                raise LispError(f"integer out of 16-bit fixnum range: {token}")
+            try:
+                value = int(token)
+            except ValueError:
+                value = None
+            if value is None or not FIXNUM_MIN <= value <= FIXNUM_MAX:
+                shown = token if len(token) <= 24 else token[:21] + "..."
+                raise LispError(f"integer out of 16-bit fixnum range: {shown}")
             return value
         if len(token) > MAX_SYMBOL_LEN:
             raise LispError(f"symbol too long: {token}")
@@ -304,19 +309,41 @@ class Interpreter:
         add("NOT", self._prim_null)
         add("EQ?", self._prim_eq)
 
+    @staticmethod
+    def _require_source(text, where: str) -> str:
+        if not isinstance(text, str):
+            raise LispError(f"{where}: input must be a string")
+        return text
+
     def read(self, text: str):
-        reader = _Reader(self, text)
-        expr = reader._read_expr()
-        reader._skip()
-        if reader.pos < len(text):
-            raise LispError("trailing input after expression")
-        return expr
+        self._require_source(text, "read")
+        heap_before = self.heap_cells
+        symbols_before = dict(self.symbols)
+        try:
+            reader = _Reader(self, text)
+            expr = reader._read_expr()
+            reader._skip()
+            if reader.pos < len(text):
+                raise LispError("trailing input after expression")
+            return expr
+        except LispError:
+            self.heap_cells = heap_before
+            self.symbols = symbols_before
+            raise
 
     def eval(self, expr, env=None):
         return self._eval(expr, self._global if env is None else env)
 
     def run(self, text: str):
-        forms = _Reader(self, text).read_all()
+        self._require_source(text, "run")
+        heap_before = self.heap_cells
+        symbols_before = dict(self.symbols)
+        try:
+            forms = _Reader(self, text).read_all()
+        except LispError:
+            self.heap_cells = heap_before
+            self.symbols = symbols_before
+            raise
         result = NIL
         for form in forms:
             result = self._eval(form, self._global)
@@ -346,7 +373,7 @@ class Interpreter:
         self._depth += 1
         try:
             if _is_int(expr):
-                return expr
+                return self._check_fixnum(expr, "eval")
             if isinstance(expr, Symbol):
                 if expr is NIL or expr is T:
                     return expr
@@ -539,6 +566,8 @@ class Interpreter:
         return args[0].cdr
 
     def _prim_list(self, args):
+        if self.heap_cells + len(args) > self.heap_max_cells:
+            raise LispError("heap limit exceeded")
         result = NIL
         for arg in reversed(args):
             result = self._make_cons(arg, result)
@@ -566,17 +595,42 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="a2lisp.py",
         description="Minimal Lisp reference for a 64K-class guest.")
+    parser.add_argument("--json", action="store_true",
+                        help="emit machine-readable JSON result/error")
     parser.add_argument("program", nargs="*",
                         help="Lisp forms to evaluate (stdin if omitted)")
     args = parser.parse_args(argv)
-    text = " ".join(args.program) if args.program else sys.stdin.read()
+
+    def fail(message):
+        if args.json:
+            print(json.dumps({"error": message}, sort_keys=True,
+                             separators=(",", ":")), file=sys.stderr)
+        else:
+            print(f"a2lisp: {message}", file=sys.stderr)
+        return 2
+
     interp = Interpreter()
     try:
+        if args.program:
+            text = " ".join(args.program)
+        else:
+            try:
+                text = sys.stdin.read()
+            except (OSError, UnicodeError) as exc:
+                return fail(f"cannot read stdin: {exc}")
         result = interp.run(text)
     except LispError as exc:
-        print(f"a2lisp: {exc}", file=sys.stderr)
-        return 2
-    print(to_string(result))
+        return fail(str(exc))
+    if args.json:
+        print(json.dumps({
+            "status": "ok",
+            "result": to_string(result),
+            "heap_cells": interp.heap_cells,
+            "heap_max_cells": interp.heap_max_cells,
+            "symbol_count": interp.symbol_count,
+        }, sort_keys=True, separators=(",", ":")))
+    else:
+        print(to_string(result))
     return 0
 
 

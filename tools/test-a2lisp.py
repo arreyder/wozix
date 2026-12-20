@@ -2,10 +2,13 @@
 """Host unit tests for tools/a2lisp.py (A2-2157)."""
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import a2lisp  # noqa: E402
@@ -47,6 +50,29 @@ class ReaderTests(unittest.TestCase):
                     "(a . b", "1 2", "\"x\"", "'(1 2))"):
             with self.assertRaises(a2lisp.LispError, msg=bad):
                 self.interp.read(bad)
+
+    def test_reader_input_validation_and_huge_integers(self):
+        for bad in (None, 123, b"(+ 1 2)", ["(+ 1 2)"]):
+            with self.assertRaisesRegex(a2lisp.LispError, "string"):
+                self.interp.read(bad)
+        with self.assertRaisesRegex(a2lisp.LispError, "fixnum") as caught:
+            self.interp.read("9" * 5000)
+        self.assertLess(len(str(caught.exception)), 100)
+        for bad in ("32768", "-32769", "0" * 5000 + "1"):
+            with self.assertRaises(a2lisp.LispError, msg=bad[:20]):
+                self.interp.read(bad)
+
+    def test_failed_read_restores_heap_and_symbols(self):
+        i = a2lisp.Interpreter(heap_max_cells=8)
+        heap_before, syms_before = i.heap_cells, i.symbol_count
+        with self.assertRaises(a2lisp.LispError):
+            i.read("(a (b) c")
+        self.assertEqual((i.heap_cells, i.symbol_count),
+                         (heap_before, syms_before))
+        with self.assertRaises(a2lisp.LispError):
+            i.read("NEWSYMBOL 1")
+        self.assertEqual((i.heap_cells, i.symbol_count),
+                         (heap_before, syms_before))
 
 
 class EvalTests(unittest.TestCase):
@@ -223,6 +249,38 @@ class EvalTests(unittest.TestCase):
             with self.assertRaises(a2lisp.LispError, msg=bad):
                 self.interp.run(bad)
 
+    def test_failed_run_read_restores_heap_and_symbols(self):
+        i = a2lisp.Interpreter(heap_max_cells=8)
+        heap_before, syms_before = i.heap_cells, i.symbol_count
+        with self.assertRaises(a2lisp.LispError):
+            i.run("(a) (b")
+        self.assertEqual((i.heap_cells, i.symbol_count),
+                         (heap_before, syms_before))
+        for bad in (None, 123, b"(+ 1 2)", ["(+ 1 2)"]):
+            with self.assertRaisesRegex(a2lisp.LispError, "string"):
+                i.run(bad)
+
+    def test_eval_validates_fixnum_values(self):
+        i = a2lisp.Interpreter()
+        for bad in (32768, -32769, 100000, -100000):
+            with self.assertRaisesRegex(a2lisp.LispError, "fixnum"):
+                i.eval(bad)
+        self.assertEqual(i.eval(32767), 32767)
+        self.assertEqual(i.eval(-32768), -32768)
+        self.assertEqual(i.eval(0), 0)
+        with self.assertRaises(a2lisp.LispError):
+            i.eval(True)
+
+    def test_list_heap_exhaustion_is_atomic(self):
+        i = a2lisp.Interpreter(heap_max_cells=8)
+        expr = i.read("(list 1 2 3)")
+        self.assertEqual(i.heap_cells, 4)
+        self.assertEqual(a2lisp.to_string(i.eval(expr)), "(1 2 3)")
+        self.assertEqual(i.heap_cells, 7)
+        with self.assertRaisesRegex(a2lisp.LispError, "heap limit"):
+            i.eval(expr)
+        self.assertEqual(i.heap_cells, 7)
+
 
 class CliTests(unittest.TestCase):
     def test_cli_expression_stdin_and_error(self):
@@ -243,6 +301,45 @@ class CliTests(unittest.TestCase):
             self.assertEqual(r.returncode, 2, msg=bad)
             self.assertEqual(r.stdout, "", msg=bad)
             self.assertIn("a2lisp:", r.stderr, msg=bad)
+
+    def test_cli_json_result_and_errors(self):
+        def run(*args, stdin=None):
+            return subprocess.run(
+                [sys.executable, "-I", "-B", TOOL, *args],
+                input=stdin, capture_output=True, text=True, timeout=20)
+        r = run("--json", "(+ 1 2)")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        expected = {"status": "ok", "result": "3", "heap_cells": 3,
+                    "heap_max_cells": a2lisp.HEAP_MAX_CELLS,
+                    "symbol_count": 23}
+        self.assertEqual(json.loads(r.stdout), expected)
+        self.assertEqual(r.stdout, json.dumps(expected, sort_keys=True,
+                                              separators=(",", ":")) + "\n")
+        r = run("--json", stdin="'(a b)\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["result"], "(A B)")
+        r = run("--json", stdin="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["result"], "NIL")
+        r = run("--json", "(/ 1 0)")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertEqual(json.loads(r.stderr), {"error": "/: division by zero"})
+        r = run("--json", stdin="9" * 5000)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("fixnum", json.loads(r.stderr)["error"])
+
+    def test_main_handles_stdin_decode_error(self):
+        class BadStdin:
+            def read(self):
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdin", BadStdin()), \
+                mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(sys, "stderr", err):
+            rc = a2lisp.main(["--json"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("cannot read stdin", json.loads(err.getvalue())["error"])
 
 
 if __name__ == "__main__":

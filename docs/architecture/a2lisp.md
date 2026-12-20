@@ -2,7 +2,8 @@
 
 Status: **HOST reference/design only**. No guest code, syscall, or ABI change.
 The executable reference is `tools/a2lisp.py` (unit test oracle
-`tools/test-a2lisp.py`, wired into `scripts/test-host-scripts.sh`).
+`tools/test-a2lisp.py`, wired into `scripts/test-host-scripts.sh` and the
+`scripts/test-trunk-ci.sh --host-only` gate).
 
 ## 1. Goal and non-goals
 
@@ -65,11 +66,14 @@ reader-created list structure and quoted data, so exhaustion is deterministic
 and testable; a guest compiler can place quoted constants outside the runtime
 arena, but must enforce the same 4-byte cell / 8,192-cell runtime ceiling.
 Cons exhaustion (`heap_cells >= heap_max_cells`), the symbol table limit and
-the nesting limit all fail closed with `LispError` before mutating state. The
-reference has no GC; a guest may add mark-sweep over the same 4-byte cell
-arena later, and the host reference answers whether a program fits without
-one. `Interpreter(heap_max_cells=N)` accepts a smaller cap (`1..8192`) for
-exhaustion tests; the default is `HEAP_MAX_CELLS`.
+the nesting limit all fail closed with `LispError`. `read()` and the read phase
+of `run()` are transactional: a reader/validation error restores the heap
+counter and symbol table. Bulk `(list ...)` allocation preflights capacity so
+it allocates all cells or none, while individual cons allocations check before
+incrementing. The reference has no GC; a guest may add mark-sweep over the same
+4-byte cell arena later, and the host reference answers whether a program fits
+without one. `Interpreter(heap_max_cells=N)` accepts a smaller cap (`1..8192`)
+for exhaustion tests; the default is `HEAP_MAX_CELLS`.
 
 ## 3. Host reference API and CLI
 
@@ -79,10 +83,11 @@ constants above.
 
 - `Interpreter(heap_max_cells=HEAP_MAX_CELLS)` creates a fresh global
   environment and symbol table with builtins installed.
-- `read(text)` reads exactly one form (strict trailing-input check);
-  `eval(expr, env=None)` evaluates an already-read value; `run(text)` reads
-  and evaluates all top-level forms in order and returns the last result
-  (`NIL` for empty input).
+- `read(text)` reads exactly one form (strict trailing-input check, requires a
+  `str`); `eval(expr, env=None)` evaluates an already-read value (integer
+  arguments must fit the signed 16-bit fixnum range); `run(text)` reads and
+  evaluates all top-level forms in order and returns the last result (`NIL` for
+  empty input, requires a `str`). Reader errors roll back heap/symbol state.
 - `heap_cells`, `heap_max_cells`, `symbol_count` expose allocation state.
 - `to_string(value)` is the canonical printer: integers decimal, symbols
   uppercase (`NIL`/`T`), proper lists `(1 2)`, dotted pairs `(1 . 2)`, nested
@@ -94,6 +99,7 @@ CLI:
 python3 -I -B tools/a2lisp.py '(+ 1 2)'              # prints 3
 python3 -I -B tools/a2lisp.py '(define (sq x) (* x x))' '(sq 9)'  # 81
 echo "(define x 5) x" | python3 -I -B tools/a2lisp.py
+python3 -I -B tools/a2lisp.py --json '(+ 1 2)'       # compact JSON result
 ```
 
 The CLI joins positional program arguments with spaces (or reads stdin when
@@ -101,14 +107,24 @@ none), evaluates all forms and prints the final value with `to_string`.
 Reader/eval/limit failures print `a2lisp: <message>` to stderr and exit `2`;
 success exits `0`.
 
+`--json` emits one compact, key-sorted JSON object on stdout:
+`{"status":"ok","result":"<to_string>","heap_cells":N,
+"heap_max_cells":N,"symbol_count":N}`. Runtime/reader/stdin-decode failures
+emit `{"error":"..."}` on stderr with empty stdout and exit `2` (argparse CLI
+usage errors remain plain text). Input must be a string, oversized integer
+tokens are reported as fixnum range errors with a bounded message, and
+`eval()` rejects out-of-range Python integers.
+
 ## 4. Proven / Tested / Trusted / Out of scope
 
 - **Proven (HOST):** `tools/test-a2lisp.py` exercises reader atoms/quotes/
-  dotted pairs/comments/printer, reader/parser errors, fixnum range and
-  overflow, arithmetic/comparison/div-truncation semantics, cons/list/
-  predicate primitives, quote/if laziness/define/lambda/let lexical scoping
-  and closures, recursive programs, heap/symbol/depth limits, error/arity
-  behavior, and CLI expression/stdin/error paths.
+  dotted pairs/comments/printer, reader/parser errors, non-string input,
+  oversized integer tokens, transactional read/run error rollback, fixnum
+  range/overflow and `eval()` fixnum validation, arithmetic/comparison/div-
+  truncation semantics, cons/list/predicate primitives, atomic `list` heap
+  exhaustion, quote/if laziness/define/lambda/let lexical scoping and
+  closures, recursive programs, heap/symbol/depth limits, error/arity
+  behavior, and CLI expression/stdin/error/`--json` paths.
 - **Trusted:** host Python 3 is the reference; no guest interpreter, heap
   data structures, or MAME boot was implemented/run (HOST-only task, 0 boots).
 - **Out of scope:** guest C/ASM interpreter or bytecode compiler, Wozix VFS/IO
