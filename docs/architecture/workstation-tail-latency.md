@@ -1,19 +1,27 @@
-# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239)
 
 Status: **HOST harness/scenario design only**. No guest, kernel, syscall, ABI,
 or card bytes change; no MAME boot is required. The executable harness is
-`tools/a2tail.py`, its suite is `tools/test-a2tail.py` (35 test methods,
-wired into `scripts/test-host-scripts.sh`), the original A2-2185 scenario/
+`tools/a2tail.py`, its suite is `tools/test-a2tail.py` (36 test methods,
+wired into `scripts/test-host-scripts.sh` and
+`scripts/test-trunk-ci.sh --host-only`), the original A2-2185 scenario/
 legacy-contract/MAME-ROCK spec is `tests/perf/workstation-tail-latency.json`
-(23 generic contracts), the A2-2203 canonical-schema latency table is
+(29 generic contracts: 17 latency + 12 throughput), the A2-2203
+canonical-schema latency table is
 `tests/perf/workstation-tail-contracts.json` (host suite
 `scripts/test-a2tail-canonical-host.py`, wired into
-`scripts/test-host-scripts.sh`), and the A2-2208 interactive command-form
-scenario is `tests/perf/workstation-tail-forms.json` (23 generic + 8
-per-form p95 ceilings). Trunk-first note: A2-2208 was dispatched to build a
-harness that A2-2185 had already landed on `main`; this extension adds only
-the missing explicit command-form probes/flags and per-form ceilings while
-preserving the default scenario and its A2-2185/A2-2203 outputs.
+`scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`),
+and the A2-2208 interactive command-form scenario is
+`tests/perf/workstation-tail-forms.json` (23 generic + 8 per-form p95
+ceilings). Trunk-first note: A2-2208 was dispatched to build a harness that
+A2-2185 had already landed on `main`; this extension adds only the missing
+explicit command-form probes/flags and per-form ceilings while preserving
+the default scenario and its A2-2185/A2-2203 outputs. A2-2239 completes the
+default legacy throughput matrix with HTTP req/s and FS entries/s floors at
+1..3 users (users=4 already had them), adds a full concurrent-workload
+threshold matrix test across 1..4 users, and gates both host suites in
+`scripts/test-trunk-ci.sh --host-only`; the A2-2208 forms scenario remains
+23 generic + 8 form contracts.
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
@@ -113,11 +121,14 @@ compatibility with A2-2185):
   validation also requires `users == [1,2,3,4]`, 60 Hz, warmup < duration,
   positive model parameters, and a complete `mame_rock` spec.
 
-The shipped scenario has **23 legacy contracts**: interactive p50/p95/p99
-for each user count 1..4, HTTP p95 for each user count, interactive
-throughput at 1..4 users, HTTP req/s at 4 users, FS p95 at 4 users, and FS
-entries/s at 4 users. Every legacy contract is `qualified: true` with
-`qualified_by: A2-2185` and a source note.
+The shipped scenario has **29 legacy contracts** (A2-2239 adds per-user
+HTTP req/s and FS entries/s floors for users 1..3; the original A2-2185
+rows are unchanged): interactive p50/p95/p99 for each user count 1..4,
+HTTP p95 for each user count, FS p95 at 4 users, interactive throughput at
+1..4 users, HTTP req/s at 1..4 users, and FS entries/s at 1..4 users. Every
+legacy contract is `qualified: true` (original A2-2185 rows use
+`qualified_by: A2-2185`; the six A2-2239 throughput extensions use
+`qualified_by: A2-2185/A2-2239`) and has a source note.
 
 ### 3.1 Canonical `a2-perf-contracts-v1` latency projection (A2-2203)
 
@@ -167,7 +178,7 @@ the scenario name matches; the A2-2208 forms scenario uses its own embedded
 contracts and skips the default canonical projection. `--canonical-contracts
 FILE` overrides the table path and must match the scenario name (mismatch is
 a validation error). For the default scenario, `--validate` reports both
-`contracts: 23` and `canonical_contracts: 36` with
+`contracts: 29` and `canonical_contracts: 36` with
 `canonical_schema: a2-perf-contracts-v1`.
 
 Per-run and overall verdict precedence is `FAIL` > `SKIP` > `PASS`.
@@ -176,10 +187,11 @@ Overall result JSON includes `verdict`, `passed` (true only for PASS),
 
 ## 4. Interactive command-form ceilings (A2-2208)
 
-The original A2-2185 scenario deliberately models generic interactive probes
-and 23 generic contracts. A2-2208 adds an optional top-level
-`interactive_forms` matrix to the same harness without changing the default
-scenario:
+The original A2-2185 scenario deliberately models generic interactive probes;
+the A2-2208 forms scenario retains the 23 generic contracts from that
+baseline (before A2-2239's six throughput floors) plus its own 8 form
+ceilings. A2-2208 adds an optional top-level `interactive_forms` matrix to
+the same harness without changing the default scenario at that step:
 
 - Each form declares `name` (the exact shell command), `flags` (the option
   tokens it exercises, each of which must be a token of `name`), and
@@ -295,7 +307,7 @@ Rules:
 
 ```sh
 python3 -I -B tools/a2tail.py --validate
-python3 -I -B tools/a2tail.py --sim                 # default CI mode (23 contracts)
+python3 -I -B tools/a2tail.py --sim                 # default CI mode (29 contracts)
 python3 -I -B tools/a2tail.py --sim --seed 2185
 python3 -I -B tools/a2tail.py --scenario tests/perf/workstation-tail-forms.json --sim
 python3 -I -B tools/a2tail.py --scenario tests/perf/workstation-tail-forms.json --validate
@@ -314,11 +326,13 @@ scenario (22 base + 2 form checks; the forms scenario does not attach the
 default canonical table): known-good deterministic pass/invariants,
 canonical 36/36 pass and canonical FAIL/SKIP behavior on the default
 scenario, known-bad overload FAIL, SKIP-never-PASS, form metrics, and
-slow-form explicit-ceiling FAIL. `tools/test-a2tail.py` adds 35 test methods
+slow-form explicit-ceiling FAIL. `tools/test-a2tail.py` adds 36 test methods
 covering scenario/contract mutation rejection, three-value derivation,
-boundary pass/fail, XFAIL bounds, model determinism/invariants, known-bad
+boundary pass/fail, XFAIL bounds, model determinism/invariants, the full
+1..4-user concurrent-workload p50/p95/p99 + throughput threshold matrix and
+exact ceiling/floor boundary pass/fail for every legacy contract, known-bad
 overload/latency mutation, canonical schema/36-cell coverage, a canonical-only
-HTTP p50 regression the legacy 23 contracts miss, sample scoring
+HTTP p50 regression the legacy 29 contracts miss, sample scoring
 PASS/FAIL/SKIP/error, failed samples, missing runs/workloads/users, form
 validation/rotation/ceilings, form-tagged samples and missing-form SKIP,
 canonical dogfood command-flag conventions, and AST import/hygiene checks
@@ -331,23 +345,29 @@ hygiene.
 
 `scripts/test-host-scripts.sh` adds stages running
 `python3 -I -B "$REPO_ROOT/tools/test-a2tail.py"` and
-`python3 -I -B "$REPO_ROOT/scripts/test-a2tail-canonical-host.py"`; no `SKIP`
-outcome from a required check is counted as `PASS`.
+`python3 -I -B "$REPO_ROOT/scripts/test-a2tail-canonical-host.py"`;
+A2-2239 wires the same two suites into
+`scripts/test-trunk-ci.sh --host-only` (both were previously reachable only
+through the full-mode `test-host-scripts.sh` stage). No `SKIP` outcome from
+a required check is counted as `PASS`.
 
 ## Proven / Tested / Trusted / Out of Scope
 
 - **Proven (HOST):** deterministic 60 Hz tick model and scenario/contract
   definitions produce repeatable per-user p50/p95/p99 latencies and
-  throughput for interactive + HTTP + background FS workloads; 23 legacy
-  three-value contracts plus the 8 per-form p95 ceilings in the forms
-  scenario enforce objective/baseline/ceiling (latency) and
-  objective/baseline/floor (throughput) with tolerance <=25%; the A2-2203
-  canonical `a2-perf-contracts-v1` table adds all 36 p50/p95/p99 x workload x
-  user cells with scorer-derived integer cycle ceilings on the default
-  scenario; fail-closed validation, canonical scorer reuse, scenario-bound
-  canonical attachment, and `SKIP` never counted as `PASS`; known-good and
-  known-bad model/sample self-tests (default and forms) are wired into
-  host-scripts.
+  throughput for interactive + HTTP + background FS workloads; 29 default
+  legacy three-value contracts (including per-user HTTP req/s and FS
+  entries/s floors for 1..4 users) plus the 8 per-form p95 ceilings in the
+  forms scenario (23 generic + 8 form contracts) enforce
+  objective/baseline/ceiling (latency) and objective/baseline/floor
+  (throughput) with tolerance <=25%; the A2-2203 canonical
+  `a2-perf-contracts-v1` table adds all 36 p50/p95/p99 x workload x user
+  cells with scorer-derived integer cycle ceilings on the default scenario;
+  fail-closed validation, canonical scorer reuse, scenario-bound canonical
+  attachment, and `SKIP` never counted as `PASS`; known-good and known-bad
+  model/sample self-tests (default and forms) are wired into host-scripts,
+  and both default host suites are gated in `scripts/test-trunk-ci.sh
+  --host-only`.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -362,10 +382,11 @@ outcome from a required check is counted as `PASS`.
   missing run, skipped run, skipped workload, missing interactive user,
   missing form) never PASS and canonical SKIP rows never PASS, form-flag/
   name/contract validation, form-tagged sample scoring, slow-form ceiling
-  failures, CLI exit codes 0/1/2/3, `--self-test` 27/27 default and 24/24
-  forms checks, AST stdlib-only import/no-network proof, twice deterministic
-  suites (35 tool tests + 81 canonical host checks),
-  host-scripts wiring, tmp-guards, diff-check.
+  failures, full 1..4-user threshold matrix and exact floor/ceiling boundary
+  pass/fail for every legacy contract, CLI exit codes 0/1/2/3, `--self-test`
+  27/27 default and 24/24 forms checks, AST stdlib-only import/no-network
+  proof, twice deterministic suites (36 tool tests + 81 canonical host
+  checks), host-scripts and trunk host-only wiring, tmp-guards, diff-check.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
