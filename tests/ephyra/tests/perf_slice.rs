@@ -139,6 +139,22 @@ fn perf_contracts_three_values_and_ratchet() {
             .find(|c| c["name"] == "dogfood:ls -al /").unwrap();
         w3["recorded_real_s"] = serde_json::json!(-1.0);
     })).is_err());
+    // A2-2254: recorded EMU evidence above the qualified baseline is
+    // rejected, and an XFAIL ratchet moves it with the baseline.
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        let w3 = v["contracts"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["name"] == "dogfood:ls -al /").unwrap();
+        let base = w3["baseline"].as_f64().unwrap();
+        w3["recorded_emu_s"] = serde_json::json!(base + 0.01);
+    })).is_err());
+    let w3_before = contracts.iter()
+        .find(|c| c.name == "dogfood:ls -al /").unwrap().clone();
+    let w3_cand = ((w3_before.objective + w3_before.baseline) / 2.0).floor();
+    let w3_applied = ratchet_perf_contract(&w3_before, w3_cand, true, true)
+        .expect("xfail ratchet").expect("applied xfail contract");
+    assert_eq!(w3_applied.baseline, w3_cand);
+    assert_eq!(w3_applied.recorded_emu_s, Some(w3_cand));
+    assert_eq!(w3_applied.recorded_real_s, w3_before.recorded_real_s);
     assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
         let du = v["contracts"].as_array_mut().unwrap().iter_mut()
             .find(|c| c["name"] == "dogfood:du /bin").unwrap();

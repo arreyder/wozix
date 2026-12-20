@@ -203,6 +203,20 @@ def measurements_from_scoreboard(path, contracts_doc, qualified_by, evidence):
             raise AutoRatchetError(str(exc))
         if real <= 0:
             raise AutoRatchetError("%s guest_real_s must be > 0" % name)
+        # A2-2254: never trust the recorded status string.  Recompute the
+        # verdict against the current contract so a stale or forged
+        # scoreboard cannot use XFAIL (or PASS) to conceal a measurement
+        # that deteriorated past the qualified baseline/ceiling.
+        contract = next(c for c in contracts_doc["contracts"]
+                        if c["name"] == name)
+        want_status = SCORER.latency_verdict(contract, row.get("rc"),
+                                             None, real)[0]
+        if row.get("status") != want_status:
+            raise AutoRatchetError(
+                "%s status %r is not the recomputed verdict %r for "
+                "guest_real_s=%r against baseline=%r ceiling=%r"
+                % (name, row.get("status"), want_status, real,
+                   contract["baseline"], contract["ceiling"]))
         by_name[name] = real
     missing = sorted(expected_set - set(by_name))
     if missing:

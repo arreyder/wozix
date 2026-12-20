@@ -140,11 +140,15 @@ def scoreboard_for(doc, *, du_real=100.0, status_overrides=None,
             continue
         if c["name"] == drop:
             continue
+        real = du_real if c["name"] == DU else c["baseline"]
+        # A2-2254: emit the scorer-recomputed verdict, as a real
+        # scoreboard would (e.g. ls -al / at baseline is XFAIL).
+        status = SCORER.latency_verdict(c, 0, None, real)[0]
         row = {
             "contract_name": c["name"],
             "rc": 0,
-            "status": status_overrides.get(c["name"], "PASS"),
-            "guest_real_s": du_real if c["name"] == DU else c["baseline"],
+            "status": status_overrides.get(c["name"], status),
+            "guest_real_s": real,
         }
         rows.append(row)
         if c["name"] == duplicate:
@@ -309,7 +313,7 @@ def main():
             SCORER.CONTRACTS_PATH = old_contracts
         st_out = buf.getvalue()
         ck(st_rc == 0
-           and "CONTRACT-TEST PASS (43 checks)" in st_out
+           and "CONTRACT-TEST PASS (45 checks)" in st_out
            and "158 mutations, 0 failures" in st_out
            and "os-dogfood-score: SELF-TEST PASS (" in st_out,
            "scorer legacy/fixture/contract self-tests pass on fully ratcheted "
@@ -675,6 +679,24 @@ def main():
         refuse_sb("wrong schema", mutate=lambda s: s.__setitem__(
             "perf_contract_schema", "old-v0"))
         refuse_sb("malformed scoreboard", raw="{broken")
+
+        def _w3row(s):
+            return next(r for r in s["latency"]
+                        if r["contract_name"] == W3)
+
+        def _forge_xfail_past_baseline(s):
+            r = _w3row(s)
+            r["guest_real_s"] = float(SCORER.find_contract(
+                STABLE, W3)["baseline"]) + 0.5
+            r["status"] = "XFAIL"
+        refuse_sb("forged XFAIL past baseline", mutate=_forge_xfail_past_baseline)
+
+        def _forge_pass_past_ceiling(s):
+            r = _w3row(s)
+            r["guest_real_s"] = float(SCORER.find_contract(
+                STABLE, W3)["ceiling"]) + 0.5
+            r["status"] = "PASS"
+        refuse_sb("forged PASS past ceiling", mutate=_forge_pass_past_ceiling)
 
         # ---- Final summary --------------------------------------------- --
     bad = sum(1 for ok, _ in checks if not ok)

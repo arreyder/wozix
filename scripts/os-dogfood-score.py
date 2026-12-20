@@ -286,6 +286,20 @@ def validate_contract_doc(doc):
                             errors.append('%s: %s must be > 0' % (where, field))
                     except ContractError as exc:
                         errors.append(str(exc))
+            # A2-2254: the recorded EMU measurement is the evidence behind
+            # the qualified baseline, so it may never exceed that baseline.
+            # (recorded_real_s is physical provenance from a different
+            # environment and is not bound by the EMU baseline.)
+            if 'recorded_emu_s' in c and 'baseline' in vals:
+                try:
+                    emu = _decimal(c['recorded_emu_s'],
+                                   '%s.recorded_emu_s' % where)
+                    if emu > vals['baseline']:
+                        errors.append('%s: recorded_emu_s %s exceeds '
+                                      'qualified baseline %s'
+                                      % (where, emu, vals['baseline']))
+                except ContractError as exc:
+                    errors.append(str(exc))
             if 'baseline' in vals and 'objective' in vals and vals['baseline'] <= vals['objective']:
                 errors.append('%s: xfail requires baseline > objective' % where)
         elif 'recorded_real_s' in c or 'recorded_emu_s' in c:
@@ -319,12 +333,29 @@ def validate_windows_binding(doc):
             if c.get('xfail_issue') != hook.get('issue'):
                 errors.append('%s: xfail issue %r != hook %r'
                               % (name, c.get('xfail_issue'), hook.get('issue')))
-            for field in ('recorded_real_s', 'recorded_emu_s'):
-                try:
-                    if _decimal(c.get(field), name + '.' + field) != _decimal(hook.get(field), name + '.' + field):
-                        errors.append('%s: %s mismatch with XFAIL_CEILINGS' % (name, field))
-                except ContractError as exc:
-                    errors.append(str(exc))
+            # recorded_real_s is static physical provenance and must match
+            # the hook; recorded_emu_s is checked against the live
+            # baseline below (A2-2254).
+            try:
+                if _decimal(c.get('recorded_real_s'),
+                            name + '.recorded_real_s') != _decimal(
+                                hook.get('recorded_real_s'),
+                                name + '.recorded_real_s'):
+                    errors.append('%s: recorded_real_s mismatch with '
+                                  'XFAIL_CEILINGS' % name)
+            except ContractError as exc:
+                errors.append(str(exc))
+            # A2-2254: after a qualified ratchet the live recorded_emu_s
+            # tracks the new baseline (see ratchet_contract); the static
+            # hook keeps the originally recorded value for provenance.
+            try:
+                if _decimal(c.get('recorded_emu_s'),
+                            name + '.recorded_emu_s') != _decimal(
+                                c.get('baseline'), name + '.baseline'):
+                    errors.append('%s: recorded_emu_s must equal live '
+                                  'qualified baseline' % name)
+            except ContractError as exc:
+                errors.append(str(exc))
         elif c.get('xfail_issue') is not None:
             errors.append('%s: xfail contract missing from XFAIL_CEILINGS' % name)
     dogfood_names = {c.get('name') for c in doc.get('contracts', [])
@@ -406,6 +437,11 @@ def ratchet_contract(doc, name, measured, *, qualified=False, apply=False,
     updated = copy.deepcopy(contract)
     updated['baseline'] = measured_val
     updated['ceiling'] = new_ceiling
+    # A2-2254: ratcheting an XFAIL contract moves its recorded EMU
+    # evidence with the baseline; recorded_real_s (physical provenance)
+    # is left unchanged.
+    if updated.get('xfail_issue') is not None:
+        updated['recorded_emu_s'] = measured_val
     if evidence:
         if not isinstance(evidence, str):
             raise ContractError('evidence must be a string')
@@ -1173,6 +1209,10 @@ def contract_self_test():
     ck(bad_contract(lambda c: c.__setitem__('recorded_emu_s', 0.0),
                     'dogfood:ls -al /'),
        'known-bad zero xfail recorded baseline is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('recorded_emu_s',
+                                            c['baseline'] + 0.01),
+                    'dogfood:ls -al /'),
+       'known-bad recorded_emu above qualified baseline is rejected (A2-2254)')
     d = copy.deepcopy(doc)
     d['contracts'].append(copy.deepcopy(find_contract(d, 'dogfood:du /bin')))
     ck(validate_contract_doc(d), 'known-bad duplicate contract name is rejected')
@@ -1233,6 +1273,23 @@ def contract_self_test():
         ck(refused and find_contract(d, 'du /bin')['ceiling'] == 110.0,
            'known-bad ratchet at/above baseline %s cannot move ceiling up'
            % measured)
+    # A2-2254: ratcheting the XFAIL contract moves recorded_emu_s with the
+    # baseline (recorded_real_s physical provenance stays), and the result
+    # still passes both validators including the windows/XFAIL binding.
+    d = ratchet_doc()
+    w3_before = copy.deepcopy(find_contract(d, 'dogfood:ls -al /'))
+    w3_measure = round(float(w3_before['baseline']) - 1.0, 2)
+    ratchet_contract(d, 'dogfood:ls -al /', w3_measure, qualified=True,
+                     apply=True, evidence='self-test')
+    w3_after = find_contract(d, 'dogfood:ls -al /')
+    ck(w3_after['baseline'] == w3_measure
+       and w3_after['recorded_emu_s'] == w3_measure
+       and w3_after['recorded_real_s'] == w3_before['recorded_real_s']
+       and w3_after['ceiling']
+       == compute_ceiling(w3_measure, w3_after['tolerance_pct'], 's')
+       and not validate_contract_doc(d)
+       and not validate_windows_binding(d),
+       'xfail ratchet moves recorded_emu with baseline, doc stays valid')
     d = ratchet_doc()
     rock_old = copy.deepcopy(find_contract(d, 'rock:perf-copyin-ram-600'))
     rock_res = ratchet_contract(d, 'rock:perf-copyin-ram-600', 8000,

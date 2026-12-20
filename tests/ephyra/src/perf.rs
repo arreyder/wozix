@@ -161,7 +161,16 @@ pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
             match (c.recorded_real_s, c.recorded_emu_s) {
                 (Some(real), Some(emu))
                     if real.is_finite() && real > 0.0
-                        && emu.is_finite() && emu > 0.0 => {}
+                        && emu.is_finite() && emu > 0.0 => {
+                    // A2-2254: recorded EMU evidence may never exceed the
+                    // qualified baseline it justifies (mirrors the Python
+                    // validator in scripts/os-dogfood-score.py).
+                    if emu > c.baseline {
+                        return Err(format!(
+                            "perf contract {} xfail recorded_emu_s {} exceeds qualified baseline {}",
+                            c.name, emu, c.baseline));
+                    }
+                }
                 _ => return Err(format!(
                     "perf contract {} xfail recorded baselines must be finite and > 0",
                     c.name)),
@@ -229,6 +238,11 @@ pub fn ratchet_perf_contract(
     let mut updated = contract.clone();
     updated.baseline = measured;
     updated.ceiling = new_ceiling;
+    // A2-2254: an XFAIL ratchet moves recorded EMU evidence with the
+    // baseline (mirrors ratchet_contract in the Python scorer).
+    if updated.xfail_issue.is_some() {
+        updated.recorded_emu_s = Some(measured);
+    }
     if !(updated.objective < updated.baseline && updated.baseline < updated.ceiling) {
         return Err("ratchet refused: three-value ordering would break".into());
     }
