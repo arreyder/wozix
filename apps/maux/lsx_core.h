@@ -82,7 +82,7 @@ int lsx_parse(int argc, char **argv, struct lsx_opts *out, int *first)
             case 'l': out->long_fmt = 1; break;
             case 'a': out->all = 1; break;
             case 'i': out->inode = 1; break;
-            case 'n': out->numeric = 1; break;
+            case 'n': out->numeric = 1; out->long_fmt = 1; break;  /* POSIX: -n implies -l */
             case 'd': out->dir_only = 1; break;
             case 'R': out->recursive = 1; break;
             /* -1 and -C are order-dependent: the last one wins, like the

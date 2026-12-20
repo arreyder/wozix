@@ -23,7 +23,7 @@
  *   -a  include dot entries (and . / ..)   -i  inode number ('?' when
  *       stat carries none — the SDK zeroes st_ino today)
  *   -d  list directories themselves        -R  recurse (depth < 4)
- *   -n  numeric uid/gid                    -1  one per line
+ *   -n  numeric uid/gid (implies -l)       -1  one per line
  *   -C  multi-column (column-major; the tty default without -l/-1)
  *
  * Entries are collected (cap LSX_MAX_ENTRIES), sorted by name, then

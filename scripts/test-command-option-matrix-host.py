@@ -43,12 +43,9 @@ HOST_ENV.pop("NO_COLOR", None)
 
 # Findings in guest code outside this HOST-only task's fix scope.
 KNOWN_GAPS = {
-    "ls -an": "lsx -n sets numeric uid/gid but does not imply -l (GNU/POSIX -n implies long format)",
-    # A2-2380: "du -a" removed -- du(1) gained -a in A2-2249 (du_core.h
-    # opts.all) and the dogfood gate expects rc=0 + tarin/a.txt content;
-    # the stale XFAIL record contradicted both.  check_du now asserts
-    # the per-file listing content directly.
-    "rgrep -E apple|cherry t": "literal-prefix prefilter drops non-leading ERE alternatives: rgrep -E 'apple|cherry' prints apple but misses cherry (existing rgrep-ere-alt spec exercises the same class)",
+    # A2-2670: "ls -an" (lsx -n now implies -l) and "rgrep -E apple|cherry t"
+    # (prefix prefilter disabled for '|' patterns) fixed and removed.
+    # A2-2380: "du -a" removed -- du(1) gained -a in A2-2249.
 }
 
 

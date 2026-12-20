@@ -2,7 +2,7 @@
 # A2-1928 — 4-Pillar Wozix OS Dogfood & Conformance Gate on the RC4 card.
 #
 #   scripts/test-os-dogfood.sh [--check-only DIR] [--image IMG] [--strict]
-#                              [--frames N] [--secs N] [--no-run] [--self-test]
+#                              [--frames N] [--secs N] [--no-run] [--self-test] [--emu]
 #
 # One bounded headless `-nothrottle` MAME boot of a *scratch copy* of the
 # RC4 workstation card (scoped container, 0 leftovers), then a HOST-side
@@ -15,6 +15,7 @@
 #   --check-only DIR   re-score a retained run at 0 MAME boots
 #   --strict           exit nonzero on any FAIL/SLOW/UNRUN (release gate)
 #   --no-run           stage only (0 boots); prints the boot command
+#   --emu              required for the live MAME boot (host-safe default)
 #   --self-test        HOST-only: run scorer known-good/known-bad fixtures
 #                      and the F10 script size checks (0 boots)
 #
@@ -44,6 +45,7 @@ STRICT=0
 NO_RUN=0
 SELF_TEST=0
 CHECK_ONLY=""
+EMU=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --check-only) CHECK_ONLY=$2; shift 2 ;;
@@ -51,9 +53,10 @@ while [ $# -gt 0 ]; do
         --strict) STRICT=1; shift ;;
         --no-run) NO_RUN=1; shift ;;
         --self-test) SELF_TEST=1; shift ;;
+        --emu) EMU=1; shift ;;
         --frames) FRAMES=$2; shift 2 ;;
         --secs) SECS=$2; shift 2 ;;
-        *) echo "usage: $0 [--check-only DIR] [--image IMG] [--strict] [--no-run] [--self-test] [--frames N] [--secs N]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--check-only DIR] [--image IMG] [--strict] [--no-run] [--self-test] [--emu] [--frames N] [--secs N]" >&2; exit 2 ;;
     esac
 done
 MAME_RUNS=0
@@ -237,13 +240,15 @@ if [ -z "$CHECK_ONLY" ]; then
         say "      -f $FRAMES -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=5400 -e A2_POST_FRAMES=4000 -k \"\$(cat $(rel "$OUT/keys.txt"))\""
         exit 0
     fi
+    if ((!EMU)); then
+        echo "test-os-dogfood: the MAME boot needs --emu (or use --no-run/--check-only/--self-test)" >&2
+        exit 2
+    fi
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     say "== run: 1 boot (container $CONTAINER, frames $FRAMES, secs $SECS) =="
-    if [[ ${A2_EMU_DIRECT:-0} != 1 ]] && command -v docker >/dev/null 2>&1; then
-        [ -z "$(docker ps -a --format '{{.Names}}' | grep -x "$CONTAINER" || true)" ] || docker rm -f "$CONTAINER" >/dev/null 2>&1
-    fi
+    docker_cleanup
     MAME_RUNS=1
     scripts/emu-run.sh -n "$CONTAINER" -i "$STAGED" -o "$OUT/boot/run" -p target -d apple2ee \
         -f "$FRAMES" -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=5400 -e A2_POST_FRAMES=4000 \

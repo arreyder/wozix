@@ -48,6 +48,8 @@ fn dmf_files() -> Vec<crate::pin_tree::PinFile<'static>> {
         PinFile { rel: "sdk/maux/include/tinyfmt.h", sha: "67f39804f29ff8fe72afd887e5c1a6598cd5f29c1ccdabe6a9bf02990730bc1a" },
         PinFile { rel: "apps/maux/rc_conf.h", sha: "3f660ab56d61289c89363d569f9f09ee8162a8283ab015881c103209d10ce5b0" },
         PinFile { rel: "apps/maux/fsck.c", sha: "04e12ed8b7befa836fd61d26b91627024c8b882f36bef5917b979564af641bfb" },
+        // A2-2670: cmd_fsck() is extracted from service.c at run time.
+        PinFile { rel: "apps/maux/service.c", sha: "52adcf0907150b62eb981aad350d52397f756613e34981e02d128c01e2a2b9fb" },
     ]
 }
 fn dmf_cands() -> Vec<PathBuf> {

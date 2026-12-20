@@ -208,7 +208,7 @@ fn build_exe(mode: AmnMut) -> Result<PathBuf, String> {
         .arg("./cmd/a2minix")
         .current_dir(&dir)
         .env("GOCACHE", dir.join("gocache"))
-        .env("GOFLAGS", "-mod=mod")
+        .env("GOFLAGS", "-mod=mod -buildvcs=false")
         .env("GOPROXY", "off")
         .env("GOTOOLCHAIN", "local")
         .output()

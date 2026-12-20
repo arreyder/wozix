@@ -128,10 +128,17 @@ static int fixed_match(const char *line, const char *pat, unsigned plen)
  * literal chars (a leading '^' anchor is skipped) up to the first
  * metacharacter or optionally-quantified char ('*'/'?'/'{0' after a
  * char makes that char non-guaranteed, so stop before it).  Any match
- * of the pattern contains this prefix as a substring. */
+ * of the pattern contains this prefix as a substring.
+ * A2-2670: any '|' (ERE alternation or BRE "\|") means a match need not
+ * contain the leading branch's text, so no prefix is guaranteed. */
 static void build_prefix(int idx, const char *pat, int icase_pat)
 {
     unsigned j = 0, k = 0;
+    if (strchr(pat, '|')) {
+        pref[idx][0] = 0;
+        pref_len[idx] = 0;
+        return;
+    }
     if (pat[0] == '^')
         j = 1;
     while (pat[j] && k < sizeof pref[idx] - 1) {

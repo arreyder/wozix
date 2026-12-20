@@ -46,6 +46,13 @@ fn pkg_files() -> Vec<crate::pin_tree::PinFile<'static>> {
     use crate::pin_tree::PinFile;
     vec![
         PinFile { rel: "apps/maux/pkg.c", sha: "6461fff32ed1ddcd230cd9954f4e07158cbfc1f524a76399fb5b55ca8ba1632b" },
+        // A2-2670: pkg.c's local includes, so the forced git-object
+        // fallback (CI) materializes a compilable tree.
+        PinFile { rel: "apps/maux/lanfmt.h", sha: "9c5d189b3ba6e2d7bc0eea8a7234bf644213a84bc72d6229374ed1709c9f5636" },
+        PinFile { rel: "apps/maux/ksockcli.h", sha: "c97b670d1df9cc5958d41af94472f812a3103253dffd8001823d8bfd69e0436f" },
+        PinFile { rel: "os/maux/netd/netd_ipc.h", sha: "bdcd1b53301cd8460bab2062f540116bcd3c5eede7a07a66c8ea3c7845da5d02" },
+        PinFile { rel: "os/maux/netd/ipv4_core.h", sha: "6dc1a6fe7dc209775ca4fe669e6126c4355212a0053abd25d6db5c0e5f7e6436" },
+        PinFile { rel: "os/maux/netd/vjhc.h", sha: "155885dd3d55553912b98f5c608c19225ee7ecdc97593f820bfd2d769f171ee7" },
     ]
 }
 pub fn pkg_tree() -> Result<PathBuf, String> {
