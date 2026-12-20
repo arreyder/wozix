@@ -843,7 +843,11 @@ static void w5_command(int n, uint8_t cmd)
             w5_net0_send(out1, len);
         s->tx_sent = end;
         s->sends++;
-        s->ack_at = cycles + (s->http ? s->http->ack : s->dport == 3 ? 300000 : 200);
+        /* A UDP send with no wire under it (no host socket, no peer/client/http
+         * transport, not the port-7 loopback) never completes: on hardware the
+         * W5100 stalls in ARP and the guest sees no SEND_OK (A2-2168). */
+        if (!(udp && !net1 && !net0 && !s->peer && !s->http && !s->client && s->dport != 7))
+            s->ack_at = cycles + (s->http ? s->http->ack : s->dport == 3 ? 300000 : 200);
         break;
     }
     case 0x40:                                          /* RECV */
@@ -1371,13 +1375,15 @@ static bool slot_dev(uint16_t a, bool writing, uint8_t v, uint8_t *out)
         case 5: if (writing) w5_ar0 = v; else *out = w5_ar0; break;
         case 6: if (writing) w5_ar1 = v; else *out = w5_ar1; break;
         default:                            /* IDM_DR, the data port, auto-increment on MR bit 1 */
-            if ((w5_net || net_fd >= 0 || net1_fd >= 0) && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 1)
-                w5_command((at >> 8) - 4, v);   /* accepted at once: CR reads 0 */
-            else if ((w5_net || net_fd >= 0 || net1_fd >= 0) && at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 2)
-                w5_mem[at] &= (uint8_t)~v;      /* Sn_IR: a 1 clears */
+            if (at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 1)
+                w5_command((at >> 8) - 4, v);   /* accepted at once: CR reads 0; the chip
+                                                   is here (slot == w5_slot), wire or not */
+            else if (at >= 0x400 && at < 0x800 && writing && (at & 0xFF) == 2)
+                w5_mem[at] &= (uint8_t)~v;      /* Sn_IR: a 1 clears (not a plain store:
+                                                   the guest clears SEND_OK before each SEND) */
             else if (writing) {
                 w5_mem[at] = v;
-                if ((w5_net || net_fd >= 0 || net1_fd >= 0) && at >= 0x400 && at < 0x800 &&
+                if (at >= 0x400 && at < 0x800 &&
                     ((at & 0xFF) == 0x29 || (at & 0xFF) == 0x25))
                     w5_sizes((at >> 8) - 4);
             } else {
