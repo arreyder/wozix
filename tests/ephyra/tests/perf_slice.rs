@@ -320,6 +320,15 @@ fn perf_contracts_three_values_and_ratchet() {
             .find(|c| c["name"] == "dogfood:du /bin").unwrap();
         du["recorded_emu_s"] = serde_json::json!(110.5);
     })).is_err());
+    // A2-2494: a raised du baseline with a consistent 130 s ceiling is
+    // rejected by the Rust validator too (mirrors Python), even though
+    // 130.0 == 118.18 * 1.10 is a consistent baseline + tolerance.
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        let du = v["contracts"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["name"] == "dogfood:du /bin").unwrap();
+        du["baseline"] = serde_json::json!(118.18);
+        du["ceiling"] = serde_json::json!(130.0);
+    })).is_err());
     assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
         let rock = v["contracts"].as_array_mut().unwrap().iter_mut()
             .find(|c| c["name"] == "rock:perf-copyin-ram-600").unwrap();
