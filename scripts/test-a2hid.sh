@@ -141,6 +141,8 @@ python3 -B tools/test-a2hid.py || rc=1
 # Golden-vector protocol suite (hardcoded frames, fake serial only).
 python3 -B tools/test-a2hid-protocol.py || rc=1
 python3 -B tools/test-a2hid-hardening.py || rc=1
+# A2-2418 probed regression edges (pure host).
+python3 -B tools/test-a2hid-regressions.py || rc=1
 # Byte-identical determinism: dry-run output twice must match exactly.
 python3 -B tools/a2hid.py --dry-run "Deterministic-123!" --key ctrl-c --key up > "$TMPD/one.txt" || rc=1
 python3 -B tools/a2hid.py --dry-run "Deterministic-123!" --key ctrl-c --key up > "$TMPD/two.txt" || rc=1
