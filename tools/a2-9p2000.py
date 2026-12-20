@@ -37,6 +37,7 @@ __all__ = [
     "InMemoryServer", "LoopbackClient", "serve_tcp_loopback",
     "MESSAGES", "NOTAG", "NOFID", "QTDIR", "QTFILE",
     "MIN_MSIZE", "MAX_MSG", "MAXWELEM", "MAX_FILE_SIZE",
+    "MAX_READ_BYTES",
 ]
 
 NOTAG = 0xFFFF
@@ -60,6 +61,7 @@ BY_TYPE = {v: k for k, v in MESSAGES.items()}
 # open modes (low 2 bits access; OTRUNC=0x10, ORCLOSE=0x40)
 OREAD, OWRITE, ORDWR, OEXEC = 0, 1, 2, 3
 OTRUNC, ORCLOSE = 0x10, 0x40
+_ALLOWED_OPEN_MODE = 0x03 | OTRUNC | ORCLOSE
 
 DMDIR = 0x80000000
 DMAPPEND = 0x40000000
@@ -76,6 +78,8 @@ MAXWELEM = 16
 # this size, so one msize-bounded frame cannot force a multi-GiB
 # zero-fill allocation from a large offset.
 MAX_FILE_SIZE = 1 << 28
+# Bounded aggregate loopback reads in LoopbackClient.read_all().
+MAX_READ_BYTES = 1 << 20
 
 
 class NinePError(Exception):
@@ -114,9 +118,12 @@ class Qid:
 
     @staticmethod
     def unpack(buf: bytes, off: int) -> tuple["Qid", int]:
-        if off + 13 > len(buf):
+        if not isinstance(buf, (bytes, bytearray, memoryview)):
+            raise ProtocolError("qid buffer must be bytes-like")
+        if (isinstance(off, bool) or not isinstance(off, int) or off < 0
+                or off + 13 > len(buf)):
             raise ProtocolError("truncated qid")
-        qtype, vers, path = struct.unpack_from("<BIQ", buf, off)
+        qtype, vers, path = struct.unpack_from("<BIQ", bytes(buf), off)
         return Qid(vers, path, qtype), off + 13
 
     @property
@@ -124,8 +131,27 @@ class Qid:
         return bool(self.qtype & QTDIR)
 
 
+def _check_qid(value, label="qid"):
+    if not isinstance(value, Qid):
+        raise ProtocolError(f"{label} must be a Qid, got {type(value).__name__}")
+    return value
+
+
+def _check_bytes(value, label):
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        raise ProtocolError(
+            f"{label} must be bytes-like, got {type(value).__name__}")
+    return bytes(value)
+
+
 def pack_str(s: str | bytes) -> bytes:
-    b = s.encode("utf-8", "surrogateescape") if isinstance(s, str) else bytes(s)
+    if isinstance(s, str):
+        b = s.encode("utf-8", "surrogateescape")
+    elif isinstance(s, (bytes, bytearray, memoryview)):
+        b = bytes(s)
+    else:
+        raise ProtocolError(
+            f"string must be str or bytes-like, got {type(s).__name__}")
     if len(b) > 0xFFFF:
         raise ProtocolError("string too long")
     return struct.pack("<H", len(b)) + b
@@ -158,7 +184,7 @@ class Stat:
     def pack(self) -> bytes:
         body = struct.pack("<HI", _check_uint(self.type_, 16, "stat type"),
                            _check_uint(self.dev, 32, "stat dev"))
-        body += self.qid.pack()
+        body += _check_qid(self.qid, "stat qid").pack()
         body += struct.pack("<IIIQ", _check_uint(self.mode, 32, "stat mode"),
                             _check_uint(self.atime, 32, "stat atime"),
                             _check_uint(self.mtime, 32, "stat mtime"),
@@ -170,27 +196,45 @@ class Stat:
 
     @staticmethod
     def unpack(buf: bytes, off: int) -> tuple["Stat", int]:
-        if off + 2 > len(buf):
+        if not isinstance(buf, (bytes, bytearray, memoryview)):
+            raise ProtocolError("stat buffer must be bytes-like")
+        if (isinstance(off, bool) or not isinstance(off, int) or off < 0
+                or off + 2 > len(buf)):
             raise ProtocolError("truncated stat size")
-        (sz,) = struct.unpack_from("<H", buf, off)
+        raw = bytes(buf)
+        (sz,) = struct.unpack_from("<H", raw, off)
         end = off + 2 + sz
-        if end > len(buf):
+        if end > len(raw):
             raise ProtocolError("truncated stat")
-        p = off + 2
-        type_, dev = struct.unpack_from("<HI", buf, p); p += 6
-        qid, p = Qid.unpack(buf, p)
-        mode, atime, mtime, length = struct.unpack_from("<IIIQ", buf, p); p += 20
-        name, p = _get_str(buf, p)
-        uid, p = _get_str(buf, p)
-        gid, p = _get_str(buf, p)
-        muid, p = _get_str(buf, p)
-        if p != end:
-            raise ProtocolError(f"stat size mismatch: consumed {p-off} of {end-off}")
+        body = raw[off + 2:end]
+        if len(body) < 6:
+            raise ProtocolError("truncated stat")
+        type_, dev = struct.unpack_from("<HI", body, 0)
+        p = 6
+        qid, p = Qid.unpack(body, p)
+        if p + 20 > len(body):
+            raise ProtocolError("truncated stat")
+        mode, atime, mtime, length = struct.unpack_from("<IIIQ", body, p)
+        p += 20
+        name, p = _get_str(body, p)
+        uid, p = _get_str(body, p)
+        gid, p = _get_str(body, p)
+        muid, p = _get_str(body, p)
+        if p != len(body):
+            raise ProtocolError(
+                f"stat size mismatch: consumed {p + 2} of {end - off}")
         return Stat(type_, dev, qid, mode, atime, mtime, length, name, uid, gid, muid), end
 
 
 def pack_qid(q: Qid) -> bytes:
-    return q.pack()
+    return _check_qid(q).pack()
+
+
+def pack_stat(stat: Stat) -> bytes:
+    if not isinstance(stat, Stat):
+        raise ProtocolError(
+            f"stat must be a Stat, got {type(stat).__name__}")
+    return stat.pack()
 
 
 @dataclass
@@ -208,65 +252,86 @@ class Message:
 
 def encode_message(type_name: str, tag: int, **kw) -> bytes:
     """Encode a message. Keyword args are per-type (see decode)."""
-    if type_name not in MESSAGES:
+    if not isinstance(type_name, str) or type_name not in MESSAGES:
         raise ProtocolError(f"unknown message type {type_name}")
     _check_uint(tag, 16, "tag")
     tid = MESSAGES[type_name]
+
+    def req(name):
+        if name not in kw:
+            raise ProtocolError(f"{type_name} missing field {name}")
+        return kw[name]
+
     p = b""
     u32 = lambda v: struct.pack("<I", _check_uint(v, 32, "u32 field"))
     u64 = lambda v: struct.pack("<Q", _check_uint(v, 64, "u64 field"))
     if type_name in ("Tversion", "Rversion"):
-        p = u32(kw["msize"]) + pack_str(kw["version"])
+        p = u32(req("msize")) + pack_str(req("version"))
     elif type_name == "Tauth":
-        p = u32(kw["afid"]) + pack_str(kw["uname"]) + pack_str(kw["aname"])
+        p = u32(req("afid")) + pack_str(req("uname")) + pack_str(req("aname"))
     elif type_name == "Rauth":
-        p = kw["aqid"].pack()
+        p = _check_qid(req("aqid"), "aqid").pack()
     elif type_name == "Tattach":
-        p = u32(kw["fid"]) + u32(kw.get("afid", NOFID)) + pack_str(kw["uname"]) + pack_str(kw["aname"])
+        p = (u32(req("fid")) + u32(kw.get("afid", NOFID))
+             + pack_str(req("uname")) + pack_str(req("aname")))
     elif type_name == "Rattach":
-        p = kw["qid"].pack()
+        p = _check_qid(req("qid")).pack()
     elif type_name in ("Rerror", "Terror"):
-        p = pack_str(kw["ename"])
+        p = pack_str(req("ename"))
     elif type_name == "Tflush":
-        p = struct.pack("<H", _check_uint(kw["oldtag"], 16, "oldtag"))
+        p = struct.pack("<H", _check_uint(req("oldtag"), 16, "oldtag"))
     elif type_name == "Rflush":
         p = b""
     elif type_name == "Twalk":
         names = kw.get("wnames", [])
+        if not isinstance(names, (list, tuple)):
+            raise ProtocolError(
+                f"Twalk wnames must be a list or tuple, got {type(names).__name__}")
         if len(names) > MAXWELEM:
             raise ProtocolError(f"Twalk nwname {len(names)} exceeds {MAXWELEM}")
-        p = u32(kw["fid"]) + u32(kw["newfid"]) + struct.pack("<H", len(names))
+        p = u32(req("fid")) + u32(req("newfid")) + struct.pack("<H", len(names))
         for n in names:
             p += pack_str(n)
     elif type_name == "Rwalk":
         qids = kw.get("wqlids", [])
+        if not isinstance(qids, (list, tuple)):
+            raise ProtocolError(
+                f"Rwalk wqlids must be a list or tuple, got {type(qids).__name__}")
         if len(qids) > MAXWELEM:
             raise ProtocolError(f"Rwalk nwqid {len(qids)} exceeds {MAXWELEM}")
-        p = struct.pack("<H", len(qids)) + b"".join(q.pack() for q in qids)
+        p = struct.pack("<H", len(qids)) + b"".join(
+            _check_qid(q, "Rwalk qid").pack() for q in qids)
     elif type_name == "Topen":
-        p = u32(kw["fid"]) + bytes([_check_uint(kw["mode"], 8, "open mode")])
+        p = u32(req("fid")) + bytes([_check_uint(req("mode"), 8, "open mode")])
     elif type_name in ("Ropen", "Rcreate"):
-        p = kw["qid"].pack() + u32(kw["iounit"])
+        p = _check_qid(req("qid")).pack() + u32(req("iounit"))
     elif type_name == "Tcreate":
-        p = u32(kw["fid"]) + pack_str(kw["name"]) + u32(kw["perm"]) + bytes([_check_uint(kw["mode"], 8, "create mode")])
+        p = (u32(req("fid")) + pack_str(req("name")) + u32(req("perm"))
+             + bytes([_check_uint(req("mode"), 8, "create mode")]))
     elif type_name == "Tread":
-        p = u32(kw["fid"]) + u64(kw["offset"]) + u32(kw["count"])
+        p = u32(req("fid")) + u64(req("offset")) + u32(req("count"))
     elif type_name == "Rread":
-        data = bytes(kw["data"])
+        data = _check_bytes(req("data"), "Rread data")
+        if len(data) > MAX_MSG - 11:
+            raise ProtocolError(
+                f"message size {11 + len(data)} exceeds MAX_MSG {MAX_MSG}")
         p = u32(len(data)) + data
     elif type_name == "Twrite":
-        data = bytes(kw["data"])
-        p = u32(kw["fid"]) + u64(kw["offset"]) + u32(len(data)) + data
+        data = _check_bytes(req("data"), "Twrite data")
+        if len(data) > MAX_MSG - 23:
+            raise ProtocolError(
+                f"message size {23 + len(data)} exceeds MAX_MSG {MAX_MSG}")
+        p = u32(req("fid")) + u64(req("offset")) + u32(len(data)) + data
     elif type_name == "Rwrite":
-        p = u32(kw["count"])
+        p = u32(req("count"))
     elif type_name in ("Tclunk", "Tremove", "Tstat"):
-        p = u32(kw["fid"])
+        p = u32(req("fid"))
     elif type_name in ("Rclunk", "Rremove", "Rwstat"):
         p = b""
     elif type_name == "Rstat":
-        p = kw["stat"].pack()
+        p = pack_stat(req("stat"))
     elif type_name == "Twstat":
-        p = u32(kw["fid"]) + kw["stat"].pack()
+        p = u32(req("fid")) + pack_stat(req("stat"))
     else:
         raise ProtocolError(f"unknown message type {type_name}")
     total = 4 + 1 + 2 + len(p)
@@ -281,6 +346,10 @@ def _need(buf: bytes, off: int, n: int) -> None:
 
 
 def decode_message(raw: bytes) -> Message:
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ProtocolError(
+            f"message must be bytes-like, got {type(raw).__name__}")
+    raw = bytes(raw)
     if len(raw) < 7:
         raise ProtocolError("message shorter than size+type+tag")
     size, tid, tag = struct.unpack_from("<IBH", raw, 0)
@@ -502,10 +571,17 @@ class InMemoryServer:
             return reply
 
     def _fid(self, fid: int) -> _Fid:
+        if fid == NOFID:
+            raise NinePError("invalid fid")
         f = self.fids.get(fid)
         if f is None:
             raise NinePError("fid not found")
         return f
+
+    @staticmethod
+    def _check_open_mode(mode: int) -> None:
+        if mode & ~_ALLOWED_OPEN_MODE:
+            raise NinePError("invalid open mode")
 
     def _dispatch(self, m: Message) -> bytes:
         t, f = m.type_name, m.fields
@@ -521,6 +597,10 @@ class InMemoryServer:
             self.msize = min(self.msize, f["msize"], MAX_MSG)
             return encode_message("Rversion", m.tag, msize=self.msize, version="9P2000")
         if t == "Tattach":
+            if f["fid"] == NOFID:
+                raise NinePError("invalid fid")
+            if f["afid"] != NOFID:
+                raise NinePError("authentication not required")
             if f["fid"] in self.fids:
                 raise NinePError("fid already in use")
             self.fids[f["fid"]] = _Fid(self.root)
@@ -537,18 +617,19 @@ class InMemoryServer:
             fo = self._fid(f["fid"])
             if fo.mode is None:
                 raise NinePError("fid not open")
+            off = f["offset"]
+            if off > 0xFFFFFFFF:
+                raise NinePError("file offset out of range")
             if fo.node.is_dir:
                 names = sorted(fo.node.children)
                 blob = b"".join(
                     _Dirent(fo.node.children[n]).pack() for n in names)
                 # Directory reads are offset-based over the packed blob.
-                off = f["offset"]
                 cnt = min(f["count"], max(0, self.msize - 11))
                 data = blob[off:off + cnt] if off < len(blob) else b""
                 return encode_message("Rread", m.tag, data=data)
             if (fo.mode & 3) == OWRITE:
                 raise NinePError("permission denied")
-            off = f["offset"]
             cnt = min(f["count"], max(0, self.msize - 11))
             data = bytes(fo.node.data[off:off + cnt])
             return encode_message("Rread", m.tag, data=data)
@@ -577,16 +658,26 @@ class InMemoryServer:
             # directory: open(5) makes remove-on-close of a directory illegal.
             if (fo.mode is not None and (fo.mode & ORCLOSE)
                     and fo.node is not self.root and not fo.node.is_dir):
-                fo.node.parent.children.pop(fo.node.name, None)
+                parent = fo.node.parent
+                if parent is not None and parent.children.get(fo.node.name) is fo.node:
+                    del parent.children[fo.node.name]
             del self.fids[f["fid"]]
             return encode_message("Rclunk", m.tag)
         if t == "Tremove":
             fo = self._fid(f["fid"])
-            node = fo.node
-            if node is self.root:
-                raise NinePError("cannot remove root")
-            node.parent.children.pop(node.name, None)
-            del self.fids[f["fid"]]
+            try:
+                node = fo.node
+                if node is self.root:
+                    raise NinePError("cannot remove root")
+                parent = node.parent
+                if parent is None or parent.children.get(node.name) is not node:
+                    raise NinePError("file not found")
+                if node.is_dir and node.children:
+                    raise NinePError("directory not empty")
+                del parent.children[node.name]
+            finally:
+                # remove(5): Tremove clunks fid even when the remove fails.
+                self.fids.pop(f["fid"], None)
             return encode_message("Rremove", m.tag)
         if t == "Tstat":
             fo = self._fid(f["fid"])
@@ -600,7 +691,8 @@ class InMemoryServer:
                     del cur[st.length:]
                 fo.node.data = cur
             if st.mode != 0xFFFFFFFF:
-                fo.node.mode = st.mode
+                fo.node.mode = ((st.mode & 0o7777)
+                                | (DMDIR if fo.node.is_dir else 0))
             fo.node.mtime = int(time.time())
             return encode_message("Rwstat", m.tag)
         if t == "Tflush":
@@ -610,6 +702,8 @@ class InMemoryServer:
     def _walk(self, m: Message) -> bytes:
         f = m.fields
         src = self._fid(f["fid"])
+        if f["newfid"] == NOFID:
+            raise NinePError("invalid fid")
         if f["newfid"] != f["fid"] and f["newfid"] in self.fids:
             raise NinePError("fid already in use")
         node = src.node
@@ -645,6 +739,7 @@ class InMemoryServer:
         fo = self._fid(f["fid"])
         if fo.mode is not None:
             raise NinePError("fid already open")
+        self._check_open_mode(f["mode"])
         access = f["mode"] & 3
         if fo.node.is_dir and access in (OWRITE, ORDWR):
             raise NinePError("permission denied")  # illegal to write a directory (open(5))
@@ -660,6 +755,9 @@ class InMemoryServer:
     def _create(self, m: Message) -> bytes:
         f = m.fields
         fo = self._fid(f["fid"])
+        if fo.mode is not None:
+            raise NinePError("fid already open")
+        self._check_open_mode(f["mode"])
         if not fo.node.is_dir:
             raise NinePError("not a directory")
         name = f["name"]
@@ -694,6 +792,22 @@ def _expected_reply(type_name: str) -> str:
         return "R" + type_name[1:]
     return type_name
 
+
+def _check_read_chunk(chunk):
+    if (isinstance(chunk, bool) or not isinstance(chunk, int)
+            or not 1 <= chunk <= MAX_MSG):
+        raise ProtocolError(f"chunk must be 1..{MAX_MSG}, got {chunk!r}")
+    return chunk
+
+
+def _check_max_read_bytes(max_bytes):
+    if (isinstance(max_bytes, bool) or not isinstance(max_bytes, int)
+            or not 1 <= max_bytes <= MAX_READ_BYTES):
+        raise ProtocolError(
+            f"max_bytes must be 1..{MAX_READ_BYTES}, got {max_bytes!r}")
+    return max_bytes
+
+
 class LoopbackClient:
     """Client speaking to an InMemoryServer in-process (or via a
     `send_raw(bytes)->bytes` transport callable)."""
@@ -707,6 +821,8 @@ class LoopbackClient:
             if server is None:
                 raise ValueError("need server or transport")
             transport = server.handle
+        elif not callable(transport):
+            raise ValueError("transport must be callable")
         self._transport = transport
         self.msize = msize
         self._tag = 1
@@ -721,6 +837,9 @@ class LoopbackClient:
         reply_raw = self._transport(raw)
         if reply_raw is None:
             raise NinePError("no reply (bad frame)")
+        if not isinstance(reply_raw, (bytes, bytearray, memoryview)):
+            raise ProtocolError(
+                f"reply must be bytes-like, got {type(reply_raw).__name__}")
         if len(reply_raw) > self.msize:
             raise ProtocolError(
                 f"reply size {len(reply_raw)} exceeds msize {self.msize}")
@@ -754,7 +873,12 @@ class LoopbackClient:
         return m.fields["qid"]
 
     def walk(self, fid: int, newfid: int, names: list[str]) -> list[Qid]:
-        names = list(names)
+        if isinstance(names, (str, bytes, bytearray, memoryview)):
+            raise ProtocolError("Twalk wnames must be a sequence of names")
+        try:
+            names = list(names)
+        except TypeError as exc:
+            raise ProtocolError("Twalk wnames must be a sequence of names") from exc
         m = self._call("Twalk", fid=fid, newfid=newfid, wnames=names)
         qids = m.fields["wqlids"]
         if len(qids) > len(names):
@@ -772,19 +896,35 @@ class LoopbackClient:
 
     def read(self, fid: int, offset: int, count: int) -> bytes:
         m = self._call("Tread", fid=fid, offset=offset, count=count)
-        return m.fields["data"]
+        data = m.fields["data"]
+        if len(data) > count:
+            raise ProtocolError(
+                f"Rread data {len(data)} exceeds requested {count}")
+        return data
 
-    def read_all(self, fid: int, chunk: int = 8192) -> bytes:
+    def read_all(self, fid: int, chunk: int = 8192,
+                 max_bytes: int = MAX_READ_BYTES) -> bytes:
+        chunk = _check_read_chunk(chunk)
+        max_bytes = _check_max_read_bytes(max_bytes)
         out = bytearray(); off = 0
         while True:
-            data = self.read(fid, off, chunk)
+            remaining = max_bytes - len(out)
+            want = min(chunk, remaining + 1)
+            data = self.read(fid, off, want)
             if not data:
                 return bytes(out)
+            if len(out) + len(data) > max_bytes:
+                raise ProtocolError(f"read exceeds max_bytes {max_bytes}")
             out += data; off += len(data)
 
     def write(self, fid: int, offset: int, data: bytes) -> int:
+        data = _check_bytes(data, "Twrite data")
         m = self._call("Twrite", fid=fid, offset=offset, data=data)
-        return m.fields["count"]
+        count = m.fields["count"]
+        if count > len(data):
+            raise ProtocolError(
+                f"Rwrite count {count} exceeds {len(data)}")
+        return count
 
     def clunk(self, fid: int) -> None:
         self._call("Tclunk", fid=fid)
@@ -810,20 +950,48 @@ def _read_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+def _validate_loopback_host(host):
+    import ipaddress
+    if not isinstance(host, str) or not host:
+        raise ValueError(f"refusing non-loopback host {host!r}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise ValueError(f"refusing non-loopback host {host!r}") from exc
+    if not ip.is_loopback:
+        raise ValueError(f"refusing non-loopback host {host!r}")
+    if ip.version != 4:
+        raise ValueError(f"refusing non-IPv4 loopback host {host!r}")
+    return host
+
+
+def _validate_port(port, allow_zero=False):
+    low = 0 if allow_zero else 1
+    if (isinstance(port, bool) or not isinstance(port, int)
+            or not low <= port <= 65535):
+        raise ValueError(f"port must be {low}..65535, got {port!r}")
+    return port
+
+
 def serve_tcp_loopback(server: InMemoryServer, host: str = "127.0.0.1",
                        port: int = 0, ready=None):
     """Serve `server` on a loopback TCP socket until `ready` Event is set
     via shutdown. Returns (thread, bound_port, stop_event). Loopback only:
     refuses non-loopback hosts."""
-    import ipaddress
-    if not ipaddress.ip_address(host).is_loopback:
-        raise ValueError(f"refusing non-loopback host {host!r}")
+    _validate_loopback_host(host)
+    _validate_port(port, allow_zero=True)
+    if ready is not None and not hasattr(ready, "is_set"):
+        raise ValueError("ready must be a threading.Event-like object")
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((host, port))
-    srv.listen(4)
-    srv.settimeout(0.2)
-    bound = srv.getsockname()[1]
+    try:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, port))
+        srv.listen(4)
+        srv.settimeout(0.2)
+        bound = srv.getsockname()[1]
+    except BaseException:
+        srv.close()
+        raise
     stop = ready if ready is not None else threading.Event()
 
     def run():
@@ -860,9 +1028,8 @@ def serve_tcp_loopback(server: InMemoryServer, host: str = "127.0.0.1",
 
 def tcp_transport(host: str, port: int):
     """Return a send_raw transport over a loopback TCP connection."""
-    import ipaddress
-    if not ipaddress.ip_address(host).is_loopback:
-        raise ValueError(f"refusing non-loopback host {host!r}")
+    _validate_loopback_host(host)
+    _validate_port(port, allow_zero=False)
     sock = socket.create_connection((host, port), timeout=5)
 
     def send_raw(raw: bytes) -> bytes | None:

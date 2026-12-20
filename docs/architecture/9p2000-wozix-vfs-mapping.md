@@ -117,6 +117,11 @@ The host `InMemoryServer` is the behavioral oracle for these translations.
   and deliberately preserves directories (host test A2-2102).
 - **Rename:** `VFS_RENAME` is same-directory only; cross-directory 9P rename
   must be refused or implemented as link+unlink later.
+- **Host bounds (A2-2335):** the host `InMemoryServer` rejects reads at
+  offsets above 32 bits, non-`NOFID` attach auth fids, reserved open-mode
+  bits, non-empty directory removal, and root removal; `Tremove` always
+  clunks its fid, `ORCLOSE`/`Tremove` never unlink a replacement node by
+  name, and `LoopbackClient.read_all` is capped by `MAX_READ_BYTES` (1 MiB).
 - **Out of scope:** guest syscalls/code, transport bundle, authentication,
   9P2000.u extensions, concurrent multi-client fid isolation, and physical
   card/volume changes. The host codec remains the test oracle and no guest
