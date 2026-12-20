@@ -734,6 +734,19 @@ def parse_time_field(text, field):
     return values
 
 
+def _finite_nonneg_real(value):
+    """Convert finite non-negative int/float to float, rejecting overflow."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
 def latency_verdict(contract, rc, wall, real):
     """Return (status, objective_met, reason) for one Pillar 4 row.
 
@@ -745,26 +758,31 @@ def latency_verdict(contract, rc, wall, real):
         return 'UNRUN', None, 'no measurement'
     if rc != 0 or real is None:
         return 'FAIL', False, ('rc=%s' % rc if rc != 0 else 'missing guest real')
-    if (not isinstance(real, (int, float)) or isinstance(real, bool)
-            or not math.isfinite(real) or real < 0):
+    real_val = _finite_nonneg_real(real)
+    if real_val is None:
         return 'FAIL', False, ('guest real %r is not a finite non-negative '
                                'number' % (real,))
-    obj = float(contract['objective'])
-    base = float(contract['baseline'])
-    ceil = float(contract['ceiling'])
+    try:
+        obj = float(contract['objective'])
+        base = float(contract['baseline'])
+        ceil = float(contract['ceiling'])
+    except (OverflowError, ValueError):
+        return 'FAIL', False, 'contract bounds are not finite'
+    if not all(math.isfinite(value) for value in (obj, base, ceil)):
+        return 'FAIL', False, 'contract bounds are not finite'
     xfail = contract.get('xfail_issue')
-    if real > ceil:
+    if real_val > ceil:
         return 'FAIL', False, ('real %s > enforced ceiling %s (baseline %s, tol %s%%)'
                                % (real, ceil, base, contract['tolerance_pct']))
     if xfail:
-        if real <= obj:
+        if real_val <= obj:
             return 'PASS', True, 'objective met; XFAIL issue %s cleared' % xfail
-        if real <= base:
+        if real_val <= base:
             return 'XFAIL', False, ('known XFAIL %s within qualified baseline %s'
                                     % (xfail, base))
         return 'FAIL', False, ('deterioration past qualified baseline %s; '
                                'XFAIL cannot conceal it' % base)
-    if real <= obj:
+    if real_val <= obj:
         return 'PASS', True, 'objective met'
     return 'PASS', False, ('within regression ceiling %s; objective %s missed'
                            % (ceil, obj))
