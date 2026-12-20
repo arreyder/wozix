@@ -1,0 +1,114 @@
+{
+  "description": "A2-2198 known-good/known-bad SSHv2 session vectors (cleartext, no crypto). Good: full happy path. Bad: each entry drives Session through setup (good_seq names) then the bad payload/banner and expects SessionError.",
+  "good_sequence": [
+    {
+      "name": "banner",
+      "banner": "SSH-2.0-bench-a_gateway_1.0",
+      "expect_state": "BANNERED"
+    },
+    {
+      "name": "kexinit",
+      "payload_hex": "1400000000000000000000000000000000",
+      "expect_state": "KEX"
+    },
+    {
+      "name": "service_request",
+      "payload_hex": "050000000c7373682d7573657261757468",
+      "expect_state": "SERVICE"
+    },
+    {
+      "name": "userauth_publickey",
+      "payload_hex": "3200000005776f7a69780000000e7373682d636f6e6e656374696f6e000000097075626c69636b6579",
+      "expect_state": "AUTH"
+    },
+    {
+      "name": "channel_open_session",
+      "payload_hex": "5a0000000773657373696f6e000000000000800000008000",
+      "expect_state": "CHANNEL"
+    },
+    {
+      "name": "pty_req",
+      "payload_hex": "6200000000000000077074792d7265710100000005787465726d00000018000000500000000000000000",
+      "expect_state": "SESSION"
+    },
+    {
+      "name": "channel_data_hello",
+      "payload_hex": "5e000000000000000568656c6c6f",
+      "expect_state": "SESSION"
+    },
+    {
+      "name": "channel_eof",
+      "payload_hex": "6000000000",
+      "expect_state": "DRAINING"
+    },
+    {
+      "name": "channel_close",
+      "payload_hex": "6100000000",
+      "expect_state": "CLOSED"
+    }
+  ],
+  "bad": [
+    {
+      "name": "data_before_channel",
+      "setup": [
+        "service_request",
+        "userauth_publickey"
+      ],
+      "payload_hex": "5e000000000000000178",
+      "expect": "SessionError"
+    },
+    {
+      "name": "userauth_before_service",
+      "setup": [],
+      "payload_hex": "3200000005776f7a69780000000e7373682d636f6e6e656374696f6e000000097075626c69636b6579",
+      "expect": "SessionError"
+    },
+    {
+      "name": "unknown_message_99",
+      "setup": [
+        "service_request",
+        "userauth_publickey",
+        "channel_open_session"
+      ],
+      "payload_hex": "63",
+      "expect": "SessionError"
+    },
+    {
+      "name": "truncated_string",
+      "setup": [
+        "service_request"
+      ],
+      "payload_hex": "320000000a6162",
+      "expect": "SessionError"
+    },
+    {
+      "name": "channel_open_before_auth",
+      "setup": [
+        "service_request"
+      ],
+      "payload_hex": "5a0000000773657373696f6e000000000000800000008000",
+      "expect": "SessionError"
+    },
+    {
+      "name": "bad_banner",
+      "banner": "SSH-1.99-legacy",
+      "expect": "SessionError"
+    },
+    {
+      "name": "empty_payload",
+      "setup": [
+        "service_request"
+      ],
+      "payload_hex": "",
+      "expect": "SessionError"
+    },
+    {
+      "name": "trailing_bytes_service_accept",
+      "setup": [
+        "kexinit"
+      ],
+      "payload_hex": "050000000c7373682d757365726175746800",
+      "expect": "SessionError"
+    }
+  ]
+}
