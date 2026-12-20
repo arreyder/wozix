@@ -6,7 +6,10 @@ HOST tool `tools/wozix-sysupdate.py` is the executable reference. The tests are
 in `scripts/test-wozix-sysupdate.sh` (39 deterministic checks) and
 `tools/test-wozix-sysupdate.py` (unit suite). Host-side signing key rotation,
 revocation and trust-policy keyrings are specified in
-[wozix-ota-key-rotation.md](wozix-ota-key-rotation.md) (A2-2141).
+[wozix-ota-key-rotation.md](wozix-ota-key-rotation.md) (A2-2141). The guest
+client design, host lifecycle FSM and fixed golden vectors are in
+[wozix-ota-guest.md](wozix-ota-guest.md) (A2-2192); guest 65C02 code remains
+out of scope.
 
 This design builds on the A2-2021 single-image manifest (`wozix-update/manifest/1`,
 branch `feat/a2-2021-wozix-update-manifest`, not yet on `main`). It adds **slot
