@@ -19,19 +19,6 @@ Subject: [PATCH] Direct kernel: service IRQs across mapped file and socket copie
              and   #$10
              bne   :brkpark
  * -- A2-724 (B1+B2) / A2-803: the caller-bank restore lives at
-@@ -468,11 +469,7 @@
- * -- stub, which is also what keeps this module linkable
- * -- without a tty). X/Y are ours to preserve -- the ROM chain
- * -- saves only A (at $45).
--:tty        phx
--            phy
--            jsr   :hook
--            ply
--            plx
-+:tty        jsr   :hook           ;outer IRQ frame already saves X/Y
-             bra   :c800
- :hook       jmp   (K_TICK_HOOK)
- * -- The vector fetch at $C3FA is a slot-3 access (Videx IRQ
 @@ -488,7 +485,12 @@
  * -- level 2026-08-19 (docs/SYSCALL.md 7.8 audit note).
  :c800       lda   CLRC8ROM

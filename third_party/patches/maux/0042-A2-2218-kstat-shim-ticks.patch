@@ -1,0 +1,58 @@
+From 18657601480b65729670c09f3abed7a4824b681a Mon Sep 17 00:00:00 2001
+From: Agent 8 <agent-8@wozix.invalid>
+Date: Sat, 19 Dec 2026 22:53:44 -0600
+Subject: [PATCH] A2-2218: bill hosted MAIN_IRQ_SHIM ticks as system (KST_KERN)
+
+MAIN_IRQ_SHIM increments K_VBL_TICKS for ticks taken in main
+context but never called KSTAT_TCKT, so those ticks vanished
+from the accounting entirely (KSTAT ticks < K_VBL_TICKS) and
+uptime hid them under user = ticks - idle - kern. They are
+main-context kernel time, not the caller's user time: increment
+KST_KERN (the 32-bit kern_ticks counter, system time) via the
+existing KST_INC4 carry-chain helper once per hosted tick, before
+K_VBL_TICKS, for both MB and mouse modes (coop still skips
+:due). SCH_TICK itself must not run here: it can preempt/switch
+scheduler state from main context. Calling KSTAT_TICK here would
+instead bill those ticks to K_CURPID/KST_IDLE and inflate the
+current process's time (including time -p user) and idle ticks.
+
+The outer IRQ frame already saved A/X/Y; drop the redundant
+phx/phy/ply/plx around :hook (direct build already did) to help
+pay for the 5-byte ldx #4 / jsr KST_INC4: play flat net +1 B,
+direct card +5 B.
+---
+ src/kernel/timer.s | 14 ++++++--------
+ 1 file changed, 6 insertions(+), 8 deletions(-)
+
+diff --git a/src/kernel/timer.s b/src/kernel/timer.s
+index bab7843..bd63647 100644
+--- a/src/kernel/timer.s
++++ b/src/kernel/timer.s
+@@ -448,7 +448,9 @@ MAIN_IRQ_SHIM
+ :count      lda   K_QUANTUM       ;account a hosted tick, but
+             beq   :due            ;defer switch until exit
+             dec   K_QUANTUM       ;saturate at zero
+-:due        inc   K_VBL_TICKS
++:due        ldx   #4               ;A2-2218: KST_KERN=KST_CTRS+4 system
++            jsr   KST_INC4         ;tick: main-context time, not caller's
++            inc   K_VBL_TICKS
+             bne   :tty
+             inc   K_VBL_TICKS+1
+             bne   :tty
+@@ -466,13 +468,9 @@ MAIN_IRQ_SHIM
+ * -- ZP cell it touches precisely so it is transparent to an
+ * -- interrupted MLI call; sched-only images point it at a
+ * -- stub, which is also what keeps this module linkable
+-* -- without a tty). X/Y are ours to preserve -- the ROM chain
+-* -- saves only A (at $45).
+-:tty        phx
+-            phy
+-            jsr   :hook
+-            ply
+-            plx
++* -- without a tty). The outer IRQ frame already saves A/X/Y
++* -- for :c800, so :hook need not preserve X/Y (A2-2218).
++:tty        jsr   :hook
+             bra   :c800
+ :hook       jmp   (K_TICK_HOOK)
+ * -- The vector fetch at $C3FA is a slot-3 access (Videx IRQ
