@@ -16,23 +16,34 @@ Supported core:
     * byte/word arrays (loadb/loadw/storeb/storew)
     * line input (sread) with Version 3 dictionary tokenisation/parse buffer
     * deterministic random (seedable), text-only screen model, verify/restart
+    * host-backed v3 save/restore snapshots (MemorySaveStore/FileSaveStore)
+    * story header/layout validator (validate_story / --validate) and
+      deterministic headless JSON transcripts (--json, --input-file)
 
-Unsupported Version 3 instructions (save/restore, etc.) raise ZmError; there
-is no silent no-op for an unknown opcode.  Strict errors are always ZmError.
-CLI exit codes: 0 = normal story end, 1 = ZmError runtime/strict error,
-2 = usage or story file I/O error.
+Unsupported Version 3 instructions and save/restore without a configured save
+store raise ZmError; there is no silent no-op for an unknown opcode.  Strict
+errors are always ZmError.  CLI exit codes: 0 = normal story end or valid
+story validation, 1 = ZmError runtime/strict error or invalid story,
+2 = usage or story/input file I/O error.
 
 Run tests:  python3 tools/test-a2zm.py
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import json
+import os
 import random
 import sys
+import tempfile
 from dataclasses import dataclass, field
 
 __all__ = [
     "ZmError", "Interpreter", "decode_ztext", "encode_ztext",
+    "validate_story", "MemorySaveStore", "FileSaveStore",
+    "STORY_INFO_FORMAT", "SAVE_FORMAT", "TRANSCRIPT_FORMAT",
     "MAX_STORY_BYTES", "HEADER_SIZE", "MAX_STACK", "MAX_CALL_DEPTH",
     "MAX_STEPS", "MAX_OUTPUT_CHARS", "MAX_TEXT_DEPTH", "MAX_TEXT_CHARS",
     "DEFAULT_SEED", "V3_DICT_ENTRY_BYTES", "A0", "A1", "A2",
@@ -53,6 +64,9 @@ MAX_TEXT_DEPTH = 16          # nested abbreviation expansion depth
 MAX_TEXT_CHARS = 65536       # decoded text cap per string (64 KiB)
 DEFAULT_SEED = 0xA2
 V3_DICT_ENTRY_BYTES = 4      # conventional v3 entry: 6 z-chars / 2 words
+STORY_INFO_FORMAT = "a2zm-story-v1"
+SAVE_FORMAT = "a2zm-save-v1"
+TRANSCRIPT_FORMAT = "a2zm-transcript-v1"
 
 A0 = "abcdefghijklmnopqrstuvwxyz"
 A1 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -63,6 +77,92 @@ ALPHABETS = (A0, A1, A2)
 
 class ZmError(Exception):
     """Any malformed story, strict runtime violation, or unsupported op."""
+
+
+def _jsonable(value):
+    """Convert nested tuples (random.getstate) to JSON-serializable lists."""
+    if isinstance(value, tuple):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def _tuplize(value):
+    """Inverse of _jsonable for random.setstate()."""
+    if isinstance(value, list):
+        return tuple(_tuplize(v) for v in value)
+    return value
+
+
+class MemorySaveStore:
+    """Single-slot in-memory save store for tests and host embedding."""
+
+    def __init__(self):
+        self._state = None
+
+    def write(self, state) -> None:
+        try:
+            self._state = json.loads(
+                json.dumps(state, sort_keys=True, separators=(",", ":")))
+        except (TypeError, ValueError) as exc:
+            raise ZmError(f"save state is not serializable: {exc}")
+
+    def read(self):
+        if self._state is None:
+            return None
+        return json.loads(json.dumps(self._state))
+
+
+class FileSaveStore:
+    """Single-slot deterministic JSON save store for the headless CLI.
+
+    Writes atomically in the destination directory.  A missing file is a
+    restore failure (None); malformed JSON or I/O errors are strict ZmError.
+    """
+
+    def __init__(self, path):
+        if not isinstance(path, (str, os.PathLike)) or not os.fspath(path):
+            raise ZmError("save path must be a non-empty path")
+        self.path = os.fspath(path)
+
+    def write(self, state) -> None:
+        data = json.dumps(state, sort_keys=True, indent=2) + "\n"
+        parent = os.path.dirname(os.path.abspath(self.path))
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(
+                prefix="." + os.path.basename(self.path) + ".", dir=parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+            tmp = None
+        except OSError as exc:
+            raise ZmError(f"save failed: {exc}")
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def read(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ZmError(f"restore failed reading save state: {exc}")
+        try:
+            state = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise ZmError(f"restore failed: invalid save state JSON: {exc}")
+        if not isinstance(state, dict):
+            raise ZmError("restore failed: save state is not a JSON object")
+        return state
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +300,11 @@ _STORE_2OP = {
 }
 _BRANCH_2OP = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0A}
 _SUPPORTED_2OP = set(range(0x01, 0x19))
-_SUPPORTED_0OP = {0x00, 0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D}
-_BRANCH_0OP = {0x0D}
+_SUPPORTED_0OP = {
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+}
+_BRANCH_0OP = {0x05, 0x06, 0x0D}
 _SUPPORTED_VAR = set(range(0x00, 0x0C))
 _STORE_VAR = {0x00, 0x07}
 
@@ -210,7 +313,7 @@ class Interpreter:
     """Minimal Z-machine Version 3 host interpreter."""
 
     def __init__(self, story, input_lines=None, seed: int = DEFAULT_SEED,
-                 max_steps: int = MAX_STEPS):
+                 max_steps: int = MAX_STEPS, save_store=None):
         if not isinstance(story, (bytes, bytearray, memoryview)):
             raise ZmError("story must be bytes-like")
         data = bytes(story)
@@ -222,10 +325,16 @@ class Interpreter:
             raise ZmError("story length must be even for Version 3")
         if not isinstance(max_steps, int) or max_steps <= 0:
             raise ZmError("max_steps must be a positive integer")
+        if save_store is not None and not (
+                callable(getattr(save_store, "write", None))
+                and callable(getattr(save_store, "read", None))):
+            raise ZmError("save_store must provide write(state) and read()")
         self.mem = bytearray(data)
         self.initial_mem = bytes(data)
         self.story_len = len(data)
+        self._story_sha256 = hashlib.sha256(self.initial_mem).hexdigest()
         self._max_steps = max_steps
+        self.save_store = save_store
         self.default_seed = seed & 0xFFFFFFFF
         self.rng = random.Random(self.default_seed)
 
@@ -250,6 +359,10 @@ class Interpreter:
         self.steps = 0
         self._output: list[str] = []
         self._output_len = 0
+        self.input_history: list[str] = []
+        self.saves = 0
+        self.restores = 0
+        self.restore_failures = 0
         self._init_input(input_lines)
 
     # -- header / memory ---------------------------------------------------
@@ -562,6 +675,7 @@ class Interpreter:
         if text_buf + max_chars + 2 > self.story_len:
             raise ZmError("text buffer bounds exceed memory")
         raw = self._next_line().rstrip("\r\n")
+        self.input_history.append(raw)
         chars = []
         for ch in raw:
             code = ord(ch)
@@ -741,6 +855,22 @@ class Interpreter:
                     self._do_return(1)
             elif op == 0x04:    # nop
                 pass
+            elif op == 0x05:    # save (host-backed; branches on success)
+                if self.save_store is None:
+                    raise ZmError("save requires configured save storage")
+                self._apply_branch(True, branch, pc_after)
+                self.save_store.write(self.snapshot_state())
+                self.saves += 1
+            elif op == 0x06:    # restore (host-backed; branches on failure)
+                if self.save_store is None:
+                    raise ZmError("restore requires configured save storage")
+                state = self.save_store.read()
+                if state is None:
+                    self.restore_failures += 1
+                    self._apply_branch(True, branch, pc_after)
+                else:
+                    self.restore_state(state)
+                    self.restores += 1
             elif op == 0x07:    # restart
                 self.mem[:] = self.initial_mem
                 self.stack.clear()
@@ -1064,11 +1194,153 @@ class Interpreter:
         self._wr_byte(oaddr + 5, old_child)
         self._wr_byte(daddr + 6, obj)
 
+    # -- save-state snapshots ---------------------------------------------
+    def snapshot_state(self) -> dict:
+        """Return a deterministic JSON-serializable host save snapshot.
+
+        The snapshot covers dynamic memory, evaluation stack, call frames,
+        PC/halted state, deterministic RNG state and default seed.  Output,
+        input-stream position and the cumulative instruction counter are not
+        part of the snapshot: output/input stay live across a restore and
+        steps cannot be reset to evade --max-steps.
+        """
+        return {
+            "format": SAVE_FORMAT,
+            "version": 3,
+            "story_sha256": self._story_sha256,
+            "pc": self.pc,
+            "halted": self.halted,
+            "mem_b64": base64.b64encode(
+                bytes(self.mem[:self.static_base])).decode("ascii"),
+            "stack": list(self.stack),
+            "frames": [
+                {
+                    "locals": list(frame.locals),
+                    "return_pc": frame.return_pc,
+                    "result_var": frame.result_var,
+                }
+                for frame in self.frames
+            ],
+            "rng_state": _jsonable(self.rng.getstate()),
+            "default_seed": self.default_seed,
+        }
+
+    def restore_state(self, state) -> None:
+        """Validate and load a snapshot from snapshot_state(), strictly."""
+        def bad(msg: str):
+            raise ZmError(f"invalid save state: {msg}")
+
+        if not isinstance(state, dict):
+            bad("not a JSON object")
+        if state.get("format") != SAVE_FORMAT:
+            bad("format mismatch")
+        if state.get("version") != 3:
+            bad("version mismatch")
+        if state.get("story_sha256") != self._story_sha256:
+            bad("story image mismatch")
+        pc = state.get("pc")
+        if type(pc) is not int or not (0 <= pc < self.story_len):
+            bad("PC out of bounds")
+        halted = state.get("halted")
+        if type(halted) is not bool:
+            bad("halted must be a boolean")
+        mem_b64 = state.get("mem_b64")
+        if not isinstance(mem_b64, str):
+            bad("dynamic memory missing")
+        try:
+            mem = base64.b64decode(mem_b64.encode("ascii"), validate=True)
+        except (ValueError, UnicodeError) as exc:
+            bad(f"dynamic memory base64 invalid: {exc}")
+        if len(mem) != self.static_base:
+            bad("dynamic memory length mismatch")
+        stack = state.get("stack")
+        if not isinstance(stack, list) or len(stack) > MAX_STACK:
+            bad("bad evaluation stack")
+        for value in stack:
+            if type(value) is not int or not (0 <= value <= 0xFFFF):
+                bad("stack value out of 16-bit range")
+        frames_raw = state.get("frames")
+        if not isinstance(frames_raw, list) or not (
+                1 <= len(frames_raw) <= MAX_CALL_DEPTH):
+            bad("bad call frames")
+        frames = []
+        for idx, raw in enumerate(frames_raw):
+            if not isinstance(raw, dict):
+                bad(f"frame {idx} is not an object")
+            locs = raw.get("locals")
+            ret_pc = raw.get("return_pc")
+            result_var = raw.get("result_var")
+            if not isinstance(locs, list) or len(locs) > 15:
+                bad(f"frame {idx} locals invalid")
+            for value in locs:
+                if type(value) is not int or not (0 <= value <= 0xFFFF):
+                    bad(f"frame {idx} local value out of 16-bit range")
+            if ret_pc is not None and (
+                    type(ret_pc) is not int or not (0 <= ret_pc < self.story_len)):
+                bad(f"frame {idx} return PC out of bounds")
+            if result_var is not None and (
+                    type(result_var) is not int or not (0 <= result_var <= 255)):
+                bad(f"frame {idx} result variable out of range")
+            frames.append(_Frame(locals=list(locs), return_pc=ret_pc,
+                                 result_var=result_var))
+        default_seed = state.get("default_seed")
+        if type(default_seed) is not int or not (0 <= default_seed <= 0xFFFFFFFF):
+            bad("default_seed out of range")
+        rng_raw = state.get("rng_state")
+        if not isinstance(rng_raw, list):
+            bad("rng_state missing")
+        try:
+            rng = random.Random()
+            rng.setstate(_tuplize(rng_raw))
+        except (TypeError, ValueError, IndexError, RecursionError) as exc:
+            bad(f"rng_state invalid: {exc}")
+
+        self.mem[:self.static_base] = mem
+        self.stack = list(stack)
+        self.frames = frames
+        self.pc = pc
+        self.halted = halted
+        self.rng = rng
+        self.default_seed = default_seed
+
     # -- execution ---------------------------------------------------------
     def run(self) -> int:
         while not self.halted:
             self._step()
         return 0
+
+
+def validate_story(story) -> dict:
+    """Validate a Version 3 story header/layout and return a JSON summary.
+
+    Raises ZmError for any malformed header/table; checksum mismatch is
+    reported as checksum_valid=false (verify branches on it at runtime).
+    """
+    interp = Interpreter(story)
+    seps, entry_len, _entries_start, count = interp._dict_info()
+    computed = sum(interp.initial_mem[0x40:]) & 0xFFFF
+    return {
+        "format": STORY_INFO_FORMAT,
+        "valid": True,
+        "version": interp.version,
+        "story_bytes": interp.story_len,
+        "file_length_words": interp.file_length_words,
+        "checksum_stored": interp.stored_checksum,
+        "checksum_computed": computed,
+        "checksum_valid": computed == interp.stored_checksum,
+        "high_memory_base": interp.high_memory_base,
+        "initial_pc": interp.initial_pc,
+        "dictionary_addr": interp.dictionary_addr,
+        "dictionary_separators": len(seps),
+        "dictionary_entry_len": entry_len,
+        "dictionary_entries": count,
+        "object_table_addr": interp.object_table_addr,
+        "globals_table_addr": interp.globals_table_addr,
+        "static_base": interp.static_base,
+        "abbreviations_addr": interp.abbrev_table,
+        "dynamic_bytes": interp.static_base,
+        "read_only_bytes": interp.story_len - interp.static_base,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1097,12 +1369,23 @@ def main(argv=None) -> int:
         description="minimal Z-machine v3 host reference interpreter (HOST-only)",
     )
     parser.add_argument("story", help="Version 3 story file")
-    parser.add_argument("--input", dest="input_text", default=None,
-                        help="literal input text for sread (newline-separated)")
+    input_group = parser.add_mutually_exclusive_group()
+    input_group.add_argument("--input", dest="input_text", default=None,
+                             help="literal input text for sread (newline-separated)")
+    input_group.add_argument("--input-file", dest="input_file", default=None,
+                             metavar="FILE",
+                             help="read sread input lines from FILE")
     parser.add_argument("--seed", type=_seed_int, default=DEFAULT_SEED,
                         help="deterministic random seed (default: 0x%x)" % DEFAULT_SEED)
     parser.add_argument("--max-steps", type=_positive_int, default=MAX_STEPS,
                         help="instruction limit (default: %d)" % MAX_STEPS)
+    parser.add_argument("--save-file", dest="save_file", default=None,
+                        metavar="FILE",
+                        help="host-backed v3 save/restore JSON state file")
+    parser.add_argument("--json", action="store_true",
+                        help="emit deterministic JSON transcript instead of raw output")
+    parser.add_argument("--validate", action="store_true",
+                        help="validate header/layout and emit JSON summary; do not run")
     args = parser.parse_args(argv)
 
     try:
@@ -1112,8 +1395,25 @@ def main(argv=None) -> int:
         print(f"a2zm: {exc}", file=sys.stderr)
         return 2
 
+    if args.validate:
+        try:
+            info = validate_story(data)
+        except ZmError as exc:
+            print(f"a2zm: {exc}", file=sys.stderr)
+            return 1
+        sys.stdout.write(json.dumps(info, sort_keys=True, indent=2) + "\n")
+        sys.stdout.flush()
+        return 0
+
     if args.input_text is not None:
         input_src = args.input_text.splitlines()
+    elif args.input_file is not None:
+        try:
+            with open(args.input_file, "r", encoding="utf-8") as fh:
+                input_src = fh.read().splitlines()
+        except (OSError, UnicodeError) as exc:
+            print(f"a2zm: {exc}", file=sys.stderr)
+            return 2
     else:
         def _stdin_line():
             line = sys.stdin.readline()
@@ -1122,14 +1422,42 @@ def main(argv=None) -> int:
             return line
         input_src = _stdin_line
 
+    save_store = None
+    if args.save_file is not None:
+        try:
+            save_store = FileSaveStore(args.save_file)
+        except ZmError as exc:
+            print(f"a2zm: {exc}", file=sys.stderr)
+            return 2
+
     try:
         interp = Interpreter(data, input_lines=input_src, seed=args.seed,
-                             max_steps=args.max_steps)
+                             max_steps=args.max_steps, save_store=save_store)
         interp.run()
     except ZmError as exc:
         print(f"a2zm: {exc}", file=sys.stderr)
         return 1
-    sys.stdout.write(interp.output_text)
+    if args.json:
+        info = validate_story(data)
+        transcript = {
+            "format": TRANSCRIPT_FORMAT,
+            "status": "ok",
+            "story": info,
+            "seed": args.seed,
+            "input": list(interp.input_history),
+            "steps": interp.steps,
+            "pc": interp.pc,
+            "halted": interp.halted,
+            "output": interp.output_text,
+            "output_sha256": hashlib.sha256(
+                interp.output_text.encode("utf-8")).hexdigest(),
+            "saves": interp.saves,
+            "restores": interp.restores,
+            "restore_failures": interp.restore_failures,
+        }
+        sys.stdout.write(json.dumps(transcript, sort_keys=True, indent=2) + "\n")
+    else:
+        sys.stdout.write(interp.output_text)
     sys.stdout.flush()
     return 0
 

@@ -7,7 +7,11 @@ emulator, serial port, or network is involved.
 """
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -316,6 +320,69 @@ def run_story(story, input_lines=None, seed=a2zm.DEFAULT_SEED, max_steps=a2zm.MA
 
 def obj_entry(num):
     return OBJ_TABLE + 62 + (num - 1) * 9
+
+
+def build_save_restore_story():
+    """Routine-local save/restore roundtrip driven by sread commands."""
+    st = Story()
+    pcall = st.call_placeholder([], store_var=16)
+    st.print_literal("M")
+    st.varop("VAR", 0x06, V(16))
+    st.op0(0x0A)
+
+    r = st.routine_header(1, [5])
+    st.print_literal("R")
+    st.varop("VAR", 0x08, L(0x7777))       # stack before save
+    st.op0(0x05)                              # save
+    psave = st.branch_placeholder(True)
+    st.print_literal("SAVE_FAIL")
+    st.op0(0x0A)
+    ok = st.addr()
+    st.patch_branch(psave, True, ok)
+    st.print_literal("O")
+    st.varop("VAR", 0x07, S(100))
+    st.code.append(18)                        # global18 = random 100
+    st.varop("VAR", 0x06, V(18))
+    st.mem[0x0200] = 10
+    st.mem[0x0240] = 4
+    st.varop("VAR", 0x04, L(0x0200), L(0x0240))
+    st.op2(0x10, L(0x0201), S(0))
+    st.code.append(17)                        # global17 = first input char
+    st.varop("VAR", 0x05, V(17))
+    st.op2(0x01, V(17), S(ord("q")))
+    pje = st.branch_placeholder(True)
+    st.op2(0x0D, S(1), S(9))                  # mutate local1
+    st.varop("VAR", 0x08, L(0x8888))         # mutate stack
+    st.op2(0x0D, S(20), L(0x2222))            # mutate dynamic memory
+    st.op0(0x06)                              # restore
+    prest = st.branch_placeholder(True)
+    rfail = st.addr()
+    st.patch_branch(prest, True, rfail)
+    st.print_literal("RESTORE_FAIL")
+    st.op0(0x0A)
+    qpath = st.addr()
+    st.patch_branch(pje, True, qpath)
+    st.varop("VAR", 0x06, V(1))               # local1 (5 after restore)
+    st.varop("VAR", 0x09, S(19))             # pull saved stack word 0x7777
+    st.varop("VAR", 0x06, V(19))
+    st.op1(0x0B, V(1))                        # ret 5 to main
+    st.patch_call(pcall, r)
+    return st
+
+
+def build_restore_probe_story():
+    """Restore-only story: branches on restore failure to print F."""
+    st = Story()
+    st.print_literal("A")
+    st.op0(0x06)
+    p = st.branch_placeholder(True)
+    st.print_literal("BAD")
+    st.op0(0x0A)
+    fail = st.addr()
+    st.patch_branch(p, True, fail)
+    st.print_literal("F")
+    st.op0(0x0A)
+    return st
 
 
 class TextTests(unittest.TestCase):
@@ -893,6 +960,277 @@ class CliTests(unittest.TestCase):
             res = subprocess.run([PY, "-I", "-B", TOOL, ep, "--max-steps", "0"],
                                  capture_output=True, text=True)
             self.assertEqual(res.returncode, 2)
+
+
+class ValidatorTests(unittest.TestCase):
+    def test_story_validator_summary_and_rejections(self):
+        st = Story()
+        st.op0(0x0A)
+        raw = st.finish()
+        info = a2zm.validate_story(raw)
+        self.assertEqual(info["format"], a2zm.STORY_INFO_FORMAT)
+        self.assertIs(info["valid"], True)
+        self.assertEqual(info["version"], 3)
+        self.assertEqual(info["story_bytes"], len(raw))
+        self.assertEqual(info["file_length_words"], len(raw) // 2)
+        self.assertIs(info["checksum_valid"], True)
+        self.assertEqual(info["high_memory_base"], HIGH_BASE)
+        self.assertEqual(info["initial_pc"], CODE_ORG)
+        self.assertEqual(info["dictionary_addr"], DICT_ADDR)
+        self.assertEqual(info["dictionary_entry_len"], 4)
+        self.assertEqual(info["dictionary_entries"], 0)
+        self.assertEqual(info["object_table_addr"], OBJ_TABLE)
+        self.assertEqual(info["globals_table_addr"], GLOBALS)
+        self.assertEqual(info["static_base"], st.static_base)
+        self.assertEqual(info["abbreviations_addr"], ABBR_TABLE)
+        self.assertEqual(info["dynamic_bytes"], st.static_base)
+        self.assertEqual(info["read_only_bytes"], len(raw) - st.static_base)
+        self.assertEqual(info, a2zm.validate_story(raw))
+        self.assertEqual(json.dumps(info, sort_keys=True),
+                         json.dumps(a2zm.validate_story(raw), sort_keys=True))
+        # Checksum mismatch is reported, not hidden, and stays structurally valid.
+        bad_ck = bytearray(raw)
+        bad_ck[0x1C] ^= 0xFF
+        ck_info = a2zm.validate_story(bytes(bad_ck))
+        self.assertIs(ck_info["checksum_valid"], False)
+        self.assertEqual(ck_info["checksum_computed"], info["checksum_computed"])
+        # Malformed headers fail closed.
+        for mut in (
+            lambda b: b.__setitem__(0, 4),
+            lambda b: b.__setitem__(slice(0x0E, 0x10), b"\x20\x00"),
+            lambda b: b.__setitem__(slice(0x06, 0x08), b"\x18\x00"),
+            lambda b: b.__setitem__(slice(0x1A, 0x1C), b"\x03\xE7"),
+        ):
+            b = bytearray(raw)
+            mut(b)
+            with self.assertRaises(a2zm.ZmError):
+                a2zm.validate_story(bytes(b))
+        for bad in (b"short", raw + b"\x00", raw + b"\x00" * 70000):
+            with self.assertRaises(a2zm.ZmError):
+                a2zm.validate_story(bad)
+
+
+class SaveRestoreTests(unittest.TestCase):
+    def test_memory_save_restore_frames_stack_rng_output(self):
+        store = a2zm.MemorySaveStore()
+        st = build_save_restore_story()
+        raw = st.finish()
+        interp = a2zm.Interpreter(raw, input_lines=["a\n", "q\n"], save_store=store)
+        interp.run()
+        roll = random.Random(a2zm.DEFAULT_SEED).randint(1, 100)
+        self.assertEqual(interp.output_text,
+                         f"RO{roll}aO{roll}q530583M5")
+        self.assertEqual((interp.saves, interp.restores, interp.restore_failures),
+                         (1, 1, 0))
+        self.assertEqual(interp.input_history, ["a", "q"])
+        self.assertEqual(interp.stack, [])
+        self.assertEqual(len(interp.frames), 1)
+        off = GLOBALS + 2 * (20 - 16)
+        self.assertEqual((interp.mem[off] << 8) | interp.mem[off + 1], 0)
+        state = store.read()
+        self.assertEqual(state["format"], a2zm.SAVE_FORMAT)
+        self.assertEqual(len(state["frames"]), 2)
+        self.assertEqual(state["frames"][1]["locals"], [5])
+        self.assertEqual(state["stack"], [0x7777])
+        self.assertEqual(state["rng_state"],
+                         a2zm._jsonable(random.Random(a2zm.DEFAULT_SEED).getstate()))
+        # Snapshot API roundtrip on a fresh interpreter.
+        fresh = a2zm.Interpreter(raw)
+        fresh.restore_state(copy.deepcopy(state))
+        self.assertEqual((fresh.pc, fresh.halted, fresh.stack),
+                         (state["pc"], False, [0x7777]))
+        self.assertEqual(fresh.frames[-1].locals, [5])
+        self.assertEqual(fresh.steps, 0)  # step guard is not reset by restore
+
+    def test_restore_missing_state_branches_and_store_required(self):
+        probe = build_restore_probe_story()
+        store = a2zm.MemorySaveStore()
+        interp = a2zm.Interpreter(probe.finish(), save_store=store)
+        interp.run()
+        self.assertEqual(interp.output_text, "AF")
+        self.assertEqual((interp.restores, interp.restore_failures), (0, 1))
+        with self.assertRaises(a2zm.ZmError):
+            a2zm.Interpreter(probe.finish(), save_store=object())
+        # Without configured storage both opcodes remain strict errors.
+        for op in (0x05, 0x06):
+            st = Story()
+            st.op0(op)
+            st.branch_placeholder(True)
+            st.op0(0x0A)
+            with self.assertRaises(a2zm.ZmError):
+                run_story(st)
+
+    def test_snapshot_validation_rejects_malformed_states(self):
+        store = a2zm.MemorySaveStore()
+        raw = build_save_restore_story().finish()
+        interp = a2zm.Interpreter(raw, input_lines=["a\n", "q\n"], save_store=store)
+        interp.run()
+        base = store.read()
+        fresh = a2zm.Interpreter(raw)
+        bads = [
+            ("format", "a2zm-save-v0"),
+            ("version", 4),
+            ("story_sha256", "0" * 64),
+            ("pc", -1),
+            ("pc", len(raw)),
+            ("halted", 0),
+            ("mem_b64", ""),
+            ("mem_b64", "!!!"),
+            ("stack", [0x10000]),
+            ("stack", [0] * (a2zm.MAX_STACK + 1)),
+            ("frames", []),
+            ("frames", [{"locals": [0x10000], "return_pc": None, "result_var": None}]),
+            ("frames", [{"locals": [0], "return_pc": len(raw), "result_var": None}]),
+            ("frames", [{"locals": [0], "return_pc": None, "result_var": 256}]),
+            ("rng_state", []),
+            ("default_seed", -1),
+        ]
+        for key, value in bads:
+            state = copy.deepcopy(base)
+            state[key] = value
+            with self.assertRaises(a2zm.ZmError, msg=f"{key}={value!r}"):
+                fresh.restore_state(state)
+        other = Story()
+        other.print_literal("x")
+        other.op0(0x0A)
+        with self.assertRaises(a2zm.ZmError):
+            a2zm.Interpreter(other.finish()).restore_state(copy.deepcopy(base))
+
+
+class ZorkCliTests(unittest.TestCase):
+    def _write(self, tmp, name, data, mode="wb"):
+        path = os.path.join(tmp, name)
+        with open(path, mode) as fh:
+            fh.write(data)
+        return path
+
+    def test_cli_validate_json_and_transcript_deterministic(self):
+        with tempfile.TemporaryDirectory(prefix="a2zm-test-") as tmp:
+            st = Story()
+            st.print_literal("ok")
+            st.op0(0x0A)
+            raw = st.finish()
+            ok = self._write(tmp, "ok.z3", raw)
+            cmd = [PY, "-I", "-B", TOOL, ok, "--validate"]
+            r1 = subprocess.run(cmd, capture_output=True, text=True)
+            r2 = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout, r2.stdout)
+            info = json.loads(r1.stdout)
+            self.assertEqual(info["format"], a2zm.STORY_INFO_FORMAT)
+            self.assertIs(info["valid"], True)
+            self.assertIs(info["checksum_valid"], True)
+            bad = bytearray(raw)
+            bad[0] = 4
+            badp = self._write(tmp, "bad.z3", bytes(bad))
+            rb = subprocess.run([PY, "-I", "-B", TOOL, badp, "--validate"],
+                                capture_output=True, text=True)
+            self.assertEqual(rb.returncode, 1)
+            self.assertIn("a2zm:", rb.stderr)
+            rm = subprocess.run([PY, "-I", "-B", TOOL, os.path.join(tmp, "no.z3"),
+                                 "--validate"], capture_output=True, text=True)
+            self.assertEqual(rm.returncode, 2)
+
+            echo = Story()
+            echo.set_dictionary(["hi"])
+            echo.mem[0x0200] = 10
+            echo.mem[0x0240] = 4
+            echo.varop("VAR", 0x04, L(0x0200), L(0x0240))
+            echo.op2(0x10, L(0x0201), S(0))
+            echo.code.append(16)
+            echo.varop("VAR", 0x05, V(16))
+            echo.op0(0x0A)
+            ep = self._write(tmp, "echo.z3", echo.finish())
+            tcmd = [PY, "-I", "-B", TOOL, ep, "--input", "HI\n", "--json"]
+            t1 = subprocess.run(tcmd, capture_output=True, text=True)
+            t2 = subprocess.run(tcmd, capture_output=True, text=True)
+            self.assertEqual(t1.returncode, 0, t1.stderr)
+            self.assertEqual(t1.stdout, t2.stdout)
+            trans = json.loads(t1.stdout)
+            self.assertEqual(trans["format"], a2zm.TRANSCRIPT_FORMAT)
+            self.assertEqual(trans["status"], "ok")
+            self.assertEqual(trans["output"], "h")
+            self.assertEqual(trans["input"], ["HI"])
+            self.assertEqual(trans["output_sha256"],
+                             hashlib.sha256(b"h").hexdigest())
+            self.assertEqual(trans["saves"], 0)
+            self.assertEqual(trans["restores"], 0)
+            self.assertEqual(trans["story"], a2zm.validate_story(echo.finish()))
+            tstdin = subprocess.run(
+                [PY, "-I", "-B", TOOL, ep, "--json"], input="HI\n",
+                capture_output=True, text=True)
+            self.assertEqual(tstdin.returncode, 0, tstdin.stderr)
+            self.assertEqual(tstdin.stdout, t1.stdout)
+            inp = self._write(tmp, "input.txt", "HI\n", mode="w")
+            rf = subprocess.run([PY, "-I", "-B", TOOL, ep, "--input-file", inp],
+                                capture_output=True, text=True)
+            self.assertEqual(rf.returncode, 0, rf.stderr)
+            self.assertEqual(rf.stdout, "h")
+            rmiss = subprocess.run(
+                [PY, "-I", "-B", TOOL, ep, "--input-file",
+                 os.path.join(tmp, "missing.txt")], capture_output=True, text=True)
+            self.assertEqual(rmiss.returncode, 2)
+            self.assertIn("a2zm:", rmiss.stderr)
+            rboth = subprocess.run(
+                [PY, "-I", "-B", TOOL, ep, "--input", "HI\n",
+                 "--input-file", inp], capture_output=True, text=True)
+            self.assertEqual(rboth.returncode, 2)
+
+    def test_cli_save_file_roundtrip_and_restore_failures(self):
+        with tempfile.TemporaryDirectory(prefix="a2zm-test-") as tmp:
+            storyp = self._write(tmp, "save.z3", build_save_restore_story().finish())
+            savep = os.path.join(tmp, "slot.sav")
+            cmd = [PY, "-I", "-B", TOOL, storyp, "--save-file", savep,
+                   "--input", "a\nq\n"]
+            roll = random.Random(a2zm.DEFAULT_SEED).randint(1, 100)
+            expected = f"RO{roll}aO{roll}q530583M5"
+            r1 = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout, expected)
+            with open(savep, "rb") as fh:
+                saved1 = fh.read()
+            state = json.loads(saved1)
+            self.assertEqual(state["format"], a2zm.SAVE_FORMAT)
+            self.assertEqual(len(state["frames"]), 2)
+            self.assertEqual(state["stack"], [0x7777])
+            r2 = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(r2.stdout, expected)
+            with open(savep, "rb") as fh:
+                self.assertEqual(fh.read(), saved1)
+            rj = subprocess.run(cmd + ["--json"], capture_output=True, text=True)
+            self.assertEqual(rj.returncode, 0, rj.stderr)
+            trans = json.loads(rj.stdout)
+            self.assertEqual((trans["output"], trans["saves"], trans["restores"],
+                              trans["restore_failures"]),
+                             (expected, 1, 1, 0))
+
+            probe = self._write(tmp, "probe.z3", build_restore_probe_story().finish())
+            missing = os.path.join(tmp, "missing.sav")
+            r = subprocess.run([PY, "-I", "-B", TOOL, probe,
+                                "--save-file", missing], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, "AF")
+            corrupt = self._write(tmp, "corrupt.sav", "{not json", mode="w")
+            r = subprocess.run([PY, "-I", "-B", TOOL, probe,
+                                "--save-file", corrupt], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("invalid save state JSON", r.stderr)
+            r = subprocess.run([PY, "-I", "-B", TOOL, probe,
+                                "--save-file", savep], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("story image mismatch", r.stderr)
+            r = subprocess.run([PY, "-I", "-B", TOOL, probe],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("restore requires configured save storage", r.stderr)
+            # Save write I/O error is a strict ZmError (exit 1).
+            badslot = os.path.join(tmp, "no-such-dir", "slot.sav")
+            r = subprocess.run([PY, "-I", "-B", TOOL, storyp,
+                                "--save-file", badslot, "--input", "a\nq\n"],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("save failed", r.stderr)
 
 
 if __name__ == "__main__":
