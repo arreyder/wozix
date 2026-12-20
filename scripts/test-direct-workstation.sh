@@ -183,11 +183,10 @@ stage_ksock() {
     done
     # A2-2444: telnet session matrix -- client FIN / server exit + re-arm,
     # typeahead burst (EAGAIN/short-write), ^C, timeout(1) + cold key after
-    # 30 s quiet, keystroke latency under a console busy loop.  signal is a
-    # known defect (^C over the telnet PTY does not interrupt the foreground
-    # job; console ^C does): XFAIL, and XPASS fails loud once it is fixed.
+    # 30 s quiet, keystroke latency under a console busy loop.  signal
+    # (^C over the telnet PTY) is fixed by A2-2451: no XFAIL.
     timeout 900 python3 -I -B scripts/check-a2-2444-session-matrix.py --sim "$W/sim" \
-        --sp "$W/sp.bin" --image "$W/ws.hdv" --xfail signal \
+        --sp "$W/sp.bin" --image "$W/ws.hdv" \
         --out "$W/session-a2-2444" --json "$W/session-a2-2444.json"
 }
 

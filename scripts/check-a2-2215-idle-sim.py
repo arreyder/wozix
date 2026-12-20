@@ -97,10 +97,15 @@ def user_args(args):
         # command and ~60 keystrokes of ordinary typing at the prompt, and the
         # sim times every keystroke to its echo (p50/p95/p99 below).
         req = os.path.join(args.out, "user1.keys")
-        # It waits 40 s after its first command (QUIET x4) so the tty shells
+        # It waits 70 s after its first command (QUIET x7) so the tty shells
         # have loaded: this samples typing on a settled system; contention
-        # with a concurrent exec is the matrix's fairness case.
-        args.user1_keys = (b"echo A2-2430-U1\r" + a2_typist.QUIET * 4 +
+        # with a concurrent exec is the matrix's fairness case.  A2-2490:
+        # 40 s was not enough -- the console spawns the tty shells ~6-12 s
+        # after the telnet command, and their loads overlapped the first
+        # sample line, so the users=4 p95 sampled exec contention and moved
+        # with any kernel byte shift (350/424/462 ms).  At x7 the timed keys
+        # start ~60 s after the last spawn and end ~15 s before the ps step.
+        args.user1_keys = (b"echo A2-2430-U1\r" + a2_typist.QUIET * 7 +
                            b"".join(a2_typist.SAMPLE_LINES))
         with open(req, "wb") as f:
             f.write(args.user1_keys)
