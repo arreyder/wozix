@@ -618,6 +618,10 @@ def main(argv=None) -> int:
                 text = sys.stdin.read()
             except (OSError, UnicodeError) as exc:
                 return fail(f"cannot read stdin: {exc}")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            return fail(f"input is not valid UTF-8: {exc}")
         result = interp.run(text)
     except LispError as exc:
         return fail(str(exc))
