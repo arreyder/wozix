@@ -312,9 +312,12 @@ def main():
         finally:
             SCORER.CONTRACTS_PATH = old_contracts
         st_out = buf.getvalue()
+        # A2-2249 added 14 option rc rows + 14 option content rows to the
+        # dogfood fixture (158 -> 186 mutations); keep this synchronized with
+        # the merged scorer's fixture_self_test output.
         ck(st_rc == 0
            and "CONTRACT-TEST PASS (45 checks)" in st_out
-           and "158 mutations, 0 failures" in st_out
+           and "186 mutations, 0 failures" in st_out
            and "os-dogfood-score: SELF-TEST PASS (" in st_out,
            "scorer legacy/fixture/contract self-tests pass on fully ratcheted "
            "contracts (no stale baseline/ceiling hardcoding)")
