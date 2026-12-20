@@ -3,6 +3,7 @@ package wpuhil
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"sort"
 	"time"
 )
 
@@ -162,7 +163,15 @@ func (m *MockBackend) Transact(req []byte, _ time.Duration) (Frame, error) {
 		return rsp(typ, seq, nil), nil
 	case TListModules:
 		out := []byte{4, byte(len(m.loaded))}
-		for id, img := range m.loaded {
+		// Deterministic replay: map iteration order must not leak into
+		// the module table (multi-module test slices compare exact bytes).
+		ids := make([]uint32, 0, len(m.loaded))
+		for id := range m.loaded {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for _, id := range ids {
+			img := m.loaded[id]
 			e := make([]byte, 10)
 			binary.LittleEndian.PutUint32(e, id)
 			binary.LittleEndian.PutUint16(e[4:], uint16(len(img)))

@@ -12,7 +12,7 @@ after AT1 (which passed live on physical hardware).
 go run ./cmd/a2wpuhil --mock -replay builtin
 go run ./cmd/a2wpuhil --mock -replay internal/wpuhil/testdata/replay_corpus.json
 go run ./cmd/a2wpuhil --mock -dir <shared-dir> [-sock]   # serve a mock bridge
-scripts/test-wpu-replay-mock.sh                          # full HOST gate
+scripts/test-wpu-replay-mock.sh                          # HOST gate (also in --host-only)
 ```
 
 Output is one `STEP <name> PASS|FAIL ... elapsed_ms=N` line per step, a
@@ -44,6 +44,18 @@ The built-in corpus (`builtin-at1`) is the AT1 shape: PING, CAPS, ECHO,
 crc32 module LOAD + EXEC of `"123456789"` (`0xCBF43926`), empty and
 `"abc"` EXEC vectors, bad-CRC FAULT, LIST, UNLOAD, exec-after-unload
 refusal, and soft reset.
+
+The file corpus `testdata/replay_multiops_corpus.json` (`file-multiops`)
+extends this to **two independent module lifecycles** in one deterministic
+trace: module `0x54` loads, executes three vectors (`"123456789"`, `"abc"`,
+empty), and stays loaded while module `0x55` loads; both are listed in
+sorted module-ID order, `0x55` executes text and binary vectors, `0x54`
+still executes after the second load, then each module is unloaded with
+an exec-after-unload FAULT check and the final module table verified empty
+before soft reset. `scripts/test-wpu-replay-mock.sh` runs this corpus
+twice (normalized CLI output must match) and compares the `-trace`
+register-access files byte-for-byte; the same script is wired into
+`scripts/test-trunk-ci.sh --host-only` (A2-2417).
 
 ## Trusted boundary
 
