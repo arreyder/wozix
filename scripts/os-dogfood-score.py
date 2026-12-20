@@ -33,6 +33,16 @@ baseline; deterioration past that baseline is always a hard FAIL.  The
 improvement and requires the explicit ``--ratchet-apply`` flag to write.
 Required checks never treat SKIP as PASS.
 
+A2-2343: contracts may carry ``recorded_utc`` (ISO-8601 `...Z`) and
+``recorded_sha`` (40-hex commit at qualification) provenance.  The
+validator rejects malformed values; ``baseline_freshness_warnings``
+flags missing/stale/drifted provenance (age beyond the document's
+``max_baseline_age_days``, default 180, or a sha that no longer matches
+the supplied head sha).  ``--check-contracts`` prints freshness warnings
+and ``--require-fresh-baselines`` turns them into a failure.
+``--ratchet --ratchet-apply`` stamps fresh provenance on the ratcheted
+contract.
+
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR --replay-fixed
   scripts/os-dogfood-score.py --self-test
@@ -46,6 +56,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import Path
 
@@ -138,6 +149,12 @@ KIND_PREFIXES = {
 REQUIRED_CONTRACT_FIELDS = ('name', 'kind', 'unit', 'objective', 'baseline',
                             'tolerance_pct', 'ceiling', 'qualified',
                             'qualified_by', 'source')
+# A2-2343: optional baseline provenance/freshness fields.  Present values
+# must be well-formed; absence is not a validation error (legacy rows)
+# but is flagged by baseline_freshness_warnings.
+DEFAULT_MAX_BASELINE_AGE_DAYS = 180
+RECORDED_UTC_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+RECORDED_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 
 
 class ContractError(ValueError):
@@ -154,6 +171,97 @@ def _decimal(value, what):
     if not d.is_finite():
         raise ContractError('%s must be finite: %r' % (what, value))
     return d
+
+
+def parse_recorded_utc(value, what='recorded_utc'):
+    """Parse a strict `YYYY-MM-DDTHH:MM:SSZ` provenance timestamp."""
+    if not isinstance(value, str) or not RECORDED_UTC_RE.match(value):
+        raise ContractError('%s must be YYYY-MM-DDTHH:MM:SSZ, not %r'
+                            % (what, value))
+    try:
+        return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(
+            tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise ContractError('%s is not a valid UTC date: %r (%s)'
+                            % (what, value, exc))
+
+
+def validate_recorded_sha(value, what='recorded_sha'):
+    if not isinstance(value, str) or not RECORDED_SHA_RE.match(value):
+        raise ContractError('%s must be a 40-hex commit sha, not %r'
+                            % (what, value))
+    return value
+
+
+def baseline_freshness_warnings(doc, now=None, head_sha=None):
+    """Flag stale/missing baseline provenance (A2-2343 rec. 3).
+
+    Returns warning strings; never raises for ordinary staleness so the
+    legacy shipped rows (no recorded_utc/recorded_sha) validate, but
+    they are visibly flagged.  Malformed present fields are validation
+    errors in validate_contract_doc, and are repeated here defensively.
+    `now` is an aware datetime; `head_sha` enables sha-drift checks.
+    """
+    warnings = []
+    if not isinstance(doc, dict):
+        return ['contracts document must be a JSON object']
+    max_age = doc.get('max_baseline_age_days', DEFAULT_MAX_BASELINE_AGE_DAYS)
+    try:
+        max_age = _decimal(max_age, 'max_baseline_age_days')
+        if max_age <= 0:
+            warnings.append('max_baseline_age_days must be > 0')
+            max_age = Decimal(str(DEFAULT_MAX_BASELINE_AGE_DAYS))
+    except ContractError as exc:
+        warnings.append(str(exc))
+        max_age = Decimal(str(DEFAULT_MAX_BASELINE_AGE_DAYS))
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    for c in doc.get('contracts', []):
+        if not isinstance(c, dict):
+            continue
+        name = c.get('name', '<unnamed>')
+        recorded_utc = c.get('recorded_utc')
+        recorded_sha = c.get('recorded_sha')
+        if recorded_utc is None and recorded_sha is None:
+            warnings.append('%s: no recorded_utc/recorded_sha baseline '
+                            'provenance (freshness unknown)' % name)
+            continue
+        if recorded_utc is not None:
+            try:
+                when = parse_recorded_utc(recorded_utc,
+                                          '%s.recorded_utc' % name)
+            except ContractError as exc:
+                warnings.append(str(exc))
+            else:
+                age_days = Decimal(str((now - when).total_seconds())) / 86400
+                if age_days < 0:
+                    warnings.append('%s: recorded_utc %s is in the future'
+                                    % (name, recorded_utc))
+                elif age_days > max_age:
+                    warnings.append('%s: baseline recorded_utc %s is stale '
+                                    '(%s days > max %s days)'
+                                    % (name, recorded_utc,
+                                       int(age_days), int(max_age)))
+        else:
+            warnings.append('%s: recorded_sha present but recorded_utc '
+                            'missing (age unknown)' % name)
+        if recorded_sha is not None:
+            try:
+                validate_recorded_sha(recorded_sha,
+                                      '%s.recorded_sha' % name)
+            except ContractError as exc:
+                warnings.append(str(exc))
+            else:
+                if head_sha is not None and recorded_sha != head_sha:
+                    warnings.append('%s: recorded_sha %s != head sha %s '
+                                    '(baseline predates current head)'
+                                    % (name, recorded_sha, head_sha))
+        elif recorded_utc is not None:
+            warnings.append('%s: recorded_utc present but recorded_sha '
+                            'missing (sha drift unknown)' % name)
+    return warnings
 
 
 def compute_ceiling(baseline, tolerance_pct, unit):
@@ -194,6 +302,16 @@ def validate_contract_doc(doc):
             elif max_tol > Decimal(str(ABSOLUTE_MAX_TOLERANCE_PCT)):
                 errors.append('max_tolerance_pct %s exceeds absolute bound %s%%'
                               % (max_tol, ABSOLUTE_MAX_TOLERANCE_PCT))
+        except ContractError as exc:
+            errors.append(str(exc))
+    # A2-2343: optional freshness bound; validated when present.
+    if 'max_baseline_age_days' in doc:
+        try:
+            age_bound = _decimal(doc.get('max_baseline_age_days'),
+                                 'max_baseline_age_days')
+            if age_bound <= 0 or age_bound > 3650:
+                errors.append('max_baseline_age_days %s outside (0, 3650]'
+                              % age_bound)
         except ContractError as exc:
             errors.append(str(exc))
     contracts = doc.get('contracts')
@@ -308,6 +426,20 @@ def validate_contract_doc(doc):
                 errors.append('%s: xfail requires baseline > objective' % where)
         elif 'recorded_real_s' in c or 'recorded_emu_s' in c:
             errors.append('%s: recorded baseline fields require xfail_issue' % where)
+        # A2-2343: optional provenance fields must be well-formed when
+        # present (absence is flagged by freshness warnings, not here).
+        if 'recorded_utc' in c:
+            try:
+                parse_recorded_utc(c['recorded_utc'],
+                                   '%s.recorded_utc' % where)
+            except ContractError as exc:
+                errors.append(str(exc))
+        if 'recorded_sha' in c:
+            try:
+                validate_recorded_sha(c['recorded_sha'],
+                                      '%s.recorded_sha' % where)
+            except ContractError as exc:
+                errors.append(str(exc))
     return errors
 
 
@@ -396,7 +528,7 @@ def find_contract(doc, name):
 
 
 def ratchet_contract(doc, name, measured, *, qualified=False, apply=False,
-                     evidence=''):
+                     evidence='', recorded_utc=None, recorded_sha=None):
     """Plan/apply a downward-only ceiling ratchet for one contract.
 
     Requires a qualified improvement (measured must be strictly below the
@@ -450,6 +582,14 @@ def ratchet_contract(doc, name, measured, *, qualified=False, apply=False,
         if not isinstance(evidence, str):
             raise ContractError('evidence must be a string')
         updated['source'] = '%s; qualified ratchet: %s' % (contract['source'], evidence)
+    # A2-2343: an applied ratchet is a fresh qualification; stamp its
+    # provenance when the caller supplies it (CLI supplies now/head).
+    if apply and recorded_utc is not None:
+        parse_recorded_utc(recorded_utc, 'recorded_utc')
+        updated['recorded_utc'] = recorded_utc
+    if apply and recorded_sha is not None:
+        validate_recorded_sha(recorded_sha, 'recorded_sha')
+        updated['recorded_sha'] = recorded_sha
     new_doc = copy.deepcopy(doc)
     idx = next(i for i, c in enumerate(doc['contracts']) if c is contract)
     new_doc['contracts'][idx] = updated
@@ -1147,9 +1287,13 @@ def contract_self_test():
        'known-good contract document validates (windows + xfail binding)')
     ck(len(dogfood) == len(WINDOWS) + 1 == 16,
        'all 16 dogfood workloads have contracts')
-    ck(len(rock) == 2 and {c['name'] for c in rock} == {
+    ck(len(rock) == 8 and {c['name'] for c in rock} == {
+        'rock:perf-copyin-ram-0', 'rock:perf-copyin-ram-1',
+        'rock:perf-copyin-ram-25', 'rock:perf-copyin-ram-100',
+        'rock:perf-copyin-ram-255', 'rock:perf-copyin-ram-256',
         'rock:perf-copyin-ram-600', 'rock:perf-copyin-rom-600'},
-       'both ROCK perf guardrail workloads have contracts')
+       'ROCK perf guardrails track 3 values beyond len=600 (RAM frontier '
+       '0/1/25/100/255/256/600 + ROM 600 anchor)')
     ck(all(c['objective'] < c['baseline'] < c['ceiling'] for c in contracts),
        'every contract tracks distinct ordered objective < baseline < ceiling')
     ck(all(c['qualified'] is True and c['qualified_by'] and c['source']
@@ -1248,6 +1392,47 @@ def contract_self_test():
     d = copy.deepcopy(doc)
     d['max_tolerance_pct'] = 26.0
     ck(validate_contract_doc(d), 'known-bad unbounded max tolerance is rejected')
+    # A2-2343 freshness: malformed provenance is a validation error;
+    # stale/drifted/missing provenance is a warning (legacy rows pass).
+    ck(bad_contract(lambda c: c.__setitem__('recorded_utc', '2026-13-40T99:99:99Z')),
+       'known-bad malformed recorded_utc is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('recorded_utc', '2026-01-01')),
+       'known-bad date-only recorded_utc is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('recorded_sha', 'deadbeef')),
+       'known-bad short recorded_sha is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('recorded_sha', 'Z' * 40)),
+       'known-bad non-hex recorded_sha is rejected')
+    d = copy.deepcopy(doc)
+    d['max_baseline_age_days'] = 0
+    ck(validate_contract_doc(d), 'known-bad zero max_baseline_age_days is rejected')
+    fresh_now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    head = 'a' * 40
+    d = copy.deepcopy(doc)
+    for c in d['contracts']:
+        c['recorded_utc'] = '2026-12-01T00:00:00Z'
+        c['recorded_sha'] = head
+    ck(not baseline_freshness_warnings(d, now=fresh_now, head_sha=head),
+       'fresh recorded_utc/recorded_sha baselines produce no warnings')
+    ck(any('is stale' in w for w in
+           baseline_freshness_warnings(d, now=fresh_now.replace(year=2028),
+                                       head_sha=head)),
+       'baseline older than max_baseline_age_days is flagged stale')
+    ck(any('!= head sha' in w for w in
+           baseline_freshness_warnings(d, now=fresh_now, head_sha='b' * 40)),
+       'recorded_sha drift from head sha is flagged')
+    ck(any('future' in w for w in
+           baseline_freshness_warnings(
+               d, now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+               head_sha=head)),
+       'future recorded_utc is flagged')
+    d2 = copy.deepcopy(doc)
+    for c in d2['contracts']:
+        c.pop('recorded_utc', None)
+        c.pop('recorded_sha', None)
+    ck(len(baseline_freshness_warnings(d2, now=fresh_now)) == len(doc['contracts']),
+       'missing recorded provenance is flagged per contract (legacy rows)')
+    ck(not validate_contract_doc(d2),
+       'missing recorded provenance still validates (warning, not error)')
 
     # Stable synthetic copies isolate ratchet-mechanics tests from any future
     # qualified ratchet applied to the live scripts/perf-contracts.json.
@@ -1285,7 +1470,9 @@ def contract_self_test():
     ck(refused_obj and find_contract(d, 'du /bin') == before,
        'known-bad ratchet at/below objective is refused unchanged')
     applied = ratchet_contract(d, 'du /bin', 100.0, qualified=True, apply=True,
-                               evidence='self-test')
+                               evidence='self-test',
+                               recorded_utc='2026-12-20T00:00:00Z',
+                               recorded_sha='c' * 40)
     after = find_contract(d, 'dogfood:du /bin')
     ck(applied['applied'] and after['baseline'] == 100.0
        and after['ceiling'] == 110.0 and after['objective'] == 75.0
@@ -1377,6 +1564,9 @@ def main():
     ap.add_argument('--self-test', action='store_true')
     ap.add_argument('--check-contracts', action='store_true',
                     help='A2-2179: validate objective/baseline/ceiling contracts')
+    ap.add_argument('--require-fresh-baselines', action='store_true',
+                    help='A2-2343: with --check-contracts, fail on stale '
+                         'or missing recorded_utc/recorded_sha provenance')
     ap.add_argument('--ratchet', metavar='NAME',
                     help='A2-2179: propose/apply a downward-only ceiling ratchet')
     ap.add_argument('--measured', type=float, default=None,
@@ -1403,6 +1593,19 @@ def main():
               % (len(doc['contracts']),
                  ', '.join('%s=%d' % kv for kv in sorted(kinds.items())),
                  float(doc['max_tolerance_pct']), doc['schema']))
+        # A2-2343: freshness is reported (and optionally enforced) here;
+        # plain validation passes legacy rows without provenance.
+        fresh_warnings = baseline_freshness_warnings(doc)
+        for warning in fresh_warnings:
+            print('perf-contracts: STALE %s' % warning, file=sys.stderr)
+        if fresh_warnings:
+            print('perf-contracts: %d baseline(s) stale/missing provenance '
+                  '(max_age_days=%s)'
+                  % (len(fresh_warnings),
+                     doc.get('max_baseline_age_days',
+                             DEFAULT_MAX_BASELINE_AGE_DAYS)), file=sys.stderr)
+            if args.require_fresh_baselines:
+                return 1
         return 0
     if args.ratchet_apply and not args.ratchet:
         ap.error('--ratchet-apply requires --ratchet')
@@ -1413,10 +1616,23 @@ def main():
             return 2
         try:
             doc = load_contracts(contract_path)
+            stamp_utc = stamp_sha = None
+            if args.ratchet_apply:
+                stamp_utc = datetime.now(timezone.utc).strftime(
+                    '%Y-%m-%dT%H:%M:%SZ')
+                try:
+                    import subprocess
+                    stamp_sha = subprocess.check_output(
+                        ['git', 'rev-parse', 'HEAD'], text=True,
+                        stderr=subprocess.DEVNULL).strip() or None
+                except Exception:
+                    stamp_sha = None
             res = ratchet_contract(doc, args.ratchet, args.measured,
                                    qualified=args.qualified,
                                    apply=args.ratchet_apply,
-                                   evidence=args.evidence)
+                                   evidence=args.evidence,
+                                   recorded_utc=stamp_utc,
+                                   recorded_sha=stamp_sha)
             if args.ratchet_apply:
                 write_contracts_atomic(contract_path, doc)
         except ContractError as exc:

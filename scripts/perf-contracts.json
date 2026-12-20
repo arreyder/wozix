@@ -1,6 +1,7 @@
 {
   "schema": "a2-perf-contracts-v1",
   "max_tolerance_pct": 25.0,
+  "max_baseline_age_days": 180,
   "contracts": [
     {
       "name": "dogfood:uptime",
@@ -196,6 +197,78 @@
       "qualified": true,
       "qualified_by": "A2-1945/A2-1949",
       "source": "A2-1945/A2-1949 dogfood wrapper calibration baseline (guest time -p real; fixture rounded)"
+    },
+    {
+      "name": "rock:perf-copyin-ram-0",
+      "kind": "rock-perf-guardrail",
+      "unit": "cycles",
+      "objective": 84,
+      "baseline": 93,
+      "tolerance_pct": 25.0,
+      "ceiling": 117,
+      "qualified": true,
+      "qualified_by": "A2-1098/A2-1145",
+      "source": "tests/ephyra/src/perf.rs measured frontier anchor: len 0, ram (93 cycles); ceiling = baseline + 25% tolerance (fitted guardrail 200)"
+    },
+    {
+      "name": "rock:perf-copyin-ram-1",
+      "kind": "rock-perf-guardrail",
+      "unit": "cycles",
+      "objective": 117,
+      "baseline": 130,
+      "tolerance_pct": 25.0,
+      "ceiling": 163,
+      "qualified": true,
+      "qualified_by": "A2-1098/A2-1145",
+      "source": "tests/ephyra/src/perf.rs measured frontier anchor: len 1, ram (130 cycles); ceiling = baseline + 25% tolerance (fitted guardrail 342)"
+    },
+    {
+      "name": "rock:perf-copyin-ram-25",
+      "kind": "rock-perf-guardrail",
+      "unit": "cycles",
+      "objective": 450,
+      "baseline": 500,
+      "tolerance_pct": 25.0,
+      "ceiling": 625,
+      "qualified": true,
+      "qualified_by": "A2-1098/A2-1145",
+      "source": "tests/ephyra/src/perf.rs measured frontier anchor: len 25, ram (500 cycles); ceiling = baseline + 25% tolerance (fitted guardrail 678)"
+    },
+    {
+      "name": "rock:perf-copyin-ram-100",
+      "kind": "rock-perf-guardrail",
+      "unit": "cycles",
+      "objective": 1280,
+      "baseline": 1422,
+      "tolerance_pct": 21.5,
+      "ceiling": 1728,
+      "qualified": true,
+      "qualified_by": "A2-1098/A2-1145",
+      "source": "tests/ephyra/src/perf.rs measured frontier anchor: len 100, ram (1422 cycles); ceiling = baseline + 21.5% tolerance = fitted guardrail 200 + 14*100 + 128*1 = 1728"
+    },
+    {
+      "name": "rock:perf-copyin-ram-255",
+      "kind": "rock-perf-guardrail",
+      "unit": "cycles",
+      "objective": 3012,
+      "baseline": 3347,
+      "tolerance_pct": 16.44,
+      "ceiling": 3898,
+      "qualified": true,
+      "qualified_by": "A2-1098/A2-1145",
+      "source": "tests/ephyra/src/perf.rs measured frontier anchor: len 255, ram (3347 cycles); ceiling = baseline + 16.44% tolerance = fitted guardrail 200 + 14*255 + 128*1 = 3898"
+    },
+    {
+      "name": "rock:perf-copyin-ram-256",
+      "kind": "rock-perf-guardrail",
+      "unit": "cycles",
+      "objective": 3107,
+      "baseline": 3452,
+      "tolerance_pct": 17.02,
+      "ceiling": 4040,
+      "qualified": true,
+      "qualified_by": "A2-1098/A2-1145",
+      "source": "tests/ephyra/src/perf.rs measured frontier anchor: len 256, ram (3452 cycles); ceiling = baseline + 17.02% tolerance = fitted guardrail 200 + 14*256 + 128*2 = 4040"
     },
     {
       "name": "rock:perf-copyin-ram-600",

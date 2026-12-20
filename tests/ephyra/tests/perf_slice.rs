@@ -9,9 +9,11 @@ use a2_ephyra_adapter::case::{CardState, CopyCase, Direction, PerfCase, perf_gen
 use a2_ephyra_adapter::driver::artifacts;
 use a2_ephyra_adapter::oracle::assert_perf_case;
 use a2_ephyra_adapter::perf::{
-    PERF_CONTRACTS_JSON, PERF_SLOW_COPY, PERF_SLOW_NOPS, contract_ceiling,
-    cycle_bound, cycle_bound_for, parse_perf_contracts, perf_contract_for_case,
-    perf_contracts, ratchet_perf_contract, run_perf, search_comparison,
+    PERF_CONTRACTS_JSON, PERF_SLOW_COPY, PERF_SLOW_NOPS, baseline_freshness_warnings,
+    contract_ceiling, cycle_bound, cycle_bound_for, parse_perf_contracts,
+    parse_utc_days, perf_contract_for_case, perf_contracts,
+    perf_max_baseline_age_days, ratchet_perf_contract, run_perf, search_comparison,
+    stamp_contract_provenance,
 };
 use a2_ephyra_adapter::driver::{run_copyin_slow, run_copyin_slow_copy};
 use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
@@ -85,6 +87,76 @@ fn perf_contracts_three_values_and_ratchet() {
     assert!(rom.ceiling > rom.baseline && rom.ceiling <= 12200.0);
     assert!(rom.ceiling <= cycle_bound_for(&rom_case, false) as f64);
     assert_eq!(cycle_bound_for(&rom_case, false), 12200);
+
+    // A2-2343: RAM measured frontier lengths beyond 600 carry three-value
+    // contracts whose ceilings never loosen the fitted guardrail; ROM
+    // non-600 lengths have no measured anchor and stay fitted-only.
+    for (len, baseline) in [(0u16, 93.0), (1, 130.0), (25, 500.0),
+                             (100, 1422.0), (255, 3347.0), (256, 3452.0)] {
+        let case = a2_ephyra_adapter::case::CopyCase {
+            length: len,
+            ..base.case.clone()
+        };
+        let c = perf_contract_for_case(&case)
+            .expect("frontier contract")
+            .unwrap_or_else(|| panic!("len {len} must have a contract"));
+        assert_eq!(c.name, format!("rock:perf-copyin-ram-{len}"));
+        assert_eq!(c.baseline, baseline, "len {len} measured frontier baseline");
+        assert!(c.objective < c.baseline && c.baseline < c.ceiling);
+        assert!(
+            c.ceiling <= cycle_bound_for(&case, false) as f64,
+            "len {len} ceiling {} must not loosen fitted bound {}",
+            c.ceiling, cycle_bound_for(&case, false));
+    }
+    for len in [100u16, 255, 256] {
+        let case = a2_ephyra_adapter::case::CopyCase { length: len, ..base.case.clone() };
+        let c = perf_contract_for_case(&case).unwrap().unwrap();
+        assert_eq!(c.ceiling as u64, cycle_bound_for(&case, false),
+                   "len {len} ceiling tracks the fitted guardrail exactly");
+    }
+    let rom_100 = a2_ephyra_adapter::case::CopyCase {
+        card_state: CardState::Rom, length: 100, ..base.case.clone()
+    };
+    assert!(perf_contract_for_case(&rom_100).expect("rom lookup").is_none(),
+            "ROM non-600 stays on the fitted guardrail (no fabricated baseline)");
+    let ram_42 = a2_ephyra_adapter::case::CopyCase { length: 42, ..base.case.clone() };
+    assert!(perf_contract_for_case(&ram_42).expect("ram lookup").is_none(),
+            "unanchored RAM lengths stay on the fitted guardrail");
+
+    // A2-2343 freshness: strict UTC parsing, stale/sha-drift/missing
+    // warnings, provenance stamping, and malformed-value rejection.
+    assert_eq!(
+        parse_utc_days("2026-12-20T00:00:00Z").unwrap()
+            - parse_utc_days("2026-12-01T00:00:00Z").unwrap(), 19);
+    assert!(parse_utc_days("2026-02-30T00:00:00Z").is_none());
+    assert!(parse_utc_days("2026-13-01T00:00:00Z").is_none());
+    assert!(parse_utc_days("2026-12-01").is_none());
+    assert_eq!(perf_max_baseline_age_days().expect("age bound"), 180.0);
+    let stamped = stamp_contract_provenance(
+        &ram, "2026-12-01T00:00:00Z", &"a".repeat(40)).expect("stamp");
+    assert!(baseline_freshness_warnings(
+        std::slice::from_ref(&stamped), 180.0, "2026-12-20T00:00:00Z",
+        Some(&"a".repeat(40))).is_empty());
+    assert!(baseline_freshness_warnings(
+        std::slice::from_ref(&stamped), 180.0, "2028-01-01T00:00:00Z", None)
+        .iter().any(|w| w.contains("is stale")));
+    assert!(baseline_freshness_warnings(
+        std::slice::from_ref(&stamped), 180.0, "2026-12-20T00:00:00Z",
+        Some(&"b".repeat(40))).iter().any(|w| w.contains("!= head sha")));
+    assert!(baseline_freshness_warnings(
+        std::slice::from_ref(&ram), 180.0, "2026-12-20T00:00:00Z", None)
+        .iter().any(|w| w.contains("no recorded_utc/recorded_sha")));
+    assert!(stamp_contract_provenance(&ram, "2026-13-01T00:00:00Z", &"a".repeat(40)).is_err());
+    assert!(stamp_contract_provenance(&ram, "2026-12-01T00:00:00Z", "deadbeef").is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"][0]["recorded_utc"] = serde_json::json!("2026-02-30T00:00:00Z");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"][0]["recorded_sha"] = serde_json::json!("Z".repeat(40));
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["max_baseline_age_days"] = serde_json::json!(0);
+    })).is_err());
 
     // Explicit apply flag: proposal only, then qualified improvement moves down.
     // Derive the candidate from the live baseline so a previously applied
@@ -236,7 +308,7 @@ fn perf_property() {
 fn perf_pareto_frontier_sweep() {
     // Pareto sweep: cycles must be non-decreasing in len (fixed offsets)
     // and every point under the bound; worst ratio recorded at large len.
-    let lens = [0u16, 1, 2, 3, 31, 32, 33, 100, 254, 255, 256, 257, 511, 512, 600];
+    let lens = [0u16, 1, 2, 3, 25, 31, 32, 33, 100, 254, 255, 256, 257, 511, 512, 600];
     let mut prev: Option<u64> = None;
     let mut worst_ratio = 0f64;
     for &len in &lens {
