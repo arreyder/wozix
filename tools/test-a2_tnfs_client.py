@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -73,6 +74,57 @@ def run_raw(*args, timeout=15):
     return subprocess.run(
         [sys.executable, "-I", "-B", str(TOOL), *map(str, args)],
         capture_output=True, text=True, cwd=str(ROOT), timeout=timeout)
+
+
+class ScriptedUdpServer:
+    """Loopback-only deterministic responder for bad/stale/dropped datagrams."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.errors = []
+        self.seen = []
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.settimeout(0.02)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(
+            target=self._loop, name="scripted-tnfs", daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(t.MAX_MESSAGE_BYTES + 64)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.seen.append(bytes(data))
+            try:
+                replies = self.handler(bytes(data))
+            except Exception as exc:  # noqa: BLE001 - surfaced by test assertion
+                self.errors.append(exc)
+                continue
+            if replies is None:
+                continue
+            if isinstance(replies, (bytes, bytearray)):
+                replies = [replies]
+            for reply in replies:
+                if reply is None:
+                    continue
+                try:
+                    self._sock.sendto(bytes(reply), addr)
+                except OSError:
+                    break
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
 
 
 class FakeServerCliTests(unittest.TestCase):
@@ -223,6 +275,155 @@ class FakeServerCliTests(unittest.TestCase):
             p = run_cli(self.port, *argv)
             self.assertEqual(p.returncode, 2, (argv, p.stderr))
 
+    def test_write_create_trunc_append_and_errors(self):
+        first = self.json_cli("write", "/OUT.TXT", "--data", "hello write\n")
+        self.assertEqual(first["schema"], "a2-tnfs-client-write-v1")
+        self.assertEqual(first["path"], "/OUT.TXT")
+        self.assertEqual(first["flags"], cli.DEFAULT_WRITE_FLAGS)
+        self.assertEqual(first["mode"], 0o644)
+        self.assertEqual(first["mode_octal"], "0o644")
+        self.assertEqual((first["bytes"], first["chunks"], first["written"]),
+                         (12, 1, 12))
+        self.assertEqual(first["stat"]["size"], 12)
+        self.assertNotIn("session", first)
+        # Byte-deterministic repeat on the fixed-clock fake server.
+        self.assertEqual(self.json_cli("write", "/OUT.TXT", "--data",
+                                       "hello write\n"), first)
+        self.assertEqual(self.server.fs.read_file("/OUT.TXT"),
+                         b"hello write\n")
+
+        # Default O_TRUNC replaces the old contents.
+        trunc = self.json_cli("write", "/OUT.TXT", "--data", "xy")
+        self.assertEqual((trunc["bytes"], trunc["written"],
+                          trunc["stat"]["size"]), (2, 2, 2))
+        self.assertEqual(self.server.fs.read_file("/OUT.TXT"), b"xy")
+
+        # O_APPEND adds to the existing file (O_WRONLY|O_CREAT|O_APPEND).
+        append_flags = t.O_WRONLY | t.O_CREAT | t.O_APPEND
+        app = self.json_cli("write", "/OUT.TXT", "--data", "z",
+                            "--flags", hex(append_flags))
+        self.assertEqual((app["written"], app["stat"]["size"]), (1, 3))
+        self.assertEqual(self.server.fs.read_file("/OUT.TXT"), b"xyz")
+
+        # Binary-safe --data-hex, chunking and create mode.
+        payload = bytes(range(256)) * 3
+        wr = self.json_cli("write", "/BIN.DAT", "--data-hex", payload.hex(),
+                           "--chunk", "100", "--mode", "0600")
+        self.assertEqual((wr["bytes"], wr["written"], wr["chunks"]),
+                         (len(payload), len(payload), 8))
+        self.assertEqual(wr["stat"]["mode"], t.S_IFREG | 0o600)
+        self.assertEqual(self.server.fs.read_file("/BIN.DAT"), payload)
+
+        # Raw --input FILE payload and missing input validation.
+        with tempfile.TemporaryDirectory(prefix="a2tnfs-client-in-") as td:
+            src = Path(td) / "in.bin"
+            raw = b"\x00input\xff" * 100
+            src.write_bytes(raw)
+            wi = self.json_cli("write", "/IN.DAT", "--input", str(src),
+                               "--chunk", "64")
+            self.assertEqual((wi["bytes"], wi["written"], wi["chunks"]),
+                             (len(raw), len(raw), 11))
+            self.assertEqual(self.server.fs.read_file("/IN.DAT"), raw)
+            p = run_cli(self.port, "write", "/NOINPUT.TXT", "--input",
+                        str(Path(td) / "missing.bin"))
+            self.assertEqual((p.returncode, p.stdout), (2, ""))
+            self.assertIn("cannot read input", p.stderr)
+            self.assertEqual(self.server.sessions, {})
+
+        # Empty payload creates/truncates an empty file with zero chunks.
+        empty = self.json_cli("write", "/EMPTY.NEW", "--data", "")
+        self.assertEqual((empty["bytes"], empty["chunks"],
+                          empty["written"], empty["stat"]["size"]),
+                         (0, 0, 0, 0))
+
+        # Exclusive create succeeds once, then EEXIST.
+        excl_flags = t.O_WRONLY | t.O_CREAT | t.O_EXCL
+        self.assertEqual(self.json_cli("write", "/EXCL.NEW", "--data", "e",
+                                       "--flags", hex(excl_flags))["written"],
+                         1)
+        p = run_cli(self.port, "write", "/EXCL.NEW", "--data", "e2",
+                    "--flags", hex(excl_flags))
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EEXIST (0x0b) on OPEN", p.stderr)
+        self.assertEqual(self.server.sessions, {})
+
+        # Server status failures keep exit 1 and leak no session.
+        for argv, needle in (
+                (("write", "/MISSING.TXT", "--data", "x", "--flags", "2"),
+                 "ENOENT (0x02) on OPEN"),
+                (("write", "/NODIR/X.TXT", "--data", "x"),
+                 "ENOENT (0x02) on OPEN"),
+                (("write", "/DIR", "--data", "x"),
+                 "EISDIR (0x0d) on OPEN")):
+            p = run_cli(self.port, *argv)
+            self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+            self.assertIn(needle, p.stderr)
+            self.assertEqual(self.server.sessions, {})
+        self.server.fs.add_file("/RO.TXT", b"ro", mode=0o444,
+                                mtime=1700000400, ctime=1700000400)
+        p = run_cli(self.port, "write", "/RO.TXT", "--data", "x")
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EACCES (0x09) on OPEN", p.stderr)
+        self.assertEqual(self.server.sessions, {})
+        self.assertEqual(self.server.fs.read_file("/RO.TXT"), b"ro")
+
+        # Local validation/usage failures exit 2 before any session opens.
+        bads = (
+            ("--flags", "1"), ("--flags", "0x1000"), ("--mode", "9999"),
+            ("--chunk", "0"), ("--chunk", "513"),
+        )
+        for extra in bads:
+            p = run_cli(self.port, "write", "/X", "--data", "x", *extra)
+            self.assertEqual((p.returncode, p.stdout), (2, ""),
+                             (extra, p.stderr))
+            self.assertEqual(self.server.sessions, {})
+        for argv in (("write", "/X", "--data-hex", "0"),
+                     ("write", "/X", "--data-hex", "zz"),
+                     ("write", "/X"),
+                     ("write", "/X", "--data", "x", "--data-hex", "78")):
+            p = run_cli(self.port, *argv)
+            self.assertEqual((p.returncode, p.stdout), (2, ""),
+                             (argv, p.stderr))
+            self.assertEqual(self.server.sessions, {})
+
+    def test_path_traversal_local_guards(self):
+        cases = (
+            (("stat", "/../HELLO.TXT"), "may not contain '..'"),
+            (("open", "/DIR/../HELLO.TXT"), "may not contain '..'"),
+            (("read", "/DIR/../../etc/passwd"), "may not contain '..'"),
+            (("dir", "/DIR/.."), "may not contain '..'"),
+            (("write", "/../ESCAPE.TXT", "--data", "x"),
+             "may not contain '..'"),
+            (("write", "/DIR/..hidden", "--data", "x"),
+             "may not contain '..'"),
+            (("stat", "relative"), "must be absolute"),
+            (("dir", ""), "must be absolute"),
+            (("read", "/" + "A" * 256), "too long"),
+        )
+        for argv, needle in cases:
+            p = run_cli(self.port, *argv)
+            self.assertEqual((p.returncode, p.stdout), (2, ""),
+                             (argv, p.stderr))
+            self.assertIn(needle, p.stderr)
+            self.assertEqual(self.server.sessions, {})
+        for mp in ("/../x", "relative", "/" + "M" * 260):
+            p = run_cli(self.port, "mount", extra_global=("--mountpoint", mp))
+            self.assertEqual((p.returncode, p.stdout), (2, ""),
+                             (mp, p.stderr))
+            self.assertEqual(self.server.sessions, {})
+        # Ordinary dot-names remain usable; only '..' is refused.
+        hidden = self.json_cli("stat", "/DIR/.HIDDEN")
+        self.assertEqual(hidden["stat"]["size"], 1)
+        self.assertFalse(any("ESCAPE" in name for name in self.server.fs.nodes))
+        # Library path validation is directly testable.
+        self.assertEqual(cli.validate_path("/DIR/.HIDDEN"), "/DIR/.HIDDEN")
+        for bad in (None, "", "rel", "/a/../b", "/a/..hidden",
+                    "/a/\x00b", "/" + "x" * 256):
+            with self.assertRaises(cli.ClientError):
+                cli.validate_path(bad)
+        with self.assertRaises(cli.ClientError):
+            cli.validate_path("/" + "x" * 256, "mountpoint")
+
     def test_dir_plain_and_opendirx(self):
         plain = self.json_cli("dir", "/")
         self.assertEqual(plain["schema"], "a2-tnfs-client-dir-v1")
@@ -289,6 +490,142 @@ class FakeServerCliTests(unittest.TestCase):
         self.assertEqual(self.server.sessions, {})
 
 
+class MalformedProtocolTests(unittest.TestCase):
+    """Malformed/stale/dropped datagram and strict framing negatives."""
+
+    def _scripted(self, handler):
+        srv = ScriptedUdpServer(handler)
+        self.addCleanup(srv.stop)
+        return srv
+
+    def test_malformed_and_stale_responses_ignored(self):
+        unmounts = []
+
+        def handler(data):
+            req = t.decode_request(data)
+            if req.cmd == t.CMD_MOUNT:
+                good = t.encode_response(7, req.seq, req.cmd, t.ERR_OK,
+                                         t.encode_mount_reply((1, 3), 1000))
+                return [
+                    b"\x00\x01",  # truncated response header
+                    t.encode_response(7, (req.seq + 1) & 0xFF, req.cmd,
+                                      t.ERR_OK,
+                                      t.encode_mount_reply((1, 3), 1000)),
+                    t.encode_response(7, req.seq, t.CMD_STAT, t.ERR_OK, b""),
+                    good,
+                ]
+            if req.cmd == t.CMD_UMOUNT:
+                unmounts.append(req.conn_id)
+                return t.encode_response(req.conn_id, req.seq, req.cmd,
+                                         t.ERR_OK)
+            raise AssertionError("unexpected command %r" % req.cmd)
+
+        srv = self._scripted(handler)
+        p = run_cli(srv.port, "mount",
+                    extra_global=("--timeout", "0.5", "--retries", "1"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual((out["session"], out["version"]), (7, [1, 3]))
+        self.assertEqual(unmounts, [7])
+        self.assertEqual(srv.errors, [])
+        self.assertEqual([t.decode_request(b).cmd for b in srv.seen],
+                         [t.CMD_MOUNT, t.CMD_UMOUNT])
+
+    def test_malformed_response_after_mount_fails_closed_and_unmounts(self):
+        state = {"mounts": 0, "stats": 0, "unmounts": 0}
+
+        def handler(data):
+            req = t.decode_request(data)
+            if req.cmd == t.CMD_MOUNT:
+                state["mounts"] += 1
+                return t.encode_response(9, req.seq, req.cmd, t.ERR_OK,
+                                         t.encode_mount_reply((1, 3), 1000))
+            if req.cmd == t.CMD_STAT:
+                state["stats"] += 1
+                return [b"\x09\x00",
+                        t.encode_response(10, req.seq, req.cmd,
+                                          t.ERR_OK, b""),
+                        t.encode_response(9, req.seq, t.CMD_OPEN,
+                                          t.ERR_OK, b"")]
+            if req.cmd == t.CMD_UMOUNT:
+                state["unmounts"] += 1
+                return t.encode_response(req.conn_id, req.seq, req.cmd,
+                                         t.ERR_OK)
+            raise AssertionError("unexpected command %r" % req.cmd)
+
+        srv = self._scripted(handler)
+        p = run_cli(srv.port, "stat", "/HELLO.TXT",
+                    extra_global=("--timeout", "0.05", "--retries", "1"))
+        self.assertEqual((p.returncode, p.stdout), (3, ""), p.stderr)
+        self.assertTrue(p.stderr.startswith("a2-tnfs-client: transport:"))
+        self.assertEqual(state, {"mounts": 1, "stats": 2, "unmounts": 1})
+        self.assertEqual(srv.errors, [])
+        # The two STAT attempts resent the same sequence number.
+        cmds = [(t.decode_request(b).cmd, t.decode_request(b).seq)
+                for b in srv.seen]
+        self.assertEqual(cmds, [(t.CMD_MOUNT, 0), (t.CMD_STAT, 1),
+                                (t.CMD_STAT, 1), (t.CMD_UMOUNT, 2)])
+
+    def test_dropped_datagrams_timeout_and_retry_identical_packet(self):
+        def handler(data):
+            return None
+
+        srv = self._scripted(handler)
+        p = run_cli(srv.port, "mount",
+                    extra_global=("--timeout", "0.05", "--retries", "1"))
+        self.assertEqual((p.returncode, p.stdout), (3, ""), p.stderr)
+        self.assertTrue(p.stderr.startswith("a2-tnfs-client: transport:"))
+        self.assertEqual(len(srv.seen), 2)
+        self.assertEqual(srv.seen[0], srv.seen[1])
+        req = t.decode_request(srv.seen[0])
+        self.assertEqual((req.conn_id, req.seq, req.cmd), (0, 0, t.CMD_MOUNT))
+        self.assertEqual(srv.errors, [])
+
+    def test_raw_framing_malformed_requests_dropped_without_mutation(self):
+        for bad in (b"", b"\x00\x00\x00", b"\x00" * 533):
+            with self.assertRaises(t.TnfsCodecError):
+                t.decode_request(bad)
+        for bad in (b"", b"\x00\x00\x00\x00"):
+            with self.assertRaises(t.TnfsCodecError):
+                t.decode_response(bad)
+        srv = t.TnfsOracleServer(seeded_fs())
+        port = srv.start()
+        self.addCleanup(srv.stop)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(0.15)
+        self.addCleanup(sock.close)
+        addr = ("127.0.0.1", port)
+        for bad in (b"\x00\x00\x00",
+                    t.encode_request(0, 0, t.CMD_MOUNT, b"\x02"),
+                    t.encode_request(0, 0, t.CMD_MOUNT, b"\x02\x01/"),
+                    b"\x00" * 533):
+            sock.sendto(bad, addr)
+            with self.assertRaises(socket.timeout):
+                sock.recvfrom(1024)
+        self.assertEqual(srv.sessions, {})
+        # Establish a real session, then prove a malformed OPEN payload is
+        # dropped with no reply and no mutation of session/fd state.
+        sock.sendto(t.encode_request(
+            0, 0, t.CMD_MOUNT,
+            t.encode_mount_payload("/", "", "", (1, 3))), addr)
+        data, _ = sock.recvfrom(1024)
+        resp = t.decode_response(data)
+        self.assertEqual((resp.status, resp.cmd), (t.ERR_OK, t.CMD_MOUNT))
+        sid = resp.conn_id
+        self.assertEqual(len(srv.sessions), 1)
+        sock.sendto(t.encode_request(sid, 1, t.CMD_OPEN, b"\x00"), addr)
+        with self.assertRaises(socket.timeout):
+            sock.recvfrom(1024)
+        self.assertEqual(len(srv.sessions), 1)
+        self.assertTrue(all(not s.fds for s in srv.sessions.values()))
+        sock.sendto(t.encode_request(sid, 2, t.CMD_UMOUNT, b""), addr)
+        data, _ = sock.recvfrom(1024)
+        resp = t.decode_response(data)
+        self.assertEqual(resp.status, t.ERR_OK)
+        self.assertEqual(srv.sessions, {})
+
+
 def _free_udp_port():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -323,8 +660,10 @@ class RealTnfsdTests(unittest.TestCase):
         cls.log_path = Path(cls.tmpdir.name) / "tnfsd.log"
         cls.log_file = cls.log_path.open("wb")
         cls.port = _free_udp_port()
+        # Writable loopback temp root (no -r): read tests stay read-only by
+        # operation, while write/append/exclusive tests exercise real WRITE.
         cls.proc = subprocess.Popen(
-            [tnfsd, "-b", "127.0.0.1", "-p", str(cls.port), "-r", str(root)],
+            [tnfsd, "-b", "127.0.0.1", "-p", str(cls.port), str(root)],
             stdout=cls.log_file, stderr=subprocess.STDOUT,
             cwd=str(ROOT))
         # Wait until the server answers a mount probe.
@@ -464,6 +803,91 @@ class RealTnfsdTests(unittest.TestCase):
         rd = self.cli("read", "/A.TXT", extra_global=("--mountpoint", "/DIR"))
         self.assertEqual(rd["data_hex"], b"alpha".hex())
 
+    def test_real_tnfsd_path_traversal_refused_local(self):
+        escape = self.root.parent / "ESCAPE.TXT"
+        cases = (
+            (("stat", "/../HELLO.TXT"), "may not contain '..'"),
+            (("read", "/DIR/../../HELLO.TXT"), "may not contain '..'"),
+            (("write", "/../ESCAPE.TXT", "--data", "x"),
+             "may not contain '..'"),
+            (("write", "/DIR/..hidden", "--data", "x"),
+             "may not contain '..'"),
+            (("read", "HELLO.TXT"), "must be absolute"),
+        )
+        for argv, needle in cases:
+            p = run_cli(self.port, *argv, timeout=20)
+            self.assertEqual((p.returncode, p.stdout), (2, ""),
+                             (argv, p.stderr))
+            self.assertIn(needle, p.stderr)
+            self.assertFalse(escape.exists())
+            self.assertFalse((self.root / "ESCAPE.TXT").exists())
+            self.assertFalse((self.root / "DIR" / "..hidden").exists())
+        p = run_cli(self.port, "mount", timeout=20,
+                    extra_global=("--mountpoint", "/../x"))
+        self.assertEqual((p.returncode, p.stdout), (2, ""), p.stderr)
+        self.assertIn("may not contain '..'", p.stderr)
+        # The local guard did not disturb the real server or existing files.
+        rd = self.cli("read", "/HELLO.TXT")
+        self.assertEqual(rd["data_hex"], b"hello tnfs\n".hex())
+
+    def test_real_tnfsd_write_read_append_and_errors(self):
+        wr = self.cli("write", "/WRITE.TXT", "--data", "hello real\n")
+        self.assertEqual(wr["schema"], "a2-tnfs-client-write-v1")
+        self.assertEqual((wr["bytes"], wr["written"], wr["chunks"]),
+                         (11, 11, 1))
+        self.assertEqual(wr["stat"]["size"], 11)
+        self.assertEqual((self.root / "WRITE.TXT").read_bytes(),
+                         b"hello real\n")
+        rd = self.cli("read", "/WRITE.TXT")
+        self.assertEqual(rd["data_hex"], b"hello real\n".hex())
+
+        # Default O_TRUNC replaces, O_APPEND appends.
+        self.cli("write", "/WRITE.TXT", "--data", "ab")
+        self.assertEqual((self.root / "WRITE.TXT").read_bytes(), b"ab")
+        app_flags = t.O_WRONLY | t.O_CREAT | t.O_APPEND
+        app = self.cli("write", "/WRITE.TXT", "--data", "cd",
+                       "--flags", hex(app_flags))
+        self.assertEqual((app["written"], app["stat"]["size"]), (2, 4))
+        self.assertEqual((self.root / "WRITE.TXT").read_bytes(), b"abcd")
+
+        # Chunked binary --data-hex and --input round-trips.
+        payload = bytes(range(256)) * 2
+        wb = self.cli("write", "/BIN.DAT", "--data-hex", payload.hex(),
+                      "--chunk", "128")
+        self.assertEqual((wb["bytes"], wb["written"], wb["chunks"]),
+                         (512, 512, 4))
+        self.assertEqual((self.root / "BIN.DAT").read_bytes(), payload)
+        with tempfile.TemporaryDirectory(prefix="a2tnfs-client-real-in-") as td:
+            src = Path(td) / "in.bin"
+            raw = b"\x00real\xff" * 100
+            src.write_bytes(raw)
+            wi = self.cli("write", "/INPUT.DAT", "--input", str(src),
+                          "--chunk", "200")
+            self.assertEqual((wi["bytes"], wi["written"], wi["chunks"]),
+                             (len(raw), len(raw), 3))
+            self.assertEqual((self.root / "INPUT.DAT").read_bytes(), raw)
+            rback = self.cli("read", "/INPUT.DAT", "--chunk", "77")
+            self.assertEqual(rback["data_hex"], raw.hex())
+
+        # Real-server status failures and local guards.
+        excl_flags = t.O_WRONLY | t.O_CREAT | t.O_EXCL
+        p = run_cli(self.port, "write", "/WRITE.TXT", "--data", "x",
+                    "--flags", hex(excl_flags), timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EEXIST (0x0b) on OPEN", p.stderr)
+        p = run_cli(self.port, "write", "/NOFILE.REAL", "--data", "x",
+                    "--flags", "2", timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("ENOENT (0x02) on OPEN", p.stderr)
+        p = run_cli(self.port, "write", "/DIR", "--data", "x", timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EISDIR (0x0d) on OPEN", p.stderr)
+        p = run_cli(self.port, "write", "/X", "--data", "x",
+                    "--flags", "1", timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (2, ""), p.stderr)
+        self.assertIn("O_WRONLY or O_RDWR", p.stderr)
+        self.assertEqual(self.proc.poll(), None)
+
 
 class HygieneTests(unittest.TestCase):
     def test_client_stdlib_only_and_local_safety(self):
@@ -497,12 +921,16 @@ class HygieneTests(unittest.TestCase):
     def test_doc_and_wiring_present(self):
         self.assertTrue(DOC.is_file(), "missing design doc %s" % DOC)
         doc = DOC.read_text(encoding="utf-8")
-        for needle in ("A2-2210", "tnfsd", "mount", "open", "read", "dir",
-                       "stat", "in-process fake", "Proven", "Tested",
-                       "Trusted", "Out of Scope", "SKIP"):
+        for needle in ("A2-2210", "A2-2245", "tnfsd", "mount", "open",
+                       "read", "write", "dir", "stat", "in-process fake",
+                       "Proven", "Tested", "Trusted", "Out of Scope", "SKIP"):
             self.assertIn(needle, doc)
         self.assertIn("tools/test-a2_tnfs_client.py",
                       WIRING.read_text(encoding="utf-8"))
+        trunk = (ROOT / "scripts" / "test-trunk-ci.sh").read_text(
+            encoding="utf-8")
+        self.assertIn("tools/test-a2_tnfs_client.py", trunk)
+        self.assertIn("tools/test-a2_tnfs_oracle.py", trunk)
         self.assertNotIn("services", TOOL.read_text(encoding="utf-8"))
 
 
