@@ -574,6 +574,19 @@ class A2FlashCogsCliTests(unittest.TestCase):
         self.assertEqual((stats['window'], stats['crc']), ('8', 'off'))
         self.assertGreaterEqual(fake.expect, 32)
 
+    def test_cogs_fast_flag_selects_no_crc_window8(self):
+        # A2-2401: the one-flag --fast selector (FL_NOCRC + pipelined window 8)
+        # drives the shared flash() path over the --cogs TCP transport too.
+        path = self.image(64)
+        r, fake = self.run_cogs(['--fast', '--stats', path])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_identical(path, fake, r.stdout)
+        self.assertEqual(fake.starts, [(2, a2flash.FL_NOCRC, 0, 64)])
+        stats = dict(kv.split('=', 1) for kv in
+                     [l for l in r.stdout.splitlines() if 'stats: ' in l][0].split('stats: ')[1].split()
+                     if '=' in kv)
+        self.assertEqual((stats['window'], stats['crc']), ('8', 'off'))
+
     def test_cogs_no_crc_falls_back_when_apple_refuses(self):
         path = self.image(4)
         r, fake = self.run_cogs(['--no-crc', path], fake_kw={'refuse_nocrc': True})

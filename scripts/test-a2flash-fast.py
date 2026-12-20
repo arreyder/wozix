@@ -600,6 +600,36 @@ class Fast(unittest.TestCase):
                 self.apple.close()
                 self.apple = None
 
+    def test_fast_abbreviated_explicit_window_wins(self):
+        # A2-2401: argparse accepts unambiguous abbreviations (--win for
+        # --window); an explicit abbreviated window must win over the --fast
+        # default exactly like --window/--window= do, not be overridden to 8.
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--fast', '--win', '4', '--json', path])
+        self.assertEqual(rc, 0, out + err)
+        doc = json.loads(out)
+        self.assertEqual((doc['window_requested'], doc['window_effective'],
+                          doc['no_crc'], doc['no_crc_requested']), (4, 4, True, True))
+        self.assert_identical(path, out)
+
+    def test_fast_no_crc_refusal_keeps_window_with_crc_back_on(self):
+        # A2-2401: an Apple that refuses FL_NOCRC under --fast falls back to
+        # CRC-checked datagrams but keeps the pipelined window; stats must
+        # report crc=on with the effective window, and bytes stay identical.
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--fast', '--stats', '--json', path], refuse_nocrc=True)
+        self.assertEqual(rc, 0, out + err)
+        doc = json.loads(out)
+        self.assertEqual((doc['no_crc'], doc['no_crc_requested'],
+                          doc['window_requested'], doc['window_effective']),
+                         (False, True, 8, 8))
+        self.assertEqual([s[1] for s in self.apple.starts], [a2flash.FL_NOCRC, 0])
+        self.assertIn('falling back', err)
+        self.assert_identical(path, out)
+        self.assertGreaterEqual(self.apple.burst_max, 8)
+
     def test_fast_flag_json_reports_requested_mode(self):
         path = self.image(16)
         rc, out, err, _ = self.run_tool(['--unit', '2', '--fast', '--json', path])

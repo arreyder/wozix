@@ -555,8 +555,9 @@ def main(argv=None):
     ap.add_argument('--no-crc', action='store_true', help='rely on the UDP checksum (faster)')
     ap.add_argument('--fast', action='store_true',
                     help='fast mode: --no-crc with --window %d (an explicit --window wins)' % FAST_WINDOW)
-    ap.add_argument('--window', type=number, default=1,
-                    help='data datagrams kept in flight, 1 to 32 (1 = one at a time)')
+    ap.add_argument('--window', type=number, default=None,
+                    help='data datagrams kept in flight, 1 to 32 (1 = one at a time; '
+                         'default 1, or %d with --fast)' % FAST_WINDOW)
     ap.add_argument('--stats', action='store_true', help='one summary line at the end')
     ap.add_argument('--json', action='store_true',
                     help='print one deterministic JSON result object on stdout (progress on stderr)')
@@ -570,8 +571,8 @@ def main(argv=None):
                              file=(sys.stderr if a.json else sys.stdout), flush=True)
     if a.fast:                    # A2-2351: one flag for the verified fast path; explicit --window wins
         a.no_crc = True
-        if not any(t == '--window' or t.startswith('--window=') for t in raw_argv):
-            a.window = FAST_WINDOW
+    if a.window is None:          # A2-2401: resolve the default here, after argparse, so any
+        a.window = FAST_WINDOW if a.fast else 1   # spelling of an explicit --window wins
     a.start_retries = a.retries
     a.no_crc_requested = bool(a.no_crc)
     a.window_effective = 1
