@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""A2-2037/A2-2257 fast-mode host tests for tools/a2flash.py: pipelined UDP windows,
---no-crc, fail-closed validation and deterministic --json results.
+"""A2-2037/A2-2257/A2-2287 fast-mode host tests for tools/a2flash.py: pipelined UDP
+windows, --no-crc, fail-closed validation, deterministic JSON status/progress and the
+Unit-1 gate.
 
 A scripted Apple on 127.0.0.1 (UDP, the A2-958 protocol) receives the image and has to come
 out byte-identical to the file, window or no window, clean link or lossy one. --rtt models
@@ -374,7 +375,8 @@ class Fast(unittest.TestCase):
     def test_bad_timeout_retries_and_port_refused_before_sending(self):
         path = self.image(1)
         bad = [('--timeout', '0'), ('--timeout', '-0.1'), ('--timeout', 'nan'),
-               ('--timeout', 'inf'), ('--retries', '0'), ('--retries', '-2'),
+               ('--timeout', 'inf'), ('--timeout', '301'), ('--timeout', '1e309'),
+               ('--retries', '0'), ('--retries', '-2'), ('--retries', '1001'),
                ('--port', '0'), ('--port', '65536')]
         for opt, value in bad:
             with self.subTest(opt=opt, value=value):
@@ -488,6 +490,91 @@ class Fast(unittest.TestCase):
         self.assertEqual((doc['ok'], doc['status']), (False, 'no_answer'))
         self.assertIn('stopped answering', doc['error'])
         self.assertNotIn('written in', out)
+
+    def test_json_validation_errors_and_unit1_gate_are_single_objects(self):
+        # A2-2287: machine-readable failures also cover CLI validation and the
+        # Unit-1 safety gate (exit 2), and nothing reaches the mocked Apple.
+        path = self.image(2)
+        cases = [
+            (['--unit', '1', '--no-crc', '--window', '8', '--json', path], '--allow-unit1'),
+            (['--unit', '2', '--window', '0', '--json', path], '--window'),
+            (['--unit', '2', '--timeout', '301', '--json', path], '--timeout'),
+            (['--unit', '2', '--retries', '1001', '--json', path], '--retries'),
+            (['--unit', '2', '--port', '70000', '--json', path], '--port'),
+            (['--unit', '2', '--window', 'x', '--json', path], '--window'),
+        ]
+        for args, needle in cases:
+            with self.subTest(args=args):
+                rc, out, err, _ = self.run_tool(args)
+                self.assertEqual(rc, 2, out + err)
+                self.assertEqual(len(out.splitlines()), 1, out)
+                doc = json.loads(out)
+                self.assertEqual((doc['schema'], doc['ok'], doc['status']),
+                                 ('a2flash-result-v1', False, 'invalid'))
+                self.assertIn(needle, doc['error'])
+                self.assertIn('a2flash:', err)
+                self.assertEqual(self.apple.got, [])
+                self.apple.close()
+                self.apple = None
+
+    def test_json_failure_reports_progress_and_requested_mode(self):
+        # A2-2287: a runtime failure carries the requested/effective fast-mode
+        # configuration and progress counters, not just unit/blocks/error.
+        path = self.image(8)
+        rc, out, err, took = self.run_tool(
+            ['--unit', '2', '--no-crc', '--window', '4', '--json', path], mute_after=2)
+        self.assertEqual(rc, 3, out + err)
+        self.assertLess(took, 15)
+        self.assertEqual(len(out.splitlines()), 1, out)
+        doc = json.loads(out)
+        self.assertEqual((doc['schema'], doc['ok'], doc['status'], doc['unit'], doc['blocks']),
+                         ('a2flash-result-v1', False, 'no_answer', 2, 8))
+        self.assertEqual((doc['flags'], doc['no_crc'], doc['no_crc_requested']),
+                         (a2flash.FL_NOCRC, True, True))
+        self.assertEqual((doc['window_requested'], doc['window_effective']), (4, 4))
+        self.assertEqual((doc['timeout'], doc['retries']), (0.3, 5))
+        self.assertGreater(doc['sent'], 0)
+        self.assertGreater(doc['resent'], 0)
+        self.assertEqual(doc['rewinds'], 0)
+        self.assertIn('stopped answering', doc['error'])
+        self.assertIn('stopped answering', err)
+        self.assertNotIn('written in', out)
+
+    def test_fast_timeout_and_retries_upper_bounds_accept_edges(self):
+        # A2-2287: finite upper bounds remain inclusive for the fastest path.
+        path = self.image(2)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--no-crc', '--window', '4', '--timeout', '300',
+             '--retries', '1000', '--json', path])
+        self.assertEqual(rc, 0, out + err)
+        doc = json.loads(out)
+        self.assertEqual((doc['status'], doc['timeout'], doc['retries']),
+                         ('written', 300.0, 1000))
+        self.assert_identical(path, out)
+
+    def test_json_unit1_allow_flag_reports_effective_flags(self):
+        # A2-2287: --allow-unit1 works with --json and still scopes FL_UNIT1 to unit 1.
+        path = self.image(16)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '1', '--allow-unit1', '--no-crc', '--window', '8', '--json', path])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(out.splitlines()), 1)
+        doc = json.loads(out)
+        flags = a2flash.FL_UNIT1 | a2flash.FL_NOCRC
+        self.assertEqual((doc['ok'], doc['status'], doc['flags'], doc['unit']),
+                         (True, 'written', flags, 1))
+        self.assertEqual(self.apple.starts, [(1, flags, 0, 16)])
+        self.assert_identical(path, out)
+
+    def test_trunk_ci_host_only_wires_fast_suite(self):
+        # A2-2287 audit: both UDP host suites stay gated in the host-only CI entrypoint.
+        trunk = os.path.join(ROOT, 'scripts', 'test-trunk-ci.sh')
+        if not os.path.isfile(trunk):
+            self.skipTest('scripts/test-trunk-ci.sh is not shipped in the public tree')
+        with open(trunk, encoding='utf-8') as fh:
+            script = fh.read()
+        self.assertIn('run python3 -I -B scripts/test-a2flash.py', script)
+        self.assertIn('run python3 -I -B scripts/test-a2flash-fast.py', script)
 
     def test_window_cuts_measured_round_trip_time(self):
         # 128 KiB = 128 datagrams; 4 ms of network each way, answers delivered on a timer.

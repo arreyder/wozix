@@ -345,18 +345,21 @@ ACKs before it writes, so a clean link keeps the window full; its `E_SEQ` rewind
 that draws two rewinds narrows the window back to one (the safe fallback). An Apple that refuses the no-CRC flag is
 retried CRC-checked. `--stats` prints one line (sent, resent, waits, rewinds, window, CRC mode). `--json` prints
 one deterministic result object on stdout (progress/stats go to stderr; no elapsed-time fields, and
-`window_effective` records a fallback to 1) with the same exit codes. Before any datagram is sent,
-`--window` (1..32), `--timeout` (finite > 0), `--retries` (>= 1), `--port` (1..65535), `--unit` (1..127) and
-`--first-block` are validated; an `E_SEQ` answer may only name a datagram already sent (future/out-of-range
-targets fail closed), and `FL_UNIT1` is set only for unit 1. On the scripted Apple at a 4 ms round trip, 128 KiB
-takes 0.09 s at `--window 16` against 0.64 s at the default (6.6-6.8x).
+`window_effective` records a fallback to 1) with the same exit codes. Usage/validation failures (including the
+Unit-1 `--allow-unit1` gate) also emit one `ok:false`, `status: "invalid"` JSON object with exit 2, and runtime
+failure objects include the requested/effective mode plus `sent`/`resent`/`rewinds` progress. Before any datagram
+is sent, `--window` (1..32), `--timeout` (finite, > 0, <= 300 s), `--retries` (1..1000), `--port` (1..65535),
+`--unit` (1..127) and `--first-block` are validated; an `E_SEQ` answer may only name a datagram already sent
+(future/out-of-range targets fail closed), and `FL_UNIT1` is set only for unit 1. On the scripted Apple at a 4 ms
+round trip, 128 KiB takes about 0.09 s at `--window 32` against about 0.87 s at the default (~10x).
 
 **Test.** `scripts/test-a2flash.sh` (HOST, no MAME, no device): `scripts/test-a2flash.py` (11 tests: framing, refusals,
 damaged/repeated/stale answers, a silent Apple, future-`E_SEQ` fail-closed, the stop-and-wait transfer),
-`scripts/test-a2flash-fast.py` (A2-2037/A2-2046/A2-2069/A2-2226/A2-2257, 25 tests: pipelined windows are
-byte-identical, loss recovery, the window fallback, the no-CRC fallback, fail-closed mute/bad-CRC/short-write
-cases, option validation before send, `--json` determinism/failure objects, Unit-1 guard and flag scoping, and a
-measured round-trip cut), `tools/test-a2cogs_slot6.py` (A2-2201/A2-2250, 22 tests: Slot-6 CoGS probe,
+`scripts/test-a2flash-fast.py` (A2-2037/A2-2046/A2-2069/A2-2226/A2-2257/A2-2287, 30 tests: pipelined windows
+are byte-identical, loss recovery, the window fallback, the no-CRC fallback, fail-closed mute/bad-CRC/short-write
+cases, option and timeout/retry upper-bound validation before send, `--json` determinism/validation/failure-progress
+objects, Unit-1 guard and flag scoping, and a measured round-trip cut), `tools/test-a2cogs_slot6.py`
+(A2-2201/A2-2250, 22 tests: Slot-6 CoGS probe,
 STATUS/CARDCFG config model and `a2flash.py --cogs` AF-over-TCP host tests), and `tools/test-a2w5500.py`
 (A2-2250, 16 tests: pure HOST W5500 SPI register/socket/MACRAW model and Slot-6 config/probe/reset-recovery
 tests; see `docs/architecture/a2cogs-slot6-transport.md`). The payload suites on the OS branches
