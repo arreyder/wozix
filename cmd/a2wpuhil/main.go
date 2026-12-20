@@ -6,6 +6,8 @@
 //
 //	a2wpuhil -dir <shared-dir> -device /dev/ttyACM0 [-lock F] [-sock] [-trace F]
 //	a2wpuhil -dir <shared-dir> -device /dev/pts/N -allow-pty   # host_cdc_daemon twin
+//	a2wpuhil --mock -replay builtin|corpus.json                # A2-2221 CI replay, no device
+//	a2wpuhil --mock -dir <shared-dir> [-sock]                  # in-process mock bridge
 package main
 
 import (
@@ -28,15 +30,35 @@ func main() {
 	sock := flag.Bool("sock", false, "also serve <dir>/wpuhil.sock")
 	trace := flag.String("trace", "", "write every register access to this file")
 	timeout := flag.Duration("timeout", 250*time.Millisecond, "per-frame response budget")
+	mock := flag.Bool("mock", false, "in-process mock backend (CI; never opens a device)")
+	replayPath := flag.String("replay", "", "replay corpus JSON file (or 'builtin') through the bridge and exit")
 	flag.Parse()
-	if *dir == "" || *dev == "" {
+	if *mock && *dev != "" {
+		fmt.Fprintln(os.Stderr, "a2wpuhil: -mock and -device are mutually exclusive")
+		os.Exit(2)
+	}
+	if *replayPath != "" && !*mock && *dev == "" {
+		fmt.Fprintln(os.Stderr, "a2wpuhil: -replay needs -mock (CI) or an explicit -device")
+		os.Exit(2)
+	}
+	if !*mock && (*dir == "" || *dev == "") && *replayPath == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
-	be, err := wpuhil.OpenDevice(*dev, wpuhil.DeviceOpts{LockPath: *lock, AllowPTY: *allowPTY})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	if *mock && *dir == "" && *replayPath == "" {
+		fmt.Fprintln(os.Stderr, "a2wpuhil: -mock serving needs -dir (or use -replay)")
+		os.Exit(2)
+	}
+	var be wpuhil.Backend
+	if *mock {
+		be = wpuhil.NewMockBackend()
+	} else {
+		var err error
+		be, err = wpuhil.OpenDevice(*dev, wpuhil.DeviceOpts{LockPath: *lock, AllowPTY: *allowPTY})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
 	defer be.Close()
 	id, err := wpuhil.Identify(be, 2*time.Second)
@@ -54,6 +76,38 @@ func main() {
 		}
 		defer tf.Close()
 		rf.Log = tf
+	}
+	if *replayPath != "" {
+		var corpus wpuhil.ReplayCorpus
+		if *replayPath == "builtin" {
+			corpus, err = wpuhil.DefaultCorpus()
+		} else {
+			var b []byte
+			b, err = os.ReadFile(*replayPath)
+			if err == nil {
+				corpus, err = wpuhil.LoadCorpus(b)
+			}
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		rep := wpuhil.Replay(rf, corpus)
+		for _, s := range rep.Steps {
+			verdict := "PASS"
+			if !s.Pass {
+				verdict = "FAIL"
+			}
+			fmt.Printf("STEP %s %s %s elapsed_ms=%d\n", s.Name, verdict, s.Detail, s.Duration.Milliseconds())
+		}
+		fmt.Printf("REPLAY corpus=%s steps=%d pass=%d fail=%d elapsed_ms=%d transacts=%d\n",
+			rep.Corpus, len(rep.Steps), rep.Passed, rep.Failed, rep.Elapsed.Milliseconds(), rep.Transacts)
+		if !rep.OK() {
+			fmt.Println("RESULT FAIL")
+			os.Exit(1)
+		}
+		fmt.Println("RESULT PASS")
+		return
 	}
 	if err := wpuhil.MakeFifos(*dir); err != nil {
 		fmt.Fprintln(os.Stderr, err)
