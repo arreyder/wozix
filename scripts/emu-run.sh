@@ -30,6 +30,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 img="" out="" profile="target" frames=600 keys="" secs=120 memdumps=""
 extra_env=()
+direct_env=()
+direct=0
+[[ ${A2_EMU_DIRECT:-0} == 1 ]] && direct=1
 network=none port="" cname="" speed="" gdbport="" uthernet=0 driver=apple2ee
 expect_sha="${A2_EXPECT_SHA256:-}" preflight_only=0
 while (($#)); do
@@ -42,7 +45,7 @@ while (($#)); do
     -k) keys=$2; shift 2 ;;
     -t) secs=$2; shift 2 ;;
     -m) memdumps=$2; shift 2 ;;
-    -e) extra_env+=(-e "$2"); shift 2 ;;   # harness env, e.g. -e A2_CAPS=off -e A2_KEY_DELAY=900
+    -e) extra_env+=(-e "$2"); direct_env+=("$2"); shift 2 ;;   # harness env, e.g. -e A2_CAPS=off -e A2_KEY_DELAY=900
     -N) network=$2; shift 2 ;;              # docker network: none (default) or host (live serial socket)
     -P) port=$2; shift 2 ;;                 # substituted for @PORT@ in the profile
     -n) cname=$2; shift 2 ;;                # docker container name
@@ -57,6 +60,8 @@ done
 [[ -n $out && ( -n $img || $profile == live-nmos || $profile == stock-nmos || $profile == wire-nmos ) ]] || { echo "usage: emu-run.sh -i IMAGE -o OUTDIR" >&2; exit 2; }
 [[ $driver == apple2e || $driver == apple2ee ]] || { echo "emu-run: unsupported driver $driver" >&2; exit 2; }
 [[ -f $ROOT/emulator/mame/profiles/$profile ]] || { echo "emu-run: no profile $profile" >&2; exit 2; }
+use_direct=0
+if ((direct)) && ((uthernet == 0)); then use_direct=1; fi
 
 # A2-467: docker run mounts $ROOT at /work, so the disk image and the output
 # dir must resolve under $ROOT; a /tmp path is unreachable inside the container
@@ -203,15 +208,29 @@ exec setpriv --reuid $uid --regid $gid --clear-groups env HOME=/tmp $quoted"
   printf '%s\n' "$wrapper" >"$out/wrapper.sh"   # what ran, for debugging
   : >"$out/ping.txt"; : >"$out/tap.txt"; : >"$out/tcp.txt"; : >"$out/http.txt"   # created as the user, appended by root
 fi
-timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" "${userargs[@]}" "${netargs[@]}" -e HOME=/tmp \
-  -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
-  -e A2_MEMDUMPS="$memdumps" "${extra_env[@]}" \
-  -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
-  "${mamecmd[@]}" >"$out/mame.log" 2>&1
-rc=$?
+if ((use_direct)); then
+  # A2-2246: native MAME in the current environment (NUC CI apple2-lab:dev
+  # has no Docker-in-Docker).  Run from $ROOT so relative -rompath/harness
+  # paths match the Docker /work layout; -U (uthernet) falls back to Docker
+  # below because its TAP network needs CAP_NET_ADMIN.  Each run gets its
+  # own HOME so parallel MAME cases do not share NVRAM.
+  mkdir -p "$out/home"
+  ( cd "$ROOT" && timeout --kill-after=5 $((secs + 30)) env HOME="$ROOT/$(rel "$out")/home" \
+      A2_OUT="$ROOT/$(rel "$out")" A2_FRAMES="$frames" A2_KEYS="$keys" \
+      A2_MEMDUMPS="$memdumps" "${direct_env[@]}" \
+      "${mamecmd[@]}" ) >"$out/mame.log" 2>&1
+  rc=$?
+else
+  timeout $((secs + 30)) docker run --rm "${name_args[@]}" --network "$network" "${userargs[@]}" "${netargs[@]}" -e HOME=/tmp \
+    -e A2_OUT="/work/$(rel "$out")" -e A2_FRAMES="$frames" -e A2_KEYS="$keys" \
+    -e A2_MEMDUMPS="$memdumps" "${extra_env[@]}" \
+    -v "$ROOT:/work" -w /work "$MAME_IMAGE" \
+    "${mamecmd[@]}" >"$out/mame.log" 2>&1
+  rc=$?
+fi
 set -e
 # timeout kills the docker client, which can leave MAME running
-if [[ $rc == 124 || $rc == 137 ]]; then
+if ((use_direct == 0)) && [[ $rc == 124 || $rc == 137 ]]; then
   docker rm -f "$cname" >/dev/null 2>&1 || true
 fi
 png=$(find "$out" -name '*.png' | head -1)

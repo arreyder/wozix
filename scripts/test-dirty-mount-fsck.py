@@ -31,6 +31,7 @@ import importlib.util
 spec = importlib.util.spec_from_file_location(
     "dirty_mount_fsck", os.path.join(ROOT, "scripts", "dirty-mount-fsck.py"))
 dmf = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = dmf
 spec.loader.exec_module(dmf)
 
 A2M = dmf.a2minix_bin()

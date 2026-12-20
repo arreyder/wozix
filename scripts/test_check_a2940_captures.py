@@ -21,6 +21,7 @@ CHECKER = os.path.join(HERE, "check-a2940-captures.py")
 
 spec = importlib.util.spec_from_file_location("a2940_check", CHECKER)
 check = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = check
 spec.loader.exec_module(check)
 
 BIN_COUNT = 184

@@ -46,6 +46,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location('dc', os.path.join(HERE, 'check-dead-code.py'))
 dc = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = dc
 spec.loader.exec_module(dc)
 
 TARGET = 'BankCopy'

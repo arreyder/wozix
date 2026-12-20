@@ -370,6 +370,7 @@ def _load_canonical_scorer():
                 raise TailError("cannot load canonical scorer %s" %
                                 CANONICAL_SCORER_PATH)
             scorer = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = scorer
             spec.loader.exec_module(scorer)
         except TailError:
             raise

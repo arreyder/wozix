@@ -25,6 +25,7 @@ MOCK = os.path.join(HERE, "a2937-mock-http.py")
 def load_mock():
     spec = importlib.util.spec_from_file_location("a2937_mock", MOCK)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

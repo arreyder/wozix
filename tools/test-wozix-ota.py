@@ -35,6 +35,7 @@ VECTOR_BYTES_PIN = 76605
 def _load(name, filename):
     spec = importlib.util.spec_from_file_location(name, TOOLS / filename)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

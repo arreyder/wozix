@@ -4,6 +4,7 @@ import argparse
 from binascii import crc_hqx
 import hashlib
 import importlib.util
+import sys
 import json
 from pathlib import Path
 import random
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "dc9b943df0c2c0c35904a80a83570b054d7af8fe"
 SPEC = importlib.util.spec_from_file_location("generator", ROOT / "scripts/gen-microkernels.py")
 GEN = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = GEN
 SPEC.loader.exec_module(GEN)
 BANKED = {"copy", "clear", "pipe", "smartport"}
 

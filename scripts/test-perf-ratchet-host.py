@@ -34,6 +34,7 @@ def load_module(name, path):
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location(name, str(path))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

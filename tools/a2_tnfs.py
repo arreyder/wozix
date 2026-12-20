@@ -16,6 +16,7 @@ re-exported; see docs/architecture/a2-tnfs.md.
 from __future__ import annotations
 
 import importlib.util
+import sys
 import os
 import struct
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ _spec = importlib.util.spec_from_file_location("_a2tnfs_impl", _IMPL_PATH)
 if _spec is None or _spec.loader is None:
     raise ImportError(f"cannot load TNFS implementation at {_IMPL_PATH}")
 _impl = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _impl
 _spec.loader.exec_module(_impl)
 
 CodecError = _impl.CodecError

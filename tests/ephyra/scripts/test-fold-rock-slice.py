@@ -330,6 +330,7 @@ def main():
         # 7. direct helper units: constant extraction shapes and hint rows.
         spec = importlib.util.spec_from_file_location("fold_rock_slice", SCRIPT)
         helper = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = helper
         spec.loader.exec_module(helper)
         abw = run(["git", "show", "%s:tests/ephyra/src/a2benchctl_wire.rs" % SRC]).stdout
         check("unit_sha_constants_multiline",

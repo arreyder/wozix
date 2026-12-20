@@ -40,6 +40,7 @@ HERE = Path(__file__).resolve().parent
 def _load(name, filename):
     spec = importlib.util.spec_from_file_location(name, HERE / filename)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

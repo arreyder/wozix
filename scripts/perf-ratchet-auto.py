@@ -67,6 +67,7 @@ def _load_scorer():
     spec = importlib.util.spec_from_file_location("a2_os_dogfood_score",
                                                   str(SCORER_PATH))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

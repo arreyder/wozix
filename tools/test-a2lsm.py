@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODULE_PATH = os.path.join(HERE, "a2lsm.py")
 _spec = importlib.util.spec_from_file_location("a2lsm", MODULE_PATH)
 lsm = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = lsm
 _spec.loader.exec_module(lsm)
 
 

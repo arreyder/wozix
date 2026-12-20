@@ -52,6 +52,10 @@ mame_smoke_init() {
         echo "mame-smoke: no MAME ROMs (apple2ee) found" >&2
         return 1
     fi
+    # A2-2246: roms/mame may be a symlink to the NUC read-only /roms mount.
+    # Dereference before cp -a so the per-run cache is a real writable copy,
+    # not an absolute symlink into /roms.
+    romsrc=$(realpath "$romsrc")
     local cached="$out/roms/mame"
     if [ ! -d "$cached/apple2ee" ] ||
        ! cmp -s "$romsrc/apple2ee"/*.chr "$cached/apple2ee"/*.chr 2>/dev/null; then
@@ -94,7 +98,9 @@ mame_smoke_run() {
     echo "== MAME smoke boot (container $cname) =="
     scripts/emu-run.sh "${args[@]}" > "$MS_DIR/runner.log" 2>&1
     MS_RC=$?
-    docker rm -f "$cname" >/dev/null 2>&1 || true
+    if [[ ${A2_EMU_DIRECT:-0} != 1 ]] && command -v docker >/dev/null 2>&1; then
+        docker rm -f "$cname" >/dev/null 2>&1 || true
+    fi
     echo "  emu-run rc=$MS_RC -> $MS_DIR/run/result.json"
     return $MS_RC
 }

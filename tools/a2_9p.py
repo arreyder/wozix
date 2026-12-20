@@ -20,6 +20,7 @@ Design note: docs/architecture/a2-9p.md.
 from __future__ import annotations
 
 import importlib.util
+import sys
 import os
 
 __all__ = [
@@ -38,6 +39,7 @@ _spec = importlib.util.spec_from_file_location("_a2_9p2000_impl", _IMPL_PATH)
 if _spec is None or _spec.loader is None:
     raise ImportError(f"cannot load 9P2000 implementation at {_IMPL_PATH}")
 _impl = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _impl
 _spec.loader.exec_module(_impl)
 
 NinePError = _impl.NinePError

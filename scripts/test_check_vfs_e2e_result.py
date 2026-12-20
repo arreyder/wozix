@@ -25,6 +25,7 @@ def load_checker():
     spec = importlib.util.spec_from_file_location(
         "check_vfs_e2e_result", os.path.join(HERE, "check-vfs-e2e-result.py"))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

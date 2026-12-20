@@ -21,6 +21,7 @@ _spec = _ilu.spec_from_file_location(
     'check_m7_phase5_run',
     os.path.join(REPO, 'scripts', 'check-m7-phase5-run.py'))
 chkmod = _ilu.module_from_spec(_spec)
+sys.modules[_spec.name] = chkmod
 _spec.loader.exec_module(chkmod)
 
 os.environ.setdefault('GOFLAGS', '-buildvcs=false')

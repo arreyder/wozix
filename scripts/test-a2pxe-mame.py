@@ -51,6 +51,7 @@ SOFTEV = bytes([0x03, 0xE0, 0x45])  # $03F2/$03F3/$03F4 (PWREDUP = $E0 ^ $A5)
 def load_serve():
     spec = importlib.util.spec_from_file_location("a2pxe_serve", SERVE)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

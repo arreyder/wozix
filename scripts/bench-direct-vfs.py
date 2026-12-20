@@ -8,6 +8,7 @@ completion marker. The simulated SmartPort does not charge device latency.
 """
 import argparse
 import importlib.util
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ def main():
     sibling = Path(__file__).with_name('bench-direct-workstation.py')
     spec = importlib.util.spec_from_file_location('workstation', sibling)
     workstation = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = workstation
     spec.loader.exec_module(workstation)
     workloads = [
         ('httpd-like 3 KiB', 'vfsread'),

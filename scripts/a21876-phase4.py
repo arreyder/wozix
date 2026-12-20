@@ -32,6 +32,7 @@ FAMILIES = ("vfs-walk", "http-get", "burst-mix")
 def load_ref():
     spec = importlib.util.spec_from_file_location("wpu_ref", REF)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

@@ -37,6 +37,7 @@ UNIT_TEXT_POOL = ('-1', '-255', 'x', '1x', '', ' 2')
 def load(path):
     spec = importlib.util.spec_from_file_location('abw_ctl', path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

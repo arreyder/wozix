@@ -15,6 +15,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("a2forth", os.path.join(HERE, "a2forth.py"))
 m = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = m
 spec.loader.exec_module(m)
 ForthMachine = m.ForthMachine
 ForthError = m.ForthError

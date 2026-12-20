@@ -45,6 +45,7 @@ def _load_canonical():
     path = HERE / "wozix-sysupdate.py"
     spec = importlib.util.spec_from_file_location("wozix_sysupdate", path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

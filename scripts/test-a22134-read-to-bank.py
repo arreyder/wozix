@@ -70,6 +70,7 @@ subprocess.run([str(ROOT / 'toolchains/.install/llvm-mos-repaired/bin/mos-common
 
 spec = importlib.util.spec_from_file_location('acct', HERE / 'a22118-exec-acct.py')
 acct = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = acct
 spec.loader.exec_module(acct)
 if not any(n == 'zone_src' for n, *_ in acct.COUNTERS):
     sys.exit('test-a22134: this tree has no pd_zone_src (build/direct is not an A2-2134 build)')

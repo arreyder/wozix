@@ -9,6 +9,7 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location(
     "gen_bin_hotspot_map", HERE / "gen-bin-hotspot-map.py")
 G = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = G
 spec.loader.exec_module(G)
 
 CHECKS = 0
