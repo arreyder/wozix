@@ -38,7 +38,11 @@ Fail-closed batch semantics:
     objective update first (objectives are never auto-changed);
   * any canonical ratchet refusal refuses the batch and writes nothing;
   * when all checks pass and ``--ratchet-apply`` is given, the updated
-    contract document is validated and written atomically once.
+    contract document is validated, every applied contract is stamped with
+    fresh recorded_utc/recorded_sha provenance from the canonical scorer's
+    qualification_stamp(), and the document is written atomically once
+    (A2-2400: unresolved git HEAD or invalid provenance refuses the batch
+    unchanged instead of writing stale provenance).
 
 Exit codes: 0 success (proposal/applied/no changes), 2 refused/usage/read
 error.  All known-bad cases leave the contract file byte-identical.
@@ -274,13 +278,17 @@ def _refused_result(errors, qualified, results=None):
 
 
 def auto_ratchet(doc, measurement_doc, *, qualified=False, apply=False,
-                 extra_evidence=""):
+                 extra_evidence="", recorded_utc=None, recorded_sha=None):
     """Plan/apply all eligible downward ratchets for a measurement document.
 
     Returns a deterministic result dict.  ``doc`` is mutated only when the
     batch is valid, ``qualified`` is true, ``apply`` is true, and at least
     one contract ratchets downward; otherwise the caller's ``doc`` is left
-    byte-for-byte unchanged.
+    byte-for-byte unchanged.  A2-2400: when applying, every ratcheted
+    contract gets fresh recorded_utc/recorded_sha provenance (derived from
+    the canonical scorer's qualification_stamp when not supplied); an
+    unresolvable git HEAD refuses the whole batch instead of writing stale
+    or half-stamped provenance.
     """
     if not isinstance(doc, dict):
         return _refused_result(["invalid perf contracts: document must be an object"],
@@ -299,6 +307,26 @@ def auto_ratchet(doc, measurement_doc, *, qualified=False, apply=False,
                                False)
     if extra_evidence is not None and not isinstance(extra_evidence, str):
         return _refused_result(["extra evidence must be a string"], qualified)
+
+    stamp_utc = stamp_sha = None
+    if apply:
+        if recorded_utc is None or recorded_sha is None:
+            try:
+                default_utc, default_sha = SCORER.qualification_stamp()
+            except SCORER.ContractError as exc:
+                return _refused_result(
+                    ["ratchet provenance refused: %s" % exc], qualified)
+            if recorded_utc is None:
+                recorded_utc = default_utc
+            if recorded_sha is None:
+                recorded_sha = default_sha
+        try:
+            SCORER.parse_recorded_utc(recorded_utc, "recorded_utc")
+            SCORER.validate_recorded_sha(recorded_sha, "recorded_sha")
+        except SCORER.ContractError as exc:
+            return _refused_result(
+                ["ratchet provenance refused: %s" % exc], qualified)
+        stamp_utc, stamp_sha = recorded_utc, recorded_sha
 
     contract_by_name = {c["name"]: c for c in doc["contracts"]}
     normalized = {}
@@ -373,7 +401,8 @@ def auto_ratchet(doc, measurement_doc, *, qualified=False, apply=False,
         try:
             res = SCORER.ratchet_contract(
                 work, name, measured_val, qualified=True, apply=True,
-                evidence=ratchet_evidence)
+                evidence=ratchet_evidence,
+                recorded_utc=stamp_utc, recorded_sha=stamp_sha)
         except SCORER.ContractError as exc:
             msg = "%s: %s" % (name, exc)
             entry["status"] = "REFUSED"

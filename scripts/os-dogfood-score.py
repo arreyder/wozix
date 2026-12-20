@@ -203,6 +203,35 @@ def validate_recorded_sha(value, what='recorded_sha'):
     return value
 
 
+def qualification_stamp(now=None):
+    """Return fresh (recorded_utc, recorded_sha) provenance for a ratchet.
+
+    A2-2400: an applied ratchet replaces the baseline value, so its
+    provenance must move with it.  The timestamp is current UTC and the
+    sha is the repository HEAD resolved from this script's own checkout
+    (independent of the caller's cwd).  Failure to resolve a 40-hex HEAD
+    is a ContractError so apply mode fails closed instead of writing a
+    half-stamped contract.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    stamp_utc = now.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    parse_recorded_utc(stamp_utc, 'recorded_utc')
+    repo_root = Path(__file__).resolve().parent.parent
+    try:
+        import subprocess
+        stamp_sha = subprocess.check_output(
+            ['git', '-C', str(repo_root), 'rev-parse', 'HEAD'],
+            text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception as exc:
+        raise ContractError(
+            'cannot determine git HEAD for ratchet provenance: %s' % exc)
+    validate_recorded_sha(stamp_sha, 'recorded_sha')
+    return stamp_utc, stamp_sha
+
+
 def baseline_freshness_warnings(doc, now=None, head_sha=None):
     """Flag stale/missing baseline provenance (A2-2343 rec. 3).
 
@@ -551,6 +580,10 @@ def ratchet_contract(doc, name, measured, *, qualified=False, apply=False,
     contract = find_contract(doc, name)
     if not qualified:
         raise ContractError('ratchet refused: explicit --qualified is required')
+    if apply and (recorded_utc is None) != (recorded_sha is None):
+        raise ContractError(
+            'ratchet refused: provenance requires both recorded_utc and '
+            'recorded_sha')
     unit = contract['unit']
     m = _decimal(measured, 'measured')
     if m <= 0:
@@ -592,8 +625,9 @@ def ratchet_contract(doc, name, measured, *, qualified=False, apply=False,
         if not isinstance(evidence, str):
             raise ContractError('evidence must be a string')
         updated['source'] = '%s; qualified ratchet: %s' % (contract['source'], evidence)
-    # A2-2343: an applied ratchet is a fresh qualification; stamp its
-    # provenance when the caller supplies it (CLI supplies now/head).
+    # A2-2343/A2-2400: an applied ratchet is a fresh qualification; stamp
+    # its provenance as a pair when the caller supplies it (CLI and the
+    # batch helper supply qualification_stamp()).
     if apply and recorded_utc is not None:
         parse_recorded_utc(recorded_utc, 'recorded_utc')
         updated['recorded_utc'] = recorded_utc
@@ -1545,8 +1579,19 @@ def contract_self_test():
        and after['ceiling'] == 110.0 and after['objective'] == 75.0
        and after['ceiling'] < before['ceiling']
        and 'qualified ratchet: self-test' in after['source']
+       and after['recorded_utc'] == '2026-12-20T00:00:00Z'
+       and after['recorded_sha'] == 'c' * 40
        and not validate_contract_doc(d),
        'qualified improvement ratchets baseline/ceiling down, objective fixed')
+    before_pair = copy.deepcopy(find_contract(d, 'dogfood:du /bin'))
+    pair_refused = False
+    try:
+        ratchet_contract(d, 'du /bin', 99.0, qualified=True, apply=True,
+                         recorded_utc='2026-12-20T00:00:00Z')
+    except ContractError as exc:
+        pair_refused = 'both recorded_utc and recorded_sha' in str(exc)
+    ck(pair_refused and find_contract(d, 'dogfood:du /bin') == before_pair,
+       'known-bad half-stamped ratchet provenance is refused unchanged')
     for measured in (100.0, 100.01, 140.0):
         refused = False
         try:
@@ -1690,15 +1735,7 @@ def main():
             doc = load_contracts(contract_path)
             stamp_utc = stamp_sha = None
             if args.ratchet_apply:
-                stamp_utc = datetime.now(timezone.utc).strftime(
-                    '%Y-%m-%dT%H:%M:%SZ')
-                try:
-                    import subprocess
-                    stamp_sha = subprocess.check_output(
-                        ['git', 'rev-parse', 'HEAD'], text=True,
-                        stderr=subprocess.DEVNULL).strip() or None
-                except Exception:
-                    stamp_sha = None
+                stamp_utc, stamp_sha = qualification_stamp()
             res = ratchet_contract(doc, args.ratchet, args.measured,
                                    qualified=args.qualified,
                                    apply=args.ratchet_apply,

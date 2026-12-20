@@ -127,6 +127,10 @@ python3 -I -B scripts/perf-ratchet-auto.py \
   copy; if **any** measurement or canonical ratchet refusal occurs, the
   whole batch is refused and the contract file stays byte-identical. Only
   a fully valid batch is written once via the scorer's atomic writer.
+  Every applied contract is stamped with fresh `recorded_utc`/`recorded_sha`
+  provenance (current UTC + repository HEAD resolved from the script's own
+  checkout; `SCORER.qualification_stamp()`); if HEAD cannot be resolved the
+  whole apply batch is refused unchanged (A2-2400).
 - Exit codes: `0` success (proposal, apply, or no changes); `2` refused /
   usage / read error. `--json` emits a deterministic result object
   (`a2-perf-ratchet-auto-result/1`) with per-contract `PROPOSED`,
@@ -152,17 +156,19 @@ python3 -I -B scripts/perf-ratchet-auto.py \
 ## Test coverage
 
 `scripts/test-perf-ratchet-auto-host.py` (HOST only, private tmp dir, no
-MAME/Docker/serial/network) covers 83 checks:
+MAME/Docker/serial/network) covers 89 checks:
 
 - contract invariants, no stale 130 s `du /bin` ceiling, bounded XFAIL and
   downward-only ROCK anchors;
 - scorer kind/unit/prefix, numeric-type, XFAIL-recorded and objective-floor
-  validation failures, plus verdict boundaries across all 18 contracts;
+  validation failures, plus verdict boundaries across all 24 contracts;
 - scorer legacy/fixture/contract self-tests passing on a fully ratcheted
-  contract copy (ratchet-safe test assertions);
-- helper proposal/apply/idempotence/determinism, all-18 batch atomicity,
-  malformed measurement documents, batch refusal JSON with `SKIPPED` vs
-  `REFUSED` statuses, and `--from-scoreboard` happy/refusal paths;
+  contract copy (ratchet-safe and fixture-count-drift-safe assertions);
+- helper proposal/apply/idempotence/determinism, all-24 batch atomicity,
+  fresh provenance stamping on every applied contract, fail-closed git-HEAD
+  provenance refusal, malformed measurement documents, batch refusal JSON
+  with `SKIPPED` vs `REFUSED` statuses, and `--from-scoreboard`
+  happy/refusal paths;
 - Rust `perf.rs`/`perf_slice.rs` static consistency for malformed JSON
   validation and ratchet-safety.
 
@@ -186,4 +192,52 @@ reports zero freshness warnings on the shipped table, and
 `--check-contracts --require-fresh-baselines`, so a future
 stripped/stale provenance fails the host gate instead of passing with
 warnings only. Applied ratchets stamp fresh provenance automatically
-(`--ratchet --qualified --ratchet-apply`).
+(`--ratchet --qualified --ratchet-apply` and the batch helper's
+`--qualified --ratchet-apply`); failure to resolve a 40-hex HEAD fails
+closed without writing (A2-2400).
+
+## Host-only gate wiring and A2-2400 hardening
+
+A2-2400 audited the P0 contract: all 24 shipped workloads still carry
+distinct objective < baseline < ceiling values, ceilings derive only from
+the bounded tolerance, the stale 130 s `du /bin` hard gate is gone
+(ceiling 121.55 s), and XFAIL (`ls -al /`, A2-2085) is capped at the
+qualified baseline (above baseline is always FAIL; `--strict` requires an
+explicit `--allow-xfail` issue).  A2-2400 closed the remaining host-gate
+and provenance gaps:
+
+- **Batch ratchet provenance:** `scripts/perf-ratchet-auto.py --ratchet-apply`
+  previously changed baselines/ceilings while leaving the old
+  `recorded_utc`/`recorded_sha` provenance untouched (misleading freshness).
+  Applied batches now delegate to `qualification_stamp()` and stamp every
+  ratcheted contract with current UTC + repository HEAD; unresolved HEAD
+  or invalid/half provenance refuses the whole batch byte-identically.
+  `ratchet_contract()` refuses a half-supplied provenance pair.
+- **Fail-closed single CLI provenance:** `os-dogfood-score.py --ratchet
+  --ratchet-apply` no longer treats `git rev-parse HEAD` as best-effort;
+  it resolves HEAD from its own repository root and refuses unchanged if
+  unavailable.
+- **`--host-only` wiring:** `scripts/test-trunk-ci.sh --host-only` now
+  runs `os-dogfood-score.py --check-contracts --require-fresh-baselines`,
+  `test-perf-ratchet-host.py`, and `test-perf-ratchet-auto-host.py`
+  directly instead of only reaching them through `test-host-scripts.sh`
+  in `--full`.
+- **Drift-safe self-test assertion:** `test-perf-ratchet-auto-host.py`
+  hardcoded `186 mutations` while the scorer fixture had grown to 197
+  (`A2-2380`), leaving the suite red (`PASS=84 FAIL=1`) because it was
+  absent from `--host-only`.  It now asserts non-empty, zero-failure
+  scorer output with minimum coverage bounds rather than pinning counts;
+  the suite is green and host coverage reports 48 checks in
+  `test-perf-ratchet-host.py` and 89 in `test-perf-ratchet-auto-host.py`
+  (scorer self-test CONTRACT-TEST PASS 57 checks, fixture 197 mutations
+  0 failures).
+- **ROCK provenance test fix:** `tests/ephyra/tests/perf_slice.rs` still
+  assumed the live `rock:perf-copyin-ram-600` anchor had no
+  `recorded_utc`/`recorded_sha` and failed after A2-2376 stamped every
+  contract.  The missing-provenance control now strips provenance from a
+  cloned contract (`unstamped`) and the static consistency check guards
+  against reintroducing the live-anchor assumption.  The RAM frontier
+  assertions now check `baseline <= measured frontier` (downward-only)
+  instead of pinning exact stale baselines, so future qualified ROCK
+  ratchets keep the suite green; `cargo test --locked --offline --test
+  perf_slice` passes 10/10.
