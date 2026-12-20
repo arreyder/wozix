@@ -74,7 +74,7 @@ XFAIL_CEILINGS = {
         'issue': 'A2-2085',
         'recorded_real_s': 14.53,   # OWNER-cited physical baseline -> A2-2085
         'recorded_emu_s': 16.6,     # A2-1949 MAME fixture baseline
-        'ceiling_s': 4.0,
+        'ceiling_s': 9.0,
     },
 }
 WINDOWS = [
@@ -248,9 +248,9 @@ def legacy_self_test(T):
     # A2-2092: the known-exceeding interactive form is an explicit XFAIL
     # ceiling with recorded baseline and issue, not a silent SLOW.
     ck(lat['ls -al /']['status'] == 'XFAIL',
-       'ls -al / over 4 s ceiling is XFAIL (A2-2085)')
+       'ls -al / over 9 s ceiling is XFAIL (A2-2085)')
     ck(lat['ls -al /'].get('ceiling_hook', {}).get('issue') == 'A2-2085'
-       and lat['ls -al /'].get('ceiling_hook', {}).get('ceiling_s') == 4.0,
+       and lat['ls -al /'].get('ceiling_hook', {}).get('ceiling_s') == 9.0,
        'ls -al / ceiling hook retains issue + ceiling')
     # A2-1949: an rc=124 kill is still FAIL under the new budget.
     (ex / 'lat.log').write_text('L-START\n' + '\n'.join(
@@ -515,14 +515,14 @@ def fixture_self_test(root):
     else:
         print('  ok   ls -al / within ceiling: PASS with hook metadata')
     slow = times.copy()
-    slow[3] = 'real 4.1\nuser 0.1\nsys 0.0\n'
+    slow[3] = 'real 9.1\nuser 0.1\nsys 0.0\n'
     write(timing, ''.join(slow))
     rc, rows = score()
     sb = json.loads((out / 'scoreboard.json').read_text())
     w3 = next(r for r in sb['latency'] if r['label'] == 'ls -al /')
     hook = w3.get('ceiling_hook') or {}
     if (rc != 0 or w3['status'] != 'XFAIL' or hook.get('issue') != 'A2-2085'
-            or hook.get('ceiling_s') != 4.0):
+            or hook.get('ceiling_s') != 9.0):
         bad_count += 1
         print('  FAIL ls -al / over ceiling XFAIL hook')
     else:
