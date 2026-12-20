@@ -148,6 +148,21 @@ def main():
     ck(scorer.latency_verdict(w3, 0, None, w3_base + 0.01)[0] == "FAIL"
        and scorer.latency_verdict(w3, 0, None, w3_ceil)[0] == "FAIL",
        "known-bad XFAIL cannot conceal deterioration past baseline")
+    # A2-2339: strict gate is explicit per XFAIL issue.
+    xrow = [{"status": "XFAIL",
+             "ceiling_hook": {"issue": w3["xfail_issue"]}}]
+    ck(scorer.unallowed_xfail_issues(xrow, []) == [w3["xfail_issue"]]
+       and scorer.unallowed_xfail_issues(xrow, [w3["xfail_issue"]]) == []
+       and scorer.unallowed_xfail_issues(xrow, ["A2-9999"])
+       == [w3["xfail_issue"]]
+       and scorer.unallowed_xfail_issues(
+           [{"status": "PASS", "ceiling_hook": {"issue": w3["xfail_issue"]}}],
+           []) == []
+       and scorer.unallowed_xfail_issues(
+           [{"status": "FAIL", "ceiling_hook": {"issue": w3["xfail_issue"]}}],
+           [w3["xfail_issue"]]) == [],
+       "known-good/bad unallowed_xfail_issues: unlisted fails strict, "
+       "exact issue allowed, PASS/FAIL rows never XFAIL-concealed")
     sc = scorer.Score()
     sc.add(1, "required skip probe", "SKIP", "not run")
     ck(sc.rows[-1][2] == "FAIL" and "SKIP != PASS" in sc.rows[-1][3],
@@ -161,7 +176,7 @@ def main():
     # CLI --check-contracts known-good.
     r = run([sys.executable, "-I", "-B", str(SCORER), "--check-contracts"])
     ck(r.returncode == 0 and "perf-contracts: PASS 18 contracts" in r.stdout
-       and "max_tolerance=25.0%" in r.stdout,
+       and "max_tolerance=10.0%" in r.stdout,
        "CLI --check-contracts accepts known-good table")
 
     # CLI ratchet: proposal vs explicit apply, only down after qualified gain.

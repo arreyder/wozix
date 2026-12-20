@@ -1,6 +1,6 @@
 {
   "schema": "a2-perf-contracts-v1",
-  "max_tolerance_pct": 25.0,
+  "max_tolerance_pct": 10.0,
   "contracts": [
     {
       "name": "dogfood:uptime",
