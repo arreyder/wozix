@@ -1,4 +1,4 @@
-# Host-side FujiNet TNFS 1.3 client (A2-2210, extended A2-2245/A2-2276)
+# Host-side FujiNet TNFS 1.3 client (A2-2210, extended A2-2245/A2-2276/A2-2330)
 
 Status: **HOST client, CLI, tests and design only**. No guest, kernel, SDK,
 VFS, syscall, ABI, card, firmware, MAME, Docker or hardware change.
@@ -14,6 +14,18 @@ A2-2276 adds `checksum` (SHA-256/CRC32 with optional expected digests),
 an explicit `umount` lifecycle probe, a `readdir` alias for `dir`, and an
 explicit `--json` compatibility flag; the already-wired suite grows to 21
 tests including fake, scripted and real-`tnfsd` coverage for those surfaces.
+
+A2-2330 hardens the host bounds around the existing surfaces:
+`validate_host` local `--host` validation (non-empty, <=253 chars, no whitespace/control) before
+any socket; `TnfsOracleClient` validates host and finite timeout `(0, 60]`
+and caps `read_all` at `MAX_READ_BYTES = 1 MiB`, directory listings at
+`MAX_DIR_ENTRIES = 4096` / `MAX_DIR_PAGES = 256`; `dir --opendirx` validates
+`--wildcard` locally before MOUNT; READ replies larger than the requested
+`--chunk` fail closed as codec errors; and `write` bounds `--input`,
+`--data`, and `--data-hex` payloads at `MAX_WRITE_BYTES = 1 MiB` before any
+socket opens. `tools/test-fujinet-tnfsd-host.py` is a new pure-HOST suite
+for these bounds and legacy/mock protocol paths, wired into
+`scripts/test-trunk-ci.sh --host-only`.
 
 ## 1. Trunk-first relation to existing TNFS work
 
@@ -106,12 +118,14 @@ UDP 127.0.0.1:<ephemeral>  or  real tnfsd -b 127.0.0.1 -p <port> <root>
   OPEN flags, READ chunk bounds (1..512), STAT field decoding, OPENDIR/
   READDIR EOF handling and OPENDIRX/READDIRX sorting/filtering all come
   from the A2-2186 codec/client rather than a second implementation.
-- **Local limits before/after wire.** `--chunk`, `--max-bytes`,
+- **Local limits before/after wire.** `--host`, `--chunk`, `--max-bytes`,
   `--flags`, `--mode`, `--diropt`, `--dirsort`, `--max-results`,
-  `--batch`, `--timeout`, `--retries`, `--port` and `--version` are
-  validated fail-closed; wire paths and `--mountpoint` must be absolute,
-  contain no NUL or `..`, and fit 255 UTF-8 bytes. Codec/usage/local
-  errors exit 2.
+  `--batch`, `--timeout`, `--retries`, `--port`, `--version` and `--wildcard`
+  are validated fail-closed; wire paths and `--mountpoint` must be absolute,
+  contain no NUL or `..`, and fit 255 UTF-8 bytes. READ replies larger than
+  `--chunk` and write payloads above `MAX_WRITE_BYTES` (1 MiB) are refused,
+  and the oracle client bounds `read_all`/directory listings. Codec/usage/
+  local errors exit 2.
 
 ### Commands and JSON results
 
@@ -180,6 +194,10 @@ ordinary dot-names such as `.HIDDEN` remain usable.
 
 `tools/test-a2_tnfs_client.py` uses pure host stdlib and loopback UDP:
 
+0. **A2-2330 hardening suite:** `tools/test-fujinet-tnfsd-host.py` covers
+   legacy `a2tnfs.py` wire/aggregate caps and loopback mock commands/JSON
+   errors, modern client oracle/CLI host, wildcard, write-cap and READ-reply
+   bound refusals before/after wire, and source/gate/docs wiring.
 1. **In-process fake server:** starts `TnfsOracleServer` on ephemeral
    `127.0.0.1`; exercises `mount`, `umount`, `stat`, `open`, `read` (small,
    chunked, empty, binary safe, `--output`, `--max-bytes`), `checksum`
@@ -260,7 +278,8 @@ verification. It uses `tempfile.TemporaryDirectory` prefixes
   tools/test-a2_tnfs_client.py` (21 tests, repeated deterministic runs),
   `python3 -I -B tools/test-a2_tnfs_oracle.py`,
   `python3 -I -B tools/test-a2_tnfs.py`,
-  `python3 -I -B tools/test-a2tnfs.py`, `bash scripts/test-a2tnfs.sh`,
+  `python3 -I -B tools/test-a2tnfs.py`,
+  `python3 -I -B tools/test-fujinet-tnfsd-host.py`, `bash scripts/test-a2tnfs.sh`,
   `bash scripts/test-trunk-ci.sh --host-only`, `bash -n`/AST/diff checks
   and the host-script wiring gate.
 - **Trusted:** the pinned `toolchains/.src/tnfsd` protocol/headers and

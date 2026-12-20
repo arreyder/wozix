@@ -114,6 +114,11 @@ Option and extension coverage implemented by the oracle:
   mutation (the UDP server drops them without a reply, matching tnfsd's
   unterminated-MOUNT behaviour).
 
+A2-2330 also makes the reference host client fail closed locally: it
+validates host strings and finite timeouts at `TnfsOracleClient`
+construction, bounds `read_all` at 1 MiB, and caps `listdir`/`listdirx` at
+4096 entries (with a 256-page ceiling for non-EOF READDIRX replies).
+
 The oracle's in-memory filesystem is deterministic (fixed clock
 `1700000000`, seeded tree, no host file I/O): metadata `mode`/`uid`/`gid`/
 `size`/`atime`/`mtime`/`ctime`, virtual `.` and `..`, hidden dot names

@@ -16,7 +16,9 @@ diagnostics go to stderr. Bounds are fail-closed before any socket datagram:
 --timeout finite in 0 < timeout <= 60, --retries 0..20, --port 1..65535,
 --host non-empty without whitespace/control bytes, absolute paths/mountpoints
 <=255 UTF-8 bytes without NUL or '..' segments, --server <=255 UTF-8 bytes
-without NUL, and PUT local files are read before mounting.
+without NUL, PUT local files are read before mounting, aggregate reads/PUT
+inputs are bounded by MAX_FILE_BYTES (1 MiB), and directory listings by
+MAX_DIR_ENTRIES (4096).
 
 TNFS is the UDP filesystem protocol spoken by FujiNet tnfsd servers
 (conventionally port 16345). This module is host-only: it never boots a
@@ -94,6 +96,8 @@ MAX_RETRIES = 20
 MAX_PATH_BYTES = 255
 MAX_SERVER_BYTES = 255
 MAX_HOST_CHARS = 253
+MAX_FILE_BYTES = 1 << 20
+MAX_DIR_ENTRIES = 4096
 
 
 class CodecError(ValueError):
@@ -198,8 +202,12 @@ class TnfsNetworkError(OSError):
 
 
 def encode_request(seq, cmd, payload=b""):
-    if not 0 <= seq <= 0xFF or not 0 <= cmd <= 0x7F:
-        raise CodecError(f"seq/cmd out of range: {seq}/{cmd}")
+    if isinstance(seq, bool) or not isinstance(seq, int) or not 0 <= seq <= 0xFF:
+        raise CodecError(f"seq out of range: {seq!r}")
+    if isinstance(cmd, bool) or not isinstance(cmd, int) or not 0 <= cmd <= 0x7F:
+        raise CodecError(f"cmd out of range: {cmd!r}")
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise CodecError("payload must be bytes-like")
     pkt = bytes([seq, cmd]) + bytes(payload)
     if len(pkt) > MAX_PACKET:
         raise CodecError(f"request too large ({len(pkt)} > {MAX_PACKET})")
@@ -238,6 +246,12 @@ def _hdr(session, ident):
     return struct.pack("<HH", session, ident)
 
 
+def _limit_arg(value, name, high):
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= high:
+        raise CodecError(f"{name} {value!r} out of range (1..{high})")
+    return value
+
+
 class TnfsFile:
     def __init__(self, client, fd, path):
         self.client, self.fd, self.path = client, fd, path
@@ -253,18 +267,24 @@ class TnfsFile:
             raise CodecError(f"read length {n!r} out of range (max {MAX_READ})")
         return self.client._call(CMD_READ, _hdr(self.client.session, self.fd) + struct.pack("<H", n))
 
-    def read_all(self, chunk=1024):
+    def read_all(self, chunk=1024, max_bytes=MAX_FILE_BYTES):
         if isinstance(chunk, bool) or not isinstance(chunk, int) or not 1 <= chunk <= MAX_READ:
             raise CodecError(f"read chunk {chunk!r} out of range (1..{MAX_READ})")
+        max_bytes = _limit_arg(max_bytes, "read max_bytes", MAX_FILE_BYTES)
         out = bytearray()
         while True:
             data = self.read(chunk)
             if not data:
                 return bytes(out)
+            if len(out) + len(data) > max_bytes:
+                raise CodecError(
+                    f"read exceeds max_bytes ({max_bytes}); refusing partial data")
             out += data
 
     def write(self, data):
         self._check()
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise CodecError("write data must be bytes-like")
         data = bytes(data)
         if len(data) > MAX_WRITE:
             raise CodecError(f"write chunk too large ({len(data)} > {MAX_WRITE})")
@@ -279,7 +299,7 @@ class TnfsFile:
             raise CodecError("seek offset must be an integer")
         if not -0x80000000 <= offset <= 0x7FFFFFFF:
             raise CodecError(f"seek offset {offset} out of i32 range")
-        if whence not in (SEEK_SET, SEEK_CUR, SEEK_END):
+        if isinstance(whence, bool) or not isinstance(whence, int) or whence not in (SEEK_SET, SEEK_CUR, SEEK_END):
             raise CodecError(f"bad whence {whence}")
         r = self.client._call(CMD_LSEEK, _hdr(self.client.session, self.fd) + struct.pack("<iB", offset, whence))
         if len(r) != 4:
@@ -326,7 +346,7 @@ class TnfsDir:
             entries.append((name.decode("utf-8", "replace"), typ, size))
         return entries
 
-    def readdir_all(self, count=0xFF):
+    def readdir_all(self, count=0xFF, max_entries=MAX_DIR_ENTRIES):
         """Page READDIR until a short/empty batch (A2-2142 gap-fill).
 
         Servers may return at most `count` entries per call; a batch
@@ -334,12 +354,18 @@ class TnfsDir:
         server that ignores `count` and returns everything at once
         still terminates, because that batch is shorter than 255
         unless the directory truly holds >=255 entries in one packet.
+        Total entries are bounded by max_entries so a hostile server
+        cannot sustain full batches forever.
         """
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 0xFF:
             raise CodecError(f"readdir count {count!r} out of range")
+        max_entries = _limit_arg(max_entries, "readdir max_entries", MAX_DIR_ENTRIES)
         out = []
         while True:
             batch = self.readdir(count)
+            if len(out) + len(batch) > max_entries:
+                raise CodecError(
+                    f"directory exceeds max_entries ({max_entries})")
             out += batch
             if len(batch) < count:
                 return out
@@ -463,13 +489,14 @@ class TnfsClient:
             raise CodecError("short OPENDIR response")
         return TnfsDir(self, struct.unpack("<H", r)[0], path)
 
-    def listdir(self, path, count=0xFF):
+    def listdir(self, path, count=0xFF, max_entries=MAX_DIR_ENTRIES):
         """Open dir, read all entries, close dir. Returns [(name, type, size)]."""
         validate_path(path)
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 0xFF:
             raise CodecError(f"readdir count {count!r} out of range")
+        max_entries = _limit_arg(max_entries, "readdir max_entries", MAX_DIR_ENTRIES)
         with self.opendir(path) as d:
-            return d.readdir_all(count)
+            return d.readdir_all(count, max_entries)
 
     def stat(self, path):
         validate_path(path)
@@ -593,18 +620,20 @@ def main(argv=None):
 
     put_data = None
     if a.op == "put":
-        if a.local == "-":
-            try:
-                put_data = sys.stdin.buffer.read()
-            except OSError as e:
-                return _fail(json_mode, "invalid", 2, f"cannot read stdin: {e}")
-        else:
-            try:
+        try:
+            if a.local == "-":
+                put_data = sys.stdin.buffer.read(MAX_FILE_BYTES + 1)
+            else:
                 with open(a.local, "rb") as fh:
-                    put_data = fh.read()
-            except OSError as e:
-                return _fail(json_mode, "invalid", 2,
-                             f"cannot read {a.local}: {e}")
+                    put_data = fh.read(MAX_FILE_BYTES + 1)
+        except OSError as e:
+            if a.local == "-":
+                return _fail(json_mode, "invalid", 2, f"cannot read stdin: {e}")
+            return _fail(json_mode, "invalid", 2,
+                         f"cannot read {a.local}: {e}")
+        if len(put_data) > MAX_FILE_BYTES:
+            return _fail(json_mode, "invalid", 2,
+                         f"local input exceeds {MAX_FILE_BYTES} bytes")
 
     cfg = _config_fields(a)
     c = None

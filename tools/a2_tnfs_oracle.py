@@ -68,6 +68,11 @@ RESPONSE_HEADER_BYTES = 5
 MAX_PAYLOAD_BYTES = MAX_MESSAGE_BYTES - RESPONSE_HEADER_BYTES
 MAX_IO_BYTES = 512            # tnfsd MAX_IOSZ
 MAX_PATH_BYTES = 255          # tnfsd MAX_TNFSPATH = 256 including NUL
+MAX_HOST_CHARS = 253
+MAX_READ_BYTES = 1 << 20
+MAX_DIR_ENTRIES = 4096
+MAX_DIR_PAGES = 256
+MAX_TIMEOUT = 60.0
 MAX_SESSIONS = 4096
 MAX_FDS = 16                  # tnfsd MAX_FD_PER_CONN
 MAX_DIR_HANDLES = 8           # tnfsd MAX_DHND_PER_CONN
@@ -238,6 +243,17 @@ def _plain_int(value, low, high, name):
             or not low <= value <= high:
         raise TnfsCodecError("%s out of range: %r" % (name, value))
     return value
+
+
+def validate_host(host):
+    if not isinstance(host, str) or not host:
+        raise TnfsCodecError("host must be a non-empty string")
+    if len(host) > MAX_HOST_CHARS:
+        raise TnfsCodecError("host too long (%d > %d)" % (
+            len(host), MAX_HOST_CHARS))
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in host):
+        raise TnfsCodecError("host contains whitespace or control characters")
+    return host
 
 
 def _bytes(value, name):
@@ -1456,9 +1472,22 @@ class TnfsOracleClient:
 
     def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=1.0,
                  retries=2, sock=None):
-        self.host = host
+        self.host = validate_host(host)
         self.port = _plain_int(port, 1, 65535, "port")
-        self.timeout = float(timeout)
+        if isinstance(timeout, bool):
+            raise TnfsCodecError(
+                "timeout must be finite and in (0, %g] seconds" % MAX_TIMEOUT)
+        try:
+            timeout_value = float(timeout)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise TnfsCodecError(
+                "timeout must be finite and in (0, %g] seconds" % MAX_TIMEOUT) from exc
+        if (timeout_value != timeout_value or
+                not (0.0 < timeout_value <= MAX_TIMEOUT)):
+            raise TnfsCodecError(
+                "timeout must be finite and in (0, %g] seconds: %r" % (
+                    MAX_TIMEOUT, timeout))
+        self.timeout = timeout_value
         self.retries = _plain_int(retries, 0, 20, "retries")
         self.sock = sock
         self._owns_sock = sock is None
@@ -1587,12 +1616,17 @@ class TnfsOracleClient:
             raise
         return decode_read_reply(resp.payload)
 
-    def read_all(self, fd, chunk=MAX_IO_BYTES):
+    def read_all(self, fd, chunk=MAX_IO_BYTES, max_bytes=MAX_READ_BYTES):
+        chunk = _plain_int(chunk, 1, MAX_IO_BYTES, "read chunk")
+        max_bytes = _plain_int(max_bytes, 1, MAX_READ_BYTES, "read max_bytes")
         out = bytearray()
         while True:
             part = self.read(fd, chunk)
             if not part:
                 return bytes(out)
+            if len(out) + len(part) > max_bytes:
+                raise TnfsCodecError(
+                    "read exceeds max_bytes (%d)" % max_bytes)
             out += part
 
     def write(self, fd, data):
@@ -1643,6 +1677,9 @@ class TnfsOracleClient:
                 name = self.readdir(handle)
                 if name is None:
                     return out
+                if len(out) >= MAX_DIR_ENTRIES:
+                    raise TnfsCodecError(
+                        "directory exceeds MAX_DIR_ENTRIES (%d)" % MAX_DIR_ENTRIES)
                 out.append(name)
         finally:
             self.closedir(handle)
@@ -1652,14 +1689,22 @@ class TnfsOracleClient:
         handle, count = self.opendirx(path, diropt, dirsort, max_results,
                                       wildcard)
         out = []
+        pages = 0
         try:
             while True:
+                pages += 1
+                if pages > MAX_DIR_PAGES:
+                    raise TnfsCodecError(
+                        "directory exceeds MAX_DIR_PAGES (%d)" % MAX_DIR_PAGES)
                 try:
                     reply = self.readdirx(handle, batch)
                 except TnfsStatusError as exc:
                     if exc.status == ERR_EOF:
                         break
                     raise
+                if len(out) + len(reply.entries) > MAX_DIR_ENTRIES:
+                    raise TnfsCodecError(
+                        "directory exceeds MAX_DIR_ENTRIES (%d)" % MAX_DIR_ENTRIES)
                 out.extend(reply.entries)
                 if reply.dir_status & TNFS_DIRSTATUS_EOF:
                     break
