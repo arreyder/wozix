@@ -33,6 +33,11 @@ export A2_SERIAL_LOCK
 trap 'rm -f "$A2_SERIAL_LOCK"' EXIT INT TERM
 cd "$REPO_ROOT"
 
+# A2-2180: SKIP != PASS audit of the mandatory gates (HOST, 0 boots).
+# Fails fast before the heavy suites if any gate can silently pass on SKIP.
+python3 -I -B scripts/check-skip-not-pass.py --self-test
+python3 -I -B scripts/check-skip-not-pass.py
+
 # A2-459: the guard suite needs all 11 *-s2.bin, but the gate's `stage build`
 # runs with the default SSC_SLOT=3. Build the owner-iie firmware here so this
 # helper passes on a fresh checkout too (~0.2 s no-op when already built).
@@ -269,10 +274,19 @@ python3 -I -B scripts/check-a21944-slurp-heap.py
 echo "== host-scripts: timeout nap poll-count regression (A2-1951, a2emu65) =="
 python3 -I -B scripts/check-a21951-timeout-poll.py --self-test
 python3 -I -B scripts/check-a21951-timeout-poll.py
-# The direct gate may skip when its upstream release fixture is absent.
+# A2-2180: SKIP != PASS -- the memory-attribution check is required once
+# the upstream release fixture exists (trunk/integration build it first);
+# its absence is a failure, not a silent omission. A2_ALLOW_SKIP=1 only
+# for local diagnostic runs.
 if [ -f third_party/src/maux-patched/build/play.po ]; then
     echo "== host-scripts: direct memory attribution =="
     python3 -I -B scripts/report-memory-attribution.py --kernel-only
+else
+    echo "SKIP: direct memory attribution (no third_party/src/maux-patched/build/play.po)" >&2
+    if [ "${A2_ALLOW_SKIP:-0}" != "1" ]; then
+        echo "SKIP != PASS: required check skipped; set A2_ALLOW_SKIP=1 only for local diagnostics" >&2
+        exit 1
+    fi
 fi
 echo "== host-scripts: ProDOS-free workstation card (A2-882) =="
 bash scripts/test-direct-workstation.sh

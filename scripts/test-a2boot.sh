@@ -61,8 +61,9 @@ timeout 600 python3 -I -B scripts/check-a2boot-emu.py "$W/full.hdv"
 python3 -I scripts/check-a2boot-disk2.py
 
 echo "== a2boot: menu and failure paths =="
+. "$ROOT/scripts/lib/skip-guard.sh"
 if [ ! -f "$VR/vrEmu6502.c" ]; then
-    echo "a2boot menu: SKIP (no vrEmu6502 at $VR)"
+    note_skip "a2boot menu: no vrEmu6502 at $VR"
 else
     gcc -std=gnu99 -O2 -Wall -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
         os/maux/a2boot/test/sim.c "$VR/vrEmu6502.c"
@@ -111,4 +112,5 @@ PY
         { echo "test-a2boot: a fresh key did not open the menu"; exit 1; }
     echo '  stale $C010 key boots through; a fresh key opens the menu'
 fi
+fail_if_skipped "test-a2boot"
 echo "test-a2boot: PASS"

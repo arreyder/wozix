@@ -24,7 +24,15 @@ stage() { # name required(1|0) command...
   echo "== $name" >&2
   "$@" >"$log" 2>&1; rc=$?
   local res=PASS
-  if ((rc != 0)); then res=FAIL; ((req)) && fails=$((fails + 1)); ((req)) || res=WARN; fi
+  if ((rc != 0)); then
+    if ((req)); then res=FAIL; fails=$((fails + 1));
+    else
+      # A2-2180: optional stages must not silently pass -- record an
+      # explicit SKIP/WARN and, under A2_GATE_STRICT=1, count as a failure.
+      res=SKIP; echo "   SKIP/WARN: optional stage $name failed (rc=$rc)" >&2
+      if [[ "${A2_GATE_STRICT:-0}" == "1" ]]; then res=FAIL; fails=$((fails + 1)); fi
+    fi
+  fi
   printf '%s\t%s\t%d\t%s\n' "$name" "$res" $((SECONDS - t0)) "$log" >>"$tsv"
   echo "   $res ($((SECONDS - t0)) s)" >&2
 }
