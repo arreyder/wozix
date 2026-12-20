@@ -1,0 +1,37 @@
+# A2-2119: directory stat before/after in one boot.  /root/{stat,ls,du}-base
+# are the base card's binaries (base card = main before the SDK change);
+# /bin/{stat,ls,du} are the head build.  Every row runs under `time -p` with
+# its label first; stdout goes to a per-row file so the host can compare the
+# bytes and see the documented directory st_size delta.  Staged at
+# /root/a2119.msh.
+cd /root
+echo A2119-START > /root/a2119.t
+echo ROW base-stat >> /root/a2119.t
+time -p /root/stat-base -c '%n %s %b %F %f' / /bin /etc /dev /tmp /bin/msh /nope > /root/o-base-stat 2>> /root/a2119.t
+echo ROW head-stat >> /root/a2119.t
+time -p stat -c '%n %s %b %F %f' / /bin /etc /dev /tmp /bin/msh /nope > /root/o-head-stat 2>> /root/a2119.t
+echo ROW base-stat2 >> /root/a2119.t
+time -p /root/stat-base -c '%n %s %b %F' /root/d-empty /root/d-one /root/d-nest /root/d-nest/deep > /root/o-base-stat2 2>> /root/a2119.t
+echo ROW head-stat2 >> /root/a2119.t
+time -p stat -c '%n %s %b %F' /root/d-empty /root/d-one /root/d-nest /root/d-nest/deep > /root/o-head-stat2 2>> /root/a2119.t
+echo ROW base-ld >> /root/a2119.t
+time -p /root/ls-base -ld / /bin /etc /dev /tmp > /root/o-base-ld 2>> /root/a2119.t
+echo ROW head-ld >> /root/a2119.t
+time -p ls -ld / /bin /etc /dev /tmp > /root/o-head-ld 2>> /root/a2119.t
+echo ROW base-al >> /root/a2119.t
+time -p /root/ls-base -al / > /root/o-base-al 2>> /root/a2119.t
+echo ROW head-al >> /root/a2119.t
+time -p ls -al / > /root/o-head-al 2>> /root/a2119.t
+echo ROW base-ls >> /root/a2119.t
+time -p /root/ls-base / > /root/o-base-ls 2>> /root/a2119.t
+echo ROW head-ls >> /root/a2119.t
+time -p ls / > /root/o-head-ls 2>> /root/a2119.t
+echo ROW base-lbin >> /root/a2119.t
+time -p /root/ls-base -l /bin > /root/o-base-lbin 2>> /root/a2119.t
+echo ROW head-lbin >> /root/a2119.t
+time -p ls -l /bin > /root/o-head-lbin 2>> /root/a2119.t
+echo ROW base-du >> /root/a2119.t
+time -p /root/du-base /bin > /root/o-base-du 2>> /root/a2119.t
+echo ROW head-du >> /root/a2119.t
+time -p du /bin > /root/o-head-du 2>> /root/a2119.t
+echo A2119-DONE >> /root/a2119.t
