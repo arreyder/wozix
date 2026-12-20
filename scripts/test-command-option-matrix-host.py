@@ -2,7 +2,11 @@
 """A2-2092: HOST option-matrix audit for the Owner P1 command rule.
 
 Exercises the option matrix for the commands named in OWNER.md
-(ls, du, wc, sort, grep/rgrep, head/tail, cut, tr, tar, stat, cat):
+(ls, du, wc, sort, grep/rgrep, head/tail, cut, tr, tar, stat, cat).
+A2-2407 adds missing valid flag combinations (sort -ru/-nu/-rnu, grep/
+rgrep -i -v/-v -n/-i -c, cut default-tab -f and -b -n/-c lists, tr -C,
+wc -m/-lwm, tar -cvf/-xvf), explicit head/tail -n/-c/default rows, and a
+required-coverage audit that fails if any Owner P1 flag row disappears.
 
   * Host-buildable C commands (lsx/ls, du, wc, sbase grep/sort, rgrep,
     cut, tr, tar, stat) run the real guest source compiled with the host
@@ -407,7 +411,8 @@ def check_wc(m, tmp, tools):
     b = tools["wc"]
     env = HOST_ENV
     data = b"alpha beta\nsecond line\n\n"
-    cases = [["-l"], ["-w"], ["-c"], ["-lw"], ["-lwc"]]
+    cases = [["-l"], ["-w"], ["-c"], ["-lw"], ["-lwc"], ["-m"], ["-lm"],
+             ["-lwm"]]
     for args in cases:
         g = run([str(b)] + args, stdin=data, env=env)
         r = run([ref("wc")] + args, stdin=data, env=env)
@@ -432,6 +437,8 @@ def check_sbase(m, tmp, tools, sbase):
     (w / "dot.txt").write_text("a.b\naXb\n")
     sort_cases = [(["-r", "lines"], "lines"), (["-n", "nums"], "nums"),
                   (["-u", "lines"], "lines"), (["-rn", "nums"], "nums"),
+                  (["-ru", "lines"], "lines"), (["-nu", "nums"], "nums"),
+                  (["-rnu", "nums"], "nums"), (["-n", "-u", "nums"], "nums"),
                   (["-k2", "-t:", "colon"], "colon")]
     for args, _ in sort_cases:
         g = run([str(sb["sort"])] + args, cwd=w)
@@ -441,6 +448,10 @@ def check_sbase(m, tmp, tools, sbase):
     grep_cases = [["-i", "GAMMA", "a.txt"], ["-v", "needle", "a.txt"],
                   ["-n", "needle", "a.txt"], ["-c", "needle", "a.txt"],
                   ["-in", "gamma", "a.txt"], ["-vc", "needle", "a.txt"],
+                  ["-i", "-v", "GAMMA", "a.txt"],
+                  ["-v", "-n", "needle", "a.txt"],
+                  ["-i", "-c", "gamma", "a.txt"],
+                  ["-i", "-n", "gamma", "a.txt"],
                   ["-F", "a.b", "dot.txt"], ["-E", "alpha|Gamma", "a.txt"]]
     for args in grep_cases:
         g = run([str(sb["grep"])] + args, cwd=w)
@@ -457,8 +468,9 @@ def check_rgrep(m, tmp, tools):
     f.write_text("apple pie\nbanana split\ncherry tart\nApple cider\nx.y here\n")
     cases = [["-i", "APPLE", "t"], ["-v", "apple", "t"], ["-n", "an", "t"],
              ["-c", "a", "t"], ["-i", "-n", "apple", "t"],
-             ["-v", "-c", "a", "t"], ["-F", "x.y", "t"],
-             ["-E", "apple|cherry", "t"]]
+             ["-v", "-c", "a", "t"], ["-i", "-v", "apple", "t"],
+             ["-v", "-n", "apple", "t"], ["-i", "-c", "apple", "t"],
+             ["-F", "x.y", "t"], ["-E", "apple|cherry", "t"]]
     for args in cases:
         g = run([str(b)] + args, cwd=w)
         r = run([ref("grep")] + args, cwd=w)
@@ -471,10 +483,14 @@ def check_cut_tr(m, tmp, tools):
     w.mkdir()
     (w / "colon").write_text("name:age:city\nann:31:oslo\nno_delim\nbob:4:rome\n")
     (w / "cols").write_text("abcdef\n123456\n")
-    for args in (["-c", "1-3", "cols"], ["-b", "2-4", "cols"],
+    (w / "tabs").write_text("a\tb\tc\n1\t2\t3\nno_tab\n")
+    for args in (["-c", "1-3", "cols"], ["-c", "1,3", "cols"],
+                 ["-b", "2-4", "cols"], ["-b", "2-4", "-n", "cols"],
                  ["-f", "1,3", "-d", ":", "colon"],
                  ["-f", "2-", "-d", ":", "-s", "colon"],
-                 ["-c", "2-", "cols"]):
+                 ["-c", "2-", "cols"],
+                 ["-f", "2", "tabs"], ["-f", "1,3", "tabs"],
+                 ["-f", "2-", "-s", "tabs"]):
         g = run([str(tools["cut"])] + args, cwd=w)
         r = run([ref("cut")] + args, cwd=w)
         m.expect("cut", " ".join(args), (g.returncode, g.stdout) ==
@@ -482,6 +498,9 @@ def check_cut_tr(m, tmp, tools):
     data = b"the quick brown fox\njumps over\n"
     cases = [(["a-z", "A-Z"], data), (["-d", "aeiou"], data),
              (["-s", " "], b"a   b  c\n"), (["-c", "a-z", "."], b"abc123\n"),
+             (["-C", "a-z", "."], b"abc123\n"),
+             (["-C", "-d", "0-9"], b"abc123\n"),
+             (["-c", "-s", "a-z", "."], b"abc123 456\n"),
              (["-d", "-s", "l", "o"], b"hello world\n"),
              (["-t", "abc", "xy"], b"aabbcc\n")]
     for args, stdin in cases:
@@ -530,6 +549,27 @@ def check_tar(m, tmp, tools):
     m.expect("tar", "cf (dashless)", gd.returncode == 0 and
              gdt.returncode == 0 and set(out_text(gdt).splitlines()) ==
              expected_names, "dashless traditional form interoperates")
+    # A2-2407: combined -v create/extract forms were unexercised.  Guest
+    # tar writes verbose names to stderr; GNU tar -tf/-x remains the oracle
+    # for archive contents and extracted bytes.
+    gcv = run([str(b), "-cvf", "v.tar", "in"], cwd=w)
+    gvt = run([ref("tar"), "-tf", "v.tar"], cwd=w)
+    cv_out = out_text(gcv) + gcv.stderr.decode("utf-8", "replace")
+    m.expect("tar", "-cvf", gcv.returncode == 0 and gvt.returncode == 0 and
+             set(out_text(gvt).splitlines()) == expected_names and
+             all(n.rstrip("/") in cv_out for n in expected_names),
+             "verbose create lists members and GNU reads archive")
+    outv = w / "outv"
+    outv.mkdir()
+    gxv = run([str(b), "-xvf", "v.tar", "-C", "outv"], cwd=w)
+    xv_out = out_text(gxv) + gxv.stderr.decode("utf-8", "replace")
+    xv_ok = gxv.returncode == 0 and all(
+        (outv / rel).is_file() and
+        (outv / rel).read_bytes() == (w / rel).read_bytes()
+        for rel in ("in/a.txt", "in/sub/b.txt"))
+    xv_ok = xv_ok and "in/a.txt" in xv_out and "in/sub/b.txt" in xv_out
+    m.expect("tar", "-xvf", xv_ok,
+             "verbose extract lists names and tree matches original")
 
 
 def check_stat(m, tmp, tools):
@@ -566,8 +606,8 @@ def check_native_specs(m, tmp):
     spec = json.loads((ROOT / "tests/diff/coreutils.json").read_text())
     needed = {
         "cat": [["a", "b"], [], ["a"], ["nope"]],
-        "head": [["-n", "2", "a"], ["a"], ["-n", "1", "a"]],
-        "tail": [["-n", "2", "a"], ["-c", "5", "a"], ["-n", "1", "a"]],
+        "head": [["-n", "2", "a"], ["-c", "5", "a"], ["a"], ["-n", "1", "a"]],
+        "tail": [["-n", "2", "a"], ["-c", "5", "a"], ["a"], ["-n", "1", "a"]],
     }
     by_cmd = {}
     for c in spec["cases"]:
@@ -602,6 +642,68 @@ def check_native_specs(m, tmp):
         m.expect(cmd, "host reference", ref_ok == len(cases),
                  "%d/%d GNU reference cases runnable (guest deferred 0 MAME)" %
                  (ref_ok, len(cases)), "GNU " + cmd)
+        # A2-2407: explicit per-option rows for the Owner-listed head/tail
+        # flags + default form, so required-coverage auditing sees them.
+        if cmd in ("head", "tail"):
+            for flag in ("-n", "-c"):
+                has_flag = any(flag in c["args"][1:] for c in cases)
+                m.expect(cmd, flag, has_flag,
+                         "diff spec case exercises %s" % flag,
+                         "tests/diff/coreutils.json")
+            default_ok = any(
+                c["args"][1:] and
+                not any(a.startswith("-") for a in c["args"][1:])
+                for c in cases)
+            m.expect(cmd, "default", default_ok,
+                     "diff spec has bare default form",
+                     "tests/diff/coreutils.json")
+
+
+# A2-2407: required Owner P1 option matrix; tuples are tokens that must all
+# appear in at least one PASS/XFAIL row for that command.  This catches
+# accidental deletion or skip of required option coverage (as opposed to a
+# new guest failure, which the differential rows already report as FAIL).
+REQUIRED_COVERAGE = {
+    "ls": [("-a",), ("-l",), ("-al",), ("-an",), ("-i",), ("-1",),
+           ("-C",), ("-d",), ("-R",)],
+    "du": [("-s",), ("-a",)],
+    "wc": [("-l",), ("-w",), ("-c",), ("-m",), ("-lw",), ("-lwc",),
+           ("-lwm",)],
+    "sort": [("-r",), ("-n",), ("-u",), ("-rn",), ("-ru",), ("-nu",),
+             ("-rnu",)],
+    "grep": [("-i",), ("-v",), ("-n",), ("-c",), ("-in",), ("-vc",),
+             ("-i", "-v"), ("-v", "-n"), ("-i", "-c"), ("-i", "-n")],
+    "rgrep": [("-i",), ("-v",), ("-n",), ("-c",), ("-i", "-n"),
+              ("-v", "-c"), ("-i", "-v"), ("-v", "-n"), ("-i", "-c")],
+    "head": [("-n",), ("-c",), ("default",)],
+    "tail": [("-n",), ("-c",), ("default",)],
+    "cut": [("-c",), ("-b",), ("-f",), ("-d",), ("-s",), ("-n",)],
+    "tr": [("-d",), ("-s",), ("-c",), ("-C",), ("-d", "-s")],
+    "tar": [("-cf",), ("-tf",), ("-tvf",), ("-xf",), ("-C",),
+            ("-cvf",), ("-xvf",)],
+    "stat": [("-c",), ("default",)],
+    "cat": [("spec", "coverage"), ("host", "reference")],
+}
+
+
+def audit_required_coverage(m):
+    for cmd, combos in REQUIRED_COVERAGE.items():
+        missing = []
+        for combo in combos:
+            found = False
+            for rc, ro, st, _, _ in m.rows:
+                if rc != cmd or st not in ("PASS", "XFAIL"):
+                    continue
+                toks = ro.split()
+                if all(tok in toks for tok in combo):
+                    found = True
+                    break
+            if not found:
+                missing.append(" ".join(combo))
+        m.expect(cmd, "required coverage", not missing,
+                 ("missing " + ", ".join(missing)) if missing else
+                 "%d required option cases present" % len(combos),
+                 "Owner P1 option list")
 
 
 def check_latency_hook(m):
@@ -675,6 +777,7 @@ def main():
         check_stat(m, tmp, tools)
         check_native_specs(m, tmp)
         check_latency_hook(m)
+        audit_required_coverage(m)
     rc = m.report()
     if rc or m.build_fail:
         return 1
