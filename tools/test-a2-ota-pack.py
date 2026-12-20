@@ -247,6 +247,63 @@ def main():
               rc == 0 and "Traceback" not in err and os.path.isfile(
                   os.path.join(mx_bundle, "image.hdv")), err)
 
+        # A2-2484: bundle prevalidation, same-file copy and no stdout leak.
+        sb = os.path.join(d, "same-bundle")
+        os.makedirs(sb)
+        sbimg = os.path.join(sb, "image.hdv")
+        shutil.copyfile(img, sbimg)
+        sb_before = open(sbimg, "rb").read()
+        sbman = os.path.join(d, "same-man.json")
+        rc, out, err = run(pack_args(sbimg, "B", key, sbman) +
+                           ["--bundle-dir", sb, "--json"])
+        check("bundle destination image overwriting source refused",
+              rc == 1 and "would overwrite its source" in err
+              and open(sbimg, "rb").read() == sb_before
+              and not os.path.exists(sbman), err)
+
+        sb2 = os.path.join(d, "same-bundle-man")
+        os.makedirs(sb2)
+        sbman2 = os.path.join(sb2, "manifest.json")
+        shutil.copyfile(man, sbman2)
+        man2_before = open(sbman2, "rb").read()
+        rc, out, err = run(pack_args(img, "B", key, sbman2) +
+                           ["--bundle-dir", sb2, "--json"])
+        check("bundle destination manifest overwriting source refused",
+              rc == 1 and "would overwrite its source" in err
+              and open(sbman2, "rb").read() == man2_before, err)
+
+        evil_out = os.path.join(evil, "manifest.json")
+        rc, out, err = run(pack_args(img, "B", key, evil_out) +
+                           ["--bundle-dir", evil, "--json"])
+        check("bundle symlink prevalidation before sysupdate write",
+              rc == 1 and "symlink" in err and out == ""
+              and open(victim).read() == "do-not-touch", err)
+
+        nbundle = os.path.join(d, "noout-bundle")
+        rc, out, err = run(["pack", "--image", img, "--slot", "B",
+                            "--commit", COMMIT, "--source-date-epoch", "1766000000",
+                            "--rollback-index", "5", "--signing-key", key,
+                            "--bundle-dir", nbundle])
+        check("bundle without --out writes no stdout manifest",
+              rc == 2 and out == "" and "requires --out" in err
+              and not os.path.exists(nbundle), err)
+        rc, out, err = run(pack_args(img, "B", key, os.path.join(d, "empty-man.json")) +
+                           ["--bundle-dir", "", "--json"])
+        check("empty --bundle-dir refused cleanly",
+              rc == 2 and out == "" and "non-empty" in err, err)
+        notdir = os.path.join(d, "notdir-bundle")
+        with open(notdir, "w") as fh:
+            fh.write("not a dir")
+        rc, out, err = run(pack_args(img, "B", key, os.path.join(d, "nd-man.json")) +
+                           ["--bundle-dir", notdir, "--json"])
+        check("bundle path regular file refused cleanly",
+              rc == 1 and out == "" and "not a directory" in err
+              and "Traceback" not in err, err)
+        rc, out, err = run(["verify", "--bundle-dir", "", "--slot", "B",
+                            "--pubkey", pub, "--json"])
+        check("verify empty --bundle-dir refused cleanly",
+              rc == 2 and out == "" and "non-empty" in err, err)
+
     print("test-a2-ota-pack: %s (%d failures)" % ("FAIL" if fails else "PASS", len(fails)))
     return 1 if fails else 0
 

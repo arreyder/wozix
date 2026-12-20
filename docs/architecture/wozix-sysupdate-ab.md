@@ -191,7 +191,16 @@ rollback-floor refusals that leave the BCB byte-identical, and usage guards
 on read-only commands. A2-2398 adds strict schema type/anchor/version/
 signature-length checks, duplicate/non-finite JSON refusal, clean CLI schema
 error output, empty-version refusal, and direct `verify_manifest` schema/BCB
-metadata fail-closed tests.
+metadata fail-closed tests. A2-2484 adds fail-closed output hardening: all
+manifest/BCB/keyring writes and keygen outputs use a unique temp file in
+the destination directory, fsync + `os.replace` (ignoring pre-planted
+legacy `.new` symlinks and replacing output symlinks without touching their
+targets; private keys are installed 0600); `pack`, `keygen` and
+`keyring-init` refuse same-path input/output collisions; schema validation
+requires canonical base64 signature and keyring pubkey encodings and bounds
+manifest/keyring reads; and `bcb-boot` refuses no-bootable state without
+writing. Tests cover atomic failure cleanup, symlink victims, collision
+preservation and canonical-base64/size-bound refusals.
 
 ## 7. Out of scope / next steps
 

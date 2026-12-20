@@ -31,6 +31,9 @@ moves to stderr so stdout stays one JSON result object.
 
 Exit: 0 ok, 1 refused / verification failed, 2 usage (see sysupdate).
 HOST only: never opens a card, serial device or emulator.
+A2-2484: ``--bundle-dir`` is prevalidated before the canonical pack runs
+(non-empty path, required ``--out``/``--image``, no symlink entries or
+same-file destinations), and confined copies refuse self-aliasing.
 """
 import json
 import os
@@ -56,14 +59,28 @@ def _fail(msg, json_mode, rc=1):
     return rc
 
 
+def _same_path(a, b):
+    if not a or not b:
+        return False
+    try:
+        if os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return os.path.realpath(os.path.abspath(a)) == os.path.realpath(os.path.abspath(b))
+
+
 def _copy_confined(src, dst):
-    """Copy src onto dst without following a pre-planted dst symlink."""
+    """Copy src onto dst without aliasing src or following a dst symlink."""
+    if _same_path(src, dst):
+        raise OSError("source and destination are the same file")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(dst, flags, 0o644)
-    with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
-        shutil.copyfileobj(inp, out)
+    with open(src, "rb") as inp:
+        fd = os.open(dst, flags, 0o644)
+        with os.fdopen(fd, "wb") as out:
+            shutil.copyfileobj(inp, out)
 
 
 def _symlink_refusal(bundle, names):
@@ -121,20 +138,35 @@ def _has_flag(args, flag):
 def do_pack(args):
     json_mode = "--json" in args
     bundle = _pop_value(args, "--bundle-dir")
-    rc = run_sysupdate(["pack"] + args)
-    if rc != 0:
-        return rc
-    if bundle:
-        out = _pop_value(args, "--out")
+    if bundle is not None:
+        if not bundle:
+            return _fail("--bundle-dir must be a non-empty path", json_mode, rc=2)
+        out = _peek_value(args, "--out")
         image = _peek_value(args, "--image")
         if not out:
             return _fail("--bundle-dir requires --out MANIFEST", json_mode, rc=2)
         if not image:
             return _fail("--bundle-dir requires --image IMAGE", json_mode, rc=2)
+        if os.path.lexists(bundle) and not os.path.isdir(bundle):
+            return _fail("bundle path %s is not a directory; refusing" % bundle,
+                         json_mode)
         refusal = _symlink_refusal(bundle, (BUNDLE_MANIFEST, BUNDLE_IMAGE))
         if refusal:
             return _fail(refusal, json_mode)
-        os.makedirs(bundle, exist_ok=True)
+        for src, dst, name in (
+                (out, os.path.join(bundle, BUNDLE_MANIFEST), BUNDLE_MANIFEST),
+                (image, os.path.join(bundle, BUNDLE_IMAGE), BUNDLE_IMAGE)):
+            if _same_path(src, dst):
+                return _fail("bundle destination %s would overwrite its source" % name,
+                             json_mode)
+    rc = run_sysupdate(["pack"] + args)
+    if rc != 0:
+        return rc
+    if bundle is not None:
+        try:
+            os.makedirs(bundle, exist_ok=True)
+        except OSError as exc:
+            return _fail("cannot create bundle dir %s: %s" % (bundle, exc), json_mode)
         refusal = _symlink_refusal(bundle, (BUNDLE_MANIFEST, BUNDLE_IMAGE))
         if refusal:
             return _fail(refusal, json_mode)
@@ -150,7 +182,9 @@ def do_pack(args):
 
 def do_verify(args):
     bundle = _pop_value(args, "--bundle-dir")
-    if bundle:
+    if bundle is not None:
+        if not bundle:
+            return _fail("--bundle-dir must be a non-empty path", "--json" in args, rc=2)
         if _has_flag(args, "--manifest") or _has_flag(args, "--image"):
             return _fail("--bundle-dir replaces --manifest/--image",
                          "--json" in args, rc=2)

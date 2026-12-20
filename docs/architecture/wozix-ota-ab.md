@@ -115,6 +115,11 @@ secure-boot ROM). Tests: `tools/test-a2-ota-pack.py` covers valid
 bundles, tampering, truncation, wrong/attacker keys, wrong slot,
 the BCB rollback lifecycle, and keyring passthrough through this
 wrapper; keyring semantics are covered by the canonical unit suite.
+A2-2484 adds bundle prevalidation before the canonical pack runs
+(empty/missing `--bundle-dir` or `--out`, non-directory bundle path,
+symlink entries, and same-file destinations are refused without partial
+writes or stdout manifest leaks) plus same-file protection in the
+confined copy path.
 
 ## Out of scope
 

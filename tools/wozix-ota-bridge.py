@@ -31,6 +31,10 @@ presented to ``convert`` is refused: it is already slot-bound.
 document -- in particular a manifest/1 presented as a slot package --
 then delegates to ``wozix-sysupdate.py verify`` (slot binding, signature,
 image/chunk hashes, and, with ``--bcb``, the anti-rollback rule).
+A2-2484: the schema reader is bounded strict JSON (duplicate/non-finite
+keys refused); rollback-index must be u32; empty optional paths are
+refused; and ``convert --out`` may not overwrite source manifest/image/key
+or keyring files.
 
 Exit: 0 ok, 1 refused / verification failed, 2 usage.  HOST only: never
 opens a card, serial device or emulator.
@@ -47,6 +51,7 @@ SYSUPDATE_TOOL = os.path.join(HERE, "wozix-sysupdate.py")
 MANIFEST1 = "wozix-update/manifest/1"
 MANIFEST2 = "wozix-sysupdate/manifest/2"
 SLOTS = ("A", "B")
+MAX_MANIFEST_BYTES = 1 << 20
 
 
 class Fail(Exception):
@@ -60,11 +65,43 @@ def run_tool(tool, args):
     return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 
+def _json_no_duplicates(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON key %r" % key)
+        out[key] = value
+    return out
+
+
+def _json_reject_constant(name):
+    raise ValueError("non-finite JSON constant %s" % name)
+
+
+def _same_path(a, b):
+    if not a or not b:
+        return False
+    try:
+        if os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return os.path.realpath(os.path.abspath(a)) == os.path.realpath(os.path.abspath(b))
+
+
 def load_schema(path):
     try:
         with open(path, "rb") as fh:
-            doc = json.load(fh)
-    except (OSError, ValueError) as exc:
+            raw = fh.read(MAX_MANIFEST_BYTES + 1)
+    except OSError as exc:
+        raise Fail("cannot read manifest %s: %s" % (path, exc))
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise Fail("manifest %s exceeds %d bytes" % (path, MAX_MANIFEST_BYTES))
+    try:
+        doc = json.loads(raw.decode("utf-8"),
+                         object_pairs_hook=_json_no_duplicates,
+                         parse_constant=_json_reject_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
         raise Fail("cannot read manifest %s: %s" % (path, exc))
     if not isinstance(doc, dict) or not isinstance(doc.get("schema"), str):
         raise Fail("manifest %s has no schema field" % path)
@@ -79,15 +116,29 @@ def check_slot(slot):
 
 def cmd_convert(a):
     check_slot(a.slot)
-    if a.rollback_index < 0:
-        raise Fail("--rollback-index must be non-negative")
+    if isinstance(a.rollback_index, bool) or not 0 <= a.rollback_index < 2**32:
+        raise Fail("--rollback-index must be a u32 (0..4294967295)")
+    for label, value in (("--manifest", a.manifest), ("--image", a.image),
+                         ("--signing-key", a.signing_key)):
+        if not value:
+            raise Fail("%s must be a non-empty path" % label)
+    for label, value in (("--pubkey", a.pubkey), ("--keyring", a.keyring),
+                         ("--out", a.out)):
+        if value is not None and not value:
+            raise Fail("%s must be a non-empty path" % label)
+    if a.out is not None:
+        for label, path in (("manifest", a.manifest), ("image", a.image),
+                            ("signing key", a.signing_key),
+                            ("public key", a.pubkey), ("keyring", a.keyring)):
+            if _same_path(a.out, path):
+                raise Fail("refusing to overwrite %s with --out: %s" % (label, path))
     doc = load_schema(a.manifest)
     if doc["schema"] != MANIFEST1:
         raise Fail("convert expects a %s manifest, got %r (already slot-bound "
                    "or unknown schema)" % (MANIFEST1, doc["schema"]))
     # Fail-closed verification of the source release before re-packing.
     vargs = ["verify", "--manifest", a.manifest, "--image", a.image]
-    if a.pubkey:
+    if a.pubkey is not None:
         vargs += ["--pubkey", a.pubkey]
     elif a.allow_unsigned:
         vargs += ["--allow-unsigned"]
@@ -107,22 +158,27 @@ def cmd_convert(a):
              "--signing-key", a.signing_key]
     if release.get("version"):
         pargs += ["--version", release["version"]]
-    if a.keyring:
+    if a.keyring is not None:
         pargs += ["--keyring", a.keyring]
-    if a.out:
+    if a.out is not None:
         pargs += ["--out", a.out]
     rc, out, err = run_tool(SYSUPDATE_TOOL, pargs)
     if rc != 0:
         raise Fail("manifest/2 pack failed: %s" % (err or out))
     print("converted %s -> %s slot=%s rollback_index=%d"
-          % (a.manifest, a.out or "<stdout>", a.slot, a.rollback_index))
+          % (a.manifest, a.out if a.out is not None else "<stdout>",
+             a.slot, a.rollback_index))
     return 0
 
 
 def cmd_verify(a):
     check_slot(a.slot)
-    if not a.pubkey and not a.keyring:
-        raise Fail("verify needs --pubkey or --keyring")
+    for label, value in (("--pubkey", a.pubkey), ("--keyring", a.keyring),
+                         ("--bcb", a.bcb)):
+        if value is not None and not value:
+            raise Fail("%s must be a non-empty path" % label)
+    if (a.pubkey is None) == (a.keyring is None):
+        raise Fail("verify needs exactly one of --pubkey or --keyring")
     doc = load_schema(a.manifest)
     if doc["schema"] != MANIFEST2:
         raise Fail("verify expects a %s manifest, got %r: manifest/1 has no "
@@ -130,11 +186,11 @@ def cmd_verify(a):
                    % (MANIFEST2, doc["schema"]))
     vargs = ["verify", "--manifest", a.manifest, "--image", a.image,
              "--slot", a.slot]
-    if a.pubkey:
+    if a.pubkey is not None:
         vargs += ["--pubkey", a.pubkey]
-    if a.keyring:
+    if a.keyring is not None:
         vargs += ["--keyring", a.keyring]
-    if a.bcb:
+    if a.bcb is not None:
         vargs += ["--bcb", a.bcb]
     rc, out, err = run_tool(SYSUPDATE_TOOL, vargs)
     if rc != 0:

@@ -62,6 +62,10 @@ deterministic 16 MiB payload: happy-path conversion, schema confusion
 both ways, bad slot, tampered image/manifest/source, attacker key,
 wrong slot, truncated image/manifest, BCB rollback floor (refused below,
 accepted at floor on the inactive slot), and unsigned-source handling.
+A2-2484 also locks the bridge's bounded strict JSON schema reader
+(duplicate/non-finite keys refused), u32 `--rollback-index` bound,
+refusal to overwrite the source manifest/image/signing key with `--out`,
+and fail-closed handling of empty `--bcb`/`--keyring`/`--out` paths.
 It must pass twice; `SKIP` is not a pass.
 
 ## Out of scope

@@ -207,6 +207,18 @@ class TestFsm(OtaTestBase):
                                         bcanon = copy.deepcopy(bcb)
                                         sel = su.boot_select(bcanon)
                                         dev = fsm.Device(bcb)
+                                        try:
+                                            su.validate_bcb_metadata(bcb)
+                                            metadata_ok = True
+                                        except su.Fail:
+                                            metadata_ok = False
+                                        if not metadata_ok:
+                                            before = su.bcb_pack(bcb)
+                                            with self.assertRaises(fsm.FsmError):
+                                                dev.boot()
+                                            self.assertEqual(dev.bcb_bytes(), before)
+                                            checked += 1
+                                            continue
                                         ev = dev.boot()
                                         want = None if sel is None else su.SLOTS[sel]
                                         self.assertEqual(ev["selected"], want)
@@ -349,6 +361,9 @@ class TestFsm(OtaTestBase):
             dev.stage(self.manifest_paths["manifest2_v2B"],
                       self.image_paths["v2"], "B", pub=str(self.pub))
         self.assertEqual(dev.bcb_hex(), before)
+        with self.assertRaisesRegex(fsm.FsmError, "pending slot B"):
+            dev.boot()
+        self.assertEqual(dev.bcb_hex(), before)
         bad_booted = {
             "active": 0, "booted": 1, "min_rollback": 0,
             "slots": [slot(su.ST_GOOD, rbi=0), slot(su.ST_BAD, rbi=0)],
@@ -357,6 +372,10 @@ class TestFsm(OtaTestBase):
             fsm.Device.from_bcb_bytes(su.bcb_pack(bad_booted))
         dev2 = fsm.Device(bad_booted)
         self.assertTrue(any("booted slot B is bad" in x for x in dev2.invariants()))
+        before2 = dev2.bcb_hex()
+        with self.assertRaisesRegex(fsm.FsmError, "booted slot B is bad"):
+            dev2.boot()
+        self.assertEqual(dev2.bcb_hex(), before2)
 
     def test_scenario_json_and_output_errors_clean(self):
         cases = [
@@ -409,6 +428,44 @@ class TestFsm(OtaTestBase):
         self.assertEqual(p.returncode, 2)
         self.assertEqual(p.stdout, "")
         self.assertTrue(p.stderr.startswith("wozix-ota-fsm: "))
+        self.assertNotIn("Traceback", p.stderr)
+
+        good_before = good.read_text(encoding="ascii")
+        p = run_cmd([str(TOOLS / "wozix-ota-fsm.py"), "simulate",
+                     "--scenario", str(good), "--out", str(good)])
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("refusing to overwrite --scenario", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(good.read_text(encoding="ascii"), good_before)
+
+        victim = self.tmp_path / "victim.txt"
+        victim.write_text("safe", encoding="ascii")
+        legacy = Path(str(self.tmp_path / "legacy-result.json") + ".new")
+        os.symlink(victim, legacy)
+        out = self.tmp_path / "legacy-result.json"
+        p = run_cmd([str(TOOLS / "wozix-ota-fsm.py"), "simulate",
+                     "--scenario", str(good), "--out", str(out)])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(victim.read_text(encoding="ascii"), "safe")
+        self.assertTrue(os.path.islink(legacy))
+        self.assertFalse(os.path.islink(out))
+        self.assertIs(json.loads(out.read_text(encoding="ascii"))["passed"], True)
+
+        p = run_cmd([str(TOOLS / "wozix-ota-fsm.py"), "simulate",
+                     "--scenario", str(good), "--out", ""])
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("non-empty", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+        huge = self.tmp_path / "huge-scenario.json"
+        huge.write_bytes(b" " * (fsm.MAX_SCENARIO_BYTES + 1))
+        p = run_cmd([str(TOOLS / "wozix-ota-fsm.py"), "simulate",
+                     "--scenario", str(huge)])
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("exceeds", p.stderr)
         self.assertNotIn("Traceback", p.stderr)
 
     def test_invariants_detect_broken_states(self):

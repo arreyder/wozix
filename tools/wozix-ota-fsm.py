@@ -28,6 +28,9 @@ Scenario schema (``wozix-ota-sim/1``, paths relative to the scenario file):
      ]}
 
 Exit: 0 scenario expectations met, 1 mismatch/refusal, 2 usage/schema error.
+``simulate --out`` writes atomically and refuses to overwrite the scenario
+file (A2-2484); ``Device.boot`` validates BCB metadata atomically before
+committing its selection.
 HOST only: never touches a card, serial device, MAME or Docker.
 """
 import argparse
@@ -57,6 +60,7 @@ ST_EMPTY, ST_PENDING, ST_GOOD, ST_BAD = (
     su.ST_EMPTY, su.ST_PENDING, su.ST_GOOD, su.ST_BAD)
 ST_NAMES = su.ST_NAMES
 SCENARIO_SCHEMA = "wozix-ota-sim/1"
+MAX_SCENARIO_BYTES = 1 << 20
 RESULT_SCHEMA = "wozix-ota-sim-result/1"
 
 
@@ -212,9 +216,17 @@ class Device:
         return event
 
     def boot(self):
-        """Run one boot-selector decision, persisting writes like bcb-boot."""
-        selected = su.boot_select(self.bcb)
-        self._check_bcb()
+        """Run one boot-selector decision, persisting writes like bcb-boot.
+
+        Failure is atomic: invalid rollback/boot metadata is refused before
+        and after selection, and the BCB is unchanged on refusal.
+        """
+        self._check_metadata()
+        new_bcb = copy.deepcopy(self.bcb)
+        selected = su.boot_select(new_bcb)
+        self._check_bcb(new_bcb)
+        self._check_metadata(new_bcb)
+        self.bcb = new_bcb
         event = {
             "op": "boot",
             "selected": None if selected is None else SLOTS[selected],
@@ -392,7 +404,11 @@ def main(argv=None):
     sp.add_argument("--out")
     a = ap.parse_args(argv)
     try:
-        raw = Path(a.scenario).read_text(encoding="utf-8")
+        with open(a.scenario, "rb") as fh:
+            raw_bytes = fh.read(MAX_SCENARIO_BYTES + 1)
+        if len(raw_bytes) > MAX_SCENARIO_BYTES:
+            raise FsmError("scenario exceeds %d bytes" % MAX_SCENARIO_BYTES)
+        raw = raw_bytes.decode("utf-8")
         doc = json.loads(raw, object_pairs_hook=_json_no_duplicates,
                          parse_constant=_json_reject_constant)
         validate_scenario(doc)
@@ -402,13 +418,12 @@ def main(argv=None):
     result = run_scenario(doc, Path(a.scenario).resolve().parent)
     payload = (json.dumps(result, sort_keys=True, separators=(",", ":"),
                           ensure_ascii=True) + "\n").encode("ascii")
-    if a.out:
-        tmp = a.out + ".new"
+    if a.out is not None:
         try:
-            with open(tmp, "wb") as fh:
-                fh.write(payload)
-            os.replace(tmp, a.out)
-        except OSError as exc:
+            if su.same_path(a.out, a.scenario):
+                raise FsmError("refusing to overwrite --scenario with --out")
+            su.atomic_write_bytes(a.out, payload)
+        except (OSError, su.Fail, FsmError) as exc:
             print("wozix-ota-fsm: %s" % exc, file=sys.stderr)
             return 2
     else:

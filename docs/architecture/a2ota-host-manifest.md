@@ -161,8 +161,11 @@ bounds; `--json` success/refusal contract; tampered manifest fields and
 signature; duplicate/malformed/non-finite/oversized manifests; missing,
 directory, truncated, appended and bit-flipped images; wrong slots/keys/
 algorithms; key-length limits; create input rejection and atomic output;
-and usage exit codes. It is wired into `scripts/test-trunk-ci.sh --host-only`
-and `scripts/test-host-scripts.sh`.
+and usage exit codes. A2-2484 additionally guards `create --out` against
+overwriting the source image or signing/HMAC key and verifies atomic
+symlink-safe output (replacing the output symlink without touching its
+target, with no temp-file residue). It is wired into
+`scripts/test-trunk-ci.sh --host-only` and `scripts/test-host-scripts.sh`.
 
 0 guest/kernel/SDK/firmware bytes; no card flashing, serial device, MAME,
 Docker or network access; canonical `wozix` is never modified.
