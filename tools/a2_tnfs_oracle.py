@@ -26,6 +26,8 @@ response header adds status u8 at byte 4):
   WRITE    0x22  fd u8, count u16le, data -> written u16le
   CLOSE    0x23  fd u8
   STAT     0x24  path\\0 -> 22-byte mode/uid/gid/size/atime/mtime/ctime
+  LSEEK    0x25  fd u8, whence u8 (0=SET, 1=CUR, 2=END), offset i32le
+                 -> position u32le
   OPEN     0x29  flags u16le, mode u16le, path\\0 -> fd u8
 
 Datagrams are bounded by MAX_MESSAGE_BYTES = 532 (tnfsd MAXMSGSZ).  The
@@ -94,6 +96,7 @@ CMD_READ = 0x21
 CMD_WRITE = 0x22
 CMD_CLOSE = 0x23
 CMD_STAT = 0x24
+CMD_LSEEK = 0x25
 CMD_OPEN = 0x29
 
 COMMAND_NAMES = {
@@ -108,6 +111,7 @@ COMMAND_NAMES = {
     CMD_WRITE: "WRITE",
     CMD_CLOSE: "CLOSE",
     CMD_STAT: "STAT",
+    CMD_LSEEK: "LSEEK",
     CMD_OPEN: "OPEN",
 }
 SUPPORTED_COMMANDS = frozenset(COMMAND_NAMES)
@@ -176,6 +180,10 @@ O_TRUNC = 0x0200
 O_EXCL = 0x0400
 ALLOWED_OPEN_FLAGS = O_ACCMODE | O_APPEND | O_CREAT | O_TRUNC | O_EXCL
 WRITE_ONLY_FLAGS = O_APPEND | O_CREAT | O_TRUNC | O_EXCL
+
+SEEK_SET = 0
+SEEK_CUR = 1
+SEEK_END = 2
 
 S_IFMT = 0o170000
 S_IFDIR = 0o040000
@@ -374,6 +382,13 @@ class ReadPayload:
 class WritePayload:
     fd: int
     data: bytes
+
+
+@dataclass(frozen=True)
+class LseekPayload:
+    fd: int
+    offset: int
+    whence: int
 
 
 @dataclass(frozen=True)
@@ -602,6 +617,37 @@ def decode_write_payload(payload):
         raise TnfsCodecError("WRITE too large (%d > %d)" % (
             count, MAX_IO_BYTES))
     return WritePayload(fd, data)
+
+
+def encode_lseek_payload(fd, offset, whence=SEEK_SET):
+    fd = _plain_int(fd, 0, 0xFF, "fd")
+    offset = _plain_int(offset, -0x80000000, 0x7FFFFFFF, "seek offset")
+    whence = _plain_int(whence, SEEK_SET, SEEK_END, "seek whence")
+    return struct.pack("<BBi", fd, whence, offset)
+
+
+def decode_lseek_payload(payload):
+    r = _Reader(payload)
+    if r.remaining() != 6:
+        raise TnfsCodecError("LSEEK payload must be exactly 6 bytes")
+    fd = r.u8("fd")
+    whence = r.u8("seek whence")
+    if whence not in (SEEK_SET, SEEK_CUR, SEEK_END):
+        raise TnfsCodecError("invalid LSEEK whence %d" % whence)
+    offset = struct.unpack("<i", r.take(4, "seek offset"))[0]
+    return LseekPayload(fd, offset, whence)
+
+
+def encode_lseek_reply(position):
+    position = _plain_int(position, 0, 0xFFFFFFFF, "seek position")
+    return struct.pack("<I", position)
+
+
+def decode_lseek_reply(payload):
+    r = _Reader(payload)
+    if r.remaining() != 4:
+        raise TnfsCodecError("LSEEK reply must be exactly 4 bytes")
+    return r.u32("seek position")
 
 
 def encode_u16_reply(value):
@@ -1178,6 +1224,26 @@ class TnfsOracleServer:
         node.mtime = node.ctime = self.fs.clock
         return self._response(req, ERR_OK, encode_u16_reply(len(p.data)))
 
+    def _lseek(self, req, session):
+        p = decode_lseek_payload(req.payload)
+        of = session.fds.get(p.fd)
+        if of is None:
+            return self._response(req, ERR_EBADFD)
+        node = self.fs.nodes.get(of.node_path)
+        if node is None or node.is_dir:
+            return self._response(req, ERR_EBADFD)
+        if p.whence == SEEK_SET:
+            base = 0
+        elif p.whence == SEEK_CUR:
+            base = of.pos
+        else:
+            base = len(node.data)
+        pos = base + p.offset
+        if pos < 0 or pos > 0xFFFFFFFF:
+            return self._response(req, ERR_EINVAL)
+        of.pos = pos
+        return self._response(req, ERR_OK, encode_lseek_reply(pos))
+
     def _close(self, req, session):
         fd = decode_fd_payload(req.payload, "fd")
         if fd not in session.fds:
@@ -1396,6 +1462,8 @@ class TnfsOracleServer:
                 return self._write(req, session)
             if req.cmd == CMD_CLOSE:
                 return self._close(req, session)
+            if req.cmd == CMD_LSEEK:
+                return self._lseek(req, session)
             if req.cmd == CMD_STAT:
                 return self._stat(req, session)
             if req.cmd == CMD_OPENDIR:
@@ -1632,6 +1700,10 @@ class TnfsOracleClient:
     def write(self, fd, data):
         resp = self._call(CMD_WRITE, encode_write_payload(fd, data))
         return decode_u16_reply(resp.payload, "WRITE reply")
+
+    def lseek(self, fd, offset, whence=SEEK_SET):
+        resp = self._call(CMD_LSEEK, encode_lseek_payload(fd, offset, whence))
+        return decode_lseek_reply(resp.payload)
 
     def close_file(self, fd):
         self._call(CMD_CLOSE, encode_fd_payload(fd, "fd"))

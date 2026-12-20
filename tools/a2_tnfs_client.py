@@ -16,6 +16,8 @@ Commands (global options first):
                                 [--expect-sha256 HEX] [--expect-crc32 HEX]
   write PATH --data TEXT | --data-hex HEX | --input FILE
                                 OPEN(create/truncate by default)/WRITE.../CLOSE/STAT
+  lseek PATH --offset N         OPEN/LSEEK/CLOSE, report new offset
+                                [--whence set|cur|end]
   dir PATH [--opendirx ...]     OPENDIR/READDIR or OPENDIRX/READDIRX listing
                                 (alias: readdir)
   stat PATH                     STAT metadata (mode, size, timestamps)
@@ -75,6 +77,7 @@ SCHEMA_CHECKSUM = "a2-tnfs-client-checksum-v1"
 SCHEMA_DIR = "a2-tnfs-client-dir-v1"
 SCHEMA_STAT = "a2-tnfs-client-stat-v1"
 SCHEMA_WRITE = "a2-tnfs-client-write-v1"
+SCHEMA_LSEEK = "a2-tnfs-client-lseek-v1"
 DEFAULT_MAX_BYTES = 1024 * 1024
 MAX_WRITE_BYTES = 1024 * 1024
 DEFAULT_WRITE_FLAGS = oracle.O_WRONLY | oracle.O_CREAT | oracle.O_TRUNC
@@ -464,6 +467,35 @@ def cmd_write(args: argparse.Namespace) -> dict:
     return result
 
 
+def cmd_lseek(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
+    if args.whence == "set":
+        whence = oracle.SEEK_SET
+    elif args.whence == "cur":
+        whence = oracle.SEEK_CUR
+    elif args.whence == "end":
+        whence = oracle.SEEK_END
+    else:
+        raise ClientError("--whence must be set, cur or end")
+    if (isinstance(args.offset, bool) or not isinstance(args.offset, int) or
+            not -0x80000000 <= args.offset <= 0x7FFFFFFF):
+        raise ClientError("--offset must be an integer -2147483648..2147483647")
+    with connected(args) as (client, _info):
+        fd = client.open(path, oracle.O_RDONLY)
+        try:
+            position = client.lseek(fd, args.offset, whence)
+        finally:
+            client.close_file(fd)
+    result = _base_result(SCHEMA_LSEEK, args)
+    result.update({
+        "path": path,
+        "offset": int(args.offset),
+        "whence": args.whence,
+        "position": int(position),
+    })
+    return result
+
+
 def cmd_dir(args: argparse.Namespace) -> dict:
     path = validate_path(args.path)
     x_defaults = (args.diropt == 0 and args.dirsort == 0 and
@@ -596,6 +628,17 @@ def _build_parser() -> argparse.ArgumentParser:
                         type=lambda s: _arg_digest(s, 4, "--expect-crc32"),
                         help="fail (exit 1) unless CRC32 matches 8 hex digits")
 
+    p_lseek = sub.add_parser(
+        "lseek", help="OPEN/LSEEK/CLOSE a file and report the new offset")
+    p_lseek.add_argument("path")
+    p_lseek.add_argument("--offset", required=True,
+                          type=lambda s: _arg_int(s, -0x80000000, 0x7FFFFFFF,
+                                                  "--offset"),
+                          help="signed 32-bit offset")
+    p_lseek.add_argument("--whence", choices=("set", "cur", "end"),
+                         default="set",
+                         help="seek origin (default set)")
+
     p_dir = sub.add_parser(
         "dir", aliases=["readdir"],
         help="list a directory (plain or OPENDIRX; alias: readdir)")
@@ -631,6 +674,8 @@ def run(args: argparse.Namespace) -> dict:
         return cmd_checksum(args)
     if args.command == "write":
         return cmd_write(args)
+    if args.command == "lseek":
+        return cmd_lseek(args)
     if args.command in ("dir", "readdir"):
         return cmd_dir(args)
     raise ClientError("unknown command %r" % args.command)

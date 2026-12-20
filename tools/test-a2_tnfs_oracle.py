@@ -92,9 +92,12 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(
             (t.CMD_MOUNT, t.CMD_UMOUNT, t.CMD_OPENDIR, t.CMD_READDIR,
              t.CMD_CLOSEDIR, t.CMD_OPENDIRX, t.CMD_READDIRX, t.CMD_READ,
-             t.CMD_WRITE, t.CMD_CLOSE, t.CMD_STAT, t.CMD_OPEN),
+             t.CMD_WRITE, t.CMD_CLOSE, t.CMD_STAT, t.CMD_LSEEK,
+             t.CMD_OPEN),
             (0x00, 0x01, 0x10, 0x11, 0x12, 0x17, 0x18, 0x21, 0x22,
-             0x23, 0x24, 0x29))
+             0x23, 0x24, 0x25, 0x29))
+        self.assertEqual((t.SEEK_SET, t.SEEK_CUR, t.SEEK_END), (0, 1, 2))
+        self.assertEqual(t.COMMAND_NAMES[t.CMD_LSEEK], "LSEEK")
         self.assertEqual((t.ERR_OK, t.ERR_ENOENT, t.ERR_EBADF, t.ERR_EAGAIN,
                           t.ERR_EACCES, t.ERR_EEXIST, t.ERR_ENOTDIR,
                           t.ERR_EISDIR, t.ERR_EINVAL, t.ERR_ENAMETOOLONG,

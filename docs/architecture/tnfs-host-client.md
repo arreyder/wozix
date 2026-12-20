@@ -1,9 +1,9 @@
-# Host-side FujiNet TNFS 1.3 client (A2-2210, extended A2-2245/A2-2276/A2-2330)
+# Host-side FujiNet TNFS 1.3 client (A2-2210, extended A2-2245/A2-2276/A2-2330/A2-2334)
 
 Status: **HOST client, CLI, tests and design only**. No guest, kernel, SDK,
 VFS, syscall, ABI, card, firmware, MAME, Docker or hardware change.
 The host tool is `tools/a2_tnfs_client.py`, with a host-only test suite
-`tools/test-a2_tnfs_client.py` (21 tests) wired into
+`tools/test-a2_tnfs_client.py` (23 tests) wired into
 `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
 It talks loopback UDP to either the in-process `TnfsOracleServer` fake or
 the real pinned `toolchains/.install/bin/tnfsd` started by the test.
@@ -14,6 +14,12 @@ A2-2276 adds `checksum` (SHA-256/CRC32 with optional expected digests),
 an explicit `umount` lifecycle probe, a `readdir` alias for `dir`, and an
 explicit `--json` compatibility flag; the already-wired suite grows to 21
 tests including fake, scripted and real-`tnfsd` coverage for those surfaces.
+A2-2334 adds strict TNFS `LSEEK` (0x25) codec/server/client support and the
+`lseek PATH --offset N [--whence set|cur|end]` CLI command, plus the bounded
+pure-HOST protocol-operation suite `tools/test-tnfs-protocol-ops.py` covering
+MOUNT/UMOUNT, OPEN/READ/WRITE/LSEEK/CLOSE, STAT, OPENDIR/READDIR/CLOSEDIR,
+status/error paths, malformed requests/replies and bounded timeout/retry
+delivery.
 
 A2-2330 hardens the host bounds around the existing surfaces:
 `validate_host` local `--host` validation (non-empty, <=253 chars, no whitespace/control) before
@@ -84,6 +90,18 @@ implementation:
 `tools/a2_tnfs_oracle.py`, its vectors/tests, guest code, and the already
 present trunk-CI/host-script wiring are unchanged by A2-2276.
 
+A2-2334 extends the same canonical codec/client rather than adding another
+wire implementation:
+
+| File | A2-2334 change |
+|---|---|
+| `tools/a2_tnfs_oracle.py` | Add `CMD_LSEEK=0x25` (`COMMAND_NAMES`, `LSEEK`): strict 6-byte payload `fd u8`, `whence u8` (`SEEK_SET=0`/`SEEK_CUR=1`/`SEEK_END=2`), signed `offset i32le`; 4-byte `position u32le` reply; server enforcement of open fd, signed offset/position bounds and `EBADFD`/`EINVAL` statuses; `TnfsOracleClient.lseek(fd, offset, whence)`. |
+| `tools/a2_tnfs_client.py` | Add one-shot `lseek PATH --offset N [--whence set|cur|end]` (`OPEN O_RDONLY`, `LSEEK`, `CLOSE`, `UMOUNT`; schema `a2-tnfs-client-lseek-v1`, local offset range validation, exit 1/2/3 taxonomy unchanged). |
+| `tools/test-tnfs-protocol-ops.py` | New focused bounded pure-HOST protocol suite: direct fake-server codec/operation/error matrix plus loopback client lifecycle and scripted socket stale/malformed/timeout/retry tests. |
+| `tools/test-a2_tnfs_client.py`, `tools/test-a2_tnfs_oracle.py` | Add fake CLI/real-`tnfsd` LSEEK + closedir lifecycle tests and pin `CMD_LSEEK`/`SEEK_*` constants. |
+| `scripts/test-trunk-ci.sh`, `scripts/test-host-scripts.sh` | Run `tools/test-tnfs-protocol-ops.py` in the host-only trunk gate and host-scripts gate. |
+| `docs/architecture/tnfs-host-client.md`, `docs/architecture/wozix-tnfs-client.md` | Document LSEEK wire format/CLI and the new bounded protocol-operation suite. |
+
 ## 2. Client design
 
 `tools/a2_tnfs_client.py` is a thin, host-only wrapper over
@@ -97,7 +115,7 @@ host CLI / tests
 a2_tnfs_client.connected(args)
       |  TnfsOracleClient(host, port, timeout, retries)
       |  MOUNT request -> session id, server version, retry_ms
-      |  operation (stat/open/read/checksum/write/dir/readdir/umount)
+      |  operation (stat/open/read/checksum/write/lseek/dir/readdir/umount)
       |  UMOUNT in finally; socket always closed
       v
 UDP 127.0.0.1:<ephemeral>  or  real tnfsd -b 127.0.0.1 -p <port> <root>
@@ -140,6 +158,7 @@ scripts can request it without changing behavior).
 | `mount` | `MOUNT`, `UMOUNT` | `a2-tnfs-client-mount-v1`: `host`, `port`, `mountpoint`, `session`, `version` `[major, minor]`, `retry_ms`, `umounted: true` |
 | `umount` | `MOUNT`, `UMOUNT` | `a2-tnfs-client-umount-v1`: `host`, `port`, `mountpoint`, `session`, `umounted: true` |
 | `stat PATH` | `MOUNT`, `STAT`, `UMOUNT` | `a2-tnfs-client-stat-v1`: `path`, `stat` `{mode, mode_octal, uid, gid, size, atime, mtime, ctime, is_dir, is_file}` |
+| `lseek PATH --offset N [--whence set|cur|end]` | `MOUNT`, `OPEN O_RDONLY`, `LSEEK` (`fd u8`, `whence u8`, `offset i32le`), `CLOSE`, `UMOUNT` | `a2-tnfs-client-lseek-v1`: `path`, `offset` (signed 32-bit), `whence` (`set`/`cur`/`end`), `position` (u32le returned by server) |
 | `open PATH [--flags N] [--mode OCTAL]` | `MOUNT`, `OPEN`, `STAT`, `CLOSE`, `UMOUNT` | `a2-tnfs-client-open-v1`: `path`, `fd`, `flags`, `mode`, `mode_octal`, `stat` |
 | `read PATH [--chunk N] [--max-bytes N] [--output FILE]` | `MOUNT`, `OPEN O_RDONLY`, `READ` loop to EOF/512, `CLOSE`, `UMOUNT` | `a2-tnfs-client-read-v1`: `path`, `bytes`, `output` (or `null`), `data_hex` (hex, or `null` when `--output` writes raw bytes) |
 | `checksum PATH [--chunk N] [--max-bytes N] [--expect-sha256 HEX] [--expect-crc32 HEX]` | `MOUNT`, `OPEN O_RDONLY`, `READ` loop to EOF/512, `CLOSE`, `UMOUNT` | `a2-tnfs-client-checksum-v1`: `path`, `bytes`, `chunks`, `sha256`, `crc32`, `expected_sha256`, `expected_crc32`, `verified` |
@@ -165,6 +184,14 @@ normalized to lowercase, reported as `expected_*`, and set `verified: true`
 when at least one expectation was supplied; any mismatch fails closed with
 exit 1 and stderr `checksum mismatch ...` (no JSON on stdout).
 
+`lseek` opens a readable path, applies a single TNFS `LSEEK` (0x25) with a
+signed 32-bit `--offset` and `--whence` (`set`=0, `cur`=1, `end`=2), then
+closes the fd and reports the server-returned position. `--offset` is
+validated locally to `-2147483648..2147483647`; an invalid `--whence`,
+missing/overflowing offset or bad path is exit 2 before connecting, and a
+server `EBADFD`/`EINVAL` status is exit 1. `lseek` is a one-shot CLI probe;
+`TnfsOracleClient.lseek(fd, offset, whence)` is the reusable library helper.
+
 `write` requires exactly one payload source: `--data` (UTF-8 text),
 `--data-hex` (raw bytes), or `--input FILE` (raw file bytes, read before
 any socket opens). It defaults to `O_WRONLY|O_CREAT|O_TRUNC` (create or
@@ -175,7 +202,7 @@ must match exactly. Local validation refuses `O_RDONLY`, unsupported
 flag bits, bad modes/chunks, invalid hex, unreadable `--input`, and empty
 or multiple payload sources with exit 2 before any session is opened.
 
-Every wire path (`stat`/`open`/`read`/`checksum`/`write`/`dir`/`readdir`)
+Every wire path (`stat`/`open`/`read`/`checksum`/`write`/`lseek`/`dir`/`readdir`)
 and `--mountpoint` is validated locally before connecting: it must start
 with `/`, contain no NUL or `..`, and encode to at most 255 UTF-8 bytes.
 Traversal or malformed paths fail closed with exit 2 and leak no session;
@@ -239,7 +266,17 @@ ordinary dot-names such as `.HIDDEN` remain usable.
    mistaken for `PASS` (`SKIP != PASS`). It does not start the repo's
    long-lived `build/run/tnfsd.pid` service, does not use port 16384, and
    does not touch `build/tnfs-root` or `scripts/tnfs.sh`.
-4. **Hygiene/wiring:** AST-checks the client for stdlib-only imports
+4. **Protocol-operation suite (A2-2334):** `tools/test-tnfs-protocol-ops.py`
+   directly exercises the strict codec, in-memory server and
+   `TnfsOracleClient` for MOUNT/UMOUNT, OPEN/READ/WRITE/LSEEK/CLOSE, STAT,
+   OPENDIR/READDIR/CLOSEDIR and the `ENOENT`/`EBADF`/`EBADFD`/`EACCES`/
+   `EEXIST`/`EISDIR`/`ENOTDIR`/`EINVAL`/`ENOSYS`/`EPROTO`/`EBADSESSION`/
+   `EOF` status matrix. It pins exact LSEEK request/reply bytes, rejects
+   malformed lengths without state mutation and checks a scripted fake
+   socket ignores stale/malformed packets, bounds retries/timeouts and
+   retransmits identical packets. It is wired into
+   `scripts/test-trunk-ci.sh --host-only` and `scripts/test-host-scripts.sh`.
+5. **Hygiene/wiring:** AST-checks the client for stdlib-only imports
    (`hashlib`/`zlib` allowed for checksums; no direct socket/subprocess/
    eval/exec/hardware access), checks the doc, host-script wiring and
    host-only trunk CI wiring, and verifies the oracle's own loopback
@@ -258,7 +295,7 @@ verification. It uses `tempfile.TemporaryDirectory` prefixes
 ## 4. Proven / Tested / Trusted / Out of Scope
 
 - **Proven (HOST):** the CLI/library mount, umount, open, read, checksum,
-  write, dir/readdir and stat operations plus A2-2245 write/append/
+  write, lseek, dir/readdir and stat operations plus A2-2245 write/append/
   exclusive/read-only/binary/input behavior and A2-2276 SHA-256/CRC32
   checksum expected-digest match/mismatch (exit 1, no JSON) and bad-digest
   local rejection (exit 2); explicit `--json` output byte-identical to the
@@ -273,10 +310,14 @@ verification. It uses `tempfile.TemporaryDirectory` prefixes
   writable temporary root including real WRITE/APPEND/EXCL, CHECKSUM,
   UMOUNT, readdir alias, metadata readback and directory listing/OPENDIRX/
   mountpoint roots; tests repeat cleanly and clean up the real server/temp
-  root; no guest bytes changed.
+  root; LSEEK signed `set`/`cur`/`end` offsets, closed-fd and closed-dir
+  error paths, malformed request preservation, and bounded stale/malformed/
+  timeout retry handling pass in `tools/test-tnfs-protocol-ops.py` and the
+  extended client/oracle suites; no guest bytes changed.
 - **Tested (HOST commands):** `python3 -I -B -W error::ResourceWarning
-  tools/test-a2_tnfs_client.py` (21 tests, repeated deterministic runs),
+  tools/test-a2_tnfs_client.py` (23 tests, repeated deterministic runs),
   `python3 -I -B tools/test-a2_tnfs_oracle.py`,
+  `python3 -I -B tools/test-tnfs-protocol-ops.py`,
   `python3 -I -B tools/test-a2_tnfs.py`,
   `python3 -I -B tools/test-a2tnfs.py`,
   `python3 -I -B tools/test-fujinet-tnfsd-host.py`, `bash scripts/test-a2tnfs.sh`,
@@ -291,8 +332,9 @@ verification. It uses `tempfile.TemporaryDirectory` prefixes
 - **Out of scope:** guest/kernel/SDK/VFS/syscall/ABI/card changes; MAME
   boots; TCP TNFS (the pinned tnfsd/UDP protocol is UDP-only here);
   standalone UMOUNT without a prior MOUNT (one-shot sessions always mount
-  first); random-access LSEEK/TELL CLI commands, rename/delete/
-  mkdir commands and arbitrary seek behavior; UDP option negotiation
+  first); `TELL` and rename/delete/mkdir commands; arbitrary sparse/overflow
+  seek behavior beyond signed 32-bit LSEEK offsets and uint32 positions;
+  UDP option negotiation
   beyond MOUNT; authentication policy/encryption; modifying
   `tools/a2_tnfs_oracle.py`, its vectors, `tools/a2tnfs.py`, `internal/tnfs`,
   or `scripts/tnfs.sh`; real hardware; external network.

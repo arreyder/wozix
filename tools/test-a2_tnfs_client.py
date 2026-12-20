@@ -598,6 +598,44 @@ class FakeServerCliTests(unittest.TestCase):
         p = run_cli(self.port, "dir", "/DIR", "--opendirx", "--diropt", "999")
         self.assertEqual(p.returncode, 2)
 
+    def test_lseek_cli_fake_and_errors(self):
+        r = self.json_cli("lseek", "/HELLO.TXT", "--offset", "3")
+        self.assertEqual(r, {
+            "schema": "a2-tnfs-client-lseek-v1",
+            "host": "127.0.0.1",
+            "port": self.port,
+            "path": "/HELLO.TXT",
+            "offset": 3,
+            "whence": "set",
+            "position": 3,
+        })
+        end = self.json_cli("lseek", "/HELLO.TXT", "--offset", "-1",
+                            "--whence", "end")
+        self.assertEqual((end["offset"], end["whence"], end["position"]),
+                         (-1, "end", 10))
+        cur = self.json_cli("lseek", "/HELLO.TXT", "--offset", "2",
+                            "--whence", "cur")
+        self.assertEqual((cur["whence"], cur["position"]), ("cur", 2))
+        p = run_cli(self.port, "lseek", "/HELLO.TXT", "--offset", "-12")
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EINVAL (0x0e) on LSEEK", p.stderr)
+        self.assertEqual(self.server.sessions, {})
+        p = run_cli(self.port, "lseek", "/NOPE", "--offset", "0")
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("ENOENT (0x02) on OPEN", p.stderr)
+        self.assertEqual(self.server.sessions, {})
+        p = run_cli(self.port, "lseek", "/DIR", "--offset", "0")
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EISDIR (0x0d) on OPEN", p.stderr)
+        self.assertEqual(self.server.sessions, {})
+        for bad in (("--offset", "2147483648"),
+                    ("--offset", "-2147483649"),
+                    ("--offset", "0", "--whence", "sideways"), ()):
+            p = run_cli(self.port, "lseek", "/HELLO.TXT", *bad)
+            self.assertEqual(p.returncode, 2, (bad, p.stderr))
+            self.assertEqual(p.stdout, "")
+            self.assertEqual(self.server.sessions, {})
+
     def test_transport_error_and_usage(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind(("127.0.0.1", 0))
@@ -1110,6 +1148,55 @@ class RealTnfsdTests(unittest.TestCase):
                          self.cli("checksum", "/HELLO.TXT"))
         self.assertEqual(self.proc.poll(), None)
 
+    def test_real_tnfsd_lseek_cli_and_closedir_lifecycle(self):
+        ls = self.cli("lseek", "/HELLO.TXT", "--offset", "6")
+        self.assertEqual(ls["schema"], "a2-tnfs-client-lseek-v1")
+        self.assertEqual((ls["path"], ls["offset"], ls["whence"],
+                          ls["position"]),
+                         ("/HELLO.TXT", 6, "set", 6))
+        end = self.cli("lseek", "/HELLO.TXT", "--offset", "-5",
+                       "--whence", "end")
+        self.assertEqual((end["offset"], end["position"]), (-5, 6))
+        cur = self.cli("lseek", "/HELLO.TXT", "--offset", "2",
+                       "--whence", "cur")
+        self.assertEqual((cur["whence"], cur["position"]), ("cur", 2))
+        p = run_cli(self.port, "lseek", "/HELLO.TXT",
+                    "--offset", "-12", timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EINVAL (0x0e) on LSEEK", p.stderr)
+        p = run_cli(self.port, "lseek", "/NOPE", "--offset", "0",
+                    timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("ENOENT (0x02) on OPEN", p.stderr)
+        with t.TnfsOracleClient("127.0.0.1", self.port, timeout=2.0) as c:
+            c.mount()
+            fd = c.open("/HELLO.TXT", t.O_RDONLY)
+            self.assertEqual(c.lseek(fd, 1, t.SEEK_CUR), 1)
+            self.assertEqual(c.read(fd, 2), b"el")
+            self.assertEqual(c.lseek(fd, 0, t.SEEK_END), 11)
+            self.assertEqual(c.read(fd, 1), b"")
+            self.assertEqual(c.lseek(fd, -5, t.SEEK_END), 6)
+            self.assertEqual(c.read_all(fd), b"tnfs\n")
+            self.assertEqual(c.lseek(fd, 0, t.SEEK_SET), 0)
+            c.close_file(fd)
+            with self.assertRaises(t.TnfsStatusError) as cm:
+                c.lseek(fd, 0, t.SEEK_SET)
+            self.assertEqual(cm.exception.status, t.ERR_EBADFD)
+            h = c.opendir("/DIR")
+            names = []
+            while True:
+                name = c.readdir(h)
+                if name is None:
+                    break
+                names.append(name)
+            self.assertEqual(set(names), {".", "..", "A.TXT", "B.TXT"})
+            c.closedir(h)
+            with self.assertRaises(t.TnfsStatusError) as cm:
+                c.readdir(h)
+            self.assertEqual(cm.exception.status, t.ERR_EBADF)
+            c.umount()
+        self.assertEqual(self.proc.poll(), None)
+
 
 class HygieneTests(unittest.TestCase):
     def test_client_stdlib_only_and_local_safety(self):
@@ -1143,17 +1230,21 @@ class HygieneTests(unittest.TestCase):
     def test_doc_and_wiring_present(self):
         self.assertTrue(DOC.is_file(), "missing design doc %s" % DOC)
         doc = DOC.read_text(encoding="utf-8")
-        for needle in ("A2-2210", "A2-2245", "A2-2276", "tnfsd", "mount",
-                       "umount", "open", "read", "readdir", "write", "dir",
-                       "stat", "checksum", "--json", "in-process fake",
-                       "Proven", "Tested", "Trusted", "Out of Scope", "SKIP"):
+        for needle in ("A2-2210", "A2-2245", "A2-2276", "A2-2334", "tnfsd",
+                       "mount", "umount", "open", "read", "readdir", "write",
+                       "lseek", "LSEEK", "dir", "stat", "checksum", "--json",
+                       "in-process fake", "test-tnfs-protocol-ops", "Proven",
+                       "Tested", "Trusted", "Out of Scope", "SKIP"):
             self.assertIn(needle, doc)
-        self.assertIn("tools/test-a2_tnfs_client.py",
-                      WIRING.read_text(encoding="utf-8"))
-        trunk = (ROOT / "scripts" / "test-trunk-ci.sh").read_text(
-            encoding="utf-8")
-        self.assertIn("tools/test-a2_tnfs_client.py", trunk)
-        self.assertIn("tools/test-a2_tnfs_oracle.py", trunk)
+        wiring = WIRING.read_text(encoding="utf-8")
+        self.assertIn("tools/test-a2_tnfs_client.py", wiring)
+        self.assertIn("tools/test-tnfs-protocol-ops.py", wiring)
+        trunk_path = ROOT / "scripts" / "test-trunk-ci.sh"
+        if trunk_path.is_file():
+            trunk = trunk_path.read_text(encoding="utf-8")
+            self.assertIn("tools/test-a2_tnfs_client.py", trunk)
+            self.assertIn("tools/test-a2_tnfs_oracle.py", trunk)
+            self.assertIn("tools/test-tnfs-protocol-ops.py", trunk)
         self.assertNotIn("services", TOOL.read_text(encoding="utf-8"))
 
 

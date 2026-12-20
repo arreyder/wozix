@@ -4,7 +4,8 @@ Status: **HOST reference + wire-format design only**. No guest, kernel, SDK,
 VFS, syscall, ABI or card bytes change; no MAME boot, no hardware access.
 This task adds the modern-protocol TNFS oracle, deterministic known-good/
 known-bad vectors and the guest client design that complements the existing
-trunk TNFS pieces.
+trunk TNFS pieces. (A2-2334 later extends the same oracle/client with strict
+`LSEEK` (0x25) and protocol-operation tests; the baseline below is A2-2186.)
 
 ## 1. Trunk-first relation to existing TNFS work
 
@@ -30,7 +31,7 @@ Four TNFS things were already on main before this task; none is modified:
 This task fills the missing **modern** delta:
 
 - `tools/a2_tnfs_oracle.py`: stdlib-only UDP **client/server oracle** and
-  strict codec implementing MOUNT/UMOUNT/OPEN/READ/WRITE/CLOSE/STAT,
+  strict codec implementing MOUNT/UMOUNT/OPEN/READ/WRITE/CLOSE/STAT/LSEEK,
   OPENDIR/READDIR/CLOSEDIR and OPENDIRX/READDIRX with mount, open-flag,
   directory-option and EAGAIN option coverage.
 - `tests/protocol/tnfs-oracle-vectors.json`: deterministic known-good and
@@ -79,6 +80,7 @@ ENAMETOOLONG`, `0x16 ENOSYS`, `0x1B EPROTO`, `0x1C EBADFD`, `0x21 EOF`,
 | WRITE | 0x22 | `fd u8`, `count u16le`, data | `written u16le` |
 | CLOSE | 0x23 | `fd u8` | empty |
 | STAT | 0x24 | `path\0` | 22 bytes: `mode u16`, `uid u16`, `gid u16`, `size u32`, `atime u32`, `mtime u32`, `ctime u32` (all LE) |
+| LSEEK | 0x25 | `fd u8`, `whence u8` (`0=SET`, `1=CUR`, `2=END`), `offset i32le` | `position u32le` |
 | OPEN | 0x29 | `flags u16le`, `mode u16le`, `path\0` | `fd u8` |
 
 Option and extension coverage implemented by the oracle:
@@ -104,6 +106,11 @@ Option and extension coverage implemented by the oracle:
   `DIR_PATTERN`; max_results cap; opaque hidden/special semantics matching
   tnfsd's dot-name rules; READDIRX batching, `dirpos`, `TNFS_DIRSTATUS_EOF`
   (`0x01`), and EOF status.
+- **LSEEK (A2-2334):** command `0x25`; strict 6-byte request and 4-byte
+  reply, signed `i32le` offset with `0`/`1`/`2` whence, open-fd validation,
+  negative/overflow position rejection (`EINVAL`), closed/invalid fd
+  `EBADFD`, and position preservation on error; exposed through
+  `TnfsOracleClient.lseek` and the host CLI's one-shot `lseek` command.
 - **EAGAIN backoff:** a server option returns `EAGAIN 0x07` plus
   `retry_ms u16le` once; the client honours the backoff and resends the
   identical packet with the same sequence number.
@@ -327,7 +334,7 @@ Design constraints:
 
 - **Proven (HOST):** modern TNFS 1.3 wire codec and UDP client/server
   oracle match the pinned tnfsd protocol subset and option constants;
-  MOUNT/UMOUNT/OPEN/READ/WRITE/CLOSE/STAT/OPENDIR/READDIR/CLOSEDIR/
+  MOUNT/UMOUNT/OPEN/READ/WRITE/CLOSE/STAT/LSEEK/OPENDIR/READDIR/CLOSEDIR/
   OPENDIRX/READDIRX work over loopback UDP with deterministic metadata;
   mount/version/auth/mountpoint/retry, open flags/modes/permissions, all
   supported directory options, READDIRX pagination/EOF flag and EAGAIN
@@ -352,7 +359,7 @@ Design constraints:
   symlink semantics are outside this delta.
 - **Out of Scope:** guest/kernel/VFS/SDK bytes or builds; MAME/Docker/
   hardware/serial; changing existing A2-2170/A2-2068/A2-2112/A2-2142 TNFS
-  tools/tests/docs; TCP TNFS; WRITE/LSEEK/TELL/MKDIR/RMDIR/UNLINK/CHMOD/
-  RENAME/SIZE/FREE commands beyond what the oracle subset implements;
+  tools/tests/docs; TCP TNFS; TELL/MKDIR/RMDIR/UNLINK/CHMOD/RENAME/SIZE/FREE
+  commands beyond what the oracle subset implements;
   passing credentials over untrusted networks; push/PR/tag/fold (branch is
   staged for non-author verify+fold).
