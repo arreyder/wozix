@@ -356,12 +356,12 @@ static void merge(void)
 
 int main(int argc, char *argv[])
 {
+    int c, fd, i;
+    clock_t t0 = clock(), t1;
     if (cli_help(argc, argv, CLI_H_PLAIN)) {
         fprintf(stderr, "usage: bsort [-r] [-T] [-v] [file...]\n");
         return 0;
     }
-    int c, fd, i;
-    clock_t t0 = clock(), t1;
     while ((c = getopt(argc, argv, "rTv")) != -1)
         if (c == 'r')
             rev = 1;

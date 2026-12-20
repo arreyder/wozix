@@ -120,15 +120,15 @@ static int exchange(int in, int out, unsigned ticks)
 
 int main(int argc, char **argv)
 {
-    if (cli_help(argc, argv, CLI_H_PLAIN)) {
-        fputs("usage: anc [-v] [-t seconds] tcp://host:port input output\n", stderr);
-        return 0;
-    }
     int in = -1, out = -1, c, error = 0;
     unsigned ticks = 1800, irqs, over, drops;
     unsigned long seconds, begin;
     unsigned char status = 0, verbose = 0;
     char *end;
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fputs("usage: anc [-v] [-t seconds] tcp://host:port input output\n", stderr);
+        return 0;
+    }
     while ((c = getopt(argc, argv, "t:v")) != -1) {
         if (c == 'v') {
             verbose = 1;

@@ -877,9 +877,9 @@ $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $
 	# A2-1000: the patched play image already has BIN/ED; ours replaces it.
 	$(TC)/bin/acx delete -d $@.tmp BIN/ED >/dev/null 2>&1 || true
 	for a in $(PORTS_SBASE); do \
-	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
+	  $(TC)/bin/acx import -f -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
 	for a in $(MAUX_UNIX_APPS); do \
-	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
+	  $(TC)/bin/acx import -f -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
 
