@@ -20,7 +20,7 @@
 #
 # A2-1945: Pillar 3 got sim.c-proven key choreography (less/more/ed/evi
 # clean exit, F1 reserved-word probe as its own script); Pillar 4 windows
-# now close before the `echo ... rc` line and add W13, a `time -p true`
+# now close before the `echo ... rc` line and add W15, a `time -p true`
 # wrapper calibration (the scorer scores the guest `time -p` real, the true
 # command latency, and reports the wrapper separately).
 #
@@ -202,11 +202,11 @@ if [ -z "$CHECK_ONLY" ]; then
     # A2-1945 F1: its own script, so a reserved-word regression cannot abort
     # Pillar 2; the probe writes /root/p3-f1.txt only when msh survives.
     K+=$'msh /root/os-dogfood-f1.msh\r{w:3000}'
-    # A2-1969: the latency script needs ~580 s of emulated time (its own
-    # W0..W13 waits plus the ~120 s du walk); the old 500 s wait let the
+    # A2-1969: the latency script needs ~600 s of emulated time (its own
+    # W0..W15 waits plus the ~120 s du walk); the old 500 s wait let the
     # shell still be running it when the F9 tool block was typed, so the
     # whole interactive sequence sat in the console type-ahead and chunks
-    # were lost (boot 1: less; boot 2: ed/evi).  700 s leaves ~120 s idle.
+    # were lost (boot 1: less; boot 2: ed/evi).  700 s leaves ~100 s idle.
     K+=$'msh /root/os-dogfood-latency.msh\r{w:42000}'
     # A2-1945 F9 (proven in sim.c, 0 boots): less and ed need the full
     # spawn+load window (1800 frames) before the quit key; `more` auto-exits

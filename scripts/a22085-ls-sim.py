@@ -40,9 +40,13 @@ CASES = [
     ('ls -l /', 'ls -l / > /tmp/o'),
     ('ls -al /', 'ls -al / > /tmp/o'),
     ('ls -an /', 'ls -an / > /tmp/o'),
+    ('ls -i /bin', 'ls -i /bin > /tmp/o'),
     ('ls -1 /bin', 'ls -1 /bin > /tmp/o'),
+    ('ls -C /bin', 'ls -C /bin > /tmp/o'),
     ('ls /bin', 'ls /bin > /tmp/o'),
     ('ls -l /bin', 'ls -l /bin > /tmp/o'),
+    ('ls -d /', 'ls -d / > /tmp/o'),
+    ('ls -R /etc', 'ls -R /etc > /tmp/o'),
 ]
 if os.environ.get('A22085_CASES'):
     keep = os.environ['A22085_CASES'].split(',')

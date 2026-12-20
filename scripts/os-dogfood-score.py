@@ -11,7 +11,7 @@ A2-1945 F2: Pillar 4 budgets gate the guest's own ``time -p real`` -- the
 true command latency.  The mark window is reported as an EMU diagnostic:
 it also carries the harness wrapper (the /bin/time binary load, mkmark,
 the shell line), which is why A2-1928 saw a ~9 s window-minus-real gap on
-every command.  W13 (``time -p true``, marks 27/28) prices that wrapper in
+every command.  W15 (``time -p true``, marks 31/32) prices that wrapper in
 the same boot; ``est_cmd`` = window - wrapper is the second estimate.
 
 A2-1980: three A2-1928 checks were unsatisfiable as written (``rgrep yes``
@@ -57,13 +57,14 @@ P2_CHECKS = {
 P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # Pillar 4: (open mark, close mark, label, rc-name, budget seconds).
 # Budgets gate the guest `time -p real` (true command latency); the window
-# is the EMU diagnostic.  W13 prices the harness wrapper (A2-1945 F2).
+# is the EMU diagnostic.  W15 prices the harness wrapper (A2-1945 F2).
+# A2-2139 adds W13/W14 interactive `ls -a /` and `ls -l /` ceilings.
 # A2-1949: W4 `du /bin` walks 212 entries; sim.c measured 110-120 s
 # cycle-exact (instant disk), so the old 60 s timeout always killed it
 # (rc=124) and the 75 s budget could never be met.  Budget 130 s now
 # gates the real walk; the guest `timeout` wrapper was dropped because
 # it busy-polls (174.5 s vs 110.2 s bare for the same walk).
-CALIBRATION = (27, 28, 'wraptime', 'W13 wraptime', 8.0)
+CALIBRATION = (31, 32, 'wraptime', 'W15 wraptime', 8.0)
 # A2-2092: explicit interactive latency ceilings.  A form listed here
 # keeps its budget as the ceiling; if the current implementation exceeds it
 # the row is recorded as XFAIL (with the issue and recorded baseline) rather
@@ -94,6 +95,10 @@ WINDOWS = [
     (21, 22, 'df', 'W10 df', 5.0),
     (23, 24, 'free', 'W11 free', 3.0),
     (25, 26, 'id', 'W12 id', 3.0),
+    # A2-2139: interactive option forms beyond W3 `ls -al /` (9.0 s).
+    # Budget 9.0 s matches W3's ls workload ceiling for both narrower forms.
+    (27, 28, 'ls -a /', 'W13 lsa', 9.0),
+    (29, 30, 'ls -l /', 'W14 lsl', 9.0),
 ]
 
 
@@ -205,17 +210,17 @@ def legacy_self_test(T):
     run, ex, out = T / 'run', T / 'extract', T / 'out'
     for d in (run, ex, out):
         d.mkdir(parents=True)
-    # W0..W12 + W13: every window wall = real + 9.0 s of harness wrapper,
+    # W0..W14 + W15: every window wall = real + 9.0 s of harness wrapper,
     # so an inflated window must not fail a command whose real fits budget.
     # A2-1949: W4 is a *finished* du (real 120.5 <= budget 130), not the
     # old rc=124 kill; the rc=124 FAIL case is re-checked below.
-    reals = [3.1, 73.6, 73.5, 16.6, 120.5, 57.8, 23.1, 9.8, 1.4, 2.2, 6.8, 3.8, 10.9, 0.5]
+    reals = [3.1, 73.6, 73.5, 16.6, 120.5, 57.8, 23.1, 9.8, 1.4, 2.2, 6.8, 3.8, 10.9, 8.0, 8.0, 0.5]
     marks, t = [], 100.0
-    for i in range(13):
+    for i in range(15):
         wall = reals[i] + 9.0
         marks += [[2 * i + 1, t], [2 * i + 2, t + wall]]
         t += wall + 0.5
-    marks += [[27, t], [28, t + 9.0]]
+    marks += [[31, t], [32, t + 9.0]]
     (run / 'result.json').write_text(_json.dumps(
         {'marks': marks, 'cpu_clock': 1021800}))
     (ex / 'lat-time.log').write_text(''.join(
@@ -223,7 +228,8 @@ def legacy_self_test(T):
     rcs = ['W0 uptime rc=0', 'W1 ls rc=0', 'W2 ls1 rc=0', 'W3 lsal rc=0',
            'W4 du rc=0', 'W5 tarcf rc=0', 'W6 tartf rc=0', 'W7 lsslot rc=0',
            'W8 hosts rc=0', 'W9 ps rc=0', 'W10 df rc=0', 'W11 free rc=0',
-           'W12 id rc=0', 'W13 wraptime rc=0']
+           'W12 id rc=0', 'W13 lsa rc=0', 'W14 lsl rc=0',
+           'W15 wraptime rc=0']
     (ex / 'lat.log').write_text('L-START\n' + '\n'.join(rcs) + '\nL-DONE\n')
     (ex / 'p1.log').write_text('P1-DONE\n')
     (ex / 'p2.log').write_text('P2-TOOLS-DONE\nP2-TAR-DONE\nP2-SYS-DONE\nP2-DONE\n')
@@ -242,7 +248,7 @@ def legacy_self_test(T):
     # marks are seconds in the 1,021,800 Hz MAME clock, wall_s divides by the
     # nominal 1,023,000: allow the 0.1% time-base factor in these expectations.
     ck(abs(hosts['overhead_s'] - 9.0) < 0.02, 'W8 overhead (wall - real) ~9.0')
-    ck(abs(hosts['wrapper_s'] - 8.5) < 0.02, 'W13 wrapper (wall - real) ~8.5')
+    ck(abs(hosts['wrapper_s'] - 8.5) < 0.02, 'W15 wrapper (wall - real) ~8.5')
     ck(abs(hosts['command_est_s'] - 1.9) < 0.02, 'W8 est_cmd = wall - wrapper ~1.9')
     ck(lat['du /bin']['status'] == 'PASS', 'du 120.5 s rc=0 fits the 130 s budget')
     # A2-2092: the known-exceeding interactive form is an explicit XFAIL
@@ -262,7 +268,7 @@ def legacy_self_test(T):
        'rc=124 du is FAIL under the 130 s budget')
     (ex / 'lat.log').write_text('L-START\n' + '\n'.join(rcs) + '\nL-DONE\n')
     ck(lat['uptime']['status'] == 'SLOW', 'real 3.1 > budget 3.0 is SLOW')
-    ck(lat['wraptime']['status'] == 'PASS', 'W13 calibration row is scored')
+    ck(lat['wraptime']['status'] == 'PASS', 'W15 calibration row is scored')
     f1row = [r for r in sb['rows'] if r[1] == 'p3 F1 reserved-word survives']
     ck(f1row and f1row[0][2] == 'PASS', 'F1 proof present is PASS')
     ck(_score_dir(run, ex, out, strict=True) == 1, '--strict exits 1 on FAIL/SLOW')
@@ -446,7 +452,9 @@ def fixture_self_test(root):
         (21, 22, 'df', 'W10 df', 5.0),
         (23, 24, 'free', 'W11 free', 3.0),
         (25, 26, 'id', 'W12 id', 3.0),
-        (27, 28, 'wraptime', 'W13 wraptime', 8.0),
+        (27, 28, 'ls -a /', 'W13 lsa', 9.0),
+        (29, 30, 'ls -l /', 'W14 lsl', 9.0),
+        (31, 32, 'wraptime', 'W15 wraptime', 8.0),
     ]
     log_fixture('lat.log', [(f'{rcname} rc=0', f'{rcname} rc=124',
                              f'p4 {label}', 'FAIL')
@@ -482,9 +490,9 @@ def fixture_self_test(root):
 
     rc, rows = score()
     expected = {row for _, _, row, _ in mutations}
-    # 136 rows are defined by the guest gate. Check the set as well as
+    # 138 rows are defined by the guest gate. Check the set as well as
     # the count, so accidental missing checks and untested additions fail.
-    if rc != 0 or set(rows) != expected or len(rows) != 136 or set(rows.values()) != {'PASS'}:
+    if rc != 0 or set(rows) != expected or len(rows) != 138 or set(rows.values()) != {'PASS'}:
         print(f'  FAIL known-good: rc={rc}, checks={len(rows)}, '
               f'missing={sorted(expected - rows.keys())}, '
               f'uncovered={sorted(rows.keys() - expected)}, '
@@ -765,7 +773,7 @@ def main():
                          'ceiling_hook': ceiling_hook,
                          'status': status})
         s.add(4, 'p4 %s' % label, status, detail)
-    # A2-1945 F2: the W13 window prices the harness wrapper (its guest real
+    # A2-1945 F2: the W15 window prices the harness wrapper (its guest real
     # is a bare `true`); window-minus-wrapper is the second command estimate.
     cal = lat_rows[-1]
     calibrated = cal['wall_s'] is not None and cal['guest_real_s'] is not None
@@ -798,9 +806,9 @@ def main():
         if pillar == 4:
             lines.append('  budget gates guest_s (time -p real, the true command latency);'
                          ' wall_s is the EMU window (wrapper included)')
-            lines.append('  wraps = W13 window - W13 real (the harness wrapper);'
+            lines.append('  wraps = W15 window - W15 real (the harness wrapper);'
                          ' est_cmd = wall_s - wraps (independent estimate)' if wrapper is not None
-                         else '  wraps = n/a (W13 calibration absent)')
+                         else '  wraps = n/a (W15 calibration absent)')
         for _, name, st, detail in rows:
             if st != 'PASS':
                 lines.append('  %-5s %s %s' % (st, name, detail))
