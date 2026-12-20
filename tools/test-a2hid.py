@@ -477,6 +477,51 @@ class PtyLoopbackTest(unittest.TestCase):
                 os.close(slave)
 
 
+    def test_pty_partial_reply_times_out_incomplete(self):
+        # A truncated reply (header only, no complete frame) must fail
+        # closed at the deadline, not hang or be accepted (A2-2228).
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        good = m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00")
+        master, slave = pty.openpty()
+        try:
+            transport = m.SerialTransport(os.ttyname(slave), timeout=0.2)
+            try:
+                os.write(master, good[:3])
+                with self.assertRaisesRegex(m.DeviceError, "incomplete frame"):
+                    transport.read_frame(cmd)
+            finally:
+                transport.close()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_pty_split_reply_reassembled_after_garbage(self):
+        # Reply bytes arriving in fragments behind leading garbage must be
+        # resynced to the header and reassembled before validation (A2-2228).
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        good = m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00")
+        master, slave = pty.openpty()
+        try:
+            transport = m.SerialTransport(os.ttyname(slave), timeout=2.0)
+            try:
+                def feed():
+                    os.write(master, b"\x00\xffjunk")
+                    time.sleep(0.05)
+                    os.write(master, good[:3])
+                    time.sleep(0.05)
+                    os.write(master, good[3:])
+
+                feeder = threading.Thread(target=feed, daemon=True)
+                feeder.start()
+                self.assertEqual(transport.read_frame(cmd), b"\x00")
+                feeder.join(timeout=2)
+            finally:
+                transport.close()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+
 class CliTest(unittest.TestCase):
     def test_dry_run(self):
         r = run_cli("--dry-run", "Hi")
