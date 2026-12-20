@@ -332,11 +332,13 @@ class HashImageTests(unittest.TestCase):
 def mkkey(seed_text, path):
     seed = hashlib.sha256(seed_text.encode()).digest()
     der = bytes.fromhex("302e020100300506032b657004220420") + seed
-    with open(path, "w") as fh:
-        fh.write("-----BEGIN PRIVATE KEY-----\n"
-                 + base64.b64encode(der).decode() + "\n-----END PRIVATE KEY-----\n")
+    openssl = os.environ.get("OPENSSL", "openssl")
+    p = subprocess.run([openssl, "pkey", "-inform", "DER", "-outform", "PEM"],
+                       input=der, check=True, capture_output=True)
+    with open(path, "wb") as fh:
+        fh.write(p.stdout)
     pub = path[:-4] + ".pub"
-    subprocess.run(["openssl", "pkey", "-in", path, "-pubout", "-out", pub],
+    subprocess.run([openssl, "pkey", "-in", path, "-pubout", "-out", pub],
                    check=True, capture_output=True)
     return path, pub
 

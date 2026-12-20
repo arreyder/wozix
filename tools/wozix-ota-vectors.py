@@ -75,26 +75,24 @@ class VectorError(Exception):
     pass
 
 
-def _b64_lines(data):
-    s = base64.b64encode(data).decode("ascii")
-    return "\n".join(s[i:i + 64] for i in range(0, len(s), 64))
-
-
 def _write_test_key(seed, key_path, pub_path):
     """Write the deterministic test-only PKCS#8 key and derive its public key."""
     seed_bytes = hashlib.sha256(seed.encode("ascii")).digest()
     der = bytes.fromhex("302e020100300506032b657004220420") + seed_bytes
-    pem = "-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n" % _b64_lines(der)
-    Path(key_path).write_text(pem, encoding="ascii")
-    p = subprocess.run([os.environ.get("OPENSSL", "openssl"), "pkey", "-in",
-                        str(key_path), "-pubout", "-out", str(pub_path)],
-                       capture_output=True)
+    openssl = os.environ.get("OPENSSL", "openssl")
+    pem = subprocess.run([openssl, "pkey", "-inform", "DER", "-outform", "PEM"],
+                         input=der, capture_output=True)
+    if pem.returncode:
+        raise VectorError("openssl pkey DER->PEM failed: %s"
+                          % pem.stderr.decode(errors="replace").strip())
+    Path(key_path).write_bytes(pem.stdout)
+    p = subprocess.run([openssl, "pkey", "-in", str(key_path), "-pubout",
+                        "-out", str(pub_path)], capture_output=True)
     if p.returncode:
         raise VectorError("openssl pubout failed: %s"
                           % p.stderr.decode(errors="replace").strip())
-    derp = subprocess.run([os.environ.get("OPENSSL", "openssl"), "pkey", "-pubin",
-                           "-in", str(pub_path), "-outform", "DER"],
-                          capture_output=True)
+    derp = subprocess.run([openssl, "pkey", "-pubin", "-in", str(pub_path),
+                           "-outform", "DER"], capture_output=True)
     if derp.returncode:
         raise VectorError("openssl public DER failed: %s"
                           % derp.stderr.decode(errors="replace").strip())
