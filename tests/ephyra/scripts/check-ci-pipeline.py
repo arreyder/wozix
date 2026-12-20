@@ -69,10 +69,13 @@ def check(path):
     need("bash scripts/test-trunk-ci.sh --full" in trunk,
          "trunk-ci: full gate missing")
     need("CARGO_HOME" in trunk, "trunk-ci: Cargo cache missing")
+    need("A2_CI_ARTIFACT_DIR" in trunk and "/cache/ci-artifacts" in trunk,
+         "trunk-ci: A2_CI_ARTIFACT_DIR=/cache/ci-artifacts missing")
     runner = (Path(path).parent / "scripts/test-trunk-ci.sh").read_text()
     for script in ("check-banked-kernel-abi.py", "check-lc-map.py",
                    "check-bank1-map.py", "check-tool-stack.py",
-                   "check-campaign-manifest.py", "cargo test"):
+                   "check-campaign-manifest.py", "publish-ci-artifact.py",
+                   "cargo test"):
         need(script in runner, "trunk-ci runner: %s missing" % script)
 
     tier1 = step("tier1-ci-selfcheck")
