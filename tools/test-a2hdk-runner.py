@@ -42,6 +42,12 @@ def rw1c_dev():
     return a2hdk.parse_schema(doc)
 
 
+def device_with_registers(registers):
+    doc = json.loads(Path(EXAMPLE).read_text(encoding="utf-8"))
+    doc["registers"] = registers
+    return a2hdk.parse_schema(doc)
+
+
 class ModelTests(unittest.TestCase):
     def setUp(self):
         self.dev = example_dev()
@@ -232,6 +238,173 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(runner.CasesError):
             runner.run_conformance(self.dev, doc)
 
+    def test_rw1c_emitted_cases_and_field_order(self):
+        dev = device_with_registers([
+            {"name": "STAT", "offset": 0, "width": 1, "access": "rw1c", "reset": "$A5"},
+            {"name": "CTRL", "offset": 1, "width": 1, "access": "rw1c", "reset": "$00",
+             "fields": [{"name": "GO", "lsb": 0, "width": 1}]},
+            {"name": "CLR", "offset": 2, "width": 2, "access": "rw1c", "reset": "$1235",
+             "fields": [{"name": "LOW", "lsb": 0, "width": 1},
+                        {"name": "HIGH", "lsb": 8, "width": 2}],
+             "side_effects": {"read": ["latched"], "write": ["cleared"]}},
+        ])
+        emitted = json.loads(a2hdk.emit_cases(dev))
+        report = runner.run_conformance(dev, runner.load_cases(emitted))
+        self.assertTrue(report.ok, report.failed)
+        self.assertEqual(report.failed, [])
+        ids = [r["id"] for r in report.results]
+        self.assertLess(ids.index("SB_TEST.CLR.LOW.field_mask"),
+                        ids.index("SB_TEST.CLR.write_readback"))
+        # Replaying the old generic complement write expectation must fail.
+        old_shape = copy.deepcopy(emitted)
+        for case in old_shape["cases"]:
+            if case["id"] == "SB_TEST.STAT.write_readback":
+                case["expect"] = "0x5A"
+        self.assertFalse(runner.run_conformance(dev, old_shape).ok)
+
+    def test_wo_field_mask_cases_use_shadow(self):
+        dev = device_with_registers([
+            {"name": "CMD", "offset": 0, "width": 1, "access": "wo",
+             "fields": [{"name": "START", "lsb": 0, "width": 1}]},
+            {"name": "DATA", "offset": 2, "width": 2, "access": "wo",
+             "fields": [{"name": "LO", "lsb": 0, "width": 1},
+                        {"name": "HI", "lsb": 8, "width": 2}]},
+        ])
+        emitted = json.loads(a2hdk.emit_cases(dev))
+        report = runner.run_conformance(dev, runner.load_cases(emitted))
+        self.assertTrue(report.ok, report.failed)
+        self.assertEqual({r["kind"] for r in report.results},
+                         {"read_undefined", "write_readback", "field_mask"})
+
+    def test_strict_integer_forms_reject_underscores_and_signs(self):
+        for bad in ("0x1_0", "$A_5", "1_0", "+1"):
+            doc = copy.deepcopy(self.doc)
+            doc["cases"][0]["expect"] = bad
+            report = runner.run_conformance(self.dev, doc)
+            self.assertFalse(report.ok)
+            self.assertIn("not an integer", report.failed[0]["detail"])
+
+    def test_out_of_range_case_values_fail_closed(self):
+        doc = copy.deepcopy(self.doc)
+        doc["cases"][0]["expect"] = "0x1A5"
+        report = runner.run_conformance(self.dev, doc)
+        self.assertFalse(report.ok)
+        self.assertIn("out of range", report.failed[0]["detail"])
+        doc = copy.deepcopy(self.doc)
+        for case in doc["cases"]:
+            if case["id"] == "SB_TEST.CTRL.write_readback":
+                case["value"] = "0x100"
+                break
+        report = runner.run_conformance(self.dev, doc)
+        self.assertTrue(any("out of range" in r["detail"] for r in report.failed))
+
+    def test_field_mask_rules_and_bad_field_types(self):
+        doc = copy.deepcopy(self.doc)
+        for case in doc["cases"]:
+            if case["kind"] == "field_mask":
+                case["expect"] = "0x00"
+                break
+        report = runner.run_conformance(self.dev, doc)
+        self.assertTrue(any("field mask" in r["detail"] for r in report.failed))
+        doc = copy.deepcopy(self.doc)
+        for case in doc["cases"]:
+            if case["kind"] == "field_mask":
+                case["field"] = []
+                break
+        report = runner.run_conformance(self.dev, doc)
+        self.assertTrue(any("field must be a string" in r["detail"] for r in report.failed))
+        doc = copy.deepcopy(self.doc)
+        doc["cases"][0]["register"] = []
+        report = runner.run_conformance(self.dev, doc)
+        self.assertTrue(any("register must be a string" in r["detail"] for r in report.failed))
+
+    def test_rw1c_field_mask_expect_must_clear_field(self):
+        dev = device_with_registers([
+            {"name": "STAT", "offset": 0, "width": 1, "access": "rw1c", "reset": "$FF",
+             "fields": [{"name": "LOW", "lsb": 0, "width": 1}]},
+        ])
+        cdoc = json.loads(a2hdk.emit_cases(dev))
+        for case in cdoc["cases"]:
+            if case["kind"] == "field_mask":
+                case["expect"] = "0xFF"
+                break
+        report = runner.run_conformance(dev, cdoc)
+        self.assertTrue(any("leaves field bits set" in r["detail"] for r in report.failed))
+
+    def test_load_cases_strict_structure_and_duplicate_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            dup = Path(td) / "dup.json"
+            dup.write_text('{"schema":"a2hdk-cases/1","cases":[],"negative_controls":[],"cases":[]}',
+                           encoding="utf-8")
+            with self.assertRaisesRegex(runner.CasesError, "duplicate key"):
+                runner.load_cases(str(dup))
+            binary = Path(td) / "binary.json"
+            binary.write_bytes(b"\xff\xfe")
+            with self.assertRaisesRegex(runner.CasesError, "cannot read"):
+                runner.load_cases(str(binary))
+        for bad, want in [
+            ({"schema": runner.CASES_ID, "cases": [], "negative_controls": []}, "non-empty"),
+            ({"schema": runner.CASES_ID, "cases": [], "negative_controls": [], "window": []}, "window"),
+            ({"schema": runner.CASES_ID, "cases": [], "negative_controls": [], "device": []}, "device"),
+            ({"schema": runner.CASES_ID, "cases": [], "negative_controls": [], "extra": 1}, "unknown key"),
+        ]:
+            with self.assertRaisesRegex(runner.CasesError, want):
+                runner.load_cases(bad)
+
+    def test_run_conformance_rejects_empty_cases_and_window_device_mismatch(self):
+        with self.assertRaisesRegex(runner.CasesError, "non-empty"):
+            runner.run_conformance(self.dev, {"schema": runner.CASES_ID, "device": {},
+                                              "window": {}, "cases": [],
+                                              "negative_controls": []})
+        for mutate, want in [
+            (lambda d: d["window"].__setitem__("span", 8), "window span"),
+            (lambda d: d["window"].__setitem__("base", "0xZZ"), "not an integer"),
+            (lambda d: d["window"].pop("base"), "expected base and span"),
+            (lambda d: d["device"].__setitem__("name", "other"), "device name"),
+        ]:
+            doc = copy.deepcopy(self.doc)
+            mutate(doc)
+            with self.assertRaisesRegex(runner.CasesError, want):
+                runner.run_conformance(self.dev, doc)
+        doc = copy.deepcopy(self.doc)
+        doc["window"] = ["x"]
+        with self.assertRaisesRegex(runner.CasesError, "cases.window"):
+            runner.run_conformance(self.dev, doc)
+
+    def test_control_statuses_and_malformed_controls(self):
+        doc = copy.deepcopy(self.doc)
+        doc["negative_controls"] = [
+            {"id": "bad-expect", "register": "ID", "mutation": "reset",
+             "expect_fail_with": "0xZZ"},
+            {"id": "bad-reg", "register": [], "mutation": "reset"},
+            {"id": "unknown-mut", "register": "ID", "mutation": "bogus"},
+        ]
+        report = runner.run_conformance(self.dev, doc)
+        self.assertFalse(report.ok)
+        statuses = {c["id"]: c["status"] for c in report.controls}
+        self.assertEqual(statuses, {"bad-expect": "undetected",
+                                    "bad-reg": "undetected",
+                                    "unknown-mut": "undetected"})
+        bad_expect = [c for c in report.controls if c["id"] == "bad-expect"][0]
+        self.assertIn("not an integer", bad_expect["detail"])
+        doc = copy.deepcopy(self.doc)
+        doc["negative_controls"] = [
+            {"id": "wo-reset", "register": "STROBE", "mutation": "reset"}]
+        report = runner.run_conformance(self.dev, doc)
+        self.assertTrue(report.ok)
+        self.assertEqual(report.controls[0]["status"], "undetectable")
+        self.assertEqual(report.to_dict()["summary"],
+                         {"cases": 12, "passed": 12, "failed": 0, "controls": 1,
+                          "controls_detected": 0, "controls_undetectable": 1,
+                          "controls_undetected": 0})
+        doc = copy.deepcopy(self.doc)
+        doc["negative_controls"] = [
+            {"id": "wrong-alt", "register": "ID", "mutation": "reset",
+             "expect_fail_with": "0xA5"}]
+        report = runner.run_conformance(self.dev, doc)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.controls[0]["status"], "undetected")
+
     def test_load_cases_validation(self):
         with self.assertRaises(runner.CasesError):
             runner.load_cases({"schema": "nope", "cases": [], "negative_controls": []})
@@ -301,6 +474,57 @@ class CliTests(unittest.TestCase):
             proc = self.run_cli("--schema", EXAMPLE, "--cases", self.cases_file(td),
                                 "--mutate", "bogus:ID")
         self.assertEqual(proc.returncode, 2)
+
+    def test_cli_rw1c_and_wo_emitted_pipeline_exit0(self):
+        doc = json.loads(Path(EXAMPLE).read_text(encoding="utf-8"))
+        doc["registers"] = [
+            {"name": "STAT", "offset": 0, "width": 1, "access": "rw1c",
+             "reset": "$A5", "fields": [{"name": "LOW", "lsb": 0, "width": 1}]},
+            {"name": "CMD", "offset": 1, "width": 1, "access": "wo",
+             "fields": [{"name": "GO", "lsb": 0, "width": 1}]}]
+        with tempfile.TemporaryDirectory() as td:
+            schema = Path(td) / "dev.json"
+            schema.write_text(json.dumps(doc), encoding="utf-8")
+            emitted = subprocess.run(
+                [sys.executable, "-I", "-B", SCHEMA_TOOL, "--schema", str(schema),
+                 "--emit", "cases"], capture_output=True, text=True)
+            self.assertEqual(emitted.returncode, 0, emitted.stderr)
+            proc = self.run_cli("--json", "--schema", str(schema),
+                                "--cases", "-", stdin=emitted.stdout)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["summary"]["failed"], 0)
+        self.assertEqual(data["summary"]["controls_undetected"], 0)
+
+    def test_cli_bad_cases_json_and_empty_exit2(self):
+        with tempfile.TemporaryDirectory() as td:
+            dup = Path(td) / "dup.json"
+            dup.write_text('{"schema":"a2hdk-cases/1","cases":[],"negative_controls":[],"cases":[]}',
+                           encoding="utf-8")
+            proc = self.run_cli("--schema", EXAMPLE, "--cases", str(dup))
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("duplicate key", proc.stderr)
+            empty = Path(td) / "empty.json"
+            empty.write_text(json.dumps({"schema": runner.CASES_ID, "cases": [],
+                                         "negative_controls": []}), encoding="utf-8")
+            proc = self.run_cli("--schema", EXAMPLE, "--cases", str(empty))
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("non-empty", proc.stderr)
+
+    def test_cli_json_malformed_control_exits_1(self):
+        with tempfile.TemporaryDirectory() as td:
+            cases = Path(td) / "bad-control.json"
+            cdoc = example_cases()
+            cdoc["negative_controls"] = [
+                {"id": "bad", "register": "ID", "mutation": "reset",
+                 "expect_fail_with": "0xZZ"}]
+            cases.write_text(json.dumps(cdoc), encoding="utf-8")
+            proc = self.run_cli("--json", "--schema", EXAMPLE, "--cases", str(cases))
+        self.assertEqual(proc.returncode, 1)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["negative_controls"][0]["status"], "undetected")
 
 
 if __name__ == "__main__":

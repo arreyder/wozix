@@ -392,6 +392,51 @@ class EmitTests(unittest.TestCase):
     def test_cases_json_deterministic(self):
         self.assertEqual(a2hdk.emit_cases(self.dev), a2hdk.emit_cases(self.dev))
 
+    def test_rw1c_cases_use_clear_semantics(self):
+        doc = good_doc()
+        doc["registers"] = [
+            {"name": "STAT", "offset": 0, "width": 1, "access": "rw1c",
+             "reset": "$A5"},
+            {"name": "CTRL", "offset": 1, "width": 1, "access": "rw1c",
+             "reset": "$00", "fields": [{"name": "GO", "lsb": 0, "width": 1}]},
+            {"name": "CLR", "offset": 2, "width": 2, "access": "rw1c",
+             "reset": "$1235", "fields": [
+                 {"name": "LOW", "lsb": 0, "width": 1},
+                 {"name": "HIGH", "lsb": 8, "width": 2}]},
+        ]
+        cases = json.loads(a2hdk.emit_cases(a2hdk.parse_schema(doc)))["cases"]
+        by_id = {c["id"]: c for c in cases}
+        self.assertEqual(by_id["SB_TEST.STAT.write_readback"]["value"], "0xA5")
+        self.assertEqual(by_id["SB_TEST.STAT.write_readback"]["expect"], "0x00")
+        self.assertEqual(by_id["SB_TEST.CTRL.write_readback"]["value"], "0x00")
+        self.assertEqual(by_id["SB_TEST.CTRL.write_readback"]["expect"], "0x00")
+        self.assertEqual(by_id["SB_TEST.CLR.LOW.field_mask"]["expect"], "0x1234")
+        self.assertEqual(by_id["SB_TEST.CLR.HIGH.field_mask"]["expect"], "0x1034")
+        self.assertEqual(by_id["SB_TEST.CLR.write_readback"]["value"], "0x1034")
+        self.assertEqual(by_id["SB_TEST.CLR.write_readback"]["expect"], "0x0000")
+        # rw1c field masks must run while reset bits are still set, before the
+        # clear-all write_readback.
+        ids = [c["id"] for c in cases]
+        self.assertLess(ids.index("SB_TEST.CLR.LOW.field_mask"),
+                        ids.index("SB_TEST.CLR.write_readback"))
+        self.assertLess(ids.index("SB_TEST.CLR.HIGH.field_mask"),
+                        ids.index("SB_TEST.CLR.write_readback"))
+
+    def test_wo_field_mask_cases_emitted(self):
+        doc = good_doc()
+        doc["registers"] = [
+            {"name": "CMD", "offset": 0, "width": 1, "access": "wo",
+             "fields": [{"name": "START", "lsb": 0, "width": 1}]},
+            {"name": "DATA", "offset": 2, "width": 2, "access": "wo",
+             "fields": [{"name": "LO", "lsb": 0, "width": 1},
+                        {"name": "HI", "lsb": 8, "width": 2}]},
+        ]
+        cases = json.loads(a2hdk.emit_cases(a2hdk.parse_schema(doc)))["cases"]
+        by_id = {c["id"]: c for c in cases}
+        self.assertEqual(by_id["SB_TEST.CMD.START.field_mask"]["value"], "0x01")
+        self.assertEqual(by_id["SB_TEST.DATA.HI.field_mask"]["value"], "0x0300")
+        self.assertIn("SB_TEST.CMD.read_undefined", by_id)
+
     def test_emit_all_filenames(self):
         files = a2hdk.emit_all(self.dev)
         self.assertEqual(sorted(files), [

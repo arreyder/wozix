@@ -209,6 +209,8 @@ echo "== host-scripts: bench-a SSHv2 Stage-1 CLI/auth/PTY regressions (A2-2462) 
 python3 -I -B "$REPO_ROOT/tools/test-bench-a-gateway-regressions.py"
 echo "== host-scripts: a2hdk device register schema host reference (A2-2173) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2hdk.py"
+echo "== host-scripts: a2hdk conformance-case runner (A2-2421/A2-2477) =="
+python3 -I -B "$REPO_ROOT/tools/test-a2hdk-runner.py"
 echo "== host-scripts: Minix userland pack (A2-697) =="
 bash scripts/test-maux-minix-userland.sh --stage-only
 echo "== host-scripts: Unix QoL pack (A2-1070) =="

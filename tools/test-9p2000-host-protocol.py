@@ -348,6 +348,133 @@ class ServerHardeningTests(unittest.TestCase):
         with self.assertRaisesRegex(p9.ProtocolError, "exceeds 1"):
             p9.LoopbackClient(transport=big_write).write(1, 0, b"x")
 
+    def test_walk_from_non_directory_cannot_resolve_dot_or_dotdot(self):
+        for mod in (p9, strict):
+            srv = mod.InMemoryServer()
+            srv.add_file("d/f", b"f")
+            srv.add_file("d/sibling", b"s")
+            c = mod.LoopbackClient(srv)
+            c.version(); c.attach(0)
+            c.walk(0, 1, ["d", "f"])
+            for names in ([".."], ["."], ["..", "sibling"], ["x"]):
+                self.assertEqual(c.walk(1, 2, names), [], (mod.__name__, names))
+                with self.assertRaisesRegex(mod.NinePError, "fid not found"):
+                    c.stat(2)
+            # The source file fid is intact and empty walk still clones it.
+            self.assertEqual(c.stat(1).name, "f")
+            self.assertEqual(c.walk(1, 3, []), [])
+            self.assertEqual(c.stat(3).name, "f")
+            # Root still clamps '..' and ordinary directory walks work.
+            self.assertEqual(len(c.walk(0, 0, [".."])), 1)
+            self.assertEqual(c.stat(0).name, "")
+
+    def test_zero_length_twrite_is_noop_and_sparse_bounds(self):
+        for mod in (p9, strict):
+            srv = mod.InMemoryServer()
+            srv.add_file("f", b"abc")
+            c = mod.LoopbackClient(srv)
+            c.version(); c.attach(0)
+            c.walk(0, 1, ["f"]); c.open(1, p9.ORDWR)
+            self.assertEqual(c.write(1, 2, b""), 0)
+            self.assertEqual(c.write(1, 1000, b""), 0)
+            self.assertEqual(c.write(1, p9.MAX_FILE_SIZE, b""), 0)
+            self.assertEqual(srv.read_file("f"), b"abc")
+            self.assertEqual(c.stat(1).length, 3)
+            with self.assertRaisesRegex(mod.NinePError, "file too large"):
+                c.write(1, p9.MAX_FILE_SIZE + 1, b"")
+            with self.assertRaisesRegex(mod.NinePError, "offset out of range"):
+                c.write(1, 1 << 32, b"")
+            self.assertEqual(srv.read_file("f"), b"abc")
+
+    def test_create_rejects_nul_and_illegal_modes_without_mutation(self):
+        for mod in (p9, strict):
+            srv = mod.InMemoryServer()
+            srv.add_dir("d")
+            c = mod.LoopbackClient(srv)
+            c.version(); c.attach(0)
+            c.walk(0, 1, ["d"])
+            bad_cases = (
+                ("bad\x00name", 0o644, p9.ORDWR, "invalid name"),
+                ("file-exec", 0o644, p9.OEXEC, "permission denied"),
+                ("dir-write", p9.DMDIR | 0o755, p9.OWRITE, "permission denied"),
+                ("dir-rdwr", p9.DMDIR | 0o755, p9.ORDWR, "permission denied"),
+            )
+            for name, perm, mode, needle in bad_cases:
+                with self.assertRaisesRegex(mod.NinePError, needle):
+                    c.create(1, name, perm, mode)
+            # None of the rejected creates inserted a child or opened fid 1.
+            self.assertEqual(c.stat(1).name, "d")
+            for name in ("bad", "file-exec", "dir-write", "dir-rdwr"):
+                self.assertEqual(c.walk(0, 2, [name]), [])
+            # The same directory fid remains usable for a valid create.
+            c.create(1, "ok", 0o644, p9.ORDWR)
+            self.assertEqual(c.write(1, 0, b"ok"), 2)
+            self.assertEqual(srv.read_file("d/ok"), b"ok")
+
+    def test_client_walk_bounds_arbitrary_iterables(self):
+        for mod in (p9, strict):
+            calls = []
+            c = mod.LoopbackClient(
+                transport=lambda raw: calls.append(raw) or None)
+            consumed = [0]
+            def bomb():
+                for _ in range(1000):
+                    consumed[0] += 1
+                    yield "a"
+            with self.assertRaisesRegex(mod.ProtocolError, "exceeds 16"):
+                c.walk(0, 1, bomb())
+            self.assertEqual(calls, [])
+            self.assertLessEqual(consumed[0], 17)
+            with self.assertRaisesRegex(mod.ProtocolError, "sequence of names"):
+                c.walk(0, 1, 123)
+            for bad_names in (["a"] * 17, tuple(["a"] * 17)):
+                calls2 = []
+                c2 = mod.LoopbackClient(
+                    transport=lambda raw: calls2.append(raw) or None)
+                with self.assertRaisesRegex(mod.ProtocolError, "exceeds 16"):
+                    c2.walk(0, 1, bad_names)
+                self.assertEqual(calls2, [])
+            calls3 = []
+            c3 = mod.LoopbackClient(
+                transport=lambda raw: calls3.append(raw) or None)
+            with self.assertRaisesRegex(mod.NinePError, "no reply"):
+                c3.walk(0, 1, ["a"] * 16)
+            self.assertEqual(len(calls3), 1)
+
+    def test_malformed_core_frames_drop_without_state_mutation(self):
+        def raw_frame(tid, tag, payload):
+            return struct.pack("<IBH", 7 + len(payload), tid, tag) + payload
+        malformed = [
+            # Tversion: trailing byte after valid version string.
+            raw_frame(100, p9.NOTAG,
+                      u32(8192) + p9.pack_str("9P2000") + b"x"),
+            # Tattach: truncated before uname/aname.
+            raw_frame(104, 1, u32(1)),
+            # Twalk: nwname says 2 but only one name is present.
+            raw_frame(110, 1, u32(0) + u32(1) + u16(2) + p9.pack_str("d")),
+            # Topen: missing mode byte.
+            raw_frame(112, 1, u32(0)),
+            # Tread: missing count.
+            raw_frame(116, 1, u32(0) + u64(0)),
+            # Twrite: count claims 5 bytes, only 2 supplied.
+            raw_frame(118, 1, u32(0) + u64(0) + u32(5) + b"ab"),
+            # Tclunk: trailing byte after fid.
+            raw_frame(120, 1, u32(0) + b"x"),
+        ]
+        for mod in (p9, strict):
+            srv = mod.InMemoryServer()
+            srv.add_file("f", b"x")
+            c = mod.LoopbackClient(srv)
+            c.version(); c.attach(0)
+            before = c.stat(0)
+            for raw in malformed:
+                self.assertIsNone(srv.handle(raw), (mod.__name__, raw[4]))
+            self.assertEqual(c.stat(0), before)
+            self.assertEqual(set(srv.fids), {0})
+            # The server still dispatches valid requests after the drops.
+            c.walk(0, 1, ["f"]); c.open(1, p9.OREAD)
+            self.assertEqual(c.read_all(1), b"x")
+
     def test_strict_facade_inherits_hardening(self):
         s = strict
         srv, c = self.new_client(s.InMemoryServer, s.LoopbackClient)
@@ -506,12 +633,13 @@ class CliAndWiringTests(unittest.TestCase):
             TOOLS, "..", "docs", "architecture", "9p2000-host-codec.md"))
         facade_doc = read_text(os.path.join(
             TOOLS, "..", "docs", "architecture", "a2-9p.md"))
-        for needle in ("A2-2335", "MAX_READ_BYTES", "pack_stat",
+        for needle in ("A2-2335", "A2-2474", "MAX_READ_BYTES", "pack_stat",
                        "tools/test-9p2000-host-protocol.py",
-                       "45 tests"):
+                       "45 tests", "18 pure-host tests"):
             self.assertIn(needle, codec_doc)
-        for needle in ("A2-2335", "MAX_READ_BYTES",
-                       "tools/test-9p2000-host-protocol.py", "19 tests"):
+        for needle in ("A2-2335", "A2-2474", "MAX_READ_BYTES",
+                       "tools/test-9p2000-host-protocol.py", "19 tests",
+                       "18 pure-host tests"):
             self.assertIn(needle, facade_doc)
 
 

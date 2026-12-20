@@ -481,52 +481,83 @@ def emit_cases(dev: DeviceDescription) -> str:
                 "expect": _hex(reg.reset, reg.width),
                 "note": "reset value",
             })
-        if reg.writable:
-            value = ((~reg.reset) & reg.mask) if reg.reset is not None else reg.mask
+        if reg.access == "rw1c":
+            # Write-1-to-clear can only clear bits already set, never set
+            # them. Test each field while the reset bits are still present,
+            # tracking the expected cell, then clear the remaining set bits.
+            state = reg.reset
+            for fld in reg.fields:
+                after = state & ~fld.mask & reg.mask
+                cases.append({
+                    "id": "%s.%s.field_mask" % (base_id, fld.name),
+                    "kind": "field_mask",
+                    "register": reg.name,
+                    "field": fld.name,
+                    "addr": addr,
+                    "width": reg.width,
+                    "value": _hex(fld.mask, reg.width),
+                    "expect": _hex(after, reg.width),
+                    "note": "bits %d..%d; rw1c clears written-1 bits" %
+                            (fld.lsb, fld.lsb + fld.width - 1),
+                })
+                state = after
             cases.append({
                 "id": base_id + ".write_readback",
                 "kind": "write_readback",
                 "register": reg.name,
                 "addr": addr,
                 "width": reg.width,
-                "value": _hex(value, reg.width),
-                "expect": _hex(value, reg.width),
-                "note": "rw round-trip" if reg.access != "wo" else "write strobe",
+                "value": _hex(state, reg.width),
+                "expect": _hex(0, reg.width),
+                "note": "rw1c write-1-to-clear remaining bits",
             })
-        if not reg.writable:
-            cases.append({
-                "id": base_id + ".write_ignored",
-                "kind": "write_ignored",
-                "register": reg.name,
-                "addr": addr,
-                "width": reg.width,
-                "value": _hex(reg.mask, reg.width),
-                "expect": _hex(reg.reset, reg.width),
-                "note": "read-only register must ignore writes",
-            })
-        if not reg.readable:
-            cases.append({
-                "id": base_id + ".read_undefined",
-                "kind": "read_undefined",
-                "register": reg.name,
-                "addr": addr,
-                "width": reg.width,
-                "note": "write-only register: no read case is generated",
-            })
-        for fld in reg.fields:
+        else:
+            if reg.writable:
+                value = ((~reg.reset) & reg.mask) if reg.reset is not None else reg.mask
+                cases.append({
+                    "id": base_id + ".write_readback",
+                    "kind": "write_readback",
+                    "register": reg.name,
+                    "addr": addr,
+                    "width": reg.width,
+                    "value": _hex(value, reg.width),
+                    "expect": _hex(value, reg.width),
+                    "note": "rw round-trip" if reg.access != "wo" else "write strobe",
+                })
             if not reg.writable:
-                continue
-            cases.append({
-                "id": "%s.%s.field_mask" % (base_id, fld.name),
-                "kind": "field_mask",
-                "register": reg.name,
-                "field": fld.name,
-                "addr": addr,
-                "width": reg.width,
-                "value": _hex(fld.mask, reg.width),
-                "expect": _hex(fld.mask, reg.width),
-                "note": "bits %d..%d" % (fld.lsb, fld.lsb + fld.width - 1),
-            })
+                cases.append({
+                    "id": base_id + ".write_ignored",
+                    "kind": "write_ignored",
+                    "register": reg.name,
+                    "addr": addr,
+                    "width": reg.width,
+                    "value": _hex(reg.mask, reg.width),
+                    "expect": _hex(reg.reset, reg.width),
+                    "note": "read-only register must ignore writes",
+                })
+            if not reg.readable:
+                cases.append({
+                    "id": base_id + ".read_undefined",
+                    "kind": "read_undefined",
+                    "register": reg.name,
+                    "addr": addr,
+                    "width": reg.width,
+                    "note": "write-only register: no read case is generated",
+                })
+            for fld in reg.fields:
+                if not reg.writable:
+                    continue
+                cases.append({
+                    "id": "%s.%s.field_mask" % (base_id, fld.name),
+                    "kind": "field_mask",
+                    "register": reg.name,
+                    "field": fld.name,
+                    "addr": addr,
+                    "width": reg.width,
+                    "value": _hex(fld.mask, reg.width),
+                    "expect": _hex(fld.mask, reg.width),
+                    "note": "bits %d..%d" % (fld.lsb, fld.lsb + fld.width - 1),
+                })
         for kind in SIDE_EFFECT_KINDS:
             for effect in reg.side_effects.get(kind, ()):
                 cases.append({

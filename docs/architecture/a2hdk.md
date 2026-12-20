@@ -2,9 +2,11 @@
 
 Status: **HOST reference/design only**. No guest, kernel, syscall, or ABI
 change, no sockets, no hardware. The executable reference is `tools/a2hdk.py`
-(unit test oracle `tools/test-a2hdk.py`, 54 tests wired into
-`scripts/test-host-scripts.sh`), plus one example description
-`tools/a2hdk-example.json`.
+(validator/emitters, `tools/test-a2hdk.py`, 56 tests) plus
+`tools/a2hdk-run.py` (pure-Python register model and conformance-case runner,
+`tools/test-a2hdk-runner.py`, 44 tests), with one example description
+`tools/a2hdk-example.json`. Both suites run in `scripts/test-trunk-ci.sh
+--host-only` and `scripts/test-host-scripts.sh`; all tests are HOST-only.
 
 This is the minimal executable delta of the Wozix Hardware Development Kit
 (GitHub issue #11), package **HDK-P1 "Declarative register schema"** and the
@@ -95,6 +97,14 @@ as named, annotated cases. Negative controls flip one field at a time
 one byte) so a model that is wrong by one bit or one byte must fail the
 conformance run.
 
+For `rw1c` (write-1-to-clear), emitted cases follow hardware semantics:
+field-mask cases run before the clear-all write while reset bits are still
+present and expect the already-cleared state (`state & ~field.mask`); the
+`write_readback` case then writes the remaining set bits and expects `0`.
+Write-only registers with fields use the runner's shadow readback for
+`field_mask`; their normal `read_undefined` case still asserts that a
+normal read is undefined.
+
 `emit_all()` (and therefore `--emit-all`) is deterministic: two runs into
 two directories produce byte-identical files, which is what the tests
 assert.
@@ -106,38 +116,89 @@ prints `{schema,status,device,directory,files}`. Schema/load/write errors
 under `--json` emit `{"error": ...}` on stderr and exit `2` (CLI usage
 and argparse errors remain plain text).
 
-## 4. Relationship to existing HDK work (delta analysis, 2026-12-20)
+## 4. Conformance runner `a2hdk-run.py`
+
+`tools/a2hdk-run.py` executes an `a2hdk-cases/1` document against an
+in-memory byte-accurate register model built from the same schema (pure
+stdlib; no hardware, sockets, or guest):
+
+```sh
+python3 -I -B tools/a2hdk.py --schema tools/a2hdk-example.json --emit cases \
+  | python3 -I -B tools/a2hdk-run.py --schema tools/a2hdk-example.json --cases -
+python3 -I -B tools/a2hdk-run.py --schema tools/a2hdk-example.json \
+  --cases cases.json --json [--mutate reset:REG|offset:REG]
+```
+
+- **Model semantics:** one window bytearray per run; little-endian width-2
+  registers; `ro` writes ignored; `rw` replaces whole cells; `rw1c` clears
+  bits written as 1; `wo` writes go to shadow cells readable only by runner
+  checks and normal reads raise `UndefinedRead`; unmapped bytes also raise
+  `UndefinedRead`; declared side effects record on every matching read/write
+  access, including before a write-only read raises.
+- **Execution:** cases run in emitted order against one persistent model
+  (reset once), followed by negative controls. `RunReport` records per-case
+  `pass`/`fail` detail and per-control `detected`/`undetected`/
+  `undetectable`; `undetectable` write-only reset controls do not fail the
+  run, every other failure does. Bad schema/cases JSON exits `2`; a non-OK
+  report exits `1`.
+- **Strict validation (A2-2477):** cases JSON rejects duplicate keys, invalid
+  UTF-8, unknown top-level keys, non-object `device`/`window`, empty `cases`,
+  malformed integer forms (same parser as the schema; underscores/signs are
+  rejected), out-of-range `expect`/`value` (no silent masking), non-string
+  register/field names, and mismatched device name/window base/span. `rw1c`
+  field-mask expectations must clear their field bits; write-only field-mask
+  cases use shadow readback. Malformed negative-control `expect_fail_with`
+  yields an `undetected` control instead of a traceback.
+- **Wiring/tests:** `tools/test-a2hdk-runner.py` (44 tests) covers model
+  access semantics, all case kinds, generated rw1c/wo cases, strict
+  validation, negative-control statuses, CLI exit codes 0/1/2, stdin
+  pipeline, and deterministic JSON. Both HDK suites are wired into trunk CI
+  `--host-only` and `scripts/test-host-scripts.sh`.
+
+## 5. Relationship to existing HDK work (delta analysis, 2026-12-20)
 
 The trunk already carries the adjacent pieces the issue's first action
 asked to survey: `docs/architecture/a2hid.md` (CH9329 host reference,
 A2-2164), the A2MON/MCP control plane, `a2test`/`harness.lua`, `sim.c`,
 ROCK, and the SDK/device-ABI budgets. `git log --all --grep=HDK` finds one
 artifact: **`d38ece3b`** ("A2-1264: Wozix HDK roadmap (PLAN-11)") on
-`feat/a2-1264-plan11-hdk-doc`, **not merged to main**. There is no
-register-schema tooling in `tools/` or `scripts/`.
+`feat/a2-1264-plan11-hdk-doc`, **not merged to main**. At the A2-2173
+pickup there was no register-schema tooling in `tools/` or `scripts/`.
 
 So the missing delta added here is narrow: the **executable** half of
 HDK-P1 (validate a schema, generate the definitions and the conformance
-cases, with negative controls) and its host-scripts wiring. The parked
-roadmap keeps the product direction, asset inventory, safety boundaries and
-queue position; when it is folded, this tool becomes the first vertical
-slice it references rather than a competing document.
+cases, with negative controls) and its host-scripts wiring. The
+conformance runner (`tools/a2hdk-run.py`, A2-2421) and its strict
+validation/rw1c/wo hardening (A2-2477) sit on top of this schema without
+changing the wire or guest scope. The parked roadmap keeps the product
+direction, asset inventory, safety boundaries and queue position; when it
+is folded, this tool becomes the first vertical slice it references rather
+than a competing document.
 
-## 5. Proven / Tested / Trusted / Out of scope
+## 6. Proven / Tested / Trusted / Out of scope
 
-- **Proven (HOST):** `tools/test-a2hdk.py` — 54 tests: validation of every
+- **Proven (HOST):** `tools/test-a2hdk.py` — 56 tests: validation of every
   schema level, unknown-key and explicit-null rejection, safe side-effect names,
   integer forms (including malformed strings and boolean rejection), duplicate
   JSON key/UTF-8/bad-path errors, and the `$C000-$CFFF` window arithmetic,
   register/field overlap and bounds, sorted normalization, all four emitters
-  and their exact structure, case-list rules per access mode, negative
+  and their exact structure, case-list rules per access mode (including
+  `rw1c` clear semantics and write-only field-mask emission), negative
   controls, `--emit-all` determinism into two directories, and CLI exit codes
   (`0` ok, `2` error) including `--json` summaries, emissions and errors.
-- **Tested:** the suite runs twice with identical results; `git diff
-  --check`, the tmp-guard/hygiene scripts, and the host-scripts wiring.
+  `tools/test-a2hdk-runner.py` — 44 tests: model access semantics, generated
+  rw1c/wo self-consistency, strict cases/control validation, negative-control
+  `detected`/`undetected`/`undetectable` statuses, CLI exit codes 0/1/2, stdin
+  pipeline, and deterministic JSON.
+- **Tested:** both suites run standalone with identical results and are wired
+  into `scripts/test-trunk-ci.sh --host-only` and
+  `scripts/test-host-scripts.sh`; `git diff --check`, the tmp-guard/hygiene
+  scripts, and the host-scripts wiring.
 - **Trusted:** the schema is the single source of truth only as far as the
-  emitted files are regenerated; no model, firmware, emulator, or hardware
-  was executed. The example `sb-test` device is fictional (no card exists).
+  emitted files are regenerated; the conformance runner proves generator/model
+  agreement on the schema contract, not silicon, firmware, or guest
+  conformance. No model, firmware, emulator, or hardware was executed. The
+  example `sb-test` device is fictional (no card exists).
 - **Out of scope:** RTL/MCU/emulator scaffolding, driver skeletons,
   runtime access or probing, C struct bitfield layouts, slot-map conflict
-  arbitration, and any physical qualification.
+  arbitration, real-card/guest conformance, and any physical qualification.
