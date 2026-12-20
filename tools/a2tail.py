@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""a2tail -- workstation concurrency tail-latency harness (A2-2185/A2-2203).
+"""a2tail -- workstation concurrency tail-latency harness (A2-2185/A2-2203/A2-2208/A2-2239).
 
 Host-only harness and deterministic discrete-event model for interactive
 responsiveness under concurrent load: HTTP requests + background filesystem
@@ -10,6 +10,8 @@ the A2-2179 perf-contract conventions.  A2-2203 adds the canonical
 ``a2-perf-contracts-v1`` latency projection (all p50/p95/p99 cells across
 interactive, HTTP and FS workloads for 1..4 users), validated through the
 ``scripts/os-dogfood-score.py`` contract validator and ceiling arithmetic.
+A2-2239 adds per-user HTTP and FS throughput floors for users 1..3 so every
+workload has explicit throughput thresholds at 1..4 users.
 
 Two input modes share one evaluator:
 

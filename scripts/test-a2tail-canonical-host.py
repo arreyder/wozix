@@ -468,10 +468,10 @@ with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
     rc = a2tail.main(["--validate"])
 validation_out = json.loads(out.getvalue()) if rc == 0 else {}
 ck(rc == 0 and validation_out.get("valid") is True and
-   validation_out.get("contracts") == 23 and
+   validation_out.get("contracts") == 29 and
    validation_out.get("canonical_contracts") == 36 and
    validation_out.get("canonical_schema") == "a2-perf-contracts-v1",
-   "CLI --validate reports legacy 23 + canonical 36 contracts")
+   "CLI --validate reports legacy 29 + canonical 36 contracts")
 
 out1, out2 = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(out1):
