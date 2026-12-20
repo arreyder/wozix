@@ -68,6 +68,7 @@
 #define CAP_ENH     4
 #define CAP_AUX     8
 #define CAP_80      16
+#define CAP_COGS    32          /* A2-2368: an A2CoGS (W5500) card probed in slot 6 */
 
 extern u8 boot_x;
 extern u16 rx_dst, rx_cnt, rx_crc, rx_dr;
@@ -1240,6 +1241,24 @@ void reset_main(void)
     loop();
 }
 
+/* A2-2368: the read-only Slot-6 presence probe (cogs-abi.md: STATUS/ID/VERSION eight times
+ * each, no write, so a W5100 in the slot is never reset by it). This is detection only: the
+ * CONNECT/SEND/DATA path is the loadable cogs6 payload (cogs6.c), because the resident window
+ * ends 3 bytes short of its assert. Slot 6 is probed first; the W5100 and SSC paths below are
+ * unchanged when it is absent. */
+static u8 cogs6_present(void)
+{
+    volatile u8 *cg = (volatile u8 *)0xC0E0;    /* slot 6: $C080 + 6*16 */
+    u8 i, v = cg[6];
+
+    if (!v || v == 0xFF || v == 0xA2)
+        return 0;
+    for (i = 0; i < 8; i++)
+        if (cg[5] != 0xA2 || cg[1] == 0xFF || cg[6] != v)
+            return 0;
+    return 1;
+}
+
 void main(void)
 {
     u8 i;
@@ -1252,6 +1271,8 @@ void main(void)
     if (enhanced)
         caps |= CAP_ENH;
     screen_setup();
+    if (cogs6_present())
+        caps |= CAP_COGS;       /* slot 6 first (A2-2368); W5100/SSC selection below is unchanged */
     if (INFO[PXI_MAGIC] == 'A' && INFO[PXI_MAGIC + 1] == '2' && INFO[PXI_MAGIC + 2] == 'P' &&
         INFO[PXI_MAGIC + 3] == 'X') {
         for (i = 0; i < PXI_CFG_LEN; i++)

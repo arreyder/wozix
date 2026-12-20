@@ -22,7 +22,9 @@ SECTIONS {
     INCLUDE noinit.ld
 }
 __bss_end = ADDR(.bss) + SIZEOF(.bss);
-__stack = __bss_end + 0x180;                       /* the main loop's soft stack grows down from here */
+__stack = __bss_end + 0x130;                       /* main soft stack (was $180; A2-2368 gave $50 of the
+                                                    * reservation to the Slot-6 probe, which overflowed
+                                                    * the assert by $3A) */
 __reset_stack = __stack + 0x80;                    /* a reset's, on top of it */
 ASSERT(__reset_stack <= 0xBF00, "a2bench's resident part reaches the ProDOS global page")
 OUTPUT_FORMAT { TRIM(ram) }

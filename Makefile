@@ -379,8 +379,15 @@ $(A2PXE)/a2bench.res: $(addprefix $(A2PXE_SRC)/,bench_crt.S bench.c a2pxe.h a2be
 $(A2PXE)/a2bench.bin: $(A2PXE_SRC)/bench_stub.S $(A2PXE_SRC)/bench_stub.ld $(A2PXE_SRC)/a2bench.h $(A2PXE)/a2bench.res $(LLVM_STAMP)
 	@mkdir -p $(@D)
 	$(A2BOOT_CC) -I $(A2PXE_SRC) -DRESIDENT='"$(A2PXE)/a2bench.res"' -T $(A2PXE_SRC)/bench_stub.ld -o $@ $(A2PXE_SRC)/bench_stub.S
+# A2-2368: cogs6, the loadable A2CoGS Slot-6 payload (cogs6.c shim + cogs6_payload.c): the
+# A2BENCH resident window has no room for the data path, so it links at $4000 like a2nbd and
+# is entered by BC_CHAIN kind 2. bench.c carries only the read-only probe that reports CAP_COGS.
+$(A2PXE)/cogs6.bin: $(addprefix $(A2PXE_SRC)/,cogs6_crt.S cogs6.c cogs6_payload.c cogs6.h a2pxe.h a2bench.h cogs6.ld) $(LLVM_STAMP)
+	@mkdir -p $(@D)
+	$(A2BOOT_CC) -I $(A2PXE_SRC) -I $(A2BOOT_SRC) -T $(A2PXE_SRC)/cogs6.ld -Wl,--gc-sections \
+	    -Wl,-Map=$(@:.bin=.map) -o $@ $(addprefix $(A2PXE_SRC)/,cogs6_crt.S cogs6.c cogs6_payload.c) -lcrt
 .PHONY: a2pxe
-a2pxe: $(A2PXE)/a2pxe.bin $(A2PXE)/a2nbd.bin $(A2PXE)/a2bench.bin $(A2BOOT)/stage1.bin ## A2PXE network boot loader and its payloads, a2nbd and a2bench (A2-935, A2-938, A2-944)
+a2pxe: $(A2PXE)/a2pxe.bin $(A2PXE)/a2nbd.bin $(A2PXE)/a2bench.bin $(A2PXE)/cogs6.bin $(A2BOOT)/stage1.bin ## A2PXE network boot loader and its payloads, a2nbd and a2bench (A2-935, A2-938, A2-944)
 # A2-876: mem's access stub is assembly. peek and poke are the same program
 # under another name (it looks at argv[0]).
 $(BIN)/maux-llvm/mem.bin: apps/maux/mem.c apps/maux/mem_asm.S $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)

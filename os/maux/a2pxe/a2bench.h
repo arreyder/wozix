@@ -106,8 +106,9 @@
 #define BE_SPFAIL       7               /* the unit would not answer, or the block would not read */
 
 #define BN_INFO_LEN     28
-/* BR_INFO: version u8, transport u8 (1 UDP, 2 SSC), capability bits u8 (1 W5100 up, 2 SSC found,
- * 4 enhanced //e, 8 aux memory, 16 80 columns), boot slot u8, W5100 slot u8, SSC slot u8, resident
+/* BR_INFO: version u8, transport u8 (1 UDP, 2 SSC, 3 CoGS TCP), capability bits u8 (1 W5100 up,
+ * 2 SSC found, 4 enhanced //e, 8 aux memory, 16 80 columns, 32 A2CoGS probed in slot 6), boot
+ * slot u8, W5100 slot u8 (6 when the answer came over CoGS), SSC slot u8, resident
  * base u16, resident last byte u16, free RAM low u16, free RAM high u16, largest data u16, commands
  * u32, bad frames u16, repeats u16, frames u32 (60 Hz, counted while idle) */
 
