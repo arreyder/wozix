@@ -4,7 +4,7 @@
 usage: check-a2nbd.py SIM WORKDIR A2PXE_PO ROOT
 
 SIM is os/maux/a2boot/test/sim.c built. Every case boots a copy of a2pxe.po from a SmartPort
-card in slot 5 (the A2Pico's place), in a 128 KB //e unless a case says otherwise, with a W5100
+card in slot 5 (the A2Pico's place), in a 256 KB //e (4 aux banks, A2K_MIN_BANKS) unless a case says otherwise, with a W5100
 in slot 3 whose socket 0 is a real UDP socket to the real a2pxed.py (sim --net) serving a2nbd.bin
 as the payload and a disk image as --blockdev: no Docker, no MAME, nothing but 127.0.0.1.
 
@@ -25,7 +25,7 @@ as the payload and a disk image as --blockdev: no Docker, no MAME, nothing but 1
                   query, block 0, a stage 2 sector, the kernel's first block and a late one
   the way out     ESC, M, B, at the countdown and while it waits; a server that has no block
                   device, that does not answer, whose image is not an a2boot volume (no S2@, 0 or
-                  17 sectors of stage 2, a stage 2 without its mark, sectors past the end of the
+                  18 sectors of stage 2, a stage 2 without its mark, sectors past the end of the
                   image): each says why and goes to Applesoft, never a hang
 """
 import os
@@ -150,7 +150,7 @@ def parse(out, r):
     r.net = dict(re.findall(r'(\w+)=(\S+)', n[1])) if n else {}
 
 
-def boot(dev, payload=NBD, server=(), sim_args=(), banks=1, until=None, halt=None, maxc=2000000000,
+def boot(dev, payload=NBD, server=(), sim_args=(), banks=4, until=None, halt=None, maxc=2000000000,
          dump=None, bank=None, port=None, with_dev=True, blocks=False, w5100='3'):
     """a2pxe.po in slot 5, a2pxed serving PAYLOAD and DEV."""
     r = Run()
@@ -181,7 +181,7 @@ def boot(dev, payload=NBD, server=(), sim_args=(), banks=1, until=None, halt=Non
     return r
 
 
-def plain(vol, banks=1, until='STUB RUNNING', bank=None, maxc=700000000):
+def plain(vol, banks=4, until='STUB RUNNING', bank=None, maxc=700000000):
     """The same volume, booted the plain way: a card in slot 7, nothing on the network."""
     r = Run()
     copy = os.path.join(W, 'plain.hdv')
@@ -224,12 +224,18 @@ check(nbd[0] == nbd[3] == nbd[6] == 0x4C, 'each is a JMP')
 check(len(nbd) <= px.LOAD_MAX - 0x4000, 'it fits the window: %d bytes at $4000' % len(nbd))
 
 # ---- a stock machine, a main-only kernel -----------------------------------------------------------------
-print('boot over the network: a stock 128 KB //e (one aux bank)')
+# A2-2360: since A2-1108 stage 2 needs A2K_MIN_BANKS (4) for a non-wozix128 kernel, so the
+# main-only kernel boots at that floor; one aux bank must be refused, over the network too.
+print('boot over the network: one aux bank is refused (A2K_MIN_BANKS)')
+one = boot(STOCK, banks=1, until='4 banks')
+check('loading /boot/maux... 4 banks' in one.text and 'MAUX STUB RUNNING' not in one.text,
+      'a 128 KB //e: stage 2 says the kernel needs 4 banks', one.screen)
+print('boot over the network: a 256 KB //e (four aux banks, the floor)')
 ref = plain(STOCK)
 net = boot(STOCK, until='STUB RUNNING', dump='net.dump')
 check('MAUX STUB RUNNING' in net.text, 'the kernel ran')
 st2 = boot(STOCK, until='loading /boot/maux...')        # stage 2's screen, before the kernel takes it
-for text in ('a2boot 1.0', '//e enhanced, 65C02, 80 col', 'RAM 64 KiB aux (1 banks), LC ok', 'memtest ok',
+for text in ('a2boot 1.0', '//e enhanced, 65C02, 80 col', 'RAM 256 KiB aux (4 banks), LC ok', 'memtest ok',
              'slots: 5:smartport*', 'root: minix v2, slot 5 unit 1', ' 1  /boot/maux (default)',
              ' 2  /boot/maux.old', 'loading /boot/maux...'):
     check(text in st2.text, 'stage 2 says: ' + text, st2.screen)
@@ -254,8 +260,8 @@ same_kernel_memory(net, ref, 'the Phase-A boot', aux=True)
 check(net.blks == [0] + ref.blks and net.card_reads == 16, 'the blocks asked for are the plain boot\'s (%d), the card untouched' % len(net.blks))
 net = boot(PHASEA, banks=64, until='STUB (old) RUNNING', sim_args=('--on', 'booting 1 in', '2'))
 check('MAUX STUB (old) RUNNING' in net.text, 'key 2 at stage 2\'s menu: /boot/maux.old, over the network', net.screen)
-now = boot(STOCK, banks=1, until='STUB RUNNING', sim_args=('--on', 'Booting in a second', '\\r'))
-slow = boot(STOCK, banks=1, until='STUB RUNNING')
+now = boot(STOCK, banks=4, until='STUB RUNNING', sim_args=('--on', 'Booting in a second', '\\r'))
+slow = boot(STOCK, banks=4, until='STUB RUNNING')
 check(slow.cycles - now.cycles > 0.7 * 1022700, 'Return at the countdown boots at once: %d cycles sooner (about a second)' % (slow.cycles - now.cycles))
 
 print('a2nbd\'s own screen')
@@ -460,9 +466,17 @@ check('block 0 could not be read' in b.text and 'the server said:' in b.text,
 
 print('stage 2 in several runs of sectors (stage 1\'s table has three)')
 runs, at = stage2_blocks(STOCK)
-s2, n2 = runs[0]
 vol = rb(STOCK)
-for what, split in (('two runs', (8, 8)), ('three runs', (6, 5, 5)), ('one sector and the rest', (1, 15))):
+# A2-2360: stage 2 is 17 sectors now and the builder may already split it ((30, 16), (48, 1)),
+# so lay all of it out contiguously in unused blocks at the end of the image and split that.
+s2_data = b''.join(vol[512 * st:512 * (st + k)] for st, k in runs if k)
+n2 = len(s2_data) // 512
+s2 = len(vol) // 512 - 32
+assert vol[512 * s2:] == bytes(len(vol) - 512 * s2), 'the last 32 blocks of the volume are not free'
+vol = vol[:512 * s2] + s2_data + vol[512 * s2 + len(s2_data):]
+half, third = n2 // 2, n2 // 3
+for what, split in (('two runs', (half, n2 - half)), ('three runs', (third, third, n2 - 2 * third)),
+                    ('one sector and the rest', (1, n2 - 1))):
     table = b''
     at_ = s2
     for k in split:
@@ -490,8 +504,8 @@ def broken(name, data, patterns=(), **kw):
 
 for what, data, text in (
         ('no S2@ table in block 0', vol.replace(b'S2@', b'S2#', 1), 'is not an a2boot stage 1'),
-        ('no stage 2 sectors', vol[:at] + bytes(12) + vol[at + 12:], 'stage 2 is not 1 to 16 sectors'),
-        ('17 sectors of stage 2', vol[:at + 3] + bytes([17]) + vol[at + 4:], 'stage 2 is not 1 to 16 sectors'),
+        ('no stage 2 sectors', vol[:at] + bytes(12) + vol[at + 12:], 'stage 2 is not 1 to 17 sectors'),
+        ('18 sectors of stage 2', vol[:at + 3] + bytes([18]) + vol[at + 4:], 'stage 2 is not 1 to 17 sectors'),
         ('a stage 2 without its mark', vol[:s2 * 512] + b'XXXX' + vol[s2 * 512 + 4:], 'is not an a2boot stage 2'),
         ('stage 2 past the end of the image', vol[:at] + struct.pack('<I', 5000)[:3] + vol[at + 3:2048 * 512], 'could not be read'),
         ('a ProDOS volume (block 0 with no S2@)', bytes([1]) + bytes(511) + vol[512:], 'is not an a2boot stage 1'),

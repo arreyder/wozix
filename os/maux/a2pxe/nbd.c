@@ -589,8 +589,9 @@ static void boot_a2boot(void)
     at_ += 3;
     for (run = 0; run < 3; run++)
         total = (u8)(total + b0[at_ + 4 * run + 3]);
-    if (!total || total > 16)
-        fail("stage 2 is not 1 to 16 sectors");
+    /* A2-2360: same bound as stage1.S MAXSECT (8.5 KiB at $0C00-$2DFF). */
+    if (!total || total > 17)
+        fail("stage 2 is not 1 to 17 sectors");
     clear_row(8);
     print("Boot     stage 2: ");
     dec(total);
