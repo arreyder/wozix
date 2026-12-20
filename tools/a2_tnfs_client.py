@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""a2_tnfs_client -- host-side FujiNet TNFS 1.3 client CLI (A2-2210).
+
+A one-shot, host-only UDP TNFS client layered on the strict wire codec and
+reference UDP client from tools/a2_tnfs_oracle.py (A2-2186).  Every command
+mounts a session, performs one operation, unmounts and closes its UDP socket;
+no guest, kernel, SDK, card or hardware is touched.
+
+Commands (global options first):
+  mount                         MOUNT/UMOUNT probe (session, version, retry_ms)
+  open PATH                     OPEN O_RDONLY, STAT, CLOSE (fd + metadata)
+  read PATH [--output FILE]     OPEN/READ.../CLOSE (JSON hex or file bytes)
+  dir PATH [--opendirx ...]     OPENDIR/READDIR or OPENDIRX/READDIRX listing
+  stat PATH                     STAT metadata (mode, size, timestamps)
+
+Global options: --host (default 127.0.0.1), --port (default 16384),
+--timeout, --retries, --mountpoint, --user, --password, --version (1.3).
+Exit: 0 ok, 1 TNFS status error, 2 usage/codec/local validation error,
+3 transport/network error.  Output is deterministic JSON on stdout; errors
+go to stderr prefixed with a2-tnfs-client:.
+
+Examples:
+  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 mount
+  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 stat /
+  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 read /HELLO.TXT
+  python3 -I -B tools/a2_tnfs_client.py --host 127.0.0.1 --port 16384 dir / --opendirx --wildcard '*.TXT'
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _load_oracle():
+    """Load the sibling oracle module even under python -I (no script dir)."""
+    try:
+        return importlib.import_module("a2_tnfs_oracle")
+    except ImportError:
+        path = Path(__file__).resolve().with_name("a2_tnfs_oracle.py")
+        spec = importlib.util.spec_from_file_location("a2_tnfs_oracle", path)
+        if spec is None or spec.loader is None:
+            raise ImportError("cannot load %s" % path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["a2_tnfs_oracle"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+oracle = _load_oracle()
+
+SCHEMA_MOUNT = "a2-tnfs-client-mount-v1"
+SCHEMA_OPEN = "a2-tnfs-client-open-v1"
+SCHEMA_READ = "a2-tnfs-client-read-v1"
+SCHEMA_DIR = "a2-tnfs-client-dir-v1"
+SCHEMA_STAT = "a2-tnfs-client-stat-v1"
+DEFAULT_MAX_BYTES = 1024 * 1024
+
+
+class ClientError(ValueError):
+    """Local argument or operation validation error (exit 2)."""
+
+
+def parse_version(text: str) -> tuple[int, int]:
+    if not isinstance(text, str) or text.count(".") != 1:
+        raise ClientError("--version must be MAJOR.MINOR (e.g. 1.3)")
+    major_s, minor_s = text.split(".", 1)
+    try:
+        major = int(major_s, 10)
+        minor = int(minor_s, 10)
+    except ValueError as exc:
+        raise ClientError("--version must be MAJOR.MINOR (e.g. 1.3)") from exc
+    if not (0 <= major <= 255 and 0 <= minor <= 255):
+        raise ClientError("--version component out of range")
+    return major, minor
+
+
+def _arg_int(text: str, low: int, high: int, name: str, base: int = 0) -> int:
+    try:
+        value = int(text, base)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("%s: expected an integer" % name) from exc
+    if not low <= value <= high:
+        raise argparse.ArgumentTypeError(
+            "%s: %d out of range %d..%d" % (name, value, low, high))
+    return value
+
+
+def _arg_octal_mode(text: str) -> int:
+    try:
+        value = int(text, 8)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            "--mode: expected an octal create mode (e.g. 0644)") from exc
+    if not 0 <= value <= 0o7777:
+        raise argparse.ArgumentTypeError("--mode: out of range 0..07777")
+    return value
+
+
+def _arg_timeout(text: str) -> float:
+    try:
+        value = float(text)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("--timeout: expected seconds") from exc
+    if not (0.001 <= value <= 60.0):
+        raise argparse.ArgumentTypeError("--timeout: expected 0.001..60 seconds")
+    return value
+
+
+def _stat_dict(st: Any) -> dict:
+    return {
+        "mode": int(st.mode),
+        "mode_octal": "0o%o" % int(st.mode),
+        "uid": int(st.uid),
+        "gid": int(st.gid),
+        "size": int(st.size),
+        "atime": int(st.atime),
+        "mtime": int(st.mtime),
+        "ctime": int(st.ctime),
+        "is_dir": bool(st.is_dir),
+        "is_file": bool(st.is_file),
+    }
+
+
+@contextlib.contextmanager
+def connected(args: argparse.Namespace):
+    """Open a UDP client, MOUNT, yield (client, mount_info), then UMOUNT/close."""
+    c = oracle.TnfsOracleClient(
+        args.host, args.port, timeout=args.timeout, retries=args.retries)
+    primary_exc = None
+    try:
+        info = c.mount(
+            mountpoint=args.mountpoint, version=parse_version(args.version),
+            user=args.user, password=args.password)
+        yield c, info
+    except BaseException as exc:  # noqa: BLE001 - preserve primary error
+        primary_exc = exc
+        raise
+    finally:
+        try:
+            if c.session is not None:
+                c.umount()
+        except Exception:
+            if primary_exc is None:
+                raise
+        finally:
+            c.close()
+
+
+def _base_result(schema: str, args: argparse.Namespace) -> dict:
+    return {
+        "schema": schema,
+        "host": args.host,
+        "port": args.port,
+    }
+
+
+def cmd_mount(args: argparse.Namespace) -> dict:
+    with connected(args) as (_client, info):
+        result = _base_result(SCHEMA_MOUNT, args)
+        result.update({
+            "mountpoint": args.mountpoint,
+            "session": int(info["session"]),
+            "version": [int(info["version"][0]), int(info["version"][1])],
+            "retry_ms": int(info["retry_ms"]),
+        })
+    result["umounted"] = True
+    return result
+
+
+def cmd_stat(args: argparse.Namespace) -> dict:
+    with connected(args) as (client, _info):
+        st = client.stat(args.path)
+    result = _base_result(SCHEMA_STAT, args)
+    result["path"] = args.path
+    result["stat"] = _stat_dict(st)
+    return result
+
+
+def cmd_open(args: argparse.Namespace) -> dict:
+    with connected(args) as (client, _info):
+        fd = client.open(args.path, args.flags, args.mode)
+        try:
+            st = client.stat(args.path)
+        except Exception:
+            try:
+                client.close_file(fd)
+            except Exception:
+                pass
+            raise
+        client.close_file(fd)
+    result = _base_result(SCHEMA_OPEN, args)
+    result.update({
+        "path": args.path,
+        "fd": int(fd),
+        "flags": int(args.flags),
+        "mode": int(args.mode),
+        "mode_octal": "0o%o" % int(args.mode),
+        "stat": _stat_dict(st),
+    })
+    return result
+
+
+def cmd_read(args: argparse.Namespace) -> dict:
+    output = Path(args.output) if args.output is not None else None
+    with connected(args) as (client, _info):
+        fd = client.open(args.path, oracle.O_RDONLY)
+        chunks = []
+        total = 0
+        try:
+            while True:
+                chunk = client.read(fd, args.chunk)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > args.max_bytes:
+                    raise ClientError(
+                        "read of %s exceeds --max-bytes %d" %
+                        (args.path, args.max_bytes))
+                chunks.append(chunk)
+        finally:
+            client.close_file(fd)
+    data = b"".join(chunks)
+    if output is not None:
+        try:
+            output.write_bytes(data)
+        except OSError as exc:
+            raise ClientError("cannot write output %s: %s" %
+                              (output, exc)) from exc
+    result = _base_result(SCHEMA_READ, args)
+    result.update({
+        "path": args.path,
+        "bytes": len(data),
+        "output": str(output) if output is not None else None,
+        "data_hex": None if output is not None else data.hex(),
+    })
+    return result
+
+
+def cmd_dir(args: argparse.Namespace) -> dict:
+    x_defaults = (args.diropt == 0 and args.dirsort == 0 and
+                  args.max_results == 0 and args.wildcard == "" and
+                  args.batch == 0)
+    if not args.opendirx and not x_defaults:
+        raise ClientError("--diropt/--dirsort/--max-results/--wildcard/--batch "
+                          "require --opendirx")
+    with connected(args) as (client, _info):
+        if args.opendirx:
+            _handle, total, entries = client.listdirx(
+                args.path, diropt=args.diropt, dirsort=args.dirsort,
+                max_results=args.max_results, wildcard=args.wildcard,
+                batch=args.batch)
+            rows = [{
+                "name": e.name,
+                "flags": int(e.flags),
+                "size": int(e.size),
+                "mtime": int(e.mtime),
+                "ctime": int(e.ctime),
+            } for e in entries]
+        else:
+            names = client.listdir(args.path)
+            total = len(names)
+            rows = [{"name": n} for n in names]
+    result = _base_result(SCHEMA_DIR, args)
+    result.update({
+        "path": args.path,
+        "opendirx": bool(args.opendirx),
+        "total": int(total),
+        "count": len(rows),
+        "entries": rows,
+    })
+    return result
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="a2_tnfs_client",
+        description="Host-side FujiNet TNFS 1.3 client (UDP, one-shot sessions)")
+    p.add_argument("--host", default=oracle.DEFAULT_HOST,
+                   help="TNFS server IPv4/hostname (default 127.0.0.1)")
+    p.add_argument("--port", type=lambda s: _arg_int(s, 1, 65535, "--port"),
+                   default=oracle.DEFAULT_PORT,
+                   help="TNFS UDP port (default %d)" % oracle.DEFAULT_PORT)
+    p.add_argument("--timeout", type=_arg_timeout, default=1.0,
+                   help="per-attempt UDP timeout in seconds (default 1.0)")
+    p.add_argument("--retries", type=lambda s: _arg_int(s, 0, 20, "--retries"),
+                   default=2, help="UDP resend attempts (default 2)")
+    p.add_argument("--mountpoint", default="/",
+                   help="server mountpoint subdirectory (default /)")
+    p.add_argument("--user", default="", help="MOUNT user (default empty)")
+    p.add_argument("--password", default="", help="MOUNT password (default empty)")
+    p.add_argument("--version", default="%d.%d" % oracle.PROTOCOL_VERSION,
+                   help="protocol version MAJOR.MINOR (default 1.3)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("mount", help="MOUNT/UMOUNT probe and print session metadata")
+
+    p_stat = sub.add_parser("stat", help="STAT a path")
+    p_stat.add_argument("path")
+
+    p_open = sub.add_parser("open", help="OPEN O_RDONLY, STAT and CLOSE a path")
+    p_open.add_argument("path")
+    p_open.add_argument("--flags", type=lambda s: _arg_int(s, 0, 0xFFFF, "--flags"),
+                        default=oracle.O_RDONLY,
+                        help="OPEN flags number (default 0x%x O_RDONLY)" %
+                        oracle.O_RDONLY)
+    p_open.add_argument("--mode", type=_arg_octal_mode, default=0o644,
+                        help="OPEN create mode in octal (default 0644)")
+
+    p_read = sub.add_parser("read", help="OPEN/READ a file and emit JSON hex or --output bytes")
+    p_read.add_argument("path")
+    p_read.add_argument("--chunk", type=lambda s: _arg_int(s, 1, oracle.MAX_IO_BYTES,
+                                                          "--chunk"),
+                        default=oracle.MAX_IO_BYTES,
+                        help="READ chunk size 1..%d (default %d)" %
+                        (oracle.MAX_IO_BYTES, oracle.MAX_IO_BYTES))
+    p_read.add_argument("--max-bytes",
+                        type=lambda s: _arg_int(s, 1, 1 << 32, "--max-bytes"),
+                        default=DEFAULT_MAX_BYTES,
+                        help="refuse reads above this many bytes")
+    p_read.add_argument("--output", default=None,
+                        help="write raw file bytes to FILE (JSON omits data_hex)")
+
+    p_dir = sub.add_parser("dir", help="list a directory (plain or OPENDIRX)")
+    p_dir.add_argument("path")
+    p_dir.add_argument("--opendirx", action="store_true",
+                       help="use OPENDIRX/READDIRX instead of OPENDIR/READDIR")
+    p_dir.add_argument("--diropt", type=lambda s: _arg_int(s, 0, 0xFF, "--diropt"),
+                       default=0, help="OPENDIRX diropt byte (default 0)")
+    p_dir.add_argument("--dirsort", type=lambda s: _arg_int(s, 0, 0xFF, "--dirsort"),
+                       default=0, help="OPENDIRX dirsort byte (default 0)")
+    p_dir.add_argument("--max-results",
+                       type=lambda s: _arg_int(s, 0, 0xFFFF, "--max-results"),
+                       default=0, help="OPENDIRX max_results (0=server default)")
+    p_dir.add_argument("--wildcard", default="",
+                       help="OPENDIRX wildcard pattern (default empty)")
+    p_dir.add_argument("--batch", type=lambda s: _arg_int(s, 0, 0xFF, "--batch"),
+                       default=0, help="READDIRX batch count (0=fit, default 0)")
+    return p
+
+
+def run(args: argparse.Namespace) -> dict:
+    if args.command == "mount":
+        return cmd_mount(args)
+    if args.command == "stat":
+        return cmd_stat(args)
+    if args.command == "open":
+        return cmd_open(args)
+    if args.command == "read":
+        return cmd_read(args)
+    if args.command == "dir":
+        return cmd_dir(args)
+    raise ClientError("unknown command %r" % args.command)
+
+
+def _status_error(exc: Any) -> str:
+    cmd = getattr(exc, "cmd", None)
+    cmd_name = oracle.COMMAND_NAMES.get(cmd, "cmd-%s" % cmd)
+    return "%s (0x%02x) on %s" % (
+        oracle.status_name(exc.status), exc.status, cmd_name)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = run(args)
+    except oracle.TnfsStatusError as exc:
+        print("a2-tnfs-client: %s" % _status_error(exc), file=sys.stderr)
+        return 1
+    except oracle.TnfsTransportError as exc:
+        print("a2-tnfs-client: transport: %s" % exc, file=sys.stderr)
+        return 3
+    except oracle.TnfsCodecError as exc:
+        print("a2-tnfs-client: codec: %s" % exc, file=sys.stderr)
+        return 2
+    except ClientError as exc:
+        print("a2-tnfs-client: %s" % exc, file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print("a2-tnfs-client: network: %s" % exc, file=sys.stderr)
+        return 3
+    print(json.dumps(result, sort_keys=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
