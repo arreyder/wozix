@@ -338,6 +338,8 @@ python3 -B scripts/test_m7_phase5_contract.py
 python3 -B scripts/test_check_m7_phase5_run.py
 echo "== host-scripts: wozix-update signed manifest tool (A2-2021) =="
 bash scripts/test-wozix-update.sh
+echo "== host-scripts: wozix-ota-bridge manifest/1 -> A/B slot (A2-2212) =="
+python3 -I -B "$REPO_ROOT/tools/test-wozix-ota-bridge.py"
 echo "== host-scripts: command option matrix (A2-2092) =="
 python3 -I -B scripts/test-command-option-matrix-host.py
 echo "== host-scripts: minimal strict TNFS host reference (A2-2170) =="
