@@ -1,0 +1,171 @@
+# Performance ratchet gates (A2-2195)
+
+Status: host-side policy + tooling. Companion to
+`docs/architecture/maux-optimization-playbook.md` and the A2-2179 contract
+layer in `scripts/os-dogfood-score.py` / `scripts/perf-contracts.json`.
+
+## Scope and authority
+
+Performance guardrails use one shared machine-readable contract table,
+`scripts/perf-contracts.json` (`a2-perf-contracts-v1`), consumed by both:
+
+- the HOST dogfood scorer / CLI (`scripts/os-dogfood-score.py`), and
+- the ROCK guest perf tests (`tests/ephyra/src/perf.rs`, `perf_slice.rs`).
+
+Every contract carries **three ordered values** plus provenance:
+
+- `objective`: aspirational target; a miss is reported but not a failure
+  while the measurement is within the enforced ceiling;
+- `baseline`: independently qualified current measurement; XFAIL rows are
+  permitted only up to this value, never beyond it;
+- `ceiling`: derived from `baseline * (1 + tolerance_pct / 100)` with
+  `0 < tolerance_pct <= max_tolerance_pct <= 25` (rounded up for seconds,
+  integral cycles for ROCK).
+
+`ratchet` moves `baseline` and the derived `ceiling` **down only**; the
+`objective` is never changed automatically.
+
+## Audit hardening delivered by A2-2195
+
+The follow-up audit closed these gaps in the existing A2-2179 ratchet layer:
+
+1. **Kind/unit/name prefix closure**: Python `validate_contract_doc` and
+   Rust `parse_perf_contracts()` both accept only
+   `dogfood-latency -> unit s, prefix dogfood:` and
+   `rock-perf-guardrail -> unit cycles, prefix rock:`. Unknown kinds, a
+   mismatched unit (for example dogfood cycles) or a wrong prefix are
+   rejected before any scoring/ratchet decision.
+2. **Strict JSON numbers**: `_decimal` rejects booleans, strings and
+   non-finite values; Rust serde rejects non-numeric JSON by construction.
+3. **XFAIL hygiene**: `xfail_issue` is accepted only for
+   `dogfood-latency` contracts, and `recorded_real_s`/`recorded_emu_s` must
+   be present, finite and strictly positive whenever it is set; extra
+   recorded fields without an issue are rejected. The legacy
+   `XFAIL_CEILINGS` table carries issue/baselines only, never a ceiling.
+4. **Objective floor on ratchet**: `ratchet_contract` and
+   `ratchet_perf_contract` refuse a measurement at or below the current
+   objective. Reaching the objective requires a separately reviewed change
+   that lowers the objective explicitly first; a ratchet cannot quietly
+   turn an objective into a baseline.
+5. **Rust/Python ceiling parity at tiny scales**: the Rust `contract_ceiling`
+   epsilon skip for sub-epsilon values keeps ceil behaviour aligned with
+   Python `Decimal` `ROUND_CEILING` instead of rounding tiny positive values
+   down to zero.
+6. **Ratchet-safe self-tests**: the scorer's legacy wrapper fixture,
+   three-value hook checks, XFAIL boundary checks and ROCK anchors now
+   derive expectations from the live contract table (with downward-only
+   bounds). A full all-contract qualified ratchet still passes
+   `os-dogfood-score.py --self-test`; this is asserted by
+   `scripts/test-perf-ratchet-auto-host.py`. `scripts/os-dogfood-latency.msh`
+   no longer quotes a stale `du /bin` 130 s gate or a hardcoded `ls -al /`
+   ceiling in its comment.
+7. **Automatic downward ratchet helper**: `scripts/perf-ratchet-auto.py`
+   consumes an independently qualified measurement document and applies all
+   eligible downward contract ratchets in one atomic batch (see below).
+
+## Automatic ratchet workflow
+
+`scripts/perf-ratchet-auto.py` reuses `os-dogfood-score.py` as the sole
+schema/ratchet/atomic-write authority; it adds only batch orchestration and
+measurement-document ingestion.
+
+### Input: qualified measurement document
+
+Schema `a2-perf-measurements-v1`:
+
+```json
+{
+  "schema": "a2-perf-measurements-v1",
+  "qualified": true,
+  "qualified_by": "independent verifier / ticket id",
+  "evidence": "tracked evidence path",
+  "measurements": [
+    {"name": "dogfood:du /bin", "measured": 100.0},
+    {"name": "rock:perf-copyin-ram-600", "measured": 8000}
+  ]
+}
+```
+
+Rules:
+
+- `schema`, `qualified: true`, non-empty `qualified_by` and `evidence` are
+  mandatory; unknown top-level or per-measurement fields are rejected.
+- Measurement names must exist in the contract table and be unique.
+- Numbers must be finite JSON numbers. Cycle contracts require an integral
+  value; seconds contracts allow at most two decimal places.
+- A value equal to the current baseline is `UNCHANGED` (not an error).
+- A value above the current baseline is a regression and refuses the batch.
+- A value at or below the current objective is refused until the objective
+  is lowered explicitly in a separate reviewed change.
+
+### Scoreboard shortcut
+
+`--from-scoreboard FILE` derives all 16 dogfood measurements from a clean
+scorer `scoreboard.json` (`perf_contract_schema == a2-perf-contracts-v1`).
+It requires `--qualified-by` and `--evidence` on the CLI and rejects any
+missing/duplicate/unknown contract row, non-zero `rc`, or status other
+than `PASS`/`XFAIL` (so `SKIP`/`FAIL` never counts as a qualified
+measurement). ROCK cycle contracts still require an explicit measurements
+document or direct `scripts/os-dogfood-score.py --ratchet` invocation.
+
+### CLI and guarantees
+
+```
+python3 -I -B scripts/perf-ratchet-auto.py \
+  --measurements FILE [--qualified] [--ratchet-apply] [--json]
+python3 -I -B scripts/perf-ratchet-auto.py \
+  --from-scoreboard FILE --qualified-by WHO --evidence PATH \
+  [--qualified] [--ratchet-apply] [--json]
+```
+
+- `--contracts` defaults to the repository contract table;
+  overrides the path for tests/review copies.
+- `--qualified` is an explicit independent assertion and is required in
+  both modes; the document's own `qualified: true` is not sufficient alone.
+- Without `--ratchet-apply`, the helper is proposal-only and never writes.
+- With `--ratchet-apply`, all eligible contracts are validated in a work
+  copy; if **any** measurement or canonical ratchet refusal occurs, the
+  whole batch is refused and the contract file stays byte-identical. Only
+  a fully valid batch is written once via the scorer's atomic writer.
+- Exit codes: `0` success (proposal, apply, or no changes); `2` refused /
+  usage / read error. `--json` emits a deterministic result object
+  (`a2-perf-ratchet-auto-result/1`) with per-contract `PROPOSED`,
+  `APPLIED`, `UNCHANGED`, `SKIPPED` or `REFUSED` statuses and diagnostics.
+- The helper never changes objectives, never raises a ceiling, never
+  modifies tolerances, and performs no network/boot/guest operations.
+
+### Qualification and review protocol
+
+1. An independent verifier qualifies a measurement from tracked evidence
+   (`qualified_by` names the verifier/ticket; do not self-qualify the same
+   experiment output).
+2. Run the helper in proposal mode and inspect the downward deltas.
+3. Re-run with `--qualified --ratchet-apply` (or `--json`) only after the
+   qualification is recorded; commit the contract change together with the
+   evidence reference.
+4. Re-run the host gates: `os-dogfood-score.py --self-test`,
+   `test-perf-ratchet-host.py`, `test-perf-ratchet-auto-host.py`, and the
+   ROCK `perf_slice` cargo test on a host with the pinned toolchain.
+5. Never auto-ratchet from CI or from an unqualified local run; never
+   lower an objective as part of a ratchet change.
+
+## Test coverage
+
+`scripts/test-perf-ratchet-auto-host.py` (HOST only, private tmp dir, no
+MAME/Docker/serial/network) covers 83 checks:
+
+- contract invariants, no stale 130 s `du /bin` ceiling, bounded XFAIL and
+  downward-only ROCK anchors;
+- scorer kind/unit/prefix, numeric-type, XFAIL-recorded and objective-floor
+  validation failures, plus verdict boundaries across all 18 contracts;
+- scorer legacy/fixture/contract self-tests passing on a fully ratcheted
+  contract copy (ratchet-safe test assertions);
+- helper proposal/apply/idempotence/determinism, all-18 batch atomicity,
+  malformed measurement documents, batch refusal JSON with `SKIPPED` vs
+  `REFUSED` statuses, and `--from-scoreboard` happy/refusal paths;
+- Rust `perf.rs`/`perf_slice.rs` static consistency for malformed JSON
+  validation and ratchet-safety.
+
+Rust compile/run of `perf_slice` is host-dependent and is run as a separate
+gate when the pinned cargo toolchain is available; it is not required by
+the Python host self-test. No guest binaries are changed by this policy.

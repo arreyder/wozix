@@ -81,18 +81,31 @@ def main():
            for c in contracts),
        "every contract has distinct objective/baseline/ceiling and bounded tolerance")
     du = scorer.find_contract(doc, "dogfood:du /bin")
-    ck(du["baseline"] == 110.5 and du["ceiling"] == 121.55
-       and du["ceiling"] < 130.0,
-       "du /bin stale 130 s ceiling replaced by baseline+tolerance 121.55 s")
+    ck(du["objective"] == 75.0 and du["tolerance_pct"] == 10.0
+       and du["baseline"] <= 110.5 and du["ceiling"] <= 121.55
+       and du["ceiling"] < 130.0
+       and du["ceiling"] == scorer.compute_ceiling(
+           du["baseline"], du["tolerance_pct"], "s"),
+       "du /bin ceiling derived downward from <=121.55 s (never stale 130 s)")
     w3 = scorer.find_contract(doc, "dogfood:ls -al /")
-    ck(w3["xfail_issue"] == "A2-2085" and w3["baseline"] == 16.6
-       and w3["ceiling"] == 18.26 and w3["objective"] == 9.0,
-       "ls -al / xfail contract records objective/baseline/ceiling")
+    ck(w3["xfail_issue"] == "A2-2085" and w3["objective"] == 9.0
+       and w3["tolerance_pct"] == 10.0 and w3["baseline"] <= 16.6
+       and w3["ceiling"] <= 18.26
+       and w3["ceiling"] == scorer.compute_ceiling(
+           w3["baseline"], w3["tolerance_pct"], "s")
+       and w3["recorded_real_s"] > 0 and w3["recorded_emu_s"] > 0,
+       "ls -al / xfail contract records objective/baseline/ceiling bounds")
     ram = scorer.find_contract(doc, "rock:perf-copyin-ram-600")
     rom = scorer.find_contract(doc, "rock:perf-copyin-rom-600")
-    ck(ram["baseline"] == 8303 and ram["ceiling"] == 8984
-       and rom["baseline"] == 11391 and rom["ceiling"] == 12200,
-       "ROCK anchor contracts record measured baselines and guardrail ceilings")
+    ck(ram["objective"] == 7800 and ram["baseline"] <= 8303
+       and ram["ceiling"] <= 8984
+       and rom["objective"] == 10800 and rom["baseline"] <= 11391
+       and rom["ceiling"] <= 12200
+       and ram["ceiling"] == scorer.compute_ceiling(
+           ram["baseline"], ram["tolerance_pct"], "cycles")
+       and rom["ceiling"] == scorer.compute_ceiling(
+           rom["baseline"], rom["tolerance_pct"], "cycles"),
+       "ROCK anchor contracts track downward-only bounded ceilings")
 
     # Known-bad contract mutations are rejected.
     def bad(mutator, name="dogfood:du /bin"):
@@ -115,17 +128,24 @@ def main():
     ck(bad(lambda c: c.pop("recorded_real_s"), "dogfood:ls -al /"),
        "known-bad xfail without recorded baseline is rejected")
 
-    # Verdict boundaries and SKIP != PASS in the scorer itself.
-    ck(scorer.latency_verdict(du, 0, None, 110.5)[:2] == ("PASS", False),
+    # Verdict boundaries and SKIP != PASS in the scorer itself (dynamic so a
+    # future qualified auto-ratchet never makes this host test stale).
+    du_base = float(du["baseline"])
+    du_ceil = float(du["ceiling"])
+    w3_obj = float(w3["objective"])
+    w3_base = float(w3["baseline"])
+    w3_ceil = float(w3["ceiling"])
+    ck(scorer.latency_verdict(du, 0, None, du_base)[:2] == ("PASS", False),
        "known-good baseline within ceiling is PASS with objective miss")
-    ck(scorer.latency_verdict(du, 0, None, 121.55)[0] == "PASS",
+    ck(scorer.latency_verdict(du, 0, None, du_ceil)[0] == "PASS",
        "known-good value on derived ceiling is PASS")
-    ck(scorer.latency_verdict(du, 0, None, 121.56)[0] == "FAIL",
+    ck(scorer.latency_verdict(du, 0, None, du_ceil + 0.01)[0] == "FAIL",
        "known-bad value above ceiling is FAIL")
-    ck(scorer.latency_verdict(w3, 0, None, 9.1)[0] == "XFAIL"
-       and scorer.latency_verdict(w3, 0, None, 16.6)[0] == "XFAIL",
+    ck(scorer.latency_verdict(w3, 0, None, w3_obj + 0.01)[0] == "XFAIL"
+       and scorer.latency_verdict(w3, 0, None, w3_base)[0] == "XFAIL",
        "known-gap XFAIL allowed only through qualified baseline")
-    ck(scorer.latency_verdict(w3, 0, None, 16.61)[0] == "FAIL",
+    ck(scorer.latency_verdict(w3, 0, None, w3_base + 0.01)[0] == "FAIL"
+       and scorer.latency_verdict(w3, 0, None, w3_ceil)[0] == "FAIL",
        "known-bad XFAIL cannot conceal deterioration past baseline")
     sc = scorer.Score()
     sc.add(1, "required skip probe", "SKIP", "not run")
@@ -150,7 +170,13 @@ def main():
                                      dir=str(tmp_root)) as td:
         tdir = Path(td)
         cpath = tdir / "contracts.json"
-        cpath.write_text(CONTRACTS.read_text(encoding="utf-8"), encoding="utf-8")
+        # Reset the target contract to its initial stable values in this
+        # temp copy so the CLI expectations stay valid after any future
+        # qualified auto-ratchet of the repo contract file.
+        base_doc = copy.deepcopy(doc)
+        scorer.find_contract(base_doc, "dogfood:du /bin").update(
+            objective=75.0, baseline=110.5, tolerance_pct=10.0, ceiling=121.55)
+        cpath.write_text(json.dumps(base_doc, indent=2) + "\n", encoding="utf-8")
         original = cpath.read_bytes()
 
         r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
@@ -194,7 +220,10 @@ def main():
 
         # ROCK contract ratchet via same explicit CLI helper.
         rpath = tdir / "rock.json"
-        rpath.write_text(CONTRACTS.read_text(encoding="utf-8"), encoding="utf-8")
+        rock_doc = copy.deepcopy(doc)
+        scorer.find_contract(rock_doc, "rock:perf-copyin-ram-600").update(
+            objective=7800, baseline=8303, tolerance_pct=8.2, ceiling=8984)
+        rpath.write_text(json.dumps(rock_doc, indent=2) + "\n", encoding="utf-8")
         r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
                  str(rpath), "--ratchet", "rock:perf-copyin-ram-600",
                  "--measured", "8000", "--qualified", "--ratchet-apply"])
@@ -264,17 +293,19 @@ def main():
     perf_slice = PERF_SLICE.read_text(encoding="utf-8")
     ck('include_str!("../../../scripts/perf-contracts.json")' in perf_rs
        and "pub fn perf_contracts()" in perf_rs
+       and "pub fn parse_perf_contracts(json: &str)" in perf_rs
        and "pub fn ratchet_perf_contract(" in perf_rs
        and "pub fn perf_contract_for_case(" in perf_rs
        and "perf_contract_for_case(&cc)" in perf_rs
        and "ceiling > fitted" in perf_rs,
        "ROCK perf.rs includes shared JSON and enforces ratcheted anchor ceiling")
     ck("fn perf_contracts_three_values_and_ratchet" in perf_slice
-       and "assert_eq!(ram.ceiling as u64, 8984)" in perf_slice
-       and "assert_eq!(rom.ceiling as u64, 12200)" in perf_slice
-       and "ratchet_perf_contract(&before, 8000.0, false, true).is_err()"
-       in perf_slice,
-       "ROCK perf_slice.rs covers three values, anchors, and known-bad ratchet")
+       and "ram.ceiling > ram.baseline && ram.ceiling <= 8984.0" in perf_slice
+       and "rom.ceiling > rom.baseline && rom.ceiling <= 12200.0" in perf_slice
+       and "ratchet_perf_contract(&before, cand, false, true).is_err()"
+       in perf_slice
+       and "parse_perf_contracts(&mutate_contracts_json" in perf_slice,
+       "ROCK perf_slice.rs covers three values, anchors, ratchet, validation")
 
     # Required live OFT checks must not accept their own SKIP text as pass.
     failfast = FAILFAST.read_text(encoding="utf-8")

@@ -38,9 +38,11 @@ rc=$?
 mkmark 6
 echo W2 ls1 rc=$rc >> lat.log
 mkmark 7
-# A2-2092: interactive `ls -al /` form has an explicit 4.0 s ceiling in
-# scripts/os-dogfood-score.py; it is currently recorded as XFAIL (issue
-# A2-2085, recorded baseline 14.53 s physical / 16.6 s MAME fixture).
+# A2-2092/A2-2179/A2-2195: interactive `ls -al /` is scored from the shared
+# three-value contract in scripts/perf-contracts.json (objective 9.0 s;
+# the current qualified baseline and derived ceiling live in that table
+# and may only ratchet downward). It is recorded as XFAIL (issue A2-2085;
+# historical ticks 14.53 s physical / 16.6 s MAME fixture).
 time -p ls -al / > lat-lsal.out 2>> lat-time.log
 rc=$?
 mkmark 8
