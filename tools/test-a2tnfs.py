@@ -161,13 +161,14 @@ class FakeTnfsd(threading.Thread):
                 return _err(seq, cmd, ERR_NOENT)
             did = self.next_fd
             self.next_fd += 1
-            self.dirfds[did] = path
+            self.dirfds[did] = [path, 0]  # [path, READDIR cursor] (A2-2142)
             return _ok(seq, cmd, struct.pack("<H", did))
         if cmd == m.CMD_READDIR:
             if ident not in self.dirfds:
                 return _err(seq, cmd, ERR_BADF)
-            base = self.dirfds[ident]
-            out = bytearray()
+            base, cursor = self.dirfds[ident]
+            count = p[4] if len(p) > 4 else 0xFF
+            entries = []
             for path in sorted(set(list(self.files) + list(self.dirs))):
                 parent = os.path.dirname(path.encode()).decode() or "/"
                 # paths are flat "/NAME" or "/SUB/NAME"
@@ -176,10 +177,12 @@ class FakeTnfsd(threading.Thread):
                     continue
                 name = path.rsplit("/", 1)[1]
                 if path in self.dirs:
-                    out += bytes([m.TYPE_DIR]) + struct.pack("<I", 0) + name.encode() + b"\x00"
+                    entries.append(bytes([m.TYPE_DIR]) + struct.pack("<I", 0) + name.encode() + b"\x00")
                 else:
-                    out += bytes([m.TYPE_FILE]) + struct.pack("<I", len(self.files[path])) + name.encode() + b"\x00"
-            return _ok(seq, cmd, bytes(out))
+                    entries.append(bytes([m.TYPE_FILE]) + struct.pack("<I", len(self.files[path])) + name.encode() + b"\x00")
+            page = entries[cursor:cursor + count]
+            self.dirfds[ident][1] = cursor + len(page)
+            return _ok(seq, cmd, b"".join(page))
         if cmd == m.CMD_STAT:
             path, _ = cstr(p, 2)
             if path in self.dirs:
@@ -344,6 +347,36 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(f.read_all(), b"once")  # not b"onceonce"
         finally:
             c.close()
+
+    def test_oversize_write_read_rejected_locally(self):
+        # A2-2142 gap: WRITE/READ larger than MAX_PACKET must fail closed
+        # locally instead of silently truncating at the recv buffer.
+        with self.c.open("/BIG.BIN", m.MODE_WRITE | m.MODE_CREATE) as f:
+            with self.assertRaises(m.CodecError):
+                f.write(b"x" * (m.MAX_PACKET + 1))
+            with self.assertRaises(m.CodecError):
+                f.read(m.MAX_PACKET)  # response would exceed MAX_PACKET
+        with self.c.open("/BIG.BIN") as f:
+            self.assertEqual(f.read_all(), b"")  # nothing was sent/written
+
+    def test_readdir_all_paginates(self):
+        for i in range(5):
+            self.srv.files[f"/SUB/F{i}.TXT"] = bytearray(b"x")
+        try:
+            names = [n for n, _t, _s in self.c.listdir("/SUB", count=2)]
+            self.assertEqual(names, [f"F{i}.TXT" for i in range(5)])
+            with self.c.opendir("/SUB") as d:
+                self.assertEqual(len(d.readdir_all(count=2)), 5)
+                with self.assertRaises(m.CodecError):
+                    d.readdir_all(count=0)
+        finally:
+            for i in range(5):
+                self.srv.files.pop(f"/SUB/F{i}.TXT", None)
+
+    def test_client_context_manager_closes(self):
+        with TnfsClient("127.0.0.1", self.srv.port, timeout=1.0) as c:
+            c.mount("tnfsd://127.0.0.1", "/")
+        c.close()  # idempotent second close must not raise
 
     def test_opendir_handle_and_closed_dir(self):
         with self.c.opendir("/") as d:

@@ -72,6 +72,12 @@ SEEK_SET, SEEK_CUR, SEEK_END = 0, 1, 2
 TYPE_FILE, TYPE_DIR = ord("F"), ord("D")
 MAX_PACKET = 4096
 DEFAULT_PORT = 16345
+# A2-2142 gap-fill: request = [seq][cmd][session u16][fd u16][len u16]
+# + data; response = [seq][cmd|0x80][err] + data. Chunks whose packet
+# would exceed MAX_PACKET fail closed locally instead of truncating
+# silently at a peer's recv buffer.
+MAX_WRITE = MAX_PACKET - 8
+MAX_READ = MAX_PACKET - 3
 
 
 class CodecError(ValueError):
@@ -136,8 +142,8 @@ class TnfsFile:
 
     def read(self, n):
         self._check()
-        if n < 0 or n > 0xFFFF:
-            raise CodecError(f"read length {n} out of range")
+        if n < 0 or n > MAX_READ:
+            raise CodecError(f"read length {n} out of range (max {MAX_READ})")
         return self.client._call(CMD_READ, _hdr(self.client.session, self.fd) + struct.pack("<H", n))
 
     def read_all(self, chunk=1024):
@@ -151,8 +157,8 @@ class TnfsFile:
     def write(self, data):
         self._check()
         data = bytes(data)
-        if len(data) > 0xFFFF:
-            raise CodecError("write chunk too large")
+        if len(data) > MAX_WRITE:
+            raise CodecError(f"write chunk too large ({len(data)} > {MAX_WRITE})")
         r = self.client._call(CMD_WRITE, _hdr(self.client.session, self.fd) + struct.pack("<H", len(data)) + data)
         if len(r) != 2:
             raise CodecError("short WRITE response")
@@ -205,6 +211,24 @@ class TnfsDir:
             entries.append((name.decode("utf-8", "replace"), typ, size))
         return entries
 
+    def readdir_all(self, count=0xFF):
+        """Page READDIR until a short/empty batch (A2-2142 gap-fill).
+
+        Servers may return at most `count` entries per call; a batch
+        smaller than `count` (including empty) ends the listing. A
+        server that ignores `count` and returns everything at once
+        still terminates, because that batch is shorter than 255
+        unless the directory truly holds >=255 entries in one packet.
+        """
+        if not 1 <= count <= 0xFF:
+            raise CodecError(f"readdir count {count} out of range")
+        out = []
+        while True:
+            batch = self.readdir(count)
+            out += batch
+            if len(batch) < count:
+                return out
+
     def close(self):
         if not self.closed:
             self.closed = True
@@ -227,7 +251,15 @@ class TnfsClient:
         self.session = None
 
     def close(self):
-        self.sock.close()
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
 
     def _call(self, cmd, payload=b""):
         """One request/response exchange with UDP-loss retries.
@@ -309,7 +341,7 @@ class TnfsClient:
     def listdir(self, path, count=0xFF):
         """Open dir, read all entries, close dir. Returns [(name, type, size)]."""
         with self.opendir(path) as d:
-            return d.readdir(count)
+            return d.readdir_all(count)
 
     def stat(self, path):
         self._need_session()
