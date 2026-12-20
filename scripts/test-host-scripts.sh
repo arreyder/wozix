@@ -156,6 +156,8 @@ echo "== host-scripts: a2sql host reference (A2-2153) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2sql.py"
 echo "== host-scripts: a2lisp host reference (A2-2157) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2lisp.py"
+echo "== host-scripts: a2zm Z-machine v3 host reference (A2-2163) =="
+python3 -I -B "$REPO_ROOT/tools/test-a2zm.py"
 echo "== host-scripts: wozix Stage-1 SSH bridge (A2-1075) =="
 python3 -I -B tests/wozix/ssh-bridge-test.py
 echo "== host-scripts: wozix Stage-1 SSH bridge contract (A2-1471) =="
