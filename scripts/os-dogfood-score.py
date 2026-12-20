@@ -4,8 +4,10 @@
 Reads the harness result.json (mark windows + cpu_clock) and the guest
 files extracted by scripts/test-os-dogfood.sh, then prints the executive
 scoreboard and the per-command latency table.  ``--strict`` exits nonzero
-on any FAIL/SLOW/UNRUN so the same script works as a live diagnostic and
-as a release gate.
+on any FAIL/SLOW/UNRUN and on any XFAIL row whose issue was not explicitly
+allowed with ``--allow-xfail ISSUE`` (repeatable), so the same script works
+as a live diagnostic (non-strict always exits 0 but still records every
+FAIL/XFAIL verdict in the scoreboard) and as a release gate.
 
 A2-1945 F2: Pillar 4 budgets gate the guest's own ``time -p real`` -- the
 true command latency.  The mark window is reported as an EMU diagnostic:
@@ -26,14 +28,16 @@ A2-2179: Pillar 4 workloads use the shared three-value contract file
 ``scripts/perf-contracts.json``.  Every gated workload records an
 aspirational objective, the last independently qualified measured
 baseline, and an enforced regression ceiling derived from the baseline
-plus a bounded tolerance (0 < tolerance <= 25%).  A known XFAIL hook may
-only excuse a measurement between the objective and the qualified
+plus a bounded tolerance (shipped table: 0 < tolerance <= 10%, the maximum
+any contract uses; the schema absolute bound remains 25%).  A known XFAIL
+hook may only excuse a measurement between the objective and the qualified
 baseline; deterioration past that baseline is always a hard FAIL.  The
 ``--ratchet`` helper only moves a baseline/ceiling down after a qualified
 improvement and requires the explicit ``--ratchet-apply`` flag to write.
 Required checks never treat SKIP as PASS.
 
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
+      [--allow-xfail ISSUE ...]
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR --replay-fixed
   scripts/os-dogfood-score.py --self-test
   scripts/os-dogfood-score.py --check-contracts [--contracts FILE]
@@ -90,8 +94,12 @@ P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 CALIBRATION = (31, 32, 'wraptime', 'W15 wraptime', 0.4)
 # A2-2092/A2-2179: compatibility metadata for the known-exceeding interactive
 # form.  Its XFAIL exception is now bounded by the contract's qualified
-# baseline (16.6 s EMU; physical 14.53 s): objective < real <= baseline is
-# XFAIL, real > baseline is FAIL so XFAIL can never conceal deterioration.
+# baseline (16.6 s EMU at qualification; physical 14.53 s): objective <
+# real <= baseline is XFAIL, real > baseline is FAIL so XFAIL can never
+# conceal deterioration.  The recorded_* values below are provenance at
+# qualification time only; the live contract baseline in
+# perf-contracts.json is authoritative (validate_windows_binding pins the
+# JSON recorded_emu_s to that live baseline after any ratchet).
 XFAIL_CEILINGS = {
     'ls -al /': {
         'issue': 'A2-2085',
@@ -507,6 +515,27 @@ def latency_verdict(contract, rc, wall, real):
                            % (ceil, obj))
 
 
+def unallowed_xfail_issues(lat_rows, allowed):
+    """Sorted XFAIL issues in lat_rows not excused by `allowed` (A2-2339).
+
+    ``--strict`` fails on these: an XFAIL inside (objective, baseline] is
+    a known gap, never a silent PASS-equivalent, unless the caller
+    explicitly allowed that exact issue via --allow-xfail.  Deterioration
+    past baseline never reaches XFAIL (latency_verdict FAILs it first),
+    so allowing an issue cannot conceal a regression past baseline.
+    """
+    allowed = set(allowed or [])
+    issues = []
+    for r in lat_rows:
+        if r.get('status') != 'XFAIL':
+            continue
+        hook = r.get('ceiling_hook') or {}
+        issue = hook.get('issue') or 'unknown'
+        if issue not in allowed:
+            issues.append(issue)
+    return sorted(set(issues))
+
+
 class Score:
     def __init__(self):
         self.rows = []        # (pillar, check, status, detail)
@@ -601,13 +630,18 @@ def replay_fixed_checks(s, ex):
             % ('found' if ok else 'missing'))
 
 
-def _score_dir(run, extract, out, strict=False, replay=False, contracts=None):
+def _score_dir(run, extract, out, strict=False, replay=False, contracts=None,
+               allow_xfail=()):
     """Score one run in-process; return main()'s exit code."""
     import contextlib
     import io
     argv = sys.argv
+    argv_xfail = []
+    for issue in (allow_xfail or ()):
+        argv_xfail += ['--allow-xfail', str(issue)]
     sys.argv = ['os-dogfood-score.py', '--run', str(run), '--extract', str(extract),
                 '--out', str(out)] + (['--strict'] if strict else []) + \
+               argv_xfail + \
                (['--replay-fixed'] if replay else []) + \
                (['--contracts', str(contracts)] if contracts is not None else [])
     try:
@@ -749,6 +783,13 @@ def legacy_self_test(T):
         (out / 'scoreboard.json').read_text())['latency']}['ls -al /']
     ck(rc_det == 1 and det['status'] == 'FAIL',
        'ls -al / %s past qualified baseline is FAIL, not concealed XFAIL' % w3_bad)
+    # A2-2339: non-strict is diagnostic (exit 0) but must not conceal the
+    # past-baseline verdict either: the scoreboard still records FAIL.
+    _score_dir(run, ex, out)
+    det_ns = {r['label']: r for r in _json.loads(
+        (out / 'scoreboard.json').read_text())['latency']}['ls -al /']
+    ck(det_ns['status'] == 'FAIL',
+       'non-strict scoreboard records past-baseline deterioration as FAIL')
     w3_good = max(0.01, float(w3_c['objective']) - 1.0)
     (ex / 'lat-time.log').write_text(
         baseline_times.replace('real %s\n' % w3_c['baseline'],
@@ -1006,8 +1047,8 @@ def fixture_self_test(root):
     mutations.append((ex / 'p2.log', (ex / 'p2.log').read_text().replace('P2-TOOLS-DONE\n', ''),
                       'p2 stderr-null rc=1', 'FAIL'))
 
-    def score():
-        rc = _score_dir(run, ex, out, strict=True)
+    def score(allow_xfail=()):
+        rc = _score_dir(run, ex, out, strict=True, allow_xfail=allow_xfail)
         rows = json.loads((out / 'scoreboard.json').read_text())['rows']
         statuses = {row[1]: row[2] for row in rows}
         if len(rows) != len(statuses):
@@ -1032,13 +1073,14 @@ def fixture_self_test(root):
         write(path, bad)
         rc, rows = score()
         write(path, original)
-        expect_rc = 0 if status == 'XFAIL' else 1
+        # A2-2339: --strict rejects XFAIL too unless its issue is allowed.
+        expect_rc = 1
         if rc != expect_rc or rows.get(row) != status:
             print(f'  FAIL mutation {row}: rc={rc}, got={rows.get(row)}, want={status}')
             bad_count += 1
         else:
             print(f'  ok   mutation {row}: {status}, strict '
-                  + ('records XFAIL' if status == 'XFAIL' else 'rejects'))
+                  + ('rejects unallowed XFAIL' if status == 'XFAIL' else 'rejects'))
     # A2-2092/A2-2179/A2-2195: exercise the three-value ceiling hook directly
     # using the live contract values so a downward ratchet stays testable.
     w3_contract = find_contract(contracts_doc, 'dogfood:ls -al /')
@@ -1065,16 +1107,27 @@ def fixture_self_test(root):
     sb = json.loads((out / 'scoreboard.json').read_text())
     w3 = next(r for r in sb['latency'] if r['label'] == 'ls -al /')
     hook = w3.get('ceiling_hook') or {}
-    if (rc != 0 or w3['status'] != 'XFAIL'
+    if (rc != 1 or w3['status'] != 'XFAIL'
             or hook.get('issue') != w3_contract['xfail_issue']
             or hook.get('objective_s') != w3_contract['objective']
             or hook.get('baseline_s') != w3_contract['baseline']
             or hook.get('ceiling_s') != w3_contract['ceiling']
-            or hook.get('recorded_real_s') != w3_contract.get('recorded_real_s')):
+            or hook.get('recorded_real_s') != w3_contract.get('recorded_real_s')
+            or sb.get('unallowed_xfail') != [w3_contract['xfail_issue']]):
         bad_count += 1
         print('  FAIL ls -al / between objective and baseline XFAIL hook')
     else:
-        print('  ok   ls -al / objective<real<=baseline: XFAIL (A2-2085)')
+        print('  ok   ls -al / objective<real<=baseline: XFAIL (A2-2085), '
+              'strict rejects without --allow-xfail')
+    # A2-2339: explicitly allowing the exact issue restores strict PASS,
+    # still bounded by baseline (past-baseline FAIL below is unaffected).
+    rc, rows = score(allow_xfail=[w3_contract['xfail_issue']])
+    if rc != 0 or rows.get('p4 ls -al /') != 'XFAIL':
+        bad_count += 1
+        print(f'  FAIL ls -al / allowed XFAIL: rc={rc}, row={rows.get("p4 ls -al /")}')
+    else:
+        print(f'  ok   ls -al / XFAIL allowed by --allow-xfail '
+              f'{w3_contract["xfail_issue"]}: strict PASS')
     # XFAIL must not conceal deterioration beyond the qualified baseline.
     slow[3] = f'real {w3_base + 0.01:.2f}\nuser 0.1\nsys 0.0\n'
     write(timing, ''.join(slow))
@@ -1370,6 +1423,11 @@ def main():
                     help='three-value perf contract JSON '
                          '(default: scripts/perf-contracts.json)')
     ap.add_argument('--strict', action='store_true')
+    ap.add_argument('--allow-xfail', metavar='ISSUE', action='append',
+                    default=[],
+                    help='A2-2339: explicitly allow this XFAIL issue under '
+                         '--strict (repeatable); unlisted XFAIL issues '
+                         'fail the strict gate')
     ap.add_argument('--replay-fixed', action='store_true',
                     help='A2-1980: re-judge the two command-changed checks '
                          '(p2 grep, p2 strings) by host-replaying the fixed '
@@ -1687,6 +1745,9 @@ def main():
     counts = s.counts()
     fails = [r for r in s.rows if r[2] == 'FAIL']
     xfailed = sum(1 for r in lat_rows if r['status'] == 'XFAIL')
+    # A2-2339: strictness is explicit per issue.  Unallowed XFAIL rows
+    # fail --strict; allowed ones are recorded, still bounded by baseline.
+    unallowed_xfail = unallowed_xfail_issues(lat_rows, args.allow_xfail)
 
     lines = []
     lines.append('A2-1928 4-Pillar Wozix OS Dogfood — RC4 scoreboard')
@@ -1704,8 +1765,12 @@ def main():
         lines.append('%s: %d/%d PASS' % (title, p, len(rows)))
         if pillar == 4:
             lines.append('  contract: objective = aspirational target; baseline = last qualified measured;')
-            lines.append('  ceiling = baseline + bounded tolerance (<=25%%); ceiling gates guest_s')
+            lines.append('  ceiling = baseline + bounded tolerance (<=%s%% per contract table); ceiling gates guest_s'
+                         % contracts_doc['max_tolerance_pct'])
             lines.append('  XFAIL only for objective < real <= baseline; past baseline is FAIL')
+            if xfailed:
+                lines.append('  XFAIL under --strict requires --allow-xfail <issue>; '
+                             'unallowed: %s' % (', '.join(unallowed_xfail) or 'none'))
             lines.append('  wraps = W15 window - W15 real (the harness wrapper);'
                          ' est_cmd = wall_s - wraps (independent estimate)' if wrapper is not None
                          else '  wraps = n/a (W15 calibration absent)')
@@ -1756,10 +1821,20 @@ def main():
                    'perf_contract_schema': contracts_doc['schema'],
                    'max_tolerance_pct': contracts_doc['max_tolerance_pct'],
                    'objective_misses': objective_misses,
+                   'allowed_xfail': list(args.allow_xfail or []),
+                   'unallowed_xfail': unallowed_xfail,
                    'mame_boots': 0}, f, indent=1)
     print(text, end='')
 
     bad = sum(counts.get(status, 0) for status in ('FAIL', 'SLOW', 'UNRUN', 'SKIP'))
+    # A2-2339: an XFAIL row is gate-visible under --strict unless its exact
+    # issue was allowed; past-baseline deterioration is already FAIL above,
+    # so --allow-xfail can never excuse it.  Non-strict stays exit 0
+    # (diagnostic mode) but the scoreboard records FAIL/XFAIL verdicts.
+    bad += sum(1 for r in lat_rows
+               if r['status'] == 'XFAIL'
+               and ((r.get('ceiling_hook') or {}).get('issue') or 'unknown')
+               in unallowed_xfail)
     return 1 if (args.strict and bad) else 0
 
 

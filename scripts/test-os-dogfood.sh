@@ -263,7 +263,9 @@ fi
 
 say "== score =="
 STRICT_ARG=()
-((STRICT)) && STRICT_ARG=(--strict)
+# A2-2339: strict fails on XFAIL unless the exact issue is allowed here;
+# past-baseline deterioration still FAILs (allowance cannot conceal it).
+((STRICT)) && STRICT_ARG=(--strict --allow-xfail A2-2085)
 python3 scripts/os-dogfood-score.py --run "$OUT/boot/run" --extract "$OUT/extract" --out "$OUT" "${STRICT_ARG[@]}"
 src=$?
 echo "test-os-dogfood: MAME boots=$MAME_RUNS rc=$src (strict=$STRICT)"
