@@ -46,8 +46,14 @@ static int color_gate_term_ansi(const char *term)
 
 /* Resolve a mode: `tty` is isatty(1), `no_color` is NO_COLOR presence.
  * A2-1569: unused in host test TUs that include this header without a
- * caller; the attribute has no codegen effect. */
-static __attribute__((unused)) int color_gate_on(int mode, int tty, const char *term, int no_color)
+ * caller; the attribute has no codegen effect. cc65 has no __GNUC__ and
+ * rejects __attribute__, so only spell it out for GNUC compilers. */
+#ifdef __GNUC__
+#define COLOR_GATE_UNUSED __attribute__((unused))
+#else
+#define COLOR_GATE_UNUSED
+#endif
+static COLOR_GATE_UNUSED int color_gate_on(int mode, int tty, const char *term, int no_color)
 {
     if (mode == COLOR_NEVER)
         return 0;

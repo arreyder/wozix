@@ -13,15 +13,15 @@
 
 int main(int argc, char *argv[])
 {
-    if (cli_help(argc, argv, CLI_H_PLAIN)) {
-        fprintf(stderr, "usage: nget [-o file] [-v] url\n");
-        return 0;
-    }
     static unsigned char buf[256];
     const char *out = 0;
     int c, fd = 1, n, failed = 0;
     unsigned long total = 0;
     char verbose = 0;
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        fprintf(stderr, "usage: nget [-o file] [-v] url\n");
+        return 0;
+    }
     while ((c = getopt(argc, argv, "o:v")) != -1)
         if (c == 'o')
             out = optarg;

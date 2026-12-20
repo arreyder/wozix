@@ -403,14 +403,14 @@ done:
 
 int main(int argc, char *argv[])
 {
-    if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
-        errs("usage: rgrep [--color[=auto|always|never]] [-EFivcnqlhH] [-e pat] [-f file] [pattern] [file...]\n");
-        return 0;
-    }
     int c, flags = REG_NOSUB, e, i, fd, bad = 0;
     const char *epats[MAX_PATS];
     const char *fpats[4];
     int ne = 0, nf = 0, cmode = COLOR_AUTO, ci;
+    if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
+        errs("usage: rgrep [--color[=auto|always|never]] [-EFivcnqlhH] [-e pat] [-f file] [pattern] [file...]\n");
+        return 0;
+    }
 
     /* A2-1470: pull --color[=...] out before getopt (the SDK getopt
      * has no long options). Removal shifts argv left in place. */
