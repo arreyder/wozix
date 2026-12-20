@@ -1,12 +1,16 @@
-# A2CoGS Slot-6 transport for A2BENCH / a2flash (A2-2201)
+# A2CoGS Slot-6 transport / W5500 host support (A2-2201, extended A2-2250)
 
 Status: **HOST reference + host CLI mode implemented** (`tools/a2cogs_slot6.py`,
-`tools/test-a2cogs_slot6.py`, `tools/a2flash.py --cogs`); the 65C02 guest shim is
-design-only and has not been run on hardware or in MAME. This document corrects
-section 3 of [a2bench-12-fast-flash.md](a2bench-12-fast-flash.md): A2CoGS does
-**not** expose the W5500 as a UDP socket controller. The wire contract below is
-the card's Technical Reference, firmware 1.51 (`docs/hardware/a2cogs/techref.md`
-in the lab root).
+`tools/test-a2cogs_slot6.py`, `tools/a2flash.py --cogs`); A2-2250 adds the pure
+host W5500 SPI/register/socket/MACRAW model (`tools/a2w5500.py`,
+`tools/test-a2w5500.py`) and Slot-6 STATUS/CARDCFG config/probe helpers. Both
+host suites are wired into `scripts/test-trunk-ci.sh --host-only`. The 65C02
+guest shim is design-only and has not been run on hardware or in MAME. This
+document corrects section 3 of
+[a2bench-12-fast-flash.md](a2bench-12-fast-flash.md): A2CoGS does **not** expose
+the W5500 as a UDP socket controller. The wire contract below is the card's
+Technical Reference (`docs/hardware/a2cogs/techref.md` in the lab root): the
+Slot-6 transport is from firmware 1.51 and STATUS/CARDCFG from 1.53.
 
 ## 1. What Slot 6 actually exposes
 
@@ -30,6 +34,12 @@ frame FIFOs (techref chapter 2). In particular:
 - The kernel's `cogs.drv` is a resident LC driver and cannot be linked into
   A2BENCH's resident window (`$8000-$BEFF`, under 100 B spare after the 1.2
   repair). A2BENCH/a2flash need a standalone FIFO shim if Slot-6 is added.
+- On the card, the W5500's hardwired TCP/IP is not used: the RP2350 drives it
+  in MACRAW mode as a plain MAC/PHY and runs lwIP above it (techref chapter 11).
+  A rail dip on a GS reset can clear SHAR and the 16 KB + 16 KB socket-0 buffer
+  split while the hardware filter remains, so the card polls SHAR and
+  re-programs SHAR, the buffer split and MACRAW together. A2-2250's host W5500
+  model tests this exact SPI/MACRAW bring-up and reset recovery.
 
 The probe and recovery rules are also part of the contract (techref chapter 2
 and `os/maux/direct/drv/cogs-abi.md`):
@@ -119,34 +129,70 @@ If/when the guest shim is implemented:
   nonessential resident path or move to a loadable helper; this is a size/ABI
   decision for the guest task, not silently assumed here.
 
-## 4. Host verification in this task
+## 4. Host verification (A2-2201 + A2-2250)
+
+A2-2201 host files:
 
 - `tools/a2cogs_slot6.py` is a pure-stdlib wire codec, probe, command
   encoder/decoder, and deterministic card model (PING/CONNECT/SEND/CLOSE,
   DATA/SEND_ACK/CONNECTED/CLOSED/ERROR, parser resync, socket split at 1024).
-- `tools/test-a2cogs_slot6.py` (19 tests) covers probe rejection of empty/W5100/
+  A2-2250 extends it with techref 1.53 STATUS (`$81`, 9/11/17-byte replies),
+  CARDCFG_SET/GET (`$67/$68`, `$E7/$E8`, 22-byte record), `probe_card()` and
+  `configure_card()` helpers, and card-model request validation.
+- `tools/test-a2cogs_slot6.py` (22 tests) covers probe rejection of empty/W5100/
   changing VERSION, PING caps, frame length limits, CONNECT/SEND/CLOSE wire
-  layouts, FIFO parser recovery, card model events/refusals/soft reset, AF frames
-  through CoGS SEND chunking and DATA segmentation, AF stream garbage/CRC
-  resynchronisation, and the real `tools/a2flash.py --cogs` CLI against a
+  layouts, FIFO parser recovery, card model events/refusals/soft reset, STATUS
+  and CARDCFG encoding/decoding/bounds, card-model malformed request rejection,
+  AF frames through CoGS SEND chunking and DATA segmentation, AF stream garbage/
+  CRC resynchronisation, and the real `tools/a2flash.py --cogs` CLI against a
   scripted TCP Apple: byte-identical images, `--window 8`, `--no-crc` and its
-  refusal fallback, fragmented/coalesced TCP chunks with garbage, short-write
-  exit 1, mute exit 3, no-connection exit 3, `--launch` exit 2, and unit-1 exit 2.
-- `scripts/test-a2flash.sh` runs the new suite alongside the existing UDP host
-  suites. All are HOST-only: 0 MAME, 0 Docker, no `/dev/ttyUSB0`, no flashing.
+  refusal fallback, fragmented/coalesced TCP chunks with garbage, corrupted
+  reply retry, persistent-corruption fail-closed exit 3, short-write exit 1,
+  mute exit 3, no-connection exit 3, `--launch` exit 2, and unit-1 exit 2.
+
+A2-2250 W5500 host files:
+
+- `tools/a2w5500.py` implements the W5500 SPI frame shape
+  (`BSB<<3 | RWB`, big-endian 16-bit address, auto-increment data), validates
+  reserved bits/BSBs/lengths/register spans, and provides a deterministic
+  register/socket/MACRAW device model. It models common and socket register
+  blocks, socket commands and statuses, RX/TX ring buffers and MACRAW length
+  prefixes, MAC/IP validation, 16 KB + 16 KB socket-0 MACRAW configuration,
+  VERSIONR/PHY link probing, connect/send timeout paths, SPI timeout failure,
+  and SHAR/buffer-split/MACRAW recovery after a chip reset behind the RP2350.
+- `tools/test-a2w5500.py` (16 tests) covers SPI header/frame encoding, malformed
+  frame/register/command/buffer/timing negatives, probe absent/wrong-version/
+  timeout/link-down cases, register burst/endianness and read-only VERSIONR,
+  Slot-6 MACRAW configure/readback/match, invalid MAC/IP/buffer-split rejects,
+  reset recovery, TCP socket framing and timeouts, and MACRAW RX/TX framing via
+  both raw registers and helpers, and configured-size TX/RX ring wrapping.
+- `tools/a2benchctl.py` reports the proposed `BR_INFO` capability bit 5 as
+  `CoGS` (`CAP_COGS = 32`) in text and `--json` output; `scripts/test-a2benchctl.py`
+  has a test for it. Guest A2BENCH code and `BR_INFO` emission are unchanged.
+- `scripts/test-trunk-ci.sh --host-only` runs `tools/test-a2w5500.py` and
+  `tools/test-a2cogs_slot6.py` in addition to the existing host suites. All are
+  HOST-only: 0 MAME, 0 Docker, no `/dev/ttyUSB0`, no flashing; loopback TCP is
+  used only by the scripted `a2flash --cogs` tests.
 
 ## 5. Proven / Tested / Trusted / Out of Scope
 
 - **Proven (HOST):** the Slot-6 design matches the 1.51 techref (registers,
-  FIFOs, TCP-only sockets, 2048/1024 limits, probe/resync); the host `--cogs`
-  transport reconstructs images byte-identically and preserves the existing fast
-  and fail-closed semantics; UDP Slot-3 behaviour is untouched.
-- **Tested:** 19 new unit/CLI tests, the existing 10 A2-958 + 16 fast tests, the
-  A2BENCH 1.2 screenemu/realinit gates, and the existing A2BENCH image build and
-  a2flash host suites (see `reports/agent-8/A2-2201.md`).
+  FIFOs, TCP-only sockets, 2048/1024 limits, probe/resync) and the 1.53
+  STATUS/CARDCFG records; the host `--cogs` transport reconstructs images
+  byte-identically and preserves the existing fast and fail-closed semantics;
+  UDP Slot-3 behaviour is untouched; the A2-2250 W5500 model covers SPI frame
+  shape, reserved/malformed frames and commands, register/socket/MACRAW
+  framing, Slot-6 config/probe, timeout paths and SHAR/split/MACRAW recovery.
+- **Tested:** 22 A2CoGS Slot-6 tests (A2-2201 + A2-2250 additions), 16 W5500
+  host tests, `scripts/test-a2benchctl.py` including `CAP_COGS`, the existing 10
+  A2-958 + 16 fast tests, the A2BENCH 1.2 screenemu/realinit gates, and the
+  existing A2BENCH image build and a2flash host suites (see
+  `reports/agent-8/A2-2201.md`).
 - **Trusted:** the Technical Reference is the authority for card behaviour; the
-  card model is a host test double, not silicon. A2-2037/A2-2046/A2-2069 host
-  window/fail-closed results are not re-derived.
-- **Out of Scope:** the 65C02 CoGS guest shim (not implemented; no guest bytes
-  changed), A2BENCH Slot-6 implementation and `BR_INFO` bit 5 in guest code,
-  A2BENCH/a2flash hardware or MAME boots, RP2350/Wi-Fi streaming, and flashing.
+  card and W5500 models are host test doubles, not silicon. A2-2037/A2-2046/
+  A2-2069 host window/fail-closed results are not re-derived.
+- **Out of Scope:** the 65C02 CoGS guest shim and Slot-6 config/probe guest ABI
+  (not implemented; no guest/kernel/SDK bytes changed), A2BENCH Slot-6
+  implementation and `BR_INFO` bit 5 emission in guest code, A2BENCH/a2flash
+  hardware or MAME boots, RP2350/Wi-Fi streaming, W5500 hardwired-socket
+  firmware emulation, and flashing.

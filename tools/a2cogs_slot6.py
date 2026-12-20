@@ -16,6 +16,7 @@ This file is pure stdlib host code: a wire codec, card probe, command
 encoders/decoders, and a deterministic card model used by
 tools/test-a2cogs_slot6.py.  It never opens /dev/ttyUSB0, MAME or Docker.
 """
+import ipaddress
 import struct
 
 # I/O register offsets from docs/hardware/a2cogs/techref.md Chapter 2.
@@ -68,6 +69,8 @@ OP_LINK_OPEN = 0x40
 OP_LINK_FRAME = 0x41
 OP_LINK_CLOSE = 0x42
 OP_LINK_POLL = 0x44
+OP_CARDCFG_SET = 0x67
+OP_CARDCFG_GET = 0x68
 
 EV_CONNECTED = 0x90
 EV_DATA = 0x91
@@ -89,6 +92,8 @@ MAX_HOST_PAYLOAD = 2048
 MAX_DATA_EVENT = 1024
 MAX_SEND_DATA = 2047
 MAX_CARD_PAYLOAD = 16384
+CARDCFG_SIZE = 22
+STATUS_REPLY_SIZES = (9, 11, 17)
 SOCKET_COUNT = 4
 SLOT6_BR_INFO_BIT = 5              # proposed A2BENCH BR_INFO capability bit
 
@@ -239,6 +244,160 @@ def parse_error(payload):
     return {'sock': sock, 'code': code, 'message': payload[3:].decode('ascii', 'replace')}
 
 
+def _ipv4(value, what):
+    if isinstance(value, str):
+        try:
+            return ipaddress.IPv4Address(value).packed
+        except ipaddress.AddressValueError as exc:
+            raise ValueError('invalid %s address: %s' % (what, value)) from exc
+    try:
+        raw = bytes(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('%s must be 4 bytes' % what) from exc
+    if len(raw) != 4:
+        raise ValueError('%s must be 4 bytes' % what)
+    return raw
+
+
+def parse_status(payload):
+    """Decode STATUS ($81) payload of 9, 11 or 17 bytes (techref Ch. 3)."""
+    payload = bytes(payload)
+    if len(payload) not in STATUS_REPLY_SIZES:
+        raise ValueError('STATUS reply must be 9, 11 or 17 bytes')
+    link_state = payload[0]
+    if link_state not in (0, 1, 2):
+        raise ValueError('STATUS link_state must be 0, 1 or 2')
+    rec = {
+        'link_state': link_state,
+        'ip': '.'.join(str(b) for b in payload[1:5]),
+        'rssi_dbm': payload[5] - 256 if payload[5] >= 128 else payload[5],
+        'free_heap_kb': payload[6] | (payload[7] << 8),
+        'active_sockets': payload[8],
+    }
+    if len(payload) >= 11:
+        temp = payload[9] | (payload[10] << 8)
+        rec['temp_c10'] = temp - 65536 if temp >= 32768 else temp
+        if len(payload) >= 13:
+            rec['vsys_mv'] = payload[11] | (payload[12] << 8)
+    if len(payload) == 17:
+        rec['uptime'] = int.from_bytes(payload[13:17], 'little')
+    return rec
+
+
+def encode_cardcfg(ip_mode=0, ip='0.0.0.0', mask='0.0.0.0',
+                   gateway='0.0.0.0', dns1='0.0.0.0', dns2='0.0.0.0',
+                   boot_menu=0):
+    """Encode the 22-byte CARDCFG record (techref CARDCFG_SET/GET)."""
+    if isinstance(ip_mode, bool) or not isinstance(ip_mode, int) or not 0 <= ip_mode <= 255:
+        raise ValueError('ip_mode must be 0..255 (0 DHCP, nonzero static)')
+    if isinstance(boot_menu, bool) or not isinstance(boot_menu, int) or not 0 <= boot_menu <= 255:
+        raise ValueError('boot_menu must be 0..255')
+    rec = (bytes((ip_mode,)) + _ipv4(ip, 'ip') + _ipv4(mask, 'mask') +
+           _ipv4(gateway, 'gateway') + _ipv4(dns1, 'dns1') +
+           _ipv4(dns2, 'dns2') + bytes((boot_menu,)))
+    assert len(rec) == CARDCFG_SIZE
+    return rec
+
+
+def decode_cardcfg(payload):
+    payload = bytes(payload)
+    if len(payload) != CARDCFG_SIZE:
+        raise ValueError('CARDCFG record must be %d bytes' % CARDCFG_SIZE)
+    ip_mode = payload[0]
+    return {
+        'ip_mode': ip_mode,
+        'static': bool(ip_mode),
+        'ip': '.'.join(str(b) for b in payload[1:5]),
+        'mask': '.'.join(str(b) for b in payload[5:9]),
+        'gateway': '.'.join(str(b) for b in payload[9:13]),
+        'dns1': '.'.join(str(b) for b in payload[13:17]),
+        'dns2': '.'.join(str(b) for b in payload[17:21]),
+        'boot_menu': payload[21],
+    }
+
+
+def cardcfg_set_frame(**kwargs):
+    return frame(OP_CARDCFG_SET, encode_cardcfg(**kwargs))
+
+
+def cardcfg_get_frame():
+    return frame(OP_CARDCFG_GET)
+
+
+def parse_result(payload):
+    if len(payload) != 1:
+        raise ValueError('result reply must be 1 byte')
+    return payload[0]
+
+
+def parse_cardcfg_get_reply(payload):
+    if len(payload) != 1 + CARDCFG_SIZE:
+        raise ValueError('CARDCFG_GET reply must be result + %d bytes' % CARDCFG_SIZE)
+    return {'result': payload[0], 'config': decode_cardcfg(payload[1:])}
+
+
+def probe_card(read, card, samples=8):
+    """Register presence probe plus a PING round-trip through the card model."""
+    ok, reason, version = probe_registers(read, samples)
+    out = {'ok': ok, 'reason': reason, 'version': version,
+           'ping': None, 'caps': None}
+    if not ok:
+        return out
+    card.resync()
+    card.write(frame(OP_PING))
+    replies = card.drain_frames()
+    ping_frames = [payload for op, payload in replies if op == reply_op(OP_PING)]
+    if len(ping_frames) != 1:
+        out['ok'] = False
+        out['reason'] = 'PING reply missing or duplicated'
+        return out
+    try:
+        ping = parse_ping(ping_frames[0])
+    except ValueError as exc:
+        out['ok'] = False
+        out['reason'] = 'malformed PING reply: %s' % exc
+        return out
+    out['ping'] = ping
+    out['caps'] = ping['caps']
+    if ping['proto'] != REG_VERSION_4:
+        out['ok'] = False
+        out['reason'] = 'protocol %d is not $%02X' % (ping['proto'], REG_VERSION_4)
+        return out
+    if not ping['caps'] & CAP_NET:
+        out['ok'] = False
+        out['reason'] = 'card does not advertise CAP_NET'
+        return out
+    return out
+
+
+def configure_card(card, samples=8, **kwargs):
+    """SET then GET CARDCFG through the card model; returns decoded record."""
+    payload = encode_cardcfg(**kwargs)
+    card.write(frame(OP_CARDCFG_SET, payload))
+    set_replies = card.drain_frames()
+    for op, reply in set_replies:
+        if op == EV_ERROR:
+            raise ValueError('CARDCFG_SET error: %r' % (reply,))
+    results = [reply for op, reply in set_replies if op == reply_op(OP_CARDCFG_SET)]
+    if len(results) != 1:
+        raise ValueError('CARDCFG_SET reply missing or duplicated')
+    res = parse_result(results[0])
+    if res != 0:
+        raise ValueError('CARDCFG_SET result %d' % res)
+    card.write(frame(OP_CARDCFG_GET))
+    get_replies = card.drain_frames()
+    for op, reply in get_replies:
+        if op == EV_ERROR:
+            raise ValueError('CARDCFG_GET error: %r' % (reply,))
+    gets = [reply for op, reply in get_replies if op == reply_op(OP_CARDCFG_GET)]
+    if len(gets) != 1:
+        raise ValueError('CARDCFG_GET reply missing or duplicated')
+    parsed = parse_cardcfg_get_reply(gets[0])
+    if parsed['result'] != 0:
+        raise ValueError('CARDCFG_GET result %d' % parsed['result'])
+    return parsed['config']
+
+
 def select_transport(slot6_ok, w5100_ok, ssc_ok):
     """A2BENCH capability order: Slot-6 CoGS, else Slot-3 W5100, else SSC."""
     if slot6_ok:
@@ -277,6 +436,14 @@ class CogsCard:
         self.resets = 0
         self.sync = 0
         self.timer_probe_bytes = 0
+        self.cardcfg = encode_cardcfg()
+        self.link_state = 2
+        self.status_ip = '192.0.2.2'
+        self.rssi_dbm = -55
+        self.free_heap_kb = 180
+        self.temp_c10 = 412
+        self.vsys_mv = 4980
+        self.uptime = 1234
 
     # -- card-to-host FIFO -------------------------------------------------
     def _emit(self, op, payload):
@@ -342,6 +509,18 @@ class CogsCard:
         self.timer_probe_bytes += len(data)
         self.parser.extend(data)
 
+    def status_payload(self):
+        ip = _ipv4(self.status_ip, 'status_ip')
+        active = sum(1 for s in self.sockets.values() if s['connected'])
+        rssi = self.rssi_dbm & 0xFF
+        body = (bytes((self.link_state & 0xFF,)) + ip + bytes((rssi,)) +
+                struct.pack('<H', self.free_heap_kb & 0xFFFF) +
+                bytes((active,)) +
+                struct.pack('<h', self.temp_c10) +
+                struct.pack('<H', self.vsys_mv & 0xFFFF) +
+                struct.pack('<I', self.uptime & 0xFFFFFFFF))
+        return body
+
     # -- dispatcher --------------------------------------------------------
     def _dispatch(self, op, payload):
         if op == OP_PING:
@@ -350,6 +529,22 @@ class CogsCard:
                 return
             self._emit(reply_op(OP_PING),
                        bytes((self.fw_major, self.fw_minor, self.proto, self.caps)))
+        elif op == OP_STATUS:
+            if len(payload) != 0:
+                self._emit_error(0xFF, ERR_BAD_FRAME, 'STATUS length')
+                return
+            self._emit(reply_op(OP_STATUS), self.status_payload())
+        elif op == OP_CARDCFG_SET:
+            if len(payload) != CARDCFG_SIZE:
+                self._emit_error(0xFF, ERR_BAD_FRAME, 'CARDCFG length')
+                return
+            self.cardcfg = bytes(payload)
+            self._emit(reply_op(OP_CARDCFG_SET), b'\x00')
+        elif op == OP_CARDCFG_GET:
+            if len(payload) != 0:
+                self._emit_error(0xFF, ERR_BAD_FRAME, 'CARDCFG_GET length')
+                return
+            self._emit(reply_op(OP_CARDCFG_GET), b'\x00' + self.cardcfg)
         elif op == OP_CONNECT:
             self._cmd_connect(payload)
         elif op == OP_SEND:

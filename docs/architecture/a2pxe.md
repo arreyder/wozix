@@ -350,7 +350,9 @@ Apple at a 4 ms round trip, 128 KiB takes 0.09 s at `--window 16` against 0.64 s
 damaged/repeated/stale answers, a silent Apple, the stop-and-wait transfer), `scripts/test-a2flash-fast.py`
 (A2-2037/A2-2046/A2-2069, 16 tests: pipelined windows are byte-identical, loss recovery, the window fallback,
 the no-CRC fallback, fail-closed mute/bad-CRC/short-write cases, and a measured round-trip cut), and
-`tools/test-a2cogs_slot6.py` (A2-2201, Slot-6 CoGS probe/W5500 transport model plus `a2flash.py --cogs`
-AF-over-TCP host tests; see `docs/architecture/a2cogs-slot6-transport.md`). The payload suites on the OS branches
+`tools/test-a2cogs_slot6.py` (A2-2201/A2-2250, Slot-6 CoGS probe, STATUS/CARDCFG config model and
+`a2flash.py --cogs` AF-over-TCP host tests) and `tools/test-a2w5500.py` (A2-2250, pure HOST W5500
+SPI register/socket/MACRAW model and Slot-6 config/probe/reset-recovery tests; see
+`docs/architecture/a2cogs-slot6-transport.md`). The payload suites on the OS branches
 (`os/maux/a2flash/test/a2flash_test.c` on a W65C02 with a model W5100/SmartPort, and `scripts/check-a2flash.py`
 through a2bench onto the simulator's unit 2) remain there. Not tested on hardware or in MAME.
