@@ -65,6 +65,11 @@ ls -an nest > p2-lsan.out
 echo P2 lsan rc=$? >> p2.log
 wc -w < p2-for.out > p2-wcw.out
 echo P2 wcw rc=$? >> p2.log
+# A2-2380: wc -l/-c content coverage (A2-2367 audit: rc-only).
+wc -l p2-for.out > p2-wcl.out
+echo P2 wcl rc=$? >> p2.log
+wc -c p2-for.out > p2-wcc.out
+echo P2 wcc rc=$? >> p2.log
 echo 10 > p2-nums
 echo 2 >> p2-nums
 echo 10 >> p2-nums
