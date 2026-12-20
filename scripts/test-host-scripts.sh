@@ -166,6 +166,8 @@ echo "== host-scripts: a2zm Z-machine v3 host reference (A2-2163) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2zm.py"
 echo "== host-scripts: a2lsm LSM-tree KV host reference (A2-2177) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2lsm.py"
+echo "== host-scripts: a2lsm Go differential oracle (A2-2419) =="
+go test -count=1 ./internal/a2lsm ./cmd/a2lsm-oracle
 echo "== host-scripts: a2tail workstation concurrency tail-latency harness (A2-2185) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2tail.py"
 echo "== host-scripts: a2tail canonical a2-perf-contracts-v1 projection (A2-2203) =="
