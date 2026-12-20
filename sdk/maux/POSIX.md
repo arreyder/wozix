@@ -59,8 +59,16 @@ case-insensitive and at most 15 characters per component, 64 per path
 `getcwd(NULL, n)` allocates (the glibc extension).
 
 **stat/lstat** = GET_FILE_INFO, plus OPEN + GET_EOF + CLOSE for the byte
-size (GET_FILE_INFO has none), so stat briefly uses one of the process's
-8 fds. `st_mode`: S_IFDIR for directories (and 0111), S_IFREG otherwise;
+size of a *file* (GET_FILE_INFO has none), so stat briefly uses one of
+the process's 8 fds. A *subdirectory* needs no open: its `st_size` is
+GET_FILE_INFO's block count (the Minix inode size rounded up to 512-byte
+blocks) and `st_blocks` is that count (A2-2119; a volume directory's
+`st_size` stays 0). That is not the number the legacy ProDOS
+OPEN+GET_EOF path returns for a directory -- that one counts the
+synthesized ProDOS listing blocks (`(entries + 9) / 9`) -- so `ls -ld`
+shows fewer bytes for a directory than before A2-2119 while `du`
+(block-based) is unchanged. `st_mode`: S_IFDIR for directories (and
+0111), S_IFREG otherwise;
 read/write bits from the ProDOS access byte (0444 / 0222, no owner/group
 distinction); 0111 for BIN and SYS files (maux's `test -x` rule).
 `st_mtime` from the ProDOS date (minute resolution, local time, no zone,
