@@ -750,7 +750,45 @@ def main():
             r["status"] = "PASS"
         refuse_sb("forged PASS past ceiling", mutate=_forge_pass_past_ceiling)
 
-        # ---- A2-2400 fail-closed provenance ----------------------------- --
+        # ---- A2-2400/A2-2431 fail-closed provenance --------------------- --
+        stamp_doc = copy.deepcopy(STABLE)
+        stamp_res = HELPER.auto_ratchet(
+            stamp_doc, md([(DU, 100.0)]), qualified=True, apply=True,
+            recorded_utc="2026-12-20T00:00:00Z", recorded_sha="b" * 40)
+        stamp_du = SCORER.find_contract(stamp_doc, DU)
+        ck(stamp_res["applied"] is True
+           and stamp_du["baseline"] == 100.0
+           and stamp_du.get("recorded_utc") == "2026-12-20T00:00:00Z"
+           and stamp_du.get("recorded_sha") == "b" * 40,
+           "batch apply accepts an explicit complete fresh provenance pair")
+        for label, kwargs in [
+            ("utc only", {"recorded_utc": "2026-12-20T00:00:00Z"}),
+            ("sha only", {"recorded_sha": "a" * 40}),
+        ]:
+            half_doc = copy.deepcopy(STABLE)
+            res = HELPER.auto_ratchet(
+                half_doc, md([(DU, 100.0)]), qualified=True, apply=True,
+                **kwargs)
+            ck(res["refused"] is True and res["applied"] is False
+               and half_doc == STABLE
+               and any("recorded_utc and recorded_sha" in e
+                       for e in res["errors"]),
+               "known-bad batch refuses half-supplied provenance unchanged: %s"
+               % label)
+        for label, kwargs in [
+            ("bad utc", {"recorded_utc": "2026-13-01T00:00:00Z",
+                         "recorded_sha": "a" * 40}),
+            ("bad sha", {"recorded_utc": "2026-12-20T00:00:00Z",
+                         "recorded_sha": "deadbeef"}),
+        ]:
+            bad_doc = copy.deepcopy(STABLE)
+            res = HELPER.auto_ratchet(
+                bad_doc, md([(DU, 100.0)]), qualified=True, apply=True,
+                **kwargs)
+            ck(res["refused"] is True and res["applied"] is False
+               and bad_doc == STABLE,
+               "known-bad batch refuses invalid supplied provenance unchanged: %s"
+               % label)
         nobin = tmp / "nobin"
         nobin.mkdir()
         noenv = dict(os.environ)

@@ -309,12 +309,12 @@ pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
                 (Some(real), Some(emu))
                     if real.is_finite() && real > 0.0
                         && emu.is_finite() && emu > 0.0 => {
-                    // A2-2254: recorded EMU evidence may never exceed the
-                    // qualified baseline it justifies (mirrors the Python
-                    // validator in scripts/os-dogfood-score.py).
-                    if emu > c.baseline {
+                    // A2-2254/A2-2431: recorded EMU evidence must equal
+                    // the live qualified baseline it justifies (mirrors the
+                    // Python windows/XFAIL binding in os-dogfood-score.py).
+                    if (emu - c.baseline).abs() > 1e-9 {
                         return Err(format!(
-                            "perf contract {} xfail recorded_emu_s {} exceeds qualified baseline {}",
+                            "perf contract {} xfail recorded_emu_s {} must equal qualified baseline {}",
                             c.name, emu, c.baseline));
                     }
                 }
@@ -324,6 +324,13 @@ pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
             }
         } else if c.recorded_real_s.is_some() || c.recorded_emu_s.is_some() {
             return Err(format!("perf contract {} recorded baseline requires xfail_issue", c.name));
+        }
+        // A2-2343/A2-2431: optional provenance is a complete pair when
+        // present (mirrors Python validate_contract_doc).
+        if c.recorded_utc.is_some() != c.recorded_sha.is_some() {
+            return Err(format!(
+                "perf contract {} recorded_utc and recorded_sha must be present together",
+                c.name));
         }
         // A2-2343: optional provenance must be well-formed when present.
         if let Some(utc) = &c.recorded_utc {
@@ -368,7 +375,9 @@ pub fn find_perf_contract(name: &str) -> Result<PerfContract, String> {
 /// A2-2179: downward-only ratchet helper for ROCK perf contracts.
 /// Returns Ok(None) when apply=false (proposal only); requires qualified=true
 /// and measured strictly below baseline, and refuses any ceiling that would
-/// not move down.  Objective is never changed.
+/// not move down.  Objective is never changed.  A2-2431: an applied result
+/// clears stale recorded_utc/recorded_sha; use `ratchet_perf_contract_stamped`
+/// (or `stamp_contract_provenance`) to attach a fresh pair.
 pub fn ratchet_perf_contract(
     contract: &PerfContract,
     measured: f64,
@@ -418,7 +427,38 @@ pub fn ratchet_perf_contract(
     if !apply {
         return Ok(None);
     }
+    // A2-2431: never carry old qualification provenance across an applied
+    // ratchet.  The stamped helper below attaches a fresh pair.
+    updated.recorded_utc = None;
+    updated.recorded_sha = None;
     Ok(Some(updated))
+}
+
+/// A2-2431: qualified downward ratchet with a fresh provenance pair.
+/// Invalid recorded_utc/recorded_sha fail before any ratchet is returned;
+/// proposal mode validates the pair and returns Ok(None).
+pub fn ratchet_perf_contract_stamped(
+    contract: &PerfContract,
+    measured: f64,
+    qualified: bool,
+    apply: bool,
+    recorded_utc: &str,
+    recorded_sha: &str,
+) -> Result<Option<PerfContract>, String> {
+    if !valid_recorded_utc(recorded_utc) {
+        return Err(format!(
+            "recorded_utc {recorded_utc} is not YYYY-MM-DDTHH:MM:SSZ"));
+    }
+    if !valid_recorded_sha(recorded_sha) {
+        return Err(format!(
+            "recorded_sha {recorded_sha} is not a 40-hex commit sha"));
+    }
+    match ratchet_perf_contract(contract, measured, qualified, apply)? {
+        None => Ok(None),
+        Some(updated) => {
+            stamp_contract_provenance(&updated, recorded_utc, recorded_sha).map(Some)
+        }
+    }
 }
 
 /// Adversarial-case contract lookup (A2-2343: extended beyond len=600).
