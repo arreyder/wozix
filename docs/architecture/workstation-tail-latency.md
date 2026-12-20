@@ -1,8 +1,9 @@
-# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314)
 
-Status: **HOST harness/scenario design only**. No guest, kernel, syscall, ABI,
-or card bytes change; no MAME boot is required. The executable harness is
-`tools/a2tail.py`, its suite is `tools/test-a2tail.py` (36 test methods,
+Status: **HOST harness/scenario design and live/mock measurement only**. No
+guest, kernel, syscall, ABI, or card bytes change; no MAME boot is required.
+The deterministic harness is `tools/a2tail.py`, its suite is
+`tools/test-a2tail.py` (36 test methods,
 wired into `scripts/test-host-scripts.sh` and
 `scripts/test-trunk-ci.sh --host-only`), the original A2-2185 scenario/
 legacy-contract/MAME-ROCK spec is `tests/perf/workstation-tail-latency.json`
@@ -55,8 +56,9 @@ samples of that workload in the window. Throughput is completed samples
 divided by `W` (and bytes or entries divided by `W`). Counts, bytes, entries,
 incomplete-sample count, and per-user interactive sample counts are also
 emitted in `a2-tail-result-v1` JSON. No sockets, HTTP server, guest, MAME,
-or hardware are opened by the harness: both the model and the sample scorer
-are pure offline functions.
+or hardware are opened by `tools/a2tail.py`: both the model and the sample
+scorer are pure offline functions. The separate live/mock host harness is
+described in section 7.
 
 ## 2. Deterministic model / CI mode
 
@@ -351,6 +353,52 @@ A2-2239 wires the same two suites into
 through the full-mode `test-host-scripts.sh` stage). No `SKIP` outcome from
 a required check is counted as `PASS`.
 
+## 7. Live host harness and deterministic mock mode (A2-2267 / A2-2314)
+
+`tools/a2tail-live.py` complements the offline 60 Hz model with a real
+wall-clock host workload and a deterministic self-test mode, using the same
+nearest-rank percentile method and per-workload report shape:
+
+```sh
+python3 -I -B tools/a2tail-live.py --users 2 --ops-per-user 5 --json
+python3 -I -B tools/a2tail-live.py --mock --json
+python3 -I -B tools/a2tail-live.py --mock --users 1 --ops-per-user 3 \
+    --p99-ceiling-s 0 --json
+python3 -I -B tools/test-a2tail-live.py      # 11 live legacy-suite tests
+python3 -I -B scripts/test-tail-latency.py  # 16 A2-2314 mock/schema/error tests
+```
+
+- **Live mode** (default) runs 1..4 interactive-user threads issuing loopback
+  HTTP GETs to a private `ThreadingHTTPServer` on `127.0.0.1` (ephemeral
+  port) while a background thread traverses a temporary fixture tree; it
+  reports wall-clock `interactive`/`http`/`fs` p50/p95/p99/max/mean and
+  throughput plus observed peak inflight concurrency. Live timing values
+  naturally vary; JSON keys/ordering and schema are stable.
+- **Mock mode** (`--mock`) is a pure deterministic self-test fixture: no
+  sockets, threads, wall clock, or temporary files. It emits byte-identical
+  `--json` output for the same arguments, covers 1..4 users and all three
+  workloads, and fails closed on an impossible `--p99-ceiling-s` (for
+  example `0`) or invalid arguments.
+- **JSON schema** `a2-tail-live-result-v1`: sorted `json.dumps` output with
+  `schema`, `mode` (`live`/`mock`), `users`, `ops_per_user`, `fs_ops_total`,
+  `wall_s`, `p99_ceiling_s`, `peak_inflight`, `concurrency_observed`,
+  `expected_counts`, `errors`, `workloads` (each with `count`, `p50_s`,
+  `p95_s`, `p99_s`, `max_s`, `mean_s`, `throughput_ops_s`), `total_samples`,
+  `total_throughput_ops_s`, `pass`, and `failures`. Exit codes are `0` PASS,
+  `1` FAIL (ceiling/error/count/concurrency failures), and `2` clean
+  validation/usage error (`a2tail-live: ...` stderr, no traceback).
+- **Bounds**: `users` 1..4, `ops_per_user` 1..1000, `fs_ops_total` 1..10000,
+  `p99_ceiling_s` finite 0..3600; validation runs before server/temp/thread
+  creation. Live workers are daemon threads with bounded join timeouts and
+  per-operation exceptions recorded in `errors`/`failures` rather than
+  crashing the report.
+- **Tests and wiring**: `tools/test-a2tail-live.py` (A2-2267, 11 tests) and
+  `scripts/test-tail-latency.py` (A2-2314, 16 tests covering percentile
+  math, workload aggregation, schema, byte-identical mock JSON, no-I/O mock
+  purity, live aggregation, and bounded errors) both run in
+  `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
+  The live suite uses loopback `127.0.0.1` only; no guest/MAME/Docker/serial.
+
 ## Proven / Tested / Trusted / Out of Scope
 
 - **Proven (HOST):** deterministic 60 Hz tick model and scenario/contract
@@ -367,7 +415,12 @@ a required check is counted as `PASS`.
   attachment, and `SKIP` never counted as `PASS`; known-good and known-bad
   model/sample self-tests (default and forms) are wired into host-scripts,
   and both default host suites are gated in `scripts/test-trunk-ci.sh
-  --host-only`.
+  --host-only`. A2-2267/A2-2314 add the live loopback HTTP + background FS +
+  1..4-user host harness (`tools/a2tail-live.py`) with stable schema
+  `a2-tail-live-result-v1`, byte-identical deterministic `--mock --json`
+  self-test output, bounded argument validation and error aggregation; both
+  the live suite and the 16-test mock/schema/bounded-error suite are wired
+  into `scripts/test-trunk-ci.sh --host-only` and `scripts/test-host-scripts.sh`.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -386,7 +439,12 @@ a required check is counted as `PASS`.
   pass/fail for every legacy contract, CLI exit codes 0/1/2/3, `--self-test`
   27/27 default and 24/24 forms checks, AST stdlib-only import/no-network
   proof, twice deterministic suites (36 tool tests + 81 canonical host
-  checks), host-scripts and trunk host-only wiring, tmp-guards, diff-check.
+  checks), host-scripts and trunk host-only wiring, tmp-guards, diff-check;
+  live/mock harness tests cover exact nearest-rank values, all 1..4-user
+  workload aggregation/throughput math, byte-identical `--mock --json` and
+  no-I/O mock purity, schema key/type checks, live loopback aggregation,
+  clean exit-2 bounded errors (including NaN/inf/out-of-range), validation
+  before server/temp creation, and injected live op-error reporting.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
@@ -395,6 +453,9 @@ a required check is counted as `PASS`.
   scenario into real evidence. The canonical table uses the existing
   os-dogfood scorer validator/ceiling authority; it does not change
   `scripts/perf-contracts.json`, A2-2195 ratchet helpers, or A2-2193 files.
+  Live host timing is representative only of host loopback/FS scheduler
+  behavior with a deliberately generous 5 s default p99 ceiling; `--mock`
+  values are synthetic deterministic fixtures, not measurements.
 - **Out of Scope:** booting MAME or ROCK in this HOST task; physical
   hardware/serial/network measurements; guest/kernel/ABI changes or
   builds; changing A2-2179's `scripts/os-dogfood-score.py` or
