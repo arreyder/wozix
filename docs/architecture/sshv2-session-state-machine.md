@@ -58,7 +58,12 @@ message numbers, truncated strings, trailing bytes — raises
 `SessionError` and moves the session to `FAILED`. Parsers are strict:
 string lengths are bounded, booleans must be 0/1, and payloads must
 not have trailing bytes except where the protocol leaves opaque
-method-specific / channel-open extra data.
+method-specific / channel-open extra data. Encoders enforce the same
+uint32/boolean/US-ASCII/65535-byte bounds and raise `SessionError` on
+invalid types or lengths instead of leaking `struct`/`Unicode` errors.
+`feed_banner()` requires printable US-ASCII `SSH-2.0-<softwareversion>`
+with a non-empty softwareversion (no hyphen), optional printable comment,
+and at most 255 bytes including CRLF.
 
 ## Bridge
 
