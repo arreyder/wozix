@@ -359,7 +359,7 @@ Design constraints:
   symlink semantics are outside this delta.
 - **Out of Scope:** guest/kernel/VFS/SDK bytes or builds; MAME/Docker/
   hardware/serial; changing existing A2-2170/A2-2068/A2-2112/A2-2142 TNFS
-  tools/tests/docs; TCP TNFS; TELL/MKDIR/RMDIR/UNLINK/CHMOD/RENAME/SIZE/FREE
-  commands beyond what the oracle subset implements;
+  tools/tests/docs; TCP TNFS; SEEKDIR (0x16) beyond the TELLDIR (0x15)
+  cursor query the oracle subset implements;
   passing credentials over untrusted networks; push/PR/tag/fold (branch is
   staged for non-author verify+fold).

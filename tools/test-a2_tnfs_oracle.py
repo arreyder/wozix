@@ -950,6 +950,169 @@ class HygieneTests(unittest.TestCase):
             self.assertNotIn("\x00", path.read_text(encoding="utf-8"))
 
 
+class NewOpsTests(unittest.TestCase):
+    """A2-2387: MKDIR/RMDIR/TELLDIR/UNLINK/CHMOD/RENAME/SIZE/FREE.
+
+    Opcode and payload expectations mirror the pinned tnfsd dispatch
+    tables (dircmd 0x15 TELLDIR, filecmd 0x26 UNLINK / 0x27 CHMOD /
+    0x28 RENAME, devcmd 0x30..0x33 SIZE/FREE/SIZEBYTES/FREEBYTES),
+    verified against the pinned tnfsd binary on loopback.
+    """
+
+    def setUp(self):
+        self.fs = seeded_fs()
+        self.server = t.TnfsOracleServer(self.fs)
+        self.port = self.server.start()
+        self.addCleanup(self.server.stop)
+        self.client = t.TnfsOracleClient("127.0.0.1", self.port,
+                                         timeout=2.0)
+        self.addCleanup(self.client.close)
+        self.client.mount()
+
+    def status_of(self, fn, *args):
+        with self.assertRaises(t.TnfsStatusError) as cm:
+            fn(*args)
+        return cm.exception.status
+
+    def test_pinned_new_opcode_constants(self):
+        self.assertEqual(
+            (t.CMD_MKDIR, t.CMD_RMDIR, t.CMD_TELLDIR, t.CMD_UNLINK,
+             t.CMD_CHMOD, t.CMD_RENAME, t.CMD_SIZE, t.CMD_FREE,
+             t.CMD_SIZEBYTES, t.CMD_FREEBYTES),
+            (0x13, 0x14, 0x15, 0x26, 0x27, 0x28, 0x30, 0x31, 0x32, 0x33))
+        for cmd in (t.CMD_MKDIR, t.CMD_RMDIR, t.CMD_TELLDIR, t.CMD_UNLINK,
+                    t.CMD_CHMOD, t.CMD_RENAME, t.CMD_SIZE, t.CMD_FREE,
+                    t.CMD_SIZEBYTES, t.CMD_FREEBYTES):
+            self.assertIn(cmd, t.SUPPORTED_COMMANDS)
+
+    def test_new_codec_exact_bytes_and_rejections(self):
+        # CHMOD: mode u16le + path\0 (tnfsd masks mode & 0o777 server-side).
+        self.assertEqual(t.encode_chmod_payload(0o600, "/A.TXT"),
+                         struct.pack("<H", 0o600) + b"/A.TXT\x00")
+        self.assertEqual(t.decode_chmod_payload(
+            t.encode_chmod_payload(0o4755, "/A.TXT")),
+            t.ChmodPayload(0o4755, "/A.TXT"))
+        with self.assertRaises(t.TnfsCodecError):
+            t.decode_chmod_payload(struct.pack("<H", 0o600) + b"/A.TXT")
+        with self.assertRaises(t.TnfsCodecError):
+            t.decode_chmod_payload(
+                t.encode_chmod_payload(0o600, "/A.TXT") + b"X")
+        # RENAME: old\0new\0; a single string is a codec error.
+        self.assertEqual(t.encode_rename_payload("/A", "/B"),
+                         b"/A\x00/B\x00")
+        self.assertEqual(t.decode_rename_payload(b"/A\x00/B\x00"),
+                         t.RenamePayload("/A", "/B"))
+        with self.assertRaises(t.TnfsCodecError):
+            t.decode_rename_payload(b"/A\x00")
+        with self.assertRaises(t.TnfsCodecError):
+            t.decode_rename_payload(b"/A\x00/B\x00X")
+        # u64 replies (SIZEBYTES/FREEBYTES) and u32 KiB replies.
+        self.assertEqual(t.encode_u64_reply(0x1122334455667788),
+                         struct.pack("<Q", 0x1122334455667788))
+        self.assertEqual(t.decode_u64_reply(struct.pack("<Q", 42)), 42)
+        with self.assertRaises(t.TnfsCodecError):
+            t.decode_u64_reply(struct.pack("<I", 42))
+        self.assertEqual(t.decode_lseek_reply(struct.pack("<I", 7)), 7)
+
+    def test_mkdir_rmdir_roundtrip_and_errors(self):
+        c = self.client
+        c.mkdir("/NEWDIR")
+        st = c.stat("/NEWDIR")
+        self.assertTrue(st.is_dir)
+        self.assertEqual(st.mode, t.S_IFDIR | 0o755)
+        self.assertEqual(self.status_of(c.mkdir, "/NEWDIR"), t.ERR_EEXIST)
+        self.assertEqual(self.status_of(c.mkdir, "/NOPE/SUB"),
+                         t.ERR_ENOENT)
+        self.assertEqual(self.status_of(c.mkdir, "/HELLO.TXT/SUB"),
+                         t.ERR_ENOTDIR)
+        self.assertEqual(self.status_of(c.rmdir, "/DIR"),
+                         t.ERR_ENOTEMPTY)
+        self.assertEqual(self.status_of(c.rmdir, "/HELLO.TXT"),
+                         t.ERR_ENOTDIR)
+        self.assertEqual(self.status_of(c.rmdir, "/"), t.ERR_EINVAL)
+        self.assertEqual(self.status_of(c.rmdir, "/NOPE"), t.ERR_ENOENT)
+        c.rmdir("/NEWDIR")
+        self.assertEqual(self.status_of(c.stat, "/NEWDIR"), t.ERR_ENOENT)
+
+    def test_unlink_roundtrip_and_errors(self):
+        c = self.client
+        self.assertEqual(self.status_of(c.unlink, "/DIR"), t.ERR_EISDIR)
+        self.assertEqual(self.status_of(c.unlink, "/NOPE"), t.ERR_ENOENT)
+        c.unlink("/HELLO.TXT")
+        self.assertEqual(self.status_of(c.stat, "/HELLO.TXT"),
+                         t.ERR_ENOENT)
+
+    def test_chmod_roundtrip_mask_and_errors(self):
+        c = self.client
+        c.chmod("/HELLO.TXT", 0o600)
+        self.assertEqual(c.stat("/HELLO.TXT").mode, t.S_IFREG | 0o600)
+        # Server masks to permission bits only, like tnfsd (& 0o777).
+        c.chmod("/HELLO.TXT", 0o4755)
+        self.assertEqual(c.stat("/HELLO.TXT").mode & 0o7777, 0o755)
+        self.assertEqual(self.status_of(c.chmod, "/NOPE", 0o600),
+                         t.ERR_ENOENT)
+
+    def test_rename_file_dir_replace_and_errors(self):
+        c = self.client
+        c.rename("/HELLO.TXT", "/RENAMED.TXT")
+        fd = c.open("/RENAMED.TXT")
+        self.assertEqual(c.read_all(fd), b"hello tnfs\n")
+        c.close_file(fd)
+        self.assertEqual(self.status_of(c.stat, "/HELLO.TXT"),
+                         t.ERR_ENOENT)
+        # Renaming a directory moves its whole subtree.
+        c.rename("/DIR", "/MOVED")
+        self.assertEqual(c.read_all(c.open("/MOVED/SUB/DEEP.TXT")),
+                         b"deep")
+        # File onto existing file replaces it (POSIX rename).
+        c.rename("/RENAMED.TXT", "/MOVED/A.TXT")
+        self.assertEqual(c.stat("/MOVED/A.TXT").size, 11)
+        # Type mismatches and bad destinations.
+        self.assertEqual(
+            self.status_of(c.rename, "/MOVED/SUB", "/MOVED/B.TXT"),
+            t.ERR_ENOTDIR)
+        self.assertEqual(
+            self.status_of(c.rename, "/MOVED", "/MOVED/A.TXT"),
+            t.ERR_EINVAL)
+        self.assertEqual(
+            self.status_of(c.rename, "/MOVED/A.TXT", "/MOVED"),
+            t.ERR_EISDIR)
+        self.assertEqual(self.status_of(c.rename, "/NOPE", "/X"),
+                         t.ERR_ENOENT)
+        self.assertEqual(self.status_of(c.rename, "/MOVED/A.TXT",
+                                        "/NOPE/X"), t.ERR_ENOENT)
+        self.assertEqual(self.status_of(c.rename, "/MOVED",
+                                        "/MOVED/SUB/INNER"),
+                         t.ERR_EINVAL)
+        self.assertEqual(self.status_of(c.rename, "/MOVED", "/"),
+                         t.ERR_EINVAL)
+
+    def test_telldir_cursor_and_errors(self):
+        c = self.client
+        h = c.opendir("/DIR")
+        self.assertEqual(c.telldir(h), 0)
+        self.assertEqual(c.readdir(h), ".")
+        self.assertEqual(c.telldir(h), 1)
+        self.assertEqual(c.readdir(h), "..")
+        self.assertEqual(c.telldir(h), 2)
+        self.assertEqual(self.status_of(c.telldir, 9), t.ERR_EBADF)
+        c.closedir(h)
+        self.assertEqual(self.status_of(c.telldir, h), t.ERR_EBADF)
+
+    def test_size_free_capacity_accounting(self):
+        c = self.client
+        total = self.fs.capacity_bytes
+        used = self.fs.used_bytes()
+        self.assertEqual(c.size(by_bytes=True), total)
+        self.assertEqual(c.size(), total >> 10)
+        self.assertEqual(c.free(by_bytes=True), total - used)
+        self.assertEqual(c.free(), (total - used) >> 10)
+        before = c.free(by_bytes=True)
+        c.unlink("/DIR/C.BIN")
+        self.assertEqual(c.free(by_bytes=True), before + 10)
+        self.assertEqual(c.size(by_bytes=True), total)
+
+
 class DeterminismTests(unittest.TestCase):
     def test_vector_replay_twice_identical(self):
         doc = json.loads(VECTORS.read_text(encoding="utf-8"))
