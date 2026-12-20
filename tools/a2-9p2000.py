@@ -12,6 +12,10 @@ Strings are length-prefixed (2 bytes, no NUL). Qids are 13 bytes
 Scope: Tversion/Rversion, Tattach/Rattach, Twalk/Rwalk, Topen/Ropen,
 Tcreate/Rcreate, Tread/Rread, Twrite/Rwrite, Tclunk/Rclunk,
 Tremove/Rremove, Tstat/Rstat, Twstat/Rwstat, Tflush/Rflush, Rerror.
+The codec enforces the 9P2000 message-size ceiling (MAX_MSG) and the
+in-memory server/client enforce negotiated msize limits (MIN_MSIZE..MAX_MSG).
+
+Wozix VFS mapping design: docs/architecture/9p2000-wozix-vfs-mapping.md.
 
 The server is in-memory only (a small directory tree). Transports:
 direct in-process dispatch (loopback) and a loopback-only TCP server
@@ -32,6 +36,7 @@ __all__ = [
     "encode_message", "decode_message", "pack_str", "pack_qid", "pack_stat",
     "InMemoryServer", "LoopbackClient", "serve_tcp_loopback",
     "MESSAGES", "NOTAG", "NOFID", "QTDIR", "QTFILE",
+    "MIN_MSIZE", "MAX_MSG",
 ]
 
 NOTAG = 0xFFFF
@@ -63,6 +68,7 @@ DMMOUNT = 0x10000000
 DMAUTH = 0x08000000
 DMSYMLINK = 0x02000000
 
+MIN_MSIZE = 256
 MAX_MSG = 1 << 20
 
 
@@ -175,6 +181,8 @@ class Message:
 
 def encode_message(type_name: str, tag: int, **kw) -> bytes:
     """Encode a message. Keyword args are per-type (see decode)."""
+    if type_name not in MESSAGES:
+        raise ProtocolError(f"unknown message type {type_name}")
     tid = MESSAGES[type_name]
     p = b""
     u32 = lambda v: struct.pack("<I", v & 0xFFFFFFFF)
@@ -230,6 +238,8 @@ def encode_message(type_name: str, tag: int, **kw) -> bytes:
     else:
         raise ProtocolError(f"unknown message type {type_name}")
     total = 4 + 1 + 2 + len(p)
+    if total > MAX_MSG:
+        raise ProtocolError(f"message size {total} exceeds MAX_MSG {MAX_MSG}")
     return struct.pack("<IBH", total, tid, tag) + p
 
 
@@ -356,6 +366,9 @@ class InMemoryServer:
     """Minimal 9P2000 server over an in-memory tree. Dispatch is pure."""
 
     def __init__(self, msize: int = 65536):
+        if (isinstance(msize, bool) or not isinstance(msize, int)
+                or not MIN_MSIZE <= msize <= MAX_MSG):
+            raise ValueError(f"msize must be between {MIN_MSIZE} and {MAX_MSG}")
         self.msize = msize
         self._next_qpath = 1
         now = int(time.time())
@@ -410,11 +423,20 @@ class InMemoryServer:
             msg = decode_message(raw)
         except ProtocolError:
             return None
+        if len(raw) > self.msize:
+            return encode_message(
+                "Rerror", msg.tag,
+                ename=f"message size {len(raw)} exceeds msize {self.msize}")
         with self._lock:
             try:
-                return self._dispatch(msg)
+                reply = self._dispatch(msg)
             except NinePError as e:
-                return encode_message("Rerror", msg.tag, ename=str(e))
+                reply = encode_message("Rerror", msg.tag, ename=str(e))
+            if len(reply) > self.msize:
+                return encode_message(
+                    "Rerror", msg.tag,
+                    ename=f"reply size {len(reply)} exceeds msize {self.msize}")
+            return reply
 
     def _fid(self, fid: int) -> _Fid:
         f = self.fids.get(fid)
@@ -425,11 +447,15 @@ class InMemoryServer:
     def _dispatch(self, m: Message) -> bytes:
         t, f = m.type_name, m.fields
         if t == "Tversion":
+            # Tversion resets the session: existing fids are invalid afterwards.
+            self.fids.clear()
             ver = f["version"]
             if ver != "9P2000":
                 # No common version: version(5) requires "unknown".
                 return encode_message("Rversion", m.tag, msize=self.msize, version="unknown")
-            self.msize = min(self.msize, f["msize"])
+            if f["msize"] < MIN_MSIZE:
+                raise NinePError(f"msize must be at least {MIN_MSIZE}")
+            self.msize = min(self.msize, f["msize"], MAX_MSG)
             return encode_message("Rversion", m.tag, msize=self.msize, version="9P2000")
         if t == "Tattach":
             if f["fid"] in self.fids:
@@ -453,12 +479,14 @@ class InMemoryServer:
                 blob = b"".join(
                     _Dirent(fo.node.children[n]).pack() for n in names)
                 # Directory reads are offset-based over the packed blob.
-                off, cnt = f["offset"], f["count"]
+                off = f["offset"]
+                cnt = min(f["count"], max(0, self.msize - 11))
                 data = blob[off:off + cnt] if off < len(blob) else b""
                 return encode_message("Rread", m.tag, data=data)
             if (fo.mode & 3) == OWRITE:
                 raise NinePError("permission denied")
-            off, cnt = f["offset"], f["count"]
+            off = f["offset"]
+            cnt = min(f["count"], max(0, self.msize - 11))
             data = bytes(fo.node.data[off:off + cnt])
             return encode_message("Rread", m.tag, data=data)
         if t == "Twrite":
@@ -471,6 +499,8 @@ class InMemoryServer:
                 raise NinePError("permission denied")
             data = f["data"]; off = f["offset"]
             end = off + len(data)
+            if off > 0xFFFFFFFF or end > 0xFFFFFFFF:
+                raise NinePError("file offset out of range")
             if end > len(fo.node.data):
                 fo.node.data.extend(b"\x00" * (end - len(fo.node.data)))
             fo.node.data[off:end] = data
@@ -515,6 +545,8 @@ class InMemoryServer:
     def _walk(self, m: Message) -> bytes:
         f = m.fields
         src = self._fid(f["fid"])
+        if f["newfid"] != f["fid"] and f["newfid"] in self.fids:
+            raise NinePError("fid already in use")
         node = src.node
         qids: list[Qid] = []
         for name in f["wnames"]:
@@ -531,13 +563,12 @@ class InMemoryServer:
             node = child
             qids.append(node.qid)
         if len(qids) == len(f["wnames"]):
-            # Success: clone into newfid.
-            if f["newfid"] != f["fid"]:
-                if f["newfid"] in self.fids:
-                    raise NinePError("fid already in use")
+            # Success: clone into newfid, or update fid when newfid == fid.
+            if f["newfid"] == f["fid"]:
+                src.node = node
+            else:
                 self.fids[f["newfid"]] = _Fid(node)
-        elif f["newfid"] != f["fid"] and len(qids) == 0 and f["wnames"]:
-            pass  # failed walk leaves newfid untouched (not created)
+        # A failed/partial walk leaves both fid and newfid untouched.
         return encode_message("Rwalk", m.tag, wqlids=qids)
 
     def _open(self, m: Message) -> bytes:
@@ -594,6 +625,9 @@ class LoopbackClient:
 
     def __init__(self, server: InMemoryServer | None = None, transport=None,
                  msize: int = 65536):
+        if (isinstance(msize, bool) or not isinstance(msize, int)
+                or not MIN_MSIZE <= msize <= MAX_MSG):
+            raise ValueError(f"msize must be between {MIN_MSIZE} and {MAX_MSG}")
         if transport is None:
             if server is None:
                 raise ValueError("need server or transport")
@@ -605,9 +639,16 @@ class LoopbackClient:
 
     def _call(self, type_name: str, **kw) -> Message:
         tag = self._tag; self._tag = (self._tag + 1) % 0xFFFE + 1
-        reply_raw = self._transport(encode_message(type_name, tag, **kw))
+        raw = encode_message(type_name, tag, **kw)
+        if len(raw) > self.msize:
+            raise ProtocolError(
+                f"message size {len(raw)} exceeds msize {self.msize}")
+        reply_raw = self._transport(raw)
         if reply_raw is None:
             raise NinePError("no reply (bad frame)")
+        if len(reply_raw) > self.msize:
+            raise ProtocolError(
+                f"reply size {len(reply_raw)} exceeds msize {self.msize}")
         m = decode_message(reply_raw)
         if m.tag != tag:
             raise ProtocolError(f"tag mismatch: sent {tag} got {m.tag}")
@@ -616,9 +657,16 @@ class LoopbackClient:
         return m
 
     def version(self) -> tuple[int, str]:
-        m = self._call("Tversion", msize=self.msize, version="9P2000")
-        self.msize = m.fields["msize"]
-        return m.fields["msize"], m.fields["version"]
+        offered = self.msize
+        m = self._call("Tversion", msize=offered, version="9P2000")
+        ver, got = m.fields["version"], m.fields["msize"]
+        if ver != "9P2000":
+            raise NinePError(f"version rejected: {ver}")
+        if not MIN_MSIZE <= got <= min(offered, MAX_MSG):
+            raise ProtocolError(
+                f"server returned invalid msize {got} (offered {offered})")
+        self.msize = got
+        return got, ver
 
     def attach(self, fid: int, uname="none", aname="") -> Qid:
         m = self._call("Tattach", fid=fid, afid=NOFID, uname=uname, aname=aname)
@@ -680,8 +728,8 @@ def _read_exact(sock: socket.socket, n: int) -> bytes:
 def serve_tcp_loopback(server: InMemoryServer, host: str = "127.0.0.1",
                        port: int = 0, ready=None):
     """Serve `server` on a loopback TCP socket until `ready` Event is set
-    via shutdown. Returns (thread, bound_port). Loopback only: refuses
-    non-loopback hosts."""
+    via shutdown. Returns (thread, bound_port, stop_event). Loopback only:
+    refuses non-loopback hosts."""
     import ipaddress
     if not ipaddress.ip_address(host).is_loopback:
         raise ValueError(f"refusing non-loopback host {host!r}")

@@ -1,6 +1,8 @@
-# 9P2000 host codec and in-memory loopback server (A2-2082)
+# 9P2000 host codec and in-memory loopback server (A2-2082, msize + VFS mapping A2-2147)
 
 Status: host-side library only. No guest change, no network beyond loopback.
+The companion Wozix VFS adapter design is
+[9p2000-wozix-vfs-mapping.md](9p2000-wozix-vfs-mapping.md).
 
 ## Why
 
@@ -18,19 +20,31 @@ minimal server a client can be tested against without booting a guest.
     (`type[1] vers[4] path[8]`). Stats use the `size[2]`-prefixed layout
     (size excludes itself), matching Rstat/Twstat on the wire.
   - Messages: version, attach, auth (rejected), walk (incl. `.`/`..` and
-    partial walks), open, create, read, write, clunk, remove, stat,
-    wstat (truncate + mode only), flush, error.
+    partial walks; successful `newfid == fid` updates the fid), open, create,
+    read, write, clunk, remove, stat, wstat (truncate + mode only), flush,
+    error.
+  - Message-size limits: the codec rejects encoded/decoded frames above
+    `MAX_MSG` (1 MiB) and `msize` must be in `MIN_MSIZE=256..MAX_MSG`.
+    `Tversion` negotiates `min(server, client)`; a known version with
+    `msize < 256` returns `Rerror`, unknown versions return `Rversion
+    "unknown"`. The server rejects requests larger than negotiated `msize`
+    with `Rerror`, clamps `Rread` to `msize - 11` bytes of data, and refuses
+    replies that would exceed `msize`; `LoopbackClient` enforces the same
+    negotiated limit in both directions.
   - Server state is a small in-memory tree (`add_file`/`add_dir` seed it).
     Directory reads return packed stats at an offset, like a real 9P server.
   - Transports: direct in-process dispatch, and TCP bound to 127.0.0.1
     only — non-loopback hosts are refused before binding/connecting.
-- `tools/test-a2-9p2000.py` — 22 pure-host tests: codec round-trips for
+- `tools/test-a2-9p2000.py` — 29 pure-host tests: codec round-trips for
   every message family, exact wire layout for Tversion and for the
   qid-bearing messages (Rattach/Rwalk/Ropen/Rcreate/Rstat, built from
-  the spec with `struct.pack` only), bad-frame
-  rejection, walk/`..`/partial-walk, create/write zero-fill, permission
-  errors, stat fields, directory reads, remove, wstat truncate, version
-  negotiation, and a real loopback-TCP round-trip.
+  the spec with `struct.pack` only), bad-frame/truncated/trailing rejection
+  across every message family, malformed-payload and size-ceiling checks,
+  walk/`..`/partial-walk/same-fid semantics, create/write zero-fill,
+  permission errors, stat fields, directory reads, remove, wstat truncate,
+  version negotiation and `Tversion` fid reset, `msize` negotiation,
+  read/write/directory clamping and refusal, and a real loopback-TCP
+  round-trip.
 
 ## Design choices and limits
 
@@ -41,7 +55,13 @@ minimal server a client can be tested against without booting a guest.
   tagged reliably).
 - **Version negotiation is strict.** Only `9P2000` is offered. When there
   is no common version the server replies `unknown`, per `version(5)`;
-  `9P2000.u` extensions (unix ids, etc.) are out of scope.
+  `9P2000.u` extensions (unix ids, etc.) are out of scope. `Tversion` resets
+  the server's fid table.
+- **`msize` is enforced, not advisory.** `MIN_MSIZE` is 256 and `MAX_MSG` is
+  1 MiB; a client offering > `MAX_MSG` is capped by the server's configured
+  limit. Oversized requests get `Rerror` (or are dropped if the frame cannot
+  even be decoded), reads are clamped so `Rread` fits, and clients reject
+  local sends or replies beyond the negotiated size.
 - **No auth, no permissions model.** `Tauth` is refused; attach always
   succeeds. Open-mode access bits are checked only for read-vs-write.
 - **Single tree, single lock.** The server holds one lock per dispatch;
@@ -54,15 +74,18 @@ minimal server a client can be tested against without booting a guest.
 ## How a guest client would use this later
 
 A guest implementation needs the same constants (type ids 100–127, tag
-rules, qid/stat layouts) and the same partial-walk semantics: `Rwalk`
-returns qids for the elements walked; on success the client clones its
-fid to `newfid`. This host library is the reference oracle for such a
-port: feed guest-produced bytes to `decode_message`, and feed
-`encode_message` output to the guest server side in loopback tests.
+rules, qid/stat layouts, qid byte order and msize limits) and the same
+partial-walk semantics: `Rwalk` returns qids for the elements walked; on
+success the client clones its fid to `newfid` (or updates `fid` when they are
+identical). This host library is the reference oracle for such a port: feed
+guest-produced bytes to `decode_message`, and feed `encode_message` output to
+the guest server side in loopback tests. The Wozix VFS operation/qid/stat/
+error mapping is specified separately in
+[9p2000-wozix-vfs-mapping.md](9p2000-wozix-vfs-mapping.md).
 
 ## Evidence
 
-`timeout 60 python3 tools/test-a2-9p2000.py` → `Ran 22 tests ... OK`
-on the A2-2097 fix commit (see the task report for the exact SHA).
+`timeout 60 python3 -I -B tools/test-a2-9p2000.py` → `Ran 29 tests ... OK`
+(A2-2147 extension; the A2-2102 baseline had 24 tests).
 Trusted, not exercised: conformance against a real Plan 9 / u9fs /
 diode9 server or a guest client — no such peer was available host-side.

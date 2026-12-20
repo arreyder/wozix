@@ -146,6 +146,60 @@ class CodecTests(unittest.TestCase):
         # server drops untaggable frames instead of crashing
         self.assertIsNone(p9.InMemoryServer().handle(b"\x01\x02"))
 
+    def test_truncated_and_trailing_all_message_families(self):
+        samples = [
+            ("Tversion", dict(msize=8192, version="9P2000")),
+            ("Rversion", dict(msize=8192, version="9P2000")),
+            ("Tattach", dict(fid=1, uname="u", aname="/")),
+            ("Rattach", dict(qid=p9.Qid(0, 1, 0))),
+            ("Twalk", dict(fid=1, newfid=2, wnames=["a", "b"])),
+            ("Rwalk", dict(wqlids=[p9.Qid(0, 1, 0)])),
+            ("Topen", dict(fid=1, mode=p9.OREAD)),
+            ("Ropen", dict(qid=p9.Qid(0, 1, 0), iounit=0)),
+            ("Tread", dict(fid=1, offset=0, count=10)),
+            ("Rread", dict(data=b"abc")),
+            ("Twrite", dict(fid=1, offset=0, data=b"abc")),
+            ("Rwrite", dict(count=3)),
+            ("Tclunk", dict(fid=1)), ("Rclunk", {}),
+            ("Tstat", dict(fid=1)), ("Rstat", dict(stat=p9.Stat())),
+            ("Rerror", dict(ename="boom")),
+        ]
+        for name, kw in samples:
+            raw = p9.encode_message(name, 7, **kw)
+            self.assertEqual(p9.decode_message(raw).type_name, name)
+            for cut in (0, 1, 4, 6, len(raw) - 1):
+                with self.assertRaises(p9.ProtocolError):
+                    p9.decode_message(raw[:cut])
+            with self.assertRaises(p9.ProtocolError):
+                p9.decode_message(raw + b"x")
+
+    def test_malformed_payloads_and_size_ceiling(self):
+        def frame(tid, payload):
+            return struct.pack("<IBH", 7 + len(payload), tid, 1) + payload
+        with self.assertRaises(p9.ProtocolError):
+            p9.encode_message("NoSuchMessage", 1)
+        with self.assertRaises(p9.ProtocolError):
+            p9.decode_message(frame(99, b""))                  # unknown type id
+        # Tattach string length runs past the payload.
+        with self.assertRaises(p9.ProtocolError):
+            p9.decode_message(frame(104, struct.pack("<IIH", 1, p9.NOFID, 5) + b"ab"))
+        # Rattach qid truncated at 12 of 13 bytes.
+        with self.assertRaises(p9.ProtocolError):
+            p9.decode_message(frame(105, b"\x00" * 12))
+        # Rread count claims more bytes than the frame contains.
+        with self.assertRaises(p9.ProtocolError):
+            p9.decode_message(frame(117, struct.pack("<I", 10)))
+        # Rstat size field runs past the frame.
+        with self.assertRaises(p9.ProtocolError):
+            p9.decode_message(frame(125, struct.pack("<H", 100) + b"\x00" * 3))
+        # Size ceiling applies on encode and decode (MIN_MSIZE is separate).
+        self.assertEqual(p9.MIN_MSIZE, 256)
+        with self.assertRaises(p9.ProtocolError):
+            p9.encode_message("Rread", 1, data=b"x" * p9.MAX_MSG)
+        oversize = struct.pack("<IBH", p9.MAX_MSG + 1, 105, 1) + b"\x00" * (p9.MAX_MSG - 6)
+        with self.assertRaises(p9.ProtocolError):
+            p9.decode_message(oversize)
+
 
 class ServerTests(unittest.TestCase):
     def setUp(self):
@@ -270,6 +324,95 @@ class ServerTests(unittest.TestCase):
         raw = srv.handle(p9.encode_message("Tversion", 1, msize=999999, version="9P2000.u"))
         m = p9.decode_message(raw)
         self.assertEqual(m.fields["version"], "unknown")  # no common version (version(5))
+
+    def test_msize_negotiation_validation_and_version_reset(self):
+        for bad in (0, 255, p9.MAX_MSG + 1, True, "256"):
+            with self.assertRaises(ValueError):
+                p9.InMemoryServer(msize=bad)
+            with self.assertRaises(ValueError):
+                p9.LoopbackClient(p9.InMemoryServer(), msize=bad)
+        srv = p9.InMemoryServer(msize=1024)
+        c = p9.LoopbackClient(srv, msize=512)
+        self.assertEqual(c.version(), (512, "9P2000"))
+        self.assertEqual(srv.msize, 512)
+        srv2 = p9.InMemoryServer(msize=1024)
+        c2 = p9.LoopbackClient(srv2, msize=4096)
+        self.assertEqual(c2.version(), (1024, "9P2000"))  # server caps offer
+        srv3 = p9.InMemoryServer(msize=1024)
+        reply = srv3.handle(p9.encode_message("Tversion", 1, msize=255, version="9P2000"))
+        m = p9.decode_message(reply)
+        self.assertEqual(m.type_name, "Rerror")
+        self.assertIn("msize", m.fields["ename"])
+        # Unknown version remains Rversion "unknown" even with a large offer.
+        m = p9.decode_message(srv3.handle(
+            p9.encode_message("Tversion", 2, msize=p9.MAX_MSG + 1, version="9P2000.u")))
+        self.assertEqual((m.type_name, m.fields["version"]), ("Rversion", "unknown"))
+        # Client rejects a server that answers version "unknown".
+        def bad_version(raw):
+            req = p9.decode_message(raw)
+            return p9.encode_message("Rversion", req.tag, msize=1024, version="unknown")
+        with self.assertRaises(p9.NinePError):
+            p9.LoopbackClient(transport=bad_version).version()
+        # Tversion resets fid state on the server.
+        srv4 = p9.InMemoryServer()
+        c4 = p9.LoopbackClient(srv4)
+        c4.version(); c4.attach(0)
+        c4.version()
+        with self.assertRaises(p9.NinePError):
+            c4.stat(0)
+
+    def test_msize_limits_on_read_write_and_directory(self):
+        data = bytes(range(256)) * 4
+        srv = p9.InMemoryServer(msize=256)
+        srv.add_file("blob", data)
+        d = srv.add_dir("d")
+        for i in range(12):
+            srv.add_file(f"d/f{i}", b"")
+        c = p9.LoopbackClient(srv, msize=512)
+        self.assertEqual(c.version()[0], 256)
+        c.attach(0)
+        c.walk(0, 1, ["blob"]); c.open(1, p9.OREAD)
+        first = c.read(1, 0, 1000)
+        self.assertEqual(len(first), 256 - 11)
+        self.assertEqual(first, data[:256 - 11])
+        self.assertEqual(len(p9.encode_message("Rread", 1, data=first)), 256)
+        self.assertEqual(c.read_all(1, chunk=1000), data)
+        # Directory reads use the same msize clamp.
+        c.walk(0, 2, ["d"]); c.open(2, p9.OREAD)
+        d0 = c.read(2, 0, 1000)
+        self.assertLessEqual(len(d0), 256 - 11)
+        c.clunk(2)
+        # Twrite boundary: max frame is 256 B, overhead 4+1+2+4+8+4 = 23.
+        c.walk(0, 3, ["blob"]); c.open(3, p9.ORDWR)
+        max_write = 256 - 23
+        with self.assertRaises(p9.ProtocolError):
+            c.write(3, 0, b"x" * (max_write + 1))
+        big = p9.encode_message("Twrite", 9, fid=3, offset=0, data=b"x" * (max_write + 1))
+        self.assertEqual(len(big), 257)
+        m = p9.decode_message(srv.handle(big))
+        self.assertEqual(m.type_name, "Rerror")
+        self.assertIn("exceeds msize", m.fields["ename"])
+        self.assertEqual(srv.read_file("blob"), data)
+        self.assertEqual(c.write(3, 0, b"y" * max_write), max_write)
+        self.assertEqual(srv.read_file("blob")[:max_write], b"y" * max_write)
+        # Offsets beyond the Wozix 32-bit range fail closed, not MemoryError.
+        far = p9.encode_message("Twrite", 11, fid=3, offset=1 << 33, data=b"z")
+        m = p9.decode_message(srv.handle(far))
+        self.assertEqual(m.type_name, "Rerror")
+        self.assertIn("offset", m.fields["ename"])
+
+    def test_walk_same_fid_and_newfid_in_use(self):
+        self.c.walk(0, 0, ["dir"])
+        self.assertEqual(self.c.stat(0).name, "dir")
+        q = self.c.walk(0, 0, [".."])
+        self.assertEqual(len(q), 1)
+        self.assertEqual(self.c.stat(0).name, "")
+        self.c.walk(0, 1, ["dir"])
+        with self.assertRaises(p9.NinePError):
+            self.c.walk(0, 1, ["hello.txt"])              # newfid already in use
+        q = self.c.walk(0, 0, ["nope"])
+        self.assertEqual(q, [])                            # failed walk keeps fid
+        self.assertEqual(self.c.stat(0).name, "")
 
 
 class TcpLoopbackTests(unittest.TestCase):
