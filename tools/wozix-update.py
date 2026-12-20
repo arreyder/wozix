@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""wozix-update -- signed release manifests for verified Drive-4 A/B OS updates (A2-2021).
+"""wozix-update -- signed release and signed A/B OTA manifests for Drive-4 (A2-2021/A2-2241).
 
-Stage 1 of the wozix OTA path: everything that can be proven on the HOST
-before a single byte is written to a card.  The guest-side writer
-(``sysupdate``) is out of scope; this tool defines and enforces the
-contract it will consume.
+Everything that can be proven on the HOST before a single byte is written
+to a card.  The guest-side writer (``sysupdate``) is out of scope; this
+tool defines and enforces the host contracts it will consume.
 
     wozix-update.py pack   --image wozix.hdv --commit <40-hex> \
                            --source-date-epoch 1766000000 \
                            [--version 1.0.0] [--signing-key release.pem] \
                            [--out wozix.manifest.json]
+    wozix-update.py pack   --image wozix.hdv --commit <40-hex> \
+                           --source-date-epoch N --slot B --rollback-index 3 \
+                           --signing-key release.pem [--keyring kr.json] [--out slot.json]
     wozix-update.py verify --manifest wozix.manifest.json --image wozix.hdv \
                            [--pubkey release.pub] [--allow-unsigned]
+    wozix-update.py verify --manifest slot.json --image wozix.hdv --slot B \
+                           (--pubkey release.pub | --keyring kr.json) [--bcb bcb.bin]
     wozix-update.py diff   --old old.json --new new.json \
                            [--old-image old.hdv --new-image new.hdv] [--json]
 
@@ -23,13 +27,18 @@ Safety invariants (see docs/architecture/wozix-update-ota.md):
     delta/resumable flash verifiable after every chunk;
   * a signed manifest is verified with Ed25519 (``openssl pkeyutl``);
     verify is fail-closed on a bit flip, a truncated image, a wrong key,
-    a missing chunk, or ``unit: 1``.
+    a missing chunk, or ``unit: 1``;
+  * signed A/B manifest/2 support (``--slot``/``--rollback-index``/
+    ``--keyring``/``--bcb``) delegates signing, schema checks and
+    verification to the canonical ``wozix-sysupdate.py``; manifest/1
+    remains unchanged and has no slot/rollback binding.
 
 Exit: 0 ok, 1 refused or verification failed, 2 usage.
 """
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -53,6 +62,9 @@ TARGET_KEYS = {"unit", "device"}
 IMAGE_KEYS = {"name", "size", "sha256"}
 CHUNK_KEYS = {"index", "offset", "size", "sha256"}
 SIG_KEYS = {"alg", "key_id", "value"}
+AB_SCHEMA = "wozix-sysupdate/manifest/2"
+SLOTS = ("A", "B")
+SYSUPDATE_TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wozix-sysupdate.py")
 
 
 class Fail(Exception):
@@ -69,6 +81,68 @@ def canonical(obj):
 def sign_payload(manifest):
     """The manifest minus its signature, canonicalized."""
     return canonical({k: v for k, v in manifest.items() if k != "signature"})
+
+
+def _load_json_manifest(path):
+    try:
+        with open(path, "rb") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise Fail("cannot read manifest %s: %s" % (path, exc))
+    _need(isinstance(manifest, dict), "manifest must be a JSON object")
+    return manifest
+
+
+def _sysupdate_module():
+    """Load the canonical manifest/2 module without writing bytecode."""
+    if not os.path.isfile(SYSUPDATE_TOOL):
+        raise Fail("canonical manifest/2 tool not found: %s" % SYSUPDATE_TOOL)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("_wozix_sysupdate_validator", SYSUPDATE_TOOL)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception as exc:
+        raise Fail("cannot load canonical manifest/2 tool: %s" % exc)
+    finally:
+        sys.dont_write_bytecode = prev
+
+
+def _run_sysupdate(args):
+    """Delegate canonical manifest/2 crypto/schema work; return raw stdout bytes."""
+    if not os.path.isfile(SYSUPDATE_TOOL):
+        raise Fail("canonical manifest/2 tool not found: %s" % SYSUPDATE_TOOL)
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        proc = subprocess.run([sys.executable, "-B", SYSUPDATE_TOOL] + list(args),
+                              capture_output=True, env=env)
+    except OSError as exc:
+        raise Fail("cannot run canonical manifest/2 tool: %s" % exc)
+    if proc.returncode != 0:
+        detail = (proc.stderr.decode("utf-8", "replace").strip()
+                  or proc.stdout.decode("utf-8", "replace").strip())
+        if detail.startswith("FAIL: "):
+            detail = detail[6:]
+        raise Fail(detail or "manifest/2 tool refused (rc=%d)" % proc.returncode)
+    return proc.stdout
+
+
+def manifest_chunks(manifest):
+    """Validate manifest/1 or manifest/2 and return (chunk_size, image_size, hashes)."""
+    _need(isinstance(manifest, dict), "manifest must be a JSON object")
+    if manifest.get("schema") == AB_SCHEMA:
+        su = _sysupdate_module()
+        try:
+            su.validate_schema(manifest)
+        except su.Fail as exc:
+            raise Fail(str(exc))
+        return manifest["chunk_size"], manifest["image"]["size"], list(manifest["chunks"])
+    validate_manifest(manifest)
+    return (manifest["chunk_size"], manifest["image"]["size"],
+            [c["sha256"] for c in manifest["chunks"]])
 
 
 # --- hashing ---------------------------------------------------------------
@@ -220,10 +294,13 @@ def cmd_pack(args):
         raise Fail("--commit must be a full 40-hex git SHA")
     epoch = args.source_date_epoch
     if epoch is None:
-        env = os.environ.get("SOURCE_DATE_EPOCH")
-        if env is None:
+        env_epoch = os.environ.get("SOURCE_DATE_EPOCH")
+        if env_epoch is None:
             raise Fail("--source-date-epoch (or $SOURCE_DATE_EPOCH) is required")
-        epoch = int(env)
+        try:
+            epoch = int(env_epoch)
+        except ValueError:
+            raise Fail("SOURCE_DATE_EPOCH must be an integer")
     if epoch < 0:
         raise Fail("--source-date-epoch must be non-negative")
     if not os.path.isfile(args.image):
@@ -231,6 +308,35 @@ def cmd_pack(args):
     size = os.path.getsize(args.image)
     if size != IMAGE_SIZE:
         raise Fail("image must be exactly %d bytes, got %d" % (IMAGE_SIZE, size))
+
+    ab_flags = args.slot is not None or args.rollback_index is not None or args.keyring is not None
+    if ab_flags:
+        if args.slot is None or args.rollback_index is None:
+            raise Fail("--slot and --rollback-index are both required for a signed A/B manifest/2")
+        if args.slot not in SLOTS:
+            raise Fail("--slot must be A or B for a signed A/B manifest/2, got %r" % (args.slot,))
+        if isinstance(args.rollback_index, bool) or not 0 <= args.rollback_index < 2**32:
+            raise Fail("--rollback-index must be a u32 for a signed A/B manifest/2")
+        if epoch >= 2**32:
+            raise Fail("--source-date-epoch must be a u32 for a signed A/B manifest/2")
+        if not args.signing_key:
+            raise Fail("signed A/B manifest/2 pack requires --signing-key")
+        if not os.path.isfile(args.signing_key):
+            raise Fail("no such signing key: %s" % args.signing_key)
+        cmd = ["pack", "--image", args.image, "--slot", args.slot,
+               "--commit", args.commit, "--source-date-epoch", str(epoch),
+               "--rollback-index", str(args.rollback_index),
+               "--signing-key", args.signing_key]
+        if args.version:
+            cmd += ["--version", args.version]
+        if args.keyring:
+            cmd += ["--keyring", args.keyring]
+        if args.out:
+            cmd += ["--out", args.out]
+        out = _run_sysupdate(cmd)
+        if not args.out:
+            sys.stdout.buffer.write(out)
+        return 0
 
     manifest = {
         "schema": SCHEMA,
@@ -266,9 +372,31 @@ def cmd_pack(args):
 
 
 def cmd_verify(args):
-    with open(args.manifest, "rb") as fh:
-        manifest = json.load(fh)
+    manifest = _load_json_manifest(args.manifest)
+    if manifest.get("schema") == AB_SCHEMA:
+        if args.allow_unsigned:
+            raise Fail("signed A/B manifest/2 requires a signature; --allow-unsigned is not supported")
+        if args.slot not in SLOTS:
+            raise Fail("manifest/2 verify requires --slot A or B")
+        if bool(args.pubkey) == bool(args.keyring):
+            raise Fail("manifest/2 verify requires exactly one of --pubkey or --keyring")
+        cmd = ["verify", "--manifest", args.manifest, "--image", args.image,
+               "--slot", args.slot]
+        if args.pubkey:
+            cmd += ["--pubkey", args.pubkey]
+        if args.keyring:
+            cmd += ["--keyring", args.keyring]
+        if args.bcb:
+            cmd += ["--bcb", args.bcb]
+        out = _run_sysupdate(cmd).decode("utf-8", "replace").strip()
+        if out.startswith("OK "):
+            out = out[3:]
+        print("verify: OK  ab %s" % out)
+        return 0
+
     validate_manifest(manifest)
+    if args.slot is not None or args.keyring or args.bcb:
+        raise Fail("manifest/1 is not slot-bound; --slot/--keyring/--bcb require a signed A/B manifest/2")
 
     sig = manifest.get("signature")
     if sig:
@@ -329,19 +457,17 @@ def _changed_blocks(old_image, new_image):
 
 
 def cmd_diff(args):
-    with open(args.old, "rb") as fh:
-        old = json.load(fh)
-    with open(args.new, "rb") as fh:
-        new = json.load(fh)
-    validate_manifest(old)
-    validate_manifest(new)
-    if old["chunk_size"] != new["chunk_size"] or old["image"]["size"] != new["image"]["size"]:
+    old = _load_json_manifest(args.old)
+    new = _load_json_manifest(args.new)
+    old_cs, old_size, old_chunks = manifest_chunks(old)
+    new_cs, new_size, new_chunks = manifest_chunks(new)
+    if old_cs != new_cs or old_size != new_size or len(old_chunks) != len(new_chunks):
         raise Fail("manifests describe different image geometry")
 
-    changed = [c["index"] for c, d in zip(old["chunks"], new["chunks"]) if c["sha256"] != d["sha256"]]
+    changed = [i for i, (a, b) in enumerate(zip(old_chunks, new_chunks)) if a != b]
     result = {
-        "chunk_size": new["chunk_size"],
-        "total_chunks": len(new["chunks"]),
+        "chunk_size": new_cs,
+        "total_chunks": len(new_chunks),
         "changed_chunks": len(changed),
         "changed_chunk_indices": changed,
         "full_blocks": FULL_BLOCKS,
@@ -353,7 +479,7 @@ def cmd_diff(args):
         for path, tag in ((args.old_image, "old"), (args.new_image, "new")):
             if not os.path.isfile(path):
                 raise Fail("no such image: %s" % path)
-            if os.path.getsize(path) != new["image"]["size"]:
+            if os.path.getsize(path) != new_size:
                 raise Fail("%s image size differs from the manifest" % tag)
         count, ranges, first = _changed_blocks(args.old_image, args.new_image)
         result.update({"changed_blocks": count, "changed_block_ranges": ranges[:32],
@@ -386,6 +512,11 @@ def main(argv=None):
     pk.add_argument("--unit", type=int, default=TARGET_UNIT)
     pk.add_argument("--signing-key", default=None)
     pk.add_argument("--out", default=None)
+    pk.add_argument("--slot", default=None, help="A or B: emit signed A/B manifest/2")
+    pk.add_argument("--rollback-index", type=int, default=None,
+                    help="anti-rollback index for signed A/B manifest/2")
+    pk.add_argument("--keyring", default=None,
+                    help="host keyring trust policy for signed A/B manifest/2")
     pk.set_defaults(func=cmd_pack)
 
     vf = sub.add_parser("verify", help="fail-closed verification of manifest + image")
@@ -393,6 +524,11 @@ def main(argv=None):
     vf.add_argument("--image", required=True)
     vf.add_argument("--pubkey", default=None)
     vf.add_argument("--allow-unsigned", action="store_true")
+    vf.add_argument("--slot", default=None, help="A or B: verify signed A/B manifest/2")
+    vf.add_argument("--keyring", default=None,
+                    help="host keyring trust policy for signed A/B manifest/2")
+    vf.add_argument("--bcb", default=None,
+                    help="BCB file for manifest/2 active-slot and rollback rules")
     vf.set_defaults(func=cmd_verify)
 
     df = sub.add_parser("diff", help="changed 64-KiB chunks and (with images) 512-B blocks")
