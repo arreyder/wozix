@@ -208,6 +208,19 @@ def _validate_args(a):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or \
                 not math.isfinite(value) or value < 0:
             return "invalid %s %r (must be finite and >= 0)" % (name, value)
+    bind = getattr(a, "bind", None)
+    if bind is not None:
+        try:
+            ip = ipaddress.ip_address(bind)
+        except (ValueError, TypeError):
+            return "invalid --bind %r (expected a private/loopback/link-local IP literal)" % (bind,)
+        if not (ip.is_private or ip.is_loopback or ip.is_link_local):
+            return "invalid --bind %r (expected a private/loopback/link-local IP literal)" % (bind,)
+    exit_command = getattr(a, "exit_command", None)
+    if exit_command is not None and (
+            not isinstance(exit_command, str) or len(exit_command) > 255 or
+            any(not 0x20 <= ord(c) <= 0x7E for c in exit_command)):
+        return "invalid --exit-command %r (printable ASCII, max 255 chars)" % (exit_command,)
     return None
 
 
@@ -237,7 +250,8 @@ def main(argv=None):
 
     def say(msg):
         try:
-            write_all(out_fd, ("a2sshgw: " + msg + "\r\n").encode())
+            write_all(out_fd, ("a2sshgw: " + msg + "\r\n").encode(
+                errors="backslashreplace"))
         except OSError:
             pass
 
