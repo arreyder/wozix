@@ -89,7 +89,8 @@ active/booted slots, monotonic `min_rollback`, per-slot
 state/tries/rollback_index/SHA-256, CRC32) is defined in
 wozix-sysupdate-ab.md section 3 and owned by `wozix-sysupdate.py`
 (`bcb-init/show/stage/boot/commit`, passed through unchanged by
-this wrapper).
+this wrapper; the mutating commands accept `--dry-run` for rollback-safe
+previews that leave the BCB file untouched).
 
 1. **Stage** into the inactive slot only; BCB marks it `pending`
    with 3 tries.

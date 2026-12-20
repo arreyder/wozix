@@ -141,6 +141,14 @@ accepts optional `--keyring` to require an `active` signing key; `verify` and
 `bcb-stage` accept exactly one of `--pubkey` or `--keyring`. Its only
 dependencies are Python 3 and `openssl` (pkeyutl `-rawin`).
 
+The mutating BCB commands (`bcb-init`, `bcb-stage`, `bcb-boot`,
+`bcb-commit`) accept `--dry-run`: they perform the same schema/signature/
+slot/rollback-validation work, compute the resulting `bcb_view`, and never
+create or modify the BCB file. Dry-run JSON results add `dry_run: true` and
+`bcb_written: false`; text output is prefixed `dry-run` and notes the BCB
+was left unchanged (or not written for `bcb-init`). Read-only commands
+(`bcb-show`, `bcb-validate`, `verify`) reject `--dry-run` as a usage error.
+
 Every command accepts `--json`. `bcb-show` and `keyring-show` always emit
 their JSON views; the other commands emit one compact canonical
 `wozix-sysupdate/result/1` object on success (`command`, `ok`, and
@@ -169,7 +177,11 @@ gate, rotation and CLI fail-closed errors, plus (A2-2270) `--json` results
 for the CLI surface, tampered payload/signature rejection with no JSON on
 failure, the distinct downgrade/rollback guard through `verify --bcb` and
 `bcb-stage`, `bcb-validate` metadata invariants, strict BCB reserved-byte
-checks, and the committed golden BCB snapshots.
+checks, and the committed golden BCB snapshots. A2-2329 adds `--dry-run`
+coverage for init/stage/boot/commit previews without file mutation,
+idempotent boot previews, tampered signature/hash and active-slot/
+rollback-floor refusals that leave the BCB byte-identical, and usage guards
+on read-only commands.
 
 ## 7. Out of scope / next steps
 
