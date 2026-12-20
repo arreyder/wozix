@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Self-tests for tools/a2tail.py (A2-2185).
+"""Self-tests for tools/a2tail.py (A2-2185/A2-2203).
 
 Covers schema/contract validation, deterministic 60 Hz simulation,
 three-value objective/baseline/ceiling & throughput-floor gating, known-good
 and known-bad models, MAME/ROCK samples ingestion, SKIP != PASS, and CLI
-exit codes.  Runs offline with stdlib only.
+exit codes.  A2-2203 adds canonical ``a2-perf-contracts-v1`` latency
+projection coverage (p50/p95/p99 across interactive/HTTP/FS x 1..4 users),
+validated through the ``scripts/os-dogfood-score.py`` contract validator.
+Runs offline with stdlib only.
 """
 import ast
 import copy
@@ -23,6 +26,7 @@ import a2tail  # noqa: E402
 TOOL_PATH = TOOLS / "a2tail.py"
 TOOL = str(TOOL_PATH)
 SCENARIO_PATH = ROOT / "tests" / "perf" / "workstation-tail-latency.json"
+CANONICAL_PATH = ROOT / "tests" / "perf" / "workstation-tail-contracts.json"
 SCENARIO = json.loads(SCENARIO_PATH.read_text(encoding="utf-8"))
 
 
@@ -90,6 +94,8 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(v["name"], "workstation-concurrency-tail-v1")
         self.assertEqual(v["users"], [1, 2, 3, 4])
         self.assertEqual(len(v["contracts"]), 23)
+        self.assertEqual(len(v["canonical_contracts"]), 36)
+        self.assertEqual(v["canonical_schema"], "a2-perf-contracts-v1")
         self.assertEqual(SCENARIO["mame_rock"]["required"], True)
         self.assertEqual(SCENARIO["mame_rock"]["samples_schema"],
                          a2tail.SAMPLES_SCHEMA)
@@ -130,6 +136,56 @@ class ScenarioTests(unittest.TestCase):
             bad.write_text("{not json", encoding="utf-8")
             with self.assertRaisesRegex(a2tail.TailError, "cannot parse"):
                 a2tail.load_scenario(bad)
+
+
+class CanonicalContractTests(unittest.TestCase):
+    def test_shipped_canonical_contracts_reuse_os_dogfood_schema(self):
+        doc = json.loads(CANONICAL_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema"], "a2-perf-contracts-v1")
+        self.assertEqual(doc["max_tolerance_pct"], 25.0)
+        contracts = a2tail.validate_canonical_contracts(doc)
+        self.assertEqual(len(contracts), 36)
+        scorer = a2tail._load_canonical_scorer()
+        self.assertEqual(scorer.validate_contract_doc(doc), [])
+        combos = set()
+        for c in contracts:
+            self.assertEqual(c.kind, "rock-perf-guardrail")
+            self.assertEqual(c.unit, "cycles")
+            self.assertTrue(c.name.startswith("rock:"))
+            self.assertEqual(c.direction, "lower")
+            self.assertTrue(c.qualified)
+            self.assertIsNone(c.xfail_issue)
+            self.assertLess(c.objective, c.baseline)
+            self.assertLess(c.baseline, c.bound)
+            self.assertEqual(c.bound,
+                             scorer.compute_ceiling(c.baseline,
+                                                    c.tolerance_pct, "cycles"))
+            combos.add((c.workload, c.metric, c.users))
+        self.assertEqual(len(combos), 36)
+        self.assertEqual({w for w, _, _ in combos}, {"interactive", "http", "fs"})
+        self.assertEqual({m for _, m, _ in combos}, {"p50_s", "p95_s", "p99_s"})
+        self.assertEqual({u for _, _, u in combos}, {1, 2, 3, 4})
+
+    def test_canonical_gate_catches_http_p50_regression_legacy_misses(self):
+        sim = a2tail.simulate_scenario(SCENARIO)
+        bad = build_samples(SCENARIO, sim)
+        for run in bad["runs"]:
+            for rec in run["samples"]:
+                if rec["workload"] == "http":
+                    rec["latency_s"] = 0.2
+        result = a2tail.evaluate_samples(SCENARIO, bad)
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertGreater(result["canonical_counts"]["FAIL"], 0)
+        for run in result["runs"]:
+            # Legacy A2-2185 latency/throughput contracts all still pass: only
+            # the canonical p50/p95/p99 projection sees the HTTP p50 miss.
+            self.assertTrue(all(row["status"] == "PASS"
+                                for row in run["contracts"]))
+        failed = [row for run in result["runs"]
+                  for row in run["canonical_contracts"]
+                  if row["status"] == "FAIL"]
+        self.assertTrue(any(row["metric"] == "p50_s" for row in failed))
+        self.assertTrue(any("enforced ceiling" in row["reason"] for row in failed))
 
 
 class ContractTests(unittest.TestCase):
@@ -476,6 +532,8 @@ class CliTests(unittest.TestCase):
         doc = json.loads(p.stdout)
         self.assertTrue(doc["valid"])
         self.assertEqual(doc["contracts"], 23)
+        self.assertEqual(doc["canonical_contracts"], 36)
+        self.assertEqual(doc["canonical_schema"], "a2-perf-contracts-v1")
         self.assertTrue(doc["mame_rock_required"])
         p = run_cli("--self-test")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -583,8 +641,8 @@ class HygieneTests(unittest.TestCase):
                 if node.module:
                     imports.add(node.module.split(".")[0])
         self.assertEqual(imports, {
-            "__future__", "argparse", "json", "math", "random", "sys",
-            "collections", "dataclasses", "pathlib", "typing",
+            "__future__", "argparse", "importlib", "json", "math", "random",
+            "sys", "collections", "dataclasses", "pathlib", "typing",
         })
         for forbidden in ("socket", "ssl", "urllib", "http", "subprocess",
                           "hashlib", "hmac", "ctypes"):
