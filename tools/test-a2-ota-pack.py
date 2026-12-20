@@ -58,17 +58,25 @@ def main():
         check("keygen", rc == 0, err)
         rc, _, err = run(["keygen", "--out-key", akey, "--out-pub", apub])
         check("keygen-attacker", rc == 0, err)
+        kr = os.path.join(d, "keyring.json")
+        rc, out, err = run(["keyring-init", "--pubkey", pub, "--out", kr])
+        check("keyring-init passthrough", rc == 0 and os.path.isfile(kr), err or out)
+        rc, out, err = run(["keyring-show", "--keyring", kr])
+        check("keyring-show passthrough", rc == 0 and "active" in out, err or out)
 
         man = os.path.join(d, "m.json")
         bundle = os.path.join(d, "bundle")
-        rc, out, err = run(pack_args(img, "B", key, man) + ["--bundle-dir", bundle])
+        rc, out, err = run(pack_args(img, "B", key, man) + ["--keyring", kr,
+                                                              "--bundle-dir", bundle])
         check("pack+bundle", rc == 0 and os.path.isfile(os.path.join(bundle, "manifest.json"))
               and os.path.isfile(os.path.join(bundle, "image.hdv")), err or out)
         rc, out, err = run(["verify", "--bundle-dir", bundle, "--slot", "B", "--pubkey", pub])
         check("verify bundle ok", rc == 0, err or out)
+        rc, out, err = run(["verify", "--bundle-dir", bundle, "--slot", "B", "--keyring", kr])
+        check("verify bundle with keyring", rc == 0, err or out)
         # deterministic re-pack
         man2 = os.path.join(d, "m2.json")
-        rc, _, err = run(pack_args(img, "B", key, man2))
+        rc, _, err = run(pack_args(img, "B", key, man2) + ["--keyring", kr])
         check("re-pack byte-identical", rc == 0 and
               open(man, "rb").read() == open(man2, "rb").read(), err)
 

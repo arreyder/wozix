@@ -3,7 +3,10 @@
 Status: **design + HOST reference tool**. No guest code exists yet. The guest
 `sysupdate` writer and boot selector must byte-match the contract below. The
 HOST tool `tools/wozix-sysupdate.py` is the executable reference. The tests are
-in `scripts/test-wozix-sysupdate.sh` (39 deterministic checks).
+in `scripts/test-wozix-sysupdate.sh` (39 deterministic checks) and
+`tools/test-wozix-sysupdate.py` (unit suite). Host-side signing key rotation,
+revocation and trust-policy keyrings are specified in
+[wozix-ota-key-rotation.md](wozix-ota-key-rotation.md) (A2-2141).
 
 This design builds on the A2-2021 single-image manifest (`wozix-update/manifest/1`,
 branch `feat/a2-2021-wozix-update-manifest`, not yet on `main`). It adds **slot
@@ -43,11 +46,15 @@ signature {alg: "ed25519", key_id: sha256(pubkey SPKI DER), value: base64(64 B)}
 **Signature scheme:** Ed25519 signs `canonical(manifest minus "signature")`.
 Ed25519 is deterministic, so a re-pack produces identical bytes. The signature
 covers `target.slot`, `rollback_index` and every chunk digest. Re-targeting or
-editing a signed manifest therefore breaks the signature.
+editing a signed manifest therefore breaks the signature. `key_id` is
+`sha256(public key SPKI DER)`; the trusted key is supplied either as one
+`--pubkey` file or as a host keyring (`wozix-sysupdate/keyring/1`, see the
+key-rotation design).
 
 **Verify order (fail-closed):**
 1. Schema check.
-2. `key_id` matches the trusted key.
+2. `key_id` matches the trusted key (a `--pubkey` file, or a keyring entry
+   that is `active` or `retired`; unknown and `revoked` entries refuse).
 3. Ed25519 signature check.
 4. Slot binding: the manifest's slot equals the write target.
 5. (With a BCB) not the active slot, and `rollback_index` ≥ `min_rollback`.
@@ -100,8 +107,10 @@ prove good. Otherwise it enters recovery.
 ## 5. Trust boundary
 
 - **Trusted:**
-  - The Ed25519 release public key, baked into the guest at build time. Key
-    custody and rotation are owner policy.
+  - The Ed25519 release public key, baked into the guest at build time. Host
+    key custody, rotation and revocation policy use the reference keyring in
+    [wozix-ota-key-rotation.md](wozix-ota-key-rotation.md); embedding the
+    keyring and its lifecycle into guest firmware remains future work.
   - The BCB's integrity is assumed, not authenticated: CRC32 catches corruption
     but not a malicious edit.
   - The `boot_select` code and the active slot's kernel.
@@ -115,10 +124,13 @@ prove good. Otherwise it enters recovery.
 
 ## 6. HOST tool
 
-`tools/wozix-sysupdate.py` provides these commands: `keygen`, `pack`, `verify`
-(`--bcb` turns on the rollback and active-slot rules), `bcb-init`, `bcb-show`,
-`bcb-stage`, `bcb-boot` and `bcb-commit`. Its only dependencies are Python 3
-and `openssl` (pkeyutl `-rawin`).
+`tools/wozix-sysupdate.py` provides these commands: `keygen`, `keyring-init`,
+`keyring-add`, `keyring-rotate`, `keyring-revoke`, `keyring-show`, `pack`,
+`verify` (`--bcb` turns on the rollback and active-slot rules), `bcb-init`,
+`bcb-show`, `bcb-stage`, `bcb-boot` and `bcb-commit`. `pack` accepts optional
+`--keyring` to require an `active` signing key; `verify` and `bcb-stage`
+accept exactly one of `--pubkey` or `--keyring`. Its only dependencies are
+Python 3 and `openssl` (pkeyutl `-rawin`).
 
 Exit codes: 0 ok, 1 refused, 2 usage.
 
@@ -133,11 +145,17 @@ It covers:
 - the A/B lifecycle: stage, boot, fallback after tries run out, commit, the
   rollback refusal and the active-slot refusal.
 
+`tools/test-wozix-sysupdate.py` also covers the keyring schema, canonical
+keyring output, active/retired/revoked verification, the active-key `pack`
+gate, rotation and CLI fail-closed errors.
+
 ## 7. Out of scope / next steps
 
 - Guest `sysupdate` writer and boot stub (65C02), including streaming SHA-256
   on the guest.
 - Mapping slots and the BCB to physical units.
-- Key rotation and revocation lists.
+- Guest-side keyring embedding and network revocation distribution (host-side
+  keyring rotation/revocation is specified in
+  [wozix-ota-key-rotation.md](wozix-ota-key-rotation.md)).
 - A delta flash that reuses A2-2021 `diff` chunk sets.
 - Merging the A2-2021 `manifest/1` tool with this one.

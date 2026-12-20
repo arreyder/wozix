@@ -348,5 +348,297 @@ class Ed25519Tests(unittest.TestCase):
         self.assertIn("signature invalid", str(cm.exception))
 
 
+class KeyringSchemaTests(unittest.TestCase):
+    @staticmethod
+    def rec(seed=1, status="active"):
+        der = su.ED25519_SPKI_PREFIX + bytes([seed & 0xFF]) * 32
+        return {"key_id": hashlib.sha256(der).hexdigest(),
+                "pubkey": base64.b64encode(der).decode("ascii"),
+                "status": status}
+
+    def kr(self, *records):
+        return {"schema": su.KEYRING_SCHEMA, "product": su.PRODUCT,
+                "keys": list(records)}
+
+    def assertBad(self, kr, frag):
+        with self.assertRaises(su.Fail) as cm:
+            su.validate_keyring(kr)
+        self.assertIn(frag, str(cm.exception))
+
+    def test_valid_and_canonical_write_is_deterministic(self):
+        a, b = self.rec(1), self.rec(2, "retired")
+        kr = self.kr(a, b)
+        su.validate_keyring(kr)
+        self.assertEqual(su.keyring_find(kr, a["key_id"]), a)
+        self.assertIsNone(su.keyring_find(kr, "0" * 64))
+        with tempfile.TemporaryDirectory() as d:
+            p1, p2 = os.path.join(d, "k1.json"), os.path.join(d, "k2.json")
+            su.write_keyring(p1, self.kr(b, a))
+            su.write_keyring(p2, self.kr(a, b))
+            with open(p1, "rb") as f1, open(p2, "rb") as f2:
+                raw1, raw2 = f1.read(), f2.read()
+            self.assertEqual(raw1, raw2)
+            loaded = su.load_keyring(p1)
+            self.assertEqual(su.canonical(loaded) + b"\n", raw1)
+            view = su.keyring_view(loaded)
+            self.assertEqual([(x["key_id"], x["status"]) for x in view["keys"]],
+                             sorted([(a["key_id"], "active"),
+                                     (b["key_id"], "retired")]))
+
+    def test_closed_schema_top_and_key_fields(self):
+        kr = self.kr(self.rec())
+        kr["extra"] = 1
+        self.assertBad(kr, "unknown keys")
+        kr = self.kr(self.rec())
+        del kr["product"]
+        self.assertBad(kr, "missing keys")
+        kr = self.kr(self.rec())
+        kr["keys"][0]["extra"] = 1
+        self.assertBad(kr, "unknown keys")
+        kr = self.kr(self.rec())
+        del kr["keys"][0]["status"]
+        self.assertBad(kr, "missing keys")
+
+    def test_schema_product_and_nonempty_keys(self):
+        kr = self.kr(self.rec()); kr["schema"] = "wozix-sysupdate/keyring/2"
+        self.assertBad(kr, "schema/product mismatch")
+        kr = self.kr(self.rec()); kr["product"] = "other"
+        self.assertBad(kr, "schema/product mismatch")
+        self.assertBad(self.kr(), "non-empty list")
+        kr = self.kr(self.rec()); kr["keys"] = "nope"
+        self.assertBad(kr, "non-empty list")
+
+    def test_duplicate_key_id_and_bad_status(self):
+        a = self.rec()
+        self.assertBad(self.kr(a, copy.deepcopy(a)), "duplicate key_id")
+        self.assertBad(self.kr(self.rec(status="enabled")), "status must be")
+
+    def test_bad_key_id_pubkey_and_der(self):
+        kr = self.kr(self.rec()); kr["keys"][0]["key_id"] = "AB" * 32
+        self.assertBad(kr, "key_id must be 64 lowercase hex")
+        kr = self.kr(self.rec()); kr["keys"][0]["pubkey"] = "!!!"
+        self.assertBad(kr, "not valid base64")
+        kr = self.kr(self.rec()); kr["keys"][0]["pubkey"] = "AAAA"
+        self.assertBad(kr, "not an Ed25519 SPKI key")
+        kr = self.kr(self.rec())
+        bad_der = b"X" * len(su.ED25519_SPKI_PREFIX) + bytes(32)
+        kr["keys"][0]["pubkey"] = base64.b64encode(bad_der).decode("ascii")
+        kr["keys"][0]["key_id"] = hashlib.sha256(bad_der).hexdigest()
+        self.assertBad(kr, "not an Ed25519 SPKI key")
+        kr = self.kr(self.rec()); kr["keys"][0]["key_id"] = "0" * 64
+        self.assertBad(kr, "key_id does not equal")
+
+    def test_bad_json_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "k.json")
+            with open(p, "wb") as fh:
+                fh.write(b"not json")
+            with self.assertRaises(su.Fail) as cm:
+                su.load_keyring(p)
+            self.assertIn("not valid JSON", str(cm.exception))
+
+
+@unittest.skipUnless(OPENSSL, "openssl not available")
+class KeyringEd25519Tests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.d = self._td.name
+        self.rel, self.rel_pub = mkkey("release-seed", os.path.join(self.d, "rel.pem"))
+        self.next, self.next_pub = mkkey("next-seed", os.path.join(self.d, "next.pem"))
+        self.other, self.other_pub = mkkey("other-seed", os.path.join(self.d, "other.pem"))
+        self.img = os.path.join(self.d, "img.hdv")
+        chunk = hashlib.sha256(b"keyring-test-chunk").digest() * 2048
+        with open(self.img, "wb") as fh:
+            for _ in range(su.NCHUNKS):
+                fh.write(chunk)
+        self.kr_path = os.path.join(self.d, "keyring.json")
+
+    def write_kr(self, *pairs):
+        kr = {"schema": su.KEYRING_SCHEMA, "product": su.PRODUCT,
+              "keys": [su.key_record_from_file(pub, status) for pub, status in pairs]}
+        su.write_keyring(self.kr_path, kr)
+        return su.load_keyring(self.kr_path)
+
+    def signed(self, key_path, slot="B", rbi=2):
+        pub = key_path[:-4] + ".pub"
+        whole, chunks = su.hash_image(self.img)
+        m = valid_manifest(slot=slot, rbi=rbi)
+        m["image"]["sha256"] = whole
+        m["chunks"] = chunks
+        m["signature"]["key_id"] = su.key_id(pub)
+        m["signature"]["value"] = base64.b64encode(
+            su.ed_sign(key_path, su.signed_body(m))).decode("ascii")
+        su.validate_schema(m)
+        return m
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, TOOL] + list(args),
+                              capture_output=True, text=True)
+
+    def test_active_and_retired_verify_revoked_and_unknown_refused(self):
+        m = self.signed(self.rel)
+        active = self.write_kr((self.rel_pub, "active"))
+        self.assertEqual(su.verify_manifest(m, self.img, "B", keyring=active),
+                         m["image"]["sha256"])
+        retired = self.write_kr((self.rel_pub, "retired"))
+        self.assertEqual(su.verify_manifest(m, self.img, "B", keyring=retired),
+                         m["image"]["sha256"])
+        revoked = self.write_kr((self.rel_pub, "revoked"))
+        with self.assertRaises(su.Fail) as cm:
+            su.verify_manifest(m, self.img, "B", keyring=revoked)
+        self.assertIn("revoked", str(cm.exception))
+        unknown_kr = self.write_kr((self.next_pub, "active"))
+        with self.assertRaises(su.Fail) as cm:
+            su.verify_manifest(m, self.img, "B", keyring=unknown_kr)
+        self.assertIn("not in the trusted keyring", str(cm.exception))
+        with self.assertRaises(su.Fail) as cm:
+            su.verify_manifest(m, self.img, "B")
+        self.assertIn("exactly one of pubkey or keyring", str(cm.exception))
+        with self.assertRaises(su.Fail) as cm:
+            su.verify_manifest(m, self.img, "B", self.rel_pub, keyring=active)
+        self.assertIn("exactly one of pubkey or keyring", str(cm.exception))
+
+    def test_keyring_path_still_enforces_sig_slot_and_image(self):
+        m = self.signed(self.rel)
+        kr = self.write_kr((self.rel_pub, "active"))
+        tampered = copy.deepcopy(m)
+        tampered["release"]["rollback_index"] = 99
+        with self.assertRaises(su.Fail) as cm:
+            su.verify_manifest(tampered, self.img, "B", keyring=kr)
+        self.assertIn("signature invalid", str(cm.exception))
+        with self.assertRaises(su.Fail) as cm:
+            su.verify_manifest(m, self.img, "A", keyring=kr)
+        self.assertIn("wrong slot", str(cm.exception))
+        good_manifest = os.path.join(self.d, "good.json")
+        with open(good_manifest, "wb") as fh:
+            fh.write(su.canonical(m) + b"\n")
+        bad = self.write_kr((self.rel_pub, "active"))
+        bad["keys"] = []
+        with self.assertRaises(su.Fail):
+            su.verify_manifest(m, self.img, "B", keyring=bad)
+        # malformed keyring file fails closed at the CLI too
+        with open(self.kr_path, "wb") as fh:
+            fh.write(b"{}")
+        p = self.run_tool("verify", "--manifest", good_manifest, "--image", self.img,
+                          "--slot", "B", "--keyring", self.kr_path)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("keyring", p.stderr)
+
+    def test_cli_rotation_revocation_and_pack_gate(self):
+        kr = self.kr_path
+        p = self.run_tool("keyring-init", "--pubkey", self.rel_pub, "--out", kr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        shown = self.run_tool("keyring-show", "--keyring", kr)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        view = json.loads(shown.stdout)
+        rel_id = su.key_id(self.rel_pub)
+        next_id = su.key_id(self.next_pub)
+        self.assertEqual(view["keys"], [{"key_id": rel_id, "status": "active"}])
+
+        old_manifest = os.path.join(self.d, "old.json")
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "1" * 40, "--source-date-epoch", "1766100000",
+                          "--rollback-index", "2", "--signing-key", self.rel,
+                          "--keyring", kr, "--out", old_manifest)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("verify", "--manifest", old_manifest, "--image", self.img,
+                          "--slot", "B", "--keyring", kr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+        p = self.run_tool("keyring-rotate", "--keyring", kr, "--pubkey", self.next_pub)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        view = json.loads(self.run_tool("keyring-show", "--keyring", kr).stdout)
+        self.assertEqual({x["key_id"]: x["status"] for x in view["keys"]},
+                         {rel_id: "retired", next_id: "active"})
+        # old release still verifies under a retired key; it cannot sign new releases.
+        p = self.run_tool("verify", "--manifest", old_manifest, "--image", self.img,
+                          "--slot", "B", "--keyring", kr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "2" * 40, "--source-date-epoch", "1766100100",
+                          "--rollback-index", "3", "--signing-key", self.rel,
+                          "--keyring", kr, "--out", os.path.join(self.d, "x.json"))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("retired, not active", p.stderr)
+
+        new_manifest = os.path.join(self.d, "new.json")
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "2" * 40, "--source-date-epoch", "1766100100",
+                          "--rollback-index", "3", "--signing-key", self.next,
+                          "--keyring", kr, "--out", new_manifest)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("verify", "--manifest", new_manifest, "--image", self.img,
+                          "--slot", "B", "--keyring", kr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+        p = self.run_tool("keyring-revoke", "--keyring", kr, "--key-id", rel_id)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("verify", "--manifest", old_manifest, "--image", self.img,
+                          "--slot", "B", "--keyring", kr)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("revoked", p.stderr)
+        p = self.run_tool("verify", "--manifest", new_manifest, "--image", self.img,
+                          "--slot", "B", "--keyring", kr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+        p = self.run_tool("keyring-revoke", "--keyring", kr, "--key-id", next_id)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "3" * 40, "--source-date-epoch", "1766100200",
+                          "--rollback-index", "4", "--signing-key", self.next,
+                          "--keyring", kr, "--out", os.path.join(self.d, "y.json"))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("revoked, not active", p.stderr)
+
+    def test_cli_add_bcb_stage_and_usage_errors(self):
+        kr = self.kr_path
+        self.assertEqual(self.run_tool("keyring-init", "--pubkey", self.rel_pub,
+                                       "--out", kr).returncode, 0)
+        p = self.run_tool("keyring-add", "--keyring", kr,
+                          "--pubkey", self.other_pub, "--status", "retired")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("keyring-add", "--keyring", kr, "--pubkey", self.rel_pub)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("already in keyring", p.stderr)
+        p = self.run_tool("keyring-rotate", "--keyring", kr, "--pubkey", self.rel_pub)
+        self.assertEqual(p.returncode, 1)
+        p = self.run_tool("keyring-revoke", "--keyring", kr, "--key-id", "0" * 64)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("not found", p.stderr)
+
+        manifest = os.path.join(self.d, "m.json")
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "4" * 40, "--source-date-epoch", "1766100300",
+                          "--rollback-index", "5", "--signing-key", self.rel,
+                          "--keyring", kr, "--out", manifest)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # Rotate rel -> retired so CLI verify/bcb-stage accept a retired key.
+        p = self.run_tool("keyring-rotate", "--keyring", kr, "--pubkey", self.next_pub)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_tool("verify", "--manifest", manifest, "--image", self.img,
+                          "--slot", "B", "--keyring", kr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        bcb = os.path.join(self.d, "bcb.bin")
+        self.assertEqual(self.run_tool("bcb-init", "--out", bcb, "--active", "A").returncode, 0)
+        p = self.run_tool("bcb-stage", "--bcb", bcb, "--manifest", manifest,
+                          "--image", self.img, "--slot", "B", "--keyring", kr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # Revoking the retired key blocks verification and a fresh stage.
+        self.assertEqual(self.run_tool("keyring-revoke", "--keyring", kr,
+                                       "--key-id", su.key_id(self.rel_pub)).returncode, 0)
+        p = self.run_tool("bcb-stage", "--bcb", bcb, "--manifest", manifest,
+                          "--image", self.img, "--slot", "B", "--keyring", kr)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("revoked", p.stderr)
+        # pubkey and keyring are mutually exclusive; neither is a usage error.
+        p = self.run_tool("verify", "--manifest", manifest, "--image", self.img,
+                          "--slot", "B")
+        self.assertEqual(p.returncode, 2)
+        p = self.run_tool("verify", "--manifest", manifest, "--image", self.img,
+                          "--slot", "B", "--pubkey", self.rel_pub, "--keyring", kr)
+        self.assertEqual(p.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

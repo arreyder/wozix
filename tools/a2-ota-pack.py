@@ -12,13 +12,16 @@ nothing cryptographic is reimplemented here, so the two tools can
 never disagree about what is valid.
 
     a2-ota-pack.py keygen     --out-key release.pem --out-pub release.pub
+    a2-ota-pack.py keyring-init|keyring-add|keyring-rotate|keyring-revoke|keyring-show ...
     a2-ota-pack.py pack       --image wozix.hdv --slot B --commit <40-hex>
                               --source-date-epoch N --rollback-index N
                               --signing-key release.pem [--version V]
+                              [--keyring keyring.json]
                               --out m.json [--bundle-dir DIR]
     a2-ota-pack.py verify     (--manifest m.json --image wozix.hdv
                                | --bundle-dir DIR)
-                              --slot B --pubkey release.pub [--bcb bcb.bin]
+                              --slot B (--pubkey release.pub | --keyring keyring.json)
+                              [--bcb bcb.bin]
     a2-ota-pack.py bcb-init|bcb-show|bcb-stage|bcb-boot|bcb-commit ...
 
 Exit: 0 ok, 1 refused / verification failed, 2 usage (see sysupdate).
@@ -33,7 +36,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, "wozix-sysupdate.py")
 BUNDLE_MANIFEST = "manifest.json"
 BUNDLE_IMAGE = "image.hdv"
-PASSTHROUGH = {"keygen", "bcb-init", "bcb-show", "bcb-stage", "bcb-boot", "bcb-commit"}
+PASSTHROUGH = {"keygen", "keyring-init", "keyring-add", "keyring-rotate",
+               "keyring-revoke", "keyring-show", "bcb-init", "bcb-show",
+               "bcb-stage", "bcb-boot", "bcb-commit"}
 
 
 def run_sysupdate(args):
@@ -96,7 +101,7 @@ def main(argv=None):
         return do_verify(args)
     if cmd in PASSTHROUGH:
         return run_sysupdate([cmd] + args)
-    print("a2-ota-pack: unknown command %r (pack|verify|keygen|bcb-*)" % cmd,
+    print("a2-ota-pack: unknown command %r (pack|verify|keygen|keyring-*|bcb-*)" % cmd,
           file=sys.stderr)
     return 2
 

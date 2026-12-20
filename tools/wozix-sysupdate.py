@@ -7,16 +7,23 @@ guest ``sysupdate`` writer and boot selector must consume; it never touches
 a card, a serial device or an emulator.
 
     wozix-sysupdate.py keygen      --out-key release.pem --out-pub release.pub
+    wozix-sysupdate.py keyring-init   --pubkey release.pub --out keyring.json
+    wozix-sysupdate.py keyring-add    --keyring keyring.json --pubkey next.pub
+                                      [--status active|retired|revoked]
+    wozix-sysupdate.py keyring-rotate --keyring keyring.json --pubkey next.pub
+    wozix-sysupdate.py keyring-revoke --keyring keyring.json --key-id <64-hex>
+    wozix-sysupdate.py keyring-show   --keyring keyring.json
     wozix-sysupdate.py pack        --image wozix.hdv --slot B --commit <40-hex>
                                    --source-date-epoch N --rollback-index N
                                    --signing-key release.pem [--version V]
-                                   [--out m.json]
+                                   [--keyring keyring.json] [--out m.json]
     wozix-sysupdate.py verify      --manifest m.json --image wozix.hdv --slot B
-                                   --pubkey release.pub [--bcb bcb.bin]
+                                   (--pubkey release.pub | --keyring keyring.json)
+                                   [--bcb bcb.bin]
     wozix-sysupdate.py bcb-init    --out bcb.bin [--active A]
     wozix-sysupdate.py bcb-show    --bcb bcb.bin
     wozix-sysupdate.py bcb-stage   --bcb bcb.bin --manifest m.json --image i.hdv
-                                   --slot B --pubkey release.pub
+                                   --slot B (--pubkey release.pub | --keyring keyring.json)
     wozix-sysupdate.py bcb-boot    --bcb bcb.bin       (one simulated boot attempt)
     wozix-sysupdate.py bcb-commit  --bcb bcb.bin       (booted slot reports healthy)
 
@@ -24,6 +31,7 @@ Exit: 0 ok, 1 refused / verification failed, 2 usage.
 """
 import argparse
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -49,6 +57,14 @@ RELEASE_KEYS = {"commit", "source_date_epoch", "version", "rollback_index"}
 TARGET_KEYS = {"device", "slot"}
 IMAGE_KEYS = {"size", "sha256"}
 SIG_KEYS = {"alg", "key_id", "value"}
+
+# Signing trust-policy keyring (host-side rotation / revocation).
+KEYRING_SCHEMA = "wozix-sysupdate/keyring/1"
+KEY_STATUSES = ("active", "retired", "revoked")
+KEYRING_TOP_KEYS = {"schema", "product", "keys"}
+KEYRING_KEY_KEYS = {"key_id", "pubkey", "status"}
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+ED25519_SPKI_LEN = len(ED25519_SPKI_PREFIX) + 32
 
 # --- Boot Control Block (512 bytes, little-endian) ---------------------------
 BCB_MAGIC = b"WZBC"
@@ -112,6 +128,27 @@ def key_id(pub):
     if p.returncode:
         raise Fail("bad public key %s" % pub)
     return hashlib.sha256(p.stdout).hexdigest()
+
+
+def private_key_id(key_path):
+    p = _ossl(["pkey", "-in", key_path, "-pubout", "-outform", "DER"])
+    if p.returncode:
+        raise Fail("bad signing key")
+    return hashlib.sha256(p.stdout).hexdigest()
+
+
+def key_record_from_file(pub, status="active"):
+    if status not in KEY_STATUSES:
+        raise Fail("key status must be active, retired or revoked")
+    p = _ossl(["pkey", "-pubin", "-in", pub, "-outform", "DER"])
+    if p.returncode:
+        raise Fail("bad public key %s" % pub)
+    der = p.stdout
+    if len(der) != ED25519_SPKI_LEN or not der.startswith(ED25519_SPKI_PREFIX):
+        raise Fail("public key %s is not an Ed25519 SPKI key" % pub)
+    return {"key_id": hashlib.sha256(der).hexdigest(),
+            "pubkey": base64.b64encode(der).decode("ascii"),
+            "status": status}
 
 
 # --- image hashing ------------------------------------------------------------
@@ -190,16 +227,119 @@ def load_manifest(path):
     return m
 
 
-def verify_manifest(m, image, slot, pub, bcb=None):
-    """Fail-closed order: schema -> signature -> slot binding -> rollback -> image."""
-    if m["signature"]["key_id"] != key_id(pub):
-        raise Fail("signature key_id does not match trusted pubkey")
+# --- signing keyring (host-side rotation / revocation) ------------------------
+
+def validate_keyring(kr):
+    def closed(obj, keys, where):
+        if not isinstance(obj, dict):
+            raise Fail("%s is not an object" % where)
+        extra = set(obj) - keys
+        missing = keys - set(obj)
+        if extra:
+            raise Fail("%s has unknown keys %s" % (where, sorted(extra)))
+        if missing:
+            raise Fail("%s missing keys %s" % (where, sorted(missing)))
+
+    closed(kr, KEYRING_TOP_KEYS, "keyring")
+    if kr["schema"] != KEYRING_SCHEMA or kr["product"] != PRODUCT:
+        raise Fail("keyring schema/product mismatch")
+    keys = kr["keys"]
+    if not isinstance(keys, list) or not keys:
+        raise Fail("keyring.keys must be a non-empty list")
+    seen = set()
+    for i, rec in enumerate(keys):
+        where = "keyring.keys[%d]" % i
+        closed(rec, KEYRING_KEY_KEYS, where)
+        kid = rec["key_id"]
+        if not isinstance(kid, str) or not SHA_RE.match(kid):
+            raise Fail("%s.key_id must be 64 lowercase hex" % where)
+        if kid in seen:
+            raise Fail("duplicate key_id %s in keyring" % kid)
+        if rec["status"] not in KEY_STATUSES:
+            raise Fail("%s.status must be one of %s" % (where, "/".join(KEY_STATUSES)))
+        if not isinstance(rec["pubkey"], str):
+            raise Fail("%s.pubkey must be base64 SPKI DER" % where)
+        try:
+            der = base64.b64decode(rec["pubkey"], validate=True)
+        except (ValueError, binascii.Error):
+            raise Fail("%s.pubkey is not valid base64" % where)
+        if len(der) != ED25519_SPKI_LEN or not der.startswith(ED25519_SPKI_PREFIX):
+            raise Fail("%s.pubkey is not an Ed25519 SPKI key" % where)
+        if hashlib.sha256(der).hexdigest() != kid:
+            raise Fail("%s.key_id does not equal sha256(pubkey DER)" % where)
+        seen.add(kid)
+
+
+def load_keyring(path):
+    with open(path, "rb") as fh:
+        raw = fh.read()
     try:
-        sig = base64.b64decode(m["signature"]["value"], validate=True)
-    except ValueError:
-        raise Fail("signature value is not base64")
-    if len(sig) != 64 or not ed_verify(pub, signed_body(m), sig):
-        raise Fail("Ed25519 signature invalid (manifest tampered or wrong key)")
+        kr = json.loads(raw.decode("ascii"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Fail("keyring is not valid JSON (truncated?): %s" % exc)
+    validate_keyring(kr)
+    return kr
+
+
+def write_keyring(path, kr):
+    out = {"schema": KEYRING_SCHEMA, "product": PRODUCT,
+           "keys": sorted(kr["keys"], key=lambda r: r["key_id"])}
+    validate_keyring(out)
+    tmp = path + ".new"
+    with open(tmp, "wb") as fh:
+        fh.write(canonical(out) + b"\n")
+    os.replace(tmp, path)
+
+
+def keyring_find(kr, kid):
+    for rec in kr["keys"]:
+        if rec["key_id"] == kid:
+            return rec
+    return None
+
+
+def keyring_view(kr):
+    return {"schema": KEYRING_SCHEMA, "product": PRODUCT,
+            "keys": [{"key_id": r["key_id"], "status": r["status"]}
+                     for r in sorted(kr["keys"], key=lambda r: r["key_id"])]}
+
+
+def verify_manifest(m, image, slot, pub=None, bcb=None, keyring=None):
+    """Fail-closed order: schema -> signature -> slot binding -> rollback -> image."""
+    if (pub is None) == (keyring is None):
+        raise Fail("verify requires exactly one of pubkey or keyring")
+    if keyring is not None:
+        validate_keyring(keyring)
+        kid = m["signature"]["key_id"]
+        rec = keyring_find(keyring, kid)
+        if rec is None:
+            raise Fail("signature key_id %s is not in the trusted keyring" % kid)
+        if rec["status"] == "revoked":
+            raise Fail("signature key %s is revoked" % kid)
+        with tempfile.TemporaryDirectory(prefix="wzsu-kr.") as d:
+            der = os.path.join(d, "pub.der")
+            pem = os.path.join(d, "pub.pem")
+            with open(der, "wb") as fh:
+                fh.write(base64.b64decode(rec["pubkey"]))
+            p = _ossl(["pkey", "-pubin", "-inform", "DER", "-in", der,
+                       "-outform", "PEM", "-out", pem])
+            if p.returncode:
+                raise Fail("keyring public key %s invalid" % kid)
+            try:
+                sig = base64.b64decode(m["signature"]["value"], validate=True)
+            except ValueError:
+                raise Fail("signature value is not base64")
+            if len(sig) != 64 or not ed_verify(pem, signed_body(m), sig):
+                raise Fail("Ed25519 signature invalid (manifest tampered or wrong key)")
+    else:
+        if m["signature"]["key_id"] != key_id(pub):
+            raise Fail("signature key_id does not match trusted pubkey")
+        try:
+            sig = base64.b64decode(m["signature"]["value"], validate=True)
+        except ValueError:
+            raise Fail("signature value is not base64")
+        if len(sig) != 64 or not ed_verify(pub, signed_body(m), sig):
+            raise Fail("Ed25519 signature invalid (manifest tampered or wrong key)")
     if m["target"]["slot"] != check_slot(slot):
         raise Fail("wrong slot: manifest is signed for slot %s, write target is slot %s"
                    % (m["target"]["slot"], slot))
@@ -300,6 +440,14 @@ def cmd_keygen(a):
 def cmd_pack(a):
     if not COMMIT_RE.match(a.commit):
         raise Fail("--commit must be 40 lowercase hex")
+    kid = private_key_id(a.signing_key)
+    if a.keyring:
+        kr = load_keyring(a.keyring)
+        rec = keyring_find(kr, kid)
+        if rec is None:
+            raise Fail("signing key %s is not in the trusted keyring" % kid)
+        if rec["status"] != "active":
+            raise Fail("signing key %s is %s, not active" % (kid, rec["status"]))
     whole, chunks = hash_image(a.image)
     release = {"commit": a.commit, "source_date_epoch": a.source_date_epoch,
                "rollback_index": a.rollback_index}
@@ -309,14 +457,6 @@ def cmd_pack(a):
          "target": {"device": DEVICE, "slot": check_slot(a.slot)},
          "image": {"size": IMAGE_SIZE, "sha256": whole},
          "chunk_size": CHUNK_SIZE, "chunks": chunks}
-    pub = a.signing_key + ".pub.tmp"
-    try:
-        if _ossl(["pkey", "-in", a.signing_key, "-pubout", "-out", pub]).returncode:
-            raise Fail("bad signing key")
-        kid = key_id(pub)
-    finally:
-        if os.path.exists(pub):
-            os.unlink(pub)
     sig = ed_sign(a.signing_key, signed_body(m))
     m["signature"] = {"alg": "ed25519", "key_id": kid, "value": base64.b64encode(sig).decode()}
     validate_schema(m)
@@ -330,7 +470,8 @@ def cmd_pack(a):
 def cmd_verify(a):
     m = load_manifest(a.manifest)
     bcb = bcb_read(a.bcb) if a.bcb else None
-    whole = verify_manifest(m, a.image, a.slot, a.pubkey, bcb)
+    kr = load_keyring(a.keyring) if a.keyring else None
+    whole = verify_manifest(m, a.image, a.slot, pub=a.pubkey, bcb=bcb, keyring=kr)
     print("OK slot=%s rollback_index=%d sha256=%s" % (a.slot, m["release"]["rollback_index"], whole))
 
 
@@ -348,7 +489,8 @@ def cmd_bcb_show(a):
 def cmd_bcb_stage(a):
     b = bcb_read(a.bcb)
     m = load_manifest(a.manifest)
-    whole = verify_manifest(m, a.image, a.slot, a.pubkey, b)
+    kr = load_keyring(a.keyring) if a.keyring else None
+    whole = verify_manifest(m, a.image, a.slot, pub=a.pubkey, bcb=b, keyring=kr)
     i = SLOTS.index(a.slot)
     b["slots"][i] = {"state": ST_PENDING, "tries": MAX_TRIES,
                      "rbi": m["release"]["rollback_index"], "sha256": whole}
@@ -378,22 +520,85 @@ def cmd_bcb_commit(a):
     print("committed slot=%s min_rollback=%d" % (SLOTS[i], b["min_rollback"]))
 
 
+def cmd_keyring_init(a):
+    rec = key_record_from_file(a.pubkey, "active")
+    write_keyring(a.out, {"schema": KEYRING_SCHEMA, "product": PRODUCT, "keys": [rec]})
+    print("keyring %s key_id %s status active" % (a.out, rec["key_id"]))
+
+
+def cmd_keyring_add(a):
+    kr = load_keyring(a.keyring)
+    rec = key_record_from_file(a.pubkey, a.status)
+    if keyring_find(kr, rec["key_id"]) is not None:
+        raise Fail("key %s already in keyring" % rec["key_id"])
+    kr["keys"].append(rec)
+    write_keyring(a.keyring, kr)
+    print("added key_id %s status %s" % (rec["key_id"], rec["status"]))
+
+
+def cmd_keyring_rotate(a):
+    kr = load_keyring(a.keyring)
+    rec = key_record_from_file(a.pubkey, "active")
+    if keyring_find(kr, rec["key_id"]) is not None:
+        raise Fail("key %s already in keyring" % rec["key_id"])
+    retired = 0
+    for k in kr["keys"]:
+        if k["status"] == "active":
+            k["status"] = "retired"
+            retired += 1
+    kr["keys"].append(rec)
+    write_keyring(a.keyring, kr)
+    print("rotated: active key_id %s; retired %d key(s)" % (rec["key_id"], retired))
+
+
+def cmd_keyring_revoke(a):
+    kr = load_keyring(a.keyring)
+    rec = keyring_find(kr, a.key_id)
+    if rec is None:
+        raise Fail("key_id %s not found in keyring" % a.key_id)
+    rec["status"] = "revoked"
+    write_keyring(a.keyring, kr)
+    print("revoked key_id %s" % rec["key_id"])
+
+
+def cmd_keyring_show(a):
+    print(json.dumps(keyring_view(load_keyring(a.keyring)), sort_keys=True))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="wozix-sysupdate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("keygen"); p.add_argument("--out-key", required=True); p.add_argument("--out-pub", required=True)
     p.set_defaults(fn=cmd_keygen)
+    p = sub.add_parser("keyring-init")
+    p.add_argument("--pubkey", required=True); p.add_argument("--out", required=True)
+    p.set_defaults(fn=cmd_keyring_init)
+    p = sub.add_parser("keyring-add")
+    p.add_argument("--keyring", required=True); p.add_argument("--pubkey", required=True)
+    p.add_argument("--status", choices=KEY_STATUSES, default="active")
+    p.set_defaults(fn=cmd_keyring_add)
+    p = sub.add_parser("keyring-rotate")
+    p.add_argument("--keyring", required=True); p.add_argument("--pubkey", required=True)
+    p.set_defaults(fn=cmd_keyring_rotate)
+    p = sub.add_parser("keyring-revoke")
+    p.add_argument("--keyring", required=True); p.add_argument("--key-id", required=True, dest="key_id")
+    p.set_defaults(fn=cmd_keyring_revoke)
+    p = sub.add_parser("keyring-show")
+    p.add_argument("--keyring", required=True)
+    p.set_defaults(fn=cmd_keyring_show)
     p = sub.add_parser("pack")
     for k in ("--image", "--slot", "--commit", "--signing-key"):
         p.add_argument(k, required=True)
     p.add_argument("--source-date-epoch", type=int, required=True)
     p.add_argument("--rollback-index", type=int, required=True)
-    p.add_argument("--version"); p.add_argument("--out")
+    p.add_argument("--version"); p.add_argument("--out"); p.add_argument("--keyring")
     p.set_defaults(fn=cmd_pack)
     for name, fn in (("verify", cmd_verify), ("bcb-stage", cmd_bcb_stage)):
         p = sub.add_parser(name)
-        for k in ("--manifest", "--image", "--slot", "--pubkey"):
+        for k in ("--manifest", "--image", "--slot"):
             p.add_argument(k, required=True)
+        g = p.add_mutually_exclusive_group(required=True)
+        g.add_argument("--pubkey"); g.add_argument("--keyring")
         if name == "verify":
             p.add_argument("--bcb")
         else:

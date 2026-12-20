@@ -5,7 +5,9 @@ HOST-only entry point: `tools/a2-ota-pack.py`. It is a thin wrapper
 `tools/wozix-sysupdate.py`; the full design is
 [wozix-sysupdate-ab.md](wozix-sysupdate-ab.md) (A2-2039, manifest/2)
 and the single-image predecessor is
-[wozix-update-ota.md](wozix-update-ota.md) (A2-2021, manifest/1).
+[wozix-update-ota.md](wozix-update-ota.md) (A2-2021, manifest/1). Host-side
+signing-key rotation and revocation are specified in
+[wozix-ota-key-rotation.md](wozix-ota-key-rotation.md) (A2-2141).
 This file states the contract for the `a2-ota-pack` names; where it
 disagrees with `wozix-sysupdate-ab.md`, that file wins and this one
 is wrong. Nothing here changes guest behaviour: the guest
@@ -24,7 +26,10 @@ byte-match manifest/2 when they are built.
 
 `verify --bundle-dir DIR` is exactly `verify --manifest
 DIR/manifest.json --image DIR/image.hdv`. Either form may also
-take `--bcb` to enforce the rollback/active-slot rules.
+take `--bcb` to enforce the rollback/active-slot rules. `verify`
+takes exactly one of `--pubkey` or `--keyring`; `pack` and
+`bcb-stage` also accept `--keyring` (see below). The wrapper
+passes through the canonical `keyring-*` commands unchanged.
 
 ## Manifest (`wozix-sysupdate/manifest/2`)
 
@@ -69,7 +74,11 @@ the bundle. `key_id = sha256(pubkey SPKI DER)` pins the trusted key.
 Verify order is fail-closed: schema, key_id, Ed25519 signature,
 slot binding, image size (exactly 16 MiB), whole-image SHA-256,
 then every chunk SHA-256 — plus, with `--bcb`, not-the-active-slot
-and `rollback_index >= min_rollback`.
+and `rollback_index >= min_rollback`. With `--keyring`, the
+`key_id` must name a keyring entry whose status is `active` or
+`retired`; unknown or `revoked` entries refuse before any image
+bytes are hashed. With `--keyring`, `pack` additionally requires
+the signing key to be `active` in that keyring.
 
 ## BCB and rollback
 
@@ -95,15 +104,19 @@ this wrapper).
 ## Trust boundary
 
 Trusted: the Ed25519 release public key baked into the future
-guest, and the boot-selector code. Untrusted: transport, manifest
-and image bytes until verified, inactive-slot contents. Not
-defended: physical card access (CRC32 is not a MAC; an Apple //e
-has no secure-boot ROM). Tests: `tools/test-a2-ota-pack.py` covers
-valid bundles, tampering, truncation, wrong/attacker keys, wrong
-slot, and the BCB rollback lifecycle through this wrapper.
+guest (or the host keyring trust policy during host verification),
+and the boot-selector code. Untrusted: transport, manifest and
+image bytes until verified, inactive-slot contents. Not defended:
+physical card access (CRC32 is not a MAC; an Apple //e has no
+secure-boot ROM). Tests: `tools/test-a2-ota-pack.py` covers valid
+bundles, tampering, truncation, wrong/attacker keys, wrong slot,
+the BCB rollback lifecycle, and keyring passthrough through this
+wrapper; keyring semantics are covered by the canonical unit suite.
 
 ## Out of scope
 
 Guest `sysupdate` writer/boot stub, physical slot-to-unit mapping,
-key rotation/revocation, delta flashing, any card flashing or
-Unit 1 access.
+guest-side keyring embedding/network revocation distribution (host
+keyring rotation/revocation is covered by
+[wozix-ota-key-rotation.md](wozix-ota-key-rotation.md)), delta
+flashing, any card flashing or Unit 1 access.
