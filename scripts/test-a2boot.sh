@@ -6,6 +6,7 @@
 #   4. block 0 -> stage 2 -> stub kernel in a2emu65
 #   5. menu, options and failure paths in the typing harness
 set -euo pipefail
+ulimit -c 0  # RLIMIT_CORE=0 (A2-2322): no core dumps from mandatory host gates
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/stage-preflight.sh"
