@@ -31,6 +31,7 @@ import errno
 import fcntl
 import ipaddress
 import json
+import math
 import os
 import select
 import signal
@@ -164,6 +165,25 @@ def write_all(fd, data):
         data = data[n:]
 
 
+def _validate_args(a):
+    """Reject non-finite/negative timeouts and out-of-range ports/hosts."""
+    if not isinstance(a.host, str) or not a.host or any(
+            c.isspace() or ord(c) < 0x20 or ord(c) > 0x7E for c in a.host):
+        return "invalid --host %r" % (a.host,)
+    if isinstance(a.port, bool) or not isinstance(a.port, int) or \
+            not 0 < a.port < 65536:
+        return "invalid --port %r (expected 1..65535)" % (a.port,)
+    for name, value in (("--lock-wait", a.lock_wait),
+                        ("--idle-timeout", a.idle_timeout),
+                        ("--max-session", a.max_session),
+                        ("--connect-timeout", a.connect_timeout),
+                        ("--exit-wait", a.exit_wait)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or \
+                not math.isfinite(value) or value < 0:
+            return "invalid %s %r (must be finite and >= 0)" % (name, value)
+    return None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--host", default="192.0.2.2")
@@ -186,7 +206,6 @@ def main(argv=None):
                     help="permit a non-private --host (not for bench-a)")
     a = ap.parse_args(argv)
 
-    audit = Audit(a.audit_log)
     out_fd, in_fd = sys.stdout.fileno(), sys.stdin.fileno()
 
     def say(msg):
@@ -195,6 +214,11 @@ def main(argv=None):
         except OSError:
             pass
 
+    problem = _validate_args(a)
+    if problem:
+        say(problem)
+        return EXIT_POLICY
+    audit = Audit(a.audit_log)
     if not a.allow_public and not private_target(a.host):
         say("refusing non-private target %s" % a.host)
         audit("refused", reason="public_target", host=a.host)

@@ -19,7 +19,7 @@ a JSON audit. Install one of the two, not both.
 | Telnet IAC | Server `WILL ECHO/SGA` → `DO`; other `WILL` → `DONT`; any `DO` → `WONT`; `SB…SE` swallowed; each option answered once (no loops); `IAC IAC` ↔ `0xFF`. |
 | CRLF | Client CR or LF → NVT `CR LF` (a CR LF pair is not doubled). Guest lone LF → `CR LF`, and a NUL after CR is dropped. |
 | Teardown | SIGTERM/SIGINT/SIGHUP, SSH EOF, idle timeout and max-session all do the same thing. The gateway sends `exit\r\n`, then `shutdown(SHUT_WR)`, waits up to `--exit-wait` (2 s) for the guest FIN, then closes. Then it restores the tty and releases the lock. |
-| Guardrails | `--idle-timeout` (600 s), `--max-session` (3600 s), `--audit-log` (JSON lines: `session_start`/`session_end`/`refused`/`error`, plus user, `SSH_CLIENT`, byte counts), `--read-only-banner TEXT` (a notice shown before bridging), and a private-target guard: a non-RFC1918/loopback/link-local `--host` exits 4 unless `--allow-public` is given. |
+| Guardrails | `--idle-timeout` (600 s), `--max-session` (3600 s), `--audit-log` (JSON lines: `session_start`/`session_end`/`refused`/`error`, plus user, `SSH_CLIENT`, byte counts), `--read-only-banner TEXT` (a notice shown before bridging), and a private-target guard: a non-RFC1918/loopback/link-local `--host` exits 4 unless `--allow-public` is given. `--port` must be 1..65535, `--host` must be non-empty printable ASCII without whitespace, and `--lock-wait`/`--idle-timeout`/`--max-session`/`--connect-timeout`/`--exit-wait` must be finite and >= 0; invalid values exit 4 before lock, audit or dial. |
 
 Exit codes: 0 closed, 1 error, 2 idle/max-session, 3 busy, 4 policy, 5 signal.
 
@@ -81,4 +81,4 @@ the same lock file. Do this by setting `A2_LOCKS_DIR=<coordination>/locks`, or w
 ## Evidence
 
 HOST: `scripts/test-a2sshgw.sh` runs 24 checks against a loopback single-socket mock
-(`scripts/a2sshgw-mock-telnetd.py`). It covers busy refusal with no dial, IAC/CRLF relay, SIGTERM → `exit` before close, idle timeout and the public-target refusal. It has not yet run against the live //e (EMU/PHYSICAL pending).
+(`scripts/a2sshgw-mock-telnetd.py`). It covers busy refusal with no dial, IAC/CRLF relay, SIGTERM → `exit` before close, idle timeout and the public-target refusal. `tools/test-bench-a-stage1-gateway.py` adds invalid host/port/timeout bounds checks (exit 4 with no lock/audit side effects). It has not yet run against the live //e (EMU/PHYSICAL pending).
