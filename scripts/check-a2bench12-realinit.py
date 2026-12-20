@@ -29,7 +29,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CC65BIN = os.path.join(ROOT, "toolchains/.install/cc65/bin")
 CA65 = os.path.join(CC65BIN, "ca65")
 LD65 = os.path.join(CC65BIN, "ld65")
-EMU = "~/wozix/tools/a2emu65"
+EMU = os.environ.get("A2EMU65") or "~/wozix/tools/a2emu65"
 if not os.path.exists(EMU):
     EMU = shutil.which("a2emu65") or EMU
 RES = os.path.join(ROOT, "build/a2pxe/a2bench.res")

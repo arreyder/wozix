@@ -22,6 +22,13 @@ gcc -std=gnu99 -O2 -DVR_EMU_6502_STATIC -I "$VR" -o "$W/cogs6_test" \
     os/maux/a2pxe/test/cogs6_test.c "$VR/vrEmu6502.c" 2>"$W/gcc.log" ||
     { cat "$W/gcc.log"; exit 1; }
 
+if [ ! -x "$ROOT/tools/a2emu65" ]; then
+    echo "== cogs6: build in-repo a2emu65 for the screen gates =="
+    make -s -j"$(stage_jobs)" -C "$ROOT/tools" a2emu65 >"$W/a2emu65.log" 2>&1 ||
+        { cat "$W/a2emu65.log"; exit 1; }
+fi
+export A2EMU65="$ROOT/tools/a2emu65"
+
 echo "== cogs6: good card (probe, resync, PING, CONNECT, SEND, DATA skip, PONG/INFO) =="
 timeout 120 "$W/cogs6_test" "$ROOT/build/a2pxe/cogs6.bin"
 echo "== cogs6: absent card (\$FF bus) writes nothing =="
