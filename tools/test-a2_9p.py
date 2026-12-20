@@ -489,5 +489,28 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(st.mode & p9.DMDIR)
 
 
+    def test_client_rejects_wrong_reply_type_and_rwalk_overcount(self):
+        # Facade strict client: tag-correct but type-wrong replies and
+        # Rwalk counts above nwname fail closed with ProtocolError.
+        def wrong_type(raw):
+            tag = struct.unpack_from("<IBH", raw, 0)[2]
+            return p9.encode_message("Rread", tag, data=b"zz")
+        c = p9.LoopbackClient(transport=wrong_type)
+        with self.assertRaises(p9.ProtocolError):
+            c.stat(1)
+        def overcount(raw):
+            tag = struct.unpack_from("<IBH", raw, 0)[2]
+            return p9.encode_message("Rwalk", tag,
+                                     wqlids=[p9.Qid(0, 1, 0)] * 3)
+        c2 = p9.LoopbackClient(transport=overcount)
+        with self.assertRaises(p9.ProtocolError):
+            c2.walk(0, 1, ["a"])
+        # The walk ceiling is exported and enforced by the codec.
+        self.assertEqual(p9.MAXWELEM, 16)
+        with self.assertRaises(p9.ProtocolError):
+            p9.encode_message("Twalk", 1, fid=1, newfid=2,
+                              wnames=["a"] * 17)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

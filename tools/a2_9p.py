@@ -30,7 +30,7 @@ __all__ = [
     "MESSAGES", "BY_TYPE", "NOTAG", "NOFID", "QTDIR", "QTFILE",
     "OREAD", "OWRITE", "ORDWR", "OEXEC", "OTRUNC", "ORCLOSE",
     "DMDIR", "DMAPPEND", "DMEXCL", "DMMOUNT", "DMAUTH", "DMSYMLINK",
-    "MIN_MSIZE", "MAX_MSG",
+    "MIN_MSIZE", "MAX_MSG", "MAXWELEM", "MAX_FILE_SIZE",
 ]
 
 _IMPL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -67,6 +67,8 @@ DMAUTH = _impl.DMAUTH
 DMSYMLINK = _impl.DMSYMLINK
 MIN_MSIZE = _impl.MIN_MSIZE
 MAX_MSG = _impl.MAX_MSG
+MAXWELEM = _impl.MAXWELEM
+MAX_FILE_SIZE = _impl.MAX_FILE_SIZE
 pack_str = _impl.pack_str
 pack_qid = _impl.pack_qid
 
@@ -156,6 +158,11 @@ class LoopbackClient(_impl.LoopbackClient):
                 f"tag mismatch: sent 0x{tag:04X} got 0x{msg.tag:04X}")
         if msg.type_name == "Rerror":
             raise NinePError(msg.fields["ename"])
+        expected = _impl._expected_reply(type_name)
+        if msg.type_name != expected:
+            raise ProtocolError(
+                f"unexpected reply {msg.type_name} for {type_name}, "
+                f"expected {expected}")
         return msg
 
     def _call(self, type_name, **kw):

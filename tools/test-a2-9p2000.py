@@ -203,6 +203,70 @@ class CodecTests(unittest.TestCase):
         with self.assertRaises(p9.ProtocolError):
             p9.decode_message(oversize)
 
+    def test_walk_element_ceiling(self):
+        # walk(5): nwname/nwqid are at most 16 in both directions.
+        self.assertEqual(p9.MAXWELEM, 16)
+        ok = p9.encode_message("Twalk", 1, fid=1, newfid=2,
+                                wnames=["a"] * 16)
+        self.assertEqual(len(p9.decode_message(ok).fields["wnames"]), 16)
+        with self.assertRaises(p9.ProtocolError):
+            p9.encode_message("Twalk", 1, fid=1, newfid=2,
+                              wnames=["a"] * 17)
+        with self.assertRaises(p9.ProtocolError):
+            p9.encode_message("Rwalk", 1, wqlids=[p9.Qid(0, 1, 0)] * 17)
+        def frame(tid, payload):
+            return struct.pack("<IBH", 7 + len(payload), tid, 1) + payload
+        names17 = struct.pack("<IIH", 1, 2, 17) + b"".join(
+            struct.pack("<H", 1) + b"a" for _ in range(17))
+        with self.assertRaises(p9.ProtocolError):
+            p9.decode_message(frame(110, names17))
+        qids17 = struct.pack("<H", 17) + p9.Qid(0, 1, 0).pack() * 17
+        with self.assertRaises(p9.ProtocolError):
+            p9.decode_message(frame(111, qids17))
+
+    def test_encode_range_checks_fail_closed(self):
+        # Out-of-range integers raise ProtocolError (never struct.error)
+        # and are never silently masked into a different wire value.
+        bad_calls = [
+            lambda: p9.encode_message("Tclunk", 0x10000, fid=1),
+            lambda: p9.encode_message("Tclunk", -1, fid=1),
+            lambda: p9.encode_message("Tclunk", True, fid=1),
+            lambda: p9.encode_message("Tclunk", 1, fid=-1),
+            lambda: p9.encode_message("Tclunk", 1, fid=2 ** 32),
+            lambda: p9.encode_message("Tread", 1, fid=1, offset=-1, count=1),
+            lambda: p9.encode_message("Tread", 1, fid=1, offset=0, count=2 ** 32),
+            lambda: p9.encode_message("Topen", 1, fid=1, mode=256),
+            lambda: p9.encode_message("Topen", 1, fid=1, mode=-1),
+            lambda: p9.encode_message("Tcreate", 1, fid=1, name="x",
+                                      perm=0, mode=256),
+            lambda: p9.encode_message("Tflush", 1, oldtag=0x10000),
+            lambda: p9.Qid(0, 2 ** 64, 0).pack(),
+            lambda: p9.Qid(0, -1, 0).pack(),
+            lambda: p9.Stat(length=2 ** 64).pack(),
+            # Each string fits, but the stat body overflows its u16 size.
+            lambda: p9.Stat(name="x" * 20000, uid="u" * 20000,
+                            gid="g" * 20000, muid="m" * 20000).pack(),
+        ]
+        for call in bad_calls:
+            with self.assertRaises(p9.ProtocolError):
+                call()
+        # Boundary values still encode exactly.
+        m = p9.decode_message(p9.encode_message(
+            "Tclunk", 0xFFFE, fid=p9.NOFID))
+        self.assertEqual((m.tag, m.fields["fid"]), (0xFFFE, p9.NOFID))
+
+    def test_main_json_output(self):
+        import json
+        import subprocess
+        script = os.path.join(os.path.dirname(__file__), "a2-9p2000.py")
+        out = subprocess.run([sys.executable, "-I", "-B", script, "--json"],
+                             capture_output=True, timeout=30, check=True)
+        doc = json.loads(out.stdout.decode())
+        self.assertEqual(doc["version"]["version"], "9P2000")
+        self.assertEqual(doc["read"], "hello 9p2000\n")
+        self.assertEqual(doc["stat"]["name"], "hello.txt")
+        self.assertEqual(doc["stat"]["length"], 13)
+
 
 class ServerTests(unittest.TestCase):
     def setUp(self):
@@ -418,6 +482,46 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.c.stat(0).name, "")
 
 
+    def test_client_rejects_wrong_reply_type_and_rwalk_overcount(self):
+        # A reply of the wrong Rtype (tag-correct) is a ProtocolError,
+        # not a KeyError crash on a missing field.
+        def wrong_type(raw):
+            tag = struct.unpack_from("<IBH", raw, 0)[2]
+            return p9.encode_message("Rread", tag, data=b"zz")
+        c = p9.LoopbackClient(transport=wrong_type)
+        with self.assertRaises(p9.ProtocolError):
+            c.stat(1)
+        # Rwalk may return at most nwqid <= nwname qids.
+        def overcount(raw):
+            tag = struct.unpack_from("<IBH", raw, 0)[2]
+            return p9.encode_message("Rwalk", tag,
+                                     wqlids=[p9.Qid(0, 1, 0)] * 3)
+        c2 = p9.LoopbackClient(transport=overcount)
+        with self.assertRaises(p9.ProtocolError):
+            c2.walk(0, 1, ["a"])
+
+    def test_write_huge_sparse_offset_rejected_without_allocating(self):
+        q = self.c.walk(0, 1, ["hello.txt"])
+        self.assertEqual(len(q), 1)
+        self.c.open(1, p9.ORDWR)
+        with self.assertRaises(p9.NinePError):
+            self.c.write(1, p9.MAX_FILE_SIZE, b"x")
+        # The file is untouched by the rejected write.
+        self.assertEqual(self.srv.read_file("hello.txt"),
+                         b"hello 9p2000\n")
+
+    def test_server_survives_dispatch_codec_error(self):
+        # A directory entry whose stat cannot be packed (name longer
+        # than a u16 string) makes the directory-read dispatch raise
+        # ProtocolError; handle() must answer Rerror, not crash.
+        srv = p9.InMemoryServer()
+        srv.add_file("n" * 70000, b"")
+        c = p9.LoopbackClient(srv)
+        c.version(); c.attach(0); c.open(0)
+        with self.assertRaises(p9.NinePError):
+            c.read(0, 0, 8192)
+
+
 class TcpLoopbackTests(unittest.TestCase):
     def test_tcp_roundtrip_and_loopback_only(self):
         srv = p9.InMemoryServer(); srv.add_file("f", b"tcp!")
@@ -434,6 +538,35 @@ class TcpLoopbackTests(unittest.TestCase):
             p9.serve_tcp_loopback(p9.InMemoryServer(), host="8.8.8.8")
         with self.assertRaises(ValueError):
             p9.tcp_transport("203.0.113.1", 564)
+
+    def test_tcp_transport_rejects_bad_reply_size(self):
+        # A peer advertising an oversize (or undersize) reply size is
+        # rejected immediately instead of being read into memory.
+        for advertised in (p9.MAX_MSG + 1, 3):
+            ls = socket.socket()
+            ls.bind(("127.0.0.1", 0)); ls.listen(1)
+            port = ls.getsockname()[1]
+            def fake_peer(sock=ls, size=advertised):
+                conn, _ = sock.accept()
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(struct.pack("<I", size))
+                    conn.settimeout(2)
+                    try:
+                        conn.recv(4096)
+                    except OSError:
+                        pass
+                sock.close()
+            thread = __import__("threading").Thread(target=fake_peer,
+                                                     daemon=True)
+            thread.start()
+            transport = p9.tcp_transport("127.0.0.1", port)
+            try:
+                with self.assertRaises(p9.ProtocolError):
+                    transport(b"x" * 7)
+            finally:
+                transport.sock.close()
+                thread.join(timeout=5)
 
     def _raw_reply(self, sock):
         hdr = p9._read_exact(sock, 4)
