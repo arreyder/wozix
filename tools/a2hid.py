@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """a2hid -- drive a CH9329 USB-HID module from the host (A2-2035/A2-2105).
 
+Host reference design: docs/architecture/a2hid.md (A2-2164); bench wiring:
+docs/hardware/a2hid-ch9329.md.
+
     a2hid.py --dry-run "HELLO"
     a2hid.py --device /dev/ttyACM0 --delay-ms 12 "HELLO\r"
     a2hid.py --pty /dev/pts/3 --key ctrl-a --key up
