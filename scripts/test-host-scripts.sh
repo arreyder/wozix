@@ -164,6 +164,8 @@ echo "== host-scripts: wozix first-commit audit (A2-1075) =="
 echo "SKIP: scripts/check-wozix-release-audit.py (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: 9P2000 host codec + loopback server (A2-2147) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2-9p2000.py"
+echo "== host-scripts: a2hid CH9329 host reference (A2-2164) =="
+python3 -I -B "$REPO_ROOT/tools/test-a2hid.py"
 echo "== host-scripts: Minix userland pack (A2-697) =="
 bash scripts/test-maux-minix-userland.sh --stage-only
 echo "== host-scripts: Unix QoL pack (A2-1070) =="

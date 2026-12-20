@@ -2,7 +2,9 @@
 
 `tools/a2hid.py` (stdlib Python 3) drives a CH9329 USB-HID module for
 automated bench testing once the module is wired in. It is a host tool
-only: it holds no guest code and is never built into an image.
+only: it holds no guest code and is never built into an image. Host
+reference design, protocol/test contract and limits:
+`docs/architecture/a2hid.md`.
 
 ## Wiring (assumed, unverified on hardware)
 
@@ -69,7 +71,9 @@ bits, the keyboard reserved byte, and the absolute 0..4095 range, and
 `decode_frames` splits a buffer of concatenated frames. Mouse-pair
 CLI arguments accept only plain signed decimal integers.
 
-Pure-host tests need no hardware: `python3 -B tools/test-a2hid.py` uses
+Pure-host tests need no hardware: `python3 -I -B tools/test-a2hid.py` uses
 the built-in `MockSerialTransport` (queue raw replies or synthesize
 CH9329 acknowledgements, inject write/close failures) plus a PTY loopback
-for `SerialTransport`.
+for `SerialTransport`. The 43-test suite is wired into
+`scripts/test-host-scripts.sh` (A2-2164); `scripts/test-a2hid.sh` adds
+shell-level dry-run determinism and fake-port checks.

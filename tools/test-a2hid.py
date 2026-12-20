@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Pure-host unit tests for tools/a2hid.py (A2-2105, expanded from A2-2066).
+"""Pure-host unit tests for tools/a2hid.py (A2-2105, expanded from A2-2066;
+wired into scripts/test-host-scripts.sh by A2-2164).
 
 No real serial devices: MockSerialTransport (in a2hid.py) and an in-memory
 fake stand in for the CH9329, and the PTY loopback uses pty.openpty().
-Run directly (``python3 -B tools/test-a2hid.py``) or via
-``scripts/test-a2hid.sh``.
+Run directly (``python3 -I -B tools/test-a2hid.py``), via
+``scripts/test-a2hid.sh`` or via ``scripts/test-host-scripts.sh``.
 """
 import os
 import pty
