@@ -578,7 +578,18 @@ static uint8_t d2_io(uint16_t a)
  * what it gets, and stops acknowledging while 4 KiB of it is still to go back, as a TCP
  * window does. A W5PEER line each: connect and close cycles, bytes received.
  * Clients of one port arrive in the order given. A W5HTTP line each gives the cycles of
- * its connection, first byte back and close. */
+ * its connection, first byte back and close.
+ *
+ * --w5100-type PORT KEYS RESPONSE [GAP_MS] (A2-2444): an interactive telnet typist. It
+ * waits for the server's prompt ("$ " or "# " last out), then sends KEYS one byte at a
+ * time, each GAP_MS (default 150) after the server's output has gone quiet; after a CR it
+ * waits for the next prompt (30 s, else a timeout). A key's latency is
+ * the cycles from the byte entering the socket's ring to the server's next SEND (its
+ * echo); a key with no output in 5 s is a timeout (T). Control bytes in KEYS: 0x00 = stay
+ * quiet 10 s first (idle backoff), 0x01..0x02 brackets a burst sent at once (typeahead;
+ * not timed), 0xFE = send the next key without waiting for a prompt (a ^C into a running
+ * job), 0xFF = hang up (FIN) there. A CR goes as CR NUL, as a telnet client sends it. A W5TYPE line each: keys, timeouts, the
+ * latencies. */
 static bool w5_net;
 static unsigned long w5_src_len = 16384, w5_src_total;
 static struct w5http {
@@ -589,6 +600,15 @@ static struct w5http {
     unsigned long ack;          /* cycles before what it is sent is acknowledged */
     unsigned long long connected, first, closed;
     unsigned long bytes;
+    bool typist, waiting, hung, prompted;   /* --w5100-type (A2-2444) */
+    uint8_t tail[2];                        /* the last two bytes out */
+    unsigned long long asked_at;            /* a CR went: waiting for the prompt */
+    uint8_t *keys;
+    size_t nkeys, kpos;
+    unsigned long gap;
+    unsigned long long sent_at, quiet_at, last_out;
+    unsigned nlat, timeouts, bursts;
+    unsigned long lat[1024];
 } w5_http[16];
 static unsigned w5_nhttp;
 static struct w5peer {
@@ -714,6 +734,16 @@ static void w5_arrive(int n, uint16_t port)
 
         h->started = true;
         h->connected = cycles;
+        if (h->typist) {                /* paced by w5_type(), after the prompt */
+            h->asked_at = cycles;       /* the first prompt, too */
+            w5_mem[W5R(n, 3)] = 0x17;
+            w5_mem[W5R(n, 2)] |= 0x01;
+            s->http = h;
+            s->client = 0;
+            s->dport = 0;
+            s->leaves = false;
+            return;
+        }
         w5_mem[W5R(n, 3)] = 0x17;
         w5_mem[W5R(n, 2)] |= 0x01;
         s->http = h;
@@ -822,6 +852,19 @@ static void w5_command(int n, uint8_t cmd)
             } else if (s->http) {
                 if (!s->http->first)
                     s->http->first = cycles;
+                if (s->http->typist) {
+                    struct w5http *h = s->http;
+                    if (h->waiting) {
+                        h->waiting = false;
+                        if (h->nlat < sizeof h->lat / sizeof h->lat[0])
+                            h->lat[h->nlat++] = (unsigned long)(cycles - h->sent_at);
+                    }
+                    h->last_out = cycles;
+                    h->tail[0] = h->tail[1];
+                    h->tail[1] = v;
+                    if (h->tail[1] == ' ' && (h->tail[0] == '$' || h->tail[0] == '#'))
+                        h->prompted = true;
+                }
                 s->http->bytes++;
                 if (s->http->response)
                     fputc(v, s->http->response);
@@ -1195,6 +1238,72 @@ static void idle_check(void)
     ctl_pump();
 }
 
+/* the typist on socket n sends its next key once the server has gone quiet */
+static void w5_type(int n)
+{
+    struct w5sock *s = &w5s[n];
+    struct w5http *h = s->http;
+    uint8_t *sr = &w5_mem[W5R(n, 3)], *ir = &w5_mem[W5R(n, 2)];
+
+    if (h->waiting && cycles - h->sent_at > 5u * 1020484u) {
+        h->waiting = false;
+        h->timeouts++;
+        h->last_out = cycles;
+        if (h->nlat < sizeof h->lat / sizeof h->lat[0])
+            h->lat[h->nlat++] = 0;                  /* "T" in the W5TYPE line */
+    }
+    if (!h->prompted && h->asked_at && cycles - h->asked_at > 30u * 1020484u) {
+        h->prompted = true;                         /* no prompt in 30 s */
+        h->timeouts++;
+    }
+    if (h->kpos < h->nkeys && h->keys[h->kpos] == 0xFE && !h->waiting) {
+        h->kpos++;                                  /* the next key goes without a prompt */
+        h->prompted = true;
+        h->asked_at = 0;
+    }
+    if (h->waiting || h->hung || !h->prompted || h->kpos >= h->nkeys || !w5_room(n))
+        return;
+    if (cycles < h->last_out + h->gap * 1020u || cycles < h->quiet_at)
+        return;
+    if (h->keys[h->kpos] == 0x00) {                 /* stay quiet 10 s */
+        h->kpos++;
+        h->quiet_at = cycles + 10u * 1020484u;
+        return;
+    }
+    if (h->keys[h->kpos] == 0xFF) {                 /* hang up */
+        h->kpos++;
+        h->hung = true;
+        *sr = 0x1C; *ir |= 0x02;
+        return;
+    }
+    if (h->keys[h->kpos] == 0x01) {                 /* a burst, sent at once */
+        h->kpos++;
+        while (h->kpos < h->nkeys && h->keys[h->kpos] != 0x02) {
+            s->q[s->qt++ % sizeof s->q] = h->keys[h->kpos];
+            if (h->keys[h->kpos++] == '\r')
+                s->q[s->qt++ % sizeof s->q] = 0;    /* CR NUL */
+        }
+        h->kpos++;
+        h->bursts++;
+        h->last_out = cycles;
+        h->prompted = false;                        /* it ends in a CR: wait */
+        h->asked_at = cycles;
+        return;
+    }
+    if (h->keys[h->kpos] == '\r' && w5_room(n) < 2)
+        return;
+    if (h->keys[h->kpos] == '\r' || h->keys[h->kpos] == 3) {   /* the next waits for a prompt */
+        h->prompted = false;
+        h->asked_at = cycles;
+    }
+    if (h->keys[h->kpos] == '\r')
+        w5_rx(n, '\r');                             /* NVT: CR NUL, as telnet sends */
+    w5_rx(n, h->keys[h->kpos] == '\r' ? 0 : h->keys[h->kpos]);
+    h->kpos++;
+    h->sent_at = cycles;
+    h->waiting = true;
+}
+
 static void w5_pump(void)
 {
     int n;
@@ -1248,6 +1357,8 @@ static void w5_pump(void)
                     w5_rx(n, s->peer->data[s->sent++]);
                 if (s->sent == s->peer->len) { s->sending = false; *sr = 0x1C; *ir |= 0x02; }
             }
+            if (s->http && s->http->typist && s->qh == s->qt)
+                w5_type(n);
             if (s->leaves && s->qh == s->qt) { s->leaves = false; *sr = 0x1C; *ir |= 0x02; }
             w5_sizes(n);
         }
@@ -1987,6 +2098,28 @@ int main(int argc, char **argv)
             h->request = argv[++i];
             if (!h->hangup)
                 h->response = fopen(argv[++i], "wb");
+        } else if (!strcmp(argv[i], "--w5100-type") && i + 3 < argc) {
+            struct w5http *h = &w5_http[w5_nhttp++ % 16];
+            FILE *f;
+            long len;
+
+            h->typist = true;
+            h->ack = 200;
+            h->gap = 150;
+            h->port = (uint16_t)atoi(argv[++i]);
+            h->request = argv[++i];
+            h->response = fopen(argv[++i], "wb");
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+                h->gap = strtoul(argv[++i], NULL, 0);
+            f = fopen(h->request, "rb");
+            if (!f || fseek(f, 0, SEEK_END) || (len = ftell(f)) < 0 ||
+                !(h->keys = malloc((size_t)len + 1)) || fseek(f, 0, SEEK_SET) ||
+                fread(h->keys, 1, (size_t)len, f) != (size_t)len) {
+                fprintf(stderr, "--w5100-type: cannot read %s\n", h->request);
+                return 2;
+            }
+            fclose(f);
+            h->nkeys = (size_t)len;
         } else if (!strcmp(argv[i], "--w5100-clients") && i + 1 < argc) {
             w5_clients[0] = (unsigned)atoi(argv[++i]);
             w5_clients[1] = w5_clients[2] = 1;
@@ -2659,6 +2792,17 @@ int main(int argc, char **argv)
             fclose(h->response);
         printf("W5HTTP %d port=%u connect=%llu first=%llu close=%llu bytes=%lu\n", i, h->port,
                h->connected, h->first, h->closed, h->bytes);
+        if (h->typist) {
+            unsigned k;
+            printf("W5TYPE %d port=%u keys=%zu sent=%zu timeouts=%u bursts=%u hung=%d lat=", i,
+                   h->port, h->nkeys, h->kpos, h->timeouts, h->bursts, h->hung);
+            for (k = 0; k < h->nlat; k++)
+                if (h->lat[k])
+                    printf("%s%lu", k ? "," : "", h->lat[k]);
+                else
+                    printf("%sT", k ? "," : "");
+            printf("\n");
+        }
     }
     if (w5_next_client || w5_clients[0])
         printf("W5NET clients=%u served=%u left=%u,%u,%u\n", w5_next_client, w5_served,
