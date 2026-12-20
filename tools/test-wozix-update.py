@@ -797,6 +797,15 @@ class JsonOutputTests(AssetTestCase):
                      "--allow-unsigned", "--json"])
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIs(json.loads(p.stdout)["signed"], False)
+            # --json refusal contract: {"error","error_type"} on stderr, exit 1.
+            p = run(["verify", "--manifest", os.path.join(d, "nope.json"),
+                     "--image", self.img, "--pubkey", self.rel_pub, "--json"])
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(p.stdout, "")
+            err = json.loads(p.stderr)
+            self.assertEqual(set(err), {"error", "error_type"})
+            self.assertTrue(err["error"])
+            self.assertTrue(err["error_type"])
             t = run(["verify", "--manifest", m1, "--image", self.img,
                      "--pubkey", self.rel_pub])
             self.assertEqual(t.returncode, 0, t.stderr)

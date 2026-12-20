@@ -83,6 +83,15 @@ def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+def emit_error(exc, args):
+    """Refusal diagnostics: --json emits {"error","error_type"} on stderr."""
+    if getattr(args, "json", False):
+        err = {"error": str(exc), "error_type": type(exc).__name__}
+        print(canonical(err).decode("ascii"), file=sys.stderr)
+    else:
+        print("wozix-update: %s" % exc, file=sys.stderr)
+
+
 def sign_payload(manifest):
     """The manifest minus its signature, canonicalized."""
     return canonical({k: v for k, v in manifest.items() if k != "signature"})
@@ -600,8 +609,8 @@ def main(argv=None):
         p.error("pack --json requires --out (manifest to file, JSON result to stdout)")
     try:
         return args.func(args)
-    except Fail as exc:
-        print("wozix-update: %s" % exc, file=sys.stderr)
+    except (Fail, OSError) as exc:
+        emit_error(exc, args)
         return 1
 
 

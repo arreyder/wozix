@@ -31,6 +31,7 @@ moves to stderr so stdout stays one JSON result object.
 Exit: 0 ok, 1 refused / verification failed, 2 usage (see sysupdate).
 HOST only: never opens a card, serial device or emulator.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -43,6 +44,35 @@ BUNDLE_IMAGE = "image.hdv"
 PASSTHROUGH = {"keygen", "keyring-init", "keyring-add", "keyring-rotate",
                "keyring-revoke", "keyring-show", "bcb-init", "bcb-show",
                "bcb-validate", "bcb-stage", "bcb-boot", "bcb-commit"}
+
+
+def _fail(msg, json_mode, rc=1):
+    if json_mode:
+        err = {"error": msg, "error_type": "RefusedError"}
+        print(json.dumps(err, sort_keys=True, separators=(",", ":")), file=sys.stderr)
+    else:
+        print("a2-ota-pack: %s" % msg, file=sys.stderr)
+    return rc
+
+
+def _copy_confined(src, dst):
+    """Copy src onto dst without following a pre-planted dst symlink."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(dst, flags, 0o644)
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+        shutil.copyfileobj(inp, out)
+
+
+def _symlink_refusal(bundle, names):
+    """Return a refusal message if bundle or a named entry is a symlink."""
+    if os.path.islink(bundle):
+        return "bundle dir %s is a symlink; refusing" % bundle
+    for name in names:
+        if os.path.islink(os.path.join(bundle, name)):
+            return "bundle entry %s is a symlink; refusing" % name
+    return None
 
 
 def run_sysupdate(args):
@@ -74,11 +104,19 @@ def do_pack(args):
         out = _pop_value(args, "--out")
         image = _pop_value(list(args), "--image")  # read-only peek
         if not out:
-            print("a2-ota-pack: --bundle-dir requires --out MANIFEST", file=sys.stderr)
-            return 2
+            return _fail("--bundle-dir requires --out MANIFEST", json_mode, rc=2)
+        refusal = _symlink_refusal(bundle, (BUNDLE_MANIFEST, BUNDLE_IMAGE))
+        if refusal:
+            return _fail(refusal, json_mode)
         os.makedirs(bundle, exist_ok=True)
-        shutil.copyfile(out, os.path.join(bundle, BUNDLE_MANIFEST))
-        shutil.copyfile(image, os.path.join(bundle, BUNDLE_IMAGE))
+        refusal = _symlink_refusal(bundle, (BUNDLE_MANIFEST, BUNDLE_IMAGE))
+        if refusal:
+            return _fail(refusal, json_mode)
+        try:
+            _copy_confined(out, os.path.join(bundle, BUNDLE_MANIFEST))
+            _copy_confined(image, os.path.join(bundle, BUNDLE_IMAGE))
+        except OSError as exc:
+            return _fail("bundle copy refused: %s" % exc, json_mode)
         print("bundle: %s (%s + %s)" % (bundle, BUNDLE_MANIFEST, BUNDLE_IMAGE),
               file=sys.stderr if json_mode else sys.stdout)
     return 0
@@ -88,8 +126,11 @@ def do_verify(args):
     bundle = _pop_value(args, "--bundle-dir")
     if bundle:
         if "--manifest" in args or "--image" in args:
-            print("a2-ota-pack: --bundle-dir replaces --manifest/--image", file=sys.stderr)
-            return 2
+            return _fail("--bundle-dir replaces --manifest/--image",
+                         "--json" in args, rc=2)
+        refusal = _symlink_refusal(bundle, (BUNDLE_MANIFEST, BUNDLE_IMAGE))
+        if refusal:
+            return _fail(refusal, "--json" in args)
         args += ["--manifest", os.path.join(bundle, BUNDLE_MANIFEST),
                  "--image", os.path.join(bundle, BUNDLE_IMAGE)]
     return run_sysupdate(["verify"] + args)

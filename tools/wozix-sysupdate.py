@@ -32,7 +32,8 @@ Every command accepts ``--json``.  ``bcb-show``/``keyring-show`` always emit
 JSON views; the other commands emit one compact canonical
 ``wozix-sysupdate/result/1`` object on success (``pack --json`` requires
 ``--out`` so the manifest file and the JSON result do not collide on stdout).
-Exit: 0 ok, 1 refused / verification failed, 2 usage.
+Exit: 0 ok, 1 refused / verification failed, 2 usage.  With ``--json`` a
+refusal emits ``{"error","error_type"}`` on stderr (stdout stays empty).
 """
 import argparse
 import base64
@@ -94,6 +95,15 @@ def canonical(obj):
 
 def emit_json(obj):
     print(canonical(obj).decode("ascii"))
+
+
+def emit_error(exc, args):
+    """Refusal diagnostics: --json emits {"error","error_type"} on stderr."""
+    if getattr(args, "json", False):
+        err = {"error": str(exc), "error_type": type(exc).__name__}
+        print(canonical(err).decode("ascii"), file=sys.stderr)
+    else:
+        print("FAIL: %s" % exc, file=sys.stderr)
 
 
 def result(command, **fields):
@@ -754,11 +764,8 @@ def main(argv=None):
         ap.error("pack --json requires --out (manifest to file, JSON result to stdout)")
     try:
         a.fn(a)
-    except Fail as exc:
-        print("FAIL: %s" % exc, file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print("FAIL: %s" % exc, file=sys.stderr)
+    except (Fail, OSError) as exc:
+        emit_error(exc, a)
         return 1
     return 0
 

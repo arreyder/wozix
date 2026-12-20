@@ -817,6 +817,27 @@ class AbOtaJsonHardeningTests(unittest.TestCase):
         self.assertEqual(v.returncode, 1)
         self.assertEqual(v.stdout, "")
         self.assertIn("sha256", v.stderr.lower())
+        # --json refusal contract: {"error","error_type"} on stderr, exit 1.
+        err = json.loads(v.stderr)
+        self.assertEqual(set(err), {"error", "error_type"})
+        self.assertIn("sha256", err["error"].lower())
+        self.assertTrue(err["error_type"])
+        # Missing input under --json: same contract, OSError type named.
+        miss = self.run_tool("verify", "--manifest",
+                             os.path.join(self.d, "nope.json"),
+                             "--image", self.img, "--slot", "B",
+                             "--pubkey", self.rel_pub, "--json")
+        self.assertEqual(miss.returncode, 1)
+        self.assertEqual(miss.stdout, "")
+        merr = json.loads(miss.stderr)
+        self.assertEqual(merr["error_type"], "FileNotFoundError")
+        # Without --json the historical FAIL: text form is unchanged.
+        plain = self.run_tool("verify", "--manifest",
+                              os.path.join(self.d, "nope.json"),
+                              "--image", self.img, "--slot", "B",
+                              "--pubkey", self.rel_pub)
+        self.assertEqual(plain.returncode, 1)
+        self.assertTrue(plain.stderr.startswith("FAIL: "))
 
         # Edited signed body (rollback_index) breaks the signature.
         tampered = copy.deepcopy(doc)

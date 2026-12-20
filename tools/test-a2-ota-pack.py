@@ -92,6 +92,38 @@ def main():
               and verify_json.get("slot") == "B", err or out)
         rc, out, err = run(["verify", "--bundle-dir", bundle, "--slot", "B", "--keyring", kr])
         check("verify bundle with keyring", rc == 0, err or out)
+        # Path-traversal confinement: a pre-planted symlink at a bundle
+        # destination must be refused, never written through.
+        victim = os.path.join(d, "victim.txt")
+        with open(victim, "w") as f:
+            f.write("do-not-touch")
+        evil = os.path.join(d, "evil-bundle")
+        os.makedirs(evil)
+        os.symlink(victim, os.path.join(evil, "manifest.json"))
+        rc, out, err = run(pack_args(img, "B", key, man) +
+                           ["--bundle-dir", evil, "--json"])
+        try:
+            evil_err = json.loads(err)
+        except ValueError:
+            evil_err = {}
+        check("pack bundle symlink dest refused (--json error)",
+              rc == 1 and evil_err.get("error_type") == "RefusedError"
+              and "symlink" in evil_err.get("error", ""), err)
+        check("pack bundle symlink victim untouched",
+              open(victim).read() == "do-not-touch")
+        # Verify must likewise refuse a bundle whose image is a symlink.
+        linkbundle = os.path.join(d, "link-bundle")
+        os.makedirs(linkbundle)
+        shutil.copyfile(man, os.path.join(linkbundle, "manifest.json"))
+        os.symlink(img, os.path.join(linkbundle, "image.hdv"))
+        rc, out, err = run(["verify", "--bundle-dir", linkbundle, "--slot", "B",
+                            "--pubkey", pub, "--json"])
+        try:
+            link_err = json.loads(err)
+        except ValueError:
+            link_err = {}
+        check("verify bundle symlink image refused (--json error)",
+              rc == 1 and "symlink" in link_err.get("error", ""), err)
         # deterministic re-pack
         man2 = os.path.join(d, "m2.json")
         rc, _, err = run(pack_args(img, "B", key, man2) + ["--keyring", kr])
