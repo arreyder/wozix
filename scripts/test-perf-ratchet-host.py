@@ -128,6 +128,10 @@ def main():
        "known-bad tolerance above shipped 10% max is rejected")
     ck(bad(lambda c: c.__setitem__("ceiling", 130.0)),
        "known-bad stale 130 s ceiling is rejected")
+    ck(bad(lambda c: (c.__setitem__("baseline", 118.18),
+                      c.__setitem__("ceiling", 130.0))),
+       "known-bad re-derived stale 130 s ceiling via raised baseline "
+       "is rejected by the validator (A2-2494)")
     ck(bad(lambda c: c.__setitem__("objective", c["baseline"])),
        "known-bad objective >= baseline is rejected")
     ck(bad(lambda c: c.__setitem__("baseline", c["ceiling"])),

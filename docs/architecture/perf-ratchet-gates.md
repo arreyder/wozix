@@ -304,3 +304,18 @@ capped at baseline) and closed the remaining alignment/input-parity gaps:
   `test-perf-ratchet-auto-host.py` 96 checks, scorer CONTRACT-TEST 64
   checks, fixture 198 mutations / 0 failures, and ROCK `perf_slice` 10/10
   via cargo. All 24 shipped contracts remain unchanged.
+
+## A2-2494: stale 130 s du gate pinned in the validators
+
+The shipped `dogfood:du /bin` ceiling (121.55 s, from the A2-1949 qualified
+baseline 110.5 s + 10% tolerance) already replaced the stale 130 s gate, but
+that bound was enforced only by shipped-document self-test assertions. An
+adversarial audit found that a contract doc raising the du baseline to
+118.18 s with a consistent ceiling of 130.0 s passed `validate_contract_doc`
+(and the ROCK Rust parser), re-deriving the stale gate by manual edit.
+
+Both validators now pin `dogfood:du /bin`: baseline must not exceed the last
+qualified baseline (110.5 s; ratchets only move down from it) and ceiling
+must stay below 130 s. The scorer self-test, `test-perf-ratchet-host.py`,
+and ROCK `perf_slice` each carry a known-bad re-derived-130 s case. No
+shipped contract values changed; 0 guest bytes.

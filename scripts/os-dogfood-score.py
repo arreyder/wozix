@@ -201,6 +201,15 @@ WINDOWS = [
 CONTRACTS_PATH = Path(__file__).resolve().with_name('perf-contracts.json')
 CONTRACT_SCHEMA = 'a2-perf-contracts-v1'
 ABSOLUTE_MAX_TOLERANCE_PCT = 25.0
+# A2-2494: the A2-1949 qualified `du /bin` baseline (110.5 s) is the origin
+# of every legitimate ratchet (ratchets only move down), so a contract doc
+# whose du baseline exceeds it -- or whose ceiling reaches the stale 130 s
+# gate -- is a manual upward edit re-deriving the replaced gate, not a
+# ratchet. Reject it in the validator itself (mirrored in
+# tests/ephyra/src/perf.rs), not only in shipped-doc self-test assertions.
+DU_BIN_CONTRACT_NAME = 'dogfood:du /bin'
+DU_BIN_MAX_BASELINE_S = Decimal('110.5')
+DU_BIN_STALE_CEILING_S = Decimal('130.0')
 UNITS = ('s', 'cycles')
 # A2-2195 audit: close the kind/unit/name-prefix gap so a malformed dogfood
 # row cannot masquerade as a ROCK guardrail (or vice versa) while both
@@ -494,6 +503,18 @@ def validate_contract_doc(doc):
                                       % (where, ceil, want))
                 except ContractError as exc:
                     errors.append('%s: %s' % (where, exc))
+            if c.get('name') == DU_BIN_CONTRACT_NAME:
+                if base > DU_BIN_MAX_BASELINE_S:
+                    errors.append(
+                        '%s: baseline %s exceeds last qualified baseline '
+                        '%s (ratchets only move down; a raised baseline '
+                        're-derives the stale 130 s gate)'
+                        % (where, base, DU_BIN_MAX_BASELINE_S))
+                if ceil >= DU_BIN_STALE_CEILING_S:
+                    errors.append(
+                        '%s: ceiling %s reaches the stale 130 s du /bin '
+                        'gate; ceilings derive from baseline + bounded '
+                        'tolerance only' % (where, ceil))
         xfail = c.get('xfail_issue')
         if xfail is not None:
             if kind != 'dogfood-latency':
@@ -1679,6 +1700,10 @@ def contract_self_test():
        'known-bad tolerance 30% is rejected')
     ck(bad_contract(lambda c: c.__setitem__('ceiling', 130.0)),
        'known-bad stale 130 s du ceiling is rejected')
+    ck(bad_contract(lambda c: (c.__setitem__('baseline', 118.18),
+                              c.__setitem__('ceiling', 130.0))),
+       'known-bad re-derived stale 130 s du ceiling via raised baseline '
+       'is rejected by the validator (A2-2494)')
     ck(bad_contract(lambda c: c.__setitem__('objective', c['baseline'])),
        'known-bad objective >= baseline is rejected')
     ck(bad_contract(lambda c: c.__setitem__('baseline', c['ceiling'])),
