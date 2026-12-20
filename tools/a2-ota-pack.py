@@ -83,7 +83,13 @@ def run_sysupdate(args):
 
 
 def _pop_value(args, flag):
-    """Remove ``flag value`` from args; return value or None."""
+    """Remove ``flag value`` or ``flag=value`` from args; return value or None."""
+    prefix = flag + "="
+    for i, arg in enumerate(args):
+        if arg.startswith(prefix):
+            value = arg[len(prefix):]
+            del args[i]
+            return value
     if flag in args:
         i = args.index(flag)
         if i + 1 >= len(args):
@@ -95,6 +101,23 @@ def _pop_value(args, flag):
     return None
 
 
+def _peek_value(args, flag):
+    """Return the value of ``flag value`` or ``flag=value`` without mutating."""
+    prefix = flag + "="
+    for arg in args:
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+    if flag in args:
+        i = args.index(flag)
+        if i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
+def _has_flag(args, flag):
+    return _peek_value(args, flag) is not None or flag in args
+
+
 def do_pack(args):
     json_mode = "--json" in args
     bundle = _pop_value(args, "--bundle-dir")
@@ -103,9 +126,11 @@ def do_pack(args):
         return rc
     if bundle:
         out = _pop_value(args, "--out")
-        image = _pop_value(list(args), "--image")  # read-only peek
+        image = _peek_value(args, "--image")
         if not out:
             return _fail("--bundle-dir requires --out MANIFEST", json_mode, rc=2)
+        if not image:
+            return _fail("--bundle-dir requires --image IMAGE", json_mode, rc=2)
         refusal = _symlink_refusal(bundle, (BUNDLE_MANIFEST, BUNDLE_IMAGE))
         if refusal:
             return _fail(refusal, json_mode)
@@ -126,7 +151,7 @@ def do_pack(args):
 def do_verify(args):
     bundle = _pop_value(args, "--bundle-dir")
     if bundle:
-        if "--manifest" in args or "--image" in args:
+        if _has_flag(args, "--manifest") or _has_flag(args, "--image"):
             return _fail("--bundle-dir replaces --manifest/--image",
                          "--json" in args, rc=2)
         refusal = _symlink_refusal(bundle, (BUNDLE_MANIFEST, BUNDLE_IMAGE))
