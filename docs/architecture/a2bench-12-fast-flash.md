@@ -152,8 +152,8 @@ handler with `FL_UNIT1`/`FL_NOCRC`; it does not yet implement a `FL_WINDOW`
 START flag, in-flight acceptance, or the guest Slot-6 shim. The host window
 tests use a scripted Apple, so they verify the host protocol and fail-closed
 behaviour, not real W5100/W5500 RX-ring capacity. Host tests are 11
-A2-958 tests + 41 fast tests (`scripts/test-a2flash-fast.py`, A2-2037/A2-2046/
-A2-2069/A2-2226/A2-2257/A2-2287/A2-2351/A2-2373/A2-2401) + the CoGS host tests (`tools/test-a2cogs_slot6.py`, 23 tests, A2-2201/A2-2250/A2-2401).
+A2-958 tests + 43 fast tests (`scripts/test-a2flash-fast.py`, A2-2037/A2-2046/
+A2-2069/A2-2226/A2-2257/A2-2287/A2-2351/A2-2373/A2-2401/A2-2428) + the CoGS host tests (`tools/test-a2cogs_slot6.py`, 27 tests, A2-2201/A2-2250/A2-2401/A2-2428).
 
 ## 5. Estimated 16 MiB Drive-4 flash time
 

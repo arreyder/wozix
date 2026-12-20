@@ -236,6 +236,58 @@ class ReceiverTests(unittest.TestCase):
         frame, _ = reply_next(rec.take_reply())
         self.assertEqual((frame.kind, frame.status), (rp.T_NACK, rp.ST_PROTOCOL))
 
+    def test_malformed_abort_does_not_reset_session(self):
+        image = sample_image(64)
+        rec = rp.MockReceiver()
+        rec.feed(rp.encode_frame(rp.T_START, 0, payload=start_body(
+            len(image), rp.image_crc32(image), 64)))
+        reply_next(rec.take_reply())
+        rec.feed(rp.encode_frame(rp.T_DATA, 1, offset=0, payload=image[:32]))
+        reply_next(rec.take_reply())
+        for seq, kwargs in ((2, {'status': 1}), (3, {'payload': b'x'})):
+            rec.feed(rp.encode_frame(rp.T_ABORT, seq, **kwargs))
+            frame, nxt = reply_next(rec.take_reply())
+            self.assertEqual((frame.kind, frame.seq, frame.status, nxt),
+                             (rp.T_NACK, seq, rp.ST_PROTOCOL, 32))
+            self.assertEqual((rec.state, rec.received), ('receiving', 32))
+            self.assertEqual(rec.image(), image[:32])
+        rec.feed(rp.encode_frame(rp.T_ABORT, 4))
+        frame, nxt = reply_next(rec.take_reply())
+        self.assertEqual((frame.kind, frame.status, nxt),
+                         (rp.T_ACK, rp.ST_ABORTED, 0))
+        self.assertEqual(rec.state, 'idle')
+        self.assertEqual(rec.image(), b'')
+
+    def test_resume_mismatch_returns_busy_and_matching_resume_acks_prefix(self):
+        image = sample_image(200)
+        other = sample_image(200, seed=1)
+        rec = rp.MockReceiver()
+        start = rp.START_PAYLOAD.pack(len(image), rp.image_crc32(image), 64,
+                                      rp.image_sha256(image))
+        rec.feed(rp.encode_frame(rp.T_START, 0, payload=start))
+        reply_next(rec.take_reply())
+        rec.feed(rp.encode_frame(rp.T_DATA, 1, offset=0, payload=image[:64]))
+        reply_next(rec.take_reply())
+        mismatches = (
+            rp.START_PAYLOAD.pack(len(image) + 1, rp.image_crc32(image), 64,
+                                  rp.image_sha256(image)),
+            rp.START_PAYLOAD.pack(len(image), rp.image_crc32(image) ^ 1, 64,
+                                  rp.image_sha256(image)),
+            rp.START_PAYLOAD.pack(len(image), rp.image_crc32(image), 64,
+                                  rp.image_sha256(other)),
+            rp.LEGACY_START_PAYLOAD.pack(len(image), rp.image_crc32(image), 64),
+        )
+        for i, payload in enumerate(mismatches):
+            rec.feed(rp.encode_frame(rp.T_START, 2 + i, offset=64, payload=payload))
+            frame, nxt = reply_next(rec.take_reply())
+            self.assertEqual((frame.kind, frame.seq, frame.status, nxt),
+                             (rp.T_NACK, 2 + i, rp.ST_BUSY, 64), i)
+            self.assertEqual((rec.state, rec.received), ('receiving', 64))
+        rec.feed(rp.encode_frame(rp.T_START, 9, offset=64, payload=start))
+        frame, nxt = reply_next(rec.take_reply())
+        self.assertEqual((frame.kind, frame.status, nxt),
+                         (rp.T_ACK, rp.ST_OK, 64))
+
     def test_receiver_corrupt_image_and_end_faults(self):
         image = sample_image(80)
         for rec in (rp.MockReceiver(corrupt_image=True),
@@ -378,6 +430,65 @@ class StreamerTests(unittest.TestCase):
             if fault == 'corrupt-ack-once':
                 self.assertEqual(result['data_frames'], chunks + 1)
             self.assertEqual(result['aborts_sent'], 0, fault)
+
+    def test_progress_percentages_are_monotonic_and_bounded(self):
+        image = sample_image(333)
+        rec = rp.MockReceiver()
+        tr = rp.MockTransport(rec)
+        msgs = []
+        streamer = rp.ImageStreamer(tr, chunk_size=64, timeout=0.015,
+                                    retries=3, transport_name='mock',
+                                    say=msgs.append)
+        try:
+            result = streamer.run(image)
+        finally:
+            tr.close()
+        self.assertTrue(result['ok'])
+        percentages = [int(m[:-1]) for m in msgs if m.endswith('%')]
+        self.assertTrue(percentages, msgs)
+        self.assertEqual(percentages, sorted(percentages))
+        self.assertTrue(all(0 <= p <= 100 for p in percentages), percentages)
+        self.assertEqual(rec.image(), image)
+
+    def test_request_rejects_fault_malformed_and_wrong_ack(self):
+        image = sample_image(64)
+
+        class OneReply:
+            def __init__(self, reply):
+                self.reply = reply
+                self.sent = []
+
+            def send(self, data):
+                self.sent.append(bytes(data))
+
+            def recv(self, timeout):
+                reply, self.reply = self.reply, None
+                return reply if reply is not None else b''
+
+            def close(self):
+                pass
+
+        cases = (
+            (rp.encode_frame(rp.T_FAULT, 0, rp.ST_PROTOCOL, 0,
+                             struct.pack('<I', 0)), 'receiver fault'),
+            (rp.encode_frame(rp.T_ACK, 0, rp.ST_OK, 0, b'\x00\x00'),
+             'malformed ACK response'),
+            (rp.encode_frame(rp.T_ACK, 0, rp.ST_OK, 4,
+                             struct.pack('<I', 4)),
+             'fresh START acknowledged offset 4'),
+        )
+        for reply, needle in cases:
+            tr = OneReply(reply)
+            streamer = rp.ImageStreamer(tr, chunk_size=64, timeout=0.05,
+                                        retries=1, transport_name='mock')
+            try:
+                with self.assertRaises(rp.Refused, msg=needle) as ctx:
+                    streamer.run(image)
+            finally:
+                tr.close()
+            self.assertIn(needle, str(ctx.exception))
+            self.assertEqual(streamer.aborts_sent, 1)
+            self.assertEqual(len(tr.sent), 2)       # request + ABORT
 
     def test_boundary_chunk_sizes_and_tiny_image(self):
         for image in (b'x', sample_image(17), sample_image(240), sample_image(241)):

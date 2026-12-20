@@ -211,34 +211,42 @@ def close_frame(sock):
     return frame(OP_CLOSE, bytes((sock,)))
 
 
+def _sock(value, what='socket'):
+    if not 0 <= value < SOCKET_COUNT:
+        raise ValueError('%s must be 0..%d' % (what, SOCKET_COUNT - 1))
+    return value
+
+
 def parse_connected(payload):
     if len(payload) != 2:
         raise ValueError('CONNECTED must be sock, result')
-    return {'sock': payload[0], 'result': payload[1]}
+    return {'sock': _sock(payload[0], 'CONNECTED socket'), 'result': payload[1]}
 
 
 def parse_send_ack(payload):
     if len(payload) != 2:
         raise ValueError('SEND_ACK must be sock, result')
-    return {'sock': payload[0], 'result': payload[1]}
+    return {'sock': _sock(payload[0], 'SEND_ACK socket'), 'result': payload[1]}
 
 
 def parse_data(payload):
     if not 1 <= len(payload) <= 1 + MAX_DATA_EVENT:
         raise ValueError('DATA payload is sock + 1..1024 bytes')
-    return {'sock': payload[0], 'data': payload[1:]}
+    return {'sock': _sock(payload[0], 'DATA socket'), 'data': payload[1:]}
 
 
 def parse_closed(payload):
     if len(payload) != 2:
         raise ValueError('CLOSED must be sock, reason')
-    return {'sock': payload[0], 'reason': payload[1]}
+    return {'sock': _sock(payload[0], 'CLOSED socket'), 'reason': payload[1]}
 
 
 def parse_error(payload):
     if len(payload) < 3:
         raise ValueError('ERROR needs sock, code, msg_len')
     sock, code, n = payload[0], payload[1], payload[2]
+    if sock != 0xFF and not 0 <= sock < SOCKET_COUNT:
+        raise ValueError('ERROR socket must be 0..%d or 0xFF' % (SOCKET_COUNT - 1))
     if len(payload) != 3 + n:
         raise ValueError('ERROR message length mismatch')
     return {'sock': sock, 'code': code, 'message': payload[3:].decode('ascii', 'replace')}
@@ -250,6 +258,8 @@ def _ipv4(value, what):
             return ipaddress.IPv4Address(value).packed
         except ipaddress.AddressValueError as exc:
             raise ValueError('invalid %s address: %s' % (what, value)) from exc
+    if isinstance(value, int):
+        raise ValueError('%s must be 4 bytes' % what)
     try:
         raw = bytes(value)
     except (TypeError, ValueError) as exc:

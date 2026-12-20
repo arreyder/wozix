@@ -67,9 +67,11 @@ inside the WPU CDC adapter's 1024-byte rings and 266-byte WPU frame envelope.
    START carried a digest), then replies `ACK` with next offset = total, or
    `NACK IMAGE_CRC`/`IMAGE_SHA256`/`BAD_OFFSET`/`PROTOCOL`.
    A duplicate END after a lost ACK is idempotent.
-4. `ABORT` (status `0`) resets the receiver session and is ACKed with
-   `ABORTED`; the host sends it best-effort on any failure. `FAULT` is a
-   terminal receiver refusal.
+4. `ABORT` (status `0`, empty payload) resets the receiver session and is
+   ACKed with `ABORTED`; malformed ABORT requests (nonzero status or payload)
+   are refused with `NACK PROTOCOL` without resetting an active session. The
+   host sends ABORT best-effort on any failure. `FAULT` is a terminal receiver
+   refusal.
 
 ### Host retry and fail-closed rules
 
