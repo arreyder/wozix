@@ -1,4 +1,4 @@
-# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390 / A2-2413)
 
 Status: **HOST harness/scenario design and live/mock measurement only**. No
 guest, kernel, syscall, ABI, or card bytes change; no MAME boot is required.
@@ -35,7 +35,14 @@ to 1.0 s and adds pure `assess_drift` warmup/soak comparison. A2-2390
 exposes bounded warmup/soak measurement on the CLI
 (`--warmup-windows`/`--soak-windows`/`--drift-max-ratio`/
 `--drift-max-delta-s`, schema `a2-tail-live-soak-v1`) while preserving the
-default single-run JSON shape.
+default single-run JSON shape. A2-2413 adds bounded profile scoring over
+the 1..4-user live/mock matrix and raw sample sets: closed-schema
+`a2-tail-live-profiles-v1` ceilings/floors
+(`tests/perf/workstation-tail-live-profiles.json`), deterministic
+nearest-rank p50/p95/p99 + throughput scoring
+(`a2-tail-live-profile-score-v1` / `a2-tail-live-sample-score-v1`), and
+fail-closed missing/malformed/regressed validation wired through
+`scripts/test-workstation-tail-latency-host.py`.
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
@@ -457,6 +464,55 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 matrix/hygiene tests
   mode soak JSON is byte-identical and performs no I/O, threads, or clock
   reads.
 
+## 8. Profile ceiling/floor scoring (A2-2413)
+
+`tests/perf/workstation-tail-live-profiles.json` (`a2-tail-live-profiles-v1`)
+defines closed per-user profiles for users **1..4** and workloads
+**interactive / http / fs**: each workload carries `p50_ceiling_s`,
+`p95_ceiling_s`, `p99_ceiling_s` (ordered `p50 <= p95 <= p99`) and a
+`throughput_floor_ops_s`. Thresholds are derived from the deterministic
+`--mock --all-users --ops-per-user 20` fixture (wall_s=1.0): latency ceilings
+are 2x the mock baseline rounded up to 0.01 s and throughput floors are 25%
+of the mock baseline; they are host-only structural guards, not guest/MAME
+qualification targets.
+
+`tools/a2tail-live.py` adds pure scoring APIs and a bounded CLI mode:
+
+```sh
+python3 -I -B tools/a2tail-live.py --mock --all-users --ops-per-user 20 --json > matrix.json
+python3 -I -B tools/a2tail-live.py --score-matrix matrix.json \
+    --profiles tests/perf/workstation-tail-live-profiles.json --json
+python3 -I -B tools/test-a2tail-live.py
+python3 -I -B scripts/test-workstation-tail-latency-host.py
+```
+
+- `validate_profiles(doc)` / `load_profiles(path)`: strict UTF-8 JSON with
+  duplicate-key and non-finite-constant rejection, 64 KiB bound, exact top /
+  profile / workload / limit keys, users must be `[1,2,3,4]` in order, finite
+  positive bounds, and ordered latency ceilings. `load_matrix_file(path)`
+  bounds matrix JSON to 4 MiB; `score_matrix(matrix, profiles)` deeply
+  validates the matrix schema, 4 runs, 4 summary rows, workload stats,
+  percentile ordering, count/total consistency and summary-vs-run equality
+  before comparing every p50/p95/p99 and throughput cell (48 checks).
+- `score_profile_samples(users, samples, wall_s, profiles)`: validates raw
+  per-workload latency lists (exact workload set, non-empty finite non-negative
+  samples, bounded total <=100000, finite non-negative walls), computes the
+  same deterministic nearest-rank p50/p95/p99 + throughput summary and applies
+  the user profile limits (12 checks). Missing, malformed, inconsistent or
+  regressed samples fail closed; a matrix with `pass=false` can never score
+  `pass=true` and its failures are prefixed `matrix:`.
+- `--score-matrix FILE --profiles FILE [--json]` scores a saved matrix report
+  and returns exit `0` PASS, `1` profile regression/matrix failure, or `2`
+  clean validation/usage error (`a2tail-live: ...` on stderr, no traceback);
+  measurement options cannot be combined with scoring. `--score-matrix` and
+  `--profiles` require each other, and scoring performs no sockets, threads,
+  clock reads or temporary-file I/O.
+- `scripts/test-workstation-tail-latency-host.py` is the dedicated HOST unit
+  suite (deterministic percentile/sample math, profile validation mutations,
+  matrix consistency/malformed/regression cases, boundary pass/fail, CLI
+  exit codes, purity and source/doc/wiring hygiene) and is wired into both
+  `scripts/test-trunk-ci.sh --host-only` and `scripts/test-host-scripts.sh`.
+
 ## Proven / Tested / Trusted / Out of Scope
 
 - **Proven (HOST):** deterministic 60 Hz tick model and scenario/contract
@@ -489,7 +545,12 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 matrix/hygiene tests
   tightens the default p99 ceiling to 1.0 s; A2-2390 exposes bounded
   warmup/soak windows with `a2-tail-live-soak-v1`, `assess_drift`
   first-vs-last p99 comparison, exact warmup discard accounting, and
-  fail-closed validation/drift/window failure propagation.
+  fail-closed validation/drift/window failure propagation. A2-2413 adds
+  closed profile ceiling/floor scoring over the 1..4-user matrix and raw
+  samples, deterministic nearest-rank p50/p95/p99 + throughput checks,
+  fail-closed missing/malformed/regressed handling, bounded `--score-matrix`
+  CLI mode, and the wired `scripts/test-workstation-tail-latency-host.py`
+  suite.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -521,7 +582,13 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 matrix/hygiene tests
   mock soak byte-identity, exact per-window projection, discarded warmup
   sample accounting, bounded live two-window soak, drift failure and
   generous-bound pass, window-failure propagation, no-I/O soak purity,
-  validation-before-I/O, and clean CLI exit-2 bounded errors.
+  validation-before-I/O, and clean CLI exit-2 bounded errors. A2-2413 tests
+  profile schema/key/bounds mutations, JSON duplicate/non-finite/oversized
+  rejection, all 1..4-user x interactive/http/fs ceiling/floor boundary
+  checks, p50/p95/p99/throughput regressions, matrix pass-failure
+  propagation, missing/inconsistent/malformed report rejection, raw-sample
+  percentile and regression cases, CLI exit 0/1/2 behavior, no-I/O purity,
+  and doc/wiring hygiene.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
@@ -533,7 +600,9 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 matrix/hygiene tests
   Live host timing is representative only of host loopback/FS scheduler
   behavior with a fail-closed 1.0 s default p99 ceiling (A2-2366); warmup/soak
   windows remain bounded host measurements, not guest timing, and `--mock`
-  values are synthetic deterministic fixtures, not measurements.
+  values are synthetic deterministic fixtures, not measurements. A2-2413
+  profile thresholds are host-only structural guards derived from the
+  deterministic mock fixture, not guest/MAME timing.
 - **Out of Scope:** booting MAME or ROCK in this HOST task; physical
   hardware/serial/network measurements; guest/kernel/ABI changes or
   builds; changing A2-2179's `scripts/os-dogfood-score.py` or

@@ -1,0 +1,98 @@
+{
+  "schema": "a2-tail-live-profiles-v1",
+  "description": "Host-only concurrent workstation tail-latency profile ceilings/floors for tools/a2tail-live.py --all-users. Derived from the deterministic mock fixture (--mock --all-users --ops-per-user 20, default fs_ops_total=users*ops, wall_s=1.0): latency ceilings are 2x the mock baseline rounded up to 0.01 s and throughput floors are 25% of the mock baseline ops/s. Live host loopback runs normally clear these with wide margin; the thresholds are host-only structural guards, not guest/MAME timing.",
+  "profiles": [
+    {
+      "users": 1,
+      "workloads": {
+        "interactive": {
+          "p50_ceiling_s": 0.05,
+          "p95_ceiling_s": 0.17,
+          "p99_ceiling_s": 0.17,
+          "throughput_floor_ops_s": 5.0
+        },
+        "http": {
+          "p50_ceiling_s": 0.03,
+          "p95_ceiling_s": 0.07,
+          "p99_ceiling_s": 0.07,
+          "throughput_floor_ops_s": 5.0
+        },
+        "fs": {
+          "p50_ceiling_s": 0.53,
+          "p95_ceiling_s": 0.63,
+          "p99_ceiling_s": 0.65,
+          "throughput_floor_ops_s": 5.0
+        }
+      }
+    },
+    {
+      "users": 2,
+      "workloads": {
+        "interactive": {
+          "p50_ceiling_s": 0.06,
+          "p95_ceiling_s": 0.18,
+          "p99_ceiling_s": 0.19,
+          "throughput_floor_ops_s": 10.0
+        },
+        "http": {
+          "p50_ceiling_s": 0.04,
+          "p95_ceiling_s": 0.08,
+          "p99_ceiling_s": 0.08,
+          "throughput_floor_ops_s": 10.0
+        },
+        "fs": {
+          "p50_ceiling_s": 0.57,
+          "p95_ceiling_s": 0.69,
+          "p99_ceiling_s": 0.69,
+          "throughput_floor_ops_s": 10.0
+        }
+      }
+    },
+    {
+      "users": 3,
+      "workloads": {
+        "interactive": {
+          "p50_ceiling_s": 0.08,
+          "p95_ceiling_s": 0.2,
+          "p99_ceiling_s": 0.2,
+          "throughput_floor_ops_s": 15.0
+        },
+        "http": {
+          "p50_ceiling_s": 0.05,
+          "p95_ceiling_s": 0.09,
+          "p99_ceiling_s": 0.09,
+          "throughput_floor_ops_s": 15.0
+        },
+        "fs": {
+          "p50_ceiling_s": 0.61,
+          "p95_ceiling_s": 0.73,
+          "p99_ceiling_s": 0.73,
+          "throughput_floor_ops_s": 15.0
+        }
+      }
+    },
+    {
+      "users": 4,
+      "workloads": {
+        "interactive": {
+          "p50_ceiling_s": 0.1,
+          "p95_ceiling_s": 0.21,
+          "p99_ceiling_s": 0.22,
+          "throughput_floor_ops_s": 20.0
+        },
+        "http": {
+          "p50_ceiling_s": 0.05,
+          "p95_ceiling_s": 0.1,
+          "p99_ceiling_s": 0.1,
+          "throughput_floor_ops_s": 20.0
+        },
+        "fs": {
+          "p50_ceiling_s": 0.65,
+          "p95_ceiling_s": 0.77,
+          "p99_ceiling_s": 0.77,
+          "throughput_floor_ops_s": 20.0
+        }
+      }
+    }
+  ]
+}
