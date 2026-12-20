@@ -54,6 +54,12 @@ blank XFAIL issue is never excused by ``--allow-xfail``; and non-finite,
 negative or non-numeric guest real values are always FAIL (never PASS or
 XFAIL), with malformed latency lines parsed positionally as None.
 
+A2-2448: adds HOST dogfood coverage for the A2-2440 command-option gaps
+(rgrep -i/-v/-n/-c, cut -f/-b, tr -d/-s/-c/-t, head/tail -n/-c/default,
+tar -tvf/-xf -C, stat -c %n/%F, du -sk) and pins every required invocation
+in DOGFOOD_OPTION_COVERAGE so legacy_self_test fails if a dogfood command
+form disappears.
+
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
       [--allow-xfail ISSUE ...]
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR --replay-fixed
@@ -99,6 +105,12 @@ P2_CHECKS = {
     'grepi', 'grepv', 'grepn', 'dus', 'dua',
     # A2-2380: wc -l/-c (A2-2367: only -w had a content assert).
     'wcl', 'wcc',
+    # A2-2448: A2-2440 dogfood option gaps (rgrep/cut/tr/head/tail/tar/
+    # stat/du) exercised as plain rc-recorded commands in tools2.msh and
+    # sys.msh, with content assertions below.
+    'rgrepi', 'rgrepv', 'rgrepn', 'rgrepc', 'cutf', 'cutb',
+    'trd', 'trs', 'trc', 'trt', 'headn', 'headc', 'headd',
+    'tailn', 'tailc', 'taild', 'tarv', 'tarc', 'statn', 'statf', 'dusk',
 }
 P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # Pillar 4 window layout: (open mark, close mark, label, rc-name, objective s).
@@ -128,6 +140,36 @@ XFAIL_CEILINGS = {
         'recorded_real_s': 14.53,   # OWNER-cited physical baseline -> A2-2085
         'recorded_emu_s': 16.6,     # A2-1949 MAME fixture baseline
     },
+}
+# A2-2448: A2-2440 dogfood flag gaps are plain commands in the Pillar 2
+# scripts; each required invocation is pinned here so deleting or silently
+# skipping an option form fails --self-test (0 MAME boots).
+DOGFOOD_OPTION_COVERAGE = {
+    'os-dogfood-tools2.msh': (
+        'rgrep -i QUOTED p2-quote.out',
+        'rgrep -v 2 p2-for.out',
+        'rgrep -n quoted p2-quote.out',
+        'rgrep -c a p2-unsorted',
+        'cut -f 2 -d : p2-colon',
+        'cut -b 1-2 p2-quote.out',
+        'tr -d a < p2-unsorted',
+        'tr -s a < p2-trdup',
+        'tr -c a x < p2-trdup',
+        'tr -t abc xy < p2-unsorted',
+        'head -n 2 p2-for.out',
+        'head -c 2 p2-for.out',
+        'head p2-for.out',
+        'tail -n 2 p2-for.out',
+        'tail -c 2 p2-for.out',
+        'tail p2-for.out',
+        'tar -tvf p2.tar',
+        'tar -xf p2.tar -C tarout2',
+    ),
+    'os-dogfood-sys.msh': (
+        'stat -c %n p2-catbig.out',
+        'stat -c %F p2-catbig.out',
+        'du -sk tarin',
+    ),
 }
 WINDOWS = [
     (1, 2, 'uptime', 'W0 uptime', 3.0),
@@ -1080,6 +1122,13 @@ def legacy_self_test(T):
     sys_msh = (Path(__file__).resolve().parent / 'os-dogfood-sys.msh').read_text()
     for needle in ('du -s tarin', 'du -a tarin'):
         ck(needle in sys_msh, 'A2-2249 option coverage: sys.msh runs %r' % needle)
+    # A2-2448: A2-2440 dogfood option-gap contract, including tools2.msh.
+    script_dir = Path(__file__).resolve().parent
+    for script_name, needles in DOGFOOD_OPTION_COVERAGE.items():
+        script_text = (script_dir / script_name).read_text()
+        for needle in needles:
+            ck(needle in script_text,
+               'A2-2448 option coverage: %s runs %r' % (script_name, needle))
 
     bad = sum(1 for ok, _ in checks if not ok)
     for ok, what in checks:
@@ -1130,6 +1179,28 @@ def fixture_self_test(root):
         'p2-dua.out': ('4\ttarin/a.txt', '4\ttarin', 'p2 du -a lists tarin/a.txt'),
         'p2-wcl.out': ('3', '2', 'p2 wc -l == 3'),
         'p2-wcc.out': ('6', '5', 'p2 wc -c == 6'),
+        'p2-rgrepi.out': ("it's quoted", 'nothing', 'p2 rgrep -i quoted'),
+        'p2-rgrepv.out': ('1\n3', '1\n2\n3', 'p2 rgrep -v keeps 1,3'),
+        'p2-rgrepn.out': ("1:it's quoted", "it's quoted", 'p2 rgrep -n quoted'),
+        'p2-rgrepc.out': ('1', '2', 'p2 rgrep -c a == 1'),
+        'p2-cutf.out': ('b', 'a', 'p2 cut -f 2 == b'),
+        'p2-cutb.out': ('it', 'qu', 'p2 cut -b 1-2 == it'),
+        'p2-trd.out': ('b\nc', 'b\nc\na', 'p2 tr -d a == b,c'),
+        'p2-trs.out': ('ab', 'aaab', 'p2 tr -s a == ab'),
+        'p2-trc.out': ('aaaxx', 'aaab', 'p2 tr -c a == aaaxx'),
+        'p2-trt.out': ('y\nc\nx', 'b\nc\na', 'p2 tr -t abc xy == y,c,x'),
+        'p2-headn.out': ('1\n2', '1', 'p2 head -n 2 == 1,2'),
+        'p2-headc.out': ('1\n', '1\n2', 'p2 head -c 2 == 1'),
+        'p2-headd.out': ('1\n2\n3', '1\n2', 'p2 head default == 1,2,3'),
+        'p2-tailn.out': ('2\n3', '3', 'p2 tail -n 2 == 2,3'),
+        'p2-tailc.out': ('3\n', '3\n2', 'p2 tail -c 2 == 3'),
+        'p2-taild.out': ('1\n2\n3', '1\n2', 'p2 tail default == 1,2,3'),
+        'p2-tarv.out': ('tarin/a.txt\ntarin/sub/b.txt', 'tarin/a.txt',
+                        'p2 tar -tvf lists names'),
+        'p2-tarc.out': ('one', 'two', 'p2 tar -xf -C extracted == one'),
+        'p2-statn.out': ('p2-catbig.out', 'other.out', 'p2 stat -c %n names file'),
+        'p2-statf.out': ('regular file', 'directory', 'p2 stat -c %F regular file'),
+        'p2-dusk.out': ('4\ttarin', '4\tother', 'p2 du -sk tarin summary'),
         'p2-grep.out': ("it's quoted", 'nothing', 'p2 grep quoted'),
         'p2-grepc.out': ('1', '2', 'p2 grep -c hello == 1'),
         'p2-cut.out': ('1\n2\n3', '1 2', 'p2 cut -c1 == 1,2,3'),
@@ -1211,6 +1282,9 @@ def fixture_self_test(root):
         'free', 'date', 'uname', 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings',
         'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
         'grepi', 'grepv', 'grepn', 'dus', 'dua', 'wcl', 'wcc',
+        'rgrepi', 'rgrepv', 'rgrepn', 'rgrepc', 'cutf', 'cutb',
+        'trd', 'trs', 'trc', 'trt', 'headn', 'headc', 'headd',
+        'tailn', 'tailc', 'taild', 'tarv', 'tarc', 'statn', 'statf', 'dusk',
     )
     p1 = [(f'P1 {name} rc=0', f'P1 {name} rc=1', f'p1 {name} rc=0', 'FAIL')
           for name in p1_success]
@@ -1286,11 +1360,12 @@ def fixture_self_test(root):
 
     rc, rows = score()
     expected = {row for _, _, row, _ in mutations}
-    # 177 rows are defined by the guest gate (138 pre-A2-2249 + 14 option
+    # 219 rows are defined by the guest gate (138 pre-A2-2249 + 14 option
     # rc rows + 14 option content rows + 2 A2-2380 wc rc rows + 9 A2-2380
-    # backfilled content rows). Check the set as well as
+    # backfilled content rows + 21 A2-2448 option rc rows + 21 A2-2448
+    # option content rows). Check the set as well as
     # the count, so accidental missing checks and untested additions fail.
-    if rc != 0 or set(rows) != expected or len(rows) != 177 or set(rows.values()) != {'PASS'}:
+    if rc != 0 or set(rows) != expected or len(rows) != 219 or set(rows.values()) != {'PASS'}:
         print(f'  FAIL known-good: rc={rc}, checks={len(rows)}, '
               f'missing={sorted(expected - rows.keys())}, '
               f'uncovered={sorted(rows.keys() - expected)}, '
@@ -1866,10 +1941,14 @@ def main():
                  'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
                  'grepi', 'grepv', 'grepn'):
         sect[name] = done_tools
-    for name in ('tar-cf', 'tar-tf', 'tar-a', 'tar-b'):
+    for name in ('tar-cf', 'tar-tf', 'tar-a', 'tar-b',
+                 'rgrepi', 'rgrepv', 'rgrepn', 'rgrepc', 'cutf', 'cutb',
+                 'trd', 'trs', 'trc', 'trt', 'headn', 'headc', 'headd',
+                 'tailn', 'tailc', 'taild', 'tarv', 'tarc'):
         sect[name] = done_tar
     for name in ('du', 'df', 'ps', 'id', 'which', 'lsslot', 'free', 'date', 'uname',
-                 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings', 'dus', 'dua'):
+                 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings', 'dus', 'dua',
+                 'statn', 'statf', 'dusk'):
         sect[name] = done_sys
     donel = 'L-DONE' in (lat or '')
 
@@ -1991,6 +2070,56 @@ def main():
     s.add(2, 'p2 catbig >4096 + hello',
           len(catbig.encode('utf-8', 'replace')) > 4096 and catbig.rstrip().endswith('hello'),
           '%d bytes' % len(catbig))
+    # A2-2448: content assertions for the A2-2440 dogfood option gaps
+    # (rgrep/cut/tr/head/tail/tar/stat/du must emit the option's bytes, not
+    # only exit 0).
+    s.add(2, 'p2 rgrep -i quoted',
+          'quoted' in (read(os.path.join(ex, 'p2-rgrepi.out')) or ''))
+    s.add(2, 'p2 rgrep -v keeps 1,3',
+          (read(os.path.join(ex, 'p2-rgrepv.out')) or '').split() == ['1', '3'])
+    s.add(2, 'p2 rgrep -n quoted',
+          bool(re.search(r'(?m)^\d+:.*quoted',
+                         read(os.path.join(ex, 'p2-rgrepn.out')) or '')))
+    s.add(2, 'p2 rgrep -c a == 1',
+          (read(os.path.join(ex, 'p2-rgrepc.out')) or '').strip() == '1')
+    s.add(2, 'p2 cut -f 2 == b',
+          (read(os.path.join(ex, 'p2-cutf.out')) or '').strip() == 'b')
+    s.add(2, 'p2 cut -b 1-2 == it',
+          (read(os.path.join(ex, 'p2-cutb.out')) or '').strip() == 'it')
+    s.add(2, 'p2 tr -d a == b,c',
+          (read(os.path.join(ex, 'p2-trd.out')) or '').split() == ['b', 'c'])
+    s.add(2, 'p2 tr -s a == ab',
+          (read(os.path.join(ex, 'p2-trs.out')) or '').strip() == 'ab')
+    s.add(2, 'p2 tr -c a == aaaxx',
+          (read(os.path.join(ex, 'p2-trc.out')) or '').strip() == 'aaaxx')
+    s.add(2, 'p2 tr -t abc xy == y,c,x',
+          (read(os.path.join(ex, 'p2-trt.out')) or '').split() == ['y', 'c', 'x'])
+    s.add(2, 'p2 head -n 2 == 1,2',
+          (read(os.path.join(ex, 'p2-headn.out')) or '').split() == ['1', '2'])
+    s.add(2, 'p2 head -c 2 == 1',
+          (read(os.path.join(ex, 'p2-headc.out')) or '') == '1\n')
+    s.add(2, 'p2 head default == 1,2,3',
+          (read(os.path.join(ex, 'p2-headd.out')) or '').split() == ['1', '2', '3'])
+    s.add(2, 'p2 tail -n 2 == 2,3',
+          (read(os.path.join(ex, 'p2-tailn.out')) or '').split() == ['2', '3'])
+    s.add(2, 'p2 tail -c 2 == 3',
+          (read(os.path.join(ex, 'p2-tailc.out')) or '') == '3\n')
+    s.add(2, 'p2 tail default == 1,2,3',
+          (read(os.path.join(ex, 'p2-taild.out')) or '').split() == ['1', '2', '3'])
+    tarv = read(os.path.join(ex, 'p2-tarv.out')) or ''
+    s.add(2, 'p2 tar -tvf lists names',
+          'tarin/a.txt' in tarv and 'tarin/sub/b.txt' in tarv)
+    s.add(2, 'p2 tar -xf -C extracted == one',
+          (read(os.path.join(ex, 'p2-tarc.out')) or '').strip() == 'one')
+    s.add(2, 'p2 stat -c %n names file',
+          'p2-catbig.out' in (read(os.path.join(ex, 'p2-statn.out')) or ''))
+    s.add(2, 'p2 stat -c %F regular file',
+          (read(os.path.join(ex, 'p2-statf.out')) or '').strip() == 'regular file')
+    dusk = [ln for ln in (read(os.path.join(ex, 'p2-dusk.out')) or '').splitlines()
+            if ln.strip()]
+    s.add(2, 'p2 du -sk tarin summary',
+          len(dusk) == 1 and dusk[0].split()[0].isdigit()
+          and 'tarin' in dusk[0])
     s.add(2, 'p2 tarlist paths', 'tarin/a.txt' in (read(os.path.join(ex, 'p2-tarlist.out')) or ''))
     uname = read(os.path.join(ex, 'p2-uname.out')) or ''
     s.add(2, 'p2 uname Wozix', 'Wozix' in uname, uname.strip()[:60])

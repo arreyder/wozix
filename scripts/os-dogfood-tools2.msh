@@ -1,4 +1,5 @@
 # A2-1928 Pillar 2 (part B): tar create/list/extract round-trip on RC4.
+# A2-2448 adds A2-2440 dogfood option coverage (rgrep/cut/tr/head/tail/tar).
 # Staged at /root/os-dogfood-tools2.msh; appends to the p2.log of part A.
 D=/root/os-dogfood
 cd $D
@@ -18,4 +19,45 @@ cmp tarin/a.txt tarout/tarin/a.txt
 echo P2 tar-a rc=$? >> p2.log
 cmp tarin/sub/b.txt tarout/tarin/sub/b.txt
 echo P2 tar-b rc=$? >> p2.log
+# A2-2448: A2-2440 dogfood option gaps (rgrep/cut/tr/head/tail/tar).
+rgrep -i QUOTED p2-quote.out > p2-rgrepi.out
+echo P2 rgrepi rc=$? >> p2.log
+rgrep -v 2 p2-for.out > p2-rgrepv.out
+echo P2 rgrepv rc=$? >> p2.log
+rgrep -n quoted p2-quote.out > p2-rgrepn.out
+echo P2 rgrepn rc=$? >> p2.log
+rgrep -c a p2-unsorted > p2-rgrepc.out
+echo P2 rgrepc rc=$? >> p2.log
+echo a:b:c > p2-colon
+cut -f 2 -d : p2-colon > p2-cutf.out
+echo P2 cutf rc=$? >> p2.log
+cut -b 1-2 p2-quote.out > p2-cutb.out
+echo P2 cutb rc=$? >> p2.log
+echo aaab > p2-trdup
+tr -d a < p2-unsorted > p2-trd.out
+echo P2 trd rc=$? >> p2.log
+tr -s a < p2-trdup > p2-trs.out
+echo P2 trs rc=$? >> p2.log
+tr -c a x < p2-trdup > p2-trc.out
+echo P2 trc rc=$? >> p2.log
+tr -t abc xy < p2-unsorted > p2-trt.out
+echo P2 trt rc=$? >> p2.log
+head -n 2 p2-for.out > p2-headn.out
+echo P2 headn rc=$? >> p2.log
+head -c 2 p2-for.out > p2-headc.out
+echo P2 headc rc=$? >> p2.log
+head p2-for.out > p2-headd.out
+echo P2 headd rc=$? >> p2.log
+tail -n 2 p2-for.out > p2-tailn.out
+echo P2 tailn rc=$? >> p2.log
+tail -c 2 p2-for.out > p2-tailc.out
+echo P2 tailc rc=$? >> p2.log
+tail p2-for.out > p2-taild.out
+echo P2 taild rc=$? >> p2.log
+tar -tvf p2.tar > p2-tarv.out
+echo P2 tarv rc=$? >> p2.log
+mkdir tarout2
+tar -xf p2.tar -C tarout2
+echo P2 tarc rc=$? >> p2.log
+cat tarout2/tarin/a.txt > p2-tarc.out
 echo P2-TAR-DONE >> p2.log
