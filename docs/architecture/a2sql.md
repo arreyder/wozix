@@ -1,4 +1,4 @@
-# a2sql — minimal flat-file SQL reference for a 64K-class guest (A2-2153; DELETE delta A2-2172)
+# a2sql — minimal flat-file SQL reference for a 64K-class guest (A2-2153; DELETE delta A2-2172; A2-2475 hardening)
 
 Status: **HOST reference/design only**. No guest code, syscall, or ABI change.
 The executable reference is `tools/a2sql.py` (unit test oracle
@@ -135,6 +135,13 @@ echo "INSERT INTO USERS VALUES (3, 'Cy')" | python3 -I -B tools/a2sql.py -d DIR
 `SELECT` prints a tab-separated header then one row per line; other
 statements print nothing. Errors print `a2sql: <message>` to stderr and exit
 `2`; success exits `0`.
+
+A2-2475 hardening: SQL whitespace is strictly ASCII (`SP`, `TAB`, CR, LF,
+FF, VT); other Unicode/control separators fail closed instead of being
+silently accepted, and host table reads are bounded to `MAX_FILE_BYTES + 1`
+before strict decode. `tools/test-fun-demo-host-regressions.py` covers these
+edges plus CLI JSON errors for invalid UTF-8 stdin and huge numeric
+literals; wired into both host gates.
 
 ## 4. Proven / Tested / Trusted / Out of scope
 

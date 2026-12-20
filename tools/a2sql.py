@@ -286,7 +286,7 @@ def _tokenize(sql: str) -> list[tuple[str, object, int]]:
     i, n = 0, len(sql)
     while i < n:
         ch = sql[i]
-        if ch.isspace():
+        if ch in " \t\r\n\f\v":
             i += 1
             continue
         if ch in "(),;*=":
@@ -577,7 +577,8 @@ class Database:
         if not path.is_file():
             raise SqlError(f"table {path.stem} does not exist")
         try:
-            data = path.read_bytes()
+            with path.open("rb") as handle:
+                data = handle.read(MAX_FILE_BYTES + 1)
         except OSError as exc:
             raise SqlError(f"cannot read table {path.name}: {exc}") from exc
         return decode_table(data)
