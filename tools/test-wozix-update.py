@@ -742,5 +742,144 @@ class SignedABCliTests(AssetTestCase):
             self.assertEqual(json.loads(same.stdout)["changed_chunks"], 0)
 
 
+class JsonOutputTests(AssetTestCase):
+    """A2-2270: --json results for manifest/1 and delegated manifest/2."""
+
+    def test_pack_and_verify_json_manifest1_and_ab(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2270-json-") as d:
+            img_sha = hashlib.sha256(read_bytes(self.img)).hexdigest()
+            # manifest/1 signed pack --json --out
+            m1 = os.path.join(d, "m1.json")
+            p = self.pack1(m1, key=self.rel, extra=["--json"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            r = json.loads(p.stdout)
+            self.assertEqual(r["schema"], "wozix-update/result/1")
+            self.assertEqual(r["command"], "pack")
+            self.assertIs(r["ok"], True)
+            self.assertEqual(r["manifest_schema"], SCHEMA1)
+            self.assertEqual(r["out"], m1)
+            self.assertEqual(r["manifest_sha256"],
+                             hashlib.sha256(read_bytes(m1)).hexdigest())
+            self.assertEqual(r["image_sha256"], img_sha)
+            self.assertEqual(r["key_id"], key_id(self.rel_pub))
+            self.assertIs(r["signed"], True)
+            self.assertIsNone(r["slot"])
+            self.assertIsNone(r["rollback_index"])
+            self.assertEqual(r["commit"], COMMIT)
+            self.assertEqual(r["source_date_epoch"], int(EPOCH))
+            self.assertIsNone(r["version"])
+
+            # unsigned manifest/1 pack --json
+            m1u = os.path.join(d, "m1u.json")
+            p = self.pack1(m1u, extra=["--json"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            ru = json.loads(p.stdout)
+            self.assertIs(ru["signed"], False)
+            self.assertIsNone(ru["key_id"])
+
+            # manifest/1 verify --json (signed and unsigned)
+            p = run(["verify", "--manifest", m1, "--image", self.img,
+                     "--pubkey", self.rel_pub, "--json"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            rv = json.loads(p.stdout)
+            self.assertEqual(rv["schema"], "wozix-update/result/1")
+            self.assertEqual(rv["command"], "verify")
+            self.assertIs(rv["ok"], True)
+            self.assertEqual(rv["manifest_schema"], SCHEMA1)
+            self.assertIsNone(rv["slot"])
+            self.assertIsNone(rv["rollback_index"])
+            self.assertEqual(rv["image_sha256"], img_sha)
+            self.assertEqual(rv["key_id"], key_id(self.rel_pub))
+            self.assertIs(rv["signed"], True)
+            self.assertEqual(rv["unit"], 4)
+            self.assertEqual(rv["chunks"], 256)
+            p = run(["verify", "--manifest", m1u, "--image", self.img,
+                     "--allow-unsigned", "--json"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIs(json.loads(p.stdout)["signed"], False)
+            t = run(["verify", "--manifest", m1, "--image", self.img,
+                     "--pubkey", self.rel_pub])
+            self.assertEqual(t.returncode, 0, t.stderr)
+            self.assertTrue(t.stdout.startswith("verify: OK  unit=4"))
+
+            # manifest/2 pack --json --out
+            m2 = os.path.join(d, "m2.json")
+            p = self.pack2(m2, slot="A", rbi=4, key=self.rel,
+                           extra=["--json"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            r2 = json.loads(p.stdout)
+            self.assertEqual(r2["schema"], "wozix-update/result/1")
+            self.assertEqual(r2["command"], "pack")
+            self.assertIs(r2["ok"], True)
+            self.assertEqual(r2["manifest_schema"], SCHEMA2)
+            self.assertEqual(r2["out"], m2)
+            self.assertEqual(r2["manifest_sha256"],
+                             hashlib.sha256(read_bytes(m2)).hexdigest())
+            self.assertEqual(r2["slot"], "A")
+            self.assertEqual(r2["rollback_index"], 4)
+            self.assertEqual(r2["commit"], COMMIT)
+            self.assertEqual(r2["source_date_epoch"], int(EPOCH))
+            self.assertEqual(r2["version"], "2.0")
+            self.assertEqual(r2["image_sha256"], img_sha)
+            self.assertEqual(r2["key_id"], key_id(self.rel_pub))
+
+            # manifest/2 verify --json with BCB view
+            bcb = os.path.join(d, "bcb.bin")
+            self.assertEqual(run(["bcb-init", "--out", bcb, "--active", "B"],
+                                 tool=SYSUPDATE).returncode, 0)
+            p = self.verify2(m2, slot="A", pub=self.rel_pub, bcb=bcb,
+                             extra=["--json"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            rv2 = json.loads(p.stdout)
+            self.assertEqual(rv2["schema"], "wozix-update/result/1")
+            self.assertEqual(rv2["command"], "verify")
+            self.assertIs(rv2["ok"], True)
+            self.assertEqual(rv2["manifest_schema"], SCHEMA2)
+            self.assertEqual(rv2["slot"], "A")
+            self.assertEqual(rv2["rollback_index"], 4)
+            self.assertEqual(rv2["image_sha256"], img_sha)
+            self.assertEqual(rv2["key_id"], key_id(self.rel_pub))
+            self.assertIs(rv2["signed"], True)
+            self.assertEqual(rv2["bcb_view"]["active"], "B")
+            self.assertEqual(rv2["bcb_view"]["min_rollback"], 0)
+
+            # Downgrade guard: commit B rbi=5, then A rbi=4 is refused.
+            bcb2 = os.path.join(d, "bcb2.bin")
+            self.assertEqual(run(["bcb-init", "--out", bcb2, "--active", "A"],
+                                 tool=SYSUPDATE).returncode, 0)
+            m5 = os.path.join(d, "m5.json")
+            self.assertEqual(self.pack2(m5, slot="B", rbi=5, key=self.rel).returncode, 0)
+            self.assertEqual(run(["bcb-stage", "--bcb", bcb2, "--manifest", m5,
+                                  "--image", self.img, "--slot", "B", "--pubkey",
+                                  self.rel_pub], tool=SYSUPDATE).returncode, 0)
+            self.assertEqual(run(["bcb-boot", "--bcb", bcb2], tool=SYSUPDATE).returncode, 0)
+            self.assertEqual(run(["bcb-commit", "--bcb", bcb2], tool=SYSUPDATE).returncode, 0)
+            p = self.verify2(m2, slot="A", pub=self.rel_pub, bcb=bcb2,
+                             extra=["--json"])
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(p.stdout, "")
+            self.assertIn("rollback refused", p.stderr)
+            self.assertIn("4 < device minimum 5", p.stderr)
+
+            # Text verify output is unchanged without --json.
+            t = self.verify2(m2, slot="A", pub=self.rel_pub)
+            self.assertEqual(t.returncode, 0, t.stderr)
+            self.assertIn("verify: OK", t.stdout)
+            self.assertIn("ab slot=A", t.stdout)
+            self.assertIn("rollback_index=4", t.stdout)
+
+            # --json for pack without --out is a usage error (exit 2).
+            p = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--source-date-epoch", EPOCH, "--slot", "B",
+                     "--rollback-index", "3", "--signing-key", self.rel,
+                     "--json"])
+            self.assertEqual(p.returncode, 2)
+            self.assertEqual(p.stdout, "")
+            self.assertIn("--out", p.stderr)
+            p = self.pack1(None, key=self.rel, extra=["--json"])
+            self.assertEqual(p.returncode, 2)
+            self.assertEqual(p.stdout, "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

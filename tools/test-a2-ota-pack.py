@@ -67,11 +67,29 @@ def main():
         man = os.path.join(d, "m.json")
         bundle = os.path.join(d, "bundle")
         rc, out, err = run(pack_args(img, "B", key, man) + ["--keyring", kr,
-                                                              "--bundle-dir", bundle])
+                                                              "--bundle-dir", bundle,
+                                                              "--json"])
         check("pack+bundle", rc == 0 and os.path.isfile(os.path.join(bundle, "manifest.json"))
               and os.path.isfile(os.path.join(bundle, "image.hdv")), err or out)
+        try:
+            pack_json = json.loads(out)
+        except ValueError:
+            pack_json = {}
+        check("pack --json+bundle clean stdout",
+              pack_json.get("schema") == "wozix-sysupdate/result/1"
+              and pack_json.get("command") == "pack" and pack_json.get("slot") == "B",
+              out)
         rc, out, err = run(["verify", "--bundle-dir", bundle, "--slot", "B", "--pubkey", pub])
         check("verify bundle ok", rc == 0, err or out)
+        rc, out, err = run(["verify", "--manifest", man, "--image", img, "--slot", "B",
+                            "--pubkey", pub, "--json"])
+        try:
+            verify_json = json.loads(out)
+        except ValueError:
+            verify_json = {}
+        check("verify --json passthrough",
+              rc == 0 and verify_json.get("command") == "verify"
+              and verify_json.get("slot") == "B", err or out)
         rc, out, err = run(["verify", "--bundle-dir", bundle, "--slot", "B", "--keyring", kr])
         check("verify bundle with keyring", rc == 0, err or out)
         # deterministic re-pack
@@ -123,6 +141,14 @@ def main():
         bcb = os.path.join(d, "bcb.bin")
         rc, _, err = run(["bcb-init", "--out", bcb, "--active", "A"])
         check("bcb-init", rc == 0, err)
+        rc, out, err = run(["bcb-validate", "--bcb", bcb, "--json"])
+        try:
+            val_json = json.loads(out)
+        except ValueError:
+            val_json = {}
+        check("bcb-validate --json passthrough",
+              rc == 0 and val_json.get("command") == "bcb-validate"
+              and val_json.get("bcb_view", {}).get("active") == "A", err or out)
         rc, _, err = run(["bcb-stage", "--bcb", bcb, "--manifest", man, "--image", img,
                           "--slot", "B", "--pubkey", pub])
         check("bcb-stage B rbi=5", rc == 0, err)

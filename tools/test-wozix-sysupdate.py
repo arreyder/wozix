@@ -641,5 +641,472 @@ class KeyringEd25519Tests(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
 
 
+
+@unittest.skipUnless(OPENSSL, "openssl not available")
+class AbOtaJsonHardeningTests(unittest.TestCase):
+    """A2-2270: signed A/B OTA --json output and rollback-metadata validation."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._base = tempfile.TemporaryDirectory(prefix="a2-2270-ota-")
+        cls.addClassCleanup(cls._base.cleanup)
+        cls.rel, cls.rel_pub = mkkey("a2-2270-release",
+                                     os.path.join(cls._base.name, "rel.pem"))
+        cls.evil, cls.evil_pub = mkkey("a2-2270-attacker",
+                                       os.path.join(cls._base.name, "evil.pem"))
+        cls.img = os.path.join(cls._base.name, "img.hdv")
+        chunk = hashlib.sha256(b"a2-2270-image-chunk").digest() * 2048
+        with open(cls.img, "wb") as fh:
+            for _ in range(su.NCHUNKS):
+                fh.write(chunk)
+        cls.whole, cls.chunks = su.hash_image(cls.img)
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="case-", dir=self._base.name)
+        self.addCleanup(self._td.cleanup)
+        self.d = self._td.name
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, "-I", "-B", TOOL] + list(args),
+                              capture_output=True, text=True)
+
+    def pack(self, name, slot="B", rbi=2, commit="2" * 40,
+             epoch="1766100000", key=None, json_out=True, extra=()):
+        out = os.path.join(self.d, name)
+        args = ["pack", "--image", self.img, "--slot", slot,
+                "--commit", commit, "--source-date-epoch", epoch,
+                "--rollback-index", str(rbi), "--signing-key", key or self.rel,
+                "--out", out]
+        if json_out:
+            args.append("--json")
+        args += list(extra)
+        return out, self.run_tool(*args)
+
+    def verify(self, manifest, slot="B", pub=None, keyring=None, bcb=None,
+               json_out=True, extra=()):
+        args = ["verify", "--manifest", manifest, "--image", self.img,
+                "--slot", slot]
+        if pub:
+            args += ["--pubkey", pub]
+        if keyring:
+            args += ["--keyring", keyring]
+        if bcb:
+            args += ["--bcb", bcb]
+        if json_out:
+            args.append("--json")
+        args += list(extra)
+        return self.run_tool(*args)
+
+    def write_json(self, name, doc):
+        path = os.path.join(self.d, name)
+        with open(path, "wb") as fh:
+            fh.write(su.canonical(doc) + b"\n")
+        return path
+
+    def write_bcb(self, name, b):
+        path = os.path.join(self.d, name)
+        with open(path, "wb") as fh:
+            fh.write(su.bcb_pack(b))
+        return path
+
+    def read_file(self, path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def read_file_bcb(self, path):
+        return su.bcb_unpack(self.read_file(path))
+
+    def refix_crc(self, raw):
+        raw = bytearray(raw)
+        raw[-4:] = struct.pack("<I", zlib.crc32(bytes(raw[:-4])) & 0xFFFFFFFF)
+        return bytes(raw)
+
+    def test_valid_ab_slot_manifests_pack_and_verify_json(self):
+        ma, p = self.pack("slotA.json", slot="A", rbi=1, commit="1" * 40)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        ra = json.loads(p.stdout)
+        mb, p = self.pack("slotB.json", slot="B", rbi=2)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rb = json.loads(p.stdout)
+        for path, res, slot, rbi, commit in (
+                (ma, ra, "A", 1, "1" * 40), (mb, rb, "B", 2, "2" * 40)):
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            doc = json.loads(raw.decode("ascii"))
+            self.assertEqual(doc["schema"], su.SCHEMA)
+            self.assertEqual(doc["target"], {"device": "drive4", "slot": slot})
+            self.assertEqual(doc["release"]["rollback_index"], rbi)
+            self.assertEqual(res["schema"], su.RESULT_SCHEMA)
+            self.assertEqual(res["command"], "pack")
+            self.assertIs(res["ok"], True)
+            self.assertEqual(res["manifest_schema"], su.SCHEMA)
+            self.assertEqual(res["out"], path)
+            self.assertEqual(res["manifest_sha256"],
+                             hashlib.sha256(raw).hexdigest())
+            self.assertEqual(res["slot"], slot)
+            self.assertEqual(res["rollback_index"], rbi)
+            self.assertEqual(res["commit"], commit)
+            self.assertEqual(res["image_sha256"], self.whole)
+            self.assertEqual(res["key_id"], su.key_id(self.rel_pub))
+            self.assertEqual(res["source_date_epoch"], 1766100000)
+            self.assertIsNone(res["version"])
+
+        # Deterministic repack with --json yields identical manifest bytes.
+        ma2, p2 = self.pack("slotA-again.json", slot="A", rbi=1, commit="1" * 40)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(self.read_file(ma), self.read_file(ma2))
+
+        # Verify --json for both slots; bcb_view is null without --bcb.
+        v = self.verify(mb, slot="B", pub=self.rel_pub)
+        self.assertEqual(v.returncode, 0, v.stderr)
+        rv = json.loads(v.stdout)
+        self.assertEqual(rv["schema"], su.RESULT_SCHEMA)
+        self.assertEqual(rv["command"], "verify")
+        self.assertIs(rv["ok"], True)
+        self.assertEqual(rv["manifest_schema"], su.SCHEMA)
+        self.assertEqual(rv["slot"], "B")
+        self.assertEqual(rv["rollback_index"], 2)
+        self.assertEqual(rv["sha256"], self.whole)
+        self.assertEqual(rv["key_id"], su.key_id(self.rel_pub))
+        self.assertIsNone(rv["bcb_view"])
+        va = self.verify(ma, slot="A", pub=self.rel_pub)
+        self.assertEqual(va.returncode, 0, va.stderr)
+        self.assertEqual(json.loads(va.stdout)["slot"], "A")
+        self.assertEqual(json.loads(va.stdout)["rollback_index"], 1)
+
+        # Default text output is unchanged when --json is absent.
+        t = self.verify(mb, slot="B", pub=self.rel_pub, json_out=False)
+        self.assertEqual(t.returncode, 0, t.stderr)
+        self.assertTrue(t.stdout.startswith("OK slot=B rollback_index=2 sha256=%s"
+                                            % self.whole))
+        t2 = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                           "--commit", "2" * 40, "--source-date-epoch",
+                           "1766100000", "--rollback-index", "2",
+                           "--signing-key", self.rel, "--version", "2.0-vector",
+                           "--out", os.path.join(self.d, "text.json"))
+        self.assertEqual(t2.returncode, 0, t2.stderr)
+        self.assertEqual(t2.stdout, "")
+        self.assertEqual(t.stdout, self.verify(mb, slot="B", pub=self.rel_pub,
+                                               json_out=False).stdout)
+
+        # --json on pack without --out is a usage error (exit 2).
+        bad = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                            "--commit", "2" * 40, "--source-date-epoch", "1",
+                            "--rollback-index", "2", "--signing-key", self.rel,
+                            "--json")
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(bad.stdout, "")
+        self.assertIn("--out", bad.stderr)
+
+    def test_tampered_payload_and_signature_rejected(self):
+        mb, p = self.pack("slotB.json", slot="B", rbi=2)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(self.read_file(mb).decode("ascii"))
+
+        # Flipped payload byte (whole-image/chunk digest failure).
+        flip = os.path.join(self.d, "flip.hdv")
+        with open(self.img, "rb") as src, open(flip, "wb") as dst:
+            dst.write(src.read())
+        with open(flip, "r+b") as fh:
+            fh.seek(12345)
+            b = fh.read(1)[0]
+            fh.seek(12345)
+            fh.write(bytes([b ^ 0xFF]))
+        v = self.run_tool("verify", "--manifest", mb, "--image", flip,
+                          "--slot", "B", "--pubkey", self.rel_pub, "--json")
+        self.assertEqual(v.returncode, 1)
+        self.assertEqual(v.stdout, "")
+        self.assertIn("sha256", v.stderr.lower())
+
+        # Edited signed body (rollback_index) breaks the signature.
+        tampered = copy.deepcopy(doc)
+        tampered["release"]["rollback_index"] = 99
+        tpath = self.write_json("tampered.json", tampered)
+        v = self.verify(tpath, slot="B", pub=self.rel_pub)
+        self.assertEqual(v.returncode, 1)
+        self.assertEqual(v.stdout, "")
+        self.assertIn("signature", v.stderr.lower())
+
+        # Flipped signature byte breaks verification.
+        sig = bytearray(base64.b64decode(doc["signature"]["value"]))
+        sig[0] ^= 0x01
+        badsig = copy.deepcopy(doc)
+        badsig["signature"]["value"] = base64.b64encode(bytes(sig)).decode("ascii")
+        bpath = self.write_json("badsig.json", badsig)
+        v = self.verify(bpath, slot="B", pub=self.rel_pub)
+        self.assertEqual(v.returncode, 1)
+        self.assertEqual(v.stdout, "")
+        self.assertIn("signature", v.stderr.lower())
+
+        # Wrong trusted key / key_id mismatch.
+        v = self.verify(mb, slot="B", pub=self.evil_pub)
+        self.assertEqual(v.returncode, 1)
+        self.assertIn("key_id", v.stderr)
+        # Attacker-signed manifest refused under the release key.
+        me, p = self.pack("evil.json", slot="B", rbi=9, key=self.evil)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        v = self.verify(me, slot="B", pub=self.rel_pub)
+        self.assertEqual(v.returncode, 1)
+        self.assertIn("signature", v.stderr.lower())
+        # Wrong slot for a valid signature.
+        v = self.verify(mb, slot="A", pub=self.rel_pub)
+        self.assertEqual(v.returncode, 1)
+        self.assertIn("wrong slot", v.stderr)
+
+    def test_downgrade_rollback_guard_and_bcb_metadata(self):
+        bcb_path = os.path.join(self.d, "bcb.bin")
+        p = self.run_tool("bcb-init", "--out", bcb_path, "--active", "A", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["schema"], r["command"], r["ok"]),
+                         (su.RESULT_SCHEMA, "bcb-init", True))
+        self.assertEqual(r["bcb_view"]["active"], "A")
+        self.assertEqual(r["bcb_view"]["min_rollback"], 0)
+        self.assertEqual(r["bcb_view"]["slots"]["A"]["state"], "good")
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["state"], "empty")
+
+        ma1, p = self.pack("slotA-rbi1.json", slot="A", rbi=1, commit="1" * 40)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        mb3, p = self.pack("slotB-rbi3.json", slot="B", rbi=3)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # Active-slot refusal is checked before rollback; A is active initially.
+        v = self.verify(ma1, slot="A", pub=self.rel_pub, bcb=bcb_path)
+        self.assertEqual(v.returncode, 1)
+        self.assertIn("active slot", v.stderr)
+
+        # Stage B (rbi 3) with JSON, boot once, then commit.
+        p = self.run_tool("bcb-stage", "--bcb", bcb_path, "--manifest", mb3,
+                          "--image", self.img, "--slot", "B",
+                          "--pubkey", self.rel_pub, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["slot"], r["rollback_index"],
+                          r["pending_tries"], r["sha256"]),
+                         ("bcb-stage", "B", 3, 3, self.whole))
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["state"], "pending")
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["tries"], 3)
+
+        p = self.run_tool("bcb-boot", "--bcb", bcb_path, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["slot"]), ("bcb-boot", "B"))
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["tries"], 2)
+        self.assertEqual(r["bcb_view"]["booted"], "B")
+
+        p = self.run_tool("bcb-commit", "--bcb", bcb_path, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["slot"], r["min_rollback"]),
+                         ("bcb-commit", "B", 3))
+        self.assertEqual(r["bcb_view"]["active"], "B")
+        self.assertEqual(r["bcb_view"]["min_rollback"], 3)
+
+        # Downgrade guard: older signed rbi 2 verifies alone, refuses with BCB.
+        ma2, p = self.pack("slotA-rbi2.json", slot="A", rbi=2, commit="1" * 40)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        v = self.verify(ma2, slot="A", pub=self.rel_pub)
+        self.assertEqual(v.returncode, 0, v.stderr)
+        v = self.verify(ma2, slot="A", pub=self.rel_pub, bcb=bcb_path)
+        self.assertEqual(v.returncode, 1)
+        self.assertEqual(v.stdout, "")
+        self.assertIn("rollback refused", v.stderr)
+        self.assertIn("2 < device minimum 3", v.stderr)
+        p = self.run_tool("bcb-stage", "--bcb", bcb_path, "--manifest", ma2,
+                          "--image", self.img, "--slot", "A",
+                          "--pubkey", self.rel_pub, "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("rollback refused", p.stderr)
+
+        # Equal rbi is allowed; vm JSON includes the BCB metadata view.
+        ma3, p = self.pack("slotA-rbi3.json", slot="A", rbi=3, commit="1" * 40)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        v = self.verify(ma3, slot="A", pub=self.rel_pub, bcb=bcb_path)
+        self.assertEqual(v.returncode, 0, v.stderr)
+        rv = json.loads(v.stdout)
+        self.assertEqual(rv["bcb_view"]["active"], "B")
+        self.assertEqual(rv["bcb_view"]["min_rollback"], 3)
+        self.assertEqual(rv["rollback_index"], 3)
+
+        # bcb-validate accepts the committed BCB and rejects inconsistent metadata.
+        p = self.run_tool("bcb-validate", "--bcb", bcb_path, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["ok"]), ("bcb-validate", True))
+        self.assertEqual(r["bcb_view"]["min_rollback"], 3)
+        p = self.run_tool("bcb-validate", "--bcb", bcb_path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("OK bcb active=B"))
+
+        committed = self.read_file_bcb(bcb_path)
+        # min_rollback mismatch with active slot rollback_index.
+        bad = copy.deepcopy(committed)
+        bad["min_rollback"] = 1
+        bp = self.write_bcb("bad-min.bin", bad)
+        p = self.run_tool("bcb-validate", "--bcb", bp, "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("min_rollback", p.stderr)
+        v = self.verify(ma3, slot="A", pub=self.rel_pub, bcb=bp)
+        self.assertEqual(v.returncode, 1)
+        self.assertIn("min_rollback", v.stderr)
+        # Active slot is not good.
+        b = bcb(active=0, slota=slot(su.ST_EMPTY))
+        bp = self.write_bcb("bad-active.bin", b)
+        p = self.run_tool("bcb-validate", "--bcb", bp)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("active slot A is empty", p.stderr)
+        # Non-pending slot has nonzero tries.
+        b = bcb(active=0, slota=slot(su.ST_GOOD, rbi=2),
+                slotb=slot(su.ST_GOOD, tries=1, rbi=2), minrb=2)
+        bp = self.write_bcb("bad-tries.bin", b)
+        p = self.run_tool("bcb-validate", "--bcb", bp)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("tries=1, expected 0", p.stderr)
+        # Pending slot below min_rollback.
+        b = bcb(active=0, slota=slot(su.ST_GOOD, rbi=2),
+                slotb=slot(su.ST_PENDING, tries=3, rbi=1), minrb=2)
+        bp = self.write_bcb("bad-pending-rbi.bin", b)
+        p = self.run_tool("bcb-validate", "--bcb", bp)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("pending slot B rollback_index 1 < min_rollback 2", p.stderr)
+        # Booted slot marked bad.
+        b = bcb(active=0, slota=slot(su.ST_GOOD, rbi=0),
+                slotb=slot(su.ST_BAD, rbi=2), minrb=0, booted=1)
+        bp = self.write_bcb("bad-booted.bin", b)
+        p = self.run_tool("bcb-validate", "--bcb", bp)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("booted slot B is bad", p.stderr)
+
+        # Staged/boot/rollback/commit snapshots all satisfy metadata rules.
+        snapshot_probe = os.path.join(self.d, "probe.bin")
+        p = self.run_tool("bcb-init", "--out", snapshot_probe, "--active", "A")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.run_tool("bcb-stage", "--bcb", snapshot_probe,
+                                       "--manifest", mb3, "--image", self.img,
+                                       "--slot", "B", "--pubkey",
+                                       self.rel_pub).returncode, 0)
+        for _ in range(3):
+            self.assertEqual(su.validate_bcb_metadata(
+                su.bcb_read(snapshot_probe)), None)
+            self.assertEqual(self.run_tool("bcb-boot", "--bcb",
+                                           snapshot_probe).returncode, 0)
+        self.assertEqual(su.validate_bcb_metadata(
+            su.bcb_read(snapshot_probe)), None)
+        p = self.run_tool("bcb-boot", "--bcb", snapshot_probe, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual(r["slot"], "A")
+        self.assertEqual(r["bcb_view"]["slots"]["B"]["state"], "bad")
+
+        # Reserved pad/reserved bytes are rejected even with a valid CRC.
+        raw = su.bcb_pack(self.read_file_bcb(bcb_path))
+        for off, frag in ((7, "header reserved pad"),
+                          (su.HDR.size + 2, "slot A reserved pad"), (100, "reserved bytes")):
+            mut = bytearray(raw)
+            mut[off] = 1
+            with self.assertRaises(su.Fail) as cm:
+                su.bcb_unpack(self.refix_crc(mut))
+            self.assertIn(frag, str(cm.exception))
+            cpath = os.path.join(self.d, "corrupt-%d.bin" % off)
+            with open(cpath, "wb") as fh:
+                fh.write(self.refix_crc(mut))
+            p = self.run_tool("bcb-validate", "--bcb", cpath)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn(frag, p.stderr)
+
+    def test_committed_vector_bcb_snapshots_validate(self):
+        vec_path = os.path.join(HERE, "..", "tests", "vectors", "wozix-ota",
+                                "vectors.json")
+        with open(vec_path, "r", encoding="ascii") as fh:
+            vec = json.load(fh)
+        self.assertEqual(set(vec["bcb_snapshots"]),
+                         {"initA", "stagedB", "boot1B", "boot2B", "boot3B",
+                          "rollbackA", "commitB"})
+        for name, hexsnap in vec["bcb_snapshots"].items():
+            b = su.bcb_unpack(bytes.fromhex(hexsnap))
+            su.validate_bcb_metadata(b)
+            path = os.path.join(self.d, name + ".bin")
+            with open(path, "wb") as fh:
+                fh.write(bytes.fromhex(hexsnap))
+            p = self.run_tool("bcb-validate", "--bcb", path, "--json")
+            self.assertEqual(p.returncode, 0, (name, p.stderr))
+            self.assertEqual(json.loads(p.stdout)["command"], "bcb-validate")
+
+    def test_json_surface_keygen_keyring_and_bcb_commands(self):
+        # keygen --json
+        key = os.path.join(self.d, "k.pem")
+        pub = os.path.join(self.d, "k.pub")
+        p = self.run_tool("keygen", "--out-key", key, "--out-pub", pub, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["schema"], r["command"], r["ok"]),
+                         (su.RESULT_SCHEMA, "keygen", True))
+        self.assertEqual(r["key_id"], su.key_id(pub))
+        self.assertEqual((r["out_key"], r["out_pub"]), (key, pub))
+
+        # keyring-init/add/rotate/revoke --json + show --json.
+        kr = os.path.join(self.d, "kr.json")
+        p = self.run_tool("keyring-init", "--pubkey", self.rel_pub,
+                          "--out", kr, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["key_id"], r["status"]),
+                         ("keyring-init", su.key_id(self.rel_pub), "active"))
+        p = self.run_tool("keyring-add", "--keyring", kr, "--pubkey", pub,
+                          "--status", "retired", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["status"], r["key_id"]),
+                         ("keyring-add", "retired", su.key_id(pub)))
+        p = self.run_tool("keyring-rotate", "--keyring", kr,
+                          "--pubkey", self.evil_pub, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual(r["command"], "keyring-rotate")
+        self.assertEqual(r["active_key_id"], su.key_id(self.evil_pub))
+        self.assertEqual(r["retired"], 1)
+        p = self.run_tool("keyring-revoke", "--keyring", kr, "--key-id",
+                          su.key_id(pub), "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout)
+        self.assertEqual((r["command"], r["status"]),
+                         ("keyring-revoke", "revoked"))
+        p = self.run_tool("keyring-show", "--keyring", kr, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        view = json.loads(p.stdout)
+        self.assertEqual(view["schema"], su.KEYRING_SCHEMA)
+        self.assertEqual({k["key_id"]: k["status"] for k in view["keys"]},
+                         {su.key_id(self.rel_pub): "retired",
+                          su.key_id(self.evil_pub): "active",
+                          su.key_id(pub): "revoked"})
+
+        # Pack with keyring via the active rotated key + --json.
+        m, p = self.pack("rotated.json", slot="B", rbi=4, key=self.evil,
+                         extra=["--keyring", kr])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["key_id"], su.key_id(self.evil_pub))
+
+        # bcb-show --json stays a view; boot/commit JSON results are structured.
+        bcbp = os.path.join(self.d, "b.bin")
+        self.assertEqual(self.run_tool("bcb-init", "--out", bcbp,
+                                       "--active", "A").returncode, 0)
+        p = self.run_tool("bcb-show", "--bcb", bcbp, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["active"], "A")
+        p = self.run_tool("bcb-stage", "--bcb", bcbp, "--manifest", m,
+                          "--image", self.img, "--slot", "B",
+                          "--keyring", kr, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["command"], "bcb-stage")
+        for cmd in ("bcb-boot", "bcb-commit"):
+            p = self.run_tool(cmd, "--bcb", bcbp, "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            r = json.loads(p.stdout)
+            self.assertEqual((r["schema"], r["command"], r["ok"]),
+                             (su.RESULT_SCHEMA, cmd, True))
+            self.assertEqual(r["slot"], "B")
+
+
 if __name__ == "__main__":
     unittest.main()

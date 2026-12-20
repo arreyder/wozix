@@ -22,7 +22,11 @@ never disagree about what is valid.
                                | --bundle-dir DIR)
                               --slot B (--pubkey release.pub | --keyring keyring.json)
                               [--bcb bcb.bin]
-    a2-ota-pack.py bcb-init|bcb-show|bcb-stage|bcb-boot|bcb-commit ...
+    a2-ota-pack.py bcb-init|bcb-show|bcb-validate|bcb-stage|bcb-boot|bcb-commit ...
+
+All commands accept the canonical ``wozix-sysupdate.py`` ``--json`` flag and
+pass it through unchanged; with ``pack --json --bundle-dir`` the bundle note
+moves to stderr so stdout stays one JSON result object.
 
 Exit: 0 ok, 1 refused / verification failed, 2 usage (see sysupdate).
 HOST only: never opens a card, serial device or emulator.
@@ -38,7 +42,7 @@ BUNDLE_MANIFEST = "manifest.json"
 BUNDLE_IMAGE = "image.hdv"
 PASSTHROUGH = {"keygen", "keyring-init", "keyring-add", "keyring-rotate",
                "keyring-revoke", "keyring-show", "bcb-init", "bcb-show",
-               "bcb-stage", "bcb-boot", "bcb-commit"}
+               "bcb-validate", "bcb-stage", "bcb-boot", "bcb-commit"}
 
 
 def run_sysupdate(args):
@@ -61,6 +65,7 @@ def _pop_value(args, flag):
 
 
 def do_pack(args):
+    json_mode = "--json" in args
     bundle = _pop_value(args, "--bundle-dir")
     rc = run_sysupdate(["pack"] + args)
     if rc != 0:
@@ -74,7 +79,8 @@ def do_pack(args):
         os.makedirs(bundle, exist_ok=True)
         shutil.copyfile(out, os.path.join(bundle, BUNDLE_MANIFEST))
         shutil.copyfile(image, os.path.join(bundle, BUNDLE_IMAGE))
-        print("bundle: %s (%s + %s)" % (bundle, BUNDLE_MANIFEST, BUNDLE_IMAGE))
+        print("bundle: %s (%s + %s)" % (bundle, BUNDLE_MANIFEST, BUNDLE_IMAGE),
+              file=sys.stderr if json_mode else sys.stdout)
     return 0
 
 

@@ -8,16 +8,20 @@ tool defines and enforces the host contracts it will consume.
     wozix-update.py pack   --image wozix.hdv --commit <40-hex> \
                            --source-date-epoch 1766000000 \
                            [--version 1.0.0] [--signing-key release.pem] \
-                           [--out wozix.manifest.json]
+                           [--out wozix.manifest.json] [--json]
     wozix-update.py pack   --image wozix.hdv --commit <40-hex> \
                            --source-date-epoch N --slot B --rollback-index 3 \
-                           --signing-key release.pem [--keyring kr.json] [--out slot.json]
+                           --signing-key release.pem [--keyring kr.json] [--out slot.json] [--json]
     wozix-update.py verify --manifest wozix.manifest.json --image wozix.hdv \
-                           [--pubkey release.pub] [--allow-unsigned]
+                           [--pubkey release.pub] [--allow-unsigned] [--json]
     wozix-update.py verify --manifest slot.json --image wozix.hdv --slot B \
-                           (--pubkey release.pub | --keyring kr.json) [--bcb bcb.bin]
+                           (--pubkey release.pub | --keyring kr.json) [--bcb bcb.bin] [--json]
     wozix-update.py diff   --old old.json --new new.json \
                            [--old-image old.hdv --new-image new.hdv] [--json]
+
+``--json`` on pack/verify emits one compact canonical ``wozix-update/result/1``
+object on success.  ``pack --json`` requires ``--out`` so the manifest file
+and the JSON result do not collide on stdout.
 
 Safety invariants (see docs/architecture/wozix-update-ota.md):
   * the update target is Drive-4 (SmartPort ``unit: 4``) only; ``unit: 1``
@@ -47,6 +51,7 @@ import sys
 import tempfile
 
 SCHEMA = "wozix-update/manifest/1"
+RESULT_SCHEMA = "wozix-update/result/1"
 PRODUCT = "wozix"
 TARGET_UNIT = 4
 TARGET_DEVICE = "drive4"
@@ -333,8 +338,23 @@ def cmd_pack(args):
             cmd += ["--keyring", args.keyring]
         if args.out:
             cmd += ["--out", args.out]
+        if args.json:
+            cmd += ["--json"]
         out = _run_sysupdate(cmd)
-        if not args.out:
+        if args.json:
+            res = json.loads(out.decode("ascii"))
+            print(canonical({"schema": RESULT_SCHEMA, "command": "pack", "ok": True,
+                             "manifest_schema": res["manifest_schema"],
+                             "out": args.out,
+                             "manifest_sha256": res["manifest_sha256"],
+                             "slot": res["slot"],
+                             "rollback_index": res["rollback_index"],
+                             "commit": res["commit"],
+                             "image_sha256": res["image_sha256"],
+                             "key_id": res["key_id"],
+                             "source_date_epoch": epoch,
+                             "version": args.version or None}).decode("ascii"))
+        elif not args.out:
             sys.stdout.buffer.write(out)
         return 0
 
@@ -368,6 +388,17 @@ def cmd_pack(args):
             fh.write(blob)
     else:
         sys.stdout.buffer.write(blob)
+    if args.json:
+        print(canonical({"schema": RESULT_SCHEMA, "command": "pack", "ok": True,
+                         "manifest_schema": SCHEMA, "out": args.out,
+                         "manifest_sha256": hashlib.sha256(blob).hexdigest(),
+                         "slot": None, "rollback_index": None,
+                         "commit": args.commit,
+                         "image_sha256": manifest["image"]["sha256"],
+                         "key_id": manifest.get("signature", {}).get("key_id"),
+                         "signed": "signature" in manifest,
+                         "source_date_epoch": epoch,
+                         "version": args.version or None}).decode("ascii"))
     return 0
 
 
@@ -388,7 +419,19 @@ def cmd_verify(args):
             cmd += ["--keyring", args.keyring]
         if args.bcb:
             cmd += ["--bcb", args.bcb]
+        if args.json:
+            cmd += ["--json"]
         out = _run_sysupdate(cmd).decode("utf-8", "replace").strip()
+        if args.json:
+            res = json.loads(out)
+            print(canonical({"schema": RESULT_SCHEMA, "command": "verify", "ok": True,
+                             "manifest_schema": res["manifest_schema"],
+                             "slot": res["slot"],
+                             "rollback_index": res["rollback_index"],
+                             "image_sha256": res["sha256"],
+                             "key_id": res["key_id"], "signed": True,
+                             "bcb_view": res.get("bcb_view")}).decode("ascii"))
+            return 0
         if out.startswith("OK "):
             out = out[3:]
         print("verify: OK  ab %s" % out)
@@ -429,6 +472,15 @@ def cmd_verify(args):
             data = fh.read(c["size"])
         if hashlib.sha256(data).hexdigest() != c["sha256"]:
             raise Fail("chunk %d SHA-256 mismatch" % c["index"])
+
+    if args.json:
+        print(canonical({"schema": RESULT_SCHEMA, "command": "verify", "ok": True,
+                         "manifest_schema": SCHEMA, "slot": None,
+                         "rollback_index": None, "image_sha256": got,
+                         "key_id": sig["key_id"] if sig else None,
+                         "signed": bool(sig), "unit": manifest["target"]["unit"],
+                         "chunks": len(manifest["chunks"])}).decode("ascii"))
+        return 0
 
     signed = "signed (ed25519 key_id %s)" % sig["key_id"] if sig else "UNSIGNED (integrity only)"
     print("verify: OK  unit=%d size=%d chunks=%d image=%s %s"
@@ -517,6 +569,8 @@ def main(argv=None):
                     help="anti-rollback index for signed A/B manifest/2")
     pk.add_argument("--keyring", default=None,
                     help="host keyring trust policy for signed A/B manifest/2")
+    pk.add_argument("--json", action="store_true",
+                    help="emit one canonical JSON result (requires --out)")
     pk.set_defaults(func=cmd_pack)
 
     vf = sub.add_parser("verify", help="fail-closed verification of manifest + image")
@@ -529,6 +583,8 @@ def main(argv=None):
                     help="host keyring trust policy for signed A/B manifest/2")
     vf.add_argument("--bcb", default=None,
                     help="BCB file for manifest/2 active-slot and rollback rules")
+    vf.add_argument("--json", action="store_true",
+                    help="emit one canonical JSON result")
     vf.set_defaults(func=cmd_verify)
 
     df = sub.add_parser("diff", help="changed 64-KiB chunks and (with images) 512-B blocks")
@@ -540,6 +596,8 @@ def main(argv=None):
     df.set_defaults(func=cmd_diff)
 
     args = p.parse_args(argv)
+    if args.cmd == "pack" and args.json and not args.out:
+        p.error("pack --json requires --out (manifest to file, JSON result to stdout)")
     try:
         return args.func(args)
     except Fail as exc:
