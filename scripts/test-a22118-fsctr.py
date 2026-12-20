@@ -2,11 +2,12 @@
 """A2-2118 HOST tests: sim.c work counters, warm-spawn accounting, and
 dirty-memory (.noinit) safety of ls.
 
-usage: test-a22118-fsctr.py CARD [OUTDIR]
+usage: test-a22118-fsctr.py CARD [OUTDIR] [--base BASE_CARD]
 
 CARD is a direct workstation card built from this tree (its kernel listing
-and VFS map under build/direct must match).  Builds sim.c and the SmartPort
-ROM, then (0 MAME boots):
+and VFS map under build/direct must match); --base names the same-tree card
+without the change under test (A2-2197: A2-2134's base card).  Builds sim.c
+and the SmartPort ROM, then (0 MAME boots):
 
   1. option parsing: malformed --count/--count-a specs exit 2;
   2. counter determinism: the same cold probe run twice gives identical
@@ -15,8 +16,12 @@ ROM, then (0 MAME boots):
        ld_chunk == VFS READ calls == ceil(size / 512) (+0 for the probe's
        own I/O, which is none), SmartPort reads == VFS block reads ==
        2 x cache misses, one lz_try and one lz_miss, no warm hit;
-  4. warm spawn: `pp; pp` adds exactly one lz_hit and zero chunks / READs,
-     and the warm run costs < 15 % of the cold one;
+  4. warm spawn: `pp; pp` adds exactly one lz_hit and zero chunks / READs;
+     with --base the warm spawn must not regress (warm <= base warm x 1.1)
+     and the cold spawn must still win (cold <= base cold x 0.9).  Without
+     --base the ratio backstop is warm < 20 % of cold (A2-2183: the old 15 %
+     bound was calibrated before A2-2134 cut the cold cost ~32 % while warm
+     was unchanged, so the ratio rose to 15.34 %);
   5. relative spawn is never warm (`./pp` twice: both cold, 0 hits);
   6. dirty memory: ls output is byte-identical between a zeroed-aux boot
      and a --fill-aux $A5 boot, and between a cold `ls -al /` and a warm
@@ -33,10 +38,18 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-if len(sys.argv) < 2:
+argv = list(sys.argv[1:])
+BASE = None
+if '--base' in argv:
+    i = argv.index('--base')
+    if i + 1 >= len(argv):
+        sys.exit('--base needs a card path')
+    BASE = Path(argv[i + 1]).resolve()
+    del argv[i:i + 2]
+if not argv:
     sys.exit(__doc__)
-CARD = Path(sys.argv[1]).resolve()
-OUT = Path(sys.argv[2] if len(sys.argv) > 2 else ROOT / 'build' / 'a22118-test').resolve()
+CARD = Path(argv[0]).resolve()
+OUT = Path(argv[1] if len(argv) > 1 else ROOT / 'build' / 'a22118-test').resolve()
 OUT.mkdir(parents=True, exist_ok=True)
 VR = os.environ.get('A2_VRCPU', '~/wozix/tools/vendor/vrEmu6502/src')
 
@@ -118,7 +131,28 @@ check(dw['lz_hit'] == 1, 'second spawn is one warm hit', dw['lz_hit'])
 check(dw['ld_chunk'] == 0 and rw == 0, 'warm spawn reads no chunk and no VFS READ', (dw['ld_chunk'], rw))
 cold = a['cycles'] - z['cycles']
 warm = w['cycles'] - a['cycles']
-check(warm * 100 < cold * 15, 'warm run < 15%% of cold (%d vs %d cycles)' % (warm, cold))
+if BASE is not None:
+    # A2-2197: base-relative calibration. The fixed 15% bound assumed the
+    # pre-A2-2134 cold cost; A2-2134 cuts the cold spawn ~32% while the warm
+    # spawn is unchanged (+0.65% on the A2-2183 cards), so the ratio rises
+    # mechanically. Measure the same probe sequence on the base card and
+    # bound both paths: warm must not regress, cold must still win.
+    acct.configure(sim, sp, BASE, OUT / 'base')
+    bcard, _, _ = acct.build_probes()
+    bz = acct.boot(bcard, ':', False, 'x', ())
+    ba = acct.boot(bcard, 'pp', False, 'x', ())
+    bw = acct.boot(bcard, 'pp; pp', False, 'x', ())
+    acct.configure(sim, sp, CARD, OUT)
+    base_cold = ba['cycles'] - bz['cycles']
+    base_warm = bw['cycles'] - ba['cycles']
+    print('  warm %d vs base %d; cold %d vs base %d' % (warm, base_warm, cold, base_cold))
+    check(warm * 10 <= base_warm * 11, 'warm spawn <= base warm +10%% (%d vs %d cycles)' % (warm, base_warm))
+    check(cold * 10 <= base_cold * 9, 'cold spawn <= base cold -10%% (%d vs %d cycles)' % (cold, base_cold))
+else:
+    # A2-2183 calibration without a base card: 15.34% with warm unchanged.
+    # Prefer --base above; this ratio is a structural backstop (it still
+    # fails on a warm regression of >~30%).
+    check(warm * 100 < cold * 20, 'warm run < 20%% of cold (%d vs %d cycles)' % (warm, cold))
 
 print('== 5. relative spawn is never warm ==')
 rel = boot('cd /root; ../bin/pp; ../bin/pp')
