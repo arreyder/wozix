@@ -1,8 +1,9 @@
-# mbplayd — minimal Mockingboard player HOST reference (A2-2160)
+# mbplayd — minimal Mockingboard player HOST reference (A2-2160, hardened A2-2279)
 
 Status: **HOST reference/design only**. No guest code, kernel, syscall, or
 ABI change. The executable reference is `tools/mbplayd.py` (unit test oracle
-`tools/test-mbplayd.py`, wired into `scripts/test-host-scripts.sh`).
+`tools/test-mbplayd.py`, wired into `scripts/test-host-scripts.sh` and
+`scripts/test-trunk-ci.sh --host-only`).
 
 ## 1. Goal and hardware model
 
@@ -117,18 +118,35 @@ before timeline events are produced.
 
 `tools/mbplayd.py` is stdlib-only Python 3. Public names: `MbplayError`,
 `WriteOp`, `TickOp`, `ResetOp`, `Stream`, `TimelineEvent`, `RenderResult`,
-`parse_stream`, `encode_stream`, `render`, `render_text`, `main`, and the
-format/limit constants above.
+`StreamInspection`, `StreamDecoder`, `LoopbackServer`, `parse_stream`,
+`encode_stream`, `render`, `render_text`, `inspect_stream`, `inspection_text`,
+`request_loopback`, `main`, and the format/limit constants above.
 
 - `parse_stream(data)` accepts bytes-like input, validates every header and
   record field, returns `Stream(ops, total_ticks)`; errors identify the
   failing header field or `record N`.
 - `encode_stream(ops)` validates `WriteOp`/`TickOp`/`ResetOp` sequences and
   emits canonical `MBP1` bytes (round-trip stable with `parse_stream`).
+  Non-iterable `ops` raises `MbplayError` rather than leaking `TypeError`.
 - `render(source)` accepts bytes-like input or a `Stream` and returns
   `RenderResult(stream, events, final_tick, registers)` where `events` is a
   tuple of `TimelineEvent(tick, kind, chip, reg, val)` and `registers` is a
-  tuple of two 16-byte tuples (the final chip register files).
+  tuple of two 16-byte tuples (the final chip register files). Manually
+  constructed `Stream` values are validated against the same event/tick
+  limits, iterable ops and consistent `total_ticks` before rendering.
+- `StreamDecoder` is the bounded incremental frame/stream validator:
+  `feed(chunk)` accepts bytes-like chunks, buffers at most 65536 bytes,
+  validates the 16-byte header as soon as it is complete and validates each
+  complete 4-byte record as it arrives; any error leaves the decoder in a
+  permanent fail-closed state. `finish()` returns `Stream(ops, total_ticks)`
+  only after the exact header-declared byte length is present with no
+  truncation or trailing bytes. It exposes `bytes_received` and (once the
+  header is valid) `event_count`.
+- `inspect_stream(source)` returns a bounded frozen `StreamInspection`
+  (status/format/version/flags/tick_hz/bytes/records/writes/ticks/resets/
+  timeline_events/total_ticks/sha256/final registers); `as_dict()` is the
+  JSON-ready shape and `inspection_text(source)` is the deterministic
+  human-readable summary.
 - `render_text(source)` returns canonical timeline text: zero-padded
   5-digit ticks, uppercase hex register/value bytes, and a final `END`
   line. Example for `[WRITE 0 7 0x3E, TICK 2, RESET 0]`:
@@ -139,30 +157,57 @@ t=00002 RESET chip=0
 t=00002 END ticks=2
 ```
 
+- `LoopbackServer(host="127.0.0.1", port=0, mode="text", timeout=5.0)`
+  binds an explicit numeric loopback address only (`127.0.0.1` or `::1`;
+  non-loopback/wildcard/hostname strings are refused before bind). Each
+  `serve_one()` accepts one connection, requires at most 65536 input bytes
+  followed by a write half-close, sends one bounded timeline/inspect/JSON
+  response (or bounded error response), and closes the connection.
+  `request_loopback(data, port, host="127.0.0.1", timeout=5.0)` is the
+  matching bounded client helper.
+
 CLI:
 
 ```sh
-python3 -I -B tools/mbplayd.py stream.mbp1     # read a file
-python3 -I -B tools/mbplayd.py < stream.mbp1   # read stdin (or pass -)
+python3 -I -B tools/mbplayd.py stream.mbp1       # rendered timeline (default)
+python3 -I -B tools/mbplayd.py < stream.mbp1     # stdin (or pass -)
+python3 -I -B tools/mbplayd.py --inspect stream.mbp1  # bounded status text
+python3 -I -B tools/mbplayd.py --json stream.mbp1     # bounded status JSON
+python3 -I -B tools/mbplayd.py --listen 127.0.0.1:0 --json  # serve one loopback request
 ```
 
 The CLI reads at most 65537 input bytes and prints the rendered timeline to
-stdout. Malformed streams, limit violations and I/O errors print
-`mbplayd: <message>` to stderr and exit `2`; success exits `0`.
+stdout by default. `--inspect` prints the deterministic status summary and
+`--json` prints one JSON status/inspection object with `status: "ok"` and
+the fields of `StreamInspection.as_dict()`. Malformed streams, limit
+violations and I/O errors print `mbplayd: <message>` to stderr and exit `2`
+(or, with `--json`, one compact JSON error object with `status: "error"` on
+stderr and empty stdout); success exits `0`. `--listen HOST:PORT` (mutually
+usable with `--json`/`--inspect` to select the response mode) binds only a
+loopback host, writes `mbplayd: listening HOST:PORT` to stderr, serves one
+request, and exits.
 
 ## 6. Proven / Tested / Trusted / Out of scope
 
-- **Proven (HOST):** `tools/test-mbplayd.py` checks canonical header/record
-  encoding, round-trip, empty and exact-65536-byte streams, cumulative/zero
-  tick limits, invalid ops, bad header/record/size/truncation/trailing
-  cases, same-tick ordering, reset semantics per chip and all 16 registers,
-  final register files, a 180-tick chime-style sequence, render validation,
-  and CLI stdin/file/error behavior.
+- **Proven (HOST):** `tools/test-mbplayd.py` (18 tests, A2-2279 extension of
+  the A2-2160 10-test suite) checks canonical header/record encoding,
+  round-trip, empty and exact-65536-byte streams, cumulative/zero tick
+  limits, invalid ops, bad header/record/size/truncation/trailing cases,
+  same-tick ordering, reset semantics per chip and all 16 registers, final
+  register files, a 180-tick chime-style sequence, render validation,
+  incremental `StreamDecoder` chunk/early-failure/fail-closed bounds,
+  `StreamInspection`/`--json`/`--inspect` fields and CLI error shapes,
+  `LoopbackServer`/`request_loopback` text/inspect/json modes, loopback-only
+  refusal, timeout/oversize bounds and `--listen` lifecycle, plus CLI
+  stdin/file/error behavior. It is wired into both
+  `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
 - **Trusted:** host Python 3 is the reference; no guest player/driver, VIA
   bus-cycle implementation, audio synthesis, or MAME boot was implemented
   or run (HOST-only task, 0 boots). The strict VIA bus cycle remains the
   responsibility of the guest driver (see `apps/maux/chime_core.h`).
+  Loopback transport tests exercise only in-process/127.0.0.1 TCP and do
+  not provide a guest or physical network transport.
 - **Out of scope:** guest `mbplayd` player/daemon, 6522 VIA bit-banging,
   AY audio/envelope/noise synthesis, timing/priority preemption, VIA timer
-  setup, stream compression, file/stream transport in Wozix, performance
-  tuning, and card/flashing work.
+  setup, stream compression, Wozix transport/VFS integration, external
+  network exposure, performance tuning, and card/flashing work.

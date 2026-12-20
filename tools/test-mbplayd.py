@@ -2,11 +2,17 @@
 """Host unit tests for tools/mbplayd.py (A2-2160)."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import select
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -273,6 +279,28 @@ class RenderTests(unittest.TestCase):
             with self.assertRaises(mb.MbplayError, msg=repr(ops)):
                 mb.render(mb.Stream(ops, 0))
 
+    def test_render_and_encode_container_hardening(self):
+        for bad in (None, 12, object()):
+            with self.assertRaises(mb.MbplayError, msg=repr(bad)):
+                mb.encode_stream(bad)
+            with self.assertRaises(mb.MbplayError, msg=repr(bad)):
+                mb.render(mb.Stream(bad, 0))
+        with self.assertRaises(mb.MbplayError):
+            mb.encode_stream("not-an-op-sequence")
+        # Manually constructed Stream containers must obey the same limits and
+        # internal consistency as parsed streams.
+        with self.assertRaises(mb.MbplayError):
+            mb.render(mb.Stream((T(1),), 0))
+        with self.assertRaises(mb.MbplayError):
+            mb.render(mb.Stream((T(1),), True))
+        with self.assertRaises(mb.MbplayError):
+            mb.render(mb.Stream((T(1),), mb.MAX_TICKS + 1))
+        with self.assertRaises(mb.MbplayError):
+            mb.render(mb.Stream((T(1),) * (mb.MAX_EVENTS + 1), 1))
+        self.assertEqual(mb.render(mb.Stream((T(1),), 1)).final_tick, 1)
+        self.assertEqual(
+            mb.render(mb.Stream(iter((T(1), W(0, 7, 1))), 1)).final_tick, 1)
+
 
 class CliTests(unittest.TestCase):
     def run_cli(self, *args, input=None):
@@ -312,6 +340,345 @@ class CliTests(unittest.TestCase):
         r = self.run_cli("/nonexistent/mbplayd-file.mbp1")
         self.assertEqual(r.returncode, 2)
         self.assertIn(b"mbplayd:", r.stderr)
+
+    def test_cli_json_and_inspect(self):
+        data = mb.encode_stream([W(0, 7, 0x3E), T(2), R(0)])
+        r = self.run_cli("--json", input=data)
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        doc = json.loads(r.stdout)
+        info = mb.inspect_stream(data)
+        self.assertEqual(doc, info.as_dict())
+        self.assertEqual(doc["status"], "ok")
+        self.assertEqual(doc["format"], "MBP1")
+        self.assertEqual(doc["version"], 1)
+        self.assertEqual(doc["flags"], 0)
+        self.assertEqual(doc["tick_hz"], 60)
+        self.assertEqual(doc["bytes"], len(data))
+        self.assertEqual(doc["records"], 3)
+        self.assertEqual(doc["writes"], 1)
+        self.assertEqual(doc["ticks"], 1)
+        self.assertEqual(doc["resets"], 1)
+        self.assertEqual(doc["timeline_events"], 2)
+        self.assertEqual(doc["total_ticks"], 2)
+        self.assertEqual(doc["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(doc["registers"][0][7], 0)
+        r = self.run_cli("--inspect", input=data)
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (0, mb.inspection_text(data).encode(), b""))
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "demo.mbp1")
+            with open(path, "wb") as handle:
+                handle.write(data)
+            r = self.run_cli("--json", path)
+            self.assertEqual((r.returncode, r.stderr), (0, b""))
+            self.assertEqual(json.loads(r.stdout), info.as_dict())
+        for bad, needle in ((b"bad", "truncated"),
+                            (data + b"\x00", "trailing bytes")):
+            r = self.run_cli("--json", input=bad)
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(r.stdout, b"")
+            err = json.loads(r.stderr)
+            self.assertEqual(err["status"], "error")
+            self.assertIn(needle, err["error"])
+            r = self.run_cli("--inspect", input=bad)
+            self.assertEqual((r.returncode, r.stdout), (2, b""))
+            self.assertIn(b"mbplayd:", r.stderr)
+        r = self.run_cli("--json", "/nonexistent/mbplayd-file.mbp1")
+        self.assertEqual((r.returncode, r.stdout), (2, b""))
+        self.assertEqual(json.loads(r.stderr)["status"], "error")
+        r = self.run_cli("--json", "--inspect", input=data)
+        self.assertEqual(r.returncode, 2)
+
+
+class DecoderTests(unittest.TestCase):
+    def test_decoder_chunked_roundtrip_and_limits(self):
+        ops = [W(0, 7, 0x3E), T(2), W(1, 0, 0x4D), R(1), T(3), W(0, 8, 12)]
+        data = mb.encode_stream(ops)
+        expected = mb.parse_stream(data)
+        dec = mb.StreamDecoder()
+        self.assertEqual(dec.bytes_received, 0)
+        self.assertIsNone(dec.event_count)
+        for i, byte in enumerate(data):
+            dec.feed(bytes([byte]))
+            self.assertEqual(dec.bytes_received, i + 1)
+            if i < mb.HEADER_SIZE - 1:
+                self.assertIsNone(dec.event_count)
+            else:
+                self.assertEqual(dec.event_count, len(ops))
+        self.assertEqual(dec.finish(), expected)
+        with self.assertRaises(mb.MbplayError):
+            dec.finish()
+        with self.assertRaises(mb.MbplayError):
+            dec.feed(b"")
+        # No header is truncated; an encoded empty stream (header only) works.
+        empty = mb.StreamDecoder()
+        empty.feed(b"")
+        with self.assertRaises(mb.MbplayError):
+            empty.finish()
+        empty = mb.StreamDecoder()
+        empty.feed(mb.encode_stream([]))
+        self.assertEqual(empty.finish(), mb.Stream((), 0))
+        # Exact-65536-byte stream decodes incrementally.
+        max_data = mb.encode_stream([T(1)] * mb.MAX_EVENTS)
+        big = mb.StreamDecoder()
+        for off in range(0, len(max_data), 8192):
+            big.feed(max_data[off:off + 8192])
+        self.assertEqual(big.bytes_received, mb.MAX_STREAM_BYTES)
+        self.assertEqual(big.finish(), mb.parse_stream(max_data))
+
+    def test_decoder_fail_closed_and_early_frame_validation(self):
+        good = mb.encode_stream([W(0, 7, 0x3E)])
+        # Non-bytes feed fails closed and stays failed.
+        dec = mb.StreamDecoder()
+        with self.assertRaises(mb.MbplayError) as cm:
+            dec.feed("not-bytes")
+        self.assertIn("stream must be bytes", str(cm.exception))
+        with self.assertRaises(mb.MbplayError):
+            dec.feed(good)
+        with self.assertRaises(mb.MbplayError):
+            dec.finish()
+        # Truncated header at finish.
+        dec = mb.StreamDecoder()
+        dec.feed(good[:15])
+        self.assertIsNone(dec.event_count)
+        with self.assertRaises(mb.MbplayError) as cm:
+            dec.finish()
+        self.assertIn("truncated", str(cm.exception))
+        # Bad magic is rejected as soon as the 16-byte header is present.
+        dec = mb.StreamDecoder()
+        dec.feed(b"MBPX" + good[4:12])
+        with self.assertRaises(mb.MbplayError) as cm:
+            dec.feed(good[12:16])
+        self.assertIn("bad magic", str(cm.exception))
+        with self.assertRaises(mb.MbplayError):
+            dec.finish()
+        # Header event-count and flag checks fail before any record arrives.
+        for bad_header, needle in (
+                (header(count=mb.MAX_EVENTS + 1), "exceeds 16380"),
+                (header(flags=1), "flags")):
+            dec = mb.StreamDecoder()
+            with self.assertRaises(mb.MbplayError) as cm:
+                dec.feed(bad_header)
+            self.assertIn(needle, str(cm.exception))
+        # Complete bad record is rejected as soon as its 4 bytes arrive.
+        bad_rec = header(count=2) + record(0x01, 0, 7, 1) + record(0x04)
+        dec = mb.StreamDecoder()
+        dec.feed(bad_rec[:20])
+        with self.assertRaises(mb.MbplayError) as cm:
+            dec.feed(bad_rec[20:])
+        self.assertIn("record 1: unknown opcode", str(cm.exception))
+        with self.assertRaises(mb.MbplayError):
+            dec.finish()
+        # Trailing bytes rejected early.
+        dec = mb.StreamDecoder()
+        with self.assertRaises(mb.MbplayError) as cm:
+            dec.feed(good + b"\x00")
+        self.assertIn("trailing bytes", str(cm.exception))
+        # Truncated payload at finish.
+        dec = mb.StreamDecoder()
+        dec.feed(header(count=2) + record(0x02, 1, 0, 0))
+        with self.assertRaises(mb.MbplayError) as cm:
+            dec.finish()
+        self.assertIn("stream truncated: expected 24 bytes, got 20",
+                      str(cm.exception))
+        # Cumulative tick overflow rejected on the offending frame.
+        over = header(count=2) + record(0x02, 0xFF, 0xFF, 0) \
+            + record(0x02, 1, 0, 0)
+        dec = mb.StreamDecoder()
+        with self.assertRaises(mb.MbplayError) as cm:
+            dec.feed(over)
+        self.assertIn("record 1: total ticks exceed 65535", str(cm.exception))
+        # Bounded buffer rejects max+1 before storing the excess chunk.
+        max_data = mb.encode_stream([T(1)] * mb.MAX_EVENTS)
+        dec = mb.StreamDecoder()
+        dec.feed(max_data)
+        with self.assertRaises(mb.MbplayError) as cm:
+            dec.feed(b"\x00")
+        self.assertIn("exceeds 65536-byte buffer", str(cm.exception))
+        self.assertEqual(dec.bytes_received, mb.MAX_STREAM_BYTES)
+        with self.assertRaises(mb.MbplayError):
+            dec.finish()
+
+
+class InspectTests(unittest.TestCase):
+    def test_inspect_summary_json_and_text(self):
+        ops = [W(0, 7, 0x3E), T(2), W(1, 15, 0xFF), R(1), T(3)]
+        data = mb.encode_stream(ops)
+        info = mb.inspect_stream(data)
+        self.assertEqual(info, mb.inspect_stream(mb.parse_stream(data)))
+        self.assertEqual(info.status, "ok")
+        self.assertEqual(info.format, "MBP1")
+        self.assertEqual((info.version, info.flags, info.tick_hz), (1, 0, 60))
+        self.assertEqual((info.bytes, info.records), (len(data), 5))
+        self.assertEqual((info.writes, info.ticks, info.resets), (2, 2, 1))
+        self.assertEqual((info.timeline_events, info.total_ticks), (3, 5))
+        self.assertEqual(info.sha256, hashlib.sha256(data).hexdigest())
+        self.assertEqual(info.registers[0][7], 0x3E)
+        self.assertEqual(info.registers[1][15], 0)
+        doc = info.as_dict()
+        self.assertEqual(json.loads(json.dumps(doc)), doc)
+        self.assertEqual(doc["registers"], [list(r) for r in info.registers])
+        self.assertEqual(doc["status"], "ok")
+        text = mb.inspection_text(data)
+        self.assertEqual(text, mb.inspection_text(info))
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("status=ok format=MBP1", lines[0])
+        self.assertIn(f"sha256={info.sha256}", lines[0])
+        self.assertTrue(lines[1].startswith("chip0 regs="))
+        self.assertTrue(lines[2].startswith("chip1 regs="))
+        self.assertTrue(text.endswith("\n"))
+        with self.assertRaises(mb.MbplayError):
+            mb.inspect_stream(b"bad")
+        with self.assertRaises(mb.MbplayError):
+            mb.inspection_text(b"bad")
+
+
+class LoopbackTests(unittest.TestCase):
+    def exchange(self, server, data):
+        results = []
+
+        def serve():
+            try:
+                results.append(("ok", server.serve_one()))
+            except Exception as exc:  # pragma: no cover - failure detail
+                results.append(("err", exc))
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            reply = mb.request_loopback(data, server.port)
+        finally:
+            thread.join(5)
+        self.assertFalse(thread.is_alive(), "loopback server thread hung")
+        self.assertEqual(results[0][0], "ok", results)
+        self.assertEqual(reply, results[0][1])
+        return reply
+
+    def test_loopback_modes_errors_and_bounds(self):
+        data = mb.encode_stream([W(0, 7, 0x3E), T(2), R(0)])
+        info = mb.inspect_stream(data)
+        for mode in ("text", "inspect", "json"):
+            with mb.LoopbackServer(mode=mode) as server:
+                self.assertEqual(server.host, "127.0.0.1")
+                self.assertGreater(server.port, 0)
+                reply = self.exchange(server, data)
+            if mode == "text":
+                self.assertEqual(reply, mb.render_text(data).encode())
+            elif mode == "inspect":
+                self.assertEqual(reply, mb.inspection_text(data).encode())
+            else:
+                self.assertEqual(json.loads(reply), info.as_dict())
+        # Malformed, empty and oversized requests get bounded error replies.
+        with mb.LoopbackServer(mode="json") as server:
+            for bad, needle in ((b"", "truncated"),
+                                (b"bad", "truncated"),
+                                (b"\x00" * (mb.MAX_STREAM_BYTES + 1),
+                                 "exceeds 65536-byte buffer")):
+                reply = self.exchange(server, bad)
+                doc = json.loads(reply)
+                self.assertEqual(doc["status"], "error")
+                self.assertIn(needle, doc["error"])
+        with mb.LoopbackServer(mode="text") as server:
+            reply = self.exchange(server, b"bad")
+            self.assertEqual(reply, b"mbplayd: stream truncated: 3 < 16 header bytes\n")
+        # Client request validation and closed server state.
+        with self.assertRaises(mb.MbplayError):
+            mb.request_loopback("x", 1)
+        server = mb.LoopbackServer(mode="json")
+        server.close()
+        server.close()
+        with self.assertRaises(mb.MbplayError):
+            server.serve_one()
+
+    def test_loopback_timeout_and_policy_validation(self):
+        with mb.LoopbackServer(mode="json", timeout=0.15) as server:
+            results = []
+            thread = threading.Thread(
+                target=lambda: results.append(server.serve_one()), daemon=True)
+            thread.start()
+            try:
+                with socket.create_connection(("127.0.0.1", server.port),
+                                              timeout=5) as sock:
+                    sock.sendall(b"MBP1")
+                    reply = b""
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        reply += chunk
+            finally:
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results[0], reply)
+            self.assertIn("request timed out", json.loads(reply)["error"])
+        with mb.LoopbackServer(mode="text", timeout=0.1) as server:
+            with self.assertRaises(mb.MbplayError) as cm:
+                server.serve_one()
+            self.assertIn("accept timed out", str(cm.exception))
+        for bad_host in ("203.0.113.1", "8.8.8.8", "0.0.0.0", "localhost"):
+            with self.assertRaises(ValueError, msg=bad_host):
+                mb.LoopbackServer(host=bad_host)
+            with self.assertRaises(ValueError, msg=bad_host):
+                mb.request_loopback(b"", 1, host=bad_host)
+        for kwargs in ({"mode": "bogus"}, {"port": -1}, {"port": 65536},
+                       {"port": True}, {"timeout": 0}, {"timeout": float("nan")},
+                       {"timeout": float("inf")}):
+            with self.assertRaises(ValueError, msg=repr(kwargs)):
+                mb.LoopbackServer(**kwargs)
+        with self.assertRaises(ValueError):
+            mb.request_loopback(b"", True)
+        with self.assertRaises(ValueError):
+            mb.request_loopback(b"", 1, timeout=0)
+
+    def test_cli_listen_loopback_json_and_refusals(self):
+        data = mb.encode_stream([W(0, 7, 0x3E), T(2), R(0)])
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", TOOL, "--listen",
+             "127.0.0.1:0", "--json"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE)
+        try:
+            ready = b""
+            deadline = time.monotonic() + 5
+            while b"\n" not in ready and time.monotonic() < deadline:
+                readable, _, _ = select.select([proc.stderr], [], [], 0.2)
+                if readable:
+                    chunk = os.read(proc.stderr.fileno(), 256)
+                    if not chunk:
+                        break
+                    ready += chunk
+            self.assertRegex(ready, rb"mbplayd: listening 127\.0\.0\.1:\d+\n")
+            port = int(ready.splitlines()[0].rsplit(b":", 1)[1])
+            reply = mb.request_loopback(data, port)
+            out, err = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(out, b"")
+        self.assertEqual(json.loads(reply), mb.inspect_stream(data).as_dict())
+        self.assertNotIn(b"mbplayd:", err)
+        for args in (("--listen", "203.0.113.1:0"),
+                     ("--listen", "0.0.0.0:0"),
+                     ("--listen", "localhost:0"),
+                     ("--listen", "127.0.0.1:65536"),
+                     ("--listen", "bad")):
+            r = subprocess.run(
+                [sys.executable, "-I", "-B", TOOL, *args],
+                input=b"", capture_output=True, timeout=10)
+            self.assertEqual(r.returncode, 2, msg=args)
+            self.assertIn(b"mbplayd:", r.stderr, msg=args)
+        r = subprocess.run(
+            [sys.executable, "-I", "-B", TOOL, "--listen",
+             "127.0.0.1:0", "file.mbp1"],
+            input=b"", capture_output=True, timeout=10)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"error:", r.stderr)
 
 
 if __name__ == "__main__":
