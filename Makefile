@@ -767,6 +767,18 @@ $(DISKS)/maux-sdk.po: third_party/cache/maux-1.0.po $(foreach a,$(MAUX_APPS),$(B
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n L$$A $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
+# A2-2217: PTY / SYS_POLL / poll() contract matrix guest test. Tight fit:
+# -Oz leaves room for the test's buffers/strings and the soft stack.
+$(BIN)/maux-llvm/ptycontract.bin: apps/maux/ptycontract.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
+# A2-2217: measurement-only idle session/load probe (injected into a card
+# copy by scripts/measure-a2-2217-idle.py; never staged in the workstation).
+$(BIN)/maux-llvm/idleload.bin: apps/maux/idleload.c $(MAUX_APP_HDRS) $(MAUX_NETD_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+
 # Use the same poll probes on an unmodified release kernel and patch 0010.
 MAUX_POLL_APPS := $(BIN)/maux/cpoll.bin $(BIN)/maux-llvm/cpoll.bin
 $(DISKS)/maux-poll-stock.po: POLL_BASE := third_party/cache/maux-1.0.po
