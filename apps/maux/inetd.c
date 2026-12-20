@@ -181,6 +181,15 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
  * of a session stays event-driven; only the chip check is periodic. */
 #define INETD_LISTEN_POLL_TICKS 12      /* idle listener: 200 ms */
 #define INETD_SESSION_POLL_TICKS 6      /* in-session chip check: 100 ms */
+/* A2-2430: a connected but quiet session still paid ten chip checks a
+ * second (sim, one idle telnet user: 89.3% -> 83.6% idle, SYS_POLL
+ * 15.6 -> 30/s).  After INETD_SESSION_QUIET fast checks with no traffic
+ * either way (~2 s) the check backs off to INETD_SESSION_IDLE_TICKS; any
+ * byte in or out returns it to the fast rate.  Child output is unaffected
+ * (the PTY wait returns the moment it is readable); only the first
+ * keystroke after a quiet spell can wait up to 300 ms for the chip. */
+#define INETD_SESSION_IDLE_TICKS 18     /* quiet session chip check: 300 ms */
+#define INETD_SESSION_QUIET 20          /* fast checks before backing off */
 static void child_terminate(pid_t pid)
 {
     unsigned long start = (unsigned long)clock();
@@ -262,6 +271,7 @@ static void serve(int conn, const struct inetd_service *svc)
     pid_t pid;
     int i, telnet = is_telnet(svc);
     int out_cr = 0;                     /* untext: last byte was a line end */
+    unsigned char quiet = 0;            /* A2-2430: fast checks since traffic */
     int utmp_on = 0;                    /* telnet session record is live */
     char utmp_line[UT_LINE];            /* "ptysN" */
     const char *utmp_path = 0;          /* where it was written */
@@ -384,6 +394,7 @@ spawned:
 #endif
     net_set_conn((unsigned)conn);
     td_init(&iac);
+    quiet = 0;
     if (telnet) {
         unsigned char init[6];
         (void)net_write_all(init, td_initial(init));
@@ -394,6 +405,8 @@ spawned:
         unsigned long tick;
         if (stop)
             break;
+        if (quiet < INETD_SESSION_QUIET)
+            ++quiet;
         flags = net_poll();
         if (flags < 0)
             break;
@@ -403,6 +416,7 @@ spawned:
             int r = net_read(buf, sizeof buf);
             if (r <= 0)
                 break;                      /* client EOF / error */
+            quiet = 0;
             if (iac.state == TDS_DATA && !ib_has_ctl(buf, r)) {
                 /* A2-1083: identity chunk -- one write, not r. */
                 if (child_write(&pr, pty_active, wr_fd, buf, (unsigned)r) < 0)
@@ -438,7 +452,9 @@ spawned:
         }
 
         /* child -> client: block up to ~1 tick for child output */
-        tick = (unsigned long)clock() + INETD_SESSION_POLL_TICKS;
+        tick = (unsigned long)clock() + (quiet >= INETD_SESSION_QUIET
+                                         ? INETD_SESSION_IDLE_TICKS
+                                         : INETD_SESSION_POLL_TICKS);
         {
             int pr = maux_poll(MAUX_POLL_FD(rd_fd), tick);
             if (pr < 0 && errno == EINTR) {
@@ -448,6 +464,7 @@ spawned:
                 int n = read(rd_fd, buf, sizeof buf);
                 if (n == 0)
                     break;                  /* child closed stdout: end */
+                quiet = 0;
                 if (n < 0) {
                     /* A2-2215: a readiness race can leave EAGAIN here; a
                      * negative length must never widen into the relay's
