@@ -1,4 +1,4 @@
-# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340)
 
 Status: **HOST harness/scenario design and live/mock measurement only**. No
 guest, kernel, syscall, ABI, or card bytes change; no MAME boot is required.
@@ -22,7 +22,11 @@ default legacy throughput matrix with HTTP req/s and FS entries/s floors at
 1..3 users (users=4 already had them), adds a full concurrent-workload
 threshold matrix test across 1..4 users, and gates both host suites in
 `scripts/test-trunk-ci.sh --host-only`; the A2-2208 forms scenario remains
-23 generic + 8 form contracts.
+23 generic + 8 form contracts. A2-2340 extends the canonical live/mock
+harness with CLI `--fs-ops-total` propagation and a bounded `--all-users`
+matrix report (`a2-tail-live-matrix-v1`) covering concurrent HTTP + FS
+traversal + 1..4 interactive users, plus deterministic matrix unit tests;
+the original single-run schema `a2-tail-live-result-v1` is unchanged.
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
@@ -364,8 +368,12 @@ python3 -I -B tools/a2tail-live.py --users 2 --ops-per-user 5 --json
 python3 -I -B tools/a2tail-live.py --mock --json
 python3 -I -B tools/a2tail-live.py --mock --users 1 --ops-per-user 3 \
     --p99-ceiling-s 0 --json
-python3 -I -B tools/test-a2tail-live.py      # 11 live legacy-suite tests
-python3 -I -B scripts/test-tail-latency.py  # 16 A2-2314 mock/schema/error tests
+python3 -I -B tools/a2tail-live.py --mock --all-users --ops-per-user 3 --json
+python3 -I -B tools/a2tail-live.py --mock --users 2 --ops-per-user 2 \
+    --fs-ops-total 5 --json
+python3 -I -B tools/test-a2tail-live.py        # 11 live legacy-suite tests
+python3 -I -B scripts/test-tail-latency.py    # 16 A2-2314 mock/schema/error tests
+python3 -I -B scripts/test-tail-latency-matrix.py  # 13 A2-2340 matrix tests
 ```
 
 - **Live mode** (default) runs 1..4 interactive-user threads issuing loopback
@@ -392,12 +400,26 @@ python3 -I -B scripts/test-tail-latency.py  # 16 A2-2314 mock/schema/error tests
   creation. Live workers are daemon threads with bounded join timeouts and
   per-operation exceptions recorded in `errors`/`failures` rather than
   crashing the report.
-- **Tests and wiring**: `tools/test-a2tail-live.py` (A2-2267, 11 tests) and
+- **Tests and wiring**: `tools/test-a2tail-live.py` (A2-2267, 11 tests),
   `scripts/test-tail-latency.py` (A2-2314, 16 tests covering percentile
   math, workload aggregation, schema, byte-identical mock JSON, no-I/O mock
-  purity, live aggregation, and bounded errors) both run in
+  purity, live aggregation, and bounded errors), and
+  `scripts/test-tail-latency-matrix.py` (A2-2340, 13 deterministic tests
+  covering matrix schema/validation/failure propagation, exact summary
+  projection, CLI `--all-users`/`--fs-ops-total`, byte-identical mock JSON,
+  no-I/O purity, live dispatch forwarding and doc/wiring hygiene) all run in
   `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
   The live suite uses loopback `127.0.0.1` only; no guest/MAME/Docker/serial.
+- **A2-2340 matrix and FS bound**: `--fs-ops-total N` exposes the existing
+  bounded FS traversal quota on the CLI (1..10000; default `users * ops`);
+  `--all-users` runs users 1,2,3,4 in order and emits schema
+  `a2-tail-live-matrix-v1` with `users`, `ops_per_user`, `p99_ceiling_s`,
+  per-user full `runs`, consolidated `summary` rows
+  (`users`/`pass`/`workloads` with `p50_s`/`p95_s`/`p99_s`/`throughput_ops_s`),
+  `total_samples`, overall `pass` and prefixed `failures`. `--all-users`
+  cannot be combined with `--users`; any failing row makes the matrix fail
+  (exit 1), and malformed/bounded arguments remain clean exit 2. Single-run
+  `a2-tail-live-result-v1` keys and behavior are preserved.
 
 ## Proven / Tested / Trusted / Out of Scope
 
@@ -421,6 +443,11 @@ python3 -I -B scripts/test-tail-latency.py  # 16 A2-2314 mock/schema/error tests
   self-test output, bounded argument validation and error aggregation; both
   the live suite and the 16-test mock/schema/bounded-error suite are wired
   into `scripts/test-trunk-ci.sh --host-only` and `scripts/test-host-scripts.sh`.
+  A2-2340 adds CLI `--fs-ops-total` propagation and the bounded
+  `--all-users` matrix report (`a2-tail-live-matrix-v1`, users 1..4,
+  consolidated p50/p95/p99 + throughput summary, fail-closed validation and
+  failure propagation), plus deterministic matrix suite
+  `scripts/test-tail-latency-matrix.py` wired into the same two gate scripts.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -444,7 +471,11 @@ python3 -I -B scripts/test-tail-latency.py  # 16 A2-2314 mock/schema/error tests
   workload aggregation/throughput math, byte-identical `--mock --json` and
   no-I/O mock purity, schema key/type checks, live loopback aggregation,
   clean exit-2 bounded errors (including NaN/inf/out-of-range), validation
-  before server/temp creation, and injected live op-error reporting.
+  before server/temp creation, and injected live op-error reporting;
+  A2-2340 matrix tests cover all four user counts, exact summary projection,
+  custom FS quotas, byte-identical mock CLI JSON, fail propagation, invalid
+  matrix structure rejection, no-I/O mock purity, live dispatch arguments
+  and bounded CLI errors.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
