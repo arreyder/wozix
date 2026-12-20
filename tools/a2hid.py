@@ -18,7 +18,9 @@ an error reply. Keyboard commands carry the 8-byte USB HID boot-keyboard
 report (modifier, reserved, key1..key6). Each key press is paired with an
 all-zero release report so a key can never stick on the Apple IIe.
 Relative and absolute mouse reports follow the CH9329 5-byte and 7-byte
-layouts documented in docs/hardware/a2hid-ch9329.md.
+layouts documented in docs/hardware/a2hid-ch9329.md. Keyboard/relative/
+absolute command frames have strict frame-level decoders, and
+``--timeout-ms`` sets the reply timeout in milliseconds (default 1000).
 
 Apple //e mapping notes: OpenApple is the HID Left-GUI modifier (0x08)
 and SolidApple is Right-GUI (0x80), matching common //e-to-USB adapters.
@@ -198,6 +200,11 @@ def hid_report(modifier=0, keys=()):
     return bytes((modifier, 0)) + bytes(keys + [0] * (6 - len(keys)))
 
 
+def keyboard_frame(modifier=0, keys=()):
+    """CH9329 keyboard command frame carrying one 8-byte boot report."""
+    return encode_frame(CMD_SEND_KB_GENERAL_DATA, hid_report(modifier, keys))
+
+
 def mouse_rel_report(buttons=0, dx=0, dy=0, wheel=0):
     """5-byte CH9329 relative mouse report (CMD_SEND_MS_REL_DATA)."""
     buttons = _mouse_buttons(buttons)
@@ -317,6 +324,54 @@ def decode_frames(buf):
     return frames
 
 
+def _decode_report_payload(cmd, data):
+    if cmd == CMD_SEND_KB_GENERAL_DATA:
+        return decode_hid_report(data)
+    if cmd == CMD_SEND_MS_REL_DATA:
+        return decode_mouse_rel_report(data)
+    if cmd == CMD_SEND_MS_ABS_DATA:
+        return decode_mouse_abs_report(data)
+    raise FrameError(f"unsupported report command 0x{cmd:02x}")
+
+
+def decode_report_frame(raw, expected_addr=None):
+    """(addr, cmd, report) for one strict keyboard/mouse report frame."""
+    addr, cmd, data = decode_packet(raw)
+    if expected_addr is not None and addr != expected_addr:
+        raise FrameError(
+            f"unexpected address 0x{addr:02x} (want 0x{expected_addr:02x})")
+    return addr, cmd, _decode_report_payload(cmd, data)
+
+
+def _decode_exact_report_frame(raw, expected_addr, expected_cmd, decode):
+    addr, cmd, data = decode_packet(raw)
+    if expected_addr is not None and addr != expected_addr:
+        raise FrameError(
+            f"unexpected address 0x{addr:02x} (want 0x{expected_addr:02x})")
+    if cmd != expected_cmd:
+        raise FrameError(
+            f"unexpected command 0x{cmd:02x} (want 0x{expected_cmd:02x})")
+    return (addr,) + decode(data)
+
+
+def decode_keyboard_frame(raw, expected_addr=None):
+    """(addr, modifier, keys) for one strict keyboard command frame."""
+    return _decode_exact_report_frame(
+        raw, expected_addr, CMD_SEND_KB_GENERAL_DATA, decode_hid_report)
+
+
+def decode_mouse_rel_frame(raw, expected_addr=None):
+    """(addr, buttons, dx, dy, wheel) for one strict relative-mouse frame."""
+    return _decode_exact_report_frame(
+        raw, expected_addr, CMD_SEND_MS_REL_DATA, decode_mouse_rel_report)
+
+
+def decode_mouse_abs_frame(raw, expected_addr=None):
+    """(addr, buttons, x, y, wheel) for one strict absolute-mouse frame."""
+    return _decode_exact_report_frame(
+        raw, expected_addr, CMD_SEND_MS_ABS_DATA, decode_mouse_abs_report)
+
+
 def is_reset_combo(modifier, keys):
     return modifier == RESET_COMBO[0] and KEY_RESET in keys
 
@@ -398,9 +453,8 @@ def events_to_frames(events, allow_reset_combo=False):
         if is_reset_combo(modifier, (key,)) and not allow_reset_combo:
             raise Refused(
                 "refusing Ctrl-OpenApple-Reset; pass --allow-reset-combo to override")
-        frames.append(encode_frame(CMD_SEND_KB_GENERAL_DATA,
-                                    hid_report(modifier, (key,))))
-        frames.append(encode_frame(CMD_SEND_KB_GENERAL_DATA, RELEASE_REPORT))
+        frames.append(keyboard_frame(modifier, (key,)))
+        frames.append(keyboard_frame())
     return frames
 
 
@@ -413,9 +467,12 @@ def validate_reply(raw, cmd, expected_addr=DEFAULT_ADDR):
     error_cmd = (cmd | REPLY_ERR_MASK) & 0xFF
     ok_cmd = (cmd | REPLY_OK_MASK) & 0xFF
     if rcmd == error_cmd:
-        status = f"0x{data[0]:02x}" if data else "missing"
+        if len(data) != 1:
+            raise DeviceError(
+                f"CH9329 error reply cmd 0x{rcmd:02x} has {len(data)} data "
+                "bytes (want 1)")
         raise DeviceError(
-            f"CH9329 error reply cmd 0x{rcmd:02x} (status {status})")
+            f"CH9329 error reply cmd 0x{rcmd:02x} (status 0x{data[0]:02x})")
     if rcmd != ok_cmd:
         raise DeviceError(
             f"unexpected reply cmd 0x{rcmd:02x} (want 0x{ok_cmd:02x})")
@@ -641,11 +698,15 @@ def main(argv=None):
     ap.add_argument("--pty", help="PTY slave path for loopback testing")
     ap.add_argument("--dry-run", action="store_true", help="print frames, send nothing")
     ap.add_argument("--delay-ms", type=int, default=0, help="delay between frames")
+    ap.add_argument("--timeout-ms", type=int, default=1000,
+                    help="reply timeout in milliseconds (default 1000)")
     ap.add_argument("--allow-reset-combo", action="store_true",
                     help="allow Ctrl-OpenApple-Reset (bench wiring unverified)")
     args = ap.parse_args(argv)
     if args.delay_ms < 0:
         ap.error("--delay-ms must be >= 0")
+    if args.timeout_ms <= 0:
+        ap.error("--timeout-ms must be > 0")
     if not (args.dry_run or args.device or args.pty):
         ap.error("one of --dry-run, --device or --pty is required")
     try:
@@ -677,7 +738,8 @@ def main(argv=None):
             print(frame.hex())
         return 0
     try:
-        transport = SerialTransport(args.pty or args.device)
+        transport = SerialTransport(args.pty or args.device,
+                                    timeout=args.timeout_ms / 1000.0)
     except DeviceError as exc:
         print(f"a2hid: {exc}", file=sys.stderr)
         return 3

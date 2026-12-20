@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Pure-host unit tests for tools/a2hid.py (A2-2105, expanded from A2-2066;
-wired into scripts/test-host-scripts.sh by A2-2164).
+"""Pure-host unit tests for tools/a2hid.py (A2-2105, expanded from A2-2066,
+A2-2228 and A2-2258; wired into scripts/test-host-scripts.sh by A2-2164).
 
 No real serial devices: MockSerialTransport (in a2hid.py) and an in-memory
 fake stand in for the CH9329, and the PTY loopback uses pty.openpty().
@@ -251,6 +251,87 @@ class ReportDecodeTest(unittest.TestCase):
                 m.decode_frames(bad)
 
 
+class FrameReportCodecTest(unittest.TestCase):
+    def test_keyboard_frame_and_decode(self):
+        for modifier, keys in [(0, ()), (2, (4,)), (0x0A, (0x06, 0x52)),
+                               (0, (0x04, 0x00, 0x05))]:
+            frame = m.keyboard_frame(modifier, keys)
+            self.assertEqual(frame, m.encode_frame(
+                m.CMD_SEND_KB_GENERAL_DATA, m.hid_report(modifier, keys)))
+            self.assertEqual(m.decode_keyboard_frame(frame),
+                             (0, modifier, keys))
+            self.assertEqual(m.decode_keyboard_frame(frame, expected_addr=0),
+                             (0, modifier, keys))
+            self.assertEqual(m.decode_report_frame(frame),
+                             (0, m.CMD_SEND_KB_GENERAL_DATA, (modifier, keys)))
+        for kwargs in [dict(keys=tuple(range(7))), dict(modifier=256),
+                       dict(modifier=True), dict(keys=(True,))]:
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                m.keyboard_frame(**kwargs)
+
+    def test_mouse_frame_decoders_and_address(self):
+        rel = m.mouse_rel_frame(m.MOUSE_LEFT, 10, -5, 1)
+        self.assertEqual(m.decode_mouse_rel_frame(rel),
+                         (0, m.MOUSE_LEFT, 10, -5, 1))
+        self.assertEqual(m.decode_report_frame(rel),
+                         (0, m.CMD_SEND_MS_REL_DATA,
+                          (m.MOUSE_LEFT, 10, -5, 1)))
+        absf = m.mouse_abs_frame(m.MOUSE_MIDDLE, 0x123, 0xABC, -1)
+        self.assertEqual(m.decode_mouse_abs_frame(absf),
+                         (0, m.MOUSE_MIDDLE, 0x123, 0xABC, -1))
+        self.assertEqual(m.decode_report_frame(absf),
+                         (0, m.CMD_SEND_MS_ABS_DATA,
+                          (m.MOUSE_MIDDLE, 0x123, 0xABC, -1)))
+        addr_rel = m.encode_frame(m.CMD_SEND_MS_REL_DATA,
+                                  m.mouse_rel_report(1, 1, 2, 3), addr=0x05)
+        self.assertEqual(m.decode_mouse_rel_frame(addr_rel, expected_addr=0x05),
+                         (0x05, 1, 1, 2, 3))
+        self.assertEqual(m.decode_report_frame(addr_rel, expected_addr=0x05),
+                         (0x05, m.CMD_SEND_MS_REL_DATA, (1, 1, 2, 3)))
+        for fn in (m.decode_keyboard_frame, m.decode_mouse_rel_frame,
+                   m.decode_mouse_abs_frame, m.decode_report_frame):
+            with self.assertRaises(m.FrameError, msg=fn.__name__):
+                fn(addr_rel, expected_addr=0x00)
+
+    def test_frame_decoders_reject_wrong_command_and_payload(self):
+        kb = m.keyboard_frame(0, (4,))
+        rel = m.mouse_rel_frame(1, 0, 0, 0)
+        absf = m.mouse_abs_frame(1, 0, 0, 0)
+        for fn, frame in [(m.decode_keyboard_frame, rel),
+                          (m.decode_mouse_rel_frame, kb),
+                          (m.decode_mouse_abs_frame, kb),
+                          (m.decode_mouse_rel_frame, absf)]:
+            with self.assertRaises(m.FrameError, msg=fn.__name__):
+                fn(frame)
+        for cmd in (m.CMD_GET_INFO, m.CMD_SEND_KB_MEDIA_DATA,
+                    m.CMD_SEND_CUSTOM_HID_DATA, 0x7F):
+            raw = m.encode_frame(cmd, b"")
+            with self.assertRaises(m.FrameError, msg=hex(cmd)):
+                m.decode_report_frame(raw)
+            with self.assertRaises(m.FrameError, msg=hex(cmd)):
+                m.decode_keyboard_frame(raw)
+        for cmd, payload in [
+            (m.CMD_SEND_KB_GENERAL_DATA, b"\x00" * 7),
+            (m.CMD_SEND_MS_REL_DATA, bytes([1, 0, 0, 0])),
+            (m.CMD_SEND_MS_ABS_DATA, bytes([2, 0, 0, 0, 0, 0])),
+        ]:
+            raw = m.encode_frame(cmd, payload)
+            decoder = {m.CMD_SEND_KB_GENERAL_DATA: m.decode_keyboard_frame,
+                       m.CMD_SEND_MS_REL_DATA: m.decode_mouse_rel_frame,
+                       m.CMD_SEND_MS_ABS_DATA: m.decode_mouse_abs_frame}[cmd]
+            for fn in (m.decode_report_frame, decoder):
+                with self.assertRaises(m.FrameError, msg=(fn.__name__, hex(cmd))):
+                    fn(raw)
+        for cmd, payload in [
+            (m.CMD_SEND_MS_REL_DATA, bytes([2, 0, 0, 0, 0])),
+            (m.CMD_SEND_MS_ABS_DATA, bytes([1, 0, 0, 0, 0, 0, 0])),
+            (m.CMD_SEND_MS_ABS_DATA, bytes([2, 0, 0, 0x10, 0, 0, 0])),
+        ]:
+            raw = m.encode_frame(cmd, payload)
+            with self.assertRaises(m.FrameError, msg=payload.hex()):
+                m.decode_report_frame(raw)
+
+
 class InputValidationTest(unittest.TestCase):
     def test_char_to_events_rejects_non_single(self):
         for bad in ["", "ab", 65, None, b"a"]:
@@ -348,6 +429,30 @@ class MockTransportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.send_frames(mock, [b"bad"], delay_ms=0)
         self.assertEqual(m.send_frames(mock, [frame]), [frame])
+
+    def test_error_reply_requires_exact_status_byte(self):
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        err = m.encode_frame(cmd | m.REPLY_ERR_MASK, b"\x01")
+        with self.assertRaisesRegex(m.DeviceError, "status 0x01"):
+            m.validate_reply(err, cmd)
+        for data in (b"", b"\x00\x01"):
+            with self.assertRaisesRegex(m.DeviceError, "data bytes"):
+                m.validate_reply(
+                    m.encode_frame(cmd | m.REPLY_ERR_MASK, data), cmd)
+        for data in (b"", b"\x00\x00"):
+            with self.assertRaisesRegex(m.DeviceError, "reply data length"):
+                m.validate_reply(
+                    m.encode_frame(cmd | m.REPLY_OK_MASK, data), cmd)
+
+    def test_send_frames_empty_and_mixed_invalid(self):
+        mock = m.MockSerialTransport()
+        self.assertEqual(m.send_frames(mock, []), [])
+        self.assertEqual(m.send_events(mock, []), [])
+        self.assertEqual(mock.written, [])
+        good = m.mouse_rel_frame(0, 1, 0, 0)
+        with self.assertRaises(ValueError):
+            m.send_frames(mock, [good, b"bad"])
+        self.assertEqual(mock.written, [])
 
     def test_old_style_fake(self):
         fake = FakeSerialTransport(ok_replies(4))
@@ -456,8 +561,12 @@ class PtyLoopbackTest(unittest.TestCase):
         good = m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00")
         bad_replies = [
             m.encode_frame(cmd | m.REPLY_ERR_MASK, b"\x00"),
+            m.encode_frame(cmd | m.REPLY_ERR_MASK, b"\x01"),
+            m.encode_frame(cmd | m.REPLY_ERR_MASK, b""),
+            m.encode_frame(cmd | m.REPLY_ERR_MASK, b"\x00\x01"),
             m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x02"),
             m.encode_frame(cmd | m.REPLY_OK_MASK, b""),
+            m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00\x00"),
             m.encode_frame(0x03 | m.REPLY_OK_MASK, b"\x00"),
             good[:-1] + b"\x00",
             m.encode_frame(cmd | m.REPLY_OK_MASK, b"\x00", addr=0x01),
@@ -476,6 +585,36 @@ class PtyLoopbackTest(unittest.TestCase):
                 os.close(master)
                 os.close(slave)
 
+
+    def test_pty_oversize_length_rejected(self):
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        master, slave = pty.openpty()
+        try:
+            transport = m.SerialTransport(os.ttyname(slave), timeout=0.2)
+            try:
+                os.write(master, bytes([0x57, 0xAB, 0x00, 0x82, 0x41]))
+                with self.assertRaisesRegex(m.DeviceError, "exceeds 64"):
+                    transport.read_frame(cmd)
+            finally:
+                transport.close()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_cli_unanswered_pty_times_out_exit_3(self):
+        master, slave = pty.openpty()
+        try:
+            start = time.monotonic()
+            r = run_cli("--pty", os.ttyname(slave),
+                        "--timeout-ms", "50", "A")
+            elapsed = time.monotonic() - start
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("a2hid:", r.stderr)
+        self.assertIn("no reply", r.stderr)
+        self.assertLess(elapsed, 1.5)
 
     def test_pty_partial_reply_times_out_incomplete(self):
         # A truncated reply (header only, no complete frame) must fail
@@ -585,6 +724,14 @@ class CliTest(unittest.TestCase):
         self.assertEqual(run_cli("Hi").returncode, 2)
         self.assertEqual(run_cli("--dry-run").returncode, 2)
         self.assertEqual(run_cli("--dry-run", "--delay-ms", "-1", "A").returncode, 2)
+
+    def test_timeout_ms_option_validation(self):
+        for bad in ("0", "-1"):
+            r = run_cli("--dry-run", "--timeout-ms", bad, "A")
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertIn("--timeout-ms", r.stderr)
+        self.assertEqual(
+            run_cli("--dry-run", "--timeout-ms", "abc", "A").returncode, 2)
 
 
 if __name__ == "__main__":

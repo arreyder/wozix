@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Golden-vector protocol tests for tools/a2hid.py (A2-2188).
+"""Golden-vector protocol tests for tools/a2hid.py (A2-2188, A2-2258).
 
 Pure-host only: no serial/USB device, no PTY, no MAME. Every expected
 frame below is a hardcoded hex literal whose checksum was computed
@@ -49,6 +49,15 @@ TRAILING_BYTE = A_PRESS + "00"                 # extra byte after frame
 EMPTY = ""
 HEADER_ONLY = "57ab"
 BAD_MOUSE_CHECKSUM = "57ab00050501010afb0115"  # MOUSE_REL_LEFT SUM +1
+# A2-2258: well-framed replies with a valid checksum but wrong status length.
+BAD_ERR_MISSING_STATUS = "57ab00c200c4"       # error reply, no status byte
+BAD_ERR_EXTRA_STATUS = "57ab00c2020001c7"     # error reply, two status bytes
+BAD_OK_MISSING_STATUS = "57ab00820084"      # success reply, no status byte
+BAD_OK_EXTRA_STATUS = "57ab008202000086"    # success reply, two status bytes
+# A2-2258: well-framed report commands with valid checksums but bad payloads.
+BAD_KB_SHORT = "57ab000207000000000000000b"  # keyboard payload 7 bytes, not 8
+BAD_REL_REPORT_ID = "57ab00050502000000000e" # relative report id 2, not 1
+BAD_ABS_X_4096 = "57ab000407020000100000001f" # absolute x=4096 > 4095
 
 
 def hx(text):
@@ -151,6 +160,86 @@ class KnownBadFrameTest(unittest.TestCase):
             with self.assertRaises(m.DeviceError, msg=text):
                 mock.write(hx(text))
         self.assertEqual(mock.written, [])
+
+
+class FrameDecodeGoldenTest(unittest.TestCase):
+    def test_keyboard_frame_golden(self):
+        self.assertEqual(m.keyboard_frame().hex(), A_RELEASE)
+        self.assertEqual(m.keyboard_frame(2, (4,)).hex(), A_PRESS)
+        self.assertEqual(m.keyboard_frame(1, (6,)).hex(), CTRL_C_PRESS)
+        self.assertEqual(m.keyboard_frame(2, (0x1E,)).hex(), BANG_PRESS)
+
+    def test_frame_decode_golden_literals(self):
+        self.assertEqual(m.decode_keyboard_frame(hx(A_PRESS)), (0, 2, (4,)))
+        self.assertEqual(m.decode_keyboard_frame(hx(A_RELEASE)), (0, 0, ()))
+        self.assertEqual(m.decode_mouse_rel_frame(hx(MOUSE_REL_LEFT)),
+                         (0, 1, 10, -5, 1))
+        self.assertEqual(m.decode_mouse_abs_frame(hx(MOUSE_ABS_100_200)),
+                         (0, 0, 100, 200, 0))
+        self.assertEqual(m.decode_report_frame(hx(A_PRESS)),
+                         (0, 0x02, (2, (4,))))
+        self.assertEqual(m.decode_report_frame(hx(MOUSE_REL_LEFT)),
+                         (0, 0x05, (1, 10, -5, 1)))
+        self.assertEqual(m.decode_report_frame(hx(MOUSE_ABS_100_200)),
+                         (0, 0x04, (0, 100, 200, 0)))
+
+    def test_frame_decode_rejects_known_bad_literals(self):
+        for text in [BAD_CHECKSUM, BAD_HEADER, TRUNCATED, BAD_LENGTH,
+                     OVER_LENGTH, TRAILING_BYTE, EMPTY, HEADER_ONLY,
+                     BAD_MOUSE_CHECKSUM]:
+            for fn in (m.decode_keyboard_frame, m.decode_mouse_rel_frame,
+                       m.decode_mouse_abs_frame, m.decode_report_frame):
+                with self.assertRaises(m.FrameError, msg=(fn.__name__, text)):
+                    fn(hx(text))
+
+    def test_frame_decode_rejects_command_and_address(self):
+        with self.assertRaises(m.FrameError):
+            m.decode_keyboard_frame(hx(MOUSE_REL_LEFT))
+        with self.assertRaises(m.FrameError):
+            m.decode_mouse_rel_frame(hx(A_PRESS))
+        with self.assertRaises(m.FrameError):
+            m.decode_mouse_abs_frame(hx(MOUSE_REL_LEFT))
+        with self.assertRaises(m.FrameError):
+            m.decode_report_frame(hx(GET_INFO_FRAME))
+        with self.assertRaises(m.FrameError):
+            m.decode_keyboard_frame(hx(A_PRESS), expected_addr=1)
+        with self.assertRaises(m.FrameError):
+            m.decode_mouse_rel_frame(hx(MOUSE_REL_LEFT), expected_addr=0xFF)
+        with self.assertRaises(m.FrameError):
+            m.decode_report_frame(hx(MOUSE_ABS_100_200), expected_addr=1)
+
+    def test_frame_decode_rejects_bad_payload_shapes(self):
+        for text, fn in [
+            (BAD_KB_SHORT, m.decode_keyboard_frame),
+            (BAD_KB_SHORT, m.decode_report_frame),
+            (BAD_REL_REPORT_ID, m.decode_mouse_rel_frame),
+            (BAD_REL_REPORT_ID, m.decode_report_frame),
+            (BAD_ABS_X_4096, m.decode_mouse_abs_frame),
+            (BAD_ABS_X_4096, m.decode_report_frame),
+        ]:
+            with self.assertRaises(m.FrameError, msg=(fn.__name__, text)):
+                fn(hx(text))
+
+
+class ReplyLengthGoldenTest(unittest.TestCase):
+    def test_reply_lengths_and_checksums(self):
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        self.assertEqual(m.validate_reply(hx(KB_OK_REPLY), cmd), b"\x00")
+        with self.assertRaisesRegex(m.DeviceError, "status 0x01"):
+            m.validate_reply(hx(KB_ERR_REPLY), cmd)
+        for text in (BAD_ERR_MISSING_STATUS, BAD_ERR_EXTRA_STATUS):
+            with self.assertRaisesRegex(m.DeviceError, "data bytes", msg=text):
+                m.validate_reply(hx(text), cmd)
+        for text in (BAD_OK_MISSING_STATUS, BAD_OK_EXTRA_STATUS):
+            with self.assertRaisesRegex(m.DeviceError, "reply data length", msg=text):
+                m.validate_reply(hx(text), cmd)
+        for text in (BAD_ERR_MISSING_STATUS, BAD_ERR_EXTRA_STATUS,
+                     BAD_OK_MISSING_STATUS, BAD_OK_EXTRA_STATUS,
+                     BAD_KB_SHORT, BAD_REL_REPORT_ID, BAD_ABS_X_4096):
+            raw = hx(text)
+            self.assertEqual(raw[-1], sum(raw[:-1]) & 0xFF, text)
+            self.assertEqual(raw[:2], b"\x57\xab", text)
+            self.assertEqual(raw[4], len(raw) - 6, text)
 
 
 class AsciiMappingTest(unittest.TestCase):

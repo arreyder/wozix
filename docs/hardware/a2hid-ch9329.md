@@ -51,6 +51,7 @@ and signed deltas, and frame data over 64 bytes.
 ```bash
 python3 tools/a2hid.py --dry-run "HELLO"            # print frames, send nothing
 python3 tools/a2hid.py --device /dev/ttyACM0 --delay-ms 12 "HELLO\r"
+python3 tools/a2hid.py --device /dev/ttyACM0 --timeout-ms 250 "HELLO\r"
 python3 tools/a2hid.py --pty /dev/pts/N --key ctrl-c --key up
 python3 tools/a2hid.py --dry-run --mouse-move=10,-5 --mouse-click left --mouse-wheel 1
 python3 tools/a2hid.py --dry-run --mouse-abs 100,200  # CH9329 0..4095 grid
@@ -67,13 +68,23 @@ device that cannot be opened).
 Report decoders invert the builders for captured frames:
 `decode_hid_report`, `decode_mouse_rel_report`, and
 `decode_mouse_abs_report` strictly validate length, report id, button
-bits, the keyboard reserved byte, and the absolute 0..4095 range, and
-`decode_frames` splits a buffer of concatenated frames. Mouse-pair
-CLI arguments accept only plain signed decimal integers.
+bits, the keyboard reserved byte, and the absolute 0..4095 range.
+`keyboard_frame` mirrors the mouse frame builders; `decode_keyboard_frame`,
+`decode_mouse_rel_frame`, `decode_mouse_abs_frame`, and the dispatching
+`decode_report_frame` validate one complete CH9329 command frame (header,
+length, checksum, address, command and payload) and decode its report;
+`decode_frames` splits a buffer of concatenated frames. Error replies must
+carry exactly one status byte. Mouse-pair CLI arguments accept only plain
+signed decimal integers. `--timeout-ms` controls the reply timeout (default
+1000 ms; must be > 0).
 
-Pure-host tests need no hardware: `python3 -I -B tools/test-a2hid.py` uses
-the built-in `MockSerialTransport` (queue raw replies or synthesize
-CH9329 acknowledgements, inject write/close failures) plus a PTY loopback
-for `SerialTransport`. The 43-test suite is wired into
-`scripts/test-host-scripts.sh` (A2-2164); `scripts/test-a2hid.sh` adds
-shell-level dry-run determinism and fake-port checks.
+Pure-host tests need no hardware: `python3 -I -B tools/test-a2hid.py` (53
+tests) uses the built-in `MockSerialTransport` (queue raw replies or
+synthesize CH9329 acknowledgements, inject write/close failures) plus a PTY
+loopback for `SerialTransport` and CLI timeout/negative checks;
+`tools/test-a2hid-protocol.py` (27 tests) adds independent golden-frame and
+malformed/timeout vectors. Both suites are wired into
+`scripts/test-host-scripts.sh` (A2-2164) and
+`scripts/test-trunk-ci.sh --host-only` (A2-2228/A2-2258);
+`scripts/test-a2hid.sh` adds shell-level dry-run determinism and fake-port
+checks.

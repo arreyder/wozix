@@ -1,12 +1,16 @@
-# a2hid — CH9329 UART HID host reference (A2-2164)
+# a2hid — CH9329 UART HID host reference (A2-2164, extended A2-2258)
 
 Status: **HOST reference/design only**. No guest, kernel, syscall, or ABI
 change. The stdlib-only reference is `tools/a2hid.py` (unit test oracle
-`tools/test-a2hid.py`, 43 tests wired into `scripts/test-host-scripts.sh`).
+`tools/test-a2hid.py`, 53 tests, and independent golden-vector suite
+`tools/test-a2hid-protocol.py`, 27 tests; both wired into
+`scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`).
 The implementation landed earlier (A2-2035/A2-2066/A2-2105/A2-2140); this
 note records the host reference contract and A2-2164 adds the architecture
-design note plus the host-scripts wiring. Bench wiring assumptions live in
-`docs/hardware/a2hid-ch9329.md`.
+design note plus the host-scripts wiring. A2-2258 adds high-level frame
+codecs, strict error-reply status-length validation, the CLI reply timeout
+option, and negative malformed/timeout coverage. Bench wiring assumptions
+live in `docs/hardware/a2hid-ch9329.md`.
 
 ## 1. Goal and device model
 
@@ -85,16 +89,26 @@ or trailing bytes. There is no partial-frame acceptance.
   bits outside `0x07`, keyboard reserved byte and absolute `0..4095` range;
   K/M builders reject bools, non-integers, out-of-range bytes/modifiers/
   buttons/deltas and >6 keyboard keys with `ValueError`.
+- **Frame-level report codecs:** `keyboard_frame(modifier, keys)` mirrors
+  `mouse_rel_frame`/`mouse_abs_frame`. `decode_keyboard_frame`,
+  `decode_mouse_rel_frame` and `decode_mouse_abs_frame` decode one complete
+  command frame and return the address plus the decoded report, enforcing
+  the expected command, address and payload length. `decode_report_frame`
+  dispatches any of the three report commands and returns `(addr, cmd,
+  report)`; unsupported commands (including constant-only `GET_INFO`,
+  media and custom-HID) and malformed payloads raise `FrameError`.
 
 ### Reply contract (fail closed)
 
 Every command frame expects one reply frame at the same address:
 
 - success: command `CMD | 0x80` with length 1 and status `0x00`;
-- error: command `CMD | 0xC0` (status byte reported in `DeviceError`);
+- error: command `CMD | 0xC0` with exactly one status byte (reported in
+  `DeviceError`); missing or extra status data is rejected as malformed;
 - `validate_reply(raw, cmd, expected_addr=0x00)` rejects malformed frames,
   wrong address, wrong/error command, non-one-byte status or nonzero status
-  with `DeviceError`.
+  with `DeviceError` (an error command is always rejected, and its length
+  must be exactly one status byte).
 - `send_frames` validates all outgoing frames before sending, writes one
   frame, waits for/validates its reply, and stops immediately on failure so
   no later frame is sent after a malformed/error/missing reply.
@@ -142,28 +156,35 @@ Every command frame expects one reply frame at the same address:
 - `SerialTransport`: raw tty transport on `--device` or `--pty` for real
   hardware or a PTY slave; reads framed replies against a timeout deadline
   and fails closed on malformed/partial replies.
-- `tools/test-a2hid.py` (43 tests) uses `MockSerialTransport`, the
+- `tools/test-a2hid.py` (53 tests) uses `MockSerialTransport`, the
   old-style `FakeSerialTransport`, and an `os.openpty()` **fake PTY**
-  loopback for `SerialTransport`. It also checks the CLI's missing-device
-  failure with a deliberately nonexistent path. **No real serial device or
-  `/dev/ttyUSB*` is opened in tests or in A2-2164 gates**, and no MAME boot
-  is needed (HOST-only, 0 boots). `scripts/test-a2hid.sh` additionally runs
-  shell-level exact-frame, reset-order, sandboxed-fake-port and dry-run
-  determinism checks.
-- `tools/test-a2hid-protocol.py` (21 tests, A2-2188) adds independent
-  hardcoded golden frames (checksums computed outside `a2hid`), known-bad
-  single-fault frames, an exhaustive printable/control ASCII oracle, and
-  fake-serial mid-sequence failure checks. Single-letter `--key` names
-  preserve case, so `--key A` is the shifted key.
+  loopback for `SerialTransport`. A2-2258 adds frame report decoder tests,
+  exact error-reply status length tests, PTY oversize-length rejection, and
+  an unanswered-PTY CLI timeout (`--timeout-ms 50` → exit 3). It also
+  checks the CLI's missing-device failure with a deliberately nonexistent
+  path. **No real serial device or `/dev/ttyUSB*` is opened in tests or in
+  A2-2164/A2-2258 gates**, and no MAME boot is needed (HOST-only, 0 boots).
+  `scripts/test-a2hid.sh` additionally runs shell-level exact-frame,
+  reset-order, sandboxed-fake-port and dry-run determinism checks.
+- `tools/test-a2hid-protocol.py` (27 tests, A2-2188/A2-2258) adds
+  independent hardcoded golden frames (checksums computed outside `a2hid`),
+  known-bad single-fault frames, an exhaustive printable/control ASCII
+  oracle, fake-serial mid-sequence failure checks, frame-level decode
+  golden literals, and checksum-valid replies/report frames with bad status
+  lengths or payload shapes. Single-letter `--key` names preserve case, so
+  `--key A` is the shifted key.
 - CLI: `python3 -I -B tools/a2hid.py` supports `--dry-run`, `--device`,
-  `--pty`, `--delay-ms`, repeatable `--key`, `--mouse-move`, `--mouse-abs`,
-  `--mouse-click`, `--mouse-wheel`, and `--allow-reset-combo`. Exit codes:
-  `0` sent/dry-run, `1` refused reset combo, `2` usage/input error,
-  `3` device/malformed-reply failure. `--dry-run` prints deterministic
-  lowercase hex frames and never opens a transport.
+  `--pty`, `--delay-ms`, `--timeout-ms` (default 1000, must be > 0),
+  repeatable `--key`, `--mouse-move`, `--mouse-abs`, `--mouse-click`,
+  `--mouse-wheel`, and `--allow-reset-combo`. Exit codes: `0` sent/dry-run,
+  `1` refused reset combo, `2` usage/input error, `3` device/malformed/
+  timeout reply failure. `--dry-run` prints deterministic lowercase hex
+  frames and never opens a transport.
 - Host gate wiring: `scripts/test-host-scripts.sh` runs
   `python3 -I -B "$REPO_ROOT/tools/test-a2hid.py"` and
-  `python3 -I -B "$REPO_ROOT/tools/test-a2hid-protocol.py"` (A2-2164/A2-2188 sections).
+  `python3 -I -B "$REPO_ROOT/tools/test-a2hid-protocol.py"` (A2-2164/A2-2188
+  sections); `scripts/test-trunk-ci.sh --host-only` runs both suites
+  (A2-2228/A2-2258 comment block).
 
 ## 5. Limits and scope
 
@@ -181,10 +202,15 @@ Every command frame expects one reply frame at the same address:
   A2-2105/A2-2140 codec, decoders, Apple //e mapping, mock/PTY transports
   and 43-test suite in `tools/a2hid.py` / `tools/test-a2hid.py`; A2-2164
   adds this architecture note, cross-links the hardware note, and wires the
-  suite into `scripts/test-host-scripts.sh`. No duplicate rewrite and 0
+  suite into `scripts/test-host-scripts.sh`. A2-2258 adds `keyboard_frame`,
+  frame-level report decoders, exact error-reply status-length validation,
+  `--timeout-ms`, and expanded malformed/timeout tests (53 + 27 tests) while
+  trunk CI host-only already gates both suites. No duplicate rewrite and 0
   guest bytes.
-- **Tested:** 43/43 tests directly with `python3 -I -B tools/test-a2hid.py`
-  twice plus post-commit; syntax, CLI dry-run/failure paths, host-scripts
+- **Tested:** `python3 -I -B -W error::ResourceWarning tools/test-a2hid.py`
+  53/53 tests and `tools/test-a2hid-protocol.py` 27/27 tests repeatedly plus
+  `bash scripts/test-a2hid.sh` PASS and `scripts/test-trunk-ci.sh
+  --host-only`; syntax, CLI dry-run/failure/timeout paths, host-scripts
   syntax, tmp-guards lint, diff checks, scope/guest-empty, merge-tree and
   scratch/pycache hygiene.
 - **Trusted:** host Python 3 is the reference; `docs/hardware/a2hid-ch9329.md`
@@ -195,4 +221,5 @@ Every command frame expects one reply frame at the same address:
 - **Out of scope:** guest/kernel/ABI changes, real serial device or
   `/dev/ttyUSB*` access, hardware/bench validation, new media/custom-HID
   builders, changing existing A2-2035/A2-2066/A2-2105/A2-2140 codec
-  behavior, performance tuning, and folding/pushing/tagging.
+  behavior beyond A2-2258 report-frame/timeout validation, performance
+  tuning, and folding/pushing/tagging.
