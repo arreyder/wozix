@@ -308,6 +308,15 @@ pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
             return Err(format!("perf contract {} ceiling {} != baseline+tolerance {}",
                                c.name, c.ceiling, want));
         }
+        // A2-2494: mirror the Python validator's du pin. The A2-1949
+        // qualified baseline (110.5 s) is the origin of every legitimate
+        // downward ratchet, so a raised baseline -- or a ceiling reaching
+        // the stale 130 s gate -- is a manual upward edit, not a ratchet.
+        if c.name == "dogfood:du /bin" && (c.baseline > 110.5 || c.ceiling >= 130.0) {
+            return Err(format!(
+                "perf contract {} baseline {} / ceiling {} re-derives the stale 130 s du gate (max qualified baseline 110.5)",
+                c.name, c.baseline, c.ceiling));
+        }
         if let Some(issue) = &c.xfail_issue {
             if issue.trim().is_empty() {
                 return Err(format!(
