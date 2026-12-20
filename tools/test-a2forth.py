@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Pure-host tests for tools/a2forth.py (A2-2154).
+"""Pure-host tests for tools/a2forth.py (A2-2154, hardened A2-2281).
 
 Covers 16-bit cells, stack/arithmetic words, memory/variables/constants,
 colon definitions, control flow, loops, output/base handling, errors and the
 CLI.  No guest code, emulator, serial port or network is involved.
 """
+import ast
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -19,6 +21,7 @@ sys.modules[spec.name] = m
 spec.loader.exec_module(m)
 ForthMachine = m.ForthMachine
 ForthError = m.ForthError
+ForthLimitError = m.ForthLimitError
 TRUE = m.TRUE
 FALSE = m.FALSE
 
@@ -315,6 +318,632 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.stdout, "7 ")
         r = self._cli(["/no/such/a2forth-program.fs"])
         self.assertEqual(r.returncode, 2)
+
+
+class BoundsTests(unittest.TestCase):
+    def test_step_limit_stops_infinite_loop(self):
+        machine = ForthMachine(max_steps=100)
+        with self.assertRaises(ForthLimitError) as ctx:
+            machine.run(": SPIN BEGIN AGAIN ; SPIN")
+        self.assertIn("step limit exceeded", str(ctx.exception))
+        self.assertIn("max_steps=100", str(ctx.exception))
+        self.assertEqual(machine.steps, 100)
+        self.assertEqual(machine.call_depth, 0)
+
+    def test_default_bounds_and_normal_loop(self):
+        machine = run(": SUM 0 100 0 DO I + LOOP ; SUM")
+        self.assertEqual(machine.stack, [4950])
+        self.assertGreater(machine.steps, 0)
+        self.assertLessEqual(machine.steps, m.DEFAULT_MAX_STEPS)
+        self.assertLessEqual(len(machine.stack), m.DEFAULT_MAX_STACK)
+        self.assertLessEqual(len(machine.loops), m.DEFAULT_MAX_RSTACK)
+
+    def test_recursion_depth_limit(self):
+        machine = ForthMachine(max_depth=8)
+        with self.assertRaises(ForthLimitError) as ctx:
+            machine.run(": R RECURSE ; R")
+        self.assertIn("call depth limit exceeded", str(ctx.exception))
+        self.assertIn("max_depth=8", str(ctx.exception))
+        self.assertEqual(machine.call_depth, 0)
+        self.assertEqual(machine.loops, [])
+        # Normal recursion below the limit still works.
+        self.assertEqual(run(
+            ": FACT DUP 2 < IF DROP 1 ELSE DUP 1- RECURSE * THEN ; 6 FACT"
+        ).stack, [720])
+        recursion = ForthMachine(max_depth=16)
+        recursion.run(
+            ": FACT DUP 2 < IF DROP 1 ELSE DUP 1- RECURSE * THEN ; 6 FACT")
+        self.assertEqual(recursion.stack, [720])
+
+    def test_data_and_return_stack_limits(self):
+        data = ForthMachine(max_stack=3)
+        data.run("1 2 3")
+        self.assertEqual(data.stack, [1, 2, 3])
+        with self.assertRaises(ForthLimitError) as ctx:
+            data.run("4")
+        self.assertIn("data stack overflow", str(ctx.exception))
+        self.assertIn("max_stack=3", str(ctx.exception))
+        self.assertEqual(data.stack, [1, 2, 3])
+
+        rstack = ForthMachine(max_rstack=2)
+        rstack.run("1 >R 2 >R")
+        with self.assertRaises(ForthLimitError) as ctx:
+            rstack.run("3 >R")
+        self.assertIn("return stack overflow", str(ctx.exception))
+        self.assertIn("max_rstack=2", str(ctx.exception))
+
+        loops = ForthMachine(max_rstack=1)
+        with self.assertRaises(ForthLimitError) as ctx:
+            loops.run(": NEST 2 0 DO 3 0 DO I J + LOOP LOOP ; NEST")
+        self.assertIn("return stack overflow", str(ctx.exception))
+        self.assertEqual(loops.loops, [])
+        self.assertEqual(loops.call_depth, 0)
+
+    def test_output_limit_and_spaces(self):
+        machine = ForthMachine(max_output=5)
+        machine.run(': P ." ab" ;')
+        with self.assertRaises(ForthLimitError) as ctx:
+            machine.run(": P2 10 0 DO P LOOP ; P2")
+        self.assertIn("output limit exceeded", str(ctx.exception))
+        self.assertIn("max_output=5", str(ctx.exception))
+        self.assertEqual(machine.output_text, "abab")
+        machine.clear_output()
+        machine.write("12345")
+        with self.assertRaises(ForthLimitError):
+            machine.write("6")
+
+        spaces = ForthMachine(max_output=8)
+        with self.assertRaises(ForthLimitError) as ctx:
+            spaces.run("65535 SPACES")
+        self.assertIn("output limit exceeded", str(ctx.exception))
+        self.assertEqual(spaces.output_text, "")
+
+    def test_timeout_injected_clock(self):
+        class Clock:
+            def __init__(self, values):
+                self.values = list(values)
+                self.index = 0
+
+            def __call__(self):
+                value = self.values[min(self.index, len(self.values) - 1)]
+                self.index += 1
+                return value
+
+        timed_out = ForthMachine(timeout=1.0,
+                                 clock=Clock([0.0, 0.5, 2.0]))
+        with self.assertRaises(ForthLimitError) as ctx:
+            timed_out.run("1 2 +")
+        self.assertIn("timeout exceeded", str(ctx.exception))
+        self.assertIn("timeout=1s", str(ctx.exception))
+        self.assertEqual(timed_out.steps, 1)
+        self.assertEqual(timed_out.stack, [1])
+
+        ok = ForthMachine(timeout=1.0, clock=Clock([0.0, 0.1, 0.2, 0.3]))
+        ok.run("1 2 +")
+        self.assertEqual(ok.stack, [3])
+
+    def test_number_range_and_constructor_validation(self):
+        self.assertEqual(run("-32768 32767 65535").stack,
+                         [32768, 32767, 65535])
+        for source in ("-32769", "65536", "9" * 200):
+            with self.assertRaises(ForthError) as ctx:
+                run(source)
+            text = str(ctx.exception)
+            self.assertIn("number out of 16-bit range", text)
+            self.assertLess(len(text), 160)
+        for kwargs in ({"max_steps": 0}, {"max_steps": 10000001},
+                       {"max_depth": 0}, {"max_depth": 201},
+                       {"max_stack": 0}, {"max_stack": True},
+                       {"max_rstack": 0}, {"max_output": 0},
+                       {"timeout": 0}, {"timeout": -1},
+                       {"timeout": float("nan")}):
+            with self.assertRaises(ValueError):
+                ForthMachine(**kwargs)
+
+
+class JsonCliTests(unittest.TestCase):
+    def _cli(self, args, stdin=None):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", os.path.join(HERE, "a2forth.py")]
+            + args, input=stdin, text=True, capture_output=True)
+
+    def test_json_success_run(self):
+        r = self._cli(["--json", "-e", ": SQ DUP * ; 9 SQ ."])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["schema"], "a2forth-result-v1")
+        self.assertEqual((data["status"], data["exit_code"], data["mode"]),
+                         ("ok", 0, "run"))
+        self.assertIsNone(data["error"])
+        self.assertIsNone(data["error_kind"])
+        self.assertEqual(data["output"], "81 ")
+        self.assertEqual(data["stack"], [])
+        self.assertEqual((data["base"], data["here"]),
+                         (10, m.DATA_START))
+        self.assertGreater(data["steps"], 0)
+        self.assertEqual(data["dictionary"], sorted(data["dictionary"]))
+        self.assertIn("SQ", data["dictionary"])
+        self.assertIn("DUP", data["dictionary"])
+
+    def test_json_stack_base_and_repeatable_eval(self):
+        r = self._cli(["--json", "-e", "HEX 10 20 +",
+                       "-e", "VARIABLE X 7 X ! X @"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["stack"], [48, 7])
+        self.assertEqual(data["output"], "")
+        self.assertEqual(data["base"], 16)
+        self.assertEqual(data["here"], m.DATA_START + 2)
+        self.assertIn("X", data["dictionary"])
+
+    def test_json_words_mode(self):
+        r = self._cli(["--json", "--words"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["schema"], "a2forth-result-v1")
+        self.assertEqual((data["status"], data["exit_code"], data["mode"]),
+                         ("ok", 0, "words"))
+        self.assertEqual(data["stack"], [])
+        self.assertEqual(data["steps"], 0)
+        self.assertIn("DUP", data["dictionary"])
+        self.assertEqual(data["output"],
+                         " ".join(data["dictionary"]) + "\n")
+        plain = self._cli(["--words"])
+        self.assertEqual(plain.returncode, 0)
+        self.assertEqual(plain.stdout, data["output"])
+
+    def test_json_forth_and_limit_errors(self):
+        r = self._cli(["--json", "-e", "NOPE"])
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["schema"], "a2forth-result-v1")
+        self.assertEqual((data["status"], data["exit_code"]),
+                         ("error", 1))
+        self.assertEqual(data["error_kind"], "forth")
+        self.assertIn("undefined word: NOPE", data["error"])
+        self.assertEqual(data["output"], "")
+        self.assertEqual(data["stack"], [])
+
+        r = self._cli(["--json", "--max-steps", "20", "-e",
+                       ": S BEGIN AGAIN ; S"])
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual((data["status"], data["exit_code"],
+                          data["error_kind"]), ("error", 1, "limit"))
+        self.assertIn("step limit exceeded (max_steps=20)", data["error"])
+        self.assertEqual(data["steps"], 20)
+
+        r = self._cli(["--json", "--max-output", "3", "-e", '." abcd"'])
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["error_kind"], "limit")
+        self.assertIn("output limit exceeded", data["error"])
+        self.assertEqual(data["output"], "")
+
+    def test_json_input_errors(self):
+        r = self._cli(["--json", "/no/such/a2forth-missing.fs"])
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["schema"], "a2forth-result-v1")
+        self.assertEqual((data["status"], data["exit_code"],
+                          data["error_kind"]), ("error", 2, "input"))
+        self.assertIn("No such file", data["error"])
+        self.assertEqual(data["output"], "")
+        self.assertEqual(data["stack"], [])
+        self.assertIn("DUP", data["dictionary"])
+
+        r = self._cli(["--json", "--max-source-bytes", "3",
+                       "-e", "1 2 +"])
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual((data["status"], data["exit_code"],
+                          data["error_kind"]), ("error", 2, "input"))
+        self.assertIn("--max-source-bytes", data["error"])
+        self.assertEqual(data["steps"], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            bad = os.path.join(td, "bad.fs")
+            with open(bad, "wb") as fh:
+                fh.write(b"\xff\xfe")
+            r = self._cli(["--json", bad])
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["error_kind"], "input")
+        self.assertIn("not valid UTF-8", data["error"])
+
+    def test_cli_bound_flags_and_errors(self):
+        r = self._cli(["--max-steps", "100", "--max-depth", "10",
+                       "--max-stack", "16", "--max-rstack", "8",
+                       "--max-output", "32", "--max-source-bytes", "64",
+                       "--timeout", "1", "-e", "1 2 + ."])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "3 ")
+        for flags in (("--max-steps", "0"), ("--max-steps", "10000001"),
+                      ("--max-depth", "0"), ("--max-depth", "201"),
+                      ("--max-stack", "0"), ("--max-rstack", "0"),
+                      ("--max-output", "0"),
+                      ("--max-output", "1048577"),
+                      ("--max-source-bytes", "0"),
+                      ("--timeout", "0"), ("--timeout", "-1"),
+                      ("--timeout", "301"), ("--timeout", "inf"),
+                      ("--timeout", "nan")):
+            r = self._cli(list(flags) + ["-e", "1"])
+            self.assertEqual(r.returncode, 2, (flags, r.stderr))
+            self.assertEqual(r.stdout, "")
+            self.assertIn(flags[0], r.stderr)
+        for argv, needle in (
+            (("--max-stack", "1", "-e", "1 2"), "data stack overflow"),
+            (("--max-rstack", "1", "-e", "1 >R 2 >R"),
+             "return stack overflow"),
+            (("--max-output", "1", "-e", '." ab"'),
+             "output limit exceeded"),
+            (("--max-depth", "2", "-e", ": R RECURSE ; R"),
+             "call depth limit exceeded"),
+            (("--max-steps", "25", "-e", ": S BEGIN AGAIN ; S"),
+             "step limit exceeded (max_steps=25)"),
+        ):
+            r = self._cli(list(argv))
+            self.assertEqual(r.returncode, 1, (argv, r.stderr))
+            self.assertEqual(r.stdout, "")
+            self.assertTrue(r.stderr.startswith("a2forth:"))
+            self.assertIn(needle, r.stderr)
+
+    def test_source_file_stdin_limits(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "prog.fs")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("1 2 + .\n")
+            r = self._cli(["--max-source-bytes", "8", path])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, "3 ")
+            r = self._cli(["--max-source-bytes", "7", path])
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("exceeds --max-source-bytes 7 bytes", r.stderr)
+            r = self._cli(["--json", "--max-source-bytes", "7", path])
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(r.stderr, "")
+            data = json.loads(r.stdout)
+            self.assertEqual((data["status"], data["exit_code"],
+                              data["error_kind"]), ("error", 2, "input"))
+            self.assertIn("--max-source-bytes", data["error"])
+            bad = os.path.join(td, "bad.fs")
+            with open(bad, "wb") as fh:
+                fh.write(b"\xff\xfe")
+            r = self._cli([bad])
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("not valid UTF-8", r.stderr)
+        r = self._cli(["--max-source-bytes", "4"], stdin="1 2 +\n")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("standard input exceeds --max-source-bytes 4 bytes",
+                      r.stderr)
+        r = self._cli(["--json", "--max-source-bytes", "4"],
+                      stdin="1 2 +\n")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["error_kind"], "input")
+        self.assertIn("standard input exceeds", data["error"])
+        r = self._cli([], stdin="1 2 + .\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "3 ")
+
+
+class ValidatorTests(unittest.TestCase):
+    def _cli(self, args, stdin=None):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", os.path.join(HERE, "a2forth.py")]
+            + args, input=stdin, text=True, capture_output=True)
+
+    def _write_manifest(self, doc):
+        td = tempfile.TemporaryDirectory(prefix="a2forth-validator-")
+        self.addCleanup(td.cleanup)
+        path = os.path.join(td.name, "manifest.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        return path
+
+    def _manifest(self, cases):
+        return self._write_manifest({"schema": m.SCRIPT_SCHEMA,
+                                     "cases": cases})
+
+    def test_validator_success_json_and_plain(self):
+        cases = [
+            {"name": "square", "source": ": SQ DUP * ; 9 SQ .",
+             "expect": {"output": "81 ", "stack": [], "base": 10,
+                        "here": m.DATA_START}},
+            {"name": "sum", "source": ": SUM 0 10 0 DO I + LOOP ; SUM",
+             "expect": {"stack": [45], "output": ""}},
+            {"name": "hello", "source": '." hello" CR',
+             "expect": {"output": "hello\n"}},
+            {"name": "underflow", "source": "DROP",
+             "expect": {"error": "stack underflow"}},
+            {"name": "contains", "source": "NOPE",
+             "expect": {"error_contains": "undefined word: NOPE"}},
+            {"name": "bounded", "source": ": S BEGIN AGAIN ; S",
+             "expect": {"error_contains": "step limit"}},
+        ]
+        path = self._manifest(cases)
+        args = ["--json", "--max-steps", "200", "--timeout", "5",
+                "--script", path]
+        r = self._cli(args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["schema"], "a2forth-script-result-v1")
+        self.assertEqual((data["status"], data["exit_code"]),
+                         ("ok", 0))
+        self.assertEqual((data["total"], data["passed"], data["failed"]),
+                         (6, 6, 0))
+        self.assertIsNone(data["error"])
+        self.assertIsNone(data["error_kind"])
+        by_name = {case["name"]: case for case in data["cases"]}
+        self.assertEqual(list(by_name),
+                         ["square", "sum", "hello", "underflow",
+                          "contains", "bounded"])
+        for case in data["cases"]:
+            self.assertTrue(case["ok"], case)
+            self.assertEqual(case["status"], "pass")
+            self.assertEqual(case["mismatches"], [])
+        self.assertEqual(by_name["square"]["output"], "81 ")
+        self.assertEqual(by_name["square"]["base"], 10)
+        self.assertEqual(by_name["square"]["here"], m.DATA_START)
+        self.assertGreater(by_name["square"]["steps"], 0)
+        self.assertIsNone(by_name["square"]["error"])
+        self.assertEqual(by_name["underflow"]["error"], "stack underflow")
+        self.assertEqual(by_name["underflow"]["error_kind"], "forth")
+        self.assertEqual(by_name["bounded"]["error_kind"], "limit")
+        self.assertLessEqual(by_name["bounded"]["steps"], 200)
+
+        r = self._cli(["--max-steps", "200", "--script", path])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines, ["PASS %s" % c["name"] for c in cases]
+                         + ["6 passed, 0 failed"])
+
+    def test_validator_failures_exit_one(self):
+        cases = [
+            {"name": "wrong_output", "source": "1 .",
+             "expect": {"output": "2 ", "stack": [1]}},
+            {"name": "wrong_stack", "source": "1 2 +",
+             "expect": {"stack": [4]}},
+            {"name": "unexpected_error", "source": "DROP",
+             "expect": {"output": ""}},
+            {"name": "missing_error", "source": "1",
+             "expect": {"error": "boom"}},
+            {"name": "wrong_error_text", "source": "DROP",
+             "expect": {"error_contains": "NOPE"}},
+            {"name": "wrong_base", "source": "HEX",
+             "expect": {"base": 10}},
+            {"name": "wrong_here", "source": "VARIABLE X",
+             "expect": {"here": m.DATA_START}},
+        ]
+        path = self._manifest(cases)
+        r = self._cli(["--json", "--script", path])
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual((data["status"], data["exit_code"]),
+                         ("failed", 1))
+        self.assertEqual((data["total"], data["passed"], data["failed"]),
+                         (7, 0, 7))
+        self.assertIsNone(data["error"])
+        self.assertIsNone(data["error_kind"])
+        by_name = {case["name"]: case for case in data["cases"]}
+        for case in data["cases"]:
+            self.assertFalse(case["ok"])
+            self.assertEqual(case["status"], "fail")
+            self.assertTrue(case["mismatches"])
+        self.assertIn("output: expected '2 ' got '1 '",
+                      by_name["wrong_output"]["mismatches"][0])
+        self.assertIn("stack: expected [4] got [3]",
+                      by_name["wrong_stack"]["mismatches"][0])
+        self.assertIn("unexpected forth error: stack underflow",
+                      by_name["unexpected_error"]["mismatches"][0])
+        self.assertIn("expected error 'boom' but got success",
+                      by_name["missing_error"]["mismatches"][0])
+        self.assertIn("expected substring 'NOPE'",
+                      by_name["wrong_error_text"]["mismatches"][0])
+        self.assertIn("base: expected 10 got 16",
+                      by_name["wrong_base"]["mismatches"][0])
+        self.assertIn("here: expected 32768 got 32770",
+                      by_name["wrong_here"]["mismatches"][0])
+        self.assertEqual(by_name["wrong_stack"]["stack"], [3])
+
+        r = self._cli(["--script", path])
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "")
+        self.assertIn("FAIL wrong_output:", r.stdout)
+        self.assertIn("0 passed, 7 failed", r.stdout)
+
+    def test_validator_manifest_errors(self):
+        good_case = {"name": "ok", "source": "1 2 + .",
+                     "expect": {"output": "3 "}}
+        cases = [
+            ("raw-bad-json", "{", "invalid JSON"),
+            ("top-list", [], "top level must be an object"),
+            ("missing-schema", {"cases": [good_case]}, "schema must be"),
+            ("wrong-schema", {"schema": "nope", "cases": [good_case]},
+             "schema must be"),
+            ("unknown-top", {"schema": m.SCRIPT_SCHEMA, "cases": [good_case],
+                             "extra": 1}, "unknown key"),
+            ("empty-cases", {"schema": m.SCRIPT_SCHEMA, "cases": []},
+             "non-empty list"),
+            ("too-many", {"schema": m.SCRIPT_SCHEMA, "cases": [{}] * 257},
+             "too many cases"),
+            ("case-not-object", {"schema": m.SCRIPT_SCHEMA,
+                                  "cases": ["x"]}, "must be an object"),
+            ("case-extra", {"schema": m.SCRIPT_SCHEMA,
+                             "cases": [dict(good_case, extra=1)]},
+             "unknown key"),
+            ("bad-name", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "", "source": "1"}]}, "name must be"),
+            ("name-control", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "a\nb", "source": "1"}]}, "name must be"),
+            ("dup-name", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                good_case, good_case]}, "duplicate case name"),
+            ("bad-source", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": 1}]}, "source must be a string"),
+            ("source-too-long", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1 " * 50}]},
+             "source exceeds --max-source-bytes 64"),
+            ("expect-not-object", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1", "expect": []}]},
+             "expect must be an object"),
+            ("expect-extra", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1",
+                 "expect": {"nope": 1}}]}, "unknown expectation key"),
+            ("error-conflict", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1",
+                 "expect": {"error": "a", "error_contains": "b"}}]},
+             "use error or error_contains"),
+            ("error-with-state", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1",
+                 "expect": {"error": "a", "output": ""}}]},
+             "cannot combine"),
+            ("empty-error", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1",
+                 "expect": {"error": ""}}]}, "non-empty string"),
+            ("bad-output", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1",
+                 "expect": {"output": 1}}]}, "output must be a string"),
+            ("bad-stack", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1",
+                 "expect": {"stack": [True]}}]}, "stack must be"),
+            ("bad-base", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1",
+                 "expect": {"base": 37}}]}, "base must be"),
+            ("bad-here", {"schema": m.SCRIPT_SCHEMA, "cases": [
+                {"name": "x", "source": "1",
+                 "expect": {"here": -1}}]}, "here must be"),
+        ]
+        td = tempfile.TemporaryDirectory(prefix="a2forth-badscript-")
+        self.addCleanup(td.cleanup)
+        path = os.path.join(td.name, "bad.json")
+        for label, doc, needle in cases:
+            with open(path, "w", encoding="utf-8") as fh:
+                if isinstance(doc, str):
+                    fh.write(doc)
+                else:
+                    json.dump(doc, fh)
+            r = self._cli(["--json", "--max-source-bytes", "64",
+                           "--script", path])
+            self.assertEqual(r.returncode, 2, (label, r.stderr))
+            self.assertEqual(r.stderr, "", label)
+            data = json.loads(r.stdout)
+            self.assertEqual(data["schema"], "a2forth-script-result-v1")
+            self.assertEqual((data["status"], data["exit_code"],
+                              data["error_kind"]), ("error", 2, "input"))
+            self.assertEqual(data["cases"], [])
+            self.assertIn(needle, data["error"], label)
+
+        r = self._cli(["--json", "--script", "/no/such/manifest.json"])
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        self.assertEqual(data["status"], "error")
+        self.assertIn("No such file", data["error"])
+        r = self._cli(["--script", path, "--eval", "1"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("cannot be combined", r.stderr)
+
+    def test_validator_fresh_machine_and_bounds(self):
+        cases = [
+            {"name": "define", "source": ": X 7 ;", "expect": {}},
+            {"name": "fresh-dict", "source": "X",
+             "expect": {"error_contains": "undefined word: X"}},
+            {"name": "push", "source": "1 2 +", "expect": {"stack": [3]}},
+            {"name": "fresh-stack", "source": "DEPTH",
+             "expect": {"stack": [0]}},
+            {"name": "bounded", "source": ": S BEGIN AGAIN ; S",
+             "expect": {"error_contains": "step limit exceeded "
+                                         "(max_steps=30)"}},
+        ]
+        path = self._manifest(cases)
+        r = self._cli(["--json", "--max-steps", "30", "--script", path])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["status"], "ok")
+        by_name = {case["name"]: case for case in data["cases"]}
+        self.assertEqual(by_name["bounded"]["steps"], 30)
+        self.assertEqual(by_name["bounded"]["error_kind"], "limit")
+        self.assertLessEqual(by_name["fresh-stack"]["steps"], 30)
+
+        # A bounded failure without an error expectation is reported as a
+        # case mismatch, not an uncaught exception or hang.
+        fail_cases = [{"name": "too-long", "source": ": S BEGIN AGAIN ; S",
+                       "expect": {"output": ""}}]
+        fail_path = self._manifest(fail_cases)
+        r = self._cli(["--json", "--max-steps", "25", "--script",
+                       fail_path])
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "")
+        data = json.loads(r.stdout)
+        case = data["cases"][0]
+        self.assertEqual((data["status"], data["exit_code"]),
+                         ("failed", 1))
+        self.assertFalse(case["ok"])
+        self.assertEqual(case["error_kind"], "limit")
+        self.assertEqual(case["steps"], 25)
+        self.assertIn("unexpected limit error: step limit exceeded",
+                      case["mismatches"][0])
+
+
+class HygieneTests(unittest.TestCase):
+    def test_a2forth_hygiene_and_docs(self):
+        with open(os.path.join(HERE, "a2forth.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        tree = ast.parse(src)
+        imports = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name.split(".")[0]
+                               for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imports.add(node.module.split(".")[0])
+        self.assertEqual(imports, {
+            "argparse", "json", "math", "sys", "time", "dataclasses",
+            "pathlib",
+        })
+        for forbidden in ("socket", "subprocess", "ctypes", "os"):
+            self.assertNotIn(forbidden, imports)
+        for needle in ("/dev/tty", "eval(", "exec(", "os.system"):
+            self.assertNotIn(needle, src)
+        with open(os.path.join(HERE, "..", "docs", "a2forth.md"),
+                  encoding="utf-8") as fh:
+            doc = fh.read()
+        for needle in ("A2-2154", "A2-2281", "--json", "--max-steps",
+                       "--max-depth", "--timeout", "a2forth-script-v1",
+                       "a2forth-result-v1", "50 tests", "Proven", "Tested",
+                       "Trusted", "Out of Scope"):
+            self.assertIn(needle, doc)
+
+    def test_a2forth_wiring(self):
+        trunk_path = os.path.join(HERE, "..", "scripts", "test-trunk-ci.sh")
+        if os.path.isfile(trunk_path):
+            with open(trunk_path, encoding="utf-8") as fh:
+                trunk = fh.read()
+            self.assertIn("python3 -I -B tools/test-a2forth.py", trunk)
+        with open(os.path.join(HERE, "Makefile"),
+                  encoding="utf-8") as fh:
+            makefile = fh.read()
+        self.assertIn("test-a2forth.py", makefile)
+        with open(os.path.join(HERE, "README.md"),
+                  encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertIn("a2forth.py", readme)
+        self.assertIn("--json", readme)
 
 
 if __name__ == "__main__":
