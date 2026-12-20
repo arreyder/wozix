@@ -152,6 +152,8 @@ bash scripts/test-x11-drawing-bench.sh
 echo "== host-scripts: Fun & Demo tools (A2-670) =="
 bash scripts/test-maux-demo.sh --stage-only
 bash scripts/test-httpd-24x7.sh
+echo "== host-scripts: a2sql host reference (A2-2153) =="
+python3 -I -B "$REPO_ROOT/tools/test-a2sql.py"
 echo "== host-scripts: wozix Stage-1 SSH bridge (A2-1075) =="
 python3 -I -B tests/wozix/ssh-bridge-test.py
 echo "== host-scripts: wozix Stage-1 SSH bridge contract (A2-1471) =="
