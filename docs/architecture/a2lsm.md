@@ -1,8 +1,10 @@
 # a2lsm — minimal Pebble-lite LSM-tree KV host reference (A2-2177)
 
-Status: **HOST reference/design only**. No guest code, syscall, or ABI
-change. The executable reference is `tools/a2lsm.py` (unit test oracle
-`tools/test-a2lsm.py`, wired into `scripts/test-host-scripts.sh`).
+Status: **HOST reference/design + Go differential oracle (A2-2419)**. No
+guest code, syscall, or ABI change. The Python reference is `tools/a2lsm.py`
+(unit test oracle `tools/test-a2lsm.py`); the independent Go differential
+oracle is `internal/a2lsm` + `cmd/a2lsm-oracle`. Both suites are wired into
+`scripts/test-trunk-ci.sh --host-only` and `scripts/test-host-scripts.sh`.
 
 Trunk already carries the Fun & Demo `a2sql` flat-file reference
 (`docs/architecture/a2sql.md`, A2-2153 + DELETE delta A2-2172); no `a2lsm`
@@ -39,9 +41,10 @@ are compared lexicographically as unsigned bytes.
 | `COMPACTION_TRIGGER` | 4 | compact when SSTables exceed four |
 | `MAX_WAL_BYTES` | 65536 | bounded WAL recovery input |
 
-The original backlog sketch also mentions a future Go differential oracle
-and a guest implementation; both are out of scope here. `tools/a2lsm.py` is
-the deterministic Python reference/oracle for this HOST task.
+The original A2-2177 backlog sketch also mentioned a future Go differential
+oracle and a guest implementation; A2-2419 supplies the Go oracle, while
+the guest implementation remains out of scope. `tools/a2lsm.py` is the
+deterministic Python reference for HOST work.
 
 ## 2. File formats
 
@@ -144,14 +147,42 @@ with no added newline and exits `1` on not-found; invalid input/store errors
 print `a2lsm: <message>` to stderr and exit `2`; success exits `0`. `scan`
 uses two hex columns so binary keys/values remain unambiguous.
 
-`tools/test-a2lsm.py` (wired into `scripts/test-host-scripts.sh`) covers
-exact WAL and SSTable layouts, round-trips and strict corruption rejection,
-Bloom membership/no-false-negatives, put/get/delete/scan bounds and
-validation, clean and torn/corrupt WAL recovery at every truncation point,
-MemTable flush limits, 2-way compaction/tombstone precedence, stale temp
-cleanup, deterministic power-loss snapshot replay across every flush and
-compaction filesystem mutation, DiskFS + CLI behavior, and stdlib-only
-imports.
+`tools/test-a2lsm.py` (wired into `scripts/test-host-scripts.sh` and, since
+A2-2419, `scripts/test-trunk-ci.sh --host-only`) covers exact WAL and
+SSTable layouts, round-trips and strict corruption rejection, Bloom
+membership/no-false-negatives, put/get/delete/scan bounds and validation,
+clean and torn/corrupt WAL recovery at every truncation point, MemTable
+flush limits, 2-way compaction/tombstone precedence, stale temp cleanup,
+deterministic power-loss snapshot replay across every flush and compaction
+filesystem mutation, DiskFS + CLI behavior, and stdlib-only imports.
+
+### Go differential oracle (A2-2419)
+
+`internal/a2lsm` is an independent stdlib-only Go implementation of the same
+bounded format and engine; `cmd/a2lsm-oracle` mirrors the Python CLI
+(`--dir DIR [--json] put|get|del|scan|stats`, raw value bytes for plain
+`get`, deterministic compact JSON, exit `1` on not-found, `2` on domain
+error). The package exports `LsmError`, `Entry`, `WalRecord`, `MemoryFS`,
+`DiskFS`, `Store` (`NewStore`, `OpenStore`), `EncodeWalRecord`,
+`DecodeWalRecords`, `BloomFilter`, `BloomMaybe`, `EncodeSSTable`,
+`DecodeSSTable`, and the same format limit constants.
+
+```sh
+go run ./cmd/a2lsm-oracle --dir DIR put KEY VALUE
+go run ./cmd/a2lsm-oracle --dir DIR --json get KEY
+go test -count=1 ./internal/a2lsm ./cmd/a2lsm-oracle
+```
+
+`internal/a2lsm/a2lsm_test.go` executes the Python reference
+(`tools/a2lsm.py`) as a mandatory independent oracle (absence of `python3`
+fails rather than skips) and compares canonical JSON results: exact WAL and
+SSTable bytes and cross-decoding, Bloom bits/queries, composed operation
+plans (including error plans, entry/byte auto-flush, multi-block SSTables
+and compaction generations), recovery over a truncation sweep plus CRC,
+header, sequence, size, Bloom, magic and generation corruption, cross-open
+of Go/Python stores, and per-step CLI stdout/stderr/exit/store-file parity.
+The host gate runs both the Python reference suite and the Go differential
+suite with no sockets, devices, MAME boots, or firmware/guest bytes.
 
 ## Proven / Tested / Trusted / Out of Scope
 
@@ -174,4 +205,4 @@ imports.
   integration, directory fsync/rename edge cases beyond host filesystems,
   tombstone GC/full compaction, multi-level/leveled compaction, caching,
   concurrency/locking, range-delete/prefix operations, encryption/auth,
-  Go differential oracle, and any app/guest/ABI changes.
+  and any app/guest/ABI changes (A2-2419 Go oracle is HOST-only).
