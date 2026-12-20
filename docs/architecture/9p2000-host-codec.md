@@ -2,7 +2,9 @@
 
 Status: host-side library only. No guest change, no network beyond loopback.
 The companion Wozix VFS adapter design is
-[9p2000-wozix-vfs-mapping.md](9p2000-wozix-vfs-mapping.md).
+[9p2000-wozix-vfs-mapping.md](9p2000-wozix-vfs-mapping.md). The minimal
+strict host-reference facade and 17-test oracle added by A2-2166 are in
+[a2-9p.md](a2-9p.md) (`tools/a2_9p.py`, `tools/test-a2_9p.py`).
 
 ## Why
 
