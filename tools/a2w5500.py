@@ -145,6 +145,8 @@ def spi_header(bsb, write, addr):
     if isinstance(bsb, bool) or not isinstance(bsb, int) or bsb not in VALID_BSB:
         raise W5500FrameError('BSB 0x%02x is reserved/out of range' % bsb
                               if isinstance(bsb, int) else 'BSB must be an integer')
+    if not isinstance(write, bool):
+        raise W5500FrameError('write must be a boolean')
     if not isinstance(addr, int) or isinstance(addr, bool) or not 0 <= addr <= 0xFFFF:
         raise W5500FrameError('address must be 0..0xffff')
     return bytes((((bsb << 3) & 0xFF) | (0x04 if write else 0x00),
@@ -154,7 +156,12 @@ def spi_header(bsb, write, addr):
 def spi_frame(bsb, write, addr, data):
     """One CS-bounded SPI frame: 3-byte header plus 1..65535 data bytes."""
     if isinstance(data, str):
-        data = data.encode('ascii')
+        try:
+            data = data.encode('ascii')
+        except UnicodeEncodeError as exc:
+            raise W5500FrameError('frame data must be ASCII') from exc
+    elif isinstance(data, (int, bool)) or data is None:
+        raise W5500FrameError('frame data must be bytes')
     try:
         data = bytes(data)
     except (TypeError, ValueError) as exc:
@@ -166,6 +173,8 @@ def spi_frame(bsb, write, addr, data):
 
 def parse_spi_frame(raw):
     """Decode one frame; reject short/oversize frames, reserved bits and BSB."""
+    if isinstance(raw, (int, bool)) or raw is None:
+        raise W5500FrameError('frame must be bytes')
     try:
         raw = bytes(raw)
     except (TypeError, ValueError) as exc:
@@ -214,6 +223,12 @@ class W5500Device:
 
     def __init__(self, fail_at=-1, force_miso=None, connect_mode='accept',
                  connect_ttl=2, link_up=True):
+        if isinstance(fail_at, bool) or not isinstance(fail_at, int) or fail_at < -1:
+            raise W5500Error(W5500_ERR_ARG, 'fail_at must be -1 or a non-negative integer')
+        if force_miso is not None:
+            force_miso = _check_byte(force_miso, 'force_miso')
+        if connect_mode not in ('accept', 'timeout'):
+            raise W5500Error(W5500_ERR_ARG, "connect_mode must be 'accept' or 'timeout'")
         self.fail_at = fail_at
         self.force_miso = force_miso
         self.connect_mode = connect_mode
@@ -377,6 +392,9 @@ class W5500Device:
         return b'\xff\xff\xff' + data
 
     def read(self, bsb, addr, length):
+        if (isinstance(length, bool) or not isinstance(length, int)
+                or not 1 <= length <= MAX_SPI_DATA):
+            raise W5500FrameError('frame data length must be 1..%d' % MAX_SPI_DATA)
         raw = spi_frame(bsb, False, addr, bytes(length))
         return self.transfer(raw)[3:3 + length]
 
@@ -394,7 +412,7 @@ class W5500Device:
         return (b[0] << 8) | b[1]
 
     def write16(self, bsb, addr, value):
-        if not 0 <= value <= 0xFFFF:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFF:
             raise W5500FrameError('16-bit value out of range')
         self.write(bsb, addr, bytes(((value >> 8) & 0xFF, value & 0xFF)))
 
@@ -515,7 +533,12 @@ class W5500Device:
     def queue_tx(self, sock, data):
         """Write bytes at the current TX_WR ring offset and advance TX_WR."""
         _check_socket(sock)
-        data = bytes(data)
+        if isinstance(data, (int, bool)) or data is None:
+            raise W5500FrameError('TX payload must be bytes-like')
+        try:
+            data = bytes(data)
+        except (TypeError, ValueError) as exc:
+            raise W5500FrameError('TX payload must be bytes-like') from exc
         size = self._buf_size(sock, 'tx')
         if not data or size == 0 or len(data) > size:
             raise W5500FrameError('TX payload does not fit socket buffer')
@@ -528,16 +551,36 @@ class W5500Device:
         self.write16(bsb_socket_reg(sock), SR_TX_WR, s['tx_wr'])
 
     def send_socket(self, sock, data, command=CMD_SEND):
-        self.queue_tx(sock, data)
-        self.command(sock, command)
-        if self.socket_irq(sock) & IR_TIMEOUT:
+        _check_socket(sock)
+        s = self.sock[sock]
+        old_tx_wr = s['tx_wr']
+        # Clear stale completion/timeout interrupts so a recovered link can succeed.
+        self.write8(bsb_socket_reg(sock), SR_IR, IR_TIMEOUT | IR_SEND_OK)
+        try:
+            self.queue_tx(sock, data)
+            self.command(sock, command)
+        except Exception:
+            self._rollback_tx_wr(sock, old_tx_wr)
+            raise
+        irq = self.socket_irq(sock)
+        if irq & IR_TIMEOUT:
+            self._rollback_tx_wr(sock, old_tx_wr)
             return False
-        return True
+        return bool(irq & IR_SEND_OK)
+
+    def _rollback_tx_wr(self, sock, old_tx_wr):
+        self.sock[sock]['tx_wr'] = old_tx_wr
+        self.write16(bsb_socket_reg(sock), SR_TX_WR, old_tx_wr)
 
     def peer_send(self, sock, data, macraw_prefix=False):
         """Inject RX bytes; MACRAW adds the 2-byte big-endian length prefix."""
         _check_socket(sock)
-        data = bytes(data)
+        if isinstance(data, (int, bool)) or data is None:
+            raise W5500FrameError('RX payload must be bytes-like')
+        try:
+            data = bytes(data)
+        except (TypeError, ValueError) as exc:
+            raise W5500FrameError('RX payload must be bytes-like') from exc
         if macraw_prefix:
             data = len(data).to_bytes(2, 'big') + data
         size = self._buf_size(sock, 'rx')
@@ -573,9 +616,12 @@ class W5500Device:
 
     def slot6_configure_macraw(self, sock=0, rx_kb=16, tx_kb=16):
         """Program socket 0 buffer split and MACRAW open per techref ch. 11."""
-        _check_socket(sock)
-        if rx_kb not in VALID_BUFFER_KB or tx_kb not in VALID_BUFFER_KB:
-            raise W5500Error(W5500_ERR_ARG, 'buffer size must be 0/1/2/4/8/16 KB')
+        if isinstance(sock, bool) or not isinstance(sock, int) or sock != 0:
+            raise W5500Error(W5500_ERR_ARG, 'MACRAW is only valid on socket 0')
+        for value in (rx_kb, tx_kb):
+            if (isinstance(value, bool) or not isinstance(value, int)
+                    or value not in VALID_BUFFER_KB):
+                raise W5500Error(W5500_ERR_ARG, 'buffer size must be 0/1/2/4/8/16 KB')
         # Zero the non-target sockets first so the 16 KB total cap is
         # never transiently exceeded while moving the buffer split.
         for n in range(W5500_SOCKETS):
@@ -595,10 +641,21 @@ def _read_adapter(source):
         return lambda bsb, addr, length: source.read(bsb, addr, length)
     if callable(source):
         def read(bsb, addr, length):
-            out = source(bsb, addr, length)
+            try:
+                out = source(bsb, addr, length)
+            except W5500Error:
+                raise
+            except Exception as exc:
+                raise W5500Error(W5500_ERR_SPI, 'read failed: %s: %s' %
+                                 (type(exc).__name__, exc)) from exc
+            if isinstance(out, bool):
+                raise W5500Error(W5500_ERR_SPI, 'read returned non-bytes')
             if isinstance(out, int):
                 return bytes((out & 0xFF,))
-            return bytes(out)
+            try:
+                return bytes(out)
+            except (TypeError, ValueError) as exc:
+                raise W5500Error(W5500_ERR_SPI, 'read returned invalid data') from exc
         return read
     raise W5500Error(W5500_ERR_ARG, 'source must be a W5500Device or read callable')
 
@@ -640,6 +697,10 @@ def slot6_probe(source, expected=W5500_VERSION):
         info['ok'] = False
         info['reason'] = 'PHYCFGR read failed: %s' % exc
         return info
+    if len(phy) != 1:
+        info['ok'] = False
+        info['reason'] = 'PHYCFGR read returned %d bytes' % len(phy)
+        return info
     info['phycfgr'] = phy[0]
     info['link_up'] = phy_link_up(phy[0])
     if not info['link_up']:
@@ -649,14 +710,15 @@ def slot6_probe(source, expected=W5500_VERSION):
 
 
 def _mac_bytes(mac):
+    if isinstance(mac, (bool, int)):
+        raise W5500Error(W5500_ERR_ARG, 'MAC must be 6 bytes')
     if isinstance(mac, str):
         parts = mac.replace('-', ':').split(':')
         if len(parts) != 6 or any(len(p) != 2 for p in parts):
             raise W5500Error(W5500_ERR_ARG, 'MAC must be six hex octets')
-        try:
-            mac = bytes(int(p, 16) for p in parts)
-        except ValueError as exc:
-            raise W5500Error(W5500_ERR_ARG, 'MAC has non-hex octet') from exc
+        if any(c not in '0123456789abcdefABCDEF' for p in parts for c in p):
+            raise W5500Error(W5500_ERR_ARG, 'MAC has non-hex octet')
+        mac = bytes(int(p, 16) for p in parts)
     try:
         mac = bytes(mac)
     except (TypeError, ValueError) as exc:
@@ -669,6 +731,8 @@ def _mac_bytes(mac):
 
 
 def _ipv4_bytes(value, what):
+    if isinstance(value, (bool, int)):
+        raise W5500Error(W5500_ERR_ARG, '%s must be 4 bytes' % what)
     if isinstance(value, str):
         try:
             return ipaddress.IPv4Address(value).packed

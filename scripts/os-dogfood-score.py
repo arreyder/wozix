@@ -54,6 +54,18 @@ blank XFAIL issue is never excused by ``--allow-xfail``; and non-finite,
 negative or non-numeric guest real values are always FAIL (never PASS or
 XFAIL), with malformed latency lines parsed positionally as None.
 
+A2-2448: adds HOST dogfood coverage for the A2-2440 command-option gaps
+(rgrep -i/-v/-n/-c, cut -f/-b, tr -d/-s/-c/-t, head/tail -n/-c/default,
+tar -tvf/-xf -C, stat -c %n/%F, du -sk) and pins every required invocation
+in DOGFOOD_OPTION_COVERAGE so legacy_self_test fails if a dogfood command
+form disappears.
+
+A2-2468 hardening: ``time -p`` stderr is aligned as fixed real/user/sys
+records by field name so a missing/malformed middle timing line cannot
+shift later workloads onto another command's latency; ambiguous record
+structure fails all Pillar 4 rows closed. Strict ASCII provenance digits
+and numeric timing tokens are enforced (no Unicode digits/underscores).
+
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
       [--allow-xfail ISSUE ...]
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR --replay-fixed
@@ -99,6 +111,12 @@ P2_CHECKS = {
     'grepi', 'grepv', 'grepn', 'dus', 'dua',
     # A2-2380: wc -l/-c (A2-2367: only -w had a content assert).
     'wcl', 'wcc',
+    # A2-2448: A2-2440 dogfood option gaps (rgrep/cut/tr/head/tail/tar/
+    # stat/du) exercised as plain rc-recorded commands in tools2.msh and
+    # sys.msh, with content assertions below.
+    'rgrepi', 'rgrepv', 'rgrepn', 'rgrepc', 'cutf', 'cutb',
+    'trd', 'trs', 'trc', 'trt', 'headn', 'headc', 'headd',
+    'tailn', 'tailc', 'taild', 'tarv', 'tarc', 'statn', 'statf', 'dusk',
 }
 P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # Pillar 4 window layout: (open mark, close mark, label, rc-name, objective s).
@@ -128,6 +146,36 @@ XFAIL_CEILINGS = {
         'recorded_real_s': 14.53,   # OWNER-cited physical baseline -> A2-2085
         'recorded_emu_s': 16.6,     # A2-1949 MAME fixture baseline
     },
+}
+# A2-2448: A2-2440 dogfood flag gaps are plain commands in the Pillar 2
+# scripts; each required invocation is pinned here so deleting or silently
+# skipping an option form fails --self-test (0 MAME boots).
+DOGFOOD_OPTION_COVERAGE = {
+    'os-dogfood-tools2.msh': (
+        'rgrep -i QUOTED p2-quote.out',
+        'rgrep -v 2 p2-for.out',
+        'rgrep -n quoted p2-quote.out',
+        'rgrep -c a p2-unsorted',
+        'cut -f 2 -d : p2-colon',
+        'cut -b 1-2 p2-quote.out',
+        'tr -d a < p2-unsorted',
+        'tr -s a < p2-trdup',
+        'tr -c a x < p2-trdup',
+        'tr -t abc xy < p2-unsorted',
+        'head -n 2 p2-for.out',
+        'head -c 2 p2-for.out',
+        'head p2-for.out',
+        'tail -n 2 p2-for.out',
+        'tail -c 2 p2-for.out',
+        'tail p2-for.out',
+        'tar -tvf p2.tar',
+        'tar -xf p2.tar -C tarout2',
+    ),
+    'os-dogfood-sys.msh': (
+        'stat -c %n p2-catbig.out',
+        'stat -c %F p2-catbig.out',
+        'du -sk tarin',
+    ),
 }
 WINDOWS = [
     (1, 2, 'uptime', 'W0 uptime', 3.0),
@@ -172,8 +220,15 @@ REQUIRED_CONTRACT_FIELDS = ('name', 'kind', 'unit', 'objective', 'baseline',
 # must be well-formed; absence is not a validation error (legacy rows)
 # but is flagged by baseline_freshness_warnings.
 DEFAULT_MAX_BASELINE_AGE_DAYS = 180
-RECORDED_UTC_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+RECORDED_UTC_RE = re.compile(
+    r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$')
 RECORDED_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+# A2-2468: `time -p` numeric tokens; reject underscores/non-ASCII while
+# keeping nan/inf so latency_verdict() records them as explicit FAILs.
+TIME_TOKEN_RE = re.compile(
+    r'^[+-]?(?:[Nn][Aa][Nn]|[Ii][Nn][Ff](?:[Ii][Nn][Ii][Tt][Yy])?|'
+    r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)$')
+TIME_FIELDS = ('real', 'user', 'sys')
 
 
 class ContractError(ValueError):
@@ -676,20 +731,87 @@ def write_contracts_atomic(path, doc):
             tmp.unlink()
 
 
+def _parse_time_value(token):
+    if token is None or not TIME_TOKEN_RE.match(token):
+        return None
+    try:
+        return float(token)
+    except ValueError:
+        return None
+
+
 def parse_time_field(text, field):
     """Parse `field value` lines positionally; malformed tokens become None.
 
     A2-2431: keep one entry per line so later workloads stay aligned while
     latency_verdict() fails an invalid value instead of aborting with
-    ValueError during the whole scoreboard run.
+    ValueError during the whole scoreboard run.  A2-2468: restrict tokens
+    to plain numeric syntax (no Python underscore separators).
     """
-    values = []
-    for raw in re.findall(r'^%s\s+(\S+)' % re.escape(field), text or '', re.M):
-        try:
-            values.append(float(raw))
-        except ValueError:
-            values.append(None)
-    return values
+    return [_parse_time_value(raw) for raw in
+            re.findall(r'^%s\s+(\S+)' % re.escape(field), text or '', re.M)]
+
+
+def parse_time_records(text, count=None):
+    """Align `time -p` real/user/sys fields into fixed workload records.
+
+    A2-2468: Pillar 4 logs 16 ordered real/user/sys triplets.  If one
+    middle field line is missing or malformed, matching fields by name
+    leaves that slot None instead of shifting every later workload onto
+    its neighbor's latency.  Differing counts in more than one field (for
+    example a whole missing triplet) or extra recognized lines are
+    ambiguous: return all-None records plus an error so callers fail every
+    Pillar 4 row closed.  Unrecognized stderr lines are ignored.
+    """
+    if count is None:
+        count = len(WINDOWS) + 1
+    records = [{field: None for field in TIME_FIELDS} for _ in range(count)]
+    lines = []
+    for raw in (text or '').splitlines():
+        match = re.match(
+            r'^\s*(real|user|sys)(?:\s+(\S+))?\s*$', raw)
+        if not match:
+            continue
+        lines.append((match.group(1), _parse_time_value(match.group(2))))
+    counts = {field: sum(1 for name, _ in lines if name == field)
+              for field in TIME_FIELDS}
+    error = None
+    if any(n > count for n in counts.values()) or len(lines) > 3 * count:
+        error = ('extra recognized timing field(s) beyond %d records'
+                 % count)
+    elif sum(1 for n in counts.values() if n != count) > 1:
+        error = ('ambiguous timing record structure (real=%d user=%d sys=%d, '
+                 'expected %d each)'
+                 % (counts['real'], counts['user'], counts['sys'], count))
+    if error is not None:
+        return records, error
+    expected = [(index, field) for index in range(count)
+                for field in TIME_FIELDS]
+    slot = 0
+    for field, value in lines:
+        while slot < len(expected) and expected[slot][1] != field:
+            slot += 1
+        if slot >= len(expected):
+            return ([{field: None for field in TIME_FIELDS}
+                     for _ in range(count)],
+                    'timing field %s has no matching slot' % field)
+        index, expected_field = expected[slot]
+        records[index][expected_field] = value
+        slot += 1
+    return records, None
+
+
+def _finite_nonneg_real(value):
+    """Convert finite non-negative int/float to float, rejecting overflow."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
 
 
 def latency_verdict(contract, rc, wall, real):
@@ -703,26 +825,31 @@ def latency_verdict(contract, rc, wall, real):
         return 'UNRUN', None, 'no measurement'
     if rc != 0 or real is None:
         return 'FAIL', False, ('rc=%s' % rc if rc != 0 else 'missing guest real')
-    if (not isinstance(real, (int, float)) or isinstance(real, bool)
-            or not math.isfinite(real) or real < 0):
+    real_val = _finite_nonneg_real(real)
+    if real_val is None:
         return 'FAIL', False, ('guest real %r is not a finite non-negative '
                                'number' % (real,))
-    obj = float(contract['objective'])
-    base = float(contract['baseline'])
-    ceil = float(contract['ceiling'])
+    try:
+        obj = float(contract['objective'])
+        base = float(contract['baseline'])
+        ceil = float(contract['ceiling'])
+    except (OverflowError, ValueError):
+        return 'FAIL', False, 'contract bounds are not finite'
+    if not all(math.isfinite(value) for value in (obj, base, ceil)):
+        return 'FAIL', False, 'contract bounds are not finite'
     xfail = contract.get('xfail_issue')
-    if real > ceil:
+    if real_val > ceil:
         return 'FAIL', False, ('real %s > enforced ceiling %s (baseline %s, tol %s%%)'
                                % (real, ceil, base, contract['tolerance_pct']))
     if xfail:
-        if real <= obj:
+        if real_val <= obj:
             return 'PASS', True, 'objective met; XFAIL issue %s cleared' % xfail
-        if real <= base:
+        if real_val <= base:
             return 'XFAIL', False, ('known XFAIL %s within qualified baseline %s'
                                     % (xfail, base))
         return 'FAIL', False, ('deterioration past qualified baseline %s; '
                                'XFAIL cannot conceal it' % base)
-    if real <= obj:
+    if real_val <= obj:
         return 'PASS', True, 'objective met'
     return 'PASS', False, ('within regression ceiling %s; objective %s missed'
                            % (ceil, obj))
@@ -1080,6 +1207,13 @@ def legacy_self_test(T):
     sys_msh = (Path(__file__).resolve().parent / 'os-dogfood-sys.msh').read_text()
     for needle in ('du -s tarin', 'du -a tarin'):
         ck(needle in sys_msh, 'A2-2249 option coverage: sys.msh runs %r' % needle)
+    # A2-2448: A2-2440 dogfood option-gap contract, including tools2.msh.
+    script_dir = Path(__file__).resolve().parent
+    for script_name, needles in DOGFOOD_OPTION_COVERAGE.items():
+        script_text = (script_dir / script_name).read_text()
+        for needle in needles:
+            ck(needle in script_text,
+               'A2-2448 option coverage: %s runs %r' % (script_name, needle))
 
     bad = sum(1 for ok, _ in checks if not ok)
     for ok, what in checks:
@@ -1130,6 +1264,28 @@ def fixture_self_test(root):
         'p2-dua.out': ('4\ttarin/a.txt', '4\ttarin', 'p2 du -a lists tarin/a.txt'),
         'p2-wcl.out': ('3', '2', 'p2 wc -l == 3'),
         'p2-wcc.out': ('6', '5', 'p2 wc -c == 6'),
+        'p2-rgrepi.out': ("it's quoted", 'nothing', 'p2 rgrep -i quoted'),
+        'p2-rgrepv.out': ('1\n3', '1\n2\n3', 'p2 rgrep -v keeps 1,3'),
+        'p2-rgrepn.out': ("1:it's quoted", "it's quoted", 'p2 rgrep -n quoted'),
+        'p2-rgrepc.out': ('1', '2', 'p2 rgrep -c a == 1'),
+        'p2-cutf.out': ('b', 'a', 'p2 cut -f 2 == b'),
+        'p2-cutb.out': ('it', 'qu', 'p2 cut -b 1-2 == it'),
+        'p2-trd.out': ('b\nc', 'b\nc\na', 'p2 tr -d a == b,c'),
+        'p2-trs.out': ('ab', 'aaab', 'p2 tr -s a == ab'),
+        'p2-trc.out': ('aaaxx', 'aaab', 'p2 tr -c a == aaaxx'),
+        'p2-trt.out': ('y\nc\nx', 'b\nc\na', 'p2 tr -t abc xy == y,c,x'),
+        'p2-headn.out': ('1\n2', '1', 'p2 head -n 2 == 1,2'),
+        'p2-headc.out': ('1\n', '1\n2', 'p2 head -c 2 == 1'),
+        'p2-headd.out': ('1\n2\n3', '1\n2', 'p2 head default == 1,2,3'),
+        'p2-tailn.out': ('2\n3', '3', 'p2 tail -n 2 == 2,3'),
+        'p2-tailc.out': ('3\n', '3\n2', 'p2 tail -c 2 == 3'),
+        'p2-taild.out': ('1\n2\n3', '1\n2', 'p2 tail default == 1,2,3'),
+        'p2-tarv.out': ('tarin/a.txt\ntarin/sub/b.txt', 'tarin/a.txt',
+                        'p2 tar -tvf lists names'),
+        'p2-tarc.out': ('one', 'two', 'p2 tar -xf -C extracted == one'),
+        'p2-statn.out': ('p2-catbig.out', 'other.out', 'p2 stat -c %n names file'),
+        'p2-statf.out': ('regular file', 'directory', 'p2 stat -c %F regular file'),
+        'p2-dusk.out': ('4\ttarin', '4\tother', 'p2 du -sk tarin summary'),
         'p2-grep.out': ("it's quoted", 'nothing', 'p2 grep quoted'),
         'p2-grepc.out': ('1', '2', 'p2 grep -c hello == 1'),
         'p2-cut.out': ('1\n2\n3', '1 2', 'p2 cut -c1 == 1,2,3'),
@@ -1211,6 +1367,9 @@ def fixture_self_test(root):
         'free', 'date', 'uname', 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings',
         'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
         'grepi', 'grepv', 'grepn', 'dus', 'dua', 'wcl', 'wcc',
+        'rgrepi', 'rgrepv', 'rgrepn', 'rgrepc', 'cutf', 'cutb',
+        'trd', 'trs', 'trc', 'trt', 'headn', 'headc', 'headd',
+        'tailn', 'tailc', 'taild', 'tarv', 'tarc', 'statn', 'statf', 'dusk',
     )
     p1 = [(f'P1 {name} rc=0', f'P1 {name} rc=1', f'p1 {name} rc=0', 'FAIL')
           for name in p1_success]
@@ -1271,6 +1430,11 @@ def fixture_self_test(root):
         mutations.append((timing, ''.join(slow), f'p4 {label}', 'FAIL'))
     (run / 'result.json').write_text(json.dumps({'marks': marks, 'cpu_clock': 1021800}))
     mutations.append((timing, ''.join(times[:-1]), 'p4 wraptime', 'FAIL'))
+    # A2-2468: dropping the real line of a middle workload must fail only
+    # that workload, never shift later workloads onto neighbor timings.
+    missing_du_real = times.copy()
+    missing_du_real[4] = 'user 0.1\nsys 0.0\n'
+    mutations.append((timing, ''.join(missing_du_real), 'p4 du /bin', 'FAIL'))
     for marker in ('F1-AFTER', 'F1-DONE'):
         mutations.append((ex / 'p3-f1.txt', marker, 'p3 F1 reserved-word survives', 'FAIL'))
     mutations.append((ex / 'p2.log', (ex / 'p2.log').read_text().replace('P2-TOOLS-DONE\n', ''),
@@ -1286,11 +1450,12 @@ def fixture_self_test(root):
 
     rc, rows = score()
     expected = {row for _, _, row, _ in mutations}
-    # 177 rows are defined by the guest gate (138 pre-A2-2249 + 14 option
+    # 219 rows are defined by the guest gate (138 pre-A2-2249 + 14 option
     # rc rows + 14 option content rows + 2 A2-2380 wc rc rows + 9 A2-2380
-    # backfilled content rows). Check the set as well as
+    # backfilled content rows + 21 A2-2448 option rc rows + 21 A2-2448
+    # option content rows). Check the set as well as
     # the count, so accidental missing checks and untested additions fail.
-    if rc != 0 or set(rows) != expected or len(rows) != 177 or set(rows.values()) != {'PASS'}:
+    if rc != 0 or set(rows) != expected or len(rows) != 219 or set(rows.values()) != {'PASS'}:
         print(f'  FAIL known-good: rc={rc}, checks={len(rows)}, '
               f'missing={sorted(expected - rows.keys())}, '
               f'uncovered={sorted(rows.keys() - expected)}, '
@@ -1866,10 +2031,14 @@ def main():
                  'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
                  'grepi', 'grepv', 'grepn'):
         sect[name] = done_tools
-    for name in ('tar-cf', 'tar-tf', 'tar-a', 'tar-b'):
+    for name in ('tar-cf', 'tar-tf', 'tar-a', 'tar-b',
+                 'rgrepi', 'rgrepv', 'rgrepn', 'rgrepc', 'cutf', 'cutb',
+                 'trd', 'trs', 'trc', 'trt', 'headn', 'headc', 'headd',
+                 'tailn', 'tailc', 'taild', 'tarv', 'tarc'):
         sect[name] = done_tar
     for name in ('du', 'df', 'ps', 'id', 'which', 'lsslot', 'free', 'date', 'uname',
-                 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings', 'dus', 'dua'):
+                 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings', 'dus', 'dua',
+                 'statn', 'statf', 'dusk'):
         sect[name] = done_sys
     donel = 'L-DONE' in (lat or '')
 
@@ -1991,6 +2160,56 @@ def main():
     s.add(2, 'p2 catbig >4096 + hello',
           len(catbig.encode('utf-8', 'replace')) > 4096 and catbig.rstrip().endswith('hello'),
           '%d bytes' % len(catbig))
+    # A2-2448: content assertions for the A2-2440 dogfood option gaps
+    # (rgrep/cut/tr/head/tail/tar/stat/du must emit the option's bytes, not
+    # only exit 0).
+    s.add(2, 'p2 rgrep -i quoted',
+          'quoted' in (read(os.path.join(ex, 'p2-rgrepi.out')) or ''))
+    s.add(2, 'p2 rgrep -v keeps 1,3',
+          (read(os.path.join(ex, 'p2-rgrepv.out')) or '').split() == ['1', '3'])
+    s.add(2, 'p2 rgrep -n quoted',
+          bool(re.search(r'(?m)^\d+:.*quoted',
+                         read(os.path.join(ex, 'p2-rgrepn.out')) or '')))
+    s.add(2, 'p2 rgrep -c a == 1',
+          (read(os.path.join(ex, 'p2-rgrepc.out')) or '').strip() == '1')
+    s.add(2, 'p2 cut -f 2 == b',
+          (read(os.path.join(ex, 'p2-cutf.out')) or '').strip() == 'b')
+    s.add(2, 'p2 cut -b 1-2 == it',
+          (read(os.path.join(ex, 'p2-cutb.out')) or '').strip() == 'it')
+    s.add(2, 'p2 tr -d a == b,c',
+          (read(os.path.join(ex, 'p2-trd.out')) or '').split() == ['b', 'c'])
+    s.add(2, 'p2 tr -s a == ab',
+          (read(os.path.join(ex, 'p2-trs.out')) or '').strip() == 'ab')
+    s.add(2, 'p2 tr -c a == aaaxx',
+          (read(os.path.join(ex, 'p2-trc.out')) or '').strip() == 'aaaxx')
+    s.add(2, 'p2 tr -t abc xy == y,c,x',
+          (read(os.path.join(ex, 'p2-trt.out')) or '').split() == ['y', 'c', 'x'])
+    s.add(2, 'p2 head -n 2 == 1,2',
+          (read(os.path.join(ex, 'p2-headn.out')) or '').split() == ['1', '2'])
+    s.add(2, 'p2 head -c 2 == 1',
+          (read(os.path.join(ex, 'p2-headc.out')) or '') == '1\n')
+    s.add(2, 'p2 head default == 1,2,3',
+          (read(os.path.join(ex, 'p2-headd.out')) or '').split() == ['1', '2', '3'])
+    s.add(2, 'p2 tail -n 2 == 2,3',
+          (read(os.path.join(ex, 'p2-tailn.out')) or '').split() == ['2', '3'])
+    s.add(2, 'p2 tail -c 2 == 3',
+          (read(os.path.join(ex, 'p2-tailc.out')) or '') == '3\n')
+    s.add(2, 'p2 tail default == 1,2,3',
+          (read(os.path.join(ex, 'p2-taild.out')) or '').split() == ['1', '2', '3'])
+    tarv = read(os.path.join(ex, 'p2-tarv.out')) or ''
+    s.add(2, 'p2 tar -tvf lists names',
+          'tarin/a.txt' in tarv and 'tarin/sub/b.txt' in tarv)
+    s.add(2, 'p2 tar -xf -C extracted == one',
+          (read(os.path.join(ex, 'p2-tarc.out')) or '').strip() == 'one')
+    s.add(2, 'p2 stat -c %n names file',
+          'p2-catbig.out' in (read(os.path.join(ex, 'p2-statn.out')) or ''))
+    s.add(2, 'p2 stat -c %F regular file',
+          (read(os.path.join(ex, 'p2-statf.out')) or '').strip() == 'regular file')
+    dusk = [ln for ln in (read(os.path.join(ex, 'p2-dusk.out')) or '').splitlines()
+            if ln.strip()]
+    s.add(2, 'p2 du -sk tarin summary',
+          len(dusk) == 1 and dusk[0].split()[0].isdigit()
+          and 'tarin' in dusk[0])
     s.add(2, 'p2 tarlist paths', 'tarin/a.txt' in (read(os.path.join(ex, 'p2-tarlist.out')) or ''))
     uname = read(os.path.join(ex, 'p2-uname.out')) or ''
     s.add(2, 'p2 uname Wozix', 'Wozix' in uname, uname.strip()[:60])
@@ -2041,8 +2260,13 @@ def main():
         if v not in marks:
             marks[v] = float(entry[1])
     clock = float(result.get('cpu_clock', 1021800))
-    times = parse_time_field(lat_time, 'real')
-    users = parse_time_field(lat_time, 'user')
+    records, timing_error = parse_time_records(lat_time)
+    if timing_error is not None:
+        times = [None] * len(records)
+        users = [None] * len(records)
+    else:
+        times = [record['real'] for record in records]
+        users = [record['user'] for record in records]
     lat_rows = []
     for i, (lo, hi, label, rcname, table_objective) in enumerate(
             list(WINDOWS) + [CALIBRATION]):
@@ -2191,6 +2415,7 @@ def main():
                    'objective_misses': objective_misses,
                    'allowed_xfail': list(args.allow_xfail or []),
                    'unallowed_xfail': unallowed_xfail,
+                   'timing_error': timing_error,
                    'mame_boots': 0}, f, indent=1)
     print(text, end='')
 

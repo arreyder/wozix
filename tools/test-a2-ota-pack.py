@@ -220,6 +220,33 @@ def main():
         open(tb, "wb").write(open(bcb, "rb").read()[:511])
         check("truncated BCB refused", verify(extra=["--bcb", tb])[0] == 1)
 
+        # --flag=value forms must behave like --flag value (A2-2454)
+        eq_bundle = os.path.join(d, "eqbundle")
+        eq_man = os.path.join(d, "eq.json")
+        rc, _, err = run(["pack", "--image=" + img, "--slot", "B",
+                          "--commit", COMMIT, "--source-date-epoch", "1766000000",
+                          "--rollback-index", "5", "--signing-key", key,
+                          "--out=" + eq_man, "--bundle-dir=" + eq_bundle])
+        check("pack --flag=value bundle", rc == 0 and os.path.isfile(
+            os.path.join(eq_bundle, "manifest.json")) and os.path.isfile(
+            os.path.join(eq_bundle, "image.hdv")), err)
+        rc, _, err = run(["verify", "--bundle-dir=" + eq_bundle,
+                          "--slot", "B", "--pubkey", pub])
+        check("verify --bundle-dir=value", rc == 0, err)
+        rc, _, err = run(["verify", "--bundle-dir=" + eq_bundle, "--manifest=" + eq_man,
+                          "--slot", "B", "--pubkey", pub])
+        check("verify --bundle-dir=value with --manifest=value refused rc=2",
+              rc == 2 and "Traceback" not in err, err)
+        mx_bundle = os.path.join(d, "mxbundle")
+        mx_man = os.path.join(d, "mx.json")
+        rc, _, err = run(["pack", "--image", img, "--slot", "B",
+                          "--commit", COMMIT, "--source-date-epoch", "1766000000",
+                          "--rollback-index", "5", "--signing-key", key,
+                          "--out=" + mx_man, "--bundle-dir", mx_bundle])
+        check("pack mixed --out=value bundle (no traceback)",
+              rc == 0 and "Traceback" not in err and os.path.isfile(
+                  os.path.join(mx_bundle, "image.hdv")), err)
+
     print("test-a2-ota-pack: %s (%d failures)" % ("FAIL" if fails else "PASS", len(fails)))
     return 1 if fails else 0
 

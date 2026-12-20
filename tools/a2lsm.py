@@ -567,6 +567,14 @@ class LsmStore:
                     "WAL sequence must start at 1 and increase by 1")
             self._put_memtable(Entry(record.key, record.value))
         self._wal_seq = len(records) + 1
+        if self._memtable:
+            try:
+                encode_sstable(tuple(sorted(
+                    self._memtable.values(), key=lambda e: e.key)))
+            except LsmError as exc:
+                raise LsmError(
+                    "recovered WAL MemTable cannot fit one SSTable: %s" % exc
+                ) from exc
         if valid_len != len(raw):
             if valid_len == 0:
                 self.fs.unlink(WAL_NAME)
@@ -743,7 +751,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     def text_bytes(value):
-        return value.encode("utf-8")
+        try:
+            return value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise LsmError("CLI argument is not valid UTF-8 text") from exc
 
     def emit(obj):
         print(json.dumps(obj, sort_keys=True, separators=(",", ":")))

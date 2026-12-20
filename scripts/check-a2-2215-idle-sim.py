@@ -42,6 +42,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import a2_typist  # noqa: E402  (scripts/, A2-2444)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_LISTING = os.path.join(ROOT, "build", "direct", "maux", "build",
                                "MAUXPLAY.SYSTEM_Output.txt")
@@ -82,14 +85,58 @@ def parse_idle_symbols(path):
     }
 
 
+def user_args(args):
+    """A2-2430: N idle interactive users beyond the console.  User 1 is a
+    telnet session on port 23 (inetd relays one session at a time, so a
+    second telnet client would only queue); users 2..N are `msh -i` shells
+    on /dev/tty2../dev/ttyN.  Each runs one command and then sits at its
+    prompt for the whole window, blocked in read()."""
+    sim, keys = [], []
+    if args.users >= 1:
+        # A2-2444: user 1 is the sim's paced telnet typist -- it types its
+        # command and ~60 keystrokes of ordinary typing at the prompt, and the
+        # sim times every keystroke to its echo (p50/p95/p99 below).
+        req = os.path.join(args.out, "user1.keys")
+        # It waits 40 s after its first command (QUIET x4) so the tty shells
+        # have loaded: this samples typing on a settled system; contention
+        # with a concurrent exec is the matrix's fairness case.
+        args.user1_keys = (b"echo A2-2430-U1\r" + a2_typist.QUIET * 4 +
+                           b"".join(a2_typist.SAMPLE_LINES))
+        with open(req, "wb") as f:
+            f.write(args.user1_keys)
+        args.user1_res = os.path.join(args.out, "user1.res")
+        sim += ["--w5100-net", "--w5100-type", "23", req, args.user1_res]
+    for k in range(2, args.users + 1):
+        keys.append("msh -i </dev/tty%d >/dev/tty%d 2>&1 &\\r" % (k, k))
+    return sim, keys
+
+
 def run_sim(args):
+    extra, keys = user_args(args)
+    if args.users >= 1 and not keys:
+        keys = ["echo A2-2430-USERS\\r"]       # a prompt-triggered first key
+    # (trigger, keys) pairs: the first waits for the prompt, the rest
+    # follow 3 M cycles apart
+    steps = [("a2e0$" if i == 0 else "+3000000", k) for i, k in enumerate(keys)]
+    if args.users >= 1:
+        # The measured window opens when the last key leaves the keyboard
+        # latch, and typeahead leaves it at once -- so hold the last keys
+        # back in sim cycles (not a guest `sleep`) until every user has
+        # connected/loaded and sits at its prompt, and prove it with ps
+        # before the window opens.
+        steps.append(("+%d" % (args.user_settle * 1020484), "ps\\r"))
+        steps.append(("+10000000", "echo A2-2215-IDLE\\r"))
+    else:
+        steps.append(("a2e0$", "echo A2-2215-IDLE\\r"))
+    on = []
+    for trig, k in steps:
+        on += ["--on", trig, k]
     cmd = [args.sim, args.boot, args.sp, args.image,
-           "--mockingboard", "--w5100", "3", "03", "1234",
+           "--mockingboard", "--w5100", "3", "03", "1234"] + extra + [
            "--settle", "1000000", "--max", str(args.window),
            "--count", "poll=k:" + args.symbols["poll_addr"],
            "--count", "mb=k:" + args.symbols["mb_addr"],
-           "--profile", args.prof,
-           "--on", "a2e0$", "echo A2-2215-IDLE\\r"]
+           "--profile", args.prof] + on
     with open(args.runlog, "w") as lg:
         p = subprocess.run(cmd, stdout=lg, stderr=subprocess.STDOUT,
                            timeout=args.timeout)
@@ -132,15 +179,29 @@ def main():
     ap.add_argument("--listing", default=DEFAULT_LISTING,
                     help="direct-kernel Merlin listing with kernel symbols")
     ap.add_argument("--out", default=".")
-    ap.add_argument("--window", type=int, default=190_000_000,
-                    help="sim cycles (boot ~55M + ~120 s idle)")
+    ap.add_argument("--window", type=int, default=None,
+                    help="sim cycles (default 190M: boot ~55M + ~120 s idle; "
+                         "with users, 250M + the settle time)")
     ap.add_argument("--idle-floor", type=float, default=0.85)
     ap.add_argument("--poll-max", type=float, default=20.0,
                     help="max SYS_POLL per guest second")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--users", type=int, default=0, choices=range(0, 5),
+                    help="idle interactive users beyond the console (A2-2430)")
+    ap.add_argument("--user-settle", type=int, default=90,
+                    help="guest seconds the users get to reach their prompts")
+    # A2-2444 keystroke->echo limits (telnet user 1, guest ms).  Base A2-2430
+    # head measures 117/326/617 ms (the p99 keys land on the console's own
+    # exec of its next command); the session chip check is 100 ms.
+    ap.add_argument("--p50-max", type=float, default=250.0)
+    ap.add_argument("--p95-max", type=float, default=450.0)
+    ap.add_argument("--p99-max", type=float, default=800.0)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--timeout", type=int, default=900)
     args = ap.parse_args()
+    if args.window is None:
+        args.window = 190_000_000 if args.users == 0 else \
+            250_000_000 + args.user_settle * 1020484
 
     if not os.path.exists(args.sim) or not os.path.exists(args.image):
         print("check-a2-2215-idle: missing sim or image", file=sys.stderr)
@@ -175,6 +236,50 @@ def main():
               file=sys.stderr)
         return 2
 
+    if args.users >= 1:
+        try:
+            with open(args.user1_res, "rb") as f:
+                got = f.read()
+        except OSError:
+            got = b""
+        closed = re.search(r"(?m)^W5HTTP 0 .*close=([1-9]\d*)",
+                           open(args.runlog, errors="replace").read())
+        # SKIP != PASS: a user that never arrived, or left, is a setup error
+        if b"\r\nA2-2430-U1\r\n" not in got or closed:
+            print("check-a2-2215-idle: telnet user 1 not idle at its prompt "
+                  "(%d B, closed=%s)" % (len(got), bool(closed)), file=sys.stderr)
+            return 2
+        # A2-2444: keystroke-to-echo latency.  SKIP != PASS: a typist that
+        # did not finish, a key with no echo, or too few samples is a setup
+        # error, never a pass.
+        typ = a2_typist.parse_w5type(open(args.runlog, errors="replace").read()).get(0)
+        want = len(a2_typist.timed_keys(args.user1_keys))
+        if not typ or typ["sent"] != typ["keys"] or len(typ["lat"]) != want:
+            print("check-a2-2215-idle: telnet typist incomplete (%s, want %d timed keys)"
+                  % (typ and {k: typ[k] for k in ("keys", "sent", "timeouts")}, want),
+                  file=sys.stderr)
+            return 2
+        args.latency = a2_typist.latency_stats(typ["lat"])
+        if not args.latency or args.latency["timeouts"] or args.latency["n"] < 50:
+            print("check-a2-2215-idle: keystroke latency unmeasured (%s)" % args.latency,
+                  file=sys.stderr)
+            return 2
+        tail = b"".join(a2_typist.SAMPLE_LINES[-1:])[5:-1]
+        if b"\r\n" + tail + b"\r\n" not in got:
+            print("check-a2-2215-idle: typist's last command has no output",
+                  file=sys.stderr)
+            return 2
+
+    if args.users >= 2:
+        screen = [l for l in open(args.runlog, errors="replace")
+                  if l.startswith("SCREEN")]
+        ttys = sum(1 for l in screen if re.search(r"\bmsh -i\b", l)
+                   and "</dev/tty" not in l)
+        if ttys < args.users - 1:
+            print("check-a2-2215-idle: ps shows %d of %d tty shells"
+                  % (ttys, args.users - 1), file=sys.stderr)
+            return 2
+
     mb = counts["mb"]
     window_s = mb / float(BOOT_TICKS)          # guest seconds since last keys
     poll = counts.get("poll", 0)
@@ -185,7 +290,11 @@ def main():
 
     ok_idle = idle_frac >= args.idle_floor
     ok_poll = poll_rate <= args.poll_max
-    verdict = "PASS" if (ok_idle and ok_poll) else "FAIL"
+    lat = getattr(args, "latency", None)
+    ok_lat = lat is None or (lat["p50_ms"] <= args.p50_max and
+                             lat["p95_ms"] <= args.p95_max and
+                             lat["p99_ms"] <= args.p99_max)
+    verdict = "PASS" if (ok_idle and ok_poll and ok_lat) else "FAIL"
 
     res = {
         "image": os.path.abspath(args.image),
@@ -196,6 +305,7 @@ def main():
             "POLL_SYSCALL": "$%04X" % args.symbols["POLL_SYSCALL"],
             "TIMER_ISR_MB": "$%04X" % args.symbols["TIMER_ISR_MB"],
         },
+        "users": args.users,
         "window_guest_s": round(window_s, 1),
         "cycles": occ["total"],
         "idle_cycles": occ["idle"],
@@ -204,6 +314,8 @@ def main():
         "by_context": by,
         "sys_poll": poll,
         "sys_poll_per_s": round(poll_rate, 1),
+        "keystroke_latency": lat,
+        "latency_max_ms": {"p50": args.p50_max, "p95": args.p95_max, "p99": args.p99_max},
         "idle_floor": args.idle_floor,
         "poll_max": args.poll_max,
         "verdict": verdict,
@@ -211,8 +323,8 @@ def main():
     if args.json:
         with open(args.json, "w") as f:
             json.dump(res, f, indent=2, sort_keys=True)
-    print("check-a2-2215-idle: window %.0f s  cycles %d" %
-          (window_s, occ["total"]))
+    print("check-a2-2215-idle: users %d  window %.0f s  cycles %d" %
+          (args.users, window_s, occ["total"]))
     print("  symbols: IDLE_PROC $%04X-$%04X  POLL_SYSCALL $%04X  TIMER_ISR_MB $%04X" %
           (args.symbols["IDLE_PROC"], args.symbols["IDLE_PROC_END"],
            args.symbols["POLL_SYSCALL"], args.symbols["TIMER_ISR_MB"]))
@@ -221,9 +333,14 @@ def main():
            by.get("u", 0), by.get("v", 0), by.get("k", 0)))
     print("  SYS_POLL: %d  (%.1f/s)   floor: idle >= %.0f%%  poll <= %.0f/s" %
           (poll, poll_rate, 100 * args.idle_floor, args.poll_max))
+    if lat:
+        print("  keystroke->echo (telnet, %d keys): p50 %.0f  p95 %.0f  p99 %.0f  max %.0f ms"
+              "   limit: %.0f/%.0f/%.0f ms" %
+              (lat["n"], lat["p50_ms"], lat["p95_ms"], lat["p99_ms"], lat["max_ms"],
+               args.p50_max, args.p95_max, args.p99_max))
     print("check-a2-2215-idle: %s" % verdict)
     if not args.keep:
-        for p in (args.prof, args.runlog, args.boot):
+        for p in (args.prof, args.runlog, args.boot):  # user1.* stay: tiny
             try:
                 os.unlink(p)
             except OSError:

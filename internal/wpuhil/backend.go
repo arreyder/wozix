@@ -147,8 +147,12 @@ func (b *StreamBackend) Close() error {
 // Transact writes req and returns the first well-formed frame that answers it:
 // same sequence number, with the response bit set, or a FAULT.
 func (b *StreamBackend) Transact(req []byte, timeout time.Duration) (Frame, error) {
-	if _, err := b.f.Write(req); err != nil {
+	nw, err := b.f.Write(req)
+	if err != nil {
 		return Frame{}, err
+	}
+	if nw != len(req) {
+		return Frame{}, io.ErrShortWrite
 	}
 	var seq byte
 	if len(req) > 4 {

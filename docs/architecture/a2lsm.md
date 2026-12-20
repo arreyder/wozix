@@ -1,4 +1,4 @@
-# a2lsm — minimal Pebble-lite LSM-tree KV host reference (A2-2177)
+# a2lsm — minimal Pebble-lite LSM-tree KV host reference (A2-2177; A2-2475 hardening)
 
 Status: **HOST reference/design + Go differential oracle (A2-2419)**. No
 guest code, syscall, or ABI change. The Python reference is `tools/a2lsm.py`
@@ -155,6 +155,13 @@ clean and torn/corrupt WAL recovery at every truncation point, MemTable
 flush limits, 2-way compaction/tombstone precedence, stale temp cleanup,
 deterministic power-loss snapshot replay across every flush and compaction
 filesystem mutation, DiskFS + CLI behavior, and stdlib-only imports.
+
+A2-2475 hardening: WAL recovery validates that a valid recovered MemTable
+can fit one canonical SSTable before any torn-tail trim, so an oversized
+crafted WAL fails closed on open rather than yielding an unwritable store;
+CLI non-UTF-8 arguments raise a domain error with a stable JSON/text error.
+`tools/test-fun-demo-host-regressions.py` covers these edges and is wired
+into `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
 
 ### Go differential oracle (A2-2419)
 

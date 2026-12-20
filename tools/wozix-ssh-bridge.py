@@ -37,6 +37,7 @@ import argparse
 import errno
 import ipaddress
 import json
+import math
 import os
 import select
 import signal
@@ -134,9 +135,17 @@ def window_size(fd):
         return 0, 0
 
 
+def _valid_ascii_token(value):
+    """True for a non-empty printable-ASCII token with no whitespace."""
+    return (isinstance(value, str) and bool(value) and
+            all(0x21 <= ord(ch) <= 0x7E for ch in value))
+
+
 def target_is_private(host):
     """True for loopback / RFC1918 / link-local literals and for names that
     resolve only to such addresses.  Fail closed on anything else."""
+    if not _valid_ascii_token(host):
+        return False, 'invalid host'
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -162,7 +171,8 @@ def target_is_private(host):
 
 def ssh_auth_ok():
     """Public-key-only gate: sshd writes the method(s) it accepted to the
-    ExposeAuthInfo file.  Require at least one `publickey ` line."""
+    ExposeAuthInfo file.  Require at least one well-formed `publickey <key>`
+    line; a bare or blank publickey line fails closed."""
     path = os.environ.get('SSH_USER_AUTH')
     if not path:
         return False, 'SSH_USER_AUTH is not set (sshd ExposeAuthInfo off?)'
@@ -174,8 +184,11 @@ def ssh_auth_ok():
     keys = [ln for ln in lines if ln.startswith('publickey ')]
     if not keys:
         return False, 'no publickey entry in SSH_USER_AUTH'
-    parts = keys[0].split()
-    return True, (parts[1] if len(parts) > 1 else 'publickey')
+    for ln in keys:
+        parts = ln.split()
+        if len(parts) >= 2 and parts[0] == 'publickey':
+            return True, parts[1]
+    return False, 'malformed publickey entry in SSH_USER_AUTH'
 
 
 class SessionSlot:
@@ -280,6 +293,34 @@ def write_all(fd, data):
         view = view[n:]
 
 
+def _validate_args(args):
+    if not _valid_ascii_token(getattr(args, 'host', None)):
+        return 'invalid --host %r' % (getattr(args, 'host', None),)
+    if isinstance(args.port, bool) or not isinstance(args.port, int) or \
+            not 1 <= args.port <= 65535:
+        return 'invalid --port %r' % (args.port,)
+    for name, value in (('--connect-timeout', args.connect_timeout),
+                        ('--idle-timeout', args.idle_timeout),
+                        ('--max-session', args.max_session)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or \
+                not math.isfinite(value) or value < 0:
+            return 'invalid %s %r' % (name, value)
+    if isinstance(args.max_sessions, bool) or \
+            not isinstance(args.max_sessions, int) or args.max_sessions < 0:
+        return 'invalid --max-sessions %r' % (args.max_sessions,)
+    for name, value in (('--cols', args.cols), ('--rows', args.rows)):
+        if isinstance(value, bool) or not isinstance(value, int) or \
+                not 0 <= value <= 0xFFFF:
+            return 'invalid %s %r' % (name, value)
+    if args.bind is not None and not _valid_ascii_token(args.bind):
+        return 'invalid --bind %r' % (args.bind,)
+    session_dir = getattr(args, 'session_dir', None)
+    if session_dir is not None and (not isinstance(session_dir, str) or
+                                    not session_dir):
+        return 'invalid --session-dir %r' % (session_dir,)
+    return None
+
+
 def bridge(args):
     global LOGFMT
     LOGFMT = args.log_format
@@ -287,11 +328,18 @@ def bridge(args):
         log('error', message='Python 3.8+ required', have='%d.%d' % sys.version_info[:2])
         return 1
 
+    # Policy guards run before dialing; malformed CLI values still fail closed
+    # here, before a session slot is claimed or any socket is created.
     if not args.allow_public:
         ok, detail = target_is_private(args.host)
         if not ok:
             log('refusing non-private target', host=args.host, address=detail)
             return 4
+
+    problem = _validate_args(args)
+    if problem:
+        log('invalid argument', detail=problem)
+        return 4
 
     if args.require_ssh_auth:
         ok, detail = ssh_auth_ok()
@@ -487,7 +535,8 @@ def check_dependencies():
 
 def main(argv=None):
     global SESSION
-    ap = argparse.ArgumentParser(description='SSH Stage-1 bridge to the Wozix //e terminal')
+    ap = argparse.ArgumentParser(description='SSH Stage-1 bridge to the Wozix //e terminal',
+                                 allow_abbrev=False)
     ap.add_argument('--host', default='192.0.2.2', help='the //e (default 192.0.2.2)')
     ap.add_argument('--port', type=int, default=23, help='the card terminal port (default 23)')
     ap.add_argument('--connect-timeout', type=float, default=5.0)

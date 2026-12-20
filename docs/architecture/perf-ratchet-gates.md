@@ -156,7 +156,7 @@ python3 -I -B scripts/perf-ratchet-auto.py \
 ## Test coverage
 
 `scripts/test-perf-ratchet-auto-host.py` (HOST only, private tmp dir, no
-MAME/Docker/serial/network) covers 94 checks:
+MAME/Docker/serial/network) covers 96 checks:
 
 - contract invariants, no stale 130 s `du /bin` ceiling, <=10% tolerance
   cap, bounded XFAIL and downward-only ROCK anchors;
@@ -275,3 +275,32 @@ and closed the remaining silent-provenance and malformed-value gaps:
   --test perf_slice` 10/10. The 24 shipped contracts remain 16 dogfood +
   8 ROCK with distinct objective < baseline < ceiling, <=10% tolerance,
   fresh provenance, and no stale 130 s `du /bin` ceiling.
+
+## A2-2468 hardening
+
+A2-2468 re-audited the P0 layer at base `04291b1c` (A2-2179/A2-2254/
+A2-2339/A2-2343/A2-2376/A2-2400/A2-2431 commits all ancestors; 24
+contracts still distinct/ordered, `du /bin` ceiling 121.55 s, XFAIL
+capped at baseline) and closed the remaining alignment/input-parity gaps:
+
+- **Aligned `time -p` records:** `os-dogfood-score.py:parse_time_records()`
+  maps `real`/`user`/`sys` lines to 16 fixed workload slots by field name.
+  A missing or malformed middle `real` line fails only its workload instead
+  of shifting later workloads onto a neighbor's timing (which could
+  silently replace a slow measurement with a faster command's value).
+  Missing whole triplets, extra recognized fields, or scrambled counts are
+  ambiguous and fail all Pillar 4 rows closed; unrecognized stderr lines
+  are ignored. Numeric tokens reject Python underscore syntax; provenance
+  timestamps require ASCII digits.
+- **Scoreboard rc strictness:** `perf-ratchet-auto.py --from-scoreboard`
+  accepts only a JSON integer `rc == 0`; booleans (`false`) and floats
+  (`0.0`), which Python equality previously treated as zero, are refused.
+- **Rust/Python parity guards:** `parse_utc_days()` requires ASCII digits,
+  rejects signs/whitespace, year 0, and leap-second `60`; the parser
+  rejects blank `xfail_issue`; `ratchet_perf_contract()` rejects seconds
+  measurements with more than 2 decimal places, matching
+  `ratchet_contract()`.
+- **Tests/docs:** `test-perf-ratchet-host.py` 63 checks,
+  `test-perf-ratchet-auto-host.py` 96 checks, scorer CONTRACT-TEST 64
+  checks, fixture 198 mutations / 0 failures, and ROCK `perf_slice` 10/10
+  via cargo. All 24 shipped contracts remain unchanged.

@@ -61,21 +61,17 @@ class CasesError(ValueError):
 
 
 def _strict_int(value, what):
-    if isinstance(value, bool):
-        raise CasesError("%s: booleans are not integers" % what)
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        text = value.strip()
-        try:
-            if text.lower().startswith("0x"):
-                return int(text, 16)
-            if text.startswith("$"):
-                return int(text[1:], 16)
-            return int(text, 10)
-        except ValueError:
-            pass
-    raise CasesError("%s: not an integer: %r" % (what, value))
+    try:
+        return a2hdk._parse_int(value, what)
+    except a2hdk.SchemaError as exc:
+        raise CasesError(str(exc)) from exc
+
+
+def _bounded_int(case, key, what, hi):
+    value = _strict_int(case.get(key), what)
+    if not 0 <= value <= hi:
+        raise CasesError("%s: %d out of range 0..0x%X" % (what, value, hi))
+    return value
 
 
 class RegisterModel:
@@ -183,6 +179,15 @@ class RegisterModel:
                 self._bytes[pos] = byte
 
 
+def _reject_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise CasesError("duplicate key %r" % key)
+        obj[key] = value
+    return obj
+
+
 def load_cases(source):
     """Parse and structurally validate a ``a2hdk-cases/1`` document.
 
@@ -197,16 +202,26 @@ def load_cases(source):
         except (OSError, UnicodeError, TypeError, ValueError) as exc:
             raise CasesError("cannot read %s: %s" % (source, exc)) from exc
         try:
-            doc = json.loads(text)
+            doc = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
         except json.JSONDecodeError as exc:
+            raise CasesError("cannot parse %s: %s" % (source, exc)) from exc
+        except CasesError as exc:
             raise CasesError("cannot parse %s: %s" % (source, exc)) from exc
     if not isinstance(doc, dict):
         raise CasesError("cases: expected an object")
+    extra = sorted(set(doc) - {"schema", "device", "window", "cases", "negative_controls"}, key=str)
+    if extra:
+        raise CasesError("cases: unknown key(s): %s" % ", ".join(repr(k) for k in extra))
     if doc.get("schema") != CASES_ID:
         raise CasesError("cases: expected %r, got %r" % (CASES_ID, doc.get("schema")))
+    for key in ("device", "window"):
+        if key in doc and not isinstance(doc[key], dict):
+            raise CasesError("cases.%s: expected an object" % key)
     for key in ("cases", "negative_controls"):
         if not isinstance(doc.get(key), list):
             raise CasesError("cases.%s: expected a list" % key)
+    if not doc["cases"]:
+        raise CasesError("cases.cases: expected a non-empty list")
     if not all(isinstance(c, dict) for c in doc["cases"] + doc["negative_controls"]):
         raise CasesError("cases: entries must be objects")
     return doc
@@ -259,6 +274,8 @@ def _result(case_id, kind, ok, detail):
 def _case_fields(dev, case):
     """Return (register, addr, width) or raise CasesError (per-case fail)."""
     name = case.get("register")
+    if not isinstance(name, str):
+        raise CasesError("register must be a string")
     reg = {r.name: r for r in dev.registers}.get(name)
     if reg is None:
         raise CasesError("unknown register %r" % (name,))
@@ -286,7 +303,7 @@ def _run_case(dev, model, case):
         reg, addr, width = _case_fields(dev, case)
         mask = reg.mask
         if kind == "read":
-            expect = _strict_int(case.get("expect"), "%s.expect" % case_id) & mask
+            expect = _bounded_int(case, "expect", "%s.expect" % case_id, mask)
             got = _expect_hex(model, reg, addr, width)
             ok = got == expect
             return _result(case_id, kind, ok, "read $%04X = 0x%0*X (expect 0x%0*X)" % (addr, 2 * width, got, 2 * width, expect))
@@ -313,16 +330,27 @@ def _run_case(dev, model, case):
             wanted = str(case_id).rsplit(".", 1)[-1]
             ok = wanted in fired
             return _result(case_id, kind, ok, "%s effects fired: %s" % (on, ",".join(fired) or "-"))
-        value = _strict_int(case.get("value"), "%s.value" % case_id) & mask
-        expect = _strict_int(case.get("expect"), "%s.expect" % case_id) & mask
+        value = _bounded_int(case, "value", "%s.value" % case_id, mask)
+        expect = _bounded_int(case, "expect", "%s.expect" % case_id, mask)
         if kind == "field_mask":
-            fld = {f.name: f for f in reg.fields}.get(case.get("field"))
+            field_name = case.get("field")
+            if not isinstance(field_name, str):
+                raise CasesError("field must be a string")
+            fld = {f.name: f for f in reg.fields}.get(field_name)
             if fld is None:
-                raise CasesError("unknown field %r" % (case.get("field"),))
-            if value != fld.mask or expect != fld.mask:
-                raise CasesError("%s: value/expect != field mask 0x%0*X" % (case_id, 2 * width, fld.mask))
+                raise CasesError("unknown field %r" % (field_name,))
+            if value != fld.mask:
+                raise CasesError("%s: value 0x%0*X != field mask 0x%0*X" %
+                                 (case_id, 2 * width, value, 2 * width, fld.mask))
+            if reg.access == "rw1c":
+                if expect & fld.mask:
+                    raise CasesError("%s: rw1c expect 0x%0*X leaves field bits set" %
+                                     (case_id, 2 * width, expect))
+            elif expect != fld.mask:
+                raise CasesError("%s: expect 0x%0*X != field mask 0x%0*X" %
+                                 (case_id, 2 * width, expect, 2 * width, fld.mask))
         model.write(addr, width, value)
-        if kind == "write_readback" and not reg.readable:
+        if kind in ("write_readback", "field_mask") and not reg.readable:
             got = _expect_hex(model, reg, addr, width, wo_shadow=True)
         else:
             got = _expect_hex(model, reg, addr, width)
@@ -339,10 +367,14 @@ def _run_control(dev, control):
     mutation = control.get("mutation")
     # controls carry no width: resolve against the schema register directly
     regs = {r.name: r for r in dev.registers}
-    reg = regs.get(control.get("register"))
+    name = control.get("register")
+    if not isinstance(name, str):
+        return {"id": cid, "mutation": str(mutation), "status": "undetected",
+                "detail": "register must be a string"}
+    reg = regs.get(name)
     if reg is None:
         return {"id": cid, "mutation": str(mutation), "status": "undetected",
-                "detail": "unknown register %r" % (control.get("register"),)}
+                "detail": "unknown register %r" % (name,)}
     addr = dev.window.base + reg.offset
     width = reg.width
     if mutation == "reset":
@@ -354,7 +386,13 @@ def _run_control(dev, control):
             got = mutant.read(addr, width)
             detected = got != reg.reset
             if "expect_fail_with" in control:
-                detected = detected and got == _strict_int(control["expect_fail_with"], "%s.expect_fail_with" % cid)
+                try:
+                    expected_fail = _strict_int(control["expect_fail_with"],
+                                                "%s.expect_fail_with" % cid)
+                except CasesError as exc:
+                    return {"id": cid, "mutation": mutation, "status": "undetected",
+                            "detail": str(exc)}
+                detected = detected and got == expected_fail
         except UndefinedRead:
             detected = False
         return {"id": cid, "mutation": mutation,
@@ -389,20 +427,42 @@ def _run_control(dev, control):
 
 def run_conformance(dev, doc, model=None):
     """Execute every case in order, then every negative control."""
+    if not isinstance(doc, dict):
+        raise CasesError("cases: expected an object")
+    cases = doc.get("cases")
+    controls = doc.get("negative_controls")
+    if not isinstance(cases, list) or not cases:
+        raise CasesError("cases.cases: expected a non-empty list")
+    if not isinstance(controls, list):
+        raise CasesError("cases.negative_controls: expected a list")
+    if not all(isinstance(c, dict) for c in cases + controls):
+        raise CasesError("cases: entries must be objects")
+    device = doc.get("device")
+    if device is not None:
+        if not isinstance(device, dict):
+            raise CasesError("cases.device: expected an object")
+        name = device.get("name")
+        if name is not None and name != dev.name:
+            raise CasesError("device name %r != schema name %r" % (name, dev.name))
+    window = doc.get("window")
+    # a cases doc minted for another window must not run against this schema
+    if window is not None:
+        if not isinstance(window, dict):
+            raise CasesError("cases.window: expected an object")
+        if window:
+            if "base" not in window or "span" not in window:
+                raise CasesError("cases.window: expected base and span")
+            base = _strict_int(window["base"], "window.base")
+            span = _strict_int(window["span"], "window.span")
+            if base != dev.window.base:
+                raise CasesError("window base $%04X != schema base $%04X" % (base, dev.window.base))
+            if span != dev.window.span:
+                raise CasesError("window span %d != schema span %d" % (span, dev.window.span))
     if model is None:
         model = RegisterModel(dev)
-    window = doc.get("window") or {}
-    # a cases doc minted for another window must not run against this schema
-    if window:
-        try:
-            base = _strict_int(window.get("base"), "window.base")
-        except CasesError:
-            base = None
-        if base is not None and base != dev.window.base:
-            raise CasesError("window base $%04X != schema base $%04X" % (base, dev.window.base))
-    results = [_run_case(dev, model, case) for case in doc["cases"]]
-    controls = [_run_control(dev, c) for c in doc["negative_controls"]]
-    return RunReport(dev.name, results, controls)
+    results = [_run_case(dev, model, case) for case in cases]
+    control_results = [_run_control(dev, c) for c in controls]
+    return RunReport(dev.name, results, control_results)
 
 
 def main(argv=None):
@@ -447,7 +507,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
-
-
-
-

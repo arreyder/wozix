@@ -2,7 +2,7 @@
 
 Status: **A2BENCH 1.2 screen fix applied on `main`** (A2-2015 design;
 A2-2018 patch `3a5a35b0`, realinit gate `4d2cef7b`) and the **host fast-flash
-mode implemented** (A2-2037/A2-2046/A2-2069, hardened A2-2287); the Slot-6 W5500/CoGS transport
+mode implemented** (A2-2037/A2-2046/A2-2069, hardened A2-2287/A2-2428/A2-2464); the Slot-6 W5500/CoGS transport
 is **design + host reference/tests** (A2-2201, corrected in
 [a2cogs-slot6-transport.md](a2cogs-slot6-transport.md)), and the guest Slot-6
 shim plus guest windowed `D` negotiation remain follow-up work. No hardware or
@@ -137,15 +137,20 @@ The host `tools/a2flash.py` now has:
   stop-and-wait path unchanged. The Unit-1 `--allow-unit1` gate and all
   numeric validation still fire before any datagram is sent.
 - `--stats`: sent/resent/waits/rewinds/window/CRC summary.
-- `--json`: one deterministic result object on stdout (progress on stderr; schema
+- `--json` (A2-2464): one deterministic result object on stdout (progress on stderr; schema
   `a2flash-result-v1`; requested/effective window and no-CRC fields, no elapsed-time values);
   runtime refusal/error paths emit a single `ok:false` object with the same exit codes, the
   requested/effective mode and sent/resent/rewinds progress; CLI/validation errors (including
-  the Unit-1 gate) emit a single `ok:false`, `status: "invalid"` object with exit 2.
+  the Unit-1 gate) emit a single `ok:false`, `status: "invalid"` object with exit 2. Option
+  scanning stops at `--`, so a literal `--json` image operand after `--` is not an option; an
+  accepted prefix such as `--js` sets JSON mode and frames validation errors identically.
 - Fail-closed host validation: `--timeout` finite, > 0 and <= 300 s, `--retries` 1..1000,
   `--window` 1..32, `--port` 1..65535 and `--unit` 1..127 are checked before any datagram; an
   `E_SEQ` target must name an already-sent datagram; `--allow-unit1` sets `FL_UNIT1` only for
-  unit 1.
+  unit 1. A2-2464 also rejects empty/whitespace/invalid `--host` and `--bind` values (each
+  must be a non-empty printable ASCII token) and a `--bench` value that is not a printable
+  `HOST:PORT` with port 1..65535, all before opening the image, binding a listener, or sending
+  a datagram.
 
 The guest `os/maux/a2flash/a2flash.s` still has the original stop-and-wait DATA
 handler with `FL_UNIT1`/`FL_NOCRC`; it does not yet implement a `FL_WINDOW`
@@ -153,7 +158,10 @@ START flag, in-flight acceptance, or the guest Slot-6 shim. The host window
 tests use a scripted Apple, so they verify the host protocol and fail-closed
 behaviour, not real W5100/W5500 RX-ring capacity. Host tests are 11
 A2-958 tests + 43 fast tests (`scripts/test-a2flash-fast.py`, A2-2037/A2-2046/
-A2-2069/A2-2226/A2-2257/A2-2287/A2-2351/A2-2373/A2-2401/A2-2428) + the CoGS host tests (`tools/test-a2cogs_slot6.py`, 27 tests, A2-2201/A2-2250/A2-2401/A2-2428).
+A2-2069/A2-2226/A2-2257/A2-2287/A2-2351/A2-2373/A2-2401/A2-2428) + 21 A2-2464
+regressions (`tools/test-a2flash-w5500-regressions.py`: strict `--`/`--json`/endpoint
+validation, fast/window/no-CRC framing fallback, short-answer/timeout fail-closed,
+a2flash framing/stream boundaries and CoGS/W5500/A2BENCH probe wiring) + the CoGS host tests (`tools/test-a2cogs_slot6.py`, 27 tests, A2-2201/A2-2250/A2-2401/A2-2428) + W5500 host tests (`tools/test-a2w5500.py`, 16 tests, A2-2250/A2-2428/A2-2464).
 
 ## 5. Estimated 16 MiB Drive-4 flash time
 

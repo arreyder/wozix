@@ -64,6 +64,7 @@ MAX_STREAM_BYTES = 65536
 MAX_EVENTS = (MAX_STREAM_BYTES - HEADER_SIZE) // RECORD_SIZE
 MAX_TICKS = 65535
 MAX_RESPONSE_BYTES = 1 << 20
+_MAX_TIMEOUT_S = 9223372036.0  # largest safe socket/PyTime_t timeout in seconds
 
 OP_WRITE = 0x01
 OP_TICK = 0x02
@@ -507,10 +508,19 @@ def _check_port(port, what: str = "port") -> int:
 
 
 def _check_timeout(timeout) -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
-            or not math.isfinite(timeout) or timeout <= 0:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
-    return float(timeout)
+    try:
+        value = float(timeout)
+    except OverflowError:
+        raise ValueError(
+            f"timeout must be a positive finite number, got {timeout!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
+    if value > _MAX_TIMEOUT_S:
+        raise ValueError(
+            f"timeout exceeds safe socket bound {_MAX_TIMEOUT_S:g}, got {timeout!r}")
+    return value
 
 
 def _error_response(mode: str, message: str) -> bytes:
@@ -545,6 +555,10 @@ class LoopbackServer:
             sock.bind((host, port))
             sock.listen(1)
             sock.settimeout(timeout)
+        except OverflowError as exc:
+            sock.close()
+            raise ValueError(
+                f"timeout exceeds safe socket bound {timeout!r}") from exc
         except OSError:
             sock.close()
             raise
@@ -626,7 +640,11 @@ def request_loopback(data, port: int, host="127.0.0.1", timeout=5.0) -> bytes:
     timeout = _check_timeout(timeout)
     family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
+        try:
+            sock.settimeout(timeout)
+        except OverflowError as exc:
+            raise ValueError(
+                f"timeout exceeds safe socket bound {timeout!r}") from exc
         sock.connect((host, port))
         sock.sendall(bytes(data))
         sock.shutdown(socket.SHUT_WR)
@@ -648,7 +666,7 @@ def _parse_listen(value: str):
     if not isinstance(value, str) or ":" not in value:
         raise ValueError("--listen requires HOST:PORT")
     host, port_text = value.rsplit(":", 1)
-    if not host or not port_text.isdigit():
+    if not host or not port_text.isascii() or not port_text.isdigit():
         raise ValueError(f"invalid --listen value {value!r}")
     port = int(port_text)
     if port > 65535:
@@ -705,7 +723,7 @@ def main(argv=None) -> int:
             sys.stdout.write(inspection_text(data))
         else:
             sys.stdout.write(render_text(data))
-    except (MbplayError, OSError) as exc:
+    except (MbplayError, OSError, ValueError) as exc:
         if args.json:
             sys.stderr.write(json.dumps(
                 {"error": str(exc), "status": "error"},

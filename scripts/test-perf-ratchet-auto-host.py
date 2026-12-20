@@ -368,8 +368,12 @@ def main():
            and "xfail_issue is only supported for dogfood-latency" in perf_rs
            and "perf contract table is empty" in perf_rs
            and "aspirational objective" in perf_rs
-           and "ceiling > fitted" in perf_rs,
-           "ROCK perf.rs mirrors kind/unit/prefix/xfail/objective hardening")
+           and "ceiling > fitted" in perf_rs
+           and "is_ascii_digit" in perf_rs
+           and "xfail_issue must be a non-empty string" in perf_rs
+           and "seconds measurement must have <= 2 decimals" in perf_rs,
+           "ROCK perf.rs mirrors kind/unit/prefix/xfail/objective and "
+           "A2-2468 ASCII-timestamp/blank-XFAIL/seconds guards")
         ck("fn perf_contracts_three_values_and_ratchet" in perf_slice_rs
            and "parse_perf_contracts(PERF_CONTRACTS_JSON)" in perf_slice_rs
            and "mutate_contracts_json" in perf_slice_rs
@@ -721,6 +725,10 @@ def main():
             "status", "SKIP"))
         refuse_sb("nonzero rc", mutate=lambda s: s["latency"][0].__setitem__(
             "rc", 124))
+        refuse_sb("boolean rc", mutate=lambda s: s["latency"][0].__setitem__(
+            "rc", False))
+        refuse_sb("float rc", mutate=lambda s: s["latency"][0].__setitem__(
+            "rc", 0.0))
         refuse_sb("zero real", mutate=lambda s: s["latency"][0].__setitem__(
             "guest_real_s", 0.0))
         refuse_sb("missing row", mutate=lambda s: s["latency"].pop())

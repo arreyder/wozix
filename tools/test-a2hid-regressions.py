@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for tools/a2hid.py edges probed under A2-2418.
+"""Regression tests for tools/a2hid.py edges probed under A2-2418/A2-2450/A2-2479.
 
 Covers gaps left by test-a2hid.py / test-a2hid-protocol.py /
 test-a2hid-hardening.py: mouse_click_frames fail-closed button types
@@ -10,9 +10,15 @@ exactness, already-flagged reply commands, one-shot generator inputs
 for send/events/mock replies, the NUL control character, unicode-
 digit rejection in strict parsers, dribbled (header-split) PTY
 replies, regular-file SerialTransport EOF/closed guards, and the
-matching CLI exit codes. No real serial devices are opened.
+matching CLI exit codes. A2-2450 adds independent checksum/frame
+boundary matrices, exhaustive reply-status/report-codec boundaries,
+stray-header PTY resync, and strict CLI ``--``/empty-transport/option-
+abbreviation handling (including the fixed pre-scan leaks). A2-2479
+adds bounded-iterable/key-prefix depth, reset-modifier type, and
+NUL-path/timeout port guards. No real serial devices are opened.
 Run directly: ``python3 -I -B tools/test-a2hid-regressions.py``.
 """
+import json
 import os
 import pty
 import subprocess
@@ -263,6 +269,408 @@ class CliRegressionTest(unittest.TestCase):
         result = run_cli("--json", "--dry-run")
         self.assertEqual(result.returncode, 2)
         self.assertIn('"nothing to send"', result.stderr)
+
+
+class A2_2450FramingAndChecksumTest(unittest.TestCase):
+    """Independent checksum/framing matrices and strict decoder edges."""
+
+    def test_checksum_independent_oracle_and_iterable_types(self):
+        self.assertEqual(sum(range(256)) & 0xFF, 0x80)
+        for data in (bytes(range(256)), bytearray(range(256)),
+                     memoryview(bytes(range(256))), list(range(256)),
+                     tuple(range(256)), range(256),
+                     (b for b in range(256))):
+            self.assertEqual(m.checksum(data), 0x80, type(data).__name__)
+        self.assertEqual(m.checksum(b"\xff" * 17), (0xFF * 17) & 0xFF)
+        self.assertEqual(m.checksum([0xFF] * 256), 0)
+        self.assertEqual(m.checksum(b""), 0)
+        self.assertEqual(m.checksum(memoryview(b"").cast("B")), 0)
+        for bad in ("", "ab", 0, 1, True, False, None, 1.5,
+                    [True], [False], [256], [-1], ["1"], [None]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.checksum(bad)
+
+    def test_frame_roundtrip_boundary_matrix_independent_checksum(self):
+        addrs = (0, 1, 0x7F, 0x80, 0xFE, 0xFF)
+        cmds = (0, 1, 2, 3, 4, 5, 6, 0x7F, 0x80, 0xFF)
+        lengths = (0, 1, 2, 63, 64)
+        checked = 0
+        for addr in addrs:
+            for cmd in cmds:
+                for length in lengths:
+                    payload = bytes(
+                        (addr * 17 + cmd * 29 + i * 53) & 0xFF
+                        for i in range(length))
+                    raw = m.encode_frame(cmd, payload, addr=addr)
+                    body = b"\x57\xab" + bytes((addr, cmd, length)) + payload
+                    expected = body + bytes((sum(body) & 0xFF,))
+                    self.assertEqual(raw, expected, (addr, cmd, length))
+                    self.assertEqual(m.decode_packet(raw),
+                                     (addr, cmd, payload))
+                    self.assertEqual(m.decode_frame(raw),
+                                     (cmd, payload))
+                    self.assertEqual(m.decode_frame(raw, expected_addr=addr),
+                                     (cmd, payload))
+                    checked += 1
+        self.assertEqual(checked, len(addrs) * len(cmds) * len(lengths))
+        # Max-byte frame wrap: checksum must stay the low byte of the sum.
+        max_frame = m.encode_frame(0xFF, b"\xff" * 64, addr=0xFF)
+        self.assertEqual(len(max_frame), 70)
+        self.assertEqual(max_frame[:5], b"\x57\xab\xff\xff\x40")
+        self.assertEqual(max_frame[-1], sum(max_frame[:-1]) & 0xFF)
+        self.assertEqual(m.decode_packet(bytearray(max_frame)),
+                         (0xFF, 0xFF, b"\xff" * 64))
+        self.assertEqual(m.decode_packet(memoryview(max_frame)),
+                         (0xFF, 0xFF, b"\xff" * 64))
+
+    def test_decode_rejects_length_header_checksum_and_type_faults(self):
+        payload = b"\x00\xff"
+        raw = m.encode_frame(0x02, payload)
+        self.assertEqual(m.decode_packet(bytearray(raw)), (0, 2, payload))
+        self.assertEqual(m.decode_packet(memoryview(raw)), (0, 2, payload))
+        faults = []
+        for index, value in ((0, 0x56), (1, 0xAA)):
+            bad = bytearray(raw)
+            bad[index] = value
+            faults.append(bytes(bad))
+        for declared in (0, 1, 3, 4, 64, 65, 0xFF):
+            body = b"\x57\xab\x00\x02" + bytes((declared,)) + payload
+            faults.append(body + bytes((sum(body) & 0xFF,)))
+        faults.extend([raw[:-1] + bytes(((raw[-1] + 1) & 0xFF,)),
+                       raw[:-1] + bytes(((raw[-1] - 1) & 0xFF,)),
+                       raw + b"\x00", raw[:-1], b"\x57\xab\x00\x01"])
+        for bad in faults:
+            with self.assertRaises(m.FrameError, msg=bad.hex()):
+                m.decode_packet(bad)
+        for bad in (None, 6, "57ab", list(raw), tuple(raw)):
+            for fn in (m.decode_packet, m.decode_frames,
+                       m.decode_keyboard_frame, m.decode_report_frame):
+                with self.assertRaises(m.FrameError, msg=(fn.__name__, repr(bad))):
+                    fn(bad)
+
+    def test_decode_frames_byte_like_empty_and_tail_boundaries(self):
+        get = m.encode_frame(m.CMD_GET_INFO, b"")
+        maxf = m.encode_frame(m.CMD_SEND_CUSTOM_HID_DATA, bytes(range(64)),
+                              addr=0xFF)
+        want = [(0, 1, b""), (0, 1, b""),
+                (0xFF, 0x06, bytes(range(64)))]
+        stream = get + get + maxf
+        for buf in (stream, bytearray(stream), memoryview(stream)):
+            self.assertEqual(m.decode_frames(buf), want)
+        for empty in (b"", bytearray(), memoryview(b"")):
+            self.assertEqual(m.decode_frames(empty), [])
+        for count in range(1, 6):
+            with self.assertRaises(m.FrameError, msg=count):
+                m.decode_frames(get + b"\x00" * count)
+        bad_header = b"\x56\xab" + get[2:]
+        bad_checksum = get[:-1] + b"\x00"
+        for bad in (get + maxf[:-1], get + bad_header, get + bad_checksum):
+            with self.assertRaises(m.FrameError):
+                m.decode_frames(bad)
+
+    def test_report_codec_boundary_matrix_and_dispatch_errors(self):
+        modifier_values = (0, 1, 0x7F, 0x80, 0xFE, 0xFF)
+        key_sets = ((), (0x04,), (4, 0, 5), (1, 2, 3, 4, 5, 6))
+        for modifier in modifier_values:
+            for keys in key_sets:
+                report = m.hid_report(modifier, keys)
+                self.assertEqual(m.decode_hid_report(report),
+                                 (modifier, tuple(keys)))
+                frame = m.keyboard_frame(modifier, keys)
+                self.assertEqual(m.decode_keyboard_frame(frame),
+                                 (0, modifier, tuple(keys)))
+                self.assertEqual(m.decode_report_frame(frame),
+                                 (0, m.CMD_SEND_KB_GENERAL_DATA,
+                                  (modifier, tuple(keys))))
+        rel_vectors = ((0, 0, 0), (-128, -128, -128), (127, 127, 127),
+                       (-128, 127, -128), (127, -128, 127),
+                       (-1, 1, -1))
+        for buttons in range(8):
+            for dx, dy, wheel in rel_vectors:
+                report = m.mouse_rel_report(buttons, dx, dy, wheel)
+                self.assertEqual(report[0], m.MOUSE_REL_REPORT_ID)
+                self.assertEqual(len(report), m.MOUSE_REL_DATA_LEN)
+                self.assertEqual(m.decode_mouse_rel_report(report),
+                                 (buttons, dx, dy, wheel))
+                frame = m.mouse_rel_frame(buttons, dx, dy, wheel)
+                self.assertEqual(m.decode_mouse_rel_frame(frame),
+                                 (0, buttons, dx, dy, wheel))
+                self.assertEqual(m.decode_report_frame(frame),
+                                 (0, m.CMD_SEND_MS_REL_DATA,
+                                  (buttons, dx, dy, wheel)))
+        abs_vectors = ((0, 0), (1, 1), (255, 256), (256, 255),
+                       (4094, 4095), (4095, 4094), (4095, 4095),
+                       (0, 4095), (4095, 0))
+        for buttons in (0, 1, 2, 4, 7):
+            for x, y in abs_vectors:
+                for wheel in (-128, 0, 127):
+                    report = m.mouse_abs_report(buttons, x, y, wheel)
+                    self.assertEqual(report[0], m.MOUSE_ABS_REPORT_ID)
+                    self.assertEqual(len(report), m.MOUSE_ABS_DATA_LEN)
+                    self.assertEqual(report[2:6], bytes((
+                        x & 0xFF, x >> 8, y & 0xFF, y >> 8)))
+                    self.assertEqual(m.decode_mouse_abs_report(report),
+                                     (buttons, x, y, wheel))
+                    frame = m.mouse_abs_frame(buttons, x, y, wheel)
+                    self.assertEqual(m.decode_mouse_abs_frame(frame),
+                                     (0, buttons, x, y, wheel))
+                    self.assertEqual(m.decode_report_frame(frame),
+                                     (0, m.CMD_SEND_MS_ABS_DATA,
+                                      (buttons, x, y, wheel)))
+        for cmd, data in ((m.CMD_GET_INFO, b""),
+                          (m.CMD_SEND_KB_MEDIA_DATA, b"\xe9\x00"),
+                          (m.CMD_SEND_CUSTOM_HID_DATA, b"\x00")):
+            with self.assertRaises(m.FrameError, msg=hex(cmd)):
+                m.decode_report_frame(m.encode_frame(cmd, data))
+        bad_reports = (
+            bytes((0, 1, 0, 0, 0, 0, 0, 0)),       # reserved byte nonzero
+            bytes((0, 0, 4, 0, 0, 0, 0)),           # keyboard too short
+            bytes((2, 0, 0, 0, 0, 0, 0)),           # relative id wrong
+            bytes((1, 8, 0, 0, 0)),                 # relative buttons too high
+            bytes((2, 0, 0, 0x10, 0, 0, 0)),        # abs x=4096
+            bytes((2, 0, 0, 0, 0, 0x10, 0)),        # abs y=4096
+            bytes((2, 0, 0, 0, 0, 0)),              # abs too short
+        )
+        for report in (bad_reports[0], bad_reports[1]):
+            with self.assertRaises(m.FrameError):
+                m.decode_hid_report(report)
+        for report in (bad_reports[2], bad_reports[3]):
+            with self.assertRaises(m.FrameError):
+                m.decode_mouse_rel_report(report)
+        for report in bad_reports[4:]:
+            with self.assertRaises(m.FrameError):
+                m.decode_mouse_abs_report(report)
+
+    def test_validate_reply_status_matrix(self):
+        for cmd in (0x01, 0x02, 0x03, 0x04, 0x05, 0x06):
+            ok = m.encode_frame((cmd | m.REPLY_OK_MASK) & 0xFF, b"\x00")
+            self.assertEqual(m.validate_reply(ok, cmd), b"\x00")
+        for status in range(1, 256):
+            raw = m.encode_frame(0x82, bytes((status,)))
+            with self.assertRaisesRegex(m.DeviceError,
+                                        f"status 0x{status:02x}"):
+                m.validate_reply(raw, 0x02)
+        for status in range(256):
+            raw = m.encode_frame(0xC2, bytes((status,)))
+            with self.assertRaisesRegex(m.DeviceError,
+                                        f"status 0x{status:02x}"):
+                m.validate_reply(raw, 0x02)
+        for raw in (m.encode_frame(0xC2, b""),
+                    m.encode_frame(0xC2, b"\x00\x00"),
+                    m.encode_frame(0x82, b""),
+                    m.encode_frame(0x82, b"\x00\x00"),
+                    m.encode_frame(0x82, b"\x00", addr=0x01)):
+            with self.assertRaises(m.DeviceError):
+                m.validate_reply(raw, 0x02)
+
+
+class A2_2450SerialReplyEdgeTest(unittest.TestCase):
+    def test_stray_header_byte_before_valid_reply_is_resynced(self):
+        cmd = m.CMD_SEND_KB_GENERAL_DATA
+        good = m.encode_frame((cmd | m.REPLY_OK_MASK) & 0xFF, b"\x00")
+        master, slave = pty.openpty()
+        try:
+            transport = m.SerialTransport(os.ttyname(slave), timeout=1.0)
+            try:
+                # A trailing 0x57 before the real 57 AB header must not
+                # poison the header search or drop the valid reply.
+                os.write(master, b"\x00\x57" + good)
+                self.assertEqual(transport.read_frame(cmd), b"\x00")
+            finally:
+                transport.close()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+
+class A2_2450CliOptionTest(unittest.TestCase):
+    def test_double_dash_stops_json_and_mock_option_scan(self):
+        literal_json = [f.hex() for f in
+                        m.events_to_frames(m.text_to_events("--json"))]
+        literal_mock = [f.hex() for f in
+                        m.events_to_frames(m.text_to_events("--mock"))]
+        r = run_cli("--dry-run", "--", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertFalse(r.stdout.lstrip().startswith("{"))
+        self.assertEqual(r.stdout.strip().splitlines(), literal_json)
+        r = run_cli("--json", "--dry-run", "--", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["frames_hex"], literal_json)
+        self.assertNotIn("mock", doc)
+        r = run_cli("--json", "--dry-run", "--", "--mock")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["frames_hex"], literal_mock)
+        self.assertNotIn("mock", doc)
+        r = run_cli("--dry-run", "--mock", "--", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(r.stdout.lstrip().startswith("{"))
+        self.assertEqual(r.stdout.strip().splitlines(), literal_json)
+
+    def test_abbreviated_options_rejected_strictly(self):
+        for args in (("--dry-run", "--js", "Hi"),
+                     ("--dry-run", "--dev", "/x", "Hi"),
+                     ("--dry-run", "--dry", "Hi"),
+                     ("--dry-run", "--time", "100", "Hi")):
+            r = run_cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stderr))
+            self.assertEqual(r.stdout, "", args)
+            self.assertNotIn("Traceback", r.stderr)
+        r = run_cli("--json", "--js", "Hi")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stdout, "")
+        doc = json.loads(r.stderr)
+        self.assertEqual(doc["exit_code"], 2)
+        self.assertFalse(doc["ok"])
+
+    def test_empty_device_and_pty_values_are_explicit_transports(self):
+        for args in (("--dry-run", "--device", "", "Hi"),
+                     ("--dry-run", "--pty", "", "Hi")):
+            r = run_cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stderr))
+            self.assertEqual(r.stdout, "", args)
+            self.assertIn("mutually exclusive", r.stderr)
+            doc_args = ("--json",) + args
+            rj = run_cli(*doc_args)
+            self.assertEqual(rj.returncode, 2, (doc_args, rj.stderr))
+            self.assertEqual(rj.stdout, "", doc_args)
+            doc = json.loads(rj.stderr)
+            self.assertEqual(doc["exit_code"], 2)
+            self.assertIn("mutually exclusive", doc["error"])
+        r = run_cli("--device", "", "--pty", "", "Hi")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("mutually exclusive", r.stderr)
+        for flag in ("--device", "--pty"):
+            r = run_cli(flag, "", "Hi")
+            self.assertEqual(r.returncode, 3, (flag, r.stderr))
+            self.assertEqual(r.stdout, "")
+            self.assertIn("a2hid: cannot open", r.stderr)
+            rj = run_cli("--json", flag, "", "Hi")
+            self.assertEqual(rj.returncode, 3, (flag, rj.stderr))
+            self.assertEqual(rj.stdout, "")
+            doc = json.loads(rj.stderr)
+            self.assertEqual(doc["exit_code"], 3)
+            self.assertIn("cannot open", doc["error"])
+
+    def test_json_option_after_positional_text_before_separator(self):
+        plain = run_cli("--dry-run", "Hi")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        r = run_cli("--dry-run", "Hi", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["frames_hex"], plain.stdout.strip().splitlines())
+
+
+class A2_2479BoundedHardeningTest(unittest.TestCase):
+    """A2-2479: iterative key prefixes, bounded iterables and reset guards."""
+
+    def test_deep_modifier_prefixes_are_iterative_and_do_not_recurse(self):
+        depth = 1500
+        self.assertEqual(
+            m.parse_key_name("openapple-" * depth + "A"),
+            [(m.MOD_LGUI | m.MOD_LSHIFT, m.KEY_A)])
+        mixed = "openapple-solidapple-" * 800 + "ctrl-z"
+        self.assertEqual(
+            m.parse_key_name(mixed),
+            [(m.MOD_LGUI | m.MOD_RGUI | m.MOD_LCTRL, m.KEY_Z)])
+        for bad in ("openapple-" * 1200, "openapple-" * 1200 + "bogus"):
+            with self.assertRaises(ValueError, msg=repr(bad[:34])):
+                m.parse_key_name(bad)
+
+    def test_cli_deep_prefixed_key_json_envelope(self):
+        key = "openapple-" * 1500 + "A"
+        r = run_cli("--json", "--dry-run", "--key", key)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["count"], 2)
+        frames = [bytes.fromhex(x) for x in doc["frames_hex"]]
+        self.assertEqual(m.decode_keyboard_frame(frames[0]),
+                         (0, m.MOD_LGUI | m.MOD_LSHIFT, (m.KEY_A,)))
+        self.assertEqual(m.decode_keyboard_frame(frames[1]), (0, 0, ()))
+        bad_key = "openapple-" * 1500 + "bogus"
+        rb = run_cli("--json", "--dry-run", "--key", bad_key)
+        self.assertEqual(rb.returncode, 2, rb.stderr)
+        self.assertEqual(rb.stdout, "")
+        self.assertNotIn("Traceback", rb.stderr)
+        doc = json.loads(rb.stderr)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["exit_code"], 2)
+        self.assertIn("unknown key name", doc["error"])
+
+    def test_encode_frame_bounds_iterable_before_materializing(self):
+        class CountingKeys:
+            def __init__(self, count):
+                self.count = count
+                self.consumed = 0
+
+            def __iter__(self):
+                for _ in range(self.count):
+                    self.consumed += 1
+                    yield 0x04
+
+        over = CountingKeys(100000)
+        with self.assertRaisesRegex(ValueError, "too long"):
+            m.encode_frame(m.CMD_SEND_KB_GENERAL_DATA, over)
+        self.assertEqual(over.consumed, m.MAX_DATA + 1)
+        exact = CountingKeys(m.MAX_DATA)
+        frame = m.encode_frame(m.CMD_SEND_CUSTOM_HID_DATA, exact)
+        self.assertEqual(exact.consumed, m.MAX_DATA)
+        self.assertEqual(m.decode_packet(frame),
+                         (0, m.CMD_SEND_CUSTOM_HID_DATA, b"\x04" * m.MAX_DATA))
+        with self.assertRaisesRegex(ValueError, "65 bytes"):
+            m.encode_frame(m.CMD_SEND_CUSTOM_HID_DATA, [0x04] * 65)
+
+    def test_hid_report_bounds_iterable_before_materializing(self):
+        class CountingKeys:
+            def __init__(self, count):
+                self.count = count
+                self.consumed = 0
+
+            def __iter__(self):
+                for _ in range(self.count):
+                    self.consumed += 1
+                    yield 0x04
+
+        over = CountingKeys(100000)
+        with self.assertRaisesRegex(ValueError, "at most 6 keys"):
+            m.hid_report(0, over)
+        self.assertEqual(over.consumed, 7)
+        exact = CountingKeys(6)
+        self.assertEqual(m.hid_report(0, exact),
+                         bytes((0, 0, 4, 4, 4, 4, 4, 4)))
+        self.assertEqual(exact.consumed, 6)
+        with self.assertRaisesRegex(ValueError, "at most 6 keys"):
+            m.hid_report(0, (4, 4, 4, 4, 4, 4, 4))
+
+    def test_events_validate_modifier_and_key_before_reset_guard(self):
+        bad_events = (
+            (9.0, m.KEY_RESET),
+            (9, float(m.KEY_RESET)),
+            (True, m.KEY_A),
+            (m.MOD_LCTRL, True),
+            (256, m.KEY_A),
+            (-1, m.KEY_A),
+            (m.MOD_LCTRL, 256),
+        )
+        for event in bad_events:
+            with self.assertRaises(ValueError, msg=repr(event)):
+                m.events_to_frames([event])
+        event = (m.RESET_COMBO[0], m.KEY_RESET)
+        with self.assertRaises(m.Refused):
+            m.events_to_frames([event])
+        self.assertEqual(len(m.events_to_frames([event], allow_reset_combo=True)), 2)
+
+    def test_serial_port_nul_and_timeout_guards_remain_fail_closed(self):
+        for bad_path in ("", "\x00", "bad\x00path", None, 0, 123, 1.5, [], object()):
+            with self.assertRaises(m.DeviceError, msg=repr(bad_path)):
+                m.SerialTransport(bad_path, timeout=0.1)
+        for bad_timeout in (0, -0.1, True, False, "1", None, float("nan"),
+                            float("inf"), m.MAX_TIMEOUT_S + 0.001, 10 ** 400):
+            with self.assertRaises(ValueError, msg=repr(bad_timeout)):
+                m.SerialTransport("\x00", timeout=bad_timeout)
 
 
 if __name__ == "__main__":
