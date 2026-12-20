@@ -61,6 +61,22 @@ fn dc_files() -> Vec<crate::pin_tree::PinFile<'static>> {
     vec![
         PinFile { rel: "apps/maux/fsck_core.h", sha: "901b3006c4b1137c76e37fa88159718f02f73e20e38c5393c74a86a7074ac97a" },
         PinFile { rel: "apps/maux/df_core.h", sha: "ea467a8ac6203d11d0cf3e6617221b50dc9b7ca469d0173652262e3caccc1812" },
+        // The a2minix Go tree built by dc_base_image (A2-2701), so the
+        // git-object fallback tree can `go build ./cmd/a2minix` at DC_REV.
+        PinFile { rel: "go.mod", sha: "0a510c61ee67ec2c3487a147d9860d8dc4af4bb20204e6ac1f800b68235ba92f" },
+        PinFile { rel: "go.sum", sha: "d8fec1e0703efd343e5650277ecfca53394dfe16c56b5d973d5f56d847154958" },
+        PinFile { rel: "cmd/a2minix/main.go", sha: "e8904f0cee45e97694b988c1b7b339098f8ba7fbd9d1eeb19f0ed50dac548322" },
+        PinFile { rel: "cmd/a2minix/write.go", sha: "07b88817cdf342b46c2fa85892dc0059278b56ecfb7c07c54d1c23b9113a9d30" },
+        PinFile { rel: "internal/a2minix/export.go", sha: "dfdd78a220ead237c1cf1e60d7552dbd7f1096f384b03c98c83dccd4f80c0195" },
+        PinFile { rel: "internal/a2minix/fs.go", sha: "f2aa9bd0731b8e1db398d73d2ed50d66891956c974bca68e6bca5d4ca9128d33" },
+        PinFile { rel: "internal/a2minix/fsck.go", sha: "eb856baba4023b2cdcea9dc06af584f5499498d712573cefce6b5eccb4bd4a5d" },
+        PinFile { rel: "internal/a2minix/fsck_repair.go", sha: "5e1d272b0e1c421bf1ce2b5cd186817e1fe08d58b51ca1a9b1466a6e5559349f" },
+        PinFile { rel: "internal/a2minix/import.go", sha: "30c0926bb27faae25ed63ad574bb0c6d3f81dade464eb1ec81582cdb8eeb845a" },
+        PinFile { rel: "internal/a2minix/import_po.go", sha: "dea32dd9939fb2a2d5325cb093901933c38539bf84a6fd11f3e60caf3dbe780f" },
+        PinFile { rel: "internal/a2minix/minix.go", sha: "e66268bc83b218a694cd00897c9412f00a18f53665dd7da97c06575b82542d95" },
+        PinFile { rel: "internal/a2minix/populate.go", sha: "7ae850e9db95d269c1688bd6cbe34fb724311ba1b2a4880a8b59f797822a4796" },
+        PinFile { rel: "internal/a2minix/writeops.go", sha: "d60584bf90088055d56b34e68cbe78903ce9b5fa1e0500e18620026803904ad7" },
+        PinFile { rel: "internal/prodos/prodos.go", sha: "783fa2f669250869264e35d42652942afe6d5879e684c2e023700709b9424f0a" },
     ]
 }
 fn dc_cands() -> Vec<PathBuf> {
@@ -94,6 +110,7 @@ const DC_COPIES: &[(&str, &str)] = &[
     ("minix_ro.h", "$VFS/minix_ro.h"),
     ("fsck_core.h", "$MAUX/fsck_core.h"),
     ("df_core.h", "$MAUX/df_core.h"),
+    ("b59ref.h", "$DIRECT/b59ref.h"),
 ];
 
 fn dc_source(name: &str) -> Result<PathBuf, String> {
@@ -106,6 +123,15 @@ fn dc_source(name: &str) -> Result<PathBuf, String> {
         "minix_ro.h" => vfs.join("minix_ro.h"),
         "fsck_core.h" => maux.join("fsck_core.h"),
         "df_core.h" => maux.join("df_core.h"),
+        // The staged minix_ro.c includes b59ref.h (A2-2701): prefer a
+        // staged sibling os/maux/direct, else the worktree's own copy.
+        "b59ref.h" => {
+            let staged = vfs.parent().map(|p| p.join("direct/b59ref.h"));
+            match staged {
+                Some(p) if p.exists() => p,
+                _ => crate::driver::root().join("os/maux/direct/b59ref.h"),
+            }
+        }
         _ => return Err(format!("unknown source {name}")),
     })
 }

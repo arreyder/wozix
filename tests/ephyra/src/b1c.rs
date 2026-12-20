@@ -524,7 +524,7 @@ irq:    pha
         lda $0128,x             ; the interrupted PC, high byte ($0100+3+37 pushes)
         cmp #$D0
         bcc @restore
-        cmp #$D6                ; the P4.10c island runs to ~$D524
+        cmp #ISLAND_END_HI      ; first page past the bank-1 island image
         bcs @restore
         inc INSIDE
         lda BANKAT
@@ -651,6 +651,15 @@ fn harness() -> Result<&'static Harness, String> {
             "SIG_TBL = $7500\nBANK1 = $C08B\nBANK2 = $C083\nPAGE1_LEN = {}\n",
             page1.len()
         ));
+        // A2-2701: the island outgrew $D524 (fdstat now runs at $D8xx), so
+        // the handler's in-island bound is the real bank-1 image extent.
+        let island_len = std::fs::metadata(&arts.bank1_bin)
+            .map_err(|e| format!("stat bank1 island: {e}"))?
+            .len() as usize;
+        if island_len == 0 || island_len > 0x1000 {
+            return Err(format!("bank1 island size {island_len} outside $D000-$DFFF"));
+        }
+        src.push_str(&format!("ISLAND_END_HI = ${:02X}\n", (0xD000 + island_len + 0xFF) >> 8));
         src.push_str(HARNESS);
         let sf = w("h.s", src.as_bytes())?;
         let cfg = w(
