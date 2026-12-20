@@ -1,4 +1,4 @@
-# 9P2000 host codec and in-memory loopback server (A2-2082, msize + VFS mapping A2-2147, protocol hardening A2-2335)
+# 9P2000 host codec and in-memory loopback server (A2-2082, msize + VFS mapping A2-2147, protocol hardening A2-2335/A2-2402)
 
 Status: host-side library only. No guest change, no network beyond loopback.
 The companion Wozix VFS adapter design is
@@ -24,7 +24,7 @@ minimal server a client can be tested against without booting a guest.
     (size excludes itself), matching Rstat/Twstat on the wire.
   - Messages: version, attach, auth (rejected), walk (incl. `.`/`..` and
     partial walks; successful `newfid == fid` updates the fid), open, create,
-    read, write, clunk, remove, stat, wstat (truncate + mode only), flush,
+    read, write, clunk, remove, stat, wstat (truncate/extend + mode only), flush,
     error.
   - Message-size limits: the codec rejects encoded/decoded frames above
     `MAX_MSG` (1 MiB) and `msize` must be in `MIN_MSIZE=256..MAX_MSG`.
@@ -49,14 +49,16 @@ minimal server a client can be tested against without booting a guest.
     offsets, and protects `ORCLOSE`/`Tremove` from unlinking a replacement
     file by identity; `Tremove` always clunks the fid, even on failure;
     `Twstat` preserves the directory mode bit and loopback TCP validates
-    IPv4/port bounds before socket creation.
-- `tools/test-a2-9p2000.py` — 42 pure-host tests: codec round-trips for
+    IPv4/port bounds before socket creation; A2-2402 adds Twstat
+    zero-fill extension capped at `MAX_FILE_SIZE`, `LoopbackClient.flush`,
+    thread-per-connection loopback TCP, and `--path=<p>` CLI spelling.
+- `tools/test-a2-9p2000.py` — 45 pure-host tests: codec round-trips for
   every message family, exact wire layout for Tversion and for the
   qid-bearing messages (Rattach/Rwalk/Ropen/Rcreate/Rstat, built from
   the spec with `struct.pack` only), bad-frame/truncated/trailing rejection
   across every message family, malformed-payload and size-ceiling checks,
   walk/`..`/partial-walk/same-fid semantics, create/write zero-fill,
-  permission errors, stat fields, directory reads, remove, wstat truncate,
+  permission errors, stat fields, directory reads, remove, wstat truncate/extend, client flush,
   version negotiation and `Tversion` fid reset, `msize` negotiation,
   read/write/directory clamping and refusal, `--json` CLI diagnostics,
   host-helper/walk confinement, malformed-stat/range bounds, and real
@@ -87,9 +89,10 @@ minimal server a client can be tested against without booting a guest.
 - **No auth, no permissions model.** `Tauth` is refused; attach always
   succeeds. Open-mode access bits are checked only for read-vs-write.
 - **Single tree, single lock.** The server holds one lock per dispatch;
-  concurrent TCP clients would share fid space, which is fine for tests
-  but is not a per-connection server. A real deployment needs
-  per-connection fid tables.
+  TCP connections run on one thread each (an idle client no longer blocks
+  later clients), but concurrent TCP clients still share one fid table,
+  which is fine for tests but is not a per-connection server. A real
+  deployment needs per-connection fid tables.
 - `iounit` is reported as 0 ("server decides" / unlimited within msize);
   clients must honour `msize` instead.
 - `LoopbackClient.read_all` defaults to at most `MAX_READ_BYTES` (1 MiB)
@@ -110,7 +113,7 @@ error mapping is specified separately in
 
 ## Evidence
 
-`timeout 60 python3 -I -B tools/test-a2-9p2000.py` → `Ran 42 tests ... OK`;
+`timeout 60 python3 -I -B tools/test-a2-9p2000.py` → `Ran 45 tests ... OK`;
 `python3 -I -B tools/test-9p2000-host-protocol.py` → `Ran 13 tests ... OK`;
 `python3 -I -B tools/test-a2_9p.py` → `Ran 19 tests ... OK`.
 Trusted, not exercised: conformance against a real Plan 9 / u9fs /
