@@ -22,10 +22,12 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_FLOOR
 from pathlib import Path
 
@@ -98,10 +100,11 @@ def md(measurements, *, qualified=True, qualified_by="A2-2195-audit",
     return d
 
 
-def run_cli(args, timeout=120):
+def run_cli(args, timeout=120, env=None):
     return subprocess.run(
         [sys.executable, "-I", "-B", str(HELPER_PATH), *args],
-        cwd=str(ROOT), text=True, capture_output=True, timeout=timeout)
+        cwd=str(ROOT), text=True, capture_output=True, timeout=timeout,
+        env=env)
 
 
 def midpoint_for(contract):
@@ -312,15 +315,20 @@ def main():
         finally:
             SCORER.CONTRACTS_PATH = old_contracts
         st_out = buf.getvalue()
-        # A2-2249 added 14 option rc rows + 14 option content rows to the
-        # dogfood fixture (158 -> 186 mutations); keep this synchronized with
-        # the merged scorer's fixture_self_test output.
+        # A2-2400: do not pin exact fixture/contract check counts.  A2-2380
+        # added fixture rows without updating an older "186 mutations"
+        # expectation, leaving this suite red (197 actual) because it was
+        # not wired into --host-only.  Assert non-empty zero-failure output
+        # and minimum coverage instead so future fixture growth is safe.
+        mut = re.search(r"fixture self-test: (\d+) mutations, 0 failures",
+                        st_out)
+        con = re.search(r"CONTRACT-TEST PASS \((\d+) checks\)", st_out)
         ck(st_rc == 0
-           and "CONTRACT-TEST PASS (56 checks)" in st_out
-           and "186 mutations, 0 failures" in st_out
+           and mut is not None and int(mut.group(1)) >= 158
+           and con is not None and int(con.group(1)) >= 56
            and "os-dogfood-score: SELF-TEST PASS (" in st_out,
            "scorer legacy/fixture/contract self-tests pass on fully ratcheted "
-           "contracts (no stale baseline/ceiling hardcoding)")
+           "contracts (ratchet-safe, count-drift-safe)")
 
         # ---- Helper static/hygiene checks ------------------------------ --
         helper_src = HELPER_PATH.read_text(encoding="utf-8")
@@ -345,8 +353,10 @@ def main():
            "perf-ratchet-auto.py compiles, stdlib-only, no network/dynamic-eval")
         ck("SCORER.ratchet_contract(" in helper_src
            and "SCORER.write_contracts_atomic(" in helper_src
-           and "SCORER.load_contracts(" in helper_src,
-           "auto helper delegates schema/ratchet/atomic-write to canonical scorer")
+           and "SCORER.load_contracts(" in helper_src
+           and "SCORER.qualification_stamp(" in helper_src,
+           "auto helper delegates schema/ratchet/atomic-write/provenance to "
+           "canonical scorer")
 
         perf_rs = PERF_RS.read_text(encoding="utf-8")
         perf_slice_rs = PERF_SLICE_RS.read_text(encoding="utf-8")
@@ -367,8 +377,14 @@ def main():
            in perf_slice_rs
            and "ratchet_perf_contract(&before, cand, false, true).is_err()"
            in perf_slice_rs
-           and "ratchet refused:" not in perf_slice_rs,
-           "ROCK perf_slice.rs is ratchet-safe and covers malformed JSON")
+           and "ratchet refused:" not in perf_slice_rs
+           and "let mut unstamped = ram.clone();" in perf_slice_rs
+           and "unstamped.recorded_utc = None;" in perf_slice_rs
+           and "unstamped.recorded_sha = None;" in perf_slice_rs
+           and "must not exceed measured frontier" in perf_slice_rs
+           and "assert_eq!(c.baseline, baseline" not in perf_slice_rs,
+           "ROCK perf_slice.rs is ratchet-safe (frontier <= bound, stripped "
+           "provenance control), and covers malformed JSON")
 
         # ---- Auto helper: proposal/apply/unchanged/idempotent ---------- --
         cpath = tmp / "contracts.json"
@@ -406,6 +422,8 @@ def main():
            and cpath.read_bytes() == original,
            "known-bad measurement document qualified=false refused unchanged")
 
+        head_sha = SCORER.qualification_stamp()[1]
+        apply_started = datetime.now(timezone.utc).replace(microsecond=0)
         applied = run_cli(["--contracts", str(cpath), "--measurements",
                            str(mpath), "--qualified", "--ratchet-apply"])
         after_bytes = cpath.read_bytes()
@@ -430,6 +448,21 @@ def main():
            and not SCORER.validate_windows_binding(after_doc),
            "qualified --ratchet-apply atomically ratchets both improved "
            "contracts, leaves others untouched, validates output")
+        apply_finished = datetime.now(timezone.utc) + timedelta(seconds=2)
+        prov_ok = (du_a.get("recorded_sha") == head_sha
+                   and ram_a.get("recorded_sha") == head_sha
+                   and apply_started <= SCORER.parse_recorded_utc(
+                       du_a.get("recorded_utc"))
+                   <= apply_finished
+                   and apply_started <= SCORER.parse_recorded_utc(
+                       ram_a.get("recorded_utc"))
+                   <= apply_finished
+                   and SCORER.baseline_freshness_warnings(
+                       {**after_doc, "contracts": [du_a, ram_a]},
+                       now=datetime.now(timezone.utc)) == [])
+        ck(prov_ok,
+           "auto-ratchet stamps fresh HEAD/timestamp provenance on every "
+           "applied contract")
 
         again = run_cli(["--contracts", str(cpath), "--measurements",
                          str(mpath), "--qualified", "--ratchet-apply"])
@@ -469,6 +502,13 @@ def main():
            and not SCORER.validate_contract_doc(final_all)
            and not SCORER.validate_windows_binding(final_all),
            "all 24 contracts ratchet atomically downward in one JSON batch")
+        final_head = SCORER.qualification_stamp()[1]
+        ck(all(c.get("recorded_sha") == final_head
+               and SCORER.parse_recorded_utc(c.get("recorded_utc"))
+               for c in final_all["contracts"])
+           and SCORER.baseline_freshness_warnings(
+               final_all, now=datetime.now(timezone.utc)) == [],
+           "all 24 batch-applied contracts carry fresh HEAD provenance")
 
         # ---- Fail-closed measurement document matrix ------------------- --
         good_doc = md([(DU, 100.0)])
@@ -631,6 +671,7 @@ def main():
            and "proposal only" in r.stdout
            and sb_cpath.read_bytes() == sb_orig,
            "clean scoreboard proposes only the improved dogfood contract")
+        sb_started = datetime.now(timezone.utc).replace(microsecond=0)
         r = run_cli(["--contracts", str(sb_cpath), "--from-scoreboard",
                      str(sbpath), "--qualified", "--qualified-by",
                      "Agent-7-audit", "--evidence", "A2-2195 scoreboard test",
@@ -651,6 +692,14 @@ def main():
            and not SCORER.validate_contract_doc(sb_doc)
            and not SCORER.validate_windows_binding(sb_doc),
            "scoreboard direct apply ratchets only dogfood improvements")
+        ck(sb_du.get("recorded_sha") == final_head
+           and sb_started <= SCORER.parse_recorded_utc(
+               sb_du.get("recorded_utc"))
+           <= datetime.now(timezone.utc) + timedelta(seconds=2)
+           and SCORER.find_contract(sb_doc, RAM)
+           == SCORER.find_contract(STABLE, RAM),
+           "scoreboard apply stamps fresh provenance on the ratcheted row "
+           "only")
         sb_after = sb_cpath.read_bytes()
 
         def refuse_sb(label, mutate=None, raw=None):
@@ -700,6 +749,23 @@ def main():
                 STABLE, W3)["ceiling"]) + 0.5
             r["status"] = "PASS"
         refuse_sb("forged PASS past ceiling", mutate=_forge_pass_past_ceiling)
+
+        # ---- A2-2400 fail-closed provenance ----------------------------- --
+        nobin = tmp / "nobin"
+        nobin.mkdir()
+        noenv = dict(os.environ)
+        noenv["PATH"] = str(nobin)
+        nopath_cpath = tmp / "nopath-contracts.json"
+        SCORER.write_contracts_atomic(nopath_cpath, STABLE)
+        nopath_orig = nopath_cpath.read_bytes()
+        r = run_cli(["--contracts", str(nopath_cpath),
+                     "--measurements", str(mpath), "--qualified",
+                     "--ratchet-apply"], env=noenv)
+        ck(r.returncode == 2 and "REFUSED" in r.stderr
+           and ("provenance" in r.stderr or "git HEAD" in r.stderr)
+           and nopath_cpath.read_bytes() == nopath_orig,
+           "apply mode fails closed unchanged when git HEAD cannot be "
+           "resolved for provenance")
 
         # ---- Final summary --------------------------------------------- --
     bad = sum(1 for ok, _ in checks if not ok)

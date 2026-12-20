@@ -101,7 +101,13 @@ fn perf_contracts_three_values_and_ratchet() {
             .expect("frontier contract")
             .unwrap_or_else(|| panic!("len {len} must have a contract"));
         assert_eq!(c.name, format!("rock:perf-copyin-ram-{len}"));
-        assert_eq!(c.baseline, baseline, "len {len} measured frontier baseline");
+        // A2-2400: the measured frontier is a downward-only ceiling; a
+        // qualified ratchet may lower the baseline, never raise it.  Pin
+        // only the upper bound so future qualified ratchets keep this test
+        // meaningful instead of failing on an exact stale baseline.
+        assert!(c.baseline <= baseline,
+                "len {len} baseline {} must not exceed measured frontier {}",
+                c.baseline, baseline);
         assert!(c.objective < c.baseline && c.baseline < c.ceiling);
         assert!(c.tolerance_pct <= 10.0,
                 "len {len} respects the shipped 10% max tolerance cap (A2-2339)");
@@ -152,8 +158,15 @@ fn perf_contracts_three_values_and_ratchet() {
     assert!(baseline_freshness_warnings(
         std::slice::from_ref(&stamped), 180.0, "2026-12-20T00:00:00Z",
         Some(&"b".repeat(40))).iter().any(|w| w.contains("!= head sha")));
+    // A2-2400: shipped contracts are stamped since A2-2376, so strip the
+    // provenance from a copy to exercise the missing-provenance warning
+    // instead of assuming the live anchor is unstamped (that stale
+    // assumption made this test fail once provenance landed).
+    let mut unstamped = ram.clone();
+    unstamped.recorded_utc = None;
+    unstamped.recorded_sha = None;
     assert!(baseline_freshness_warnings(
-        std::slice::from_ref(&ram), 180.0, "2026-12-20T00:00:00Z", None)
+        std::slice::from_ref(&unstamped), 180.0, "2026-12-20T00:00:00Z", None)
         .iter().any(|w| w.contains("no recorded_utc/recorded_sha")));
     assert!(stamp_contract_provenance(&ram, "2026-13-01T00:00:00Z", &"a".repeat(40)).is_err());
     assert!(stamp_contract_provenance(&ram, "2026-12-01T00:00:00Z", "deadbeef").is_err());

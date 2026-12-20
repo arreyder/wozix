@@ -14,10 +14,12 @@ import copy
 import importlib.util
 import io
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,9 +41,9 @@ def load_module(name, path):
     return mod
 
 
-def run(cmd, timeout=30):
+def run(cmd, timeout=30, env=None):
     return subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, env=env)
 
 
 def main():
@@ -228,6 +230,8 @@ def main():
            and cpath.read_bytes() == original,
            "CLI known-bad ratchet --ratchet-apply without --qualified refused")
 
+        head_sha = scorer.qualification_stamp()[1]
+        apply_started = datetime.now(timezone.utc).replace(microsecond=0)
         r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
                  str(cpath), "--ratchet", "du /bin", "--measured", "100",
                  "--qualified", "--ratchet-apply", "--evidence", "host-selftest"])
@@ -240,6 +244,14 @@ def main():
            and du_new["objective"] == 75.0
            and "qualified ratchet: host-selftest" in du_new["source"],
            "CLI ratchet persisted lower baseline/ceiling with objective fixed")
+        apply_finished = datetime.now(timezone.utc) + timedelta(seconds=2)
+        ck(du_new.get("recorded_sha") == head_sha
+           and apply_started <= scorer.parse_recorded_utc(
+               du_new.get("recorded_utc")) <= apply_finished
+           and scorer.baseline_freshness_warnings(
+               {"contracts": [du_new]},
+               now=datetime.now(timezone.utc)) == [],
+           "CLI applied ratchet stamps fresh HEAD/timestamp provenance")
         after_apply = cpath.read_bytes()
         r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
                  str(cpath), "--ratchet", "du /bin", "--measured", "110.0",
@@ -268,14 +280,36 @@ def main():
         rock_mutated = scorer.load_contracts(rpath)
         ram_new = scorer.find_contract(rock_mutated, "rock:perf-copyin-ram-600")
         ck(ram_new["baseline"] == 8000 and ram_new["ceiling"] == 8656
-           and ram_new["objective"] == 7800,
-           "ROCK ratchet preserves objective and validates new ceiling")
+           and ram_new["objective"] == 7800
+           and ram_new.get("recorded_sha") == head_sha
+           and scorer.parse_recorded_utc(ram_new.get("recorded_utc")),
+           "ROCK ratchet preserves objective, stamps provenance, validates "
+           "new ceiling")
         rock_after = rpath.read_bytes()
         r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
                  str(rpath), "--ratchet", "rock:perf-copyin-ram-600",
                  "--measured", "9000", "--qualified", "--ratchet-apply"])
         ck(r.returncode == 2 and rpath.read_bytes() == rock_after,
            "ROCK regression measurement refused without touching repo file")
+
+        # A2-2400: apply mode fails closed when git HEAD cannot be resolved
+        # for fresh provenance, rather than writing a half-stamped contract.
+        nobin = tdir / "nobin"
+        nobin.mkdir()
+        noenv = dict(os.environ)
+        noenv["PATH"] = str(nobin)
+        nopath = tdir / "nopath.json"
+        nopath.write_text(json.dumps(base_doc, indent=2) + "\n",
+                          encoding="utf-8")
+        nopath_orig = nopath.read_bytes()
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(nopath), "--ratchet", "du /bin", "--measured", "100",
+                 "--qualified", "--ratchet-apply"], env=noenv)
+        ck(r.returncode == 2 and "REFUSED" in r.stderr
+           and "provenance" in r.stderr
+           and nopath.read_bytes() == nopath_orig,
+           "CLI --ratchet-apply fails closed unchanged when git HEAD "
+           "provenance is unavailable")
 
         # Known-bad document rejected through the CLI contract checker.
         bad_path = tdir / "bad.json"
