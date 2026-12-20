@@ -58,9 +58,17 @@ case-insensitive and at most 15 characters per component, 64 per path
 (`/tmp/PD` after `mkdir("/tmp/pd")`), exactly what maux's `pwd` prints.
 `getcwd(NULL, n)` allocates (the glibc extension).
 
-**stat/lstat** = GET_FILE_INFO, plus OPEN + GET_EOF + CLOSE for the byte
-size of a *file* (GET_FILE_INFO has none), so stat briefly uses one of
-the process's 8 fds. A *subdirectory* needs no open: its `st_size` is
+**stat/lstat** = one GET_FILE_INFO. stat asks with 11 parameters, not
+ProDOS's 10 (A2-2465): the direct kernel then puts a *file*'s EOF where
+the create date and time go (+14..+16, with $FF at +17, an hour no ProDOS
+time has; its create date is always the mod date, so `st_ctime` =
+`st_mtime` loses nothing), and stat issues no OPEN + GET_EOF + CLOSE.
+`ls -l /bin` (216 files) does 216 fewer GET_EOFs and 216 fewer OPEN/CLOSE
+pairs, 100.85 M -> 84.38 M cycles. Where the answer has no EOF (tmpfs
+`/tmp`, a `/dev` device, an older kernel, ProDOS) stat falls back to OPEN +
+GET_EOF + CLOSE for the byte size, briefly using one of the process's 8
+fds. The 18-byte list and every legacy 10-parameter caller are
+unchanged. A *subdirectory* needs no open: its `st_size` is
 GET_FILE_INFO's block count (the Minix inode size rounded up to 512-byte
 blocks) and `st_blocks` is that count (A2-2119; a volume directory's
 `st_size` stays 0). That is not the number the legacy ProDOS
@@ -72,7 +80,7 @@ shows fewer bytes for a directory than before A2-2119 while `du`
 read/write bits from the ProDOS access byte (0444 / 0222, no owner/group
 distinction); 0111 for BIN and SYS files (maux's `test -x` rule).
 `st_mtime` from the ProDOS date (minute resolution, local time, no zone,
-years 40-99 = 19xx); `st_atime` = `st_mtime`; `st_ctime` = creation time.
+years 40-99 = 19xx); `st_atime` = `st_mtime`; `st_ctime` = creation time (= `st_mtime` on the direct kernel).
 `st_uid`/`st_gid` 0, `st_nlink` 1, `st_ino` 0. lstat = stat (no links).
 
 **fstat** uses maux's FDSTAT: tty/device S_IFCHR, pipe S_IFIFO, block
