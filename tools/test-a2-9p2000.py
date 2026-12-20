@@ -418,6 +418,27 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.srv.read_file("hello.txt"), b"hello")
         self.assertEqual(self.c.stat(1).mode & 0o777, 0o600)
 
+    def test_wstat_extend_zero_fills_and_caps(self):
+        self.c.walk(0, 1, ["hello.txt"])
+        st = self.c.stat(1); st.length = 16; st.mode = 0xFFFFFFFF
+        self.c.wstat(1, st)
+        self.assertEqual(self.srv.read_file("hello.txt"),
+                         b"hello 9p2000\n\x00\x00\x00")
+        # Extending past MAX_FILE_SIZE fails closed and changes nothing.
+        st = self.c.stat(1); st.length = p9.MAX_FILE_SIZE + 1
+        st.mode = 0xFFFFFFFF
+        with self.assertRaises(p9.NinePError):
+            self.c.wstat(1, st)
+        self.assertEqual(len(self.srv.read_file("hello.txt")), 16)
+
+    def test_client_flush_roundtrip_and_notag_rejected(self):
+        self.c.flush(42)
+        self.c.flush(0)
+        with self.assertRaises(p9.ProtocolError):
+            self.c.flush(p9.NOTAG)
+        with self.assertRaises(p9.ProtocolError):
+            self.c.flush(0x10000)
+
     def test_open_dir_for_write_rejected(self):
         self.c.walk(0, 1, ["dir"])
         with self.assertRaises(p9.NinePError):
@@ -608,6 +629,25 @@ class TcpLoopbackTests(unittest.TestCase):
             p9.serve_tcp_loopback(p9.InMemoryServer(), host="8.8.8.8")
         with self.assertRaises(ValueError):
             p9.tcp_transport("203.0.113.1", 564)
+
+    def test_tcp_idle_first_client_does_not_block_second(self):
+        # An idle first connection must not wedge later clients until
+        # its recv timeout; each connection runs on its own thread.
+        srv = p9.InMemoryServer(); srv.add_file("f", b"second!")
+        thread, port, stop = p9.serve_tcp_loopback(srv)
+        try:
+            with socket.create_connection(("127.0.0.1", port),
+                                          timeout=5) as idle:
+                transport = p9.tcp_transport("127.0.0.1", port)
+                try:
+                    c = p9.LoopbackClient(transport=transport)
+                    c.version(); c.attach(0); c.walk(0, 1, ["f"])
+                    c.open(1)
+                    self.assertEqual(c.read_all(1), b"second!")
+                finally:
+                    transport.sock.close()
+        finally:
+            stop.set(); thread.join(timeout=5)
 
     def test_tcp_transport_rejects_bad_reply_size(self):
         # A peer advertising an oversize (or undersize) reply size is

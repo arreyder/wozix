@@ -434,6 +434,9 @@ class CliAndWiringTests(unittest.TestCase):
             nested = self.run_script(script, "--json", "--path", "dir/a.txt")
             self.assertEqual(nested.returncode, 0, script)
             self.assertEqual(json.loads(nested.stdout.decode())["read"], "AAA")
+            equals = self.run_script(script, "--json", "--path=dir/a.txt")
+            self.assertEqual(equals.returncode, 0, script)
+            self.assertEqual(json.loads(equals.stdout.decode())["read"], "AAA")
             for args, code, needle, etype in (
                 (("--json", "--path", "missing.txt"), 1,
                  "missing.txt", "NinePError"),
@@ -505,7 +508,7 @@ class CliAndWiringTests(unittest.TestCase):
             TOOLS, "..", "docs", "architecture", "a2-9p.md"))
         for needle in ("A2-2335", "MAX_READ_BYTES", "pack_stat",
                        "tools/test-9p2000-host-protocol.py",
-                       "42 tests"):
+                       "45 tests"):
             self.assertIn(needle, codec_doc)
         for needle in ("A2-2335", "MAX_READ_BYTES",
                        "tools/test-9p2000-host-protocol.py", "19 tests"):

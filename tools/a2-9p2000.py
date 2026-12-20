@@ -684,11 +684,15 @@ class InMemoryServer:
             return encode_message("Rstat", m.tag, stat=fo.node.stat())
         if t == "Twstat":
             fo = self._fid(f["fid"]); st = f["stat"]
-            # Only length (truncate) and mode are honoured; rest ignored.
+            # Only length (truncate/extend) and mode are honoured; rest ignored.
             if st.length != 0xFFFFFFFFFFFFFFFF and not fo.node.is_dir:
+                if st.length > MAX_FILE_SIZE:
+                    raise NinePError("file too large")
                 cur = fo.node.data
                 if st.length < len(cur):
                     del cur[st.length:]
+                elif st.length > len(cur):
+                    cur.extend(b"\x00" * (st.length - len(cur)))
                 fo.node.data = cur
             if st.mode != 0xFFFFFFFF:
                 fo.node.mode = ((st.mode & 0o7777)
@@ -939,6 +943,13 @@ class LoopbackClient:
     def wstat(self, fid: int, stat: Stat) -> None:
         self._call("Twstat", fid=fid, stat=stat)
 
+    def flush(self, oldtag: int) -> None:
+        # NOTAG names no in-flight request, so flushing it is meaningless;
+        # the strict facade (a2_9p) enforces the same 0..0xFFFE rule.
+        if oldtag == NOTAG:
+            raise ProtocolError("Tflush oldtag must not be NOTAG")
+        self._call("Tflush", oldtag=oldtag)
+
 
 def _read_exact(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
@@ -994,6 +1005,29 @@ def serve_tcp_loopback(server: InMemoryServer, host: str = "127.0.0.1",
         raise
     stop = ready if ready is not None else threading.Event()
 
+    def handle_conn(conn):
+        # One thread per connection: an idle or slow client must not
+        # block later loopback clients until its 5 s recv timeout.
+        # Dispatch still serializes on the server lock and all
+        # connections share one fid table (see module docs).
+        with conn:
+            conn.settimeout(5)
+            try:
+                while not stop.is_set():
+                    try:
+                        hdr = _read_exact(conn, 4)
+                    except (ConnectionError, socket.timeout, OSError):
+                        break
+                    (size,) = struct.unpack("<I", hdr)
+                    if size < 7 or size > MAX_MSG:
+                        break
+                    raw = hdr + _read_exact(conn, size - 4)
+                    reply = server.handle(raw)
+                    if reply is not None:
+                        conn.sendall(reply)
+            except OSError:
+                pass
+
     def run():
         while not stop.is_set():
             try:
@@ -1002,23 +1036,8 @@ def serve_tcp_loopback(server: InMemoryServer, host: str = "127.0.0.1",
                 continue
             except OSError:
                 break
-            with conn:
-                conn.settimeout(5)
-                try:
-                    while not stop.is_set():
-                        try:
-                            hdr = _read_exact(conn, 4)
-                        except (ConnectionError, socket.timeout, OSError):
-                            break
-                        (size,) = struct.unpack("<I", hdr)
-                        if size < 7 or size > MAX_MSG:
-                            break
-                        raw = hdr + _read_exact(conn, size - 4)
-                        reply = server.handle(raw)
-                        if reply is not None:
-                            conn.sendall(reply)
-                except OSError:
-                    pass
+            threading.Thread(target=handle_conn, args=(conn,),
+                             daemon=True).start()
         srv.close()
 
     t = threading.Thread(target=run, daemon=True)
@@ -1075,6 +1094,8 @@ def main(argv=None) -> int:
         elif arg == "--path" and i + 1 < len(args):
             path = args[i + 1]
             i += 1
+        elif arg.startswith("--path="):
+            path = arg[len("--path="):]
         else:
             rest.append(arg)
         i += 1

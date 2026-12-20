@@ -224,6 +224,8 @@ def main(argv=None) -> int:
         elif arg == "--path" and i + 1 < len(args):
             path = args[i + 1]
             i += 1
+        elif arg.startswith("--path="):
+            path = arg[len("--path="):]
         else:
             rest.append(arg)
         i += 1
