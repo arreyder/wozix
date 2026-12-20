@@ -168,6 +168,8 @@ echo "== host-scripts: mbplayd host reference (A2-2160) =="
 python3 -I -B "$REPO_ROOT/tools/test-mbplayd.py"
 echo "== host-scripts: a2hid CH9329 host reference (A2-2164) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2hid.py"
+echo "== host-scripts: bench-a SSHv2 Stage-1 gateway wire oracle (A2-2171) =="
+python3 -I -B "$REPO_ROOT/tools/test-bench-a-ssh-gateway.py"
 echo "== host-scripts: Minix userland pack (A2-697) =="
 bash scripts/test-maux-minix-userland.sh --stage-only
 echo "== host-scripts: Unix QoL pack (A2-1070) =="
