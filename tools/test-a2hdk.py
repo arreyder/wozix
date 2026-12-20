@@ -220,6 +220,110 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(a2hdk.SchemaError, "cannot parse"):
                 a2hdk.load_schema(bad)
 
+    def test_unknown_keys_rejected_at_each_level(self):
+        cases = []
+        doc = good_doc()
+        doc["extra"] = 1
+        cases.append((doc, "schema"))
+        doc = good_doc()
+        doc["device"]["extra"] = 1
+        cases.append((doc, "device"))
+        doc = good_doc()
+        doc["window"]["extra"] = 1
+        cases.append((doc, "window"))
+        doc = good_doc()
+        doc["registers"][0]["extra"] = 1
+        cases.append((doc, "ID"))
+        doc = good_doc()
+        doc["registers"][1]["fields"][0]["extra"] = 1
+        cases.append((doc, "CTRL.fields[0]"))
+        for doc, context in cases:
+            with self.assertRaises(a2hdk.SchemaError) as caught:
+                a2hdk.parse_schema(doc)
+            self.assertIn(context, str(caught.exception))
+            self.assertIn("unknown key", str(caught.exception))
+
+    def test_model_type_and_text_validation(self):
+        for bad in (None, 0, False, [], {}):
+            doc = good_doc()
+            doc["device"]["model"] = bad
+            with self.assertRaisesRegex(a2hdk.SchemaError, "device.model"):
+                a2hdk.parse_schema(doc)
+        doc = good_doc()
+        doc["device"]["model"] = "a\nb"
+        with self.assertRaisesRegex(a2hdk.SchemaError, "control characters"):
+            a2hdk.parse_schema(doc)
+        doc = good_doc()
+        del doc["device"]["model"]
+        self.assertEqual(a2hdk.parse_schema(doc).model, "")
+        doc = good_doc()
+        doc["device"]["model"] = ""
+        self.assertEqual(a2hdk.parse_schema(doc).model, "")
+
+    def test_title_and_description_control_validation(self):
+        for bad in ("bad\nline", "bad\x00title", "close */ comment", "   "):
+            doc = good_doc()
+            doc["device"]["title"] = bad
+            with self.assertRaisesRegex(a2hdk.SchemaError, "device.title"):
+                a2hdk.parse_schema(doc)
+        for bad in ("bad\nline", "bad\x00desc"):
+            doc = good_doc()
+            doc["registers"][0]["desc"] = bad
+            with self.assertRaisesRegex(a2hdk.SchemaError, "ID.desc"):
+                a2hdk.parse_schema(doc)
+        doc = good_doc()
+        doc["registers"][0]["desc"] = ""
+        self.assertEqual(a2hdk.parse_schema(doc).registers[0].desc, "")
+
+    def test_side_effect_lists_must_be_nonempty_unique_and_safe(self):
+        for bad in ([], ["start", "start"], ["bad name"], ["bad|name"],
+                    ["x*/y"], ["1start"]):
+            doc = good_doc()
+            doc["registers"][2]["side_effects"] = {"write": bad}
+            with self.assertRaisesRegex(a2hdk.SchemaError, "side_effects.write"):
+                a2hdk.parse_schema(doc)
+        doc = good_doc()
+        doc["registers"][2]["side_effects"] = {"write": ["start", "clear_irq"]}
+        self.assertEqual(a2hdk.parse_schema(doc).registers[2].side_effects["write"],
+                         ("start", "clear_irq"))
+
+    def test_explicit_null_fields_and_side_effects_rejected(self):
+        doc = good_doc()
+        doc["registers"][1]["fields"] = None
+        with self.assertRaisesRegex(a2hdk.SchemaError, "CTRL.fields"):
+            a2hdk.parse_schema(doc)
+        doc = good_doc()
+        doc["registers"][2]["side_effects"] = None
+        with self.assertRaisesRegex(a2hdk.SchemaError, "STROBE.side_effects"):
+            a2hdk.parse_schema(doc)
+        doc = good_doc()
+        doc["window"]["slot"] = None
+        self.assertIsNone(a2hdk.parse_schema(doc).window.slot)
+
+    def test_malformed_integer_strings_rejected(self):
+        for bad in ("$", "0x", "$1_0", "0x1_0", "+1", "-1", "$+1",
+                    "0x+1", "1 2", ""):
+            doc = good_doc()
+            doc["registers"][0]["reset"] = bad
+            with self.assertRaisesRegex(a2hdk.SchemaError, "not an integer"):
+                a2hdk.parse_schema(doc)
+
+    def test_load_schema_rejects_bad_paths_duplicate_keys_and_utf8(self):
+        for bad in (None, 123, b"/tmp/a2hdk.json"):
+            with self.assertRaisesRegex(a2hdk.SchemaError, "cannot read"):
+                a2hdk.load_schema(bad)
+        with tempfile.TemporaryDirectory() as td:
+            dup = Path(td) / "dup.json"
+            dup.write_text('{"schema":"a2hdk-device/1","schema":"a2hdk-device/1"}',
+                           encoding="utf-8")
+            with self.assertRaisesRegex(a2hdk.SchemaError,
+                                        "cannot parse .*duplicate key"):
+                a2hdk.load_schema(dup)
+            binary = Path(td) / "binary.json"
+            binary.write_bytes(b"\xff\xfe")
+            with self.assertRaisesRegex(a2hdk.SchemaError, "cannot read"):
+                a2hdk.load_schema(binary)
+
 
 class EmitTests(unittest.TestCase):
     def setUp(self):
@@ -379,6 +483,69 @@ class CliTests(unittest.TestCase):
         proc = self.run_cli("--schema", EXAMPLE, "--emit", "bogus")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("invalid choice", proc.stderr)
+
+    def test_cli_json_check_summary_and_errors(self):
+        proc = self.run_cli("--json", "--schema", EXAMPLE, "--check")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        summary = json.loads(proc.stdout)
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["schema"], "a2hdk-device/1")
+        self.assertEqual(summary["device"]["name"], "sb-test")
+        self.assertEqual(summary["window"],
+                         {"base": "0xC080", "span": 16, "slot": 4})
+        self.assertEqual([r["name"] for r in summary["registers"]],
+                         ["ID", "CTRL", "STROBE", "TICKS"])
+        self.assertIsNone(summary["registers"][2]["reset"])
+        proc = self.run_cli("--json", "--schema", "/nonexistent/a2hdk.json")
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("cannot read", json.loads(proc.stderr)["error"])
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            proc = self.run_cli("--json", "--schema", str(bad))
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("cannot parse", json.loads(proc.stderr)["error"])
+
+    def test_cli_json_emit_and_emit_all(self):
+        proc = self.run_cli("--json", "--schema", EXAMPLE, "--emit", "c")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["status"], "ok")
+        self.assertEqual(doc["format"], "c")
+        self.assertEqual(doc["filename"], "a2hdk-sb-test.h")
+        self.assertEqual(doc["content"],
+                         a2hdk.emit_c(a2hdk.load_schema(EXAMPLE)))
+        proc = self.run_cli("--json", "--schema", EXAMPLE, "--emit", "cases")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["filename"],
+                         "a2hdk-sb-test.cases.json")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "gen"
+            proc = self.run_cli("--json", "--schema", EXAMPLE,
+                                "--emit-all", str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            doc = json.loads(proc.stdout)
+            self.assertEqual(doc["status"], "ok")
+            self.assertEqual(doc["directory"], str(out))
+            self.assertEqual(doc["files"], ["a2hdk-sb-test.cases.json",
+                                            "a2hdk-sb-test.h",
+                                            "a2hdk-sb-test.inc",
+                                            "a2hdk-sb-test.md"])
+            for name in doc["files"]:
+                self.assertTrue((out / name).is_file())
+
+    def test_cli_json_emit_all_write_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            blocked = Path(td) / "blocked"
+            blocked.write_text("not a directory", encoding="utf-8")
+            proc = self.run_cli("--json", "--schema", EXAMPLE,
+                                "--emit-all", str(blocked))
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("cannot write", json.loads(proc.stderr)["error"])
 
 
 if __name__ == "__main__":

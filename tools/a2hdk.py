@@ -43,6 +43,7 @@ MAX_WINDOW_SPAN = 256
 
 _NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _DEVICE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+_EFFECT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 
 
 class SchemaError(ValueError):
@@ -57,17 +58,18 @@ def _parse_int(value: Any, what: str) -> int:
         return value
     if isinstance(value, str):
         text = value.strip()
-        try:
-            if text.startswith("$"):
-                return int(text[1:], 16)
-            if text.lower().startswith("0x"):
-                return int(text, 16)
-            if re.match(r"^[0-9]+$", text):
-                return int(text, 10)
-            if re.match(r"^[0-9A-Fa-f]+$", text):
-                return int(text, 16)
-        except ValueError:
-            pass
+        if text.startswith("$"):
+            digits = text[1:]
+            if re.match(r"^[0-9A-Fa-f]+$", digits):
+                return int(digits, 16)
+        elif text.lower().startswith("0x"):
+            digits = text[2:]
+            if re.match(r"^[0-9A-Fa-f]+$", digits):
+                return int(digits, 16)
+        elif re.match(r"^[0-9]+$", text):
+            return int(text, 10)
+        elif re.match(r"^[0-9A-Fa-f]+$", text):
+            return int(text, 16)
     raise SchemaError("%s: not an integer: %r" % (what, value))
 
 
@@ -84,10 +86,29 @@ def _require_ident(value: Any, what: str, pattern: re.Pattern) -> str:
     return value
 
 
-def _require_str(value: Any, what: str) -> str:
-    if not isinstance(value, str) or not value:
+def _require_keys(obj: dict, allowed: set, what: str) -> None:
+    extra = sorted((key for key in obj if key not in allowed), key=str)
+    if extra:
+        raise SchemaError("%s: unknown key(s): %s" %
+                          (what, ", ".join(repr(key) for key in extra)))
+
+
+def _require_text(value: Any, what: str, allow_empty: bool = False,
+                  comment_safe: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        if allow_empty:
+            raise SchemaError("%s: expected a string" % what)
         raise SchemaError("%s: expected a non-empty string" % what)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise SchemaError("%s: control characters are not allowed" % what)
+    if comment_safe and "*/" in value:
+        raise SchemaError("%s: must not contain '*/'" % what)
     return value
+
+
+def _require_str(value: Any, what: str, comment_safe: bool = False) -> str:
+    return _require_text(value, what, allow_empty=False,
+                         comment_safe=comment_safe)
 
 
 @dataclass(frozen=True)
@@ -185,6 +206,7 @@ def _parse_fields(raw: Any, reg_name: str, width: int) -> tuple:
         what = "%s.fields[%d]" % (reg_name, index)
         if not isinstance(item, dict):
             raise SchemaError("%s: expected an object" % what)
+        _require_keys(item, {"name", "lsb", "width"}, what)
         name = _require_ident(item.get("name"), what + ".name", _NAME_RE)
         if name in seen:
             raise SchemaError("%s: duplicate field name %s" % (reg_name, name))
@@ -214,10 +236,22 @@ def _parse_side_effects(raw: Any, reg_name: str) -> dict:
         if kind not in SIDE_EFFECT_KINDS:
             raise SchemaError("%s.side_effects: unknown kind %r (allowed: %s)" %
                               (reg_name, kind, ", ".join(SIDE_EFFECT_KINDS)))
-        if not isinstance(items, list) or not all(isinstance(i, str) and i for i in items):
-            raise SchemaError("%s.side_effects.%s: expected a list of names" %
+        if (not isinstance(items, list) or not items or
+                not all(isinstance(i, str) and i for i in items)):
+            raise SchemaError("%s.side_effects.%s: expected a non-empty list of names" %
                               (reg_name, kind))
-        effects[kind] = tuple(items)
+        names = []
+        seen = set()
+        for item in items:
+            if not _EFFECT_RE.match(item):
+                raise SchemaError("%s.side_effects.%s: bad effect name: %r" %
+                                  (reg_name, kind, item))
+            if item in seen:
+                raise SchemaError("%s.side_effects.%s: duplicate effect name %s" %
+                                  (reg_name, kind, item))
+            seen.add(item)
+            names.append(item)
+        effects[kind] = tuple(names)
     return effects
 
 
@@ -225,24 +259,29 @@ def parse_schema(doc: Any) -> DeviceDescription:
     """Validate a decoded ``a2hdk-device/1`` object and normalize it."""
     if not isinstance(doc, dict):
         raise SchemaError("schema: expected an object")
+    _require_keys(doc, {"schema", "device", "window", "registers"}, "schema")
     if doc.get("schema") != SCHEMA_ID:
         raise SchemaError("schema: expected %r, got %r" % (SCHEMA_ID, doc.get("schema")))
 
     device = doc.get("device")
     if not isinstance(device, dict):
         raise SchemaError("device: expected an object")
+    _require_keys(device, {"name", "title", "evidence", "model"}, "device")
     name = _require_ident(device.get("name"), "device.name", _DEVICE_RE)
-    title = _require_str(device.get("title"), "device.title")
+    title = _require_str(device.get("title"), "device.title", comment_safe=True)
     evidence = device.get("evidence", "HOST")
     if evidence not in ("HOST", "EMU", "PHYSICAL"):
         raise SchemaError("device.evidence: expected HOST, EMU or PHYSICAL")
     model = device.get("model", "")
-    if model and not isinstance(model, str):
+    if not isinstance(model, str):
         raise SchemaError("device.model: expected a string")
+    if model:
+        model = _require_text(model, "device.model")
 
     raw_window = doc.get("window")
     if not isinstance(raw_window, dict):
         raise SchemaError("window: expected an object")
+    _require_keys(raw_window, {"base", "span", "slot"}, "window")
     base = _require_int(raw_window.get("base"), "window.base", MMIO_LO, MMIO_HI - 1)
     span = _require_int(raw_window.get("span"), "window.span", 1, MAX_WINDOW_SPAN)
     if base + span > MMIO_HI:
@@ -263,6 +302,8 @@ def parse_schema(doc: Any) -> DeviceDescription:
         if not isinstance(item, dict):
             raise SchemaError("%s: expected an object" % what)
         reg_name = _require_ident(item.get("name"), what + ".name", _NAME_RE)
+        _require_keys(item, {"name", "offset", "width", "access", "reset",
+                             "fields", "side_effects", "desc"}, reg_name)
         if reg_name in seen:
             raise SchemaError("registers: duplicate register name %s" % reg_name)
         seen.add(reg_name)
@@ -283,11 +324,16 @@ def parse_schema(doc: Any) -> DeviceDescription:
             reset = None
         else:
             reset = _require_int(raw_reset, reg_name + ".reset", 0, (1 << bits) - 1)
+        if "fields" in item and item["fields"] is None:
+            raise SchemaError("%s.fields: expected a list" % reg_name)
+        if "side_effects" in item and item["side_effects"] is None:
+            raise SchemaError("%s.side_effects: expected an object" % reg_name)
         fields = _parse_fields(item.get("fields"), reg_name, width)
         effects = _parse_side_effects(item.get("side_effects"), reg_name)
         desc = item.get("desc", "")
         if not isinstance(desc, str):
             raise SchemaError("%s.desc: expected a string" % reg_name)
+        desc = _require_text(desc, reg_name + ".desc", allow_empty=True)
         registers.append(Register(name=reg_name, offset=offset, width=width,
                                   access=access, reset=reset, fields=fields,
                                   side_effects=effects, desc=desc))
@@ -302,15 +348,26 @@ def parse_schema(doc: Any) -> DeviceDescription:
                              window=window, registers=tuple(ordered))
 
 
+def _reject_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise SchemaError("duplicate key %r" % key)
+        obj[key] = value
+    return obj
+
+
 def load_schema(path: "str | Path") -> DeviceDescription:
     """Read and validate a device description file."""
     try:
         text = Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError, TypeError, ValueError) as exc:
         raise SchemaError("cannot read %s: %s" % (path, exc)) from exc
     try:
-        doc = json.loads(text)
+        doc = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as exc:
+        raise SchemaError("cannot parse %s: %s" % (path, exc)) from exc
+    except SchemaError as exc:
         raise SchemaError("cannot parse %s: %s" % (path, exc)) from exc
     return parse_schema(doc)
 
@@ -515,6 +572,41 @@ EMITTERS = {
     "cases": emit_cases,
 }
 
+EMIT_FILENAMES = {
+    "c": "a2hdk-%s.h",
+    "asm": "a2hdk-%s.inc",
+    "map": "a2hdk-%s.md",
+    "cases": "a2hdk-%s.cases.json",
+}
+
+
+def _summary(dev: DeviceDescription) -> dict:
+    return {
+        "schema": SCHEMA_ID,
+        "status": "ok",
+        "device": {
+            "name": dev.name,
+            "title": dev.title,
+            "evidence": dev.evidence,
+            "model": dev.model,
+        },
+        "window": {
+            "base": _hex(dev.window.base, 2),
+            "span": dev.window.span,
+            "slot": dev.window.slot,
+        },
+        "registers": [
+            {
+                "name": reg.name,
+                "offset": reg.offset,
+                "width": reg.width,
+                "access": reg.access,
+                "reset": None if reg.reset is None else _hex(reg.reset, reg.width),
+            }
+            for reg in dev.registers_by_offset
+        ],
+    }
+
 
 def emit_all(dev: DeviceDescription) -> dict:
     """Return the four canonical emissions keyed by file name."""
@@ -531,6 +623,8 @@ def main(argv: "list | None" = None) -> int:
         prog="a2hdk", description="HDK device register schema reference (%s)" % SCHEMA_ID)
     parser.add_argument("--schema", required=True, metavar="FILE",
                         help="device description JSON")
+    parser.add_argument("--json", action="store_true",
+                        help="emit machine-readable JSON (summary, emissions, errors)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true",
                       help="validate only (default)")
@@ -539,27 +633,52 @@ def main(argv: "list | None" = None) -> int:
     mode.add_argument("--emit-all", metavar="DIR",
                       help="write the four canonical files into DIR")
     args = parser.parse_args(argv)
+
+    def emit_json(obj):
+        print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
+
+    def fail(message):
+        if args.json:
+            print(json.dumps({"error": message}, sort_keys=True,
+                             separators=(",", ":")), file=sys.stderr)
+        else:
+            print("a2hdk: %s" % message, file=sys.stderr)
+        return 2
+
     try:
         dev = load_schema(args.schema)
     except SchemaError as exc:
-        print("a2hdk: %s" % exc, file=sys.stderr)
-        return 2
+        return fail(str(exc))
     if args.emit:
-        sys.stdout.write(EMITTERS[args.emit](dev))
+        text = EMITTERS[args.emit](dev)
+        if args.json:
+            emit_json({"status": "ok", "schema": SCHEMA_ID,
+                       "device": dev.name, "format": args.emit,
+                       "filename": EMIT_FILENAMES[args.emit] % dev.name,
+                       "content": text})
+        else:
+            sys.stdout.write(text)
         return 0
     if args.emit_all:
         out = Path(args.emit_all)
         try:
             out.mkdir(parents=True, exist_ok=True)
-            for name, text in sorted(emit_all(dev).items()):
+            files = emit_all(dev)
+            for name, text in sorted(files.items()):
                 (out / name).write_text(text, encoding="utf-8")
-        except OSError as exc:
-            print("a2hdk: cannot write %s: %s" % (out, exc), file=sys.stderr)
-            return 2
+        except (OSError, ValueError, TypeError) as exc:
+            return fail("cannot write %s: %s" % (out, exc))
+        if args.json:
+            emit_json({"status": "ok", "schema": SCHEMA_ID,
+                       "device": dev.name, "directory": str(out),
+                       "files": sorted(files)})
         return 0
-    print("a2hdk: %s ok: %d register(s) in $%04X-$%04X, %s" %
-          (dev.name, len(dev.registers), dev.window.base, dev.window.end - 1,
-           dev.evidence))
+    if args.json:
+        emit_json(_summary(dev))
+    else:
+        print("a2hdk: %s ok: %d register(s) in $%04X-$%04X, %s" %
+              (dev.name, len(dev.registers), dev.window.base, dev.window.end - 1,
+               dev.evidence))
     return 0
 
 
