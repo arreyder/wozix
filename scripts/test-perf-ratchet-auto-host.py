@@ -167,12 +167,12 @@ def main():
         ck(not SCORER.validate_contract_doc(DOC)
            and not SCORER.validate_windows_binding(DOC),
            "canonical perf-contracts.json validates (schema + windows/xfail)")
-        ck(len(DOC["contracts"]) == 18
+        ck(len(DOC["contracts"]) == 24
            and sum(1 for c in DOC["contracts"]
                    if c["kind"] == "dogfood-latency") == 16
            and sum(1 for c in DOC["contracts"]
-                   if c["kind"] == "rock-perf-guardrail") == 2,
-           "18 contracts: 16 dogfood latency + 2 ROCK cycle guardrails")
+                   if c["kind"] == "rock-perf-guardrail") == 8,
+           "24 contracts: 16 dogfood latency + 8 ROCK cycle guardrails")
         ck(all(c["ceiling"] == SCORER.compute_ceiling(
             c["baseline"], c["tolerance_pct"], c["unit"])
             and 0 < c["tolerance_pct"] <= DOC["max_tolerance_pct"] <= 25.0
@@ -238,7 +238,7 @@ def main():
                    % (c["name"], good, at_base, at_ceil, above, rc_bad))
                 break
         else:
-            ck(True, "all 18 contracts: objective PASS, baseline/ceiling "
+            ck(True, "all 24 contracts: objective PASS, baseline/ceiling "
                      "unconcealed XFAIL rules, above ceiling/nonzero rc FAIL")
 
         def bad_contract(mutator, name=DU):
@@ -298,7 +298,7 @@ def main():
                and SCORER.find_contract(ratcheted, c["name"])["objective"]
                == SCORER.find_contract(STABLE, c["name"])["objective"]
                for c in STABLE["contracts"]),
-           "all 18 contracts ratchet downward with objectives fixed")
+           "all 24 contracts ratchet downward with objectives fixed")
         rpath = tmp / "ratcheted-contracts.json"
         SCORER.write_contracts_atomic(rpath, ratcheted)
         ck(not SCORER.validate_contract_doc(SCORER.load_contracts(rpath)),
@@ -316,7 +316,7 @@ def main():
         # dogfood fixture (158 -> 186 mutations); keep this synchronized with
         # the merged scorer's fixture_self_test output.
         ck(st_rc == 0
-           and "CONTRACT-TEST PASS (45 checks)" in st_out
+           and "CONTRACT-TEST PASS (56 checks)" in st_out
            and "186 mutations, 0 failures" in st_out
            and "os-dogfood-score: SELF-TEST PASS (" in st_out,
            "scorer legacy/fixture/contract self-tests pass on fully ratcheted "
@@ -437,7 +437,7 @@ def main():
            and cpath.read_bytes() == after_bytes,
            "re-applying already-ratcheted measurements is a byte-noop")
 
-        # ---- All 18 contracts in one batch + deterministic JSON -------- --
+        # ---- All 24 contracts in one batch + deterministic JSON -------- --
         allpath = tmp / "all-contracts.json"
         SCORER.write_contracts_atomic(allpath, STABLE)
         all_before = allpath.read_bytes()
@@ -450,7 +450,7 @@ def main():
                           str(all_mpath), "--qualified", "--json"])
         ck(pjson1.returncode == 0 and pjson1.stdout == pjson2.stdout
            and allpath.read_bytes() == all_before,
-           "18-contract JSON proposal is deterministic and write-free")
+           "24-contract JSON proposal is deterministic and write-free")
         ajson = run_cli(["--contracts", str(allpath), "--measurements",
                          str(all_mpath), "--qualified", "--ratchet-apply",
                          "--json"])
@@ -459,7 +459,7 @@ def main():
         ck(ajson.returncode == 0 and ares["schema"]
            == "a2-perf-ratchet-auto-result/1"
            and ares["applied"] is True and ares["changed"] is True
-           and ares["refused"] is False and len(ares["results"]) == 18
+           and ares["refused"] is False and len(ares["results"]) == 24
            and all(r["status"] == "APPLIED" for r in ares["results"])
            and all(r["new_baseline"] < r["old_baseline"]
                    and r["new_ceiling"] < r["old_ceiling"]
@@ -468,7 +468,7 @@ def main():
                    for r in ares["results"])
            and not SCORER.validate_contract_doc(final_all)
            and not SCORER.validate_windows_binding(final_all),
-           "all 18 contracts ratchet atomically downward in one JSON batch")
+           "all 24 contracts ratchet atomically downward in one JSON batch")
 
         # ---- Fail-closed measurement document matrix ------------------- --
         good_doc = md([(DU, 100.0)])

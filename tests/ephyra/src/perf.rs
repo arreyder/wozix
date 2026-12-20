@@ -15,6 +15,12 @@
 //! rom: 600→11391 (≈19 cyc/B — always the template short loop).
 //! Bounds carry ~8% margin over the worst measured ratio per regime.
 //!
+//! A2-2343: the RAM frontier lengths above plus len=600 (RAM and ROM)
+//! carry three-value contracts in `scripts/perf-contracts.json`
+//! (objective < measured baseline < ceiling, ceiling <= fitted bound).
+//! ROM lengths other than 600 have no measured anchor and stay on the
+//! fitted guardrail alone (see `perf_contract_for_case`).
+//!
 //! A2-1137 `#7` deepening:
 //! * realistic deliberate slowdown control: the mutation calls a
 //!   `PERF_SLOW_NOPS`-iteration delay loop after every 255-byte chunk in
@@ -56,13 +62,148 @@ pub struct PerfContract {
     pub recorded_real_s: Option<f64>,
     #[serde(default)]
     pub recorded_emu_s: Option<f64>,
+    /// A2-2343: optional baseline provenance (`YYYY-MM-DDTHH:MM:SSZ`).
+    #[serde(default)]
+    pub recorded_utc: Option<String>,
+    /// A2-2343: optional qualification commit (40 lower-hex chars).
+    #[serde(default)]
+    pub recorded_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct PerfContractFile {
     schema: String,
     max_tolerance_pct: f64,
+    #[serde(default)]
+    max_baseline_age_days: Option<f64>,
     contracts: Vec<PerfContract>,
+}
+
+/// Default stale-baseline bound when the document omits it (mirrors Python).
+pub const DEFAULT_MAX_BASELINE_AGE_DAYS: f64 = 180.0;
+
+fn valid_recorded_utc(s: &str) -> bool {
+    parse_utc_days(s).is_some()
+}
+
+fn valid_recorded_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Days since civil epoch for a strict `YYYY-MM-DDTHH:MM:SSZ` timestamp
+/// (Howard Hinnant's days_from_civil); None when malformed/out of range.
+pub fn parse_utc_days(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T'
+        || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+        return None;
+    }
+    let num = |lo: usize, hi: usize| -> Option<i64> {
+        s[lo..hi].parse::<i64>().ok()
+    };
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d)
+        || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Reject impossible month days (Feb 30 etc.) via round-trip bound:
+    // days_from_civil is monotonic, so check d within rolled month length.
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let mdays = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30,
+                 31, 31, 30, 31, 30, 31][(mo - 1) as usize];
+    if d > mdays {
+        return None;
+    }
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe - 719468)
+}
+
+/// A2-2343: flag stale/missing baseline provenance (mirrors Python
+/// `baseline_freshness_warnings`).  `now_utc` is injected for tests;
+/// `head_sha` enables sha-drift checks when supplied.
+pub fn baseline_freshness_warnings(
+    contracts: &[PerfContract],
+    max_age_days: f64,
+    now_utc: &str,
+    head_sha: Option<&str>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let now_days = match parse_utc_days(now_utc) {
+        Some(d) => d,
+        None => {
+            warnings.push(format!("now_utc {now_utc} is not YYYY-MM-DDTHH:MM:SSZ"));
+            return warnings;
+        }
+    };
+    if !(max_age_days > 0.0) || max_age_days > 3650.0 {
+        warnings.push(format!("max_baseline_age_days {max_age_days} outside (0, 3650]"));
+    }
+    for c in contracts {
+        match (&c.recorded_utc, &c.recorded_sha) {
+            (None, None) => warnings.push(format!(
+                "{}: no recorded_utc/recorded_sha baseline provenance (freshness unknown)",
+                c.name)),
+            (Some(utc), sha) => {
+                match parse_utc_days(utc) {
+                    Some(days) => {
+                        let age = (now_days - days) as f64;
+                        if age < 0.0 {
+                            warnings.push(format!("{}: recorded_utc {utc} is in the future", c.name));
+                        } else if age > max_age_days {
+                            warnings.push(format!(
+                                "{}: baseline recorded_utc {utc} is stale ({age:.0} days > max {max_age_days:.0} days)",
+                                c.name));
+                        }
+                    }
+                    None => warnings.push(format!(
+                        "{}: recorded_utc {utc} is not YYYY-MM-DDTHH:MM:SSZ", c.name)),
+                }
+                match sha {
+                    Some(s) if valid_recorded_sha(s) => {
+                        if let Some(head) = head_sha {
+                            if s != head {
+                                warnings.push(format!(
+                                    "{}: recorded_sha {s} != head sha {head} (baseline predates current head)",
+                                    c.name));
+                            }
+                        }
+                    }
+                    Some(s) => warnings.push(format!(
+                        "{}: recorded_sha {s} is not a 40-hex commit sha", c.name)),
+                    None => warnings.push(format!(
+                        "{}: recorded_utc present but recorded_sha missing (sha drift unknown)",
+                        c.name)),
+                }
+            }
+            (None, Some(_)) => warnings.push(format!(
+                "{}: recorded_sha present but recorded_utc missing (age unknown)", c.name)),
+        }
+    }
+    warnings
+}
+
+/// Stamp fresh qualification provenance onto a (ratcheted) contract.
+pub fn stamp_contract_provenance(
+    contract: &PerfContract,
+    recorded_utc: &str,
+    recorded_sha: &str,
+) -> Result<PerfContract, String> {
+    if !valid_recorded_utc(recorded_utc) {
+        return Err(format!("recorded_utc {recorded_utc} is not YYYY-MM-DDTHH:MM:SSZ"));
+    }
+    if !valid_recorded_sha(recorded_sha) {
+        return Err(format!("recorded_sha {recorded_sha} is not a 40-hex commit sha"));
+    }
+    let mut updated = contract.clone();
+    updated.recorded_utc = Some(recorded_utc.to_string());
+    updated.recorded_sha = Some(recorded_sha.to_string());
+    Ok(updated)
 }
 
 /// Enforced ceiling = baseline + bounded tolerance (seconds ceil to 0.01,
@@ -107,6 +248,12 @@ pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
         || file.max_tolerance_pct > 25.0
     {
         return Err(format!("perf max_tolerance_pct {} outside (0, 25]", file.max_tolerance_pct));
+    }
+    if let Some(age) = file.max_baseline_age_days {
+        if !age.is_finite() || age <= 0.0 || age > 3650.0 {
+            return Err(format!(
+                "perf max_baseline_age_days {age} outside (0, 3650]"));
+        }
     }
     if file.contracts.is_empty() {
         return Err("perf contract table is empty".into());
@@ -178,6 +325,21 @@ pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
         } else if c.recorded_real_s.is_some() || c.recorded_emu_s.is_some() {
             return Err(format!("perf contract {} recorded baseline requires xfail_issue", c.name));
         }
+        // A2-2343: optional provenance must be well-formed when present.
+        if let Some(utc) = &c.recorded_utc {
+            if !valid_recorded_utc(utc) {
+                return Err(format!(
+                    "perf contract {} recorded_utc {utc} is not YYYY-MM-DDTHH:MM:SSZ",
+                    c.name));
+            }
+        }
+        if let Some(sha) = &c.recorded_sha {
+            if !valid_recorded_sha(sha) {
+                return Err(format!(
+                    "perf contract {} recorded_sha {sha} is not a 40-hex commit sha",
+                    c.name));
+            }
+        }
     }
     Ok(file.contracts)
 }
@@ -187,6 +349,13 @@ pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
 /// baseline is an error rather than a silently skipped perf gate.
 pub fn perf_contracts() -> Result<Vec<PerfContract>, String> {
     parse_perf_contracts(PERF_CONTRACTS_JSON)
+}
+
+/// Document freshness bound (A2-2343), defaulting like the Python scorer.
+pub fn perf_max_baseline_age_days() -> Result<f64, String> {
+    let file: PerfContractFile = serde_json::from_str(PERF_CONTRACTS_JSON)
+        .map_err(|e| format!("perf contracts JSON: {e}"))?;
+    Ok(file.max_baseline_age_days.unwrap_or(DEFAULT_MAX_BASELINE_AGE_DAYS))
 }
 
 pub fn find_perf_contract(name: &str) -> Result<PerfContract, String> {
@@ -252,16 +421,34 @@ pub fn ratchet_perf_contract(
     Ok(Some(updated))
 }
 
-/// Anchor contract for the len=600 adversarial cases; run_perf asserts the
-/// live guardrail bound equals this enforced ceiling so a stale code bound
-/// cannot silently disagree with a ratcheted contract.
+/// Adversarial-case contract lookup (A2-2343: extended beyond len=600).
+///
+/// RAM cases at the measured frontier lengths 0/1/25/100/255/256/600 map
+/// to their three-value contracts (objective, qualified measured
+/// baseline, enforced ceiling); run_perf asserts the contract ceiling
+/// never exceeds (loosens) the fitted guardrail, so a stale code bound
+/// cannot silently disagree with a ratcheted contract.  ROM cases map
+/// only at len=600 (the sole measured ROM anchor); ROM at other lengths
+/// has no measured baseline to qualify, so it remains governed solely
+/// by the explicitly non-ratcheted fitted guardrail (`cycle_bound_for`)
+/// until a measured anchor exists — never by a fabricated baseline.
 pub fn perf_contract_for_case(case: &crate::case::CopyCase) -> Result<Option<PerfContract>, String> {
-    if case.length != 600 {
-        return Ok(None);
-    }
+    use crate::case::CardState;
     let name = match case.card_state {
-        crate::case::CardState::Rom => "rock:perf-copyin-rom-600",
-        _ => "rock:perf-copyin-ram-600",
+        CardState::Rom => match case.length {
+            600 => "rock:perf-copyin-rom-600",
+            _ => return Ok(None),
+        },
+        _ => match case.length {
+            0 => "rock:perf-copyin-ram-0",
+            1 => "rock:perf-copyin-ram-1",
+            25 => "rock:perf-copyin-ram-25",
+            100 => "rock:perf-copyin-ram-100",
+            255 => "rock:perf-copyin-ram-255",
+            256 => "rock:perf-copyin-ram-256",
+            600 => "rock:perf-copyin-ram-600",
+            _ => return Ok(None),
+        },
     };
     Ok(Some(find_perf_contract(name)?))
 }

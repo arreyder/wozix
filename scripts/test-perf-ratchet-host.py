@@ -73,8 +73,11 @@ def main():
        and len(dogfood) == 16,
        "all 16 dogfood workloads are bound to contracts")
     ck({c["name"] for c in rock} == {
+        "rock:perf-copyin-ram-0", "rock:perf-copyin-ram-1",
+        "rock:perf-copyin-ram-25", "rock:perf-copyin-ram-100",
+        "rock:perf-copyin-ram-255", "rock:perf-copyin-ram-256",
         "rock:perf-copyin-ram-600", "rock:perf-copyin-rom-600"},
-       "both ROCK perf guardrail workloads are present")
+       "all ROCK perf guardrail workloads are present")
     ck(all(c["objective"] < c["baseline"] < c["ceiling"]
            and c["ceiling"] == scorer.compute_ceiling(
                c["baseline"], c["tolerance_pct"], c["unit"])
@@ -115,7 +118,7 @@ def main():
         return scorer.validate_contract_doc(d)
 
     ck(bad(lambda c: c.__setitem__("tolerance_pct", 30.0)),
-       "known-bad tolerance above 25% is rejected")
+       "known-bad tolerance above shipped 10% max is rejected")
     ck(bad(lambda c: c.__setitem__("ceiling", 130.0)),
        "known-bad stale 130 s ceiling is rejected")
     ck(bad(lambda c: c.__setitem__("objective", c["baseline"])),
@@ -175,7 +178,7 @@ def main():
 
     # CLI --check-contracts known-good.
     r = run([sys.executable, "-I", "-B", str(SCORER), "--check-contracts"])
-    ck(r.returncode == 0 and "perf-contracts: PASS 18 contracts" in r.stdout
+    ck(r.returncode == 0 and "perf-contracts: PASS 24 contracts" in r.stdout
        and "max_tolerance=10.0%" in r.stdout,
        "CLI --check-contracts accepts known-good table")
 
@@ -266,7 +269,7 @@ def main():
         r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
                  str(bad_path), "--check-contracts"])
         ck(r.returncode == 1 and "perf-contracts: FAIL" in r.stderr,
-           "CLI --check-contracts rejects known-bad tolerance >25%")
+           "CLI --check-contracts rejects known-bad tolerance above shipped cap")
 
         # ROCK campaign manifest: a required slice SKIP is not PASS.
         campaign = load_module("a2_check_campaign_manifest", CAMPAIGN_CHECK)
