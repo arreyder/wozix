@@ -69,6 +69,10 @@ P2_CHECKS = {
     'comm', 'cut', 'tr', 'tar-cf', 'tar-tf', 'tar-a', 'tar-b', 'du', 'df',
     'ps', 'id', 'which', 'lsslot', 'free', 'date', 'uname', 'uptime',
     'dmesg', 'stat', 'grepc', 'find', 'strings',
+    # A2-2249: A2-2233 audit gaps (ls -an/-i/-C/-d/-R, du -s/-a, wc -w,
+    # sort -r/-n/-u, grep -i/-v/-n), each rc-checked in the guest scripts.
+    'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
+    'grepi', 'grepv', 'grepn', 'dus', 'dua',
 }
 P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # Pillar 4 window layout: (open mark, close mark, label, rc-name, objective s).
@@ -773,6 +777,14 @@ def legacy_self_test(T):
        'gate fix: grep pattern exists in its fixture')
     ck('echo hello >> p2-catbig.out' in tools_msh,
        'gate fix: strings fixture gets the hello probe')
+    for needle in ('ls -i p2-for.out', 'ls -C nest', 'ls -d nest', 'ls -R nest',
+                   'ls -an nest', 'wc -w < p2-for.out', 'sort -r p2-unsorted',
+                   'sort -n p2-nums', 'sort -u p2-nums', 'grep -i QUOTED',
+                   'grep -v 2 p2-for.out', 'grep -n quoted'):
+        ck(needle in tools_msh, 'A2-2249 option coverage: tools.msh runs %r' % needle)
+    sys_msh = (Path(__file__).resolve().parent / 'os-dogfood-sys.msh').read_text()
+    for needle in ('du -s tarin', 'du -a tarin'):
+        ck(needle in sys_msh, 'A2-2249 option coverage: sys.msh runs %r' % needle)
 
     bad = sum(1 for ok, _ in checks if not ok)
     for ok, what in checks:
@@ -807,6 +819,20 @@ def fixture_self_test(root):
         'p2-which.out': ('/bin/ls', '/bin/cat', 'p2 which ls'),
         'p2-find.out': ('tarin', 'other', 'p2 find tarin'),
         'p2-strings.out': ('hello', 'other', 'p2 strings hello'),
+        'p2-sortr.out': ('c b a', 'a b c', 'p2 sort -r c,b,a'),
+        'p2-sortn.out': ('2 10 10', '10 10 2', 'p2 sort -n 2,10,10'),
+        'p2-sortu.out': ('2 10', '2 10 10', 'p2 sort -u 2,10'),
+        'p2-wcw.out': ('3', '2', 'p2 wc -w == 3'),
+        'p2-grepi.out': ("it's quoted", 'nothing', 'p2 grep -i quoted'),
+        'p2-grepv.out': ('1 3', '1 2 3', 'p2 grep -v keeps 1,3'),
+        'p2-grepn.out': ("1:it's quoted", "it's quoted", 'p2 grep -n quoted'),
+        'p2-lsi.out': ('42 p2-for.out', '42 other.out', 'p2 ls -i names file'),
+        'p2-lsC.out': ('sub', 'other', 'p2 ls -C lists sub'),
+        'p2-lsd.out': ('nest', 'sub', 'p2 ls -d nest'),
+        'p2-lsR.out': ('nest/sub/moved.txt', 'nest/sub', 'p2 ls -R finds moved.txt'),
+        'p2-lsan.out': ('. .. sub', 'sub', 'p2 ls -an has dots'),
+        'p2-dus.out': ('4\ttarin', '4\ttarin\n4\ttarin', 'p2 du -s one tarin line'),
+        'p2-dua.out': ('4\ttarin/a.txt', '4\ttarin', 'p2 du -a lists tarin/a.txt'),
         'p3-typed.txt': ('p3-typed', 'wrong', 'p3 typed'),
         'p3-col0.txt': ('p3-col0', 'wrong', 'p3 col-0 delete'),
         'p3-eol.txt': ('slot 7', '', 'p3 eol delete ran lsslot'),
@@ -877,6 +903,8 @@ def fixture_self_test(root):
         'grep', 'cmp', 'pipe', 'catbig', 'sort2', 'comm', 'cut', 'tr', 'tar-cf',
         'tar-tf', 'tar-a', 'tar-b', 'du', 'df', 'ps', 'id', 'which', 'lsslot',
         'free', 'date', 'uname', 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings',
+        'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
+        'grepi', 'grepv', 'grepn', 'dus', 'dua',
     )
     p1 = [(f'P1 {name} rc=0', f'P1 {name} rc=1', f'p1 {name} rc=0', 'FAIL')
           for name in p1_success]
@@ -952,9 +980,10 @@ def fixture_self_test(root):
 
     rc, rows = score()
     expected = {row for _, _, row, _ in mutations}
-    # 138 rows are defined by the guest gate. Check the set as well as
+    # 166 rows are defined by the guest gate (138 pre-A2-2249 + 14 option
+    # rc rows + 14 option content rows). Check the set as well as
     # the count, so accidental missing checks and untested additions fail.
-    if rc != 0 or set(rows) != expected or len(rows) != 138 or set(rows.values()) != {'PASS'}:
+    if rc != 0 or set(rows) != expected or len(rows) != 166 or set(rows.values()) != {'PASS'}:
         print(f'  FAIL known-good: rc={rc}, checks={len(rows)}, '
               f'missing={sorted(expected - rows.keys())}, '
               f'uncovered={sorted(rows.keys() - expected)}, '
@@ -1368,12 +1397,14 @@ def main():
     done_sys = 'P2-SYS-DONE' in (p2 or '')
     sect = {}
     for name in ('quote', 'arith', 'var', 'loop', 'glob', 'stderr-null', 'wc', 'head',
-                 'tail', 'sort', 'grep', 'cmp', 'pipe', 'catbig', 'sort2', 'comm', 'cut', 'tr'):
+                 'tail', 'sort', 'grep', 'cmp', 'pipe', 'catbig', 'sort2', 'comm', 'cut', 'tr',
+                 'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
+                 'grepi', 'grepv', 'grepn'):
         sect[name] = done_tools
     for name in ('tar-cf', 'tar-tf', 'tar-a', 'tar-b'):
         sect[name] = done_tar
     for name in ('du', 'df', 'ps', 'id', 'which', 'lsslot', 'free', 'date', 'uname',
-                 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings'):
+                 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings', 'dus', 'dua'):
         sect[name] = done_sys
     donel = 'L-DONE' in (lat or '')
 
@@ -1457,6 +1488,26 @@ def main():
     p = (read(os.path.join(ex, 'p2-pipe.out')) or '').strip()
     s.add(2, 'p2 pipe bytes >4096', p.isdigit() and int(p) > 4096, p)
     s.add(2, 'p2 sorted a,b,c', (read(os.path.join(ex, 'p2-sorted')) or '').split() == ['a', 'b', 'c'])
+    # A2-2249: content assertions for the option forms above (the A2-2233
+    # audit found wc/sort/grep/du scored rc-only; rc alone cannot prove
+    # the flag changed the output).
+    s.add(2, 'p2 sort -r c,b,a', (read(os.path.join(ex, 'p2-sortr.out')) or '').split() == ['c', 'b', 'a'])
+    s.add(2, 'p2 sort -n 2,10,10', (read(os.path.join(ex, 'p2-sortn.out')) or '').split() == ['2', '10', '10'])
+    s.add(2, 'p2 sort -u 2,10', (read(os.path.join(ex, 'p2-sortu.out')) or '').split() == ['2', '10'])
+    wcw = re.findall(r'\d+', read(os.path.join(ex, 'p2-wcw.out')) or '')
+    s.add(2, 'p2 wc -w == 3', wcw == ['3'], repr(wcw))
+    s.add(2, 'p2 grep -i quoted', 'quoted' in (read(os.path.join(ex, 'p2-grepi.out')) or ''))
+    s.add(2, 'p2 grep -v keeps 1,3', (read(os.path.join(ex, 'p2-grepv.out')) or '').split() == ['1', '3'])
+    s.add(2, 'p2 grep -n quoted', bool(re.search(r'(?m)^\d+:.*quoted',
+             read(os.path.join(ex, 'p2-grepn.out')) or '')))
+    s.add(2, 'p2 ls -i names file', 'p2-for.out' in (read(os.path.join(ex, 'p2-lsi.out')) or ''))
+    s.add(2, 'p2 ls -C lists sub', 'sub' in (read(os.path.join(ex, 'p2-lsC.out')) or '').split())
+    s.add(2, 'p2 ls -d nest', (read(os.path.join(ex, 'p2-lsd.out')) or '').strip() == 'nest')
+    s.add(2, 'p2 ls -R finds moved.txt', 'moved.txt' in (read(os.path.join(ex, 'p2-lsR.out')) or ''))
+    s.add(2, 'p2 ls -an has dots', '.' in (read(os.path.join(ex, 'p2-lsan.out')) or '').split())
+    dus = [ln for ln in (read(os.path.join(ex, 'p2-dus.out')) or '').splitlines() if ln.strip()]
+    s.add(2, 'p2 du -s one tarin line', len(dus) == 1 and 'tarin' in dus[0], repr(dus[:2]))
+    s.add(2, 'p2 du -a lists tarin/a.txt', 'tarin/a.txt' in (read(os.path.join(ex, 'p2-dua.out')) or ''))
     s.add(2, 'p2 tarlist paths', 'tarin/a.txt' in (read(os.path.join(ex, 'p2-tarlist.out')) or ''))
     uname = read(os.path.join(ex, 'p2-uname.out')) or ''
     s.add(2, 'p2 uname Wozix', 'Wozix' in uname, uname.strip()[:60])

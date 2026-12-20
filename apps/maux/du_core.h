@@ -5,6 +5,7 @@
 struct du_opts {
     int summarize;                        /* -s: only per-argument totals */
     int kilobs;                           /* -k: 1K blocks (our default too) */
+    int all;                              /* -a: write a line for every file (A2-2249) */
 };
 
 /* Parse [-s] [-k] [--] [path...]. On success *first is the index of the
@@ -16,6 +17,7 @@ int du_parse(int argc, char **argv, struct du_opts *out, int *first, int *nops)
         return -1;
     out->summarize = 0;
     out->kilobs = 0;
+    out->all = 0;
     while (i < argc) {
         const char *a = argv[i];
         if (a[0] == '-' && a[1] && a[1] != '-') {
@@ -23,6 +25,7 @@ int du_parse(int argc, char **argv, struct du_opts *out, int *first, int *nops)
             for (j = 1; a[j]; j++) {
                 if (a[j] == 's') out->summarize = 1;
                 else if (a[j] == 'k') out->kilobs = 1;
+                else if (a[j] == 'a') out->all = 1;
                 else return -1;
             }
             i++;
