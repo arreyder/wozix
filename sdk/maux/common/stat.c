@@ -64,17 +64,15 @@ int stat(const char *path, struct stat *st)
     if (gfi[7] == 0x0D) {           /* subdirectory (A2-2119) */
         /* st_size from GET_FILE_INFO alone: `blocks` is the Minix inode
          * size rounded up to 512-byte ProDOS blocks, i.e. size << 9.
-         * The 6502 is little-endian, so the block count's bits are
-         * written straight into the 32-bit size.  No OPEN+GET_EOF+CLOSE:
-         * that made the
-         * VFS walk every entry to count the synthesized ProDOS listing
-         * (1.12 M cycles for the 216-entry /bin).  Legacy ProDOS
-         * OPEN+READ on a directory still synthesizes byte-for-byte. */
+         * A2-2510: the plain C shift keeps cc65 from emitting byte-write
+         * pointer arithmetic (~130 B of MAIN in every cc65 stat() caller;
+         * the shift helper is 12 B and shared).  No OPEN+GET_EOF+CLOSE:
+         * that made the VFS walk every entry to count the synthesized
+         * ProDOS listing (1.12 M cycles for the 216-entry /bin).  Legacy
+         * ProDOS OPEN+READ on a directory still synthesizes
+         * byte-for-byte. */
         unsigned blk = (unsigned)gfi[8] | ((unsigned)gfi[9] << 8);
-        unsigned char *sz = (unsigned char *)&st->st_size;
-        sz[1] = (unsigned char)(blk << 1);      /* st_size = blk << 9 */
-        sz[2] = (unsigned char)(blk >> 7);
-        sz[3] = (unsigned char)(blk >> 15);
+        st->st_size = (unsigned long)blk << 9;
         return 0;
     }
     if (gfi[17] != 0xFF) {
@@ -82,22 +80,23 @@ int stat(const char *path, struct stat *st)
          * as maux's find -size).  The lists reuse gfi, whose fields are
          * read by now: OPEN at +3 (ref at +8), GET_EOF and CLOSE at +12,
          * so GET_EOF leaves the EOF at +14 just where the kernel puts it
-         * (0 if OPEN or GET_EOF fails, as before). */
-        unsigned char *op = gfi + 3;
-        op[0] = 0x83;
-        op[1] = gfi[1];
-        op[2] = gfi[2];
-        op[3] = op[4] = op[5] = 0;
+         * (0 if OPEN or GET_EOF fails, as before).  A2-2510: direct gfi
+         * indexing avoids cc65 pointer-offset codegen (op[] was a second
+         * pointer), and eof3() replaces a 3-byte memcpy call. */
+        gfi[3] = 0x83;
+        gfi[4] = gfi[1];
+        gfi[5] = gfi[2];
+        gfi[6] = gfi[7] = gfi[8] = 0;
         gfi[14] = gfi[15] = gfi[16] = 0;
-        if (maux_syscall(MLI_OPEN, op) == 0) {
+        if (maux_syscall(MLI_OPEN, gfi + 3) == 0) {
             gfi[12] = 2;
-            gfi[13] = op[5];
+            gfi[13] = gfi[8];
             maux_syscall(MLI_GETEOF, gfi + 12);
             gfi[12] = 1;
             maux_syscall(MLI_CLOSE, gfi + 12);
         }
     }
-    memcpy(&st->st_size, gfi + 14, 3);  /* the EOF, little-endian */
+    st->st_size = eof3(gfi + 14);   /* the EOF, little-endian */
     return 0;
 }
 
