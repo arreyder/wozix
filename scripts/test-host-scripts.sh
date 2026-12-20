@@ -12,6 +12,7 @@
 # Usage: scripts/test-host-scripts.sh   (run from anywhere; resolves the
 # repo root from its own path). Exit 0 iff every suite passes.
 set -eu
+ulimit -c 0  # RLIMIT_CORE=0 (A2-2222): no core dumps from mandatory gates
 # A2-620: the go builds below run in a tree whose parent is an hg store, so
 # `go build` finds two VCSs and refuses to stamp without this. The test-m7-*.sh
 # scripts export it the same way (A2-599 observation).
