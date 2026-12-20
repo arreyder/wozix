@@ -10,9 +10,9 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+. "$ROOT/scripts/lib/skip-guard.sh"
 if [ ! -f third_party/src/maux-patched/build/play.po ]; then
-    echo "test-direct-minix: SKIP (run os/maux/build.sh patched first)"
-    exit 0
+    skip_or_fail "test-direct-minix: run os/maux/build.sh patched first"
 fi
 . "$ROOT/scripts/lib/stage-preflight.sh"
 stage_preflight_env "$ROOT" || exit 1
@@ -126,6 +126,8 @@ python3 -I -B scripts/check-banked-kernel-abi.py --self-test
 # real kernel bytes (a2emu65); SKIP without it
 if command -v a2emu65 >/dev/null; then
     python3 -I -B scripts/test-direct-nice.py
+else
+    note_skip "test-direct-nice: a2emu65 absent"
 fi
 python3 -I -B scripts/check-direct-bank1.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
@@ -144,7 +146,7 @@ if command -v a2emu65 >/dev/null && [ -f build/direct/maux/build/MAUXPLAY.SYSTEM
         --kernel build/direct/maux/build/MAUXPLAY.SYSTEM \
         --listing build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
 else
-    echo "check-n8-aux-init: SKIP (a2emu65 or the built kernel is absent)"
+    note_skip "check-n8-aux-init: a2emu65 or the built kernel is absent"
 fi
 # A2-2025: every N8_AUX_ON write window may store only the (P_PTR2),y
 # glass cells -- a main-RAM store inside it lands in aux bank 0 (A2-2024).
@@ -154,7 +156,7 @@ if [ -d third_party/src/maux-patched/src/kernel ] && \
     python3 -I -B scripts/check-n8-window-stores.py --self-test
     python3 -I -B scripts/check-n8-window-stores.py
 else
-    echo "check-n8-window-stores: SKIP (patched kernel tree or listing absent)"
+    note_skip "check-n8-window-stores: patched kernel tree or listing absent"
 fi
 
 echo "== direct: chip-socket OFT dispatch, close and dup (A2-1498) =="
@@ -169,6 +171,8 @@ python3 -I -B scripts/check-irq-bankcopy.py --self-test
 python3 -I -B scripts/check-irq-bankcopy.py
 if command -v a2emu65 >/dev/null; then
     python3 -I -B scripts/test-irq-bankcopy-emu.py
+else
+    note_skip "test-irq-bankcopy-emu: a2emu65 absent"
 fi
 
 echo "== direct: SYS_KSTAT op 2 batched scan + op 3 capability map (A2-1103/A2-1384) =="
@@ -177,7 +181,7 @@ python3 -I -B scripts/check-direct-kstat-mask.py build/direct/maux/build/MAUXPLA
 
 echo "== direct: boot and shell =="
 if [ ! -f "$VR/vrEmu6502.c" ]; then
-    echo "direct boot: SKIP (no vrEmu6502 at $VR)"
+    note_skip "direct boot: no vrEmu6502 at $VR"
 else
     gcc -std=gnu99 -O2 -Wall -DVR_EMU_6502_STATIC -I "$VR" -o "$W/sim" \
         os/maux/a2boot/test/sim.c "$VR/vrEmu6502.c" 2>"$W/sim.log" ||
@@ -200,4 +204,5 @@ else
         build/direct/maux/build/MAUXPLAY.SYSTEM \
         build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
 fi
+fail_if_skipped "test-direct-minix"
 echo "test-direct-minix: PASS"

@@ -66,10 +66,10 @@ case "${1:-}" in
         usage; exit 2 ;;
 esac
 
+. "$ROOT/scripts/lib/skip-guard.sh"
 if [ ! -f third_party/src/maux-patched/build/play.po ] ||
    [ ! -f "$VR/vrEmu6502.c" ]; then
-    echo "test-direct-workstation: SKIP (needs os/maux/build.sh patched and $VR)"
-    exit 0
+    skip_or_fail "test-direct-workstation: needs os/maux/build.sh patched and $VR"
 fi
 . "$ROOT/scripts/lib/stage-preflight.sh"
 stage_preflight_env "$ROOT" || exit 1

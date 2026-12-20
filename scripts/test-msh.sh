@@ -9,9 +9,9 @@ export PYTHONDONTWRITEBYTECODE=1
 echo "== msh: TAB completion (host) =="
 python3 -I -B scripts/test-msh-tab.py
 echo "== msh: size budget =="
+. "$ROOT/scripts/lib/skip-guard.sh"
 if [ ! -x toolchains/.install/llvm-mos-repaired/bin/mos-common-clang ]; then
-    echo "test-msh: SKIP size budget (no LLVM-MOS)"
-    exit 0
+    skip_or_fail "test-msh: size budget (no LLVM-MOS)"
 fi
 . "$ROOT/scripts/lib/stage-preflight.sh"
 stage_preflight_env "$ROOT" || exit 1
