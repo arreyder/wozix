@@ -42,6 +42,7 @@ test: a2emu65
 	python3 test-a2stack.py
 	python3 test-a2tnfs.py
 	python3 test-a2forth.py
+	python3 test-a2flash-w5500-regressions.py
 
 clean:
 	rm -f $(ALL) $(OBJ)
