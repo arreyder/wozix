@@ -1,4 +1,4 @@
-# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390)
 
 Status: **HOST harness/scenario design and live/mock measurement only**. No
 guest, kernel, syscall, ABI, or card bytes change; no MAME boot is required.
@@ -27,6 +27,15 @@ harness with CLI `--fs-ops-total` propagation and a bounded `--all-users`
 matrix report (`a2-tail-live-matrix-v1`) covering concurrent HTTP + FS
 traversal + 1..4 interactive users, plus deterministic matrix unit tests;
 the original single-run schema `a2-tail-live-result-v1` is unchanged.
+A2-2361 hardens live realism (multi-level fixture tree,
+differentiated interactive/HTTP payloads, live matrix coverage) and expands
+the shipped default scenario to 48 contracts (all 36 p50/p95/p99 latency
+cells plus 12 throughput contracts). A2-2366 tightens the default p99 ceiling
+to 1.0 s and adds pure `assess_drift` warmup/soak comparison. A2-2390
+exposes bounded warmup/soak measurement on the CLI
+(`--warmup-windows`/`--soak-windows`/`--drift-max-ratio`/
+`--drift-max-delta-s`, schema `a2-tail-live-soak-v1`) while preserving the
+default single-run JSON shape.
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
@@ -357,11 +366,12 @@ A2-2239 wires the same two suites into
 through the full-mode `test-host-scripts.sh` stage). No `SKIP` outcome from
 a required check is counted as `PASS`.
 
-## 7. Live host harness and deterministic mock mode (A2-2267 / A2-2314)
+## 7. Live host harness, deterministic mock, and bounded warmup/soak (A2-2267 / A2-2314 / A2-2361 / A2-2366 / A2-2390)
 
 `tools/a2tail-live.py` complements the offline 60 Hz model with a real
-wall-clock host workload and a deterministic self-test mode, using the same
-nearest-rank percentile method and per-workload report shape:
+wall-clock host workload, a deterministic self-test mode, and bounded
+warmup/soak drift measurement using the same nearest-rank percentile method
+and per-workload report shape:
 
 ```sh
 python3 -I -B tools/a2tail-live.py --users 2 --ops-per-user 5 --json
@@ -371,17 +381,25 @@ python3 -I -B tools/a2tail-live.py --mock --users 1 --ops-per-user 3 \
 python3 -I -B tools/a2tail-live.py --mock --all-users --ops-per-user 3 --json
 python3 -I -B tools/a2tail-live.py --mock --users 2 --ops-per-user 2 \
     --fs-ops-total 5 --json
-python3 -I -B tools/test-a2tail-live.py        # 11 live legacy-suite tests
-python3 -I -B scripts/test-tail-latency.py    # 16 A2-2314 mock/schema/error tests
-python3 -I -B scripts/test-tail-latency-matrix.py  # 13 A2-2340 matrix tests
+python3 -I -B tools/a2tail-live.py --mock --ops-per-user 2 \
+    --warmup-windows 1 --soak-windows 2 --json
+python3 -I -B tools/a2tail-live.py --mock --ops-per-user 2 \
+    --warmup-windows 1 --soak-windows 2 --drift-max-ratio 10 \
+    --drift-max-delta-s 0.5 --json
+python3 -I -B tools/test-a2tail-live.py        # 32 live/mock/soak tests
+python3 -I -B scripts/test-tail-latency.py    # 18 mock/schema/soak/error tests
+python3 -I -B scripts/test-tail-latency-matrix.py  # 13 matrix/hygiene tests
 ```
 
 - **Live mode** (default) runs 1..4 interactive-user threads issuing loopback
   HTTP GETs to a private `ThreadingHTTPServer` on `127.0.0.1` (ephemeral
-  port) while a background thread traverses a temporary fixture tree; it
-  reports wall-clock `interactive`/`http`/`fs` p50/p95/p99/max/mean and
-  throughput plus observed peak inflight concurrency. Live timing values
-  naturally vary; JSON keys/ordering and schema are stable.
+  port) while a background thread traverses a temporary multi-level fixture
+  tree (~80 files by default, A2-2361); `/interactive` serves a tiny probe
+  and `/http` a 4,608-byte bulk response. It reports wall-clock
+  `interactive`/`http`/`fs` p50/p95/p99/max/mean and throughput plus observed
+  peak inflight concurrency. Live timing values naturally vary; JSON
+  keys/ordering and schema are stable, with a fail-closed 1.0 s default p99
+  ceiling (A2-2366).
 - **Mock mode** (`--mock`) is a pure deterministic self-test fixture: no
   sockets, threads, wall clock, or temporary files. It emits byte-identical
   `--json` output for the same arguments, covers 1..4 users and all three
@@ -400,16 +418,19 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 A2-2340 matrix tests
   creation. Live workers are daemon threads with bounded join timeouts and
   per-operation exceptions recorded in `errors`/`failures` rather than
   crashing the report.
-- **Tests and wiring**: `tools/test-a2tail-live.py` (A2-2267, 11 tests),
-  `scripts/test-tail-latency.py` (A2-2314, 16 tests covering percentile
-  math, workload aggregation, schema, byte-identical mock JSON, no-I/O mock
-  purity, live aggregation, and bounded errors), and
-  `scripts/test-tail-latency-matrix.py` (A2-2340, 13 deterministic tests
-  covering matrix schema/validation/failure propagation, exact summary
-  projection, CLI `--all-users`/`--fs-ops-total`, byte-identical mock JSON,
-  no-I/O purity, live dispatch forwarding and doc/wiring hygiene) all run in
-  `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
-  The live suite uses loopback `127.0.0.1` only; no guest/MAME/Docker/serial.
+- **Tests and wiring**: `tools/test-a2tail-live.py` (A2-2267/A2-2361/
+  A2-2366/A2-2390, 32 tests covering live 1..4-user/HTTP/FS aggregation,
+  fixture/handler realism, default ceiling, drift pure helper, and bounded
+  warmup/soak/mock CLI), `scripts/test-tail-latency.py` (A2-2314/A2-2390,
+  18 tests covering percentile math, workload aggregation, schema,
+  byte-identical mock JSON, no-I/O mock/soak purity, live aggregation, and
+  bounded errors), and `scripts/test-tail-latency-matrix.py` (A2-2340, 13
+  deterministic tests covering matrix schema/validation/failure propagation,
+  exact summary projection, CLI `--all-users`/`--fs-ops-total`, byte-identical
+  mock JSON, no-I/O purity, live dispatch forwarding and doc/wiring hygiene)
+  all run in `scripts/test-host-scripts.sh` and
+  `scripts/test-trunk-ci.sh --host-only`. The live suite uses loopback
+  `127.0.0.1` only; no guest/MAME/Docker/serial.
 - **A2-2340 matrix and FS bound**: `--fs-ops-total N` exposes the existing
   bounded FS traversal quota on the CLI (1..10000; default `users * ops`);
   `--all-users` runs users 1,2,3,4 in order and emits schema
@@ -420,6 +441,21 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 A2-2340 matrix tests
   cannot be combined with `--users`; any failing row makes the matrix fail
   (exit 1), and malformed/bounded arguments remain clean exit 2. Single-run
   `a2-tail-live-result-v1` keys and behavior are preserved.
+- **A2-2390 bounded warmup/soak**: supplying any of `--warmup-windows`,
+  `--soak-windows`, `--drift-max-ratio` or `--drift-max-delta-s` selects
+  schema `a2-tail-live-soak-v1` (default single-run output is unchanged).
+  Bounds: warmup 0..5, measured soak windows 1..10, and warmup+soak <= 10;
+  drift ratio finite 0..1000 (default 10.0) and delta finite 0..3600 s
+  (default 0.5 s). Warmup windows are executed and discarded (their sample
+  count is recorded in `warmup_samples_discarded` but excluded from
+  `total_samples`), each measured window emits the full unchanged
+  `a2-tail-live-result-v1` report in `runs`, and `drift` compares the first
+  vs last measured window's p99 using `assess_drift`. Any failing window or
+  drift failure fails the soak report with prefixed `window=`/`drift`
+  failures; `--all-users` cannot be combined with soak options; malformed
+  options exit 2 cleanly before any server/temp/thread work. In `--mock`
+  mode soak JSON is byte-identical and performs no I/O, threads, or clock
+  reads.
 
 ## Proven / Tested / Trusted / Out of Scope
 
@@ -441,13 +477,19 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 A2-2340 matrix tests
   1..4-user host harness (`tools/a2tail-live.py`) with stable schema
   `a2-tail-live-result-v1`, byte-identical deterministic `--mock --json`
   self-test output, bounded argument validation and error aggregation; both
-  the live suite and the 16-test mock/schema/bounded-error suite are wired
-  into `scripts/test-trunk-ci.sh --host-only` and `scripts/test-host-scripts.sh`.
-  A2-2340 adds CLI `--fs-ops-total` propagation and the bounded
-  `--all-users` matrix report (`a2-tail-live-matrix-v1`, users 1..4,
-  consolidated p50/p95/p99 + throughput summary, fail-closed validation and
-  failure propagation), plus deterministic matrix suite
-  `scripts/test-tail-latency-matrix.py` wired into the same two gate scripts.
+  the live suite and the 18-test mock/schema/soak/bounded-error suite are
+  wired into `scripts/test-trunk-ci.sh --host-only` and
+  `scripts/test-host-scripts.sh`. A2-2340 adds CLI `--fs-ops-total`
+  propagation and the bounded `--all-users` matrix report
+  (`a2-tail-live-matrix-v1`, users 1..4, consolidated p50/p95/p99 +
+  throughput summary, fail-closed validation and failure propagation), plus
+  deterministic matrix suite `scripts/test-tail-latency-matrix.py` wired
+  into the same two gate scripts. A2-2361 hardens the live fixture/HTTP
+  differentiation and completes the 48-contract shipped scenario; A2-2366
+  tightens the default p99 ceiling to 1.0 s; A2-2390 exposes bounded
+  warmup/soak windows with `a2-tail-live-soak-v1`, `assess_drift`
+  first-vs-last p99 comparison, exact warmup discard accounting, and
+  fail-closed validation/drift/window failure propagation.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -475,7 +517,11 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 A2-2340 matrix tests
   A2-2340 matrix tests cover all four user counts, exact summary projection,
   custom FS quotas, byte-identical mock CLI JSON, fail propagation, invalid
   matrix structure rejection, no-I/O mock purity, live dispatch arguments
-  and bounded CLI errors.
+  and bounded CLI errors. A2-2390 warmup/soak tests cover deterministic
+  mock soak byte-identity, exact per-window projection, discarded warmup
+  sample accounting, bounded live two-window soak, drift failure and
+  generous-bound pass, window-failure propagation, no-I/O soak purity,
+  validation-before-I/O, and clean CLI exit-2 bounded errors.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
@@ -485,7 +531,8 @@ python3 -I -B scripts/test-tail-latency-matrix.py  # 13 A2-2340 matrix tests
   os-dogfood scorer validator/ceiling authority; it does not change
   `scripts/perf-contracts.json`, A2-2195 ratchet helpers, or A2-2193 files.
   Live host timing is representative only of host loopback/FS scheduler
-  behavior with a deliberately generous 5 s default p99 ceiling; `--mock`
+  behavior with a fail-closed 1.0 s default p99 ceiling (A2-2366); warmup/soak
+  windows remain bounded host measurements, not guest timing, and `--mock`
   values are synthetic deterministic fixtures, not measurements.
 - **Out of Scope:** booting MAME or ROCK in this HOST task; physical
   hardware/serial/network measurements; guest/kernel/ABI changes or
