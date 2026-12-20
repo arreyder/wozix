@@ -7,7 +7,8 @@
 The Apple side is os/maux/a2flash (a2flash.bin, at $4000; $4003 is its subroutine entry).
 Unit 1 is what booted the machine: it is written only with --allow-unit1, and the Apple refuses
 it too without being told. Every datagram carries a CRC-16 that the Apple checks before it
-writes; --no-crc has it rely on the UDP checksum instead (1.5 to 2 times faster on the model;
+writes; --fast selects that no-CRC mode plus a pipelined --window 8 (an explicit --window
+overrides the window only); --no-crc has it rely on the UDP checksum instead (1.5 to 2 times faster on the model;
 that the W5100 drops a datagram with a bad one is assumed, not verified). --window N keeps up to
 N data datagrams in flight instead of one at a time: the per-datagram CRC-16 stays on, so the
 transfer is still verified, and the round trip leaves all but every Nth datagram. The Apple's
@@ -53,6 +54,7 @@ E_SEQ, E_CRC = 6, 7
 RESULT_SCHEMA = 'a2flash-result-v1'
 MAX_TIMEOUT = 300.0
 MAX_RETRIES = 1000
+FAST_WINDOW = 8                 # --fast: --no-crc plus this pipelined window
 
 
 def emit_invalid(message, unit=None, blocks=None):
@@ -551,6 +553,8 @@ def main(argv=None):
     ap.add_argument('--host', default='192.0.2.2', help='the Uthernet II')
     ap.add_argument('--port', type=number, default=PORT)
     ap.add_argument('--no-crc', action='store_true', help='rely on the UDP checksum (faster)')
+    ap.add_argument('--fast', action='store_true',
+                    help='fast mode: --no-crc with --window %d (an explicit --window wins)' % FAST_WINDOW)
     ap.add_argument('--window', type=number, default=1,
                     help='data datagrams kept in flight, 1 to 32 (1 = one at a time)')
     ap.add_argument('--stats', action='store_true', help='one summary line at the end')
@@ -564,6 +568,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     say = lambda text: print('a2flash: ' + text,
                              file=(sys.stderr if a.json else sys.stdout), flush=True)
+    if a.fast:                    # A2-2351: one flag for the verified fast path; explicit --window wins
+        a.no_crc = True
+        if not any(t == '--window' or t.startswith('--window=') for t in raw_argv):
+            a.window = FAST_WINDOW
     a.start_retries = a.retries
     a.no_crc_requested = bool(a.no_crc)
     a.window_effective = 1

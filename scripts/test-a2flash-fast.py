@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A2-2037/A2-2257/A2-2287 fast-mode host tests for tools/a2flash.py: pipelined UDP
+"""A2-2037/A2-2257/A2-2287/A2-2351 fast-mode host tests for tools/a2flash.py: pipelined UDP
 windows, --no-crc, fail-closed validation, deterministic JSON status/progress and the
 Unit-1 gate.
 
@@ -565,6 +565,59 @@ class Fast(unittest.TestCase):
                          (True, 'written', flags, 1))
         self.assertEqual(self.apple.starts, [(1, flags, 0, 16)])
         self.assert_identical(path, out)
+
+    def test_fast_flag_selects_no_crc_window8_byte_identical(self):
+        # A2-2351: --fast is the one-flag verified fast path: no-CRC START flag
+        # plus a pipelined window of 8, byte-identical to the source image.
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--fast', '--stats', path])
+        self.assertEqual(rc, 0, out + err)
+        self.assert_identical(path, out)
+        self.assertEqual(self.apple.starts, [(2, a2flash.FL_NOCRC, 0, 64)])
+        s = self.stats(out)
+        self.assertEqual((s['crc'], int(s['window']), int(s['resent'])), ('off', 8, 0))
+        self.assertGreaterEqual(self.apple.burst_max, 8)
+
+    def test_fast_flag_explicit_window_wins(self):
+        # A2-2351: an explicit --window (either spelling) overrides the fast
+        # default window; --fast still selects no-CRC.
+        path = self.image(64)
+        for style in (['--window', '4'], ['--window=4']):
+            with self.subTest(style=style):
+                rc, out, err, _ = self.run_tool(
+                    ['--unit', '2', '--fast', *style, '--stats', '--json', path])
+                self.assertEqual(rc, 0, out + err)
+                doc = json.loads(out)
+                self.assertEqual((doc['window_requested'], doc['window_effective'],
+                                  doc['no_crc'], doc['no_crc_requested']), (4, 4, True, True))
+                self.assert_identical(path, out)
+                self.apple.close()
+                self.apple = None
+
+    def test_fast_flag_json_reports_requested_mode(self):
+        path = self.image(16)
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--fast', '--json', path])
+        self.assertEqual(rc, 0, out + err)
+        doc = json.loads(out)
+        self.assertEqual((doc['ok'], doc['status'], doc['flags'], doc['no_crc'],
+                          doc['no_crc_requested'], doc['window_requested'],
+                          doc['window_effective']),
+                         (True, 'written', a2flash.FL_NOCRC, True, True, 8, 8))
+        self.assert_identical(path, out)
+
+    def test_fast_flag_unit1_gate_and_bad_window_fail_before_sending(self):
+        # A2-2351: --fast does not bypass the Unit-1 gate or --window validation.
+        path = self.image(8)
+        rc, out, err, _ = self.run_tool(['--unit', '1', '--fast', path])
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn('--allow-unit1', out + err)
+        self.assertEqual(self.apple.got, [])
+        self.apple.close()
+        self.apple = None
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--fast', '--window', '0', path])
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn('--window', out + err)
+        self.assertEqual(self.apple.got, [])
 
     def test_trunk_ci_host_only_wires_fast_suite(self):
         # A2-2287 audit: both UDP host suites stay gated in the host-only CI entrypoint.
