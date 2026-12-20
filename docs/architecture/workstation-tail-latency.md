@@ -1,4 +1,4 @@
-# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390 / A2-2413 / A2-2443)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390 / A2-2413 / A2-2443 / A2-2470)
 
 Status: **HOST harness/scenario design and live/mock measurement only**. No
 guest, kernel, syscall, ABI, or card bytes change; no MAME boot is required.
@@ -49,7 +49,8 @@ non-empty `interactive`/`http`/`fs` sample arrays) is bounded-JSON loaded,
 validated, and scored through `--score-samples FILE --profiles FILE` with
 deterministic nearest-rank p50/p95/p99 + throughput output
 (`a2-tail-live-sample-score-v1`) and exit `0`/`1`/`2` semantics matching
-`--score-matrix`.
+`--score-matrix`. A2-2470 adds overflow-safe/forged-input host validation
+for percentile/matrix/soak accounting and scoring CLI fail-closed edges.
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
@@ -403,6 +404,7 @@ python3 -I -B tools/a2tail-live.py --mock --ops-per-user 2 \
 python3 -I -B tools/test-a2tail-live.py        # 32 live/mock/soak tests
 python3 -I -B scripts/test-tail-latency.py    # 18 mock/schema/soak/error tests
 python3 -I -B scripts/test-tail-latency-matrix.py  # 13 matrix/hygiene tests
+python3 -I -B scripts/test-workstation-tail-concurrency-host.py  # A2-2470 regressions
 ```
 
 - **Live mode** (default) runs 1..4 interactive-user threads issuing loopback
@@ -536,6 +538,41 @@ python3 -I -B scripts/test-workstation-tail-latency-host.py
   exit codes, purity and source/doc/wiring hygiene) and is wired into both
   `scripts/test-trunk-ci.sh --host-only` and `scripts/test-host-scripts.sh`.
 
+## 9. A2-2470 host concurrency and tail-accounting hardening
+
+A2-2470 adds deterministic host regression coverage and fixes fail-closed
+edge bugs in `tools/a2tail-live.py` and the `latency_verdict` host predicate
+in `scripts/os-dogfood-score.py` (0 guest bytes, off `main`):
+
+- `_finite_number` provides overflow-safe finite validation for JSON and
+  API inputs, rejecting huge integers without `math.isfinite(int)`
+  `OverflowError` and keeping scoring CLI failures on clean exit 2.
+- `percentile`/`summarize` reject negative, boolean, non-finite and
+  huge-int samples; tiny positive `wall_s` cannot yield infinite
+  throughput, and huge finite sample values use a scaled mean fallback.
+  `build_report` rejects unknown workload keys and passed reports with
+  peak inflight 0 while preserving failed-report sample accounting.
+- Closed window validation (`_validate_result_report`) enforces the
+  `expected_counts` formula, exact schema/stats keys,
+  `concurrency_observed` consistency, pass/error/failure invariants,
+  total-sample consistency, positive passed throughput and exact passed
+  workload counts for soak windows and matrix runs; `score_matrix` also
+  rechecks expected counts, concurrency, peak and passed throughput.
+- Raw sample scoring rounds `wall_s` before computing throughput so tiny
+  wall times fail floors with finite JSON; bounded JSON loading translates
+  deep JSON nesting `RecursionError` into a clean validation error; scoring
+  mode rejects explicit default measurement options (`--ops-per-user 20`,
+  `--p99-ceiling-s 1.0`).
+- `os-dogfood-score.py:latency_verdict` rejects huge integer/non-finite
+  real values and overflowing contract bounds as `FAIL` instead of raising.
+- New deterministic suite `scripts/test-workstation-tail-concurrency-host.py`
+  covers percentile bounds/overflow, summary/report invariants, 1..4-user
+  interactive/HTTP/FS matrix construction and forged-run rejection, profile
+  ceiling boundaries, soak/drift validation, overflow-safe latency verdicts,
+  clean scoring CLI huge-int/deep-JSON/tiny-wall failures and wiring/doc
+  hygiene; it is wired into `scripts/test-host-scripts.sh` and
+  `scripts/test-trunk-ci.sh --host-only`.
+
 ## Proven / Tested / Trusted / Out of Scope
 
 - **Proven (HOST):** deterministic 60 Hz tick model and scenario/contract
@@ -575,7 +612,12 @@ python3 -I -B scripts/test-workstation-tail-latency-host.py
   CLI mode, and the wired `scripts/test-workstation-tail-latency-host.py`
   suite; A2-2443 adds the closed `a2-tail-live-samples-v1` raw workload
   samples document loader/validator and deterministic `--score-samples`
-  scoring CLI in the same host-only-wired suite.
+  scoring CLI in the same host-only-wired suite; A2-2470 adds host-side
+  overflow-safe finite validation, unknown-workload/negative-sample
+  rejection, peak-0 rejection, expected_counts/concurrency/pass invariants
+  for matrix and soak windows, explicit-default scoring option rejection,
+  deep-JSON clean failure handling, and latency-verdict huge-value FAIL
+  handling without changing guest or contract semantics.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -616,7 +658,12 @@ python3 -I -B scripts/test-workstation-tail-latency-host.py
   and doc/wiring hygiene; A2-2443 adds closed raw-sample document
   validation/loading mutations, exact metric equality with the raw API,
   regression/fail-closed cases, and deterministic `--score-samples` CLI
-  exit 0/1/2 coverage in the same host-only-wired suite.
+  exit 0/1/2 coverage in the same host-only-wired suite; A2-2470 adds
+  deterministic coverage of huge-int JSON/API rejection, negative/unknown
+  samples, percentile/summary overflow, forged matrix/soak expected
+  counts/concurrency/total/pass windows, ceiling boundaries, drift ratio
+  overflow, clean CLI deep-nesting/tiny-wall/huge-finite-sample handling,
+  os-dogfood latency-verdict overflow FAIL, and wiring/doc/AST hygiene.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
@@ -635,7 +682,9 @@ python3 -I -B scripts/test-workstation-tail-latency-host.py
   hardware/serial/network measurements; guest/kernel/ABI changes or
   builds; changing A2-2179's `scripts/os-dogfood-score.py` or
   `scripts/perf-contracts.json`; changing A2-2195 ratchet or A2-2193
-  artifacts; capturing the MAME/ROCK command-form samples that would replace
+  artifacts; A2-2470 changes no contract thresholds or guest behavior and
+  only hardens finite/overflow handling in the host `latency_verdict`
+  predicate; capturing the MAME/ROCK command-form samples that would replace
   the deterministic form baselines; tuning the model parameters against real
   MAME traces; source-level profiling; merging/folding/pushing (branch staged
   for non-author verify+fold).
