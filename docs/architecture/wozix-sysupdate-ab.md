@@ -52,7 +52,14 @@ covers `target.slot`, `rollback_index` and every chunk digest. Re-targeting or
 editing a signed manifest therefore breaks the signature. `key_id` is
 `sha256(public key SPKI DER)`; the trusted key is supplied either as one
 `--pubkey` file or as a host keyring (`wozix-sysupdate/keyring/1`, see the
-key-rotation design).
+key-rotation design). Schema checks are strict (A2-2398): commit/key_id/digest
+fields must be exact lowercase strings with no trailing newline or integer
+coercion, integer fields reject booleans/floats, `version` is optional but
+must be non-empty if present, `signature.value` must decode to 64 bytes, and
+JSON loaders reject duplicate keys and non-finite constants; empty
+`--signing-key`/`--keyring` CLI paths are refused rather than ignored. Direct
+`verify_manifest` revalidates the schema and enforces BCB metadata invariants
+before active-slot/rollback checks.
 
 **Verify order (fail-closed):**
 1. Schema check.
@@ -181,7 +188,10 @@ checks, and the committed golden BCB snapshots. A2-2329 adds `--dry-run`
 coverage for init/stage/boot/commit previews without file mutation,
 idempotent boot previews, tampered signature/hash and active-slot/
 rollback-floor refusals that leave the BCB byte-identical, and usage guards
-on read-only commands.
+on read-only commands. A2-2398 adds strict schema type/anchor/version/
+signature-length checks, duplicate/non-finite JSON refusal, clean CLI schema
+error output, empty-version refusal, and direct `verify_manifest` schema/BCB
+metadata fail-closed tests.
 
 ## 7. Out of scope / next steps
 

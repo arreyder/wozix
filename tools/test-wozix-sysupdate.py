@@ -157,6 +157,60 @@ class SchemaTests(unittest.TestCase):
         m = valid_manifest(); m["signature"]["extra"] = 1
         self.assertBad(m, "unknown keys")
 
+    def test_strict_types_anchors_signature_and_version(self):
+        cases = [
+            ("size_float", lambda m: m["image"].__setitem__("size", float(su.IMAGE_SIZE)),
+             "image.size"),
+            ("sha_newline", lambda m: m["image"].__setitem__("sha256", "ab" * 32 + "\n"),
+             "image.size"),
+            ("chunk_size_float", lambda m: m.__setitem__("chunk_size", float(su.CHUNK_SIZE)),
+             "chunk_size"),
+            ("commit_int", lambda m: m["release"].__setitem__("commit", int("1" * 40)),
+             "40 lowercase hex"),
+            ("commit_newline", lambda m: m["release"].__setitem__("commit", "1" * 40 + "\n"),
+             "40 lowercase hex"),
+            ("chunk_newline", lambda m: m["chunks"].__setitem__(0, "cd" * 32 + "\n"),
+             "chunks must be exactly"),
+            ("key_id_int", lambda m: m["signature"].__setitem__("key_id", 123),
+             "signature.key_id"),
+            ("key_id_newline", lambda m: m["signature"].__setitem__("key_id", "ef" * 32 + "\n"),
+             "signature.key_id"),
+            ("sig_value_int", lambda m: m["signature"].__setitem__("value", 5),
+             "signature.value"),
+            ("sig_value_short", lambda m: m["signature"].__setitem__(
+                "value", base64.b64encode(b"\0" * 3).decode()), "signature.value"),
+            ("version_int", lambda m: m["release"].__setitem__("version", 5),
+             "version"),
+            ("version_empty", lambda m: m["release"].__setitem__("version", ""),
+             "version"),
+        ]
+        for label, mutate, frag in cases:
+            m = valid_manifest()
+            mutate(m)
+            with self.subTest(label=label):
+                self.assertBad(m, frag)
+
+    def test_load_manifest_rejects_duplicate_and_nonfinite_json(self):
+        raw = su.canonical(valid_manifest()).decode("ascii")
+        cases = [
+            ("dup", raw.replace('"product":"wozix"',
+                                '"product":"wozix","product":"wozix"', 1),
+             "duplicate JSON key"),
+            ("nan", raw.replace('"source_date_epoch":1766100000',
+                                '"source_date_epoch":NaN', 1),
+             "non-finite JSON constant"),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            for label, text, frag in cases:
+                path = os.path.join(d, label + ".json")
+                with open(path, "w", encoding="ascii") as fh:
+                    fh.write(text)
+                with self.subTest(label=label):
+                    with self.assertRaises(su.Fail) as cm:
+                        su.load_manifest(path)
+                    self.assertIn("not valid JSON", str(cm.exception))
+                    self.assertIn(frag, str(cm.exception))
+
 
 class BcbTests(unittest.TestCase):
     def test_pack_unpack_roundtrip(self):
@@ -333,14 +387,23 @@ class Ed25519Tests(unittest.TestCase):
         self.assertEqual(su.verify_manifest(m, img, "B", self.rel_pub), whole)
         with self.assertRaises(su.Fail):
             su.verify_manifest(m, img, "A", self.rel_pub)
-        dev = bcb(active=0, slota=slot(su.ST_GOOD, rbi=2), minrb=3)
+        dev = bcb(active=0, slota=slot(su.ST_GOOD, rbi=3), minrb=3)
         with self.assertRaises(su.Fail) as cm:
             su.verify_manifest(m, img, "B", self.rel_pub, dev)
         self.assertIn("rollback refused", str(cm.exception))
-        dev2 = bcb(active=1, slotb=slot(su.ST_GOOD, rbi=2), minrb=0)
+        dev2 = bcb(active=1, slotb=slot(su.ST_GOOD, rbi=2), minrb=2)
         with self.assertRaises(su.Fail) as cm:
             su.verify_manifest(m, img, "B", self.rel_pub, dev2)
         self.assertIn("active slot", str(cm.exception))
+        m_bad = copy.deepcopy(m)
+        m_bad["signature"]["value"] = 5
+        with self.assertRaises(su.Fail) as cm:
+            su.verify_manifest(m_bad, img, "B", self.rel_pub)
+        self.assertIn("signature.value", str(cm.exception))
+        bad_bcb = bcb(active=0, slota=slot(su.ST_GOOD, rbi=2), minrb=1)
+        with self.assertRaises(su.Fail) as cm:
+            su.verify_manifest(m, img, "B", self.rel_pub, bad_bcb)
+        self.assertIn("min_rollback", str(cm.exception))
         # tampered body after signing
         m2 = copy.deepcopy(m)
         m2["release"]["rollback_index"] = 99
@@ -437,6 +500,26 @@ class KeyringSchemaTests(unittest.TestCase):
             with self.assertRaises(su.Fail) as cm:
                 su.load_keyring(p)
             self.assertIn("not valid JSON", str(cm.exception))
+
+    def test_load_keyring_rejects_duplicate_and_nonfinite_json(self):
+        raw = su.canonical(self.kr(self.rec())).decode("ascii")
+        cases = [
+            ("dup", raw.replace('"product":"wozix"',
+                                '"product":"wozix","product":"wozix"', 1),
+             "duplicate JSON key"),
+            ("nan", raw.replace('"keys":', '"keys":NaN,"ignored":', 1),
+             "non-finite JSON constant"),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            for label, text, frag in cases:
+                path = os.path.join(d, label + ".json")
+                with open(path, "w", encoding="ascii") as fh:
+                    fh.write(text)
+                with self.subTest(label=label):
+                    with self.assertRaises(su.Fail) as cm:
+                        su.load_keyring(path)
+                    self.assertIn("not valid JSON", str(cm.exception))
+                    self.assertIn(frag, str(cm.exception))
 
 
 @unittest.skipUnless(OPENSSL, "openssl not available")
@@ -873,6 +956,88 @@ class AbOtaJsonHardeningTests(unittest.TestCase):
         v = self.verify(mb, slot="A", pub=self.rel_pub)
         self.assertEqual(v.returncode, 1)
         self.assertIn("wrong slot", v.stderr)
+
+    def test_schema_type_errors_are_clean_cli_failures(self):
+        mb, p = self.pack("strict-b.json", slot="B", rbi=2)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(self.read_file(mb).decode("ascii"))
+        cases = [
+            ("sig-int", lambda d: d["signature"].__setitem__("value", 5),
+             "signature.value"),
+            ("kid-int", lambda d: d["signature"].__setitem__("key_id", 123),
+             "signature.key_id"),
+            ("size-float", lambda d: d["image"].__setitem__("size", float(su.IMAGE_SIZE)),
+             "image.size"),
+            ("version-empty", lambda d: d["release"].__setitem__("version", ""),
+             "version"),
+        ]
+        for label, mutate, frag in cases:
+            bad = copy.deepcopy(doc)
+            mutate(bad)
+            path = self.write_json(label + ".json", bad)
+            with self.subTest(label=label):
+                p = self.verify(path, slot="B", pub=self.rel_pub, json_out=True)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertEqual(p.stdout, "")
+                self.assertNotIn("Traceback", p.stderr)
+                err = json.loads(p.stderr)
+                self.assertEqual(set(err), {"error", "error_type"})
+                self.assertEqual(err["error_type"], "Fail")
+                self.assertIn(frag, err["error"])
+                plain = self.verify(path, slot="B", pub=self.rel_pub, json_out=False)
+                self.assertEqual(plain.returncode, 1)
+                self.assertTrue(plain.stderr.startswith("FAIL: "))
+                self.assertIn(frag, plain.stderr)
+                self.assertNotIn("Traceback", plain.stderr)
+        raw = su.canonical(doc).decode("ascii")
+        for label, text, frag in (
+                ("dup", raw.replace('"product":"wozix"',
+                                    '"product":"wozix","product":"wozix"', 1),
+                 "duplicate JSON key"),
+                ("nan", raw.replace('"source_date_epoch":1766100000',
+                                    '"source_date_epoch":NaN', 1),
+                 "non-finite JSON constant")):
+            path = os.path.join(self.d, label + ".json")
+            with open(path, "w", encoding="ascii") as fh:
+                fh.write(text)
+            with self.subTest(label=label):
+                p = self.verify(path, slot="B", pub=self.rel_pub, json_out=True)
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertEqual(p.stdout, "")
+                self.assertNotIn("Traceback", p.stderr)
+                err = json.loads(p.stderr)
+                self.assertEqual(err["error_type"], "Fail")
+                self.assertIn(frag, err["error"])
+        out = os.path.join(self.d, "empty-version.json")
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "2" * 40, "--source-date-epoch", "1766100000",
+                          "--rollback-index", "2", "--signing-key", self.rel,
+                          "--version", "", "--out", out, "--json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(p.stdout, "")
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("version", json.loads(p.stderr)["error"])
+        self.assertFalse(os.path.exists(out))
+        for label, args, frag in (
+                ("empty-key", ["--signing-key", ""], "--signing-key"),
+                ("empty-keyring", ["--signing-key", self.rel, "--keyring", ""],
+                 "--keyring")):
+            p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                              "--commit", "2" * 40, "--source-date-epoch", "1766100000",
+                              "--rollback-index", "2", "--out",
+                              os.path.join(self.d, label + ".json"), "--json", *args)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertEqual(p.stdout, "")
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertIn(frag, json.loads(p.stderr)["error"])
+        p = self.run_tool("verify", "--manifest", mb, "--image", self.img,
+                          "--slot", "B", "--keyring", "", "--json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(p.stdout, "")
+        self.assertNotIn("Traceback", p.stderr)
+        err = json.loads(p.stderr)
+        self.assertEqual(err["error_type"], "Fail")
+        self.assertIn("--keyring", err["error"])
 
     def test_downgrade_rollback_guard_and_bcb_metadata(self):
         bcb_path = os.path.join(self.d, "bcb.bin")

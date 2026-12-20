@@ -59,8 +59,9 @@ keys    [ {key_id: 64-hex, pubkey: base64(44-byte Ed25519 SPKI DER),
 ```
 
 `keys` must be a non-empty list; duplicate `key_id` entries are refused. No
-private key is stored. `keyring-show` prints a compact status view with keys
-sorted by `key_id`, which is suitable for release-audit output.
+private key is stored. Keyring JSON loaders reject duplicate object keys and
+non-finite constants (A2-2398). `keyring-show` prints a compact status view
+with keys sorted by `key_id`, which is suitable for release-audit output.
 
 ## 4. Lifecycle and CLI workflows
 

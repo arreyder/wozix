@@ -63,8 +63,8 @@ IMAGE_SIZE = 16_777_216          # one Drive-4 style ProDOS volume, 32,768 x 512
 CHUNK_SIZE = 65_536
 NCHUNKS = IMAGE_SIZE // CHUNK_SIZE
 MAX_TRIES = 3
-SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 TOP_KEYS = {"schema", "product", "release", "target", "image", "chunk_size", "chunks", "signature"}
 RELEASE_KEYS = {"commit", "source_date_epoch", "version", "rollback_index"}
 TARGET_KEYS = {"device", "slot"}
@@ -93,6 +93,25 @@ BOOTED_NONE = 0xFF
 
 class Fail(Exception):
     pass
+
+
+def _json_no_duplicates(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON key %r" % key)
+        out[key] = value
+    return out
+
+
+def _json_reject_constant(name):
+    raise ValueError("non-finite JSON constant %s" % name)
+
+
+def _load_json_ascii(raw):
+    return json.loads(raw.decode("ascii"),
+                      object_pairs_hook=_json_no_duplicates,
+                      parse_constant=_json_reject_constant)
 
 
 def canonical(obj):
@@ -224,11 +243,13 @@ def validate_schema(m):
         raise Fail("schema/product mismatch")
     r = m["release"]
     closed(r, RELEASE_KEYS, "release", optional=("version",))
-    if not COMMIT_RE.match(str(r["commit"])):
+    if not isinstance(r["commit"], str) or not COMMIT_RE.match(r["commit"]):
         raise Fail("release.commit must be 40 lowercase hex")
     for k in ("source_date_epoch", "rollback_index"):
         if not isinstance(r[k], int) or isinstance(r[k], bool) or not 0 <= r[k] < 2**32:
             raise Fail("release.%s must be u32" % k)
+    if "version" in r and (not isinstance(r["version"], str) or not r["version"]):
+        raise Fail("release.version must be a non-empty string")
     t = m["target"]
     closed(t, TARGET_KEYS, "target")
     if t["device"] != DEVICE:
@@ -236,9 +257,12 @@ def validate_schema(m):
     check_slot(t["slot"])
     im = m["image"]
     closed(im, IMAGE_KEYS, "image")
-    if im["size"] != IMAGE_SIZE or not SHA_RE.match(str(im["sha256"])):
+    if (isinstance(im["size"], bool) or not isinstance(im["size"], int)
+            or im["size"] != IMAGE_SIZE or not isinstance(im["sha256"], str)
+            or not SHA_RE.match(im["sha256"])):
         raise Fail("image.size/sha256 invalid")
-    if m["chunk_size"] != CHUNK_SIZE:
+    if (isinstance(m["chunk_size"], bool) or not isinstance(m["chunk_size"], int)
+            or m["chunk_size"] != CHUNK_SIZE):
         raise Fail("chunk_size must be %d" % CHUNK_SIZE)
     c = m["chunks"]
     if not isinstance(c, list) or len(c) != NCHUNKS or not all(isinstance(x, str) and SHA_RE.match(x) for x in c):
@@ -247,13 +271,23 @@ def validate_schema(m):
     closed(sig, SIG_KEYS, "signature")
     if sig["alg"] != "ed25519":
         raise Fail("signature.alg must be ed25519")
+    if not isinstance(sig["key_id"], str) or not SHA_RE.match(sig["key_id"]):
+        raise Fail("signature.key_id must be 64 lowercase hex")
+    if not isinstance(sig["value"], str):
+        raise Fail("signature.value must be base64 Ed25519 signature")
+    try:
+        raw_sig = base64.b64decode(sig["value"], validate=True)
+    except (ValueError, binascii.Error):
+        raise Fail("signature.value must be base64 Ed25519 signature")
+    if len(raw_sig) != 64:
+        raise Fail("signature.value must decode to 64 bytes")
 
 
 def load_manifest(path):
     with open(path, "rb") as fh:
         raw = fh.read()
     try:
-        m = json.loads(raw.decode("ascii"))
+        m = _load_json_ascii(raw)
     except (UnicodeDecodeError, ValueError) as exc:
         raise Fail("manifest is not valid JSON (truncated?): %s" % exc)
     validate_schema(m)
@@ -307,7 +341,7 @@ def load_keyring(path):
     with open(path, "rb") as fh:
         raw = fh.read()
     try:
-        kr = json.loads(raw.decode("ascii"))
+        kr = _load_json_ascii(raw)
     except (UnicodeDecodeError, ValueError) as exc:
         raise Fail("keyring is not valid JSON (truncated?): %s" % exc)
     validate_keyring(kr)
@@ -339,6 +373,7 @@ def keyring_view(kr):
 
 def verify_manifest(m, image, slot, pub=None, bcb=None, keyring=None):
     """Fail-closed order: schema -> signature -> slot binding -> rollback -> image."""
+    validate_schema(m)
     if (pub is None) == (keyring is None):
         raise Fail("verify requires exactly one of pubkey or keyring")
     if keyring is not None:
@@ -360,7 +395,7 @@ def verify_manifest(m, image, slot, pub=None, bcb=None, keyring=None):
                 raise Fail("keyring public key %s invalid" % kid)
             try:
                 sig = base64.b64decode(m["signature"]["value"], validate=True)
-            except ValueError:
+            except (ValueError, binascii.Error):
                 raise Fail("signature value is not base64")
             if len(sig) != 64 or not ed_verify(pem, signed_body(m), sig):
                 raise Fail("Ed25519 signature invalid (manifest tampered or wrong key)")
@@ -369,7 +404,7 @@ def verify_manifest(m, image, slot, pub=None, bcb=None, keyring=None):
             raise Fail("signature key_id does not match trusted pubkey")
         try:
             sig = base64.b64decode(m["signature"]["value"], validate=True)
-        except ValueError:
+        except (ValueError, binascii.Error):
             raise Fail("signature value is not base64")
         if len(sig) != 64 or not ed_verify(pub, signed_body(m), sig):
             raise Fail("Ed25519 signature invalid (manifest tampered or wrong key)")
@@ -377,6 +412,7 @@ def verify_manifest(m, image, slot, pub=None, bcb=None, keyring=None):
         raise Fail("wrong slot: manifest is signed for slot %s, write target is slot %s"
                    % (m["target"]["slot"], slot))
     if bcb is not None:
+        validate_bcb_metadata(bcb)
         if slot == SLOTS[bcb["active"]]:
             raise Fail("refusing to stage into the active slot %s" % slot)
         if m["release"]["rollback_index"] < bcb["min_rollback"]:
@@ -520,10 +556,25 @@ def cmd_keygen(a):
 
 
 def cmd_pack(a):
-    if not COMMIT_RE.match(a.commit):
+    if not isinstance(a.commit, str) or not COMMIT_RE.match(a.commit):
         raise Fail("--commit must be 40 lowercase hex")
+    slot = check_slot(a.slot)
+    if (isinstance(a.source_date_epoch, bool)
+            or not isinstance(a.source_date_epoch, int)
+            or not 0 <= a.source_date_epoch < 2**32):
+        raise Fail("release.source_date_epoch must be u32")
+    if (isinstance(a.rollback_index, bool)
+            or not isinstance(a.rollback_index, int)
+            or not 0 <= a.rollback_index < 2**32):
+        raise Fail("release.rollback_index must be u32")
+    if a.version is not None and (not isinstance(a.version, str) or not a.version):
+        raise Fail("release.version must be a non-empty string")
+    if not a.signing_key:
+        raise Fail("--signing-key must be a non-empty path")
+    if a.keyring is not None and not a.keyring:
+        raise Fail("--keyring must be a non-empty path")
     kid = private_key_id(a.signing_key)
-    if a.keyring:
+    if a.keyring is not None:
         kr = load_keyring(a.keyring)
         rec = keyring_find(kr, kid)
         if rec is None:
@@ -536,7 +587,7 @@ def cmd_pack(a):
     if a.version:
         release["version"] = a.version
     m = {"schema": SCHEMA, "product": PRODUCT, "release": release,
-         "target": {"device": DEVICE, "slot": check_slot(a.slot)},
+         "target": {"device": DEVICE, "slot": slot},
          "image": {"size": IMAGE_SIZE, "sha256": whole},
          "chunk_size": CHUNK_SIZE, "chunks": chunks}
     sig = ed_sign(a.signing_key, signed_body(m))
@@ -561,10 +612,12 @@ def cmd_pack(a):
 
 def cmd_verify(a):
     m = load_manifest(a.manifest)
-    bcb = bcb_read(a.bcb) if a.bcb else None
+    bcb = bcb_read(a.bcb) if a.bcb is not None else None
+    if a.keyring is not None and not a.keyring:
+        raise Fail("--keyring must be a non-empty path")
     if bcb is not None:
         validate_bcb_metadata(bcb)
-    kr = load_keyring(a.keyring) if a.keyring else None
+    kr = load_keyring(a.keyring) if a.keyring is not None else None
     whole = verify_manifest(m, a.image, a.slot, pub=a.pubkey, bcb=bcb, keyring=kr)
     if a.json:
         emit_json(result("verify", manifest_schema=SCHEMA, slot=a.slot,
@@ -613,9 +666,11 @@ def cmd_bcb_validate(a):
 
 def cmd_bcb_stage(a):
     b = bcb_read(a.bcb)
+    if a.keyring is not None and not a.keyring:
+        raise Fail("--keyring must be a non-empty path")
     validate_bcb_metadata(b)
     m = load_manifest(a.manifest)
-    kr = load_keyring(a.keyring) if a.keyring else None
+    kr = load_keyring(a.keyring) if a.keyring is not None else None
     whole = verify_manifest(m, a.image, a.slot, pub=a.pubkey, bcb=b, keyring=kr)
     i = SLOTS.index(a.slot)
     b["slots"][i] = {"state": ST_PENDING, "tries": MAX_TRIES,

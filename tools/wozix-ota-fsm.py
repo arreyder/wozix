@@ -35,6 +35,7 @@ import copy
 import importlib.util
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -57,6 +58,19 @@ ST_EMPTY, ST_PENDING, ST_GOOD, ST_BAD = (
 ST_NAMES = su.ST_NAMES
 SCENARIO_SCHEMA = "wozix-ota-sim/1"
 RESULT_SCHEMA = "wozix-ota-sim-result/1"
+
+
+def _json_no_duplicates(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON key %r" % key)
+        out[key] = value
+    return out
+
+
+def _json_reject_constant(name):
+    raise ValueError("non-finite JSON constant %s" % name)
 
 
 class FsmError(Exception):
@@ -94,7 +108,9 @@ class Device:
             b = su.bcb_unpack(raw)
         except su.Fail as exc:
             raise FsmError("invalid BCB: %s" % exc)
-        return cls(b)
+        dev = cls(b)
+        dev._check_metadata()
+        return dev
 
     def _check_bcb(self, bcb=None):
         """Canonical round-trip check (closed state, CRC, field ranges)."""
@@ -102,10 +118,18 @@ class Device:
         try:
             raw = su.bcb_pack(obj)
             back = su.bcb_unpack(raw)
-        except (su.Fail, KeyError, TypeError, ValueError) as exc:
+        except (su.Fail, KeyError, TypeError, ValueError, struct.error) as exc:
             raise FsmError("invalid BCB: %s" % exc)
         if back != obj:
             raise FsmError("BCB does not round-trip through canonical format")
+
+    def _check_metadata(self, bcb=None):
+        """Check canonical rollback/boot metadata invariants."""
+        obj = self.bcb if bcb is None else bcb
+        try:
+            su.validate_bcb_metadata(obj)
+        except su.Fail as exc:
+            raise FsmError(str(exc))
 
     def bcb_bytes(self):
         return su.bcb_pack(self.bcb)
@@ -140,6 +164,18 @@ class Device:
             if act["rbi"] != b["min_rollback"]:
                 bad.append("min_rollback %d != active rbi %d"
                            % (b["min_rollback"], act["rbi"]))
+        for i, s in enumerate(b["slots"]):
+            if s["state"] == ST_PENDING and s["rbi"] < b["min_rollback"]:
+                bad.append("pending slot %s rbi %d < min_rollback %d"
+                           % (SLOTS[i], s["rbi"], b["min_rollback"]))
+        if b["booted"] != su.BOOTED_NONE:
+            if b["booted"] not in (0, 1):
+                bad.append("booted slot out of range")
+            elif b["slots"][b["booted"]]["state"] not in (ST_PENDING, ST_GOOD):
+                bad.append("booted slot %s is %s"
+                           % (SLOTS[b["booted"]],
+                              ST_NAMES.get(b["slots"][b["booted"]]["state"],
+                                           b["slots"][b["booted"]]["state"])))
         return bad
 
     def stage(self, manifest_path, image_path, slot, pub=None, keyring=None):
@@ -164,6 +200,7 @@ class Device:
             "state": ST_PENDING, "tries": su.MAX_TRIES,
             "rbi": m["release"]["rollback_index"], "sha256": whole}
         self._check_bcb(new_bcb)
+        self._check_metadata(new_bcb)
         self.bcb = new_bcb
         event = {
             "op": "stage", "slot": slot, "result": "ok",
@@ -196,6 +233,7 @@ class Device:
 
         Failure is atomic: the BCB is unchanged and FsmError is raised.
         """
+        self._check_metadata()
         i = self.bcb["booted"]
         if i == su.BOOTED_NONE or self.bcb["slots"][i]["state"] not in (ST_PENDING, ST_GOOD):
             msg = "nothing booted to commit"
@@ -207,6 +245,7 @@ class Device:
         new_bcb["active"] = i
         new_bcb["min_rollback"] = max(new_bcb["min_rollback"], s["rbi"])
         self._check_bcb(new_bcb)
+        self._check_metadata(new_bcb)
         self.bcb = new_bcb
         event = {
             "op": "commit", "result": "ok", "active": SLOTS[i],
@@ -354,7 +393,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         raw = Path(a.scenario).read_text(encoding="utf-8")
-        doc = json.loads(raw)
+        doc = json.loads(raw, object_pairs_hook=_json_no_duplicates,
+                         parse_constant=_json_reject_constant)
         validate_scenario(doc)
     except (OSError, ValueError, FsmError) as exc:
         print("wozix-ota-fsm: %s" % exc, file=sys.stderr)
@@ -364,9 +404,13 @@ def main(argv=None):
                           ensure_ascii=True) + "\n").encode("ascii")
     if a.out:
         tmp = a.out + ".new"
-        with open(tmp, "wb") as fh:
-            fh.write(payload)
-        os.replace(tmp, a.out)
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(payload)
+            os.replace(tmp, a.out)
+        except OSError as exc:
+            print("wozix-ota-fsm: %s" % exc, file=sys.stderr)
+            return 2
     else:
         sys.stdout.buffer.write(payload)
     return 0 if result["passed"] else 1

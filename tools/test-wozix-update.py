@@ -190,6 +190,63 @@ class PureHostUnitTests(unittest.TestCase):
         with self.assertRaises(wu.Fail):
             wu.validate_manifest(m)
 
+    def test_validate_manifest_strict_types_anchors_and_signature(self):
+        cases = [
+            ("size_float", lambda m: m["image"].__setitem__("size", float(SIZE)),
+             "image.size"),
+            ("chunk_size_float", lambda m: m.__setitem__("chunk_size", float(CHUNK_SIZE)),
+             "chunk_size"),
+            ("commit_int", lambda m: m["release"].__setitem__("commit", int("1" * 40)),
+             "commit"),
+            ("commit_newline", lambda m: m["release"].__setitem__("commit", COMMIT + "\n"),
+             "commit"),
+            ("epoch_bool", lambda m: m["release"].__setitem__("source_date_epoch", True),
+             "source_date_epoch"),
+            ("sha_newline", lambda m: m["image"].__setitem__("sha256", "ab" * 32 + "\n"),
+             "sha256"),
+            ("chunk_index_bool", lambda m: m["chunks"][1].__setitem__("index", True),
+             "index"),
+            ("chunk_offset_bool", lambda m: m["chunks"][0].__setitem__("offset", False),
+             "offset"),
+            ("chunk_size_float", lambda m: m["chunks"][0].__setitem__("size", float(CHUNK_SIZE)),
+             "size"),
+            ("key_id_int", lambda m: m["signature"].__setitem__("key_id", int("1" * 64)),
+             "signature.key_id"),
+            ("key_id_newline", lambda m: m["signature"].__setitem__("key_id", "ef" * 32 + "\n"),
+             "signature.key_id"),
+            ("sig_value_int", lambda m: m["signature"].__setitem__("value", 5),
+             "signature.value"),
+            ("sig_value_short", lambda m: m["signature"].__setitem__(
+                "value", base64.b64encode(b"\0" * 3).decode()), "signature.value"),
+        ]
+        for label, mutate, frag in cases:
+            m = valid_v1()
+            mutate(m)
+            with self.subTest(label=label):
+                with self.assertRaises(wu.Fail) as cm:
+                    wu.validate_manifest(m)
+                self.assertIn(frag, str(cm.exception))
+
+    def test_load_manifest_rejects_duplicate_and_nonfinite_json(self):
+        raw = wu.canonical(valid_v1()).decode("ascii")
+        cases = [
+            ("dup", raw.replace('"product":"wozix"',
+                                '"product":"wozix","product":"wozix"', 1),
+             "duplicate JSON key"),
+            ("nan", raw.replace('"source_date_epoch":1766000000',
+                                '"source_date_epoch":NaN', 1),
+             "non-finite JSON constant"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="a2-2398-json-") as d:
+            for label, text, frag in cases:
+                path = os.path.join(d, label + ".json")
+                with open(path, "w", encoding="ascii") as fh:
+                    fh.write(text)
+                with self.subTest(label=label):
+                    with self.assertRaises(wu.Fail) as cm:
+                        wu._load_json_manifest(path)
+                    self.assertIn(frag, str(cm.exception))
+
     def test_sha256_and_chunk_hashes_direct(self):
         with tempfile.TemporaryDirectory(prefix="a2-2241-unit-") as d:
             path = os.path.join(d, "small.bin")
@@ -422,6 +479,63 @@ class ManifestV1CliTests(AssetTestCase):
 
 
 class SignedABCliTests(AssetTestCase):
+    def test_invalid_key_and_empty_args_fail_cleanly(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2398-args-") as d:
+            badkey = os.path.join(d, "bad.pem")
+            with open(badkey, "w", encoding="ascii") as fh:
+                fh.write("not a key\n")
+            out = os.path.join(d, "bad.json")
+            r = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--source-date-epoch", EPOCH, "--signing-key", badkey,
+                     "--out", out])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("signing failed", r.stderr.lower())
+            self.assertFalse(os.path.exists(out))
+
+            m1 = os.path.join(d, "m1.json")
+            self.assertEqual(self.pack1(m1, key=self.rel).returncode, 0)
+            r = run(["verify", "--manifest", m1, "--image", self.img,
+                     "--pubkey", badkey])
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stdout, "")
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("bad public key", r.stderr)
+
+            r = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--source-date-epoch", EPOCH, "--signing-key", "",
+                     "--out", os.path.join(d, "empty-key.json")])
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("--signing-key", r.stderr)
+            r = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--source-date-epoch", EPOCH, "--version", "",
+                     "--out", os.path.join(d, "empty-version.json")])
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("--version", r.stderr)
+            r = run(["verify", "--manifest", m1, "--image", self.img,
+                     "--pubkey", self.rel_pub, "--bcb", ""])
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("not slot-bound", r.stderr)
+
+            m2 = os.path.join(d, "m2.json")
+            self.assertEqual(self.pack2(m2, key=self.rel).returncode, 0)
+            r = run(["verify", "--manifest", m2, "--image", self.img,
+                     "--slot", "B", "--pubkey", self.rel_pub, "--bcb", ""])
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            r = run(["pack", "--image", self.img, "--commit", COMMIT,
+                     "--source-date-epoch", EPOCH, "--slot", "B",
+                     "--rollback-index", "2", "--signing-key", self.rel,
+                     "--keyring", "", "--out", os.path.join(d, "empty-kr.json")])
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("--keyring", r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, "empty-kr.json")))
+
     def test_ab_pack_signed_deterministic_and_verify(self):
         with tempfile.TemporaryDirectory(prefix="a2-2241-ab-") as d:
             m2, m2b = os.path.join(d, "slot.json"), os.path.join(d, "slot2.json")
@@ -888,6 +1002,38 @@ class JsonOutputTests(AssetTestCase):
             p = self.pack1(None, key=self.rel, extra=["--json"])
             self.assertEqual(p.returncode, 2)
             self.assertEqual(p.stdout, "")
+
+            # Strict manifest schema errors stay clean JSON/text refusals.
+            bad_doc = read_json(m1)
+            bad_doc["signature"]["value"] = 5
+            bad_path = os.path.join(d, "bad-sig-type.json")
+            with open(bad_path, "wb") as fh:
+                fh.write(wu.canonical(bad_doc) + b"\n")
+            p = run(["verify", "--manifest", bad_path, "--image", self.img,
+                     "--pubkey", self.rel_pub, "--json"])
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(p.stdout, "")
+            self.assertNotIn("Traceback", p.stderr)
+            err = json.loads(p.stderr)
+            self.assertEqual(set(err), {"error", "error_type"})
+            self.assertIn("signature.value", err["error"])
+            raw_m1 = read_bytes(m1).decode("ascii")
+            for label, text, frag in (
+                    ("dup", raw_m1.replace('"product":"wozix"',
+                                           '"product":"wozix","product":"wozix"', 1),
+                     "duplicate JSON key"),
+                    ("nan", raw_m1.replace('"source_date_epoch":' + EPOCH,
+                                           '"source_date_epoch":NaN', 1),
+                     "non-finite JSON constant")):
+                path = os.path.join(d, label + ".json")
+                with open(path, "w", encoding="ascii") as fh:
+                    fh.write(text)
+                p = run(["verify", "--manifest", path, "--image", self.img,
+                         "--pubkey", self.rel_pub])
+                self.assertEqual(p.returncode, 1)
+                self.assertEqual(p.stdout, "")
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertIn(frag, p.stderr)
 
 
 if __name__ == "__main__":
