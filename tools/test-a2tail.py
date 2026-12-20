@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-tests for tools/a2tail.py (A2-2185/A2-2203).
+"""Self-tests for tools/a2tail.py (A2-2185/A2-2203/A2-2208).
 
 Covers schema/contract validation, deterministic 60 Hz simulation,
 three-value objective/baseline/ceiling & throughput-floor gating, known-good
@@ -28,6 +28,8 @@ TOOL = str(TOOL_PATH)
 SCENARIO_PATH = ROOT / "tests" / "perf" / "workstation-tail-latency.json"
 CANONICAL_PATH = ROOT / "tests" / "perf" / "workstation-tail-contracts.json"
 SCENARIO = json.loads(SCENARIO_PATH.read_text(encoding="utf-8"))
+FORMS_SCENARIO_PATH = ROOT / "tests" / "perf" / "workstation-tail-forms.json"
+FORMS_SCENARIO = json.loads(FORMS_SCENARIO_PATH.read_text(encoding="utf-8"))
 
 
 def copy_scenario():
@@ -679,6 +681,308 @@ class HygieneTests(unittest.TestCase):
 
     def test_default_scenario_path_resolves(self):
         self.assertEqual(Path(a2tail.default_scenario_path()), SCENARIO_PATH)
+
+
+
+def build_form_samples(doc, result):
+    """Turn a passing form-scenario simulation into form-tagged samples."""
+    form_names = [f["name"] for f in doc["interactive_forms"]]
+    runs = []
+    for run in result["runs"]:
+        users = run["users"]
+        metrics = run["metrics"]
+        forms = run["form_metrics"]
+        window_s = run["window_s"]
+        samples = []
+        im = metrics["interactive"]
+        for i in range(im["count"]):
+            user = i % users
+            form = form_names[i % len(form_names)]
+            samples.append({
+                "workload": "interactive", "user": user,
+                "form": form, "seq": (i // users) + 1,
+                "arrival_s": round(i * 1.0, 6),
+                "latency_s": forms[form]["p50_s"], "bytes": 0,
+                "entries": 0, "ok": True,
+            })
+        hm = metrics["http"]
+        for i in range(hm["count"]):
+            samples.append({
+                "workload": "http", "seq": i + 1,
+                "arrival_s": round(i * window_s / hm["count"], 6),
+                "latency_s": hm["p50_s"],
+                "bytes": hm["bytes"] // hm["count"] if hm["count"] else 0,
+                "entries": 0, "ok": True,
+            })
+        fm = metrics["fs"]
+        for i in range(fm["count"]):
+            samples.append({
+                "workload": "fs", "seq": i + 1,
+                "arrival_s": round(i * window_s / fm["count"], 6),
+                "latency_s": fm["p50_s"], "bytes": 0,
+                "entries": fm["entries"] // fm["count"] if fm["count"] else 0,
+                "ok": True,
+            })
+        runs.append({"users": users, "window_s": window_s,
+                     "samples": samples})
+    return {
+        "schema": a2tail.SAMPLES_SCHEMA,
+        "scenario": doc["name"],
+        "target": "MAME 0.285 / ROCK forms fixture",
+        "complete": True,
+        "runs": runs,
+    }
+
+
+class InteractiveFormTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.validation = a2tail.validate_scenario(FORMS_SCENARIO)
+        cls.result = a2tail.simulate_scenario(FORMS_SCENARIO)
+
+    def test_forms_scenario_and_dogfood_conventions(self):
+        v = self.validation
+        self.assertEqual(FORMS_SCENARIO["name"],
+                         "workstation-concurrency-tail-forms-v1")
+        self.assertEqual(v["seed"], 2208)
+        self.assertEqual(len(v["forms"]), 8)
+        self.assertEqual(len(v["contracts"]), 31)
+        forms = FORMS_SCENARIO["interactive_forms"]
+        commands = [f["name"] for f in forms]
+        self.assertIn("ls -al /", commands)
+        flags = {flag for f in forms for flag in f["flags"]}
+        for flag in ("-a", "-l", "-al", "-d", "-C", "-R", "-s"):
+            self.assertIn(flag, flags)
+        self.assertGreaterEqual(len({cmd.split()[0] for cmd in commands}), 3)
+        # Each form has an explicit p95 ceiling at 4 users and follows the
+        # canonical A2-2179 / os-dogfood-score.py three-value convention.
+        canonical = json.loads(
+            (ROOT / "scripts" / "perf-contracts.json").read_text(encoding="utf-8"))
+        canonical_by_name = {c["name"]: c for c in canonical["contracts"]}
+        for f in forms:
+            rows = [c for c in v["contracts"]
+                    if c.form == f["name"] and c.metric == "p95_s"
+                    and c.users == 4]
+            self.assertEqual(len(rows), 1, f["name"])
+            c = rows[0]
+            self.assertLess(c.objective, c.baseline)
+            self.assertLess(c.baseline, c.bound)
+            self.assertLessEqual(c.tolerance_pct, 25.0)
+            self.assertEqual(c.bound,
+                             a2tail.compute_ceiling(c.baseline,
+                                                    c.tolerance_pct, "s"))
+            if f.get("dogfood_contract"):
+                self.assertIn(f["dogfood_contract"], canonical_by_name)
+        mr = FORMS_SCENARIO["mame_rock"]
+        self.assertEqual(mr["sampling"]["interactive_forms"], commands)
+        self.assertIn("ls -al /", mr["commands"]["interactive"])
+        for f in forms:
+            self.assertIn(f["name"], mr["commands"]["interactive"])
+            self.assertTrue(f["flags"])
+            for flag in f["flags"]:
+                self.assertIn(flag, f["name"].split())
+
+    def test_form_validation_rejections(self):
+        def bad(mutate):
+            doc = copy.deepcopy(FORMS_SCENARIO)
+            mutate(doc)
+            with self.assertRaises(a2tail.TailError):
+                a2tail.validate_scenario(doc)
+        cases = {
+            "empty-forms": lambda d: d.__setitem__("interactive_forms", []),
+            "duplicate-form": lambda d: d["interactive_forms"][1].__setitem__(
+                "name", d["interactive_forms"][0]["name"]),
+            "flag-not-in-command": lambda d: d["interactive_forms"][0].__setitem__(
+                "flags", ["-z"]),
+            "non-option-flag": lambda d: d["interactive_forms"][0].__setitem__(
+                "flags", ["a"]),
+            "one-form": lambda d: d.__setitem__(
+                "interactive_forms", d["interactive_forms"][:1]),
+            "one-distinct-flag": lambda d: (
+                d["interactive_forms"].__setitem__(
+                    slice(None),
+                    [{"name": "ls -l /", "flags": ["-l"],
+                      "base_service_s": 0.1, "jitter_s": 0.01},
+                     {"name": "wc -l /etc/motd", "flags": ["-l"],
+                      "base_service_s": 0.1, "jitter_s": 0.01}])),
+            "zero-service": lambda d: d["interactive_forms"][0].__setitem__(
+                "base_service_s", 0),
+            "negative-jitter": lambda d: d["interactive_forms"][0].__setitem__(
+                "jitter_s", -0.01),
+            "form-extra-key": lambda d: d["interactive_forms"][0].__setitem__(
+                "bogus", 1),
+            "missing-form-ceiling": lambda d: d["contracts"].__setitem__(
+                "contracts",
+                [c for c in d["contracts"]["contracts"]
+                 if not (c.get("form") == "ls -al /")]),
+            "unknown-form-contract": lambda d: d["contracts"]["contracts"].append(
+                dict(next(c for c in d["contracts"]["contracts"]
+                          if c.get("form")), name="bogus",
+                     form="not-a-form", qualified=True,
+                     qualified_by="test", source="test")),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label=label):
+                bad(mutate)
+        # A form contract must be an interactive lower-bound latency contract.
+        base_form = next(c for c in FORMS_SCENARIO["contracts"]["contracts"]
+                         if c.get("form"))
+        for label, change in [
+            ("wrong-workload", {"workload": "http"}),
+            ("wrong-metric", {"metric": "throughput_ops_s",
+                              "direction": "higher", "unit": "ops/s",
+                              "floor": 1.0, "objective": 2.0,
+                              "baseline": 1.5}),
+            ("wrong-unit", {"unit": "cycles"}),
+        ]:
+            with self.subTest(label=label):
+                doc = copy.deepcopy(FORMS_SCENARIO["contracts"])
+                c = next(x for x in doc["contracts"] if x.get("form"))
+                c.update(change)
+                with self.assertRaises(a2tail.TailError):
+                    a2tail.validate_contracts(
+                        doc, "contracts",
+                        form_names=[f["name"] for f in
+                                    FORMS_SCENARIO["interactive_forms"]])
+
+    def test_form_simulation_metrics_and_contracts(self):
+        r = self.result
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertTrue(r["passed"])
+        self.assertEqual(r["counts"], {"PASS": 4, "FAIL": 0, "SKIP": 0})
+        form_names = [f["name"] for f in FORMS_SCENARIO["interactive_forms"]]
+        for run in r["runs"]:
+            self.assertEqual(set(run["form_metrics"]), set(form_names))
+            self.assertEqual(set(run["interactive_samples_by_form"]),
+                             set(form_names))
+            self.assertEqual(sum(run["interactive_samples_by_form"].values()),
+                             run["metrics"]["interactive"]["count"])
+            for name, fm in run["form_metrics"].items():
+                self.assertGreater(fm["count"], 0, name)
+                self.assertGreater(fm["throughput_ops_s"], 0.0, name)
+                self.assertEqual(fm["incomplete"], 0, name)
+                self.assertLessEqual(fm["p50_s"], fm["p95_s"], name)
+                self.assertLessEqual(fm["p95_s"], fm["p99_s"], name)
+                self.assertLessEqual(fm["p99_s"], fm["max_s"], name)
+            for row in run["contracts"]:
+                self.assertEqual(row["status"], "PASS", row)
+                if row["name"].startswith("form."):
+                    self.assertIn(row["form"], form_names)
+        # Form rows carry the selector and explicit ceiling; users 1..3 have
+        # the 5 generic rows and users=4 has 16 (8 generic + 8 form ceilings).
+        self.assertEqual(len(r["runs"][0]["contracts"]), 5)
+        self.assertEqual(len(r["runs"][3]["contracts"]), 16)
+        form_rows = [row for row in r["runs"][3]["contracts"]
+                     if row.get("form")]
+        self.assertEqual(len(form_rows), 8)
+        self.assertTrue(all("ceiling" in row for row in form_rows))
+
+    def test_slow_form_trips_explicit_form_ceiling(self):
+        bad = copy.deepcopy(FORMS_SCENARIO)
+        target = "ls -al /"
+        form = next(f for f in bad["interactive_forms"]
+                    if f["name"] == target)
+        form["base_service_s"] = 0.9
+        form["jitter_s"] = 0.0
+        result = a2tail.simulate_scenario(bad)
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertFalse(result["passed"])
+        rows = [row for run in result["runs"] for row in run["contracts"]
+                if row.get("form") == target and row["status"] == "FAIL"]
+        self.assertTrue(rows)
+        self.assertTrue(any("enforced ceiling" in row["reason"]
+                            for row in rows))
+
+    def test_form_contract_boundary(self):
+        contract = next(c for c in self.validation["contracts"]
+                        if c.form == "ls -al /")
+        at_edge = a2tail._eval_contract(contract, contract.bound)
+        over = a2tail._eval_contract(contract, contract.bound + 0.01)
+        self.assertEqual(at_edge["status"], "PASS")
+        self.assertEqual(at_edge["form"], "ls -al /")
+        self.assertEqual(over["status"], "FAIL")
+        self.assertIn("enforced ceiling", over["reason"])
+
+    def test_form_samples_pass_and_missing_form_is_skip(self):
+        good = build_form_samples(FORMS_SCENARIO, self.result)
+        result = a2tail.evaluate_samples(FORMS_SCENARIO, good)
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["counts"], {"PASS": 4, "FAIL": 0, "SKIP": 0})
+        for run in result["runs"]:
+            self.assertEqual(len(run["form_metrics"]), 8)
+            for fm in run["form_metrics"].values():
+                self.assertGreater(fm["count"], 0)
+
+        missing = copy.deepcopy(good)
+        run4 = next(r for r in missing["runs"] if r["users"] == 4)
+        # Relabel one form's probes so total interactive throughput stays in
+        # bounds but the form's own samples are absent; the result must SKIP,
+        # never PASS and never mask the missing form as a generic FAIL.
+        for s in run4["samples"]:
+            if s["workload"] == "interactive" and s.get("form") == "ls -al /":
+                s["form"] = "ls -a /"
+        r_missing = a2tail.evaluate_samples(FORMS_SCENARIO, missing)
+        self.assertEqual(r_missing["verdict"], "SKIP")
+        self.assertFalse(r_missing["passed"])
+        self.assertEqual(r_missing["runs"][3]["verdict"], "SKIP")
+        form_rows = [r for r in r_missing["runs"][3]["contracts"]
+                     if r.get("form") == "ls -al /"]
+        self.assertTrue(form_rows)
+        self.assertTrue(all(r["status"] == "SKIP" for r in form_rows))
+
+        # Form selection on measured interactive samples is strict.
+        no_form = copy.deepcopy(good)
+        rec = next(s for s in no_form["runs"][0]["samples"]
+                   if s["workload"] == "interactive")
+        rec.pop("form")
+        with self.assertRaises(a2tail.TailError):
+            a2tail.evaluate_samples(FORMS_SCENARIO, no_form)
+        unknown = copy.deepcopy(good)
+        rec = next(s for s in unknown["runs"][0]["samples"]
+                   if s["workload"] == "interactive")
+        rec["form"] = "ls --bogus /"
+        with self.assertRaises(a2tail.TailError):
+            a2tail.evaluate_samples(FORMS_SCENARIO, unknown)
+        wrong_wl = copy.deepcopy(good)
+        rec = next(s for s in wrong_wl["runs"][0]["samples"]
+                   if s["workload"] == "http")
+        rec["form"] = "ls -al /"
+        with self.assertRaises(a2tail.TailError):
+            a2tail.evaluate_samples(FORMS_SCENARIO, wrong_wl)
+
+    def test_form_cli_validate_selftest_determinism(self):
+        p = run_cli("--scenario", str(FORMS_SCENARIO_PATH), "--validate")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["forms"], 8)
+        self.assertEqual(doc["form_contracts"], 8)
+        self.assertEqual(doc["contracts"], 31)
+        p = run_cli("--scenario", str(FORMS_SCENARIO_PATH), "--self-test")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("a2tail: SELF-TEST PASS (24 checks)", p.stdout)
+        self.assertIn("known-bad slow interactive form", p.stdout)
+        a = run_cli("--scenario", str(FORMS_SCENARIO_PATH), "--sim")
+        b = run_cli("--scenario", str(FORMS_SCENARIO_PATH), "--sim")
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        data = json.loads(a.stdout)
+        self.assertEqual(data["verdict"], "PASS")
+        self.assertIn("form_metrics", data["runs"][0])
+        self.assertEqual(set(data["runs"][0]["form_metrics"]),
+                         {f["name"] for f in FORMS_SCENARIO["interactive_forms"]})
+        bad = copy.deepcopy(FORMS_SCENARIO)
+        next(f for f in bad["interactive_forms"]
+             if f["name"] == "ls -al /")["base_service_s"] = 0.9
+        with tempfile.TemporaryDirectory(prefix="a2tail-forms-") as td:
+            bp = Path(td) / "bad-forms.json"
+            bp.write_text(json.dumps(bad), encoding="utf-8")
+            p = run_cli("--scenario", str(bp), "--sim")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            data = json.loads(p.stdout)
+            self.assertEqual(data["verdict"], "FAIL")
+            self.assertFalse(data["passed"])
+
 
 
 if __name__ == "__main__":
