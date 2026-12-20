@@ -40,7 +40,10 @@ HOST_ENV.pop("NO_COLOR", None)
 # Findings in guest code outside this HOST-only task's fix scope.
 KNOWN_GAPS = {
     "ls -an": "lsx -n sets numeric uid/gid but does not imply -l (GNU/POSIX -n implies long format)",
-    "du -a": "du(1) implements only -s/-k; -a exits 2 with usage (OWNER example du -s/-a)",
+    # A2-2380: "du -a" removed -- du(1) gained -a in A2-2249 (du_core.h
+    # opts.all) and the dogfood gate expects rc=0 + tarin/a.txt content;
+    # the stale XFAIL record contradicted both.  check_du now asserts
+    # the per-file listing content directly.
     "rgrep -E apple|cherry t": "literal-prefix prefilter drops non-leading ERE alternatives: rgrep -E 'apple|cherry' prints apple but misses cherry (existing rgrep-ere-alt spec exercises the same class)",
 }
 
@@ -378,9 +381,26 @@ def check_du(m, tmp, tools):
              "combined options match total", "Python lstat/blocks oracle")
     ga = run([str(b), "-a", "tree"], cwd=w)
     gr = run([ref("du"), "-a", "tree"], cwd=w)
-    m.expect("du", "-a", ga.returncode == 0 and
-             ga.returncode == gr.returncode, "-a output/rc expected to match "
-             "GNU (got rc=%d)" % ga.returncode)
+    # A2-2380: assert the -a listing content, not just rc (the old row
+    # only compared rc and hid behind the stale KNOWN_GAPS XFAIL).
+    # Guest du absolutizes operands (du_absolutize) while GNU prints the
+    # relative operand; normalize both to paths relative to the work dir.
+    def rel_paths(res):
+        out = []
+        for ln in out_text(res).splitlines():
+            if not ln.split():
+                continue
+            p = ln.split()[-1]
+            if not os.path.isabs(p):
+                p = str(w / p)
+            out.append(os.path.relpath(p, w))
+        return sorted(out)
+    ga_paths, gr_paths = rel_paths(ga), rel_paths(gr)
+    want_paths = sorted(["tree/f1", "tree/f2", "tree/sub", "tree/sub/b.txt", "tree"])
+    m.expect("du", "-a", ga.returncode == 0 and ga_paths == want_paths and
+             ga_paths == gr_paths,
+             "-a lists every file (%s; GNU rc=%d)" % (ga_paths, gr.returncode),
+             "Python lstat/blocks oracle + GNU paths")
 
 
 def check_wc(m, tmp, tools):
@@ -600,6 +620,34 @@ def check_latency_hook(m):
     ]
     for ok, what in checks:
         m.expect("ls", "latency ceiling", ok, what, "os-dogfood-score.py")
+    # A2-2380 (A2-2367 Q2): the old hook only read the WINDOWS objective
+    # (9.0 s), not the enforced ceiling, and never opened the contract
+    # table.  Pin objective/baseline/ceiling for the interactive forms
+    # against scripts/perf-contracts.json (ceiling = baseline*(1+tol)).
+    try:
+        contracts = json.loads(
+            (ROOT / "scripts/perf-contracts.json").read_text())
+        by_name = {c.get("name"): c for c in contracts.get("contracts", [])}
+    except Exception as exc:  # noqa: BLE001 - reported as a FAIL row below
+        by_name = {}
+        m.expect("ls", "latency contract json", False,
+                 "perf-contracts.json unreadable: %s" % exc,
+                 "scripts/perf-contracts.json")
+    for label, rcname in (("ls -al /", "W3 lsal"), ("du /bin", "W4 du"),
+                          ("tar -cf /etc", "W5 tarcf"),
+                          ("cat /etc/hosts", "W8 hosts")):
+        c = by_name.get("dogfood:" + label) or {}
+        try:
+            derived = float(c["baseline"]) * (1 + float(c["tolerance_pct"]) / 100.0)
+            ok = (abs(float(c["ceiling"]) - derived) < 0.011
+                  and float(c["objective"]) < float(c["baseline"]) <= float(c["ceiling"]))
+        except (KeyError, TypeError, ValueError):
+            ok, derived = False, None
+        m.expect("ls", "latency %s" % label, ok,
+                 "objective=%s baseline=%s ceiling=%s derived=%s" % (
+                     c.get("objective"), c.get("baseline"), c.get("ceiling"),
+                     ("%.2f" % derived) if derived is not None else "?"),
+                 "scripts/perf-contracts.json")
     m.add("ls", "latency ceiling XFAIL", "PASS",
           "known-exceeding interactive form recorded as XFAIL (A2-2085)",
           "os-dogfood-score.py --self-test")

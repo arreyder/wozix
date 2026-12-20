@@ -88,6 +88,8 @@ P2_CHECKS = {
     # sort -r/-n/-u, grep -i/-v/-n), each rc-checked in the guest scripts.
     'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
     'grepi', 'grepv', 'grepn', 'dus', 'dua',
+    # A2-2380: wc -l/-c (A2-2367: only -w had a content assert).
+    'wcl', 'wcc',
 }
 P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # Pillar 4 window layout: (open mark, close mark, label, rc-name, objective s).
@@ -1050,6 +1052,17 @@ def fixture_self_test(root):
         'p2-lsan.out': ('. .. sub', 'sub', 'p2 ls -an has dots'),
         'p2-dus.out': ('4\ttarin', '4\ttarin\n4\ttarin', 'p2 du -s one tarin line'),
         'p2-dua.out': ('4\ttarin/a.txt', '4\ttarin', 'p2 du -a lists tarin/a.txt'),
+        'p2-wcl.out': ('3', '2', 'p2 wc -l == 3'),
+        'p2-wcc.out': ('6', '5', 'p2 wc -c == 6'),
+        'p2-grep.out': ("it's quoted", 'nothing', 'p2 grep quoted'),
+        'p2-grepc.out': ('1', '2', 'p2 grep -c hello == 1'),
+        'p2-cut.out': ('1\n2\n3', '1 2', 'p2 cut -c1 == 1,2,3'),
+        'p2-tr.out': ('B\nC\nA', 'b c a', 'p2 tr a-zA-Z == B,C,A'),
+        'p2-du.out': ('4\ttarin/a.txt\n4\ttarin', '4\tother', 'p2 du lists tarin'),
+        'p2-stat.out': ('p2-catbig.out Access: (0644)', 'other.out',
+                        'p2 stat names p2-catbig.out'),
+        'p2-catbig.out': ('x' * 4097 + '\nhello\n', 'x' * 4096,
+                          'p2 catbig >4096 + hello'),
         'p3-typed.txt': ('p3-typed', 'wrong', 'p3 typed'),
         'p3-col0.txt': ('p3-col0', 'wrong', 'p3 col-0 delete'),
         'p3-eol.txt': ('slot 7', '', 'p3 eol delete ran lsslot'),
@@ -1121,7 +1134,7 @@ def fixture_self_test(root):
         'tar-tf', 'tar-a', 'tar-b', 'du', 'df', 'ps', 'id', 'which', 'lsslot',
         'free', 'date', 'uname', 'uptime', 'dmesg', 'stat', 'grepc', 'find', 'strings',
         'lsi', 'lsC', 'lsd', 'lsR', 'lsan', 'wcw', 'sortr', 'sortn', 'sortu',
-        'grepi', 'grepv', 'grepn', 'dus', 'dua',
+        'grepi', 'grepv', 'grepn', 'dus', 'dua', 'wcl', 'wcc',
     )
     p1 = [(f'P1 {name} rc=0', f'P1 {name} rc=1', f'p1 {name} rc=0', 'FAIL')
           for name in p1_success]
@@ -1197,10 +1210,11 @@ def fixture_self_test(root):
 
     rc, rows = score()
     expected = {row for _, _, row, _ in mutations}
-    # 166 rows are defined by the guest gate (138 pre-A2-2249 + 14 option
-    # rc rows + 14 option content rows). Check the set as well as
+    # 177 rows are defined by the guest gate (138 pre-A2-2249 + 14 option
+    # rc rows + 14 option content rows + 2 A2-2380 wc rc rows + 9 A2-2380
+    # backfilled content rows). Check the set as well as
     # the count, so accidental missing checks and untested additions fail.
-    if rc != 0 or set(rows) != expected or len(rows) != 166 or set(rows.values()) != {'PASS'}:
+    if rc != 0 or set(rows) != expected or len(rows) != 177 or set(rows.values()) != {'PASS'}:
         print(f'  FAIL known-good: rc={rc}, checks={len(rows)}, '
               f'missing={sorted(expected - rows.keys())}, '
               f'uncovered={sorted(rows.keys() - expected)}, '
@@ -1839,6 +1853,24 @@ def main():
     dus = [ln for ln in (read(os.path.join(ex, 'p2-dus.out')) or '').splitlines() if ln.strip()]
     s.add(2, 'p2 du -s one tarin line', len(dus) == 1 and 'tarin' in dus[0], repr(dus[:2]))
     s.add(2, 'p2 du -a lists tarin/a.txt', 'tarin/a.txt' in (read(os.path.join(ex, 'p2-dua.out')) or ''))
+    # A2-2380: backfill content asserts for pre-A2-2249 forms that were
+    # rc-only (A2-2367 cross-cutting finding 1).  rc alone cannot prove
+    # the flag/operand produced the right bytes.
+    wcl = re.findall(r'\d+', read(os.path.join(ex, 'p2-wcl.out')) or '')
+    s.add(2, 'p2 wc -l == 3', wcl == ['3'], repr(wcl))
+    wcc = re.findall(r'\d+', read(os.path.join(ex, 'p2-wcc.out')) or '')
+    s.add(2, 'p2 wc -c == 6', wcc == ['6'], repr(wcc))
+    s.add(2, 'p2 grep quoted', 'quoted' in (read(os.path.join(ex, 'p2-grep.out')) or ''))
+    grepc = (read(os.path.join(ex, 'p2-grepc.out')) or '').strip()
+    s.add(2, 'p2 grep -c hello == 1', grepc == '1', repr(grepc[:40]))
+    s.add(2, 'p2 cut -c1 == 1,2,3', (read(os.path.join(ex, 'p2-cut.out')) or '').split() == ['1', '2', '3'])
+    s.add(2, 'p2 tr a-zA-Z == B,C,A', (read(os.path.join(ex, 'p2-tr.out')) or '').split() == ['B', 'C', 'A'])
+    s.add(2, 'p2 du lists tarin', 'tarin' in (read(os.path.join(ex, 'p2-du.out')) or ''))
+    s.add(2, 'p2 stat names p2-catbig.out', 'p2-catbig.out' in (read(os.path.join(ex, 'p2-stat.out')) or ''))
+    catbig = read(os.path.join(ex, 'p2-catbig.out')) or ''
+    s.add(2, 'p2 catbig >4096 + hello',
+          len(catbig.encode('utf-8', 'replace')) > 4096 and catbig.rstrip().endswith('hello'),
+          '%d bytes' % len(catbig))
     s.add(2, 'p2 tarlist paths', 'tarin/a.txt' in (read(os.path.join(ex, 'p2-tarlist.out')) or ''))
     uname = read(os.path.join(ex, 'p2-uname.out')) or ''
     s.add(2, 'p2 uname Wozix', 'Wozix' in uname, uname.strip()[:60])
