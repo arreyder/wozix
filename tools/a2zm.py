@@ -1388,19 +1388,28 @@ def main(argv=None) -> int:
                         help="validate header/layout and emit JSON summary; do not run")
     args = parser.parse_args(argv)
 
+    json_mode = bool(args.json or args.validate)
+
+    def fail(message, code):
+        if json_mode:
+            print(json.dumps({"error": message, "status": "error"},
+                             sort_keys=True, separators=(",", ":")),
+                  file=sys.stderr)
+        else:
+            print(f"a2zm: {message}", file=sys.stderr)
+        return code
+
     try:
         with open(args.story, "rb") as fh:
             data = fh.read()
     except OSError as exc:
-        print(f"a2zm: {exc}", file=sys.stderr)
-        return 2
+        return fail(str(exc), 2)
 
     if args.validate:
         try:
             info = validate_story(data)
         except ZmError as exc:
-            print(f"a2zm: {exc}", file=sys.stderr)
-            return 1
+            return fail(str(exc), 1)
         sys.stdout.write(json.dumps(info, sort_keys=True, indent=2) + "\n")
         sys.stdout.flush()
         return 0
@@ -1412,8 +1421,7 @@ def main(argv=None) -> int:
             with open(args.input_file, "r", encoding="utf-8") as fh:
                 input_src = fh.read().splitlines()
         except (OSError, UnicodeError) as exc:
-            print(f"a2zm: {exc}", file=sys.stderr)
-            return 2
+            return fail(str(exc), 2)
     else:
         def _stdin_line():
             line = sys.stdin.readline()
@@ -1427,16 +1435,14 @@ def main(argv=None) -> int:
         try:
             save_store = FileSaveStore(args.save_file)
         except ZmError as exc:
-            print(f"a2zm: {exc}", file=sys.stderr)
-            return 2
+            return fail(str(exc), 2)
 
     try:
         interp = Interpreter(data, input_lines=input_src, seed=args.seed,
                              max_steps=args.max_steps, save_store=save_store)
         interp.run()
     except ZmError as exc:
-        print(f"a2zm: {exc}", file=sys.stderr)
-        return 1
+        return fail(str(exc), 1)
     if args.json:
         info = validate_story(data)
         transcript = {
