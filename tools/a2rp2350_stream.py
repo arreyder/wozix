@@ -21,12 +21,19 @@ Wire format (`RS`, version 1), all integers little-endian:
     12  n  payload
     12+n 2 CRC-16/CCITT-FALSE over bytes 0..12+n
 
-START payload is `<IIH`: total image bytes, CRC-32 of the whole image, chunk
-size. DATA payload is one chunk (<= chunk size). END has no payload and sets
-offset to the total image size. ACK/NACK responses carry `<I` next expected
-offset; NACK statuses describe the refusal/retry reason. The host is
-stop-and-wait, retries a timed-out or retryable-NACKed request up to bounded
-`--retries`, verifies every ACK offset, and aborts on failure. It is a
+START payload is `<IIH32s`: total image bytes, CRC-32 of the whole image,
+chunk size, SHA-256 of the whole image (legacy 10-byte `<IIH` START frames
+without the digest are still accepted, with SHA-256 verification skipped).
+The START header offset is 0 for a fresh stream or the resume offset for a
+resume request: a receiver holding a matching in-progress image ACKs with
+its received byte count and the host continues DATA from there; a resume
+request to an idle receiver or for a mismatched image is refused. DATA
+payload is one chunk (<= chunk size). END has no payload and sets offset to
+the total image size; the receiver verifies whole-image CRC-32 and, when
+present, SHA-256 before ACKing END. ACK/NACK responses carry `<I` next
+expected offset; NACK statuses describe the refusal/retry reason. The host
+is stop-and-wait, retries a timed-out or retryable-NACKed request up to
+bounded `--retries`, verifies every ACK offset, and aborts on failure. It is a
 reference protocol for a future matching RP2350 receiver: this task changes
 0 firmware bytes, and the wire magic is deliberately distinct from the live
 WPU `WP` allowlist, so pointing current WPU firmware at it fails closed.
@@ -36,6 +43,7 @@ Exit codes: 0 streamed (or dry-run), 1 refused/failed, 2 usage/validation,
 """
 import argparse
 import binascii
+import hashlib
 import json
 import math
 import os
@@ -76,18 +84,22 @@ REQUEST_TYPES = (T_START, T_DATA, T_END, T_ABORT)
 ST_OK, ST_BAD_MAGIC, ST_BAD_VERSION, ST_BAD_TYPE = 0x00, 0x01, 0x02, 0x03
 ST_BAD_LEN, ST_BAD_CRC, ST_BAD_OFFSET, ST_IMAGE_CRC = 0x04, 0x05, 0x06, 0x07
 ST_BUSY, ST_ABORTED, ST_TOO_LARGE, ST_PROTOCOL = 0x08, 0x09, 0x0A, 0x0B
+ST_IMAGE_SHA256 = 0x0C
 STATUS_NAMES = {
     ST_OK: 'ok', ST_BAD_MAGIC: 'bad magic', ST_BAD_VERSION: 'bad version',
     ST_BAD_TYPE: 'bad type', ST_BAD_LEN: 'bad length', ST_BAD_CRC: 'bad CRC',
     ST_BAD_OFFSET: 'bad offset', ST_IMAGE_CRC: 'image CRC mismatch',
     ST_BUSY: 'busy', ST_ABORTED: 'aborted', ST_TOO_LARGE: 'too large',
-    ST_PROTOCOL: 'protocol error',
+    ST_PROTOCOL: 'protocol error', ST_IMAGE_SHA256: 'image SHA-256 mismatch',
 }
 RETRYABLE_NACK = (ST_BAD_CRC, ST_BUSY)
 MOCK_FAULTS = (
     'none', 'drop-data-once', 'nack-data-once', 'corrupt-ack-once',
-    'corrupt-image', 'truncate-end', 'refuse-start', 'drop-end-once',
+    'corrupt-image', 'corrupt-sha', 'truncate-end', 'refuse-start',
+    'drop-end-once',
 )
+START_PAYLOAD = struct.Struct('<IIH32s')
+LEGACY_START_PAYLOAD = struct.Struct('<IIH')
 
 
 class StreamError(Exception):
@@ -126,6 +138,10 @@ def crc16(data):
 
 def image_crc32(data):
     return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def image_sha256(data):
+    return hashlib.sha256(bytes(data)).digest()
 
 
 def encode_frame(kind, seq=0, status=ST_OK, offset=0, payload=b''):
@@ -270,12 +286,14 @@ class MockReceiver:
 
     def __init__(self, drop_data_once=False, nack_once=False,
                  corrupt_ack_once=False, corrupt_image=False,
+                 corrupt_sha=False,
                  truncate_end=False, refuse_start=False, drop_end_once=False,
                  silent=False):
         self.drop_data_once = drop_data_once
         self.nack_once = nack_once
         self.corrupt_ack_once = corrupt_ack_once
         self.corrupt_image = corrupt_image
+        self.corrupt_sha = corrupt_sha
         self.truncate_end = truncate_end
         self.refuse_start = refuse_start
         self.drop_end_once = drop_end_once
@@ -284,6 +302,7 @@ class MockReceiver:
         self.total = 0
         self.chunk_size = 0
         self.expected_crc = 0
+        self.expected_sha256 = None
         self.received = 0
         self._image = bytearray()
         self.frames_in = []
@@ -382,17 +401,33 @@ class MockReceiver:
             self._reply(T_NACK, frame.seq, ST_BAD_TYPE, nxt)
 
     def _on_start(self, frame):
-        if frame.status != ST_OK or frame.offset != 0 or len(frame.payload) != 10:
-            code = ST_BAD_LEN if len(frame.payload) != 10 else ST_PROTOCOL
+        if frame.status != ST_OK or len(frame.payload) not in (10, 42):
+            code = ST_BAD_LEN if len(frame.payload) not in (10, 42) else ST_PROTOCOL
             self._reply(T_NACK, frame.seq, code, 0)
             return
         if self.refuse_start:
             self._reply(T_NACK, frame.seq, ST_PROTOCOL, 0)
             return
+        if len(frame.payload) == 42:
+            total, expected_crc, chunk_size, sha = START_PAYLOAD.unpack(
+                frame.payload)
+        else:
+            total, expected_crc, chunk_size = LEGACY_START_PAYLOAD.unpack(
+                frame.payload)
+            sha = None
         if self.state == 'receiving':
-            self._reply(T_NACK, frame.seq, ST_BUSY, self.received)
+            # Resume handshake: START header offset > 0 resumes a matching
+            # in-progress image; the ACK carries the held byte count.
+            if frame.offset and total == self.total \
+                    and expected_crc == self.expected_crc \
+                    and sha == self.expected_sha256:
+                self._reply(T_ACK, frame.seq, ST_OK, self.received)
+            else:
+                self._reply(T_NACK, frame.seq, ST_BUSY, self.received)
             return
-        total, expected_crc, chunk_size = struct.unpack('<IIH', frame.payload)
+        if frame.offset:
+            self._reply(T_NACK, frame.seq, ST_BAD_OFFSET, 0)
+            return
         if total == 0:
             self._reply(T_NACK, frame.seq, ST_PROTOCOL, 0)
             return
@@ -406,6 +441,11 @@ class MockReceiver:
         self.total = total
         self.chunk_size = chunk_size
         self.expected_crc = expected_crc ^ (1 if self.corrupt_image else 0)
+        self.expected_sha256 = sha
+        if self.corrupt_sha and self.expected_sha256 is not None:
+            tampered = bytearray(self.expected_sha256)
+            tampered[0] ^= 0xFF
+            self.expected_sha256 = bytes(tampered)
         self.received = 0
         self._image = bytearray()
         self.aborted = False
@@ -476,6 +516,10 @@ class MockReceiver:
         if (zlib.crc32(self._image) & 0xFFFFFFFF) != self.expected_crc:
             self._reply(T_NACK, frame.seq, ST_IMAGE_CRC, self.received)
             return
+        if self.expected_sha256 is not None \
+                and image_sha256(self._image) != self.expected_sha256:
+            self._reply(T_NACK, frame.seq, ST_IMAGE_SHA256, self.received)
+            return
         if self.truncate_end:
             self._reply(T_NACK, frame.seq, ST_PROTOCOL, max(0, self.received - 1))
             return
@@ -490,6 +534,7 @@ class MockReceiver:
         self.total = 0
         self.chunk_size = 0
         self.expected_crc = 0
+        self.expected_sha256 = None
         self.received = 0
         self._image = bytearray()
         self._reply(T_ACK, frame.seq, ST_ABORTED, 0)
@@ -596,6 +641,8 @@ class ImageStreamer:
         self.say = say
         self.image_bytes = 0
         self.image_crc32 = 0
+        self.image_sha256 = b''
+        self.resumed_from = 0
         self.chunks = 0
         self.frames_sent = 0
         self.data_frames = 0
@@ -676,7 +723,7 @@ class ImageStreamer:
                     raise Refused('receiver ACK status %s for %s seq %d' %
                                   (STATUS_NAMES.get(resp.status, hex(resp.status)),
                                    label, seq), resp.status)
-                if nxt != expected_next:
+                if expected_next is not None and nxt != expected_next:
                     raise Refused('receiver acknowledged offset %d, expected %d'
                                   % (nxt, expected_next), ST_PROTOCOL)
                 self.acks += 1
@@ -684,25 +731,39 @@ class ImageStreamer:
                 return nxt
         raise NoAnswer('%s after %d attempts' % (last_reason, self.retries))
 
-    def run(self, image):
+    def run(self, image, resume_offset=0):
         self.image_bytes = len(image)
         self.image_crc32 = image_crc32(image)
+        self.image_sha256 = image_sha256(image)
+        if not 0 <= resume_offset <= len(image):
+            raise Refused('resume offset %d outside image of %d bytes'
+                          % (resume_offset, len(image)), ST_BAD_OFFSET)
         self.chunks = (len(image) + self.chunk_size - 1) // self.chunk_size
         try:
             self._progress('streaming %d bytes in %d chunks of %d over %s' %
                            (self.image_bytes, self.chunks, self.chunk_size,
                             self.transport_name))
-            start = struct.pack('<IIH', self.image_bytes, self.image_crc32,
-                                self.chunk_size)
-            self._request(T_START, 0, 0, start, expected_next=0)
+            start = START_PAYLOAD.pack(self.image_bytes, self.image_crc32,
+                                       self.chunk_size, self.image_sha256)
+            acked = self._request(T_START, 0, resume_offset, start,
+                                  expected_next=None)
+            if resume_offset == 0 and acked != 0:
+                raise Refused('fresh START acknowledged offset %d' % acked,
+                              ST_PROTOCOL)
+            if acked > self.image_bytes or \
+                    (acked % self.chunk_size and acked != self.image_bytes):
+                raise Refused('resume acknowledged unaligned offset %d'
+                              % acked, ST_BAD_OFFSET)
+            self.resumed_from = acked
             seq = 1
-            for index in range(self.chunks):
-                offset = index * self.chunk_size
+            offset = acked
+            while offset < self.image_bytes:
                 payload = image[offset:offset + self.chunk_size]
                 self._request(T_DATA, seq & 0xFF, offset, payload,
                               expected_next=offset + len(payload))
                 self._last_seq = (seq + 1) & 0xFF
                 self._last_offset = offset + len(payload)
+                offset += len(payload)
                 seq += 1
                 percent = (offset + len(payload)) * 100 // self.image_bytes
                 if percent >= self._shown + 25:
@@ -723,6 +784,8 @@ class ImageStreamer:
                 'transport': self.transport_name,
                 'image_bytes': self.image_bytes,
                 'image_crc32': self.image_crc32,
+                'image_sha256': self.image_sha256.hex(),
+                'resumed_from': self.resumed_from,
                 'chunk_size': self.chunk_size,
                 'chunks': self.chunks,
                 'frames_sent': self.frames_sent,
@@ -749,6 +812,7 @@ def make_mock_receiver(fault='none'):
         nack_once=fault == 'nack-data-once',
         corrupt_ack_once=fault == 'corrupt-ack-once',
         corrupt_image=fault == 'corrupt-image',
+        corrupt_sha=fault == 'corrupt-sha',
         truncate_end=fault == 'truncate-end',
         refuse_start=fault == 'refuse-start',
         drop_end_once=fault == 'drop-end-once',
@@ -765,6 +829,8 @@ def dry_run_result(image, args):
         'transport': args.transport,
         'image_bytes': len(image),
         'image_crc32': image_crc32(image),
+        'image_sha256': image_sha256(image).hex(),
+        'resumed_from': getattr(args, 'resume_offset', 0),
         'chunk_size': args.chunk_size,
         'chunks': chunks,
         'frames_planned': chunks + 2,
@@ -826,6 +892,9 @@ def main(argv=None):
                     help='print one deterministic JSON result object on stdout')
     ap.add_argument('--mock-fault', choices=MOCK_FAULTS, default='none',
                     help='deterministic mock receiver fault injection (mock only)')
+    ap.add_argument('--resume-offset', type=number, default=0,
+                    help='resume a matching in-progress receiver session at '
+                         'this byte offset (0 = fresh stream)')
     args = ap.parse_args(argv)
 
     def fail_usage(message):
@@ -846,6 +915,8 @@ def main(argv=None):
         fail_usage('--host must be a non-empty host name or address')
     if args.mock_fault != 'none' and args.transport != 'mock':
         fail_usage('--mock-fault is only valid with --transport mock')
+    if args.resume_offset < 0:
+        fail_usage('--resume-offset must not be negative')
 
     try:
         st = os.stat(args.image)
@@ -865,6 +936,9 @@ def main(argv=None):
     if not image or len(image) > MAX_IMAGE_BYTES:
         fail_usage('image size %d is outside 1..%d bytes' %
                    (len(image), MAX_IMAGE_BYTES))
+    if args.resume_offset > len(image):
+        fail_usage('--resume-offset %d exceeds image size %d' %
+                   (args.resume_offset, len(image)))
 
     say = lambda text: print('a2rp2350_stream: ' + text,
                              file=(sys.stderr if args.json else sys.stdout),
@@ -892,7 +966,7 @@ def main(argv=None):
         transport = open_transport(args)
         streamer = ImageStreamer(transport, args.chunk_size, args.timeout,
                                  args.retries, args.transport, say)
-        result = streamer.run(image)
+        result = streamer.run(image, resume_offset=args.resume_offset)
         emit(result)
         return 0
     except Refused as exc:
@@ -915,6 +989,8 @@ def main(argv=None):
         'schema': RESULT_SCHEMA, 'ok': False, 'status': status,
         'error': error, 'dry_run': False, 'transport': args.transport,
         'image_bytes': len(image), 'image_crc32': image_crc32(image),
+        'image_sha256': image_sha256(image).hex(),
+        'resumed_from': args.resume_offset,
         'chunk_size': args.chunk_size,
         'chunks': (len(image) + args.chunk_size - 1) // args.chunk_size,
         'timeout': args.timeout, 'retries': args.retries,
