@@ -8,6 +8,50 @@ by A2-2170 are in
 [architecture/a2-tnfs.md](architecture/a2-tnfs.md) (`tools/a2_tnfs.py`,
 `tools/test-a2_tnfs.py`).
 
+## A2-2301 hardening: deterministic `--json`, bounded I/O, fail-closed validation
+
+The legacy UDP client now has a strict machine-readable contract while
+preserving the plain `ls`/`cat`/`put`/`stat` output and the existing wire
+table above:
+
+- `--json` (accepted before or after the subcommand) emits exactly one
+deterministic, key-sorted, compact JSON object on stdout (schema
+`a2tnfs-result-v1`), with no elapsed-time/timing fields. Success objects
+carry `schema`, `ok:true`, `status:"ok"`, `op`, `host`, `port`, `timeout`,
+`retries`, `server`, `mountpoint` and operation fields: `ls` adds `path`,
+`count`, `entries` (`name`, `type` `"file"`/`"dir"`, `size`, sorted by
+name); `cat` adds `path`, `bytes`, `data_hex`; `stat` adds `path`, `mode`,
+`mode_hex`, `size`, `is_dir`; `put` adds `path`, `local`, `bytes`, `chunks`.
+- Validation/usage failures under `--json` (including argparse errors) emit
+one object with `schema`, `ok:false`, `status:"invalid"`, `error` and exit
+2, plus `a2tnfs: <message>` on stderr; no datagram is sent. Runtime failures
+use `status:"tnfs_error"` (exit 1, with `error_code`, `error_name`, `cmd`),
+`status:"network_error"` (exit 3) or `status:"codec_error"` (exit 3, exit
+codes otherwise unchanged). Plain-mode errors write only `a2tnfs: ...` to
+stderr.
+- Bounded fail-closed validation occurs before any socket or mount:
+`--timeout` must be finite and `0 < timeout <= MAX_TIMEOUT` (60 s),
+`--retries` must be `0..MAX_RETRIES` (20), `--port` is `1..65535`,
+`--host` is a non-empty hostname/address without whitespace/control bytes,
+`--server` is at most 255 UTF-8 bytes without NUL, and every path/mountpoint
+must be absolute, at most 255 UTF-8 bytes, without NUL or `..` segments.
+`put` reads its local file/stdin before mounting, so missing/unreadable
+input fails with exit 2 without touching the network. Library constructors
+and path methods enforce the same guards (`TnfsConfigError`); packet
+requests/responses over `MAX_PACKET` (4096) fail closed locally.
+- Session cleanup is best-effort UMOUNT plus socket close on operation
+errors; a short WRITE count fails closed as a network error. Retries resend
+the identical packet/seq (WRITE replay-safe), stale/wrong-cmd replies are
+ignored, and truncated/oversized replies fail closed immediately.
+- Tests: `scripts/test-a2tnfs.py` is the comprehensive loopback/mock suite
+(fake tnfsd on 127.0.0.1, JSON determinism/schema, every CLI validation
+path, bounded timeout/retry exhaustion, dropped/stale/malformed/oversize/
+short-write faults, session cleanup and wiring hygiene) wired into
+`scripts/test-trunk-ci.sh --host-only`; the original 24-test
+`tools/test-a2tnfs.py` remains in `tools/Makefile test` and
+`scripts/test-a2tnfs.sh` runs both. Both suites are pure HOST (0 guest/
+kernel/SDK bytes, 0 MAME boots, 0 Docker, no external network/hardware).
+
 ## Use
 
 ```
