@@ -367,6 +367,19 @@ class CliTests(unittest.TestCase):
         proc = self.run_cli("--schema", EXAMPLE, "--check", "--emit", "c")
         self.assertEqual(proc.returncode, 2)
 
+    def test_malformed_json_exits_2(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            proc = self.run_cli("--schema", str(bad))
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("cannot parse", proc.stderr)
+
+    def test_unknown_emit_format_exits_2(self):
+        proc = self.run_cli("--schema", EXAMPLE, "--emit", "bogus")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid choice", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
