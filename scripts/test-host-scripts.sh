@@ -186,6 +186,8 @@ echo "== host-scripts: a2tail-live 1..4-user matrix report + FS bound (A2-2340) 
 echo "SKIP: scripts/test-tail-latency-matrix.py (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: workstation tail-latency profile/raw-sample scoring (A2-2413/A2-2443) =="
 echo "SKIP: scripts/test-workstation-tail-latency-host.py (excluded from public repo: private lab infrastructure)"
+echo "== host-scripts: workstation tail-latency concurrency regressions (A2-2470) =="
+echo "SKIP: scripts/test-workstation-tail-concurrency-host.py (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: wozix Stage-1 SSH bridge (A2-1075) =="
 python3 -I -B tests/wozix/ssh-bridge-test.py
 echo "== host-scripts: wozix Stage-1 SSH bridge contract (A2-1471) =="
