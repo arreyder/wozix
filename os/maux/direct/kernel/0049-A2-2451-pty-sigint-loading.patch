@@ -1,0 +1,90 @@
+From 80c7ef4be7ca01f95268a3426e0239b5054593db Mon Sep 17 00:00:00 2001
+From: agent-3 <agent-3@wozix.invalid>
+Date: Sun, 20 Dec 2026 05:22:30 -0600
+Subject: [PATCH] A2-2451: a PTY ^C before the shell declares its job stops the
+ spawn's load
+
+---
+ src/kernel/kdevblk.s  | 32 +++++++++++++++++++++++++++++---
+ src/kernel/process2.s |  3 +++
+ 2 files changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
+index cfba537..c86b813 100644
+--- a/src/kernel/kdevblk.s
++++ b/src/kernel/kdevblk.s
+@@ -1355,10 +1355,13 @@ PTYW_PAR     ds 1                ;its parent (for the wake)
+ * -- through PRC_SIG_SND, DFL is PRC_DIE $82 + adopt + wake the
+ * -- parent), refused for an unused/zombie/root-tier target.
+ * -- The pair is PTY_PAIR. Clobbers the usual kernel scratch.
++* -- A2-2451: no live target (none declared, or a dead one) means
++* -- the shell is between reading the line and declaring its job,
++* -- so the ^C is posted for the loader instead (:post).
+ PTY_SIGINT_SG
+             ldx   PTY_PAIR
+             lda   PTY_FG,x
+-            beq   :none
++            beq   :post
+             sta   PTYW_PID
+             jsr   PCB_PTR_FOR
+             stz   BANKSEL
+@@ -1366,9 +1369,9 @@ PTY_SIGINT_SG
+             ldx   #4
+             jsr   PCB_RD_FIELDS
+             lda   K_PCB_SCRATCH
+-            beq   :none               ;unused slot
++            beq   :post               ;unused slot
+             cmp   #PCB_ZOMBIE
+-            beq   :none               ;already dead
++            beq   :post               ;already dead
+             lda   K_PCB_SCRATCH+3
+             beq   :none               ;root tier: refused
+             sta   PTYW_PAR
+@@ -1404,6 +1407,29 @@ PTY_SIGINT_SG
+             lda   PTYW_PAR
+             jsr   SCH_WAKEUP
+ :none       rts
++* -- :post -- A2-885 console rule (PRC_INTR_SWP -> LDR_INT) for a
++* -- PTY: LDR_INT := the pair's slave OFT + $81, the very value
++* -- LDR_INT_MINE derives from a loader whose fd 0 is that slave
++* -- (fdobj - (FD_DEV_BASE-1); console posts are 1..4, so bit 7
++* -- marks a PTY post). A pair has one slave OFT (A2-1533). The
++* -- spawn keeps a bit-7 post (process2.s :bankok); the pair's
++* -- next committed line clears it (bank1_pty.inc), so a ^C at an
++* -- idle prompt never stops the command typed after it.
++:post       ldx   #OFT_COUNT-1
++:scan       lda   OFT_TYPE,x
++            cmp   #OFT_PTYS
++            bne   :snext
++            lda   OFT_PIPE,x
++            cmp   PTY_PAIR
++            beq   :found
++:snext      dex
++            bne   :scan
++            rts                       ;no slave open: nothing to stop
++:found      txa
++            clc
++            adc   #$81
++            sta   LDR_INT
++            rts
+ 
+ 
+ *---------------------------------------------------------------
+diff --git a/src/kernel/process2.s b/src/kernel/process2.s
+index 3928804..c996add 100644
+--- a/src/kernel/process2.s
++++ b/src/kernel/process2.s
+@@ -98,7 +98,10 @@ PRC_SPAWN
+             lda   K_CURPID
+             sta   PRC_PAR_PID
+             sta   LDR_RUN                ;A2-885: a ^C now stops this
++            bit   LDR_INT                ;A2-2451: keep a PTY post (bit 7,
++            bmi   :ldkeep                ;kdevblk.s PTY_SIGINT_SG :post)
+             stz   LDR_INT                ;load (procspawn3.s :rdloop)
++:ldkeep
+ 
+             lda   PRC_CHLD_BANK
+             jsr   PRC_STMP_BANK
+-- 
+2.53.0
+

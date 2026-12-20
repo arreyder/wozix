@@ -281,6 +281,10 @@ b1_pty_wrms:
         bne     @notsig
         jmp     @sigint
 @notsig:
+        bit     K_LDR_INT               ; A2-2451: a key after a ^C
+        bpl     @nopost                 ; spends its PTY loader post
+        stz     K_LDR_INT               ; (kdevblk.s PTY_SIGINT_SG)
+@nopost:
         ldx     K_PTY_PAIR
         lda     K_PTY_MODE,x
         and     #K_TMD_ICANON

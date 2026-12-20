@@ -6,6 +6,9 @@
 #  2. dynamic: inside a private TMPDIR sandbox the known-bad fixture
 #     really leaks on failure while the guarded pattern leaves nothing on
 #     PASS, FAIL and SIGTERM, and runs with RLIMIT_CORE=0.
+# A2-2504: the SIGTERM fixture runs in its own process group (setsid) and
+# the harness kills the group, proves no process survives, and traps
+# EXIT/INT/TERM/HUP to reap any active group and remove $SB.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -13,7 +16,18 @@ ulimit -c 0
 LINT="python3 -I -B scripts/check-tmp-guards.py"
 FX=scripts/fixtures/tmp-guards
 SB=$(mktemp -d "${TMPDIR:-/tmp}/a2-tmpguard-selftest.XXXXXX")
-trap 'rm -rf "$SB"' EXIT
+ACTIVE_PGID=""
+cleanup() {
+    if [ -n "$ACTIVE_PGID" ]; then
+        kill -TERM -- "-$ACTIVE_PGID" 2>/dev/null || true
+        kill -KILL -- "-$ACTIVE_PGID" 2>/dev/null || true
+        kill -KILL "$ACTIVE_PGID" 2>/dev/null || true
+    fi
+    rm -rf "$SB"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 PASS=0; FAIL=0
 note() { if [ "$1" = 0 ]; then PASS=$((PASS+1)); echo "  ok   $2"; else FAIL=$((FAIL+1)); echo "  FAIL $2"; fi; }
 expect() { # file rule
@@ -52,9 +66,26 @@ for mode in pass fail; do
     [ "$(leftovers "$s")" = 0 ] && [ $rc = $f ]; note $? "guarded fixture leaves 0 entries on ${mode^^} (rc=$rc)"
 done
 s=$SB/good-term; mkdir "$s"; fifo=$SB/ready; mkfifo "$fifo"
-TMPDIR=$s A2_FIXTURE_SLEEP=1 sh $FX/good-guarded.sh >"$fifo" & pid=$!
-read -r _ <"$fifo"; kill -TERM $pid; wait $pid; rc=$?
+TMPDIR=$s A2_FIXTURE_SLEEP=1 setsid sh $FX/good-guarded.sh >"$fifo" & pid=$!
+ACTIVE_PGID=$pid
+read -r _ <"$fifo"
+pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+[ "${pgid:-}" = "$pid" ]; pg_ok=$?
+note $pg_ok "SIGTERM fixture runs in a dedicated process group (pgid=${pgid:-none})"
+if [ $pg_ok = 0 ]; then
+    kill -TERM -- "-$pid"
+else
+    kill -TERM "$pid" 2>/dev/null || true
+fi
+wait "$pid"; rc=$?
+group_gone=0
+for _ in $(seq 1 20); do
+    if ! kill -0 -- "-$pid" 2>/dev/null; then group_gone=1; break; fi
+    sleep 0.05
+done
+ACTIVE_PGID=""
 [ "$(leftovers "$s")" = 0 ] && [ $rc = 143 ]; note $? "guarded fixture leaves 0 entries on SIGTERM (rc=$rc)"
+[ "$group_gone" = 1 ]; note $? "SIGTERM fixture leaves 0 processes in its process group"
 [ "$(sh -c 'ulimit -c 0; ulimit -c')" = 0 ]; note $? "RLIMIT_CORE=0 inherited by children"
 
 echo "test-tmp-guards-host: PASS=$PASS FAIL=$FAIL"
