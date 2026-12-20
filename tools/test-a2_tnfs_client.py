@@ -598,6 +598,46 @@ class FakeServerCliTests(unittest.TestCase):
         p = run_cli(self.port, "dir", "/DIR", "--opendirx", "--diropt", "999")
         self.assertEqual(p.returncode, 2)
 
+    def test_new_ops_cli_fake_and_errors(self):
+        # A2-2387 host ops over the in-process oracle server.
+        mk = self.json_cli("mkdir", "/NEWONLY")
+        self.assertEqual(mk["schema"], "a2-tnfs-client-mkdir-v1")
+        self.assertTrue(mk["stat"]["is_dir"])
+        p = run_cli(self.port, "mkdir", "/NEWONLY")
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EEXIST (0x0b) on MKDIR", p.stderr)
+        p = run_cli(self.port, "mkdir", "relative/path")
+        self.assertEqual(p.returncode, 2)
+        rn = self.json_cli("rename", "/HELLO.TXT", "/RENAMED.TXT")
+        self.assertEqual(rn["schema"], "a2-tnfs-client-rename-v1")
+        self.assertEqual((rn["old_path"], rn["new_path"]),
+                         ("/HELLO.TXT", "/RENAMED.TXT"))
+        ch = self.json_cli("chmod", "/RENAMED.TXT", "--mode", "0600")
+        self.assertEqual(ch["schema"], "a2-tnfs-client-chmod-v1")
+        self.assertEqual(ch["stat"]["mode"], 0o100600)
+        p = run_cli(self.port, "chmod", "/RENAMED.TXT")
+        self.assertEqual(p.returncode, 2)
+        sz = self.json_cli("size")
+        self.assertEqual(sz["schema"], "a2-tnfs-client-size-v1")
+        self.assertEqual(sz["total_bytes"], t.DEFAULT_CAPACITY_BYTES)
+        self.assertEqual(sz["total_kib"],
+                         t.DEFAULT_CAPACITY_BYTES >> 10)
+        fr = self.json_cli("free")
+        self.assertEqual(fr["schema"], "a2-tnfs-client-free-v1")
+        self.assertGreater(fr["free_bytes"], 0)
+        self.assertLessEqual(fr["free_bytes"], sz["total_bytes"])
+        ul = self.json_cli("unlink", "/RENAMED.TXT")
+        self.assertEqual(ul["schema"], "a2-tnfs-client-unlink-v1")
+        p = run_cli(self.port, "unlink", "/RENAMED.TXT")
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("ENOENT (0x02) on UNLINK", p.stderr)
+        rm = self.json_cli("rmdir", "/NEWONLY")
+        self.assertEqual(rm["schema"], "a2-tnfs-client-rmdir-v1")
+        p = run_cli(self.port, "rmdir", "/DIR")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("ENOTEMPTY (0x17) on RMDIR", p.stderr)
+        self.assertEqual(self.server.sessions, {})
+
     def test_lseek_cli_fake_and_errors(self):
         r = self.json_cli("lseek", "/HELLO.TXT", "--offset", "3")
         self.assertEqual(r, {
@@ -1206,6 +1246,66 @@ class RealTnfsdTests(unittest.TestCase):
             c.closedir(h)
             with self.assertRaises(t.TnfsStatusError) as cm:
                 c.readdir(h)
+            self.assertEqual(cm.exception.status, t.ERR_EBADF)
+            c.umount()
+        self.assertEqual(self.proc.poll(), None)
+
+
+    def test_real_tnfsd_new_ops_roundtrip_and_errors(self):
+        # A2-2387: wire-compat proof of the new ops against pinned tnfsd.
+        # The shared loopback root is mutated by other tests in arbitrary
+        # order, so use unique names under it and clean up after itself.
+        mk = self.cli("mkdir", "/A2387DIR")
+        self.assertEqual(mk["schema"], "a2-tnfs-client-mkdir-v1")
+        self.assertTrue((self.root / "A2387DIR").is_dir())
+        p = run_cli(self.port, "mkdir", "/A2387DIR", timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("EEXIST (0x0b) on MKDIR", p.stderr)
+        wr = self.cli("write", "/A2387DIR/NOTE.TXT", "--data", "note")
+        self.assertEqual(wr["bytes"], 4)
+        ch = self.cli("chmod", "/A2387DIR/NOTE.TXT", "--mode", "0600")
+        self.assertEqual(ch["stat"]["mode"] & 0o777, 0o600)
+        self.assertEqual(
+            os.stat(self.root / "A2387DIR" / "NOTE.TXT").st_mode & 0o777,
+            0o600)
+        rn = self.cli("rename", "/A2387DIR/NOTE.TXT", "/A2387DIR/MOVED.TXT")
+        self.assertEqual(rn["new_path"], "/A2387DIR/MOVED.TXT")
+        self.assertTrue((self.root / "A2387DIR" / "MOVED.TXT").is_file())
+        self.assertEqual(
+            (self.root / "A2387DIR" / "MOVED.TXT").read_bytes(), b"note")
+        p = run_cli(self.port, "rmdir", "/A2387DIR", timeout=20)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("ENOTEMPTY (0x17) on RMDIR", p.stderr)
+        sz = self.cli("size")
+        self.assertGreater(sz["total_bytes"], 0)
+        self.assertGreater(sz["total_kib"], 0)
+        fr = self.cli("free")
+        self.assertGreaterEqual(fr["free_bytes"], 0)
+        self.assertGreater(fr["free_kib"], 0)
+        self.assertLessEqual(fr["free_bytes"], sz["total_bytes"])
+        ul = self.cli("unlink", "/A2387DIR/MOVED.TXT")
+        self.assertEqual(ul["schema"], "a2-tnfs-client-unlink-v1")
+        self.assertFalse((self.root / "A2387DIR" / "MOVED.TXT").exists())
+        p = run_cli(self.port, "unlink", "/A2387DIR", timeout=20)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("EISDIR", p.stderr)
+        rm = self.cli("rmdir", "/A2387DIR")
+        self.assertEqual(rm["schema"], "a2-tnfs-client-rmdir-v1")
+        self.assertFalse((self.root / "A2387DIR").exists())
+        # TELLDIR is library-level (no handle survives a one-shot CLI);
+        # real tnfsd returns an opaque cookie, so only type/OK is proven.
+        with t.TnfsOracleClient("127.0.0.1", self.port,
+                                timeout=2.0) as c:
+            c.mount()
+            h = c.opendir("/")
+            pos = c.telldir(h)
+            self.assertIsInstance(pos, int)
+            self.assertGreaterEqual(pos, 0)
+            c.readdir(h)
+            self.assertNotEqual(c.telldir(h), pos)
+            c.closedir(h)
+            with self.assertRaises(t.TnfsStatusError) as cm:
+                c.telldir(h)
             self.assertEqual(cm.exception.status, t.ERR_EBADF)
             c.umount()
         self.assertEqual(self.proc.poll(), None)

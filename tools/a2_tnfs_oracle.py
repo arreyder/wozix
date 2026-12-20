@@ -29,6 +29,19 @@ response header adds status u8 at byte 4):
   LSEEK    0x25  fd u8, whence u8 (0=SET, 1=CUR, 2=END), offset i32le
                  -> position u32le
   OPEN     0x29  flags u16le, mode u16le, path\\0 -> fd u8
+  MKDIR    0x13  path\\0
+  RMDIR    0x14  path\\0
+  TELLDIR  0x15  handle u8 -> position u32le (oracle cursor index; the
+                 real tnfsd returns an opaque libc telldir cookie)
+  UNLINK   0x26  path\\0
+  CHMOD    0x27  mode u16le (server masks & 0o777), path\\0
+  RENAME   0x28  oldpath\\0, newpath\\0
+  SIZE     0x30  (no payload) -> total KiB u32le
+  FREE     0x31  (no payload) -> free KiB u32le
+  SIZEBYTES  0x32  (no payload) -> total bytes u64le
+  FREEBYTES  0x33  (no payload) -> free bytes u64le
+  (SIZE/FREE mirror tnfsd statvfs replies against the in-memory FS
+  capacity; see TnfsInMemoryFs.capacity_bytes.)
 
 Datagrams are bounded by MAX_MESSAGE_BYTES = 532 (tnfsd MAXMSGSZ).  The
 in-memory tree has deterministic metadata (fixed clock 1700000000), lowest
@@ -98,6 +111,19 @@ CMD_CLOSE = 0x23
 CMD_STAT = 0x24
 CMD_LSEEK = 0x25
 CMD_OPEN = 0x29
+CMD_MKDIR = 0x13
+CMD_RMDIR = 0x14
+CMD_TELLDIR = 0x15
+CMD_UNLINK = 0x26
+CMD_CHMOD = 0x27
+CMD_RENAME = 0x28
+CMD_SIZE = 0x30
+CMD_FREE = 0x31
+CMD_SIZEBYTES = 0x32
+CMD_FREEBYTES = 0x33
+# tnfsd device commands 0x30..0x33 (devcmd table); KiB u32 replies for
+# SIZE/FREE, byte-exact u64 replies for SIZEBYTES/FREEBYTES.
+DEFAULT_CAPACITY_BYTES = 64 * 1024 * 1024
 
 COMMAND_NAMES = {
     CMD_MOUNT: "MOUNT",
@@ -113,6 +139,16 @@ COMMAND_NAMES = {
     CMD_STAT: "STAT",
     CMD_LSEEK: "LSEEK",
     CMD_OPEN: "OPEN",
+    CMD_MKDIR: "MKDIR",
+    CMD_RMDIR: "RMDIR",
+    CMD_TELLDIR: "TELLDIR",
+    CMD_UNLINK: "UNLINK",
+    CMD_CHMOD: "CHMOD",
+    CMD_RENAME: "RENAME",
+    CMD_SIZE: "SIZE",
+    CMD_FREE: "FREE",
+    CMD_SIZEBYTES: "SIZEBYTES",
+    CMD_FREEBYTES: "FREEBYTES",
 }
 SUPPORTED_COMMANDS = frozenset(COMMAND_NAMES)
 
@@ -398,6 +434,18 @@ class ReadDirXPayload:
 
 
 @dataclass(frozen=True)
+class ChmodPayload:
+    mode: int
+    path: str
+
+
+@dataclass(frozen=True)
+class RenamePayload:
+    old_path: str
+    new_path: str
+
+
+@dataclass(frozen=True)
 class OpenDirXPayload:
     diropt: int
     dirsort: int
@@ -672,6 +720,43 @@ def decode_path_payload(payload, what="path"):
     return path
 
 
+def encode_chmod_payload(mode, path):
+    mode = _plain_int(mode, 0, 0xFFFF, "chmod mode")
+    return struct.pack("<H", mode) + encode_cstr(path, "path")
+
+
+def decode_chmod_payload(payload):
+    r = _Reader(payload)
+    mode = r.u16("chmod mode")
+    path = r.cstr("path")
+    r.end("CHMOD payload")
+    return ChmodPayload(mode, path)
+
+
+def encode_rename_payload(old_path, new_path):
+    return (encode_cstr(old_path, "old path") +
+            encode_cstr(new_path, "new path"))
+
+
+def decode_rename_payload(payload):
+    r = _Reader(payload)
+    old_path = r.cstr("old path")
+    new_path = r.cstr("new path")
+    r.end("RENAME payload")
+    return RenamePayload(old_path, new_path)
+
+
+def encode_u64_reply(value):
+    return struct.pack("<Q", _plain_int(value, 0, 0xFFFFFFFFFFFFFFFF, "u64"))
+
+
+def decode_u64_reply(payload, what="reply"):
+    r = _Reader(payload)
+    if r.remaining() != 8:
+        raise TnfsCodecError("%s payload must be 8 bytes" % what)
+    return struct.unpack("<Q", r.take(8, what))[0]
+
+
 def encode_stat_payload(stat):
     if not isinstance(stat, TnfsStat):
         raise TnfsCodecError("stat must be TnfsStat")
@@ -818,8 +903,11 @@ class _Node:
 class TnfsInMemoryFs:
     """Deterministic TNFS virtual filesystem tree."""
 
-    def __init__(self, clock=DEFAULT_CLOCK):
+    def __init__(self, clock=DEFAULT_CLOCK,
+                 capacity_bytes=DEFAULT_CAPACITY_BYTES):
         self.clock = _plain_int(clock, 0, 0xFFFFFFFF, "clock")
+        self.capacity_bytes = _plain_int(
+            capacity_bytes, 0, 0xFFFFFFFFFFFFFFFF, "capacity_bytes")
         self.nodes = {
             "/": _Node(True, bytearray(), S_IFDIR | 0o755, 0, 0,
                        self.clock, self.clock, self.clock)
@@ -884,6 +972,12 @@ class TnfsInMemoryFs:
                                  S_IFREG | (mode & 0o7777), 0, 0, t, t, c)
         return norm
 
+    def used_bytes(self):
+        return sum(len(n.data) for n in self.nodes.values() if not n.is_dir)
+
+    def free_bytes(self):
+        return max(0, self.capacity_bytes - self.used_bytes())
+
     def read_file(self, path):
         node = self.nodes.get(self.normalize(path))
         if node is None or node.is_dir:
@@ -906,6 +1000,10 @@ class TnfsInMemoryFs:
     def apply_setup(self, setup):
         if not setup:
             return
+        if "capacity_bytes" in setup:
+            self.capacity_bytes = _plain_int(
+                setup["capacity_bytes"], 0, 0xFFFFFFFFFFFFFFFF,
+                "capacity_bytes")
         if "clock" in setup:
             self.clock = _plain_int(setup["clock"], 0, 0xFFFFFFFF, "clock")
             for node in self.nodes.values():
@@ -1261,6 +1359,144 @@ class TnfsOracleServer:
             return self._response(req, ERR_ENOENT)
         return self._response(req, ERR_OK, encode_stat_payload(node.stat()))
 
+    def _parent_of(self, path):
+        return path.rsplit("/", 1)[0] or "/"
+
+    def _mkdir(self, req, session):
+        path = decode_path_payload(req.payload, "path")
+        path, err = self._resolve(session, path)
+        if err:
+            return self._response(req, err)
+        if path in self.fs.nodes:
+            return self._response(req, ERR_EEXIST)
+        parent = self.fs.nodes.get(self._parent_of(path))
+        if parent is None:
+            return self._response(req, ERR_ENOENT)
+        if not parent.is_dir:
+            return self._response(req, ERR_ENOTDIR)
+        if not self._mode_writable(parent):
+            return self._response(req, ERR_EACCES)
+        self.fs.nodes[path] = _Node(
+            True, bytearray(), S_IFDIR | 0o755, 0, 0,
+            self.fs.clock, self.fs.clock, self.fs.clock)
+        return self._response(req, ERR_OK)
+
+    def _rmdir(self, req, session):
+        path = decode_path_payload(req.payload, "path")
+        path, err = self._resolve(session, path)
+        if err:
+            return self._response(req, err)
+        if path == "/":
+            return self._response(req, ERR_EINVAL)
+        node = self.fs.nodes.get(path)
+        if node is None:
+            return self._response(req, ERR_ENOENT)
+        if not node.is_dir:
+            return self._response(req, ERR_ENOTDIR)
+        if self.fs.children(path):
+            return self._response(req, ERR_ENOTEMPTY)
+        del self.fs.nodes[path]
+        return self._response(req, ERR_OK)
+
+    def _unlink(self, req, session):
+        path = decode_path_payload(req.payload, "path")
+        path, err = self._resolve(session, path)
+        if err:
+            return self._response(req, err)
+        node = self.fs.nodes.get(path)
+        if node is None:
+            return self._response(req, ERR_ENOENT)
+        if node.is_dir:
+            return self._response(req, ERR_EISDIR)
+        del self.fs.nodes[path]
+        return self._response(req, ERR_OK)
+
+    def _chmod(self, req, session):
+        p = decode_chmod_payload(req.payload)
+        path, err = self._resolve(session, p.path)
+        if err:
+            return self._response(req, err)
+        node = self.fs.nodes.get(path)
+        if node is None:
+            return self._response(req, ERR_ENOENT)
+        node.mode = (node.mode & S_IFMT) | (p.mode & 0o777)
+        node.ctime = self.fs.clock
+        return self._response(req, ERR_OK)
+
+    def _rename(self, req, session):
+        p = decode_rename_payload(req.payload)
+        old, err = self._resolve(session, p.old_path)
+        if err:
+            return self._response(req, err)
+        new, err = self._resolve(session, p.new_path)
+        if err:
+            return self._response(req, err)
+        if old == "/" or new == "/":
+            return self._response(req, ERR_EINVAL)
+        node = self.fs.nodes.get(old)
+        if node is None:
+            return self._response(req, ERR_ENOENT)
+        if old == new:
+            return self._response(req, ERR_OK)
+        if node.is_dir and (new == old or new.startswith(old + "/")):
+            return self._response(req, ERR_EINVAL)
+        parent = self.fs.nodes.get(self._parent_of(new))
+        if parent is None:
+            return self._response(req, ERR_ENOENT)
+        if not parent.is_dir:
+            return self._response(req, ERR_ENOTDIR)
+        dest = self.fs.nodes.get(new)
+        if dest is not None:
+            if node.is_dir and not dest.is_dir:
+                return self._response(req, ERR_ENOTDIR)
+            if not node.is_dir and dest.is_dir:
+                return self._response(req, ERR_EISDIR)
+            if dest.is_dir and self.fs.children(new):
+                return self._response(req, ERR_ENOTEMPTY)
+            del self.fs.nodes[new]
+        moving = [k for k in self.fs.nodes
+                  if k == old or k.startswith(old + "/")]
+        remapped = {}
+        for key in moving:
+            remapped[new + key[len(old):]] = self.fs.nodes.pop(key)
+        self.fs.nodes.update(remapped)
+        node.mtime = node.ctime = self.fs.clock
+
+        def _remap(pth):
+            if pth == old:
+                return new
+            if pth.startswith(old + "/"):
+                return new + pth[len(old):]
+            return pth
+
+        for sess in self.sessions.values():
+            for of in sess.fds.values():
+                of.node_path = _remap(of.node_path)
+            for dh in sess.dirs.values():
+                dh.path = _remap(dh.path)
+        return self._response(req, ERR_OK)
+
+    def _telldir(self, req, session):
+        handle = decode_fd_payload(req.payload, "dir handle")
+        dh = session.dirs.get(handle)
+        if dh is None:
+            return self._response(req, ERR_EBADF)
+        return self._response(req, ERR_OK, encode_lseek_reply(dh.cursor))
+
+    def _size_free(self, req, session):
+        # tnfsd ignores the request payload for device commands.
+        total = self.fs.capacity_bytes
+        free = self.fs.free_bytes()
+        if req.cmd == CMD_SIZE:
+            return self._response(
+                req, ERR_OK, encode_lseek_reply((total >> 10) & 0xFFFFFFFF))
+        if req.cmd == CMD_SIZEBYTES:
+            return self._response(req, ERR_OK, encode_u64_reply(total))
+        if req.cmd == CMD_FREE:
+            return self._response(
+                req, ERR_OK, encode_lseek_reply((free >> 10) & 0xFFFFFFFF))
+        return self._response(req, ERR_OK, encode_u64_reply(free))
+
     def _raw_dir_names(self, path):
         names = []
         for name in self.fs.children(path):
@@ -1476,6 +1712,20 @@ class TnfsOracleServer:
                 return self._opendirx(req, session)
             if req.cmd == CMD_READDIRX:
                 return self._readdirx(req, session)
+            if req.cmd == CMD_MKDIR:
+                return self._mkdir(req, session)
+            if req.cmd == CMD_RMDIR:
+                return self._rmdir(req, session)
+            if req.cmd == CMD_UNLINK:
+                return self._unlink(req, session)
+            if req.cmd == CMD_CHMOD:
+                return self._chmod(req, session)
+            if req.cmd == CMD_RENAME:
+                return self._rename(req, session)
+            if req.cmd == CMD_TELLDIR:
+                return self._telldir(req, session)
+            if req.cmd in (CMD_SIZE, CMD_FREE, CMD_SIZEBYTES, CMD_FREEBYTES):
+                return self._size_free(req, session)
         return self._response(req, ERR_ENOSYS)
 
     # ---- UDP loopback server ----
@@ -1711,6 +1961,41 @@ class TnfsOracleClient:
     def stat(self, path):
         resp = self._call(CMD_STAT, encode_path_payload(path))
         return decode_stat_payload(resp.payload)
+
+    def mkdir(self, path):
+        self._call(CMD_MKDIR, encode_path_payload(path))
+
+    def rmdir(self, path):
+        self._call(CMD_RMDIR, encode_path_payload(path))
+
+    def unlink(self, path):
+        self._call(CMD_UNLINK, encode_path_payload(path))
+
+    def chmod(self, path, mode):
+        self._call(CMD_CHMOD, encode_chmod_payload(mode, path))
+
+    def rename(self, old_path, new_path):
+        self._call(CMD_RENAME, encode_rename_payload(old_path, new_path))
+
+    def telldir(self, handle):
+        """Return the oracle dir cursor index (real tnfsd: opaque cookie)."""
+        resp = self._call(CMD_TELLDIR,
+                          encode_fd_payload(handle, "dir handle"))
+        return decode_lseek_reply(resp.payload)
+
+    def size(self, by_bytes=False):
+        if by_bytes:
+            resp = self._call(CMD_SIZEBYTES)
+            return decode_u64_reply(resp.payload, "SIZEBYTES reply")
+        resp = self._call(CMD_SIZE)
+        return decode_lseek_reply(resp.payload)
+
+    def free(self, by_bytes=False):
+        if by_bytes:
+            resp = self._call(CMD_FREEBYTES)
+            return decode_u64_reply(resp.payload, "FREEBYTES reply")
+        resp = self._call(CMD_FREE)
+        return decode_lseek_reply(resp.payload)
 
     def opendir(self, path):
         resp = self._call(CMD_OPENDIR, encode_path_payload(path))
@@ -1954,6 +2239,27 @@ def _self_test():
             except TnfsStatusError as exc:
                 check(exc.status == ERR_ENOENT, "known-bad OPEN missing ENOENT")
             c.close_file(fd)
+            c.mkdir("/NEWDIR")
+            check(c.stat("/NEWDIR").is_dir, "known-good MKDIR")
+            dh = c.opendir("/NEWDIR")
+            check(c.telldir(dh) == 0, "known-good TELLDIR fresh cursor 0")
+            c.closedir(dh)
+            c.rename("/A.TXT", "/B.TXT")
+            check(c.read_all(c.open("/B.TXT")) == b"abc",
+                  "known-good RENAME preserves data")
+            c.chmod("/B.TXT", 0o600)
+            check(c.stat("/B.TXT").mode == 0o100600,
+                  "known-good CHMOD mode")
+            check(c.size(by_bytes=True) == DEFAULT_CAPACITY_BYTES and
+                  c.free(by_bytes=True) ==
+                  DEFAULT_CAPACITY_BYTES - len(b"abc"),
+                  "known-good SIZE/FREE bytes")
+            check(c.size() == DEFAULT_CAPACITY_BYTES >> 10,
+                  "known-good SIZE KiB")
+            c.unlink("/B.TXT")
+            c.rmdir("/NEWDIR")
+            check(c.free(by_bytes=True) == DEFAULT_CAPACITY_BYTES,
+                  "known-good UNLINK/RMDIR reclaim space")
             c.umount()
             check(c.session is None, "known-good UMOUNT clears session")
     finally:

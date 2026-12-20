@@ -21,6 +21,15 @@ Commands (global options first):
   dir PATH [--opendirx ...]     OPENDIR/READDIR or OPENDIRX/READDIRX listing
                                 (alias: readdir)
   stat PATH                     STAT metadata (mode, size, timestamps)
+  mkdir PATH                    MKDIR (then STAT the new directory)
+  rmdir PATH                    RMDIR an empty directory
+  unlink PATH                   UNLINK a file
+  chmod PATH --mode OCTAL       CHMOD permission bits (server masks & 0777)
+  rename OLD NEW                RENAME oldpath -> newpath
+  size                          SIZE/SIZEBYTES device capacity (KiB + bytes)
+  free                          FREE/FREEBYTES device free space (KiB + bytes)
+  (TELLDIR 0x15 is library-only on TnfsOracleClient.telldir(): a one-shot
+  CLI session cannot carry a dir handle across invocations.)
 
 Global options: --host (default 127.0.0.1), --port (default 16384),
 --timeout, --retries, --mountpoint, --user, --password, --version (1.3),
@@ -78,6 +87,13 @@ SCHEMA_DIR = "a2-tnfs-client-dir-v1"
 SCHEMA_STAT = "a2-tnfs-client-stat-v1"
 SCHEMA_WRITE = "a2-tnfs-client-write-v1"
 SCHEMA_LSEEK = "a2-tnfs-client-lseek-v1"
+SCHEMA_MKDIR = "a2-tnfs-client-mkdir-v1"
+SCHEMA_RMDIR = "a2-tnfs-client-rmdir-v1"
+SCHEMA_UNLINK = "a2-tnfs-client-unlink-v1"
+SCHEMA_CHMOD = "a2-tnfs-client-chmod-v1"
+SCHEMA_RENAME = "a2-tnfs-client-rename-v1"
+SCHEMA_SIZE = "a2-tnfs-client-size-v1"
+SCHEMA_FREE = "a2-tnfs-client-free-v1"
 DEFAULT_MAX_BYTES = 1024 * 1024
 MAX_WRITE_BYTES = 1024 * 1024
 DEFAULT_WRITE_FLAGS = oracle.O_WRONLY | oracle.O_CREAT | oracle.O_TRUNC
@@ -496,6 +512,85 @@ def cmd_lseek(args: argparse.Namespace) -> dict:
     return result
 
 
+def cmd_mkdir(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
+    with connected(args) as (client, _info):
+        client.mkdir(path)
+        st = client.stat(path)
+    result = _base_result(SCHEMA_MKDIR, args)
+    result.update({"path": path, "stat": _stat_dict(st)})
+    return result
+
+
+def cmd_rmdir(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
+    with connected(args) as (client, _info):
+        client.rmdir(path)
+    result = _base_result(SCHEMA_RMDIR, args)
+    result["path"] = path
+    return result
+
+
+def cmd_unlink(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
+    with connected(args) as (client, _info):
+        client.unlink(path)
+    result = _base_result(SCHEMA_UNLINK, args)
+    result["path"] = path
+    return result
+
+
+def cmd_chmod(args: argparse.Namespace) -> dict:
+    path = validate_path(args.path)
+    mode = _write_mode(args.mode)
+    with connected(args) as (client, _info):
+        client.chmod(path, mode)
+        st = client.stat(path)
+    result = _base_result(SCHEMA_CHMOD, args)
+    result.update({
+        "path": path,
+        "mode": int(mode),
+        "mode_octal": "0o%o" % int(mode),
+        "stat": _stat_dict(st),
+    })
+    return result
+
+
+def cmd_rename(args: argparse.Namespace) -> dict:
+    old_path = validate_path(args.old, "old path")
+    new_path = validate_path(args.new, "new path")
+    with connected(args) as (client, _info):
+        client.rename(old_path, new_path)
+        st = client.stat(new_path)
+    result = _base_result(SCHEMA_RENAME, args)
+    result.update({
+        "old_path": old_path,
+        "new_path": new_path,
+        "stat": _stat_dict(st),
+    })
+    return result
+
+
+def cmd_size(args: argparse.Namespace) -> dict:
+    with connected(args) as (client, _info):
+        total_kib = client.size()
+        total_bytes = client.size(by_bytes=True)
+    result = _base_result(SCHEMA_SIZE, args)
+    result.update({"total_kib": int(total_kib),
+                   "total_bytes": int(total_bytes)})
+    return result
+
+
+def cmd_free(args: argparse.Namespace) -> dict:
+    with connected(args) as (client, _info):
+        free_kib = client.free()
+        free_bytes = client.free(by_bytes=True)
+    result = _base_result(SCHEMA_FREE, args)
+    result.update({"free_kib": int(free_kib),
+                   "free_bytes": int(free_bytes)})
+    return result
+
+
 def cmd_dir(args: argparse.Namespace) -> dict:
     path = validate_path(args.path)
     x_defaults = (args.diropt == 0 and args.dirsort == 0 and
@@ -564,6 +659,28 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_stat = sub.add_parser("stat", help="STAT a path")
     p_stat.add_argument("path")
+
+    p_mkdir = sub.add_parser("mkdir", help="MKDIR a directory, then STAT it")
+    p_mkdir.add_argument("path")
+
+    p_rmdir = sub.add_parser("rmdir", help="RMDIR an empty directory")
+    p_rmdir.add_argument("path")
+
+    p_unlink = sub.add_parser("unlink", help="UNLINK a file")
+    p_unlink.add_argument("path")
+
+    p_chmod = sub.add_parser(
+        "chmod", help="CHMOD permission bits (octal, server masks & 0777)")
+    p_chmod.add_argument("path")
+    p_chmod.add_argument("--mode", required=True, type=_arg_octal_mode,
+                         help="permission bits in octal (e.g. 0600)")
+
+    p_rename = sub.add_parser("rename", help="RENAME oldpath to newpath")
+    p_rename.add_argument("old")
+    p_rename.add_argument("new")
+
+    sub.add_parser("size", help="SIZE/SIZEBYTES total capacity (KiB and bytes)")
+    sub.add_parser("free", help="FREE/FREEBYTES free space (KiB and bytes)")
 
     p_open = sub.add_parser("open", help="OPEN, STAT and CLOSE a path")
     p_open.add_argument("path")
@@ -678,6 +795,20 @@ def run(args: argparse.Namespace) -> dict:
         return cmd_lseek(args)
     if args.command in ("dir", "readdir"):
         return cmd_dir(args)
+    if args.command == "mkdir":
+        return cmd_mkdir(args)
+    if args.command == "rmdir":
+        return cmd_rmdir(args)
+    if args.command == "unlink":
+        return cmd_unlink(args)
+    if args.command == "chmod":
+        return cmd_chmod(args)
+    if args.command == "rename":
+        return cmd_rename(args)
+    if args.command == "size":
+        return cmd_size(args)
+    if args.command == "free":
+        return cmd_free(args)
     raise ClientError("unknown command %r" % args.command)
 
 

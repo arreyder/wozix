@@ -165,6 +165,21 @@ scripts can request it without changing behavior).
 | `write PATH (--data TEXT / --data-hex HEX / --input FILE) [--flags N] [--mode OCTAL] [--chunk N]` | `MOUNT`, `OPEN` (default `O_WRONLY+O_CREAT+O_TRUNC`), chunked `WRITE`, `CLOSE`, `STAT`, `UMOUNT` | `a2-tnfs-client-write-v1`: `path`, `flags`, `mode`, `mode_octal`, `bytes`, `chunks`, `written`, `stat` |
 | `dir PATH` (alias `readdir`) | `MOUNT`, `OPENDIR`, `READDIR` loop, `CLOSEDIR`, `UMOUNT` | `a2-tnfs-client-dir-v1`: `path`, `opendirx: false`, `total`, `count`, `entries: [{name}]` |
 | `dir PATH --opendirx ...` (alias `readdir`) | `MOUNT`, `OPENDIRX`, `READDIRX` loop, `CLOSEDIR`, `UMOUNT` | `a2-tnfs-client-dir-v1`: `path`, `opendirx: true`, `total`, `count`, `entries: [{name, flags, size, mtime, ctime}]` |
+| `mkdir PATH` | `MOUNT`, `MKDIR`, `STAT`, `UMOUNT` | `a2-tnfs-client-mkdir-v1`: `path`, `stat` |
+| `rmdir PATH` | `MOUNT`, `RMDIR`, `UMOUNT` | `a2-tnfs-client-rmdir-v1`: `path` |
+| `unlink PATH` | `MOUNT`, `UNLINK`, `UMOUNT` | `a2-tnfs-client-unlink-v1`: `path` |
+| `chmod PATH --mode OCTAL` | `MOUNT`, `CHMOD`, `STAT`, `UMOUNT` | `a2-tnfs-client-chmod-v1`: `path`, `mode`, `mode_octal`, `stat` |
+| `rename OLD NEW` | `MOUNT`, `RENAME`, `STAT`, `UMOUNT` | `a2-tnfs-client-rename-v1`: `old_path`, `new_path`, `stat` |
+| `size` | `MOUNT`, `SIZE`, `SIZEBYTES`, `UMOUNT` | `a2-tnfs-client-size-v1`: `total_kib`, `total_bytes` |
+| `free` | `MOUNT`, `FREE`, `FREEBYTES`, `UMOUNT` | `a2-tnfs-client-free-v1`: `free_kib`, `free_bytes` |
+
+`TELLDIR` (0x15) is library-only (`TnfsOracleClient.telldir(handle)`):
+a one-shot CLI session cannot carry a dir handle across invocations. The
+oracle returns its cursor index; real `tnfsd` returns an opaque
+`telldir()` cookie, so values are not portable across implementations.
+`SIZE`/`FREE` (0x30/0x31) return KiB u32 replies; `SIZEBYTES`/`FREEBYTES`
+(0x32/0x33) return byte-exact u64 replies against the in-memory FS
+capacity (`TnfsInMemoryFs.capacity_bytes`, default 64 MiB).
 
 `dir --opendirx` accepts `--diropt`, `--dirsort`, `--max-results`,
 `--wildcard` and `--batch`; supplying any of those without `--opendirx`
@@ -332,7 +347,7 @@ verification. It uses `tempfile.TemporaryDirectory` prefixes
 - **Out of scope:** guest/kernel/SDK/VFS/syscall/ABI/card changes; MAME
   boots; TCP TNFS (the pinned tnfsd/UDP protocol is UDP-only here);
   standalone UMOUNT without a prior MOUNT (one-shot sessions always mount
-  first); `TELL` and rename/delete/mkdir commands; arbitrary sparse/overflow
+  first); arbitrary sparse/overflow
   seek behavior beyond signed 32-bit LSEEK offsets and uint32 positions;
   UDP option negotiation
   beyond MOUNT; authentication policy/encryption; modifying
