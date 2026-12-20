@@ -128,8 +128,18 @@ def check(path):
             errors.append("slice %s: %d failure(s)" % (name, failed))
         if s.get("cases_run", 0) < 1:
             errors.append("slice %s: 0 cases run" % name)
+        # A2-2179: a required slice must pass, not be skipped.  SKIP is never
+        # accepted as PASS (explicit status or skip/skipped true).
+        status = str(s.get("status", "")).strip().upper()
+        skipped = s.get("skipped", False) is True or s.get("skip", False) is True
+        if status in ("SKIP", "SKIPPED", "NOTRUN") or skipped or s.get("skipped_count", 0):
+            errors.append("slice %s: SKIP is not PASS for a required slice" % name)
     if total_failed:
         errors.append("campaign failed: %d failure(s)" % total_failed)
+    if manifest.get("skipped", False) is True or manifest.get("skip", False) is True:
+        errors.append("campaign: SKIP is not PASS for a required campaign")
+    if str(manifest.get("status", "")).strip().upper() in ("SKIP", "SKIPPED", "NOTRUN"):
+        errors.append("campaign: SKIP is not PASS for a required campaign")
 
     pins = manifest.get("pins", {})
     for pin in REQUIRED_PINS:
@@ -226,8 +236,9 @@ def _synthetic_manifest():
 
 
 def self_test():
-    """A2-1518/A2-1520: a valid full manifest passes; a duplicated slice
-    name and an unlisted/extra slice are each rejected by name.
+    """A2-1518/A2-1520/A2-2179: a valid full manifest passes; a duplicated
+    slice name and an unlisted/extra slice are rejected by name; a required
+    slice or campaign marked SKIP is rejected (SKIP is not PASS).
     Deterministic, no campaign."""
     valid = _synthetic_manifest()
     dup = copy.deepcopy(valid)
@@ -235,11 +246,20 @@ def self_test():
     dup_name = dup["slices"][0]["slice"]
     extra = copy.deepcopy(valid)
     extra["slices"].append({"slice": "bogus_unlisted_slice", "cases_run": 1, "failed": 0})
+    skipped = copy.deepcopy(valid)
+    skipped["slices"][0]["status"] = "SKIP"
+    skipped_flag = copy.deepcopy(valid)
+    skipped_flag["slices"][0]["skipped"] = True
+    skipped_doc = copy.deepcopy(valid)
+    skipped_doc["skipped"] = True
     failures = []
     with tempfile.TemporaryDirectory() as td:
         for label, manifest, expect_ok in (("valid", valid, True),
                                            ("duplicate", dup, False),
-                                           ("unlisted", extra, False)):
+                                           ("unlisted", extra, False),
+                                           ("skipped", skipped, False),
+                                           ("skipped-flag", skipped_flag, False),
+                                           ("skipped-campaign", skipped_doc, False)):
             path = Path(td) / ("%s.json" % label)
             path.write_text(json.dumps(manifest), encoding="utf-8")
             buf = io.StringIO()
@@ -258,11 +278,15 @@ def self_test():
                     failures.append("unlisted slice bogus_unlisted_slice was accepted")
                 if "unlisted slice: bogus_unlisted_slice" not in out:
                     failures.append("unlisted diagnostic missing: %s" % out.strip())
+            if not expect_ok and label in ("skipped", "skipped-flag", "skipped-campaign"):
+                if rc == 0 or "SKIP is not PASS" not in out:
+                    failures.append("%s slice was not rejected as SKIP != PASS: %s"
+                                    % (label, out.strip()))
     if failures:
         for f in failures:
             print("check-campaign-manifest: self-test FAIL %s" % f)
         return 1
-    print("check-campaign-manifest: self-test PASS (valid %d-slice manifest accepted; duplicate %s rejected; unlisted slice rejected)"
+    print("check-campaign-manifest: self-test PASS (valid %d-slice manifest accepted; duplicate %s rejected; unlisted slice rejected; SKIP rejected)"
           % (len(REQUIRED_SLICES), dup_name))
     return 0
 

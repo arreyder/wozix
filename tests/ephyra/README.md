@@ -276,7 +276,16 @@ Knobs: `A2E_TIMEOUT_MS` (per-case driver timeout, default 2000), `A2_ROOT`
   (monotone in len >= 32, asymptotic ratio band). Mutation control
   tightens the per-byte budget by 8 in the fixture only; it must fail
   `perf:cycle_bound` only (guest cycles unchanged), shrink to
-  len <= 64, replay byte-identically, and pass unmutated.
+  len <= 64, replay byte-identically, and pass unmutated. A2-2179: the
+  RAM/600 and ROM/600 anchors are tracked in `scripts/perf-contracts.json`
+  with three distinct values (aspirational objective, qualified baseline,
+  enforced ceiling from a bounded tolerance); `src/perf.rs` includes the
+  shared JSON, caps the fitted guardrail with the anchor contract ceiling
+  (which may never loosen it), and exposes a downward-only
+  `ratchet_perf_contract` helper requiring an explicit qualified
+  improvement. `scripts/os-dogfood-score.py` uses the
+  same contract file for Pillar 4, bounds XFAIL to the qualified baseline,
+  and treats SKIP on required checks as FAIL.
 
 ## Guest-PC coverage and the DUT pin (A2-1135)
 

@@ -30,6 +30,177 @@ use crate::driver::{artifact_map, run_case};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const PERF_CONTRACTS_SCHEMA: &str = "a2-perf-contracts-v1";
+/// A2-2179: shared three-value perf contracts (objective, qualified
+/// baseline, bounded-tolerance enforced ceiling).  The file is included at
+/// compile time so the ROCK guardrails, the Python dogfood scorer and the
+/// ratchet helper all read one source of truth.
+pub const PERF_CONTRACTS_JSON: &str =
+    include_str!("../../../scripts/perf-contracts.json");
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PerfContract {
+    pub name: String,
+    pub kind: String,
+    pub unit: String,
+    pub objective: f64,
+    pub baseline: f64,
+    pub tolerance_pct: f64,
+    pub ceiling: f64,
+    pub qualified: bool,
+    pub qualified_by: String,
+    pub source: String,
+    #[serde(default)]
+    pub xfail_issue: Option<String>,
+    #[serde(default)]
+    pub recorded_real_s: Option<f64>,
+    #[serde(default)]
+    pub recorded_emu_s: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PerfContractFile {
+    schema: String,
+    max_tolerance_pct: f64,
+    contracts: Vec<PerfContract>,
+}
+
+/// Enforced ceiling = baseline + bounded tolerance (seconds ceil to 0.01,
+/// cycles ceil to the next whole cycle).  Mirrors the Python helper.
+pub fn contract_ceiling(unit: &str, baseline: f64, tolerance_pct: f64) -> Result<f64, String> {
+    if !baseline.is_finite() || baseline <= 0.0 {
+        return Err("baseline must be finite and > 0".into());
+    }
+    if !tolerance_pct.is_finite() || tolerance_pct <= 0.0 || tolerance_pct > 25.0 {
+        return Err("tolerance_pct must be in (0, 25]".into());
+    }
+    let raw = baseline * (1.0 + tolerance_pct / 100.0);
+    match unit {
+        // Subtract a tiny epsilon before ceil so exact decimal products
+        // such as 3.1 * 1.1 do not round up due to binary float noise.
+        "cycles" => Ok((raw - 1e-9).ceil()),
+        "s" => Ok(((raw * 100.0 - 1e-7).ceil()) / 100.0),
+        other => Err(format!("unknown perf contract unit: {other}")),
+    }
+}
+
+/// Parse and validate the shared contract table.  A malformed file, an
+/// unbounded tolerance, an inconsistent ceiling or an unqualified baseline
+/// is an error rather than a silently skipped perf gate.
+pub fn perf_contracts() -> Result<Vec<PerfContract>, String> {
+    let file: PerfContractFile = serde_json::from_str(PERF_CONTRACTS_JSON)
+        .map_err(|e| format!("perf contracts JSON: {e}"))?;
+    if file.schema != PERF_CONTRACTS_SCHEMA {
+        return Err(format!("perf contract schema {} != {}", file.schema, PERF_CONTRACTS_SCHEMA));
+    }
+    if !file.max_tolerance_pct.is_finite()
+        || file.max_tolerance_pct <= 0.0
+        || file.max_tolerance_pct > 25.0
+    {
+        return Err(format!("perf max_tolerance_pct {} outside (0, 25]", file.max_tolerance_pct));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for c in &file.contracts {
+        if c.name.trim().is_empty() || c.kind.trim().is_empty()
+            || c.qualified_by.trim().is_empty() || c.source.trim().is_empty()
+        {
+            return Err(format!("perf contract {} missing provenance/name", c.name));
+        }
+        if !names.insert(c.name.clone()) {
+            return Err(format!("duplicate perf contract: {}", c.name));
+        }
+        if !c.qualified {
+            return Err(format!("perf contract {} is not qualified", c.name));
+        }
+        if !(c.objective.is_finite() && c.baseline.is_finite() && c.ceiling.is_finite())
+            || !(c.objective > 0.0 && c.objective < c.baseline && c.baseline < c.ceiling)
+        {
+            return Err(format!("perf contract {} must have 0 < objective < baseline < ceiling", c.name));
+        }
+        if !(c.tolerance_pct > 0.0 && c.tolerance_pct <= file.max_tolerance_pct) {
+            return Err(format!("perf contract {} tolerance {} exceeds bound", c.name, c.tolerance_pct));
+        }
+        let want = contract_ceiling(&c.unit, c.baseline, c.tolerance_pct)?;
+        if (want - c.ceiling).abs() > 1e-9 {
+            return Err(format!("perf contract {} ceiling {} != baseline+tolerance {}",
+                               c.name, c.ceiling, want));
+        }
+        if c.xfail_issue.is_some() {
+            if c.recorded_real_s.is_none() || c.recorded_emu_s.is_none() {
+                return Err(format!("perf contract {} xfail missing recorded baseline", c.name));
+            }
+        } else if c.recorded_real_s.is_some() || c.recorded_emu_s.is_some() {
+            return Err(format!("perf contract {} recorded baseline requires xfail_issue", c.name));
+        }
+    }
+    Ok(file.contracts)
+}
+
+pub fn find_perf_contract(name: &str) -> Result<PerfContract, String> {
+    perf_contracts()?
+        .into_iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| format!("unknown perf contract: {name}"))
+}
+
+/// A2-2179: downward-only ratchet helper for ROCK perf contracts.
+/// Returns Ok(None) when apply=false (proposal only); requires qualified=true
+/// and measured strictly below baseline, and refuses any ceiling that would
+/// not move down.  Objective is never changed.
+pub fn ratchet_perf_contract(
+    contract: &PerfContract,
+    measured: f64,
+    qualified: bool,
+    apply: bool,
+) -> Result<Option<PerfContract>, String> {
+    if !qualified {
+        return Err("ratchet refused: explicit qualified=true is required".into());
+    }
+    if !measured.is_finite() || measured <= 0.0 {
+        return Err("ratchet refused: measured must be finite and > 0".into());
+    }
+    if contract.unit == "cycles" && measured.fract() != 0.0 {
+        return Err("ratchet refused: cycle measurement must be integral".into());
+    }
+    if measured >= contract.baseline {
+        return Err(format!(
+            "ratchet refused: measured {measured} not strictly below baseline {}; ceilings never move up",
+            contract.baseline
+        ));
+    }
+    let new_ceiling = contract_ceiling(&contract.unit, measured, contract.tolerance_pct)?;
+    if new_ceiling >= contract.ceiling {
+        return Err(format!(
+            "ratchet refused: recomputed ceiling {new_ceiling} does not move down from {}",
+            contract.ceiling
+        ));
+    }
+    let mut updated = contract.clone();
+    updated.baseline = measured;
+    updated.ceiling = new_ceiling;
+    if !(updated.objective < updated.baseline && updated.baseline < updated.ceiling) {
+        return Err("ratchet refused: three-value ordering would break".into());
+    }
+    if !apply {
+        return Ok(None);
+    }
+    Ok(Some(updated))
+}
+
+/// Anchor contract for the len=600 adversarial cases; run_perf asserts the
+/// live guardrail bound equals this enforced ceiling so a stale code bound
+/// cannot silently disagree with a ratcheted contract.
+pub fn perf_contract_for_case(case: &crate::case::CopyCase) -> Result<Option<PerfContract>, String> {
+    if case.length != 600 {
+        return Ok(None);
+    }
+    let name = match case.card_state {
+        crate::case::CardState::Rom => "rock:perf-copyin-rom-600",
+        _ => "rock:perf-copyin-ram-600",
+    };
+    Ok(Some(find_perf_contract(name)?))
+}
+
 pub const PERF_BASE: u64 = 200;
 pub const PERF_PER_BYTE: u64 = 14;
 pub const PERF_PER_CHUNK: u64 = 128;
@@ -103,7 +274,23 @@ pub fn run_perf(case: &PerfCase, mutate: bool) -> Result<PerfResult, String> {
         (run_case(&cc, false)?, run_case(&cc, false)?)
     };
     // The guardrail stays the fitted one; the mutation changes the guest.
-    let bound = cycle_bound_for(&cc, false);
+    // A2-2179: the anchor contract's enforced ceiling may ratchet below the
+    // fitted formula after a qualified improvement, so use it as the bound;
+    // it may never exceed (loosen) the fitted guardrail.
+    let fitted = cycle_bound_for(&cc, false);
+    let bound = match perf_contract_for_case(&cc)? {
+        Some(contract) => {
+            let ceiling = contract.ceiling as u64;
+            if ceiling > fitted {
+                return Err(format!(
+                    "perf contract {} ceiling {} exceeds guardrail bound {}",
+                    contract.name, contract.ceiling, fitted
+                ));
+            }
+            ceiling
+        }
+        None => fitted,
+    };
     let checks = PerfChecks {
         copy_ok: r1.passed && r2.passed,
         bound_ok: r1.cycles <= bound,

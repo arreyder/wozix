@@ -17,7 +17,8 @@ Exercises the option matrix for the commands named in OWNER.md
 
 Known guest gaps found by the audit are reported as XFAIL findings (the
 owner rule says report failures, do not change guest code); any other
-failure exits 1.  Output ends with a per-command option coverage table.
+failure exits 1.  A2-2179: SKIP on a required command group never counts as
+PASS and also exits 1.  Output ends with a per-command option coverage table.
 
 Usage: python3 -I -B scripts/test-command-option-matrix-host.py [--strict]
 """
@@ -97,6 +98,7 @@ class Matrix:
             "tar": ["tar"], "stat": ["stat"], "cat": ["cat"],
         }
         bad = 0
+        required_skips = 0
         for group, cmds in groups.items():
             rs = [r for r in self.rows if r[0] in cmds]
             counts = {}
@@ -106,12 +108,16 @@ class Matrix:
                 group, " ".join("%s=%d" % kv for kv in
                                 sorted(counts.items()))))
             bad += counts.get("FAIL", 0)
+            # A2-2179: required command groups must not pass via SKIP.
+            required_skips += counts.get("SKIP", 0)
         findings = [r for r in self.rows if r[2] == "XFAIL"]
-        print("summarized rows=%d findings=%d unexpected_fail=%d" % (
-            len(self.rows), len(findings), bad))
+        print("summarized rows=%d findings=%d unexpected_fail=%d required_skip=%d" % (
+            len(self.rows), len(findings), bad, required_skips))
+        if required_skips:
+            print("required checks reported SKIP (SKIP != PASS)")
         for cmd, opt, _, detail, _ in findings:
             print("FINDING %s %s: %s" % (cmd, opt, detail))
-        return 1 if (bad or self.build_fail) else 0
+        return 1 if (bad or required_skips or self.build_fail) else 0
 
 
 def build_host(tools, tmp):
