@@ -1,4 +1,4 @@
-# A2CoGS Slot-6 transport / W5500 host support (A2-2201, extended A2-2250)
+# A2CoGS Slot-6 transport / W5500 host support (A2-2201, extended A2-2250/A2-2464)
 
 Status: **HOST reference + host CLI mode implemented** (`tools/a2cogs_slot6.py`,
 `tools/test-a2cogs_slot6.py`, `tools/a2flash.py --cogs`); A2-2250 adds the pure
@@ -167,6 +167,12 @@ A2-2201 host files:
   mute exit 3, no-connection exit 3, `--launch` exit 2, and unit-1 exit 2.
   A2-2428 adds decoder socket-ID validation (0..3, ERROR `$FF`), integer-address
   rejection in CARDCFG encoding, malformed PING refusal/recovery, and `--cogs --json` result/validation object coverage.
+  A2-2464 adds `tools/test-a2flash-w5500-regressions.py` (21 HOST tests, wired
+  into `scripts/test-trunk-ci.sh --host-only`, `scripts/test-host-scripts.sh`
+  and `tools/Makefile`): strict payload/codec/socket validation, fail-closed
+  probe register/PHYCFGR reads, W5500 MAC/IP/MACRAW prevalidation without
+  mutation, send_socket stale-`IR_TIMEOUT` recovery with TX_WR rollback, and
+  A2BENCH `CAP_COGS`/wiring assertions.
 
 A2-2250 W5500 host files:
 
@@ -184,6 +190,10 @@ A2-2250 W5500 host files:
   Slot-6 MACRAW configure/readback/match, invalid MAC/IP/buffer-split rejects,
   reset recovery, TCP socket framing and timeouts, and MACRAW RX/TX framing via
   both raw registers and helpers, and configured-size TX/RX ring wrapping.
+  A2-2464's `tools/test-a2flash-w5500-regressions.py` adds 21 HOST regressions
+  for integer/bool MAC/IP/frame/payload traps, short or oversize PHYCFGR probe
+  reads (fail-closed, no IndexError), transactional MACRAW reconfiguration, and
+  stale-timeout SEND recovery/A2BENCH wiring.
 - `tools/a2benchctl.py` reports the proposed `BR_INFO` capability bit 5 as
   `CoGS` (`CAP_COGS = 32`) in text and `--json` output; `scripts/test-a2benchctl.py`
   has a test for it. Guest A2BENCH code and `BR_INFO` emission are unchanged.
@@ -201,11 +211,11 @@ A2-2250 W5500 host files:
   UDP Slot-3 behaviour is untouched; the A2-2250 W5500 model covers SPI frame
   shape, reserved/malformed frames and commands, register/socket/MACRAW
   framing, Slot-6 config/probe, timeout paths and SHAR/split/MACRAW recovery.
-- **Tested:** 22 A2CoGS Slot-6 tests (A2-2201 + A2-2250 additions), 16 W5500
-  host tests, `scripts/test-a2benchctl.py` including `CAP_COGS`, the existing 10
-  A2-958 + 16 fast tests, the A2BENCH 1.2 screenemu/realinit gates, and the
-  existing A2BENCH image build and a2flash host suites (see
-  `reports/agent-8/A2-2201.md`).
+- **Tested:** 27 A2CoGS Slot-6 tests (A2-2201 + A2-2250/A2-2428), 16 W5500
+  host tests, 21 A2-2464 host regressions, `scripts/test-a2benchctl.py`
+  including `CAP_COGS`, the existing 11 A2-958 + 43 fast tests, the A2BENCH 1.2
+  screenemu/realinit gates, and the existing A2BENCH image build and a2flash
+  host suites (see `reports/agent-8/A2-2201.md`).
 - **Trusted:** the Technical Reference is the authority for card behaviour; the
   card and W5500 models are host test doubles, not silicon. A2-2037/A2-2046/
   A2-2069 host window/fail-closed results are not re-derived.

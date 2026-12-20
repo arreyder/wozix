@@ -139,6 +139,8 @@ echo "== host-scripts: a2bench, lights-out control (A2-944) =="
 bash scripts/test-a2bench.sh
 echo "== host-scripts: a2flash, a disk image to the SmartPort card over the network (A2-958) =="
 bash scripts/test-a2flash.sh
+echo "== host-scripts: a2flash/CoGS/W5500 host regressions (A2-2464) =="
+python3 -I -B "$REPO_ROOT/tools/test-a2flash-w5500-regressions.py"
 echo "== host-scripts: Native IP-over-Serial cores (A2-661) =="
 bash scripts/test-ip-serial-core.sh --stage-only
 echo "== host-scripts: IP-over-Serial tools (A2-663) =="

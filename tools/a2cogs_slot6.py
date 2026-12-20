@@ -103,13 +103,27 @@ def reply_op(op):
     return (op | 0x80) & 0xFF
 
 
+def _as_bytes(value, what, allow_str=False):
+    if isinstance(value, str):
+        if not allow_str:
+            raise ValueError('%s must be bytes-like' % what)
+        try:
+            return value.encode('ascii')
+        except UnicodeEncodeError as exc:
+            raise ValueError('%s must be ASCII' % what) from exc
+    if isinstance(value, (int, bool)) or value is None:
+        raise ValueError('%s must be bytes-like' % what)
+    try:
+        return bytes(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('%s must be bytes-like' % what) from exc
+
+
 def frame(op, payload=b''):
     """Encode one CoGS frame [OP][LEN_LO][LEN_HI][PAYLOAD]."""
-    if isinstance(payload, str):
-        payload = payload.encode('ascii')
-    payload = bytes(payload)
-    if not 0 <= op <= 0xFF:
+    if isinstance(op, bool) or not isinstance(op, int) or not 0 <= op <= 0xFF:
         raise ValueError('opcode out of range')
+    payload = _as_bytes(payload, 'payload', allow_str=True)
     if len(payload) > MAX_HOST_PAYLOAD:
         raise ValueError('host payload %d exceeds %d' % (len(payload), MAX_HOST_PAYLOAD))
     return bytes((op, len(payload) & 0xFF, (len(payload) >> 8) & 0xFF)) + payload
@@ -123,7 +137,7 @@ class FrameStream:
         self.buf = bytearray()
 
     def feed(self, data):
-        self.buf.extend(data)
+        self.buf.extend(_as_bytes(data, 'frame stream data'))
         out = []
         while len(self.buf) >= 3:
             length = self.buf[1] | (self.buf[2] << 8)
@@ -145,9 +159,14 @@ def probe_registers(read, samples=8):
     An empty slot floats to $FF, a W5100's +5 is an address byte (not $A2),
     and a changing or reserved VERSION is rejected before any PING write.
     """
-    statuses = [read(REG_STATUS) & 0xFF for _ in range(samples)]
-    ids = [read(REG_ID) & 0xFF for _ in range(samples)]
-    versions = [read(REG_VERSION) & 0xFF for _ in range(samples)]
+    if isinstance(samples, bool) or not isinstance(samples, int) or not 1 <= samples <= 1024:
+        raise ValueError('samples must be 1..1024')
+    try:
+        statuses = [read(REG_STATUS) & 0xFF for _ in range(samples)]
+        ids = [read(REG_ID) & 0xFF for _ in range(samples)]
+        versions = [read(REG_VERSION) & 0xFF for _ in range(samples)]
+    except Exception as exc:
+        return False, 'register read failed: %s: %s' % (type(exc).__name__, exc), None
     if any(v != CARD_ID for v in ids):
         return False, 'ID is not $A2 (empty slot or W5100)', None
     if any(v == 0xFF for v in statuses):
@@ -162,6 +181,7 @@ def probe_registers(read, samples=8):
 
 def parse_ping(payload):
     """PING reply $80 payload: fw_major, fw_minor, proto_ver, caps."""
+    payload = _as_bytes(payload, 'PING reply')
     if len(payload) != 4:
         raise ValueError('PING reply must be 4 bytes')
     major, minor, proto, caps = payload
@@ -174,14 +194,15 @@ def ping_caps_net(payload):
 
 def connect_payload(sock, port, host, flags=0):
     """CONNECT ($10) payload: sock, flags, port u16, host_len, host."""
-    if not 0 <= sock < SOCKET_COUNT:
-        raise ValueError('sock must be 0..3')
-    host = host.encode('ascii') if isinstance(host, str) else bytes(host)
+    _sock(sock)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError('port must be 1..65535')
+    if isinstance(flags, bool) or not isinstance(flags, int) or not 0 <= flags <= 0xFF:
+        raise ValueError('flags must be 0..255')
+    host = _as_bytes(host, 'host', allow_str=True)
     if not 1 <= len(host) <= 255:
         raise ValueError('host length must be 1..255')
-    if not 1 <= port <= 65535:
-        raise ValueError('port must be 1..65535')
-    body = bytes((sock, flags & 0xFF)) + struct.pack('<H', port) + bytes((len(host),)) + host
+    body = bytes((sock, flags)) + struct.pack('<H', port) + bytes((len(host),)) + host
     if len(body) > MAX_HOST_PAYLOAD:
         raise ValueError('CONNECT payload too long')
     return body
@@ -193,9 +214,8 @@ def connect_frame(sock, port, host, flags=0):
 
 def send_payload(sock, data):
     """SEND ($11) payload: sock, then 1..2047 bytes of data."""
-    if not 0 <= sock < SOCKET_COUNT:
-        raise ValueError('sock must be 0..3')
-    data = bytes(data)
+    _sock(sock)
+    data = _as_bytes(data, 'SEND data')
     if not 1 <= len(data) <= MAX_SEND_DATA:
         raise ValueError('SEND data must be 1..%d bytes' % MAX_SEND_DATA)
     return bytes((sock,)) + data
@@ -206,42 +226,46 @@ def send_frame(sock, data):
 
 
 def close_frame(sock):
-    if not 0 <= sock < SOCKET_COUNT:
-        raise ValueError('sock must be 0..3')
+    _sock(sock)
     return frame(OP_CLOSE, bytes((sock,)))
 
 
 def _sock(value, what='socket'):
-    if not 0 <= value < SOCKET_COUNT:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < SOCKET_COUNT:
         raise ValueError('%s must be 0..%d' % (what, SOCKET_COUNT - 1))
     return value
 
 
 def parse_connected(payload):
+    payload = _as_bytes(payload, 'CONNECTED reply')
     if len(payload) != 2:
         raise ValueError('CONNECTED must be sock, result')
     return {'sock': _sock(payload[0], 'CONNECTED socket'), 'result': payload[1]}
 
 
 def parse_send_ack(payload):
+    payload = _as_bytes(payload, 'SEND_ACK reply')
     if len(payload) != 2:
         raise ValueError('SEND_ACK must be sock, result')
     return {'sock': _sock(payload[0], 'SEND_ACK socket'), 'result': payload[1]}
 
 
 def parse_data(payload):
+    payload = _as_bytes(payload, 'DATA reply')
     if not 1 <= len(payload) <= 1 + MAX_DATA_EVENT:
         raise ValueError('DATA payload is sock + 1..1024 bytes')
     return {'sock': _sock(payload[0], 'DATA socket'), 'data': payload[1:]}
 
 
 def parse_closed(payload):
+    payload = _as_bytes(payload, 'CLOSED reply')
     if len(payload) != 2:
         raise ValueError('CLOSED must be sock, reason')
     return {'sock': _sock(payload[0], 'CLOSED socket'), 'reason': payload[1]}
 
 
 def parse_error(payload):
+    payload = _as_bytes(payload, 'ERROR reply')
     if len(payload) < 3:
         raise ValueError('ERROR needs sock, code, msg_len')
     sock, code, n = payload[0], payload[1], payload[2]
@@ -271,7 +295,7 @@ def _ipv4(value, what):
 
 def parse_status(payload):
     """Decode STATUS ($81) payload of 9, 11 or 17 bytes (techref Ch. 3)."""
-    payload = bytes(payload)
+    payload = _as_bytes(payload, 'STATUS reply')
     if len(payload) not in STATUS_REPLY_SIZES:
         raise ValueError('STATUS reply must be 9, 11 or 17 bytes')
     link_state = payload[0]
@@ -310,7 +334,7 @@ def encode_cardcfg(ip_mode=0, ip='0.0.0.0', mask='0.0.0.0',
 
 
 def decode_cardcfg(payload):
-    payload = bytes(payload)
+    payload = _as_bytes(payload, 'CARDCFG record')
     if len(payload) != CARDCFG_SIZE:
         raise ValueError('CARDCFG record must be %d bytes' % CARDCFG_SIZE)
     ip_mode = payload[0]
@@ -335,12 +359,14 @@ def cardcfg_get_frame():
 
 
 def parse_result(payload):
+    payload = _as_bytes(payload, 'result reply')
     if len(payload) != 1:
         raise ValueError('result reply must be 1 byte')
     return payload[0]
 
 
 def parse_cardcfg_get_reply(payload):
+    payload = _as_bytes(payload, 'CARDCFG_GET reply')
     if len(payload) != 1 + CARDCFG_SIZE:
         raise ValueError('CARDCFG_GET reply must be result + %d bytes' % CARDCFG_SIZE)
     return {'result': payload[0], 'config': decode_cardcfg(payload[1:])}
@@ -477,7 +503,7 @@ class CogsCard:
     # -- host-to-card FIFO / parser ---------------------------------------
     def write(self, data):
         """Push bytes into the host-to-card FIFO and parse complete frames."""
-        self.parser.extend(data)
+        self.parser.extend(_as_bytes(data, 'host-to-card data'))
         while len(self.parser) >= 3:
             op = self.parser[0]
             length = self.parser[1] | (self.parser[2] << 8)
@@ -516,6 +542,7 @@ class CogsCard:
 
     def timer_probe_pollution(self, data=b'\xFF\x00\xFF'):
         """Simulate the kernel TIMER_PROBE writing to +0 (DATA)."""
+        data = _as_bytes(data, 'timer probe data')
         self.timer_probe_bytes += len(data)
         self.parser.extend(data)
 
@@ -609,14 +636,17 @@ class CogsCard:
     # -- peer injection ----------------------------------------------------
     def peer_send(self, sock, data):
         """Inject bytes from the TCP peer: emitted as <=1024-byte DATA events."""
-        if sock >= SOCKET_COUNT or not self.sockets[sock]['connected']:
+        _sock(sock)
+        if not self.sockets[sock]['connected']:
             raise ValueError('peer_send on closed sock')
-        data = bytes(data)
+        data = _as_bytes(data, 'peer data')
         for i in range(0, len(data), MAX_DATA_EVENT):
             self._emit(EV_DATA, bytes((sock,)) + data[i:i + MAX_DATA_EVENT])
 
     def sent_data(self, sock):
+        _sock(sock)
         return bytes(self.sockets[sock]['to_host'])
 
     def socket_state(self, sock):
+        _sock(sock)
         return 'connected' if self.sockets[sock]['connected'] else 'closed'

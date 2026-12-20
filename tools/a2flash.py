@@ -57,6 +57,29 @@ MAX_RETRIES = 1000
 FAST_WINDOW = 8                 # --fast: --no-crc plus this pipelined window
 
 
+def option_tokens(argv):
+    """Option tokens before the first '--' separator; later tokens are operands."""
+    for index, token in enumerate(argv):
+        if token == '--':
+            return list(argv[:index])
+    return list(argv)
+
+
+def json_option_requested(tokens):
+    """True when option tokens (before '--') select --json, including its prefixes."""
+    for token in tokens:
+        if not token.startswith('--'):
+            continue
+        name = token.split('=', 1)[0]
+        if name == '--json' or (name.startswith('--j') and '--json'.startswith(name)):
+            return True
+    return False
+
+
+def _valid_ascii_token(value):
+    return bool(value) and all(0x21 <= ord(ch) <= 0x7E for ch in value)
+
+
 def emit_invalid(message, unit=None, blocks=None):
     """A machine-readable validation/usage failure for --json mode (exit 2)."""
     doc = {'schema': RESULT_SCHEMA, 'ok': False, 'status': 'invalid',
@@ -227,25 +250,26 @@ class CogsApple:
     def __init__(self, bind, port, timeout, retries):
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind((bind, port))
-        self.listener.listen(1)
         self.timeout, self.retries = timeout, retries
         self.resent = self.sent = self.waits = self.rewinds = 0
         self.framer = AfStream()
         self.queue = []
         self.closed = False
-        wait = max(0.05, timeout * retries)
-        self.listener.settimeout(wait)
         try:
-            self.conn, self.peer = self.listener.accept()
-        except (socket.timeout, OSError):
-            self.listener.close()
-            raise NoAnswer('no connection from the card on %s:%d' % (bind, port))
+            self.listener.bind((bind, port))
+            self.listener.listen(1)
+            wait = max(0.05, timeout * retries)
+            self.listener.settimeout(wait)
+            try:
+                self.conn, self.peer = self.listener.accept()
+            except (socket.timeout, OSError):
+                raise NoAnswer('no connection from the card on %s:%d' % (bind, port))
         finally:
             try:
                 self.listener.close()
             except OSError:
                 pass
+        self.conn.settimeout(self.timeout)
         self.addr = '%s:%d' % self.peer[:2]
 
     def _write(self, data):
@@ -538,7 +562,7 @@ class Bench:
 
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    json_requested = '--json' in raw_argv
+    json_requested = json_option_requested(option_tokens(raw_argv))
 
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -603,6 +627,15 @@ def main(argv=None):
                    unit=a.unit)
     if not 1 <= a.unit <= 127:
         fail_usage('--unit is 1 to 127', unit=a.unit)
+    if not _valid_ascii_token(a.host):
+        fail_usage('--host must be a non-empty printable ASCII token', unit=a.unit)
+    if not _valid_ascii_token(a.bind):
+        fail_usage('--bind must be a non-empty printable ASCII token', unit=a.unit)
+    bench_host, sep, bench_port = a.bench.rpartition(':')
+    if (not sep or not _valid_ascii_token(bench_host) or not bench_port.isascii()
+            or not bench_port.isdigit() or not 1 <= int(bench_port) <= 0xFFFF):
+        fail_usage('--bench wants HOST:PORT with a printable host and port 1..65535',
+                   unit=a.unit)
     try:
         with open(a.image, 'rb') as f:
             image = f.read()
