@@ -103,7 +103,7 @@ class Result:
 class Session:
     """A sim in bridge mode, the server that gave it a2bench.bin, and the way to run a2benchctl."""
 
-    def __init__(self, label, ssc=True, sim_args=(), halt=None, server_args=()):
+    def __init__(self, label, ssc=True, sim_args=(), halt=None, server_args=(), banks=1):
         self.label = label
         self.srv = subprocess.Popen([sys.executable, '-I', '-B', os.path.join(ROOT, 'tools/a2pxed.py'), '--bind',
                                      '127.0.0.1', '--port', '0', '--payload', BENCH, '-v', *server_args],
@@ -111,7 +111,7 @@ class Session:
         port = int(re.search(r':(\d+),', self.srv.stdout.readline())[1])
         self.dump = os.path.join(W, label + '.dump')
         self.aux = os.path.join(W, label + '.aux')
-        args = [SIM, SECTOR, CARD, PO, '--slot', '5', '--banks', '1', '--w5100', '3', '--net', str(port),
+        args = [SIM, SECTOR, CARD, PO, '--slot', '5', '--banks', str(banks), '--w5100', '3', '--net', str(port),
                 '--net-ctl', '--bridge', '--fill', '0x8000', '0x3F00', '0xAA', '--dump', self.dump, '--bank', '0', self.aux,
                 '--max', '60000000000', *sim_args]
         if ssc:
@@ -634,7 +634,8 @@ if os.path.exists(NBD) and os.path.exists(B + '/stage2.bin') and os.path.exists(
     vol = os.path.join(W, 'stock.hdv')
     sh(sys.executable, '-I', '-B', A2I, 'build', '--a2minix', os.path.join(ROOT, 'build/tools/a2minix'), '--stage1', B + '/stage1.bin',
        '--stage2', B + '/stage2.bin', '--out', vol, '--kernel', kern, '--old', old)
-    S = Session('tonbd', server_args=('--blockdev', vol), sim_args=('--until', 'STUB RUNNING'))
+    # A2-2360: stage 2 needs A2K_MIN_BANKS (4) aux banks for this kernel (since A2-1108).
+    S = Session('tonbd', server_args=('--blockdev', vol), sim_args=('--until', 'STUB RUNNING'), banks=4)
     S.wait_ready()
     rc, out, err = S.ctl('load', NBD, '0x4000')
     check(rc == 0, 'a2nbd.bin (%d bytes) streamed into $4000 over UDP, read back and checked' % os.path.getsize(NBD), [err])
