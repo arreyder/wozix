@@ -182,6 +182,22 @@ def main():
        and "max_tolerance=10.0%" in r.stdout,
        "CLI --check-contracts accepts known-good table")
 
+    # A2-2376: shipped baselines carry recorded provenance and are fresh;
+    # stripping it must fail --require-fresh-baselines (never silent PASS).
+    ck(scorer.baseline_freshness_warnings(doc) == [],
+       "shipped contracts carry fresh recorded_utc/recorded_sha provenance")
+    r = run([sys.executable, "-I", "-B", str(SCORER), "--check-contracts",
+             "--require-fresh-baselines"])
+    ck(r.returncode == 0 and "STALE" not in r.stderr,
+       "CLI --require-fresh-baselines accepts shipped table")
+    stripped = copy.deepcopy(doc)
+    for c in stripped["contracts"]:
+        c.pop("recorded_sha", None)
+        c.pop("recorded_utc", None)
+    ck(len(scorer.baseline_freshness_warnings(stripped))
+       == len(stripped["contracts"]),
+       "missing provenance is flagged per contract (A2-2376)")
+
     # CLI ratchet: proposal vs explicit apply, only down after qualified gain.
     tmp_root = ROOT / "build/tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)

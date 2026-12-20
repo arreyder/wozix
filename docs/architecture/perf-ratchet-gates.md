@@ -169,3 +169,21 @@ MAME/Docker/serial/network) covers 83 checks:
 Rust compile/run of `perf_slice` is host-dependent and is run as a separate
 gate when the pinned cargo toolchain is available; it is not required by
 the Python host self-test. No guest binaries are changed by this policy.
+
+## Baseline provenance stamps (A2-2376)
+
+Every shipped contract now carries `recorded_sha`/`recorded_utc`: the
+main-ancestry qualification commit that recorded that baseline value
+(per `qualified_by`: A2-1949 `56a4fd0a` for the A2-1928/A2-1949 dogfood
+group and `du /bin`, A2-2092 `3714239d` for `ls -al /`, A2-2139
+`1195bd28` for `ls -a /`/`ls -l /`, A2-1945 `f045500c` for `wraptime`,
+A2-2179 `e7401571` for the `len=600` ROCK anchors, A2-2343 `d6167e76`
+for the remaining ROCK anchors; timestamps are those commits' UTC
+committer times). The stamps are provenance of the recorded baseline,
+not a re-measurement: no baseline value changed. `--check-contracts`
+reports zero freshness warnings on the shipped table, and
+`scripts/test-host-scripts.sh` now enforces
+`--check-contracts --require-fresh-baselines`, so a future
+stripped/stale provenance fails the host gate instead of passing with
+warnings only. Applied ratchets stamp fresh provenance automatically
+(`--ratchet --qualified --ratchet-apply`).
