@@ -156,12 +156,14 @@ python3 -I -B scripts/perf-ratchet-auto.py \
 ## Test coverage
 
 `scripts/test-perf-ratchet-auto-host.py` (HOST only, private tmp dir, no
-MAME/Docker/serial/network) covers 89 checks:
+MAME/Docker/serial/network) covers 94 checks:
 
-- contract invariants, no stale 130 s `du /bin` ceiling, bounded XFAIL and
-  downward-only ROCK anchors;
+- contract invariants, no stale 130 s `du /bin` ceiling, <=10% tolerance
+  cap, bounded XFAIL and downward-only ROCK anchors;
 - scorer kind/unit/prefix, numeric-type, XFAIL-recorded and objective-floor
-  validation failures, plus verdict boundaries across all 24 contracts;
+  validation failures, invalid/non-finite latency values, missing XFAIL
+  issue allowlist refusal, half-provenance rejection, and verdict
+  boundaries across all 24 contracts;
 - scorer legacy/fixture/contract self-tests passing on a fully ratcheted
   contract copy (ratchet-safe and fixture-count-drift-safe assertions);
 - helper proposal/apply/idempotence/determinism, all-24 batch atomicity,
@@ -227,9 +229,9 @@ and provenance gaps:
   (`A2-2380`), leaving the suite red (`PASS=84 FAIL=1`) because it was
   absent from `--host-only`.  It now asserts non-empty, zero-failure
   scorer output with minimum coverage bounds rather than pinning counts;
-  the suite is green and host coverage reports 48 checks in
-  `test-perf-ratchet-host.py` and 89 in `test-perf-ratchet-auto-host.py`
-  (scorer self-test CONTRACT-TEST PASS 57 checks, fixture 197 mutations
+  the suite is green and host coverage reports 56 checks in
+  `test-perf-ratchet-host.py` and 94 in `test-perf-ratchet-auto-host.py`
+  (scorer self-test CONTRACT-TEST PASS 64 checks, fixture 197 mutations
   0 failures).
 - **ROCK provenance test fix:** `tests/ephyra/tests/perf_slice.rs` still
   assumed the live `rock:perf-copyin-ram-600` anchor had no
@@ -241,3 +243,35 @@ and provenance gaps:
   instead of pinning exact stale baselines, so future qualified ROCK
   ratchets keep the suite green; `cargo test --locked --offline --test
   perf_slice` passes 10/10.
+
+## A2-2431 hardening
+
+A2-2431 re-attested the P0 three-value contract layer at base `9208446c`
+and closed the remaining silent-provenance and malformed-value gaps:
+
+- **Complete provenance pair:** `validate_contract_doc` and Rust
+  `parse_perf_contracts()` reject a contract carrying only `recorded_utc`
+  or only `recorded_sha`; absence remains valid for legacy rows but is
+  flagged by freshness warnings. The Rust parser also enforces
+  `recorded_emu_s == baseline` for XFAIL rows, matching the Python
+  windows/XFAIL binding.
+- **No stale ratchet provenance:** applied in-process ratchets without a
+  fresh pair (`os-dogfood-score.py:ratchet_contract`, Rust
+  `ratchet_perf_contract`) clear old `recorded_utc`/`recorded_sha` rather
+  than carrying the previous baseline's qualification stamp. Both CLIs
+  still stamp fresh HEAD/time provenance; the batch helper
+  (`perf-ratchet-auto.py`) now refuses a half-supplied pair instead of
+  mixing a caller stamp with a HEAD/time default. Rust adds
+  `ratchet_perf_contract_stamped()` for fresh paired provenance in one
+  call.
+- **XFAIL and invalid-value guards:** a missing/blank XFAIL issue is never
+  excused by `--allow-xfail` (even `unknown`); `latency_verdict` rejects
+  non-finite, negative or non-numeric guest real values as FAIL for both
+  normal and XFAIL contracts; malformed latency lines parse positionally
+  as `None` instead of aborting the scoreboard with `ValueError`.
+- **Tests:** `test-perf-ratchet-host.py` 56 checks, `test-perf-ratchet-auto-host.py`
+  94 checks, scorer `CONTRACT-TEST PASS (64 checks)`, and ROCK
+  `cargo test --locked --offline --manifest-path tests/ephyra/Cargo.toml
+  --test perf_slice` 10/10. The 24 shipped contracts remain 16 dogfood +
+  8 ROCK with distinct objective < baseline < ceiling, <=10% tolerance,
+  fresh provenance, and no stale 130 s `du /bin` ceiling.

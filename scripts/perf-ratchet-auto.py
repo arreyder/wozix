@@ -284,11 +284,12 @@ def auto_ratchet(doc, measurement_doc, *, qualified=False, apply=False,
     Returns a deterministic result dict.  ``doc`` is mutated only when the
     batch is valid, ``qualified`` is true, ``apply`` is true, and at least
     one contract ratchets downward; otherwise the caller's ``doc`` is left
-    byte-for-byte unchanged.  A2-2400: when applying, every ratcheted
-    contract gets fresh recorded_utc/recorded_sha provenance (derived from
-    the canonical scorer's qualification_stamp when not supplied); an
-    unresolvable git HEAD refuses the whole batch instead of writing stale
-    or half-stamped provenance.
+    byte-for-byte unchanged.  A2-2400/A2-2431: when applying, every
+    ratcheted contract gets fresh recorded_utc/recorded_sha provenance
+    (derived from the canonical scorer's qualification_stamp when neither
+    is supplied); a half-supplied provenance pair or an unresolvable git
+    HEAD refuses the whole batch instead of writing mixed, stale or
+    half-stamped provenance.
     """
     if not isinstance(doc, dict):
         return _refused_result(["invalid perf contracts: document must be an object"],
@@ -310,16 +311,19 @@ def auto_ratchet(doc, measurement_doc, *, qualified=False, apply=False,
 
     stamp_utc = stamp_sha = None
     if apply:
-        if recorded_utc is None or recorded_sha is None:
+        # A2-2431: reject a half-supplied pair instead of silently filling
+        # the missing half from HEAD; supply both or neither.
+        if (recorded_utc is None) != (recorded_sha is None):
+            return _refused_result(
+                ["ratchet provenance refused: recorded_utc and recorded_sha "
+                 "must be supplied together"], qualified)
+        if recorded_utc is None:
             try:
                 default_utc, default_sha = SCORER.qualification_stamp()
             except SCORER.ContractError as exc:
                 return _refused_result(
                     ["ratchet provenance refused: %s" % exc], qualified)
-            if recorded_utc is None:
-                recorded_utc = default_utc
-            if recorded_sha is None:
-                recorded_sha = default_sha
+            recorded_utc, recorded_sha = default_utc, default_sha
         try:
             SCORER.parse_recorded_utc(recorded_utc, "recorded_utc")
             SCORER.validate_recorded_sha(recorded_sha, "recorded_sha")

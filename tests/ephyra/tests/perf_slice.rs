@@ -12,7 +12,8 @@ use a2_ephyra_adapter::perf::{
     PERF_CONTRACTS_JSON, PERF_SLOW_COPY, PERF_SLOW_NOPS, baseline_freshness_warnings,
     contract_ceiling, cycle_bound, cycle_bound_for, parse_perf_contracts,
     parse_utc_days, perf_contract_for_case, perf_contracts,
-    perf_max_baseline_age_days, ratchet_perf_contract, run_perf, search_comparison,
+    perf_max_baseline_age_days, ratchet_perf_contract,
+    ratchet_perf_contract_stamped, run_perf, search_comparison,
     stamp_contract_provenance,
 };
 use a2_ephyra_adapter::driver::{run_copyin_slow, run_copyin_slow_copy};
@@ -177,6 +178,14 @@ fn perf_contracts_three_values_and_ratchet() {
         v["contracts"][0]["recorded_sha"] = serde_json::json!("Z".repeat(40));
     })).is_err());
     assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"].as_array_mut().unwrap()[0]
+            .as_object_mut().unwrap().remove("recorded_sha");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"].as_array_mut().unwrap()[0]
+            .as_object_mut().unwrap().remove("recorded_utc");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
         v["max_baseline_age_days"] = serde_json::json!(0);
     })).is_err());
 
@@ -198,6 +207,31 @@ fn perf_contracts_three_values_and_ratchet() {
     assert!((applied.ceiling - want_ceiling).abs() < 1e-9);
     assert!(applied.ceiling < before.ceiling);
     assert_eq!(applied.objective, before.objective);
+    // A2-2431: a bare applied ratchet clears stale provenance; the stamped
+    // helper attaches a fresh pair that satisfies the freshness check.
+    assert!(applied.recorded_utc.is_none());
+    assert!(applied.recorded_sha.is_none());
+    let stamp_utc = "2026-12-20T00:00:00Z";
+    let stamp_sha = "a".repeat(40);
+    let stamped_applied = ratchet_perf_contract_stamped(
+        &before, cand, true, true, stamp_utc, &stamp_sha)
+        .expect("qualified stamped ratchet")
+        .expect("applied stamped contract");
+    assert_eq!(stamped_applied.baseline, cand);
+    assert_eq!(stamped_applied.ceiling, applied.ceiling);
+    assert_eq!(stamped_applied.objective, before.objective);
+    assert_eq!(stamped_applied.recorded_utc.as_deref(), Some(stamp_utc));
+    assert_eq!(stamped_applied.recorded_sha.as_deref(), Some(stamp_sha.as_str()));
+    assert!(baseline_freshness_warnings(
+        std::slice::from_ref(&stamped_applied), 180.0, stamp_utc,
+        Some(&stamp_sha)).is_empty());
+    assert!(ratchet_perf_contract_stamped(
+        &before, cand, true, false, stamp_utc, &stamp_sha)
+        .expect("stamped proposal").is_none());
+    assert!(ratchet_perf_contract_stamped(
+        &before, cand, true, true, "2026-13-01T00:00:00Z", &stamp_sha).is_err());
+    assert!(ratchet_perf_contract_stamped(
+        &before, cand, true, true, stamp_utc, "deadbeef").is_err());
     // Known-bad controls: unqualified, no improvement, regression, objective
     // reached, second ratchet.
     assert!(ratchet_perf_contract(&before, cand, false, true).is_err());
@@ -240,6 +274,12 @@ fn perf_contracts_three_values_and_ratchet() {
             .find(|c| c["name"] == "dogfood:ls -al /").unwrap();
         let base = w3["baseline"].as_f64().unwrap();
         w3["recorded_emu_s"] = serde_json::json!(base + 0.01);
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        let w3 = v["contracts"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["name"] == "dogfood:ls -al /").unwrap();
+        let base = w3["baseline"].as_f64().unwrap();
+        w3["recorded_emu_s"] = serde_json::json!(base - 0.01);
     })).is_err());
     let w3_before = contracts.iter()
         .find(|c| c.name == "dogfood:ls -al /").unwrap().clone();

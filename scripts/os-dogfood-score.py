@@ -46,6 +46,14 @@ and ``--require-fresh-baselines`` turns them into a failure.
 ``--ratchet --ratchet-apply`` stamps fresh provenance on the ratcheted
 contract.
 
+A2-2431 hardening: optional provenance must be a complete
+``recorded_utc``/``recorded_sha`` pair when present; an in-process
+``ratchet_contract(..., apply=True)`` without a fresh pair clears stale
+provenance instead of carrying it across the new baseline; a missing or
+blank XFAIL issue is never excused by ``--allow-xfail``; and non-finite,
+negative or non-numeric guest real values are always FAIL (never PASS or
+XFAIL), with malformed latency lines parsed positionally as None.
+
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
       [--allow-xfail ISSUE ...]
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR --replay-fixed
@@ -57,6 +65,7 @@ contract.
 import argparse
 import copy
 import json
+import math
 import os
 import re
 import sys
@@ -465,8 +474,11 @@ def validate_contract_doc(doc):
                 errors.append('%s: xfail requires baseline > objective' % where)
         elif 'recorded_real_s' in c or 'recorded_emu_s' in c:
             errors.append('%s: recorded baseline fields require xfail_issue' % where)
-        # A2-2343: optional provenance fields must be well-formed when
-        # present (absence is flagged by freshness warnings, not here).
+        # A2-2343/A2-2431: optional provenance is a complete pair when
+        # present; absence is flagged by freshness warnings, not here.
+        if ('recorded_utc' in c) != ('recorded_sha' in c):
+            errors.append('%s: recorded_utc and recorded_sha must be '
+                          'present together' % where)
         if 'recorded_utc' in c:
             try:
                 parse_recorded_utc(c['recorded_utc'],
@@ -625,15 +637,20 @@ def ratchet_contract(doc, name, measured, *, qualified=False, apply=False,
         if not isinstance(evidence, str):
             raise ContractError('evidence must be a string')
         updated['source'] = '%s; qualified ratchet: %s' % (contract['source'], evidence)
-    # A2-2343/A2-2400: an applied ratchet is a fresh qualification; stamp
-    # its provenance as a pair when the caller supplies it (CLI and the
-    # batch helper supply qualification_stamp()).
-    if apply and recorded_utc is not None:
-        parse_recorded_utc(recorded_utc, 'recorded_utc')
-        updated['recorded_utc'] = recorded_utc
-    if apply and recorded_sha is not None:
-        validate_recorded_sha(recorded_sha, 'recorded_sha')
-        updated['recorded_sha'] = recorded_sha
+    # A2-2343/A2-2400/A2-2431: an applied ratchet is a fresh qualification;
+    # stamp its provenance as a pair when the caller supplies it (CLI and
+    # the batch helper supply qualification_stamp()).  Without a fresh pair
+    # clear stale provenance so an old stamp can never masquerade as the
+    # new baseline's qualification (--require-fresh-baselines rejects it).
+    if apply:
+        if recorded_utc is None:
+            updated.pop('recorded_utc', None)
+            updated.pop('recorded_sha', None)
+        else:
+            parse_recorded_utc(recorded_utc, 'recorded_utc')
+            validate_recorded_sha(recorded_sha, 'recorded_sha')
+            updated['recorded_utc'] = recorded_utc
+            updated['recorded_sha'] = recorded_sha
     new_doc = copy.deepcopy(doc)
     idx = next(i for i, c in enumerate(doc['contracts']) if c is contract)
     new_doc['contracts'][idx] = updated
@@ -659,6 +676,22 @@ def write_contracts_atomic(path, doc):
             tmp.unlink()
 
 
+def parse_time_field(text, field):
+    """Parse `field value` lines positionally; malformed tokens become None.
+
+    A2-2431: keep one entry per line so later workloads stay aligned while
+    latency_verdict() fails an invalid value instead of aborting with
+    ValueError during the whole scoreboard run.
+    """
+    values = []
+    for raw in re.findall(r'^%s\s+(\S+)' % re.escape(field), text or '', re.M):
+        try:
+            values.append(float(raw))
+        except ValueError:
+            values.append(None)
+    return values
+
+
 def latency_verdict(contract, rc, wall, real):
     """Return (status, objective_met, reason) for one Pillar 4 row.
 
@@ -670,6 +703,10 @@ def latency_verdict(contract, rc, wall, real):
         return 'UNRUN', None, 'no measurement'
     if rc != 0 or real is None:
         return 'FAIL', False, ('rc=%s' % rc if rc != 0 else 'missing guest real')
+    if (not isinstance(real, (int, float)) or isinstance(real, bool)
+            or not math.isfinite(real) or real < 0):
+        return 'FAIL', False, ('guest real %r is not a finite non-negative '
+                               'number' % (real,))
     obj = float(contract['objective'])
     base = float(contract['baseline'])
     ceil = float(contract['ceiling'])
@@ -700,14 +737,19 @@ def unallowed_xfail_issues(lat_rows, allowed):
     past baseline never reaches XFAIL (latency_verdict FAILs it first),
     so allowing an issue cannot conceal a regression past baseline.
     """
-    allowed = set(allowed or [])
+    allowed = {a for a in (allowed or [])
+               if isinstance(a, str) and a.strip()}
     issues = []
     for r in lat_rows:
-        if r.get('status') != 'XFAIL':
+        if not isinstance(r, dict) or r.get('status') != 'XFAIL':
             continue
-        hook = r.get('ceiling_hook') or {}
-        issue = hook.get('issue') or 'unknown'
-        if issue not in allowed:
+        hook = r.get('ceiling_hook')
+        issue = hook.get('issue') if isinstance(hook, dict) else None
+        if not isinstance(issue, str) or not issue.strip():
+            # A2-2431: an unnamed XFAIL is never excused by an allowlist,
+            # even if a caller passes --allow-xfail unknown.
+            issues.append('unknown')
+        elif issue not in allowed:
             issues.append(issue)
     return sorted(set(issues))
 
@@ -1405,6 +1447,10 @@ def contract_self_test():
                                                c['tolerance_pct'], c['unit'])
            for c in contracts),
        'every ceiling equals baseline + bounded tolerance (<=25%)')
+    ck(0 < doc['max_tolerance_pct'] <= 10.0
+       and all(c['tolerance_pct'] <= doc['max_tolerance_pct']
+               for c in contracts),
+       'shipped tolerance cap remains bounded at <=10%')
     du = find_contract(doc, 'du /bin')
     ck(du['objective'] == 75.0 and du['tolerance_pct'] == 10.0
        and du['baseline'] <= 110.5 and du['ceiling'] < 130.0
@@ -1440,6 +1486,24 @@ def contract_self_test():
     ck(latency_verdict(w3, 0, None, w3_base + 0.01)[0] == 'FAIL'
        and latency_verdict(w3, 0, None, w3_ceil)[0] == 'FAIL',
        'known-bad ls -al / deterioration past baseline is FAIL (not XFAIL)')
+    invalid_reals = (float('nan'), float('inf'), float('-inf'), -0.01, 'fast')
+    ck(all(latency_verdict(du, 0, None, v)[0] == 'FAIL' for v in invalid_reals)
+       and all(latency_verdict(w3, 0, None, v)[0] == 'FAIL'
+               for v in invalid_reals),
+       'known-bad non-finite/negative/non-numeric real is FAIL for PASS and XFAIL')
+    parsed = parse_time_field('real ...\nreal nan\nreal 1.25\n', 'real')
+    ck(len(parsed) == 3 and parsed[0] is None
+       and isinstance(parsed[1], float) and math.isnan(parsed[1])
+       and parsed[2] == 1.25,
+       'malformed latency line parses as None without shifting later rows')
+    missing_xfail = [
+        {'status': 'XFAIL', 'ceiling_hook': {}},
+        {'status': 'XFAIL'},
+        {'status': 'XFAIL', 'ceiling_hook': {'issue': '   '}},
+    ]
+    ck(unallowed_xfail_issues(missing_xfail, ['unknown', '', '   '])
+       == ['unknown'],
+       'known-bad missing/blank XFAIL issue cannot be allowlisted')
 
     def bad_contract(mutator, name='dogfood:du /bin'):
         d = copy.deepcopy(doc)
@@ -1503,6 +1567,18 @@ def contract_self_test():
        'known-bad short recorded_sha is rejected')
     ck(bad_contract(lambda c: c.__setitem__('recorded_sha', 'Z' * 40)),
        'known-bad non-hex recorded_sha is rejected')
+    def half_utc(c):
+        c['recorded_utc'] = '2026-12-20T00:00:00Z'
+        c.pop('recorded_sha', None)
+
+    def half_sha(c):
+        c['recorded_sha'] = 'c' * 40
+        c.pop('recorded_utc', None)
+
+    ck(bad_contract(half_utc),
+       'known-bad half-stamped provenance (utc only) is rejected')
+    ck(bad_contract(half_sha),
+       'known-bad half-stamped provenance (sha only) is rejected')
     d = copy.deepcopy(doc)
     d['max_baseline_age_days'] = 0
     ck(validate_contract_doc(d), 'known-bad zero max_baseline_age_days is rejected')
@@ -1592,6 +1668,13 @@ def contract_self_test():
         pair_refused = 'both recorded_utc and recorded_sha' in str(exc)
     ck(pair_refused and find_contract(d, 'dogfood:du /bin') == before_pair,
        'known-bad half-stamped ratchet provenance is refused unchanged')
+    d_noprov = ratchet_doc()
+    ratchet_contract(d_noprov, 'du /bin', 100.0, qualified=True, apply=True)
+    noprov = find_contract(d_noprov, 'dogfood:du /bin')
+    ck(noprov['baseline'] == 100.0 and noprov['ceiling'] == 110.0
+       and 'recorded_utc' not in noprov and 'recorded_sha' not in noprov
+       and not validate_contract_doc(d_noprov),
+       'applied ratchet without fresh pair clears stale provenance')
     for measured in (100.0, 100.01, 140.0):
         refused = False
         try:
@@ -1958,8 +2041,8 @@ def main():
         if v not in marks:
             marks[v] = float(entry[1])
     clock = float(result.get('cpu_clock', 1021800))
-    times = re.findall(r'^real\s+([0-9.]+)', lat_time or '', re.M)
-    users = re.findall(r'^user\s+([0-9.]+)', lat_time or '', re.M)
+    times = parse_time_field(lat_time, 'real')
+    users = parse_time_field(lat_time, 'user')
     lat_rows = []
     for i, (lo, hi, label, rcname, table_objective) in enumerate(
             list(WINDOWS) + [CALIBRATION]):
@@ -1969,8 +2052,8 @@ def main():
         if lo in marks and hi in marks:
             cycles = round((marks[hi] - marks[lo]) * clock)
             wall = cycles / 1023000.0
-        real = float(times[i]) if i < len(times) else None
-        user = float(users[i]) if i < len(users) else None
+        real = times[i] if i < len(times) else None
+        user = users[i] if i < len(users) else None
         # A2-1945 F2: status gates the true command latency (guest real);
         # the wrapper-inflated window is reported, not used as the gate.
         # A2-2092/A2-2179: known issue XFAIL is bounded by the qualified

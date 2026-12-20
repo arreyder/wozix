@@ -14,6 +14,7 @@ import copy
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -86,6 +87,10 @@ def main():
            and 0 < c["tolerance_pct"] <= doc["max_tolerance_pct"] <= 25.0
            for c in contracts),
        "every contract has distinct objective/baseline/ceiling and bounded tolerance")
+    ck(0 < doc["max_tolerance_pct"] <= 10.0
+       and all(c["tolerance_pct"] <= doc["max_tolerance_pct"]
+               for c in contracts),
+       "all 24 shipped contracts respect the <=10% tolerance cap")
     du = scorer.find_contract(doc, "dogfood:du /bin")
     ck(du["objective"] == 75.0 and du["tolerance_pct"] == 10.0
        and du["baseline"] <= 110.5 and du["ceiling"] <= 121.55
@@ -133,6 +138,18 @@ def main():
        "known-bad unit is rejected")
     ck(bad(lambda c: c.pop("recorded_real_s"), "dogfood:ls -al /"),
        "known-bad xfail without recorded baseline is rejected")
+    def half_utc(c):
+        c["recorded_utc"] = "2026-12-20T00:00:00Z"
+        c.pop("recorded_sha", None)
+
+    def half_sha(c):
+        c["recorded_sha"] = "c" * 40
+        c.pop("recorded_utc", None)
+
+    ck(bad(half_utc),
+       "known-bad half-stamped provenance (utc only) is rejected")
+    ck(bad(half_sha),
+       "known-bad half-stamped provenance (sha only) is rejected")
 
     # Verdict boundaries and SKIP != PASS in the scorer itself (dynamic so a
     # future qualified auto-ratchet never makes this host test stale).
@@ -153,6 +170,28 @@ def main():
     ck(scorer.latency_verdict(w3, 0, None, w3_base + 0.01)[0] == "FAIL"
        and scorer.latency_verdict(w3, 0, None, w3_ceil)[0] == "FAIL",
        "known-bad XFAIL cannot conceal deterioration past baseline")
+    invalid_reals = (float("nan"), float("inf"), float("-inf"), -0.01, "fast")
+    ck(all(scorer.latency_verdict(du, 0, None, v)[0] == "FAIL"
+           for v in invalid_reals)
+       and all(scorer.latency_verdict(w3, 0, None, v)[0] == "FAIL"
+               for v in invalid_reals),
+       "known-bad non-finite/negative/non-numeric real is FAIL for PASS and XFAIL")
+    parsed = scorer.parse_time_field("real ...\nreal nan\nreal 1.25\n", "real")
+    ck(len(parsed) == 3 and parsed[0] is None
+       and isinstance(parsed[1], float) and math.isnan(parsed[1])
+       and parsed[2] == 1.25,
+       "malformed latency value parses positionally as None")
+    missing_rows = [
+        {"status": "XFAIL", "ceiling_hook": {}},
+        {"status": "XFAIL"},
+        {"status": "XFAIL", "ceiling_hook": {"issue": "   "}},
+    ]
+    ck(scorer.unallowed_xfail_issues(missing_rows, ["unknown", "", "   "])
+       == ["unknown"]
+       and scorer.unallowed_xfail_issues(
+           [{"status": "XFAIL", "ceiling_hook": {"issue": "UNKNOWN"}}],
+           ["UNKNOWN"]) == [],
+       "known-bad missing/blank XFAIL issue is never allowlisted")
     # A2-2339: strict gate is explicit per XFAIL issue.
     xrow = [{"status": "XFAIL",
              "ceiling_hook": {"issue": w3["xfail_issue"]}}]
@@ -215,6 +254,15 @@ def main():
             objective=75.0, baseline=110.5, tolerance_pct=10.0, ceiling=121.55)
         cpath.write_text(json.dumps(base_doc, indent=2) + "\n", encoding="utf-8")
         original = cpath.read_bytes()
+        direct_doc = copy.deepcopy(base_doc)
+        scorer.ratchet_contract(direct_doc, "du /bin", 100.0,
+                                qualified=True, apply=True)
+        direct_du = scorer.find_contract(direct_doc, "dogfood:du /bin")
+        ck(direct_du["baseline"] == 100.0
+           and "recorded_utc" not in direct_du
+           and "recorded_sha" not in direct_du
+           and not scorer.validate_contract_doc(direct_doc),
+           "in-process applied ratchet without fresh pair clears stale provenance")
 
         r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
                  str(cpath), "--ratchet", "du /bin", "--measured", "100",
@@ -375,6 +423,12 @@ def main():
        in perf_slice
        and "parse_perf_contracts(&mutate_contracts_json" in perf_slice,
        "ROCK perf_slice.rs covers three values, anchors, ratchet, validation")
+    ck("pub fn ratchet_perf_contract_stamped(" in perf_rs
+       and "recorded_utc.is_some() != c.recorded_sha.is_some()" in perf_rs
+       and "must equal qualified baseline" in perf_rs
+       and "ratchet_perf_contract_stamped(" in perf_slice
+       and "applied.recorded_utc.is_none()" in perf_slice,
+       "ROCK perf.rs rejects half provenance/stale EMU and provides stamped ratchet")
 
     # Required live OFT checks must not accept their own SKIP text as pass.
     failfast = FAILFAST.read_text(encoding="utf-8")
