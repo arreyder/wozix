@@ -688,6 +688,218 @@
     "x",
     "nope"
    ]
+  },
+  {
+   "name": "rgrep-count",
+   "args": [
+    "rgrep",
+    "-c",
+    "apple",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-c",
+    "apple",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "rgrep-invert",
+   "args": [
+    "rgrep",
+    "-v",
+    "apple",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-v",
+    "apple",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "rgrep-icase-number",
+   "args": [
+    "rgrep",
+    "-i",
+    "-n",
+    "APPLE",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-i",
+    "-n",
+    "APPLE",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "rgrep-icase-invert",
+   "args": [
+    "rgrep",
+    "-i",
+    "-v",
+    "APPLE",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-i",
+    "-v",
+    "APPLE",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "rgrep-icase-count",
+   "args": [
+    "rgrep",
+    "-i",
+    "-c",
+    "APPLE",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-i",
+    "-c",
+    "APPLE",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "lrgrep-count",
+   "args": [
+    "lrgrep",
+    "-c",
+    "apple",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-c",
+    "apple",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "lrgrep-invert",
+   "args": [
+    "lrgrep",
+    "-v",
+    "apple",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-v",
+    "apple",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "lrgrep-icase-number",
+   "args": [
+    "lrgrep",
+    "-i",
+    "-n",
+    "APPLE",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-i",
+    "-n",
+    "APPLE",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "lrgrep-icase-invert",
+   "args": [
+    "lrgrep",
+    "-i",
+    "-v",
+    "APPLE",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-i",
+    "-v",
+    "APPLE",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
+  },
+  {
+   "name": "lrgrep-icase-count",
+   "args": [
+    "lrgrep",
+    "-i",
+    "-c",
+    "APPLE",
+    "t"
+   ],
+   "ref_args": [
+    "grep",
+    "-i",
+    "-c",
+    "APPLE",
+    "t"
+   ],
+   "files": {
+    "t": {
+     "text": "apple pie\nbanana split\ncherry tart\nApple cider\nfig\n123 apples\nab abab\nx.y\n\nend line"
+    }
+   }
   }
  ]
 }
