@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-tests for tools/a2tail.py (A2-2185/A2-2203/A2-2208).
+"""Self-tests for tools/a2tail.py (A2-2185/A2-2203/A2-2208/A2-2239).
 
 Covers schema/contract validation, deterministic 60 Hz simulation,
 three-value objective/baseline/ceiling & throughput-floor gating, known-good
@@ -7,6 +7,8 @@ and known-bad models, MAME/ROCK samples ingestion, SKIP != PASS, and CLI
 exit codes.  A2-2203 adds canonical ``a2-perf-contracts-v1`` latency
 projection coverage (p50/p95/p99 across interactive/HTTP/FS x 1..4 users),
 validated through the ``scripts/os-dogfood-score.py`` contract validator.
+A2-2239 adds explicit per-user HTTP/FS throughput floors and a full
+concurrent-workload threshold matrix test across 1..4 interactive users.
 Runs offline with stdlib only.
 """
 import ast
@@ -95,9 +97,14 @@ class ScenarioTests(unittest.TestCase):
         v = a2tail.validate_scenario(SCENARIO)
         self.assertEqual(v["name"], "workstation-concurrency-tail-v1")
         self.assertEqual(v["users"], [1, 2, 3, 4])
-        self.assertEqual(len(v["contracts"]), 23)
+        self.assertEqual(len(v["contracts"]), 29)
         self.assertEqual(len(v["canonical_contracts"]), 36)
         self.assertEqual(v["canonical_schema"], "a2-perf-contracts-v1")
+        throughput_cells = {(c.workload, c.users) for c in v["contracts"]
+                            if c.direction == "higher"}
+        self.assertEqual(throughput_cells,
+                         {(w, n) for w in ("interactive", "http", "fs")
+                          for n in (1, 2, 3, 4)})
         self.assertEqual(SCENARIO["mame_rock"]["required"], True)
         self.assertEqual(SCENARIO["mame_rock"]["samples_schema"],
                          a2tail.SAMPLES_SCHEMA)
@@ -276,6 +283,64 @@ class ModelTests(unittest.TestCase):
                 self.assertEqual(row["status"], "PASS", row)
         self.assertEqual(p95s, sorted(p95s))
         self.assertGreater(p95s[-1], p95s[0])
+
+    def test_full_concurrent_threshold_matrix_across_1_to_4_users(self):
+        contracts = a2tail.validate_scenario(SCENARIO)["contracts"]
+        self.assertEqual(len(contracts), 29)
+        throughput = {(c.workload, c.users): c for c in contracts
+                      if c.direction == "higher"}
+        self.assertEqual(len(throughput), 12)
+        for workload in ("interactive", "http", "fs"):
+            for users in (1, 2, 3, 4):
+                t = throughput[(workload, users)]
+                self.assertGreater(t.objective, t.baseline)
+                self.assertGreater(t.baseline, t.bound)
+                self.assertEqual(a2tail._eval_contract(t, t.bound)["status"],
+                                 "PASS")
+                self.assertEqual(
+                    a2tail._eval_contract(t, t.bound - 0.01)["status"],
+                    "FAIL")
+        for run in self.result["runs"]:
+            users = run["users"]
+            self.assertEqual(run["verdict"], "PASS")
+            canonical = {(row["workload"], row["metric"]): row
+                         for row in run["canonical_contracts"]}
+            self.assertEqual(len(canonical), 9)
+            for workload in ("interactive", "http", "fs"):
+                m = run["metrics"][workload]
+                self.assertEqual(m["incomplete"], 0)
+                self.assertGreater(m["throughput_ops_s"], 0.0)
+                for metric in ("p50_s", "p95_s", "p99_s"):
+                    row = canonical[(workload, metric)]
+                    self.assertEqual(row["status"], "PASS")
+                    self.assertAlmostEqual(m[metric], row["measured_s"],
+                                           places=6)
+                    self.assertLessEqual(m[metric], row["ceiling_s"])
+                trows = [r for r in run["contracts"]
+                         if r["workload"] == workload
+                         and r["direction"] == "higher"]
+                self.assertEqual(len(trows), 1)
+                self.assertEqual(trows[0]["users"], users)
+                self.assertEqual(trows[0]["status"], "PASS")
+                self.assertGreaterEqual(trows[0]["measured"],
+                                        trows[0]["floor"])
+                for c in (t for t in contracts
+                          if t.workload == workload and t.users == users):
+                    row = next(r for r in run["contracts"]
+                               if r["name"] == c.name)
+                    self.assertEqual(row["status"], "PASS", row)
+                    at = a2tail._eval_contract(c, c.bound)
+                    self.assertEqual(at["status"], "PASS")
+                    if c.direction == "lower":
+                        over = a2tail._eval_contract(c, c.bound + 0.01)
+                        self.assertEqual(over["status"], "FAIL")
+                    else:
+                        under = a2tail._eval_contract(c, c.bound - 0.01)
+                        self.assertEqual(under["status"], "FAIL")
+            self.assertGreater(run["metrics"]["http"]["throughput_bytes_s"],
+                               0.0)
+            self.assertGreater(
+                run["metrics"]["fs"]["throughput_entries_s"], 0.0)
 
     def test_simulation_is_byte_deterministic(self):
         a = a2tail.simulate_scenario(SCENARIO)
@@ -533,7 +598,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         doc = json.loads(p.stdout)
         self.assertTrue(doc["valid"])
-        self.assertEqual(doc["contracts"], 23)
+        self.assertEqual(doc["contracts"], 29)
         self.assertEqual(doc["canonical_contracts"], 36)
         self.assertEqual(doc["canonical_schema"], "a2-perf-contracts-v1")
         self.assertTrue(doc["mame_rock_required"])
