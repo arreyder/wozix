@@ -619,7 +619,7 @@ class AtomicWriteTests(unittest.TestCase):
             self.assertEqual(self.rb(victim), b"safe")
             self.assertFalse(os.path.islink(out))
             self.assertEqual(self.rb(out), b"new")
-            self.assertEqual(os.listdir(d), ["out.json", "victim"])
+            self.assertEqual(sorted(os.listdir(d)), ["out.json", "victim"])
 
 
 @unittest.skipUnless(OPENSSL, "openssl not available")
