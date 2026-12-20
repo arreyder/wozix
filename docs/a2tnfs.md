@@ -3,7 +3,10 @@
 Pure-host TNFS (tnfsd protocol) client codec + minimal client in
 `tools/a2tnfs.py` (landed A2-2068/A2-2112; gap-fill A2-2142). It never
 boots a guest and never touches hardware. Conventional tnfsd port is
-16345/UDP.
+16345/UDP. The minimal strict socket-free facade and 17-test oracle added
+by A2-2170 are in
+[architecture/a2-tnfs.md](architecture/a2-tnfs.md) (`tools/a2_tnfs.py`,
+`tools/test-a2_tnfs.py`).
 
 ## Use
 
