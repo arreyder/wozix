@@ -66,9 +66,10 @@ def mkkey(seed_text, path):
     """Create a deterministic Ed25519 keypair; return (private, public)."""
     seed = hashlib.sha256(seed_text.encode()).digest()
     der = bytes.fromhex("302e020100300506032b657004220420") + seed
-    with open(path, "w") as fh:
-        fh.write("-----BEGIN PRIVATE KEY-----\n"
-                 + base64.b64encode(der).decode() + "\n-----END PRIVATE KEY-----\n")
+    p = subprocess.run([OPENSSL, "pkey", "-inform", "DER", "-outform", "PEM"],
+                       input=der, check=True, capture_output=True)
+    with open(path, "wb") as fh:
+        fh.write(p.stdout)
     pub = path + ".pub"
     subprocess.run([OPENSSL, "pkey", "-in", path, "-pubout", "-out", pub],
                    check=True, capture_output=True)

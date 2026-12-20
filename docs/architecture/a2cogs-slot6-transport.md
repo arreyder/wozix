@@ -155,7 +155,7 @@ A2-2201 host files:
   A2-2250 extends it with techref 1.53 STATUS (`$81`, 9/11/17-byte replies),
   CARDCFG_SET/GET (`$67/$68`, `$E7/$E8`, 22-byte record), `probe_card()` and
   `configure_card()` helpers, and card-model request validation.
-- `tools/test-a2cogs_slot6.py` (22 tests) covers probe rejection of empty/W5100/
+- `tools/test-a2cogs_slot6.py` (27 tests) covers probe rejection of empty/W5100/
   changing VERSION, PING caps, frame length limits, CONNECT/SEND/CLOSE wire
   layouts, FIFO parser recovery, card model events/refusals/soft reset, STATUS
   and CARDCFG encoding/decoding/bounds, card-model malformed request rejection,
@@ -165,6 +165,8 @@ A2-2201 host files:
   refusal fallback, fragmented/coalesced TCP chunks with garbage, corrupted
   reply retry, persistent-corruption fail-closed exit 3, short-write exit 1,
   mute exit 3, no-connection exit 3, `--launch` exit 2, and unit-1 exit 2.
+  A2-2428 adds decoder socket-ID validation (0..3, ERROR `$FF`), integer-address
+  rejection in CARDCFG encoding, malformed PING refusal/recovery, and `--cogs --json` result/validation object coverage.
 
 A2-2250 W5500 host files:
 

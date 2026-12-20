@@ -435,6 +435,8 @@ def flash(apple, image, a, say):
     kind, body = do_start(apple, a, say, blocks)
     if kind == 'E':
         raise refusal(body)
+    if len(body) < 4:
+        raise Refused('the Apple sent a short START answer')
     size = body[1] | body[2] << 8 | body[3] << 16
     say('unit %d holds %d blocks; writing %d from block %d%s' %
         (a.unit, size, blocks, a.first_block, ', CRC off' if a.no_crc else ''))
@@ -467,6 +469,8 @@ def flash(apple, image, a, say):
     kind, body = apple.exchange('F', packets)
     if kind == 'E':
         raise refusal(body)
+    if len(body) < 3:
+        raise Refused('the Apple sent a short FINISH answer')
     written = body[1] | body[2] << 8
     if written != blocks:
         raise Refused('the Apple wrote %d blocks of %d' % (written, blocks))

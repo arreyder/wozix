@@ -528,6 +528,10 @@ class MockReceiver:
         self._reply(T_ACK, frame.seq, ST_OK, self.total)
 
     def _on_abort(self, frame):
+        if frame.status != ST_OK or frame.payload:
+            nxt = self.received if self.state == 'receiving' else 0
+            self._reply(T_NACK, frame.seq, ST_PROTOCOL, nxt)
+            return
         self.state = 'idle'
         self.aborted = True
         self.done = False
@@ -765,7 +769,7 @@ class ImageStreamer:
                 self._last_offset = offset + len(payload)
                 offset += len(payload)
                 seq += 1
-                percent = (offset + len(payload)) * 100 // self.image_bytes
+                percent = offset * 100 // self.image_bytes
                 if percent >= self._shown + 25:
                     self._shown = percent
                     self._progress('%d%%' % percent)

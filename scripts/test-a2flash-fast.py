@@ -33,7 +33,7 @@ class FakeApple:
 
     def __init__(self, rtt=0.0, refuse_nocrc=False, drop=None, mute_after=None,
                  crc_reject=False, short_write=None, bad_rewind=None,
-                 ack_delay=None, dup_ack=None):
+                 ack_delay=None, dup_ack=None, short_start=None, short_finish=None):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(('127.0.0.1', 0))
         self.sock.settimeout(0.05)
@@ -43,6 +43,8 @@ class FakeApple:
         self.mute_after = mute_after            # A2-2069: seq >= this gets no answer at all
         self.crc_reject = crc_reject            # A2-2069: every DATA answered E_CRC, nothing written
         self.short_write = short_write          # A2-2069: FINISH reports this many blocks
+        self.short_start = short_start          # truncate the START reply body
+        self.short_finish = short_finish        # truncate the FINISH reply body
         self.bad_rewind = bad_rewind            # answer every DATA with E_SEQ(this target)
         self.ack_delay = dict(ack_delay or {})  # seq -> extra ACK delay (reordered answers)
         self.dup_ack = set(dup_ack or ())       # seqs whose ACK is sent twice
@@ -136,7 +138,10 @@ class FakeApple:
             else:
                 self.start = start
                 blocks = start[3]
-                self.reply('A', 0, bytes((0, blocks & 255, (blocks >> 8) & 255, 0)), to)
+                body = bytes((0, blocks & 255, (blocks >> 8) & 255, 0))
+                if self.short_start is not None:
+                    body = body[:self.short_start]
+                self.reply('A', 0, body, to)
         elif kind == 'D':
             if self.bad_rewind is not None:
                 want = self.bad_rewind
@@ -162,7 +167,10 @@ class FakeApple:
             n = min(self.expect * 2, self.start[3])
             if self.short_write is not None:
                 n = self.short_write
-            self.reply('A', seq, bytes((0, n & 255, n >> 8)), to)
+            body = bytes((0, n & 255, n >> 8))
+            if self.short_finish is not None:
+                body = body[:self.short_finish]
+            self.reply('A', seq, body, to)
 
     def image(self):
         return b''.join(self.data[i] for i in range(self.expect))
@@ -239,6 +247,24 @@ class Fast(unittest.TestCase):
         rc, out, err, _ = self.run_tool(['--unit', '2', '--window', '32', path])
         self.assertEqual(rc, 0, out + err)
         self.assert_identical(path, out)
+
+    def test_window_handles_odd_block_counts_and_first_block(self):
+        for blocks in (1, 5):
+            with self.subTest(blocks=blocks):
+                path = self.image(blocks)
+                rc, out, err, _ = self.run_tool(
+                    ['--unit', '2', '--window', '8', '--first-block', '3',
+                     '--json', path])
+                self.assertEqual(rc, 0, out + err)
+                doc = json.loads(out)
+                self.assertEqual((doc['first_block'], doc['blocks'], doc['packets'],
+                                  doc['written_blocks'], doc['window_requested'],
+                                  doc['window_effective']),
+                                 (3, blocks, (blocks + 1) // 2, blocks, 8, 8))
+                self.assertEqual(self.apple.starts, [(2, 0, 3, blocks)])
+                self.assert_identical(path, out)
+                self.apple.close()
+                self.apple = None
 
     def test_window_recovers_a_dropped_datagram(self):
         path = self.image(64)
@@ -326,6 +352,25 @@ class Fast(unittest.TestCase):
         rc, out, err, _ = self.run_tool(['--unit', '2', '--window', '4', path], short_write=3)
         self.assertEqual(rc, 1, out + err)
         self.assertIn('the Apple wrote 3 blocks of 8', out)
+
+    def test_short_start_and_finish_answers_fail_closed(self):
+        path = self.image(4)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--window', '4', path], short_start=3)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('short START answer', out)
+        self.assertNotIn('blocks written', out)
+        self.assertEqual(self.apple.got, [('S', 0)])
+        self.apple.close()
+        self.apple = None
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--window', '4', '--json', path], short_finish=2)
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(len(out.splitlines()), 1, out)
+        doc = json.loads(out)
+        self.assertEqual((doc['ok'], doc['status']), (False, 'refused'))
+        self.assertIn('short FINISH answer', doc['error'])
+        self.assertNotIn('written in', out)
 
     def test_unit1_refused_in_fast_mode_before_sending(self):
         # A2-2226: the --allow-unit1 safety guard fires before anything is sent,

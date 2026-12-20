@@ -11,6 +11,7 @@ Two layers:
 
 0 hardware, 0 MAME, 127.0.0.1 TCP only.
 """
+import json
 import os
 import socket
 import struct
@@ -179,6 +180,40 @@ class WireTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=str(kwargs)):
                 cogs.encode_cardcfg(**kwargs)
 
+    def test_decoders_reject_out_of_range_socket_ids(self):
+        self.assertEqual(cogs.parse_connected(b'\x03\x00'),
+                         {'sock': 3, 'result': 0})
+        self.assertEqual(cogs.parse_send_ack(b'\x00\x00'),
+                         {'sock': 0, 'result': 0})
+        self.assertEqual(cogs.parse_closed(b'\x03\x01'),
+                         {'sock': 3, 'reason': 1})
+        self.assertEqual(cogs.parse_data(b'\x00x'),
+                         {'sock': 0, 'data': b'x'})
+        for parser, good in ((cogs.parse_connected, b'\x00\x00'),
+                             (cogs.parse_send_ack, b'\x00\x00'),
+                             (cogs.parse_closed, b'\x00\x00'),
+                             (cogs.parse_data, b'\x00x')):
+            for bad in (4, 255):
+                with self.assertRaises(ValueError, msg=(parser.__name__, bad)):
+                    parser(bytes((bad,)) + good[1:])
+        for good in (0, 1, 2, 3, 255):
+            self.assertEqual(cogs.parse_error(bytes((good, 10, 0))),
+                             {'sock': good, 'code': 10, 'message': ''})
+        for bad in (4, 0xFE):
+            with self.assertRaises(ValueError):
+                cogs.parse_error(bytes((bad, 10, 0)))
+
+    def test_encode_cardcfg_rejects_integer_addresses(self):
+        for key in ('ip', 'mask', 'gateway', 'dns1', 'dns2'):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    cogs.encode_cardcfg(**{key: 4})
+                with self.assertRaises(ValueError):
+                    cogs.encode_cardcfg(**{key: True})
+        self.assertEqual(
+            cogs.decode_cardcfg(cogs.encode_cardcfg(
+                ip=b'\x0a\x2a\x00\x02'))['ip'], '192.0.2.2')
+
     def test_frame_stream_handles_byte_at_a_time_and_multiple_frames(self):
         a = cogs.frame(0x80, b'1234')
         b = cogs.frame(0x9A, b'\x01\x00')
@@ -199,6 +234,18 @@ class WireTests(unittest.TestCase):
 class CardModelTests(unittest.TestCase):
     def setUp(self):
         self.card = cogs.CogsCard()
+
+    def test_ping_rejects_nonempty_payload_and_recovers(self):
+        self.card.command(cogs.OP_PING, b'x')
+        frames = self.card.drain_frames()
+        self.assertEqual(len(frames), 1)
+        op, payload = frames[0]
+        self.assertEqual(op, cogs.EV_ERROR)
+        self.assertEqual(cogs.parse_error(payload)['code'], cogs.ERR_BAD_FRAME)
+        self.card.resync()
+        self.card.command(cogs.OP_PING)
+        self.assertEqual(self.card.drain_frames(),
+                         [(0x80, bytes((1, 51, 4, 0xFF)))])
 
     def test_ping_probe_and_resync_after_timer_probe(self):
         self.card.timer_probe_pollution(b'\xFF\x00\xFF')
@@ -586,6 +633,35 @@ class A2FlashCogsCliTests(unittest.TestCase):
                      [l for l in r.stdout.splitlines() if 'stats: ' in l][0].split('stats: ')[1].split()
                      if '=' in kv)
         self.assertEqual((stats['window'], stats['crc']), ('8', 'off'))
+
+    def test_cogs_json_result_and_validation_objects(self):
+        path = self.image(64)
+        r, fake = self.run_cogs(['--fast', '--json', path])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(r.stdout.splitlines()), 1, r.stdout)
+        doc = json.loads(r.stdout)
+        self.assertEqual((doc['schema'], doc['ok'], doc['status'], doc['unit'],
+                          doc['blocks'], doc['packets'], doc['flags'], doc['no_crc'],
+                          doc['no_crc_requested'], doc['window_requested'],
+                          doc['window_effective'], doc['written_blocks']),
+                         ('a2flash-result-v1', True, 'written', 2, 64, 32,
+                          a2flash.FL_NOCRC, True, True, 8, 8, 64))
+        self.assertEqual((doc['resent'], doc['rewinds']), (0, 0))
+        for key in doc:
+            self.assertNotIn('elapsed', key)
+        self.assertIn('64 blocks written', r.stderr)
+        self.assert_identical(path, fake, r.stderr)
+        for args, needle, unit in (
+                (['--launch', '--json', path], '--launch', '2'),
+                (['--json', path], '--allow-unit1', '1')):
+            with self.subTest(args=args):
+                r, _ = self.run_cogs(args, start_fake=False, unit=unit)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(len(r.stdout.splitlines()), 1, r.stdout)
+                bad = json.loads(r.stdout)
+                self.assertEqual((bad['schema'], bad['ok'], bad['status']),
+                                 ('a2flash-result-v1', False, 'invalid'))
+                self.assertIn(needle, bad['error'])
 
     def test_cogs_no_crc_falls_back_when_apple_refuses(self):
         path = self.image(4)
