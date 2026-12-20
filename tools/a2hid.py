@@ -355,7 +355,13 @@ def char_to_events(ch):
 
 
 def parse_key_name(name):
-    name = name.strip().lower()
+    stripped = name.strip()
+    if len(stripped) == 1:
+        # Preserve case: a single uppercase letter is the shifted key
+        # (char_to_events adds Left-Shift); lowercasing first would
+        # silently drop the shift.
+        return char_to_events(stripped)
+    name = stripped.lower()
     if name in KEY_NAMES:
         return [KEY_NAMES[name]]
     if len(name) == 1:
