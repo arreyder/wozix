@@ -8,6 +8,8 @@ and the single-image predecessor is
 [wozix-update-ota.md](wozix-update-ota.md) (A2-2021, manifest/1). Host-side
 signing-key rotation and revocation are specified in
 [wozix-ota-key-rotation.md](wozix-ota-key-rotation.md) (A2-2141).
+The guest client design, host lifecycle FSM and fixed golden vectors are in
+[wozix-ota-guest.md](wozix-ota-guest.md) (A2-2192).
 This file states the contract for the `a2-ota-pack` names; where it
 disagrees with `wozix-sysupdate-ab.md`, that file wins and this one
 is wrong. Nothing here changes guest behaviour: the guest
