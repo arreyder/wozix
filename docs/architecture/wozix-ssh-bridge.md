@@ -64,9 +64,12 @@ Host apple2e
   unless `--allow-public` is given; loopback/RFC1918/link-local pass.  On
   bench-a, also pin the link end with `--bind 10.42.0.1` (and sshd
   `ListenAddress 10.42.0.1`) so the bridge only exists on the private link.
-- **Bounded sessions (A2-1471):** `--max-sessions N` (default 8, 0 disables)
-  uses an exclusive-create slot directory under `$TMPDIR`; the (N+1)th
-  session exits 3 and dead-pid slots are reclaimed.
+- **Bounded sessions (A2-1471 / A2-2576):** `--max-sessions N` (default 8,
+  0 disables) uses a slot directory under `$TMPDIR`; each claimant holds a
+  per-slot `fcntl.flock(LOCK_EX|LOCK_NB)` on its pid file while inspecting,
+  reclaiming and writing its pid (released with the slot), so a contender
+  cannot mistakenly reclaim an empty slot mid-claim; the (N+1)th session
+  exits 3 and dead/empty stale slots are reclaimed in place under the lock.
 - **Window resize (A2-1471):** `--naws` (default on for a tty) sends
   `IAC WILL NAWS` once and `IAC SB NAWS <cols><rows> IAC SE` on start and on
   every `SIGWINCH`; the card's inetd filter currently ignores it, so the

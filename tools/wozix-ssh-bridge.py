@@ -16,8 +16,8 @@ A2-1471 hardening for interactive PTY sessions (vi/top/less, ^C, resize):
   * private-target guard: the bridge refuses to dial a public address unless
     --allow-public is given (loopback/RFC1918/link-local only by default).
   * bounded concurrent sessions: --max-sessions N (default 8) uses a small
-    flock-free slot directory so a flood of SSH connections cannot pin more
-    than N guest PTYs; exit code 3 when full.
+    flock-serialized slot directory so a flood of SSH connections cannot pin
+    more than N guest PTYs; exit code 3 when full (A2-1471, A2-2576).
   * NAWS window resize: --naws (default: on when stdin is a tty) announces
     IAC WILL NAWS and sends IAC SB NAWS on start and on every SIGWINCH.
   * raw terminal: the SSH-side tty is set raw (^C/^D/ESC/backspace pass
@@ -35,6 +35,7 @@ Exit codes: 0 remote closed / SSH side closed, 2 idle or session time limit,
 """
 import argparse
 import errno
+import fcntl
 import ipaddress
 import json
 import math
@@ -192,16 +193,22 @@ def ssh_auth_ok():
 
 
 class SessionSlot:
-    """Bounded concurrent sessions via an exclusive-create slot directory.
+    """Bounded concurrent sessions via flock-serialized slot pid files.
 
     sshd spawns one bridge per connection, so a shared directory of pid files
-    is the cheapest cross-process cap.  Stale slots (dead pid) are reclaimed.
+    is the cheapest cross-process cap.  A claimant takes a non-blocking
+    exclusive flock on the slot file before inspecting/reclaiming it and
+    writes its pid while still holding the lock; the lock remains held until
+    release, so a contender can never observe and unlink a slot whose owner is
+    between create and write.  Stale slots (dead or empty pid file) are
+    reclaimed in place under the same lock.
     """
 
     def __init__(self, directory, limit):
         self.dir = directory
         self.limit = limit
         self.path = None
+        self._fd = None
 
     def _live(self, path):
         try:
@@ -225,36 +232,58 @@ class SessionSlot:
         except OSError as e:
             log('error', message='cannot create session dir', detail=str(e))
             return False
-        for attempt in range(2):
-            for i in range(self.limit):
-                path = os.path.join(self.dir, 'slot-%d.pid' % i)
-                try:
-                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                except FileExistsError:
-                    if attempt == 0 and not self._live(path):
-                        try:
-                            os.unlink(path)
-                        except OSError:
-                            pass
+        for i in range(self.limit):
+            path = os.path.join(self.dir, 'slot-%d.pid' % i)
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            except OSError as e:
+                log('error', message='cannot claim session slot', detail=str(e))
+                return False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                os.close(fd)
+                if e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                     continue
-                except OSError as e:
-                    log('error', message='cannot claim session slot', detail=str(e))
-                    return False
-                with os.fdopen(fd, 'w') as f:
-                    f.write('%d %d\n' % (os.getpid(), int(time.time())))
-                self.path = path
-                return True
-            # second pass after reclaiming stale slots
+                log('error', message='cannot claim session slot', detail=str(e))
+                return False
+            # The lock serializes inspect/reclaim/write against every other
+            # bridge, including one whose O_CREAT just produced an empty file.
+            if self._live(path):
+                os.close(fd)
+                continue
+            try:
+                payload = ('%d %d\n' % (os.getpid(), int(time.time()))).encode('ascii')
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                written = 0
+                while written < len(payload):
+                    written += os.write(fd, payload[written:])
+            except OSError as e:
+                os.close(fd)
+                log('error', message='cannot claim session slot', detail=str(e))
+                return False
+            self._fd = fd
+            self.path = path
+            return True
         log('session cap reached', limit=self.limit)
         return False
 
     def release(self):
+        # Unlink while still holding the flock: closing first would let a new
+        # owner reclaim this inode before unlink removes its live slot.
         if self.path:
             try:
                 os.unlink(self.path)
             except OSError:
                 pass
             self.path = None
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
 
 
 _state = {'stop': False, 'winch': False}
