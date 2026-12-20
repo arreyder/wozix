@@ -343,7 +343,8 @@ def _pump(args):
             import termios
             import tty
             saved = termios.tcgetattr(fd_in)
-            tty.setraw(fd_in)
+            # TCSANOW, not the TCSAFLUSH default: keep early input (A2-2391).
+            tty.setraw(fd_in, termios.TCSANOW)
         except Exception as e:                # ImportError/OSError/termios.error
             log('warning', message='cannot set the tty raw', detail=str(e))
             saved = None
