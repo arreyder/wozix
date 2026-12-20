@@ -151,6 +151,10 @@ COUNTERS = [
     ('lz_stale', 'k', klocal(TRY, 'jsr   LZ_DROP'), ''),
     ('lz_miss', 'k', klocal(TRY, 'sec'), ''),
 ]
+# A2-2134: zone lookups through pd_zone_src (absent on a tree before it);
+# the blocks it read straight into XFER_BUF are spr - vfs_rdblk
+if 'pd_zone_src' in B59D:
+    COUNTERS.append(('zone_src', 'v', B59D['pd_zone_src'], ''))
 
 
 def counter_args():
@@ -251,6 +255,7 @@ VSTAGE = [
     (('mx_cache_miss', 'mx_evict', 'b59_read_blk512', 'mx_pick_victim', 'mx_flush'),
      '1a. VFS cache miss / block-read request (bank 59)'),
     (('pd_cout', 'pd_cin', 'b59_copy'), '2a. VFS copy-out call setup (bank 59)'),
+    (('pd_zone_src',), '2d. pd_zone_src: block straight into XFER_BUF (bank 59, A2-2134)'),
     (('mx_zone_at', 'mx_cache_fetch', 'mx_cache_get', 'mx_read_inode', 'mx_'),
      '2b. VFS Minix zone/inode/cache lookup (bank 59)'),
 ]

@@ -8,3 +8,4 @@
 #define KB_OFTF_AP 0x20U
 #define KB_XGFI    0x7ED6U
 #define KB_TICKS   0x7EE0U
+#define KB_XFER    0xB800U

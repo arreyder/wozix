@@ -670,7 +670,8 @@ static NOINLINE uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
 
 /* -- open files ---------------------------------------------------------- */
 
-static PD_ZP pd_fd_t *file;     /* the file arg[1] names (by_ref sets it) */
+PD_ZP pd_fd_t *file;            /* the file arg[1] names (by_ref sets it;
+                                 * b59tb.s pd_zone_src reads it) */
 
 static NOINLINE uint8_t by_ref(void)
 {
@@ -754,7 +755,8 @@ static uint8_t do_open(void)
 }
 
 /* READ and WRITE parameter lists: ref, buffer, request, transferred. */
-static PD_ZP uint16_t xbuf, xreq, xdone;   /* set by xfer_args each call */
+/* set by xfer_args each call; not static: b59tb.s pd_zone_src reads them */
+PD_ZP uint16_t xbuf, xreq, xdone;
 
 static NOINLINE uint8_t xfer_args(uint8_t want)
 {
@@ -771,6 +773,14 @@ static NOINLINE uint8_t xfer_done(uint8_t e)
     wr16(arg + 6, xdone);
     return reply(6, arg + 6, 2) ? E_PARAM : e;
 }
+
+/* A2-2134: pd_zone_src (b59tb.s) reads these */
+#if defined(__clang__)
+_Static_assert(offsetof(pd_t, fs) == 6 && offsetof(pd_t, fs.cache) == 46 &&
+               sizeof(mx_cache_slot_t) == 1032 && offsetof(mx_cache_slot_t, zone) == 0 &&
+               offsetof(mx_cache_slot_t, valid) == 4 && offsetof(pd_fd_t, flags) == 8 &&
+               PD_F_EXEC == 4, "b59tb.s layouts");
+#endif
 
 static uint8_t do_read(void)
 {
@@ -804,7 +814,9 @@ static uint8_t do_read(void)
             if (mx_zone_at(&pd.fs, &ref_inode, file->pos >> 10, &z) != MX_OK)
                 return errmap(MX_EIO);
             if (z) {
-                src = mx_cache_get(&pd.fs, z);
+                /* A2-2134: mx_cache_get, or for the kernel loader's read of
+                 * an uncached block straight into its XFER_BUF (pdos.h) */
+                src = pd_zone_src(z, inblk);
                 if (!src)
                     return errmap(MX_EIO);
                 off = inblk;                    /* src + off, as below */

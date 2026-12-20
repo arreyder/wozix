@@ -28,6 +28,8 @@ int pd_cin(void *dst, uint16_t src, uint16_t len)
 
 int pd_cout(uint16_t dst, const void *src, uint16_t len)
 {
+    if (src == PD_IN_XFER)              /* A2-2134: pd_zone_src put it there */
+        return 0;
     return b59_copy_out((void *)0, dst, src, len);
 }
 

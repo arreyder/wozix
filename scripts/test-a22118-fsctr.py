@@ -97,7 +97,13 @@ reads = a['hist'].get('vfs_call', {}).get(0xCA, 0) - z['hist'].get('vfs_call', {
 want = math.ceil(big / 512)
 check(d['ld_chunk'] == want, 'loader chunks == ceil(size/512) = %d' % want, d['ld_chunk'])
 check(reads == want, 'VFS READ calls == chunks', reads)
-check(d['spr'] == d['vfs_rdblk'], 'SmartPort reads == VFS block reads (%d)' % d['spr'], d['vfs_rdblk'])
+if 'zone_src' in d:
+    # A2-2134: the loader's uncached full blocks go straight into XFER_BUF,
+    # not through b59_read_blk512 and the cache; the short last one does not
+    check(d['spr'] == d['vfs_rdblk'] + big // 512, 'SmartPort reads == VFS block reads + %d blocks '
+          'straight into XFER_BUF (%d)' % (big // 512, d['spr']), d['vfs_rdblk'])
+else:
+    check(d['spr'] == d['vfs_rdblk'], 'SmartPort reads == VFS block reads (%d)' % d['spr'], d['vfs_rdblk'])
 check(d['vfs_rdblk'] == 2 * d['cache_miss'], 'VFS block reads == 2 x cache misses (1 KB zones)',
       (d['vfs_rdblk'], d['cache_miss']))
 check(d['lz_try'] == 1 and d['lz_miss'] == 1 and d['lz_hit'] == 0, 'one warm try, a miss, no hit',

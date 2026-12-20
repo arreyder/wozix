@@ -71,7 +71,8 @@ if len(sys.argv) > 3:
     PD = [('KB_SUID', 'K_SUID'), ('KB_ROI', 'PRC_ROI'),
           ('KB_LOADER', 'PML_OPN_PARMS'), ('KB_OFTF_RO', 'OFTF_RO'),
           ('KB_OFTF_AP', 'OFTF_AP'), ('KB_XGFI', 'K_XGFI'),
-          ('KB_TICKS', 'K_VBL_TICKS')]
+          ('KB_TICKS', 'K_VBL_TICKS'),
+          ('KB_XFER', 'PMLI_XFER_BUF')]     # A2-2134: pd_sp_xfer's target
     val = {}
     for kb, n in PD:
         m = re.search(r'^\s+' + n + r'\s+=\s+(\$[0-9A-Fa-f]+)\s*$', text, re.M)

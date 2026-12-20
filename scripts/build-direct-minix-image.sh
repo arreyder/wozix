@@ -221,8 +221,33 @@ if [ -n "$TMPFS" ]; then bulk_flags=(-D A2_TMPFS=1); fi
 cat "$O/bulkio.lc" >>"$O/copyin.page"
 truncate -s 512 "$O/copyin.page"
 
-echo "== VFS bank: pdos.c on the pinned Minix library =="
 "$ROOT/scripts/direct-vfs-src.sh" "$D/vfs-src"
+# A2-2134: the glue links before the VFS bank, which binds its up_bufhi
+echo "== glue and __init =="
+"$TC/ca65" -g --cpu 65C02 -I "$O" -I "$V" -o "$O/direct.o" os/maux/direct/direct.s
+for m in spblk vfsp1_asm; do
+    "$TC/ca65" --cpu 65SC02 -I "$V" -D SP_MASK_IRQ=1 -D 'SP_BOUNCE=$0800' \
+        -o "$O/$m.o" "$V/$m.s"
+done
+"$TC/ld65" -C os/maux/direct/direct.cfg -m "$O/direct.map" -Ln "$O/direct.lbl" \
+    -o "$O/direct" "$O/direct.o" "$O/spblk.o" "$O/vfsp1_asm.o"
+
+# A2-2134: pd_sp_xfer (b59tb.s) points the upcall's buffer page (the
+# operand of up_args' `lda #>SP_BOUNCE`) at the loader's XFER_BUF; both
+# buffers must be page-aligned and the operand must still be that lda.
+up_bufhi=$(awk '$3 == ".up_bufhi" {print "0x" substr($2, 3); exit}' "$O/direct.lbl")
+kb_xfer=$(awk '$2 == "KB_XFER" {print $3}' "$O/kbind.h" | tr -d U)
+test -n "$up_bufhi" -a -n "$kb_xfer"
+python3 -I - "$O/direct.res" "$up_bufhi" "$kb_xfer" <<'PYCODE'
+import sys
+res = open(sys.argv[1], "rb").read()
+o = int(sys.argv[2], 16) - 0x1000
+assert res[o - 1:o + 1] == bytes([0xA9, 0x08]), "up_args buffer operand changed"
+assert res[o - 6:o - 4] == bytes([0xA9, 0x00]), "up_args buffer low byte changed"
+assert int(sys.argv[3], 16) & 0xFF == 0, "PMLI_XFER_BUF is not page-aligned"
+PYCODE
+
+echo "== VFS bank: pdos.c on the pinned Minix library =="
 (
     cd "$O"
     "$TC/ca65" --cpu 65SC02 -I "$V" -I "$ROOT/os/maux/direct" -o p1code.o "$V/p1code.s"
@@ -230,6 +255,7 @@ echo "== VFS bank: pdos.c on the pinned Minix library =="
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59p1.s" -o b59p1.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59stub.s" -o b59stub.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$ROOT/os/maux/direct/b59asm.s" -o b59asm.o
+    "$L/mos-common-clang" -mcpu=mos65c02 -c "$ROOT/os/maux/direct/b59tb.s" -o b59tb.o
     b59_flags=()
     if [ -n "$TMPFS" ]; then
         T="$ROOT/os/maux/direct/tmpfs"
@@ -269,7 +295,8 @@ PYCODE
         -I "$ROOT/os/maux/direct" -I "$O" -T "$ROOT/os/maux/direct/b59.ld" -L "$V" \
         -Wl,--gc-sections -Wl,-Map=b59.map -o b59.bin \
         "$ROOT/os/maux/direct/b59_direct.c" "$ROOT/os/maux/direct/pdos.c" \
-        "$V/minix_rw.c" "$V/minix_ro.c" b59stub.o b59p1.o b59asm.o \
+        "$V/minix_rw.c" "$V/minix_ro.c" b59stub.o b59p1.o b59asm.o b59tb.o \
+        -Wl,--defsym=UP_BUFHI="$up_bufhi" -Wl,--defsym=KB_XFERHI=$((kb_xfer >> 8)) -Wl,--defsym=TB_SLOTS=2 \
         -Wl,--start-group -lc -Wl,--end-group -linit-stack
     if [ -n "$TMPFS" ]; then
         read -r noinit_addr noinit_size < <(awk '$5 == ".noinit" {print $1, $3}' b59.map)
@@ -280,15 +307,6 @@ PYCODE
             { echo "Bank 59 requires 16 bytes below the fixed page" >&2; exit 1; }
     fi
 )
-
-echo "== glue and __init =="
-"$TC/ca65" -g --cpu 65C02 -I "$O" -I "$V" -o "$O/direct.o" os/maux/direct/direct.s
-for m in spblk vfsp1_asm; do
-    "$TC/ca65" --cpu 65SC02 -I "$V" -D SP_MASK_IRQ=1 -D 'SP_BOUNCE=$0800' \
-        -o "$O/$m.o" "$V/$m.s"
-done
-"$TC/ld65" -C os/maux/direct/direct.cfg -m "$O/direct.map" -Ln "$O/direct.lbl" \
-    -o "$O/direct" "$O/direct.o" "$O/spblk.o" "$O/vfsp1_asm.o"
 
 echo "== Apple LC bank 1 island (A2-1085) =="
 # The island binds the flat kernel symbols kbind.inc just resolved; a2boot

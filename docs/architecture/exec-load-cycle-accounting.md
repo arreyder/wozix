@@ -197,3 +197,92 @@ Reprofile after each step with `scripts/a22118-exec-acct.py` and keep
 VFS READs, SmartPort reads = VFS block reads = 2 × misses, warm hit = 0 chunks)
 green — D1 will intentionally change those invariants, and the test is where the
 new ones get written down.
+
+## 6. A2-2134: what was built — loader blocks straight into `PMLI_XFER_BUF`
+
+**D1 as designed (§4) did not fit the VFS bank.** The bank-59 image had 252 B
+free below the fixed page (it must keep 16 B, `build-direct-minix-image.sh`).
+A C zone loop that reads into the child bank measured 641 B, and the
+assembly version measured 699 B (it adds the kernel-cell reads, the child
+bank's `$C073` operand swap in the LC bulk engine, and the kernel reply).
+Folding the logic into `do_read` cost +537 B. `__bank59_run` inlines
+`do_read`, and llvm-mos register pressure there turns each C statement into
+tens of bytes.
+
+**Built instead: the variant with the same copy count.** The SmartPort
+upcall reads the block straight into the kernel loader's `PMLI_XFER_BUF`
+(`$B800`, Main), and the kernel's existing BankCopy moves it into the child.
+
+| | copies per byte |
+|---|---|
+| Before | firmware → bounce `$0800` → bank-59 cache slot → `$B800` → child: 3 + firmware |
+| After | firmware → `$B800` → child: 1 + firmware |
+| D1 as designed | firmware → bounce `$0800` → child: 1 + firmware |
+
+So the per-byte copy work is the same as D1. D1's other saving, 2–4 KB per
+mailbox call, needs a larger kernel buffer and is not done here.
+
+* `pdos.c`: `do_read` calls `pd_zone_src(z, inblk)` where it used to call
+  `mx_cache_get` (one changed call). `pd_cout` skips the sentinel source
+  `PD_IN_XFER`.
+* `b59tb.s` `pd_zone_src` (234 B) takes the direct path only when all of
+  these hold:
+  * the fd is a loader fd (`PD_F_EXEC`);
+  * the buffer is `KB_XFER` and the request is exactly 512 B;
+  * nothing has moved yet in this call;
+  * the read is block-aligned and not a hole;
+  * the zone is not in the zone cache (a cached zone may be dirty).
+
+  It then points `up_args`' buffer-page operand (`vfsp1_asm.s up_bufhi`,
+  checked by the build) at `$B8`, issues the SmartPort upcall, and restores
+  `$08`. Every other case tail-calls `mx_cache_get`.
+* Kernel, VRES (`direct.res`), LC bulk engine and flat image are
+  byte-identical to the base. Bank-59 text grew by 236 B, leaving 43 B free
+  below the fixed page (16 B required).
+* **A bug the poison test caught.** The first cut also served a short last
+  chunk (for example msh's final 68 B), and the firmware wrote the whole
+  512-B block into `$B800`. With aux banks filled with a byte that has bit 7
+  set (`$80`/`$AA`/`$A5`/`$FF`), the boot then skipped `/etc/rc`. A zero,
+  `$01` or `$55` fill booted normally. The kernel keeps live state in
+  `XFER_BUF` past a short chunk, so a READ must write only the bytes it
+  transfers. Requiring exactly 512 B fixed it. `test-a22134` now boots with
+  five fills and checks that `/tmp/runlevel` exists.
+
+**Result (HOST sim.c, cycle-exact; base `5c44b9bb` vs head):**
+
+| | base | head |
+|---|---:|---:|
+| cold load, c/B (pp − pz) | 93.47 | **54.42** (−39.06, 1.72×) |
+| pp cold spawn | 4,294,043 | 3,231,126 |
+| `ls /` cold | 4,832,308 | 3,521,658 |
+| `ls /bin` cold | 11,980,865 | 10,673,695 |
+| `lsslot` cold | 3,188,754 | 2,613,754 |
+| `du /bin` cold | 9,000,865 | 8,523,695 |
+| `ls /` warm | 1,139,884 | 1,125,542 |
+| `ls /bin` warm | 8,209,841 | 8,192,011 |
+
+Re-profile of the head load (`a22118-exec-acct.py`):
+
+* Stages 1 and 2 (bounce → cache slot, slot → `$B800`; 34.7 c/B before) are
+  down to 3.6 c/B. What is left is the operand copies and the classic short
+  last chunk.
+* `vfs_irq_gap` fell from 6.61 to 4.33 c/B.
+* What remains: `COPYOUT_ENTRY` (the one real copy) 13.72 c/B and the
+  per-READ structure (2c/2c′/4/4a), about 21 c/B.
+* The next lever is §5 item 4 (larger chunks), worth about −12 to −18 c/B.
+  It needs `PMLI_XFR_SIZE` > 512 (kernel) or a second kernel buffer.
+
+Warm spawn is unchanged: a single warm spawn's cost moves by up to ±30 % with
+the tick phase. Base gives 352 K, 456 K and 339 K for its 2nd–4th `pp`; head
+gives 324 K, 371 K and 494 K.
+
+Reproduce:
+
+* `python3 scripts/test-a22134-read-to-bank.py BASE.hdv HEAD.hdv OUT`:
+  37 checks. It covers base/head byte-identical output for 16 ls/du/cat/wc/
+  head/sort/lsslot command lines, dirty aux fills, the boot under five fills,
+  a just-written program, and the counter invariants.
+* `test-a22118-fsctr.py`, updated for the new invariant:
+  SmartPort reads = VFS block reads + floor(size/512).
+* `pdos_test` (`check_xfer_direct`): the same rules, plus a short request
+  that leaves the tail of `XFER_BUF` untouched.

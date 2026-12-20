@@ -87,6 +87,20 @@ extern pd_t pd;
 int pd_cin(void *dst, uint16_t src, uint16_t len);
 int pd_cout(uint16_t dst, const void *src, uint16_t len);
 
+/* A2-2134: mx_cache_get(&pd.fs, z), except for the kernel loader's read: a
+ * READ of a loader fd (PD_F_EXEC) into KB_XFER (its PMLI_XFER_BUF) of exactly
+ * 512 bytes (the block is written whole; a short READ must not write past
+ * what it transfers) that starts block-aligned (inblk = pos & 1023) in zone z not in
+ * the cache (a cached zone may be dirty) reads volume block z * 2 + inblk /
+ * 512 straight into KB_XFER instead -- no bounce -> cache -> XFER_BUF copies,
+ * nothing cached -- and returns PD_IN_XFER - inblk, so src + inblk is
+ * PD_IN_XFER, which pd_cout takes as done. NULL on a driver error. The bank
+ * stub (b59tb.s) or a test supplies it. */
+/* never a source pdos.c copies from (the bank's entry code), and
+ * PD_IN_XFER - 512 is not NULL */
+#define PD_IN_XFER ((const uint8_t *)0x0201)
+const uint8_t *pd_zone_src(uint32_t z, uint16_t inblk);
+
 void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn);
 
 /* Who makes the next calls: pid, uid and gid (A2-893). uid 0 is root. */
