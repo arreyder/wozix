@@ -423,12 +423,31 @@ class InMemoryServer:
         return n
 
     # -- helpers used by tests / embedding code ---------------------------
+    @staticmethod
+    def _confined_parts(path: str) -> list:
+        """Split a host-helper path into components confined to the root.
+
+        Empty components (leading/trailing/repeated '/') are dropped.
+        '.'/'..' components and NUL bytes are rejected so a helper path
+        can never name a node outside (or as) the server root via
+        parent-pointer tricks: every returned component is a literal
+        child name under the previous node.
+        """
+        if not isinstance(path, str):
+            raise ValueError(f"path must be str, got {type(path).__name__}")
+        if "\x00" in path:
+            raise ValueError("path contains NUL byte")
+        parts = [p for p in path.split("/") if p]
+        for part in parts:
+            if part in (".", ".."):
+                raise ValueError(
+                    f"path component {part!r} escapes server root: {path!r}")
+        return parts
+
     def add_dir(self, path: str) -> _Node:
         """Create a directory path like 'a/b' (parents must exist)."""
         node = self.root
-        for part in path.split("/"):
-            if not part:
-                continue
+        for part in self._confined_parts(path):
             child = node.children.get(part)
             if child is None:
                 child = self._node(part, True, 0o755)
@@ -438,19 +457,21 @@ class InMemoryServer:
         return node
 
     def add_file(self, path: str, data: bytes) -> _Node:
-        parent_name, _, name = path.rpartition("/")
-        parent = self.add_dir(parent_name) if parent_name else self.root
-        node = self._node(name, False)
+        parts = self._confined_parts(path)
+        if not parts:
+            raise ValueError("file path must name a file under the root")
+        parent = self.add_dir("/".join(parts[:-1])) if len(parts) > 1 \
+            else self.root
+        node = self._node(parts[-1], False)
         node.data = bytearray(data)
         node.parent = parent
-        parent.children[name] = node
+        parent.children[parts[-1]] = node
         return node
 
     def read_file(self, path: str) -> bytes:
         node = self.root
-        for part in path.split("/"):
-            if part:
-                node = node.children[part]
+        for part in self._confined_parts(path):
+            node = node.children[part]
         return bytes(node.data)
 
     # -- dispatch ----------------------------------------------------------
@@ -597,8 +618,12 @@ class InMemoryServer:
             if name in ("", "."):
                 qids.append(node.qid); continue
             if name == "..":
+                # Root's parent is itself, so '..' at the root stays
+                # confined to the root instead of escaping it.
                 node = node.parent or node
                 qids.append(node.qid); continue
+            if "/" in name or "\x00" in name:
+                break  # a wname is one element; separators never resolve
             if not node.is_dir:
                 break
             child = node.children.get(name)
@@ -852,26 +877,72 @@ def tcp_transport(host: str, port: int):
     return send_raw
 
 
-if __name__ == "__main__":
+def main(argv=None) -> int:
+    """Bounded demo CLI over the in-memory server (no sockets/devices).
+
+    Success prints to stdout and exits 0. With --json, failures print
+    one JSON object to stderr ({"error", "error_type"}) and exit 1;
+    usage errors exit 2. Without --json, failures print a plain
+    'error: ...' line to stderr with the same exit codes.
+    """
     import json
     import sys
-    srv = InMemoryServer()
-    srv.add_file("hello.txt", b"hello 9p2000\n")
-    c = LoopbackClient(srv)
-    version = c.version()
-    attach = c.attach(0)
-    walk = c.walk(0, 1, ["hello.txt"])
-    c.open(1)
-    data = c.read_all(1)
-    stat = c.stat(1)
-    c.clunk(1); c.clunk(0)
-    if "--json" in sys.argv[1:]:
-        def qid_json(q):
-            return {"type": q.qtype, "vers": q.vers, "path": q.path}
+    args = list(sys.argv[1:] if argv is None else argv)
+    as_json = "--json" in args
+    path = "hello.txt"
+
+    def fail(message, error_type, code):
+        if as_json:
+            print(json.dumps({"error": message,
+                              "error_type": error_type}), file=sys.stderr)
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return code
+
+    rest = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--json":
+            pass
+        elif arg == "--path" and i + 1 < len(args):
+            path = args[i + 1]
+            i += 1
+        else:
+            rest.append(arg)
+        i += 1
+    if rest:
+        return fail(f"unknown argument(s): {' '.join(rest)}",
+                    "usage", 2)
+    try:
+        srv = InMemoryServer()
+        srv.add_file("hello.txt", b"hello 9p2000\n")
+        srv.add_file("dir/a.txt", b"AAA")
+        c = LoopbackClient(srv)
+        version = c.version()
+        attach = c.attach(0)
+        names = [p for p in path.split("/") if p not in ("", ".")]
+        if not names or any(n == ".." for n in names):
+            raise NinePError(f"path escapes server root: {path}")
+        walk = c.walk(0, 1, names)
+        if len(walk) != len(names):
+            raise NinePError(f"file not found: {path}")
+        c.open(1)
+        data = c.read_all(1)
+        stat = c.stat(1)
+        c.clunk(1); c.clunk(0)
+    except (NinePError, ProtocolError, ValueError, OSError) as exc:
+        return fail(str(exc) or repr(exc), type(exc).__name__, 1)
+
+    def qid_json(q):
+        return {"type": q.qtype, "vers": q.vers, "path": q.path}
+
+    if as_json:
         print(json.dumps({
             "version": {"msize": version[0], "version": version[1]},
             "attach": qid_json(attach),
             "walk": [qid_json(q) for q in walk],
+            "path": path,
             "read": data.decode("utf-8", "surrogateescape"),
             "read_hex": data.hex(),
             "stat": {"name": stat.name, "length": stat.length,
@@ -883,7 +954,12 @@ if __name__ == "__main__":
         print("walk:", walk)
         print("read:", data)
         print("stat:", stat)
-    sys.exit(0)
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())
 
 
 

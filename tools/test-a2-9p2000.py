@@ -266,6 +266,76 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(doc["read"], "hello 9p2000\n")
         self.assertEqual(doc["stat"]["name"], "hello.txt")
         self.assertEqual(doc["stat"]["length"], 13)
+        self.assertEqual(doc["path"], "hello.txt")
+        self.assertEqual(out.stderr, b"")
+
+    def test_main_json_error_and_usage_codes(self):
+        import json
+        import subprocess
+        script = os.path.join(os.path.dirname(__file__), "a2-9p2000.py")
+
+        def run(*args):
+            return subprocess.run([sys.executable, "-I", "-B", script,
+                                   *args], capture_output=True, timeout=30)
+
+        # Missing file: error JSON on stderr only, exit 1, empty stdout.
+        out = run("--json", "--path", "missing.txt")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(out.stdout, b"")
+        doc = json.loads(out.stderr.decode())
+        self.assertIn("missing.txt", doc["error"])
+        self.assertEqual(doc["error_type"], "NinePError")
+        # Traversal path fails the same way and never reads outside root.
+        out = run("--json", "--path", "../hello.txt")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(out.stdout, b"")
+        self.assertIn("escapes", json.loads(out.stderr.decode())["error"])
+        # Unknown argument: usage exit 2, still JSON on stderr.
+        out = run("--json", "--bogus")
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(json.loads(out.stderr.decode())["error_type"],
+                         "usage")
+        # Without --json the same failure is a plain stderr line, exit 1.
+        out = run("--path", "missing.txt")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(out.stdout, b"")
+        self.assertTrue(out.stderr.decode().startswith("error: "))
+        # Nested --path success round-trips through walk/open/read/stat.
+        out = run("--json", "--path", "dir/a.txt")
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(json.loads(out.stdout.decode())["read"], "AAA")
+
+    def test_host_helper_path_confinement(self):
+        srv = p9.InMemoryServer()
+        srv.add_file("dir/a.txt", b"AAA")
+        for bad in ("../escape", "dir/../escape", "./x", "dir/./x",
+                    "a/\x00b"):
+            with self.assertRaises(ValueError, msg=bad):
+                srv.add_dir(bad)
+            with self.assertRaises(ValueError, msg=bad):
+                srv.add_file(bad, b"x")
+            with self.assertRaises(ValueError, msg=bad):
+                srv.read_file(bad)
+        with self.assertRaises(ValueError):
+            srv.add_file("", b"x")
+        with self.assertRaises(ValueError):
+            srv.add_file("dir/..", b"x")
+        # Leading/repeated slashes stay confined under the root.
+        srv.add_file("/dir//b.txt", b"B")
+        self.assertEqual(srv.read_file("dir/b.txt"), b"B")
+        self.assertEqual(srv.read_file("dir/a.txt"), b"AAA")
+
+    def test_walk_separator_and_root_dotdot_confinement(self):
+        srv = p9.InMemoryServer()
+        srv.add_file("dir/hello.txt", b"hi")
+        c = p9.LoopbackClient(srv)
+        c.version(); c.attach(0)
+        # '..' at the root is confined: it resolves to the root itself.
+        qids = c.walk(0, 0, [".."])
+        self.assertEqual(len(qids), 1)
+        self.assertEqual(qids[0].qtype, p9.QTDIR)
+        # A wname containing '/' never resolves to a nested node.
+        self.assertEqual(c.walk(0, 1, ["dir/hello.txt"]), [])
 
 
 class ServerTests(unittest.TestCase):

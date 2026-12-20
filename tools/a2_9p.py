@@ -30,7 +30,7 @@ __all__ = [
     "MESSAGES", "BY_TYPE", "NOTAG", "NOFID", "QTDIR", "QTFILE",
     "OREAD", "OWRITE", "ORDWR", "OEXEC", "OTRUNC", "ORCLOSE",
     "DMDIR", "DMAPPEND", "DMEXCL", "DMMOUNT", "DMAUTH", "DMSYMLINK",
-    "MIN_MSIZE", "MAX_MSG", "MAXWELEM", "MAX_FILE_SIZE",
+    "MIN_MSIZE", "MAX_MSG", "MAXWELEM", "MAX_FILE_SIZE", "main",
 ]
 
 _IMPL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -185,3 +185,87 @@ class LoopbackClient(_impl.LoopbackClient):
                 f"server returned invalid msize {got} (offered {offered})")
         self.msize = got
         return got, version
+
+
+def main(argv=None) -> int:
+    """Bounded demo CLI over the strict in-memory server (no sockets).
+
+    Mirrors tools/a2-9p2000.py's CLI contract: success JSON (or plain
+    text) on stdout with exit 0; with --json, failures print one JSON
+    object ({"error", "error_type"}) to stderr and exit 1; usage
+    errors exit 2. Paths are confined to the server root ('..' or a
+    missing element is an error, never an escape).
+    """
+    import json
+    args = list(sys.argv[1:] if argv is None else argv)
+    as_json = "--json" in args
+    path = "hello.txt"
+
+    def fail(message, error_type, code):
+        if as_json:
+            print(json.dumps({"error": message,
+                              "error_type": error_type}), file=sys.stderr)
+        else:
+            print(f"error: {message}", file=sys.stderr)
+        return code
+
+    rest = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--json":
+            pass
+        elif arg == "--path" and i + 1 < len(args):
+            path = args[i + 1]
+            i += 1
+        else:
+            rest.append(arg)
+        i += 1
+    if rest:
+        return fail(f"unknown argument(s): {' '.join(rest)}", "usage", 2)
+    try:
+        srv = InMemoryServer()
+        srv.add_file("hello.txt", b"hello 9p2000\n")
+        srv.add_file("dir/a.txt", b"AAA")
+        c = LoopbackClient(srv)
+        version = c.version()
+        attach = c.attach(0)
+        names = [p for p in path.split("/") if p not in ("", ".")]
+        if not names or any(n == ".." for n in names):
+            raise NinePError(f"path escapes server root: {path}")
+        walk = c.walk(0, 1, names)
+        if len(walk) != len(names):
+            raise NinePError(f"file not found: {path}")
+        c.open(1)
+        data = c.read_all(1)
+        stat = c.stat(1)
+        c.clunk(1)
+        c.clunk(0)
+    except (NinePError, ProtocolError, ValueError, OSError) as exc:
+        return fail(str(exc) or repr(exc), type(exc).__name__, 1)
+
+    def qid_json(q):
+        return {"type": q.qtype, "vers": q.vers, "path": q.path}
+
+    if as_json:
+        print(json.dumps({
+            "version": {"msize": version[0], "version": version[1]},
+            "attach": qid_json(attach),
+            "walk": [qid_json(q) for q in walk],
+            "path": path,
+            "read": data.decode("utf-8", "surrogateescape"),
+            "read_hex": data.hex(),
+            "stat": {"name": stat.name, "length": stat.length,
+                     "mode": stat.mode, "qid": qid_json(stat.qid)},
+        }))
+    else:
+        print("version:", version)
+        print("attach:", attach)
+        print("walk:", walk)
+        print("read:", data)
+        print("stat:", stat)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
