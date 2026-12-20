@@ -39,6 +39,12 @@ func New(base string) *Client {
 var liRe = regexp.MustCompile(`(?s)<li>(.*?)</li>`)
 
 func (c *Client) do(ctx context.Context, method, path string, q url.Values) (string, error) {
+	if c == nil || c.HTTP == nil {
+		return "", fmt.Errorf("fujinet %s %s: nil client", method, path)
+	}
+	if strings.TrimSpace(c.Base) == "" {
+		return "", fmt.Errorf("fujinet %s %s: empty base URL", method, path)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.Base+path+"?"+q.Encode(), nil)
 	if err != nil {
 		return "", err
@@ -69,6 +75,9 @@ func (c *Client) SetHost(ctx context.Context, slot int, hostname string) ([]stri
 	if slot < 0 || slot > 7 {
 		return nil, fmt.Errorf("host slot %d out of range 0-7", slot)
 	}
+	if strings.TrimSpace(hostname) == "" {
+		return nil, fmt.Errorf("hostname is empty")
+	}
 	body, err := c.do(ctx, http.MethodPost, "/hosts", url.Values{"hostslot": {strconv.Itoa(slot)}, "hostname": {hostname}})
 	if err != nil {
 		return nil, err
@@ -83,6 +92,12 @@ func (c *Client) SetHost(ctx context.Context, slot int, hostname string) ([]stri
 // Mount mounts path (on host slot hostSlot) into deviceSlot. Read-only
 // unless write is set.
 func (c *Client) Mount(ctx context.Context, hostSlot, deviceSlot int, path string, write bool) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("mount path is empty")
+	}
+	if strings.IndexByte(path, 0) >= 0 {
+		return fmt.Errorf("mount path contains NUL")
+	}
 	mode := "1"
 	if write {
 		mode = "2"
