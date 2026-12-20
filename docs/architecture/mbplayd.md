@@ -1,4 +1,4 @@
-# mbplayd — minimal Mockingboard player HOST reference (A2-2160, hardened A2-2279)
+# mbplayd — minimal Mockingboard player HOST reference (A2-2160, hardened A2-2279, A2-2475)
 
 Status: **HOST reference/design only**. No guest code, kernel, syscall, or
 ABI change. The executable reference is `tools/mbplayd.py` (unit test oracle
@@ -165,6 +165,13 @@ t=00002 END ticks=2
   response (or bounded error response), and closes the connection.
   `request_loopback(data, port, host="127.0.0.1", timeout=5.0)` is the
   matching bounded client helper.
+
+A2-2475 hardening: loopback timeouts must be finite positive values that
+fit the host socket/PyTime_t range (huge ints/floats raise `ValueError`
+cleanly); `--listen` accepts ASCII decimal ports only; CLI file-open
+`ValueError`s are reported through the normal text/JSON error envelope.
+`tools/test-fun-demo-host-regressions.py` covers these edges and is wired
+into both host gates.
 
 CLI:
 

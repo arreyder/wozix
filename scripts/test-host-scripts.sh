@@ -170,6 +170,8 @@ echo "== host-scripts: a2lsm LSM-tree KV host reference (A2-2177) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2lsm.py"
 echo "== host-scripts: a2lsm Go differential oracle (A2-2419) =="
 go test -count=1 ./internal/a2lsm ./cmd/a2lsm-oracle
+echo "== host-scripts: Fun & Demo host edge regressions (A2-2475) =="
+python3 -I -B "$REPO_ROOT/tools/test-fun-demo-host-regressions.py"
 echo "== host-scripts: Go TNFS/FujiNet protocol/unit tests (A2-2453) =="
 go test -count=1 ./internal/tnfs ./internal/fujinet
 echo "== host-scripts: a2tail workstation concurrency tail-latency harness (A2-2185) =="
