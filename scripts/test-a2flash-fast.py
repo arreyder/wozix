@@ -313,6 +313,28 @@ class Fast(unittest.TestCase):
         self.assertEqual(rc, 1, out + err)
         self.assertIn('the Apple wrote 3 blocks of 8', out)
 
+    def test_unit1_refused_in_fast_mode_before_sending(self):
+        # A2-2226: the --allow-unit1 safety guard fires before anything is sent,
+        # also on the fastest path (--no-crc + window); the mock Apple sees nothing.
+        path = self.image(8)
+        rc, out, err, _ = self.run_tool(['--unit', '1', '--no-crc', '--window', '8', path])
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn('--allow-unit1', out + err)
+        self.assertEqual(self.apple.got, [])
+
+    def test_unit1_fast_mode_with_allow_flag(self):
+        # A2-2226: with --allow-unit1 the start carries FL_UNIT1|FL_NOCRC and the
+        # windowed no-CRC transfer is still byte-identical.
+        path = self.image(16)
+        rc, out, err, _ = self.run_tool(['--unit', '1', '--allow-unit1', '--no-crc',
+                                         '--window', '8', '--stats', path])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.apple.starts, [(1, a2flash.FL_UNIT1 | a2flash.FL_NOCRC, 0, 16)])
+        self.assert_identical(path, out)
+        s = self.stats(out)
+        self.assertEqual(s['crc'], 'off')
+        self.assertEqual(int(s['window']), 8)
+
     def test_bad_window_refused_before_sending(self):
         for value in ('-1', '0', '33', 'x'):
             self.apple = FakeApple()
