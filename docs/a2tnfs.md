@@ -47,10 +47,32 @@ ignored, and truncated/oversized replies fail closed immediately.
 (fake tnfsd on 127.0.0.1, JSON determinism/schema, every CLI validation
 path, bounded timeout/retry exhaustion, dropped/stale/malformed/oversize/
 short-write faults, session cleanup and wiring hygiene) wired into
-`scripts/test-trunk-ci.sh --host-only`; the original 24-test
-`tools/test-a2tnfs.py` remains in `tools/Makefile test` and
-`scripts/test-a2tnfs.sh` runs both. Both suites are pure HOST (0 guest/
-kernel/SDK bytes, 0 MAME boots, 0 Docker, no external network/hardware).
+`scripts/test-trunk-ci.sh --host-only`; `tools/test-fujinet-tnfsd-host.py`
+adds A2-2330 aggregate cap/codec/loopback/modern-client hardening tests
+(also host-only wired), and the original 24-test `tools/test-a2tnfs.py`
+remains in `tools/Makefile test` with `scripts/test-a2tnfs.sh` running both.
+All suites are pure HOST (0 guest/kernel/SDK bytes, 0 MAME boots, 0 Docker,
+no external network/hardware).
+
+## A2-2330 hardening: bounded aggregate file/directory operations
+
+- `MAX_FILE_BYTES = 1 MiB`: `put` reads its local file/stdin with a bounded
+`MAX_FILE_BYTES + 1` probe before mounting; larger input fails closed with
+JSON `status:"invalid"` / exit 2 and sends no datagram. `TnfsFile.read_all`
+accepts `max_bytes=MAX_FILE_BYTES` (bounded 1..MAX_FILE_BYTES) and refuses
+oversized reads with `CodecError`; CLI `cat` uses the default and emits no
+partial output. `TnfsFile.write` rejects non-bytes-like data with
+`CodecError`, and `encode_request` rejects bool/non-int seq/cmd and
+non-bytes-like payloads.
+- `MAX_DIR_ENTRIES = 4096`: `TnfsDir.readdir_all(count=0xFF,
+max_entries=MAX_DIR_ENTRIES)` and `TnfsClient.listdir(..., max_entries=...)`
+fail closed with `CodecError` if full READDIR batches keep exceeding the
+cap, so a hostile/repeating server cannot loop forever; CLI `ls` uses the
+default cap and still unmounts on codec errors.
+- `tools/test-fujinet-tnfsd-host.py` adds bounded HOST tests for these
+limits, wire framing, loopback mock server commands, JSON status/errors,
+and modern `a2_tnfs_client.py` hardening; it is wired into
+`scripts/test-trunk-ci.sh --host-only` alongside `scripts/test-a2tnfs.py`.
 
 ## Use
 

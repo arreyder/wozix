@@ -76,6 +76,7 @@ SCHEMA_DIR = "a2-tnfs-client-dir-v1"
 SCHEMA_STAT = "a2-tnfs-client-stat-v1"
 SCHEMA_WRITE = "a2-tnfs-client-write-v1"
 DEFAULT_MAX_BYTES = 1024 * 1024
+MAX_WRITE_BYTES = 1024 * 1024
 DEFAULT_WRITE_FLAGS = oracle.O_WRONLY | oracle.O_CREAT | oracle.O_TRUNC
 
 
@@ -128,8 +129,8 @@ def _arg_timeout(text: str) -> float:
         value = float(text)
     except (TypeError, ValueError) as exc:
         raise argparse.ArgumentTypeError("--timeout: expected seconds") from exc
-    if not (0.001 <= value <= 60.0):
-        raise argparse.ArgumentTypeError("--timeout: expected 0.001..60 seconds")
+    if value != value or not (0.001 <= value <= 60.0):
+        raise argparse.ArgumentTypeError("--timeout: expected finite 0.001..60 seconds")
     return value
 
 
@@ -161,6 +162,17 @@ def validate_path(path: str, what: str = "path") -> str:
     return path
 
 
+def validate_host(host: str) -> str:
+    """Validate a server hostname/address locally before opening a socket."""
+    if not isinstance(host, str) or not host:
+        raise ClientError("--host must be a non-empty hostname or address")
+    if len(host) > 253:
+        raise ClientError("--host is too long (max 253 characters)")
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in host):
+        raise ClientError("--host contains whitespace or control characters")
+    return host
+
+
 def _write_data(args: argparse.Namespace) -> bytes:
     chosen = (int(args.data is not None) + int(args.data_hex is not None) +
               int(args.input is not None))
@@ -169,21 +181,30 @@ def _write_data(args: argparse.Namespace) -> bytes:
             "write requires exactly one of --data, --data-hex, or --input")
     if args.input is not None:
         try:
-            return Path(args.input).read_bytes()
-        except OSError as exc:
+            with Path(args.input).open("rb") as handle:
+                data = handle.read(MAX_WRITE_BYTES + 1)
+        except (OSError, TypeError, ValueError) as exc:
             raise ClientError("cannot read input %s: %s" %
                               (args.input, exc)) from exc
-    if args.data_hex is not None:
+    elif args.data_hex is not None:
+        if not isinstance(args.data_hex, str):
+            raise ClientError("--data-hex must be valid hex")
+        if len(args.data_hex) > MAX_WRITE_BYTES * 2:
+            raise ClientError("--data-hex exceeds %d bytes" % MAX_WRITE_BYTES)
         try:
-            return bytes.fromhex(args.data_hex)
+            data = bytes.fromhex(args.data_hex)
         except (TypeError, ValueError) as exc:
             raise ClientError("--data-hex must be valid hex") from exc
-    if not isinstance(args.data, str):
-        raise ClientError("--data must be text")
-    try:
-        return args.data.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ClientError("--data is not valid UTF-8") from exc
+    else:
+        if not isinstance(args.data, str):
+            raise ClientError("--data must be text")
+        try:
+            data = args.data.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ClientError("--data is not valid UTF-8") from exc
+    if len(data) > MAX_WRITE_BYTES:
+        raise ClientError("write payload exceeds %d bytes" % MAX_WRITE_BYTES)
+    return data
 
 
 def _write_flags(flags: Any) -> int:
@@ -227,6 +248,7 @@ def _stat_dict(st: Any) -> dict:
 @contextlib.contextmanager
 def connected(args: argparse.Namespace):
     """Open a UDP client, MOUNT, yield (client, mount_info), then UMOUNT/close."""
+    validate_host(args.host)
     validate_path(args.mountpoint, "mountpoint")
     c = oracle.TnfsOracleClient(
         args.host, args.port, timeout=args.timeout, retries=args.retries)
@@ -330,6 +352,10 @@ def _read_file(client: Any, path: str, chunk_size: int,
             part = client.read(fd, chunk_size)
             if not part:
                 break
+            if len(part) > chunk_size:
+                raise oracle.TnfsCodecError(
+                    "READ reply %d exceeds requested %d" %
+                    (len(part), chunk_size))
             reads += 1
             total += len(part)
             if total > max_bytes:
@@ -446,6 +472,10 @@ def cmd_dir(args: argparse.Namespace) -> dict:
     if not args.opendirx and not x_defaults:
         raise ClientError("--diropt/--dirsort/--max-results/--wildcard/--batch "
                           "require --opendirx")
+    try:
+        oracle.encode_cstr(args.wildcard, "wildcard")
+    except oracle.TnfsCodecError as exc:
+        raise ClientError(str(exc)) from exc
     with connected(args) as (client, _info):
         if args.opendirx:
             _handle, total, entries = client.listdirx(
