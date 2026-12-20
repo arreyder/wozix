@@ -2,16 +2,24 @@
 
 Status: **HOST harness/scenario design only**. No guest, kernel, syscall, ABI,
 or card bytes change; no MAME boot is required. The executable harness is
-`tools/a2tail.py`, its suite is `tools/test-a2tail.py` (26 test methods,
-wired into `scripts/test-host-scripts.sh`), and the scenario/contract/
-MAME-ROCK spec is `tests/perf/workstation-tail-latency.json`.
+`tools/a2tail.py`, its suite is `tools/test-a2tail.py` (33 test methods,
+wired into `scripts/test-host-scripts.sh`), the original A2-2185 scenario is
+`tests/perf/workstation-tail-latency.json` (23 generic contracts), and the
+A2-2208 interactive command-form scenario is
+`tests/perf/workstation-tail-forms.json` (23 generic + 8 per-form p95
+ceilings). Trunk-first note: A2-2208 was dispatched to build a harness that
+A2-2185 had already landed on `main`; this extension adds only the missing
+explicit command-form probes/flags and per-form ceilings, preserving the
+original scenario and its outputs byte-for-byte.
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
 filesystem traversal, and **1..4 interactive users**, reporting
 **p50/p95/p99 tail latency plus throughput** and gating regressions with the
 three-value (objective / qualified baseline / enforced bound) format aligned
-with A2-2179 `a2-perf-contracts-v1`.
+with A2-2179 `a2-perf-contracts-v1` and `scripts/os-dogfood-score.py`
+conventions (tolerance <=25%, latency ceiling rounded up to 0.01 s,
+throughput floor rounded down to 0.01).
 
 ## 1. What is measured
 
@@ -106,7 +114,57 @@ Overall result JSON includes `verdict`, `passed` (true only for PASS),
 `counts`, contract rows with measured/objective/baseline/bound/status/
 objective_met/reason, and per-run metrics.
 
-## 4. MAME/ROCK-capable scenario spec and sample ingestion
+## 4. Interactive command-form ceilings (A2-2208)
+
+The original A2-2185 scenario deliberately models generic interactive probes
+and 23 generic contracts. A2-2208 adds an optional top-level
+`interactive_forms` matrix to the same harness without changing the default
+scenario:
+
+- Each form declares `name` (the exact shell command), `flags` (the option
+  tokens it exercises, each of which must be a token of `name`), and
+  `base_service_s` / `jitter_s` for the 60 Hz service model. Validation is
+  fail-closed: at least two forms, at least two distinct flags across the
+  matrix, unique names, no unknown keys, and every declared form must have an
+  explicit `p95_s` contract at `users=4` (`form: "<command>"`).
+- Interactive probes rotate deterministically through the forms using
+  `(user + seq - 1) % len(forms)` while HTTP/FS load and 1..4 users run as
+  before. The same scheduler, nearest-rank percentiles and throughput window
+  apply to every form. Results add `form_metrics` (per-form count, p50/p95/
+  p99/max/mean, throughput, incomplete) and `interactive_samples_by_form`;
+  generic interactive metrics still aggregate all probes.
+- Measured samples in a forms scenario must carry `"form"` on every
+  interactive record (non-interactive records must not). A missing form in a
+  run yields row/run/overall `SKIP` (exit 3, `passed=false`), never PASS; an
+  `ok:false` sample is still `FAIL` first under `FAIL > SKIP > PASS`.
+- `tests/perf/workstation-tail-forms.json` is the shipped forms scenario:
+  name `workstation-concurrency-tail-forms-v1`, seed 2208, eight forms
+  exercising `ls -a/-l/-al/-d/-C/-R`, `du -s`, and `wc -l` (three binaries,
+  multiple flags), with 23 recalibrated generic contracts plus 8 explicit
+  per-form p95 ceilings (31 total). Form names for `ls -a /`, `ls -l /`, and
+  `ls -al /` reference the matching canonical `scripts/perf-contracts.json`
+  `dogfood:*` commands (`du -s /bin` is the `-s` summary variant of canonical
+  `dogfood:du /bin`); these model ceilings are deterministic-model evidence,
+  not MAME measurements. Shipped form ceilings:
+
+| Form | Flags | objective / baseline / ceiling (s) |
+|---|---|---|
+| `ls -a /` | `-a` | 0.36 / 0.45 / 0.50 |
+| `ls -l /` | `-l` | 0.36 / 0.45 / 0.50 |
+| `ls -al /` | `-al` | 0.33 / 0.42 / 0.47 |
+| `ls -d /` | `-d` | 0.32 / 0.40 / 0.44 |
+| `ls -C /` | `-C` | 0.32 / 0.40 / 0.44 |
+| `ls -R /etc` | `-R` | 0.33 / 0.42 / 0.47 |
+| `du -s /bin` | `-s` | 0.37 / 0.47 / 0.52 |
+| `wc -l /etc/motd` | `-l` | 0.36 / 0.45 / 0.50 |
+
+`--validate` on the forms scenario reports `forms: 8, form_contracts: 8,
+contracts: 31`; `--self-test` adds two form checks (good form metrics on all
+runs, slow-form explicit-ceiling FAIL) for 24 checks. The MAME/ROCK spec's
+interactive command and sampling metadata name the same forms so a future
+capture can attach `"form"` to each probe.
+
+## 5. MAME/ROCK-capable scenario spec and sample ingestion
 
 The same scenario JSON contains `mame_rock` with schema
 `a2-tail-mame-rock-spec-v1` and `required: true`. It defines concrete
@@ -168,12 +226,14 @@ Rules:
   future MAME/ROCK adapter; this task does not boot MAME or claim `EMU` or
   `PHYSICAL` qualification.
 
-## 5. CLI, self-tests, and wiring
+## 6. CLI, self-tests, and wiring
 
 ```sh
 python3 -I -B tools/a2tail.py --validate
-python3 -I -B tools/a2tail.py --sim                 # default CI mode
+python3 -I -B tools/a2tail.py --sim                 # default CI mode (23 contracts)
 python3 -I -B tools/a2tail.py --sim --seed 2185
+python3 -I -B tools/a2tail.py --scenario tests/perf/workstation-tail-forms.json --sim
+python3 -I -B tools/a2tail.py --scenario tests/perf/workstation-tail-forms.json --validate
 python3 -I -B tools/a2tail.py --samples FILE        # measured MAME/ROCK JSON
 python3 -I -B tools/a2tail.py --self-test
 python3 -I -B tools/test-a2tail.py
@@ -181,14 +241,17 @@ python3 -I -B tools/test-a2tail.py
 
 Exit codes: `0` PASS, `1` FAIL, `2` validation/usage error, `3` SKIP.
 `--sim` emits sorted deterministic JSON and never touches sockets,
-subprocesses, hardware, or the guest tree. `--self-test` runs 22 compact
-checks (known-good deterministic pass/invariants, known-bad overload FAIL,
-SKIP-never-PASS). `tools/test-a2tail.py` adds 26 test methods covering
-scenario/contract mutation rejection, three-value derivation, boundary
-pass/fail, XFAIL bounds, model determinism/invariants, known-bad overload/
-latency mutation, sample scoring PASS/FAIL/SKIP/error, failed samples,
-missing runs/workloads/users, and AST import/hygiene checks (stdlib-only,
-no network/subprocess imports).
+subprocesses, hardware, or the guest tree. `--self-test` runs 22 checks on
+the default scenario and 24 on the forms scenario (known-good deterministic
+pass/invariants, known-bad overload FAIL, SKIP-never-PASS, form metrics and
+slow-form explicit-ceiling FAIL). `tools/test-a2tail.py` adds 33 test methods
+covering scenario/contract mutation rejection, three-value derivation,
+boundary pass/fail, XFAIL bounds, model determinism/invariants, known-bad
+overload/latency mutation, sample scoring PASS/FAIL/SKIP/error, failed
+samples, missing runs/workloads/users, form validation/rotation/ceilings,
+form-tagged samples and missing-form SKIP, canonical dogfood command-flag
+conventions, and AST import/hygiene checks (stdlib-only, no network/subprocess
+imports).
 
 `scripts/test-host-scripts.sh` adds a stage running
 `python3 -I -B "$REPO_ROOT/tools/test-a2tail.py"`; no `SKIP` outcome from a
@@ -198,11 +261,12 @@ required check is counted as `PASS`.
 
 - **Proven (HOST):** deterministic 60 Hz tick model and scenario/contract
   definitions produce repeatable per-user p50/p95/p99 latencies and
-  throughput for interactive + HTTP + background FS workloads; 23
-  three-value contracts enforce objective/baseline/ceiling (latency) and
-  objective/baseline/floor (throughput) with tolerance <=25%, fail-closed
-  validation, and `SKIP` never counted as `PASS`; both known-good and
-  known-bad model/sample self-tests are wired into host-scripts.
+  throughput for interactive + HTTP + background FS workloads; 23 default
+  contracts plus the 8 per-form p95 ceilings in the forms scenario enforce
+  objective/baseline/ceiling (latency) and objective/baseline/floor
+  (throughput) with tolerance <=25%, fail-closed validation, and `SKIP` never
+  counted as `PASS`; both known-good and known-bad model/sample self-tests are
+  wired into host-scripts. Default scenario output for A2-2185 is unchanged.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), byte-
@@ -211,10 +275,11 @@ required check is counted as `PASS`.
   p95 growth with user count, known-bad overload and slower interactive
   models FAIL with ceiling reasons, throughput-floor failures, failed
   `ok:false` samples FAIL, SKIP variants (complete=false, missing run,
-  skipped run, skipped workload, missing interactive user) never PASS,
-  CLI exit codes 0/1/2/3, `--self-test` 22/22 checks, AST stdlib-only
-  import/no-network proof, twice deterministic suite, host-scripts wiring,
-  tmp-guards, diff-check.
+  skipped run, skipped workload, missing interactive user, missing form)
+  never PASS, form-flag/name/contract validation, form-tagged sample scoring,
+  slow-form ceiling failures, CLI exit codes 0/1/2/3, `--self-test` 22/24
+  checks, AST stdlib-only import/no-network proof, twice deterministic suite,
+  host-scripts wiring, tmp-guards, diff-check.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
@@ -224,6 +289,7 @@ required check is counted as `PASS`.
 - **Out of Scope:** booting MAME or ROCK in this HOST task; physical
   hardware/serial/network measurements; guest/kernel/ABI changes or
   builds; changing A2-2179's `scripts/os-dogfood-score.py` or
-  `scripts/perf-contracts.json`; tuning the model parameters against real
-  MAME traces; source-level profiling; merging/folding/pushing (branch
-  staged for non-author verify+fold).
+  `scripts/perf-contracts.json`; capturing the MAME/ROCK command-form
+  samples that would replace the deterministic form baselines; tuning the
+  model parameters against real MAME traces; source-level profiling;
+  merging/folding/pushing (branch staged for non-author verify+fold).
