@@ -51,6 +51,33 @@ DEFAULT_LOCK = os.path.join(
     os.environ.get("A2_LOCKS_DIR", "/run/lock/a2sshgw"), "physical-telnet.lock")
 
 
+def enter_raw_tty(fd):
+    """Put a tty fd into raw mode without discarding pending input.
+
+    `tty.setraw` defaults to TCSAFLUSH, which throws away whatever the
+    client typed before the gateway started (A2-2385/A2-2391).  Applying
+    the raw mode with TCSANOW preserves early input; the caller keeps
+    the returned saved attrs and hands them to `restore_tty`.
+    Raises termios.error for a non-tty fd.
+    """
+    return tty.setraw(fd, termios.TCSANOW)
+
+
+def restore_tty(fd, saved):
+    """Restore saved tty attrs once pending output has drained.
+
+    TCSADRAIN (never TCSAFLUSH) so input typed at teardown is not
+    silently discarded either.  A None saved attrs is a no-op, and a
+    termios.error on restore must never mask the session result.
+    """
+    if saved is None:
+        return
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+    except termios.error:
+        pass
+
+
 class Audit:
     def __init__(self, path):
         self.path = path
@@ -282,8 +309,7 @@ def main(argv=None):
 
     saved_tty = None
     if os.isatty(in_fd):
-        saved_tty = termios.tcgetattr(in_fd)
-        tty.setraw(in_fd)
+        saved_tty = enter_raw_tty(in_fd)
 
     tn = Telnet()
     c_cr = g_cr = False
@@ -354,11 +380,7 @@ def main(argv=None):
         reason, code = "transport_error", EXIT_ERR
         audit("error", reason="transport", detail=str(e))
     finally:
-        if saved_tty is not None:
-            try:
-                termios.tcsetattr(in_fd, termios.TCSAFLUSH, saved_tty)
-            except termios.error:
-                pass
+        restore_tty(in_fd, saved_tty)
         if sock is not None:
             graceful_close(sock, a.exit_command, a.exit_wait)
         audit("session_end", reason=reason, code=code, bytes_in=bytes_in,
