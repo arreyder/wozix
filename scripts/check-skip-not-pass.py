@@ -26,6 +26,7 @@ GATES = [
     "scripts/test-host-scripts.sh",
     "scripts/test-direct-workstation.sh",
     "scripts/test-direct-minix.sh",
+    "scripts/test-noinit-dirty-mem.sh",
     "scripts/test-msh.sh",
     "scripts/test-a2boot.sh",
     "scripts/test-trunk-ci.sh",

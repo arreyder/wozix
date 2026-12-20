@@ -260,7 +260,7 @@ bash scripts/test-a2boot-floppy.sh
 echo "== host-scripts: ProDOS-free maux kernel (A2-879) =="
 python3 -W error -B -m unittest discover -s scripts -p 'test_check_lc_map.py'
 bash scripts/test-direct-minix.sh
-echo "== host-scripts: .noinit dirty-memory target tests (A2-2120) =="
+echo "== host-scripts: .noinit dirty-memory + recycled-bank/isolation contracts (A2-2120/A2-2202) =="
 bash scripts/test-noinit-dirty-mem.sh
 echo "== host-scripts: SCH_WAKE1 bitmap real-binary gate (A2-1181) =="
 python3 -I -B scripts/test-wakeup-bitmap.py

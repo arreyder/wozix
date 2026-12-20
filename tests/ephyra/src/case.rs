@@ -48,6 +48,7 @@
 //   dbr -> dirent_boundary_roundtrip (A2-1933)
 //   mes -> msh_edfix_staging_safety (A2-1933)
 //   fcp -> find_cmd_path_bound (A2-1943)
+//   dmp -> dirty_mem_process_contract (A2-2202)
 //   mcp -> msh_cmd_pos_reserved (A2-1955)
 //   dds -> direct_drv_stride (A2-1967)
 //   tnv -> timeout_nap_and_vfs_mode (A2-1967)
@@ -28933,3 +28934,87 @@ fn mutate_mcb(c: &McbCase, g: &mut Source) -> McbCase {
 }
 pub fn mcb_gen() -> impl ephyra::Gen<Value = McbCase> { gen_mcb.with_shrink(shrink_mcb).with_mutate(mutate_mcb).boxed() }
 pub fn mcb_shrink_candidates(c: &McbCase) -> Vec<McbCase> { let mut v = Vec::new(); let _ = shrink_mcb(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }
+
+// --------------------------------------------------------------------------
+// A2-2202: ROCK `dirty_mem_process_contract` (dmp) -- host/sim contracts
+// for recycled process banks, repeated execs and cross-process isolation
+// under 0x00/0xAA/0x55 dirty-fill poison.
+// --------------------------------------------------------------------------
+
+pub const DMP_MAX_INPUTS: usize = 16;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmpInput { pub kind: u8, pub fill: u8, pub marker: u8, pub aux: u8 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmpCase { pub inputs: Vec<DmpInput> }
+impl DmpCase {
+    pub fn in_support(&self) -> bool {
+        let pick = |b: u8| b == 0x00 || b == 0xAA || b == 0x55;
+        !self.inputs.is_empty() && self.inputs.len() <= DMP_MAX_INPUTS &&
+        self.inputs.iter().all(|i| i.kind <= 4 && pick(i.fill) && pick(i.marker) && i.aux <= 3)
+    }
+    pub fn size(&self) -> u64 {
+        self.inputs.iter().map(|i| 4 + i.kind as u64 + i.aux as u64).sum()
+    }
+}
+fn dmp_pick(g: &mut Source, vals: [u8; 3]) -> u8 {
+    vals[g.int(0u32..3) as usize]
+}
+fn dmp_input(g: &mut Source) -> DmpInput {
+    DmpInput {
+        kind: g.int(0u8..=4),
+        fill: dmp_pick(g, [0x00, 0xAA, 0x55]),
+        marker: dmp_pick(g, [0x00, 0xAA, 0x55]),
+        aux: g.int(0u8..=3),
+    }
+}
+fn gen_dmp(g: &mut Source) -> DmpCase {
+    let mut inputs = Vec::new();
+    if g.int(0u32..4) == 0 {
+        inputs = crate::dirty_mem_process_contract::dmp_witness_inputs();
+    } else {
+        let n = g.int(1u32..=DMP_MAX_INPUTS as u32);
+        for _ in 0..n { inputs.push(dmp_input(g)); }
+    }
+    inputs.truncate(DMP_MAX_INPUTS);
+    let c = DmpCase { inputs };
+    if c.in_support() { c } else { DmpCase { inputs: crate::dirty_mem_process_contract::dmp_witness_inputs() } }
+}
+fn shrink_dmp(c: &DmpCase, visitor: &mut dyn FnMut(DmpCase) -> ControlFlow<()>) -> ControlFlow<()> {
+    let emit = |cand: DmpCase, visitor: &mut dyn FnMut(DmpCase) -> ControlFlow<()>| -> ControlFlow<()> {
+        if cand != *c && cand.in_support() && cand.size() < c.size() { return visitor(cand); }
+        ControlFlow::Continue(())
+    };
+    if c.inputs.len() > 1 {
+        for idx in 0..c.inputs.len() {
+            let mut cand = c.clone();
+            cand.inputs.remove(idx);
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    for idx in 0..c.inputs.len() {
+        for axis in 0..4u8 {
+            let mut cand = c.clone();
+            match axis {
+                0 => { if cand.inputs[idx].kind == 0 { continue; } cand.inputs[idx].kind = 0; }
+                1 => { if cand.inputs[idx].fill == 0 { continue; } cand.inputs[idx].fill = 0; }
+                2 => { if cand.inputs[idx].marker == 0 { continue; } cand.inputs[idx].marker = 0; }
+                _ => { if cand.inputs[idx].aux == 0 { continue; } cand.inputs[idx].aux = 0; }
+            }
+            if emit(cand, visitor).is_break() { return ControlFlow::Break(()); }
+        }
+    }
+    ControlFlow::Continue(())
+}
+fn mutate_dmp(c: &DmpCase, g: &mut Source) -> DmpCase {
+    let mut m = c.clone();
+    if !m.inputs.is_empty() && g.int(0u32..3) != 0 {
+        let i = g.int(0usize..m.inputs.len());
+        m.inputs[i] = dmp_input(g);
+    } else if m.inputs.len() < DMP_MAX_INPUTS {
+        m.inputs.push(dmp_input(g));
+    }
+    if !m.in_support() { m = c.clone(); }
+    m
+}
+pub fn dmp_gen() -> impl ephyra::Gen<Value = DmpCase> { gen_dmp.with_shrink(shrink_dmp).with_mutate(mutate_dmp).boxed() }
+pub fn dmp_shrink_candidates(c: &DmpCase) -> Vec<DmpCase> { let mut v = Vec::new(); let _ = shrink_dmp(c, &mut |cand| { v.push(cand); ControlFlow::Continue(()) }); v }

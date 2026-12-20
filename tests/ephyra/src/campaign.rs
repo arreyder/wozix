@@ -151,7 +151,7 @@ use crate::case::{
     Fd3Case, fd3_gen,
     Kd6Case, kd6_gen,
     AwgCase, awg_gen, HzcCase, hzc_gen, TfpCase, tfp_gen, PscCase, psc_gen, WocCase, woc_gen, WsaCase, wsa_gen, FrpCase, frp_gen, WobCase, wob_gen, AbmCase, abm_gen, FopCase, fop_gen, CsfCase, csf_gen, LmcCase, lmc_gen, PmrCase, pmr_gen, MpaCase, mpa_gen, LxrCase, lxr_gen, CdcCase, cdc_gen, PesCase, pes_gen,
-    DbrCase, dbr_gen, MesCase, mes_gen, FcpCase, fcp_gen, McpCase, mcp_gen,
+    DbrCase, dbr_gen, MesCase, mes_gen, FcpCase, fcp_gen, DmpCase, dmp_gen, McpCase, mcp_gen,
     DdsCase, dds_gen, TnvCase, tnv_gen,
     FwdCase, fwd_gen, McbCase, mcb_gen,
     WrtCase, wrt_gen,
@@ -2177,6 +2177,7 @@ find_arms! {
     "dirent_boundary_roundtrip" => dbr_gen(), DbrCase, crate::dirent_boundary_roundtrip::run_dbr_clean;
     "msh_edfix_staging_safety" => mes_gen(), MesCase, crate::msh_edfix_staging_safety::run_mes_clean;
     "find_cmd_path_bound" => fcp_gen(), FcpCase, crate::find_cmd_path_bound::run_fcp_clean;
+    "dirty_mem_process_contract" => dmp_gen(), DmpCase, crate::dirty_mem_process_contract::run_dmp_clean;
     "msh_cmd_pos_reserved" => mcp_gen(), McpCase, crate::msh_cmd_pos_reserved::run_mcp_clean;
     "direct_drv_stride" => dds_gen(), DdsCase, crate::direct_drv_stride::run_dds_clean;
     "timeout_nap_and_vfs_mode" => tnv_gen(), TnvCase, crate::timeout_nap_and_vfs_mode::run_tnv_clean;
@@ -4940,7 +4941,7 @@ fn run_axf_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
 }
 
 type SliceFn = fn(&[u64], u64) -> SliceReport;
-const SLICES: [(&str, SliceFn); 195] = [
+const SLICES: [(&str, SliceFn); 196] = [
     ("copy", run_copy),
     ("bank1", run_bank1),
     ("b1c", run_b1c_slice),
@@ -5136,6 +5137,7 @@ const SLICES: [(&str, SliceFn); 195] = [
     ("timeout_nap_and_vfs_mode", run_tnv_slice),
     ("find_wide_dirent_readdirw", run_fwd_slice),
     ("msh_cmd_pos_word_boundary", run_mcb_slice),
+    ("dirty_mem_process_contract", run_dmp_slice),
 ];
 
 /// Single source of truth for the registered slice count (A2-1398):
@@ -12150,6 +12152,52 @@ fn run_mcb_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
         None => false,
     };
     finish("msh_cmd_pos_word_boundary", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
+}
+
+
+fn run_dmp_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
+    let budget = profile().cases(per_seed);
+    let acc = Mutex::new(Acc::default());
+    let stored: Mutex<Vec<DmpCase>> = Mutex::new(Vec::new());
+    for &seed in seeds {
+        check(&config("campaign_dirty_mem_process_contract", seed, budget), dmp_gen(), |case: DmpCase| {
+            let mut a = acc.lock().unwrap();
+            a.run += 1;
+            if !case.in_support() { a.discarded += 1; return; }
+            for inp in &case.inputs {
+                a.coverage.insert(format!("dmp_k{}", inp.kind));
+                a.coverage.insert(format!("dmp_f{:02X}", inp.fill));
+                a.coverage.insert(format!("dmp_m{:02X}", inp.marker));
+            }
+            a.coverage.insert(format!("inputs_{}", len_bucket(case.inputs.len() as u64)));
+            match crate::dirty_mem_process_contract::run_dmp_clean(&case, false) {
+                Ok(r) => { if r.passed { a.passed += 1 } else { a.failed += 1 } }
+                Err(_) => a.failed += 1,
+            }
+            let mut s = stored.lock().unwrap();
+            if s.len() < STORE { s.push(case); }
+        });
+    }
+    let mut stored = stored.into_inner().unwrap();
+    stored.insert(0, crate::dirty_mem_process_contract::dmp_witness_case());
+    let modes = crate::dirty_mem_process_contract::DMP_MUTATIONS;
+    let mut kill = MutationKill { killed: false, signature: None, attempts: 0 };
+    'kill: for c in &stored {
+        for m in modes {
+            kill.attempts += 1;
+            if let Ok(r) = crate::dirty_mem_process_contract::run_dmp(c, m) {
+                if !r.passed { kill.killed = true; kill.signature = r.failure_signature.clone(); break 'kill; }
+            }
+        }
+    }
+    let replay = match stored.first() {
+        Some(c) => match (
+            crate::dirty_mem_process_contract::run_dmp(c, crate::dirty_mem_process_contract::DmpMut::Clean),
+            crate::dirty_mem_process_contract::run_dmp(c, crate::dirty_mem_process_contract::DmpMut::Clean),
+        ) { (Ok(x), Ok(y)) => replay_ok(&x, &y), _ => false },
+        None => false,
+    };
+    finish("dirty_mem_process_contract", seeds, per_seed, Instant::now(), acc.into_inner().unwrap(), Some(kill), replay, None)
 }
 
 fn run_lxr_slice(seeds: &[u64], per_seed: u64) -> SliceReport {
