@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pure-host loopback tests for tools/a2-9p2000.py (A2-2082)."""
 import os
+import socket
 import struct
 import sys
 import unittest
@@ -431,6 +432,66 @@ class TcpLoopbackTests(unittest.TestCase):
             p9.serve_tcp_loopback(p9.InMemoryServer(), host="8.8.8.8")
         with self.assertRaises(ValueError):
             p9.tcp_transport("203.0.113.1", 564)
+
+    def _raw_reply(self, sock):
+        hdr = p9._read_exact(sock, 4)
+        (size,) = struct.unpack("<I", hdr)
+        return p9.decode_message(hdr + p9._read_exact(sock, size - 4))
+
+    def test_tcp_fragmented_delivery(self):
+        # A reply must be reassembled however TCP segments the request:
+        # deliver Tversion one byte at a time.
+        srv = p9.InMemoryServer(); srv.add_file("f", b"x")
+        thread, port, stop = p9.serve_tcp_loopback(srv)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                raw = p9.encode_message("Tversion", p9.NOTAG,
+                                        msize=8192, version="9P2000")
+                for i in range(len(raw)):
+                    s.sendall(raw[i:i + 1])
+                m = self._raw_reply(s)
+                self.assertEqual(m.type_name, "Rversion")
+                self.assertEqual(m.fields["version"], "9P2000")
+        finally:
+            stop.set(); thread.join(timeout=5)
+
+    def test_tcp_coalesced_messages(self):
+        # Two messages in one sendall must yield two framed replies in order.
+        srv = p9.InMemoryServer(); srv.add_file("f", b"x")
+        thread, port, stop = p9.serve_tcp_loopback(srv)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(p9.encode_message("Tversion", p9.NOTAG,
+                                            msize=8192, version="9P2000")
+                          + p9.encode_message("Tattach", 3, fid=0,
+                                              uname="none", aname=""))
+                first = self._raw_reply(s)
+                second = self._raw_reply(s)
+                self.assertEqual(first.type_name, "Rversion")
+                self.assertEqual(second.type_name, "Rattach")
+                self.assertEqual(second.tag, 3)
+        finally:
+            stop.set(); thread.join(timeout=5)
+
+    def test_tcp_truncated_and_oversize_close_then_recover(self):
+        # EOF mid-header and an oversize size prefix close that connection
+        # without wedging the server for the next client.
+        srv = p9.InMemoryServer(); srv.add_file("f", b"alive")
+        thread, port, stop = p9.serve_tcp_loopback(srv)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(b"\x13\x00")  # partial size header, then EOF
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(struct.pack("<I", p9.MAX_MSG + 1))
+            transport = p9.tcp_transport("127.0.0.1", port)
+            try:
+                c = p9.LoopbackClient(transport=transport)
+                c.version(); c.attach(0); c.walk(0, 1, ["f"]); c.open(1)
+                self.assertEqual(c.read_all(1), b"alive")
+            finally:
+                transport.sock.close()
+        finally:
+            stop.set(); thread.join(timeout=5)
 
 
 if __name__ == "__main__":
