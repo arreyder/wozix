@@ -331,7 +331,7 @@ def mouse_abs_frame(buttons=0, x=0, y=0, wheel=0):
 
 
 def mouse_click_frames(button="left"):
-    if button not in MOUSE_BUTTONS:
+    if not isinstance(button, str) or button not in MOUSE_BUTTONS:
         raise ValueError(f"unknown mouse button: {button!r}")
     code = MOUSE_BUTTONS[button]
     return [mouse_rel_frame(code, 0, 0, 0), mouse_rel_frame(0, 0, 0, 0)]
