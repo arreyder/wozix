@@ -20,13 +20,18 @@ expect_rc() { # want desc cmd...
 T() { python3 "$TOOL" "$@"; }
 
 # deterministic Ed25519 keys from fixed seeds (PKCS#8 DER prefix + 32-byte seed)
-mkkey() { python3 - "$1" "$2" <<'EOF'
-import base64, hashlib, sys
+# PEM is emitted at runtime by openssl; no literal private-key block lives in source.
+mkkey() {
+  local der="$2.der"
+  python3 - "$1" "$der" <<'EOF'
+import hashlib, sys
 seed = hashlib.sha256(sys.argv[1].encode()).digest()
-der = bytes.fromhex("302e020100300506032b657004220420") + seed
-open(sys.argv[2], "w").write("-----BEGIN PRIVATE KEY-----\n" + base64.b64encode(der).decode() + "\n-----END PRIVATE KEY-----\n")
+open(sys.argv[2], "wb").write(bytes.fromhex("302e020100300506032b657004220420") + seed)
 EOF
-  openssl pkey -in "$2" -pubout -out "${2%.pem}.pub" 2>/dev/null; }
+  openssl pkey -inform DER -in "$der" -outform PEM -out "$2" || exit 1
+  rm -f "$der"
+  openssl pkey -in "$2" -pubout -out "${2%.pem}.pub" 2>/dev/null || exit 1
+}
 mkkey release-seed rel.pem
 mkkey attacker-seed evil.pem
 
