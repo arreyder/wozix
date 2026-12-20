@@ -311,4 +311,6 @@ echo "== host-scripts: wozix-update signed manifest tool (A2-2021) =="
 bash scripts/test-wozix-update.sh
 echo "== host-scripts: command option matrix (A2-2092) =="
 python3 -I -B scripts/test-command-option-matrix-host.py
+echo "== host-scripts: minimal strict TNFS host reference (A2-2170) =="
+python3 -I -B "$REPO_ROOT/tools/test-a2_tnfs.py"
 echo "host-scripts: ALL PASS"
