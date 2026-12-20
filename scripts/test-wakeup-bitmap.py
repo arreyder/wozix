@@ -33,7 +33,7 @@ LISTING = os.path.join(ROOT, "build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
 BUILD = os.path.dirname(KERNEL)
 OBJ = os.path.join(ROOT, "build/direct/obj")
 TC = os.path.join(ROOT, "toolchains/.install/cc65/bin")
-EMU = "~/wozix/tools/a2emu65"
+EMU = os.environ.get('A2EMU65', '~/wozix/tools/a2emu65')
 if not os.path.exists(EMU):
     EMU = "a2emu65"
 

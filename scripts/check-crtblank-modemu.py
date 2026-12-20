@@ -20,7 +20,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CL65 = os.path.join(ROOT, "toolchains/.install/cc65/bin/cl65")
-EMU = "~/wozix/tools/a2emu65"
+EMU = os.environ.get('A2EMU65', '~/wozix/tools/a2emu65')
 if not os.path.exists(EMU):
     EMU = shutil.which("a2emu65") or EMU
 
