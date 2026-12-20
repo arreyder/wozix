@@ -4,8 +4,11 @@ Status: **HOST reference + host CLI mode implemented** (`tools/a2cogs_slot6.py`,
 `tools/test-a2cogs_slot6.py`, `tools/a2flash.py --cogs`); A2-2250 adds the pure
 host W5500 SPI/register/socket/MACRAW model (`tools/a2w5500.py`,
 `tools/test-a2w5500.py`) and Slot-6 STATUS/CARDCFG config/probe helpers. Both
-host suites are wired into `scripts/test-trunk-ci.sh --host-only`. The 65C02
-guest shim is design-only and has not been run on hardware or in MAME. This
+host suites are wired into `scripts/test-trunk-ci.sh --host-only`. A2-2368 adds
+the guest side: A2BENCH's read-only Slot-6 probe reporting `CAP_COGS`, and the
+loadable `cogs6.bin` payload shim (`os/maux/a2pxe/cogs6.c`), exercised on a
+W65C02 card model by `scripts/test-cogs6.sh`. It has not been run on hardware
+or in MAME. This
 document corrects section 3 of
 [a2bench-12-fast-flash.md](a2bench-12-fast-flash.md): A2CoGS does **not** expose
 the W5500 as a UDP socket controller. The wire contract below is the card's
@@ -114,6 +117,19 @@ CoGS TCP stream, rather than inventing a UDP command the firmware does not have:
 
 ## 3. A2BENCH Slot-6 path and fallback
 
+Implemented by A2-2368 in the loadable-helper form this section anticipated: the
+resident part carries only the read-only probe (eight reads each of STATUS/ID/
+VERSION at slot 6's base `$C0E0`; it cost 61 B and the main soft-stack reservation
+in `bench.ld` gave up $50 so the resident assert holds with 22 B to spare). On a
+pass, `BR_INFO` sets capability bit 5 (`CAP_COGS`); the W5100 and SSC paths are
+byte-for-byte unchanged, so the fallback order is detection-first, transport
+unchanged. The CONNECT/SEND/DATA path is `cogs6.bin` (`cogs6.c` +
+`cogs6_payload.c`, linked at `$4000` like `a2nbd`, entered by `BC_CHAIN` kind 2):
+probe, resync, PING (NET cap required), CONNECT socket 0 to the netboot block's
+gateway (else `10.42.0.1`) on port 6504, then A2 frames over the TCP stream
+(PING/INFO subset; transport byte 3, slot byte 6). DATA events that land while a
+command waits for its ACK are stashed for the stream reader, never discarded.
+
 If/when the guest shim is implemented:
 
 - Probe Slot 6 first; if the probe and PING pass, select Slot-6 CoGS; otherwise
@@ -191,8 +207,8 @@ A2-2250 W5500 host files:
 - **Trusted:** the Technical Reference is the authority for card behaviour; the
   card and W5500 models are host test doubles, not silicon. A2-2037/A2-2046/
   A2-2069 host window/fail-closed results are not re-derived.
-- **Out of Scope:** the 65C02 CoGS guest shim and Slot-6 config/probe guest ABI
-  (not implemented; no guest/kernel/SDK bytes changed), A2BENCH Slot-6
-  implementation and `BR_INFO` bit 5 emission in guest code, A2BENCH/a2flash
-  hardware or MAME boots, RP2350/Wi-Fi streaming, W5500 hardwired-socket
-  firmware emulation, and flashing.
+- **Out of Scope:** (superseded in part by A2-2368: the guest shim, the probe and
+  the `BR_INFO` bit 5 emission now exist as above; still open) Slot-6 config/probe
+  guest ABI beyond presence, the full A2BENCH command set over CoGS (the payload
+  answers PING/INFO only), A2BENCH/a2flash hardware or MAME boots, RP2350/Wi-Fi
+  streaming, W5500 hardwired-socket firmware emulation, and flashing.
