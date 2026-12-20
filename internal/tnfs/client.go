@@ -95,8 +95,12 @@ func (c *Client) do(cmd byte, body []byte) ([]byte, error) {
 			if n < 5 || buf[2] != c.seq || buf[3] != cmd {
 				continue // stale or foreign datagram
 			}
+			respID := binary.LittleEndian.Uint16(buf)
+			if cmd != cmdMount && respID != c.id {
+				continue // wrong session id
+			}
 			if cmd == cmdMount {
-				c.id = binary.LittleEndian.Uint16(buf)
+				c.id = respID
 			}
 			if buf[4] != statusOK {
 				return nil, &Error{Cmd: cmd, Status: buf[4]}
@@ -152,7 +156,7 @@ func (c *Client) ReadDir(path string) ([]string, error) {
 		return nil, err
 	}
 	if len(resp) < 1 {
-		return nil, errors.New("tnfs open-dir: short response")
+		return nil, errors.New("tnfs opendir: short response")
 	}
 	h := resp[0]
 	defer c.do(cmdCloseDir, []byte{h})
@@ -165,6 +169,9 @@ func (c *Client) ReadDir(path string) ([]string, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if len(resp) == 0 {
+			return nil, errors.New("tnfs readdir: short response")
 		}
 		names = append(names, string(bytes.TrimRight(resp, "\x00")))
 	}

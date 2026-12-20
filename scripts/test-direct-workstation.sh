@@ -181,6 +181,14 @@ stage_ksock() {
             --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" \
             --out "$W/idle-a2-2430-u$u"
     done
+    # A2-2444: telnet session matrix -- client FIN / server exit + re-arm,
+    # typeahead burst (EAGAIN/short-write), ^C, timeout(1) + cold key after
+    # 30 s quiet, keystroke latency under a console busy loop.  signal is a
+    # known defect (^C over the telnet PTY does not interrupt the foreground
+    # job; console ^C does): XFAIL, and XPASS fails loud once it is fixed.
+    timeout 900 python3 -I -B scripts/check-a2-2444-session-matrix.py --sim "$W/sim" \
+        --sp "$W/sp.bin" --image "$W/ws.hdv" --xfail signal \
+        --out "$W/session-a2-2444" --json "$W/session-a2-2444.json"
 }
 
 stage_httpd() {

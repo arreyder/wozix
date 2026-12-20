@@ -1,4 +1,4 @@
-# Host-side FujiNet TNFS 1.3 client (A2-2210, extended A2-2245/A2-2276/A2-2330/A2-2334)
+# Host-side FujiNet TNFS 1.3 client (A2-2210, extended A2-2245/A2-2276/A2-2330/A2-2334/A2-2387/A2-2453)
 
 Status: **HOST client, CLI, tests and design only**. No guest, kernel, SDK,
 VFS, syscall, ABI, card, firmware, MAME, Docker or hardware change.
@@ -32,6 +32,19 @@ and caps `read_all` at `MAX_READ_BYTES = 1 MiB`, directory listings at
 socket opens. `tools/test-fujinet-tnfsd-host.py` is a new pure-HOST suite
 for these bounds and legacy/mock protocol paths, wired into
 `scripts/test-trunk-ci.sh --host-only`.
+
+A2-2453 fills the Go host-client protocol test gap without adding a second
+wire implementation: `internal/tnfs/client_protocol_test.go` drives
+`internal/tnfs.Client` against an in-process scripted UDP responder and pins
+MOUNT/UMOUNT/OPEN/READ/CLOSE/OPENDIR/READDIR/CLOSEDIR wire bytes, session-id
+and sequence filtering, retry identity/exhaustion, status errors and
+short/truncated reply cleanup. The same coverage made `internal/tnfs/client.go`
+reject wrong-session replies and short OPEN/OPENDIR/READDIR payloads instead
+of panicking or looping. `internal/fujinet/fujinet_protocol_test.go` adds
+`httptest` protocol tests for host-slot bounds/response validation, mount
+read/write query modes and escaping, eject, firmware `<li>` error-page parsing,
+HTTP status, canceled context and transport errors. Both Go packages are now
+run by `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
 
 ## 1. Trunk-first relation to existing TNFS work
 
@@ -331,6 +344,8 @@ verification. It uses `tempfile.TemporaryDirectory` prefixes
   extended client/oracle suites; no guest bytes changed.
 - **Tested (HOST commands):** `python3 -I -B -W error::ResourceWarning
   tools/test-a2_tnfs_client.py` (23 tests, repeated deterministic runs),
+  `go test -count=1 ./internal/tnfs ./internal/fujinet` (A2-2453 scripted
+  UDP + httptest protocol suites; also wired into both host gates),
   `python3 -I -B tools/test-a2_tnfs_oracle.py`,
   `python3 -I -B tools/test-tnfs-protocol-ops.py`,
   `python3 -I -B tools/test-a2_tnfs.py`,
