@@ -1,0 +1,2773 @@
+{
+  "bad": [
+    {
+      "description": "client requests protocol major 2 -> EPROTO with server version payload and conn_id 0",
+      "name": "bad-mount-version-eproto",
+      "setup": {
+        "files": []
+      },
+      "steps": [
+        {
+          "expect_hex": "000000001b0301",
+          "expect_status": "EPROTO",
+          "request_hex": "0000000000022f000000"
+        }
+      ]
+    },
+    {
+      "description": "wrong credentials -> EACCES, conn_id 0, version payload",
+      "name": "bad-mount-credentials-eacces",
+      "server_opts": {
+        "credentials": {
+          "alice": "secret"
+        }
+      },
+      "setup": {
+        "files": []
+      },
+      "steps": [
+        {
+          "expect_hex": "00000000090301",
+          "expect_status": "EACCES",
+          "request_hex": "0000000002012f00616c6963650077726f6e6700"
+        }
+      ]
+    },
+    {
+      "description": "unterminated MOUNT cstring is a codec error (server drops datagram in UDP mode)",
+      "name": "bad-mount-missing-nul",
+      "setup": {
+        "files": []
+      },
+      "steps": [
+        {
+          "expect_codec_error": "unterminated mountpoint",
+          "request_hex": "0000000002012f"
+        }
+      ]
+    },
+    {
+      "description": "non-MOUNT datagram with unknown connection id -> EBADSESSION 0xFF",
+      "name": "bad-unknown-session-ebadsession",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "63000129ff",
+          "expect_status": "EBADSESSION",
+          "request_hex": "63000129010000002f48454c4c4f2e54585400"
+        }
+      ]
+    },
+    {
+      "description": "unknown command id -> ENOSYS 0x16",
+      "name": "bad-unknown-command-enosys",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100017f16",
+          "expect_status": "ENOSYS",
+          "request_hex": "0100017f"
+        }
+      ]
+    },
+    {
+      "description": "OPEN missing file without O_CREAT -> ENOENT 0x02",
+      "name": "bad-open-missing-enoent",
+      "setup": {
+        "files": []
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100012902",
+          "expect_status": "ENOENT",
+          "request_hex": "01000129010000002f4e4f50452e54585400"
+        }
+      ]
+    },
+    {
+      "description": "OPEN O_CREAT|O_EXCL on existing file -> EEXIST 0x0B",
+      "name": "bad-open-exclusive-eexist",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001290b",
+          "expect_status": "EEXIST",
+          "request_hex": "010001290205a4012f48454c4c4f2e54585400"
+        }
+      ]
+    },
+    {
+      "description": "OPEN O_WRONLY on mode 0444 file -> EACCES 0x09",
+      "name": "bad-open-readonly-write-eacces",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100012909",
+          "expect_status": "EACCES",
+          "request_hex": "01000129020000002f524f2e54585400"
+        }
+      ]
+    },
+    {
+      "description": "OPEN directory -> EISDIR 0x0D",
+      "name": "bad-open-directory-eisdir",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001290d",
+          "expect_status": "EISDIR",
+          "request_hex": "01000129010000002f44495200"
+        }
+      ]
+    },
+    {
+      "description": "OPEN invalid access mode / unknown flag bits / write-only flag with O_RDONLY -> EINVAL 0x0E",
+      "name": "bad-open-invalid-flags-einvalid",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001290e",
+          "expect_status": "EINVAL",
+          "request_hex": "01000129000000002f48454c4c4f2e54585400"
+        },
+        {
+          "expect_hex": "010002290e",
+          "expect_status": "EINVAL",
+          "request_hex": "01000229ffff00002f48454c4c4f2e54585400"
+        },
+        {
+          "expect_hex": "010003290e",
+          "expect_status": "EINVAL",
+          "request_hex": "01000329010200002f48454c4c4f2e54585400"
+        }
+      ]
+    },
+    {
+      "description": "OPEN payload with extra trailing byte -> strict codec error",
+      "name": "bad-open-trailing-bytes",
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_codec_error": "trailing bytes",
+          "request_hex": "01000129010000002f48454c4c4f2e545854005a"
+        }
+      ]
+    },
+    {
+      "description": "READ unopened fd -> EBADFD 0x1C",
+      "name": "bad-read-bad-fd-ebadfd",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001211c",
+          "expect_status": "EBADFD",
+          "request_hex": "01000121070400"
+        }
+      ]
+    },
+    {
+      "description": "READ after CLOSE -> EBADFD 0x1C",
+      "name": "bad-read-closed-fd-ebadfd",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001290000",
+          "expect_status": "OK",
+          "request_hex": "01000129010000002f48454c4c4f2e54585400"
+        },
+        {
+          "expect_hex": "0100022300",
+          "expect_status": "OK",
+          "request_hex": "0100022300"
+        },
+        {
+          "expect_hex": "010003211c",
+          "expect_status": "EBADFD",
+          "request_hex": "01000321000400"
+        }
+      ]
+    },
+    {
+      "description": "READ on O_WRONLY fd -> EBADF 0x06",
+      "name": "bad-read-writeonly-ebadf",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001290000",
+          "expect_status": "OK",
+          "request_hex": "01000129020000002f48454c4c4f2e54585400"
+        },
+        {
+          "expect_hex": "0100022106",
+          "expect_status": "EBADF",
+          "request_hex": "01000221000400"
+        }
+      ]
+    },
+    {
+      "description": "WRITE on O_RDONLY fd -> EBADF 0x06",
+      "name": "bad-write-readonly-ebadf",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001290000",
+          "expect_status": "OK",
+          "request_hex": "01000129010000002f48454c4c4f2e54585400"
+        },
+        {
+          "expect_hex": "0100022206",
+          "expect_status": "EBADF",
+          "request_hex": "0100022200010078"
+        }
+      ]
+    },
+    {
+      "description": "CLOSE unknown fd -> EBADFD 0x1C",
+      "name": "bad-close-bad-fd-ebadfd",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001231c",
+          "expect_status": "EBADFD",
+          "request_hex": "0100012305"
+        }
+      ]
+    },
+    {
+      "description": "OPENDIR on a file -> ENOTDIR 0x0C",
+      "name": "bad-opendir-file-enotdir",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001100c",
+          "expect_status": "ENOTDIR",
+          "request_hex": "010001102f48454c4c4f2e54585400"
+        }
+      ]
+    },
+    {
+      "description": "READDIR bad dir handle -> EBADF 0x06",
+      "name": "bad-readdir-bad-handle-ebadf",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100011106",
+          "expect_status": "EBADF",
+          "request_hex": "0100011105"
+        }
+      ]
+    },
+    {
+      "description": "READDIRX on a plain OPENDIR handle -> EINVAL 0x0E",
+      "name": "bad-readdirx-plain-handle-einvalid",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001100000",
+          "expect_status": "OK",
+          "request_hex": "010001102f44495200"
+        },
+        {
+          "expect_hex": "010002180e",
+          "expect_status": "EINVAL",
+          "request_hex": "010002180000"
+        }
+      ]
+    },
+    {
+      "description": "READDIRX invalid handle -> EBADF 0x06",
+      "name": "bad-readdirx-bad-handle-ebadf",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100011806",
+          "expect_status": "EBADF",
+          "request_hex": "010001180500"
+        }
+      ]
+    },
+    {
+      "description": "OPENDIRX unknown diropt/dirsort/unsupported TRAVERSE -> EINVAL 0x0E",
+      "name": "bad-opendirx-options-einvalid",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001170e",
+          "expect_status": "EINVAL",
+          "request_hex": "0100011740000000002f44495200"
+        },
+        {
+          "expect_hex": "010002170e",
+          "expect_status": "EINVAL",
+          "request_hex": "0100021700400000002f44495200"
+        },
+        {
+          "expect_hex": "010003170e",
+          "expect_status": "EINVAL",
+          "request_hex": "0100031710000000002f44495200"
+        }
+      ]
+    },
+    {
+      "description": "STAT missing path -> ENOENT 0x02",
+      "name": "bad-stat-missing-enoent",
+      "setup": {
+        "files": []
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100012402",
+          "expect_status": "ENOENT",
+          "request_hex": "010001242f4e4f50452e54585400"
+        }
+      ]
+    },
+    {
+      "description": "STAT payload with trailing byte -> strict codec error",
+      "name": "bad-stat-trailing-bytes",
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_codec_error": "trailing bytes",
+          "request_hex": "010001242f48454c4c4f2e545854005a"
+        }
+      ]
+    },
+    {
+      "description": "UMOUNT datagram with payload -> strict codec error",
+      "name": "bad-umount-with-payload",
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_codec_error": "UMOUNT takes no payload",
+          "request_hex": "0100010100"
+        }
+      ]
+    },
+    {
+      "description": "3-byte datagram shorter than 4-byte TNFS header -> codec error",
+      "name": "bad-header-truncated",
+      "steps": [
+        {
+          "expect_codec_error": "truncated request",
+          "request_hex": "000000"
+        }
+      ]
+    },
+    {
+      "description": "533-byte datagram exceeds MAX_MESSAGE_BYTES 532 -> codec error",
+      "name": "bad-request-oversize",
+      "steps": [
+        {
+          "expect_codec_error": "request too large",
+          "request_hex": "0000000041414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+        }
+      ]
+    },
+    {
+      "description": "READ payload shorter than fd+count -> codec error",
+      "name": "bad-read-payload-truncated",
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_codec_error": "truncated",
+          "request_hex": "010001210000"
+        }
+      ]
+    }
+  ],
+  "description": "Deterministic known-good/known-bad TNFS 1.3 vectors for tools/a2_tnfs_oracle.py (A2-2186); every step freezes exact request/response hex bytes and status.",
+  "good": [
+    {
+      "description": "MOUNT header conn_id 0 + version 1.2 + empty user/pass; reply version 1.3 and retry 1000 ms; UMOUNT releases session",
+      "name": "mount-anonymous-v12-umount",
+      "setup": {
+        "files": []
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100010100",
+          "expect_status": "OK",
+          "request_hex": "01000101"
+        }
+      ]
+    },
+    {
+      "description": "MOUNT credentials and non-root mountpoint option; STAT resolves inside mounted /DIR; retry_ms 250 option",
+      "name": "mount-auth-v13-subdir-options",
+      "server_opts": {
+        "credentials": {
+          "alice": "secret"
+        },
+        "min_retry_ms": 250
+      },
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301fa00",
+          "expect_status": "OK",
+          "request_hex": "0000000003012f44495200616c6963650073656372657400"
+        },
+        {
+          "expect_hex": "0100012400a4810000000005000000c8f15365c8f15365c8f15365",
+          "expect_status": "OK",
+          "request_hex": "010001242f412e54585400"
+        },
+        {
+          "expect_hex": "0100020100",
+          "expect_status": "OK",
+          "request_hex": "01000201"
+        }
+      ]
+    },
+    {
+      "description": "OPEN O_RDONLY flags/mode; READ count 5 -> payload len+data; rest; EOF status 0x21; CLOSE; UMOUNT",
+      "name": "open-read-partial-eof-close",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001290000",
+          "expect_status": "OK",
+          "request_hex": "01000129010000002f48454c4c4f2e54585400"
+        },
+        {
+          "expect_hex": "0100022100050068656c6c6f",
+          "expect_status": "OK",
+          "request_hex": "01000221000500"
+        },
+        {
+          "expect_hex": "0100032100060020746e66730a",
+          "expect_status": "OK",
+          "request_hex": "01000321006400"
+        },
+        {
+          "expect_hex": "0100042121",
+          "expect_status": "EOF",
+          "request_hex": "01000421006400"
+        },
+        {
+          "expect_hex": "0100052300",
+          "expect_status": "OK",
+          "request_hex": "0100052300"
+        },
+        {
+          "expect_hex": "0100060100",
+          "expect_status": "OK",
+          "request_hex": "01000601"
+        }
+      ]
+    },
+    {
+      "description": "OPEN option matrix: O_CREAT/O_TRUNC/O_WRONLY create+write, O_APPEND, O_EXCL EEXIST, mode write/read checks, invalid flags/access/TRUNC with read-only, EISDIR",
+      "name": "open-write-options-coverage",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001290000",
+          "expect_status": "OK",
+          "request_hex": "010001290203a0012f4e45572e54585400"
+        },
+        {
+          "expect_hex": "01000222000300",
+          "expect_status": "OK",
+          "request_hex": "01000222000300616263"
+        },
+        {
+          "expect_hex": "01000322000300",
+          "expect_status": "OK",
+          "request_hex": "01000322000300646566"
+        },
+        {
+          "expect_hex": "0100042300",
+          "expect_status": "OK",
+          "request_hex": "0100042300"
+        },
+        {
+          "expect_hex": "010005290000",
+          "expect_status": "OK",
+          "request_hex": "01000529010000002f4e45572e54585400"
+        },
+        {
+          "expect_hex": "01000621000600616263646566",
+          "expect_status": "OK",
+          "request_hex": "01000621001000"
+        },
+        {
+          "expect_hex": "0100072300",
+          "expect_status": "OK",
+          "request_hex": "0100072300"
+        },
+        {
+          "expect_hex": "010008290000",
+          "expect_status": "OK",
+          "request_hex": "010008290a0000002f4e45572e54585400"
+        },
+        {
+          "expect_hex": "01000922000300",
+          "expect_status": "OK",
+          "request_hex": "0100092200030058595a"
+        },
+        {
+          "expect_hex": "01000a2300",
+          "expect_status": "OK",
+          "request_hex": "01000a2300"
+        },
+        {
+          "expect_hex": "01000b290000",
+          "expect_status": "OK",
+          "request_hex": "01000b29010000002f4e45572e54585400"
+        },
+        {
+          "expect_hex": "01000c2100090061626364656658595a",
+          "expect_status": "OK",
+          "request_hex": "01000c21001000"
+        },
+        {
+          "expect_hex": "01000d2300",
+          "expect_status": "OK",
+          "request_hex": "01000d2300"
+        },
+        {
+          "expect_hex": "01000e290b",
+          "expect_status": "EEXIST",
+          "request_hex": "01000e290205a4012f4e45572e54585400"
+        },
+        {
+          "expect_hex": "01000f2909",
+          "expect_status": "EACCES",
+          "request_hex": "01000f29020000002f524f2e54585400"
+        },
+        {
+          "expect_hex": "0100102902",
+          "expect_status": "ENOENT",
+          "request_hex": "01001029010000002f4e4f50452e54585400"
+        },
+        {
+          "expect_hex": "010011290e",
+          "expect_status": "EINVAL",
+          "request_hex": "01001129010200002f415050454e442e54585400"
+        },
+        {
+          "expect_hex": "010012290e",
+          "expect_status": "EINVAL",
+          "request_hex": "01001229000000002f48454c4c4f2e54585400"
+        },
+        {
+          "expect_hex": "010013290d",
+          "expect_status": "EISDIR",
+          "request_hex": "01001329010000002f44495200"
+        },
+        {
+          "expect_hex": "0100140100",
+          "expect_status": "OK",
+          "request_hex": "01001401"
+        }
+      ]
+    },
+    {
+      "description": "STAT fixed 22-byte mode/uid/gid/size/atime/mtime/ctime; directory mode S_IFDIR; missing ENOENT",
+      "name": "stat-file-dir-empty-missing",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100012400a481000000000b00000001f1536501f1536501f15365",
+          "expect_status": "OK",
+          "request_hex": "010001242f48454c4c4f2e54585400"
+        },
+        {
+          "expect_hex": "0100022400ed41000000000000000000f1536500f1536500f15365",
+          "expect_status": "OK",
+          "request_hex": "010002242f00"
+        },
+        {
+          "expect_hex": "0100032400a481000000000000000046f1536546f1536546f15365",
+          "expect_status": "OK",
+          "request_hex": "010003242f454d5054592e54585400"
+        },
+        {
+          "expect_hex": "0100042402",
+          "expect_status": "ENOENT",
+          "request_hex": "010004242f4e4f50452e54585400"
+        },
+        {
+          "expect_hex": "0100050100",
+          "expect_status": "OK",
+          "request_hex": "01000501"
+        }
+      ]
+    },
+    {
+      "description": "OPENDIR/READDIR returns ., .., dotfiles and children in oracle raw order, then EOF 0x21, CLOSEDIR",
+      "name": "readdir-plain-dot-hidden-eof",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "010001100000",
+          "expect_status": "OK",
+          "request_hex": "010001102f44495200"
+        },
+        {
+          "expect_hex": "01000211002e00",
+          "expect_status": "OK",
+          "request_hex": "0100021100"
+        },
+        {
+          "expect_hex": "01000311002e2e00",
+          "expect_status": "OK",
+          "request_hex": "0100031100"
+        },
+        {
+          "expect_hex": "01000411002e48494444454e00",
+          "expect_status": "OK",
+          "request_hex": "0100041100"
+        },
+        {
+          "expect_hex": "0100051100412e54585400",
+          "expect_status": "OK",
+          "request_hex": "0100051100"
+        },
+        {
+          "expect_hex": "0100061100422e54585400",
+          "expect_status": "OK",
+          "request_hex": "0100061100"
+        },
+        {
+          "expect_hex": "0100071100432e42494e00",
+          "expect_status": "OK",
+          "request_hex": "0100071100"
+        },
+        {
+          "expect_hex": "010008110053554200",
+          "expect_status": "OK",
+          "request_hex": "0100081100"
+        },
+        {
+          "expect_hex": "0100091121",
+          "expect_status": "EOF",
+          "request_hex": "0100091100"
+        },
+        {
+          "expect_hex": "01000a1200",
+          "expect_status": "OK",
+          "request_hex": "01000a1200"
+        },
+        {
+          "expect_hex": "01000b0100",
+          "expect_status": "OK",
+          "request_hex": "01000b01"
+        }
+      ]
+    },
+    {
+      "description": "OPENDIRX default filtering (skip special/hidden; wildcard *.TXT applies to files, dir SUB kept), default dirs-first sort; READDIRX count=1 batches with dirpos/EOF flag then EOF",
+      "name": "opendirx-wildcard-pagination",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100011700000300",
+          "expect_status": "OK",
+          "request_hex": "01000117000000002a2e545854002f44495200"
+        },
+        {
+          "expect_hex": "010002180001000000010000000064f1536564f1536553554200",
+          "expect_status": "OK",
+          "request_hex": "010002180001"
+        },
+        {
+          "expect_hex": "0100031800010001000005000000c8f15365c8f15365412e54585400",
+          "expect_status": "OK",
+          "request_hex": "010003180001"
+        },
+        {
+          "expect_hex": "010004180001010200000600000096f1536596f15365422e54585400",
+          "expect_status": "OK",
+          "request_hex": "010004180001"
+        },
+        {
+          "expect_hex": "0100051821",
+          "expect_status": "EOF",
+          "request_hex": "010005180001"
+        },
+        {
+          "expect_hex": "0100061200",
+          "expect_status": "OK",
+          "request_hex": "0100061200"
+        },
+        {
+          "expect_hex": "0100070100",
+          "expect_status": "OK",
+          "request_hex": "01000701"
+        }
+      ]
+    },
+    {
+      "description": "OPENDIRX option coverage: NO_SKIPHIDDEN/NO_SKIPSPECIAL/NO_FOLDERSFIRST + SIZE/DESCENDING mixed sort; DIR_PATTERN wildcard; DIRSORT_NONE + max_results=2 cap",
+      "name": "opendirx-options-matrix",
+      "setup": {
+        "clock": 1700000000,
+        "dirs": [
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR"
+          },
+          {
+            "ctime": 1700000100,
+            "mode": "755",
+            "mtime": 1700000100,
+            "path": "/DIR/SUB"
+          }
+        ],
+        "files": [
+          {
+            "ctime": 1700000001,
+            "data": "hello tnfs\n",
+            "mode": "644",
+            "mtime": 1700000001,
+            "path": "/HELLO.TXT"
+          },
+          {
+            "ctime": 1700000200,
+            "data": "alpha",
+            "mode": "644",
+            "mtime": 1700000200,
+            "path": "/DIR/A.TXT"
+          },
+          {
+            "ctime": 1700000150,
+            "data": "bravo!",
+            "mode": "644",
+            "mtime": 1700000150,
+            "path": "/DIR/B.TXT"
+          },
+          {
+            "ctime": 1700000180,
+            "data": "0123456789",
+            "mode": "600",
+            "mtime": 1700000180,
+            "path": "/DIR/C.BIN"
+          },
+          {
+            "ctime": 1700000130,
+            "data": "h",
+            "mode": "644",
+            "mtime": 1700000130,
+            "path": "/DIR/.HIDDEN"
+          },
+          {
+            "ctime": 1700000190,
+            "data": "deep",
+            "mode": "644",
+            "mtime": 1700000190,
+            "path": "/DIR/SUB/DEEP.TXT"
+          },
+          {
+            "ctime": 1700000050,
+            "data": "readonly",
+            "mode": "444",
+            "mtime": 1700000050,
+            "path": "/RO.TXT"
+          },
+          {
+            "ctime": 1700000060,
+            "data": "base",
+            "mode": "644",
+            "mtime": 1700000060,
+            "path": "/APPEND.TXT"
+          },
+          {
+            "ctime": 1700000070,
+            "data": "",
+            "mode": "644",
+            "mtime": 1700000070,
+            "path": "/EMPTY.TXT"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect_hex": "01000000000301e803",
+          "expect_status": "OK",
+          "request_hex": "0000000002012f000000"
+        },
+        {
+          "expect_hex": "0100011700000700",
+          "expect_status": "OK",
+          "request_hex": "01000117071400002a002f44495200"
+        },
+        {
+          "expect_hex": "010002180007010000000a000000b4f15365b4f15365432e42494e00000600000096f1536596f15365422e545854000005000000c8f15365c8f15365412e54585400020100000082f1536582f153652e48494444454e00010000000064f1536564f1536553554200070000000000f1536500f153652e2e00070000000064f1536564f153652e00",
+          "expect_status": "OK",
+          "request_hex": "010002180000"
+        },
+        {
+          "expect_hex": "0100031821",
+          "expect_status": "EOF",
+          "request_hex": "010003180000"
+        },
+        {
+          "expect_hex": "0100041200",
+          "expect_status": "OK",
+          "request_hex": "0100041200"
+        },
+        {
+          "expect_hex": "0100051700000100",
+          "expect_status": "OK",
+          "request_hex": "0100051708000000532a002f44495200"
+        },
+        {
+          "expect_hex": "010006180001010000010000000064f1536564f1536553554200",
+          "expect_status": "OK",
+          "request_hex": "010006180000"
+        },
+        {
+          "expect_hex": "0100071200",
+          "expect_status": "OK",
+          "request_hex": "0100071200"
+        },
+        {
+          "expect_hex": "0100081700000200",
+          "expect_status": "OK",
+          "request_hex": "0100081700010200002f44495200"
+        },
+        {
+          "expect_hex": "0100091800020100000005000000c8f15365c8f15365412e54585400000600000096f1536596f15365422e54585400",
+          "expect_status": "OK",
+          "request_hex": "010009180000"
+        },
+        {
+          "expect_hex": "01000a1200",
+          "expect_status": "OK",
+          "request_hex": "01000a1200"
+        },
+        {
+          "expect_hex": "01000b0100",
+          "expect_status": "OK",
+          "request_hex": "01000b01"
+        }
+      ]
+    }
+  ],
+  "max_message_bytes": 532,
+  "oracle_schema": "a2-tnfs-oracle-v1",
+  "protocol_version": [
+    1,
+    3
+  ],
+  "schema": "a2-tnfs-vectors-v1"
+}

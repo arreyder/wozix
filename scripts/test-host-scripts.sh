@@ -321,6 +321,8 @@ echo "== host-scripts: command option matrix (A2-2092) =="
 python3 -I -B scripts/test-command-option-matrix-host.py
 echo "== host-scripts: minimal strict TNFS host reference (A2-2170) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2_tnfs.py"
+echo "== host-scripts: TNFS 1.3 UDP oracle + vectors (A2-2186) =="
+python3 -I -B "$REPO_ROOT/tools/test-a2_tnfs_oracle.py"
 echo "== host-scripts: minimal strict 9P2000 host reference (A2-2166) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2_9p.py"
 echo "host-scripts: ALL PASS"
