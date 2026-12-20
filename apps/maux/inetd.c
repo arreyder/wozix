@@ -169,6 +169,18 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
  * TERM) can hold the listener down. */
 #define INETD_GRACE_TICKS 2             /* ~1/30 s to leave by itself */
 #define INETD_REAP_TICKS 30             /* ~1/2 s before SIGKILL */
+
+/* A2-2215: the idle listener loop and the per-session relay both slept one
+ * tick (1/60 s) and then re-polled their chip socket; every wake re-enters
+ * SYS_POLL/net_poll and costs ~3.5k guest cycles.  Measured on the direct
+ * workstation card (sim, 163 s at the prompt): 28,575 SYS_POLL entries
+ * (~175/s), 99.95% of them finding nothing ready, ~61% of all guest cycles;
+ * the same loop starved the real A2FPGA/W5100 bench to 96% us.  A W5100
+ * listener has no IRQ wake in this driver, so keep polling -- but at the
+ * service's real accept/relay latency instead of every tick.  The PTY side
+ * of a session stays event-driven; only the chip check is periodic. */
+#define INETD_LISTEN_POLL_TICKS 12      /* idle listener: 200 ms */
+#define INETD_SESSION_POLL_TICKS 6      /* in-session chip check: 100 ms */
 static void child_terminate(pid_t pid)
 {
     unsigned long start = (unsigned long)clock();
@@ -426,7 +438,7 @@ spawned:
         }
 
         /* child -> client: block up to ~1 tick for child output */
-        tick = (unsigned long)clock() + 1UL;
+        tick = (unsigned long)clock() + INETD_SESSION_POLL_TICKS;
         {
             int pr = maux_poll(MAUX_POLL_FD(rd_fd), tick);
             if (pr < 0 && errno == EINTR) {
@@ -436,6 +448,14 @@ spawned:
                 int n = read(rd_fd, buf, sizeof buf);
                 if (n == 0)
                     break;                  /* child closed stdout: end */
+                if (n < 0) {
+                    /* A2-2215: a readiness race can leave EAGAIN here; a
+                     * negative length must never widen into the relay's
+                     * unsigned length.  Retry transient, end on hard. */
+                    if (errno == EAGAIN || errno == EINTR)
+                        continue;
+                    break;
+                }
                 if (!telnet) {
                     /* A2-1083: td_escape is the identity -- one write. */
                     if (net_write_all(buf, (unsigned)n) == 0)
@@ -620,7 +640,7 @@ int main(int argc, char *argv[])
             }
         }
         if (!served)
-            maux_poll(0, (unsigned long)clock() + 1UL);
+            maux_poll(0, (unsigned long)clock() + INETD_LISTEN_POLL_TICKS);
     }
 done:
     for (i = 0; i < cfg.n; ++i)
