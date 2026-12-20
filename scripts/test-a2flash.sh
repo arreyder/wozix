@@ -8,6 +8,7 @@
 #      scripts/test-a2flash.py: the host tool against a scripted Apple
 #      scripts/test-a2flash-fast.py (A2-2037): pipelined windows and --no-crc, byte-identical
 #      images, loss recovery, the window fallback, and a measured round-trip cut
+#      tools/test-a2cogs_slot6.py (A2-2201): Slot-6 CoGS/W5500 design host tests and --cogs TCP mode
 #   3. scripts/check-a2flash.py: a2pxe.po, a2bench.bin, a2flash.py --launch, to the sim's unit 2
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,6 +37,7 @@ cc "${CFLAGS[@]}" -Wall -Wextra -Wno-maybe-uninitialized -o "$W/a2flash_test" os
 "$W/a2flash_test" build/a2flash/a2flash.bin
 python3 -I -B scripts/test-a2flash.py
 python3 -I -B scripts/test-a2flash-fast.py
+python3 -I -B tools/test-a2cogs_slot6.py
 
 echo "== a2flash: a2pxe -> a2bench -> a2flash -> the SmartPort card's unit 2 =="
 cc "${CFLAGS[@]}" -o "$W/sim" os/maux/a2boot/test/sim.c "$VR/vrEmu6502.c"

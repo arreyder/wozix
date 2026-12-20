@@ -17,10 +17,14 @@ CRC-checked. A window that stops making progress -- silence, or nothing but CRC 
 gives up after --retries consecutive rounds (exit 3) instead of resending forever. --stats adds
 one summary line (datagrams sent/resent, round-trip waits, window, CRC mode) at the end.
 
-Exit: 0 written, 1 refused or failed, 2 usage, 3 no answer."""
+Exit: 0 written, 1 refused or failed, 2 usage, 3 no answer.
+
+--cogs is the Slot-6 A2CoGS host side: listen on TCP --bind:--port for the card's AF byte
+stream (A2CoGS CONNECT/SEND/DATA; see docs/architecture/a2cogs-slot6-transport.md)."""
 import argparse
 import binascii
 import os
+import select
 import socket
 import struct
 import sys
@@ -31,6 +35,7 @@ PORT = 6504
 ENTRY = 0x4003
 LOAD = 0x4000
 PACKET = 1024
+MAX_FRAME_BODY = 2048
 FL_UNIT1, FL_NOCRC = 1, 2
 ERRORS = {1: 'bad request', 2: 'unit refused', 3: 'no such unit', 4: 'the image does not fit the unit',
           5: 'a block would not write', 6: 'out of sequence', 7: 'CRC', 8: 'the unit is write protected',
@@ -60,6 +65,51 @@ def parse(datagram):
             binascii.crc_hqx(datagram[:-2], 0xFFFF) != struct.unpack_from('<H', datagram, len(datagram) - 2)[0]:
         return None
     return chr(datagram[2]), seq, datagram[8:-2]
+
+
+class AfStream:
+    """AF frames over a byte stream (A2-2037 frames, Slot-6 CoGS TCP transport).
+
+    A TCP stream has no datagram boundaries: one recv can carry half a frame or
+    several frames.  The AF header's length and CRC-16 make a frame self-delimiting,
+    so the host scans for 'AF', waits for the advertised body plus trailer, and
+    keeps the rest for the next call.  Garbage between frames is skipped one byte
+    at a time; a frame that fails the CRC is treated as garbage and rescanned.
+    """
+
+    def __init__(self, limit=MAX_FRAME_BODY):
+        self.limit = limit
+        self.buf = bytearray()
+
+    def feed(self, data):
+        self.buf.extend(data)
+        out = []
+        while True:
+            i = self.buf.find(b'AF')
+            if i < 0:
+                if self.buf and self.buf[-1] == ord('A'):
+                    self.buf[:] = self.buf[-1:]
+                else:
+                    self.buf.clear()
+                break
+            if i:
+                del self.buf[:i]
+            if len(self.buf) < 8:
+                break
+            _seq, length = struct.unpack_from('<HH', self.buf, 4)
+            if length > self.limit:
+                del self.buf[:1]
+                continue
+            total = length + 10
+            if len(self.buf) < total:
+                break
+            got = parse(bytes(self.buf[:total]))
+            if got is None:
+                del self.buf[:1]
+                continue
+            del self.buf[:total]
+            out.append(got)
+        return out
 
 
 class Apple:
@@ -105,6 +155,12 @@ class Apple:
         except ConnectionRefusedError:
             return None
 
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
     def exchange(self, kind, seq, body=b'', retries=None):
         """Send until it is answered: ('A', body) or ('E', body). A damaged one is sent again."""
         data = frame(kind, seq, body)
@@ -133,6 +189,120 @@ class Apple:
                     break                       # it arrived damaged: again
                 return got[0], got[2]
         raise NoAnswer('no answer from %s:%d to %s %d' % (*self.addr, kind, seq))
+
+
+class CogsApple:
+    """Slot-6 A2CoGS transport: an AF byte stream over one accepted TCP connection.
+
+    A2CoGS sockets are TCP (CONNECT/SEND/DATA/CLOSE); the card firmware opens a
+    connection to this host's TCP listener and carries the same AF frames a2flash
+    already uses.  The guest shim, not this host, drives the CoGS FIFO; the TCP
+    stream is AF-framed by AfStream, so segmentation and coalescing are harmless.
+    --window and --no-crc keep their existing semantics.
+    """
+
+    def __init__(self, bind, port, timeout, retries):
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind((bind, port))
+        self.listener.listen(1)
+        self.timeout, self.retries = timeout, retries
+        self.resent = self.sent = self.waits = self.rewinds = 0
+        self.framer = AfStream()
+        self.queue = []
+        self.closed = False
+        wait = max(0.05, timeout * retries)
+        self.listener.settimeout(wait)
+        try:
+            self.conn, self.peer = self.listener.accept()
+        except (socket.timeout, OSError):
+            self.listener.close()
+            raise NoAnswer('no connection from the card on %s:%d' % (bind, port))
+        finally:
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+        self.addr = '%s:%d' % self.peer[:2]
+
+    def _write(self, data):
+        if self.closed:
+            raise NoAnswer('the card closed the %s connection' % self.addr)
+        try:
+            self.conn.sendall(data)
+        except OSError as e:
+            self.closed = True
+            raise NoAnswer('connection to %s failed: %s' % (self.addr, e))
+        self.sent += 1
+
+    def send(self, kind, seq, body=b''):
+        """One AF frame on the stream, no wait (the pipelined path)."""
+        self._write(frame(kind, seq, body))
+
+    def _read_more(self, deadline):
+        left = deadline - time.monotonic()
+        if left <= 0 or self.closed:
+            return False
+        try:
+            r, _, _ = select.select([self.conn], [], [], left)
+        except (OSError, ValueError):
+            self.closed = True
+            return False
+        if not r:
+            return False
+        try:
+            data = self.conn.recv(4096)
+        except OSError:
+            self.closed = True
+            return False
+        if not data:
+            self.closed = True
+            return False
+        self.queue.extend(self.framer.feed(data))
+        return True
+
+    def wait(self, deadline):
+        """One checked answer before the deadline, or None; damaged ones are skipped."""
+        self.waits += 1
+        while True:
+            if self.queue:
+                return self.queue.pop(0)
+            if self.closed or not self._read_more(deadline):
+                return None
+
+    def poll(self):
+        """An answer that is already here, or None, without waiting."""
+        while not self.queue and not self.closed:
+            if not self._read_more(time.monotonic()):
+                break
+        return self.queue.pop(0) if self.queue else None
+
+    def close(self):
+        for s in (getattr(self, 'conn', None), getattr(self, 'listener', None)):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def exchange(self, kind, seq, body=b'', retries=None):
+        """Send an AF frame until answered: ('A', body) or ('E', body)."""
+        data = frame(kind, seq, body)
+        for attempt in range(retries or self.retries):
+            if attempt:
+                self.resent += 1
+            self._write(data)
+            end = time.monotonic() + self.timeout
+            while True:
+                got = self.wait(end)
+                if got is None:
+                    break
+                if not got or got[1] != seq or got[0] not in 'AE':
+                    continue
+                if got[0] == 'E' and got[2] and got[2][0] == E_CRC:
+                    break
+                return got[0], got[2]
+        raise NoAnswer('no answer from %s to %s %d' % (self.addr, kind, seq))
 
 
 def refusal(body):
@@ -305,6 +475,8 @@ def main(argv=None):
     ap.add_argument('image')
     ap.add_argument('--unit', type=number, required=True, help='the SmartPort unit in slot 5')
     ap.add_argument('--allow-unit1', action='store_true', help='unit 1 is what booted the machine')
+    ap.add_argument('--cogs', action='store_true', help='Slot-6 CoGS transport: listen for an AF TCP stream instead of UDP')
+    ap.add_argument('--bind', default='0.0.0.0', help='with --cogs, the local TCP address to listen on')
     ap.add_argument('--first-block', type=number, default=0)
     ap.add_argument('--host', default='192.0.2.2', help='the Uthernet II')
     ap.add_argument('--port', type=number, default=PORT)
@@ -320,6 +492,12 @@ def main(argv=None):
     a = ap.parse_args(argv)
     say = lambda text: print('a2flash: ' + text, flush=True)
     a.start_retries = a.retries
+    if a.cogs and a.launch:
+        ap.error('--launch uses a2bench over UDP; --cogs cannot be combined with --launch')
+    if not 1 <= a.window <= 32:
+        ap.error('--window is 1 to 32')
+    if a.unit == 1 and not a.allow_unit1:
+        ap.error('unit 1 is what booted the machine: --allow-unit1 if it is really meant')
     try:
         with open(a.image, 'rb') as f:
             image = f.read()
@@ -334,13 +512,11 @@ def main(argv=None):
         ap.error('at most 65535 blocks, --first-block included')
     if not 1 <= a.unit <= 127:
         ap.error('--unit is 1 to 127')
-    if not 1 <= a.window <= 32:
-        ap.error('--window is 1 to 32')
-    if a.unit == 1 and not a.allow_unit1:
-        ap.error('unit 1 is what booted the machine: --allow-unit1 if it is really meant')
+    apple = None
     try:
         bench = Bench(a.bench, payload, say) if a.launch else None
-        apple = Apple(a.host, a.port, a.timeout, a.retries)
+        apple = (CogsApple(a.bind, a.port, a.timeout, a.retries) if a.cogs
+                 else Apple(a.host, a.port, a.timeout, a.retries))
         flash(apple, image, a, say)
         return (1 if bench.result(say) else 0) if bench else 0
     except Refused as e:
@@ -352,6 +528,9 @@ def main(argv=None):
     except Exception as e:                      # a2bench's own errors, and the network's
         say('%s: %s' % (type(e).__name__, e))
         return 1
+    finally:
+        if apple is not None:
+            apple.close()
 
 
 if __name__ == '__main__':
