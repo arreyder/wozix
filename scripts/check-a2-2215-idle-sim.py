@@ -102,6 +102,8 @@ def user_args(args):
 
 def run_sim(args):
     extra, keys = user_args(args)
+    if args.users >= 1 and not keys:
+        keys = ["echo A2-2430-USERS\\r"]       # a prompt-triggered first key
     # (trigger, keys) pairs: the first waits for the prompt, the rest
     # follow 3 M cycles apart
     steps = [("a2e0$" if i == 0 else "+3000000", k) for i, k in enumerate(keys)]
@@ -166,8 +168,9 @@ def main():
     ap.add_argument("--listing", default=DEFAULT_LISTING,
                     help="direct-kernel Merlin listing with kernel symbols")
     ap.add_argument("--out", default=".")
-    ap.add_argument("--window", type=int, default=190_000_000,
-                    help="sim cycles (boot ~55M + ~120 s idle)")
+    ap.add_argument("--window", type=int, default=None,
+                    help="sim cycles (default 190M: boot ~55M + ~120 s idle; "
+                         "with users, 250M + the settle time)")
     ap.add_argument("--idle-floor", type=float, default=0.85)
     ap.add_argument("--poll-max", type=float, default=20.0,
                     help="max SYS_POLL per guest second")
@@ -179,6 +182,9 @@ def main():
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--timeout", type=int, default=900)
     args = ap.parse_args()
+    if args.window is None:
+        args.window = 190_000_000 if args.users == 0 else \
+            250_000_000 + args.user_settle * 1020484
 
     if not os.path.exists(args.sim) or not os.path.exists(args.image):
         print("check-a2-2215-idle: missing sim or image", file=sys.stderr)
