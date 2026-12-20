@@ -29,7 +29,7 @@ this module never sees encrypted traffic, keys, or credentials.
 |---|---|
 | `tools/bench-a-ssh-gateway.py` (A2-2171) | Wire oracle: banners, packet framing, name-lists, KEXINIT |
 | `tools/a2sshgw.py` (A2-2034) | `Telnet` IAC decoder, `encode_client` / `encode_guest` NVT CRLF codecs, `graceful_close` exit semantics |
-| `tools/sshv2_session.py` (A2-2198, new) | Session state machine, message parsers/encoders, `SessionBridge`, `FakeSerialTransport`, `LoopbackTransport` |
+| `tools/sshv2_session.py` (A2-2198; hardened A2-2432) | Session state machine, channel-ID `ChannelMux` + windows, message parsers/encoders, `FramedSession`, `SessionBridge`, `FakeSerialTransport`, `LoopbackTransport` |
 | `tools/sshv2_session_vectors.json` (new) | Known-good / known-bad vectors, independently encoded |
 | `tools/test-sshv2-session.py` (new) | 11 unittest cases: vectors, replies, bridge over fake-serial and `socketpair` |
 
@@ -47,7 +47,8 @@ transition or malformed payload.
 | SERVICE | USERAUTH_REQUEST (50) | method in allow-list → USERAUTH_SUCCESS (60) → AUTH; else USERAUTH_FAILURE (51), stay in SERVICE |
 | AUTH | CHANNEL_OPEN (90) `session` | CHANNEL_OPEN_CONFIRMATION (91) → CHANNEL; other type → CHANNEL_OPEN_FAILURE (92), stay in AUTH |
 | CHANNEL | CHANNEL_REQUEST (98) pty-req/shell/exec | boolean reply (want_reply) → SESSION; other request → failure reply, stay |
-| SESSION | CHANNEL_DATA (94) | recorded on `last_data`, no reply |
+| SESSION | CHANNEL_DATA (94) | recorded on `last_data`, no reply; bounded by local max packet + receive window |
+| SESSION / DRAINING / CHANNEL | CHANNEL_WINDOW_ADJUST (93) `MSG_CHANNEL_WINDOW_ADJUST` | update peer send window; rejection on overflow/unknown channel |
 | SESSION | CHANNEL_EOF (96) | → DRAINING |
 | SESSION / DRAINING / CHANNEL | CHANNEL_CLOSE (97) | → CLOSED |
 | any non-terminal | DISCONNECT (1) | → CLOSED |
@@ -80,6 +81,38 @@ Guest transports are HOST-only by construction:
   `peer_rx` / `peer_close`); no device is opened.
 - `LoopbackTransport` — a `socketpair`; no listener, no network.
 
+## Hardening (A2-2432)
+
+Bounded HOST-only protocol/framing/session-mux hardening in
+`tools/sshv2_session.py` and `tools/bench-a-ssh-gateway.py`:
+
+- **Channel-ID mux (`ChannelMux`, `ChannelState`):** incoming messages must
+  address our `local_channel_id`; confirmations/data use the peer's
+  `remote_id`. `MAX_CHANNELS = 1` for the Stage-1 single console; duplicate
+  remote IDs, unknown/closed channel IDs, and channel-limit overflow fail
+  closed before state mutation. Channel opens validate RFC 4254 section 5.1
+  `MIN_CHANNEL_PACKET_SIZE = 32768` through the oracle cap
+  `MAX_CHANNEL_PACKET_SIZE = 65535`.
+- **Flow control:** each channel tracks independent send/receive windows and
+  packet limits. Inbound `CHANNEL_DATA` must fit the local max packet and
+  remaining receive window; outbound `Session.send_channel_data()` and
+  `SessionBridge.pump_guest()` enforce the peer max packet and send window.
+  `MSG_CHANNEL_WINDOW_ADJUST` (93) adds `bytes_to_add` without uint32
+  overflow; malformed/truncated/trailing payloads are rejected. Bridge
+  client/guest pumping is state-checked (SESSION/DRAINING only) and bounded.
+- **Framed-wire adapter (`FramedSession`):** composes the wire oracle's
+  `BannerReader`/`PacketReader` with `Session`, accepting arbitrary raw chunks
+  (fragmented or coalesced banner + cleartext packets) and returning
+  deterministic framed reply packets. `MAX_CHUNK_BYTES` caps one feed chunk
+  and `MAX_PACKETS_PER_FEED = 64` caps one packet batch; `PacketReader`
+  pre-scans complete frames before consuming any bytes, so malformed length,
+  over-limit batch or chunk errors fail closed without partial dispatch or
+  reply and leave the session `FAILED` (sticky).
+- **Tests:** `tools/test-bench-a-session-mux.py` (13 deterministic in-memory
+  cases, wired into `scripts/test-trunk-ci.sh --host-only` and
+  `tools/Makefile`) covers mux IDs/limits, routing, windows, window-adjust
+  overflow, bridge bounds and framed-session fragmentation/atomicity.
+
 ## Vectors
 
 `tools/sshv2_session_vectors.json` holds one known-good sequence
@@ -104,7 +137,9 @@ test, so the vectors are not circular.
 
 ## Evidence
 
-HOST: `python3 -I -B tools/test-sshv2-session.py` (11 tests),
-`tools/test-bench-a-ssh-gateway.py` (14), `tools/test-a2-bench-a-gateway.py`
-(19), and `scripts/test-a2sshgw.sh` (24 loopback checks). Run twice
-for A2-2198; see the handback report.
+HOST: `python3 -I -B tools/test-sshv2-session.py` (12 tests),
+`tools/test-bench-a-session-mux.py` (13 tests, A2-2432),
+`tools/test-bench-a-ssh-gateway.py` (15), `tools/test-a2-bench-a-gateway.py`
+(24), `tools/test-bench-a-stage1-gateway.py` (18), and
+`scripts/test-a2sshgw.sh` (24 loopback checks). Run twice for A2-2198;
+A2-2432 evidence is in `reports/agent-9/evidence/A2-2432/host/`.
