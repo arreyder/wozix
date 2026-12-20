@@ -195,6 +195,10 @@ else
     done
     timeout 1800 python3 -I -B scripts/check-direct-boot.py "$W/sim" \
         "$W/sp.bin" "$W" "$ROOT"
+    # A2-2218: CPU accounting closure vs K_VBL_TICKS and bank-qualified
+    # cycle occupancy (k/v/u profile), red on the pre-fix kernel.
+    timeout 900 python3 -I -B scripts/test-a2218-cpu-accounting.py \
+        "$W/sim" "$W/sp.bin" "$W/direct.hdv" "$ROOT" --prompt '$'
     # A2-1294: `bye -u N` -- the real bye.bin's argument parsing in
     # a2emu65, then the chain boot end to end in the typing harness
     timeout 600 python3 -I -B scripts/check-bye-args.py \

@@ -40,7 +40,7 @@ struct maux_ttygeo {
 struct maux_kstat_sys {
     unsigned long ticks;        /* 60 Hz total serviced ticks */
     unsigned long idle_ticks;   /* ticks with K_CURPID == K_IDLE_PID */
-    unsigned long kern_ticks;   /* ticks with K_NOSWITCH != 0 */
+    unsigned long kern_ticks;   /* system ticks: K_NOSWITCH or main-context MAIN_IRQ_SHIM (A2-2218) */
     unsigned long switches;     /* total SCH_SWITCH completions */
     unsigned long syscalls;     /* total syscall entries */
     unsigned long mli_reads;    /* ProDOS MLI READ calls */
