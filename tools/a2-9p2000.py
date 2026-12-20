@@ -36,7 +36,7 @@ __all__ = [
     "encode_message", "decode_message", "pack_str", "pack_qid", "pack_stat",
     "InMemoryServer", "LoopbackClient", "serve_tcp_loopback",
     "MESSAGES", "NOTAG", "NOFID", "QTDIR", "QTFILE",
-    "MIN_MSIZE", "MAX_MSG",
+    "MIN_MSIZE", "MAX_MSG", "MAXWELEM", "MAX_FILE_SIZE",
 ]
 
 NOTAG = 0xFFFF
@@ -70,6 +70,12 @@ DMSYMLINK = 0x02000000
 
 MIN_MSIZE = 256
 MAX_MSG = 1 << 20
+# 9P2000 walk element ceiling (walk(5): nwname/nwqid are at most 16).
+MAXWELEM = 16
+# In-memory server refuses a single Twrite that would grow a file past
+# this size, so one msize-bounded frame cannot force a multi-GiB
+# zero-fill allocation from a large offset.
+MAX_FILE_SIZE = 1 << 28
 
 
 class NinePError(Exception):
@@ -80,6 +86,20 @@ class ProtocolError(ValueError):
     """Malformed wire bytes."""
 
 
+def _check_uint(value, bits, label):
+    """Validate an unsigned field instead of silently masking it.
+
+    Masking (fid=-1 -> 0xFFFFFFFF, mode=256 -> 0) corrupts the wire
+    value, and struct.pack would otherwise leak a struct.error that is
+    not a ProtocolError.  Fail closed with ProtocolError instead.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 0 <= value <= (1 << bits) - 1:
+        raise ProtocolError(
+            f"{label} must be an unsigned {bits}-bit integer, got {value!r}")
+    return value
+
+
 @dataclass
 class Qid:
     vers: int = 0
@@ -88,7 +108,9 @@ class Qid:
 
     def pack(self) -> bytes:
         # 9P2000 qid: type[1] vers[4] path[8] (stat(5), fcall.h QIDSZ).
-        return struct.pack("<BIQ", self.qtype & 0xFF, self.vers & 0xFFFFFFFF, self.path)
+        return struct.pack("<BIQ", _check_uint(self.qtype, 8, "qid type"),
+                           _check_uint(self.vers, 32, "qid vers"),
+                           _check_uint(self.path, 64, "qid path"))
 
     @staticmethod
     def unpack(buf: bytes, off: int) -> tuple["Qid", int]:
@@ -134,11 +156,16 @@ class Stat:
     muid: str = ""
 
     def pack(self) -> bytes:
-        body = struct.pack("<HI", self.type_ & 0xFFFF, self.dev & 0xFFFFFFFF)
+        body = struct.pack("<HI", _check_uint(self.type_, 16, "stat type"),
+                           _check_uint(self.dev, 32, "stat dev"))
         body += self.qid.pack()
-        body += struct.pack("<IIIQ", self.mode & 0xFFFFFFFF, self.atime & 0xFFFFFFFF,
-                            self.mtime & 0xFFFFFFFF, self.length)
+        body += struct.pack("<IIIQ", _check_uint(self.mode, 32, "stat mode"),
+                            _check_uint(self.atime, 32, "stat atime"),
+                            _check_uint(self.mtime, 32, "stat mtime"),
+                            _check_uint(self.length, 64, "stat length"))
         body += pack_str(self.name) + pack_str(self.uid) + pack_str(self.gid) + pack_str(self.muid)
+        if len(body) > 0xFFFF:
+            raise ProtocolError("stat too long")
         return struct.pack("<H", len(body)) + body  # size excludes itself
 
     @staticmethod
@@ -183,10 +210,11 @@ def encode_message(type_name: str, tag: int, **kw) -> bytes:
     """Encode a message. Keyword args are per-type (see decode)."""
     if type_name not in MESSAGES:
         raise ProtocolError(f"unknown message type {type_name}")
+    _check_uint(tag, 16, "tag")
     tid = MESSAGES[type_name]
     p = b""
-    u32 = lambda v: struct.pack("<I", v & 0xFFFFFFFF)
-    u64 = lambda v: struct.pack("<Q", v)
+    u32 = lambda v: struct.pack("<I", _check_uint(v, 32, "u32 field"))
+    u64 = lambda v: struct.pack("<Q", _check_uint(v, 64, "u64 field"))
     if type_name in ("Tversion", "Rversion"):
         p = u32(kw["msize"]) + pack_str(kw["version"])
     elif type_name == "Tauth":
@@ -200,23 +228,27 @@ def encode_message(type_name: str, tag: int, **kw) -> bytes:
     elif type_name in ("Rerror", "Terror"):
         p = pack_str(kw["ename"])
     elif type_name == "Tflush":
-        p = struct.pack("<H", kw["oldtag"])
+        p = struct.pack("<H", _check_uint(kw["oldtag"], 16, "oldtag"))
     elif type_name == "Rflush":
         p = b""
     elif type_name == "Twalk":
         names = kw.get("wnames", [])
+        if len(names) > MAXWELEM:
+            raise ProtocolError(f"Twalk nwname {len(names)} exceeds {MAXWELEM}")
         p = u32(kw["fid"]) + u32(kw["newfid"]) + struct.pack("<H", len(names))
         for n in names:
             p += pack_str(n)
     elif type_name == "Rwalk":
         qids = kw.get("wqlids", [])
+        if len(qids) > MAXWELEM:
+            raise ProtocolError(f"Rwalk nwqid {len(qids)} exceeds {MAXWELEM}")
         p = struct.pack("<H", len(qids)) + b"".join(q.pack() for q in qids)
     elif type_name == "Topen":
-        p = u32(kw["fid"]) + bytes([kw["mode"] & 0xFF])
+        p = u32(kw["fid"]) + bytes([_check_uint(kw["mode"], 8, "open mode")])
     elif type_name in ("Ropen", "Rcreate"):
         p = kw["qid"].pack() + u32(kw["iounit"])
     elif type_name == "Tcreate":
-        p = u32(kw["fid"]) + pack_str(kw["name"]) + u32(kw["perm"]) + bytes([kw["mode"] & 0xFF])
+        p = u32(kw["fid"]) + pack_str(kw["name"]) + u32(kw["perm"]) + bytes([_check_uint(kw["mode"], 8, "create mode")])
     elif type_name == "Tread":
         p = u32(kw["fid"]) + u64(kw["offset"]) + u32(kw["count"])
     elif type_name == "Rread":
@@ -296,9 +328,15 @@ def decode_message(raw: bytes) -> Message:
         pass
     elif name == "Twalk":
         f["fid"] = get_u32(); f["newfid"] = get_u32()
-        n = get_u16(); f["wnames"] = [get_str() for _ in range(n)]
+        n = get_u16()
+        if n > MAXWELEM:
+            raise ProtocolError(f"Twalk nwname {n} exceeds {MAXWELEM}")
+        f["wnames"] = [get_str() for _ in range(n)]
     elif name == "Rwalk":
-        n = get_u16(); f["wqlids"] = [get_qid() for _ in range(n)]
+        n = get_u16()
+        if n > MAXWELEM:
+            raise ProtocolError(f"Rwalk nwqid {n} exceeds {MAXWELEM}")
+        f["wqlids"] = [get_qid() for _ in range(n)]
     elif name == "Topen":
         f["fid"] = get_u32(); f["mode"] = get_byte()
     elif name in ("Ropen", "Rcreate"):
@@ -432,6 +470,10 @@ class InMemoryServer:
                 reply = self._dispatch(msg)
             except NinePError as e:
                 reply = encode_message("Rerror", msg.tag, ename=str(e))
+            except ProtocolError as e:
+                # A dispatch-time codec failure (e.g. an out-of-range
+                # stat field on Twstat) must not crash the server.
+                reply = encode_message("Rerror", msg.tag, ename=str(e))
             if len(reply) > self.msize:
                 return encode_message(
                     "Rerror", msg.tag,
@@ -501,6 +543,8 @@ class InMemoryServer:
             end = off + len(data)
             if off > 0xFFFFFFFF or end > 0xFFFFFFFF:
                 raise NinePError("file offset out of range")
+            if end > MAX_FILE_SIZE:
+                raise NinePError("file too large")
             if end > len(fo.node.data):
                 fo.node.data.extend(b"\x00" * (end - len(fo.node.data)))
             fo.node.data[off:end] = data
@@ -619,6 +663,12 @@ class _Dirent:
 # Client (in-process loopback or socket)
 # ---------------------------------------------------------------------------
 
+def _expected_reply(type_name: str) -> str:
+    """The single non-Rerror reply type a request may legally receive."""
+    if type_name.startswith("T"):
+        return "R" + type_name[1:]
+    return type_name
+
 class LoopbackClient:
     """Client speaking to an InMemoryServer in-process (or via a
     `send_raw(bytes)->bytes` transport callable)."""
@@ -654,6 +704,11 @@ class LoopbackClient:
             raise ProtocolError(f"tag mismatch: sent {tag} got {m.tag}")
         if m.type_name == "Rerror":
             raise NinePError(m.fields["ename"])
+        expected = _expected_reply(type_name)
+        if m.type_name != expected:
+            raise ProtocolError(
+                f"unexpected reply {m.type_name} for {type_name}, "
+                f"expected {expected}")
         return m
 
     def version(self) -> tuple[int, str]:
@@ -674,8 +729,13 @@ class LoopbackClient:
         return m.fields["qid"]
 
     def walk(self, fid: int, newfid: int, names: list[str]) -> list[Qid]:
-        m = self._call("Twalk", fid=fid, newfid=newfid, wnames=list(names))
-        return m.fields["wqlids"]
+        names = list(names)
+        m = self._call("Twalk", fid=fid, newfid=newfid, wnames=names)
+        qids = m.fields["wqlids"]
+        if len(qids) > len(names):
+            raise ProtocolError(
+                f"Rwalk nwqid {len(qids)} exceeds nwname {len(names)}")
+        return qids
 
     def open(self, fid: int, mode: int = OREAD) -> Qid:
         m = self._call("Topen", fid=fid, mode=mode)
@@ -784,6 +844,8 @@ def tcp_transport(host: str, port: int):
         sock.sendall(raw)
         hdr = _read_exact(sock, 4)
         (size,) = struct.unpack("<I", hdr)
+        if size < 7 or size > MAX_MSG:
+            raise ProtocolError(f"bad reply size {size}")
         return hdr + _read_exact(sock, size - 4)
 
     send_raw.sock = sock  # caller may close
@@ -791,17 +853,36 @@ def tcp_transport(host: str, port: int):
 
 
 if __name__ == "__main__":
+    import json
     import sys
     srv = InMemoryServer()
     srv.add_file("hello.txt", b"hello 9p2000\n")
     c = LoopbackClient(srv)
-    print("version:", c.version())
-    print("attach:", c.attach(0))
-    print("walk:", c.walk(0, 1, ["hello.txt"]))
+    version = c.version()
+    attach = c.attach(0)
+    walk = c.walk(0, 1, ["hello.txt"])
     c.open(1)
-    print("read:", c.read_all(1))
-    print("stat:", c.stat(1))
+    data = c.read_all(1)
+    stat = c.stat(1)
     c.clunk(1); c.clunk(0)
+    if "--json" in sys.argv[1:]:
+        def qid_json(q):
+            return {"type": q.qtype, "vers": q.vers, "path": q.path}
+        print(json.dumps({
+            "version": {"msize": version[0], "version": version[1]},
+            "attach": qid_json(attach),
+            "walk": [qid_json(q) for q in walk],
+            "read": data.decode("utf-8", "surrogateescape"),
+            "read_hex": data.hex(),
+            "stat": {"name": stat.name, "length": stat.length,
+                     "mode": stat.mode, "qid": qid_json(stat.qid)},
+        }))
+    else:
+        print("version:", version)
+        print("attach:", attach)
+        print("walk:", walk)
+        print("read:", data)
+        print("stat:", stat)
     sys.exit(0)
 
 
