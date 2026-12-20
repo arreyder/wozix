@@ -18,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location(
     'bench', os.path.join(ROOT, 'scripts', 'bench-cogs-offload-ab.py'))
 bench = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = bench
 spec.loader.exec_module(bench)
 
 checks = fails = 0

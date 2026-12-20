@@ -77,6 +77,7 @@ subprocess.run([str(ROOT / 'toolchains/.install/llvm-mos-repaired/bin/mos-common
 
 spec = importlib.util.spec_from_file_location('acct', HERE / 'a22118-exec-acct.py')
 acct = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = acct
 spec.loader.exec_module(acct)
 acct.configure(sim, sp, CARD, OUT)
 

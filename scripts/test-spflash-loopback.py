@@ -32,6 +32,7 @@ def load_sender():
     spec = importlib.util.spec_from_file_location(
         'spflash_send', os.path.join(ROOT, 'scripts', 'spflash-send.py'))
     m = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = m
     spec.loader.exec_module(m)
     return m
 

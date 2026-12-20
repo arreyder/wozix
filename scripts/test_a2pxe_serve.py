@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A2PXE HOST tests: ROM assembly/bytes + CRC golden + real pty handshake."""
 import importlib.util
+import sys
 import os
 import pty
 import select
@@ -29,6 +30,7 @@ def _ca65():
 
 spec = importlib.util.spec_from_file_location("a2pxe_serve", os.path.join(HERE, "a2pxe-serve.py"))
 a2pxe = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = a2pxe
 spec.loader.exec_module(a2pxe)
 
 

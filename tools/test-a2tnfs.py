@@ -13,6 +13,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 spec = importlib.util.spec_from_file_location("a2tnfs", os.path.join(os.path.dirname(__file__), "a2tnfs.py"))
 m = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = m
 spec.loader.exec_module(m)
 TnfsClient, TnfsError = m.TnfsClient, m.TnfsError
 ERR_GENERIC, ERR_NOENT, ERR_BADF, ERR_INVAL, ERR_EXIST = (

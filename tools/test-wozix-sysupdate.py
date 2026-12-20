@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, "wozix-sysupdate.py")
 spec = importlib.util.spec_from_file_location("wozix_sysupdate", TOOL)
 su = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = su
 spec.loader.exec_module(su)
 ST_EMPTY, ST_PENDING, ST_GOOD, ST_BAD = su.ST_EMPTY, su.ST_PENDING, su.ST_GOOD, su.ST_BAD
 

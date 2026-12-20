@@ -32,6 +32,7 @@ FW = os.path.join(ROOT, "build/bin/firmware")
 
 spec = importlib.util.spec_from_file_location("check_bench_media", os.path.join(HERE, "check-bench-media.py"))
 cbm = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = cbm
 spec.loader.exec_module(cbm)
 
 sys.path.insert(0, HERE)

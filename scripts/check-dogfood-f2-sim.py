@@ -34,6 +34,7 @@ WORK.mkdir(parents=True, exist_ok=True)
 spec = importlib.util.spec_from_file_location(
     'wsbench', ROOT / 'scripts' / 'bench-direct-workstation.py')
 wsbench = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = wsbench
 spec.loader.exec_module(wsbench)
 
 # stage mkmark (the gate's mark writer) onto a scratch card

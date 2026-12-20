@@ -8,6 +8,7 @@ inode) and chmod is refused (A2-747); after cutover both are native, and
 "/X" names the same file as "/mnt/MINIX/X". ProDOS paths are not modelled.
 """
 import importlib.util
+import sys
 import os
 import re
 import unittest
@@ -23,6 +24,7 @@ def read(name):
 spec = importlib.util.spec_from_file_location(
     'check_m7_phase5_run', os.path.join(SCRIPTS, 'check-m7-phase5-run.py'))
 checker = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = checker
 spec.loader.exec_module(checker)
 
 PRE = read('m7-phase5-smoke.msh')

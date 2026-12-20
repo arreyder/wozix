@@ -63,7 +63,12 @@ rel() { printf '%s' "${1#$ROOT/}"; }
 check() {
     if [ "$1" = 0 ]; then echo "  ok   $2"; else echo "  FAIL $2 ${3:-}"; FAILED=$((FAILED + 1)); fi
 }
-cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+docker_cleanup() {
+    if [[ ${A2_EMU_DIRECT:-0} != 1 ]] && command -v docker >/dev/null 2>&1; then
+        docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    fi
+}
+cleanup() { docker_cleanup; }
 
 # A2-1945 F10 (from A2-1935): a staged guest script must fit msh's slurp
 # limit.  A2-1944 (255 B reads) raised the HOST-modelled ceiling from 2176 B
@@ -236,13 +241,15 @@ if [ -z "$CHECK_ONLY" ]; then
     trap 'exit 130' INT
     trap 'exit 143' TERM
     say "== run: 1 boot (container $CONTAINER, frames $FRAMES, secs $SECS) =="
-    [ -z "$(docker ps -a --format '{{.Names}}' | grep -x "$CONTAINER" || true)" ] || docker rm -f "$CONTAINER" >/dev/null 2>&1
+    if [[ ${A2_EMU_DIRECT:-0} != 1 ]] && command -v docker >/dev/null 2>&1; then
+        [ -z "$(docker ps -a --format '{{.Names}}' | grep -x "$CONTAINER" || true)" ] || docker rm -f "$CONTAINER" >/dev/null 2>&1
+    fi
     MAME_RUNS=1
     scripts/emu-run.sh -n "$CONTAINER" -i "$STAGED" -o "$OUT/boot/run" -p target -d apple2ee \
         -f "$FRAMES" -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=5400 -e A2_POST_FRAMES=4000 \
         -k "$K" > "$OUT/boot/emu.log" 2>&1
     rc=$?
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    docker_cleanup
     say "  emu-run rc=$rc -> $OUT/boot/run/result.json"
     check $rc "MAME boot completed"
     ((rc == 0)) || exit "$rc"

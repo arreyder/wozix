@@ -10,7 +10,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 import importlib.util
 _spec = importlib.util.spec_from_file_location(
     "a2_9p2000", os.path.join(os.path.dirname(__file__), "a2-9p2000.py"))
-p9 = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(p9)
+p9 = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = p9
+_spec.loader.exec_module(p9)
 
 
 class CodecTests(unittest.TestCase):
