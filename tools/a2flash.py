@@ -474,7 +474,7 @@ def flash(apple, image, a, say):
     say('%d blocks written in %.2f s (%.1f KB/s), %d sent again' % (blocks, took, blocks / 2 / took, apple.resent))
     if a.stats:
         say('stats: sent=%d resent=%d waits=%d rewinds=%d window=%d crc=%s timeout=%g retries=%d' %
-            (apple.sent, apple.resent, apple.waits, apple.rewinds, a.window,
+            (apple.sent, apple.resent, apple.waits, apple.rewinds, a.window_effective,
              'off (--no-crc)' if a.no_crc else 'on', a.timeout, a.retries))
     return {
         'schema': RESULT_SCHEMA,

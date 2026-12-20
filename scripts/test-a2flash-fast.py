@@ -32,7 +32,8 @@ class FakeApple:
     an answer delay (`rtt`) applied on a timer so the receive loop itself is never the limit."""
 
     def __init__(self, rtt=0.0, refuse_nocrc=False, drop=None, mute_after=None,
-                 crc_reject=False, short_write=None, bad_rewind=None):
+                 crc_reject=False, short_write=None, bad_rewind=None,
+                 ack_delay=None, dup_ack=None):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(('127.0.0.1', 0))
         self.sock.settimeout(0.05)
@@ -43,6 +44,8 @@ class FakeApple:
         self.crc_reject = crc_reject            # A2-2069: every DATA answered E_CRC, nothing written
         self.short_write = short_write          # A2-2069: FINISH reports this many blocks
         self.bad_rewind = bad_rewind            # answer every DATA with E_SEQ(this target)
+        self.ack_delay = dict(ack_delay or {})  # seq -> extra ACK delay (reordered answers)
+        self.dup_ack = set(dup_ack or ())       # seqs whose ACK is sent twice
         self.starts, self.data, self.got = [], {}, []
         self.start, self.expect = None, 0
         # A2-2046: the largest DATA burst the host ever saw in one quiet window.  This is
@@ -59,21 +62,24 @@ class FakeApple:
         # timer made `waits` a function of host scheduling, so a loaded machine inflated
         # the windowed wait count past the pipelining bound.
         self.flusher = (threading.Thread(target=self.flush, daemon=True)
-                        if rtt > 0 else None)
+                        if rtt > 0 or self.ack_delay else None)
         self.thread.start()
         if self.flusher:
             self.flusher.start()
 
     def reply(self, kind, seq, body, to):
         data = a2flash.frame(kind, seq, body)
-        if self.rtt <= 0:
-            try:
-                self.sock.sendto(data, to)
-            except OSError:
-                return
-            return
-        with self.lock:
-            heapq.heappush(self.replies, (time.monotonic() + self.rtt, data, to))
+        copies = 2 if kind == 'A' and seq in self.dup_ack else 1
+        delay = self.rtt + (self.ack_delay.get(seq, 0) if kind == 'A' else 0)
+        for _ in range(copies):
+            if delay <= 0:
+                try:
+                    self.sock.sendto(data, to)
+                except OSError:
+                    return
+            else:
+                with self.lock:
+                    heapq.heappush(self.replies, (time.monotonic() + delay, data, to))
 
     def flush(self):
         while not self.stop:
@@ -628,6 +634,61 @@ class Fast(unittest.TestCase):
             script = fh.read()
         self.assertIn('run python3 -I -B scripts/test-a2flash.py', script)
         self.assertIn('run python3 -I -B scripts/test-a2flash-fast.py', script)
+
+    def test_fast_recovers_reordered_acks(self):
+        # A2-2373: UDP answers may arrive out of order.  Holding the ACK of each
+        # window's first datagram lets the rest land first; the host must slide
+        # its acked frontier over the early answers once the held ACK arrives,
+        # with no retransmit and a byte-identical image.
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--fast', '--stats', path],
+            rtt=0.02, ack_delay={0: 0.06, 8: 0.06, 16: 0.06, 24: 0.06})
+        self.assertEqual(rc, 0, out + err)
+        self.assert_identical(path, out)
+        s = self.stats(out)
+        self.assertEqual((s['crc'], int(s['window']), int(s['resent'])), ('off', 8, 0))
+
+    def test_fast_duplicate_acks_are_ignored(self):
+        # A2-2373: a duplicated ACK (a retransmit racing its own answer) is
+        # stale once the frontier has passed it and must not corrupt the write.
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--fast', '--stats', path], dup_ack={0, 1, 5, 31})
+        self.assertEqual(rc, 0, out + err)
+        self.assert_identical(path, out)
+        self.assertEqual(int(self.stats(out)['resent']), 0)
+
+    def test_fast_repeated_loss_of_same_datagram_fails_bounded(self):
+        # A2-2373: losing the same datagram on every attempt must end the
+        # transfer inside the retry/rewind budget, never loop or claim success.
+        path = self.image(64)
+        rc, out, err, took = self.run_tool(
+            ['--unit', '2', '--fast', path], drop={3: 1000})
+        self.assertIn(rc, (1, 3), out + err)
+        self.assertNotIn('written in', out)
+        self.assertLess(took, 15)
+
+    def test_fast_overreported_finish_is_not_success(self):
+        # A2-2373: FINISH reporting MORE blocks than expected is a mismatch,
+        # exactly like a short write; the fast path must not claim success.
+        path = self.image(8)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--fast', path], short_write=9)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn('the Apple wrote 9 blocks of 8', out)
+        self.assertNotIn('written in', out)
+
+    def test_fast_stats_report_effective_window_after_fallback(self):
+        # A2-2373: after rewinds narrow the window to one, --stats must report
+        # the effective window (1), not the requested one (8).
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--fast', '--stats', path], drop={2: 1, 20: 1})
+        self.assertEqual(rc, 0, out + err)
+        self.assert_identical(path, out)
+        self.assertIn('back to one datagram', out)
+        self.assertEqual(int(self.stats(out)['window']), 1)
 
     def test_window_cuts_measured_round_trip_time(self):
         # 128 KiB = 128 datagrams; 4 ms of network each way, answers delivered on a timer.
