@@ -306,11 +306,16 @@ The tool loads the canonical `wozix-sysupdate.py` module and delegates
 manifest schema, Ed25519, image hashing, BCB encoding/decoding and
 `boot_select` to it; it adds only the persistent lifecycle:
 
-- `Device.initial(active)`, `Device.from_bcb_bytes(raw)`;
+- `Device.initial(active)`, `Device.from_bcb_bytes(raw)` — byte loading
+  enforces canonical BCB rollback/boot metadata (`validate_bcb_metadata`)
+  after CRC/schema decoding (A2-2398);
 - `Device.stage(manifest, image, slot, pub=... | keyring=...)` — atomic
-  refusal; verified success marks pending;
-- `Device.boot()` — canonical selection, returns selected slot or recovery;
-- `Device.commit()` — canonical commit; atomic refusal;
+  refusal; verified success marks pending; BCB metadata invariants are
+  enforced before staging;
+- `Device.boot()` — canonical selection, returns selected slot or recovery
+  (kept as the pure selector oracle over all CRC-valid states);
+- `Device.commit()` — canonical commit; atomic refusal; BCB metadata
+  invariants are enforced before and after mutation;
 - `Device.invariants()`, `Device.bcb_bytes()`, `Device.bcb_hex()`,
   `Device.view()`.
 
@@ -319,8 +324,9 @@ document with `init` state `active` (default A) and `stage`/`boot`/`commit`
 steps carrying explicit `expect` values. It writes a deterministic result
 JSON (`wozix-ota-sim-result/1`) with trace, failed step index and final BCB
 view/hex; exit 0 all expectations met, 1 mismatch/refusal, 2 bad
-scenario/usage. File paths in steps are resolved relative to the scenario
-file.
+scenario/usage. Scenario JSON rejects duplicate keys and non-finite constants
+(A2-2398); output write failures return clean exit 2 without a traceback.
+File paths in steps are resolved relative to the scenario file.
 
 ### 8.2 Golden vectors
 
@@ -353,8 +359,8 @@ refused.
 
 ### 8.3 Host tests
 
-`tools/test-wozix-ota.py` (wired into `scripts/test-host-scripts.sh`)
-covers:
+`tools/test-wozix-ota.py` (wired into `scripts/test-host-scripts.sh` and
+`scripts/test-trunk-ci.sh --host-only`) covers:
 
 - committed vector file pin, canonical oracle verification, deterministic
   regeneration (`generate` bytes equal committed file);
@@ -365,6 +371,10 @@ covers:
   combinations, including recovery;
 - full rollback and commit/anti-rollback lifecycle against vector
   snapshots, atomic refusal, invariants and corrupt BCB rejection;
+- A2-2398: CRC-valid BCB metadata enforcement on `from_bcb_bytes`/
+  `commit`/`stage`, parity of `invariants()` pending/booted checks, strict
+  scenario JSON (duplicate/non-finite refusal), bad schema fields and clean
+  `--out` I/O exit 2;
 - keyring path on the FSM (active verify/stage, revoked refusal);
 - `wozix-ota-fsm.py simulate` CLI success/failure/schema exit codes.
 

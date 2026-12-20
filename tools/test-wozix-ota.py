@@ -328,6 +328,89 @@ class TestFsm(OtaTestBase):
         with self.assertRaises(fsm.FsmError):
             fsm.Device.from_bcb_bytes(bytes(bad))
 
+    def test_bcb_metadata_enforced_on_load_and_operations(self):
+        def slot(state, tries=0, rbi=0):
+            return {"state": state, "tries": tries, "rbi": rbi, "sha256": "00" * 32}
+
+        bad_pending = {
+            "active": 0, "booted": su.BOOTED_NONE, "min_rollback": 1,
+            "slots": [slot(su.ST_GOOD, rbi=1), slot(su.ST_PENDING, tries=3, rbi=0)],
+        }
+        raw = su.bcb_pack(bad_pending)
+        with self.assertRaisesRegex(fsm.FsmError, "pending slot B rollback_index 0 < min_rollback 1"):
+            fsm.Device.from_bcb_bytes(raw)
+        dev = fsm.Device(bad_pending)
+        self.assertTrue(any("pending slot B" in x for x in dev.invariants()))
+        before = dev.bcb_hex()
+        with self.assertRaisesRegex(fsm.FsmError, "pending slot B"):
+            dev.commit()
+        self.assertEqual(dev.bcb_hex(), before)
+        with self.assertRaisesRegex(fsm.FsmError, "pending slot B"):
+            dev.stage(self.manifest_paths["manifest2_v2B"],
+                      self.image_paths["v2"], "B", pub=str(self.pub))
+        self.assertEqual(dev.bcb_hex(), before)
+        bad_booted = {
+            "active": 0, "booted": 1, "min_rollback": 0,
+            "slots": [slot(su.ST_GOOD, rbi=0), slot(su.ST_BAD, rbi=0)],
+        }
+        with self.assertRaisesRegex(fsm.FsmError, "booted slot B is bad"):
+            fsm.Device.from_bcb_bytes(su.bcb_pack(bad_booted))
+        dev2 = fsm.Device(bad_booted)
+        self.assertTrue(any("booted slot B is bad" in x for x in dev2.invariants()))
+
+    def test_scenario_json_and_output_errors_clean(self):
+        cases = [
+            ("dup", '{"schema":"wozix-ota-sim/1","schema":"wozix-ota-sim/1",'
+                    '"name":"dup","steps":[{"op":"boot","expect":"A"}]}',
+             "duplicate JSON key"),
+            ("nan", '{"schema":"wozix-ota-sim/1","name":NaN,'
+                    '"steps":[{"op":"boot","expect":"A"}]}',
+             "non-finite JSON constant"),
+        ]
+        for label, text, frag in cases:
+            path = self.tmp_path / ("scenario-" + label + ".json")
+            path.write_text(text, encoding="ascii")
+            p = run_cmd([str(TOOLS / "wozix-ota-fsm.py"), "simulate",
+                         "--scenario", str(path)])
+            with self.subTest(label=label):
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(p.stdout, "")
+                self.assertIn(frag, p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+        bad_docs = [
+            {"schema": "wozix-ota-sim/1", "name": "x", "steps": []},
+            {"schema": "wozix-ota-sim/1", "name": "x",
+             "steps": [{"op": "boot"}]},
+            {"schema": "wozix-ota-sim/1", "name": "x",
+             "steps": [{"op": "stage", "manifest": "m", "image": "i", "slot": "B"}]},
+            {"schema": "wozix-ota-sim/1", "name": "x",
+             "steps": [{"op": "stage", "manifest": "m", "image": "i",
+                        "slot": "B", "pubkey": "p", "keyring": "k"}]},
+            {"schema": "wozix-ota-sim/1", "name": "x",
+             "steps": [{"op": "boot", "expect": "A", "extra": 1}]},
+        ]
+        for n, doc in enumerate(bad_docs):
+            path = self.tmp_path / ("bad-schema-%d.json" % n)
+            path.write_text(json.dumps(doc), encoding="ascii")
+            p = run_cmd([str(TOOLS / "wozix-ota-fsm.py"), "simulate",
+                         "--scenario", str(path)])
+            with self.subTest(n=n):
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(p.stdout, "")
+                self.assertTrue(p.stderr.startswith("wozix-ota-fsm: scenario:"))
+                self.assertNotIn("Traceback", p.stderr)
+        good = self.tmp_path / "scenario-out.json"
+        good.write_text(json.dumps({"schema": "wozix-ota-sim/1", "name": "out",
+                                    "steps": [{"op": "boot", "expect": "A"}]}),
+                        encoding="ascii")
+        missing = self.tmp_path / "missing-dir" / "result.json"
+        p = run_cmd([str(TOOLS / "wozix-ota-fsm.py"), "simulate",
+                     "--scenario", str(good), "--out", str(missing)])
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, "")
+        self.assertTrue(p.stderr.startswith("wozix-ota-fsm: "))
+        self.assertNotIn("Traceback", p.stderr)
+
     def test_invariants_detect_broken_states(self):
         dev = fsm.Device.initial("A")
         b = copy.deepcopy(dev.bcb)

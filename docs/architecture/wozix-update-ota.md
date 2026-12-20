@@ -55,7 +55,10 @@ schema.
 
 `signature.key_id` is `sha256(pubkey DER)`. Ed25519 is deterministic, so
 packing the same image, commit, epoch and key twice yields byte-identical
-manifests.
+manifests. Schema validation is strict: hex digests/commits must be exact
+lowercase strings (no trailing newline or integer coercion), integer fields
+reject booleans/floats, `signature.value` must decode to exactly 64 bytes,
+and JSON loaders reject duplicate keys and non-finite constants (NaN/Infinity).
 
 ## Commands
 
@@ -69,12 +72,15 @@ wozix-update.py diff   --old old.json --new new.json \
 ```
 
 - **pack** hashes the image, builds the 256-chunk list and signs it when a
-  key is given. `--unit 1` and any non-4 unit are refused.
+  key is given. `--unit 1` and any non-4 unit are refused; empty
+  `--signing-key`/`--keyring`/`--version` values and malformed key files fail
+  cleanly with exit 1 (no traceback).
 - **verify** is fail-closed. It validates the schema, refuses `unit: 1`,
   requires a signature (or an explicit `--allow-unsigned` for integrity-only
   checks), checks `key_id`, verifies Ed25519, then the image size, whole
   SHA-256 and every chunk SHA-256. A bit flip, a truncated image, a wrong
-  key, a missing chunk or a tampered signed body all exit 1.
+  key, a missing chunk, malformed JSON/key bytes or a tampered signed body
+  all exit 1; empty `--bcb`/`--keyring` arguments are not silently ignored.
 - **diff** compares two manifests for changed 64 KiB chunks; with both
   images it also reports the exact changed 512-byte blocks and the delta
   speedup over the full 32,768-block flash (the numbers the writer needs to
@@ -153,15 +159,18 @@ It covers manifest/1 pack/verify/diff positives and fail-closed negatives
 signed manifest), asserts byte-deterministic pack and verify output, and
 leaks no `/tmp` files. It is wired into `scripts/test-host-scripts.sh`.
 
-`tools/test-wozix-update.py` (HOST, ~14 s, A2-2241/A2-2270): deterministic
-unit/CLI suite using seeded Ed25519 keys and deterministic 16 MiB images
-under one auto-cleaned temporary directory. It covers manifest/1
-schema/canonical/diff basics plus signed A/B manifest/2 pack/verify
-determinism and fail-closed negative signature, hash, missing/unknown/attacker
-key, wrong-slot, active-slot, below-floor rollback, keyring
-rotation/revocation, schema confusion, argument guards, and `--json`
+`tools/test-wozix-update.py` (HOST, ~14 s, A2-2241/A2-2270/A2-2398):
+deterministic unit/CLI suite using seeded Ed25519 keys and deterministic
+16 MiB images under one auto-cleaned temporary directory. It covers
+manifest/1 schema/canonical/diff basics plus signed A/B manifest/2
+pack/verify determinism and fail-closed negative signature, hash,
+missing/unknown/attacker key, wrong-slot, active-slot, below-floor rollback,
+keyring rotation/revocation, schema confusion, argument guards, and `--json`
 pack/verify results for both manifest/1 and delegated manifest/2 (including
-empty stdout on refusals). It is wired into both `scripts/test-host-scripts.sh`
-and `scripts/test-trunk-ci.sh --host-only`.
+empty stdout on refusals). A2-2398 adds strict type/anchor/signature-length
+schema guards, duplicate/non-finite JSON rejection, malformed OpenSSL
+key-file clean failures, and empty `--signing-key`/`--version`/`--bcb`
+guards. It is wired into both `scripts/test-host-scripts.sh` and
+`scripts/test-trunk-ci.sh --host-only`.
 `wozix-ota-bridge.py` remains the explicit manifest/1 → slot-package
 conversion tool ([wozix-ota-bridge.md](wozix-ota-bridge.md)).
