@@ -113,6 +113,25 @@ Bounded HOST-only protocol/framing/session-mux hardening in
   `tools/Makefile`) covers mux IDs/limits, routing, windows, window-adjust
   overflow, bridge bounds and framed-session fragmentation/atomicity.
 
+## Hardening (A2-2462)
+
+- **Allow-list validation:** `Session(allowed_methods=...,
+  allowed_channel_types=..., allowed_requests=...)` requires explicit
+  sequences of non-empty visible-ASCII names; strings/bytes are rejected
+  instead of being split into characters, and commas, controls and non-ASCII
+  characters fail closed. Empty tuples remain valid deny-all policy.
+  `encode_userauth_failure()` applies the same name validation.
+- **Userauth service:** a `USERAUTH_REQUEST` must name service
+  `ssh-connection`; any other service moves the session to terminal `FAILED`
+  before username/auth state is recorded. Method-specific key data remains
+  opaque bytes and is never parsed as a key.
+- **PTY framing tests:** `pty-req` request payloads (terminal string, four
+  uint32 fields, opaque modes string) round-trip through the cleartext wire
+  oracle and `Session`/`FramedSession`; want_reply true/false, denied and
+  unknown requests, malformed/wrong-channel frames and post-close feed all
+  fail closed. Pure-HOST regressions live in
+  `tools/test-bench-a-gateway-regressions.py`.
+
 ## Vectors
 
 `tools/sshv2_session_vectors.json` holds one known-good sequence
@@ -139,6 +158,7 @@ test, so the vectors are not circular.
 
 HOST: `python3 -I -B tools/test-sshv2-session.py` (12 tests),
 `tools/test-bench-a-session-mux.py` (13 tests, A2-2432),
+`tools/test-bench-a-gateway-regressions.py` (17 tests, A2-2462),
 `tools/test-bench-a-ssh-gateway.py` (15), `tools/test-a2-bench-a-gateway.py`
 (24), `tools/test-bench-a-stage1-gateway.py` (18), and
 `scripts/test-a2sshgw.sh` (24 loopback checks). Run twice for A2-2198;

@@ -73,6 +73,14 @@ Host apple2e
   guest PTY stays 80×24.
 - **Structured logging (A2-1471):** `--log-format json` emits one object per
   event on stderr (`session_start`, `naws`, `session_end`, `error`).
+- **CLI validation (A2-2462):** `--host`/`--bind` must be non-empty printable
+  ASCII tokens; `--port` must be 1..65535; timeouts must be finite and >= 0;
+  `--max-sessions >= 0`; `--cols`/`--rows` are 0..65535; an empty
+  `--session-dir` is refused. Bad values exit 4 with
+  `wozix-bridge: invalid argument detail=invalid --port ...` before any slot
+  or socket. The `$SSH_USER_AUTH` gate accepts only a well-formed
+  `publickey <key>` line; a bare/blank `publickey` line is refused as a
+  malformed publickey proof entry (exit 4).
 - **Exit codes:** 0 clean, 1 setup/transport error, 2 idle/session limit,
   3 session cap, 4 policy refusal (auth or non-private target).
 - **PTY hygiene:** when stdin is a tty the bridge sets it raw and restores the
@@ -105,6 +113,8 @@ The A2-1471 contract suite adds the sshd public-key-only policy, the
 (and stale-slot reclaim), NAWS on start/SIGWINCH, full-duplex ANSI/ESC/`^C`
 relay, CRLF, clean EOF in both directions, a mid-session reset, JSON logging
 and `--check`: 52 checks, 0 failed, no serial device and no external network.
+`tools/test-bench-a-gateway-regressions.py` (A2-2462) adds the malformed
+`publickey` proof and invalid CLI value regressions in the host gates.
 
 ## Limits
 
