@@ -4,7 +4,7 @@
 Host reference design: docs/architecture/a2hid.md (A2-2164); bench wiring:
 docs/hardware/a2hid-ch9329.md.
 
-    a2hid.py --dry-run "HELLO"
+    a2hid.py --dry-run "HELLO"        (--mock is an alias for --dry-run)
     a2hid.py --device /dev/ttyACM0 --delay-ms 12 "HELLO\r"
     a2hid.py --pty /dev/pts/3 --key ctrl-a --key up
     a2hid.py --dry-run --mouse-move=10,-5 --mouse-click left --mouse-wheel 1
@@ -463,6 +463,8 @@ def parse_key_name(name):
 
 
 def text_to_events(text):
+    if not isinstance(text, str):
+        raise ValueError(f"text must be str, got {type(text).__name__}")
     events = []
     for ch in text:
         events.extend(char_to_events(ch))
@@ -659,7 +661,12 @@ class DryRunTransport:
         self.frames = []
 
     def write(self, data):
-        self.frames.append(bytes(data))
+        frame = _coerce_bytes(data, DeviceError, "frame")
+        try:
+            decode_packet(frame)
+        except FrameError as exc:
+            raise DeviceError(f"dry-run write malformed frame: {exc}") from exc
+        self.frames.append(frame)
 
     def read_frame(self, cmd):
         raw = encode_frame((cmd | REPLY_OK_MASK) & 0xFF, b"\x00")
@@ -781,7 +788,8 @@ def main(argv=None):
                     metavar="STEPS", help="mouse wheel steps, signed (repeatable)")
     ap.add_argument("--device", help="serial device, e.g. /dev/ttyACM0")
     ap.add_argument("--pty", help="PTY slave path for loopback testing")
-    ap.add_argument("--dry-run", action="store_true", help="print frames, send nothing")
+    ap.add_argument("--dry-run", "--mock", action="store_true", dest="dry_run",
+                    help="print frames, send nothing (--mock is an alias)")
     ap.add_argument("--delay-ms", type=_strict_int, default=0, help="delay between frames")
     ap.add_argument("--timeout-ms", type=_strict_int, default=1000,
                     help="reply timeout in milliseconds (default 1000)")
@@ -823,10 +831,13 @@ def main(argv=None):
         ap.error("nothing to send")
     if args.dry_run:
         if json_mode:
-            print(json.dumps({
+            doc = {
                 "ok": True, "dry_run": True, "count": len(frames),
                 "timeout_ms": args.timeout_ms, "delay_ms": args.delay_ms,
-                "frames_hex": [frame.hex() for frame in frames]}))
+                "frames_hex": [frame.hex() for frame in frames]}
+            if "--mock" in effective:
+                doc["mock"] = True
+            print(json.dumps(doc))
         else:
             for frame in frames:
                 print(frame.hex())
