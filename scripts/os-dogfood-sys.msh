@@ -1,4 +1,5 @@
 # A2-1928 Pillar 2 (part B): system info tools + scans on RC4.
+# A2-2448 adds A2-2440 dogfood option coverage (stat -c, du -sk).
 # Staged at /root/os-dogfood-sys.msh; appends to the p2.log of part A.
 D=/root/os-dogfood
 cd $D
@@ -37,4 +38,11 @@ du -s tarin > p2-dus.out
 echo P2 dus rc=$? >> p2.log
 du -a tarin > p2-dua.out
 echo P2 dua rc=$? >> p2.log
+# A2-2448: A2-2440 dogfood option gaps (stat -c, du -k).
+stat -c %n p2-catbig.out > p2-statn.out
+echo P2 statn rc=$? >> p2.log
+stat -c %F p2-catbig.out > p2-statf.out
+echo P2 statf rc=$? >> p2.log
+du -sk tarin > p2-dusk.out
+echo P2 dusk rc=$? >> p2.log
 echo P2-SYS-DONE >> p2.log
