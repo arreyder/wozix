@@ -20,6 +20,14 @@ Two input modes share one evaluator:
   by the MAME/ROCK scenario in the same scenario spec.  Missing or skipped
   required runs/workloads yield ``SKIP`` (exit 3), never ``PASS`` (exit 0).
 
+An optional scenario ``interactive_forms`` matrix (A2-2208) rotates typed
+command probes (e.g. ``ls -al /``, ``ls -a /``, ``ls -l /``, ``ls -d /``,
+``ls -C /``, ``ls -R /etc``, ``du -s /bin``, ``wc -l /etc/motd``) through
+the same concurrent scheduler.  Per-form p50/p95/p99/max/mean and throughput
+are emitted in ``form_metrics`` and gated by explicit three-value form
+contracts (``form: "<command>"``) at users=4; measured interactive samples
+carry ``"form"`` and a missing form is SKIP, never PASS.
+
 Let ``N`` be the interactive user count and ``W`` the observed window in
 seconds.  Latency metrics are seconds (nearest-rank percentiles over all
 probes/requests/traversals in the window); throughput is operations/second
@@ -66,8 +74,10 @@ CANONICAL_SCORER_PATH = (Path(__file__).resolve().parents[1] /
 REQUIRED_WORKLOADS = ("fs", "http", "interactive")
 SCHED_PRIORITY = ("interactive", "http", "fs")
 REQUIRED_METRICS = ("p50_s", "p95_s", "p99_s")
+FORM_METRICS = ("p50_s", "p95_s", "p99_s", "max_s", "mean_s")
 VALID_USERS = (1, 2, 3, 4)
 MAX_TOLERANCE_PCT = 25.0
+MAX_FORMS = 32
 DEFAULT_QUANTUM_HZ = 60
 DEFAULT_DRAIN_LIMIT_S = 10.0
 MAX_EVENTS_PER_RUN = 200000
@@ -110,6 +120,7 @@ class Contract:
     qualified_by: str
     source: str
     xfail_issue: str | None = None
+    form: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -179,8 +190,13 @@ def compute_floor(baseline: float, tolerance_pct: float, unit: str = "ops/s") ->
     return math.floor(round(raw * 100.0, 9)) / 100.0
 
 
-def validate_contracts(doc: Any, where: str = "contracts") -> list:
-    """Validate and return normalized contracts from a contract document."""
+def validate_contracts(doc: Any, where: str = "contracts",
+                       form_names: list[str] | None = None) -> list:
+    """Validate and return normalized contracts from a contract document.
+
+    When the scenario declares interactive command forms, ``form_names`` is the
+    closed set of allowed form selectors; a form contract must name one of them.
+    """
     if not isinstance(doc, dict):
         raise TailError("%s: expected an object" % where)
     if doc.get("schema") != CONTRACTS_SCHEMA:
@@ -240,6 +256,24 @@ def validate_contracts(doc: Any, where: str = "contracts") -> list:
         if direction == "higher" and not metric.startswith("throughput_"):
             raise TailError("%s.metric: higher-bound contracts need a "
                             "throughput metric" % what)
+        form = raw.get("form")
+        if form is not None:
+            if not isinstance(form, str) or not form:
+                raise TailError("%s.form: expected a non-empty string" % what)
+            if workload != "interactive":
+                raise TailError("%s.form: only interactive workload contracts "
+                                "may select a form" % what)
+            if direction != "lower" or kind != "workstation-tail-latency":
+                raise TailError("%s.form: form contracts must be lower-bound "
+                                "latency contracts" % what)
+            if metric not in FORM_METRICS:
+                raise TailError("%s.form: form metric must be one of %s" %
+                                (what, ", ".join(FORM_METRICS)))
+            if form_names is None:
+                raise TailError("%s.form: scenario declares no interactive_forms" %
+                                what)
+            if form not in form_names:
+                raise TailError("%s.form: unknown interactive form %r" % (what, form))
         users = _integer(raw.get("users"), what + ".users", 1, 4)
         unit = raw.get("unit")
         if direction == "lower" and unit != "s":
@@ -303,7 +337,7 @@ def validate_contracts(doc: Any, where: str = "contracts") -> list:
             workload=workload, metric=metric, users=users,
             objective=objective, baseline=baseline, tolerance_pct=tolerance,
             bound=bound, qualified=qualified, qualified_by=qualified_by,
-            source=source, xfail_issue=xfail))
+            source=source, xfail_issue=xfail, form=form))
         if direction == "lower" and workload == "interactive" and metric in REQUIRED_METRICS:
             coverage.add((users, metric))
         if direction == "higher":
@@ -493,7 +527,8 @@ def validate_canonical_contracts(doc: Any, scenario_name: str | None = None,
 
 def load_canonical_contracts(path: str | Path | None = None,
                              scenario_name: str | None = None,
-                             quantum_hz: int | None = None) -> list:
+                             quantum_hz: int | None = None,
+                             skip_scenario_mismatch: bool = False) -> list:
     p = Path(path) if path is not None else default_canonical_contracts_path()
     try:
         text = p.read_text(encoding="utf-8")
@@ -505,6 +540,9 @@ def load_canonical_contracts(path: str | Path | None = None,
     except json.JSONDecodeError as exc:
         raise TailError("cannot parse canonical contracts %s: %s" %
                         (p, exc)) from exc
+    if (skip_scenario_mismatch and isinstance(doc, dict) and
+            scenario_name is not None and doc.get("scenario") != scenario_name):
+        return []
     return validate_canonical_contracts(doc, scenario_name=scenario_name,
                                         quantum_hz=quantum_hz)
 
@@ -548,6 +586,65 @@ def _validate_workload_params(model: Any) -> None:
     _nonneg(fs.get("jitter_s"), "scenario.model.fs.jitter_s")
     _integer(fs.get("entries_per_traversal"),
              "scenario.model.fs.entries_per_traversal", 1)
+
+
+def _validate_interactive_forms(forms: Any) -> list:
+    """Validate the optional interactive command-form matrix (A2-2208)."""
+    if not isinstance(forms, list) or not forms:
+        raise TailError("scenario.interactive_forms: expected a non-empty list")
+    if len(forms) > MAX_FORMS:
+        raise TailError("scenario.interactive_forms: at most %d forms" % MAX_FORMS)
+    out = []
+    names = set()
+    flags_seen = set()
+    for index, raw in enumerate(forms):
+        what = "scenario.interactive_forms[%d]" % index
+        if not isinstance(raw, dict):
+            raise TailError("%s: expected an object" % what)
+        extra = set(raw) - {"name", "flags", "base_service_s", "jitter_s",
+                            "note", "dogfood_contract"}
+        if extra:
+            raise TailError("%s: unexpected keys %s" % (what, sorted(extra)))
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise TailError("%s.name: expected non-empty command string" % what)
+        if name in names:
+            raise TailError("%s.name: duplicate interactive form %r" % (what, name))
+        names.add(name)
+        tokens = set(name.split())
+        flags = raw.get("flags")
+        if not isinstance(flags, list) or not flags:
+            raise TailError("%s.flags: expected a non-empty list" % what)
+        seen_flags = set()
+        for flag in flags:
+            if not isinstance(flag, str) or not flag.startswith("-") or len(flag) < 2:
+                raise TailError("%s.flags: %r must be an option token" % (what, flag))
+            if flag in seen_flags:
+                raise TailError("%s.flags: duplicate flag %r" % (what, flag))
+            if flag not in tokens:
+                raise TailError("%s.flags: %r is not a token of command %r" %
+                                (what, flag, name))
+            seen_flags.add(flag)
+            flags_seen.add(flag)
+        _positive(raw.get("base_service_s"), what + ".base_service_s")
+        _nonneg(raw.get("jitter_s"), what + ".jitter_s")
+        note = raw.get("note")
+        if note is not None and (not isinstance(note, str) or not note):
+            raise TailError("%s.note: expected non-empty string" % what)
+        dogfood = raw.get("dogfood_contract")
+        if dogfood is not None and (not isinstance(dogfood, str) or not dogfood):
+            raise TailError("%s.dogfood_contract: expected non-empty string" % what)
+        out.append({
+            "name": name, "flags": list(flags),
+            "base_service_s": float(raw["base_service_s"]),
+            "jitter_s": float(raw["jitter_s"]),
+        })
+    if len(out) < 2:
+        raise TailError("scenario.interactive_forms: at least two forms are required")
+    if len(flags_seen) < 2:
+        raise TailError("scenario.interactive_forms: must exercise at least two "
+                        "distinct command flags")
+    return out
 
 
 def _validate_mame_rock(spec: Any, scenario_users: list) -> None:
@@ -619,15 +716,31 @@ def validate_scenario(doc: Any, canonical_path: str | Path | None = None) -> dic
     if users != list(VALID_USERS):
         raise TailError("scenario.users: expected [1, 2, 3, 4]")
     _validate_workload_params(doc.get("model"))
-    contracts = validate_contracts(doc.get("contracts"), "scenario.contracts")
+    forms = []
+    if "interactive_forms" in doc:
+        forms = _validate_interactive_forms(doc.get("interactive_forms"))
+    form_names = [f["name"] for f in forms]
+    contracts = validate_contracts(doc.get("contracts"), "scenario.contracts",
+                                   form_names=form_names)
+    if forms:
+        for form in form_names:
+            if not any(c.form == form and c.metric == "p95_s" and c.users == 4
+                       for c in contracts):
+                raise TailError("scenario.contracts: missing explicit p95_s "
+                                "ceiling for interactive form %r at users=4" %
+                                form)
     _validate_mame_rock(doc.get("mame_rock"), users)
     canonical_contracts = load_canonical_contracts(
-        canonical_path, scenario_name=name, quantum_hz=quantum_hz)
-    return {"name": name, "seed": seed, "users": list(users),
+        canonical_path, scenario_name=name, quantum_hz=quantum_hz,
+        skip_scenario_mismatch=(canonical_path is None))
+    meta = {"name": name, "seed": seed, "users": list(users),
             "duration_s": duration, "warmup_s": warmup,
             "quantum_hz": quantum_hz, "contracts": contracts,
             "canonical_schema": CANONICAL_CONTRACTS_SCHEMA,
             "canonical_contracts": canonical_contracts}
+    if forms:
+        meta["forms"] = [f["name"] for f in forms]
+    return meta
 
 
 def load_scenario(path: str | Path,
@@ -700,7 +813,7 @@ def aggregate_samples(samples: list, bytes_key: str = "bytes",
 
 
 def _arrivals(model: dict, users: int, seed: int, hz: int,
-              duration_ticks: int) -> dict:
+              duration_ticks: int, forms: list | None = None) -> dict:
     """Generate deterministic arrival lists for one user-count run."""
     events = {"interactive": [], "http": [], "fs": []}
     inter = model["interactive"]
@@ -713,14 +826,19 @@ def _arrivals(model: dict, users: int, seed: int, hz: int,
         seq = 0
         while tick < duration_ticks:
             seq += 1
-            events["interactive"].append({
+            form = forms[(user + seq - 1) % len(forms)] if forms else None
+            base_s = form["base_service_s"] if form else inter["base_service_s"]
+            jitter_s = form["jitter_s"] if form else inter["jitter_s"]
+            ev = {
                 "workload": "interactive", "user": user, "seq": seq,
                 "arrival_tick": tick,
                 "service_ticks": _service_ticks(
-                    float(inter["base_service_s"]),
-                    float(inter["jitter_s"]), rng, hz),
+                    float(base_s), float(jitter_s), rng, hz),
                 "bytes": 0, "entries": 0,
-            })
+            }
+            if form:
+                ev["form"] = form["name"]
+            events["interactive"].append(ev)
             tick += period
             if len(events["interactive"]) > MAX_EVENTS_PER_RUN:
                 raise TailError("model produced too many interactive events")
@@ -763,7 +881,11 @@ def _run_model(scenario: dict, users: int, seed: int) -> dict:
     window_s = (duration_ticks - warm_ticks) / float(hz)
     if window_s <= 0:
         raise TailError("model window is empty")
-    events = _arrivals(scenario["model"], users, seed, hz, duration_ticks)
+    forms = scenario.get("interactive_forms") or None
+    if forms:
+        forms = _validate_interactive_forms(forms)
+    events = _arrivals(scenario["model"], users, seed, hz, duration_ticks,
+                       forms=forms)
     flat = []
     for name in REQUIRED_WORKLOADS:
         flat.extend(events[name])
@@ -793,7 +915,7 @@ def _run_model(scenario: dict, users: int, seed: int) -> dict:
             if job["rem"] == 0:
                 queues[job["workload"]].popleft()
                 if warm_ticks <= job["arrival_tick"] < duration_ticks:
-                    samples[job["workload"]].append({
+                    rec = {
                         "workload": job["workload"],
                         "user": job["user"],
                         "seq": job["seq"],
@@ -803,7 +925,10 @@ def _run_model(scenario: dict, users: int, seed: int) -> dict:
                         "bytes": job["bytes"],
                         "entries": job["entries"],
                         "completed": True,
-                    })
+                    }
+                    if "form" in job:
+                        rec["form"] = job["form"]
+                    samples[job["workload"]].append(rec)
         if now >= duration_ticks and idx >= len(flat):
             pending = sum(len(q) for q in queues.values())
             if pending == 0:
@@ -814,7 +939,7 @@ def _run_model(scenario: dict, users: int, seed: int) -> dict:
             while queues[name]:
                 job = queues[name].popleft()
                 if warm_ticks <= job["arrival_tick"] < duration_ticks:
-                    samples[name].append({
+                    rec = {
                         "workload": name,
                         "user": job["user"],
                         "seq": job["seq"],
@@ -824,7 +949,10 @@ def _run_model(scenario: dict, users: int, seed: int) -> dict:
                         "bytes": job["bytes"],
                         "entries": job["entries"],
                         "completed": False,
-                    })
+                    }
+                    if "form" in job:
+                        rec["form"] = job["form"]
+                    samples[name].append(rec)
     metrics = {}
     for name in REQUIRED_WORKLOADS:
         recs = samples[name]
@@ -846,6 +974,35 @@ def _run_model(scenario: dict, users: int, seed: int) -> dict:
             "throughput_entries_s": round(agg["entries"] / window_s, 4),
             "incomplete": agg["incomplete"],
         }
+    form_metrics = None
+    if forms:
+        form_samples = {f["name"]: [] for f in forms}
+        for rec in samples["interactive"]:
+            form = rec.get("form")
+            if form not in form_samples:
+                raise TailError("model produced sample for unknown form %r" % form)
+            form_samples[form].append(rec)
+        form_metrics = {}
+        for name in form_samples:
+            recs = form_samples[name]
+            if not recs:
+                raise TailError("model produced no samples for interactive form %r" %
+                                name)
+            agg = aggregate_samples(recs)
+            form_metrics[name] = {
+                "count": agg["count"],
+                "p50_s": agg["p50_s"],
+                "p95_s": agg["p95_s"],
+                "p99_s": agg["p99_s"],
+                "max_s": agg["max_s"],
+                "mean_s": agg["mean_s"],
+                "throughput_ops_s": round(agg["count"] / window_s, 4),
+                "bytes": agg["bytes"],
+                "throughput_bytes_s": round(agg["bytes"] / window_s, 4),
+                "entries": agg["entries"],
+                "throughput_entries_s": round(agg["entries"] / window_s, 4),
+                "incomplete": agg["incomplete"],
+            }
     result = {
         "schema": RESULT_SCHEMA,
         "mode": "sim",
@@ -869,6 +1026,13 @@ def _run_model(scenario: dict, users: int, seed: int) -> dict:
         result["interactive_samples_by_user"] = by_user
     else:
         result["interactive_samples_by_user"] = {"0": metrics["interactive"]["count"]}
+    if forms:
+        result["form_metrics"] = form_metrics
+        result["interactive_samples_by_form"] = {
+            f["name"]: len([r for r in samples["interactive"]
+                            if r.get("form") == f["name"]])
+            for f in forms
+        }
     return result
 
 
@@ -876,6 +1040,20 @@ def _run_model(scenario: dict, users: int, seed: int) -> dict:
 # contract evaluation
 
 def _metric_value(run: dict, contract: Contract) -> float:
+    if contract.form is not None:
+        form_metrics = run.get("form_metrics", {})
+        workload_metrics = form_metrics.get(contract.form)
+        if not isinstance(workload_metrics, dict):
+            raise TailError("missing metrics for interactive form %s" %
+                            contract.form)
+        if contract.metric not in workload_metrics:
+            raise TailError("missing form metric %s.%s" %
+                            (contract.form, contract.metric))
+        value = workload_metrics[contract.metric]
+        if value is None:
+            raise TailError("form metric %s.%s is null" %
+                            (contract.form, contract.metric))
+        return round(float(value), 6)
     metrics = run["metrics"]
     workload_metrics = metrics.get(contract.workload)
     if not isinstance(workload_metrics, dict):
@@ -902,6 +1080,8 @@ def _eval_contract(contract: Contract, measured: float) -> dict:
         "tolerance_pct": contract.tolerance_pct,
         "measured": round(measured, 6),
     }
+    if contract.form is not None:
+        row["form"] = contract.form
     if contract.direction == "lower":
         row["ceiling"] = contract.bound
         row["objective_met"] = measured <= contract.objective + ABS_TOL
@@ -1050,6 +1230,23 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
                                "missing interactive user samples (SKIP != PASS)"),
                 })
                 continue
+            if (contract.form is not None and
+                    contract.form not in run.get("form_metrics", {})):
+                row = {
+                    "name": contract.name,
+                    "kind": contract.kind,
+                    "workload": contract.workload,
+                    "form": contract.form,
+                    "metric": contract.metric,
+                    "users": users,
+                    "unit": contract.unit,
+                    "direction": contract.direction,
+                    "status": "SKIP",
+                    "reason": "missing interactive form %s samples (SKIP != PASS)" %
+                              contract.form,
+                }
+                rows.append(row)
+                continue
             if contract.workload not in run.get("metrics", {}):
                 rows.append({
                     "name": contract.name,
@@ -1098,13 +1295,18 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
             if int(wm.get("incomplete", 0)) > 0:
                 reasons.append("%s has %d incomplete samples" %
                                (wname, wm["incomplete"]))
+        for fname, fm in run.get("form_metrics", {}).items():
+            incomplete += int(fm.get("incomplete", 0))
+            if int(fm.get("incomplete", 0)) > 0:
+                reasons.append("form %s has %d incomplete samples" %
+                               (fname, fm["incomplete"]))
         reasons.extend(eval_errors)
         has_fail = (any(r["status"] == "FAIL" for r in all_rows) or
                     incomplete > 0 or bool(eval_errors))
         has_skip = (bool(missing) or bool(skipped_workloads) or
                     any(r["status"] == "SKIP" for r in all_rows))
         verdict = "FAIL" if has_fail else ("SKIP" if has_skip else "PASS")
-        runs_out.append({
+        run_result = {
             "users": users,
             "window_s": run.get("window_s"),
             "metrics": run.get("metrics", {}),
@@ -1113,7 +1315,12 @@ def evaluate_result(scenario_doc: dict, mode: str, target: str,
             "canonical_contracts": canonical_rows,
             "reasons": reasons,
             "verdict": verdict,
-        })
+        }
+        if "form_metrics" in run:
+            run_result["form_metrics"] = run["form_metrics"]
+        if "interactive_samples_by_form" in run:
+            run_result["interactive_samples_by_form"] = run["interactive_samples_by_form"]
+        runs_out.append(run_result)
     counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
     canonical_counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
     for run in runs_out:
@@ -1163,7 +1370,8 @@ def simulate_scenario(scenario_doc: dict, seed: int | None = None,
 # ---------------------------------------------------------------------------
 # external measured samples (MAME/ROCK)
 
-def _validate_sample_records(run: Any, what: str, users: int) -> list:
+def _validate_sample_records(run: Any, what: str, users: int,
+                              form_names: list[str] | None = None) -> list:
     if not isinstance(run, dict):
         raise TailError("%s: expected an object" % what)
     raw_samples = run.get("samples")
@@ -1194,6 +1402,20 @@ def _validate_sample_records(run: Any, what: str, users: int) -> list:
             user = _integer(user, sw + ".user", 0, users - 1)
         elif user is not None:
             raise TailError("%s.user: only interactive samples carry user" % sw)
+        form = raw.get("form")
+        if form is not None:
+            if not isinstance(form, str) or not form:
+                raise TailError("%s.form: expected non-empty string" % sw)
+            if workload != "interactive":
+                raise TailError("%s.form: only interactive samples carry form" % sw)
+        if form_names:
+            if workload == "interactive" and form is None:
+                raise TailError("%s.form: interactive sample must name one of "
+                                "the declared forms" % sw)
+            if form is not None and form not in form_names:
+                raise TailError("%s.form: unknown interactive form %r" % (sw, form))
+        elif form is not None:
+            raise TailError("%s.form: scenario declares no interactive_forms" % sw)
         key = (workload, user)
         prev = seqs.get(key, 0)
         if seq <= prev:
@@ -1202,11 +1424,14 @@ def _validate_sample_records(run: Any, what: str, users: int) -> list:
         seqs[key] = seq
         bytes_n = _integer(raw.get("bytes", 0), sw + ".bytes", 0)
         entries_n = _integer(raw.get("entries", 0), sw + ".entries", 0)
-        records.append({
+        rec = {
             "workload": workload, "user": user, "seq": seq,
             "arrival_s": arrival, "latency_s": latency,
             "bytes": bytes_n, "entries": entries_n, "completed": ok,
-        })
+        }
+        if form is not None:
+            rec["form"] = form
+        records.append(rec)
     return records
 
 
@@ -1214,6 +1439,7 @@ def evaluate_samples(scenario_doc: dict, doc: Any,
                      canonical_path: str | Path | None = None) -> dict:
     """Evaluate a measured ``a2-tail-samples-v1`` document."""
     validation = validate_scenario(scenario_doc, canonical_path=canonical_path)
+    form_names = list(validation.get("forms", []))
     if not isinstance(doc, dict):
         raise TailError("samples: expected an object")
     if doc.get("schema") != SAMPLES_SCHEMA:
@@ -1266,13 +1492,16 @@ def evaluate_samples(scenario_doc: dict, doc: Any,
                           "skip_reason": skip_reason or "run skipped by producer"})
             continue
         window_s = _positive(raw.get("window_s"), what + ".window_s")
-        records = _validate_sample_records(raw, what, users)
+        records = _validate_sample_records(raw, what, users, form_names)
         grouped = {name: [] for name in REQUIRED_WORKLOADS}
+        form_grouped = {name: [] for name in form_names}
         failed = 0
         for rec in records:
             if not rec["completed"]:
                 failed += 1
             grouped[rec["workload"]].append(rec)
+            if rec["workload"] == "interactive" and rec.get("form") in form_grouped:
+                form_grouped[rec["form"]].append(rec)
         skipped_workloads = []
         if raw.get("skipped_workloads") is not None:
             if not isinstance(raw["skipped_workloads"], list):
@@ -1295,6 +1524,9 @@ def evaluate_samples(scenario_doc: dict, doc: Any,
             for u in range(users):
                 if u not in present_users:
                     missing.append("interactive-user-%d" % u)
+        for fname in form_names:
+            if not form_grouped[fname]:
+                missing.append("interactive-form-%s" % fname)
         metrics = {}
         for name in REQUIRED_WORKLOADS:
             recs = grouped[name]
@@ -1320,7 +1552,7 @@ def evaluate_samples(scenario_doc: dict, doc: Any,
         if "interactive" in grouped:
             for rec in grouped["interactive"]:
                 by_user[str(rec["user"])] += 1
-        built.append({
+        run_built = {
             "users": users,
             "window_s": window_s,
             "metrics": metrics,
@@ -1328,7 +1560,33 @@ def evaluate_samples(scenario_doc: dict, doc: Any,
             "missing": missing,
             "errors": run_errors,
             "interactive_samples_by_user": by_user,
-        })
+        }
+        if form_names:
+            form_metrics = {}
+            for fname in form_names:
+                recs = form_grouped[fname]
+                if not recs:
+                    continue
+                agg = aggregate_samples(recs)
+                form_metrics[fname] = {
+                    "count": agg["count"],
+                    "p50_s": agg["p50_s"],
+                    "p95_s": agg["p95_s"],
+                    "p99_s": agg["p99_s"],
+                    "max_s": agg["max_s"],
+                    "mean_s": agg["mean_s"],
+                    "throughput_ops_s": round(agg["count"] / window_s, 4),
+                    "bytes": agg["bytes"],
+                    "throughput_bytes_s": round(agg["bytes"] / window_s, 4),
+                    "entries": agg["entries"],
+                    "throughput_entries_s": round(agg["entries"] / window_s, 4),
+                    "incomplete": agg["incomplete"],
+                }
+            run_built["form_metrics"] = form_metrics
+            run_built["interactive_samples_by_form"] = {
+                fname: len(form_grouped[fname]) for fname in form_names
+            }
+        built.append(run_built)
     return evaluate_result(scenario_doc, "samples", target, built,
                            skipped=skipped, errors=[],
                            canonical_path=canonical_path)
@@ -1368,12 +1626,14 @@ def _selftest_checks(doc: dict, canonical_path: str | Path | None = None) -> lis
     ck(all(r["metrics"]["interactive"]["throughput_ops_s"] > 0
            for r in good1["runs"]),
        "interactive throughput reported for every user count")
-    ck(validation.get("canonical_schema") == CANONICAL_CONTRACTS_SCHEMA,
-       "canonical a2-perf-contracts-v1 table validated via os-dogfood scorer")
-    ck(len(validation.get("canonical_contracts", [])) == 36,
-       "canonical latency contracts cover 36 p50/p95/p99 x workload x user cells")
-    ck(good1.get("canonical_counts") == {"PASS": 36, "FAIL": 0, "SKIP": 0},
-       "known-good scenario passes all canonical latency contracts")
+    canonical_expected = bool(validation.get("canonical_contracts"))
+    if canonical_expected:
+        ck(validation.get("canonical_schema") == CANONICAL_CONTRACTS_SCHEMA,
+           "canonical a2-perf-contracts-v1 table validated via os-dogfood scorer")
+        ck(len(validation.get("canonical_contracts", [])) == 36,
+           "canonical latency contracts cover 36 p50/p95/p99 x workload x user cells")
+        ck(good1.get("canonical_counts") == {"PASS": 36, "FAIL": 0, "SKIP": 0},
+           "known-good scenario passes all canonical latency contracts")
 
     # Known-bad: overloaded background FS/HTTP model must FAIL contracts.
     bad_doc = json.loads(json.dumps(doc))
@@ -1386,8 +1646,9 @@ def _selftest_checks(doc: dict, canonical_path: str | Path | None = None) -> lis
        "known-bad overload model FAILs regression contracts")
     ck(any(r["verdict"] == "FAIL" for r in bad["runs"]),
        "known-bad overload has at least one FAIL run")
-    ck(bad.get("canonical_counts", {}).get("FAIL", 0) > 0,
-       "known-bad overload FAILs canonical latency contracts")
+    if canonical_expected:
+        ck(bad.get("canonical_counts", {}).get("FAIL", 0) > 0,
+           "known-bad overload FAILs canonical latency contracts")
 
     # Known-bad: skipped/missing samples never count as PASS.
     eng = {"schema": SAMPLES_SCHEMA, "scenario": doc["name"], "target": "MAME-test"}
@@ -1398,8 +1659,27 @@ def _selftest_checks(doc: dict, canonical_path: str | Path | None = None) -> lis
        "SKIP is never PASS (incomplete sample doc -> SKIP)")
     ck(skipped["counts"]["PASS"] == 0, "SKIP result has zero PASS runs")
     ck(skipped["counts"]["SKIP"] == 4, "SKIP result counts all missing runs as SKIP")
-    ck(skipped.get("canonical_counts", {}).get("PASS", 0) == 0,
-       "SKIP result has zero canonical PASS contracts")
+    if canonical_expected:
+        ck(skipped.get("canonical_counts", {}).get("PASS", 0) == 0,
+           "SKIP result has zero canonical PASS contracts")
+
+    forms = validation.get("forms", [])
+    if forms:
+        ck(all("form_metrics" in run and
+               set(run["form_metrics"]) == set(forms)
+               for run in good1["runs"]),
+           "known-good sim reports metrics for every declared interactive form")
+        bad_form_doc = json.loads(json.dumps(doc))
+        bad_form_doc["interactive_forms"][0]["base_service_s"] = 1.5
+        bad_form_doc["interactive_forms"][0]["jitter_s"] = 0.0
+        bad_form = simulate_scenario(bad_form_doc)
+        form_rows = [row for run in bad_form["runs"]
+                     for row in run["contracts"]
+                     if row.get("form") == forms[0]]
+        ck(any(row["status"] == "FAIL" and
+               "enforced ceiling" in row.get("reason", "")
+               for row in form_rows),
+           "known-bad slow interactive form FAILs its explicit ceiling")
 
     return checks
 
@@ -1449,16 +1729,22 @@ def main(argv: list | None = None) -> int:
         if args.validate:
             v = validate_scenario(scenario_doc,
                                   canonical_path=args.canonical_contracts)
-            print(json.dumps({
+            summary = {
                 "schema": SCENARIO_SCHEMA,
                 "scenario": v["name"],
                 "valid": True,
                 "users": v["users"],
                 "contracts": len(v["contracts"]),
-                "canonical_schema": v["canonical_schema"],
-                "canonical_contracts": len(v["canonical_contracts"]),
                 "mame_rock_required": True,
-            }, sort_keys=True))
+            }
+            if v.get("canonical_contracts"):
+                summary["canonical_schema"] = v["canonical_schema"]
+                summary["canonical_contracts"] = len(v["canonical_contracts"])
+            if v.get("forms"):
+                summary["forms"] = len(v["forms"])
+                summary["form_contracts"] = sum(
+                    1 for c in v["contracts"] if c.form is not None)
+            print(json.dumps(summary, sort_keys=True))
             return EXIT_PASS
         if args.self_test:
             checks = self_test(scenario_doc,
