@@ -13,15 +13,22 @@
 #if !defined(__mos__) && !defined(__CC65__)
 #include_next <sys/types.h>
 #define _MAUX_HOST_POSIX_TYPES 1
-/* A2-1972: glibc's blksize_t typedef is __USE_MISC/__USE_XOPEN_EXTENDED
- * only, and this header set is compiled with -std=c99 (no default
- * feature macros) by the host gates -- so the host header included
- * above often does NOT define it, and sys/stat.h's st_blksize then
- * fails with "unknown type name blksize_t". Supply the maux width in
- * exactly that case; when a host TU enables the feature macros
- * (e.g. -D_DEFAULT_SOURCE) glibc's own typedef is taken instead and
- * there is no duplicate. Cross builds never enter this block. */
-#if !defined(__USE_MISC) && !defined(__USE_XOPEN_EXTENDED)
+/* A2-1972: glibc's blksize_t typedef is feature-gated, and this header
+ * set is compiled with -std=c99 (no default feature macros) by the host
+ * gates -- so the host header included above often does NOT define it,
+ * and sys/stat.h's st_blksize then fails with "unknown type name
+ * blksize_t". Supply the maux width in exactly that case; when a host
+ * TU enables the feature macros glibc's own typedef is taken instead
+ * and there is no duplicate. Cross builds never enter this block.
+ * A2-2158: current glibc gates blksize_t on __USE_UNIX98 ||
+ * __USE_XOPEN2K8 and sets __blksize_t_defined (not only
+ * __USE_MISC/__USE_XOPEN_EXTENDED, and not __USE_XOPEN_EXTENDED at all
+ * under -std=gnu99 -D_POSIX_C_SOURCE=200809L as in the lsslot host
+ * test), so check the __USE_UNIX98/__USE_XOPEN2K8 macros and glibc's
+ * __blksize_t_defined sentinel as well. */
+#if !defined(__USE_MISC) && !defined(__USE_XOPEN_EXTENDED) && \
+    !defined(__USE_UNIX98) && !defined(__USE_XOPEN2K8) && \
+    !defined(__blksize_t_defined)
 typedef unsigned blksize_t;
 #endif
 #endif
