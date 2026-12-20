@@ -102,18 +102,21 @@ func TestOptionMatrixHostReference(t *testing.T) {
 		t.Logf("%-24s exit=%d stdout=%q stderr=%q", c.Name, side.Status,
 			truncOM(side.Stdout, 60), truncOM(side.Stderr, 60))
 	}
-	// Required option coverage for the OWNER P1 command list.
+	// Required option coverage for the OWNER P1 command list (A2-2255 adds
+	// the A2-2247 audit gaps: wc -m, cut -n, tr -t, head -c, the remaining
+	// grep modes, and tar create/list/verbose/extract options).
 	required := map[string][]string{
 		"cat":     {},
-		"head":    {"-n"},
+		"head":    {"-n", "-c"},
 		"tail":    {"-n", "-c"},
-		"wc":      {"-l", "-w", "-c"},
+		"wc":      {"-l", "-w", "-c", "-m"},
 		"sort":    {"-r", "-n", "-u"},
-		"grep":    {"-i", "-v", "-n", "-c"},
-		"cut":     {"-c", "-b", "-f"},
-		"tr":      {"-d", "-s", "-c"},
+		"grep":    {"-i", "-v", "-n", "-c", "-e", "-F", "-l", "-q", "-E"},
+		"cut":     {"-c", "-b", "-f", "-n"},
+		"tr":      {"-d", "-s", "-c", "-t"},
 		"stat":    {"-c"},
 		"/bin/du": {"-s", "-a"},
+		"tar":     {"-c", "-f", "-t", "-v", "-x", "-C"},
 	}
 	for cmd, flags := range required {
 		args, ok := argsByCmd[cmd]
