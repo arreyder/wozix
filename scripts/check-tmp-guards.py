@@ -8,8 +8,8 @@ Rules (per file):
   TMP-INLINE  `$(mktemp ...)` used inline as an argument (not captured in a
               variable): nobody can ever remove it, unless the script rebinds
               TMPDIR to a trapped scratch root.
-  CORE-NOLIM  a script that drives cargo test/run (ROCK/ephyra harnesses spawn
-              crash-testing mutants) without `ulimit -c 0`.
+  CORE-NOLIM  a script that drives cargo test/run/build (ROCK/ephyra harnesses
+              spawn crash-testing mutants) without `ulimit -c 0` before cargo.
 Usage: check-tmp-guards.py FILE...   (exit 1 and one line per finding)
 """
 import re
@@ -19,7 +19,7 @@ SUB = re.compile(r"\$\(\s*mktemp\b([^)]*)\)")
 ASSIGN = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*=\"?\$\(\s*mktemp\b")
 TRAP_EXIT = re.compile(r"(^|;)\s*trap\s+.*\b(EXIT|0)\b", re.M)
 SAFE_ARG = re.compile(r"build/|\$ROOT|\$\{ROOT|\$WORK|\$\{WORK|\s-p\b|--tmpdir|\$TMPDIR_ROOT")
-CARGO = re.compile(r"^\s*[^#]*\bcargo\s+(test|run)\b", re.M)
+CARGO = re.compile(r"^\s*[^#]*\bcargo\s+(?:test|run|build)\b", re.M)
 ULIMIT = re.compile(r"^\s*ulimit\s+(-S\s+|-H\s+)?-c\s+0\b", re.M)
 REBIND = re.compile(r"^\s*TMPDIR=\$[A-Za-z_]", re.M)
 
@@ -41,7 +41,9 @@ def check(path):
                 out.append(f"{path}:{n}:TMP-NOTRAP")
             if default_tmp and not rebound and not ASSIGN.search(line[: m.end()]):
                 out.append(f"{path}:{n}:TMP-INLINE")
-    if CARGO.search(text) and not ULIMIT.search(text):
+    cargo = CARGO.search(text)
+    if cargo and (not ULIMIT.search(text) or
+                  ULIMIT.search(text).start() > cargo.start()):
         out.append(f"{path}:0:CORE-NOLIM")
     return out
 

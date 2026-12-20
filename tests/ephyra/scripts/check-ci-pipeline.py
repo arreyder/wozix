@@ -46,6 +46,31 @@ def step_blocks(text):
     return {name: "\n".join(lines) for name, lines in blocks.items()}
 
 
+def command_entries(block):
+    lines = block.splitlines()
+    try:
+        start = next(i for i, line in enumerate(lines)
+                     if line.strip() == "commands:")
+    except StopIteration:
+        return []
+    entries, current = [], None
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= 4 and current is not None:
+            break
+        if line.lstrip().startswith("- "):
+            if current is not None:
+                entries.append(current)
+            current = line.lstrip()[2:].strip()
+        elif current is not None:
+            current += "\n" + line.strip()
+    if current is not None:
+        entries.append(current)
+    return entries
+
+
 def check(path):
     text = Path(path).read_text(encoding="utf-8")
     blocks = step_blocks(text)
@@ -77,6 +102,37 @@ def check(path):
                    "check-campaign-manifest.py", "publish-ci-artifact.py",
                    "cargo test"):
         need(script in runner, "trunk-ci runner: %s missing" % script)
+    need("$(ulimit -c)" in runner,
+         "trunk-ci runner: RLIMIT_CORE=0 readback missing")
+    need("TMPDIR must be outside /tmp" in runner,
+         "trunk-ci runner: TMPDIR /tmp guard missing")
+
+    # A2-2358 (A2-2346 G1/G2): every step begins with RLIMIT_CORE=0 and
+    # readback, and core-capable commands carry the guard inline so a fresh
+    # shell per ci command cannot drop the limit.
+    for name, block in blocks.items():
+        if "commands:" not in block:
+            continue
+        cmds = command_entries(block)
+        need(bool(cmds), "%s: commands missing" % name)
+        if not cmds:
+            continue
+        first = cmds[0]
+        need("ulimit -c 0" in first and "$(ulimit -c)" in first and
+             re.search(r"(?:==|=|!=|-eq|-ne)\s*[\"']?0\b", first) is not None,
+             "%s: first command lacks RLIMIT_CORE=0 guard/readback" % name)
+        for cmd in cmds:
+            risk = re.search(
+                r"\bcargo\s+(?:build|test|run)\b|\ba2-ephyra\b.*\bcampaign\b",
+                cmd)
+            if not risk:
+                continue
+            guard_pos = cmd.find("ulimit -c 0")
+            read_pos = cmd.find("$(ulimit -c)")
+            need(guard_pos != -1 and read_pos != -1 and
+                 guard_pos < risk.start() and read_pos < risk.start(),
+                 "%s: core-capable command lacks inline RLIMIT_CORE=0 "
+                 "guard/readback" % name)
 
     tier1 = step("tier1-ci-selfcheck")
     need("/opt/apple2-toolchains/.install" in tier1 and

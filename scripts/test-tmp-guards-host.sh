@@ -27,6 +27,18 @@ expect $FX/bad-inline.sh TMP-INLINE
 expect $FX/bad-core.sh CORE-NOLIM
 $LINT $FX/good-guarded.sh >/dev/null; note $? "known-good guarded fixture is clean"
 $LINT scripts/*.sh scripts/*/*.sh tests/ephyra/scripts/*.sh; note $? "scripts/ + tests/ephyra/scripts tree is clean"
+lateguard=$SB/bad-core-after.sh
+printf '%s\n' '#!/bin/sh' 'cargo test --offline --quiet' 'ulimit -c 0' > "$lateguard"
+out=$($LINT "$lateguard"); rc=$?
+[ $rc = 1 ] && grep -q ':CORE-NOLIM$' <<<"$out"; note $? "lint flags CORE-NOLIM when ulimit follows cargo"
+
+echo "== trunk-ci TMPDIR /tmp guard (A2-2346 G3) =="
+if [ -f scripts/test-trunk-ci.sh ]; then
+  out=$(TMPDIR=/tmp/wozix-trunk-ci-forbidden bash scripts/test-trunk-ci.sh --host-only --dry-run 2>&1); rc=$?
+  [ $rc = 1 ] && grep -q 'TMPDIR must be outside /tmp' <<<"$out"; note $? "trunk-ci --host-only rejects TMPDIR under /tmp"
+else
+  note 0 "trunk-ci TMPDIR guard skipped (scripts/test-trunk-ci.sh not shipped in public tree)"
+fi
 
 echo "== dynamic leak check (private TMPDIR) =="
 leftovers() { find "$1" -mindepth 1 | wc -l; }
