@@ -30,8 +30,14 @@ refused unless --allow-reset-combo is given; its exact keycode on the
 bench wiring is unverified (see docs/hardware/a2hid-ch9329.md).
 
 Exit: 0 sent, 1 refused, 2 usage, 3 device or malformed-reply failure.
+``--json`` emits one JSON object (stdout on success, stderr on error)
+with the same exit codes. ``send_frames(..., retries=N)`` is an opt-in
+re-send of one frame after a DeviceError (default 0: fail closed with
+no retry, so a lost reply can never double-type a key by default).
 """
 import argparse
+import json
+import math
 import os
 import select
 import sys
@@ -145,6 +151,26 @@ def checksum(data):
     return sum(data) & 0xFF
 
 
+def _coerce_bytes(data, exc_type, what="data"):
+    """bytes(data) for bytes-like input, else ``exc_type`` (fail closed).
+
+    Rejects str/int/None instead of leaking TypeError or, worse,
+    interpreting an int as a zero-filled byte count.
+    """
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    raise exc_type(f"{what} must be bytes-like, got {type(data).__name__}")
+
+
+def _strict_int(text):
+    """argparse int type: optional sign + ASCII digits only (no ``1_0``)."""
+    stripped = str(text).strip()
+    digits = stripped[1:] if stripped[:1] in "+-" else stripped
+    if not digits or not digits.isascii() or not digits.isdigit():
+        raise argparse.ArgumentTypeError(f"expected an integer: {text!r}")
+    return int(stripped, 10)
+
+
 def encode_frame(cmd, data=b"", addr=DEFAULT_ADDR):
     """Build one CH9329 command frame: 57 AB ADDR CMD LEN DATA SUM."""
     cmd = _byte(cmd, "command")
@@ -163,7 +189,7 @@ def encode_frame(cmd, data=b"", addr=DEFAULT_ADDR):
 
 def decode_packet(buf):
     """(addr, cmd, data) for one whole checked frame, else FrameError."""
-    buf = bytes(buf)
+    buf = _coerce_bytes(buf, FrameError, "frame")
     if len(buf) < 6:
         raise FrameError(f"frame too short: {len(buf)} bytes")
     if buf[:2] != HDR:
@@ -259,7 +285,7 @@ def decode_hid_report(data):
     Trailing zero key slots are trimmed; interior zeros are preserved.
     The reserved byte must be zero, as produced by ``hid_report``.
     """
-    data = bytes(data)
+    data = _coerce_bytes(data, FrameError, "keyboard report")
     if len(data) != 8:
         raise FrameError(f"keyboard report needs 8 bytes, got {len(data)}")
     if data[1] != 0:
@@ -272,7 +298,7 @@ def decode_hid_report(data):
 
 def decode_mouse_rel_report(data):
     """(buttons, dx, dy, wheel) for one 5-byte relative mouse report."""
-    data = bytes(data)
+    data = _coerce_bytes(data, FrameError, "relative mouse report")
     if len(data) != MOUSE_REL_DATA_LEN:
         raise FrameError(
             f"relative mouse report needs {MOUSE_REL_DATA_LEN} bytes, got {len(data)}")
@@ -285,7 +311,7 @@ def decode_mouse_rel_report(data):
 
 def decode_mouse_abs_report(data):
     """(buttons, x, y, wheel) for one 7-byte absolute mouse report."""
-    data = bytes(data)
+    data = _coerce_bytes(data, FrameError, "absolute mouse report")
     if len(data) != MOUSE_ABS_DATA_LEN:
         raise FrameError(
             f"absolute mouse report needs {MOUSE_ABS_DATA_LEN} bytes, got {len(data)}")
@@ -306,7 +332,7 @@ def decode_frames(buf):
 
     Strict: trailing bytes that do not form a complete frame are an error.
     """
-    buf = bytes(buf)
+    buf = _coerce_bytes(buf, FrameError, "frames buffer")
     frames = []
     offset = 0
     while offset < len(buf):
@@ -461,6 +487,10 @@ def events_to_frames(events, allow_reset_combo=False):
 def validate_reply(raw, cmd, expected_addr=DEFAULT_ADDR):
     """Decode and validate a CH9329 reply frame; fail closed with DeviceError."""
     try:
+        cmd = _byte(cmd, "command")
+    except ValueError as exc:
+        raise DeviceError(str(exc)) from exc
+    try:
         rcmd, data = decode_frame(raw, expected_addr=expected_addr)
     except FrameError as exc:
         raise DeviceError(f"malformed reply: {exc}") from exc
@@ -488,9 +518,10 @@ class SerialTransport:
     """Raw tty transport on a device path (serial device or PTY slave)."""
 
     def __init__(self, path, timeout=1.0):
-        if timeout <= 0:
-            raise ValueError("timeout must be > 0")
-        self.path, self.timeout = path, timeout
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be a finite number > 0")
+        self.path, self.timeout = path, float(timeout)
         try:
             self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
         except OSError as exc:
@@ -639,21 +670,37 @@ class DryRunTransport:
         pass
 
 
-def send_frames(transport, frames, delay_ms=0, log=None):
-    """Send frames in order, waiting for and validating each CH9329 reply."""
+def send_frames(transport, frames, delay_ms=0, log=None, retries=0):
+    """Send frames in order, waiting for and validating each CH9329 reply.
+
+    ``retries`` (default 0) re-sends the same frame after a DeviceError
+    at most that many times. It is opt-in because a lost reply after the
+    device acted would double-type on a retry; the default fails closed
+    at the first device error with no further frames written.
+    """
     if delay_ms < 0:
         raise ValueError("delay_ms must be >= 0")
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError("retries must be an integer >= 0")
     ordered = []
     for frame in frames:
-        frame = bytes(frame)
+        frame = _coerce_bytes(frame, ValueError, "frame")
         try:
             cmd, _ = decode_frame(frame)
         except FrameError as exc:
             raise ValueError(f"invalid frame: {exc}") from exc
         ordered.append((frame, cmd))
     for i, (frame, cmd) in enumerate(ordered):
-        transport.write(frame)
-        transport.read_frame(cmd)
+        attempts = 0
+        while True:
+            try:
+                transport.write(frame)
+                transport.read_frame(cmd)
+                break
+            except DeviceError:
+                attempts += 1
+                if attempts > retries:
+                    raise
         if log is not None:
             log(frame)
         if delay_ms and i < len(ordered) - 1:
@@ -680,8 +727,46 @@ def _parse_pair(spec, name):
     return values[0], values[1]
 
 
+def _unescape_text(text):
+    """Decode backslash escapes in CLI text without mangling UTF-8.
+
+    Invalid escapes raise ValueError (exit 2 at the CLI) rather than
+    silently typing the raw characters.
+    """
+    if "\\" not in text:
+        return text
+    try:
+        return text.encode("utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8")
+    except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+        raise ValueError(f"invalid escape sequence in text: {exc}") from exc
+
+
+class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, json_mode=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._json_mode = json_mode
+
+    def error(self, message):
+        if self._json_mode:
+            print(json.dumps({"ok": False, "error": message, "exit_code": 2}),
+                  file=sys.stderr)
+            raise SystemExit(2)
+        super().error(message)
+
+
+def _cli_error(exc, code, json_mode):
+    if json_mode:
+        print(json.dumps({"ok": False, "error": str(exc), "exit_code": code}),
+              file=sys.stderr)
+    else:
+        print(f"a2hid: {exc}", file=sys.stderr)
+    return code
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    effective = list(sys.argv[1:]) if argv is None else list(argv)
+    json_mode = "--json" in effective
+    ap = _Parser(description=__doc__.splitlines()[0], json_mode=json_mode)
     ap.add_argument("text", nargs="?", default="", help="text to type (escapes allowed)")
     ap.add_argument("--key", action="append", default=[], metavar="NAME",
                     help="named key (e.g. up, ctrl-c, ctrl-u, esc, enter); repeatable")
@@ -692,14 +777,16 @@ def main(argv=None):
     ap.add_argument("--mouse-click", action="append", choices=sorted(MOUSE_BUTTONS),
                     default=[], metavar="BUTTON",
                     help="mouse click: left, right or middle (repeatable)")
-    ap.add_argument("--mouse-wheel", action="append", type=int, default=[],
+    ap.add_argument("--mouse-wheel", action="append", type=_strict_int, default=[],
                     metavar="STEPS", help="mouse wheel steps, signed (repeatable)")
     ap.add_argument("--device", help="serial device, e.g. /dev/ttyACM0")
     ap.add_argument("--pty", help="PTY slave path for loopback testing")
     ap.add_argument("--dry-run", action="store_true", help="print frames, send nothing")
-    ap.add_argument("--delay-ms", type=int, default=0, help="delay between frames")
-    ap.add_argument("--timeout-ms", type=int, default=1000,
+    ap.add_argument("--delay-ms", type=_strict_int, default=0, help="delay between frames")
+    ap.add_argument("--timeout-ms", type=_strict_int, default=1000,
                     help="reply timeout in milliseconds (default 1000)")
+    ap.add_argument("--json", action="store_true",
+                    help="emit one JSON object (stdout on success, stderr on error)")
     ap.add_argument("--allow-reset-combo", action="store_true",
                     help="allow Ctrl-OpenApple-Reset (bench wiring unverified)")
     args = ap.parse_args(argv)
@@ -707,10 +794,13 @@ def main(argv=None):
         ap.error("--delay-ms must be >= 0")
     if args.timeout_ms <= 0:
         ap.error("--timeout-ms must be > 0")
-    if not (args.dry_run or args.device or args.pty):
+    transports = [bool(args.dry_run), bool(args.device), bool(args.pty)]
+    if sum(transports) > 1:
+        ap.error("--dry-run, --device and --pty are mutually exclusive")
+    if not any(transports):
         ap.error("one of --dry-run, --device or --pty is required")
     try:
-        text = args.text.encode().decode("unicode_escape") if "\\" in args.text else args.text
+        text = _unescape_text(args.text)
         events = text_to_events(text)
         for name in args.key:
             events.extend(parse_key_name(name))
@@ -726,30 +816,37 @@ def main(argv=None):
         for steps in args.mouse_wheel:
             frames.append(mouse_rel_frame(0, 0, 0, steps))
     except Refused as exc:
-        print(f"a2hid: {exc}", file=sys.stderr)
-        return 1
+        return _cli_error(exc, 1, json_mode)
     except ValueError as exc:
-        print(f"a2hid: {exc}", file=sys.stderr)
-        return 2
+        return _cli_error(exc, 2, json_mode)
     if not frames:
         ap.error("nothing to send")
     if args.dry_run:
-        for frame in frames:
-            print(frame.hex())
+        if json_mode:
+            print(json.dumps({
+                "ok": True, "dry_run": True, "count": len(frames),
+                "timeout_ms": args.timeout_ms, "delay_ms": args.delay_ms,
+                "frames_hex": [frame.hex() for frame in frames]}))
+        else:
+            for frame in frames:
+                print(frame.hex())
         return 0
     try:
         transport = SerialTransport(args.pty or args.device,
                                     timeout=args.timeout_ms / 1000.0)
     except DeviceError as exc:
-        print(f"a2hid: {exc}", file=sys.stderr)
-        return 3
+        return _cli_error(exc, 3, json_mode)
     try:
-        send_frames(transport, frames, delay_ms=args.delay_ms)
+        sent = send_frames(transport, frames, delay_ms=args.delay_ms)
     except (Refused, DeviceError) as exc:
-        print(f"a2hid: {exc}", file=sys.stderr)
-        return 3 if isinstance(exc, DeviceError) else 1
+        return _cli_error(exc, 3 if isinstance(exc, DeviceError) else 1, json_mode)
     finally:
         transport.close()
+    if json_mode:
+        print(json.dumps({
+            "ok": True, "dry_run": False, "count": len(sent),
+            "timeout_ms": args.timeout_ms, "delay_ms": args.delay_ms,
+            "frames_hex": [frame.hex() for frame in sent]}))
     return 0
 
 
