@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hardening tests for tools/a2hid.py (A2-2323, extended A2-2371).
+"""Hardening tests for tools/a2hid.py (A2-2323, extended A2-2371/A2-2394).
 
 Covers the gaps left by test-a2hid.py / test-a2hid-protocol.py:
 generic CH9329 media-command (0x03) framing, checksum and reply
@@ -18,6 +18,7 @@ import select
 import subprocess
 import sys
 import threading
+import time
 import unittest
 import warnings
 
@@ -669,6 +670,170 @@ class CliEdgeHardeningTest(unittest.TestCase):
         self.assertFalse(doc["ok"])
         self.assertEqual(doc["exit_code"], 3)
         self.assertIn("status 0x01", doc["error"])
+
+
+class A2_2394HardeningTest(unittest.TestCase):
+    """A2-2394: strict data/checksum/transport/timeout/CLI edge guards."""
+
+    def test_encode_and_checksum_reject_bools_and_bad_types(self):
+        frame = m.encode_frame(0x03, b"\xe9\x00")
+        self.assertEqual(m.encode_frame(0x03, [0xE9, 0]), frame)
+        self.assertEqual(m.encode_frame(0x03, (0xE9, 0)), frame)
+        self.assertEqual(m.checksum([0xE9, 0]), 0xE9)
+        self.assertEqual(m.checksum((1, 2)), 3)
+        self.assertEqual(m.checksum(memoryview(b"\x01\x02")), 3)
+        for bad in ([True], [False], [1, True], (1, False)):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.encode_frame(0x03, bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.checksum(bad)
+        for bad in ("ab", None, 2, 2.5):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.encode_frame(0x03, bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.checksum(bad)
+        with self.assertRaises(ValueError):
+            m.encode_frame(0x03, [True, 0])
+        with self.assertRaises(ValueError):
+            m.encode_frame(0x03, [0, 1.5])
+
+    def test_send_frames_prevalidates_before_io(self):
+        frame = m.encode_frame(m.CMD_GET_INFO, b"")
+        mock = m.MockSerialTransport()
+        for bad_log in (42, "log", []):
+            with self.assertRaises(ValueError, msg=repr(bad_log)):
+                m.send_frames(mock, [frame], log=bad_log)
+        for bad_frames in (None, 5, True, "ab", b"abc"):
+            with self.assertRaises(ValueError, msg=repr(bad_frames)):
+                m.send_frames(mock, bad_frames)
+        for bad_delay in (
+                m.MAX_DELAY_MS + 1, 10 ** 400, -0.1, float("nan"),
+                float("inf"), True, "1", None):
+            with self.assertRaises(ValueError, msg=repr(bad_delay)):
+                m.send_frames(mock, [frame], delay_ms=bad_delay)
+        self.assertEqual(mock.written, [])
+        self.assertEqual(
+            m.send_frames(mock, [frame], delay_ms=m.MAX_DELAY_MS), [frame])
+        self.assertEqual(mock.written, [frame])
+
+    def test_events_and_prefixed_key_guards(self):
+        self.assertEqual(m.parse_key_name("openapple-A"),
+                         [(m.MOD_LGUI | m.MOD_LSHIFT, m.KEY_A)])
+        self.assertEqual(m.parse_key_name("solidapple-A"),
+                         [(m.MOD_RGUI | m.MOD_LSHIFT, m.KEY_A)])
+        self.assertEqual(m.parse_key_name("OpenApple-A"),
+                         [(m.MOD_LGUI | m.MOD_LSHIFT, m.KEY_A)])
+        self.assertEqual(m.parse_key_name("openapple-a"),
+                         [(m.MOD_LGUI, m.KEY_A)])
+        self.assertEqual(m.parse_key_name("openapple-shift-A"),
+                         [(m.MOD_LGUI | m.MOD_LSHIFT, m.KEY_A)])
+        for bad in (None, 5, "ab", b"\x00\x04", [("nope",)],
+                    [(1, 2, 3)], [(True, m.KEY_A)],
+                    [(m.MOD_LCTRL, True)]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.events_to_frames(bad)
+        with self.assertRaises(ValueError):
+            m.events_to_frames([], allow_reset_combo=1)
+
+    def test_mock_and_dryrun_strict_replies_and_cmd_guards(self):
+        raw = m.encode_frame(0x82, b"\x00")
+        mock = m.MockSerialTransport([bytearray(raw)], auto_ack=False)
+        self.assertEqual(mock.replies, [raw])
+        for bad_replies in (None, 5, True, b"abc", "abc", [5], ["x"],
+                            [None], [[1]]):
+            with self.assertRaises(ValueError, msg=repr(bad_replies)):
+                m.MockSerialTransport(replies=bad_replies)
+        for kwargs in ({"auto_ack": "yes"}, {"auto_ack": 1},
+                       {"fail_write": 0}, {"fail_write": "no"}):
+            with self.assertRaises(ValueError, msg=repr(kwargs)):
+                m.MockSerialTransport(**kwargs)
+        for bad_cmd in (True, -1, 256, 1.5, "2", None):
+            with self.assertRaises(m.DeviceError, msg=repr(bad_cmd)):
+                mock.read_frame(bad_cmd)
+            self.assertEqual(len(mock.replies), 1)
+        self.assertEqual(mock.read_frame(0x02), b"\x00")
+        dry = m.DryRunTransport()
+        for bad_cmd in (True, -1, 256):
+            with self.assertRaises(m.DeviceError):
+                dry.read_frame(bad_cmd)
+        mock2 = m.MockSerialTransport()
+        mock2.write(bytearray(raw))
+        mock2.write(memoryview(raw))
+        self.assertEqual(mock2.written, [raw, raw])
+        for bad in (5, True, [1], "ab", None):
+            with self.assertRaises(m.DeviceError, msg=repr(bad)):
+                mock2.write(bad)
+
+    def test_serial_timeout_bounds_and_closed_guards(self):
+        for bad in (m.MAX_TIMEOUT_S + 1.0, 10 ** 400, True, 0, -1,
+                    float("inf"), float("nan"), "1", None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.SerialTransport("/nonexistent-dir-a2hid/nope", timeout=bad)
+        with self.assertRaisesRegex(m.DeviceError, "cannot open"):
+            m.SerialTransport("/nonexistent-dir-a2hid/nope",
+                              timeout=m.MAX_TIMEOUT_S)
+        master, slave = pty.openpty()
+        try:
+            path = os.ttyname(slave)
+            transport = m.SerialTransport(path, timeout=2.0)
+            try:
+                for bad_cmd in (True, -1, 256, 1.5, "2", None):
+                    start = time.monotonic()
+                    with self.assertRaises(m.DeviceError, msg=repr(bad_cmd)):
+                        transport.read_frame(bad_cmd)
+                    self.assertLess(time.monotonic() - start, 1.0)
+                for bad_write in (5, True, "ab", None, [1]):
+                    with self.assertRaises(m.DeviceError, msg=repr(bad_write)):
+                        transport.write(bad_write)
+                transport.write(b"\x57\xab\x00\x01\x00\x03")
+            finally:
+                transport.close()
+            self.assertTrue(transport.closed)
+            with self.assertRaises(m.DeviceError):
+                transport.write(b"\x57\xab\x00\x01\x00\x03")
+            with self.assertRaises(m.DeviceError):
+                transport.read_frame(0x01)
+            transport.close()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_cli_bounded_timeout_delay_and_json_errors(self):
+        cases = [
+            (["--json", "--dry-run", "--timeout-ms",
+              str(m.MAX_TIMEOUT_MS + 1), "A"], "--timeout-ms"),
+            (["--json", "--dry-run", "--timeout-ms",
+              str(10 ** 400), "A"], "--timeout-ms"),
+            (["--json", "--pty", "/nonexistent-dir-a2hid/nope",
+              "--timeout-ms", str(10 ** 400), "A"], "--timeout-ms"),
+            (["--json", "--dry-run", "--delay-ms",
+              str(m.MAX_DELAY_MS + 1), "A"], "--delay-ms"),
+            (["--json", "--dry-run", "--delay-ms",
+              str(10 ** 400), "A"], "--delay-ms"),
+        ]
+        for args, needle in cases:
+            r = run_cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+            self.assertEqual(r.stdout, "")
+            self.assertNotIn("Traceback", r.stderr)
+            doc = json.loads(r.stderr)
+            self.assertFalse(doc["ok"])
+            self.assertEqual(doc["exit_code"], 2)
+            self.assertIn(needle, doc["error"])
+        r = run_cli("--json", "--dry-run", "--timeout-ms",
+                    str(m.MAX_TIMEOUT_MS), "--delay-ms",
+                    str(m.MAX_DELAY_MS), "A")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["timeout_ms"], m.MAX_TIMEOUT_MS)
+        self.assertEqual(doc["delay_ms"], m.MAX_DELAY_MS)
+        self.assertEqual(doc["count"], 2)
+        r = run_cli("--dry-run", "--timeout-ms",
+                    str(m.MAX_TIMEOUT_MS + 1), "A")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("--timeout-ms", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
 
 if __name__ == "__main__":
