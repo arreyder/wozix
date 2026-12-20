@@ -647,6 +647,10 @@ class InMemoryServer:
                 raise NinePError("file offset out of range")
             if end > MAX_FILE_SIZE:
                 raise NinePError("file too large")
+            if not data:
+                # A zero-length write is a no-op: in particular, do not
+                # zero-fill up to an arbitrary offset just to report 0.
+                return encode_message("Rwrite", m.tag, count=0)
             if end > len(fo.node.data):
                 fo.node.data.extend(b"\x00" * (end - len(fo.node.data)))
             fo.node.data[off:end] = data
@@ -713,6 +717,10 @@ class InMemoryServer:
         node = src.node
         qids: list[Qid] = []
         for name in f["wnames"]:
+            if not node.is_dir:
+                # Non-directory fids cannot resolve child names, '.', or
+                # '..'; only an empty walk may clone a file fid.
+                break
             if name in ("", "."):
                 qids.append(node.qid); continue
             if name == "..":
@@ -722,8 +730,6 @@ class InMemoryServer:
                 qids.append(node.qid); continue
             if "/" in name or "\x00" in name:
                 break  # a wname is one element; separators never resolve
-            if not node.is_dir:
-                break
             child = node.children.get(name)
             if child is None:
                 break
@@ -765,11 +771,16 @@ class InMemoryServer:
         if not fo.node.is_dir:
             raise NinePError("not a directory")
         name = f["name"]
-        if "/" in name or name in ("", ".", ".."):
+        if "/" in name or "\x00" in name or name in ("", ".", ".."):
             raise NinePError("invalid name")
         if name in fo.node.children:
             raise NinePError("file already exists")
         is_dir = bool(f["perm"] & DMDIR)
+        access = f["mode"] & 3
+        if is_dir and access in (OWRITE, ORDWR):
+            raise NinePError("permission denied")
+        if not is_dir and access == OEXEC:
+            raise NinePError("permission denied")
         node = self._node(name, is_dir, mode=f["perm"] & 0o7777)
         node.parent = fo.node
         fo.node.children[name] = node
@@ -879,10 +890,26 @@ class LoopbackClient:
     def walk(self, fid: int, newfid: int, names: list[str]) -> list[Qid]:
         if isinstance(names, (str, bytes, bytearray, memoryview)):
             raise ProtocolError("Twalk wnames must be a sequence of names")
-        try:
+        if isinstance(names, (list, tuple)):
             names = list(names)
-        except TypeError as exc:
-            raise ProtocolError("Twalk wnames must be a sequence of names") from exc
+            if len(names) > MAXWELEM:
+                raise ProtocolError(
+                    f"Twalk nwname {len(names)} exceeds {MAXWELEM}")
+        else:
+            # Bound arbitrary iterables without exhausting an infinite or
+            # oversized generator just to reject it.
+            converted = []
+            try:
+                iterator = iter(names)
+            except TypeError as exc:
+                raise ProtocolError(
+                    "Twalk wnames must be a sequence of names") from exc
+            for item in iterator:
+                if len(converted) >= MAXWELEM:
+                    raise ProtocolError(
+                        f"Twalk nwname exceeds {MAXWELEM}")
+                converted.append(item)
+            names = converted
         m = self._call("Twalk", fid=fid, newfid=newfid, wnames=names)
         qids = m.fields["wqlids"]
         if len(qids) > len(names):
