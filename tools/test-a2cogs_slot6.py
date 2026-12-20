@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""HOST tests for the A2CoGS Slot-6 transport design (A2-2201).
+"""HOST tests for the A2CoGS Slot-6 transport/config design (A2-2201/A2-2250).
 
 Two layers:
   * tools/a2cogs_slot6.py -- probe, wire codec and deterministic card model
-    against docs/hardware/a2cogs/techref.md (firmware 1.51).
+    against docs/hardware/a2cogs/techref.md (firmware 1.51 transport,
+    firmware 1.53 STATUS/CARDCFG).
   * tools/a2flash.py --cogs -- the host side of AF-over-CoGS-TCP against a
     scripted TCP Apple, including pipelining, --no-crc, safe fallback,
     refusal/short-write/mute exits and fragmented/coalesced stream framing.
@@ -118,6 +119,66 @@ class WireTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cogs.parse_error(b'\xff\x0a\x05bad')
 
+    def test_status_and_cardcfg_encoding_bounds(self):
+        # STATUS 9-byte base payload, then 11-byte temperature and 17-byte full.
+        base = bytes((2, 192, 0, 2, 2, 0xC9, 0x1F, 0x01, 3))
+        rec = cogs.parse_status(base)
+        self.assertEqual(rec, {
+            'link_state': 2, 'ip': '192.0.2.2', 'rssi_dbm': -55,
+            'free_heap_kb': 287, 'active_sockets': 3})
+        rec11 = cogs.parse_status(base + struct.pack('<h', -123))
+        self.assertEqual(rec11['temp_c10'], -123)
+        rec17 = cogs.parse_status(base + struct.pack('<hH', 412, 4980) +
+                                  struct.pack('<I', 0x12345678))
+        self.assertEqual((rec17['temp_c10'], rec17['vsys_mv'], rec17['uptime']),
+                         (412, 4980, 0x12345678))
+        for bad_len in (0, 8, 10, 12, 13, 16, 18):
+            with self.assertRaises(ValueError, msg=str(bad_len)):
+                cogs.parse_status(b'\x02' * bad_len)
+        with self.assertRaises(ValueError):
+            cogs.parse_status(b'\x03' + b'\x00' * 8)
+        # CARDCFG 22-byte record.
+        payload = cogs.encode_cardcfg(
+            ip_mode=1, ip='192.0.2.197', mask='255.255.255.0',
+            gateway='192.0.2.1', dns1='1.1.1.1', dns2='8.8.8.8', boot_menu=5)
+        self.assertEqual(len(payload), 22)
+        self.assertEqual(payload, bytes.fromhex(
+            '01c00002c5ffffff000a2a0001010101010808080805'))
+        cfg = cogs.decode_cardcfg(payload)
+        self.assertEqual(cfg, {
+            'ip_mode': 1, 'static': True, 'ip': '192.0.2.197',
+            'mask': '255.255.255.0', 'gateway': '192.0.2.1',
+            'dns1': '1.1.1.1', 'dns2': '8.8.8.8', 'boot_menu': 5})
+        self.assertEqual(cogs.decode_cardcfg(cogs.encode_cardcfg())['static'], False)
+        self.assertEqual(cogs.cardcfg_set_frame(ip_mode=1, ip='203.0.113.2',
+                                                mask='255.255.0.0',
+                                                gateway='203.0.113.1'),
+                         b'\x67\x16\x00' + cogs.encode_cardcfg(
+                             ip_mode=1, ip='203.0.113.2', mask='255.255.0.0',
+                             gateway='203.0.113.1'))
+        self.assertEqual(cogs.cardcfg_get_frame(), b'\x68\x00\x00')
+        self.assertEqual(cogs.parse_result(b'\x00'), 0)
+        reply = b'\x00' + payload
+        self.assertEqual(cogs.parse_cardcfg_get_reply(reply),
+                         {'result': 0, 'config': cfg})
+        for bad in (b'', b'\x00' * 21, b'\x00' * 23):
+            with self.assertRaises(ValueError):
+                cogs.decode_cardcfg(bad)
+        for bad in (b'', b'\x00' * 22, b'\x00' * 24):
+            with self.assertRaises(ValueError):
+                cogs.parse_cardcfg_get_reply(bad)
+        for bad in (b'', b'\x00\x00'):
+            with self.assertRaises(ValueError):
+                cogs.parse_result(bad)
+        # Encoder validation: modes, menu seconds, dotted-quad/bytes lengths.
+        for kwargs in (
+                {'ip_mode': 256}, {'ip_mode': -1}, {'ip_mode': True},
+                {'boot_menu': 256}, {'boot_menu': -1}, {'boot_menu': False},
+                {'ip': '10.0.0'}, {'ip': 'not-an-ip'}, {'mask': b'\x01\x02\x03'},
+                {'gateway': '999.1.1.1'}, {'dns1': 'x'}, {'dns2': b''}):
+            with self.assertRaises(ValueError, msg=str(kwargs)):
+                cogs.encode_cardcfg(**kwargs)
+
     def test_frame_stream_handles_byte_at_a_time_and_multiple_frames(self):
         a = cogs.frame(0x80, b'1234')
         b = cogs.frame(0x9A, b'\x01\x00')
@@ -204,6 +265,78 @@ class CardModelTests(unittest.TestCase):
         self.assertEqual(self.card.sync, 1)
 
 
+    def test_status_probe_cardcfg_and_malformed_requests(self):
+        regs = {cogs.REG_STATUS: 0x50, cogs.REG_ID: 0xA2, cogs.REG_VERSION: 0x04}
+        probed = cogs.probe_card(regs.__getitem__, self.card)
+        self.assertTrue(probed['ok'], probed)
+        self.assertEqual(probed['version'], 4)
+        self.assertEqual(probed['caps'], 0xFF)
+        self.assertEqual(probed['ping']['proto'], 4)
+        self.assertEqual(cogs.probe_card(regs.__getitem__,
+                                         cogs.CogsCard(caps=cogs.CAP_HASH))['ok'], False)
+        self.assertIn('CAP_NET', cogs.probe_card(
+            regs.__getitem__, cogs.CogsCard(caps=cogs.CAP_HASH))['reason'])
+        self.assertIn('protocol', cogs.probe_card(
+            regs.__getitem__, cogs.CogsCard(proto=3))['reason'])
+        # STATUS reply full 17 bytes, active_sockets follows model sockets.
+        self.card.command(cogs.OP_STATUS)
+        frames = self.card.drain_frames()
+        self.assertEqual([op for op, _ in frames], [0x81])
+        st = cogs.parse_status(frames[0][1])
+        self.assertEqual((st['link_state'], st['ip'], st['rssi_dbm'],
+                          st['free_heap_kb'], st['active_sockets']),
+                         (2, '192.0.2.2', -55, 180, 0))
+        self.card.command(cogs.OP_CONNECT,
+                          cogs.connect_payload(1, 6504, '192.0.2.1'))
+        self.card.drain_frames()
+        self.card.command(cogs.OP_STATUS)
+        self.assertEqual(cogs.parse_status(self.card.drain_frames()[0][1])
+                         ['active_sockets'], 1)
+        self.card.command(cogs.OP_CLOSE, bytes((1,)))
+        self.card.drain_frames()
+        # CARDCFG SET/GET through the model, then readback via helper.
+        want = dict(ip_mode=1, ip='192.0.2.197', mask='255.255.255.0',
+                    gateway='192.0.2.1', dns1='1.1.1.1', dns2='8.8.8.8',
+                    boot_menu=5)
+        got = cogs.configure_card(self.card, **want)
+        self.assertEqual(got, cogs.decode_cardcfg(cogs.encode_cardcfg(**want)))
+        self.assertEqual(cogs.decode_cardcfg(self.card.cardcfg), got)
+        # Empty GET returns stored record, result first.
+        self.card.command(cogs.OP_CARDCFG_GET)
+        reply = self.card.drain_frames()
+        self.assertEqual(len(reply), 1)
+        self.assertEqual(reply[0][0], 0xE8)
+        self.assertEqual(cogs.parse_cardcfg_get_reply(reply[0][1])['result'], 0)
+        # Malformed lengths fail closed with ERROR BAD_FRAME, config untouched.
+        saved = bytes(self.card.cardcfg)
+        for op, payload in ((cogs.OP_CARDCFG_SET, b'x' * 21),
+                            (cogs.OP_CARDCFG_SET, b'x' * 23),
+                            (cogs.OP_CARDCFG_GET, b'x'),
+                            (cogs.OP_STATUS, b'x')):
+            self.card.command(op, payload)
+            frames = self.card.drain_frames()
+            self.assertEqual(len(frames), 1)
+            self.assertEqual(frames[0][0], cogs.EV_ERROR)
+            err = cogs.parse_error(frames[0][1])
+            self.assertEqual((err['sock'], err['code']),
+                             (0xFF, cogs.ERR_BAD_FRAME))
+        self.assertEqual(bytes(self.card.cardcfg), saved)
+        # probe_card rejects malformed/missing/duplicated PING replies.
+        class BadCard:
+            def __init__(self, frames):
+                self.frames = frames
+            def resync(self):
+                pass
+            def write(self, data):
+                pass
+            def drain_frames(self):
+                return self.frames
+        for frames in ([], [(0x80, b'\x01\x02')],
+                       [(0x80, b'\x01\x33\x04\xff')] * 2):
+            out = cogs.probe_card(regs.__getitem__, BadCard(frames))
+            self.assertFalse(out['ok'], frames)
+            self.assertIsNone(out['ping'])
+
 class AfOverCogsTests(unittest.TestCase):
     """The Slot-6 design contract: AF frames travel as an AF byte stream over
     CoGS TCP (SEND/DATA), not as UDP datagrams; boundaries survive arbitrary
@@ -277,7 +410,8 @@ class TcpFakeApple(threading.Thread):
     """A scripted Apple on a TCP connection: AF frames in, AF frames out."""
 
     def __init__(self, port, refuse_nocrc=False, mute=False, short_write=None,
-                 split=False, garbage=False):
+                 split=False, garbage=False, corrupt_first=False,
+                 corrupt_always=False):
         super().__init__(daemon=True)
         self.port = port
         self.refuse_nocrc = refuse_nocrc
@@ -285,6 +419,8 @@ class TcpFakeApple(threading.Thread):
         self.short_write = short_write
         self.split = split
         self.garbage = garbage
+        self.corrupt_first = corrupt_first
+        self.corrupt_always = corrupt_always
         self.stop = False
         self.conn = None
         self.starts = []
@@ -362,6 +498,9 @@ class TcpFakeApple(threading.Thread):
                 for kind, seq, body in framer.feed(chunk):
                     replies += self.handle(kind, seq, body)
                 if replies:
+                    if self.corrupt_always or self.corrupt_first:
+                        self.corrupt_first = False
+                        replies = replies[:-1] + bytes((replies[-1] ^ 0x55,))
                     self.send_reply(replies)
         except OSError:
             pass
@@ -460,6 +599,19 @@ class A2FlashCogsCliTests(unittest.TestCase):
                                 timeout=0.15, retries=3)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn('stopped answering', r.stdout)
+
+    def test_cogs_corrupt_reply_is_retried_and_persistent_corruption_fails(self):
+        path = self.image(3)
+        r, fake = self.run_cogs([path], fake_kw={'corrupt_first': True},
+                                timeout=0.2, retries=4)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_identical(path, fake, r.stdout)
+        self.assertEqual(fake.starts[0][3], 3)
+        # Every reply has a bad CRC: fail closed after the bounded retries.
+        r, fake = self.run_cogs([path], fake_kw={'corrupt_always': True},
+                                timeout=0.1, retries=2)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn('no answer', r.stdout)
 
     def test_cogs_no_connection_is_exit3_and_launch_or_unit1_refused(self):
         path = self.image(2)

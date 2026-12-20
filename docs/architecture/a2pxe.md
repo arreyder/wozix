@@ -356,8 +356,9 @@ damaged/repeated/stale answers, a silent Apple, future-`E_SEQ` fail-closed, the 
 `scripts/test-a2flash-fast.py` (A2-2037/A2-2046/A2-2069/A2-2226/A2-2257, 25 tests: pipelined windows are
 byte-identical, loss recovery, the window fallback, the no-CRC fallback, fail-closed mute/bad-CRC/short-write
 cases, option validation before send, `--json` determinism/failure objects, Unit-1 guard and flag scoping, and a
-measured round-trip cut), and `tools/test-a2cogs_slot6.py` (A2-2201, 19 tests: Slot-6 CoGS probe/W5500 transport
-model plus `a2flash.py --cogs` AF-over-TCP host tests; see `docs/architecture/a2cogs-slot6-transport.md`).
-The payload suites on the OS branches
+measured round-trip cut), `tools/test-a2cogs_slot6.py` (A2-2201/A2-2250, 22 tests: Slot-6 CoGS probe,
+STATUS/CARDCFG config model and `a2flash.py --cogs` AF-over-TCP host tests), and `tools/test-a2w5500.py`
+(A2-2250, 16 tests: pure HOST W5500 SPI register/socket/MACRAW model and Slot-6 config/probe/reset-recovery
+tests; see `docs/architecture/a2cogs-slot6-transport.md`). The payload suites on the OS branches
 (`os/maux/a2flash/test/a2flash_test.c` on a W65C02 with a model W5100/SmartPort, and `scripts/check-a2flash.py`
 through a2bench onto the simulator's unit 2) remain there. Not tested on hardware or in MAME.

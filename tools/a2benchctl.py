@@ -61,7 +61,9 @@ DATA_MAX = 255
 HEADER, TRAILER = 8, 2
 ERRORS = {1: 'bad request', 2: 'unknown command', 3: 'range', 4: 'protected', 5: 'no aux memory',
           6: 'no SmartPort in slot 5', 7: 'the SmartPort read failed'}
-CAPS = {1: 'W5100', 2: 'SSC', 4: 'enhanced //e', 8: 'aux memory', 16: '80 columns'}
+CAPS = {1: 'W5100', 2: 'SSC', 4: 'enhanced //e', 8: 'aux memory', 16: '80 columns',
+        32: 'CoGS'}
+CAP_COGS = 32                    # proposed BR_INFO capability bit 5 (Slot-6 CoGS/W5500)
 
 
 class PacketError(ValueError):

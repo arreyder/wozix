@@ -51,6 +51,7 @@ class Model:
         self.bad_peek_crc = False       # answer PEEK with a wrong data CRC (the frame's own is right)
         self.pokes = []                 # (space, flags, addr, length) of every POKE
         self.data_max = 255
+        self.caps = 0x1F
 
     def answer(self, frame):
         ptype, seq, body = ctl.parse(frame)
@@ -66,7 +67,7 @@ class Model:
         if ptype == ctl.BC_PING:
             return ctl.build(ctl.BR_PONG, seq, b)
         if ptype == ctl.BC_INFO:
-            return ctl.build(ctl.BR_INFO, seq, struct.pack('<BBBBBBHHHHHIHHI', 1, 1, 0x1F, 5, 3, 2, 0x8000, 0xBEFF,
+            return ctl.build(ctl.BR_INFO, seq, struct.pack('<BBBBBBHHHHHIHHI', 1, 1, self.caps, 5, 3, 2, 0x8000, 0xBEFF,
                                                            0x0800, 0x7FFF, 255, self.commands, 0, 0, 99))
         if ptype == ctl.BC_PEEK:
             space, addr, n = struct.unpack('<BHH', b)
@@ -269,6 +270,18 @@ class OverUdp(unittest.TestCase):
         rc, out, err = self.ctl('info', '--json')
         j = json.loads(out)
         self.assertEqual((j['boot_slot'], j['w5100_slot'], j['ssc_slot'], j['free_ram'], j['max_data']), (5, 3, 2, [0x800, 0x7FFF], 255))
+
+    def test_info_reports_cogs_capability_bit(self):
+        self.model.caps = 0x3F
+        rc, out, err = self.ctl('info')
+        self.assertEqual(rc, 0, err)
+        self.assertIn(b'80 columns, CoGS', out)
+        rc, out, err = self.ctl('info', '--json')
+        self.assertEqual(rc, 0, err)
+        j = json.loads(out)
+        self.assertIn('CoGS', j['capabilities'])
+        self.assertEqual(len(j['capabilities']), 6)
+        self.assertEqual(ctl.CAP_COGS, 32)
 
     def test_peek_poke_round_trips_in_chunks(self):
         data = bytes((i * 7 + 1) & 255 for i in range(700))
