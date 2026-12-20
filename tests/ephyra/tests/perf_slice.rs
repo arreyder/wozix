@@ -9,9 +9,9 @@ use a2_ephyra_adapter::case::{CardState, CopyCase, Direction, PerfCase, perf_gen
 use a2_ephyra_adapter::driver::artifacts;
 use a2_ephyra_adapter::oracle::assert_perf_case;
 use a2_ephyra_adapter::perf::{
-    PERF_SLOW_COPY, PERF_SLOW_NOPS, contract_ceiling, cycle_bound, cycle_bound_for,
-    perf_contract_for_case, perf_contracts, ratchet_perf_contract, run_perf,
-    search_comparison,
+    PERF_CONTRACTS_JSON, PERF_SLOW_COPY, PERF_SLOW_NOPS, contract_ceiling,
+    cycle_bound, cycle_bound_for, parse_perf_contracts, perf_contract_for_case,
+    perf_contracts, ratchet_perf_contract, run_perf, search_comparison,
 };
 use a2_ephyra_adapter::driver::{run_copyin_slow, run_copyin_slow_copy};
 use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
@@ -69,7 +69,10 @@ fn perf_contracts_three_values_and_ratchet() {
         .expect("ram contract")
         .expect("ram anchor len=600");
     assert_eq!(ram.name, "rock:perf-copyin-ram-600");
-    assert_eq!(ram.ceiling as u64, 8984);
+    // A2-2195: the fitted formula anchors remain fixed while the shared
+    // contract ceiling may only ratchet downward; never loosen it.
+    assert!(ram.ceiling > ram.baseline && ram.ceiling <= 8984.0);
+    assert!(ram.ceiling <= cycle_bound_for(&base.case, false) as f64);
     assert_eq!(cycle_bound_for(&base.case, false), 8984);
     let rom_case = a2_ephyra_adapter::case::CopyCase {
         card_state: CardState::Rom,
@@ -79,27 +82,87 @@ fn perf_contracts_three_values_and_ratchet() {
         .expect("rom contract")
         .expect("rom anchor len=600");
     assert_eq!(rom.name, "rock:perf-copyin-rom-600");
-    assert_eq!(rom.ceiling as u64, 12200);
+    assert!(rom.ceiling > rom.baseline && rom.ceiling <= 12200.0);
+    assert!(rom.ceiling <= cycle_bound_for(&rom_case, false) as f64);
     assert_eq!(cycle_bound_for(&rom_case, false), 12200);
 
     // Explicit apply flag: proposal only, then qualified improvement moves down.
+    // Derive the candidate from the live baseline so a previously applied
+    // automatic ratchet keeps this test meaningful.
     let before = ram.clone();
-    assert!(ratchet_perf_contract(&before, 8000.0, true, false)
+    let cand = ((before.objective + before.baseline) / 2.0).floor();
+    assert!(cand > before.objective && cand < before.baseline);
+    assert!(ratchet_perf_contract(&before, cand, true, false)
         .expect("proposal")
         .is_none());
-    let applied = ratchet_perf_contract(&before, 8000.0, true, true)
+    let applied = ratchet_perf_contract(&before, cand, true, true)
         .expect("qualified ratchet")
         .expect("applied contract");
-    assert_eq!(applied.baseline, 8000.0);
-    assert_eq!(applied.ceiling, 8656.0);
+    assert_eq!(applied.baseline, cand);
+    let want_ceiling = contract_ceiling("cycles", cand, before.tolerance_pct)
+        .expect("ratcheted ceiling formula");
+    assert!((applied.ceiling - want_ceiling).abs() < 1e-9);
     assert!(applied.ceiling < before.ceiling);
     assert_eq!(applied.objective, before.objective);
-    // Known-bad controls: unqualified, no improvement, regression, second ratchet.
-    assert!(ratchet_perf_contract(&before, 8000.0, false, true).is_err());
-    assert!(ratchet_perf_contract(&before, 8303.0, true, true).is_err());
-    assert!(ratchet_perf_contract(&before, 9000.0, true, true).is_err());
-    assert!(ratchet_perf_contract(&applied, 8000.0, true, true).is_err());
+    // Known-bad controls: unqualified, no improvement, regression, objective
+    // reached, second ratchet.
+    assert!(ratchet_perf_contract(&before, cand, false, true).is_err());
+    assert!(ratchet_perf_contract(&before, before.baseline, true, true).is_err());
+    assert!(ratchet_perf_contract(&before, before.baseline + 1.0, true, true).is_err());
+    assert!(ratchet_perf_contract(&before, before.objective, true, true).is_err());
+    assert!(ratchet_perf_contract(&applied, applied.baseline, true, true).is_err());
     assert!(contract_ceiling("cycles", 8000.0, 30.0).is_err());
+    // Sub-epsilon valid values must round up like Python Decimal, never to 0.
+    assert_eq!(contract_ceiling("cycles", 1e-12, 10.0).expect("tiny cycles"), 1.0);
+    assert_eq!(contract_ceiling("s", 1e-8, 10.0).expect("tiny seconds"), 0.01);
+
+    // A2-2195: malformed shared-table mutations are rejected by the Rust
+    // parser just like the Python validator (kind/unit/prefix/xfail gaps).
+    let good = parse_perf_contracts(PERF_CONTRACTS_JSON).expect("known-good JSON");
+    assert_eq!(good.len(), contracts.len());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"][0]["kind"] = serde_json::json!("bogus-kind");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"][0]["unit"] = serde_json::json!("cycles");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        let rock = v["contracts"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["name"] == "rock:perf-copyin-ram-600").unwrap();
+        rock["unit"] = serde_json::json!("s");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"][0]["name"] = serde_json::json!("rock:uptime");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        let w3 = v["contracts"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["name"] == "dogfood:ls -al /").unwrap();
+        w3["recorded_real_s"] = serde_json::json!(-1.0);
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        let du = v["contracts"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["name"] == "dogfood:du /bin").unwrap();
+        du["recorded_emu_s"] = serde_json::json!(110.5);
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        let rock = v["contracts"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["name"] == "rock:perf-copyin-ram-600").unwrap();
+        rock["xfail_issue"] = serde_json::json!("A2-0000");
+        rock["recorded_real_s"] = serde_json::json!(1.0);
+        rock["recorded_emu_s"] = serde_json::json!(1.0);
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"] = serde_json::json!([]);
+    })).is_err());
+}
+
+fn mutate_contracts_json(
+    mutate: impl FnOnce(&mut serde_json::Value),
+) -> String {
+    let mut v: serde_json::Value =
+        serde_json::from_str(PERF_CONTRACTS_JSON).expect("embedded JSON");
+    mutate(&mut v);
+    serde_json::to_string(&v).expect("serialize mutated JSON")
 }
 
 #[test]

@@ -78,17 +78,26 @@ pub fn contract_ceiling(unit: &str, baseline: f64, tolerance_pct: f64) -> Result
     match unit {
         // Subtract a tiny epsilon before ceil so exact decimal products
         // such as 3.1 * 1.1 do not round up due to binary float noise.
-        "cycles" => Ok((raw - 1e-9).ceil()),
-        "s" => Ok(((raw * 100.0 - 1e-7).ceil()) / 100.0),
+        // A2-2195: skip the epsilon for sub-epsilon values so tiny valid
+        // contracts still round up like Python Decimal (never to 0).
+        "cycles" => {
+            let adjusted = if raw > 1e-6 { raw - 1e-9 } else { raw };
+            Ok(adjusted.ceil())
+        }
+        "s" => {
+            let scaled = raw * 100.0;
+            let adjusted = if scaled > 1e-5 { scaled - 1e-7 } else { scaled };
+            Ok(adjusted.ceil() / 100.0)
+        }
         other => Err(format!("unknown perf contract unit: {other}")),
     }
 }
 
-/// Parse and validate the shared contract table.  A malformed file, an
-/// unbounded tolerance, an inconsistent ceiling or an unqualified baseline
-/// is an error rather than a silently skipped perf gate.
-pub fn perf_contracts() -> Result<Vec<PerfContract>, String> {
-    let file: PerfContractFile = serde_json::from_str(PERF_CONTRACTS_JSON)
+/// Parse and validate the shared contract table (A2-2195: also accepts a
+/// supplied JSON document so host tests can exercise malformed-document
+/// gaps without rebuilding the crate's embedded table).
+pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
+    let file: PerfContractFile = serde_json::from_str(json)
         .map_err(|e| format!("perf contracts JSON: {e}"))?;
     if file.schema != PERF_CONTRACTS_SCHEMA {
         return Err(format!("perf contract schema {} != {}", file.schema, PERF_CONTRACTS_SCHEMA));
@@ -99,6 +108,9 @@ pub fn perf_contracts() -> Result<Vec<PerfContract>, String> {
     {
         return Err(format!("perf max_tolerance_pct {} outside (0, 25]", file.max_tolerance_pct));
     }
+    if file.contracts.is_empty() {
+        return Err("perf contract table is empty".into());
+    }
     let mut names = std::collections::BTreeSet::new();
     for c in &file.contracts {
         if c.name.trim().is_empty() || c.kind.trim().is_empty()
@@ -108,6 +120,21 @@ pub fn perf_contracts() -> Result<Vec<PerfContract>, String> {
         }
         if !names.insert(c.name.clone()) {
             return Err(format!("duplicate perf contract: {}", c.name));
+        }
+        // A2-2195 audit: mirror the Python kind/unit/name-prefix contract so
+        // a dogfood latency row cannot masquerade as a ROCK cycle guardrail.
+        let (want_unit, prefix) = match c.kind.as_str() {
+            "dogfood-latency" => ("s", "dogfood:"),
+            "rock-perf-guardrail" => ("cycles", "rock:"),
+            other => return Err(format!("perf contract {} unknown kind {other}", c.name)),
+        };
+        if !c.name.starts_with(prefix) {
+            return Err(format!("perf contract {} name must start with {prefix} for kind {}",
+                               c.name, c.kind));
+        }
+        if c.unit != want_unit {
+            return Err(format!("perf contract {} unit {} does not match kind {} (want {})",
+                               c.name, c.unit, c.kind, want_unit));
         }
         if !c.qualified {
             return Err(format!("perf contract {} is not qualified", c.name));
@@ -126,14 +153,31 @@ pub fn perf_contracts() -> Result<Vec<PerfContract>, String> {
                                c.name, c.ceiling, want));
         }
         if c.xfail_issue.is_some() {
-            if c.recorded_real_s.is_none() || c.recorded_emu_s.is_none() {
-                return Err(format!("perf contract {} xfail missing recorded baseline", c.name));
+            if c.kind != "dogfood-latency" {
+                return Err(format!(
+                    "perf contract {} xfail_issue is only supported for dogfood-latency",
+                    c.name));
+            }
+            match (c.recorded_real_s, c.recorded_emu_s) {
+                (Some(real), Some(emu))
+                    if real.is_finite() && real > 0.0
+                        && emu.is_finite() && emu > 0.0 => {}
+                _ => return Err(format!(
+                    "perf contract {} xfail recorded baselines must be finite and > 0",
+                    c.name)),
             }
         } else if c.recorded_real_s.is_some() || c.recorded_emu_s.is_some() {
             return Err(format!("perf contract {} recorded baseline requires xfail_issue", c.name));
         }
     }
     Ok(file.contracts)
+}
+
+/// Parse and validate the embedded shared contract table.  A malformed
+/// file, an unbounded tolerance, an inconsistent ceiling or an unqualified
+/// baseline is an error rather than a silently skipped perf gate.
+pub fn perf_contracts() -> Result<Vec<PerfContract>, String> {
+    parse_perf_contracts(PERF_CONTRACTS_JSON)
 }
 
 pub fn find_perf_contract(name: &str) -> Result<PerfContract, String> {
@@ -166,6 +210,13 @@ pub fn ratchet_perf_contract(
         return Err(format!(
             "ratchet refused: measured {measured} not strictly below baseline {}; ceilings never move up",
             contract.baseline
+        ));
+    }
+    if measured <= contract.objective {
+        return Err(format!(
+            "ratchet refused: measured {measured} is at/below aspirational objective {}; \
+             lower the objective explicitly before ratcheting the baseline",
+            contract.objective
         ));
     }
     let new_ceiling = contract_ceiling(&contract.unit, measured, contract.tolerance_pct)?;

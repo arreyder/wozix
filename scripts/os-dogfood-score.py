@@ -120,6 +120,17 @@ CONTRACTS_PATH = Path(__file__).resolve().with_name('perf-contracts.json')
 CONTRACT_SCHEMA = 'a2-perf-contracts-v1'
 ABSOLUTE_MAX_TOLERANCE_PCT = 25.0
 UNITS = ('s', 'cycles')
+# A2-2195 audit: close the kind/unit/name-prefix gap so a malformed dogfood
+# row cannot masquerade as a ROCK guardrail (or vice versa) while both
+# parsers read the same shared table.
+KIND_UNITS = {
+    'dogfood-latency': 's',
+    'rock-perf-guardrail': 'cycles',
+}
+KIND_PREFIXES = {
+    'dogfood-latency': 'dogfood:',
+    'rock-perf-guardrail': 'rock:',
+}
 REQUIRED_CONTRACT_FIELDS = ('name', 'kind', 'unit', 'objective', 'baseline',
                             'tolerance_pct', 'ceiling', 'qualified',
                             'qualified_by', 'source')
@@ -130,10 +141,10 @@ class ContractError(ValueError):
 
 
 def _decimal(value, what):
-    if isinstance(value, bool):
-        raise ContractError('%s must be numeric, not bool' % what)
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ContractError('%s must be a JSON number, not %r' % (what, value))
     try:
-        d = Decimal(str(value))
+        d = value if isinstance(value, Decimal) else Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         raise ContractError('%s is not numeric: %r' % (what, value))
     if not d.is_finite():
@@ -192,10 +203,12 @@ def validate_contract_doc(doc):
             errors.append('%s: must be an object' % where)
             continue
         name = c.get('name')
+        name_ok = False
         if not isinstance(name, str) or not name.strip():
             errors.append('%s: name missing' % where)
             name = where
         else:
+            name_ok = True
             where = name
             if name in names:
                 errors.append('duplicate contract name: %s' % name)
@@ -206,9 +219,20 @@ def validate_contract_doc(doc):
         for field in ('name', 'kind', 'unit', 'qualified_by', 'source'):
             if field in c and (not isinstance(c[field], str) or not c[field].strip()):
                 errors.append('%s: %s must be a non-empty string' % (where, field))
+        kind = c.get('kind')
+        if kind not in KIND_UNITS:
+            errors.append('%s: kind %r not in %s'
+                          % (where, kind, tuple(sorted(KIND_UNITS))))
+        else:
+            if name_ok and not name.startswith(KIND_PREFIXES[kind]):
+                errors.append('%s: name must start with %r for kind %s'
+                              % (where, KIND_PREFIXES[kind], kind))
         unit = c.get('unit')
         if unit not in UNITS:
             errors.append('%s: unit %r not in %s' % (where, unit, UNITS))
+        elif kind in KIND_UNITS and unit != KIND_UNITS[kind]:
+            errors.append('%s: unit %r does not match kind %s (want %r)'
+                          % (where, unit, kind, KIND_UNITS[kind]))
         vals = {}
         for field in ('objective', 'baseline', 'tolerance_pct', 'ceiling'):
             if field not in c:
@@ -247,6 +271,9 @@ def validate_contract_doc(doc):
                     errors.append('%s: %s' % (where, exc))
         xfail = c.get('xfail_issue')
         if xfail is not None:
+            if kind != 'dogfood-latency':
+                errors.append('%s: xfail_issue is only supported for '
+                              'dogfood-latency contracts' % where)
             if not isinstance(xfail, str) or not xfail.strip():
                 errors.append('%s: xfail_issue must be a non-empty string' % where)
             for field in ('recorded_real_s', 'recorded_emu_s'):
@@ -269,6 +296,8 @@ def validate_contract_doc(doc):
 def validate_windows_binding(doc):
     """Cross-check the scorer table against the dogfood contract entries."""
     errors = []
+    if not isinstance(doc, dict):
+        return ['contracts document must be a JSON object']
     by_name = {c.get('name'): c for c in doc.get('contracts', [])
                if isinstance(c, dict)}
     seen = set()
@@ -311,7 +340,7 @@ def load_contracts(path=None):
         doc = json.loads(p.read_text(encoding='utf-8'))
     except OSError as exc:
         raise ContractError('cannot read %s: %s' % (p, exc))
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ContractError('invalid JSON in %s: %s' % (p, exc))
     errors = validate_contract_doc(doc) + validate_windows_binding(doc)
     if errors:
@@ -359,10 +388,16 @@ def ratchet_contract(doc, name, measured, *, qualified=False, apply=False,
         measured_val = float(m)
     old_base = _decimal(contract['baseline'], 'baseline')
     old_ceil = _decimal(contract['ceiling'], 'ceiling')
+    objective = _decimal(contract['objective'], 'objective')
     if m >= old_base:
         raise ContractError(
             'ratchet refused: measured %s is not strictly below qualified baseline %s; '
             'ceilings never move up' % (measured_val, contract['baseline']))
+    if m <= objective:
+        raise ContractError(
+            'ratchet refused: measured %s is at/below aspirational objective %s; '
+            'lower the objective explicitly before ratcheting the baseline'
+            % (measured_val, contract['objective']))
     new_ceiling = compute_ceiling(measured_val, contract['tolerance_pct'], unit)
     if _decimal(new_ceiling, 'new ceiling') >= old_ceil:
         raise ContractError(
@@ -551,11 +586,14 @@ def legacy_self_test(T):
         d.mkdir(parents=True)
     # W0..W14 + W15: every window wall = real + 9.0 s of harness wrapper,
     # so an inflated window must not fail a command whose real fits the
-    # contract ceiling.  These values are the qualified baselines from
-    # scripts/perf-contracts.json (A2-1949 fixture), except that W4 is the
-    # finished du walk fixture 120.5 (<= derived ceiling 121.55 from the
-    # qualified 110.5 s baseline), not a rc=124 kill.
-    reals = [3.1, 73.6, 73.5, 16.6, 120.5, 57.8, 23.1, 9.8, 1.4, 2.2, 6.8, 3.8, 10.9, 8.0, 8.0, 0.5]
+    # contract ceiling.  A2-2195: derive every fixture real from the live
+    # contract baseline so a downward ratchet never makes this self-test
+    # stale, while the wrapper arithmetic remains an independent check.
+    contracts_doc = load_contracts()
+    labels = [w[2] for w in WINDOWS] + [CALIBRATION[2]]
+    fixtures = {label: find_contract(contracts_doc, 'dogfood:' + label)
+                for label in labels}
+    reals = [fixtures[label]['baseline'] for label in labels]
     marks, t = [], 100.0
     for i in range(15):
         wall = reals[i] + 9.0
@@ -585,33 +623,48 @@ def legacy_self_test(T):
     sb = _json.loads((out / 'scoreboard.json').read_text())
     lat = {r['label']: r for r in sb['latency']}
     hosts = lat['cat /etc/hosts']
+    hosts_c = fixtures['cat /etc/hosts']
     ck(hosts['status'] == 'PASS',
-       'wrapper-inflated W8 is PASS at baseline 1.4 within ceiling 1.54')
-    ck(hosts['objective_met'] is False and hosts['objective_s'] == 1.0
-       and hosts['baseline_s'] == 1.4 and hosts['ceiling_s'] == 1.54
-       and hosts['tolerance_pct'] == 10.0,
+       'wrapper-inflated W8 is PASS at baseline %s within ceiling %s'
+       % (hosts_c['baseline'], hosts_c['ceiling']))
+    ck(hosts['objective_met'] is False
+       and hosts['objective_s'] == hosts_c['objective']
+       and hosts['baseline_s'] == hosts_c['baseline']
+       and hosts['ceiling_s'] == hosts_c['ceiling']
+       and hosts['tolerance_pct'] == hosts_c['tolerance_pct'],
        'W8 row exposes objective/baseline/tolerance/ceiling and objective miss')
     # marks are seconds in the 1,021,800 Hz MAME clock, wall_s divides by the
     # nominal 1,023,000: allow the 0.1% time-base factor in these expectations.
-    ck(abs(hosts['overhead_s'] - 9.0) < 0.02, 'W8 overhead (wall - real) ~9.0')
-    ck(abs(hosts['wrapper_s'] - 8.5) < 0.02, 'W15 wrapper (wall - real) ~8.5')
-    ck(abs(hosts['command_est_s'] - 1.9) < 0.02, 'W8 est_cmd = wall - wrapper ~1.9')
+    ratio = 1021800.0 / 1023000.0
+    cal_real = fixtures['wraptime']['baseline']
+    ck(abs(hosts['overhead_s'] - 9.0 * ratio) < 0.03,
+       'W8 overhead (wall - real) ~9.0 * clock ratio')
+    ck(abs(hosts['wrapper_s'] - (9.0 * ratio - cal_real)) < 0.03,
+       'W15 wrapper = 9.0 * clock ratio - W15 real')
+    ck(abs(hosts['command_est_s'] - (hosts_c['baseline'] + cal_real)) < 0.03,
+       'W8 est_cmd = wall - wrapper ~ W8 real + W15 real')
     du = lat['du /bin']
-    ck(du['status'] == 'PASS' and du['objective_s'] == 75.0
-       and du['baseline_s'] == 110.5 and du['ceiling_s'] == 121.55,
-       'du 120.5 s fixture fits derived 121.55 s ceiling (below stale 130 s)')
+    du_c = fixtures['du /bin']
+    ck(du['status'] == 'PASS' and du['objective_s'] == du_c['objective']
+       and du['baseline_s'] == du_c['baseline']
+       and du['ceiling_s'] == du_c['ceiling'],
+       'du baseline fixture fits derived contract ceiling')
     ck(du['ceiling_s'] < 130.0 and du['ceiling_s'] != 130.0
        and du['ceiling_s'] == compute_ceiling(du['baseline_s'], du['tolerance_pct'], 's'),
-       'du ceiling is baseline 110.5 + bounded tolerance = 121.55 s, not stale 130 s')
+       'du ceiling is baseline + bounded tolerance (<130 s), not stale 130 s')
     # A2-2092/A2-2179: known interactive overrun is XFAIL only through its
     # qualified baseline; ceiling_hook carries all three values + issue.
     w3 = lat['ls -al /']
+    w3_c = fixtures['ls -al /']
     hook3 = w3.get('ceiling_hook') or {}
     ck(w3['status'] == 'XFAIL' and w3['objective_met'] is False,
-       'ls -al / at qualified baseline 16.6 > objective 9.0 is XFAIL (A2-2085)')
-    ck(hook3.get('issue') == 'A2-2085' and hook3.get('objective_s') == 9.0
-       and hook3.get('baseline_s') == 16.6 and hook3.get('ceiling_s') == 18.26
-       and hook3.get('recorded_real_s') == 14.53 and hook3.get('recorded_emu_s') == 16.6,
+       'ls -al / at qualified baseline > objective is XFAIL (A2-2085)')
+    ck(hook3.get('issue') == w3_c['xfail_issue']
+       and hook3.get('objective_s') == w3_c['objective']
+       and hook3.get('baseline_s') == w3_c['baseline']
+       and hook3.get('ceiling_s') == w3_c['ceiling']
+       and hook3.get('recorded_real_s') == w3_c['recorded_real_s']
+       and hook3.get('recorded_emu_s') == w3_c['recorded_emu_s'],
        'ls -al / ceiling hook retains issue + objective/baseline/ceiling')
     # A2-1949: an rc=124 kill is still FAIL under the contract.
     (ex / 'lat.log').write_text('L-START\n' + '\n'.join(
@@ -622,9 +675,11 @@ def legacy_self_test(T):
     ck(lat2['du /bin']['status'] == 'FAIL',
        'rc=124 du is FAIL under the three-value contract')
     (ex / 'lat.log').write_text('L-START\n' + '\n'.join(rcs) + '\nL-DONE\n')
+    uptime_c = fixtures['uptime']
     ck(lat['uptime']['status'] == 'PASS' and lat['uptime']['objective_met'] is False,
-       'real 3.1 > objective 3.0 but <= ceiling 3.41 is PASS (objective miss)')
-    ck(lat['wraptime']['status'] == 'PASS' and lat['wraptime']['ceiling_s'] == 0.55,
+       'uptime baseline > objective but <= ceiling is PASS (objective miss)')
+    ck(lat['wraptime']['status'] == 'PASS'
+       and lat['wraptime']['ceiling_s'] == fixtures['wraptime']['ceiling'],
        'W15 calibration row is scored against its contract')
     f1row = [r for r in sb['rows'] if r[1] == 'p3 F1 reserved-word survives']
     ck(f1row and f1row[0][2] == 'PASS', 'F1 proof present is PASS')
@@ -634,28 +689,36 @@ def legacy_self_test(T):
     # Known-bad boundaries: regression beyond enforced ceiling fails strict,
     # and XFAIL stops excusing once measurement deteriorates past baseline.
     baseline_times = ''.join('real %s\nuser 0.1\nsys 0.0\n' % v for v in reals)
+    uptime_bad = '%.2f' % (float(uptime_c['ceiling']) + 0.01)
     (ex / 'lat-time.log').write_text(
-        baseline_times.replace('real 3.1\n', 'real 3.42\n', 1))
+        baseline_times.replace('real %s\n' % uptime_c['baseline'],
+                               'real %s\n' % uptime_bad, 1))
     rc_reg = _score_dir(run, ex, out, strict=True)
     reg = {r['label']: r for r in _json.loads(
         (out / 'scoreboard.json').read_text())['latency']}['uptime']
     ck(rc_reg == 1 and reg['status'] == 'FAIL'
        and 'enforced ceiling' in reg.get('verdict_reason', ''),
-       'real 3.42 > ceiling 3.41 is FAIL and strict exits 1')
+       'real %s > ceiling %s is FAIL and strict exits 1'
+       % (uptime_bad, uptime_c['ceiling']))
+    w3_bad = '%.2f' % (float(w3_c['baseline']) + 0.01)
     (ex / 'lat-time.log').write_text(
-        baseline_times.replace('real 16.6\n', 'real 16.61\n', 1))
+        baseline_times.replace('real %s\n' % w3_c['baseline'],
+                               'real %s\n' % w3_bad, 1))
     rc_det = _score_dir(run, ex, out, strict=True)
     det = {r['label']: r for r in _json.loads(
         (out / 'scoreboard.json').read_text())['latency']}['ls -al /']
     ck(rc_det == 1 and det['status'] == 'FAIL',
-       'ls -al / 16.61 past qualified baseline is FAIL, not concealed XFAIL')
+       'ls -al / %s past qualified baseline is FAIL, not concealed XFAIL' % w3_bad)
+    w3_good = max(0.01, float(w3_c['objective']) - 1.0)
     (ex / 'lat-time.log').write_text(
-        baseline_times.replace('real 16.6\n', 'real 8.0\n', 1))
+        baseline_times.replace('real %s\n' % w3_c['baseline'],
+                               'real %.2f\n' % w3_good, 1))
     _score_dir(run, ex, out)
     w3good = {r['label']: r for r in _json.loads(
         (out / 'scoreboard.json').read_text())['latency']}['ls -al /']
     ck(w3good['status'] == 'PASS' and w3good['objective_met'] is True,
-       'ls -al / 8.0 <= objective 9.0 clears XFAIL to PASS')
+       'ls -al / %.2f <= objective %.2f clears XFAIL to PASS'
+       % (w3_good, w3_c['objective']))
     (ex / 'lat-time.log').write_text(baseline_times)
     ck(_score_dir(run, ex, out) == 0,
        'restored baseline legacy fixture scores')
@@ -911,35 +974,44 @@ def fixture_self_test(root):
         else:
             print(f'  ok   mutation {row}: {status}, strict '
                   + ('records XFAIL' if status == 'XFAIL' else 'rejects'))
-    # A2-2092/A2-2179: exercise the three-value ceiling hook directly.
+    # A2-2092/A2-2179/A2-2195: exercise the three-value ceiling hook directly
+    # using the live contract values so a downward ratchet stays testable.
+    w3_contract = find_contract(contracts_doc, 'dogfood:ls -al /')
+    w3_obj = float(w3_contract['objective'])
+    w3_base = float(w3_contract['baseline'])
+    w3_ceil = float(w3_contract['ceiling'])
     write(timing, ''.join(times))
     rc, rows = score()
     sb = json.loads((out / 'scoreboard.json').read_text())
     w3 = next(r for r in sb['latency'] if r['label'] == 'ls -al /')
     if (rc != 0 or w3['status'] != 'PASS'
-            or w3.get('objective_s') != 9.0 or w3.get('baseline_s') != 16.6
-            or w3.get('ceiling_s') != 18.26 or not w3.get('ceiling_hook')):
+            or w3.get('objective_s') != w3_contract['objective']
+            or w3.get('baseline_s') != w3_contract['baseline']
+            or w3.get('ceiling_s') != w3_contract['ceiling']
+            or not w3.get('ceiling_hook')):
         bad_count += 1
         print('  FAIL ls -al / within objective: PASS with three-value hook')
     else:
         print('  ok   ls -al / within objective: PASS with three-value hook')
     slow = times.copy()
-    slow[3] = 'real 9.1\nuser 0.1\nsys 0.0\n'
+    slow[3] = f'real {w3_base:.2f}\nuser 0.1\nsys 0.0\n'
     write(timing, ''.join(slow))
     rc, rows = score()
     sb = json.loads((out / 'scoreboard.json').read_text())
     w3 = next(r for r in sb['latency'] if r['label'] == 'ls -al /')
     hook = w3.get('ceiling_hook') or {}
-    if (rc != 0 or w3['status'] != 'XFAIL' or hook.get('issue') != 'A2-2085'
-            or hook.get('objective_s') != 9.0 or hook.get('baseline_s') != 16.6
-            or hook.get('ceiling_s') != 18.26
-            or hook.get('recorded_real_s') != 14.53):
+    if (rc != 0 or w3['status'] != 'XFAIL'
+            or hook.get('issue') != w3_contract['xfail_issue']
+            or hook.get('objective_s') != w3_contract['objective']
+            or hook.get('baseline_s') != w3_contract['baseline']
+            or hook.get('ceiling_s') != w3_contract['ceiling']
+            or hook.get('recorded_real_s') != w3_contract.get('recorded_real_s')):
         bad_count += 1
         print('  FAIL ls -al / between objective and baseline XFAIL hook')
     else:
         print('  ok   ls -al / objective<real<=baseline: XFAIL (A2-2085)')
     # XFAIL must not conceal deterioration beyond the qualified baseline.
-    slow[3] = 'real 16.61\nuser 0.1\nsys 0.0\n'
+    slow[3] = f'real {w3_base + 0.01:.2f}\nuser 0.1\nsys 0.0\n'
     write(timing, ''.join(slow))
     rc, rows = score()
     sb = json.loads((out / 'scoreboard.json').read_text())
@@ -948,7 +1020,8 @@ def fixture_self_test(root):
         bad_count += 1
         print('  FAIL ls -al / deterioration past baseline must FAIL')
     else:
-        print('  ok   ls -al / 16.61 > baseline 16.6: FAIL (XFAIL not concealed)')
+        print('  ok   ls -al / %.2f > baseline %.2f: FAIL (XFAIL not concealed)'
+              % (w3_base + 0.01, w3_base))
     write(timing, ''.join(times))
     rc, rows = score()
     if rc != 0 or set(rows.values()) != {'PASS'}:
@@ -964,11 +1037,13 @@ def fixture_self_test(root):
     sb = json.loads((out / 'scoreboard.json').read_text())
     du_row = next(r for r in sb['latency'] if r['label'] == 'du /bin')
     if (rc != 0 or du_row['status'] != 'PASS' or du_row['objective_met'] is not False
-            or du_row['ceiling_s'] != 121.55 or du_row['ceiling_s'] >= 130.0):
+            or du_row['ceiling_s'] != du_contract['ceiling']
+            or du_row['ceiling_s'] >= 130.0):
         bad_count += 1
-        print('  FAIL du /bin at derived ceiling 121.55 PASS')
+        print('  FAIL du /bin at derived ceiling %s PASS' % du_contract['ceiling'])
     else:
-        print('  ok   du /bin at derived ceiling 121.55: PASS (objective miss)')
+        print('  ok   du /bin at derived ceiling %s: PASS (objective miss)'
+              % du_contract['ceiling'])
     edge_bad = base_times.copy()
     edge_bad[4] = f'real {du_contract["ceiling"] + 0.01:.2f}\nuser 0.1\nsys 0.0\n'
     write(timing, ''.join(edge_bad))
@@ -977,7 +1052,8 @@ def fixture_self_test(root):
         bad_count += 1
         print('  FAIL du /bin above derived ceiling must FAIL')
     else:
-        print('  ok   du /bin above derived ceiling 121.55: FAIL strict')
+        print('  ok   du /bin above derived ceiling %s: FAIL strict'
+              % du_contract['ceiling'])
     write(timing, ''.join(times))
     rc, rows = score()
     if rc != 0 or set(rows.values()) != {'PASS'}:
@@ -988,7 +1064,7 @@ def fixture_self_test(root):
 
 
 def contract_self_test():
-    """A2-2179 known-good/known-bad tests for the 3-value contract layer."""
+    """A2-2179/A2-2195 known-good/known-bad tests for the 3-value layer."""
     checks = []
 
     def ck(cond, what):
@@ -1020,30 +1096,39 @@ def contract_self_test():
            for c in contracts),
        'every ceiling equals baseline + bounded tolerance (<=25%)')
     du = find_contract(doc, 'du /bin')
-    ck(du['baseline'] == 110.5 and du['tolerance_pct'] == 10.0
-       and du['ceiling'] == 121.55 and du['ceiling'] < 130.0,
-       'du /bin stale 130 s ceiling replaced by baseline 110.5 + 10% = 121.55 s')
+    ck(du['objective'] == 75.0 and du['tolerance_pct'] == 10.0
+       and du['baseline'] <= 110.5 and du['ceiling'] < 130.0
+       and du['ceiling'] == compute_ceiling(du['baseline'], du['tolerance_pct'], 's'),
+       'du /bin ceiling is derived from baseline+tolerance and never the stale 130 s gate')
     w3 = find_contract(doc, 'ls -al /')
-    ck(w3['objective'] == 9.0 and w3['baseline'] == 16.6
-       and w3['ceiling'] == 18.26 and w3['xfail_issue'] == 'A2-2085'
-       and w3['recorded_real_s'] == 14.53 and w3['recorded_emu_s'] == 16.6,
+    ck(w3['objective'] == 9.0 and w3['tolerance_pct'] == 10.0
+       and w3['baseline'] <= 16.6 and w3['ceiling'] <= 18.26
+       and w3['ceiling'] == compute_ceiling(w3['baseline'], w3['tolerance_pct'], 's')
+       and w3['xfail_issue'] == 'A2-2085'
+       and w3['recorded_real_s'] > 0 and w3['recorded_emu_s'] > 0,
        'ls -al / xfail contract carries objective/baseline/ceiling + issue')
 
-    # Verdict boundaries: ceiling is enforced; XFAIL stops at baseline.
-    ck(latency_verdict(du, 0, None, 110.5)[:2] == ('PASS', False),
+    # Verdict boundaries (ratchet-safe: derived from the live contract rows).
+    du_base = float(du['baseline'])
+    du_ceil = float(du['ceiling'])
+    w3_obj = float(w3['objective'])
+    w3_base = float(w3['baseline'])
+    w3_ceil = float(w3['ceiling'])
+    ck(latency_verdict(du, 0, None, du_base)[:2] == ('PASS', False),
        'known-good baseline below ceiling is PASS with objective miss')
-    ck(latency_verdict(du, 0, None, 121.55)[:2] == ('PASS', False),
+    ck(latency_verdict(du, 0, None, du_ceil)[:2] == ('PASS', False),
        'known-good measurement exactly on derived ceiling is PASS')
-    ck(latency_verdict(du, 0, None, 121.56)[0] == 'FAIL',
+    ck(latency_verdict(du, 0, None, du_ceil + 0.01)[0] == 'FAIL',
        'known-bad measurement above derived ceiling is FAIL')
     ck(latency_verdict(du, 124, None, None)[0] == 'FAIL',
        'known-bad nonzero rc is FAIL')
-    ck(latency_verdict(w3, 0, None, 8.0)[:2] == ('PASS', True),
+    ck(latency_verdict(w3, 0, None, w3_obj)[:2] == ('PASS', True),
        'known-good ls -al / at objective clears XFAIL')
-    ck(latency_verdict(w3, 0, None, 9.1)[0] == 'XFAIL'
-       and latency_verdict(w3, 0, None, 16.6)[0] == 'XFAIL',
+    ck(latency_verdict(w3, 0, None, w3_obj + 0.01)[0] == 'XFAIL'
+       and latency_verdict(w3, 0, None, w3_base)[0] == 'XFAIL',
        'known-gap ls -al / objective<real<=baseline is XFAIL')
-    ck(latency_verdict(w3, 0, None, 16.61)[0] == 'FAIL',
+    ck(latency_verdict(w3, 0, None, w3_base + 0.01)[0] == 'FAIL'
+       and latency_verdict(w3, 0, None, w3_ceil)[0] == 'FAIL',
        'known-bad ls -al / deterioration past baseline is FAIL (not XFAIL)')
 
     def bad_contract(mutator, name='dogfood:du /bin'):
@@ -1069,6 +1154,25 @@ def contract_self_test():
        'known-bad xfail without recorded baseline is rejected')
     ck(bad_contract(lambda c: c.__setitem__('xfail_issue', 'A2-0')),
        'known-bad xfail without recorded baselines is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('kind', 'bogus-kind')),
+       'known-bad unknown contract kind is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('unit', 'cycles')),
+       'known-bad dogfood kind with cycles unit is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('unit', 's'),
+                    'rock:perf-copyin-ram-600'),
+       'known-bad ROCK kind with seconds unit is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('name', 'rock:du /bin')),
+       'known-bad kind/name prefix mismatch is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('baseline', '110.5')),
+       'known-bad string numeric value is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('baseline', True)),
+       'known-bad bool numeric value is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('recorded_real_s', -1.0),
+                    'dogfood:ls -al /'),
+       'known-bad negative xfail recorded baseline is rejected')
+    ck(bad_contract(lambda c: c.__setitem__('recorded_emu_s', 0.0),
+                    'dogfood:ls -al /'),
+       'known-bad zero xfail recorded baseline is rejected')
     d = copy.deepcopy(doc)
     d['contracts'].append(copy.deepcopy(find_contract(d, 'dogfood:du /bin')))
     ck(validate_contract_doc(d), 'known-bad duplicate contract name is rejected')
@@ -1076,8 +1180,22 @@ def contract_self_test():
     d['max_tolerance_pct'] = 26.0
     ck(validate_contract_doc(d), 'known-bad unbounded max tolerance is rejected')
 
+    # Stable synthetic copies isolate ratchet-mechanics tests from any future
+    # qualified ratchet applied to the live scripts/perf-contracts.json.
+    def ratchet_doc():
+        d = copy.deepcopy(doc)
+        c = find_contract(d, 'dogfood:du /bin')
+        c.update(objective=75.0, baseline=110.5, tolerance_pct=10.0,
+                 ceiling=121.55)
+        r = find_contract(d, 'rock:perf-copyin-ram-600')
+        r.update(objective=7800, baseline=8303, tolerance_pct=8.2,
+                 ceiling=8984)
+        errs = validate_contract_doc(d) + validate_windows_binding(d)
+        assert not errs, errs
+        return d
+
     # Ratchet helper: qualified improvement only, explicit apply only, down only.
-    d = copy.deepcopy(doc)
+    d = ratchet_doc()
     before = copy.deepcopy(find_contract(d, 'dogfood:du /bin'))
     refused = False
     try:
@@ -1090,6 +1208,13 @@ def contract_self_test():
     ck(not proposal['applied'] and proposal['new_ceiling'] == 110.0
        and find_contract(d, 'du /bin') == before,
        'ratchet without explicit apply flag only proposes, never mutates')
+    refused_obj = False
+    try:
+        ratchet_contract(d, 'du /bin', 70.0, qualified=True, apply=True)
+    except ContractError as exc:
+        refused_obj = 'aspirational objective' in str(exc)
+    ck(refused_obj and find_contract(d, 'du /bin') == before,
+       'known-bad ratchet at/below objective is refused unchanged')
     applied = ratchet_contract(d, 'du /bin', 100.0, qualified=True, apply=True,
                                evidence='self-test')
     after = find_contract(d, 'dogfood:du /bin')
@@ -1108,7 +1233,7 @@ def contract_self_test():
         ck(refused and find_contract(d, 'du /bin')['ceiling'] == 110.0,
            'known-bad ratchet at/above baseline %s cannot move ceiling up'
            % measured)
-    d = copy.deepcopy(doc)
+    d = ratchet_doc()
     rock_old = copy.deepcopy(find_contract(d, 'rock:perf-copyin-ram-600'))
     rock_res = ratchet_contract(d, 'rock:perf-copyin-ram-600', 8000,
                                 qualified=True, apply=True)
@@ -1118,6 +1243,14 @@ def contract_self_test():
        and rock_new['ceiling'] < rock_old['ceiling']
        and not validate_contract_doc(d),
        'ROCK cycle contract ratchets down with qualified improvement')
+    refused_rock_obj = False
+    try:
+        ratchet_contract(ratchet_doc(), 'rock:perf-copyin-ram-600', 7800,
+                         qualified=True, apply=True)
+    except ContractError as exc:
+        refused_rock_obj = 'aspirational objective' in str(exc)
+    ck(refused_rock_obj,
+       'known-bad ROCK ratchet at objective is refused unchanged')
 
     bad = sum(1 for ok, _ in checks if not ok)
     for ok, what in checks:
@@ -1127,7 +1260,6 @@ def contract_self_test():
         return 1
     print('os-dogfood-score: CONTRACT-TEST PASS (%d checks)' % len(checks))
     return 0
-
 
 def self_test():
     import tempfile
