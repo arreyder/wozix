@@ -1,17 +1,19 @@
-# a2hid — CH9329 UART HID host reference (A2-2164, extended A2-2258)
+# a2hid — CH9329 UART HID host reference (A2-2164, extended A2-2258 / A2-2371 / A2-2394)
 
 Status: **HOST reference/design only**. No guest, kernel, syscall, or ABI
 change. The stdlib-only reference is `tools/a2hid.py` (unit test oracle
 `tools/test-a2hid.py`, 63 tests, independent golden-vector suite
 `tools/test-a2hid-protocol.py`, 27 tests, and edge/hardening suite
-`tools/test-a2hid-hardening.py`, 35 tests; all wired into
+`tools/test-a2hid-hardening.py`, 41 tests; all wired into
 `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`).
 The implementation landed earlier (A2-2035/A2-2066/A2-2105/A2-2140); this
 note records the host reference contract and A2-2164 adds the architecture
 design note plus the host-scripts wiring. A2-2258 adds high-level frame
 codecs, strict error-reply status-length validation, the CLI reply timeout
-option, and negative malformed/timeout coverage. Bench wiring assumptions
-live in `docs/hardware/a2hid-ch9329.md`.
+option, and negative malformed/timeout coverage. A2-2371 and A2-2394 add
+strict frame-data/checksum/transport/CLI type and bounds guards (including
+bounded 1-hour timeout/delay ceilings and pre-I/O validation). Bench wiring
+assumptions live in `docs/hardware/a2hid-ch9329.md`.
 
 ## 1. Goal and device model
 
@@ -44,8 +46,10 @@ Datasheet V1.0 transmission mode 0, little-endian integers where multi-byte:
 
 `encode_frame(cmd, data, addr=0x00)` builds `57 AB ADDR CMD LEN DATA SUM`,
 rejecting booleans/non-integers, out-of-byte commands/addresses, non-byte
-data (including `int`/`str`) and payloads over 64 bytes with `ValueError`.
-`checksum(data)` is `sum(data) & 0xFF`. Decoders:
+data (including `int`/`str` and boolean elements in iterables) and payloads
+over 64 bytes with `ValueError`. `checksum(data)` is `sum(data) & 0xFF` over
+bytes-like data or a byte iterable; it rejects non-integer/boolean elements
+and non-iterable input with `ValueError`. Decoders:
 
 - `decode_packet(buf)` -> `(addr, cmd, data)` for exactly one frame;
 - `decode_frame(buf, expected_addr=None)` -> `(cmd, data)`, rejecting a
@@ -135,6 +139,8 @@ Every command frame expects one reply frame at the same address:
   `home`, `pageup`, `end`, `pagedown`, `f1..f12`, plus modifier prefixes
   `ctrl-<letter>`, `shift-<letter>`, `alt-<letter>`, `openapple-<key>`,
   `solidapple-<key>` (e.g. `ctrl-c`, `ctrl-u`, `openapple-reset`).
+  Single-letter keys preserve case after `openapple-`/`solidapple-`
+  prefixes too, so `openapple-A` is OpenApple+Shift+A.
 - **Reset guard:** `ctrl-openapple-reset` / `openapple-ctrl-reset` map to
   `RESET_COMBO = (MOD_LCTRL | MOD_LGUI, KEY_RESET)` and raise `Refused`
   unless `--allow-reset-combo` is given; the release report is still emitted
@@ -148,15 +154,21 @@ Every command frame expects one reply frame at the same address:
 `read_frame(cmd)` and `close()`:
 
 - `MockSerialTransport` (`tools/a2hid.py`): in-memory fake CH9329 port used
-  by the pure-host tests. Queues raw reply frames or synthesizes a valid
-  success reply (`auto_ack=True`), validates every written frame through the
-  codec before recording it, injects write failures (`fail_write`,
-  `fail_after`), and rejects use after `close()`.
-- `DryRunTransport`: records frames for `--dry-run` and synthesizes valid
-  OK replies; no device path is opened.
+  by the pure-host tests. Queues raw bytes-like reply frames (rejects
+  non-iterable/buffer/string/bool replies) or synthesizes a valid success
+  reply (`auto_ack=True`; `auto_ack`/`fail_write` must be booleans),
+  validates every bytes-like written frame through the codec before
+  recording it, injects write failures (`fail_write`, `fail_after`), and
+  rejects use after `close()` or invalid reply commands without consuming a
+  queued reply.
+- `DryRunTransport`: records bytes-like frames for `--dry-run` and
+  synthesizes valid OK replies; rejects invalid commands with `DeviceError`;
+  no device path is opened.
 - `SerialTransport`: raw tty transport on `--device` or `--pty` for real
-  hardware or a PTY slave; reads framed replies against a timeout deadline
-  and fails closed on malformed/partial replies.
+  hardware or a PTY slave; reads framed replies against a finite timeout
+  deadline (0 < timeout <= 3600 s), rejects invalid commands before waiting,
+  writes bytes-like data only, fails closed on closed-transport use, and
+  fails closed on malformed/partial replies.
 - `tools/test-a2hid.py` (63 tests) uses `MockSerialTransport`, the
   old-style `FakeSerialTransport`, and an `os.openpty()` **fake PTY**
   loopback for `SerialTransport`. A2-2258 adds frame report decoder tests,
@@ -174,32 +186,38 @@ Every command frame expects one reply frame at the same address:
   golden literals, and checksum-valid replies/report frames with bad status
   lengths or payload shapes. Single-letter `--key` names preserve case, so
   `--key A` is the shifted key.
-- `tools/test-a2hid-hardening.py` (35 tests, A2-2323/A2-2371) covers
-  generic media-command framing, max-payload/broadcast streams, malformed
-  second-frame streams, `expected_addr` type guards, known-command reply
-  validation, report decoder boundaries, `send_frames` validation/retry/
-  log/delay semantics, strict escape validation, and CLI/JSON/PTY error
-  paths without serial hardware.
+- `tools/test-a2hid-hardening.py` (41 tests, A2-2323/A2-2371/A2-2394)
+  covers generic media-command framing, max-payload/broadcast streams,
+  malformed second-frame streams, `expected_addr` type guards, known-command
+  reply validation, report decoder boundaries, `send_frames` validation/
+  retry/log/delay semantics, strict escape validation, and CLI/JSON/PTY
+  error paths without serial hardware; A2-2394 adds bool/checksum data
+  guards, pre-I/O `send_frames` log/frame/delay guards, prefixed-key case
+  preservation, strict mock/dry-run reply and command guards, serial
+  closed/invalid-command guards, and bounded timeout/delay CLI errors.
 - CLI: `python3 -I -B tools/a2hid.py` supports `--dry-run`, `--device`,
-  `--pty`, `--delay-ms`, `--timeout-ms` (default 1000, must be > 0),
-  repeatable `--key`, `--mouse-move`, `--mouse-abs`, `--mouse-click`,
-  `--mouse-wheel`, and `--allow-reset-combo`. Text escapes are validated
-  explicitly; malformed or unknown escapes exit 2 rather than typing raw
-  characters. Exit codes: `0` sent/dry-run, `1` refused reset combo,
+  `--pty`, `--delay-ms` (0..3600000 ms), `--timeout-ms` (default 1000,
+  1..3600000 ms), repeatable `--key`, `--mouse-move`, `--mouse-abs`,
+  `--mouse-click`, `--mouse-wheel`, and `--allow-reset-combo`. Text escapes
+  are validated explicitly; malformed or unknown escapes exit 2 rather than
+  typing raw characters. `send_frames` prevalidates delay/log/frames before
+  any transport I/O. Exit codes: `0` sent/dry-run, `1` refused reset combo,
   `2` usage/input error, `3` device/malformed/timeout reply failure.
   `--dry-run` prints deterministic lowercase hex frames and never opens a
   transport.
 - Host gate wiring: `scripts/test-host-scripts.sh` and
   `scripts/test-trunk-ci.sh --host-only` run `tools/test-a2hid.py`,
   `tools/test-a2hid-protocol.py` and `tools/test-a2hid-hardening.py`
-  (A2-2164/A2-2188/A2-2228/A2-2258/A2-2323/A2-2371).
+  (A2-2164/A2-2188/A2-2228/A2-2258/A2-2323/A2-2371/A2-2394).
 
 ## 5. Limits and scope
 
 - Frame payload max 64 bytes; keyboard report max 8 bytes with <=6 keys;
   relative mouse report exactly 5 bytes; absolute mouse report exactly 7
   bytes; coordinates `0..4095`; signed deltas/wheel `-128..127`; buttons
-  `0..7`; byte fields `0..255` (bools rejected everywhere).
+  `0..7`; byte fields `0..255` (bools rejected everywhere); reply timeout
+  finite `0 < timeout <= 3600 s` (`--timeout-ms` 1..3600000); frame delay
+  finite `0..3600000 ms`.
 - The host reference produces/consumes frames and validates replies; it
   does not verify CH9329 timing, USB enumeration, Apple IIe keyboard
   translation at the guest, or physical wiring.
@@ -212,11 +230,14 @@ Every command frame expects one reply frame at the same address:
   adds this architecture note, cross-links the hardware note, and wires the
   suite into `scripts/test-host-scripts.sh`. A2-2258 adds `keyboard_frame`,
   frame-level report decoders, exact error-reply status-length validation,
-  `--timeout-ms`, and expanded malformed/timeout tests (53 + 27 tests) while
-  trunk CI host-only already gates both suites. No duplicate rewrite and 0
-  guest bytes.
+  `--timeout-ms`, and expanded malformed/timeout tests; A2-2371 and A2-2394
+  extend the host suites to 63 + 27 + 41 tests with strict type/bounds,
+  bool/checksum data, pre-I/O, transport, timeout/delay ceiling and clean
+  CLI/JSON error guards while trunk CI host-only gates all three suites.
+  No duplicate rewrite and 0 guest bytes.
 - **Tested:** `python3 -I -B -W error::ResourceWarning tools/test-a2hid.py`
-  53/53 tests and `tools/test-a2hid-protocol.py` 27/27 tests repeatedly plus
+  63/63 tests, `tools/test-a2hid-protocol.py` 27/27 tests, and
+  `tools/test-a2hid-hardening.py` 41/41 tests repeatedly plus
   `bash scripts/test-a2hid.sh` PASS and `scripts/test-trunk-ci.sh
   --host-only`; syntax, CLI dry-run/failure/timeout paths, host-scripts
   syntax, tmp-guards lint, diff checks, scope/guest-empty, merge-tree and

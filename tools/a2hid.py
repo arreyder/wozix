@@ -20,7 +20,10 @@ all-zero release report so a key can never stick on the Apple IIe.
 Relative and absolute mouse reports follow the CH9329 5-byte and 7-byte
 layouts documented in docs/hardware/a2hid-ch9329.md. Keyboard/relative/
 absolute command frames have strict frame-level decoders, and
-``--timeout-ms`` sets the reply timeout in milliseconds (default 1000).
+``--timeout-ms`` sets the reply timeout in milliseconds (default 1000,
+bounded 1..3600000); ``--delay-ms`` is bounded 0..3600000. Frame data,
+checksums, reply frames and transports reject booleans, non-byte values,
+non-finite/out-of-range timeouts/delays and invalid commands fail-closed.
 
 Apple //e mapping notes: OpenApple is the HID Left-GUI modifier (0x08)
 and SolidApple is Right-GUI (0x80), matching common //e-to-USB adapters.
@@ -48,6 +51,9 @@ HDR = b"\x57\xab"
 DEFAULT_ADDR = 0x00
 BROADCAST_ADDR = 0xFF
 MAX_DATA = 64
+MAX_TIMEOUT_MS = 3_600_000
+MAX_TIMEOUT_S = MAX_TIMEOUT_MS / 1000.0
+MAX_DELAY_MS = 3_600_000
 
 CMD_GET_INFO = 0x01
 CMD_SEND_KB_GENERAL_DATA = 0x02
@@ -140,6 +146,24 @@ def _int8(value, name):
     return value & 0xFF
 
 
+def _finite_float(value, name, *, min_value=0.0, max_value=None,
+                  exclusive_min=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    if number < min_value or (exclusive_min and number == min_value):
+        relation = ">" if exclusive_min else ">="
+        raise ValueError(f"{name} must be {relation} {min_value:g}")
+    if max_value is not None and number > max_value:
+        raise ValueError(f"{name} must be <= {max_value:g}")
+    return number
+
+
 def _mouse_buttons(buttons):
     if (isinstance(buttons, bool) or not isinstance(buttons, int)
             or not 0 <= buttons <= (MOUSE_LEFT | MOUSE_RIGHT | MOUSE_MIDDLE)):
@@ -148,7 +172,22 @@ def _mouse_buttons(buttons):
 
 
 def checksum(data):
-    return sum(data) & 0xFF
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return sum(bytes(data)) & 0xFF
+    if isinstance(data, (str, int)) or isinstance(data, bool):
+        raise ValueError(
+            f"checksum data must be bytes-like or byte iterable, "
+            f"got {type(data).__name__}")
+    try:
+        items = list(data)
+    except TypeError as exc:
+        raise ValueError(
+            f"checksum data must be bytes-like or byte iterable, "
+            f"got {type(data).__name__}") from exc
+    total = 0
+    for item in items:
+        total += _byte(item, "checksum data byte")
+    return total & 0xFF
 
 
 def _coerce_bytes(data, exc_type, what="data"):
@@ -184,15 +223,24 @@ def encode_frame(cmd, data=b"", addr=DEFAULT_ADDR):
     """Build one CH9329 command frame: 57 AB ADDR CMD LEN DATA SUM."""
     cmd = _byte(cmd, "command")
     addr = _byte(addr, "address")
-    if isinstance(data, (int, str)):
-        raise ValueError(f"frame data must be bytes-like: {type(data).__name__}")
-    try:
-        data = bytes(data)
-    except TypeError as exc:
-        raise ValueError(f"frame data must be bytes-like: {type(data).__name__}") from exc
-    if len(data) > MAX_DATA:
-        raise ValueError(f"frame data too long: {len(data)} bytes (max {MAX_DATA})")
-    body = HDR + bytes((addr, cmd, len(data))) + data
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        payload = bytes(data)
+    else:
+        if isinstance(data, (str, int)) or isinstance(data, bool):
+            raise ValueError(
+                f"frame data must be bytes-like or byte iterable: {type(data).__name__}")
+        try:
+            items = list(data)
+        except TypeError as exc:
+            raise ValueError(
+                f"frame data must be bytes-like or byte iterable: {type(data).__name__}") from exc
+        if len(items) > MAX_DATA:
+            raise ValueError(
+                f"frame data too long: {len(items)} bytes (max {MAX_DATA})")
+        payload = bytes(_byte(item, "frame data byte") for item in items)
+    if len(payload) > MAX_DATA:
+        raise ValueError(f"frame data too long: {len(payload)} bytes (max {MAX_DATA})")
+    body = HDR + bytes((addr, cmd, len(payload))) + payload
     return body + bytes((checksum(body),))
 
 
@@ -472,10 +520,10 @@ def parse_key_name(name):
     if name.startswith("alt-") and len(name) == 5 and "a" <= name[4] <= "z":
         return [(MOD_LALT, KEY_A + ord(name[4]) - ord("a"))]
     if name.startswith("openapple-") and len(name) > 10:
-        sub = parse_key_name(name[len("openapple-"):])
+        sub = parse_key_name(stripped[len("openapple-"):])
         return [(m | MOD_LGUI, k) for (m, k) in sub]
     if name.startswith("solidapple-") and len(name) > 11:
-        sub = parse_key_name(name[len("solidapple-"):])
+        sub = parse_key_name(stripped[len("solidapple-"):])
         return [(m | MOD_RGUI, k) for (m, k) in sub]
     raise ValueError(f"unknown key name: {name!r}")
 
@@ -494,8 +542,21 @@ RELEASE_REPORT = hid_report()
 
 def events_to_frames(events, allow_reset_combo=False):
     """Press+release frame pairs; refuses Ctrl-OpenApple-Reset by default."""
+    if not isinstance(allow_reset_combo, bool):
+        raise ValueError("allow_reset_combo must be a boolean")
+    if isinstance(events, (str, bytes, bytearray, memoryview)) or isinstance(events, bool):
+        raise ValueError("events must be an iterable of (modifier, key) pairs")
+    try:
+        iterator = iter(events)
+    except TypeError as exc:
+        raise ValueError(
+            "events must be an iterable of (modifier, key) pairs") from exc
     frames = []
-    for modifier, key in events:
+    for event in iterator:
+        if not isinstance(event, (tuple, list)) or len(event) != 2:
+            raise ValueError(
+                f"event must be a (modifier, key) pair, got {event!r}")
+        modifier, key = event
         if is_reset_combo(modifier, (key,)) and not allow_reset_combo:
             raise Refused(
                 "refusing Ctrl-OpenApple-Reset; pass --allow-reset-combo to override")
@@ -538,10 +599,10 @@ class SerialTransport:
     """Raw tty transport on a device path (serial device or PTY slave)."""
 
     def __init__(self, path, timeout=1.0):
-        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-                or not math.isfinite(timeout) or timeout <= 0):
-            raise ValueError("timeout must be a finite number > 0")
-        self.path, self.timeout = path, float(timeout)
+        self.timeout = _finite_float(
+            timeout, "timeout", min_value=0.0, max_value=MAX_TIMEOUT_S,
+            exclusive_min=True)
+        self.path = path
         try:
             self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
         except OSError as exc:
@@ -567,7 +628,10 @@ class SerialTransport:
         self.closed = False
 
     def write(self, data):
-        view = memoryview(data)
+        if self.closed:
+            raise DeviceError(f"write to {self.path} on closed transport")
+        payload = _coerce_bytes(data, DeviceError, "write data")
+        view = memoryview(payload)
         while view:
             try:
                 n = os.write(self.fd, view)
@@ -580,10 +644,20 @@ class SerialTransport:
 
     def read_frame(self, cmd):
         """Read and strictly validate one reply frame; fail closed."""
+        if self.closed:
+            raise DeviceError(f"read from {self.path} on closed transport")
+        try:
+            cmd = _byte(cmd, "command")
+        except ValueError as exc:
+            raise DeviceError(str(exc)) from exc
         buf, deadline = b"", time.monotonic() + self.timeout
         while time.monotonic() < deadline:
             wait = max(0.0, deadline - time.monotonic())
-            ready, _, _ = select.select([self.fd], [], [], wait)
+            try:
+                ready, _, _ = select.select([self.fd], [], [], wait)
+            except (OSError, ValueError) as exc:
+                raise DeviceError(
+                    f"read from {self.path} failed: {exc}") from exc
             if not ready:
                 break
             try:
@@ -634,12 +708,26 @@ class MockSerialTransport:
     """
 
     def __init__(self, replies=(), auto_ack=True, fail_after=None, fail_write=False):
+        if not isinstance(auto_ack, bool):
+            raise ValueError("auto_ack must be a boolean")
+        if not isinstance(fail_write, bool):
+            raise ValueError("fail_write must be a boolean")
         if fail_after is not None and (isinstance(fail_after, bool)
                                        or not isinstance(fail_after, int)
                                        or fail_after < 0):
             raise ValueError("fail_after must be an int >= 0 or None")
+        if (isinstance(replies, (str, bytes, bytearray, memoryview))
+                or isinstance(replies, bool)):
+            raise ValueError("replies must be an iterable of bytes-like frames")
+        try:
+            reply_items = list(replies)
+        except TypeError as exc:
+            raise ValueError(
+                "replies must be an iterable of bytes-like frames") from exc
         self.written = []
-        self.replies = [bytes(r) for r in replies]
+        self.replies = [
+            _coerce_bytes(reply, ValueError, "mock reply")
+            for reply in reply_items]
         self.auto_ack = auto_ack
         self.fail_after = fail_after
         self.fail_write = fail_write
@@ -651,10 +739,7 @@ class MockSerialTransport:
         if self.fail_write or (self.fail_after is not None
                                and len(self.written) >= self.fail_after):
             raise DeviceError("mock write failure")
-        try:
-            frame = bytes(data)
-        except TypeError as exc:
-            raise DeviceError("mock write data must be bytes-like") from exc
+        frame = _coerce_bytes(data, DeviceError, "mock write frame")
         try:
             decode_packet(frame)
         except FrameError as exc:
@@ -664,6 +749,10 @@ class MockSerialTransport:
     def read_frame(self, cmd):
         if self.closed:
             raise DeviceError("read on closed mock transport")
+        try:
+            cmd = _byte(cmd, "command")
+        except ValueError as exc:
+            raise DeviceError(str(exc)) from exc
         if self.replies:
             raw = self.replies.pop(0)
         elif self.auto_ack:
@@ -691,6 +780,10 @@ class DryRunTransport:
         self.frames.append(frame)
 
     def read_frame(self, cmd):
+        try:
+            cmd = _byte(cmd, "command")
+        except ValueError as exc:
+            raise DeviceError(str(exc)) from exc
         raw = encode_frame((cmd | REPLY_OK_MASK) & 0xFF, b"\x00")
         validate_reply(raw, cmd)
         return b"\x00"
@@ -707,15 +800,22 @@ def send_frames(transport, frames, delay_ms=0, log=None, retries=0):
     device acted would double-type on a retry; the default fails closed
     at the first device error with no further frames written.
     """
-    if (isinstance(delay_ms, bool)
-            or not isinstance(delay_ms, (int, float))
-            or (isinstance(delay_ms, float) and not math.isfinite(delay_ms))
-            or delay_ms < 0):
-        raise ValueError("delay_ms must be a finite number >= 0")
+    delay_ms = _finite_float(
+        delay_ms, "delay_ms", min_value=0.0, max_value=MAX_DELAY_MS)
+    if log is not None and not callable(log):
+        raise ValueError("log must be callable or None")
     if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
         raise ValueError("retries must be an integer >= 0")
+    if (isinstance(frames, (str, bytes, bytearray, memoryview))
+            or isinstance(frames, bool)):
+        raise ValueError("frames must be an iterable of frame bytes")
+    try:
+        iterator = iter(frames)
+    except TypeError as exc:
+        raise ValueError(
+            "frames must be an iterable of frame bytes") from exc
     ordered = []
-    for frame in frames:
+    for frame in iterator:
         frame = _coerce_bytes(frame, ValueError, "frame")
         try:
             cmd, _ = decode_frame(frame)
@@ -868,8 +968,12 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.delay_ms < 0:
         ap.error("--delay-ms must be >= 0")
+    if args.delay_ms > MAX_DELAY_MS:
+        ap.error(f"--delay-ms must be <= {MAX_DELAY_MS}")
     if args.timeout_ms <= 0:
         ap.error("--timeout-ms must be > 0")
+    if args.timeout_ms > MAX_TIMEOUT_MS:
+        ap.error(f"--timeout-ms must be <= {MAX_TIMEOUT_MS}")
     transports = [bool(args.dry_run), bool(args.device), bool(args.pty)]
     if sum(transports) > 1:
         ap.error("--dry-run, --device and --pty are mutually exclusive")

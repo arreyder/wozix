@@ -76,15 +76,19 @@ length, checksum, address, command and payload) and decode its report;
 `decode_frames` splits a buffer of concatenated frames. Error replies must
 carry exactly one status byte. Mouse-pair CLI arguments accept only plain
 signed decimal integers. `--timeout-ms` controls the reply timeout (default
-1000 ms; must be > 0).
+1000 ms; must be 1..3600000) and `--delay-ms` must be 0..3600000 ms;
+frame/checksum/transport/CLI validation rejects booleans, non-byte data,
+non-finite/out-of-range timeout/delay values and invalid reply commands
+before I/O.
 
 Pure-host tests need no hardware: `python3 -I -B tools/test-a2hid.py` (63
-tests) uses the built-in `MockSerialTransport` (queue raw replies or
-synthesize CH9329 acknowledgements, inject write/close failures) plus a PTY
-loopback for `SerialTransport` and CLI timeout/negative checks;
+tests) uses the built-in `MockSerialTransport` (queue raw bytes-like replies
+or synthesize CH9329 acknowledgements, inject write/close failures) plus a
+PTY loopback for `SerialTransport` and CLI timeout/negative checks;
 `tools/test-a2hid-protocol.py` (27 tests) adds independent golden-frame and
-malformed/timeout vectors; `tools/test-a2hid-hardening.py` (35 tests) adds
-protocol edge, stream, type-guard, escape and JSON/PTY error-path coverage.
+malformed/timeout vectors; `tools/test-a2hid-hardening.py` (41 tests) adds
+protocol edge, stream, type-guard, escape, pre-I/O, bounded timeout/delay
+and JSON/PTY error-path coverage (A2-2323/A2-2371/A2-2394).
 All three suites are wired into `scripts/test-host-scripts.sh` (A2-2164)
 and `scripts/test-trunk-ci.sh --host-only` (A2-2228/A2-2258/A2-2323);
 `scripts/test-a2hid.sh` adds shell-level dry-run determinism and fake-port
