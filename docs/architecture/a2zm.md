@@ -1,11 +1,11 @@
-# a2zm — minimal Z-machine v3 host reference for a 64K-class guest (A2-2163)
+# a2zm — minimal Z-machine v3 host reference for a 64K-class guest (A2-2163, A2-2286)
 
 Status: **HOST reference/design only**. No guest code, syscall, ABI, or
 canonical-worktree change. The executable reference is `tools/a2zm.py`
 (unit test oracle `tools/test-a2zm.py`, wired into
-`scripts/test-host-scripts.sh`). Every test story is tiny and synthesized by
-the test file itself; no Infocom/Zork or other copyrighted story data is used
-or required.
+`scripts/test-host-scripts.sh` and the `scripts/test-trunk-ci.sh --host-only`
+Zork host gate). Every test story is tiny and synthesized by the test file
+itself; no Infocom/Zork or other copyrighted story data is used or required.
 
 ## 1. Goal and non-goals
 
@@ -30,12 +30,18 @@ Supported core:
   fed either from an explicit host input sequence or stdin at the CLI.
 - Deterministic seedable `random`, `verify`, `restart`, text-only screen ops,
   `quit`.
+- Host-backed Version 3 `save`/`restore` (0OP 5/6) snapshots
+  (`MemorySaveStore`/`FileSaveStore`, CLI `--save-file`), a strict story
+  header/layout validator (`validate_story`, CLI `--validate`), and a
+  deterministic headless transcript CLI (`--json`, `--input-file`).
 
 Deliberately out of scope (strict `ZmError`, never a silent success):
 
 - Versions other than 3, stories over 64 KiB, any writes to static/high
   memory, malformed headers/tables/text/objects/properties/dictionaries.
-- `save` and `restore` (0OP 5/6); sound, timers, input/output streams,
+- Standard Infocom binary save files, interactive save prompts/multiple
+  slots, and `save`/`restore` without configured host save storage (both
+  raise strict `ZmError`); sound, timers, input/output streams,
   status-line rendering, cursor/screen formatting, and all Version 4+
   opcodes/forms (including `call_1s`, `call_vs2`, `erase_window`, ...).
 - Z-machine `sread` truncation of overlong input: the strict reference
@@ -121,29 +127,82 @@ header/layout mismatch, dictionary not ending at static base, write to
 read-only memory, stack under/overflow, call depth, invalid object/property,
 missing/read-only dictionary/abbreviation table, malformed Z-text or
 abbreviation recursion, division by zero, step limit, output/text limits,
-invalid input character/EOF/oversized line.
+invalid input character/EOF/oversized line, and malformed/mismatched save
+snapshots.
 
 `tools/a2zm.py` CLI:
 ```
-python3 tools/a2zm.py STORY [--input TEXT] [--seed N] [--max-steps N]
+python3 tools/a2zm.py STORY [--input TEXT | --input-file FILE]
+                      [--seed N] [--max-steps N] [--save-file FILE]
+                      [--json] [--validate]
 ```
-- `--input TEXT`: newline-separated lines supplied to `sread`; without it,
+- `--input TEXT`: newline-separated lines supplied to `sread`;
+  `--input-file FILE` reads lines from a UTF-8 file instead. Without either,
   `sread` lazily reads stdin (EOF is a strict `ZmError`).
 - `--seed`: deterministic PRNG seed (default `0xA2`). `random n>0` returns a
   value in `1..n`; `random -n` reseeds with `n` and returns 0; `random 0`
   reseeds with the deterministic default seed and returns 0.
 - `--max-steps`: positive instruction guard (default `100000`).
+- `--save-file FILE`: configure a single-slot `FileSaveStore` for host-backed
+  `save`/`restore`; without it those opcodes raise strict `ZmError`.
+- `--json`: on success print one deterministic `a2zm-transcript-v1` JSON
+  transcript object instead of raw output.
+- `--validate`: do not run; validate header/layout and print one deterministic
+  `a2zm-story-v1` JSON summary. Structural errors are exit 1; a checksum
+  mismatch remains structurally valid and is reported as
+  `checksum_valid: false` (the `verify` opcode branches on it at runtime).
 
 Exit codes are fixed:
 
 | Code | Meaning |
 |---:|---|
-| `0` | normal story end (`quit`, top-level return) |
-| `1` | `ZmError` runtime/strict/unsupported error; message on stderr |
-| `2` | CLI usage error or story file open/read I/O error |
+| `0` | normal story end (`quit`, top-level return) or valid `--validate` |
+| `1` | `ZmError` runtime/strict/unsupported error or invalid story; stderr |
+| `2` | CLI usage error or story/input-file open/read I/O error |
 
-Buffered output is written to stdout only on success (code 0); stderr always
-uses `a2zm: ...` on errors.
+Buffered output (or JSON) is written to stdout only on success (code 0);
+stderr always uses `a2zm: ...` on errors.
+
+### Story validator (`a2zm-story-v1`)
+
+`validate_story(story)` runs the same strict header/dictionary checks as
+`Interpreter` and returns fixed keys (sorted-key JSON at the CLI): `format`,
+`valid`, `version`, `story_bytes`, `file_length_words`, `checksum_stored`,
+`checksum_computed`, `checksum_valid`, `high_memory_base`, `initial_pc`,
+`dictionary_addr`, `dictionary_separators`, `dictionary_entry_len`,
+`dictionary_entries`, `object_table_addr`, `globals_table_addr`,
+`static_base`, `abbreviations_addr`, `dynamic_bytes`, `read_only_bytes`.
+
+### Save states and JSON transcripts
+
+A host save snapshot (`snapshot_state()` / `restore_state()`,
+`a2zm-save-v1`) is deterministic JSON containing `format`, `version`,
+`story_sha256`, `pc`, `halted`, base64 dynamic memory `[0, static_base)`,
+`stack`, call `frames` (`locals`, `return_pc`, `result_var`), deterministic
+`rng_state`, and `default_seed`. Restore validates every field, the 16-bit
+stack/frame/value bounds, call-depth caps and story SHA-256, raising strict
+`ZmError` on malformed or cross-story snapshots. Output and input position
+stay live across restore; the cumulative instruction counter is not
+restored, so restore cannot evade `--max-steps`.
+
+With save storage configured, `save` (0OP 5) applies its success branch
+(condition true), then snapshots the resulting state (the saved PC includes
+that branch outcome) and increments `saves`. `restore` (0OP 6) loads the
+snapshot and resumes at its saved PC (ignoring restore's own branch on
+success); if the single slot is missing, it branches on failure (condition
+true) and increments `restore_failures`.
+Corrupt JSON, I/O errors or invalid/mismatched snapshots are strict `ZmError`;
+write failures are strict `ZmError`. `MemorySaveStore` keeps one JSON-cloned
+in-memory slot; `FileSaveStore` writes pretty-printed sorted-key JSON
+atomically in the destination directory.
+
+The CLI `--json` transcript (`a2zm-transcript-v1`) has fixed keys: `format`,
+`status:"ok"`, `story` (the validator summary), `seed`, consumed `input`
+lines, `steps`, `pc`, `halted`, `output`, `output_sha256`, `saves`,
+`restores`, `restore_failures`. Documents are emitted with sorted keys,
+2-space indent and a trailing newline, so identical stories+inputs produce
+byte-identical transcripts regardless of whether input came from `--input`,
+`--input-file` or stdin.
 
 ## 5. Text encoding
 
@@ -200,8 +259,9 @@ Supported Version 3 opcodes:
 
 - **0OP:** `rtrue`(0), `rfalse`(1), `print`(2), `print_ret`(3), `nop`(4),
   `restart`(7), `ret_popped`(8), `pop`(9), `quit`(10), `new_line`(11),
-  `show_status`(12, no-op), `verify`(13, branch). `save`(5)/`restore`(6) and
-  unknown 0OP are strict errors.
+  `show_status`(12, no-op), `verify`(13, branch). `save`(5, branch on
+  success) and `restore`(6, branch on failure) require configured host save
+  storage; without it they and unknown 0OP are strict errors.
 - **1OP:** `jz`(0, branch), `get_sibling`(1, store+branch), `get_child`(2,
   store+branch), `get_parent`(3, store), `get_prop_len`(4, store), `inc`(5),
   `dec`(6), `print_addr`(7), `remove_obj`(9), `print_obj`(10), `ret`(11),
@@ -287,33 +347,44 @@ error so tests and scripts fail closed instead of hanging.
   resets PC to `initial_pc`; output and deterministic PRNG state are kept.
 - `quit` halts with exit code 0; `show_status` and window selectors are
   text-only no-ops.
-- `tools/test-a2zm.py` contains 15 pure-host tests with tiny synthesized story
+- `tools/test-a2zm.py` contains 21 pure-host tests with tiny synthesized story
   images (no external/copyrighted files): text alphabets/abbreviations/
   addresses/codecs; arithmetic/logic/stack; calls/locals/je/jump/print_ret;
   all branch ops and object store+branch; ret_popped/call-0/extra args/header
   initial locals; object tree/attributes/properties; arrays/read-only/bounds;
   sread dictionary/tokenization/parse buffer/truncation/errors; random/
   verify/restart/unsupported; header/instruction limits and strict errors;
-  CLI exit codes and stdin/`--input`.
+  CLI exit codes and stdin/`--input`; validator summaries/checksum/rejections;
+  in-memory save/restore across frames/locals/stack/memory/RNG/output; restore
+  failure branch and missing-store errors; malformed snapshot rejection;
+  deterministic `--validate`/`--json`/stdin-vs-input-file transcripts; and CLI
+  `--save-file` roundtrip, deterministic file bytes, missing/corrupt/mismatch
+  restore failures.
 
 Run:
 ```
 python3 tools/test-a2zm.py
 make -C tools test
 bash scripts/test-host-scripts.sh
+bash scripts/test-trunk-ci.sh --host-only
 ```
 
 ## 10. Proven / Tested / Trusted / Out of Scope
 
 - **Proven:** host reference implements its documented v3 subset with strict
   bounds, read-only static/high enforcement, deterministic tests, and 64 KiB
-  story/64K-class guardrails; no guest bytes are changed.
-- **Tested:** all 15 synthesized unit tests run twice deterministically;
-  `make -C tools test` and host-script wiring pass; tmp-guards/diff-check
-  clean.
-- **Trusted:** Python 3 host runtime as test oracle; synthesized story layout
-  and instruction encodings in the tests.
-- **Out of Scope:** save/restore and other unsupported v3 opcodes, screen
-  formatting/status line, sound, v4+ features, full Infocom compatibility,
-  copyrighted story data, guest implementation, and MAME/emulator runs (no
-  guest code was touched).
+  story/64K-class guardrails; it adds deterministic story validation, JSON
+  transcript output and host-backed save/restore snapshots; no guest bytes are
+  changed.
+- **Tested:** all 21 synthesized unit tests run twice deterministically and
+  are wired into both `test-host-scripts.sh` and `test-trunk-ci.sh
+  --host-only`; the host-only trunk gate passes including this suite;
+  tmp-guards/diff-check clean.
+- **Trusted:** Python 3 host runtime as test oracle and JSON/base64/RNG state
+  serialization; synthesized story layout and instruction encodings in the
+  tests.
+- **Out of Scope:** standard Infocom binary save files, interactive save
+  prompts/multiple slots, `save`/`restore` without host storage, other
+  unsupported v3 opcodes, screen formatting/status line, sound, v4+ features,
+  full Infocom compatibility, copyrighted story data, guest implementation,
+  and MAME/emulator runs (no guest code was touched).
