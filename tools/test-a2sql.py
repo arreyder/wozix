@@ -279,6 +279,49 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(len(a2sql.decode_table(path.read_bytes())[1]), max_rows)
         self.assertEqual(list(Path(self.tmp.name).glob("*.tmp")), [])
 
+    def test_delete_where_full_and_errors(self):
+        self.db.execute("CREATE TABLE D (ID INT, NAME TEXT(4))")
+        for vals in ((1, "A"), (2, "B"), (1, "C"), (3, "")):
+            self.db.execute(f"INSERT INTO D VALUES ({vals[0]}, '{vals[1]}')")
+        path = self.db.path("D")
+        before = path.read_bytes()
+        for sql in (
+            "DELETE FROM MISSING",
+            "DELETE FROM D WHERE NOPE = 1",
+            "DELETE FROM D WHERE ID = '1'",
+            "DELETE FROM D WHERE NAME = 1",
+            "DELETE FROM D WHERE",
+            "DELETE D WHERE ID = 1",
+            "DELETE FROM D WHERE ID = 1 AND NAME = 'A'",
+            "DELETE FROM D ORDER BY ID",
+            "DELETE FROM D LIMIT 1",
+            "DELETE FROM D; SELECT * FROM D",
+        ):
+            with self.assertRaises(a2sql.SqlError, msg=sql):
+                self.db.execute(sql)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertIsNone(self.db.execute("DELETE FROM D WHERE ID = 1"))
+        self.assertEqual(self.select("SELECT * FROM D"), (
+            ("ID", "NAME"), [(2, "B"), (3, "")]))
+        # No match deletes nothing; TEXT equality is case-sensitive/empty-aware.
+        self.assertIsNone(self.db.execute("DELETE FROM D WHERE ID = 99"))
+        self.assertEqual(self.select("SELECT ID FROM D")[1], [(2,), (3,)])
+        self.assertIsNone(self.db.execute("DELETE FROM D WHERE NAME = ''"))
+        self.assertEqual(self.select("SELECT * FROM D"), (
+            ("ID", "NAME"), [(2, "B")]))
+        # Full delete leaves a header-only valid table with the schema intact.
+        self.assertIsNone(self.db.execute("DELETE FROM D"))
+        cols, rows = a2sql.decode_table(path.read_bytes())
+        self.assertEqual(cols, [a2sql.Column("ID", "INT", 4),
+                                a2sql.Column("NAME", "TEXT", 4)])
+        self.assertEqual(rows, [])
+        self.assertEqual(len(path.read_bytes()), a2sql.HEADER_SIZE)
+        self.assertEqual(self.select("SELECT * FROM D"), (("ID", "NAME"), []))
+        # Table remains usable after a full delete.
+        self.db.execute("INSERT INTO D VALUES (7, 'Z')")
+        self.assertEqual(self.select("SELECT ID, NAME FROM D")[1], [(7, "Z")])
+        self.assertEqual(list(Path(self.tmp.name).glob("*.tmp")), [])
+
     def test_parser_errors_and_string_rules(self):
         self.db.execute("CREATE TABLE T (ID INT, NAME TEXT(8))")
         self.db.execute("INSERT INTO T VALUES (1, 'a  b''c')")
@@ -286,7 +329,7 @@ class EngineTests(unittest.TestCase):
         for sql in (
             "", "   ", "-- no comments",
             "UPDATE T SET ID = 2",
-            "DELETE FROM T",
+            "DELETE FROM",
             "DROP TABLE T",
             "INSERT INTO T VALUES ('x', 'y')",
             "INSERT INTO T (ID) VALUES (1) trailing",
@@ -318,6 +361,18 @@ class CliTests(unittest.TestCase):
             self.assertEqual(r.stdout, "ID\tNAME\n-2\tBo\n1\tAda\n")
             r = run("SELECT NAME FROM T WHERE ID = 1")
             self.assertEqual(r.stdout, "NAME\nAda\n")
+            r = run("DELETE", "FROM", "T", "WHERE", "ID", "=", "-2")
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+            r = run("SELECT * FROM T ORDER BY ID")
+            self.assertEqual(r.stdout, "ID\tNAME\n1\tAda\n")
+            r = run(stdin="DELETE FROM T;\n")
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+            r = run("SELECT * FROM T")
+            self.assertEqual(r.stdout, "ID\tNAME\n")
+            r = run("DELETE FROM T WHERE ID = 'x'")
+            self.assertEqual(r.returncode, 2)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("a2sql:", r.stderr)
             r = run("SELECT * FROM NOPE")
             self.assertEqual(r.returncode, 2)
             self.assertEqual(r.stdout, "")

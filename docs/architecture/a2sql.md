@@ -1,8 +1,10 @@
-# a2sql — minimal flat-file SQL reference for a 64K-class guest (A2-2153)
+# a2sql — minimal flat-file SQL reference for a 64K-class guest (A2-2153; DELETE delta A2-2172)
 
 Status: **HOST reference/design only**. No guest code, syscall, or ABI change.
 The executable reference is `tools/a2sql.py` (unit test oracle
-`tools/test-a2sql.py`, wired into `scripts/test-host-scripts.sh`).
+`tools/test-a2sql.py`, wired into `scripts/test-host-scripts.sh`). Trunk
+already carried the A2-2153 a2sql flat-file reference/design/tests/wiring;
+the A2-2172 delta adds the missing `DELETE` statement.
 
 ## 1. Goal and non-goals
 
@@ -20,6 +22,8 @@ INSERT INTO users (id, name) VALUES (2, 'Bob')
 SELECT * FROM users
 SELECT name, id FROM users WHERE id = 1
 SELECT id, name FROM users ORDER BY name DESC
+DELETE FROM users WHERE id = 1
+DELETE FROM users
 ```
 
 - **Identifiers:** ASCII case-insensitive, normalized to uppercase in files;
@@ -37,10 +41,17 @@ SELECT id, name FROM users ORDER BY name DESC
   case-sensitive). Ordering is numeric for INT and byte-lexicographic for
   TEXT; ties preserve file order (stable sort). `ORDER BY` may name an
   unprojected column. `WHERE` is applied before ordering.
+- **DELETE:** `DELETE FROM table [WHERE col = literal]` removes rows matching
+  the optional typed `WHERE` equality (same rules as SELECT; comparison is
+  exact and TEXT is case-sensitive). Without `WHERE`, all rows are removed
+  and an empty but valid table file (header only, schema preserved) remains.
+  Rows keep their original relative order. Unknown table/column or a literal
+  type mismatch is a strict error and leaves the file unchanged; no
+  `LIMIT`, `ORDER BY`, multiple conditions, or `RETURNING`.
 - **Strings:** single-quoted printable ASCII; `''` embeds one apostrophe.
-- **Not supported (intentionally):** UPDATE, DELETE, DROP, joins, AND/OR,
-  `!=`, aggregates, aliases, multiple ORDER BY keys, NULL, transactions,
-  indexes, comments, multiple statements per call.
+- **Not supported (intentionally):** UPDATE, DROP, joins, AND/OR, `!=`,
+  aggregates, aliases, multiple ORDER BY keys, NULL, transactions, indexes,
+  comments, multiple statements per call.
 
 ## 2. Flat-file format v1 (`A2SQL1`)
 
@@ -97,6 +108,11 @@ bytes: header `128` + two `8`-byte records
   update the header's `row_count` u16, and adjust file length.
 - The host reference rewrites a table atomically via a same-directory `.tmp`
   + rename; the file layout itself is append-friendly for a guest.
+- `DELETE` streams the table linearly and rewrites the surviving rows through
+  the same `.tmp` + rename path (at most `MAX_FILE_BYTES`); a guest can
+  compact with one `record_size` read buffer and one write buffer via the
+  Wozix VFS. There is no DELETE journal/recovery; an interrupted guest
+  rewrite needs a caller-side temp/rename protocol or full-table re-encode.
 
 ## 3. Host reference API and CLI
 
@@ -104,8 +120,8 @@ bytes: header `128` + two `8`-byte records
 `encode_table`, and `decode_table` (strict decoder; rejects bad magic/version,
 reserved/non-canonical bytes, schema mismatches, truncation, trailing bytes,
 or >64 KiB files). `Database(directory).execute(sql)` runs one statement:
-`SELECT` returns a `QueryResult(columns, rows)`, `CREATE TABLE`/`INSERT`
-return `None`; errors raise `SqlError`. `decode_table`/`encode_table` are the
+`SELECT` returns a `QueryResult(columns, rows)`, `CREATE TABLE`/`INSERT`/
+`DELETE` return `None`; errors raise `SqlError`. `decode_table`/`encode_table` are the
 wire oracle for a future guest implementation (tests assert exact header,
 descriptor and record bytes).
 
@@ -126,10 +142,13 @@ statements print nothing. Errors print `a2sql: <message>` to stderr and exit
   round-trip, strict decode rejection of header/schema/row corruption,
   encode validation, max record/file/row boundaries, CREATE/INSERT/SELECT
   semantics (defaults, projection, typed WHERE equality, stable ORDER BY,
-  parser/type errors), full-table refusal preserving the file, and CLI
-  create/insert/select/stdin/error behavior.
+  parser/type errors), full-table refusal preserving the file, DELETE
+  semantics (typed WHERE, full-table empty schema-preserving delete,
+  missing table/column/type errors leaving the file unchanged, parser
+  rejection of unsupported clauses), and CLI create/insert/select/delete/
+  stdin/error behavior.
 - **Trusted:** host Python is the reference; no guest C/ASM implementation
   or MAME run was performed (HOST-only task, 0 boots).
 - **Out of scope:** guest tool/parser, Wozix VFS filesystem integration,
-  UPDATE/DELETE/JOIN/NULL/indexes, variable-length text, transactions or
-  crash recovery, and any card/flashing work.
+  UPDATE/JOIN/NULL/indexes, variable-length text, transactions or crash
+  recovery, and any card/flashing work.

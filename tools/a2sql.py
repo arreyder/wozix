@@ -8,12 +8,13 @@ SQL subset:
     INSERT INTO name [(col, ...)] VALUES (literal, ...)
     SELECT * | col, ... FROM name [WHERE col = literal]
            [ORDER BY col [ASC|DESC]]
+    DELETE FROM name [WHERE col = literal]
 
 Each table is one flat file ``<NAME>.a2sql``: a 128-byte little-endian
 header (fixed schema, max 8 columns, max 8-char names) followed by
 fixed-width records (INT = signed int32 LE; TEXT(n) = n printable-ASCII
 bytes, NUL-padded).  A table file is capped at 65536 bytes; records are
-capped at 256 bytes.  No NULLs, indexes, joins, UPDATE or DELETE.
+capped at 256 bytes.  No NULLs, indexes, joins, or UPDATE.
 
 Run tests:  python3 tools/test-a2sql.py
 """
@@ -494,6 +495,19 @@ def _parse_select(p: _Parser):
     return ("select", table, projection, where, order)
 
 
+def _parse_delete(p: _Parser):
+    p.next()  # DELETE
+    p.expect_kw("FROM")
+    table = p.expect_ident()
+    where = None
+    if p.eat_kw("WHERE"):
+        col = p.expect_ident()
+        p.expect_sym("=")
+        where = (col, p.literal())
+    p.finish()
+    return ("delete", table, where)
+
+
 def _parse(sql: str):
     if not isinstance(sql, str):
         raise SqlError("SQL must be a string")
@@ -510,6 +524,8 @@ def _parse(sql: str):
         return _parse_insert(p)
     if statement == "SELECT":
         return _parse_select(p)
+    if statement == "DELETE":
+        return _parse_delete(p)
     raise SqlError(f"unsupported statement {statement!r}")
 
 
@@ -591,6 +607,21 @@ class Database:
                     c = columns[index[name]]
                     row[index[name]] = _coerce_literal(c, value)
             rows.append(tuple(row))
+            self._write(path, encode_table(columns, rows))
+            return None
+        if kind == "delete":
+            _, table, where = parsed
+            path = self.path(table)
+            columns, rows = self._read(path)
+            if where is not None:
+                index = {c.name: i for i, c in enumerate(columns)}
+                wcol, wlit = where
+                if wcol not in index:
+                    raise SqlError(f"unknown column {wcol}")
+                wval = _coerce_literal(columns[index[wcol]], wlit)
+                rows = [r for r in rows if r[index[wcol]] != wval]
+            else:
+                rows = []
             self._write(path, encode_table(columns, rows))
             return None
         # select
