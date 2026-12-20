@@ -8,11 +8,12 @@ and base, then:
   * runs every option combination below against every operand set below
     (with a fixed pipe stdout, TERM unset, NO_COLOR unset, COLUMNS=80, and
     four TZ settings) and requires head == base byte-for-byte on stdout,
-    stderr and the exit code;
+    stderr and the exit code; when -n is present without -l (-n, -an), the
+    old base is invoked with -l added because POSIX ls -n implies -l;
   * checks a handful of absolute expectations (no regressions hidden by a
     shared bug): -1 order is bytewise, missing operands exit 1 with the
     'cannot access' diagnostic, -d lists a directory itself, symlinks are
-    listed not followed;
+    listed not followed, and -n equals -ln;
   * proves the A2-2085 operand fix: head stats a directory operand once
     (base twice), and a plain listing still stats nothing per entry.
 
@@ -149,6 +150,24 @@ def operand_sets(d):
     ]
 
 
+def base_opt_for(opt):
+    """Old base predates POSIX -n implying -l; add -l when -n lacks it."""
+    tokens = opt.split()
+    has_n = any(t.startswith("-") and not t.startswith("--") and "n" in t[1:]
+                for t in tokens)
+    has_l = any(t.startswith("-") and not t.startswith("--") and "l" in t[1:]
+                for t in tokens)
+    if has_n and not has_l:
+        for i, token in enumerate(tokens):
+            if (token.startswith("-") and not token.startswith("--")
+                    and "n" in token[1:]):
+                tokens[i] = "-l" + token[1:]
+                break
+        else:
+            raise AssertionError("no -n option token in %r" % (opt,))
+    return " ".join(tokens)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     bdir = os.path.join(OUT, "base-src")
@@ -172,7 +191,8 @@ def main():
         env = env_for(tz)
         for opt, ops in itertools.product(OPTS, operand_sets(d)):
             argv = opt.split() + ops
-            rb = run([base] + argv, env=env, cwd=d)
+            base_argv = base_opt_for(opt).split() + ops
+            rb = run([base] + base_argv, env=env, cwd=d)
             rh = run([head] + argv, env=env, cwd=d)
             rows += 1
             what = f"TZ={tz} ls {' '.join(argv)}"
@@ -203,6 +223,13 @@ def main():
           "-la of an empty dir prints . and .. only")
     r = run([head, "-ld", d], env=env)
     check(r.stdout.startswith(b"d"), "-ld prints a directory long line")
+    r_n = run([head, "-n"], env=env, cwd=d)
+    r_ln = run([head, "-ln"], env=env, cwd=d)
+    check(r_n.returncode == r_ln.returncode and
+          r_n.stdout == r_ln.stdout and r_n.stderr == r_ln.stderr,
+          "-n equals -ln (ls -n == ls -ln)",
+          f"n={r_n.returncode}/{r_n.stdout[:120]!r} "
+          f"ln={r_ln.returncode}/{r_ln.stdout[:120]!r}")
 
     print("== lstat counts (A2-2085 operand fix) ==")
 
