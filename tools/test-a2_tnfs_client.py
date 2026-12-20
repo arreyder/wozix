@@ -864,13 +864,26 @@ class RealTnfsdTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        tnfsd = os.environ.get("A2_TNFSD") or str(
-            ROOT / "toolchains" / ".install" / "bin" / "tnfsd")
-        if not (os.path.isfile(tnfsd) and os.access(tnfsd, os.X_OK)):
+        # A2-2359: a fresh worktree has no gitignored toolchains/.install,
+        # so setUpClass ERRORed there (A2-2356 trunk host-only). Fall back
+        # to the canonical lab installs (same pinned binary the trunk
+        # preflight links, scripts/lib/stage-preflight.sh); still a hard
+        # failure if no tnfsd exists anywhere -- never a skip.
+        _cands = [os.environ.get("A2_TNFSD"),
+                  str(ROOT / "toolchains" / ".install" / "bin" / "tnfsd")]
+        for _sib in ("wozix", "apple2-lab"):
+            _cands.append(str(ROOT.parent / _sib / "toolchains"
+                              / ".install" / "bin" / "tnfsd"))
+        _cands.append("~/wozix"
+                      "/toolchains/.install/bin/tnfsd")
+        tnfsd = next((c for c in _cands
+                      if c and os.path.isfile(c) and os.access(c, os.X_OK)),
+                     "")
+        if not tnfsd:
             raise AssertionError(
-                "pinned tnfsd not found/executable at %s; run "
+                "pinned tnfsd not found/executable in any of %s; run "
                 "scripts/bootstrap.sh tnfsd (a missing tnfsd is a failure, "
-                "not a skip)" % tnfsd)
+                "not a skip)" % ", ".join(c for c in _cands if c))
         cls.tnfsd = tnfsd
         cls.tmpdir = tempfile.TemporaryDirectory(prefix="a2tnfs-client-real-")
         root = Path(cls.tmpdir.name) / "root"
