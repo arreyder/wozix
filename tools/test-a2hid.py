@@ -7,6 +7,8 @@ fake stand in for the CH9329, and the PTY loopback uses pty.openpty().
 Run directly (``python3 -I -B tools/test-a2hid.py``), via
 ``scripts/test-a2hid.sh`` or via ``scripts/test-host-scripts.sh``.
 """
+import json
+import math
 import os
 import pty
 import select
@@ -659,6 +661,176 @@ class PtyLoopbackTest(unittest.TestCase):
         finally:
             os.close(master)
             os.close(slave)
+
+
+class HardeningTest(unittest.TestCase):
+    """A2-2292: decoder type guards, reply/timeout validation, opt-in retry."""
+
+    def test_decoders_reject_non_bytes_types(self):
+        decoders = [m.decode_packet, m.decode_hid_report,
+                    m.decode_mouse_rel_report, m.decode_mouse_abs_report,
+                    m.decode_frames, m.decode_keyboard_frame,
+                    m.decode_report_frame]
+        for fn in decoders:
+            for bad in ("abc", None, 123, 1.5):
+                with self.assertRaises(m.FrameError, msg=(fn.__name__, repr(bad))):
+                    fn(bad)
+        # An int must not be read as that many zero bytes.
+        with self.assertRaises(m.FrameError):
+            m.decode_frames(6)
+
+    def test_validate_reply_bad_command_is_device_error(self):
+        good = m.encode_frame(0x82, b"\x00")
+        for bad_cmd in (300, -1, True, "2", None):
+            with self.assertRaises(m.DeviceError, msg=repr(bad_cmd)):
+                m.validate_reply(good, bad_cmd)
+        self.assertEqual(m.validate_reply(good, 0x02), b"\x00")
+
+    def test_serial_timeout_validation(self):
+        for bad in (0, -1, True, "1", None, math.inf, math.nan):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.SerialTransport("/nonexistent-dir-a2hid/nope", timeout=bad)
+
+    def test_send_frames_no_retry_by_default(self):
+        # Fail-closed default: first DeviceError aborts, nothing re-sent.
+        class Flaky:
+            def __init__(self, fails):
+                self.written, self.fails = [], fails
+
+            def write(self, data):
+                self.written.append(bytes(data))
+
+            def read_frame(self, cmd):
+                if self.fails > 0:
+                    self.fails -= 1
+                    raise m.DeviceError("lost reply")
+                return m.validate_reply(
+                    m.encode_frame((cmd | m.REPLY_OK_MASK) & 0xFF, b"\x00"), cmd)
+
+            def close(self):
+                pass
+
+        frame = m.mouse_rel_frame(0, 1, 0, 0)
+        flaky = Flaky(1)
+        with self.assertRaises(m.DeviceError):
+            m.send_frames(flaky, [frame])
+        self.assertEqual(flaky.written, [frame])
+        # Opt-in retries re-send the same frame, then succeed.
+        flaky = Flaky(2)
+        self.assertEqual(m.send_frames(flaky, [frame], retries=2), [frame])
+        self.assertEqual(flaky.written, [frame, frame, frame])
+        # Exhausted retries propagate DeviceError.
+        flaky = Flaky(5)
+        with self.assertRaises(m.DeviceError):
+            m.send_frames(flaky, [frame], retries=1)
+        self.assertEqual(flaky.written, [frame, frame])
+        for bad in (-1, True, 1.5, "1"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.send_frames(Flaky(0), [frame], retries=bad)
+
+
+class CliJsonTest(unittest.TestCase):
+    """A2-2292: --json diagnostics, transport exclusivity, strict ints."""
+
+    def test_json_dry_run_matches_text_output(self):
+        plain = run_cli("--dry-run", "Hi")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        r = run_cli("--json", "--dry-run", "--timeout-ms", "250", "Hi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        doc = json.loads(r.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertTrue(doc["dry_run"])
+        self.assertEqual(doc["count"], 4)
+        self.assertEqual(doc["timeout_ms"], 250)
+        self.assertEqual(doc["frames_hex"], plain.stdout.strip().splitlines())
+
+    def test_json_errors_keep_exit_codes(self):
+        cases = [
+            (["--json", "--dry-run", "--key", "bogus"], 2),
+            (["--json", "--dry-run", "--key", "ctrl-openapple-reset"], 1),
+            (["--json", "--device", "/nonexistent-dir-a2hid/nope", "A"], 3),
+            (["--json", "Hi"], 2),                    # no transport (ap.error path)
+            (["--json", "--dry-run"], 2),            # nothing to send
+            (["--json", "--timeout-ms", "abc", "--dry-run", "A"], 2),
+            (["--json", "--dry-run", "--device", "/x", "A"], 2),  # exclusive
+            (["--json", "--pty", "/x", "--device", "/y", "A"], 2),
+        ]
+        for args, code in cases:
+            r = run_cli(*args)
+            self.assertEqual(r.returncode, code, (args, r.stdout, r.stderr))
+            self.assertEqual(r.stdout, "", args)
+            doc = json.loads(r.stderr)
+            self.assertFalse(doc["ok"], args)
+            self.assertEqual(doc["exit_code"], code, args)
+            self.assertTrue(doc["error"], args)
+
+    def test_transports_mutually_exclusive_without_json(self):
+        for args in (["--dry-run", "--device", "/x", "A"],
+                     ["--dry-run", "--pty", "/x", "A"],
+                     ["--device", "/x", "--pty", "/y", "A"]):
+            r = run_cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stderr))
+            self.assertIn("mutually exclusive", r.stderr)
+
+    def test_strict_int_cli_options(self):
+        for args in (["--dry-run", "--mouse-wheel", "1_0", "A"],
+                     ["--dry-run", "--timeout-ms", "1_0", "A"],
+                     ["--dry-run", "--delay-ms", "1.5", "A"]):
+            r = run_cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stderr))
+
+    def test_escape_text_and_invalid_escape(self):
+        r = run_cli("--dry-run", r"\x41\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        frames = [bytes.fromhex(x) for x in r.stdout.strip().splitlines()]
+        events = [m.decode_keyboard_frame(f) for f in frames[::2]]
+        self.assertEqual(events, [(0, 2, (0x04,)), (0, 0, (0x28,))])  # "A" is shifted
+        r = run_cli("--json", "--dry-run", r"\xZZ")
+        self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+        self.assertFalse(json.loads(r.stderr)["ok"])
+
+    def test_json_pty_success(self):
+        master, slave = pty.openpty()
+        stop = threading.Event()
+
+        def responder():
+            buf = b""
+            while not stop.is_set():
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 64)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while len(buf) >= 6 and buf[:2] == m.HDR:
+                    ln = buf[4]
+                    if len(buf) < ln + 6:
+                        break
+                    frame, buf = buf[:ln + 6], buf[ln + 6:]
+                    cmd, _ = m.decode_frame(frame)
+                    os.write(master, m.encode_frame(
+                        (cmd | m.REPLY_OK_MASK) & 0xFF, b"\x00"))
+
+        thread = threading.Thread(target=responder, daemon=True)
+        thread.start()
+        try:
+            r = run_cli("--json", "--pty", os.ttyname(slave),
+                        "--timeout-ms", "2000", "A")
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        doc = json.loads(r.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertFalse(doc["dry_run"])
+        self.assertEqual(doc["count"], 2)
 
 
 class CliTest(unittest.TestCase):
