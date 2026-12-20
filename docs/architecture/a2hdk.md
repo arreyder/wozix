@@ -2,7 +2,7 @@
 
 Status: **HOST reference/design only**. No guest, kernel, syscall, or ABI
 change, no sockets, no hardware. The executable reference is `tools/a2hdk.py`
-(unit test oracle `tools/test-a2hdk.py`, 42 tests wired into
+(unit test oracle `tools/test-a2hdk.py`, 54 tests wired into
 `scripts/test-host-scripts.sh`), plus one example description
 `tools/a2hdk-example.json`.
 
@@ -22,6 +22,7 @@ artifacts stage 0-2 of the HDK bring-up path needs, deterministically:
 python3 -I -B tools/a2hdk.py --schema tools/a2hdk-example.json --check
 python3 -I -B tools/a2hdk.py --schema tools/a2hdk-example.json --emit c|asm|map|cases
 python3 -I -B tools/a2hdk.py --schema tools/a2hdk-example.json --emit-all DIR
+python3 -I -B tools/a2hdk.py --json --schema tools/a2hdk-example.json --check
 ```
 
 - **Goal:** one versioned, validated description is the single source for
@@ -56,18 +57,22 @@ python3 -I -B tools/a2hdk.py --schema tools/a2hdk-example.json --emit-all DIR
 ```
 
 Integers accept JSON numbers or the lab's conventional strings (`$C080`,
-`0xC080`, `C080` interpreted as hex; bare digits as decimal). Validation is
-fail-closed at every level; the first error is reported as
-`a2hdk: <context>: <reason>` and exits `2`.
+`0xC080`, `C080` interpreted as hex; bare digits as decimal). Malformed
+string forms (empty prefixes, signs, underscores, or embedded whitespace)
+and JSON booleans are rejected. JSON files with duplicate object keys or
+invalid UTF-8 are rejected, and unknown keys are errors at every schema
+level (top, device, window, register, field) so typos cannot silently
+disable validation. Validation is fail-closed at every level; the first
+error is reported as `a2hdk: <context>: <reason>` and exits `2`.
 
 | Level | Rule |
 |---|---|
-| top | `schema` is exactly `a2hdk-device/1` |
-| device | `name` is a lowercase slug (`[a-z][a-z0-9-]*`), `title` required; `evidence` is `HOST`/`EMU`/`PHYSICAL` |
-| window | `base` inside the `$C000-$CFFF` MMIO page and `base + span <= $D000`; `span` 1..256; `slot` 1..7 when present |
-| register | `name` is `[A-Z][A-Z0-9_]*` and unique; `offset` in `0..span-1` and `offset + width <= span`; `width` 1 or 2; `access` one of `ro`, `wo`, `rw`, `rw1c`; `reset` fits the width and is required unless `access` is `wo`; no two registers overlap in bytes |
-| fields | `lsb`/`width` inside the register, field masks do not overlap, names unique and uppercase |
-| side effects | keys are `read`/`write`, values are non-empty name lists; a side-effecting read is annotated, never probed |
+| top | `schema` is exactly `a2hdk-device/1`; only known keys allowed |
+| device | `name` is a lowercase slug (`[a-z][a-z0-9-]*`), `title` required, single-line printable and comment-safe (no `*/`); `evidence` is `HOST`/`EMU`/`PHYSICAL`; optional `model` must be a single-line printable string |
+| window | `base` inside the `$C000-$CFFF` MMIO page and `base + span <= $D000`; `span` 1..256; `slot` 1..7 when present; only known keys allowed |
+| register | `name` is `[A-Z][A-Z0-9_]*` and unique; `offset` in `0..span-1` and `offset + width <= span`; `width` 1 or 2; `access` one of `ro`, `wo`, `rw`, `rw1c`; `reset` fits the width and is required unless `access` is `wo`; no two registers overlap in bytes; `desc` is single-line printable; explicit `null` for `fields`/`side_effects` is rejected; only known keys allowed |
+| fields | `lsb`/`width` inside the register, field masks do not overlap, names unique and uppercase; only known keys allowed |
+| side effects | keys are `read`/`write`, values are non-empty lists of unique names matching `[A-Za-z][A-Za-z0-9_-]*`; a side-effecting read is annotated, never probed |
 | order | registers are normalized to `(offset, name)` order, so input order cannot change any emission |
 
 ## 3. Emissions
@@ -94,6 +99,13 @@ conformance run.
 two directories produce byte-identical files, which is what the tests
 assert.
 
+`--json` keeps stdout machine-readable for automation: default/`--check`
+prints `{schema,status,device,window,registers}`, `--emit FORMAT` prints
+`{schema,status,device,format,filename,content}`, and `--emit-all DIR`
+prints `{schema,status,device,directory,files}`. Schema/load/write errors
+under `--json` emit `{"error": ...}` on stderr and exit `2` (CLI usage
+and argparse errors remain plain text).
+
 ## 4. Relationship to existing HDK work (delta analysis, 2026-12-20)
 
 The trunk already carries the adjacent pieces the issue's first action
@@ -113,12 +125,14 @@ slice it references rather than a competing document.
 
 ## 5. Proven / Tested / Trusted / Out of scope
 
-- **Proven (HOST):** `tools/test-a2hdk.py` — 42 tests: validation of every
-  schema level and integer form (including boolean rejection and the
-  `$C000-$CFFF` window arithmetic), register/field overlap and bounds,
-  sorted normalization, all four emitters and their exact structure,
-  case-list rules per access mode, negative controls, `--emit-all`
-  determinism into two directories, and CLI exit codes (`0` ok, `2` error).
+- **Proven (HOST):** `tools/test-a2hdk.py` — 54 tests: validation of every
+  schema level, unknown-key and explicit-null rejection, safe side-effect names,
+  integer forms (including malformed strings and boolean rejection), duplicate
+  JSON key/UTF-8/bad-path errors, and the `$C000-$CFFF` window arithmetic,
+  register/field overlap and bounds, sorted normalization, all four emitters
+  and their exact structure, case-list rules per access mode, negative
+  controls, `--emit-all` determinism into two directories, and CLI exit codes
+  (`0` ok, `2` error) including `--json` summaries, emissions and errors.
 - **Tested:** the suite runs twice with identical results; `git diff
   --check`, the tmp-guard/hygiene scripts, and the host-scripts wiring.
 - **Trusted:** the schema is the single source of truth only as far as the
