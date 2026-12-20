@@ -1,6 +1,7 @@
 package wpuhil
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -165,7 +166,7 @@ func (r *RegFile) softReset() {
 
 func (r *RegFile) result(f Frame, err error) byte {
 	switch {
-	case err == ErrTimeout:
+	case errors.Is(err, ErrTimeout):
 		r.C.Timeouts++
 		return StBridgeTimeout
 	case err != nil:

@@ -77,20 +77,37 @@ func rsp(t byte, seq byte, payload []byte) Frame {
 }
 
 // Transact parses req as firmware would (including CRC) and answers in-process.
+// A2-2472: malformed/truncated or trailing-byte requests are rejected
+// locally with a FAULT status matching the failing wire field instead of
+// being misclassified as CRC errors or silently accepting trailing bytes.
 func (m *MockBackend) Transact(req []byte, _ time.Duration) (Frame, error) {
 	m.Transacts++
 	var seq, typ byte
 	if len(req) > 4 {
 		typ, seq = req[3], req[4]
 	}
+	if len(req) == 0 {
+		return fault(0, StBadLen), nil
+	}
+	if req[0] != Magic0 || (len(req) >= 2 && req[1] != Magic1) {
+		return fault(seq, StBadMagic), nil
+	}
+	if len(req) < HdrLen {
+		return fault(seq, StBadLen), nil
+	}
+	if req[2] != WireVer {
+		return fault(seq, StBadVersion), nil
+	}
+	n := int(req[6]) | int(req[7])<<8
+	if n > PayloadMax {
+		return fault(seq, StBadLen), nil
+	}
+	total := HdrLen + n + CRCLen
+	if len(req) != total {
+		return fault(seq, StBadLen), nil
+	}
 	f, _, err := Parse(req)
 	if err != nil {
-		switch {
-		case len(req) >= 3 && req[2] != WireVer:
-			return fault(seq, StBadVersion), nil
-		case len(req) >= HdrLen && (int(req[6])|int(req[7])<<8) > PayloadMax:
-			return fault(seq, StBadLen), nil
-		}
 		return fault(seq, StBadCRC), nil
 	}
 	p := f.Payload

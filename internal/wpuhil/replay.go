@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -69,7 +71,10 @@ type ReplayReport struct {
 
 func (r ReplayReport) OK() bool { return r.Failed == 0 }
 
-// LoadCorpus parses a corpus JSON document.
+// LoadCorpus parses and validates a corpus JSON document. Malformed or
+// truncated JSON, trailing JSON values, unknown fields/ops, malformed hex,
+// out-of-range wire fields, duplicate/empty step names, or conflicting
+// payload selectors are rejected before Replay runs any step (A2-2472).
 func LoadCorpus(b []byte) (ReplayCorpus, error) {
 	var c ReplayCorpus
 	dec := json.NewDecoder(strings.NewReader(string(b)))
@@ -77,15 +82,95 @@ func LoadCorpus(b []byte) (ReplayCorpus, error) {
 	if err := dec.Decode(&c); err != nil {
 		return ReplayCorpus{}, fmt.Errorf("wpuhil: replay corpus: %w", err)
 	}
-	if len(c.Steps) == 0 {
-		return ReplayCorpus{}, fmt.Errorf("wpuhil: replay corpus has no steps")
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return ReplayCorpus{}, fmt.Errorf("wpuhil: replay corpus: unexpected trailing JSON value")
+		}
+		return ReplayCorpus{}, fmt.Errorf("wpuhil: replay corpus: trailing data: %w", err)
+	}
+	if err := validateCorpus(c); err != nil {
+		return ReplayCorpus{}, err
 	}
 	return c, nil
 }
 
+func validateCorpus(c ReplayCorpus) error {
+	if strings.TrimSpace(c.Name) == "" {
+		return fmt.Errorf("wpuhil: replay corpus has no name")
+	}
+	if len(c.Steps) == 0 {
+		return fmt.Errorf("wpuhil: replay corpus has no steps")
+	}
+	seen := make(map[string]bool, len(c.Steps))
+	for i, s := range c.Steps {
+		where := fmt.Sprintf("step %d (%q)", i, s.Name)
+		if strings.TrimSpace(s.Name) == "" {
+			return fmt.Errorf("wpuhil: replay corpus %s has no name", where)
+		}
+		if seen[s.Name] {
+			return fmt.Errorf("wpuhil: replay corpus duplicate step name %q", s.Name)
+		}
+		seen[s.Name] = true
+		switch s.Op {
+		case "", "frame", "soft_reset", "bad_crc_ping":
+		default:
+			return fmt.Errorf("wpuhil: replay corpus %s has unknown op %q", where, s.Op)
+		}
+		if s.Type < 0 || s.Type > 255 {
+			return fmt.Errorf("wpuhil: replay corpus %s type %d out of range 0..255", where, s.Type)
+		}
+		if s.ExpectType != nil && (*s.ExpectType < 0 || *s.ExpectType > 255) {
+			return fmt.Errorf("wpuhil: replay corpus %s expect_type %d out of range 0..255", where, *s.ExpectType)
+		}
+		if s.ExpectStatus != nil && (*s.ExpectStatus < 0 || *s.ExpectStatus > 255) {
+			return fmt.Errorf("wpuhil: replay corpus %s expect_status %d out of range 0..255", where, *s.ExpectStatus)
+		}
+		if s.PayloadHex != "" && s.PayloadASCII != "" {
+			return fmt.Errorf("wpuhil: replay corpus %s sets both payload_hex and payload_ascii", where)
+		}
+		if s.DataHex != "" && s.DataASCII != "" {
+			return fmt.Errorf("wpuhil: replay corpus %s sets both data_hex and data_ascii", where)
+		}
+		for _, f := range []struct{ name, value string }{
+			{"payload_hex", s.PayloadHex},
+			{"data_hex", s.DataHex},
+			{"expect_payload_hex", s.ExpectPayloadHex},
+		} {
+			if f.value == "" {
+				continue
+			}
+			if _, err := hex.DecodeString(f.value); err != nil {
+				return fmt.Errorf("wpuhil: replay corpus %s invalid %s: %w", where, f.name, err)
+			}
+		}
+		if s.ExpectCRC32 != "" {
+			if _, err := strconv.ParseUint(strings.TrimSpace(s.ExpectCRC32), 0, 32); err != nil {
+				return fmt.Errorf("wpuhil: replay corpus %s invalid expect_crc32 %q", where, s.ExpectCRC32)
+			}
+		}
+		if s.ModuleID != nil {
+			if s.Offset < 0 || s.Offset > 0xFFFF {
+				return fmt.Errorf("wpuhil: replay corpus %s offset %d out of range 0..65535", where, s.Offset)
+			}
+			if s.TotalLen < 0 || s.TotalLen > 0xFFFF {
+				return fmt.Errorf("wpuhil: replay corpus %s total_len %d out of range 0..65535", where, s.TotalLen)
+			}
+		}
+	}
+	return nil
+}
+
 func stepData(s ReplayStep) ([]byte, error) {
+	if s.DataHex != "" && s.DataASCII != "" {
+		return nil, fmt.Errorf("both data_hex and data_ascii set")
+	}
 	if s.DataHex != "" {
-		return hex.DecodeString(s.DataHex)
+		b, err := hex.DecodeString(s.DataHex)
+		if err != nil {
+			return nil, fmt.Errorf("data_hex: %w", err)
+		}
+		return b, nil
 	}
 	return []byte(s.DataASCII), nil
 }
@@ -96,6 +181,15 @@ func (s ReplayStep) payload() ([]byte, error) {
 		return nil, err
 	}
 	if s.ModuleID != nil {
+		if s.Offset < 0 || s.Offset > 0xFFFF {
+			return nil, fmt.Errorf("offset %d out of range 0..65535", s.Offset)
+		}
+		if s.TotalLen < 0 || s.TotalLen > 0xFFFF {
+			return nil, fmt.Errorf("total_len %d out of range 0..65535", s.TotalLen)
+		}
+		if len(data) > 0xFFFF {
+			return nil, fmt.Errorf("data length %d exceeds 65535", len(data))
+		}
 		id := binary.LittleEndian.AppendUint32(nil, *s.ModuleID)
 		switch byte(s.Type) {
 		case TLoadBegin:
@@ -117,8 +211,15 @@ func (s ReplayStep) payload() ([]byte, error) {
 			return id, nil
 		}
 	}
+	if s.PayloadHex != "" && s.PayloadASCII != "" {
+		return nil, fmt.Errorf("both payload_hex and payload_ascii set")
+	}
 	if s.PayloadHex != "" {
-		return hex.DecodeString(s.PayloadHex)
+		b, err := hex.DecodeString(s.PayloadHex)
+		if err != nil {
+			return nil, fmt.Errorf("payload_hex: %w", err)
+		}
+		return b, nil
 	}
 	return []byte(s.PayloadASCII), nil
 }
@@ -166,7 +267,7 @@ func Replay(rf *RegFile, corpus ReplayCorpus) ReplayReport {
 				res.Pass = true
 				res.Detail = "status=08 rxcnt=0"
 			}
-		default:
+		case "", "frame", "bad_crc_ping":
 			seq++
 			typ := byte(s.Type)
 			if s.Op == "bad_crc_ping" {
@@ -202,7 +303,11 @@ func Replay(rf *RegFile, corpus ReplayCorpus) ReplayReport {
 				break
 			}
 			if s.ExpectPayloadHex != "" {
-				want, _ := hex.DecodeString(s.ExpectPayloadHex)
+				want, err := hex.DecodeString(s.ExpectPayloadHex)
+				if err != nil {
+					fail("bad expect_payload_hex %q: %v", s.ExpectPayloadHex, err)
+					break
+				}
 				if string(f.Payload) != string(want) {
 					fail("payload=%x want %x", f.Payload, want)
 					break
@@ -226,6 +331,8 @@ func Replay(rf *RegFile, corpus ReplayCorpus) ReplayReport {
 			}
 			res.Pass = true
 			res.Detail = fmt.Sprintf("type=%02x status=%02x payload=%x", f.Type, f.Status, f.Payload)
+		default:
+			fail("unknown op %q", s.Op)
 		}
 		res.Duration = time.Since(t0)
 		if res.Pass {
