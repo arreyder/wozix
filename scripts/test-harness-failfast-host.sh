@@ -194,8 +194,8 @@ out=$(python3 -I -B scripts/check-oft-abi.py --self-test 2>&1); rc=$?
 case "$out" in *"check-oft-abi: self-test PASS"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-abi --self-test (rc=$rc)"
 out=$(python3 -I -B scripts/check-oft-abi.py 2>&1); rc=$?
-case "$out" in *"check-oft-abi: PASS"*|*"check-oft-abi: SKIP"*) got=1;; *) got=0;; esac
-[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-abi live OFT_* table (rc=$rc)"
+case "$out" in *"check-oft-abi: PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-abi live OFT_* table (SKIP not PASS; rc=$rc)"
 out=$(python3 -I -B scripts/check-go-buildvcs.py --self-test 2>&1); rc=$?
 case "$out" in *"check-go-buildvcs: self-test PASS"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-go-buildvcs --self-test (rc=$rc)"
@@ -208,8 +208,8 @@ out=$(python3 -I -B scripts/check-ptmp-clobber.py --self-test 2>&1); rc=$?
 case "$out" in *"check-ptmp-clobber: self-test PASS"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-ptmp-clobber --self-test (rc=$rc)"
 out=$(python3 -I -B scripts/check-ptmp-clobber.py 2>&1); rc=$?
-case "$out" in *"check-ptmp-clobber: PASS"*|*"check-ptmp-clobber: SKIP"*) got=1;; *) got=0;; esac
-[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-ptmp-clobber live B1_CALL clobbers (rc=$rc)"
+case "$out" in *"check-ptmp-clobber: PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-ptmp-clobber live B1_CALL clobbers (SKIP not PASS; rc=$rc)"
 
 echo "== A2-1592: workstation CLASSIC/TOOLS staging guards =="
 # A2-1573 rewrote the CLASSIC literal (adding wpuctl) and silently dropped
@@ -239,8 +239,8 @@ out=$(python3 -I -B scripts/check-oft-tags.py --self-test 2>&1); rc=$?
 case "$out" in *"check-oft-tags --self-test: PASS"*) got=1;; *) got=0;; esac
 [ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-tags --self-test fixtures (rc=$rc)"
 out=$(python3 -I -B scripts/check-oft-tags.py 2>&1); rc=$?
-case "$out" in *"check-oft-tags: PASS"*|*"check-oft-tags: SKIP"*) got=1;; *) got=0;; esac
-[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-tags live built tree (rc=$rc)"
+case "$out" in *"check-oft-tags: PASS"*) got=1;; *) got=0;; esac
+[ "$rc" = 0 ] && [ "$got" = 1 ]; note $? "check-oft-tags live built tree (SKIP not PASS; rc=$rc)"
 echo "== A2-1580: direct-checker invocation hints =="
 for c in check-direct-pty check-direct-ksock-abi; do
     out=$(python3 -I -B "scripts/$c.py" --help 2>&1); rc=$?

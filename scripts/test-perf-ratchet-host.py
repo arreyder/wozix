@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""A2-2179 HOST self-tests: three-value perf contracts, downward ratchet helper,
+XFAIL baseline guard, and SKIP != PASS required-check enforcement.
+
+Deterministic, 0 MAME boots, 0 Docker, no network, no /tmp scratch (the
+temporary fixture lives under build/tmp and is removed on exit).  Exercises
+known-good and known-bad cases for both scripts/os-dogfood-score.py and the
+ROCK perf contract table in tests/ephyra/src/perf.rs.
+
+Usage: python3 -I -B scripts/test-perf-ratchet-host.py
+"""
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCORER = ROOT / "scripts/os-dogfood-score.py"
+CONTRACTS = ROOT / "scripts/perf-contracts.json"
+PERF_RS = ROOT / "tests/ephyra/src/perf.rs"
+PERF_SLICE = ROOT / "tests/ephyra/tests/perf_slice.rs"
+CAMPAIGN_CHECK = ROOT / "tests/ephyra/scripts/check-campaign-manifest.py"
+MATRIX = ROOT / "scripts/test-command-option-matrix-host.py"
+FAILFAST = ROOT / "scripts/test-harness-failfast-host.sh"
+
+
+def load_module(name, path):
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run(cmd, timeout=30):
+    return subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
+                          timeout=timeout)
+
+
+def main():
+    checks = []
+
+    def ck(cond, what):
+        checks.append((bool(cond), what))
+
+    scorer = load_module("a2_os_dogfood_score", SCORER)
+    try:
+        doc = scorer.load_contracts()
+        loaded = True
+    except Exception as exc:  # pragma: no cover - known-good assertion
+        doc = None
+        loaded = False
+        print("  FAIL contract load: %s" % exc)
+    ck(loaded, "known-good scripts/perf-contracts.json loads")
+    if doc is None:
+        return 1
+    ck(not scorer.validate_contract_doc(doc)
+       and not scorer.validate_windows_binding(doc),
+       "known-good contract document and scorer window binding validate")
+
+    contracts = doc["contracts"]
+    dogfood = [c for c in contracts if c["kind"] == "dogfood-latency"]
+    rock = [c for c in contracts if c["kind"] == "rock-perf-guardrail"]
+    labels = {w[2] for w in list(scorer.WINDOWS) + [scorer.CALIBRATION]}
+    ck({c["name"][len("dogfood:"):] for c in dogfood} == labels
+       and len(dogfood) == 16,
+       "all 16 dogfood workloads are bound to contracts")
+    ck({c["name"] for c in rock} == {
+        "rock:perf-copyin-ram-600", "rock:perf-copyin-rom-600"},
+       "both ROCK perf guardrail workloads are present")
+    ck(all(c["objective"] < c["baseline"] < c["ceiling"]
+           and c["ceiling"] == scorer.compute_ceiling(
+               c["baseline"], c["tolerance_pct"], c["unit"])
+           and 0 < c["tolerance_pct"] <= doc["max_tolerance_pct"] <= 25.0
+           for c in contracts),
+       "every contract has distinct objective/baseline/ceiling and bounded tolerance")
+    du = scorer.find_contract(doc, "dogfood:du /bin")
+    ck(du["baseline"] == 110.5 and du["ceiling"] == 121.55
+       and du["ceiling"] < 130.0,
+       "du /bin stale 130 s ceiling replaced by baseline+tolerance 121.55 s")
+    w3 = scorer.find_contract(doc, "dogfood:ls -al /")
+    ck(w3["xfail_issue"] == "A2-2085" and w3["baseline"] == 16.6
+       and w3["ceiling"] == 18.26 and w3["objective"] == 9.0,
+       "ls -al / xfail contract records objective/baseline/ceiling")
+    ram = scorer.find_contract(doc, "rock:perf-copyin-ram-600")
+    rom = scorer.find_contract(doc, "rock:perf-copyin-rom-600")
+    ck(ram["baseline"] == 8303 and ram["ceiling"] == 8984
+       and rom["baseline"] == 11391 and rom["ceiling"] == 12200,
+       "ROCK anchor contracts record measured baselines and guardrail ceilings")
+
+    # Known-bad contract mutations are rejected.
+    def bad(mutator, name="dogfood:du /bin"):
+        d = copy.deepcopy(doc)
+        mutator(scorer.find_contract(d, name))
+        return scorer.validate_contract_doc(d)
+
+    ck(bad(lambda c: c.__setitem__("tolerance_pct", 30.0)),
+       "known-bad tolerance above 25% is rejected")
+    ck(bad(lambda c: c.__setitem__("ceiling", 130.0)),
+       "known-bad stale 130 s ceiling is rejected")
+    ck(bad(lambda c: c.__setitem__("objective", c["baseline"])),
+       "known-bad objective >= baseline is rejected")
+    ck(bad(lambda c: c.__setitem__("baseline", c["ceiling"])),
+       "known-bad baseline >= ceiling is rejected")
+    ck(bad(lambda c: c.__setitem__("qualified", False)),
+       "known-bad unqualified baseline is rejected")
+    ck(bad(lambda c: c.__setitem__("unit", "parsecs")),
+       "known-bad unit is rejected")
+    ck(bad(lambda c: c.pop("recorded_real_s"), "dogfood:ls -al /"),
+       "known-bad xfail without recorded baseline is rejected")
+
+    # Verdict boundaries and SKIP != PASS in the scorer itself.
+    ck(scorer.latency_verdict(du, 0, None, 110.5)[:2] == ("PASS", False),
+       "known-good baseline within ceiling is PASS with objective miss")
+    ck(scorer.latency_verdict(du, 0, None, 121.55)[0] == "PASS",
+       "known-good value on derived ceiling is PASS")
+    ck(scorer.latency_verdict(du, 0, None, 121.56)[0] == "FAIL",
+       "known-bad value above ceiling is FAIL")
+    ck(scorer.latency_verdict(w3, 0, None, 9.1)[0] == "XFAIL"
+       and scorer.latency_verdict(w3, 0, None, 16.6)[0] == "XFAIL",
+       "known-gap XFAIL allowed only through qualified baseline")
+    ck(scorer.latency_verdict(w3, 0, None, 16.61)[0] == "FAIL",
+       "known-bad XFAIL cannot conceal deterioration past baseline")
+    sc = scorer.Score()
+    sc.add(1, "required skip probe", "SKIP", "not run")
+    ck(sc.rows[-1][2] == "FAIL" and "SKIP != PASS" in sc.rows[-1][3],
+       "required SKIP scores FAIL, never PASS")
+    sc_opt = scorer.Score()
+    sc_opt.add(1, "optional skip probe", "SKIP", "not run", required=False)
+    ck(sc_opt.rows[-1][2] == "SKIP"
+       and sc_opt.counts().get("PASS") is None,
+       "optional SKIP is recorded as SKIP, not PASS")
+
+    # CLI --check-contracts known-good.
+    r = run([sys.executable, "-I", "-B", str(SCORER), "--check-contracts"])
+    ck(r.returncode == 0 and "perf-contracts: PASS 18 contracts" in r.stdout
+       and "max_tolerance=25.0%" in r.stdout,
+       "CLI --check-contracts accepts known-good table")
+
+    # CLI ratchet: proposal vs explicit apply, only down after qualified gain.
+    tmp_root = ROOT / "build/tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="a22179-ratchet-host-",
+                                     dir=str(tmp_root)) as td:
+        tdir = Path(td)
+        cpath = tdir / "contracts.json"
+        cpath.write_text(CONTRACTS.read_text(encoding="utf-8"), encoding="utf-8")
+        original = cpath.read_bytes()
+
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(cpath), "--ratchet", "du /bin", "--measured", "100",
+                 "--qualified"])
+        ck(r.returncode == 0 and "PROPOSED" in r.stdout
+           and cpath.read_bytes() == original,
+           "CLI ratchet proposal without --ratchet-apply writes nothing")
+
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(cpath), "--ratchet", "du /bin", "--measured", "100",
+                 "--ratchet-apply"])
+        ck(r.returncode == 2 and "REFUSED" in r.stderr
+           and cpath.read_bytes() == original,
+           "CLI known-bad ratchet --ratchet-apply without --qualified refused")
+
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(cpath), "--ratchet", "du /bin", "--measured", "100",
+                 "--qualified", "--ratchet-apply", "--evidence", "host-selftest"])
+        ck(r.returncode == 0 and "APPLIED" in r.stdout
+           and "baseline 110.5 -> 100.0 ceiling 121.55 -> 110.0" in r.stdout,
+           "CLI qualified improvement ratchets du /bin ceiling down")
+        mutated = scorer.load_contracts(cpath)
+        du_new = scorer.find_contract(mutated, "dogfood:du /bin")
+        ck(du_new["baseline"] == 100.0 and du_new["ceiling"] == 110.0
+           and du_new["objective"] == 75.0
+           and "qualified ratchet: host-selftest" in du_new["source"],
+           "CLI ratchet persisted lower baseline/ceiling with objective fixed")
+        after_apply = cpath.read_bytes()
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(cpath), "--ratchet", "du /bin", "--measured", "110.0",
+                 "--qualified", "--ratchet-apply"])
+        ck(r.returncode == 2 and "REFUSED" in r.stderr
+           and cpath.read_bytes() == after_apply,
+           "CLI known-bad regression/equal measurement cannot move ceiling up")
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(cpath), "--ratchet", "du /bin", "--measured", "100",
+                 "--qualified", "--ratchet-apply"])
+        ck(r.returncode == 2 and cpath.read_bytes() == after_apply,
+           "CLI known-bad repeat at current baseline refused")
+
+        # ROCK contract ratchet via same explicit CLI helper.
+        rpath = tdir / "rock.json"
+        rpath.write_text(CONTRACTS.read_text(encoding="utf-8"), encoding="utf-8")
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(rpath), "--ratchet", "rock:perf-copyin-ram-600",
+                 "--measured", "8000", "--qualified", "--ratchet-apply"])
+        ck(r.returncode == 0 and "baseline 8303 -> 8000 ceiling 8984 -> 8656"
+           in r.stdout,
+           "CLI qualified improvement ratchets ROCK RAM cycle ceiling down")
+        rock_mutated = scorer.load_contracts(rpath)
+        ram_new = scorer.find_contract(rock_mutated, "rock:perf-copyin-ram-600")
+        ck(ram_new["baseline"] == 8000 and ram_new["ceiling"] == 8656
+           and ram_new["objective"] == 7800,
+           "ROCK ratchet preserves objective and validates new ceiling")
+        rock_after = rpath.read_bytes()
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(rpath), "--ratchet", "rock:perf-copyin-ram-600",
+                 "--measured", "9000", "--qualified", "--ratchet-apply"])
+        ck(r.returncode == 2 and rpath.read_bytes() == rock_after,
+           "ROCK regression measurement refused without touching repo file")
+
+        # Known-bad document rejected through the CLI contract checker.
+        bad_path = tdir / "bad.json"
+        bad_doc = copy.deepcopy(doc)
+        scorer.find_contract(bad_doc, "dogfood:du /bin")["tolerance_pct"] = 30.0
+        bad_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+        r = run([sys.executable, "-I", "-B", str(SCORER), "--contracts",
+                 str(bad_path), "--check-contracts"])
+        ck(r.returncode == 1 and "perf-contracts: FAIL" in r.stderr,
+           "CLI --check-contracts rejects known-bad tolerance >25%")
+
+        # ROCK campaign manifest: a required slice SKIP is not PASS.
+        campaign = load_module("a2_check_campaign_manifest", CAMPAIGN_CHECK)
+        mf = tdir / "manifest-skip.json"
+        skip_manifest = campaign._synthetic_manifest()
+        skip_manifest["slices"][0]["status"] = "SKIP"
+        mf.write_text(json.dumps(skip_manifest), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = campaign.check(mf)
+        ck(rc == 1 and "SKIP is not PASS" in buf.getvalue(),
+           "ROCK campaign manifest rejects required slice SKIP")
+        mf_ok = tdir / "manifest-ok.json"
+        mf_ok.write_text(json.dumps(campaign._synthetic_manifest()),
+                         encoding="utf-8")
+        buf_ok = io.StringIO()
+        with contextlib.redirect_stdout(buf_ok):
+            rc_ok = campaign.check(mf_ok)
+        ck(rc_ok == 0 and "PASS" in buf_ok.getvalue(),
+           "ROCK campaign manifest accepts known-good full manifest")
+
+        # Command option matrix: SKIP on required command group exits nonzero.
+        matrix = load_module("a2_command_option_matrix", MATRIX)
+        m_good = matrix.Matrix()
+        m_good.add("ls", "-l", "PASS", "ok")
+        buf_g = io.StringIO()
+        with contextlib.redirect_stdout(buf_g):
+            rc_good = m_good.report()
+        ck(rc_good == 0, "matrix report accepts known-good PASS row")
+        m_skip = matrix.Matrix()
+        m_skip.add("sort", "(all)", "SKIP", "build/ports/sbase/src unavailable")
+        buf_s = io.StringIO()
+        with contextlib.redirect_stdout(buf_s):
+            rc_skip = m_skip.report()
+        ck(rc_skip == 1 and "required checks reported SKIP" in buf_s.getvalue(),
+           "matrix report rejects required-group SKIP (not PASS)")
+
+    # Static ROCK contract wiring: shared JSON + Rust parser/guardrail/ratchet.
+    perf_rs = PERF_RS.read_text(encoding="utf-8")
+    perf_slice = PERF_SLICE.read_text(encoding="utf-8")
+    ck('include_str!("../../../scripts/perf-contracts.json")' in perf_rs
+       and "pub fn perf_contracts()" in perf_rs
+       and "pub fn ratchet_perf_contract(" in perf_rs
+       and "pub fn perf_contract_for_case(" in perf_rs
+       and "perf_contract_for_case(&cc)" in perf_rs
+       and "ceiling > fitted" in perf_rs,
+       "ROCK perf.rs includes shared JSON and enforces ratcheted anchor ceiling")
+    ck("fn perf_contracts_three_values_and_ratchet" in perf_slice
+       and "assert_eq!(ram.ceiling as u64, 8984)" in perf_slice
+       and "assert_eq!(rom.ceiling as u64, 12200)" in perf_slice
+       and "ratchet_perf_contract(&before, 8000.0, false, true).is_err()"
+       in perf_slice,
+       "ROCK perf_slice.rs covers three values, anchors, and known-bad ratchet")
+
+    # Required live OFT checks must not accept their own SKIP text as pass.
+    failfast = FAILFAST.read_text(encoding="utf-8")
+    for token in ("check-oft-abi", "check-ptmp-clobber", "check-oft-tags"):
+        pattern = re.compile(r'case "\$out" in .*%s.*got=1' % re.escape(token))
+        matches = pattern.findall(failfast)
+        ck(bool(matches) and all('SKIP' not in m for m in matches),
+           "harness failfast live %s requires PASS, not SKIP" % token)
+
+    bad_count = 0
+    for ok, what in checks:
+        if ok:
+            print("  ok   %s" % what)
+        else:
+            bad_count += 1
+            print("  FAIL %s" % what)
+    passed = len(checks) - bad_count
+    print("test-perf-ratchet-host: PASS=%d FAIL=%d" % (passed, bad_count))
+    return 1 if bad_count else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

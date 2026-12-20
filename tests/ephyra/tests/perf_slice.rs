@@ -9,7 +9,9 @@ use a2_ephyra_adapter::case::{CardState, CopyCase, Direction, PerfCase, perf_gen
 use a2_ephyra_adapter::driver::artifacts;
 use a2_ephyra_adapter::oracle::assert_perf_case;
 use a2_ephyra_adapter::perf::{
-    PERF_SLOW_COPY, PERF_SLOW_NOPS, cycle_bound, run_perf, search_comparison,
+    PERF_SLOW_COPY, PERF_SLOW_NOPS, contract_ceiling, cycle_bound, cycle_bound_for,
+    perf_contract_for_case, perf_contracts, ratchet_perf_contract, run_perf,
+    search_comparison,
 };
 use a2_ephyra_adapter::driver::{run_copyin_slow, run_copyin_slow_copy};
 use ephyra::{Config, Gen as _, check, check_mutator, check_shrinker};
@@ -33,6 +35,71 @@ fn fixed_case() -> PerfCase {
 #[test]
 fn perf_artifacts_resolve() {
     artifacts().expect("copy artifacts must resolve");
+}
+
+/// A2-2179: each ROCK perf workload tracks three distinct values
+/// (aspirational objective, qualified baseline, enforced ceiling with bounded
+/// tolerance), the live guardrail matches the contract ceiling at the worst
+/// length-600 anchors, and the ratchet helper only moves down after a
+/// qualified improvement with the explicit apply flag.
+#[test]
+fn perf_contracts_three_values_and_ratchet() {
+    let contracts = perf_contracts().expect("perf contracts must parse and validate");
+    assert!(contracts.len() >= 2, "expected RAM + ROM ROCK perf contracts");
+    for c in &contracts {
+        assert!(c.qualified && !c.qualified_by.is_empty() && !c.source.is_empty());
+        assert!(
+            c.objective > 0.0 && c.objective < c.baseline && c.baseline < c.ceiling,
+            "{} must track distinct ordered objective < baseline < ceiling: {:?}",
+            c.name,
+            c
+        );
+        assert!(
+            0.0 < c.tolerance_pct && c.tolerance_pct <= 25.0,
+            "{} tolerance {} not bounded",
+            c.name,
+            c.tolerance_pct
+        );
+        let want = contract_ceiling(&c.unit, c.baseline, c.tolerance_pct)
+            .expect("known-good ceiling formula");
+        assert!((want - c.ceiling).abs() < 1e-9, "{} ceiling mismatch", c.name);
+    }
+    let base = fixed_case();
+    let ram = perf_contract_for_case(&base.case)
+        .expect("ram contract")
+        .expect("ram anchor len=600");
+    assert_eq!(ram.name, "rock:perf-copyin-ram-600");
+    assert_eq!(ram.ceiling as u64, 8984);
+    assert_eq!(cycle_bound_for(&base.case, false), 8984);
+    let rom_case = a2_ephyra_adapter::case::CopyCase {
+        card_state: CardState::Rom,
+        ..base.case.clone()
+    };
+    let rom = perf_contract_for_case(&rom_case)
+        .expect("rom contract")
+        .expect("rom anchor len=600");
+    assert_eq!(rom.name, "rock:perf-copyin-rom-600");
+    assert_eq!(rom.ceiling as u64, 12200);
+    assert_eq!(cycle_bound_for(&rom_case, false), 12200);
+
+    // Explicit apply flag: proposal only, then qualified improvement moves down.
+    let before = ram.clone();
+    assert!(ratchet_perf_contract(&before, 8000.0, true, false)
+        .expect("proposal")
+        .is_none());
+    let applied = ratchet_perf_contract(&before, 8000.0, true, true)
+        .expect("qualified ratchet")
+        .expect("applied contract");
+    assert_eq!(applied.baseline, 8000.0);
+    assert_eq!(applied.ceiling, 8656.0);
+    assert!(applied.ceiling < before.ceiling);
+    assert_eq!(applied.objective, before.objective);
+    // Known-bad controls: unqualified, no improvement, regression, second ratchet.
+    assert!(ratchet_perf_contract(&before, 8000.0, false, true).is_err());
+    assert!(ratchet_perf_contract(&before, 8303.0, true, true).is_err());
+    assert!(ratchet_perf_contract(&before, 9000.0, true, true).is_err());
+    assert!(ratchet_perf_contract(&applied, 8000.0, true, true).is_err());
+    assert!(contract_ceiling("cycles", 8000.0, 30.0).is_err());
 }
 
 #[test]
