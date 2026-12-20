@@ -75,11 +75,18 @@ def check(path):
                    "check-campaign-manifest.py", "cargo test"):
         need(script in runner, "trunk-ci runner: %s missing" % script)
 
+    tier1 = step("tier1-ci-selfcheck")
+    need("/opt/apple2-toolchains/.install" in tier1 and
+         "toolchains/.install" in tier1,
+         "tier1: toolchains/.install bootstrap missing")
+
     nightly = step("tier3-nightly-rock-campaign")
     need("event: [cron]" in nightly, "tier3: cron event missing")
     need("campaign --cases 300" in nightly, "tier3: --cases 300 missing")
     need("--failure-ticket-dir" in nightly,
          "tier3: --failure-ticket-dir missing")
+    need("$${CARGO_TARGET_DIR:-tests/ephyra/target}/debug/a2-ephyra" in nightly,
+         "tier3: CARGO_TARGET_DIR not escaped for ci")
 
     failure = step("emit-failure-ticket")
     need("status: [failure]" in failure, "failure step: status missing")
