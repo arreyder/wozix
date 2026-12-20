@@ -511,6 +511,61 @@ class ServerTests(unittest.TestCase):
             p9.encode_message("Twalk", 1, fid=1, newfid=2,
                               wnames=["a"] * 17)
 
+    def test_confined_host_helpers_and_cli_json(self):
+        import json
+        import subprocess
+        # Strict facade inherits the impl's root-confined helpers.
+        srv = p9.InMemoryServer()
+        with self.assertRaises(ValueError):
+            srv.add_file("../escape", b"x")
+        with self.assertRaises(ValueError):
+            srv.add_dir("a/../b")
+        with self.assertRaises(ValueError):
+            srv.read_file("a\x00b")
+        srv.add_file("dir/a.txt", b"AAA")
+        self.assertEqual(srv.read_file("/dir//a.txt"), b"AAA")
+
+        script = os.path.join(os.path.dirname(__file__), "a2_9p.py")
+
+        def run(*args):
+            return subprocess.run([sys.executable, "-I", "-B", script,
+                                   *args], capture_output=True, timeout=30)
+
+        out = run("--json")
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(out.stderr, b"")
+        doc = json.loads(out.stdout.decode())
+        self.assertEqual(doc["version"]["version"], "9P2000")
+        self.assertEqual(doc["read"], "hello 9p2000\n")
+        self.assertEqual(doc["path"], "hello.txt")
+
+        out = run("--json", "--path", "dir/a.txt")
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(json.loads(out.stdout.decode())["read"], "AAA")
+
+        out = run("--json", "--path", "../hello.txt")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(out.stdout, b"")
+        doc = json.loads(out.stderr.decode())
+        self.assertIn("escapes", doc["error"])
+        self.assertEqual(doc["error_type"], "NinePError")
+
+        out = run("--json", "--path", "missing.txt")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(out.stdout, b"")
+        self.assertIn("missing.txt",
+                      json.loads(out.stderr.decode())["error"])
+
+        out = run("--json", "--bogus")
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(json.loads(out.stderr.decode())["error_type"],
+                         "usage")
+
+        out = run("--path", "missing.txt")
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(out.stdout, b"")
+        self.assertTrue(out.stderr.decode().startswith("error: "))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
