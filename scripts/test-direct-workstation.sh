@@ -173,6 +173,14 @@ stage_ksock() {
         --sp "$W/sp.bin" --image "$W/ws.hdv" \
         --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" \
         --out "$W/idle-a2-2215"
+    # A2-2430: the same floor with idle users at their prompts -- 1 telnet
+    # session, then + msh -i on /dev/tty2../dev/tty4 (base: 79% idle, 30 polls/s)
+    for u in 1 2 4; do
+        timeout 900 python3 -I -B scripts/check-a2-2215-idle-sim.py --sim "$W/sim" \
+            --sp "$W/sp.bin" --image "$W/ws.hdv" --users "$u" \
+            --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" \
+            --out "$W/idle-a2-2430-u$u"
+    done
 }
 
 stage_httpd() {

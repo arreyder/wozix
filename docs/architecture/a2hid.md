@@ -1,10 +1,11 @@
-# a2hid — CH9329 UART HID host reference (A2-2164, extended A2-2258 / A2-2371 / A2-2394)
+# a2hid — CH9329 UART HID host reference (A2-2164, extended A2-2258 / A2-2371 / A2-2394 / A2-2450)
 
 Status: **HOST reference/design only**. No guest, kernel, syscall, or ABI
 change. The stdlib-only reference is `tools/a2hid.py` (unit test oracle
 `tools/test-a2hid.py`, 63 tests, independent golden-vector suite
-`tools/test-a2hid-protocol.py`, 27 tests, and edge/hardening suite
-`tools/test-a2hid-hardening.py`, 41 tests; all wired into
+`tools/test-a2hid-protocol.py`, 27 tests, edge/hardening suite
+`tools/test-a2hid-hardening.py`, 41 tests, and regression/edge suite
+`tools/test-a2hid-regressions.py`, 45 tests; all wired into
 `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`).
 The implementation landed earlier (A2-2035/A2-2066/A2-2105/A2-2140); this
 note records the host reference contract and A2-2164 adds the architecture
@@ -12,8 +13,11 @@ design note plus the host-scripts wiring. A2-2258 adds high-level frame
 codecs, strict error-reply status-length validation, the CLI reply timeout
 option, and negative malformed/timeout coverage. A2-2371 and A2-2394 add
 strict frame-data/checksum/transport/CLI type and bounds guards (including
-bounded 1-hour timeout/delay ceilings and pre-I/O validation). Bench wiring
-assumptions live in `docs/hardware/a2hid-ch9329.md`.
+bounded 1-hour timeout/delay ceilings and pre-I/O validation). A2-2450 adds
+independent checksum/framing and reply-status matrices, report-codec
+boundaries, stray-header PTY resync, and strict CLI `--`/empty-transport/
+option-abbreviation handling. Bench wiring assumptions live in
+`docs/hardware/a2hid-ch9329.md`.
 
 ## 1. Goal and device model
 
@@ -195,6 +199,17 @@ Every command frame expects one reply frame at the same address:
   guards, pre-I/O `send_frames` log/frame/delay guards, prefixed-key case
   preservation, strict mock/dry-run reply and command guards, serial
   closed/invalid-command guards, and bounded timeout/delay CLI errors.
+- `tools/test-a2hid-regressions.py` (45 tests, A2-2418/A2-2450) adds
+  probed regression edges (fail-closed button types, checksum iterables,
+  interior-zero HID key slots, `\N`/octal escapes, reset-combo exactness,
+  generator inputs, dribbled/header-split PTY replies, regular-file EOF
+  guards, unicode-digit strict-parser rejection) plus A2-2450 independent
+  checksum/frame boundary matrices (all-byte checksum oracle, address/
+  command/length matrix, header/length/checksum single faults), exhaustive
+  reply-status propagation, report-codec boundary matrices, stray-header
+  PTY resync, and strict CLI `--`/empty-transport/option-abbreviation
+  handling. Run via `scripts/test-a2hid.sh`, `scripts/test-host-scripts.sh`,
+  and `scripts/test-trunk-ci.sh --host-only`.
 - CLI: `python3 -I -B tools/a2hid.py` supports `--dry-run`, `--device`,
   `--pty`, `--delay-ms` (0..3600000 ms), `--timeout-ms` (default 1000,
   1..3600000 ms), repeatable `--key`, `--mouse-move`, `--mouse-abs`,
@@ -204,11 +219,15 @@ Every command frame expects one reply frame at the same address:
   any transport I/O. Exit codes: `0` sent/dry-run, `1` refused reset combo,
   `2` usage/input error, `3` device/malformed/timeout reply failure.
   `--dry-run` prints deterministic lowercase hex frames and never opens a
-  transport.
+  transport. Option parsing is exact (no prefix abbreviations), stops at
+  `--` (so literal `--json`/`--mock` text cannot enable JSON/mock mode),
+  and treats explicitly supplied empty `--device`/`--pty` values as present
+  transports (mutually exclusive with `--dry-run`, open failure exit 3).
 - Host gate wiring: `scripts/test-host-scripts.sh` and
   `scripts/test-trunk-ci.sh --host-only` run `tools/test-a2hid.py`,
-  `tools/test-a2hid-protocol.py` and `tools/test-a2hid-hardening.py`
-  (A2-2164/A2-2188/A2-2228/A2-2258/A2-2323/A2-2371/A2-2394).
+  `tools/test-a2hid-protocol.py`, `tools/test-a2hid-hardening.py` and
+  `tools/test-a2hid-regressions.py`
+  (A2-2164/A2-2188/A2-2228/A2-2258/A2-2323/A2-2371/A2-2394/A2-2418/A2-2450).
 
 ## 5. Limits and scope
 
@@ -233,11 +252,15 @@ Every command frame expects one reply frame at the same address:
   `--timeout-ms`, and expanded malformed/timeout tests; A2-2371 and A2-2394
   extend the host suites to 63 + 27 + 41 tests with strict type/bounds,
   bool/checksum data, pre-I/O, transport, timeout/delay ceiling and clean
-  CLI/JSON error guards while trunk CI host-only gates all three suites.
-  No duplicate rewrite and 0 guest bytes.
+  CLI/JSON error guards. A2-2418/A2-2450 add the 45-test regressions suite
+  (A2-2450 includes 11 framing/checksum/reply/CLI edge tests and fixes
+  `--`/empty-transport/abbreviation CLI parsing) and host-scripts wiring;
+  trunk CI host-only gates all four suites. No duplicate rewrite and 0
+  guest bytes.
 - **Tested:** `python3 -I -B -W error::ResourceWarning tools/test-a2hid.py`
-  63/63 tests, `tools/test-a2hid-protocol.py` 27/27 tests, and
-  `tools/test-a2hid-hardening.py` 41/41 tests repeatedly plus
+  63/63 tests, `tools/test-a2hid-protocol.py` 27/27 tests,
+  `tools/test-a2hid-hardening.py` 41/41 tests, and
+  `tools/test-a2hid-regressions.py` 45/45 tests repeatedly plus
   `bash scripts/test-a2hid.sh` PASS and `scripts/test-trunk-ci.sh
   --host-only`; syntax, CLI dry-run/failure/timeout paths, host-scripts
   syntax, tmp-guards lint, diff checks, scope/guest-empty, merge-tree and

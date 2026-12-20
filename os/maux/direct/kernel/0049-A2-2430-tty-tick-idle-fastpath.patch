@@ -1,0 +1,59 @@
+From 3239ff79478dd891fe949284fd5fedb240dd6a16 Mon Sep 17 00:00:00 2001
+From: Agent 3 <agent-3@wozix.invalid>
+Date: Sun, 20 Dec 2026 04:33:51 -0600
+Subject: [PATCH] A2-2430: TTY_TICK idle fast path skips the no-op console poll
+
+No key in the latch, an empty raw ring and a painted cursor make
+TTY_POLL a no-op on every branch, so the tick no longer saves and
+restores the 22 BankCopy/COPYIN cells around it (~650 cycles a tick,
+about 4% of an idle machine). Paid for by a jsr/rts -> jmp tail call
+in UT_CRSR_AT (flat image stays at the 512 B floor).
+---
+ src/kernel/tty.s        | 14 +++++++++++++-
+ src/kernel/ultraterm2.s |  5 ++---
+ 2 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/src/kernel/tty.s b/src/kernel/tty.s
+index c39b56b..ec1aaad 100644
+--- a/src/kernel/tty.s
++++ b/src/kernel/tty.s
+@@ -565,7 +565,19 @@ TTY_TICK
+                               ;poll can reach BankCopy (TTY_EDH_SAV,
+                               ;VC_SWITCH): skip it; the key waits in the
+                               ;latch/ring for the next tick
+-            ldx   #TT_BCN-1   ;caller may be between its K_BC_* setup
++*-- A2-2430: idle fast path. No key in the latch, an empty ring and
++*-- a painted cursor make TTY_POLL a no-op on every branch (KEYIN
++*-- rts, WR_BUSY rts, line-pending rts, CRSR_SHOW rts), so skip
++*-- the 22-cell save/restore around it: ~650 cycles a tick, ~4% of
++*-- an idle machine.
++            bit   KBD_DATA    ;bit7: a key waits
++            bmi   :poll
++            lda   VC_CRSR_VIS
++            beq   :poll
++            ldx   VC_RAW_HD
++            cpx   VC_RAW_TL
++            beq   :nopoll
++:poll       ldx   #TT_BCN-1   ;caller may be between its K_BC_* setup
+ :bcs        lda   K_BC_SRCKIND,x ;and jsr BankCopy: save the block
+             sta   TT_BCSAV,x
+             dex
+diff --git a/src/kernel/ultraterm2.s b/src/kernel/ultraterm2.s
+index 560a3a4..7be3078 100644
+--- a/src/kernel/ultraterm2.s
++++ b/src/kernel/ultraterm2.s
+@@ -662,9 +662,8 @@ UT_CRSR_AT
+             lda   UT_ADDR
+             ldx   #UT_R_CRSR_LO
+             jsr   UT_SET_REG
+-            jsr   UT_CRSR_INIT             ;R10 bits 6/5 = 00 ->
+-                                           ;displayed
+-            rts
++            jmp   UT_CRSR_INIT             ;R10 bits 6/5 = 00 ->
++                                           ;displayed (A2-2430: tail call)
+ 
+ *---------------------------------------------------------------
+ * UT_CRSR_OFF -- hide the hardware cursor (R10 bit 5 =
+-- 
+2.53.0
+
