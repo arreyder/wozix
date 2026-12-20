@@ -130,14 +130,20 @@ The host `tools/a2flash.py` now has:
   CRC-checked. It relies on the transport checksum and is not silently enabled
   for windowed mode; `--cogs` keeps the same explicit flag.
 - `--stats`: sent/resent/waits/rewinds/window/CRC summary.
+- `--json`: one deterministic result object on stdout (progress on stderr; schema
+  `a2flash-result-v1`; requested/effective window and no-CRC fields, no elapsed-time values);
+  runtime refusal/error paths emit a single `ok:false` object with the same exit codes.
+- Fail-closed host validation: `--timeout` finite > 0, `--retries` >= 1, `--port` 1..65535 and
+  `--unit` 1..127 are checked before any datagram; an `E_SEQ` target must name an already-sent
+  datagram; `--allow-unit1` sets `FL_UNIT1` only for unit 1.
 
 The guest `os/maux/a2flash/a2flash.s` still has the original stop-and-wait DATA
 handler with `FL_UNIT1`/`FL_NOCRC`; it does not yet implement a `FL_WINDOW`
 START flag, in-flight acceptance, or the guest Slot-6 shim. The host window
 tests use a scripted Apple, so they verify the host protocol and fail-closed
-behaviour, not real W5100/W5500 RX-ring capacity. Host tests on `main` are 10
-A2-958 tests + 16 fast tests (`scripts/test-a2flash-fast.py`, A2-2037/A2-2046/
-A2-2069) + the new CoGS host tests (`tools/test-a2cogs_slot6.py`, A2-2201).
+behaviour, not real W5100/W5500 RX-ring capacity. Host tests on `main` are 11
+A2-958 tests + 25 fast tests (`scripts/test-a2flash-fast.py`, A2-2037/A2-2046/
+A2-2069/A2-2226/A2-2257) + the CoGS host tests (`tools/test-a2cogs_slot6.py`, 19 tests, A2-2201).
 
 ## 5. Estimated 16 MiB Drive-4 flash time
 

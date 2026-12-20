@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""A2-2037 fast-mode host tests for tools/a2flash.py: pipelined UDP windows and --no-crc.
+"""A2-2037/A2-2257 fast-mode host tests for tools/a2flash.py: pipelined UDP windows,
+--no-crc, fail-closed validation and deterministic --json results.
 
 A scripted Apple on 127.0.0.1 (UDP, the A2-958 protocol) receives the image and has to come
 out byte-identical to the file, window or no window, clean link or lossy one. --rtt models
 the network round trip so the window's speedup is measured, not assumed. 0 hardware, 0 MAME.
 """
 import heapq
+import json
 import os
 import socket
 import struct
@@ -29,7 +31,7 @@ class FakeApple:
     an answer delay (`rtt`) applied on a timer so the receive loop itself is never the limit."""
 
     def __init__(self, rtt=0.0, refuse_nocrc=False, drop=None, mute_after=None,
-                 crc_reject=False, short_write=None):
+                 crc_reject=False, short_write=None, bad_rewind=None):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(('127.0.0.1', 0))
         self.sock.settimeout(0.05)
@@ -39,6 +41,7 @@ class FakeApple:
         self.mute_after = mute_after            # A2-2069: seq >= this gets no answer at all
         self.crc_reject = crc_reject            # A2-2069: every DATA answered E_CRC, nothing written
         self.short_write = short_write          # A2-2069: FINISH reports this many blocks
+        self.bad_rewind = bad_rewind            # answer every DATA with E_SEQ(this target)
         self.starts, self.data, self.got = [], {}, []
         self.start, self.expect = None, 0
         # A2-2046: the largest DATA burst the host ever saw in one quiet window.  This is
@@ -128,6 +131,10 @@ class FakeApple:
                 blocks = start[3]
                 self.reply('A', 0, bytes((0, blocks & 255, (blocks >> 8) & 255, 0)), to)
         elif kind == 'D':
+            if self.bad_rewind is not None:
+                want = self.bad_rewind
+                self.reply('E', seq, bytes((a2flash.E_SEQ, 0, want & 255, (want >> 8) & 255)), to)
+                return
             if self.mute_after is not None and seq >= self.mute_after:
                 return                                              # the Apple went silent
             if self.crc_reject:
@@ -363,6 +370,124 @@ class Fast(unittest.TestCase):
         self.assertEqual(int(win_s['resent']), 0)
         self.assertGreaterEqual(self.apple.burst_max, 16)
         self.assertLess(int(win_s['waits']), 33)
+
+    def test_bad_timeout_retries_and_port_refused_before_sending(self):
+        path = self.image(1)
+        bad = [('--timeout', '0'), ('--timeout', '-0.1'), ('--timeout', 'nan'),
+               ('--timeout', 'inf'), ('--retries', '0'), ('--retries', '-2'),
+               ('--port', '0'), ('--port', '65536')]
+        for opt, value in bad:
+            with self.subTest(opt=opt, value=value):
+                self.apple = FakeApple()
+                r = subprocess.run([sys.executable, '-I', '-B', TOOL, '--host', '127.0.0.1',
+                                    '--port', str(self.apple.port), '--unit', '2', opt, value,
+                                    path], capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 2, (opt, value, r.stdout, r.stderr))
+                self.assertEqual(self.apple.got, [], (opt, value))
+                self.apple.close()
+                self.apple = None
+
+    def test_rewind_beyond_sent_range_fails_closed(self):
+        # 4 blocks = 2 datagrams.  A window answer may not ask for datagram 2:
+        # accepting a future rewind would end the loop and falsely report FINISH success.
+        path = self.image(4)
+        for want in (2, 65535):
+            with self.subTest(want=want):
+                rc, out, err, took = self.run_tool(
+                    ['--unit', '2', '--window', '4', path], bad_rewind=want)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn('not already sent', out)
+                self.assertNotIn('written in', out)
+                self.assertLess(took, 15)
+                self.apple.close()
+                self.apple = None
+
+    def test_allow_unit1_flag_is_scoped_to_unit_1(self):
+        path = self.image(4)
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--allow-unit1', '--no-crc',
+                                         '--window', '8', path])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.apple.starts, [(2, a2flash.FL_NOCRC, 0, 4)])
+        self.assert_identical(path, out)
+
+    def test_json_success_is_deterministic_and_reports_effective_mode(self):
+        path = self.image(64)
+        args = ['--unit', '2', '--no-crc', '--window', '8', '--stats', '--json', path]
+        rc, out1, err1, _ = self.run_tool(args)
+        self.assertEqual(rc, 0, out1 + err1)
+        self.apple.close()
+        self.apple = None
+        rc, out2, err2, _ = self.run_tool(args)
+        self.assertEqual(rc, 0, out2 + err2)
+        self.assertEqual(out1, out2)               # no elapsed/timing fields
+        self.assertEqual(len(out1.splitlines()), 1)
+        self.assertEqual(json.loads(out1), {
+            'schema': 'a2flash-result-v1',
+            'ok': True,
+            'status': 'written',
+            'unit': 2,
+            'first_block': 0,
+            'blocks': 64,
+            'packets': 32,
+            'flags': a2flash.FL_NOCRC,
+            'no_crc': True,
+            'no_crc_requested': True,
+            'window_requested': 8,
+            'window_effective': 8,
+            'written_blocks': 64,
+            'sent': 33,
+            'resent': 0,
+            'rewinds': 0,
+            'timeout': 0.3,
+            'retries': 5,
+        })
+        self.assertIn('64 blocks written', err1)
+        self.assertNotIn('64 blocks written', out1)
+
+    def test_json_reports_no_crc_fallback(self):
+        path = self.image(16)
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--no-crc', '--json', path],
+                                        refuse_nocrc=True)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(out.splitlines()), 1)
+        doc = json.loads(out)
+        self.assertEqual((doc['ok'], doc['status'], doc['flags'], doc['no_crc'],
+                          doc['no_crc_requested']), (True, 'written', 0, False, True))
+        self.assertIn('falling back', err)
+
+    def test_json_reports_window_fallback_and_effective_window(self):
+        path = self.image(64)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--window', '8', '--json', path], drop={2: 1, 20: 1})
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(out.splitlines()), 1)
+        doc = json.loads(out)
+        self.assertEqual((doc['ok'], doc['window_requested'], doc['window_effective']),
+                         (True, 8, 1))
+        self.assertGreaterEqual(doc['rewinds'], 2)
+        self.assertIn('back to one datagram', err)
+
+    def test_json_failures_are_single_objects_without_success_text(self):
+        path = self.image(8)
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--window', '4', '--json', path], short_write=3)
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(len(out.splitlines()), 1)
+        doc = json.loads(out)
+        self.assertEqual((doc['schema'], doc['ok'], doc['status'], doc['unit'], doc['blocks']),
+                         ('a2flash-result-v1', False, 'refused', 2, 8))
+        self.assertIn('wrote 3 blocks of 8', doc['error'])
+        self.assertNotIn('written in', out)
+        self.apple.close()
+        self.apple = None
+        rc, out, err, _ = self.run_tool(
+            ['--unit', '2', '--window', '4', '--json', path], mute_after=2)
+        self.assertEqual(rc, 3, out + err)
+        self.assertEqual(len(out.splitlines()), 1)
+        doc = json.loads(out)
+        self.assertEqual((doc['ok'], doc['status']), (False, 'no_answer'))
+        self.assertIn('stopped answering', doc['error'])
+        self.assertNotIn('written in', out)
 
     def test_window_cuts_measured_round_trip_time(self):
         # 128 KiB = 128 datagrams; 4 ms of network each way, answers delivered on a timer.

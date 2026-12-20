@@ -154,6 +154,18 @@ class Tool(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertEqual([s for k, s in self.apple.got if k == 'D'], [0, 1, 2, 1, 2])
 
+    def test_rewind_to_a_datagram_not_already_sent_fails_closed(self):
+        # E_SEQ may only ask for an earlier datagram.  A future target on D0 used
+        # to skip straight to FINISH and be reported as a successful write.
+        for want in (1, 99):
+            rc, out, _ = self.run_tool('--unit', '2', self.image(4),
+                                       script={('D', 0): [('seq', want)]})
+            self.assertEqual(rc, 1, (want, out))
+            self.assertIn('not already sent', out)
+            self.assertNotIn('blocks written', out)
+            self.apple.close()
+            self.apple = None
+
     def test_lost_and_stale_answers(self):
         rc, out, err = self.run_tool('--unit', '2', self.image(4),
                                      script={('D', 0): [('drop',)], ('D', 1): [('stale',), ('damaged',)]})

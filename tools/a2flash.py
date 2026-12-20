@@ -16,6 +16,11 @@ window back to one (the safe fallback). An Apple that refuses the no-CRC flag is
 CRC-checked. A window that stops making progress -- silence, or nothing but CRC rejections --
 gives up after --retries consecutive rounds (exit 3) instead of resending forever. --stats adds
 one summary line (datagrams sent/resent, round-trip waits, window, CRC mode) at the end.
+--json prints one deterministic JSON result object on stdout (progress goes to stderr; no
+elapsed-time fields) and keeps the same exit codes. --timeout must be finite and positive,
+--retries at least 1, and --port 1..65535, all validated before any datagram is sent; an
+E_SEQ answer may only ask for a datagram already sent. --allow-unit1 sets FL_UNIT1 only for
+unit 1.
 
 Exit: 0 written, 1 refused or failed, 2 usage, 3 no answer.
 
@@ -23,6 +28,8 @@ Exit: 0 written, 1 refused or failed, 2 usage, 3 no answer.
 stream (A2CoGS CONNECT/SEND/DATA; see docs/architecture/a2cogs-slot6-transport.md)."""
 import argparse
 import binascii
+import json
+import math
 import os
 import select
 import socket
@@ -41,6 +48,7 @@ ERRORS = {1: 'bad request', 2: 'unit refused', 3: 'no such unit', 4: 'the image 
           5: 'a block would not write', 6: 'out of sequence', 7: 'CRC', 8: 'the unit is write protected',
           9: 'no session', 10: 'aborted'}
 E_SEQ, E_CRC = 6, 7
+RESULT_SCHEMA = 'a2flash-result-v1'
 
 
 class Refused(Exception):
@@ -314,7 +322,18 @@ def refusal(body):
 
 
 def start_flags(a):
-    return (FL_UNIT1 if a.allow_unit1 else 0) | (FL_NOCRC if a.no_crc else 0)
+    return ((FL_UNIT1 if a.unit == 1 and a.allow_unit1 else 0) |
+            (FL_NOCRC if a.no_crc else 0))
+
+
+def rewind_target(body, upper):
+    """The datagram a valid E_SEQ asks for, strictly before `upper` (already sent)."""
+    if len(body) < 4:
+        raise Refused('the Apple sent a short E_SEQ answer')
+    want = body[2] | body[3] << 8
+    if want >= upper:
+        raise Refused('the Apple asked to rewind to datagram %d, which was not already sent' % want)
+    return want
 
 
 def do_start(apple, a, say, blocks):
@@ -347,12 +366,13 @@ def pipelined(apple, image, a, say, packets):
                 done.discard(acked)
                 acked += 1
             stuck = 0
-        elif body and body[0] == E_SEQ and len(body) >= 4 and apple.rewinds < 20:
-            want = body[2] | body[3] << 8           # the one the Apple wants
+        elif body and body[0] == E_SEQ:
+            if apple.rewinds >= 20:
+                raise refusal(body)
+            want = rewind_target(body, next_seq)    # must name a datagram already sent
             if want >= acked and want != last_want:
                 last_want = want
-                if want < next_seq:                 # beyond it was sent: this one costs a burst
-                    apple.rewinds += 1
+                apple.rewinds += 1
                 acked, next_seq, done = want, want, set()
                 stuck = 0
                 if apple.rewinds >= 2 and window > 1:
@@ -388,6 +408,7 @@ def pipelined(apple, image, a, say, packets):
         if percent >= shown + 20:
             shown = percent - percent % 20
             say('%d%%' % shown)
+    return window
 
 
 def flash(apple, image, a, say):
@@ -404,17 +425,20 @@ def flash(apple, image, a, say):
     apple.waits = 0
     apple.rewinds = 0
     began = time.monotonic()
+    window = 1
     if a.window > 1:
-        pipelined(apple, image, a, say, packets)
+        window = pipelined(apple, image, a, say, packets)
     else:
         seq, shown = 0, 0
         while seq < packets:
             kind, body = apple.exchange('D', seq, image[seq * PACKET:(seq + 1) * PACKET])
             if kind == 'A':
                 seq += 1
-            elif body and body[0] == E_SEQ and len(body) >= 4 and apple.rewinds < 20:
+            elif body and body[0] == E_SEQ:
+                if apple.rewinds >= 20:
+                    raise refusal(body)
+                seq = rewind_target(body, seq)       # must name a datagram already sent
                 apple.rewinds += 1
-                seq = body[2] | body[3] << 8        # the one the Apple wants
             else:
                 raise refusal(body)
             percent = seq * 100 // packets
@@ -433,6 +457,26 @@ def flash(apple, image, a, say):
         say('stats: sent=%d resent=%d waits=%d rewinds=%d window=%d crc=%s timeout=%g retries=%d' %
             (apple.sent, apple.resent, apple.waits, apple.rewinds, a.window,
              'off (--no-crc)' if a.no_crc else 'on', a.timeout, a.retries))
+    return {
+        'schema': RESULT_SCHEMA,
+        'ok': True,
+        'status': 'written',
+        'unit': a.unit,
+        'first_block': a.first_block,
+        'blocks': blocks,
+        'packets': packets,
+        'flags': start_flags(a),
+        'no_crc': bool(a.no_crc),
+        'no_crc_requested': bool(getattr(a, 'no_crc_requested', a.no_crc)),
+        'window_requested': a.window,
+        'window_effective': window,
+        'written_blocks': written,
+        'sent': apple.sent,
+        'resent': apple.resent,
+        'rewinds': apple.rewinds,
+        'timeout': a.timeout,
+        'retries': a.retries,
+    }
 
 
 class Bench:
@@ -484,20 +528,32 @@ def main(argv=None):
     ap.add_argument('--window', type=number, default=1,
                     help='data datagrams kept in flight, 1 to 32 (1 = one at a time)')
     ap.add_argument('--stats', action='store_true', help='one summary line at the end')
+    ap.add_argument('--json', action='store_true',
+                    help='print one deterministic JSON result object on stdout (progress on stderr)')
     ap.add_argument('--timeout', type=float, default=0.5)
     ap.add_argument('--retries', type=int, default=20)
     ap.add_argument('--launch', action='store_true', help='load and start a2flash.bin through a2bench')
     ap.add_argument('--bench', default='192.0.2.2:6503', help='a2bench, with --launch')
     ap.add_argument('--payload', default=os.path.join(HERE, '..', 'build', 'a2flash', 'a2flash.bin'))
     a = ap.parse_args(argv)
-    say = lambda text: print('a2flash: ' + text, flush=True)
+    say = lambda text: print('a2flash: ' + text,
+                             file=(sys.stderr if a.json else sys.stdout), flush=True)
     a.start_retries = a.retries
+    a.no_crc_requested = bool(a.no_crc)
     if a.cogs and a.launch:
         ap.error('--launch uses a2bench over UDP; --cogs cannot be combined with --launch')
     if not 1 <= a.window <= 32:
         ap.error('--window is 1 to 32')
+    if not math.isfinite(a.timeout) or a.timeout <= 0:
+        ap.error('--timeout must be positive and finite')
+    if a.retries < 1:
+        ap.error('--retries must be at least 1')
+    if not 1 <= a.port <= 0xFFFF:
+        ap.error('--port is 1 to 65535')
     if a.unit == 1 and not a.allow_unit1:
         ap.error('unit 1 is what booted the machine: --allow-unit1 if it is really meant')
+    if not 1 <= a.unit <= 127:
+        ap.error('--unit is 1 to 127')
     try:
         with open(a.image, 'rb') as f:
             image = f.read()
@@ -510,23 +566,44 @@ def main(argv=None):
         ap.error('%s is %d bytes, not a whole number of 512-byte blocks' % (a.image, len(image)))
     if not 0 <= a.first_block or a.first_block + len(image) // 512 > 0xFFFF:
         ap.error('at most 65535 blocks, --first-block included')
-    if not 1 <= a.unit <= 127:
-        ap.error('--unit is 1 to 127')
+
+    def emit(result):
+        if a.json:
+            print(json.dumps(result, sort_keys=True, separators=(',', ':')), flush=True)
+
+    def emit_failure(status, error):
+        if a.json:
+            emit({'schema': RESULT_SCHEMA, 'ok': False, 'status': status, 'error': error,
+                  'unit': a.unit, 'blocks': len(image) // 512})
+
     apple = None
     try:
         bench = Bench(a.bench, payload, say) if a.launch else None
         apple = (CogsApple(a.bind, a.port, a.timeout, a.retries) if a.cogs
                  else Apple(a.host, a.port, a.timeout, a.retries))
-        flash(apple, image, a, say)
-        return (1 if bench.result(say) else 0) if bench else 0
+        result = flash(apple, image, a, say)
+        if bench:
+            status = bench.result(say)
+            if status:
+                result.update(ok=False, status='launch_failed', launch_status=status)
+            else:
+                result['launch_status'] = 0
+            rc = 1 if status else 0
+        else:
+            rc = 0
+        emit(result)
+        return rc
     except Refused as e:
         say('refused: %s' % e)
+        emit_failure('refused', str(e))
         return 1
     except NoAnswer as e:
         say(str(e))
+        emit_failure('no_answer', str(e))
         return 3
     except Exception as e:                      # a2bench's own errors, and the network's
         say('%s: %s' % (type(e).__name__, e))
+        emit_failure('error', '%s: %s' % (type(e).__name__, e))
         return 1
     finally:
         if apple is not None:
