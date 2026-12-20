@@ -7,6 +7,7 @@ wrong slot, wrong/attacker key, rollback below the BCB floor, and the
 unsigned-source refusal.  No card, serial device or emulator is touched.
 Exit 0 iff every check passes.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -190,6 +191,76 @@ def main():
                                   "--signing-key", key, "--allow-unsigned",
                                   "--out", os.path.join(d, "z.json")])
         check("unsigned source with --allow-unsigned converts", rc == 0, err)
+
+        # A2-2484: strict schema JSON, u32 rollback bounds, output collision
+        # and empty option paths must fail closed before touching inputs.
+        raw_m1 = open(m1, "rb").read().decode("ascii")
+        dup = os.path.join(d, "dup.json")
+        with open(dup, "w", encoding="ascii") as fh:
+            fh.write(raw_m1.replace(
+                '"schema":"wozix-update/manifest/1"',
+                '"schema":"wozix-update/manifest/1","schema":"wozix-update/manifest/1"',
+                1))
+        rc, _, err = verify(m=dup)
+        check("bridge rejects duplicate JSON schema key",
+              rc == 1 and "duplicate JSON key" in err, err)
+        nan = os.path.join(d, "nan.json")
+        with open(nan, "w", encoding="ascii") as fh:
+            fh.write(raw_m1.replace('"source_date_epoch":1766000000',
+                                   '"source_date_epoch":NaN', 1))
+        rc, _, err = verify(m=nan)
+        check("bridge rejects non-finite JSON schema",
+              rc == 1 and "non-finite JSON constant" in err, err)
+        over = os.path.join(d, "over.json")
+        rc, _, err = run(BRIDGE, ["convert", "--manifest", m1, "--image", img,
+                                  "--slot", "B", "--rollback-index", str(2**32),
+                                  "--signing-key", key, "--pubkey", pub,
+                                  "--out", over])
+        check("rollback index above u32 refused",
+              rc == 1 and "u32" in err and not os.path.exists(over), err)
+
+        m1_before = open(m1, "rb").read()
+        rc, _, err = run(BRIDGE, ["convert", "--manifest", m1, "--image", img,
+                                  "--slot", "B", "--rollback-index", "3",
+                                  "--signing-key", key, "--pubkey", pub,
+                                  "--out", m1])
+        check("convert --out source manifest refused",
+              rc == 1 and "refusing to overwrite manifest" in err
+              and open(m1, "rb").read() == m1_before, err)
+        img_before = hashlib.sha256(open(img, "rb").read()).hexdigest()
+        rc, _, err = run(BRIDGE, ["convert", "--manifest", m1, "--image", img,
+                                  "--slot", "B", "--rollback-index", "3",
+                                  "--signing-key", key, "--pubkey", pub,
+                                  "--out", img])
+        check("convert --out image refused",
+              rc == 1 and "refusing to overwrite image" in err
+              and hashlib.sha256(open(img, "rb").read()).hexdigest() == img_before, err)
+        key_before = open(key, "rb").read()
+        rc, _, err = run(BRIDGE, ["convert", "--manifest", m1, "--image", img,
+                                  "--slot", "B", "--rollback-index", "3",
+                                  "--signing-key", key, "--pubkey", pub,
+                                  "--out", key])
+        check("convert --out signing key refused",
+              rc == 1 and "refusing to overwrite signing key" in err
+              and open(key, "rb").read() == key_before, err)
+
+        rc, _, err = verify(extra=["--bcb", ""])
+        check("empty --bcb refused instead of omitted",
+              rc == 1 and "non-empty path" in err, err)
+        rc, out, err = run(BRIDGE, ["convert", "--manifest", m1, "--image", img,
+                                    "--slot", "B", "--rollback-index", "3",
+                                    "--signing-key", key, "--pubkey", pub,
+                                    "--keyring", "",
+                                    "--out", os.path.join(d, "empty-kr.json")])
+        check("empty --keyring refused instead of omitted",
+              rc == 1 and "--keyring must be a non-empty path" in err
+              and not os.path.exists(os.path.join(d, "empty-kr.json")), err)
+        rc, out, err = run(BRIDGE, ["convert", "--manifest", m1, "--image", img,
+                                    "--slot", "B", "--rollback-index", "3",
+                                    "--signing-key", key, "--pubkey", pub,
+                                    "--out", ""])
+        check("empty --out refused instead of stdout",
+              rc == 1 and "--out must be a non-empty path" in err and out == "", err)
 
     print("test-wozix-ota-bridge: %s (%d failures)" % ("PASS" if not fails else "FAIL", len(fails)))
     return 1 if fails else 0

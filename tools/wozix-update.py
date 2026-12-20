@@ -36,6 +36,10 @@ Safety invariants (see docs/architecture/wozix-update-ota.md):
     ``--keyring``/``--bcb``) delegates signing, schema checks and
     verification to the canonical ``wozix-sysupdate.py``; manifest/1
     remains unchanged and has no slot/rollback binding.
+  * A2-2484: manifest reads are bounded; signature values must be
+    canonical base64; ``pack`` refuses to overwrite its image/key/keyring
+    with ``--out`` and replaces outputs atomically without following a
+    symlink; ``diff`` verifies supplied images against both manifests.
 
 Exit: 0 ok, 1 refused or verification failed, 2 usage.
 """
@@ -62,6 +66,7 @@ BLOCK_SIZE = 512
 FULL_BLOCKS = IMAGE_SIZE // BLOCK_SIZE  # 32,768 blocks at 512 B
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+MAX_MANIFEST_BYTES = 1 << 20
 TOP_KEYS = {"schema", "product", "release", "target", "image", "chunk_size", "chunks", "signature"}
 RELEASE_KEYS = {"commit", "source_date_epoch", "version"}
 TARGET_KEYS = {"unit", "device"}
@@ -82,6 +87,49 @@ class Fail(Exception):
 def canonical(obj):
     """Deterministic bytes for signing and for the manifest file."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def _same_path(a, b):
+    if not a or not b:
+        return False
+    try:
+        if os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return os.path.realpath(os.path.abspath(a)) == os.path.realpath(os.path.abspath(b))
+
+
+def _atomic_write_bytes(path, data, mode=0o644):
+    """Atomically replace *path* without following an output symlink."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    base = os.path.basename(path) or "output"
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="." + base + ".", suffix=".tmp",
+                                   dir=directory)
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        dfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def emit_error(exc, args):
@@ -114,7 +162,9 @@ def _json_reject_constant(name):
 def _load_json_manifest(path):
     try:
         with open(path, "rb") as fh:
-            raw = fh.read()
+            raw = fh.read(MAX_MANIFEST_BYTES + 1)
+        if len(raw) > MAX_MANIFEST_BYTES:
+            raise ValueError("manifest exceeds %d bytes" % MAX_MANIFEST_BYTES)
         manifest = json.loads(raw, object_pairs_hook=_json_no_duplicates,
                               parse_constant=_json_reject_constant)
     except (OSError, ValueError, UnicodeDecodeError) as exc:
@@ -341,6 +391,8 @@ def validate_manifest(m):
         except (ValueError, binascii.Error):
             raise Fail("signature.value is not valid base64")
         _need(len(raw_sig) == 64, "signature.value must decode to 64 bytes")
+        _need(base64.b64encode(raw_sig).decode("ascii") == m["signature"]["value"],
+              "signature.value must be canonical base64")
 
 
 # --- subcommands -----------------------------------------------------------
@@ -365,11 +417,18 @@ def cmd_pack(args):
         raise Fail("--source-date-epoch must be non-negative")
     if args.version is not None and (not isinstance(args.version, str) or not args.version):
         raise Fail("--version must be a non-empty string")
+    if args.out is not None and not args.out:
+        raise Fail("--out must be a non-empty path")
     if not os.path.isfile(args.image):
         raise Fail("no such image: %s" % args.image)
     size = os.path.getsize(args.image)
     if size != IMAGE_SIZE:
         raise Fail("image must be exactly %d bytes, got %d" % (IMAGE_SIZE, size))
+    if args.out is not None:
+        for label, path in (("image", args.image), ("signing key", args.signing_key),
+                            ("keyring", args.keyring)):
+            if _same_path(args.out, path):
+                raise Fail("refusing to overwrite input %s with --out: %s" % (label, path))
 
     ab_flags = args.slot is not None or args.rollback_index is not None or args.keyring is not None
     if ab_flags:
@@ -395,7 +454,7 @@ def cmd_pack(args):
             cmd += ["--version", args.version]
         if args.keyring is not None:
             cmd += ["--keyring", args.keyring]
-        if args.out:
+        if args.out is not None:
             cmd += ["--out", args.out]
         if args.json:
             cmd += ["--json"]
@@ -413,7 +472,7 @@ def cmd_pack(args):
                              "key_id": res["key_id"],
                              "source_date_epoch": epoch,
                              "version": args.version or None}).decode("ascii"))
-        elif not args.out:
+        elif args.out is None:
             sys.stdout.buffer.write(out)
         return 0
 
@@ -446,9 +505,8 @@ def cmd_pack(args):
                                  "value": base64.b64encode(sig).decode("ascii")}
 
     blob = canonical(manifest) + b"\n"
-    if args.out:
-        with open(args.out, "wb") as fh:
-            fh.write(blob)
+    if args.out is not None:
+        _atomic_write_bytes(args.out, blob)
     else:
         sys.stdout.buffer.write(blob)
     if args.json:
@@ -571,6 +629,22 @@ def _changed_blocks(old_image, new_image):
     return count, ranges, first
 
 
+def _verify_diff_image(manifest, path, tag, chunk_size, chunk_digests):
+    if not os.path.isfile(path):
+        raise Fail("no such image: %s" % path)
+    if os.path.getsize(path) != manifest["image"]["size"]:
+        raise Fail("%s image size differs from the manifest" % tag)
+    if sha256_file(path) != manifest["image"]["sha256"]:
+        raise Fail("%s image whole-image SHA-256 mismatch" % tag)
+    image_size = manifest["image"]["size"]
+    with open(path, "rb") as fh:
+        for i, want in enumerate(chunk_digests):
+            data = fh.read(chunk_size)
+            expect = min(chunk_size, image_size - i * chunk_size)
+            if len(data) != expect or hashlib.sha256(data).hexdigest() != want:
+                raise Fail("%s image chunk %d SHA-256 mismatch" % (tag, i))
+
+
 def cmd_diff(args):
     old = _load_json_manifest(args.old)
     new = _load_json_manifest(args.new)
@@ -591,11 +665,8 @@ def cmd_diff(args):
     if bool(args.old_image) != bool(args.new_image):
         raise Fail("--old-image and --new-image must be given together")
     if args.old_image:
-        for path, tag in ((args.old_image, "old"), (args.new_image, "new")):
-            if not os.path.isfile(path):
-                raise Fail("no such image: %s" % path)
-            if os.path.getsize(path) != new_size:
-                raise Fail("%s image size differs from the manifest" % tag)
+        _verify_diff_image(old, args.old_image, "old", old_cs, old_chunks)
+        _verify_diff_image(new, args.new_image, "new", new_cs, new_chunks)
         count, ranges, first = _changed_blocks(args.old_image, args.new_image)
         result.update({"changed_blocks": count, "changed_block_ranges": ranges[:32],
                        "first_changed_block": first,

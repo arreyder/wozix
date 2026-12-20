@@ -375,6 +375,14 @@ refused.
   `commit`/`stage`, parity of `invariants()` pending/booted checks, strict
   scenario JSON (duplicate/non-finite refusal), bad schema fields and clean
   `--out` I/O exit 2;
+- A2-2484: `Device.boot()` validates rollback/boot metadata before and
+  after selection and leaves a CRC-valid metadata-invalid BCB unchanged on
+  refusal (the exhaustive parity test asserts canonical equivalences for
+  metadata-valid states and refusal for invalid ones), and `simulate`
+  bounds scenario JSON at 1 MiB, `--out` writes atomically via a unique
+  temp file (legacy `.new` symlinks cannot redirect it), refuses to
+  overwrite `--scenario`, and rejects an empty `--out` path cleanly with
+  exit 2;
 - keyring path on the FSM (active verify/stage, revoked refusal);
 - `wozix-ota-fsm.py simulate` CLI success/failure/schema exit codes.
 

@@ -211,6 +211,24 @@ class SchemaTests(unittest.TestCase):
                     self.assertIn("not valid JSON", str(cm.exception))
                     self.assertIn(frag, str(cm.exception))
 
+    def test_signature_value_must_be_canonical_base64(self):
+        m = valid_manifest()
+        value = m["signature"]["value"]
+        noncanonical = value[:-3] + "B=="
+        self.assertEqual(base64.b64decode(noncanonical, validate=True),
+                         base64.b64decode(value, validate=True))
+        m["signature"]["value"] = noncanonical
+        self.assertBad(m, "canonical base64")
+
+    def test_load_manifest_size_bound(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "huge.json")
+            with open(path, "wb") as fh:
+                fh.write(b" " * (su.MAX_MANIFEST_BYTES + 1))
+            with self.assertRaises(su.Fail) as cm:
+                su.load_manifest(path)
+            self.assertIn("exceeds", str(cm.exception))
+
 
 class BcbTests(unittest.TestCase):
     def test_pack_unpack_roundtrip(self):
@@ -494,6 +512,18 @@ class KeyringSchemaTests(unittest.TestCase):
         kr = self.kr(self.rec()); kr["keys"][0]["key_id"] = "0" * 64
         self.assertBad(kr, "key_id does not equal")
 
+    def test_pubkey_must_be_canonical_base64(self):
+        rec = self.rec()
+        value = rec["pubkey"]
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        idx = alphabet.index(value[-2])
+        step = 1 if idx % 4 < 3 else -1
+        noncanonical = value[:-2] + alphabet[idx + step] + value[-1]
+        self.assertEqual(base64.b64decode(noncanonical, validate=True),
+                         base64.b64decode(value, validate=True))
+        rec["pubkey"] = noncanonical
+        self.assertBad(self.kr(rec), "canonical base64")
+
     def test_bad_json_file(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "k.json")
@@ -522,6 +552,74 @@ class KeyringSchemaTests(unittest.TestCase):
                         su.load_keyring(path)
                     self.assertIn("not valid JSON", str(cm.exception))
                     self.assertIn(frag, str(cm.exception))
+
+
+class AtomicWriteTests(unittest.TestCase):
+    @staticmethod
+    def rb(path):
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def test_failed_replace_preserves_target_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.bin")
+            with open(path, "wb") as fh:
+                fh.write(b"old")
+            real_replace = su.os.replace
+
+            def refuse(src, dst):
+                raise OSError("simulated rename failure")
+
+            su.os.replace = refuse
+            try:
+                with self.assertRaises(OSError):
+                    su.atomic_write_bytes(path, b"new")
+            finally:
+                su.os.replace = real_replace
+            self.assertEqual(self.rb(path), b"old")
+            self.assertEqual(os.listdir(d), ["out.bin"])
+            su.atomic_write_bytes(path, b"new")
+            self.assertEqual(self.rb(path), b"new")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+            self.assertEqual(os.listdir(d), ["out.bin"])
+
+    def test_legacy_new_symlink_cannot_redirect_bcb_or_keyring(self):
+        with tempfile.TemporaryDirectory() as d:
+            cases = [
+                ("bcb.bin", lambda p: su.bcb_write(
+                    p, bcb(active=0, slota=slot(su.ST_GOOD)))),
+                ("kr.json", lambda p: su.write_keyring(
+                    p, {"schema": su.KEYRING_SCHEMA, "product": su.PRODUCT,
+                        "keys": [KeyringSchemaTests.rec(7)]})),
+            ]
+            for i, (name, writer) in enumerate(cases):
+                sub = os.path.join(d, str(i))
+                os.makedirs(sub)
+                victim = os.path.join(sub, "victim")
+                with open(victim, "wb") as fh:
+                    fh.write(b"safe")
+                target = os.path.join(sub, name)
+                legacy = target + ".new"
+                os.symlink(victim, legacy)
+                writer(target)
+                self.assertEqual(self.rb(victim), b"safe")
+                self.assertTrue(os.path.islink(legacy))
+                self.assertFalse(os.path.islink(target))
+                self.assertEqual(sorted(os.listdir(sub)),
+                                 sorted(["victim", name, name + ".new"]))
+
+    def test_output_symlink_is_replaced_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            victim = os.path.join(d, "victim")
+            with open(victim, "wb") as fh:
+                fh.write(b"safe")
+            out = os.path.join(d, "out.json")
+            os.symlink(victim, out)
+            su.atomic_write_bytes(out, b"new")
+            self.assertEqual(self.rb(victim), b"safe")
+            self.assertFalse(os.path.islink(out))
+            self.assertEqual(self.rb(out), b"new")
+            self.assertEqual(os.listdir(d), ["out.json", "victim"])
 
 
 @unittest.skipUnless(OPENSSL, "openssl not available")
@@ -1506,6 +1604,131 @@ class AbOtaJsonHardeningTests(unittest.TestCase):
         self.assertEqual(p.stdout, "")
         self.assertEqual(json.loads(p.stderr)["error_type"], "Fail")
         self.assertFalse(os.path.exists(nope))
+
+    def test_atomic_writes_and_output_collision_guards(self):
+        d = self.d
+        img_copy = os.path.join(d, "imgcopy.hdv")
+        shutil.copyfile(self.img, img_copy)
+        img_before = self.read_file(img_copy)
+        p = self.run_tool("pack", "--image", img_copy, "--slot", "B",
+                          "--commit", "2" * 40, "--source-date-epoch",
+                          "1766100000", "--rollback-index", "2",
+                          "--signing-key", self.rel, "--out", img_copy,
+                          "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn("Traceback", p.stderr)
+        err = json.loads(p.stderr)
+        self.assertEqual(err["error_type"], "Fail")
+        self.assertIn("refusing to overwrite input image", err["error"])
+        self.assertEqual(self.read_file(img_copy), img_before)
+
+        key_copy = os.path.join(d, "keycopy.pem")
+        shutil.copyfile(self.rel, key_copy)
+        key_before = self.read_file(key_copy)
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "2" * 40, "--source-date-epoch",
+                          "1766100000", "--rollback-index", "2",
+                          "--signing-key", key_copy, "--out", key_copy,
+                          "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("refusing to overwrite input signing key",
+                      json.loads(p.stderr)["error"])
+        self.assertEqual(self.read_file(key_copy), key_before)
+
+        kr = os.path.join(d, "collision-kr.json")
+        p = self.run_tool("keyring-init", "--pubkey", self.rel_pub,
+                          "--out", kr)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        kr_copy = os.path.join(d, "krcopy.json")
+        shutil.copyfile(kr, kr_copy)
+        kr_before = self.read_file(kr_copy)
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "2" * 40, "--source-date-epoch",
+                          "1766100000", "--rollback-index", "2",
+                          "--signing-key", self.rel, "--keyring", kr_copy,
+                          "--out", kr_copy, "--json")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("refusing to overwrite input keyring",
+                      json.loads(p.stderr)["error"])
+        self.assertEqual(self.read_file(kr_copy), kr_before)
+
+        same_key = os.path.join(d, "same-key.pem")
+        p = self.run_tool("keygen", "--out-key", same_key,
+                          "--out-pub", same_key)
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertFalse(os.path.exists(same_key))
+
+        pub_copy = os.path.join(d, "pubcopy.pub")
+        shutil.copyfile(self.rel_pub, pub_copy)
+        pub_before = self.read_file(pub_copy)
+        p = self.run_tool("keyring-init", "--pubkey", pub_copy,
+                          "--out", pub_copy)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("refusing to overwrite input public key", p.stderr)
+        self.assertEqual(self.read_file(pub_copy), pub_before)
+
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "2" * 40, "--source-date-epoch",
+                          "1766100000", "--rollback-index", "2",
+                          "--signing-key", self.rel, "--out", "")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("--out", p.stderr)
+
+        victim = os.path.join(d, "victim.txt")
+        with open(victim, "wb") as fh:
+            fh.write(b"safe")
+        bcb_target = os.path.join(d, "atomic.bin")
+        os.symlink(victim, bcb_target + ".new")
+        p = self.run_tool("bcb-init", "--out", bcb_target, "--active", "A")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.read_file(victim), b"safe")
+        self.assertTrue(os.path.islink(bcb_target + ".new"))
+        self.assertFalse(os.path.islink(bcb_target))
+        self.assertEqual(self.read_file_bcb(bcb_target)["active"], 0)
+
+        kr_target = os.path.join(d, "atomic.json")
+        os.symlink(victim, kr_target + ".new")
+        p = self.run_tool("keyring-init", "--pubkey", self.rel_pub,
+                          "--out", kr_target)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.read_file(victim), b"safe")
+        self.assertTrue(os.path.islink(kr_target + ".new"))
+        self.assertFalse(os.path.islink(kr_target))
+        self.assertEqual(su.load_keyring(kr_target)["keys"][0]["status"],
+                         "active")
+
+        victim2 = os.path.join(d, "victim2.txt")
+        with open(victim2, "wb") as fh:
+            fh.write(b"safe2")
+        out_link = os.path.join(d, "outlink.json")
+        os.symlink(victim2, out_link)
+        p = self.run_tool("pack", "--image", self.img, "--slot", "B",
+                          "--commit", "2" * 40, "--source-date-epoch",
+                          "1766100000", "--rollback-index", "2",
+                          "--signing-key", self.rel, "--out", out_link,
+                          "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.read_file(victim2), b"safe2")
+        self.assertFalse(os.path.islink(out_link))
+        self.assertEqual(su.load_manifest(out_link)["target"]["slot"], "B")
+
+        victim_key = os.path.join(d, "victim-key.txt")
+        with open(victim_key, "wb") as fh:
+            fh.write(b"safe-key")
+        key_link = os.path.join(d, "keylink.pem")
+        os.symlink(victim_key, key_link)
+        pub_out = os.path.join(d, "newpub.pub")
+        p = self.run_tool("keygen", "--out-key", key_link, "--out-pub",
+                          pub_out, "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.read_file(victim_key), b"safe-key")
+        self.assertFalse(os.path.islink(key_link))
+        self.assertEqual(os.stat(key_link).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(pub_out).st_mode & 0o777, 0o644)
+        self.assertEqual(json.loads(p.stdout)["key_id"], su.key_id(pub_out))
+        self.assertEqual([n for n in os.listdir(d) if n.endswith(".tmp")], [])
 
 
 if __name__ == "__main__":

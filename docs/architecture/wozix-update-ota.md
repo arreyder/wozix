@@ -170,7 +170,11 @@ pack/verify results for both manifest/1 and delegated manifest/2 (including
 empty stdout on refusals). A2-2398 adds strict type/anchor/signature-length
 schema guards, duplicate/non-finite JSON rejection, malformed OpenSSL
 key-file clean failures, and empty `--signing-key`/`--version`/`--bcb`
-guards. It is wired into both `scripts/test-host-scripts.sh` and
-`scripts/test-trunk-ci.sh --host-only`.
+guards. A2-2484 adds canonical-base64 signature validation, a 1 MiB
+manifest read bound, atomic/symlink-safe manifest output, refusal to
+overwrite the source image/signing key/keyring with `--out`, and `diff`
+verification of supplied `--old-image`/`--new-image` against each
+manifest's whole-image and per-chunk SHA-256 digests. It is wired into both
+`scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
 `wozix-ota-bridge.py` remains the explicit manifest/1 → slot-package
 conversion tool ([wozix-ota-bridge.md](wozix-ota-bridge.md)).

@@ -41,7 +41,9 @@ recommended for release verification.
 Verify is fail-closed: strict closed-schema JSON (duplicate keys and
 unknown keys refused), key/algorithm/key_id match, signature, requested
 slot binding, image regular-file/byte-length/SHA-256.  Missing,
-truncated, oversized or bit-flipped images fail.  No card, serial
+truncated, oversized or bit-flipped images fail.  Create refuses an
+``--out`` path that aliases the image or key input and writes manifests
+atomically (A2-2484).  No card, serial
 device, emulator, Docker or network access.  Exit: 0 ok, 1 refused /
 verification failed, 2 usage.
 """
@@ -370,6 +372,17 @@ def _verify_image(path, image_manifest):
     return actual
 
 
+def _same_path(a, b):
+    if not a or not b:
+        return False
+    try:
+        if os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return os.path.realpath(os.path.abspath(a)) == os.path.realpath(os.path.abspath(b))
+
+
 def _write_manifest(path, data):
     """Write canonical manifest bytes atomically to path (no partial file)."""
     directory = os.path.dirname(os.path.abspath(path)) or "."
@@ -408,6 +421,14 @@ def cmd_create(args):
     image_name = check_image_name(
         args.image_name if args.image_name is not None
         else os.path.basename(args.image))
+    if args.out is not None:
+        if not args.out:
+            raise Fail("--out must be a non-empty path")
+        for label, path in (("image", args.image),
+                            ("HMAC key", args.hmac_key_file),
+                            ("Ed25519 private key", args.ed25519_private_key)):
+            if _same_path(args.out, path):
+                raise Fail("refusing to overwrite input %s with --out: %s" % (label, path))
     if args.hmac_key_file is not None:
         alg = DEFAULT_HMAC_ALG
         key = _read_hmac_key(args.hmac_key_file)

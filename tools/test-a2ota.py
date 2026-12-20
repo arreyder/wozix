@@ -516,6 +516,42 @@ class CreateValidationTests(Base):
             with self.subTest(usage=args):
                 self.assertEqual(self.run_tool(*args).returncode, 2)
 
+    def test_create_output_collision_and_atomic_symlink_guards(self):
+        img_copy = self.dir / "image-copy.bin"
+        img_copy.write_bytes(self.payload)
+        proc = self.create_hmac(image=img_copy, out=img_copy)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"Traceback", proc.stderr)
+        self.assertIn(b"refusing to overwrite input image", proc.stderr)
+        self.assertEqual(img_copy.read_bytes(), self.payload)
+
+        key_copy = self.dir / "hmac-copy.key"
+        key_copy.write_bytes(self.hmac_key)
+        proc = self.create_hmac(key=key_copy, out=key_copy)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"Traceback", proc.stderr)
+        self.assertIn(b"refusing to overwrite input HMAC key", proc.stderr)
+        self.assertEqual(key_copy.read_bytes(), self.hmac_key)
+
+        proc = self.create_hmac(out="")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, b"")
+        self.assertIn(b"--out must be a non-empty path", proc.stderr)
+
+        victim = self.dir / "victim.txt"
+        victim.write_text("safe", encoding="ascii")
+        link = self.dir / "out-link.json"
+        os.symlink(victim, link)
+        proc = self.create_hmac(out=link)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertEqual(victim.read_text(encoding="ascii"), "safe")
+        self.assertFalse(os.path.islink(link))
+        self.assertEqual(json.loads(link.read_text(encoding="ascii"))["schema"],
+                         SCHEMA)
+        self.assertEqual(list(self.dir.glob(".a2ota-manifest.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -228,6 +228,52 @@ class PureHostUnitTests(unittest.TestCase):
                     wu.validate_manifest(m)
                 self.assertIn(frag, str(cm.exception))
 
+    def test_signature_value_must_be_canonical_base64(self):
+        m = valid_v1()
+        value = m["signature"]["value"]
+        noncanonical = value[:-3] + "B=="
+        self.assertEqual(base64.b64decode(noncanonical, validate=True),
+                         base64.b64decode(value, validate=True))
+        m["signature"]["value"] = noncanonical
+        with self.assertRaises(wu.Fail) as cm:
+            wu.validate_manifest(m)
+        self.assertIn("canonical base64", str(cm.exception))
+
+    def test_atomic_write_helper_and_size_bounds(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2484-atomic-") as d:
+            path = os.path.join(d, "out.json")
+            wu._atomic_write_bytes(path, b"one")
+            self.assertEqual(read_bytes(path), b"one")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+            victim = os.path.join(d, "victim")
+            with open(victim, "wb") as fh:
+                fh.write(b"safe")
+            link = os.path.join(d, "link.json")
+            os.symlink(victim, link)
+            wu._atomic_write_bytes(link, b"two")
+            self.assertEqual(read_bytes(victim), b"safe")
+            self.assertFalse(os.path.islink(link))
+            self.assertEqual(read_bytes(link), b"two")
+            real_replace = wu.os.replace
+
+            def refuse(src, dst):
+                raise OSError("simulated rename failure")
+
+            wu.os.replace = refuse
+            try:
+                with self.assertRaises(OSError):
+                    wu._atomic_write_bytes(path, b"three")
+            finally:
+                wu.os.replace = real_replace
+            self.assertEqual(read_bytes(path), b"one")
+            self.assertEqual([n for n in os.listdir(d) if n.endswith(".tmp")], [])
+            huge = os.path.join(d, "huge.json")
+            with open(huge, "wb") as fh:
+                fh.write(b" " * (wu.MAX_MANIFEST_BYTES + 1))
+            with self.assertRaises(wu.Fail) as cm:
+                wu._load_json_manifest(huge)
+            self.assertIn("exceeds", str(cm.exception))
+
     def test_load_manifest_rejects_duplicate_and_nonfinite_json(self):
         raw = wu.canonical(valid_v1()).decode("ascii")
         cases = [
@@ -477,6 +523,62 @@ class ManifestV1CliTests(AssetTestCase):
                      "--pubkey", self.rel_pub, "--slot", "B"])
             self.assertEqual(r.returncode, 1)
             self.assertIn("not slot-bound", r.stderr)
+
+    def test_pack_output_safety_and_diff_image_verification(self):
+        with tempfile.TemporaryDirectory(prefix="a2-2484-out-") as d:
+            img_copy = os.path.join(d, "img.hdv")
+            shutil.copyfile(self.img, img_copy)
+            img_before = read_bytes(img_copy)
+            base = ["pack", "--image", img_copy, "--commit", COMMIT,
+                    "--source-date-epoch", EPOCH]
+            r = run(base + ["--signing-key", self.rel, "--out", img_copy])
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("refusing to overwrite input image", r.stderr)
+            self.assertEqual(read_bytes(img_copy), img_before)
+
+            key_copy = os.path.join(d, "key.pem")
+            shutil.copyfile(self.rel, key_copy)
+            key_before = read_bytes(key_copy)
+            r = run(base + ["--signing-key", key_copy, "--out", key_copy])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("refusing to overwrite input signing key", r.stderr)
+            self.assertEqual(read_bytes(key_copy), key_before)
+
+            r = run(base + ["--signing-key", self.rel, "--out", ""])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("--out", r.stderr)
+
+            victim = os.path.join(d, "victim.txt")
+            with open(victim, "wb") as fh:
+                fh.write(b"safe")
+            link = os.path.join(d, "out-link.json")
+            os.symlink(victim, link)
+            r = run(base + ["--signing-key", self.rel, "--out", link])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(read_bytes(victim), b"safe")
+            self.assertFalse(os.path.islink(link))
+            self.assertEqual(read_json(link)["schema"], SCHEMA1)
+            self.assertEqual([n for n in os.listdir(d) if n.endswith(".tmp")], [])
+
+            m1, m2 = os.path.join(d, "m1.json"), os.path.join(d, "m2.json")
+            self.assertEqual(self.pack1(m1, key=self.rel).returncode, 0)
+            self.assertEqual(self.pack1(m2, image=self.img2, key=self.rel).returncode, 0)
+            r = run(["diff", "--old", m1, "--new", m2,
+                     "--old-image", self.img2, "--new-image", self.img2, "--json"])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("old image whole-image SHA-256 mismatch", r.stderr)
+
+            doc = read_json(m1)
+            doc["chunks"][3]["sha256"] = "0" * 64
+            doc.pop("signature", None)
+            chunkbad = os.path.join(d, "chunkbad.json")
+            with open(chunkbad, "wb") as fh:
+                fh.write(wu.canonical(doc) + b"\n")
+            r = run(["diff", "--old", chunkbad, "--new", m2,
+                     "--old-image", self.img, "--new-image", self.img2, "--json"])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("old image chunk 3 SHA-256 mismatch", r.stderr)
 
 
 class SignedABCliTests(AssetTestCase):

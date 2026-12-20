@@ -40,6 +40,11 @@ JSON views; the other commands emit one compact canonical
 ``--out`` so the manifest file and the JSON result do not collide on stdout).
 Exit: 0 ok, 1 refused / verification failed, 2 usage.  With ``--json`` a
 refusal emits ``{"error","error_type"}`` on stderr (stdout stays empty).
+A2-2484: manifest/BCB/keyring writes are atomic (unique temp + fsync +
+replace, never following legacy ``.new`` symlinks); pack/keygen/
+keyring-init refuse same-path input/output collisions; schema validation
+requires canonical base64 signature/pubkey values and bounds manifest and
+keyring reads.
 """
 import argparse
 import base64
@@ -78,6 +83,8 @@ KEYRING_TOP_KEYS = {"schema", "product", "keys"}
 KEYRING_KEY_KEYS = {"key_id", "pubkey", "status"}
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 ED25519_SPKI_LEN = len(ED25519_SPKI_PREFIX) + 32
+MAX_MANIFEST_BYTES = 1 << 20
+MAX_KEYRING_BYTES = 1 << 20
 
 # --- Boot Control Block (512 bytes, little-endian) ---------------------------
 BCB_MAGIC = b"WZBC"
@@ -116,6 +123,59 @@ def _load_json_ascii(raw):
 
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def same_path(a, b):
+    """True when *a* and *b* name the same existing file or path target."""
+    if not a or not b:
+        return False
+    try:
+        if os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return os.path.realpath(os.path.abspath(a)) == os.path.realpath(os.path.abspath(b))
+
+
+def atomic_write_bytes(path, data, mode=0o644):
+    """Atomically replace *path* with *data*; never follow an output symlink.
+
+    A unique temp file in the destination directory is fsynced and renamed
+    over *path*, then the directory is fsynced. On failure the old target is
+    untouched and the temp file is removed. Pre-existing ``<path>.new``
+    entries are irrelevant (and may be symlinks) because mkstemp chooses a
+    fresh name.
+    """
+    if not isinstance(path, str) or not path:
+        raise Fail("output path must be a non-empty string")
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    base = os.path.basename(path) or "output"
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="." + base + ".", suffix=".tmp",
+                                   dir=directory)
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        dfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def emit_json(obj):
@@ -281,11 +341,15 @@ def validate_schema(m):
         raise Fail("signature.value must be base64 Ed25519 signature")
     if len(raw_sig) != 64:
         raise Fail("signature.value must decode to 64 bytes")
+    if base64.b64encode(raw_sig).decode("ascii") != sig["value"]:
+        raise Fail("signature.value must be canonical base64")
 
 
 def load_manifest(path):
     with open(path, "rb") as fh:
-        raw = fh.read()
+        raw = fh.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise Fail("manifest exceeds %d bytes" % MAX_MANIFEST_BYTES)
     try:
         m = _load_json_ascii(raw)
     except (UnicodeDecodeError, ValueError) as exc:
@@ -332,6 +396,8 @@ def validate_keyring(kr):
             raise Fail("%s.pubkey is not valid base64" % where)
         if len(der) != ED25519_SPKI_LEN or not der.startswith(ED25519_SPKI_PREFIX):
             raise Fail("%s.pubkey is not an Ed25519 SPKI key" % where)
+        if base64.b64encode(der).decode("ascii") != rec["pubkey"]:
+            raise Fail("%s.pubkey must be canonical base64" % where)
         if hashlib.sha256(der).hexdigest() != kid:
             raise Fail("%s.key_id does not equal sha256(pubkey DER)" % where)
         seen.add(kid)
@@ -339,7 +405,9 @@ def validate_keyring(kr):
 
 def load_keyring(path):
     with open(path, "rb") as fh:
-        raw = fh.read()
+        raw = fh.read(MAX_KEYRING_BYTES + 1)
+    if len(raw) > MAX_KEYRING_BYTES:
+        raise Fail("keyring exceeds %d bytes" % MAX_KEYRING_BYTES)
     try:
         kr = _load_json_ascii(raw)
     except (UnicodeDecodeError, ValueError) as exc:
@@ -352,10 +420,7 @@ def write_keyring(path, kr):
     out = {"schema": KEYRING_SCHEMA, "product": PRODUCT,
            "keys": sorted(kr["keys"], key=lambda r: r["key_id"])}
     validate_keyring(out)
-    tmp = path + ".new"
-    with open(tmp, "wb") as fh:
-        fh.write(canonical(out) + b"\n")
-    os.replace(tmp, path)
+    atomic_write_bytes(path, canonical(out) + b"\n")
 
 
 def keyring_find(kr, kid):
@@ -467,10 +532,8 @@ def bcb_read(p):
 
 
 def bcb_write(p, b):
-    tmp = p + ".new"
-    with open(tmp, "wb") as fh:
-        fh.write(bcb_pack(b))
-    os.replace(tmp, p)  # single 512-byte block write on the guest
+    # Single 512-byte block replacement on the guest; symlink-safe on host.
+    atomic_write_bytes(p, bcb_pack(b))
 
 
 def bcb_view(b):
@@ -544,11 +607,25 @@ def boot_select(b):
 # --- commands -----------------------------------------------------------------
 
 def cmd_keygen(a):
-    p = _ossl(["genpkey", "-algorithm", "ed25519", "-out", a.out_key])
-    q = _ossl(["pkey", "-in", a.out_key, "-pubout", "-out", a.out_pub])
-    if p.returncode or q.returncode:
-        raise Fail("keygen failed")
-    kid = key_id(a.out_pub)
+    if not a.out_key or not a.out_pub:
+        raise Fail("key output paths must be non-empty")
+    if same_path(a.out_key, a.out_pub):
+        raise Fail("refusing to use the same path for --out-key and --out-pub")
+    with tempfile.TemporaryDirectory(prefix="wzsu.keygen.") as d:
+        tmp_key = os.path.join(d, "key.pem")
+        tmp_pub = os.path.join(d, "pub.pem")
+        p = _ossl(["genpkey", "-algorithm", "ed25519", "-out", tmp_key])
+        q = _ossl(["pkey", "-in", tmp_key, "-pubout", "-out", tmp_pub])
+        if p.returncode or q.returncode:
+            raise Fail("keygen failed: %s"
+                       % (p.stderr or q.stderr).decode(errors="replace").strip())
+        kid = key_id(tmp_pub)
+        with open(tmp_key, "rb") as fh:
+            key_bytes = fh.read()
+        with open(tmp_pub, "rb") as fh:
+            pub_bytes = fh.read()
+    atomic_write_bytes(a.out_key, key_bytes, mode=0o600)
+    atomic_write_bytes(a.out_pub, pub_bytes, mode=0o644)
     if a.json:
         emit_json(result("keygen", key_id=kid, out_key=a.out_key, out_pub=a.out_pub))
     else:
@@ -573,6 +650,13 @@ def cmd_pack(a):
         raise Fail("--signing-key must be a non-empty path")
     if a.keyring is not None and not a.keyring:
         raise Fail("--keyring must be a non-empty path")
+    if a.out is not None:
+        if not a.out:
+            raise Fail("--out must be a non-empty path")
+        for label, path in (("image", a.image), ("signing key", a.signing_key),
+                            ("keyring", a.keyring)):
+            if same_path(a.out, path):
+                raise Fail("refusing to overwrite input %s with --out: %s" % (label, path))
     kid = private_key_id(a.signing_key)
     if a.keyring is not None:
         kr = load_keyring(a.keyring)
@@ -594,9 +678,8 @@ def cmd_pack(a):
     m["signature"] = {"alg": "ed25519", "key_id": kid, "value": base64.b64encode(sig).decode()}
     validate_schema(m)
     data = canonical(m) + b"\n"
-    if a.out:
-        with open(a.out, "wb") as fh:
-            fh.write(data)
+    if a.out is not None:
+        atomic_write_bytes(a.out, data)
     else:
         sys.stdout.buffer.write(data)
     if a.json:
@@ -636,6 +719,8 @@ def _dry_run_result(command, dry_run, **fields):
 
 
 def cmd_bcb_init(a):
+    if not a.out:
+        raise Fail("--out must be a non-empty path")
     act = SLOTS.index(check_slot(a.active))
     slots = [{"state": ST_EMPTY, "tries": 0, "rbi": 0, "sha256": "00" * 32} for _ in SLOTS]
     slots[act] = {"state": ST_GOOD, "tries": 0, "rbi": 0, "sha256": "00" * 32}
@@ -695,10 +780,10 @@ def cmd_bcb_boot(a):
     validate_bcb_metadata(b)
     i = boot_select(b)
     validate_bcb_metadata(b)
-    if not a.dry_run:
-        bcb_write(a.bcb, b)
     if i is None:
         raise Fail("no bootable slot")
+    if not a.dry_run:
+        bcb_write(a.bcb, b)
     if a.json:
         emit_json(_dry_run_result("bcb-boot", a.dry_run, slot=SLOTS[i],
                                   bcb=a.bcb, bcb_view=bcb_view(b)))
@@ -733,6 +818,10 @@ def cmd_bcb_commit(a):
 
 
 def cmd_keyring_init(a):
+    if not a.out:
+        raise Fail("--out must be a non-empty path")
+    if same_path(a.out, a.pubkey):
+        raise Fail("refusing to overwrite input public key with keyring --out")
     rec = key_record_from_file(a.pubkey, "active")
     write_keyring(a.out, {"schema": KEYRING_SCHEMA, "product": PRODUCT, "keys": [rec]})
     if a.json:
