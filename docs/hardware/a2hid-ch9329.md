@@ -62,6 +62,13 @@ option order per group (`--mouse-move`, `--mouse-abs`, `--mouse-click`,
 codes: 0 sent, 1 refused, 2 usage, 3 device/reply failure (including a
 device that cannot be opened).
 
+Report decoders invert the builders for captured frames:
+`decode_hid_report`, `decode_mouse_rel_report`, and
+`decode_mouse_abs_report` strictly validate length, report id, button
+bits, the keyboard reserved byte, and the absolute 0..4095 range, and
+`decode_frames` splits a buffer of concatenated frames. Mouse-pair
+CLI arguments accept only plain signed decimal integers.
+
 Pure-host tests need no hardware: `python3 -B tools/test-a2hid.py` uses
 the built-in `MockSerialTransport` (queue raw replies or synthesize
 CH9329 acknowledgements, inject write/close failures) plus a PTY loopback

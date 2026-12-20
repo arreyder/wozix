@@ -239,12 +239,89 @@ def mouse_click_frames(button="left"):
     return [mouse_rel_frame(code, 0, 0, 0), mouse_rel_frame(0, 0, 0, 0)]
 
 
+def _signed_byte(value):
+    return value - 256 if value >= 128 else value
+
+
+def decode_hid_report(data):
+    """(modifier, keys) for one 8-byte boot-keyboard report, else FrameError.
+
+    Trailing zero key slots are trimmed; interior zeros are preserved.
+    The reserved byte must be zero, as produced by ``hid_report``.
+    """
+    data = bytes(data)
+    if len(data) != 8:
+        raise FrameError(f"keyboard report needs 8 bytes, got {len(data)}")
+    if data[1] != 0:
+        raise FrameError(f"keyboard report reserved byte nonzero: 0x{data[1]:02x}")
+    keys = tuple(data[2:])
+    while keys and keys[-1] == 0:
+        keys = keys[:-1]
+    return data[0], keys
+
+
+def decode_mouse_rel_report(data):
+    """(buttons, dx, dy, wheel) for one 5-byte relative mouse report."""
+    data = bytes(data)
+    if len(data) != MOUSE_REL_DATA_LEN:
+        raise FrameError(
+            f"relative mouse report needs {MOUSE_REL_DATA_LEN} bytes, got {len(data)}")
+    if data[0] != MOUSE_REL_REPORT_ID:
+        raise FrameError(f"relative mouse report id 0x{data[0]:02x} != 0x{MOUSE_REL_REPORT_ID:02x}")
+    if data[1] & ~0x07:
+        raise FrameError(f"relative mouse buttons out of range: 0x{data[1]:02x}")
+    return data[1], _signed_byte(data[2]), _signed_byte(data[3]), _signed_byte(data[4])
+
+
+def decode_mouse_abs_report(data):
+    """(buttons, x, y, wheel) for one 7-byte absolute mouse report."""
+    data = bytes(data)
+    if len(data) != MOUSE_ABS_DATA_LEN:
+        raise FrameError(
+            f"absolute mouse report needs {MOUSE_ABS_DATA_LEN} bytes, got {len(data)}")
+    if data[0] != MOUSE_ABS_REPORT_ID:
+        raise FrameError(f"absolute mouse report id 0x{data[0]:02x} != 0x{MOUSE_ABS_REPORT_ID:02x}")
+    if data[1] & ~0x07:
+        raise FrameError(f"absolute mouse buttons out of range: 0x{data[1]:02x}")
+    x = data[2] | (data[3] << 8)
+    y = data[4] | (data[5] << 8)
+    for value, name in ((x, "x"), (y, "y")):
+        if value > MOUSE_ABS_MAX:
+            raise FrameError(f"absolute mouse {name} {value} exceeds {MOUSE_ABS_MAX}")
+    return data[1], x, y, _signed_byte(data[6])
+
+
+def decode_frames(buf):
+    """[(addr, cmd, data)] for a buffer of concatenated whole frames.
+
+    Strict: trailing bytes that do not form a complete frame are an error.
+    """
+    buf = bytes(buf)
+    frames = []
+    offset = 0
+    while offset < len(buf):
+        if len(buf) - offset < 6:
+            raise FrameError(f"trailing {len(buf) - offset} bytes at offset {offset}")
+        length = buf[offset + 4]
+        total = length + 6
+        if length > MAX_DATA:
+            raise FrameError(f"length byte {length} exceeds max {MAX_DATA} at offset {offset}")
+        chunk = buf[offset:offset + total]
+        if len(chunk) < total:
+            raise FrameError(f"truncated frame at offset {offset}")
+        frames.append(decode_packet(chunk))
+        offset += total
+    return frames
+
+
 def is_reset_combo(modifier, keys):
     return modifier == RESET_COMBO[0] and KEY_RESET in keys
 
 
 def char_to_events(ch):
     """One character -> [(modifier, keycode)]."""
+    if not isinstance(ch, str) or len(ch) != 1:
+        raise ValueError(f"expected a single character: {ch!r}")
     o = ord(ch)
     if ch in "\r\n":
         return [(0, KEY_ENTER)]
@@ -527,10 +604,14 @@ def _parse_pair(spec, name):
     parts = spec.split(",")
     if len(parts) != 2:
         raise ValueError(f"{name} expects two comma-separated integers: {spec!r}")
-    try:
-        return int(parts[0], 10), int(parts[1], 10)
-    except ValueError as exc:
-        raise ValueError(f"{name} expects two integers: {spec!r}") from exc
+    values = []
+    for part in parts:
+        text = part.strip()
+        digits = text[1:] if text[:1] in "+-" else text
+        if not digits or not digits.isascii() or not digits.isdigit():
+            raise ValueError(f"{name} expects two integers: {spec!r}")
+        values.append(int(text, 10))
+    return values[0], values[1]
 
 
 def main(argv=None):

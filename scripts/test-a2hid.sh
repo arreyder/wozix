@@ -35,6 +35,12 @@ check("decode rejects wrong address", ok)
 check("mouse rel report", m.mouse_rel_report(1, 10, -5, 1) == bytes([1,1,10,0xFB,1]))
 check("mouse abs report", m.mouse_abs_report(2, 0x123, 0x0ABC, -1) == bytes([2,2,0x23,1,0xBC,10,0xFF]))
 check("mouse click frames", len(m.mouse_click_frames("left")) == 2)
+check("decode hid report", m.decode_hid_report(m.hid_report(2,(0x04,))) == (2,(0x04,)))
+check("decode mouse rel", m.decode_mouse_rel_report(m.mouse_rel_report(1,10,-5,1)) == (1,10,-5,1))
+check("decode mouse abs", m.decode_mouse_abs_report(m.mouse_abs_report(2,0x123,0xABC,-1)) == (2,0x123,0xABC,-1))
+check("decode_frames concat", m.decode_frames(f + f) == [m.decode_packet(f)]*2)
+try: m.decode_mouse_abs_report(bytes([2,0,0,0x10,0,0,0])); check("decode mouse abs rejects 4096", False)
+except m.FrameError: check("decode mouse abs rejects 4096", True)
 
 # HID report shape
 check("report 8 bytes", len(m.hid_report(3,(1,2))) == 8 and m.hid_report(3,(1,2))[2:] == bytes([1,2,0,0,0,0]))

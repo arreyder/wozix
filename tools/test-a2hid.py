@@ -200,6 +200,70 @@ class MouseTest(unittest.TestCase):
             self.assertEqual(m.decode_frame(frames[1])[1], bytes([1, 0, 0, 0, 0]))
 
 
+class ReportDecodeTest(unittest.TestCase):
+    def test_hid_report_roundtrip(self):
+        self.assertEqual(m.decode_hid_report(m.hid_report()), (0, ()))
+        self.assertEqual(m.decode_hid_report(m.hid_report(3, (1, 2))), (3, (1, 2)))
+        self.assertEqual(m.decode_hid_report(m.hid_report(0, (4, 0, 5))), (0, (4, 0, 5)))
+        for code in range(0x20, 0x7F):
+            for modifier, key in m.char_to_events(chr(code)):
+                self.assertEqual(
+                    m.decode_hid_report(m.hid_report(modifier, (key,))),
+                    (modifier, (key,)), repr(chr(code)))
+
+    def test_hid_report_decode_rejects(self):
+        for bad in [b"", bytes(7), bytes(9),
+                    bytes([0, 1, 4, 0, 0, 0, 0, 0])]:  # nonzero reserved byte
+            with self.assertRaises(m.FrameError, msg=bad.hex()):
+                m.decode_hid_report(bad)
+
+    def test_mouse_report_roundtrip(self):
+        for args in [(0, 0, 0, 0), (7, 127, -128, -1), (1, -128, 127, 1)]:
+            self.assertEqual(m.decode_mouse_rel_report(m.mouse_rel_report(*args)), args)
+        for args in [(0, 0, 0, 0), (7, 4095, 4095, -128), (2, 0x123, 0xABC, 127)]:
+            self.assertEqual(m.decode_mouse_abs_report(m.mouse_abs_report(*args)), args)
+
+    def test_mouse_report_decode_rejects(self):
+        rel_bads = [b"", bytes(4), bytes(6),
+                    bytes([2, 0, 0, 0, 0]),        # abs id in rel report
+                    bytes([1, 8, 0, 0, 0])]        # button bit outside 0x07
+        for bad in rel_bads:
+            with self.assertRaises(m.FrameError, msg=bad.hex()):
+                m.decode_mouse_rel_report(bad)
+        abs_bads = [b"", bytes(6), bytes(8),
+                    bytes([1, 0, 0, 0, 0, 0, 0]),  # rel id in abs report
+                    bytes([2, 0x08, 0, 0, 0, 0, 0]),
+                    bytes([2, 0, 0x00, 0x10, 0, 0, 0])]  # x = 4096 > 4095
+        for bad in abs_bads:
+            with self.assertRaises(m.FrameError, msg=bad.hex()):
+                m.decode_mouse_abs_report(bad)
+
+    def test_decode_frames_concatenated(self):
+        frames = [m.encode_frame(0x02, m.hid_report(0, (4,))),
+                  m.mouse_rel_frame(1, 10, -5, 1),
+                  m.encode_frame(0x01, b"", addr=0xFF)]
+        decoded = m.decode_frames(b"".join(frames))
+        self.assertEqual(decoded, [m.decode_packet(f) for f in frames])
+        self.assertEqual(m.decode_frames(b""), [])
+        for bad in [frames[0] + b"\x57", frames[0][:-1], b"\x00" * 6]:
+            with self.assertRaises(m.FrameError, msg=bad.hex()):
+                m.decode_frames(bad)
+
+
+class InputValidationTest(unittest.TestCase):
+    def test_char_to_events_rejects_non_single(self):
+        for bad in ["", "ab", 65, None, b"a"]:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.char_to_events(bad)
+
+    def test_parse_pair_strict_integers(self):
+        self.assertEqual(m._parse_pair("10,-5", "--mouse-move"), (10, -5))
+        self.assertEqual(m._parse_pair(" 10 , +5 ", "--mouse-move"), (10, 5))
+        for bad in ["1_0,2", "1.0,2", ",2", "1,", "1,2,3", "²,2"]:
+            with self.assertRaises(ValueError, msg=bad):
+                m._parse_pair(bad, "--mouse-move")
+
+
 class EventsTest(unittest.TestCase):
     def test_press_release_pairing(self):
         frames = m.events_to_frames(m.text_to_events("Ab"))
