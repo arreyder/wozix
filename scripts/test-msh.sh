@@ -3,6 +3,7 @@
 # The guest binary loads at $0800 and must end by $BE00; what is left under
 # the stack is the heap, which check-msh-alloc.py replays a parse load in.
 set -euo pipefail
+ulimit -c 0  # RLIMIT_CORE=0 (A2-2322): no core dumps from mandatory host gates
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 export PYTHONDONTWRITEBYTECODE=1

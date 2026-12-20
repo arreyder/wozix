@@ -6,6 +6,7 @@
 # build/bin/maux/* and (re)builds the three drivers into
 # build/65c02-code/drivers/ before auditing them.
 set -eu
+ulimit -c 0  # RLIMIT_CORE=0 (A2-2322): no core dumps from mandatory host gates
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . scripts/lib/stage-preflight.sh

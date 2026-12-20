@@ -9,6 +9,7 @@
 # runs every stage and prints a PASS/FAIL table before exiting non-zero if
 # any failed.
 set -euo pipefail
+ulimit -c 0  # RLIMIT_CORE=0 (A2-2322): no core dumps from mandatory host gates
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 VR="${A2_VRCPU:-$ROOT/tools/vendor/vrEmu6502/src}"

@@ -8,6 +8,7 @@
 # SKIPs when the patched maux release volume has not been built
 # (os/maux/build.sh patched).
 set -euo pipefail
+ulimit -c 0  # RLIMIT_CORE=0 (A2-2322): no core dumps from mandatory host gates
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/scripts/lib/skip-guard.sh"

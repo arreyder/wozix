@@ -31,6 +31,7 @@ GATES = [
     "scripts/test-a2boot.sh",
     "scripts/test-trunk-ci.sh",
     "scripts/test-os-dogfood.sh",
+    "scripts/test-tmp-guards-host.sh",
     "scripts/test-65c02-code.sh",
     "scripts/lib/skip-guard.sh",
     "scripts/integration-gate.sh",
@@ -129,8 +130,19 @@ def _check_core_and_tmp():
         bad += 1
         print("check-skip-not-pass: FAIL %s" % msg)
 
-    for rel in ("scripts/test-trunk-ci.sh", "scripts/test-os-dogfood.sh",
-                "scripts/test-host-scripts.sh", "scripts/integration-gate.sh"):
+    for rel in (
+        "scripts/test-trunk-ci.sh",
+        "scripts/test-os-dogfood.sh",
+        "scripts/test-host-scripts.sh",
+        "scripts/integration-gate.sh",
+        "scripts/test-direct-workstation.sh",
+        "scripts/test-direct-minix.sh",
+        "scripts/test-noinit-dirty-mem.sh",
+        "scripts/test-msh.sh",
+        "scripts/test-a2boot.sh",
+        "scripts/test-65c02-code.sh",
+        "scripts/test-tmp-guards-host.sh",
+    ):
         text = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
         if "ulimit -c 0" not in text:
             fail("%s lost RLIMIT_CORE=0 (ulimit -c 0)" % rel)
@@ -139,6 +151,8 @@ def _check_core_and_tmp():
         fail("test-trunk-ci.sh lost zero-leak TMPDIR cleanup trap")
     if "CARGO_TARGET_DIR must be outside /tmp" not in trunk:
         fail("test-trunk-ci.sh lost CARGO_TARGET_DIR /tmp guard")
+    if "run bash scripts/test-tmp-guards-host.sh" not in trunk:
+        fail("test-trunk-ci.sh lost test-tmp-guards-host.sh host-only gate (A2-2322)")
     wp = (ROOT / ".ci.yml").read_text()
     if "/tmp" in wp:
         fail(".ci.yml still uses /tmp (zero-leak /tmp guard)")
