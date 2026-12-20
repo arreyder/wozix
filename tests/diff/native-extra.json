@@ -502,7 +502,190 @@
      "text": "hello\n"
     }
    },
-   "known": "maux du reports ProDOS blocks while GNU du reports allocated KiB blocks (same known difference as du-file); C apps/maux/du.c also lacks -a (A2-2092 finding)"
+   "known": "maux du reports ProDOS blocks while GNU du reports allocated KiB blocks (same known difference as du-file); native maux du supports -s/-a/-k (A2-2306 also adds directory cases du-s-dir and du-a-dir)"
+  },
+  {
+   "name": "ls-1",
+   "args": [
+    "/bin/ls",
+    "-1"
+   ],
+   "ref_args": [
+    "gnuls",
+    "-1"
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    },
+    "BETA": {
+     "text": "bbb\n"
+    }
+   }
+  },
+  {
+   "name": "ls-d",
+   "args": [
+    "/bin/ls",
+    "-d",
+    "."
+   ],
+   "ref_args": [
+    "gnuls",
+    "-d",
+    "."
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    },
+    "BETA": {
+     "text": "bbb\n"
+    }
+   }
+  },
+  {
+   "name": "ls-l",
+   "args": [
+    "/bin/ls",
+    "-l",
+    "ALPHA"
+   ],
+   "ref_args": [
+    "gnuls",
+    "-l",
+    "ALPHA"
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    }
+   },
+   "known": "maux native ls -l prints TTT SSSSSSSS YYYY-MM-DD HH:MM NAME (ProDOS type/blocks or EOF/date columns), not GNU mode, links, owner, group, size and mtime columns"
+  },
+  {
+   "name": "ls-a",
+   "args": [
+    "/bin/ls",
+    "-a"
+   ],
+   "ref_args": [
+    "gnuls",
+    "-a"
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    },
+    "BETA": {
+     "text": "bbb\n"
+    }
+   },
+   "known": "maux native /bin/ls on maux-unix.po accepts only lC1trdFsR (ProDOS has no dot-file names): -a exits 2 with usage while GNU lists . .. ALPHA BETA; C lsx supports -a but is not staged on maux-unix.po"
+  },
+  {
+   "name": "ls-al",
+   "args": [
+    "/bin/ls",
+    "-al"
+   ],
+   "ref_args": [
+    "gnuls",
+    "-al"
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    },
+    "BETA": {
+     "text": "bbb\n"
+    }
+   },
+   "known": "maux native /bin/ls rejects -a in the -al cluster (exit 2 usage; no dot-file support) while GNU prints long format including . and ..; native -l columns also differ as in ls-l"
+  },
+  {
+   "name": "ls-R",
+   "args": [
+    "/bin/ls",
+    "-R",
+    "."
+   ],
+   "ref_args": [
+    "gnuls",
+    "-R",
+    "."
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    },
+    "BETA": {
+     "text": "bbb\n"
+    }
+   },
+   "known": "maux native ls -R prints no header for a single root directory (only descended subdirectories get NAME: headers) while GNU prints '.:'; flat difftest fixtures have no subdirectories"
+  },
+  {
+   "name": "ls-R-file",
+   "args": [
+    "/bin/ls",
+    "-R",
+    "ALPHA"
+   ],
+   "ref_args": [
+    "gnuls",
+    "-R",
+    "ALPHA"
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    }
+   }
+  },
+  {
+   "name": "du-s-dir",
+   "args": [
+    "/bin/du",
+    "-s",
+    "."
+   ],
+   "ref_args": [
+    "gnudu",
+    "-s",
+    "."
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    },
+    "BETA": {
+     "text": "bbb\n"
+    }
+   },
+   "known": "maux du -s counts ProDOS allocated 512-byte blocks (including directory/index blocks) while GNU du -s reports filesystem-allocated KiB blocks; same known class as du-file"
+  },
+  {
+   "name": "du-a-dir",
+   "args": [
+    "/bin/du",
+    "-a",
+    "."
+   ],
+   "ref_args": [
+    "gnudu",
+    "-a",
+    "."
+   ],
+   "files": {
+    "ALPHA": {
+     "text": "aaa\n"
+    },
+    "BETA": {
+     "text": "bbb\n"
+    }
+   },
+   "known": "maux du -a reports ProDOS blocks for files and directories while GNU du -a reports allocated KiB; native maux du supports -a (C apps/maux/du.c since A2-2249 also supports it)"
   }
  ]
 }
