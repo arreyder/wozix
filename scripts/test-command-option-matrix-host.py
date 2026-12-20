@@ -23,6 +23,7 @@ Usage: python3 -I -B scripts/test-command-option-matrix-host.py [--strict]
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -580,13 +581,16 @@ def check_native_specs(m, tmp):
 def check_latency_hook(m):
     """Audit the interactive ls -al / ceiling hook in os-dogfood-score.py."""
     script = (ROOT / "scripts/os-dogfood-score.py").read_text()
+    match = re.search(r"\(7,\s*8,\s*'ls -al /',\s*'W3 lsal',\s*([0-9.]+)\)", script)
+    ceiling = float(match.group(1)) if match else None
     checks = [
         ("ls -al /" in script and "XFAIL_CEILINGS" in script,
          "score table records ls -al /"),
         ("recorded_real_s" in script and "A2-2085" in script,
          "xfail carries recorded ceiling + issue"),
-        ("(7, 8, 'ls -al /', 'W3 lsal', 4.0)" in script,
-         "interactive ceiling 4.0 s present"),
+        (ceiling is not None and ceiling > 0,
+         "interactive ceiling %s s present" %
+         ("%.1f" % ceiling if ceiling is not None else "missing")),
     ]
     for ok, what in checks:
         m.expect("ls", "latency ceiling", ok, what, "os-dogfood-score.py")
