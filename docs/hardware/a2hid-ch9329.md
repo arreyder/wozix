@@ -78,13 +78,14 @@ carry exactly one status byte. Mouse-pair CLI arguments accept only plain
 signed decimal integers. `--timeout-ms` controls the reply timeout (default
 1000 ms; must be > 0).
 
-Pure-host tests need no hardware: `python3 -I -B tools/test-a2hid.py` (53
+Pure-host tests need no hardware: `python3 -I -B tools/test-a2hid.py` (63
 tests) uses the built-in `MockSerialTransport` (queue raw replies or
 synthesize CH9329 acknowledgements, inject write/close failures) plus a PTY
 loopback for `SerialTransport` and CLI timeout/negative checks;
 `tools/test-a2hid-protocol.py` (27 tests) adds independent golden-frame and
-malformed/timeout vectors. Both suites are wired into
-`scripts/test-host-scripts.sh` (A2-2164) and
-`scripts/test-trunk-ci.sh --host-only` (A2-2228/A2-2258);
+malformed/timeout vectors; `tools/test-a2hid-hardening.py` (35 tests) adds
+protocol edge, stream, type-guard, escape and JSON/PTY error-path coverage.
+All three suites are wired into `scripts/test-host-scripts.sh` (A2-2164)
+and `scripts/test-trunk-ci.sh --host-only` (A2-2228/A2-2258/A2-2323);
 `scripts/test-a2hid.sh` adds shell-level dry-run determinism and fake-port
 checks.

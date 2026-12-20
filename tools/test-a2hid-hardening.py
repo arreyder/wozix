@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Hardening tests for tools/a2hid.py (A2-2323).
+"""Hardening tests for tools/a2hid.py (A2-2323, extended A2-2371).
 
 Covers the gaps left by test-a2hid.py / test-a2hid-protocol.py:
 generic CH9329 media-command (0x03) framing, checksum and reply
 validation, the --mock CLI alias (alias of --dry-run) with --json,
-and fail-closed type/bounds handling on the public encoding API.
-No real serial devices are opened.
+fail-closed type/bounds handling on the public encoding API, and
+A2-2371 protocol/CLI edge coverage (max-length streams, expected_addr
+type guards, known-command replies, report boundaries, send_frames
+validation/retry/log/delay semantics, strict escape validation and
+JSON/PTY error paths). No real serial devices are opened.
 Run directly: ``python3 -I -B tools/test-a2hid-hardening.py``.
 """
 import json
 import os
+import pty
+import select
 import subprocess
 import sys
+import threading
 import unittest
+import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import a2hid as m  # noqa: E402
@@ -205,6 +212,463 @@ class MockCliTest(unittest.TestCase):
         r = run_cli("--json", "--mock", "--key", "ctrl-openapple-reset")
         self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
         self.assertEqual(json.loads(r.stderr)["exit_code"], 1)
+
+
+class ProtocolEdgeHardeningTest(unittest.TestCase):
+    """A2-2371: protocol edge, malformed-stream and decoder guards."""
+
+    def test_max_payload_broadcast_frame_and_stream(self):
+        payload = bytes(range(64))
+        frame = m.encode_frame(m.CMD_SEND_CUSTOM_HID_DATA, payload, addr=0xFF)
+        self.assertEqual(len(frame), 70)
+        self.assertEqual(frame[:5], b"\x57\xab\xff\x06\x40")
+        self.assertEqual(frame[5:-1], payload)
+        self.assertEqual(frame[-1], sum(frame[:-1]) & 0xFF)
+        self.assertEqual(m.decode_packet(frame), (0xFF, 0x06, payload))
+        stream = frame + m.encode_frame(m.CMD_GET_INFO, b"")
+        self.assertEqual(m.decode_frames(stream), [
+            (0xFF, 0x06, payload), (0, 0x01, b"")])
+
+    def test_decode_frames_rejects_second_frame_edge_errors(self):
+        good = m.encode_frame(m.CMD_SEND_KB_GENERAL_DATA,
+                              m.hid_report(0, (4,)))
+        for tail in (b"\x57", b"\x57\xab", b"\x57\xab\x00",
+                     bytes(4), bytes(5)):
+            with self.assertRaises(m.FrameError, msg=tail.hex()):
+                m.decode_frames(good + tail)
+        oversize = b"\x57\xab\x00\x01\x41" + bytes(64) + b"\x00"
+        with self.assertRaises(m.FrameError):
+            m.decode_frames(good + oversize)
+        truncated = good[:-1]
+        with self.assertRaises(m.FrameError):
+            m.decode_frames(good + truncated)
+        bad_checksum = bytearray(good)
+        bad_checksum[-1] ^= 0x01
+        with self.assertRaises(m.FrameError):
+            m.decode_frames(good + bytes(bad_checksum))
+
+    def test_minimal_frame_and_length_limits(self):
+        raw_get = bytes.fromhex("57ab00010003")
+        self.assertEqual(m.encode_frame(m.CMD_GET_INFO, b""), raw_get)
+        self.assertEqual(m.decode_packet(raw_get), (0, 0x01, b""))
+        with self.assertRaises(m.FrameError):
+            m.decode_packet(raw_get[:5])
+        body = b"\x57\xab\x00\x02\x41" + bytes(65)
+        frame65 = body + bytes((sum(body) & 0xFF,))
+        with self.assertRaises(m.FrameError):
+            m.decode_packet(frame65)
+        with self.assertRaises(ValueError):
+            m.encode_frame(0x02, bytes(65))
+
+    def test_expected_addr_validation_fail_closed(self):
+        kb = m.keyboard_frame(0, (4,))
+        rel = m.mouse_rel_frame(1, 1, 2, 3)
+        absf = m.mouse_abs_frame(1, 4, 5, 6)
+        checks = [
+            (m.decode_frame, kb),
+            (m.decode_report_frame, kb),
+            (m.decode_keyboard_frame, kb),
+            (m.decode_mouse_rel_frame, rel),
+            (m.decode_mouse_abs_frame, absf),
+        ]
+        for fn, raw in checks:
+            self.assertIsNotNone(fn(raw, expected_addr=0))
+        for bad in (True, False, -1, 256, 1.5, "0", []):
+            for fn, raw in checks:
+                with self.assertRaises(m.FrameError, msg=(fn.__name__, repr(bad))):
+                    fn(raw, expected_addr=bad)
+            ok = m.encode_frame(0x82, b"\x00")
+            with self.assertRaises(m.DeviceError, msg=repr(bad)):
+                m.validate_reply(ok, 0x02, expected_addr=bad)
+
+    def test_reply_validation_known_commands_and_addresses(self):
+        for cmd in (0x01, 0x02, 0x03, 0x04, 0x05, 0x06):
+            for addr in (0x00, 0x01, 0xFF):
+                ok = m.encode_frame((cmd | 0x80) & 0xFF, b"\x00", addr=addr)
+                self.assertEqual(
+                    m.validate_reply(ok, cmd, expected_addr=addr), b"\x00")
+                err = m.encode_frame((cmd | 0xC0) & 0xFF, b"\x07", addr=addr)
+                with self.assertRaisesRegex(m.DeviceError, "status 0x07"):
+                    m.validate_reply(err, cmd, expected_addr=addr)
+                with self.assertRaises(m.DeviceError):
+                    m.validate_reply(ok, cmd, expected_addr=(addr ^ 1) & 0xFF)
+        for bad in (None, "57ab0082010085", 5, []):
+            with self.assertRaises(m.DeviceError, msg=repr(bad)):
+                m.validate_reply(bad, 0x02)
+
+    def test_report_decoder_boundaries_and_frame_type_guards(self):
+        for buttons in range(8):
+            self.assertEqual(
+                m.decode_mouse_rel_report(
+                    m.mouse_rel_report(buttons, -128, 127, -128)),
+                (buttons, -128, 127, -128))
+        for buttons in (8, 0x80, 0xFF):
+            with self.assertRaises(m.FrameError):
+                m.decode_mouse_rel_report(bytes((1, buttons, 0, 0, 0)))
+            with self.assertRaises(m.FrameError):
+                m.decode_mouse_abs_report(bytes((2, buttons, 0, 0, 0, 0, 0)))
+        self.assertEqual(
+            m.decode_mouse_abs_report(m.mouse_abs_report(7, 4095, 4095, 127)),
+            (7, 4095, 4095, 127))
+        with self.assertRaises(m.FrameError):
+            m.decode_mouse_abs_report(bytes((2, 0, 0, 0, 0, 0x10, 0)))
+        keys = (4, 5, 6, 7, 8, 9)
+        self.assertEqual(m.decode_hid_report(m.hid_report(0, keys)), (0, keys))
+        self.assertEqual(
+            m.decode_hid_report(bytes((0, 0, 4, 0, 5, 0, 0, 0))),
+            (0, (4, 0, 5)))
+        raw = m.keyboard_frame(0, (4,))
+        for buf in (raw, bytearray(raw), memoryview(raw)):
+            self.assertEqual(m.decode_keyboard_frame(buf), (0, 0, (4,)))
+        for fn in (m.decode_keyboard_frame, m.decode_mouse_rel_frame,
+                   m.decode_mouse_abs_frame, m.decode_report_frame):
+            for bad in ("57ab", None, 6, []):
+                with self.assertRaises(m.FrameError,
+                                       msg=(fn.__name__, repr(bad))):
+                    fn(bad)
+
+    def test_send_frames_validation_retry_order_and_log(self):
+        class TrackedFlaky:
+            def __init__(self, fail_on_attempt=None):
+                self.written = []
+                self.reads = []
+                self.attempts = 0
+                self.fail_on_attempt = fail_on_attempt
+
+            def write(self, data):
+                self.written.append(bytes(data))
+                self.attempts += 1
+
+            def read_frame(self, cmd):
+                self.reads.append(cmd)
+                if self.attempts == self.fail_on_attempt:
+                    self.fail_on_attempt = None
+                    raise m.DeviceError("lost reply")
+                return m.validate_reply(
+                    m.encode_frame((cmd | 0x80) & 0xFF, b"\x00"), cmd)
+
+            def close(self):
+                pass
+
+        kb = m.keyboard_frame(0, (4,))
+        rel = m.mouse_rel_frame(1, 2, 3, 4)
+        absf = m.mouse_abs_frame(0, 100, 200, 0)
+        transport = TrackedFlaky(fail_on_attempt=2)
+        logged = []
+        sent = m.send_frames(transport, [kb, rel, absf], retries=1,
+                             log=logged.append)
+        self.assertEqual(sent, [kb, rel, absf])
+        self.assertEqual(transport.written, [kb, rel, rel, absf])
+        self.assertEqual(transport.reads, [2, 5, 5, 4])
+        self.assertEqual(logged, [kb, rel, absf])
+
+        mock = m.MockSerialTransport()
+        bad_frames = [
+            bytes.fromhex("57ab000208020004000000000013"),
+            kb[:-1], kb + b"\x00", "notbytes", b"bad",
+        ]
+        for bad in bad_frames:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.send_frames(mock, [kb, bad])
+            self.assertEqual(mock.written, [])
+
+        class FailSecond(TrackedFlaky):
+            def read_frame(self, cmd):
+                if cmd == m.CMD_SEND_MS_REL_DATA:
+                    raise m.DeviceError("mid-sequence failure")
+                return super().read_frame(cmd)
+
+        transport2 = FailSecond()
+        logged2 = []
+        with self.assertRaises(m.DeviceError):
+            m.send_frames(transport2, [kb, rel, absf], log=logged2.append)
+        self.assertEqual(transport2.written, [kb, rel])
+        self.assertEqual(logged2, [kb])
+
+        mock = m.MockSerialTransport(fail_after=1)
+        with self.assertRaises(m.DeviceError):
+            m.send_frames(mock, [kb, rel], retries=1)
+        self.assertEqual(mock.written, [kb])
+
+    def test_send_frames_delay_semantics_and_validation(self):
+        orig_sleep = m.time.sleep
+        sleeps = []
+        m.time.sleep = sleeps.append
+        try:
+            mock = m.MockSerialTransport()
+            frames = [m.mouse_rel_frame(0, 1, 0, 0),
+                      m.keyboard_frame(),
+                      m.encode_frame(m.CMD_GET_INFO, b"")]
+            self.assertEqual(
+                m.send_frames(mock, frames, delay_ms=250), frames)
+            self.assertEqual(sleeps, [0.25, 0.25])
+            sleeps.clear()
+            m.send_frames(mock, frames[:1], delay_ms=250)
+            self.assertEqual(sleeps, [])
+            m.send_frames(mock, frames, delay_ms=0)
+            self.assertEqual(sleeps, [])
+            m.send_frames(mock, frames, delay_ms=1.5)
+            self.assertEqual(sleeps, [0.0015, 0.0015])
+            sleeps.clear()
+            for bad in (-1, True, "1", None, float("nan"), float("inf")):
+                with self.assertRaises(ValueError, msg=repr(bad)):
+                    m.send_frames(mock, [], delay_ms=bad)
+        finally:
+            m.time.sleep = orig_sleep
+
+
+class TypeGuardHardeningTest(unittest.TestCase):
+    """A2-2371: fix leaked TypeError/AttributeError paths on public APIs."""
+
+    def test_hid_report_key_iterable_guard(self):
+        for bad in (None, 5, object()):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.hid_report(keys=bad)
+        self.assertEqual(m.hid_report(keys=b"\x04"),
+                         bytes((0, 0, 4, 0, 0, 0, 0, 0)))
+
+    def test_key_name_and_pair_string_guards(self):
+        for bad in (None, 5, [], b"a"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.parse_key_name(bad)
+        self.assertEqual(m.parse_key_name("  ctrl-C  "),
+                         [(m.MOD_LCTRL, 0x06)])
+        self.assertEqual(m.parse_key_name("  UP  "), [(0, m.KEY_UP)])
+        self.assertEqual(m.parse_key_name("openapple-shift-a"),
+                         [(m.MOD_LGUI | m.MOD_LSHIFT, m.KEY_A)])
+        self.assertEqual(m.parse_key_name("solidapple-ctrl-z"),
+                         [(m.MOD_RGUI | m.MOD_LCTRL, m.KEY_Z)])
+        for name, want in m.KEY_NAMES.items():
+            self.assertEqual(m.parse_key_name(name), [want], name)
+        for n in range(1, 13):
+            self.assertEqual(m.parse_key_name(f"f{n}"),
+                             [(0, m.KEY_F1 + n - 1)])
+        for bad in (None, 5, [], 1.5):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m._parse_pair(bad, "--mouse-move")
+        self.assertEqual(m._parse_pair(" -128 , +127 ", "--mouse-move"),
+                         (-128, 127))
+
+    def test_serial_path_and_mock_fail_after_type_guards(self):
+        for bad in (None, 0, 123, 1.5, []):
+            with self.assertRaises(m.DeviceError, msg=repr(bad)):
+                m.SerialTransport(bad, timeout=0.1)
+        for bad in (-1, True, False, 1.5, "1", []):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                m.MockSerialTransport(fail_after=bad)
+        for good in (None, 0, 1, 10):
+            self.assertEqual(
+                m.MockSerialTransport(fail_after=good).fail_after, good)
+
+
+class EscapeHardeningTest(unittest.TestCase):
+    """A2-2371: reject unknown escapes instead of typing them literally."""
+
+    def test_valid_escapes_roundtrip_and_utf8(self):
+        cases = {
+            r"\r\n\t": "\r\n\t",
+            r"\x41\n": "A\n",
+            r"\\q": "\\q",
+            r"\101": "A",
+            r"\u0041": "A",
+            r"\x41é": "Aé",
+            "é": "é",
+            "": "",
+            r"\a\b\f\v": "\a\b\f\v",
+            r"\0": "\x00",
+        }
+        for raw, want in cases.items():
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(m._unescape_text(raw), want, raw)
+            self.assertEqual(caught, [], raw)
+
+    def test_invalid_escapes_rejected_without_warning(self):
+        for raw in (r"\q", r"\8", r"\x", r"\x4", r"\xZZ",
+                    r"\u12", r"\U0011", r"\N", r"\N{}", "\\",
+                    r"\ ", "\\é"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with self.assertRaises(ValueError, msg=raw):
+                    m._unescape_text(raw)
+            self.assertEqual(caught, [], raw)
+
+
+class CliEdgeHardeningTest(unittest.TestCase):
+    """A2-2371: CLI escape, ordering, boundary and JSON/PTY error paths."""
+
+    def test_cli_invalid_escape_fails_closed_and_json_safe(self):
+        r = run_cli("--dry-run", r"\q")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("a2hid:", r.stderr)
+        self.assertIn("invalid escape", r.stderr)
+        r = run_cli("--json", "--dry-run", r"\q")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stdout, "")
+        doc = json.loads(r.stderr)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["exit_code"], 2)
+        self.assertIn("invalid escape", doc["error"])
+        r = run_cli("--dry-run", r"\\q")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        frames = [bytes.fromhex(x) for x in r.stdout.strip().splitlines()]
+        self.assertEqual(len(frames), 4)
+        self.assertEqual(
+            [m.decode_keyboard_frame(f) for f in frames[::2]],
+            [(0, 0, (0x31,)), (0, 0, (0x14,))])
+        self.assertTrue(all(m.decode_keyboard_frame(f) == (0, 0, ())
+                            for f in frames[1::2]))
+
+    def test_cli_mouse_repeat_order_boundaries_and_bounds(self):
+        args = [
+            "--dry-run",
+            "--mouse-move=-128,127", "--mouse-move", "0,0",
+            "--mouse-abs", "0,0", "--mouse-abs", "4095,4095",
+            "--mouse-click", "left", "--mouse-click", "right",
+            "--mouse-click", "middle",
+            "--mouse-wheel", "127", "--mouse-wheel", "-128",
+        ]
+        r = run_cli(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        raw = [bytes.fromhex(x) for x in r.stdout.strip().splitlines()]
+        self.assertEqual(len(raw), 12)
+        for frame in raw:
+            self.assertEqual(m.decode_packet(frame)[0], 0)
+            self.assertEqual(frame[-1], sum(frame[:-1]) & 0xFF)
+        self.assertEqual(
+            [m.decode_mouse_rel_frame(f) for f in raw[0:2]],
+            [(0, 0, -128, 127, 0), (0, 0, 0, 0, 0)])
+        self.assertEqual(
+            [m.decode_mouse_abs_frame(f) for f in raw[2:4]],
+            [(0, 0, 0, 0, 0), (0, 0, 4095, 4095, 0)])
+        self.assertEqual(
+            [m.decode_mouse_rel_frame(f) for f in raw[4:10]],
+            [(0, 1, 0, 0, 0), (0, 0, 0, 0, 0),
+             (0, 2, 0, 0, 0), (0, 0, 0, 0, 0),
+             (0, 4, 0, 0, 0), (0, 0, 0, 0, 0)])
+        self.assertEqual(
+            [m.decode_mouse_rel_frame(f) for f in raw[10:12]],
+            [(0, 0, 0, 0, 127), (0, 0, 0, 0, -128)])
+        rj = run_cli("--json", *args)
+        self.assertEqual(rj.returncode, 0, rj.stderr)
+        doc = json.loads(rj.stdout)
+        self.assertEqual(doc["frames_hex"], [x.hex() for x in raw])
+        for bad in (["--dry-run", "--mouse-move=128,0"],
+                    ["--dry-run", "--mouse-move=0,-129"],
+                    ["--dry-run", "--mouse-abs=-1,0"],
+                    ["--dry-run", "--mouse-abs=0,4096"],
+                    ["--dry-run", "--mouse-abs=4096,4095"]):
+            rb = run_cli(*bad)
+            self.assertEqual(rb.returncode, 2, (bad, rb.stderr))
+            self.assertEqual(rb.stdout, "")
+            self.assertIn("a2hid:", rb.stderr)
+
+    def test_cli_named_keys_reset_override_and_json_match(self):
+        args = [
+            "--dry-run", "--allow-reset-combo",
+            "--key", "ctrl-openapple-reset", "--key", "openapple-a",
+            "--key", "solidapple-z", "--key", "ctrl-reset",
+            "--key", "f12", "--key", "UP",
+        ]
+        r = run_cli(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        raw = [bytes.fromhex(x) for x in r.stdout.strip().splitlines()]
+        self.assertEqual(len(raw), 12)
+        decoded = [m.decode_keyboard_frame(f) for f in raw]
+        self.assertEqual(
+            decoded,
+            [(0, m.MOD_LCTRL | m.MOD_LGUI, (m.KEY_RESET,)), (0, 0, ()),
+             (0, m.MOD_LGUI, (m.KEY_A,)), (0, 0, ()),
+             (0, m.MOD_RGUI, (m.KEY_Z,)), (0, 0, ()),
+             (0, m.MOD_LCTRL, (m.KEY_RESET,)), (0, 0, ()),
+             (0, 0, (m.KEY_F1 + 11,)), (0, 0, ()),
+             (0, 0, (m.KEY_UP,)), (0, 0, ())])
+        rj = run_cli("--json", *args)
+        self.assertEqual(rj.returncode, 0, rj.stderr)
+        doc = json.loads(rj.stdout)
+        self.assertEqual(doc["frames_hex"], [x.hex() for x in raw])
+        self.assertEqual(doc["count"], 12)
+        rref = run_cli("--json", "--dry-run",
+                       "--key", "openapple-ctrl-reset")
+        self.assertEqual(rref.returncode, 1, rref.stderr)
+        self.assertEqual(rref.stdout, "")
+        self.assertEqual(json.loads(rref.stderr)["exit_code"], 1)
+
+    def test_cli_json_parse_errors_and_pty_failures(self):
+        cases = [
+            ["--json", "--dry-run", "--bogus", "A"],
+            ["--json", "--dry-run", "--delay-ms"],
+            ["--json", "--dry-run", "--delay-ms", "1_0", "A"],
+            ["--json", "--dry-run", "--delay-ms", "-1", "A"],
+            ["--json", "--dry-run", "--timeout-ms", "+0", "A"],
+            ["--json", "--dry-run", "--mouse-abs=-1,0"],
+            ["--json", "--dry-run", "--key", "bogus", "A"],
+            ["--json", "--dry-run", "--key"],
+        ]
+        for args in cases:
+            r = run_cli(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+            self.assertEqual(r.stdout, "")
+            doc = json.loads(r.stderr)
+            self.assertFalse(doc["ok"])
+            self.assertEqual(doc["exit_code"], 2)
+            self.assertTrue(doc["error"])
+        r = run_cli("--json", "--pty",
+                    "/nonexistent-dir-a2hid/pty-nope",
+                    "--timeout-ms", "50", "A")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(json.loads(r.stderr)["exit_code"], 3)
+        master, slave = pty.openpty()
+        try:
+            r = run_cli("--json", "--pty", os.ttyname(slave),
+                        "--timeout-ms", "50", "A")
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.stdout, "")
+        doc = json.loads(r.stderr)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["exit_code"], 3)
+        self.assertIn("no reply", doc["error"])
+        master, slave = pty.openpty()
+        stop = threading.Event()
+
+        def responder():
+            buf = b""
+            while not stop.is_set():
+                ready, _, _ = select.select([master], [], [], 0.1)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 64)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) >= 6:
+                    os.write(master, bytes.fromhex("57ab00c20101c6"))
+                    break
+
+        thread = threading.Thread(target=responder, daemon=True)
+        thread.start()
+        try:
+            r = run_cli("--json", "--pty", os.ttyname(slave),
+                        "--timeout-ms", "1000", "A")
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.stdout, "")
+        doc = json.loads(r.stderr)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["exit_code"], 3)
+        self.assertIn("status 0x01", doc["error"])
 
 
 if __name__ == "__main__":

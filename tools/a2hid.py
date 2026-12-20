@@ -162,6 +162,15 @@ def _coerce_bytes(data, exc_type, what="data"):
     raise exc_type(f"{what} must be bytes-like, got {type(data).__name__}")
 
 
+def _coerce_expected_addr(value):
+    if value is None:
+        return None
+    try:
+        return _byte(value, "expected_addr")
+    except ValueError as exc:
+        raise FrameError(str(exc)) from exc
+
+
 def _strict_int(text):
     """argparse int type: optional sign + ASCII digits only (no ``1_0``)."""
     stripped = str(text).strip()
@@ -209,6 +218,7 @@ def decode_frame(buf, expected_addr=None):
 
     If ``expected_addr`` is given, reject frames addressed elsewhere.
     """
+    expected_addr = _coerce_expected_addr(expected_addr)
     addr, cmd, data = decode_packet(buf)
     if expected_addr is not None and addr != expected_addr:
         raise FrameError(
@@ -219,7 +229,11 @@ def decode_frame(buf, expected_addr=None):
 def hid_report(modifier=0, keys=()):
     """8-byte USB HID boot-keyboard report (modifier, reserved, 6 keys)."""
     modifier = _byte(modifier, "modifier")
-    keys = list(keys)
+    try:
+        keys = list(keys)
+    except TypeError as exc:
+        raise ValueError(
+            f"keys must be an iterable of keycodes: {type(keys).__name__}") from exc
     if len(keys) > 6:
         raise ValueError("boot keyboard report holds at most 6 keys")
     keys = [_byte(key, "keycode") for key in keys]
@@ -362,6 +376,7 @@ def _decode_report_payload(cmd, data):
 
 def decode_report_frame(raw, expected_addr=None):
     """(addr, cmd, report) for one strict keyboard/mouse report frame."""
+    expected_addr = _coerce_expected_addr(expected_addr)
     addr, cmd, data = decode_packet(raw)
     if expected_addr is not None and addr != expected_addr:
         raise FrameError(
@@ -370,6 +385,7 @@ def decode_report_frame(raw, expected_addr=None):
 
 
 def _decode_exact_report_frame(raw, expected_addr, expected_cmd, decode):
+    expected_addr = _coerce_expected_addr(expected_addr)
     addr, cmd, data = decode_packet(raw)
     if expected_addr is not None and addr != expected_addr:
         raise FrameError(
@@ -436,6 +452,8 @@ def char_to_events(ch):
 
 
 def parse_key_name(name):
+    if not isinstance(name, str):
+        raise ValueError(f"key name must be str, got {type(name).__name__}")
     stripped = name.strip()
     if len(stripped) == 1:
         # Preserve case: a single uppercase letter is the shifted key
@@ -528,6 +546,8 @@ class SerialTransport:
             self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
         except OSError as exc:
             raise DeviceError(f"cannot open {path}: {exc.strerror or exc}") from exc
+        except (TypeError, ValueError) as exc:
+            raise DeviceError(f"cannot open {path}: {exc}") from exc
         try:
             attrs = termios.tcgetattr(self.fd)
             attrs[0] = attrs[1] = 0
@@ -614,8 +634,10 @@ class MockSerialTransport:
     """
 
     def __init__(self, replies=(), auto_ack=True, fail_after=None, fail_write=False):
-        if fail_after is not None and fail_after < 0:
-            raise ValueError("fail_after must be >= 0 or None")
+        if fail_after is not None and (isinstance(fail_after, bool)
+                                       or not isinstance(fail_after, int)
+                                       or fail_after < 0):
+            raise ValueError("fail_after must be an int >= 0 or None")
         self.written = []
         self.replies = [bytes(r) for r in replies]
         self.auto_ack = auto_ack
@@ -685,8 +707,11 @@ def send_frames(transport, frames, delay_ms=0, log=None, retries=0):
     device acted would double-type on a retry; the default fails closed
     at the first device error with no further frames written.
     """
-    if delay_ms < 0:
-        raise ValueError("delay_ms must be >= 0")
+    if (isinstance(delay_ms, bool)
+            or not isinstance(delay_ms, (int, float))
+            or (isinstance(delay_ms, float) and not math.isfinite(delay_ms))
+            or delay_ms < 0):
+        raise ValueError("delay_ms must be a finite number >= 0")
     if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
         raise ValueError("retries must be an integer >= 0")
     ordered = []
@@ -721,6 +746,9 @@ def send_events(transport, events, delay_ms=0, allow_reset_combo=False, log=None
 
 
 def _parse_pair(spec, name):
+    if not isinstance(spec, str):
+        raise ValueError(
+            f"{name} expects two comma-separated integers: {spec!r}")
     parts = spec.split(",")
     if len(parts) != 2:
         raise ValueError(f"{name} expects two comma-separated integers: {spec!r}")
@@ -738,10 +766,50 @@ def _unescape_text(text):
     """Decode backslash escapes in CLI text without mangling UTF-8.
 
     Invalid escapes raise ValueError (exit 2 at the CLI) rather than
-    silently typing the raw characters.
+    silently typing the raw characters (Python's unicode_escape codec
+    otherwise preserves unknown escapes such as ``\\q``).
     """
     if "\\" not in text:
         return text
+
+    def _require_hex(start, count, escape):
+        chunk = text[start:start + count]
+        if (len(chunk) != count
+                or any(c not in "0123456789abcdefABCDEF" for c in chunk)):
+            raise ValueError(
+                f"invalid escape sequence in text: {escape!r}")
+
+    i = 0
+    while i < len(text):
+        if text[i] != "\\":
+            i += 1
+            continue
+        if i + 1 >= len(text):
+            raise ValueError("invalid escape sequence in text: trailing backslash")
+        esc = text[i + 1]
+        if esc in "abfnrtv'\"\\":
+            i += 2
+        elif esc in "01234567":
+            j = i + 2
+            while j < len(text) and j < i + 4 and text[j] in "01234567":
+                j += 1
+            i = j
+        elif esc == "x":
+            _require_hex(i + 2, 2, text[i:i + 4])
+            i += 4
+        elif esc == "u":
+            _require_hex(i + 2, 4, text[i:i + 6])
+            i += 6
+        elif esc == "U":
+            _require_hex(i + 2, 8, text[i:i + 10])
+            i += 10
+        elif esc == "N":
+            end = text.find("}", i + 3) if text[i + 2:i + 3] == "{" else -1
+            if end <= i + 3:
+                raise ValueError("invalid escape sequence in text: \\N{...}")
+            i = end + 1
+        else:
+            raise ValueError(f"invalid escape sequence in text: \\{esc}")
     try:
         return text.encode("utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8")
     except (UnicodeDecodeError, UnicodeEncodeError) as exc:

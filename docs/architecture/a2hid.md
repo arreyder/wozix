@@ -2,8 +2,9 @@
 
 Status: **HOST reference/design only**. No guest, kernel, syscall, or ABI
 change. The stdlib-only reference is `tools/a2hid.py` (unit test oracle
-`tools/test-a2hid.py`, 53 tests, and independent golden-vector suite
-`tools/test-a2hid-protocol.py`, 27 tests; both wired into
+`tools/test-a2hid.py`, 63 tests, independent golden-vector suite
+`tools/test-a2hid-protocol.py`, 27 tests, and edge/hardening suite
+`tools/test-a2hid-hardening.py`, 35 tests; all wired into
 `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`).
 The implementation landed earlier (A2-2035/A2-2066/A2-2105/A2-2140); this
 note records the host reference contract and A2-2164 adds the architecture
@@ -156,7 +157,7 @@ Every command frame expects one reply frame at the same address:
 - `SerialTransport`: raw tty transport on `--device` or `--pty` for real
   hardware or a PTY slave; reads framed replies against a timeout deadline
   and fails closed on malformed/partial replies.
-- `tools/test-a2hid.py` (53 tests) uses `MockSerialTransport`, the
+- `tools/test-a2hid.py` (63 tests) uses `MockSerialTransport`, the
   old-style `FakeSerialTransport`, and an `os.openpty()` **fake PTY**
   loopback for `SerialTransport`. A2-2258 adds frame report decoder tests,
   exact error-reply status length tests, PTY oversize-length rejection, and
@@ -173,18 +174,25 @@ Every command frame expects one reply frame at the same address:
   golden literals, and checksum-valid replies/report frames with bad status
   lengths or payload shapes. Single-letter `--key` names preserve case, so
   `--key A` is the shifted key.
+- `tools/test-a2hid-hardening.py` (35 tests, A2-2323/A2-2371) covers
+  generic media-command framing, max-payload/broadcast streams, malformed
+  second-frame streams, `expected_addr` type guards, known-command reply
+  validation, report decoder boundaries, `send_frames` validation/retry/
+  log/delay semantics, strict escape validation, and CLI/JSON/PTY error
+  paths without serial hardware.
 - CLI: `python3 -I -B tools/a2hid.py` supports `--dry-run`, `--device`,
   `--pty`, `--delay-ms`, `--timeout-ms` (default 1000, must be > 0),
   repeatable `--key`, `--mouse-move`, `--mouse-abs`, `--mouse-click`,
-  `--mouse-wheel`, and `--allow-reset-combo`. Exit codes: `0` sent/dry-run,
-  `1` refused reset combo, `2` usage/input error, `3` device/malformed/
-  timeout reply failure. `--dry-run` prints deterministic lowercase hex
-  frames and never opens a transport.
-- Host gate wiring: `scripts/test-host-scripts.sh` runs
-  `python3 -I -B "$REPO_ROOT/tools/test-a2hid.py"` and
-  `python3 -I -B "$REPO_ROOT/tools/test-a2hid-protocol.py"` (A2-2164/A2-2188
-  sections); `scripts/test-trunk-ci.sh --host-only` runs both suites
-  (A2-2228/A2-2258 comment block).
+  `--mouse-wheel`, and `--allow-reset-combo`. Text escapes are validated
+  explicitly; malformed or unknown escapes exit 2 rather than typing raw
+  characters. Exit codes: `0` sent/dry-run, `1` refused reset combo,
+  `2` usage/input error, `3` device/malformed/timeout reply failure.
+  `--dry-run` prints deterministic lowercase hex frames and never opens a
+  transport.
+- Host gate wiring: `scripts/test-host-scripts.sh` and
+  `scripts/test-trunk-ci.sh --host-only` run `tools/test-a2hid.py`,
+  `tools/test-a2hid-protocol.py` and `tools/test-a2hid-hardening.py`
+  (A2-2164/A2-2188/A2-2228/A2-2258/A2-2323/A2-2371).
 
 ## 5. Limits and scope
 
