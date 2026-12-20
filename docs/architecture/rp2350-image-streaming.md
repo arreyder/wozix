@@ -42,13 +42,20 @@ inside the WPU CDC adapter's 1024-byte rings and 266-byte WPU frame envelope.
 - Responses: `ACK` (`0x81`), `NACK` (`0x82`), `FAULT` (`0xF0`).
 - Statuses: `OK=0x00`, `BAD_MAGIC=0x01`, `BAD_VERSION=0x02`, `BAD_TYPE=0x03`,
   `BAD_LEN=0x04`, `BAD_CRC=0x05`, `BAD_OFFSET=0x06`, `IMAGE_CRC=0x07`,
-  `BUSY=0x08`, `ABORTED=0x09`, `TOO_LARGE=0x0A`, `PROTOCOL=0x0B`.
+  `BUSY=0x08`, `ABORTED=0x09`, `TOO_LARGE=0x0A`, `PROTOCOL=0x0B`,
+  `IMAGE_SHA256=0x0C`.
 
 ### Transfer flow
 
-1. `START` (seq 0, offset 0) payload `<IIH`: total image bytes (1..16 MiB),
-   CRC-32 of the whole image, and chunk size (16..240 bytes). The receiver
-   acknowledges with `ACK` seq 0 and next offset 0.
+1. `START` (seq 0) payload `<IIH32s`: total image bytes (1..16 MiB),
+   CRC-32 of the whole image, chunk size (16..240 bytes), and SHA-256 of the
+   whole image. Legacy 10-byte `<IIH` START frames are still accepted with
+   SHA-256 verification skipped. The START header offset is 0 for a fresh
+   stream (receiver ACKs next offset 0) or a resume offset: a receiver holding
+   a matching in-progress image (same total/CRC-32/SHA-256) ACKs with its
+   received byte count and the host continues DATA from there; a resume
+   request to an idle receiver is `NACK BAD_OFFSET` and a mismatched image
+   is `NACK BUSY`.
 2. `DATA` (seq 1.. wrapping mod 256) carries one chunk at its byte offset.
    The receiver validates the frame CRC, bounds, sequence window and exact
    offset, appends the chunk, and replies `ACK` with `<I` next expected offset.
@@ -56,8 +63,9 @@ inside the WPU CDC adapter's 1024-byte rings and 266-byte WPU frame envelope.
    appending twice; a conflicting or out-of-order offset is `NACK BAD_OFFSET`
    with the expected next offset.
 3. `END` (next seq) has no payload and offset = total image bytes. The receiver
-   checks the received length and whole-image CRC-32, then replies `ACK` with
-   next offset = total, or `NACK IMAGE_CRC`/`BAD_OFFSET`/`PROTOCOL`.
+   checks the received length and whole-image CRC-32 and SHA-256 (when the
+   START carried a digest), then replies `ACK` with next offset = total, or
+   `NACK IMAGE_CRC`/`IMAGE_SHA256`/`BAD_OFFSET`/`PROTOCOL`.
    A duplicate END after a lost ACK is idempotent.
 4. `ABORT` (status `0`) resets the receiver session and is ACKed with
    `ABORTED`; the host sends it best-effort on any failure. `FAULT` is a

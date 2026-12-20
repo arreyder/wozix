@@ -297,6 +297,63 @@ class StreamerTests(unittest.TestCase):
         self.assertEqual(result['timeout'], 0.015)
         self.assertEqual(result['retries'], 3)
 
+    def test_sha256_reported_and_corrupt_sha_refused_at_end(self):
+        import hashlib
+        image = sample_image(500)
+        result, rec, _ = self.run_stream(image)
+        self.assertEqual(result['image_sha256'],
+                         hashlib.sha256(image).hexdigest())
+        self.assertEqual(result['resumed_from'], 0)
+        rec = rp.make_mock_receiver('corrupt-sha')
+        tr = rp.MockTransport(rec)
+        streamer = rp.ImageStreamer(tr, chunk_size=64, timeout=0.05,
+                                    retries=2, transport_name='mock')
+        try:
+            with self.assertRaises(rp.Refused) as ctx:
+                streamer.run(image)
+        finally:
+            tr.close()
+        self.assertIn('SHA-256', str(ctx.exception))
+        self.assertEqual(ctx.exception.status, rp.ST_IMAGE_SHA256)
+
+    def test_resume_from_receiver_held_prefix(self):
+        image = sample_image(1000)
+        rec = rp.MockReceiver()
+        chunk = 64
+        start = rp.START_PAYLOAD.pack(len(image), rp.image_crc32(image),
+                                      chunk, rp.image_sha256(image))
+        rec.feed(rp.encode_frame(rp.T_START, 0, rp.ST_OK, 0, start))
+        rec.feed(rp.encode_frame(rp.T_DATA, 1, rp.ST_OK, 0, image[:chunk]))
+        rec.feed(rp.encode_frame(rp.T_DATA, 2, rp.ST_OK, chunk,
+                                 image[chunk:2 * chunk]))
+        rec.take_reply()
+        self.assertEqual(rec.received, 2 * chunk)
+        tr = rp.MockTransport(rec)
+        streamer = rp.ImageStreamer(tr, chunk_size=chunk, timeout=0.05,
+                                    retries=2, transport_name='mock')
+        try:
+            result = streamer.run(image, resume_offset=2 * chunk)
+        finally:
+            tr.close()
+        self.assertEqual(result['resumed_from'], 2 * chunk)
+        self.assertEqual(result['data_frames'],
+                         (len(image) + chunk - 1) // chunk - 2)
+        self.assertEqual(rec.image(), image)
+        self.assertTrue(rec.done)
+
+    def test_resume_refused_when_idle_or_out_of_range(self):
+        image = sample_image(200)
+        tr = rp.MockTransport(rp.MockReceiver())
+        streamer = rp.ImageStreamer(tr, chunk_size=64, timeout=0.02,
+                                    retries=1, transport_name='mock')
+        try:
+            with self.assertRaises(rp.Refused):
+                streamer.run(image, resume_offset=64)
+            with self.assertRaises(rp.Refused):
+                streamer.run(image, resume_offset=len(image) + 1)
+        finally:
+            tr.close()
+
     def test_fault_injection_retries_converge(self):
         image = sample_image(333)
         chunks = (len(image) + 63) // 64
@@ -469,7 +526,8 @@ class CliTests(unittest.TestCase):
         doc = self.one_json(end.stdout)
         self.assertEqual((doc['status'], doc['retransmits'], doc['timeouts']),
                          ('streamed', 1, 1))
-        for fault in ('corrupt-image', 'truncate-end', 'refuse-start'):
+        for fault in ('corrupt-image', 'corrupt-sha', 'truncate-end',
+                      'refuse-start'):
             res = self.run_cli(base + ['--mock-fault', fault])
             self.assertEqual(res.returncode, 1, (fault, res.stderr))
             doc = self.one_json(res.stdout)
@@ -588,6 +646,22 @@ class CliTests(unittest.TestCase):
             self.assertTrue(doc['error'], args)
             self.assertTrue(res.stderr.strip(), args)
 
+    def test_cli_sha256_dry_run_and_resume_offset_validation(self):
+        import hashlib
+        image = sample_image(120)
+        path = self.write_file('image.bin', image)
+        dry = self.run_cli([path, '--dry-run', '--json'])
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        doc = self.one_json(dry.stdout)
+        self.assertEqual(doc['image_sha256'],
+                         hashlib.sha256(image).hexdigest())
+        self.assertEqual(doc['resumed_from'], 0)
+        bad = self.run_cli([path, '--resume-offset', '121', '--json'])
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        self.assertEqual(self.one_json(bad.stdout)['status'], 'invalid')
+        neg = self.run_cli([path, '--resume-offset', '-1', '--json'])
+        self.assertEqual(neg.returncode, 2, neg.stderr)
+
     def test_reference_doc_and_bounded_host_source(self):
         with open(TOOL, encoding='utf-8') as stream:
             source = stream.read()
@@ -598,8 +672,8 @@ class CliTests(unittest.TestCase):
                 imports.update(alias.name.split('.')[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imports.add(node.module.split('.')[0])
-        allowed = {'argparse', 'binascii', 'dataclasses', 'json', 'math',
-                   'os', 'select', 'socket', 'stat', 'struct', 'sys',
+        allowed = {'argparse', 'binascii', 'dataclasses', 'hashlib', 'json',
+                   'math', 'os', 'select', 'socket', 'stat', 'struct', 'sys',
                    'time', 'zlib'}
         self.assertLessEqual(imports, allowed, imports - allowed)
         for forbidden in ('subprocess', 'os.system', 'pyserial',
