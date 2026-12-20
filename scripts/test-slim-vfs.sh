@@ -22,7 +22,8 @@ LLVM="$ROOT/toolchains/.install/llvm-mos-repaired/bin"
 [ -x /sbin/fsck.minix ] || { echo "test-slim-vfs: /sbin/fsck.minix missing" >&2; exit 1; }
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/a2-1113.XXXXXX")
-[ -n "${A2_KEEP:-}" ] || trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"' EXIT
+[ -n "${A2_KEEP:-}" ] && trap - EXIT
 
 echo "== slim host test (ASan, MX_CACHE_SLOTS=1) =="
 dd if=/dev/zero of="$WORK/img" bs=1024 count=1024 status=none
