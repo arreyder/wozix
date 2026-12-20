@@ -208,6 +208,144 @@ class FakeServerCliTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_umount_lifecycle_readdir_alias_and_json_flag(self):
+        um = self.json_cli("umount")
+        self.assertEqual(um, {
+            "schema": "a2-tnfs-client-umount-v1",
+            "host": "127.0.0.1",
+            "port": self.port,
+            "mountpoint": "/",
+            "session": 1,
+            "umounted": True,
+        })
+        um2 = self.json_cli("umount", extra_global=("--mountpoint", "/DIR"))
+        self.assertEqual((um2["mountpoint"], um2["session"], um2["umounted"]),
+                         ("/DIR", 2, True))
+        # readdir is an explicit alias for the OPENDIR/READDIR dir command.
+        d = self.json_cli("dir", "/ONLY", "--opendirx", "--wildcard", "*.TXT")
+        rd = self.json_cli("readdir", "/ONLY", "--opendirx",
+                           "--wildcard", "*.TXT")
+        self.assertEqual(rd, d)
+        plain_d = self.json_cli("dir", "/ONLY")
+        plain_rd = self.json_cli("readdir", "/ONLY")
+        self.assertEqual(plain_rd, plain_d)
+        # --json is accepted explicitly and output is identical to the default.
+        m_def = self.json_cli("mount")
+        m_json = self.json_cli("mount", extra_global=("--json",))
+        self.assertEqual(
+            {k: v for k, v in m_json.items() if k != "session"},
+            {k: v for k, v in m_def.items() if k != "session"})
+        self.assertEqual(
+            self.json_cli("stat", "/HELLO.TXT", extra_global=("--json",)),
+            self.json_cli("stat", "/HELLO.TXT"))
+
+    def test_checksum_and_expected_digests(self):
+        hello_sha = ("8aa3532f1db5c6f41309b52c106667ad"
+                     "8ebfd280683b7e441dc265ac2e90b8b8")
+        hello_crc = "8e29455d"
+        res = self.json_cli("checksum", "/HELLO.TXT")
+        self.assertEqual(res, {
+            "schema": "a2-tnfs-client-checksum-v1",
+            "host": "127.0.0.1",
+            "port": self.port,
+            "path": "/HELLO.TXT",
+            "bytes": 11,
+            "chunks": 1,
+            "sha256": hello_sha,
+            "crc32": hello_crc,
+            "expected_sha256": None,
+            "expected_crc32": None,
+            "verified": False,
+        })
+        chunked = self.json_cli("checksum", "/HELLO.TXT", "--chunk", "4")
+        self.assertEqual(chunked, dict(res, chunks=3))
+        empty = self.json_cli("checksum", "/EMPTY.TXT")
+        self.assertEqual((empty["bytes"], empty["chunks"],
+                          empty["sha256"], empty["crc32"]),
+                         (0, 0,
+                          "e3b0c44298fc1c149afbf4c8996fb924"
+                          "27ae41e4649b934ca495991b7852b855",
+                          "00000000"))
+        # Binary payload checksum after writing it through the same session.
+        self.json_cli("write", "/BIN.DAT", "--data-hex", "0001feff")
+        binary = self.json_cli("checksum", "/BIN.DAT")
+        self.assertEqual((binary["bytes"], binary["chunks"],
+                          binary["sha256"], binary["crc32"]),
+                         (4, 1,
+                          "c5dbae22661af6db18a1f676db82a7ef"
+                          "7de46d27c3a263a872f00478b0d99fc4",
+                          "87bb9695"))
+        # Expected digests are normalized lowercase and verified on success.
+        ok = self.json_cli("checksum", "/HELLO.TXT",
+                           "--expect-sha256", hello_sha.upper(),
+                           "--expect-crc32", hello_crc.upper())
+        self.assertEqual(ok, dict(res, expected_sha256=hello_sha,
+                                  expected_crc32=hello_crc, verified=True))
+        crc_only = self.json_cli("checksum", "/HELLO.TXT",
+                                 "--expect-crc32", hello_crc)
+        self.assertEqual((crc_only["expected_sha256"],
+                          crc_only["expected_crc32"], crc_only["verified"]),
+                         (None, hello_crc, True))
+        sha_only = self.json_cli("checksum", "/HELLO.TXT",
+                                 "--expect-sha256", hello_sha)
+        self.assertEqual((sha_only["expected_sha256"],
+                          sha_only["expected_crc32"], sha_only["verified"]),
+                         (hello_sha, None, True))
+        # Explicit --json yields byte-identical output for checksums.
+        p_def = run_cli(self.port, "checksum", "/HELLO.TXT")
+        p_json = run_cli(self.port, "checksum", "/HELLO.TXT",
+                         extra_global=("--json",))
+        self.assertEqual((p_def.returncode, p_json.returncode), (0, 0))
+        self.assertEqual(p_def.stdout, p_json.stdout)
+
+        # Mismatched expectations fail closed with exit 1 and no JSON.
+        for argv, needle in (
+            (("checksum", "/HELLO.TXT", "--expect-sha256", "0" * 64),
+             "sha256 expected " + "0" * 64 + " got " + hello_sha),
+            (("checksum", "/HELLO.TXT", "--expect-crc32", "deadbeef"),
+             "crc32 expected deadbeef got " + hello_crc),
+            (("checksum", "/HELLO.TXT", "--expect-sha256", hello_sha,
+              "--expect-crc32", "00000000"),
+             "crc32 expected 00000000 got " + hello_crc),
+        ):
+            p = run_cli(self.port, *argv)
+            self.assertEqual((p.returncode, p.stdout), (1, ""),
+                             (argv, p.stderr))
+            self.assertIn("checksum mismatch", p.stderr)
+            self.assertIn(needle, p.stderr)
+            self.assertEqual(self.server.sessions, {})
+
+        # Bad digest syntax, limits and server errors fail closed.
+        for argv in (
+            ("checksum", "/HELLO.TXT", "--expect-sha256", "abc"),
+            ("checksum", "/HELLO.TXT", "--expect-sha256", "g" * 64),
+            ("checksum", "/HELLO.TXT", "--expect-sha256", hello_sha + "00"),
+            ("checksum", "/HELLO.TXT", "--expect-crc32", "1234"),
+            ("checksum", "/HELLO.TXT", "--expect-crc32", "zzzzzzzz"),
+        ):
+            p = run_cli(self.port, *argv)
+            self.assertEqual((p.returncode, p.stdout), (2, ""),
+                             (argv, p.stderr))
+            self.assertIn("expected exactly", p.stderr)
+            self.assertEqual(self.server.sessions, {})
+        p = run_cli(self.port, "checksum", "/HELLO.TXT",
+                    "--max-bytes", "3")
+        self.assertEqual((p.returncode, p.stdout), (2, ""))
+        self.assertIn("exceeds --max-bytes 3", p.stderr)
+        self.assertEqual(self.server.sessions, {})
+        p = run_cli(self.port, "checksum", "/HELLO.TXT", "--chunk", "513")
+        self.assertEqual((p.returncode, p.stdout), (2, ""))
+        self.assertEqual(self.server.sessions, {})
+        for argv, needle in (
+            (("checksum", "/NOPE"), "ENOENT (0x02)"),
+            (("checksum", "/DIR"), "EISDIR (0x0d)"),
+        ):
+            p = run_cli(self.port, *argv)
+            self.assertEqual((p.returncode, p.stdout), (1, ""),
+                             (argv, p.stderr))
+            self.assertIn(needle, p.stderr)
+            self.assertEqual(self.server.sessions, {})
+
     def test_stat_open_read(self):
         st = self.json_cli("stat", "/HELLO.TXT")
         self.assertEqual(st["schema"], "a2-tnfs-client-stat-v1")
@@ -391,7 +529,9 @@ class FakeServerCliTests(unittest.TestCase):
             (("stat", "/../HELLO.TXT"), "may not contain '..'"),
             (("open", "/DIR/../HELLO.TXT"), "may not contain '..'"),
             (("read", "/DIR/../../etc/passwd"), "may not contain '..'"),
+            (("checksum", "/DIR/../HELLO.TXT"), "may not contain '..'"),
             (("dir", "/DIR/.."), "may not contain '..'"),
+            (("readdir", "relative"), "must be absolute"),
             (("write", "/../ESCAPE.TXT", "--data", "x"),
              "may not contain '..'"),
             (("write", "/DIR/..hidden", "--data", "x"),
@@ -530,6 +670,52 @@ class MalformedProtocolTests(unittest.TestCase):
         self.assertEqual(srv.errors, [])
         self.assertEqual([t.decode_request(b).cmd for b in srv.seen],
                          [t.CMD_MOUNT, t.CMD_UMOUNT])
+
+    def test_umount_status_error_and_malformed_reply(self):
+        state = {"mounts": 0, "unmounts": 0}
+
+        def handler(data):
+            req = t.decode_request(data)
+            if req.cmd == t.CMD_MOUNT:
+                state["mounts"] += 1
+                return t.encode_response(7, req.seq, req.cmd, t.ERR_OK,
+                                         t.encode_mount_reply((1, 3), 1000))
+            if req.cmd == t.CMD_UMOUNT:
+                state["unmounts"] += 1
+                return t.encode_response(req.conn_id, req.seq, req.cmd,
+                                         t.ERR_EACCES)
+            raise AssertionError("unexpected command %r" % req.cmd)
+
+        srv = self._scripted(handler)
+        p = run_cli(srv.port, "umount")
+        self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+        self.assertIn("EACCES (0x09) on UMOUNT", p.stderr)
+        self.assertEqual(state, {"mounts": 1, "unmounts": 1})
+        self.assertEqual(srv.errors, [])
+        self.assertEqual([t.decode_request(b).cmd for b in srv.seen],
+                         [t.CMD_MOUNT, t.CMD_UMOUNT])
+
+        state2 = {"mounts": 0, "unmounts": 0}
+
+        def bad_handler(data):
+            req = t.decode_request(data)
+            if req.cmd == t.CMD_MOUNT:
+                state2["mounts"] += 1
+                return t.encode_response(8, req.seq, req.cmd, t.ERR_OK,
+                                         t.encode_mount_reply((1, 3), 1000))
+            if req.cmd == t.CMD_UMOUNT:
+                state2["unmounts"] += 1
+                return [b"\x08\x00",
+                        t.encode_response(9, req.seq, req.cmd, t.ERR_OK)]
+            raise AssertionError("unexpected command %r" % req.cmd)
+
+        srv2 = self._scripted(bad_handler)
+        p = run_cli(srv2.port, "umount",
+                    extra_global=("--timeout", "0.05", "--retries", "0"))
+        self.assertEqual((p.returncode, p.stdout), (3, ""), p.stderr)
+        self.assertTrue(p.stderr.startswith("a2-tnfs-client: transport:"))
+        self.assertEqual(state2, {"mounts": 1, "unmounts": 1})
+        self.assertEqual(srv2.errors, [])
 
     def test_malformed_response_after_mount_fails_closed_and_unmounts(self):
         state = {"mounts": 0, "stats": 0, "unmounts": 0}
@@ -888,6 +1074,42 @@ class RealTnfsdTests(unittest.TestCase):
         self.assertIn("O_WRONLY or O_RDWR", p.stderr)
         self.assertEqual(self.proc.poll(), None)
 
+    def test_real_tnfsd_checksum_umount_readdir_and_json(self):
+        um = self.cli("umount")
+        self.assertEqual(um["schema"], "a2-tnfs-client-umount-v1")
+        self.assertEqual((um["mountpoint"], um["umounted"]), ("/", True))
+        self.assertGreater(um["session"], 0)
+        hello_sha = ("8aa3532f1db5c6f41309b52c106667ad"
+                     "8ebfd280683b7e441dc265ac2e90b8b8")
+        hello_crc = "8e29455d"
+        cs = self.cli("checksum", "/HELLO.TXT",
+                      "--expect-sha256", hello_sha,
+                      "--expect-crc32", hello_crc)
+        self.assertEqual((cs["schema"], cs["path"], cs["bytes"]),
+                         ("a2-tnfs-client-checksum-v1", "/HELLO.TXT", 11))
+        self.assertGreaterEqual(cs["chunks"], 1)
+        self.assertEqual((cs["sha256"], cs["crc32"]),
+                         (hello_sha, hello_crc))
+        self.assertEqual((cs["expected_sha256"], cs["expected_crc32"],
+                          cs["verified"]), (hello_sha, hello_crc, True))
+        zero = self.cli("checksum", "/ZERO.DAT", "--chunk", "2")
+        self.assertEqual((zero["bytes"], zero["sha256"], zero["crc32"],
+                          zero["verified"]),
+                         (4,
+                          "c5dbae22661af6db18a1f676db82a7ef"
+                          "7de46d27c3a263a872f00478b0d99fc4",
+                          "87bb9695", False))
+        self.assertGreaterEqual(zero["chunks"], 1)
+        p = run_cli(self.port, "checksum", "/HELLO.TXT",
+                    "--expect-sha256", "0" * 64, timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (1, ""))
+        self.assertIn("checksum mismatch", p.stderr)
+        self.assertEqual(self.cli("readdir", "/DIR"), self.cli("dir", "/DIR"))
+        self.assertEqual(self.cli("checksum", "/HELLO.TXT",
+                                  extra_global=("--json",)),
+                         self.cli("checksum", "/HELLO.TXT"))
+        self.assertEqual(self.proc.poll(), None)
+
 
 class HygieneTests(unittest.TestCase):
     def test_client_stdlib_only_and_local_safety(self):
@@ -901,11 +1123,11 @@ class HygieneTests(unittest.TestCase):
                 if node.module:
                     imports.add(node.module.split(".")[0])
         self.assertEqual(imports, {
-            "__future__", "argparse", "contextlib", "importlib", "json",
-            "pathlib", "sys", "typing",
+            "__future__", "argparse", "contextlib", "hashlib", "importlib",
+            "json", "pathlib", "sys", "typing", "zlib",
         })
         for forbidden in ("socket", "ssl", "urllib", "http", "requests",
-                          "subprocess", "hashlib", "ctypes", "os"):
+                          "subprocess", "ctypes", "os"):
             self.assertNotIn(forbidden, imports)
         # Client delegates defaults to the oracle's loopback/16384 constants.
         self.assertIn("oracle.DEFAULT_HOST", src)
@@ -921,8 +1143,9 @@ class HygieneTests(unittest.TestCase):
     def test_doc_and_wiring_present(self):
         self.assertTrue(DOC.is_file(), "missing design doc %s" % DOC)
         doc = DOC.read_text(encoding="utf-8")
-        for needle in ("A2-2210", "A2-2245", "tnfsd", "mount", "open",
-                       "read", "write", "dir", "stat", "in-process fake",
+        for needle in ("A2-2210", "A2-2245", "A2-2276", "tnfsd", "mount",
+                       "umount", "open", "read", "readdir", "write", "dir",
+                       "stat", "checksum", "--json", "in-process fake",
                        "Proven", "Tested", "Trusted", "Out of Scope", "SKIP"):
             self.assertIn(needle, doc)
         self.assertIn("tools/test-a2_tnfs_client.py",

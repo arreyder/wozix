@@ -1,15 +1,19 @@
-# Host-side FujiNet TNFS 1.3 client (A2-2210, extended A2-2245)
+# Host-side FujiNet TNFS 1.3 client (A2-2210, extended A2-2245/A2-2276)
 
 Status: **HOST client, CLI, tests and design only**. No guest, kernel, SDK,
 VFS, syscall, ABI, card, firmware, MAME, Docker or hardware change.
 The host tool is `tools/a2_tnfs_client.py`, with a host-only test suite
-`tools/test-a2_tnfs_client.py` (17 tests) wired into
+`tools/test-a2_tnfs_client.py` (21 tests) wired into
 `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
 It talks loopback UDP to either the in-process `TnfsOracleServer` fake or
 the real pinned `toolchains/.install/bin/tnfsd` started by the test.
 A2-2245 adds the deterministic `write` command, local fail-closed wire-path
 validation, malformed-response/timeout/path-traversal negatives, writable
 real-`tnfsd` loopback coverage, and host-only trunk CI gating.
+A2-2276 adds `checksum` (SHA-256/CRC32 with optional expected digests),
+an explicit `umount` lifecycle probe, a `readdir` alias for `dir`, and an
+explicit `--json` compatibility flag; the already-wired suite grows to 21
+tests including fake, scripted and real-`tnfsd` coverage for those surfaces.
 
 ## 1. Trunk-first relation to existing TNFS work
 
@@ -56,6 +60,18 @@ second TNFS implementation:
 | `scripts/test-trunk-ci.sh` | Gate `tools/test-a2_tnfs_client.py` and the strict `tools/test-a2_tnfs_oracle.py` protocol suite in `--host-only`. |
 | `docs/architecture/tnfs-host-client.md` | Document the A2-2245 write/path/negative extensions and updated evidence boundary. |
 
+A2-2276 extends the same canonical client rather than adding a second TNFS
+implementation:
+
+| File | A2-2276 change |
+|---|---|
+| `tools/a2_tnfs_client.py` | Add `checksum` (`--chunk`/`--max-bytes`/`--expect-sha256`/`--expect-crc32`, schema `a2-tnfs-client-checksum-v1`); add explicit `umount` MOUNT/UMOUNT lifecycle probe (schema `a2-tnfs-client-umount-v1`); add `readdir` alias for `dir`; accept global `--json` explicitly (output was already deterministic JSON); share one `_read_file` loop between `read` and `checksum`; use stdlib `hashlib`/`zlib` for digests. |
+| `tools/test-a2_tnfs_client.py` | Add checksum expected/actual/mismatch/local-limit/server-error tests, `umount` status-error/malformed-reply scripted lifecycle tests, `readdir` alias and explicit `--json` byte-identity tests, real-`tnfsd` checksum/`umount`/`readdir`/`--json` interop tests; allow stdlib `hashlib`/`zlib` in the AST hygiene allowlist; 17 → 21 tests. |
+| `docs/architecture/tnfs-host-client.md` | Document the A2-2276 commands, exit codes and test evidence. |
+
+`tools/a2_tnfs_oracle.py`, its vectors/tests, guest code, and the already
+present trunk-CI/host-script wiring are unchanged by A2-2276.
+
 ## 2. Client design
 
 `tools/a2_tnfs_client.py` is a thin, host-only wrapper over
@@ -69,7 +85,7 @@ host CLI / tests
 a2_tnfs_client.connected(args)
       |  TnfsOracleClient(host, port, timeout, retries)
       |  MOUNT request -> session id, server version, retry_ms
-      |  operation (stat/open/read/write/dir)
+      |  operation (stat/open/read/checksum/write/dir/readdir/umount)
       |  UMOUNT in finally; socket always closed
       v
 UDP 127.0.0.1:<ephemeral>  or  real tnfsd -b 127.0.0.1 -p <port> <root>
@@ -101,23 +117,39 @@ UDP 127.0.0.1:<ephemeral>  or  real tnfsd -b 127.0.0.1 -p <port> <root>
 
 Global options come before the subcommand:
 `--host`, `--port`, `--timeout`, `--retries`, `--mountpoint`, `--user`,
-`--password`, `--version` (`MAJOR.MINOR`, default `1.3`).
+`--password`, `--version` (`MAJOR.MINOR`, default `1.3`), `--json`
+(output is always deterministic JSON; the flag is accepted explicitly so
+scripts can request it without changing behavior).
 
 | Command | Wire operations | JSON schema / key fields |
 |---|---|---|
 | `mount` | `MOUNT`, `UMOUNT` | `a2-tnfs-client-mount-v1`: `host`, `port`, `mountpoint`, `session`, `version` `[major, minor]`, `retry_ms`, `umounted: true` |
+| `umount` | `MOUNT`, `UMOUNT` | `a2-tnfs-client-umount-v1`: `host`, `port`, `mountpoint`, `session`, `umounted: true` |
 | `stat PATH` | `MOUNT`, `STAT`, `UMOUNT` | `a2-tnfs-client-stat-v1`: `path`, `stat` `{mode, mode_octal, uid, gid, size, atime, mtime, ctime, is_dir, is_file}` |
 | `open PATH [--flags N] [--mode OCTAL]` | `MOUNT`, `OPEN`, `STAT`, `CLOSE`, `UMOUNT` | `a2-tnfs-client-open-v1`: `path`, `fd`, `flags`, `mode`, `mode_octal`, `stat` |
 | `read PATH [--chunk N] [--max-bytes N] [--output FILE]` | `MOUNT`, `OPEN O_RDONLY`, `READ` loop to EOF/512, `CLOSE`, `UMOUNT` | `a2-tnfs-client-read-v1`: `path`, `bytes`, `output` (or `null`), `data_hex` (hex, or `null` when `--output` writes raw bytes) |
+| `checksum PATH [--chunk N] [--max-bytes N] [--expect-sha256 HEX] [--expect-crc32 HEX]` | `MOUNT`, `OPEN O_RDONLY`, `READ` loop to EOF/512, `CLOSE`, `UMOUNT` | `a2-tnfs-client-checksum-v1`: `path`, `bytes`, `chunks`, `sha256`, `crc32`, `expected_sha256`, `expected_crc32`, `verified` |
 | `write PATH (--data TEXT / --data-hex HEX / --input FILE) [--flags N] [--mode OCTAL] [--chunk N]` | `MOUNT`, `OPEN` (default `O_WRONLY+O_CREAT+O_TRUNC`), chunked `WRITE`, `CLOSE`, `STAT`, `UMOUNT` | `a2-tnfs-client-write-v1`: `path`, `flags`, `mode`, `mode_octal`, `bytes`, `chunks`, `written`, `stat` |
-| `dir PATH` | `MOUNT`, `OPENDIR`, `READDIR` loop, `CLOSEDIR`, `UMOUNT` | `a2-tnfs-client-dir-v1`: `path`, `opendirx: false`, `total`, `count`, `entries: [{name}]` |
-| `dir PATH --opendirx ...` | `MOUNT`, `OPENDIRX`, `READDIRX` loop, `CLOSEDIR`, `UMOUNT` | `a2-tnfs-client-dir-v1`: `path`, `opendirx: true`, `total`, `count`, `entries: [{name, flags, size, mtime, ctime}]` |
+| `dir PATH` (alias `readdir`) | `MOUNT`, `OPENDIR`, `READDIR` loop, `CLOSEDIR`, `UMOUNT` | `a2-tnfs-client-dir-v1`: `path`, `opendirx: false`, `total`, `count`, `entries: [{name}]` |
+| `dir PATH --opendirx ...` (alias `readdir`) | `MOUNT`, `OPENDIRX`, `READDIRX` loop, `CLOSEDIR`, `UMOUNT` | `a2-tnfs-client-dir-v1`: `path`, `opendirx: true`, `total`, `count`, `entries: [{name, flags, size, mtime, ctime}]` |
 
 `dir --opendirx` accepts `--diropt`, `--dirsort`, `--max-results`,
 `--wildcard` and `--batch`; supplying any of those without `--opendirx`
 is a usage error (exit 2). `read --max-bytes` defaults to 1 MiB and fails
 with exit 2 before returning oversized data; `--output` writes raw bytes
 and omits `data_hex` so binary payloads never have to appear in logs.
+
+`umount` is the explicit one-shot MOUNT/UMOUNT lifecycle probe; it reports
+the session id and `umounted: true` after UMOUNT succeeds (a UMOUNT status
+or transport failure is surfaced as exit 1 or 3). `readdir` is an exact
+alias for `dir` (same wire paths, options and JSON schema). `checksum`
+reads the file through the same bounded READ loop as `read`, computes
+SHA-256 and CRC32 (`zlib`, 8 lowercase hex digits), and reports the number
+of non-empty READ replies in `chunks`. `--expect-sha256` (64 hex chars)
+and `--expect-crc32` (8 hex chars) are validated locally before connecting,
+normalized to lowercase, reported as `expected_*`, and set `verified: true`
+when at least one expectation was supplied; any mismatch fails closed with
+exit 1 and stderr `checksum mismatch ...` (no JSON on stdout).
 
 `write` requires exactly one payload source: `--data` (UTF-8 text),
 `--data-hex` (raw bytes), or `--input FILE` (raw file bytes, read before
@@ -129,19 +161,19 @@ must match exactly. Local validation refuses `O_RDONLY`, unsupported
 flag bits, bad modes/chunks, invalid hex, unreadable `--input`, and empty
 or multiple payload sources with exit 2 before any session is opened.
 
-Every wire path (`stat`/`open`/`read`/`write`/`dir`) and `--mountpoint`
-is validated locally before connecting: it must start with `/`, contain
-no NUL or `..`, and encode to at most 255 UTF-8 bytes. Traversal or
-malformed paths fail closed with exit 2 and leak no session; ordinary
-dot-names such as `.HIDDEN` remain usable.
+Every wire path (`stat`/`open`/`read`/`checksum`/`write`/`dir`/`readdir`)
+and `--mountpoint` is validated locally before connecting: it must start
+with `/`, contain no NUL or `..`, and encode to at most 255 UTF-8 bytes.
+Traversal or malformed paths fail closed with exit 2 and leak no session;
+ordinary dot-names such as `.HIDDEN` remain usable.
 
 ### Exit codes and errors
 
 | Code | Meaning |
 |---:|---|
 | 0 | success; exactly one JSON object on stdout, nothing on stderr |
-| 1 | TNFS status error (`ENOENT`, `EACCES`, `EPROTO`, `EISDIR`, ...), stderr `a2-tnfs-client: <NAME> (0xNN) on <CMD>` |
-| 2 | usage, codec, local validation (`--version`, limit exceeded, bad option) or output-write error |
+| 1 | TNFS status error (`ENOENT`, `EACCES`, `EPROTO`, `EISDIR`, ...), stderr `a2-tnfs-client: <NAME> (0xNN) on <CMD>`; or `checksum` mismatch with `--expect-sha256`/`--expect-crc32` (`checksum mismatch ...`) |
+| 2 | usage, codec, local validation (`--version`, limit exceeded, bad option, bad `--expect-*` digest) or output-write error |
 | 3 | UDP transport/network error after configured retries |
 
 ## 3. Test design (SKIP != PASS)
@@ -149,42 +181,51 @@ dot-names such as `.HIDDEN` remain usable.
 `tools/test-a2_tnfs_client.py` uses pure host stdlib and loopback UDP:
 
 1. **In-process fake server:** starts `TnfsOracleServer` on ephemeral
-   `127.0.0.1`; exercises `mount`, `stat`, `open`, `read` (small, chunked,
-   empty, binary safe, `--output`, `--max-bytes`), `write`
-   (create/truncate, `--data-hex` binary, `--input`, empty, chunked,
-   append, exclusive create, read-only/missing/dir errors), plain `dir`,
-   `--opendirx` with wildcard/batch/max-results, credentials/mountpoint/
-   protocol-version options, path-traversal/relative/NUL/oversize guards,
-   all exit codes, invalid args, and asserts the fake server has **zero
-   leaked sessions** after every command, including failures. Determinism
-   is checked by byte-identical repeated output.
+   `127.0.0.1`; exercises `mount`, `umount`, `stat`, `open`, `read` (small,
+   chunked, empty, binary safe, `--output`, `--max-bytes`), `checksum`
+   (small, chunked, empty, binary, expected SHA-256/CRC32 match, uppercase
+   normalization, individual expectations, mismatch exit 1, bad digest
+   syntax, max-bytes/status errors), `write` (create/truncate, `--data-hex`
+   binary, `--input`, empty, chunked, append, exclusive create,
+   read-only/missing/dir errors), plain `dir` and `readdir` alias,
+   `--opendirx` with wildcard/batch/max-results, explicit `--json`
+   byte-identity, credentials/mountpoint/protocol-version options,
+   path-traversal/relative/NUL/oversize guards, all exit codes, invalid
+   args, and asserts the fake server has **zero leaked sessions** after
+   every command, including failures. Determinism is checked by
+   byte-identical repeated output.
 2. **Scripted bad-datagram loopback tests:** a tiny in-process UDP
    responder returns truncated/stale/wrong-command/wrong-connection-id
    responses, drops datagrams to force retries/timeouts, and verifies the
    client ignores malformed/stale replies, resends the identical packet,
    exits 3 on transport exhaustion, and still sends UMOUNT in cleanup.
-   Raw loopback framing tests send malformed/oversize requests to the
-   oracle server and prove they are dropped without session/fd mutation.
+   `umount` is also tested with a server EACCES status (exit 1) and a
+   malformed/truncated UMOUNT reply (exit 3 timeout). Raw loopback framing
+   tests send malformed/oversize requests to the oracle server and prove
+   they are dropped without session/fd mutation.
 3. **Real pinned local tnfsd:** starts
    `ROOT/toolchains/.install/bin/tnfsd` (override `A2_TNFSD`) with
    `-b 127.0.0.1 -p <free UDP port> <temporary writable root>` and waits
    for a mount probe. It runs the CLI end-to-end against that process for
-   `mount`, `stat` (file/dir/root/missing), `open`, `read` (hex, chunked,
-   binary bytes, `--output`, missing/EISDIR errors), `write`
-   (create/truncate, chunked binary, `--input`, append, exclusive create,
-   missing/dir errors), plain `dir`, `--opendirx --wildcard --batch`,
-   `--mountpoint /DIR` reading `/A.TXT`, and local path-traversal refusal
-   (no escape file created). Cleanup terminates/reaps `tnfsd` and removes
+   `mount`, `umount`, `stat` (file/dir/root/missing), `open`, `read` (hex,
+   chunked, binary bytes, `--output`, missing/EISDIR errors), `checksum`
+   (text/binary expected digest match, mismatch exit 1, explicit `--json`),
+   `write` (create/truncate, chunked binary, `--input`, append, exclusive
+   create, missing/dir errors), plain `dir` and `readdir` alias,
+   `--opendirx --wildcard --batch`, `--mountpoint /DIR` reading `/A.TXT`,
+   and local path-traversal refusal (no escape file created). Cleanup
+   terminates/reaps `tnfsd` and removes
    the temporary tree. The pinned `tnfsd` is a hard test dependency: if
    the binary is missing or not executable the test **fails** with an
    actionable message instead of skipping, so a `SKIP` can never be
    mistaken for `PASS` (`SKIP != PASS`). It does not start the repo's
    long-lived `build/run/tnfsd.pid` service, does not use port 16384, and
    does not touch `build/tnfs-root` or `scripts/tnfs.sh`.
-4. **Hygiene/wiring:** AST-checks the client for stdlib-only imports and
-   no direct socket/subprocess/eval/exec/hardware access, checks the doc,
-   host-script wiring and host-only trunk CI wiring, and verifies the
-   oracle's own loopback safety remains intact.
+4. **Hygiene/wiring:** AST-checks the client for stdlib-only imports
+   (`hashlib`/`zlib` allowed for checksums; no direct socket/subprocess/
+   eval/exec/hardware access), checks the doc, host-script wiring and
+   host-only trunk CI wiring, and verifies the oracle's own loopback
+   safety remains intact.
 
 Run:
 
@@ -198,20 +239,25 @@ verification. It uses `tempfile.TemporaryDirectory` prefixes
 
 ## 4. Proven / Tested / Trusted / Out of Scope
 
-- **Proven (HOST):** the CLI/library mount, open, read, write, dir and
-  stat operations plus A2-2245 write/append/exclusive/read-only/binary/
-  input behavior; local wire-path guard rejects relative/traversal/NUL/
-  oversize paths and traversal mountpoints with exit 2 and zero sessions;
-  malformed/stale responses are ignored, malformed requests are dropped
-  without state mutation, dropped datagrams retry with the identical
-  packet and exit 3 at timeout, and UMOUNT cleanup runs after failures;
-  zero leaked fake sessions after success and failure; deterministic JSON
-  output; exact pinned `tnfsd` loopback interop on a writable temporary
-  root including real WRITE/APPEND/EXCL, metadata readback and directory
-  listing/OPENDIRX/mountpoint roots; tests repeat cleanly and clean up
-  the real server/temp root; no guest bytes changed.
+- **Proven (HOST):** the CLI/library mount, umount, open, read, checksum,
+  write, dir/readdir and stat operations plus A2-2245 write/append/
+  exclusive/read-only/binary/input behavior and A2-2276 SHA-256/CRC32
+  checksum expected-digest match/mismatch (exit 1, no JSON) and bad-digest
+  local rejection (exit 2); explicit `--json` output byte-identical to the
+  default JSON; `umount` reports session/umounted and surfaces UMOUNT
+  status/transport failures; local wire-path guard rejects relative/
+  traversal/NUL/oversize paths and traversal mountpoints with exit 2 and
+  zero sessions; malformed/stale responses are ignored, malformed requests
+  are dropped without state mutation, dropped datagrams retry with the
+  identical packet and exit 3 at timeout, and UMOUNT cleanup runs after
+  failures; zero leaked fake sessions after success and failure;
+  deterministic JSON output; exact pinned `tnfsd` loopback interop on a
+  writable temporary root including real WRITE/APPEND/EXCL, CHECKSUM,
+  UMOUNT, readdir alias, metadata readback and directory listing/OPENDIRX/
+  mountpoint roots; tests repeat cleanly and clean up the real server/temp
+  root; no guest bytes changed.
 - **Tested (HOST commands):** `python3 -I -B -W error::ResourceWarning
-  tools/test-a2_tnfs_client.py` (17 tests, repeated deterministic runs),
+  tools/test-a2_tnfs_client.py` (21 tests, repeated deterministic runs),
   `python3 -I -B tools/test-a2_tnfs_oracle.py`,
   `python3 -I -B tools/test-a2_tnfs.py`,
   `python3 -I -B tools/test-a2tnfs.py`, `bash scripts/test-a2tnfs.sh`,
@@ -224,7 +270,9 @@ verification. It uses `tempfile.TemporaryDirectory` prefixes
   FujiNet hardware, a real remote tnfsd, and UFO/Atari mode are trusted/
   out of scope rather than proven here.
 - **Out of scope:** guest/kernel/SDK/VFS/syscall/ABI/card changes; MAME
-  boots; TCP TNFS; random-access LSEEK/TELL CLI commands, rename/delete/
+  boots; TCP TNFS (the pinned tnfsd/UDP protocol is UDP-only here);
+  standalone UMOUNT without a prior MOUNT (one-shot sessions always mount
+  first); random-access LSEEK/TELL CLI commands, rename/delete/
   mkdir commands and arbitrary seek behavior; UDP option negotiation
   beyond MOUNT; authentication policy/encryption; modifying
   `tools/a2_tnfs_oracle.py`, its vectors, `tools/a2tnfs.py`, `internal/tnfs`,
