@@ -40,6 +40,9 @@
  *                       by address), or lfsr (8-bit LFSR, seed 1, taps 0xB8).
  *                       Loaded text/rodata/data overwrite their bytes; crt0
  *                       clears .bss; .noinit stays poisoned.
+ *     --fill-aux BYTE   A2-2118: every aux bank starts as BYTE, not zero
+ *                       (dirty-RAM tests: code that reads memory it never
+ *                       wrote, e.g. a .noinit table, sees garbage)
  *     --bridge          standard input is a control channel (RESET/QUIT/ARM lines;
  *                       end of file is QUIT); prints "SIMNET udp ..." for --net
  *     --ssc-pty         the SSC's far end is a pty this sim owns: "SIMSSC NAME" (A2-944)
@@ -134,6 +137,17 @@
  *                       otherwise); the STATE line adds them up as card=
  *     --profile FILE    cycles spent at each PC after the last keys were read,
  *                       as "context pc cycles": k kernel, v VFS bank, u user
+ *     --count NAME=C:ADDR   A2-2118 work counter: how many instructions start
+ *                       at ADDR in context C (k/v/u, as --profile) after the
+ *                       last keys were read; printed as "COUNT NAME n".  Put
+ *                       ADDR on a routine's first instruction to count calls.
+ *     --count-a NAME=C:ADDR the same, plus a histogram of A at that point
+ *                       ("COUNTA NAME $AA n"): LLVM-MOS passes the first
+ *                       8-bit argument in A, so on pd_call this is the MLI
+ *                       command of every VFS call.  NAME=C:ADDR@MEM
+ *                       histograms main-memory byte MEM instead of A (the
+ *                       VFS mailbox command at $BF10 on bank59_entry).
+ *                       Up to 32 counters.
  *
  * The STATE line also gives typed= the cycle the last keys were consumed and
  * the SmartPort blocks read and written since then (the card here is instant:
@@ -223,6 +237,46 @@ static uint32_t via_period, via_count;
 static long watch = -1;
 static unsigned long sp_reads, sp_writes;
 static uint32_t prof[3][65536];
+/* A2-2118: work counters (--count / --count-a). ctr_at holds counter index+1
+ * for a (context, PC); 0 = none. */
+#define NCTR 32
+static uint8_t ctr_at[3][65536];
+static struct {
+    char name[40];
+    int hist, mem;      /* mem >= 0: histogram main memory[mem], not A */
+    unsigned long long n, h[256];
+} ctrs[NCTR];
+static int nctr;
+
+static int add_counter(const char *spec, int hist)
+{
+    const char *eq = strchr(spec, '='), *colon;
+    int c;
+    unsigned long a;
+    char *end;
+
+    if (!eq || nctr >= NCTR || (size_t)(eq - spec) >= sizeof ctrs[0].name)
+        return -1;
+    colon = eq + 1;
+    c = colon[0] == 'k' ? 0 : colon[0] == 'v' ? 1 : colon[0] == 'u' ? 2 : -1;
+    if (c < 0 || colon[1] != ':')
+        return -1;
+    a = strtoul(colon + 2, &end, 16);
+    ctrs[nctr].mem = -1;
+    if (hist && *end == '@') {
+        unsigned long m = strtoul(end + 1, &end, 16);
+
+        if (m > 0xFFFF)
+            return -1;
+        ctrs[nctr].mem = (int)m;
+    }
+    if (*end || a > 0xFFFF || ctr_at[c][a])
+        return -1;
+    memcpy(ctrs[nctr].name, spec, (size_t)(eq - spec));
+    ctrs[nctr].hist = hist;
+    ctr_at[c][a] = (uint8_t)(++nctr);
+    return 0;
+}
 static int trap_sp;
 static FILE *ssc;
 static FILE *blklog;                    /* --blocks FILE: "r|w block" per card call */
@@ -2035,6 +2089,8 @@ int main(int argc, char **argv)
                 dirty_mode = DIRTY_BYTE;
                 dirty_byte = (uint8_t)v;
             }
+        } else if (!strcmp(argv[i], "--fill-aux") && i + 1 < argc) {
+            memset(auxm, (int)strtoul(argv[++i], NULL, 0), sizeof auxm);
         } else if (!strcmp(argv[i], "--fill") && i + 3 < argc) {
             unsigned long at = strtoul(argv[i + 1], NULL, 0), n = strtoul(argv[i + 2], NULL, 0);
 
@@ -2069,6 +2125,15 @@ int main(int argc, char **argv)
             block_cycles = strtoul(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--profile") && i + 1 < argc) {
             profile = argv[++i];
+        } else if ((!strcmp(argv[i], "--count") || !strcmp(argv[i], "--count-a")) &&
+                   i + 1 < argc) {
+            int h = argv[i][7] == '-';
+
+            if (add_counter(argv[++i], h)) {
+                fprintf(stderr, "sim: bad %s %s (NAME=k|v|u:HEXADDR, <= %d)\n",
+                        h ? "--count-a" : "--count", argv[i], NCTR);
+                return 2;
+            }
         } else if (!strcmp(argv[i], "--stuck") && i + 1 < argc) {
             stuck = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--max") && i + 1 < argc) {
@@ -2197,6 +2262,19 @@ int main(int argc, char **argv)
                     ssc_in_fd = -1;
                 for (ssize_t k = 0; k < n; k++)
                     sscq[sscqt++ % 256] = in[k];
+            }
+        }
+        if (nctr && consumed && vrEmu6502GetOpcodeCycle(cpu) == 0) {
+            /* A2-2118: an instruction starts at PC on this tick */
+            uint16_t at = vrEmu6502GetPC(cpu);
+            unsigned vfs = mainm[0x54] ? mainm[0x54] : 59;
+            int k = ctr_at[altzp ? 2 : ramrd && bank == vfs ? 1 : 0][at];
+
+            if (k) {
+                ctrs[k - 1].n++;
+                if (ctrs[k - 1].hist)
+                    ctrs[k - 1].h[ctrs[k - 1].mem >= 0 ? mainm[ctrs[k - 1].mem]
+                                                        : vrEmu6502GetAcc(cpu)]++;
             }
         }
         vrEmu6502Tick(cpu);
@@ -2527,6 +2605,15 @@ int main(int argc, char **argv)
            ramwrt, altzp, bank, store80, vrEmu6502GetPC(cpu), cycles, next,
            nonk, rebooted, minsp, ssc_cmd, ssc_ctl, consumed, sp_reads,
            sp_writes, card_cycles);
+    for (i = 0; i < nctr; i++) {
+        int v;
+
+        printf("COUNT %s %llu\n", ctrs[i].name, ctrs[i].n);
+        if (ctrs[i].hist)
+            for (v = 0; v < 256; v++)
+                if (ctrs[i].h[v])
+                    printf("COUNTA %s $%02X %llu\n", ctrs[i].name, v, ctrs[i].h[v]);
+    }
     if (nsc_on)
         printf("NSC resets=%u pattern=%u data=%u miss=%u irqopen=%u c3rom=%d cxrom=%d\n",
                nsc_resets, nsc_pattern, nsc_data, nsc_miss, nsc_open, slotc3rom, intcxrom);
