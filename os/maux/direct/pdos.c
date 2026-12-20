@@ -996,14 +996,31 @@ static uint8_t do_get_info(void)
         return e;
     if (run && node.mode & 04000)
         note_suid();
-    clear(arg, 15);
-    arg[0] = access_of(&node);
+    /* every one of the 15 result bytes is written below; arg[0] is still
+     * the parameter count until the access byte goes in, last */
     arg[1] = type_of(&node);
     wr16(arg + 2, node.gid);
     arg[4] = storage_of(&node);
     wr16(arg + 5, (uint16_t)blocks_of(node.size));
     to_prodos(node.mtime, arg + 7);
-    to_prodos(node.mtime, arg + 11);
+    {
+        /* +14..+17, the create date and time: the mod date again -- or,
+         * A2-2465, for a list of 11 parameters (the kernel's PRC_GFI
+         * passes the caller's 10 or 11, patch 0050), the 3-byte EOF and
+         * $FF, an hour no ProDOS time has.  Nothing is lost (create is
+         * always mod here), and the SDK's stat() needs no OPEN + GET_EOF
+         * + CLOSE.  ProDOS's own 10 are answered byte for byte as before.
+         * A file's size is below 16 MiB, so its top byte is 0 again after. */
+        uint8_t *top = (uint8_t *)&node.size + 3;
+        const uint8_t *src = arg + 7;
+
+        if (arg[0] & 1) {
+            *top = 0xFF;
+            src = (const uint8_t *)&node.size;
+        }
+        mx_copy(arg + 11, src, 4);
+        *top = 0;
+    }
     if (is_root(path1)) {
         /* the volume: aux = size, blocks = in use, in 512-byte blocks */
         mx_statfs_t s;
@@ -1016,6 +1033,7 @@ static uint8_t do_get_info(void)
         wr16(arg + 2, (uint16_t)(total * 2));
         wr16(arg + 5, (uint16_t)((total - (uint16_t)s.free_blocks) * 2));
     }
+    arg[0] = access_of(&node);
     return reply(3, arg, 15);
 }
 
@@ -1399,8 +1417,8 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
     i = (uint8_t)(cmd - 0xC0);
     if (pd_cin(arg, parms, plens[i]))
         return E_PARAM;
-    if (arg[0] != pcounts[i])
-        return E_PCOUNT;
+    if (arg[0] != pcounts[i] && (cmd != 0xC4 || arg[0] != 11))
+        return E_PCOUNT;    /* A2-2465: GET_FILE_INFO may also ask for the EOF */
 #ifdef A2_TMPFS
     if (TMPFS_BANK != TMPFS_NONE && cmd == 0xCC && !arg[1])
         tmpfs_execute(cmd); /* a volume-wide close still closes the Minix side */

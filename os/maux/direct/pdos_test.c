@@ -212,6 +212,18 @@ static uint8_t rename2(const char *a, const char *b)
 
 static uint8_t gfi(const char *path) { return mli_path(0xC4, 10, path); }
 
+/* A2-2465: GET_FILE_INFO with `count` parameters and $A5 preset at
+ * +18..+20, so a reply past the 18-byte ProDOS list shows. */
+static uint8_t gfi_n(uint8_t count, const char *path)
+{
+    memset(mainm + PARMS, 0, 32);
+    mainm[PARMS] = count;
+    p16(PARMS + 1, PATH1);
+    pstr(PATH1, path);
+    mainm[PARMS + 18] = mainm[PARMS + 19] = mainm[PARMS + 20] = 0xA5;
+    return pd_call(0xC4, PARMS);
+}
+
 /* Force the ordinary zone cache cold without changing file metadata. */
 static void evict_zones(void)
 {
@@ -1240,6 +1252,28 @@ int main(int argc, char **argv)
     CHECK(gfi("/tmp/new") == 0 && mainm[PARMS + 3] == 0xE3 &&
           mainm[PARMS + 4] == 0x04 && mainm[PARMS + 7] == 1 &&
           g16(PARMS + 8) == 1, "GFI of the new file");
+    /* A2-2465: 11 parameters get the EOF in place of the create date and
+     * time (+14..+16, $FF at +17); ProDOS's 10 are answered as before
+     * (create = mod date); nothing past +17 is written; other counts
+     * are refused */
+    {
+        uint8_t ten[15];
+
+        CHECK(gfi_n(10, "/tmp/new") == 0 && g16(PARMS + 8) == 1 &&
+              !memcmp(mainm + PARMS + 10, mainm + PARMS + 14, 4) &&
+              mainm[PARMS + 17] != 0xFF && mainm[PARMS + 18] == 0xA5 &&
+              mainm[PARMS + 19] == 0xA5 && mainm[PARMS + 20] == 0xA5,
+              "GFI of 10: create == mod date, +18..+20 untouched");
+        memcpy(ten, mainm + PARMS + 3, 15);
+        CHECK(gfi_n(11, "/tmp/new") == 0 && !memcmp(ten, mainm + PARMS + 3, 11) &&
+              mainm[PARMS + 14] == 100 && !mainm[PARMS + 15] && !mainm[PARMS + 16] &&
+              mainm[PARMS + 17] == 0xFF && mainm[PARMS + 18] == 0xA5,
+              "GFI of 11: the same first 11 bytes, EOF 100 at +14, $FF at +17");
+    }
+    CHECK(gfi_n(12, "/tmp/new") == 0x04 && gfi_n(9, "/tmp/new") == 0x04,
+          "GFI of 9 or 12: bad count");
+    CHECK(gfi_n(11, "/tmp/nope") == 0x46 && mainm[PARMS + 17] == 0,
+          "GFI of 11, no file: nothing written");
 
     /* attributes: aux is gid, type BIN sets x, no write access = read only */
     CHECK(create("/tmp/prog", 0x06, 0x0800, 1) == 0, "create BIN");

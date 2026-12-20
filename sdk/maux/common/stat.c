@@ -8,6 +8,13 @@
 #include <sys/stat.h>
 #include "internal.h"
 
+/* A2-2465: 11 parameters ask the direct kernel (PRC_GFI, kernel patch
+ * 0050, and pdos.c do_get_info) for a file's EOF in place of the create
+ * date and time: +14..+16, with $FF at +17, an hour no ProDOS time has
+ * (its create date is always the mod date).  The list stays the 18 bytes
+ * of ProDOS's 10.  Any other answer (an older kernel, which reads only
+ * the count's path; tmpfs; "/dev"; ProDOS) is the ordinary 10 fields, and
+ * a file then takes the OPEN + GET_EOF + CLOSE path. */
 static unsigned char gfi[18];
 
 static void fill(struct stat *st, unsigned char access, unsigned char type,
@@ -37,11 +44,11 @@ static unsigned long eof3(const unsigned char *p)
 
 int stat(const char *path, struct stat *st)
 {
-    unsigned char e, op[8];
+    unsigned char e;
     memset(st, 0, sizeof *st);
     if ((e = maux_mkpath(maux_path, path)) != 0)
         return maux_fail(e);
-    gfi[0] = 10;
+    gfi[0] = 11;
     gfi[1] = (unsigned char)(unsigned)maux_path;
     gfi[2] = (unsigned)maux_path >> 8;
     if ((e = maux_syscall(MLI_GETINFO, gfi)) != 0)
@@ -50,7 +57,8 @@ int stat(const char *path, struct stat *st)
     st->st_auxtype = gfi[5] | (gfi[6] << 8);
     st->st_blocks = gfi[8] | (gfi[9] << 8);
     st->st_mtime = st->st_atime = maux_prodos_time(gfi[10] | (gfi[11] << 8), gfi[12] | (gfi[13] << 8));
-    st->st_ctime = maux_prodos_time(gfi[14] | (gfi[15] << 8), gfi[16] | (gfi[17] << 8));
+    st->st_ctime = gfi[17] == 0xFF ? st->st_mtime     /* the EOF is there */
+        : maux_prodos_time(gfi[14] | (gfi[15] << 8), gfi[16] | (gfi[17] << 8));
     if (gfi[7] == 0x0F)             /* volume: st_size stays 0 */
         return 0;
     if (gfi[7] == 0x0D) {           /* subdirectory (A2-2119) */
@@ -69,19 +77,27 @@ int stat(const char *path, struct stat *st)
         sz[3] = (unsigned char)(blk >> 15);
         return 0;
     }
-    /* size: OPEN + GET_EOF + CLOSE (read intent, as maux's find -size) */
-    op[0] = 0x83;
-    op[1] = (unsigned char)(unsigned)maux_path;
-    op[2] = (unsigned)maux_path >> 8;
-    op[3] = op[4] = op[5] = 0;
-    if (maux_syscall(MLI_OPEN, op) == 0) {
-        op[0] = 2;
-        op[1] = op[5];
-        if (maux_syscall(MLI_GETEOF, op) == 0)
-            st->st_size = eof3(op + 2);
-        op[0] = 1;
-        maux_syscall(MLI_CLOSE, op);
+    if (gfi[17] != 0xFF) {
+        /* no EOF from the kernel: OPEN + GET_EOF + CLOSE (read intent,
+         * as maux's find -size).  The lists reuse gfi, whose fields are
+         * read by now: OPEN at +3 (ref at +8), GET_EOF and CLOSE at +12,
+         * so GET_EOF leaves the EOF at +14 just where the kernel puts it
+         * (0 if OPEN or GET_EOF fails, as before). */
+        unsigned char *op = gfi + 3;
+        op[0] = 0x83;
+        op[1] = gfi[1];
+        op[2] = gfi[2];
+        op[3] = op[4] = op[5] = 0;
+        gfi[14] = gfi[15] = gfi[16] = 0;
+        if (maux_syscall(MLI_OPEN, op) == 0) {
+            gfi[12] = 2;
+            gfi[13] = op[5];
+            maux_syscall(MLI_GETEOF, gfi + 12);
+            gfi[12] = 1;
+            maux_syscall(MLI_CLOSE, gfi + 12);
+        }
     }
+    memcpy(&st->st_size, gfi + 14, 3);  /* the EOF, little-endian */
     return 0;
 }
 
