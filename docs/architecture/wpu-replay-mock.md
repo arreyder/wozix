@@ -57,6 +57,37 @@ twice (normalized CLI output must match) and compares the `-trace`
 register-access files byte-for-byte; the same script is wired into
 `scripts/test-trunk-ci.sh --host-only` (A2-2417).
 
+## Error-path hardening (A2-2472)
+
+Post-AT1 replay hardening closes malformed/truncated-input and error-path
+gaps without changing the wire protocol or any shipped corpus:
+
+- **Fail-closed corpus validation:** `LoadCorpus` rejects truncated JSON,
+trailing JSON values or garbage, empty/duplicate step names, unknown
+ops (only `""`, `"frame"`, `"soft_reset"`, `"bad_crc_ping"`), out-of-range
+type/status/offset/total_len fields, conflicting `*_hex`/`*_ascii`
+selectors, malformed hex fields (including `expect_payload_hex`, which
+`Replay` also validates directly), and malformed `expect_crc32` before
+any step runs. A valid `"op":"frame"` remains accepted.
+- **Replay fail-closed checks:** direct `Replay` callers get a failing
+step for an unknown op or malformed `expect_payload_hex` instead of
+silently treating the op as a frame or comparing an empty decoded
+expectation; a bad-CRC expectation mismatch fails the step and exits 1.
+- **Mock request parsing:** `MockBackend.Transact` rejects empty/truncated
+headers, truncated payloads/CRC, trailing bytes, and oversize lengths as
+`FAULT` `StBadLen`; bad magic/version as `StBadMagic`/`StBadVersion`; and
+CRC mismatches as `StBadCRC`. Malformed requests do not wedge the mock
+for the next valid frame.
+- **Bridge/stream error mapping:** `RegFile.result` uses `errors.Is` so a
+wrapped `ErrTimeout` still maps to `StBridgeTimeout` (not `StBridgeIO`),
+EOF/other backend errors map to `StBridgeIO`, and `StreamBackend`
+rejects short writes while resynchronising on bad-CRC/truncated/stray
+frames; silent or EOF peers are bounded by the per-frame timeout.
+- **Regression coverage:** `internal/wpuhil/error_path_test.go` covers
+these paths; `scripts/test-wpu-replay-mock.sh` (in `--host-only`) adds
+CLI malformed/truncated/trailing-corpus, bad expect hex, unknown op,
+CRC-mismatch step failure, missing-file and deterministic replay checks.
+
 ## Trusted boundary
 
 The mock models the crc32 module semantics only (EXEC = CRC-32/IEEE of
