@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""a2forth -- small HOST-side 16-bit Forth reference interpreter (A2-2154).
+"""a2forth -- small HOST-side bounded 16-bit Forth reference interpreter (A2-2154/A2-2281).
 
 This is a deterministic reference model for the Forth dialect planned for
 the Apple II / Wozix guest (see docs/a2forth.md).  It is HOST-only: no
@@ -19,16 +19,27 @@ Model:
   * DO takes ( limit start -- ) so `10 0 DO I . LOOP` prints 0..9.
   * Division truncates the quotient toward zero; MOD has the dividend's sign.
   * Memory cells are stored little-endian; words are case-insensitive.
+  * Bounded execution (A2-2281): step, call-depth, data-stack, return-stack,
+    output, source-size and optional wall-clock timeout limits fail closed
+    with ForthLimitError instead of hanging or exhausting memory.
+  * `--json` emits deterministic a2forth-result-v1 objects (including error
+    state); `--script FILE` runs a bounded a2forth-script-v1 validator
+    manifest of independent cases and emits a2forth-script-result-v1.
 
 Usage:
     python3 tools/a2forth.py -e ': SQUARE DUP * ; 9 SQUARE .'
     python3 tools/a2forth.py program.fs
+    python3 tools/a2forth.py --json -e '1 2 + .'
+    python3 tools/a2forth.py --script tests.fs.json [--json]
     python3 tools/a2forth.py --words
 
-Exit status: 0 ok, 1 Forth error, 2 usage / file error.
+Exit status: 0 ok, 1 Forth error/limit or validator failure, 2 usage/file/input error.
 """
 import argparse
+import json
+import math
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,9 +50,34 @@ DATA_START = 0x8000
 MEM_SIZE = 0x10000
 DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
+DEFAULT_MAX_STEPS = 1_000_000
+DEFAULT_MAX_DEPTH = 128
+DEFAULT_MAX_STACK = 256
+DEFAULT_MAX_RSTACK = 128
+DEFAULT_MAX_OUTPUT = 65536
+DEFAULT_MAX_SOURCE_BYTES = 65536
+MAX_DEPTH_CEILING = 200
+MAX_STEPS_CEILING = 10_000_000
+MAX_STACK_CEILING = 65535
+MAX_OUTPUT_CEILING = 1_048_576
+MAX_SOURCE_BYTES_CEILING = 1_048_576
+MAX_SCRIPT_CASES = 256
+MAX_SCRIPT_BYTES = 1_048_576
+SCRIPT_SCHEMA = "a2forth-script-v1"
+RESULT_SCHEMA = "a2forth-result-v1"
+SCRIPT_RESULT_SCHEMA = "a2forth-script-result-v1"
+
 
 class ForthError(Exception):
     """Forth source/runtime error (undefined word, stack underflow, ...)."""
+
+
+class ForthLimitError(ForthError):
+    """Deterministic execution bound or optional wall-clock timeout exceeded."""
+
+
+class InputError(ValueError):
+    """CLI source/input/script validation error (exit 2)."""
 
 
 def u16(value):
@@ -122,7 +158,41 @@ class Word:
 
 
 class ForthMachine:
-    def __init__(self):
+    def __init__(self, max_steps=DEFAULT_MAX_STEPS,
+                 max_depth=DEFAULT_MAX_DEPTH,
+                 max_stack=DEFAULT_MAX_STACK,
+                 max_rstack=DEFAULT_MAX_RSTACK,
+                 max_output=DEFAULT_MAX_OUTPUT,
+                 timeout=None, clock=None):
+        for name, value, ceiling in (
+                ("max_steps", max_steps, MAX_STEPS_CEILING),
+                ("max_depth", max_depth, MAX_DEPTH_CEILING),
+                ("max_stack", max_stack, MAX_STACK_CEILING),
+                ("max_rstack", max_rstack, MAX_STACK_CEILING),
+                ("max_output", max_output, MAX_OUTPUT_CEILING)):
+            if (isinstance(value, bool) or not isinstance(value, int) or
+                    not 1 <= value <= ceiling):
+                raise ValueError("%s must be an integer in 1..%d" %
+                                 (name, ceiling))
+        if timeout is not None:
+            if (isinstance(timeout, bool) or
+                    not isinstance(timeout, (int, float)) or
+                    not math.isfinite(timeout) or timeout <= 0):
+                raise ValueError("timeout must be a positive finite number")
+            timeout = float(timeout)
+        if clock is not None and not callable(clock):
+            raise ValueError("clock must be callable")
+        self.max_steps = max_steps
+        self.steps = 0
+        self.max_depth = max_depth
+        self.call_depth = 0
+        self.max_stack = max_stack
+        self.max_rstack = max_rstack
+        self.max_output = max_output
+        self._output_len = 0
+        self.timeout = timeout
+        self._clock = time.monotonic if clock is None else clock
+        self._deadline = None
         self.mem = bytearray(MEM_SIZE)
         self.here = DATA_START
         self.stack = []
@@ -146,12 +216,41 @@ class ForthMachine:
 
     def clear_output(self):
         self._output.clear()
+        self._output_len = 0
+
+    def _check_output_room(self, count):
+        if self._output_len + count > self.max_output:
+            raise ForthLimitError(
+                "output limit exceeded (max_output=%d)" % self.max_output)
 
     def write(self, text):
+        self._check_output_room(len(text))
         self._output.append(text)
+        self._output_len += len(text)
 
     def push(self, value):
+        if len(self.stack) >= self.max_stack:
+            raise ForthLimitError(
+                "data stack overflow (max_stack=%d)" % self.max_stack)
         self.stack.append(u16(value))
+
+    def _check_return_capacity(self):
+        if len(self.rstack) + len(self.loops) >= self.max_rstack:
+            raise ForthLimitError(
+                "return stack overflow (max_rstack=%d)" % self.max_rstack)
+
+    def _start_timeout(self):
+        if self.timeout is not None and self._deadline is None:
+            self._deadline = self._clock() + self.timeout
+
+    def _tick(self):
+        if self._deadline is not None and self._clock() > self._deadline:
+            raise ForthLimitError(
+                "timeout exceeded (timeout=%gs)" % self.timeout)
+        if self.steps >= self.max_steps:
+            raise ForthLimitError(
+                "step limit exceeded (max_steps=%d)" % self.max_steps)
+        self.steps += 1
 
     def pop(self):
         if not self.stack:
@@ -234,12 +333,14 @@ class ForthMachine:
         valid_digits = DIGITS[:num_base]
         if any(ch not in valid_digits for ch in upper):
             return None
+        limit = 32768 if sign < 0 else 65535
         value = 0
         for ch in upper:
             value = value * num_base + DIGITS.index(ch)
+            if value > limit:
+                shown = original if len(original) <= 32 else original[:29] + "..."
+                raise ForthError("number out of 16-bit range: %s" % shown)
         value *= sign
-        if not -32768 <= value <= 65535:
-            raise ForthError("number out of 16-bit range: %s" % original)
         return u16(value)
 
     def _abort_compile(self):
@@ -250,6 +351,7 @@ class ForthMachine:
 
     def run(self, source):
         """Evaluate a complete source string (definitions must be closed)."""
+        self._start_timeout()
         scanner = Scanner(source)
         try:
             while True:
@@ -266,6 +368,7 @@ class ForthMachine:
         return self
 
     def _eval_token(self, token, scanner):
+        self._tick()
         upper = token.upper()
         word = self.words.get(upper)
         if self.compiling:
@@ -302,11 +405,16 @@ class ForthMachine:
             raise ForthError("bad word kind: %s" % word.kind)
 
     def _run_colon(self, word):
+        if self.call_depth >= self.max_depth:
+            raise ForthLimitError(
+                "call depth limit exceeded (max_depth=%d)" % self.max_depth)
+        self.call_depth += 1
         body = word.body
         ip = 0
         base_loop_depth = len(self.loops)
         try:
             while ip < len(body):
+                self._tick()
                 ins = body[ip]
                 op = ins[0]
                 if op == "call":
@@ -326,6 +434,7 @@ class ForthMachine:
                 elif op == "do":
                     start = self.pop()
                     limit = self.pop()
+                    self._check_return_capacity()
                     self.loops.append([limit, start])
                     ip += 1
                 elif op == "loop":
@@ -350,6 +459,7 @@ class ForthMachine:
                     raise ForthError("bad instruction: %r" % (ins,))
         finally:
             # EXIT (or an error) unwinds only loops started in this call.
+            self.call_depth -= 1
             del self.loops[base_loop_depth:]
 
     # ---- core primitives -------------------------------------------------
@@ -756,7 +866,9 @@ def w_ugt(m, _):
 
 
 def w_to_r(m, _):
-    m.rstack.append(m.pop())
+    value = m.pop()
+    m._check_return_capacity()
+    m.rstack.append(value)
 
 
 def w_r_from(m, _):
@@ -889,7 +1001,9 @@ def w_space(m, _):
 
 
 def w_spaces(m, _):
-    m.write(" " * m.pop())
+    count = m.pop()
+    m._check_output_room(count)
+    m.write(" " * count)
 
 
 def w_dot(m, _):
@@ -1103,41 +1217,446 @@ def w_j(m, _):
     m.push(m.loops[-2][1])
 
 
+# ---- CLI support ---------------------------------------------------------
+def _int_type(name, lo, hi):
+    def parse(text):
+        try:
+            value = int(text, 10)
+        except (TypeError, ValueError) as exc:
+            raise argparse.ArgumentTypeError(
+                "%s: expected integer" % name) from exc
+        if not lo <= value <= hi:
+            raise argparse.ArgumentTypeError(
+                "%s: expected %d..%d" % (name, lo, hi))
+        return value
+    return parse
+
+
+def _arg_timeout(text):
+    try:
+        value = float(text)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            "--timeout: expected seconds") from exc
+    if not math.isfinite(value) or not (0.001 <= value <= 300.0):
+        raise argparse.ArgumentTypeError(
+            "--timeout: expected 0.001..300 seconds")
+    return value
+
+
+def _utf8_bytes(text, what):
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InputError("%s is not valid UTF-8: %s" % (what, exc)) from exc
+
+
+def _read_text_file(path, max_bytes, what, limit_name):
+    try:
+        with Path(path).open("rb") as fh:
+            data = fh.read(max_bytes + 1)
+    except OSError as exc:
+        raise InputError("%s: %s" % (what, exc)) from exc
+    if len(data) > max_bytes:
+        raise InputError("%s exceeds %s %d bytes" %
+                         (what, limit_name, max_bytes))
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InputError("%s is not valid UTF-8: %s" % (what, exc)) from exc
+
+
+def _read_stdin_bounded(max_bytes):
+    raw_stream = getattr(sys.stdin, "buffer", None)
+    if raw_stream is not None:
+        data = raw_stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise InputError(
+                "standard input exceeds --max-source-bytes %d bytes" %
+                max_bytes)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise InputError(
+                "standard input is not valid UTF-8: %s" % exc) from exc
+    text = sys.stdin.read(max_bytes + 1)
+    if len(_utf8_bytes(text, "standard input")) > max_bytes:
+        raise InputError(
+            "standard input exceeds --max-source-bytes %d bytes" % max_bytes)
+    return text
+
+
+def _make_machine(args):
+    return ForthMachine(
+        max_steps=args.max_steps, max_depth=args.max_depth,
+        max_stack=args.max_stack, max_rstack=args.max_rstack,
+        max_output=args.max_output, timeout=args.timeout)
+
+
+def _result_payload(mode, machine, status="ok", exit_code=0,
+                    error=None, error_kind=None):
+    return {
+        "schema": RESULT_SCHEMA,
+        "status": status,
+        "exit_code": exit_code,
+        "mode": mode,
+        "error": error,
+        "error_kind": error_kind,
+        "output": machine.output_text,
+        "stack": list(machine.stack),
+        "base": machine.base,
+        "here": machine.here,
+        "steps": machine.steps,
+        "dictionary": sorted(w.name for w in machine.words.values()),
+    }
+
+
+def _print_json(payload):
+    print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _load_script(path, max_source_bytes):
+    text = _read_text_file(path, MAX_SCRIPT_BYTES,
+                           "script %s" % path, "script size limit")
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise InputError("script %s: invalid JSON: %s" % (path, exc)) from exc
+    if not isinstance(doc, dict):
+        raise InputError("script %s: top level must be an object" % path)
+    extra = set(doc) - {"schema", "cases"}
+    if extra:
+        raise InputError("script %s: unknown key(s): %s" %
+                         (path, ", ".join(sorted(extra))))
+    if doc.get("schema") != SCRIPT_SCHEMA:
+        raise InputError("script %s: schema must be %r" %
+                         (path, SCRIPT_SCHEMA))
+    cases = doc.get("cases")
+    if not isinstance(cases, list) or not cases:
+        raise InputError("script %s: cases must be a non-empty list" % path)
+    if len(cases) > MAX_SCRIPT_CASES:
+        raise InputError("script %s: too many cases (%d > %d)" %
+                         (path, len(cases), MAX_SCRIPT_CASES))
+    normalized = []
+    seen = set()
+    allowed_expect = {"output", "stack", "base", "here",
+                      "error", "error_contains"}
+    for idx, case in enumerate(cases, 1):
+        where = "script %s case %d" % (path, idx)
+        if not isinstance(case, dict):
+            raise InputError("%s must be an object" % where)
+        extra = set(case) - {"name", "source", "expect"}
+        if extra:
+            raise InputError("%s: unknown key(s): %s" %
+                             (where, ", ".join(sorted(extra))))
+        name = case.get("name")
+        if (not isinstance(name, str) or not 1 <= len(name) <= 128 or
+                any(ord(ch) < 32 for ch in name)):
+            raise InputError(
+                "%s: name must be a 1..128 char printable string" % where)
+        if name in seen:
+            raise InputError("%s: duplicate case name %r" % (where, name))
+        seen.add(name)
+        source = case.get("source")
+        if not isinstance(source, str):
+            raise InputError("%s (%s): source must be a string" %
+                             (where, name))
+        if len(_utf8_bytes(source, "%s (%s): source" % (where, name))) > \
+                max_source_bytes:
+            raise InputError(
+                "%s (%s): source exceeds --max-source-bytes %d bytes" %
+                (where, name, max_source_bytes))
+        expect = case.get("expect", {})
+        if not isinstance(expect, dict):
+            raise InputError("%s (%s): expect must be an object" %
+                             (where, name))
+        extra = set(expect) - allowed_expect
+        if extra:
+            raise InputError("%s (%s): unknown expectation key(s): %s" %
+                             (where, name, ", ".join(sorted(extra))))
+        normalized_expect = {}
+        if "error" in expect and "error_contains" in expect:
+            raise InputError(
+                "%s (%s): use error or error_contains, not both" %
+                (where, name))
+        if "error" in expect or "error_contains" in expect:
+            for key in ("output", "stack", "base", "here"):
+                if key in expect:
+                    raise InputError(
+                        "%s (%s): error expectation cannot combine with %s" %
+                        (where, name, key))
+            for key in ("error", "error_contains"):
+                if key in expect:
+                    value = expect[key]
+                    if not isinstance(value, str) or not value:
+                        raise InputError(
+                            "%s (%s): %s must be a non-empty string" %
+                            (where, name, key))
+                    normalized_expect[key] = value
+        if "output" in expect:
+            if not isinstance(expect["output"], str):
+                raise InputError(
+                    "%s (%s): output must be a string" % (where, name))
+            normalized_expect["output"] = expect["output"]
+        if "stack" in expect:
+            stack = expect["stack"]
+            if (not isinstance(stack, list) or
+                    any(not _is_int(v) or not 0 <= v <= 65535
+                        for v in stack)):
+                raise InputError(
+                    "%s (%s): stack must be a list of 0..65535 integers" %
+                    (where, name))
+            normalized_expect["stack"] = list(stack)
+        if "base" in expect:
+            if not _is_int(expect["base"]) or not 2 <= expect["base"] <= 36:
+                raise InputError(
+                    "%s (%s): base must be an integer 2..36" %
+                    (where, name))
+            normalized_expect["base"] = expect["base"]
+        if "here" in expect:
+            if not _is_int(expect["here"]) or not 0 <= expect["here"] <= 65535:
+                raise InputError(
+                    "%s (%s): here must be an integer 0..65535" %
+                    (where, name))
+            normalized_expect["here"] = expect["here"]
+        normalized.append({"name": name, "source": source,
+                           "expect": normalized_expect})
+    return normalized
+
+
+def _check_expectations(expect, machine, err, err_kind):
+    mismatches = []
+    if "error" in expect or "error_contains" in expect:
+        if err is None:
+            if "error" in expect:
+                mismatches.append("expected error %r but got success" %
+                                  expect["error"])
+            else:
+                mismatches.append(
+                    "expected error containing %r but got success" %
+                    expect["error_contains"])
+        elif "error" in expect and err != expect["error"]:
+            mismatches.append("error: expected %r got %r" %
+                              (expect["error"], err))
+        elif "error_contains" in expect and \
+                expect["error_contains"] not in err:
+            mismatches.append("error: expected substring %r in %r" %
+                              (expect["error_contains"], err))
+        return mismatches
+    if err is not None:
+        mismatches.append("unexpected %s error: %s" %
+                          (err_kind or "forth", err))
+        return mismatches
+    if "output" in expect and machine.output_text != expect["output"]:
+        mismatches.append("output: expected %r got %r" %
+                          (expect["output"], machine.output_text))
+    if "stack" in expect and list(machine.stack) != expect["stack"]:
+        mismatches.append("stack: expected %r got %r" %
+                          (expect["stack"], list(machine.stack)))
+    if "base" in expect and machine.base != expect["base"]:
+        mismatches.append("base: expected %d got %d" %
+                          (expect["base"], machine.base))
+    if "here" in expect and machine.here != expect["here"]:
+        mismatches.append("here: expected %d got %d" %
+                          (expect["here"], machine.here))
+    return mismatches
+
+
+def _run_script(cases, args):
+    results = []
+    passed = 0
+    failed = 0
+    for case in cases:
+        machine = _make_machine(args)
+        err = None
+        err_kind = None
+        try:
+            machine.run(case["source"])
+        except ForthError as exc:
+            err = str(exc)
+            err_kind = "limit" if isinstance(exc, ForthLimitError) else "forth"
+        mismatches = _check_expectations(
+            case["expect"], machine, err, err_kind)
+        ok = not mismatches
+        if ok:
+            passed += 1
+        else:
+            failed += 1
+        results.append({
+            "name": case["name"],
+            "status": "pass" if ok else "fail",
+            "ok": ok,
+            "error": err,
+            "error_kind": err_kind,
+            "output": machine.output_text,
+            "stack": list(machine.stack),
+            "base": machine.base,
+            "here": machine.here,
+            "steps": machine.steps,
+            "mismatches": mismatches,
+        })
+    return {
+        "schema": SCRIPT_RESULT_SCHEMA,
+        "status": "ok" if failed == 0 else "failed",
+        "exit_code": 0 if failed == 0 else 1,
+        "total": len(cases),
+        "passed": passed,
+        "failed": failed,
+        "error": None,
+        "error_kind": None,
+        "cases": results,
+    }
+
+
+def _print_script_plain(result):
+    for case in result["cases"]:
+        if case["ok"]:
+            print("PASS %s" % case["name"])
+        else:
+            print("FAIL %s: %s" %
+                  (case["name"], "; ".join(case["mismatches"])))
+    print("%d passed, %d failed" % (result["passed"], result["failed"]))
+
+
+def _script_error_payload(error):
+    return {
+        "schema": SCRIPT_RESULT_SCHEMA,
+        "status": "error",
+        "exit_code": 2,
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "error": error,
+        "error_kind": "input",
+        "cases": [],
+    }
+
+
 # ---- CLI -----------------------------------------------------------------
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="HOST-side 16-bit Forth reference interpreter (A2-2154)")
+        description="HOST-side bounded 16-bit Forth reference interpreter "
+                    "(A2-2154/A2-2281)")
     parser.add_argument("source", nargs="?",
                         help="Forth source file (default: stdin; - for stdin)")
     parser.add_argument("-e", "--eval", action="append", default=[],
                         metavar="CODE", help="evaluate source string (repeatable)")
     parser.add_argument("--words", action="store_true",
                         help="list dictionary words and exit")
+    parser.add_argument("--script", metavar="FILE",
+                        help="run JSON validator manifest (schema %s)" %
+                        SCRIPT_SCHEMA)
+    parser.add_argument("--json", action="store_true",
+                        help="emit deterministic JSON result instead of raw output")
+    parser.add_argument("--max-steps",
+                        type=_int_type("--max-steps", 1, MAX_STEPS_CEILING),
+                        default=DEFAULT_MAX_STEPS, metavar="N",
+                        help="instruction/token step limit (default %d)" %
+                        DEFAULT_MAX_STEPS)
+    parser.add_argument("--max-depth",
+                        type=_int_type("--max-depth", 1, MAX_DEPTH_CEILING),
+                        default=DEFAULT_MAX_DEPTH, metavar="N",
+                        help="colon/recursion call depth limit 1..%d "
+                        "(default %d)" % (MAX_DEPTH_CEILING, DEFAULT_MAX_DEPTH))
+    parser.add_argument("--max-stack",
+                        type=_int_type("--max-stack", 1, MAX_STACK_CEILING),
+                        default=DEFAULT_MAX_STACK, metavar="N",
+                        help="data stack cell limit (default %d)" %
+                        DEFAULT_MAX_STACK)
+    parser.add_argument("--max-rstack",
+                        type=_int_type("--max-rstack", 1, MAX_STACK_CEILING),
+                        default=DEFAULT_MAX_RSTACK, metavar="N",
+                        help="return+loop stack cell limit (default %d)" %
+                        DEFAULT_MAX_RSTACK)
+    parser.add_argument("--max-output",
+                        type=_int_type("--max-output", 1, MAX_OUTPUT_CEILING),
+                        default=DEFAULT_MAX_OUTPUT, metavar="N",
+                        help="output character limit (default %d)" %
+                        DEFAULT_MAX_OUTPUT)
+    parser.add_argument("--max-source-bytes",
+                        type=_int_type("--max-source-bytes", 1,
+                                       MAX_SOURCE_BYTES_CEILING),
+                        default=DEFAULT_MAX_SOURCE_BYTES, metavar="N",
+                        help="per-source UTF-8 byte limit (default %d)" %
+                        DEFAULT_MAX_SOURCE_BYTES)
+    parser.add_argument("--timeout", type=_arg_timeout, default=None,
+                        metavar="SECONDS",
+                        help="optional wall-clock limit per invocation or "
+                             "validator case (0.001..300)")
     args = parser.parse_args(argv)
 
-    machine = ForthMachine()
-    try:
-        if args.words:
-            print(" ".join(sorted(w.name for w in machine.words.values())))
-            return 0
-        if args.eval and args.source:
-            parser.error("use either --eval or a source file, not both")
-        sources = list(args.eval)
-        if not sources:
-            if args.source and args.source != "-":
-                try:
-                    sources = [Path(args.source).read_text()]
-                except OSError as exc:
-                    print("a2forth: %s" % exc, file=sys.stderr)
-                    return 2
+    if args.script:
+        if args.source or args.eval or args.words:
+            parser.error("--script cannot be combined with source, --eval or --words")
+        try:
+            cases = _load_script(args.script, args.max_source_bytes)
+        except InputError as exc:
+            if args.json:
+                _print_json(_script_error_payload(str(exc)))
             else:
-                sources = [sys.stdin.read()]
+                print("a2forth: %s" % exc, file=sys.stderr)
+            return 2
+        result = _run_script(cases, args)
+        if args.json:
+            _print_json(result)
+        else:
+            _print_script_plain(result)
+        return result["exit_code"]
+
+    machine = _make_machine(args)
+    if args.words:
+        dictionary = sorted(w.name for w in machine.words.values())
+        if args.json:
+            payload = _result_payload("words", machine)
+            payload["output"] = " ".join(dictionary) + "\n"
+            _print_json(payload)
+        else:
+            print(" ".join(dictionary))
+        return 0
+    if args.eval and args.source:
+        parser.error("use either --eval or a source file, not both")
+    try:
+        if args.eval:
+            sources = []
+            for idx, source in enumerate(args.eval, 1):
+                size = len(_utf8_bytes(source, "--eval #%d" % idx))
+                if size > args.max_source_bytes:
+                    raise InputError(
+                        "--eval #%d exceeds --max-source-bytes %d bytes" %
+                        (idx, args.max_source_bytes))
+                sources.append(source)
+        elif args.source and args.source != "-":
+            sources = [_read_text_file(args.source, args.max_source_bytes,
+                                       "source %s" % args.source,
+                                       "--max-source-bytes")]
+        else:
+            sources = [_read_stdin_bounded(args.max_source_bytes)]
         for source in sources:
             machine.run(source)
+    except InputError as exc:
+        if args.json:
+            _print_json(_result_payload(
+                "run", machine, status="error", exit_code=2,
+                error=str(exc), error_kind="input"))
+        else:
+            print("a2forth: %s" % exc, file=sys.stderr)
+        return 2
     except ForthError as exc:
-        print("a2forth: %s" % exc, file=sys.stderr)
+        kind = "limit" if isinstance(exc, ForthLimitError) else "forth"
+        if args.json:
+            _print_json(_result_payload(
+                "run", machine, status="error", exit_code=1,
+                error=str(exc), error_kind=kind))
+        else:
+            print("a2forth: %s" % exc, file=sys.stderr)
         return 1
-    if machine.output_text:
+    if args.json:
+        _print_json(_result_payload("run", machine))
+    elif machine.output_text:
         sys.stdout.write(machine.output_text)
     return 0
 

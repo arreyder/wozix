@@ -1,9 +1,10 @@
-# a2forth — HOST Forth reference and 6502 guest design (A2-2154)
+# a2forth — HOST Forth reference and 6502 guest design (A2-2154, hardened A2-2281)
 
-Status: HOST-only prototype (`tools/a2forth.py`, `tools/test-a2forth.py`).
-This task adds **zero guest bytes** (`os/`, `apps/`, `sdk/`, `src/`,
-`third_party/` untouched); the guest mapping below is the implementation
-contract for a later Apple II / Wozix port.
+Status: HOST-only bounded reference/validator (`tools/a2forth.py`,
+`tools/test-a2forth.py`, 50 tests) wired into `scripts/test-trunk-ci.sh
+--host-only` by A2-2281. Both tasks add **zero guest bytes** (`os/`, `apps/`,
+`sdk/`, `src/`, `third_party/` untouched); the guest mapping below is the
+implementation contract for a later Apple II / Wozix port.
 
 ## 1. Host reference model
 
@@ -42,10 +43,78 @@ filesystem side effects.
 ```sh
 python3 tools/a2forth.py -e ': SQUARE DUP * ; 9 SQUARE .'   # -> 81
 python3 tools/a2forth.py program.fs
-python3 tools/test-a2forth.py                               # 30 tests
+python3 tools/a2forth.py --json -e ': SQUARE DUP * ; 9 SQUARE .'
+python3 tools/a2forth.py --json --script tests.fs.json
+python3 tools/test-a2forth.py                               # 50 tests
 ```
 
-Exit status: `0` success, `1` Forth error, `2` usage/file error.
+Exit status: `0` success, `1` Forth error/limit or validator failure,
+`2` usage/file/input error.
+
+### Bounded runner, `--json` and `--script` validator (A2-2281)
+
+Execution is deterministically bounded; limit violations raise
+`ForthLimitError` (an `ForthError` subclass), print `a2forth: ...` and exit
+`1` without hanging, crashing with `RecursionError`, or growing memory
+without bound:
+
+| Flag | Default | Range | Bound |
+|---|---:|---:|---|
+| `--max-steps N` | `1000000` | 1..10000000 | Interpreted tokens and threaded instructions executed per machine |
+| `--max-depth N` | `128` | 1..200 | Colon/recursion call depth (below Python recursion ceiling) |
+| `--max-stack N` | `256` | 1..65535 | Forth data stack cells (matches guest 512 B/256-cell budget) |
+| `--max-rstack N` | `128` | 1..65535 | Return stack + loop frames combined (matches guest 256 B/128-cell budget) |
+| `--max-output N` | `65536` | 1..1048576 | Output characters accumulated in memory (`SPACES` prechecks) |
+| `--max-source-bytes N` | `65536` | 1..1048576 | UTF-8 bytes per source file, stdin, `-e` string or validator case |
+| `--timeout SECONDS` | none | 0.001..300 | Optional wall-clock guard per single-run invocation or validator case, checked on every step/token tick |
+
+`ForthMachine` accepts the same limits as constructor arguments plus an
+optional injectable `clock`, and validates them as positive ints (depth
+capped at 200). Numbers are range-checked during digit accumulation (no
+huge bignum for long tokens) and error tokens are shortened to <=32 chars.
+
+`--json` emits one deterministic compact JSON object (`sort_keys=True`,
+separators `(',', ':')`) instead of raw stdout/stderr text. The
+`a2forth-result-v1` schemas for normal runs and `--words` contain:
+`schema`, `status` (`ok` or `error`), `exit_code`, `mode` (`run` or `words`),
+`error`, `error_kind` (`null`, `forth`, `limit`, `input`), `output`,
+`stack`, `base`, `here`, `steps`, and sorted `dictionary`. Forth/limit
+errors still emit a valid JSON result with partial output/stack/state and
+exit `1`; source/input errors emit JSON with `error_kind: "input"` and
+exit `2` (no stderr in JSON mode). Plain mode keeps the original output
+and stderr behavior. `--words --json` sets `mode: words` and `output` to
+the same space-joined word line as plain mode.
+
+`--script FILE` runs a bounded scriptable validator manifest (max 1 MiB
+file, max 256 cases, schema `a2forth-script-v1`):
+
+```json
+{"schema":"a2forth-script-v1","cases":[
+  {"name":"square","source":": SQ DUP * ; 9 SQ .",
+   "expect":{"output":"81 ","stack":[]}},
+  {"name":"underflow","source":"DROP",
+   "expect":{"error":"stack underflow"}},
+  {"name":"bounded","source":": S BEGIN AGAIN ; S",
+   "expect":{"error_contains":"step limit"}}
+]}
+```
+
+Each case gets a fresh `ForthMachine` (fresh dictionary, memory, stacks,
+base and limits) and source size is checked against `--max-source-bytes`.
+Allowed `expect` keys are `output`, `stack` (0..65535 ints), `base` (2..36),
+`here` (0..65535), or the negative pair `error` / `error_contains` (exact
+message or substring; mutually exclusive with each other and with state
+expectations). Omitting `expect` or using `{}` requires the case to succeed.
+Unknown keys, duplicate/control-character names, bad types, empty/large
+case lists and malformed JSON fail closed as exit `2` (`error_kind: input`).
+
+Plain validator output prints `PASS <name>` / `FAIL <name>: <mismatches>` and
+`<passed> passed, <failed> failed`; exit `0` iff all pass, `1` on any case
+mismatch, `2` on manifest/input error. With `--json`, the result schema is
+`a2forth-script-result-v1` with `schema`, `status` (`ok`, `failed` or
+`error`), `exit_code`, `total`, `passed`, `failed`, `error`, `error_kind`,
+and `cases` (each with `name`, `status`, `ok`, `error`, `error_kind`,
+`output`, `stack`, `base`, `here`, `steps`, `mismatches`).
 
 ## 2. Guest mapping: Wozix `maux` indirect-threaded Forth
 
@@ -167,14 +236,44 @@ serial, PTY, and redirected `msh` sessions.
 
 ## 4. Host verification and next steps
 
-Host gate for this task:
+Host gates (A2-2154/A2-2281):
 
 ```sh
-python3 -I -B tools/test-a2forth.py    # 30 tests
+python3 -I -B tools/test-a2forth.py    # 50 tests
 make -C tools test -j12                # full HOST tools gate
+bash scripts/test-trunk-ci.sh --host-only  # includes test-a2forth.py (A2-2281)
 ```
 
 A later guest task should implement `NEXT`/`DOCOL`/`DOLIT`/branches and the
 core primitives in 6502 assembly, then compare its outputs and stack effects
 against `tools/a2forth.py` on the same test programs before any MAME
 qualification.
+
+## 5. A2-2281 Proven / Tested / Trusted / Out of Scope
+
+- **Proven (HOST):** deterministic step/depth/data-stack/return-stack/
+  output/source bounds fail closed with `ForthLimitError` (exit 1) instead
+  of hanging or raising Python `RecursionError`; injected-clock timeout
+  test triggers at the configured deadline; `--json` emits stable
+  deterministic result objects for success, words mode, Forth/limit errors
+  and input errors; `--script` validates core word/script cases, negative
+  error cases, fresh-machine isolation per case, deterministic mismatches,
+  and rejects malformed/oversized manifests with exit 2; full 50-test unit
+  suite and `scripts/test-trunk-ci.sh --host-only` pass; zero guest bytes.
+- **Tested (HOST commands):** `python3 -I -B tools/test-a2forth.py`,
+  `python3 -I -B -W error::ResourceWarning tools/test-a2forth.py`,
+  `make -C tools test -j12`, `bash scripts/test-trunk-ci.sh --host-only`,
+  `bash -n scripts/test-trunk-ci.sh`, AST/diff checks.
+- **Trusted:** Python stdlib `json`, UTF-8 decoding and `time.monotonic`
+  provide serialization/clock semantics; the optional wall-clock guard is
+  cooperative (checked on token/instruction ticks) and does not preempt a
+  single long primitive, though every primitive is itself bounded by 16-bit
+  cells, source bytes, output limits and the 64 KiB memory array. The guest
+  memory map/dictionary/VFS sections remain a design contract, not a
+  verified guest implementation.
+- **Out of Scope:** guest/kernel/SDK/VFS/syscall/ABI/card/firmware/ROM
+  changes; MAME/Docker/physical hardware/serial/`/dev/ttyUSB0`; guest
+  bytecode/image packager or guest dictionary serialization (deferred to a
+  guest port task); Forth filesystem/network I/O or `INCLUDE`; threaded
+  concurrency/preemptive interruption of arbitrary host operations;
+  replacing the reference interpreter with a 6502 implementation.
