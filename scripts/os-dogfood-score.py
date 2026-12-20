@@ -60,6 +60,12 @@ tar -tvf/-xf -C, stat -c %n/%F, du -sk) and pins every required invocation
 in DOGFOOD_OPTION_COVERAGE so legacy_self_test fails if a dogfood command
 form disappears.
 
+A2-2468 hardening: ``time -p`` stderr is aligned as fixed real/user/sys
+records by field name so a missing/malformed middle timing line cannot
+shift later workloads onto another command's latency; ambiguous record
+structure fails all Pillar 4 rows closed. Strict ASCII provenance digits
+and numeric timing tokens are enforced (no Unicode digits/underscores).
+
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR [--strict]
       [--allow-xfail ISSUE ...]
   scripts/os-dogfood-score.py --run DIR --extract DIR --out DIR --replay-fixed
@@ -214,8 +220,15 @@ REQUIRED_CONTRACT_FIELDS = ('name', 'kind', 'unit', 'objective', 'baseline',
 # must be well-formed; absence is not a validation error (legacy rows)
 # but is flagged by baseline_freshness_warnings.
 DEFAULT_MAX_BASELINE_AGE_DAYS = 180
-RECORDED_UTC_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+RECORDED_UTC_RE = re.compile(
+    r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$')
 RECORDED_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+# A2-2468: `time -p` numeric tokens; reject underscores/non-ASCII while
+# keeping nan/inf so latency_verdict() records them as explicit FAILs.
+TIME_TOKEN_RE = re.compile(
+    r'^[+-]?(?:[Nn][Aa][Nn]|[Ii][Nn][Ff](?:[Ii][Nn][Ii][Tt][Yy])?|'
+    r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)$')
+TIME_FIELDS = ('real', 'user', 'sys')
 
 
 class ContractError(ValueError):
@@ -718,20 +731,74 @@ def write_contracts_atomic(path, doc):
             tmp.unlink()
 
 
+def _parse_time_value(token):
+    if token is None or not TIME_TOKEN_RE.match(token):
+        return None
+    try:
+        return float(token)
+    except ValueError:
+        return None
+
+
 def parse_time_field(text, field):
     """Parse `field value` lines positionally; malformed tokens become None.
 
     A2-2431: keep one entry per line so later workloads stay aligned while
     latency_verdict() fails an invalid value instead of aborting with
-    ValueError during the whole scoreboard run.
+    ValueError during the whole scoreboard run.  A2-2468: restrict tokens
+    to plain numeric syntax (no Python underscore separators).
     """
-    values = []
-    for raw in re.findall(r'^%s\s+(\S+)' % re.escape(field), text or '', re.M):
-        try:
-            values.append(float(raw))
-        except ValueError:
-            values.append(None)
-    return values
+    return [_parse_time_value(raw) for raw in
+            re.findall(r'^%s\s+(\S+)' % re.escape(field), text or '', re.M)]
+
+
+def parse_time_records(text, count=None):
+    """Align `time -p` real/user/sys fields into fixed workload records.
+
+    A2-2468: Pillar 4 logs 16 ordered real/user/sys triplets.  If one
+    middle field line is missing or malformed, matching fields by name
+    leaves that slot None instead of shifting every later workload onto
+    its neighbor's latency.  Differing counts in more than one field (for
+    example a whole missing triplet) or extra recognized lines are
+    ambiguous: return all-None records plus an error so callers fail every
+    Pillar 4 row closed.  Unrecognized stderr lines are ignored.
+    """
+    if count is None:
+        count = len(WINDOWS) + 1
+    records = [{field: None for field in TIME_FIELDS} for _ in range(count)]
+    lines = []
+    for raw in (text or '').splitlines():
+        match = re.match(
+            r'^\s*(real|user|sys)(?:\s+(\S+))?\s*$', raw)
+        if not match:
+            continue
+        lines.append((match.group(1), _parse_time_value(match.group(2))))
+    counts = {field: sum(1 for name, _ in lines if name == field)
+              for field in TIME_FIELDS}
+    error = None
+    if any(n > count for n in counts.values()) or len(lines) > 3 * count:
+        error = ('extra recognized timing field(s) beyond %d records'
+                 % count)
+    elif sum(1 for n in counts.values() if n != count) > 1:
+        error = ('ambiguous timing record structure (real=%d user=%d sys=%d, '
+                 'expected %d each)'
+                 % (counts['real'], counts['user'], counts['sys'], count))
+    if error is not None:
+        return records, error
+    expected = [(index, field) for index in range(count)
+                for field in TIME_FIELDS]
+    slot = 0
+    for field, value in lines:
+        while slot < len(expected) and expected[slot][1] != field:
+            slot += 1
+        if slot >= len(expected):
+            return ([{field: None for field in TIME_FIELDS}
+                     for _ in range(count)],
+                    'timing field %s has no matching slot' % field)
+        index, expected_field = expected[slot]
+        records[index][expected_field] = value
+        slot += 1
+    return records, None
 
 
 def latency_verdict(contract, rc, wall, real):
@@ -1345,6 +1412,11 @@ def fixture_self_test(root):
         mutations.append((timing, ''.join(slow), f'p4 {label}', 'FAIL'))
     (run / 'result.json').write_text(json.dumps({'marks': marks, 'cpu_clock': 1021800}))
     mutations.append((timing, ''.join(times[:-1]), 'p4 wraptime', 'FAIL'))
+    # A2-2468: dropping the real line of a middle workload must fail only
+    # that workload, never shift later workloads onto neighbor timings.
+    missing_du_real = times.copy()
+    missing_du_real[4] = 'user 0.1\nsys 0.0\n'
+    mutations.append((timing, ''.join(missing_du_real), 'p4 du /bin', 'FAIL'))
     for marker in ('F1-AFTER', 'F1-DONE'):
         mutations.append((ex / 'p3-f1.txt', marker, 'p3 F1 reserved-word survives', 'FAIL'))
     mutations.append((ex / 'p2.log', (ex / 'p2.log').read_text().replace('P2-TOOLS-DONE\n', ''),
@@ -2170,8 +2242,13 @@ def main():
         if v not in marks:
             marks[v] = float(entry[1])
     clock = float(result.get('cpu_clock', 1021800))
-    times = parse_time_field(lat_time, 'real')
-    users = parse_time_field(lat_time, 'user')
+    records, timing_error = parse_time_records(lat_time)
+    if timing_error is not None:
+        times = [None] * len(records)
+        users = [None] * len(records)
+    else:
+        times = [record['real'] for record in records]
+        users = [record['user'] for record in records]
     lat_rows = []
     for i, (lo, hi, label, rcname, table_objective) in enumerate(
             list(WINDOWS) + [CALIBRATION]):
@@ -2320,6 +2397,7 @@ def main():
                    'objective_misses': objective_misses,
                    'allowed_xfail': list(args.allow_xfail or []),
                    'unallowed_xfail': unallowed_xfail,
+                   'timing_error': timing_error,
                    'mame_boots': 0}, f, indent=1)
     print(text, end='')
 

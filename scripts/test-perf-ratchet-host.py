@@ -181,6 +181,36 @@ def main():
        and isinstance(parsed[1], float) and math.isnan(parsed[1])
        and parsed[2] == 1.25,
        "malformed latency value parses positionally as None")
+    ck(scorer.parse_time_field("real 1_0\nreal 1.25\n", "real")
+       == [None, 1.25],
+       "known-bad underscore numeric token parses as None, not 10.0")
+    groups = ["real %d\nuser 0.1\nsys 0.0\n" % (i + 1) for i in range(16)]
+    recs, rerr = scorer.parse_time_records("".join(groups))
+    ck(rerr is None
+       and [r["real"] for r in recs] == [float(i + 1) for i in range(16)],
+       "known-good time -p records align to all 16 workloads")
+    groups_missing = list(groups)
+    groups_missing[4] = "user 0.1\nsys 0.0\n"
+    recs, rerr = scorer.parse_time_records("".join(groups_missing))
+    ck(rerr is None and recs[4]["real"] is None
+       and recs[4]["user"] == 0.1
+       and all(recs[i]["real"] == float(i + 1)
+               for i in range(16) if i != 4),
+       "known-bad missing middle real line fails only its slot, no shift")
+    recs, rerr = scorer.parse_time_records(
+        "".join(groups[:4] + groups[5:]))
+    ck(rerr is not None and all(r["real"] is None for r in recs),
+       "known-bad missing whole timing triplet fails ambiguous structure closed")
+    recs, rerr = scorer.parse_time_records("".join(groups) + "real 99.0\n")
+    ck(rerr is not None and all(r["real"] is None for r in recs),
+       "known-bad extra recognized timing field fails structure closed")
+    try:
+        scorer.parse_recorded_utc("٢٠٢٦-12-01T00:00:00Z")
+        unicode_utc_rejected = False
+    except scorer.ContractError:
+        unicode_utc_rejected = True
+    ck(unicode_utc_rejected,
+       "known-bad Unicode-digit provenance timestamp is rejected")
     missing_rows = [
         {"status": "XFAIL", "ceiling_hook": {}},
         {"status": "XFAIL"},
@@ -429,6 +459,13 @@ def main():
        and "ratchet_perf_contract_stamped(" in perf_slice
        and "applied.recorded_utc.is_none()" in perf_slice,
        "ROCK perf.rs rejects half provenance/stale EMU and provides stamped ratchet")
+    ck("is_ascii_digit" in perf_rs
+       and "xfail_issue must be a non-empty string" in perf_rs
+       and "seconds measurement must have <= 2 decimals" in perf_rs
+       and "2026-+1-01T00:00:00Z" in perf_slice
+       and "100.005" in perf_slice,
+       "ROCK perf.rs mirrors strict ASCII timestamps, blank XFAIL, and "
+       "seconds-precision ratchet guards")
 
     # Required live OFT checks must not accept their own SKIP text as pass.
     failfast = FAILFAST.read_text(encoding="utf-8")

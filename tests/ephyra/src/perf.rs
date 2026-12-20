@@ -95,16 +95,25 @@ fn valid_recorded_sha(s: &str) -> bool {
 pub fn parse_utc_days(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T'
-        || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+        || b[13] != b':' || b[16] != b':' || b[19] != b'Z'
+        || !s.is_ascii() {
         return None;
     }
+    // A2-2468: require plain ASCII digits in every numeric field (mirror
+    // Python's strict regex/strptime: no +/- signs, whitespace, Unicode
+    // digits, year 0, or leap-second 60).
     let num = |lo: usize, hi: usize| -> Option<i64> {
-        s[lo..hi].parse::<i64>().ok()
+        let part = &s[lo..hi];
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<i64>().ok()
+        } else {
+            None
+        }
     };
     let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d)
-        || hh > 23 || mm > 59 || ss > 60 {
+    if y == 0 || !(1..=12).contains(&mo) || !(1..=31).contains(&d)
+        || hh > 23 || mm > 59 || ss > 59 {
         return None;
     }
     // Reject impossible month days (Feb 30 etc.) via round-trip bound:
@@ -299,6 +308,13 @@ pub fn parse_perf_contracts(json: &str) -> Result<Vec<PerfContract>, String> {
             return Err(format!("perf contract {} ceiling {} != baseline+tolerance {}",
                                c.name, c.ceiling, want));
         }
+        if let Some(issue) = &c.xfail_issue {
+            if issue.trim().is_empty() {
+                return Err(format!(
+                    "perf contract {} xfail_issue must be a non-empty string",
+                    c.name));
+            }
+        }
         if c.xfail_issue.is_some() {
             if c.kind != "dogfood-latency" {
                 return Err(format!(
@@ -392,6 +408,16 @@ pub fn ratchet_perf_contract(
     }
     if contract.unit == "cycles" && measured.fract() != 0.0 {
         return Err("ratchet refused: cycle measurement must be integral".into());
+    }
+    if contract.unit == "s" {
+        // A2-2468: mirror Python's <=2 decimal seconds precision check.
+        let scaled = measured * 100.0;
+        if !scaled.is_finite() || (scaled - scaled.round()).abs() > 1e-6 {
+            return Err(
+                "ratchet refused: seconds measurement must have <= 2 decimals"
+                    .into(),
+            );
+        }
     }
     if measured >= contract.baseline {
         return Err(format!(

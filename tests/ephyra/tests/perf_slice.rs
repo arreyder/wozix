@@ -147,6 +147,12 @@ fn perf_contracts_three_values_and_ratchet() {
     assert!(parse_utc_days("2026-02-30T00:00:00Z").is_none());
     assert!(parse_utc_days("2026-13-01T00:00:00Z").is_none());
     assert!(parse_utc_days("2026-12-01").is_none());
+    // A2-2468: strict ASCII digits/year/seconds parity with Python.
+    assert!(parse_utc_days("+026-01-01T00:00:00Z").is_none());
+    assert!(parse_utc_days("2026-+1-01T00:00:00Z").is_none());
+    assert!(parse_utc_days("0000-01-01T00:00:00Z").is_none());
+    assert!(parse_utc_days("2026-01-01T00:00:60Z").is_none());
+    assert!(parse_utc_days("2026-é-01T00:00:00Z").is_none());
     assert_eq!(perf_max_baseline_age_days().expect("age bound"), 180.0);
     let stamped = stamp_contract_provenance(
         &ram, "2026-12-01T00:00:00Z", &"a".repeat(40)).expect("stamp");
@@ -187,6 +193,21 @@ fn perf_contracts_three_values_and_ratchet() {
     })).is_err());
     assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
         v["max_baseline_age_days"] = serde_json::json!(0);
+    })).is_err());
+    // A2-2468: blank XFAIL issue and non-ASCII-digit/strict timestamps
+    // are rejected just like the Python validator.
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        let w3 = v["contracts"].as_array_mut().unwrap().iter_mut()
+            .find(|c| c["name"] == "dogfood:ls -al /").unwrap();
+        w3["xfail_issue"] = serde_json::json!("   ");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"][0]["recorded_utc"] =
+            serde_json::json!("2026-+1-01T00:00:00Z");
+    })).is_err());
+    assert!(parse_perf_contracts(&mutate_contracts_json(|v| {
+        v["contracts"][0]["recorded_utc"] =
+            serde_json::json!("2026-01-01T00:00:60Z");
     })).is_err());
 
     // Explicit apply flag: proposal only, then qualified improvement moves down.
@@ -239,6 +260,11 @@ fn perf_contracts_three_values_and_ratchet() {
     assert!(ratchet_perf_contract(&before, before.baseline + 1.0, true, true).is_err());
     assert!(ratchet_perf_contract(&before, before.objective, true, true).is_err());
     assert!(ratchet_perf_contract(&applied, applied.baseline, true, true).is_err());
+    let du_before = contracts.iter()
+        .find(|c| c.name == "dogfood:du /bin").unwrap().clone();
+    // A2-2468: seconds ratchet mirrors Python's <=2 decimal precision.
+    assert!(ratchet_perf_contract(&du_before, 100.005, true, false).is_err());
+    assert!(ratchet_perf_contract(&du_before, 100.005, true, true).is_err());
     assert!(contract_ceiling("cycles", 8000.0, 30.0).is_err());
     // Sub-epsilon valid values must round up like Python Decimal, never to 0.
     assert_eq!(contract_ceiling("cycles", 1e-12, 10.0).expect("tiny cycles"), 1.0);

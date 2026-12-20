@@ -194,9 +194,12 @@ def measurements_from_scoreboard(path, contracts_doc, qualified_by, evidence):
                                    % (where, name))
         if name in by_name:
             raise AutoRatchetError("duplicate scoreboard row for %s" % name)
-        if row.get("rc") != 0:
+        # A2-2468: only a genuine JSON integer 0 is a clean rc.  Python's
+        # equality would otherwise accept False/0.0 as a clean run.
+        rc = row.get("rc")
+        if isinstance(rc, bool) or not isinstance(rc, int) or rc != 0:
             raise AutoRatchetError("%s rc=%r is not a clean run"
-                                   % (name, row.get("rc")))
+                                   % (name, rc))
         if row.get("status") not in ("PASS", "XFAIL"):
             raise AutoRatchetError("%s status %r is not PASS/XFAIL"
                                    % (name, row.get("status")))
