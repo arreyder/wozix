@@ -170,7 +170,9 @@ stage_ksock() {
     # A2-2215: quiescent idle CPU -- no 60 Hz W5100 poll storm (cycle
     # occupancy >= 85% idle and SYS_POLL <= 20/s at a clean prompt)
     timeout 900 python3 -I -B scripts/check-a2-2215-idle-sim.py --sim "$W/sim" \
-        --sp "$W/sp.bin" --image "$W/ws.hdv" --out "$W/idle-a2-2215"
+        --sp "$W/sp.bin" --image "$W/ws.hdv" \
+        --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" \
+        --out "$W/idle-a2-2215"
 }
 
 stage_httpd() {

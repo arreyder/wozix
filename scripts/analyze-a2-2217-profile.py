@@ -24,7 +24,6 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IDLE_LO, IDLE_HI = 0xA2AE, 0xA2CE
 TICKS_PER_S = 60.0
 
 MNEMONICS = set("""
@@ -106,6 +105,26 @@ def main():
     ap.add_argument("--json", default=None)
     args = ap.parse_args()
 
+    # Resolve IDLE_PROC from the listing (A2-2370): kernel layout changes
+    # such as A2-2218's +5-byte MAIN_IRQ_SHIM fix shift the idle loop.
+    text = open(args.listing, errors="replace").read()
+    sym = {}
+    for m in re.finditer(
+            r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\$([0-9A-Fa-f]{4})\s*$",
+            text):
+        sym.setdefault(m.group(1), int(m.group(2), 16))
+    if "IDLE_PROC" not in sym:
+        sys.exit("analyze-a2-2217-profile: IDLE_PROC not in listing")
+    m = re.search(
+        r"(?m)^\s*IDLE_PROC_LEN\s*=\s*([A-Za-z_]\w*)\s*-\s*(IDLE_PROC)\s*$",
+        text)
+    if not m or m.group(1) not in sym:
+        sys.exit("analyze-a2-2217-profile: IDLE_PROC_LEN bounds not in listing")
+    idle_lo, idle_hi = sym["IDLE_PROC"], sym[m.group(1)]
+    if not (idle_lo < idle_hi <= idle_lo + 64):
+        sys.exit("analyze-a2-2217-profile: bad IDLE_PROC range $%04X-$%04X"
+                 % (idle_lo, idle_hi))
+
     rows = parse_listing(args.listing)
     rows += parse_lbl(os.path.join(args.obj_dir, "copyin.lbl"), "copyin.s", "COPYIN_LC")
     rows += parse_lbl(os.path.join(args.obj_dir, "bulkio.lbl"), "bulkio.s", "BULK_IO")
@@ -143,7 +162,7 @@ def main():
             continue
         ctx, pc, n = f[0], int(f[1], 16), int(f[2])
         tot[ctx] += n
-        if ctx == "u" and IDLE_LO <= pc < IDLE_HI:
+        if ctx == "u" and idle_lo <= pc < idle_hi:
             idle += n
         if ctx == "k":
             r = attr(pc)

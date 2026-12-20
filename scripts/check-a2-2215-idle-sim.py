@@ -23,8 +23,14 @@ main context (the shim) are not counted at all.  Cycle occupancy is the
 trustworthy measure.
 
 usage: check-a2-2215-idle-sim.py --sim SIM --sp SP.BIN --image CARD.HDV
-        [--out DIR] [--window CYCLES] [--idle-floor F] [--poll-max R]
-        [--json FILE] [--keep]
+        [--listing LISTING] [--out DIR] [--window CYCLES]
+        [--idle-floor F] [--poll-max R] [--json FILE] [--keep]
+
+Kernel symbols are resolved from the direct-kernel Merlin listing (A2-2370):
+the A2-2218 +5-byte MAIN_IRQ_SHIM fix shifted IDLE_PROC ($A2AE->$A2B3)
+and POLL_SYSCALL ($407E->$4083), so hard-coded addresses silently
+misclassified occupancy and counted zero polls.  Missing/malformed symbols
+fail closed (exit 2), never PASS or SKIP.
 
 Exit 0 = PASS, 1 = FAIL, 2 = usage/setup error.
 """
@@ -36,18 +42,52 @@ import re
 import subprocess
 import sys
 
-IDLE_LO, IDLE_HI = 0xA2AE, 0xA2CE      # playtestb.s IDLE_PROC..PARENT_PROC
-POLL_ADDR = "407E"                      # procpoll.s POLL_SYSCALL
-MB_ADDR = "2C06"                        # timer.s TIMER_ISR_MB (60 Hz path)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_LISTING = os.path.join(ROOT, "build", "direct", "maux", "build",
+                               "MAUXPLAY.SYSTEM_Output.txt")
 BOOT_TICKS = 60                         # guest timer ticks per second
+
+
+def parse_idle_symbols(path):
+    """Resolve IDLE_PROC range, POLL_SYSCALL and TIMER_ISR_MB from listing."""
+    try:
+        with open(path, errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        raise ValueError("cannot read listing %s: %s" % (path, e))
+    sym = {}
+    for m in re.finditer(
+            r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\$([0-9A-Fa-f]{4})\s*$",
+            text):
+        sym.setdefault(m.group(1), int(m.group(2), 16))
+    for name in ("IDLE_PROC", "POLL_SYSCALL", "TIMER_ISR_MB"):
+        if name not in sym:
+            raise ValueError("%s not in listing %s" % (name, path))
+    m = re.search(
+        r"(?m)^\s*IDLE_PROC_LEN\s*=\s*([A-Za-z_]\w*)\s*-\s*(IDLE_PROC)\s*$",
+        text)
+    if not m or m.group(1) not in sym:
+        raise ValueError("IDLE_PROC_LEN bounds not in listing %s" % path)
+    lo, hi = sym["IDLE_PROC"], sym[m.group(1)]
+    if not (lo < hi <= lo + 64):
+        raise ValueError("bad IDLE_PROC range $%04X-$%04X in %s" % (lo, hi, path))
+    return {
+        "IDLE_PROC": lo,
+        "IDLE_PROC_END": hi,
+        "POLL_SYSCALL": sym["POLL_SYSCALL"],
+        "TIMER_ISR_MB": sym["TIMER_ISR_MB"],
+        "poll_addr": "%04X" % sym["POLL_SYSCALL"],
+        # TIMER_ISR_MB's ticked instruction (old literal 2C06 = 2C03 + 3).
+        "mb_addr": "%04X" % (sym["TIMER_ISR_MB"] + 3),
+    }
 
 
 def run_sim(args):
     cmd = [args.sim, args.boot, args.sp, args.image,
            "--mockingboard", "--w5100", "3", "03", "1234",
            "--settle", "1000000", "--max", str(args.window),
-           "--count", "poll=k:" + POLL_ADDR,
-           "--count", "mb=k:" + MB_ADDR,
+           "--count", "poll=k:" + args.symbols["poll_addr"],
+           "--count", "mb=k:" + args.symbols["mb_addr"],
            "--profile", args.prof,
            "--on", "a2e0$", "echo A2-2215-IDLE\\r"]
     with open(args.runlog, "w") as lg:
@@ -66,19 +106,20 @@ def read_counts(path):
     return counts
 
 
-def occupancy(prof_path):
+def occupancy(prof_path, idle_lo, idle_hi):
     tot = collections.Counter()
     idle = 0
     if not os.path.exists(prof_path):
         return None
-    for line in open(prof_path, errors="replace"):
-        f = line.split()
-        if len(f) != 3:
-            continue
-        ctx, pc, cyc = f[0], int(f[1], 16), int(f[2])
-        tot[ctx] += cyc
-        if ctx == "u" and IDLE_LO <= pc < IDLE_HI:
-            idle += cyc
+    with open(prof_path, errors="replace") as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) != 3:
+                continue
+            ctx, pc, cyc = fields[0], int(fields[1], 16), int(fields[2])
+            tot[ctx] += cyc
+            if ctx == "u" and idle_lo <= pc < idle_hi:
+                idle += cyc
     total = sum(tot.values())
     return {"total": total, "idle": idle, "by_context": dict(tot)}
 
@@ -88,6 +129,8 @@ def main():
     ap.add_argument("--sim", required=True)
     ap.add_argument("--sp", required=True)
     ap.add_argument("--image", required=True)
+    ap.add_argument("--listing", default=DEFAULT_LISTING,
+                    help="direct-kernel Merlin listing with kernel symbols")
     ap.add_argument("--out", default=".")
     ap.add_argument("--window", type=int, default=190_000_000,
                     help="sim cycles (boot ~55M + ~120 s idle)")
@@ -102,6 +145,15 @@ def main():
     if not os.path.exists(args.sim) or not os.path.exists(args.image):
         print("check-a2-2215-idle: missing sim or image", file=sys.stderr)
         return 2
+    if not os.path.exists(args.listing):
+        print("check-a2-2215-idle: missing listing: %s" % args.listing,
+              file=sys.stderr)
+        return 2
+    try:
+        args.symbols = parse_idle_symbols(args.listing)
+    except ValueError as e:
+        print("check-a2-2215-idle: %s" % e, file=sys.stderr)
+        return 2
 
     os.makedirs(args.out, exist_ok=True)
     # boot sector: the sim's positional boot image is the first 512 B
@@ -115,7 +167,8 @@ def main():
 
     rc = run_sim(args)
     counts = read_counts(args.runlog)
-    occ = occupancy(args.prof)
+    occ = occupancy(args.prof, args.symbols["IDLE_PROC"],
+                    args.symbols["IDLE_PROC_END"])
 
     if rc != 0 or not occ or not counts.get("mb"):
         print("check-a2-2215-idle: sim failed (rc=%d counts=%s)" % (rc, counts),
@@ -136,6 +189,13 @@ def main():
 
     res = {
         "image": os.path.abspath(args.image),
+        "listing": os.path.abspath(args.listing),
+        "symbols": {
+            "IDLE_PROC": "$%04X" % args.symbols["IDLE_PROC"],
+            "IDLE_PROC_END": "$%04X" % args.symbols["IDLE_PROC_END"],
+            "POLL_SYSCALL": "$%04X" % args.symbols["POLL_SYSCALL"],
+            "TIMER_ISR_MB": "$%04X" % args.symbols["TIMER_ISR_MB"],
+        },
         "window_guest_s": round(window_s, 1),
         "cycles": occ["total"],
         "idle_cycles": occ["idle"],
@@ -153,6 +213,9 @@ def main():
             json.dump(res, f, indent=2, sort_keys=True)
     print("check-a2-2215-idle: window %.0f s  cycles %d" %
           (window_s, occ["total"]))
+    print("  symbols: IDLE_PROC $%04X-$%04X  POLL_SYSCALL $%04X  TIMER_ISR_MB $%04X" %
+          (args.symbols["IDLE_PROC"], args.symbols["IDLE_PROC_END"],
+           args.symbols["POLL_SYSCALL"], args.symbols["TIMER_ISR_MB"]))
     print("  occupancy: idle %.1f%%  kernel %.1f%%  (u=%d v=%d k=%d)" %
           (100 * idle_frac, 100 * kern_frac,
            by.get("u", 0), by.get("v", 0), by.get("k", 0)))

@@ -21,7 +21,8 @@ sim run is bounded by --max and ends with the host process; no MAME/bench
 leases are touched and no files are left running.
 
 usage: measure-a2-2217-idle.py --sim SIM --sp SP.BIN --image CARD.HDV
-        [--out DIR] [--jobs 4] [--max-cycles 300000000] [--json FILE]
+        [--listing LISTING] [--out DIR] [--jobs 4]
+        [--max-cycles 300000000] [--json FILE]
 """
 import argparse
 import collections
@@ -34,12 +35,49 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IDLE_LO, IDLE_HI = 0xA2AE, 0xA2CE
-POLL_ADDR = "407E"
-POLL_MASK_PC = "4086@30A3"   # after PCPI_CALLPARM copied the 5-byte parm
-MB_ADDR = "2C06"
+DEFAULT_LISTING = os.path.join(ROOT, "build", "direct", "maux", "build",
+                               "MAUXPLAY.SYSTEM_Output.txt")
+IDLE_LO = IDLE_HI = 0
+POLL_ADDR = ""
+POLL_MASK_PC = ""
+MB_ADDR = ""
 TICKS_PER_S = 60.0
 MHZ = 1.0218                  # stock Apple //e guest clock, sim cycles/us
+
+
+def parse_idle_symbols(path):
+    """Resolve shifted kernel addresses from the direct-kernel listing."""
+    try:
+        with open(path, errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        raise ValueError("cannot read listing %s: %s" % (path, e))
+    sym = {}
+    for m in re.finditer(
+            r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\$([0-9A-Fa-f]{4})\s*$",
+            text):
+        sym.setdefault(m.group(1), int(m.group(2), 16))
+    for name in ("IDLE_PROC", "POLL_SYSCALL", "TIMER_ISR_MB", "PRC_PARM"):
+        if name not in sym:
+            raise ValueError("%s not in listing %s" % (name, path))
+    m = re.search(
+        r"(?m)^\s*IDLE_PROC_LEN\s*=\s*([A-Za-z_]\w*)\s*-\s*(IDLE_PROC)\s*$",
+        text)
+    if not m or m.group(1) not in sym:
+        raise ValueError("IDLE_PROC_LEN bounds not in listing %s" % path)
+    lo, hi = sym["IDLE_PROC"], sym[m.group(1)]
+    if not (lo < hi <= lo + 64):
+        raise ValueError("bad IDLE_PROC range $%04X-$%04X in %s" % (lo, hi, path))
+    return {
+        "IDLE_LO": lo,
+        "IDLE_HI": hi,
+        "POLL_ADDR": "%04X" % sym["POLL_SYSCALL"],
+        # The counted post-copyout PC is POLL_SYSCALL+8; the mask operand
+        # lives at PRC_PARM (old literals 4086@30A3 for 407E/30A3).
+        "POLL_MASK_PC": "%04X@%04X" % (sym["POLL_SYSCALL"] + 8,
+                                         sym["PRC_PARM"]),
+        "MB_ADDR": "%04X" % (sym["TIMER_ISR_MB"] + 3),
+    }
 
 
 def parse_screen(log):
@@ -127,6 +165,8 @@ def main():
     ap.add_argument("--sim", required=True)
     ap.add_argument("--sp", required=True)
     ap.add_argument("--image", required=True)
+    ap.add_argument("--listing", default=DEFAULT_LISTING,
+                    help="direct-kernel Merlin listing with kernel symbols")
     ap.add_argument("--out", default="build/workstation-test/a2-2217-idle-matrix")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--max-cycles", type=int, default=300000000)
@@ -138,6 +178,19 @@ def main():
         if not os.path.exists(p):
             print(f"measure-a2-2217-idle: missing {p}", file=sys.stderr)
             return 2
+    if not os.path.exists(args.listing):
+        print(f"measure-a2-2217-idle: missing {args.listing}", file=sys.stderr)
+        return 2
+    try:
+        syms = parse_idle_symbols(args.listing)
+    except ValueError as e:
+        print(f"measure-a2-2217-idle: {e}", file=sys.stderr)
+        return 2
+    global IDLE_LO, IDLE_HI, POLL_ADDR, POLL_MASK_PC, MB_ADDR
+    IDLE_LO, IDLE_HI = syms["IDLE_LO"], syms["IDLE_HI"]
+    POLL_ADDR = syms["POLL_ADDR"]
+    POLL_MASK_PC = syms["POLL_MASK_PC"]
+    MB_ADDR = syms["MB_ADDR"]
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
 
