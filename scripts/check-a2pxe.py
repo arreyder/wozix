@@ -29,6 +29,7 @@ the server's answers, so nothing depends on timing; faults are injected by count
 """
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -191,8 +192,12 @@ check('volume A2PXE, file A2PXE' in out and 'W5100 slot 3, 192.0.2.2 mask 255.25
       'server 192.0.2.1 port 6502 (we send from 6503), MAC REDACTED-MAC-01' in out,
       'a2pxe_image.py --check reads it back: ' + out.splitlines()[1].strip())
 check(os.path.getsize(PO) == 143360, 'the volume is 143,360 bytes (280 blocks)')
-cp2 = subprocess.run(['cp2', 'list', PO], capture_output=True, text=True)
-if cp2.returncode == 0:
+# A2-2316: cp2 is an optional cross-check (absent from the CI image).
+cp2 = (subprocess.run(['cp2', 'list', PO], capture_output=True, text=True)
+       if shutil.which('cp2') else None)
+if cp2 is None:
+    print('  cp2 not on PATH: CiderPress II cross-check SKIP')
+elif cp2.returncode == 0:
     check('A2PXE' in cp2.stdout, 'CiderPress II lists it as a ProDOS volume: ' + cp2.stdout.split()[0])
 
 print('cold boot, stock 128 KB //e, slot 5 SmartPort, W5100 in slot 3')
