@@ -151,6 +151,9 @@ func (c *Client) ReadDir(path string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(resp) < 1 {
+		return nil, errors.New("tnfs open-dir: short response")
+	}
 	h := resp[0]
 	defer c.do(cmdCloseDir, []byte{h})
 	var names []string
