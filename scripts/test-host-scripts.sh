@@ -351,6 +351,8 @@ echo "== host-scripts: wozix-update signed manifest unit tests (A2-2241) =="
 python3 -I -B "$REPO_ROOT/tools/test-wozix-update.py"
 echo "== host-scripts: wozix-ota-bridge manifest/1 -> A/B slot (A2-2212) =="
 python3 -I -B "$REPO_ROOT/tools/test-wozix-ota-bridge.py"
+echo "== host-scripts: generic signed A/B OTA host manifest (A2-2372) =="
+python3 -I -B "$REPO_ROOT/tools/test-a2ota.py"
 echo "== host-scripts: command option matrix (A2-2092) =="
 python3 -I -B scripts/test-command-option-matrix-host.py
 echo "== host-scripts: minimal strict TNFS host reference (A2-2170) =="
