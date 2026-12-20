@@ -97,9 +97,18 @@ class ScenarioTests(unittest.TestCase):
         v = a2tail.validate_scenario(SCENARIO)
         self.assertEqual(v["name"], "workstation-concurrency-tail-v1")
         self.assertEqual(v["users"], [1, 2, 3, 4])
-        self.assertEqual(len(v["contracts"]), 29)
+        self.assertEqual(len(v["contracts"]), 48)
         self.assertEqual(len(v["canonical_contracts"]), 36)
         self.assertEqual(v["canonical_schema"], "a2-perf-contracts-v1")
+        # A2-2361: shipped scenario now carries all 36 canonical latency
+        # cells itself (plus 12 throughput contracts = 48 total).
+        latency_cells = {(c.workload, c.metric, c.users) for c in v["contracts"]
+                         if c.direction == "lower"}
+        self.assertEqual(len(latency_cells), 36)
+        self.assertEqual(latency_cells,
+                         {(w, m, n) for w in ("interactive", "http", "fs")
+                          for m in ("p50_s", "p95_s", "p99_s")
+                          for n in (1, 2, 3, 4)})
         throughput_cells = {(c.workload, c.users) for c in v["contracts"]
                             if c.direction == "higher"}
         self.assertEqual(throughput_cells,
@@ -175,7 +184,7 @@ class CanonicalContractTests(unittest.TestCase):
         self.assertEqual({m for _, m, _ in combos}, {"p50_s", "p95_s", "p99_s"})
         self.assertEqual({u for _, _, u in combos}, {1, 2, 3, 4})
 
-    def test_canonical_gate_catches_http_p50_regression_legacy_misses(self):
+    def test_http_p50_regression_caught_by_legacy_and_canonical(self):
         sim = a2tail.simulate_scenario(SCENARIO)
         bad = build_samples(SCENARIO, sim)
         for run in bad["runs"]:
@@ -185,11 +194,14 @@ class CanonicalContractTests(unittest.TestCase):
         result = a2tail.evaluate_samples(SCENARIO, bad)
         self.assertEqual(result["verdict"], "FAIL")
         self.assertGreater(result["canonical_counts"]["FAIL"], 0)
-        for run in result["runs"]:
-            # Legacy A2-2185 latency/throughput contracts all still pass: only
-            # the canonical p50/p95/p99 projection sees the HTTP p50 miss.
-            self.assertTrue(all(row["status"] == "PASS"
-                                for row in run["contracts"]))
+        # A2-2361: the shipped scenario table now carries all 36 latency
+        # cells, so the legacy contracts alone also catch this HTTP p50
+        # miss (previously only the canonical projection saw it).
+        legacy_failed = [row for run in result["runs"]
+                         for row in run["contracts"]
+                         if row["status"] == "FAIL"]
+        self.assertTrue(any(row["metric"] == "p50_s"
+                            for row in legacy_failed))
         failed = [row for run in result["runs"]
                   for row in run["canonical_contracts"]
                   if row["status"] == "FAIL"]
@@ -286,7 +298,7 @@ class ModelTests(unittest.TestCase):
 
     def test_full_concurrent_threshold_matrix_across_1_to_4_users(self):
         contracts = a2tail.validate_scenario(SCENARIO)["contracts"]
-        self.assertEqual(len(contracts), 29)
+        self.assertEqual(len(contracts), 48)
         throughput = {(c.workload, c.users): c for c in contracts
                       if c.direction == "higher"}
         self.assertEqual(len(throughput), 12)
@@ -598,7 +610,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         doc = json.loads(p.stdout)
         self.assertTrue(doc["valid"])
-        self.assertEqual(doc["contracts"], 29)
+        self.assertEqual(doc["contracts"], 48)
         self.assertEqual(doc["canonical_contracts"], 36)
         self.assertEqual(doc["canonical_schema"], "a2-perf-contracts-v1")
         self.assertTrue(doc["mame_rock_required"])
