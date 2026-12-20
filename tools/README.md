@@ -13,6 +13,7 @@ serial hardware to build or self-test.
 | `a2emu65.c` | Cycle-accurate W65C02 + Enhanced //e Main/Aux RAM + Language Card banks + RamWorks host test runner (vrEmu6502 engine): `--load region:addr:file`, `--pc`, `--irq-at`, `--trace`, `--profile out.json\|out.pb.gz`, `--dump region:addr:len`, optional Mockingboard | `make` then `./a2emu65 --load main:0x4000:prog.bin --pc 0x4000` |
 | `a2trace-sym.py` | Trace address annotator: auto-discovers Merlin32 `*_Output.txt`, ca65 `.lbl`, LF/LC page labels, LLVM-MOS `.map` under `--root` and resolves hex addresses or `--file` traces | `python3 a2trace-sym.py --root <worktree> $E154` or `--bin msh --file trace.log` |
 | `a2sim65.py` | Fast pure-Python 65C02 micro-simulator for small snippets (MLI skips, multi-byte math, stack-wrap tests) in well under a second | `python3 a2sim65.py --load 0x4000:snippet.bin --pc 0x4000 --dump 0x0300:16` |
+| `a2forth.py` | HOST 16-bit Forth reference interpreter for the planned Apple II indirect-threaded port: core words, colon definitions, stack/arithmetic/control flow, 64 KiB memory model | `python3 a2forth.py -e ': SQ DUP * ; 9 SQ .'` |
 | `a2build-fast.sh` | Parallel warm builder for `apps/maux/*.c` LLVM-MOS targets (builds the shared SDK archive once, then links in parallel; `A2_BUILD_JOBS`/`A2_MAKE_JOBS` capped at nproc-4) | `bash a2build-fast.sh <worktree> [tool ...]` |
 | `a2-seed-worktree` | Resolves and runs the repo's `scripts/seed-worktree.sh` for a worktree, falling back to the current checkout or the main lab checkout (`A2_SEED_SCRIPT` override) | `tools/a2-seed-worktree <worktree>` |
 | `seed-worktree.sh` | Safe front end over the canonical `scripts/seed-worktree.sh`: seeds a fresh worktree with the standard git-ignored symlinks/copies (`toolchains/.install`, `third_party/src/maux-patched`, `third_party/src/sbase` when present) without clobbering existing files; `--check` is a write-nothing dry run, `--self-test` is the temp-dir test | `bash tools/seed-worktree.sh [--check] [--source DIR] <worktree>` |
@@ -85,6 +86,17 @@ models the known target. `make test` also runs `test-a2stack.py` (fixture).
 - **LLVM-MOS:** clang-based mos does not emit GCC `.ci`; feed it `.ci` from
   a compiler that does, and audit the soft stack and the 256-byte JSR stack
   separately (see the llvm-mos-optimization skill).
+
+## a2forth.py — 16-bit Forth reference (A2-2154)
+
+Pure-host reference interpreter and design oracle for the planned
+Apple II / Wozix indirect-threaded Forth guest.  Models 16-bit cells
+(wrapping arithmetic, little-endian memory at `DATA_START=0x8000`),
+stack/arithmetic/comparison words, `VARIABLE`/`CONSTANT`, colon
+definitions, `IF`/`ELSE`/`THEN`, `BEGIN` loops, `DO`/`LOOP` with `I`/`J`/
+`LEAVE`, `EXIT`/`RECURSE`, and buffered text output.  `make test` also runs
+`test-a2forth.py` (30 tests).  See `docs/a2forth.md` for the guest memory
+map, dictionary layout, and Wozix VFS I/O hooks.
 
 ## Vendored code
 

@@ -41,6 +41,7 @@ test: a2emu65
 	python3 test-local-tools.py
 	python3 test-a2stack.py
 	python3 test-a2tnfs.py
+	python3 test-a2forth.py
 
 clean:
 	rm -f $(ALL) $(OBJ)
