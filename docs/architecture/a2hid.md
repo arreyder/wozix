@@ -150,6 +150,11 @@ Every command frame expects one reply frame at the same address:
   is needed (HOST-only, 0 boots). `scripts/test-a2hid.sh` additionally runs
   shell-level exact-frame, reset-order, sandboxed-fake-port and dry-run
   determinism checks.
+- `tools/test-a2hid-protocol.py` (21 tests, A2-2188) adds independent
+  hardcoded golden frames (checksums computed outside `a2hid`), known-bad
+  single-fault frames, an exhaustive printable/control ASCII oracle, and
+  fake-serial mid-sequence failure checks. Single-letter `--key` names
+  preserve case, so `--key A` is the shifted key.
 - CLI: `python3 -I -B tools/a2hid.py` supports `--dry-run`, `--device`,
   `--pty`, `--delay-ms`, repeatable `--key`, `--mouse-move`, `--mouse-abs`,
   `--mouse-click`, `--mouse-wheel`, and `--allow-reset-combo`. Exit codes:
@@ -157,7 +162,8 @@ Every command frame expects one reply frame at the same address:
   `3` device/malformed-reply failure. `--dry-run` prints deterministic
   lowercase hex frames and never opens a transport.
 - Host gate wiring: `scripts/test-host-scripts.sh` runs
-  `python3 -I -B "$REPO_ROOT/tools/test-a2hid.py"` (A2-2164 section).
+  `python3 -I -B "$REPO_ROOT/tools/test-a2hid.py"` and
+  `python3 -I -B "$REPO_ROOT/tools/test-a2hid-protocol.py"` (A2-2164/A2-2188 sections).
 
 ## 5. Limits and scope
 
