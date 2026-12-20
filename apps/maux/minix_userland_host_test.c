@@ -256,6 +256,7 @@ static void test_du_touch(void)
     char *d2[] = { "du", "-sk", "/a", "/b", 0 };
     char *d3[] = { "du", "-x", 0 };
     char *d4[] = { "du", "--", "-s", 0 };
+    char *d5[] = { "du", "-a", "tarin", 0 };
     char *t1[] = { "touch", "f", 0 };
     char *t2[] = { "touch", "-c", "f", 0 };
     char *t3[] = { "touch", "-c", 0 };
@@ -268,6 +269,8 @@ static void test_du_touch(void)
     check(du_parse(2, d3, &duo, &first, &nops) != 0, "du rejects unknown flag");
     check(du_parse(3, d4, &duo, &first, &nops) == 0 && nops == 1 && !duo.summarize,
           "du parse -- stops flags");
+    check(du_parse(3, d5, &duo, &first, &nops) == 0 && duo.all && nops == 1,
+          "du parse -a per-file lines (A2-2249)");
     check(du_kb_from_blocks512(0) == 0 && du_kb_from_blocks512(1) == 1 &&
           du_kb_from_blocks512(2) == 1 && du_kb_from_blocks512(3) == 2 &&
           du_kb_from_blocks512(1024) == 512, "du 512B blocks -> 1K rounding");

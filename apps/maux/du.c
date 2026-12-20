@@ -1,13 +1,15 @@
 /* du -- estimate file space usage (A2-699, M7+ Minix userland).
  *
- *   du [-s] [-k] [path...]
+ *   du [-a] [-s] [-k] [path...]
  *
  * Walks each path with opendir(3)/readdir(3), summing 512-byte blocks
  * rounded up to 1 KiB per file (guest dirent blocks when present,
  * lstat(2) otherwise; A2-1987). Prints one "<kb>\t<path>" line per
  * directory (and per file argument); -s prints only the per-argument
  * total. -k is accepted for compatibility (1K blocks are the only unit
- * here). Hardlinked files are counted once per reference (no dedup).
+ * here). -a (A2-2249) also writes one line per regular file found
+ * during the walk. Hardlinked files are counted once per reference
+ * (no dedup).
  * Symlinks are not followed. Exit 0, 1 on any unreadable entry, 2 usage.
  */
 
@@ -152,9 +154,15 @@ static unsigned long du_walk_dir(const char *path, int depth, unsigned long tota
         if (de->d_type == DT_REG &&
             !(de->d_blocks == 0 && de->d_size != 0)) {
             /* Free dirent blocks: no lstat, no path re-walk. Regular
-             * files under a directory are never printed (only summed),
-             * matching the old du_walk(is_arg=0) behaviour. */
-            total += du_kb_from_blocks512((unsigned long)de->d_blocks);
+             * files under a directory are only summed, unless -a asks
+             * for one printed line per file as well (A2-2249). */
+            {
+                unsigned long kb =
+                    du_kb_from_blocks512((unsigned long)de->d_blocks);
+                if (opts.all && !opts.summarize)
+                    print_total(kb, child);
+                total += kb;
+            }
             continue;
         }
         if (de->d_type == DT_DIR && de->d_blocks != 0) {
@@ -185,7 +193,7 @@ static unsigned long du_walk(const char *path, int depth, int is_arg)
     }
     total += du_kb_from_blocks512((unsigned long)st.st_blocks);
     if (!S_ISDIR(st.st_mode)) {
-        if (is_arg && !opts.summarize)
+        if (!opts.summarize && (is_arg || opts.all))
             print_total(total, path);
         return total;
     }
@@ -234,13 +242,13 @@ static const char *du_absolutize(const char *path)
 int main(int argc, char **argv)
 {
     if (cli_help(argc, argv, CLI_H_RESERVED_H)) {
-        tf_puts(2, "usage: du [-s] [-k] [path...]\n");
+        tf_puts(2, "usage: du [-a] [-s] [-k] [path...]\n");
         return 0;
     }
     int first, nops, i;
 
     if (du_parse(argc, argv, &opts, &first, &nops) != 0) {
-        tf_puts(2, "usage: du [-s] [-k] [path...]\n");
+        tf_puts(2, "usage: du [-a] [-s] [-k] [path...]\n");
         return 2;
     }
     rc = 0;

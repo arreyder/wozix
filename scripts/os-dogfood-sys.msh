@@ -32,4 +32,9 @@ find tarin > p2-find.out
 echo P2 find rc=$? >> p2.log
 strings p2-catbig.out > p2-strings.out
 echo P2 strings rc=$? >> p2.log
+# A2-2249: du -s/-a option coverage (A2-2233 audit gap).
+du -s tarin > p2-dus.out
+echo P2 dus rc=$? >> p2.log
+du -a tarin > p2-dua.out
+echo P2 dua rc=$? >> p2.log
 echo P2-SYS-DONE >> p2.log
