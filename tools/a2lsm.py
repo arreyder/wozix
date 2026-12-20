@@ -146,7 +146,13 @@ def _fnv1a(key: bytes, basis: int) -> int:
 def bloom_filter(keys) -> bytes:
     """Build the 32-byte (256-bit, 3-hash) Bloom filter for keys."""
     bits = bytearray(BLOOM_BYTES)
-    for key in keys:
+    if isinstance(keys, (bytes, bytearray, memoryview, str)):
+        raise LsmError("keys must be an iterable of byte keys")
+    try:
+        key_list = list(keys)
+    except TypeError as exc:
+        raise LsmError("keys must be an iterable of byte keys") from exc
+    for key in key_list:
         raw = _check_key(key)
         h1 = _fnv1a(raw, 0x811C9DC5)
         h2 = _fnv1a(raw, 0x9E3779B9)
@@ -237,7 +243,11 @@ def encode_sstable(entries) -> bytes:
     if isinstance(entries, (bytes, bytearray, memoryview, str)):
         raise LsmError("entries must be an iterable of Entry")
     items = []
-    for raw in entries:
+    try:
+        entry_list = list(entries)
+    except TypeError as exc:
+        raise LsmError("entries must be an iterable of Entry") from exc
+    for raw in entry_list:
         entry = _check_entry(raw)
         if items and entry.key <= items[-1].key:
             raise LsmError("SSTable keys must be strictly increasing")
@@ -397,8 +407,19 @@ class DiskFS:
     """Real-directory flat filesystem with fsync and atomic os.replace."""
 
     def __init__(self, directory):
-        self.directory = os.fspath(directory)
-        os.makedirs(self.directory, exist_ok=True)
+        try:
+            self.directory = os.fspath(directory)
+        except TypeError as exc:
+            raise LsmError(
+                "store directory must be a path string") from exc
+        if isinstance(self.directory, bytes):
+            raise LsmError("store directory must be a path string")
+        try:
+            os.makedirs(self.directory, exist_ok=True)
+        except OSError as exc:
+            raise LsmError(
+                "cannot create store directory %s: %s"
+                % (self.directory, exc)) from exc
 
     def _path(self, name):
         return os.path.join(self.directory, _check_fs_name(name))
@@ -705,6 +726,8 @@ def main(argv=None) -> int:
         prog="a2lsm.py",
         description="HOST-only Pebble-lite LSM KV reference (no guest code).")
     parser.add_argument("--dir", required=True, help="store directory")
+    parser.add_argument("--json", action="store_true",
+                        help="emit machine-readable JSON output")
     sub = parser.add_subparsers(dest="command", required=True)
     p_put = sub.add_parser("put")
     p_put.add_argument("key")
@@ -722,29 +745,53 @@ def main(argv=None) -> int:
     def text_bytes(value):
         return value.encode("utf-8")
 
+    def emit(obj):
+        print(json.dumps(obj, sort_keys=True, separators=(",", ":")))
+
     try:
         store = LsmStore.open(args.dir)
         if args.command == "put":
             store.put(text_bytes(args.key), text_bytes(args.value))
+            if args.json:
+                emit({"command": "put", "status": "ok"})
         elif args.command == "get":
             value = store.get(text_bytes(args.key))
             if value is None:
-                print("a2lsm: key not found", file=sys.stderr)
+                if args.json:
+                    print(json.dumps({"error": "key not found"},
+                                     sort_keys=True,
+                                     separators=(",", ":")),
+                          file=sys.stderr)
+                else:
+                    print("a2lsm: key not found", file=sys.stderr)
                 return 1
-            sys.stdout.buffer.write(value)
-            sys.stdout.buffer.flush()
+            if args.json:
+                emit({"key_hex": text_bytes(args.key).hex(),
+                      "value_hex": value.hex()})
+            else:
+                sys.stdout.buffer.write(value)
+                sys.stdout.buffer.flush()
         elif args.command == "del":
             store.delete(text_bytes(args.key))
+            if args.json:
+                emit({"command": "del", "status": "ok"})
         elif args.command == "scan":
             start = None if args.start is None else text_bytes(args.start)
             end = None if args.end is None else text_bytes(args.end)
-            for key, value in store.scan(start, end):
-                print("%s\t%s" % (key.hex(), value.hex()))
+            rows = store.scan(start, end)
+            if args.json:
+                emit({"entries": [[k.hex(), v.hex()] for k, v in rows]})
+            else:
+                for key, value in rows:
+                    print("%s\t%s" % (key.hex(), value.hex()))
         else:
-            print(json.dumps(store.stats(), sort_keys=True,
-                             separators=(",", ":")))
+            emit(store.stats())
     except (LsmError, OSError, ValueError) as exc:
-        print("a2lsm: %s" % exc, file=sys.stderr)
+        if args.json:
+            print(json.dumps({"error": str(exc)}, sort_keys=True,
+                             separators=(",", ":")), file=sys.stderr)
+        else:
+            print("a2lsm: %s" % exc, file=sys.stderr)
         return 2
     return 0
 
