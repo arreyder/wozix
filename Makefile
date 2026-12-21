@@ -834,7 +834,7 @@ $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 # Ports: upstream C utilities built unmodified as native maux commands
 # (ports/*/README.md has provenance). Sources: scripts/fetch-ports.sh.
 SBASE := third_party/src/sbase
-PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink grep sort wc cut paste
+PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink grep sort wc cut paste cat tail
 SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 sha512 ealloc strlcpy strlcat reallocarray concat getlines linecmp parseoffset strsep strtonum unescape writeall strcasestr eregcomp memmem
 SBASE_LIBUTF := fgetrune fputrune rune utf utftorunestr runetype
 PORTS := $(BUILD)/ports
@@ -876,12 +876,13 @@ $(BIN)/ports/sha512sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAU
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/sha512sum.c $(PORTS)/sbase/libutil.a
 
+# A2-3092/A2-3093: promoted 65C02 sbase ports (wc/cut/paste/cat/tail) use
+# -Oz plus function/data sections and the separate -Oz libutil archive;
+# other sbase ports stay -Os and byte-identical.
 $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil.a
-# A2-3092: limit -Oz + function/data sections and the separate -Oz libutil
-# to the promoted wc/cut/paste ports staged on the workstation card.
-SBASE_PROMOTED := wc cut paste
+SBASE_PROMOTED := wc cut paste cat tail
 $(addprefix $(BIN)/ports/,$(addsuffix .bin,$(SBASE_PROMOTED))): $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil-oz.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil-oz.a

@@ -1,0 +1,531 @@
+--- a/util.h
++++ b/util.h
+@@ -26,12 +26,14 @@
+ maux_getline(char **line, size_t *size, FILE *fp)
+ {
+ 	size_t n = 0;
+-	int c;
++	unsigned char c;
++	int r, next;
+ 
+ 	if (!line || !size) {
+ 		errno = EINVAL;
+ 		return -1;
+ 	}
++	errno = 0;
+ 	for (;;) {
+ 		if (n + 2 > *size || !*line) {
+ 			size_t ns = *size < 64 ? 64 : *size * 2;
+@@ -49,11 +51,23 @@
+ 		 * read of an exhausted pattern/file stream reported EBADF. */
+ 		if (feof(fp))
+ 			break;
+-		if ((c = getc(fp)) == EOF)
++		if ((r = getc(fp)) == EOF)
+ 			break;
+-		c &= 0x7F;
+-		if (c == '\r')
++		c = (unsigned char)(r & 0x7F);
++		if (c == '\r') {
++			/* Apple II CR, and the first half of CRLF, is one line
++			 * ending.  Consume the LF half if it is next; push back a
++			 * non-LF byte so mixed endings keep their data. */
+ 			c = '\n';
++			if (!feof(fp)) {
++				next = getc(fp);
++				if (next != EOF && (next & 0x7F) != '\n' &&
++				    ungetc(next, fp) == EOF) {
++					errno = EIO;
++					return -1;
++				}
++			}
++		}
+ 		(*line)[n++] = (char)c;
+ 		if (c == '\n')
+ 			break;
+--- a/cat.c
++++ b/cat.c
+@@ -1,5 +1,6 @@
+ /* See LICENSE file for copyright and license details. */
+ #include <fcntl.h>
++#include <maux.h>
+ #include <string.h>
+ #include <unistd.h>
+ 
+@@ -11,11 +12,39 @@
+ 	eprintf("usage: %s [-u] [file ...]\n", argv0);
+ }
+ 
++/*
++ * A2-3093: byte-exact maux copy.  stdin and stdout run in binary mode so
++ * Unix LF ($0A), Apple II CR/high-bit ($8D), CRLF and mixed bytes all
++ * round-trip verbatim instead of being rewritten by the fd 0-2 text
++ * layer.  A static 512 B buffer keeps the read/write syscalls batched.
++ */
++static int
++copyfd(int f1, const char *s1, int f2, const char *s2)
++{
++	static char buf[512];
++	ssize_t n;
++
++	while ((n = read(f1, buf, sizeof(buf))) > 0) {
++		if (writeall(f2, buf, n) < 0) {
++			weprintf("write %s:", s2);
++			return -2;
++		}
++	}
++	if (n < 0) {
++		weprintf("read %s:", s1);
++		return -1;
++	}
++	return 0;
++}
++
+ int
+ main(int argc, char *argv[])
+ {
+ 	int fd, ret = 0;
+ 
++	maux_set_binary(0, 1);
++	maux_set_binary(1, 1);
++
+ 	ARGBEGIN {
+ 	case 'u':
+ 		break;
+@@ -24,7 +53,7 @@
+ 	} ARGEND
+ 
+ 	if (!argc) {
+-		if (concat(0, "<stdin>", 1, "<stdout>") < 0)
++		if (copyfd(0, "<stdin>", 1, "<stdout>") < 0)
+ 			ret = 1;
+ 	} else {
+ 		for (; *argv; argc--, argv++) {
+@@ -36,7 +65,7 @@
+ 				ret = 1;
+ 				continue;
+ 			}
+-			switch (concat(fd, *argv, 1, "<stdout>")) {
++			switch (copyfd(fd, *argv, 1, "<stdout>")) {
+ 			case -1:
+ 				ret = 1;
+ 				break;
+--- a/tail.c
++++ b/tail.c
+@@ -2,144 +2,314 @@
+ #include <sys/stat.h>
+ 
+ #include <fcntl.h>
+-#include <unistd.h>
++#include <maux.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+ 
+-#include "utf.h"
+ #include "util.h"
+ 
++#define IOCHUNK 512
++#define TAILBUF_MAX 0x4800u  /* fits tail __heap_default_limit; 2000-line/18 KB stress */
++
+ static char mode = 'n';
+ 
+-static int
+-dropinit(int fd, const char *fname, size_t count)
++/*
++ * A2-3093 maux text contract for tail:
++ *  - line modes (-n/-N/+N/default) and -m decode raw input text byte-wise:
++ *    bit 7 is cleared and LF ($0A), CR ($0D/$8D) and CRLF (including a
++ *    pair split across read chunks) each become one LF.  The final
++ *    unterminated line is kept verbatim; a CR-terminated line is a line.
++ *  - -c is raw bytes: it counts and emits the last N input bytes verbatim
++ *    (stdin/stdout binary mode), independent of line endings.
++ *  - output of line/-m modes is written through the standard maux text
++ *    layer (LF -> $8D high-bit text); -c writes raw bytes so LF and
++ *    Apple II high-bit CR streams both round-trip byte-exactly.
++ */
++static size_t
++decode_chunk(const unsigned char *in, size_t n, unsigned char *out, int *cr)
+ {
+-	Rune r;
+-	char buf[BUFSIZ], *p;
+-	ssize_t n;
+-	int nr;
++	size_t i, o = 0;
++	unsigned char c;
+ 
+-	if (count < 2)
+-		goto copy;
+-	count--;  /* numbering starts at 1 */
+-	while (count && (n = read(fd, buf, sizeof(buf))) > 0) {
+-		switch (mode) {
+-		case 'n':  /* lines */
+-			for (p = buf; count && n > 0; p++, n--) {
+-				if (*p == '\n')
+-					count--;
+-			}
+-			break;
+-		case 'c':  /* bytes */
+-			if (count > n) {
+-				count -= n;
++	for (i = 0; i < n; i++) {
++		c = in[i] & 0x7F;
++		if (c == '\n' && *cr) {
++			*cr = 0;
++			continue;
++		}
++		*cr = 0;
++		if (c == '\r') {
++			c = '\n';
++			*cr = 1;
++		}
++		out[o++] = c;
++	}
++	return o;
++}
++
++static char *tailbuf;
++static size_t tailcap;
++static size_t len;
++static size_t nl_count;
++static unsigned char rbuf[IOCHUNK], dbuf[IOCHUNK];
++
++static void
++append_buf(const unsigned char *p, size_t n)
++{
++	size_t ns;
++
++	if (n > TAILBUF_MAX - len)
++		eprintf("tail: input too large\n");
++	if (len + n > tailcap) {
++		ns = tailcap ? tailcap : IOCHUNK;
++		while (ns < len + n) {
++			if (ns < 0x4000) {
++				ns *= 2;
++				if (ns > TAILBUF_MAX)
++					ns = TAILBUF_MAX;
+ 			} else {
+-				p = buf + count;
+-				n -= count;
+-				count = 0;
+-			}
+-			break;
+-		case 'm':  /* runes */
+-			for (p = buf; count && n > 0; p += nr, n -= nr, count--) {
+-				nr = charntorune(&r, p, n);
+-				if (!nr) {
+-					/* we don't have a full rune, move
+-					 * remaining data to beginning and read
+-					 * again */
+-					memmove(buf, p, n);
+-					break;
+-				}
++				ns = TAILBUF_MAX;
+ 			}
+-			break;
+ 		}
++		tailbuf = erealloc(tailbuf, ns);
++		tailcap = ns;
+ 	}
+-	if (count) {
+-		if (n < 0)
++	memcpy(tailbuf + len, p, n);
++	len += n;
++}
++
++static int
++tail_lines(int fd, const char *fname, size_t count)
++{
++	ssize_t n;
++	size_t i, dn, cnl, base = 0;
++	int cr = 0;
++
++	if (!count)
++		return 0;
++	len = 0;
++	nl_count = 0;
++	for (;;) {
++		n = read(fd, rbuf, sizeof(rbuf));
++		if (n < 0) {
+ 			weprintf("read %s:", fname);
+-		if (n <= 0)
+-			return n;
++			return -1;
++		}
++		if (n == 0)
++			break;
++		dn = decode_chunk(rbuf, (size_t)n, dbuf, &cr);
++		cnl = 0;
++		for (i = 0; i < dn; i++)
++			if (dbuf[i] == '\n')
++				cnl++;
++		append_buf(dbuf, dn);
++		nl_count += cnl;
++		for (;;) {
++			size_t lines = nl_count +
++				((len > base && tailbuf[len - 1] != '\n') ? 1 : 0);
++			size_t excess, drop = 0, skipped = 0;
++
++			if (lines <= count)
++				break;
++			excess = lines - count;
++			while (base + drop < len && skipped < excess) {
++				if (tailbuf[base + drop] == '\n')
++					skipped++;
++				drop++;
++			}
++			if (!drop)
++				break;
++			base += drop;
++			nl_count -= skipped;
++		}
++		/* Reclaim the consumed prefix only once it is at least half the
++		 * buffer: each byte is moved at most once per byte dropped, so
++		 * trimming stays amortized O(N) with no per-chunk full memmove. */
++		if (base && base >= len - base) {
++			len -= base;
++			memmove(tailbuf, tailbuf + base, len);
++			base = 0;
++		}
+ 	}
+-
+-	/* write the rest of the buffer */
+-	if (writeall(1, p, n) < 0)
++	if (writeall(1, tailbuf + base, len - base) < 0)
+ 		eprintf("write:");
+-copy:
+-	switch (concat(fd, fname, 1, "<stdout>")) {
+-	case -1:  /* read error */
+-		return -1;
+-	case -2:  /* write error */
+-		exit(1);
+-	default:
++	return 0;
++}
++
++static int
++tail_chars(int fd, const char *fname, size_t count)
++{
++	ssize_t n;
++	size_t dn, base = 0;
++	int cr = 0;
++
++	if (!count)
+ 		return 0;
++	len = 0;
++	for (;;) {
++		n = read(fd, rbuf, sizeof(rbuf));
++		if (n < 0) {
++			weprintf("read %s:", fname);
++			return -1;
++		}
++		if (n == 0)
++			break;
++		dn = decode_chunk(rbuf, (size_t)n, dbuf, &cr);
++		append_buf(dbuf, dn);
++		if (len - base > count) {
++			base = len - count;
++			if (base >= len - base) {
++				memmove(tailbuf, tailbuf + base, len - base);
++				len -= base;
++				base = 0;
++			}
++		}
+ 	}
++	if (writeall(1, tailbuf + base, len - base) < 0)
++		eprintf("write:");
++	return 0;
+ }
+ 
++static unsigned char *ringbuf;
++static size_t ringcap;
++
+ static int
+-taketail(int fd, const char *fname, size_t count)
++tail_bytes(int fd, const char *fname, size_t count)
+ {
+-	static char *buf = NULL;
+-	static size_t size = 0;
+-	char *p;
+-	size_t len = 0, left;
+ 	ssize_t n;
++	size_t start = 0, used = 0, i, m, off, cap;
+ 
+ 	if (!count)
+ 		return 0;
++	cap = count;
++	if (ringcap < cap) {
++		size_t na = ringcap ? ringcap : IOCHUNK;
++		if (na > cap)
++			na = cap;
++		ringbuf = erealloc(ringbuf, na);
++		ringcap = na;
++	}
+ 	for (;;) {
+-		if (len + BUFSIZ > size) {
+-			/* make sure we have at least BUFSIZ to read */
+-			size += 2 * BUFSIZ;
+-			buf = erealloc(buf, size);
+-		}
+-		n = read(fd, buf + len, size - len);
++		n = read(fd, rbuf, sizeof(rbuf));
+ 		if (n < 0) {
+ 			weprintf("read %s:", fname);
+ 			return -1;
+ 		}
+ 		if (n == 0)
+ 			break;
+-		len += n;
+-		switch (mode) {
+-		case 'n':  /* lines */
+-			/* ignore the last character; if it is a newline, it
+-			 * ends the last line */
+-			for (p = buf + len - 2, left = count; p >= buf; p--) {
+-				if (*p != '\n')
+-					continue;
+-				left--;
+-				if (!left) {
+-					p++;
+-					break;
++		m = (size_t)n;
++		off = 0;
++		if (m > count) {
++			off = m - count;
++			m = count;
++		}
++		for (i = 0; i < m; i++) {
++			unsigned char b = rbuf[off + i];
++			if (used < count) {
++				if (used == ringcap) {
++					size_t na = ringcap * 2;
++					if (na < ringcap || na > count)
++						na = count;
++					ringbuf = erealloc(ringbuf, na);
++					ringcap = na;
+ 				}
++				ringbuf[used] = b;
++				used++;
++			} else {
++				ringbuf[start] = b;
++				if (++start == cap)
++					start = 0;
+ 			}
++		}
++	}
++	if (used) {
++		size_t first = cap - start;
++		if (first > used)
++			first = used;
++		if (writeall(1, ringbuf + start, first) < 0)
++			eprintf("write:");
++		if (used > first)
++			if (writeall(1, ringbuf, used - first) < 0)
++				eprintf("write:");
++	}
++	return 0;
++}
++
++static int
++dropinit(int fd, const char *fname, size_t count)
++{
++	ssize_t n;
++	size_t skip, dn, o;
++	int cr = 0;
++
++	skip = count < 2 ? 0 : count - 1;
++	for (;;) {
++		n = read(fd, rbuf, sizeof(rbuf));
++		if (n < 0) {
++			weprintf("read %s:", fname);
++			return -1;
++		}
++		if (n == 0)
+ 			break;
+-		case 'c':  /* bytes */
+-			p = count < len ? buf + len - count : buf;
+-			break;
+-		case 'm':  /* runes */
+-			for (p = buf + len - 1, left = count; p >= buf; p--) {
+-				/* skip utf-8 continuation bytes */
+-				if (UTF8_POINT(*p))
++		if (mode == 'c') {
++			size_t m = (size_t)n, off = 0;
++			if (skip) {
++				if (skip >= m) {
++					skip -= m;
+ 					continue;
+-				left--;
+-				if (!left)
+-					break;
++				}
++				off = skip;
++				m -= skip;
++				skip = 0;
+ 			}
+-			break;
++			if (m && writeall(1, rbuf + off, m) < 0)
++				eprintf("write:");
++			continue;
+ 		}
+-		if (p > buf) {
+-			len -= p - buf;
+-			memmove(buf, p, len);
++		dn = decode_chunk(rbuf, (size_t)n, dbuf, &cr);
++		if (skip) {
++			if (mode == 'm') {
++				if (skip >= dn) {
++					skip -= dn;
++					continue;
++				}
++				o = skip;
++				skip = 0;
++				if (dn > o && writeall(1, dbuf + o, dn - o) < 0)
++					eprintf("write:");
++			} else {
++				o = 0;
++				while (o < dn && skip) {
++					if (dbuf[o++] == '\n')
++						skip--;
++				}
++				if (skip)
++					continue;
++				if (dn > o &&
++				    writeall(1, dbuf + o, dn - o) < 0)
++					eprintf("write:");
++			}
++		} else {
++			if (dn && writeall(1, dbuf, dn) < 0)
++				eprintf("write:");
+ 		}
+ 	}
+-	if (writeall(1, buf, len) < 0)
+-		eprintf("write:");
+ 	return 0;
+ }
+ 
++static int
++taketail(int fd, const char *fname, size_t count)
++{
++	if (mode == 'c')
++		return tail_bytes(fd, fname, count);
++	if (mode == 'm')
++		return tail_chars(fd, fname, count);
++	return tail_lines(fd, fname, count);
++}
++
+ static void
+ usage(void)
+ {
+@@ -177,6 +347,10 @@
+ 		usage();
+ 	} ARGEND
+ 
++	maux_set_binary(0, 1);
++	if (mode == 'c')
++		maux_set_binary(1, 1);
++
+ 	if (!argc) {
+ 		if (tail(0, "<stdin>", n) < 0)
+ 			ret = 1;

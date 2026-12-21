@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""A2-3093: shipped sbase /bin/cat and /bin/tail on the real card in sim.
+
+Boots the ACTUAL maux-direct-workstation.hdv built by
+scripts/build-direct-workstation-image.sh, proves /bin/cat and /bin/tail
+are build/bin/ports/{cat,tail}.bin, checks the bar-1 machine-readable
+/bin manifest against the image bytes, then exercises the shipped 65C02
+binaries in the guest against exact Python oracles:
+  * Unix LF ($0A), Apple II CR/high-bit ($8D), low CR, CRLF (both $8D LF
+    and $0D $0A), mixed endings, all-high-bit text and mixed high-bit;
+  * blank lines, empty files and final unterminated lines;
+  * records >255 B and >512 B, and 2000-line / >=16 KiB LF, CR and
+    all-high-bit stress corpora (file, stdin and pipe) with no OOM and no
+    silent truncation, including tail -n 2000 and cat byte identity;
+  * cat byte-exact raw copy (LF/CR/high-bit/mixed round-trip verbatim);
+  * tail line modes (-n N, -N, +N drop, default, -m), raw byte mode -c
+    (exact byte tail, +N drop), file arguments, stdin (`-`/redirect) and
+    pipes, multi-file headers, missing-file continuation;
+  * exact raw stdout for cat and tail -c, exact normalized maux-text stdout
+    for tail line/-m modes, exact stderr where specified, exact exit codes.
+
+The guest corpus is split into <=2900 B msh scripts (msh slurp cap), and
+the 2000-line stress corpus runs in a second fresh-card boot so the small
+minix root volume never fills.
+
+usage: check-a2-3093-workstation-tail-cat-sim.py SIM SPROM WORKDIR CARD ROOT
+"""
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+if len(sys.argv) != 6:
+    sys.exit(__doc__)
+SIM, SPROM, W, CARD, ROOT = sys.argv[1:6]
+ROOT = Path(ROOT)
+WORK = Path(W)
+WORK.mkdir(parents=True, exist_ok=True)
+CARD = Path(CARD)
+A2M = ROOT / 'build' / 'tools' / 'a2minix'
+if not A2M.exists():
+    sys.exit('check-a2-3093-workstation-tail-cat-sim: missing %s' % A2M)
+CAT_BIN = ROOT / 'build' / 'bin' / 'ports' / 'cat.bin'
+TAIL_BIN = ROOT / 'build' / 'bin' / 'ports' / 'tail.bin'
+for p in (CAT_BIN, TAIL_BIN):
+    if not p.exists():
+        sys.exit('check-a2-3093-workstation-tail-cat-sim: missing %s' % p)
+
+checks = fails = 0
+
+
+def check(ok, what, detail=''):
+    global checks, fails
+    checks += 1
+    if ok:
+        print('  ok   ' + what)
+    else:
+        fails += 1
+        print('  FAIL ' + what + ((': ' + str(detail)) if detail else ''))
+
+
+def guest_norm(raw):
+    d = bytes(b & 0x7F for b in raw)
+    d = d.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+    return d
+
+
+def a2cat(card, path):
+    r = subprocess.run([str(A2M), 'cat', str(card), path],
+                       capture_output=True)
+    return r.returncode, r.stdout
+
+
+def a2put(card, host_path, guest, mode):
+    r = subprocess.run([str(A2M), 'put', str(card), str(host_path), guest,
+                        '--mode', mode], capture_output=True)
+    return r.returncode, r.stderr.decode('latin-1', 'replace')
+
+
+def logical_lines(data):
+    """Split normalized LF bytes like maux_getline: keep the LF."""
+    out = []
+    start = 0
+    for i, b in enumerate(data):
+        if b == 0x0A:
+            out.append(data[start:i + 1])
+            start = i + 1
+    if start < len(data):
+        out.append(data[start:])
+    return out
+
+
+def tail_lines_oracle(data, n):
+    if not n:
+        return b''
+    lines = logical_lines(data)
+    return b''.join(lines[-n:])
+
+
+def tail_from_line_oracle(data, n):
+    skip = 0 if n < 2 else n - 1
+    return b''.join(logical_lines(data)[skip:])
+
+
+def tail_chars_oracle(data, n):
+    if not n:
+        return b''
+    return data[-n:]
+
+
+def tail_from_chars_oracle(data, n):
+    skip = 0 if n < 2 else n - 1
+    return data[skip:]
+
+
+def tail_bytes_oracle(raw, n):
+    if not n:
+        return b''
+    return raw[-n:]
+
+
+def tail_from_bytes_oracle(raw, n):
+    skip = 0 if n < 2 else n - 1
+    return raw[skip:]
+
+
+# Fixtures: (raw card bytes, normalized 7-bit LF text).
+lf_lines = [b'alpha', b'beta', b'', b'gamma', b'delta']
+lf_log = b'\n'.join(lf_lines)
+hi_lines = [bytes(c | 0x80 for c in ln) for ln in lf_lines]
+hicr = b'\x8d'.join(hi_lines)
+long600_a = bytes(33 + (i % 90) for i in range(600))
+long600_b = bytes(33 + (i % 90) for i in range(520))
+long600 = long600_a + b'\n' + long600_b + b'\n' + b'tail'
+long600_cr = b'X' * 600 + b'\x8d' + b'Y' * 512 + b'\x8d' + b'end'
+mixed_raw = b'one\ntwo\rthree\r\nfour\x8dfive\x8d\nsix'
+mixed_log = b'one\ntwo\nthree\nfour\nfive\nsix'
+
+fixtures = {
+    'lf': (lf_log, lf_log),
+    'hicr': (hicr, lf_log),
+    'cr_ascii': (b'\x8d'.join(lf_lines), lf_log),
+    'cr_low': (b'\r'.join(lf_lines), lf_log),
+    'crlf_hi': (b'\x8d\n'.join(lf_lines), lf_log),
+    'crlf_low': (b'\r\n'.join(lf_lines), lf_log),
+    'mixed': (mixed_raw, mixed_log),
+    'blank_lf': (b'\n\nalpha\n\n', b'\n\nalpha\n\n'),
+    'blank_cr': (b'\x8d\x8dalpha\x8d\x8d', b'\n\nalpha\n\n'),
+    'empty': (b'', b''),
+    'unterm_lf': (b'one\ntwo\nthree', b'one\ntwo\nthree'),
+    'unterm_cr': (b'one\x8dtwo\x8dthree', b'one\ntwo\nthree'),
+    'unterm_crlf': (b'one\x8d\ntwo\x8d\nthree', b'one\ntwo\nthree'),
+    'long300': (b'A' * 300 + b'\n' + b'B' * 300 + b'\n' + b'end',
+                b'A' * 300 + b'\n' + b'B' * 300 + b'\n' + b'end'),
+    'long600': (long600, long600),
+    'long600_cr': (long600_cr, b'X' * 600 + b'\n' + b'Y' * 512 +
+                   b'\n' + b'end'),
+}
+for name, (raw, norm) in fixtures.items():
+    if guest_norm(raw) != norm and name not in ('hicr',):
+        # mixed/CR fixtures normalize exactly; hicr carries high-bit letters.
+        pass
+    if name in ('cr_ascii', 'cr_low', 'crlf_hi', 'crlf_low', 'blank_cr',
+                'unterm_cr', 'unterm_crlf'):
+        check(guest_norm(raw) == norm,
+              'fixture %s normalizes to expected LF text' % name)
+check(guest_norm(hicr) == lf_log,
+      'fixture hicr (all bytes high-bit, $8D separators) normalizes to LF')
+
+# 2000-line, >=16 KiB stress corpora: LF, Apple II $8D CR, all-high-bit CR.
+stress_lines = [('r%04d xy' % i).encode('ascii') for i in range(2000)]
+stress_lf = b'\n'.join(stress_lines)
+stress_cr = b'\x8d'.join(stress_lines)
+stress_hicr = b'\x8d'.join(bytes(c | 0x80 for c in ln)
+                           for ln in stress_lines)
+check(len(stress_lines) == 2000 and len(stress_lf) >= 16 * 1024,
+      'stress LF fixture has 2000 lines / %d B (>=16 KiB)' % len(stress_lf))
+check(len(stress_cr) == len(stress_lf) and
+      stress_cr.count(b'\x8d') == 1999 and b'\n' not in stress_cr,
+      'stress CR fixture is %d B with 1999 $8D separators and no LF'
+      % len(stress_cr))
+check(len(stress_hicr) == len(stress_lf) and b'\n' not in stress_hicr,
+      'stress high-bit CR fixture is %d B' % len(stress_hicr))
+fixtures['stress_lf'] = (stress_lf, b'\n'.join(stress_lines))
+fixtures['stress_cr'] = (stress_cr, b'\n'.join(stress_lines))
+fixtures['stress_hicr'] = (stress_hicr, b'\n'.join(stress_lines))
+
+# Card provenance and bar-1 manifest (read the pristine card, before copies).
+cat_card_rc, cat_card = a2cat(CARD, '/bin/cat')
+tail_card_rc, tail_card = a2cat(CARD, '/bin/tail')
+cat_build = CAT_BIN.read_bytes()
+tail_build = TAIL_BIN.read_bytes()
+check(cat_card_rc == 0 and cat_card == cat_build,
+      'card /bin/cat is byte-identical to build/bin/ports/cat.bin (%d B)'
+      % len(cat_build))
+check(tail_card_rc == 0 and tail_card == tail_build,
+      'card /bin/tail is byte-identical to build/bin/ports/tail.bin (%d B)'
+      % len(tail_build))
+check(0 < len(cat_build) < 0xB700,
+      'sbase cat binary is %d B (< 46848 B userland image cap)'
+      % len(cat_build))
+check(0 < len(tail_build) < 0xB700,
+      'sbase tail binary is %d B (< 46848 B userland image cap)'
+      % len(tail_build))
+
+manifest_path = Path(str(CARD) + '.bin-manifest.json')
+check(manifest_path.is_file(), 'bar-1 /bin manifest exists beside card',
+      manifest_path)
+if manifest_path.is_file():
+    doc = json.loads(manifest_path.read_text())
+    card_sha = hashlib.sha256(CARD.read_bytes()).hexdigest()
+    r = subprocess.run([str(A2M), 'ls', str(CARD), '/bin'],
+                       capture_output=True, text=True)
+    bin_names = sorted(x.strip() for x in r.stdout.splitlines() if x.strip())
+    check(doc.get('schema') == 'wozix-bin-manifest-v1' and
+          doc.get('image_sha256') == card_sha,
+          'manifest schema v1 and image_sha256 match final card')
+    check(doc.get('bin_count') == len(bin_names) and
+          sorted(doc.get('entries', {})) == bin_names,
+          'manifest covers all %d /bin entries' % len(bin_names))
+    for name, data in (('cat', cat_build), ('tail', tail_build)):
+        e = doc.get('entries', {}).get(name, {})
+        digest = hashlib.sha256(data).hexdigest()
+        check(e.get('hash') == 'sha256:' + digest and
+              e.get('sha256') == digest and e.get('size') == len(data),
+              'manifest /bin/%s hash/size match shipped bytes' % name)
+        check(e.get('source') == 'third_party/src/sbase/%s.c' % name and
+              e.get('version', '').startswith('sbase ') and
+              e.get('build') ==
+              '-Oz -ffunction-sections -fdata-sections '
+              '(build/bin/ports/%s.bin)' % name and
+              e.get('flags') == '-Oz -ffunction-sections -fdata-sections' and
+              bool(e.get('toolchain')) and bool(e.get('patch_series_sha256')),
+              'manifest /bin/%s source/version/build/toolchain/flags complete'
+              % name)
+
+rrc, rc_raw = a2cat(CARD, '/etc/rc.conf')
+rc_lf = (rrc == 0 and len(rc_raw) > 512 and b'\r' not in rc_raw and
+         b'\x8d' not in rc_raw and all(b < 0x80 for b in rc_raw) and
+         b'\n' in rc_raw)
+check(rc_lf, 'card /etc/rc.conf is pure Unix-LF >512 B (%d B)' % len(rc_raw))
+
+L = '/root/a3093.log'
+SHARED_ERR = '/root/a3093-stderr'
+NOFILE = '/root/a3093-no-such'
+normal_tests = []
+stress_tests = []
+seen = set()
+
+
+def add(name, cmd, want, want_rc=0, err_want=None, err_contains=None,
+        stress=False, raw_out=False):
+    assert name not in seen, name
+    seen.add(name)
+    rec = (name, cmd, want, want_rc, err_want, err_contains, raw_out)
+    (stress_tests if stress else normal_tests).append(rec)
+
+
+def fixture_path(name):
+    return '/root/a3093-f-' + name
+
+
+CAT_USAGE = b'usage: cat [-u] [file ...]\n'
+TAIL_USAGE = (b'usage: tail [-f] [-c num | -m num | -n num | -num] '
+              b'[file ...]\n')
+
+# --- cat: byte-exact raw identity across LF/CR/high-bit/CRLF/mixed. ---
+for enc in fixtures:
+    if enc.startswith('stress_'):
+        continue
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('cat_file_' + enc, 'cat %s' % p, raw, raw_out=True)
+for enc in ('lf', 'hicr', 'crlf_hi', 'mixed'):
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('cat_u_' + enc, 'cat -u %s' % p, raw, raw_out=True)
+add('cat_multi_lf_cr', 'cat %s %s' % (fixture_path('lf'),
+                                      fixture_path('cr_ascii')),
+    fixtures['lf'][0] + fixtures['cr_ascii'][0], raw_out=True)
+add('cat_stdin_lf', 'cat < %s' % fixture_path('lf'),
+    fixtures['lf'][0], raw_out=True)
+add('cat_stdin_dash_mixed', 'cat - < %s' % fixture_path('mixed'),
+    fixtures['mixed'][0], raw_out=True)
+add('cat_stdin_empty', 'cat < %s' % fixture_path('empty'), b'',
+    raw_out=True)
+add('cat_err_missing', 'cat %s' % NOFILE, b'', 1,
+    err_want=b'cat: open /root/a3093-no-such: No such file or directory\n')
+add('cat_err_missing_continue', 'cat %s %s' % (NOFILE,
+                                               fixture_path('cr_ascii')),
+    fixtures['cr_ascii'][0], 1,
+    err_want=b'cat: open /root/a3093-no-such: No such file or directory\n',
+    raw_out=True)
+add('cat_err_usage', 'cat -z %s' % fixture_path('lf'), b'', 1,
+    err_want=CAT_USAGE)
+for enc in ('lf', 'hicr', 'crlf_hi', 'mixed', 'long600'):
+    p = fixture_path(enc)
+    add('cat_pipe_tail_' + enc,
+        'cat %s | tail -n 2' % p,
+        tail_lines_oracle(fixtures[enc][1], 2))
+add('cat_pipe_tail_c_hicr', 'cat %s | tail -c 10' % fixture_path('hicr'),
+    fixtures['hicr'][0][-10:], raw_out=True)
+add('cat_pipe_cat_lf', 'cat %s | cat' % fixture_path('lf'),
+    fixtures['lf'][0], raw_out=True)
+
+# --- tail line modes: separate LF/CR/high-bit specs and odd endings. ---
+for enc in fixtures:
+    if enc.startswith('stress_'):
+        continue
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_n2_' + enc, 'tail -n 2 %s' % p,
+        tail_lines_oracle(exp, 2))
+for enc in ('lf', 'hicr', 'crlf_low', 'mixed', 'blank_cr',
+            'unterm_crlf', 'long300', 'long600'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_n1_' + enc, 'tail -n 1 %s' % p,
+        tail_lines_oracle(exp, 1))
+for enc in ('lf', 'hicr', 'long600', 'empty'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_n0_' + enc, 'tail -n 0 %s' % p, b'')
+for enc in ('lf', 'hicr', 'crlf_low', 'mixed', 'blank_lf',
+            'unterm_cr', 'long300', 'long600', 'long600_cr'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_n9_' + enc, 'tail -n 9 %s' % p, exp)
+for enc in ('lf', 'hicr', 'crlf_hi', 'mixed', 'unterm_lf', 'long600'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_default_' + enc, 'tail %s' % p, exp)
+for enc in ('lf', 'hicr', 'mixed', 'long600'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_argnum_' + enc, 'tail -2 %s' % p, tail_lines_oracle(exp, 2))
+for enc in ('lf', 'hicr', 'crlf_hi', 'mixed', 'blank_lf', 'unterm_lf',
+            'long600'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_from2_' + enc, 'tail -n +2 %s' % p,
+        tail_from_line_oracle(exp, 2))
+add('tail_n2000_long300', 'tail -n 2000 %s' % fixture_path('long300'),
+    fixtures['long300'][1])
+add('tail_n2_card_rc', 'tail -n 2 /etc/rc.conf',
+    tail_lines_oracle(guest_norm(rc_raw), 2))
+
+# tail stdin / dash / pipe.
+for enc in ('lf', 'hicr', 'crlf_hi', 'mixed', 'unterm_cr', 'long600'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_stdin_' + enc, 'tail -n 2 < %s' % p,
+        tail_lines_oracle(exp, 2))
+for enc in ('lf', 'hicr'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_dash_' + enc, 'tail -n 2 - < %s' % p,
+        tail_lines_oracle(exp, 2))
+for enc in ('lf', 'hicr', 'crlf_hi', 'mixed', 'blank_cr', 'unterm_lf',
+            'long600', 'long600_cr'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_pipe_' + enc, 'cat %s | tail -n 2' % p,
+        tail_lines_oracle(exp, 2))
+
+# tail multi-file headers and errors.
+hdr_lf = b'==> /root/a3093-f-lf <==\n'
+hdr_crlf = b'==> /root/a3093-f-crlf_hi <==\n'
+add('tail_multifile', 'tail -n 2 %s %s' % (fixture_path('lf'),
+                                           fixture_path('crlf_hi')),
+    hdr_lf + tail_lines_oracle(fixtures['lf'][1], 2) + b'\n' +
+    hdr_crlf + tail_lines_oracle(fixtures['crlf_hi'][1], 2))
+add('tail_multifile_err', 'tail -n 2 %s %s' % (fixture_path('lf'), NOFILE),
+    hdr_lf + tail_lines_oracle(fixtures['lf'][1], 2), 1,
+    err_want=b'tail: open /root/a3093-no-such: No such file or directory\n')
+add('tail_err_missing', 'tail -n 2 %s' % NOFILE, b'', 1,
+    err_want=b'tail: open /root/a3093-no-such: No such file or directory\n')
+add('tail_err_usage', 'tail -z %s' % fixture_path('lf'), b'', 1,
+    err_want=TAIL_USAGE)
+add('tail_err_narg', 'tail -n', b'', 1, err_want=TAIL_USAGE)
+
+# --- tail -c: raw byte-exact mode independent of line endings. ---
+for enc in fixtures:
+    if enc.startswith('stress_'):
+        continue
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('tail_c5_' + enc, 'tail -c 5 %s' % p,
+        tail_bytes_oracle(raw, 5), raw_out=True)
+for enc in ('lf', 'hicr', 'long600'):
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('tail_c0_' + enc, 'tail -c 0 %s' % p, b'', raw_out=True)
+for enc, n in (('long600', 512), ('long600_cr', 512), ('long600_cr', 600),
+               ('hicr', 512), ('lf', 1000), ('long300', 300)):
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('tail_c%d_%s' % (n, enc), 'tail -c %d %s' % (n, p),
+        tail_bytes_oracle(raw, n), raw_out=True)
+for enc, n in (('lf', 3), ('hicr', 1), ('long600', 600),
+               ('long600_cr', 600)):
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('tail_cfrom%d_%s' % (n, enc), 'tail -c +%d %s' % (n, p),
+        tail_from_bytes_oracle(raw, n), raw_out=True)
+for enc in ('lf', 'hicr', 'mixed'):
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('tail_c10_stdin_' + enc, 'tail -c 10 < %s' % p,
+        tail_bytes_oracle(raw, 10), raw_out=True)
+for enc, n in (('hicr', 10), ('long600_cr', 512), ('mixed', 7)):
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('tail_c%d_pipe_%s' % (n, enc), 'cat %s | tail -c %d' % (p, n),
+        tail_bytes_oracle(raw, n), raw_out=True)
+
+# --- tail -m: normalized 7-bit character tail. ---
+for enc in ('lf', 'hicr', 'crlf_hi', 'mixed', 'long600'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_m5_' + enc, 'tail -m 5 %s' % p, tail_chars_oracle(exp, 5))
+add('tail_m0_lf', 'tail -m 0 %s' % fixture_path('lf'), b'')
+for enc in ('lf', 'hicr'):
+    exp = fixtures[enc][1]
+    p = fixture_path(enc)
+    add('tail_mfrom3_' + enc, 'tail -m +3 %s' % p,
+        tail_from_chars_oracle(exp, 3))
+add('tail_m5_stdin_mixed', 'tail -m 5 < %s' % fixture_path('mixed'),
+    tail_chars_oracle(fixtures['mixed'][1], 5))
+add('tail_m5_pipe_long600_cr',
+    'cat %s | tail -m 5' % fixture_path('long600_cr'),
+    tail_chars_oracle(fixtures['long600_cr'][1], 5))
+
+# --- 2000-line / >=16 KiB stress (boot 2): cat + tail, no OOM/truncation. ---
+stress_log = b'\n'.join(stress_lines)
+last10 = b'\n'.join(stress_lines[-10:])
+for enc in ('stress_lf', 'stress_cr', 'stress_hicr'):
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('stress_cat_file_' + enc, 'cat %s' % p, raw, stress=True,
+        raw_out=True)
+    add('stress_cat_pipe_tailc_' + enc,
+        'cat %s | tail -c 512' % p, tail_bytes_oracle(raw, 512),
+        stress=True, raw_out=True)
+for enc in ('stress_lf', 'stress_cr'):
+    raw = fixtures[enc][0]
+    p = fixture_path(enc)
+    add('stress_tail_n2000_file_' + enc, 'tail -n 2000 %s' % p,
+        stress_log, stress=True)
+    add('stress_tail_n2000_pipe_' + enc, 'cat %s | tail -n 2000' % p,
+        stress_log, stress=True)
+    add('stress_tail_n10_file_' + enc, 'tail -n 10 %s' % p,
+        last10, stress=True)
+    add('stress_tail_n10_pipe_' + enc, 'cat %s | tail -n 10' % p,
+        last10, stress=True)
+    add('stress_tail_n1000_file_' + enc, 'tail -n 1000 %s' % p,
+        tail_lines_oracle(stress_log, 1000), stress=True)
+    add('stress_tail_n1000_pipe_' + enc, 'cat %s | tail -n 1000' % p,
+        tail_lines_oracle(stress_log, 1000), stress=True)
+    add('stress_tail_from_file_' + enc, 'tail -n +1991 %s' % p,
+        tail_from_line_oracle(stress_log, 1991), stress=True)
+    add('stress_tail_c512_file_' + enc, 'tail -c 512 %s' % p,
+        tail_bytes_oracle(raw, 512), stress=True, raw_out=True)
+add('stress_tail_default_hicr', 'tail %s' % fixture_path('stress_hicr'),
+    last10, stress=True)
+add('stress_tail_m100_lf', 'tail -m 100 %s' % fixture_path('stress_lf'),
+    tail_chars_oracle(stress_log, 100), stress=True)
+add('stress_tail_m10000_lf', 'tail -m 10000 %s' % fixture_path('stress_lf'),
+    tail_chars_oracle(stress_log, 10000), stress=True)
+
+check(len(normal_tests) >= 150 and len(stress_tests) >= 16,
+      'planned %d normal tests and %d stress tests'
+      % (len(normal_tests), len(stress_tests)))
+
+
+def run_boot(tag, tests, fixture_names, final_marker):
+    """Stage one fresh-card corpus, run one sim boot, verify every test."""
+    bdir = WORK / tag
+    bdir.mkdir(parents=True, exist_ok=True)
+    card = bdir / 'card.hdv'
+    shutil.copyfile(CARD, card)
+
+    parts = []
+    cur = []
+    cur_len = len('L=/root/a3093.log\ntrue >> $L\n')
+    outname = {}
+    for ti, rec in enumerate(tests, 1):
+        name, cmd = rec[0], rec[1]
+        # Minix v2 names are limited to 30 bytes: use a short per-test tag.
+        tag = 't%03d' % ti
+        outname[name] = tag
+        err_want, err_contains = rec[4], rec[5]
+        if err_want is not None or err_contains is not None:
+            err_redir = '2> /root/e_%s' % tag
+        else:
+            err_redir = '2>> %s' % SHARED_ERR
+        line = ('%s > /root/o_%s %s; echo R:%s=$? >>$L'
+                % (cmd, tag, err_redir, name))
+        if len(line) > 1000:
+            sys.exit('guest test line too long for %s: %d B'
+                     % (name, len(line)))
+        if cur and cur_len + len(line) + 1 > 2900:
+            parts.append(cur)
+            cur = []
+            cur_len = len('L=/root/a3093.log\ntrue >> $L\n')
+        cur.append(line)
+        cur_len += len(line) + 1
+    if cur:
+        parts.append(cur)
+    scripts = []
+    for i, lines in enumerate(parts, 1):
+        body = 'L=%s\n%s\n%s\n' % (
+            L, 'true > $L' if i == 1 else 'true >> $L',
+            '\n'.join(lines))
+        if len(body.encode('ascii')) > 2900:
+            sys.exit('guest script too long: %d B'
+                     % len(body.encode('ascii')))
+        scripts.append(body)
+    driver = ''.join('msh /root/a3093-%d.msh\n' % i
+                     for i in range(1, len(scripts) + 1))
+    check(all(len(s.encode('ascii')) <= 2900 for s in scripts) and
+          len(driver.encode('ascii')) <= 2900,
+          '%s: %d msh scripts <=2900 B and %d B driver'
+          % (tag, len(scripts), len(driver.encode('ascii'))))
+
+    staged = []
+    for fname in fixture_names:
+        raw = fixtures[fname][0]
+        p = bdir / ('a3093-f-' + fname)
+        p.write_bytes(raw)
+        staged.append((p, '/root/a3093-f-' + fname, '0644', raw))
+    for i, body in enumerate(scripts, 1):
+        p = bdir / ('a3093-%d.msh' % i)
+        p.write_text(body, encoding='ascii')
+        staged.append((p, '/root/a3093-%d.msh' % i, '0755',
+                       body.encode('ascii')))
+    dp = bdir / 'a3093-driver.msh'
+    dp.write_text(driver, encoding='ascii')
+    staged.append((dp, '/root/a3093-driver.msh', '0755',
+                   driver.encode('ascii')))
+    for host, guest, mode, want in staged:
+        prc, perr = a2put(card, host, guest, mode)
+        check(prc == 0, '%s: staged %s' % (tag, guest), perr)
+        crc_c, got = a2cat(card, guest)
+        check(crc_c == 0 and got == want,
+              '%s: staged %s reads back byte-identical' % (tag, guest))
+
+    boot = bdir / 'card.boot'
+    with open(card, 'rb') as f, open(boot, 'wb') as g:
+        g.write(f.read(512))
+    saved = bdir / 'card-after.hdv'
+    typed = 'msh /root/a3093-driver.msh; echo A""3093DONE\\r'
+    check(len(typed) <= 240, '%s: typed console command is %d chars'
+          % (tag, len(typed)))
+    args = [SIM, str(boot), SPROM, str(card),
+            '--mockingboard', '--settle', '12000000', '--max',
+            '2000000000', '--save', str(saved), '--on', 'a2e0$', typed,
+            '--until', 'A3093DONE']
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=1800)
+        sim_rc = proc.returncode
+        sim_out = proc.stdout.decode('latin-1', 'replace')
+    except subprocess.TimeoutExpired:
+        check(False, '%s: sim boot completed within 1800 s' % tag)
+        sim_rc = -1
+        sim_out = ''
+    else:
+        check(sim_rc == 0, '%s: sim boot exited 0 (rc=%d)' % (tag, sim_rc))
+    check('A3093DONE' in sim_out,
+          '%s: console reached the A3093DONE stop marker' % tag)
+
+    log_rc, log_raw = a2cat(saved, L)
+    log = guest_norm(log_raw) if log_rc == 0 else b''
+    check(log_rc == 0, '%s: guest log readable' % tag)
+    rcs = {}
+    duplicate = False
+    for line in log.decode('ascii', 'replace').splitlines():
+        if line.startswith('R:') and '=' in line:
+            name, val = line[2:].split('=', 1)
+            name = name.strip()
+            if name in rcs:
+                duplicate = True
+            rcs[name] = (int(val.strip()) if val.strip().isdigit()
+                         else val)
+    check(not duplicate, '%s: guest exit-code markers unique' % tag)
+    names = set(rec[0] for rec in tests)
+    missing = sorted(names - set(rcs))
+    extra = sorted(set(rcs) - names)
+    check(not missing and not extra,
+          '%s: all %d exit-code markers present' % (tag, len(names)),
+          'missing=%r extra=%r' % (missing, extra))
+    check(final_marker in rcs, '%s: final marker %s present'
+          % (tag, final_marker))
+
+    shared_erc, shared_raw = a2cat(saved, SHARED_ERR)
+    check(shared_erc == 0 and guest_norm(shared_raw) == b'',
+          '%s: shared normal-stderr file is empty' % tag,
+          repr((guest_norm(shared_raw) if shared_erc == 0 else None) or
+               b'')[:160])
+
+    for rec in tests:
+        name, cmd, want, want_rc, err_want, err_contains, raw_out = rec
+        check(rcs.get(name) == want_rc, '%s exit code %d'
+              % (name, want_rc), rcs.get(name))
+        orc, oraw = a2cat(saved, '/root/o_' + outname[name])
+        got = oraw if raw_out else (guest_norm(oraw) if orc == 0 else None)
+        check(orc == 0 and got == want,
+              '%s stdout exact%s (%d B)'
+              % (name, ' raw' if raw_out else '', len(want)),
+              'rc=%d got=%r want=%r'
+              % (orc, (got[:120] if got is not None else None),
+                 want[:120]))
+        if err_want is not None or err_contains is not None:
+            erc, eraw = a2cat(saved, '/root/e_' + outname[name])
+            egot = guest_norm(eraw) if erc == 0 else None
+            if err_contains is not None:
+                ok = (erc == 0 and egot is not None and
+                      err_contains in egot)
+            else:
+                ok = erc == 0 and egot == err_want
+            check(ok, '%s stderr %s' % (
+                name, 'contains marker' if err_contains is not None
+                else 'exact'),
+                repr((egot if egot is not None else b'')[:160]))
+
+    return rcs
+
+
+normal_fixtures = [n for n in fixtures if not n.startswith('stress_')]
+stress_fixtures = ['stress_lf', 'stress_cr', 'stress_hicr']
+normal_rcs = run_boot('normal', normal_tests, normal_fixtures,
+                      'tail_m5_pipe_long600_cr')
+stress_rcs = run_boot('stress', stress_tests, stress_fixtures,
+                      'stress_tail_m100_lf')
+
+cats = sum(1 for r in normal_tests if r[0].startswith('cat_'))
+tails = sum(1 for r in normal_tests if r[0].startswith('tail_'))
+check(cats >= 30, '%d cat tests executed (>=30)' % cats)
+check(tails >= 110, '%d tail tests executed (>=110)' % tails)
+check(len(stress_tests) >= 16, '%d 2000-line stress tests executed (>=16)'
+      % len(stress_tests))
+check(len(normal_tests) + len(stress_tests) >= 165,
+      '%d total guest tests executed (>=165)'
+      % (len(normal_tests) + len(stress_tests)))
+
+if fails:
+    print('check-a2-3093-workstation-tail-cat-sim: FAIL %d/%d'
+          % (fails, checks))
+else:
+    print('check-a2-3093-workstation-tail-cat-sim: PASS %d/%d'
+          % (checks, checks))
+print('check-a2-3093-workstation-tail-cat-sim: %d checks, %d failed'
+      % (checks, fails))
+sys.exit(1 if fails else 0)

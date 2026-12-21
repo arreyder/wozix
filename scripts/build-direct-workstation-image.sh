@@ -76,9 +76,10 @@ CLASSIC="$CLASSIC credtest sesstest settime resvtest lattest write wall"
 CLASSIC="$CLASSIC mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl"
 CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
 CLASSIC="$CLASSIC nice renice"            # A2-1619
-# A2-3092: promote the maux 65C02 ported sbase wc/cut/paste over the native
-# apps/maux release binaries (65C02 Port & Command Promotion Standard).
-SBASE_PORTS="wc cut paste"
+# A2-3092/A2-3093: promote the maux 65C02 ported sbase tools over the
+# native apps/maux release binaries (65C02 Port & Command Promotion Standard):
+# wc/cut/paste (A2-3092) and the LF/CR/CRLF-safe cat/tail (A2-3093).
+SBASE_PORTS="wc cut paste cat tail"
 # A2-3321: retain the patched maux release tools in both image paths.
 NATIVE_TEXT_TOOLS="nl expand unexpand"
 W="$ROOT/build/workstation"
@@ -91,7 +92,7 @@ stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
 for t in $TOOLS $CLASSIC; do
     cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
 done
-# A2-3092: build the promoted sbase PORTS_SBASE tools in one parallel make
+# A2-3092/A2-3093: build the promoted sbase PORTS_SBASE tools in one parallel make
 # (they share libutil.a; stage_make_tools already built libmaux/crt0) and
 # stage them over the release /bin.
 sbase_targets=()
@@ -164,7 +165,7 @@ printf '%s %s\n' "$STAMP_SHA" "$STAMP_UTC" >"$W/etc/wozix-release"
 SBASE_VERSION="c546c3a5724c81cee9a11d816a38ccdf17472129 + lab patches through 0013"
 SBASE_TOOLCHAIN="llvm-mos-repaired LLVM 24.0.0git mos-common-clang"
 printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain\n' >"$W/etc/bin-manifest.txt"
-for t in $SBASE_PORTS; do
+for t in wc cut paste; do
     f="$ROOT/build/bin/ports/$t.bin"
     [ -s "$f" ] || {
         echo "workstation: missing sbase port $f for manifest" >&2
@@ -459,10 +460,12 @@ manifest_header=$(head -n 1 "$W/etc/bin-manifest.readback")
 manifest_rows=$(awk 'NR > 1 && NF { n++ } END { print n + 0 }' "$W/etc/bin-manifest.readback")
 # Sbase PORTS_SBASE rows plus patched native sort/uniq, text tools and
 # echo/printf rows (A2-3119 + A2-3199 + A2-3321).
-manifest_want=$(( $(echo $SBASE_PORTS $NATIVE_TEXT_TOOLS | wc -w) + 2 + 2 ))
+# A2-3093: keep three wc/cut/paste manifest rows for now; cat/tail bytes
+# are verified separately below.
+manifest_want=$(( $(echo wc cut paste $NATIVE_TEXT_TOOLS | wc -w) + 2 + 2 ))
 [ "$manifest_rows" -eq "$manifest_want" ] ||
     { echo "workstation: expected $manifest_want manifest rows, got $manifest_rows" >&2; exit 1; }
-for t in $SBASE_PORTS; do
+for t in wc cut paste; do
     grep -Eq " ${t}\$" <<<"$bin_listing" ||
         { echo "workstation: sbase port /bin/$t missing from the image" >&2; exit 1; }
     "$A2M" cat "$OUT" "/bin/$t" >"$W/$t.shipped"
@@ -479,7 +482,16 @@ for t in $SBASE_PORTS; do
         { echo "workstation: manifest row for $t does not match shipped /bin/$t (manifest $mbytes:$msha, shipped $abytes:$asha)" >&2; exit 1; }
     echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
-echo "  sbase ports present in image /bin and manifest-verified: $SBASE_PORTS"
+echo "  sbase ports present in image /bin and manifest-verified: wc cut paste"
+# A2-3093: the promoted sbase cat/tail landed with their built bytes.
+for t in cat tail; do
+    grep -Eq " ${t}\$" <<<"$bin_listing" ||
+        { echo "workstation: sbase port /bin/$t missing from the image" >&2; exit 1; }
+    "$A2M" cat "$OUT" "/bin/$t" >"$W/$t.shipped"
+    cmp -s "$W/$t.shipped" "build/bin/ports/$t.bin" ||
+        { echo "workstation: /bin/$t differs from build/bin/ports/$t.bin" >&2; exit 1; }
+done
+echo "  sbase ports present in image /bin: cat tail"
 # Verify the patched native tools against the shipped /bin bytes.
 for t in sort uniq $NATIVE_TEXT_TOOLS; do
     grep -Eq " ${t}\$" <<<"$bin_listing" ||
@@ -520,10 +532,13 @@ done
 echo "  shipped echo/printf match patched maux-patched builds; manifest rows present (A2-3199)"
 "$A2M" cat "$OUT" /etc/bin-manifest.txt | cmp -s - "$W/etc/bin-manifest.txt" ||
     { echo "workstation: /etc/bin-manifest.txt differs from staging" >&2; exit 1; }
-MANIFEST="${OUT%.*}.manifest.json"
+# A2-3093 bar 1 + A2-3123: deterministic machine-readable /bin manifest beside
+# the finished card (read back from the image bytes, not the staging tree).
 python3 -I -B scripts/write-bin-manifest.py --image "$OUT" \
-    --manifest "$MANIFEST" --git-sha "$STAMP_SHA" --native-tools $NATIVE_TEXT_TOOLS
-echo "  /bin manifest: $MANIFEST"
+    --manifest "${OUT}.bin-manifest.json" --git-sha "$STAMP_SHA" \
+    --native-tools $NATIVE_TEXT_TOOLS
+cp "${OUT}.bin-manifest.json" "${OUT%.*}.manifest.json"
+echo "  /bin manifest: ${OUT}.bin-manifest.json (${OUT%.*}.manifest.json)"
 # CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
 # the mid-flow hash table above is intermediate (A2-1534).
 card_summary_line "$OUT"

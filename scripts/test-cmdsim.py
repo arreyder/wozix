@@ -3,14 +3,17 @@
 SHIPPED 65C02 /bin/{head,tail,tee,cat} binaries extracted from the built
 workstation card. No host-GNU mocks: the guest binaries run under cmdsim
 (os/maux/direct/test/cmdsim.c) with a $FF00 syscall shim; expected outputs
-are python models of the shipped assembly semantics (src/bin/{cat,head,
-tail,tee}.s in the patched maux tree), compared as exact bytes + exit codes.
+are python models of the shipped semantics, compared as exact bytes + exit
+codes.
 
-Guest byte conventions (shipped): messages are high-bit ASCII with $8D
-terminators; tool.file/stdin bytes are raw. head/tail count BOTH $8D and
-$0D as line terminators; tail normalizes each output line with a trailing
-$8D and truncates stored lines at 255 bytes and at embedded NUL on output
-(PUTS); head copies bytes verbatim through the Nth terminator.
+Shipped ports: /bin/tail and /bin/cat are sbase C ports (A2-3093); /bin/head
+and /bin/tee remain the native assembly tools (src/bin/{head,tee}.s). sbase
+tail normalizes input text (clear bit 7; LF, CR/$8D and CRLF each become one
+LF), keeps unterminated final lines, has no 64-line/255-byte caps, and writes
+line/-m output via maux text (LF -> $8D high-bit); tail -c and cat are raw
+binary. Messages are high-bit ASCII with $8D terminators. Native head counts
+BOTH $8D and $0D as line terminators and copies bytes verbatim through the
+Nth terminator; native tee copies raw bytes.
 
 Usage: test-cmdsim.py [--card HDV] [--bin-dir DIR] [--keep]
   Default card: build/disks/maux-direct-workstation.hdv in the repo root
@@ -30,25 +33,47 @@ TERM = (0x8D, 0x0D)
 def hi(s: str) -> bytes:
     return bytes((ord(c) | 0x80) for c in s) + b"\x8d"
 
-def lines_of(data: bytes):
-    """tail RDLINE model: split on $8D/$0D (consumed), 255-byte forced
-    breaks, final unterminated partial line counts if non-empty."""
-    out, cur = [], bytearray()
-    for b in data:
-        if b in TERM:
-            out.append(bytes(cur)); cur = bytearray()
-        else:
-            cur.append(b)
-            if len(cur) == 255:
-                out.append(bytes(cur)); cur = bytearray()
-    if cur:
-        out.append(bytes(cur))
+def maux_text(data: bytes) -> bytes:
+    """maux stdio text output: LF -> $8D, every byte high-bit set."""
+    return bytes(0x8D if b == 0x0A else (b | 0x80) for b in data)
+
+def norm_lines(data: bytes):
+    """sbase maux_getline: clear bit 7, CR/CRLF -> LF, split after LF."""
+    b = bytes(x & 0x7F for x in data)
+    norm, i = bytearray(), 0
+    while i < len(b):
+        c = b[i]; i += 1
+        if c == 0x0D:
+            c = 0x0A
+            if i < len(b) and b[i] == 0x0A:
+                i += 1
+        norm.append(c)
+    out, start = [], 0
+    for idx, c in enumerate(norm):
+        if c == 0x0A:
+            out.append(bytes(norm[start:idx + 1])); start = idx + 1
+    if start < len(norm):
+        out.append(bytes(norm[start:]))
     return out
 
-def tail_model(data: bytes, n: int) -> bytes:
-    ls = lines_of(data)
-    sel = ls[-n:] if n else []
-    return b"".join(l.split(b"\x00")[0] + b"\x8d" for l in sel)
+def norm_bytes(data: bytes) -> bytes:
+    """Flat sbase maux_getline-normalized stream (bit7 clear, CR/CRLF -> LF)."""
+    return b"".join(norm_lines(data))
+
+def tail_model(data: bytes, n: int = 10, mode: str = "n",
+               drop: bool = False) -> bytes:
+    """Shipped sbase tail: line (-n), normalized-char (-m), or raw (-c)."""
+    skip = 0 if n < 2 else n - 1
+    if mode == "c":
+        return data[skip:] if drop else (data[-n:] if n else b"")
+    if mode == "m":
+        norm = norm_bytes(data)
+        out = norm[skip:] if drop else (norm[-n:] if n else b"")
+        return maux_text(out)
+    lines = norm_lines(data)
+    out = b"".join(lines[skip:]) if drop else (
+        b"".join(lines[-n:]) if n else b"")
+    return maux_text(out)
 
 def head_model(data: bytes, n: int, count_bytes: bool = False) -> bytes:
     if count_bytes:
@@ -138,7 +163,7 @@ def _(g):
 def _(g):
     st, out, err, _ = g.run("cat", ["f1", "nope", "f2"], b"", {"f1": APPLE, "f2": b"z\x8d"})
     eq("status", st, 1); eq("stdout", out, APPLE + b"z\x8d")
-    eq("stderr", err, hi("cat: cannot open nope"))
+    eq("stderr", err, maux_text(b"cat: open nope: No such file or directory\n"))
 
 @case("cat lone dash splices stdin repeatedly")
 def _(g):
@@ -151,23 +176,27 @@ def _(g):
     eq("status", st, 0); eq("stdout", out, APPLE)
     st, out, err, _ = g.run("cat", ["f1", "-u"], b"", {"f1": APPLE})
     eq("status", st, 1); eq("stdout", out, APPLE)
-    eq("stderr", err, hi("cat: cannot open -u"))
+    eq("stderr", err, maux_text(b"cat: open -u: No such file or directory\n"))
 
 @case("cat -u alone copies stdin")
 def _(g):
     st, out, err, _ = g.run("cat", ["-u"], b"xy\x8d")
     eq("status", st, 0); eq("stdout", out, b"xy\x8d")
 
-@case("cat -- is a filename (own parser, no GETOPT)")
+@case("cat -- ends options; bare -- copies stdin, -- f1 copies file")
 def _(g):
     st, out, err, _ = g.run("cat", ["--"], b"")
-    eq("status", st, 1); eq("stderr", err, hi("cat: cannot open --"))
+    eq("status --", st, 0); eq("stdout --", out, b""); eq("stderr --", err, b"")
+    st, out, err, _ = g.run("cat", ["--", "f1"], b"", {"f1": APPLE})
+    eq("status --f1", st, 0); eq("stdout --f1", out, APPLE); eq("stderr --f1", err, b"")
 
-@case("cat directory refused via GFI, exit 1")
+@case("cat NUL/high-bit binary exact and unknown option usage exit 1")
 def _(g):
-    st, out, err, _ = g.run("cat", ["adir"], b"", {}, dirs=("adir",))
-    eq("status", st, 1); eq("stdout", out, b"")
-    eq("stderr", err, hi("cat: adir: Is a directory"))
+    st, out, err, _ = g.run("cat", ["f1"], b"", {"f1": BIN600})
+    eq("binary", (st, out, err), (0, BIN600, b""))
+    st, out, err, _ = g.run("cat", ["-z", "f1"], b"", {"f1": APPLE})
+    eq("status -z", st, 1); eq("stdout -z", out, b"")
+    eq("stderr -z", err, maux_text(b"usage: cat [-u] [file ...]\n"))
 
 @case("cat two files concatenated in order, >512B record intact")
 def _(g):
@@ -268,103 +297,151 @@ def _(g):
     eq("file", (st, out), (0, b""))
 
 # ---------------- tail ----------------
+TAIL_USAGE = maux_text(b"usage: tail [-f] [-c num | -m num | -n num | -num] [file ...]\n")
+
 @case("tail default 10 of 12 lines")
 def _(g):
     st, out, err, _ = g.run("tail", ["f1"], b"", {"f1": TWELVE})
-    eq("status", st, 0); eq("stdout", out, tail_model(TWELVE, 10))
+    eq("status", st, 0); eq("stdout", out, tail_model(TWELVE, 10)); eq("stderr", err, b"")
 
-@case("tail -n 2, -n2, -2 spellings agree")
+@case("tail -n 2, -n2, -2 spellings and +N drop agree")
 def _(g):
     for args in (["-n", "2"], ["-n2"], ["-2"]):
         st, out, err, _ = g.run("tail", args + ["f1"], b"", {"f1": APPLE})
-        eq(f"stdout {args}", out, b"two\x8dthree\x8d")
+        eq(f"status {args}", st, 0)
+        eq(f"stdout {args}", out, maux_text(b"two\nthree\n"))
+        eq(f"stderr {args}", err, b"")
+    st, out, err, _ = g.run("tail", ["-n", "+2", "f1"], b"", {"f1": APPLE})
+    eq("+2 drop", (st, out, err), (0, maux_text(b"two\nthree\n"), b""))
+    st, out, err, _ = g.run("tail", ["-n", "+1", "f1"], b"", {"f1": APPLE})
+    eq("+1 all", out, maux_text(b"one\ntwo\nthree\n"))
 
-@case("tail -c 5 raw last bytes, no CR framing")
+@case("tail -c raw last bytes, +N drop, no 255 cap")
 def _(g):
     st, out, err, _ = g.run("tail", ["-c", "5", "f1"], b"", {"f1": APPLE})
-    eq("status", st, 0); eq("stdout", out, APPLE[-5:])
+    eq("status", st, 0); eq("stdout", out, APPLE[-5:]); eq("stderr", err, b"")
+    st, out, err, _ = g.run("tail", ["-c", "256", "f1"], b"", {"f1": BIN600})
+    eq("c256", (st, out, err), (0, BIN600[-256:], b""))
+    st, out, err, _ = g.run("tail", ["-c", "+11", "f1"], b"", {"f1": BIN600})
+    eq("c+11", (st, out, err), (0, BIN600[10:], b""))
+    st, out, err, _ = g.run("tail", ["-c", "65536", "f1"], b"", {"f1": BIN600})
+    eq("c too large", st, 1); eq("c too large stdout", out, b"")
+    eq("c too large err", err, maux_text(b"tail: strtonum 65536: too large\n"))
 
-@case("tail -n 0 and -c 0 print nothing, exit 0")
+@case("tail -m normalized chars and +N drop")
 def _(g):
-    for args in (["-n", "0"], ["-c", "0"]):
+    st, out, err, _ = g.run("tail", ["-m", "5", "f1"], b"", {"f1": APPLE})
+    eq("m5", (st, out, err), (0, maux_text(b"hree\n"), b""))
+    st, out, err, _ = g.run("tail", ["-m", "+3", "f1"], b"", {"f1": APPLE})
+    eq("m+3", (st, out, err), (0, maux_text(b"e\ntwo\nthree\n"), b""))
+    st, out, err, _ = g.run("tail", ["-m", "5"], MIXED)
+    eq("m5 mixed", (st, out, err), (0, maux_text(b"hree\n"), b""))
+
+@case("tail -n 0/-c 0/-m 0 print nothing, exit 0")
+def _(g):
+    for args in (["-n", "0"], ["-n0"], ["-0"], ["-c", "0"], ["-m", "0"]):
         st, out, err, _ = g.run("tail", args + ["f1"], b"", {"f1": APPLE})
         eq(f"status {args}", st, 0); eq(f"stdout {args}", out, b"")
+        eq(f"stderr {args}", err, b"")
 
-@case("tail stdin Apple lines")
+@case("tail stdin/CRLF normalization")
 def _(g):
     st, out, err, _ = g.run("tail", ["-n", "1"], APPLE)
-    eq("stdout", out, b"three\x8d")
+    eq("stdout", out, maux_text(b"three\n")); eq("status", st, 0)
+    st, out, err, _ = g.run("tail", ["-n", "2", "f1"], b"", {"f1": CRLF})
+    eq("CRLF", (st, out, err), (0, maux_text(b"two\nthree\n"), b""))
+    st, out, err, _ = g.run("tail", ["-n", "2"], MIXED)
+    eq("MIXED", (st, out, err), (0, maux_text(b"two\nthree\n"), b""))
 
-@case("tail unterminated final line normalized with trailing CR")
+@case("tail unterminated and LF-only lines are kept verbatim")
 def _(g):
     st, out, err, _ = g.run("tail", ["-n", "2", "f1"], b"", {"f1": UNTERM})
-    eq("stdout", out, b"one\x8dtwo\x8d")
-
-@case("tail LF-only input is one unterminated line")
-def _(g):
+    eq("unterm", out, maux_text(b"one\ntwo"))
     st, out, err, _ = g.run("tail", ["-n", "1", "f1"], b"", {"f1": LFONLY})
-    eq("stdout", out, LFONLY + b"\x8d")
-
-@case("tail CRLF: $0D terminates, $0A starts next line")
-def _(g):
-    st, out, err, _ = g.run("tail", ["-n", "2", "f1"], b"", {"f1": CRLF})
-    eq("stdout", out, tail_model(CRLF, 2))
+    eq("lfonly", out, maux_text(b"three\n"))
 
 @case("tail blank lines")
 def _(g):
     st, out, err, _ = g.run("tail", ["-n", "2", "f1"], b"", {"f1": BLANKS})
     eq("stdout", out, b"\x8d\x8d")
 
-@case("tail 300B line forced-split at 255 (no silent truncation)")
+@case("tail long lines no forced split; NUL preserved")
 def _(g):
-    st, out, err, _ = g.run("tail", ["-n", "2", "f1"], b"", {"f1": LONG300})
-    eq("stdout -n2", out, b"x" * 45 + b"\x8d" + b"tail\x8d")
-    st, out, err, _ = g.run("tail", ["-n", "3", "f1"], b"", {"f1": LONG300})
-    eq("stdout -n3", out, b"x" * 255 + b"\x8d" + b"x" * 45 + b"\x8d" + b"tail\x8d")
+    long300 = b"x" * 300 + b"\r"
+    st, out, err, _ = g.run("tail", ["-n", "2", "f1"], b"", {"f1": long300})
+    eq("long", out, maux_text(b"x" * 300 + b"\n"))
+    st, out, err, _ = g.run("tail", ["-n", "1", "f1"], b"", {"f1": b"ab\x00cd\r"})
+    eq("nul", out, maux_text(b"ab\x00cd\n"))
 
-@case("tail bounds are loud exit 2: -n 65, -c 256")
+@case("tail widths up to 65535; strtonum errors exit 1")
 def _(g):
-    st, out, err, _ = g.run("tail", ["-n", "65"], b"")
-    eq("status -n65", st, 2); eq("stderr -n65", err, hi("tail: -N too large (max 64)"))
-    st, out, err, _ = g.run("tail", ["-c", "256"], b"")
-    eq("status -c256", st, 2); eq("stderr -c256", err, hi("tail: -c count too large (max 255)"))
+    lines70 = b"".join(b"%02d\r" % i for i in range(1, 71))
+    st, out, err, _ = g.run("tail", ["-n", "65", "f1"], b"", {"f1": lines70})
+    eq("n65", out, maux_text(b"".join(b"%02d\n" % i for i in range(6, 71))))
+    st, out, err, _ = g.run("tail", ["-n", "65535", "f1"], b"", {"f1": lines70})
+    eq("n65535", out, maux_text(b"".join(b"%02d\n" % i for i in range(1, 71))))
+    st, out, err, _ = g.run("tail", ["-n", "-1", "f1"], b"", {"f1": lines70})
+    eq("n-1 abs", out, maux_text(b"70\n"))
+    for args, msg in ((["-n", "65536"], b"tail: strtonum 65536: too large\n"),
+                      (["-c", "65536"], b"tail: strtonum 65536: too large\n"),
+                      (["-n", "x"], b"tail: strtonum x: invalid\n"),
+                      (["-32768"], b"tail: strtonum 32768: too large\n")):
+        st, out, err, _ = g.run("tail", args + ["f1"], b"", {"f1": lines70})
+        eq(f"status {args}", st, 1); eq(f"stdout {args}", out, b"")
+        eq(f"stderr {args}", err, maux_text(msg))
 
-@case("tail -n 64 accepted on 70-line file")
+@case("tail last mode wins; +N drop flag persists")
 def _(g):
-    data = b"".join(b"L%d\x8d" % i for i in range(70))
-    st, out, err, _ = g.run("tail", ["-n", "64", "f1"], b"", {"f1": data})
-    eq("status", st, 0); eq("stdout", out, tail_model(data, 64))
+    t = b"a1\ra2\ra3\r"
+    st, out, err, _ = g.run("tail", ["-c", "5", "-n", "2", "f1"], b"", {"f1": t})
+    eq("c then n", (st, out, err), (0, maux_text(b"a2\na3\n"), b""))
+    st, out, err, _ = g.run("tail", ["-n", "2", "-c", "5", "f1"], b"", {"f1": t})
+    eq("n then c", (st, out, err), (0, t[-5:], b""))
+    st, out, err, _ = g.run("tail", ["-n", "+2", "-n", "1", "f1"], b"", {"f1": t})
+    eq("+ persists", out, maux_text(b"a1\na2\na3\n"))
+    st, out, err, _ = g.run("tail", ["-m", "5", "f1"], b"", {"f1": t})
+    eq("m5", out, maux_text(b"2\na3\n"))
+    st, out, err, _ = g.run("tail", ["-m", "+3", "f1"], b"", {"f1": t})
+    eq("m+3", out, maux_text(b"\na2\na3\n"))
 
-@case("tail two operands is usage exit 2; missing file exit 1")
+@case("tail multi-file headers, missing skips, -f usage")
 def _(g):
-    st, out, err, _ = g.run("tail", ["f1", "f2"], b"", {"f1": APPLE, "f2": APPLE})
-    eq("status 2ops", st, 2); eq("stderr 2ops", err, hi("usage: tail [-f] [-n N | -N | -c N] [file]"))
-    st, out, err, _ = g.run("tail", ["nope"], b"")
-    eq("status missing", st, 1); eq("stderr missing", err, hi("tail: cannot open nope"))
-
-@case("tail embedded NUL truncates output line at PUTS (shipped)")
-def _(g):
-    data = b"ab\x00cd\x8def\x8d"
-    st, out, err, _ = g.run("tail", ["-n", "2", "f1"], b"", {"f1": data})
-    eq("stdout", out, b"ab\x8def\x8d")
-
-@case("tail -c/-n sticky byte mode with shared accumulator (shipped quirk)")
-def _(g):
-    data = bytes(range(1, 200))
-    st, out, err, _ = g.run("tail", ["-c", "5", "-n", "2", "f1"], b"", {"f1": data})
-    eq("stdout -c5 -n2 (last 52)", out, data[-52:])
-    st, out, err, _ = g.run("tail", ["-n", "2", "-c", "5", "f1"], b"", {"f1": data})
-    eq("stdout -n2 -c5 (last 25)", out, data[-25:])
-
-@case("tail -f on stdin is ignored (normal exit)")
-def _(g):
+    f = {"f1": APPLE, "f2": b"z\x8dy\x8d"}
+    want = (maux_text(b"==> f1 <==\nthree\n") + b"\x8d" +
+            maux_text(b"==> f2 <==\ny\n"))
+    st, out, err, _ = g.run("tail", ["-n", "1", "f1", "f2"], b"", f)
+    eq("multi", (st, out, err), (0, want, b""))
+    st, out, err, _ = g.run("tail", ["-n", "1", "f1", "nope", "f2"], b"", f)
+    eq("missing mid", (st, out), (1, want))
+    eq("missing mid err", err, maux_text(b"tail: open nope: No such file or directory\n"))
+    st, out, err, _ = g.run("tail", ["f1", "nope"], b"", f)
+    eq("missing tail", (st, out), (1, maux_text(b"==> f1 <==\none\ntwo\nthree\n")))
+    eq("missing tail err", err, maux_text(b"tail: open nope: No such file or directory\n"))
+    st, out, err, _ = g.run("tail", ["--", "f1"], b"", f)
+    eq("-- f1", (st, out, err), (0, maux_text(b"one\ntwo\nthree\n"), b""))
+    st, out, err, _ = g.run("tail", ["f1", "-n"], b"", f)
+    eq("trailing option operand", (st, out), (1, maux_text(b"==> f1 <==\none\ntwo\nthree\n")))
+    eq("trailing option err", err, maux_text(b"tail: open -n: No such file or directory\n"))
     st, out, err, _ = g.run("tail", ["-f", "-n", "1"], APPLE)
-    eq("status", st, 0); eq("stdout", out, b"three\x8d")
+    eq("-f stdin", (st, out, err), (0, maux_text(b"three\n"), b""))
+    st, out, err, _ = g.run("tail", ["-f", "f1", "f2"], b"", f)
+    eq("-f multi", (st, out, err), (1, b"", TAIL_USAGE))
+
+@case("tail usage and option errors exit 1")
+def _(g):
+    f = {"f1": APPLE}
+    for args in (["-z", "f1"], ["--help"], ["-n"], ["-c"], ["-m"]):
+        st, out, err, _ = g.run("tail", args, b"", f)
+        eq(f"status {args}", st, 1); eq(f"stdout {args}", out, b"")
+        eq(f"stderr {args}", err, TAIL_USAGE)
+    st, out, err, _ = g.run("tail", ["nope"], b"")
+    eq("status missing", st, 1); eq("stdout missing", out, b"")
+    eq("stderr missing", err, maux_text(b"tail: open nope: No such file or directory\n"))
 
 @case("tail empty inputs")
 def _(g):
     st, out, err, _ = g.run("tail", [], b"")
-    eq("stdin", (st, out), (0, b""))
+    eq("stdin", (st, out, err), (0, b"", b""))
     st, out, err, _ = g.run("tail", ["-c", "5", "f1"], b"", {"f1": b""})
     eq("file -c", (st, out), (0, b""))
 

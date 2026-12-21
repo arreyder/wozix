@@ -440,8 +440,9 @@ check(bool(m_ports) and all(t in m_ports.group(1).split()
                             for t in ('wc', 'cut', 'paste')),
       'PORTS_SBASE includes wc cut paste')
 m_sp = re.search(r'^SBASE_PROMOTED := (.*)$', mk, re.M)
-check(bool(m_sp) and set(m_sp.group(1).split()) == {'wc', 'cut', 'paste'},
-      'SBASE_PROMOTED is exactly wc cut paste')
+check(bool(m_sp) and set(m_sp.group(1).split()) ==
+      {'wc', 'cut', 'paste', 'cat', 'tail'},
+      'SBASE_PROMOTED is wc/cut/paste/cat/tail (A2-3093 adds cat/tail)')
 m_gen = re.search(r'^\$\(BIN\)/ports/%\.bin:.*?\n(?:.*\n){0,4}'
                   r'\s*\$\(MAUX_LLVM\) ([^\n]+)', mk, re.M)
 check(bool(m_gen) and

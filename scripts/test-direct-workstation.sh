@@ -131,8 +131,10 @@ stage_image() {
             { echo "test-direct-workstation: /bin/$t mode $mode, want 0700"; exit 1; }
     done
     echo "  QoL pack: doas 4755, adduser/deluser 0700, all 9 tools in /bin"
-    # A2-3092: the card's /bin/wc, /bin/cut and /bin/paste are the maux
-    # 65C02 sbase ports with their built bytes.
+    # A2-3092/A2-3093: the card's /bin/{wc,cut,paste} and /bin/{cat,tail}
+    # are the maux 65C02 sbase ports with their built bytes, and the bar-1
+    # /bin manifest is generated deterministically beside both reproducible
+    # builds.
     SBASE_PORTS=$(sed -n 's/^SBASE_PORTS="\(.*\)"$/\1/p' \
         scripts/build-direct-workstation-image.sh)
     [ -n "$SBASE_PORTS" ] || { echo "test-direct-workstation: no SBASE_PORTS in builder"; exit 1; }
@@ -145,7 +147,43 @@ stage_image() {
     stack_elfs=()
     for t in $SBASE_PORTS; do stack_elfs+=("build/bin/ports/$t.bin.elf"); done
     python3 -I -B scripts/check-tool-stack.py "${stack_elfs[@]}"
-    echo "  LF-safe sbase ports: $SBASE_PORTS ($(stat -c %s build/bin/ports/wc.bin) B wc, $(stat -c %s build/bin/ports/cut.bin) B cut, $(stat -c %s build/bin/ports/paste.bin) B paste)"
+    sizes=""
+    for t in $SBASE_PORTS; do
+        sizes="$sizes, $(stat -c %s build/bin/ports/$t.bin) B $t"
+    done
+    echo "  LF-safe sbase ports: $SBASE_PORTS (${sizes#, })"
+    python3 -I -B - "$W/ws.hdv" "$W/again.hdv" \
+        "$W/ws.hdv.bin-manifest.json" "$W/again.hdv.bin-manifest.json" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+img, img2, mpath, mpath2 = sys.argv[1:5]
+m1 = Path(mpath).read_bytes()
+m2 = Path(mpath2).read_bytes()
+if m1 != m2:
+    sys.exit('test-direct-workstation: /bin manifests are not reproducible')
+doc = json.loads(m1)
+if doc.get('schema') != 'wozix-bin-manifest-v1':
+    sys.exit('test-direct-workstation: bad manifest schema')
+if doc.get('image_sha256') != hashlib.sha256(Path(img).read_bytes()).hexdigest():
+    sys.exit('test-direct-workstation: manifest image_sha256 mismatch')
+if doc.get('bin_count') != sum(1 for _ in doc.get('entries', {})):
+    sys.exit('test-direct-workstation: manifest bin_count mismatch')
+for name in ('cat', 'tail'):
+    e = doc.get('entries', {}).get(name, {})
+    data = Path('build/bin/ports/%s.bin' % name).read_bytes()
+    if (e.get('hash') != 'sha256:' + hashlib.sha256(data).hexdigest() or
+            e.get('size') != len(data) or
+            e.get('flags') != '-Oz -ffunction-sections -fdata-sections' or
+            not e.get('source') or not e.get('version') or
+            not e.get('build') or not e.get('toolchain')):
+        sys.exit('test-direct-workstation: manifest /bin/%s incomplete' % name)
+for e in doc.get('entries', {}).values():
+    for k in ('source', 'version', 'build', 'hash', 'toolchain'):
+        if not e.get(k):
+            sys.exit('test-direct-workstation: manifest entry missing %s' % k)
+print('  /bin manifest: %d entries, reproducible, cat/tail bar-1 fields complete'
+      % doc['bin_count'])
+PY
     python3 -I -B scripts/test-direct-network.py "$W/ws.hdv"
     build/tools/a2minix cat "$W/ws.hdv" /bin/dos33cp | cmp - build/bin/maux-llvm/dos33cp.bin
     build/tools/a2minix cat "$W/ws.hdv" /bin/prodoscp | cmp - build/bin/maux-llvm/prodoscp.bin
@@ -210,6 +248,11 @@ stage_boot() {
     # blank/unterminated/>512 B/2000-line corpora, file/stdin/pipe.
     timeout 3200 python3 -I -B scripts/check-a2-3123-workstation-nl-expand-sim.py "$W/sim" \
         "$W/sp.bin" "$W/nl3123" "$W/ws.hdv" "$ROOT"
+    # A2-3093: the actual shipped sbase /bin/cat and /bin/tail on LF/CR/
+    # high-bit/CRLF/mixed/blank/unterminated/>255-512 B/2000-line corpora,
+    # file/stdin/pipe, exact raw stdout, exit codes and the bar-1 manifest.
+    timeout 1800 python3 -I -B scripts/check-a2-3093-workstation-tail-cat-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/tc" "$W/ws.hdv" "$ROOT"
 }
 
 stage_ssc() {
@@ -370,6 +413,9 @@ if [ "$mode" = parallel ]; then
         rm -rf "$d"
         mkdir -p "$d"
         cp "$W/ws.hdv" "$d/ws.hdv"
+        # A2-3309: keep the bar-1 /bin manifest beside each isolated card copy
+        # (A2-3093 boot stage validates it against the card bytes).
+        cp "$W/ws.hdv.bin-manifest.json" "$d/ws.hdv.bin-manifest.json"
         ln -s "$W/sim" "$d/sim"
         ln -s "$W/sp.bin" "$d/sp.bin"
         ln -s "$W/cols40.hdv" "$d/cols40.hdv"
@@ -397,6 +443,7 @@ if [ "$mode" = parallel ]; then
     rm -rf "$d"
     mkdir -p "$d"
     cp "$W/ws.hdv" "$d/ws.hdv"
+    cp "$W/ws.hdv.bin-manifest.json" "$d/ws.hdv.bin-manifest.json"
     ln -s "$W/sim" "$d/sim"
     ln -s "$W/sp.bin" "$d/sp.bin"
     ln -s "$W/cols40.hdv" "$d/cols40.hdv"
