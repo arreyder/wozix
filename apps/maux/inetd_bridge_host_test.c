@@ -165,7 +165,16 @@ static void child_eval(const char *line)
     marker();
     if (strcmp(line, "exit") == 0)
         _exit(0);
-    if (strncmp(line, "echo ", 5) == 0) {
+    if (strcmp(line, "burst") == 0) {
+        /* A2-2965: 250 numbered lines for the TX-batching ratchet. */
+        int i;
+        for (i = 0; i < 250; ++i) {
+            char tmp[32];
+            int m = snprintf(tmp, sizeof tmp, "line%03d\n", i);
+            if (m > 0)
+                cwrite(1, tmp, m);
+        }
+    } else if (strncmp(line, "echo ", 5) == 0) {
         cwrite(1, line + 5, (int)strlen(line + 5));
         cwrite(1, "\n", 1);
     } else if (line[0]) {
@@ -323,9 +332,33 @@ int net_read(void *buf, unsigned n)
     return (int)r;
 }
 
+/* A2-2965: counting net_write() ratchet. In burst mode the counters
+ * arm (reset) on the first payload carrying the burst's first line,
+ * so greeting/prompt writes before the burst are not counted. */
+static unsigned nw_calls, nw_bytes, nw_tiny;
+static int nw_armed;
+
 int net_write(const void *buf, unsigned n)
 {
-    ssize_t r = write(shim_sock, buf, n);
+    ssize_t r;
+    if (!nw_armed && getenv("A2_BRIDGE_BURST")) {
+        const unsigned char *b = buf;
+        unsigned i;
+        for (i = 0; i + 7 <= n; ++i) {
+            if (memcmp(b + i, "line000", 7) == 0) {
+                nw_calls = nw_bytes = nw_tiny = 0;
+                nw_armed = 1;
+                break;
+            }
+        }
+    }
+    if (nw_armed) {
+        ++nw_calls;
+        nw_bytes += n;
+        if (n < 16)
+            ++nw_tiny;
+    }
+    r = write(shim_sock, buf, n);
     return (int)r;
 }
 
@@ -458,6 +491,22 @@ static int bridge_fork(int *client_fd, const struct inetd_service *svc, pid_t *o
             close(i);
         shim_sock = 4;
         serve(0x104, svc);
+        if (getenv("A2_BRIDGE_BURST")) {
+            /* A2-2965 ratchet: calls <= ceil(bytes/512)+4, tiny <= 1. */
+            const char *cp = getenv("A2_BRIDGE_COUNTS");
+            unsigned bound = (nw_bytes + 511) / 512 + 4;
+            int ok = nw_armed && nw_bytes >= 2000 && nw_calls <= bound &&
+                     nw_tiny <= 1;
+            if (cp) {
+                FILE *f = fopen(cp, "w");
+                if (f) {
+                    fprintf(f, "calls=%u bytes=%u tiny=%u bound=%u ok=%d\n",
+                            nw_calls, nw_bytes, nw_tiny, bound, ok);
+                    fclose(f);
+                }
+            }
+            _exit(ok ? 0 : 3);
+        }
         _exit(0);
     }
     if (pid < 0) {
@@ -656,6 +705,75 @@ static int run_bytes(const struct inetd_service *svc)
     return fails ? 1 : 0;
 }
 
+/* --expect burst (A2-2965): the child emits 250 lines; the bridge
+ * process counts net_write() calls from the first burst byte and
+ * asserts calls <= ceil(bytes/512)+4 with tiny_writes <= 1 in its
+ * counts file / exit status. */
+static int run_burst(const struct inetd_service *svc)
+{
+    static unsigned char rx[65536];
+    const char *cp = getenv("A2_BRIDGE_COUNTS");
+    int fd, n = 0, found = 0, exited, lines = 0, i, st = 0;
+    pid_t pid = -1;
+    FILE *f;
+    char verdict[128] = "";
+
+    if (!cp || !*cp) {
+        fprintf(stderr, "A2_BRIDGE_COUNTS not set\n");
+        return 2;
+    }
+    unlink(cp);
+    if (bridge_fork(&fd, svc, &pid) < 0) {
+        perror("fork");
+        return 2;
+    }
+    if (write(fd, "burst\r\n", 7) != 7)
+        return 2;
+    {
+        long long deadline = 20000;
+        while (deadline > 0 && !found) {
+            struct pollfd pfd;
+            int r;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            r = poll(&pfd, 1, 200);
+            deadline -= 200;
+            if (r > 0 && (pfd.revents & POLLIN)) {
+                ssize_t got = read(fd, rx + n, (int)sizeof rx - n);
+                if (got <= 0)
+                    break;
+                n += (int)got;
+                if (find_bytes(rx, n, "line249\r\n"))
+                    found = 1;
+            }
+        }
+    }
+    for (i = 0; i < n; ++i)
+        if (rx[i] == '\n')
+            ++lines;
+    close(fd);
+    exited = wait_exit(pid, 5000);
+    if (!exited) {
+        kill_hard(pid);
+        waitpid(pid, &st, 0);
+    } else {
+        waitpid(pid, &st, 0);
+    }
+    f = fopen(cp, "r");
+    if (f) {
+        if (!fgets(verdict, sizeof verdict, f))
+            verdict[0] = '\0';
+        fclose(f);
+    }
+    printf("MODE=burst\n");
+    printf("BURST_FOUND=%d\nLINES=%d\nCOUNTS=%s", found, lines, verdict);
+    check(found && lines >= 250, "all 250 burst lines arrived");
+    check(exited && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "TX ratchet: net_write calls <= ceil(bytes/512)+4, tiny <= 1");
+    return fails ? 1 : 0;
+}
+
 #ifndef A2_1531_PRE_FIX
 static int run_relisten(void)
 {
@@ -725,6 +843,8 @@ int main(int argc, char **argv)
         return run_reconnect(expect, &cfg.svc[idx]);
     if (strcmp(expect, "bytes") == 0)
         return run_bytes(&cfg.svc[idx]);
+    if (strcmp(expect, "burst") == 0)
+        return run_burst(&cfg.svc[idx]);
 #ifndef A2_1531_PRE_FIX
     if (strcmp(expect, "relisten") == 0)
         return run_relisten();

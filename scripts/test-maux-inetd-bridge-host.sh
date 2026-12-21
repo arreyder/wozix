@@ -52,6 +52,11 @@ A2_BRIDGE_MARKER="$MARKER" A2_BRIDGE_CHILD_PID="$CHILD_PID" A2_BRIDGE_STUBBORN=1
 echo "== fixed tree: --expect relisten (bounded chip retry) =="
 A2_BRIDGE_CHILD_PID="$CHILD_PID" "$BIN" --expect relisten --conf "$ROOT/etc/inetd.conf"
 
+echo "== A2-2965: TX batching ratchet (counting net_write, 250-line burst) =="
+rm -f "$ROOT/build/inetd-burst.counts"
+A2_BRIDGE_BURST=1 A2_BRIDGE_COUNTS="$ROOT/build/inetd-burst.counts" \
+    "$BIN" --expect burst --conf "$ROOT/etc/inetd.conf"
+
 echo "== A2-1533: NVT byte decode (child's exact stdin) =="
 bytes_case() { # name input split
     local dump="$ROOT/build/inetd-bytes-$1.dump"

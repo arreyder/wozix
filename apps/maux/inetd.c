@@ -180,16 +180,28 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
  * service's real accept/relay latency instead of every tick.  The PTY side
  * of a session stays event-driven; only the chip check is periodic. */
 #define INETD_LISTEN_POLL_TICKS 12      /* idle listener: 200 ms */
-#define INETD_SESSION_POLL_TICKS 6      /* in-session chip check: 100 ms */
-/* A2-2430: a connected but quiet session still paid ten chip checks a
- * second (sim, one idle telnet user: 89.3% -> 83.6% idle, SYS_POLL
- * 15.6 -> 30/s).  After INETD_SESSION_QUIET fast checks with no traffic
- * either way (~2 s) the check backs off to INETD_SESSION_IDLE_TICKS; any
- * byte in or out returns it to the fast rate.  Child output is unaffected
- * (the PTY wait returns the moment it is readable); only the first
- * keystroke after a quiet spell can wait up to 300 ms for the chip. */
-#define INETD_SESSION_IDLE_TICKS 18     /* quiet session chip check: 300 ms */
-#define INETD_SESSION_QUIET 20          /* fast checks before backing off */
+/* A2-2965: telnet child->client TX is batched into a 512 B buffer
+ * (the W5100 socket layer's SK_CAP in w5100.s) and flushed once per
+ * full buffer, cutting a 250-line burst from ~432 net_write() calls
+ * to ~24. The tail flushes before the next wait, so interactive
+ * echo is never held. */
+#define INETD_TX_CAP 512                /* TX batch buffer bytes */
+/* A2-2430/A2-2965: a connected but quiet session still paid ten chip
+ * checks a second (sim, one idle telnet user: 89.3% -> 83.6% idle,
+ * SYS_POLL 15.6 -> 30/s).  The in-session chip check now follows a
+ * 3-stage adaptive cadence keyed on the tick of the last byte either
+ * way: every 2 ticks (33 ms) for the first ~1.5 s after traffic
+ * (actively typing -- keystroke latency cut 3x vs the old flat
+ * 100 ms), then every 6 ticks (100 ms) for ~10 s, then every 18
+ * ticks (300 ms) when truly idle (preserving the A2-2430 idle-CPU
+ * win).  Child output is unaffected (the PTY wait returns the
+ * moment it is readable); only the first keystroke after a long
+ * quiet spell can wait up to 300 ms for the chip. */
+#define INETD_SESSION_FAST_TICKS 2      /* actively typing: 33 ms */
+#define INETD_SESSION_ACTIVE_TICKS 90   /* fast stage span: ~1.5 s */
+#define INETD_SESSION_MID_TICKS 6       /* recent activity: 100 ms */
+#define INETD_SESSION_MID_SPAN_TICKS 600 /* mid stage span: ~10 s */
+#define INETD_SESSION_IDLE_TICKS 18     /* truly idle: 300 ms */
 static void child_terminate(pid_t pid)
 {
     unsigned long start = (unsigned long)clock();
@@ -271,7 +283,9 @@ static void serve(int conn, const struct inetd_service *svc)
     pid_t pid;
     int i, telnet = is_telnet(svc);
     int out_cr = 0;                     /* untext: last byte was a line end */
-    unsigned char quiet = 0;            /* A2-2430: fast checks since traffic */
+    unsigned long last_act = 0;         /* A2-2965: tick of last traffic */
+    static unsigned char txbuf[INETD_TX_CAP];
+    unsigned txlen = 0;
     int utmp_on = 0;                    /* telnet session record is live */
     char utmp_line[UT_LINE];            /* "ptysN" */
     const char *utmp_path = 0;          /* where it was written */
@@ -394,7 +408,8 @@ spawned:
 #endif
     net_set_conn((unsigned)conn);
     td_init(&iac);
-    quiet = 0;
+    last_act = (unsigned long)clock();
+    txlen = 0;
     if (telnet) {
         unsigned char init[6];
         (void)net_write_all(init, td_initial(init));
@@ -402,11 +417,8 @@ spawned:
 
     for (;;) {
         int flags;
-        unsigned long tick;
         if (stop)
             break;
-        if (quiet < INETD_SESSION_QUIET)
-            ++quiet;
         flags = net_poll();
         if (flags < 0)
             break;
@@ -416,7 +428,7 @@ spawned:
             int r = net_read(buf, sizeof buf);
             if (r <= 0)
                 break;                      /* client EOF / error */
-            quiet = 0;
+            last_act = (unsigned long)clock();
             if (iac.state == TDS_DATA && !ib_has_ctl(buf, r)) {
                 /* A2-1083: identity chunk -- one write, not r. */
                 if (child_write(&pr, pty_active, wr_fd, buf, (unsigned)r) < 0)
@@ -451,55 +463,88 @@ spawned:
             break;                          /* client closed */
         }
 
-        /* child -> client: block up to ~1 tick for child output */
-        tick = (unsigned long)clock() + (quiet >= INETD_SESSION_QUIET
-                                         ? INETD_SESSION_IDLE_TICKS
-                                         : INETD_SESSION_POLL_TICKS);
+        /* child -> client: wait at the adaptive cadence, then drain
+         * every ready chunk into the TX batch buffer (A2-2965).
+         * The first wait uses the cadence stage; drain polls use a
+         * zero timeout so a burst is escaped and flushed in full
+         * buffers without re-waiting between pipe reads. */
         {
-            int pr = maux_poll(MAUX_POLL_FD(rd_fd), tick);
-            if (pr < 0 && errno == EINTR) {
-                if (stop)
+            unsigned long since = (unsigned long)clock() - last_act;
+            unsigned long wait = since < INETD_SESSION_ACTIVE_TICKS
+                                     ? INETD_SESSION_FAST_TICKS
+                                     : since < INETD_SESSION_MID_SPAN_TICKS
+                                           ? INETD_SESSION_MID_TICKS
+                                           : INETD_SESSION_IDLE_TICKS;
+            int drained = 0;
+
+            for (;;) {
+                int pr = maux_poll(MAUX_POLL_FD(rd_fd),
+                                   (unsigned long)clock() + (drained ? 0UL : wait));
+                int n;
+
+                if (pr < 0 && errno == EINTR) {
+                    if (stop)
+                        break;
+                    drained = 1;
+                    continue;
+                }
+                if (pr <= 0)
                     break;
-            } else if (pr > 0) {
-                int n = read(rd_fd, buf, sizeof buf);
-                if (n == 0)
-                    break;                  /* child closed stdout: end */
-                quiet = 0;
+                n = read(rd_fd, buf, sizeof buf);
+                if (n == 0) {           /* child closed stdout: end */
+                    if (telnet && txlen) {
+                        (void)net_write_all(txbuf, txlen);
+                        txlen = 0;
+                    }
+                    goto session_end;
+                }
                 if (n < 0) {
                     /* A2-2215: a readiness race can leave EAGAIN here; a
                      * negative length must never widen into the relay's
                      * unsigned length.  Retry transient, end on hard. */
-                    if (errno == EAGAIN || errno == EINTR)
+                    if (errno == EAGAIN || errno == EINTR) {
+                        drained = 1;
                         continue;
-                    break;
+                    }
+                    goto session_end;
                 }
+                last_act = (unsigned long)clock();
+                drained = 1;
                 if (!telnet) {
                     /* A2-1083: td_escape is the identity -- one write. */
                     if (net_write_all(buf, (unsigned)n) == 0)
                         goto session_end;
                 } else {
-                    /* A2-1293: decode the child's maux text first, then
-                     * A2-1083: only 0xFF and '\n' expand; write the bytes
-                     * between them in one call each. */
+                    /* A2-1293 + A2-2965: untext the chunk, then escape
+                     * into the batch buffer; flush once per full
+                     * 512 B, never per line or per escape. */
                     unsigned char abuf[sizeof buf];
                     unsigned an = untext(buf, (unsigned)n, abuf, &out_cr);
-                    unsigned j, k = 0;
+                    unsigned j;
 
                     for (j = 0; j < an; ++j) {
-                        if (abuf[j] == TD_IAC || abuf[j] == '\n') {
-                            if (j > k && net_write_all(abuf + k, j - k) == 0)
-                                goto session_end;
-                            {
-                                unsigned el = td_escape(abuf[j], out, 1);
-                                if (net_write_all(out, el) == 0)
+                        unsigned char c = abuf[j];
+                        unsigned char esc[2];
+                        unsigned el = (c == '\n' || c == TD_IAC)
+                                          ? td_escape(c, esc, 1)
+                                          : 0;
+                        unsigned e;
+
+                        for (e = 0; e < (el ? el : 1); ++e) {
+                            if (txlen >= INETD_TX_CAP) {
+                                if (net_write_all(txbuf, txlen) == 0)
                                     goto session_end;
+                                txlen = 0;
                             }
-                            k = j + 1;
+                            txbuf[txlen++] = el ? esc[e] : c;
                         }
                     }
-                    if (j > k && net_write_all(abuf + k, j - k) == 0)
-                        goto session_end;
                 }
+            }
+            if (telnet && txlen) {
+                if (net_write_all(txbuf, txlen) == 0)
+                    goto session_end;
+                txlen = 0;
             }
         }
     }
