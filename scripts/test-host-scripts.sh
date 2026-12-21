@@ -386,6 +386,8 @@ echo "== host-scripts: generic signed A/B OTA host manifest (A2-2372) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2ota.py"
 echo "== host-scripts: command option matrix (A2-2092/A2-2407) =="
 python3 -I -B scripts/test-command-option-matrix-host.py
+echo "== host-scripts: shipped 65C02 basename/dirname/touch/ln sim suite (A2-3003) =="
+python3 -I -B scripts/test-a3003-cmd-sim.py
 echo "== host-scripts: command option differential specs (A2-2315/A2-2407) =="
 python3 -I -B scripts/test-cmd-options-diff-host.py
 echo "== host-scripts: minimal strict TNFS host reference (A2-2170) =="
