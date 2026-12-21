@@ -327,6 +327,12 @@ $(BIN)/maux-llvm/cmp.bin: apps/maux/cmp.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a
 $(BIN)/maux-llvm/comm.bin: apps/maux/comm.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	MAUX_NOSTDIO=1 $(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
+# A2-3132: tr joins comm/cmp at -Oz (65C02 Port & Command Promotion bar 1:
+# -Oz plus function/data sections via the LLVM-MOS driver defaults). tr
+# keeps stdio (usage/perror), so no MAUX_NOSTDIO here.
+$(BIN)/maux-llvm/tr.bin: apps/maux/tr.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
 $(BIN)/maux-llvm/bsort.bin: apps/maux/bsort.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -Wl,-Map=$(@:.bin=.map) -o $@ $<
