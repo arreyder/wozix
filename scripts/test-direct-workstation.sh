@@ -131,6 +131,21 @@ stage_image() {
             { echo "test-direct-workstation: /bin/$t mode $mode, want 0700"; exit 1; }
     done
     echo "  QoL pack: doas 4755, adduser/deluser 0700, all 9 tools in /bin"
+    # A2-3092: the card's /bin/wc, /bin/cut and /bin/paste are the maux
+    # 65C02 sbase ports with their built bytes.
+    SBASE_PORTS=$(sed -n 's/^SBASE_PORTS="\(.*\)"$/\1/p' \
+        scripts/build-direct-workstation-image.sh)
+    [ -n "$SBASE_PORTS" ] || { echo "test-direct-workstation: no SBASE_PORTS in builder"; exit 1; }
+    for t in $SBASE_PORTS; do
+        build/tools/a2minix stat "$W/ws.hdv" /bin/$t >/dev/null 2>&1 ||
+            { echo "test-direct-workstation: /bin/$t is missing"; exit 1; }
+        build/tools/a2minix cat "$W/ws.hdv" /bin/$t | cmp -s - "build/bin/ports/$t.bin" ||
+            { echo "test-direct-workstation: /bin/$t differs from build/bin/ports/$t.bin"; exit 1; }
+    done
+    stack_elfs=()
+    for t in $SBASE_PORTS; do stack_elfs+=("build/bin/ports/$t.bin.elf"); done
+    python3 -I -B scripts/check-tool-stack.py "${stack_elfs[@]}"
+    echo "  LF-safe sbase ports: $SBASE_PORTS ($(stat -c %s build/bin/ports/wc.bin) B wc, $(stat -c %s build/bin/ports/cut.bin) B cut, $(stat -c %s build/bin/ports/paste.bin) B paste)"
     python3 -I -B scripts/test-direct-network.py "$W/ws.hdv"
     build/tools/a2minix cat "$W/ws.hdv" /bin/dos33cp | cmp - build/bin/maux-llvm/dos33cp.bin
     build/tools/a2minix cat "$W/ws.hdv" /bin/prodoscp | cmp - build/bin/maux-llvm/prodoscp.bin
@@ -169,6 +184,10 @@ stage_boot() {
     # A2-1848: msh VAR=val cmd prefixes reach the child, never the shell
     timeout 1600 python3 -I -B scripts/check-msh-prefix-env-sim.py "$W/sim" \
         "$W/sp.bin" "$W/pfxenv" "$W/ws.hdv"
+    # A2-3092: the actual shipped sbase /bin/wc, /bin/cut and /bin/paste on
+    # LF/CR/CRLF/mixed/blank/unterminated/>255-512 B/2000-line corpora.
+    timeout 1800 python3 -I -B scripts/check-a2-3092-workstation-text-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/text" "$W/ws.hdv" "$ROOT"
 }
 
 stage_ssc() {

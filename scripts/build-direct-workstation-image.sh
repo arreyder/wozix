@@ -76,6 +76,9 @@ CLASSIC="$CLASSIC credtest sesstest settime resvtest lattest write wall"
 CLASSIC="$CLASSIC mesg a2xterm dos33cp prodoscp fatcp w5100ctl cogsctl"
 CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
 CLASSIC="$CLASSIC nice renice"            # A2-1619
+# A2-3092: promote the maux 65C02 ported sbase wc/cut/paste over the native
+# apps/maux release binaries (65C02 Port & Command Promotion Standard).
+SBASE_PORTS="wc cut paste"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -86,6 +89,22 @@ stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
 for t in $TOOLS $CLASSIC; do
     cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
 done
+# A2-3092: build the promoted sbase PORTS_SBASE tools in one parallel make
+# (they share libutil.a; stage_make_tools already built libmaux/crt0) and
+# stage them over the release /bin.
+sbase_targets=()
+for t in $SBASE_PORTS; do
+    sbase_targets+=("$ROOT/build/bin/ports/$t.bin")
+done
+make -C "$ROOT" -j"$(stage_jobs)" -Otarget "${sbase_targets[@]}" \
+    >>"$W/tools.log" 2>&1 || {
+    tail -30 "$W/tools.log"; exit 1; }
+for t in $SBASE_PORTS; do
+    [ -s "build/bin/ports/$t.bin" ] ||
+        { echo "workstation: missing sbase port $t" >&2; exit 1; }
+    cp "build/bin/ports/$t.bin" "$W/tools/$t"
+done
+echo "  sbase ports staged: $SBASE_PORTS"
 # A2-1494: /bin/msh is the console wrapper; the real shell is staged
 # beside it as /bin/msh.real (the wrapper passes through to it for any
 # argument or non-console session, and relays at the local console).
@@ -345,6 +364,15 @@ for t in $REQUIRED_CALLERS; do
         { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
+# A2-3092: the promoted sbase wc/cut/paste replaced the release /bin members;
+# prove every one landed with its built bytes.
+for t in $SBASE_PORTS; do
+    grep -Eq " ${t}\$" <<<"$bin_listing" ||
+        { echo "workstation: sbase port /bin/$t missing from the image" >&2; exit 1; }
+    "$A2M" cat "$OUT" "/bin/$t" | cmp -s - "build/bin/ports/$t.bin" ||
+        { echo "workstation: /bin/$t differs from build/bin/ports/$t.bin" >&2; exit 1; }
+done
+echo "  sbase ports present in image /bin: $SBASE_PORTS"
 # CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
 # the mid-flow hash table above is intermediate (A2-1534).
 card_summary_line "$OUT"

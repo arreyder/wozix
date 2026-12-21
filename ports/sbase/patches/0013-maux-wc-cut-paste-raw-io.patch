@@ -1,0 +1,1279 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] wc/cut/paste: raw fd I/O, CRLF text decode, batching
+
+A2-3092 promotion of sbase wc, cut and paste onto the direct workstation
+card (65C02 Port & Command Promotion Standard):
+
+- replace stdio/libutf with raw fd reads/writes so stdin can be pinned to
+  binary via maux_set_binary(0, 1) and file/stdin/pipe all share one
+  explicit decoder: clear bit 7, map bare CR (0D/8D) to LF, collapse a
+  CRLF pair (0D/8D + 0A/8A) across read boundaries into one LF;
+- wc counts raw bytes for -c and decoded 7-bit characters/lines/words for
+  -m/-l/-w, with the final unterminated line not counted as a newline;
+  a "-" operand prints "-" and columns are right-aligned to GNU width
+  rules (width 7 for multi-count stdin or mixed stdin operands), matching
+  the replaced native wc;
+- cut streams byte/character mode in 1 KiB chunks and field mode through
+  a bounded line buffer (<= 0x7F00 B clean "line too long" error), scans
+  each line linearly, supports single and multi-byte unescaped delimiters,
+  and emits LF after unterminated final lines like GNU/sbase;
+- paste reads each input through a 1 KiB chunk decoder into bounded line
+  buffers, batches stdout, supports -s and the full delimiter list
+  (cycling, empty -> concatenation, NUL bytes suppressed), and terminates
+  every serial/parallel output row like GNU paste;
+- all three batch output in a 1 KiB buffer, use -Oz plus function/data
+  sections, and contain no O(N^2) scans or unbounded line growth.
+---
+--- a/wc.c
++++ b/wc.c
+@@ -1,63 +1,206 @@
+ /* See LICENSE file for copyright and license details. */
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <maux.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+-#include "utf.h"
+ #include "util.h"
+ 
+ static int    lflag = 0;
+ static int    wflag = 0;
+ static char   cmode = 0;
+-static size_t tc = 0, tl = 0, tw = 0;
++
++/* GNU wc right-aligns columns to the widest field across all operands and
++ * the total; keep a bounded result table like the replaced native wc. */
++#define MAXF 64
++struct result {
++	const char *name;
++	unsigned long nc, nl, nw;
++};
++static struct result res[MAXF];
++static int nres = 0;
++
++static unsigned char ibuf[1024];
++static unsigned char obuf[1024];
++static size_t olen = 0;
++
++static void
++oflush(void)
++{
++	size_t off = 0;
++
++	while (off < olen) {
++		ssize_t w = write(1, obuf + off, olen - off);
++		if (w <= 0)
++			eprintf("write <stdout>:");
++		off += (size_t)w;
++	}
++	olen = 0;
++}
+ 
+ static void
+-output(const char *str, size_t nc, size_t nl, size_t nw)
++och(unsigned char c)
++{
++	if (olen == sizeof(obuf))
++		oflush();
++	obuf[olen++] = c;
++}
++
++static void
++oput(const unsigned char *p, size_t n)
++{
++	while (n) {
++		size_t room = sizeof(obuf) - olen;
++		size_t k = n < room ? n : room;
++
++		memcpy(obuf + olen, p, k);
++		olen += k;
++		p += k;
++		n -= k;
++		if (olen == sizeof(obuf))
++			oflush();
++	}
++}
++
++/* Unsigned decimal without printf (the 65C02 printf path is large/slow). */
++static void
++onum(unsigned long v)
++{
++	char d[12];
++	size_t n = 0;
++
++	do {
++		d[n++] = (char)('0' + (v % 10));
++		v /= 10;
++	} while (v);
++	while (n)
++		och((unsigned char)d[--n]);
++}
++
++static unsigned
++digits(unsigned long v)
++{
++	unsigned n = 1;
++
++	while (v >= 10) {
++		v /= 10;
++		n++;
++	}
++	return n;
++}
++
++static void
++ofmt(unsigned long v, unsigned width)
++{
++	unsigned n = digits(v);
++
++	while (width > n) {
++		och(' ');
++		width--;
++	}
++	onum(v);
++}
++
++static unsigned
++nfields(void)
++{
++	return (unsigned)lflag + (unsigned)wflag + (cmode ? 1u : 0u);
++}
++
++static void
++output(const char *str, unsigned long nc, unsigned long nl,
++       unsigned long nw, unsigned width)
+ {
+ 	int first = 1;
+ 
+ 	if (lflag) {
++		ofmt(nl, width);
+ 		first = 0;
+-		printf("%zu", nl);
+ 	}
+ 	if (wflag) {
+ 		if (!first)
+-			putchar(' ');
++			och(' ');
++		ofmt(nw, width);
+ 		first = 0;
+-		printf("%zu", nw);
+ 	}
+ 	if (cmode) {
+ 		if (!first)
+-			putchar(' ');
+-		printf("%zu", nc);
++			och(' ');
++		ofmt(nc, width);
++	}
++	if (str) {
++		och(' ');
++		oput((const unsigned char *)str, strlen(str));
+ 	}
+-	if (str)
+-		printf(" %s", str);
+-	putchar('\n');
++	och('\n');
+ }
+ 
+-static void
+-wc(FILE *fp, const char *str)
+-{
+-	int word = 0, rlen;
+-	Rune c;
+-	size_t nc = 0, nl = 0, nw = 0;
+-
+-	while ((rlen = efgetrune(&c, fp, str))) {
+-		nc += (cmode == 'c') ? rlen : (c != Runeerror);
+-		if (c == '\n')
+-			nl++;
+-		if (!isspacerune(c))
+-			word = 1;
+-		else if (word) {
+-			word = 0;
+-			nw++;
++static int
++is_space(unsigned char c)
++{
++	return c == ' ' || (c >= '\t' && c <= '\r');
++}
++
++/*
++ * One count pass over raw bytes.  maux text decoding is explicit here:
++ *   - raw input byte count (-c): every byte read counts, so a CRLF pair is
++ *     two bytes and a high-bit byte is one byte;
++ *   - decoded text (-m, -l, -w): clear bit 7, collapse CRLF (0D/8D + 0A/8A)
++ *     to one LF, map bare CR (0D/8D) to LF; each emitted 7-bit byte is one
++ *     character.  A final unterminated line has no newline and so does not
++ *     increment -l (matching POSIX wc); its non-whitespace word still counts.
++ */
++static int
++wc_fd(int fd, const char *name, unsigned long *pc, unsigned long *pl,
++      unsigned long *pw)
++{
++	unsigned long raw = 0, chars = 0, lines = 0, words = 0;
++	int word = 0, prev_cr = 0;
++	ssize_t n;
++
++	(void)name;
++	while ((n = read(fd, ibuf, sizeof(ibuf))) > 0) {
++		ssize_t i;
++
++		raw += (unsigned long)n;
++		for (i = 0; i < n; i++) {
++			unsigned char c = (unsigned char)(ibuf[i] & 0x7F);
++
++			if (prev_cr) {
++				prev_cr = 0;
++				if (c == '\n')
++					continue;
++			}
++			if (c == '\r') {
++				c = '\n';
++				prev_cr = 1;
++			}
++			chars++;
++			if (c == '\n')
++				lines++;
++			if (is_space(c)) {
++				if (word) {
++					words++;
++					word = 0;
++				}
++			} else {
++				word = 1;
++			}
+ 		}
+ 	}
++	if (n < 0) {
++		weprintf("read %s:", name ? name : "<stdin>");
++		return -1;
++	}
+ 	if (word)
+-		nw++;
+-	tc += nc;
+-	tl += nl;
+-	tw += nw;
+-	output(str, nc, nl, nw);
++		words++;
++	*pc = (cmode == 'c') ? raw : chars;
++	*pl = lines;
++	*pw = words;
++	return 0;
+ }
+ 
+ static void
+@@ -69,9 +212,9 @@
+ int
+ main(int argc, char *argv[])
+ {
+-	FILE *fp;
+-	int many;
+-	int ret = 0;
++	int ret = 0, i;
++	int noperand = 0, saw_stdin = 0, has_file = 0;
++	int use_stdin = 0;
+ 
+ 	ARGBEGIN {
+ 	case 'c':
+@@ -97,26 +240,89 @@
+ 	}
+ 
+ 	if (!argc) {
+-		wc(stdin, NULL);
++		use_stdin = 1;
++	} else {
++		for (i = 0; i < argc; i++)
++			if (!strcmp(argv[i], "-"))
++				use_stdin = 1;
++	}
++	/* Keep raw stdin bytes so CRLF can be recognized as one ending. */
++	if (use_stdin)
++		maux_set_binary(0, 1);
++
++	if (!argc) {
++		struct result r = { NULL, 0, 0, 0 };
++
++		if (wc_fd(0, "<stdin>", &r.nc, &r.nl, &r.nw) < 0)
++			ret = 1;
++		res[nres++] = r;
+ 	} else {
+-		for (many = (argc > 1); *argv; argc--, argv++) {
++		noperand = argc;
++		for (; *argv; argc--, argv++) {
++			int fd;
++			const char *name = *argv;
++			unsigned long nc = 0, nl = 0, nw = 0;
++
+ 			if (!strcmp(*argv, "-")) {
+-				*argv = "<stdin>";
+-				fp = stdin;
+-			} else if (!(fp = fopen(*argv, "r"))) {
++				name = "-";   /* GNU wc names the stdin operand "-" */
++				saw_stdin = 1;
++				fd = 0;
++			} else if ((fd = open(*argv, O_RDONLY)) < 0) {
+ 				weprintf("fopen %s:", *argv);
+ 				ret = 1;
+ 				continue;
++			} else {
++				has_file = 1;
++			}
++			if (nres >= MAXF) {
++				if (fd != 0)
++					close(fd);
++				eprintf("too many files\n");
+ 			}
+-			wc(fp, *argv);
+-			if (fp != stdin && fshut(fp, *argv))
++			if (wc_fd(fd, name, &nc, &nl, &nw) < 0)
+ 				ret = 1;
++			if (fd != 0 && close(fd) < 0) {
++				weprintf("close %s:", name);
++				ret = 1;
++			}
++			res[nres].name = name;
++			res[nres].nc = nc;
++			res[nres].nl = nl;
++			res[nres].nw = nw;
++			nres++;
+ 		}
+-		if (many)
+-			output("total", tc, tl, tw);
+ 	}
+ 
+-	ret |= fshut(stdin, "<stdin>") | fshut(stdout, "<stdout>");
++	{
++		struct result tot = { "total", 0, 0, 0 };
++		unsigned width = 1, k;
++
++		for (k = 0; k < (unsigned)nres; k++) {
++			unsigned w;
++			if (lflag) { w = digits(res[k].nl); if (w > width) width = w; }
++			if (wflag) { w = digits(res[k].nw); if (w > width) width = w; }
++			if (cmode) { w = digits(res[k].nc); if (w > width) width = w; }
++			tot.nc += res[k].nc;
++			tot.nl += res[k].nl;
++			tot.nw += res[k].nw;
++		}
++		if (noperand > 1) {
++			unsigned w;
++			if (lflag) { w = digits(tot.nl); if (w > width) width = w; }
++			if (wflag) { w = digits(tot.nw); if (w > width) width = w; }
++			if (cmode) { w = digits(tot.nc); if (w > width) width = w; }
++		}
++		/* GNU (and the replaced native wc): a stdin stream carrying
++		 * several counts, or mixed with other operands, uses width 7. */
++		if ((saw_stdin && noperand > 1) ||
++		    (!has_file && nres > 0 && nfields() > 1))
++			width = 7;
++		for (k = 0; k < (unsigned)nres; k++)
++			output(res[k].name, res[k].nc, res[k].nl, res[k].nw, width);
++		if (noperand > 1)
++			output("total", tot.nc, tot.nl, tot.nw, width);
++	}
+ 
++	oflush();
+ 	return ret;
+ }
+--- a/cut.c
++++ b/cut.c
+@@ -1,14 +1,20 @@
+-/* See LICENSE file for copyright and license details. */
+-#include <stdio.h>
++/* See LICENSE file for copyright and license details.
++ *
++ * A2-3092: maux 65C02 port.  Raw fd I/O with explicit LF/CR/CRLF text
++ * decoding, 1 KiB batched reads/writes, and bounded line memory so a long
++ * record cannot silently truncate.  Field scans are linear (no O(N^2)). */
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <maux.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+-#include "text.h"
+-#include "utf.h"
+ #include "util.h"
+ 
+ typedef struct Range {
+-	size_t min, max;
++	unsigned long min, max;
+ 	struct Range *next;
+ } Range;
+ 
+@@ -19,6 +25,42 @@
+ static int    nflag    = 0;
+ static int    sflag    = 0;
+ 
++static unsigned char ibuf[1024];
++static unsigned char obuf[1024];
++static size_t olen = 0;
++
++static void
++oflush(void)
++{
++	size_t off = 0;
++
++	while (off < olen) {
++		ssize_t w = write(1, obuf + off, olen - off);
++		if (w <= 0)
++			eprintf("write <stdout>:");
++		off += (size_t)w;
++	}
++	olen = 0;
++}
++
++static void
++och(unsigned char c)
++{
++	if (olen == sizeof(obuf))
++		oflush();
++	obuf[olen++] = c;
++}
++
++static void
++oput(const unsigned char *p, size_t n)
++{
++	while (n--) {
++		if (olen == sizeof(obuf))
++			oflush();
++		obuf[olen++] = *p++;
++	}
++}
++
+ static void
+ insert(Range *r)
+ {
+@@ -70,84 +112,297 @@
+ 	}
+ }
+ 
+-static size_t
+-seek(struct line *s, size_t pos, size_t *prev, size_t count)
++static int
++in_list(unsigned long n)
++{
++	Range *r;
++
++	for (r = list; r; r = r->next) {
++		if (n < r->min)
++			return 0;
++		if (!r->max || n <= r->max)
++			return 1;
++	}
++	return 0;
++}
++
++/* ------------------------------------------------------------ reading -- */
++
++struct reader {
++	int fd;
++	unsigned char buf[1024];
++	unsigned len, pos;
++	int prev_cr;
++};
++
++/*
++ * Decode one raw chunk in place: clear bit 7, CR (0D/8D) -> LF, and absorb
++ * the LF half of a CRLF pair across chunks.  Pure 7-bit LF text (the common
++ * card file case) takes a scan-only fast path with no per-byte stores.
++ */
++static unsigned
++decode_chunk(unsigned char *p, unsigned n, int *prev_cr)
+ {
+-	size_t n = pos - *prev, i, j;
++	unsigned i, out = 0;
++	int prev = *prev_cr;
+ 
+-	if (mode == 'b') {
+-		if (n >= s->len)
+-			return s->len;
+-		if (nflag)
+-			while (n && !UTF8_POINT(s->data[n]))
+-				n--;
+-		*prev += n;
+-		return n;
+-	} else if (mode == 'c') {
+-		for (n++, i = 0; i < s->len; i++)
+-			if (UTF8_POINT(s->data[i]) && !--n)
++	if (!prev) {
++		for (i = 0; i < n; i++) {
++			unsigned char c = p[i];
++
++			if ((c & 0x80) || c == '\r')
+ 				break;
+-	} else {
+-		for (i = (count < delimlen + 1) ? 0 : delimlen; n && i < s->len; ) {
+-			if ((s->len - i) >= delimlen &&
+-			    !memcmp(s->data + i, delim, delimlen)) {
+-				if (!--n && count)
+-					break;
+-				i += delimlen;
++		}
++		if (i == n)
++			return n;
++	}
++	for (i = 0; i < n; i++) {
++		unsigned char c = (unsigned char)(p[i] & 0x7F);
++
++		if (prev) {
++			prev = 0;
++			if (c == '\n')
+ 				continue;
+-			}
+-			for (j = 1; j + i <= s->len && !fullrune(s->data + i, j); j++);
+-			i += j;
+ 		}
++		if (c == '\r') {
++			c = '\n';
++			prev = 1;
++		}
++		p[out++] = c;
+ 	}
+-	*prev = pos;
++	*prev_cr = prev;
++	return out;
++}
+ 
+-	return i;
++/*
++ * Fill a decoded chunk.  Returns 1 for bytes, 0 for EOF, -1 error.
++ */
++static int
++fill(struct reader *r)
++{
++	for (;;) {
++		ssize_t n;
++		unsigned out;
++
++		do {
++			n = read(r->fd, r->buf, sizeof(r->buf));
++		} while (n < 0 && errno == EINTR);
++		if (n < 0)
++			return -1;
++		if (n == 0)
++			return 0;
++		out = decode_chunk(r->buf, (unsigned)n, &r->prev_cr);
++		if (out) {
++			r->len = out;
++			r->pos = 0;
++			return 1;
++		}
++	}
+ }
+ 
++/* ------------------------------------------------------------ byte mode -- */
++
+ static void
+-cut(FILE *fp, const char *fname)
++emit_ranges(const unsigned char *p, unsigned long col, unsigned long seg)
+ {
+ 	Range *r;
+-	struct line s;
+-	static struct line line;
+-	static size_t size;
+-	size_t i, n, p;
+-	ssize_t len;
+-
+-	while ((len = getline(&line.data, &size, fp)) > 0) {
+-		line.len = len;
+-		if (line.data[line.len - 1] == '\n')
+-			line.data[--line.len] = '\0';
+-		if (mode == 'f' && !memmem(line.data, line.len, delim, delimlen)) {
++
++	for (r = list; r; r = r->next) {
++		unsigned long lo = r->min, hi = r->max;
++
++		if (lo <= col)
++			lo = col + 1;
++		if (!hi || hi > col + seg)
++			hi = col + seg;
++		if (lo <= hi)
++			oput(p + (size_t)(lo - col - 1),
++			     (size_t)(hi - lo + 1));
++	}
++}
++
++static void
++cut_bytes(struct reader *r, const char *fname, int *ret)
++{
++	unsigned long col = 0;
++
++	(void)nflag;   /* maux text is 7-bit bytes: -n is a no-op */
++	for (;;) {
++		int rr = fill(r);
++		unsigned char *p;
++		unsigned n, s = 0;
++
++		if (rr < 0) {
++			weprintf("read %s:", fname);
++			*ret = 1;
++			break;
++		}
++		if (rr == 0)
++			break;
++		p = r->buf;
++		n = r->len;
++		r->pos = r->len;
++		while (s < n) {
++			unsigned char *nl = memchr(p + s, '\n', n - s);
++			unsigned end = nl ? (unsigned)(nl - p) : n;
++
++			if (end > s) {
++				unsigned long seg = (unsigned long)(end - s);
++
++				emit_ranges(p + s, col, seg);
++				col += seg;
++			}
++			if (nl) {
++				och('\n');
++				col = 0;
++				s = end + 1;
++			} else {
++				s = n;
++			}
++		}
++	}
++	if (col > 0)
++		och('\n');
++}
++
++/* ----------------------------------------------------------- field mode -- */
++
++static unsigned char *line = NULL;
++static size_t linecap = 0;
++
++static void
++line_room(size_t need)
++{
++	if (need > 0x7F00U)
++		eprintf("line too long\n");
++	if (need > linecap) {
++		size_t cap = linecap ? linecap : 128;
++		unsigned char *np;
++
++		while (cap < need)
++			cap *= 2;
++		if (cap > 0x7F00U)
++			cap = 0x7F00U;
++		np = realloc(line, cap);
++		if (!np)
++			eprintf("realloc: out of memory\n");
++		line = np;
++		linecap = cap;
++	}
++}
++
++/* Return line length (0 for a blank line), -1 at EOF, -2 on read error. */
++static ssize_t
++read_line(struct reader *r)
++{
++	size_t n = 0;
++	int seen = 0;
++
++	for (;;) {
++		unsigned char *nl, *p;
++		unsigned run;
++		int rr;
++
++		if (r->pos >= r->len) {
++			rr = fill(r);
++			if (rr < 0)
++				return -2;
++			if (rr == 0)
++				return seen ? (ssize_t)n : -1;
++		}
++		p = r->buf + r->pos;
++		nl = memchr(p, '\n', r->len - r->pos);
++		if (nl) {
++			run = (unsigned)(nl - p);
++			if (run) {
++				line_room(n + run);
++				memcpy(line + n, p, run);
++				n += run;
++			}
++			r->pos += run + 1;
++			return (ssize_t)n;
++		}
++		run = r->len - r->pos;
++		if (run) {
++			line_room(n + run);
++			memcpy(line + n, p, run);
++			n += run;
++			seen = 1;
++		}
++		r->pos = r->len;
++	}
++}
++
++static unsigned char *
++find_delim(unsigned char *p, size_t n)
++{
++	if (!n || n < delimlen)
++		return NULL;
++	if (delimlen == 1)
++		return memchr(p, (unsigned char)delim[0], n);
++	return memmem(p, n, delim, delimlen);
++}
++
++static void
++cut_fields(struct reader *r, const char *fname, int *ret)
++{
++	int single = (delimlen == 1);
++	unsigned char dc = (unsigned char)delim[0];
++
++	for (;;) {
++		ssize_t len = read_line(r);
++		unsigned char *lp, *d;
++		size_t n, pos, fn;
++		int first = 1;
++
++		if (len == -2) {
++			weprintf("read %s:", fname);
++			*ret = 1;
++			return;
++		}
++		if (len < 0)
++			return;
++		lp = line;
++		n = (size_t)len;
++		if (single)
++			d = n ? memchr(lp, dc, n) : NULL;
++		else
++			d = find_delim(lp, n);
++		if (!d) {
+ 			if (!sflag) {
+-				fwrite(line.data, 1, line.len, stdout);
+-				fputc('\n', stdout);
++				oput(lp, n);
++				och('\n');
+ 			}
+ 			continue;
+ 		}
+-		for (i = 0, p = 1, s = line, r = list; r; r = r->next) {
+-			n = seek(&s, r->min, &p, i);
+-			s.data += n;
+-			s.len -= n;
+-			i += (mode == 'f') ? delimlen : 1;
+-			if (!s.len)
++		pos = 0;
++		fn = 1;
++		for (;;) {
++			size_t end;
++
++			if (single)
++				d = (pos < n) ? memchr(lp + pos, dc, n - pos) : NULL;
++			else
++				d = find_delim(lp + pos, n - pos);
++			end = d ? (size_t)(d - lp) : n;
++			if (in_list((unsigned long)fn)) {
++				if (!first) {
++					if (single)
++						och(dc);
++					else
++						oput((const unsigned char *)delim, delimlen);
++				}
++				oput(lp + pos, end - pos);
++				first = 0;
++			}
++			fn++;
++			if (!d)
+ 				break;
+-			if (!r->max) {
+-				fwrite(s.data, 1, s.len, stdout);
++			pos = end + delimlen;
++			if (pos > n)
+ 				break;
+-			}
+-			n = seek(&s, r->max + 1, &p, i);
+-			i += (mode == 'f') ? delimlen : 1;
+-			if (fwrite(s.data, 1, n, stdout) != n)
+-				eprintf("fwrite <stdout>:");
+-			s.data += n;
+-			s.len -= n;
+ 		}
+-		putchar('\n');
++		och('\n');
+ 	}
+-	if (ferror(fp))
+-		eprintf("getline %s:", fname);
+ }
+ 
+ static void
+@@ -162,8 +417,7 @@
+ int
+ main(int argc, char *argv[])
+ {
+-	FILE *fp;
+-	int ret = 0;
++	int ret = 0, use_stdin = 0, i;
+ 
+ 	ARGBEGIN {
+ 	case 'b':
+@@ -191,25 +445,48 @@
+ 	if (!mode)
+ 		usage();
+ 
+-	if (!argc)
+-		cut(stdin, "<stdin>");
+-	else {
++	if (!argc) {
++		use_stdin = 1;
++	} else {
++		for (i = 0; i < argc; i++)
++			if (!strcmp(argv[i], "-"))
++				use_stdin = 1;
++	}
++	if (use_stdin)
++		maux_set_binary(0, 1);
++
++	if (!argc) {
++		struct reader r = { 0, { 0 }, 0, 0, 0 };
++		r.fd = 0;
++		if (mode == 'f')
++			cut_fields(&r, "<stdin>", &ret);
++		else
++			cut_bytes(&r, "<stdin>", &ret);
++	} else {
+ 		for (; *argv; argc--, argv++) {
++			struct reader r = { 0, { 0 }, 0, 0, 0 };
++			int fd;
++
+ 			if (!strcmp(*argv, "-")) {
+ 				*argv = "<stdin>";
+-				fp = stdin;
+-			} else if (!(fp = fopen(*argv, "r"))) {
++				fd = 0;
++			} else if ((fd = open(*argv, O_RDONLY)) < 0) {
+ 				weprintf("fopen %s:", *argv);
+ 				ret = 1;
+ 				continue;
+ 			}
+-			cut(fp, *argv);
+-			if (fp != stdin && fshut(fp, *argv))
++			r.fd = fd;
++			if (mode == 'f')
++				cut_fields(&r, *argv, &ret);
++			else
++				cut_bytes(&r, *argv, &ret);
++			if (fd != 0 && close(fd) < 0) {
++				weprintf("close %s:", *argv);
+ 				ret = 1;
++			}
+ 		}
+ 	}
+ 
+-	ret |= fshut(stdin, "<stdin>") | fshut(stdout, "<stdout>");
+-
++	oflush();
+ 	return ret;
+ }
+--- a/paste.c
++++ b/paste.c
+@@ -1,81 +1,242 @@
+-/* See LICENSE file for copyright and license details. */
++/* See LICENSE file for copyright and license details.
++ *
++ * A2-3092: maux 65C02 port.  Raw fd I/O with explicit LF/CR/CRLF text
++ * decoding, 1 KiB batched reads/writes, bounded per-source line buffers and
++ * a delimiter list with NUL suppression like GNU paste.  No O(N^2) scans. */
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <maux.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+-#include "utf.h"
+ #include "util.h"
+ 
+-struct fdescr {
+-	FILE *fp;
++struct reader {
++	int fd;
++	unsigned char buf[1024];
++	unsigned len, pos;
++	int prev_cr;
++};
++
++struct source {
++	struct reader *r;
+ 	const char *name;
++	unsigned char *line;
++	size_t cap;
++	ssize_t rowlen;
++	int eof;
+ };
+ 
++static int seq = 0;
++static char *delim = "\t";
++static size_t delimlen = 1;
++
++static unsigned char obuf[1024];
++static size_t olen = 0;
++
+ static void
+-sequential(struct fdescr *dsc, int fdescrlen, Rune *delim, size_t delimlen)
++oflush(void)
+ {
+-	Rune c, last;
+-	size_t i, d;
++	size_t off = 0;
+ 
+-	for (i = 0; i < fdescrlen; i++) {
+-		d = 0;
+-		last = 0;
++	while (off < olen) {
++		ssize_t w = write(1, obuf + off, olen - off);
++		if (w <= 0)
++			eprintf("write <stdout>:");
++		off += (size_t)w;
++	}
++	olen = 0;
++}
+ 
+-		while (efgetrune(&c, dsc[i].fp, dsc[i].name)) {
+-			if (last == '\n') {
+-				if (delim[d] != '\0')
+-					efputrune(&delim[d], stdout, "<stdout>");
+-				d = (d + 1) % delimlen;
+-			}
++static void
++och(unsigned char c)
++{
++	if (olen == sizeof(obuf))
++		oflush();
++	obuf[olen++] = c;
++}
++
++static void
++oput(const unsigned char *p, size_t n)
++{
++	while (n) {
++		size_t room = sizeof(obuf) - olen;
++		size_t k = n < room ? n : room;
++
++		memcpy(obuf + olen, p, k);
++		olen += k;
++		p += k;
++		n -= k;
++		if (olen == sizeof(obuf))
++			oflush();
++	}
++}
+ 
+-			if (c != '\n')
+-				efputrune(&c, stdout, "<stdout>");
+-			last = c;
++/*
++ * Fill one decoded chunk: clear bit 7, CR (0D/8D) -> LF, collapse a CRLF
++ * pair (0D/8D followed by 0A/8A) to one LF across read boundaries.
++ */
++static int
++fill(struct reader *r)
++{
++	for (;;) {
++		ssize_t n;
++		unsigned i, out = 0;
++
++		do {
++			n = read(r->fd, r->buf, sizeof(r->buf));
++		} while (n < 0 && errno == EINTR);
++		if (n < 0)
++			return -1;
++		if (n == 0)
++			return 0;
++		for (i = 0; i < (unsigned)n; i++) {
++			unsigned char c = (unsigned char)(r->buf[i] & 0x7F);
++
++			if (r->prev_cr) {
++				r->prev_cr = 0;
++				if (c == '\n')
++					continue;
++			}
++			if (c == '\r') {
++				c = '\n';
++				r->prev_cr = 1;
++			}
++			r->buf[out++] = c;
++		}
++		if (out) {
++			r->len = out;
++			r->pos = 0;
++			return 1;
+ 		}
++	}
++}
+ 
+-		if (last == '\n')
+-			efputrune(&last, stdout, "<stdout>");
++static void
++line_room(struct source *s, size_t need)
++{
++	if (need > 0x7F00U)
++		eprintf("line too long\n");
++	if (need > s->cap) {
++		size_t cap = s->cap ? s->cap : 128;
++		unsigned char *nl;
++
++		while (cap < need)
++			cap *= 2;
++		if (cap > 0x7F00U)
++			cap = 0x7F00U;
++		nl = realloc(s->line, cap);
++		if (!nl)
++			eprintf("realloc: out of memory\n");
++		s->line = nl;
++		s->cap = cap;
++	}
++}
++
++/* Return line length (0 for a blank line) or -1 at EOF. */
++static ssize_t
++read_line(struct source *s)
++{
++	struct reader *r = s->r;
++	size_t n = 0;
++	int seen = 0;
++
++	for (;;) {
++		unsigned char *p, *nl;
++		unsigned run;
++		int rr;
++
++		if (r->pos >= r->len) {
++			rr = fill(r);
++			if (rr < 0)
++				eprintf("read %s:", s->name);
++			if (rr == 0) {
++				s->eof = 1;
++				return seen ? (ssize_t)n : -1;
++			}
++		}
++		p = r->buf + r->pos;
++		nl = memchr(p, '\n', r->len - r->pos);
++		if (nl) {
++			run = (unsigned)(nl - p);
++			if (run) {
++				line_room(s, n + run);
++				memcpy(s->line + n, p, run);
++				n += run;
++			}
++			r->pos += run + 1;
++			return (ssize_t)n;
++		}
++		run = r->len - r->pos;
++		if (run) {
++			line_room(s, n + run);
++			memcpy(s->line + n, p, run);
++			n += run;
++			seen = 1;
++		}
++		r->pos = r->len;
+ 	}
+ }
+ 
+ static void
+-parallel(struct fdescr *dsc, int fdescrlen, Rune *delim, size_t delimlen)
++emit_delim(unsigned long idx)
+ {
+-	Rune c, d;
+-	size_t i, m;
+-	ssize_t last;
++	unsigned char d = (unsigned char)delim[idx % delimlen];
+ 
+-nextline:
+-	last = -1;
++	if (d)
++		och(d);
++}
+ 
+-	for (i = 0; i < fdescrlen; i++) {
+-		d = delim[i % delimlen];
+-		c = 0;
++static void
++paste_parallel(struct source *src, int nsrc)
++{
++	for (;;) {
++		int i, any = 0;
+ 
+-		while (efgetrune(&c, dsc[i].fp, dsc[i].name)) {
+-			for (m = last + 1; m < i; m++) {
+-				if (delim[m % delimlen] != '\0')
+-					efputrune(&delim[m % delimlen], stdout, "<stdout>");
+-			}
+-			last = i;
+-			if (c == '\n') {
+-				if (i != fdescrlen - 1)
+-					c = d;
+-				efputrune(&c, stdout, "<stdout>");
+-				break;
++		for (i = 0; i < nsrc; i++) {
++			if (src[i].eof) {
++				src[i].rowlen = -1;
++				continue;
+ 			}
+-			efputrune(&c, stdout, "<stdout>");
++			src[i].rowlen = read_line(&src[i]);
++			if (src[i].rowlen >= 0)
++				any = 1;
++		}
++		if (!any)
++			return;
++		for (i = 0; i < nsrc; i++) {
++			if (i)
++				emit_delim((unsigned long)(i - 1));
++			if (src[i].rowlen >= 0)
++				oput(src[i].line, (size_t)src[i].rowlen);
+ 		}
++		och('\n');
++	}
++}
++
++static void
++paste_serial(struct source *src, int nsrc)
++{
++	int i;
+ 
+-		if (c == 0 && last != -1) {
+-			if (i == fdescrlen - 1)
+-				putchar('\n');
+-			else if (d != '\0')
+-				efputrune(&d, stdout, "<stdout>");
+-			last++;
++	for (i = 0; i < nsrc; i++) {
++		unsigned long k = 0;
++		int first = 1;
++
++		for (;;) {
++			ssize_t len = read_line(&src[i]);
++
++			if (len < 0)
++				break;
++			if (!first)
++				emit_delim(k++);
++			oput(src[i].line, (size_t)len);
++			first = 0;
+ 		}
++		och('\n');
+ 	}
+-	if (last != -1)
+-		goto nextline;
+ }
+ 
+ static void
+@@ -87,11 +248,10 @@
+ int
+ main(int argc, char *argv[])
+ {
+-	struct fdescr *dsc;
+-	Rune *delim_rune = NULL;
+-	size_t delim_runelen, i, delim_bytelen = 1;
+-	int seq = 0, ret = 0;
+-	char *delim = "\t";
++	struct reader *readers;
++	struct reader stdin_r;
++	struct source *src;
++	int i, ret = 0, use_stdin = 0;
+ 
+ 	ARGBEGIN {
+ 	case 's':
+@@ -99,7 +259,7 @@
+ 		break;
+ 	case 'd':
+ 		delim = EARGF(usage());
+-		delim_bytelen = unescape(delim);
++		delimlen = unescape(delim);
+ 		break;
+ 	default:
+ 		usage();
+@@ -107,38 +267,59 @@
+ 
+ 	if (!argc)
+ 		usage();
+-
+-	/* populate delimiters */
+-	delim_rune = ereallocarray(NULL,
+-		utfmemlen(delim, delim_bytelen) + 1, sizeof(*delim_rune));
+-	if (!(delim_runelen = utfntorunestr(delim, delim_bytelen, delim_rune))) {
++	if (!delimlen)
+ 		usage();
+-	}
+ 
+-	/* populate file list */
+-	dsc = ereallocarray(NULL, argc, sizeof(*dsc));
++	for (i = 0; i < argc; i++)
++		if (!strcmp(argv[i], "-"))
++			use_stdin = 1;
++	if (use_stdin)
++		maux_set_binary(0, 1);
++
++	src = calloc((size_t)argc, sizeof(*src));
++	readers = calloc((size_t)argc, sizeof(*readers));
++	if (!src || !readers)
++		eprintf("calloc: out of memory\n");
++	memset(&stdin_r, 0, sizeof(stdin_r));
++	stdin_r.fd = 0;
+ 
+ 	for (i = 0; i < argc; i++) {
++		src[i].line = NULL;
++		src[i].cap = 0;
++		src[i].eof = 0;
++		src[i].rowlen = -1;
+ 		if (!strcmp(argv[i], "-")) {
+-			argv[i] = "<stdin>";
+-			dsc[i].fp = stdin;
+-		} else if (!(dsc[i].fp = fopen(argv[i], "r"))) {
+-			eprintf("fopen %s:", argv[i]);
+-		}
+-		dsc[i].name = argv[i];
++			src[i].name = "<stdin>";
++			src[i].r = &stdin_r;
++		} else {
++			int fd = open(argv[i], O_RDONLY);
++
++			if (fd < 0)
++				eprintf("fopen %s:", argv[i]);
++			memset(&readers[i], 0, sizeof(readers[i]));
++			readers[i].fd = fd;
++			src[i].name = argv[i];
++			src[i].r = &readers[i];
++		}
+ 	}
+ 
+-	if (seq) {
+-		sequential(dsc, argc, delim_rune, delim_runelen);
+-	} else {
+-		parallel(dsc, argc, delim_rune, delim_runelen);
+-	}
++	if (seq)
++		paste_serial(src, argc);
++	else
++		paste_parallel(src, argc);
+ 
++	oflush();
++	for (i = 0; i < argc; i++) {
++		if (src[i].r != &stdin_r && src[i].r->fd > 2) {
++			if (close(src[i].r->fd) < 0) {
++				weprintf("close %s:", src[i].name);
++				ret = 1;
++			}
++		}
++	}
+ 	for (i = 0; i < argc; i++)
+-		if (dsc[i].fp != stdin && fshut(dsc[i].fp, argv[i]))
+-			ret |= fshut(dsc[i].fp, argv[i]);
+-
+-	ret |= fshut(stdin, "<stdin>") | fshut(stdout, "<stdout>");
+-
++		free(src[i].line);
++	free(src);
++	free(readers);
+ 	return ret;
+ }

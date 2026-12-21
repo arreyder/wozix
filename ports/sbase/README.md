@@ -27,6 +27,9 @@ Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`).
 | unlink | unlink.c, libutil (eprintf) | none |
 | grep | grep.c, libutil (eprintf, fshut, ealloc, getlines, strcasestr, eregcomp, ...) | 0008 |
 | sort | sort.c, libutil (getlines, linecmp, memmem, ...), libutf | 0008 |
+| wc | wc.c, libutil (eprintf) | 0013 |
+| cut | cut.c, libutil (eprintf, ealloc, memmem, unescape) | 0013 |
+| paste | paste.c, libutil (eprintf, unescape) | 0013 |
 
 Patches:
 - `0001-crypt-name-stdin-like-GNU.patch`: name standard input `-` in the
@@ -52,6 +55,13 @@ Patches:
   on maux) -> digit-run `numcmp()`, ASCII-only rune classification drops the
   multi-KiB UTF-8 case tables that overflowed the flat RAM region, and
   `libutf`'s `tolowerrune`/`toupperrune` returned `int` instead of `Rune`.
+- `0013-maux-wc-cut-paste-raw-io.patch`: maux 65C02 ports of `wc`, `cut`
+  and `paste` with raw fd I/O (`maux_set_binary(0, 1)` for stdin), explicit
+  LF/CR/CRLF text decoding (bit 7 clear, bare `$0D`/`$8D` -> LF, CRLF pair
+  across read boundaries collapsed to one LF), 1 KiB batched reads/writes,
+  bounded line buffers with clean `line too long` errors, and linear scans
+  (no `O(N^2)`). Promoted to `PORTS_SBASE` and staged on
+  `build/disks/maux-direct-workstation.hdv` (A2-3092).
 
 Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
 and `make maux-unix` installs them into `build/disks/maux-unix.po`.

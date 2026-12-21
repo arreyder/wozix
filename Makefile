@@ -828,7 +828,7 @@ $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 # Ports: upstream C utilities built unmodified as native maux commands
 # (ports/*/README.md has provenance). Sources: scripts/fetch-ports.sh.
 SBASE := third_party/src/sbase
-PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink grep sort
+PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink grep sort wc cut paste
 SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 sha512 ealloc strlcpy strlcat reallocarray concat getlines linecmp parseoffset strsep strtonum unescape writeall strcasestr eregcomp memmem
 SBASE_LIBUTF := fgetrune fputrune rune utf utftorunestr runetype
 PORTS := $(BUILD)/ports
@@ -846,10 +846,12 @@ $(SBASE_SRC)/.patched: $(PORTS)/sbase.pinned $(SBASE_PATCHES)
 	touch $@
 $(PORTS)/sbase/libutil.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a $(LLVM_STAMP)
 	@mkdir -p $(@D)/obj
+	# A2-3092 (65C02 Port & Command Promotion Standard): all shipped sbase
+	# ports, including libutil/libutf, build -Oz with function/data sections.
 	for f in $(SBASE_LIBUTIL); do \
-	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/$$f.o $(SBASE_SRC)/libutil/$$f.c || exit 1; done
+	  $(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -c -o $(@D)/obj/$$f.o $(SBASE_SRC)/libutil/$$f.c || exit 1; done
 	for f in $(SBASE_LIBUTF); do \
-	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/utf_$$f.o $(SBASE_SRC)/libutf/$$f.c || exit 1; done
+	  $(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -c -o $(@D)/obj/utf_$$f.o $(SBASE_SRC)/libutf/$$f.c || exit 1; done
 	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj/,$(addsuffix .o,$(SBASE_LIBUTIL))) $(addprefix $(@D)/obj/utf_,$(addsuffix .o,$(SBASE_LIBUTF)))
 $(BIN)/ports/sha1sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
@@ -861,9 +863,11 @@ $(BIN)/ports/sha512sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAU
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/sha512sum.c $(PORTS)/sbase/libutil.a
 
+# A2-3092: generic sbase ports use -Oz plus function/data sections (bar 1);
+# wc, cut and paste are promoted to PORTS_SBASE and staged on the workstation card.
 $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
-	$(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil.a
+	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil.a
 PORT_BINS := $(foreach a,$(PORTS_SBASE),$(BIN)/ports/$(a).bin)
 .PHONY: ports
 ports: $(DISKS)/maux-ports.po ## Native maux commands ported from upstream C (ports/), on a maux image
