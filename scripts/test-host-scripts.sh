@@ -825,6 +825,12 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     else
         echo "host-scripts: ln/readlink cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally)"
     fi
+    echo "== host-scripts: shipped 65C02 /bin/{seq,tee,xargs} options (A2-3114) =="
+    if [ -s "$REPO_ROOT/build/disks/maux-direct-workstation.hdv" ]; then
+        python3 -I -B "$REPO_ROOT/scripts/test-a3114-cmd-sim.py"
+    else
+        echo "host-scripts: A2-3114 seq/tee/xargs cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally after the card build)"
+    fi
 }
 
 job_tnfs() {
