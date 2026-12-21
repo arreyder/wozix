@@ -36,31 +36,9 @@ const EDW_MARKERS: [(&str, &str); 1] = [("apps/maux/ed.c", "A2-1251")];
 
 /// Resolve the pinned tree (`$A2_EDW_TREE`, the sibling `a2-1263`
 /// worktree, then this repo once A2-1251 has merged into it).
+const EDW_ED_C_SHA: &str = "07411563c8f0366c6d4ca437c5000786561ede61f8a36fdce3e3ed5cb7ebe252";
 pub fn edw_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_EDW_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1263"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if EDW_MARKERS.iter().all(|(f, needle)| {
-            std::fs::read_to_string(p.join(f))
-                .map(|t| t.contains(needle))
-                .unwrap_or(false)
-        }) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no A2-1251 revision tree ({}); set A2_EDW_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve_per_file(Some("A2_EDW_TREE"), &["a2-1263"], &[crate::pin_tree::PinFile { rel: "apps/maux/ed.c", sha: EDW_ED_C_SHA }])
 }
 
 /// Fail-closed source pins against the pinned `ed.c`.

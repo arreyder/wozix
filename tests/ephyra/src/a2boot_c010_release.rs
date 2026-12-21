@@ -50,23 +50,7 @@ const REL_HDR: &str = "os/maux/a2boot/a2boot.h";
 /// Resolve the pinned a2-1341 tree (`$A2_A2BOOT_C010_TREE`,
 /// sibling `a2-1341`, then root) by the `main.c` pin.
 pub fn acr_tree() -> Result<std::path::PathBuf, String> {
-    let mut cands: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_A2BOOT_C010_TREE") {
-        cands.push(std::path::PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1341"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join(REL_MAIN)).unwrap_or_default()) == MAIN_C_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned a2boot-c010 tree ({}); set A2_A2BOOT_C010_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_A2BOOT_C010_TREE"), &["a2-1341"], &[crate::pin_tree::PinFile { rel: "os/maux/a2boot/main.c", sha: MAIN_C_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/test/sim.c", sha: SIM_C_SHA }, crate::pin_tree::PinFile { rel: "scripts/test-a2boot.sh", sha: TEST_A2BOOT_SH_SHA }, crate::pin_tree::PinFile { rel: "scripts/build-direct-workstation-image.sh", sha: BUILDER_SH_SHA }, crate::pin_tree::PinFile { rel: "third_party/patches/maux/0031-A2-1335-uname-release-stamp.patch", sha: PATCH0031_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/stage2.ld", sha: STAGE2_LD_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/a2boot.h", sha: A2BOOT_H_SHA }])
 }
 
 /// Fail-closed source pins against the pinned a2-1341 bytes.

@@ -37,25 +37,7 @@ const TEL_SHA: &str = "a3c9953bd21e6ece65085c25a777510d62d04aea2bb95322d073f09cb
 
 /// Resolve the pinned tree (`$A2_TELNET_IAC_TREE`, sibling `a2-1263`, then root).
 pub fn tip_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_TELNET_IAC_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1263"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if TIP_MARKERS.iter().all(|(f, needle)| {
-            std::fs::read_to_string(p.join(f)).map(|t| t.contains(needle)).unwrap_or(false)
-        }) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned telnet_iac tree ({}); set A2_TELNET_IAC_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_TELNET_IAC_TREE"), &["a2-1263"], &[crate::pin_tree::PinFile { rel: "apps/maux/telnetd_iac.h", sha: TD_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/telnet_iac.h", sha: TEL_SHA }])
 }
 
 /// Fail-closed source pins against both pinned headers.

@@ -42,29 +42,12 @@ const TDO_MARKERS: [(&str, &str); 4] = [
 
 /// Resolve the pinned tree (`$A2_TMPFS_TREE`, sibling `a2-1258`,
 /// then sibling `a2-1263`).
+const TDO_DISPATCH_C_SHA: &str = "8765f283ade849d60942e0e00653eaaaf497c7a840dbf98365942e53c671c07a";
+const TDO_PAGES_INC_SHA: &str = "1646f7c10fa6f61f0f249b20a18dbf3b40a31d37a51b8576e11a7f0e1f91d033";
+const TDO_HOST_TEST_C_SHA: &str = "e0d18d02d43eda175a03a5791463270b9178102fceddfcc4ce95a7bf455a8f35";
+const TDO_KBIND_H_SHA: &str = "31c25584a5c771fa2a45523c44d5b06fb7e620c533eeb8d7d245e859584c1b36";
 pub fn tdo_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_TMPFS_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1258"));
-        cands.push(parent.join("a2-1263"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if TDO_MARKERS.iter().all(|(f, needle)| {
-            std::fs::read_to_string(p.join(f))
-                .map(|t| t.contains(needle))
-                .unwrap_or(false)
-        }) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned tmpfs tree ({}); set A2_TMPFS_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_TMPFS_TREE"), &["a2-1258", "a2-1263"], &[crate::pin_tree::PinFile { rel: "os/maux/direct/tmpfs/dispatch.c", sha: TDO_DISPATCH_C_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/tmpfs/pages.inc", sha: TDO_PAGES_INC_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/tmpfs/tmpfs_host_test.c", sha: TDO_HOST_TEST_C_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/test/kbind.h", sha: TDO_KBIND_H_SHA }])
 }
 
 /// Fail-closed source pins against the pinned tmpfs sources.

@@ -34,25 +34,7 @@ const RCP_SHA: &str = "aefddaa6c064c78b83cdb6424b9ed96682c07572c7a5662a3a19abf8e
 
 /// Resolve the pinned tree (`$A2_RC_CONF_TREE`, sibling `a2-1263`, then root).
 pub fn rcp_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_RC_CONF_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1263"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if RCP_MARKERS.iter().all(|(f, needle)| {
-            std::fs::read_to_string(p.join(f)).map(|t| t.contains(needle)).unwrap_or(false)
-        }) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned rc_conf tree ({}); set A2_RC_CONF_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_RC_CONF_TREE"), &["a2-1263"], &[crate::pin_tree::PinFile { rel: "apps/maux/rc_conf.h", sha: RCP_SHA }])
 }
 
 /// Fail-closed source pins against the pinned header.

@@ -35,23 +35,7 @@ const BENCH_C_SHA: &str = "5abae397be65ffa6d69695a2932eb09937f80bf8973b7d9262121
 /// Resolve the pinned a2-1342 tree (`$A2_A2BENCH_HANDOFF_TREE`,
 /// sibling `a2-1342`, then root) by the `bench_crt.S` pin.
 pub fn abh_tree() -> Result<std::path::PathBuf, String> {
-    let mut cands: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_A2BENCH_HANDOFF_TREE") {
-        cands.push(std::path::PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1342"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("os/maux/a2pxe/bench_crt.S")).unwrap_or_default()) == BENCH_CRT_S_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned a2bench-handoff tree ({}); set A2_A2BENCH_HANDOFF_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_A2BENCH_HANDOFF_TREE"), &["a2-1342"], &[crate::pin_tree::PinFile { rel: "os/maux/a2pxe/bench_crt.S", sha: BENCH_CRT_S_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2pxe/a2bench.h", sha: A2BENCH_H_SHA }, crate::pin_tree::PinFile { rel: "scripts/check-a2bench.py", sha: CHECK_A2BENCH_PY_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2pxe/bench.c", sha: BENCH_C_SHA }])
 }
 
 /// Fail-closed source pins against the pinned a2-1342 bytes.

@@ -49,10 +49,38 @@ pub fn dc_vfs_dir() -> Result<PathBuf, String> {
             return Ok(p.clone());
         }
     }
-    Err(format!(
-        "staged minix_rw.c not found (tried {}); set A2_DC_VFS_DIR",
-        cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
+    // A2-2898: a standalone clone has no staged build tree. Stage the
+    // pinned Bank-59 VFS sources in-test via the tracked
+    // scripts/direct-vfs-src.sh (git archive f16211d6 + b59 patches),
+    // the same staging test-trunk-ci.sh performs before cargo test.
+    static STAGED: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    STAGED
+        .get_or_init(|| {
+            let root = crate::driver::root();
+            let dir = crate::tmp::track_path(
+                std::env::temp_dir().join("a2-ephyra-dc-vfs-src"),
+            );
+            let script = root.join("scripts/direct-vfs-src.sh");
+            let st = std::process::Command::new("bash")
+                .arg(&script)
+                .arg(&dir)
+                .output()
+                .map_err(|e| format!("spawn direct-vfs-src.sh: {e}"))?;
+            if !st.status.success() {
+                return Err(format!(
+                    "direct-vfs-src.sh failed: {}",
+                    String::from_utf8_lossy(&st.stderr)
+                ));
+            }
+            let vfs = dir.join("os/maux/vfs");
+            if vfs.join("minix_rw.c").exists() {
+                Ok(vfs)
+            } else {
+                Err("direct-vfs-src.sh produced no minix_rw.c".to_string())
+            }
+        })
+        .clone()
+        .map_err(|e| format!("{e}; staged minix_rw.c not found (tried {}); set A2_DC_VFS_DIR", cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")))
 }
 
 pub const DC_REV: &str = "ac4afe0065f5913af925b94de2dd4eadc74b34f0";

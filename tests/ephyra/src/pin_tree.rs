@@ -85,7 +85,7 @@ pub fn git_tree_for(root: &Path, files: &[PinFile]) -> Result<PathBuf, String> {
             probe.rel, probe.sha
         )
     })?;
-    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pin-{}", &probe.sha[..16])));
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pin-{}-{}", &probe.sha[..16], std::process::id())));
     if probe_ok(&dir, probe) && files.iter().all(|f| sha256_file(&dir.join(f.rel)) == f.sha) {
         return Ok(dir);
     }
@@ -108,7 +108,15 @@ pub fn git_tree_for(root: &Path, files: &[PinFile]) -> Result<PathBuf, String> {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&dst, &blob).map_err(|e| e.to_string())?;
+        if std::fs::read(&dst).unwrap_or_default() == blob {
+            continue;
+        }
+        // Publish atomically: concurrent tests/processes sharing this
+        // scratch tree must never observe a torn (truncated) file.
+        static PFN: AtomicU64 = AtomicU64::new(0);
+        let tmp = dst.with_extension(format!("tmp{}-{}", std::process::id(), PFN.fetch_add(1, Ordering::Relaxed)));
+        std::fs::write(&tmp, &blob).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
     }
     Ok(dir)
 }
@@ -179,6 +187,100 @@ pub fn resolve(env_var: &str, siblings: &[&str], files: &[PinFile]) -> Result<Pa
     resolve_with(Some(env_var), siblings, files)
 }
 
+/// Materialize each pinned file from the commit where *that file*
+/// hashes to its pin (A2-2898). Some slices pin files whose pinned
+/// bytes never co-occur in a single commit (they were pinned from a
+/// sibling worktree at its HEAD, cherry-picked piecemeal), so the
+/// single-commit `git_tree_for` cannot satisfy them. Per-file
+/// materialization keeps the same fail-closed contract: every file
+/// is `git show`n from a commit where it hashes exactly to its
+/// SHA-256 pin, and verified again before publishing. The scratch
+/// dir is keyed by the combined pin hashes.
+pub fn materialize_per_file(root: &Path, files: &[PinFile]) -> Result<PathBuf, String> {
+    if files.is_empty() {
+        return Err("pin_tree: no files".to_string());
+    }
+    let mut key_src = String::new();
+    for f in files {
+        key_src.push_str(f.sha);
+    }
+    let key = &crate::sha256::sha256_hex(key_src.as_bytes())[..16];
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pinpf-{key}-{}", std::process::id())));
+    if files.iter().all(|f| probe_ok(&dir, f)) {
+        return Ok(dir);
+    }
+    for f in files {
+        let commit = find_commit(root, f).ok_or_else(|| {
+            format!(
+                "git history has no commit where {} hashes to {}",
+                f.rel, f.sha
+            )
+        })?;
+        let blob = git(root, &["show", &format!("{commit}:{}", f.rel)])
+            .ok_or_else(|| format!("git show {commit}:{} failed", f.rel))?;
+        if crate::sha256::sha256_hex(&blob) != f.sha {
+            return Err(format!("{commit}:{} does not match its pin", f.rel));
+        }
+        let dst = dir.join(f.rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if std::fs::read(&dst).unwrap_or_default() == blob {
+            continue;
+        }
+        static GTMPN: AtomicU64 = AtomicU64::new(0);
+        let tmp = dst.with_extension(format!("tmp{}-{}", std::process::id(), GTMPN.fetch_add(1, Ordering::Relaxed)));
+        std::fs::write(&tmp, &blob).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    }
+    Ok(dir)
+}
+
+/// Per-file git fallback resolution (A2-2898): env override, then
+/// siblings, then the repo root -- each accepted only on probe-all --
+/// else per-file git materialization. Under
+/// `A2_EPHYRA_FORCE_GIT_FALLBACK` candidates are bypassed entirely.
+pub fn resolve_per_file(
+    env_var: Option<&str>,
+    siblings: &[&str],
+    files: &[PinFile],
+) -> Result<PathBuf, String> {
+    let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
+    let root = crate::driver::root();
+    if force_git_fallback() {
+        return materialize_per_file(&root, files)
+            .map_err(|e| format!("forced git-object fallback for {}; {e}", probe.rel));
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(var) = env_var {
+        if let Ok(p) = std::env::var(var) {
+            cands.push(PathBuf::from(p));
+        }
+    }
+    if let Some(parent) = root.parent() {
+        for s in siblings {
+            cands.push(parent.join(s));
+        }
+    }
+    cands.push(root.clone());
+    let mut tried = Vec::new();
+    for p in &cands {
+        if probe_all(p, files) {
+            return Ok(p.clone());
+        }
+        tried.push(p.display().to_string());
+    }
+    materialize_per_file(&root, files).map_err(|e| {
+        format!(
+            "no pinned tree for {} ({}); {}; set {}",
+            probe.rel,
+            tried.join(", "),
+            e,
+            env_var.unwrap_or("A2_*_TREE")
+        )
+    })
+}
+
 fn git_blob(repo: &Path, rev: &str, rel: &str) -> Option<Vec<u8>> {
     git(repo, &["cat-file", "-p", &format!("{rev}:{rel}")])
 }
@@ -221,7 +323,7 @@ pub fn materialize_from_git(rev: &str, files: &[PinFile]) -> Result<PathBuf, Str
         if !ok {
             continue;
         }
-        let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pin-{}", &probe.sha[..16])));
+        let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pin-{}-{}", &probe.sha[..16], std::process::id())));
         static TMPN: AtomicU64 = AtomicU64::new(0);
         for (rel, bytes) in &contents {
             let dest = dir.join(rel);
@@ -311,7 +413,8 @@ pub fn ensure_built_artifact(
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = dst.with_extension(format!("rebuild{}.tmp", std::process::id()));
+    static REBUILD_N: AtomicU64 = AtomicU64::new(0);
+    let tmp = dst.with_extension(format!("rebuild{}-{}.tmp", std::process::id(), REBUILD_N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_file(&tmp);
     let built = build(tree, &tmp);
     if let Err(e) = built {

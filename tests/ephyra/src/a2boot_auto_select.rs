@@ -34,23 +34,7 @@ const HOST_TEST_SHA: &str = "00a0ccb2d08bab383a1575cd3be5df2e39dd85197c697396e85
 /// Resolve the pinned a2-1321 tree (`$A2_BOOT_AUTO_TREE`, sibling
 /// `a2-1321`, then root) by the `main.c` pin.
 pub fn bas_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_BOOT_AUTO_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1321"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("os/maux/a2boot/main.c")).unwrap_or_default()) == MAIN_C_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned a2boot tree ({}); set A2_BOOT_AUTO_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_BOOT_AUTO_TREE"), &["a2-1321"], &[crate::pin_tree::PinFile { rel: "os/maux/a2boot/main.c", sha: MAIN_C_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/core.c", sha: CORE_C_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/core.h", sha: CORE_H_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/handoff.h", sha: HANDOFF_H_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/stage1.S", sha: STAGE1_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/a2boot.h", sha: A2BOOT_H_SHA }, crate::pin_tree::PinFile { rel: "os/maux/a2boot/host_test.c", sha: HOST_TEST_SHA }])
 }
 
 /// Fail-closed source pins against the pinned a2-1321 bytes.

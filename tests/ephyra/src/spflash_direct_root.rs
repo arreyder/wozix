@@ -40,28 +40,7 @@ const SDR_C_SHA: &str = "dc10753e39301548f74e74e0caf156fe39efc4903c207bdca31987f
 /// Resolve the pinned read-only a2-1337 tree (`$A2_SDR_TREE`, sibling
 /// `a2-1337`, then the worktree root) by the A2-1337 markers.
 pub fn sdr_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_SDR_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1337"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        let h = std::fs::read_to_string(p.join("apps/maux/spflash_core.h")).unwrap_or_default();
-        let c = std::fs::read_to_string(p.join("apps/maux/spflash.c")).unwrap_or_default();
-        if h.contains("static inline struct spflash_root spflash_resolve_root(")
-            && h.contains("static inline unsigned spflash_devset(")
-            && c.contains("return root.unit > 0 ? 0 : 1;")
-        {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned A2-1337 spflash tree ({}); set A2_SDR_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_SDR_TREE"), &["a2-1337"], &[crate::pin_tree::PinFile { rel: "apps/maux/spflash_core.h", sha: SDR_H_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/spflash.c", sha: SDR_C_SHA }])
 }
 
 /// Fail-closed source pins against the pinned a2-1337 bytes.

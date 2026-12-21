@@ -29,23 +29,7 @@ const PATCH_RELS: [&str; 2] = [
 /// Resolve the pinned A2-1304 tree (`$A2_IDLE_T1_TREE`, sibling
 /// `a2-1286` default, then root) by the `sim.c` pin.
 pub fn itr_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_IDLE_T1_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1286"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("os/maux/a2boot/test/sim.c")).unwrap_or_default()) == SIM_C_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned idle-t1 tree ({}); set A2_IDLE_T1_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_IDLE_T1_TREE"), &["a2-1286"], &[crate::pin_tree::PinFile { rel: "os/maux/a2boot/test/sim.c", sha: SIM_C_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/kernel/0036-A2-1304-idle-t1-rearm.patch", sha: PATCH_SHA }])
 }
 
 fn patch_bytes(tree: &Path) -> Vec<u8> {

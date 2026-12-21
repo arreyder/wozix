@@ -39,27 +39,12 @@ const PTG_MARKERS: [(&str, &str); 4] = [
 
 /// Resolve the pinned tree (`$A2_PTG_TREE`, the sibling `a2-1263` worktree,
 /// then this repo once the A2-1249/A2-1253 headers have merged into it).
+const PTG_PING_FMT_H_SHA: &str = "8fa69448f4900482a10688cf71c99893db38275beafc5fb7ff201107077cf09d";
+const PTG_TELNET_CLI_H_SHA: &str = "200f44389b4f4f014456702aa07ccde2cfecd9f0b772c92f926e2ed984846577";
+const PTG_PING_C_SHA: &str = "c5879d79b5d82cb887bed10b573b992ad50e235773683b07b03dee962994eab7";
+const PTG_TELNET_C_SHA: &str = "58b2d77c6aca88ac1b5c2031c96db12cb1a0bb4b7e6a0afdb8c8a10b5a8d3d08";
 pub fn ptg_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_PTG_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1263"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if ptg_markers_ok(&p) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no A2-1263 revision tree ({}); set A2_PTG_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve_per_file(Some("A2_PTG_TREE"), &["a2-1263"], &[crate::pin_tree::PinFile { rel: "apps/maux/ping_fmt.h", sha: PTG_PING_FMT_H_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/telnet_cli.h", sha: PTG_TELNET_CLI_H_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/ping.c", sha: PTG_PING_C_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/telnet.c", sha: PTG_TELNET_C_SHA }])
 }
 
 fn ptg_markers_ok(p: &Path) -> bool {

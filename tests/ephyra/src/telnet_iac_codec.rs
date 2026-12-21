@@ -49,26 +49,10 @@ const TIO_SERVER_SHA: &str = "c153b4e1971af578d5781c0c5aeefb21cfded5e825defb4bec
 
 /// Resolve the pinned tree (`$A2_TELNET_TREE`, sibling `a2-1263`,
 /// then this worktree root, which carries byte-identical headers).
+const TIO_HOST_TEST_C_SHA: &str = "9b566cbbb59466a1ee39c65cebbb3b76c0fc0ca6757b9428f39b8fcc2ae58e77";
+const TIO_TELNETD_HOST_TEST_C_SHA: &str = "9c9ce618cca57ff7b8941d38bf3acba283971f68424eed00ac5f22536b4f90b3";
 pub fn tio_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_TELNET_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1263"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if TIO_MARKERS.iter().all(|(f, needle)| {
-            std::fs::read_to_string(p.join(f)).map(|t| t.contains(needle)).unwrap_or(false)
-        }) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned telnet tree ({}); set A2_TELNET_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_TELNET_TREE"), &["a2-1263"], &[crate::pin_tree::PinFile { rel: "apps/maux/telnet_iac.h", sha: TIO_CLIENT_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/telnetd_iac.h", sha: TIO_SERVER_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/telnet_host_test.c", sha: TIO_HOST_TEST_C_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/telnetd_host_test.c", sha: TIO_TELNETD_HOST_TEST_C_SHA }])
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

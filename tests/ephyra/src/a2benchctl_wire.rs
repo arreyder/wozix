@@ -115,30 +115,7 @@ const ABW_ANCHORS: [(&str, &str); 25] = [
 
 /// Resolve the pinned tree (`$A2_ABW_TREE`, sibling `a2-1295`, then root).
 pub fn abw_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_ABW_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1295"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if ABW_MARKERS.iter().all(|(f, needle)| {
-            std::fs::read_to_string(p.join(f))
-                .map(|t| t.contains(needle))
-                .unwrap_or(false)
-        }) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no A2-1295 revision tree ({}); set A2_ABW_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve_per_file(Some("A2_ABW_TREE"), &["a2-1295"], &[crate::pin_tree::PinFile { rel: "tools/a2benchctl.py", sha: ABW_TOOL_SHA256 }, crate::pin_tree::PinFile { rel: "scripts/test-a2benchctl.py", sha: ABW_TEST_SHA256 }])
 }
 
 /// Fail-closed source pins: markers, both sha256s, and every anchor.

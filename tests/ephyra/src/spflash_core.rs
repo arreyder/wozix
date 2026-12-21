@@ -34,25 +34,7 @@ const SPF_SHA: &str = "8b9708609105db6fe8877ae621586a683ce93d434bc52d1afa1ba1fc2
 
 /// Resolve the pinned tree (`$A2_SPFLASH_TREE`, sibling `a2-1296`, then root).
 pub fn spf_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_SPFLASH_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1296"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if SPF_MARKERS.iter().all(|(f, needle)| {
-            std::fs::read_to_string(p.join(f)).map(|t| t.contains(needle)).unwrap_or(false)
-        }) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned spflash tree ({}); set A2_SPFLASH_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_SPFLASH_TREE"), &["a2-1296"], &[crate::pin_tree::PinFile { rel: "apps/maux/spflash_core.h", sha: SPF_SHA }])
 }
 
 /// Fail-closed source pins against the pinned header.

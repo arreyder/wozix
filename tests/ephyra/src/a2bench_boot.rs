@@ -133,31 +133,52 @@ const BB_ANCHORS: [(&str, &str); 24] = [
 ];
 
 /// Resolve the pinned tree (`$A2_BB_TREE`, sibling `a2-1301`, then root).
+const BB_BENCH_LD_SHA256: &str = "0caf95c6a070ddedee0cb5b18b9de7a9c23ea31740f1c8a82654f66d47c42311";
+const BB_A2PXE_H_SHA256: &str = "30da2b1683accd02f947881594aa333cc4908b98af1ba6b22c496cc451229fda";
+const BB_A2BOOT_H_SHA256: &str = "85e5b72cf44a92cc0dcca662d103a76aca8040635008478c19d4438f8eb13309";
 pub fn bb_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_BB_TREE") {
-        cands.push(PathBuf::from(p));
+    let files: &[crate::pin_tree::PinFile<'static>] = &[
+        crate::pin_tree::PinFile { rel: "os/maux/a2pxe/a2bench.h", sha: BB_A2BENCH_H_SHA256 },
+        crate::pin_tree::PinFile { rel: "os/maux/a2pxe/bench.c", sha: BB_BENCH_C_SHA256 },
+        crate::pin_tree::PinFile { rel: "os/maux/a2pxe/bench_crt.S", sha: BB_BENCH_CRT_S_SHA256 },
+        crate::pin_tree::PinFile { rel: "os/maux/a2pxe/bench.ld", sha: BB_BENCH_LD_SHA256 },
+        crate::pin_tree::PinFile { rel: "os/maux/a2pxe/a2pxe.h", sha: BB_A2PXE_H_SHA256 },
+        crate::pin_tree::PinFile { rel: "os/maux/a2boot/a2boot.h", sha: BB_A2BOOT_H_SHA256 },
+    ];
+    let tree = crate::pin_tree::resolve_per_file(Some("A2_BB_TREE"), &["a2-1301"], files)?;
+    // The resident is an untracked build artifact: rebuild it
+    // deterministically into git-materialized scratch trees (never
+    // into a real checkout) and verify the BB_RES_SHA256 pin.
+    if tree.starts_with(std::env::temp_dir()) {
+        crate::pin_tree::ensure_built_artifact(
+            &tree,
+            "build/a2pxe/a2bench.res",
+            BB_RES_SHA256,
+            bb_build_res,
+        )?;
     }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1301"));
+    Ok(tree)
+}
+
+fn bb_build_res(tree: &Path, out: &Path) -> Result<(), String> {
+    let clang = crate::driver::llvm_mos_bin()?.join("mos-common-clang");
+    let mut c = Command::new(&clang);
+    c.current_dir(tree)
+        .env("SOURCE_DATE_EPOCH", "1767225600")
+        .args([
+            "-mcpu=mos6502", "-Oz", "-ffreestanding", "-nostdlib", "-Wall", "-Wextra",
+            "-I", "os/maux/a2pxe", "-I", "os/maux/a2boot",
+            "-T", "os/maux/a2pxe/bench.ld", "-Wl,--gc-sections",
+            "-o",
+        ])
+        .arg(out)
+        .args(["os/maux/a2pxe/bench_crt.S", "os/maux/a2pxe/bench.c", "-lcrt"]);
+    let st = c.status().map_err(|e| format!("a2bench.res rebuild spawn: {e}"))?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(format!("a2bench.res rebuild failed: {st}"))
     }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if BB_MARKERS.iter().all(|(f, needle)| {
-            std::fs::read_to_string(p.join(f))
-                .map(|t| t.contains(needle))
-                .unwrap_or(false)
-        }) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no A2-1301 revision tree ({}); set A2_BB_TREE",
-        tried.join(", ")
-    ))
 }
 
 /// The a2bench build directory (`$A2_BB_BUILD_DIR`, else the tree's

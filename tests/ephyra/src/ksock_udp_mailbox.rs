@@ -30,23 +30,7 @@ const KSOCKT_SHA: &str = "9c684fdb32bdc6b92a01316779ae219c73d60b20a5d892a796c9d7
 /// Resolve the pinned a2-1321 tree (`$A2_KSOCK_TREE`, sibling
 /// `a2-1321`, then root) by the `ksock.h` pin.
 pub fn kum_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_KSOCK_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1321"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("sdk/maux/include/ksock.h")).unwrap_or_default()) == KSOCK_H_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned ksock tree ({}); set A2_KSOCK_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_KSOCK_TREE"), &["a2-1321"], &[crate::pin_tree::PinFile { rel: "sdk/maux/include/ksock.h", sha: KSOCK_H_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/drv/w5100.s", sha: W5100_S_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/drv/w5100-abi.md", sha: W5100_ABI_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/drv/sock-abi.md", sha: SOCK_ABI_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/drv/sock.inc", sha: SOCK_INC_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/test/ksockt.c", sha: KSOCKT_SHA }])
 }
 
 /// Fail-closed source pins against the pinned a2-1321 bytes.

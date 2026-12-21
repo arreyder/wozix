@@ -32,23 +32,7 @@ const MSH_MD_SHA: &str = "629c95566f2d968abfa4938511a96834357671a924563d50f39067
 /// Resolve the pinned a2-1314 tree (`$A2_MSH_TREE`, sibling
 /// `a2-1314`, then root) by the `msh.c` pin.
 pub fn mle_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_MSH_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1314"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("apps/maux/msh.c")).unwrap_or_default()) == MSH_C_SHA {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!("no pinned msh tree ({}); set A2_MSH_TREE", tried.join(", ")))
+    crate::pin_tree::resolve_per_file(Some("A2_MSH_TREE"), &["a2-1314"], &[crate::pin_tree::PinFile { rel: "apps/maux/msh.c", sha: MSH_C_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/msh_host_test.c", sha: MSH_HOST_TEST_SHA }, crate::pin_tree::PinFile { rel: "docs/msh.md", sha: MSH_MD_SHA }])
 }
 
 /// Fail-closed source pins against the pinned a2-1314 bytes.

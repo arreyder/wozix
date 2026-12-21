@@ -56,25 +56,51 @@ const UNAME_S_SHA: &str = "08bbc14843de14683d4b8af428df0892f09ed8350af64ba1e3e44
 /// `a2-1314`, then the worktree root with seeded third-party sources)
 /// by the pinned `main.c` bytes.
 pub fn acu_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_ACU_TREE") {
-        cands.push(PathBuf::from(p));
-    }
+    // `uname.s` lives in the untracked seeded maux-patched tree and
+    // in no git commit (A2-2898): a standalone clone cannot git-show
+    // it. Prefer a real checkout whose main.c AND uname.s both
+    // verify; otherwise materialize main.c per-file from git and
+    // publish the byte-exact pinned uname.s fixture (hash-verified
+    // against UNAME_S_SHA below, anchors checked by acu_pins).
     let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1314"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if crate::sha256::sha256_hex(&std::fs::read(p.join("os/maux/a2boot/main.c")).unwrap_or_default())
-            == MAIN_C_SHA
-        {
-            return Ok(p);
+    let uname_rel = "third_party/src/maux-patched/src/bin/uname.s";
+    let sha_ok = |p: &Path, rel: &str, want: &str| {
+        crate::sha256::sha256_hex(&std::fs::read(p.join(rel)).unwrap_or_default()) == want
+    };
+    if !crate::pin_tree::force_git_fallback() {
+        let mut cands: Vec<PathBuf> = Vec::new();
+        if let Ok(env_tree) = std::env::var("A2_ACU_TREE") {
+            cands.push(PathBuf::from(env_tree));
         }
-        tried.push(p.display().to_string());
+        if let Some(parent) = root.parent() {
+            cands.push(parent.join("a2-1314"));
+        }
+        cands.push(root.clone());
+        for cand in &cands {
+            if sha_ok(cand, "os/maux/a2boot/main.c", MAIN_C_SHA) && sha_ok(cand, uname_rel, UNAME_S_SHA) {
+                return Ok(cand.clone());
+            }
+        }
     }
-    Err(format!("no pinned A2-1314 a2boot tree ({}); set A2_ACU_TREE", tried.join(", ")))
+    let tree = crate::pin_tree::materialize_per_file(
+        &root,
+        &[crate::pin_tree::PinFile { rel: "os/maux/a2boot/main.c", sha: MAIN_C_SHA }],
+    )?;
+    let fixture = include_str!("a2boot_c010_uname/uname.s");
+    if crate::sha256::sha256_hex(fixture.as_bytes()) != UNAME_S_SHA {
+        return Err("pinned uname.s fixture does not match UNAME_S_SHA".to_string());
+    }
+    let dst = tree.join(uname_rel);
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if std::fs::read(&dst).unwrap_or_default() != fixture.as_bytes() {
+        static ACU_TMPN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = dst.with_extension(format!("tmp{}-{}", std::process::id(), ACU_TMPN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::write(&tmp, fixture).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+    }
+    Ok(tree)
 }
 
 /// Fail-closed source pins against the pinned bytes.
