@@ -781,6 +781,8 @@ job_command_options() {
     python3 -I -B scripts/test-cmd-options-diff-host.py
     echo "== host-scripts: shipped 65C02 /bin/{sleep,true,false} options/edges (A2-3156) =="
     python3 -I -B scripts/test-a3156-cmd-sim.py
+    echo "== host-scripts: shipped 65C02 /bin/{cal,date,time,uptime} options (A2-3130) =="
+    python3 -I -B scripts/test-a3130-cmd-sim.py
     echo "== host-scripts: shipped 65C02 mkdir/rmdir/rm/chmod options + state (A2-3020) =="
     python3 -I -B scripts/test-command-option-mkdir-rmdir-rm-chmod-65c02-host.py
     echo "== host-scripts: shipped 65C02 chmod/chown/ln/touch command options (A2-3058) =="
