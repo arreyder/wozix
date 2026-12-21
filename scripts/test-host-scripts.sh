@@ -531,6 +531,8 @@ job_tail() {
     echo "SKIP: scripts/test-workstation-tail-latency-host.py (excluded from public repo: private lab infrastructure)"
     echo "== host-scripts: workstation tail-latency concurrency regressions (A2-2470) =="
     echo "SKIP: scripts/test-workstation-tail-concurrency-host.py (excluded from public repo: private lab infrastructure)"
+    echo "== host-scripts: 0/1/2/4-user workstation concurrency & tail-latency harness (A2-2977) =="
+    python3 -I -B "$REPO_ROOT/scripts/test-workstation-concurrency-bench-host.py"
 }
 
 job_wozix_ssh() {

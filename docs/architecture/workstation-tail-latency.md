@@ -1,4 +1,4 @@
-# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390 / A2-2413 / A2-2443 / A2-2470)
+# Workstation concurrency tail-latency harness (A2-2185 / A2-2203 / A2-2208 / A2-2239 / A2-2267 / A2-2314 / A2-2340 / A2-2361 / A2-2366 / A2-2390 / A2-2413 / A2-2443 / A2-2470 / A2-2977)
 
 Status: **HOST harness/scenario design and live/mock measurement only**. No
 guest, kernel, syscall, ABI, or card bytes change; no MAME boot is required.
@@ -51,6 +51,13 @@ deterministic nearest-rank p50/p95/p99 + throughput output
 (`a2-tail-live-sample-score-v1`) and exit `0`/`1`/`2` semantics matching
 `--score-matrix`. A2-2470 adds overflow-safe/forged-input host validation
 for percentile/matrix/soak accounting and scoring CLI fail-closed edges.
+A2-2977 adds a separate host-driven 0/1/2/4-user concurrency & tail-latency
+harness (`scripts/bench-workstation-concurrency.py`, suite
+`scripts/test-workstation-concurrency-bench-host.py`) that exercises idle
+telnet/serial, concurrent typing with external host monotonic
+prompt-to-prompt timings, HTTP, and FS traversal under explicit cold/warm
+cache-state separation, with strictly separated boot-inclusive vs interval
+CPU counters, bytes/s, failure counts, and per-user fairness.
 
 This implements the `P1-WORKSTATION-CONCURRENCY-TAIL-LATENCY` measurement
 track: interactive responsiveness under concurrent HTTP requests, background
@@ -573,6 +580,62 @@ in `scripts/os-dogfood-score.py` (0 guest bytes, off `main`):
   hygiene; it is wired into `scripts/test-host-scripts.sh` and
   `scripts/test-trunk-ci.sh --host-only`.
 
+## 10. A2-2977 0/1/2/4-user concurrency & tail-latency harness
+
+`scripts/bench-workstation-concurrency.py` is a HOST-only orchestration and
+parser tool (0 guest/kernel/ABI bytes, 0 MAME/Docker/serial devices) with
+three modes:
+
+- `--mock` (default): deterministic offline matrix for users `0,1,2,4` x
+  cache states `cold,warm`, emitting byte-identical JSON through the same
+  parser/scorer as real traces. No clock, socket, thread, subprocess, or
+  filesystem I/O occurs in mock mode.
+- `--trace FILE`: validates and scores a closed
+  `a2-workstation-concurrency-trace-v1` document (one run per selected
+  cache-state/user pair). Prompt-to-prompt samples are derived only from
+  external host monotonic nanosecond timestamps (`host_monotonic_ns`);
+  guest cycle fields or non-monotonic/duplicate prompt timestamps are
+  rejected fail-closed. CPU data is one of `iotop` (raw `iotop -b` rows),
+  `snapshots` (cumulative SYS_KSTAT samples), or `host_process_cpu`.
+- `--live`: bounded real HOST driver for the selected users/cache states:
+  loopback telnet TCP + PTY serial/local-VC prompt sessions, loopback HTTP
+  GETs, and a repo-local FS fixture under
+  `build/bench-workstation-concurrency/` (never `/tmp`), cleaned on exit.
+  Host prompt-to-prompt latencies use `time.monotonic_ns()` externally.
+
+Report schema `a2-workstation-concurrency-bench-v1` records, per
+`(cache_state, users)` run, topology (one idle telnet channel, one idle
+serial channel, active typing transports) and five workloads:
+`idle_telnet`, `idle_serial`, `typing`, `http`, `fs`. Every workload reports
+window/bytes/bytes_s/failures/pass; HTTP/FS add nearest-rank p50/p95/p99/
+max/mean seconds, ops/s and (FS) entries/s; typing reports per-user
+p50/p95/p99/max/mean, bytes/s, failures and a `fairness` object
+(`max_min_p50_ratio`, `max_min_p99_ratio`, Jain latency/sample indices,
+failure users, and a `fair` verdict with `limit_ratio` 4.0). Users=0 has no
+typing sessions (`fairness.applicable=false`) but still measures idle
+telnet/serial, HTTP and FS.
+
+CPU counters are kept strictly distinct in every run:
+`cpu.boot_inclusive` (`scope="boot_inclusive"`,
+`included_in_interval_metrics=false`) carries the first `iotop -b` row or
+first cumulative snapshot; `cpu.interval` (`scope="interval"`,
+`excludes_boot_inclusive=true`) carries only row 1+ weighted values or
+snapshot last-minus-first deltas (plus host process CPU interval deltas in
+`--live`). Cold and warm runs are never pooled: each run is tagged with its
+`cache_state`, top-level `cache_state_separation` records
+`separated=true, pooled=false`, and `by_cache_state` keeps separate
+per-state summaries. CLI exits `0` PASS, `1` valid measurement with
+failures/fairness regressions, `2` usage/malformed/incomplete trace error.
+
+`scripts/test-workstation-concurrency-bench-host.py` wires deterministic
+host tests for nearest-rank percentiles, strict JSON/duplicate/NaN/depth/
+size rejection, the full mock matrix, exact external host prompt timing,
+`iotop` boot-row vs interval-row parsing, snapshot delta separation,
+failure/fairness/CLI fail-closed edges, cold/warm matrix validation, a
+bounded live 0/1/4-user cold/warm smoke (repo-local scratch cleanup, zero
+`/tmp` scratch), and docs/wiring/AST hygiene. It is wired into
+`scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
+
 ## Proven / Tested / Trusted / Out of Scope
 
 - **Proven (HOST):** deterministic 60 Hz tick model and scenario/contract
@@ -617,7 +680,16 @@ in `scripts/os-dogfood-score.py` (0 guest bytes, off `main`):
   rejection, peak-0 rejection, expected_counts/concurrency/pass invariants
   for matrix and soak windows, explicit-default scoring option rejection,
   deep-JSON clean failure handling, and latency-verdict huge-value FAIL
-  handling without changing guest or contract semantics.
+  handling without changing guest or contract semantics. A2-2977 adds a
+  separate HOST-only 0/1/2/4-user x cold/warm orchestration/parser harness
+  (`scripts/bench-workstation-concurrency.py`,
+  `a2-workstation-concurrency-bench-v1`): idle telnet/serial, concurrent
+  typing with external host monotonic prompt-to-prompt p50/p95/p99 per
+  user, HTTP, FS traversal, bytes/s, failure counts, fairness, explicit
+  cold/warm separation, and strictly separated boot-inclusive vs interval
+  CPU counters; deterministic `--mock`, closed `--trace` parser, and
+  bounded `--live` loopback TCP/PTY/HTTP/repo-FS host driver, wired into
+  `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -664,6 +736,12 @@ in `scripts/os-dogfood-score.py` (0 guest bytes, off `main`):
   counts/concurrency/total/pass windows, ceiling boundaries, drift ratio
   overflow, clean CLI deep-nesting/tiny-wall/huge-finite-sample handling,
   os-dogfood latency-verdict overflow FAIL, and wiring/doc/AST hygiene.
+  A2-2977 tests cover exact mock matrix/cold-warm separation, external host
+  prompt-to-prompt derivation and rejection of guest/malformed clocks,
+  `iotop` boot-row vs interval-row and cumulative snapshot boot-vs-interval
+  CPU separation, failure/fairness/bytes-s accounting, JSON/CLI fail-closed
+  edges, bounded live 0/1/4-user cold/warm loopback/PTY/HTTP/FS runs with
+  repo-local scratch cleanup, and host-scripts/trunk/doc/AST hygiene.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
@@ -677,7 +755,15 @@ in `scripts/os-dogfood-score.py` (0 guest bytes, off `main`):
   windows remain bounded host measurements, not guest timing, and `--mock`
   values are synthetic deterministic fixtures, not measurements. A2-2413
   profile thresholds are host-only structural guards derived from the
-  deterministic mock fixture, not guest/MAME timing.
+  deterministic mock fixture, not guest/MAME timing. A2-2977 `--mock` is a
+  synthetic deterministic fixture; `--trace` only proves its closed input
+  schema/parser/scoring and fail-closed rules, and no external EMU trace was
+  captured by the HOST task; `--live` measures host loopback TCP/PTY/HTTP/FS
+  and host process CPU, not Apple II guest timing or guest CPU. Prompt
+  locations are external host monotonic prompt boundaries, not guest cycle
+  counts; a real EMU/MAME adapter must supply `host_monotonic_ns` and real
+  `iotop`/KSTAT snapshots. The harness does not modify A2-2179/A2-2195/A2-2193
+  contracts or ratchets.
 - **Out of Scope:** booting MAME or ROCK in this HOST task; physical
   hardware/serial/network measurements; guest/kernel/ABI changes or
   builds; changing A2-2179's `scripts/os-dogfood-score.py` or
