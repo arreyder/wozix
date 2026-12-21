@@ -96,6 +96,18 @@ def check(path):
     need("CARGO_HOME" in trunk, "trunk-ci: Cargo cache missing")
     need("A2_CI_ARTIFACT_DIR" in trunk and "/cache/ci-artifacts" in trunk,
          "trunk-ci: A2_CI_ARTIFACT_DIR=/cache/ci-artifacts missing")
+    # A2-2804: bwrap in maux-dev-e2e* needs privileged trunk-ci (never
+    # weaken ccsvc); ROCK git show needs wildcard safe.directory.
+    need(re.search(r"^\s*privileged:\s*true\s*$", trunk, re.M) is not None,
+         "trunk-ci: privileged: true missing (A2-2804 bwrap)")
+    need("safe.directory /cache/maux.git" in trunk,
+         "trunk-ci: safe.directory /cache/maux.git missing")
+    need("safe.directory '*'" in trunk or 'safe.directory "*"' in trunk,
+         "trunk-ci: safe.directory '*' missing (A2-2804 dubious-ownership)")
+    for other, block in blocks.items():
+        if other != "trunk-ci":
+            need("privileged:" not in block,
+                 "%s: privileged must stay trunk-ci-only (A2-2804)" % other)
     runner = (Path(path).parent / "scripts/test-trunk-ci.sh").read_text()
     for script in ("check-banked-kernel-abi.py", "check-lc-map.py",
                    "check-bank1-map.py", "check-tool-stack.py",
