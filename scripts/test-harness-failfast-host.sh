@@ -314,5 +314,218 @@ out=$( ( . scripts/lib/stage-preflight.sh; CCACHE_DISABLE=; CCACHE_DIR="$TMP/a2-
 [ -d "$ROOT/build/tmp" ]; note $? "stage_preflight_env ensures build/tmp"
 chmod 700 "$TMP/a2-1584-ro-cache"
 
+echo "== A2-2969: --until prefix vs multi-field output sentinel guard =="
+# A2-2963: --until PTYCONTRACT matched the first fields of the later
+# `^PTYCONTRACT (\d+)/(\d+) (PASS|FAIL) END$` line, so the stop marker
+# fired early.  A trailing sentinel (" END", "ZZDONE") is required when
+# the marker prefixes a multi-field regex parsed later in the same script.
+if out=$(python3 -I -B - "$ROOT" <<'PYEOF'
+import ast
+import glob
+import os
+import re
+import sys
+
+PARSE_FUNCS = {"match", "search", "fullmatch", "compile", "finditer",
+               "findall", "sub", "subn", "split"}
+
+
+def resolve_strings(node, consts):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, ast.Name):
+        return set(consts.get(node.id, ()))
+    return set()
+
+
+def leading_literal(pattern):
+    p = pattern
+    changed = True
+    while changed:
+        changed = False
+        m = re.match(r"\(\?[aiLmsux]+\)", p)
+        if m:
+            p = p[m.end():]
+            changed = True
+            continue
+        if p.startswith("(?:"):
+            p = p[3:]
+            changed = True
+            continue
+        if p.startswith("^"):
+            p = p[1:]
+            changed = True
+            continue
+        if p.startswith(r"\A"):
+            p = p[2:]
+            changed = True
+            continue
+    out = []
+    i = 0
+    while i < len(p):
+        ch = p[i]
+        if ch == "\\":
+            if i + 1 < len(p) and p[i + 1] in r".^$*+?()[]{}|\\":
+                out.append(p[i + 1])
+                i += 2
+                continue
+            break
+        if ch in ".^$*+?{}[]|()":
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def field_count(pattern):
+    n = 0
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < len(pattern):
+                if pattern[i + 1] in "dDwWsS":
+                    n += 1
+                i += 2
+                continue
+            break
+        if ch == "[":
+            j = i + 1
+            if j < len(pattern) and pattern[j] == "^":
+                j += 1
+            if j < len(pattern) and pattern[j] == "]":
+                j += 1
+            while j < len(pattern) and pattern[j] != "]":
+                if pattern[j] == "\\":
+                    j += 2
+                else:
+                    j += 1
+            n += 1
+            i = j + 1 if j < len(pattern) else len(pattern)
+            continue
+        if ch == "(":
+            n += 1
+        i += 1
+    return n
+
+
+def scan(source, label):
+    try:
+        tree = ast.parse(source, filename=label)
+    except SyntaxError as e:
+        return ["%s: cannot parse: %s" % (label, e)]
+    consts = {}
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)):
+            consts.setdefault(node.targets[0].id, set()).add(node.value.value)
+    marker_nodes = []
+    sequences = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            sequences.append(node.elts)
+        elif isinstance(node, ast.Call):
+            sequences.append(node.args)
+            for kw in node.keywords:
+                if kw.arg == "--until":
+                    for val in resolve_strings(kw.value, consts):
+                        marker_nodes.append((kw.value.lineno, val))
+    for elts in sequences:
+        for i, elt in enumerate(elts[:-1]):
+            if isinstance(elt, ast.Constant) and elt.value == "--until":
+                val = elts[i + 1]
+                for text in resolve_strings(val, consts):
+                    marker_nodes.append((getattr(val, "lineno", elt.lineno), text))
+            elif isinstance(elt, ast.Constant) and isinstance(elt.value, str) \
+                    and elt.value.startswith("--until="):
+                marker_nodes.append((elt.lineno, elt.value.split("=", 1)[1]))
+    regexes = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if not (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name)
+                and f.value.id == "re" and f.attr in PARSE_FUNCS):
+            continue
+        pat_nodes = []
+        if node.args:
+            pat_nodes.append(node.args[0])
+        for kw in node.keywords:
+            if kw.arg == "pattern":
+                pat_nodes.append(kw.value)
+        for pat_node in pat_nodes:
+            for pattern in resolve_strings(pat_node, consts):
+                if field_count(pattern) >= 2:
+                    regexes.append((node.lineno, pattern,
+                                    leading_literal(pattern)))
+    problems = []
+    for mline, marker in marker_nodes:
+        if not marker or marker.strip() in {"END", "ZZDONE"}:
+            continue
+        for rline, pattern, lead in regexes:
+            if rline > mline and lead and lead.startswith(marker):
+                problems.append(
+                    "%s:%d --until %r prefixes multi-field regex %r "
+                    "parsed later at line %d" % (label, mline, marker,
+                                                 pattern, rline))
+    return problems
+
+
+self_bad = '''
+import re
+cmd = ["sim", "--until", "PTYCONTRACT"]
+out = "PTYCONTRACT 8/8 PASS END"
+m = re.match(r"^PTYCONTRACT (\\d+)/(\\d+) (PASS|FAIL) END$", out)
+'''
+self_bad_var = '''
+import re
+MARKER = "PTYCONTRACT"
+cmd = ["sim", "--until", MARKER]
+m = re.match(r"^PTYCONTRACT (\\d+)/(\\d+) (PASS|FAIL) END$", out)
+'''
+self_good = '''
+import re
+cmd = ["sim", "--until", " END"]
+m = re.match(r"^PTYCONTRACT (\\d+)/(\\d+) (PASS|FAIL) END$", out)
+'''
+self_zz = '''
+import re
+cmd = ["sim", "--until", "ZZDONE"]
+m = re.match(r"^STEP (\\d+)/(\\d+) DONE ZZDONE$", out)
+'''
+for name, src, want in (("prefix literal", self_bad, True),
+                        ("prefix variable", self_bad_var, True),
+                        ("trailing END", self_good, False),
+                        ("ZZDONE sentinel", self_zz, False)):
+    got = bool(scan(src, name))
+    if got != want:
+        print("self-test failed for %s: got=%s want=%s" % (name, got, want))
+        sys.exit(1)
+
+root = sys.argv[1]
+files = sorted(glob.glob(os.path.join(root, "scripts", "check-*.py")))
+if not files:
+    print("no scripts/check-*.py files found")
+    sys.exit(1)
+violations = []
+for path in files:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        violations += scan(f.read(), os.path.relpath(path, root))
+if violations:
+    print("FAIL %d --until prefix collision(s): %s" %
+          (len(violations), "; ".join(violations)))
+    sys.exit(1)
+print("self-test 4/4; scanned %d check scripts; 0 --until prefix collisions"
+      % len(files))
+PYEOF
+); then
+    note ok "A2-2969 --until guard: $out"
+else
+    rc=$?
+    note x "A2-2969 --until guard failed (rc=$rc): $out"
+fi
+
 echo "harness-failfast-host: PASS=$PASS FAIL=$FAIL elapsed=${START:+}$(ms)ms"
 [ "$FAIL" = 0 ] && [ "$PASS" -ge 10 ]

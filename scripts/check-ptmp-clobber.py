@@ -729,14 +729,31 @@ PRC_DFLT_FDS
     # must be flagged, 8a9948d5 shape (with 0045) must be clean.
     if (BASE / 'src/kernel').is_dir():
         try:
-            files = load_sources(BASE, PATCH_DIR, skip_patches=(
-                '0045-A2-1521-pty-inc-preserve-ptmp.patch',))
-            routines, _ = all_routines(files)
+            # Apply the full series, then reverse 0045's procfd2 hunk for
+            # the no-0045 control.  Skipping 0045 in load_sources shifts
+            # later procfd2 hunks (e.g. A2-2518's tail call) by 8 lines
+            # and fails on line offset rather than the clobber.
+            files = load_sources(BASE, PATCH_DIR)
+            patch45 = PATCH_DIR / '0045-A2-1521-pty-inc-preserve-ptmp.patch'
+            target = 'src/kernel/procfd2.s'
+            rev = []
+            for start, body in parse_hunks(patch45.read_text(), target):
+                rbody = []
+                for ln in body:
+                    if ln.startswith('+'):
+                        rbody.append('-' + ln[1:])
+                    elif ln.startswith('-'):
+                        rbody.append('+' + ln[1:])
+                    else:
+                        rbody.append(ln)
+                rev.append((start, rbody))
+            no45 = dict(files)
+            no45[target] = apply_hunks(no45[target], rev)
+            routines, _ = all_routines(no45)
             f = analyse(routines)
             hit = any(x['routine'] in ('PRC_DFLT_FDS', 'FRK_DUP_FDS')
                       and x['cell'] == 'P_TMP2' for x in f)
             case('real 535678eb series (no 0045) is flagged', hit, repr(f))
-            files = load_sources(BASE, PATCH_DIR)
             routines, _ = all_routines(files)
             f = analyse(routines)
             case('real 8a9948d5 series (with 0045) is clean', not f, repr(f))
