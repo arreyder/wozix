@@ -25,6 +25,14 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # already set them (explicit env still wins, as with GOFLAGS elsewhere).
 export GOCACHE="${GOCACHE:-$REPO_ROOT/build/gocache}"
 export GOPATH="${GOPATH:-$REPO_ROOT/build/gopath}"
+export PATH="$REPO_ROOT/tools:/usr/sbin:/sbin:$PATH"
+# A2-3084: resolve host tools from this checkout, not a developer path.
+if [ -x "$REPO_ROOT/tools/a2emu65" ]; then
+    export A2EMU65="${A2EMU65:-$REPO_ROOT/tools/a2emu65}"
+fi
+if [ -d "$REPO_ROOT/tools/vendor/vrEmu6502/src" ]; then
+    export A2_VRCPU="${A2_VRCPU:-$REPO_ROOT/tools/vendor/vrEmu6502/src}"
+fi
 # Worktrees nested in the hg-managed repos root confuse Go's VCS stamping
 # (go build fails with "multiple VCS detected"); the tools built here need
 # no stamping, so default it off (explicit GOFLAGS still wins).
@@ -328,7 +336,9 @@ else
     fi
 fi
 echo "== host-scripts: ProDOS-free workstation card (A2-882) =="
-bash scripts/test-direct-workstation.sh
+# A2-3084: independent card stages run in parallel workdirs (A2_WS_JOBS,
+# default 4); the runner builds the image and harness once up front.
+bash scripts/test-direct-workstation.sh --parallel "${A2_WS_JOBS:-4}"
 echo "== host-scripts: msh TAB and size (A2-882) =="
 bash scripts/test-msh.sh
 echo "== host-scripts: msh scripting matrix (A2-1000) =="

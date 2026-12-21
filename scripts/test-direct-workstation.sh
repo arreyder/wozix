@@ -8,12 +8,16 @@
 # the card and the harness first when they are missing), and --continue
 # runs every stage and prints a PASS/FAIL table before exiting non-zero if
 # any failed.
+# A2-3084: --parallel [N] builds the image + harness once, then runs the
+# independent read-only card stages in N isolated workdirs (default 4 or
+# A2_WS_JOBS) and prints the same PASS/FAIL table. slot5 waits for
+# microdrivers (its nsc-only.hdv fixture).
 set -euo pipefail
 ulimit -c 0  # RLIMIT_CORE=0 (A2-2322): no core dumps from mandatory host gates
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 VR="${A2_VRCPU:-$ROOT/tools/vendor/vrEmu6502/src}"
-W="$ROOT/build/workstation-test"
+W="${A2_WS_WORKDIR:-$ROOT/build/workstation-test}"
 
 STAGES="image sim boot ssc ksock httpd clients netraw ppp microdrivers slot5 cbank poll banks"
 
@@ -38,11 +42,12 @@ stage_desc() {
 }
 
 usage() {
-    echo "usage: $0 [--list-stages | --stage NAME | --continue]" >&2
+    echo "usage: $0 [--list-stages | --stage NAME | --continue | --parallel [N]]" >&2
 }
 
 mode=all
 stage=
+jobs=""
 case "${1:-}" in
     --list-stages)
         [ $# -eq 1 ] || { usage; exit 2; }
@@ -59,6 +64,18 @@ case "${1:-}" in
     --continue)
         [ $# -eq 1 ] || { usage; exit 2; }
         mode=continue ;;
+    --parallel)
+        jobs=${A2_WS_JOBS:-4}
+        case "$#" in
+            1) ;;
+            2)
+                case "$2" in
+                    ''|*[!0-9]*|0) echo "test-direct-workstation: --parallel N must be a positive integer" >&2; usage; exit 2 ;;
+                    *) jobs=$2 ;;
+                esac ;;
+            *) usage; exit 2 ;;
+        esac
+        mode=parallel ;;
     --help|-h)
         usage; exit 0 ;;
     '')
@@ -293,6 +310,90 @@ if [ "$mode" = stage ]; then
     prepare_stage "$stage"
     "stage_$stage"
     echo "test-direct-workstation: stage $stage PASS"
+    exit 0
+fi
+
+if [ "$mode" = parallel ]; then
+    echo "== workstation parallel: image + sim (jobs=$jobs) =="
+    stage_image
+    stage_sim
+    PAR="$W/parallel"
+    rm -rf "$PAR"
+    mkdir -p "$PAR/logs" "$PAR/status"
+    # Some stage checkers resolve a2minix as <workdir>.parent/tools/a2minix;
+    # the isolated stage dirs live under $W, so expose build/tools there once.
+    ln -s "$ROOT/build/tools" "$W/tools"
+
+    run_stage_bg() {
+        local s=$1 d="$W/stage-$1"
+        rm -rf "$d"
+        mkdir -p "$d"
+        cp "$W/ws.hdv" "$d/ws.hdv"
+        ln -s "$W/sim" "$d/sim"
+        ln -s "$W/sp.bin" "$d/sp.bin"
+        ln -s "$W/cols40.hdv" "$d/cols40.hdv"
+        if A2_WS_WORKDIR="$d" bash "$0" --stage "$s" >"$PAR/logs/$s.log" 2>&1; then
+            printf 'PASS\n' > "$PAR/status/$s"
+        else
+            printf 'FAIL\n' > "$PAR/status/$s"
+        fi
+    }
+
+    # Longest stages first; slot5 is serialized after microdrivers because
+    # it consumes the nsc-only.hdv fixture produced there.
+    active=0
+    for s in netraw clients httpd boot ssc microdrivers ksock ppp cbank poll banks; do
+        while [ "$active" -ge "$jobs" ]; do
+            wait -n || true
+            active=$((active - 1))
+        done
+        run_stage_bg "$s" &
+        active=$((active + 1))
+    done
+    wait || true
+
+    d="$W/stage-slot5"
+    rm -rf "$d"
+    mkdir -p "$d"
+    cp "$W/ws.hdv" "$d/ws.hdv"
+    ln -s "$W/sim" "$d/sim"
+    ln -s "$W/sp.bin" "$d/sp.bin"
+    ln -s "$W/cols40.hdv" "$d/cols40.hdv"
+    if [ -f "$W/stage-microdrivers/nsc-only.hdv" ]; then
+        cp "$W/stage-microdrivers/nsc-only.hdv" "$d/nsc-only.hdv"
+        if A2_WS_WORKDIR="$d" bash "$0" --stage slot5 >"$PAR/logs/slot5.log" 2>&1; then
+            printf 'PASS\n' > "$PAR/status/slot5"
+        else
+            printf 'FAIL\n' > "$PAR/status/slot5"
+        fi
+    else
+        echo "slot5 missing nsc-only.hdv (microdrivers failed)" > "$PAR/logs/slot5.log"
+        printf 'FAIL\n' > "$PAR/status/slot5"
+    fi
+
+    echo "================ test-direct-workstation stage summary ================"
+    failed=0; n_failed=0
+    for s in $STAGES; do
+        if [ "$s" = image ] || [ "$s" = sim ]; then
+            printf '%-14s %s\n' "$s" PASS
+            continue
+        fi
+        st=FAIL
+        [ -f "$PAR/status/$s" ] && st=$(cat "$PAR/status/$s")
+        printf '%-14s %s\n' "$s" "$st"
+        if [ "$st" = PASS ]; then
+            rm -rf "$W/stage-$s"
+        else
+            failed=1; n_failed=$((n_failed + 1))
+            echo "---- $s log tail ----" >&2
+            tail -40 "$PAR/logs/$s.log" >&2 || true
+        fi
+    done
+    if [ "$failed" != 0 ]; then
+        echo "test-direct-workstation: FAIL ($n_failed stage(s) failed; logs under $PAR/logs)"
+        exit 1
+    fi
+    echo "test-direct-workstation: PASS"
     exit 0
 fi
 

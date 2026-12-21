@@ -71,20 +71,88 @@ stage_preflight_env() {
     return 0
 }
 
+# stage_preflight_try_link_toolchain DST SRC -- link SRC to DST when DST is
+# still absent and SRC is a directory. No-op otherwise.
+stage_preflight_try_link_toolchain() {
+    [ -n "${2:-}" ] || return 0
+    if [ ! -e "$1" ] && [ -d "$2" ]; then
+        mkdir -p "$(dirname "$1")"
+        ln -sfn "$2" "$1"
+    fi
+    return 0
+}
+
+# stage_preflight_find_lab_root ROOT -- print the first provisioned lab
+# checkout that carries third_party/src/maux. A2-3084: no developer-specific
+# hardcoded path; prefer explicit A2_LAB_INTEG, the checkout itself, sibling
+# wozix beside the worktree, the git common-dir checkout and its
+# sibling wozix, then /opt/wozix.
+stage_preflight_find_lab_root() {
+    _spl_root=${1:?stage_preflight_find_lab_root: ROOT required}
+    _spl_cands=""
+    [ -n "${A2_LAB_INTEG:-}" ] && _spl_cands="$A2_LAB_INTEG
+"
+    _spl_cands="${_spl_cands}$_spl_root
+$(dirname "$_spl_root")/wozix
+$(dirname "$(dirname "$_spl_root")")/wozix
+"
+    _spl_common=$(git -C "$_spl_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+    if [ -n "$_spl_common" ]; then
+        _spl_main=$(dirname "$_spl_common")
+        _spl_cands="${_spl_cands}$_spl_main
+$(dirname "$_spl_main")/wozix
+"
+    fi
+    _spl_cands="${_spl_cands}/opt/wozix
+"
+    # Prefer a tree with both maux and maux-patched; fall back to one with either.
+    _spl_pass=0
+    while [ "$_spl_pass" -lt 2 ]; do
+        _spl_c=""
+        while IFS= read -r _spl_c; do
+            [ -n "$_spl_c" ] || continue
+            if [ "$_spl_pass" = 0 ]; then
+                [ -d "$_spl_c/third_party/src/maux" ] && [ -d "$_spl_c/third_party/src/maux-patched" ] || continue
+            else
+                [ -d "$_spl_c/third_party/src/maux" ] || [ -d "$_spl_c/third_party/src/maux-patched" ] || continue
+            fi
+            printf '%s\n' "$_spl_c"; return 0
+        done <<EOF
+$_spl_cands
+EOF
+        _spl_pass=$((_spl_pass + 1))
+    done
+    return 1
+}
+
 # stage_preflight_link_toolchain ROOT [TOOLCHAINS]
 #   A detached scratch worktree has no toolchains/.install (it is gitignored),
 #   so a build there fails with "ca65: No such file or directory". Link the
-#   canonical install in if the link is missing. Idempotent.
+#   provisioned install in if the link is missing. A2-3084: resolve portable
+#   candidates (A2_TOOLCHAINS_SRC, sibling wozix, git main checkout,
+#   /opt) instead of a developer-specific default. Idempotent.
 stage_preflight_link_toolchain() {
     _sp_root=${1:?stage-preflight: repo root required}
-    _sp_src=${2:-~/wozix/toolchains/.install}
     _sp_dst="$_sp_root/toolchains/.install"
-    if [ ! -e "$_sp_dst" ] && [ -d "$_sp_src" ]; then
-        mkdir -p "$_sp_root/toolchains"
-        ln -sfn "$_sp_src" "$_sp_dst"
+    if [ ! -e "$_sp_dst" ]; then
+        if [ -n "${2:-}" ]; then
+            stage_preflight_try_link_toolchain "$_sp_dst" "$2"
+        else
+            stage_preflight_try_link_toolchain "$_sp_dst" "${A2_TOOLCHAINS_SRC:-}"
+            stage_preflight_try_link_toolchain "$_sp_dst" "$(dirname "$_sp_root")/wozix/toolchains/.install"
+            stage_preflight_try_link_toolchain "$_sp_dst" "$(dirname "$(dirname "$_sp_root")")/wozix/toolchains/.install"
+            _sp_common=$(git -C "$_sp_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+            if [ -n "$_sp_common" ]; then
+                _sp_main=$(dirname "$_sp_common")
+                stage_preflight_try_link_toolchain "$_sp_dst" "$_sp_main/toolchains/.install"
+                stage_preflight_try_link_toolchain "$_sp_dst" "$(dirname "$_sp_main")/wozix/toolchains/.install"
+            fi
+            stage_preflight_try_link_toolchain "$_sp_dst" /opt/apple2-toolchains/.install
+            stage_preflight_try_link_toolchain "$_sp_dst" /opt/wozix/toolchains/.install
+        fi
     fi
     [ -d "$_sp_dst" ] || {
-        echo "stage-preflight: no toolchain at $_sp_dst and none to link from $_sp_src" >&2
+        echo "stage-preflight: no toolchain at $_sp_dst and none to link from (set A2_TOOLCHAINS_SRC or seed toolchains/.install)" >&2
         return 1
     }
     return 0
@@ -221,17 +289,26 @@ stage_preflight_direct_image_hint() {
 
 # stage_preflight_seed_maux_tree ROOT [SRCROOT] -- A2-1572: seed
 # third_party/src/{maux,maux-patched} under ROOT from SRCROOT (default:
-# the canonical wozix checkout) WITHOUT copying .git metadata,
-# so no dangling .git/worktrees pointers into the source tree survive.
-# Idempotent: an existing non-empty destination tree is left untouched.
-# Returns non-zero when neither source tree exists.
+# the nearest provisioned lab checkout via stage_preflight_find_lab_root)
+# WITHOUT copying .git metadata, so no dangling .git/worktrees pointers
+# into the source tree survive. Idempotent: an existing non-empty
+# destination tree is left untouched. Returns non-zero when neither source
+# tree exists.
 # Mode --git (A2-1573): seed via a real clone + worktree inside ROOT so
 # image-build consumers (rev-parse/clone/am) work and no .git pointer
 # references SRCROOT; tar mode stays for source-only consumers.
 stage_preflight_seed_maux_tree() {
     _sp_root=${1:?stage_preflight_seed_maux_tree: ROOT required}
-    _sp_src=${2:-~/wozix}
+    if [ -n "${2:-}" ]; then
+        _sp_src=$2
+    else
+        _sp_src=$(stage_preflight_find_lab_root "$_sp_root") || _sp_src=""
+    fi
     _sp_mode=${3:-tar}
+    [ -n "$_sp_src" ] || {
+        echo "stage-preflight: no provisioned lab checkout to seed maux from (set A2_LAB_INTEG or pass SRCROOT)" >&2
+        return 1
+    }
     _sp_seeded=0
     if [ "$_sp_mode" = "--git" ]; then
         # Real-repo mode for image-build consumers (git rev-parse/clone/am):

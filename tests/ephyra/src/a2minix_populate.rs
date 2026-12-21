@@ -72,13 +72,7 @@ pub fn a2minix_bin() -> Result<PathBuf, String> {
     let bin = dir.join("a2minix");
     if !bin.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let go = std::env::var("A2_GO").unwrap_or_else(|_| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".local/bin/go"))
-                .filter(|p| p.exists())
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "go".to_string())
-        });
+        let go = std::env::var("A2_GO").unwrap_or_else(|_| "go".to_string());
         let st = std::process::Command::new(go)
             .arg("build")
             .arg("-o")
@@ -224,13 +218,7 @@ fn build_exe(mode: AmnMut) -> Result<PathBuf, String> {
     let patched = patch_source(&text, mode)?;
     std::fs::write(&pop, patched).map_err(|e| format!("write populate.go: {e}"))?;
     let exe = dir.join("a2minix");
-    let go = std::env::var("A2_GO").unwrap_or_else(|_| {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".local/bin/go"))
-            .filter(|p| p.exists())
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "go".to_string())
-    });
+    let go = std::env::var("A2_GO").unwrap_or_else(|_| "go".to_string());
     let st = Command::new(&go)
         .args(["build", "-o"])
         .arg(&exe)

@@ -3,6 +3,10 @@
 # Changing a pin: update here, run `make bootstrap && make test`, record the
 # reason in docs/decisions/ if the bump is not routine.
 
+# Go -- host Go toolchain pinned by go.mod (`go 1.27.0`, exact patch).
+# check-trunk-ci-preflight.sh fails when the effective toolchain differs.
+GO_VERSION=1.27.0
+
 # cc65 -- https://github.com/cc65/cc65 (zlib). V2.19 (2020) is the last tag;
 # master is actively maintained, so we pin a master commit.
 CC65_REPO=https://github.com/cc65/cc65.git

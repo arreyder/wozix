@@ -415,16 +415,7 @@ pub fn base_image() -> Result<PathBuf, String> {
 }
 
 fn go_bin() -> String {
-    if let Ok(p) = std::env::var("A2_GO") {
-        return p;
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let p = PathBuf::from(home).join(".local/bin/go");
-        if p.exists() {
-            return p.display().to_string();
-        }
-    }
-    "go".to_string()
+    std::env::var("A2_GO").unwrap_or_else(|_| "go".to_string())
 }
 
 fn build_base() -> Result<PathBuf, String> {

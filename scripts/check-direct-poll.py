@@ -61,8 +61,8 @@ verdict('pipes, console, ttya0', screen(r.stdout.decode('latin1')))
 
 
 # ---- connections through the gateway -----------------------------------------
-go = shutil.which('go') or os.path.expanduser('~/.local/bin/go')
-if not os.path.exists(go):
+go = shutil.which(os.environ.get('A2_GO', 'go'))
+if not go or not os.path.exists(go):
     print('check-direct-poll: PASS (sockets SKIPPED: no go to build scripts/pollgw)')
     sys.exit(0)
 gw_bin = os.path.join(W, 'pollgw')
