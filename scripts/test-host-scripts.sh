@@ -410,4 +410,9 @@ echo "== host-scripts: ci CI parity gate (A2-3194) =="
 echo "SKIP: scripts/ci-parity-check.sh (excluded from public repo: private lab infrastructure)"
 echo "== host-scripts: shipped basename/dirname/pwd/id command contracts (A2-3061) =="
 python3 -I -B scripts/test-a3061-cmd-sim.py
+echo "== host-scripts: shipped 65C02 comm/join/expand/tr sim suite (A2-3095) =="
+# Real /bin/{comm,join,expand,tr} binaries from the workstation card under
+# the deterministic vrEmu6502 $FF00 shim; cardless checkouts run the tracked
+# structural/wiring stage and report that the binary stage needs the card.
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3095-cmd-sim.py"
 echo "host-scripts: ALL PASS"
