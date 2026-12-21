@@ -6,13 +6,17 @@
  *   ksockt nodev      without a chip: opening says ENODEV
  *   ksockt nosys      with only a CoGS: its driver answers ENOSYS
  *   ksockt free       all four chip sockets can be opened (nothing was left behind)
- *   ksockt kill CMD.. run CMD, kill it after 3 s, then "free" (A2-989)
+ *   ksockt kill CMD.. spawn CMD directly, kill it after 3 s, then "free" (A2-989/A2-3085)
  *   ksockt mark N     a cycle mark, around a command a script times (A2-992)
  *   ksockt rx|tx N    move N bytes through a socket, between two cycle marks
- *   ksockt brx|btx N  the same through a broker process and a pipe */
+ *   ksockt brx|btx N  the same through a broker process and a pipe
+ *   ksockt stress N   N spawn/kill/connect/disconnect cycles against baselines (A2-3085)
+ *   ksockt hold       open all four chip sockets, write "R" on fd 1, then sleep (stress)
+ *   ksockt wait       write "R" on fd 1 while holding inherited fds, then sleep (stress) */
 #include <errno.h>
 #include <fcntl.h>
 #include <ksock.h>
+#include <kstat.h>
 #include <maux.h>
 #include <poll.h>
 #include <signal.h>
@@ -530,6 +534,130 @@ static void t_wedge(void)
     four_free("sockets free after the spawns");
 }
 
+/* A2-3085: spawn/kill/connect/disconnect stress.  A child writes "R" on the
+ * pipe dup'd onto fd 1 once its sockets or inherited descriptors are in
+ * place, so the parent kills it at a known point instead of racing a sleep.
+ * Every cycle must restore all four chip sockets, all fds 3-7, the kernel
+ * OFT/pipe counters and the bank pool to the post-warmup baseline. */
+static pid_t spawn_holder(const char *mode, int passfd, const char *label)
+{
+    unsigned char acts[7];
+    char *argv[4], got = 0;
+    int p[2], status = 0;
+    pid_t pid;
+
+    if (pipe(p) < 0) {
+        ok(0, label);
+        return -1;
+    }
+    acts[0] = MAUX_FDACT_DUP;
+    acts[1] = 1;
+    acts[2] = (unsigned char)p[1];
+    if (passfd >= 0) {
+        acts[3] = MAUX_FDACT_DUP;
+        acts[4] = 3;
+        acts[5] = (unsigned char)passfd;
+        acts[6] = MAUX_FDACT_END;
+    } else {
+        acts[3] = MAUX_FDACT_END;
+    }
+    argv[0] = "ksockt";
+    argv[1] = (char *)mode;
+    argv[2] = 0;
+    pid = maux_spawn("/bin/ksockt", argv, acts, 0);
+    close(p[1]);
+    if (pid > 0) {
+        if (read(p[0], &got, 1) == 1 && got == 'R') {
+            close(p[0]);
+            ok(1, label);
+            return pid;
+        }
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        pid = -1;
+    }
+    close(p[0]);
+    ok(0, label);
+    return pid;
+}
+
+static void t_stress(unsigned rounds)
+{
+    struct maux_kstat_sys base, ks;
+    struct maux_kstat_mask bm, mm;
+    int fd[4], have_kstat, have_mask, status;
+    unsigned i, j;
+    pid_t pid;
+
+    /* Warm the spawn cache once so the baseline includes its retained bank. */
+    pid = spawn_holder("hold", -1, "stress warmup ready");
+    if (pid > 0) {
+        ok(kill(pid, SIGKILL) == 0, "stress warmup kill");
+        ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+           WTERMSIG(status) == SIGKILL, "stress warmup reaped");
+    }
+    four_free("sockets free after stress warmup");
+    have_kstat = maux_kstat_sys(&base) == 0;
+    have_mask = maux_kstat_mask(&bm) == 0;
+    ok(have_kstat, "kstat baseline");
+
+    for (i = 0; i < rounds; ++i) {
+        /* connect/disconnect all four chip sockets in this process */
+        for (j = 0; j < 4; ++j)
+            fd[j] = connected(7);
+        ok(fd[0] >= 3 && fd[1] >= 3 && fd[2] >= 3 && fd[3] >= 3,
+           "stress connect four");
+        for (j = 0; j < 4; ++j)
+            if (fd[j] >= 3)
+                close(fd[j]);
+        four_free("sockets free after connect/disconnect");
+
+        /* a child holding all four sockets, killed and reaped by the parent */
+        pid = spawn_holder("hold", -1, "stress hold ready");
+        if (pid > 0) {
+            ok(kill(pid, SIGKILL) == 0, "stress kill holder");
+            ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+               WTERMSIG(status) == SIGKILL, "stress holder reaped");
+        }
+        four_free("sockets free after killed holder");
+
+        /* the child inherits a copy of a connected socket and is killed:
+         * its OFT reference goes, the parent's socket must keep working */
+        fd[0] = connected(7);
+        ok(fd[0] >= 3, "stress parent socket");
+        if (fd[0] >= 3) {
+            pid = spawn_holder("wait", fd[0], "stress wait ready");
+            if (pid > 0) {
+                ok(kill(pid, SIGKILL) == 0, "stress kill waiter");
+                ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+                   WTERMSIG(status) == SIGKILL, "stress waiter reaped");
+                ok(ksock_status(fd[0]) & KSOCK_CONN,
+                   "parent socket survives child kill");
+                ok(write(fd[0], "z", 1) == 1 && read(fd[0], buf, 1) == 1 &&
+                   buf[0] == 'z', "parent socket still works");
+            }
+            close(fd[0]);
+        }
+        four_free("sockets free after inherited copy");
+
+        for (j = 3; j < 8; ++j) {
+            errno = 0;
+            ok(fcntl((int)j, F_GETFL) == -1 && errno == EBADF,
+               "descriptor baseline");
+        }
+        if (have_kstat) {
+            ok(maux_kstat_sys(&ks) == 0, "kstat after cycle");
+            ok(ks.oft_used == base.oft_used, "OFT baseline");
+            ok(ks.pipes_used == base.pipes_used, "pipe baseline");
+            ok(ks.banks_free == base.banks_free, "free bank baseline");
+            ok(ks.banks_lazy == base.banks_lazy, "lazy bank baseline");
+        }
+        if (have_mask)
+            ok(maux_kstat_mask(&mm) == 0 && mm.count == bm.count,
+               "live process baseline");
+    }
+}
+
 static void bulk_irq_test(void)
 {
     /* Divisor zero, 8N1. The simulator injects one byte already in flight
@@ -607,17 +735,37 @@ int main(int argc, char **argv)
         return 0;
     } else if (!strcmp(what, "free")) {
         four_free("sockets free");
+    } else if (!strcmp(what, "stress")) {
+        t_stress(n ? n : 4);
+    } else if (!strcmp(what, "hold")) {
+        int i;
+        for (i = 0; i < 4; ++i)
+            if (connected(7) < 0)
+                return 1;
+        maux_set_binary(1, 1);
+        write(1, "R", 1);
+        for (;;)
+            sleep(10);
+    } else if (!strcmp(what, "wait")) {
+        maux_set_binary(1, 1);
+        write(1, "R", 1);
+        for (;;)
+            sleep(10);
     } else if (!strcmp(what, "kill") && argc > 2) {
         int status = 0;
-        pid_t pid = fork();
-        if (pid == 0) {
-            execv(argv[2], argv + 2);
-            _exit(127);
+        /* A2-3085: maux has no exec; execv() spawns a grandchild, waits for it
+         * and exits, so a SIGKILL of a fork+execv child killed only the waiting
+         * stub and left the program adopted by init holding its socket.  Spawn
+         * the command directly and kill its real pid. */
+        pid_t pid = maux_spawn(argv[2], argv + 2, 0, 0);
+        ok(pid > 0, "spawn");
+        if (pid > 0) {
+            sleep(3);
+            ok(kill(pid, SIGKILL) == 0, "kill");
+            ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+               WTERMSIG(status) == SIGKILL, "killed");
+            four_free("sockets free after the kill");
         }
-        sleep(3);
-        ok(kill(pid, SIGKILL) == 0, "kill");
-        ok(waitpid(pid, &status, 0) == pid && status != 0 && status != (127 << 8), "killed");
-        four_free("sockets free after the kill");
     } else if (!strcmp(what, "nodev")) {
         ok(tcp(7) == -1 && errno == ENODEV, "no chip");
         ok(ksock_listen(80) == -1 && errno == ENODEV, "no chip, no listener");

@@ -283,9 +283,20 @@ def main():
         print(f'httpd on chip sockets: {"ok" if not FAILED else "FAIL"}')
 
         before = len(FAILED)
-        out = card.run('ksockt kill /bin/httpd -p 80 --direct', W5100)
-        check('KSOCKT 3/3' in screen(out), 'killed server gives its sockets back', screen(out))
+        out = card.run('ksockt kill /bin/httpd -p 80 --direct\n' * 3, W5100)
+        text = screen(out)
+        check(text.count('KSOCKT 4/4') == 3 and 'FAIL' not in text and
+              text.count('httpd listening on 80 (chip sockets)') == 3,
+              'killed server gives its sockets back (3 cycles)', text)
         print(f'httpd killed: {"ok" if len(FAILED) == before else "FAIL"}')
+
+        before = len(FAILED)
+        out = card.run('ksockt stress 4\necho STRESS=$?', W5100)
+        text = screen(out)
+        result = re.search(r'KSOCKT (\d+)/(\d+)', text)
+        check('STRESS=0' in text and 'FAIL' not in text and result and
+              result[1] == result[2], 'spawn/kill/connect/disconnect stress', text)
+        print(f'httpd spawn/kill stress: {"ok" if len(FAILED) == before else "FAIL"}')
 
         before = len(FAILED)
         for chip, number in (([], 19), (['--cogs', '5'], 38)):
