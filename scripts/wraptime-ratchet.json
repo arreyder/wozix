@@ -1,0 +1,38 @@
+{
+  "schema": "a2-wraptime-ratchet-v1",
+  "metric": "external_prompt_to_prompt_s",
+  "metric_semantics": "independent host monotonic time.monotonic_ns() from the clean shell prompt event before time -p true to the next clean prompt event; includes msh dispatch, /bin/time wrapper/startup, /bin/true spawn, formatting and prompt output; cold is the first command in a fresh session, warm is a subsequent command in the same fresh session after one leading warmup command is excluded; host wall time includes shared-host scheduling, so baselines are rounded from 5-round medians and gated with 25% tolerance",
+  "paired_metric": "external_prompt_to_prompt_cycles",
+  "paired_metric_semantics": "paired deterministic sim.c CPU cycle counter delta between the same two clean prompt events at the fixed prompt boundary; A/B pairs are identical sample-for-sample (warm sequence 1120000, 1175000, 1165000, 1190000 cycles; median 1170000; cold 2430000)",
+  "retained_metric": "internal_command_time_s",
+  "retained_metric_semantics": "guest /bin/time -p true POSIX real (kernel 60 Hz tick delta; command-only, excludes msh dispatch, /bin/time wrapper startup/formatting and prompt output); retained A2-2926 internal metric",
+  "candidate_variant": "B",
+  "cold": {
+    "external_host_s": {
+      "baseline": 0.09,
+      "tolerance_pct": 25.0,
+      "ceiling": 0.12
+    },
+    "paired_cycles": {
+      "baseline": 2430000,
+      "tolerance_pct": 10.0,
+      "ceiling": 2673000
+    }
+  },
+  "warm": {
+    "external_host_s": {
+      "baseline": 0.05,
+      "tolerance_pct": 25.0,
+      "ceiling": 0.07
+    },
+    "paired_cycles": {
+      "baseline": 1170000,
+      "tolerance_pct": 10.0,
+      "ceiling": 1287000
+    }
+  },
+  "qualified_by": "A2-2976",
+  "recorded_utc": "2026-12-21T06:30:00Z",
+  "recorded_base_sha": "9579f201a56041c49862f81f6ef5ed38095a5482",
+  "evidence": "[internal-coordination]"
+}

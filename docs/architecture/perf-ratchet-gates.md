@@ -184,7 +184,10 @@ Every shipped contract now carries `recorded_sha`/`recorded_utc`: the
 main-ancestry qualification commit that recorded that baseline value
 (per `qualified_by`: A2-1949 `56a4fd0a` for the A2-1928/A2-1949 dogfood
 group and `du /bin`, A2-2092 `3714239d` for `ls -al /`, A2-2139
-`1195bd28` for `ls -a /`/`ls -l /`, A2-1945 `f045500c` for `wraptime`,
+`1195bd28` for `ls -a /`/`ls -l /`, A2-1945 `f045500c` for the original
+`wraptime` row (A2-2976 explicitly rebaselined that legacy row as the
+internal command-only metric and moved its provenance to A2-2926
+`d745ad0a`; see below),
 A2-2179 `e7401571` for the `len=600` ROCK anchors, A2-2343 `d6167e76`
 for the remaining ROCK anchors; timestamps are those commits' UTC
 committer times). The stamps are provenance of the recorded baseline,
@@ -319,3 +322,56 @@ qualified baseline (110.5 s; ratchets only move down from it) and ceiling
 must stay below 130 s. The scorer self-test, `test-perf-ratchet-host.py`,
 and ROCK `perf_slice` each carry a known-bad re-derived-130 s case. No
 shipped contract values changed; 0 guest bytes.
+
+## A2-2976: explicit wraptime metrics and benchmark integrity
+
+The legacy `dogfood:wraptime` contract name is kept because the dogfood
+scoreboard binds W15 `wraptime` to `dogfood:wraptime`, but its metric is now
+explicit: `internal_command_time_s` is the guest `/bin/time -p true` POSIX
+`real` value (kernel 60 Hz tick delta, command-only; excludes msh dispatch,
+wrapper startup/formatting and prompt output).  The A2-2926 qualification
+measured 0.51 s; the rebaselined contract is objective 0.40 s, baseline
+0.51 s, 10% tolerance, ceiling 0.57 s, with `metric` and `metric_semantics`
+fields and explicit source provenance.  The scoreboard latency rows expose
+both fields.
+
+The 0.55 s `wraptime` ratchet was not an external prompt-to-prompt timer: it
+gated only that internal command-only value.  A2-2976 adds a separate,
+explicit ratchet (`scripts/wraptime-ratchet.json`) measured by
+`scripts/bench-wraptime-integrity.py` on the full-system sim.c harness
+(HOST, 0 MAME boots):
+
+- `external_prompt_to_prompt_s` -- independent host monotonic
+  `time.monotonic_ns()` from one clean shell prompt event to the next after
+  `time -p true`; includes shell dispatch, `/bin/time` wrapper startup,
+  `/bin/true` spawn, output formatting and prompt rendering.
+- `external_prompt_to_prompt_cycles` -- paired deterministic sim.c CPU cycle
+  delta between the same fixed prompt-to-prompt boundary.
+- `internal_command_time_s` -- retained A2-2926 command-only metric, stored
+  per raw sample alongside the external metrics.
+
+The harness enforces identical base-card fixture, sim binary, SP ROM,
+arguments (`time -p true`), console sink and session construction; A/B
+runs alternate order (`A,B` / `B,A`) per round; cold (exactly one command
+in a fresh session) and warm (one fresh session with one leading warmup
+command excluded, then up to four measured sequential commands) are
+separate series; every raw host-ns/cycle/internal sample and raw sim
+output is preserved in the JSON report.  `sim.c` gained default-off
+`--bench-prompt`, `--bench-on-prompt` and `--bench-prompts` options for
+clean prompt-boundary events (exact clean bottom-row prompt transition).
+`scripts/test-wraptime-benchmark-host.py` exercises the timing/ratchet
+logic with a fake sim (0 boots) and is wired into both host gates.
+
+The A2-2976 qualification (5 alternating A/B rounds, 10 cold and 40 warm
+samples, candidate B, base card `d8fe1e93...`, current main `/bin/time`
+`ee446d97...`) measured an unloaded-host cold median 0.04964 s / 2430000
+cycles / internal 0.38 s and warm median 0.02354 s / 1170000 cycles /
+internal 0.11 s.  A different run while other lab builds saturated the
+shared host measured 0.08178 s / 0.04274 s host medians (cycles and
+internal unchanged) and correctly tripped the initial tighter ceiling;
+the external host clock includes shared-host scheduling by definition. The
+shipped ratchet therefore uses conservative rounded baselines cold 0.09 s
+(25% tolerance, ceiling 0.12 s) and warm 0.05 s (ceiling 0.07 s), while the
+deterministic pair baselines stay 2430000 cycles (10%, ceiling 2673000)
+and 1170000 cycles (10%, ceiling 1287000); paired A/B cycles are identical
+sample-for-sample.

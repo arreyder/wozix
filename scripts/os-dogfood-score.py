@@ -126,6 +126,12 @@ P2_SH_CHECKS = {'sh-for', 'sh-if', 'sh-arith', 'sh-var', 'sh-quote'}
 # in scripts/perf-contracts.json and is validated at load time.  Contracts
 # gate the guest `time -p real` (true command latency); the window is the
 # EMU diagnostic.  W15 prices the harness wrapper (A2-1945 F2).
+# A2-2976: the legacy W15 `wraptime` contract name is explicitly documented as
+# the retained A2-2926 internal command-only `time -p true` metric
+# (internal_command_time_s, 60 Hz tick delta, excludes shell/wrapper/formatting).
+# Independent host monotonic external prompt-to-prompt timing and paired
+# deterministic cycles are measured by scripts/bench-wraptime-integrity.py and
+# ratcheted by scripts/wraptime-ratchet.json (see perf-contracts.json fields).
 # A2-2139 adds W13/W14 interactive `ls -a /` and `ls -l /` objectives.
 # A2-1949/A2-2179: W4 `du /bin` now uses the qualified A2-1949 saved-card
 # baseline 110.5 s with bounded 10% tolerance (derived ceiling 121.55 s),
@@ -2341,8 +2347,14 @@ def main():
             detail += ' xfail=%s recorded_real=%ss recorded_emu=%ss' % (
                 ceiling_hook['issue'], ceiling_hook['recorded_real_s'],
                 ceiling_hook['recorded_emu_s'])
+        metric = contract.get('metric') or (
+            'internal_command_time_s' if label == 'wraptime'
+            else 'guest_time_p_real')
+        metric_semantics = contract.get('metric_semantics') or (
+            'guest time -p real')
         lat_rows.append({
             'window': i, 'label': label, 'contract_name': contract['name'],
+            'metric': metric, 'metric_semantics': metric_semantics,
             'rc': rc, 'cycles': cycles, 'wall_s': wall,
             'objective_s': contract['objective'],
             'baseline_s': contract['baseline'],
@@ -2400,6 +2412,10 @@ def main():
             lines.append('  wraps = W15 window - W15 real (the harness wrapper);'
                          ' est_cmd = wall_s - wraps (independent estimate)' if wrapper is not None
                          else '  wraps = n/a (W15 calibration absent)')
+            lines.append('  W15 metric: internal_command_time_s (retained A2-2926 '
+                         'command-only time -p real; excludes prompt/wrapper); '
+                         'external host monotonic prompt-to-prompt and paired '
+                         'cycles: scripts/wraptime-ratchet.json')
         for _, name, st, detail in rows:
             if st != 'PASS':
                 lines.append('  %-5s %s %s' % (st, name, detail))
