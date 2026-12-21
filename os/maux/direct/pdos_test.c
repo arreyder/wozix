@@ -460,6 +460,8 @@ static void check_perms(void)
     CHECK(create("/pub/d/x", 0x04, 0, 1) == 0, "perm: create d/x");
     CHECK(owner_is("/pub/f", 0, 0), "perm: root owns what root creates");
     CHECK(setattr("/pub/f", 7, 0640, 1000, 100) == 0, "perm: chown+chmod f");
+    CHECK(gfi_n(12, "/pub/f") == 0 && g16(PARMS + 18) == 0100640,
+          "perm: GFI of 12 reports the real mode S_IFREG|0640");
     CHECK(setattr("/pub/g", 7, 0604, 1000, 100) == 0, "perm: chown+chmod g");
     CHECK(setattr("/pub/shared", 1, 0777, 0, 0) == 0, "perm: shared 0777");
     CHECK(setattr("/pub/d", 7, 0700, 1000, 100) == 0, "perm: d 0700 alice");
@@ -1270,8 +1272,15 @@ int main(int argc, char **argv)
               mainm[PARMS + 17] == 0xFF && mainm[PARMS + 18] == 0xA5,
               "GFI of 11: the same first 11 bytes, EOF 100 at +14, $FF at +17");
     }
-    CHECK(gfi_n(12, "/tmp/new") == 0x04 && gfi_n(9, "/tmp/new") == 0x04,
-          "GFI of 9 or 12: bad count");
+    /* A2-2800: 12 parameters add the real Minix mode at +18..+19 after the
+     * same EOF; nothing past +19 is written; 9 and 13 are refused. */
+    CHECK(gfi_n(12, "/tmp/new") == 0 && g16(PARMS + 8) == 1 &&
+          mainm[PARMS + 14] == 100 && !mainm[PARMS + 15] && !mainm[PARMS + 16] &&
+          mainm[PARMS + 17] == 0xFF && g16(PARMS + 18) == 0100644 &&
+          mainm[PARMS + 20] == 0xA5,
+          "GFI of 12: EOF 100, $FF, S_IFREG|0644 at +18, +20 untouched");
+    CHECK(gfi_n(9, "/tmp/new") == 0x04 && gfi_n(13, "/tmp/new") == 0x04,
+          "GFI of 9 or 13: bad count");
     CHECK(gfi_n(11, "/tmp/nope") == 0x46 && mainm[PARMS + 17] == 0,
           "GFI of 11, no file: nothing written");
 

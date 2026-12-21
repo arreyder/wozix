@@ -14,8 +14,14 @@
  * (its create date is always the mod date).  The list stays the 18 bytes
  * of ProDOS's 10.  Any other answer (an older kernel, which reads only
  * the count's path; tmpfs; "/dev"; ProDOS) is the ordinary 10 fields, and
- * a file then takes the OPEN + GET_EOF + CLOSE path. */
-static unsigned char gfi[18];
+ * a file then takes the OPEN + GET_EOF + CLOSE path.
+ *
+ * A2-2800: 12 parameters ask the direct kernel for the real Minix mode
+ * (pdos.c do_get_info) in +18..+19, after the same EOF at +14..+16 and
+ * $FF at +17; the ProDOS fields stay byte-identical.  When the answer has
+ * no $FF at +17 (tmpfs, "/dev", an older kernel, ProDOS) the mode stays
+ * fill()'s access-byte synthesis. */
+static unsigned char gfi[20];
 
 static void fill(struct stat *st, unsigned char access, unsigned char type,
                  unsigned char storage)
@@ -48,7 +54,7 @@ int stat(const char *path, struct stat *st)
     memset(st, 0, sizeof *st);
     if ((e = maux_mkpath(maux_path, path)) != 0)
         return maux_fail(e);
-    gfi[0] = 11;
+    gfi[0] = 12;
     gfi[1] = (unsigned char)(unsigned)maux_path;
     gfi[2] = (unsigned)maux_path >> 8;
     if ((e = maux_syscall(MLI_GETINFO, gfi)) != 0)
@@ -57,8 +63,13 @@ int stat(const char *path, struct stat *st)
     st->st_auxtype = gfi[5] | (gfi[6] << 8);
     st->st_blocks = gfi[8] | (gfi[9] << 8);
     st->st_mtime = st->st_atime = maux_prodos_time(gfi[10] | (gfi[11] << 8), gfi[12] | (gfi[13] << 8));
-    st->st_ctime = gfi[17] == 0xFF ? st->st_mtime     /* the EOF is there */
-        : maux_prodos_time(gfi[14] | (gfi[15] << 8), gfi[16] | (gfi[17] << 8));
+    if (gfi[17] == 0xFF) {          /* the EOF is there */
+        st->st_ctime = st->st_mtime;
+        st->st_mode = (mode_t)(gfi[18] | ((unsigned)gfi[19] << 8));  /* A2-2800 */
+    } else {
+        st->st_ctime = maux_prodos_time(gfi[14] | (gfi[15] << 8),
+                                        gfi[16] | (gfi[17] << 8));
+    }
     if (gfi[7] == 0x0F)             /* volume: st_size stays 0 */
         return 0;
     if (gfi[7] == 0x0D) {           /* subdirectory (A2-2119) */

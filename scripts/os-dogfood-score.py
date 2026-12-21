@@ -1228,6 +1228,8 @@ def legacy_self_test(T):
     sys_msh = (Path(__file__).resolve().parent / 'os-dogfood-sys.msh').read_text()
     for needle in ('du -s tarin', 'du -a tarin'):
         ck(needle in sys_msh, 'A2-2249 option coverage: sys.msh runs %r' % needle)
+    ck('settime 2026-06-15 12:00:00' in sys_msh,
+       'A2-2800: sys.msh pins the clock before date (no RTC on target)')
     # A2-2448: A2-2440 dogfood option-gap contract, including tools2.msh.
     script_dir = Path(__file__).resolve().parent
     for script_name, needles in DOGFOOD_OPTION_COVERAGE.items():
@@ -1271,7 +1273,7 @@ def fixture_self_test(root):
         'p2-strings.out': ('hello', 'other', 'p2 strings hello'),
         'p2-sortr.out': ('c b a', 'a b c', 'p2 sort -r c,b,a'),
         'p2-sortn.out': ('2 10 10', '10 10 2', 'p2 sort -n 2,10,10'),
-        'p2-sortu.out': ('2 10', '2 10 10', 'p2 sort -u 2,10'),
+        'p2-sortu.out': ('10 2', '10 2 10', 'p2 sort -u 2,10'),
         'p2-wcw.out': ('3', '2', 'p2 wc -w == 3'),
         'p2-grepi.out': ("it's quoted", 'nothing', 'p2 grep -i quoted'),
         'p2-grepv.out': ('1 3', '1 2 3', 'p2 grep -v keeps 1,3'),
@@ -1283,8 +1285,8 @@ def fixture_self_test(root):
         'p2-lsan.out': ('. .. sub', 'sub', 'p2 ls -an has dots'),
         'p2-dus.out': ('4\ttarin', '4\ttarin\n4\ttarin', 'p2 du -s one tarin line'),
         'p2-dua.out': ('4\ttarin/a.txt', '4\ttarin', 'p2 du -a lists tarin/a.txt'),
-        'p2-wcl.out': ('3', '2', 'p2 wc -l == 3'),
-        'p2-wcc.out': ('6', '5', 'p2 wc -c == 6'),
+        'p2-wcl.out': ('3 p2-for.out', '2 p2-for.out', 'p2 wc -l == 3'),
+        'p2-wcc.out': ('6 p2-for.out', '5 p2-for.out', 'p2 wc -c == 6'),
         'p2-rgrepi.out': ("it's quoted", 'nothing', 'p2 rgrep -i quoted'),
         'p2-rgrepv.out': ('1\n3', '1\n2\n3', 'p2 rgrep -v keeps 1,3'),
         'p2-rgrepn.out': ("1:it's quoted", "it's quoted", 'p2 rgrep -n quoted'),
@@ -2152,8 +2154,11 @@ def main():
     # the flag changed the output).
     s.add(2, 'p2 sort -r c,b,a', (read(os.path.join(ex, 'p2-sortr.out')) or '').split() == ['c', 'b', 'a'])
     s.add(2, 'p2 sort -n 2,10,10', (read(os.path.join(ex, 'p2-sortn.out')) or '').split() == ['2', '10', '10'])
-    s.add(2, 'p2 sort -u 2,10', (read(os.path.join(ex, 'p2-sortu.out')) or '').split() == ['2', '10'])
-    wcw = re.findall(r'\d+', read(os.path.join(ex, 'p2-wcw.out')) or '')
+    # A2-2800: sort -u is lexical (GNU): 10 before 2; -n -u would be 2,10.
+    s.add(2, 'p2 sort -u 2,10', (read(os.path.join(ex, 'p2-sortu.out')) or '').split() == ['10', '2'])
+    # A2-2800: wc prints "<count> <name>"; the file name must not be read as
+    # a second count (p2-for.out contains a digit).
+    wcw = (read(os.path.join(ex, 'p2-wcw.out')) or '').split()[:1]
     s.add(2, 'p2 wc -w == 3', wcw == ['3'], repr(wcw))
     s.add(2, 'p2 grep -i quoted', 'quoted' in (read(os.path.join(ex, 'p2-grepi.out')) or ''))
     s.add(2, 'p2 grep -v keeps 1,3', (read(os.path.join(ex, 'p2-grepv.out')) or '').split() == ['1', '3'])
@@ -2163,16 +2168,20 @@ def main():
     s.add(2, 'p2 ls -C lists sub', 'sub' in (read(os.path.join(ex, 'p2-lsC.out')) or '').split())
     s.add(2, 'p2 ls -d nest', (read(os.path.join(ex, 'p2-lsd.out')) or '').strip() == 'nest')
     s.add(2, 'p2 ls -R finds moved.txt', 'moved.txt' in (read(os.path.join(ex, 'p2-lsR.out')) or ''))
-    s.add(2, 'p2 ls -an has dots', '.' in (read(os.path.join(ex, 'p2-lsan.out')) or '').split())
+    # A2-2800: POSIX ls -a shows both . and .. (lsx synthesizes them when the
+    # directory stream, as on the direct kernel, does not yield them).
+    lsan = (read(os.path.join(ex, 'p2-lsan.out')) or '').split()
+    s.add(2, 'p2 ls -an has dots', '.' in lsan and '..' in lsan)
     dus = [ln for ln in (read(os.path.join(ex, 'p2-dus.out')) or '').splitlines() if ln.strip()]
     s.add(2, 'p2 du -s one tarin line', len(dus) == 1 and 'tarin' in dus[0], repr(dus[:2]))
     s.add(2, 'p2 du -a lists tarin/a.txt', 'tarin/a.txt' in (read(os.path.join(ex, 'p2-dua.out')) or ''))
     # A2-2380: backfill content asserts for pre-A2-2249 forms that were
     # rc-only (A2-2367 cross-cutting finding 1).  rc alone cannot prove
     # the flag/operand produced the right bytes.
-    wcl = re.findall(r'\d+', read(os.path.join(ex, 'p2-wcl.out')) or '')
+    # A2-2800: first token only (GNU wc's count before the file name).
+    wcl = (read(os.path.join(ex, 'p2-wcl.out')) or '').split()[:1]
     s.add(2, 'p2 wc -l == 3', wcl == ['3'], repr(wcl))
-    wcc = re.findall(r'\d+', read(os.path.join(ex, 'p2-wcc.out')) or '')
+    wcc = (read(os.path.join(ex, 'p2-wcc.out')) or '').split()[:1]
     s.add(2, 'p2 wc -c == 6', wcc == ['6'], repr(wcc))
     s.add(2, 'p2 grep quoted', 'quoted' in (read(os.path.join(ex, 'p2-grep.out')) or ''))
     grepc = (read(os.path.join(ex, 'p2-grepc.out')) or '').strip()

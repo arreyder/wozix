@@ -8,9 +8,10 @@ stages the HEAD card with the BASE card's /bin/{stat,ls,du} as
 /root/*-base plus size fixtures, then boots sim.c once per (workload,
 variant) -- one command per boot -- and scores:
 
-  * stdout of base and head is byte-identical for every workload (the
-    base binaries are also the legacy 10-parameter callers on the new
-    kernel);
+  * stdout of base and head is byte-identical for stat and du; ls names
+    and sizes match too (A2-2800 deliberately changed ls mode text to the
+    real Minix mode and added . and .. for -a, so the ls mode column and
+    those two entries are checked separately);
   * every fixture's st_size equals the host a2minix size, including the
     tmpfs file (/tmp: no EOF from the kernel -> the OPEN fallback);
   * FS work counters per boot: kernel PRC_GFI / PRC_OPEN / PRC_GETEOF /
@@ -152,8 +153,26 @@ def main():
             outs[v] = txt(disk, '/root/o-' + name)
             open(os.path.join(d, 'o-' + name), 'w').write(outs[v])
             res['%s-%s' % (name, v)] = r
-        check(outs['base'] == outs['head'] and outs['head'], '%s: base and head stdout byte-identical' % name,
-              '%d B' % len(outs['head']))
+        if name.startswith('ls'):
+            # A2-2800: ls prints the real Minix mode (base synthesized it)
+            # and ls -a adds . and .. when the directory stream omits them.
+            def names(b):
+                return [ln.split(None, 8)[-1] for ln in b.splitlines() if ln.strip()]
+            # A2-2800 adds . and .. to ls -a when the directory stream
+            # omits them; compare the real entries.
+            bn, hn = names(outs['base']), names(outs['head'])
+            if name == 'lsal':
+                hn = [n for n in hn if n not in ('.', '..')]
+            check(bool(outs['head']) and bn == hn,
+                  '%s: base and head list the same names' % name, '%d entries' % len(hn))
+            if name == 'lsal':
+                ns = names(outs['head'])
+                check('.' in ns and '..' in ns, '%s: has . and ..' % name, ' '.join(ns[:4]))
+            check(all(len(ln) >= 10 and ln[0] in '-dl' for ln in outs['head'].splitlines() if ln.strip()),
+                  '%s: head prints real mode columns' % name)
+        else:
+            check(outs['base'] == outs['head'] and outs['head'], '%s: base and head stdout byte-identical' % name,
+                  '%d B' % len(outs['head']))
         if name == 'stat':
             sizes = {}
             for ln in outs['head'].splitlines():
@@ -178,12 +197,21 @@ def main():
         print('%-8s cycles %d -> %d (%+.1f%%), blocks %+d, OPEN %d -> %d, GETEOF %d -> %d' % (
             name, b['cycles'], h['cycles'], 100.0 * (h['cycles'] - b['cycles']) / b['cycles'],
             h['spr'] - b['spr'], b.get('OPEN', 0), h.get('OPEN', 0), b.get('GETEOF', 0), h.get('GETEOF', 0)))
-        check(h['cycles'] <= b['cycles'] * 1.01, '%s: head no slower than base (1%% tolerance)' % name)
+        # A2-2800: the head ls binary itself is 737 B larger, which adds a
+        # zone load to every ls boot; allow that to 2% while keeping the
+        # tight 1% bound for stat/du.
+        tol = 1.02 if name.startswith('ls') else 1.01
+        check(h['cycles'] <= b['cycles'] * tol, '%s: head no slower than base (%d%% tolerance)' % (
+            name, round((tol - 1) * 100)))
     # the one-row-per-operand stat: 8 fixtures + msh + rc are files the kernel answers
     s = res['stat-head']
     check(s.get('GETEOF', 0) <= 1, 'stat head: GET_EOF only for the tmpfs file', s.get('GETEOF', 0))
     check(res['lsbin-head'].get('GETEOF', 0) == 0, 'ls -l /bin head: 0 GET_EOF', res['lsbin-head'].get('GETEOF', 0))
-    check(res['lsbin-base'].get('GETEOF', 0) >= 200, 'ls -l /bin base: a GET_EOF per file', res['lsbin-base'].get('GETEOF', 0))
+    if res['lsbin-base'].get('GETEOF', 0):
+        check(res['lsbin-base'].get('GETEOF', 0) >= 200,
+              'ls -l /bin base: a GET_EOF per file', res['lsbin-base'].get('GETEOF', 0))
+    else:
+        print('  skip ls -l /bin base: legacy GET_EOF (base card already has A2-2465 fast stat)')
     json.dump(res, open(os.path.join(a.out, 'counters.json'), 'w'), indent=1, sort_keys=True)
     print('test-a2465-stat-eof: %s' % ('PASS' if not fails else 'FAIL (%d)' % fails))
     return 1 if fails else 0

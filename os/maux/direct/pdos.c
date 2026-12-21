@@ -996,8 +996,9 @@ static uint8_t do_get_info(void)
         return e;
     if (run && node.mode & 04000)
         note_suid();
-    /* every one of the 15 result bytes is written below; arg[0] is still
-     * the parameter count until the access byte goes in, last */
+    /* every one of the 15 result bytes (17 for a 12-parameter call, A2-2800)
+     * is written below; arg[0] is still the parameter count until the access
+     * byte goes in, last */
     arg[1] = type_of(&node);
     wr16(arg + 2, node.gid);
     arg[4] = storage_of(&node);
@@ -1005,16 +1006,17 @@ static uint8_t do_get_info(void)
     to_prodos(node.mtime, arg + 7);
     {
         /* +14..+17, the create date and time: the mod date again -- or,
-         * A2-2465, for a list of 11 parameters (the kernel's PRC_GFI
-         * passes the caller's 10 or 11, patch 0050), the 3-byte EOF and
-         * $FF, an hour no ProDOS time has.  Nothing is lost (create is
-         * always mod here), and the SDK's stat() needs no OPEN + GET_EOF
-         * + CLOSE.  ProDOS's own 10 are answered byte for byte as before.
-         * A file's size is below 16 MiB, so its top byte is 0 again after. */
+         * A2-2465, for a list of 11 or 12 parameters (the kernel's PRC_GFI
+         * passes the caller's 10 or 11, patch 0050; the direct path sees
+         * 12), the 3-byte EOF and $FF, an hour no ProDOS time has.  Nothing
+         * is lost (create is always mod here), and the SDK's stat() needs
+         * no OPEN + GET_EOF + CLOSE.  ProDOS's own 10 are answered byte for
+         * byte as before.  A file's size is below 16 MiB, so its top byte
+         * is 0 again after. */
         uint8_t *top = (uint8_t *)&node.size + 3;
         const uint8_t *src = arg + 7;
 
-        if (arg[0] & 1) {
+        if (arg[0] > 10) {
             *top = 0xFF;
             src = (const uint8_t *)&node.size;
         }
@@ -1033,8 +1035,17 @@ static uint8_t do_get_info(void)
         wr16(arg + 2, (uint16_t)(total * 2));
         wr16(arg + 5, (uint16_t)((total - (uint16_t)s.free_blocks) * 2));
     }
-    arg[0] = access_of(&node);
-    return reply(3, arg, 15);
+    /* A2-2800: the real Minix mode sits just past the 15-byte ProDOS reply.
+     * Stage it unconditionally: a 15-byte reply never copies arg[15..16],
+     * so only the length decision needs the count branch. */
+    arg[15] = (uint8_t)node.mode;
+    arg[16] = (uint8_t)(node.mode >> 8);
+    {
+        uint8_t n = arg[0] > 11 ? 17 : 15;
+
+        arg[0] = access_of(&node);
+        return reply(3, arg, n);
+    }
 }
 
 /* ON_LINE: the one volume, 16 bytes per record. */
@@ -1417,8 +1428,9 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
     i = (uint8_t)(cmd - 0xC0);
     if (pd_cin(arg, parms, plens[i]))
         return E_PARAM;
-    if (arg[0] != pcounts[i] && (cmd != 0xC4 || arg[0] != 11))
-        return E_PCOUNT;    /* A2-2465: GET_FILE_INFO may also ask for the EOF */
+    if (arg[0] != pcounts[i] &&
+        (cmd != 0xC4 || (arg[0] != 11 && arg[0] != 12)))
+        return E_PCOUNT;    /* A2-2465/A2-2800: GET_FILE_INFO may ask for EOF/mode */
 #ifdef A2_TMPFS
     if (TMPFS_BANK != TMPFS_NONE && cmd == 0xCC && !arg[1])
         tmpfs_execute(cmd); /* a volume-wide close still closes the Minix side */

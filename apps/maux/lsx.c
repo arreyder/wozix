@@ -482,6 +482,7 @@ LSX_LC static void list_dir(const char *path, int depth, int base)
     DIR *d;
     struct dirent *de;
     int next = base, count, shown, truncated = 0, i;
+    int saw_dot = 0, saw_dotdot = 0;
     struct lx_cell *cl = cells + base;
 
     d = opendir(path);
@@ -500,6 +501,12 @@ LSX_LC static void list_dir(const char *path, int depth, int base)
         const char *name = de->d_name;
         int is_dot = name[0] == '.' &&
                      (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+        if (is_dot) {
+            if (name[1] == '\0')
+                saw_dot = 1;
+            else
+                saw_dotdot = 1;
+        }
         if (is_dot && !opts.all)
             continue;
         if (name[0] == '.' && !is_dot && !opts.all)
@@ -516,6 +523,24 @@ LSX_LC static void list_dir(const char *path, int depth, int base)
                      lx_kind_from_dirent(de), 0);
     }
     closedir(d);
+    /* A2-2800: the direct kernel's ProDOS directory listing (pdos.c
+     * make_dirblk) has only real entries, so a guest readdir yields no . or
+     * ..; POSIX ls -a must still list both.  Host glibc readdir supplies
+     * them and the flags above keep this from duplicating them. */
+    if (opts.all) {
+        if (!saw_dot) {
+            if (lsx_add_name(names, &next, "."))
+                lx_cell_init(&cells[next - 1], names[next - 1], 4, 0);
+            else
+                truncated = 1;
+        }
+        if (!saw_dotdot) {
+            if (lsx_add_name(names, &next, ".."))
+                lx_cell_init(&cells[next - 1], names[next - 1], 4, 0);
+            else
+                truncated = 1;
+        }
+    }
     if (truncated) {
         lx_flush();
         tf_puts(2, "lsx: '");

@@ -17,6 +17,9 @@ lsslot > p2-lsslot.out
 echo P2 lsslot rc=$? >> p2.log
 free > p2-free.out
 echo P2 free rc=$? >> p2.log
+# A2-2800: the direct target has no RTC; pin the clock before date (as
+# a21637-smoke.msh does).  settime is accepted by root (console is root).
+settime 2026-06-15 12:00:00 >/dev/null 2>&1
 date > p2-date.out
 echo P2 date rc=$? >> p2.log
 uname -a > p2-uname.out
