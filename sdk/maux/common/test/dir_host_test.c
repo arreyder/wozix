@@ -27,17 +27,25 @@
 #include <string.h>
 #include <unistd.h>
 
-/* The SDK internal symbols dir.c references.  This test only opens real
- * host files, so the synthetic-directory helpers never run: maux_mkpath
- * reports failure (a nonzero error) and classify_syn() gives up before any
- * syscall. */
+/* The SDK internal symbols dir.c references.  By default maux_mkpath
+ * reports failure (a nonzero error), so ordinary fixture opens never take
+ * the synthetic-directory path.  The A2-3139 check turns it on and drives
+ * SYS_VROOT op 5 both ways. */
 unsigned char maux_path[65];
 int _errno;                     /* the SDK errno.h maps errno to this */
+static int fake_mkpath;
+static unsigned fake_syscall_a_ret = 0x100;     /* error bit set by default */
 unsigned char maux_mkpath(unsigned char *dst, const char *name)
 {
-    (void)dst;
-    (void)name;
-    return 0x01;
+    size_t n;
+    if (!fake_mkpath)
+        return 0x01;
+    n = strlen(name);
+    if (n > 64)
+        n = 64;
+    dst[0] = (unsigned char)n;
+    memcpy(dst + 1, name, n);
+    return 0;
 }
 unsigned char maux_syscall(unsigned char call, void *parm)
 {
@@ -49,7 +57,7 @@ unsigned maux_syscall_a(unsigned char call, void *parm)
 {
     (void)call;
     (void)parm;
-    return 0x100;               /* error bit set: no synthetic directory */
+    return fake_syscall_a_ret;
 }
 
 static int checks, failures;
@@ -209,6 +217,26 @@ int main(void)
         } else {
             check(0, "narrow directory reopens");
         }
+    }
+
+    /* --- A2-3139: a successful op 5 answer of 0 is ordinary ----------- */
+    {
+        DIR *d;
+        struct dirent *de;
+
+        fake_mkpath = 1;
+        fake_syscall_a_ret = 0;         /* SYS_VROOT op 5: ordinary path */
+        d = opendir("/");
+        if (d)
+            closedir(d);
+        check(d == 0, "op 5 success 0 for / is ordinary, not synthetic root");
+        fake_syscall_a_ret = 0x100;     /* error bit: stock-kernel fallback */
+        d = opendir("/");
+        de = d ? readdir(d) : 0;
+        check(d != 0 && de == 0, "op 5 error keeps the synthetic-root fallback");
+        if (d)
+            closedir(d);
+        fake_mkpath = 0;
     }
 
     /* --- wide geometry: the A2-1920 long-name extension ---------------- */

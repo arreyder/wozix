@@ -23,6 +23,37 @@ static uint8_t rnd(void)
 }
 
 static int fails, checks;
+
+/* A2-1391/A2-3139: the mount helpers in b59asm.s address pd absolutely.
+ * Keep enough room for the fields and cache valid bytes they touch. */
+uint8_t pd[2200];
+static uint8_t superblock[1024];
+static uint8_t flush_ret, flush_calls, drop_calls;
+static uint16_t copy_dst, copy_len;
+static uint8_t copy_val;
+
+int mx_flush(void *fs)
+{
+    (void)fs;
+    flush_calls++;
+    return flush_ret;
+}
+void drop_lookup(void)
+{
+    drop_calls++;
+}
+/* A2-3139: the guest target is the kernel's $12FC glue cell, which in
+ * this flat mos-sim test lies inside the program's own text; record the
+ * write instead of corrupting code. */
+int b59_copy_out(void *ctx, uint16_t guest_dst, const void *src, uint16_t len)
+{
+    const uint8_t *s = (const uint8_t *)src;
+    (void)ctx;
+    copy_dst = guest_dst;
+    copy_len = len;
+    copy_val = len ? s[0] : 0;
+    return 0;
+}
 #define CHECK(c, ...) do { checks++; if (!(c)) { if (fails++ < 12) { printf("FAIL: " __VA_ARGS__); printf("\n"); } } } while (0)
 
 static uint8_t zone[1024];
@@ -35,6 +66,8 @@ static unsigned gaps, bad_zone = 0xFFFFu;
 const uint8_t *mx_cache_get(void *fs, uint32_t zone)
 {
     (void)fs;
+    if (zone == 1)
+        return superblock;
     if (zone < ZONE0 || zone >= ZONE0 + NZONES || zone == bad_zone)
         return 0;
     return bitmap + (zone - ZONE0) * 1024u;
@@ -264,6 +297,72 @@ static void test_namecpy(void)
     }
 }
 
+extern uint8_t mnt_use(uint8_t idx);
+extern uint8_t path_enter(char *p);
+
+static void test_mount_helpers(void)
+{
+    char path[32];
+    uint8_t r;
+
+    memset(superblock, 0, sizeof superblock);
+    superblock[0] = 30; superblock[1] = 0;      /* s_ninodes */
+    superblock[4] = 1; superblock[5] = 0;       /* s_imap_blocks */
+    superblock[6] = 1; superblock[7] = 0;       /* s_zmap_blocks */
+    superblock[8] = 18; superblock[9] = 0;      /* s_firstdatazone */
+    superblock[16] = 0x78; superblock[17] = 0x24; /* MX_MAGIC */
+    superblock[18] = 1; superblock[19] = 0;     /* s_state */
+    superblock[20] = 0xE8; superblock[21] = 0x03; /* s_zones = 1000 */
+
+    memset(pd, 0, sizeof pd);
+    pd[0] = 0;                                  /* cur: root */
+    pd[1] = 1; pd[2] = 2; pd[3] = 0;            /* units: root, /mnt off, /home off */
+    flush_ret = 0; flush_calls = 0; drop_calls = 0;
+    copy_dst = 0; copy_len = 0; copy_val = 0;
+    strcpy(path, "/mnt/b.txt");
+    r = path_enter(path);
+    CHECK(r == 0 && pd[0] == 1 && !strcmp(path, "/b.txt"),
+          "path_enter /mnt routes slot 1 and strips the prefix: r %u cur %u path '%s'",
+          r, pd[0], path);
+    CHECK(copy_dst == 0x12FC && copy_len == 1 && copy_val == 2,
+          "path_enter publishes /mnt's unit 2 at $12FC (dst $%04X len %u val %u)",
+          copy_dst, copy_len, copy_val);
+    CHECK(flush_calls == 1 && drop_calls == 1,
+          "mnt_use flushed (%u) and drop_lookup'd (%u) once", flush_calls, drop_calls);
+
+    /* /home is the other fixed point and has a 5-character prefix. */
+    pd[0] = 1; pd[3] = 3;
+    flush_calls = 0; drop_calls = 0;
+    copy_dst = 0; copy_len = 0; copy_val = 0;
+    strcpy(path, "/home/user/x");
+    r = path_enter(path);
+    CHECK(r == 0 && pd[0] == 2 && !strcmp(path, "/user/x") &&
+          copy_dst == 0x12FC && copy_len == 1 && copy_val == 3,
+          "path_enter /home routes slot 2 and strips 5: r %u cur %u unit %u dst $%04X path '%s'",
+          r, pd[0], copy_val, copy_dst, path);
+
+    /* An unmounted /mnt is just a directory on the root volume. */
+    memset(pd, 0, sizeof pd);
+    pd[0] = 0; pd[1] = 1; pd[2] = 0; pd[3] = 0;
+    strcpy(path, "/mnt/b.txt");
+    r = path_enter(path);
+    CHECK(r == 0 && pd[0] == 0 && !strcmp(path, "/mnt/b.txt"),
+          "unmounted /mnt stays on the root: r %u cur %u path '%s'", r, pd[0], path);
+
+    /* A flush failure is E_IO and must not switch the volume. */
+    pd[0] = 0; pd[2] = 2;
+    flush_ret = 1; flush_calls = 0;
+    strcpy(path, "/mnt/b.txt");
+    r = path_enter(path);
+    CHECK(r == 0x27 && pd[0] == 0 && !strcmp(path, "/mnt/b.txt"),
+          "a flush failure returns E_IO and leaves the path: r %u cur %u", r, pd[0]);
+
+    /* Relative paths are refused by the helper (find passes absolute ones). */
+    flush_ret = 0;
+    strcpy(path, "mnt/b.txt");
+    CHECK(path_enter(path) == 0x46, "path_enter refuses a relative path");
+}
+
 int main(void)
 {
     test_zero();
@@ -271,6 +370,7 @@ int main(void)
     test_dirfind();
     test_namecpy();
     test_to_prodos();
+    test_mount_helpers();
     printf("asm_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

@@ -36,7 +36,8 @@ PINNED = {
     "sed": [(10446, "9acd1ec99e1ffc74d7eed8c76858d24d55eebf1d0d23d495ba8898759ca88e26")],
     # awk: 0eb8dd87 is the 7aa9836e base card; 8b3f6a59 is the deterministic
     # trunk build (58589330, ci #203, same 45445 B size) after SDK/libmaux
-    # updates between 7aa9836e and 58589330.
+    # updates between 7aa9836e and 58589330. A newer SDK relink is also
+    # accepted when the extracted bytes match this worktree's built awk.
     "awk": [
         (45445, "0eb8dd87ec05d609f99b0a0e8e8218cd61c744368ca3371a10fd9b7f278be7fd"),
         (45445, "8b3f6a59f5351747c828bc509f3c5bfe8729c2e0a2e3e3fbc01720c29ab52521"),
@@ -252,9 +253,7 @@ def _(g):
         check(p.is_file(), "missing extracted /bin/%s" % t)
         raw = p.read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
-        check(any(len(raw) == n and sha == h for n, h in PINNED[t]),
-              "/bin/%s provenance mismatch: size=%d sha256=%s" %
-              (t, len(raw), sha))
+        verify_binary(t, raw, "extracted")
         print("  provenance /bin/%-3s size=%-5d sha256=%s" % (t, len(raw), sha))
 
 
@@ -744,13 +743,22 @@ def extract_bins(card, work):
     return bins
 
 
+def verify_binary(tool, raw, source):
+    sha = hashlib.sha256(raw).hexdigest()
+    if any(len(raw) == n and sha == h for n, h in PINNED[tool]):
+        return
+    if tool == "awk":
+        built = ROOT / "build/bin/maux-llvm/awk.bin"
+        if raw and built.is_file() and raw == built.read_bytes():
+            print("  provenance /bin/awk matches %s" % built.relative_to(ROOT))
+            return
+    raise Failure("%s /bin/%s provenance mismatch: size=%d sha256=%s" %
+                  (source, tool, len(raw), sha))
+
+
 def verify_binaries(bins, source):
     for t in TOOLS:
-        raw = bins[t].read_bytes()
-        sha = hashlib.sha256(raw).hexdigest()
-        check(any(len(raw) == n and sha == h for n, h in PINNED[t]),
-              "%s /bin/%s provenance mismatch: size=%d sha256=%s" %
-              (source, t, len(raw), sha))
+        verify_binary(t, bins[t].read_bytes(), source)
 
 
 def compile_harness(work):

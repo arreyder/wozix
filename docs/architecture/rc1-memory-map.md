@@ -41,8 +41,8 @@ quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 | Window | Range | Budget |
 |---|---|---|
 | Bank 2 LSEG2 | `$D000-$D307` | 775 B used of 1,024; **249 B free** to `$D400` (floor 249) |
-| Bank 2 KSEG | `$D400-$DDF1` | **527 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025); image padded to the fixed 12-page window |
-| Bank 1 island | `$D000-$D845` | 2,117 B loaded (`bank1.bin`, 864 instructions; `B1_CALL` + stubs + vectors); **1,979 B free** to `$E000` |
+| Bank 2 KSEG | `$D400-$DE15` | **491 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025); image padded to the fixed 12-page window |
+| Bank 1 island | `$D000-$D8E0` | 2,272 B loaded (`bank1.bin`, 929 instructions; `B1_CALL` + stubs + vectors); **1,824 B free** to `$E000` |
 | `COPYIN_LC` | `$E000-$E100` | 192 B staged (189 B code, `LC_LEN`); socket-ABI page `$E0C0-$E0FF` clear at boot |
 | IRQ entry + bulk copy | `$E100-$E200` | main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file copy |
 | Driver arena | `$E200-$FF00` | 7,424 B of `/lib/drv/*.drv`; `$FF00-$FFFF` vectors and the `RTS` at `$FF58` |
@@ -71,7 +71,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Bank | Role | Layout at `aa6dfd30` |
 |---|---|---|
-| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BB8A`, **70 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging); the plain build ends `$BBB0` (32 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
+| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BB86`, **74 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging); the plain build ends `$BBAC` (36 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 12,380 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$325C`); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
 

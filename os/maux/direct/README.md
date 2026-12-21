@@ -123,14 +123,14 @@ overruns); `--ppp` remains open.
 | main `$B800-$BBFF` | the rest of KSEG staging; then the driver loader's buffers (the directory block, a 256-byte file chunk, a path: to `$BB4B`), dead when the kernel starts |
 | main `$BC00-$BFFF` | KSEG staging, gone after boot |
 | main `$BF00-$BFFF` | the global page the kernel expects, built by `__init` |
-| LC bank 2 `$D400-$DFFF` | KSEG: `kdevblk.s` only since A2-1081 (the hosted KSEG loader, `bye` round-trip and cutover stage are omitted from the direct build; **527 B free**). The image is padded to the fixed 12-page window |
+| LC bank 2 `$D400-$DFFF` | KSEG: `kdevblk.s` only since A2-1081 (the hosted KSEG loader, `bye` round-trip and cutover stage are omitted from the direct build; **491 B free**). The image is padded to the fixed 12-page window |
 | LC bank 2 `$D000-$D3FF` | **LSEG2** (A2-964, `0014`, `src/kernel/lseg2.s`): cold code reached through `KSEG_CALL` (112 cycles more than a `jsr`, so nothing on the read or write path); staged at main `$1B00` and copied by `__init` with KSEG; 775 B used of 1,024 (**249 B free**, at the ABI floor) |
 | LC `$E000-$E0FF` | `COPYIN_LC` (A2-909): 189 bytes of code (192 B staged, `LC_LEN`), which patches its own operands, in the card's common half. `__init` copies the whole page, staged zero-padded, so `$E0C0-$E0FF` is clear at every boot: the [socket driver ABI's page](drv/sock-abi.md) (A2-982) |
 | LC `$E100-$E1FF` | Main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file bulk copy (A2-1003). The copies run with IRQs enabled in bounded windows and service the SSC/timer ISR inside them; task switches wait for the syscall boundary, W5100 indirect-pointer access is serialized, and SmartPort firmware still runs IRQs masked with SSC flow held |
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
-| LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090): 2,117 B at `$D000-$D845` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT), staged by a2boot's `lcb1:` record (A2K1 v2/v3); the rest free (**1,979 B** to `$E000`). Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
+| LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090): 2,272 B at `$D000-$D8E0` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT), staged by a2boot's `lcb1:` record (A2K1 v2/v3); the rest free (**1,824 B** to `$E000`). Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
 | main ZP `$52`-`$54` | A2-1108 placement plane, written by a2boot's `jump_kernel`: `$52` the live bulk bank (swapped to the tmpfs for a Bank-58 call), `$53` the tmpfs bank (`$FF` = none), `$54` the VFS bank. The kernel probe, the page-1 windows and `pdos.c` read them |
-| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$BBAF` (`.bss` + `.noinit`), 33 B below the fixed page at `$BBD0` (the plain build ends at `$BBBB`, 21 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
+| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$BB86` (`.bss` + `.noinit`), 74 B below the fixed page at `$BBD0` (the plain build ends at `$BBAC`, 36 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
 | aux bank N-3 (the tmpfs) | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from the VFS bank through the page-one gateway; the plain direct build omits it |
 
 The consolidated gate-measured ledger is
@@ -527,8 +527,8 @@ a guest-written volume now accept that one finding.
   taken to mean "no clock".
 - The kernel is no longer full: 723 B spare under `$A7E8` with the
   P2.3 + P2.4 folds (2,190 B at `8af099c`; the gate floor is 512 B).
-  Bank 59's merged `--tmpfs` image ends at `$BBAF`, 33 B below the fixed
-  `$BBD0` page (the plain build ends at `$BBBB`, 21 B below).
+  Bank 59's merged `--tmpfs` image ends at `$BB86`, 74 B below the fixed
+  `$BBD0` page (the plain build ends at `$BBAC`, 36 B below).
 - The VFS bank's soft stack ($BC00-$BFFF) is nearly all used: `rm -r` reached
   $BC0F (1,009 of 1,024 bytes) on this card, and the static worst case of the
   call graph (`__bank59_run` 464, `mx_rmdir` 427, `rw_dir_remove` 78,

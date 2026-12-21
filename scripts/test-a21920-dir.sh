@@ -18,6 +18,8 @@
 # the base revision (fa9eb352) and requires:
 #   * head: every check passes;
 #   * base: the wide-name checks fail (the pre-fix reader truncates at 15).
+# A2-3139 also covers SYS_VROOT op 5: success 0 is an ordinary path, while an
+# error keeps the synthetic-directory fallback.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"

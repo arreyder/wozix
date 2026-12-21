@@ -25,7 +25,7 @@ stage_desc() {
     case "$1" in
         image)        echo "the card: built twice + cmp, tool-stack/lc-map/fsck, QoL pack, tool bytes, cols=40" ;;
         sim)          echo "the vrEmu6502 harness and the sp.bin loader" ;;
-        boot)         echo "boot to msh and use it (check-direct-workstation.py, tmpfs)" ;;
+        boot)         echo "boot to msh and use it (check-direct-workstation.py, tmpfs, mount vroot)" ;;
         ssc)          echo "SSC burst and tx-enable matrices" ;;
         ksock)        echo "the kernel chip sockets (check-direct-ksock.py)" ;;
         httpd)        echo "httpd on chip sockets and the serial gateway" ;;
@@ -217,6 +217,10 @@ stage_sim() {
 stage_boot() {
     timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
         "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT" --tmpfs
+    # A2-3139: SYS_VROOT mount/umount, real / and /mnt listing, and the
+    # user-bank path copy into Main for the Bank-59 VFS
+    timeout 1000 python3 -I -B scripts/check-mount-vroot-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/mountvroot" "$W/ws.hdv"
     # A2-1820: directories under the tmpfs /tmp (mkdir, mktemp -d, rmdir)
     timeout 1000 python3 -I -B scripts/check-tmp-mkdir-sim.py "$W/sim" \
         "$W/sp.bin" "$W/tmpdir" "$W/ws.hdv"

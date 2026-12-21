@@ -430,9 +430,8 @@ mx_zero:
         .section .text.b59mnt,"ax",@progbits
         .globl  mnt_attach
 mnt_attach:
-        stz     pd+50
-        stz     pd+1082
-        stz     pd+2114
+        stz     pd+50           ; cache[0].valid (MX_CACHE_SLOTS=2)
+        stz     pd+1082         ; cache[1].valid
         lda     #<(pd+6)
         sta     $02
         lda     #>(pd+6)
@@ -694,12 +693,10 @@ path_enter:
         bra     3f
 8:      lda     #0
         ldx     #0
-3:      txa
-        pha
-        jsr     mnt_use
+3:      phx                     ; keep the prefix length across mnt_use
+        jsr     mnt_use         ; A = table slot
         sta     $0F
-        pla
-        tax
+        plx
         lda     $0F
         beq     4f
         pla

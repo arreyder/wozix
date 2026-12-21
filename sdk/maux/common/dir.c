@@ -75,8 +75,14 @@ static unsigned char classify_syn(const char *path)
     r = maux_syscall_a(SYS_VROOT, p);
     if (!(r & 0x100)) {
         unsigned char c = (unsigned char)(r & 0xFF);
+        /* A2-3139: the direct kernel answers 0 for a successful op 5 that
+         * names an ordinary path -- its / and /mnt are real Minix
+         * directories (only /dev is synthetic).  Trust that answer; the
+         * old code fell through to the string fallback and kept listing
+         * the stale synthetic root/volume tables instead of a mount. */
         if (c >= SYN_ROOT && c <= SYN_MNT)
             return c;
+        return 0;
     }
     /* Fallback for stock kernels where VROOT op 5 may return ERR_INVAL */
     if (maux_path[0] == 1 && maux_path[1] == '/')
