@@ -1,0 +1,419 @@
+From a555d40a9cea0dcd5688f33891a4365abd8142fe Mon Sep 17 00:00:00 2001
+From: Agent 8 <agent-8@wozix.invalid>
+Date: Mon, 21 Dec 2026 03:51:33 -0600
+Subject: [PATCH] A2-3037: reclaim direct kernel flat headroom (dead routines +
+ LSEG cold move)
+
+Remove direct-dead routines and move two syscall/bye-time modules from the flat block to LSEG (same main RAM, no bank crossing):
+- vroot.s: VR_INS (67 B; only unstaged CSEG caller, kept as 0 B alias of VR_TOOLONG) and VR_DEL (57 B)
+- loopseg.s: VR_MNTCK/MC_CMP/MC_KEEP + MC_* cells (259 B LSEG)
+- lazyfree.s: LZ_DROPALL (17 B)
+- sched.s: SCH_RESUME (13 B), tty7.s: BYE_TTYRES (6 B)
+- sched2.s: SCH_YIELD (10 B)
+- playtest.s: procfile4.s (234 B) and byeunit.s (162 B) moved flat -> LSEG.
+---
+ src/kernel/lazyfree.s |  23 +-----
+ src/kernel/loopseg.s  | 168 +-----------------------------------------
+ src/kernel/sched.s    |  12 +--
+ src/kernel/sched2.s   |   7 +-
+ src/kernel/tty7.s     |   5 +-
+ src/kernel/vroot.s    |  70 ++----------------
+ src/test/playtest.s   |  13 ++--
+ 7 files changed, 25 insertions(+), 273 deletions(-)
+
+diff --git a/src/kernel/lazyfree.s b/src/kernel/lazyfree.s
+index baa1f5d..7579a5d 100644
+--- a/src/kernel/lazyfree.s
++++ b/src/kernel/lazyfree.s
+@@ -778,26 +778,9 @@ LZ_KILL
+ :live       jmp   LZ_DROP
+ 
+ *---------------------------------------------------------------
+-* LZ_DROPALL -- forget EVERY tag, HELD and LIVE alike (LZ_KILL
+-* per slot; a FREE slot is rewritten FREE, which is harmless).
+-* PRC_BYE calls it at its commit point: a ProDOS tenant writes
+-* files with raw MLI calls that never reach PRC_WRITE/CREAT/
+-* UNLINK, so nothing in the kernel's write path can see a
+-* program it rebuilt, and mtime cannot see a same-minute
+-* rewrite. Nothing runs between that call and the tenant's QUIT,
+-* so dropping here leaves the same table as dropping on the way
+-* back. LZ_IDX carries the slot across LZ_KILL, as LZ_INVAL
+-* does.
+-*---------------------------------------------------------------
+-LZ_DROPALL
+-            ldx   #LZ_SLOT_CNT
+-:next       dex
+-            bmi   :done
+-            stx   LZ_IDX
+-            jsr   LZ_KILL
+-            ldx   LZ_IDX
+-            bra   :next
+-:done       rts
++* A2-3037: LZ_DROPALL removed -- its only caller (kbye.s) is not
++* assembled in the direct image (A2-1081).
++*---------------------------------------------------------------
+ 
+ *---------------------------------------------------------------
+ * LZ_ARM -- PRC_OPEN, P_OBJ = the file's new OFT entry. A READ
+diff --git a/src/kernel/loopseg.s b/src/kernel/loopseg.s
+index 3f56bd9..341dcd9 100644
+--- a/src/kernel/loopseg.s
++++ b/src/kernel/loopseg.s
+@@ -774,172 +774,10 @@ LP_2IMGP    lda   LP_IDX0
+ :ioe        jmp   LP_IOERR
+ 
+ *---------------------------------------------------------------
+-* VR_MNTCK -- /mnt/NAME names a volume the machine has (KFIX5).
+-* Called by VR_XLATE's :mnt arm (vroot.s) BEFORE the "/mnt" is
+-* stripped, so ProDOS is never asked for a volume it would only
+-* find by ON_LINEing every drive: `ls /mnt/GONE` and its five
+-* twins spun an unmounted Disk ][ for a second, and
+-* `ls /mnt/FLOPPY` LISTED the unmounted floppy that same search
+-* found, against docs/VROOT.md ("/mnt holds MOUNTED volumes")
+-* and the never-poll ruling of 2026-09-30.
+-*
+-* NAME passes if it is, in this order: the boot volume (a
+-* compare, no I/O -- nearly every path), the volume of a FAST
+-* unit (one ON_LINE of that unit each, all fast units first), or
+-* the volume of a Disk ][ the user MOUNTED (its ON_LINE spins
+-* that drive, which `mount` already did once on request). An
+-* unmounted Disk ][ is never asked. Not found: $45, ProDOS's own
+-* volume-not-found, posted, carry set.
+-*
+-* CALLED FROM THE COLD SEGMENT, IT DOES NOTHING. kbye.s (KSEG,
+-* under $C083) translates the tenant's path through here twice,
+-* the second time just before BYE_LEAVE. An ON_LINE there is
+-* wrong twice over: PCASE_BANK's $C08B under $D4xx code unmaps
+-* the code that is running (KFIX5 review B1), and kbye.s relies
+-* on nothing touching $C080-$C08F or the MLI after its state is
+-* stamped. The path was validated by `bye` itself in userland,
+-* through this routine from flat code, before SC_BYE was called.
+-* RDLCBNK2 bit 7 at entry ($C083 selected) says who is calling.
+-* Gate: check-tenant row 8 (no ON_LINE once PRC_BYE runs).
+-* IN:  VR_N = bytes of "/mnt"; PRC_PATH_DST names the slot.
+-* OUT: carry clear = pass; carry set = refused, error posted.
+-* KEEPS VR_N. Clobbers A, X, Y, P_PTR1/2, VR_START/END/LEN.
+-* LSEG, not KSEG: the segment has 11 B free, this is main RAM.
+-* Stub twin: procdevs.s (clc, rts) for every image without one.
++* A2-3037: VR_MNTCK / MC_CMP / MC_KEEP (+ their MC_* cells)
++* removed -- the hosted LSEG mount check, uncalled since direct
++* patch 0001.
+ *---------------------------------------------------------------
+-MC_T        ds    1                 ;one folded character
+-MC_U        ds    1                 ;PDL_ONE's answer
+-MC_X        ds    1                 ;DEVLST index (ONLINE: X)
+-MC_PASS     ds    1                 ;0 fast, 3 mounted Disk ][
+-MC_CN       ds    1                 ;cached name length, 0 none
+-MC_CB       ds    15                ;...its name, 7-bit
+-
+-VR_MNTCK    lda   RDLCBNK2          ;bit 7: the segment's bank
+-            bmi   :xpass            ;a segment caller: pass
+-            lda   K_CUTDONE         ;A2-819: post-cutover ONLINE
+-            beq   :go               ;below is dead by design --
+-:xpass      clc                     ;CSEG_NODEV (A2-807) always
+-            rts                     ;, cache never refills. Pass
+-:go         lda   VR_N              ;CSEG_VPROBE still NOVOLs
+-                                  ;unmounted paths downstream.
+-            clc
+-            adc   PRC_PATH_DST
+-            adc   #2
+-            tax                     ;first character of NAME
+-            ldy   PRC_PATH_DST
+-            lda   PRC_PATHBUF,y
+-            clc
+-            adc   PRC_PATH_DST
+-            tay                     ;last character of the path
+-            jsr   VR_LOOK           ;-> VR_START, VR_END, VR_LEN
+-            lda   VR_LEN
+-            beq   :no               ;"/mnt//x"
+-            cmp   #16
+-            bcs   :no               ;no volume name is that long
+-            jsr   VR_BVLEN          ;A = length of "/VOL"
+-            bcs   :ret              ;(no prefix: posted)
+-            dec
+-            ldx   #<PRC_PFXSAVE
+-            stx   P_PTR1
+-            ldx   #>PRC_PFXSAVE
+-            stx   P_PTR1+1
+-            ldx   #2
+-            jsr   MC_CMP
+-            bcs   :ok
+-*-- the last volume the walk below found: a path under a
+-*-- non-boot cwd names it again on every call
+-            lda   #<MC_CB
+-            sta   P_PTR1
+-            lda   #>MC_CB
+-            sta   P_PTR1+1
+-            lda   MC_CN
+-            ldx   #0
+-            jsr   MC_CMP
+-            bcs   :ok
+-            stz   MC_PASS
+-:pass       ldx   RD_DEVCNT
+-:unit       stx   MC_X
+-            jsr   PDL_ONE           ;DSSS0000 | bit0 Disk ][
+-            sta   MC_U              ;         | bit1 mounted
+-            and   #3
+-            cmp   MC_PASS
+-            bne   :next
+-            lda   MC_U
+-            and   #$F0
+-            sta   RDS_PARMS+1
+-            jsr   PMLI_ONLN_CL
+-            jsr   PCASE_BANK        ;kernel LC bank; C kept
+-            bcs   :next             ;no volume on that unit
+-            lda   #<PMLI_XFER_BUF
+-            sta   P_PTR1
+-            lda   #>PMLI_XFER_BUF
+-            sta   P_PTR1+1
+-            lda   PMLI_XFER_BUF
+-            and   #$0F              ;the name's length
+-            ldx   #1
+-            jsr   MC_CMP
+-            bcc   :next
+-            jsr   MC_KEEP           ;found: remember the name
+-            bra   :ok
+-:next       ldx   MC_X
+-            dex
+-            bpl   :unit
+-            lda   MC_PASS
+-            bne   :no
+-            lda   #3
+-            sta   MC_PASS
+-            bra   :pass
+-:no         lda   #MLIE_NOVOL
+-            jsr   PRC_FAIL_A
+-            sec
+-            rts
+-:ok         clc
+-:ret        rts
+-
+-*-- MC_CMP -- is the name at (P_PTR1)+X, A characters, NAME (the
+-*-- path component VR_START..VR_END)? Both sides folded to 7-bit
+-*-- upper case (PDEV_FOLD). Carry set = equal.
+-MC_CMP      cmp   VR_LEN
+-            bne   :ne
+-            txa
+-            tay
+-            ldx   VR_START
+-:c          lda   (P_PTR1),y
+-            jsr   PDEV_FOLD
+-            sta   MC_T
+-            lda   PRC_PATHBUF,x
+-            jsr   PDEV_FOLD
+-            cmp   MC_T
+-            bne   :ne
+-            inx
+-            iny
+-            cpx   VR_END
+-            bne   :c
+-            sec
+-            rts
+-:ne         clc
+-            rts
+-
+-*-- (MC_CMP with A = 0 never matches: VR_LEN is 1-15 here.)
+-*-- MC_KEEP -- remember NAME (folded) as the last volume the
+-*-- ON_LINE walk found. A POSITIVE cache only: a miss is never
+-*-- stored. Dropped by mount stz MC_CN -- mount, umount, loop
+-*-- attach/detach (every SYS_VROOT op: VR_OTHER) -- and
+-*-- by every `bye` (this segment is reloaded). Not covered, and
+-*-- named: a swapped removable medium keeps its old name
+-*-- accepted; the MLI's own answer for the gone volume ($45) is
+-*-- then what the caller sees.
+-MC_KEEP     ldx   VR_START
+-            ldy   #0
+-:k          lda   PRC_PATHBUF,x
+-            jsr   PDEV_FOLD
+-            sta   MC_CB,y
+-            inx
+-            iny
+-            cpx   VR_END
+-            bne   :k
+-            sty   MC_CN
+-            rts
+ 
+ *---------------------------------------------------------------
+ * LP_OP45 -- SYS_VROOT ops 4 and 5 arrive here with the user's
+diff --git a/src/kernel/sched.s b/src/kernel/sched.s
+index af57dd1..cb2a35e 100644
+--- a/src/kernel/sched.s
++++ b/src/kernel/sched.s
+@@ -687,16 +687,8 @@ SCH_START jsr   RUNQ_POP
+ * BB_RESVEC's own stamp in procbye.s -- SCH_RESUME itself stays
+ * exactly as it always was, with the ONE safe, unrelated
+ * byte-saving found while chasing this (stz below).
+-SCH_RESUME  lda   K_CURPID
+-            sta   K_SW_INPID
+-            jsr   PCB_PTR_FOR
+-* -- `stz` not `lda #0/sta`, 2026-09-27: A's incoming value here
+-* -- (PCB_PTR_FOR's own return) is never read again before
+-* -- SCH_DISPATCH's own `lda #PCB_BANK` overwrites it. Safe in
+-* -- every image (no TTY_HW_SET dependency, unlike the false
+-* -- start above) -- 2 B back toward the trampoline's own cost.
+-            stz   BANKSEL
+-            bra   SCH_DISPATCH
++* A2-3037: SCH_RESUME removed from the direct image -- its only
++* caller was tty7.s BYE_TTYRES (procbye.s BB_RESVEC, not assembled).
+ 
+ * SCH_DISPATCH -- shared tail for SCH_START/SCH_RESUME. Entry
+ * contract: K_SW_INPID = the pid to dispatch, K_PCB_PTR = that
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index 6b58e29..d7a4340 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -100,11 +100,8 @@ SCH_WAKECHK lda   K_WAKE_PEND
+             rts
+ 
+ * See K.SCHED.TXT: "SCH_YIELD -- the cooperative-mode syscall"
+-SCH_YIELD lda   #1
+-            jsr   SCH_SWITCH
+-            stz   K_RESULT
+-            stz   K_RESULT_ERR
+-            rts
++* A2-3037: SCH_YIELD removed from the direct image -- no kdisp entry
++* (the cooperative-mode syscall lives in the hosted test tables).
+ 
+ * See K.SCHED.TXT: "SCH_SLEEP -- A = wait channel (nonzero"
+ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
+diff --git a/src/kernel/tty7.s b/src/kernel/tty7.s
+index b2b77c0..431c895 100644
+--- a/src/kernel/tty7.s
++++ b/src/kernel/tty7.s
+@@ -76,9 +76,8 @@ TTY_HW_SET
+ * as before, just a different address loaded, so procbye.s's own
+ * razor-thin PT_HOLD headroom is untouched by this file's cost.
+ *---------------------------------------------------------------
+-BYE_TTYRES
+-            jsr   TTY_HW_SET
+-            jmp   SCH_RESUME
++* A2-3037: BYE_TTYRES removed -- procbye.s (its BB_RESVEC stamp) is not
++* assembled in the direct image.
+ 
+ *---------------------------------------------------------------
+ * TTY_CSI_MODE -- ESC [ <cols> ; <rows> ; <disc> ; <surface> v:
+diff --git a/src/kernel/vroot.s b/src/kernel/vroot.s
+index 8e8f480..ed0314f 100644
+--- a/src/kernel/vroot.s
++++ b/src/kernel/vroot.s
+@@ -139,74 +139,16 @@ VR_BVLEN    lda   PRC_PFXSAVE
+             jmp   PRC_FAIL_S
+ 
+ *---------------------------------------------------------------
+-* VR_INS -- put A bytes, taken from (P_PTR1)+1.., in front of
+-* the path in the slot at PRC_PATH_DST. Over 64: ERR_INVAL.
+-* VR_DEL -- drop the first A bytes of that path (A < length).
+-* Both: carry clear, length byte updated. Clobber A, X, Y.
++* A2-3037: VR_INS/VR_DEL reclaimed for the direct flat reserve.
++* VR_INS's only caller is cutseg.s's /mnt/MINIX re-probe, and the
++* CSEG is assembled but never staged in the direct image
++* (CSEG_ENTER refuses).  VR_INS stays as a 0 B alias of VR_TOOLONG
++* so cutseg.s still links; VR_DEL has no direct caller.
+ *---------------------------------------------------------------
+-VR_INS      sta   VR_N
+-            ldx   PRC_PATH_DST
+-            lda   PRC_PATHBUF,x
+-            clc
+-            adc   VR_N
+-            cmp   #65
+-            bcs   VR_TOOLONG
+-            pha
+-            lda   PRC_PATHBUF,x
+-            clc
+-            adc   PRC_PATH_DST
+-            tax
+-            clc
+-            adc   VR_N
+-            tay
+-:sh         lda   PRC_PATHBUF,x
+-            sta   PRC_PATHBUF,y
+-            dey
+-            dex
+-            cpx   PRC_PATH_DST
+-            bne   :sh
+-            ldy   #0
+-:cp         iny
+-            inx
+-            lda   (P_PTR1),y
+-            sta   PRC_PATHBUF,x
+-            cpy   VR_N
+-            bne   :cp
+-            ldx   PRC_PATH_DST
+-            pla
+-            sta   PRC_PATHBUF,x
+-            clc
+-            rts
++VR_INS      equ   VR_TOOLONG
+ VR_TOOLONG  lda   #ERR_INVAL
+             jmp   PRC_FAIL_S
+ 
+-VR_DEL      sta   VR_N
+-            ldx   PRC_PATH_DST
+-            lda   PRC_PATHBUF,x
+-            sec
+-            sbc   VR_N
+-            sta   VR_LEN
+-            lda   PRC_PATH_DST
+-            tay
+-            iny
+-            clc
+-            adc   VR_N
+-            tax
+-            inx
+-            lda   VR_LEN
+-            sta   VR_N
+-:mv         lda   PRC_PATHBUF,x
+-            sta   PRC_PATHBUF,y
+-            inx
+-            iny
+-            dec   VR_N
+-            bne   :mv
+-            ldx   PRC_PATH_DST
+-            lda   VR_LEN
+-            sta   PRC_PATHBUF,x
+-            clc
+-            rts
+-
+ *---------------------------------------------------------------
+ * VR_XLATE_P -- if VR_PEND says the slot at PRC_PATH_DST holds a
+ * VIRTUAL path, make it physical. Carry clear = done (or nothing
+diff --git a/src/test/playtest.s b/src/test/playtest.s
+index 7be42a4..ba62e50 100644
+--- a/src/test/playtest.s
++++ b/src/test/playtest.s
+@@ -79,18 +79,13 @@ K_IRQ_HOOK  ds    2
+             put   ../kernel/process.s
+             put   ../kernel/process2.s
+             put   ../kernel/procfile.s
+-            put   ../kernel/procfile4.s
+             put   ../kernel/procpool.s
+             put   ../kernel/prockstat.s
+             put   ../kernel/procpoll.s
+             put   ../kernel/procfile2.s
+             put   ../kernel/procfile3.s
+ * -- A2-1294: SYS_BYE's direct-image handler and the `bye -u N`
+-* -- chain-boot trampoline. The direct build used to have no
+-* -- bye kernel code at all (A2-1081 wired K_BYE_VEC straight to
+-* -- DV_REBOOT); this module is the unit-aware front half and the
+-* -- glue's dv_reboot is the clean-shutdown back half.
+-            put   ../kernel/byeunit.s
++* -- chain-boot trampoline; A2-3037 moved it to LSEG below.
+             put   ../kernel/procfile5.s
+ * -- vroot.s sits HERE, where every stub manifest puts it
+ * -- (after procdevs.s, which follows procfile5.s): LIBK's
+@@ -211,6 +206,12 @@ LSEG_LOW
+             put   ../kernel/loopseg.s
+             put   ../kernel/serlseg.s
+             put   ../kernel/pollnb.s
++* A2-3037: procfile4.s (PRC_GFI/PRC_ADMIT/PRC_OPEN_INT, the second
++* half of the file-syscall brokers; syscall context only, never
++* IRQ/tick) and byeunit.s (the SYS_BYE/chain-boot handler; bye time
++* only) moved here from the flat block for the flat reserve.
++            put   ../kernel/procfile4.s
++            put   ../kernel/byeunit.s
+ LSEG_END
+ * -- LSEG2 (A2-964): $D000-$D3FF, KSEG's Language Card bank, cut
+ * -- off by split_kseg.py into MAUXPLAY_LSEG2; __init copies it.
+-- 
+2.53.0
+

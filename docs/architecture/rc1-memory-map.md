@@ -28,10 +28,10 @@ quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 |---|---|---|
 | Zero page / stack / vectors | `$0000-$0FFF` | page-one vectors `$0140-$0177`; `COPYIN_LC` staging `$0A00-$0ABF` |
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
-| LSEG | `$1300-$19FB` | **261 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
+| LSEG | `$1300-$1A84` | **124 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A5E5` | 34,277 B (`KSEG_LOW`; the `--tmpfs` card build, the plain variant is a few bytes smaller); **515 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$A5E5-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (515 B now) |
+| Flat kernel | `$2000-$A3AF` | 33,711 B (`KSEG_LOW`; the direct kernel build); **1,081 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$A3AF-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1,081 B now) |
 | `__init` | `$A800-$B3E2` | **29 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |
@@ -71,7 +71,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Bank | Role | Layout at `25847e4` |
 |---|---|---|
-| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BBAB`, **37 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging); the plain build ends `$BBB7` (25 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
+| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BBAB`, **37 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging); the plain build ends `$BBBB` (21 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 12,380 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$325C`); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
 

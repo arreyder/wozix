@@ -115,8 +115,8 @@ overruns); `--ppp` remains open.
 | where | what |
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
-| main `$1300-$1AFF` | LSEG: 261 B free (the ABI floor is 67 B) |
-| main `$2000-$A5E5` | flat kernel (34,277 B, the `--tmpfs` card build; the plain variant is a few bytes smaller); **515 B free** below `$A7E8` (floor **512**) |
+| main `$1300-$1AFF` | LSEG: 124 B free (the ABI floor is 67 B) |
+| main `$2000-$A3AF` | flat kernel (33,711 B, the direct kernel build); **1,081 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3E2`: **29 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
@@ -130,7 +130,7 @@ overruns); `--ppp` remains open.
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090): 2,117 B at `$D000-$D845` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT), staged by a2boot's `lcb1:` record (A2K1 v2/v3); the rest free (**1,979 B** to `$E000`). Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
 | main ZP `$52`-`$54` | A2-1108 placement plane, written by a2boot's `jump_kernel`: `$52` the live bulk bank (swapped to the tmpfs for a Bank-58 call), `$53` the tmpfs bank (`$FF` = none), `$54` the VFS bank. The kernel probe, the page-1 windows and `pdos.c` read them |
-| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$BBAB` (`.bss` + `.noinit`), 37 B below the fixed page at `$BBD0` (the plain build ends at `$BBB7`, 25 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
+| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$BBAB` (`.bss` + `.noinit`), 37 B below the fixed page at `$BBD0` (the plain build ends at `$BBBB`, 21 B below); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
 | aux bank N-3 (the tmpfs) | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from the VFS bank through the page-one gateway; the plain direct build omits it |
 
 The consolidated gate-measured ledger is
@@ -528,7 +528,7 @@ a guest-written volume now accept that one finding.
 - The kernel is no longer full: 723 B spare under `$A7E8` with the
   P2.3 + P2.4 folds (2,190 B at `8af099c`; the gate floor is 512 B).
   Bank 59's merged `--tmpfs` image ends at `$BBAB`, 37 B below the fixed
-  `$BBD0` page (the plain build ends at `$BBB7`, 25 B below).
+  `$BBD0` page (the plain build ends at `$BBBB`, 21 B below).
 - The VFS bank's soft stack ($BC00-$BFFF) is nearly all used: `rm -r` reached
   $BC0F (1,009 of 1,024 bytes) on this card, and the static worst case of the
   call graph (`__bank59_run` 464, `mx_rmdir` 427, `rw_dir_remove` 78,
