@@ -729,6 +729,8 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     python3 -I -B "$REPO_ROOT/scripts/test-a2-3189-cmd-opt.py"
     echo "== host-scripts: shipped grep/strings option coverage (A2-3170) =="
     python3 -I -B "$REPO_ROOT/scripts/test-a2-3170-cmd-opt.py"
+    echo "== host-scripts: shipped head/tail/tee/cat option + edge coverage (A2-3051) =="
+    python3 -I -B "$REPO_ROOT/scripts/test-cmdsim.py"
 }
 
 job_tnfs() {
