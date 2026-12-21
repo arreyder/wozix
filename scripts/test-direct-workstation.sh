@@ -199,6 +199,21 @@ stage_boot() {
     # A2-3033: shipped 65C02 /bin/{grep,sed,diff,cmp} option/encoding suite
     timeout 1800 python3 -I -B scripts/check-command-option-grep-sed-diff-cmp-sim.py \
         "$W/sim" "$W/sp.bin" "$W/grepsed" "$W/ws.hdv" "$ROOT"
+    # A2-3123: the card's /bin/nl, /bin/expand, /bin/unexpand are the
+    # LF/CR/CRLF-safe sbase ports with their built bytes.
+    SBASE_PORTS=$(sed -n 's/^SBASE_PORTS="\(.*\)"$/\1/p' \
+        scripts/build-direct-workstation-image.sh)
+    [ -n "$SBASE_PORTS" ] || { echo "test-direct-workstation: no SBASE_PORTS in builder"; exit 1; }
+    for t in $SBASE_PORTS; do
+        build/tools/a2minix stat "$W/ws.hdv" /bin/$t >/dev/null 2>&1 ||
+            { echo "test-direct-workstation: /bin/$t is missing"; exit 1; }
+        build/tools/a2minix cat "$W/ws.hdv" /bin/$t | cmp -s - "build/bin/ports/$t.bin" ||
+            { echo "test-direct-workstation: /bin/$t differs from build/bin/ports/$t.bin"; exit 1; }
+    done
+    # A2-3123: actual shipped 65C02 nl/expand/unexpand on LF/CR/CRLF/mixed/
+    # blank/unterminated/>512 B/2000-line corpora, file/stdin/pipe.
+    timeout 1800 python3 -I -B scripts/check-a2-3123-workstation-nl-expand-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/nl3123" "$W/ws.hdv" "$ROOT"
 }
 
 stage_ssc() {

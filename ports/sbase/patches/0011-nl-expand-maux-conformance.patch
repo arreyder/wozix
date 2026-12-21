@@ -1,0 +1,358 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] nl/expand/unexpand: CRLF-aware maux text decode, 7-bit bytes
+
+A2-3123 promotion of sbase nl, expand and unexpand:
+
+- maux_getline consumes a CRLF pair as one line ending (LF/CR/CRLF/mixed,
+  high bit cleared, unsigned-char compare) and reports ENOMEM/read errors
+  instead of silently truncating.
+- nl reads through maux_getline (upstream getline split on LF only, so a
+  CR-terminated maux file slurped as one line and CRLF left stray CRs);
+  stdout gets a static 256 B _IOFBF buffer.  The line number is cast
+  to long at the printf call: 16-bit size_t pushes only one word for
+  the %*ld conversion and the guest printed 16777217 for line 1 on
+  the file-argument path (pipe path happened to have a zero in the
+  adjacent stack word).
+- expand/unexpand classify bytes as 7-bit ASCII instead of UTF-8 runes:
+  a raw file fd (>=3) delivers Apple II high-bit bytes that are not
+  valid UTF-8, and CR was a content rune, never a line ending.  The
+  byte reader clears bit 7, maps CR and CRLF (one ending) to LF, and
+  pushes back a non-LF byte after CR; stdout uses a static 512 B buffer.
+- stdin is read raw via maux_set_binary(0, 1) when used, so piped and
+  redirected input keep CR/LF/CRLF distinct before decoding.
+Text spec (bar 5): Unix LF ($0A), Apple II CR ($0D/$8D) and CRLF each end
+exactly one line; all other bytes are 7-bit ASCII (& 0x7F); output goes
+through the maux text layer.
+---
+--- a/util.h
++++ b/util.h
+@@ -26,12 +26,14 @@
+ maux_getline(char **line, size_t *size, FILE *fp)
+ {
+ 	size_t n = 0;
+-	int c;
++	unsigned char c;
++	int r, next;
+ 
+ 	if (!line || !size) {
+ 		errno = EINVAL;
+ 		return -1;
+ 	}
++	errno = 0;
+ 	for (;;) {
+ 		if (n + 2 > *size || !*line) {
+ 			size_t ns = *size < 64 ? 64 : *size * 2;
+@@ -49,11 +51,22 @@
+ 		 * read of an exhausted pattern/file stream reported EBADF. */
+ 		if (feof(fp))
+ 			break;
+-		if ((c = getc(fp)) == EOF)
++		if ((r = getc(fp)) == EOF)
+ 			break;
+-		c &= 0x7F;
+-		if (c == '\r')
++		c = (unsigned char)(r & 0x7F);
++		if (c == '\r') {
++			/* CR, and the first half of CRLF, is one line ending.
++			 * Consume the LF half if next; push back a non-LF byte. */
+ 			c = '\n';
++			if (!feof(fp)) {
++				next = getc(fp);
++				if (next != EOF && (next & 0x7F) != '\n' &&
++				    ungetc(next, fp) == EOF) {
++					errno = EIO;
++					return -1;
++				}
++			}
++		}
+ 		(*line)[n++] = (char)c;
+ 		if (c == '\n')
+ 			break;
+--- a/nl.c
++++ b/nl.c
+@@ -4,11 +4,14 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <maux.h>
+ 
+ #include "text.h"
+ #include "utf.h"
+ #include "util.h"
+ 
++static char outbuf[256];
++
+ static size_t   startnum = 1;
+ static size_t   incr = 1;
+ static size_t   blines = 1;
+@@ -55,7 +58,7 @@
+ 	ssize_t len;
+ 	int donumber, oldsection, section = 1;
+ 
+-	while ((len = getline(&line.data, &size, fp)) > 0) {
++	while ((len = maux_getline(&line.data, &size, fp)) > 0) {
+ 		line.len = len;
+ 		donumber = 0;
+ 		oldsection = section;
+@@ -85,14 +88,16 @@
+ 		}
+ 
+ 		if (donumber) {
+-			printf(format, width, number);
++			printf(format, width, (long)number);
+ 			fwrite(sep, 1, seplen, stdout);
+ 			number += incr;
+ 		}
+ 		fwrite(line.data, 1, line.len, stdout);
+ 	}
+ 	free(line.data);
+-	if (ferror(fp))
++	if (len < 0 && (ferror(fp) || errno == ENOMEM || errno == EIO))
++		eprintf("getline %s:", fname);
++	else if (ferror(fp))
+ 		eprintf("getline %s:", fname);
+ }
+ 
+@@ -193,9 +198,14 @@
+ 	if (argc > 1)
+ 		usage();
+ 
++	setvbuf(stdout, outbuf, _IOFBF, sizeof(outbuf));
++
+ 	if (!argc) {
++		maux_set_binary(0, 1);
+ 		nl("<stdin>", stdin);
+ 	} else {
++		if (!strcmp(argv[0], "-"))
++			maux_set_binary(0, 1);
+ 		if (!strcmp(argv[0], "-")) {
+ 			argv[0] = "<stdin>";
+ 			fp = stdin;
+--- a/expand.c
++++ b/expand.c
+@@ -1,15 +1,47 @@
+ /* See LICENSE file for copyright and license details. */
++#include <errno.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <maux.h>
+ 
+ #include "utf.h"
+ #include "util.h"
+ 
++static char outbuf[512];
++
+ static int     iflag      = 0;
+ static size_t *tablist    = NULL;
+ static size_t  tablistlen = 0;
+ 
++/* 7-bit byte reader: clear high bit, map CR/CRLF to one LF, push back a
++ * non-LF byte following CR.  -1 EOF, -2 pushback error (errno set). */
++static int
++nextbyte(FILE *fp)
++{
++	int c, n;
++
++	if (feof(fp))
++		return -1;
++	if ((c = getc(fp)) == EOF)
++		return -1;
++	c &= 0x7F;
++	if (c == '\r') {
++		c = '\n';
++		if (!feof(fp)) {
++			n = getc(fp);
++			if (n != EOF && (n & 0x7F) != '\n' &&
++			    ungetc(n, fp) == EOF) {
++				errno = EIO;
++				return -2;
++			}
++		}
++	}
++	return c;
++}
++
++
+ static size_t
+ parselist(const char *s)
+ {
+@@ -36,9 +68,9 @@
+ expand(const char *file, FILE *fp)
+ {
+ 	size_t bol = 1, col = 0, i;
+-	Rune r;
++	int r;
+ 
+-	while (efgetrune(&r, fp, file)) {
++	while ((r = nextbyte(fp)) >= 0) {
+ 		switch (r) {
+ 		case '\t':
+ 			if (tablistlen == 1)
+@@ -71,11 +103,14 @@
+ 			col++;
+ 			if (r != ' ')
+ 				bol = 0;
+-			efputrune(&r, stdout, "<stdout>");
++			putchar(r);
+ 			break;
+ 		}
+ 	}
+ 
++	if (r == -2)
++		eprintf("read %s:", file);
++
+ 	return 0;
+ }
+ 
+@@ -107,9 +142,17 @@
+ 
+ 	tablistlen = parselist(tl);
+ 
++	setvbuf(stdout, outbuf, _IOFBF, sizeof(outbuf));
++
+ 	if (!argc) {
++		maux_set_binary(0, 1);
+ 		expand("<stdin>", stdin);
+ 	} else {
++		int i;
++
++		for (i = 0; i < argc; i++)
++			if (!strcmp(argv[i], "-"))
++				maux_set_binary(0, 1);
+ 		for (; *argv; argc--, argv++) {
+ 			if (!strcmp(*argv, "-")) {
+ 				*argv = "<stdin>";
+--- a/unexpand.c
++++ b/unexpand.c
+@@ -1,15 +1,47 @@
+ /* See LICENSE file for copyright and license details. */
++#include <errno.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <maux.h>
+ 
+ #include "utf.h"
+ #include "util.h"
+ 
++static char outbuf[512];
++
+ static int     aflag      = 0;
+ static size_t *tablist    = NULL;
+ static size_t  tablistlen = 8;
+ 
++/* 7-bit byte reader: clear high bit, map CR/CRLF to one LF, push back a
++ * non-LF byte following CR.  -1 EOF, -2 pushback error (errno set). */
++static int
++nextbyte(FILE *fp)
++{
++	int c, n;
++
++	if (feof(fp))
++		return -1;
++	if ((c = getc(fp)) == EOF)
++		return -1;
++	c &= 0x7F;
++	if (c == '\r') {
++		c = '\n';
++		if (!feof(fp)) {
++			n = getc(fp);
++			if (n != EOF && (n & 0x7F) != '\n' &&
++			    ungetc(n, fp) == EOF) {
++				errno = EIO;
++				return -2;
++			}
++		}
++	}
++	return c;
++}
++
++
+ static size_t
+ parselist(const char *s)
+ {
+@@ -34,7 +66,7 @@
+ unexpandspan(size_t last, size_t col)
+ {
+ 	size_t off, i, j;
+-	Rune r;
++	int r;
+ 
+ 	if (tablistlen == 1) {
+ 		i = 0;
+@@ -45,10 +77,10 @@
+ 
+ 		r = '\t';
+ 		for (; last + tablist[i] <= col; last += tablist[i])
+-			efputrune(&r, stdout, "<stdout>");
++			putchar(r);
+ 		r = ' ';
+ 		for (; last < col; last++)
+-			efputrune(&r, stdout, "<stdout>");
++			putchar(r);
+ 	} else {
+ 		for (i = 0; i < tablistlen; i++)
+ 			if (col < tablist[i])
+@@ -58,23 +90,23 @@
+ 				break;
+ 		r = '\t';
+ 		for (; j < i; j++) {
+-			efputrune(&r, stdout, "<stdout>");
++			putchar(r);
+ 			last = tablist[j];
+ 		}
+ 		r = ' ';
+ 		for (; last < col; last++)
+-			efputrune(&r, stdout, "<stdout>");
++			putchar(r);
+ 	}
+ }
+ 
+ static void
+ unexpand(const char *file, FILE *fp)
+ {
+-	Rune r;
++	int r;
+ 	size_t last = 0, col = 0, i;
+ 	int bol = 1;
+ 
+-	while (efgetrune(&r, fp, file)) {
++	while ((r = nextbyte(fp)) >= 0) {
+ 		switch (r) {
+ 		case ' ':
+ 			if (!bol && !aflag)
+@@ -116,10 +148,12 @@
+ 			break;
+ 		}
+ 		if ((r != ' ' && r != '\t') || (!aflag && !bol))
+-			efputrune(&r, stdout, "<stdout>");
++			putchar(r);
+ 	}
+ 	if (last < col && (bol || aflag))
+ 		unexpandspan(last, col);
++	if (r == -2)
++		eprintf("read %s:", file);
+ }
+ 
+ static void
+@@ -150,9 +184,17 @@
+ 
+ 	tablistlen = parselist(tl);
+ 
++	setvbuf(stdout, outbuf, _IOFBF, sizeof(outbuf));
++
+ 	if (!argc) {
++		maux_set_binary(0, 1);
+ 		unexpand("<stdin>", stdin);
+ 	} else {
++		int i;
++
++		for (i = 0; i < argc; i++)
++			if (!strcmp(argv[i], "-"))
++				maux_set_binary(0, 1);
+ 		for (; *argv; argc--, argv++) {
+ 			if (!strcmp(*argv, "-")) {
+ 				*argv = "<stdin>";

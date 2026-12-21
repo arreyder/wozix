@@ -78,7 +78,8 @@ CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
 CLASSIC="$CLASSIC nice renice"            # A2-1619
 # A2-3092: promote the maux 65C02 ported sbase wc/cut/paste over the native
 # apps/maux release binaries (65C02 Port & Command Promotion Standard).
-SBASE_PORTS="wc cut paste"
+# A2-3123: ship the LF/CR/CRLF-safe sbase nl/expand/unexpand ports (patch 0011).
+SBASE_PORTS="wc cut paste nl expand unexpand"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -89,8 +90,8 @@ stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
 for t in $TOOLS $CLASSIC; do
     cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
 done
-# A2-3092: build the promoted sbase PORTS_SBASE tools in one parallel make
-# (they share libutil.a; stage_make_tools already built libmaux/crt0) and
+# A2-3092/A2-3123: build the promoted sbase PORTS_SBASE tools in one parallel
+# make (they share libutil.a; stage_make_tools already built libmaux/crt0) and
 # stage them over the release /bin.
 sbase_targets=()
 for t in $SBASE_PORTS; do
@@ -164,13 +165,16 @@ for t in $SBASE_PORTS; do
         exit 1
     }
     case "$t" in
-        wc) extra="libutil-oz, raw fd I/O, LF/CR/CRLF decode" ;;
-        cut) extra="libutil-oz, raw fd I/O, 4 KiB line cap" ;;
-        paste) extra="libutil-oz, raw fd I/O, 4 KiB per-source line cap" ;;
+        wc) extra="libutil-oz, raw fd I/O, LF/CR/CRLF decode"; patch="0013-maux-wc-cut-paste-raw-io.patch" ;;
+        cut) extra="libutil-oz, raw fd I/O, 4 KiB line cap"; patch="0013-maux-wc-cut-paste-raw-io.patch" ;;
+        paste) extra="libutil-oz, raw fd I/O, 4 KiB per-source line cap"; patch="0013-maux-wc-cut-paste-raw-io.patch" ;;
+        nl) extra="libutil-oz, LF/CR/CRLF conformance"; patch="0011-nl-expand-maux-conformance.patch" ;;
+        expand) extra="libutil-oz, LF/CR/CRLF conformance"; patch="0011-nl-expand-maux-conformance.patch" ;;
+        unexpand) extra="libutil-oz, LF/CR/CRLF conformance"; patch="0011-nl-expand-maux-conformance.patch" ;;
         *) echo "workstation: no manifest metadata for $t" >&2; exit 1 ;;
     esac
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" \
-        "third_party/src/sbase/$t.c + ports/sbase/patches/0013-maux-wc-cut-paste-raw-io.patch ($extra)" \
+        "third_party/src/sbase/$t.c + ports/sbase/patches/$patch ($extra)" \
         "sbase $SBASE_VERSION" \
         "make -Oz -ffunction-sections -fdata-sections via PORTS_SBASE (build/bin/ports/$t.bin)" \
         "$(sha256sum "$f" | cut -d' ' -f1)" \
@@ -435,7 +439,7 @@ for t in $REQUIRED_CALLERS; do
         { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
-# A2-3092: the promoted sbase wc/cut/paste replaced the release /bin members;
+# A2-3092/A2-3123: the promoted sbase ports replaced the release /bin members;
 # prove every one landed with its built bytes AND that /etc/bin-manifest.txt
 # read back from the image carries the matching name/sha256/bytes row.
 # A2-3199: prove the shipped /bin/echo and /bin/printf are byte-identical
@@ -446,8 +450,11 @@ manifest_header=$(head -n 1 "$W/etc/bin-manifest.readback")
 [ "$manifest_header" = "$(printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain')" ] ||
     { echo "workstation: bad /etc/bin-manifest.txt header" >&2; exit 1; }
 manifest_rows=$(awk 'NR > 1 && NF { n++ } END { print n + 0 }' "$W/etc/bin-manifest.readback")
-[ "$manifest_rows" -eq 7 ] ||
-    { echo "workstation: expected 7 manifest rows, got $manifest_rows" >&2; exit 1; }
+# A2-3123 + A2-3119 + A2-3199: sbase PORTS_SBASE rows plus patched native
+# sort/uniq and echo/printf rows.
+manifest_want=$(( $(echo $SBASE_PORTS | wc -w) + 2 + 2 ))
+[ "$manifest_rows" -eq "$manifest_want" ] ||
+    { echo "workstation: expected $manifest_want manifest rows, got $manifest_rows" >&2; exit 1; }
 for t in $SBASE_PORTS; do
     grep -Eq " ${t}\$" <<<"$bin_listing" ||
         { echo "workstation: sbase port /bin/$t missing from the image" >&2; exit 1; }
@@ -503,6 +510,11 @@ for t in echo printf; do
     echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
 echo "  shipped echo/printf match patched maux-patched builds; manifest rows present (A2-3199)"
+# A2-3123 bar 1: deterministic machine-readable /bin manifest.
+MANIFEST="${OUT%.*}.manifest.json"
+python3 -I -B scripts/write-bin-manifest.py --image "$OUT" \
+    --manifest "$MANIFEST" --git-sha "$STAMP_SHA"
+echo "  /bin manifest: $MANIFEST"
 # CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
 # the mid-flow hash table above is intermediate (A2-1534).
 card_summary_line "$OUT"
