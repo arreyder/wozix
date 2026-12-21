@@ -388,6 +388,8 @@ echo "== host-scripts: command option matrix (A2-2092/A2-2407) =="
 python3 -I -B scripts/test-command-option-matrix-host.py
 echo "== host-scripts: command option differential specs (A2-2315/A2-2407) =="
 python3 -I -B scripts/test-cmd-options-diff-host.py
+echo "== host-scripts: shipped dirname/basename/realpath/readlink option sim (A2-3155) =="
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
 echo "== host-scripts: minimal strict TNFS host reference (A2-2170) =="
 python3 -I -B "$REPO_ROOT/tools/test-a2_tnfs.py"
 echo "== host-scripts: TNFS 1.3 UDP oracle + vectors (A2-2186) =="
