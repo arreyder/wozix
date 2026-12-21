@@ -118,8 +118,15 @@ fn watcher_accepts_ticket_without_quarantine() {
     let watcher = std::env::var("A2_CI_WATCHER")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../a2-1111/scripts/ci-failure-watcher.py")
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let sibling = manifest.join("../../../a2-1111/scripts/ci-failure-watcher.py");
+            if sibling.exists() {
+                sibling
+            } else {
+                // A2-2898: standalone clones have no a2-1111 sibling;
+                // the watcher is tracked in this repo under scripts/.
+                manifest.join("../../scripts/ci-failure-watcher.py")
+            }
         });
     let watcher = watcher.canonicalize().unwrap_or(watcher);
     assert!(
