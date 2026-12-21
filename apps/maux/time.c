@@ -52,11 +52,14 @@ static void report(int posix, uint32_t real_cs, uint32_t user_cs, uint32_t sys_c
 }
 
 /* maux_spawn() with the execvp() PATH search: a name with a slash is used
- * as-is, otherwise PATH (default /bin) is walked left to right.  A missing
- * candidate is decided by stat() -- the kernel's spawn reports several
- * not-found refusals with its own codes, so errno alone cannot tell "no
- * such command" (127) from "found but not executable" (126) -- exactly the
- * probe msh's find_cmd uses.  Returns the pid, or -1 with errno. */
+ * as-is, otherwise PATH (default /bin) is walked left to right.  A2-2926:
+ * try spawn first, and stat() only a failed candidate to classify it.  The
+ * old stat-before-spawn duplicated every successful path lookup inside the
+ * measured interval (W15 `time -p true` paid two `/bin` scans).  The
+ * failure probe stays: the kernel's spawn reports several not-found
+ * refusals with its own codes, so errno alone cannot tell "no such command"
+ * (127) from "found but not executable" (126) -- the same probe msh's
+ * find_cmd uses.  Returns the pid, or -1 with errno. */
 static int spawn_cmd(char *const argv[], const unsigned char *fdact)
 {
     const char *file = argv[0];
@@ -64,12 +67,16 @@ static int spawn_cmd(char *const argv[], const unsigned char *fdact)
     struct stat sb;
     char buf[80];
     unsigned n;
-    int saved = ENOENT, pid;
+    int saved = ENOENT, pid, spawn_errno;
 
     if (strchr(file, '/')) {
+        if ((pid = maux_spawn(file, argv, fdact, maux_environ)) >= 0)
+            return pid;
+        spawn_errno = errno;
         if (stat(file, &sb) != 0)
             return -1;                  /* ENOENT -> 127, else 126 */
-        return maux_spawn(file, argv, fdact, maux_environ);
+        errno = spawn_errno;            /* exists, but not startable */
+        return -1;
     }
     if ((p = getenv("PATH")) == 0 || !*p)
         p = "/bin";
@@ -82,13 +89,15 @@ static int spawn_cmd(char *const argv[], const unsigned char *fdact)
             if (n && buf[n - 1] != '/')
                 buf[n++] = '/';
             strcpy(buf + n, file);
+            if ((pid = maux_spawn(buf, argv, fdact, maux_environ)) >= 0)
+                return pid;
+            spawn_errno = errno;
             if (stat(buf, &sb) != 0) {
                 if (errno != ENOENT)
                     saved = errno;
-            } else if ((pid = maux_spawn(buf, argv, fdact, maux_environ)) >= 0) {
-                return pid;
             } else {
-                return -1;              /* found but not startable */
+                errno = spawn_errno;    /* found but not startable */
+                return -1;
             }
         }
         if (!*e)
@@ -168,7 +177,6 @@ int main(int argc, char **argv)
     }
     have_tick = maux_tick(&ti) == 0;
     if (have_tick) {
-        t0 = ti.ticks;
         /* A2-2000: the blocking-wait pipe.  The child inherits the write
          * end as fd TC_PIPE_CHILD_FD, the parent keeps the read end and
          * closes its own copy, so the read end reports EOF the moment the
@@ -179,6 +187,19 @@ int main(int argc, char **argv)
             if (tc_fdact_dup3((unsigned char)pipefd[1], fdact) == 4) {
                 acts = fdact;
             } else {
+                close(pipefd[0]);
+                close(pipefd[1]);
+                pipefd[0] = pipefd[1] = -1;
+            }
+        }
+        /* A2-2926: t0 starts with the command spawn, not time's own pipe
+         * setup; sample it after the wrapper's infrastructure is ready. */
+        if (maux_tick(&ti) == 0) {
+            t0 = ti.ticks;
+        } else {
+            have_tick = 0;
+            acts = 0;
+            if (pipefd[0] >= 0) {
                 close(pipefd[0]);
                 close(pipefd[1]);
                 pipefd[0] = pipefd[1] = -1;
