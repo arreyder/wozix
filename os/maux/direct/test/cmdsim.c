@@ -7,7 +7,10 @@
  * against host buffers and resumes through a mailbox trampoline stub at
  * $FFF0 that restores A/X/carry and RTSes (vrEmu6502 has no register setters).
  *
- * Implemented calls (numbers from sdk/maux + liba): SYS_EXIT(2),
+ * Implemented calls (numbers from sdk/maux + liba): SYS_SPAWN(1)/
+ * SYS_EXIT(2)/SYS_WAIT(3) (A2-3063: spawn runs the resolved shipped
+ * binary as a child cmdsim via CMDSIM_BINDIR with guest argv/env lists;
+ * --env stages the env block, --clock sets the SYS_CLOCK image),
  * SYS_PSTAT(6)/CLOCK(7)/DUP2(9)/TICK(10)/FDSTAT(11)/TTYGEO(12)/
  * SIGNAL(14)/SIGPEND(15)/TTYMODE(16) (A2-3056 sh-startup stubs:
  * ttygeo fills 80x24, tick reports 0, sigpend reports none),
@@ -31,6 +34,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
 #include "vrEmu6502.h"
 
 #define LOAD_BASE 0x0800
@@ -55,6 +60,13 @@ static uint8_t *in_data; static size_t in_len, in_pos;
 static uint8_t *out_data; static size_t out_len, out_cap;
 static uint8_t *err_data; static size_t err_len, err_cap;
 static const char *out_path, *err_path;
+static uint8_t clockbuf[4] = {0, 0, 0, 0};   /* --clock HH*4: $BF90..$BF93 image */
+static const char *g_self;
+static char *fwd_tokens[128]; static int nfwd;  /* --rfile/--wfile/... forwarded to SPAWN children */
+static int spawn_status;                        /* SYS_WAIT result byte */
+static void fwd_push(const char *a, const char *b) {
+    if (nfwd + 2 <= 128) { fwd_tokens[nfwd++] = (char *)a; fwd_tokens[nfwd++] = (char *)b; }
+}
 static int guest_status = -1;
 static long syscall_count;
 
@@ -71,15 +83,16 @@ static void wr24(uint16_t a, uint32_t v) { ram[a] = v & 0xFF; ram[a + 1] = (v >>
 /* count-prefixed MLI pathname -> match by basename (driver passes unique names) */
 static void mli_path(uint16_t parm, char *dst, size_t cap) {
     uint8_t n = ram[parm];
-    size_t i, o = 0;
-    const char *last = NULL; size_t lastlen = 0;
+    size_t i, o = 0, seg = 0;
     for (i = 0; i < n; i++) {
         uint8_t c = ram[parm + 1 + i] & 0x7F;
-        if (c == '/') { if (o) { last = dst; lastlen = o; } o = 0; continue; }
+        if (c == '/') { seg = o; continue; }
         if (o + 1 < cap) dst[o++] = (char)c;
     }
-    dst[o] = 0;
-    if (o && last) { memmove(dst, last, lastlen); dst[lastlen] = 0; }
+    /* basename = final segment (A2-3063 fix: the A2-3051 version aliased
+       `last` to dst itself, so "/bin/printf" matched as "PRI") */
+    memmove(dst, dst + seg, o - seg);
+    dst[o - seg] = 0;
     for (size_t i = 0; dst[i]; i++)                 /* ProDOS names are uppercase */
         if (dst[i] >= 'a' && dst[i] <= 'z') dst[i] -= 32;
 }
@@ -92,6 +105,7 @@ static void file_reserve(File *f, size_t n) {
 }
 
 static uint8_t ret_a, ret_x; static int ret_carry;
+static uint8_t *readfile(const char *path, size_t *len);
 static void sys_ok(void) { ret_a = 0; ret_x = 0; ret_carry = 0; }
 static void sys_err(uint8_t e) { ret_a = e; ret_x = 0; ret_carry = 1; }
 
@@ -126,9 +140,86 @@ static void do_syscall(void) {
         for (int i = 0; i < 6; i++) ram[buf + i] = 0;
         sys_ok(); return;
     }
-    case 7: { /* SYS_CLOCK: buf=parm (2-byte ptr); write 4 zero bytes */
+    case 7: { /* SYS_CLOCK: buf=parm (2-byte ptr); write the --clock image */
         uint16_t buf = rdw(parm);
-        ram[buf] = ram[buf+1] = ram[buf+2] = ram[buf+3] = 0;
+        ram[buf] = clockbuf[0]; ram[buf+1] = clockbuf[1]; ram[buf+2] = clockbuf[2]; ram[buf+3] = clockbuf[3];
+        sys_ok(); return;
+    }
+    case 1: { /* SYS_SPAWN (A2-3063): parm=+0 path,+2 argv,+4 fdactions,+6 envp.
+                 Runs the resolved shipped binary as a child cmdsim process
+                 (same harness, CMDSIM_BINDIR) with the guest argv/env lists;
+                 child stdout/stderr append to our fd1/fd2 buffers, stdin is
+                 our remaining input. Status is delivered by SYS_WAIT. */
+        char path_s[256], base[128];
+        uint16_t argvp = rdw(parm + 2), envp = rdw(parm + 6);
+        {   /* read path string (hi-bit -> low) */
+            uint16_t a = rdw(parm); int o = 0;
+            while (ram[a] && o < 250) { path_s[o++] = (char)(ram[a++] & 0x7F); }
+            path_s[o] = 0;
+        }
+        char *argv_s[40]; int nargv = 0;
+        for (uint16_t a = argvp; a && nargv < 40; a += 2) {
+            uint16_t sp = rdw(a); if (!sp) break;
+            char *s = xrealloc(NULL, 512); int o = 0;
+            while (ram[sp] && o < 500) { s[o++] = (char)(ram[sp++] & 0x7F); } s[o] = 0;
+            argv_s[nargv++] = s;
+        }
+        char *env_s[64]; int nenv = 0;
+        if (envp) for (uint16_t a = envp; a && nenv < 64; a += 2) {
+            uint16_t sp = rdw(a); if (!sp) break;
+            char *s = xrealloc(NULL, 512); int o = 0;
+            while (ram[sp] && o < 500) { s[o++] = (char)(ram[sp++] & 0x7F); } s[o] = 0;
+            env_s[nenv++] = s;
+        }
+        const char *bd = getenv("CMDSIM_BINDIR");
+        const char *slash = strrchr(path_s, '/');
+        const char *bn = slash ? slash + 1 : path_s;
+        { size_t o = 0; while (bn[o] && o + 1 < sizeof base) { base[o] = bn[o]; o++; } base[o] = 0; }
+        for (int i = 0; base[i]; i++) if (base[i] >= 'A' && base[i] <= 'Z') base[i] += 32;
+        char childbin[512];
+        if (bd) {
+            size_t o = 0; const char *p = bd;
+            while (*p && o + 1 < sizeof childbin) childbin[o++] = *p++;
+            if (o && childbin[o - 1] != '/' && o + 1 < sizeof childbin) childbin[o++] = '/';
+            p = base;
+            while (*p && o + 1 < sizeof childbin) childbin[o++] = *p++;
+            childbin[o] = 0;
+        } else childbin[0] = 0;
+        FILE *probe = bd ? fopen(childbin, "rb") : NULL;
+        if (!probe) { sys_err(0x44); return; }
+        fclose(probe);
+        char intmpl[] = "/tmp/cmdsim-spawn-in-XXXXXX", outtmpl[] = "/tmp/cmdsim-spawn-out-XXXXXX", errtmpl[] = "/tmp/cmdsim-spawn-err-XXXXXX";
+        int ifd = mkstemp(intmpl), ofd = mkstemp(outtmpl), efd = mkstemp(errtmpl);
+        if (ifd < 0 || ofd < 0 || efd < 0) { sys_err(0x46); return; }
+        if (in_data && in_len > in_pos) { ssize_t w = write(ifd, in_data + in_pos, in_len - in_pos); (void)w; }
+        close(ifd); close(ofd); close(efd);
+        pid_t pid = fork();
+        if (pid == 0) {
+            char selfbuf[512];
+            ssize_t n = readlink("/proc/self/exe", selfbuf, sizeof selfbuf - 1);
+            const char *exe = "/proc/self/exe";
+            if (n > 0) { selfbuf[n] = 0; exe = selfbuf; }
+            char *cargv[220]; int ci = 0;
+            cargv[ci++] = (char *)exe; cargv[ci++] = childbin; cargv[ci++] = intmpl; cargv[ci++] = outtmpl; cargv[ci++] = errtmpl; cargv[ci++] = "20000000";
+            for (int i = 0; i < nargv && ci < 200; i++) { cargv[ci++] = "--arg"; cargv[ci++] = argv_s[i]; }
+            for (int i = 0; i < nenv && ci < 200; i++) { cargv[ci++] = "--env"; cargv[ci++] = env_s[i]; }
+            for (int i = 0; i < nfwd && ci < 210; i++) cargv[ci++] = fwd_tokens[i];
+            cargv[ci] = NULL;
+            execv(exe, cargv);
+            _exit(125);
+        }
+        int wst = 0; waitpid(pid, &wst, 0);
+        spawn_status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 125;
+        {   size_t n; uint8_t *b = readfile(outtmpl, &n); append(&out_data, &out_len, &out_cap, b, n); free(b);
+            b = readfile(errtmpl, &n); append(&err_data, &err_len, &err_cap, b, n); free(b); }
+        unlink(intmpl); unlink(outtmpl); unlink(errtmpl);
+        for (int i = 0; i < nargv; i++) free(argv_s[i]);
+        for (int i = 0; i < nenv; i++) free(env_s[i]);
+        ret_a = 1; ret_x = 0; ret_carry = 0; return;
+    }
+    case 3: { /* SYS_WAIT: parm = ptr to 1-byte status-out */
+        uint16_t sp = rdw(parm);
+        ram[sp] = (uint8_t)spawn_status;
         sys_ok(); return;
     }
     case 9: { /* SYS_DUP2: parm+0=oldfd, parm+1=newfd; returns newfd */
@@ -296,13 +387,20 @@ int main(int argc, char **argv) {
     out_path = argv[3]; err_path = argv[4];
     long maxcycles = atol(argv[5]);
     const char *args[32]; int nargs = 0;
+    const char *envs[64]; int nenvs = 0;
+    g_self = argv[0];
     for (int i = 6; i < argc; i++) {
         if (!strcmp(argv[i], "--arg") && i + 1 < argc) args[nargs++] = argv[++i];
-        else if (!strcmp(argv[i], "--rfile") && i + 1 < argc) load_named(argv[++i], 0, 0);
-        else if (!strcmp(argv[i], "--wfile") && i + 1 < argc) load_named(argv[++i], 1, 0);
-        else if (!strcmp(argv[i], "--dir") && i + 1 < argc) load_named(argv[i + 1], 0, 1), i++;
+        else if (!strcmp(argv[i], "--env") && i + 1 < argc) envs[nenvs++] = argv[++i];
+        else if (!strcmp(argv[i], "--clock") && i + 1 < argc) {
+            const char *h = argv[++i]; fwd_push("--clock", (char *)h);
+            for (int k = 0; k < 4; k++) { unsigned v; if (sscanf(h + 2 * k, "%2x", &v) != 1) return 125; clockbuf[k] = (uint8_t)v; }
+        }
+        else if (!strcmp(argv[i], "--rfile") && i + 1 < argc) { fwd_push("--rfile", argv[i + 1]); load_named(argv[++i], 0, 0); }
+        else if (!strcmp(argv[i], "--wfile") && i + 1 < argc) { fwd_push("--wfile", argv[i + 1]); load_named(argv[++i], 1, 0); }
+        else if (!strcmp(argv[i], "--dir") && i + 1 < argc) { fwd_push("--dir", argv[i + 1]); load_named(argv[i + 1], 0, 1), i++; }
         else if ((!strcmp(argv[i], "--ftyp") || !strcmp(argv[i], "--acc") || !strcmp(argv[i], "--blks")) && i + 1 < argc) {
-            const char *spec = argv[++i]; const char *eq = strchr(spec, '='); if (!eq) return 125;
+            const char *spec = argv[++i]; fwd_push(argv[i - 1], (char *)spec); const char *eq = strchr(spec, '='); if (!eq) return 125;
             char nm[64]; size_t nl = (size_t)(eq - spec); if (nl >= sizeof nm) nl = sizeof nm - 1;
             memcpy(nm, spec, nl); nm[nl] = 0;
             for (size_t k = 0; nm[k]; k++) if (nm[k] >= 'a' && nm[k] <= 'z') nm[k] -= 32;
@@ -328,7 +426,15 @@ int main(int argc, char **argv) {
         ram[sp++] = 0;
     }
     wrw(0x0201 + 2 * nargs, 0);
-    ram[0x0201 + 2 * nargs + 2] = 0; /* envc = 0 */
+    /* env block (A2-3063): envc at ARGV+2*argc, envp ptrs follow, strings
+       continue in the $0300 region after the argv strings. */
+    uint16_t envc_at = 0x0201 + 2 * nargs;
+    ram[envc_at] = (uint8_t)nenvs;
+    for (int i = 0; i < nenvs; i++) {
+        wrw(envc_at + 1 + 2 * i, sp);
+        for (const char *s = envs[i]; *s; s++) ram[sp++] = (uint8_t)(*s | 0x80);
+        ram[sp++] = 0;
+    }
 
     /* return trampoline at $FFE0 (clear of the $FFFC vectors): pha; lda $FE02; cmp #1; pla; ldx $FE01; lda $FE00; rts */
     uint8_t stub[] = {0x48, 0xAD, 0x02, 0xFE, 0xC9, 0x01, 0x68, 0xAE, 0x01, 0xFE, 0xAD, 0x00, 0xFE, 0x60};
