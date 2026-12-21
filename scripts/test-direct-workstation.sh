@@ -196,6 +196,9 @@ stage_boot() {
     # and mixed text, raw card bytes (the -n/width matrix, file and pipe).
     timeout 1800 python3 -I -B scripts/check-a2-3352-head-fold-lf-sim.py "$W/sim" \
         "$W/sp.bin" "$W/headfold" "$W/ws.hdv" "$ROOT"
+    # A2-3033: shipped 65C02 /bin/{grep,sed,diff,cmp} option/encoding suite
+    timeout 1800 python3 -I -B scripts/check-command-option-grep-sed-diff-cmp-sim.py \
+        "$W/sim" "$W/sp.bin" "$W/grepsed" "$W/ws.hdv" "$ROOT"
 }
 
 stage_ssc() {
