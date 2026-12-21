@@ -87,7 +87,6 @@ pub fn a2minix_bin() -> Result<PathBuf, String> {
             .current_dir(&src_dir)
             .env("GOFLAGS", "-buildvcs=false")
             .env("GOPROXY", "off")
-            .env("GOTOOLCHAIN", "local")
             .env("GOCACHE", dir.join("gocache"))
             .output()
             .map_err(|e| format!("spawn go build a2minix: {e}"))?;
@@ -240,7 +239,6 @@ fn build_exe(mode: AmnMut) -> Result<PathBuf, String> {
         .env("GOCACHE", dir.join("gocache"))
         .env("GOFLAGS", "-mod=mod -buildvcs=false")
         .env("GOPROXY", "off")
-        .env("GOTOOLCHAIN", "local")
         .output()
         .map_err(|e| format!("spawn go: {e}"))?;
     if !st.status.success() {

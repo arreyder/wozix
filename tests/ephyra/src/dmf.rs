@@ -449,7 +449,6 @@ fn build_base() -> Result<PathBuf, String> {
             .current_dir(&tree)
             .env("GOFLAGS", "-buildvcs=false")
             .env("GOPROXY", "off")
-            .env("GOTOOLCHAIN", "local")
             .env("GOCACHE", dir.join("gocache"))
             .output()
             .map_err(|e| format!("spawn go: {e}"))?;
