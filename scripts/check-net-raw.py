@@ -188,10 +188,10 @@ def main():
                 tel.close()
                 web.close()
             assert suite['status'](read) == {'R1': '0', 'R2': '0', 'R3': '0', 'R4': '0'}, (suite['status'](read), read('/root/x11'), text)
-            # nget writes the gateway's reconstructed HTTP response, headers included.
+            # A2-2801: nget -o strips the leading HTTP status line and headers
+            # and writes the body byte-for-byte; no HTTP/ prefix may leak.
             raw = read('/root/nget') or b''
-            headers, sep, response = raw.partition(b'\r\n\r\n')
-            assert headers.startswith(b'HTTP/1.0 200 ') and sep and response == body, raw
+            assert raw == body and not raw.startswith(b'HTTP/'), (raw[:64], len(raw), len(body))
             assert b'NETRAWT PASS' in plain(read('/root/probe')), text
             assert b'TELNET-RAW-OK' in plain(read('/root/tel')), text
             assert received and received[0][0] == body, (text, received)
