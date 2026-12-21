@@ -102,27 +102,7 @@ const LHI_MARKERS: [(&str, &str); 12] = [
 /// Resolve the read-only A2-1373 tree (`$A2_LHI_TREE`, the sibling
 /// `a2-1373` worktree, then this repo once merged).
 pub fn lhi_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_LHI_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1373"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if lhi_markers_ok(&p) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned A2-1373 revision tree ({}); set A2_LHI_TREE (lsslot_core.h sha256 {})",
-        tried.join(", "),
-        LHI_CORE_SHA256
-    ))
+    crate::pin_tree::resolve_per_file(Some("A2_LHI_TREE"), &["a2-1373"], &[crate::pin_tree::PinFile { rel: "apps/maux/lsslot_core.h", sha: LHI_CORE_SHA256 }, crate::pin_tree::PinFile { rel: "apps/maux/lsslot.c", sha: LHI_LSSLOT_SHA256 }, crate::pin_tree::PinFile { rel: "apps/maux/lsslot_host_test.c", sha: LHI_HOSTTEST_SHA256 }, crate::pin_tree::PinFile { rel: "scripts/check-lsslot-cogs-io.py", sha: LHI_AUDIT_COGS_SHA256 }, crate::pin_tree::PinFile { rel: "scripts/check-lsslot-rom.py", sha: LHI_AUDIT_ROM_SHA256 }])
 }
 
 fn sha_of(p: &Path) -> Option<String> {

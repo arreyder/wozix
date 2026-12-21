@@ -65,28 +65,9 @@ const LVP_MARKERS: [(&str, &str); 5] = [
 
 /// Resolve the read-only A2-1250 tree (`$A2_LVP_TREE`, the sibling
 /// `a2-1263` worktree, then this repo once merged).
+const LVP_LSSLOT_C_SHA: &str = "e744f0028bb29e6c8fd43cac58f5cb12631641afe98649ba42995690c4f1b951";
 pub fn lvp_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_LVP_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1263"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if lvp_markers_ok(&p) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no pinned A2-1250 revision tree ({}); set A2_LVP_TREE (lsslot_core.h sha256 {})",
-        tried.join(", "),
-        LVP_CORE_SHA256
-    ))
+    crate::pin_tree::resolve_per_file(Some("A2_LVP_TREE"), &["a2-1263"], &[crate::pin_tree::PinFile { rel: "apps/maux/lsslot_core.h", sha: LVP_CORE_SHA256 }, crate::pin_tree::PinFile { rel: "apps/maux/lsslot.c", sha: LVP_LSSLOT_C_SHA }])
 }
 
 fn lvp_markers_ok(p: &Path) -> bool {

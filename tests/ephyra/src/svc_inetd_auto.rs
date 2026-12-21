@@ -69,27 +69,13 @@ const SIA_MARKERS: [(&str, &str); 3] = [
 /// Resolve the read-only A2-1246 revision tree (`$A2_SIA_TREE`, the sibling
 /// `a2-1246` worktree, then this repo once A2-1246 is merged). Errors when no
 /// candidate carries the A2-1246 markers.
+const SIA_SERVICE_SHA: &str = "093ac8958f44566e6b07c364e46f176b6ba8a42b3e9c47ecd74b73320259bda9";
+const SIA_INETD_CONF_SHA: &str = "719b7710d74fc5b805488e787e4f31ed636f39459641d19c7958e182da89a34b";
+const SIA_RC_CONF_SHA: &str = "cc58fe42dba3169f77b311a01c54ca53d08ac403dac673c4e24c7dd9f0f93927";
+const SIA_W5100_SHA: &str = "10cccc12b41d217d98fb0fcbd7cf696f5ecb3309ec890b76c64e272b26e35048";
+const SIA_KSOCK_SHA: &str = "5731c938f11ca6511599dad245bdff40b9459b44070dd239771c01aa5511d883";
 pub fn sia_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_SIA_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1246"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if sia_markers_ok(&p) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no A2-1246 revision tree ({}); set A2_SIA_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve_per_file(Some("A2_SIA_TREE"), &["a2-1246"], &[crate::pin_tree::PinFile { rel: "apps/maux/service.c", sha: SIA_SERVICE_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/inetd_conf.h", sha: SIA_INETD_CONF_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/rc_conf.h", sha: SIA_RC_CONF_SHA }, crate::pin_tree::PinFile { rel: "os/maux/direct/drv/w5100.s", sha: SIA_W5100_SHA }, crate::pin_tree::PinFile { rel: "sdk/maux/include/ksock.h", sha: SIA_KSOCK_SHA }])
 }
 
 fn sia_markers_ok(p: &Path) -> bool {

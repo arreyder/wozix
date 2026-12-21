@@ -64,27 +64,15 @@ const GIA_MARKERS: [(&str, &str); 4] = [
 
 /// Resolve the read-only A2-1247 tree (`$A2_GIA_TREE`, the sibling
 /// `a2-1247` worktree, then this repo once merged).
+const GIA_RC_CONF_SHA: &str = "6b659688bb407b428abf9c1ddbdb4ce867dca6f1b97fa06dd909ce8906815e10";
+const GIA_SERVICE_SHA: &str = "6a020be25d0ca146929786263171c263c04c5ca26f477f9a0670a1cc829d56fc";
+const GIA_SSC_CORE_SHA: &str = "76c5325dee864d89f3df070734fc3ce67263d833b96b31a6413558fc96635e48";
+const GIA_SSC_SLOT_SHA: &str = "12752873717e31fc2a6a9cd9bcb9ae77621450204a6d1b756e6d55651dc7bc39";
+const GIA_GETTY_SHA: &str = "e38f4cb75a13d01f0191210b187431c22274cc3aabc525a4229b7e41eb5d5aa1";
+const GIA_STTY_CORE_SHA: &str = "ecbfd4592aad679d2b329b4b84dbfb7e3a9daa1714120d39ed8f993ba665c997";
+const GIA_PGREP_CORE_SHA: &str = "11616fa82e78638f618d5a0296523fbe8bd84eb65d5471d47cb374f6940ca38f";
 pub fn gia_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_GIA_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1247"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if gia_markers_ok(&p) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no A2-1247 revision tree ({}); set A2_GIA_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve_per_file(Some("A2_GIA_TREE"), &["a2-1247"], &[crate::pin_tree::PinFile { rel: "apps/maux/rc_conf.h", sha: GIA_RC_CONF_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/service.c", sha: GIA_SERVICE_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/ssc_core.h", sha: GIA_SSC_CORE_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/ssc_slot.h", sha: GIA_SSC_SLOT_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/getty.c", sha: GIA_GETTY_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/stty_core.h", sha: GIA_STTY_CORE_SHA }, crate::pin_tree::PinFile { rel: "apps/maux/pgrep_core.h", sha: GIA_PGREP_CORE_SHA }])
 }
 
 fn gia_markers_ok(p: &Path) -> bool {

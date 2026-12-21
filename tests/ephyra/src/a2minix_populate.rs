@@ -63,14 +63,40 @@ pub fn a2minix_bin() -> Result<PathBuf, String> {
             return Ok(p.clone());
         }
     }
-    Err(format!(
-        "a2minix not found (tried {}); set A2_A2MINIX_BIN",
-        cands
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
+    // A2-2898: standalone fallback -- build the settled tool from
+    // the pinned Go sources (dirty_cycle::dc_files at DC_REV).
+    let src_dir = a2minix_src()?;
+    let dir = crate::tmp::track_path(
+        std::env::temp_dir().join(format!("a2-ephyra-a2minix-built-{}", std::process::id())),
+    );
+    let bin = dir.join("a2minix");
+    if !bin.exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let go = std::env::var("A2_GO").unwrap_or_else(|_| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".local/bin/go").display().to_string())
+                .unwrap_or_else(|| "go".to_string())
+        });
+        let st = std::process::Command::new(go)
+            .arg("build")
+            .arg("-o")
+            .arg(&bin)
+            .arg("./cmd/a2minix")
+            .current_dir(&src_dir)
+            .env("GOFLAGS", "-buildvcs=false")
+            .env("GOPROXY", "off")
+            .env("GOTOOLCHAIN", "local")
+            .env("GOCACHE", dir.join("gocache"))
+            .output()
+            .map_err(|e| format!("spawn go build a2minix: {e}"))?;
+        if !st.status.success() {
+            return Err(format!(
+                "go build a2minix failed: {}",
+                String::from_utf8_lossy(&st.stderr)
+            ));
+        }
+    }
+    Ok(bin)
 }
 
 /// The settled A2-1191 source tree (for the mutation builds).
@@ -92,14 +118,10 @@ pub fn a2minix_src() -> Result<PathBuf, String> {
             return Ok(p.clone());
         }
     }
-    Err(format!(
-        "a2minix source not found (tried {}); set A2_A2MINIX_SRC",
-        cands
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
+    // A2-2898: standalone fallback -- materialize the pinned Go
+    // sources from git objects (same pin set as dirty_cycle).
+    crate::pin_tree::materialize_per_file(&r, &crate::dirty_cycle::dc_files())
+        .map_err(|e| format!("a2minix source not found (tried {}); set A2_A2MINIX_SRC; {e}", cands.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")))
 }
 
 /// One mutation of the tool under test.

@@ -106,26 +106,7 @@ const GIR_KSTAT_SHIM: &str = include_str!("getty_ssc_irq/kstat_shim.h");
 /// Resolve the read-only A2-1263 tree (`$A2_GSI_TREE`, the sibling
 /// `a2-1263` worktree, then this repo once merged).
 pub fn gir_tree() -> Result<PathBuf, String> {
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("A2_GSI_TREE") {
-        cands.push(PathBuf::from(p));
-    }
-    let root = crate::driver::root();
-    if let Some(parent) = root.parent() {
-        cands.push(parent.join("a2-1263"));
-    }
-    cands.push(root);
-    let mut tried = Vec::new();
-    for p in cands {
-        if gir_markers_ok(&p) {
-            return Ok(p);
-        }
-        tried.push(p.display().to_string());
-    }
-    Err(format!(
-        "no A2-1263 revision tree ({}); set A2_GSI_TREE",
-        tried.join(", ")
-    ))
+    crate::pin_tree::resolve_per_file(Some("A2_GSI_TREE"), &["a2-1263"], &[crate::pin_tree::PinFile { rel: "apps/maux/ssc_core.h", sha: GIR_SSC_CORE_SHA256 }, crate::pin_tree::PinFile { rel: "apps/maux/stty_core.h", sha: GIR_STTY_CORE_SHA256 }, crate::pin_tree::PinFile { rel: "apps/maux/ssc_slot.h", sha: GIR_SSC_SLOT_SHA256 }, crate::pin_tree::PinFile { rel: "apps/maux/getty.c", sha: GIR_GETTY_C_SHA256 }, crate::pin_tree::PinFile { rel: "apps/maux/stty.c", sha: GIR_STTY_C_SHA256 }, crate::pin_tree::PinFile { rel: "apps/maux/pgrep_core.h", sha: GIR_PGREP_CORE_SHA256 }])
 }
 
 fn gir_markers_ok(p: &Path) -> bool {

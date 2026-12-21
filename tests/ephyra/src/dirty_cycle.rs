@@ -84,7 +84,7 @@ pub fn dc_vfs_dir() -> Result<PathBuf, String> {
 }
 
 pub const DC_REV: &str = "ac4afe0065f5913af925b94de2dd4eadc74b34f0";
-fn dc_files() -> Vec<crate::pin_tree::PinFile<'static>> {
+pub fn dc_files() -> Vec<crate::pin_tree::PinFile<'static>> {
     use crate::pin_tree::PinFile;
     vec![
         PinFile { rel: "apps/maux/fsck_core.h", sha: "901b3006c4b1137c76e37fa88159718f02f73e20e38c5393c74a86a7074ac97a" },
