@@ -8,7 +8,10 @@
  * $FFF0 that restores A/X/carry and RTSes (vrEmu6502 has no register setters).
  *
  * Implemented calls (numbers from sdk/maux + liba): SYS_EXIT(2),
- * SYS_FDSTAT(11), SYS_SIGNAL(14), SYS_CREAT($C0), SYS_GFI($C4),
+ * SYS_PSTAT(6)/CLOCK(7)/DUP2(9)/TICK(10)/FDSTAT(11)/TTYGEO(12)/
+ * SIGNAL(14)/SIGPEND(15)/TTYMODE(16) (A2-3056 sh-startup stubs:
+ * ttygeo fills 80x24, tick reports 0, sigpend reports none),
+ * SYS_CREAT($C0), SYS_GFI($C4, access/file_type/blocks fields),
  * SYS_SETPFX($C6)/GETPFX($C7), SYS_OPEN($C8), SYS_READ($CA),
  * SYS_WRITE($CB), SYS_CLOSE($CC), SYS_FLUSH($CD), SYS_SETMARK($CE),
  * SYS_GETMARK($CF), SYS_SETEOF($D0), SYS_GETEOF($D1). Anything else returns
@@ -43,7 +46,7 @@
 static uint8_t ram[65536];
 static VrEmu6502 *cpu;
 
-typedef struct { char name[64]; uint8_t *data; size_t len, cap; int is_dir; } File;
+typedef struct { char name[64]; uint8_t *data; size_t len, cap; int is_dir; uint8_t ftyp, acc; int blks_ovr; } File;
 static File files[MAXFILES]; static int nfiles;
 typedef struct { int open; int fileidx; size_t pos; int writable; } Fd;
 static Fd fds[MAXFDS];
@@ -112,9 +115,39 @@ static void do_syscall(void) {
     case 11: { /* SYS_FDSTAT: parm byte = fd; A = type, carry = error bit */
         uint8_t fd = ram[parm];
         if (fd >= MAXFDS) { ret_a = 0x43; ret_x = 1; ret_carry = 0; return; }
-        ret_a = (fd < 3) ? 0x80 : 3; ret_x = 0; ret_carry = 0; return;
+        ret_a = (fd == 0 && getenv("CMDSIM_STDIN_PIPE")) ? 1 : (fd < 3) ? 0x80 : 3; ret_x = 0; ret_carry = 0; return;
     }
     case 14: /* SYS_SIGNAL: best-effort, always succeeds here */
+        sys_ok(); return;
+    case 15: /* SYS_SIGPEND: no signals ever pending in the sim */
+        ret_a = 0; ret_x = 0; ret_carry = 0; return;
+    case 6: { /* SYS_PSTAT: zero the 6-byte record at buf=parm+1 */
+        uint16_t buf = rdw(parm + 1);
+        for (int i = 0; i < 6; i++) ram[buf + i] = 0;
+        sys_ok(); return;
+    }
+    case 7: { /* SYS_CLOCK: buf=parm (2-byte ptr); write 4 zero bytes */
+        uint16_t buf = rdw(parm);
+        ram[buf] = ram[buf+1] = ram[buf+2] = ram[buf+3] = 0;
+        sys_ok(); return;
+    }
+    case 9: { /* SYS_DUP2: parm+0=oldfd, parm+1=newfd; returns newfd */
+        uint8_t o = ram[parm], n = ram[parm + 1];
+        if (o >= MAXFDS || n >= MAXFDS || !fds[o].open) { sys_err(0x43); return; }
+        if (o != n) fds[n] = fds[o];
+        ret_a = n; ret_x = 0; ret_carry = 0; return;
+    }
+    case 10: { /* SYS_TICK: buf=parm (2-byte ptr); deterministic 0 ticks */
+        uint16_t buf = rdw(parm);
+        ram[buf] = 0; ram[buf+1] = 0;
+        sys_ok(); return;
+    }
+    case 12: { /* SYS_TTYGEO: buf=parm, fd=parm+2; 80x24, backend 0, discipline 0 */
+        uint16_t buf = rdw(parm);
+        ram[buf] = 80; ram[buf+1] = 24; ram[buf+2] = 0; ram[buf+3] = 0;
+        sys_ok(); return;
+    }
+    case 16: /* SYS_TTYMODE: accept, no state */
         sys_ok(); return;
     case 0xC0: { /* SYS_CREAT: ProDOS CREATE: duplicate name -> $47, no truncation */
         char name[64]; mli_path(rdw(parm + 1), name, sizeof name);
@@ -134,8 +167,10 @@ static void do_syscall(void) {
         char name[64]; mli_path(rdw(parm + 1), name, sizeof name);
         int idx = find_file(name);
         if (idx < 0) { sys_err(0x44); return; }
+        ram[parm + 3] = files[idx].acc;
+        ram[parm + 4] = files[idx].ftyp;
         ram[parm + 7] = files[idx].is_dir ? 0x0D : 0x01;
-        wrw(parm + 8, (uint16_t)(files[idx].len / 512));
+        wrw(parm + 8, (uint16_t)(files[idx].blks_ovr >= 0 ? (size_t)files[idx].blks_ovr : (files[idx].len + 511) / 512));
         sys_ok(); return;
     }
     case 0xC7: { /* SYS_GETPFX: parm+1 = buffer, count-prefixed "/IN" */
@@ -243,7 +278,7 @@ static void load_named(const char *spec, int writable, int is_dir) {
     memcpy(f->name, spec, nl); f->name[nl] = 0;
     for (size_t i = 0; f->name[i]; i++)
         if (f->name[i] >= 'a' && f->name[i] <= 'z') f->name[i] -= 32;
-    f->is_dir = is_dir;
+    f->is_dir = is_dir; f->ftyp = 0x04; f->acc = 0xE5; f->blks_ovr = -1;
     if (!is_dir) {
         if (writable) { /* preload existing host content (tee -a / truncate cases) */
             FILE *probe = fopen(eq + 1, "rb");
@@ -266,6 +301,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rfile") && i + 1 < argc) load_named(argv[++i], 0, 0);
         else if (!strcmp(argv[i], "--wfile") && i + 1 < argc) load_named(argv[++i], 1, 0);
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) load_named(argv[i + 1], 0, 1), i++;
+        else if ((!strcmp(argv[i], "--ftyp") || !strcmp(argv[i], "--acc") || !strcmp(argv[i], "--blks")) && i + 1 < argc) {
+            const char *spec = argv[++i]; const char *eq = strchr(spec, '='); if (!eq) return 125;
+            char nm[64]; size_t nl = (size_t)(eq - spec); if (nl >= sizeof nm) nl = sizeof nm - 1;
+            memcpy(nm, spec, nl); nm[nl] = 0;
+            for (size_t k = 0; nm[k]; k++) if (nm[k] >= 'a' && nm[k] <= 'z') nm[k] -= 32;
+            int idx = find_file(nm); if (idx < 0) { fprintf(stderr, "cmdsim: attr for unknown file %s\n", nm); return 125; }
+            if (!strcmp(argv[i - 1], "--ftyp")) files[idx].ftyp = (uint8_t)strtol(eq + 1, NULL, 0);
+            else if (!strcmp(argv[i - 1], "--acc")) files[idx].acc = (uint8_t)strtol(eq + 1, NULL, 0);
+            else files[idx].blks_ovr = (int)strtol(eq + 1, NULL, 0);
+        }
         else { fprintf(stderr, "cmdsim: bad option %s\n", argv[i]); return 125; }
     }
     size_t binlen; uint8_t *bin = readfile(binpath, &binlen);
