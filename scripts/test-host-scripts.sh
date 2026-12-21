@@ -723,6 +723,8 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     # the deterministic vrEmu6502 $FF00 shim; cardless checkouts run the tracked
     # structural/wiring stage and report that the binary stage needs the card.
     python3 -I -B "$REPO_ROOT/scripts/test-a2-3095-cmd-sim.py"
+    echo "== host-scripts: shipped 65C02 cp/mv/rm/mkdir sim suite (A2-3053) =="
+    python3 -I -B scripts/test-a2-cp-mv-rm-mkdir-sim.py
 }
 
 job_tnfs() {
