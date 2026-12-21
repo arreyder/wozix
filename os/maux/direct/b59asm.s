@@ -738,3 +738,612 @@ path_enter:
         sta     ($02),y
 5:      lda     #0
         rts
+
+
+; ---------------------------------------------------------------------
+; A2-2961: pd_to_prodos(uint32_t t, uint8_t *out): Unix seconds to a
+; ProDOS date/time pair (4 bytes, out[0..1] date and out[2..3] time).
+; t = A:X:rc2:rc3, out = rc4:rc5.  The compiled C cost 653 B of Bank 59
+; (its save frame and 16-bit loops); this keeps rc20..rc31 untouched and
+; uses rc2..rc19 only between the two libgcc calls.  test-b59-asm.sh
+; compares it with the C reference on mos-sim.
+        .section .zp.bss,"aw",@nobits
+.Ltp_t:    .zero 4
+.Ltp_days: .zero 2
+
+        .section .rodata
+.Ltp_blo:
+        .byte   0,31,59,90,120,151,181,212,243,17,48,78
+.Ltp_bhi:
+        .byte   0,0,0,0,0,0,0,0,0,1,1,1
+
+        .section .text.pddate,"ax",@progbits
+        .globl  pd_to_prodos
+pd_to_prodos:
+        sta     .Ltp_t
+        stx     .Ltp_t+1
+        lda     $02
+        sta     .Ltp_t+2
+        lda     $03
+        sta     .Ltp_t+3
+        ldy     #0
+        lda     #0
+        sta     ($04),y
+        iny
+        sta     ($04),y
+        iny
+        sta     ($04),y
+        iny
+        sta     ($04),y
+        lda     .Ltp_t
+        ora     .Ltp_t+1
+        ora     .Ltp_t+2
+        ora     .Ltp_t+3
+        bne     .Ltp_go
+        rts
+.Ltp_go:
+        lda     $04
+        pha
+        lda     $05
+        pha
+; days = t / 86400 (== (t / 60) / 1440)
+        lda     .Ltp_t+2
+        sta     $02
+        lda     .Ltp_t+3
+        sta     $03
+        lda     #$80
+        sta     $04
+        lda     #$51
+        sta     $05
+        lda     #$01
+        sta     $06
+        stz     $07
+        ldx     .Ltp_t+1
+        lda     .Ltp_t
+        jsr     __udivsi3
+        sta     .Ltp_days
+        stx     .Ltp_days+1
+; m = t / 60; only its low 16 bits are needed for minute of day
+        lda     .Ltp_t+2
+        sta     $02
+        lda     .Ltp_t+3
+        sta     $03
+        lda     #$3c
+        sta     $04
+        stz     $05
+        stz     $06
+        stz     $07
+        ldx     .Ltp_t+1
+        lda     .Ltp_t
+        jsr     __udivsi3
+        pha                     ; m low
+        txa
+        pha                     ; m high
+; minutes = (m - days * 1440) mod 65536, in 0..1439
+        lda     #$a0
+        sta     $02
+        lda     #$05
+        sta     $03
+        ldx     .Ltp_days+1
+        lda     .Ltp_days
+        jsr     __mulhi3
+        sta     $0e
+        stx     $0f
+        pla
+        sta     $02
+        pla
+        sec
+        sbc     $0e
+        sta     $0a
+        lda     $02
+        sbc     $0f
+        sta     $0b
+        pla                     ; out high -> $03
+        sta     $03
+        pla                     ; out low -> $02
+        sta     $02
+; year = 1970 + days: first whole 4-year blocks (1461 days)
+        lda     #$b2
+        sta     $0c
+        lda     #$07
+        sta     $0d
+.Ltp_y4:
+        lda     .Ltp_days+1
+        cmp     #$05
+        bne     .Ltp_y4hi
+        lda     .Ltp_days
+        cmp     #$b5
+        bcc     .Ltp_yr
+.Ltp_y4hi:
+        bcc     .Ltp_yr
+        lda     .Ltp_days
+        sec
+        sbc     #$b5
+        sta     .Ltp_days
+        lda     .Ltp_days+1
+        sbc     #$05
+        sta     .Ltp_days+1
+        lda     $0c
+        clc
+        adc     #4
+        sta     $0c
+        bcc     .Ltp_y4
+        inc     $0d
+        bra     .Ltp_y4
+; last 0..3 years
+.Ltp_yr:
+        lda     #$6d
+        sta     $0e
+        lda     #$01
+        sta     $0f
+        lda     $0c
+        and     #3
+        bne     .Ltp_ycmp
+        inc     $0e
+.Ltp_ycmp:
+        lda     .Ltp_days
+        cmp     $0e
+        lda     .Ltp_days+1
+        sbc     $0f
+        bcc     .Ltp_mstart
+        lda     .Ltp_days
+        sec
+        sbc     $0e
+        sta     .Ltp_days
+        lda     .Ltp_days+1
+        sbc     $0f
+        sta     .Ltp_days+1
+        inc     $0c
+        bne     .Ltp_yr
+        inc     $0d
+        bra     .Ltp_yr
+; month: walk back from December with the split month-start table
+.Ltp_mstart:
+        lda     $0c
+        and     #3
+        beq     .Ltp_leap
+        stz     $11
+        bra     .Ltp_mset
+.Ltp_leap:
+        lda     #1
+        sta     $11
+.Ltp_mset:
+        lda     #11
+        sta     $10
+.Ltp_month:
+        ldx     $10
+        lda     .Ltp_blo,x
+        sta     $0e
+        lda     .Ltp_bhi,x
+        sta     $0f
+        cpx     #2
+        bcc     .Ltp_mcmp
+        lda     $11
+        clc
+        adc     $0e
+        sta     $0e
+        bcc     .Ltp_mcmp
+        inc     $0f
+.Ltp_mcmp:
+        lda     .Ltp_days
+        cmp     $0e
+        lda     .Ltp_days+1
+        sbc     $0f
+        bcs     .Ltp_mdone
+        dec     $10
+        bra     .Ltp_month
+; ProDOS year: (year - 1900) mod 100; uint32 seconds end at 2106
+.Ltp_mdone:
+        lda     $0c
+        sec
+        sbc     #$6c
+        sta     $12
+        cmp     #200
+        bcc     .Ltp_y100
+        sec
+        sbc     #200
+        sta     $12
+        bra     .Ltp_date
+.Ltp_y100:
+        cmp     #100
+        bcc     .Ltp_date
+        sec
+        sbc     #100
+        sta     $12
+.Ltp_date:
+        lda     .Ltp_days
+        sec
+        sbc     $0e
+        clc
+        adc     #1
+        sta     $13
+        lda     $12
+        asl
+        sta     $04
+        lda     $10
+        clc
+        adc     #1
+        tay
+        lsr
+        lsr
+        lsr
+        clc
+        adc     $04
+        sta     $05
+        tya
+        asl
+        asl
+        asl
+        asl
+        asl
+        ora     $13
+        sta     $04
+        ldy     #0
+        lda     $04
+        sta     ($02),y
+        iny
+        lda     $05
+        sta     ($02),y
+; hours = minutes / 60, remainder = minutes % 60
+        ldy     #0
+.Ltp_hr:
+        lda     $0a
+        cmp     #60
+        lda     $0b
+        sbc     #0
+        bcc     .Ltp_hrdone
+        lda     $0a
+        sec
+        sbc     #60
+        sta     $0a
+        lda     $0b
+        sbc     #0
+        sta     $0b
+        iny
+        bra     .Ltp_hr
+.Ltp_hrdone:
+        sty     $04
+        ldy     #2
+        lda     $0a
+        sta     ($02),y
+        iny
+        lda     $04
+        sta     ($02),y
+        rts
+
+; ---------------------------------------------------------------------
+; A2-2961: uint8_t lookup_child(char *path)
+;   path rc2:rc3 -> A = 0 (ino/node now hold the child), or E_CALL (1)
+;   when the caller should fall back to a full mx_lookup().
+; find() calls this for every path miss.  It splits the last component,
+; looks up the parent, then walks the parent's 1 KiB directory blocks from
+; lk_blk for the leaf name and reads the child inode.  lk_ino/lk_blk are
+; dropped by drop_paths() on every write, so the resume point can never
+; see stale entries.  When the name is before the hint or absent, the hint
+; is cleared and the C mx_lookup() fallback returns the exact old answer.
+        .section .bss
+        .align  1
+.Llc_leaf: .zero 2
+.Llc_end:  .zero 2
+.Llc_z:    .zero 4
+.Llc_nlen: .zero 1
+
+        .section .rodata
+.Llc_root:
+        .byte   '/',0
+
+        .section .text.lookup,"ax",@progbits
+        .globl  lookup_child
+lookup_child:
+        ldy     #0
+        stz     $0c
+        stz     $0d
+        stz     $10
+.Llc_scan:
+        lda     ($02),y
+        beq     .Llc_scanend
+        cmp     #'/'
+        bne     .Llc_nextc
+        sty     $10
+        tya
+        clc
+        adc     $02
+        sta     $0c
+        lda     $03
+        adc     #0
+        sta     $0d
+.Llc_nextc:
+        iny
+        bne     .Llc_scan
+        jmp     .Llc_fb
+.Llc_scanend:
+        lda     $0c
+        ora     $0d
+        bne     .Llc_hasslash
+        jmp     .Llc_fb
+.Llc_hasslash:
+        tya
+        sec
+        sbc     $10
+        sec
+        sbc     #1
+        cmp     #1
+        bcs     .Llc_nz
+        jmp     .Llc_fb
+.Llc_nz:
+        cmp     #31
+        bcc     .Llc_lenok
+        jmp     .Llc_fb
+.Llc_lenok:
+        sta     .Llc_nlen
+        lda     $10
+        clc
+        adc     #1
+        clc
+        adc     $02
+        sta     .Llc_leaf
+        lda     #0
+        adc     $03
+        sta     .Llc_leaf+1
+        lda     $0c
+        sta     .Llc_zp
+        lda     $0d
+        sta     .Llc_zp+1
+        ldy     #0
+        lda     #0
+        sta     (.Llc_zp),y
+        lda     .Llc_zp
+        cmp     $02
+        bne     .Llc_parent
+        lda     .Llc_zp+1
+        cmp     $03
+        bne     .Llc_parent
+        lda     #<.Llc_root
+        sta     $04
+        lda     #>.Llc_root
+        sta     $05
+        bra     .Llc_dolookup
+.Llc_parent:
+        lda     $02
+        sta     $04
+        lda     $03
+        sta     $05
+.Llc_dolookup:
+        lda     #<(pd+6)
+        sta     $02
+        lda     #>(pd+6)
+        sta     $03
+        lda     #<ino
+        sta     $06
+        lda     #>ino
+        sta     $07
+        lda     #<node
+        sta     $08
+        lda     #>node
+        sta     $09
+        jsr     mx_lookup
+        pha
+        ldy     #0
+        lda     #'/'
+        sta     (.Llc_zp),y
+        pla
+        cpx     #0
+        beq     .Llc_lk_x0
+        jmp     .Llc_fb
+.Llc_lk_x0:
+        cmp     #0
+        beq     .Llc_lk_ok
+        jmp     .Llc_fb
+.Llc_lk_ok:
+        lda     node+1
+        and     #$f0
+        cmp     #$40
+        beq     .Llc_isdir
+        jmp     .Llc_fb
+.Llc_isdir:
+        lda     #<node
+        sta     $02
+        lda     #>node
+        sta     $03
+        lda     #1
+        jsr     mx_perm
+        cmp     #0
+        beq     .Llc_permok
+        jmp     .Llc_fb
+.Llc_permok:
+        lda     ino
+        cmp     lk_ino
+        bne     .Llc_reset
+        lda     ino+1
+        cmp     lk_ino+1
+        beq     .Llc_loop
+.Llc_reset:
+        lda     ino
+        sta     lk_ino
+        lda     ino+1
+        sta     lk_ino+1
+        stz     lk_blk
+        stz     lk_blk+1
+.Llc_loop:
+        stz     $04
+        lda     lk_blk
+        asl     a
+        asl     a
+        sta     $05
+        lda     lk_blk
+        lsr     a
+        lsr     a
+        lsr     a
+        lsr     a
+        lsr     a
+        lsr     a
+        sta     $06
+        lda     lk_blk+1
+        asl     a
+        asl     a
+        ora     $06
+        sta     $06
+        lda     lk_blk+1
+        lsr     a
+        lsr     a
+        lsr     a
+        lsr     a
+        lsr     a
+        lsr     a
+        sta     $07
+        lda     node+8
+        sec
+        sbc     #0
+        sta     $0c
+        lda     node+9
+        sbc     $05
+        sta     $0d
+        lda     node+10
+        sbc     $06
+        sta     $0e
+        lda     node+11
+        sbc     $07
+        sta     $0f
+        bcs     .Llc_ge
+        jmp     .Llc_fb
+.Llc_ge:
+        lda     $0e
+        ora     $0f
+        bne     .Llc_full
+        lda     $0d
+        cmp     #4
+        bcs     .Llc_full
+        lda     $0d
+        bne     .Llc_remok
+        lda     $0c
+        cmp     #32
+        bcs     .Llc_remok
+        jmp     .Llc_fb
+.Llc_remok:
+        lda     $0d
+        sta     .Llc_end+1
+        lda     $0c
+        and     #$e0
+        sta     .Llc_end
+        bra     .Llc_getzone
+.Llc_full:
+        stz     .Llc_end
+        lda     #4
+        sta     .Llc_end+1
+.Llc_getzone:
+        lda     #<(pd+6)
+        sta     $02
+        lda     #>(pd+6)
+        sta     $03
+        lda     #<node
+        sta     $04
+        lda     #>node
+        sta     $05
+        lda     lk_blk
+        ldx     lk_blk+1
+        stz     $06
+        stz     $07
+        lda     #<.Llc_z
+        sta     $08
+        lda     #>.Llc_z
+        sta     $09
+        jsr     mx_zone_at
+        cpx     #0
+        beq     .Llc_za_x0
+        jmp     .Llc_fb
+.Llc_za_x0:
+        cmp     #0
+        beq     .Llc_za_ok
+        jmp     .Llc_fb
+.Llc_za_ok:
+        lda     .Llc_z
+        ora     .Llc_z+1
+        ora     .Llc_z+2
+        ora     .Llc_z+3
+        bne     .Llc_zok
+        jmp     .Llc_nextblk
+.Llc_zok:
+        lda     .Llc_z+2
+        sta     $04
+        lda     .Llc_z+3
+        sta     $05
+        lda     #<(pd+6)
+        sta     $02
+        lda     #>(pd+6)
+        sta     $03
+        ldx     .Llc_z+1
+        lda     .Llc_z
+        jsr     mx_cache_get
+        lda     $02
+        sta     .Llc_zp
+        lda     $03
+        sta     .Llc_zp+1
+        ora     .Llc_zp
+        bne     .Llc_gotzp
+        jmp     .Llc_fb
+.Llc_gotzp:
+        jsr     mx_irq_gap
+        lda     .Llc_zp
+        sta     $02
+        lda     .Llc_zp+1
+        sta     $03
+        lda     .Llc_end
+        sta     $04
+        lda     .Llc_end+1
+        sta     $05
+        lda     .Llc_leaf
+        sta     $06
+        lda     .Llc_leaf+1
+        sta     $07
+        lda     .Llc_nlen
+        sta     $08
+        ldx     #0
+        lda     #0
+        jsr     mx_dirfind
+        cpx     #$80
+        bcs     .Llc_nextblk
+        clc
+        adc     .Llc_zp
+        sta     $06
+        txa
+        adc     .Llc_zp+1
+        sta     $07
+        ldy     #0
+        lda     ($06),y
+        sta     ino
+        iny
+        lda     ($06),y
+        sta     ino+1
+        lda     #<node
+        sta     $04
+        lda     #>node
+        sta     $05
+        lda     #<(pd+6)
+        sta     $02
+        lda     #>(pd+6)
+        sta     $03
+        lda     ino
+        ldx     ino+1
+        jsr     mx_read_inode
+        cpx     #0
+        bne     .Llc_fb
+        cmp     #0
+        bne     .Llc_fb
+        lda     #0
+        rts
+.Llc_nextblk:
+        inc     lk_blk
+        beq     .Llc_inc_hi
+        jmp     .Llc_loop
+.Llc_inc_hi:
+        inc     lk_blk+1
+        beq     .Llc_fb
+        jmp     .Llc_loop
+.Llc_fb:
+        stz     lk_ino
+        stz     lk_ino+1
+        lda     #1
+        rts
+
+        .section .zp.bss,"aw",@nobits
+.Llc_zp:   .zero 2
