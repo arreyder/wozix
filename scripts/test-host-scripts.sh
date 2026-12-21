@@ -772,6 +772,8 @@ job_update() {
 job_command_options() {
     echo "== host-scripts: command option matrix (A2-2092/A2-2407) =="
     python3 -I -B scripts/test-command-option-matrix-host.py
+    echo "== host-scripts: shipped 65C02 find/xargs/which/env sim suite (A2-3035) =="
+    python3 -I -B scripts/test-a2-3035-cmd-sim.py
     echo "== host-scripts: shipped 65C02 basename/dirname/touch/ln sim suite (A2-3003) =="
     python3 -I -B scripts/test-a3003-cmd-sim.py
     echo "== host-scripts: plain guest mount returns on the shipped card (A2-3306) =="
