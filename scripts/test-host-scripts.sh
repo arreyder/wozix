@@ -406,4 +406,6 @@ echo "== host-scripts: perf ratchet audit + auto ceiling ratchet (A2-2195) =="
 python3 -I -B "$REPO_ROOT/scripts/test-perf-ratchet-auto-host.py"
 echo "== host-scripts: ci CI parity gate (A2-3194) =="
 echo "SKIP: scripts/ci-parity-check.sh (excluded from public repo: private lab infrastructure)"
+echo "== host-scripts: shipped basename/dirname/pwd/id command contracts (A2-3061) =="
+python3 -I -B scripts/test-a3061-cmd-sim.py
 echo "host-scripts: ALL PASS"
