@@ -737,6 +737,11 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     python3 -I -B "$REPO_ROOT/scripts/test-a2-3170-cmd-opt.py"
     echo "== host-scripts: shipped head/tail/tee/cat option + edge coverage (A2-3051) =="
     python3 -I -B "$REPO_ROOT/scripts/test-cmdsim.py"
+    echo "== host-scripts: shipped 65C02 ps/kill/sleep/whoami sim suite (A2-3103) =="
+    # Runs after the workstation card build in --full/CI; explicit --card makes
+    # a missing card or missing worktree build output fail closed (rc 2), never
+    # a cardless PASS.
+    python3 -I -B "$REPO_ROOT/scripts/test-a2-3103-cmd-sim.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
 }
 
 job_tnfs() {
