@@ -817,6 +817,10 @@ $(DISKS)/maux-pool.po: $(DISKS)/maux-patched.po $(foreach a,$(MAUX_POOL_APPS),$(
 	  $(TC)/bin/acx import -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n l$$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done
 	$(TOOLS)/a2disk normalize $@.tmp
 	mv $@.tmp $@
+# A2-2801: cposix2 (cc65) outgrew the 2 KiB default stack's heap: BSS
+# ended 88 B below the stack, so opendir's 600-B DIR and setenv failed
+# ENOMEM. Its deepest frame is ~200 B; a 1 KiB stack frees ~1 KiB heap.
+$(BIN)/maux/cposix2.bin: CC65_OPT += -Wl -D,__STACKSIZE__=0x400
 $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 	@mkdir -p $(@D)
 	$(MAUX_CL65) $(CC65_OPT) -g -o $@ -m $(@:.bin=.map) -Wl --dbgfile,$(@:.bin=.dbg) $<
@@ -880,12 +884,17 @@ MAUX_UNIX_APPS += tr cut paste
 # A2-1839 (ported from A2-1759/A2-1782)
 MAUX_UNIX_APPS += cmp comm
 MAUX_UNIX_BINS := $(foreach a,$(MAUX_UNIX_APPS),$(BIN)/maux-llvm/$(a).bin)
+MAUX_UNIX_PORTS := $(filter-out sort,$(PORTS_SBASE))
 maux-unix: $(DISKS)/maux-unix.po ## Unified maux Unix image (patched kernel + msh + ports + native utilities)
 $(DISKS)/maux-unix.po: $(DISKS)/maux-patched.po $(PORT_BINS) $(MAUX_UNIX_BINS) $(TOOLS)/a2disk
 	cp $< $@.tmp
 	# A2-1000: the patched play image already has BIN/ED; ours replaces it.
 	$(TC)/bin/acx delete -d $@.tmp BIN/ED >/dev/null 2>&1 || true
-	for a in $(PORTS_SBASE); do \
+	# A2-2801: keep the image's native sort (4 KB, ~44 KB heap). The sbase
+	# port holds every line in a ~9 KB heap and fails 2000 lines with
+	# "reallocarray: out of memory" (integ-demo CNT 2000); it ships on
+	# maux-ports.po, where the coreutils difftest exercises it.
+	for a in $(MAUX_UNIX_PORTS); do \
 	  $(TC)/bin/acx import -f -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/ports/$$a.bin >/dev/null || exit 1; done
 	for a in $(MAUX_UNIX_APPS); do \
 	  $(TC)/bin/acx import -f -d $@.tmp --raw -t BIN -a 0x0800 --dir=BIN -n $$a $(BIN)/maux-llvm/$$a.bin >/dev/null || exit 1; done

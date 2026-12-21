@@ -764,9 +764,15 @@ func mauxBanksCase(n int) emuCase {
 // mauxPoolCase: the data pool (local maux patch 0004, SYS_POOL) on n
 // banks (A2_RW_BANKS model; 128 = rw3 unmasked): CBANK and LCBANK expect
 // max(0, n-48) pool banks -- the probe gives processes up to 47 banks
-// (bank 0 is the annex) and lends the rest.
+// (bank 0 is the annex) and lends the rest -- less one once bank $3B
+// exists: patch 0018 reserves it for the Minix VFS, never the pool's
+// (A2-587; A2-2801 aligned this expectation).
 func mauxPoolCase(n int) emuCase {
-	want := max(0, min(n-48, 80))
+	want := n - 48
+	if n > 0x3b {
+		want--
+	}
+	want = max(0, min(want, 80))
 	env := []string{"A2_CAPS=off", "A2_KEY_DELAY=1200", "A2_POST_FRAMES=3000"}
 	if n < 128 {
 		env = append(env, fmt.Sprintf("A2_RW_BANKS=%d", n))

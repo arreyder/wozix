@@ -1,7 +1,9 @@
 /* nget -- fetch a URL through the network coprocessor (sdk/maux net.h):
  *   nget [-o FILE] [-v] URL
  * The body goes to stdout (text) or to FILE byte for byte. Exit 0, or 1
- * with a message giving the FujiNet status code. */
+ * with a message giving the FujiNet status code. The gateway delivers the
+ * whole HTTP reply (A2-680); a leading "HTTP/" status line and headers up
+ * to the blank line are skipped (A2-2801). */
 
 #include "cli_help.h"
 #include <errno.h>
@@ -11,9 +13,32 @@
 #include <unistd.h>
 #include "../../sdk/maux/include/net.h"
 
+static const char http_tag[] = "HTTP/";
+
+/* Write n bytes; 0 on success, 1 (message printed) on failure. */
+static int put(int fd, const unsigned char *p, int n, unsigned long *total)
+{
+    int written;
+    while (n > 0) {
+        written = write(fd, p, n);
+        if (written <= 0) {
+            fprintf(stderr, "nget: write: %s\n", strerror(written < 0 ? errno : EIO));
+            return 1;
+        }
+        p += written;
+        n -= written;
+        *total += written;
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     static unsigned char buf[256];
+    /* head: 0..4 = bytes of "HTTP/" matched, 5 = in head (crlf counts the
+     * \r\n\r\n progress), 6 = body. */
+    unsigned char head = 0, crlf = 0;
+    int i;
     const char *out = 0;
     int c, fd = 1, n, failed = 0;
     unsigned long total = 0;
@@ -45,19 +70,36 @@ int main(int argc, char *argv[])
         return 1;
     }
     while ((n = net_read(buf, sizeof buf)) > 0) {
-        int offset = 0;
-        while (offset < n) {
-            int written = write(fd, buf + offset, n - offset);
-            if (written <= 0) {
-                fprintf(stderr, "nget: write: %s\n", strerror(written < 0 ? errno : EIO));
-                failed = 1;
+        i = 0;
+        while (head < 6 && i < n) {
+            if (head < 5) {
+                if (buf[i] == (unsigned char)http_tag[head]) {
+                    ++head;
+                    ++i;
+                    continue;
+                }
+                /* Not an HTTP head: emit the matched prefix, keep the rest. */
+                if (put(fd, (const unsigned char *)http_tag, head, &total)) {
+                    failed = 1;
+                    break;
+                }
+                head = 6;
                 break;
             }
-            offset += written;
+            if (buf[i] == ((crlf & 1) ? 10 : 13))
+                ++crlf;
+            else
+                crlf = buf[i] == 13 ? 1 : 0;
+            ++i;
+            if (crlf == 4)
+                head = 6;
         }
-        total += offset;
         if (failed)
             break;
+        if (i < n && put(fd, buf + i, n - i, &total)) {
+            failed = 1;
+            break;
+        }
     }
     if (n < 0) {
         fprintf(stderr, "nget: read: %s (FujiNet status %u)\n", strerror(errno), net_error());
