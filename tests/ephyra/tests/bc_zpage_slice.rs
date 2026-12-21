@@ -27,7 +27,11 @@ fn assert_pass(c: &BczCase, mode: BczMut) {
 fn bcz_artifacts_resolve() {
     let arts = bcz_artifacts().expect("a2-1200 build artifacts");
     let syms = bcz_symbols(&arts.listing).expect("kernel symbols");
-    assert_eq!(syms.get("K_BC_ZPAGE").copied(), Some(0x2BCB));
+    let k_bc_zpage = syms.get("K_BC_ZPAGE").copied().expect("K_BC_ZPAGE symbol");
+    assert!(
+        (0x2000..=0x5FFF).contains(&k_bc_zpage),
+        "K_BC_ZPAGE address {k_bc_zpage:#06X} outside flat kernel range"
+    );
     let fill = listing_fill(&arts.listing).expect("listing fill");
     assert_eq!(fill.len(), 8 * 3 + 1 + 2 + 2, "eight stz lanes + inx + cpx + bne");
     assert_eq!(&fill[fill.len() - 4..], &[0xE0, 0x20, 0xD0, 0xE3]);

@@ -78,10 +78,10 @@ pub fn bcz_artifacts() -> Result<BczArtifacts, String> {
     if let Ok(d) = std::env::var("A2_BCZ_BUILD_DIR") {
         dirs.push(PathBuf::from(d));
     }
+    dirs.push(r.join("build/direct"));
     if let Some(p) = r.parent() {
         dirs.push(p.join("a2-1200/build/direct"));
     }
-    dirs.push(r.join("build/direct"));
     let pick = |env: &str, rel: &str| -> PathBuf {
         if let Ok(v) = std::env::var(env) {
             return PathBuf::from(v);
