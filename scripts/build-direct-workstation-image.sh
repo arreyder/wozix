@@ -177,6 +177,21 @@ for t in $SBASE_PORTS; do
         "$(stat -c %s "$f")" \
         "$SBASE_TOOLCHAIN" >>"$W/etc/bin-manifest.txt"
 done
+# A2-3119: /etc/bin-manifest.txt -- machine-readable /bin registry for the
+# promoted LF-safe native tools (name, source, version, build, sha256,
+# bytes, toolchain). Hashes come from the patched maux build outputs this
+# card layers in as /bin/sort and /bin/uniq; the build fails closed if
+# either output is missing (run os/maux/build.sh patched first).
+for t in sort uniq; do
+    f="$ROOT/third_party/src/maux-patched/build/$t.bin"
+    [ -s "$f" ] || { echo "workstation: manifest source missing: $f" >&2; exit 1; }
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" \
+        "third_party/src/maux-patched (patch 0043)" \
+        "a6cc1a2bc86aa0fae728cc4eeeb2b55efbed5912 + 43 lab patches" \
+        "Merlin32 (os/maux/build.sh patched)" \
+        "$(sha256sum "$f" | cut -d' ' -f1)" "$(wc -c <"$f")" \
+        "Merlin32 (maux-patched build)" >>"$W/etc/bin-manifest.txt"
+done
 # name:hash:uid:gid:gecos:dir:shell. The hashes are scripts/a2pw.py's, with
 # fixed salts so the card is the same every build.
 ROOT_HASH=$(python3 -I scripts/a2pw.py hash 'rT.0' root)
@@ -401,8 +416,8 @@ manifest_header=$(head -n 1 "$W/etc/bin-manifest.readback")
 [ "$manifest_header" = "$(printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain')" ] ||
     { echo "workstation: bad /etc/bin-manifest.txt header" >&2; exit 1; }
 manifest_rows=$(awk 'NR > 1 && NF { n++ } END { print n + 0 }' "$W/etc/bin-manifest.readback")
-[ "$manifest_rows" -eq 3 ] ||
-    { echo "workstation: expected 3 manifest rows, got $manifest_rows" >&2; exit 1; }
+[ "$manifest_rows" -eq 5 ] ||
+    { echo "workstation: expected 5 manifest rows, got $manifest_rows" >&2; exit 1; }
 for t in $SBASE_PORTS; do
     grep -Eq " ${t}\$" <<<"$bin_listing" ||
         { echo "workstation: sbase port /bin/$t missing from the image" >&2; exit 1; }
@@ -421,6 +436,24 @@ for t in $SBASE_PORTS; do
     echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
 echo "  sbase ports present in image /bin and manifest-verified: $SBASE_PORTS"
+# A2-3119: sort/uniq came from the patched maux build, not PORTS_SBASE;
+# verify their manifest rows against the shipped /bin bytes the same way.
+for t in sort uniq; do
+    "$A2M" cat "$OUT" "/bin/$t" >"$W/$t.shipped"
+    cmp -s "$W/$t.shipped" "$ROOT/third_party/src/maux-patched/build/$t.bin" ||
+        { echo "workstation: /bin/$t differs from maux-patched build/$t.bin" >&2; exit 1; }
+    rowcount=$(awk -F '\t' -v t="$t" '$1 == t { n++; if (NF != 7) bad=1 } END { if (bad) print "bad"; else print n + 0 }' "$W/etc/bin-manifest.readback")
+    [ "$rowcount" = "1" ] ||
+        { echo "workstation: bad /etc/bin-manifest.txt row for $t ($rowcount)" >&2; exit 1; }
+    msha=$(awk -F '\t' -v t="$t" '$1 == t { print $5 }' "$W/etc/bin-manifest.readback")
+    mbytes=$(awk -F '\t' -v t="$t" '$1 == t { print $6 }' "$W/etc/bin-manifest.readback")
+    asha=$(sha256sum "$W/$t.shipped" | cut -d' ' -f1)
+    abytes=$(stat -c %s "$W/$t.shipped")
+    [ "$msha" = "$asha" ] && [ "$mbytes" = "$abytes" ] ||
+        { echo "workstation: manifest row for $t does not match shipped /bin/$t (manifest $mbytes:$msha, shipped $abytes:$asha)" >&2; exit 1; }
+    echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
+done
+
 # CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
 # the mid-flow hash table above is intermediate (A2-1534).
 card_summary_line "$OUT"
