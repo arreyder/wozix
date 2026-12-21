@@ -25,12 +25,12 @@
 //!   reply accepted; wrong id/name, NXDOMAIN, TC, no-question and
 //!   truncated/MALFORMED packets rejected) through `dns_read_name`.
 //!
-//! The artifacts are pinned too: `build/bin/maux-llvm/route.bin`
-//! (`6ff79b66…`, 27,586 B) and `host.bin` (`76cb7b2d…`, 21,210 B),
-//! plus the exact machine-code slice of every linked symbol the
-//! A2-1374 handback named (`rt_parse` `$44F7` …, `rc_dns_build_a`
-//! `$2985` …, file offset = VMA - `$0800`). The two A2-1374 flat-gcc
-//! host suites are the oracle of record and stay pinned by SHA
+//! Only source and host-oracle bytes are pinned (A2-3097): the linked
+//! `build/bin/maux-llvm/route.bin`/`host.bin` addresses and hashes are
+//! build products whose layout drifts with unrelated tool growth, so
+//! they are not a stable ROCK pin; the slice compiles the pinned headers
+//! fresh with host `gcc` on every run. The two A2-1374 flat-gcc host
+//! suites are the oracle of record and stay pinned by SHA
 //! (111 resolve + 93 route checks).
 //!
 //! 34 targeted header mutations (prefix/mask math, keyword and
@@ -48,7 +48,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-// ---- pinned A2-1374 sources and artifacts (2fe464ba) ----
+// ---- pinned A2-1374 sources and host oracles (2fe464ba) ----
 
 /// `sdk/maux/include/route_core.h` at A2-1374 `2fe464ba`.
 pub const MRR_ROUTE_CORE_H_SHA: &str =
@@ -74,40 +74,6 @@ pub const MRR_ROUTE_HOST_TEST_SHA: &str =
 /// `sdk/maux/common/resolve_host_test.c` (the resolver oracle, 111 checks).
 pub const MRR_RESOLVE_HOST_TEST_SHA: &str =
     "d890fad49cfada3784db8517da25bb7ac354d98d4399fe05329268b2c9706ec2";
-/// `build/bin/maux-llvm/route.bin` (27,586 B, `route` tool).
-pub const MRR_ROUTE_BIN_SHA: &str =
-    "6ff79b6633cc75ce4df7db8b439da9096f07923aa65d8ba3f2a251329e768b83";
-/// `build/bin/maux-llvm/host.bin` (21,210 B, `host` tool).
-pub const MRR_HOST_BIN_SHA: &str =
-    "76cb7b2d9005b4274ad79c5b0ed85511f39024b39176e47f3e1960b9deedb0ee";
-
-/// Machine-code slices of the linked A2-1374 symbols, as
-/// `(name, VMA, len, sha256)`; the userland binaries load at `$0800`,
-/// so the file offset is `VMA - 0x800` (verified against the `.map`
-/// and the ELF program headers of the retained build).
-const MRR_ROUTE_SYMBOLS: [(&str, u16, usize, &str); 9] = [
-    ("rt_parse", 0x44F7, 0x75D, "116f9d87aff94ba144c01d9f232297243fed3a0bf5fe043594246aac6136554d"),
-    ("rt_lookup", 0x5696, 0x2B4, "46578b7a8b983133423d2def9151f0fecf510587f540721a9b20cb71deda1a8b"),
-    ("rt_format_table", 0x2521, 0x361, "cee252c23a9d7c0687eed73391ff11ddb87b229dee31cd77c43ae95ae8b40495"),
-    ("rt_format_get", 0x2882, 0x28B, "9b85a8a4d40f3d17ab7da037b7f4c6c7e716cffe916e64b520bfea6adfc6e138"),
-    ("rt_sl0_routes", 0x4C54, 0x4C8, "210451c0e0556f4ac27b65d0c491b546985e7ffd5f7ee24791c7d604de25f501"),
-    ("rt_ifaces_from_dmesg", 0x42E7, 0xE0, "905d4e1f2f1675c965539f1145d734af0af5b1d11e67ae9c5589b328bdbe574b"),
-    ("maux_route_table", 0x441F, 0xD8, "78e17768b72e171578eca37a0e130ad88ad5cd081a927cc34bfd4cbeb8645833"),
-    ("maux_route_pick", 0x55D4, 0xC2, "3b188323d0b7103976220341749d77fd4a9fb4ca3fe23113f000573f5e4502c6"),
-    ("maux_ifaces_up", 0x41BF, 0x61, "35920f3f76f09f9d04634997a4d1168ccec78a73a6fb3b7f6fa187600f84bebe"),
-];
-const MRR_HOST_SYMBOLS: [(&str, u16, usize, &str); 7] = [
-    ("resolve_list", 0x144B, 0x7BB, "cdff6d54ed22924e822ec4e9296a0dfd2afb703d73c719108a771f5016c65051"),
-    ("chip_dns", 0x1E48, 0x52C, "cc60c162942432c42eb5c18f69716c0f87a6bd9cdb71c2659d820bcfe015679a"),
-    ("rc_resolv_parse", 0x241B, 0x393, "3cab5a440bf296395b521fa3cc0b36af981eb479fcee6a994b4e653cf10dff75"),
-    ("read_file", 0x2374, 0xA7, "8152c1ea53f89f939d0e9665e41868ce1049950a51da8fbfcea3d20270807b4c"),
-    ("rc_dns_first_a", 0x2BA4, 0x304, "f1b94ca3609b2dab4ba7c28fab6bfbb6c45f138fd6038e3fbbb981d91500f48c"),
-    ("rc_dns_build_a", 0x2985, 0x20C, "2af37185e202d9de7dc4dcaa102b587d1c8c2897d9d747a6716c93ff37d5fa73"),
-    ("rc_hosts_lookup", 0x3354, 0x269, "a4b49aa1d16fc5e20c97da02ad7b0aaee8f5168013a8468c8da75c2a5292a39c"),
-];
-
-/// Userland flat binaries load at `$0800` (`.maux_entry`).
-const MRR_LOAD_BASE: u16 = 0x0800;
 
 // ---- tree resolution ----
 
@@ -141,12 +107,9 @@ fn rd(tree: &Path, rel: &str) -> Vec<u8> {
     std::fs::read(tree.join(rel)).unwrap_or_default()
 }
 
-fn slice_pin(buf: &[u8], vma: u16, len: usize, want: &str) -> bool {
-    let off = (vma as usize).wrapping_sub(MRR_LOAD_BASE as usize);
-    buf.len() >= off + len && crate::sha256::sha256_hex(&buf[off..off + len]) == want
-}
-
-/// Fail-closed source, oracle, artifact and linked-symbol-slice pins.
+/// Fail-closed source and oracle pins. Built `route.bin`/`host.bin`
+/// product addresses are intentionally not pinned (A2-3097): the DUT is
+/// the SHA-pinned C core compiled fresh by host `gcc` in each case.
 pub fn mrr_pins(tree: &Path) -> Vec<(&'static str, bool)> {
     let route_h = rd(tree, "sdk/maux/include/route_core.h");
     let resolve_h = rd(tree, "sdk/maux/include/resolve_core.h");
@@ -156,8 +119,6 @@ pub fn mrr_pins(tree: &Path) -> Vec<(&'static str, bool)> {
     let vjhc = rd(tree, "os/maux/netd/vjhc.h");
     let route_test = rd(tree, "sdk/maux/common/route_host_test.c");
     let resolve_test = rd(tree, "sdk/maux/common/resolve_host_test.c");
-    let route_bin = rd(tree, "build/bin/maux-llvm/route.bin");
-    let host_bin = rd(tree, "build/bin/maux-llvm/host.bin");
     let sha = crate::sha256::sha256_hex;
     let mut pins: Vec<(&'static str, bool)> = vec![
         ("route_core.h", sha(&route_h) == MRR_ROUTE_CORE_H_SHA),
@@ -168,15 +129,7 @@ pub fn mrr_pins(tree: &Path) -> Vec<(&'static str, bool)> {
         ("vjhc.h", sha(&vjhc) == MRR_VJHC_H_SHA),
         ("route_host_test.c", sha(&route_test) == MRR_ROUTE_HOST_TEST_SHA),
         ("resolve_host_test.c", sha(&resolve_test) == MRR_RESOLVE_HOST_TEST_SHA),
-        ("route.bin", sha(&route_bin) == MRR_ROUTE_BIN_SHA),
-        ("host.bin", sha(&host_bin) == MRR_HOST_BIN_SHA),
     ];
-    for (name, vma, len, want) in MRR_ROUTE_SYMBOLS {
-        pins.push((name, slice_pin(&route_bin, vma, len, want)));
-    }
-    for (name, vma, len, want) in MRR_HOST_SYMBOLS {
-        pins.push((name, slice_pin(&host_bin, vma, len, want)));
-    }
     let resolve_src = String::from_utf8_lossy(&resolve_h).into_owned();
     let route_src = String::from_utf8_lossy(&route_h).into_owned();
     pins.push((

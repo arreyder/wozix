@@ -1,7 +1,8 @@
 //! ROCK-P2 Slice 30 `fd_bitmap` (A2-1232): the A2-1198 P2.3 per-pid FD
 //! bitmap (`K_FD_BMAP`) behind `PRC_FND_FR_FD`, run under `a2emu65` over
-//! the real built `MAUXPLAY.SYSTEM` from the read-only A2-1176 worktree
-//! (`$A2_FD_TREE`; sibling `a2-1176` default). A fixed 65C02 interpreter
+//! the real built `MAUXPLAY.SYSTEM` from `$A2_FD_TREE`, the current
+//! worktree's own `build/direct`, or the read-only sibling `a2-1176`
+//! (in that order). A fixed 65C02 interpreter
 //! assembled with ca65 loads a randomized script of `PRC_FND_FR_FD`
 //! (lowest free fd 3..7), `PRC_SET_FDOBJ` (open/close) and
 //! `PRC_GET_FDOBJ`+`PRC_SET_FDOBJ` (dup2-style) operations, with planted
@@ -56,7 +57,9 @@ const FD_SYMBOLS: &[&str] = &[
     "CPILC_SRC_END",
 ];
 
-/// The pinned a2-1176 worktree.
+/// The tree supplying the fd_bitmap kernel artifacts: `$A2_FD_TREE`,
+/// then this worktree's own `build/direct` (standalone CI checkouts),
+/// then the read-only pinned sibling `a2-1176`.
 pub fn fd_tree() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("A2_FD_TREE") {
         let p = PathBuf::from(p);
@@ -66,13 +69,19 @@ pub fn fd_tree() -> Result<PathBuf, String> {
         return Err(format!("A2_FD_TREE={} does not exist", p.display()));
     }
     let r = root();
+    if r.join("build/direct/maux/build/MAUXPLAY.SYSTEM").exists() {
+        return Ok(r);
+    }
     if let Some(parent) = r.parent() {
         let p = parent.join("a2-1176");
         if p.join("build/direct/maux/build/MAUXPLAY.SYSTEM").exists() {
             return Ok(p);
         }
     }
-    Err("a2-1176 tree not found; set A2_FD_TREE".into())
+    Err(format!(
+        "fd_bitmap kernel tree not found (checked {} and sibling a2-1176); set A2_FD_TREE",
+        r.join("build/direct/maux/build/MAUXPLAY.SYSTEM").display()
+    ))
 }
 
 pub struct FdArtifacts {
