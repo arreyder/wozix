@@ -1,0 +1,33 @@
+From 55fb02a2eb5d3ef6b793a64838140fcdfa8f0d68 Mon Sep 17 00:00:00 2001
+From: Agent 8 <agent-8@wozix.invalid>
+Date: Mon, 21 Dec 2026 15:53:51 -0600
+Subject: [PATCH] A2-3156: reject 16-bit wrap in sleep SECONDS parser
+
+---
+ src/bin/sleep.s | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/bin/sleep.s b/src/bin/sleep.s
+index 13f61bc..568cb2d 100644
+--- a/src/bin/sleep.s
++++ b/src/bin/sleep.s
+@@ -112,6 +112,19 @@ PARSESECS   stz   SECS
+             bcc   :badj
+             cmp   #'9'+1
+             bcs   :badj
++*-- Reject before the 16-bit MUL10/ADC can wrap: any prefix above
++*-- 999 makes the next value >= 10000, so no valid operand can pass
++*-- this point with another digit. This also closes the A2-3156
++*-- wrap bug: 65536 became 0, 70000 became 4464, etc.
++            lda   SECS+1
++            cmp   #$03
++            bcc   :mulok
++            bne   :bad
++            lda   SECS
++            cmp   #$E8
++            bcs   :bad
++:mulok      lda   (PTR0),y
++            and   #$7F
+             sec
+             sbc   #'0'
+             pha
