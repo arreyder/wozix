@@ -37,6 +37,7 @@ GATES = [
     "scripts/lib/skip-guard.sh",
     "scripts/integration-gate.sh",
     "scripts/test_woodpecker_pipeline.py",
+    "scripts/test-ci-isolation-provenance.py",
     "scripts/os-dogfood-score.py",
     "tests/ephyra/scripts/check-ci-pipeline.py",
     "tests/ephyra/scripts/check-campaign-manifest.py",

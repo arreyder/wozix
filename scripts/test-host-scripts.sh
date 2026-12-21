@@ -696,6 +696,7 @@ job_guards_media() {
     echo "== host-scripts: NUC-CI failure watcher + ci pipeline (A2-1111) =="
     echo "SKIP: scripts/test_ci_failure_watcher.py (excluded from public repo: private lab infrastructure)"
     echo "SKIP: scripts/test_woodpecker_pipeline.py (excluded from public repo: private lab infrastructure)"
+    echo "SKIP: scripts/test-ci-isolation-provenance.py (excluded from public repo: private lab infrastructure)"
     echo "== host-scripts: bench-media suites =="
     python3 -I -B scripts/test_check_bench_media.py
     echo "== host-scripts: a2pxe suites =="

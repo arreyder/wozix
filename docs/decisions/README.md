@@ -261,3 +261,16 @@ A single-service inetd releases the chip listener during a session to
 make four pipe descriptors available, then reopens it. Multi-service
 configurations use the gateway to keep their listeners open while a
 child runs.
+
+## ADR-0011 Trusted-revision CI privilege and explicit provenance (A2-2981)
+
+Status: accepted (2026-12-21). Only a push on `refs/heads/main` of the
+allowlisted repository may run the privileged `trunk-ci` step; an
+in-step trust gate and dedicated-runner isolation (no ambient secrets,
+restricted mounts, isolated network) are mandatory, and git checkout
+trust is an explicit two-path `safe.directory` allowlist rather than a
+wildcard. The bwrap exception remains until a narrow userns profile or
+dedicated build VM exists. Artifact/source manifests use canonical
+sorted JSON with SHA-256/bytes for installed binaries, sources,
+artifacts and provenance inputs, checked fail-closed. Details:
+`docs/integration/ci-isolation-provenance.md`.

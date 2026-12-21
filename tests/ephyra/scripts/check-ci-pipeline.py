@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Structural check of the repo-root `.ci.yml` (A2-1140).
+"""Structural check of the repo-root `.ci.yml` (A2-1140, A2-2981).
 
 Stdlib only (no PyYAML), so it runs in any CI image. It asserts the
 ci v3 wiring the ROCK gate needs, without touching the live
@@ -8,6 +8,10 @@ instance:
 * the main-push trunk runner uses `apple2-lab:dev`, the `CARGO_HOME`
   cache, ABI / flat-reserve / stack gates, the campaign manifest check
   and the ROCK `cargo test` gate,
+* the A2-2981 trust boundary: only `trunk-ci` may be privileged and it is
+  restricted to a push on `refs/heads/main` of `wozix-maintainer/apple2-lab`, with
+  the in-step trust gate before repo commands and explicit
+  `safe-directory` setup (no wildcard, no ambient secrets),
 * Tier 3 runs `a2-ephyra campaign --cases 300` on the nightly cron and
   leaves `--failure-ticket-dir` tickets,
 * a `when: status: [failure]` step emits the A2-1111-schema ticket into
@@ -23,7 +27,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
-DEFAULT = HERE.parent.parent.parent.parent / ".ci.yml"
+REPO_ROOT = HERE.parents[3]
+DEFAULT = REPO_ROOT / ".ci.yml"
 
 
 def step_blocks(text):
@@ -93,30 +98,84 @@ def check(path):
     need("apple2-lab:dev" in text, "apple2-lab:dev image missing")
 
     trunk = step("trunk-ci")
-    need("branch: main" in trunk and "event: [push]" in trunk,
-         "trunk-ci: main push event missing")
+    # A2-2981: only trusted main pushes of the allowlisted repo may enter
+    # the privileged step.
+    need(re.search(r"^\s*(?:-\s*)?event:\s*\[push\]\s*$", trunk, re.M) is not None,
+         "trunk-ci: event: [push] missing")
+    need(re.search(r"^\s*(?:-\s*)?branch:\s*main\s*$", trunk, re.M) is not None,
+         "trunk-ci: branch: main missing")
+    need(re.search(r"^\s*(?:-\s*)?ref:\s*refs/heads/main\s*$", trunk, re.M) is not None,
+         "trunk-ci: ref: refs/heads/main missing")
+    need(re.search(r"^\s*(?:-\s*)?repo:\s*wozix-maintainer/apple2-lab\s*$", trunk, re.M) is not None,
+         "trunk-ci: repo: wozix-maintainer/apple2-lab missing")
     need("bash scripts/test-trunk-ci.sh --full" in trunk,
          "trunk-ci: full gate missing")
     need("CARGO_HOME" in trunk, "trunk-ci: Cargo cache missing")
     need("A2_CI_ARTIFACT_DIR" in trunk and "/cache/ci-artifacts" in trunk,
          "trunk-ci: A2_CI_ARTIFACT_DIR=/cache/ci-artifacts missing")
     # A2-2804: bwrap in maux-dev-e2e* needs privileged trunk-ci (never
-    # weaken ccsvc); ROCK git show needs wildcard safe.directory.
+    # weaken ccsvc). A2-2981: gated to trusted revision + explicit paths.
     need(re.search(r"^\s*privileged:\s*true\s*$", trunk, re.M) is not None,
          "trunk-ci: privileged: true missing (A2-2804 bwrap)")
-    need("safe.directory /cache/maux.git" in trunk,
-         "trunk-ci: safe.directory /cache/maux.git missing")
-    need("safe.directory '*'" in trunk or 'safe.directory "*"' in trunk,
-         "trunk-ci: safe.directory '*' missing (A2-2804 dubious-ownership)")
+    need(len(re.findall(r"^\s*privileged\s*:", trunk, re.M)) == 1,
+         "trunk-ci: exactly one privileged key required")
+    gate_cmd = "python3 -I -B scripts/ci-trust-policy.py gate --mode privileged"
+    safe_cmd = "python3 -I -B scripts/ci-trust-policy.py safe-directory"
+    need(gate_cmd in trunk, "trunk-ci: A2-2981 trust gate command missing")
+    need(safe_cmd in trunk, "trunk-ci: A2-2981 safe-directory command missing")
+    need("git config --global --add safe.directory" not in text,
+         "A2-2981: raw safe.directory config commands must be replaced by ci-trust-policy.py")
+    need(re.search(r"safe\.directory\s+['\"]?\*", text) is None,
+         "A2-2981: wildcard safe.directory entry forbidden")
+    need("from_secret" not in text,
+         "A2-2981: secrets must not be injected into CI steps")
     for other, block in blocks.items():
+        # A2-2981 on the split-pipeline main: trunk-ci is the only privileged
+        # step in trunk-ci.yaml; pr-qualify (queue/pr-* landing gate) keeps
+        # main's explicit privileged exception. Every other step is denied.
         if other not in ("trunk-ci", "pr-qualify"):
-            need("privileged:" not in block,
-                 "%s: privileged must stay trunk-ci-only (A2-2804)" % other)
+            need(re.search(r"^\s*privileged\s*:", block, re.M) is None,
+                 "%s: privileged forbidden outside trunk-ci/pr-qualify (A2-2804/A2-2981)" % other)
+        cmds = command_entries(block)
+        if cmds:
+            need(safe_cmd in cmds,
+                 "%s: ci-trust-policy.py safe-directory missing (A2-2981)" % other)
+    trunk_cmds = command_entries(trunk)
+    if trunk_cmds:
+        need(len(trunk_cmds) >= 3 and gate_cmd == trunk_cmds[1],
+             "trunk-ci: trust gate must be the second command before repo work (A2-2981)")
+        need(safe_cmd in trunk_cmds and trunk_cmds.index(gate_cmd) < trunk_cmds.index(
+            "bash scripts/test-trunk-ci.sh --full"),
+             "trunk-ci: trust gate must precede full gate (A2-2981)")
+    policy_path = Path(path).parent / "scripts/ci-trust-policy.py"
+    if policy_path.is_file():
+        policy = policy_path.read_text(encoding="utf-8")
+        for needle in ('TRUSTED_REPOS = ("wozix-maintainer/apple2-lab",)',
+                       'TRUSTED_EVENTS = ("push",)',
+                       'TRUSTED_REF = "refs/heads/main"',
+                       'TRUSTED_MIRROR = "/cache/maux.git"',
+                       'TRUSTED_WORKSPACE_ROOT = "/ci/src"',
+                       "WILDCARD_RE", "AMBIENT_SECRET_ENV"):
+            need(needle in policy,
+                 "ci-trust-policy.py missing policy anchor: %s" % needle)
+    else:
+        need(False, "ci-trust-policy.py missing beside config")
+    doc_path = REPO_ROOT / "docs/integration/ci-isolation-provenance.md"
+    if doc_path.is_file():
+        doc = doc_path.read_text(encoding="utf-8")
+        for needle in ("trusted revision", "no ambient secrets",
+                       "restricted mounts", "isolated network",
+                       "safe.directory", "ci-provenance-manifest.py",
+                       "source-to-installed-binary"):
+            need(needle in doc,
+                 "CI isolation doc missing required text: %s" % needle)
+    else:
+        need(False, "docs/integration/ci-isolation-provenance.md missing")
     runner = (Path(path).parent / "scripts/test-trunk-ci.sh").read_text()
     for script in ("check-banked-kernel-abi.py", "check-lc-map.py",
                    "check-bank1-map.py", "check-tool-stack.py",
                    "check-campaign-manifest.py", "publish-ci-artifact.py",
-                   "cargo test"):
+                   "test-ci-isolation-provenance.py", "cargo test"):
         need(script in runner, "trunk-ci runner: %s missing" % script)
     need("$(ulimit -c)" in runner,
          "trunk-ci runner: RLIMIT_CORE=0 readback missing")
