@@ -1,0 +1,625 @@
+/* tmpfs_host_test.c -- A2-1262: host oracle for the Bank-58 flat tmpfs
+ * (os/maux/direct/tmpfs/dispatch.c + pages.inc).
+ *
+ * The production sources are included verbatim; this file supplies only
+ * the guest-memory shims, the way os/maux/direct/pdos_test.c does for
+ * pdos.c.  The Bank-58 image runs with its own bank selected, so guest
+ * bank addresses are C pointer values below 0x10000; Main addresses are
+ * uint16_t values.  The shims route the first into bankm[] and the second
+ * into mainm[].  Host globals (args, path, dir_block, link, files,
+ * handles) stay ordinary host memory, exactly as the linked b58 image
+ * keeps them inside its own bank.
+ *
+ * The one production line the host cannot execute is backend_call()'s
+ * direct read of the guest $F7/$F8 list pointer (a low-address deref);
+ * this harness drives names() and by_handle() -- and so every command,
+ * the metadata, the page chain and the error codes -- directly, and
+ * mirrors only backend_call's argument staging (it copies 6/2/5 bytes
+ * from the caller's list block before dispatching).
+ *
+ * Build (scripts/test-host-scripts.sh):
+ *   gcc -std=c99 -Wall -Wextra -Werror -O1 -no-pie \
+ *       -Wl,--defsym=__file_pages=0x1003300 \
+ *       -I os/maux/direct/test -I os/maux/direct/tmpfs \
+ *       os/maux/direct/tmpfs/tmpfs_host_test.c -o build/tmpfs_host_test
+ * The defsym is the card's base page: the b58 link puts __file_pages at
+ * 0x3300 (137 free 256-byte pages up to the 0xBC00 stack guard, the
+ * A2-1258 measurement).  A PIE binary resolves the absolute --defsym
+ * through the GOT, hence -no-pie.  -I os/maux/direct/test supplies the
+ * host kbind.h the other direct-build host tests use (A2-1262).
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint8_t mainm[0x10000];   /* fake Main */
+static uint8_t bankm[0x10000];   /* the Bank-58 tmpfs bank */
+
+static uint8_t *bank_at(uintptr_t p)
+{
+    return p < 0x10000 ? bankm + p : (uint8_t *)p;
+}
+
+/* The guest-side copy helpers: Main <-> the selected bank.  A pointer
+ * argument below 0x10000 is a bank address; anything else is a host
+ * global/stack address and is used as-is. */
+int b59_copy_in(void *ctx, void *dst, uint16_t src, uint16_t len)
+{
+    (void)ctx;
+    if ((uint32_t)src + len > 0xC000)
+        return -1;
+    memcpy(bank_at((uintptr_t)dst), mainm + src, len);
+    return 0;
+}
+
+int b59_copy_out(void *ctx, uint16_t dst, const void *src, uint16_t len)
+{
+    (void)ctx;
+    if ((uint32_t)dst + len > 0xC000)
+        return -1;
+    memcpy(mainm + dst, bank_at((uintptr_t)src), len);
+    return 0;
+}
+
+void mx_irq_gap(void) {}
+
+/* zero_bytes() memsets page addresses directly; route low pointers too. */
+static void *tmpfs_host_memset(void *p, int c, size_t n)
+{
+    return memset(bank_at((uintptr_t)p), c, n);
+}
+
+#ifdef memset
+#undef memset
+#endif
+#define memset tmpfs_host_memset
+#include "dispatch.c"
+#undef memset
+
+/* -- tiny check book ----------------------------------------------------- */
+
+static int checks, failed;
+
+#define CHECK(cond, ...) do { \
+    checks++; \
+    if (!(cond)) { \
+        failed++; \
+        printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+        printf(__VA_ARGS__); \
+        printf("\n"); \
+    } \
+} while (0)
+
+/* -- the fake caller: Main blocks and the VFS list ----------------------- */
+
+#define LIST  0x1000            /* the caller's list/args block */
+#define PATH1 0x1100            /* length-prefixed name strings */
+#define PATH2 0x1180
+#define BUF   0x4000            /* caller data buffers */
+#define BUF2  0x6000
+
+static void put16(uint16_t at, uint16_t v)
+{
+    mainm[at] = (uint8_t)v;
+    mainm[at + 1] = (uint8_t)(v >> 8);
+}
+
+static uint16_t at_str(uint16_t at, const char *s)
+{
+    size_t n = strlen(s);
+
+    mainm[at] = (uint8_t)n;
+    memcpy(mainm + at + 1, s, n);
+    return at;
+}
+
+/* The list block: +1 and +3 hold 16-bit pointers to the two paths, the
+ * way the VFS leaves them.  The create/rename args overlap the same
+ * bytes, so callers set those after the paths. */
+static void set_paths(const char *p, const char *s)
+{
+    if (p)
+        put16(LIST + 1, at_str(PATH1, p));
+    if (s)
+        put16(LIST + 3, at_str(PATH2, s));
+}
+
+static void reset_store(void)
+{
+    memset(files, 0, sizeof files);
+    memset(handles, 0, sizeof handles);
+    memset(mainm, 0, sizeof mainm);
+    memset(bankm, 0, sizeof bankm);
+    uid = gid = 0;
+    init_pages();
+}
+
+static unsigned chain_len(uint8_t head)
+{
+    unsigned n = 0;
+
+    while (head && n < 0x100) {
+        ++n;
+        head = link[head];
+    }
+    return n;
+}
+
+static struct entry *find_file(const char *name)
+{
+    for (unsigned i = 0; i < 32; ++i)
+        if (files[i].name[0] && !strcmp(files[i].name, name))
+            return &files[i];
+    return 0;
+}
+
+/* -- command helpers ----------------------------------------------------- */
+
+static uint8_t opened_ref;      /* mainm[LIST+5] after a successful open */
+
+static uint8_t cmd_create(const char *path, uint8_t prot, uint8_t kind)
+{
+    set_paths(path, 0);
+    mainm[LIST + 3] = prot;       /* args[3]: bit 1 = writable */
+    mainm[LIST + 4] = kind;       /* args[4]: 6/0xff = executable */
+    mainm[LIST + 7] = 0;
+    return names(0xc0, LIST);
+}
+
+static uint8_t cmd_open(const char *path)
+{
+    uint8_t r;
+
+    set_paths(path, 0);
+    r = names(0xc8, LIST);
+    opened_ref = r == 0 ? (uint8_t)(mainm[LIST + 5] - 0x10) : 0xFF;
+    return r;
+}
+
+static uint8_t cmd_unlink(const char *path)
+{
+    set_paths(path, 0);
+    return names(0xc1, LIST);
+}
+
+static uint8_t cmd_rename(const char *from, const char *to)
+{
+    set_paths(from, to);
+    return names(0xc2, LIST);
+}
+
+static uint8_t cmd_info(const char *path)
+{
+    set_paths(path, 0);
+    return names(0xc4, LIST);
+}
+
+static uint8_t cmd_seek(uint8_t ref, uint32_t pos)
+{
+    memset(args, 0, sizeof args);
+    args[1] = (uint8_t)(ref + 0x10);
+    args[2] = (uint8_t)pos;
+    args[3] = (uint8_t)(pos >> 8);
+    args[4] = (uint8_t)(pos >> 16);
+    return by_handle(0xce, LIST);
+}
+
+static uint8_t cmd_read(uint8_t ref, uint16_t buffer, uint16_t len)
+{
+    memset(args, 0, sizeof args);
+    args[1] = (uint8_t)(ref + 0x10);
+    args[2] = (uint8_t)buffer;
+    args[3] = (uint8_t)(buffer >> 8);
+    args[4] = (uint8_t)len;
+    args[5] = (uint8_t)(len >> 8);
+    return by_handle(0xca, LIST);
+}
+
+static uint8_t cmd_write(uint8_t ref, uint16_t buffer, uint16_t len)
+{
+    memset(args, 0, sizeof args);
+    args[1] = (uint8_t)(ref + 0x10);
+    args[2] = (uint8_t)buffer;
+    args[3] = (uint8_t)(buffer >> 8);
+    args[4] = (uint8_t)len;
+    args[5] = (uint8_t)(len >> 8);
+    return by_handle(0xcb, LIST);
+}
+
+static uint8_t cmd_size(uint8_t ref, uint32_t size)
+{
+    memset(args, 0, sizeof args);
+    args[1] = (uint8_t)(ref + 0x10);
+    args[2] = (uint8_t)size;
+    args[3] = (uint8_t)(size >> 8);
+    args[4] = (uint8_t)(size >> 16);
+    return by_handle(0xd0, LIST);
+}
+
+static uint8_t cmd_close(uint8_t ref)
+{
+    memset(args, 0, sizeof args);
+    args[1] = (uint8_t)(ref + 0x10);
+    return by_handle(0xcc, LIST);
+}
+
+static uint8_t close_all(void)
+{
+    memset(args, 0, sizeof args);
+    return by_handle(0xcc, LIST);
+}
+
+static void fill(uint16_t at, unsigned n, unsigned seed)
+{
+    for (unsigned i = 0; i < n; ++i)
+        mainm[at + i] = (uint8_t)(i * 7 + seed);
+}
+
+static bool same(const uint8_t *a, const uint8_t *b, unsigned n)
+{
+    return memcmp(a, b, n) == 0;
+}
+
+/* -- the checks ---------------------------------------------------------- */
+
+/* The card geometry: 137 pages from 0x33, the 0xBC00 stack guard. */
+static void test_page_geometry(void)
+{
+    uint8_t base = (uint8_t)((uintptr_t)__file_pages >> 8);
+
+    reset_store();
+    CHECK(base == 0x33, "base page 0x%02x, want the card's 0x33", base);
+    CHECK(first_free == 0x33 && free_count == 137,
+          "first_free 0x%02x free_count %u, want 0x33/137",
+          first_free, free_count);
+    CHECK(chain_len(first_free) == 137, "chain %u pages, want 137",
+          chain_len(first_free));
+    CHECK(link[0xBB] == 0 && link[0xBA] == 0xBB && link[0x33] == 0x34,
+          "chain ends 0xBA->0xBB->0, 0x33->0x34");
+    CHECK(0xBC00 - (0x33 << 8) == 35072, "35,072 B of page store, got %d",
+          0xBC00 - (0x33 << 8));
+    CHECK(sizeof files[0].name == 31 && sizeof files[0].size == 2,
+          "31-byte names, u16 size");
+    CHECK(sizeof files / sizeof files[0] == 32 &&
+          sizeof handles / sizeof handles[0] == 8,
+          "32 file entries, 8 handles");
+}
+
+/* files[32], name limits, table reuse, mount routing, ROOT_FS refusals. */
+static void test_create_table_and_names(void)
+{
+    char name[40];
+    struct entry *e;
+    unsigned i;
+
+    reset_store();
+    CHECK(cmd_create("/tmp/f00", 2, 1) == 0 && files[0].name[0],
+          "create /tmp/f00");
+    e = find_file("f00");
+    CHECK(e == &files[0] && e->mount == 0 && e->mode == 0644 &&
+          e->uid == 0 && e->gid == 0 && e->size == 0 && e->head == 0,
+          "the created entry's metadata");
+    CHECK(cmd_create("/tmp/f00", 2, 1) == 0x47, "duplicate -> DUP (0x47)");
+    CHECK(cmd_create("/tmp", 2, 1) == 0x47, "root path -> DUP");
+
+    for (i = 0; i < 29; ++i) {
+        snprintf(name, sizeof name, "/tmp/f%02u", i + 1);
+        CHECK(cmd_create(name, 2, 1) == 0, "create %s", name);
+    }
+    CHECK(file_count(0) == 30, "30 files after the sweep, got %u",
+          file_count(0));
+    snprintf(name, sizeof name, "/tmp/%030d", 0);      /* 30 chars: the max */
+    CHECK(cmd_create(name, 2, 1) == 0, "a 30-char name is accepted");
+    snprintf(name, sizeof name, "/tmp/%031d", 0);      /* 31 chars: refused */
+    CHECK(cmd_create(name, 2, 1) == 0x53,
+          "a 31-char name -> PARAM (0x53)");
+
+    reset_store();
+    for (i = 0; i < 32; ++i) {
+        snprintf(name, sizeof name, "/tmp/g%02u", i);
+        CHECK(cmd_create(name, 2, 1) == 0, "fill slot %u", i);
+    }
+    CHECK(cmd_create("/tmp/overflow", 2, 1) == 0x48,
+          "the 33rd file -> FULL (0x48)");
+    CHECK(file_count(0) == 32, "the table holds 32 files");
+    CHECK(cmd_unlink("/tmp/g00") == 0 && !files[0].name[0],
+          "unlink frees the slot");
+    CHECK(cmd_create("/tmp/g00", 2, 1) == 0,
+          "the freed slot accepts a new name");
+
+    reset_store();
+    CHECK(cmd_create("/other/x", 2, 1) == 0x01,
+          "a non-tmpfs path -> ROOT_FS (0x01)");
+    CHECK(cmd_create("/tmpx", 2, 1) == 0x01,
+          "a /tmp prefix is not a mount");
+    CHECK(cmd_create("/var/run/x", 2, 1) == 0 &&
+          find_file("x") && find_file("x")->mount == 1,
+          "/var/run routes to mount 1");
+    CHECK(cmd_create("/var/runx", 2, 1) == 0x01,
+          "a /var/run prefix is not a mount");
+    CHECK(cmd_create("/tmp/dir", 2, 1) == 0 &&
+          cmd_create("/tmp/dir", 2, 1) == 0x47, "dir names are flat here");
+}
+
+/* handles[8]: the open table, the ENFILE code, ref validation, close. */
+static void test_handles(void)
+{
+    unsigned i;
+
+    reset_store();
+    CHECK(cmd_create("/tmp/h.bin", 2, 1) == 0, "create h.bin");
+    for (i = 0; i < 8; ++i) {
+        CHECK(cmd_open("/tmp/h.bin") == 0 && opened_ref == i &&
+              handles[i].entry == find_file("h.bin"),
+              "open %u takes slot %u", i, i);
+    }
+    CHECK(cmd_open("/tmp/h.bin") == 0x42,
+          "the 9th open -> 0x42 (the tmpfs ENFILE)");
+    CHECK(cmd_close(3) == 0 && !handles[3].entry, "close slot 3");
+    CHECK(cmd_open("/tmp/h.bin") == 0 && opened_ref == 3,
+          "the freed handle slot is reused");
+    CHECK(handles[3].entry == find_file("h.bin"), "slot 3 reopened");
+    CHECK(cmd_close(7) == 0, "close slot 7");
+    memset(args, 0, sizeof args);
+    args[1] = 0x1f;                /* ref 15: out of range */
+    CHECK(by_handle(0xca, LIST) == 0x43, "a wild ref -> BAD_REF (0x43)");
+    CHECK(close_all() == 0 && !handles[0].entry && !handles[3].entry,
+          "args[1] 0 closes every handle");
+    /* The exec-open path (names(0xc8, KB_LOADER)) and the x-bit gate. */
+    CHECK(cmd_create("/tmp/x.bin", 6, 6) == 0, "an executable mode");
+    put16(KB_LOADER + 1, at_str(PATH1, "/tmp/x.bin"));
+    CHECK(names(0xc8, KB_LOADER) == 0 && handles[0].exec &&
+          mainm[KB_LOADER + 5] == 0x10,
+          "exec open marks the handle and returns ref 0x10");
+    CHECK(close_all() == 0, "close the exec handle");
+    CHECK(cmd_create("/tmp/nx.bin", 2, 1) == 0, "a data file");
+    put16(KB_LOADER + 1, at_str(PATH1, "/tmp/nx.bin"));
+    CHECK(names(0xc8, KB_LOADER) == 0x4e,
+          "exec open without the x-bit -> ACCESS (0x4e)");
+}
+
+/* WRITE/READ/SEEK: page crossing, EOF, argument guards, echo. */
+static void test_write_read_roundtrip(void)
+{
+    uint8_t ref;
+
+    reset_store();
+    CHECK(cmd_create("/tmp/rw.bin", 2, 1) == 0, "create rw.bin");
+    CHECK(cmd_open("/tmp/rw.bin") == 0, "open rw.bin");
+    ref = opened_ref;
+
+    fill(BUF, 0x800, 3);
+    CHECK(cmd_write(ref, BUF, 0x800) == 0 &&
+          find_file("rw.bin")->size == 0x800,
+          "write 2048 bytes sets size");
+    CHECK(mainm[LIST + 6] == 0 && mainm[LIST + 7] == 0x08,
+          "the byte count echoes to the list");
+    CHECK(find_file("rw.bin")->head == 0x33 &&
+          chain_len(find_file("rw.bin")->head) == 8,
+          "eight pages, chain from 0x33");
+
+    CHECK(cmd_seek(ref, 0) == 0, "seek 0");
+    memset(mainm + BUF2, 0, 0x800);
+    CHECK(cmd_read(ref, BUF2, 0x800) == 0, "read 2048 bytes");
+    CHECK(same(mainm + BUF, mainm + BUF2, 0x800), "the roundtrip matches");
+
+    CHECK(cmd_seek(ref, 0x800) == 0, "seek to EOF");
+    memset(mainm + BUF2, 0xEE, 16);
+    CHECK(cmd_read(ref, BUF2, 16) == 0x4C && mainm[LIST + 6] == 0,
+          "read at EOF -> EOF_CODE (0x4c) with a zero count");
+
+    CHECK(cmd_seek(ref, 250) == 0, "seek 250");
+    memset(mainm + BUF2, 0, 100);
+    CHECK(cmd_read(ref, BUF2, 100) == 0 &&
+          same(mainm + BUF + 250, mainm + BUF2, 100),
+          "a page-crossing read keeps the offset");
+
+    fill(BUF2, 100, 9);
+    CHECK(cmd_seek(ref, 250) == 0, "seek 250 again");
+    CHECK(cmd_write(ref, BUF2, 100) == 0 &&
+          find_file("rw.bin")->size == 0x800,
+          "an in-place write keeps the size");
+    memcpy(mainm + BUF + 250, mainm + BUF2, 100);
+    CHECK(cmd_seek(ref, 0) == 0 && cmd_read(ref, BUF2, 0x800) == 0 &&
+          same(mainm + BUF, mainm + BUF2, 0x800),
+          "the mixed content reads back");
+
+    CHECK(cmd_read(ref, 0x100, 16) == 0x53,
+          "a buffer below $0200 -> PARAM (0x53)");
+    CHECK(cmd_read(ref, 0xBFFF, 2) == 0x53,
+          "a buffer crossing $C000 -> PARAM");
+}
+
+/* The 137-page budget: ENOSPC, preflight, shrink, the u16 size ceiling. */
+static void test_enospc_and_size_limits(void)
+{
+    uint8_t ref, late;
+
+    reset_store();
+    CHECK(cmd_create("/tmp/big.bin", 2, 1) == 0, "create big.bin");
+    CHECK(cmd_open("/tmp/big.bin") == 0, "open big.bin");
+    ref = opened_ref;
+    fill(BUF, 0x2000, 1);
+    for (unsigned done = 0; done < 35072;) {
+        uint16_t n = 0x2000;
+
+        if (35072 - done < n)
+            n = (uint16_t)(35072 - done);
+        CHECK(cmd_write(ref, BUF, n) == 0, "write chunk at %u", done);
+        done += n;
+    }
+    CHECK(find_file("big.bin")->size == 35072 && free_count == 0,
+          "137 pages = 35,072 B, free_count 0 (got %u/%u)",
+          find_file("big.bin")->size, free_count);
+    CHECK(chain_len(find_file("big.bin")->head) == 137,
+          "the chain spans the store");
+    fill(BUF, 16, 2);
+    CHECK(cmd_write(ref, BUF, 16) == 0x48,
+          "a write past the budget -> FULL (0x48)");
+    CHECK(free_count == 0 && find_file("big.bin")->size == 35072,
+          "the failed grow leaves the store untouched");
+
+    CHECK(cmd_create("/tmp/late.bin", 2, 1) == 0,
+          "create late.bin (table room)");
+    CHECK(cmd_open("/tmp/late.bin") == 0 && opened_ref == 1,
+          "open late.bin is ref 1");
+    late = opened_ref;
+    CHECK(cmd_write(late, BUF, 16) == 0x48, "a fresh file has no pages either");
+
+    CHECK(cmd_size(ref, 256) == 0 && find_file("big.bin")->size == 256 &&
+          free_count == 136, "shrink to 256 frees 136 pages");
+    CHECK(cmd_size(late, 0xFFFF) == 0x48,
+          "0xFFFF bytes still needs 256 pages -> FULL");
+    CHECK(cmd_size(late, 0x10000) == 0x48,
+          "a size over 0xFFFF -> FULL (the u16 field ceiling)");
+    CHECK(find_file("late.bin")->size == 0 && free_count == 136,
+          "the refused sizes allocated nothing");
+    /* A write whose end crosses 0xFFFF is refused before any page work. */
+    CHECK(cmd_seek(late, 0xFF00) == 0, "seek late.bin to 0xFF00");
+    CHECK(cmd_write(late, BUF, 0x200) == 0x48,
+          "pos + len over 0xFFFF -> FULL");
+}
+
+/* Unlink/rename release the chain; the next allocation reuses it LIFO. */
+static void test_unlink_and_reuse(void)
+{
+    static const uint8_t zeros[256];
+
+    reset_store();
+    CHECK(cmd_create("/tmp/a.bin", 2, 1) == 0, "create a.bin");
+    CHECK(cmd_open("/tmp/a.bin") == 0, "open a.bin");
+    fill(BUF, 768, 4);
+    CHECK(cmd_write(0, BUF, 768) == 0, "write three pages");
+    CHECK(find_file("a.bin")->head == 0x33 && free_count == 134,
+          "three pages in use");
+    CHECK(cmd_unlink("/tmp/a.bin") == 0x4e,
+          "unlink of an open file -> ACCESS (0x4e)");
+    CHECK(cmd_close(0) == 0, "close a.bin");
+    CHECK(cmd_unlink("/tmp/a.bin") == 0 && free_count == 137,
+          "unlink returns all three pages");
+
+    CHECK(cmd_create("/tmp/b.bin", 2, 1) == 0, "create b.bin");
+    CHECK(cmd_open("/tmp/b.bin") == 0, "open b.bin");
+    fill(BUF, 1, 5);
+    CHECK(cmd_write(0, BUF, 1) == 0, "one byte into b.bin");
+    CHECK(find_file("b.bin")->head == 0x35,
+          "LIFO reuse takes the last freed page (0x35), got 0x%02x",
+          find_file("b.bin")->head);
+    CHECK(same(bankm + (0x35 << 8) + 1, zeros + 1, 255),
+          "the reused page is zeroed after the written byte");
+    CHECK(bankm[(0x35 << 8)] == mainm[BUF], "the written byte lands first");
+
+    reset_store();
+    CHECK(cmd_create("/tmp/r1.bin", 2, 1) == 0, "create r1.bin");
+    CHECK(cmd_create("/tmp/r2.bin", 2, 1) == 0, "create r2.bin");
+    CHECK(cmd_open("/tmp/r1.bin") == 0 && opened_ref == 0, "open r1.bin");
+    CHECK(cmd_open("/tmp/r2.bin") == 0 && opened_ref == 1, "open r2.bin");
+    fill(BUF, 512, 6);
+    CHECK(cmd_write(1, BUF, 512) == 0, "r2 holds two pages");
+    CHECK(cmd_rename("/tmp/r1.bin", "/tmp/r2.bin") == 0x4e,
+          "rename onto an open file -> ACCESS");
+    CHECK(cmd_close(1) == 0, "close r2.bin");
+    CHECK(cmd_rename("/tmp/r1.bin", "/tmp/r2.bin") == 0 &&
+          free_count == 137 && strcmp(files[0].name, "r2.bin") == 0 &&
+          !files[1].name[0],
+          "rename replaces the target and frees its chain");
+    CHECK(cmd_rename("/tmp/r2.bin", "x/y") == 0x4e,
+          "an unmounted target -> ACCESS (0x4e)");
+    CHECK(cmd_rename("/tmp/r2.bin", "/tmp/x/y") == 0x53,
+          "a target path with more than one name -> PARAM");
+    CHECK(cmd_rename("/tmp/r2.bin", "/tmp/r1.bin") == 0,
+          "rename back");
+}
+
+/* Roots, sticky /tmp, and the read/write permission gate. */
+static void test_roots_and_permissions(void)
+{
+    reset_store();
+    CHECK(roots[0].mode == 01777 && roots[0].mount == 0 && roots[0].uid == 0,
+          "/tmp root 01777 uid 0");
+    CHECK(roots[1].mode == 0755 && roots[1].mount == 1 && roots[1].uid == 0,
+          "/var/run root 0755 uid 0");
+
+    uid = 1000;
+    CHECK(cmd_create("/tmp/u.bin", 2, 1) == 0 &&
+          find_file("u.bin")->uid == 1000,
+          "a user's /tmp file records its uid");
+    uid = 2000;
+    CHECK(cmd_unlink("/tmp/u.bin") == 0x4e,
+          "/tmp is sticky: another user cannot unlink it");
+    uid = 1000;
+    CHECK(cmd_unlink("/tmp/u.bin") == 0,
+          "the owner can unlink it");
+
+    uid = 1000;
+    CHECK(cmd_create("/var/run/v.bin", 2, 1) == 0x4e,
+          "/var/run 0755: a user cannot create");
+    uid = 0;
+    CHECK(cmd_create("/var/run/v.bin", 2, 1) == 0,
+          "root creates /var/run/v.bin");
+    uid = 1000;
+    CHECK(cmd_unlink("/var/run/v.bin") == 0x4e,
+          "/var/run 0755: a non-owner cannot unlink");
+    uid = 0;
+    CHECK(cmd_unlink("/var/run/v.bin") == 0, "root unlinks it");
+
+    uid = 0;
+    CHECK(cmd_create("/tmp/ro.bin", 0, 1) == 0 &&
+          find_file("ro.bin")->mode == 0444,
+          "a read-only file (args[3] bit 1 clear)");
+    gid = 0;
+    uid = 1000;
+    CHECK(cmd_open("/tmp/ro.bin") == 0 && opened_ref == 0,
+          "group read is allowed");
+    CHECK(cmd_write(0, BUF, 1) == 0x4e,
+          "write without the write bit -> ACCESS (0x4e)");
+    CHECK(cmd_read(0, BUF2, 1) == 0x4C, "read is allowed (EOF at size 0)");
+    CHECK(close_all() == 0, "close ro.bin");
+    uid = 0;
+}
+
+/* The synthetic ProDOS directory records and GET FILE INFO. */
+static void test_directory_records(void)
+{
+    char name[40];
+
+    reset_store();
+    for (unsigned i = 0; i < 14; ++i) {
+        snprintf(name, sizeof name, "/tmp/d%02u", i);
+        CHECK(cmd_create(name, 2, 1) == 0, "create d%02u", i);
+    }
+    CHECK(file_count(0) == 14 && dir_size(0) == 2 * 512,
+          "14 files span two 512-byte directory blocks");
+    CHECK(cmd_info("/tmp") == 0 && mainm[LIST + 3 + 1] == 0x0f &&
+          mainm[LIST + 3 + 5] == 2,
+          "GET INFO on the root: type 0x0f, two blocks");
+    CHECK(cmd_info("/tmp/d00") == 0 && mainm[LIST + 3 + 1] == 4 &&
+          mainm[LIST + 3 + 5] == 0,
+          "GET INFO on an empty file: type 4, zero blocks");
+
+    make_directory(&roots[0], 0);
+    CHECK(dir_block[0] == 0 && dir_block[2] == 2 &&
+          dir_block[4 + 0x20] == 13 && dir_block[4 + 0x21] == 14,
+          "block 0: next 2, 13 entries, 14 files");
+    CHECK(dir_block[4 + 39 + 0x11] == 3 && dir_block[4 + 39 + 0x13] == 0,
+          "the first file record names slot 0 (inode 3)");
+    CHECK(dir_block[4 + 39 * 2 + 0x1d] == 0x80,
+          "the records carry the 0x80 ProDOS flag");
+}
+
+int main(void)
+{
+    test_page_geometry();
+    test_create_table_and_names();
+    test_handles();
+    test_write_read_roundtrip();
+    test_enospc_and_size_limits();
+    test_unlink_and_reuse();
+    test_roots_and_permissions();
+    test_directory_records();
+
+    printf("tmpfs host test: %d checks, %d failed\n", checks, failed);
+    return failed ? 1 : 0;
+}

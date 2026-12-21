@@ -1,0 +1,147 @@
+/* ups -- enhanced process status using SYS_KSTAT (patch 0008) + SYS_PSTAT
+ *   ups [-a | -e] [-l]
+ * Installed alongside stock /bin/ps. Reports PID, PPID, STAT, BANK, BRK(KiB),
+ * open FDs, measured CPU TIME (mm:ss.t), %CPU, optional WCHAN (-l), and CMD.
+ * Falls back cleanly to SYS_PSTAT on kernels without patch 0008. */
+
+#include "cli_help.h"
+#include <kstat.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "tinyfmt.h"
+
+static char state_ch(unsigned char s)
+{
+    switch (s) {
+    case MAUX_PCB_RUNNING:  return 'R';
+    case MAUX_PCB_RUNNABLE: return 'r';
+    case MAUX_PCB_BLOCKED:  return 'S';
+    case MAUX_PCB_ZOMBIE:   return 'Z';
+    case MAUX_PCB_STOPPED:  return 'T';
+    default:                return '?';
+    }
+}
+
+static void fmt_time(unsigned long ticks, char *buf)
+{
+    unsigned long ds = (ticks * 10UL) / 60UL;
+    unsigned long sec = ds / 10UL;
+    unsigned tenths = (unsigned)(ds % 10UL);
+    unsigned long mins = sec / 60UL;
+    unsigned s = (unsigned)(sec % 60UL);
+    tf_buf b;
+
+    tf_buf_init(&b, buf, 16);
+    tf_buf_u32w(&b, mins, 2, ' ');
+    tf_buf_putc(&b, ':');
+    tf_buf_u32w(&b, s, 2, '0');
+    tf_buf_putc(&b, '.');
+    tf_buf_u32w(&b, tenths, 1, ' ');
+}
+
+int main(int argc, char *argv[])
+{
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        tf_puts(2, "usage: ups [-a|-e] [-l]\n");
+        return 0;
+    }
+    struct maux_kstat_sys ks;
+    struct maux_kstat_proc kp;
+    struct maux_pstat ps;
+    int all = 0, longfmt = 0, c, have_kstat;
+    unsigned long tot_ticks = 0;
+    unsigned char slot;
+    char cmd[48], tbuf[16];
+
+    while ((c = getopt(argc, argv, "aefl")) != -1) {
+        switch (c) {
+        case 'a': case 'e': all = 1; break;
+        case 'f': case 'l': longfmt = 1; break;
+        default:
+            tf_puts(2, "usage: ups [-a|-e] [-l]\n");
+            return 1;
+        }
+    }
+
+    have_kstat = (maux_kstat_sys(&ks) == 0);
+    if (have_kstat)
+        tot_ticks = ks.ticks;
+
+    if (longfmt)
+        tf_puts(1, "PID PPID ST BNK  BRK FD  WCH    TIME %CPU COMMAND\n");
+    else
+        tf_puts(1, "PID PPID ST BNK  BRK FD    TIME %CPU COMMAND\n");
+
+    for (slot = 0; slot < MAUX_PCB_MAX; ++slot) {
+        unsigned char pid, state, bank, parent, wchan, brk_pg = 0, fds = 0;
+        unsigned long pticks = 0;
+        unsigned pct = 0;
+        char brkbuf[8];
+
+        if (have_kstat) {
+            if (maux_kstat_proc(slot, &kp) < 0 || kp.state == MAUX_PCB_UNUSED)
+                continue;
+            pid = kp.pid; state = kp.state; bank = kp.bank;
+            parent = kp.parent; wchan = kp.wchan;
+            brk_pg = kp.brk_pages; fds = kp.open_fds;
+            pticks = kp.cpu_ticks;
+        } else {
+            if (maux_pstat(slot, &ps) < 0 || ps.state == MAUX_PCB_UNUSED)
+                continue;
+            pid = ps.pid; state = ps.state; bank = ps.bank;
+            parent = ps.parent; wchan = ps.wchan;
+        }
+
+        if (!all && parent == 0 && pid != 1)
+            continue;
+
+        maux_pstat_cmd(slot, cmd, sizeof cmd);
+        if (brk_pg > 8)
+        {
+            tf_buf b;
+
+            tf_buf_init(&b, brkbuf, sizeof brkbuf);
+            tf_buf_u32w(&b, (unsigned)((brk_pg - 8 + 3) / 4), 0, ' ');
+            tf_buf_putc(&b, 'K');
+        }
+        else
+            strcpy(brkbuf, "-");
+
+        if (have_kstat) {
+            fmt_time(pticks, tbuf);
+            if (tot_ticks > 0)
+                pct = (unsigned)((pticks * 100UL) / tot_ticks);
+        } else {
+            strcpy(tbuf, "   -   ");
+        }
+
+        tf_u32w(1, pid, 3, ' ');
+        tf_putc(1, ' ');
+        tf_u32w(1, parent, 3, ' ');
+        tf_puts(1, "  ");
+        tf_putc(1, state_ch(state));
+        tf_putc(1, ' ');
+        tf_u32w(1, bank, 3, ' ');
+        tf_putc(1, ' ');
+        tf_rstr(1, brkbuf, 4);
+        tf_putc(1, ' ');
+        tf_u32w(1, fds, 2, ' ');
+        if (longfmt) {
+            tf_puts(1, "  $");
+            tf_hexw(1, wchan, 2, '0', 1);
+            tf_putc(1, ' ');
+        } else {
+            tf_putc(1, ' ');
+        }
+        tf_rstr(1, tbuf, 7);
+        tf_putc(1, ' ');
+        tf_u32w(1, pct, 3, ' ');
+        tf_putc(1, '%');
+        tf_putc(1, ' ');
+        tf_puts(1, cmd);
+        tf_nl(1);
+    }
+    return 0;
+}

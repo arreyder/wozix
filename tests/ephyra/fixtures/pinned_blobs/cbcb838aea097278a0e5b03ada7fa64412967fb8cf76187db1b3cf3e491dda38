@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Fail if lsslot's A2CoGS probe could touch a card register in any but one bus cycle.
+
+usage: check-lsslot-cogs-io.py build/bin/maux-llvm/lsslot.bin.elf
+
+A read of DATA (+0) pops the card's FIFO, so the A2CoGS presence probe reads only
+STATUS (+1), ID (+5) and VERSION (+6), each with an absolute `lda` (no indexed
+access, no RMW). The rest of lsslot may touch $C0xx -- the $C011-$C01F softswitch
+page, the LC switches, the guarded W5100 writes -- but no instruction anywhere may
+touch a DATA FIFO address ($C0x0, x = 1..7)."""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+elf = Path(sys.argv[1])
+objdump = root / 'toolchains/.install/llvm-mos-repaired/bin/llvm-objdump'
+dis = subprocess.run([objdump, '-d', '--no-show-raw-insn', str(elf)], check=True, text=True,
+                     capture_output=True).stdout
+
+# split the disassembly into functions
+funcs = {}
+cur = None
+for line in dis.splitlines():
+    m = re.match(r'^([0-9a-f]+) <([^>]+)>:', line)
+    if m:
+        cur = m.group(2)
+        funcs[cur] = []
+    elif cur is not None and line.strip():
+        funcs[cur].append(line)
+
+
+def accesses(lines):
+    out = []
+    for line in lines:
+        m = re.match(r'^\s*[0-9a-f]+:\s+(\S+)\s+\$([cC]0[0-9a-fA-F]{2})\b([^;\n]*)', line)
+        if m:
+            out.append((m.group(1), int(m.group(2), 16), m.group(3).strip()))
+    return out
+
+
+cogs = accesses(funcs.get('cogs_rd', []))
+assert cogs, 'cogs_rd not found in %s' % elf
+assert not [a for a in cogs if a[2]], 'indexed access in the CoGS probe: %s' % cogs[:3]
+assert {op for op, _, _ in cogs} == {'lda'}, 'a CoGS register access that is not lda: %s' % cogs
+want = sorted(0xC080 + 16 * s + r for s in range(1, 8) for r in (1, 5, 6))
+got = sorted(a for _, a, _ in cogs)
+assert got == want, 'CoGS registers: %s' % [hex(a) for a in got]
+
+# no DATA FIFO address anywhere, in any function
+data = {0xC080 + 16 * s for s in range(1, 8)}
+bad = [(f, hex(a)) for f, lines in funcs.items() for a in accesses(lines) if a[1] in data]
+assert not bad, 'a DATA FIFO address is touched: %s' % bad
+
+print('check-lsslot-cogs-io: PASS (%d absolute lda CoGS reads, no DATA FIFO access)' % len(cogs))

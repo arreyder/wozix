@@ -1,0 +1,23 @@
+# A2-1769 MAME smoke: /bin/service boot on the wave-17 workstation card.
+# The A2-1720 failure mode was `service: cannot read /etc/rc.conf` after
+# fopen ran out of heap (service.bin + rc_conf.h), which left inetd and
+# timesync unstarted; this script re-runs the boot path and records state.
+S=/root/a21769-s
+true > $S
+service list > /root/a21769-list 2>&1
+echo SL=$? >> $S
+service boot > /root/a21769-boot 2>&1
+echo SB=$? >> $S
+grep -c 'cannot read /etc/rc.conf' /root/a21769-boot > /root/a21769-booterr 2>&1
+echo BE=$? >> $S
+grep -c 'cannot read /etc/rc.conf' /var/log/dmesg > /root/a21769-dmesgerr 2>&1
+echo DE=$? >> $S
+ps > /root/a21769-ps 2>&1
+echo PS=$? >> $S
+service list > /root/a21769-list2 2>&1
+echo SL2=$? >> $S
+echo A21769-DONE > /root/a21769-done
+sync
+echo A21769-BYEBYE > /root/a21769-byebye
+bye
+echo BY=$? >> $S

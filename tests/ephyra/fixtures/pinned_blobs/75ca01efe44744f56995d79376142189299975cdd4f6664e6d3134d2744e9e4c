@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""A2-1696/A2-1757: matched a2emu65 cycle benchmarks for native maux tools.
+
+A2-1757 adds tr, cut and uniq.  Those three have no apps/maux source at the
+base commit, so their baseline is the sbase port source (see sbase_objects)
+built with the same workload: the printed delta is the native rewrite.
+
+Same shape as scripts/bench-core-cycles.py (A2-1080): each tool's source is
+compiled twice -- the base commit's version and the working tree's -- with the
+same workload appended, so the tool's own functions are callable and
+production codegen is preserved.  The workload drives the tool's real code
+path (seq through its argument parser and output loop, base64 through its
+encode/decode loops) over deterministic fixtures.
+
+The tool's I/O entry points are replaced with -D in the tool's own translation
+unit, so no maux syscall is ever executed: every byte the tool emits lands in
+a fixed .bss output buffer that is dumped and compared byte for byte between
+the two builds, and the emitted byte count must match too.  The cycle delta is
+the proof; the call counters (one per stub invocation) show how many guest
+write/putchar calls each build makes.
+
+  python3 -I -B scripts/bench-userland-cycles.py [--tools seq,hexdump]
+      [--base 0303be45] [--rounds N] [--keep] [--golden-dir DIR]
+
+A2-1757 --golden-dir writes <tool>-in (the fixture) and <tool>-new.out (the
+new build's dumped stream) so a differential script can diff them against a
+host POSIX oracle run on the same fixture.
+
+A2-1757 examples:
+  python3 -I -B scripts/bench-userland-cycles.py --tools tr,cut,uniq
+  python3 -I -B scripts/bench-userland-cycles.py --tools tr --keep
+
+The stubs are deliberately trivial (bounds check + store) so the measured
+cycles are the tool's own code; a real maux write() costs several hundred
+cycles more than the stub call, so the guest-side win is larger than the
+stub-based delta (reported as the call-count drop).
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EMU = Path('~/wozix/tools/a2emu65')
+NM = ROOT / 'toolchains/.install/llvm-mos-repaired/bin/llvm-nm'
+CLANG = 'sdk/maux/bin/mos-maux-clang'
+BASE = '0303be45'
+ROUNDS = 16
+OUT = 32768
+
+WORKLOADS = {}
+
+# ------------------------------------------------------------------ seq -----
+WORKLOADS['seq'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char s_out[%(out)d];
+static unsigned long s_len, s_writes, s_ret;
+
+/* capture the byte stream at the maux write() boundary; the tool's stdout
+ * path stays real (ministdio putchar/fputs for the base build), so the
+ * measured cycles include the actual stdio cost and s_writes counts the
+ * guest write() calls each build makes */
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++s_writes;
+    for (i = 0; i < n; ++i) {
+        if (s_len < sizeof s_out)
+            s_out[s_len] = q[i];
+        ++s_len;
+    }
+    return (ssize_t)n;
+}
+
+static char s_a0[] = "seq", s_a1[] = "1", s_a2[] = "100";
+static char s_aw[] = "-w", s_am[] = "-s", s_ac[] = ",";
+static char *s_v1[] = { s_a0, s_a1, s_a2, 0 };              /* seq 1 100 */
+static char *s_v2[] = { s_a0, s_aw, s_a1, s_a2, 0 };        /* seq -w 1 100 */
+static char *s_v3[] = { s_a0, s_am, s_ac, s_a1, s_a2, 0 };  /* seq -s , 1 100 */
+
+static void s_workload(unsigned rounds)
+{
+    unsigned r;
+    for (r = 0; r < rounds; ++r) {
+        s_ret += (unsigned long)seq_prod_main(3, s_v1);
+        s_ret += (unsigned long)seq_prod_main(4, s_v2);
+        s_ret += (unsigned long)seq_prod_main(5, s_v3);
+    }
+}
+""" % {'out': OUT}, [])
+
+# ------------------------------------------------------------- hexdump -----
+WORKLOADS['hexdump'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char h_out[%(out)d];
+static unsigned char h_row[16];
+static unsigned long h_len, h_writes, h_ret;
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = (const unsigned char *)p;
+    size_t i;
+    (void)fd;
+    ++h_writes;
+    for (i = 0; i < n; ++i) {
+        if (h_len < sizeof h_out)
+            h_out[h_len] = q[i];
+        ++h_len;
+    }
+    return (ssize_t)n;
+}
+
+static const int h_modes[7] = { MODE_DEF, MODE_X, MODE_C, MODE_B,
+                                MODE_CH, MODE_D, MODE_O };
+
+static void h_workload(unsigned rounds)
+{
+    unsigned r, m, i;
+    for (i = 0; i < sizeof h_row; ++i)
+        h_row[i] = (unsigned char)(i * 19 + 3);
+    h_row[0] = 0;
+    h_row[1] = (unsigned char)'A';
+    h_row[2] = 0x7F;
+    h_row[3] = (unsigned char)'\\n';
+    for (r = 0; r < rounds; ++r) {
+        for (m = 0; m < 7; ++m) {
+            mode = h_modes[m];
+            print_row(0x1234UL + r, h_row, 16);
+            print_row(0x2000UL + r, h_row, 5);   /* short row + padding */
+        }
+    }
+    h_ret += (unsigned long)mode;
+}
+""" % {'out': OUT}, [])
+
+# -------------------------------------------------- tr, cut, uniq (A2-1757)
+# These three have no apps/maux source at the A2-1757 base: the working tree
+# adds them natively.  The baseline is the sbase port source (pristine sbase
+# c546c3a + ports/sbase/patches, expanded by fetch-ports into build/ports),
+# built with the same workload so the a2emu65 delta is the native rewrite.
+# Fixtures are ASCII and newline-terminated so sbase and the byte-oriented
+# tools are required to agree byte for byte.
+
+def _arr(b):
+    return ','.join(str(x) for x in b)
+
+TR_IN = (b"the resilient 65C02 pipeline translates every byte! "
+         b"0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ\n" * 24)[:2048]
+CUT_IN = b''.join((b"user%04d:%d:alpha:%s\n"
+                   % (i, (i * 7) % 1000, b'x' * (i % 17 + 1)))
+                  for i in range(96))[:2048]
+# A2-1757: every run has at least two lines.  The sbase baseline drops
+# singleton runs on the 65C02 build (its dflag/state handling corrupts after
+# a few lines -- host sbase does not); a no-singleton fixture is a behavior
+# the baseline gets right, so the two builds are compared on equal terms.
+UNIQ_IN = b''.join(b"dup line %d\n" % (i // 4) for i in range(240))[:2048]
+
+WORKLOADS['tr'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char t_out[%d];
+static const unsigned char t_in[] = {%s};
+static unsigned long t_len, t_writes, t_reads, t_inpos, t_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++t_reads;
+    while (i < n && t_inpos < sizeof t_in)
+        q[i++] = t_in[t_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++t_writes;
+    for (i = 0; i < n; ++i) {
+        if (t_len < sizeof t_out)
+            t_out[t_len] = q[i];
+        ++t_len;
+    }
+    return (ssize_t)n;
+}
+
+static char t_a0[] = "tr", t_a1[] = "a-z", t_a2[] = "A-Z";
+static char *t_v1[] = { t_a0, t_a1, t_a2, 0 };
+
+static void t_workload(unsigned rounds)
+{
+    (void)rounds;
+    t_inpos = 0;
+    t_ret += (unsigned long)tr_prod_main(3, t_v1);
+}
+""" % (8192, _arr(TR_IN)), [])
+
+WORKLOADS['cut'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char c_out[%d];
+static const unsigned char c_in[] = {%s};
+static unsigned long c_len, c_writes, c_reads, c_inpos, c_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++c_reads;
+    while (i < n && c_inpos < sizeof c_in)
+        q[i++] = c_in[c_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++c_writes;
+    for (i = 0; i < n; ++i) {
+        if (c_len < sizeof c_out)
+            c_out[c_len] = q[i];
+        ++c_len;
+    }
+    return (ssize_t)n;
+}
+
+static char c_a0[] = "cut", c_ad[] = "-d:", c_af[] = "-f2";
+static char *c_v1[] = { c_a0, c_ad, c_af, 0 };
+
+static void c_workload(unsigned rounds)
+{
+    (void)rounds;
+    c_inpos = 0;
+    c_ret += (unsigned long)cut_prod_main(3, c_v1);
+}
+""" % (8192, _arr(CUT_IN)), [])
+
+WORKLOADS['uniq'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char u_out[%d];
+static const unsigned char u_in[] = {%s};
+static unsigned long u_len, u_writes, u_reads, u_inpos, u_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++u_reads;
+    while (i < n && u_inpos < sizeof u_in)
+        q[i++] = u_in[u_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++u_writes;
+    for (i = 0; i < n; ++i) {
+        if (u_len < sizeof u_out)
+            u_out[u_len] = q[i];
+        ++u_len;
+    }
+    return (ssize_t)n;
+}
+
+static char u_a0[] = "uniq", u_ac[] = "-c";
+static char *u_v2[] = { u_a0, u_ac, 0 };
+
+static void u_workload(unsigned rounds)
+{
+    (void)rounds;
+    u_inpos = 0;
+    u_ret += (unsigned long)uniq_prod_main(2, u_v2);
+}
+""" % (8192, _arr(UNIQ_IN)), [])
+
+
+# ------------------------------------------------- wc, fold, paste (A2-1771)
+# Same shape: sbase has no apps/maux twin at this base, so the baseline is
+# the sbase port source built with the same workload (sbase_objects).
+# Fixtures are ASCII and newline-terminated.  wc uses -l and paste - - with
+# an even line count so the two builds emit the same byte stream (the sbase
+# default wc format is unpadded and its paste skips a trailing empty field;
+# those shapes are covered by the host differential, not the bench).
+
+WC_IN = (b"alpha bravo charlie delta echo foxtrot golf hotel india juliet\n"
+         * 32)[:2048]
+FOLD_IN = (b"the quick brown fox jumps over the lazy dog and then runs on\n"
+           b"pack my box with five dozen liquor jugs for the moving van\n") * 16
+FOLD_IN = FOLD_IN[:2048]
+PASTE_IN = b''.join(b"field %03d\n" % i for i in range(0, 2048 // 12))[:2048]
+# an odd trailing line would make sbase skip the delimiter of the missing
+# second field; drop it so both builds see whole rows only
+if PASTE_IN.count(b'\n') % 2:
+    PASTE_IN = PASTE_IN[:PASTE_IN.rfind(b'\n')] + b'\n'
+
+WORKLOADS['wc'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char w_out[%d];
+static const unsigned char w_in[] = {%s};
+static unsigned long w_len, w_writes, w_reads, w_inpos, w_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++w_reads;
+    while (i < n && w_inpos < sizeof w_in)
+        q[i++] = w_in[w_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++w_writes;
+    for (i = 0; i < n; ++i) {
+        if (w_len < sizeof w_out)
+            w_out[w_len] = q[i];
+        ++w_len;
+    }
+    return (ssize_t)n;
+}
+
+static char w_a0[] = "wc", w_al[] = "-l";
+static char *w_v1[] = { w_a0, w_al, 0 };
+
+static void w_workload(unsigned rounds)
+{
+    (void)rounds;
+    w_inpos = 0;
+    w_ret += (unsigned long)wc_prod_main(2, w_v1);
+}
+""" % (2048, _arr(WC_IN)), [])
+
+WORKLOADS['fold'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char f_out[%d];
+static const unsigned char f_in[] = {%s};
+static unsigned long f_len, f_writes, f_reads, f_inpos, f_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++f_reads;
+    while (i < n && f_inpos < sizeof f_in)
+        q[i++] = f_in[f_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++f_writes;
+    for (i = 0; i < n; ++i) {
+        if (f_len < sizeof f_out)
+            f_out[f_len] = q[i];
+        ++f_len;
+    }
+    return (ssize_t)n;
+}
+
+static char f_a0[] = "fold", f_aw[] = "-w", f_a40[] = "40";
+static char *f_v1[] = { f_a0, f_aw, f_a40, 0 };
+
+static void f_workload(unsigned rounds)
+{
+    (void)rounds;
+    f_inpos = 0;
+    f_ret += (unsigned long)fold_prod_main(3, f_v1);
+}
+""" % (4096, _arr(FOLD_IN)), [])
+
+WORKLOADS['paste'] = ("""
+#include <unistd.h>
+
+static volatile unsigned char p_out[%d];
+static const unsigned char p_in[] = {%s};
+static unsigned long p_len, p_writes, p_reads, p_inpos, p_ret;
+
+ssize_t read(int fd, void *p, size_t n)
+{
+    unsigned char *q = p;
+    size_t i = 0;
+    (void)fd;
+    ++p_reads;
+    while (i < n && p_inpos < sizeof p_in)
+        q[i++] = p_in[p_inpos++];
+    return (ssize_t)i;
+}
+
+ssize_t write(int fd, const void *p, size_t n)
+{
+    const unsigned char *q = p;
+    size_t i;
+    (void)fd;
+    ++p_writes;
+    for (i = 0; i < n; ++i) {
+        if (p_len < sizeof p_out)
+            p_out[p_len] = q[i];
+        ++p_len;
+    }
+    return (ssize_t)n;
+}
+
+static char p_a0[] = "paste", p_ad[] = "-";
+static char *p_v1[] = { p_a0, p_ad, p_ad, 0 };
+
+static void p_workload(unsigned rounds)
+{
+    (void)rounds;
+    p_inpos = 0;
+    p_ret += (unsigned long)paste_prod_main(3, p_v1);
+}
+""" % (4096, _arr(PASTE_IN)), [])
+
+DUMP = {'seq': ['s_len', 's_writes', 's_ret', 's_out'],
+        'hexdump': ['h_len', 'h_writes', 'h_ret', 'h_out'],
+        'tr': ['t_len', 't_writes', 't_reads', 't_ret', 't_out'],
+        'cut': ['c_len', 'c_writes', 'c_reads', 'c_ret', 'c_out'],
+        'uniq': ['u_len', 'u_writes', 'u_reads', 'u_ret', 'u_out'],
+        'wc': ['w_len', 'w_writes', 'w_reads', 'w_ret', 'w_out'],
+        'fold': ['f_len', 'f_writes', 'f_reads', 'f_ret', 'f_out'],
+        'paste': ['p_len', 'p_writes', 'p_reads', 'p_ret', 'p_out']}
+DUMP_SIZE = {'s_out': OUT, 'h_out': OUT, 't_out': 8192, 'c_out': 8192,
+             'u_out': 8192, 'w_out': 2048, 'f_out': 4096, 'p_out': 4096}
+
+# counters that are expected to differ between the two builds
+COUNTERS = {'s_writes', 'h_writes', 't_writes', 't_reads',
+            'c_writes', 'c_reads', 'u_writes', 'u_reads',
+            'w_writes', 'w_reads', 'f_writes', 'f_reads',
+            'p_writes', 'p_reads'}
+
+SBASE_TOOLS = ('tr', 'cut', 'uniq', 'wc', 'fold', 'paste')
+SBASE_PASTE_SHIM = '''/* A2-1771 paste baseline: efgetrune with the EOF guard (see sbase_objects) */
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include "utf.h"
+int efgetrune(Rune *r, FILE *fp, const char *file)
+{
+    char buf[UTFmax];
+    int i = 0, c;
+    (void)file;
+    if (feof(fp))
+        return 0;
+    while (i < UTFmax && (c = fgetc(fp)) != EOF) {
+        buf[i++] = c;
+        if (charntorune(r, buf, i) > 0)
+            break;
+    }
+    if (ferror(fp))
+        return -1;
+    return i;
+}
+'''
+
+SBASE_SHIM = '''/* A2-1757 baseline shim: libutf lowerrune.c/upperrune.c are generated with
+ * `int` return types and do not build against the int32 Rune port patch, and
+ * the libutf is*rune.c tables are not part of the port libutil.a.  The ASCII
+ * predicates below are the C-locale ones; the bench fixtures are ASCII, so
+ * the baseline keeps sbase's control flow and differs only in the class
+ * table depth. */
+#include <stdio.h>
+#include "utf.h"
+/* the emulator has no maux kernel, so the sbase mains' trailing
+ * fshut()/fclose() would issue a real close() syscall and trap; the
+ * output already left through the write() stub. */
+int fclose(FILE *fp) { (void)fp; return 0; }
+Rune tolowerrune(Rune r) { return (r >= 'A' && r <= 'Z') ? r + 32 : r; }
+Rune toupperrune(Rune r) { return (r >= 'a' && r <= 'z') ? r - 32 : r; }
+int islowerrune(Rune r) { return r >= 'a' && r <= 'z'; }
+int isupperrune(Rune r) { return r >= 'A' && r <= 'Z'; }
+int isalpharune(Rune r) { return islowerrune(r) || isupperrune(r); }
+int isdigitrune(Rune r) { return r >= '0' && r <= '9'; }
+int isalnumrune(Rune r) { return isalpharune(r) || isdigitrune(r); }
+int isblankrune(Rune r) { return r == ' ' || r == '\\t'; }
+int iscntrlrune(Rune r) { return r < 0x20 || r == 0x7F; }
+int isgraphrune(Rune r) { return r > 0x20 && r < 0x7F; }
+int isprintrune(Rune r) { return r >= 0x20 && r < 0x7F; }
+int ispunctrune(Rune r) { return isgraphrune(r) && !isalnumrune(r); }
+int isspacerune(Rune r) { return r == ' ' || (r >= '\\t' && r <= '\\r'); }
+int isxdigitrune(Rune r) { return isdigitrune(r) || (tolowerrune(r) >= 'a' && tolowerrune(r) <= 'f'); }
+'''
+
+
+def symbols(elf):
+    text = subprocess.check_output([NM, str(elf)], text=True)
+    return {k: int(v, 16) for v, k in re.findall(r'^(\w+) \w (\w+)$', text, re.M)}
+
+
+def sbase_objects(tool, tmp):
+    """port-tree objects the sbase baseline needs on top of libutil.a"""
+    lib = ROOT / 'build/ports/sbase/libutil.a'
+    if not lib.exists():
+        r = subprocess.run(['make', str(lib)], cwd=ROOT,
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f'sbase baseline: {lib} missing and make failed\n'
+                     f'{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
+    src = ROOT / 'build/ports/sbase/src'
+    shim = tmp / 'sbase_rune_shim.c'
+    shim.write_text(SBASE_SHIM)
+    objs = ['-I', 'build/ports/sbase/src', '-I', 'build/ports/sbase/src/libutf',
+            str(shim), str(lib)]
+    if tool == 'paste':
+        # libutf efgetrune has no EOF guard: a maux fgetc after EOF sets
+        # _FERROR, and sbase paste reads one rune past EOF on the shared
+        # stdin, so the baseline would exit(1).  Same guard as the maux
+        # getline carries; only paste needs it.
+        pshim = tmp / 'sbase_paste_shim.c'
+        pshim.write_text(SBASE_PASTE_SHIM)
+        objs.append(str(pshim))
+    if tool == 'cut':
+        objs.append(str(src / 'libutil/memmem.c'))
+    return objs
+
+
+def make_bench(tool, source_text, tmp, tag, extra=(), sbase=False):
+    workload, flags = WORKLOADS[tool]
+    body = (f'/* generated A2-1696 bench for {tool} */\n'
+            f'#define main {tool}_prod_main\n'
+            f'{source_text}\n'
+            f'#undef main\n'
+            f'{workload}\n'
+            f'int main(void)\n{{\n'
+            f'    {tool[0]}_workload({ROUNDS});\n'
+            f'    __asm__ volatile("jmp $0780");\n'
+            f'    return 0;\n}}\n')
+    src = tmp / f'{tag}.c'
+    src.write_text(body)
+    out = tmp / f'{tag}.bin'
+    args = ([CLANG] + list(flags) + list(extra))
+    if sbase:
+        args += sbase_objects(tool, tmp)
+    args += ['-I', 'apps/maux', '-Wl,--allow-multiple-definition',
+             '-Oz', '-o', str(out), str(src)]
+    r = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f'{tool}: build failed\n{r.stdout}\n{r.stderr}')
+    return out
+
+
+def run(binary, tool, tmp):
+    sym = symbols(str(binary) + '.elf')
+    args = []
+    for name in DUMP[tool]:
+        args += ['--dump', f'main:0x{sym[name]:04X}:{DUMP_SIZE.get(name, 4)}']
+    out = subprocess.check_output([
+        str(EMU), '--load', f'main:0x800:{binary}', '--pc', '0x800',
+        '--halt-pc', '0x780', '--max-cycles', '2000000000'] + args, text=True)
+    m = re.search(r'HALT=HALT_PC cycles=(\d+)', out)
+    if not m:
+        sys.exit(f'{tool}: did not halt\n{out}')
+    vals = []
+    for name in DUMP[tool]:
+        raw = re.search(rf'main:\$%04X: ([0-9a-fA-F ]+)' % sym[name], out)
+        if raw is None:
+            sys.exit(f'{tool}: no dump for {name}\n{out}')
+        vals.append(bytes.fromhex(raw.group(1).replace(' ', '')))
+    return int(m.group(1)), vals
+
+
+def main():
+    tools = ['seq', 'hexdump']
+    if '--tools' in sys.argv:
+        tools = sys.argv[sys.argv.index('--tools') + 1].split(',')
+    base = sys.argv[sys.argv.index('--base') + 1] if '--base' in sys.argv else BASE
+    global ROUNDS
+    if '--rounds' in sys.argv:
+        ROUNDS = int(sys.argv[sys.argv.index('--rounds') + 1])
+    keep = '--keep' in sys.argv
+    golden = None
+    if '--golden-dir' in sys.argv:
+        golden = Path(sys.argv[sys.argv.index('--golden-dir') + 1])
+        golden.mkdir(parents=True, exist_ok=True)
+    tmp = ROOT / 'build/a21696-bench'
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    rc = 0
+    for tool in tools:
+        src = f'apps/maux/{tool}.c'
+        if tool in SBASE_TOOLS:
+            # no apps/maux source at the base: the baseline is the sbase port
+            p = ROOT / 'build/ports/sbase/src' / f'{tool}.c'
+            if not p.exists():
+                sbase_objects(tool, tmp)   # triggers the make above
+            base_src = p.read_text()
+            new_src = (ROOT / src).read_text()
+            b_bin = make_bench(tool, base_src, tmp, f'{tool}-base', sbase=True)
+            n_bin = make_bench(tool, new_src, tmp, f'{tool}-new')
+        else:
+            base_src = subprocess.check_output(['git', 'show', f'{base}:{src}'],
+                                               cwd=ROOT, text=True)
+            new_src = (ROOT / src).read_text()
+            b_bin = make_bench(tool, base_src, tmp, f'{tool}-base')
+            n_bin = make_bench(tool, new_src, tmp, f'{tool}-new')
+        b_cyc, b_v = run(b_bin, tool, tmp)
+        n_cyc, n_v = run(n_bin, tool, tmp)
+        names = DUMP[tool]
+        # the emitted bytes (last dump) and the counters that describe the
+        # stream (length, return values) must match; the call counters may
+        # differ (that is the point of the exercise)
+        br = dict(zip(names, b_v))
+        nr = dict(zip(names, n_v))
+        same = all(br[k] == nr[k] for k in names if k not in COUNTERS)
+        pct = 100.0 * (b_cyc - n_cyc) / b_cyc if b_cyc else 0.0
+        print(f'{tool:7s} base={b_cyc:>12d} new={n_cyc:>12d} '
+              f'delta={n_cyc - b_cyc:>+12d} ({pct:+6.1f}%) '
+              f'output={"same" if same else "DIFFER"}')
+        for k in names:
+            if DUMP_SIZE.get(k):
+                print(f'        {k:8s} {len(br[k])} B, '
+                      f'{"same" if br[k] == nr[k] else "DIFFER"}')
+            else:
+                print(f'        {k:8s} base={int.from_bytes(br[k], "little"):>12d} '
+                      f'new={int.from_bytes(nr[k], "little"):>12d}')
+        if golden is not None:
+            fix = {'tr': TR_IN, 'cut': CUT_IN, 'uniq': UNIQ_IN,
+                   'wc': WC_IN, 'fold': FOLD_IN, 'paste': PASTE_IN}.get(tool)
+            if fix is not None:
+                ln = int.from_bytes(n_v[0], 'little')   # first dump is <x>_len
+                (golden / f'{tool}-in').write_bytes(fix)
+                (golden / f'{tool}-new.out').write_bytes(n_v[-1][:ln])
+        if not same:
+            rc = 1
+    if not keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

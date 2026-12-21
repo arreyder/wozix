@@ -57,6 +57,40 @@ fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
+/// Host-side fixture store for pinned blobs that are not reachable from
+/// the checked-out branch's git history (for example historical pins
+/// recorded from unmerged feature branches). The store lives under the
+/// test tree and is content-addressed by the same SHA-256 pin; every
+/// read is verified before it is accepted, so a missing or corrupt
+/// fixture fails closed exactly like a missing git object.
+fn fixture_blob(sha: &str) -> Option<Vec<u8>> {
+    if sha.len() != 64 {
+        return None;
+    }
+    let path = crate::driver::root()
+        .join("tests/ephyra/fixtures/pinned_blobs")
+        .join(sha);
+    let bytes = std::fs::read(path).ok()?;
+    if crate::sha256::sha256_hex(&bytes) == sha {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Resolve one verified blob: prefer repository git history, then the
+/// content-addressed test fixture store.
+fn verified_blob(root: &Path, probe: &PinFile) -> Option<Vec<u8>> {
+    if let Some(commit) = find_commit(root, probe) {
+        if let Some(blob) = git(root, &["show", &format!("{commit}:{}", probe.rel)]) {
+            if crate::sha256::sha256_hex(&blob) == probe.sha {
+                return Some(blob);
+            }
+        }
+    }
+    fixture_blob(probe.sha)
+}
+
 /// The commit whose copy of `probe.rel` hashes to `probe.sha`, scanning
 /// the commits that touched the path (bounded by that path's history).
 fn find_commit(root: &Path, probe: &PinFile) -> Option<String> {
@@ -79,30 +113,19 @@ fn find_commit(root: &Path, probe: &PinFile) -> Option<String> {
 /// probe SHA and verify every file. Reuses an existing complete extraction.
 pub fn git_tree_for(root: &Path, files: &[PinFile]) -> Result<PathBuf, String> {
     let probe = files.first().ok_or_else(|| "pin_tree: no files".to_string())?;
-    let commit = find_commit(root, probe).ok_or_else(|| {
-        format!(
-            "git history has no commit where {} hashes to {}",
-            probe.rel, probe.sha
-        )
-    })?;
     let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-pin-{}-{}", &probe.sha[..16], std::process::id())));
     if probe_ok(&dir, probe) && files.iter().all(|f| sha256_file(&dir.join(f.rel)) == f.sha) {
         return Ok(dir);
     }
     for f in files {
-        let blob = git(root, &["show", &format!("{commit}:{}", f.rel)])
-            .ok_or_else(|| format!("git show {commit}:{} failed", f.rel))?;
-        if std::env::var_os("A2_PIN_DEBUG").is_some() {
-            eprintln!(
-                "pin_tree: {commit}:{} blob {} bytes sha {} want {}",
-                f.rel,
-                blob.len(),
-                crate::sha256::sha256_hex(&blob),
-                f.sha
-            );
-        }
+        let blob = verified_blob(root, f).ok_or_else(|| {
+            format!(
+                "git history has no commit where {} hashes to {} (and no verified fixture blob)",
+                f.rel, f.sha
+            )
+        })?;
         if crate::sha256::sha256_hex(&blob) != f.sha {
-            return Err(format!("{commit}:{} does not match its pin", f.rel));
+            return Err(format!("{} blob does not match its pin", f.rel));
         }
         let dst = dir.join(f.rel);
         if let Some(parent) = dst.parent() {
@@ -120,7 +143,6 @@ pub fn git_tree_for(root: &Path, files: &[PinFile]) -> Result<PathBuf, String> {
     }
     Ok(dir)
 }
-
 /// A2-1453: forced git-object fallback switch. When
 /// `A2_EPHYRA_FORCE_GIT_FALLBACK` is truthy (`1`/`true`/`yes`), every
 /// resolve bypasses the env override, sibling worktrees and the repo
@@ -210,16 +232,14 @@ pub fn materialize_per_file(root: &Path, files: &[PinFile]) -> Result<PathBuf, S
         return Ok(dir);
     }
     for f in files {
-        let commit = find_commit(root, f).ok_or_else(|| {
+        let blob = verified_blob(root, f).ok_or_else(|| {
             format!(
-                "git history has no commit where {} hashes to {}",
+                "git history has no commit where {} hashes to {} (and no verified fixture blob)",
                 f.rel, f.sha
             )
         })?;
-        let blob = git(root, &["show", &format!("{commit}:{}", f.rel)])
-            .ok_or_else(|| format!("git show {commit}:{} failed", f.rel))?;
         if crate::sha256::sha256_hex(&blob) != f.sha {
-            return Err(format!("{commit}:{} does not match its pin", f.rel));
+            return Err(format!("{} blob does not match its pin", f.rel));
         }
         let dst = dir.join(f.rel);
         if let Some(parent) = dst.parent() {
@@ -306,7 +326,11 @@ pub fn materialize_from_git(rev: &str, files: &[PinFile]) -> Result<PathBuf, Str
         let mut contents: Vec<(&str, Vec<u8>)> = Vec::new();
         let mut ok = true;
         for f in files {
-            match git_blob(repo, rev, f.rel) {
+            let blob = git_blob(repo, rev, f.rel)
+                .filter(|b| crate::sha256::sha256_hex(b) == f.sha)
+                .or_else(|| verified_blob(&root, f))
+                .or_else(|| fixture_blob(f.sha));
+            match blob {
                 Some(b) if crate::sha256::sha256_hex(&b) == f.sha => contents.push((f.rel, b)),
                 Some(_) => {
                     last = format!("{rev}:{} does not match its pin", f.rel);

@@ -1,0 +1,351 @@
+/* lsslot -- what is in each Apple II slot (A2-648).
+ *
+ * Reads $C100-$C7FF the way the lab's hwprobe.s does: the side-effect-free
+ * offsets ($Cn05/$Cn07/$Cn0B/$Cn0C) first, $Cn03/$Cn01 only when the
+ * Disk II/SmartPort pattern already matched, $C3xx skipped when the internal
+ * 80-column ROM is mapped there ($C017 bit 7 clear), and BIT $CFFF
+ * (CLRROM) after the scan so a $C800 expansion ROM is not left selected.
+ * CPU type is the build's requirement (maux is 65C02-only); the ROM byte pair
+ * and the RamWorks bank count come from $FBB3/$FBC0 and SYS_KSTAT.
+ *
+ *   lsslot [-v]
+ *
+ * -v (A2-894) adds read-only detail after each line: the motherboard ROM
+ * CRC-16 ($D000-$FFFF) and $FBBF, each populated slot's $Cn00-$CnFF ROM
+ * CRC-16, the live $C011-$C01F softswitch page, and a SmartPort signature
+ * summary. The default output is unchanged, byte for byte.
+ *
+ * A2-934: a SmartPort card whose ROM page carries "SoftSP" is the A2Pico softSP ("slot 5
+ * SmartPort (A2Pico softSP)"), and a Uthernet II (a WIZnet W5100: no ROM, four registers at
+ * $C080 + 16 * slot + 4 to + 7) is found by its registers, in the slots whose ROM was not
+ * recognised -- slot 3 included, where the //e's internal 80-column ROM hides whatever is
+ * plugged in. The probe is lss_w5100 in lsslot_core.h: six writes to +4 to +6, put back.
+ * -v adds the card's registers and softSP's entry points.
+ *
+ * A2-1250: a card with no ROM at all -- the Slot 4 A2FPGA Multicard (HD Video +
+ * Mockingboard) the physical //e carries -- is probed for a 6522 VIA next, with the T1L-L
+ * latch echo the kernel's own TIMER_PRB_MB uses (lss_via, on the card's own $Cn00 page).
+ * That probe is safe: it never reads T1C-L (the kernel's 60 Hz IRQ ack) and never writes
+ * T1C-H (which would restart the counter), so neither the timer nor the AY sound state is
+ * touched. Slots whose ROM matched, one the W5100 probe claimed, and slot 3 with its
+ * internal 80-column ROM are never poked (lss_wants_via).
+ *
+ * A2-1373: the same read-only scan names the A2CoGS (ID $A2 at +5, VERSION +6,
+ * STATUS +1; DATA is never read), the A2Pico2 (a SmartPort ROM page whose
+ * CRC-16/CCITT-FALSE is $B67E, or one carrying an A2Pico/A2retro tag) and the
+ * aux RAM summary from SYS_KSTAT (never a $C073 probe).
+ *
+ * 0 kernel bytes: a userland probe of documented soft switches. */
+#include <string.h>
+
+#include <kstat.h>
+
+#include "lsslot_core.h"
+#include "tinyfmt.h"
+
+extern void lss_read_page(unsigned char page);
+extern unsigned char lss_page[256];
+
+/* CRC work runs with the normal interrupt state and LC mapping. */
+__attribute__((noinline, used))
+unsigned lss_rom_crc(void)
+{
+    unsigned page, crc = 0xFFFF;
+    for (page = 0xD0; page <= 0xFF; ++page) {
+        lss_read_page((unsigned char)page);
+        crc = lss_crc_update(crc, lss_page, 256);
+    }
+    return crc;
+}
+
+#define C017 (*(volatile unsigned char *)0xC017)
+#define CLRROM (*(volatile unsigned char *)0xCFFF)
+
+/* One pure bus read: the value is returned, nothing is written back. The
+ * A2-657 audit found `p[x] = p[x]` here, which the compiler faithfully
+ * turned into LDA+STA pairs -- store cycles to slot ROM space. */
+static unsigned char slot_rd(volatile unsigned char *p, unsigned off)
+{
+    return p[off];
+}
+
+static void hex16(int fd, unsigned v)
+{
+    tf_hex8u(fd, (v >> 8) & 0xFFu);
+    tf_hex8u(fd, v & 0xFFu);
+}
+
+/* A2-1373: the A2CoGS registers. Every read has a constant address in its instruction:
+ * DATA (+0) pops the card's FIFO, so it is never read, and an indexed or computed access
+ * could touch it on a page-cross dummy read. php/plp keep the flags. */
+#define COGS_R(h) case 0x##h: __asm__ volatile("php\n\tlda $C0" #h "\n\tplp" : "=a"(v) :: "memory"); break;
+#define COGS_SLOT(x) COGS_R(x##1) COGS_R(x##5) COGS_R(x##6)
+
+static unsigned char cogs_rd(unsigned char slot, unsigned char reg)
+{
+    unsigned char v = 0;
+
+    switch ((unsigned char)(0x80 + (slot << 4) + reg)) {
+    COGS_SLOT(9) COGS_SLOT(A) COGS_SLOT(B) COGS_SLOT(C)
+    COGS_SLOT(D) COGS_SLOT(E) COGS_SLOT(F)
+    }
+    return v;
+}
+
+/* cogs.drv's presence test: eight samples of ID/VERSION/STATUS, reads +1/+5/+6 only.
+ * The decision itself is lss_cogs_samples (lsslot_core.h), host-tested. */
+static int cogs_present(unsigned char slot, unsigned char *id0,
+                        unsigned char *ver0, unsigned char *sta0)
+{
+    unsigned char id[8], ver[8], sta[8];
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        id[i] = cogs_rd(slot, LSS_COGS_OFF_ID);
+        ver[i] = cogs_rd(slot, LSS_COGS_OFF_VER);
+        sta[i] = cogs_rd(slot, LSS_COGS_OFF_STA);
+    }
+    if (id0) *id0 = id[0];
+    if (ver0) *ver0 = ver[0];
+    if (sta0) *sta0 = sta[0];
+    return lss_cogs_samples(id, ver, sta, 8);
+}
+
+/* A2-894: the live $C011-$C01F page, named. Two lines keep it readable on a
+ * 40-column console as well as an 80-column one. */
+static void sw_summary(const unsigned char *sw)
+{
+    int i, half = LSS_NSWITCH / 2;
+
+    tf_puts(1, "sw raw   C011-1F");
+    for (i = 0; i < 15; i++) {
+        tf_putc(1, ' ');
+        tf_hex8u(1, sw[i]);
+    }
+    tf_nl(1);
+    for (i = 0; i < LSS_NSWITCH; i++) {
+        if (i == 0)
+            tf_puts(1, "switches ");
+        else if (i == half)
+            tf_puts(1, "switches ");
+        else
+            tf_putc(1, ' ');
+        tf_puts(1, lss_switches[i].name);
+        tf_putc(1, '=');
+        tf_u32(1, (unsigned long)lss_switch_on(sw, i));
+        if (i == LSS_NSWITCH - 1 || i == half - 1)
+            tf_nl(1);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    unsigned slot;
+    unsigned char id, revision, model;
+    int verbose = 0, i;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0) {
+            verbose = 1;
+        } else {
+            tf_puts(2, "usage: lsslot [-v]\n");
+            return 2;
+        }
+    }
+
+    lss_read_page(0xFB);
+    id = lss_page[0xB3];
+    revision = lss_page[0xC0];
+    model = lss_page[0xBF];
+    tf_puts(1, "CPU      65C02 (required by this Wozix build)\n");
+    tf_puts(1, "ROM      ");
+    tf_puts(1, lss_rom(id, revision));
+    tf_puts(1, " ($FBB3=");
+    tf_hex8u(1, id);
+    tf_puts(1, " $FBC0=");
+    tf_hex8u(1, revision);
+    tf_puts(1, ")\n");
+    if (verbose) {
+        tf_puts(1, "rom crc  D000-FFFF ");
+        hex16(1, lss_rom_crc());
+        tf_puts(1, " (CRC-16/CCITT-FALSE)\n");
+        tf_puts(1, "rom id   FBB3=");
+        tf_hex8u(1, id);
+        tf_puts(1, " FBC0=");
+        tf_hex8u(1, revision);
+        tf_puts(1, " FBBF=");
+        tf_hex8u(1, model);
+        tf_nl(1);
+    }
+    {
+        struct maux_kstat_sys ks;
+        if (maux_kstat_sys(&ks) == 0) {
+            tf_puts(1, "banks    ");
+            tf_u32(1, (unsigned)ks.banks_total);
+            tf_puts(1, " total, ");
+            tf_u32(1, (unsigned)ks.banks_free);
+            tf_puts(1, " free, ");
+            tf_u32(1, (unsigned)ks.banks_lazy);
+            tf_puts(1, " lazy (SYS_KSTAT)\n");
+            tf_puts(1, "aux ram  ");
+            if (ks.banks_total == 0) {
+                tf_puts(1, "unknown (no aux banks reported)\n");
+            } else {
+                tf_u32(1, lss_aux_kib((unsigned)ks.banks_total));
+                tf_puts(1, " KiB (");
+                tf_u32(1, (unsigned)ks.banks_total);
+                tf_puts(1, ks.banks_total == 1 ? " bank, " : " banks, ");
+                tf_puts(1, lss_aux_kind((unsigned)ks.banks_total));
+                tf_puts(1, ")\n");
+            }
+        } else {
+            tf_puts(1, "banks    unknown (SYS_KSTAT unavailable)\n");
+            tf_puts(1, "aux ram  unknown (SYS_KSTAT unavailable)\n");
+        }
+    }
+    if (verbose) {
+        unsigned char sw[15];
+        volatile unsigned char *page = (volatile unsigned char *)0xC000u;
+        for (i = 0; i < 15; i++)
+            sw[i] = page[0x11 + i];     /* pure reads, $C011-$C01F */
+        sw_summary(sw);
+    }
+
+    for (slot = 1; slot <= 7; ++slot) {
+        volatile unsigned char *p = (volatile unsigned char *)(0xC000u + (slot << 8));
+        volatile unsigned char *io = (volatile unsigned char *)(0xC080u + (slot << 4));
+        unsigned char b01 = 0, b03 = 0, b05 = 0, b07 = 0, b0b = 0, b0c = 0;
+        unsigned char cogs_id = 0, cogs_ver = 0, cogs_sta = 0;
+        unsigned type = LSS_NONE, rtr = 0, rcr = 0;
+        int internal = 0, softsp = 0, a2pico2 = 0, cogs = 0, w5100 = 0, via = 0;
+
+        if (slot == 3 && (C017 & 0x80) == 0) {
+            internal = 1;               /* $C3xx is the //e's 80-column ROM: not the card's */
+        } else {
+            b05 = slot_rd(p, 5);        /* pure reads: no store cycles */
+            b07 = slot_rd(p, 7);
+            b0b = slot_rd(p, 0x0B);
+            b0c = slot_rd(p, 0x0C);
+            type = lss_classify(0, 0, b05, b07, b0b, b0c);
+            if (type == LSS_NONE && b05 == 0x03 && (b07 == 0x00 || b07 == 0x3C)) {
+                b03 = slot_rd(p, 3);
+                b01 = slot_rd(p, 1);    /* only inside the matched pattern */
+                type = lss_classify(b01, b03, b05, b07, b0b, b0c);
+            }
+            if (type == LSS_SMARTPORT)
+                softsp = lss_softsp(p);
+        }
+        /* A2-1373: a CoGS answers with ID $A2 in slot 3 (its registers are not hidden
+         * by the 80-column ROM) and in a SmartPort slot whose ROM is not the softSP.
+         * The probe reads +1/+5/+6 only, never DATA. */
+        if (internal || (type == LSS_SMARTPORT && !softsp))
+            cogs = cogs_present(slot, &cogs_id, &cogs_ver, &cogs_sta);
+        if (type == LSS_SMARTPORT && !softsp && !cogs)
+            a2pico2 = lss_a2pico2(p);
+        if (type == LSS_NONE && !cogs)  /* a card with no ROM we know: look at its registers */
+            w5100 = lss_w5100(io, &rtr, &rcr);
+        if (lss_wants_via(type, w5100, internal))
+            via = lss_via(p);           /* A2-1250: a 6522 (Mockingboard) has no ROM either */
+        tf_puts(1, "slot ");
+        tf_u32(1, slot);
+        tf_puts(1, "   ");
+        if (internal) {
+            tf_puts(1, "internal 80-column ROM (not scanned)");
+            if (cogs)
+                tf_puts(1, " + A2CoGS");
+            if (w5100)
+                tf_puts(1, " + Uthernet II (W5100)");
+        } else {
+            if (cogs)
+                tf_puts(1, "A2CoGS");
+            else if (w5100)
+                tf_puts(1, "Uthernet II (W5100)");
+            else if (via)
+                tf_puts(1, "Mockingboard");
+            else
+                tf_puts(1, lss_name(type));
+            if (softsp)
+                tf_puts(1, " (A2Pico softSP)");
+            else if (a2pico2)
+                tf_puts(1, " (A2Pico2)");
+        }
+        tf_nl(1);
+        if (verbose && type != LSS_NONE) {
+            /* The slot's own $Cn00-$CnFF page. These are reads of the card's
+             * ROM (or, for a Disk II, its registers); $CFFF at the end of the
+             * scan deselects whatever this mapped. */
+            tf_puts(1, "rom      ");
+            hex16(1, 0xC000u + (slot << 8));            /* C500, not C0500: the
+                                                         * slot's own page */
+            tf_putc(1, '-');
+            hex16(1, 0xC000u + (slot << 8) + 0xFFu);    /* C5FF */
+            tf_puts(1, " crc ");
+            hex16(1, lss_crc16(p, 256));
+            tf_nl(1);
+        }
+        if (verbose && type == LSS_SMARTPORT) {
+            /* A device count means a ProDOS MLI STATUS call, which can
+             * disturb the card mid-transfer; the signature is free. */
+            tf_puts(1, "smartport slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  signature ");
+            tf_hex8u(1, b05); tf_putc(1, ' ');
+            tf_hex8u(1, b07); tf_putc(1, ' ');
+            tf_hex8u(1, b0b); tf_putc(1, ' ');
+            tf_hex8u(1, b0c);
+            tf_puts(1, " (no MLI probe: active I/O left alone)\n");
+        }
+        if (verbose && softsp) {
+            unsigned entry = 0xC000u + (slot << 8) + slot_rd(p, 0xFF);
+
+            tf_puts(1, "softsp   slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  block entry ");
+            hex16(1, entry);
+            tf_puts(1, ", SmartPort ");
+            hex16(1, entry + 3);
+            tf_nl(1);
+        }
+        if (verbose && cogs) {
+            tf_puts(1, "cogs     slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  ID ");
+            tf_hex8u(1, cogs_id);
+            tf_puts(1, " VERSION ");
+            tf_hex8u(1, cogs_ver);
+            tf_puts(1, " STATUS ");
+            tf_hex8u(1, cogs_sta);
+            tf_puts(1, " (read-only)\n");
+        }
+        if (verbose && a2pico2) {
+            tf_puts(1, "a2pico2  slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  A2Pico2 SmartPort ROM (crc B67E / tag)\n");
+        }
+        if (verbose && w5100) {
+            tf_puts(1, "w5100    slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  registers ");
+            hex16(1, 0xC084u + (slot << 4));
+            tf_puts(1, "-");
+            hex16(1, 0xC087u + (slot << 4));
+            tf_puts(1, "  RTR=");
+            hex16(1, rtr);
+            tf_puts(1, " RCR=");
+            tf_hex8u(1, (unsigned char)rcr);
+            tf_nl(1);
+        }
+        if (verbose && via) {
+            /* A2-1250: the two halves of the signature, named. The address
+             * is the card's own T1L-L, the register TIMER_PRB_MB echoes. */
+            tf_puts(1, "via      slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  6522 T1L-L ");
+            hex16(1, 0xC006u + (slot << 8));
+            tf_puts(1, " echo A5/5A, IER bit 7\n");
+        }
+    }
+    (void)CLRROM;                       /* any $CFFF access (even a read)
+                                         * deselects a selected $C800 ROM */
+    return 0;
+}

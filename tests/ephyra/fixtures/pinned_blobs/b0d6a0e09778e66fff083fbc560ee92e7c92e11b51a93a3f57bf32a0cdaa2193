@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# A2-1769 bounded MAME self-smoke: /bin/service on the wave-17 workstation
+# card (service fd-I/O fix + the strengthened check-tool-stack.py). One
+# -nothrottle headless boot, scoped container a2-1769-smoke, 0 leftovers.
+#
+#   scripts/test-a21769-smoke-mame.sh [--card IMG] [--frames N] [--secs N]
+#                                     [--stage-only] [--check-only DIR]
+#
+# Scoring is host-side from the run's disk copy: clean boot, `service list`
+# shows inetd running, `service boot` exits 0 with no "cannot read
+# /etc/rc.conf" in its output or in dmesg, fsck, 0 leftover containers.
+set -uo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+. "$ROOT/scripts/lib/emu-container.sh"
+IMG="${A21769_CARD:-$ROOT/build/workstation-test/ws.hdv}"
+OUT="$ROOT/build/a21769-smoke"
+FRAMES="${A21769_FRAMES:-16000}"
+SECS="${A21769_SECS:-420}"
+STAGE_ONLY=0
+CHECK_ONLY=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --card) IMG=$2; shift 2 ;;
+    --frames) FRAMES=$2; shift 2 ;;
+    --secs) SECS=$2; shift 2 ;;
+    --stage-only) STAGE_ONLY=1; shift ;;
+    --check-only) CHECK_ONLY=$2; shift 2 ;;
+    *) echo "usage: $0 [--card IMG] [--frames N] [--secs N] [--stage-only] [--check-only DIR]" >&2; exit 2 ;;
+    esac
+done
+if [ -n "$CHECK_ONLY" ]; then
+    OUT="$CHECK_ONLY"
+    [ -f "$OUT/run/disk.hdv" ] || { echo "test-a21769-smoke: no $OUT/run/disk.hdv" >&2; exit 1; }
+    IMG="${IMG:-$OUT/card.hdv}"
+fi
+[ -f "$IMG" ] || { echo "test-a21769-smoke: no card $IMG (build it first)" >&2; exit 1; }
+mkdir -p "$OUT"
+A2M="$ROOT/build/tools/a2minix"
+if [ ! -x "$A2M" ]; then
+    mkdir -p "$ROOT/build/tools" "$ROOT/build/tmp"
+    ( cd "$ROOT" && GOFLAGS="${GOFLAGS:--buildvcs=false}" GOCACHE="$ROOT/build/gocache" \
+        TMPDIR="$ROOT/build/tmp" go build -buildvcs=false -o "$A2M" ./cmd/a2minix ) >/dev/null 2>&1 ||
+        { echo "test-a21769-smoke: no a2minix" >&2; exit 1; }
+fi
+if [ -z "$CHECK_ONLY" ]; then
+    CARD="$OUT/card.hdv"
+    cp "$IMG" "$CARD"
+    "$A2M" put "$CARD" scripts/a21769-service.msh /root/a21769-service.msh --mode 0755 >/dev/null
+    "$A2M" cat "$CARD" /root/a21769-service.msh >"$OUT/staged.msh" || { echo "staged script unreadable" >&2; exit 1; }
+    cmp -s "$OUT/staged.msh" scripts/a21769-service.msh || { echo "staged script differs" >&2; exit 1; }
+    echo "card: $(basename "$IMG") $(sha256sum "$IMG" | cut -d' ' -f1) $(stat -c %s "$IMG") B"
+    echo "staged card: $(sha256sum "$CARD" | cut -d' ' -f1)"
+fi
+if ((STAGE_ONLY)); then
+    echo "test-a21769-smoke: STAGE OK (0 MAME invocations)"
+    exit 0
+fi
+CONTAINER="a2-1769-smoke"
+if [ -n "$CHECK_ONLY" ]; then
+    DISK="$OUT/run/disk.hdv"
+    echo "== check-only: re-scoring $OUT at 0 MAME boots =="
+else
+    ROMSRC=""
+    for c in "$ROOT/roms/mame" "$ROOT/build/roms/mame" \
+             "$(dirname "$ROOT")/wozix/roms/mame"; do
+        [ -d "$c/apple2ee" ] && { ROMSRC=$c; break; }
+    done
+    [ -n "$ROMSRC" ] || { echo "test-a21769-smoke: no MAME ROMs" >&2; exit 1; }
+    rm -rf "$OUT/roms"
+    mkdir -p "$OUT/roms"
+    cp -a "$ROMSRC" "$OUT/roms/mame"
+    export MAME_ROMPATH="$(realpath --relative-to="$ROOT" "$OUT/roms/mame")"
+    KEYS=$'\r\rmsh /root/a21769-service.msh\r'
+    echo "run:  scripts/emu-run.sh -n $CONTAINER -i $CARD -o $OUT/run -p target -f $FRAMES -t $SECS -e A2_CAPS=off -e A2_KEY_DELAY=4000 -e A2_POST_FRAMES=2000 -k <boot+smoke>"
+    trap 'emu_container_cleanup' EXIT INT TERM
+    rm -rf "$OUT/run"
+    scripts/emu-run.sh -n "$CONTAINER" -i "$CARD" -o "$OUT/run" -p target \
+        -f "$FRAMES" -t "$SECS" -e A2_CAPS=off -e A2_KEY_DELAY=4000 \
+        -e A2_POST_FRAMES=2000 -k "$KEYS" >"$OUT/emu.log" 2>&1
+    run_rc=$?
+    DISK="$OUT/run/disk.hdv"
+    [ -f "$DISK" ] || { echo "test-a21769-smoke: no run disk (rc=$run_rc, see $OUT/emu.log)" >&2; exit 1; }
+fi
+SC="$OUT/scorecard.txt"
+: >"$SC"
+FAILED=0
+check() {
+    if [ "$1" = 0 ]; then echo "  ok   $2" >>"$SC"; else echo "  FAIL $2 ${3:-}" >>"$SC"; FAILED=$((FAILED + 1)); fi
+}
+guest_text() {
+    "$A2M" cat "$DISK" "$1" 2>/dev/null | python3 -c 'import sys;d=sys.stdin.buffer.read();d=bytes(b&0x7f for b in d).replace(b"\r", b"\n");sys.stdout.write(d.decode("ascii","replace"))'
+}
+dump() { echo "-- $1:" >>"$SC"; guest_text "$2" | head -c "${3:-200}" | sed 's/^/   /' >>"$SC"; echo >>"$SC"; }
+echo "== console (informational) ==" >>"$SC"
+if [ -f "$OUT/run/screen.txt" ]; then
+    grep -E 'msh\$|A21769|System halted' "$OUT/run/screen.txt" | head -6 >>"$SC" || true
+fi
+guest_text /var/log/dmesg | grep -q 'Starting /bin/msh'
+check $? "clean boot: /etc/rc reached Starting /bin/msh (dmesg)"
+guest_text /root/a21769-done | grep -q 'A21769-DONE'
+check $? "guest script reached A21769-DONE sentinel"
+s="$(guest_text /root/a21769-s)"
+echo "== guest rc summary: $(echo "$s" | tr '\n' ' ')" >>"$SC"
+rc_of() { echo "$s" | sed -n "s/^$1=\([0-9]*\)$/\1/p" | head -1; }
+[ "$(rc_of SL)" = 0 ] && guest_text /root/a21769-list | grep -q '^inetd'
+check $? "service list rc=0 and lists inetd [SL=$(rc_of SL)]"
+guest_text /root/a21769-list | grep -qE '^timesync[[:space:]]+enabled'
+check $? "service list: timesync enabled at the default runlevel"
+guest_text /root/a21769-list | grep -qE '^getty[[:space:]]+enabled'
+check $? "service list: getty enabled (machine-gated)"
+[ "$(rc_of SB)" = 0 ] && guest_text /root/a21769-boot | grep -q 'timesync'
+check $? "service boot rc=0 and attempts the enabled timesync service [SB=$(rc_of SB)]"
+[ "$(rc_of BE)" = 1 ] && [ "$(guest_text /root/a21769-booterr)" = 0 ]
+check $? "service boot output has no 'cannot read /etc/rc.conf' [BE=$(rc_of BE)]"
+[ "$(rc_of DE)" = 1 ] && [ "$(guest_text /root/a21769-dmesgerr)" = 0 ]
+check $? "boot dmesg has no 'cannot read /etc/rc.conf' [DE=$(rc_of DE)]"
+[ "$(rc_of PS)" = 0 ] && guest_text /root/a21769-ps | grep -q 'msh.real'
+check $? "ps runs and shows the console msh [PS=$(rc_of PS)]"
+[ "$(rc_of SL2)" = 0 ] && guest_text /root/a21769-list2 | grep -q '^inetd'
+check $? "service list after boot rc=0 [SL2=$(rc_of SL2)]"
+guest_text /root/a21769-byebye | grep -q 'A21769-BYEBYE'
+check $? "clean bye (A21769-BYEBYE sentinel)"
+dump service-list /root/a21769-list 320
+dump service-boot /root/a21769-boot 240
+dump service-list2 /root/a21769-list2 320
+dump ps /root/a21769-ps 320
+"$A2M" fsck "$DISK" >"$OUT/a2minix-fsck.log" 2>&1
+frc=$?
+fout=$(cat "$OUT/a2minix-fsck.log")
+if [ $frc = 0 ]; then
+    check 0 "a2minix fsck clean after the smoke"
+elif printf '%s' "$fout" | grep -q 'found 1 problem' && printf '%s' "$fout" | grep -q 's_state=0'; then
+    check 0 "a2minix fsck: only the honest mounted-volume state after bye"
+else
+    check 1 "a2minix fsck state" "(see $OUT/a2minix-fsck.log)"
+fi
+emu_container_cleanup
+left=$(docker ps -a --filter name="$CONTAINER" --format '{{.Names}}' | wc -l)
+check "$([ "$left" = 0 ] && echo 0 || echo 1)" "0 leftover $CONTAINER containers" "(left=$left)"
+echo "== leftover $CONTAINER containers: $left ==" >>"$SC"
+echo "== checks: $FAILED failed ==" >>"$SC"
+cat "$SC"
+if [ "$FAILED" = 0 ]; then echo "test-a21769-smoke-mame: PASS"; exit 0; fi
+echo "test-a21769-smoke-mame: FAIL ($FAILED checks; see $SC)" >&2
+exit 1

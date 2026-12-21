@@ -1,0 +1,116 @@
+/* A2-1677 unit + invalidation-race stress tests (HOST, deterministic). */
+#define _POSIX_C_SOURCE 200809L
+#include "../wpu_coh.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+static int fails=0, checks=0;
+#define CHK(c,msg) do{checks++; if(!(c)){fails++; printf("FAIL %s:%d %s\n",__FILE__,__LINE__,msg);}}while(0)
+static uint8_t *mem=NULL;
+static void fill(wpu_coh_t *s,uint16_t addr,uint8_t region_seed,uint16_t len){
+    uint8_t r,b,lc; uint32_t phys; if(coh_translate(s,addr,0,&r,&b,&lc,&phys)!=0){CHK(0,"fill translate");return;}
+    for(uint16_t i=0;i<len;i++) s->mem[phys+i]=(uint8_t)(region_seed+i*7);
+    (void)b;(void)lc;
+}
+static coh_digest_t ref_at(wpu_coh_t *s,uint16_t addr,uint16_t len){
+    uint8_t r,b,lc; uint32_t phys; coh_translate(s,addr,0,&r,&b,&lc,&phys);
+    coh_digest_t d; coh_digest_sw(s->mem+phys,len,&d); return d;
+}
+static int dig_eq(coh_digest_t a,coh_digest_t b){return a.crc32==b.crc32&&a.fnv1a==b.fnv1a&&a.mul32==b.mul32;}
+int main(void){
+    mem=malloc(coh_mem_size()); CHK(mem!=NULL,"malloc");
+    wpu_coh_t s; coh_init(&s,mem,coh_mem_size()); memset(mem,0,coh_mem_size());
+    /* 1. sequential hit path */
+    fill(&s,0x2000,0x11,256);
+    for(int i=0;i<40;i++) coh_observe_read(&s,(uint16_t)(0x2000+i*16));
+    coh_pump(&s,8);
+    coh_digest_t out; coh_digest_t ref=ref_at(&s,0x2000+16*16,64);
+    int rc=coh_demand(&s,(uint16_t)(0x2000+16*16),64,&out);
+    /* hint target may or may not be exactly this block; then explicit speculate */
+    if(rc!=1){ CHK(coh_speculate(&s,(uint16_t)(0x2000+16*16),64)==0,"spec explicit"); coh_pump(&s,8); rc=coh_demand(&s,(uint16_t)(0x2000+16*16),64,&out); }
+    CHK(rc==1,"seq hit"); CHK(dig_eq(out,ref),"seq digest");
+    CHK(s.stats.false_commits==0,"no false commit seq");
+    /* 2. overlapping write race: speculate, THEN write overlap, pump must abort, demand fallback correct */
+    uint16_t A=0x3000; fill(&s,A,0x55,64);
+    CHK(coh_speculate(&s,A,64)==0,"race speculate");
+    uint8_t nw[64]; for(int i=0;i<64;i++)nw[i]=(uint8_t)(0x99-i);
+    CHK(coh_observe_write(&s,A,nw,64)==0,"race write");
+    coh_pump(&s,8);
+    ref=ref_at(&s,A,64); rc=coh_demand(&s,A,64,&out);
+    CHK(rc==0,"race fallback not hit"); CHK(dig_eq(out,ref),"race digest current");
+    CHK(s.stats.aborts_write>=1,"race abort_write counted"); CHK(s.stats.false_commits==0,"race zero stale");
+    /* 3. non-overlapping write must NOT abort */
+    uint16_t B=0x3800; fill(&s,B,0x22,64); CHK(coh_speculate(&s,B,64)==0,"nonoverlap spec");
+    uint8_t other[16]={1,2,3}; /* write far away same region */
+    CHK(coh_observe_write(&s,0x6000,other,3)==0,"nonoverlap write");
+    coh_pump(&s,8); ref=ref_at(&s,B,64); rc=coh_demand(&s,B,64,&out);
+    CHK(rc==1&&dig_eq(out,ref),"nonoverlap hit preserved");
+    /* 4. RamWorks bank switch: same addr diff bank => no cross-bank hit, correct per-bank */
+    uint16_t RW=0x5000;
+    coh_banksel(&s,3); fill(&s,RW,0x31,64); CHK(coh_speculate(&s,RW,64)==0,"rw spec b3"); coh_pump(&s,8);
+    ref=ref_at(&s,RW,64); rc=coh_demand(&s,RW,64,&out); CHK(rc==1&&dig_eq(out,ref),"rw b3 hit");
+    coh_banksel(&s,4); fill(&s,RW,0x77,64);
+    ref=ref_at(&s,RW,64); rc=coh_demand(&s,RW,64,&out);
+    CHK(rc==0&&dig_eq(out,ref),"rw b4 no cross-bank stale"); CHK(s.stats.false_commits==0,"rw zero stale");
+    /* $C073 via softswitch observe */
+    coh_observe_softswitch(&s,0xC073,9,1); CHK(s.ramworks_bank==9,"banksel C073");
+    /* 5. Main vs Aux via RAMRD/80STORE + ALTZP */
+    uint16_t M=0x4000; /* note RW window active would hijack; deactivate by choosing addr outside */
+    M=0x7000; fill(&s,M,0x10,64); coh_digest_t mainref=ref_at(&s,M,64);
+    coh_set_80store(&s,1); coh_set_ramrd(&s,1); fill(&s,M,0x40,64);
+    coh_digest_t auxref=ref_at(&s,M,64); CHK(!dig_eq(mainref,auxref),"aux differs main");
+    coh_set_ramrd(&s,0); rc=coh_demand(&s,M,64,&out); CHK(dig_eq(out,mainref),"main restored digest");
+    /* ALTZP $0010 aux */
+    coh_set_altzp(&s,1); uint8_t r,b,lc; uint32_t pz,pm;
+    coh_translate(&s,0x10,0,&r,&b,&lc,&pz); CHK(r==COH_REGION_AUX,"altzp aux");
+    coh_set_altzp(&s,0); coh_translate(&s,0x10,0,&r,&b,&lc,&pm); CHK(r!=COH_REGION_AUX||pz!=pm,"altzp off differs");
+    /* 6. LC bank1 vs bank2 */
+    coh_set_lcbank2_read(&s,0); fill(&s,0xE000,0x21,32); coh_digest_t lc1=ref_at(&s,0xE000,32);
+    coh_set_lcbank2_read(&s,1); fill(&s,0xE000,0x66,32); coh_digest_t lc2=ref_at(&s,0xE000,32);
+    CHK(!dig_eq(lc1,lc2),"LC banks differ");
+    coh_set_lcbank2_read(&s,0); rc=coh_demand(&s,0xE000,32,&out); CHK(dig_eq(out,lc1),"LC1 digest");
+    /* 7. WOZIX_NO_OFFLOAD disables: fallback always, no hits */
+    wpu_coh_t s2; coh_init(&s2,mem,coh_mem_size()); s2.no_offload=1;
+    fill(&s2,0x2000,0x33,64); CHK(coh_speculate(&s2,0x2000,64)==-3,"no_offload suppress");
+    ref=ref_at(&s2,0x2000,64); rc=coh_demand(&s2,0x2000,64,&out);
+    CHK(rc==0&&dig_eq(out,ref)&&s2.stats.false_commits==0,"no_offload fallback");
+    /* env helper */
+    setenv("WOZIX_NO_OFFLOAD","1",1); wpu_coh_t s3; coh_init_from_env(&s3,mem,coh_mem_size());
+    CHK(!coh_offload_enabled(&s3),"env NO_OFFLOAD"); unsetenv("WOZIX_NO_OFFLOAD");
+    setenv("WOZIX_OFFLOAD","0",1); coh_init_from_env(&s3,mem,coh_mem_size()); CHK(!coh_offload_enabled(&s3),"env OFFLOAD=0"); unsetenv("WOZIX_OFFLOAD");
+    /* 8. race stress: 200 iterations alternating write/speculate/pump/demand, oracle=ref */
+    wpu_coh_t s4; coh_init(&s4,mem,coh_mem_size());
+    for(int it=0;it<200;it++){
+        uint16_t base=0x2000; uint8_t seed=(uint8_t)it;
+        /* refill via bus write (authoritative wlog); direct fill would bypass snoop */
+        { uint8_t buf[64]; for(int i=0;i<64;i++) buf[i]=(uint8_t)(seed+i*7); coh_observe_write(&s4,base,buf,64); }
+        int spec=coh_speculate(&s4,base,64);
+        if(it%3==0){ uint8_t w[64]; for(int i=0;i<64;i++)w[i]=(uint8_t)(it+i); coh_observe_write(&s4,base,w,64); }
+        if(it%5==0){ coh_banksel(&s4,(uint8_t)(it%64)); coh_banksel(&s4,0); /* 0x2000 outside RW window */ }
+        coh_pump(&s4,8);
+        coh_digest_t rr=ref_at(&s4,base,64); int r2=coh_demand(&s4,base,64,&out);
+        if(!dig_eq(out,rr)){ CHK(0,"stress digest mismatch"); break; }
+        if(r2==1 && it%3==0){ CHK(0,"stress stale hit after write"); break; }
+        (void)spec;
+    }
+    CHK(s4.stats.false_commits==0,"stress zero false commits");
+    /* 9. adversarial thrash: confidence collapses / hints suppressed over time */
+    wpu_coh_t s5; coh_init(&s5,mem,coh_mem_size());
+    uint32_t suppressed0=0;
+    for(int i=0;i<300;i++){
+        uint16_t a=(i%2)?0x2000:0x2100; /* alternating => mispredicts */
+        fill(&s5,a,(uint8_t)i,64);
+        coh_observe_read(&s5,a);
+        coh_speculate(&s5,a,64);
+        uint8_t w[64]; for(int k=0;k<64;k++) w[k]=(uint8_t)(i+k); coh_observe_write(&s5,a,w,64);
+        coh_pump(&s5,8);
+    }
+    suppressed0=s5.stats.hints_suppressed_conf+s5.stats.hints_suppressed_throttle;
+    CHK(s5.stats.mispredicts>50,"thrash mispredicts seen");
+    CHK(s5.stats.false_commits==0,"thrash zero stale");
+    printf("thrash: mispredicts=%u suppressed=%u hints=%u aborts_w=%u\n",
+        s5.stats.mispredicts,suppressed0,s5.stats.hints_emitted,s5.stats.aborts_write);
+    printf("%d checks, %d failures\n",checks,fails);
+    free(mem);
+    return fails?1:0;
+}

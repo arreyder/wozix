@@ -1,0 +1,1134 @@
+# `maux` Proven Optimization Playbook (Living Reference)
+
+> **Purpose:** Codify every optimization pattern that has produced a verified, high-impact win on `maux` (1.023 MHz 65C02 + RamWorks + SmartPort + Uthernet II/CoGS) so every new or refactored tool, daemon, driver, or kernel path reuses them by default instead of rediscovering them.
+
+**Evidence tiers.** Every row in the two tables below states where its numbers
+came from. `HOST` = the lab's host harnesses (`a2emu65`, `mos-sim`, `sim.c`,
+HOST fixtures and static gates) — reproducible without MAME or hardware;
+`EMU` = headless MAME functional qualification; `PHYSICAL` = the owner's real
+Apple IIe/RamWorks bench. The a2-1065 card (`eb0db9fb`) is MAME-qualified at
+**163/163 checks over three boots (A2-1069, EMU)**; the matched `a2prof` A/B
+on that card is **pending (A2-1072, EMU)**. The scheduler numbers in the
+A2-1065 section are HOST microbenchmarks, not MAME measurements.
+
+## Proven High-Payoff Patterns
+
+| # | Pattern | Tier | Measured Win | Where Applied | Where to Reuse |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | **`maux_spawn()` instead of `fork()`+`execv()`** | HOST | Cut `a2xterm` longest IRQ-masked stall **1.33 s → 25 ms** (`A2-956`) | `a2xterm`, `msh` | Any tool/daemon launching child processes without needing COW/post-fork state (avoids 64 KB bank copy). |
+| 2 | **Kernel-managed direct sockets (`ksock_*`) + `netd` fallback** | HOST | **6.5×** raw throughput (`48.2 / 47.8 KB/s` vs `7.3 / 7.9 KB/s`, `A2-982`); **`httpd` ~17× faster** (`6.66` vs `0.40 KB/s`, `A2-989`) | `w5100.drv`, `cogs.drv`, `httpd`, `httpget`/`nc` (`A2-992`) | Every TCP/UDP client & server (`gopherd`, `inetd`, future SSH/telemetry/tools); keep `netd` for DNS/DHCP/serial fallback. |
+| 3 | **`poll()` + `O_NONBLOCK` + `slab.h` fixed-block pools** | HOST | **0 per-request heap allocs**, **183–282 cyc** LLVM alloc (`A2-979`), 240-req 24/7 churn PASS (`A2-984`) | `httpd`, `sdk/maux` (`slab.h`) | Any 24/7 daemon, multi-connection server, or future thread stack/TCB pool inside a 46 KB user bank. |
+| 4 | **`tinyfmt` / direct integer formatters instead of `snprintf`/`printf`** | HOST | Cut `httpd /metrics` **674k → 126k cyc** (`A2-956`), trimmed `pppnetd`/`iotop`/daemon stack frames (`A2-979`, `A2-985`) | `httpd`, `tinyfmt.h`, `pppnetd` | Every hot loop, status/metrics formatter, and stack-constrained daemon (keeps 0 `KNOWN-OVER` under `check-tool-stack.py`). |
+| 5 | **4×–8× unrolled 65C02 ASM auto-increment I/O & copy loops** | HOST + PHYSICAL | **`94.2 KB/s` PHYSICAL** W5100 UDP burst (owner hardware run; `A2-948`/`A2-950`); **11.5 cyc/B** `cogs.drv` (`A2-949`); 4× `COPYIN_LC` (`A2-909`) | `w5100.drv`, `cogs.drv`, `COPYIN_LC` | Bulk hardware MMIO transfers, bank-to-bank/bank-to-main copies, SmartPort & Ethernet burst paths (keep IRQs enabled across bounded windows when SSC is active). |
+| 6 | **Batched IPC / X11 / syscall framing** | HOST | `a2xterm` setup **61 → 14 writes**, keystroke **3 → 1** (`A2-956`), X11 keymap READs **2,196 → 100** (**−38.6%** cycles, `A2-990`) | `a2xterm`, `httpd` (status syscalls `50 → 2`) | Any protocol client/server or TUI/X11 tool doing many tiny `read()`/`write()` syscalls; buffer into one syscall per frame/burst. |
+| 7 | **Byte-wise lookup-table CRC / checksums** | HOST | `net.c` CRC **64k → 15.5k cyc** (`A2-956`) | `sdk/maux/common/net.c`, `a2pxe` | Any wire protocol, framing, or storage checksum running on 1 MHz 65C02 (avoid bit-at-a-time loops). |
+| 8 | **Small FIFO path / inode caches with explicit dirty invalidation** | HOST + EMU | **−40.5%** `stat`/`open`/`close` cycles & **−75.2%** SmartPort reads (`A2-951`/`A2-953`/`A2-988`) | Bank-59 VFS (`a2-951`), direct Minix (`a2-988`) | Repeated metadata/path/inode lookups; always benchmark with a bypass path for large sequential reads (96 KB/s SmartPort can beat 2-copy bank hits). |
+| 9 | **Lightweight allocator fast-paths & union-shared buffers** | HOST | `msh` `free`/`msh_blk_ok` **−33.2% to −72.8%** cycles + `msh.bin` −323 B (`A2-983`); `pppnetd` union sharing +735 B stack spare (`A2-979`/`A2-983`) | `msh`, `pppnetd`, `netd` | High-churn shell/parser allocators and mutually exclusive scratch buffers in tight 2 KB software stacks. |
+| 10 | **16-bit target hygiene (`uint16_t` ports, bounded `int`)** | HOST + EMU | Eliminated silent `>32767` signed port wrap in `httpd`/`httpget` (`A2-971`/`A2-989`/`A2-992`) | `httpd`, `httpget`, `nc` | Every network port, block number (`uint32_t`), and X11/protocol ID (`uint32_t`) — never `atoi()` into signed 16-bit `int` for ports or IDs. |
+| 11 | **256-byte page-aligned lookup tables** *(65C02 discipline)* | HOST | Eliminates `+1` cycle page-crossing penalty on `LDA table,X` / `,Y` in tight loops | CRC/checksum/scanline tables | Any hot 256-byte lookup table in `w5100.drv`, `cogs.drv`, `net.c`, `tinyfmt`, or TUI/graphics code (align to 256 B in linker/ASM). |
+| 12 | **Dirty-cell / frame-coherence diffing for TUI & X11** *(65C02 discipline)* | HOST | Avoids redrawing unchanged 80×24 cells/rows across frames | `a2xterm` row batching (`A2-993`) | `top`, `sysmon`, `a2xterm`, `xsysmon`, and `tui.c` — diff against previous screen buffer and emit only changed runs. |
+| 13 | **Structure-of-Arrays (SoA) for hot tables** *(65C02 discipline)* | HOST | Replaces struct-offset math/pointer setup with single-instruction `lda field,x` | Kernel/table design | Scheduler process tables, `ksock_*` socket tables, FD tables, and allocator metadata (`<=256` entries). |
+| 14 | **Ready-bitmaps & generation counters (skip unnecessary work)** | HOST | Eliminates full-table scans and redundant bank/cache updates | VFS dirty flags | Scheduler ready-process bitmap, per-device pending-work flags, FD-table generation counters, and VFS dirty-block bitmaps. |
+| 15 | **Fixed-address aligned RAM lanes** | HOST | A2-1011 HOST copy **26.77–31.87%** fewer cycles, BankCopy clear model **25.27–27.26%**. | Benchmark generator. | Use for disjoint, page-contained RAM at known addresses. The existing generic entry points still handle arbitrary pointers, counts and bank state. |
+| 16 | **Two 16-byte CRC-16/CCITT tables** | HOST | A2-1011 HOST **52.13–57.86%** fewer cycles, **95–97 B** linked against **275–301 B** for the standalone cc65 reference. | Benchmark generator. | Consider for fixed-size, size-constrained paths after measuring with the production compiler and linker. |
+| 17 | **Filter a table sweep on a main-RAM shadow that already exists** | HOST | A2-1018 HOST `^C`/`^Z` sweep **−47.7% to −77.7%** cycles with 0-2 foreground processes (14,788 → 3,291 idle), **+12 B** flat, no new write sites. | `PRC_FG_SWP` on `K_PAR_SHD`. | Before adding a shadow array, check whether an existing one already answers the loop's skip test. |
+| 18 | **Per-descriptor columns in the direct kernel** | HOST | A2-1023 HOST `PRC_GET_FDOBJ` **221 → 60–62 cycles** with LC RAM mapped. `SK_FDSOCK` saves **57.8–62.1%** across open and closed descriptors. | Direct boot, eight FD columns in aux bank 0. | Keep the small, bank-qualified read helper in common LC RAM. Preserve the page-one copy fallback when ROM is mapped and clear the eight cells on PID reuse. |
+| 19 | **Reuse transfer scratch for Bank 59 pathnames** | HOST | A2-1022 HOST reclaimed **262 B** below $BBD0 with three root cache slots. | Direct Minix pathname operations. | Keep both resolved paths live in disjoint ranges for rename and link. |
+| 20 | **Tableless reflected CCITT byte fold in `ppp_fcs16` (ASM)** | HOST | A2-1027 HOST (mos-sim, real sources) **57.5–58.5%** fewer cycles at 64/256/576 B (35.7% at 1 B); `ppp_fcs16` **+13 B**. | `os/maux/netd/checksum65.s` (`pppnetd`). | No table: `d = lo^byte; d ^= d<<4`. Exhaustive 65,536-state test. |
+| 21 | **CCITT byte fold in ASM: `slip_crc16` and SDK `crc16()`** (replaces the C fold) | HOST | A2-1030 HOST mos-sim vs the C fold: `slip_crc16` **48–50%** fewer cycles at 64–576 B (16% at 1 B); `crc16()` (`-Os`) **41–42%** at 64–204 B (32% at 12 B). `netd.bin` +10 B; net tools **−90 to −142 B**. | `os/maux/netd/checksum65.s` (`netd`), `sdk/maux/llvm-mos/crc16.s` (libmaux; cc65 keeps the C). | Declare asm helpers `__attribute__((leaf))`. Without it LLVM-MOS assumes a call-back, moves callers' frames off the static stack, and `netd` lost 574 B of heap. |
+| 22 | **One section per asm function** | HOST | A2-1030: `netd.bin` **−79 B** (unused `ppp_fcs16` dropped). | `os/maux/netd/checksum65.s` | `.section .text.<fn>,"ax",@progbits` so `--gc-sections` can work. |
+| 23 | **Indexed eight-store clear with bounded interrupt gaps** | HOST | A2-1037 HOST `mx_zero`: **79.66–80.90%** fewer cycles for 64–256 B tails and **81.07%** for a full 1 KiB zone. Bank 59 reclaimed **72 B** after linking. | Direct Minix Bank 59. | Clear only the requested interval and keep the interrupt gap before each group of up to 128 B. |
+| 24 | **Consume a validated raw frame in place** | HOST | A2-1037 HOST `netd`: **56.58–84.77%** fewer cycles for 64–256 B ICMP packets needing no reply and **32.64–44.34%** for UDP packets needing no reply. ICMP echo calls saved **6.44–7.38%** with modeled transmit. The linked binary shrank by **265 B**. | Raw IPv4 receive in `netd`. | Borrow the framer's buffer only until the next byte is fed to it. Keep a separate output buffer for decompression and replies. |
+| 25 | **Outline cache refill and carry the victim pointer** | HOST | A2-1039 HOST Bank 59 cache hits saved **26.19–32.68%** across three slots, reads and mutable hits, including low-byte collisions. The infrequent LRU renumber path saved **10.88–11.88%**. Bank 59 reclaimed **56 B**. | Direct Minix Bank 59. | Preserve the full zone key, invalid-slot preference, last-slot age ties, and ordered writeback before the refill. |
+| 26 | **Assumed-standard protocol tables with a query opt-in** | HOST + EMU | A2-1047 HOST `a2xterm` startup **1,572 → 224 B** incl. setup (−85.8%), keyboard query **3,680 → 0 B**, **1,027,728 → 62,382 cyc** (−93.9%) | `a2xterm` (evdev US-ASCII builtin, fixed 8x13; `-q` live queries) | X11/text clients on standard evdev servers; keep a live-query flag for nonstandard servers. |
+| 27 | **CCITT byte fold in C: `lss_crc_update`** | HOST + EMU | A2-1050 HOST mos-sim vs the bit loop (`scripts/bench-lsslot-crc.py`, real header extracted from git HEAD): **50.19–51.64%** fewer cycles at 64–576 B; object −100 B; CRCs identical. | `apps/maux/lsslot_core.h` (`lsslot -v` 256 B bus pages) | Same algebra as #21; keep the `volatile` pointer so ROM/slot reads stay ordered. |
+| 28 | **Dirty-row cache for console TUIs (`tui_diff.h`)** | HOST | A2-1082 (`scripts/bench-tui-redraw.py`): top-like 6-frame wire **3,361 → 1,239 B (−63.1%)**, sysmon-like 10-frame wire **3,160 → 1,248 B (−60.5%)** at a fixed origin, `less` pty session **6,669 → 3,354 B (−49.7%)**, `evi` pty session **2,108 → 1,523 B (−27.8%)**, final screens identical (VT-parser compare); `top fmt_time` manual formatter **588,691,407 → 227,709,409 cyc (−61.3%, mos-sim, 12 vals ×2000)** and drops `sprintf` from `top`. Unchanged rows emit 0 bytes; >75% churn falls back to the old full repaint so full-change frames never regress on the wire. Costs ~1.9 KiB BSS per user plus the frame buffer (`top` room 24,334 → 15,720 B, still 0 `KNOWN-OVER`). | `apps/maux/tui_diff.h`, `top.c`, `sysmon.c`, `less.c`, `evi.c` | Cache key must include geometry/origin (sysmon burn-in drift, less rows/cols/`-N`); rows past 24 or cols past 80 stay on the old path or always emit. Batch (`top -b`, non-tty `less`) byte streams are unchanged. |
+| 29 | **Division-free decimal conversion in hot formatters** | HOST | A2-1083 mos-sim (real `gopherd.c`, `git show HEAD` vs tree): `go_u` **9,306 → ~3,000 cyc** (6-digit) and **25,946 → 3,786** (9-digit); `gopherd.bin` **−8,448 B** because the inlined 32-bit `%10`//10 sequences in `serve_conn` (0x3596 → 0x0f50) vanish. Output byte-identical over all 65,536 16-bit values + 60k 32-bit fuzz. | `gopherd.c` (`go_u`; `/status` had ten calls) | Any formatter on 65C02: the LLVM-MOS `__udivsi3`/`__umodsi3` pair costs ~2,000 cyc/digit. Subtract 8/4/2/1 place-value tables (16-bit path for ≤0xFFFF) instead. |
+| 30 | **Batch a per-byte bridge into per-chunk writes** | HOST | A2-1083 mos-sim (real `inetd.c` loops): 128-byte chunk `write()`/`net_write()` calls **128 → 1** (raw) / **13** (telnet text) / **126 → 1** (filtered path); modeled total at 300 cyc/syscall **−76..−90%**, worst CR/IAC-present chunk still **−25..−39%**; outputs byte-identical on 11 cases. | `inetd.c` bridge (`serve`) | 24/7 line-protocol bridges and any loop that writes one syscall per byte. Keep an identity fast path and *collect* the filter's output per flush, or the fallback still pays per byte. |
+| 31 | **Omit proven-dead hosted subsystems from the direct kernel (0 stubs)** | HOST | A2-1081: flat **122 → 1,042 B free** (+920 B; `MAUXPLAY.SYSTEM` 34,670 → 33,750 B; tmpfs 118 → 1,038). `procdev.s` −813 B, `procbye.s` −107 B, KSEG −1,147 B. | Direct kernel: the hosted KSEG-file loader, post-cutover VFS wrappers, ProDOS case engine, the `bye` round-trip helpers, and the `cutseg.s`/`cutstage.s`/`kbye.s`/`byelaunch.s`/`procbye.s` cluster. | Before stubbing a dead entry, check whether its whole subsystem is unreachable in the direct build; delete its last referrers with it and keep the hosted tree untouched (direct-only patch). |
+| 32 | **Versioned LC bank-1 island + `B1_CALL` trampoline** | HOST | A2-1085: `procdev.s` −110 B (the `procmli2.s` cluster moves to a 119 B island at `$D000-$D077` in the free Apple bank 1); flat **1,042 → 1,088 B** free; a2boot's A2K1 image carries a version-2 `lcb1:` record. | Direct kernel: `os/maux/direct/bank1.s` (ca65) + `B1_CALL` (procdev.s) + the `kdisp.s` vectors; a2boot's versioned LC loader. | When a cold cluster has no IRQ-reachable callers and no LC-bank assumptions, give it a bank-1 island: a versioned loader record, a fixed vector table pinned by the gate, and a trampoline that restores the entry bank. |
+| 33 | **Expand the island: procpool + procsig2 + the procsig subset + PSTAT (A2-1090)** | HOST | A2-1090: 1,173 B of flat code moves to the island (1,317 B total); the moved entries keep flat `jmp (cell)` stubs (register ABI) or use `kdisp` vectors; flat **1,088 → 2,229 B** free and the ABI gate's flat reserve floor rises **63 → 512 B**. | Direct kernel: `bank1_pool.inc`/`bank1_sig.inc`/`bank1_pstat.inc`, `sched.s` `PCB_BANK0`/`PCB_ANX_OFF`, `direct-kbind.py` (+65 symbols), the expanded gates. | Bank-1 relocation pays for itself three ways: dispatch-table entries need no stub, register-passing entries keep a 5-byte `jmp (cell)` stub, and the IRQ rule only keeps the actually-reachable helpers flat. Raise the floor the moment the recovered headroom would otherwise be spent by default. |
+| 34 | **Batched annex state scan in the kernel cold segment (`KSTAT_MASK` op 2)** | HOST | A2-1103 HOST a2emu65: op 1 body **2,037 cyc/call** (48 = 97,786) vs op 2 **3,055 cyc once** (**96.9%** less kernel time). Matched mos-sim consumer scans + the measured bodies and a 250 cyc/syscall trap: gopherd `/status` 179,887 → 71,783 (**−60.1%**), httpd `/status` 111,797 → 3,567 (**−96.8%**), top scan 112,085 → 25,667 (**−77.1%**), outputs byte-identical. Flat 1,088 → 1,074 B free; KSEG 1,148 → 1,060 B free. | Direct kernel `src/kernel/kstmask.s` (KSEG) + `prockstat.s` op 2; SDK `maux_kstat_mask`; top/httpd/gopherd/sysmon/iotop/mem. | One 48-slot syscall beats 48 per-slot calls for whole-table scans: keep the caller-copy tail flat, mask the RAMRD window, mask IRQs around `KSEG_CALL`, and keep the per-slot loop as the pre-patch fallback. |
+| 35 | **16× literal unroll of a fixed-address, fixed-length kernel page copy** | HOST | A2-1186 HOST a2emu65 (`scripts/bench-spawn-stamp.py`, production bodies byte-compared to the built listing): `PRC_STMP_BANK` 256 B body **3,655 → 2,935 cycles (19.49% fewer)** / 14.28 → 11.46 cyc/B, routine 3,694 → 2,974, on every spawn and fork-deep copy; +105 B flat (headroom 1,871 → 1,766 B on the combined tree, floor 512 intact). | Direct kernel patch `0031` (`src/kernel/procspawn3.s` `PRC_STMP_BANK`). | Fixed template address + fixed 256 B: the unroll needs no self-modification and no page-advance code, so the patch cost of the A2-1057 copy candidates disappears. Amortise the 2-cycle `iny` over 16 bytes; keep the loop order and the wrap exit. |
+| 36 | **Per-pid occupancy bitmap maintained at the single writer** | HOST | A2-1198 HOST a2emu65 on the built kernel (`scripts/test-fd-bitmap.py`): `PRC_FND_FR_FD` lowest-free-fd 121.8 / 305.8 / 489.8 / 526.8 → **76.9 / 124.9 / 172.9 / 208.9 cyc/call** (free@3/5/7/none, −37% to −65%) by reading `K_FD_BMAP[pid]` bits 3..7 instead of probing `PRC_GET_FDOBJ` per slot (~92 cyc/probe); +112 B flat (1,766 → 1,654 B, floor 512). | Direct kernel patch `0032`: `K_FD_BMAP` in `sched.s`, maintained in `PRC_SET_FDOBJ` (`procfd.s`, the only runtime FDOBJ writer), zeroed in `SCH_CREATE`. | When every mutation funnels through one writer, a bitmap maintained there (plus zeroing at pid birth) replaces repeated indirect probes with one indexed load — the same shape as `K_BLK_N`/`K_PAR_NCHILD`, with the writer case as the completeness pin. |
+| 37 | **Eight stride-32 `stz abs,x` lanes clear the sec-21 zero page** | HOST | A2-1200 HOST a2emu65 (production `PRC_ZERO_PG` + `BankCopyZ` zero path, two dest alignments; re-proved on the combined `0029`–`0034` tree at A2-1207): routine **2,333 → 1,863 cyc (20.15% fewer)**, fill body 8.375 → **5.875 cyc/B**; `MAUXPLAY.SYSTEM` +136 B (flat 1,654 → **1,518 B**, floor 512). Two lane counts measured and rejected: stride-64 **14.40%** (<15%) and stride-16 **17.45%** (its ~346 B patch eats the fill saving). | Direct kernel `src/kernel/bankcopy.s` `BC_ZPAGE` via `os/maux/direct/kernel/0034-A2-1200-zero-page-fill.patch`; `scripts/bench-zero-page.py`. | Give each lane its own patched `stz abs,x` base and share one `inx`/`cpx #32` across 32 bytes. Patch the bases while RAMWRT is still **main** — under the child's window a patch store lands in the child bank, not in this code. Keep the `$C000` guard and the 80STORE bracket untouched. |
+
+**Candidate pattern, no retained measurement.** *Pipelined I/O + compute overlap* —
+hide peripheral/serial/SmartPort/W5100 wait latency behind useful CPU work
+(`a2flash`/`netd` candidates). The A2-1011 device-wait overlap probe was deferred:
+the fixture could not model W5100 completion or the SmartPort firmware's synchronous,
+IRQ-masked call. Add it to the Proven table only after a matched benchmark.
+
+## Rejected / Dead-End Optimizations (Do Not Retry Without New Evidence)
+
+| Attempt | Tier | Why It Failed / Was Rejected | Task / Evidence |
+| **Flat `K_STATE_SHD` column as the active-PID mask** | HOST | Rejected on inspection (not built): it has no clear on reap, so freed slots keep stale nonzero bits (a count-only popcount would overcount), and idle pid 0 is never RUNQ_PUSHed, so a live slot reads zero. The one-pass annex read in KSEG is authoritative. | A2-1103 (HOST; `check-direct-kstat-mask.py` fixtures) |
+| :--- | :--- | :--- | :--- |
+| **`--netgw` `reply_window > 1` on 6551 SSC** | EMU | Even without ProDOS, MAME 6551 overruns 1 byte on contiguous bursts at `window=2/8`; keep `window=1` on serial and use native W5100/W5500 (`ksock_*`) for speed. | `A2-927` (EMU FAIL) |
+| **Millisecond-scale `SEI` masked Ethernet bursts with active SSC** | HOST | At 115,200 baud (86.8 µs/byte), masking IRQs for a 64 B burst (~1.09 ms) drops 12–13 serial bytes; use IRQ-enabled bounded windows with deferred task preemption instead. | `peer-review-2026-12-13.md` |
+| **Blind `-Oz` sub-2 KiB micro-tweaks** | HOST | Closed (`N17`): hard floor is ≥2 KiB (≥4 ProDOS blocks) or genuine `$BE00`/stack headroom protection; `-Oz` can also spill >255 B soft-stack frames (`A2-896`). | `OWNER.md`, `A2-896` |
+| **Undocumented NMOS 6502 illegal opcodes** | HOST | Incompatible with our Enhanced Apple //e `W65C02S` target (where they are NOPs or different CMOS instructions); strictly banned. | `lest-tooling-ideas-2026-12-13.md` |
+| **Two-copy RamWorks cache hits at a 96 KB/s SmartPort target** | HOST | An isolated 512 B guest copy probe using the built primitives measured 7,071 cycles from the disk bounce buffer to Bank 59 and 14,035 cycles via a RamWorks bank and that same bounce buffer. The extra 6,964 cycles exceed the roughly 5,440 cycles available at 96,000 B/s and 1.0205 MHz, before cache lookup overhead. Reject this transport for the fast-device case. | A2-1006 (HOST copy microbenchmark) |
+| **Treat RAM-backed temporary paths as sufficient for a clean root after power loss** | HOST | A boot-to-prompt snapshot without shutdown had `s_state=0` and failed `a2minix fsck` on the clean-state check alone. The mount itself marks persistent root dirty. The clean-state policy needs a separate decision. | A2-1006 (HOST boot snapshot) |
+| **6-byte free-PID bitmap / `K_STATE_SHD` to speed spawn** | HOST | The kernel has no free-slot scan: PID is the bank number, popped from `PRC_FREE_LIST` in O(1). The A2-1009 29.9x figure measured a synthetic loop. | A2-1018 (source audit) |
+| **Reclaim flat into LC bank 2 `$D400-$DFFF`** | HOST | That range is `KSEG` (1 B spare). Bank 2 has only `LSEG2`'s 249 B, which the ABI gate reserves. **Update (A2-1077 → A2-1085/A2-1090):** Apple LC **Bank 1** (`$D000-$DFFF`, `$C08B`) held the room — the Phase-0 audit (GO) measured **≈2,387 B** of cold flat code net-reclaimable through 15-byte stubs, and the A2-1085/A2-1090 island now holds **1,317 B at `$D000-$D524`** (2,779 B free to `$E000`). Bank 2 itself stays closed. | A2-1018 (built headroom) · A2-1077 (LC Bank 1 audit) · A2-1085/A2-1090 (island landed) |
+| **Flat scheduler state column for the ready-queue pop** | HOST | The FIFO already supplies candidate PIDs. A fixture-seeded 49-byte state column skips the annex read and saves 22.95–34.73% across four matched `SCH_SWITCH` cases, but leaves only 36 B flat against the 63 B floor even before adding lifecycle writes. Existing indexed socket lookup stays at 126 cycles for an open socket. **Landed by A2-1059** (below): folded tails paid for the column; with the coherence writes the four cases save 21.9–34.1% at 126 B flat. | A2-1032 (HOST profiling and linked ABI rejection) · A2-1059 (landed) |
+| **Widen the W5100 burst from four to eight ways** | HOST | The linked driver grew by 166 B and overlapped the CoGS image at `$F000`. With ring setup and pointer advancement included, 64 B bursts slowed by 1.31–1.47% and 128–256 B improved by only 1.28–2.23%. The device model passed the same 126,351 checks, including ring wrap, slot patching and IRQ contention. | A2-1037 (HOST profiles, device oracle and resident arena guard) |
+| **Check the low zone byte before comparing the full cache key** | HOST | The linked image added 121 B and left 340 B below the Bank 59 boundary. Ordinary hits ranged from a 4.65% regression to a 6.08% gain. Collisions regressed. | A2-1039 (HOST linked profiles) |
+| **Outline cache refill while retaining the victim index** | HOST | Ordinary hits saved over 15%, but linking added 221 B and left 240 B of Bank 59 headroom. Carrying the slot pointer through refill removed the repeated index-to-address calculations and brought the linked image below the base size. | A2-1039 (HOST linked profiles) |
+| **Mirror scheduler readiness in a flat PID bitmap** | HOST | A six-byte bitmap reuses the existing poll masks. The fixture-seeded lookup saved 20.88–31.94% and left 69 B flat below `PT_HOLD`. That leaves 6 B for lifecycle code within the 63 B floor. The lookup fixture excludes bitmap maintenance. The existing `LSEG2` call path cannot serve the tick-context writers. | A2-1039 (HOST linked profiles and writer audit) |
+| **Manual `sysmon_uptime` formatter replacing `snprintf`** | HOST | A2-1082 HOST mos-sim proved the hand-written `%lu:%02u:%02u` **42% slower** than the SDK libc `snprintf` (1,289,240,466 vs 905,493,123 cycles, 12 vals ×20000, identical output): the bounds-checked manual loop loses to the optimized libc formatter on this once-per-frame path. Reverted before commit; do not retry a bounds-checked manual uptime formatter without a leaner design. | A2-1082 (HOST, `scripts/bench-tui-redraw.py` guard row) |
+| **Operand-unrolled `bulkio.s` copy loop** | HOST + EMU | The A2-1033 `_shape` hotspot is 3,267 single-page copies of 91–102 B average (the page-advance `inc` count equals the call count in all five windows). A ×4/×8 self-modified `lda/sta abs,x` unroll needs 16–32 extra operand stores (~64–128 cycles) and 8–16 operand increments per page, so the 12.25–12.75 cyc/B steady state is largely eaten by per-call patching: modeled ≈ 7–12% for the observed sizes (a regression below ~32 B), below the 15% bar. The 256-B LC page cannot hold even the ×4 body without relocating the pre-flip callers, and `LSEG2` is ABI-floor reserved. | A2-1057 (measured 15.0 cyc/B + ~177 cycles/call baseline with `scripts/bench-bulkio-copy.py`; A2-1033 `ranked`/`annotated` windows) |
+| **Descending / penalty-free rewrite of the `bulkio.s copy` walk** | HOST | Re-measured on the repaired A2-1539 benchmark: the 15.0 cyc/B baseline decomposes as `lda abs,x` 5.0 + `sta abs,x` 5.0 + `inx` 2.0 + `bne` 3.0 plus ~180 cycles/call setup. The 1.0 cyc/B `lda` page-cross penalty follows the *folded operand's* page, not the walk direction: the exact descending walk (`lda/sta/dex/bne`, pointer-1 fold, X=count) measured the **same 15.0 cyc/B** on the benchmark's aligned bases, and the penalty only disappears when the copy reaches its page end -- impossible for the 91-102 B shapes. A correct page+partial candidate needs two operand pairs and assembles to **296 B -- 40 B over the 256-B LC page**. The x2 projection (~12.5 cyc/B, +20 cycles/call patch) still lands ~14.8-15.6% and cannot fit. | A2-1539 (HOST; repaired `scripts/bench-bulkio-copy.py` all shapes, standalone walk microbench, candidate kept in the evidence dir) |
+
+The A2-1033 `mx_cache_fetch` hotspot is a slot search. Cache hits return a
+pointer and misses refill through the block-read hooks. Neither path
+contains a fixed-address RAM copy. The Bank 59 copy helper also accepts
+arbitrary offsets and lengths, with callers bounding their interrupt gaps.
+The A2-1037 clear targets the separate zone initialization and truncate
+paths, using the same interval and interrupt cadence as the C reference.
+
+A2-1006 replayed real Bank-59 SmartPort read traces through a hypothetical
+second-level LRU. After a 128 KiB stream, the metadata trace missed 56 sectors
+with unconditional admission and zero when the 256 stream data sectors
+bypassed the cache. The result held at 95 and 128 slots. This measures policy
+only. Guest copy costs are recorded separately above.
+
+## Detailed measurements and case studies
+
+### A2-1011 fixed-size transfer experiments (HOST)
+
+The [generator](../../scripts/gen-microkernels.py) emits ca65 65SC02
+fixtures for 64, 128 and 256 bytes. Build the direct kernel at the pinned
+A2-1005 revision and run `python3 -B scripts/bench-microkernels.py build/microkernels`
+with that build's kernel, listing and binding. The harness rebuilds
+the baseline COPYIN and CRC from the pinned Git tree. It also emits
+sources, binaries, JSON PC profiles and a cycle/size table. All timed
+runs start with matched data, alignment and bank state. The harness
+checks CRC against Python's CCITT oracle, transfer bytes and guards
+against host expectations, and stack and softswitch state at exit.
+
+| Candidate | HOST disposition |
+|---|---|
+| Fixed-address SmartPort bounce and pipe payload legs | Measured **28.14–32.92%** and **27.56–32.76%** fewer cycles against built COPYOUT and paired COPYIN/COPYOUT respectively. The isolated legs omit firmware latency, pipe wrap, capacity, blocking, wakeups and scheduler/IRQ ownership. A 256 B pipe probe is two baseline calls per leg; the live ring holds at most 255 B. Keep these as measurements of payload legs only. |
+| 16-byte W5100 inner burst | The instruction model saves **19.16–21.44%** but grows by **73 B per direction**. RX uses a constant flat port and TX checks the ordered byte trace. An injected IRQ checks a register-neutral ISR during the burst. Actual slot patching, wrap, ownership, pointer restoration and command completion remain unqualified. Reject driver integration on this evidence. |
+| Full 512 B CRC tables | **91.47–92.91%** fewer cycles against the cc65 byte-fold reference. The linked fixture grows by **467–493 B** after alignment. Reject for constrained resident placement. The nibble variant uses 32 B of tables. The 256 B reference widens the upstream 8-bit count. |
+| Fused CRC and copy | **10.74–11.35%** fewer cycles than the same table CRC after a separate aligned copy. Reject below the 15% threshold. |
+| Device-wait overlap | Defer W5100 overlap until a fixture models completion and accounts for serialized indirect-pointer access. The SmartPort firmware call is synchronous and IRQ-masked, so the caller cannot run payload compute during it. Pipe back-pressure needs a wakeup/scheduler fixture. |
+| Nibble-table `ppp_fcs16` ASM (A2-1019) | **Superseded:** **28–29%** fewer cycles than the bit loop (not 52%, which was against cc65 C), +79 B. The tableless byte fold (#20) is 41% faster again and 66 B smaller. | A2-1027 |
+| Fixed-size copy/clear kernels into production (A2-1019) | **Skipped:** the hot generic paths are already unrolled (`COPYIN_LC` 4× at 12.25 cyc/B A2-909, `COPYOUT_ENTRY` A2-890, `w5100.s` 4×, `cogs.s` 8×). The A2-1011 candidates are fixed-address, page-aligned specializations and no production site with that shape was identified. Pipe loops: next row. **Update (A2-1186):** `PRC_STMP_BANK` *is* such a site — fixed `FFP_SYSC_ENT` template (`$2348`), fixed 256 B — and the 16× literal unroll kept the loop order and saved **19.49%** of the routine on every spawn/fork-deep copy without any self-modification (Proven row #35). **Update (A2-1200, folded as A2-1207):** the sec-21 zero page (`PRC_ZERO_PG` → `BankCopyZ` `BC_ZPAGE`) is the other fixed-size site — eight stride-32 patched `stz abs,x` lanes landed at **20.15%** (Proven row #37). | A2-1019, A2-1027 · A2-1186, A2-1200 |
+| Wider unroll of the kernel pipe copies (A2-1030) | **Skipped:** pipes move through `BankCopy` (`COPYIN` then `COPYOUT` via a Main bounce buffer), both already 4×. `a2emu65` on the built direct kernel, JSR to RTS: `COPYIN` 14.23 / 13.24 / 12.82 and `COPYOUT` 14.47 / 13.48 / 13.06 cyc/B at 64 / 128 / 254 B. 8× would save about 0.6 cyc/B (under 5%, below the 15% bar) and needs new flat/LC bytes. **Re-checked (A2-1200, folded as A2-1207):** unchanged on the combined build; a full pipe transfer is the summed pair (1,837 / 3,421 / 6,574 cyc at 64 / 128 / 254 B) and an 8× unroll can only halve the 4× loop's single `bne` per 4 bytes — **≤0.4 cyc/B ≈ 3%** — and the 256-B LC page cannot hold it (A2-1057). Still rejected. | `scripts/bench-pipe-copy.py` · A2-1200 |
+| 8x unroll of SmartPort/pipe legs on the unified build (A2-1231) | HOST | **Rejected (below the 15% bar, LC page breach):** `spblk.s` has no copy loop (the firmware fills the buffer); the 512 B kernel leg is `COPYOUT_ENTRY` calls of 254+254+4 and a pipe transfer is the `COPYIN`+`COPYOUT` pair, both already 4x. Assembled 8x clones of both routines (identical zp ABI, trampolines added where the wider body broke branch range) measured on `30ebfe0` at **+1.48% to +3.41%** per leg (512 B: COPYIN 6,872->6,770, COPYOUT 6,999->6,776 cyc; pipe pair 13,871->13,546, **+2.34%**) and **negative at 64 B** (patch overhead). `copyin8` is **252 B** against the 192 B `$E000` window / `$E0C0` socket-mailbox wall in `copyin.s`; `copyout8` is 261 B against the 175 B baseline. Baseline reproduce: pipe pair 1,837 / 3,421 / 6,574 cyc at 64/128/254 B, matching A2-1200. | `scripts/bench-p24-sp-pipe.py` · A2-1231 |
+| Stride-64 zero-page fill (A2-1200) | HOST | **Rejected (below bar):** four patched `stz abs,x` bases, X = 0..63: routine **1,997 cyc (14.40%)** against the shipped fill's 2,333; the `cpx #64` terminator costs more than the two extra lanes save. | A2-1200 (`scripts/bench-zero-page.py`) |
+| Stride-16 zero-page fill (A2-1200) | HOST | **Rejected (dominated):** sixteen patched bases: routine **1,926 cyc (17.45%)** — over the bar, but the 16-operand patch (~+346 B against stride-32's ~+170 B) loses to stride-32's **20.15%**, which is what landed. | A2-1200 (`scripts/bench-zero-page.py`) |
+
+The generated bank cases assume a controlled caller and fixed buffers.
+Their timing includes the baseline parameter setup and candidate calls.
+They carry no proof that a live SSC can tolerate their bank windows.
+No generated bytes enter flat RAM, LSEG, KSEG, CSEG or Bank 59 in the
+built system. Retain the benchmark generator and compact measured
+strategies for follow-up. All variants can be regenerated to reproduce
+the rejected results.
+
+### A2-1022 Bank 59 scratch reuse and P1.3 closure (HOST)
+
+Bank 59 now reuses its 512-byte transfer block for the input pathname
+and two resolved paths. Rename and link keep both paths live in disjoint
+ranges. The map showed 260 B less BSS and 2 B less linked code, raising
+free space below $BBD0 from 118 to 380 B with all three root cache slots.
+The equal-packing 128 KiB read went from 17,324,869 to 17,317,722 cycles.
+Both images issued 302 SmartPort reads and zero writes during that
+read. The scratch change is independent of tmpfs.
+
+The direct build now audits the LC staging package. The checker binds the
+linked COPYIN prefix and bulk I/O bytes to the staged pages and checks
+that A2K1 embeds those same pages. A 19-byte extension ending at $E0BF
+passed. Moving it one byte later failed at $E0C0, the first byte of the
+socket ABI.
+
+The Bank 58 execution gateway fit with 1 B free at $E100 and 1 B free
+before the socket ABI. The test descriptor route and real banked
+parameter copies consumed all 380 B of Bank 59 space before exposing
+any namespace. Adding a fixture unlink route exceeded $BBD0 by 15 B.
+These bounds exclude a real open/create path, permissions, and a
+filesystem handler. Close this P1.3 placement with the shared scratch
+and audit retained. The tmpfs trials remain outside the guest build.
+
+### A2-1013 (2026-12-14) — a2xterm fast startup & dirty-span diffing — RETAINED (HOST)
+
+Two HOST-only changes to the X11 client/terminal (`a2xterm`), measured
+before/after on identical harnesses (mos-sim `--cmos --cycles`, the
+`a2emu65` family runner; baseline sources are `dc9b943`):
+
+1. **Fast startup:** `x11_keyboard_map()` (`os/maux/x11/x11_client.c`)
+   queried the server's full `min_keycode..max_keycode` range in chunks
+   of 16. It now caps the range at keycode 127 when the server range
+   extends past it. The only consumer, `a2xterm`, translates just the
+   `xt_key` keysyms (ASCII/control, BackSpace, Tab, Return, Escape,
+   arrows, Page_Up/Down), which sit at evdev/Xwayland/Xorg keycodes
+   9..117 on every real server; keycodes 128+ are media keys whose
+   keysyms were downloaded at `keysyms_per_keycode` rates and discarded
+   (the client only ever kept columns 0-1 anyway).
+2. **Dirty-span redraw:** `draw()` (`apps/maux/a2xterm.c`) previously
+   re-sent a full-width clear rectangle + 80-char `ImageText8` for every
+   changed row *and* for the cursor row on every frame (the cursor row
+   was redrawn even when only the cursor cell mattered). It now diffs
+   each row against the row as last drawn and emits a clear + text for
+   exactly the first..last changed cell span; the old cursor cell is
+   folded into the span when the cursor moves away, and the `_` overlay
+   is emitted only when the cursor cell was overwritten or moved.
+   Unchanged rows emit 0 bytes, and a frame with no terminal output at
+   all emits 0 bytes. The first frame and every `Expose` still take the
+   full-redraw path (`first_frame`) unchanged.
+
+Matched measurements:
+
+| Harness | Metric | Before (`dc9b943`) | After | Delta |
+|---|---|---:|---:|---:|
+| Startup, keycodes 8..255, 7 keysyms/code, 128 B gateway cap (`scripts/test-x11-startup-bench.sh`, same bench on baseline source) | Queries | 16 | 8 | -50.0% |
+| | Wire bytes (req+reply) | 7,584 (128 + 7,456) | 3,680 (64 + 3,616) | -51.5% |
+| | mos-sim cycles | 2,093,287 | 1,026,450 | -51.0% |
+| Drawing bench (first frame + scroll + view switch + 1-char echo + no-change redraw; `scripts/test-x11-drawing-bench.sh`, baseline via `dc9b943` ref with the same bench source) | X11 bytes | 11,332 (WRITE=101, crc 0671) | 8,524 (WRITE=98, crc 2f65) | -24.8% |
+| | mos-sim cycles | 20,217,094 | 16,433,409 | -18.7% |
+| Keyboard bench, keycodes 8..63 (below the cap; regression check) | mos-sim cycles | 2,554,359 | 2,554,359 | 0 (identical) |
+
+Spot checks inside the drawing bench: the 1-char echo frame drops from
+136 bytes (full 80-cell row clear+text 116 B + cursor overlay 20 B) to
+60 bytes (1-cell span 40 B + overlay 20 B), and the trailing no-change
+redraw drops from 136 bytes to 0 bytes. Scroll-heavy frames keep most of
+their bytes by construction (every row genuinely changed), which bounds
+the bench-level win; interactive prompt echo is the common case the
+span diff optimizes.
+
+Correctness evidence: `scripts/test-x11-keyboard-bench.sh` passes
+unchanged (map contents identical for 8..63 at widths 2/5/32); the new
+startup bench verifies every consumed keysym (Escape/BackSpace/Tab/
+Return/arrows/Page_Up/Page_Down at evdev codes 9..117) against the
+narrowed map; `scripts/test-a2xterm.sh` HOST mock passes (its PolyFill
+rectangle assertion now accepts whole-cell span widths and still
+requires a full-width first frame); `Expose` still sets `first_frame`
+for a full redraw.
+
+Binary size: `a2xterm.bin` grows modestly with the span logic (exact
+before/after sizes in the A2-1013 handback); the workstation card size
+is otherwise unchanged in structure and all HOST gates pass.
+
+Rejected sub-idea: skipping `GetKeyboardMapping` entirely and
+hard-coding an evdev keycode table would take startup wire bytes to 0,
+but it silently breaks non-evdev servers (and the mock-server test,
+whose keycodes are server-assigned). The narrowed server-driven query
+keeps mapping authoritative while halving the download, so the skip was
+not retained.
+
+### A2-1013 rejected
+
+| Idea | Evidence | Disposition |
+|---|---|---|
+| Skip `GetKeyboardMapping` with a hard-coded evdev table (A2-1013) | Startup wire bytes would be 0, but keycode assignment is server-defined; a wrong table loses all input on non-evdev servers with no HOST way to distinguish | Not retained; narrowed query (above) halves bytes while staying server-driven |
+
+### A2-1029 / A2-1048 zero-page scalar promotions (HOST)
+
+Proven (material Bank 59 headroom): moving hot, never-address-taken
+scalars to `.zp.bss` takes `b59.bin` **-70 B** and Bank 59 free before
+`$BBD0` from **118 to 198 B** (10 ZP bytes, `$A0-$A9`; the image and
+the 10 B of bss both shrink). `msh` -91 B (9 ZP B), `httpd` -47 B,
+`netd` -22 B (4 ZP B). Cycles are flat (within 1% on whole-card runs):
+this is a size technique.
+
+Traps:
+
+| Trap | Note |
+|---|---|
+| Promoting a scalar in a shared SDK file (`net.c`) | Programs with few references can grow: `host` +11, `logger` +10, `ping` +12 B, against 20-50 B saved in most other net tools. `a2zp-advisor.py` scores one ELF at a time, so check every binary that links the file. |
+| Bank 59 ZP at `$60` | SmartPort clobbers `$60-$9F` there; `b59.ld` starts at `$A0`. A process's `$60+` is in its own aux ZP. |
+| Blaming a serial-gateway gate failure on a ZP promotion | A2-1029 suspected the `net.c` promotions. The `httpget`/no-chip and `httpd`/nodev checks then passed 40/40 each on both builds. Measure base and head failure rates before reverting. |
+
+### A2-1047 (2026-12-14) — a2xterm zero-query startup & pipelined netgw default — RETAINED (HOST)
+
+`a2xterm` now defaults to a built-in standard X11 evdev US-ASCII keymap
+(`xt_builtin_keymap`, `apps/maux/a2xterm_core.h`) and fixed 8x13 metrics
+(ascent 10), loading `fixed` with `OpenFont` only — no
+`GetKeyboardMapping`, no `QueryFont`. `-q` restores the legacy live
+queries (`x11_keyboard_map` + `x11_fixed_font`) for non-evdev servers;
+the A2-1013 narrowed query stays the `-q` path. This supersedes the
+A2-1013 rejected-row below: the owner accepted the evdev default with
+the explicit `-q` escape hatch (P2.5b).
+
+Matched measurements at base `11488f5` (same harnesses before/after;
+before = `-q`/legacy path):
+
+| Harness | Metric | Before | After (default) | Delta |
+|---|---|---:|---:|---:|
+| HOST mock probe, setup reply → MapWindow inclusive (`scripts/a2xterm-host/test.py`) | Startup wire bytes | 1,572 (req 200 + reply 1,372) | 224 (req 128 + setup reply 96) | −85.8% |
+| Keyboard wire bench, keycodes 8..255, 7 keysyms/code (`scripts/test-x11-startup-bench.sh` vs `scripts/test-x11-fast-startup-bench.sh`) | Query wire bytes | 3,680 | 0 | −100% |
+| Same benches, mos-sim `--cmos --cycles` | Cycles | 1,027,728 | 62,382 (packed-table build) | −93.9% |
+
+Pipelined `--netgw` default: `-max-credit` defaults to 8
+(`cmd/a2netgw`) and the guest `reply_window` defaults to 8
+(`sdk/maux/common/net.c`); `A2_NETGW_CREDITS` / `NET_REPLY_WINDOW`
+explicit overrides and the on-timeout fallback to a 1-byte window stay
+intact. HOST-only: loopback Go tests + `scripts/test-net-window.sh`.
+
+### A2-1103 batched process-table scan (`KSTAT_MASK` op 2) (HOST, agent-8)
+
+Every P4.8/P4.10 consumer learned which PCB slots are occupied by
+calling SYS_KSTAT op 1 up to 48 times per refresh. Op 2 answers it
+in one call: `KST_MASK_K`, a KSEG (LC bank 2) routine reached
+through `KSEG_CALL`, makes one ascending pass over the 48 annex
+PCB state bytes (aux bank 0, `$0800 + 16*pid + PCB_STATE`) and
+stages `{mask[6], count, 0}` in KST_OUT for the existing flat
+`KST_COPYOUT` (8 bytes). Bit `slot & 7` of byte `slot >> 3`; the
+count is its popcount. Op 0/1 are untouched and op 3+ still fails
+`ERR_INVAL`, so callers keep the per-slot loop as the pre-patch
+fallback (direct-only patch 0023; hosted pins byte-identical).
+
+Segment discipline (docs/KSEG.md): rule 2's RAMRD flip is the read
+mechanism (LC fetch is ALTZP-governed, not RAMRD-governed), the
+aux window runs under `php/sei/.../plp`, the accumulator and count
+live in ZP (ALTZP main), every KST_OUT store lands in main (RAMWRT
+stays main), the file has no `ds`, and the routine `rts`es out.
+The flat op-2 path masks IRQs around `KSEG_CALL`: the trampoline
+patches its own JSR operand and the fixture's interrupt sweep
+proved an unmasked call can be redirected (the first flat dispatch
+left IRQs on and the sweep failed at every offset).
+
+Measured (`scripts/check-direct-kstat-mask.py`, a2emu65, 43
+checks: six fixtures, op-1 equivalence, the op-3 capability map, an
+unknown-op error tail and an IRQ sweep): op 1 body **2,037.2 cyc/call**
+(48 calls = 97,786) vs
+op 2 **3,055 cyc** -- **96.9%** less kernel time.
+`scripts/bench-kstat-batch.py` compiles the real consumer scans
+from base `7edffe7` and the tree under mos-sim (byte-identical
+outputs) and adds the measured bodies plus a 250 cyc/syscall trap:
+gopherd `/status` 179,887 → 71,783 (−60.1%), httpd `/status`
+111,797 → 3,567 (−96.8%), top scan 112,085 → 25,667 (−77.1%).
+Flat 1,088 → 1,074 B free (the op check and the masked
+trampoline); KSEG 1,148 → 1,060 B free; all other floors
+unchanged.
+
+`maux_kstat_live` stayed a macro: top tests 48 slots per refresh
+and a per-slot call costs more than the bit test it wraps.
+### A2-1042 dedicated tmpfs placement trials (HOST)
+
+The A2-1039 base ends at `$B9CB` in Bank 59 and has 517 B free below
+`$BBD0`. Replaying A2-1022's narrow descriptor and fixture-unlink RPC
+leaves 108 B, 10 B short of the 118 B reserve. Routing the two pathname
+prefixes through the same parameter-copy design exceeds the boundary by
+32 B. Adding the normalized path payload increases the overrun to 78 B.
+
+A compact router ends at `$BB0A`, leaving 198 B. It uses a coarse Bank 59
+prefix check, leaves precise classification to Bank 58, and passes the
+original Main parameter-list address. The linked probe assumes a disjoint
+high-bit reference range and an available backend. Mount activation,
+reference allocation and pathname semantics remain unimplemented.
+
+The fast descriptor reader occupies the old COPYIN extension location.
+The 19-byte A2-1022 extension overflows the three current free bytes by
+16 B. A separate transport probe uses 255 B of the common bulk page
+with stock COPYIN. In a controlled `a2emu65 --profile` fixture it called
+Bank 58 from Bank 59, copied 16 B in each direction between Main and
+Bank 58, and restored Bank 59 selection and its Main hardware stack
+state. At 1,205 injection points, 522 delivered an IRQ. The injected
+handler changed BANKSEL before the real bulk IRQ exit restored it.
+The fixture temporarily patches two bank operands and uses controlled
+substitutes for the ordinary Main IRQ work and the page-one gap.
+
+An isolated a2emu65 round trip reached both auxiliary D banks and the
+common LC area in four-byte slices while restoring Main's vectors, stack
+and mapping. The ordinary Bank 58 window is `$0200–$BFFF`, 47.5 KiB
+before code and metadata. The LC fixture establishes addressability.
+Production allocation and IRQ timing across the whole storage range
+still need qualification.
+
+An inline reservation subtracts one bank from the pool on both 61- and
+64-bank boots while preserving Bank 59 and 39 free process banks at
+the prompt. It leaves 71 B flat. Joining adjacent LSEG staging segments
+allows a Bank 58 payload within the eight-descriptor A2K1 header.
+
+The bootable integration fixture preserves 181 B below the Bank 59
+boundary and retains the three root zone slots. It reserves one
+512-byte file slot per directory. References `$10–$17` let the fixture
+use the direct kernel's file operations. The high-bit reference trial
+could create with zero device writes, but failed the readback workload.
+Fixture pathname routing, extent allocation and mode/ownership
+enforcement are incomplete.
+
+| Lifecycle | Minix cycles | Fixture cycles | SmartPort reads (Minix / fixture) | SmartPort writes (Minix / fixture) | Lookup-dirty sets (Minix / fixture) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `/tmp/a21042` | 11,259,262 | 9,521,420 | 178 / 94 | 28 / 0 | 14 / 0 |
+| `/var/run/a21042` | 12,060,270 | 9,967,524 | 200 / 94 | 28 / 0 | 14 / 0 |
+
+The workstation simulator measured identical command sequences from
+Return to the completion marker with PC profiling enabled and
+instantaneous media. Each run created a file, checked readback, obtained
+file metadata, listed the containing directory, unlinked the file and
+confirmed absence. A Bank 59 write watch counted nonzero dirty-flag
+writes in the same window. The fixture kernel was repacked with an
+extra segment. The evidence covers this workload in the isolated
+fixture. The production image still uses Minix for both directories.
+
+### A2-1043 workstation tmpfs (HOST)
+
+The workstation build stages a Bank 58 backend and reserves that bank
+in the direct process census. The flat table holds 32 regular files.
+Its 137 data pages share 35,072 bytes between both mount roots.
+The ordinary direct-Minix build and hosted build use the disk path.
+Low-bank configurations still face the direct loader's existing
+separate VFS and staging-bank requirement.
+
+| Lifecycle | Minix cycles at `11488f5` | Bank 58 cycles | SmartPort writes (Minix / Bank 58) | Lookup-dirty sets (Minix / Bank 58) |
+| --- | ---: | ---: | ---: | ---: |
+| `/tmp/a21042` | 11,259,262 | 9,815,753 | 28 / 0 | 14 / 0 |
+| `/var/run/a21042` | 12,060,270 | 10,266,684 | 28 / 0 | 14 / 0 |
+
+The disk-backed workstation simulator recorded profiles with matching
+commands, instantaneous media and the same completion-marker window.
+Each workload creates, reads, stats, lists and unlinks the file.
+Separate guest checks exercised a multi-page copy, in-mount rename,
+sticky unlink, concurrent owners, and a non-root create denied under
+`/var/run`. The workstation fixture captures ephemeral bytes before
+saving the Minix card and checks that the source files are absent there.
+
+The early boot span that maps LC ROM uses the original Minix branch.
+The Bank 59 upcall reads the LC status before using the extended
+dispatch. With LC RAM active, the common bulk page occupies 255 B,
+COPYIN still ends at `$E0BD`, and Bank 59 leaves 172 B below `$BBD0`.
+
+### A2-1044 verification (HOST, agent-5)
+
+Re-ran all HOST gates on `f17860c`. Gates 4-6 and the tmpfs guest
+fixture passed as committed; the first unsandboxed run exposed one
+fixture coupling: `check-direct-ssc-burst.py` used `netd -t -n 6`, and
+netd counts idle poll rounds. Minix `/var/run` stat writes used to
+stretch each round past the simulated peer delay; Bank 58 tmpfs
+writes are fast, so at a 3,000,000-cycle delay netd exited after six
+rounds having taken only the first 50-52 wire bytes (parent `b5f7cef`
+passes the same fixture; `-n 60` restores 2943/2943 arrived, 60/60
+replies). The fixture now scales SLIP rounds with the delay
+(`max(6, delay // 25000)`); no production code changed. Lesson: any
+HOST fixture that leans on Minix write latency to stretch a daemon's
+idle rounds must be re-checked when a path moves to tmpfs.
+
+Second A2-1044 fixture coupling: `ksockt bulkirq` kept its disk-phase
+scratch file at `/tmp/bi`. On the workstation card that path is now
+Bank 58 tmpfs, so the phase never opened a Bank 59 SmartPort bulk
+window and the simulator's per-direction SSC byte for that direction
+ was injected only during a later bounce window, after the guest read
+had returned five bytes (tap: `A0` taken about 900k cycles late;
+parent `b5f7cef` passes unchanged). The scratch file now lives at
+`/root/bi` (Minix), which is what the phase intends to exercise;
+tmpfs file I/O stays covered by the workstation tmpfs fixture. Two
+kernel-side experiments were tried and rejected with evidence:
+masking IRQs across `backend_entry` ZP save/restore (no change) and
+enabling IRQs across the backend call (card fails at once).
+
+Third A2-1044 fixture coupling: `check-direct-drv.py` stamped
+`/tmp/stamp` in the guest and read its time back from the saved
+Minix image; on the workstation card `/tmp` is Bank 58 RAM, so the
+stamp never reached the image. The stamp now lives at `/root/stamp`.
+Same rule as the two entries above: fixtures that need Minix
+persistence must not use `/tmp` or `/var/run` on the tmpfs card.
+
+### A2-1053 unified card: tmpfs + a2xterm + ZP promotions + lss_crc_update (HOST, agent-7)
+
+One clean HOST card built from the MAME-qualified Bank-58 tmpfs base
+(`a2-1042` @ `5034e63`) by cherry-picking the three verified branches
+(A2-1047 a2xterm/netgw, A2-1048 zero-page promotions, A2-1050
+`lss_crc_update`). The earlier A2-1027/A2-1030 CRC commits were
+already patch-identical in the base; the only merge resolutions were
+the A2-1029 `parms` promotion on the tmpfs-aware `pdos.c` and playbook
+row numbers. No production code was re-authored.
+
+| Metric | Base `5034e63` | Unified | Delta |
+|---|---:|---:|---:|
+| Bank 59 free below `$BBD0` (tmpfs/workstation, `__heap_start`) | 172 B (`$BB24`) | **254 B (`$BAD2`)** | **+82 B** |
+| `b59.bin` (tmpfs) | 42,925 B | 42,853 B | −72 B |
+| `msh.bin` | 46,128 B | 46,037 B | −91 B |
+| `netd.bin` | 30,184 B | 30,158 B | −26 B |
+| `httpd.bin` | 36,370 B | 36,455 B | +85 B |
+| `a2xterm.bin` | 36,445 B | 36,590 B | +145 B |
+
+`httpd` +85 B = the A2-1029 ZP promotion (−47 B, reproduced exactly by
+reverting only that hunk) plus the A2-1047 `reply_window = 8` default
+(+132 B in `exchange`; base + ZP-only and ZP + window-1 rebuilds
+isolate the split, so LLVM-MOS `-Os` codegen is sensitive to the
+window constant). `a2xterm` +145 B is the builtin evdev keymap from
+A2-1047. Every card still passes `check-tool-stack.py` (107 tools,
+0 `KNOWN-OVER`).
+
+The `b59.ld` zero-page region moves `$60-$9F` to `$A0-$FE` (outside
+the SmartPort clobber zone) and `.zp.bss` holds the 10 promoted bytes.
+`lss_crc_update` re-measured on the unified tree: 23,121→11,181 /
+88,735→44,200 / 199,262→96,372 cycles at 64/256/576 B (CRCs
+identical; `$29B1` check value). All 7 HOST gates pass; `ws.hdv`
+`9d914a3d…` (2× bit-identical); ProDOS/hosted pins unchanged.
+
+### A2-1059 scheduler state column landed (HOST, agent-7)
+
+A2-1032's flat 49-byte `K_STATE_SHD` column is retained on top of
+the unified `2ce2813` card. The flat budget was paid for by
+folding two repeated instruction tails into shared stubs:
+`PRC_PBUF_PARM` ("point the MLI parms path at `PRC_PATHBUF`", 11
+sites across procfile/procfile3/procdev) and `PRC_BCDST_USER`
+(`BC_SRCHZ` plus the caller-buffer BankCopy destination setup, 4
+sites). The fold reclaims 128 B of code for 15 `jsr`/`rts` pairs
+(+12 cycles per call, file/BankCopy paths only; A, X, Y and the
+flags are unchanged by construction). The column is written by
+`RUNQ_PUSH`/`RUNQ_PUSHF` (RUNNABLE), `PRC_ZOMB` (ZOMBIE),
+`PRC_STOP` and the `PRC_FG_SWP` stop sweep (STOPPED) and
+`SCH_SLEEP` (BLOCKED), and zeroed by `SCH_INIT`; every other
+transition into RUNNABLE pushes through the queue, so it stays
+coherent by construction.
+
+Matched `a2emu65` fixtures (base `2ce2813` vs result `803fef28`):
+`ready` 867→677 (−21.9%), `stale` 1,146→755 (−34.1%),
+`idle_first` 1,259→877 (−30.3%), `cancel` 593→391 (−34.1%); the
+four socket control cases are unchanged (126/107/119/27). Flat
+headroom 75 → **126 B**; `MAUXPLAY.SYSTEM` 34,717 → 34,666 B. All
+7 HOST gates pass; direct `KSEG`/`LSEG`/`LSEG2` hashes change
+because flat symbol addresses moved with the shrink (expected).
+
+### A2-1052 scheduler wakeup scan & PCB_PTR_FOR (HOST, agent-5) — RETAINED (partial)
+
+Audit: the FD table was already SoA-transposed by A2-1023 (kernel patch
+0018, eight 64-byte-stride columns) and `K_WAIT_SHD` is already a SoA
+per-pid shadow (WAKE-1), so the remaining P2.3 target was the O(48)
+`SCH_WAKEUP` scan in `sched2.s` plus the `PCB_PTR_FOR` pointer chain in
+`sched.s`.
+
+Retained (kernel patch 0020 after the A2-1065 rebase onto A2-1059's
+0019; funded by the `PCB_PTR_FOR` shrink):
+
+- `PCB_PTR_FOR`: `PCB_ARRY_ADDR` is `$0800` (page-aligned), so pid*16
+  splits into an 8-bit `<<4` low byte and a `>>4` high addend. 76 -> 41
+  cycles per call (−46.1%, 65C02 cycle table; values identical for all
+  256 pid inputs) and 36 B less flat code. Clobbers A only, as before.
+- `K_BLK_N`: blocked-sleeper count (flat `ds 1`). `SCH_SLEEP`
+  saturating-inc inside an `SEI` window together with the shadow
+  store (a tick wakeup landing between the store and the inc would
+  read the old count and lose the wake); `SCH_WAKE1` early-exits
+  when it is 0 and recounts it exactly in place during every scan.
+  There is deliberately **no decrement path**: the first cut paired
+  saturating-inc at the 48 cap with hit-decrements, and the cap-skip
+  asymmetry ratcheted the count to a false 0 (`check-direct-boot`
+  `cols=40`/`bye` hangs), because stale signal/kill/stop clears and
+  skipped incs are indistinguishable from real sleepers between
+  scans. Recount-at-scan makes `K_BLK_N >= (# nonzero K_WAIT_SHD
+  cells)` hold between scans by construction, so stale-high only
+  costs the old scan. Bench (`scripts/bench-wakeup-blocked.py`):
+  mos-sim proves hit equivalence (20,000 random states); asm
+  scan-loop cycles from the 65C02 table for the exact instruction
+  forms (hit bodies identical, excluded): empty-set miss
+  534 -> 5 (−99%), sparse-hit/miss +~57 cycles on a ~530-cycle scan
+  (the recount `inc` per nonzero cell plus `lda`/`beq` form change),
+  dense-48 +~530 cycles. The retained trade is the empty-set tick
+  wakeups (ser/tty tick hooks wake constantly with nobody blocked)
+  against a bounded recount tax when sleepers exist. Bytes funded by the `PCB_PTR_FOR` shrink
+  plus a `CWD_PTR_FOR` shrink (64-byte stride, same page-aligned
+  split on `$6000`; X now preserved, a superset of the old contract)
+  and a shared `SCH_WAKECHK` for `SCH_TICK`/`SCH_EXIT_WAKE`.
+
+Deferred: a full 48-bit blocked bitmap walked instead of scanned.
+A2-1039 already rejected the flat readiness bitmap (fixture lookup
+saved 20.88–31.94% but left 69 B flat against the 63 B floor with no
+room for lifecycle writers; `LSEG2` cannot serve tick-context
+writers). A2-1052 re-derives the same wall: bitmap iteration plus
+maintenance at the six `K_WAIT_SHD` writers is roughly +100 B against
+8–12 B of flat slack over the floor. Revisit only after a further
+≥100 B flat reclaim lands; the `K_BLK_N` counter is the self-healing
+subset that fits today. Future candidate with the same shape:
+`CWD_PTR_FOR` (64-byte stride loop) if its X-clobber contract allows.
+
+### A2-1176 blocked-sleeper bitmap for SCH_WAKE1 (HOST, agent-5) — RETAINED
+
+The deferred A2-1052 bitmap lands now that flat headroom is
+~2,190 B (floor 512).  Audit first: the FD table is already SoA
+(0018), `SCH_SWITCH` already reads the `K_STATE_SHD` column
+(0019), `KSTAT_MASK` is in KSEG (0025), and the `ksock_*` lookup
+is already indexed (126 cycles, A2-1032); the one remaining O(48)
+hot scan was `SCH_WAKE1` whenever `K_BLK_N > 0` but no sleeper
+sits on the woken channel (the per-tick SER/TTY wakeups).
+
+Kernel patch `0029`: a 6-byte `K_BLK_BMAP` (pid = byte pid>>3,
+bit pid&7).  `SCH_SLEEP` — the only writer of a nonzero
+`K_WAIT_SHD` cell — sets the bit inside its existing SEI window;
+`SCH_WAKE1` clears it on each hit and walks set bits in ascending
+pid order (the documented wake order).  Signal/kill/stop shadow
+clears leave stale bits; the cell test skips them and the
+in-place `K_BLK_N` recount drops them, preserving the A2-1052
+invariant (`K_BLK_N >= #nonzero cells`; recount-at-scan, no
+decrement path).  A `K_WALKING` guard defers a tick-context
+`SCH_WAKEUP` nesting inside a walk (walk state lives in
+`K_PCB_SCRATCH+3/+5/+6`, which IRQ entry does not save); the
+tick poll re-wakes next tick.  At >=24 blocked sleepers the
+A2-1052 scan runs verbatim, bounding the dense worst case at
+baseline cost.  Flat headroom 2,190 -> 1,955 B (floor 512);
+`MAUXPLAY.SYSTEM` 32,602 -> 32,837 B.
+
+Matched `a2emu65` bench (`scripts/bench-wakeup-bitmap.py`, both
+scan bodies transcribed from `sched2.s`, 200 seeded calls per
+case, hit lists identical including the new mixed hit/miss and
+stale-bit cases; the empty case is the seed+early-exit cost both
+sides share, subtracted for the scan-only column):
+
+| Case | Base (incl. seed) | Cand (incl. seed) | Scan-only delta |
+|---|---:|---:|---:|
+| sparse-hit (1 sleeper) | 1,599 | 1,282 | −47.6% |
+| sparse-miss | 1,571 | 1,242 | −51.6% |
+| sparse3-hit | 1,675 | 1,418 | −34.6% |
+| sparse3-miss | 1,591 | 1,265 | −49.5% |
+| mixed hit/miss | 1,647 | 1,483 | −23.0% |
+| dense48-hit (legacy) | 3,385 | 3,390 | +0.1% |
+
+All sequential HOST gates pass (`test-direct-minix.sh` incl.
+boot/`bye` reboot, `test-host-scripts.sh`,
+`check-banked-kernel-abi.py`, `check-dead-code.py`); flat 1,955 B,
+`__init` 9 B, ZP 3 B, KSEG 1,058 B, LSEG2 249 B (all at/above
+floor).  Two bench/guest cycles were spent on a lost wakeup the
+first cut shipped: the non-hit resume kept the pid in X where
+the byte index belonged, so the bit after a miss was tested at
+the wrong pid — the mixed hit/miss bench case and the guest
+boot gate now pin that shape.  (HOST only; no MAME.)
+
+### A2-1184 PRC_WAIT_CORE child-count fast path (HOST, agent-5) — RETAINED
+
+Audit of the remaining linear scans: `PRC_FG_SWP` and
+`PRC_ADOPT` walk `K_PAR_SHD`/annex but are cold
+(job-control stop sweep, orphan adoption on parent death);
+`NET_PASS` is a cold unlock handoff; `SYS_KSTAT` op 1 is the
+retained compat path (op 2/mask already landed).  The one
+repeatable scan left is `PRC_WAIT_CORE`'s 47-cell `K_PAR_SHD`
+filter, paid by every `wait()` return and every `WNOHANG`
+poll even when the caller has no children at all.
+
+Kernel patch `0030`: `K_PAR_NCHILD` (49 B flat, straight-indexed
+by pid) is a saturating child count.  `PPCB_WR_PAR` — the only
+writer of a nonzero `PCB_PARENT` (spawn, fork, adopt) — incs it;
+`PRC_WAIT_CORE` recounts it exactly at `:done` from `P_COUNT`
+after a full scan.  Mirroring `K_BLK_N`, there is no decrement
+path, so the count never reads below the true child count and
+a zero cell proves childlessness: `wait()` then returns
+`ERR_CHILD` without scanning.  Stale-high (reap, reparent,
+pid reuse) only costs the scan that recounts it.  Flat
+1,955 -> 1,871 B (floor 512).
+
+Real-binary `a2emu65` (`scripts/test-waitcore-childcount.py`,
+15 checks: no-child fast `ERR_CHILD`, stale-high recount to
+exact, live-child block path with `P_COUNT`=1/recount=1,
+`PPCB_WR_PAR` inc + saturation at 48): no-child wait
+591.3 -> 76.0 cycles/call (−87%).  All sequential HOST gates
+pass (direct-minix, host-scripts incl. both bitmap gates,
+banked-ABI, dead-code, rc1 doc-drift with Bank-59 ledger rows
+re-measured at `$BA98`/`$B919`).  (HOST only; no MAME.)
+
+### A2-1198 `ksock_*` / FD-table audit + per-pid FD bitmap (HOST, agent-5) — RETAINED
+
+Audit at `0fa2e394`: per-process FDOBJ columns are already SoA
+(patch `0018`, `FD_COL_INDEX` + LC `FD_COL_READ`, O(1) indexed);
+`ksock_*` is SDK wrappers over `SYS_NET` with `SK_FDSOCK` indexed
+by OFT entry and `NET_WAITERS` pid-indexed; the global OFT scan
+(`OFT_SCAN`) is bounded by `OFT_COUNT`=16 with early exit; pipe
+entries are SoA columns (`PIPE_RREFS` etc. indexed by pipe id).
+Rejected without prototyping: an OFT free-slot bitmap (≤16-entry
+early-exit scan inside multi-thousand-cycle open paths — no
+routine clears 15%), pipe-entry SoA conversion (stride is a
+4×`asl` at lookup, already columnised), and `NET_PASS` (cold
+unlock handoff).
+
+The one proportional cost was `PRC_FND_FR_FD`: up to five
+`PRC_GET_FDOBJ` probes (fd 3..7) at ~92 cycles each, paid by
+every file open, socket and pipe allocation. Patch `0032` adds
+`K_FD_BMAP` (49 B flat): bit fd set iff `FDOBJ[pid][fd] != 0`.
+`PRC_SET_FDOBJ` is the only runtime FDOBJ writer (open, close,
+dup, fork-dup, spawn defaults and socket bind all funnel
+through it — audited callers in `lseg2`/`process2`/`procfile3`/
+`procfork`/`procspawn2`), so the bitmap is maintained there with
+an 8-entry mask table; `SCH_CREATE` zeroes the pid's byte beside
+its `FD_COLS` zeroing (pid birth incl. reuse is the only other
+writer). `PRC_FND_FR_FD` then walks bits 3..7 of one indexed
+load. Real-binary `a2emu65` (`scripts/test-fd-bitmap.py`, 18
+checks): 121.8/305.8/489.8/526.8 → 76.9/124.9/172.9/208.9
+cyc/call for free@3/5/7/none (ERR_INVAL preserved); writer
+set/clear, the bitmap-authority negative control, and
+`P_TMP2` preservation across the allocator (the dev-open path
+holds its handle there) are pinned. Flat 1,766 → 1,654 B. (HOST only; no MAME.)
+
+### A2-1057 bulk copy hotspot: measured, not retained (HOST, agent-8)
+
+A2-1033's top hotspot `lc.main:_shape` is the A2-1003 bulk copy
+engine (`os/maux/direct/bulkio.s` copy:), not console rendering.
+`scripts/bench-bulkio-copy.py` builds the real page from two git
+revisions, assembles a fixed-address `a2emu65` driver, and measures
+one copy per case with byte-exact `--dump` oracles (2× byte-identical
+profiles). The measured baseline is ~15.0 cycles/byte plus ~177
+cycles/call, matching the MAME trace (413,665 B in 4,035 calls in
+window 0, 91–102 B average in all five windows, and the page-advance
+`inc` count equals the call count everywhere: no multi-page traffic).
+
+Candidate A (copyin-style ×4, one shared Y index + four operand
+pairs) steadies at 12.75 cyc/B but pays 16 operand stores (~64 cycles)
+and 8 operand increments (48 cycles) per call; modeled against the
+measured baseline it lands ≈ 9% at 100 B, ≈ 12% at 255 B and a
+regression under ~32 B. The ×8 variant doubles the patch cost and
+does not fit the 256-byte LC page (nor the LSEG2 249-B ABI floor).
+The baseline microbench and per-case table are retained under
+`internal-logs/`; no production code changed.
+
+### A2-1539 bulk copy re-measure: penalty decomposition, descending candidate rejected (HOST, agent-8)
+
+The A2-1057 bench had been dead since A2-1108: its driver hardcoded
+`K_PRC_USER_PTR=$2EA3` (the kernel moved it to `$30FC`) and left `$52/$53`
+zero, so `vfs_copy`'s tmpfs fast path hijacked `X=0` (BRK at `$0168`) and
+file cases copied zeros; without `ioshim` the script never measured the
+optimized page at all.  A2-1539 repaired the driver (`.include kbind.inc`,
+`../bulkio.inc`, `../../vfs/vfsp1.inc`; `$53=$FF`; `$52=banksel`), always
+measures both pages, and adds cross-bank (`aux42`) VFS cases.  Baseline on
+`a74d8213`: ~15.0 cyc/B + ~180 cycles/call across vfs 1..255 and file
+256..1024, every shape byte-exact (x2).
+
+Per-PC profile of the baseline (vfs-read-96): `lda abs,x` 5.0, `sta abs,x`
+5.0, `inx` 2.0, `bne` 3.0 -- the extra `lda` cycle is the abs,x page-cross
+penalty, charged because the folded operand `base-first` sits one page below
+the data whenever the copy does not reach the page end (the observed shapes:
+91-102 B, page-aligned bases).  A descending walk on the raw pointer would
+not pay it, but X's wrap cannot count a partial page downward: the exact
+single-pair form folds the operand by -1, which for an aligned base is the
+same page below (a standalone a2emu65 microbench measured 15.0 cyc/B again,
+0-255 B), and folding only the tail needs a second operand pair.  A correct
+candidate (pair P raw for full pages, pair T = P-1 for the exact partial)
+assembles to **296 B against the 256-B LC page** -- 40 B over -- with either
+site self-modified.  A2-1057's x4/x8 rejection stands; the only size-safe
+remainder is the setup (raw operands, no `first` math, ~20 cycles/call ~1%),
+below the bar.  No production code changed; the repaired bench and the
+candidate source are retained under
+`[internal-coordination]`.
+
+### A2-1078 `msh` PATH-cache: retained (HOST, agent-5)
+
+`find_cmd` re-walked `PATH` (vget scan + mkpath + MLI_GET_FILE_INFO per
+directory) on every external command, every `exec`, and every fork-child
+LC reload (`find_cmd("msh")`).  A one-entry cache keyed on `path_gen`
+(bumped by `path_touch` in `vset_kv`/`vunset` when the name is `PATH`)
+skips all of that on a hit; only positive hits are cached, and a hit does
+not re-stat (bash-hash semantics: `PATH` assignment/unset is the
+invalidation; delete-and-recreate at another PATH entry needs a `PATH`
+reset).  Matched `a2emu65` bench (`scripts/bench-msh-findcmd.py`, stubbed
+`$FF00` GFI gate, 200 calls, byte-verified): deep 4-entry `PATH`
+9,791.6 -> 1,270.9 cycles/call (**-87.0%**), single-entry `/bin`
+3,527.6 -> 1,171.7 (**-66.8%**).  `msh.bin` 46,037 -> 46,290 B (302 B
+under the `$BE00` payload limit), 0 kernel bytes changed.  Regression:
+`path-cache-{first,invalidate,unset}` in `scripts/test-msh-scripts.py`
+(43/43 HOST, ASan/UBSan).
+
+80-col console note: the A2-1033 `_shape` hotspot remains the
+`bulkio.s` copy engine, not rendering (A2-1057: ~15.0 cyc/B + ~177
+cyc/call, ×4 unroll rejected <15%).  Source inspection of the true
+console paths: UltraTerm scroll is a CRTC display-start register write
+(`ultraterm.s`, no row copies), and the internal //e 80-col path is a
+jump scroll (`tty.equ` `TTY_JSCROLL`), so neither pays a per-line copy.
+`scripts/bench-bulkio-copy.py` FAILed its byte oracle at
+`baseline-file-write-256` on `eb0db9f` and later bases: the driver predated
+the A2-1108 `$52/$53` cells and hardcoded `K_PRC_USER_PTR`, so the tmpfs
+fast path hijacked `X=0` and file cases read a stale address.  Fixed by
+A2-1539 (single-sourced ABI includes, `$53=$FF`, `$52=bank`, optimized
+variant always measured, cross-bank cases; all shapes byte-exact).
+
+### A2-1065 unified scheduler card (HOST, agent-7)
+
+The A2-1059 state column (0019) and the A2-1052 wakeup/PCB_PTR_FOR
+work (0020) are merged on the MAME-qualified `2ce2813` card. The
+only kernel conflict was the `SCH_SLEEP` hunk in `sched2.s`: A2-1052
+rewrote the same lines A2-1059's `K_STATE_SHD=BLOCKED` write touches.
+The rebased 0020 puts the `K_WAIT_SHD` store, the state-column write
+and the `K_BLK_N` saturating inc inside one `php`/`sei` window, so a
+tick-context `SCH_WAKEUP` can neither lose the wake nor push a pid
+that is then marked BLOCKED. `MAUXPLAY.SYSTEM` 34,717 -> 34,670 B;
+flat headroom 122 B (floor 63).
+
+Matched `a2emu65` fixtures (base `2ce2813` vs merged; the base
+SCH_SWITCH numbers reproduce A2-1059 exactly):
+
+| Case | Base | Merged | Delta |
+|---|---:|---:|---:|
+| `SCH_SWITCH` ready / stale / idle / cancel | 867 / 1,146 / 1,259 / 593 | 606 / 684 / 806 / 356 | -30.1 / -40.3 / -36.0 / -40.0% |
+| `SCH_WAKE1` empty scan | 598 | 37 | **-93.8%** |
+| `SCH_WAKE1` hit / stale-high / 8 waiters | 800 / 598 / 2,193 | 843 / 656 / 2,131 | +5.4 / +9.7 / -2.8% |
+| `PCB_PTR_FOR` (any pid) | 86 | 51 | -40.7% |
+
+`SCH_SWITCH` is faster than A2-1059 alone (677/755/877/391) because
+the switch path also pays `PCB_PTR_FOR`; the hit/stale `SCH_WAKE1`
+costs are the documented recount, and the 8-waiter case still wins
+because each wake's `PCB_PTR_FOR` is 35 cycles cheaper. Coherence
+fixtures halt right after each write and read the column back:
+`PRC_ZOMB` -> ZOMBIE, `PRC_STOP` -> STOPPED, `SCH_SLEEP` -> BLOCKED
+with `K_BLK_N=1`. Socket controls unchanged (126/107/119/27). All 7
+HOST gates pass sequentially; `ws.hdv` 2x bit-identical.
+
+### A2-1073 second-wave zero-page promotions (HOST, agent-7)
+
+Wave 2 on the MAME-qualified `eb0db9fb` card, following the
+A2-1029/A2-1048 discipline: only state whose address never reaches a
+bounded copy hook moves, and each bank's clobber/zeroing rules decide
+what is safe.
+
+| Target | Promoted (ZP bytes) | Artifact | Delta |
+|---|---|---:|---:|
+| Bank 59 `pdos.c` | `ino` 2, `ref_ino` 2, `dircur` 8, `rc_next` 1 | `b59.bin` | **-76 B** |
+| Bank 59 VFS (0017) | `mx_uid` 2, `mx_now` 4, `mx_lookup_dirty` 1 | (same `b59.bin`) | |
+| `msh` | `hcnt` 1, `pos_av` 2, `is_tty` 1, `brk_n` 1, `cont_n` 1, `last_rc` 2 | `msh.bin` | -62 B |
+| `ed` | `nlines` 2, `cur` 2, `dirty` 1, `warned` 1 | `ed.bin` | -86 B |
+| `netd` | `dbg_loops`..`dbg_perr` 10, `dbg_rbytes` 2 | `netd.bin` | -41 B |
+| `httpd` | `pool` 10, `active` 6, `docroot` 2 | `httpd.bin` | -46 B |
+| `a2xterm` | `cell_w` 2, `cell_h` 2 | `a2xterm.bin` | -20 B |
+
+Total **-331 B** over 6 artifacts; no binary grows. Bank 59 free below
+`$BBD0` 262 -> **358 B**; its ZP data sits at `$A0-$BD`, clear of the
+`$F7-$FC` kernel copy scratch. The VFS bytes ride
+`os/maux/direct/vfs/0017-A2-1073-zero-page-promotions.patch`
+(applies on top of 0003-0016 + `b59-patches`).
+
+**Trap this wave found: the bounded copy hooks pin their arguments to
+RAM.** `b59_copy_in/out` (b59stub.s) require `$0200 <= p <= $C000`, so
+any buffer whose address reaches `pd_cin`/`pd_cout` must stay out of ZP.
+The first cut promoted `arg`, `caller`, `mx_gid` (Bank 59) and `args`
+(Bank 58) and died at boot with `MAUX: CANNOT MOUNT ROOT` — the mount's
+`pd_cin(arg, ...)` range-faults. The advisor's static escape check does
+not model that runtime contract: a candidate is only safe if no `&sym`
+reaches the copy hooks (`pd_cin(&t, ...)` soft-stack locals are fine —
+they live in RAM). Also: Bank 59/58 ZP is **not zeroed at load** (no
+crt0 there), so only write-before-read state moves; app `.zp.bss` *is*
+zeroed by the SDK crt0, so app statics keep their `.bss` semantics.
+
+**Rejected in this wave: Bank 58 `dispatch.c` `uid` (2 ZP B, -14 B).**
+Promoted alone it flipped exactly one `check-direct-ssc-burst` case
+(`jumper-off slip 9600 baud payload=176 delay=340000`) from 0 drops /
+60/60 to 8 drops / 59/60 — a real SSC ring overflow, not a check
+tolerance (the identical card without only that 2-byte move passes).
+A timing-marginal candidate worth 14 bytes is not worth a serial-drop
+regression; `dispatch.c` is unchanged.
+
+Matched `sim` runs (same harness/clock; base `8f9e519e` vs head
+`cb8cdca6`): 8 workstation commands -0.74%..+0.22% except `man ls`
++32,596 cycles (+0.99%, 78->80 simulated block reads — timing-coupled
+I/O, not code: an `msh`-only rebuild reproduces the baseline at
+3,297,074 cycles, and the b59 CPU cost excluding the two blocks is
++0.26%). 5 VFS workloads -0.74%..+0.15%. All 7 HOST gates pass;
+`ws.hdv` 2x bit-identical.
+
+### A2-1080 P4.8 Batch A (text & archive tools) — tar header/block path RETAINED (HOST, agent-8)
+
+`scripts/bench-core-cycles.py` compiles the base commit's source and the
+working tree's source with the same appended workload (statics stay
+callable, production codegen preserved), runs each in `a2emu65` with
+`--halt-pc $0780`, and compares both the exact cycle count and the
+byte-exact accumulator/fixture dumps between builds. Baselines at 16
+rounds (matched base == working tree where no change was retained):
+
+| Tool | Workload (tool-owned code) | Base cycles | Final | Delta |
+| :--- | :--- | ---: | ---: | ---: |
+| tar | per-member checksum + zero-check + octal + fill, per-block zeroing | 4,010,495 | 2,252,377 | **-43.8%** |
+| bsort | `cmp` + `qsort` over 256 bounded lines | 12,424,794 | 12,424,794 | 0% |
+| rgrep | `regexec` (`REG_NOSUB`) + fixed scan over 24 lines | 22,945,036 | 22,945,036 | 0% |
+| awk | `dosplit` (default + comma FS) + `str2num`/`looksnum` | 1,901,504 | 1,901,504 | 0% |
+
+Symbol profiles (`a2emu65 --profile` JSON aggregated by ELF range):
+tar `header_checksum` 65%, `is_zero_block` 15%, per-block `memset` 15%;
+bsort `memcmp` 28%, `cmp` 23%, qsort-in-`main` 42%; rgrep
+`addthread_nosub` 51%, regexec-in-`main` 38%; awk `dosplit` 46%,
+`memcpy` 46% (the per-record copy `setrec` also does).
+
+**Retained (tar).** Three changes, host-differential tested by
+`scripts/test-tar-equivalence.sh` (base vs new gcc builds on one fixture
+tree; archives, `-t`/`-t -v` listings and extracted trees byte-identical,
+plus a Python oracle re-deriving every ustar checksum):
+1. `header_checksum` sums even/odd bytes into two 16-bit accumulators
+   (max 256x255 = 65,280 fits) and fixes up the width-8 checksum field
+   once, instead of a 32-bit accumulator with a per-byte range branch.
+2. `is_zero_block` ORs four bytes per branch instead of one.
+3. The data loop zeroes only the short tail of the last block
+   (`zero_tail`) instead of `memset`-ing all 512 bytes before every read.
+
+**Rejected (bsort).** An in-place byte loop in `cmp` was 60% slower —
+LLVM-MOS's hand-written ZP `memcmp` beats C codegen here. A first-byte
+fast path before `memcmp` saved only 6.3% (below the 15% bar; qsort's
+correlated comparisons tie more often than random data). A Shell sort
+over Knuth gaps replacing qsort (inline `cmp`, no function pointer) was
+57% slower: the 16-bit index/pointer arithmetic in the C inner loop
+costs more than qsort's call overhead. **Rejected (awk).** A 256-byte
+`sp_tab` lookup for the default-FS scan was 6.4% slower than the three
+compares. All reverted; no bsort/awk production bytes changed.
+
+### A2-1081 direct-kernel dead-code omission (HOST, agent-7)
+
+The direct image never cuts over (`CSEG_ENTER` is `ERR_NOSYS`), never loads
+KSEG/LSEG from disk (A2K1 stages them), and wires `SYS_BYE` straight to
+`DV_REBOOT`, so four whole subsystems are unreachable there: the hosted
+KSEG-file loader, the post-cutover VFS wrappers, the ProDOS case-word engine,
+and the `bye` round-trip machinery. A2-1081 removes them and their last
+referrers in the direct build only (hosted `MAUXPLAY.SYSTEM`/`play.po` pins
+byte-identical; the change is `os/maux/direct/kernel/0021-*.patch` plus one
+image-build pad for the fixed 12-page KSEG window).
+
+Reachability proof (HOST): a comment-stripped call graph over the linked
+Merlin listing from the real roots (kdisp dispatch table, IRQ vectors, boot)
+plus the direct glue's references, cross-checked against the A2-1077
+`a2emu65` boot profile (the removed spans execute 0 cycles) and an explicit
+`/dev`/`SYS_DEVLIST`/`bye` audit: `SYS_DEVLIST` -> `PRC_DEVLIST` ->
+`KSEG_CALL PRC_SYN_DISP`, `/dev` opens through `VR_DEVCALL`/`PRC_DEVFS_G`,
+`bye` -> `PRC_BYE_STUB` -> `jmp (K_BYE_VEC)` = `DV_REBOOT` -- none touch the
+removed code, and direct `PCASE_CREAT`/`PCASE_RENAME` were already no-op
+`jmp PRC_RET_MLI_A` stubs.
+
+| Region | Bytes | Why dead in direct |
+|---|---:|---|
+| `procdev.s` `KSEG_LOAD`+`KL_DESTHI/MAXPG/REF` (keeps `KL_PGCNT`) | 162 | KSEG file loader; direct stages KSEG in the image |
+| `K_BOOTPFX` + `KSEG_RELOAD` + `KSEG_LD3` | 22+18+39 | same loader; only callers were `kbye.s`/`cutstage.s`/`VFS_BOOT` |
+| `SF_LK_*` + `VFS_PROBE` | 37 | hosted VFS link helpers; direct `CSEG_LK` is an MLI lane |
+| `K_VFSERR` + `VFS_BNAME` + `VFS_BOOT` + `VFS_DISP` | 1+6+63+52 | hosted VRES loader; `K_VFSVEC` stays `VFS_NO` |
+| `VFS_CLS` + `VFS_EOF/TRNC/MOD/RDCH/WRCH` + `CSEG_XFER` | 144 | post-cutover VFS wrappers (CSEG_CLSA/OPGO/RNEW and VFS_GO/HOOK stay: reachable) |
+| `PC_W/PC_SLOT/PC_ENT/PC_DIR` + `PCASE_DO` + `PCASE_WR` | 261 | ProDOS case engine; direct CREATE/RENAME keep case |
+| `CSEG_RN_TRAMP` simplification | 8 | `K_CUTDONE` is never set in direct |
+| `procbye.s` (whole file) | 107 | `K_BYE_VEC` = `DV_REBOOT`; no caller of `K_BYE_TRAMP`/`PBY_*` |
+| **flat total** | **920** | `MAUXPLAY.SYSTEM` 34,670 -> 33,750 B |
+
+The closure also removed `kdevblk.s`'s `PCASE_MASK` (69 B, KSEG) and the
+`kbye.s`/`byelaunch.s`/`cutstage.s` puts (1,078 B, KSEG). `cutseg.s` stays
+assembled (the image never stages it; its `VFS_SYNC`/`KL_PGCNT` references
+keep those two symbols alive). Headroom (`check-banked-kernel-abi.py`): plain
+**122 -> 1,042 B** free below `$A7E8` (floor 63), tmpfs **118 -> 1,038 B**;
+KSEG 1 -> 1,148 B free. Ledger: `procdev.s` 1,778 -> 965 B, `procbye.s`
+107 -> 0, `kdevblk.s` 1,993 -> 1,924. A2-1077's T0 estimate (691 B) counted
+the live `CSEG_OPGO`/`CSEG_RNEW` fall-through island and a comment-polluted
+edge that kept the 245 B hosted KSEG loader 'live'; this measured 920 B
+supersedes it. A2-1077's T1/T2 clusters remain for future passes.
+
+## A2-1082 (2026-12-14) — P4.8 Batch B TUI dirty-row diffing & `top` formatter — RETAINED (HOST)
+
+Interactive `top`/`sysmon`/`less` now share `apps/maux/tui_diff.h`: each
+frame is formatted first, unchanged rows emit 0 bytes, and near-total
+churn (>75% rows) falls back to the previous clear+sequential repaint.
+`evi` keeps its buffered renderer but skips exact-repeat cursor-line and
+status emits. `top` drops both `sprintf` calls for a manual padded
+decimal formatter (batch-mode byte stream unchanged).
+
+Evidence: `scripts/bench-tui-redraw.py` (HOST): `fmt_time` −61.3%
+mos-sim cycles; top-like wire −63.1%; sysmon-like wire −60.5%; host pty
+`less` −49.7% and `evi` −27.8% session bytes with VT-parser final-screen
+equality; `apps/maux/tui_diff_host_test.c` ASan/UBSan pass. Rejected in
+the same task: a manual `sysmon_uptime` formatter (42% slower than libc
+`snprintf`; see Rejected table). Stock `/bin/vi` (assembly) was not
+modified; the C editor `evi` carries the `vi`-family win.
+
+These numbers are **HOST** (`a2emu65` fixtures and the sequential gates).
+The card itself is **MAME-qualified (EMU)**: A2-1069 ran three boots
+(64-bank split smoke, `--netgw` network, `--slip`) and passed **163/163
+checks** with dual `fsck` rc=0 on `ws.hdv` `8f9e519e…`; the matched
+`a2prof` A/B on the same card is pending (A2-1072, EMU).
+
+### A2-1083 P4.8 Batch C 24/7 daemons (HOST, agent-6)
+
+The P4.8 Batch C inventory found no busy-wait, no heap use (`gopherd`/
+`inetd`/`crond` are static-buffer only, so `slab.h` has nothing to fix),
+no `fork()` (all three use `maux_spawn`), and no `O_NONBLOCK` misuse:
+`gopherd`'s standalone accept loop blocks in `maux_poll(...,0)` (0 =
+no timeout) and `crond` sleeps on an absolute tick deadline. Two real
+wins landed and were proven with `scripts/bench-daemons.py` (the A2-1050
+extract-both-revisions pattern, checked for byte-identical output before
+any cycle number is trusted):
+
+- **gopherd builders** (rows 29): local-pointer append and 8/4/2/1
+table conversion. `mos-sim -Os`: `/` 40,046 → 27,324 (−31.8%), `/status`
+71,517 → 50,379 (−29.6%), `/fortunes` 5,343 → 3,871 (−27.6%), file fetch
+5,544 → 4,951 (−10.7%). `gopherd.bin` 28,810 → 20,362 B (−8,448) and the
+soft-stack room 12,050 → 20,502 B, because the 32-bit divide helpers no
+longer inline into `serve_conn` (0x3596 → 0x0f50 bytes there). `go_u` is
+exhaustively equivalent (all 16-bit + 60k 32-bit fuzz); the `/status`
+kernel scan stays at 48 `maux_kstat_proc` calls, matching the SDK-wide
+`top`/`httpd`/`iotop`/`sysmon` pattern (a count op would be a kernel
+change; 0 kernel bytes is a hard gate).
+
+- **inetd bridge** (row 30): identity chunk → one write; filtered path →
+`td_feed` per byte but collected output flushed per buffer; child→client
+→ run-batched `td_escape`. The syscall counts are exact; the cycle totals
+charge 300 cyc/call (`--syscall-cost`). Binary +1,455 B (33,639), 12,953 B
+`$BE00` margin, `check-tool-stack.py` PASS.
+
+Not retained (measured): `strlen`+`memcpy` appending (33,872 vs 26,329
+cyc for six strings — two passes lose to the local-pointer loop); a
+16-bit `%10`//10 converter (4,397 cyc for five digits — the divide
+routines are the cost, not the width); the first 5/2/1 subtract-powers
+decomposition (wrong for digit 9; caught by the equivalence check — use
+8/4/2/1); runtime `pw*5`/`pw*2` multiplies (precomputed tables). All
+daemon host tests pass under ASan+UBSan; the supplementary 65C02 audit
+(`build/65c02-code/daemons.json`) reports 0 failures for the three tools.
+
+### A2-1085 Apple LC bank 1 island and the `B1_CALL` ABI (HOST, agent-7)
+
+The first relocated cold cluster, on top of A2-1081. Apple bank 1
+(`$D000-$DFFF`, `$C08B`) was free in the direct build before A2-1085 and is
+still the default selected bank (the timer leaves `$C08B` latched), so the
+island there is visible without a switch and the direct IRQ path -- which
+never touches an LC bank -- is transparent to it.
+
+- **Loader.** a2boot's A2K1 format grows a version-2 `lcb1:` record. The
+  `has_lc` probe runs before the load; `core.c` refuses an LC record
+  without it, addresses it inside `$D000-$DFFF`, and `aux_copy` latches
+  `$C08B` with **reads** (a store does not throw the switch) and restores
+  `$C082` before the next sector and the jump. A version-1 image still
+  loads and an old stage 2 rejects version 2, so `/boot/maux.old` rollback
+  stays clean. The stage 2 cap is 17 sectors (the loader grew past 16) and
+  the A2K1 segment cap 12.
+- **ABI.** `B1_CALL` (procdev.s) is `KSEG_CALL` with the bank select
+  swapped: save `RDLCBNK2`, `$C08B`, call the inline pointer, restore the
+  entry bank. The dispatch table points SYS_DUP2/SYS_FDSTAT at the fixed
+  island vectors (`$D003`/`$D006`); `PRC_FDACTIONS` reaches
+  `PRC_DUP2_SET` through `B1_CALL`; `inc/direct.equ` pins
+  `$D000`/`$D003`/`$D006`.
+- **Island.** `os/maux/direct/bank1.s` (ca65, `bank1.cfg`, 119 B) is the
+  A2-1077 T1 `procmli2.s` cluster, bound to the flat kernel through
+  `kbind.inc`. Flat headroom **1,042 -> 1,088 B**; `MAUXPLAY.SYSTEM`
+  33,750 -> 33,704 B.
+- **Gates.** `check-bank1-map.py`: island extent, vector/constant
+  agreement, A2K1 record bytes, caller whitelist, probe order, 9 negative
+  controls. `check-banked-kernel-abi.py`: byte-exact `B1_CALL` and a
+  bank-1 instruction audit (no `$C0xx` operand, no `$DFF0-$DFFF`, no IRQ
+  opcodes, every byte reviewed) + 5 negative controls.
+  `check-direct-bank1.py`: a2emu65 drives the island through `B1_CALL`
+  from bank 1 and bank 2, checks the fd-column write, and injects
+  interrupts while an IRQ handler in the LC common saves/restores
+  RAMRD/RAMWRT and re-enters the island -- 16 of 141 injections land
+  inside it, all clean.
+
+### A2-1090 expanding the bank-1 island and raising the flat floor (HOST, agent-7)
+
+The P4.10c increment on top of A2-1085. Four A2-1077 T1 clusters move --
+`procpool.s`'s code (POOL_INIT/ADDBANK/SYSCALL/CHK/RANGE/RANGES/RD/WR/CP/
+GO/STATOP/RELEASE; POOL_N/BANK/OWNER/T/ST stay flat), `procsig2.s`
+(PRC_SIGNAL/PRC_SIGPEND/PRC_SIG_DSP), the IRQ-clean `procsig.s` subset
+(PRC_SIG_TST/PRC_SIG_ZRO/PRC_SIG_INH) and `PRC_PSTAT` -- 1,173 B of flat
+code. Flat headroom **1,088 -> 2,229 B** (32,563 B plain kernel); the
+island is 1,317 B of the 4,096 B bank.
+
+- **Three reach paths, priced to the caller.** kdisp's SYS_PSTAT/
+  SYS_SIGNAL/SYS_SIGPEND slots hold the island vectors (0 stub bytes; the
+  process traps in bank 1); the register-passing entries (POOL_INIT,
+  PRC_SIG_TST/ZRO/INH/DSP) keep their old addresses as 5-byte
+  `jmp (cell)` stubs, so the callers and the A/X/Y ABI are untouched;
+  `B1_CALL` stays for the no-argument callers. The `B1_CALL` contract
+  clobbers X/Y -- which is why the argument entries do not use it.
+- **The IRQ rule is what keeps the map honest.** `procsig.s`'s helpers
+  (PRC_SIGROW/PRC_SIGBIT/PRC_SIG_RD/PRC_SIGWRB/PRC_SIG_SND) are reachable
+  from the ^C/^Z tick sweeps (`K_INTR_HOOK` -> `PRC_INTR_SWP` ->
+  `PRC_SIG_SND`), so they stay flat; PRC_SIG_TST/ZRO/INH call them
+  absolutely. PSTAT's `stz BANKSEL` and PRC_SIG_ZRO's `sta RAMWRTMAIN`
+  become calls to the new flat `PCB_BANK0`/`PCB_ANX_OFF` helpers so the
+  island carries no `$C0xx` operand.
+- **Conversion.** The Merlin routines were mechanically translated to
+  ca65 (a listing-driven converter; every routine's instruction stream was
+  compared against the pre-move listing -- same mnemonics, lengths,
+  opcodes and non-relocated operand bytes) and bound to the flat kernel
+  by ~65 more `direct-kbind.py` symbols.
+- **Floor.** `check-banked-kernel-abi.py`'s flat reserve floor rises
+  **63 -> 512 B**, so the recovered headroom cannot be consumed silently.
+- **Gates.** `check-bank1-map.py` (11 vectors, the 5 stubs and their
+  cells, callers, A2K1 record, probe order; 10 negative controls),
+  `check-banked-kernel-abi.py` (11 vectors + the bank-1 audit + 5
+  negative controls), `check-direct-bank1.py` (a2emu65: POOL_INIT
+  writes the island addresses into the flat cells, the stubs drive
+  ZRO/TST/INH/DSP against annex state, the SIGNAL/SIGPEND/PSTAT vectors
+  run against SIG/PCB state with results read from K_RESULT, and an
+  injection sweep -- **51 of 376** interrupts land inside the island with
+  the handler's nested calls, all clean).
+
+### A2-1186 `PRC_STMP_BANK` 16× page-copy unroll (HOST, agent-8)
+
+`PRC_STMP_BANK` (`third_party/src/maux-patched/src/kernel/procspawn3.s`)
+stamps the new spawn's (and fork-deep copy's) `$FF00` syscall page from the
+kernel's 256-byte `FFP_SYSC_ENT` template at `$2348`, with the child's
+RamWorks bank selected and ALTZP aux; it runs on every spawn (`process2.s`
+after `PRC_ALLC_BANK`) and every `procfork.s` copy. The shipped loop is
+`lda FFP_SYSC_ENT,y / sta $FF00,y / iny / bne` — 14.28 cyc/B, 3,655 cycles
+for the body, 3,694 for the routine.
+
+The direct kernel patch `0031-A2-1186-spawn-bank-stamp-unroll.patch`
+unrolls the body 16× with **assembly-time base operands**:
+`lda FFP_SYSC_ENT+15,y / sta $FF00+15,y`, sixteen `iny`s, one `bne`. Both
+bases are constants in the instruction stream, so unlike the A2-1057
+`bulkio` candidates there is no self-modification and no page-advance path
+to pay for; the only cost is **+105 flat bytes**. The loop order, the
+256-byte length and the `bne` exit when Y wraps are unchanged, and
+`procfork.s`'s copy gets the same bodies.
+
+`scripts/bench-spawn-stamp.py` assembles
+`os/maux/direct/test/spawn_stamp_bench.s` (the production prologue and
+epilogue plus either body; the driver re-reads the copied page through the
+child bank's `$FF00` window for a 16-bit sum oracle and runs under
+`a2emu65`), runs both variants twice, sums the profile cycles per routine,
+and byte-compares each measured body with the built Merlin listing
+(`--baseline-listing` pre-patch, `--candidate-listing` post-patch):
+
+| variant | routine cyc | body cyc | cyc/B | body sha256 |
+|---|---:|---:|---:|---|
+| baseline | 3,694 | 3,655 | 14.28 | `be162126…` |
+| 16× unroll | 2,974 | 2,935 | 11.46 | `152b9be4…` |
+
+Reduction **19.49%** for the routine (every spawn and fork-deep copy).
+`check-banked-kernel-abi.py` reports flat **1,766 B free (floor 512)** on the combined `0029`+`0030`+`0031` tree;
+the built `MAUXPLAY.SYSTEM` is 33,026 B (was 32,921 B).
+
+### A2-1200 (folded as A2-1207) — sec-21 zero-page fill: eight stride-32 `stz abs,x` lanes (HOST, agent-8)
+
+The warm-respawn path's only child-memory write is `PRC_ZERO_PG`
+(`procspawn.s`): it computes `LOAD_BASE + image_len` and calls `BankCopyZ`
+with a zero length, so `BC_ZPAGE`'s 256-byte fill is the whole call. The
+shipped fill is eight `sta (K_CPY_PROC),y / iny` pairs (`A=0`), 8.375 cyc/B;
+the 65C02 has no `stz (zp),y` and an absolute `stz base,x` needs its base
+patched into the instruction. Eight lanes patched +32 apart share one `inx`
+and one `cpx #32` across 32 bytes, and the patch is safe because it runs
+*above* `sta RAMWRTAUX` — with RAMWRT on aux, a store to the code would land
+in the CHILD's bank (the fetch stays in main), leaving the operands stale and
+the child corrupted.
+
+Fixture `os/maux/direct/test/zero_page_bench.{s,cfg}` + harness
+`scripts/bench-zero-page.py` (a2emu65, main `$0300` driver, one call per run,
+production `PRC_ZERO_PG` and `BankCopyZ` entry/restore, two destination
+alignments: `$08A5` and `$08F0`):
+
+| variant | routine cyc | body cyc | cyc/B | reduction |
+|---|---:|---:|---:|---:|
+| shipped `sta (zp),y` | 2,333 | 2,143 | 8.37 | — |
+| stride-64 (4 bases) | 1,997 | 1,727 | 6.75 | 14.40% |
+| **stride-32 (8 bases)** | **1,863** | **1,503** | **5.87** | **20.15%** |
+| stride-16 (16 bases) | 1,926 | 1,391 | 5.43 | 17.45% |
+
+Every case ran twice with byte-identical dumps and profile bytes; after each
+run bank 59's 256 bytes at dest are zero and every guard byte survived, for
+all four variants and both alignments. Byte provenance: the baseline body
+(`e0874cf8…`) is byte-compared with the pre-patch Merlin listing's BC_ZFILL
+block, and the stride-32 body (`c39181c3…`) with the listing of the build
+that applies patch `0034` — the measured bytes are the production bytes. The
+`$C000` guard (dest page < `$BE00`) and the 80STORE bracket are unchanged;
+the guard's `bra BC_RESTORE` becomes a `jmp` because the patched fill pushes
+the restore past `bra` range.
+
+Re-proved on the combined `0029`–`0034` tree at A2-1207: the a2emu65 numbers
+are identical, both listings byte-check, the page shas
+(`ab62e855…` / `36b68bb6…`) match the A2-1200 run, and `__bank59_end` stayed
+`$B919` plain / `$BA98` tmpfs, so the B59 ledger rows did not move.
+
+Byte budget: `MAUXPLAY.SYSTEM` 33,138 → **33,274 B (+136)**, flat free
+1,654 → **1,518 B** (floor 512), LSEG2 249 B (floor 249), KSEG 1,058 B free,
+kernel ZP 3 B free — every ABI floor unchanged.
+
+Also re-measured and rejected: the kernel pipe copies. A pipe transfer is
+`BankCopy` through the Main bounce (`COPYIN_ENTRY` + `COPYOUT_ENTRY`, both
+already 4×), re-measured on this build at 14.23/13.24/12.82 and
+14.47/13.48/13.06 cyc/B at 64/128/254 B (`scripts/bench-pipe-copy.py`); the
+8× unroll can only halve the single `bne` per 4 bytes (**≤0.4 cyc/B ≈ 3%**)
+and does not fit the 256-B LC page (A2-1057).
+
+## Maintenance Rule
+- Whenever a new task achieves a verified **≥15% cycle/latency win, ≥2× throughput win, or material stack/headroom win**, add a one-line row to the Proven table (with task ID and measured delta).
+- Whenever an optimization hypothesis is **disproven or rejected**, add a one-line row to the Rejected table so future agents never waste turns retrying dead ends.
+- Keep **correctness**, **binary-identity**, and **performance** checks separate, and compare performance against a freshly built reference revision.
+- Tag every new row with its evidence tier (`HOST`, `EMU`, `PHYSICAL`) so host microbenchmarks, MAME qualification and hardware runs never blur.

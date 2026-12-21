@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# A2-1709: service and sysmon C changes vs the base commit, on the host.
+#
+# The maux printf ignores the width of a left-justified conversion (the
+# A2-1705/A2-1709 rule), so a host glibc printf pads where the guest does
+# not: both tools are checked by comparing the *new* host build against the
+# base **guest** transcript captured in a2emu65 (embedded below), plus a
+# space-collapsed base-vs-new content check for drift.
+#
+# Usage: scripts/test-a21709-equivalence.sh [BASE_COMMIT]
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BASE="${1:-6c9728b6}"
+W="$(mktemp -d)"
+trap 'rm -rf "$W"' EXIT
+fail=0
+
+SOURCE() { # SOURCE <tool> <base|new>
+    if [ "$2" = base ]; then
+        git -C "$ROOT" show "$BASE:apps/maux/$1.c"
+    else
+        cat "$ROOT/apps/maux/$1.c"
+    fi
+}
+
+build() { # build <tool> <driver-file>
+    local tool=$1 drv=$2 v
+    for v in base new; do
+        SOURCE "$tool" "$v" >"$W/$tool-$v.c"
+        mkdir -p "$W/$tool-$v-src"
+        cp "$W/$tool-$v.c" "$W/$tool-$v-src/$tool.c"
+        cp "$drv" "$W/$tool-$v-src/driver.c"
+        gcc -O1 -w -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -I "$ROOT/apps/maux" \
+            -idirafter "$ROOT/sdk/maux/include" \
+            -o "$W/$tool-$v" "$W/$tool-$v-src/driver.c"
+    done
+}
+
+# ------------------------------------------------------------ service ------
+cat >"$W/service-driver.c" <<'EOF'
+#include <unistd.h>
+#include <sys/types.h>
+#define main service_prod_main
+#include "service.c"
+#undef main
+
+int open(const char *path, int flags, ...)
+{
+    (void)path;
+    (void)flags;
+    return -1;
+}
+
+int close(int fd) { (void)fd; return 0; }
+
+int main(void)
+{
+    static struct rc_conf c;
+    memset(&c, 0, sizeof c);
+    c.default_runlevel = 2;
+    c.enable_dmesg = 1;
+    c.enable_timesync = 1;
+    c.enable_inetd = 1;
+    c.enable_crond = 0;
+    c.enable_netd = 1;
+    c.enable_httpd = 0;
+    c.enable_gopherd = 1;
+    (void)cmd_list(&c);
+    fflush(stdout);
+    return 0;
+}
+EOF
+build service "$W/service-driver.c"
+cat >"$W/service-golden" <<'EOF'
+vidmode disabled 
+dmesg disabled 
+timesync disabled 
+inetd disabled 
+crond disabled 
+netd disabled 
+getty disabled 
+httpd disabled 
+gopherd disabled 
+EOF
+"$W/service-new" >"$W/service-new.out" 2>&1 || true
+"$W/service-base" >"$W/service-base.out" 2>&1 || true
+if cmp -s "$W/service-golden" "$W/service-new.out"; then
+    echo "ok: service new build == base guest golden"
+else
+    echo "FAIL: service new build != guest golden"
+    diff "$W/service-golden" "$W/service-new.out" | head -6 || true
+    fail=1
+fi
+norm() { tr -s ' ' <"$1" | sed 's/ *$//'; }
+if cmp -s <(norm "$W/service-base.out") <(norm "$W/service-new.out"); then
+    echo "ok: service base vs new content (spaces collapsed)"
+else
+    echo "FAIL: service content drift"
+    diff <(norm "$W/service-base.out") <(norm "$W/service-new.out") | head -6 || true
+    fail=1
+fi
+
+# ------------------------------------------------------------- sysmon ------
+cat >"$W/sysmon-driver.c" <<'EOF'
+#include <unistd.h>
+#include <sys/types.h>
+#define main sysmon_prod_main
+#include "sysmon.c"
+#undef main
+
+int main(void)
+{
+    static struct maux_kstat_sys a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    a.ticks = 3600;
+    a.idle_ticks = 2000;
+    a.switches = 600;
+    a.banks_total = 8;
+    a.banks_free = 3;
+    b = a;
+    b.ticks += 60;
+    b.idle_ticks += 20;
+    b.switches += 3;
+    render(&a, &b, 7, 0, 0);
+    fflush(stdout);
+    return 0;
+}
+EOF
+build sysmon "$W/sysmon-driver.c"
+printf '%b' '\033[1;1HCPU  [##########################--------------]  66%\033[2;1HSCHED[----------------------------------------]   3/s\033[3;1HMEM  [########################----------------] 5/8 banks (192 KiB free)\033[4;1HPROCS 7   UPTIME 0:01:01   (any key exits)' >"$W/sysmon-golden"
+"$W/sysmon-new" >"$W/sysmon-new.out" 2>&1 || true
+"$W/sysmon-base" >"$W/sysmon-base.out" 2>&1 || true
+if cmp -s "$W/sysmon-golden" "$W/sysmon-new.out"; then
+    echo "ok: sysmon new build == base guest golden"
+else
+    echo "FAIL: sysmon new build != guest golden"
+    cmp -l "$W/sysmon-golden" "$W/sysmon-new.out" | head -5 || true
+    fail=1
+fi
+# the frame is one escape-joined line: the only expected difference is the
+# host glibc "%-72s" padding the guest does not emit, so compare with all
+# spaces removed
+if cmp -s <(tr -d ' ' <"$W/sysmon-base.out") <(tr -d ' ' <"$W/sysmon-new.out"); then
+    echo "ok: sysmon base vs new content (spaces removed)"
+else
+    echo "FAIL: sysmon content drift"
+    diff <(tr -d ' ' <"$W/sysmon-base.out") <(tr -d ' ' <"$W/sysmon-new.out") | head -6 || true
+    fail=1
+fi
+
+echo "== equivalence: $([ "$fail" = 0 ] && echo PASS || echo FAIL)"
+exit "$fail"

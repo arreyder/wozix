@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""A2-1786 HOST test for scripts/check-dead-code.py's multi-segment model.
+
+1. The synthetic --self-test (dead-routine catch, comment-only fake edge,
+   trampoline targets, island exports, and the A2-1786 controls: a flat
+   routine reached only from unstaged CSEG is caught with its reason, a
+   flat routine reached only via an island K_<NAME> kbind is rooted, and
+   CSEG itself is excluded).
+2. When a built direct listing is present, real-listing facts:
+   - the flat helpers the Bank-1 island reaches only through kbind
+     (PRC_PTY_SIGINT, PCB_BANK0, PCB_ANX_OFF) are LIVE (the old flat-only
+     scan called them dead -- false positives under 16 B);
+   - CSEG is banded and marked unstaged, and no staged label is live
+     only because of a CSEG edge;
+   - VR_INS occupies no flat bytes (patch 0056 left a 0 B alias for the
+     assembled-only cutseg.s);
+   - the gate reports 0 findings and 0 allowlisted routines.
+Exit 0 iff every check passes; part 2 SKIPs (not fails) without a build.
+"""
+import importlib.util
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, 'scripts', 'check-dead-code.py')
+spec = importlib.util.spec_from_file_location('dc', SCRIPT)
+dc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dc)
+
+checks = fails = 0
+
+
+def check(ok, what):
+    global checks, fails
+    checks += 1
+    if not ok:
+        fails += 1
+        print('FAIL ' + what)
+
+
+r = subprocess.run([sys.executable, '-I', '-B', SCRIPT, '--self-test'],
+                   capture_output=True, text=True)
+check(r.returncode == 0 and 'SELF-TEST PASS' in r.stdout, 'synthetic --self-test passes')
+check('unstaged CSEG' in r.stdout and 'kbind' in r.stdout,
+      'self-test covers the A2-1786 cross-segment controls')
+
+listing = os.path.join(ROOT, 'build', 'direct', 'maux', 'build', 'MAUXPLAY.SYSTEM_Output.txt')
+bank1 = os.path.join(ROOT, 'build', 'direct', 'obj', 'bank1.lst')
+if not (os.path.isfile(listing) and os.path.isfile(bank1)):
+    print('test-check-dead-code: part 2 SKIP (no built direct listing)')
+else:
+    glue = os.path.join(ROOT, 'os', 'maux', 'direct')
+    rep = dc.analyze(listing, bank1, glue, 1)
+    records, labels, spans, code, edges, tramp = dc.parse_merlin(listing)
+    roots, kinds = dc.merlin_roots(records, labels, glue)
+    check(kinds.get('kbind', 0) > 0 and rep['root_kinds'].get('kbind', 0) > 0,
+          'kbind cross-segment roots are counted (%s)' % rep['root_kinds'].get('kbind'))
+    dead1 = {f[1] for f in rep['findings']}
+    for name in ('PRC_PTY_SIGINT', 'PCB_BANK0', 'PCB_ANX_OFF'):
+        check(name in labels and name not in dead1,
+              '%s (reached only from the island via K_%s) is live' % (name, name))
+    check('CSEG' in rep['unstaged'], 'CSEG is marked unstaged')
+    seg = rep['segments']
+    check(seg.get('CSEG_live', 0) + seg.get('CSEG_dead', 0) > 0, 'CSEG labels are banded')
+    check(all(f[0] != 'CSEG' for f in rep['findings']), 'no CSEG label is reported')
+    check(code.get('VR_INS', 0) == 0, 'VR_INS occupies no flat code bytes (0 B alias)')
+    g = dc.analyze(listing, bank1, glue, 16)
+    check(not g['findings'], 'gate: 0 dead routines >= 16 B (%s)' % [f[1] for f in g['findings']])
+    check(not g['allowlisted'], 'gate: 0 allowlisted dead routines (%s)' % [a[0] for a in g['allowlisted']])
+
+print('test-check-dead-code: %d checks, %d failed' % (checks, fails))
+sys.exit(1 if fails else 0)

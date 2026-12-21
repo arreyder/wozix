@@ -1,0 +1,34 @@
+#!/bin/sh
+# Build and audit the representative emitted W65C02S artifact set.
+#
+# --built skips the direct-minix image rebuild (test-direct-minix.sh already
+# built these exact inputs). It is not read-only: the gate still stages
+# build/bin/maux/* and (re)builds the three drivers into
+# build/65c02-code/drivers/ before auditing them.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+. scripts/lib/stage-preflight.sh
+stage_preflight_env "$ROOT"
+stage_preflight_direct_image_hint "$ROOT"
+case $#:$* in
+    0:) scripts/build-direct-minix-image.sh ;;
+    1:--built)
+        # A2-1692: the checker reads build/direct/maux/build/MAUXPLAY.SYSTEM
+        # and its listing; a fresh/seeded worktree has neither.  Build the
+        # image once here (same as running without --built) so the gate is a
+        # one-step command on a fresh worktree.
+        if stage_preflight_direct_image_missing "$ROOT"; then
+            echo "test-65c02-code: --built: no direct-minix image yet;" >&2
+            echo "test-65c02-code: building it once (same as without --built)" >&2
+            scripts/build-direct-minix-image.sh
+        fi ;;  # still stages build/bin/maux/* and build/65c02-code/drivers/
+    *) echo "usage: $0 [--built]  (--built: reuse the direct-minix image, building it once when missing; still stages build/bin/maux/* and builds the drivers into build/65c02-code/drivers/)" >&2; exit 2 ;;
+esac
+python3 -W error -B -m unittest discover -s scripts -p 'test_check_65c02_code.py'
+stage_make bin/maux/cbank.bin "$ROOT/build/bin/maux-llvm/cbank.bin" \
+    "$ROOT/build/bin/maux/chello.bin" "$ROOT/build/bin/maux-llvm/chello.bin" \
+    "$ROOT/build/bin/maux-llvm/msh.bin"
+scripts/build-direct-drivers.sh build/65c02-code/drivers
+python3 -I -B scripts/check-65c02-code.py scripts/65c02-code-baseline.json \
+    --driver-dir build/65c02-code/drivers

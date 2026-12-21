@@ -1,0 +1,177 @@
+/* A2-1666 HOST test for apps/maux/uovverify.c: drives
+ * uovverify_main with a wpu_mmio-model transport (offload path),
+ * NULL transport (software fallback), --no-offload forcing, digest
+ * mode, and usage/IO/format errors. Identity-transform test
+ * keygen (S/T composition is proven in firmware uov_host_test). */
+#define _POSIX_C_SOURCE 200809L
+#define UOVVERIFY_HOST_TEST 1
+#include "uovverify.c"
+#include "wpu_mmio.h"
+#include <unistd.h>
+
+static int checks, fails;
+static void check(int cond, const char *what)
+{
+    ++checks;
+    if (!cond) { ++fails; printf("FAIL: %s\n", what); }
+}
+
+#define TV 12
+#define TO 8
+#define TN (TV + TO)
+#define TM TO
+#define PK_LEN 1848
+
+static uint32_t rng_state;
+static uint8_t rnd8(void)
+{
+    uint32_t x = rng_state;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    rng_state = x;
+    return (uint8_t)(x >> 24);
+}
+static uint8_t Aq_[TM][TV][TV], Bm_[TM][TV][TO], Lm_[TM][TN], Cm_[TM];
+static uint8_t PKV[PK_LEN], SIGV[TN], DIGV[TM];
+static const char *MSG = "wozix-update signed image v1";
+
+static void keygen_sign(void)
+{
+    unsigned k, i, j, b;
+    uint8_t y[TN], aug[TM][TO + 1];
+    rng_state = 0x1666;
+    memset(Aq_, 0, sizeof Aq_); memset(Bm_, 0, sizeof Bm_); memset(Lm_, 0, sizeof Lm_);
+    for (k = 0; k < TM; ++k) {
+        for (i = 0; i < TV; ++i)
+            for (j = i; j < TV; ++j) Aq_[k][i][j] = rnd8();
+        for (i = 0; i < TV; ++i)
+            for (b = 0; b < TO; ++b) Bm_[k][i][b] = rnd8();
+        for (i = 0; i < TN; ++i) Lm_[k][i] = rnd8();
+        Cm_[k] = rnd8();
+    }
+    { uint8_t *q = PKV;
+      for (k = 0; k < TM; ++k) {
+          for (i = 0; i < TN; ++i)
+              for (j = i; j < TN; ++j)
+                  *q++ = (i < TV && j < TV) ? Aq_[k][i][j] : (i < TV) ? Bm_[k][i][j - TV] : 0;
+          for (i = 0; i < TN; ++i) *q++ = Lm_[k][i];
+          *q++ = Cm_[k];
+      } }
+    uov_digest((const uint8_t *)MSG, (unsigned)strlen(MSG), DIGV, TM);
+    for (i = 0; i < TV; ++i) y[i] = rnd8();
+    for (k = 0; k < TM; ++k) {
+        uint8_t a = Cm_[k];
+        for (i = 0; i < TV; ++i)
+            for (j = i; j < TV; ++j) a ^= gf_mul(Aq_[k][i][j], gf_mul(y[i], y[j]));
+        for (i = 0; i < TV; ++i) a ^= gf_mul(Lm_[k][i], y[i]);
+        aug[k][TO] = (uint8_t)(DIGV[k] ^ a);
+        for (b = 0; b < TO; ++b) {
+            uint8_t v = Lm_[k][TV + b];
+            for (i = 0; i < TV; ++i) v ^= gf_mul(Bm_[k][i][b], y[i]);
+            aug[k][b] = v;
+        }
+    }
+    { unsigned row, col, piv;
+      for (row = 0, col = 0; col < TO; ++col, ++row) {
+          uint8_t inv, f;
+          for (piv = row; piv < TM; ++piv) if (aug[piv][col]) break;
+          if (piv == TM) { fprintf(stderr, "singular\n"); exit(2); }
+          if (piv != row) for (j = 0; j <= TO; ++j) {
+              uint8_t t = aug[row][j]; aug[row][j] = aug[piv][j]; aug[piv][j] = t;
+          }
+          inv = gf_inv(aug[row][col]);
+          for (j = 0; j <= TO; ++j) aug[row][j] = gf_mul(aug[row][j], inv);
+          for (i = 0; i < TM; ++i) {
+              if (i == row || !aug[i][col]) continue;
+              f = aug[i][col];
+              for (j = 0; j <= TO; ++j) aug[i][j] ^= gf_mul(f, aug[row][j]);
+          }
+      } }
+    for (b = 0; b < TO; ++b) y[TV + b] = aug[b][TO];
+    memcpy(SIGV, y, TN);
+}
+
+static uint8_t tp_read(void *ctx, uint8_t reg) { return wpu_mmio_read((wpu_mmio_t *)ctx, reg); }
+static void tp_write(void *ctx, uint8_t reg, uint8_t val) { wpu_mmio_write((wpu_mmio_t *)ctx, reg, val); }
+
+static char pub_path[64], sig_path[64], msg_path[64];
+static void write_tmp(char *path, const uint8_t *data, unsigned len)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(data, 1, len, f) != len) { fprintf(stderr, "tmp write fail\n"); exit(2); }
+    fclose(f);
+}
+
+int main(void)
+{
+    static wpu_mmio_t m;
+    wpu_uov_transport_t tp;
+    uint8_t pub[2 + PK_LEN], sig2[TN];
+    char hex[2 * TM + 1], hexbad[2 * TM + 1];
+    unsigned i;
+    strcpy(pub_path, "/tmp/uovv_pubXXXXXX");
+    strcpy(sig_path, "/tmp/uovv_sigXXXXXX");
+    strcpy(msg_path, "/tmp/uovv_msgXXXXXX");
+    { int fd = mkstemp(pub_path); if (fd < 0) return 2; close(fd);
+      fd = mkstemp(sig_path); if (fd < 0) return 2; close(fd);
+      fd = mkstemp(msg_path); if (fd < 0) return 2; close(fd); }
+
+    keygen_sign();
+    { static const uov_params_t P = {TV, TO};
+      check(uov_verify(&P, PKV, PK_LEN, SIGV, TN, DIGV, TM) == 1, "vector self-check"); }
+    pub[0] = TV; pub[1] = TO;
+    memcpy(pub + 2, PKV, PK_LEN);
+    write_tmp(pub_path, pub, sizeof pub);
+    write_tmp(sig_path, SIGV, TN);
+    write_tmp(msg_path, (const uint8_t *)MSG, (unsigned)strlen(MSG));
+    for (i = 0; i < TM; ++i) sprintf(hex + 2 * i, "%02x", DIGV[i]);
+    hex[2 * TM] = 0;
+    strcpy(hexbad, hex); hexbad[0] = (hexbad[0] == '0') ? '1' : '0';
+
+    wpu_mmio_reset(&m);
+    tp.ctx = &m; tp.read = tp_read; tp.write = tp_write;
+
+    { char *av[] = {"uovverify", pub_path, sig_path, msg_path, NULL};
+      check(uovverify_main(4, av, &tp) == 0, "cli: valid via offload transport -> 0"); }
+    { char *av[] = {"uovverify", "--no-offload", pub_path, sig_path, msg_path, NULL};
+      check(uovverify_main(5, av, &tp) == 0, "cli: --no-offload forces software -> 0"); }
+    { char *av[] = {"uovverify", pub_path, sig_path, msg_path, NULL};
+      check(uovverify_main(4, av, NULL) == 0, "cli: NULL transport fallback -> 0"); }
+    { char *av[] = {"uovverify", pub_path, sig_path, "--digest", hex, NULL};
+      check(uovverify_main(5, av, &tp) == 0, "cli: --digest correct -> 0"); }
+    { char *av[] = {"uovverify", pub_path, sig_path, "--digest", hexbad, NULL};
+      check(uovverify_main(5, av, &tp) == 1, "cli: --digest wrong -> 1"); }
+    { char *av[] = {"uovverify", pub_path, sig_path, "--digest", "abc", NULL};
+      check(uovverify_main(5, av, &tp) == 2, "cli: --digest short -> 2"); }
+    { char *av[] = {"uovverify", pub_path, sig_path, "--digest", "zz00112233445566", NULL};
+      check(uovverify_main(5, av, &tp) == 2, "cli: --digest non-hex -> 2"); }
+    /* tampered target file */
+    { uint8_t bad[64]; memcpy(bad, MSG, strlen(MSG)); bad[0] ^= 1;
+      write_tmp(msg_path, bad, (unsigned)strlen(MSG));
+      char *av[] = {"uovverify", pub_path, sig_path, msg_path, NULL};
+      check(uovverify_main(4, av, &tp) == 1, "cli: tampered file -> 1");
+      write_tmp(msg_path, (const uint8_t *)MSG, (unsigned)strlen(MSG)); }
+    /* tampered signature file */
+    memcpy(sig2, SIGV, TN); sig2[5] ^= 0x40;
+    write_tmp(sig_path, sig2, TN);
+    { char *av[] = {"uovverify", pub_path, sig_path, msg_path, NULL};
+      check(uovverify_main(4, av, &tp) == 1, "cli: tampered sig -> 1"); }
+    write_tmp(sig_path, SIGV, TN);
+    /* truncated pubkey file */
+    write_tmp(pub_path, pub, 1000);
+    { char *av[] = {"uovverify", pub_path, sig_path, msg_path, NULL};
+      check(uovverify_main(4, av, &tp) == 2, "cli: truncated pub -> 2"); }
+    write_tmp(pub_path, pub, sizeof pub);
+    /* usage / io errors */
+    { char *av[] = {"uovverify", "--help", NULL};
+      check(uovverify_main(2, av, &tp) == 0, "cli: --help -> 0"); }
+    { char *av[] = {"uovverify", pub_path, NULL};
+      check(uovverify_main(2, av, &tp) == 2, "cli: missing args -> 2"); }
+    { char *av[] = {"uovverify", "/tmp/uovv_no_such_file_xyz", sig_path, msg_path, NULL};
+      check(uovverify_main(4, av, &tp) == 2, "cli: missing pub file -> 2"); }
+    { char *av[] = {"uovverify", "--bogus", pub_path, sig_path, msg_path, NULL};
+      check(uovverify_main(5, av, &tp) == 2, "cli: unknown option -> 2"); }
+
+    unlink(pub_path); unlink(sig_path); unlink(msg_path);
+    printf("uovverify_host_test: %d checks, %d fails\n", checks, fails);
+    return fails != 0;
+}

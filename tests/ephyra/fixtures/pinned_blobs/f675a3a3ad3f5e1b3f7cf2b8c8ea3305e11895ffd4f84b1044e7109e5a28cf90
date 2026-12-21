@@ -1,0 +1,62 @@
+/* A2-1664: portable C99/65C02 client helper for UOV verification
+ * over the WPU $C0nX MMIO window (ops 8/9, see wpu_uov_svc.h).
+ *
+ * Zero-heap, 16-bit safe (no uint64_t, no size_t-sized lengths in
+ * the ABI: all lengths are uint16_t), and transport-agnostic: the
+ * caller supplies register read/write callbacks. The guest-side
+ * convenience constructor binds them to a volatile slot window
+ * pointer ($C0n0). On cc65/LLVM-MOS the window pointer must come
+ * from the caller's slot map; nothing here assumes it.
+ *
+ * Capability handling: the window ID register is probed first.
+ * If the device is absent (or transport is NULL) and a fallback
+ * hook is supplied, the hook runs instead (caller software verify);
+ * without a hook the call returns WPU_UOV_ERR_NO_DEVICE. A present
+ * device that reports invalid/malformed is NEVER silently passed
+ * to the fallback: REJECT and MALFORMED are terminal.
+ */
+#ifndef WPU_UOV_CLIENT_H
+#define WPU_UOV_CLIENT_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define WPU_UOV_CLIENT_ID 0x57 /* 'W', value of window ID register */
+#define WPU_UOV_STAGING_MAX_PK 2048u
+
+typedef enum {
+    WPU_UOV_OK = 0,
+    WPU_UOV_REJECT = 1,
+    WPU_UOV_ERR_PARAM = -1,      /* bad args / params do not fit staging */
+    WPU_UOV_ERR_TRANSPORT = -2,  /* implausible window response */
+    WPU_UOV_ERR_NO_DEVICE = -3,  /* no WPU, no fallback supplied */
+    WPU_UOV_ERR_MALFORMED = -4   /* device reported malformed framing */
+} wpu_uov_status_t;
+
+typedef struct {
+    void *ctx;
+    uint8_t (*read)(void *ctx, uint8_t reg);
+    void (*write)(void *ctx, uint8_t reg, uint8_t val);
+} wpu_uov_transport_t;
+
+/* Software-verify fallback hook. Return convention matches
+ * uov_verify: 1 valid, 0 invalid, <0 malformed. */
+typedef int (*wpu_uov_fallback_t)(uint8_t v, uint8_t o,
+                                  const uint8_t *pk, uint16_t pk_len,
+                                  const uint8_t *sig, uint16_t sig_len,
+                                  const uint8_t *digest, uint16_t digest_len);
+
+/* Bind a transport to a volatile MMIO slot window at base ($C0n0). */
+void wpu_uov_client_init_window(wpu_uov_transport_t *tp, volatile uint8_t *window);
+
+/* Verify a UOV signature (digest form) through the WPU window.
+ * v/o are the UOV parameters (profile: v=12, o=8). Lengths must
+ * match the parameterized sizes exactly, as in uov_verify. */
+int wpu_uov_mmio_verify(const wpu_uov_transport_t *tp,
+                        wpu_uov_fallback_t fallback,
+                        uint8_t v, uint8_t o,
+                        const uint8_t *pk, uint16_t pk_len,
+                        const uint8_t *sig, uint16_t sig_len,
+                        const uint8_t *digest, uint16_t digest_len);
+
+#endif

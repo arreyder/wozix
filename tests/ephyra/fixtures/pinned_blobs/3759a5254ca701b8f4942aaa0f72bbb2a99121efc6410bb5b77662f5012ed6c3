@@ -1,0 +1,148 @@
+# WPU Post-Quantum UOV Verification — 65C02 Replay & Client (A2-1664, GitHub #15)
+
+Completes the UOV vertical slice (core from A2-1654) with a real
+65C02 guest path: a hand-assembled guest program streams a UOV
+public key, signature, and digest over the WPU MMIO window (ops
+8/9) on vendored `vrEmu6502`, and a portable C99 client helper
+(`firmware/wpu-rp2350/wpu_uov_client.{h,c}`) wraps the same
+protocol for Wozix userland callers. HOST-only evidence; 0 kernel
+bytes; no hardware flashed.
+
+## Measured vrEmu6502 cycle A/B (512 B-class workload: 1,848 B pk, 20 B sig, 8 B digest)
+
+Real guest execution on `vrEmu6502` (W65C02 model), summed
+`vrEmu6502InstCycle` counts, valid-signature case:
+
+| Path | 65C02 cycles | Notes |
+|---|---|---|
+| Software baseline (compiled `uov_verify.c`, LLVM-MOS Apple II image 699 B at `$2000`) | 2,413,160 | ~1,306 cyc/pk-byte; result byte at `$0300` |
+| WPU MMIO offload (guest streams 1,876 B over FEED, ops 8/9) | 73,351 | ~39 cyc/streamed byte, guest-visible |
+
+Guest-visible speedup: **32.9x**. The offload number counts only
+guest cycles; the verify arithmetic itself runs on the RP2350
+worker (host-side estimate from A2-1654: ~3,528 GF(256) multiplies,
+~0.9–1.4 ms at 150 MHz — unchanged by this task). All five cases
+agree bit-for-bit with the host `uov_verify` reference and with
+the compiled software baseline where applicable:
+
+| Case | Offload guest | SW baseline | Host ref |
+|---|---|---|---|
+| Valid signature | accept (R=1) | 1 | 1 |
+| Tampered message (digest flipped) | reject (R=0) | 0 | 0 |
+| Tampered signature | reject (R=0) | 0 | 0 |
+| Wrong public key (coeff flipped) | reject (R=0) | — | 0 |
+| Truncated framing (FINAL after 1,000/1,848 pk bytes) | malformed (R=`0xFFFFFFFF`, STATUS.ERR) | — | -1 |
+
+The software baseline is the actual production `uov_verify.c`
+compiled with `mos-apple2-clang -Os` (source:
+`test/sw_uov_main.c`, embedded image `test/sw_uov_prog.h`, load
+address `$2000`). Its crt0 calls ProDOS entries in `$FE00-$FEFF`
+during startup; the harness stubs that ROM range (and the `$BF00`
+MLI) with `RTS` reads — the baseline itself makes no ProDOS calls.
+
+## Guest RAM / framing budget
+
+| Item | Size |
+|---|---|
+| Offload guest program (hand-assembled, `$0800`) | 189 B |
+| Software baseline load image (`$2000`) | 699 B |
+| Baseline zero page (LLVM-MOS imaginary registers) | `$60` up (platform map) |
+| Baseline soft stack (platform reserved) | `$AF00-$BEFF` (downward) |
+| Guest data layout | pk `$4000` (1,848 B), sig `$4B40` (20 B), digest `$4B54` (8 B) |
+| Result/status mailbox | `$0300` result, `$0301` status/ready |
+
+Framing over the window is the frozen A2-1654 protocol: BEGIN
+(op 8, A0=v, B0=o), FEED pk||sig||digest contiguous with no added
+framing/checksum, FINAL (op 9) → R = 1/0/`0xFFFFFFFF`. Truncation
+is detected by the service session's exact-length final check, not
+by a guest-side length field.
+
+## Client helper (`wpu_uov_client`)
+
+`wpu_uov_mmio_verify(transport, fallback, v, o, pk, pk_len, sig,
+sig_len, digest, digest_len)`:
+
+- Transport-agnostic (register read/write callbacks); the guest
+  constructor `wpu_uov_client_init_window` binds a volatile
+  `$C0n0` window pointer. Zero heap, `uint16_t` lengths
+  throughout, no `uint64_t`; the parameterized-size check is done
+  in `uint32_t` after range validation and capped at the
+  2,048 B staging bound before any byte is streamed.
+- Capability probe: ID register must read `'W'` (`0x57`). Absent
+  device (or NULL transport) → fallback hook if supplied
+  (software verify), else `WPU_UOV_ERR_NO_DEVICE`.
+- Present-device REJECT and MALFORMED are terminal — never
+  silently retried through the fallback (tested).
+- Compile check: `sdk/maux/bin/mos-maux-clang -c -Os -Wall
+  -Wextra -Werror wpu_uov_client.c` passes with 0 warnings
+  against the pinned LLVM-MOS toolchain (65C02). Host tests pass
+  plain and under ASan/UBSan via the framed `make -C firmware
+  test` gate (client cases run inside `wpu_emu65_uov_test`).
+
+## S/T-composed replay, scaling sweep & CLI (A2-1666)
+
+The vrEmu6502 replay now uses the S/T-composed key construction
+(central oil-and-vinegar map under random invertible variable and
+equation transforms, public coefficients by basis evaluation —
+same construction as `uov_host_test`), replacing the A2-1664
+identity-transform vectors. Guest cycle counts are unchanged
+(the guest streams the same byte counts): SW baseline 2,410,164
+cycles, offload guest 73,351 cycles, 32.9x guest-visible.
+
+Parameter scaling sweep (guest offload measured per set on
+vrEmu6502; SW scaled from the measured (12,8) baseline by
+GF-multiply term count `m*(n(n+1)/2 + n)`):
+
+| v | o | n | pk (B) | SW est. cycles | Offload guest cycles | Speedup |
+|---|---|---|---|---|---|---|
+| 12 | 8 | 20 | 1848 | 2,410,164 (measured) | 73,351 | 32.9x |
+| 16 | 6 | 22 | 1656 | 2,161,288 | 65,855 | 32.8x |
+| 20 | 5 | 25 | 1755 | 2,292,275 | 69,794 | 32.8x |
+| 24 | 4 | 28 | 1740 | 2,273,937 | 69,287 | 32.8x |
+| 32 | 3 | 35 | 1998 | 2,613,194 | 79,591 | 32.8x |
+
+All sets fit the 2,048 B staging bound and verify-accept on both
+the guest offload path and the host reference. Speedup is flat
+because both sides scale with streamed/processed bytes.
+
+`/bin/uovverify` (`apps/maux/uovverify.c`, explicit Makefile rule
+linking `uov_verify.c` + `wpu_uov_client.c` directly, not yet in
+libmaux):
+
+- Formats: `.uovpub` = 2-byte (v,o) header + public key;
+  `.uovsig` = signature; target file (≤ 8,192 B, SHA-256 digest)
+  or `--digest HEX` (exactly 2*o hex digits).
+- Exit: 0 valid (`OK`), 1 invalid signature, 2 usage/IO/format.
+- Offload via `maux_offload_enabled()` + `maux_wpu_available()`
+  (env `WOZIX_NO_OFFLOAD=1` / `WOZIX_OFFLOAD=0` honored), forced
+  software by `--no-offload`; present-device reject stays terminal.
+- Guest binary: **22,016 B** loaded at `$0800` (headroom to the
+  `$BE00` ceiling: 24,576 B). Link map: `__heap_start=$8C0A`,
+  `__stack=$BF00` → 13,046 B soft-stack room, heap-limit size
+  positive (no wrap). All work buffers are static (pub 2,050 B,
+  msg 8,192 B, sig/digest small); no recursion, no heap.
+  `scripts/check-tool-stack.py --self-test` passes; the full
+  gate scans staged `*.bin.elf` artifacts from the workstation
+  staging flow, which this single-tool build does not produce
+  (raw `.bin` only), so per-tool frame evidence here is the
+  link-map room computation plus the static-buffer discipline.
+
+## RP2350 footprint estimate for bring-up
+
+Unchanged from A2-1654 (this task adds no RP2350-side code beyond
+the client helper, which is guest-side): verify+uov_svc+mmio
+host `-Os` text ≈ 2642 + 662 + 2578 B (x86 indicative), staging
+SRAM ≈ 2.2 KiB bounded (pk ≤ 2048 B), well under 1% of RP2350
+SRAM and a few KiB of flash. Remaining bring-up items are the
+A2-1654 list: standardized production parameters and reviewed
+keygen, plus the kernel `MAUX_CAP_WPU` stamp (Phase-5 fold) that
+lets guests discover the window at runtime.
+
+## Tests
+
+`make -C firmware test` / `test-asan` (each twice): existing
+mmio (44) + uov (65) + predict (61) + snoop (75) + emu65 (24)
+suites plus `wpu_emu65_uov_test` (27 checks: client transport
+valid/reject/fallback/no-device/param paths, guest offload
+valid/tamper×3/truncated, compiled-baseline agreement, host
+reference agreement). ASan/UBSan clean.

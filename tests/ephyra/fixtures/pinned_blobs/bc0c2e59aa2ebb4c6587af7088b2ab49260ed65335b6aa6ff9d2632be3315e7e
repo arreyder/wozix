@@ -1,0 +1,287 @@
+/* A2-1664: see wpu_uov_client.h. Pure C99, zero-heap: the only
+ * state is the caller's transport ctx. Length arithmetic that
+ * could exceed 16 bits (parameterized pk size) is done in
+ * uint32_t after range checks; all interface lengths are uint16_t. */
+#include "wpu_uov_client.h"
+
+/* MMIO register offsets (mirror wpu_mmio.h without the header so
+ * this TU also compiles under cc65 toolchains that only carry the
+ * guest headers; values are the frozen window layout). */
+#define REG_ID     0u
+#define REG_STATUS 1u
+#define REG_CTRL   2u
+#define REG_FEED   3u
+#define REG_A0     4u
+#define REG_B0     8u
+#define REG_R0     12u
+#define CTRL_START 0x80u
+#define OP_BEGIN   8u
+#define OP_FINAL   9u
+#define STATUS_ERR 0x01u
+
+static uint8_t win_read(void *ctx, uint8_t reg)
+{
+    return ((volatile uint8_t *)ctx)[reg];
+}
+static void win_write(void *ctx, uint8_t reg, uint8_t val)
+{
+    ((volatile uint8_t *)ctx)[reg] = val;
+}
+
+void wpu_uov_client_init_window(wpu_uov_transport_t *tp, volatile uint8_t *window)
+{
+    if (!tp) return;
+    tp->ctx = (void *)window;
+    tp->read = window ? win_read : (uint8_t (*)(void *, uint8_t))0;
+    tp->write = window ? win_write : (void (*)(void *, uint8_t, uint8_t))0;
+}
+
+static int run_fallback(wpu_uov_fallback_t fb, uint8_t v, uint8_t o,
+                        const uint8_t *pk, uint16_t pk_len,
+                        const uint8_t *sig, uint16_t sig_len,
+                        const uint8_t *digest, uint16_t digest_len)
+{
+    int r;
+    if (!fb) return WPU_UOV_ERR_NO_DEVICE;
+    r = fb(v, o, pk, pk_len, sig, sig_len, digest, digest_len);
+    return r == 1 ? WPU_UOV_OK : r == 0 ? WPU_UOV_REJECT : WPU_UOV_ERR_MALFORMED;
+}
+
+static void wr32(const wpu_uov_transport_t *tp, uint8_t reg, uint32_t v)
+{
+    tp->write(tp->ctx, reg, (uint8_t)v);
+    tp->write(tp->ctx, (uint8_t)(reg + 1), (uint8_t)(v >> 8));
+    tp->write(tp->ctx, (uint8_t)(reg + 2), (uint8_t)(v >> 16));
+    tp->write(tp->ctx, (uint8_t)(reg + 3), (uint8_t)(v >> 24));
+}
+static uint32_t rd32(const wpu_uov_transport_t *tp, uint8_t reg)
+{
+    return (uint32_t)tp->read(tp->ctx, reg) |
+           ((uint32_t)tp->read(tp->ctx, (uint8_t)(reg + 1)) << 8) |
+           ((uint32_t)tp->read(tp->ctx, (uint8_t)(reg + 2)) << 16) |
+           ((uint32_t)tp->read(tp->ctx, (uint8_t)(reg + 3)) << 24);
+}
+
+int wpu_uov_mmio_verify(const wpu_uov_transport_t *tp,
+                        wpu_uov_fallback_t fallback,
+                        uint8_t v, uint8_t o,
+                        const uint8_t *pk, uint16_t pk_len,
+                        const uint8_t *sig, uint16_t sig_len,
+                        const uint8_t *digest, uint16_t digest_len)
+{
+    uint32_t n, want_pk;
+    uint16_t i;
+    if (!pk || !sig || !digest) return WPU_UOV_ERR_PARAM;
+    if (v == 0 || o == 0 || v > 32 || o > 32) return WPU_UOV_ERR_PARAM;
+    n = (uint32_t)v + o;
+    want_pk = (uint32_t)o * (n * (n + 1) / 2 + n + 1);
+    if (want_pk > WPU_UOV_STAGING_MAX_PK) return WPU_UOV_ERR_PARAM;
+    if (pk_len != (uint16_t)want_pk || sig_len != (uint16_t)n ||
+        digest_len != (uint16_t)o) return WPU_UOV_ERR_PARAM;
+    if (!tp || !tp->read || !tp->write || !tp->ctx)
+        return run_fallback(fallback, v, o, pk, pk_len, sig, sig_len, digest, digest_len);
+    if (tp->read(tp->ctx, REG_ID) != WPU_UOV_CLIENT_ID)
+        return run_fallback(fallback, v, o, pk, pk_len, sig, sig_len, digest, digest_len);
+    wr32(tp, REG_A0, v);
+    wr32(tp, REG_B0, o);
+    tp->write(tp->ctx, REG_CTRL, (uint8_t)(CTRL_START | OP_BEGIN));
+    if (tp->read(tp->ctx, REG_STATUS) & STATUS_ERR) return WPU_UOV_ERR_PARAM;
+    for (i = 0; i < pk_len; ++i) tp->write(tp->ctx, REG_FEED, pk[i]);
+    for (i = 0; i < sig_len; ++i) tp->write(tp->ctx, REG_FEED, sig[i]);
+    for (i = 0; i < digest_len; ++i) tp->write(tp->ctx, REG_FEED, digest[i]);
+    tp->write(tp->ctx, REG_CTRL, (uint8_t)(CTRL_START | OP_FINAL));
+    { uint32_t r = rd32(tp, REG_R0);
+      if (r == 1u) return WPU_UOV_OK;
+      if (r == 0u) return WPU_UOV_REJECT;
+      if (r == 0xFFFFFFFFu) return WPU_UOV_ERR_MALFORMED;
+      return WPU_UOV_ERR_TRANSPORT; }
+}
+
+/* --- chunked streaming (A2-1668) --- */
+#define OP_STREAM_INIT 10u
+#define OP_STREAM_CHUNK 11u
+#define OP_STREAM_FINAL 12u
+#define STREAM_SUBCHUNK 1024u
+
+static int stream_params_check(uint8_t v, uint8_t o, uint32_t pk_len,
+                               uint16_t sig_len, uint16_t digest_len,
+                               uint32_t *want_pk)
+{
+    uint32_t n;
+    if (v == 0 || o == 0) return 0;
+    n = (uint32_t)v + o;
+    if (n > 128 || o > 64) return 0;
+    *want_pk = (uint32_t)o * (n * (n + 1) / 2 + n + 1);
+    return pk_len == *want_pk && sig_len == (uint16_t)n && digest_len == (uint16_t)o;
+}
+
+static int tp_usable(const wpu_uov_transport_t *tp)
+{
+    return tp && tp->read && tp->write && tp->ctx;
+}
+
+int wpu_uov_stream_client_begin(wpu_uov_stream_client_t *cs,
+                                const wpu_uov_transport_t *tp,
+                                uint8_t v, uint8_t o, uint32_t pk_len,
+                                const uint8_t *sig, uint16_t sig_len,
+                                const uint8_t *digest, uint16_t digest_len)
+{
+    uint32_t want;
+    uint16_t i;
+    if (!cs || !sig || !digest) return WPU_UOV_ERR_PARAM;
+    cs->started = 0;
+    if (!stream_params_check(v, o, pk_len, sig_len, digest_len, &want))
+        return WPU_UOV_ERR_PARAM;
+    if (!tp_usable(tp)) return WPU_UOV_ERR_NO_DEVICE;
+    if (tp->read(tp->ctx, REG_ID) != WPU_UOV_CLIENT_ID) return WPU_UOV_ERR_NO_DEVICE;
+    wr32(tp, REG_A0, v);
+    wr32(tp, REG_B0, o);
+    tp->write(tp->ctx, REG_CTRL, (uint8_t)(CTRL_START | OP_STREAM_INIT));
+    if (tp->read(tp->ctx, REG_STATUS) & STATUS_ERR) return WPU_UOV_ERR_PARAM;
+    for (i = 0; i < sig_len; ++i) tp->write(tp->ctx, REG_FEED, sig[i]);
+    for (i = 0; i < digest_len; ++i) tp->write(tp->ctx, REG_FEED, digest[i]);
+    cs->tp = tp;
+    cs->pk_expected = pk_len;
+    cs->pk_fed = 0;
+    cs->started = 1;
+    return WPU_UOV_OK;
+}
+
+int wpu_uov_stream_client_chunk(wpu_uov_stream_client_t *cs,
+                                const uint8_t *data, uint32_t len)
+{
+    uint32_t off = 0;
+    const wpu_uov_transport_t *tp;
+    if (!cs || !cs->started || (!data && len)) return WPU_UOV_ERR_PARAM;
+    tp = cs->tp;
+    while (off < len) {
+        uint32_t c = len - off > STREAM_SUBCHUNK ? STREAM_SUBCHUNK : len - off;
+        uint32_t i;
+        if (cs->pk_fed + c > cs->pk_expected) return WPU_UOV_ERR_PARAM;
+        for (i = 0; i < c; ++i) tp->write(tp->ctx, REG_FEED, data[off + i]);
+        tp->write(tp->ctx, REG_CTRL, (uint8_t)(CTRL_START | OP_STREAM_CHUNK));
+        if (tp->read(tp->ctx, REG_STATUS) & STATUS_ERR) return WPU_UOV_ERR_TRANSPORT;
+        off += c;
+        cs->pk_fed += c;
+    }
+    return WPU_UOV_OK;
+}
+
+int wpu_uov_stream_client_finish(wpu_uov_stream_client_t *cs)
+{
+    const wpu_uov_transport_t *tp;
+    uint32_t r;
+    int st;
+    if (!cs || !cs->started) return WPU_UOV_ERR_PARAM;
+    tp = cs->tp;
+    tp->write(tp->ctx, REG_CTRL, (uint8_t)(CTRL_START | OP_STREAM_FINAL));
+    r = rd32(tp, REG_R0);
+    cs->started = 0;
+    st = r == 1u ? WPU_UOV_OK : r == 0u ? WPU_UOV_REJECT :
+         r == 0xFFFFFFFFu ? WPU_UOV_ERR_MALFORMED : WPU_UOV_ERR_TRANSPORT;
+    return st;
+}
+
+/* --- streaming SHAKE256 (A2-1672) --- */
+#define OP_SHAKE_INIT 13u
+#define OP_SHAKE_CHUNK 14u
+#define OP_SHAKE_FINAL 15u
+#define SHAKE_SUBCHUNK 1024u
+
+int wpu_shake_client_begin(wpu_shake_client_t *cs,
+                           const wpu_uov_transport_t *tp, uint8_t out_len)
+{
+    if (!cs) return WPU_UOV_ERR_PARAM;
+    cs->started = 0;
+    if (out_len == 0 || out_len > 64) return WPU_UOV_ERR_PARAM;
+    if (!tp_usable(tp)) return WPU_UOV_ERR_NO_DEVICE;
+    if (tp->read(tp->ctx, REG_ID) != WPU_UOV_CLIENT_ID) return WPU_UOV_ERR_NO_DEVICE;
+    wr32(tp, REG_A0, out_len);
+    tp->write(tp->ctx, REG_CTRL, (uint8_t)(CTRL_START | OP_SHAKE_INIT));
+    if (tp->read(tp->ctx, REG_STATUS) & STATUS_ERR) return WPU_UOV_ERR_PARAM;
+    cs->tp = tp;
+    cs->out_len = out_len;
+    cs->started = 1;
+    return WPU_UOV_OK;
+}
+
+int wpu_shake_client_chunk(wpu_shake_client_t *cs,
+                           const uint8_t *data, uint32_t len)
+{
+    uint32_t off = 0;
+    const wpu_uov_transport_t *tp;
+    if (!cs || !cs->started || (!data && len)) return WPU_UOV_ERR_PARAM;
+    tp = cs->tp;
+    while (off < len) {
+        uint32_t c = len - off > SHAKE_SUBCHUNK ? SHAKE_SUBCHUNK : len - off;
+        uint32_t i;
+        for (i = 0; i < c; ++i) tp->write(tp->ctx, REG_FEED, data[off + i]);
+        tp->write(tp->ctx, REG_CTRL, (uint8_t)(CTRL_START | OP_SHAKE_CHUNK));
+        if (tp->read(tp->ctx, REG_STATUS) & STATUS_ERR) return WPU_UOV_ERR_TRANSPORT;
+        off += c;
+    }
+    return WPU_UOV_OK;
+}
+
+int wpu_shake_client_finish(wpu_shake_client_t *cs, uint8_t *out)
+{
+    const wpu_uov_transport_t *tp;
+    uint32_t r;
+    uint8_t i;
+    if (!cs || !cs->started || !out) return WPU_UOV_ERR_PARAM;
+    tp = cs->tp;
+    tp->write(tp->ctx, REG_CTRL, (uint8_t)(CTRL_START | OP_SHAKE_FINAL));
+    r = rd32(tp, REG_R0);
+    cs->started = 0;
+    if (tp->read(tp->ctx, REG_STATUS) & STATUS_ERR) return WPU_UOV_ERR_TRANSPORT;
+    if (r != (uint32_t)cs->out_len) return WPU_UOV_ERR_TRANSPORT;
+    for (i = 0; i < cs->out_len; ++i) out[i] = tp->read(tp->ctx, REG_FEED);
+    return WPU_UOV_OK;
+}
+
+int wpu_shake256_digest_mem(const wpu_uov_transport_t *tp,
+                            wpu_shake_fallback_t fallback,
+                            const uint8_t *data, uint32_t len,
+                            uint8_t *out, uint8_t out_len)
+{
+    wpu_shake_client_t cs;
+    int st;
+    if (!out || out_len == 0 || out_len > 64 || (!data && len))
+        return WPU_UOV_ERR_PARAM;
+    st = wpu_shake_client_begin(&cs, tp, out_len);
+    if (st == WPU_UOV_ERR_NO_DEVICE) {
+        if (!fallback) return WPU_UOV_ERR_NO_DEVICE;
+        return fallback(data, len, out, out_len) == 0 ? WPU_UOV_OK
+                                                       : WPU_UOV_ERR_TRANSPORT;
+    }
+    if (st != WPU_UOV_OK) return st;
+    st = wpu_shake_client_chunk(&cs, data, len);
+    if (st != WPU_UOV_OK) return st;
+    return wpu_shake_client_finish(&cs, out);
+}
+
+int wpu_uov_stream_verify_mem(const wpu_uov_transport_t *tp,
+                              wpu_uov_stream_fallback_t fallback,
+                              uint8_t v, uint8_t o,
+                              const uint8_t *pk, uint32_t pk_len,
+                              const uint8_t *sig, uint16_t sig_len,
+                              const uint8_t *digest, uint16_t digest_len)
+{
+    uint32_t want;
+    wpu_uov_stream_client_t cs;
+    int st;
+    if (!pk || !sig || !digest) return WPU_UOV_ERR_PARAM;
+    if (!stream_params_check(v, o, pk_len, sig_len, digest_len, &want))
+        return WPU_UOV_ERR_PARAM;
+    st = wpu_uov_stream_client_begin(&cs, tp, v, o, pk_len, sig, sig_len, digest, digest_len);
+    if (st == WPU_UOV_ERR_NO_DEVICE) {
+        int r;
+        if (!fallback) return WPU_UOV_ERR_NO_DEVICE;
+        r = fallback(v, o, pk, pk_len, sig, sig_len, digest, digest_len);
+        return r == 1 ? WPU_UOV_OK : r == 0 ? WPU_UOV_REJECT : WPU_UOV_ERR_MALFORMED;
+    }
+    if (st != WPU_UOV_OK) return st;
+    st = wpu_uov_stream_client_chunk(&cs, pk, pk_len);
+    if (st != WPU_UOV_OK) return st;
+    return wpu_uov_stream_client_finish(&cs);
+}

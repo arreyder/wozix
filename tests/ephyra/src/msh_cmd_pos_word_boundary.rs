@@ -47,8 +47,8 @@ use std::sync::OnceLock;
 // --- TCB pins -------------------------------------------------------------
 const REL_MSH: &str = "apps/maux/msh.c";
 const REL_TEST: &str = "scripts/test-a21944-msh-reserved.sh";
-const MCB_REV: &str = "ae85af9e342b8a0542b163a9405014bc390f1f10";
-const MCB_PARENT: &str = "9b33267602a03026214f74ba1ef6fd5062c8152f^";
+const MCB_REV: &str = "7aa9836e2449ca1a3540addce0688764cf3fba6c";
+const MCB_PARENT: &str = "ee50402a5d7e4442b20632017b2ad83ec5fca50d";
 const MCB_MSH_SHA: &str = "65e701b6830b510b6f4aef86c70fc47cc0816714d9ae79f4bdeb067d127be718";
 const MCB_TEST_SHA: &str = "cfb467a308491c8091c57c558e4704ee6ffa43456750ed8a73887a492b9d5b94";
 

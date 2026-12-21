@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# A2-1771: wc, fold and paste byte-for-byte differentials.
+#
+# Host: the working-tree sources compiled with gcc against the host coreutils
+# oracle (LC_ALL=C) over the edge-case batteries (empty input, missing
+# trailing newline, multi-file, uneven files, tabs/backspaces, shared stdin,
+# high-bit bytes, invalid flags).
+# 65C02: scripts/bench-userland-cycles.py builds the tools with the maux SDK,
+# runs them in a2emu65 over the bench fixtures with --golden-dir and checks
+# the base-vs-new stream; each dumped stream is also compared against the
+# same host oracle on the same fixture.
+#
+# Usage: scripts/test-a21771-equivalence.sh [BASE_COMMIT]
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BASE="${1:-26f17d48}"
+W="$(mktemp -d)"
+trap 'rm -rf "$W"' EXIT
+fail=0
+checks=0
+
+for t in wc fold paste; do
+    gcc -O1 -Wall -Wextra -I "$ROOT/apps/maux" -o "$W/$t" "$ROOT/apps/maux/$t.c"
+done
+
+: >"$W/pin"
+printf 'a\nbb\nccc\nd\ne\n' >"$W/pin"
+printf 'a\nbb\nccc\n' >"$W/f1"
+printf '1\n22\n' >"$W/f2"
+printf 'x\n' >"$W/f3"
+: >"$W/empty"
+printf 'p\nq' >"$W/nonl"
+printf 'h\200i\n' >"$W/hb"
+
+# run <tool> <stdin-file> args...: compare stdout+status with the host oracle
+run() {
+    local tool=$1 input=$2; shift 2
+    local r1 r2
+    "$W/$tool" "$@" >"$W/new.out" 2>/dev/null <"$input"; r1=$?
+    env LC_ALL=C "$tool" "$@" >"$W/ref.out" 2>/dev/null <"$input"; r2=$?
+    checks=$((checks + 1))
+    if ! cmp -s "$W/new.out" "$W/ref.out" || [ "$r1" != "$r2" ]; then
+        echo "FAIL: $tool $* (rc $r1 != $r2)"
+        diff <(od -An -c "$W/new.out") <(od -An -c "$W/ref.out") | head -4 || true
+        fail=1
+    fi
+}
+# h <tool> <stdin-text> args...: text via the $W/in fixture
+h() {
+    local tool=$1 text=$2; shift 2
+    printf '%b' "$text" >"$W/in"
+    run "$tool" "$W/in" "$@"
+}
+# p <name> args...: paste with the shared stdin fixture
+p() {
+    local name=$1; shift
+    checks=$((checks + 1))
+    local r1 r2
+    "$W/paste" "$@" >"$W/new.out" 2>/dev/null <"$W/pin"; r1=$?
+    env LC_ALL=C paste "$@" >"$W/ref.out" 2>/dev/null <"$W/pin"; r2=$?
+    if ! cmp -s "$W/new.out" "$W/ref.out" || [ "$r1" != "$r2" ]; then
+        echo "FAIL: paste $name $* (rc $r1 != $r2)"
+        diff <(od -An -c "$W/new.out") <(od -An -c "$W/ref.out") | head -4 || true
+        fail=1
+    fi
+}
+
+# ------------------------------------------------------------------ wc ----
+h wc 'a b\nc\n'
+h wc '' 
+h wc 'a b\nc\n' -l
+h wc 'a b\nc\n' -w -c
+h wc 'a b\nc\n' -l -w
+h wc 'a b\nc\n' -c
+h wc 'a b\nc\n' -m
+h wc 'a\tb  c\nd\n' -w
+h wc '   \t \n' -w
+h wc 'abc' -c
+h wc 'a\200b\n' -c
+h wc '' -c
+h wc 'a b\nc\n' -
+h wc 'a b\nc\n' -l -c -
+h wc 'a\n\n\nb\n' -l
+h wc 'x' -l -w -c
+run wc /dev/null "$W/f1"
+run wc /dev/null -l -w -c "$W/f1"
+run wc /dev/null -c "$W/f1" "$W/f3"
+run wc /dev/null "$W/f1" "$W/f3"
+
+# ---------------------------------------------------------------- fold ----
+h fold 'abcdefghij\n' -w4
+h fold 'ab\n' -w1
+h fold 'abcdef\n' -3
+h fold 'aaa\n'
+h fold 'ab cd ef\n' -s -w5
+h fold 'ab cd efgh\n' -s -w6
+h fold 'a b c\n' -s -w2
+h fold 'abcdefghij\n' -s -w4
+h fold ' \n' -s -w1
+h fold 'a\tb\tc\n' -w10
+h fold 'abc\tdef\n' -w4
+h fold '\tabc\n' -w4
+h fold 'abc\bde\n' -w3
+h fold 'abc\bdefg\n' -w4
+h fold 'abcd\ref\n' -w4
+h fold 'abcdef' -w4
+h fold '\n\n\n' -w2
+h fold 'a\200b\n' -w2
+h fold 'a\tb\tc\n' -b -w4
+h fold 'abcdef\n' -b -w2
+h fold 'abc def ghi jkl\n' -w5
+h fold '' 
+h fold 'abc\n' -w0
+h fold 'abcdef\n' -w 3
+h fold '\n' -w5
+run fold /dev/null "$W/f1" -w3
+run fold /dev/null -w5 "$W/f1" "$W/f2"
+
+# --------------------------------------------------------------- paste ----
+p par2 "$W/f1" "$W/f2"
+p par2-r "$W/f2" "$W/f1"
+p par3 "$W/f3" "$W/f3" "$W/f3"
+p par-empty-first "$W/empty" "$W/f3"
+p par-empty-second "$W/f3" "$W/empty"
+p par-both-empty "$W/empty" "$W/empty"
+p par-nonl "$W/nonl" "$W/f3"
+p par-hb "$W/hb" "$W/f3"
+p d2 "$W/f1" "$W/f2" -d 'ab'
+p d2-3 "$W/f1" "$W/f1" "$W/f1" -d 'ab'
+p d-nl "$W/f1" "$W/f2" -d '\n'
+p d-nul "$W/f1" "$W/f2" -d '\0'
+p d-bs "$W/f1" "$W/f2" -d '\\'
+p d-tab "$W/f1" "$W/f2" -d '\t'
+p s1 "$W/f1" -s
+p s2 "$W/f1" "$W/f2" -s
+p s-empty "$W/empty" -s
+p s-empty2 "$W/f3" "$W/empty" -s
+p s-nonl "$W/nonl" -s
+p s-d2 "$W/f1" -s -d 'ab'
+p s-dnul "$W/f1" -s -d '\0'
+p s-hb "$W/hb" -s
+p single "$W/f1"
+p missing "$W/nope" "$W/f3"
+p missing2 "$W/f3" "$W/nope"
+p dash-stdin "$W/f1" -
+p dash-dash - -
+p dash-dash3 - - -
+p dash-serial - -s
+p dash-par-f1 - "$W/f1"
+p dash-par-f1r "$W/f1" -
+
+# ------------------------------------------------------------ 65C02 run ----
+G="$W/golden"
+python3 -I -B "$ROOT/scripts/bench-userland-cycles.py" --tools wc,fold,paste \
+    --base "$BASE" --golden-dir "$G" >"$W/bench.log" 2>&1 ||
+    { echo "FAIL: bench-userland-cycles.py"; cat "$W/bench.log"; exit 1; }
+for t in wc fold paste; do
+    grep -q "^$t .*output=same" "$W/bench.log" || { echo "FAIL: $t bench stream"; fail=1; }
+    checks=$((checks + 1))
+done
+env LC_ALL=C wc -l <"$G/wc-in" >"$W/ref.out"; cmp -s "$W/ref.out" "$G/wc-new.out" || { echo "FAIL: wc 65C02 vs oracle"; fail=1; }
+env LC_ALL=C fold -w 40 <"$G/fold-in" >"$W/ref.out"; cmp -s "$W/ref.out" "$G/fold-new.out" || { echo "FAIL: fold 65C02 vs oracle"; fail=1; }
+env LC_ALL=C paste - - <"$G/paste-in" >"$W/ref.out"; cmp -s "$W/ref.out" "$G/paste-new.out" || { echo "FAIL: paste 65C02 vs oracle"; fail=1; }
+checks=$((checks + 3))
+
+[ "$fail" = 0 ] && echo "test-a21771-equivalence: PASS ($checks checks)" || echo "test-a21771-equivalence: FAIL"
+exit "$fail"

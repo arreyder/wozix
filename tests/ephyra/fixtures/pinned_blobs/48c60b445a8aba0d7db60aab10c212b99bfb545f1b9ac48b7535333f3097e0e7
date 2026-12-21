@@ -1,0 +1,372 @@
+/* Host equivalence for the A2-1730 wave-9 conversions (ups, less, netstat).
+ *
+ * The 65C02 tools cannot run on the host, so this test drives the exact
+ * tf_* calls the conversions emit through a pipe and compares the bytes
+ * against libc snprintf/printf with the original format strings:
+ *
+ *   - ups:    header row literals, %3u/%2u/%4s/%7s/%02X row widths,
+ *             fmt_time's "%2lu:%02u.%u" time field.
+ *   - less:   build_row's "%4lu " number prefix and the "%s lines
+ *             %lu-%lu/%lu" status line, including truncation at small caps.
+ *   - netstat: the "%u"/"%02X" shapes used by the chip summary and stats.
+ *
+ *   gcc -std=c99 -Wall -Wextra -Werror -O2 \
+ *       -I apps/maux -I sdk/maux/include a21730_fmt_host_test.c
+ */
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "tinyfmt.h"
+
+static int checks, fails;
+
+static void check_eq(const char *got, const char *want, const char *what)
+{
+    ++checks;
+    if (strcmp(got, want) != 0) {
+        ++fails;
+        printf("FAIL: %s: got \"%s\" want \"%s\"\n", what, got, want);
+    }
+}
+
+/* ---- pipe capture of tf_* output ------------------------------------- */
+
+static char cap[1024];
+
+static const char *capture(void (*fn)(int fd))
+{
+    int p[2];
+    unsigned n = 0;
+    ssize_t r;
+
+    if (pipe(p) != 0)
+        return "<pipe failed>";
+    fn(p[1]);
+    close(p[1]);
+    while (n < sizeof cap - 1 && (r = read(p[0], cap + n, sizeof cap - 1 - n)) > 0)
+        n += (unsigned)r;
+    close(p[0]);
+    cap[n] = '\0';
+    return cap;
+}
+
+/* ---- ups shapes ------------------------------------------------------- */
+
+static void emit_ups_row(int fd)
+{
+    tf_u32w(fd, 7, 3, ' ');
+    tf_putc(fd, ' ');
+    tf_u32w(fd, 3, 3, ' ');
+    tf_puts(fd, "  ");
+    tf_putc(fd, 'R');
+    tf_putc(fd, ' ');
+    tf_u32w(fd, 2, 3, ' ');
+    tf_putc(fd, ' ');
+    tf_rstr(fd, "10K", 4);
+    tf_putc(fd, ' ');
+    tf_u32w(fd, 5, 2, ' ');
+    tf_puts(fd, "  $");
+    tf_hexw(fd, 0xA5, 2, '0', 1);
+    tf_putc(fd, ' ');
+    tf_rstr(fd, "12:34.5", 7);
+    tf_putc(fd, ' ');
+    tf_u32w(fd, 42, 3, ' ');
+    tf_putc(fd, '%');
+    tf_putc(fd, ' ');
+    tf_puts(fd, "msh");
+    tf_nl(fd);
+}
+
+static void emit_ups_time(int fd)
+{
+    tf_buf b;
+    char t[16];
+
+    tf_buf_init(&b, t, sizeof t);
+    tf_buf_u32w(&b, 123, 2, ' ');
+    tf_buf_putc(&b, ':');
+    tf_buf_u32w(&b, 4, 2, '0');
+    tf_buf_putc(&b, '.');
+    tf_buf_u32w(&b, 9, 1, ' ');
+    tf_write(fd, t, b.n);
+}
+
+static void emit_ups_no_kstat(int fd)
+{
+    tf_rstr(fd, "   -   ", 7);
+}
+
+static void test_ups(void)
+{
+    char want[128];
+    const char *got;
+
+    /* header literals must equal the original printf format output */
+    snprintf(want, sizeof want, "%3s %3s %2s %3s %4s %2s %4s %7s %4s %s",
+             "PID", "PPID", "ST", "BNK", "BRK", "FD", "WCH", "TIME", "%CPU", "COMMAND");
+    check_eq(want, "PID PPID ST BNK  BRK FD  WCH    TIME %CPU COMMAND",
+             "ups long header literal");
+    snprintf(want, sizeof want, "%3s %3s %2s %3s %4s %2s %7s %4s %s",
+             "PID", "PPID", "ST", "BNK", "BRK", "FD", "TIME", "%CPU", "COMMAND");
+    check_eq(want, "PID PPID ST BNK  BRK FD    TIME %CPU COMMAND",
+             "ups short header literal");
+
+    /* row: original longfmt format */
+    snprintf(want, sizeof want, "%3u %3u  %c %3u %4s %2u  $%02X %7s %3u%% %s\n",
+             7u, 3u, 'R', 2u, "10K", 5u, 0xA5u, "12:34.5", 42u, "msh");
+    got = capture(emit_ups_row);
+    check_eq(got, want, "ups long row");
+
+    /* fmt_time "%2lu:%02u.%u" */
+    snprintf(want, sizeof want, "%2lu:%02u.%u", 123ul, 4u, 9u);
+    got = capture(emit_ups_time);
+    check_eq(got, want, "ups fmt_time");
+
+    /* the no-kstat time placeholder is a %7s of "   -   " (all spaces) */
+    snprintf(want, sizeof want, "%7s", "   -   ");
+    got = capture(emit_ups_no_kstat);
+    check_eq(got, want, "ups no-kstat time");
+}
+
+/* ---- less shapes ------------------------------------------------------ */
+
+static void emit_less_prefix(int fd)
+{
+    char out[8];
+    tf_buf b;
+
+    tf_buf_init(&b, out, sizeof out);
+    tf_buf_u32w(&b, 12345ul, 4, ' ');
+    tf_buf_putc(&b, ' ');
+    tf_write(fd, out, b.n);
+}
+
+static void emit_less_status(int fd)
+{
+    char out[32];
+    tf_buf b;
+
+    tf_buf_init(&b, out, sizeof out);
+    tf_buf_puts(&b, "file.txt");
+    tf_buf_puts(&b, " lines ");
+    tf_buf_u32w(&b, 1ul, 0, ' ');
+    tf_buf_putc(&b, '-');
+    tf_buf_u32w(&b, 23ul, 0, ' ');
+    tf_buf_putc(&b, '/');
+    tf_buf_u32w(&b, 99ul, 0, ' ');
+    tf_write(fd, out, b.n);
+}
+
+static void test_less(void)
+{
+    static const unsigned caps[] = { 1, 2, 3, 4, 5, 6, 8, 12, 16 };
+    char want[64], got[64];
+    unsigned i;
+
+    for (i = 0; i < sizeof caps / sizeof caps[0]; ++i) {
+        tf_buf b;
+
+        tf_buf_init(&b, got, caps[i]);
+        tf_buf_u32w(&b, 12345ul, 4, ' ');
+        tf_buf_putc(&b, ' ');
+        snprintf(want, caps[i], "%4lu ", 12345ul);
+        check_eq(got, want, "less number prefix (bounded)");
+
+        tf_buf_init(&b, got, caps[i]);
+        tf_buf_puts(&b, "file.txt");
+        tf_buf_puts(&b, " lines ");
+        tf_buf_u32w(&b, 1ul, 0, ' ');
+        tf_buf_putc(&b, '-');
+        tf_buf_u32w(&b, 23ul, 0, ' ');
+        tf_buf_putc(&b, '/');
+        tf_buf_u32w(&b, 99ul, 0, ' ');
+        snprintf(want, caps[i], "%s lines %lu-%lu/%lu",
+                 "file.txt", 1ul, 23ul, 99ul);
+        check_eq(got, want, "less status line (bounded)");
+    }
+    (void)emit_less_prefix;
+    (void)emit_less_status;
+
+    snprintf(want, sizeof want, "%4lu ", 12345ul);
+    check_eq(capture(emit_less_prefix), want, "less number prefix");
+    snprintf(want, sizeof want, "%s lines %lu-%lu/%lu",
+             "file.txt", 1ul, 23ul, 99ul);
+    check_eq(capture(emit_less_status), want, "less status line");
+}
+
+/* ---- netstat shapes --------------------------------------------------- */
+
+static void emit_ns_status(int fd)
+{
+    tf_puts(fd, "  status: unavailable (kernel error 0x");
+    tf_hexw(fd, 0xE1, 2, '0', 1);
+    tf_puts(fd, ")");
+    tf_nl(fd);
+}
+
+static void emit_ns_irqs(int fd)
+{
+    tf_puts(fd, "  irqs: ");
+    tf_u32(fd, 12);
+    tf_puts(fd, "  rx_ring_avail: ");
+    tf_u32(fd, 0);
+    tf_puts(fd, " B  overruns: ");
+    tf_u32(fd, 65535);
+    tf_puts(fd, "  drops: ");
+    tf_u32(fd, 4);
+    tf_nl(fd);
+}
+
+static void test_netstat(void)
+{
+    char want[160];
+
+    snprintf(want, sizeof want, "  status: unavailable (kernel error 0x%02X)\n",
+             0xE1u);
+    check_eq(capture(emit_ns_status), want, "netstat error line");
+
+    snprintf(want, sizeof want,
+             "  irqs: %u  rx_ring_avail: %u B  overruns: %u  drops: %u\n",
+             12u, 0u, 65535u, 4u);
+    check_eq(capture(emit_ns_irqs), want, "netstat stats line");
+}
+
+/* ---- wave 10 (A2-1733): host, vmstat, lsblk, xhello ------------------ */
+
+static void emit_host_addrs(int fd)
+{
+    const char *list = "203.0.113.1\0" "10.42.0.7\0";
+
+    tf_puts(fd, list);
+    tf_nl(fd);
+    tf_puts(fd, list + 9);
+    tf_nl(fd);
+}
+
+static void emit_vmstat_row(int fd)
+{
+    tf_u32w(fd, 3, 2, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 1, 2, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 1234ul * 64UL, 6, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 0ul, 6, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 65536ul, 6, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 4294967295ul, 6, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 9, 5, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 10, 4, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 11, 4, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 12, 4, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 13, 4, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 14, 5, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 15, 5, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 100, 2, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 0, 2, ' '); tf_putc(fd, ' ');
+    tf_u32w(fd, 7, 2, ' ');
+    tf_nl(fd);
+}
+
+static void emit_lstr(int fd)
+{
+    tf_lstr(fd, "s6d1", 14);
+    tf_putc(fd, '|');
+    tf_lstr(fd, "toolongstring", 4);
+    tf_putc(fd, '|');
+}
+
+static void emit_xhello_connected(int fd)
+{
+    tf_puts(fd, "XHELLO connected ");
+    tf_puts(fd, ":0");
+    tf_puts(fd, " root=");
+    tf_hexw(fd, 0xDEADBEEFul, 8, '0', 0);
+    tf_putc(fd, ' ');
+    tf_u32(fd, 1024);
+    tf_putc(fd, 'x');
+    tf_u32(fd, 768);
+    tf_puts(fd, " depth ");
+    tf_u32(fd, 24);
+    tf_nl(fd);
+}
+
+static void emit_xhello_mapped(int fd)
+{
+    tf_puts(fd, "XHELLO mapped win=");
+    tf_hexw(fd, 0x200001ul, 8, '0', 0);
+    tf_nl(fd);
+}
+
+static void emit_xhello_error(int fd)
+{
+    tf_puts(fd, "XHELLO X11 error code=");
+    tf_u32(fd, 3);
+    tf_puts(fd, " major=");
+    tf_u32(fd, 156);
+    tf_nl(fd);
+}
+
+static void emit_lsblk_row(int fd)
+{
+    tf_lstr(fd, "/dev/s6d1", 14);
+    tf_putc(fd, ' ');
+    tf_puts(fd, "Minix v2");
+    tf_puts(fd, "  ");
+    tf_puts(fd, "(no label)");
+    tf_puts(fd, "  ");
+    tf_puts(fd, "1M");
+    tf_puts(fd, "  ");
+    tf_u32(fd, 2880);
+    tf_puts(fd, " blocks (512 B)");
+    tf_nl(fd);
+}
+
+static void emit_lsblk_short(int fd)
+{
+    tf_lstr(fd, "s6d1", 14);
+    tf_puts(fd, " unknown format (");
+    tf_i32(fd, -1);
+    tf_puts(fd, " bytes readable)");
+    tf_nl(fd);
+}
+
+static void test_wave10(void)
+{
+    char want[192];
+
+    snprintf(want, sizeof want, "%-14s|%-4s|", "s6d1", "toolongstring");
+    check_eq(capture(emit_lstr), want, "tf_lstr (short and overflow)");
+
+    check_eq(capture(emit_host_addrs), "203.0.113.1\n10.42.0.7\n", "host address list");
+
+    snprintf(want, sizeof want,
+             "%2u %2u %6lu %6lu %6lu %6lu %5lu %4lu %4lu %4lu %4lu %5lu %5lu %2u %2u %2u\n",
+             3u, 1u, 1234ul * 64UL, 0ul, 65536ul, 4294967295ul,
+             9ul, 10ul, 11ul, 12ul, 13ul, 14ul, 15ul, 100u, 0u, 7u);
+    check_eq(capture(emit_vmstat_row), want, "vmstat 16-field row");
+
+    snprintf(want, sizeof want, "XHELLO connected %s root=%08lx %ux%u depth %u\n",
+             ":0", 0xDEADBEEFul, 1024u, 768u, 24u);
+    check_eq(capture(emit_xhello_connected), want, "xhello connected line");
+
+    snprintf(want, sizeof want, "XHELLO mapped win=%08lx\n", 0x200001ul);
+    check_eq(capture(emit_xhello_mapped), want, "xhello mapped line");
+
+    snprintf(want, sizeof want, "XHELLO X11 error code=%u major=%u\n", 3u, 156u);
+    check_eq(capture(emit_xhello_error), want, "xhello error line");
+
+    snprintf(want, sizeof want, "%-14s Minix v2  (no label)  1M  %lu blocks (512 B)\n",
+             "/dev/s6d1", 2880ul);
+    check_eq(capture(emit_lsblk_row), want, "lsblk report row");
+
+    snprintf(want, sizeof want, "%-14s unknown format (%d bytes readable)\n", "s6d1", -1);
+    check_eq(capture(emit_lsblk_short), want, "lsblk unknown row");
+}
+
+int main(void)
+{
+    test_ups();
+    test_less();
+    test_netstat();
+    test_wave10();
+    printf("a21730_fmt_host_test: %d checks, %d failures\n", checks, fails);
+    return fails ? 1 : 0;
+}

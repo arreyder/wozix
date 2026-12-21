@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# A2-1757: tr, cut and uniq byte-for-byte differentials.
+#
+# Host: the working-tree sources compiled with gcc against the host coreutils
+# oracle (LC_ALL=C) over the edge-case battery (empty input, missing trailing
+# newline, multi-flag combinations, long lines, high-bit bytes, open ranges,
+# bad lists, usage errors).
+# 65C02: scripts/bench-userland-cycles.py builds the tools with the maux SDK
+# and runs them in a2emu65 over the bench fixtures with --golden-dir; each
+# dumped stream is compared against the same host oracle on the same fixture,
+# and the base-vs-new stream equality is part of the bench output.
+#
+# Usage: scripts/test-a21757-equivalence.sh [BASE_COMMIT]
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BASE="${1:-d29aa0a6}"
+W="$(mktemp -d)"
+trap 'rm -rf "$W"' EXIT
+fail=0
+checks=0
+
+for t in tr cut uniq; do
+    gcc -O1 -Wall -Wextra -I "$ROOT/apps/maux" -o "$W/$t" "$ROOT/apps/maux/$t.c"
+done
+
+# run <tool> <stdin> args...: compare stdout+status with the host oracle
+run() {
+    local tool=$1 input=$2; shift 2
+    local r1 r2
+    printf '%b' "$input" | "$W/$tool" "$@" >"$W/new.out" 2>/dev/null; r1=$?
+    printf '%b' "$input" | LC_ALL=C "$tool" "$@" >"$W/ref.out" 2>/dev/null; r2=$?
+    checks=$((checks + 1))
+    if ! cmp -s "$W/new.out" "$W/ref.out" || [ "$r1" != "$r2" ]; then
+        echo "FAIL: $tool $* (rc $r1 != $r2)"
+        diff <(od -An -c "$W/new.out") <(od -An -c "$W/ref.out") | head -4 || true
+        fail=1
+    fi
+}
+
+# ------------------------------------------------------------------ tr ----
+run tr 'hello world\n'  a-z A-Z
+run tr 'abc'            a-z A-Z
+run tr ''               a-z A-Z
+run tr 'hello world\n'  -d aeiou
+run tr 'aaabbbccca\n'   -s ab
+run tr 'a   b  c\n'     -s ' '
+run tr 'a   b   c_dd\n' -s ' ' '_'
+run tr 'hello\n'        -c 'a-z\n' '#'
+run tr 'hello\n'        -C 'a-z\n' '?'
+run tr 'hello123\n'     -cd 'a-z\n'
+run tr '11aa22\n'       -cs 0-9
+run tr 'abcd\n'         a-c x
+run tr 'abcd\n'         -t a-c x
+run tr 'a1B2z\n'        '[:lower:]' '[:upper:]'
+run tr 'a1B2z\n'        '[:upper:]' '[:lower:]'
+run tr 'aabb11cc\n'     -s '[:alpha:]'
+run tr 'a1b2c3\n'       -d '[:digit:]'
+run tr 'a!!b,,c\n'      -s '[:punct:]'
+run tr 'ag0Fz\n'        -cd '[:xdigit:]\n'
+run tr 'a\001b\n'       '\001' X
+run tr 'a\tb\n'         '\t' '_'
+run tr 'abc\n'          '[=b=]' X
+run tr 'abc\n'          'a-c' '[X*3]'
+run tr 'abc\n'          a-c '[XY*]'
+run tr 'a\200b\n'       a-z A-Z
+run tr 'a!!b!!c\n'      -ds '!' 'abc'
+run tr 'aaabbbccc\n'    -cds a 'abc'
+run tr 'abc\n'          z-a x
+run tr 'abc\n'          '' x
+run tr 'abc\n'          a ''
+run tr 'abc\n'          '[:nope:]' x
+run tr 'abc\n'          -ds a
+
+# ----------------------------------------------------------------- cut ----
+run cut 'abc\n'            -d: -f1
+run cut 'abc\n'            -d: -f2
+run cut 'abc\n'            -d: -s -f1
+run cut 'a:b:c\n'          -d: -f3,1
+run cut 'a:b:c\n'          -d: -f1,3
+run cut 'a:b:c\n'          -d: -f2-3
+run cut 'a:b:c\n'          -d: -f2,2
+run cut 'a::c\n'           -d: -f2
+run cut 'a::c\n'           -d: -f1,3
+run cut ':b:\n'            -d: -f1,3
+run cut 'a:b:\n'           -d: -f1,3
+run cut 'a:b:\n'           -d: -f3
+run cut 'ab\ncd\n'         -b3
+run cut 'abc\n'            -b4
+run cut 'abcd\n'           -c2
+run cut 'abcdef\n'         -b2-4,6
+run cut 'abcdef\n'         -b5-
+run cut 'abcdef\n'         -b-3
+run cut 'abc'              -b1-2
+run cut 'ab'               -b5
+run cut 'a:b:c'            -d: -f1,3
+run cut 'a:b\nc:d:e\n::\n' -d: -f2
+run cut 'a\tb\tc\n'        -f2
+run cut 'a;b;c\n'          -d\; -f2
+run cut 'x:y\nplain\nz:w\n' -d: -s -f1-2
+run cut 'abcdef\n'         -b2-3 -n
+run cut 'a\200b:c\n'       -d: -f1
+run cut 'a:b:c:d\n'        -d: -f3-
+run cut 'a:b:c:d\n'        -d: -f-2
+run cut 'abc\n'            -b4-2
+run cut 'abc\n'            -b0
+run cut 'abc\n'            -b1,
+run cut 'abc\n'            -b1 -f1
+
+# ---------------------------------------------------------------- uniq ----
+run uniq 'a\na\nb\na\n'
+run uniq 'a\na\nb\nc\nc\nc\n' -c
+run uniq 'a\na\nb\n'          -d
+run uniq 'a\na\nb\n'          -u
+run uniq 'a\na\nb\n'          -d -u
+run uniq 'a\na\nb\nb\nb\n'    -d -c
+run uniq 'a\nA\na\n'          -i
+run uniq 'x a\nx a\ny b\n'    -f1
+run uniq 'xa\nxb\nxa\n'       -s1
+run uniq 'x aq\nx bq\n'       -f1 -s1
+run uniq '\n\n\na\n'          -c
+run uniq 'x\ty\nx\ty\nz\n'    -f1
+run uniq 'a\na'               -c
+run uniq 'a\na'
+run uniq ''
+run uniq 'only'
+run uniq 'a\200\nb\n'
+run uniq 'z\n\n\n\n\n\n\n\nz\n' -c
+run uniq 'a\nb\nc\nc\n'       -c -d
+run uniq ' a\n  a\n'          -c -f0
+
+# ------------------------------------------------------------ 65C02 run ----
+G="$W/golden"
+python3 -I -B "$ROOT/scripts/bench-userland-cycles.py" --tools tr,cut,uniq \
+    --base "$BASE" --golden-dir "$G" >"$W/bench.log" 2>&1 ||
+    { echo "FAIL: bench-userland-cycles.py"; cat "$W/bench.log"; exit 1; }
+grep -q 'tr .*output=same' "$W/bench.log" || { echo "FAIL: tr bench stream"; fail=1; }
+grep -q 'cut .*output=same' "$W/bench.log" || { echo "FAIL: cut bench stream"; fail=1; }
+grep -q 'uniq .*output=same' "$W/bench.log" || { echo "FAIL: uniq bench stream"; fail=1; }
+LC_ALL=C tr a-z A-Z <"$G/tr-in" >"$W/ref.out"; cmp -s "$W/ref.out" "$G/tr-new.out" || { echo "FAIL: tr 65C02 vs oracle"; fail=1; }
+LC_ALL=C cut -d: -f2 <"$G/cut-in" >"$W/ref.out"; cmp -s "$W/ref.out" "$G/cut-new.out" || { echo "FAIL: cut 65C02 vs oracle"; fail=1; }
+LC_ALL=C uniq -c <"$G/uniq-in" >"$W/ref.out"; cmp -s "$W/ref.out" "$G/uniq-new.out" || { echo "FAIL: uniq 65C02 vs oracle"; fail=1; }
+checks=$((checks + 6))
+
+[ "$fail" = 0 ] && echo "test-a21757-equivalence: PASS ($checks checks)" || echo "test-a21757-equivalence: FAIL"
+exit "$fail"

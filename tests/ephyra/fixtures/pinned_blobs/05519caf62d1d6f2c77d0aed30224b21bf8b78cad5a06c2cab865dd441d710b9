@@ -1,0 +1,85 @@
+/* A2-1677 matched A/B benchmark: reactive baseline vs proactive
+ * bus-snooped speculation, 4 traces. Baseline cycles = demands *
+ * reactive_cost(64). Proactive = reactive_cycles + speculation +
+ * commit. Net = baseline - proactive. Deterministic (fixed seeds). */
+#include "../wpu_coh.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+static uint8_t *mem;
+static uint32_t fnv_seed=2166136261u;
+static uint8_t rndb(void){ fnv_seed=(fnv_seed*16777619u)^(fnv_seed>>13); return (uint8_t)(fnv_seed>>8); }
+static void fill_main(wpu_coh_t *s,uint16_t addr,unsigned len){
+    uint8_t r,b,lc; uint32_t p; coh_translate(s,addr,0,&r,&b,&lc,&p);
+    for(unsigned i=0;i<len;i++) s->mem[p+i]=rndb();
+}
+static void row(const char *name,wpu_coh_t *s,uint32_t demands){
+    uint32_t base=demands*coh_reactive_cost(64);
+    int64_t pro=(int64_t)s->stats.reactive_cycles+s->stats.speculation_cycles+s->stats.commit_cycles;
+    uint32_t tot=s->stats.hits+s->stats.misses;
+    printf("%-28s demands=%u hits=%u hit%%=%.1f aborts(w/b/e/d)=%u/%u/%u/%u false=%u baseline=%u proactive=%lld net=%lld (%.1f%%) hints=%u supp_conf=%u supp_thr=%u spec_cyc=%u react_cyc=%u\n",
+        name,demands,s->stats.hits,demands?100.0*s->stats.hits/demands:0,
+        s->stats.aborts_write,s->stats.aborts_bank,s->stats.aborts_epoch,s->stats.aborts_disabled,
+        s->stats.false_commits,base,(long long)pro,(long long)((int64_t)base-pro),
+        base?100.0*(double)((int64_t)base-pro)/base:0,s->stats.hints_emitted,s->stats.hints_suppressed_conf,s->stats.hints_suppressed_throttle,s->stats.speculation_cycles,s->stats.reactive_cycles);
+    (void)tot;
+}
+int main(void){
+    mem=malloc(coh_mem_size()); memset(mem,0,coh_mem_size());
+    coh_digest_t out;
+    /* (a) sequential read-only scan */
+    { wpu_coh_t s; coh_init(&s,mem,coh_mem_size()); fnv_seed=12345;
+      for(int i=0;i<64;i++) fill_main(&s,(uint16_t)(0x2000+i*64),64);
+      uint32_t d=0;
+      for(int blk=0;blk<64;blk++){
+          uint16_t a=(uint16_t)(0x2000+blk*64);
+          coh_observe_read(&s,a);
+          coh_pump(&s,8); coh_demand(&s,a,64,&out); d++;
+          /* put spec for next too via observe training already; explicit next */
+          if(blk+1<64){ coh_speculate(&s,(uint16_t)(a+64),64); coh_pump(&s,8); }
+      }
+      row("a-sequential-scan",&s,d);
+    }
+    /* (b) interleaved write-invalidate race */
+    { wpu_coh_t s; coh_init(&s,mem,coh_mem_size()); fnv_seed=999;
+      uint32_t d=0;
+      for(int it=0;it<64;it++){
+          uint16_t a=0x3000; fill_main(&s,a,64);
+          coh_observe_read(&s,a); coh_speculate(&s,a,64);
+          if(it%2==0){ uint8_t w[64]; for(int i=0;i<64;i++)w[i]=rndb(); coh_observe_write(&s,a,w,64); }
+          coh_pump(&s,8); coh_demand(&s,a,64,&out); d++;
+      }
+      row("b-write-invalidate-race",&s,d);
+    }
+    /* (c) RamWorks multi-bank switch */
+    { wpu_coh_t s; coh_init(&s,mem,coh_mem_size()); fnv_seed=4242;
+      uint32_t d=0;
+      for(int bank=0;bank<8;bank++){
+          coh_banksel(&s,(uint8_t)bank);
+          uint16_t a=0x5000; fill_main(&s,a,64); /* translates to RW bank window */
+          coh_observe_read(&s,a); coh_speculate(&s,a,64); coh_pump(&s,8);
+          coh_demand(&s,a,64,&out); d++;
+          /* demand same addr after switch away+back in same iter */
+          coh_banksel(&s,(uint8_t)((bank+1)%8)); coh_demand(&s,a,64,&out); d++;
+          coh_banksel(&s,(uint8_t)bank); coh_demand(&s,a,64,&out); d++;
+      }
+      row("c-ramworks-bank-switch",&s,d);
+    }
+    /* (d) adversarial thrashing */
+    { wpu_coh_t s; coh_init(&s,mem,coh_mem_size()); fnv_seed=777;
+      uint32_t d=0;
+      for(int it=0;it<256;it++){
+          uint16_t a=(it%2)?0x2000:0x2100;
+          fill_main(&s,a,64);
+          coh_observe_read(&s,a);
+          coh_speculate(&s,a,64);
+          uint8_t w[64]; for(int i=0;i<64;i++)w[i]=rndb();
+          coh_observe_write(&s,a,w,64);
+          coh_pump(&s,8);
+          coh_demand(&s,a,64,&out); d++;
+      }
+      row("d-adversarial-thrash",&s,d);
+      printf("  thrash conf=%u throttle_cd=%u mispredicts=%u\n",s.stride_conf,s.throttle_cooldown,s.stats.mispredicts);
+    }
+    free(mem); return 0;
+}

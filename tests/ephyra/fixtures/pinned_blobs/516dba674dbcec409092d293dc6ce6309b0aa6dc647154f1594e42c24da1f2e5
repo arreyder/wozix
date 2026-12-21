@@ -1,0 +1,51 @@
+# A2-1749: a >3 KiB msh script.  A2-1744's smoke died here: the
+# shell slurped the whole file through a grow-as-you-read buffer
+# and ran its ~10 KB heap out before printing anything.  Run as
+# `msh /root/a21749-big.msh` on booted Wozix.
+echo L000-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L001-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L002-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L003-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L004-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L005-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L006-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L007-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L008-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L009-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L010-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L011-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L012-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L013-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L014-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L015-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L016-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L017-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L018-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L019-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L020-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L021-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L022-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L023-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L024-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L025-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L026-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L027-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L028-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L029-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L030-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L031-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L032-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L033-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L034-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+echo L035-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP >> /root/a21749-big.out
+if true; then
+echo IF-OK >> /root/a21749-big.out
+else
+echo IF-BAD >> /root/a21749-big.out
+fi
+for j in a b; do
+echo FOR-$j >> /root/a21749-big.out
+done
+echo A21749-END >> /root/a21749-big.out
+test -s /root/a21749-big.out
+echo A21749-BIGRC=$? >> /root/a21749-big.out

@@ -1,0 +1,4 @@
+# A2-1760 smoke, stage 2: the end-of-boot marker and a clean reboot.
+echo A21760-DONE > /root/a21760-check.out
+echo A21760-DONE
+bye
