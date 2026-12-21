@@ -59,7 +59,7 @@ def main():
 
     cmd = [SIM, boot, SPROM, card, '--mockingboard', '--max', '300000000',
            '--on', 'a2e0$', r'service getty stop; ptycontract\r',
-           '--on', 'TYPE>', r'abc\r', '--until', 'PTYCONTRACT']
+           '--on', 'TYPE>', r'abc\r', '--until', ' END']
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=300)
     except subprocess.TimeoutExpired:
