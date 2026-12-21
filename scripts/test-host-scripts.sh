@@ -815,6 +815,8 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     else
         echo "host-scripts: ln/readlink cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally)"
     fi
+    echo "== host-scripts: shipped pagers less/more/cat option + edge cases (A2-3141) =="
+    python3 -I -B "$REPO_ROOT/scripts/test-a2-3141-cmd-opt.py"
 }
 
 job_tnfs() {

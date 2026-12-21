@@ -1,0 +1,30 @@
+From 4cdcfa7c911ee202f69ebce3bfe457fcdc5a01ba Mon Sep 17 00:00:00 2001
+From: agent-5 <agent-5@wozix.invalid>
+Date: Mon, 21 Dec 2026 14:59:50 -0600
+Subject: [PATCH] cat: branch after open-error diagnostic (A2-3146)
+
+The A2-1969 EISDIR patch (0039) inserted :isdir between :openerr
+and :nextarg, so every OPEN failure fell through and printed a
+second, bogus 'cat: NAME: Is a directory' line after the real
+'cat: cannot open NAME' diagnostic. Branch to :nextarg after
+:openerr sets ERRFLAG, matching the pre-0039 control flow.
+---
+ src/bin/cat.s | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/bin/cat.s b/src/bin/cat.s
+index 9e521d4..9fde0a0 100644
+--- a/src/bin/cat.s
++++ b/src/bin/cat.s
+@@ -215,6 +215,8 @@ START       jsr   INITPARMS
+             jsr   PUTC
+             lda   #1
+             sta   ERRFLAG
++            jmp   :nextarg                ;A2-3146: an OPEN failure is not EISDIR --
++                                          ;do not fall through into :isdir
+ 
+ *-- A2-1969: the EISDIR refusal shares the openerr shape --
+ *-- prefix, the argument, suffix, CR, ERRFLAG -- with its own
+-- 
+2.53.0
+
