@@ -817,6 +817,9 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     # a missing card or missing worktree build output fail closed (rc 2), never
     # a cardless PASS.
     python3 -I -B "$REPO_ROOT/scripts/test-a2-3103-cmd-sim.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
+    echo "== host-scripts: shipped 65C02 whoami/id/uname/hostname option sim suite (A2-3131) =="
+    # Explicit --card fails closed (rc 2) if the card/build outputs are missing.
+    python3 -I -B "$REPO_ROOT/scripts/test-a2-3131-cmd-opt.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
     # Drop-in host/cmd-opt suites (scripts/host-tests.d/*.py, *.sh), stdin-isolated via mapfile + </dev/null.
     bash "$REPO_ROOT/scripts/run-host-dropins.sh" "$REPO_ROOT/scripts/host-tests.d" all
     echo "== host-scripts: shipped 65C02 ln/readlink cmdsim suite (A2-3201) =="
