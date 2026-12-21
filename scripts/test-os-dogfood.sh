@@ -38,8 +38,15 @@ export PYTHONDONTWRITEBYTECODE=1
 
 OUT="${A21928_OUT:-$ROOT/build/os-dogfood}"
 IMG="${A21928_CARD:-}"
-FRAMES="${A21928_FRAMES:-120000}"
-SECS="${A21928_SECS:-2100}"
+# A2-2803: the key stream schedules A2_KEY_DELAY (5400) + 125400 frames
+# of {w:N} waits + A2_POST_FRAMES (4000) = 134800 frames (~2247 s) before
+# any key-typing time.  The old 120000-frame / 2100-s defaults stopped MAME
+# at 126000 frames, right after `top` was typed, so more/top/ed/evi/ctrlc
+# never wrote their proof files (less had already written its).  Match the
+# A2-1969/A2-1971 qualified budget: 150000 frames (2500 s) with a 2700-s
+# -seconds_to_run cap so the harness exits complete with ~230 s margin.
+FRAMES="${A21928_FRAMES:-150000}"
+SECS="${A21928_SECS:-2700}"
 CONTAINER="${A21928_CONTAINER:-a2-1928-dogfood}"
 STRICT=0
 NO_RUN=0
@@ -258,6 +265,9 @@ if [ -z "$CHECK_ONLY" ]; then
     say "  emu-run rc=$rc -> $OUT/boot/run/result.json"
     check $rc "MAME boot completed"
     ((rc == 0)) || exit "$rc"
+    complete=$(python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("complete") is True else "false")' "$OUT/boot/run/result.json" 2>/dev/null || echo missing)
+    check "$([ "$complete" = true ] && echo 0 || echo 1)" "MAME boot complete (result.json complete=$complete)"
+    [ "$complete" = true ] || exit 1
     extract "$OUT/boot/run" "$OUT/extract" "$A2M" || exit 1
 else
     MAME_RUNS=0
