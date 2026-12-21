@@ -286,3 +286,67 @@ Reproduce:
   SmartPort reads = VFS block reads + floor(size/512).
 * `pdos_test` (`check_xfer_direct`): the same rules, plus a short request
   that leaves the tail of `XFER_BUF` untouched.
+
+## 7. A2-2932: 1 KB loader chunks (§5 item 4)
+
+**The buffer.** The direct kernel never runs ProDOS: `$BF00` is `dv_mli`
+into the VFS bank, and `pdos.c` OPEN ignores the io_buffer argument. The
+loader still allocates a 1 KB, page-aligned io_buffer (`PRC_ALLC_IBF`, at
+`$A800 + 4 × (id − 1)`) for the whole load. Nothing writes to it, it is not
+in the OFT, and it can never be parked. The loader now READs 1 KB per call
+into that buffer and BankCopies from it. `XFER_BUF` and `PMLI_XFR_SIZE` are
+unchanged.
+
+* **Kernel (patch `0052`).** Every `:more` asks for exactly 1024 B into the
+  io_buffer (`PRC_IOBUF_ID` → `PRC_IBF_HI_A`). READ stops at EOF, and
+  `TRANS` drives the copy and `PRC_REMAIN`. `PRC_PCK_CHUNK` is no longer on
+  this path. Flat free space: 529 B (floor 512).
+* **VFS (`b59tb.s`).** The direct path now serves a loader READ when all of
+  these hold:
+  * the destination `xbuf + xdone` is page-aligned;
+  * the read starts at the zone's first block (`inblk` 0);
+  * at least 1 KB is still requested;
+  * the zone is not cached.
+
+  It then reads both blocks of the zone into that destination. `pdos.c`
+  takes the zone in one piece, and the firmware writes only inside the
+  requested buffer (the A2-2134 rule).
+  * The page byte is in `.bss`, so the loaded bank image never changes
+    (`check-direct-boot`).
+  * `opnd` takes the source address in X:A.
+  * Bank 59 free below the fixed page: 51 B minix, 36 B workstation (floor 16).
+  * No C change: a C cap on `n` in `do_read` cost about 133 B under LTO.
+* **Latent bug fixed (found by the fill test).** The switch path of
+  `KRN_EXIT` (`entry.s :lcselx`) picks the incoming process's LC bank from
+  that process's own `$FF`. Syscall entry `stz`s it, but nothing initialized
+  it for a new process. With an aux fill that has bit 7 set, a process that
+  was dispatched through the switch path before its first syscall ran with
+  `$C083`. Its first KSEG-dispatched syscall then executed bank-2 bytes at
+  `$D006`. `mshwrap`'s `execve` got `ERR_INVAL` from `PRC_FDA_CHECK`, and
+  /etc/rc never ran. The faster load only changed which path dispatched
+  rc's shell first. `PRC_STMP_BANK` now `stz`s the child's `$FF` while the
+  child's ZP is mapped.
+
+**Result (HOST sim.c, workstation card, base `b7748f89` vs head):**
+
+| | base | head |
+|---|---:|---:|
+| cold load, c/B (pp − pz) | 52.38 | **37.94** (−14.44) |
+| VFS READs per 27,013 B | 53 | 26 |
+| pp cold spawn | 3,022,718 | 2,595,361 |
+| pz cold spawn | 1,607,718 | 1,570,361 |
+| `ls /` cold | 5,745,214 | 5,281,686 |
+| `ls -1 /bin` cold | 13,349,029 | 12,764,875 |
+| warm pp (mean of 2nd–4th) | 380,584 | 379,869 |
+
+Re-profile (`a22118-exec-acct.py`):
+
+* `COPYOUT_ENTRY` is still about 13.9 c/B (the one real copy).
+* The per-READ structure (2c, 2c′, 4, 4a) fell from about 21 c/B to 11.4 c/B.
+* `vfs_irq_gap` fell from 4.33 to 3.12 c/B.
+
+Invariants as `test-a22134` and `test-a22118-fsctr` now state them:
+
+* chunks = VFS READs = ceil(size / 1024);
+* SmartPort reads = VFS block reads + 2 × ceil(size / 1024), so every zone
+  goes straight in, the last one included.

@@ -133,6 +133,23 @@ def klocal(after, text):
 
 
 TRY = need(KL, 'LZ_TRY_WARM')
+
+
+def ld_chunk_pc():
+    """One loader chunk: A2-2932's 1 KB READ setup in PRC_LD_FL_IMG, or
+    PRC_PCK_CHUNK on a tree before it (512 B through XFER_BUF)."""
+    base = need(KL, 'PRC_LD_FL_IMG')
+    for l in open(KLIST, errors='replace'):
+        f = l.split('|')
+        if len(f) >= 8 and '1 KB a READ (A2-2932)' in f[7]:
+            m = re.match(r'\s*[0-9A-F]{2}/([0-9A-F]{4}) :', f[6])
+            if m and int(m.group(1), 16) >= base:
+                return int(m.group(1), 16), 1024
+    return need(KL, 'PRC_PCK_CHUNK'), 512
+
+
+# LD_CHUNK_BYTES: what one loader READ asks for on this tree
+LDCHUNK, LD_CHUNK_BYTES = ld_chunk_pc()
 COUNTERS = [
     ('vfs_call', 'v', need(B59D, 'bank59_entry'), '@BF10'),
     ('vfs_rdblk', 'v', need(B59D, 'b59_read_blk512'), ''),
@@ -143,7 +160,7 @@ COUNTERS = [
     ('vfs_copyout', 'v', need(B59D, 'pd_cout'), ''),
     ('bankcopy', 'k', need(KL, 'BankCopy'), ''),
     ('vfs_hook', 'k', need(KL, 'VFS_HOOK'), ''),
-    ('ld_chunk', 'k', need(KL, 'PRC_PCK_CHUNK'), ''),
+    ('ld_chunk', 'k', LDCHUNK, ''),
     ('alloc_bank', 'k', need(KL, 'PRC_ALLC_BANK'), ''),
     ('sch_switch', 'k', need(KL, 'SCH_SWITCH'), ''),
     ('lz_try', 'k', TRY, ''),

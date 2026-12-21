@@ -108,14 +108,17 @@ z = boot(':')                     # the builtin: no spawn
 c = a['cnt']
 d = {k: c.get(k, 0) - z['cnt'].get(k, 0) for k in c}
 reads = a['hist'].get('vfs_call', {}).get(0xCA, 0) - z['hist'].get('vfs_call', {}).get(0xCA, 0)
-want = math.ceil(big / 512)
-check(d['ld_chunk'] == want, 'loader chunks == ceil(size/512) = %d' % want, d['ld_chunk'])
+CH = acct.LD_CHUNK_BYTES          # A2-2932: 1 KB chunks into the io_buffer
+want = math.ceil(big / CH)
+check(d['ld_chunk'] == want, 'loader chunks == ceil(size/%d) = %d' % (CH, want), d['ld_chunk'])
 check(reads == want, 'VFS READ calls == chunks', reads)
 if 'zone_src' in d:
     # A2-2134: the loader's uncached full blocks go straight into XFER_BUF,
     # not through b59_read_blk512 and the cache; the short last one does not
-    check(d['spr'] == d['vfs_rdblk'] + big // 512, 'SmartPort reads == VFS block reads + %d blocks '
-          'straight into XFER_BUF (%d)' % (big // 512, d['spr']), d['vfs_rdblk'])
+    # A2-2932: with 1 KB READs, both blocks of every zone, the last too
+    direct = big // 512 if CH == 512 else 2 * math.ceil(big / 1024)
+    check(d['spr'] == d['vfs_rdblk'] + direct, 'SmartPort reads == VFS block reads + %d blocks '
+          'straight into the loader buffer (%d)' % (direct, d['spr']), d['vfs_rdblk'])
 else:
     check(d['spr'] == d['vfs_rdblk'], 'SmartPort reads == VFS block reads (%d)' % d['spr'], d['vfs_rdblk'])
 check(d['vfs_rdblk'] == 2 * d['cache_miss'], 'VFS block reads == 2 x cache misses (1 KB zones)',

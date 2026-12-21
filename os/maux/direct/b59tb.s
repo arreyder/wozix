@@ -1,17 +1,20 @@
-; b59tb.s -- A2-2134: the kernel loader's read of an uncached block goes
-; straight into its PMLI_XFER_BUF, for the VFS bank of the direct kernel
+; b59tb.s -- A2-2134/A2-2932: the kernel loader's read of an uncached zone
+; goes straight into its io_buffer, for the VFS bank of the direct kernel
 ; (llvm-mos GNU syntax: the C of this took 330+ bytes, the bank had ~250).
 ;
 ; const uint8_t *pd_zone_src(uint32_t z, uint16_t inblk)  -- pdos.h, pdos.c
 ;   z A:X:rc2:rc3, inblk rc4:rc5; result rc2:rc3 (llvm-mos ABI, b59asm.s).
 ;   Tail-calls mx_cache_get(&pd.fs, z) unless the READ being served
 ;   (pdos.c file/xbuf/xreq/xdone) is the kernel loader's: a loader fd
-;   (PD_F_EXEC), buffer KB_XFER, exactly 512 bytes, nothing moved yet, inblk
-;   block-aligned, and zone z not in the zone cache (a cached zone may be
-;   dirty, newer than the volume). Then it reads volume block
-;   z * 2 + inblk / 512 into KB_XFER and returns PD_IN_XFER - inblk (so
-;   pdos.c's src + inblk is PD_IN_XFER, which pd_cout skips), or NULL on a
-;   driver error.
+;   (PD_F_EXEC), a page-aligned destination xbuf + xdone (A2-2932: the
+;   loader asks for 1 KB into its 1 KB io_buffer; a zone already moved is
+;   fine), the zone's first block (inblk 0) with at least 1 KB still
+;   requested (pdos.c then takes the zone in one piece, up to EOF), and zone
+;   z not in the zone cache (a cached zone may be dirty, newer than the
+;   volume). Then it reads volume blocks z * 2 and z * 2 + 1 into xbuf +
+;   xdone and returns PD_IN_XFER (so pdos.c's src + inblk is PD_IN_XFER,
+;   which pd_cout skips), or NULL on a driver error. The firmware writes
+;   only inside the buffer the READ asked for.
 ;   The SmartPort upcall (P1_MAINCALL X=4, vfsp1_asm.s up_sp_read) normally
 ;   reads into the Main bounce buffer SP_BOUNCE ($0800), from where the VFS
 ;   bank copies the block into its cache and then out to the caller. Here
@@ -46,12 +49,12 @@
         .set PD_F_EXEC, 4
 
         .section .rodata.pd_zone_src,"a",@progbits
-        .balign 2               ; tb_hi and tb_hi + 1 share a page
-tb_hi:  .byte   KB_XFERHI       ; the loader's XFER_BUF page (from the link)
-        .byte   SP_BOUNCE >> 8  ; the bounce buffer's
+tb_08:  .byte   SP_BOUNCE >> 8  ; the bounce buffer's page, put back after
 
         .section .bss.pd_zone_src,"aw",@nobits
 tb_z:   .zero   4
+tb_hi:  .zero   1               ; this read's destination page (set per call;
+                                ; bss, so the bank's loaded image never moves)
 
         .section .text.pd_zone_src,"ax",@progbits
         .globl  pd_zone_src
@@ -69,30 +72,26 @@ cache:  lda     ZR2             ; mx_cache_get(&pd.fs, z): z A:X:rc4:rc5
 pd_zone_src:
         sta     tb_z
         stx     tb_z+1
-        lda     xdone           ; nothing moved yet in this READ
-        ora     xdone+1
+        lda     xbuf            ; destination xbuf + xdone page-aligned
+        ora     xdone           ; (xdone moves in whole zones here)
         bne     cache
-        lda     xbuf            ; into the loader's XFER_BUF (page-aligned)
+        lda     ZR4             ; inblk 0: the zone's first block
+        ora     ZR5
         bne     cache
-        lda     xbuf+1
-        cmp     #KB_XFERHI
-        bne     cache
-        lda     xreq+1          ; exactly 512 bytes: the firmware writes a
-        cmp     #2              ; whole block, and a READ may touch only the
-        bne     cache           ; bytes it transfers (the kernel keeps live
-        lda     xreq            ; state in XFER_BUF past a short chunk: a
-        bne     cache           ; 512-byte write there broke /etc/rc, A2-2134)
-        lda     ZR4             ; inblk block-aligned: low 9 bits 0
-        bne     cache
-        lda     ZR5
-        lsr     a
-        bcs     cache
-        sta     ZR8             ; the block within the zone (bit 9 of pos)
+        lda     xreq+1          ; (xreq - xdone) >> 8, xdone's low byte 0:
+        sec                     ; the whole zone, 1 KB, still to move. The
+        sbc     xdone+1         ; firmware writes whole blocks, and a READ
+        cmp     #4              ; may touch only the bytes it moves (the
+        bcc     cache           ; kernel keeps live state in XFER_BUF past
+        lda     xbuf+1          ; a short chunk: a 512-byte write there
+        clc                     ; broke /etc/rc, A2-2134)
+        adc     xdone+1
+        sta     tb_hi
         ldy     #8              ; a loader fd
         lda     (file),y
         and     #PD_F_EXEC
         beq     cache
-        lda     ZR3             ; block = z * 2 + bit: 24 bits only
+        lda     ZR3             ; block = z * 2 + 1: 24 bits only
         bne     cache
         stz     tb_z+3
         lda     ZR2
@@ -120,53 +119,44 @@ pd_zone_src:
         sta     ZR7
         dex
         bne     2b
+        asl     tb_z            ; the zone's first block z * 2, in tb_z
+        rol     tb_z+1
+        rol     tb_z+2
+1:      lda     #<tb_hi
+        ldx     #>tb_hi
+        jsr     opnd
         lda     tb_z
-        asl     a
-        ora     ZR8
         sta     ZR8
         lda     tb_z+1
-        rol     a
         sta     ZR9
         lda     tb_z+2
-        rol     a
         sta     ZR10
-        lda     #2              ; the result's high byte: 2 - (inblk >> 8)
-        sec
-        sbc     ZR5
-        pha
-        lda     ZR8             ; the block, across the operand copy
-        pha
-        lda     ZR9
-        pha
-        lda     ZR10
-        pha
-        lda     #<tb_hi
-        jsr     opnd
-        pla
-        sta     ZR10
-        pla
-        sta     ZR9
-        pla
-        sta     ZR8
         ldx     #P1X_SPREAD
-        jsr     P1_MAINCALL     ; firmware -> XFER_BUF; C = driver error
+        jsr     P1_MAINCALL     ; firmware -> the buffer; C = driver error
         php
-        lda     #<(tb_hi + 1)
+        lda     #<tb_08
+        ldx     #>tb_08
         jsr     opnd
         plp
-        pla                     ; PD_IN_XFER - inblk = $0201 - inblk:
-        sta     ZR3             ; $0201 or $0001
+        bcs     7f
+        inc     tb_z            ; the zone's 2nd block (z * 2 is even),
+        inc     tb_hi           ; 512 bytes on; done when tb_z is even
+        inc     tb_hi
+        lda     tb_z
+        lsr     a
+        bcs     1b
+        lda     #2              ; PD_IN_XFER - inblk = $0201
+        sta     ZR3
         lda     #1
         sta     ZR2
-        bcc     5f
-        stz     ZR2             ; NULL: a driver error
+        rts
+7:      stz     ZR2             ; NULL: a driver error
         stz     ZR3
-5:      rts
+        rts
 
-; b59_copy_out(guest = UP_BUFHI, src = the tb_hi byte at A, 1)
+; b59_copy_out(guest = UP_BUFHI, src = the byte at X:A, 1)
 opnd:   sta     ZR4
-        lda     #>tb_hi
-        sta     ZR5
+        stx     ZR5
         lda     #1
         sta     ZR6
         stz     ZR7
