@@ -14,26 +14,32 @@ and -- quirks, -h/--help, missing-file diagnostics, stdin '-' and both-dash,
 LF/CR/CRLF/high-bit/mixed decode, blank and unterminated lines, pipes and
 redirection, 255-byte join line split, 4096/6000-byte comm records, join -o
 field selection/order/duplicates/-e, -a/-v, comm -123 combinations and 700-line
-streams.  cut/paste cover -b/-c/-f lists, ranges, delimiters/escaping, -s,
--n, --fields/--delimiters/--only-delimited, stdin/dash/pipes, low/high-bit
-and CRLF inputs, 1025..20000-byte truncation/OOM boundaries, argument/usage
-errors and guest exit codes.
+streams.  cut/paste cover -b/-c/-f lists, ranges, single/multi-byte
+delimiters/escaping, -s, -n, --fields/--delimiters/--only-delimited, stdin/
+dash/pipes, low/high-bit and CRLF inputs, 1025..20000-byte line-cap
+boundaries, argument/usage errors and guest exit codes.
 
 Provenance: the four binaries are extracted from the staged workstation HDV
 via build/tools/a2minix, checked against pinned sizes/sha256 sums and, when
-present, cross-checked against the local build outputs.  Missing
-card/emulator/toolchain is a setup failure (rc 2), never a silent pass.  A
-card-less checkout runs only tracked structural/wiring invariants and reports
-that the binary sim stage needs the staged card.
+present, cross-checked against the local build outputs.  join/comm are the
+native maux tools; cut/paste are the A2-3092 sbase-promoted ports
+(build/bin/ports/{cut,paste}.bin).  Missing card/emulator/toolchain is a
+setup failure (rc 2), never a silent pass.  A card-less checkout runs only
+tracked structural/wiring invariants and reports that the binary sim stage
+needs the staged card.  The pinned sizes/sha256 values in EXPECTED are
+refreshed only by rebuilding the card at the exact candidate tree, extracting
+/bin/{join,comm,paste,cut}, and matching them against the local build outputs;
+any unexplained drift must fail setup (rc 2) rather than silently pass.
 
 Pinned known gaps (XFAIL), each asserting exact shipped bytes:
-- CRLF input is decoded per byte (CR -> LF, then LF stays LF), so cut/paste
-  emit two line endings for one CRLF line.
-- cut consumes `--` as a file operand instead of ending options, and stops
-  option parsing at the first operand (no GNU permutation).
-- cut and paste line buffers grow to 16 KiB but the following realloc fails
-  on the guest heap (out of memory) before the 32 KiB line-too-long guard.
-- paste silently caps a cyclic delimiter list at 128 bytes.
+- sbase cut/paste reject -h/--help with usage on stderr (rc 1), lack GNU
+  long options (--fields/--delimiter/--only-delimited/--delimiters), and
+  stop option parsing at the first operand (no GNU permutation).
+- paste with no file operands prints usage instead of reading stdin.
+- paste rejects unknown/trailing delimiter escape sequences instead of
+  treating them literally.
+- cut/paste enforce a 4 KiB per-line cap ('line too long'), rejecting longer
+  records instead of accepting 8000/16000/20000-byte lines.
 - paste opens every input up front and fails on the sixth input at the guest
   8-fd process limit.
 - join's shipped default-output >2-field loop and unpaired -o/-e hang are
@@ -65,14 +71,14 @@ CARD_CANDIDATES = (
 EXPECTED = {
     "join": (3764, "d79dd115f7eaea8b805bc7b52950879a080a463f90b13c13eea99b32a8aa6b0a"),
     "comm": (11576, "ac1586502fd5143f8504afe94f6b7c4346ee2efdb7aa3272e983e6133cb41302"),
-    "paste": (18172, "3411a37d23f97c56e2d86000d93f29b99fcef935244930e409266d10e8f1a59f"),
-    "cut": (22076, "6828dab1742b615c1389e80259d97e3903181b06b00de192902e3352a67f4c54"),
+    "paste": (20001, "e5d4888ad08796b9a15df20e62fde76bb4f72c18242ecce4276ba0eb9a0209ba"),
+    "cut": (24065, "5ff6590a0442a61ab12a66d12b915141f793a3a84acdbdc27694f851333c8ec1"),
 }
 BUILD_PATHS = {
     "join": ROOT / "third_party" / "src" / "maux-patched" / "build" / "join.bin",
     "comm": ROOT / "build" / "bin" / "maux-llvm" / "comm.bin",
-    "paste": ROOT / "build" / "bin" / "maux-llvm" / "paste.bin",
-    "cut": ROOT / "build" / "bin" / "maux-llvm" / "cut.bin",
+    "paste": ROOT / "build" / "bin" / "ports" / "paste.bin",
+    "cut": ROOT / "build" / "bin" / "ports" / "cut.bin",
 }
 
 
@@ -110,6 +116,23 @@ def dec_in(raw):
     for b in raw:
         c = b & 0x7f
         out.append(0x0a if c == 0x0d else c)
+    return bytes(out)
+
+
+def dec_cp(raw):
+    """A2-3092 sbase cut/paste decode: bit 7 masked, CR -> LF, CRLF -> LF."""
+    out = bytearray()
+    prev_cr = False
+    for b in raw:
+        c = b & 0x7f
+        if prev_cr:
+            prev_cr = False
+            if c == 0x0a:
+                continue
+        if c == 0x0d:
+            c = 0x0a
+            prev_cr = True
+        out.append(c)
     return bytes(out)
 
 
@@ -176,7 +199,7 @@ def cut_fields_expected(logical, ranges, delim, sflag=False):
 
 
 def paste_expected(datas, serial=False, delims=b"\t"):
-    decoded = [dec_in(d) for d in datas]
+    decoded = [dec_cp(d) for d in datas]
     out = bytearray()
     if serial:
         for data in decoded:
@@ -220,6 +243,7 @@ def fixture_data():
         "spaces": b"  a   b  \n\t c \t\n",
         "tabs": b"a\tb\tc\nd\te\tf\n",
         "cols": b"a:b:c\nd:e:f\ng:h:i\n",
+        "colon2": b"a::b::c\nd::e::f\n",
         "cols_hi": hcr(["a:b:c", "d:e:f"]),
         "cols_trail": b"a:b:\n:only\nplain\n\nd:e:f:g\n",
         "abc": b"abc abc\n",
@@ -261,17 +285,13 @@ FIXTURES = fixture_data()
 
 
 CUT_USAGE = enc(
-    "usage: cut -b list [-n] [file ...]\n"
-    "       cut -c list [file ...]\n"
-    "       cut -f list [-d delim] [-s] [file ...]\n"
+    "usage: /bin/cut -b list [-n] [file ...]\n"
+    "       /bin/cut -c list [file ...]\n"
+    "       /bin/cut -f list [-d delim] [-s] [file ...]\n"
 )
 
 
-PASTE_USAGE = enc(
-    "usage: paste [-s] [-d list] file ...\n"
-    "  -s  paste one file at a time instead of in parallel\n"
-    "  -d  cyclic list of delimiters (default tab)\n"
-)
+PASTE_USAGE = enc("usage: /bin/paste [-s] [-d list] file ...\n")
 
 
 class Case:
@@ -1136,80 +1156,85 @@ def build_cut_cases():
     def add(name, cmd, **kw):
         c.append(Case(name, cmd, **kw))
 
-    hi = dec_in(FIXTURES["hi"])
-    lf = dec_in(FIXTURES["lf"])
-    crlf = dec_in(FIXTURES["crlf"])
-    empty = dec_in(FIXTURES["empty"])
-    nonl = dec_in(FIXTURES["nonl"])
-    blank = dec_in(FIXTURES["blank"])
-    cols = dec_in(FIXTURES["cols"])
-    cols_hi = dec_in(FIXTURES["cols_hi"])
-    cols_trail = dec_in(FIXTURES["cols_trail"])
-    tabs = dec_in(FIXTURES["tabs"])
-    abc = dec_in(FIXTURES["abc"])
-    binl = dec_in(FIXTURES["bin"])
-    ll1025 = dec_in(FIXTURES["longline1025"])
-    l1025 = dec_in(FIXTURES["long1025"])
-    l4096 = dec_in(FIXTURES["long4096"])
-    l4096c = dec_in(FIXTURES["long4096c"])
-    l8000 = dec_in(FIXTURES["long8000"])
-    l20000 = dec_in(FIXTURES["long20000"])
-    l600 = dec_in(FIXTURES["long600"])
+    hi = dec_cp(FIXTURES["hi"])
+    lf = dec_cp(FIXTURES["lf"])
+    crlf = dec_cp(FIXTURES["crlf"])
+    empty = dec_cp(FIXTURES["empty"])
+    nonl = dec_cp(FIXTURES["nonl"])
+    blank = dec_cp(FIXTURES["blank"])
+    cols = dec_cp(FIXTURES["cols"])
+    colon2 = dec_cp(FIXTURES["colon2"])
+    cols_hi = dec_cp(FIXTURES["cols_hi"])
+    cols_trail = dec_cp(FIXTURES["cols_trail"])
+    tabs = dec_cp(FIXTURES["tabs"])
+    abc = dec_cp(FIXTURES["abc"])
+    binl = dec_cp(FIXTURES["bin"])
+    ll1025 = dec_cp(FIXTURES["longline1025"])
+    l1025 = dec_cp(FIXTURES["long1025"])
+    l4096 = dec_cp(FIXTURES["long4096"])
+    l4096c = dec_cp(FIXTURES["long4096c"])
+    l8000 = dec_cp(FIXTURES["long8000"])
+    l20000 = dec_cp(FIXTURES["long20000"])
+    l600 = dec_cp(FIXTURES["long600"])
 
-    add("cut_help", "/bin/cut -h", out=CUT_USAGE)
-    add("cut_help_long", "/bin/cut --help", out=CUT_USAGE)
-    add("cut_badopt", "/bin/cut -x < abc",
-        err=err("cut: invalid option -- x\n") + CUT_USAGE, rc=1)
+    add("cut_help", "/bin/cut -h", err=CUT_USAGE, rc=1,
+        xfail="sbase cut has no -h help; prints usage on stderr with rc 1")
+    add("cut_help_long", "/bin/cut --help", err=CUT_USAGE, rc=1,
+        xfail="sbase cut has no --help; prints usage on stderr with rc 1")
+    add("cut_badopt", "/bin/cut -x < abc", err=CUT_USAGE, rc=1)
     add("cut_noargs", "/bin/cut < abc", err=CUT_USAGE, rc=1)
     add("cut_b_missing", "/bin/cut -b < abc", err=CUT_USAGE, rc=1)
     add("cut_c_missing", "/bin/cut -c < abc", err=CUT_USAGE, rc=1)
     add("cut_f_missing", "/bin/cut -f < abc", err=CUT_USAGE, rc=1)
     add("cut_b0", "/bin/cut -b 0 < abc",
-        err=err("cut: invalid byte list\n"), rc=1)
+        err=err("/bin/cut: bad list value\n"), rc=1)
     add("cut_c0", "/bin/cut -c 0 < abc",
-        err=err("cut: invalid character list\n"), rc=1)
+        err=err("/bin/cut: bad list value\n"), rc=1)
     add("cut_f0", "/bin/cut -f 0 < abc",
-        err=err("cut: invalid field list\n"), rc=1)
+        err=err("/bin/cut: bad list value\n"), rc=1)
     add("cut_b_reverse", "/bin/cut -b 3-1 < abc",
-        err=err("cut: invalid byte list\n"), rc=1)
+        err=err("/bin/cut: bad list value\n"), rc=1)
     add("cut_b_alpha", "/bin/cut -b a < abc",
-        err=err("cut: invalid byte list\n"), rc=1)
+        err=err("/bin/cut: bad list value\n"), rc=1)
     add("cut_b_trailcomma", "/bin/cut -b 1, < abc",
-        err=err("cut: invalid byte list\n"), rc=1)
+        err=err("/bin/cut: bad list value\n"), rc=1)
     add("cut_b_doublecomma", "/bin/cut -b 1,,2 < abc",
-        err=err("cut: invalid byte list\n"), rc=1)
+        err=err("/bin/cut: bad list value\n"), rc=1)
     add("cut_b_empty", "/bin/cut -b '' < abc",
-        err=err("cut: invalid byte list\n"), rc=1)
+        err=err("/bin/cut: empty list\n"), rc=1)
     add("cut_f_empty_list", "/bin/cut -f '' < abc",
-        err=err("cut: invalid field list\n"), rc=1)
+        err=err("/bin/cut: empty list\n"), rc=1)
     odd65 = ",".join(str(2 * i + 1) for i in range(65))
     add("cut_b_toomany", "/bin/cut -b " + odd65 + " < a",
-        err=err("cut: too many ranges\n"), rc=1)
+        out=cut_bytes_expected(abc, [(2 * i + 1, 2 * i + 1)
+                                     for i in range(65)]))
     add("cut_two_modes", "/bin/cut -b 1 -c 2 < abc",
-        err=err("cut: only one type of list may be specified\n"), rc=1)
+        out=cut_bytes_expected(abc, [(1, 2)]))
     add("cut_two_modes_att", "/bin/cut -b1 -c2 < abc",
-        err=err("cut: only one type of list may be specified\n"), rc=1)
+        out=cut_bytes_expected(abc, [(1, 2)]))
     add("cut_d_missing", "/bin/cut -f 1 -d < abc", err=CUT_USAGE, rc=1)
     add("cut_d_long_missing", "/bin/cut --fields 1 --delimiter < abc",
-        err=err("cut: the delimiter must be a single character\n"), rc=1)
+        err=CUT_USAGE, rc=1,
+        xfail="sbase cut lacks --fields/--delimiter long options")
     add("cut_d_empty", "/bin/cut -f 1 -d '' < abc",
-        err=err("cut: the delimiter must be a single character\n"), rc=1)
+        err=err("/bin/cut: empty delimiter\n"), rc=1)
     add("cut_d_two", "/bin/cut -f 1 -d :: < abc",
-        err=err("cut: the delimiter must be a single character\n"), rc=1)
+        out=cut_fields_expected(abc, [(1, 1)], b"::"))
+    add("cut_d_multi", "/bin/cut -f 1,3 -d :: colon2",
+        out=cut_fields_expected(colon2, [(1, 1), (3, 3)], b"::"))
     add("cut_d_long_empty", "/bin/cut --fields 1 --delimiter '' < abc",
-        err=err("cut: the delimiter must be a single character\n"), rc=1)
+        err=CUT_USAGE, rc=1,
+        xfail="sbase cut lacks --fields/--delimiter long options")
     add("cut_d_attached_bad", "/bin/cut -f 1 -d:: abc",
-        err=err("cut: the delimiter must be a single character\n"), rc=1)
+        out=cut_fields_expected(abc, [(1, 1)], b"::"))
     add("cut_d_only", "/bin/cut -d : < abc", err=CUT_USAGE, rc=1)
     add("cut_s_only", "/bin/cut -s < abc", err=CUT_USAGE, rc=1)
     add("cut_after", "/bin/cut -c 1 abc -n",
         out=enc(b"a\n"),
-        err=err("cut: -n: No such file or directory\n"), rc=1,
+        err=err("/bin/cut: fopen -n: No such file or directory\n"), rc=1,
         xfail="options stop at the first operand; GNU cut permutes -n and -c")
     add("cut_dashdash", "/bin/cut -c 1 -- abc",
-        out=enc(b"a\n"),
-        err=err("cut: --: No such file or directory\n"), rc=1,
-        xfail="-- is consumed as a file operand instead of ending options")
+        out=enc(b"a\n"))
     add("cut_binary", "/bin/cut -b 1- < bin", out=enc(binl))
     add("cut_c13_hi", "/bin/cut -c 1-3 < hi",
         out=cut_bytes_expected(hi, [(1, 3)]))
@@ -1242,8 +1267,7 @@ def build_cut_cases():
     add("cut_blank", "/bin/cut -c 1 blank",
         out=cut_bytes_expected(blank, [(1, 1)]))
     add("cut_crlf_c", "/bin/cut -c 1-3 < crlf",
-        out=cut_bytes_expected(crlf, [(1, 3)]),
-        xfail="CRLF decodes to two LFs; contract cuts two lines")
+        out=cut_bytes_expected(crlf, [(1, 3)]))
     add("cut_boundary1025", "/bin/cut -c 1-2,1023-1025 < longline1025",
         out=cut_bytes_expected(ll1025, [(1, 2), (1023, 1025)]))
     add("cut_long1025", "/bin/cut -c 1-5,1023-1025 long1025",
@@ -1269,13 +1293,14 @@ def build_cut_cases():
     add("cut_f_d_attached", "/bin/cut -f 2 -d: cols",
         out=cut_fields_expected(cols, [(2, 2)], b":"))
     add("cut_f_d_long", "/bin/cut --fields 2 --delimiter : cols",
-        out=cut_fields_expected(cols, [(2, 2)], b":"))
+        err=CUT_USAGE, rc=1,
+        xfail="sbase cut lacks --fields/--delimiter long options")
     add("cut_f_n", "/bin/cut -f 2 -n -d : cols",
         out=cut_fields_expected(cols, [(2, 2)], b":"))
     add("cut_f_hi", "/bin/cut -f 2 -d : cols_hi",
         out=cut_fields_expected(cols_hi, [(2, 2)], b":"))
     add("cut_f_words_hi", "/bin/cut -f 2 -d ' ' words_hi",
-        out=cut_fields_expected(dec_in(FIXTURES["words_hi"]),
+        out=cut_fields_expected(dec_cp(FIXTURES["words_hi"]),
                                 [(2, 2)], b" "))
     add("cut_f_plain", "/bin/cut -f 2 -d : cols_trail",
         out=cut_fields_expected(cols_trail, [(2, 2)], b":"))
@@ -1283,7 +1308,8 @@ def build_cut_cases():
         out=cut_fields_expected(cols_trail, [(2, 2)], b":", True))
     add("cut_f_s_long", "/bin/cut --fields 2 --delimiter : "
         "--only-delimited cols_trail",
-        out=cut_fields_expected(cols_trail, [(2, 2)], b":", True))
+        err=CUT_USAGE, rc=1,
+        xfail="sbase cut lacks --fields/--delimiter/--only-delimited")
     add("cut_f_trail13", "/bin/cut -f 1,3 -d : cols_trail",
         out=cut_fields_expected(cols_trail, [(1, 1), (3, 3)], b":"))
     add("cut_f_s_trail13", "/bin/cut -f 1,3 -d : -s cols_trail",
@@ -1296,17 +1322,16 @@ def build_cut_cases():
         out=cut_fields_expected(blank, [(1, 1)], b":", True))
     add("cut_f_multiple", "/bin/cut -f 1 -d : cols p2",
         out=cut_fields_expected(cols, [(1, 1)], b":")
-        + cut_fields_expected(dec_in(FIXTURES["p2"]), [(1, 1)], b":"))
+        + cut_fields_expected(dec_cp(FIXTURES["p2"]), [(1, 1)], b":"))
     add("cut_f_missing_mix", "/bin/cut -f 2 -d : nope cols",
         out=cut_fields_expected(cols, [(2, 2)], b":"),
-        err=err("cut: nope: No such file or directory\n"), rc=1)
+        err=err("/bin/cut: fopen nope: No such file or directory\n"), rc=1)
     add("cut_f_stdin_dash", "/bin/cut -f 2 -d : - < cols",
         out=cut_fields_expected(cols, [(2, 2)], b":"))
     add("cut_f_pipe", "/bin/cat cols | /bin/cut -f 2 -d :",
         out=cut_fields_expected(cols, [(2, 2)], b":"))
     add("cut_f_crlf", "/bin/cut -f 2 -d : < crlf",
-        out=cut_fields_expected(crlf, [(2, 2)], b":"),
-        xfail="CRLF decodes to two LFs; contract passes two lines")
+        out=cut_fields_expected(crlf, [(2, 2)], b":"))
     add("cut_f_long600", "/bin/cut -f 1 -d : long600",
         out=cut_fields_expected(l600, [(1, 1)], b":"))
     add("cut_f_long4096", "/bin/cut -f 1 -d : long4096",
@@ -1314,11 +1339,11 @@ def build_cut_cases():
     add("cut_f_long4096c", "/bin/cut -f 2 -d : long4096c",
         out=cut_fields_expected(l4096c, [(2, 2)], b":"))
     add("cut_f_long8000", "/bin/cut -f 1 -d : long8000",
-        out=cut_fields_expected(l8000, [(1, 1)], b":"))
+        out=b"", err=err("/bin/cut: line too long\n"), rc=1,
+        xfail="4 KiB line cap rejects 8000-byte records with 'line too long'")
     add("cut_f_long20000", "/bin/cut -f 1 -d : long20000",
-        out=b"", err=err("cut: out of memory\n"), rc=1,
-        xfail="guest realloc fails before the 32 KiB line guard; "
-              "contract expects a 20000-byte line to pass")
+        out=b"", err=err("/bin/cut: line too long\n"), rc=1,
+        xfail="4 KiB line cap rejects 20000-byte records with 'line too long'")
     add("cut_b_stdin_dash", "/bin/cut -c 1 - < hi",
         out=cut_bytes_expected(hi, [(1, 1)]))
     add("cut_pipe", "/bin/cat lf | /bin/cut -c 1-3",
@@ -1341,27 +1366,35 @@ def build_paste_cases():
     p_long600 = FIXTURES["p_long600"]
     p_empty_log = dec_in(p_empty)
 
-    add("paste_help", "/bin/paste -h", out=PASTE_USAGE)
-    add("paste_help_long", "/bin/paste --help", out=PASTE_USAGE)
-    add("paste_badopt", "/bin/paste -x < p1",
-        err=err("paste: invalid option -- x\n") + PASTE_USAGE, rc=1)
+    add("paste_help", "/bin/paste -h", err=PASTE_USAGE, rc=1,
+        xfail="sbase paste has no -h help; prints usage on stderr with rc 1")
+    add("paste_help_long", "/bin/paste --help", err=PASTE_USAGE, rc=1,
+        xfail="sbase paste has no --help; prints usage on stderr with rc 1")
+    add("paste_badopt", "/bin/paste -x < p1", err=PASTE_USAGE, rc=1)
     add("paste_bad_long_eq", "/bin/paste --delimiters=: p1 p2",
-        err=err("paste: invalid option -- -\n") + PASTE_USAGE, rc=1)
+        err=PASTE_USAGE, rc=1,
+        xfail="sbase paste lacks GNU --delimiters=LIST long option")
     add("paste_d_missing", "/bin/paste -d < p1",
         err=PASTE_USAGE, rc=1)
     add("paste_d_long_missing", "/bin/paste --delimiters < p1",
-        err=PASTE_USAGE, rc=1)
+        err=PASTE_USAGE, rc=1,
+        xfail="sbase paste lacks --delimiters long option")
     add("paste_d_empty", "/bin/paste -d '' p1 p2",
-        err=err("paste: empty delimiter list\n"), rc=1)
+        err=PASTE_USAGE, rc=1)
     add("paste_missing", "/bin/paste nope p1",
-        err=err("paste: nope: No such file or directory\n"), rc=1)
+        err=err("/bin/paste: fopen nope: No such file or directory\n"),
+        rc=1)
     add("paste_missing_second", "/bin/paste p1 nope",
-        err=err("paste: nope: No such file or directory\n"), rc=1)
+        err=err("/bin/paste: fopen nope: No such file or directory\n"),
+        rc=1)
     add("paste_17", "/bin/paste " + " ".join(
         "f%02d" % i for i in range(1, 18)),
-        err=err("paste: too many files\n"), rc=1)
-    add("paste_stdin_none", "/bin/paste < p1", out=enc(dec_in(p1)))
-    add("paste_single", "/bin/paste p1", out=enc(dec_in(p1)))
+        out=b"", err=err("/bin/paste: fopen f06: Invalid argument\n"), rc=1,
+        xfail="guest 8-fd limit fails on the sixth input operand")
+    add("paste_stdin_none", "/bin/paste < p1",
+        err=PASTE_USAGE, rc=1,
+        xfail="sbase paste requires an operand; GNU paste defaults to stdin")
+    add("paste_single", "/bin/paste p1", out=enc(dec_cp(p1)))
     add("paste_two", "/bin/paste p1 p2", out=paste_expected([p1, p2]))
     add("paste_three", "/bin/paste p1 p2 p_nonl",
         out=paste_expected([p1, p2, p_nonl]))
@@ -1384,7 +1417,8 @@ def build_paste_cases():
     add("paste_d_sep", "/bin/paste -d : p1 p2",
         out=paste_expected([p1, p2], delims=b":"))
     add("paste_d_long", "/bin/paste --delimiters : p1 p2",
-        out=paste_expected([p1, p2], delims=b":"))
+        err=PASTE_USAGE, rc=1,
+        xfail="sbase paste lacks --delimiters long option")
     add("paste_d_cycle", "/bin/paste -d ':.' p1 p2 p_nonl",
         out=paste_expected([p1, p2, p_nonl], delims=b":."))
     add("paste_d_s_cycle", "/bin/paste -s -d ':.' p1 p2",
@@ -1400,15 +1434,19 @@ def build_paste_cases():
     add("paste_d_bs", "/bin/paste -d '\\\\' p1 p2",
         out=paste_expected([p1, p2], delims=b"\\"))
     add("paste_d_unknown", "/bin/paste -d '\\q' p1 p2",
-        out=paste_expected([p1, p2], delims=b"q"))
+        out=b"", err=err("/bin/paste: invalid escape sequence '\\q'\n"), rc=1,
+        xfail="unknown delimiter escape is rejected instead of literal q")
     add("paste_d_trailbs3", "/bin/paste -d 'x\\' p1 p2 p_nonl",
-        out=paste_expected([p1, p2, p_nonl], delims=b"x\\"))
+        out=b"", err=err("/bin/paste: null escape sequence\n"), rc=1,
+        xfail="trailing delimiter backslash is rejected instead of literal \\")
     add("paste_dashdash", "/bin/paste -- p1 p2",
         out=paste_expected([p1, p2]))
     add("paste_after_opts", "/bin/paste p1 p2 -s",
-        out=paste_expected([p1, p2], serial=True))
+        out=b"", err=err("/bin/paste: fopen -s: No such file or directory\n"),
+        rc=1, xfail="options stop at the first operand; GNU paste permutes -s")
     add("paste_after_d", "/bin/paste p1 p2 -d :",
-        out=paste_expected([p1, p2], delims=b":"))
+        out=b"", err=err("/bin/paste: fopen -d: No such file or directory\n"),
+        rc=1, xfail="options stop at the first operand; GNU paste permutes -d")
     add("paste_stdin_dash", "/bin/paste - p2 < p1",
         out=paste_expected([p1, p2]))
     add("paste_twodash", "/bin/paste - - < p1",
@@ -1416,8 +1454,7 @@ def build_paste_cases():
     add("paste_hi", "/bin/paste p_hi p2",
         out=paste_expected([p_hi, p2]))
     add("paste_crlf", "/bin/paste p_crlf p2",
-        out=paste_expected([p_crlf, p2]),
-        xfail="CRLF decodes to two LFs; contract yields one row per CRLF line")
+        out=paste_expected([p_crlf, p2]))
     add("paste_nonl", "/bin/paste p_nonl p2",
         out=paste_expected([p_nonl, p2]))
     add("paste_bin", "/bin/paste bin p1",
@@ -1425,11 +1462,11 @@ def build_paste_cases():
     add("paste_long600", "/bin/paste p_long600 p2",
         out=paste_expected([p_long600, p2]))
     add("paste_long8000", "/bin/paste long8000 p2",
-        out=paste_expected([FIXTURES["long8000"], p2]))
+        out=b"", err=err("/bin/paste: line too long\n"), rc=1,
+        xfail="4 KiB line cap rejects 8000-byte records with 'line too long'")
     add("paste_long16000", "/bin/paste long16000 p2",
-        out=b"", err=err("paste: out of memory\n"), rc=1,
-        xfail="guest realloc fails before the 32 KiB line guard; "
-              "contract expects a 16000-byte line to pass")
+        out=b"", err=err("/bin/paste: line too long\n"), rc=1,
+        xfail="4 KiB line cap rejects 16000-byte records with 'line too long'")
     alphabet = "abcdefghijklmnopqrstuvwxyz"
     del128 = (alphabet * 5)[:128]
     del129 = (alphabet * 5)[:129]
@@ -1438,11 +1475,9 @@ def build_paste_cases():
                            delims=del128.encode()))
     add("paste_delim129", "/bin/paste -s -d " + del129 + " manylines",
         out=paste_expected([FIXTURES["manylines"]], serial=True,
-                           delims=del128.encode()),
-        xfail="MAXD=128 silently truncates a 129-byte delimiter list; "
-              "contract cycles the supplied 129th delimiter")
+                           delims=del129.encode()))
     add("paste_six_open", "/bin/paste f01 f02 f03 f04 f05 f06",
-        out=b"", err=err("paste: f06: Invalid argument\n"), rc=1,
+        out=b"", err=err("/bin/paste: fopen f06: Invalid argument\n"), rc=1,
         xfail="paste opens every input up front and fails on the sixth "
               "file at the guest 8-fd process limit")
     add("paste_pipe", "/bin/cat p1 | /bin/paste - p2",
@@ -1759,6 +1794,8 @@ def cardless_check():
         ROOT / "apps" / "maux" / "comm.c",
         ROOT / "apps" / "maux" / "cut.c",
         ROOT / "apps" / "maux" / "paste.c",
+        ROOT / "third_party" / "src" / "sbase" / "cut.c",
+        ROOT / "third_party" / "src" / "sbase" / "paste.c",
         ROOT / "scripts" / "test-a2-3202-join-comm-paste-cut-sim.py",
         ROOT / "scripts" / "test-host-scripts.sh",
         ROOT / "scripts" / "test-trunk-ci.sh",
@@ -1811,7 +1848,11 @@ def cardless_check():
 
 
 def main():
-    card = find_card()
+    try:
+        card = find_card()
+    except RuntimeError as e:
+        print("A2-3202 setup failure: %s" % e, file=sys.stderr)
+        return 2
     if card is None:
         try:
             return cardless_check()
