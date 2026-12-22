@@ -198,17 +198,19 @@ def _(g):
         st, out, err, _ = g.run("head", args + ["f1"], b"", {"f1": APPLE})
         eq(f"status {args}", st, 0); eq(f"stdout {args}", out, b"")
 
-@case("head stdin mixed terminators; CRLF stops after $0D")
+@case("head stdin mixed terminators; CRLF is one line, kept whole")
 def _(g):
     st, out, err, _ = g.run("head", ["-n", "2"], MIXED)
     eq("stdout", out, b"one\x8dtwo\x0d")
     st, out, err, _ = g.run("head", ["-n", "1"], CRLF)
-    eq("stdout CRLF", out, b"one\x0d")
+    eq("stdout CRLF", out, b"one\x0d\x0a")
+    st, out, err, _ = g.run("head", ["-n", "1"], b"one\x8d\x0atwo")
+    eq("stdout $8D last line: no look-ahead", out, b"one\x8d")
 
-@case("head LF-only input: $0A is not a terminator, copies all")
+@case("head LF-only input: $0A ends a line, bytes kept")
 def _(g):
     st, out, err, _ = g.run("head", ["-n", "1", "f1"], b"", {"f1": LFONLY})
-    eq("status", st, 0); eq("stdout", out, LFONLY)
+    eq("status", st, 0); eq("stdout", out, LFONLY[:LFONLY.index(b"\x0a") + 1])
 
 @case("head unterminated final line copied as-is, no synthesized CR")
 def _(g):
