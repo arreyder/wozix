@@ -186,6 +186,11 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
  * to ~24. The tail flushes before the next wait, so interactive
  * echo is never held. */
 #define INETD_TX_CAP 512                /* TX batch buffer bytes */
+/* A2-3260: a child that never goes quiet must not keep serve() in the
+ * drain loop, away from client input (^C, IAC) and stop.  A telnet
+ * drain ends after this many child reads (16 x 128 B = 2 KiB in, about
+ * four full buffers); any other service ends after one. */
+#define INETD_DRAIN_READS 16
 /* A2-2430/A2-2965: a connected but quiet session still paid ten chip
  * checks a second (sim, one idle telnet user: 89.3% -> 83.6% idle,
  * SYS_POLL 15.6 -> 30/s).  The in-session chip check now follows a
@@ -453,8 +458,16 @@ spawned:
                         if (ol > 1)
                             obuf[on++] = out[1];
                     }
-                    if (rl)
+                    if (rl) {
+                        /* A2-3260: queued output goes first, so a reply
+                         * never lands inside a split IAC or CR LF pair. */
+                        if (txlen) {
+                            if (net_write_all(txbuf, txlen) == 0)
+                                goto session_end;
+                            txlen = 0;
+                        }
                         (void)net_write_all(rpy, rl);
+                    }
                 }
                 if (on && child_write(&pr, pty_active, wr_fd, obuf, on) < 0)
                     goto session_end;
@@ -467,7 +480,9 @@ spawned:
          * every ready chunk into the TX batch buffer (A2-2965).
          * The first wait uses the cadence stage; drain polls use a
          * zero timeout so a burst is escaped and flushed in full
-         * buffers without re-waiting between pipe reads. */
+         * buffers without re-waiting between pipe reads.  A drain that
+         * hits INETD_DRAIN_READS goes back for client input and keeps
+         * its partial buffer; the tail goes out when the child idles. */
         {
             unsigned long since = (unsigned long)clock() - last_act;
             unsigned long wait = since < INETD_SESSION_ACTIVE_TICKS
@@ -475,21 +490,29 @@ spawned:
                                      : since < INETD_SESSION_MID_SPAN_TICKS
                                            ? INETD_SESSION_MID_TICKS
                                            : INETD_SESSION_IDLE_TICKS;
-            int drained = 0;
+            int drained = txlen != 0;   /* never wait on queued output */
+            unsigned reads = 0;
+            int more = 0;               /* left with the child still ready */
 
             for (;;) {
-                int pr = maux_poll(MAUX_POLL_FD(rd_fd),
-                                   (unsigned long)clock() + (drained ? 0UL : wait));
-                int n;
+                int pr, n;
+
+                if (stop)
+                    break;
+                if (reads >= (telnet ? INETD_DRAIN_READS : 1)) {
+                    more = 1;
+                    break;
+                }
+                pr = maux_poll(MAUX_POLL_FD(rd_fd),
+                               (unsigned long)clock() + (drained ? 0UL : wait));
 
                 if (pr < 0 && errno == EINTR) {
-                    if (stop)
-                        break;
                     drained = 1;
                     continue;
                 }
                 if (pr <= 0)
                     break;
+                ++reads;
                 n = read(rd_fd, buf, sizeof buf);
                 if (n == 0) {           /* child closed stdout: end */
                     if (telnet && txlen) {
@@ -541,13 +564,15 @@ spawned:
                     }
                 }
             }
-            if (telnet && txlen) {
+            if (telnet && txlen && !more) {
                 if (net_write_all(txbuf, txlen) == 0)
                     goto session_end;
                 txlen = 0;
             }
         }
     }
+    if (txlen)                          /* A2-3260: stop or client FIN */
+        (void)net_write_all(txbuf, txlen);
 session_end:
     if (utmp_on && utmp_path)
         ut_drop(utmp_path, utmp_line);          /* no stale telnet record */

@@ -57,6 +57,12 @@ rm -f "$ROOT/build/inetd-burst.counts"
 A2_BRIDGE_BURST=1 A2_BRIDGE_COUNTS="$ROOT/build/inetd-burst.counts" \
     "$BIN" --expect burst --conf "$ROOT/etc/inetd.conf"
 
+echo "== A2-3260: full-duplex fairness under continuous child output =="
+for mode in fairness fairness-raw; do
+    rm -f "$MARKER"
+    A2_BRIDGE_MARKER="$MARKER" timeout 60 "$BIN" --expect "$mode" --conf "$ROOT/etc/inetd.conf"
+done
+
 echo "== A2-1533: NVT byte decode (child's exact stdin) =="
 bytes_case() { # name input split
     local dump="$ROOT/build/inetd-bytes-$1.dump"

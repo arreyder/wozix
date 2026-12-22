@@ -154,6 +154,7 @@ static int cread_line(char *out, int cap)
 
 static void child_eval(const char *line)
 {
+    int i;
     const char *lines = getenv("A2_BRIDGE_LINES");
     if (lines && *lines) {
         FILE *f = fopen(lines, "a");
@@ -162,17 +163,45 @@ static void child_eval(const char *line)
             fclose(f);
         }
     }
-    marker();
+    if (strcmp(line, "flood") != 0)
+        marker();                       /* the flood marks its own ^C */
     if (strcmp(line, "exit") == 0)
         _exit(0);
     if (strcmp(line, "burst") == 0) {
-        /* A2-2965: 250 numbered lines for the TX-batching ratchet. */
-        int i;
+        /* A2-2965: 250 numbered lines for the TX-batching ratchet.
+         * A2-3260: one write(), so all of it is ready at once and the
+         * call count does not depend on how the host schedules us. */
+        static unsigned char all[250 * 8];
+        int at = 0;
         for (i = 0; i < 250; ++i) {
             char tmp[32];
-            int m = snprintf(tmp, sizeof tmp, "line%03d\n", i);
-            if (m > 0)
-                cwrite(1, tmp, m);
+            int j, m = snprintf(tmp, sizeof tmp, "line%03d\n", i);
+            for (j = 0; j < m; ++j)         /* maux text, as cwrite() */
+                all[at++] = (unsigned char)((tmp[j] == '\n' ? 0x0D : tmp[j]) | 0x80);
+        }
+        if (write(1, all, (size_t)at) != at)
+            _exit(2);
+    } else if (strcmp(line, "flood") == 0) {
+        /* A2-3260: never go quiet; leave only when ^C arrives on stdin. */
+        char block[512];
+        memset(block, 'x', sizeof block);
+        for (i = 63; i < (int)sizeof block; i += 64)
+            block[i] = '\n';
+        for (;;) {
+            struct pollfd p;
+            unsigned char c;
+            p.fd = 0;
+            p.events = POLLIN;
+            p.revents = 0;
+            if (poll(&p, 1, 0) > 0) {
+                if (read(0, &c, 1) <= 0)
+                    _exit(0);
+                if ((c & 0x7F) == 3) {
+                    marker();
+                    _exit(0);
+                }
+            }
+            cwrite(1, block, (int)sizeof block);
         }
     } else if (strncmp(line, "echo ", 5) == 0) {
         cwrite(1, line + 5, (int)strlen(line + 5));
@@ -337,10 +366,15 @@ int net_read(void *buf, unsigned n)
  * so greeting/prompt writes before the burst are not counted. */
 static unsigned nw_calls, nw_bytes, nw_tiny;
 static int nw_armed;
+static int nw_slow;                 /* A2-3260: a link slower than the child */
 
 int net_write(const void *buf, unsigned n)
 {
     ssize_t r;
+    if (nw_slow) {
+        struct timespec ts = { 0, 2000000L };   /* 2 ms a write */
+        nanosleep(&ts, 0);
+    }
     if (!nw_armed && getenv("A2_BRIDGE_BURST")) {
         const unsigned char *b = buf;
         unsigned i;
@@ -769,8 +803,113 @@ static int run_burst(const struct inetd_service *svc)
     printf("MODE=burst\n");
     printf("BURST_FOUND=%d\nLINES=%d\nCOUNTS=%s", found, lines, verdict);
     check(found && lines >= 250, "all 250 burst lines arrived");
-    check(exited && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+    /* A2-3260: wait_exit() already reaped the bridge, so its status is
+     * gone; the verdict it wrote is what counts. */
+    check(exited && strstr(verdict, " ok=1") != 0,
           "TX ratchet: net_write calls <= ceil(bytes/512)+4, tiny <= 1");
+    return fails ? 1 : 0;
+}
+
+static void flood_term(int sig)
+{
+    (void)sig;
+    stop = 1;
+}
+
+/* Read the flood for ms milliseconds, or until the marker shows up. */
+static long flood_drain(int fd, int ms, const char *until)
+{
+    unsigned char rx[1024];
+    long total = 0;
+    struct timespec t0, t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        struct pollfd p;
+        ssize_t got;
+        p.fd = fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        if (poll(&p, 1, 20) > 0) {
+            got = read(fd, rx, sizeof rx);
+            if (got <= 0)
+                break;
+            total += got;
+        }
+        if (until && access(until, F_OK) == 0)
+            break;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if ((t.tv_sec - t0.tv_sec) * 1000 +
+                (t.tv_nsec - t0.tv_nsec) / 1000000 >= ms)
+            break;
+    }
+    return total;
+}
+
+/* A2-3260 --expect fairness: while the child floods the connection, a
+ * client ^C must reach it, and stop must end serve(). */
+static int run_fairness(const struct inetd_service *svc, int telnet)
+{
+    const char *marker_path = getenv("A2_BRIDGE_MARKER");
+    struct inetd_service s = *svc;
+    int pass;
+
+    if (!marker_path)
+        return 2;
+    if (!telnet)
+        s.port = 79;                    /* not 23: the raw relay */
+    nw_slow = 1;                        /* keeps the child's pipe full */
+    for (pass = 0; pass < 2; ++pass) {
+        int sv[2], i;
+        pid_t bridge;
+        long before, after;
+
+        unlink(marker_path);
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+            return 2;
+        bridge = fork();
+        if (bridge == 0) {
+            if (dup2(sv[1], 4) < 0)
+                _exit(2);
+            for (i = 3; i < 64; ++i)
+                if (i != 4)
+                    close(i);
+            shim_sock = 4;
+            signal(SIGTERM, flood_term);
+            serve(0x104, &s);
+            _exit(0);
+        }
+        close(sv[1]);
+        msleep(100);
+        if (write(sv[0], "flood\r\n", 7) != 7)
+            return 2;
+        before = flood_drain(sv[0], 500, 0);
+        check(before > 8192, "flood is streaming");
+        if (pass == 0) {
+            if (write(sv[0], "\x03", 1) != 1)
+                return 2;
+            flood_drain(sv[0], 2000, marker_path);
+            check(access(marker_path, F_OK) == 0,
+                  "^C reached the child during continuous output");
+        } else {
+            kill(bridge, SIGTERM);
+            after = 0;
+            for (i = 0; i < 100; ++i) {
+                if (waitpid(bridge, 0, WNOHANG) == bridge) {
+                    after = 1;
+                    break;
+                }
+                flood_drain(sv[0], 20, 0);
+            }
+            check(after == 1, "serve() returned on stop during the flood");
+            if (after)
+                bridge = -1;
+        }
+        close(sv[0]);
+        if (bridge > 0 && !wait_exit(bridge, 1000))
+            kill_hard(bridge);
+    }
+    printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;
 }
 
@@ -845,6 +984,8 @@ int main(int argc, char **argv)
         return run_bytes(&cfg.svc[idx]);
     if (strcmp(expect, "burst") == 0)
         return run_burst(&cfg.svc[idx]);
+    if (strcmp(expect, "fairness") == 0 || strcmp(expect, "fairness-raw") == 0)
+        return run_fairness(&cfg.svc[idx], strcmp(expect, "fairness") == 0);
 #ifndef A2_1531_PRE_FIX
     if (strcmp(expect, "relisten") == 0)
         return run_relisten();
