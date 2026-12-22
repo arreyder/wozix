@@ -35,11 +35,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Card-extracted pins at base 78148546 (fail-closed provenance gate).
-PINS = {
-    "ln": (5120, "84402d3502eecc4681598de7d52762744075180ebe189fd98f31b0221d8c66f4"),
-    "readlink": (6379, "bca4f004152441491eff17a64c98aa0a6a2342f4387cdc1bac98d7f71ccd5dea"),
-}
+# A2-3360 EVD-02: no hardcoded historical size/SHA-256 pins. A legitimate
+# codegen/libc change must not fail this suite on byte drift; the gate is
+# fail-closed extraction of a non-empty shipped binary, with size/SHA-256
+# logged for provenance only.
+SHIPPED = ("ln", "readlink")
 ABSENT = ("link", "unlink")  # not shipped on the workstation card
 
 CASES = []
@@ -104,12 +104,13 @@ def rl_cannot(path, detail="operation not supported on this filesystem"):
     return ("readlink: '" + path + "': " + detail + "\n").encode()
 
 # ---------------- inventory / provenance ----------------
-@case("inventory: /bin/{ln,readlink} pinned shipped bytes; /bin/{link,unlink} absent")
+@case("inventory: /bin/{ln,readlink} shipped non-empty; /bin/{link,unlink} absent")
 def _(g):
-    for tool, (size, sha) in PINS.items():
+    for tool in SHIPPED:
         data = (g.bindir / tool).read_bytes()
-        eq(f"{tool} size", len(data), size)
-        eq(f"{tool} sha256", hashlib.sha256(data).hexdigest(), sha)
+        if not data:
+            raise AssertionError(f"/bin/{tool} extracted empty")
+        print(f"provenance /bin/{tool}: size={len(data)} sha256={hashlib.sha256(data).hexdigest()}")
     for tool in ABSENT:
         if (g.bindir / tool).exists():
             raise AssertionError(f"/bin/{tool} unexpectedly present in extracted bin dir")
@@ -207,6 +208,16 @@ def _(g):
     eq("status", st, 1); eq("stdout", out, b"")
     eq("stderr", err, ln_cannot("link1", "2"))
     eq("dest preserved", w["LINK1"], b"old\n")
+
+@case("negative control: ln -f self-link destroys --wfile and it stays gone (EVD-01)")
+def _(g):
+    # ln -f link1 link1: first link() -> EEXIST, unlink() destroys the
+    # staged --wfile, second link() -> ENOENT (target was the dest itself).
+    # Cmdsim must unlink the host --wfile on exit, so w is None, not stale.
+    st, out, err, w, _l = g.run("ln", ["-f", "link1", "link1"], wfiles={"LINK1": b"old\n"})
+    eq("status", st, 1); eq("stdout", out, b"")
+    eq("stderr", err, ln_cannot("link1", "2"))
+    eq("destroyed --wfile", w["LINK1"], None)
 
 @case("ln -- stops flag parsing: -- -s link1 hard-links a file literally named -s")
 def _(g):
@@ -384,14 +395,15 @@ def main():
                     return 2
                 if r.returncode != 0:
                     out_path.unlink(missing_ok=True)
-                    if t in PINS:
+                    if t in SHIPPED:
                         print(f"FAIL: /bin/{t} missing from card: {r.stderr.decode(errors='replace')[:200]}", file=sys.stderr)
                         return 2
-            for t, (size, sha) in PINS.items():
+            for t in SHIPPED:
                 data = (bindir / t).read_bytes()
-                if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
-                    print(f"FAIL: /bin/{t} pin drift (size={len(data)} sha256={hashlib.sha256(data).hexdigest()})", file=sys.stderr)
+                if not data:
+                    print(f"FAIL: /bin/{t} extracted empty", file=sys.stderr)
                     return 2
+                print(f"provenance /bin/{t}: size={len(data)} sha256={hashlib.sha256(data).hexdigest()}")
         g = Guest(harness, bindir, tmp)
         fails = 0
         for name, fn in CASES:

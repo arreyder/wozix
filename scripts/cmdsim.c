@@ -637,6 +637,7 @@ int main(int argc, char **argv) {
             for (size_t i = 0; name[i]; i++) if (name[i] >= 'a' && name[i] <= 'z') name[i] -= 32;
             int idx = find_file(name);
             if (idx >= 0) writefile(eq + 1, files[idx].data, files[idx].len);
+            else unlink(eq + 1); /* A2-3360 EVD-01: destroyed --wfile must not leave stale host bytes */
         }
     }
     /* A2-3201: write back --lfile buffers (created by SYS_VLINK) only when
