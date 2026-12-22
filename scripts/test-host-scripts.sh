@@ -53,6 +53,8 @@ default_pool() {
     printf '%s\n' "$j"
 }
 POOL=$(default_pool)
+ONLY_JOBS=""
+NO_FIRMWARE_PREAMBLE=0
 while [ $# -gt 0 ]; do
     case "$1" in
         -P)
@@ -64,13 +66,24 @@ while [ $# -gt 0 ]; do
             fi
             ;;
         -P[0-9]*) POOL=${1#-P} ;;
+        --only-jobs)
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                echo "test-host-scripts: --only-jobs requires a comma-separated job list" >&2
+                exit 2
+            fi
+            ONLY_JOBS=$2
+            shift
+            ;;
+        --no-firmware-preamble)
+            NO_FIRMWARE_PREAMBLE=1
+            ;;
         -h|--help)
-            echo "usage: $0 [-P [N]]" >&2
+            echo "usage: $0 [-P [N]] [--only-jobs job1,job2,...] [--no-firmware-preamble]" >&2
             exit 0
             ;;
         *)
             echo "test-host-scripts: unknown argument '$1'" >&2
-            echo "usage: $0 [-P [N]]" >&2
+            echo "usage: $0 [-P [N]] [--only-jobs job1,job2,...] [--no-firmware-preamble]" >&2
             exit 2
             ;;
     esac
@@ -107,17 +120,37 @@ cd "$REPO_ROOT"
 python3 -I -B scripts/check-skip-not-pass.py --self-test
 python3 -I -B scripts/check-skip-not-pass.py
 
-# A2-459: the guard suite needs all 11 *-s2.bin, but the gate's `stage build`
-# runs with the default SSC_SLOT=3. Build the owner-iie firmware here so this
-# helper passes on a fresh checkout too (~0.2 s no-op when already built).
+# CI-03: validate --no-firmware-preamble with an explicit allowlist.
+# Only jobs proven not to need firmware/slot/spflash may skip the preamble;
+# any new or firmware/card-dependent job fails closed and requires it.
+PREAMBLE_SKIPPABLE_JOBS=" job_jq_bc job_lsx job_help job_lsslot job_host_refs job_tail job_wozix_ssh job_9p_hid job_a2sshgw job_public_host_tests job_hdk job_misc_emulation job_tnfs job_perf_ratchet "
+if [ "$NO_FIRMWARE_PREAMBLE" -eq 1 ]; then
+    if [ -z "$ONLY_JOBS" ]; then
+        echo "test-host-scripts: --no-firmware-preamble requires --only-jobs" >&2
+        exit 2
+    fi
+    IFS=',' read -r -a _chk_jobs <<< "$ONLY_JOBS"
+    for _cj in "${_chk_jobs[@]}"; do
+        [ -n "$_cj" ] || continue
+        case "$PREAMBLE_SKIPPABLE_JOBS" in
+            *" $_cj "*) ;;
+            *)
+                echo "test-host-scripts: --no-firmware-preamble refused for job '$_cj' (not in preamble-skippable allowlist)" >&2
+                exit 2
+                ;;
+        esac
+    done
+fi
+
+# A2-1299: spflash default-LTO link guard writes the shared spflash.bin, so
+# run it before the pool starts (after --only-jobs validation).
+run_firmware_preamble() {
 echo "== host-scripts: mame-target firmware =="
 make MACHINE_PROFILE=mame-target firmware stream-firmware
 
 echo "== host-scripts: slot guards =="
 echo "SKIP: scripts/test-physical-slot-guards.sh (excluded from public repo: private lab infrastructure)"
 
-# A2-1299: spflash default-LTO link guard writes the shared spflash.bin, so
-# do it before the pool starts (the workstation stage builds tools too).
 echo "== host-scripts: spflash default-LTO link guard (A2-1299) =="
 # The default LTO link once silently deleted the whole receiver past the
 # root guard (stat().st_dev is always 0 for a directory, so detection
@@ -133,6 +166,7 @@ LLVM_NM="$REPO_ROOT/toolchains/.install/llvm-mos-repaired/bin/llvm-nm"
 grep -aq 'listening udp' "$REPO_ROOT/build/bin/maux-llvm/spflash.bin" || {
     echo "FAIL: receiver main path missing from default-LTO link" >&2; exit 1; }
 echo "spflash LTO guard: PASS ($(stat -c %s "$REPO_ROOT/build/bin/maux-llvm/spflash.bin") B)"
+}
 
 # --- serialized artifact writers -------------------------------------------
 # Jobs that run in the real checkout serialize make/go on shared build/
@@ -742,6 +776,8 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     # a missing card or missing worktree build output fail closed (rc 2), never
     # a cardless PASS.
     python3 -I -B "$REPO_ROOT/scripts/test-a2-3103-cmd-sim.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
+    # Drop-in host/cmd-opt suites (scripts/host-tests.d/*.py, *.sh), stdin-isolated via mapfile + </dev/null.
+    bash "$REPO_ROOT/scripts/run-host-dropins.sh" "$REPO_ROOT/scripts/host-tests.d" all
 }
 
 job_tnfs() {
@@ -878,6 +914,32 @@ JOB_NAMES=(
     job_ci_parity
     job_public_host_tests
 )
+
+if [ -n "$ONLY_JOBS" ]; then
+    declare -A VALID_JOBS=()
+    for j in "${JOB_NAMES[@]}"; do
+        VALID_JOBS["$j"]=1
+    done
+    FILTERED_JOBS=()
+    IFS=',' read -r -a REQ_JOBS <<< "$ONLY_JOBS"
+    for rj in "${REQ_JOBS[@]}"; do
+        [ -n "$rj" ] || continue
+        if [ -z "${VALID_JOBS[$rj]:-}" ]; then
+            echo "test-host-scripts: unknown job in --only-jobs: '$rj'" >&2
+            exit 2
+        fi
+        FILTERED_JOBS+=("$rj")
+    done
+    if [ "${#FILTERED_JOBS[@]}" -eq 0 ]; then
+        echo "test-host-scripts: --only-jobs matched no jobs" >&2
+        exit 2
+    fi
+    JOB_NAMES=("${FILTERED_JOBS[@]}")
+fi
+
+if [ "$NO_FIRMWARE_PREAMBLE" -eq 0 ]; then
+    run_firmware_preamble
+fi
 
 echo "host-scripts: running ${#JOB_NAMES[@]} jobs with pool -P$POOL"
 
