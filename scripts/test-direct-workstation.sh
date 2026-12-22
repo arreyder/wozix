@@ -192,6 +192,10 @@ stage_boot() {
     # the same LF/CR/CRLF matrix; CRLF collapse differences are enumerated.
     timeout 1200 python3 -I -B scripts/check-a2-3092-native-parity.py \
         --mode diff "$W/sim" "$W/sp.bin" "$W/parity" "$W/ws.hdv" "$ROOT"
+    # A2-3352: the shipped native-asm /bin/head and /bin/fold on LF, CR, CRLF
+    # and mixed text, raw card bytes (the -n/width matrix, file and pipe).
+    timeout 1800 python3 -I -B scripts/check-a2-3352-head-fold-lf-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/headfold" "$W/ws.hdv" "$ROOT"
 }
 
 stage_ssc() {
