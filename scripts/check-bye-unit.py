@@ -109,6 +109,19 @@ else:
     chain, unit_cell, finish_cell = (sym('K_BYE_CHAIN'), sym('K_BYE_UNIT'),
                                      sym('K_BYE_FINISH'))
     kernel = open(KERNEL, 'rb').read()
+    # A2-3037: the trampoline may live in the LSEG segment ($1300+), which
+    # the direct image stages separately from the flat MAUXPLAY.SYSTEM.
+    lseg_org = sym('LSEG_ORG')
+    lseg_loads = []
+    if chain >= lseg_org:
+        lseg_path = os.path.join(os.path.dirname(KERNEL), 'MAUXPLAY_LSEG')
+        if not os.path.exists(lseg_path):
+            raise SystemExit('check-bye-unit: %s missing; cannot load LSEG '
+                             'trampoline' % lseg_path)
+        lsegf = os.path.join(W, 'bye-unit-lseg.bin')
+        open(lsegf, 'wb').write(open(lseg_path, 'rb').read())
+        for bank in ('main', 'aux0', 'aux3'):
+            lseg_loads += ['--load', '%s:0x%04X:%s' % (bank, lseg_org, lsegf)]
     llvm = os.path.join(ROOT, 'toolchains/.install/llvm-mos-repaired/bin')
     fake = os.path.join(W, 'bye-unit-fakesp.bin')
     subprocess.run([llvm + '/mos-common-clang', '-mcpu=mos65c02', '-nostdlib',
@@ -146,7 +159,7 @@ else:
     cells[2] = chain >> 8
     cf = os.path.join(W, 'bye-unit-cells.bin')
     open(cf, 'wb').write(bytes(cells))
-    args = ['a2emu65',
+    args = ['a2emu65'] + lseg_loads + [
             '--load', 'main:0x2000:' + kf, '--load', 'aux0:0x2000:' + kf,
             '--load', 'aux3:0x2000:' + kf,
             '--load', 'main:0x%04X:%s' % (STUB, blob),

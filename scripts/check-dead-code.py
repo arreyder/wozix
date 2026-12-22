@@ -95,18 +95,9 @@ ALLOWLIST = {
     'VFS_SYNC': 'CSEG ABI stub kept for cutseg.s (A2-1081 feedback 3)',
     # 1 B CSEG page counter read by cutseg.s (same A2-1081 note).
     'KL_PGCNT': 'CSEG page counter kept for cutseg.s (A2-1081 feedback 3)',
-    # Direct patch 0001 removes the hosted `/VOL` + `/MAUX` VFS-root
-    # setup, so the vroot insert/delete/mount-check path has no direct
-    # caller; kept for hosted parity until a removal pass reclaims it.
-    'VR_INS': 'hosted VFS-root insert; caller removed by direct patch 0001',
-    'VR_DEL': 'hosted VFS-root delete; callers removed by direct patch 0001',
-    'VR_MNTCK': 'hosted LSEG mount check; caller removed by direct patch 0001',
-    'MC_CMP': 'only caller is the dead VR_MNTCK path (direct patch 0001)',
-    'MC_KEEP': 'only caller is the dead VR_MNTCK path (direct patch 0001)',
-    # A2-1081 patch 0021 removed kbye.s (the hosted `bye` round-trip),
-    # the only caller of LZ_DROPALL; LP_BYEDET was the cluster's last
-    # reference to LP_DET0/LP_CLOSE and was reclaimed with it (A2-1490).
-    'LZ_DROPALL': 'hosted bye tag drop; only caller kbye.s removed by A2-1081',
+    # A2-3037: the vroot insert/delete/mount-check cluster (VR_INS,
+    # VR_DEL, VR_MNTCK, MC_CMP, MC_KEEP) and LZ_DROPALL were reclaimed by
+    # direct kernel patch 0053; their allowlist entries are gone.
 }
 
 

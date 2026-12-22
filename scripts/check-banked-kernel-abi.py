@@ -84,7 +84,8 @@ def audit_listing(sym, text):
                                      'PRC_FND_FR_FD', 'OFT_SCAN', 'PRC_GET_FDOBJ')}
     driver_jump = bytes.fromhex('6c fe e0')
     driver_dispatch = False
-    require(helpers.isdisjoint({sym['SCH_SLEEP'], sym['SCH_YIELD']}),
+    sched = {sym[n] for n in ('SCH_SLEEP', 'SCH_YIELD') if n in sym}
+    require(sched and helpers.isdisjoint(sched),
             'scheduler alias in LSEG2 helper list')
     instructions = set()
     edges = set()
