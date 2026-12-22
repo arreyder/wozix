@@ -131,6 +131,13 @@
  *     --mli             print every ProDOS-style call made through $BF00
  *     --watch ADDR      print writes to that language-card address
  *     --on +N KEYS      type KEYS N cycles after the last keys were read
+ *     --bench-prompt TEXT   for host benchmarks: print "EVENT prompt N cycles=C"
+ *                       (flushed) whenever TEXT becomes the exact content of
+ *                       the bottom-most non-empty screen row (a clean prompt
+ *                       transition, after not being one on the previous sample)
+ *     --bench-on-prompt KEYS  (repeatable) type KEYS at each new prompt event;
+ *                       up to 16 commands can be queued for warm benchmarks
+ *     --bench-prompts N  stop after N prompt events (N >= 1)
  *     --blocks FILE     log each block the card reads or writes, after the
  *                       last keys were read ("r 1234")
  *     --block-cycles N  charge N cycles to each card call (it is instant
@@ -207,6 +214,14 @@ static unsigned net_wait_ms = 300;
 static bool bridge, net_ctl, quit_req, ctl_eof;
 static int ssc_fd = -1;
 static unsigned bridge_resets;
+/* --bench-prompt/--bench-on-prompt/--bench-prompts: host benchmark
+ * prompt boundary detection (A2-2976). */
+static const char *bench_prompt;
+static const char *bench_on_prompt[16];
+static int bench_nonp, bench_prompt_next, bench_prompt_count;
+static int bench_prompt_limit;
+static bool bench_prompt_dirty;
+static bool bench_prompt_clean;
 static unsigned net_tx, net_rx, net_lost_tx, net_lost_rx, net_corrupted, net_spoofed, net_dups;
 static int drop_tx[16], n_drop_tx, drop_rx[16], n_drop_rx, corrupt_rx[16], n_corrupt_rx,
            spoof_rx[16], n_spoof_rx, dup_rx[16], n_dup_rx, spoof_port_rx[16], n_spoof_port_rx;
@@ -1672,6 +1687,8 @@ static void wr(uint16_t a, uint8_t v)
     if (a < 0xC000) {
         uint8_t *to = cell(a, true);
 
+        if (bench_prompt && a >= 0x0400 && a < 0x0800)
+            bench_prompt_dirty = true;
         if (stuck >= 0 && (a >> 8) == 0x40 && to == &auxm[stuck % 128][a])
             v &= 0xFE;
         *to = v;
@@ -1967,6 +1984,13 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--on") && i + 2 < argc && nonk < 16) {
             on[nonk][0] = argv[++i];
             on[nonk++][1] = argv[++i];
+        } else if (!strcmp(argv[i], "--bench-prompt") && i + 1 < argc) {
+            bench_prompt = argv[++i];
+        } else if (!strcmp(argv[i], "--bench-on-prompt") && i + 1 < argc &&
+                   bench_nonp < 16) {
+            bench_on_prompt[bench_nonp++] = argv[++i];
+        } else if (!strcmp(argv[i], "--bench-prompts") && i + 1 < argc) {
+            bench_prompt_limit = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--stale") && i + 2 < argc) {
             stale_text = argv[++i];
             stale_key = (unsigned char)argv[++i][0];
@@ -2672,6 +2696,52 @@ int main(int argc, char **argv)
         if (until && next == nonk && khead == ktail &&
             cycles - typed_at >= (nonk ? settle : 0) && shows(until))
             break;
+        if (bench_prompt && bench_prompt_dirty) {
+            char s[24][81];
+            bool clean = false;
+            int row;
+
+            bench_prompt_dirty = false;
+            screen(s);
+            for (row = 23; row >= 0; row--)
+                if (s[row][0]) {
+                    clean = strcmp(s[row], bench_prompt) == 0;
+                    break;
+                }
+            if (clean && !bench_prompt_clean) {
+                bench_prompt_count++;
+                printf("EVENT prompt %d cycles=%llu\n",
+                       bench_prompt_count, cycles);
+                fflush(stdout);
+                if (bench_prompt_limit > 0 &&
+                    bench_prompt_count >= bench_prompt_limit)
+                    break;
+                if (bench_prompt_next < bench_nonp) {
+                    const char *k = bench_on_prompt[bench_prompt_next++];
+
+                    consumed = 0;
+                    typed_at = cycles;
+                    for (; *k; k++) {
+                        int c = *k;
+
+                        if (c == '\\' && k[1]) {
+                            k++;
+                            if (*k == 'x' && k[1] && k[2]) {
+                                char hex[3] = { k[1], k[2], 0 };
+
+                                c = (int)strtol(hex, NULL, 16);
+                                k += 2;
+                            } else
+                                c = *k == 'r' ? 13 : *k == 'n' ? 10 :
+                                    *k == 'e' ? 27 : *k == 'b' ? 8 :
+                                    *k == 't' ? 9 : *k;
+                        }
+                        keys[ktail++ % 256] = c;
+                    }
+                }
+            }
+            bench_prompt_clean = clean;
+        }
     }
     if (lcfile) {                       /* the card's common half, $E000-$FFFF, main */
         FILE *f = fopen(lcfile, "wb");

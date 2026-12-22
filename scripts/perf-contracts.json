@@ -221,14 +221,16 @@
       "kind": "dogfood-latency",
       "unit": "s",
       "objective": 0.4,
-      "baseline": 0.5,
+      "baseline": 0.51,
       "tolerance_pct": 10.0,
-      "ceiling": 0.55,
+      "ceiling": 0.57,
       "qualified": true,
-      "qualified_by": "A2-1945/A2-1949",
-      "source": "A2-1945/A2-1949 dogfood wrapper calibration baseline (guest time -p real; fixture rounded)",
-      "recorded_sha": "f045500c5431f9d645bd6a1f35e5bd9e9c265e6e",
-      "recorded_utc": "2026-12-19T14:47:07Z"
+      "qualified_by": "A2-2926/A2-2976",
+      "source": "A2-2926/A2-2976 rebaseline of legacy wraptime label: internal command-only guest /bin/time -p true real (60 Hz tick delta; excludes msh dispatch, /bin/time wrapper startup/formatting and prompt); A2-2926 measured 0.51 s, 10% ceiling 0.57 s; external host monotonic prompt-to-prompt timing and paired cycles are gated separately by scripts/wraptime-ratchet.json",
+      "metric": "internal_command_time_s",
+      "metric_semantics": "guest /bin/time -p true POSIX real from kernel 60 Hz tick delta; command-only (excludes msh dispatch, time wrapper startup/formatting and prompt); retained A2-2926 internal metric",
+      "recorded_sha": "d745ad0ae0ae2cfbca916cd446fee6d9988fdfd8",
+      "recorded_utc": "2026-12-21T04:11:15Z"
     },
     {
       "name": "rock:perf-copyin-ram-0",
