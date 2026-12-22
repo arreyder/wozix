@@ -10,8 +10,8 @@ Two stages:
     then drive them through msh script chunks. Expectations come from
     independent Python models of the shipped command contracts plus literal
     error pins; no host GNU command is used as an oracle.
-  * cardless structural stage (--cardless, or no card in this checkout):
-    validate the tracked hooks, source syntax, independent model vectors,
+  * cardless structural stage (only with --cardless):
+    validate the drop-in wiring, source syntax, independent model vectors,
     matrix construction and known-defect annotations without a card, a2minix
     or simulator build.
 
@@ -43,7 +43,8 @@ NUL/0xFF/0x7F bytes, >600/>1100-byte records, >4 KiB total, and a final
 unterminated line, asserting exact raw output bytes (no silent truncation).
 
 The shipped-binary stage FAILS on missing/corrupt card tools, missing
-a2minix/simulator/toolchain, or any failed case; the cardless stage runs the
+card, a2minix/simulator/toolchain, or any failed case (a missing card never
+falls back to a cardless PASS); the cardless stage runs the
 same model/matrix checks and FAILS on any structural failure. This script
 never reports SKIP.
 """
@@ -60,7 +61,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 CARD = Path(os.environ.get(
     "A2_3203_HDV", str(ROOT / "build" / "disks" / "maux-direct-workstation.hdv")))
 A2MINIX = Path(os.environ.get(
@@ -1678,7 +1679,8 @@ def cardless_check():
     suite = Path(__file__).resolve()
     host_sh = ROOT / "scripts" / "test-host-scripts.sh"
     trunk = ROOT / "scripts" / "test-trunk-ci.sh"
-    for path in (suite, host_sh, trunk):
+    runner = ROOT / "scripts" / "run-host-dropins.sh"
+    for path in (suite, host_sh, trunk, runner):
         ck(path.is_file(), "tracked file present: %s" % path.name, str(path))
     hs = host_sh.read_text(encoding="utf-8", errors="replace") \
         if host_sh.is_file() else ""
@@ -1686,14 +1688,11 @@ def cardless_check():
         if trunk.is_file() else ""
     src = suite.read_text(encoding="utf-8", errors="replace") \
         if suite.is_file() else ""
-    hook = "scripts/test-a2-3203-cmd-opt.py"
-    ck(hook in hs, "test-host-scripts.sh wires A2-3203 suite")
-    ck(hook in tr, "test-trunk-ci.sh wires A2-3203 suite")
-    ck(hs.count(hook) == 1, "test-host-scripts.sh has one A2-3203 hook")
-    ck(tr.count(hook) == 1, "test-trunk-ci.sh has one A2-3203 hook")
+    ck(suite.parent == ROOT / "scripts" / "host-tests.d",
+       "suite is a direct drop-in under scripts/host-tests.d", str(suite))
+    ck("run-host-dropins.sh" in hs, "test-host-scripts.sh runs the drop-ins")
+    ck("run-host-dropins.sh" in tr, "test-trunk-ci.sh runs the drop-ins")
     ck("--cardless" in src, "suite declares --cardless mode")
-    ck("A2-3203" in tr and "--host-only" in tr,
-       "trunk host-only carries A2-3203 hook")
     for marker in ("vrEmu6502", "a2minix", "os" + os.sep + "maux",
                    "KNOWN DEFECT", "A2-775", "A2-3285"):
         ck(marker in src, "suite marker: %s" % marker)
@@ -1793,7 +1792,7 @@ def cardless_check():
 def main():
     ap = argparse.ArgumentParser(
         description="A2-3203 shipped 65C02 nice/nohup/time/timeout "
-                    "option/IO suite (cardless structural fallback)")
+                    "option/IO suite")
     ap.add_argument("--cardless", action="store_true",
                     help="run structural/model checks only (no card boot)")
     ap.add_argument("--card", help="workstation card HDV (default: "
@@ -1804,15 +1803,10 @@ def main():
         CARD = Path(args.card)
     if args.cardless:
         return cardless_check()
-    if args.card and (not CARD.is_file() or CARD.stat().st_size == 0):
-        fail("workstation card missing/empty: %s" % CARD)
     if not CARD.is_file() or CARD.stat().st_size == 0:
-        print("A2-3203: workstation card not present in this checkout: %s" %
-              CARD)
-        print("A2-3203: running cardless structural stage; build the card "
-              "with scripts/build-direct-workstation-image.sh for the "
-              "shipped-binary stage")
-        return cardless_check()
+        fail("workstation card missing/empty: %s (build it with "
+             "scripts/build-direct-workstation-image.sh, or pass --cardless "
+             "for the structural stage only)" % CARD)
     card_sha = hashlib.sha256(CARD.read_bytes()).hexdigest()
     a2m = ensure_a2minix()
     print("A2-3203 card: %s sha256=%s" % (CARD, card_sha))
