@@ -138,7 +138,7 @@ def _(g):
 def _(g):
     st, out, err, _ = g.run("cat", ["f1", "nope", "f2"], b"", {"f1": APPLE, "f2": b"z\x8d"})
     eq("status", st, 1); eq("stdout", out, APPLE + b"z\x8d")
-    eq("stderr", err, hi("cat: cannot open nope") + hi("cat: nope: Is a directory"))
+    eq("stderr", err, hi("cat: cannot open nope"))
 
 @case("cat lone dash splices stdin repeatedly")
 def _(g):
@@ -151,7 +151,7 @@ def _(g):
     eq("status", st, 0); eq("stdout", out, APPLE)
     st, out, err, _ = g.run("cat", ["f1", "-u"], b"", {"f1": APPLE})
     eq("status", st, 1); eq("stdout", out, APPLE)
-    eq("stderr", err, hi("cat: cannot open -u") + hi("cat: -u: Is a directory"))
+    eq("stderr", err, hi("cat: cannot open -u"))
 
 @case("cat -u alone copies stdin")
 def _(g):
@@ -161,7 +161,7 @@ def _(g):
 @case("cat -- is a filename (own parser, no GETOPT)")
 def _(g):
     st, out, err, _ = g.run("cat", ["--"], b"")
-    eq("status", st, 1); eq("stderr", err, hi("cat: cannot open --") + hi("cat: --: Is a directory"))
+    eq("status", st, 1); eq("stderr", err, hi("cat: cannot open --"))
 
 @case("cat directory refused via GFI, exit 1")
 def _(g):
