@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
-"""A2-3093: shipped sbase /bin/cat and /bin/tail on the real card in sim.
+"""A2-3093/A2-3356: shipped sbase /bin/tail + retained native /bin/cat in sim.
 
 Boots the ACTUAL maux-direct-workstation.hdv built by
-scripts/build-direct-workstation-image.sh, proves /bin/cat and /bin/tail
-are build/bin/ports/{cat,tail}.bin, checks the bar-1 machine-readable
-/bin manifest against the image bytes, then exercises the shipped 65C02
-binaries in the guest against exact Python oracles:
+scripts/build-direct-workstation-image.sh, proves /bin/tail is
+build/bin/ports/tail.bin and /bin/cat is the retained native release
+third_party/src/maux-patched/build/cat.bin (A2-3356 SIZE-01), checks the
+bar-1 machine-readable /bin manifest against the image bytes (including
+nice/renice source provenance and the explicit release inventory), then
+exercises the shipped 65C02 binaries in the guest against exact Python
+oracles:
   * Unix LF ($0A), Apple II CR/high-bit ($8D), low CR, CRLF (both $8D LF
     and $0D $0A), mixed endings, all-high-bit text and mixed high-bit;
   * blank lines, empty files and final unterminated lines;
   * records >255 B and >512 B, and 2000-line / >=16 KiB LF, CR and
     all-high-bit stress corpora (file, stdin and pipe) with no OOM and no
     silent truncation, including tail -n 2000 and cat byte identity;
-  * cat byte-exact raw copy (LF/CR/high-bit/mixed round-trip verbatim);
+  * cat byte-exact raw copy (LF/CR/high-bit/mixed round-trip verbatim) and
+    native EISDIR/missing-operand diagnostics;
   * tail line modes (-n N, -N, +N drop, default, -m), raw byte mode -c
     (exact byte tail, +N drop), file arguments, stdin (`-`/redirect) and
-    pipes, multi-file headers, missing-file continuation;
+    pipes, multi-file headers, missing-file continuation, directory EISDIR,
+    long-prefix/short-suffix windows that drop a >0x4800 B line and still
+    succeed, and -f follow decode/CR carry across appended chunks;
   * exact raw stdout for cat and tail -c, exact normalized maux-text stdout
     for tail line/-m modes, exact stderr where specified, exact exit codes.
 
 The guest corpus is split into <=2900 B msh scripts (msh slurp cap), and
-the 2000-line stress corpus runs in a second fresh-card boot so the small
+the 2000-line stress/follow corpus runs in fresh-card boots so the small
 minix root volume never fills.
 
 usage: check-a2-3093-workstation-tail-cat-sim.py SIM SPROM WORKDIR CARD ROOT
@@ -42,7 +48,7 @@ CARD = Path(CARD)
 A2M = ROOT / 'build' / 'tools' / 'a2minix'
 if not A2M.exists():
     sys.exit('check-a2-3093-workstation-tail-cat-sim: missing %s' % A2M)
-CAT_BIN = ROOT / 'build' / 'bin' / 'ports' / 'cat.bin'
+CAT_BIN = ROOT / 'third_party' / 'src' / 'maux-patched' / 'build' / 'cat.bin'
 TAIL_BIN = ROOT / 'build' / 'bin' / 'ports' / 'tail.bin'
 for p in (CAT_BIN, TAIL_BIN):
     if not p.exists():
@@ -197,6 +203,16 @@ check(len(large_lf) == 50 * 1001 and len(large_lf) > 0x4800,
 fixtures['large_lf'] = (large_lf, large_lf)
 overcap_raw = b'y' * 20000 + b'\n'
 fixtures['overcap_lf'] = (overcap_raw, overcap_raw)
+# A2-3356 TAIL-03: >0x4800 B one-line prefix followed by short lines.
+# The over-long line is dropped before the final N-line window, so tail -n 10
+# (and default) succeeds; -n 20 still includes it and must report the cap.
+lp_short = b''.join(b's%02d\n' % i for i in range(1, 16))
+longprefix_lf = b'P' * 20000 + b'\n' + lp_short
+check(len(longprefix_lf) > 0x4800 and
+      len(longprefix_lf.split(b'\n')[0]) == 20000,
+      'long-prefix fixture is %d B (> 0x4800 B) with 15 short lines'
+      % len(longprefix_lf))
+fixtures['longprefix_lf'] = (longprefix_lf, longprefix_lf)
 check(len(overcap_raw) > 0x4800,
       'over-cap single line fixture is %d B > 0x4800 B'
       % len(overcap_raw))
@@ -207,13 +223,13 @@ tail_card_rc, tail_card = a2cat(CARD, '/bin/tail')
 cat_build = CAT_BIN.read_bytes()
 tail_build = TAIL_BIN.read_bytes()
 check(cat_card_rc == 0 and cat_card == cat_build,
-      'card /bin/cat is byte-identical to build/bin/ports/cat.bin (%d B)'
+      'card /bin/cat is byte-identical to retained native release cat.bin (%d B)'
       % len(cat_build))
 check(tail_card_rc == 0 and tail_card == tail_build,
       'card /bin/tail is byte-identical to build/bin/ports/tail.bin (%d B)'
       % len(tail_build))
 check(0 < len(cat_build) < 0xB700,
-      'sbase cat binary is %d B (< 46848 B userland image cap)'
+      'retained native cat binary is %d B (< 46848 B userland image cap)'
       % len(cat_build))
 check(0 < len(tail_build) < 0xB700,
       'sbase tail binary is %d B (< 46848 B userland image cap)'
@@ -234,36 +250,76 @@ if manifest_path.is_file():
     check(doc.get('bin_count') == len(bin_names) and
           sorted(doc.get('entries', {})) == bin_names,
           'manifest covers all %d /bin entries' % len(bin_names))
+    entries = doc.get('entries', {})
     for name, data in (('cat', cat_build), ('tail', tail_build)):
-        e = doc.get('entries', {}).get(name, {})
+        e = entries.get(name, {})
         digest = hashlib.sha256(data).hexdigest()
         check(e.get('hash') == 'sha256:' + digest and
               e.get('sha256') == digest and e.get('size') == len(data),
               'manifest /bin/%s hash/size match shipped bytes' % name)
-        check(e.get('source') == 'third_party/src/sbase/%s.c' % name and
-              e.get('version', '').startswith('sbase ') and
-              e.get('build') ==
-              '-Oz -ffunction-sections -fdata-sections '
-              '(build/bin/ports/%s.bin)' % name and
-              e.get('flags') == '-Oz -ffunction-sections -fdata-sections' and
-              bool(e.get('toolchain')) and bool(e.get('patch_series_sha256')),
-              'manifest /bin/%s source/version/build/toolchain/flags complete'
-              % name)
+    ce = entries.get('cat', {})
+    check(ce.get('source') ==
+          'maux 1.0 release (third_party/src/maux-patched play.po)' and
+          ce.get('version') == 'maux-1.0' and
+          ce.get('build') == 'release /bin overlay from play.po' and
+          ce.get('toolchain') == 'maux 1.0 65C02 release',
+          'manifest retained /bin/cat is attributed to explicit maux release')
+    te = entries.get('tail', {})
+    check(te.get('source') == 'third_party/src/sbase/tail.c' and
+          te.get('version', '').startswith('sbase ') and
+          te.get('build') ==
+          '-Oz -ffunction-sections -fdata-sections '
+          '(build/bin/ports/tail.bin)' and
+          te.get('flags') == '-Oz -ffunction-sections -fdata-sections' and
+          bool(te.get('toolchain')) and bool(te.get('patch_series_sha256')),
+          'manifest /bin/tail source/version/build/toolchain/flags complete')
+    # A2-3356 MAN-02: regression guard for extract_list() trailing comments.
+    for name in ('nice', 'renice'):
+        e = entries.get(name, {})
+        check(e.get('source') == 'apps/maux/%s.c' % name and
+              e.get('build') == 'llvm-mos-repaired maux-llvm app' and
+              e.get('version', '').startswith('wozix@') and
+              bool(e.get('toolchain')),
+              'manifest /bin/%s is attributed to apps/maux/%s.c' %
+              (name, name))
+    # A2-3119: patched maux sort/uniq are no longer plain release overlay.
+    for name in ('sort', 'uniq'):
+        e = entries.get(name, {})
+        check(e.get('source') == 'third_party/src/maux-patched (patch 0043)' and
+              e.get('version', '').endswith('+ 43 lab patches') and
+              e.get('build') == 'Merlin32 (os/maux/build.sh patched)' and
+              e.get('toolchain') == 'Merlin32 (maux-patched build)',
+              'manifest /bin/%s is attributed to patched maux 0043' % name,
+              repr(e))
+    release_only = sorted(
+        n for n, e in entries.items()
+        if e.get('source') ==
+        'maux 1.0 release (third_party/src/maux-patched play.po)')
+    check(len(release_only) == 59 and 'cat' in release_only and
+          'nice' not in release_only and 'tail' not in release_only and
+          'sort' not in release_only and 'uniq' not in release_only,
+          'manifest explicit release inventory is %d tools (cat retained, '
+          'nice/renice/tail/sort/uniq attributed elsewhere)' % len(release_only),
+          repr(len(release_only)))
 
-# A2-3335 MAN-01: the on-card /etc/bin-manifest.txt carries all five promoted
-# sbase rows (wc/cut/paste/cat/tail), not just the host-side JSON sidecar.
+# A2-3335 MAN-01/A2-3356/A2-3119: the on-card /etc/bin-manifest.txt carries the
+# four promoted sbase rows (wc/cut/paste/tail) plus main's sort/uniq native rows,
+# not just the host-side JSON sidecar.
 trc, traw = a2cat(CARD, '/etc/bin-manifest.txt')
 tlines = traw.decode('latin-1').splitlines() if trc == 0 else []
-check(trc == 0 and len(tlines) == 6,
-      'card /etc/bin-manifest.txt is readable with header + 5 rows',
+check(trc == 0 and len(tlines) == 7,
+      'card /etc/bin-manifest.txt is readable with header + 6 rows '
+      '(wc/cut/paste/tail + sort/uniq, A2-3119)',
       'rc=%d lines=%d' % (trc, len(tlines)))
 check(bool(tlines) and tlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
       'card /etc/bin-manifest.txt header is the 7-column TSV contract',
       repr(tlines[:1]))
 trow_names = []
-for tool, patch in (('cat', '0011-tail-cat-maux-conformance.patch'),
-                    ('tail', '0011-tail-cat-maux-conformance.patch')):
+for tool, patch in (('tail', '0011-tail-cat-maux-conformance.patch'),
+                    ('wc', '0013-maux-wc-cut-paste-raw-io.patch'),
+                    ('cut', '0013-maux-wc-cut-paste-raw-io.patch'),
+                    ('paste', '0013-maux-wc-cut-paste-raw-io.patch')):
     brc_t, bcard_t = a2cat(CARD, '/bin/' + tool)
     rows = [l for l in tlines[1:] if l.startswith(tool + '\t')]
     fields = rows[0].split('\t') if len(rows) == 1 else []
@@ -276,9 +332,20 @@ for tool, patch in (('cat', '0011-tail-cat-maux-conformance.patch'),
           '-Oz -ffunction-sections -fdata-sections' in fields[3],
           'card /etc/bin-manifest.txt /bin/%s row sha256/bytes/source match'
           % tool, repr(rows[:1]))
+for tool in ('sort', 'uniq'):
+    brc_t, bcard_t = a2cat(CARD, '/bin/' + tool)
+    rows = [l for l in tlines[1:] if l.startswith(tool + '\t')]
+    fields = rows[0].split('\t') if len(rows) == 1 else []
+    want_sha = hashlib.sha256(bcard_t).hexdigest() if brc_t == 0 else ''
+    check(len(rows) == 1 and len(fields) == 7 and
+          fields[0] == tool and fields[4] == want_sha and
+          fields[5] == str(len(bcard_t)) and 'patch 0043' in fields[1] and
+          all(fields[i] for i in (1, 2, 3, 6)),
+          'card /etc/bin-manifest.txt /bin/%s native row sha256/bytes/source match'
+          % tool, repr(rows[:1]))
 all_trows = sorted(l.split('\t', 1)[0] for l in tlines[1:] if l.strip())
-check(all_trows == ['cat', 'cut', 'paste', 'tail', 'wc'],
-      'card /etc/bin-manifest.txt has exactly the five promoted sbase rows',
+check(all_trows == ['cut', 'paste', 'sort', 'tail', 'uniq', 'wc'],
+      'card /etc/bin-manifest.txt has the promoted sbase + sort/uniq rows',
       repr(all_trows))
 
 rrc, rc_raw = a2cat(CARD, '/etc/rc.conf')
@@ -332,15 +399,18 @@ add('cat_stdin_dash_mixed', 'cat - < %s' % fixture_path('mixed'),
     fixtures['mixed'][0], raw_out=True)
 add('cat_stdin_empty', 'cat < %s' % fixture_path('empty'), b'',
     raw_out=True)
+cat_missing_err = (b'cat: cannot open /root/a3093-no-such\n'
+                   b'cat: /root/a3093-no-such: Is a directory\n')
 add('cat_err_missing', 'cat %s' % NOFILE, b'', 1,
-    err_want=b'cat: open /root/a3093-no-such: No such file or directory\n')
+    err_want=cat_missing_err)
 add('cat_err_missing_continue', 'cat %s %s' % (NOFILE,
                                                fixture_path('cr_ascii')),
     fixtures['cr_ascii'][0], 1,
-    err_want=b'cat: open /root/a3093-no-such: No such file or directory\n',
+    err_want=cat_missing_err, raw_out=True)
+add('cat_err_late_u', 'cat %s -u' % fixture_path('lf'),
+    fixtures['lf'][0], 1,
+    err_want=b'cat: cannot open -u\ncat: -u: Is a directory\n',
     raw_out=True)
-add('cat_err_usage', 'cat -z %s' % fixture_path('lf'), b'', 1,
-    err_want=CAT_USAGE)
 add('cat_err_dir', 'cat /root/a3093-adir', b'', 1,
     err_want=b'cat: /root/a3093-adir: Is a directory\n')
 add('cat_err_dir_continue',
@@ -439,6 +509,12 @@ add('tail_err_missing', 'tail -n 2 %s' % NOFILE, b'', 1,
 add('tail_err_usage', 'tail -z %s' % fixture_path('lf'), b'', 1,
     err_want=TAIL_USAGE)
 add('tail_err_narg', 'tail -n', b'', 1, err_want=TAIL_USAGE)
+add('tail_err_dir', 'tail -n 2 /root/a3093-adir', b'', 1,
+    err_want=b'tail: /root/a3093-adir: Is a directory\n')
+add('tail_err_dir_continue',
+    'tail -n 2 %s /root/a3093-adir' % fixture_path('lf'),
+    hdr_lf + tail_lines_oracle(fixtures['lf'][1], 2), 1,
+    err_want=b'tail: /root/a3093-adir: Is a directory\n')
 
 # --- tail -c: raw byte-exact mode independent of line endings. ---
 for enc in fixtures:
@@ -548,6 +624,20 @@ add('stress_large_tail_m16000_pipe',
 add('stress_overcap_n1', 'tail -n 1 %s' % fixture_path('overcap_lf'),
     b'', 1, err_want=OVER_CAP_ERR, stress=True)
 add('stress_overcap_m20000', 'tail -m 20000 %s' % large_p,
+    b'', 1, err_want=OVER_CAP_ERR, stress=True)
+# A2-3356 TAIL-03: long-prefix/short-suffix window drop semantics.
+lp_p = fixture_path('longprefix_lf')
+lp_last10 = b''.join(lp_short.splitlines(keepends=True)[-10:])
+lp_last15 = lp_short
+add('stress_longprefix_tail_default', 'tail %s' % lp_p,
+    lp_last10, stress=True)
+add('stress_longprefix_tail_n10', 'tail -n 10 %s' % lp_p,
+    lp_last10, stress=True)
+add('stress_longprefix_tail_n10_pipe',
+    'cat %s | tail -n 10' % lp_p, lp_last10, stress=True)
+add('stress_longprefix_tail_n15', 'tail -n 15 %s' % lp_p,
+    lp_last15, stress=True)
+add('stress_longprefix_tail_n20_overcap', 'tail -n 20 %s' % lp_p,
     b'', 1, err_want=OVER_CAP_ERR, stress=True)
 
 check(len(normal_tests) >= 150 and len(stress_tests) >= 16,
@@ -719,13 +809,84 @@ def run_boot(tag, tests, fixture_names, final_marker, fixture_dirs=()):
     return rcs
 
 
+def run_follow_boot():
+    """A2-3356 TAIL-02: tail -f decode + carried CRLF state across appends."""
+    bdir = WORK / 'follow'
+    bdir.mkdir(parents=True, exist_ok=True)
+    card = bdir / 'card.hdv'
+    shutil.copyfile(CARD, card)
+    initial = b'init1\ninit2\r'
+    chunks = {
+        'c1': b'\nAP1\nAP2\n',       # leading LF collapses initial CR+LF
+        'c2a': b'X\r',               # trailing CR carries into next read
+        'c2b': b'\nY\r\nZ\r',       # leading LF swallowed; Y CRLF; Z CR
+        'c3': b'\x8dhi\x8d',         # high-bit CR: blank line then hi
+    }
+    expected = b'init1\ninit2\nAP1\nAP2\nX\nY\nZ\n\nhi\n'
+    script = (b'tail -f /root/a3093-flog > /root/a3093-fout '
+              b'2> /root/a3093-ferr &\n'
+              b'sleep 2\n'
+              b'cat /root/a3093-c1 >> /root/a3093-flog\n'
+              b'sleep 2\n'
+              b'cat /root/a3093-c2a >> /root/a3093-flog\n'
+              b'sleep 2\n'
+              b'cat /root/a3093-c2b >> /root/a3093-flog\n'
+              b'sleep 2\n'
+              b'cat /root/a3093-c3 >> /root/a3093-flog\n'
+              b'sleep 2\n'
+              b'echo FOLLOWDONE > /root/a3093-frc\n')
+    staged = [('a3093-flog', initial, '0644'),
+              ('a3093-follow.msh', script, '0755')]
+    for name, data in chunks.items():
+        staged.append(('a3093-' + name, data, '0644'))
+    for guest, data, mode in staged:
+        host = bdir / guest
+        host.write_bytes(data)
+        prc, perr = a2put(card, host, '/root/' + guest, mode)
+        check(prc == 0, 'follow: staged /root/%s' % guest, perr)
+    boot = bdir / 'card.boot'
+    with open(card, 'rb') as f, open(boot, 'wb') as g:
+        g.write(f.read(512))
+    saved = bdir / 'card-after.hdv'
+    typed = 'msh /root/a3093-follow.msh; echo A""3093DONE\r'
+    args = [SIM, str(boot), SPROM, str(card),
+            '--mockingboard', '--settle', '12000000', '--max',
+            '2000000000', '--save', str(saved), '--on', 'a2e0$', typed,
+            '--until', 'A3093DONE']
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=1800)
+        sim_rc = proc.returncode
+        sim_out = proc.stdout.decode('latin-1', 'replace')
+    except subprocess.TimeoutExpired:
+        check(False, 'follow: sim boot completed within 1800 s')
+        sim_rc = -1
+        sim_out = ''
+    else:
+        check(sim_rc == 0, 'follow: sim boot exited 0 (rc=%d)' % sim_rc)
+    check('A3093DONE' in sim_out,
+          'follow: console reached the A3093DONE stop marker')
+    frc, fraw = a2cat(saved, '/root/a3093-frc')
+    check(frc == 0 and b'FOLLOWDONE' in guest_norm(fraw),
+          'follow: guest completed all append chunks', repr(fraw[:80]))
+    orc, oraw = a2cat(saved, '/root/a3093-fout')
+    got = guest_norm(oraw) if orc == 0 else None
+    check(orc == 0 and got == expected,
+          'tail -f decode/CRLF carry across initial + 4 async append reads',
+          'rc=%d got=%r want=%r' %
+          (orc, (got if got is not None else b'')[:160], expected))
+    erc, eraw = a2cat(saved, '/root/a3093-ferr')
+    check(erc == 0 and guest_norm(eraw) == b'',
+          'tail -f stderr empty', repr(eraw[:160]))
+
+
 normal_fixtures = [n for n in fixtures if not n.startswith('stress_')]
 stress_fixtures = ['stress_lf', 'stress_cr', 'stress_hicr',
-                   'large_lf', 'overcap_lf']
+                   'large_lf', 'overcap_lf', 'longprefix_lf']
 normal_rcs = run_boot('normal', normal_tests, normal_fixtures,
                       'tail_m5_pipe_long600_cr', ('/root/a3093-adir',))
 stress_rcs = run_boot('stress', stress_tests, stress_fixtures,
                       'stress_tail_m100_lf')
+run_follow_boot()
 cats = sum(1 for r in normal_tests if r[0].startswith('cat_'))
 tails = sum(1 for r in normal_tests if r[0].startswith('tail_'))
 check(cats >= 30, '%d cat tests executed (>=30)' % cats)
@@ -738,8 +899,12 @@ check(len(normal_tests) + len(stress_tests) >= 180,
 for required in ('stress_large_tail_default', 'stress_large_tail_n18',
                  'stress_large_tail_m16000', 'stress_overcap_n1',
                  'stress_overcap_m20000', 'cat_err_dir',
-                 'cat_err_dir_continue'):
-    check(required in seen, 'required A2-3335 case %s present' % required)
+                 'cat_err_dir_continue', 'tail_err_dir',
+                 'tail_err_dir_continue', 'stress_longprefix_tail_n10',
+                 'stress_longprefix_tail_n15',
+                 'stress_longprefix_tail_n20_overcap'):
+    check(required in seen,
+          'required A2-3335/A2-3356 case %s present' % required)
 
 if fails:
     print('check-a2-3093-workstation-tail-cat-sim: FAIL %d/%d'

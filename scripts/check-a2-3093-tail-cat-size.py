@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""A2-3093/A2-3335 MAN-01: cat/tail binary, BSS and heap deltas + manifest.
+"""A2-3093/A2-3335/A2-3356 MAN-01 + SIZE-01: tail binary/BSS/heap delta + manifest.
 
-Compares the replaced native-asm /bin/{cat,tail} binaries
-(third_party/src/maux-patched/build/{cat,tail}.bin, with their `dum` arena
-sizes read from the assembly source and liba BSS from libabss.s) with the
-promoted LLVM-MOS sbase port ELFs (build/bin/ports/{cat,tail}.bin.elf), runs
-check-tool-stack.py, and byte-verifies all five /etc/bin-manifest.txt rows
+Compares the replaced native-asm /bin/tail binary
+(third_party/src/maux-patched/build/tail.bin, with its `dum` arena size read
+from the assembly source and liba BSS from libabss.s) with the promoted
+LLVM-MOS sbase tail ELF (build/bin/ports/tail.bin.elf), runs
+check-tool-stack.py, verifies the retained native release /bin/cat is still
+byte-identical to third_party/src/maux-patched/build/cat.bin (0 B delta;
+A2-3356 SIZE-01 avoids the +9,761 B sbase-cat bloat), and byte-verifies all
+six /etc/bin-manifest.txt rows (four promoted sbase + patched sort/uniq)
 against the shipped card bytes.
 
 usage: check-a2-3093-tail-cat-size.py [--json FILE] CARD ROOT
@@ -19,9 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-TOOLS = ('cat', 'tail')
-PATCH = {'cat': '0011-tail-cat-maux-conformance.patch',
-         'tail': '0011-tail-cat-maux-conformance.patch',
+TOOLS = ('tail',)
+PATCH = {'tail': '0011-tail-cat-maux-conformance.patch',
          'wc': '0013-maux-wc-cut-paste-raw-io.patch',
          'cut': '0013-maux-wc-cut-paste-raw-io.patch',
          'paste': '0013-maux-wc-cut-paste-raw-io.patch'}
@@ -203,33 +205,50 @@ def main():
                 (new_bin.stat().st_size + bss_total) -
                 (old_bin.stat().st_size + liba_bss + old_arena)),
         }
-        if tool == 'cat' and heap_limit <= 0:
-            die('cat heap limit invalid')
         if tool == 'tail' and heap_limit < 0x4800:
             die('tail heap limit %d < 0x4800 global cap' % heap_limit)
-    # Verify on-card /etc/bin-manifest.txt rows (all five promoted tools).
+    # A2-3356 SIZE-01: native release /bin/cat stays unchanged (+0 B).
+    cat_native = root / 'third_party/src/maux-patched/build/cat.bin'
+    if not cat_native.exists():
+        die('missing %s' % cat_native)
+    cr = subprocess.run([str(a2m), 'cat', str(card), '/bin/cat'],
+                        capture_output=True)
+    if cr.returncode != 0:
+        die('cannot read card /bin/cat')
+    if cr.stdout != cat_native.read_bytes():
+        die('card /bin/cat is not retained native release cat')
+    summary['cat_retained_native'] = {
+        'bin_bytes': cat_native.stat().st_size,
+        'bin_sha256': sha256_file(cat_native),
+        'bin_delta': 0,
+        'note': 'A2-3356 SIZE-01: native maux 1.0 release cat kept unchanged; '
+                'byte-exact raw copy and EISDIR already present',
+    }
+    # Verify on-card /etc/bin-manifest.txt rows (four promoted sbase tools
+    # plus main's A2-3119 patched sort/uniq rows).
     raw = subprocess.run([str(a2m), 'cat', str(card),
                           '/etc/bin-manifest.txt'],
                          capture_output=True)
     if raw.returncode != 0:
         die('cannot read card /etc/bin-manifest.txt')
     lines = raw.stdout.decode('latin-1').splitlines()
-    if (len(lines) != 6 or lines[0] !=
+    if (len(lines) != 7 or lines[0] !=
             '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain'):
-        die('card /etc/bin-manifest.txt is not header + 5 rows')
+        die('card /etc/bin-manifest.txt is not header + 6 rows')
     rows = {}
     for line in lines[1:]:
         f = line.split('\t')
         if len(f) != 7:
             die('bad manifest row: %r' % line)
         rows[f[0]] = f
-    if sorted(rows) != sorted(['wc', 'cut', 'paste', 'cat', 'tail']):
+    if sorted(rows) != sorted(['wc', 'cut', 'paste', 'tail', 'sort', 'uniq']):
         die('unexpected manifest rows: %r' % sorted(rows))
     for tool, f in rows.items():
         b = subprocess.run([str(a2m), 'cat', str(card), '/bin/' + tool],
                            capture_output=True).stdout
+        want_src = PATCH.get(tool, 'patch 0043')
         if f[4] != hashlib.sha256(b).hexdigest() or \
-                f[5] != str(len(b)) or PATCH[tool] not in f[1]:
+                f[5] != str(len(b)) or want_src not in f[1]:
             die('manifest row mismatch for %s' % tool)
     summary['manifest_rows'] = {
         t: {'bytes': int(f[5]), 'sha256': f[4], 'source': f[1]}
@@ -238,8 +257,8 @@ def main():
     if args.json:
         Path(args.json).write_text(text)
     print(text, end='')
-    print('check-a2-3093-tail-cat-size: PASS (%d tools, 5 manifest rows)'
-          % len(TOOLS))
+    print('check-a2-3093-tail-cat-size: PASS (%d tool, 6 manifest rows, '
+          'native cat retained)' % len(TOOLS))
     return 0
 
 

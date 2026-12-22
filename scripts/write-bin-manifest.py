@@ -25,13 +25,32 @@ from pathlib import Path
 SBASE_PIN = 'c546c3a5724c81cee9a11d816a38ccdf17472129'
 KERNEL_TREE = {'bye', 'shutdown', 'halt', 'reboot'}
 SOURCE_ALIAS = {'peek': 'mem', 'poke': 'mem'}
+# A2-3356 MAN-02: explicit upstream maux 1.0 release /bin inventory.  Any
+# image /bin entry not covered by a known staging list, source alias, kernel
+# hard link, msh.real or this explicit release list is a hard build error
+# instead of being silently attributed to the release overlay.
+RELEASE_BINS = frozenset({
+    'basename', 'cal', 'cat', 'chtyp', 'chvt', 'cp', 'csplit', 'diff',
+    'dirname', 'echo', 'env', 'ex', 'expand', 'expr', 'false', 'file',
+    'fold', 'grep', 'head', 'join', 'kill', 'make', 'man', 'mkdir', 'more',
+    'mv', 'nl', 'nm', 'nohup', 'nulib2', 'od', 'patch', 'pathchk', 'pr',
+    'printf', 'ps', 'pwd', 'realpath', 'reset', 'rm', 'rmdir', 'sed', 'sh',
+    'sleep', 'split', 'strings', 'sum', 'tee', 'timeout', 'tip',
+    'true', 'tsort', 'tty', 'uname', 'unexpand', 'uudecode',
+    'uuencode', 'vi', 'xargs',
+})
 
 
 def extract_list(text, var):
     out = set()
-    for m in re.finditer(r'^%s="(.*)"$' % re.escape(var), text,
+    # A2-3356 MAN-02: allow a trailing comment (e.g. CLASSIC="$CLASSIC nice
+    # renice" # A2-1619) and skip variable references; otherwise nice/renice
+    # were dropped and misattributed to the release overlay.
+    for m in re.finditer(r'^%s="([^"]*)"' % re.escape(var), text,
                          re.MULTILINE):
-        out.update(m.group(1).split())
+        for tok in m.group(1).split():
+            if not tok.startswith('$'):
+                out.add(tok)
     return out
 
 
@@ -183,6 +202,13 @@ def main():
                 'build': 'llvm-mos-repaired maux-llvm app (Makefile alias)',
                 'toolchain': llvm_toolchain,
             })
+        elif name == 'msh.real':
+            entry.update({
+                'source': 'apps/maux/msh.c (staged as /bin/msh.real)',
+                'version': 'wozix@%s' % (args.git_sha or 'worktree'),
+                'build': 'llvm-mos-repaired maux-llvm app (A2-1494)',
+                'toolchain': llvm_toolchain,
+            })
         elif name in tools or name in classic:
             rel = 'apps/maux/%s.c' % name
             if not (root / rel).is_file():
@@ -193,13 +219,25 @@ def main():
                 'build': 'llvm-mos-repaired maux-llvm app',
                 'toolchain': llvm_toolchain,
             })
-        else:
+        elif name in ('sort', 'uniq'):
+            # A2-3119: patched native-asm maux tools, not plain release overlay.
+            entry.update({
+                'source': 'third_party/src/maux-patched (patch 0043)',
+                'version': 'a6cc1a2bc86aa0fae728cc4eeeb2b55efbed5912 + 43 lab patches',
+                'build': 'Merlin32 (os/maux/build.sh patched)',
+                'toolchain': 'Merlin32 (maux-patched build)',
+            })
+        elif name in RELEASE_BINS:
             entry.update({
                 'source': 'maux 1.0 release (third_party/src/maux-patched play.po)',
                 'version': 'maux-1.0',
                 'build': 'release /bin overlay from play.po',
                 'toolchain': 'maux 1.0 65C02 release',
             })
+        else:
+            sys.exit('write-bin-manifest: unrecognised /bin/%s not in '
+                     'sbase/tools/classic/kernel/alias/msh.real/'
+                     'RELEASE_BINS' % name)
         entries[name] = entry
         bin_map[name] = bin_entry
 

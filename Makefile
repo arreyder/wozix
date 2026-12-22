@@ -834,7 +834,7 @@ $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 # Ports: upstream C utilities built unmodified as native maux commands
 # (ports/*/README.md has provenance). Sources: scripts/fetch-ports.sh.
 SBASE := third_party/src/sbase
-PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink grep sort wc cut paste cat tail
+PORTS_SBASE := sha256sum sha1sum md5sum sha512sum yes rev sponge printenv which mktemp cols test unlink grep sort wc cut paste tail
 SBASE_LIBUTIL := crypt eprintf fshut md5 sha1 sha256 sha512 ealloc strlcpy strlcat reallocarray concat getlines linecmp parseoffset strsep strtonum unescape writeall strcasestr eregcomp memmem
 SBASE_LIBUTF := fgetrune fputrune rune utf utftorunestr runetype
 PORTS := $(BUILD)/ports
@@ -857,8 +857,8 @@ $(PORTS)/sbase/libutil.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a $(LLVM_STA
 	for f in $(SBASE_LIBUTF); do \
 	  $(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -c -o $(@D)/obj/utf_$$f.o $(SBASE_SRC)/libutf/$$f.c || exit 1; done
 	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj/,$(addsuffix .o,$(SBASE_LIBUTIL))) $(addprefix $(@D)/obj/utf_,$(addsuffix .o,$(SBASE_LIBUTF)))
-# A2-3092: separate -Oz libutil/libutf archive for only the three promoted
-# 65C02 tools (wc/cut/paste) so the other sbase ports stay byte-identical.
+# A2-3092/A2-3093: separate -Oz libutil/libutf archive for the promoted
+# 65C02 tools (wc/cut/paste/tail) so the other sbase ports stay byte-identical.
 $(PORTS)/sbase/libutil-oz.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a $(LLVM_STAMP)
 	@mkdir -p $(@D)/obj-oz
 	for f in $(SBASE_LIBUTIL); do \
@@ -876,13 +876,14 @@ $(BIN)/ports/sha512sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAU
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/sha512sum.c $(PORTS)/sbase/libutil.a
 
-# A2-3092/A2-3093: promoted 65C02 sbase ports (wc/cut/paste/cat/tail) use
+# A2-3092/A2-3093: promoted 65C02 sbase ports (wc/cut/paste/tail) use
 # -Oz plus function/data sections and the separate -Oz libutil archive;
-# other sbase ports stay -Os and byte-identical.
+# other sbase ports stay -Os and byte-identical (patch 0011 touches only
+# tail.c; native release /bin/cat is kept unchanged for the workstation).
 $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Os -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil.a
-SBASE_PROMOTED := wc cut paste cat tail
+SBASE_PROMOTED := wc cut paste tail
 $(addprefix $(BIN)/ports/,$(addsuffix .bin,$(SBASE_PROMOTED))): $(BIN)/ports/%.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil-oz.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/$*.c $(PORTS)/sbase/libutil-oz.a

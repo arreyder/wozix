@@ -400,9 +400,9 @@ for tool in ('wc', 'cut', 'paste'):
 
 mrc_m, mraw_m = a2cat(CARD, '/etc/bin-manifest.txt')
 mlines = mraw_m.decode('latin-1').splitlines() if mrc_m == 0 else []
-check(mrc_m == 0 and len(mlines) == 13,
-      'card /etc/bin-manifest.txt is readable with header + 12 rows '
-      '(wc/cut/paste/cat/tail sbase + sort/uniq/nl/expand/unexpand native A2-3119/A2-3321 + echo/printf native A2-3199)',
+check(mrc_m == 0 and len(mlines) == 12,
+      'card /etc/bin-manifest.txt is readable with header + 11 rows '
+      '(wc/cut/paste/tail sbase + sort/uniq/nl/expand/unexpand native A2-3119/A2-3321 + echo/printf native A2-3199)',
       'rc=%d lines=%d' % (mrc_m, len(mlines)))
 check(bool(mlines) and mlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
@@ -411,7 +411,6 @@ check(bool(mlines) and mlines[0] ==
 for tool, patch in (('wc', '0013-maux-wc-cut-paste-raw-io.patch'),
                     ('cut', '0013-maux-wc-cut-paste-raw-io.patch'),
                     ('paste', '0013-maux-wc-cut-paste-raw-io.patch'),
-                    ('cat', '0011-tail-cat-maux-conformance.patch'),
                     ('tail', '0011-tail-cat-maux-conformance.patch')):
     brc2, bcard2 = a2cat(CARD, '/bin/' + tool)
     rows = [l for l in mlines[1:] if l.startswith(tool + '\t')]
@@ -439,9 +438,9 @@ for tool in ('echo', 'printf'):
           % tool,
           repr(rows[:1]))
 mnames = sorted(l.split('\t', 1)[0] for l in mlines[1:] if l.strip())
-check(mnames == ['cat', 'cut', 'echo', 'expand', 'nl', 'paste', 'printf',
+check(mnames == ['cut', 'echo', 'expand', 'nl', 'paste', 'printf',
                  'sort', 'tail', 'unexpand', 'uniq', 'wc'],
-      'card /etc/bin-manifest.txt rows are exactly wc/cut/paste/cat/tail + sort/uniq/nl/expand/unexpand + echo/printf',
+      'card /etc/bin-manifest.txt rows are exactly wc/cut/paste/tail + sort/uniq/nl/expand/unexpand + echo/printf',
       repr(mnames))
 
 mk = (ROOT / 'Makefile').read_text(encoding='latin-1')
@@ -451,8 +450,8 @@ check(bool(m_ports) and all(t in m_ports.group(1).split()
       'PORTS_SBASE includes wc cut paste')
 m_sp = re.search(r'^SBASE_PROMOTED := (.*)$', mk, re.M)
 check(bool(m_sp) and set(m_sp.group(1).split()) ==
-      {'wc', 'cut', 'paste', 'cat', 'tail'},
-      'SBASE_PROMOTED is wc/cut/paste/cat/tail (A2-3093 adds cat/tail)')
+      {'wc', 'cut', 'paste', 'tail'},
+      'SBASE_PROMOTED is wc/cut/paste/tail (A2-3093 adds tail; native cat kept)')
 m_gen = re.search(r'^\$\(BIN\)/ports/%\.bin:.*?\n(?:.*\n){0,4}'
                   r'\s*\$\(MAUX_LLVM\) ([^\n]+)', mk, re.M)
 check(bool(m_gen) and

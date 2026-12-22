@@ -30,7 +30,7 @@ Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`).
 | wc | wc.c, libutil (eprintf) | 0013 |
 | cut | cut.c, libutil (eprintf, ealloc, memmem, unescape) | 0013 |
 | paste | paste.c, libutil (eprintf, unescape) | 0013 |
-| cat | cat.c, libutil (eprintf, writeall, fshut) | 0008, 0011 |
+| cat | cat.c, libutil (eprintf, writeall, fshut) | 0008 |
 | tail | tail.c, libutil (eprintf, writeall, concat, fshut) | 0008, 0011 |
 
 Patches:
@@ -57,52 +57,59 @@ Patches:
   on maux) -> digit-run `numcmp()`, ASCII-only rune classification drops the
   multi-KiB UTF-8 case tables that overflowed the flat RAM region, and
   `libutf`'s `tolowerrune`/`toupperrune` returned `int` instead of `Rune`.
-- `0011-tail-cat-maux-conformance.patch`: promotes `cat` and `tail` to the
-  workstation card (`SBASE_PORTS` in `scripts/build-direct-workstation-image.sh`)
-  and gives them separate, explicit maux text contracts:
-  - `cat` is a byte-exact raw copier on stdin/stdout (binary mode on fd 0/1,
-    static 512 B read/write buffer). Unix LF (`$0A`), Apple II CR and high-bit
-    CR (`$0D`/`$8D`), CRLF and mixed bytes round-trip verbatim; `-u` is
-    accepted for compatibility.  Directory operands are refused before open
-    with `cat: <name>: Is a directory` and exit 1 (the maux kernel OPEN
-    accepts a directory and READ yields 0 bytes; `stat()`/GFI supplies the
-    POSIX EISDIR behavior).
+- `0011-tail-cat-maux-conformance.patch`: promotes `tail` to the workstation
+  card (`SBASE_PORTS` in `scripts/build-direct-workstation-image.sh`) and gives
+  it an explicit maux text contract.  It touches only `tail.c`; the shared
+  `util.h` `maux_getline()` hunk was dropped (A2-3356 PORT-01), so all other
+  sbase ports keep their exact base bytes.  Native release `/bin/cat` stays
+  unchanged (byte-exact raw copier and EISDIR refusal already; its tracked
+  A2-3146 open-error fallthrough is out of scope here and avoids +9,761 B of
+  sbase-cat bloat for no LF-specific need).
   - `tail` line modes (`-n`/`-N`/`+N`/default) and `-m` decode input byte-wise:
     clear bit 7, map LF, CR (`$0D`/`$8D`) and CRLF (including a CRLF pair split
-    across read chunks) to one LF, keep blank lines and the final unterminated
-    line verbatim. Output converts to the maux text-layer bytes (`LF` -> `$8D`,
-    high bit set) and writes fd 1 in binary mode in one call, so a large
-    window is one syscall rather than the stdio text-layer per-255-byte loop.
-    `tail -c` is raw bytes and binary on fd 0/1. All modes read in 512 B
-    chunks and share one bump-allocated `0x4800` B buffer taken once from the
-    SDK heap window (`__heap_start..__stack-0x800`), avoiding libc malloc/free;
-    tail keeps 9 KB+ windows on large inputs by compacting dead prefixes
-    before the cap check, in amortized O(N) time. The retained
-    line/`-m`/`-c` window has a hard limit of `0x4800` B (18,432 B); over-cap
-    input exits 1 with
-    `tail: input too large (retained window > 0x4800 bytes)`.
+    across read chunks and across the initial/follow boundary of `-f`) to one
+    LF, keep blank lines and the final unterminated line verbatim. Output
+    converts to the maux text-layer bytes (`LF` -> `$8D`, high bit set) and
+    writes fd 1 in binary mode in one call, so a large window is one syscall
+    rather than the stdio text-layer per-255-byte loop. `-f` follow data uses
+    the same decode and carried CR state. `tail -c` is raw bytes and binary on
+    fd 0/1. All modes read in 512 B chunks and share one bump-allocated
+    `0x4800` B buffer taken once from the SDK heap window
+    (`__heap_start..__stack-0x800`), avoiding libc malloc/free; tail keeps
+    9 KB+ windows on large inputs by compacting dead prefixes before the cap
+    check, in amortized O(N) time. The retained line/`-m`/`-c` window has a
+    hard limit of `0x4800` B (18,432 B); over-cap input exits 1 with
+    `tail: input too large (retained window > 0x4800 bytes)`.  Line-mode
+    overflow drops the oldest line(s) and fails only if a dropped line is
+    still in the final N-line window (long-prefix/short-suffix inputs succeed).
+    Directory operands are refused via `stat()` before `open()` (maux
+    `fstat()` reports an open directory fd as regular) with
+    `tail: <name>: Is a directory` and exit 1.
 - `0013-maux-wc-cut-paste-raw-io.patch`: maux 65C02 ports of `wc`, `cut`
   and `paste` with raw fd I/O (`maux_set_binary(0, 1)` for stdin), explicit
   LF/CR/CRLF text decoding (bit 7 clear, bare `$0D`/`$8D` -> LF, CRLF pair
   across read boundaries collapsed to one LF), 1 KiB batched reads/writes,
   bounded 4 KiB line buffers with clean `line too long` errors (flushing
   buffered output before the diagnostic), and linear scans (no `O(N^2)`).
-  These three promoted ports (A2-3092) plus `cat`/`tail` (A2-3093) use a
-  separate `libutil-oz.a` build at `-Oz`; the other sbase ports keep the
-  original `-Os` build. Promoted to `PORTS_SBASE` and staged on
+  These three promoted ports (A2-3092) plus `tail` (A2-3093) use a separate
+  `libutil-oz.a` build at `-Oz`; the other sbase ports keep the original `-Os`
+  build. Promoted to `PORTS_SBASE` and staged on
   `build/disks/maux-direct-workstation.hdv`.
 
 Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
-and `make maux-unix` installs them into `build/disks/maux-unix.po`. The five
-promoted sbase ports (`wc`, `cut`, `paste`, `cat`, `tail`) build with
+and `make maux-unix` installs them into `build/disks/maux-unix.po`. The four
+promoted sbase ports (`wc`, `cut`, `paste`, `tail`) build with
 `-Oz -ffunction-sections -fdata-sections` using the separate `libutil-oz.a`;
-the other sbase ports keep the `-Os` build. `/bin/{wc,cut,paste,cat,tail}`
-are staged on `maux-direct-workstation.hdv`; all five promoted binaries have
-rows in the on-card `/etc/bin-manifest.txt` 7-column TSV (`wc`/`cut`/`paste`
-from patch 0013, `cat`/`tail` from patch 0011), and the deterministic
+the other sbase ports keep the `-Os` build. `/bin/{wc,cut,paste,tail}` are
+staged on `maux-direct-workstation.hdv`; all four promoted binaries have rows
+in the on-card `/etc/bin-manifest.txt` 7-column TSV (`wc`/`cut`/`paste` from
+patch 0013, `tail` from patch 0011), alongside the A2-3119 rows for patched
+native `sort`/`uniq`, and the deterministic
 `wozix-bin-manifest-v1` JSON manifest beside the card covers all `/bin`
-entries. `scripts/check-a2-3093-native-cycles.py` measures the promoted
-cat/tail ports against the replaced native-asm binaries on >=16 KiB
-file/stdin/pipe corpora (same sim `--profile` harness, +10% ceiling), and
-`scripts/check-a2-3093-tail-cat-size.py` reports binary/BSS/heap deltas and
-re-verifies the five manifest rows against the shipped card bytes.
+entries (including retained native `/bin/cat`, which is recorded as release
+provenance). `scripts/check-a2-3093-native-cycles.py` measures the promoted
+tail port against the replaced native-asm binary on >=16 KiB file/stdin/pipe
+corpora (same sim `--profile` harness, no-op baseline subtraction and +10%
+ceiling), and `scripts/check-a2-3093-tail-cat-size.py` reports tail
+binary/BSS/heap deltas and re-verifies the promoted sbase manifest rows
+against the shipped card bytes.

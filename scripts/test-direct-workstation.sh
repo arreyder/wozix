@@ -131,10 +131,10 @@ stage_image() {
             { echo "test-direct-workstation: /bin/$t mode $mode, want 0700"; exit 1; }
     done
     echo "  QoL pack: doas 4755, adduser/deluser 0700, all 9 tools in /bin"
-    # A2-3092/A2-3093: the card's /bin/{wc,cut,paste} and /bin/{cat,tail}
-    # are the maux 65C02 sbase ports with their built bytes, and the bar-1
-    # /bin manifest is generated deterministically beside both reproducible
-    # builds.
+    # A2-3092/A2-3093: the card's /bin/{wc,cut,paste,tail} are the maux
+    # 65C02 sbase ports with their built bytes (native release /bin/cat is
+    # kept unchanged per A2-3356 SIZE-01), and the bar-1 /bin manifest is
+    # generated deterministically beside both reproducible builds.
     SBASE_PORTS=$(sed -n 's/^SBASE_PORTS="\(.*\)"$/\1/p' \
         scripts/build-direct-workstation-image.sh)
     [ -n "$SBASE_PORTS" ] || { echo "test-direct-workstation: no SBASE_PORTS in builder"; exit 1; }
@@ -168,7 +168,7 @@ if doc.get('image_sha256') != hashlib.sha256(Path(img).read_bytes()).hexdigest()
     sys.exit('test-direct-workstation: manifest image_sha256 mismatch')
 if doc.get('bin_count') != sum(1 for _ in doc.get('entries', {})):
     sys.exit('test-direct-workstation: manifest bin_count mismatch')
-for name in ('cat', 'tail'):
+for name in ('tail',):
     e = doc.get('entries', {}).get(name, {})
     data = Path('build/bin/ports/%s.bin' % name).read_bytes()
     if (e.get('hash') != 'sha256:' + hashlib.sha256(data).hexdigest() or
@@ -177,11 +177,15 @@ for name in ('cat', 'tail'):
             not e.get('source') or not e.get('version') or
             not e.get('build') or not e.get('toolchain')):
         sys.exit('test-direct-workstation: manifest /bin/%s incomplete' % name)
+ce = doc.get('entries', {}).get('cat', {})
+if (ce.get('source') != 'maux 1.0 release (third_party/src/maux-patched play.po)' or
+        ce.get('version') != 'maux-1.0'):
+    sys.exit('test-direct-workstation: native /bin/cat provenance changed')
 for e in doc.get('entries', {}).values():
     for k in ('source', 'version', 'build', 'hash', 'toolchain'):
         if not e.get(k):
             sys.exit('test-direct-workstation: manifest entry missing %s' % k)
-print('  /bin manifest: %d entries, reproducible, cat/tail bar-1 fields complete'
+print('  /bin manifest: %d entries, reproducible, tail bar-1 fields complete, native cat provenance'
       % doc['bin_count'])
 PY
     python3 -I -B scripts/test-direct-network.py "$W/ws.hdv"
@@ -248,19 +252,23 @@ stage_boot() {
     # blank/unterminated/>512 B/2000-line corpora, file/stdin/pipe.
     timeout 3200 python3 -I -B scripts/check-a2-3123-workstation-nl-expand-sim.py "$W/sim" \
         "$W/sp.bin" "$W/nl3123" "$W/ws.hdv" "$ROOT"
-    # A2-3093: the actual shipped sbase /bin/cat and /bin/tail on LF/CR/
-    # high-bit/CRLF/mixed/blank/unterminated/>255-512 B/2000-line corpora,
-    # file/stdin/pipe, exact raw stdout, exit codes and the bar-1 manifest.
+    # A2-3093: the actual shipped sbase /bin/tail and retained native /bin/cat
+    # on LF/CR/high-bit/CRLF/mixed/blank/unterminated/>255-512 B/2000-line
+    # corpora, file/stdin/pipe, exact raw stdout, exit codes and manifest.
     timeout 1800 python3 -I -B scripts/check-a2-3093-workstation-tail-cat-sim.py "$W/sim" \
         "$W/sp.bin" "$W/tc" "$W/ws.hdv" "$ROOT"
-    # A2-3335 PERF-01: same-harness 65C02 cycle comparison of shipped sbase
-    # cat/tail against the replaced native-asm binaries over >=16 KiB files,
-    # stdin and pipes, with exact host-oracle stdout and a +10% ceiling.
+    # A2-3335/A2-3356 PERF-01: same-harness 65C02 cycle comparison of shipped
+    # sbase tail against the replaced native-asm tail (and retained native cat
+    # as a zero-delta control) over >=16 KiB files, stdin and pipes, with
+    # same-card no-op baseline subtraction, exact host-oracle stdout, a +10%
+    # ceiling and a deliberately slowed negative control that must fail.
     timeout 1800 python3 -I -B scripts/check-a2-3093-native-cycles.py \
         --jobs "${A2_WS_JOBS:-4}" "$W/sim" "$W/sp.bin" "$W/cycles" \
         "$W/ws.hdv" "$ROOT"
-    # A2-3335 MAN-01: old/new binary, BSS and heap deltas plus byte-exact
-    # verification of all five /etc/bin-manifest.txt rows on the card.
+    # A2-3335 MAN-01/A2-3356 SIZE-01: old/new tail binary, BSS and heap deltas
+    # plus byte-exact verification of all six /etc/bin-manifest.txt rows
+    # (four promoted sbase + A2-3119 sort/uniq) on the card; native cat
+    # retained unchanged at 0 delta.
     timeout 300 python3 -I -B scripts/check-a2-3093-tail-cat-size.py \
         "$W/ws.hdv" "$ROOT"
 }

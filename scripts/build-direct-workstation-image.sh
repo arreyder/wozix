@@ -78,8 +78,10 @@ CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
 CLASSIC="$CLASSIC nice renice"            # A2-1619
 # A2-3092/A2-3093: promote the maux 65C02 ported sbase tools over the
 # native apps/maux release binaries (65C02 Port & Command Promotion Standard):
-# wc/cut/paste (A2-3092) and the LF/CR/CRLF-safe cat/tail (A2-3093).
-SBASE_PORTS="wc cut paste cat tail"
+# wc/cut/paste (A2-3092) and the LF/CR/CRLF-safe tail (A2-3093).  Native release
+# /bin/cat stays unchanged (byte-exact raw copier + EISDIR already; A2-3356
+# SIZE-01 keeps its 1,861 B instead of growing it to an 11 KB sbase port).
+SBASE_PORTS="wc cut paste tail"
 # A2-3321: retain the patched maux release tools in both image paths.
 NATIVE_TEXT_TOOLS="nl expand unexpand"
 W="$ROOT/build/workstation"
@@ -157,8 +159,8 @@ printf '%s\n' "$STAMP_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
 printf '%s\n' "$STAMP_UTC" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ||
     { echo "build-direct-workstation: stamp UTC must be YYYY-MM-DDTHH:MM:SSZ" >&2; exit 1; }
 printf '%s %s\n' "$STAMP_SHA" "$STAMP_UTC" >"$W/etc/wozix-release"
-# A2-3092/A2-3335: /etc/bin-manifest.txt -- machine-readable registry rows
-# for all five promoted sbase binaries (wc/cut/paste/cat/tail) that replace
+# A2-3092/A2-3335/A2-3356: /etc/bin-manifest.txt -- machine-readable registry
+# rows for all four promoted sbase binaries (wc/cut/paste/tail) that replace
 # the native release /bin tools.  The hashes/sizes are from the built port
 # outputs; the post-build check below reads the shipped /bin members and
 # manifest back from the finished image and proves every row matches
@@ -166,7 +168,7 @@ printf '%s %s\n' "$STAMP_SHA" "$STAMP_UTC" >"$W/etc/wozix-release"
 SBASE_VERSION="c546c3a5724c81cee9a11d816a38ccdf17472129 + lab patches through 0013"
 SBASE_TOOLCHAIN="llvm-mos-repaired LLVM 24.0.0git mos-common-clang"
 printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain\n' >"$W/etc/bin-manifest.txt"
-for t in wc cut paste cat tail; do
+for t in wc cut paste tail; do
     f="$ROOT/build/bin/ports/$t.bin"
     [ -s "$f" ] || {
         echo "workstation: missing sbase port $f for manifest" >&2
@@ -176,7 +178,6 @@ for t in wc cut paste cat tail; do
         wc) extra="libutil-oz, raw fd I/O, LF/CR/CRLF decode"; patch=0013-maux-wc-cut-paste-raw-io.patch ;;
         cut) extra="libutil-oz, raw fd I/O, 4 KiB line cap"; patch=0013-maux-wc-cut-paste-raw-io.patch ;;
         paste) extra="libutil-oz, raw fd I/O, 4 KiB per-source line cap"; patch=0013-maux-wc-cut-paste-raw-io.patch ;;
-        cat) extra="libutil-oz, raw byte-exact copy, EISDIR refusal"; patch=0011-tail-cat-maux-conformance.patch ;;
         tail) extra="libutil-oz, LF/CR/CRLF decode, 0x4800 B retained-window cap"; patch=0011-tail-cat-maux-conformance.patch ;;
         *) echo "workstation: no manifest metadata for $t" >&2; exit 1 ;;
     esac
@@ -450,7 +451,7 @@ for t in $REQUIRED_CALLERS; do
         { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
-# A2-3092/A2-3335: the promoted sbase wc/cut/paste/cat/tail replaced the
+# A2-3092/A2-3335/A2-3356: the promoted sbase wc/cut/paste/tail replaced the
 # release /bin members; prove every one landed with its built bytes AND that
 # /etc/bin-manifest.txt read back from the image carries the matching
 # name/sha256/bytes row.
