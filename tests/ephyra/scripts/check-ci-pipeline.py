@@ -24,6 +24,12 @@ instance:
 
 Usage:
     python3 -I -B tests/ephyra/scripts/check-ci-pipeline.py [PATH]
+
+With no PATH (or a path whose parent holds a `.ci/` directory)
+every `.ci/*.yaml` file is loaded and the privileged set is
+pinned per file to exactly {trunk-ci.yaml: trunk-ci,
+pr-qualify.yaml: pr-qualify} (A2-3290); a single explicit file is
+checked on its own with the same per-file pin for its name.
 """
 import re
 import sys
@@ -82,9 +88,11 @@ def command_entries(block):
 def check(path):
     wp_dir = Path(path).parent / ".ci"
     if wp_dir.is_dir():
-        text = "\n".join(f.read_text(encoding="utf-8") for f in sorted(wp_dir.glob("*.yaml")))
+        files = {f.name: f.read_text(encoding="utf-8")
+                 for f in sorted(wp_dir.glob("*.yaml"))}
     else:
-        text = Path(path).read_text(encoding="utf-8")
+        files = {Path(path).name: Path(path).read_text(encoding="utf-8")}
+    text = "\n".join(files.values())
     blocks = step_blocks(text)
     errors = []
 
@@ -132,13 +140,55 @@ def check(path):
          "A2-2981: wildcard safe.directory entry forbidden")
     need("from_secret" not in text,
          "A2-2981: secrets must not be injected into CI steps")
+    # A2-3290: pin the privileged set per pipeline file. In directory
+    # mode every .ci/*.yaml is loaded and the privileged steps
+    # must be exactly {trunk-ci.yaml: trunk-ci, pr-qualify.yaml:
+    # pr-qualify} — a privileged step of any other name, in any file,
+    # fails, as does losing either pinned step's privilege. The legacy
+    # single-file (.ci.yml) mode pins {trunk-ci} in that file.
+    expected_privileged = {
+        "trunk-ci.yaml": {"trunk-ci"},
+        ".ci.yml": {"trunk-ci"},
+        "pr-qualify.yaml": {"pr-qualify"},
+    }
+    for fname, ftext in files.items():
+        fblocks = step_blocks(ftext)
+        privileged = sorted(
+            name for name, block in fblocks.items()
+            if re.search(r"^\s*privileged\s*:", block, re.M))
+        want = expected_privileged.get(fname, set())
+        need(set(privileged) == want,
+             "%s: privileged steps must be exactly %s, got %s (A2-3290)"
+             % (fname, sorted(want), privileged))
+        for name in privileged:
+            need(re.search(r"^\s*privileged:\s*true\s*$",
+                           fblocks[name], re.M) is not None,
+                 "%s:%s: privileged must be true (A2-3290)" % (fname, name))
+        need("git config --global --add safe.directory" not in ftext,
+             "%s: raw safe.directory config command forbidden (A2-3290)"
+             % fname)
+        need(re.search(r"safe\.directory\s+['\"]?\*", ftext) is None,
+             "%s: wildcard safe.directory entry forbidden (A2-3290)" % fname)
+    if wp_dir.is_dir():
+        need("pr-qualify.yaml" in files,
+             "pr-qualify.yaml missing: landing-gate pipeline is "
+             "required (A2-3290)")
+        need("pr-preflight.yaml" in files,
+             "pr-preflight.yaml missing: preflight pipeline is "
+             "required (A2-3290)")
+    if "pr-qualify.yaml" in files:
+        pq_text = files["pr-qualify.yaml"]
+        pq_block = step_blocks(pq_text).get("pr-qualify", "")
+        need(bool(pq_block), "pr-qualify.yaml: pr-qualify step missing (A2-3290)")
+        need(re.search(r"^\s*(?:-\s*)?event:\s*\[push\]\s*$", pq_text, re.M)
+             is not None,
+             "pr-qualify.yaml: pipeline when event [push] missing (A2-3290)")
+        need(re.search(r"^\s*(?:-\s*)?branch:\s*queue/pr-\*\s*$", pq_text, re.M)
+             is not None,
+             "pr-qualify.yaml: pipeline when branch queue/pr-* missing (A2-3290)")
+        need("bash scripts/test-trunk-ci.sh --full" in pq_block,
+             "pr-qualify.yaml: full qualification gate command missing (A2-3290)")
     for other, block in blocks.items():
-        # A2-2981 on the split-pipeline main: trunk-ci is the only privileged
-        # step in trunk-ci.yaml; pr-qualify (queue/pr-* landing gate) keeps
-        # main's explicit privileged exception. Every other step is denied.
-        if other not in ("trunk-ci", "pr-qualify"):
-            need(re.search(r"^\s*privileged\s*:", block, re.M) is None,
-                 "%s: privileged forbidden outside trunk-ci/pr-qualify (A2-2804/A2-2981)" % other)
         cmds = command_entries(block)
         if cmds:
             need(safe_cmd in cmds,
