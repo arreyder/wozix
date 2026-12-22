@@ -27,7 +27,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 EMU = Path(os.environ.get("A2EMU65", str(ROOT / "tools/a2emu65")))
 MERLIN = ROOT / "toolchains/.install/maux-tools/bin/merlin32"
 HDV = Path(os.environ.get("A2_3049_HDV", str(ROOT / "build/disks/maux-direct-workstation.hdv")))
