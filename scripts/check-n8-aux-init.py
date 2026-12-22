@@ -193,22 +193,23 @@ def probe_clear(sym):
 
 
 def probe_load(sym):
-    # N8_BYTE lives inside the kernel image ($62xx): seed only that byte in
-    # main RAM, and the whole page in aux bank 0 (annex) to catch spills.
+    # N8_BYTE lives inside the flat kernel image: derive its page from the
+    # listing so kernel layout changes do not break the aux0 spill check.
+    page = sym["N8_BYTE"] & 0xFF00
     loads = [
         ("main", BASE, bytes([0xC5]) * 64),
         ("aux0", BASE, bytes([0xC5]) * 64),
         ("main", sym["N8_BYTE"], bytes([0x11])),
-        ("aux0", 0x6200, bytes([0x00]) * 256),
+        ("aux0", page, bytes([0x00]) * 256),
     ]
     dumps = [("main", 0x03FF, 1), ("main", sym["N8_BYTE"], 1),
-             ("aux0", 0x6200, 256)]
+             ("aux0", page, 256)]
 
     def check(d):
         ret = d[("main", 0x03FF)][0]
         main = d[("main", sym["N8_BYTE"])][0]
-        aux = d[("aux0", 0x6200)]
-        off = sym["N8_BYTE"] - 0x6200
+        aux = d[("aux0", page)]
+        off = sym["N8_BYTE"] - page
         checks = [
             ("N8_LOAD returns the glass byte", ret, 0xC5),
             ("main N8_BYTE updated", main, 0xC5),
@@ -216,8 +217,9 @@ def probe_load(sym):
         ]
         bad = [i for i, v in enumerate(aux) if v != 0x00]
         if bad:
-            checks.append(("aux0 $6200-$62FF clobbered (%d bytes, first $%04X)"
-                           % (len(bad), 0x6200 + bad[0]), aux[bad[0]], 0x00))
+            checks.append(("aux0 $%04X-$%04X clobbered (%d bytes, first $%04X)"
+                           % (page, page + 0xFF, len(bad), page + bad[0]),
+                           aux[bad[0]], 0x00))
         return checks
 
     return stub_load(sym), loads, dumps, check

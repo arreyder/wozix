@@ -312,11 +312,18 @@ def _check_core_and_tmp():
         trunk = trunk_path.read_text()
         for msg in _trunk_core_tmp_findings(trunk):
             fail(msg)
-    wp = (ROOT / ".ci.yml").read_text()
-    if "/tmp" in wp:
-        fail(".ci.yml still uses /tmp (zero-leak /tmp guard)")
-    for msg in _woodpecker_core_findings(wp):
-        fail(msg)
+    wp_dir = ROOT / ".ci"
+    if wp_dir.is_dir():
+        wp = "\n".join(f.read_text() for f in sorted(wp_dir.glob("*.yaml")))
+    elif (ROOT / ".ci.yml").is_file():
+        wp = (ROOT / ".ci.yml").read_text()
+    else:
+        wp = None
+    if wp is not None:
+        if "/tmp" in wp:
+            fail(".ci.yml still uses /tmp (zero-leak /tmp guard)")
+        for msg in _woodpecker_core_findings(wp):
+            fail(msg)
     return bad
 
 

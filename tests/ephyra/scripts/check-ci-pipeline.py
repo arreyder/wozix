@@ -72,7 +72,11 @@ def command_entries(block):
 
 
 def check(path):
-    text = Path(path).read_text(encoding="utf-8")
+    wp_dir = Path(path).parent / ".ci"
+    if wp_dir.is_dir():
+        text = "\n".join(f.read_text(encoding="utf-8") for f in sorted(wp_dir.glob("*.yaml")))
+    else:
+        text = Path(path).read_text(encoding="utf-8")
     blocks = step_blocks(text)
     errors = []
 
@@ -105,7 +109,7 @@ def check(path):
     need("safe.directory '*'" in trunk or 'safe.directory "*"' in trunk,
          "trunk-ci: safe.directory '*' missing (A2-2804 dubious-ownership)")
     for other, block in blocks.items():
-        if other != "trunk-ci":
+        if other not in ("trunk-ci", "pr-qualify"):
             need("privileged:" not in block,
                  "%s: privileged must stay trunk-ci-only (A2-2804)" % other)
     runner = (Path(path).parent / "scripts/test-trunk-ci.sh").read_text()

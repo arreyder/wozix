@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 const PATCH_SHA: &str = "b36248ce97da31b9f9de356cdd03f47be701c4104571b06483bc3cbb991f3cf9";
-const CHECK_UNIT_SHA: &str = "c1e4af6355ea8246710081ebb2cea90a14cf35d7c1a144aa7d0e7def1cc2d300";
+const CHECK_UNIT_SHA: &str = "4f652d0ee530b9a0b59e5a196590ad80949d5f68f0cb8050fd98f0e3921c2b64";
 const CHECK_ARGS_SHA: &str = "a735c48c6b639e99d8993aedb6fe17181198a775c9d867fdee0fea6bbfe60e39";
 const HANDOFF_H_SHA: &str = "2849cbff93ff17b62537615b4fa19f48f5038d5719a7b188839333103b2229d7";
 
