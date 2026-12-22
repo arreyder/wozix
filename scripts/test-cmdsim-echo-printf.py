@@ -45,7 +45,7 @@ Bar 2/3/4 evidence pinned here on the actual shipped binaries:
   * Bar 6: WOZIX_NO_OFFLOAD=1 / WOZIX_OFFLOAD_TRACE=1 have no effect
     (no offload path; only SYS_WRITE).
 
-Usage: test-cmdsim-echo-printf.py [--card HDV] [--bin-dir DIR] [--keep]
+Usage: test-cmdsim-echo-printf.py [--card HDV] [--bin-dir DIR] [--keep] [--sanitize]
 """
 import argparse
 import os
@@ -686,16 +686,23 @@ def main():
     ap.add_argument("--card", default=str(ROOT / "build/disks/maux-direct-workstation.hdv"))
     ap.add_argument("--bin-dir", default=None, help="pre-extracted /bin dir (skip card extraction)")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--sanitize", action="store_true",
+                    help="compile cmdsim with -fsanitize=address,undefined")
     a = ap.parse_args()
+    if a.sanitize:
+        os.environ.setdefault("ASAN_OPTIONS", "detect_leaks=0")
     tmp = Path(tempfile.mkdtemp(prefix="cmdsim-echo-printf-"))
     try:
         harness_src = ROOT / "os/maux/direct/test/cmdsim_a2_3199.c"
         harness = tmp / "cmdsim"
         vr = ROOT / "tools/vendor/vrEmu6502/src"
-        subprocess.run(["gcc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-error=maybe-uninitialized", "-DVR_EMU_6502_STATIC",
-                        "-I", str(vr), "-o", str(harness),
-                        str(harness_src), str(vr / "vrEmu6502.c")], check=True)
+        gcc_cmd = ["gcc", "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror",
+                   "-Wno-error=maybe-uninitialized", "-DVR_EMU_6502_STATIC",
+                   "-I", str(vr), "-o", str(harness),
+                   str(harness_src), str(vr / "vrEmu6502.c")]
+        if a.sanitize:
+            gcc_cmd[1:1] = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        subprocess.run(gcc_cmd, check=True)
         if a.bin_dir:
             bindir = Path(a.bin_dir)
         else:

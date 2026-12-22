@@ -53,6 +53,15 @@
 #define INIT_PC 0xFE10
 #define MAXFDS 8
 #define MAXFILES 64
+/* A2-3322: ARG_MAX (maux limits.h) is 1024 packed argv+env bytes; 512
+ * pointer slots cover any legal --arg list.  --env is bounded to 64;
+ * exceeding either is a harness error (exit 125), never an OOB write. */
+#define CMDSIM_MAX_ARGS 512
+#define CMDSIM_MAX_ENVS 64
+#define CMDSIM_MAX_SPAWN_ARGS 40
+#if CMDSIM_MAX_SPAWN_ARGS > CMDSIM_MAX_ARGS
+#error "spawn argv limit exceeds cmdsim --arg array"
+#endif
 
 static uint8_t ram[65536];
 static VrEmu6502 *cpu;
@@ -164,15 +173,15 @@ static void do_syscall(void) {
             while (ram[a] && o < 250) { path_s[o++] = (char)(ram[a++] & 0x7F); }
             path_s[o] = 0;
         }
-        char *argv_s[40]; int nargv = 0;
-        for (uint16_t a = argvp; a && nargv < 40; a += 2) {
+        char *argv_s[CMDSIM_MAX_SPAWN_ARGS]; int nargv = 0;
+        for (uint16_t a = argvp; a && nargv < CMDSIM_MAX_SPAWN_ARGS; a += 2) {
             uint16_t sp = rdw(a); if (!sp) break;
             char *s = xrealloc(NULL, 512); int o = 0;
             while (ram[sp] && o < 500) { s[o++] = (char)(ram[sp++] & 0x7F); } s[o] = 0;
             argv_s[nargv++] = s;
         }
-        char *env_s[64]; int nenv = 0;
-        if (envp) for (uint16_t a = envp; a && nenv < 64; a += 2) {
+        char *env_s[CMDSIM_MAX_ENVS]; int nenv = 0;
+        if (envp) for (uint16_t a = envp; a && nenv < CMDSIM_MAX_ENVS; a += 2) {
             uint16_t sp = rdw(a); if (!sp) break;
             char *s = xrealloc(NULL, 512); int o = 0;
             while (ram[sp] && o < 500) { s[o++] = (char)(ram[sp++] & 0x7F); } s[o] = 0;
@@ -421,13 +430,19 @@ int main(int argc, char **argv) {
     const char *binpath = argv[1], *inpath = argv[2];
     out_path = argv[3]; err_path = argv[4];
     long maxcycles = atol(argv[5]);
-    const char *args[32]; int nargs = 0;
-    const char *envs[64]; int nenvs = 0;
+    const char *args[CMDSIM_MAX_ARGS]; int nargs = 0;
+    const char *envs[CMDSIM_MAX_ENVS]; int nenvs = 0;
     const char *dumpdir = NULL;   /* A2-3142: dump every sim file (incl. guest-created) there */
     g_self = argv[0];
     for (int i = 6; i < argc; i++) {
-        if (!strcmp(argv[i], "--arg") && i + 1 < argc) args[nargs++] = argv[++i];
-        else if (!strcmp(argv[i], "--env") && i + 1 < argc) envs[nenvs++] = argv[++i];
+        if (!strcmp(argv[i], "--arg") && i + 1 < argc) {
+            if (nargs >= CMDSIM_MAX_ARGS) { fprintf(stderr, "cmdsim: too many --arg options (max %d)\n", CMDSIM_MAX_ARGS); return 125; }
+            args[nargs++] = argv[++i];
+        }
+        else if (!strcmp(argv[i], "--env") && i + 1 < argc) {
+            if (nenvs >= CMDSIM_MAX_ENVS) { fprintf(stderr, "cmdsim: too many --env options (max %d)\n", CMDSIM_MAX_ENVS); return 125; }
+            envs[nenvs++] = argv[++i];
+        }
         else if (!strcmp(argv[i], "--clock") && i + 1 < argc) {
             const char *h = argv[++i]; fwd_push("--clock", (char *)h);
             for (int k = 0; k < 4; k++) { unsigned v; if (sscanf(h + 2 * k, "%2x", &v) != 1) return 125; clockbuf[k] = (uint8_t)v; }
@@ -455,11 +470,19 @@ int main(int argc, char **argv) {
     fds[0].open = fds[1].open = fds[2].open = 1;
 
     /* argv staging: argc $0200, ptrs $0201, envc=0 after, strings $0300+ hi-bit */
+    if (nargs > 255 || 0x0201u + 2u * (unsigned)nargs + 1u + 2u * (unsigned)nenvs > 0x0300u) {
+        fprintf(stderr, "cmdsim: argv/env pointer table exceeds guest window\n");
+        return 125;
+    }
     ram[0x0200] = (uint8_t)nargs;
     uint16_t sp = 0x0300;
     for (int i = 0; i < nargs; i++) {
         wrw(0x0201 + 2 * i, sp);
-        for (const char *s = args[i]; *s; s++) ram[sp++] = (uint8_t)(*s | 0x80);
+        for (const char *s = args[i]; *s; s++) {
+            if (sp >= LOAD_BASE) { fprintf(stderr, "cmdsim: argv/env strings exceed guest window\n"); return 125; }
+            ram[sp++] = (uint8_t)(*s | 0x80);
+        }
+        if (sp >= LOAD_BASE) { fprintf(stderr, "cmdsim: argv/env strings exceed guest window\n"); return 125; }
         ram[sp++] = 0;
     }
     wrw(0x0201 + 2 * nargs, 0);
@@ -469,7 +492,11 @@ int main(int argc, char **argv) {
     ram[envc_at] = (uint8_t)nenvs;
     for (int i = 0; i < nenvs; i++) {
         wrw(envc_at + 1 + 2 * i, sp);
-        for (const char *s = envs[i]; *s; s++) ram[sp++] = (uint8_t)(*s | 0x80);
+        for (const char *s = envs[i]; *s; s++) {
+            if (sp >= LOAD_BASE) { fprintf(stderr, "cmdsim: argv/env strings exceed guest window\n"); return 125; }
+            ram[sp++] = (uint8_t)(*s | 0x80);
+        }
+        if (sp >= LOAD_BASE) { fprintf(stderr, "cmdsim: argv/env strings exceed guest window\n"); return 125; }
         ram[sp++] = 0;
     }
 

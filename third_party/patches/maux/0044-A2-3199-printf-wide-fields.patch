@@ -439,11 +439,10 @@ index 14e49d4..f42bdff 100644
              bne   :en7
              lda   PF_DIGLEN
              beq   :en6z
-@@ -258,50 +292,83 @@ PF_EMITNUM  lda   #<DIGBUF
+@@ -258,50 +292,82 @@ PF_EMITNUM  lda   #<DIGBUF
              bne   :en8
              lda   #$B0
              sta   PF_PFXBUF
-+            sta   PF_PFXBUF
              lda   PF_PFXCH2
              sta   PF_PFXBUF+1
              lda   #2
