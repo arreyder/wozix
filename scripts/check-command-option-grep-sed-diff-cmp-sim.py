@@ -24,11 +24,14 @@ LF-only/CRLF readers keep the whole file as one line (grep/sed/diff),
 sed's 255-byte pattern-space truncation on long lines, sed $ address
 not matching, grep -H in usage but refused, diff not reading stdin
 via -, and
-cmp reporting CRLF files as differing at the first CR.  diff treats an
-unterminated final line as differing from the terminated spelling (the
-stored line also absorbs following bytes, observed as 'gammaalpha');
-diff_noeol/diff_noeolEq pin that differ contract, and cmp_noeolEq pins
-byte-prefix EOF (rc=1, 'cmp: EOF on ...') for a shorter proper prefix.  A finding
+cmp reporting CRLF files as differing at the first CR.  diff's
+unterminated-final-line handling has a buffer-bleed bug: the stored
+line absorbs following bytes, so an unterminated 'gamma' is reported
+as 'gammaalpha'; diff_noeol/diff_noeolEq want the clean '< gamma'
+contract and pin the 'gammaalpha' bleed as an XFAIL gap (the bleed
+is also visible in the diff_lf/diff_crlf/diff_hicrlf gap pins), and
+cmp_noeolEq pins byte-prefix EOF (rc=1, 'cmp: EOF on ...') for a
+shorter proper prefix.  A finding
 that later gets fixed flips to a normal PASS; --strict fails on any
 XFAIL so a fixed tree must update the pins.
 """
@@ -232,7 +235,8 @@ case('diff_hicrlf', 'diff', 'diff /root/f/hicrlf /root/f/hi', b'', 0, b'',
      gap=gap(1, b'\xb2\xac\xb5\xe3\xb2\xac\xb4\x8d\xbc\xa0\x8a\xc2\xe5\xf4\xe1\x8d\xbc\xa0\x8a\x8d\xbc\xa0\x8a\xe7\xe1\xed\xed\xe1\x8d\xbc\xa0\x8a\xe1\xec\xf0\xe8\xe1\x8d\xad\xad\xad\x8d\xbe\xa0\xc2\xe5\xf4\xe1\x8d\xbe\xa0\x8d\xbe\xa0\xe7\xe1\xed\xed\xe1\x8d', b''))
 case('diff_mixsame', 'diff', 'diff /root/f/mix /root/f/mix', b'', 0, b'')
 case('diff_noeol', 'diff', 'diff /root/f/hiu /root/f/hi',
-     G('3c3,4\n< gammaalpha\n---\n> \n> gamma\n'), 1, b'')
+     G('3c3,4\n< gamma\n---\n> \n> gamma\n'), 1, b'',
+     gap=gap(1, G('3c3,4\n< gammaalpha\n---\n> \n> gamma\n'), b''))
 case('diff_empty', 'diff', 'diff /root/f/empty /root/f/empty', b'', 0, b'')
 case('diff_emptyhi', 'diff', 'diff /root/f/empty /root/f/hi', b'\xb0\xe1\xb1\xac\xb4\x8d\xbe\xa0\xe1\xec\xf0\xe8\xe1\x8d\xbe\xa0\xc2\xe5\xf4\xe1\x8d\xbe\xa0\x8d\xbe\xa0\xe7\xe1\xed\xed\xe1\x8d', 1, b'')
 case('diff_long', 'diff', 'diff /root/f/long300 /root/f/long300', b'', 0, b'')
@@ -270,7 +274,8 @@ case('cmp_helpflag', 'cmp', 'cmp -h /root/f/d1 /root/f/d2', b'\xf5\xf3\xe1\xe7\x
 case('grep_iBETA', 'grep', f'grep -i BETA {F}/hi', hb('Beta') + b'\x8d', 0)
 case('grep_long512c', 'grep', f'grep -c C {F}/long512', G('1\n'), 0)
 case('diff_noeolEq', 'diff', f'diff {F}/hiu2 {F}/hi',
-     G('4c4\n< gammaalpha\n---\n> gamma\n'), 1, b'')
+     G('4c4\n< gamma\n---\n> gamma\n'), 1, b'',
+     gap=gap(1, G('4c4\n< gammaalpha\n---\n> gamma\n'), b''))
 case('cmp_noeolEq', 'cmp', f'cmp {F}/hiu2 {F}/hi', b'', 1,
      G('cmp: EOF on /root/f/hiu2\n'))
 case('sed_noeolEq', 'sed', f'sed "s/gamma/delta/" {F}/hiu2', hcr(['alpha','Beta','','delta']), 0)
