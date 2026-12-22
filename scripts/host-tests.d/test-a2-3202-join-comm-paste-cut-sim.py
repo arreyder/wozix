@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# a2-host-only: yes
 """A2-3202: shipped 65C02 /bin/{join,comm,paste,cut} differential sim suite.
 
 Boots the real maux direct-workstation card under os/maux/a2boot/test/sim
@@ -74,7 +75,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "/root/a3202"
 FIXDIR = PREFIX + "/p"
 CR = b"\x8d"
@@ -1837,6 +1838,8 @@ def run_stage(stage, cases, a2m, sim, sp, template, work):
 
 
 def cardless_check():
+    me = (ROOT / "scripts" / "host-tests.d" /
+          "test-a2-3202-join-comm-paste-cut-sim.py")
     required = [
         ROOT / "apps" / "maux" / "comm.c",
         ROOT / "apps" / "maux" / "cut.c",
@@ -1844,20 +1847,22 @@ def cardless_check():
         ROOT / "ports" / "sbase" / "README.md",
         ROOT / "ports" / "sbase" / "patches" / "0013-maux-wc-cut-paste-raw-io.patch",
         ROOT / "scripts" / "fetch-ports.sh",
-        ROOT / "scripts" / "test-a2-3202-join-comm-paste-cut-sim.py",
+        me,
+        ROOT / "scripts" / "host-tests.d" / "README.md",
+        ROOT / "scripts" / "run-host-dropins.sh",
         ROOT / "scripts" / "test-host-scripts.sh",
-        ROOT / "scripts" / "test-trunk-ci.sh",
     ]
     for p in required:
         if not p.is_file():
             raise RuntimeError("tracked file missing: %s" % p)
+    if me.is_symlink() or Path(__file__).resolve() != me.resolve():
+        raise RuntimeError("drop-in is not the regular tracked file %s" % me)
     host = (ROOT / "scripts" / "test-host-scripts.sh").read_text()
-    trunk = (ROOT / "scripts" / "test-trunk-ci.sh").read_text()
-    for label, txt in (("test-host-scripts.sh", host),
-                       ("test-trunk-ci.sh", trunk)):
-        if "test-a2-3202-join-comm-paste-cut-sim.py" not in txt:
-            raise RuntimeError("%s does not wire "
-                               "test-a2-3202-join-comm-paste-cut-sim.py" % label)
+    dropins = (ROOT / "scripts" / "run-host-dropins.sh").read_text()
+    if "run-host-dropins.sh" not in host or "host-tests.d" not in host:
+        raise RuntimeError("test-host-scripts.sh does not run scripts/host-tests.d drop-ins")
+    if "a2-host-only" not in dropins:
+        raise RuntimeError("run-host-dropins.sh lacks a2-host-only handling")
     src = Path(__file__).read_text()
     # Build marker strings at runtime so the checker's own literals do not
     # trip the source scan.
@@ -1885,7 +1890,7 @@ def cardless_check():
     print("note: staged workstation card absent (set A2_3202_HDV or build "
           "build/disks/maux-direct-workstation.hdv); skipped the 65C02 "
           "binary sim stage")
-    print("ok   host     tracked suite/wiring/source contracts present; "
+    print("ok   host     drop-in discovery/tracked source contracts present; "
           "fixture/case tables valid (%d staged files)" % len(FIXTURES))
     print("A2-3202: cardless structural checks PASS (0 binary cases; "
           "direct-boot sim stage requires the staged card)")
