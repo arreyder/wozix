@@ -20,8 +20,14 @@ host-scripts) runs only tracked structural/wiring/fixture invariants, with
 Pinned known gaps (XFAIL): xargs only treats high-bit CR ($8D) as a token
 delimiter, so low LF/CRLF input is not split; xargs' 255-byte token buffer
 silently truncates longer tokens; env resolves a bare utility using the
-inherited PATH rather than the PATH assignment it is applying.  Each pinned
+inherited PATH rather than the PATH assignment it is applying; xargs and env
+return 126 (cannot invoke/execute) for a nonexistent absolute utility where
+the contract requires 127 (not found); xargs accepts non-positive -n and -s
+values and runs the utility where the contract requires an error.  Each pinned
 case asserts the exact shipped bytes and prints XFAIL with the contract gap.
+The 126/127 exit-status and non-positive -n/-s cases are follow-up candidates
+for /bin/xargs and /bin/env (recorded here and in the PR body because the
+repository has issues disabled).
 """
 import argparse
 import hashlib
@@ -41,6 +47,17 @@ LF = b"\x0a"
 
 CARD_CANDIDATES = (
     ROOT / "build" / "disks" / "maux-direct-workstation.hdv",
+)
+
+# Controlled clock and fixture mtimes for the find -newer/-mtime positive
+# controls: 2026-01-01 12:00:00 UTC.  Each timed case runs /bin/settime first,
+# so the calendar-day ages are deterministic (0, 1, 7, and 10 days).
+TIMED_EPOCH = 1767268800
+TIMED_FILES = (
+    ("old.txt", TIMED_EPOCH - 10 * 86400),
+    ("week.txt", TIMED_EPOCH - 7 * 86400),
+    ("yest.txt", TIMED_EPOCH - 1 * 86400),
+    ("today.txt", TIMED_EPOCH - 3600),
 )
 
 
@@ -418,6 +435,27 @@ def build_find_cases(paths):
         err=hcr(["find: %s: cannot access" % (F + "/nope")]), rc=1)
     add_usage("find_root_file_bad_expr",
               "/bin/find %s -bogus" % T("a.txt"))
+    # EVID-03: positive controls for -newer and -mtime.  These run last in
+    # the find stage so the earlier clockless -mtime cases (above) still see
+    # an unset clock; each case sets the same fixed clock explicitly.
+    TIMED = F + "/timed"
+    TT = lambda rel: TIMED + "/" + rel  # noqa: E731
+
+    def add_timed(name, expr, expected):
+        add_set(name, "/bin/settime %d; /bin/find %s -type f %s" % (
+            TIMED_EPOCH, TIMED, expr), expected)
+
+    add_timed("find_newer_timed", "-newer %s" % TT("old.txt"),
+              [TT("week.txt"), TT("yest.txt"), TT("today.txt")])
+    add_timed("find_newer_latest", "-newer %s" % TT("today.txt"), [])
+    add_timed("find_mtime_today", "-mtime 0", [TT("today.txt")])
+    add_timed("find_mtime_p0_timed", "-mtime +0",
+              [TT("old.txt"), TT("week.txt"), TT("yest.txt")])
+    add_timed("find_mtime_m1_timed", "-mtime -1", [TT("today.txt")])
+    add_timed("find_mtime_1_timed", "-mtime 1", [TT("yest.txt")])
+    add_timed("find_mtime_p7_timed", "-mtime +7", [TT("old.txt")])
+    add_timed("find_mtime_m10_timed", "-mtime -10",
+              [TT("week.txt"), TT("yest.txt"), TT("today.txt")])
     return cases
 
 
@@ -429,8 +467,8 @@ def build_xargs_cases(paths):
     def add(name, cmd, **kw):
         cases.append(Case(name, cmd, **kw))
 
-    def add_groups(name, cmd, groups):
-        add(name, cmd, out=hgroups(groups))
+    def add_groups(name, cmd, groups, **kw):
+        add(name, cmd, out=hgroups(groups), **kw)
 
     add_groups("xargs_noargs", "/bin/xargs < %s" % x("in_cr"),
                [["a", "b", "c"]])
@@ -443,7 +481,9 @@ def build_xargs_cases(paths):
     add_groups("xargs_n2_att", "/bin/xargs -n2 echo < %s" % x("in_cr"),
                [["a", "b"], ["c"]])
     add_groups("xargs_n0", "/bin/xargs -n 0 echo < %s" % x("in_cr"),
-               [["a"], ["b"], ["c"]], )
+               [["a"], ["b"], ["c"]],
+               xfail="xargs accepts -n 0 and falls back to default batching; "
+                     "contract requires a positive -n (usage error)")
     for nm, tail in (("nbad", "-n x echo"), ("nmissing", "-n"),
                      ("sbad", "-s x echo"), ("smissing", "-s"),
                      ("l0", "-L 0 echo"), ("lmissing", "-L"),
@@ -457,7 +497,10 @@ def build_xargs_cases(paths):
     for nm, val in (("s2", "2"), ("s1", "1"), ("s0", "0")):
         add_groups("xargs_" + nm,
                    "/bin/xargs -s %s echo < %s" % (val, x("in_cr")),
-                   [["a"], ["b"], ["c"]])
+                   [["a"], ["b"], ["c"]],
+                   xfail="xargs accepts -s %s (non-positive) and runs one "
+                         "token per batch; contract requires positive -s "
+                         "and an error when the command cannot fit" % val)
     add_groups("xargs_t", "/bin/xargs -t echo < %s" % x("in_cr"),
                [["a", "b", "c"]])
     cases[-1].err = hcr(["echo a b c"])
@@ -619,7 +662,10 @@ def build_xargs_cases(paths):
         rc=127)
     add("xargs_missing_abs",
         "/bin/xargs /bin/no-such-util < %s" % x("in_cr"),
-        err=hcr(["xargs: cannot invoke utility"]), rc=126)
+        err=hcr(["xargs: cannot invoke utility"]), rc=126,
+        xfail="xargs returns 126 (cannot invoke utility) for a missing "
+              "absolute utility; contract requires 127 (not found); "
+              "follow-up to fix /bin/xargs")
     add("xargs_empty_util", "/bin/xargs '' < %s" % x("in_cr"),
         err=hcr(["xargs: cannot invoke utility"]), rc=126)
     add("xargs_sh_ok",
@@ -777,7 +823,10 @@ def build_env_cases(paths):
     add("env_missing_util", "/bin/env -i no-such-util",
         err=hcr(["env: no-such-util: not found"]), rc=127)
     add("env_abs_missing", "/bin/env -i /no/such",
-        err=hcr(["env: /no/such: cannot execute"]), rc=126)
+        err=hcr(["env: /no/such: cannot execute"]), rc=126,
+        xfail="env returns 126 (cannot execute) for a missing absolute "
+              "utility; contract requires 127 (not found); follow-up to "
+              "fix /bin/env")
     add("env_abs_noexec", "/bin/env -i %s/noexec" % BIN1,
         err=hcr(["env: %s/noexec: cannot execute" % BIN1]), rc=126)
     add("env_abs_dir", "/bin/env -i %s/subdir" % BIN1,
@@ -936,6 +985,23 @@ def stage_fixtures(a2m, card, template, paths, echo_data, work):
     p = run([a2m, "populate", str(template), str(host), "--dest", PREFIX,
              "--exec-aux", "$0800", "--aux", "0", "--replace"], timeout=120)
     check(p, "populate fixture tree")
+    # EVID-03: layer the timed fixtures into find/timed with distinct mtimes
+    # (populate directories are reused, so each layer adds one file with its
+    # own --mtime while leaving earlier files untouched).
+    timed_dest = paths["F"] + "/timed"
+    for name, mtime in TIMED_FILES:
+        layer = work / ("timed-" + name)
+        layer.mkdir()
+        (layer / name).write_text("timed\n")
+        os.chmod(layer / name, 0o644)
+        p = run([a2m, "populate", str(template), str(layer),
+                 "--dest", timed_dest, "--aux", "0",
+                 "--mtime", str(mtime)], timeout=120)
+        check(p, "populate timed fixture %s" % name)
+        st = card_stat(a2m, template, timed_dest + "/" + name)
+        if st is None or ("mtime: %d " % mtime) not in st:
+            raise RuntimeError("timed fixture %s did not stage mtime %d"
+                               % (name, mtime))
     st = card_stat(a2m, template, PREFIX + "/wh/bin1/realtool")
     if st is None or "aux: $0800" not in st:
         raise RuntimeError("staged realtool is not exec-aux $0800")
@@ -1177,14 +1243,25 @@ def cardless_check():
             raise RuntimeError("%s does not explicitly wire the cardless "
                                "structural mode of test-a2-3035-cmd-sim.py" %
                                label)
+    card_required = ("env A2_3035_HDV=\"$card\" python3 -I -B "
+                     "scripts/test-a2-3035-cmd-sim.py")
+    if card_required not in trunk:
+        raise RuntimeError("test-trunk-ci.sh does not wire the card-required "
+                           "test-a2-3035-cmd-sim.py invocation with the "
+                           "freshly built card path")
     gate = (ROOT / "scripts" / "integration-gate.sh").read_text()
-    if "test-a2-3035-cmd-sim.py" not in gate:
-        raise RuntimeError("integration-gate.sh does not wire the fail-closed "
-                           "card-required test-a2-3035-cmd-sim.py stage")
+    if card_required not in gate:
+        raise RuntimeError("integration-gate.sh does not wire the "
+                           "card-required test-a2-3035-cmd-sim.py invocation "
+                           "with the staged card path")
+    if "--cardless-structural-only" in gate:
+        raise RuntimeError("integration-gate.sh must not pass "
+                           "--cardless-structural-only to the card-required "
+                           "cmd-sim stage")
     # Keep the case/fixture tables fail-closed even without a card.
     paths = make_paths()
     files, dirs = fixture_files(paths, b"placeholder-echo")
-    if len(files) < 30 or not dirs:
+    if len(files) < 30 or not dirs or len(TIMED_FILES) < 4:
         raise RuntimeError("fixture model unexpectedly small")
     for stage, fn in (("find", build_find_cases), ("xargs", build_xargs_cases),
                       ("which", build_which_cases), ("env", build_env_cases)):
@@ -1193,6 +1270,17 @@ def cardless_check():
         if len(cs) < 10 or len(set(ns)) != len(ns):
             raise RuntimeError("case table %s is not unique/non-trivial" %
                                stage)
+        if stage == "find":
+            by_name = {c.name: c for c in cs}
+            for name in ("find_newer_timed", "find_newer_latest",
+                         "find_mtime_today", "find_mtime_p0_timed"):
+                if name not in by_name:
+                    raise RuntimeError("find positive-control case missing: "
+                                       "%s" % name)
+            if (not by_name["find_newer_timed"].set_paths or
+                    not by_name["find_mtime_today"].set_paths):
+                raise RuntimeError("find -newer/-mtime positive-control "
+                                   "expected sets must be non-empty")
     print("note: --cardless-structural-only: 65C02 binary sim not run "
           "(set A2_3035_HDV or build build/disks/maux-direct-workstation.hdv "
           "and invoke without the flag for the card-required suite)")

@@ -776,7 +776,8 @@ job_command_options() {
     # A2-3035: host-scripts may run before the workstation card is staged
     # (integration-gate stage order); run the explicit cardless structural
     # mode here.  The card-required fail-closed 65C02 binary sim runs after
-    # card staging in test-trunk-ci.sh --full and integration-gate.sh.
+    # card staging in test-trunk-ci.sh --full and integration-gate.sh, both
+    # passing the freshly staged card path explicitly via A2_3035_HDV.
     python3 -I -B scripts/test-a2-3035-cmd-sim.py --cardless-structural-only
     echo "== host-scripts: shipped 65C02 basename/dirname/touch/ln sim suite (A2-3003) =="
     python3 -I -B scripts/test-a3003-cmd-sim.py

@@ -17,6 +17,7 @@ mode=${1:-full}
 out=build/reports/integration-gate
 mkdir -p "$out"
 tsv=build/reports/integration-gate.tsv
+card="$ROOT/build/disks/maux-direct-workstation.hdv"
 printf 'stage\tresult\tseconds\tlog\n' >"$tsv"
 fails=0
 stage() { # name required(1|0) command...
@@ -86,8 +87,8 @@ stage disks          1 make disks
 # A2-3035: host-scripts above runs before the workstation card exists and
 # only performs the explicit cardless structural/wiring check; stage the
 # direct-workstation card and run the shipped 65C02 sim fail-closed here.
-stage workstation-card 1 bash scripts/build-direct-workstation-image.sh --rebuild --out "$ROOT/build/disks/maux-direct-workstation.hdv"
-stage cmd-sim       1 python3 -I -B scripts/test-a2-3035-cmd-sim.py
+stage workstation-card 1 bash scripts/build-direct-workstation-image.sh --rebuild --out "$card"
+stage cmd-sim       1 env A2_3035_HDV="$card" python3 -I -B scripts/test-a2-3035-cmd-sim.py
 if [[ $mode == quick ]]; then
   stage emu-core     1 emu "$emu_core"
   stage emu-integ    1 emu integ-ipc,integ-demo,integ-files,integ-poll,integ-pollstress
