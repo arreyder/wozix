@@ -144,12 +144,19 @@ static NOINLINE uint8_t errmap(int e)
 
 /* -- times: Unix seconds -> ProDOS date and time words ------------------- */
 
+#ifdef __mos__
+/* A2-2961: the compiler's 16-bit date loops and save frame cost 653 B;
+ * b59asm.s has the same conversion in 65C02 assembly (tested on mos-sim
+ * against this C reference by test-b59-asm.sh). */
+extern void pd_to_prodos(uint32_t t, uint8_t *out);
+#define to_prodos pd_to_prodos
+#else
+/* No clock set: zero stays zero. Guest writes carry no time, so only this
+ * direction is needed (SET_FILE_INFO and CREATE leave mtime alone). */
 static const uint16_t before_month[12] = {
     0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
 };
 
-/* No clock set: zero stays zero. Guest writes carry no time, so only this
- * direction is needed (SET_FILE_INFO and CREATE leave mtime alone). */
 static NOINLINE void to_prodos(uint32_t t, uint8_t *out)
 {
     uint16_t days, mins, year = 1970, len, before;
@@ -159,7 +166,7 @@ static NOINLINE void to_prodos(uint32_t t, uint8_t *out)
     clear(out, 4);
     if (!t)
         return;
-    m = t / 60;                         /* minutes: days and a minute of the day */
+    m = t / 60;
     days = (uint16_t)(m / 1440);
     mins = (uint16_t)((uint16_t)m - days * 1440);
     for (;;) {
@@ -178,15 +185,18 @@ static NOINLINE void to_prodos(uint32_t t, uint8_t *out)
             break;
         month--;
     }
-    while (year >= 2000)
+    year -= 1900;                       /* uint32 seconds end at 2106 */
+    if (year >= 200)
+        year -= 200;
+    else if (year >= 100)
         year -= 100;
-    year -= 1900;
     wr16(out, (uint16_t)(year << 9 | (month + 1) << 5 | (days - before + 1)));
-    for (days = 0; mins >= 60; days++)  /* hours: no 16-bit division in the bank */
+    for (days = 0; mins >= 60; days++)
         mins -= 60;
     out[2] = (uint8_t)mins;
     out[3] = (uint8_t)days;
 }
+#endif
 
 /* -- the clock (A2-902) ---------------------------------------------------
  * The kernel counts 60 Hz ticks from boot; PD_SETTIME says what the second
@@ -249,8 +259,21 @@ static NOINLINE uint8_t path_arg(uint8_t off, char *out)
     return 0;
 }
 
+#ifdef __mos__
+/* A2-2961: find() walks the parent directory from a cached zone; the scan
+ * body is 65C02 assembly in b59asm.s (Bank 59 has no room for the C
+ * version) and the host build below has the C twin. */
+mx_inode_t node;
+PD_ZP uint16_t ino;      /* what find() found (A2-1073: set before read) */
+PD_ZP uint16_t lk_ino;   /* parent inode the hint belongs to */
+PD_ZP uint16_t lk_blk;   /* directory 1 KiB block to start at */
+extern uint8_t lookup_child(char *path);
+#else
 static PD_ZP uint16_t ino;      /* what find() found (A2-1073: set before read) */
 static mx_inode_t node;
+static PD_ZP uint16_t lk_ino;
+static PD_ZP uint16_t lk_blk;
+#endif
 
 /* Short resolved paths share the caller's search permissions. Replacement is
  * round robin so hits do not need to update an age or a generation.
@@ -291,6 +314,7 @@ static NOINLINE void drop_paths(void)
     for (i = 0; i < RC_SLOTS; i++)
         resolved[i].ino = 0;
     rc_next = 0;
+    lk_ino = 0;
 }
 
 NOINLINE void drop_lookup(void)
@@ -426,6 +450,84 @@ static NOINLINE uint8_t path_enter(char *p)
 #endif /* !__mos__ */
 
 
+#ifndef __mos__
+/* A2-2961 host twin of b59asm.s lookup_child(): resolve the last path
+ * component through its parent and resume the parent's directory walk at
+ * the cached 1 KiB block.  Every VFS mutation drops lk_ino via drop_paths. */
+static NOINLINE uint8_t lookup_child(char *path)
+{
+    char *slash = 0, *p;
+    const char *leaf;
+    uint8_t nlen = 0;
+
+    for (p = path; *p; p++) {
+        if (*p == '/')
+            slash = p;
+    }
+    if (!slash)
+        return E_CALL;
+    leaf = slash + 1;
+    while (leaf[nlen])
+        nlen++;
+    if (!nlen || nlen > MX_NAME_MAX)
+        return E_CALL;
+    *slash = 0;
+    const char *parent = slash == path ? "/" : path;
+    int e = mx_lookup(&pd.fs, parent, &ino, &node);
+    *slash = '/';
+    if (e != MX_OK)
+        return E_CALL;
+    if (!mx_is_dir(&node) || mx_perm(&node, 1))
+        return E_CALL;
+    if (lk_ino != ino) {
+        lk_ino = ino;
+        lk_blk = 0;
+    }
+    for (;;) {
+        uint32_t base = (uint32_t)lk_blk * MX_ZONE_SIZE, z;
+        if (base > node.size || node.size - base < MX_DIRENT_SIZE)
+            goto miss;
+        uint32_t left = node.size - base;
+        unsigned end = left > MX_ZONE_SIZE ? MX_ZONE_SIZE : (unsigned)left;
+        const uint8_t *zone;
+        unsigned off;
+
+        end &= ~(MX_DIRENT_SIZE - 1u);
+        if (mx_zone_at(&pd.fs, &node, lk_blk, &z) != MX_OK)
+            goto miss;
+        if (!z)
+            goto next;
+        zone = mx_cache_get(&pd.fs, z);
+        if (!zone)
+            goto miss;
+        mx_irq_gap();
+        for (off = 0; off < end; off += MX_DIRENT_SIZE) {
+            const uint8_t *ent = zone + off;
+            unsigned i;
+
+            if (!(ent[0] | ent[1]))
+                continue;
+            for (i = 0; i < nlen && ent[2 + i] == (uint8_t)leaf[i]; i++)
+                ;
+            if (i < nlen)
+                continue;
+            if (nlen < MX_NAME_MAX && ent[2 + nlen])
+                continue;
+            ino = rd16(ent);
+            if (mx_read_inode(&pd.fs, ino, &node) != MX_OK)
+                goto miss;
+            return 0;
+        }
+next:
+        if (++lk_blk == 0)
+            goto miss;
+    }
+miss:
+    lk_ino = 0;
+    return E_CALL;
+}
+#endif
+
 /* The path at arg[off] into path1, looked up into ino/node. */
 static NOINLINE uint8_t find(uint8_t off)
 {
@@ -454,7 +556,9 @@ static NOINLINE uint8_t find(uint8_t off)
             }
         }
     }
-    e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
+    e = lookup_child(path1);
+    if (e == E_CALL)
+        e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
     if (e == E_NOTFOUND)
         ino = RC_NEG;
     else if (e)
@@ -559,7 +663,17 @@ static NOINLINE uint16_t count_files(const mx_inode_t *dir)
 
 static NOINLINE uint16_t dir_blocks(uint16_t nfiles)
 {
-    return (uint16_t)((nfiles + DIR_PER) / DIR_PER);    /* + the header */
+    uint16_t blocks = 1;                /* the header */
+
+    /* A2-2961: a subtraction loop instead of / 9, which pulled 185 B of
+     * __udivhi3 into Bank 59 that the directory hint needs.  The nop keeps
+     * LLVM's loop-idiom pass from folding it straight back into a divide. */
+    while (nfiles >= DIR_PER) {
+        nfiles -= DIR_PER;
+        blocks++;
+        __asm__ volatile("nop");
+    }
+    return blocks;
 }
 
 /* Copy up to 30 characters into the wide entry: the standard 15 at e[1..15]

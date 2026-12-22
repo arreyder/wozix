@@ -297,6 +297,56 @@ static void check_lookup_cache(void)
     CHECK(mli_path(0xC1, 1, dir) == 0 && gfi(dir) == 0x46, "rmdir invalidates path");
 }
 
+/* A2-2961: the parent-directory block hint.  A sequential walk of a
+ * multi-zone directory must read each directory zone once rather than
+ * rescanning from block 0 on every GET_FILE_INFO, and every mutation must
+ * drop the hint so the next lookup still sees the new namespace. */
+static void check_dircache(void)
+{
+    char p[40];
+    unsigned i, seq;
+
+    for (i = 0; i < 40; i++) {
+        sprintf(p, "/r%02u", i);
+        CHECK(create(p, 0x04, 0, 1) == 0, "create %s", p);
+    }
+    /* warm the inodes and directory, then drop the ordinary zone cache */
+    for (i = 0; i < 40; i++) {
+        sprintf(p, "/r%02u", i);
+        CHECK(gfi(p) == 0, "warm %s", p);
+    }
+    evict_zones();
+    block_reads = 0;
+    for (i = 0; i < 40; i++) {
+        sprintf(p, "/r%02u", i);
+        CHECK(gfi(p) == 0, "sequential %s", p);
+    }
+    seq = block_reads;
+    /* Without the block hint the 40 lookups read 132 blocks (the second
+     * root zone is rescanned on every call); the hinted walk reads 18. */
+    CHECK(seq <= 48, "sequential lstat read %u blocks", seq);
+    /* invalidation on create/unlink/rename/rmdir */
+    CHECK(create("/rnew", 0x04, 0, 1) == 0, "create /rnew");
+    CHECK(gfi("/rnew") == 0, "/rnew visible");
+    CHECK(mli_path(0xC1, 1, "/r07") == 0, "unlink /r07");
+    CHECK(gfi("/r07") == 0x46, "unlink invalidates /r07");
+    CHECK(rename2("/r20", "/g20") == 0, "rename /r20 /g20");
+    CHECK(gfi("/r20") == 0x46 && gfi("/g20") == 0, "rename invalidates");
+    CHECK(create("/rsub", 0x0F, 0, 0x0D) == 0, "mkdir /rsub");
+    CHECK(gfi("/rsub") == 0, "/rsub visible");
+    CHECK(mli_path(0xC1, 1, "/rsub") == 0, "rmdir /rsub");
+    CHECK(gfi("/rsub") == 0x46, "rmdir invalidates");
+    /* take the test entries back out so inode use stays unchanged */
+    for (i = 0; i < 40; i++) {
+        if (i == 7 || i == 20)
+            continue;
+        sprintf(p, "/r%02u", i);
+        CHECK(mli_path(0xC1, 1, p) == 0, "cleanup %s", p);
+    }
+    CHECK(mli_path(0xC1, 1, "/rnew") == 0, "cleanup /rnew");
+    CHECK(mli_path(0xC1, 1, "/g20") == 0, "cleanup /g20");
+}
+
 /* A directory as maux's libc reads it: 512 bytes at a time, entry length and
  * count from the header. Fills names "a b c "; returns the file count.
  * A2-1920: every synthesized entry is the wide 56-byte shape (the standard
@@ -1136,6 +1186,7 @@ int main(int argc, char **argv)
 
     check_failed_zone_fill();
     check_lookup_cache();
+    check_dircache();
     check_xfer_direct();
 
     CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");

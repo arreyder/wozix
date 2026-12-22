@@ -13,6 +13,7 @@ int mx_count_free(void *fs, uint32_t map_zone0, uint32_t nbits, uint32_t *out);
 int mx_dirfind(const uint8_t *zone, unsigned first, unsigned end, const uint8_t *name, uint8_t nlen);
 uint8_t mx_namecpy(char *dst, const uint8_t *src);
 void mx_zero(uint8_t *p, unsigned from, unsigned to);
+void pd_to_prodos(uint32_t t, uint8_t *out);
 
 static uint32_t rng = 0x2468ACE1u;
 static uint8_t rnd(void)
@@ -166,6 +167,87 @@ static void test_dirfind(void)
     CHECK(mx_dirfind(zone, 0, 0, (const uint8_t *)"last", 4) == -1, "dirfind with an empty range");
 }
 
+
+/* A2-2961: b59asm.s pd_to_prodos against the original compiled-C algorithm */
+static void ref_to_prodos(uint32_t t, uint8_t *out)
+{
+    static const uint16_t before_month[12] = {
+        0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334
+    };
+    uint16_t days, mins, year = 1970, len, before;
+    uint8_t month = 11, leap;
+    uint32_t m;
+
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (!t)
+        return;
+    m = t / 60;
+    days = (uint16_t)(m / 1440);
+    mins = (uint16_t)((uint16_t)m - days * 1440);
+    for (;;) {
+        leap = (year & 3) == 0;
+        len = (uint16_t)(365 + leap);
+        if (days < len)
+            break;
+        days -= len;
+        year++;
+    }
+    for (;;) {
+        before = before_month[month];
+        if (month > 1)
+            before += leap;
+        if (days >= before)
+            break;
+        month--;
+    }
+    while (year >= 2000)
+        year -= 100;
+    year -= 1900;
+    uint16_t d = (uint16_t)(year << 9 | (month + 1) << 5 | (days - before + 1));
+    out[0] = (uint8_t)d;
+    out[1] = (uint8_t)(d >> 8);
+    for (days = 0; mins >= 60; days++)
+        mins -= 60;
+    out[2] = (uint8_t)mins;
+    out[3] = (uint8_t)days;
+}
+
+static void test_to_prodos(void)
+{
+    uint32_t seed = 0x12345678u;
+    unsigned i;
+
+    for (i = 0; i < 400; i++) {
+        uint32_t t;
+        uint8_t got[6], want[6];
+
+        if (i == 0) t = 0;
+        else if (i == 1) t = 1;
+        else if (i == 2) t = 59;
+        else if (i == 3) t = 60;
+        else if (i == 4) t = 61;
+        else if (i == 5) t = 86399ul;
+        else if (i == 6) t = 86400ul;
+        else if (i == 7) t = 86401ul;
+        else if (i == 8) t = 0xFFFFFFFFul;
+        else if (i < 150) t = (uint32_t)(i - 9) * 1800ul;  /* half-hours */
+        else {
+            seed = seed * 1664525u + 1013904223u;
+            t = seed;
+        }
+        got[0] = want[0] = 0xA5;
+        memset(got + 1, 0xAA, 4);
+        memset(want + 1, 0xAA, 4);
+        got[5] = want[5] = 0x5A;
+        pd_to_prodos(t, got + 1);
+        ref_to_prodos(t, want + 1);
+        CHECK(!memcmp(got, want, sizeof got),
+              "to_prodos %lu: %02X %02X %02X %02X vs %02X %02X %02X %02X",
+              (unsigned long)t, got[1], got[2], got[3], got[4],
+              want[1], want[2], want[3], want[4]);
+    }
+}
+
 static void test_namecpy(void)
 {
     char a[40], b[40];
@@ -188,6 +270,7 @@ int main(void)
     test_count_free();
     test_dirfind();
     test_namecpy();
+    test_to_prodos();
     printf("asm_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }
