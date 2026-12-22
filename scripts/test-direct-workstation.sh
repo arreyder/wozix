@@ -188,6 +188,10 @@ stage_boot() {
     # LF/CR/CRLF/mixed/blank/unterminated/>255-512 B/2000-line corpora.
     timeout 1800 python3 -I -B scripts/check-a2-3092-workstation-text-sim.py "$W/sim" \
         "$W/sp.bin" "$W/text" "$W/ws.hdv" "$ROOT"
+    # A2-3092 EVID-01: replaced apps/maux binaries vs promoted sbase ports on
+    # the same LF/CR/CRLF matrix; CRLF collapse differences are enumerated.
+    timeout 1200 python3 -I -B scripts/check-a2-3092-native-parity.py \
+        --mode diff "$W/sim" "$W/sp.bin" "$W/parity" "$W/ws.hdv" "$ROOT"
 }
 
 stage_ssc() {

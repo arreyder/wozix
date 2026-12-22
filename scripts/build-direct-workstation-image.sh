@@ -149,6 +149,34 @@ printf '%s\n' "$STAMP_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
 printf '%s\n' "$STAMP_UTC" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ||
     { echo "build-direct-workstation: stamp UTC must be YYYY-MM-DDTHH:MM:SSZ" >&2; exit 1; }
 printf '%s %s\n' "$STAMP_SHA" "$STAMP_UTC" >"$W/etc/wozix-release"
+# A2-3092: /etc/bin-manifest.txt -- machine-readable registry rows for the
+# promoted wc/cut/paste binaries that replace the native release /bin tools.
+# The hashes/sizes are from the built port outputs; the post-build check below
+# reads the shipped /bin members and manifest back from the finished image and
+# proves every row matches byte-for-byte.
+SBASE_VERSION="c546c3a5724c81cee9a11d816a38ccdf17472129 + lab patches through 0013"
+SBASE_TOOLCHAIN="llvm-mos-repaired LLVM 24.0.0git mos-common-clang"
+printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain\n' >"$W/etc/bin-manifest.txt"
+for t in $SBASE_PORTS; do
+    f="$ROOT/build/bin/ports/$t.bin"
+    [ -s "$f" ] || {
+        echo "workstation: missing sbase port $f for manifest" >&2
+        exit 1
+    }
+    case "$t" in
+        wc) extra="libutil-oz, raw fd I/O, LF/CR/CRLF decode" ;;
+        cut) extra="libutil-oz, raw fd I/O, 4 KiB line cap" ;;
+        paste) extra="libutil-oz, raw fd I/O, 4 KiB per-source line cap" ;;
+        *) echo "workstation: no manifest metadata for $t" >&2; exit 1 ;;
+    esac
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" \
+        "third_party/src/sbase/$t.c + ports/sbase/patches/0013-maux-wc-cut-paste-raw-io.patch ($extra)" \
+        "sbase $SBASE_VERSION" \
+        "make -Oz -ffunction-sections -fdata-sections via PORTS_SBASE (build/bin/ports/$t.bin)" \
+        "$(sha256sum "$f" | cut -d' ' -f1)" \
+        "$(stat -c %s "$f")" \
+        "$SBASE_TOOLCHAIN" >>"$W/etc/bin-manifest.txt"
+done
 # name:hash:uid:gid:gecos:dir:shell. The hashes are scripts/a2pw.py's, with
 # fixed salts so the card is the same every build.
 ROOT_HASH=$(python3 -I scripts/a2pw.py hash 'rT.0' root)
@@ -365,14 +393,34 @@ for t in $REQUIRED_CALLERS; do
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
 # A2-3092: the promoted sbase wc/cut/paste replaced the release /bin members;
-# prove every one landed with its built bytes.
+# prove every one landed with its built bytes AND that /etc/bin-manifest.txt
+# read back from the image carries the matching name/sha256/bytes row.
+"$A2M" cat "$OUT" /etc/bin-manifest.txt >"$W/etc/bin-manifest.readback" ||
+    { echo "workstation: cannot read /etc/bin-manifest.txt from image" >&2; exit 1; }
+manifest_header=$(head -n 1 "$W/etc/bin-manifest.readback")
+[ "$manifest_header" = "$(printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain')" ] ||
+    { echo "workstation: bad /etc/bin-manifest.txt header" >&2; exit 1; }
+manifest_rows=$(awk 'NR > 1 && NF { n++ } END { print n + 0 }' "$W/etc/bin-manifest.readback")
+[ "$manifest_rows" -eq 3 ] ||
+    { echo "workstation: expected 3 manifest rows, got $manifest_rows" >&2; exit 1; }
 for t in $SBASE_PORTS; do
     grep -Eq " ${t}\$" <<<"$bin_listing" ||
         { echo "workstation: sbase port /bin/$t missing from the image" >&2; exit 1; }
-    "$A2M" cat "$OUT" "/bin/$t" | cmp -s - "build/bin/ports/$t.bin" ||
+    "$A2M" cat "$OUT" "/bin/$t" >"$W/$t.shipped"
+    cmp -s "$W/$t.shipped" "build/bin/ports/$t.bin" ||
         { echo "workstation: /bin/$t differs from build/bin/ports/$t.bin" >&2; exit 1; }
+    rowcount=$(awk -F '\t' -v t="$t" '$1 == t { n++; if (NF != 7) bad=1 } END { if (bad) print "bad"; else print n + 0 }' "$W/etc/bin-manifest.readback")
+    [ "$rowcount" = "1" ] ||
+        { echo "workstation: bad /etc/bin-manifest.txt row for $t ($rowcount)" >&2; exit 1; }
+    msha=$(awk -F '\t' -v t="$t" '$1 == t { print $5 }' "$W/etc/bin-manifest.readback")
+    mbytes=$(awk -F '\t' -v t="$t" '$1 == t { print $6 }' "$W/etc/bin-manifest.readback")
+    asha=$(sha256sum "$W/$t.shipped" | cut -d' ' -f1)
+    abytes=$(stat -c %s "$W/$t.shipped")
+    [ "$msha" = "$asha" ] && [ "$mbytes" = "$abytes" ] ||
+        { echo "workstation: manifest row for $t does not match shipped /bin/$t (manifest $mbytes:$msha, shipped $abytes:$asha)" >&2; exit 1; }
+    echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
-echo "  sbase ports present in image /bin: $SBASE_PORTS"
+echo "  sbase ports present in image /bin and manifest-verified: $SBASE_PORTS"
 # CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
 # the mid-flow hash table above is intermediate (A2-1534).
 card_summary_line "$OUT"

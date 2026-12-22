@@ -14,15 +14,16 @@ card (65C02 Port & Command Promotion Standard):
   rules (width 7 for multi-count stdin or mixed stdin operands), matching
   the replaced native wc;
 - cut streams byte/character mode in 1 KiB chunks and field mode through
-  a bounded line buffer (<= 0x7F00 B clean "line too long" error), scans
+  a bounded 4 KiB line buffer (clean "line too long" error), scans
   each line linearly, supports single and multi-byte unescaped delimiters,
   and emits LF after unterminated final lines like GNU/sbase;
-- paste reads each input through a 1 KiB chunk decoder into bounded line
-  buffers, batches stdout, supports -s and the full delimiter list
+- paste reads each input through a 1 KiB chunk decoder into bounded 4 KiB
+  line buffers, batches stdout, supports -s and the full delimiter list
   (cycling, empty -> concatenation, NUL bytes suppressed), and terminates
   every serial/parallel output row like GNU paste;
 - all three batch output in a 1 KiB buffer, use -Oz plus function/data
-  sections, and contain no O(N^2) scans or unbounded line growth.
+  sections, flush buffered stdout before fatal streaming errors, and
+  contain no O(N^2) scans or unbounded line growth.
 ---
 --- a/wc.c
 +++ b/wc.c
@@ -406,26 +407,33 @@ card (65C02 Port & Command Promotion Standard):
  	struct Range *next;
  } Range;
  
-@@ -19,6 +25,42 @@
+@@ -19,6 +25,49 @@
  static int    nflag    = 0;
  static int    sflag    = 0;
  
-+static unsigned char ibuf[1024];
 +static unsigned char obuf[1024];
 +static size_t olen = 0;
++static int flushing = 0;
 +
 +static void
 +oflush(void)
 +{
 +	size_t off = 0;
 +
++	if (flushing)
++		return;
++	flushing = 1;
 +	while (off < olen) {
 +		ssize_t w = write(1, obuf + off, olen - off);
-+		if (w <= 0)
++		if (w <= 0) {
++			olen = 0;
++			flushing = 0;
 +			eprintf("write <stdout>:");
++		}
 +		off += (size_t)w;
 +	}
 +	olen = 0;
++	flushing = 0;
 +}
 +
 +static void
@@ -449,7 +457,7 @@ card (65C02 Port & Command Promotion Standard):
  static void
  insert(Range *r)
  {
-@@ -70,84 +112,297 @@
+@@ -70,84 +119,317 @@
  	}
  }
  
@@ -487,8 +495,12 @@ card (65C02 Port & Command Promotion Standard):
 +decode_chunk(unsigned char *p, unsigned n, int *prev_cr)
  {
 -	size_t n = pos - *prev, i, j;
-+	unsigned i, out = 0;
-+	int prev = *prev_cr;
++	unsigned char *in = p, *out, *end = p + n;
++	int prev = *prev_cr, trail = 0;
++
++	if (!prev) {
++		while (in < end) {
++			unsigned char c = *in;
  
 -	if (mode == 'b') {
 -		if (n >= s->len)
@@ -501,43 +513,47 @@ card (65C02 Port & Command Promotion Standard):
 -	} else if (mode == 'c') {
 -		for (n++, i = 0; i < s->len; i++)
 -			if (UTF8_POINT(s->data[i]) && !--n)
-+	if (!prev) {
-+		for (i = 0; i < n; i++) {
-+			unsigned char c = p[i];
-+
 +			if ((c & 0x80) || c == '\r')
  				break;
--	} else {
++			in++;
++		}
++		if (in == end) {
++			*prev_cr = 0;
++			return n;
++		}
++		out = in;
+ 	} else {
 -		for (i = (count < delimlen + 1) ? 0 : delimlen; n && i < s->len; ) {
 -			if ((s->len - i) >= delimlen &&
 -			    !memcmp(s->data + i, delim, delimlen)) {
 -				if (!--n && count)
 -					break;
 -				i += delimlen;
-+		}
-+		if (i == n)
-+			return n;
+-				continue;
++		out = p;
++		if (in < end && (*in & 0x7F) == '\n')
++			in++;
 +	}
-+	for (i = 0; i < n; i++) {
-+		unsigned char c = (unsigned char)(p[i] & 0x7F);
++	while (in < end) {
++		unsigned char c = (unsigned char)(*in & 0x7F);
 +
-+		if (prev) {
-+			prev = 0;
-+			if (c == '\n')
- 				continue;
--			}
++		if (c == '\r') {
++			c = '\n';
++			if (in + 1 < end) {
++				if ((in[1] & 0x7F) == '\n')
++					in++;
++			} else {
++				trail = 1;
+ 			}
 -			for (j = 1; j + i <= s->len && !fullrune(s->data + i, j); j++);
 -			i += j;
  		}
-+		if (c == '\r') {
-+			c = '\n';
-+			prev = 1;
-+		}
-+		p[out++] = c;
++		*out++ = c;
++		in++;
  	}
 -	*prev = pos;
-+	*prev_cr = prev;
-+	return out;
++	*prev_cr = trail;
++	return (unsigned)(out - p);
 +}
  
 -	return i;
@@ -648,22 +664,33 @@ card (65C02 Port & Command Promotion Standard):
 +static unsigned char *line = NULL;
 +static size_t linecap = 0;
 +
++/* 4 KiB bounded record cap: reachable in the maux heap with realloc
++ * doubling (8 KiB would need 12 KiB across old/new and, with remaining
++ * cut globals, exceed the ~18.7 KiB heap limit). */
++#define LINE_MAX 0x1000U
++
 +static void
 +line_room(size_t need)
 +{
-+	if (need > 0x7F00U)
++	if (need > LINE_MAX) {
++		if (!flushing)
++			oflush();
 +		eprintf("line too long\n");
++	}
 +	if (need > linecap) {
 +		size_t cap = linecap ? linecap : 128;
 +		unsigned char *np;
 +
 +		while (cap < need)
 +			cap *= 2;
-+		if (cap > 0x7F00U)
-+			cap = 0x7F00U;
++		if (cap > LINE_MAX)
++			cap = LINE_MAX;
 +		np = realloc(line, cap);
-+		if (!np)
++		if (!np) {
++			if (!flushing)
++				oflush();
 +			eprintf("realloc: out of memory\n");
++		}
 +		line = np;
 +		linecap = cap;
 +	}
@@ -805,7 +832,7 @@ card (65C02 Port & Command Promotion Standard):
  }
  
  static void
-@@ -162,8 +417,7 @@
+@@ -162,8 +444,7 @@
  int
  main(int argc, char *argv[])
  {
@@ -815,7 +842,7 @@ card (65C02 Port & Command Promotion Standard):
  
  	ARGBEGIN {
  	case 'b':
-@@ -191,25 +445,48 @@
+@@ -191,25 +472,48 @@
  	if (!mode)
  		usage();
  
@@ -875,7 +902,7 @@ card (65C02 Port & Command Promotion Standard):
  }
 --- a/paste.c
 +++ b/paste.c
-@@ -1,81 +1,242 @@
+@@ -1,81 +1,263 @@
 -/* See LICENSE file for copyright and license details. */
 +/* See LICENSE file for copyright and license details.
 + *
@@ -917,6 +944,7 @@ card (65C02 Port & Command Promotion Standard):
 +
 +static unsigned char obuf[1024];
 +static size_t olen = 0;
++static int flushing = 0;
 +
  static void
 -sequential(struct fdescr *dsc, int fdescrlen, Rune *delim, size_t delimlen)
@@ -925,25 +953,26 @@ card (65C02 Port & Command Promotion Standard):
 -	Rune c, last;
 -	size_t i, d;
 +	size_t off = 0;
++
++	if (flushing)
++		return;
++	flushing = 1;
++	while (off < olen) {
++		ssize_t w = write(1, obuf + off, olen - off);
++		if (w <= 0) {
++			olen = 0;
++			flushing = 0;
++			eprintf("write <stdout>:");
++		}
++		off += (size_t)w;
++	}
++	olen = 0;
++	flushing = 0;
++}
  
 -	for (i = 0; i < fdescrlen; i++) {
 -		d = 0;
 -		last = 0;
-+	while (off < olen) {
-+		ssize_t w = write(1, obuf + off, olen - off);
-+		if (w <= 0)
-+			eprintf("write <stdout>:");
-+		off += (size_t)w;
-+	}
-+	olen = 0;
-+}
- 
--		while (efgetrune(&c, dsc[i].fp, dsc[i].name)) {
--			if (last == '\n') {
--				if (delim[d] != '\0')
--					efputrune(&delim[d], stdout, "<stdout>");
--				d = (d + 1) % delimlen;
--			}
 +static void
 +och(unsigned char c)
 +{
@@ -968,9 +997,11 @@ card (65C02 Port & Command Promotion Standard):
 +	}
 +}
  
--			if (c != '\n')
--				efputrune(&c, stdout, "<stdout>");
--			last = c;
+-		while (efgetrune(&c, dsc[i].fp, dsc[i].name)) {
+-			if (last == '\n') {
+-				if (delim[d] != '\0')
+-					efputrune(&delim[d], stdout, "<stdout>");
+-				d = (d + 1) % delimlen;
 +/*
 + * Fill one decoded chunk: clear bit 7, CR (0D/8D) -> LF, collapse a CRLF
 + * pair (0D/8D followed by 0A/8A) to one LF across read boundaries.
@@ -1000,40 +1031,53 @@ card (65C02 Port & Command Promotion Standard):
 +			if (c == '\r') {
 +				c = '\n';
 +				r->prev_cr = 1;
-+			}
+ 			}
 +			r->buf[out++] = c;
 +		}
 +		if (out) {
 +			r->len = out;
 +			r->pos = 0;
 +			return 1;
- 		}
++		}
 +	}
 +}
  
--		if (last == '\n')
--			efputrune(&last, stdout, "<stdout>");
+-			if (c != '\n')
+-				efputrune(&c, stdout, "<stdout>");
+-			last = c;
++/* 4 KiB bounded record cap per source: reachable in the maux paste heap
++ * even with four sources and realloc doubling. */
++#define LINE_MAX 0x1000U
++
 +static void
 +line_room(struct source *s, size_t need)
 +{
-+	if (need > 0x7F00U)
++	if (need > LINE_MAX) {
++		if (!flushing)
++			oflush();
 +		eprintf("line too long\n");
++	}
 +	if (need > s->cap) {
 +		size_t cap = s->cap ? s->cap : 128;
 +		unsigned char *nl;
 +
 +		while (cap < need)
 +			cap *= 2;
-+		if (cap > 0x7F00U)
-+			cap = 0x7F00U;
++		if (cap > LINE_MAX)
++			cap = LINE_MAX;
 +		nl = realloc(s->line, cap);
-+		if (!nl)
++		if (!nl) {
++			if (!flushing)
++				oflush();
 +			eprintf("realloc: out of memory\n");
+ 		}
 +		s->line = nl;
 +		s->cap = cap;
 +	}
 +}
-+
+ 
+-		if (last == '\n')
+-			efputrune(&last, stdout, "<stdout>");
 +/* Return line length (0 for a blank line) or -1 at EOF. */
 +static ssize_t
 +read_line(struct source *s)
@@ -1049,8 +1093,11 @@ card (65C02 Port & Command Promotion Standard):
 +
 +		if (r->pos >= r->len) {
 +			rr = fill(r);
-+			if (rr < 0)
++			if (rr < 0) {
++				if (!flushing)
++					oflush();
 +				eprintf("read %s:", s->name);
++			}
 +			if (rr == 0) {
 +				s->eof = 1;
 +				return seen ? (ssize_t)n : -1;
@@ -1107,18 +1154,18 @@ card (65C02 Port & Command Promotion Standard):
 -			for (m = last + 1; m < i; m++) {
 -				if (delim[m % delimlen] != '\0')
 -					efputrune(&delim[m % delimlen], stdout, "<stdout>");
--			}
++		for (i = 0; i < nsrc; i++) {
++			if (src[i].eof) {
++				src[i].rowlen = -1;
++				continue;
+ 			}
 -			last = i;
 -			if (c == '\n') {
 -				if (i != fdescrlen - 1)
 -					c = d;
 -				efputrune(&c, stdout, "<stdout>");
 -				break;
-+		for (i = 0; i < nsrc; i++) {
-+			if (src[i].eof) {
-+				src[i].rowlen = -1;
-+				continue;
- 			}
+-			}
 -			efputrune(&c, stdout, "<stdout>");
 +			src[i].rowlen = read_line(&src[i]);
 +			if (src[i].rowlen >= 0)
@@ -1168,7 +1215,7 @@ card (65C02 Port & Command Promotion Standard):
  }
  
  static void
-@@ -87,11 +248,10 @@
+@@ -87,11 +269,10 @@
  int
  main(int argc, char *argv[])
  {
@@ -1184,7 +1231,7 @@ card (65C02 Port & Command Promotion Standard):
  
  	ARGBEGIN {
  	case 's':
-@@ -99,7 +259,7 @@
+@@ -99,7 +280,7 @@
  		break;
  	case 'd':
  		delim = EARGF(usage());
@@ -1193,7 +1240,7 @@ card (65C02 Port & Command Promotion Standard):
  		break;
  	default:
  		usage();
-@@ -107,38 +267,59 @@
+@@ -107,38 +288,59 @@
  
  	if (!argc)
  		usage();

@@ -26,6 +26,7 @@ The guest corpus is split into <=2900 B msh scripts (msh slurp cap).
 
 usage: check-a2-3092-workstation-text-sim.py SIM SPROM WORKDIR CARD ROOT
 """
+import hashlib
 import re
 import shutil
 import subprocess
@@ -397,29 +398,76 @@ for tool in ('wc', 'cut', 'paste'):
           'check-tool-stack PASS for %s below $BE00' % tool,
           r.stdout[-200:] + r.stderr[-200:])
 
+mrc_m, mraw_m = a2cat(CARD, '/etc/bin-manifest.txt')
+mlines = mraw_m.decode('latin-1').splitlines() if mrc_m == 0 else []
+check(mrc_m == 0 and len(mlines) == 4,
+      'card /etc/bin-manifest.txt is readable with header + 3 rows',
+      'rc=%d lines=%d' % (mrc_m, len(mlines)))
+check(bool(mlines) and mlines[0] ==
+      '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
+      'card /etc/bin-manifest.txt header is the 7-column TSV contract',
+      repr(mlines[:1]))
+for tool in ('wc', 'cut', 'paste'):
+    brc2, bcard2 = a2cat(CARD, '/bin/' + tool)
+    rows = [l for l in mlines[1:] if l.startswith(tool + '\t')]
+    fields = rows[0].split('\t') if len(rows) == 1 else []
+    want_sha = hashlib.sha256(bcard2).hexdigest() if brc2 == 0 else ''
+    check(len(rows) == 1 and len(fields) == 7 and
+          fields[0] == tool and fields[4] == want_sha and
+          fields[5] == str(len(bcard2)) and
+          all(fields[i] for i in (1, 2, 3, 6)) and
+          '0013-maux-wc-cut-paste' in fields[1],
+          'card manifest /bin/%s row sha256/bytes match shipped bytes'
+          % tool,
+          repr(rows[:1]))
+
 mk = (ROOT / 'Makefile').read_text(encoding='latin-1')
 m_ports = re.search(r'^PORTS_SBASE := (.*)$', mk, re.M)
 check(bool(m_ports) and all(t in m_ports.group(1).split()
                             for t in ('wc', 'cut', 'paste')),
       'PORTS_SBASE includes wc cut paste')
+m_sp = re.search(r'^SBASE_PROMOTED := (.*)$', mk, re.M)
+check(bool(m_sp) and set(m_sp.group(1).split()) == {'wc', 'cut', 'paste'},
+      'SBASE_PROMOTED is exactly wc cut paste')
 m_gen = re.search(r'^\$\(BIN\)/ports/%\.bin:.*?\n(?:.*\n){0,4}'
                   r'\s*\$\(MAUX_LLVM\) ([^\n]+)', mk, re.M)
-check(bool(m_gen) and '-Oz -ffunction-sections -fdata-sections' in
-      m_gen.group(1), 'sbase generic port recipe builds -Oz with sections')
-m_lib = re.search(r'^\$\(PORTS\)/sbase/libutil\.a:.*?\n(?:.*\n){0,12}',
-                  mk, re.M)
+check(bool(m_gen) and
+      '-Os -ffunction-sections -fdata-sections' in m_gen.group(1) and
+      '-Oz' not in m_gen.group(1),
+      'generic sbase port recipe stays -Os with function/data sections')
+m_prom = re.search(r'^\$\(addprefix \$\(BIN\)/ports/.*?\n(?:.*\n){0,4}'
+                   r'\s*\$\(MAUX_LLVM\) ([^\n]+)', mk, re.M)
+promblock = m_prom.group(0) if m_prom else ''
+check(bool(m_prom) and
+      '-Oz -ffunction-sections -fdata-sections' in m_prom.group(1) and
+      'libutil-oz.a' in promblock,
+      'promoted wc/cut/paste recipe uses -Oz and separate libutil-oz.a')
+m_lib = re.search(r'^\$\(PORTS\)/sbase/libutil\.a:.*?'
+                  r'(?=^\$\(PORTS\)/sbase/libutil-oz\.a:)', mk, re.M | re.S)
 libblock = m_lib.group(0) if m_lib else ''
-check(libblock.count('-Oz -ffunction-sections -fdata-sections') >= 2 and
-      '-Os' not in libblock,
-      'sbase libutil/libutf compile with -Oz and function/data sections')
+check(libblock.count('-Os -ffunction-sections -fdata-sections') >= 2 and
+      '-Oz -ffunction-sections' not in libblock,
+      'shared sbase libutil/libutf archive stays -Os')
+m_oz = re.search(r'^\$\(PORTS\)/sbase/libutil-oz\.a:.*?'
+                 r'(?=^\$\(BIN\)/ports/sha1sum\.bin:)', mk, re.M | re.S)
+ozblock = m_oz.group(0) if m_oz else ''
+check(ozblock.count('-Oz -ffunction-sections -fdata-sections') >= 2 and
+      '-Os' not in ozblock,
+      'separate libutil-oz archive compiles libutil/libutf at -Oz')
 for tool in ('wc', 'cut', 'paste'):
     src = (ROOT / 'build' / 'ports' / 'sbase' / 'src' / (tool + '.c'))
     txt = src.read_text(encoding='latin-1')
     check('maux_set_binary(0, 1)' in txt and
           not re.search(r'\b(fopen|fgets|getc|getline)\s*\(', txt),
           '%s uses raw fd I/O with maux_set_binary(0,1)' % tool)
-    check(len(re.findall(r'\[1024\]', txt)) >= 2,
-          '%s batches reads/writes through 1 KiB buffers' % tool)
+    bufs = re.findall(r'([A-Za-z_]\w*)\[1024\]', txt)
+    used = [b for b in bufs
+            if len(re.findall(r'\b%s\b' % re.escape(b), txt)) >= 2]
+    check(len(bufs) >= 2 and len(used) == len(bufs) and
+          re.search(r'\bread\s*\([^;]*\bsizeof\s*\(', txt) and
+          re.search(r'\bwrite\s*\([^;]*\bobuf\b', txt),
+          '%s batches reads/writes through used 1 KiB buffers' % tool,
+          'bufs=%r used=%r' % (bufs, used))
 for tool in ('wc', 'cut', 'paste'):
     txt = (ROOT / 'build' / 'ports' / 'sbase' / 'src' /
            (tool + '.c')).read_text(encoding='latin-1')
@@ -489,6 +537,14 @@ fixtures = {
     'paste_b_crlf': b'x\x8d\x0ay\x8d\x0a\x8d\x0az\x8d\x0a',
     'paste_c': b'p\nq',
     'paste_c_crlf': b'p\x8d\x0aq',
+    # A2-3092 EDGE-01: 4 KiB record cap.  4096 B is accepted; 4097 B fails
+    # with a clean diagnostic after flushing earlier buffered output.
+    'limit_ok_cut': b'Z' * 4091 + b':tail\n',
+    'limit_over_cut': (b''.join(b'L%03d:abc\n' % i for i in range(250)) +
+                       b'Y' * 4097 + b'\n'),
+    'limit_ok_paste': b'Q' * 4096 + b'\n',
+    'limit_over_paste': (b''.join(b'P%03d\n' % i for i in range(250)) +
+                         b'W' * 4097 + b'\n'),
 }
 
 # 2,000 lines / >=16 KiB stress fixtures in LF, CR and CRLF, terminated so
@@ -698,6 +754,11 @@ add('cut_offload_env', 'WOZIX_NO_OFFLOAD=1 cut -c 2-4 %s' % fp('lf'),
     cut_bytes_oracle(fixtures['lf'], '2-4'))
 add('cut_trace_env', 'WOZIX_OFFLOAD_TRACE=1 cut -d: -f1 %s' %
     fp('fields_lf'), cut_fields_oracle(fixtures['fields_lf'], b':', '1'))
+add('cut_line_limit_ok', 'cut -d: -f1 %s' % fp('limit_ok_cut'),
+    cut_fields_oracle(fixtures['limit_ok_cut'], b':', '1'))
+add('cut_line_limit_over', 'cut -d: -f1 %s' % fp('limit_over_cut'),
+    b''.join(b'L%03d\n' % i for i in range(250)), 1,
+    b'cut: line too long\n')
 
 # --- paste: parallel/serial, delimiters, shared stdin, encodings. ---
 pfiles = {
@@ -716,6 +777,7 @@ pfiles = {
     fp('lf'): fixtures['lf'],
     fp('cr'): fixtures['cr'],
     fp('split1024'): fixtures['split1024'],
+    fp('limit_ok_paste'): fixtures['limit_ok_paste'],
 }
 
 
@@ -837,6 +899,11 @@ add('paste_offload_env',
     paste_oracle([pa], pfiles, seq=True, delims=b':'))
 add('paste_trace_env', 'WOZIX_OFFLOAD_TRACE=1 paste -d: %s %s' % (pa, pb),
     paste_oracle([pa, pb], pfiles, delims=b':'))
+add('paste_line_limit_ok', 'paste -s -d: %s' % fp('limit_ok_paste'),
+    paste_oracle([fp('limit_ok_paste')], pfiles, seq=True, delims=b':'))
+add('paste_line_limit_over', 'paste -s -d: %s' % fp('limit_over_paste'),
+    b':'.join(b'P%03d' % i for i in range(250)), 1,
+    b'paste: line too long\n')
 
 # --- 2,000-line / >=16 KiB stress (second fresh-card boot). ---
 sf_lf, sf_cr, sf_crlf = (fp('stress_lf'), fp('stress_cr'),
@@ -955,11 +1022,11 @@ def run_boot(tag, tests, fixture_names, final_marker):
             '2000000000', '--save', str(saved), '--on', 'a2e0$', typed,
             '--until', 'A3092DONE']
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=1500)
+        proc = subprocess.run(args, capture_output=True, timeout=800)
         sim_rc = proc.returncode
         sim_out = proc.stdout.decode('latin-1', 'replace')
     except subprocess.TimeoutExpired:
-        check(False, '%s: sim boot completed within 1500 s' % tag)
+        check(False, '%s: sim boot completed within 800 s' % tag)
         sim_rc = -1
         sim_out = ''
     else:

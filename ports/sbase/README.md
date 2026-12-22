@@ -59,9 +59,12 @@ Patches:
   and `paste` with raw fd I/O (`maux_set_binary(0, 1)` for stdin), explicit
   LF/CR/CRLF text decoding (bit 7 clear, bare `$0D`/`$8D` -> LF, CRLF pair
   across read boundaries collapsed to one LF), 1 KiB batched reads/writes,
-  bounded line buffers with clean `line too long` errors, and linear scans
-  (no `O(N^2)`). Promoted to `PORTS_SBASE` and staged on
-  `build/disks/maux-direct-workstation.hdv` (A2-3092).
+  bounded 4 KiB line buffers with clean `line too long` errors (flushing
+  buffered output before the diagnostic), and linear scans (no `O(N^2)`).
+  Only these three promoted ports and a separate `libutil-oz.a` build at
+  `-Oz`; the other sbase ports keep the original `-Os` build. Promoted to
+  `PORTS_SBASE` and staged on `build/disks/maux-direct-workstation.hdv`
+  (A2-3092).
 
 Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
 and `make maux-unix` installs them into `build/disks/maux-unix.po`.
