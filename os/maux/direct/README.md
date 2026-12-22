@@ -116,7 +116,7 @@ overruns); `--ppp` remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 124 B free (the ABI floor is 67 B) |
-| main `$2000-$A3B0` | flat kernel (33,712 B, the direct kernel build); **1,080 B free** below `$A7E8` (floor **512**) |
+| main `$2000-$A3CA` | flat kernel (33,738 B, the direct kernel build); **1,054 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3E2`: **29 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |

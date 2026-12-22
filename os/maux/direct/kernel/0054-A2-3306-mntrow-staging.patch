@@ -1,0 +1,63 @@
+From ebd0d54291c8aa4c6d6772a82e027da32eea7bfe Mon Sep 17 00:00:00 2001
+From: agent-3 <agent-3@wozix.invalid>
+Date: Tue, 22 Dec 2026 08:44:25 -0600
+Subject: [PATCH] A2-3306: SYS_VROOT MNTROW must not write Main at the caller's
+ pointer
+
+Patch 0043 passed the caller's VROOT block straight to Bank 59, which
+wrote the three mount-table bytes into MAIN memory at the caller's
+numeric (aux) address before the kernel copied them out. Every `mount`
+and `umount` overwrote three bytes of main RAM. After A2-3037 moved the
+flat image, /bin/mount's units[] ($2C60) lay on KRN_IRQ's exit path:
+the next interrupt ran into a BRK and the kernel parked at _brkpark.
+
+The kernel now hands Bank 59 a buffer inside PRC_PARM and copies the
+rows from there to the caller. Bank 59 is unchanged.
+---
+ src/kernel/procdev.s | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 5d91be6..53d3acf 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -775,7 +775,18 @@ VR_OTHER
+             bra   :send
+ :umount     lda   #$F2
+             bra   :send
+-:mntrow     lda   #$F3
++*-- A2-3306: the op 6 pointer is the caller's AUX address and
++*-- Bank 59 writes only Main: give it PRC_PARM+6 and keep the
++*-- caller's in +4 (a Main write there hit the IRQ exit).
++:mntrow     lda   PRC_PARM+1
++            sta   PRC_PARM+4
++            lda   PRC_PARM+2
++            sta   PRC_PARM+5
++            lda   #<PRC_PARM+6
++            sta   PRC_PARM+1
++            lda   #>PRC_PARM+6
++            sta   PRC_PARM+2
++            lda   #$F3
+ :send       sta   :cmd
+             inc   K_NOSWITCH
+             cli
+@@ -788,11 +799,13 @@ VR_OTHER
+             lda   PRC_PARM
+             cmp   #6
+             bne   :retok
+-            lda   PRC_PARM+1
++            lda   PRC_PARM+4
+             sta   K_CPY_PROC
+-            sta   K_CPY_MAIN
+-            lda   PRC_PARM+2
++            lda   PRC_PARM+5
+             sta   K_CPY_PROC+1
++            lda   #<PRC_PARM+6
++            sta   K_CPY_MAIN
++            lda   #>PRC_PARM+6
+             sta   K_CPY_MAIN+1
+             lda   #3
+             sta   K_CPY_LEN
+-- 
+2.53.0
+
