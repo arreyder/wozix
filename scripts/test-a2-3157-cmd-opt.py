@@ -39,9 +39,9 @@ pair (either high bit) as one terminator and copies bytes unchanged (A2-3352),
 while tail/nl still treat only $0D/$8D as line terminators (LF is payload);
 tail normalizes every stored
 line to one trailing $8D and splits lines at 255 bytes; tail's -c byte ring
-computes RING[(PRINTSTRT+PIDX)&0xFF] with an 8-bit sum, duplicating/dropping
-bytes when the ring is full and the sum crosses $100 (tail_c_ring_output
-models the shipped behavior); nl truncates lines at 200 bytes (documented
+uses a running CURIDX index (A2-3162), so a full ring crossing $100 keeps the
+last n bytes in order without duplicating/dropping entries (tail_c_ring_output
+models the fixed behavior); nl truncates lines at 200 bytes (documented
 in its man page BUGS); head/tail share an unreset accumulator across count
 options (-n/-c/leading digits) and make -c sticky; wc (sbase port, patch 0013)
 collapses CRLF to one decoded LF, counts raw bytes for -c and 7-bit decoded
@@ -80,8 +80,8 @@ EXPECTED = {
         "37bc7784222c16fe291960b1a8054f0bb2c83f2e91d6a8663116c7e34449e887",
     ),
     "tail": (
-        3279,
-        "9a2f80ddf7c24f10825aa49ea5b981247c1a867e96f1e6159b94d852fb1805c6",
+        3286,
+        "298dbf7c3d7f55331b7bc59d0d0573488362b0d0e75294a5671e3c983bf9f640",
     ),
     "nl": (
         6455,
@@ -390,13 +390,12 @@ def tail_split_lines(data: bytes) -> List[bytes]:
 
 
 def tail_c_ring_output(data: bytes, n: int) -> bytes:
-    """Model tail.s's -c byte ring exactly, including its 8-bit index sum.
+    """Model tail.s's -c byte ring with the A2-3162 running CURIDX index.
 
-    tail.s :bploop computes RING[(PRINTSTRT + PIDX) & 0xFF], subtracting
-    CNBYTES only when that low byte is >= CNBYTES (the 6502 ADC carry is
-    not folded into the compare).  For n >= 129 and a wrapped ring where
-    PRINTSTRT+PIDX crosses $100 this duplicates and drops ring entries;
-    A2-3157 pins the shipped behavior and records it as a finding.
+    tail.s :bploop starts CURIDX at PRINTSTRT and increments it modulo
+    CNBYTES, so a full ring crossing $100 keeps the last n bytes in order
+    without duplicating or dropping entries.  The old 8-bit sum model is
+    intentionally retired with the fixed ship binary (A2-3162).
     """
     ring = bytearray(n)
     cnt = 0
@@ -416,12 +415,13 @@ def tail_c_ring_output(data: bytes, n: int) -> bytes:
         printstrt = wb
     out = bytearray()
     pidx = 0
+    curidx = printstrt
     while pidx != printcnt:
-        idx = (printstrt + pidx) & 0xFF
-        if idx >= n:
-            idx = (idx - n) & 0xFF
-        out.append(ring[idx])
+        out.append(ring[curidx])
         pidx = (pidx + 1) & 0xFF
+        curidx += 1
+        if curidx == n:
+            curidx = 0
     return bytes(out)
 
 
@@ -1396,16 +1396,16 @@ def tail_c(g: Guest) -> None:
     r = g.run("tail", ["tail", "-c", "0", "F"], files=f)
     expect(r, rc=0, out=b"", err=b"", what="tail -c 0")
     r = g.run("tail", ["tail", "-c", "255", "F"], files=f)
-    # Pins the shipped 8-bit ring-offset overflow (finding in A2-3157):
-    # 300 bytes with -c 255 duplicates ring[0] and drops the last byte.
+    # A2-3162 fixed ring crosses $100 without duplicating/dropping entries:
+    # 300 bytes with -c 255 keeps the last 255 bytes in order.
     expect(r, rc=0, out=tail_c_ring_output(data, 255), err=b"",
            what="tail -c 255 max ring")
-    # Minimal finding repro: 257 bytes with -c 255 should keep data[2:257]
-    # (254 A's + B), but the 8-bit ring sum duplicates ring[0] and drops B.
+    # Minimal A2-3162 repro: 257 bytes with -c 255 keeps data[2:257]
+    # (254 A's + B), with no wrap duplication or dropped final byte.
     r = g.run("tail", ["tail", "-c", "255", "F257"],
               files={"F257": b"A" * 256 + b"B"})
-    expect(r, rc=0, out=b"A" * 255, err=b"",
-           what="tail -c255 ring bug minimal repro")
+    expect(r, rc=0, out=b"A" * 254 + b"B", err=b"",
+           what="tail -c255 fixed ring minimal repro")
     r = g.run("tail", ["tail", "-c", "1", "E"], files=f)
     expect(r, rc=0, out=b"", err=b"", what="tail -c empty")
     r = g.run("tail", ["tail", "-c", "256", "F"], files=f)

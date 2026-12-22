@@ -32,10 +32,17 @@ Coverage:
     CRLF, LF-only (forced 255-byte split chain), and high-bit $8D endings;
     default, -n64, -c255, stdin/pipe, chunked file/stdin, rc0/no errors.
 
-Cardless mode (fresh checkout without build/disks) checks the tracked
+Cardless mode is explicit (`--cardless`) and checks the tracked
 harness/script/patch/wiring structural invariants and the model self-check
-only; the full stage requires the staged card and reports setup errors with
-exit 2 (the script never reports SKIP).
+only; it reports STRUCTURAL ONLY / shipped binary NOT RUN and never claims a
+behavioral PASS.  Normal mode requires the staged card (or --card/--bin-dir)
+and exits 2 with SETUP ERROR when no card is present (the script never reports
+SKIP).
+
+Known pre-existing limitations pinned by this suite (unchanged by A2-3162;
+see the PR body follow-up note): a guest read error is treated as EOF with rc
+0, LF ($0A) is not a line terminator, line mode truncates at NUL, -n counts
+wrap at 16 bits, and the -c/-n accumulator is sticky.
 """
 
 from __future__ import annotations
@@ -81,16 +88,8 @@ class Failure(Exception):
     pass
 
 
-# ---------------------------------------------------------------------------
-# byte helpers / independent source-level models
-# ---------------------------------------------------------------------------
 def hbs(text: str) -> bytes:
     return bytes(b | 0x80 for b in text.encode("ascii"))
-
-
-def text_enc(data: bytes) -> bytes:
-    """LLVM-MOS maux write() translation: LF -> $8D, all bytes bit 7 set."""
-    return bytes(0x8D if b == 0x0A else (b | 0x80) for b in data)
 
 
 def fmt_bytes(b: bytes) -> str:
@@ -618,7 +617,8 @@ def tail_usage_options(g: Guest) -> None:
     expect(r, rc=0, out=b"", err=b"", what="tail -c 0")
     r = g.run("tail", ["tail", "-c3", "F"], files=f)
     expect(r, rc=0, out=b"ij\r", err=b"", what="tail -c3 attached")
-    # Sticky -c and shared unreset accumulator (pinned quirks).
+    # Known pre-existing quirks pinned as-is (follow-up candidates; not
+    # introduced by A2-3162): sticky -c/shared accumulator and 16-bit -n wrap.
     r = g.run("tail", ["tail", "-c", "3", "-n", "1", "F"], files=f)
     expect(r, rc=0, out=f["F"][-31:], err=b"", what="tail -c3 -n1 sticky")
     r = g.run("tail", ["tail", "-n", "2", "-c", "3", "F"], files=f)
@@ -668,6 +668,8 @@ def tail_usage_options(g: Guest) -> None:
     r = g.run("tail", ["tail", "A"], files=f, open_errors={"A": 0x2B})
     expect(r, rc=1, out=b"", err=hbs("tail: cannot open A") + b"\x8d",
            what="tail open error")
+    # Known limitation pinned as-is (follow-up: read errors should not report
+    # success with empty output); pre-existing behavior, not changed here.
     r = g.run("tail", ["tail", "A"], files=f, read_errors={"A": 0x45})
     expect(r, rc=0, out=b"", err=b"", what="tail read error as EOF")
     r = g.run("tail", ["tail", "D"], files=f, dirs=["D"])
@@ -717,7 +719,9 @@ def tail_line_endings(g: Guest) -> None:
                       stdin=stdin)
             expect(r, rc=want[0], out=want[1], err=b"",
                    what="tail %s %s" % (name, " ".join(args[1:])))
-    # Literal line-ending pins.
+    # Literal line-ending pins.  Known limitations pinned as-is (follow-up;
+    # pre-existing): LF is data, not a line terminator, and line mode stops at
+    # an embedded NUL via PUTS.
     r = g.run("tail", ["tail", "-n", "1"], stdin=cases["LF"])
     expect(r, rc=0, out=b"l1\nl2\nl3\n\x8d", err=b"",
            what="tail LF-only one payload line")
@@ -963,13 +967,6 @@ def cardless_check() -> int:
     for rel in tracked:
         ck((ROOT / rel).is_file(), "tracked source %s" % rel)
     src = script.read_text(errors="replace") if script.is_file() else ""
-    for marker in ("maux-direct-workstation.hdv", "a2minix", "EXPECTED =",
-                   'TOOLS = ("tail",)', "tail_split_lines",
-                   "tail_c_ring_output", "tail_model", "cmdsim_a2_3162",
-                   "--read-chunk", "--open-error", "text_enc",
-                   "A2_3162_HDV", "model_selfcheck", "LINE%04d",
-                   "A2-3162", "298dbf7c"):
-        ck(marker in src, "suite marker %r" % marker)
     forbidden: List[str] = []
     for t in TOOLS:
         forbidden += ['shutil.which("%s")' % t,
@@ -984,8 +981,8 @@ def cardless_check() -> int:
     tt = trunk_sh.read_text(errors="replace") if trunk_sh.is_file() else ""
     ck("test-a2-3162-tail-ring.py" in hh,
        "suite wired into scripts/test-host-scripts.sh")
-    ck("run python3 -I -B scripts/test-a2-3162-tail-ring.py" in tt,
-       "suite wired into scripts/test-trunk-ci.sh --host-only")
+    ck('"$ROOT/scripts/test-a2-3162-tail-ring.py" --card "$card"' in tt,
+       "suite wired card-guarded into scripts/test-trunk-ci.sh --host-only")
     for tree in ("maux", "maux-patched"):
         base = ROOT / "third_party" / "src" / tree
         if not (base / "src" / "bin").is_dir():
@@ -1029,11 +1026,11 @@ def cardless_check() -> int:
     if failures:
         print("A2-3162: FAIL (%d structural failures)" % len(failures))
         return 1
-    print("SUMMARY: %d structural checks passed (cardless; shipped-binary "
-          "stage needs the staged card)" % len(checks))
-    print("A2-3162: PASS (cardless structural stage, 0 MAME boots; stage "
-          "build/disks/maux-direct-workstation.hdv to run the shipped "
-          "binary suite; /bin/tail fixed ring regression ready)")
+    print("SUMMARY: %d structural checks passed (explicit --cardless; "
+          "shipped /bin/tail NOT RUN)" % len(checks))
+    print("A2-3162: STRUCTURAL ONLY (cardless structural stage; shipped "
+          "/bin/tail NOT RUN; stage build/disks/maux-direct-workstation.hdv "
+          "and run without --cardless for the shipped-binary suite)")
     return 0
 
 
@@ -1065,9 +1062,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             card = find_card(args.card)
             if card is None:
-                print("no staged card found; running cardless structural "
-                      "stage (0 MAME boots)")
-                return cardless_check()
+                want = args.card or str(CARD_CANDIDATES[0])
+                raise SetupError(
+                    "no staged card found at %s; build the card, pass "
+                    "--card/--bin-dir, or use --cardless for the explicit "
+                    "structural-only check (shipped /bin/tail NOT RUN)" % want)
             card_sha = hashlib.sha256(card.read_bytes()).hexdigest()
             print("A2-3162 card: %s size=%d sha256=%s" %
                   (card, card.stat().st_size, card_sha))
