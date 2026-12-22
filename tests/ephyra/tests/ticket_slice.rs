@@ -87,7 +87,13 @@ fn forced_failure_writes_valid_atomic_ticket() {
         );
     }
     assert_eq!(v["schema_version"], 1);
-    assert_eq!(v["failing_step"], "a2-ephyra-campaign:b1c");
+    // CI_STEP_NAME (e.g. ci's `trunk-ci`) wins when non-empty;
+    // unset or empty falls back to the slice-specific step.
+    let expected_step = std::env::var("CI_STEP_NAME")
+        .ok()
+        .filter(|step| !step.is_empty())
+        .unwrap_or_else(|| "a2-ephyra-campaign:b1c".to_string());
+    assert_eq!(v["failing_step"], expected_step);
 
     // Atomic: no temp-file residue in the destination directory.
     let leftovers: Vec<String> = std::fs::read_dir(&dir)

@@ -167,6 +167,12 @@ pub fn branch_name(root: &Path) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Read an environment variable, treating unset and empty values alike
+/// (ci may export an empty CI_STEP_NAME/CI_PIPELINE_NUMBER).
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 fn ticket_for(slice: &crate::campaign::SliceReport, tail: &[String]) -> FailureTicket {
     let rec = slice.failure.clone().unwrap_or_default();
     let utc = utc_now_rfc3339();
@@ -179,9 +185,9 @@ fn ticket_for(slice: &crate::campaign::SliceReport, tail: &[String]) -> FailureT
         schema_version: 1,
         sha: sha.clone(),
         branch: branch_name(&root),
-        pipeline_id: std::env::var("CI_PIPELINE_NUMBER").unwrap_or_else(|_| "local".into()),
-        failing_step: std::env::var("CI_STEP_NAME")
-            .unwrap_or_else(|_| format!("a2-ephyra-campaign:{}", slice.slice)),
+        pipeline_id: nonempty_env("CI_PIPELINE_NUMBER").unwrap_or_else(|| "local".into()),
+        failing_step: nonempty_env("CI_STEP_NAME")
+            .unwrap_or_else(|| format!("a2-ephyra-campaign:{}", slice.slice)),
         timestamp_utc: utc.clone(),
         counterexample_summary: format!(
             "{} {} at seed {}; replay_identical={}; case={}",
