@@ -6,6 +6,7 @@
 #
 # Usage: scripts/run-host-dropins.sh <dir> [all|host-only] [card_path]
 set -euo pipefail
+ulimit -c 0
 
 DIR=${1:?usage: $0 <dir> [all|host-only] [card_path]}
 MODE=${2:-all}

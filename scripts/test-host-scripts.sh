@@ -103,10 +103,38 @@ mkdir -p "$POOL_DIR"
 declare -A PID_TO_NAME=()
 declare -A JOB_START=()
 cleanup() {
-    local pid
-    for pid in "${!PID_TO_NAME[@]}"; do
-        kill "$pid" 2>/dev/null || true
-    done
+    local pid group
+    local -a groups=()
+    if (( ${#PID_TO_NAME[@]} > 0 )); then
+        # timeout(1) and some test tools start their own process groups.
+        # Snapshot all groups descended from our tracked job groups before
+        # sending TERM, while their parent links still identify ownership.
+        mapfile -t groups < <(
+            ps -eo pid=,ppid=,pgid= | awk -v roots="${!PID_TO_NAME[*]}" '
+                BEGIN { n=split(roots, ids, " "); for (i=1;i<=n;i++) owned[ids[i]]=1 }
+                { parent[$1]=$2; grp[$1]=$3 }
+                END {
+                    do {
+                        changed=0
+                        for (p in parent)
+                            if (!owned[p] && (owned[parent[p]] || owned[grp[p]])) {
+                                owned[p]=1; changed=1
+                            }
+                    } while (changed)
+                    for (p in owned) if (owned[p] && grp[p] && !seen[grp[p]]++) print grp[p]
+                }'
+        )
+        for group in "${groups[@]}"; do
+            kill -TERM -- "-$group" 2>/dev/null || true
+        done
+        sleep 0.5
+        for group in "${groups[@]}"; do
+            kill -KILL -- "-$group" 2>/dev/null || true
+        done
+        for pid in "${!PID_TO_NAME[@]}"; do
+            wait "$pid" 2>/dev/null || true
+        done
+    fi
     rm -rf "$POOL_DIR"
     rm -f "$A2_SERIAL_LOCK"
 }
@@ -949,6 +977,8 @@ fi
 
 echo "host-scripts: running ${#JOB_NAMES[@]} jobs with pool -P$POOL"
 
+# Job control gives each asynchronous job its own process group.
+set -m
 next=0
 running=0
 failed=0
@@ -956,12 +986,9 @@ n_jobs=${#JOB_NAMES[@]}
 launch_job() {
     local name=$1
     (
-        (
-            set -eu
-            "$name"
-        ) >"$POOL_DIR/$name.log" 2>&1
-        printf '%s\n' "$?" >"$POOL_DIR/$name.rc"
-    ) &
+        set -eu
+        "$name"
+    ) >"$POOL_DIR/$name.log" 2>&1 &
     local pid=$!
     PID_TO_NAME[$pid]=$name
     JOB_START[$name]=$(date +%s)
@@ -976,19 +1003,23 @@ while (( running > 0 || (failed == 0 && next < n_jobs) )); do
     progressed=0
     for pid in $(printf '%s\n' "${!PID_TO_NAME[@]}"); do
         if ! kill -0 "$pid" 2>/dev/null; then
-            wait "$pid" 2>/dev/null || true
+            rc=0
+            wait "$pid" 2>/dev/null || rc=$?
             name=${PID_TO_NAME[$pid]}
-            unset "PID_TO_NAME[$pid]"
-            rc=$(cat "$POOL_DIR/$name.rc" 2>/dev/null || echo 1)
             elapsed=$(( $(date +%s) - ${JOB_START[$name]:-0} ))
             cat "$POOL_DIR/$name.log" 2>/dev/null || true
             if (( rc != 0 )); then
                 echo "host-scripts: job $name FAIL rc=$rc seconds=$elapsed" >&2
                 echo "host-scripts: FAIL job $name (rc=$rc)" >&2
                 failed=1
+                if [[ ${A2_FAIL_FAST:-0} == 1 ]]; then
+                    echo "host-scripts: fail-fast stopping sibling jobs" >&2
+                    exit 1
+                fi
             else
                 echo "host-scripts: job $name PASS seconds=$elapsed"
             fi
+            unset "PID_TO_NAME[$pid]"
             running=$((running - 1))
             progressed=1
         fi

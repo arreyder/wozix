@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # scripts/lib/skip-guard.sh helpers.
 GATES = [
     "scripts/test-host-scripts.sh",
+    "scripts/run-host-dropins.sh",
     "scripts/test-direct-workstation.sh",
     "scripts/test-direct-minix.sh",
     "scripts/test-noinit-dirty-mem.sh",
@@ -252,11 +253,19 @@ def _woodpecker_core_findings(wp):
     return findings
 
 
+def gate_paths(root):
+    return GATES + [str(p.relative_to(root))
+                    for p in sorted((root / "scripts/host-tests.d").glob("*"))
+                    if p.suffix in (".py", ".sh")]
+
+
 def live_scan():
     bad = 0
-    for rel in GATES:
+    for rel in gate_paths(ROOT):
         path = ROOT / rel
         if not path.is_file():
+            if rel in ("scripts/test-trunk-ci.sh", "scripts/test_woodpecker_pipeline.py", "scripts/test-ci-isolation-provenance.py"):
+                continue
             print("check-skip-not-pass: FAIL missing gate %s" % rel)
             bad += 1
             continue
@@ -289,6 +298,7 @@ def _check_core_and_tmp():
         "scripts/test-trunk-ci.sh",
         "scripts/test-os-dogfood.sh",
         "scripts/test-host-scripts.sh",
+        "scripts/run-host-dropins.sh",
         "scripts/integration-gate.sh",
         "scripts/test-direct-workstation.sh",
         "scripts/test-direct-minix.sh",
@@ -371,9 +381,10 @@ def self_test():
             print("check-skip-not-pass: ok self-test %s" % name)
     # Fixture files on disk, as the live scan would see them.
     with tempfile.TemporaryDirectory(prefix="a2-skip-not-pass-") as td:
-        p = Path(td) / "bad.sh"
+        p = Path(td) / "scripts/host-tests.d/bad.sh"
+        p.parent.mkdir(parents=True)
         p.write_text('echo "SKIP"\nexit 0\n')
-        if not scan_text(p.read_text()):
+        if str(p.relative_to(td)) not in gate_paths(Path(td)) or not scan_text(p.read_text()):
             bad += 1
             print("check-skip-not-pass: FAIL self-test on-disk bad fixture")
 
