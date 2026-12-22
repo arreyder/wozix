@@ -714,6 +714,8 @@ job_command_options() {
     python3 -I -B scripts/test-cmd-options-diff-host.py
     echo "== host-scripts: shipped 65C02 chmod/chown/ln/touch command options (A2-3058) =="
     python3 -I -B scripts/test-a3058-cmd-sim.py
+echo "== host-scripts: shipped dirname/basename/realpath/readlink option sim (A2-3155) =="
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     echo "== host-scripts: shipped basename/dirname/pwd/id command contracts (A2-3061) =="
     python3 -I -B scripts/test-a3061-cmd-sim.py
     echo "== host-scripts: shipped 65C02 comm/join/expand/tr sim suite (A2-3095) =="
