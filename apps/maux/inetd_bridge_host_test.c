@@ -892,15 +892,30 @@ static int run_fairness(const struct inetd_service *svc, int telnet)
             check(access(marker_path, F_OK) == 0,
                   "^C reached the child during continuous output");
         } else {
+            /* A2-3339: flood_drain() breaks as soon as the bridge closes
+             * its socket (EOF), just before the process exits, so the old
+             * 100 * flood_drain(20 ms) loop collapsed to microseconds and
+             * raced _exit(): waitpid() returned 0 through every iteration.
+             * Keep draining the flood, but bound the wait by a monotonic
+             * 2 s deadline so serve() really gets the full grace window. */
+            struct timespec t0, t;
+            long elapsed = 0;
+
             kill(bridge, SIGTERM);
             after = 0;
-            for (i = 0; i < 100; ++i) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            while (elapsed < 2000) {
                 if (waitpid(bridge, 0, WNOHANG) == bridge) {
                     after = 1;
                     break;
                 }
                 flood_drain(sv[0], 20, 0);
+                clock_gettime(CLOCK_MONOTONIC, &t);
+                elapsed = (t.tv_sec - t0.tv_sec) * 1000 +
+                          (t.tv_nsec - t0.tv_nsec) / 1000000;
             }
+            if (!after && waitpid(bridge, 0, WNOHANG) == bridge)
+                after = 1;
             check(after == 1, "serve() returned on stop during the flood");
             if (after)
                 bridge = -1;
