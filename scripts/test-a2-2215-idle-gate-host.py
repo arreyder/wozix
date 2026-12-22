@@ -274,14 +274,26 @@ def inetd_const(name):
     m = re.search(r"#define\s+%s\s+(\d+)" % name, inetd_src)
     return int(m.group(1)) if m else None
 
+# A2-2965: the in-session cadence has three stages keyed on the last traffic:
+# FAST for a bounded window, then MID, then IDLE.  A settled session must reach
+# the MID/IDLE floors, so FAST may not be permanent and no stage may be 0.
 listen_t = inetd_const("INETD_LISTEN_POLL_TICKS")
-session_t = inetd_const("INETD_SESSION_POLL_TICKS")
+fast_t = inetd_const("INETD_SESSION_FAST_TICKS")
+fast_span = inetd_const("INETD_SESSION_ACTIVE_TICKS")
+mid_t = inetd_const("INETD_SESSION_MID_TICKS")
+mid_span = inetd_const("INETD_SESSION_MID_SPAN_TICKS")
 idle_t = inetd_const("INETD_SESSION_IDLE_TICKS")
-ck((listen_t is not None and listen_t >= 12
-    and session_t is not None and session_t >= 6
-    and idle_t is not None and idle_t >= 18),
+ck((None not in (listen_t, fast_t, fast_span, mid_t, mid_span, idle_t)
+    and listen_t >= 12 and fast_t >= 2 and fast_span <= 120
+    and mid_t >= 6 and fast_span < mid_span <= 600 and idle_t >= 18),
    "inetd backoff constants keep active-telnet daemon from spinning",
-   "listen=%s session=%s idle=%s" % (listen_t, session_t, idle_t))
+   "listen=%s fast=%s/%s mid=%s/%s idle=%s"
+   % (listen_t, fast_t, fast_span, mid_t, mid_span, idle_t))
+ck(re.search(r"since\s*<\s*INETD_SESSION_ACTIVE_TICKS\s*\?\s*INETD_SESSION_FAST_TICKS"
+             r"\s*:\s*since\s*<\s*INETD_SESSION_MID_SPAN_TICKS\s*"
+             r"\?\s*INETD_SESSION_MID_TICKS\s*:\s*INETD_SESSION_IDLE_TICKS",
+             inetd_src) is not None,
+   "inetd session wait selects the stage by time since traffic")
 
 PS_0_USER = """ PID S BANK PPID  NI COMMAND
    1 S   01    0   0 [init]
