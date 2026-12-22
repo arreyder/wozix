@@ -264,13 +264,21 @@ child runs.
 
 ## ADR-0011 Trusted-revision CI privilege and explicit provenance (A2-2981)
 
-Status: accepted (2026-12-21). Only a push on `refs/heads/main` of the
-allowlisted repository may run the privileged `trunk-ci` step; an
-in-step trust gate and dedicated-runner isolation (no ambient secrets,
-restricted mounts, isolated network) are mandatory, and git checkout
-trust is an explicit two-path `safe.directory` allowlist rather than a
-wildcard. The bwrap exception remains until a narrow userns profile or
-dedicated build VM exists. Artifact/source manifests use canonical
-sorted JSON with SHA-256/bytes for installed binaries, sources,
-artifacts and provenance inputs, checked fail-closed. Details:
+Status: accepted (2026-12-21; amended 2026-12-22). Only a push on
+`refs/heads/main` of the allowlisted repository may run the privileged
+`trunk-ci` step; an in-step trust gate and dedicated-runner isolation
+(no ambient secrets, restricted mounts, isolated network) are
+mandatory, and git checkout trust is an explicit two-path
+`safe.directory` allowlist rather than a wildcard. The bwrap
+exception remains until a narrow userns profile or dedicated build VM
+exists. Second privileged exception: the `pr-qualify` landing gate
+(`queue/pr-*` refs, created only by the `merge-bot` integrator
+after policy/preflight/judge pass on the exact head SHA) runs
+privileged on unmerged code; its boundary is server-side (branch
+permissions, ci privilege settings, dedicated runner), since
+in-repo YAML comes from the revision under test. Artifact/source
+manifests use canonical sorted JSON with SHA-256/bytes for installed
+binaries, sources, artifacts and provenance inputs, checked
+fail-closed; manifest generation is not yet wired into any pipeline
+step and is operator-run at release. Details:
 `docs/integration/ci-isolation-provenance.md`.

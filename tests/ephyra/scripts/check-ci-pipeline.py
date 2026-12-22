@@ -8,10 +8,13 @@ instance:
 * the main-push trunk runner uses `apple2-lab:dev`, the `CARGO_HOME`
   cache, ABI / flat-reserve / stack gates, the campaign manifest check
   and the ROCK `cargo test` gate,
-* the A2-2981 trust boundary: only `trunk-ci` may be privileged and it is
-  restricted to a push on `refs/heads/main` of `wozix-maintainer/apple2-lab`, with
-  the in-step trust gate before repo commands and explicit
-  `safe-directory` setup (no wildcard, no ambient secrets),
+* the A2-2981 trust boundary: `trunk-ci` is privileged and restricted
+  to a push on `refs/heads/main` of `wozix-maintainer/apple2-lab`, with the
+  in-step trust gate before repo commands and explicit
+  `safe-directory` setup (no wildcard, no ambient secrets); the only
+  other privileged step allowed is `pr-qualify`, the `queue/pr-*`
+  landing gate whose refs only the integrator may create (its trust
+  boundary is server-side — see docs/integration/ci-isolation-provenance.md),
 * Tier 3 runs `a2-ephyra campaign --cases 300` on the nightly cron and
   leaves `--failure-ticket-dir` tickets,
 * a `when: status: [failure]` step emits the A2-1111-schema ticket into
