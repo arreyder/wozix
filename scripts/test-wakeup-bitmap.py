@@ -285,6 +285,8 @@ def check_sleep_deadline(runner, sym, check):
     call(sym["SLP_TICK"])
     arm = sym["K_SLP_ARM"]
     code.extend((0xAD, arm & 255, arm >> 8, 0x8D, 0, 6))
+    tail = sym["RUNQ_TAIL"]
+    code.extend((0xAD, tail & 255, tail >> 8, 0x8D, 1, 6))
     store(sym["K_WALKING"], 0)
     store(sym["K_VBL_TICKS"], 61)
     # TTY_TICK only calls SLP_TICK if the armed flag remains set.
@@ -298,7 +300,7 @@ def check_sleep_deadline(runner, sym, check):
     args = runner.base + [
         "--load", f"main:0x0300:{path}", "--pc", "0x0300",
         "--halt-pc", hex(halt), "--max-cycles", "100000",
-        "--dump", "main:0x0600:1",
+        "--dump", "main:0x0600:2",
         "--dump", f"main:0x{arm:04X}:1",
         "--dump", f"main:0x{sym['K_WAIT_SHD']:04X}:48",
         "--dump", f"main:0x{sym['RUNQ_TAIL']:04X}:1",
@@ -309,7 +311,8 @@ def check_sleep_deadline(runner, sym, check):
                           result.stdout)
         return bytes.fromhex(match.group(1)) if match else b""
     check("HALT=HALT_PC" in result.stdout, "sleep deadline harness halted")
-    check(dump(0x600) == b"\x01", "deferred deadline remains armed")
+    check(dump(0x600) == b"\x01\x00",
+          "deferred deadline remains armed and no process wakes early")
     check(dump(arm) == b"\x00", "next tick disarms the deadline")
     shadow = dump(sym["K_WAIT_SHD"])
     check(len(shadow) == 48 and shadow[5] == shadow[7] == 0,
