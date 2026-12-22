@@ -61,6 +61,9 @@ def run(mode):
     loads = [
         ('main', 0x1000, open(os.path.join(OBJ, 'direct.res'), 'rb').read()),
         ('main', 0x2000, open(KERNEL, 'rb').read()),
+        # A2-3037: byeunit.s and procfile4.s live in LSEG ($1300)
+        ('main', 0x1300, open(os.path.join(os.path.dirname(KERNEL),
+                                           'MAUXPLAY_LSEG'), 'rb').read()),
         ('main', 0x0168, bytes([0x4C, 0x00, 0x03])),
         ('main', 0x0300, RECORD),
         # the live kernel's state: timer armed, SSC receiving, its vectors
