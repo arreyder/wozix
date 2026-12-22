@@ -29,7 +29,7 @@ index 9db0fe0..0591030 100644
 -            lda   #0                   ;are pull-only and the caller's next
 -            jmp   PRC_RET_OK_A         ;iteration has to pump them
 +            jmp   PRC_RET_OK0          ;are pull-only; caller pumps next
- 
+
  * -- PRC_POLL_PTY (A2-1381) -- IN: X = OFT_PTYM/OFT_PTYS index.
  * -- OUT: carry SET if readable (the slave: a canonical line
 diff --git a/src/kernel/tty.s b/src/kernel/tty.s
@@ -47,6 +47,3 @@ index ec1aaad..1f4f6a1 100644
              stz   K_SLP_ARM
              lda   #SLP_CHAN
              jsr   SCH_WAKEUP
--- 
-2.53.0
-
