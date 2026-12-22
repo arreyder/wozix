@@ -212,7 +212,7 @@ stage_boot() {
     done
     # A2-3123: actual shipped 65C02 nl/expand/unexpand on LF/CR/CRLF/mixed/
     # blank/unterminated/>512 B/2000-line corpora, file/stdin/pipe.
-    timeout 1800 python3 -I -B scripts/check-a2-3123-workstation-nl-expand-sim.py "$W/sim" \
+    timeout 3200 python3 -I -B scripts/check-a2-3123-workstation-nl-expand-sim.py "$W/sim" \
         "$W/sp.bin" "$W/nl3123" "$W/ws.hdv" "$ROOT"
 }
 

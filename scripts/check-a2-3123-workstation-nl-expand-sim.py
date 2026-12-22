@@ -3,8 +3,8 @@
 
 Boots the ACTUAL maux-direct-workstation.hdv, proves the three /bin
 entries are byte-identical to build/bin/ports/{nl,expand,unexpand}.bin,
-then exercises the shipped 65C02 binaries against exact Python oracles
-validated against GNU nl/expand/unexpand on the host:
+then exercises the shipped 65C02 binaries against Python oracles for sbase behavior (including nl emitting unnumbered
+lines without GNU nl's padding):
   * Unix LF, Apple II $8D CR, CRLF and mixed endings; blank lines, empty
     files, final unterminated lines, records >255 B and >512 B;
   * 2000-line / >=16 KiB LF and CR stress (file and pipe), no truncation;
@@ -180,7 +180,7 @@ def unexpand_oracle(data, tabs=(8,), aflag=False):
     return bytes(out)
 
 
-# Hardcoded rows validated against GNU nl/expand/unexpand on the host.
+# Hardcoded sbase behavior rows; unnumbered nl lines have no prefix.
 HARD = [
     (nl_oracle(b'alpha\n\nbeta\n'), b'     1\talpha\n\n     2\tbeta\n'),
     (nl_oracle(b'alpha\n\nbeta'), b'     1\talpha\n\n     2\tbeta'),

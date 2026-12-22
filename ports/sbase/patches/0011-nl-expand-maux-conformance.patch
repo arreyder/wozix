@@ -3,10 +3,10 @@ Subject: [PATCH] nl/expand/unexpand: CRLF-aware maux text decode, 7-bit bytes
 
 A2-3123 promotion of sbase nl, expand and unexpand:
 
-- maux_getline consumes a CRLF pair as one line ending (LF/CR/CRLF/mixed,
+- nl_getline consumes a CRLF pair as one line ending (LF/CR/CRLF/mixed,
   high bit cleared, unsigned-char compare) and reports ENOMEM/read errors
   instead of silently truncating.
-- nl reads through maux_getline (upstream getline split on LF only, so a
+- nl reads through nl_getline (upstream getline split on LF only, so a
   CR-terminated maux file slurped as one line and CRLF left stray CRs);
   stdout gets a static 256 B _IOFBF buffer.  The line number is cast
   to long at the printf call: 16-bit size_t pushes only one word for
@@ -24,38 +24,55 @@ Text spec (bar 5): Unix LF ($0A), Apple II CR ($0D/$8D) and CRLF each end
 exactly one line; all other bytes are 7-bit ASCII (& 0x7F); output goes
 through the maux text layer.
 ---
---- a/util.h
-+++ b/util.h
-@@ -26,12 +26,14 @@
- maux_getline(char **line, size_t *size, FILE *fp)
- {
- 	size_t n = 0;
--	int c;
+--- a/nl.c
++++ b/nl.c
+@@ -4,10 +4,67 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <maux.h>
+ 
+ #include "text.h"
+ #include "utf.h"
+ #include "util.h"
++
++/* Decode CRLF for nl without changing the existing grep/sort reader. */
++static ssize_t
++nl_getline(char **line, size_t *size, FILE *fp)
++{
++	size_t n = 0;
 +	unsigned char c;
 +	int r, next;
- 
- 	if (!line || !size) {
- 		errno = EINVAL;
- 		return -1;
- 	}
++
++	if (!line || !size) {
++		errno = EINVAL;
++		return -1;
++	}
 +	errno = 0;
- 	for (;;) {
- 		if (n + 2 > *size || !*line) {
- 			size_t ns = *size < 64 ? 64 : *size * 2;
-@@ -49,11 +51,22 @@
- 		 * read of an exhausted pattern/file stream reported EBADF. */
- 		if (feof(fp))
- 			break;
--		if ((c = getc(fp)) == EOF)
++	for (;;) {
++		if (n + 2 > *size || !*line) {
++			size_t ns = *size < 64 ? 64 : *size * 2;
++			char *p = realloc(*line, ns);
++			if (!p) {
++				errno = ENOMEM;
++				return -1;
++			}
++			*line = p;
++			*size = ns;
++		}
++		/* L4 workaround (sdk/maux/common/getline.c): never call getc() on
++		 * a stream already at EOF.  LLVM-MOS stdio-full fgetc treats the
++		 * already-set _FEOF as an error (_FERROR + errno=EBADF), so a second
++		 * read of an exhausted pattern/file stream reported EBADF. */
++		if (feof(fp))
++			break;
 +		if ((r = getc(fp)) == EOF)
- 			break;
--		c &= 0x7F;
--		if (c == '\r')
++			break;
 +		c = (unsigned char)(r & 0x7F);
 +		if (c == '\r') {
 +			/* CR, and the first half of CRLF, is one line ending.
 +			 * Consume the LF half if next; push back a non-LF byte. */
- 			c = '\n';
++			c = '\n';
 +			if (!feof(fp)) {
 +				next = getc(fp);
 +				if (next != EOF && (next & 0x7F) != '\n' &&
@@ -65,36 +82,28 @@ through the maux text layer.
 +				}
 +			}
 +		}
- 		(*line)[n++] = (char)c;
- 		if (c == '\n')
- 			break;
---- a/nl.c
-+++ b/nl.c
-@@ -4,11 +4,14 @@
- #include <stdio.h>
- #include <stdlib.h>
- #include <string.h>
-+#include <maux.h>
- 
- #include "text.h"
- #include "utf.h"
- #include "util.h"
- 
-+static char outbuf[256];
++		(*line)[n++] = (char)c;
++		if (c == '\n')
++			break;
++	}
++	(*line)[n] = '\0';
++	return n ? (ssize_t)n : -1;
++}
 +
++static char outbuf[256];
+ 
  static size_t   startnum = 1;
  static size_t   incr = 1;
- static size_t   blines = 1;
-@@ -55,7 +58,7 @@
+@@ -55,7 +112,7 @@
  	ssize_t len;
  	int donumber, oldsection, section = 1;
  
 -	while ((len = getline(&line.data, &size, fp)) > 0) {
-+	while ((len = maux_getline(&line.data, &size, fp)) > 0) {
++	while ((len = nl_getline(&line.data, &size, fp)) > 0) {
  		line.len = len;
  		donumber = 0;
  		oldsection = section;
-@@ -85,14 +88,16 @@
+@@ -85,14 +142,16 @@
  		}
  
  		if (donumber) {
@@ -113,7 +122,7 @@ through the maux text layer.
  		eprintf("getline %s:", fname);
  }
  
-@@ -193,9 +198,14 @@
+@@ -193,9 +252,14 @@
  	if (argc > 1)
  		usage();
  

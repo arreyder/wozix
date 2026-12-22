@@ -70,12 +70,13 @@ Patches:
   (A2-3092).
 
 - `0011-nl-expand-maux-conformance.patch` (A2-3123): CRLF-aware
-  `maux_getline()`; `nl` reads through it; `expand`/`unexpand` use a
+  `nl_getline()` (local to `nl`); `nl` reads through it; `expand`/`unexpand` use a
   7-bit byte reader (clear high bit, CR/CRLF -> LF) instead of UTF-8
   runes over raw Apple II bytes; raw stdin via `maux_set_binary(0, 1)`;
   256 B (`nl`) / 512 B (`expand`/`unexpand`) static stdout buffers.
-  All shipped sbase ports build with `-Oz -ffunction-sections
-  -fdata-sections`; `/bin/nl`, `/bin/expand` and `/bin/unexpand` are
+  The three new commands build with `-Oz -ffunction-sections
+  -fdata-sections` and a separate size-optimized libutil/libutf archive;
+  existing ports retain their original flags and archive. `/bin/nl`, `/bin/expand` and `/bin/unexpand` are
   staged on `maux-direct-workstation.hdv` (absent from the release
   card before A2-3123) and recorded in its `/bin` manifest.
 

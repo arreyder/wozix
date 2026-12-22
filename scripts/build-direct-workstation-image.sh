@@ -91,19 +91,28 @@ for t in $TOOLS $CLASSIC; do
     cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
 done
 # A2-3092/A2-3123: build the promoted sbase PORTS_SBASE tools in one parallel
-# make (they share libutil.a; stage_make_tools already built libmaux/crt0) and
-# stage them over the release /bin.
+# make and stage them over the release /bin.
 sbase_targets=()
+sbase_elfs=()
 for t in $SBASE_PORTS; do
     sbase_targets+=("$ROOT/build/bin/ports/$t.bin")
+    sbase_elfs+=("$ROOT/build/bin/ports/$t.bin.elf")
 done
 make -C "$ROOT" -j"$(stage_jobs)" -Otarget "${sbase_targets[@]}" \
     >>"$W/tools.log" 2>&1 || {
     tail -30 "$W/tools.log"; exit 1; }
+# Bar 1: gate every newly shipped port ELF before image construction.
+python3 -I -B scripts/check-tool-stack.py "${sbase_elfs[@]}"
+# Staged manifest rows describe the exact binaries that will be populated.
+# Keep the text manifest on-card as well as the full host JSON inventory.
 for t in $SBASE_PORTS; do
     [ -s "build/bin/ports/$t.bin" ] ||
         { echo "workstation: missing sbase port $t" >&2; exit 1; }
     cp "build/bin/ports/$t.bin" "$W/tools/$t"
+    hash=$(sha256sum "$W/tools/$t" | cut -d' ' -f1)
+    size=$(wc -c <"$W/tools/$t")
+    printf 'name=%s\tsource=third_party/src/sbase/%s.c (patch 0011)\tversion=c546c3a5724c81cee9a11d816a38ccdf17472129\tbuild=-Oz -ffunction-sections -fdata-sections\tsha256=%s\tbytes=%s\ttoolchain=llvm-mos-repaired\n' \
+        "$t" "$t" "$hash" "$size" >>"$W/etc/bin-manifest.txt"
 done
 echo "  sbase ports staged: $SBASE_PORTS"
 # A2-1494: /bin/msh is the console wrapper; the real shell is staged
@@ -510,10 +519,12 @@ for t in echo printf; do
     echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
 echo "  shipped echo/printf match patched maux-patched builds; manifest rows present (A2-3199)"
+"$A2M" cat "$OUT" /etc/bin-manifest.txt | cmp -s - "$W/etc/bin-manifest.txt" ||
+    { echo "workstation: /etc/bin-manifest.txt differs from staging" >&2; exit 1; }
 # A2-3123 bar 1: deterministic machine-readable /bin manifest.
 MANIFEST="${OUT%.*}.manifest.json"
 python3 -I -B scripts/write-bin-manifest.py --image "$OUT" \
-    --manifest "$MANIFEST" --git-sha "$STAMP_SHA"
+    --manifest "$MANIFEST" --git-sha "$STAMP_SHA" --sbase-ports $SBASE_PORTS
 echo "  /bin manifest: $MANIFEST"
 # CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
 # the mid-flow hash table above is intermediate (A2-1534).

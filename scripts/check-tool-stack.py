@@ -184,8 +184,11 @@ def alloc_calls(text):
     return sorted(set(ALLOC_CALL.findall(text)))
 
 
-def alloc_source(name):
-    src = ROOT / 'apps/maux' / (name + '.c')
+def alloc_source(name, elf):
+    if elf.parent.name == 'ports':
+        src = ROOT / 'build/ports/sbase/src' / (name + '.c')
+    else:
+        src = ROOT / 'apps/maux' / (name + '.c')
     try:
         return src.read_text(errors='replace')
     except OSError:
@@ -317,11 +320,14 @@ def main():
     for elf in elfs:
         r = check(elf)
         if r is None:
+            if args:
+                print("check-tool-stack: FAIL %s: missing heap/stack symbols" % elf)
+                bad += 1
             continue
         n += 1
         room, (fn, size), frames, sym = r
         name = elf.name.replace('.bin.elf', '')
-        ok, why = heap_gate(name, sym['__heap_start'], sym['__stack'], alloc_source(name))
+        ok, why = heap_gate(name, sym['__heap_start'], sym['__stack'], alloc_source(name, elf))
         if not ok:
             bad += 1
             print("check-tool-stack: FAIL %s: %s" % (name, why))
