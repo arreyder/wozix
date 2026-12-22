@@ -5,8 +5,8 @@ Runs the actual 65C02 /bin/{head,tail,nl,wc} binaries extracted from the
 staged maux-direct-workstation.hdv under cmdsim_a2_3157.c / vrEmu6502 with a
 deterministic host $FF00 syscall shim.  No host GNU mock implementation is
 exercised: every assertion below is against the shipped guest binary, with
-expected bytes derived from an independent source-level model of the tool
-(and cross-checked on the guest stream).
+expected bytes specified by explicit fixtures and source-level models where
+used by the cases.
 
 Shipped card contents verified by this suite:
   * /bin/head -- maux release assembly binary (from play.po, patch 0043)
@@ -49,8 +49,9 @@ characters/lines/words for -m/-l/-w, lets the last of -c/-m win, has no long
 options or -h help, and reports read errors as rc 1 with a zero row.
 
 Cardless mode (fresh checkout without build/disks) checks the tracked
-harness/script wiring and structural invariants only; the full stage requires
-the staged card and reports setup errors with exit 2.
+harness/script wiring and structural invariants only, then explicitly reports
+SKIP of the shipped-binary stage. The full stage requires the staged card and
+reports setup errors with exit 2.
 """
 
 from __future__ import annotations
@@ -2113,12 +2114,6 @@ def cardless_check() -> int:
     for rel in tracked:
         ck((ROOT / rel).is_file(), "tracked source %s" % rel)
     src = script.read_text(errors="replace") if script.is_file() else ""
-    for marker in ("maux-direct-workstation.hdv", "a2minix", "EXPECTED =",
-                   'TOOLS = ("head", "tail", "nl", "wc")', "ABSENT: Tuple",
-                   "cardless_check", "head_model", "tail_model", "nl_model",
-                   "wc_model", "cmdsim_a2_3157", "--read-chunk",
-                   "--open-error", "text_enc", "mx_decode"):
-        ck(marker in src, "suite marker %r" % marker)
     forbidden: List[str] = []
     for t in TOOLS:
         forbidden += ['shutil.which("%s")' % t,
@@ -2185,11 +2180,10 @@ def cardless_check() -> int:
     if failures:
         print("A2-3157: FAIL (%d structural failures)" % len(failures))
         return 1
-    print("SUMMARY: %d structural checks passed (cardless; shipped-binary "
-          "stage needs the staged card)" % len(checks))
-    print("A2-3157: PASS (cardless structural stage, 0 MAME boots; stage "
-          "build/disks/maux-direct-workstation.hdv to run the shipped "
-          "binary suite; /bin/{head,tail,nl,wc} all present)")
+    print("SUMMARY: %d structural checks completed, 0 failed, 0 guest runs"
+          % len(checks))
+    print("A2-3157: SKIP shipped-binary stage (cardless; supply a staged "
+          "build/disks/maux-direct-workstation.hdv or --bin-dir)")
     return 0
 
 

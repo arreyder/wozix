@@ -624,6 +624,8 @@ job_workstation() {
     # A2-3084: independent card stages run in parallel workdirs (A2_WS_JOBS,
     # default 4); the runner builds the image and harness once up front.
     bash scripts/test-direct-workstation.sh --parallel "${A2_WS_JOBS:-4}"
+    echo "== host-scripts: shipped head/tail/nl/wc option + edge cases (A2-3157) =="
+    python3 -I -B scripts/test-a2-3157-cmd-opt.py --card "${A2_WS_WORKDIR:-$root/build/workstation-test}/ws.hdv"
 }
 
 job_guards_media() {
@@ -735,8 +737,6 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     python3 -I -B "$REPO_ROOT/scripts/test-a2-3170-cmd-opt.py"
     echo "== host-scripts: shipped head/tail/tee/cat option + edge coverage (A2-3051) =="
     python3 -I -B "$REPO_ROOT/scripts/test-cmdsim.py"
-    echo "== host-scripts: shipped head/tail/nl/wc option + edge cases (A2-3157) =="
-    python3 -I -B "$REPO_ROOT/scripts/test-a2-3157-cmd-opt.py"
 }
 
 job_tnfs() {
