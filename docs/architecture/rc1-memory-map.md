@@ -69,7 +69,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 `unclean` (`s_state=0`) because it never reaches a clean shutdown
 (A2-1122/A2-1144); 256 KiB is routed to Wozix-128.
 
-| Bank | Role | Layout at `25847e4` |
+| Bank | Role | Layout at `aa6dfd30` |
 |---|---|---|
 | N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BBB0`, **32 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging); the plain build ends `$BBBB` (21 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |

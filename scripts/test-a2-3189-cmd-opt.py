@@ -34,6 +34,9 @@ TOOLS = ("ed", "sed", "awk", "tr")
 PINNED = {
     "ed": [(18354, "d6213a0abcb849a1c8acd5d31d1c4664f1b826e45fd212fce57ea26d17dfd15b")],
     "sed": [(10446, "9acd1ec99e1ffc74d7eed8c76858d24d55eebf1d0d23d495ba8898759ca88e26")],
+    # awk: 0eb8dd87 is the 7aa9836e base card; 8b3f6a59 is the deterministic
+    # trunk build (58589330, ci #203, same 45445 B size) after SDK/libmaux
+    # updates between 7aa9836e and 58589330.
     "awk": [
         (45445, "0eb8dd87ec05d609f99b0a0e8e8218cd61c744368ca3371a10fd9b7f278be7fd"),
         (45445, "8b3f6a59f5351747c828bc509f3c5bfe8729c2e0a2e3e3fbc01720c29ab52521"),
