@@ -25,6 +25,13 @@ for pin in "${PINS[@]}"; do
   IFS='|' read -r name url sum <<<"$pin"
   f="$CACHE/$name"
   if [[ -f $f ]] && echo "$sum  $f" | sha256sum -c --status; then continue; fi
+  if [[ -n ${A2_THIRD_PARTY_CACHE:-} && -f "$A2_THIRD_PARTY_CACHE/$name" ]] \
+      && echo "$sum  $A2_THIRD_PARTY_CACHE/$name" | sha256sum -c --status; then
+    echo "[third-party] cache hit $name ($A2_THIRD_PARTY_CACHE)" >&2
+    cp -f "$A2_THIRD_PARTY_CACHE/$name" "$f.part"
+    mv "$f.part" "$f"
+    continue
+  fi
   echo "[third-party] fetch $name" >&2
   curl -fsSL --retry 3 -o "$f.part" "$url"
   echo "$sum  $f.part" | sha256sum -c --status || { echo "SHA256 mismatch for $name" >&2; rm -f "$f.part"; exit 1; }

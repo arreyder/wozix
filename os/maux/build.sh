@@ -52,8 +52,21 @@ tools() {
 
 clone() {
   if [[ ! -d $MAUX/.git ]]; then git clone -q "$MAUX_REPO" "$MAUX"; fi
-  git -C "$MAUX" fetch -q --tags origin
+  if ! git -C "$MAUX" cat-file -e "${MAUX_COMMIT}^{commit}" 2>/dev/null; then
+    git -C "$MAUX" fetch -q --tags origin
+  fi
   git -C "$MAUX" checkout -q "$MAUX_COMMIT"
+}
+
+link_cached_deps() {
+  local dir="$1"
+  if [[ -L $dir/.deps && ! -f $dir/.deps/dependencies.mk ]]; then
+    rm -f "$dir/.deps"
+  fi
+  if [[ ! -f $dir/.deps/dependencies.mk && -n ${A2_MAUX_DEPS_CACHE:-} && -f $A2_MAUX_DEPS_CACHE/dependencies.mk ]]; then
+    rm -rf "$dir/.deps"
+    ln -s "$A2_MAUX_DEPS_CACHE" "$dir/.deps"
+  fi
 }
 
 mk() { PATH="$TOOLS/bin:$PATH" make -C "$MAUX" "$@"; }
@@ -72,6 +85,7 @@ patched() {
   git -C "$PATCHED" -c user.name=apple2-lab -c user.email=apple2-lab@wozix.invalid \
     am -q "$ROOT"/third_party/patches/maux/*.patch
   local m=(make -C "$PATCHED")
+  link_cached_deps "$PATCHED"
   [[ -f $PATCHED/.deps/dependencies.mk ]] || PATH="$TOOLS/bin:$PATH" "${m[@]}" bootstrap-deps TIER=build
   PATH="$TOOLS/bin:$PATH" "${m[@]}" vendor-prodos vendor-merlin image play-image
   # The boot harness uses PT_HOLD below the first ProDOS I/O buffer.
@@ -82,6 +96,7 @@ patched() {
 }
 
 build() {
+  link_cached_deps "$MAUX"
   [[ -f $MAUX/.deps/dependencies.mk ]] || mk bootstrap-deps TIER=build
   mk check-deps
   mk vendor-prodos vendor-merlin
