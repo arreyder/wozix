@@ -21,8 +21,7 @@ SK_UDP_CAP = 2048               ; UDP datagram bytes one call moves: a datagram 
                                 ; a2flash DATA (1034) fits a drained ring (A2-1296).
 
 SKF_WASUP = $01                 ; the socket has been connected
-SKF_PEND  = $02                 ; pending-SEND count in flags<2:1> (one in flight = $02)
-SKF_PEND2 = $04                 ; second pending SEND: window full (two in flight = $04)
+SKF_PEND  = $02                 ; a SEND is not yet acknowledged
 
         .segment "CODE"
         drv_header "w5100", DRVT_GENERIC, DRVF_RESIDENT, init, entry
@@ -1152,14 +1151,13 @@ sk_look:
         jsr readreg
         sta sk_ir
         ldx sk_n
-        and #$10                ; SEND_OK: one queued SEND completed
+        and #$10                ; SEND_OK: the last send is done
         beq :+
-        jsr writereg            ; clear SEND_OK (A=$10; address is still Sn_IR)
-        lda sk_flags,x          ; decrement flags<2:1>, saturating at zero
-        sec
-        sbc #SKF_PEND
-        bmi :+
+        lda sk_flags,x
+        and #<~SKF_PEND
         sta sk_flags,x
+        lda #$10
+        jsr writereg            ; (the address is still Sn_IR)
 :       lda sk_sr
         cmp #$17                ; ESTABLISHED
         beq @up
@@ -1238,7 +1236,7 @@ sk_stat:
         bra @ready
 @room:  ldx sk_n
         lda sk_flags,x
-        and #SKF_PEND2          ; writable while one SEND is in flight (window=2)
+        and #SKF_PEND
         bne @ready
         lda #$20
         jsr sk_size
@@ -1613,28 +1611,24 @@ sk_write:
         bcs @io
         ldx sk_n
         lda sk_flags,x
-        clc
-        adc #SKF_PEND           ; queue this SEND behind any one already in flight
+        ora #SKF_PEND
         sta sk_flags,x
         clc
         rts
 
-; TX-ring pipeline (window=2): a second SEND may be queued while the first is in
-; flight, bounded by Sn_TX_FSR admission in sk_write. Wait only when both slots are
-; taken, bounded by 64 polls (a LAN peer answers well inside this); past that the
-; caller sleeps and tries again. If SEND_OK pulses coalesce in Sn_IR the pending count
-; can stick at one, degrading to one-in-flight; FSR still bounds every chunk.
+; The chip takes one SEND at a time. Wait a little for the last to be acknowledged (a LAN
+; peer answers well inside this); past that the caller sleeps and tries again.
 sk_sent:
         ldx sk_n
         lda sk_flags,x
-        and #SKF_PEND2          ; full: two SENDs already in flight
+        and #SKF_PEND
         beq @ok
         lda #64
         sta sk_spin
 @again: jsr sk_look
         ldx sk_n
         lda sk_flags,x
-        and #SKF_PEND2
+        and #SKF_PEND
         beq @ok
         lda sk_ir
         and #$08
