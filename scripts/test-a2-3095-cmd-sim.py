@@ -74,7 +74,7 @@ HANG_CYCLES = 250_000
 EXPECTED = {
     "comm": (11576, "ac1586502fd5143f8504afe94f6b7c4346ee2efdb7aa3272e983e6133cb41302"),
     "join": (3764, "d79dd115f7eaea8b805bc7b52950879a080a463f90b13c13eea99b32a8aa6b0a"),
-    "expand": (2226, "80c7a47a202cf4ac287217f54fbead674194882f8544f710ef5ef2b37c60c299"),
+    "expand": (2264, "41613b9c512a41547a9ed19fa64841679f8b9b909f4a8e307cb9620771a1e9d0"),
     "tr": (16139, "81a44599724320eaf1366da832783e003bc9785da93e473a524ffbddd0bc84ee"),  # pin-ok: A2-3132 -Oz shipped build
 }
 BUILD_PATHS = {
@@ -969,8 +969,17 @@ def expand_nextstop(col, stops):
 
 
 def expand_process(data: bytes, stops, col, out: bytearray):
+    crseen = False
     for b in data:
+        if crseen and b in (0x0A, 0x8A):
+            crseen = False
+            continue
+        crseen = False
         if b in (0x8D, 0x0D):
+            crseen = True
+            out.append(0x8D)
+            col = 0
+        elif b in (0x0A, 0x8A):
             out.append(0x8D)
             col = 0
         elif b in (0x89, 0x09):
@@ -1911,9 +1920,9 @@ def _(g):
 
 @case("expand_default_stdin_explicit", "expand")
 def _(g):
-    # default stops every 8; LF is data, CR/$8D reset column; tab -> $A0.
+    # default stops every 8; LF/CR/CRLF are line ends (CRLF folds), tab -> $A0.
     verify(g, "expand", [], stdin=b"a\tb\r\nc\n",
-           want=(0, b"a" + b"\xa0" * 7 + b"b\x8d\x0ac\x0a", b""))
+           want=(0, b"a" + b"\xa0" * 7 + b"b\x8dc\x8d", b""))
     verify(g, "expand", [], stdin=b"\t\t\r",
            want=(0, b"\xa0" * 16 + b"\x8d", b""))
     verify(g, "expand", [], stdin=b"1234567\tX\r",
@@ -1989,7 +1998,7 @@ def _(g):
 @case("expand_crlf_mixed_and_column", "expand")
 def _(g):
     verify(g, "expand", [], stdin=b"a\r\nb\r\n",
-           want=(0, b"a\x8d\x0ab\x8d\x0a", b""))
+           want=(0, b"a\x8db\x8d", b""))
     verify(g, "expand", [], stdin=b"abc\r\tX\r",
            want=(0, b"abc\x8d" + b"\xa0" * 8 + b"X\x8d", b""))
     verify(g, "expand", [], stdin=b"ab\t\r\tX\r",

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""A2-3123: shipped sbase /bin/nl, /bin/expand, /bin/unexpand on the real card.
+"""A2-3123: shipped native /bin/nl, /bin/expand, /bin/unexpand on the real card.
 
 Boots the ACTUAL maux-direct-workstation.hdv, proves the three /bin
-entries are byte-identical to build/bin/ports/{nl,expand,unexpand}.bin,
-then exercises the shipped 65C02 binaries against Python oracles for sbase behavior (including nl emitting unnumbered
-lines without GNU nl's padding):
+entries are byte-identical to third_party/src/maux-patched/build/{nl,expand,unexpand}.bin,
+then exercises the shipped 65C02 binaries against Python oracles for the native commands (including nl padding and its
+200-byte record cap):
   * Unix LF, Apple II $8D CR, CRLF and mixed endings; blank lines, empty
     files, final unterminated lines, records >255 B and >512 B;
   * 2000-line / >=16 KiB LF and CR stress (file and pipe), no truncation;
-  * file args, stdin (`-`) and pipes; exact stdout, stderr, exit codes.
+  * file args, redirected stdin and pipes; exact stdout, stderr, exit codes.
 
 usage: check-a2-3123-...-sim.py SIM SPROM WORKDIR CARD ROOT
 """
@@ -26,7 +26,7 @@ WORK.mkdir(parents=True, exist_ok=True)
 A2M = ROOT / 'build' / 'tools' / 'a2minix'
 if not A2M.exists():
     sys.exit('check-a2-3123-workstation-nl-expand-sim: missing %s' % A2M)
-BINS = {t: ROOT / 'build' / 'bin' / 'ports' / (t + '.bin')
+BINS = {t: ROOT / 'third_party' / 'src' / 'maux-patched' / 'build' / (t + '.bin')
         for t in ('nl', 'expand', 'unexpand')}
 for t, p in BINS.items():
     if not p.exists():
@@ -74,16 +74,14 @@ def logical_lines(data):
 def nl_oracle(data, start=1, incr=1, width=6, sep=b'\t', body='t'):
     out = bytearray(); num = start
     for ln in logical_lines(data):
-        donum = False
-        if body == 't':
-            donum = ln not in (b'\n', b'')
-        elif body == 'a':
-            donum = True
+        record = ln.removesuffix(b'\n')[:200]
+        donum = body == 'a' or (body == 't' and bool(record))
         if donum:
-            out += ('%*d' % (width, num)).encode('ascii')[:width] \
-                if num >= 0 else b''
-            out += sep; num += incr
-        out += ln
+            out += ('%*d' % (width, num)).encode('ascii')
+            num += incr
+        else:
+            out += b' ' * width
+        out += sep + record + b'\n'
     return bytes(out)
 
 
@@ -123,67 +121,57 @@ def expand_oracle(data, tabs=(8,), iflag=False):
     return bytes(out)
 
 
-def _span(last, col, tabs):
-    out = bytearray()
-    if len(tabs) == 1:
-        w = tabs[0]; off = last % w
-        if (col - last) + off >= w and last < col:
-            last -= off
-        while last + w <= col:
-            out.append(0x09); last += w
-        while last < col:
-            out.append(0x20); last += 1
-    else:
-        i = next((k for k, t in enumerate(tabs) if col < t), len(tabs))
-        j = next((k for k, t in enumerate(tabs) if last < t), len(tabs))
-        while j < i:
-            out.append(0x09); last = tabs[j]; j += 1
-        while last < col:
-            out.append(0x20); last += 1
-    return bytes(out)
-
-
 def unexpand_oracle(data, tabs=(8,), aflag=False):
-    tabs = list(tabs)
     out = bytearray()
     for ln in logical_lines(data):
-        last = col = 0; bol = 1
-        for c in bytes(b & 0x7F for b in ln):
-            if c == 0x20:
-                if not bol and not aflag:
-                    last += 1
-                col += 1
-            elif c == 0x09:
-                if len(tabs) == 1:
-                    stop = col + (tabs[0] - col % tabs[0])
-                else:
-                    stop = next((t for t in tabs if col < t), tabs[-1])
-                if not bol and not aflag:
-                    last = stop
-                col = stop
-            elif c == 0x08:
-                if bol or aflag:
-                    out += _span(last, col, tabs)
-                col -= (col > 0); last = col; bol = 0; out.append(c)
-            elif c == 0x0A:
-                if bol or aflag:
-                    out += _span(last, col, tabs)
-                last = col = 0; bol = 1; out.append(c)
+        col, bol = 0, True
+        run = bytearray()
+        run_start = 0
+
+        def flush():
+            if len(run) < 2:
+                out.extend(run)
             else:
-                if bol or aflag:
-                    out += _span(last, col, tabs)
-                col += 1; last = col; bol = 0; out.append(c)
-            if c in (0x20, 0x09) and not aflag and not bol:
-                out.append(c)  # upstream echoes it immediately here
-        if last < col and (bol or aflag):
-            out += _span(last, col, tabs)
+                pos = run_start
+                segment = 0
+                for i, ch in enumerate(run):
+                    if ch == 9:
+                        pos = _tabstop(pos, tabs)
+                    elif ch == 8:
+                        pos = max(0, pos - 1)
+                    else:
+                        pos = min(250, pos + 1)
+                    at_stop = pos % tabs[0] == 0 if len(tabs) == 1 else pos in tabs
+                    if at_stop:
+                        out.append(9)
+                        segment = i + 1
+                out.extend(run[segment:])
+            run.clear()
+
+        for ch in ln:
+            if ch in (32, 9, 8) and (bol or aflag):
+                if not run:
+                    run_start = col
+                run.append(ch)
+                if ch == 9:
+                    col = _tabstop(col, tabs)
+                elif ch == 8:
+                    col = max(0, col - 1)
+                else:
+                    col = min(250, col + 1)
+            else:
+                flush()
+                out.append(ch)
+                col = min(250, col + 1)
+                bol = False
+        flush()
     return bytes(out)
 
 
-# Hardcoded sbase behavior rows; unnumbered nl lines have no prefix.
+# Hardcoded native behavior rows; unnumbered nl lines retain padding.
 HARD = [
-    (nl_oracle(b'alpha\n\nbeta\n'), b'     1\talpha\n\n     2\tbeta\n'),
-    (nl_oracle(b'alpha\n\nbeta'), b'     1\talpha\n\n     2\tbeta'),
+    (nl_oracle(b'alpha\n\nbeta\n'), b'     1\talpha\n      \t\n     2\tbeta\n'),
+    (nl_oracle(b'alpha\n\nbeta'), b'     1\talpha\n      \t\n     2\tbeta\n'),
     (expand_oracle(b'a\tb\n'), b'a       b\n'),
     (expand_oracle(b'\tx\n'), b'        x\n'),
     (expand_oracle(b'ab\tc\n', (4,)), b'ab  c\n'),
@@ -201,10 +189,10 @@ for t in ('nl', 'expand', 'unexpand'):
     rc, card_b = a2cat(CARD, '/bin/' + t)
     build_b = BINS[t].read_bytes()
     check(rc == 0 and card_b == build_b,
-          'card /bin/%s byte-identical to build/bin/ports/%s.bin (%d B)'
+          'card /bin/%s byte-identical to native build/%s.bin (%d B)'
           % (t, t, len(build_b)))
     check(0 < len(build_b) < 0xB700,
-          'sbase %s binary < 46848 B userland cap' % t)
+          'native %s binary < 46848 B userland cap' % t)
 
 # Fixtures: raw guest bytes and normalized LF expectations.
 lf_lines = [b'alpha', b'beta', b'', b'gamma', b'delta']
@@ -225,6 +213,12 @@ fixtures = {
     'tab_cr': (tab_log.replace(b'\n', b'\x8d'), tab_log),
     'long300': (long300, long300),
     'long600': (long600, long600),
+    'long600cr': (long600.replace(b'\n', b'\r'), long600),
+    'long600hi': (long600.replace(b'\n', b'\x8d'), long600),
+    'long600crlf': (long600.replace(b'\n', b'\r\n'), long600),
+    'splitcrlf': (b'x' * 254 + b'\r\n\tq\n', b'x' * 254 + b'\n\tq\n'),
+    'tablfhi': (tab_log.replace(b'\n', b'\x8a'), tab_log),
+    'tabcrlf': (tab_log.replace(b'\n', b'\r\n'), tab_log),
 }
 stress_lines = [('r%04d xy' % i).encode('ascii') for i in range(2000)]
 stress_log = b'\n'.join(stress_lines)
@@ -252,12 +246,20 @@ for enc in ('lf', 'cr', 'crlf', 'mixed', 'blank_lf', 'blank_cr'):
     p = '/root/a3123-f-' + enc
     add('nl_' + enc, 'nl %s' % p, nl_oracle(exp))
     add('nl_pipe_' + enc, 'cat %s | nl' % p, nl_oracle(exp))
-    add('nl_dash_' + enc, 'cat %s | nl -' % p, nl_oracle(exp))
+    add('nl_stdin_' + enc, 'nl < %s' % p, nl_oracle(exp))
     add('expand_' + enc, 'expand %s' % p, expand_oracle(exp))
     add('expand_pipe_' + enc, 'cat %s | expand' % p, expand_oracle(exp))
     add('unexpand_' + enc, 'unexpand %s' % p, unexpand_oracle(exp))
     add('unexpand_pipe_' + enc, 'cat %s | unexpand' % p,
         unexpand_oracle(exp))
+
+for enc in ('long600cr', 'long600hi', 'long600crlf', 'splitcrlf', 'tablfhi', 'tabcrlf'):
+    exp = fixtures[enc][1]
+    p = '/root/a3123-f-' + enc
+    for tool, oracle in (('nl', nl_oracle), ('expand', expand_oracle),
+                         ('unexpand', unexpand_oracle)):
+        add(tool + '_' + enc, tool + ' ' + p, oracle(exp))
+        add(tool + '_pipe_' + enc, 'cat ' + p + ' | ' + tool, oracle(exp))
 
 add('nl_empty', 'nl /root/a3123-f-empty', b'')
 add('nl_long300', 'nl /root/a3123-f-long300', nl_oracle(long300))
@@ -267,7 +269,7 @@ add('nl_v10_w3', 'nl -v 10 -w 3 /root/a3123-f-lf',
     nl_oracle(lf_log, start=10, width=3))
 add('nl_i2_s', "nl -i 2 -s ' ' /root/a3123-f-lf",
     nl_oracle(lf_log, incr=2, sep=b' '))
-add('nl_bn', 'nl -b n /root/a3123-f-lf', lf_log)
+add('nl_bn', 'nl -b n /root/a3123-f-lf', nl_oracle(lf_log, body='n'))
 add('nl_ba', 'nl -b a /root/a3123-f-blank_lf',
     nl_oracle(b'\n\nalpha\n\n', body='a'))
 add('nl_rcconf', 'cat /etc/rc.conf | nl',
@@ -277,43 +279,43 @@ add('expand_tab_cr', 'expand /root/a3123-f-tab_cr', expand_oracle(tab_log))
 add('expand_t4', 'expand -t 4 /root/a3123-f-tab',
     expand_oracle(tab_log, (4,)))
 add('expand_i_t8', 'expand -i -t 8 /root/a3123-f-tab',
-    expand_oracle(tab_log, (8,), iflag=True))
+    b'', 2, err_contains=b'usage:')
 add('expand_tlist', 'expand -t 4,12 /root/a3123-f-tab',
     expand_oracle(tab_log, (4, 12)))
 add('expand_pipe_tab', 'cat /root/a3123-f-tab | expand',
     expand_oracle(tab_log))
 add('expand_empty', 'expand /root/a3123-f-empty', b'')
 add('expand_long600', 'expand /root/a3123-f-long600', expand_oracle(long600))
-add('expand_dash', 'cat /root/a3123-f-tab | expand -', expand_oracle(tab_log))
+add('expand_stdin', 'expand < /root/a3123-f-tab', expand_oracle(tab_log))
 add('expand_multifile', 'expand /root/a3123-f-lf /root/a3123-f-cr',
     expand_oracle(lf_log) + expand_oracle(lf_log))
 add('unexpand_tab', 'unexpand /root/a3123-f-tab', unexpand_oracle(tab_log))
 add('unexpand_a', 'unexpand -a /root/a3123-f-tab',
     unexpand_oracle(tab_log, aflag=True))
 add('unexpand_t4', 'unexpand -t 4 /root/a3123-f-tab',
-    unexpand_oracle(tab_log, (4,)))
+    unexpand_oracle(tab_log, (4,), aflag=True))
 add('unexpand_pipe_tab', 'cat /root/a3123-f-tab | unexpand',
     unexpand_oracle(tab_log))
 add('unexpand_empty', 'unexpand /root/a3123-f-empty', b'')
 add('unexpand_long600', 'unexpand /root/a3123-f-long600',
     unexpand_oracle(long600))
-add('unexpand_dash', 'cat /root/a3123-f-tab | unexpand -',
+add('unexpand_stdin', 'unexpand < /root/a3123-f-tab',
     unexpand_oracle(tab_log))
 add('unexpand_multifile', 'unexpand /root/a3123-f-lf /root/a3123-f-cr',
     unexpand_oracle(lf_log) + unexpand_oracle(lf_log))
 add('roundtrip', 'expand /root/a3123-f-tab | unexpand',
     unexpand_oracle(expand_oracle(tab_log)))
 add('nl_err_missing', 'nl %s' % NOFILE, b'', 1,
-    err_contains=b'No such file or directory')
+    err_contains=b'cannot open')
 add('expand_err_missing', 'expand %s' % NOFILE, b'', 1,
-    err_contains=b'No such file or directory')
+    err_contains=b'cannot open')
 add('unexpand_err_missing', 'unexpand %s' % NOFILE, b'', 1,
-    err_contains=b'No such file or directory')
-add('expand_err_t0', 'expand -t 0 /root/a3123-f-lf', b'', 1,
-    err_contains=b'expand:')
-add('nl_err_usage', 'nl -z', b'', 1, err_contains=b'usage:')
-add('expand_err_usage', 'expand -z', b'', 1, err_contains=b'usage:')
-add('unexpand_err_usage', 'unexpand -z', b'', 1, err_contains=b'usage:')
+    err_contains=b'cannot open')
+add('expand_err_t0', 'expand -t 0 /root/a3123-f-lf', b'', 2,
+    err_want=b'usage: expand [-t tablist] [file ...]\n')
+add('nl_err_usage', 'nl -z', b'', 2, err_contains=b'usage:')
+add('expand_err_usage', 'expand -z', b'', 2, err_contains=b'usage:')
+add('unexpand_err_usage', 'unexpand -z', b'', 2, err_contains=b'usage:')
 
 for enc in ('lf', 'cr'):
     p = '/root/a3123-f-stress_' + enc

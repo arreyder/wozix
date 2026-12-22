@@ -30,9 +30,6 @@ Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`).
 | wc | wc.c, libutil (eprintf) | 0013 |
 | cut | cut.c, libutil (eprintf, ealloc, memmem, unescape) | 0013 |
 | paste | paste.c, libutil (eprintf, unescape) | 0013 |
-| nl | nl.c, libutil (eprintf, fshut, ealloc, ...), libutf | 0008, 0011 |
-| expand | expand.c, libutil (eprintf, fshut, ealloc, ...), libutf | 0011 |
-| unexpand | unexpand.c, libutil (eprintf, fshut, ealloc, ...), libutf | 0011 |
 
 Patches:
 - `0001-crypt-name-stdin-like-GNU.patch`: name standard input `-` in the
@@ -68,19 +65,6 @@ Patches:
   `-Oz`; the other sbase ports keep the original `-Os` build. Promoted to
   `PORTS_SBASE` and staged on `build/disks/maux-direct-workstation.hdv`
   (A2-3092).
-
-- `0011-nl-expand-maux-conformance.patch` (A2-3123): CRLF-aware
-  `nl_getline()` (local to `nl`); `nl` reads through it; `expand`/`unexpand` use a
-  7-bit byte reader (clear high bit, CR/CRLF -> LF) instead of UTF-8
-  runes over raw Apple II bytes; raw stdin via `maux_set_binary(0, 1)`;
-  256 B (`nl`) / 512 B (`expand`/`unexpand`) static stdout buffers.
-  The three new commands build with `-Oz -ffunction-sections
-  -fdata-sections` and a separate size-optimized libutil/libutf archive;
-  existing ports retain their original flags and archive. `/bin/nl`, `/bin/expand` and `/bin/unexpand` are
-  staged on `maux-direct-workstation.hdv` over the existing native
-  maux release tools, and recorded in `/etc/bin-manifest.txt` and the
-  host `/bin` manifest. A2-3308 measured the replacement candidates
-  against those native tools; the promotion cycle ceiling is not met.
 
 Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
 and `make maux-unix` installs them into `build/disks/maux-unix.po`.

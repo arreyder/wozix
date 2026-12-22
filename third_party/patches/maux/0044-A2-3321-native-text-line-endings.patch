@@ -1,0 +1,193 @@
+From 694b556c82305dc61c6cb56ceffec74335f0beda Mon Sep 17 00:00:00 2001
+From: Agent 4 <agent-4@wozix.invalid>
+Date: Tue, 22 Dec 2026 07:58:28 -0600
+Subject: [PATCH] A2-3321: normalize LF, CR and CRLF in native
+ nl/expand/unexpand
+
+---
+ src/bin/expand.s   | 23 +++++++++++++++++++++--
+ src/bin/nl.s       | 20 ++++++++++++++++++++
+ src/bin/nlfmt.s    |  3 +--
+ src/bin/unexpand.s | 20 ++++++++++++++++++++
+ src/bin/uxrun.s    |  5 ++++-
+ 5 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/src/bin/expand.s b/src/bin/expand.s
+index 99c762b..9337e72 100644
+--- a/src/bin/expand.s
++++ b/src/bin/expand.s
+@@ -244,12 +244,11 @@ USAGEEXIT   lda   #<USAGEMSG
+ *---------------------------------------------------------------
+ EXPFD       stz   BUFPOS
+             stz   BUFLEN
++            stz   CRSEEN
+ :xloop      jsr   GETBYTE
+             bcs   :xdone
+             cmp   #$8D
+             beq   :xcr
+-            cmp   #$0D             ;either terminator ends a
+-            beq   :xcr           ;line -- a foreign file
+             cmp   #TABCH
+             beq   :xtab
+             cmp   #TABLO           ;either polarity is a tab
+@@ -350,6 +349,25 @@ GETBYTE     ldx   BUFPOS
+             ldx   BUFPOS
+ :have       lda   CBUF,x
+             inc   BUFPOS
++            ldx   CRSEEN
++            beq   :classify
++            stz   CRSEEN
++            cmp   #$0A
++            beq   GETBYTE          ;fold LF after either CR, even across reads
++            cmp   #$8A
++            beq   GETBYTE
++:classify   cmp   #$8D
++            beq   :cr
++            cmp   #$0D
++            beq   :cr
++            cmp   #$0A
++            beq   :newline
++            cmp   #$8A
++            beq   :newline
++            clc
++            rts
++:cr         inc   CRSEEN
++:newline    lda   #$8D
+             clc
+             rts
+ :eof        sec
+@@ -442,6 +460,7 @@ TMPR        ds    1
+ NEWCOL      ds    1
+ BUFPOS      ds    1
+ BUFLEN      ds    1
++CRSEEN      ds    1             ;previous raw byte was CR; reset per fd
+
+ PATHBUF     ds    65
+ CBUF        ds    BUFSZ
+diff --git a/src/bin/nl.s b/src/bin/nl.s
+index f78fccd..c72e356 100644
+--- a/src/bin/nl.s
++++ b/src/bin/nl.s
+@@ -297,6 +297,25 @@ GETBYTE     ldx   BUFPOS
+             ldx   BUFPOS
+ :have       lda   CBUF,x
+             inc   BUFPOS
++            ldx   CRSEEN
++            beq   :classify
++            stz   CRSEEN
++            cmp   #$0A
++            beq   GETBYTE          ;fold LF after either CR, even across reads
++            cmp   #$8A
++            beq   GETBYTE
++:classify   cmp   #$8D
++            beq   :cr
++            cmp   #$0D
++            beq   :cr
++            cmp   #$0A
++            beq   :newline
++            cmp   #$8A
++            beq   :newline
++            clc
++            rts
++:cr         inc   CRSEEN
++:newline    lda   #$8D
+             clc
+             rts
+ :eof        sec
+@@ -446,6 +465,7 @@ ELIDX       ds    1
+ LLEN        ds    1
+ BUFPOS      ds    1
+ BUFLEN      ds    1
++CRSEEN      ds    1             ;previous raw byte was CR; reset per fd
+
+ PATHBUF     ds    65
+ CBUF        ds    BUFSZ
+diff --git a/src/bin/nlfmt.s b/src/bin/nlfmt.s
+index 1862464..32d9964 100644
+--- a/src/bin/nlfmt.s
++++ b/src/bin/nlfmt.s
+@@ -41,6 +41,7 @@ BUILDMK     lda   DELIM1
+ *---------------------------------------------------------------
+ NLRUN       stz   BUFPOS
+             stz   BUFLEN
++            stz   CRSEEN
+ :nlloop     jsr   READLINE
+             bcs   :nldone
+             jsr   CHECKHDR
+@@ -347,8 +348,6 @@ READLINE    stz   LLEN
+             bcs   :rleof
+             cmp   #$8D
+             beq   :rlcr
+-            cmp   #$0D             ;either terminator ends a
+-            beq   :rlcr          ;line -- a foreign file
+             ldy   LLEN
+             cpy   #LBUFCAP
+             bcs   :rlloop
+diff --git a/src/bin/unexpand.s b/src/bin/unexpand.s
+index 24beedc..4c8fb9f 100644
+--- a/src/bin/unexpand.s
++++ b/src/bin/unexpand.s
+@@ -288,6 +288,25 @@ GETBYTE     ldx   BUFPOS
+             ldx   BUFPOS
+ :have       lda   CBUF,x
+             inc   BUFPOS
++            ldx   CRSEEN
++            beq   :classify
++            stz   CRSEEN
++            cmp   #$0A
++            beq   GETBYTE          ;fold LF after either CR, even across reads
++            cmp   #$8A
++            beq   GETBYTE
++:classify   cmp   #$8D
++            beq   :cr
++            cmp   #$0D
++            beq   :cr
++            cmp   #$0A
++            beq   :newline
++            cmp   #$8A
++            beq   :newline
++            clc
++            rts
++:cr         inc   CRSEEN
++:newline    lda   #$8D
+             clc
+             rts
+ :eof        sec
+@@ -395,6 +414,7 @@ SEGSTART    ds    1
+ RIDX        ds    1
+ BUFPOS      ds    1
+ BUFLEN      ds    1
++CRSEEN      ds    1             ;previous raw byte was CR; reset per fd
+
+ PATHBUF     ds    65
+ CBUF        ds    BUFSZ
+diff --git a/src/bin/uxrun.s b/src/bin/uxrun.s
+index 3adf632..0d60e43 100644
+--- a/src/bin/uxrun.s
++++ b/src/bin/uxrun.s
+@@ -20,6 +20,7 @@
+ *---------------------------------------------------------------
+ UXFD        stz   BUFPOS
+             stz   BUFLEN
++            stz   CRSEEN
+             stz   COL
+             stz   PENDCNT
+             stz   PASSTHRU
+@@ -51,6 +52,7 @@ UXFD        stz   BUFPOS
+             jsr   PUTC
+             jmp   :uloop
+ :uchkbl     lda   UBYTE
++            ora   #$80              ;classify either polarity of blanks
+             cmp   #BLANKSP
+             beq   :isblank
+             cmp   #TABCH
+@@ -58,7 +60,8 @@ UXFD        stz   BUFPOS
+             cmp   #BSCH
+             beq   :isblank
+             jmp   :nonblank
+-:isblank    lda   PENDCNT           ;capture the column the RUN
++:isblank    sta   UBYTE             ;pending blank uses native polarity
++            lda   PENDCNT           ;capture the column the RUN
+             bne   :isb2             ;began at, once, on its own
+             lda   COL               ;first byte -- FLUSHRUN's
+             sta   RUNSTCOL          ;replay starts from here (a

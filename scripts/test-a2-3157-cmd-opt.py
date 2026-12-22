@@ -11,7 +11,7 @@ used by the cases.
 Shipped card contents verified by this suite:
   * /bin/head -- maux release assembly binary (from play.po, patch 0043)
   * /bin/tail -- maux release assembly binary (from play.po)
-  * /bin/nl   -- maux release assembly binary (from play.po)
+  * /bin/nl   -- maux release assembly binary (from play.po, patch 0044)
   * /bin/wc   -- sbase port promoted by A2-3092 (ports/sbase patch 0013)
 
 Coverage:
@@ -36,7 +36,8 @@ Coverage:
 Known shipped quirks are pinned explicitly as behavioral regressions
 (findings are recorded in the A2-3157 report): head treats CR, LF or a CRLF
 pair (either high bit) as one terminator and copies bytes unchanged (A2-3352),
-while tail/nl still treat only $0D/$8D as line terminators (LF is payload);
+nl normalizes LF/CR/CRLF to one $8D line terminator with CRLF folded (A2-3321),
+while tail still treats only $0D/$8D as line terminators (LF is payload);
 tail normalizes every stored
 line to one trailing $8D and splits lines at 255 bytes; tail's -c byte ring
 uses a running CURIDX index (A2-3162), so a full ring crossing $100 keeps the
@@ -84,8 +85,8 @@ EXPECTED = {
         "298dbf7c3d7f55331b7bc59d0d0573488362b0d0e75294a5671e3c983bf9f640",
     ),
     "nl": (
-        6455,
-        "562d98318e2ec38e1c779885564f040c1b55d5ac6a890a728435de4c587ad956",
+        6493,
+        "c5998fc206810753149c1737d316de55a80bdc3c6c551240b021805bb9969f4d",
     ),
     "wc": (
         16377,
@@ -744,6 +745,7 @@ def nl_model(argv: Sequence[str], files: Optional[Dict[str, bytes]] = None,
         out.extend(line)
         out.extend(b"\x8d")
 
+    crseen = False
     while True:
         buf = bytearray()
         eof_hit = False
@@ -753,7 +755,14 @@ def nl_model(argv: Sequence[str], files: Optional[Dict[str, bytes]] = None,
                 break
             b = data[pos]
             pos += 1
+            if crseen and b in (0x0A, 0x8A):
+                crseen = False
+                continue
+            crseen = False
             if b in (0x8D, 0x0D):
+                crseen = True
+                break
+            if b in (0x0A, 0x8A):
                 break
             if len(buf) < 200:
                 buf.append(b)
@@ -1574,16 +1583,17 @@ def nl_default(g: Guest) -> None:
               files={"F": b"abc"})
     expect(r, rc=0, out=b"\xB1" + COL + b"abc\x8d", err=b"",
            what="nl unterminated line")
-    # LF-only is payload; CRLF yields two logical lines ($0D then LF payload)
+    # LF and CRLF are line ends (A2-3321); a CRLF pair folds to one $8D.
     r = g.run("nl", ["nl", "-w", "1", "-s", ":", "F"],
               files={"F": b"a\nb\r"})
-    expect(r, rc=0, out=b"\xB1" + COL + b"a\nb\x8d", err=b"",
-           what="nl LF inside CR line")
+    expect(r, rc=0,
+           out=b"\xB1" + COL + b"a\x8d" + b"\xB2" + COL + b"b\x8d",
+           err=b"", what="nl LF and CR line ends")
     r = g.run("nl", ["nl", "-w", "1", "-s", ":", "F"],
               files={"F": b"a\r\nb\r"})
     expect(r, rc=0,
-           out=b"\xB1" + COL + b"a\x8d" + b"\xB2" + COL + b"\nb\x8d",
-           err=b"", what="nl CRLF split two lines")
+           out=b"\xB1" + COL + b"a\x8d" + b"\xB2" + COL + b"b\x8d",
+           err=b"", what="nl CRLF folded one line")
 
 
 @case("nl_formats_width_start_increment", "nl")

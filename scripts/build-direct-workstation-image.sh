@@ -78,9 +78,9 @@ CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
 CLASSIC="$CLASSIC nice renice"            # A2-1619
 # A2-3092: promote the maux 65C02 ported sbase wc/cut/paste over the native
 # apps/maux release binaries (65C02 Port & Command Promotion Standard).
-# A2-3123/A2-3308: ship the LF/CR/CRLF-safe sbase nl/expand/unexpand candidates
-# from PORTS_SBASE over the native maux release-card tools.
-SBASE_PORTS="wc cut paste nl expand unexpand"
+SBASE_PORTS="wc cut paste"
+# A2-3321: retain the patched maux release tools in both image paths.
+NATIVE_TEXT_TOOLS="nl expand unexpand"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -91,31 +91,27 @@ stage_make_tools $TOOLS $CLASSIC >"$W/tools.log" 2>&1 || {
 for t in $TOOLS $CLASSIC; do
     cp "build/bin/maux-llvm/$t.bin" "$W/tools/$t"
 done
-# A2-3092/A2-3123: build the promoted sbase PORTS_SBASE tools in one parallel
-# make and stage them over the release /bin.
+# A2-3092: build the promoted sbase PORTS_SBASE tools in one parallel make
+# (they share libutil.a; stage_make_tools already built libmaux/crt0) and
+# stage them over the release /bin.
 sbase_targets=()
-sbase_elfs=()
 for t in $SBASE_PORTS; do
     sbase_targets+=("$ROOT/build/bin/ports/$t.bin")
-    sbase_elfs+=("$ROOT/build/bin/ports/$t.bin.elf")
 done
 make -C "$ROOT" -j"$(stage_jobs)" -Otarget "${sbase_targets[@]}" \
     >>"$W/tools.log" 2>&1 || {
     tail -30 "$W/tools.log"; exit 1; }
-# Bar 1: gate every newly shipped port ELF before image construction.
-python3 -I -B scripts/check-tool-stack.py "${sbase_elfs[@]}"
-# Staged manifest rows describe the exact binaries that will be populated.
-# Keep the text manifest on-card as well as the full host JSON inventory.
 for t in $SBASE_PORTS; do
     [ -s "build/bin/ports/$t.bin" ] ||
         { echo "workstation: missing sbase port $t" >&2; exit 1; }
     cp "build/bin/ports/$t.bin" "$W/tools/$t"
-    hash=$(sha256sum "$W/tools/$t" | cut -d' ' -f1)
-    size=$(wc -c <"$W/tools/$t")
-    printf 'name=%s\tsource=third_party/src/sbase/%s.c (patch 0011)\tversion=c546c3a5724c81cee9a11d816a38ccdf17472129\tbuild=-Oz -ffunction-sections -fdata-sections\tsha256=%s\tbytes=%s\ttoolchain=llvm-mos-repaired\n' \
-        "$t" "$t" "$hash" "$size" >>"$W/etc/bin-manifest.txt"
 done
 echo "  sbase ports staged: $SBASE_PORTS"
+# A2-3321: verify the patched native release tools are built before importing play.po.
+for t in $NATIVE_TEXT_TOOLS; do
+    native="$ROOT/third_party/src/maux-patched/build/$t.bin"
+    [ -s "$native" ] || { echo "workstation: missing native $t" >&2; exit 1; }
+done
 # A2-1494: /bin/msh is the console wrapper; the real shell is staged
 # beside it as /bin/msh.real (the wrapper passes through to it for any
 # argument or non-console session, and relays at the local console).
@@ -175,16 +171,13 @@ for t in $SBASE_PORTS; do
         exit 1
     }
     case "$t" in
-        wc) extra="libutil-oz, raw fd I/O, LF/CR/CRLF decode"; patch="0013-maux-wc-cut-paste-raw-io.patch" ;;
-        cut) extra="libutil-oz, raw fd I/O, 4 KiB line cap"; patch="0013-maux-wc-cut-paste-raw-io.patch" ;;
-        paste) extra="libutil-oz, raw fd I/O, 4 KiB per-source line cap"; patch="0013-maux-wc-cut-paste-raw-io.patch" ;;
-        nl) extra="libutil-oz, LF/CR/CRLF conformance"; patch="0011-nl-expand-maux-conformance.patch" ;;
-        expand) extra="libutil-oz, LF/CR/CRLF conformance"; patch="0011-nl-expand-maux-conformance.patch" ;;
-        unexpand) extra="libutil-oz, LF/CR/CRLF conformance"; patch="0011-nl-expand-maux-conformance.patch" ;;
+        wc) extra="libutil-oz, raw fd I/O, LF/CR/CRLF decode" ;;
+        cut) extra="libutil-oz, raw fd I/O, 4 KiB line cap" ;;
+        paste) extra="libutil-oz, raw fd I/O, 4 KiB per-source line cap" ;;
         *) echo "workstation: no manifest metadata for $t" >&2; exit 1 ;;
     esac
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" \
-        "third_party/src/sbase/$t.c + ports/sbase/patches/$patch ($extra)" \
+        "third_party/src/sbase/$t.c + ports/sbase/patches/0013-maux-wc-cut-paste-raw-io.patch ($extra)" \
         "sbase $SBASE_VERSION" \
         "make -Oz -ffunction-sections -fdata-sections via PORTS_SBASE (build/bin/ports/$t.bin)" \
         "$(sha256sum "$f" | cut -d' ' -f1)" \
@@ -449,7 +442,7 @@ for t in $REQUIRED_CALLERS; do
         { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
-# A2-3092/A2-3123: the promoted sbase ports replaced the release /bin members;
+# A2-3092: the promoted sbase wc/cut/paste replaced the release /bin members;
 # prove every one landed with its built bytes AND that /etc/bin-manifest.txt
 # read back from the image carries the matching name/sha256/bytes row.
 # A2-3199: prove the shipped /bin/echo and /bin/printf are byte-identical
@@ -460,8 +453,8 @@ manifest_header=$(head -n 1 "$W/etc/bin-manifest.readback")
 [ "$manifest_header" = "$(printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain')" ] ||
     { echo "workstation: bad /etc/bin-manifest.txt header" >&2; exit 1; }
 manifest_rows=$(awk 'NR > 1 && NF { n++ } END { print n + 0 }' "$W/etc/bin-manifest.readback")
-# A2-3123 + A2-3119 + A2-3199: sbase PORTS_SBASE rows plus patched native
-# sort/uniq and echo/printf rows.
+# A2-3119 + A2-3199: sbase PORTS_SBASE rows (wc/cut/paste) plus patched
+# native sort/uniq and echo/printf rows.
 manifest_want=$(( $(echo $SBASE_PORTS | wc -w) + 2 + 2 ))
 [ "$manifest_rows" -eq "$manifest_want" ] ||
     { echo "workstation: expected $manifest_want manifest rows, got $manifest_rows" >&2; exit 1; }
@@ -520,12 +513,18 @@ for t in echo printf; do
     echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
 echo "  shipped echo/printf match patched maux-patched builds; manifest rows present (A2-3199)"
+# A2-3321: prove the native binaries landed from the patched release.
+for t in $NATIVE_TEXT_TOOLS; do
+    grep -Eq " ${t}\$" <<<"$bin_listing" ||
+        { echo "workstation: native /bin/$t missing from the image" >&2; exit 1; }
+    "$A2M" cat "$OUT" "/bin/$t" | cmp -s - "$ROOT/third_party/src/maux-patched/build/$t.bin" ||
+        { echo "workstation: /bin/$t differs from native build" >&2; exit 1; }
+done
 "$A2M" cat "$OUT" /etc/bin-manifest.txt | cmp -s - "$W/etc/bin-manifest.txt" ||
     { echo "workstation: /etc/bin-manifest.txt differs from staging" >&2; exit 1; }
-# A2-3123 bar 1: deterministic machine-readable /bin manifest.
 MANIFEST="${OUT%.*}.manifest.json"
 python3 -I -B scripts/write-bin-manifest.py --image "$OUT" \
-    --manifest "$MANIFEST" --git-sha "$STAMP_SHA" --sbase-ports $SBASE_PORTS
+    --manifest "$MANIFEST" --git-sha "$STAMP_SHA" --native-tools $NATIVE_TEXT_TOOLS
 echo "  /bin manifest: $MANIFEST"
 # CB-11 (A2-1582): the FINAL card line, after every hardlink/chmod/seed --
 # the mid-flow hash table above is intermediate (A2-1534).
