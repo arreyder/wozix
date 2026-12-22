@@ -297,10 +297,11 @@ in the OFT, and it can never be parked. The loader now READs 1 KB per call
 into that buffer and BankCopies from it. `XFER_BUF` and `PMLI_XFR_SIZE` are
 unchanged.
 
-* **Kernel (patch `0052`).** Every `:more` asks for exactly 1024 B into the
+* **Kernel (patch `0054`).** Every `:more` asks for exactly 1024 B into the
   io_buffer (`PRC_IOBUF_ID` → `PRC_IBF_HI_A`). READ stops at EOF, and
   `TRANS` drives the copy and `PRC_REMAIN`. `PRC_PCK_CHUNK` is no longer on
-  this path. Flat free space: 529 B (floor 512).
+  this path. On the original measured candidate, flat free space was 529 B
+  (floor 512). The current budget is in [the memory-map ledger](rc1-memory-map.md).
 * **VFS (`b59tb.s`).** The direct path now serves a loader READ when all of
   these hold:
   * the destination `xbuf + xdone` is page-aligned;
@@ -314,7 +315,8 @@ unchanged.
   * The page byte is in `.bss`, so the loaded bank image never changes
     (`check-direct-boot`).
   * `opnd` takes the source address in X:A.
-  * Bank 59 free below the fixed page: 51 B minix, 36 B workstation (floor 16).
+  * On the original measured candidate, Bank 59 free below the fixed page
+    was 51 B minix, 36 B workstation (floor 16).
   * No C change: a C cap on `n` in `do_read` cost about 133 B under LTO.
 * **Latent bug fixed (found by the fill test).** The switch path of
   `KRN_EXIT` (`entry.s :lcselx`) picks the incoming process's LC bank from
