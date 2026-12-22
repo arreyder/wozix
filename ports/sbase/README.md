@@ -77,8 +77,10 @@ Patches:
   The three new commands build with `-Oz -ffunction-sections
   -fdata-sections` and a separate size-optimized libutil/libutf archive;
   existing ports retain their original flags and archive. `/bin/nl`, `/bin/expand` and `/bin/unexpand` are
-  staged on `maux-direct-workstation.hdv` (absent from the release
-  card before A2-3123) and recorded in its `/bin` manifest.
+  staged on `maux-direct-workstation.hdv` over the existing native
+  maux release tools, and recorded in `/etc/bin-manifest.txt` and the
+  host `/bin` manifest. A2-3308 measured the replacement candidates
+  against those native tools; the promotion cycle ceiling is not met.
 
 Build: `make ports` puts `build/bin/ports/*.bin` into `build/disks/maux-ports.po`
 and `make maux-unix` installs them into `build/disks/maux-unix.po`.

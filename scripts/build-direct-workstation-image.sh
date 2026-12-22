@@ -78,7 +78,8 @@ CLASSIC="$CLASSIC cogsbench cogsfetch sha256sum mshwrap wpuctl"
 CLASSIC="$CLASSIC nice renice"            # A2-1619
 # A2-3092: promote the maux 65C02 ported sbase wc/cut/paste over the native
 # apps/maux release binaries (65C02 Port & Command Promotion Standard).
-# A2-3123: ship the LF/CR/CRLF-safe sbase nl/expand/unexpand ports (patch 0011).
+# A2-3123/A2-3308: ship the LF/CR/CRLF-safe sbase nl/expand/unexpand candidates
+# from PORTS_SBASE over the native maux release-card tools.
 SBASE_PORTS="wc cut paste nl expand unexpand"
 W="$ROOT/build/workstation"
 rm -rf "$W"
