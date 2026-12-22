@@ -46,8 +46,9 @@ makes the contract hold, the case turns into a normal PASS; --strict fails
 while any XFAIL remains).
 
 Provenance: the four binaries are extracted from the staged card via
-build/tools/a2minix and checked against their exact base-b833be58 sizes and
-sha256 sums (plus the seeded/built worktree outputs when present).  A fresh
+build/tools/a2minix and checked against their exact expected sizes and
+SHA-256 sums (base-b833be58, with tr updated for A2-3132's -Oz build),
+plus the seeded/built worktree outputs when present. A fresh
 card-less --host-only checkout runs only tracked structural/wiring checks
 and reports that the binary stage needs the staged card; an explicitly
 requested missing card/bin-dir is a setup failure (rc 2), never a pass.
@@ -74,7 +75,7 @@ EXPECTED = {
     "comm": (11576, "ac1586502fd5143f8504afe94f6b7c4346ee2efdb7aa3272e983e6133cb41302"),
     "join": (3764, "d79dd115f7eaea8b805bc7b52950879a080a463f90b13c13eea99b32a8aa6b0a"),
     "expand": (2226, "80c7a47a202cf4ac287217f54fbead674194882f8544f710ef5ef2b37c60c299"),
-    "tr": (15655, "e9239e6f7ba557921a9409be318881e31c4f437359c117f7951577e470c0a6d9"),
+    "tr": (16139, "81a44599724320eaf1366da832783e003bc9785da93e473a524ffbddd0bc84ee"),  # pin-ok: A2-3132 -Oz shipped build
 }
 BUILD_PATHS = {
     "comm": ROOT / "build" / "bin" / "maux-llvm" / "comm.bin",
