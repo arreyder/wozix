@@ -22,6 +22,16 @@ All three PASS at `25847e4`; the first prints the free-byte budgets
 quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 `KSEG: 1058`, `__init: 9`, `kernel ZP: 3`).
 
+A2-3359 remeasured exact head `1f0f9f9d16d8eb1e86b63d093ce911ef71ede00f`
+for the A2-2932 ledger (plain and `--tmpfs` direct builds, both PASS):
+`check-banked-kernel-abi.py` prints flat 1086 B free (floor 512; at least
+1 KiB), LSEG 124, LSEG2 249, KSEG 491 and `__init` 29 on both variants;
+`check-rc1-doc-drift.py` prints Bank-59 `$BBA7` plain (41 B below `$BBD0`)
+and `$BB81` `--tmpfs` (79 B below `$BBD0`), matching the table below
+(including the A2-2961 parent-directory lookup cache in the Bank-59 end);
+and `check-b59-stack.py` prints worst soft-stack chain 671 B plain and
+669 B `--tmpfs` (limit 800 of 1024).
+
 ## Main RAM
 
 | Region | Range | Budget |
