@@ -19,15 +19,26 @@ host-scripts) runs only tracked structural/wiring/fixture invariants, with
 
 Pinned known gaps (XFAIL): xargs only treats high-bit CR ($8D) as a token
 delimiter, so low LF/CRLF input is not split; xargs' 255-byte token buffer
-silently truncates longer tokens; env resolves a bare utility using the
-inherited PATH rather than the PATH assignment it is applying; xargs and env
-return 126 (cannot invoke/execute) for a nonexistent absolute utility where
-the contract requires 127 (not found); xargs accepts non-positive -n and -s
-values and runs the utility where the contract requires an error.  Each pinned
-case asserts the exact shipped bytes and prints XFAIL with the contract gap.
-The 126/127 exit-status and non-positive -n/-s cases are follow-up candidates
-for /bin/xargs and /bin/env (recorded here and in the PR body because the
+silently truncates longer tokens; xargs -s budgets only the STDIN-derived
+argument bytes, excluding the utility name, initial arguments and terminating
+NULs, so it batches or runs a utility where POSIX/GNU accounting needs more
+than the -s limit and requires an error when the command cannot fit; env
+resolves a bare utility using the inherited PATH rather than the PATH
+assignment it is applying; xargs and env return 126 (cannot invoke/execute)
+for a nonexistent absolute utility where the contract requires 127 (not
+found); xargs accepts non-positive -n and -s values and runs the utility
+where the contract requires an error.  Each pinned case asserts the exact
+shipped bytes and prints XFAIL with the contract gap.  The 126/127 exit-status,
+non-positive -n/-s, and -s accounting cases are follow-up candidates for
+/bin/xargs and /bin/env (recorded here and in the PR body because the
 repository has issues disabled).
+
+Wait-status note for xargs_rc130: maux SC_WAIT returns a single legacy status
+byte where signal death is 0x80|signo, so a plain `exit 130` has the same
+bit-7 shape as SIGINT (130) and xargs.s folds any bit-7 status into its fatal
+rc 124 abort.  POSIX requires that abort only for exit 255 or termination by
+a signal; xargs_rc130 documents this wait-status ABI limitation rather than a
+conformant strict PASS.
 """
 import argparse
 import hashlib
@@ -493,7 +504,12 @@ def build_xargs_cases(paths):
         add("xargs_usage_" + nm, "/bin/xargs %s < %s" % (tail, x("in_cr")),
             err=XARGS_USAGE, rc=1)
     add_groups("xargs_s10", "/bin/xargs -s 10 echo < %s" % x("in_cr"),
-               [["a", "b", "c"]])
+               [["a", "b", "c"]],
+               xfail="xargs -s 10 budgets only STDIN token bytes (a+b+c = 6) "
+                     "and omits the utility name, initial arguments and "
+                     "terminating NULs; POSIX/GNU count 'echo\\0a\\0b\\0c\\0' "
+                     "= 11 B > 10, so the command cannot fit and must error "
+                     "or run a smaller batch")
     for nm, val in (("s2", "2"), ("s1", "1"), ("s0", "0")):
         add_groups("xargs_" + nm,
                    "/bin/xargs -s %s echo < %s" % (val, x("in_cr")),
@@ -640,15 +656,30 @@ def build_xargs_cases(paths):
                "/bin/xargs -s 20 echo < %s" % x("in_130"),
                [["t%03d" % i for i in range(j, j + 4)]
                 for j in range(1, 129, 4)] +
-               [["t129", "t130"]])
+               [["t129", "t130"]],
+               xfail="xargs -s 20 budgets only STDIN token bytes (4 x 4 = 16) "
+                     "and omits the utility name and NULs; POSIX/GNU count "
+                     "'echo\\0' (5) + 4 x 'tNNN\\0' (20) = 25 B > 20, so "
+                     "four tokens per batch is non-conformant")
     add_groups("xargs_s5", "/bin/xargs -s 5 echo < %s" % x("in_cr"),
-               [["a", "b"], ["c"]])
+               [["a", "b"], ["c"]],
+               xfail="xargs -s 5 runs 'echo a b' although POSIX/GNU count "
+                     "'echo\\0a\\0b\\0' = 9 B > 5; contract requires an error "
+                     "when the command cannot fit")
     add_groups("xargs_s5_long",
                "/bin/xargs -s 5 echo < %s" % x("in_130"),
-               [["t%03d" % i] for i in range(1, 131)])
+               [["t%03d" % i] for i in range(1, 131)],
+               xfail="xargs -s 5 runs 'echo tNNN' although POSIX/GNU count "
+                     "'echo\\0' (5) + 'tNNN\\0' (5) = 10 B > 5 for every "
+                     "token; contract requires an error when the command "
+                     "cannot fit")
     add_groups("xargs_s4_fixed",
                "/bin/xargs -s 4 echo fixed < %s" % x("in_one"),
-               [["fixed", "only"]])
+               [["fixed", "only"]],
+               xfail="xargs -s 4 runs 'echo fixed only' although POSIX/GNU "
+                     "count 'echo\\0' (5) + 'fixed\\0' (6) + 'only\\0' (5) = "
+                     "16 B > 4; contract requires an error when the command "
+                     "cannot fit")
     add_groups("xargs_s100",
                "/bin/xargs -s 100 echo < %s" % x("in_many"),
                [["t%02d" % i for i in range(1, 13)]])
@@ -677,6 +708,10 @@ def build_xargs_cases(paths):
         "/bin/xargs /bin/sh -c 'exit 125' < %s" % x("in_cr"), rc=123)
     add("xargs_rc126",
         "/bin/xargs /bin/sh -c 'exit 126' < %s" % x("in_cr"), rc=123)
+    # maux SC_WAIT is one byte (signal death = 0x80|signo), so a plain
+    # `exit 130` is indistinguishable from SIGINT (130) and xargs.s folds
+    # any bit-7 status into fatal rc 124.  POSIX requires abort only for
+    # exit 255 or signal termination; see module wait-status note.
     for nm, code in (("rc130", "130"), ("rc255", "255")):
         add("xargs_" + nm,
             "/bin/xargs /bin/sh -c 'exit %s' < %s" % (code, x("in_cr")),
