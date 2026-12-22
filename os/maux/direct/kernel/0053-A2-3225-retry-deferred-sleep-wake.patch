@@ -1,0 +1,52 @@
+From 569bb9a5e2225eac5d4de51ec794621f2179c48d Mon Sep 17 00:00:00 2001
+From: Agent 4 <agent-4@wozix.invalid>
+Date: Mon, 21 Dec 2026 21:40:59 -0600
+Subject: [PATCH] A2-3225: retain expired sleep deadline across deferred wake
+
+---
+ src/kernel/procpoll.s | 6 ++----
+ src/kernel/tty.s      | 4 ++++
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/src/kernel/procpoll.s b/src/kernel/procpoll.s
+index 9db0fe0..0591030 100644
+--- a/src/kernel/procpoll.s
++++ b/src/kernel/procpoll.s
+@@ -121,8 +121,7 @@ POLL_SYSCALL
+             lda   K_VBL_TICKS+3
+             sbc   PRC_PARM+4
+             bmi   :future
+-            lda   #0                ;timed out
+-            jmp   PRC_RET_OK_A
++            jmp   PRC_RET_OK0       ;timed out
+ :future     lda   K_SLP_ARM
+             beq   :setdl
+             sec                     ;earlier than the armed one?
+@@ -149,8 +148,7 @@ POLL_SYSCALL
+ :nosys      lda   PRC_PARM+1            ;A2-1421: a tickless //e gets a
+             jsr   KSEG_CALL            ;bounded VBL wait instead of
+             da    POLL_VBL_WAIT        ;ERR_NOSYS -- the frame transports
+-            lda   #0                   ;are pull-only and the caller's next
+-            jmp   PRC_RET_OK_A         ;iteration has to pump them
++            jmp   PRC_RET_OK0          ;are pull-only; caller pumps next
+ 
+ * -- PRC_POLL_PTY (A2-1381) -- IN: X = OFT_PTYM/OFT_PTYS index.
+ * -- OUT: carry SET if readable (the slave: a canonical line
+diff --git a/src/kernel/tty.s b/src/kernel/tty.s
+index ec1aaad..1f4f6a1 100644
+--- a/src/kernel/tty.s
++++ b/src/kernel/tty.s
+@@ -655,6 +655,10 @@ SLP_TICK    sec
+             lda   K_VBL_TICKS+3
+             sbc   K_SLP_DL+3
+             bmi   :notyet
++* SCH_WAKE1 defers a nested wake while its bitmap walk is active.
++* Keep the expired deadline armed so the next tick retries the wake.
++            lda   K_WALKING
++            bne   :notyet
+             stz   K_SLP_ARM
+             lda   #SLP_CHAN
+             jsr   SCH_WAKEUP
+-- 
+2.53.0
+

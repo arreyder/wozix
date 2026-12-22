@@ -133,7 +133,8 @@ def load_symbols():
     listing = open(LISTING, errors="replace").read()
     names = ["SCH_WAKEUP", "K_WAIT_SHD", "K_BLK_BMAP", "K_BLK_N", "K_WALKING",
              "K_WAKE_COUNT", "K_POLLWANT", "RUNQ", "RUNQ_HEAD", "RUNQ_TAIL",
-             "CPILC_SRC", "CPILC_SRC_END"]
+             "CPILC_SRC", "CPILC_SRC_END", "SLP_TICK", "K_SLP_ARM",
+             "K_SLP_DL", "K_VBL_TICKS", "SLP_CHAN"]
     sym = {}
     for n in names:
         m = re.search(r"^\s*" + n + r"\s+=\s+\{?\$([0-9A-F]+)\}?$", listing, re.M)
@@ -262,6 +263,59 @@ def snaps(dumps, nchans):
     return out
 
 
+def check_sleep_deadline(runner, sym, check):
+    # Load two sleepers and invoke the actual SLP_TICK twice. The first
+    # invocation models the timer interrupt inside the guarded walk;
+    # the second models the following tick after that walk completes.
+    tmp = runner.tmp
+    code = bytearray()
+    def store(addr, value):
+        code.extend((0xA9, value, 0x8D, addr & 255, addr >> 8))
+    def call(addr):
+        code.extend((0x20, addr & 255, addr >> 8))
+    for name, value in (("K_WALKING", 1), ("K_SLP_ARM", 1),
+                        ("K_BLK_N", 2), ("K_POLLWANT", 1)):
+        store(sym[name], value)
+    for pid in (5, 7):
+        store(sym["K_WAIT_SHD"] + pid, sym["SLP_CHAN"])
+    store(sym["K_BLK_BMAP"], 0xA0)
+    for i in range(4):
+        store(sym["K_VBL_TICKS"] + i, 60 if i == 0 else 0)
+        store(sym["K_SLP_DL"] + i, 60 if i == 0 else 0)
+    call(sym["SLP_TICK"])
+    arm = sym["K_SLP_ARM"]
+    code.extend((0xAD, arm & 255, arm >> 8, 0x8D, 0, 6))
+    store(sym["K_WALKING"], 0)
+    store(sym["K_VBL_TICKS"], 61)
+    # TTY_TICK only calls SLP_TICK if the armed flag remains set.
+    code.extend((0xAD, arm & 255, arm >> 8, 0xF0, 3))
+    call(sym["SLP_TICK"])
+    halt = 0x0300 + len(code)
+    code.extend((0x4C, halt & 255, halt >> 8))
+    path = f"{tmp}/sleep.bin"
+    with open(path, "wb") as f:
+        f.write(code)
+    args = runner.base + [
+        "--load", f"main:0x0300:{path}", "--pc", "0x0300",
+        "--halt-pc", hex(halt), "--max-cycles", "100000",
+        "--dump", "main:0x0600:1",
+        "--dump", f"main:0x{arm:04X}:1",
+        "--dump", f"main:0x{sym['K_WAIT_SHD']:04X}:48",
+        "--dump", f"main:0x{sym['RUNQ_TAIL']:04X}:1",
+    ]
+    result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    def dump(addr):
+        match = re.search(r"(?m)^main:\$%04X:((?: [0-9A-F]{2})+)" % addr,
+                          result.stdout)
+        return bytes.fromhex(match.group(1)) if match else b""
+    check("HALT=HALT_PC" in result.stdout, "sleep deadline harness halted")
+    check(dump(0x600) == b"\x01", "deferred deadline remains armed")
+    check(dump(arm) == b"\x00", "next tick disarms the deadline")
+    shadow = dump(sym["K_WAIT_SHD"])
+    check(len(shadow) == 48 and shadow[5] == shadow[7] == 0,
+          "next tick wakes both timed pollers")
+    check(dump(sym["RUNQ_TAIL"]) == b"\x02", "both pollers queued")
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sweep-step", type=int, default=29)
@@ -314,6 +368,11 @@ def main():
         if d:
             check(s[0]["tail"] == 0 and s[0]["wake_count"] == 0 and d["shd"][5] == 0x40,
                   "guard-held: SCH_WAKEUP must defer entirely while K_WALKING=1")
+
+        # A2-3225: a timer IRQ arriving during a scheduler bitmap walk
+        # must leave the deadline armed, so the next tick wakes all pollers.
+        # Both crtblank's frame wait and inetd's socket retry use SLP_CHAN.
+        check_sleep_deadline(R, sym, check)
 
         # 4. threshold 23: bitmap walk wakes all 23 on-chan sleepers
         cells23 = {p: 0x40 for p in range(1, 24)}
