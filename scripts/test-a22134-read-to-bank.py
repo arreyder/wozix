@@ -108,10 +108,7 @@ print('  base %.2f c/B, head %.2f c/B (saved %.2f c/B); pp cold base %d head %d;
     cb, ch, cb - ch, bp['cycles'], hp['cycles'], bz['cycles'], hz['cycles']))
 check(all(r['done'] for r in (bz, bp, hz, hp, hp2, hw, bw)), 'all probe runs finished')
 check(ch < cb, 'head cold load cheaper per byte (%.2f < %.2f)' % (ch, cb))
-# A2-2932: pz (1,356 B) is two chunks either way; one cold sample is
-# phase-locked to the tick, so it may cost up to 2 % more than base
-check(hp['cycles'] < bp['cycles'] and hz['cycles'] <= bz['cycles'] * 1.02,
-      'head cold spawn cheaper (pp; pz within 2 %%: %+.2f %%)' % (100.0 * (hz['cycles'] - bz['cycles']) / bz['cycles']))
+check(hp['cycles'] < bp['cycles'] and hz['cycles'] <= bz['cycles'], 'head cold spawn cheaper (pp and pz)')
 
 print('== 2. head load-path invariants (pp, %d B) ==' % big)
 z = boot(hcard, ':')
