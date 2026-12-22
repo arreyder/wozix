@@ -935,39 +935,52 @@ class RealTnfsdTests(unittest.TestCase):
         (root / "ZERO.DAT").write_bytes(b"\x00\x01\xfe\xff")
         cls.root = root
         cls.log_path = Path(cls.tmpdir.name) / "tnfsd.log"
-        cls.log_file = cls.log_path.open("wb")
-        cls.port = _free_udp_port()
-        # Writable loopback temp root (no -r): read tests stay read-only by
-        # operation, while write/append/exclusive tests exercise real WRITE.
-        cls.proc = subprocess.Popen(
-            [tnfsd, "-b", "127.0.0.1", "-p", str(cls.port), str(root)],
-            stdout=cls.log_file, stderr=subprocess.STDOUT,
-            cwd=str(ROOT))
-        # Wait until the server answers a mount probe.
+        # _free_udp_port() is a TOCTOU probe: it binds port 0, reads the
+        # assigned port and closes the socket, so under parallel CI load
+        # another process can claim that port before tnfsd binds it
+        # ("Can't bind port N", tnfsd exits at once). Retry with a fresh
+        # port when the server exits during startup instead of failing
+        # the whole class on the lost race; a genuinely broken tnfsd
+        # still hard-fails after the last attempt, with its log.
         ready = False
-        deadline = time.monotonic() + 5.0
         last_err = None
-        while time.monotonic() < deadline:
-            if cls.proc.poll() is not None:
+        log = "<no log>"
+        for _attempt in range(5):
+            cls.log_file = cls.log_path.open("wb")
+            cls.port = _free_udp_port()
+            # Writable loopback temp root (no -r): read tests stay
+            # read-only by operation, while write/append/exclusive tests
+            # exercise real WRITE.
+            cls.proc = subprocess.Popen(
+                [tnfsd, "-b", "127.0.0.1", "-p", str(cls.port), str(root)],
+                stdout=cls.log_file, stderr=subprocess.STDOUT,
+                cwd=str(ROOT))
+            # Wait until the server answers a mount probe.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if cls.proc.poll() is not None:
+                    break
+                c = t.TnfsOracleClient("127.0.0.1", cls.port, timeout=0.1,
+                                       retries=0)
+                try:
+                    c.mount()
+                    c.umount()
+                    ready = True
+                    break
+                except Exception as exc:  # noqa: BLE001 - probe retry
+                    last_err = exc
+                    time.sleep(0.05)
+                finally:
+                    c.close()
+            if ready:
                 break
-            c = t.TnfsOracleClient("127.0.0.1", cls.port, timeout=0.1,
-                                   retries=0)
-            try:
-                c.mount()
-                c.umount()
-                ready = True
-                break
-            except Exception as exc:  # noqa: BLE001 - probe retry
-                last_err = exc
-                time.sleep(0.05)
-            finally:
-                c.close()
-        if not ready:
             cls._stop_proc()
             try:
-                log = cls.log_path.read_text(encoding="utf-8", errors="replace")
+                log = cls.log_path.read_text(encoding="utf-8",
+                                             errors="replace")
             except OSError:
                 log = "<no log>"
+        if not ready:
             cls.tmpdir.cleanup()
             raise AssertionError(
                 "tnfsd did not become ready on 127.0.0.1:%d: %s\n%s" %
