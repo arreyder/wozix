@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# a2-host-only: yes
 """A2-2977 deterministic HOST tests for the 0/1/2/4-user concurrency harness.
 
 Covers:
@@ -8,15 +9,22 @@ Covers:
   boot-inclusive vs interval CPU separation);
 * external host monotonic prompt-to-prompt parser math and malformed/rejected
   input (guest cycle/unknown timing fields, non-monotonic timestamps, misses);
+* trace evidence classes: EMU_TRACE only with validated closed provenance
+  (emulator, card_image_sha256, candidate_sha), TRACE_UNATTESTED/MOCK otherwise;
 * iotop -b row 0 boot-inclusive vs row 1+ interval CPU parsing, cumulative
   SYS_KSTAT snapshot deltas (boot values never leak into interval math), and
   host-process CPU interval records;
 * failure/fairness/cold-warm/JSON/CLI fail-closed edges;
-* bounded live HOST smoke (0/1/4 users x cold/warm, loopback TCP/PTY/HTTP/FS)
-  with repo-local scratch cleanup and zero /tmp scratch;
-* human-doc and host-scripts/trunk host-only wiring hygiene.
+* client-side-only session byte accounting and bounded idle-channel probes
+  (dead/dropped/unsolicited channels FAIL);
+* bounded live HOST smoke (0/1/4 users x warm only; --live cold rejected
+  fail-closed per LIVE-01, loopback TCP/PTY/HTTP/FS) with repo-local
+  scratch cleanup and zero /tmp scratch;
+* EMU_TRACE provenance carried verbatim into report["provenance"] and
+  the human summary (EVID-SHA-01), null for MOCK/TRACE_UNATTESTED/live;
+* human-doc and host-tests.d drop-in hygiene.
 
-Usage: python3 -I -B scripts/test-workstation-concurrency-bench-host.py
+Usage: python3 -I -B scripts/host-tests.d/test-workstation-concurrency-bench-host.py
 """
 import ast
 import copy
@@ -31,12 +39,10 @@ from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "scripts/bench-workstation-concurrency.py"
 DOC = ROOT / "docs/architecture/workstation-tail-latency.md"
-HOST_SCRIPTS = ROOT / "scripts/test-host-scripts.sh"
-TRUNK_CI = ROOT / "scripts/test-trunk-ci.sh"
-TEST_SELF = ROOT / "scripts/test-workstation-concurrency-bench-host.py"
+TEST_SELF = Path(__file__).resolve()
 
 
 def load_tool():
@@ -54,6 +60,18 @@ bench = load_tool()
 def valid_trace():
     # build_mock_trace is a closed, validated trace document.
     return copy.deepcopy(bench.build_mock_trace())
+
+
+def attested_trace():
+    trace = valid_trace()
+    trace["target"] = "mame-apple2ee-workstation"
+    trace["provenance"] = {
+        "schema": bench.PROVENANCE_SCHEMA,
+        "emulator": "MAME 0.285 apple2ee (profile target)",
+        "card_image_sha256": "0123456789abcdef" * 4,
+        "candidate_sha": "abcdef0123" * 4,
+    }
+    return trace
 
 
 def find_run(trace, cache_state, users):
@@ -502,18 +520,103 @@ class MockMatrixTest(unittest.TestCase):
 
 
 class TraceParserTest(unittest.TestCase):
-    def test_valid_trace_scores_as_emu_trace(self):
+    def test_trace_evidence_class_requires_validated_provenance(self):
         with temp_dir() as td:
-            p = Path(td) / "trace.json"
-            p.write_text(json.dumps(valid_trace()))
-            r = bench.run_trace(str(p))
+            td = Path(td)
+            # Mock-generated trace through --trace is MOCK, never EMU_TRACE.
+            mp = td / "mock.json"
+            mp.write_text(json.dumps(valid_trace()))
+            r = bench.run_trace(str(mp))
             self.assertEqual(r["mode"], "trace")
-            self.assertEqual(r["evidence_class"], "EMU_TRACE")
+            self.assertEqual(r["evidence_class"], "MOCK")
             self.assertEqual(r["target"], "mock-deterministic")
+            self.assertIsNone(r["provenance"])
             self.assertTrue(r["pass"])
-            c = run_cli("--trace", str(p), "--json")
+            # Unprovenanced synthetic trace is honestly unattested.
+            syn = valid_trace()
+            syn["target"] = "host-synthetic"
+            sp = td / "synthetic.json"
+            sp.write_text(json.dumps(syn))
+            r = bench.run_trace(str(sp))
+            self.assertEqual(r["evidence_class"], "TRACE_UNATTESTED")
+            self.assertIsNone(r["provenance"])
+            self.assertTrue(r["pass"])
+            c = run_cli("--trace", str(sp), "--json")
             self.assertEqual(c.returncode, 0, c.stderr)
-            self.assertEqual(json.loads(c.stdout)["mode"], "trace")
+            self.assertEqual(json.loads(c.stdout)["evidence_class"],
+                             "TRACE_UNATTESTED")
+            # A fully attested trace is the only path to EMU_TRACE.
+            ap = td / "attested.json"
+            ap.write_text(json.dumps(attested_trace()))
+            r = bench.run_trace(str(ap))
+            self.assertEqual(r["evidence_class"], "EMU_TRACE")
+            self.assertTrue(r["pass"])
+            # EVID-SHA-01 (A2-3427): validated provenance is carried into
+            # the report verbatim so EMU_TRACE reports are tied to the
+            # exact emulator/card/candidate the producer declared.
+            expected_prov = attested_trace()["provenance"]
+            self.assertEqual(r["provenance"], expected_prov)
+            self.assertEqual(r["provenance"]["emulator"],
+                             "MAME 0.285 apple2ee (profile target)")
+            self.assertEqual(r["provenance"]["card_image_sha256"],
+                             "0123456789abcdef" * 4)
+            self.assertEqual(r["provenance"]["candidate_sha"],
+                             "abcdef0123" * 4)
+            summary = bench._human_summary(r)
+            self.assertIn(expected_prov["emulator"], summary)
+            self.assertIn(expected_prov["card_image_sha256"], summary)
+            self.assertIn(expected_prov["candidate_sha"], summary)
+            c = run_cli("--trace", str(ap), "--json")
+            self.assertEqual(c.returncode, 0, c.stderr)
+            cli_r = json.loads(c.stdout)
+            self.assertEqual(cli_r["evidence_class"], "EMU_TRACE")
+            self.assertEqual(cli_r["provenance"], expected_prov)
+            # Human (non-JSON) CLI summary shows provenance too.
+            c = run_cli("--trace", str(ap))
+            self.assertEqual(c.returncode, 0, c.stderr)
+            self.assertIn("provenance[a2-trace-provenance-v1]", c.stdout)
+            self.assertIn(expected_prov["candidate_sha"], c.stdout)
+            # Direct scoring API applies the same classification.
+            self.assertEqual(
+                bench.score_trace_document(valid_trace())["evidence_class"],
+                "MOCK")
+            self.assertEqual(
+                bench.score_trace_document(syn)["evidence_class"],
+                "TRACE_UNATTESTED")
+            self.assertEqual(
+                bench.score_trace_document(attested_trace())["evidence_class"],
+                "EMU_TRACE")
+            with self.assertRaises(bench.BenchError):
+                bench.score_trace_document(syn, mode="trace",
+                                           evidence_class="EMU_TRACE")
+            # Closed provenance schema rejects missing, extra and malformed
+            # fields, and mock targets cannot claim emulator provenance.
+            bad_cases = []
+
+            def add_bad(mutator):
+                t = attested_trace()
+                mutator(t, t["provenance"])
+                bad_cases.append(t)
+
+            add_bad(lambda t, p: p.pop("candidate_sha"))
+            add_bad(lambda t, p: p.__setitem__("extra", 1))
+            add_bad(lambda t, p: p.__setitem__("schema", "wrong"))
+            add_bad(lambda t, p: p.__setitem__("emulator", ""))
+            add_bad(lambda t, p: p.__setitem__("card_image_sha256", "abc"))
+            add_bad(lambda t, p: p.__setitem__("card_image_sha256", "A" * 64))
+            add_bad(lambda t, p: p.__setitem__("candidate_sha", "abc"))
+            add_bad(lambda t, p: p.__setitem__("candidate_sha", "G" * 40))
+            add_bad(lambda t, p: t.__setitem__("target", "mock-deterministic"))
+            add_bad(lambda t, p: t.__setitem__("provenance", []))
+            for idx, bad_doc in enumerate(bad_cases):
+                with self.assertRaises(bench.BenchError, msg="case %d" % idx):
+                    bench.score_trace_document(bad_doc)
+            bp = td / "bad-provenance.json"
+            bp.write_text(json.dumps(bad_cases[0]))
+            c = run_cli("--trace", str(bp), "--json")
+            self.assertEqual(c.returncode, 2)
+            self.assertIn("error:", c.stderr)
+            self.assertNotIn("Traceback", c.stderr)
 
     def test_prompt_to_prompt_external_host_timing_exact(self):
         trace = valid_trace()
@@ -689,6 +792,40 @@ class TraceParserTest(unittest.TestCase):
         self.assertFalse(out["workloads"]["typing"]["fairness"]["fair"])
         self.assertIn(1, out["workloads"]["typing"]["fairness"]["failure_users"])
 
+    def test_submicrosecond_typing_intervals_fairness_from_raw_ns(self):
+        # A valid 400 ns prompt interval rounds to 0.0 s; fairness must use
+        # raw ns percentiles (no ZeroDivisionError, no bypassed ratio).
+        trace = valid_trace()
+        run = find_run(trace, "cold", 2)
+        for user, interval in ((0, 400), (1, 2_000_000_000)):
+            prompts = run["typing"][user]["prompts"]
+            t = prompts[0]["host_monotonic_ns"]
+            prompts[:] = [{"host_monotonic_ns": t, "bytes": 0}]
+            for _ in range(5):
+                t += interval
+                prompts.append({"host_monotonic_ns": t, "bytes": 100})
+        out = bench.parse_run(run)
+        fair = out["workloads"]["typing"]["fairness"]
+        self.assertEqual(out["workloads"]["typing"]["per_user"]["0"]["p99_s"],
+                         0.0)
+        self.assertEqual(fair["max_min_p50_ratio"], 5000000.0)
+        self.assertEqual(fair["max_min_p99_ratio"], 5000000.0)
+        self.assertIs(fair["fair"], False)
+        self.assertIn("p99 spread", " ".join(fair["reasons"]))
+        self.assertIsNotNone(fair["latency_jain_index"])
+        # Equal sub-microsecond intervals stay fair with ratio 1.0.
+        for user in (0, 1):
+            prompts = run["typing"][user]["prompts"]
+            t = prompts[0]["host_monotonic_ns"]
+            prompts[:] = [{"host_monotonic_ns": t, "bytes": 0}]
+            for _ in range(5):
+                t += 400
+                prompts.append({"host_monotonic_ns": t, "bytes": 100})
+        fair = bench.parse_run(run)["workloads"]["typing"]["fairness"]
+        self.assertIs(fair["fair"], True)
+        self.assertEqual(fair["max_min_p99_ratio"], 1.0)
+        self.assertEqual(fair["latency_jain_index"], 1.0)
+
     def test_cold_warm_matrix_validation(self):
         trace = valid_trace()
         # duplicate combo
@@ -826,26 +963,134 @@ class TraceParserTest(unittest.TestCase):
 
 
 class LiveHostTest(unittest.TestCase):
-    def test_live_zero_and_one_user_cold_warm(self):
+    def test_session_byte_accounting_counts_client_side_only(self):
+        expected_initial = len(b"msh$ ")
+        expected_op = len(b"echo hi\n") + len(b"OK\r\nmsh$ ")
+        for cls in (bench._TelnetSession, bench._PtySession):
+            sess = cls(delay_s=0.0)
+            try:
+                self.assertEqual(sess.bytes_total, expected_initial)
+                base = sess.bytes_total
+                sess.send_line(b"echo hi")
+                sess.read_until_prompt()
+                # Server echo writes are not counted again: exactly one TX +
+                # one RX per operation, never double-counted reply bytes.
+                self.assertEqual(sess.bytes_total - base, expected_op)
+            finally:
+                sess.close()
+
+    def test_idle_probe_positive_dead_and_unsolicited(self):
+        probe_bytes = (len(bench.IDLE_PROBE_LINE) + 1 +
+                       len(b"OK\r\nmsh$ "))
+        tel = bench._TelnetSession(delay_s=0.0)
+        try:
+            pr = tel.probe_idle(timeout_s=1.0)
+            self.assertTrue(pr["ok"], pr["detail"])
+            self.assertEqual(pr["bytes"], probe_bytes)
+            self.assertEqual(pr["failures"], 0)
+            # Unsolicited data on an idle channel is counted and fails.
+            tel._srv.sendall(b"junk")
+            bench.time.sleep(0.05)
+            pr = tel.probe_idle(timeout_s=1.0)
+            self.assertFalse(pr["ok"])
+            self.assertGreater(pr["unsolicited_bytes"], 0)
+            self.assertEqual(pr["failures"], 1)
+        finally:
+            tel.close()
+        pty = bench._PtySession(delay_s=0.0)
+        try:
+            pr = pty.probe_idle(timeout_s=1.0)
+            self.assertTrue(pr["ok"], pr["detail"])
+            self.assertEqual(pr["bytes"], probe_bytes)
+            self.assertEqual(pr["failures"], 0)
+        finally:
+            pty.close()
+        # Killed sessions must fail closed.
+        for cls in (bench._TelnetSession, bench._PtySession):
+            dead = cls(delay_s=0.0)
+            dead.close()
+            pr = dead.probe_idle(timeout_s=0.5)
+            self.assertFalse(pr["ok"])
+            self.assertGreaterEqual(pr["failures"], 1)
+
+    def test_live_killed_idle_channels_fail_report(self):
+        orig_telnet = bench._TelnetSession.probe_idle
+
+        def killed_telnet(self, *args, **kwargs):
+            self.close()
+            return orig_telnet(self, *args, **kwargs)
+
+        with mock.patch.object(bench._TelnetSession, "probe_idle",
+                               killed_telnet):
+            r = bench.run_live(users_list=(0,), cache_states=("warm",),
+                               ops_per_user=1, http_ops=1, fs_ops=1)
+        self.assertFalse(r["pass"])
+        run = r["runs"][0]
+        self.assertEqual(run["workloads"]["idle_telnet"]["failures"], 1)
+        self.assertFalse(run["workloads"]["idle_telnet"]["pass"])
+        self.assertIn("idle_telnet: 1 failure(s)",
+                      " ".join(run["failure_reasons"]))
+
+        orig_pty = bench._PtySession.probe_idle
+
+        def killed_pty(self, *args, **kwargs):
+            self.close()
+            return orig_pty(self, *args, **kwargs)
+
+        with mock.patch.object(bench._PtySession, "probe_idle", killed_pty):
+            r = bench.run_live(users_list=(0,), cache_states=("warm",),
+                               ops_per_user=1, http_ops=1, fs_ops=1)
+        self.assertFalse(r["pass"])
+        run = r["runs"][0]
+        self.assertEqual(run["workloads"]["idle_serial"]["failures"], 1)
+        self.assertFalse(run["workloads"]["idle_serial"]["pass"])
+        self.assertIn("idle_serial: 1 failure(s)",
+                      " ".join(run["failure_reasons"]))
+
+    def test_live_cold_cache_state_rejected(self):
+        # LIVE-01 (A2-3427): --live fixture is written immediately before
+        # traversal (page-cache hot) and typing/HTTP have no cold/warm
+        # distinction, so "cold" must fail closed, never be labelled.
+        for states in (("cold",), ("cold", "warm")):
+            with self.assertRaises(bench.BenchError) as cm:
+                bench.run_live(users_list=(0,), cache_states=states,
+                               ops_per_user=1, http_ops=1, fs_ops=1)
+            self.assertIn("cold", str(cm.exception))
+            self.assertIn("not controlled", str(cm.exception))
+        c = run_cli("--live", "--users", "0", "--cache-states", "cold",
+                    "--live-http-ops", "1", "--live-fs-ops", "1", "--json",
+                    timeout=30)
+        self.assertEqual(c.returncode, 2)
+        self.assertIn("error:", c.stderr)
+        self.assertIn("cold", c.stderr)
+        self.assertNotIn("Traceback", c.stderr)
+        self.assertFalse(bench.SCRATCH_PARENT.exists() and
+                         any(bench.SCRATCH_PARENT.iterdir()))
+
+    def test_live_zero_and_one_user_warm(self):
         tmp_before = {p.name for p in Path("/tmp").iterdir()
                       if p.name.startswith("a2-2977")}
-        r = bench.run_live(users_list=(0, 1), cache_states=("cold", "warm"),
+        r = bench.run_live(users_list=(0, 1), cache_states=("warm",),
                            ops_per_user=2, http_ops=2, fs_ops=1)
         self.assertEqual(r["schema"], bench.SCHEMA)
         self.assertEqual(r["mode"], "live")
         self.assertEqual(r["evidence_class"], "HOST_LIVE")
         self.assertEqual(r["users"], [0, 1])
-        self.assertEqual(r["cache_states"], ["cold", "warm"])
-        self.assertEqual(len(r["runs"]), 4)
+        self.assertEqual(r["cache_states"], ["warm"])
+        self.assertEqual(len(r["runs"]), 2)
         self.assertEqual(r["failure_count"], 0)
         self.assertTrue(r["pass"], r["failures"])
-        self.assertEqual(set(r["by_cache_state"]), {"cold", "warm"})
+        self.assertIsNone(r["provenance"])
+        self.assertEqual(set(r["by_cache_state"]), {"warm"})
         for run in r["runs"]:
-            self.assertIn(run["cache_state"], ("cold", "warm"))
+            self.assertEqual(run["cache_state"], "warm")
             self.assertIn(run["users"], (0, 1))
             wl = run["workloads"]
+            probe_bytes = (len(bench.IDLE_PROBE_LINE) + 1 +
+                           len(b"OK\r\nmsh$ "))
             for name in ("idle_telnet", "idle_serial"):
-                self.assertEqual(wl[name]["bytes"], 0)
+                self.assertEqual(wl[name]["bytes"], probe_bytes)
+                self.assertGreater(wl[name]["bytes_s"], 0)
                 self.assertEqual(wl[name]["failures"], 0)
                 self.assertTrue(wl[name]["pass"])
                 self.assertGreater(wl[name]["window_s"], 0)
@@ -866,6 +1111,11 @@ class LiveHostTest(unittest.TestCase):
             else:
                 self.assertEqual(wl["typing"]["n"], 2)
                 self.assertEqual(wl["typing"]["per_user"]["0"]["n"], 2)
+                expected_bytes = 2 * (len(b"echo tick-0-0\n") +
+                                      len(b"OK\r\nmsh$ "))
+                self.assertEqual(wl["typing"]["per_user"]["0"]["bytes"],
+                                 expected_bytes)
+                self.assertEqual(wl["typing"]["bytes"], expected_bytes)
                 self.assertGreater(wl["typing"]["p99_s"], 0)
                 self.assertTrue(wl["typing"]["fairness"]["applicable"])
                 self.assertTrue(wl["typing"]["fairness"]["fair"])
@@ -895,13 +1145,18 @@ class LiveHostTest(unittest.TestCase):
         t = run["workloads"]["typing"]
         self.assertEqual(t["n"], 4)
         self.assertEqual(set(t["per_user"]), {"0", "1", "2", "3"})
+        expected_bytes = len(b"echo tick-0-0\n") + len(b"OK\r\nmsh$ ")
+        for uid in range(4):
+            self.assertEqual(t["per_user"][str(uid)]["bytes"],
+                             expected_bytes)
+        self.assertEqual(t["bytes"], 4 * expected_bytes)
         self.assertEqual(run["topology"]["typing_transports"],
                          {"telnet": 1, "serial": 1, "local_vc": 2})
         self.assertFalse(bench.SCRATCH_PARENT.exists() and
                          any(bench.SCRATCH_PARENT.iterdir()))
 
     def test_live_cli_zero_users_and_cleanup(self):
-        c = run_cli("--live", "--users", "0", "--cache-states", "cold",
+        c = run_cli("--live", "--users", "0", "--cache-states", "warm",
                     "--live-http-ops", "1", "--live-fs-ops", "1", "--json",
                     timeout=30)
         self.assertEqual(c.returncode, 0, c.stderr)
@@ -918,22 +1173,27 @@ class LiveHostTest(unittest.TestCase):
 
 class WiringAndHygieneTest(unittest.TestCase):
     def test_wiring_doc_and_ast_hygiene(self):
-        host = HOST_SCRIPTS.read_text()
-        trunk = TRUNK_CI.read_text()
         doc = DOC.read_text()
-        self.assertIn(
-            'python3 -I -B "$REPO_ROOT/scripts/test-workstation-concurrency-bench-host.py"',
-            host)
-        self.assertIn(
-            "python3 -I -B scripts/test-workstation-concurrency-bench-host.py",
-            trunk)
-        self.assertIn("A2-2977", trunk)
+        self.assertEqual(ROOT, Path(__file__).resolve().parents[2])
+        self.assertEqual(TEST_SELF, Path(__file__).resolve())
+        self.assertEqual(TEST_SELF.parent, ROOT / "scripts" / "host-tests.d")
+        top = TEST_SELF.read_text().splitlines()[:10]
+        self.assertIn("# a2-host-only: yes", top)
+        self.assertTrue(os.access(TEST_SELF, os.R_OK))
         self.assertIn("A2-2977", doc)
         self.assertIn("bench-workstation-concurrency.py", doc)
+        self.assertIn(
+            "scripts/host-tests.d/test-workstation-concurrency-bench-host.py",
+            doc)
         self.assertIn("0/1/2/4", doc)
+        self.assertIn("PROVENANCE", doc.upper())
         for token in ("cold", "warm", "boot_inclusive", "interval",
                       "fairness", "host_monotonic"):
             self.assertIn(token, doc)
+        # EVID-01 (A2-3429): --live is warm-only (cold rejected
+        # fail-closed); no doc claim may resurrect live cold runs.
+        self.assertNotIn("bounded live 0/1/4-user cold/warm", doc)
+        self.assertIn("bounded live 0/1/4-user warm-only", doc)
         source = TOOL.read_text()
         compile(source, str(TOOL), "exec")
         tree = ast.parse(source)

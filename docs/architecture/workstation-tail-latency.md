@@ -53,7 +53,7 @@ deterministic nearest-rank p50/p95/p99 + throughput output
 for percentile/matrix/soak accounting and scoring CLI fail-closed edges.
 A2-2977 adds a separate host-driven 0/1/2/4-user concurrency & tail-latency
 harness (`scripts/bench-workstation-concurrency.py`, suite
-`scripts/test-workstation-concurrency-bench-host.py`) that exercises idle
+`scripts/host-tests.d/test-workstation-concurrency-bench-host.py`) that exercises idle
 telnet/serial, concurrent typing with external host monotonic
 prompt-to-prompt timings, HTTP, and FS traversal under explicit cold/warm
 cache-state separation, with strictly separated boot-inclusive vs interval
@@ -597,23 +597,56 @@ three modes:
   guest cycle fields or non-monotonic/duplicate prompt timestamps are
   rejected fail-closed. CPU data is one of `iotop` (raw `iotop -b` rows),
   `snapshots` (cumulative SYS_KSTAT samples), or `host_process_cpu`.
-- `--live`: bounded real HOST driver for the selected users/cache states:
+  Evidence is labelled honestly: `EMU_TRACE` is emitted only when the
+  closed top-level `provenance` object validates schema
+  `a2-trace-provenance-v1` with non-empty `emulator`, 64-lowercase-hex
+  `card_image_sha256`, and 40-lowercase-hex `candidate_sha`; an
+  unprovenanced synthetic trace is `TRACE_UNATTESTED`, and a
+  `mock-deterministic` target is `MOCK` (and cannot claim emulator
+  provenance); malformed/extra provenance fails closed with exit 2.
+  The validated provenance object is emitted verbatim as the report's
+  top-level `provenance` field (null for `MOCK`/`TRACE_UNATTESTED`/
+  `HOST_LIVE` reports) and shown in the human summary, so an `EMU_TRACE`
+  report is tied to the exact emulator, card image and candidate its
+  producer declared. Those fields are self-declared by the trace
+  producer: validation is shape/format only and is not checked against
+  a card file or git.
+- `--live`: bounded real HOST driver for the selected users, **warm
+  cache state only**: requesting `cold` fails closed (exit 2). A live
+  "cold" run cannot be made honest by labelling: the FS fixture is
+  written immediately before it is traversed, so its files are already
+  in the host page cache, and the typing/HTTP workloads have no
+  cold/warm distinction at all. No eviction is attempted (an
+  `fsync` + `posix_fadvise(DONTNEED)` eviction would cover only
+  regular-file page cache on non-tmpfs filesystems, not tmpfs pages
+  or dentry/inode caches). Use `--mock`/`--trace` for producer-labelled
+  cold/warm separation. The driver runs:
   loopback telnet TCP + PTY serial/local-VC prompt sessions, loopback HTTP
   GETs, and a repo-local FS fixture under
   `build/bench-workstation-concurrency/` (never `/tmp`), cleaned on exit.
   Host prompt-to-prompt latencies use `time.monotonic_ns()` externally.
+  After the load window, both idle channels get a bounded round-trip
+  liveness probe; timeout, EOF, OSError, killed/dropped sessions, and any
+  unsolicited bytes count failures and fail the run. Session bytes are
+  counted on the client side only (`send_line` TX + `read_until_prompt`
+  RX); server echo writes and `_write_raw` are never counted again, so
+  typing bytes/s and bytes_jain_index have no double counting.
 
-Report schema `a2-workstation-concurrency-bench-v1` records, per
-`(cache_state, users)` run, topology (one idle telnet channel, one idle
-serial channel, active typing transports) and five workloads:
-`idle_telnet`, `idle_serial`, `typing`, `http`, `fs`. Every workload reports
-window/bytes/bytes_s/failures/pass; HTTP/FS add nearest-rank p50/p95/p99/
-max/mean seconds, ops/s and (FS) entries/s; typing reports per-user
-p50/p95/p99/max/mean, bytes/s, failures and a `fairness` object
-(`max_min_p50_ratio`, `max_min_p99_ratio`, Jain latency/sample indices,
-failure users, and a `fair` verdict with `limit_ratio` 4.0). Users=0 has no
-typing sessions (`fairness.applicable=false`) but still measures idle
-telnet/serial, HTTP and FS.
+Report schema `a2-workstation-concurrency-bench-v1` records top-level
+`provenance` (validated `a2-trace-provenance-v1` object for `EMU_TRACE`
+reports, null otherwise) and `evidence_class` (`MOCK` for mock/built-in mock trace, `TRACE_UNATTESTED`
+for unprovenanced `--trace`, `EMU_TRACE` only for provenance-validated
+`--trace`, `HOST_LIVE` for `--live`), and per `(cache_state, users)` run,
+topology (one idle telnet channel, one idle serial channel, active typing
+transports) and five workloads: `idle_telnet`, `idle_serial`, `typing`,
+`http`, `fs`. Every workload reports window/bytes/bytes_s/failures/pass;
+HTTP/FS add nearest-rank p50/p95/p99/max/mean seconds, ops/s and (FS)
+entries/s; typing reports per-user p50/p95/p99/max/mean, bytes/s, failures
+and a `fairness` object (`max_min_p50_ratio`, `max_min_p99_ratio`, Jain
+latency/sample indices, failure users, and a `fair` verdict with
+`limit_ratio` 4.0). Users=0 has no typing sessions
+(`fairness.applicable=false`) but still measures idle telnet/serial, HTTP
+and FS.
 
 CPU counters are kept strictly distinct in every run:
 `cpu.boot_inclusive` (`scope="boot_inclusive"`,
@@ -627,14 +660,20 @@ snapshot last-minus-first deltas (plus host process CPU interval deltas in
 per-state summaries. CLI exits `0` PASS, `1` valid measurement with
 failures/fairness regressions, `2` usage/malformed/incomplete trace error.
 
-`scripts/test-workstation-concurrency-bench-host.py` wires deterministic
-host tests for nearest-rank percentiles, strict JSON/duplicate/NaN/depth/
-size rejection, the full mock matrix, exact external host prompt timing,
-`iotop` boot-row vs interval-row parsing, snapshot delta separation,
-failure/fairness/CLI fail-closed edges, cold/warm matrix validation, a
-bounded live 0/1/4-user cold/warm smoke (repo-local scratch cleanup, zero
-`/tmp` scratch), and docs/wiring/AST hygiene. It is wired into
-`scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
+`scripts/host-tests.d/test-workstation-concurrency-bench-host.py` is a
+standalone host-only drop-in (`# a2-host-only: yes`) auto-discovered by
+`scripts/run-host-dropins.sh`; it does not edit `scripts/test-host-scripts.sh`
+or `scripts/test-trunk-ci.sh`. It covers nearest-rank percentiles, strict
+JSON/duplicate/NaN/depth/size rejection, the full mock matrix, exact
+external host prompt timing, evidence-class/provenance validation for
+`EMU_TRACE` vs `TRACE_UNATTESTED`/`MOCK`, `iotop` boot-row vs interval-row
+parsing, snapshot delta separation, failure/fairness/CLI fail-closed edges,
+cold/warm matrix validation, client-side-only session byte accounting,
+bounded idle-channel liveness probes with dead/unsolicited negative
+controls, a bounded live 0/1/4-user warm smoke plus fail-closed
+rejection of `--live` cold (repo-local scratch
+cleanup, zero `/tmp` scratch), exact `EMU_TRACE` provenance values in
+the JSON report and human summary, and docs/hygiene/AST checks.
 
 ## Proven / Tested / Trusted / Out of Scope
 
@@ -687,9 +726,12 @@ bounded live 0/1/4-user cold/warm smoke (repo-local scratch cleanup, zero
   typing with external host monotonic prompt-to-prompt p50/p95/p99 per
   user, HTTP, FS traversal, bytes/s, failure counts, fairness, explicit
   cold/warm separation, and strictly separated boot-inclusive vs interval
-  CPU counters; deterministic `--mock`, closed `--trace` parser, and
-  bounded `--live` loopback TCP/PTY/HTTP/repo-FS host driver, wired into
-  `scripts/test-host-scripts.sh` and `scripts/test-trunk-ci.sh --host-only`.
+  CPU counters; deterministic `--mock`, closed `--trace` parser with
+  validated provenance-gated `EMU_TRACE` (else `TRACE_UNATTESTED`/`MOCK`),
+  and bounded `--live` loopback TCP/PTY/HTTP/repo-FS host driver with
+  post-load idle-channel liveness probes and client-side-only byte
+  accounting; host-only drop-in suite under `scripts/host-tests.d/`
+  auto-discovered via `scripts/run-host-dropins.sh`.
 - **Tested:** scenario/contract/sample validation failures (schema,
   ordering, derived bound mismatch, tolerance >25%, duplicate names,
   missing coverage/users/fields/sequences, boolean rejection), canonical
@@ -738,10 +780,15 @@ bounded live 0/1/4-user cold/warm smoke (repo-local scratch cleanup, zero
   os-dogfood latency-verdict overflow FAIL, and wiring/doc/AST hygiene.
   A2-2977 tests cover exact mock matrix/cold-warm separation, external host
   prompt-to-prompt derivation and rejection of guest/malformed clocks,
+  provenance-gated evidence classes (attested `EMU_TRACE`, synthetic
+  `TRACE_UNATTESTED`, mock `MOCK`, malformed provenance exit 2),
   `iotop` boot-row vs interval-row and cumulative snapshot boot-vs-interval
-  CPU separation, failure/fairness/bytes-s accounting, JSON/CLI fail-closed
-  edges, bounded live 0/1/4-user cold/warm loopback/PTY/HTTP/FS runs with
-  repo-local scratch cleanup, and host-scripts/trunk/doc/AST hygiene.
+  CPU separation, failure/fairness/bytes-s accounting, exact client-side
+  session byte totals, bounded idle-channel probes (positive, unsolicited
+  bytes, killed telnet/PTY negative controls failing the run), JSON/CLI
+  fail-closed edges, bounded live 0/1/4-user warm-only loopback/PTY/HTTP/FS
+  runs, plus fail-closed rejection of --live cold, with repo-local
+  scratch cleanup, and drop-in/doc/AST hygiene.
 - **Trusted:** the 60 Hz model is an intentional abstraction of Wozix
   scheduling and HTTP/FS service, not a cycle-exact guest simulator; the
   shipped baseline metrics are model outputs, not MAME/EMU/PHYSICAL
@@ -758,12 +805,15 @@ bounded live 0/1/4-user cold/warm smoke (repo-local scratch cleanup, zero
   deterministic mock fixture, not guest/MAME timing. A2-2977 `--mock` is a
   synthetic deterministic fixture; `--trace` only proves its closed input
   schema/parser/scoring and fail-closed rules, and no external EMU trace was
-  captured by the HOST task; `--live` measures host loopback TCP/PTY/HTTP/FS
+  captured by the HOST task; `EMU_TRACE` is emitted only when the unattested
+  document supplies the full closed provenance schema (`emulator`,
+  `card_image_sha256`, `candidate_sha`), while unprovenanced input stays
+  `TRACE_UNATTESTED`/`MOCK`; `--live` measures host loopback TCP/PTY/HTTP/FS
   and host process CPU, not Apple II guest timing or guest CPU. Prompt
   locations are external host monotonic prompt boundaries, not guest cycle
-  counts; a real EMU/MAME adapter must supply `host_monotonic_ns` and real
-  `iotop`/KSTAT snapshots. The harness does not modify A2-2179/A2-2195/A2-2193
-  contracts or ratchets.
+  counts; a real EMU/MAME adapter must supply `host_monotonic_ns`, real
+  `iotop`/KSTAT snapshots, and matching provenance. The harness does not
+  modify A2-2179/A2-2195/A2-2193 contracts or ratchets.
 - **Out of Scope:** booting MAME or ROCK in this HOST task; physical
   hardware/serial/network measurements; guest/kernel/ABI changes or
   builds; changing A2-2179's `scripts/os-dogfood-score.py` or

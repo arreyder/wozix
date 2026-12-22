@@ -19,10 +19,14 @@ Modes
     (``host_monotonic_ns``) supplied by the orchestrator; guest cycle counts
     or guest-reported latency are not accepted as prompt timings.  CPU data
     is either an ``iotop -b`` transcript, cumulative SYS_KSTAT snapshots, or
-    a host-process CPU interval record.
+    a host-process CPU interval record.  Validated trace provenance
+    (``a2-trace-provenance-v1``) is emitted as ``report["provenance"]``
+    (null otherwise); those fields are self-declared by the trace
+    producer and are not checked against a card file or git.
 
 ``--live``
-    Bounded real HOST driver (0/1/2/4 users x cold/warm, loopback telnet TCP,
+    Bounded real HOST driver (0/1/2/4 users x warm only — ``cold`` is
+    rejected fail-closed, see ``run_live`` LIVE-01; loopback telnet TCP,
     PTY serial/local consoles, loopback HTTP, and a repo-local filesystem
     fixture).  Prompt-to-prompt timings are measured by the external host
     with ``time.monotonic_ns()``.  CPU has a separate boot-inclusive
@@ -72,6 +76,7 @@ from pathlib import Path
 
 SCHEMA = "a2-workstation-concurrency-bench-v1"
 TRACE_SCHEMA = "a2-workstation-concurrency-trace-v1"
+PROVENANCE_SCHEMA = "a2-trace-provenance-v1"
 USERS = (0, 1, 2, 4)
 CACHE_STATES = ("cold", "warm")
 WORKLOADS = ("idle_telnet", "idle_serial", "typing", "http", "fs")
@@ -85,6 +90,8 @@ MAX_SEQ_INT = (1 << 63) - 1
 ROOT = Path(__file__).resolve().parent.parent
 SCRATCH_PARENT = ROOT / "build" / "bench-workstation-concurrency"
 LIVE_DELAY_S = 0.002
+IDLE_PROBE_LINE = b"idle-probe"
+IDLE_PROBE_TIMEOUT_S = 2.0
 
 # CLI option bounds for --live (fail closed on unreasonable requests).
 LIVE_MAX_OPS = 50
@@ -820,6 +827,7 @@ def _parse_typing(raw, users):
         raise BenchError("typing missing user(s): %s" % missing)
 
     per_user = {}
+    per_user_ns = {}
     all_durations = []
     all_bytes = 0
     total_failures = 0
@@ -840,6 +848,11 @@ def _parse_typing(raw, users):
         nbytes = sum(p["bytes"] for p in prompts)
         window_ns = end - start
         stats = _stats_from_ns(durations)
+        ordered = sorted(durations)
+        per_user_ns[str(user)] = {
+            "p50_ns": _percentile_rank(ordered, 50),
+            "p99_ns": _percentile_rank(ordered, 99),
+        }
         user_out = {
             "transport": sess["transport"],
             "failures": sess["failures"],
@@ -879,16 +892,18 @@ def _parse_typing(raw, users):
         if st["failures"] > 0 or st["n"] < 1 or not st["pass"])
     p50s = {str(u): per_user[str(u)]["p50_s"] for u in range(users)}
     p99s = {str(u): per_user[str(u)]["p99_s"] for u in range(users)}
-    p50_vals = [float(p50s[str(u)]) for u in range(users)]
-    p99_vals = [float(p99s[str(u)]) for u in range(users)]
-    max_min_p50 = round(max(p50_vals) / min(p50_vals), 6) \
-        if min(p50_vals) > 0 else None
-    max_min_p99 = round(max(p99_vals) / min(p99_vals), 6) \
-        if min(p99_vals) > 0 else None
+    # Fairness ratios and the latency Jain index use raw integer-ns
+    # percentiles (each >= 1, enforced by _stats_from_ns), never the
+    # microsecond-rounded *_s values: a sub-500 ns interval rounds to
+    # 0.0 s and would silently bypass the ratio check or divide by zero.
+    p50_ns_vals = [per_user_ns[str(u)]["p50_ns"] for u in range(users)]
+    p99_ns_vals = [per_user_ns[str(u)]["p99_ns"] for u in range(users)]
+    max_min_p50 = round(max(p50_ns_vals) / min(p50_ns_vals), 6)
+    max_min_p99 = round(max(p99_ns_vals) / min(p99_ns_vals), 6)
     sample_counts = {str(u): per_user[str(u)]["n"] for u in range(users)}
     bytes_counts = {str(u): per_user[str(u)]["bytes"] for u in range(users)}
     sample_jain = _jain_index([per_user[str(u)]["n"] for u in range(users)])
-    latency_jain = _jain_index([1.0 / p99_vals[u] for u in range(users)])
+    latency_jain = _jain_index([1.0 / v for v in p99_ns_vals])
     bytes_jain = _jain_index([bytes_counts[str(u)] for u in range(users)])
     fairness_reasons = []
     if failure_users:
@@ -1061,11 +1076,42 @@ def _normalize_selection(users_list, cache_states):
     return tuple(users), tuple(states)
 
 
+def _validate_trace_provenance(raw):
+    """Validate closed trace provenance required for EMU_TRACE evidence.
+
+    The fields are self-declared by the trace producer; validation here is
+    shape/format only and is NOT checked against a card file or git.
+    """
+    what = "trace.provenance"
+    _check_keys(raw,
+                ("schema", "emulator", "card_image_sha256",
+                 "candidate_sha"), (), what)
+    if raw["schema"] != PROVENANCE_SCHEMA:
+        raise BenchError("%s.schema must be %s, got %r" %
+                         (what, PROVENANCE_SCHEMA, raw["schema"]))
+    emulator = _req_str(raw["emulator"], "%s.emulator" % what)
+    card_sha = _req_str(raw["card_image_sha256"],
+                        "%s.card_image_sha256" % what)
+    if not re.fullmatch(r"[0-9a-f]{64}", card_sha):
+        raise BenchError("%s.card_image_sha256 must be 64 lowercase hex" %
+                         what)
+    candidate_sha = _req_str(raw["candidate_sha"],
+                             "%s.candidate_sha" % what)
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate_sha):
+        raise BenchError("%s.candidate_sha must be 40 lowercase hex" % what)
+    return {
+        "schema": PROVENANCE_SCHEMA,
+        "emulator": emulator,
+        "card_image_sha256": card_sha,
+        "candidate_sha": candidate_sha,
+    }
+
+
 def score_trace_document(doc, users_list=USERS, cache_states=CACHE_STATES,
                          mode="trace", evidence_class=None,
                          target_override=None):
     users_sel, states_sel = _normalize_selection(users_list, cache_states)
-    _check_keys(doc, ("schema", "runs"), ("target",), "trace")
+    _check_keys(doc, ("schema", "runs"), ("target", "provenance"), "trace")
     if doc["schema"] != TRACE_SCHEMA:
         raise BenchError("trace schema must be %s, got %r" %
                          (TRACE_SCHEMA, doc["schema"]))
@@ -1073,6 +1119,12 @@ def score_trace_document(doc, users_list=USERS, cache_states=CACHE_STATES,
     if target is None:
         target = doc.get("target", "unspecified")
         _req_str(target, "trace.target")
+    provenance = None
+    if "provenance" in doc:
+        provenance = _validate_trace_provenance(doc["provenance"])
+        if doc.get("target") == "mock-deterministic":
+            raise BenchError("mock-deterministic trace cannot carry emulator "
+                             "provenance")
     runs_raw = _req_list(doc["runs"], "trace.runs")
     expected = {(s, u) for s in states_sel for u in users_sel}
     seen = set()
@@ -1105,12 +1157,25 @@ def score_trace_document(doc, users_list=USERS, cache_states=CACHE_STATES,
                                      expected_cache_state=raw_run["cache_state"],
                                      expected_users=raw_run["users"]))
     if evidence_class is None:
-        evidence_class = "EMU_TRACE" if mode == "trace" else \
-            ("MOCK" if mode == "mock" else "HOST_LIVE")
+        if mode == "trace":
+            if provenance is not None:
+                evidence_class = "EMU_TRACE"
+            elif target == "mock-deterministic":
+                evidence_class = "MOCK"
+            else:
+                evidence_class = "TRACE_UNATTESTED"
+        elif mode == "mock":
+            evidence_class = "MOCK"
+        else:
+            evidence_class = "HOST_LIVE"
+    elif mode == "trace" and evidence_class == "EMU_TRACE":
+        if provenance is None:
+            raise BenchError("EMU_TRACE requires validated trace provenance")
     return _report_from_parsed_runs(parsed_runs, users_sel, states_sel,
                                     mode=mode,
                                     evidence_class=evidence_class,
-                                    target=target)
+                                    target=target,
+                                    provenance=provenance)
 
 
 # ---------------------------------------------------------------------------
@@ -1237,8 +1302,7 @@ def run_mock(users_list=USERS, cache_states=CACHE_STATES):
 def run_trace(trace_path, users_list=USERS, cache_states=CACHE_STATES):
     users_sel, states_sel = _normalize_selection(users_list, cache_states)
     doc = load_trace_file(trace_path)
-    return score_trace_document(doc, users_sel, states_sel, mode="trace",
-                                evidence_class="EMU_TRACE")
+    return score_trace_document(doc, users_sel, states_sel, mode="trace")
 
 
 # ---------------------------------------------------------------------------
@@ -1271,6 +1335,8 @@ class _TelnetSession:
     def __init__(self, delay_s):
         self.delay_s = delay_s
         self.bytes_total = 0
+        self._bytes_lock = threading.Lock()
+        self._echo_error = None
         self._closed = False
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1309,6 +1375,11 @@ class _TelnetSession:
         finally:
             self._accept_evt.set()
 
+    def _add_bytes(self, n):
+        if n:
+            with self._bytes_lock:
+                self.bytes_total += n
+
     def _echo_loop(self):
         buf = bytearray()
         try:
@@ -1319,6 +1390,9 @@ class _TelnetSession:
                 except socket.timeout:
                     continue
                 if not chunk:
+                    if not self._stop.is_set():
+                        self._echo_error = BenchError(
+                            "live telnet peer closed")
                     break
                 buf.extend(chunk)
                 while b"\n" in buf:
@@ -1329,19 +1403,66 @@ class _TelnetSession:
                         return
                     msg = b"OK\r\nmsh$ "
                     self._srv.sendall(msg)
-                    self.bytes_total += len(msg)
-        except OSError:
-            pass
+        except OSError as exc:
+            if not self._stop.is_set():
+                self._echo_error = exc
 
-    def read_until_prompt(self):
-        data = _read_until_prompt_socket(self._conn, self._buf)
-        self.bytes_total += len(data)
+    def _drain_unsolicited(self):
+        unsolicited = len(self._buf)
+        self._buf.clear()
+        try:
+            for _ in range(64):
+                r, _, _ = select.select([self._conn], [], [], 0)
+                if not r:
+                    break
+                chunk = self._conn.recv(4096)
+                if not chunk:
+                    raise BenchError("live telnet connection closed")
+                unsolicited += len(chunk)
+        finally:
+            self._add_bytes(unsolicited)
+        return unsolicited
+
+    def read_until_prompt(self, timeout_s=IDLE_PROBE_TIMEOUT_S):
+        data = _read_until_prompt_socket(self._conn, self._buf,
+                                         timeout_s=timeout_s)
+        self._add_bytes(len(data))
         return time.monotonic_ns()
 
     def send_line(self, line):
         msg = line + b"\n"
         self._conn.sendall(msg)
-        self.bytes_total += len(msg)
+        self._add_bytes(len(msg))
+
+    def probe_idle(self, timeout_s=IDLE_PROBE_TIMEOUT_S):
+        baseline = self.bytes_total
+        unsolicited = 0
+        failures = 0
+        details = []
+        try:
+            if self._echo_error is not None:
+                raise BenchError("live telnet echo worker failed: %s" %
+                                 self._echo_error)
+            unsolicited += self._drain_unsolicited()
+            self.send_line(IDLE_PROBE_LINE)
+            self.read_until_prompt(timeout_s=timeout_s)
+            unsolicited += self._drain_unsolicited()
+            if self._echo_error is not None:
+                raise BenchError("live telnet echo worker failed: %s" %
+                                 self._echo_error)
+            if unsolicited:
+                failures += 1
+                details.append("unsolicited bytes: %d" % unsolicited)
+        except (OSError, ValueError, BenchError, socket.timeout) as exc:
+            failures += 1
+            details.append(str(exc))
+        return {
+            "ok": failures == 0,
+            "bytes": self.bytes_total - baseline,
+            "unsolicited_bytes": unsolicited,
+            "failures": failures,
+            "detail": "; ".join(details),
+        }
 
     def close(self):
         if self._closed:
@@ -1372,6 +1493,8 @@ class _PtySession:
     def __init__(self, delay_s):
         self.delay_s = delay_s
         self.bytes_total = 0
+        self._bytes_lock = threading.Lock()
+        self._echo_error = None
         self._closed = False
         self._master, self._slave = pty.openpty()
         tty.setraw(self._slave)
@@ -1382,9 +1505,13 @@ class _PtySession:
         self._worker.start()
         self._initial = self.read_until_prompt()
 
+    def _add_bytes(self, n):
+        if n:
+            with self._bytes_lock:
+                self.bytes_total += n
+
     def _write_raw(self, data):
         os.write(self._slave, data)
-        self.bytes_total += len(data)
 
     def _echo_loop(self):
         buf = bytearray()
@@ -1395,6 +1522,8 @@ class _PtySession:
                     continue
                 chunk = os.read(self._slave, 4096)
                 if not chunk:
+                    if not self._stop.is_set():
+                        self._echo_error = BenchError("live PTY peer closed")
                     break
                 buf.extend(chunk)
                 while b"\n" in buf:
@@ -1404,18 +1533,35 @@ class _PtySession:
                     if self._stop.is_set():
                         return
                     self._write_raw(b"OK\r\nmsh$ ")
-        except OSError:
-            pass
+        except OSError as exc:
+            if not self._stop.is_set():
+                self._echo_error = exc
 
-    def read_until_prompt(self):
+    def _drain_unsolicited(self):
+        unsolicited = len(self._buf)
+        self._buf.clear()
+        try:
+            for _ in range(64):
+                r, _, _ = select.select([self._master], [], [], 0)
+                if not r:
+                    break
+                chunk = os.read(self._master, 4096)
+                if not chunk:
+                    raise BenchError("live PTY closed")
+                unsolicited += len(chunk)
+        finally:
+            self._add_bytes(unsolicited)
+        return unsolicited
+
+    def read_until_prompt(self, timeout_s=IDLE_PROBE_TIMEOUT_S):
         marker = b"msh$ "
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + timeout_s
         while True:
             pos = self._buf.find(marker)
             if pos >= 0:
                 data = bytes(self._buf[:pos + len(marker)])
                 del self._buf[:pos + len(marker)]
-                self.bytes_total += len(data)
+                self._add_bytes(len(data))
                 return time.monotonic_ns()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1431,7 +1577,37 @@ class _PtySession:
     def send_line(self, line):
         msg = line + b"\n"
         os.write(self._master, msg)
-        self.bytes_total += len(msg)
+        self._add_bytes(len(msg))
+
+    def probe_idle(self, timeout_s=IDLE_PROBE_TIMEOUT_S):
+        baseline = self.bytes_total
+        unsolicited = 0
+        failures = 0
+        details = []
+        try:
+            if self._echo_error is not None:
+                raise BenchError("live PTY echo worker failed: %s" %
+                                 self._echo_error)
+            unsolicited += self._drain_unsolicited()
+            self.send_line(IDLE_PROBE_LINE)
+            self.read_until_prompt(timeout_s=timeout_s)
+            unsolicited += self._drain_unsolicited()
+            if self._echo_error is not None:
+                raise BenchError("live PTY echo worker failed: %s" %
+                                 self._echo_error)
+            if unsolicited:
+                failures += 1
+                details.append("unsolicited bytes: %d" % unsolicited)
+        except (OSError, ValueError, BenchError, socket.timeout) as exc:
+            failures += 1
+            details.append(str(exc))
+        return {
+            "ok": failures == 0,
+            "bytes": self.bytes_total - baseline,
+            "unsolicited_bytes": unsolicited,
+            "failures": failures,
+            "detail": "; ".join(details),
+        }
 
     def close(self):
         if self._closed:
@@ -1651,26 +1827,31 @@ def _live_run_once(cache_state, users, fixture_root, ops_per_user, http_ops,
                 with lock:
                     errors.append("worker thread timeout")
         t_end = time.monotonic_ns()
+        if t_end <= t_start:
+            t_end = t_start + 1
+        probe_telnet = idle_telnet.probe_idle()
+        probe_serial = idle_serial.probe_idle()
+        t_idle_end = time.monotonic_ns()
+        if t_idle_end <= t_end:
+            t_idle_end = t_end + 1
         ru1 = resource.getrusage(resource.RUSAGE_SELF)
         if errors:
             raise BenchError("live host run failed: %s" % "; ".join(errors))
-        if t_end <= t_start:
-            t_end = t_start + 1
 
         user_ns = max(0, int(round((ru1.ru_utime - ru0.ru_utime) * 1e9)))
         sys_ns = max(0, int(round((ru1.ru_stime - ru0.ru_stime) * 1e9)))
         idle = {
             "telnet": {
                 "host_start_ns": t_start,
-                "host_end_ns": t_end,
-                "bytes": 0,
-                "failures": 0 if idle_telnet is not None else 1,
+                "host_end_ns": t_idle_end,
+                "bytes": probe_telnet["bytes"],
+                "failures": probe_telnet["failures"],
             },
             "serial": {
                 "host_start_ns": t_start,
-                "host_end_ns": t_end,
-                "bytes": 0,
-                "failures": 0 if idle_serial is not None else 1,
+                "host_end_ns": t_idle_end,
+                "bytes": probe_serial["bytes"],
+                "failures": probe_serial["failures"],
             },
         }
         typing = [results[("typing", u)] for u in range(users)]
@@ -1690,7 +1871,7 @@ def _live_run_once(cache_state, users, fixture_root, ops_per_user, http_ops,
                     "boot_inclusive_ns": boot_cpu_ns,
                     "interval_user_ns": user_ns,
                     "interval_sys_ns": sys_ns,
-                    "window_ns": t_end - t_start,
+                    "window_ns": t_idle_end - t_start,
                 }
             },
         }
@@ -1726,6 +1907,20 @@ def run_live(users_list=USERS, cache_states=CACHE_STATES,
         raise BenchError("live http_ops must be 1..%d" % LIVE_MAX_HTTP)
     if not _is_seq_int(fs_ops) or not 1 <= fs_ops <= LIVE_MAX_FS:
         raise BenchError("live fs_ops must be 1..%d" % LIVE_MAX_FS)
+    if "cold" in states_sel:
+        # A2-3427/LIVE-01: --live cannot honestly produce a cold run. The
+        # FS fixture is written with _make_fixture immediately before it
+        # is traversed, so its files are already in the host page cache;
+        # typing and HTTP have no cold/warm distinction at all. A real
+        # eviction (fsync + posix_fadvise(DONTNEED) per fixture file)
+        # would still not cover tmpfs pages or dentry/inode caches, and
+        # is not implemented here. Reject cold fail-closed instead of
+        # labelling page-cache-hot runs as cold; use --mock/--trace for
+        # producer-labelled cold/warm separation.
+        raise BenchError(
+            "--live cache_state 'cold' is not controlled (fixture written "
+            "immediately before traversal is page-cache hot; typing/HTTP "
+            "have no cold/warm distinction); --live supports 'warm' only")
 
     created_parent = False
     created_paths = []
@@ -1743,18 +1938,10 @@ def run_live(users_list=USERS, cache_states=CACHE_STATES,
             _make_fixture(warm_root)
             _traverse_fixture(warm_root)
         for state in states_sel:
+            # Only "warm" reaches here: "cold" is rejected above (LIVE-01).
             for users in users_sel:
-                if state == "cold":
-                    root = SCRATCH_PARENT / ("cold-%d-%d" % (os.getpid(),
-                                                             users))
-                    if root.exists():
-                        shutil.rmtree(root)
-                    created_paths.append(root)
-                    _make_fixture(root)
-                else:
-                    root = warm_root
-                runs.append(_live_run_once(state, users, root, ops_per_user,
-                                           http_ops, fs_ops))
+                runs.append(_live_run_once(state, users, warm_root,
+                                           ops_per_user, http_ops, fs_ops))
         report = _report_from_parsed_runs(runs, users_sel, states_sel,
                                           mode="live",
                                           evidence_class="HOST_LIVE",
@@ -1774,7 +1961,7 @@ def run_live(users_list=USERS, cache_states=CACHE_STATES,
 
 
 def _report_from_parsed_runs(parsed_runs, users_sel, states_sel, mode,
-                             evidence_class, target):
+                             evidence_class, target, provenance=None):
     state_order = {s: i for i, s in enumerate(states_sel)}
     parsed_runs.sort(key=lambda r: (state_order[r["cache_state"]],
                                     r["users"]))
@@ -1811,6 +1998,10 @@ def _report_from_parsed_runs(parsed_runs, users_sel, states_sel, mode,
         "mode": mode,
         "evidence_class": evidence_class,
         "target": target,
+        # Validated trace provenance (null unless an EMU_TRACE trace
+        # carried it); self-declared by the trace producer, not checked
+        # against a card file or git. See _validate_trace_provenance.
+        "provenance": provenance,
         "users": list(users_sel),
         "cache_states": list(states_sel),
         "cache_state_separation": {
@@ -1838,6 +2029,13 @@ def _human_summary(report):
                   ",".join(str(u) for u in report["users"]),
                   ",".join(report["cache_states"]),
                   "PASS" if report["pass"] else "FAIL"))
+    provenance = report.get("provenance")
+    if provenance:
+        lines.append("  provenance[%s] emulator=%s card_image_sha256=%s "
+                     "candidate_sha=%s" %
+                     (provenance["schema"], provenance["emulator"],
+                      provenance["card_image_sha256"],
+                      provenance["candidate_sha"]))
     for run in report["runs"]:
         wl = run["workloads"]
         t = wl["typing"]
