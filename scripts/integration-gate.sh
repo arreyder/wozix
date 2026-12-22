@@ -83,6 +83,11 @@ stage hs-guard       1 make hs-guard
 stage maux-upstream  1 os/maux/build.sh check-patched
 stage cold-spawn     1 scripts/test-cold-spawn-gate.sh
 stage disks          1 make disks
+# A2-3035: host-scripts above runs before the workstation card exists and
+# only performs the explicit cardless structural/wiring check; stage the
+# direct-workstation card and run the shipped 65C02 sim fail-closed here.
+stage workstation-card 1 bash scripts/build-direct-workstation-image.sh --rebuild --out "$ROOT/build/disks/maux-direct-workstation.hdv"
+stage cmd-sim       1 python3 -I -B scripts/test-a2-3035-cmd-sim.py
 if [[ $mode == quick ]]; then
   stage emu-core     1 emu "$emu_core"
   stage emu-integ    1 emu integ-ipc,integ-demo,integ-files,integ-poll,integ-pollstress

@@ -11,9 +11,11 @@ sets (which still require high-bit CR-terminated lines).
 Provenance: the four binaries are extracted from the workstation HDV via
 build/tools/a2minix and, when the build tree is present, cross-checked against
 the patched maux / llvm-mos build outputs.  Missing card/emulator/toolchain is
-a setup failure (rc 2), never a silent pass.  A card-less checkout (for
-example a fresh --host-only tier1 clone) runs only tracked structural/wiring
-invariants and reports that the binary sim stage needs the staged card.
+a setup failure (rc 2), never a silent pass: by default this script requires
+the staged workstation HDV and runs the 65C02 binary sim cases.  The explicit
+--cardless-structural-only flag (used by --host-only and by pre-card
+host-scripts) runs only tracked structural/wiring/fixture invariants, with
+0 binary cases, no compilation and no boots.
 
 Pinned known gaps (XFAIL): xargs only treats high-bit CR ($8D) as a token
 delimiter, so low LF/CRLF input is not split; xargs' 255-byte token buffer
@@ -21,6 +23,7 @@ silently truncates longer tokens; env resolves a bare utility using the
 inherited PATH rather than the PATH assignment it is applying.  Each pinned
 case asserts the exact shipped bytes and prints XFAIL with the contract gap.
 """
+import argparse
 import hashlib
 import os
 import re
@@ -431,8 +434,6 @@ def build_xargs_cases(paths):
 
     add_groups("xargs_noargs", "/bin/xargs < %s" % x("in_cr"),
                [["a", "b", "c"]])
-    add_groups("xargs_default", "/bin/xargs < %s" % x("in_cr"),
-               [["a", "b", "c"]])
     add_groups("xargs_pipe", "cat %s | /bin/xargs echo" % x("in_cr"),
                [["a", "b", "c"]])
     add_groups("xargs_n1", "/bin/xargs -n 1 echo < %s" % x("in_cr"),
@@ -795,8 +796,8 @@ def build_env_cases(paths):
     add("env_oldpath_positive",
         "PATH=%s /bin/env -i realtool hi" % BIN1,
         out=hcr(["hi"]), rc=0,
-        xfail="env PATHRSLV uses inherited PATH; with PATH=/nope the "
-              "contract must not find realtool")
+        xfail="env PATHRSLV still uses the inherited PATH after -i "
+              "clears it; contract -i clears PATH so realtool is not found")
     add("env_newpath_notused",
         "PATH=%s /bin/env -i PATH=/nope realtool hi" % BIN1,
         out=hcr(["hi"]), rc=0,
@@ -1052,96 +1053,105 @@ def run_stage(stage, cases, a2m, sim, sp, template, work):
         dup = sorted(n for n in set(names) if names.count(n) > 1)
         raise RuntimeError("duplicate case names in %s: %s" % (stage, dup))
     card = work / ("%s.hdv" % stage)
-    shutil.copyfile(str(template), str(card))
-    blocks = []
-    for c in cases:
-        blocks.append([
-            "cd " + (c.cwd or "/"),
-            "%s > %s/o/%s 2> %s/o/%s.e" % (
-                c.cmd, PREFIX, c.name, PREFIX, c.name),
-            "echo $? > %s/o/%s.r" % (PREFIX, c.name),
-        ])
-    chunks, cur = [], []
-    for block in blocks:
-        cand = cur + block
-        if cur and len(("\n".join(cand) + "\n").encode("ascii")) > 2800:
-            chunks.append(cur)
-            cur = []
-        cur.extend(block)
-    if cur:
-        chunks.append(cur)
-    chunk_paths = []
-    for i, clines in enumerate(chunks):
-        data = ("\n".join(clines) + "\n").encode("ascii")
-        if len(data) > 3000:
-            raise RuntimeError("%s chunk %d exceeds 3000 B" % (stage, i))
-        guest = "%s/%s-p%d.msh" % (PREFIX, stage, i)
-        put_bytes(a2m, card, work, guest, data, "0755")
-        chunk_paths.append(guest)
-    driver = ("\n".join("msh " + p for p in chunk_paths) +
-              "\nsync\n").encode("ascii")
-    if len(driver) > 3000:
-        raise RuntimeError("%s driver exceeds 3000 B" % stage)
-    driver_guest = "%s/%s-driver.msh" % (PREFIX, stage)
-    put_bytes(a2m, card, work, driver_guest, driver, "0755")
     boot = work / ("%s.boot" % stage)
-    boot.write_bytes(card.read_bytes()[:512])
     saved = work / ("%s-after.hdv" % stage)
     if saved.exists():
         saved.unlink()
-    marker = "A3035%sDONE" % stage
-    typed = 'msh %s; echo A3035""%sDONE\\r' % (driver_guest, stage)
+    # CI-02: release each stage's card and saved image even on failure so
+    # peak scratch stays at template + active card + saved (3 HDV copies).
     try:
-        p = run([sim, boot, sp, card, "--mockingboard",
-                 "--settle", "12000000", "--max", "4000000000",
-                 "--save", saved, "--on", "a2e0$", typed,
-                 "--until", marker], timeout=300)
-    except RuntimeError as e:
-        raise RuntimeError("sim %s: %s" % (stage, e))
-    if p.returncode != 0:
-        raise RuntimeError("sim %s exited %d: %s" % (
-            stage, p.returncode,
-            (p.stdout + p.stderr)[-2000:].decode("utf-8", "replace")))
-    if marker.encode("ascii") not in p.stdout:
-        tail = p.stdout[-2000:].decode("utf-8", "replace")
-        raise RuntimeError("sim %s did not reach marker %s (possible hang "
-                           "or guest crash):\n%s" % (stage, marker, tail))
-    if not saved.is_file():
-        raise RuntimeError("sim %s produced no saved card" % stage)
-    passed = xfails = failed = 0
-    for c in cases:
-        out = cat_guest(a2m, saved, "%s/o/%s" % (PREFIX, c.name))
-        err = cat_guest(a2m, saved, "%s/o/%s.e" % (PREFIX, c.name))
-        rcraw = cat_guest(a2m, saved, "%s/o/%s.r" % (PREFIX, c.name))
-        if out is None or err is None or rcraw is None:
-            print("FAIL [%s] %-22s missing guest output file(s)" % (
-                stage, c.name))
-            failed += 1
-            continue
+        shutil.copyfile(str(template), str(card))
+        blocks = []
+        for c in cases:
+            blocks.append([
+                "cd " + (c.cwd or "/"),
+                "%s > %s/o/%s 2> %s/o/%s.e" % (
+                    c.cmd, PREFIX, c.name, PREFIX, c.name),
+                "echo $? > %s/o/%s.r" % (PREFIX, c.name),
+            ])
+        chunks, cur = [], []
+        for block in blocks:
+            cand = cur + block
+            if cur and len(("\n".join(cand) + "\n").encode("ascii")) > 2800:
+                chunks.append(cur)
+                cur = []
+            cur.extend(block)
+        if cur:
+            chunks.append(cur)
+        chunk_paths = []
+        for i, clines in enumerate(chunks):
+            data = ("\n".join(clines) + "\n").encode("ascii")
+            if len(data) > 3000:
+                raise RuntimeError("%s chunk %d exceeds 3000 B" % (stage, i))
+            guest = "%s/%s-p%d.msh" % (PREFIX, stage, i)
+            put_bytes(a2m, card, work, guest, data, "0755")
+            chunk_paths.append(guest)
+        driver = ("\n".join("msh " + p for p in chunk_paths) +
+                  "\nsync\n").encode("ascii")
+        if len(driver) > 3000:
+            raise RuntimeError("%s driver exceeds 3000 B" % stage)
+        driver_guest = "%s/%s-driver.msh" % (PREFIX, stage)
+        put_bytes(a2m, card, work, driver_guest, driver, "0755")
+        boot.write_bytes(card.read_bytes()[:512])
+        marker = "A3035%sDONE" % stage
+        typed = 'msh %s; echo A3035""%sDONE\\r' % (driver_guest, stage)
         try:
-            rctxt = bytes(b & 0x7f for b in rcraw).replace(
-                b"\r", b"").replace(b"\n", b"").strip()
-            if not re.fullmatch(rb"-?[0-9]+", rctxt):
-                raise ValueError("non-numeric rc %r" % rctxt)
-            rc = int(rctxt)
-        except ValueError as e:
-            print("FAIL [%s] %-22s bad rc file: %s" % (stage, c.name, e))
-            failed += 1
-            continue
-        ok, msg, xfp = validate_case(c, out, err, rc)
-        if ok:
-            if xfp:
-                xfails += 1
-                print("XFAIL [%s] %-22s %s" % (stage, c.name, msg))
+            p = run([sim, boot, sp, card, "--mockingboard",
+                     "--settle", "12000000", "--max", "4000000000",
+                     "--save", saved, "--on", "a2e0$", typed,
+                     "--until", marker], timeout=300)
+        except RuntimeError as e:
+            raise RuntimeError("sim %s: %s" % (stage, e))
+        if p.returncode != 0:
+            raise RuntimeError("sim %s exited %d: %s" % (
+                stage, p.returncode,
+                (p.stdout + p.stderr)[-2000:].decode("utf-8", "replace")))
+        if marker.encode("ascii") not in p.stdout:
+            tail = p.stdout[-2000:].decode("utf-8", "replace")
+            raise RuntimeError("sim %s did not reach marker %s (possible hang "
+                               "or guest crash):\n%s" % (stage, marker, tail))
+        if not saved.is_file():
+            raise RuntimeError("sim %s produced no saved card" % stage)
+        passed = xfails = failed = 0
+        for c in cases:
+            out = cat_guest(a2m, saved, "%s/o/%s" % (PREFIX, c.name))
+            err = cat_guest(a2m, saved, "%s/o/%s.e" % (PREFIX, c.name))
+            rcraw = cat_guest(a2m, saved, "%s/o/%s.r" % (PREFIX, c.name))
+            if out is None or err is None or rcraw is None:
+                print("FAIL [%s] %-22s missing guest output file(s)" % (
+                    stage, c.name))
+                failed += 1
+                continue
+            try:
+                rctxt = bytes(b & 0x7f for b in rcraw).replace(
+                    b"\r", b"").replace(b"\n", b"").strip()
+                if not re.fullmatch(rb"-?[0-9]+", rctxt):
+                    raise ValueError("non-numeric rc %r" % rctxt)
+                rc = int(rctxt)
+            except ValueError as e:
+                print("FAIL [%s] %-22s bad rc file: %s" % (stage, c.name, e))
+                failed += 1
+                continue
+            ok, msg, xfp = validate_case(c, out, err, rc)
+            if ok:
+                if xfp:
+                    xfails += 1
+                    print("XFAIL [%s] %-22s %s" % (stage, c.name, msg))
+                else:
+                    passed += 1
+                    print("ok   [%s] %-22s %s" % (stage, c.name, msg))
             else:
-                passed += 1
-                print("ok   [%s] %-22s %s" % (stage, c.name, msg))
-        else:
-            failed += 1
-            print("FAIL [%s] %-22s %s" % (stage, c.name, msg))
-    print("stage %-5s: %d cases, %d strict PASS, %d pinned XFAIL, %d failed"
-          % (stage, len(cases), passed, xfails, failed))
-    return len(cases), passed, xfails, failed
+                failed += 1
+                print("FAIL [%s] %-22s %s" % (stage, c.name, msg))
+        print("stage %-5s: %d cases, %d strict PASS, %d pinned XFAIL, %d failed"
+              % (stage, len(cases), passed, xfails, failed))
+        return len(cases), passed, xfails, failed
+    finally:
+        for path in (card, saved, boot):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def cardless_check():
@@ -1151,6 +1161,7 @@ def cardless_check():
         ROOT / "scripts" / "test-a2-3035-cmd-sim.py",
         ROOT / "scripts" / "test-host-scripts.sh",
         ROOT / "scripts" / "test-trunk-ci.sh",
+        ROOT / "scripts" / "integration-gate.sh",
     ]
     for p in required:
         if not p.is_file():
@@ -1162,9 +1173,14 @@ def cardless_check():
     trunk = (ROOT / "scripts" / "test-trunk-ci.sh").read_text()
     for label, txt in (("test-host-scripts.sh", host),
                        ("test-trunk-ci.sh", trunk)):
-        if "test-a2-3035-cmd-sim.py" not in txt:
-            raise RuntimeError("%s does not wire test-a2-3035-cmd-sim.py" %
+        if "test-a2-3035-cmd-sim.py --cardless-structural-only" not in txt:
+            raise RuntimeError("%s does not explicitly wire the cardless "
+                               "structural mode of test-a2-3035-cmd-sim.py" %
                                label)
+    gate = (ROOT / "scripts" / "integration-gate.sh").read_text()
+    if "test-a2-3035-cmd-sim.py" not in gate:
+        raise RuntimeError("integration-gate.sh does not wire the fail-closed "
+                           "card-required test-a2-3035-cmd-sim.py stage")
     # Keep the case/fixture tables fail-closed even without a card.
     paths = make_paths()
     files, dirs = fixture_files(paths, b"placeholder-echo")
@@ -1177,25 +1193,42 @@ def cardless_check():
         if len(cs) < 10 or len(set(ns)) != len(ns):
             raise RuntimeError("case table %s is not unique/non-trivial" %
                                stage)
-    print("note: staged workstation card absent (set A2_3035_HDV or build "
-          "build/disks/maux-direct-workstation.hdv); skipped the 65C02 "
-          "binary sim stage")
+    print("note: --cardless-structural-only: 65C02 binary sim not run "
+          "(set A2_3035_HDV or build build/disks/maux-direct-workstation.hdv "
+          "and invoke without the flag for the card-required suite)")
     print("ok   host     tracked suite/wiring/source contracts present; "
           "fixture/case tables valid (%d staged files)" % len(files))
     print("A2-3035: cardless structural checks PASS (0 binary cases; "
-          "direct-boot sim stage requires the staged card)")
+          "explicit --cardless-structural-only)")
     return 0
 
 
-def main():
-    card = find_card()
-    if card is None:
+def parse_args(argv):
+    ap = argparse.ArgumentParser(
+        description="A2-3035 shipped 65C02 find/xargs/which/env sim suite")
+    ap.add_argument(
+        "--cardless-structural-only", action="store_true",
+        help="run only tracked structural/wiring/fixture checks (0 binary "
+             "cases, no compilation, no boots); default requires the staged "
+             "workstation HDV and fails closed rc 2 if it is missing")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.cardless_structural_only:
         try:
             return cardless_check()
         except RuntimeError as e:
             print("A2-3035 setup failure: %s" % e, file=sys.stderr)
             return 2
     try:
+        card = find_card()
+        if card is None:
+            raise RuntimeError(
+                "staged workstation card missing (set A2_3035_HDV or build "
+                "build/disks/maux-direct-workstation.hdv); use "
+                "--cardless-structural-only only for tracked structural checks")
         print("== A2-3035 shipped 65C02 find/xargs/which/env sim suite ==")
         mos = mos_toolchain()
         a2m = ensure_a2minix()
