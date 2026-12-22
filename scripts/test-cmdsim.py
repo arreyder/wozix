@@ -190,6 +190,17 @@ def _(g):
     st, out, err, _ = g.run("cat", ["--", "f1"], b"", {"f1": APPLE})
     eq("status --f1", st, 0); eq("stdout --f1", out, APPLE); eq("stderr --f1", err, b"")
 
+@case("cat directory refused via GFI, exit 1")
+def _(g):
+    st, out, err, _ = g.run("cat", ["adir"], b"", {}, dirs=("adir",))
+    eq("status", st, 1); eq("stdout", out, b"")
+    eq("stderr", err, maux_text(b"cat: adir: Is a directory\n"))
+    st, out, err, _ = g.run("cat", ["f1", "adir", "f2"], b"",
+                             {"f1": b"one\x8d", "f2": b"two\x8d"},
+                             dirs=("adir",))
+    eq("mixed status", st, 1); eq("mixed stdout", out, b"one\x8dtwo\x8d")
+    eq("mixed stderr", err, maux_text(b"cat: adir: Is a directory\n"))
+
 @case("cat NUL/high-bit binary exact and unknown option usage exit 1")
 def _(g):
     st, out, err, _ = g.run("cat", ["f1"], b"", {"f1": BIN600})

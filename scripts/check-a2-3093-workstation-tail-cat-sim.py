@@ -187,6 +187,20 @@ fixtures['stress_lf'] = (stress_lf, b'\n'.join(stress_lines))
 fixtures['stress_cr'] = (stress_cr, b'\n'.join(stress_lines))
 fixtures['stress_hicr'] = (stress_hicr, b'\n'.join(stress_lines))
 
+# A2-3335 TAIL-01: input well over 0x4800 B with retained windows 9-18 KiB
+# for default, -n and -m, plus an explicit over-cap fixture/error.
+large_lines = [('L%04d:' % i).encode('ascii') + b'x' * 994
+               for i in range(50)]
+large_lf = b'\n'.join(large_lines) + b'\n'
+check(len(large_lf) == 50 * 1001 and len(large_lf) > 0x4800,
+      'large LF fixture is 50 lines / %d B (> 0x4800 B)' % len(large_lf))
+fixtures['large_lf'] = (large_lf, large_lf)
+overcap_raw = b'y' * 20000 + b'\n'
+fixtures['overcap_lf'] = (overcap_raw, overcap_raw)
+check(len(overcap_raw) > 0x4800,
+      'over-cap single line fixture is %d B > 0x4800 B'
+      % len(overcap_raw))
+
 # Card provenance and bar-1 manifest (read the pristine card, before copies).
 cat_card_rc, cat_card = a2cat(CARD, '/bin/cat')
 tail_card_rc, tail_card = a2cat(CARD, '/bin/tail')
@@ -236,6 +250,37 @@ if manifest_path.is_file():
               'manifest /bin/%s source/version/build/toolchain/flags complete'
               % name)
 
+# A2-3335 MAN-01: the on-card /etc/bin-manifest.txt carries all five promoted
+# sbase rows (wc/cut/paste/cat/tail), not just the host-side JSON sidecar.
+trc, traw = a2cat(CARD, '/etc/bin-manifest.txt')
+tlines = traw.decode('latin-1').splitlines() if trc == 0 else []
+check(trc == 0 and len(tlines) == 6,
+      'card /etc/bin-manifest.txt is readable with header + 5 rows',
+      'rc=%d lines=%d' % (trc, len(tlines)))
+check(bool(tlines) and tlines[0] ==
+      '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
+      'card /etc/bin-manifest.txt header is the 7-column TSV contract',
+      repr(tlines[:1]))
+trow_names = []
+for tool, patch in (('cat', '0011-tail-cat-maux-conformance.patch'),
+                    ('tail', '0011-tail-cat-maux-conformance.patch')):
+    brc_t, bcard_t = a2cat(CARD, '/bin/' + tool)
+    rows = [l for l in tlines[1:] if l.startswith(tool + '\t')]
+    fields = rows[0].split('\t') if len(rows) == 1 else []
+    want_sha = hashlib.sha256(bcard_t).hexdigest() if brc_t == 0 else ''
+    trow_names.append(tool)
+    check(len(rows) == 1 and len(fields) == 7 and
+          fields[0] == tool and fields[4] == want_sha and
+          fields[5] == str(len(bcard_t)) and patch in fields[1] and
+          all(fields[i] for i in (1, 2, 3, 6)) and
+          '-Oz -ffunction-sections -fdata-sections' in fields[3],
+          'card /etc/bin-manifest.txt /bin/%s row sha256/bytes/source match'
+          % tool, repr(rows[:1]))
+all_trows = sorted(l.split('\t', 1)[0] for l in tlines[1:] if l.strip())
+check(all_trows == ['cat', 'cut', 'paste', 'tail', 'wc'],
+      'card /etc/bin-manifest.txt has exactly the five promoted sbase rows',
+      repr(all_trows))
+
 rrc, rc_raw = a2cat(CARD, '/etc/rc.conf')
 rc_lf = (rrc == 0 and len(rc_raw) > 512 and b'\r' not in rc_raw and
          b'\x8d' not in rc_raw and all(b < 0x80 for b in rc_raw) and
@@ -265,6 +310,7 @@ def fixture_path(name):
 CAT_USAGE = b'usage: cat [-u] [file ...]\n'
 TAIL_USAGE = (b'usage: tail [-f] [-c num | -m num | -n num | -num] '
               b'[file ...]\n')
+OVER_CAP_ERR = b'tail: input too large (retained window > 0x4800 bytes)\n'
 
 # --- cat: byte-exact raw identity across LF/CR/high-bit/CRLF/mixed. ---
 for enc in fixtures:
@@ -295,6 +341,13 @@ add('cat_err_missing_continue', 'cat %s %s' % (NOFILE,
     raw_out=True)
 add('cat_err_usage', 'cat -z %s' % fixture_path('lf'), b'', 1,
     err_want=CAT_USAGE)
+add('cat_err_dir', 'cat /root/a3093-adir', b'', 1,
+    err_want=b'cat: /root/a3093-adir: Is a directory\n')
+add('cat_err_dir_continue',
+    'cat %s /root/a3093-adir %s' % (fixture_path('cr_ascii'),
+                                    fixture_path('lf')),
+    fixtures['cr_ascii'][0] + fixtures['lf'][0], 1,
+    err_want=b'cat: /root/a3093-adir: Is a directory\n', raw_out=True)
 for enc in ('lf', 'hicr', 'crlf_hi', 'mixed', 'long600'):
     p = fixture_path(enc)
     add('cat_pipe_tail_' + enc,
@@ -311,6 +364,12 @@ for enc in fixtures:
         continue
     exp = fixtures[enc][1]
     p = fixture_path(enc)
+    if enc == 'overcap_lf':
+        # Single 20,001 B line > 0x4800 B retained-window cap: -n 2
+        # cannot fit it and must report the hard window limit.
+        add('tail_n2_' + enc, 'tail -n 2 %s' % p, b'', 1,
+            err_want=OVER_CAP_ERR)
+        continue
     add('tail_n2_' + enc, 'tail -n 2 %s' % p,
         tail_lines_oracle(exp, 2))
 for enc in ('lf', 'hicr', 'crlf_low', 'mixed', 'blank_cr',
@@ -469,18 +528,50 @@ add('stress_tail_m100_lf', 'tail -m 100 %s' % fixture_path('stress_lf'),
     tail_chars_oracle(stress_log, 100), stress=True)
 add('stress_tail_m10000_lf', 'tail -m 10000 %s' % fixture_path('stress_lf'),
     tail_chars_oracle(stress_log, 10000), stress=True)
+# A2-3335 TAIL-01: large input (>0x4800 B) with 9-18 KiB retained windows.
+large_p = fixture_path('large_lf')
+add('stress_large_tail_default', 'tail %s' % large_p,
+    tail_lines_oracle(large_lf, 10), stress=True)
+add('stress_large_tail_default_pipe', 'cat %s | tail' % large_p,
+    tail_lines_oracle(large_lf, 10), stress=True)
+add('stress_large_tail_n12', 'tail -n 12 %s' % large_p,
+    tail_lines_oracle(large_lf, 12), stress=True)
+add('stress_large_tail_n18', 'tail -n 18 %s' % large_p,
+    tail_lines_oracle(large_lf, 18), stress=True)
+add('stress_large_tail_m10000', 'tail -m 10000 %s' % large_p,
+    tail_chars_oracle(large_lf, 10000), stress=True)
+add('stress_large_tail_m16000', 'tail -m 16000 %s' % large_p,
+    tail_chars_oracle(large_lf, 16000), stress=True)
+add('stress_large_tail_m16000_pipe',
+    'cat %s | tail -m 16000' % large_p,
+    tail_chars_oracle(large_lf, 16000), stress=True)
+add('stress_overcap_n1', 'tail -n 1 %s' % fixture_path('overcap_lf'),
+    b'', 1, err_want=OVER_CAP_ERR, stress=True)
+add('stress_overcap_m20000', 'tail -m 20000 %s' % large_p,
+    b'', 1, err_want=OVER_CAP_ERR, stress=True)
 
 check(len(normal_tests) >= 150 and len(stress_tests) >= 16,
       'planned %d normal tests and %d stress tests'
       % (len(normal_tests), len(stress_tests)))
 
 
-def run_boot(tag, tests, fixture_names, final_marker):
+def run_boot(tag, tests, fixture_names, final_marker, fixture_dirs=()):
     """Stage one fresh-card corpus, run one sim boot, verify every test."""
     bdir = WORK / tag
     bdir.mkdir(parents=True, exist_ok=True)
     card = bdir / 'card.hdv'
     shutil.copyfile(CARD, card)
+    for dname in fixture_dirs:
+        r = subprocess.run([str(A2M), 'mkdir', str(card), dname],
+                           capture_output=True, text=True)
+        check(r.returncode == 0,
+              '%s: staged directory %s' % (tag, dname),
+              r.stderr.strip())
+        st = subprocess.run([str(A2M), 'stat', str(card), dname],
+                            capture_output=True, text=True)
+        check(st.returncode == 0 and 'dir' in st.stdout.lower(),
+              '%s: staged %s is a directory' % (tag, dname),
+              st.stdout + st.stderr)
 
     parts = []
     cur = []
@@ -629,21 +720,26 @@ def run_boot(tag, tests, fixture_names, final_marker):
 
 
 normal_fixtures = [n for n in fixtures if not n.startswith('stress_')]
-stress_fixtures = ['stress_lf', 'stress_cr', 'stress_hicr']
+stress_fixtures = ['stress_lf', 'stress_cr', 'stress_hicr',
+                   'large_lf', 'overcap_lf']
 normal_rcs = run_boot('normal', normal_tests, normal_fixtures,
-                      'tail_m5_pipe_long600_cr')
+                      'tail_m5_pipe_long600_cr', ('/root/a3093-adir',))
 stress_rcs = run_boot('stress', stress_tests, stress_fixtures,
                       'stress_tail_m100_lf')
-
 cats = sum(1 for r in normal_tests if r[0].startswith('cat_'))
 tails = sum(1 for r in normal_tests if r[0].startswith('tail_'))
 check(cats >= 30, '%d cat tests executed (>=30)' % cats)
 check(tails >= 110, '%d tail tests executed (>=110)' % tails)
-check(len(stress_tests) >= 16, '%d 2000-line stress tests executed (>=16)'
+check(len(stress_tests) >= 34, '%d large/stress tests executed (>=34)'
       % len(stress_tests))
-check(len(normal_tests) + len(stress_tests) >= 165,
-      '%d total guest tests executed (>=165)'
+check(len(normal_tests) + len(stress_tests) >= 180,
+      '%d total guest tests executed (>=180)'
       % (len(normal_tests) + len(stress_tests)))
+for required in ('stress_large_tail_default', 'stress_large_tail_n18',
+                 'stress_large_tail_m16000', 'stress_overcap_n1',
+                 'stress_overcap_m20000', 'cat_err_dir',
+                 'cat_err_dir_continue'):
+    check(required in seen, 'required A2-3335 case %s present' % required)
 
 if fails:
     print('check-a2-3093-workstation-tail-cat-sim: FAIL %d/%d'

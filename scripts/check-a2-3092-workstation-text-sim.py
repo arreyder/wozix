@@ -400,15 +400,19 @@ for tool in ('wc', 'cut', 'paste'):
 
 mrc_m, mraw_m = a2cat(CARD, '/etc/bin-manifest.txt')
 mlines = mraw_m.decode('latin-1').splitlines() if mrc_m == 0 else []
-check(mrc_m == 0 and len(mlines) == 11,
-      'card /etc/bin-manifest.txt is readable with header + 10 rows '
-      '(wc/cut/paste sbase + sort/uniq/nl/expand/unexpand native A2-3119/A2-3321 + echo/printf native A2-3199)',
+check(mrc_m == 0 and len(mlines) == 13,
+      'card /etc/bin-manifest.txt is readable with header + 12 rows '
+      '(wc/cut/paste/cat/tail sbase + sort/uniq/nl/expand/unexpand native A2-3119/A2-3321 + echo/printf native A2-3199)',
       'rc=%d lines=%d' % (mrc_m, len(mlines)))
 check(bool(mlines) and mlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
       'card /etc/bin-manifest.txt header is the 7-column TSV contract',
       repr(mlines[:1]))
-for tool in ('wc', 'cut', 'paste'):
+for tool, patch in (('wc', '0013-maux-wc-cut-paste-raw-io.patch'),
+                    ('cut', '0013-maux-wc-cut-paste-raw-io.patch'),
+                    ('paste', '0013-maux-wc-cut-paste-raw-io.patch'),
+                    ('cat', '0011-tail-cat-maux-conformance.patch'),
+                    ('tail', '0011-tail-cat-maux-conformance.patch')):
     brc2, bcard2 = a2cat(CARD, '/bin/' + tool)
     rows = [l for l in mlines[1:] if l.startswith(tool + '\t')]
     fields = rows[0].split('\t') if len(rows) == 1 else []
@@ -417,7 +421,8 @@ for tool in ('wc', 'cut', 'paste'):
           fields[0] == tool and fields[4] == want_sha and
           fields[5] == str(len(bcard2)) and
           all(fields[i] for i in (1, 2, 3, 6)) and
-          '0013-maux-wc-cut-paste' in fields[1],
+          patch in fields[1] and
+          '-Oz -ffunction-sections -fdata-sections' in fields[3],
           'card manifest /bin/%s row sha256/bytes match shipped bytes'
           % tool,
           repr(rows[:1]))
@@ -433,6 +438,11 @@ for tool in ('echo', 'printf'):
           'card manifest /bin/%s row sha256/bytes match shipped bytes'
           % tool,
           repr(rows[:1]))
+mnames = sorted(l.split('\t', 1)[0] for l in mlines[1:] if l.strip())
+check(mnames == ['cat', 'cut', 'echo', 'expand', 'nl', 'paste', 'printf',
+                 'sort', 'tail', 'unexpand', 'uniq', 'wc'],
+      'card /etc/bin-manifest.txt rows are exactly wc/cut/paste/cat/tail + sort/uniq/nl/expand/unexpand + echo/printf',
+      repr(mnames))
 
 mk = (ROOT / 'Makefile').read_text(encoding='latin-1')
 m_ports = re.search(r'^PORTS_SBASE := (.*)$', mk, re.M)

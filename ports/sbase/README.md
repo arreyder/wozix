@@ -63,15 +63,24 @@ Patches:
   - `cat` is a byte-exact raw copier on stdin/stdout (binary mode on fd 0/1,
     static 512 B read/write buffer). Unix LF (`$0A`), Apple II CR and high-bit
     CR (`$0D`/`$8D`), CRLF and mixed bytes round-trip verbatim; `-u` is
-    accepted for compatibility.
+    accepted for compatibility.  Directory operands are refused before open
+    with `cat: <name>: Is a directory` and exit 1 (the maux kernel OPEN
+    accepts a directory and READ yields 0 bytes; `stat()`/GFI supplies the
+    POSIX EISDIR behavior).
   - `tail` line modes (`-n`/`-N`/`+N`/default) and `-m` decode input byte-wise:
     clear bit 7, map LF, CR (`$0D`/`$8D`) and CRLF (including a CRLF pair split
     across read chunks) to one LF, keep blank lines and the final unterminated
-    line verbatim. Output uses the maux text layer (`LF` -> `$8D`, high bit
-    set). `tail -c` is raw bytes and binary on fd 0/1. Both paths read in 512 B
-    chunks; dynamic buffers grow geometrically (max `0x4800` B, inside tail's
-    heap limit) and trim via an offset with amortized O(N) compaction, so no
-    scan is O(N^2).
+    line verbatim. Output converts to the maux text-layer bytes (`LF` -> `$8D`,
+    high bit set) and writes fd 1 in binary mode in one call, so a large
+    window is one syscall rather than the stdio text-layer per-255-byte loop.
+    `tail -c` is raw bytes and binary on fd 0/1. All modes read in 512 B
+    chunks and share one bump-allocated `0x4800` B buffer taken once from the
+    SDK heap window (`__heap_start..__stack-0x800`), avoiding libc malloc/free;
+    tail keeps 9 KB+ windows on large inputs by compacting dead prefixes
+    before the cap check, in amortized O(N) time. The retained
+    line/`-m`/`-c` window has a hard limit of `0x4800` B (18,432 B); over-cap
+    input exits 1 with
+    `tail: input too large (retained window > 0x4800 bytes)`.
 - `0013-maux-wc-cut-paste-raw-io.patch`: maux 65C02 ports of `wc`, `cut`
   and `paste` with raw fd I/O (`maux_set_binary(0, 1)` for stdin), explicit
   LF/CR/CRLF text decoding (bit 7 clear, bare `$0D`/`$8D` -> LF, CRLF pair
@@ -88,6 +97,12 @@ and `make maux-unix` installs them into `build/disks/maux-unix.po`. The five
 promoted sbase ports (`wc`, `cut`, `paste`, `cat`, `tail`) build with
 `-Oz -ffunction-sections -fdata-sections` using the separate `libutil-oz.a`;
 the other sbase ports keep the `-Os` build. `/bin/{wc,cut,paste,cat,tail}`
-are staged on `maux-direct-workstation.hdv`; `/bin/cat` and `/bin/tail` are
-recorded in the card's `wozix-bin-manifest-v1` JSON manifest, and
-`/bin/{wc,cut,paste}` also have rows in `/etc/bin-manifest.txt`.
+are staged on `maux-direct-workstation.hdv`; all five promoted binaries have
+rows in the on-card `/etc/bin-manifest.txt` 7-column TSV (`wc`/`cut`/`paste`
+from patch 0013, `cat`/`tail` from patch 0011), and the deterministic
+`wozix-bin-manifest-v1` JSON manifest beside the card covers all `/bin`
+entries. `scripts/check-a2-3093-native-cycles.py` measures the promoted
+cat/tail ports against the replaced native-asm binaries on >=16 KiB
+file/stdin/pipe corpora (same sim `--profile` harness, +10% ceiling), and
+`scripts/check-a2-3093-tail-cat-size.py` reports binary/BSS/heap deltas and
+re-verifies the five manifest rows against the shipped card bytes.

@@ -157,28 +157,31 @@ printf '%s\n' "$STAMP_SHA" | grep -Eq '^[0-9a-f]{40}$' ||
 printf '%s\n' "$STAMP_UTC" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ||
     { echo "build-direct-workstation: stamp UTC must be YYYY-MM-DDTHH:MM:SSZ" >&2; exit 1; }
 printf '%s %s\n' "$STAMP_SHA" "$STAMP_UTC" >"$W/etc/wozix-release"
-# A2-3092: /etc/bin-manifest.txt -- machine-readable registry rows for the
-# promoted wc/cut/paste binaries that replace the native release /bin tools.
-# The hashes/sizes are from the built port outputs; the post-build check below
-# reads the shipped /bin members and manifest back from the finished image and
-# proves every row matches byte-for-byte.
+# A2-3092/A2-3335: /etc/bin-manifest.txt -- machine-readable registry rows
+# for all five promoted sbase binaries (wc/cut/paste/cat/tail) that replace
+# the native release /bin tools.  The hashes/sizes are from the built port
+# outputs; the post-build check below reads the shipped /bin members and
+# manifest back from the finished image and proves every row matches
+# byte-for-byte.
 SBASE_VERSION="c546c3a5724c81cee9a11d816a38ccdf17472129 + lab patches through 0013"
 SBASE_TOOLCHAIN="llvm-mos-repaired LLVM 24.0.0git mos-common-clang"
 printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain\n' >"$W/etc/bin-manifest.txt"
-for t in wc cut paste; do
+for t in wc cut paste cat tail; do
     f="$ROOT/build/bin/ports/$t.bin"
     [ -s "$f" ] || {
         echo "workstation: missing sbase port $f for manifest" >&2
         exit 1
     }
     case "$t" in
-        wc) extra="libutil-oz, raw fd I/O, LF/CR/CRLF decode" ;;
-        cut) extra="libutil-oz, raw fd I/O, 4 KiB line cap" ;;
-        paste) extra="libutil-oz, raw fd I/O, 4 KiB per-source line cap" ;;
+        wc) extra="libutil-oz, raw fd I/O, LF/CR/CRLF decode"; patch=0013-maux-wc-cut-paste-raw-io.patch ;;
+        cut) extra="libutil-oz, raw fd I/O, 4 KiB line cap"; patch=0013-maux-wc-cut-paste-raw-io.patch ;;
+        paste) extra="libutil-oz, raw fd I/O, 4 KiB per-source line cap"; patch=0013-maux-wc-cut-paste-raw-io.patch ;;
+        cat) extra="libutil-oz, raw byte-exact copy, EISDIR refusal"; patch=0011-tail-cat-maux-conformance.patch ;;
+        tail) extra="libutil-oz, LF/CR/CRLF decode, 0x4800 B retained-window cap"; patch=0011-tail-cat-maux-conformance.patch ;;
         *) echo "workstation: no manifest metadata for $t" >&2; exit 1 ;;
     esac
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" \
-        "third_party/src/sbase/$t.c + ports/sbase/patches/0013-maux-wc-cut-paste-raw-io.patch ($extra)" \
+        "third_party/src/sbase/$t.c + ports/sbase/patches/$patch ($extra)" \
         "sbase $SBASE_VERSION" \
         "make -Oz -ffunction-sections -fdata-sections via PORTS_SBASE (build/bin/ports/$t.bin)" \
         "$(sha256sum "$f" | cut -d' ' -f1)" \
@@ -447,9 +450,10 @@ for t in $REQUIRED_CALLERS; do
         { echo "workstation: required caller /bin/$t missing from the image" >&2; exit 1; }
 done
 echo "  required callers present in image /bin: $REQUIRED_CALLERS"
-# A2-3092: the promoted sbase wc/cut/paste replaced the release /bin members;
-# prove every one landed with its built bytes AND that /etc/bin-manifest.txt
-# read back from the image carries the matching name/sha256/bytes row.
+# A2-3092/A2-3335: the promoted sbase wc/cut/paste/cat/tail replaced the
+# release /bin members; prove every one landed with its built bytes AND that
+# /etc/bin-manifest.txt read back from the image carries the matching
+# name/sha256/bytes row.
 # A2-3199: prove the shipped /bin/echo and /bin/printf are byte-identical
 # to the patched maux-patched build outputs named in /etc/bin-manifest.txt.
 "$A2M" cat "$OUT" /etc/bin-manifest.txt >"$W/etc/bin-manifest.readback" ||
@@ -460,12 +464,10 @@ manifest_header=$(head -n 1 "$W/etc/bin-manifest.readback")
 manifest_rows=$(awk 'NR > 1 && NF { n++ } END { print n + 0 }' "$W/etc/bin-manifest.readback")
 # Sbase PORTS_SBASE rows plus patched native sort/uniq, text tools and
 # echo/printf rows (A2-3119 + A2-3199 + A2-3321).
-# A2-3093: keep three wc/cut/paste manifest rows for now; cat/tail bytes
-# are verified separately below.
-manifest_want=$(( $(echo wc cut paste $NATIVE_TEXT_TOOLS | wc -w) + 2 + 2 ))
+manifest_want=$(( $(echo $SBASE_PORTS $NATIVE_TEXT_TOOLS | wc -w) + 2 + 2 ))
 [ "$manifest_rows" -eq "$manifest_want" ] ||
     { echo "workstation: expected $manifest_want manifest rows, got $manifest_rows" >&2; exit 1; }
-for t in wc cut paste; do
+for t in $SBASE_PORTS; do
     grep -Eq " ${t}\$" <<<"$bin_listing" ||
         { echo "workstation: sbase port /bin/$t missing from the image" >&2; exit 1; }
     "$A2M" cat "$OUT" "/bin/$t" >"$W/$t.shipped"
@@ -482,16 +484,7 @@ for t in wc cut paste; do
         { echo "workstation: manifest row for $t does not match shipped /bin/$t (manifest $mbytes:$msha, shipped $abytes:$asha)" >&2; exit 1; }
     echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
-echo "  sbase ports present in image /bin and manifest-verified: wc cut paste"
-# A2-3093: the promoted sbase cat/tail landed with their built bytes.
-for t in cat tail; do
-    grep -Eq " ${t}\$" <<<"$bin_listing" ||
-        { echo "workstation: sbase port /bin/$t missing from the image" >&2; exit 1; }
-    "$A2M" cat "$OUT" "/bin/$t" >"$W/$t.shipped"
-    cmp -s "$W/$t.shipped" "build/bin/ports/$t.bin" ||
-        { echo "workstation: /bin/$t differs from build/bin/ports/$t.bin" >&2; exit 1; }
-done
-echo "  sbase ports present in image /bin: cat tail"
+echo "  sbase ports present in image /bin and manifest-verified: $SBASE_PORTS"
 # Verify the patched native tools against the shipped /bin bytes.
 for t in sort uniq $NATIVE_TEXT_TOOLS; do
     grep -Eq " ${t}\$" <<<"$bin_listing" ||

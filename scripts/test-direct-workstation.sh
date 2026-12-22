@@ -253,6 +253,16 @@ stage_boot() {
     # file/stdin/pipe, exact raw stdout, exit codes and the bar-1 manifest.
     timeout 1800 python3 -I -B scripts/check-a2-3093-workstation-tail-cat-sim.py "$W/sim" \
         "$W/sp.bin" "$W/tc" "$W/ws.hdv" "$ROOT"
+    # A2-3335 PERF-01: same-harness 65C02 cycle comparison of shipped sbase
+    # cat/tail against the replaced native-asm binaries over >=16 KiB files,
+    # stdin and pipes, with exact host-oracle stdout and a +10% ceiling.
+    timeout 1800 python3 -I -B scripts/check-a2-3093-native-cycles.py \
+        --jobs "${A2_WS_JOBS:-4}" "$W/sim" "$W/sp.bin" "$W/cycles" \
+        "$W/ws.hdv" "$ROOT"
+    # A2-3335 MAN-01: old/new binary, BSS and heap deltas plus byte-exact
+    # verification of all five /etc/bin-manifest.txt rows on the card.
+    timeout 300 python3 -I -B scripts/check-a2-3093-tail-cat-size.py \
+        "$W/ws.hdv" "$ROOT"
 }
 
 stage_ssc() {
