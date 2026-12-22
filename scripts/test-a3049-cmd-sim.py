@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """A2-3049: shipped-65C02 /bin/{ls,stat,du,df} command-option HOST suite.
 
-Runs the ACTUAL shipped 65C02 guest binaries (maux-direct-workstation.hdv
-/bin via a2minix; only when the card or a2minix is absent does it loudly fall
-back to the freshly built build/bin/maux-llvm targets, never host GNU tools)
-under a2emu65 with a $FF00 MAUX syscall stub.  The stub implements MLI
+Runs the ACTUAL shipped 65C02 guest binaries extracted from
+maux-direct-workstation.hdv /bin via a2minix (default; requires both the card
+and a2minix) under a2emu65 with a $FF00 MAUX syscall stub.  The explicit
+--targets-only opt-in runs the freshly built build/bin/maux-llvm targets and
+marks its final summary TARGET-ONLY, never shipped-card evidence; host GNU
+tools are never used.  The stub implements MLI
 OPEN/READ/WRITE/CLOSE/GFI+EOF/mode extension/SET_MARK/GET_MARK/GETEOF/FDSTAT/
 TICK/CLOCK plus SYS_VSTATFS/VROOT/DEVLIST/ONLINE/GETPFX over in-memory
 flat-name slots; path matching uses the final component, so D1/FILE resolves
@@ -16,6 +18,7 @@ Missing binaries/emu/merlin = FAIL, never SKIP.  GETPFX supplies the root
 prefix '/' so maux_mkpath dot paths are covered; VROOT/mount enumeration and
 trees needing more than 3 slots stay out of scope.
 """
+import argparse
 import hashlib
 import os
 import re
@@ -26,12 +29,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EMU = Path(os.environ.get("A2EMU65", str(ROOT / "tools/a2emu65")))
-if not EMU.exists():
-    EMU = Path(os.environ.get("A2EMU65", "~/wozix/tools/a2emu65"))
 MERLIN = ROOT / "toolchains/.install/maux-tools/bin/merlin32"
 HDV = Path(os.environ.get("A2_3049_HDV", str(ROOT / "build/disks/maux-direct-workstation.hdv")))
 A2MINIX = Path(os.environ.get("A2_3049_A2MINIX", str(ROOT / "build/tools/a2minix")))
-PATCHED = ROOT / "third_party/src/maux-patched/build"
 TOOLS = ("ls", "stat", "du", "df")
 # In-memory FS layout shared with the stub (state page $BF00).
 STDIN_ADDR, STDOUT_ADDR, STDERR_ADDR = 0xBE00, 0xC900, 0xCD00
@@ -45,15 +45,31 @@ def fail(msg):
     sys.exit(1)
 
 
-def find_bins(work):
-    """Shipped binaries only: HDV /bin preferred (with provenance assert
-    against freshly built targets when present); fallback builds/loads the
-    same shipped targets (patched basename/dirname, maux-llvm touch/ln).
-    The stale patched-tree touch/ln are NEVER used. Missing = FAIL."""
+def find_bins(work, targets_only=False):
+    """Shipped-card binaries by default: extract HDV /bin via a2minix and
+    assert provenance against freshly built targets when present.  Only the
+    explicit --targets-only opt-in uses build/bin/maux-llvm targets, and its
+    summary is marked TARGET-ONLY (not shipped-card evidence). Missing = FAIL."""
     bins = {}
     llvm = ROOT / "build/bin/maux-llvm"
     expected = {t: llvm / (t + ".bin") for t in TOOLS}
-    if HDV.exists() and A2MINIX.exists():
+    if targets_only:
+        for t in TOOLS:
+            p = expected[t]
+            if not p.is_file() or p.stat().st_size == 0:
+                fail(f"--targets-only: missing built 65C02 target {p}")
+            bins[t] = p
+        src = f"TARGET-ONLY built targets under {llvm} (not shipped-card evidence)"
+        print(f"binaries: {src}")
+    else:
+        if not HDV.is_file():
+            fail(f"shipped workstation card not found: {HDV} "
+                 f"(build scripts/build-direct-workstation-image.sh, or pass "
+                 f"--targets-only for an explicit built-target run)")
+        if not A2MINIX.is_file():
+            fail(f"a2minix not found: {A2MINIX} (required to extract shipped "
+                 f"/bin binaries from card {HDV}; build cmd/a2minix, or pass "
+                 f"--targets-only for an explicit built-target run)")
         lr = subprocess.run([str(A2MINIX), "ls", str(HDV), "/bin"], capture_output=True)
         listing = lr.stdout.decode("latin-1").split()
         for t in TOOLS:
@@ -70,16 +86,8 @@ def find_bins(work):
             p = work / (t + ".bin")
             p.write_bytes(r.stdout)
             bins[t] = p
-        src = f"HDV {HDV}"
-    else:
-        for t in TOOLS:
-            p = expected[t]
-            if not p.exists() or p.stat().st_size == 0:
-                fail(f"no shipped {t} target: HDV/a2minix unavailable and {p} missing "
-                     f"(build the workstation card or the maux-llvm/patched target first)")
-            bins[t] = p
-        src = f"shipped-targets (HDV absent; maux-llvm targets under {ROOT}/build)"
-    print(f"binaries: {src}")
+        src = f"shipped-card HDV {HDV} (card-extracted /bin)"
+        print(f"binaries: {src}")
     for t in TOOLS:
         d = bins[t].read_bytes()
         print(f"  /bin/{t}: {len(d)}B md5={hashlib.md5(d).hexdigest()}")
@@ -90,7 +98,7 @@ def build_stub(work):
     if not MERLIN.exists():
         fail(f"merlin32 not found at {MERLIN}")
     if not EMU.exists():
-        fail(f"a2emu65 not found at {EMU} (set A2EMU65)")
+        fail(f"a2emu65 not found at {EMU} (set A2EMU65 or build tools/a2emu65)")
     src = work / "stub.s"
     src.write_text(STUB_SRC)
     r = subprocess.run([str(MERLIN), "stub.s"], cwd=work, capture_output=True, text=True)
@@ -504,7 +512,7 @@ def build_cases():
     add("stat-help-long", "stat", ["--help"], [], b"", exit=0, err=USAGE_STAT)
     add("stat-help-h", "stat", ["-h"], [], b"", exit=0, err=USAGE_STAT)
     add("stat-help-after-operand-not-help", "stat", ["F1", "--help"], [F1],
-        stat_default("F1", F1M, 1000) + f"stat: cannot stat '--help': {NOENT}\n".encode()[0:0], exit=1,
+        stat_default("F1", F1M, 1000), exit=1,
         err=f"stat: cannot stat '--help': {NOENT}\n".encode())
     ZM = {"mode": 0o100000, "blocks": 0}
     add("stat-empty-file-fmt", "stat", ["-c", "%n %s %b %a %f", "Z1"], [F("Z1", b"", ZM)],
@@ -887,9 +895,14 @@ def build_cases():
 
 
 def main():
+    ap = argparse.ArgumentParser(description="A2-3049 shipped 65C02 ls/stat/du/df HOST suite")
+    ap.add_argument("--targets-only", action="store_true",
+                    help="explicit opt-in: run built maux-llvm targets without "
+                         "card/a2minix; summary is marked TARGET-ONLY, not shipped-card evidence")
+    opts = ap.parse_args()
     work = Path(tempfile.mkdtemp(prefix="a3049-sim."))
     try:
-        bins = find_bins(work)
+        bins = find_bins(work, targets_only=opts.targets_only)
         stub, gate, halt = build_stub(work)
         g = Guest(work, bins, stub, gate, halt)
         cases = build_cases()
@@ -913,8 +926,11 @@ def main():
                 npass += 1
                 per_tool[tool][0] += 1
                 print(f"pass {name} (exit={status}, {len(out)}B stdout)")
+        mode = ("TARGET-ONLY built-targets (not shipped-card evidence)"
+                if opts.targets_only else "shipped-card binaries")
         print(f"A2-3049: {npass}/{len(cases)} cases pass (" +
-              ", ".join(f"{t} {per_tool[t][0]}/{per_tool[t][1]}" for t in sorted(per_tool)) + ")")
+              ", ".join(f"{t} {per_tool[t][0]}/{per_tool[t][1]}" for t in sorted(per_tool)) +
+              f") [{mode}]")
         return 0 if npass == len(cases) else 1
     finally:
         import shutil
