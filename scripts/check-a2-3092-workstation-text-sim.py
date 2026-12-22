@@ -400,9 +400,9 @@ for tool in ('wc', 'cut', 'paste'):
 
 mrc_m, mraw_m = a2cat(CARD, '/etc/bin-manifest.txt')
 mlines = mraw_m.decode('latin-1').splitlines() if mrc_m == 0 else []
-check(mrc_m == 0 and len(mlines) == 6,
-      'card /etc/bin-manifest.txt is readable with header + 5 rows '
-      '(wc/cut/paste sbase ports + sort/uniq native ports, A2-3119)',
+check(mrc_m == 0 and len(mlines) == 8,
+      'card /etc/bin-manifest.txt is readable with header + 7 rows '
+      '(wc/cut/paste sbase + sort/uniq native A2-3119 + echo/printf native A2-3199)',
       'rc=%d lines=%d' % (mrc_m, len(mlines)))
 check(bool(mlines) and mlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
@@ -418,6 +418,18 @@ for tool in ('wc', 'cut', 'paste'):
           fields[5] == str(len(bcard2)) and
           all(fields[i] for i in (1, 2, 3, 6)) and
           '0013-maux-wc-cut-paste' in fields[1],
+          'card manifest /bin/%s row sha256/bytes match shipped bytes'
+          % tool,
+          repr(rows[:1]))
+for tool in ('echo', 'printf'):
+    brc2, bcard2 = a2cat(CARD, '/bin/' + tool)
+    rows = [l for l in mlines[1:] if l.startswith(tool + '\t')]
+    fields = rows[0].split('\t') if len(rows) == 1 else []
+    want_sha = hashlib.sha256(bcard2).hexdigest() if brc2 == 0 else ''
+    check(len(rows) == 1 and len(fields) == 7 and
+          fields[0] == tool and fields[4] == want_sha and
+          fields[5] == str(len(bcard2)) and
+          all(fields[i] for i in (1, 2, 3, 6)),
           'card manifest /bin/%s row sha256/bytes match shipped bytes'
           % tool,
           repr(rows[:1]))
