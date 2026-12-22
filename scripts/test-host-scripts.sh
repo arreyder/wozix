@@ -778,6 +778,12 @@ python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
     python3 -I -B "$REPO_ROOT/scripts/test-a2-3103-cmd-sim.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
     # Drop-in host/cmd-opt suites (scripts/host-tests.d/*.py, *.sh), stdin-isolated via mapfile + </dev/null.
     bash "$REPO_ROOT/scripts/run-host-dropins.sh" "$REPO_ROOT/scripts/host-tests.d" all
+    echo "== host-scripts: shipped 65C02 ln/readlink cmdsim suite (A2-3201) =="
+    if [ -s "$REPO_ROOT/build/disks/maux-direct-workstation.hdv" ]; then
+        python3 -I -B "$REPO_ROOT/scripts/test-cmdsim-ln-readlink.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
+    else
+        echo "host-scripts: ln/readlink cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally)"
+    fi
 }
 
 job_tnfs() {
