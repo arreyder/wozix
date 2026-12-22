@@ -63,10 +63,36 @@ link_cached_deps() {
   if [[ -L $dir/.deps && ! -f $dir/.deps/dependencies.mk ]]; then
     rm -f "$dir/.deps"
   fi
-  if [[ ! -f $dir/.deps/dependencies.mk && -n ${A2_MAUX_DEPS_CACHE:-} && -f $A2_MAUX_DEPS_CACHE/dependencies.mk ]]; then
-    rm -rf "$dir/.deps"
-    ln -s "$A2_MAUX_DEPS_CACHE" "$dir/.deps"
+  if [[ -f $dir/.deps/dependencies.mk ]]; then
+    return 0
   fi
+  local cache="${A2_MAUX_DEPS_CACHE:-}"
+  if [[ -z $cache || ! -f $cache/dependencies.mk || ! -f $cache/provisioned.json || ! -f $dir/dependencies.lock.json ]]; then
+    return 0
+  fi
+  local want_sha got_sha
+  want_sha=$(sha256sum "$dir/dependencies.lock.json" | awk '{print $1}')
+  got_sha=$(python3 -I -B - "$cache/provisioned.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("lock_sha256", ""))
+except Exception:
+    pass
+PY
+)
+  if [[ -z $got_sha || $got_sha != "$want_sha" ]]; then
+    log "maux-deps cache rejected (lock_sha256 mismatch: cache=${got_sha:-missing} want=$want_sha); falling back to bootstrap-deps"
+    return 0
+  fi
+  if [[ -f $dir/scripts/check_dependencies.py ]]; then
+    if ! PATH="$TOOLS/bin:$PATH" python3 "$dir/scripts/check_dependencies.py" --tier build --deps-root "$cache" >/dev/null 2>&1; then
+      log "maux-deps cache rejected (check_dependencies.py failed for $cache); falling back to bootstrap-deps"
+      return 0
+    fi
+  fi
+  rm -rf "$dir/.deps"
+  ln -s "$cache" "$dir/.deps"
+  log "linked verified maux-deps cache: $cache (lock_sha256=${want_sha:0:12}...)"
 }
 
 mk() { PATH="$TOOLS/bin:$PATH" make -C "$MAUX" "$@"; }
@@ -144,8 +170,9 @@ check_patched() {
 
 case "${1:-all}" in
   tools) tools ;; clone) clone ;; build) build ;; check) check ;; compare) compare ;;
+  link-deps) link_cached_deps "${2:?dir required}" ;;
   patched) tools; patched ;;
   check-patched) tools; check_patched ;;
   all) tools; clone; build; compare ;;
-  *) echo "usage: $0 [tools|clone|build|check|compare|all|patched|check-patched]" >&2; exit 2 ;;
+  *) echo "usage: $0 [tools|clone|build|check|compare|link-deps <dir>|all|patched|check-patched]" >&2; exit 2 ;;
 esac
