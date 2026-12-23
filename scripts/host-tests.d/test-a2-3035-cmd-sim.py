@@ -13,9 +13,15 @@ build/tools/a2minix and, when the build tree is present, cross-checked against
 the patched maux / llvm-mos build outputs.  Missing card/emulator/toolchain is
 a setup failure (rc 2), never a silent pass: by default this script requires
 the staged workstation HDV and runs the 65C02 binary sim cases.  The explicit
---cardless-structural-only flag (used by --host-only and by pre-card
-host-scripts) runs only tracked structural/wiring/fixture invariants, with
-0 binary cases, no compilation and no boots.
+--cardless-structural-only flag runs only tracked structural/wiring/fixture
+invariants, with 0 binary cases, no compilation and no boots; it is an
+explicit manual structural mode, never used by scripts/run-host-dropins.sh
+(whose all mode invokes this drop-in with zero arguments and requires the
+staged card).
+
+This suite is a standalone drop-in at scripts/host-tests.d/test-a2-3035-cmd-sim.py
+so scripts/run-host-dropins.sh discovers and invokes it with zero arguments;
+shared host/trunk gate scripts therefore need no registry edit.
 
 Pinned known gaps (XFAIL): xargs only treats high-bit CR ($8D) as a token
 delimiter, so low LF/CRLF input is not split; xargs' 255-byte token buffer
@@ -50,7 +56,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+# Standalone drop-in: stdlib only, so no scripts/ sys.path bootstrap is needed.
+ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "/root/a3035"
 CR = b"\x8d"
 HSP = b"\xa0"
@@ -1256,43 +1263,32 @@ def run_stage(stage, cases, a2m, sim, sp, template, work):
 
 
 def cardless_check():
+    me = (ROOT / "scripts" / "host-tests.d" /
+          "test-a2-3035-cmd-sim.py")
     required = [
         ROOT / "apps" / "maux" / "which.c",
         ROOT / "apps" / "maux" / "which_core.h",
-        ROOT / "scripts" / "test-a2-3035-cmd-sim.py",
+        me,
+        ROOT / "scripts" / "host-tests.d" / "README.md",
+        ROOT / "scripts" / "run-host-dropins.sh",
         ROOT / "scripts" / "test-host-scripts.sh",
-        ROOT / "scripts" / "test-trunk-ci.sh",
-        ROOT / "scripts" / "integration-gate.sh",
     ]
     for p in required:
         if not p.is_file():
             raise RuntimeError("tracked file missing: %s" % p)
+    if me.is_symlink() or Path(__file__).resolve() != me.resolve():
+        raise RuntimeError("drop-in is not the regular tracked file %s" % me)
+    if (ROOT / "scripts" / "test-a2-3035-cmd-sim.py").exists():
+        raise RuntimeError("stale scripts/test-a2-3035-cmd-sim.py still present")
     patch_dir = ROOT / "third_party" / "patches" / "maux"
     if not patch_dir.is_dir() or not list(patch_dir.glob("*.patch")):
         raise RuntimeError("tracked maux patch stack missing")
     host = (ROOT / "scripts" / "test-host-scripts.sh").read_text()
-    trunk = (ROOT / "scripts" / "test-trunk-ci.sh").read_text()
-    for label, txt in (("test-host-scripts.sh", host),
-                       ("test-trunk-ci.sh", trunk)):
-        if "test-a2-3035-cmd-sim.py --cardless-structural-only" not in txt:
-            raise RuntimeError("%s does not explicitly wire the cardless "
-                               "structural mode of test-a2-3035-cmd-sim.py" %
-                               label)
-    card_required = ("env A2_3035_HDV=\"$card\" python3 -I -B "
-                     "scripts/test-a2-3035-cmd-sim.py")
-    if card_required not in trunk:
-        raise RuntimeError("test-trunk-ci.sh does not wire the card-required "
-                           "test-a2-3035-cmd-sim.py invocation with the "
-                           "freshly built card path")
-    gate = (ROOT / "scripts" / "integration-gate.sh").read_text()
-    if card_required not in gate:
-        raise RuntimeError("integration-gate.sh does not wire the "
-                           "card-required test-a2-3035-cmd-sim.py invocation "
-                           "with the staged card path")
-    if "--cardless-structural-only" in gate:
-        raise RuntimeError("integration-gate.sh must not pass "
-                           "--cardless-structural-only to the card-required "
-                           "cmd-sim stage")
+    dropins = (ROOT / "scripts" / "run-host-dropins.sh").read_text()
+    if "run-host-dropins.sh" not in host or "host-tests.d" not in host:
+        raise RuntimeError("test-host-scripts.sh does not invoke scripts/run-host-dropins.sh on scripts/host-tests.d")
+    if "a2-host-only" not in dropins:
+        raise RuntimeError("run-host-dropins.sh lacks a2-host-only handling")
     # Keep the case/fixture tables fail-closed even without a card.
     paths = make_paths()
     files, dirs = fixture_files(paths, b"placeholder-echo")
