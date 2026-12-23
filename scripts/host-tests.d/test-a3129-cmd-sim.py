@@ -23,20 +23,26 @@ Observed shipped-card behavior pinned by this suite (do not silently update
 these oracles when binaries change; diagnose the change instead):
 
   * maux_mount()/maux_umount() pass a nested length-prefixed path pointer in
-    the 4-byte SYS_VROOT block; on the direct kernel the Bank-59 path_arg()
-    reads it as $40 (E_PATH), mapping to errno 2 ENOENT.  Every attach fails:
-    direct `mount <dev> <dir>` prints `mount: cannot mount <dir> (2)` rc 1;
-    `mount -a` overwrites errno with ENODEV and prints `(19)` rc 1.  Since no
-    non-root mount can exist, umount/unmount paths are `not mounted` and
-    /etc/mtab is never rewritten.  mount list (op 6) works.
+    the 4-byte SYS_VROOT block; the direct kernel copies ops 1/2 into
+    PRC_PATHBUF and passes its Main pointer to Bank 59 (A2-3139).  A free
+    fixed point attaches: `mount /dev/s7d2 /mnt` returns 0, publishes the
+    `/mnt` row, and rewrites /etc/mtab; `mount -t minix2 ...` and
+    `mount -a` follow the same path.  An occupied point or already-mounted
+    unit is EBUSY (16); mount -a maps attach failures to ENODEV (19).  Root
+    and non-point arguments are EINVAL (22).  `umount /mnt` detaches the
+    point and rewrites mtab; the root guard and not-mounted diagnostics are
+    unchanged.  mount list (op 6) always returns the live table.
+  * Mounting unit 2 marks its superblock s_state=0 (rw_mark_dirty); umount
+    flushes the data but does not write s_state=1, so the saved unit-2 image
+    differs from the original only in that byte until a sync.
   * /etc/fstab is split only on LF $0A by mount -a; mnt_fstab_line() stops at
     ASCII CR $0D and LF $0A, not at Apple II CR $8D.  Thus LF and ASCII CRLF
     parse, while $8D is carried into the last field (breaking noauto) or
     turns a multi-row maux-text fstab into one malformed long row.
   * mnt_fstab_line() ignores the filesystem type field, caps point at 9
-    bytes, dev at 19 bytes, rejects 5+ fields, and only skips rows whose
-    point is `/` or already in the initial units table; unit duplicate checks
-    in mount -a still happen only after the (failing) attach path.
+    bytes, dev at 19 bytes, rejects 5+ fields, and skips rows whose point is
+    `/` or already mounted; an occupied unit on a free point is EBUSY and
+    mount -a reports it as ENODEV (19).
   * mount/umount/sync/df write maux text to stdout/stderr: every byte has bit
     7 set and lines end $8D (Apple II CR), never raw LF/CR.  This suite
     asserts that exact raw polarity for every captured command segment.
@@ -44,8 +50,9 @@ these oracles when binaries change; diagnose the change instead):
 Checks fail closed: missing card, card tool, local build/bin/maux-llvm
 provenance target, sim sources, llvm-mos compiler, card-vs-local drift,
 source-card mutation, run-card tool mutation, raw CR/LF in captures, serial
-stream corruption, sentinel /etc/mtab changes, unit-2 changes or fsck
-failures all FAIL (never SKIP; no A2_ALLOW_SKIP).
+stream corruption, unexpected /etc/mtab contents, unit-2 data changes
+beyond the expected s_state marker, or unexpected fsck findings all FAIL
+(never SKIP; no A2_ALLOW_SKIP).
 
 usage: python3 -I -B scripts/host-tests.d/test-a3129-cmd-sim.py
 """
@@ -263,6 +270,17 @@ def pipe_model(inner_rc, inner_out, mode):
 # --- independent mount/umount / fstab model ------------------------------
 
 FIXED_POINTS = (b'/', b'/mnt', b'/home')
+MNT_POINT_NAMES = ('/', '/mnt', '/home')
+
+
+def mnt_row_model(unit, slot):
+    dev = '/dev/s7d%d' % unit if unit <= 2 else '/dev/s7u%d' % unit
+    return '%s on %s type minix2 (rw)\n' % (dev, MNT_POINT_NAMES[slot])
+
+
+def mount_rows(state):
+    return ''.join(mnt_row_model(u, i)
+                   for i, u in enumerate(state['units']) if u)
 
 
 def mxm_parse_dev_model(dev):
@@ -334,11 +352,11 @@ def mnt_fstab_line_model(line):
                      'noauto': noauto}
 
 
-def mount_all_model(fstab_bytes, missing=False):
+def mount_all_model(fstab_bytes, state, missing=False):
     if missing:
         return 1, 'mount: cannot read /etc/fstab (2)\n'
     data = (fstab_bytes or b'')[:512]
-    units = [1, 0, 0]
+    units = state['units']
     rc = 0
     out = ''
     i = 0
@@ -356,24 +374,29 @@ def mount_all_model(fstab_bytes, missing=False):
                 rc = 1
             elif point_slot == 0 or units[point_slot]:
                 pass
+            elif parsed[1] in units:
+                # An already-mounted unit on a free point is EBUSY in Bank 59;
+                # mount_all() replaces errno with ENODEV 19 before printing.
+                out += 'mount: cannot mount %s (19)\n' % e['point'].decode('latin-1')
+                rc = 1
+            elif parsed[1] == 2:
+                units[point_slot] = parsed[1]
             else:
-                # Observed direct-card attach result: Bank-59 path_arg()
-                # returns $40 (E_PATH -> errno 2); mount_all() replaces errno
-                # with ENODEV 19 before printing.
+                # Only the card's unit-2 volume is attachable here.
                 out += 'mount: cannot mount %s (19)\n' % e['point'].decode('latin-1')
                 rc = 1
         i = j + 1
     return rc, out
 
 
-def mount_cli_model(args, fstab_bytes, fstab_missing=False):
+def mount_cli_model(args, state, fstab_bytes, fstab_missing=False):
     if cli_help_model(args, False):
         return 0, MOUNT_USAGE
     argc = len(args) + 1
     if argc == 1:
-        return 0, MOUNT_ROW
+        return 0, mount_rows(state)
     if argc == 2 and args[0] == '-a':
-        return mount_all_model(fstab_bytes, fstab_missing)
+        return mount_all_model(fstab_bytes, state, fstab_missing)
     if argc == 3:
         dev, d = args[0], args[1]
     elif (argc == 5 and args[0] == '-t' and args[1] == 'minix2'):
@@ -383,15 +406,30 @@ def mount_cli_model(args, fstab_bytes, fstab_missing=False):
     parsed = mxm_parse_dev_model(dev)
     if parsed is None or parsed[0] != BOOT_SLOT:
         return 1, f'mount: not a unit of this card: {dev} (22)\n'
-    # Observed direct-card attach result (see docstring): $40 -> errno 2.
-    return 1, f'mount: cannot mount {d} (2)\n'
+    # maux_mkpath canonicalises the relative/trailing path from cwd "/".
+    n = d if d.startswith('/') else '/' + d
+    while len(n) > 1 and n.endswith('/'):
+        n = n[:-1]
+    units = state['units']
+    if n == '/mnt':
+        slot = 1
+    elif n == '/home':
+        slot = 2
+    else:
+        return 1, f'mount: cannot mount {d} (22)\n'
+    if units[slot] or parsed[1] in units:
+        return 1, f'mount: cannot mount {d} (16)\n'
+    if parsed[1] != 2:
+        return 1, f'mount: cannot mount {d} (19)\n'
+    units[slot] = parsed[1]
+    return 0, ''
 
 
-def umount_cli_model(args):
+def umount_cli_model(args, state):
     if len(args) != 1:
         return 2, UMOUNT_USAGE
     arg = args[0]
-    units = [1, 0, 0]
+    units = state['units']
     slot = None
     if arg.startswith('/dev/'):
         parsed = mxm_parse_dev_model(arg)
@@ -408,7 +446,8 @@ def umount_cli_model(args):
         return 1, f'umount: not mounted: {arg}\n'
     if slot == 0:
         return 1, UMOUNT_ROOT
-    return 1, f'umount: {arg}: busy (2)\n'
+    units[slot] = 0
+    return 0, ''
 
 
 # --- fixtures ------------------------------------------------------------
@@ -756,7 +795,7 @@ def make_df_sync_cases(stats):
 
 def make_mount_cases():
     cases = []
-    state = {'fixture': 'lf', 'missing': False}
+    state = {'fixture': 'lf', 'missing': False, 'units': [1, 0, 0]}
 
     def add(desc, cmd, rc, out, setup=None):
         cases.append(Case(desc, cmd, setup or '', rc, out))
@@ -770,7 +809,7 @@ def make_mount_cases():
             setup = f'cp {FIX_D}/{fixture} /etc/fstab >/tmp/setup 2>&1'
             state['fixture'] = fixture
             state['missing'] = False
-        rc, out = mount_cli_model(['-a'], FSTAB.get(fixture),
+        rc, out = mount_cli_model(['-a'], state, FSTAB.get(fixture),
                                   state['missing'])
         add(desc, cmd, rc, out, setup)
 
@@ -799,19 +838,19 @@ def make_mount_cases():
     # stdin & pipe forms against a known fstab
     add_fstab('mount -a stdin ignored lf', 'lf')
     add('mount stdin ignored', 'mount < /etc/fstab',
-        *mount_cli_model([], FSTAB[state['fixture']]))
+        *mount_cli_model([], state, FSTAB[state['fixture']]))
     add('mount -a stdin ignored', 'mount -a < /root/a3129m/fx/lf',
-        *mount_cli_model(['-a'], FSTAB[state['fixture']]))
+        *mount_cli_model(['-a'], state, FSTAB[state['fixture']]))
     add('mount -a devnull stdin', 'mount -a < /dev/null',
-        *mount_cli_model(['-a'], FSTAB[state['fixture']]))
+        *mount_cli_model(['-a'], state, FSTAB[state['fixture']]))
     add('echo / | mount -a', 'echo / | mount -a',
-        *mount_cli_model(['-a'], FSTAB[state['fixture']]))
+        *mount_cli_model(['-a'], state, FSTAB[state['fixture']]))
     add('mount | cat', 'mount | cat',
-        *pipe_model(*mount_cli_model([], FSTAB[state['fixture']]), 'cat'))
+        *pipe_model(*mount_cli_model([], state, FSTAB[state['fixture']]), 'cat'))
     add('mount | wc -c', 'mount | wc -c',
-        *pipe_model(*mount_cli_model([], FSTAB[state['fixture']]), 'wc -c'))
+        *pipe_model(*mount_cli_model([], state, FSTAB[state['fixture']]), 'wc -c'))
     add('mount | wc -l', 'mount | wc -l',
-        *pipe_model(*mount_cli_model([], FSTAB[state['fixture']]), 'wc -l'))
+        *pipe_model(*mount_cli_model([], state, FSTAB[state['fixture']]), 'wc -l'))
 
     mount_cli_specs = [
         ('mount no args', 'mount', []),
@@ -867,7 +906,7 @@ def make_mount_cases():
          ['-t', 'minix2', '/dev/s7d2', '/mnt']),
     ]
     for desc, cmd, args in mount_cli_specs:
-        add(desc, cmd, *mount_cli_model(args, FSTAB[state['fixture']]))
+        add(desc, cmd, *mount_cli_model(args, state, FSTAB[state['fixture']]))
 
     umount_specs = [
         ('umount', 'umount', []),
@@ -908,20 +947,22 @@ def make_mount_cases():
          ['/dev/s7d2', 'extra']),
     ]
     for desc, cmd, args in umount_specs:
-        add(desc, cmd, *umount_cli_model(args))
+        add(desc, cmd, *umount_cli_model(args, state))
 
-    add('umount stdin ignored', 'umount < /etc/fstab', *umount_cli_model([]))
-    add('echo /mnt | umount', 'echo /mnt | umount', *umount_cli_model([]))
+    add('umount stdin ignored', 'umount < /etc/fstab',
+        *umount_cli_model([], state))
+    add('echo /mnt | umount', 'echo /mnt | umount',
+        *umount_cli_model([], state))
     add('umount /mnt 2>&1 | wc -c', 'umount /mnt 2>&1 | wc -c',
-        *pipe_model(*umount_cli_model(['/mnt']), 'wc -c'))
+        *pipe_model(*umount_cli_model(['/mnt'], state), 'wc -c'))
     add('umount / 2>&1 | wc -c', 'umount / 2>&1 | wc -c',
-        *pipe_model(*umount_cli_model(['/']), 'wc -c'))
+        *pipe_model(*umount_cli_model(['/'], state), 'wc -c'))
     add('umount /dev/s7d1 2>&1 | wc -c', 'umount /dev/s7d1 2>&1 | wc -c',
-        *pipe_model(*umount_cli_model(['/dev/s7d1']), 'wc -c'))
+        *pipe_model(*umount_cli_model(['/dev/s7d1'], state), 'wc -c'))
     add('umount /mnt 2>&1 | cat', 'umount /mnt 2>&1 | cat',
-        *pipe_model(*umount_cli_model(['/mnt']), 'cat'))
+        *pipe_model(*umount_cli_model(['/mnt'], state), 'cat'))
     add('umount / 2>&1 | cat', 'umount / 2>&1 | cat',
-        *pipe_model(*umount_cli_model(['/']), 'cat'))
+        *pipe_model(*umount_cli_model(['/'], state), 'cat'))
     return cases, state
 
 
@@ -1112,6 +1153,7 @@ def main():
         stxt.write_bytes(b'subfile\n')
         a2m('put', u2, stxt, '/sub/s.txt', '--mode', '0644')
         u2_before = sha_file(u2)
+        u2_before_bytes = u2.read_bytes()
 
         run_m = work / 'mount-run.hdv'
         shutil.copyfile(CARD, run_m)
@@ -1181,13 +1223,15 @@ def main():
         try:
             r_mtab = subprocess.run([str(A2M), 'cat', str(saved_m), '/etc/mtab'],
                                     capture_output=True)
-            if r_mtab.returncode == 0 and r_mtab.stdout == MTAB_SENTINEL:
-                art_ok('/etc/mtab staged sentinel unchanged by failed mounts')
+            want_mtab = MOUNT_ROW.encode('ascii')
+            if r_mtab.returncode == 0 and r_mtab.stdout == want_mtab:
+                art_ok('/etc/mtab rewritten to the root-only row after mount/umount')
             else:
-                art_bad('/etc/mtab staged sentinel unchanged by failed mounts',
+                art_bad('/etc/mtab rewritten to the root-only row after mount/umount',
                         f'rc={r_mtab.returncode} got={r_mtab.stdout!r}')
         except Exception as e:
-            art_bad('/etc/mtab staged sentinel unchanged by failed mounts', str(e))
+            art_bad('/etc/mtab rewritten to the root-only row after mount/umount',
+                    str(e))
         want_fstab = FSTAB[final_state['fixture']]
         try:
             r_fstab = subprocess.run([str(A2M), 'cat', str(saved_m), '/etc/fstab'],
@@ -1200,17 +1244,40 @@ def main():
         except Exception as e:
             art_bad('/etc/fstab final fixture unchanged by mount/umount', str(e))
         try:
+            saved_u2_bytes = saved_u2.read_bytes() if saved_u2.is_file() else b''
             fsck_u = subprocess.run([str(A2M), 'fsck', str(saved_u2)],
                                     capture_output=True, text=True)
-            same_u = saved_u2.is_file() and sha_file(saved_u2) == u2_before
-            if (fsck_u.returncode == 0 and
-                    'clean' in fsck_u.stdout.lower() and same_u):
-                art_ok('unit-2 Minix volume unchanged and fsck clean')
+            fsck_text = fsck_u.stdout + fsck_u.stderr
+            state_off = 1024 + 18            # Minix v2 superblock s_state
+            same_rest = (len(saved_u2_bytes) == len(u2_before_bytes) and
+                         saved_u2_bytes[:state_off] == u2_before_bytes[:state_off] and
+                         saved_u2_bytes[state_off + 2:] == u2_before_bytes[state_off + 2:])
+            dirty_only = (u2_before_bytes[state_off:state_off + 2] == b'\x01\x00' and
+                          saved_u2_bytes[state_off:state_off + 2] == b'\x00\x00' and
+                          fsck_u.returncode == 1 and
+                          'found 1 problem(s)' in fsck_text and
+                          's_state=0' in fsck_text)
+            clean_copy = work / 'u2-state-clean.minix'
+            clean_copy.write_bytes(saved_u2_bytes[:state_off] +
+                                   u2_before_bytes[state_off:state_off + 2] +
+                                   saved_u2_bytes[state_off + 2:])
+            fsck_c = subprocess.run([str(A2M), 'fsck', str(clean_copy)],
+                                    capture_output=True, text=True)
+            clean_ok = (fsck_c.returncode == 0 and
+                        'clean' in fsck_c.stdout.lower())
+            if same_rest and dirty_only and clean_ok:
+                art_ok('unit-2 data unchanged; only the mounted s_state=0 '
+                       'dirty marker remains (clean after restoring s_state=1)')
             else:
-                art_bad('unit-2 Minix volume unchanged and fsck clean',
-                        f'rc={fsck_u.returncode} same={same_u}')
+                art_bad('unit-2 data unchanged; only the mounted s_state=0 '
+                        'dirty marker remains (clean after restoring s_state=1)',
+                        f'rc={fsck_u.returncode} same_rest={same_rest} '
+                        f'dirty_only={dirty_only} clean_ok={clean_ok} '
+                        f'got={fsck_text!r}')
         except Exception as e:
-            art_bad('unit-2 Minix volume unchanged and fsck clean', str(e))
+            art_bad('unit-2 data unchanged; only the mounted s_state=0 '
+                    'dirty marker remains (clean after restoring s_state=1)',
+                    str(e))
 
         # run-card tool bytes unchanged in both copies
         for label, saved in (('df/sync', saved_d), ('mount', saved_m)):

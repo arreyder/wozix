@@ -13,6 +13,20 @@ the user address instead of the caller's buffer.
 Copy ops 1/2 into PRC_PATHBUF with PCPY_MLI_RAW and point the MLI
 parmlist there using PRC_PBUF_PARM. Retain A2-3306's separate op 6
 Main-side row staging in PRC_PARM+6 and its caller copyout.
+
+KERN-01 contracts:
+* Carry: bcs :perr4 falls through with C=0 and PRC_PBUF_PARM (0019)
+is only lda/sta/lda/sta/rts, which preserves carry, so lda #$F0 +
+adc PRC_PARM selects $F1 for op 1 and $F2 for op 2.
+* Serialization: VR_OTHER runs in the SYS_VROOT syscall context. The
+door (ffpage.s SEI -> KRN_ENTRY) keeps interrupts masked while
+PCPY_MLI_RAW fills the kernel-private PRC_PATHBUF; :send then raises
+K_NOSWITCH before CLI and the MLI call, so no task switch or nested
+syscall can reuse PRC_PATHBUF while Bank 59 reads the staged path.
+* Error/stack: PCPY_MLI_RAW rejects a path length >= 65 (or an invalid
+user read) with C=1 before K_NOSWITCH is raised; bcs :perr4 reaches a
+bare rts. PCPY_MLI_RAW and PRC_PBUF_PARM each balance their own
+JSR/RTS frame, so page-1 stack depth is unchanged on success and error.
 ---
  src/kernel/procdev.s | 12 ++++++------
  1 file changed, 6 insertions(+), 6 deletions(-)

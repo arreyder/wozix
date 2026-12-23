@@ -317,6 +317,11 @@ static void test_mount_helpers(void)
     memset(pd, 0, sizeof pd);
     pd[0] = 0;                                  /* cur: root */
     pd[1] = 1; pd[2] = 2; pd[3] = 0;            /* units: root, /mnt off, /home off */
+    /* A2-3139 EVID-02: mnt_attach must invalidate both real cache slots
+     * (MX_CACHE_SLOTS=2) and must never touch pd+2114 past cache[1]. */
+    pd[50] = 0xA5;                              /* cache[0].valid */
+    pd[1082] = 0xA5;                            /* cache[1].valid */
+    pd[2114] = 0xA5;                            /* OOB sentinel (was stz pd+2114) */
     flush_ret = 0; flush_calls = 0; drop_calls = 0;
     copy_dst = 0; copy_len = 0; copy_val = 0;
     strcpy(path, "/mnt/b.txt");
@@ -324,6 +329,9 @@ static void test_mount_helpers(void)
     CHECK(r == 0 && pd[0] == 1 && !strcmp(path, "/b.txt"),
           "path_enter /mnt routes slot 1 and strips the prefix: r %u cur %u path '%s'",
           r, pd[0], path);
+    CHECK(pd[50] == 0 && pd[1082] == 0 && pd[2114] == 0xA5,
+          "mnt_attach cleared cache[0]/cache[1] and preserved pd+2114 (%02X %02X %02X)",
+          pd[50], pd[1082], pd[2114]);
     CHECK(copy_dst == 0x12FC && copy_len == 1 && copy_val == 2,
           "path_enter publishes /mnt's unit 2 at $12FC (dst $%04X len %u val %u)",
           copy_dst, copy_len, copy_val);

@@ -9,7 +9,8 @@ a2minix) proves, from real guest bytes:
     synthetic root table (bin, usr, etc, tmp, dev, mnt);
   * `/mnt` is an ordinary empty directory before a mount -- the SDK no
     longer falls back to the synthetic volume table when SYS_VROOT op 5
-    succeeds with 0 for an ordinary path;
+    succeeds with 0 for an ordinary path, while `/dev` still lists the
+    synthetic fixed device names;
   * `mount /dev/s7d2 /mnt` returns 0 and the op 6 table row appears;
     the path was copied into Main for Bank 59 instead of forwarding the
     user-bank pointer;
@@ -19,7 +20,11 @@ a2minix) proves, from real guest bytes:
     the root-umount guard and a second mount at /home all behave;
   * `mount -a` mounts an /etc/fstab row and skips noauto;
   * the guest write survives umount and a remount in the saved unit-2
-    image.
+    image;
+  * over-long op 1/op 2 paths (length byte 65) are refused as ERR_INVAL
+    by PCPY_MLI_RAW before K_NOSWITCH/MLI, and a valid mount/umount still
+    works afterwards with the kernel stack above its floor (the failing
+    path-copy branch's :perr4 return is stack-balanced).
 
 usage: check-mount-vroot-sim.py SIM SPROM WORKDIR CARD
 """
@@ -54,14 +59,30 @@ host(A2M, 'mkfs', '-2', '-n', '30', '-i', '256', '-z', '4096', unit2)
 b_txt = os.path.join(W, 'b.txt')
 n_txt = os.path.join(W, 'n.txt')
 fstab = os.path.join(W, 'fstab')
-open(b_txt, 'w').write('second volume\n')
-open(n_txt, 'w').write('nested file\n')
-open(fstab, 'w').write('/dev/s7d2 /mnt minix2 rw\n'
-                       '/dev/s7d2 /home minix2 rw,noauto\n')
+with open(b_txt, 'w') as f:
+    f.write('second volume\n')
+with open(n_txt, 'w') as f:
+    f.write('nested file\n')
+with open(fstab, 'w') as f:
+    f.write('/dev/s7d2 /mnt minix2 rw\n'
+            '/dev/s7d2 /home minix2 rw,noauto\n')
 host(A2M, 'put', unit2, b_txt, '/b.txt', '--mode', '0644')
 host(A2M, 'mkdir', unit2, '/sub', '--mode', '0755')
 host(A2M, 'put', unit2, n_txt, '/sub/n.txt', '--mode', '0644')
 host(A2M, 'put', card, fstab, '/root/fstab.test', '--mode', '0644')
+
+# A2-3139 KERN-01: supplemental guest probe for the failing PCPY_MLI_RAW
+# branch (SYS_VROOT op 1/2 with a 65-byte path).  It is built against the
+# worktree SDK and staged only into this disposable card copy; all shipped
+# /, /mnt, mount and umount checks still run the card's own binaries.
+badpath_src = os.path.join(ROOT, 'os', 'maux', 'direct', 'test',
+                           'vroot_badpath.c')
+badpath_bin = os.path.join(W, 'vroot_badpath')
+subprocess.run([os.path.join(ROOT, 'sdk', 'maux', 'bin',
+                             'mos-maux-clang'), '-Os', '-o', badpath_bin,
+                badpath_src], check=True)
+host(A2M, 'put', card, badpath_bin, '/bin/vrootbad', '--mode', '0755',
+     '--gid', '2048')
 
 boot = os.path.join(W, 'mountvroot.boot')
 with open(card, 'rb') as f, open(boot, 'wb') as g:
@@ -70,7 +91,7 @@ with open(card, 'rb') as f, open(boot, 'wb') as g:
 L = ' >>/root/mv.log 2>&1'
 steps = [
     '{ echo S1; ls /; echo RC=$?; }' + L,
-    '{ echo S2; ls -a /mnt; echo RC=$?; mount; }' + L,
+    '{ echo S2; ls -a /mnt; echo RC=$?; mount; ls /dev; echo D=$?; }' + L,
     '{ echo S3; mount /dev/s7d2 /mnt; echo M=$?; mount; ls /mnt; '
     'cat /mnt/b.txt; cat /mnt/sub/n.txt; }' + L,
     '{ echo S4; echo guest-wrote >/mnt/new.txt; echo W=$?; '
@@ -87,6 +108,8 @@ steps = [
     'cat /mnt/new.txt; umount /mnt; echo U9=$?; }' + L,
     '{ echo S11; mount /dev/s7d2 /var; echo V=$?; '
     'mount /dev/s7d2 /mnt/x; echo X=$?; mount; }' + L,
+    '{ echo S12; vrootbad; echo O=$?; mount /dev/s7d2 /mnt; echo M=$?; '
+    'umount /mnt; echo U=$?; mount; }' + L,
 ]
 saved = os.path.join(W, 'mountvroot-after.hdv')
 saved_unit2 = os.path.join(W, 'unit2-after.minix')
@@ -139,7 +162,7 @@ def has(n, want):
     return want in section(n)
 
 
-check(st.get('minsp', '0') and int(st['minsp'], 16) >= STACK_FLOOR and
+check('minsp' in st and int(st['minsp'], 16) >= STACK_FLOOR and
       st.get('rebooted') == '0',
       'kernel stack stayed above $0180 (lowest $01%s)' % st.get('minsp', '??'))
 
@@ -155,6 +178,8 @@ check(has(2, 'RC=0'), 'ls -a /mnt exit 0')
 check(has(2, '/dev/s7d1 on / type minix2 (rw)') and
       not any('/mnt' in l for l in s2),
       'the initial mount table has only the root row')
+check(has(2, 'D=0') and 'null' in s2 and 'tty' in s2 and 'ttya0' in s2,
+      'ls /dev still lists the synthetic fixed device names')
 
 s3 = section(3)
 check(has(3, 'M=0'), 'mount /dev/s7d2 /mnt returns 0')
@@ -212,6 +237,17 @@ check(has(11, 'V=1') and has(11, 'X=1'),
 check(has(11, '/dev/s7d1 on / type minix2 (rw)') and
       not any('/dev/s7d2 on /' in l for l in s11),
       'the refused mounts left the table unchanged')
+
+s12 = section(12)
+check(has(12, 'VROOTBAD e1=E1 e2=E1'),
+      'over-long op 1/op 2 paths fail PCPY_MLI_RAW with ERR_INVAL ($E1)')
+check(has(12, 'O=0'),
+      'the over-long path probe exits cleanly (carry/stack intact)')
+check(has(12, 'M=0') and has(12, 'U=0'),
+      'a valid mount/umount still succeeds after the failed path copies')
+check(has(12, '/dev/s7d1 on / type minix2 (rw)') and
+      not any('/dev/s7d2 on /' in l for l in s12),
+      'the failed path copies left the mount table unchanged')
 
 
 def fsck_ok(path):

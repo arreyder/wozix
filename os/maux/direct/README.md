@@ -525,7 +525,7 @@ a guest-written volume now accept that one finding.
 - `touch`, `date` and `ls -l` have the minute the Global Page has; the library
   stamps whole seconds (`a2minix stat` shows them). Times before 1970-07-14 are
   taken to mean "no clock".
-- The kernel is no longer full: 723 B spare under `$A7E8` with the
+- The kernel is no longer full: 1,054 B spare under `$A7E8` with the
   P2.3 + P2.4 folds (2,190 B at `8af099c`; the gate floor is 512 B).
   Bank 59's merged `--tmpfs` image ends at `$BB8A`, 70 B below the fixed
   `$BBD0` page (the plain build ends at `$BBBE`, 18 B below).
