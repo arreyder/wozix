@@ -58,7 +58,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]  # scripts/host-tests.d/<name>.py
 CARD_CANDIDATES = (ROOT / "build" / "disks" / "maux-direct-workstation.hdv",)
 TOOLS = ("tail",)
 ABSENT: Tuple[str, ...] = ()
@@ -938,10 +938,12 @@ def cardless_check() -> int:
         if not cond:
             failures.append(name + (": " + detail if detail else ""))
 
-    script = ROOT / "scripts" / "test-a2-3162-tail-ring.py"
+    script = ROOT / "scripts" / "host-tests.d" / "test-a2-3162-tail-ring.py"
     harness = ROOT / HARNESS_REL
     patch = ROOT / PATCH_REL
     ck(script.is_file(), "suite script tracked")
+    ck(not (ROOT / "scripts" / "test-a2-3162-tail-ring.py").exists(),
+       "stale scripts/test-a2-3162-tail-ring.py absent")
     ck(harness.is_file(), "cmdsim_a2_3162.c harness tracked")
     ck(patch.is_file(), "A2-3162 maux patch tracked")
     htext = harness.read_text(errors="replace") if harness.is_file() else ""
@@ -977,12 +979,18 @@ def cardless_check() -> int:
         ck(bad not in src, "no host-GNU mock marker %r" % bad)
     host_sh = ROOT / "scripts" / "test-host-scripts.sh"
     trunk_sh = ROOT / "scripts" / "test-trunk-ci.sh"
+    dropins_sh = ROOT / "scripts" / "run-host-dropins.sh"
     hh = host_sh.read_text(errors="replace") if host_sh.is_file() else ""
     tt = trunk_sh.read_text(errors="replace") if trunk_sh.is_file() else ""
-    ck("test-a2-3162-tail-ring.py" in hh,
-       "suite wired into scripts/test-host-scripts.sh")
-    ck('"$ROOT/scripts/test-a2-3162-tail-ring.py" --card "$card"' in tt,
-       "suite wired card-guarded into scripts/test-trunk-ci.sh --host-only")
+    dd = dropins_sh.read_text(errors="replace") if dropins_sh.is_file() else ""
+    for label, txt in (("scripts/test-host-scripts.sh", hh),
+                       ("scripts/test-trunk-ci.sh", tt)):
+        ck("run-host-dropins.sh" in txt and "host-tests.d" in txt,
+           "%s invokes scripts/run-host-dropins.sh on scripts/host-tests.d"
+           % label)
+    ck(dropins_sh.is_file(), "drop-in runner tracked")
+    ck("python3 -I -B" in dd and "*.py" in dd and "a2-host-only" in dd,
+       "run-host-dropins.sh runs zero-arg python3 -I -B drop-ins")
     for tree in ("maux", "maux-patched"):
         base = ROOT / "third_party" / "src" / tree
         if not (base / "src" / "bin").is_dir():
