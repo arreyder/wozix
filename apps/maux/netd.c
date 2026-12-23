@@ -113,7 +113,12 @@ static void ensure_run_dir(void)
 #define NET_BAUD_9600_8N1 0x1E
 #define NET_BAUD_19200_8N1 0x1F
 #define NETD_DRAIN_PASSES 16
-#define NETD_TX_CHUNK      128
+/* TX holds RTS low (COMMAND $09 also enables the transmitter), so the
+ * peer sends at line rate for the whole write and every byte lands in
+ * the 255-byte kernel ring. Drain between chunks bounds growth to one
+ * chunk plus the depth at write start; 128 once reached 255 and dropped
+ * bytes mid-frame on some card layouts (A2-3441). */
+#define NETD_TX_CHUNK      32
 #define NETD_SERVICE_INTERVAL 16
 static int net_serial_init(unsigned char baud_ctl)
 {
