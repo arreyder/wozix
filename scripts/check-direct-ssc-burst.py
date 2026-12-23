@@ -5,8 +5,10 @@ IRQ jumper off (A2-960: the daemons' own work between polls is the gap that lose
 A2-1165: each daemon starts after a one second settle, so the burst's phase against the
 kernel's tick does not depend on how long the boot took (see run())."""
 import binascii
+import hashlib
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -78,8 +80,51 @@ POSTURES = {'jumper-off': ['--ssc-noirq', '--ssc-inflight', '2'],
 PROMPTLY = 1500000      # cycles: the whole of run_read's chain measures 0.94 M
 CHARACTER = 1063        # cycles a byte at 9600: RTS is never low and unread that long (A2-960)
 
+# A2-3526: deterministic card-layout perturbations. The card carries the same
+# shipped binaries; only the free map, directories, and file-block placement
+# move. The 2 KB /root filler is A2-3441's regression layout, the 30 KB filler
+# is the A2-3365 failing layout, and dirs-grow shifts the code/config/boot
+# directories and crosses /bin's directory-block boundary. Each staged card
+# must differ from the unperturbed card; its burst runs keep the exact 60/60,
+# zero-drop, zero-overrun assertions.
+_PATTERN = bytes((i * 37 + 11) & 0xFF for i in range(256))
 
-def run(work, card, stats, tmp, name, delay, posture, baud=9600, size=16):
+
+def filler(size, zero=False):
+    if zero:
+        return bytes(size)
+    return (_PATTERN * ((size + 255) // 256))[:size]
+
+
+LAYOUT_PERTURBATIONS = {
+    'root2k': [('/root/filler2k', filler(2048, zero=True))],
+    'root30k': [('/root/filler30k', filler(30720))],
+    'dirs-grow': [
+        ('/bin/a2-3526-pad', filler(2048)),
+        ('/etc/a2-3526-pad', filler(2048)),
+        ('/boot/a2-3526-pad', filler(2048)),
+        *[(f'/bin/a2-3526-d{i:02d}', b'\xa2') for i in range(48)],
+    ],
+}
+
+
+def stage_layout(tmp, card, a2minix, label, entries):
+    """Copy the card and apply one deterministic layout perturbation."""
+    out = tmp / f'layout-{label}.hdv'
+    shutil.copyfile(card, out)
+    for path, data in entries:
+        filler_file = tmp / 'layout-filler'
+        filler_file.write_bytes(data)
+        subprocess.run([a2minix, 'put', out, filler_file, path],
+                       check=True, capture_output=True)
+    digest = hashlib.sha256(out.read_bytes()).hexdigest()
+    if digest == hashlib.sha256(card.read_bytes()).hexdigest():
+        raise SystemExit(f'check-direct-ssc-burst: layout {label} changed nothing')
+    print(f'layout {label} card=sha256:{digest[:16]} files={len(entries)}', flush=True)
+    return out
+
+
+def run(work, card, stats, tmp, name, delay, posture, baud=9600, size=16, layout=''):
     ids = list(range(55, 115))
     is_ppp = name == 'ppp'
     payload = b''.join(ppp(i) if is_ppp else slip(i, size) for i in ids)
@@ -112,8 +157,9 @@ def run(work, card, stats, tmp, name, delay, posture, baud=9600, size=16):
     counters = dict(re.findall(r'(\w+)=(\d+)', wire))
     irqs, errors, drops = struct.unpack_from('<HHH', (tmp / 'mem').read_bytes(), stats)
     received = list(replies((tmp / 'tx').read_bytes(), is_ppp, size))
-    print(f'{posture} {name} {baud} baud payload={size} delay={delay} {wire} irqs={irqs} errors={errors} drops={drops} '
-          f'replies={len(received)}/{len(ids)}', flush=True)
+    prefix = f'layout={layout} ' if layout else ''
+    print(f'{prefix}{posture} {name} {baud} baud payload={size} delay={delay} {wire} '
+          f'irqs={irqs} errors={errors} drops={drops} replies={len(received)}/{len(ids)}', flush=True)
     return (re.search(r'^SCREEN.*FINISH', out, re.M) and ('/1E ' if baud == 9600 else '/1F ') in out and
             int(counters['arrived']) == int(counters['taken']) == len(payload) and
             int(counters['holds']) and not int(counters['overruns']) and
@@ -154,7 +200,6 @@ if __name__ == '__main__':
         # gate is tick-phase sensitive (see run()), so stage a copy with
         # ENABLE_GETTY=NO instead of typing a stop command at it: boot
         # timing stays exactly what the phase calibration measured.
-        import shutil
         staged = tmp / 'card.hdv'
         shutil.copyfile(card, staged)
         a2minix = work.parent / 'tools' / 'a2minix'
@@ -175,16 +220,14 @@ if __name__ == '__main__':
         # force multiple writes per reply with the larger datagrams.
         results += [run(work, card, stats, tmp, 'slip', 340000, posture, baud, size)
                     for baud in (9600, 19200) for posture in POSTURES for size in (64, 176)]
-        # A2-3441: a 2 KB filler in /root shifts the boot/load tick phase
-        # on the same card bytes; large bursts at both baud rates must
-        # stay clean on the shifted layout (A2-3459: 19200 ring pressure).
-        filler_card = tmp / 'filler2k.hdv'
-        shutil.copyfile(card, filler_card)
-        (tmp / 'filler').write_bytes(bytes(2048))
-        subprocess.run([a2minix, 'put', filler_card, tmp / 'filler',
-                        '/root/filler2k'], check=True, capture_output=True)
-        results += [run(work, filler_card, stats, tmp, 'slip', 340000, posture,
-                        baud, 176) for baud in (9600, 19200) for posture in POSTURES]
+        # A2-3441/A2-3526: run the largest burst across every deterministic
+        # layout perturbation, at both baud rates and all postures. The
+        # 19200-baud payload=176 case is the A2-3459 ring-pressure corner.
+        for label, entries in LAYOUT_PERTURBATIONS.items():
+            layout_card = stage_layout(tmp, card, a2minix, label, entries)
+            results += [run(work, layout_card, stats, tmp, 'slip', 340000,
+                            posture, baud, 176, layout=label)
+                        for baud in (9600, 19200) for posture in POSTURES]
         results += [run_read(work, card, tmp, posture) for posture in POSTURES]
     if not all(results):
         sys.exit('check-direct-ssc-burst: FAIL')
