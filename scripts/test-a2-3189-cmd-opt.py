@@ -37,12 +37,16 @@ PINNED = {
     # awk: 0eb8dd87 is the 7aa9836e base card; 8b3f6a59 is the deterministic
     # trunk build (58589330, ci #203, same 45445 B size) after SDK/libmaux
     # updates between 7aa9836e and 58589330; 6c61035b is the deterministic card
-    # build of this branch (A2-3139 dir.c op-5 fix, same 45445 B size). Every
-    # accepted image is an exact (size, sha256) pin -- no worktree fallback.
+    # build of this branch (A2-3139 dir.c op-5 fix) on the local repaired HOST
+    # toolchain; d9e09dbf is the deterministic CI card build of this branch in
+    # ci #664 on the bench-b /opt/apple2-toolchains compiler (lc-build-id
+    # hashes compiler bytes, so the same source yields distinct exact binaries).
+    # Every accepted image is an exact (size, sha256) pin -- no worktree fallback.
     "awk": [
         (45445, "0eb8dd87ec05d609f99b0a0e8e8218cd61c744368ca3371a10fd9b7f278be7fd"),
         (45445, "8b3f6a59f5351747c828bc509f3c5bfe8729c2e0a2e3e3fbc01720c29ab52521"),
         (45445, "6c61035b682ac321e7d29900ae5f5456d2754ffc0274732208043d7e874b1c3c"),
+        (45445, "d9e09dbfc0e0757633ce9b91a125e087e591d14d733fdd3e906a25bd8c86892a"),
     ],
     "tr": [
         (15655, "e9239e6f7ba557921a9409be318881e31c4f437359c117f7951577e470c0a6d9"),
