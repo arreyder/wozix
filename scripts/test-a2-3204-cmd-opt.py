@@ -11,6 +11,16 @@ guest-created files are compared with independent source-derived Python
 models and literal byte pins; no host text utility is used as an oracle.
 CMDSIM_STDIN_PIPE models pipe stdin (fd0 non-tty).
 
+Known shipped native defects/gaps are tracked in docs/BACKLOG.md ("Known
+shipped command defects") and pinned as observed behavior with explicit
+KNOWN DEFECT/KNOWN GAP labels in the model branches and cases; a correct
+native fix must update those pins deliberately, not treat them as contract.
+
+The cardless structural stage validates tracked wiring, compiles the cmdsim
+harness and checks model pins; without a staged card it reports the
+shipped-binary behavioral suite as SKIP (never PASS) and runs 0 guest
+binaries and 0 MAME boots.
+
 Usage: test-a2-3204-cmd-opt.py [--card HDV] [--bin-dir DIR]
                                [--cardless] [--keep]
 """
@@ -44,6 +54,22 @@ PINNED = {
     "csplit": [(6708, "935cec273a691169457bdce81f24ac11d156127b0dc561ee2005ec6c4223914e")],  # pin-ok: provenance pin; re-pin per header procedure
     "fold": [(2388, "5ebb93ab2bdb48e072d4a57366cb6ec1763e92538d2fae323d58b32044a9f8af")],  # pin-ok: provenance pin; re-pin per header procedure
 }
+
+# Shipped native defects/gaps pinned by this suite (rows in docs/BACKLOG.md,
+# "Known shipped command defects").  These are observed XFAIL-style pins, not
+# the intended POSIX contract; a native fix updates the branch and case.
+KNOWN_DEFECTS = (
+    ("SPLIT-DASH-DROPS-NAME",
+     "split - NAME drops NAME and writes xaa instead of using it as prefix"),
+    ("SPLIT-COUNT-16BIT-WRAP",
+     "split -l/-b counts wrap mod 65536; -b Nm and -b 64k -> 65536 via 0"),
+    ("CSPLIT-NEGATIVE-OFFSET-CLAMP",
+     "csplit /re/-N clamps negative offsets to 0 (same as /re/)"),
+    ("CSPLIT-DASH-STDIN",
+     "csplit '-' opens literal file instead of reading stdin"),
+    ("SPLIT-CSPLIT-EOL-8D-ONLY",
+     "split/csplit recognize only $8D (gh#21 native-only disposition)"),
+)
 
 SPLIT_USAGE = ("usage: split [-l n | -b n[k|m]] [-a suffix_length] "
                "[file [name]]\n")
@@ -136,10 +162,14 @@ def split_names(prefix, width, count):
 def split_line_pieces(data, lines_per_piece):
     """split.s -l: count ONLY $8D (LF/CR are payload); lazy open; empty
     source still creates one empty piece; exact boundary adds no empty tail.
-    EOL-01 follow-up: this records the current native split $8D-only contract;
-    whether LF/CR/CRLF should become line ends is an open follow-up under
-    gh#21's native-only disposition (patch the asm tool directly, matching
-    A2-3352 for fold, if approved)."""
+    The 16-bit down-counter treats a parsed count of 0 as 65536 and wraps
+    counts >65535 modulo 65536 (KNOWN DEFECT SPLIT-COUNT-16BIT-WRAP,
+    docs/BACKLOG.md). EOL-01 follow-up: this records the current native
+    split $8D-only contract (KNOWN GAP SPLIT-CSPLIT-EOL-8D-ONLY,
+    docs/BACKLOG.md); whether LF/CR/CRLF should become line ends is an open
+    follow-up under gh#21's native-only disposition (patch the asm tool
+    directly, matching A2-3352 for fold, if approved)."""
+    unit = (lines_per_piece & 0xFFFF) or 0x10000
     pieces = []
     cur = bytearray()
     opened = False
@@ -152,7 +182,7 @@ def split_line_pieces(data, lines_per_piece):
         cur.append(b)
         if b == 0x8D:
             lines += 1
-            if lines >= lines_per_piece:
+            if lines >= unit:
                 pieces.append(bytes(cur))
                 opened = False
     if opened:
@@ -163,12 +193,14 @@ def split_line_pieces(data, lines_per_piece):
 
 
 def split_byte_pieces(data, chunk):
-    """split.s -b: byte chunks, lazy open, empty source -> one empty piece."""
-    if chunk <= 0:
-        return [data]
+    """split.s -b: byte chunks via the 16-bit down-counter (a parsed chunk
+    of 0 acts as 65536; >65535 wraps mod 65536 -- KNOWN DEFECT
+    SPLIT-COUNT-16BIT-WRAP, docs/BACKLOG.md); lazy open, empty source -> one
+    empty piece."""
+    unit = (chunk & 0xFFFF) or 0x10000
     if not data:
         return [b""]
-    return [data[i:i + chunk] for i in range(0, len(data), chunk)]
+    return [data[i:i + unit] for i in range(0, len(data), unit)]
 
 
 def split_model(args, stdin=b"", files=None):
@@ -224,6 +256,9 @@ def split_model(args, stdin=b"", files=None):
         if letter == "l":
             if not digits(arg):
                 return 2, b"", maux_encode(SPLIT_USAGE), {}, ""
+            # 16-bit accumulator wrap; 0 is treated as 65536 by the
+            # down-counter (KNOWN DEFECT SPLIT-COUNT-16BIT-WRAP,
+            # docs/BACKLOG.md).
             num = int(arg, 10) & 0xFFFF
             mode = "lines"
         elif letter == "b":
@@ -234,6 +269,12 @@ def split_model(args, stdin=b"", files=None):
                 k += 1
             base = int(arg[:k], 10)
             rest = arg[k:]
+            # KNOWN DEFECT (SPLIT-COUNT-16BIT-WRAP, docs/BACKLOG.md): the
+            # 16-bit accumulator wraps -l/-b counts mod 65536; SHL10 for
+            # k/m is a 16-bit shift (split.s header documents m), so k=64
+            # wraps to 0 (down-counter -> 65536, correct by coincidence)
+            # and every m suffix wraps to 0 (down-counter -> 65536 bytes,
+            # never 1 MiB).
             if rest == "":
                 num = base & 0xFFFF
             elif rest in ("k", "K"):
@@ -264,7 +305,12 @@ def split_model(args, stdin=b"", files=None):
             src_data = files[name]
             if len(operands) == 2:
                 prefix = operands[1]
-        # split.s jumps to :nosrc for "-" and never reads a NAME operand
+        else:
+            # KNOWN DEFECT (SPLIT-DASH-DROPS-NAME, docs/BACKLOG.md): POSIX
+            # `split [opts] - NAME` reads stdin AND uses NAME as prefix;
+            # shipped split.s jumps to :nosrc on "-" before fetching the
+            # NAME operand, so the model intentionally reproduces xaa/xab.
+            pass
     base_prefix = prefix.rsplit("/", 1)[-1]
     if len(base_prefix) + slen > 15:
         return 1, b"", maux_encode(
@@ -290,9 +336,10 @@ def csplit_lines(data):
     """csplit.s GETSLN: records split ONLY on $8D, max 255 payload bytes
     with a forced non-CR break; CR/LF are payload; final unterminated line
     is kept without a CR.  Returns [(payload, had_cr), ...].
-    EOL-01 follow-up: current native csplit $8D-only contract is pinned here;
-    LF/CR/CRLF acceptance is an open follow-up under gh#21's native-only
-    disposition (harden the native asm tool directly if approved)."""
+    EOL-01 follow-up: current native csplit $8D-only contract is pinned
+    here (KNOWN GAP SPLIT-CSPLIT-EOL-8D-ONLY, docs/BACKLOG.md); LF/CR/CRLF
+    acceptance is an open follow-up under gh#21's native-only disposition
+    (harden the native asm tool directly if approved)."""
     lines = []
     i = 0
     n = len(data)
@@ -440,6 +487,10 @@ def csplit_model(args, stdin=b"", files=None):
         return 2, b"", maux_encode(CSPLIT_USAGE), {}, ""
     src_name = operands[0]
     if src_name not in files:
+        # KNOWN GAP (CSPLIT-DASH-STDIN, docs/BACKLOG.md): POSIX reads
+        # stdin for the "-" file operand; shipped csplit.s has no "-"
+        # special case and tries to open a literal "-" file (missing ->
+        # rc 1). Pinned to the shipped binary until a native fix lands.
         return 1, b"", maux_encode("csplit: cannot open input file\n"), {}, ""
     base_prefix = prefix.rsplit("/", 1)[-1]
     if len(base_prefix) + ndig > 15:
@@ -591,6 +642,10 @@ def csplit_model(args, stdin=b"", files=None):
                     return 2, b"", maux_encode(CSPLIT_USAGE), {}, ""
                 off = int(digits_part, 10) & 0xFFFF
                 if sign == "-":
+                    # KNOWN DEFECT (CSPLIT-NEGATIVE-OFFSET-CLAMP,
+                    # docs/BACKLOG.md): POSIX /re/-N splits N lines before
+                    # the match; shipped csplit.s accepts the sign but
+                    # clamps a negative offset to 0, identical to /re/.
                     off = 0
             skipmode = delim == "%"
             last = (pat_hi, skipmode, off)
@@ -927,9 +982,10 @@ def _(g):
 @case("split: LF/CR/CRLF/mixed/high-bit line endings + empty/unterminated",
       "split")
 def _(g):
-    # Pins the current native split contract (LF/CR/CRLF are payload; only
-    # $8D splits). EOL-01 follow-up: LF/CR/CRLF acceptance is undecided; gh#21
-    # kept the native tool and directed any hardening to the asm directly.
+    # Pins the current native split contract (KNOWN GAP
+    # SPLIT-CSPLIT-EOL-8D-ONLY, docs/BACKLOG.md: LF/CR/CRLF are payload;
+    # only $8D splits). EOL-01 follow-up: LF/CR/CRLF acceptance is undecided;
+    # gh#21 kept the native tool and directed any hardening to the asm.
     cases = [
         ("LF", b"a\nb\nc\n", ["-l", "1", "f"],
          [b"a\nb\nc\n"]),
@@ -990,8 +1046,13 @@ def _(g):
     r = g.run("split", ["-l", "1", "-"], stdin=b"a\x8db\x8d",
               pipe=True)
     expect_files(r, {"xaa": b"a\x8d", "xab": b"b\x8d"})
-    # explicit "-" ignores NAME operand (source-derived jump to :nosrc)
+    # KNOWN DEFECT (SPLIT-DASH-DROPS-NAME, docs/BACKLOG.md): POSIX
+    # `split -l 1 - ignored` must read stdin AND use NAME as the prefix
+    # (ignoredaa); shipped split.s jumps to :nosrc on "-" and drops NAME,
+    # writing xaa. Pinned observed behavior so a native fix updates this
+    # case deliberately (the gate must not present xaa as the contract).
     r = g.run("split", ["-l", "1", "-", "ignored"], stdin=b"a\x8d")
+    expect_text(r, 0, b"", b"")
     expect_files(r, {"xaa": b"a\x8d"})
     # output creation refused if prefix name is a directory
     r = g.run("split", ["-b", "2", "f"], files={"f": b"abcd"},
@@ -1011,6 +1072,61 @@ def _(g):
     print("  split stdin/pipe equivalence + 2k/chunk/truncation pins + model PASS")
 
 
+@case("split: -b 64k/1m and -l 65536/65537 16-bit count pins", "split")
+def _(g):
+    # 16-bit accumulator/down-counter contract (KNOWN DEFECT
+    # SPLIT-COUNT-16BIT-WRAP, docs/BACKLOG.md):
+    #  - -b 64k parses to 0 mod 65536 but the down-counter yields 65536,
+    #    matching POSIX 64 KiB pieces on >64 KiB input (correct outcome).
+    data70k = b"a" * 70000
+    want70k = {"xaa": b"a" * 65536, "xab": b"a" * 4464}
+    r = g.run("split", ["-b", "64k", "f"], files={"f": data70k})
+    expect_text(r, 0, b"")
+    expect_files(r, want70k, ignore=("f",))
+    mrc, mout, merr, mfiles, _ = split_model(
+        ["-b", "64k", "f"], files={"f": data70k})
+    eq("split model -b 64k rc", mrc, 0)
+    eq("split model -b 64k out", (mout, merr), (b"", b""))
+    eq("split model -b 64k file lengths",
+       {k: len(v) for k, v in mfiles.items()},
+       {"xaa": 65536, "xab": 4464})
+    # KNOWN DEFECT (SPLIT-COUNT-16BIT-WRAP): -b 1m should be 1,048,576-byte
+    # pieces (one 70000-byte piece here) but two 16-bit SHL10 shifts wrap
+    # to 0 and the down-counter emits 65536 + 4464. Pinned observed output.
+    r = g.run("split", ["-b", "1m", "f"], files={"f": data70k})
+    expect_text(r, 0, b"")
+    expect_files(r, want70k, ignore=("f",))
+    mrc, mout, merr, mfiles, _ = split_model(
+        ["-b", "1m", "f"], files={"f": data70k})
+    eq("split model -b 1m rc", mrc, 0)
+    eq("split model -b 1m out", (mout, merr), (b"", b""))
+    eq("split model -b 1m file lengths",
+       {k: len(v) for k, v in mfiles.items()},
+       {"xaa": 65536, "xab": 4464})
+    # -l 65536 wraps to 0 and the down-counter yields 65536 lines/piece,
+    # matching POSIX for this value; 3-line input stays one piece.
+    lines3 = b"a\x8db\x8dc\x8d"
+    r = g.run("split", ["-l", "65536", "f"], files={"f": lines3})
+    expect_text(r, 0, b"")
+    expect_files(r, {"xaa": lines3}, ignore=("f",))
+    # KNOWN DEFECT (SPLIT-COUNT-16BIT-WRAP): -l 65537 wraps to 1 line/piece
+    # instead of 65537; 3-line input emits three pieces. Pinned observed.
+    r = g.run("split", ["-l", "65537", "f"], files={"f": lines3})
+    expect_text(r, 0, b"")
+    expect_files(r, {"xaa": b"a\x8d", "xab": b"b\x8d",
+                     "xac": b"c\x8d"}, ignore=("f",))
+    for args, data, exp in (
+            (["-b", "64k", "f"], data70k, want70k),
+            (["-b", "1m", "f"], data70k, want70k),
+            (["-l", "65536", "f"], lines3, {"xaa": lines3}),
+            (["-l", "65537", "f"], lines3,
+             {"xaa": b"a\x8d", "xab": b"b\x8d", "xac": b"c\x8d"})):
+        mrc, mout, merr, mfiles, _ = split_model(args, files={"f": data})
+        eq("split model rc %r" % (args,), mrc, 0)
+        eq("split model files %r" % (args,), mfiles, exp)
+    print("  split 64k/1m/65536/65537 16-bit count pins + model PASS")
+
+
 @case("csplit: usage/options/missing input/prefix caps and absent stdin",
       "csplit")
 def _(g):
@@ -1023,6 +1139,9 @@ def _(g):
     r = g.run("csplit", ["nope", "1"])
     expect_text(r, 1, b"", "csplit: cannot open input file\n")
     expect_files(r, {})
+    # KNOWN GAP (CSPLIT-DASH-STDIN, docs/BACKLOG.md): POSIX reads stdin
+    # for "-" but shipped csplit.s opens a literal "-" file and fails
+    # rc 1; pinned observed failure, not the intended contract.
     r = g.run("csplit", ["-", "1"], stdin=b"a\x8d")
     expect_text(r, 1, b"", "csplit: cannot open input file\n")
     expect_files(r, {})
@@ -1154,6 +1273,9 @@ def _(g):
        0, m("6\n4\n"), b"",
        {"xx00": b"\xe1\x8d\xe2\x8d\xe3\x8d",
         "xx01": b"\xe4\x8d\xe5\x8d"})
+    # KNOWN DEFECT (CSPLIT-NEGATIVE-OFFSET-CLAMP, docs/BACKLOG.md):
+    # POSIX /b/-1 splits one line BEFORE the match; shipped csplit.s clamps
+    # the negative offset to 0, yielding the same output as /b/.
     ck(["f", "/b/-1"], hi, 0, m("2\n4\n"), b"",
        {"xx00": b"\xe1\x8d", "xx01": b"\xe2\x8d\xe3\x8d"})
     ck(["f", "%b%"], hi, 0, m("4\n"), b"",
@@ -1175,9 +1297,10 @@ def _(g):
 @case("csplit: LF/CR/CRLF/mixed/high-bit lines + empty/unterminated + 255",
       "csplit")
 def _(g):
-    # Pins the current native csplit contract (LF/CR/CRLF are payload; only
-    # $8D splits). EOL-01 follow-up: LF/CR/CRLF acceptance is undecided; gh#21
-    # kept the native tool and directed any hardening to the asm directly.
+    # Pins the current native csplit contract (KNOWN GAP
+    # SPLIT-CSPLIT-EOL-8D-ONLY, docs/BACKLOG.md: LF/CR/CRLF are payload;
+    # only $8D splits). EOL-01 follow-up: LF/CR/CRLF acceptance is undecided;
+    # gh#21 kept the native tool and directed any hardening to the asm.
     datasets = [
         ("LF-only", b"\xe1\n\xe2\n"),
         ("CR-only", b"\xe1\r\xe2\r"),
@@ -1357,24 +1480,27 @@ def cardless_check():
        "test-trunk-ci.sh has one A2-3204 hook")
     ck("--host-only" in tr and "A2-3204" in tr,
        "trunk host-only carries A2-3204 comment/hook")
+    ck("--card build/disks/maux-direct-workstation.hdv" in hs,
+       "test-host-scripts.sh full-gate hook passes explicit --card")
     for marker in ("SYSCALL_PC 0xFF00", "SYS_FDSTAT", "CMDSIM_STDIN_PIPE",
                    "case 0xC0:", "case 0xC1:", "case 0xC8:", "case 0xCA:",
                    "case 0xCB:", "case 0xCC:", "case 0xD0:",
                    "--rfile", "--wfile", "--dumpdir", "vrEmu6502"):
         ck(marker in hc, "cmdsim harness marker: %s" % marker)
-    ck("cmdsim_a2_3204.c" in src, "suite names the tracked harness")
-    ck("a2minix" in src, "suite extracts binaries with a2minix")
-    for t in TOOLS:
-        ck(('"%s"' % t) in src or ("/%s" % t) in src,
-           "suite covers tool %s" % t)
-    for t in ABSENT:
-        ck(t in src and "ABSENT" in src,
-           "suite has explicit missing-binary check for %s" % t)
-    for marker in ("maux_encode", "split_line_pieces", "split_byte_pieces",
-                   "split_model", "csplit_lines", "csplit_model", "bre_match",
-                   "fold_model", "CMDSIM_STDIN_PIPE", "--cardless",
-                   "--bin-dir", "--card", "ABSENT"):
-        ck(marker in src, "suite marker: %s" % marker)
+    # Compile the tracked harness now: a real cardless check that the
+    # fixture builds with -Werror against the vendored vrEmu6502.
+    work_root = ROOT / "build" / "tmp"
+    work_root.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="a2-3204-cardless-",
+                                 dir=str(work_root)))
+    try:
+        compile_harness(work)
+        ck(True, "cmdsim harness compiles (-Werror, vendored vrEmu6502)")
+    except SetupError as exc:
+        ck(False, "cmdsim harness compiles (-Werror, vendored vrEmu6502)",
+           str(exc))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     bad_patterns = [
         ("usr-bin-path", re.compile("/usr/" + "bin/")),
         ("which-lookup", re.compile("shutil" + r"\.which\b")),
@@ -1388,19 +1514,18 @@ def cardless_check():
     body = "\n".join(src.splitlines()[1:])
     for label, rx in bad_patterns:
         ck(not rx.search(body), "no host-tool oracle marker: %s" % label)
-    ck(str(len(PINNED)) == "3", "three shipped tool provenance pins defined")
-    ck(all(len(PINNED[t]) >= 1 for t in TOOLS),
-       "every shipped tool has a size+sha256 pin")
-    ck(tuple(ABSENT) == ("fmt",), "explicit absent tool list is fmt")
-    syntax_ok = True
-    detail = ""
-    if suite.is_file():
-        try:
-            compile(src, str(suite), "exec")
-        except SyntaxError as e:
-            syntax_ok = False
-            detail = str(e)
-    ck(syntax_ok, "suite script syntax clean", detail)
+    model_err = ""
+    try:
+        rc, _, _, files, _ = split_model(["-l", "1", "-", "ignored"],
+                                         stdin=b"a\x8d")
+        assert rc == 0 and files == {"xaa": b"a\x8d"}
+        rc, _, _, files, _ = csplit_model(
+            ["f", "/b/-1"], files={"f": b"\xe1\x8d\xe2\x8d\xe3\x8d"})
+        assert rc == 0 and files == {"xx00": b"\xe1\x8d",
+                                     "xx01": b"\xe2\x8d\xe3\x8d"}
+    except Exception as exc:
+        model_err = "%s: %s" % (type(exc).__name__, exc)
+    ck(not model_err, "known-defect models match observable pins", model_err)
     failed = 0
     for name, ok, detail in checks:
         if ok:
@@ -1409,12 +1534,15 @@ def cardless_check():
             failed += 1
             print("FAIL structure %s %s" % (name, detail))
     if failed:
-        print("A2-3204: FAIL (%d structural failures)" % failed)
+        print("A2-3204: FAIL (%d cardless structural failures)" % failed)
         return 1
-    print("SUMMARY: %d structural checks passed (cardless; shipped-binary "
-          "stage needs the staged card)" % len(checks))
-    print("A2-3204: PASS (cardless structural stage, 0 MAME boots; "
-          "/bin/{split,csplit,fold} shipped, /bin/fmt explicit absent)")
+    print("KNOWN DEFECT/GAP pins (docs/BACKLOG.md): " +
+          ", ".join(ref for ref, _ in KNOWN_DEFECTS))
+    print("SUMMARY: %d cardless structural checks passed; shipped-binary "
+          "behavioral suite SKIPPED (no staged card; 0 guest runs, "
+          "0 MAME boots)" % len(checks))
+    print("A2-3204: SKIP (cardless structural stage passed; shipped-binary "
+          "behavioral suite skipped without a staged card)")
     return 0
 
 
@@ -1532,7 +1660,7 @@ def main(argv=None):
                 if args.card:
                     raise SetupError("--card not found: %s" % args.card)
                 print("no staged card found; running cardless structural "
-                      "stage (0 MAME boots)")
+                      "stage (behavioral suite SKIP, 0 MAME boots)")
                 return cardless_check()
             card_sha = hashlib.sha256(card.read_bytes()).hexdigest()
             print("A2-3204 card: %s size=%d sha256=%s" %
@@ -1568,6 +1696,8 @@ def main(argv=None):
                       "0 MAME boots" % (len(CASES), g.runs, len(failures)))
                 print("A2-3204: FAIL (%d failed cases)" % len(failures))
                 return 1
+            print("KNOWN DEFECT/GAP pins (docs/BACKLOG.md): " +
+                  ", ".join(ref for ref, _ in KNOWN_DEFECTS))
             print("SUMMARY: %d cases, %d shipped-binary guest runs, 0 failed, "
                   "0 MAME boots" % (len(CASES), g.runs))
             print("A2-3204: PASS (%d cases, %d guest runs, 0 MAME boots; "
