@@ -239,6 +239,16 @@ static void record_child_pid(void)
     }
 }
 
+/* A2-3514: the dump child must survive the bridge's child_terminate()
+ * SIGTERM long enough to drain its stdin pipe to EOF and flush. */
+static volatile sig_atomic_t dump_term;
+
+static void dump_on_term(int sig)
+{
+    (void)sig;
+    dump_term = 1;
+}
+
 static void child_main(char *const argv[])
 {
     int i, opt_i = 0;
@@ -249,10 +259,38 @@ static void child_main(char *const argv[])
         const char *dump = getenv("A2_BRIDGE_DUMP");
         if (dump && *dump) {
             FILE *f = fopen(dump, "wb");
+            struct sigaction sa;
             unsigned char c;
-            while (read(0, &c, 1) > 0)
-                if (f)
-                    fputc(c, f);
+            /* A2-3514 (P0-INETD-BRIDGE-HOST-CRNUL-FLAKE): the old loop
+             * buffered through FILE * and flushed only at fclose()
+             * after EOF. serve() closes the child pipe, then
+             * child_terminate() SIGTERMs ~2 ticks later; under host
+             * load the child had not run yet, so SIGTERM killed it
+             * before fclose and the buffered bytes (the whole 9-byte
+             * crnul case) were lost -- an empty dump. Make the dump
+             * unbuffered and let SIGTERM merely interrupt read():
+             * keep draining to EOF (the pipe write end is already
+             * closed, so EOF follows the buffered bytes), then flush. */
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = dump_on_term;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = 0;            /* no SA_RESTART: read() EINTRs */
+            (void)sigaction(SIGTERM, &sa, 0);
+            if (f)
+                (void)setvbuf(f, 0, _IONBF, 0);
+            for (;;) {
+                ssize_t r = read(0, &c, 1);
+                if (r > 0) {
+                    if (f)
+                        fputc(c, f);
+                } else if (r == 0) {
+                    break;              /* EOF: pipe write end closed */
+                } else if (errno != EINTR) {
+                    break;
+                }
+                /* EINTR (SIGTERM from child_terminate): loop and drain
+                 * whatever the pipe still holds until true EOF. */
+            }
             if (f)
                 fclose(f);
             _exit(0);
@@ -516,11 +554,16 @@ static int bridge_fork(int *client_fd, const struct inetd_service *svc, pid_t *o
         return -1;
     pid = fork();
     if (pid == 0) {
+        /* A2-3514: close sv[0] before dup2 -- when fd 3 is occupied
+         * (e.g. a flock-held runner lock inherited by this process)
+         * socketpair lands on fds 4/5 and dup2(sv[1],4) overwrites
+         * sv[0]; the old close(sv[0]) then closed the shim socket. */
+        if (sv[0] != 4)
+            close(sv[0]);
         if (dup2(sv[1], 4) < 0)
             _exit(2);
         if (sv[1] != 4)
             close(sv[1]);
-        close(sv[0]);
         for (i = 5; i < 64; ++i)
             close(i);
         shim_sock = 4;
@@ -1016,12 +1059,14 @@ int main(int argc, char **argv)
 
     bridge = fork();
     if (bridge == 0) {
-        /* Guest fd table shape: 0-2 stdio, the accepted connection at fd 4. */
+        /* Guest fd table shape: 0-2 stdio, the accepted connection at fd 4.
+         * A2-3514: close sv[0] before dup2 (see bridge_fork). */
+        if (sv[0] != 4)
+            close(sv[0]);
         if (dup2(sv[1], 4) < 0)
             _exit(2);
         if (sv[1] != 4)
             close(sv[1]);
-        close(sv[0]);
         for (i = 5; i < 64; ++i)
             close(i);
         shim_sock = 4;
