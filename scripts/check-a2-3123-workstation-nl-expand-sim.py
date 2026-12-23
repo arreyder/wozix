@@ -71,17 +71,21 @@ def logical_lines(data):
     return out
 
 
-def nl_oracle(data, start=1, incr=1, width=6, sep=b'\t', body='t'):
+def native_bytes(data):
+    return bytes(b | 0x80 for b in data)
+
+
+def nl_oracle(data, start=1, incr=1, width=6, sep=b'\x89', body='t'):
     out = bytearray(); num = start
     for ln in logical_lines(data):
         record = ln.removesuffix(b'\n')[:200]
         donum = body == 'a' or (body == 't' and bool(record))
         if donum:
-            out += ('%*d' % (width, num)).encode('ascii')
+            out += native_bytes(('%*d' % (width, num)).encode('ascii'))
             num += incr
         else:
-            out += b' ' * width
-        out += sep + record + b'\n'
+            out += b'\xa0' * width
+        out += sep + record + b'\x8d'
     return bytes(out)
 
 
@@ -96,8 +100,8 @@ def expand_oracle(data, tabs=(8,), iflag=False):
     tabs = list(tabs)
     out = bytearray(); bol = 1; col = 0
     for ln in logical_lines(data):
-        for c in bytes(b & 0x7F for b in ln):
-            if c == 0x09:  # tab
+        for c in ln:
+            if c in (0x09, 0x89):  # tab
                 if len(tabs) == 1:
                     i = 0; stop = tabs[0] * (col // tabs[0] + 1)
                 else:
@@ -106,16 +110,16 @@ def expand_oracle(data, tabs=(8,), iflag=False):
                         stop = col + 1  # sentinel tablist[i]=1 wrap rule
                 if bol or not iflag:
                     while col < stop:
-                        out.append(0x20); col += 1
+                        out.append(0xA0); col += 1
                 else:
                     out.append(0x09); col = stop
-            elif c == 0x08:
-                bol = 0; col = max(0, col - 1); out.append(c)
+            elif c in (0x08, 0x88):
+                bol = 0; col = max(0, col - 1); out.append(0x88)
             elif c == 0x0A:
-                bol = 1; col = 0; out.append(c)
+                bol = 1; col = 0; out.append(0x8D)
             else:
-                col += 1
-                if c != 0x20:
+                col = min(250, col + 1)
+                if c not in (0x20, 0xA0):
                     bol = 0
                 out.append(c)
     return bytes(out)
@@ -135,33 +139,33 @@ def unexpand_oracle(data, tabs=(8,), aflag=False):
                 pos = run_start
                 segment = 0
                 for i, ch in enumerate(run):
-                    if ch == 9:
+                    if (ch & 0x7F) == 9:
                         pos = _tabstop(pos, tabs)
-                    elif ch == 8:
+                    elif (ch & 0x7F) == 8:
                         pos = max(0, pos - 1)
                     else:
                         pos = min(250, pos + 1)
                     at_stop = pos % tabs[0] == 0 if len(tabs) == 1 else pos in tabs
                     if at_stop:
-                        out.append(9)
+                        out.append(0x89)
                         segment = i + 1
                 out.extend(run[segment:])
             run.clear()
 
         for ch in ln:
-            if ch in (32, 9, 8) and (bol or aflag):
+            if (ch & 0x7F) in (32, 9, 8) and (bol or aflag):
                 if not run:
                     run_start = col
-                run.append(ch)
-                if ch == 9:
+                run.append(ch | 0x80)
+                if (ch & 0x7F) == 9:
                     col = _tabstop(col, tabs)
-                elif ch == 8:
+                elif (ch & 0x7F) == 8:
                     col = max(0, col - 1)
                 else:
                     col = min(250, col + 1)
             else:
                 flush()
-                out.append(ch)
+                out.append(0x8D if ch == 10 else ch)
                 col = min(250, col + 1)
                 bol = False
         flush()
@@ -170,15 +174,18 @@ def unexpand_oracle(data, tabs=(8,), aflag=False):
 
 # Hardcoded native behavior rows; unnumbered nl lines retain padding.
 HARD = [
-    (nl_oracle(b'alpha\n\nbeta\n'), b'     1\talpha\n      \t\n     2\tbeta\n'),
-    (nl_oracle(b'alpha\n\nbeta'), b'     1\talpha\n      \t\n     2\tbeta\n'),
-    (expand_oracle(b'a\tb\n'), b'a       b\n'),
-    (expand_oracle(b'\tx\n'), b'        x\n'),
-    (expand_oracle(b'ab\tc\n', (4,)), b'ab  c\n'),
-    (unexpand_oracle(b'        x\n'), b'\tx\n'),
-    (unexpand_oracle(b'a       b\n'), b'a       b\n'),
-    (unexpand_oracle(b'a       b\n', aflag=True), b'a\tb\n'),
-    (unexpand_oracle(b'    x\n', (4,)), b'\tx\n'),
+    (nl_oracle(b'alpha\n\nbeta\n'),
+     b'\xa0'*5 + b'\xb1\x89alpha\x8d' + b'\xa0'*6 + b'\x89\x8d' +
+     b'\xa0'*5 + b'\xb2\x89beta\x8d'),
+    (expand_oracle(b'a\tb\n'), b'a' + b'\xa0'*7 + b'b\x8d'),
+    (expand_oracle(b'\tx\n'), b'\xa0'*8 + b'x\x8d'),
+    (expand_oracle(b'ab\tc\n', (4,)), b'ab\xa0\xa0c\x8d'),
+    (unexpand_oracle(b'        x\n'), b'\x89x\x8d'),
+    (unexpand_oracle(b'a       b\n'), b'a       b\x8d'),
+    (unexpand_oracle(b'a       b\n', aflag=True), b'a\x89b\x8d'),
+    (unexpand_oracle(b'    x\n', (4,)), b'\x89x\x8d'),
+    (unexpand_oracle(b' \xa0x\n' + b'\xa0'*8 + b'y'),
+     b'\xa0\xa0x\x8d\x89y'),
 ]
 for got, want in HARD:
     if got != want:
@@ -194,7 +201,7 @@ for t in ('nl', 'expand', 'unexpand'):
     check(0 < len(build_b) < 0xB700,
           'native %s binary < 46848 B userland cap' % t)
 
-# Fixtures: raw guest bytes and normalized LF expectations.
+# Fixtures: raw guest input and logical LF records preserving data polarity.
 lf_lines = [b'alpha', b'beta', b'', b'gamma', b'delta']
 lf_log = b'\n'.join(lf_lines)
 mixed_log = b'one\ntwo\nthree\nfour\nfive\nsix'
@@ -203,6 +210,9 @@ long300 = b'L' * 300 + b'\nend\n'
 long600 = bytes(33 + (i % 90) for i in range(600)) + b'\n' + b'tail\n'
 fixtures = {
     'lf': (lf_log, lf_log),
+    'lowcr': (lf_log.replace(b'\n', b'\r'), lf_log),
+    'polarity': (b' '*8 + b'x\r\n' + b'\xa0'*8 + b'y\x8d \xa0z',
+                 b' '*8 + b'x\n' + b'\xa0'*8 + b'y\n \xa0z'),
     'cr': (b'\x8d'.join(lf_lines), lf_log),
     'crlf': (b'\x8d\x0a'.join(lf_lines), lf_log),
     'mixed': (b'one\x8dtwo\rthree\x8d\x0afour\nfive\r\nsix', mixed_log),
@@ -227,6 +237,13 @@ fixtures['stress_cr'] = (b'\x8d'.join(stress_lines), stress_log)
 check(len(stress_log) >= 16 * 1024, 'stress fixture %d B >=16 KiB, 2000 lines'
       % len(stress_log))
 
+# Red control: CRLF passthrough would pass the old normalized comparison.
+# It must fail the very same byte equality used for shipped stdout.
+passthrough = b'alpha\x8d\nbeta'
+expected = unexpand_oracle(b'alpha\nbeta')
+check(guest_norm(passthrough) == guest_norm(expected) and passthrough != expected,
+      'negative control: raw oracle rejects CRLF passthrough')
+
 L = '/root/a3123.log'
 SHARED_ERR = '/root/a3123-stderr'
 NOFILE = '/root/a3123-no-such'
@@ -241,7 +258,7 @@ def add(name, cmd, want, want_rc=0, err_want=None, err_contains=None,
         (name, cmd, want, want_rc, err_want, err_contains))
 
 
-for enc in ('lf', 'cr', 'crlf', 'mixed', 'blank_lf', 'blank_cr'):
+for enc in ('lf', 'lowcr', 'cr', 'crlf', 'mixed', 'blank_lf', 'blank_cr', 'polarity'):
     exp = fixtures[enc][1]
     p = '/root/a3123-f-' + enc
     add('nl_' + enc, 'nl %s' % p, nl_oracle(exp))
@@ -268,12 +285,12 @@ add('nl_pipe_long600', 'cat /root/a3123-f-long600 | nl', nl_oracle(long600))
 add('nl_v10_w3', 'nl -v 10 -w 3 /root/a3123-f-lf',
     nl_oracle(lf_log, start=10, width=3))
 add('nl_i2_s', "nl -i 2 -s ' ' /root/a3123-f-lf",
-    nl_oracle(lf_log, incr=2, sep=b' '))
+    nl_oracle(lf_log, incr=2, sep=b'\xa0'))
 add('nl_bn', 'nl -b n /root/a3123-f-lf', nl_oracle(lf_log, body='n'))
 add('nl_ba', 'nl -b a /root/a3123-f-blank_lf',
     nl_oracle(b'\n\nalpha\n\n', body='a'))
 add('nl_rcconf', 'cat /etc/rc.conf | nl',
-    nl_oracle(guest_norm(a2cat(CARD, '/etc/rc.conf')[1])))
+    nl_oracle(a2cat(CARD, '/etc/rc.conf')[1].replace(b'\x8d', b'\n')))
 add('expand_tab', 'expand /root/a3123-f-tab', expand_oracle(tab_log))
 add('expand_tab_cr', 'expand /root/a3123-f-tab_cr', expand_oracle(tab_log))
 add('expand_t4', 'expand -t 4 /root/a3123-f-tab',
@@ -304,7 +321,7 @@ add('unexpand_stdin', 'unexpand < /root/a3123-f-tab',
 add('unexpand_multifile', 'unexpand /root/a3123-f-lf /root/a3123-f-cr',
     unexpand_oracle(lf_log) + unexpand_oracle(lf_log))
 add('roundtrip', 'expand /root/a3123-f-tab | unexpand',
-    unexpand_oracle(expand_oracle(tab_log)))
+    unexpand_oracle(expand_oracle(tab_log).replace(b'\x8d', b'\n')))
 add('nl_err_missing', 'nl %s' % NOFILE, b'', 1,
     err_contains=b'cannot open')
 add('expand_err_missing', 'expand %s' % NOFILE, b'', 1,
@@ -461,7 +478,7 @@ def run_boot(tag, tests, fixture_names, final_marker):
         check(rcs.get(name) == want_rc, '%s exit code %d'
               % (name, want_rc), rcs.get(name))
         orc, oraw = a2cat(saved, '/root/o_' + name)
-        got = guest_norm(oraw) if orc == 0 else None
+        got = oraw if orc == 0 else None
         check(orc == 0 and got == want,
               '%s stdout exact (%d B)' % (name, len(want)),
               'rc=%d got=%r want=%r'

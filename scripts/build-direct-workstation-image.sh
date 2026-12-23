@@ -187,14 +187,18 @@ done
 # A2-3119: /etc/bin-manifest.txt -- machine-readable /bin registry for the
 # promoted LF-safe native tools (name, source, version, build, sha256,
 # bytes, toolchain). Hashes come from the patched maux build outputs this
-# card layers in as /bin/sort and /bin/uniq; the build fails closed if
-# either output is missing (run os/maux/build.sh patched first).
-for t in sort uniq; do
+# card layers in as native text tools; the build fails closed if
+# any output is missing (run os/maux/build.sh patched first).
+for t in sort uniq $NATIVE_TEXT_TOOLS; do
+    case "$t" in
+        sort|uniq) patch=0043; version="a6cc1a2bc86aa0fae728cc4eeeb2b55efbed5912 + 43 lab patches" ;;
+        *) patch=0044; version="599db109a251b7e774198aaeadbb632b77592975 + lab patches through 0044" ;;
+    esac
     f="$ROOT/third_party/src/maux-patched/build/$t.bin"
     [ -s "$f" ] || { echo "workstation: manifest source missing: $f" >&2; exit 1; }
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" \
-        "third_party/src/maux-patched (patch 0043)" \
-        "a6cc1a2bc86aa0fae728cc4eeeb2b55efbed5912 + 43 lab patches" \
+        "third_party/src/maux-patched (patch $patch)" \
+        "$version" \
         "Merlin32 (os/maux/build.sh patched)" \
         "$(sha256sum "$f" | cut -d' ' -f1)" "$(wc -c <"$f")" \
         "Merlin32 (maux-patched build)" >>"$W/etc/bin-manifest.txt"
@@ -453,9 +457,9 @@ manifest_header=$(head -n 1 "$W/etc/bin-manifest.readback")
 [ "$manifest_header" = "$(printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain')" ] ||
     { echo "workstation: bad /etc/bin-manifest.txt header" >&2; exit 1; }
 manifest_rows=$(awk 'NR > 1 && NF { n++ } END { print n + 0 }' "$W/etc/bin-manifest.readback")
-# A2-3119 + A2-3199: sbase PORTS_SBASE rows (wc/cut/paste) plus patched
-# native sort/uniq and echo/printf rows.
-manifest_want=$(( $(echo $SBASE_PORTS | wc -w) + 2 + 2 ))
+# Sbase PORTS_SBASE rows plus patched native sort/uniq, text tools and
+# echo/printf rows (A2-3119 + A2-3199 + A2-3321).
+manifest_want=$(( $(echo $SBASE_PORTS $NATIVE_TEXT_TOOLS | wc -w) + 2 + 2 ))
 [ "$manifest_rows" -eq "$manifest_want" ] ||
     { echo "workstation: expected $manifest_want manifest rows, got $manifest_rows" >&2; exit 1; }
 for t in $SBASE_PORTS; do
@@ -476,9 +480,10 @@ for t in $SBASE_PORTS; do
     echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
 echo "  sbase ports present in image /bin and manifest-verified: $SBASE_PORTS"
-# A2-3119: sort/uniq came from the patched maux build, not PORTS_SBASE;
-# verify their manifest rows against the shipped /bin bytes the same way.
-for t in sort uniq; do
+# Verify the patched native tools against the shipped /bin bytes.
+for t in sort uniq $NATIVE_TEXT_TOOLS; do
+    grep -Eq " ${t}\$" <<<"$bin_listing" ||
+        { echo "workstation: native /bin/$t missing from the image" >&2; exit 1; }
     "$A2M" cat "$OUT" "/bin/$t" >"$W/$t.shipped"
     cmp -s "$W/$t.shipped" "$ROOT/third_party/src/maux-patched/build/$t.bin" ||
         { echo "workstation: /bin/$t differs from maux-patched build/$t.bin" >&2; exit 1; }
@@ -513,13 +518,6 @@ for t in echo printf; do
     echo "  bin-manifest: $(awk -F '\t' -v t="$t" '$1 == t { print }' "$W/etc/bin-manifest.readback")"
 done
 echo "  shipped echo/printf match patched maux-patched builds; manifest rows present (A2-3199)"
-# A2-3321: prove the native binaries landed from the patched release.
-for t in $NATIVE_TEXT_TOOLS; do
-    grep -Eq " ${t}\$" <<<"$bin_listing" ||
-        { echo "workstation: native /bin/$t missing from the image" >&2; exit 1; }
-    "$A2M" cat "$OUT" "/bin/$t" | cmp -s - "$ROOT/third_party/src/maux-patched/build/$t.bin" ||
-        { echo "workstation: /bin/$t differs from native build" >&2; exit 1; }
-done
 "$A2M" cat "$OUT" /etc/bin-manifest.txt | cmp -s - "$W/etc/bin-manifest.txt" ||
     { echo "workstation: /etc/bin-manifest.txt differs from staging" >&2; exit 1; }
 MANIFEST="${OUT%.*}.manifest.json"

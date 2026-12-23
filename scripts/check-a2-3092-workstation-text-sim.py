@@ -400,9 +400,9 @@ for tool in ('wc', 'cut', 'paste'):
 
 mrc_m, mraw_m = a2cat(CARD, '/etc/bin-manifest.txt')
 mlines = mraw_m.decode('latin-1').splitlines() if mrc_m == 0 else []
-check(mrc_m == 0 and len(mlines) == 8,
-      'card /etc/bin-manifest.txt is readable with header + 7 rows '
-      '(wc/cut/paste sbase + sort/uniq native A2-3119 + echo/printf native A2-3199)',
+check(mrc_m == 0 and len(mlines) == 11,
+      'card /etc/bin-manifest.txt is readable with header + 10 rows '
+      '(wc/cut/paste sbase + sort/uniq/nl/expand/unexpand native A2-3119/A2-3321 + echo/printf native A2-3199)',
       'rc=%d lines=%d' % (mrc_m, len(mlines)))
 check(bool(mlines) and mlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
