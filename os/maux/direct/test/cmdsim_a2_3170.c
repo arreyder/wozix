@@ -39,6 +39,12 @@
  *   --write-chunk FD:N        cap SYS_WRITE transfers on fd FD at N bytes
  *   --log-io                log successful SYS_READ/WRITE lines to --log
  *   --log PATH              write semantic events + final exit status line
+ *   --warm-rerun            after the first invocation exits, re-enter the
+ *                           SAME loaded binary once with its RAM/sticky BSS
+ *                           left as the first pass left it (maux warm respawn
+ *                           semantics), fresh fds/stdin/argv/output buffers;
+ *                           stderr reports cycles=<cold> warm_cycles=<warm>
+ *                           warm_identical=<0|1>
  *
  * Usage: cmdsim_a2_3170 BIN STDINFILE|- STDOUTFILE STDERRFILE MAXCYCLES
  *                        [options above] [--arg A1 ...]
@@ -130,6 +136,7 @@ static int log_io;
 static uint8_t clockbuf[4] = {0, 0, 0, 0};
 static int guest_status = -1;
 static long syscall_count;
+static int warm_identical = -1;
 
 static void *xrealloc(void *p, size_t n)
 {
@@ -814,6 +821,30 @@ static int parse_ttygeo(const char *spec, long *fd, long *cols, long *rows)
            *rows >= 0 && *rows <= 255;
 }
 
+static void stage_guest_argv(int nargs, const char *const *args)
+{
+    ram[0x0200] = (uint8_t)nargs;
+    uint16_t sp = 0x0300;
+    for (int i = 0; i < nargs; i++) {
+        wrw((uint16_t)(0x0201 + 2 * i), sp);
+        for (const unsigned char *s = (const unsigned char *)args[i]; *s;
+             s++) {
+            if (sp >= LOAD_BASE) {
+                fprintf(stderr, "cmdsim: argv staging overflows $0800\n");
+                exit(125);
+            }
+            ram[sp++] = (uint8_t)(*s | 0x80);
+        }
+        if (sp >= LOAD_BASE) {
+            fprintf(stderr, "cmdsim: argv staging overflows $0800\n");
+            exit(125);
+        }
+        ram[sp++] = 0;
+    }
+    wrw((uint16_t)(0x0201 + 2 * nargs), 0);
+    ram[0x0201 + 2 * nargs + 2] = 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 6) {
@@ -850,6 +881,7 @@ int main(int argc, char **argv)
     const char *args[MAXARGS];
     int nargs = 0;
     const char *log_path = NULL;
+    int warm_rerun = 0;
     for (int i = 6; i < argc; i++) {
         if (!strcmp(argv[i], "--arg") && i + 1 < argc) {
             if (nargs >= MAXARGS) {
@@ -983,6 +1015,8 @@ int main(int argc, char **argv)
                 }
                 clockbuf[k] = (uint8_t)v;
             }
+        } else if (!strcmp(argv[i], "--warm-rerun")) {
+            warm_rerun = 1;
         } else if (!strcmp(argv[i], "--log-io")) {
             log_io = 1;
         } else if (!strcmp(argv[i], "--log") && i + 1 < argc) {
@@ -1014,26 +1048,7 @@ int main(int argc, char **argv)
     memcpy(ram + LOAD_BASE, bin, binlen);
     fds[0].open = fds[1].open = fds[2].open = 1;
 
-    ram[0x0200] = (uint8_t)nargs;
-    uint16_t sp = 0x0300;
-    for (int i = 0; i < nargs; i++) {
-        wrw((uint16_t)(0x0201 + 2 * i), sp);
-        for (const unsigned char *s = (const unsigned char *)args[i]; *s;
-             s++) {
-            if (sp >= LOAD_BASE) {
-                fprintf(stderr, "cmdsim: argv staging overflows $0800\n");
-                return 125;
-            }
-            ram[sp++] = (uint8_t)(*s | 0x80);
-        }
-        if (sp >= LOAD_BASE) {
-            fprintf(stderr, "cmdsim: argv staging overflows $0800\n");
-            return 125;
-        }
-        ram[sp++] = 0;
-    }
-    wrw((uint16_t)(0x0201 + 2 * nargs), 0);
-    ram[0x0201 + 2 * nargs + 2] = 0;
+    stage_guest_argv(nargs, args);
 
     uint8_t stub[] = {0x48, 0xAD, 0x02, 0xFE, 0xC9, 0x01, 0x68,
                       0xAE, 0x01, 0xFE, 0xAD, 0x00, 0xFE, 0x60};
@@ -1050,22 +1065,69 @@ int main(int argc, char **argv)
     }
     vrEmu6502Reset(cpu);
     long cycles = 0;
+    long cold_cycles = -1;
+    long warm_cycles = -1;
+    long cold_syscalls = 0;
+    int cold_status = -1;
+    uint8_t *cold_out = NULL, *cold_err = NULL;
+    size_t cold_out_len = 0, cold_err_len = 0;
     int trace = getenv("CMDSIM_TRACE") != NULL;
-    while (cycles < maxcycles) {
-        if (trace && cycles && cycles % 100000 == 0)
-            fprintf(stderr, "CYC %ld pc=%04X\n", cycles,
-                    vrEmu6502GetPC(cpu));
-        if (vrEmu6502GetPC(cpu) == SYSCALL_PC) {
-            do_syscall();
-            if (guest_status >= 0)
-                break;
-            ram[MB_A] = ret_a;
-            ram[MB_X] = ret_x;
-            ram[MB_C] = ret_carry ? 1 : 0;
-            vrEmu6502SetPC(cpu, STUB_PC);
+    for (int pass = 0; pass < (warm_rerun ? 2 : 1); pass++) {
+        if (pass == 1) {
+            cold_cycles = cycles;
+            cold_status = guest_status;
+            cold_syscalls = syscall_count;
+            cold_out_len = out_len;
+            cold_out = xrealloc(NULL, cold_out_len ? cold_out_len : 1);
+            if (cold_out_len)
+                memcpy(cold_out, out_data, cold_out_len);
+            cold_err_len = err_len;
+            cold_err = xrealloc(NULL, cold_err_len ? cold_err_len : 1);
+            if (cold_err_len)
+                memcpy(cold_err, err_data, cold_err_len);
+            /* Warm respawn: loaded binary and sticky BSS/RAM stay as pass 1
+             * left them; a fresh process gets fresh argv, fds and output. */
+            out_len = err_len = 0;
+            for (int fd = 0; fd < MAXFDS; fd++) {
+                fd_in_pos[fd] = 0;
+                fds[fd].open = fd < 3;
+                fds[fd].pos = 0;
+            }
+            stage_guest_argv(nargs, args);
+            guest_status = -1;
+            syscall_count = 0;
+            ret_a = ret_x = ret_carry = 0;
+            cycles = 0;
+            vrEmu6502Reset(cpu);
         }
-        vrEmu6502Tick(cpu);
-        cycles++;
+        while (cycles < maxcycles) {
+            if (trace && cycles && cycles % 100000 == 0)
+                fprintf(stderr, "CYC %ld pc=%04X\n", cycles,
+                        vrEmu6502GetPC(cpu));
+            if (vrEmu6502GetPC(cpu) == SYSCALL_PC) {
+                do_syscall();
+                if (guest_status >= 0)
+                    break;
+                ram[MB_A] = ret_a;
+                ram[MB_X] = ret_x;
+                ram[MB_C] = ret_carry ? 1 : 0;
+                vrEmu6502SetPC(cpu, STUB_PC);
+            }
+            vrEmu6502Tick(cpu);
+            cycles++;
+        }
+        if (pass == 1) {
+            warm_cycles = cycles;
+            warm_identical = (guest_status == cold_status &&
+                              out_len == cold_out_len &&
+                              err_len == cold_err_len &&
+                              (!cold_out_len ||
+                               !memcmp(out_data, cold_out, cold_out_len)) &&
+                              (!cold_err_len ||
+                               !memcmp(err_data, cold_err, cold_err_len)));
+            free(cold_out);
+            free(cold_err);
+        }
     }
     writefile(out_path, out_data, out_len);
     writefile(err_path, err_data, err_len);
@@ -1087,10 +1149,22 @@ int main(int argc, char **argv)
     }
     logline("exit status=%d cycles=%ld syscalls=%ld", guest_status, cycles,
             syscall_count);
+    if (warm_rerun)
+        logline("warm cold_cycles=%ld cold_status=%d cold_syscalls=%ld "
+                "warm_cycles=%ld warm_status=%d warm_syscalls=%ld "
+                "identical=%d", cold_cycles, cold_status, cold_syscalls,
+                warm_cycles, guest_status, syscall_count, warm_identical);
     if (logf)
         fclose(logf);
-    fprintf(stderr, "cmdsim: cycles=%ld syscalls=%ld status=%d pc=%04X\n",
-            cycles, syscall_count, guest_status, vrEmu6502GetPC(cpu));
+    if (warm_rerun)
+        fprintf(stderr, "cmdsim: cycles=%ld syscalls=%ld status=%d pc=%04X "
+                "warm_cycles=%ld warm_syscalls=%ld warm_status=%d "
+                "warm_identical=%d\n",
+                cold_cycles, cold_syscalls, cold_status, vrEmu6502GetPC(cpu),
+                warm_cycles, syscall_count, guest_status, warm_identical);
+    else
+        fprintf(stderr, "cmdsim: cycles=%ld syscalls=%ld status=%d pc=%04X\n",
+                cycles, syscall_count, guest_status, vrEmu6502GetPC(cpu));
     if (guest_status < 0)
         return 124;
     return guest_status;

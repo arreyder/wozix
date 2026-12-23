@@ -20,7 +20,9 @@ Encoding contract under test:
     asserted against the running card image).
 
 Known shipped limitations (maux 1.0) are pinned as XFAIL findings:
-LF-only/CRLF readers keep the whole file as one line (grep/sed/diff),
+sed/diff keep LF-only/CRLF files as one line and diff's reader
+retains CR/LF (grep is fixed by A2-3474 and now splits CR, LF and
+CRLF, either polarity, emitting one $8D per matched line),
 sed's 255-byte pattern-space truncation on long lines, sed $ address
 not matching, grep -H in usage but refused, diff not reading stdin
 via -, and
@@ -34,6 +36,11 @@ cmp_noeolEq pins byte-prefix EOF (rc=1, 'cmp: EOF on ...') for a
 shorter proper prefix.  A finding
 that later gets fixed flips to a normal PASS; --strict fails on any
 XFAIL so a fixed tree must update the pins.
+
+A2-3474 adds shipped-grep LF/CR/CRLF conformance cases (mixed
+polarities, blank lines, unterminated final lines, 255-byte read
+boundary, grep|sed and grep>out && diff pipelines, and directory
+operands refused with exit 2).
 """
 import hashlib
 import os
@@ -120,6 +127,20 @@ FIXTURES[f'{F}/d2'] = hcr(['one','TWO','three','four','six'])
 FIXTURES[f'{F}/pat'] = hcr(['alpha','gamma'])
 FIXTURES[f'{F}/same1'] = hcr(['alpha','Beta','','gamma'])
 FIXTURES[f'{F}/bin1'] = bytes(range(256))*2
+# A2-3474 line-ending matrix fixtures (grep).
+FIXTURES[f'{F}/lfhi'] = hb('alpha\nBeta\n\ngamma\n')
+FIXTURES[f'{F}/cro'] = b'alpha\rBeta\r\ralpha\r'
+FIXTURES[f'{F}/cr0hi'] = hb('alpha\rBeta\r')
+FIXTURES[f'{F}/mixpol'] = (hb('alpha') + b'\r\n' + b'Beta' + b'\x8d\x8a' +
+                           b'\r' + b'\x8d' + hb('gamma'))
+FIXTURES[f'{F}/blankmix'] = b'\n\r\n\r\r\nalpha\n\n'
+FIXTURES[f'{F}/splitcrlf'] = (b'x' * 254 + b'\r\n' + b'y' * 253 +
+                              b'\r\n' + b'tail\n')
+FIXTURES[f'{F}/unterm_lf'] = b'one\ntwo'
+FIXTURES[f'{F}/unterm_cr'] = b'one\rtwo'
+FIXTURES[f'{F}/unterm_crlf'] = b'one\r\ntwo'
+FIXTURES[f'{F}/alpha_cr'] = hb('alpha') + b'\x8d'
+FIXTURES[f'{F}/lowalpha_cr'] = b'alpha\x8d'
 
 # ---------------------------------------------------------------------------
 # case table
@@ -162,10 +183,8 @@ case('grep_e_miss', 'grep', 'grep -e', b'', 2, b'\xf5\xf3\xe1\xe7\xe5\xba\xa0\xe
 case('grep_stdin', 'grep', 'grep alpha < /root/f/hi', b'\xe1\xec\xf0\xe8\xe1\x8d', 0, b'')
 case('grep_pipe', 'grep', 'cat /root/f/hi | grep alpha', b'\xe1\xec\xf0\xe8\xe1\x8d', 0, b'')
 case('grep_multi', 'grep', 'grep alpha /root/f/hi /root/f/hi2', b'\xaf\xf2\xef\xef\xf4\xaf\xe6\xaf\xe8\xe9\xba\xe1\xec\xf0\xe8\xe1\x8d\xaf\xf2\xef\xef\xf4\xaf\xe6\xaf\xe8\xe9\xb2\xba\xe1\xec\xf0\xe8\xe1\x8d', 0, b'')
-case('grep_lf', 'grep', 'grep alpha /root/f/lfc', b'\xe1\xec\xf0\xe8\xe1\x8d', 0, b'',
-     gap=gap(0, b'alpha\nBeta\n\ngamma\n\x8d', b''))
-case('grep_crlf', 'grep', 'grep alpha /root/f/crlf', b'\xe1\xec\xf0\xe8\xe1\x8d', 0, b'',
-     gap=gap(0, b'alpha\r\nBeta\r\n\r\ngamma\r\n\x8d', b''))
+case('grep_lf', 'grep', 'grep alpha /root/f/lfc', b'alpha\x8d', 0, b'')
+case('grep_crlf', 'grep', 'grep alpha /root/f/crlf', b'alpha\x8d', 0, b'')
 case('grep_hicrlf', 'grep', 'grep alpha /root/f/hicrlf', b'\xe1\xec\xf0\xe8\xe1\x8d', 0, b'')
 case('grep_mix', 'grep', 'grep alpha /root/f/mix', b'\xe1\xec\xf0\xe8\xe1\x8d', 0, b'')
 case('grep_noeol', 'grep', 'grep gamma /root/f/hiu', b'\xe7\xe1\xed\xed\xe1\x8d', 0, b'')
@@ -175,6 +194,67 @@ case('grep_long255', 'grep', 'grep AAAA /root/f/long255', b'\xc1\xc1\xc1\xc1\xc1
 case('grep_long300', 'grep', 'grep -c A /root/f/long300', b'\xb1\x8d', 0, b'')
 case('grep_long512', 'grep', 'grep tail /root/f/long512', b'\xf4\xe1\xe9\xec\x8d', 0, b'')
 case('grep_onecr', 'grep', 'grep -c x /root/f/onecr', b'\xb0\x8d', 1, b'')
+# A2-3474 shipped-grep CR/LF/CRLF conformance and native pipeline cases.
+case('grep_lf_all', 'grep', 'grep -n -e alpha -e gamma /root/f/lfc',
+     b'\xb1\xbaalpha\x8d\xb4\xbagamma\x8d', 0, b'')
+case('grep_lf_v', 'grep', 'grep -v alpha /root/f/lfc',
+     b'Beta\x8d\x8dgamma\x8d', 0, b'')
+case('grep_lf_ic', 'grep', 'grep -ic beta /root/f/lfc', b'\xb1\x8d', 0, b'')
+case('grep_lf_hi', 'grep', 'grep -n gamma /root/f/lfhi',
+     b'\xb4\xba' + hb('gamma') + b'\x8d', 0, b'')
+case('grep_lf_hic', 'grep', 'grep -c "" /root/f/lfhi', b'\xb4\x8d', 0, b'')
+case('grep_cr_only', 'grep', 'grep alpha /root/f/cro',
+     b'alpha\x8dalpha\x8d', 0, b'')
+case('grep_cr_onlyc', 'grep', 'grep -c alpha /root/f/cro', b'\xb2\x8d', 0, b'')
+case('grep_cr0hi', 'grep', 'grep Beta /root/f/cr0hi',
+     hb('Beta') + b'\x8d', 0, b'')
+case('grep_hicrlf_n', 'grep', 'grep -n alpha /root/f/hicrlf',
+     b'\xb1\xba' + hb('alpha') + b'\x8d', 0, b'')
+case('grep_mixpol', 'grep', 'grep -n alpha /root/f/mixpol',
+     b'\xb1\xba' + hb('alpha') + b'\x8d', 0, b'')
+case('grep_mixpol_c', 'grep', 'grep -c "" /root/f/mixpol', b'\xb5\x8d', 0, b'')
+case('grep_mixpol_u', 'grep', 'grep gamma /root/f/mixpol',
+     hb('gamma') + b'\x8d', 0, b'')
+case('grep_blankmix', 'grep', 'grep -c ^ /root/f/blankmix', b'\xb6\x8d', 0, b'')
+case('grep_blankx', 'grep', 'grep -x "" /root/f/blankmix',
+     b'\x8d' * 5, 0, b'')
+case('grep_unterm_lf', 'grep', 'grep two /root/f/unterm_lf',
+     b'two\x8d', 0, b'')
+case('grep_unterm_cr', 'grep', 'grep one /root/f/unterm_cr',
+     b'one\x8d', 0, b'')
+case('grep_unterm_crlf', 'grep', 'grep -n two /root/f/unterm_crlf',
+     b'\xb2\xbatwo\x8d', 0, b'')
+case('grep_splitcrlf', 'grep', 'grep tail /root/f/splitcrlf',
+     b'tail\x8d', 0, b'')
+case('grep_splitcrlfx', 'grep', 'grep -c x /root/f/splitcrlf', b'\xb1\x8d', 0, b'')
+case('grep_splitcrlfy', 'grep', 'grep -c y /root/f/splitcrlf', b'\xb1\x8d', 0, b'')
+case('grep_multilf', 'grep',
+     'grep -n gamma /root/f/lfc /root/f/crlf',
+     hb('/root/f/lfc:4:') + b'gamma\x8d' + hb('/root/f/crlf:4:') + b'gamma\x8d',
+     0, b'')
+case('grep_pipe_sed', 'grep',
+     'grep alpha /root/f/lfhi | /bin/sed "s/alpha/beta/"',
+     hb('beta') + b'\x8d', 0, b'')
+# Low-bit content does not match sed's high-bit argv pattern, but the
+# native grep emits one $8D-terminated line, so sed passes exactly that
+# line through (no raw LF or whole-file bleed).
+case('grep_pipe_sedl', 'grep',
+     'grep alpha /root/f/lfc | /bin/sed "s/alpha/beta/"',
+     b'alpha\x8d', 0, b'')
+case('grep_diff_pipe', 'grep',
+     'grep alpha /root/f/lfhi > /root/o/gout && /bin/diff /root/o/gout /root/f/alpha_cr',
+     b'', 0, b'')
+case('grep_diff_pipel', 'grep',
+     'grep alpha /root/f/lfc > /root/o/goutl && /bin/diff /root/o/goutl /root/f/lowalpha_cr',
+     b'', 0, b'')
+case('grep_dir', 'grep', 'grep alpha /root', b'', 2,
+     hb('grep: /root: Is a directory') + b'\x8d')
+case('grep_sdir', 'grep', 'grep -s alpha /root', b'', 2, b'')
+case('grep_fdir', 'grep', 'grep -f /root /root/f/hi', b'', 2,
+     hb('grep: /root: Is a directory') + b'\x8d')
+case('grep_dir_mix', 'grep', 'grep alpha /root /root/f/hi',
+     hb('/root/f/hi') + b'\xba' + hb('alpha') + b'\x8d', 2,
+     hb('grep: /root: Is a directory') + b'\x8d')
 case('sed_sub', 'sed', 'sed "s/alpha/beta/" /root/f/hi', b'\xe2\xe5\xf4\xe1\x8d\xc2\xe5\xf4\xe1\x8d\x8d\xe7\xe1\xed\xed\xe1\x8d', 0, b'')
 case('sed_subg', 'sed', 'sed "s/a/X/g" /root/f/hi', b'\xd8\xec\xf0\xe8\xd8\x8d\xc2\xe5\xf4\xd8\x8d\x8d\xe7\xd8\xed\xed\xd8\x8d', 0, b'')
 case('sed_sub2', 'sed', 'sed "s/l/L/2" /root/f/hi', b'\xe1\xec\xf0\xe8\xe1\x8d\xc2\xe5\xf4\xe1\x8d\x8d\xe7\xe1\xed\xed\xe1\x8d', 0, b'')
@@ -489,6 +569,10 @@ def main():
           'grep long255 preserves every source byte')
     check(result('grep_long512') == hb('tail') + b'\x8d',
           'grep long512 finds tail after 512-byte line')
+    check(read_guest(f'{O}/gout') == hb('alpha') + b'\x8d',
+          'grep > out writes native $8D line for high-bit LF input')
+    check(read_guest(f'{O}/goutl') == b'alpha\x8d',
+          'grep > out writes native $8D line for low-bit LF input')
 
     # ---- summary ----------------------------------------------------------
     print(f'SUMMARY: {passed} passed, {xfailed} xfail, {failed} failed '

@@ -8,7 +8,7 @@ LLVM-MOS sbase tail ELF (build/bin/ports/tail.bin.elf), runs
 check-tool-stack.py, verifies the retained native release /bin/cat is still
 byte-identical to third_party/src/maux-patched/build/cat.bin (0 B delta;
 A2-3356 SIZE-01 avoids the +9,761 B sbase-cat bloat), and byte-verifies all
-eleven /etc/bin-manifest.txt rows (four promoted sbase + patched
+twelve /etc/bin-manifest.txt rows (four promoted sbase + patched
 sort/uniq/nl/expand/unexpand A2-3119/A2-3321 + native echo/printf A2-3199)
 against the shipped card bytes.
 
@@ -234,9 +234,9 @@ def main():
     if raw.returncode != 0:
         die('cannot read card /etc/bin-manifest.txt')
     lines = raw.stdout.decode('latin-1').splitlines()
-    if (len(lines) != 12 or lines[0] !=
+    if (len(lines) != 13 or lines[0] !=
             '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain'):
-        die('card /etc/bin-manifest.txt is not header + 11 rows')
+        die('card /etc/bin-manifest.txt is not header + 12 rows')
     rows = {}
     for line in lines[1:]:
         f = line.split('\t')
@@ -244,7 +244,8 @@ def main():
             die('bad manifest row: %r' % line)
         rows[f[0]] = f
     if sorted(rows) != sorted(['wc', 'cut', 'paste', 'tail', 'sort', 'uniq',
-                               'nl', 'expand', 'unexpand', 'echo', 'printf']):
+                               'nl', 'expand', 'unexpand', 'grep', 'echo',
+                               'printf']):
         die('unexpected manifest rows: %r' % sorted(rows))
     for tool, f in rows.items():
         b = subprocess.run([str(a2m), 'cat', str(card), '/bin/' + tool],
@@ -255,6 +256,8 @@ def main():
             want_src = 'patch 0043'
         elif tool in ('nl', 'expand', 'unexpand'):
             want_src = 'patch 0044'
+        elif tool == 'grep':
+            want_src = 'patch 0045'
         else:
             want_src = 'third_party/src/maux-patched/src/bin/'
         if f[4] != hashlib.sha256(b).hexdigest() or \
@@ -267,7 +270,7 @@ def main():
     if args.json:
         Path(args.json).write_text(text)
     print(text, end='')
-    print('check-a2-3093-tail-cat-size: PASS (%d tool, 11 manifest rows, '
+    print('check-a2-3093-tail-cat-size: PASS (%d tool, 12 manifest rows, '
           'native cat retained)' % len(TOOLS))
     return 0
 

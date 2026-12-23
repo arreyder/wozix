@@ -62,8 +62,8 @@ ABSENT = ("egrep", "fgrep")
 # strings.s/strfmt.s; same provenance discipline as A2-3154/A2-3162).
 EXPECTED = {
     "grep": (
-        6216,
-        "8dd288229b84c6dabac8f8d19955301f0975f325b56fde5a17ffcd8cbea184ac",
+        6469,
+        "020578d64bf5574fbf6f61d3ed49651d3bc06130dbb66ce1320bcf69f87f54d0",  # pin-ok: A2-3474 native grep provenance pin
     ),
     "strings": (
         2645,
@@ -229,16 +229,31 @@ def mli_key(name: str) -> str:
 
 
 def split_records(data: bytes) -> List[bytes]:
-    """grep GETLINE: split on $8D only, truncate each line at 255 bytes,
-    include a final unterminated line only when non-empty."""
+    """grep GETLINE (A2-3474): CR ($0D/$8D), LF ($0A/$8A) and CRLF
+    (either polarity) each end one logical line; truncate each line at
+    255 bytes; include a final unterminated line only when non-empty."""
     out: List[bytes] = []
     buf = bytearray()
-    for b in data:
-        if b == CRH:
+    i = 0
+    n = len(data)
+    while i < n:
+        b = data[i]
+        lo = b & 0x7F
+        if lo == 0x0D:
             out.append(bytes(buf))
             buf = bytearray()
-        elif len(buf) < LINEMAX:
-            buf.append(b)
+            if i + 1 < n and (data[i + 1] & 0x7F) == 0x0A:
+                i += 2
+            else:
+                i += 1
+        elif lo == 0x0A:
+            out.append(bytes(buf))
+            buf = bytearray()
+            i += 1
+        else:
+            if len(buf) < LINEMAX:
+                buf.append(b)
+            i += 1
     if buf:
         out.append(bytes(buf))
     return out
@@ -436,6 +451,10 @@ def _grep_err_open(name: str) -> bytes:
     return hbs("grep: cannot open ") + hbs(name) + bytes([CRH])
 
 
+def _grep_err_dir(name: str) -> bytes:
+    return hbs("grep: ") + hbs(name) + hbs(": Is a directory") + bytes([CRH])
+
+
 def model_grep(argv: Sequence[str], files: Dict[str, bytes],
                dirs: Sequence[str], stdin: bytes) -> Tuple[int, bytes, bytes]:
     usage = err_line(GREP_USAGE.decode("ascii").rstrip("\n"))
@@ -479,7 +498,9 @@ def model_grep(argv: Sequence[str], files: Dict[str, bytes],
             want_e = True
             assert arg is not None
             key = mli_key(arg)
-            if key not in files_up or key in dirs_up:
+            if key in dirs_up:
+                return 2, b"", _grep_err_dir(arg)
+            if key not in files_up:
                 return 2, b"", err_line("grep: cannot open pattern file")
             plines = split_records(files_up[key])
             if not plines:
@@ -488,7 +509,10 @@ def model_grep(argv: Sequence[str], files: Dict[str, bytes],
                 patterns.append(b"")
             else:
                 for pl in plines:
-                    pat = pl.split(b"\x00", 1)[0]
+                    # A2-3474: -f lines are normalized to the high-bit
+                    # encoding (LF/CR/CRLF pattern files, either polarity).
+                    raw = pl.split(b"\x00", 1)[0]
+                    pat = bytes(b | 0x80 for b in raw)
                     if len(patterns) >= PATMAX:
                         return 2, b"", err_line("grep: too many patterns")
                     patterns.append(pat)
@@ -587,6 +611,10 @@ def model_grep(argv: Sequence[str], files: Dict[str, bytes],
                 qrc = run_stream(files_up[key], name)
                 if qrc is not None:
                     return qrc, bytes(out), bytes(err)
+            elif key in dirs_up:
+                if not want_s:
+                    err.extend(_grep_err_dir(name))
+                errflag = 2
             else:
                 if not want_s:
                     err.extend(_grep_err_open(name))
@@ -1093,8 +1121,16 @@ def grep_options(g: Guest) -> None:
                  files=files, stdin=b"", what="grep -s mixed")
     expect_model(g, "grep", ["grep", "alpha", "GOOD", "MISS"],
                  files=files, stdin=b"", what="grep mixed open error")
-    expect_model(g, "grep", ["grep", "alpha", "DIR"], files=files,
-                 dirs=["DIR"], stdin=b"", what="grep dir operand")
+    r = expect_model(g, "grep", ["grep", "alpha", "DIR"], files=files,
+                     dirs=["DIR"], stdin=b"", what="grep dir operand")
+    expect(r, rc=2, out=b"",
+           err=hbs("grep: ") + hbs("DIR") + hbs(": Is a directory") +
+               bytes([CRH]),
+           what="grep dir operand exact (A2-3474)")
+    r = expect_model(g, "grep", ["grep", "-s", "alpha", "DIR"],
+                     files=files, dirs=["DIR"], stdin=b"",
+                     what="grep -s dir operand")
+    expect(r, rc=2, out=b"", err=b"", what="grep -s dir silent exit 2")
     expect_model(g, "grep", ["grep", "alpha", "EMPTY"], files=files,
                  stdin=b"", what="grep empty file")
     expect_model(g, "grep", ["grep", "alpha", "GOOD", "-i"],
@@ -1173,14 +1209,22 @@ def grep_patterns(g: Guest) -> None:
         r = g.run("grep", argv, files=pf, stdin=b"")
         expect(r, rc=2, out=b"", err=err_line("grep: too many patterns"),
                what="grep too many patterns %r" % (argv,))
-    for argv in (
-        ["grep", "-f", "MISS", "F"],
-        ["grep", "-f", "DIR", "F"],
-    ):
+    r = g.run("grep", ["grep", "-f", "MISS", "F"], files=pf, stdin=b"")
+    expect(r, rc=2, out=b"",
+           err=err_line("grep: cannot open pattern file"),
+           what="grep -f open error MISS")
+    r = g.run("grep", ["grep", "-f", "DIR", "F"], files=pf,
+              dirs=("DIR",), stdin=b"")
+    expect(r, rc=2, out=b"",
+           err=hbs("grep: ") + hbs("DIR") + hbs(": Is a directory") +
+               bytes([CRH]),
+           what="grep -f directory refused (A2-3474)")
+    for argv in (["grep", "-fDIR", "F"],):
         r = g.run("grep", argv, files=pf, dirs=("DIR",), stdin=b"")
         expect(r, rc=2, out=b"",
-               err=err_line("grep: cannot open pattern file"),
-               what="grep -f open error %r" % (argv,))
+               err=hbs("grep: ") + hbs("DIR") + hbs(": Is a directory") +
+                   bytes([CRH]),
+               what="grep -fDIR directory refused (A2-3474)")
     # -F quoting and length cap boundary (127 metas allowed, 128 refused)
     mf = {"F": FIX["G_META"], "DOTS": b"." * 127 + b"\x8d" +
           b"." * 128 + b"\x8d"}
@@ -1261,18 +1305,29 @@ def grep_lines_io(g: Guest) -> None:
             expect_model(g, "grep", ["grep", "-n", pat, "F"],
                          files={"F": data}, stdin=b"",
                          what="grep lines -n %s pat=%r" % (name, pat))
-    # explicit line-ending pins: only $8D splits, raw bytes are preserved
+    # explicit line-ending pins (A2-3474): CR/LF/CRLF all split; content
+    # bytes stay raw and every printed line ends with one $8D.
     r = expect_model(g, "grep", ["grep", "beta"],
                      stdin=b"alpha\nbeta\n\x8dgamma\rbeta\r",
                      what="grep LF/CR pin")
-    expect(r, rc=0, out=b"alpha\nbeta\n\x8dgamma\rbeta\r\x8d", err=b"",
+    expect(r, rc=0, out=b"beta\x8d" + b"beta\x8d", err=b"",
            what="grep LF/CR pin exact")
     r = expect_model(g, "grep", ["grep", "beta"],
                      stdin=b"alpha\rbeta\x8dgamma\r\nbeta\r\n",
                      what="grep $8D pin")
-    expect(r, rc=0,
-           out=b"alpha\rbeta\x8dgamma\r\nbeta\r\n\x8d", err=b"",
+    expect(r, rc=0, out=b"beta\x8d" + b"beta\x8d", err=b"",
            what="grep $8D pin exact")
+    # high-bit CRLF ($8D $8A), blank lines and final unterminated line
+    r = expect_model(g, "grep", ["grep", "-n", "beta"],
+                     stdin=b"alpha\x8d\x8abeta\x8d\x8a\x8d\x8agamma",
+                     what="grep high-bit CRLF pin")
+    expect(r, rc=0, out=hbs("2:") + b"beta\x8d", err=b"",
+           what="grep high-bit CRLF pin exact")
+    r = expect_model(g, "grep", ["grep", "-c", ""],
+                     stdin=b"\n\r\n\r\x8a\x8d\x8a\x8d",
+                     what="grep blank-line count pin")
+    expect(r, rc=0, out=hbdec(5) + b"\x8d", err=b"",
+           what="grep blank-line count exact")
     # NUL truncates matching and printed bytes
     r = expect_model(g, "grep", ["grep", "alpha", "F"],
                      files={"F": b"alpha\x00beta\x8dbeta\x00alpha\x8d"},

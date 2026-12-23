@@ -163,7 +163,8 @@ def main():
                          % (name, built))
             entry.update({
                 'source': 'third_party/src/maux-patched/src/bin/%s.s' % name,
-                'version': 'maux patch 0044',
+                'version': ('maux patch 0045 (A2-3474)'
+                            if name == 'grep' else 'maux patch 0044'),
                 'build': 'Merlin32 (os/maux/build.sh patched)',
                 'toolchain': 'merlin32',
             })

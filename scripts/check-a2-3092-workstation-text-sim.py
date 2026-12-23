@@ -400,9 +400,9 @@ for tool in ('wc', 'cut', 'paste'):
 
 mrc_m, mraw_m = a2cat(CARD, '/etc/bin-manifest.txt')
 mlines = mraw_m.decode('latin-1').splitlines() if mrc_m == 0 else []
-check(mrc_m == 0 and len(mlines) == 12,
-      'card /etc/bin-manifest.txt is readable with header + 11 rows '
-      '(wc/cut/paste/tail sbase + sort/uniq/nl/expand/unexpand native A2-3119/A2-3321 + echo/printf native A2-3199)',
+check(mrc_m == 0 and len(mlines) == 13,
+      'card /etc/bin-manifest.txt is readable with header + 12 rows '
+      '(wc/cut/paste/tail sbase + sort/uniq/nl/expand/unexpand/grep native A2-3119/A2-3321/A2-3474 + echo/printf native A2-3199)',
       'rc=%d lines=%d' % (mrc_m, len(mlines)))
 check(bool(mlines) and mlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
@@ -438,9 +438,9 @@ for tool in ('echo', 'printf'):
           % tool,
           repr(rows[:1]))
 mnames = sorted(l.split('\t', 1)[0] for l in mlines[1:] if l.strip())
-check(mnames == ['cut', 'echo', 'expand', 'nl', 'paste', 'printf',
+check(mnames == ['cut', 'echo', 'expand', 'grep', 'nl', 'paste', 'printf',
                  'sort', 'tail', 'unexpand', 'uniq', 'wc'],
-      'card /etc/bin-manifest.txt rows are exactly wc/cut/paste/tail + sort/uniq/nl/expand/unexpand + echo/printf',
+      'card /etc/bin-manifest.txt rows are exactly wc/cut/paste/tail + sort/uniq/nl/expand/unexpand/grep + echo/printf',
       repr(mnames))
 
 mk = (ROOT / 'Makefile').read_text(encoding='latin-1')

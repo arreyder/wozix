@@ -82,8 +82,10 @@ CLASSIC="$CLASSIC nice renice"            # A2-1619
 # /bin/cat stays unchanged (byte-exact raw copier + EISDIR already; A2-3356
 # SIZE-01 keeps its 1,861 B instead of growing it to an 11 KB sbase port).
 SBASE_PORTS="wc cut paste tail"
-# A2-3321: retain the patched maux release tools in both image paths.
-NATIVE_TEXT_TOOLS="nl expand unexpand"
+# A2-3321/A2-3474: retain the patched maux release tools in both image paths
+# (nl/expand/unexpand LF/CR/CRLF from A2-3321, grep line endings + directory
+# refusal from A2-3474).
+NATIVE_TEXT_TOOLS="nl expand unexpand grep"
 W="$ROOT/build/workstation"
 rm -rf "$W"
 mkdir -p "$W/tools" "$W/etc" "$ROOT/build/disks"
@@ -197,6 +199,7 @@ done
 for t in sort uniq $NATIVE_TEXT_TOOLS; do
     case "$t" in
         sort|uniq) patch=0043; version="a6cc1a2bc86aa0fae728cc4eeeb2b55efbed5912 + 43 lab patches" ;;
+        grep) patch=0045; version="599db109a251b7e774198aaeadbb632b77592975 + lab patches through 0045 (A2-3474)" ;;
         *) patch=0044; version="599db109a251b7e774198aaeadbb632b77592975 + lab patches through 0044" ;;
     esac
     f="$ROOT/third_party/src/maux-patched/build/$t.bin"
@@ -463,8 +466,8 @@ manifest_header=$(head -n 1 "$W/etc/bin-manifest.readback")
 [ "$manifest_header" = "$(printf '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain')" ] ||
     { echo "workstation: bad /etc/bin-manifest.txt header" >&2; exit 1; }
 manifest_rows=$(awk 'NR > 1 && NF { n++ } END { print n + 0 }' "$W/etc/bin-manifest.readback")
-# Sbase PORTS_SBASE rows plus patched native sort/uniq, text tools and
-# echo/printf rows (A2-3119 + A2-3199 + A2-3321).
+# Sbase PORTS_SBASE rows plus patched native sort/uniq, text tools, grep
+# and echo/printf rows (A2-3119 + A2-3199 + A2-3321 + A2-3474).
 manifest_want=$(( $(echo $SBASE_PORTS $NATIVE_TEXT_TOOLS | wc -w) + 2 + 2 ))
 [ "$manifest_rows" -eq "$manifest_want" ] ||
     { echo "workstation: expected $manifest_want manifest rows, got $manifest_rows" >&2; exit 1; }
