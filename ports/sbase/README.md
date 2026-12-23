@@ -61,9 +61,9 @@ Patches:
   it an explicit maux text contract.  It touches only `tail.c`; the shared
   `util.h` `maux_getline()` hunk was dropped (A2-3356 PORT-01), so all other
   sbase ports keep their exact base bytes.  Native release `/bin/cat` stays
-  unchanged (byte-exact raw copier and EISDIR refusal already; its tracked
-  A2-3146 open-error fallthrough is out of scope here and avoids +9,761 B of
-  sbase-cat bloat for no LF-specific need).
+  unchanged (byte-exact raw copier and EISDIR refusal already; main patch
+  0044 fixes its A2-3146 open-error fallthrough independently, and keeping
+  native cat avoids +9,761 B of sbase-cat bloat for no LF-specific need).
   - `tail` line modes (`-n`/`-N`/`+N`/default) and `-m` decode input byte-wise:
     clear bit 7, map LF, CR (`$0D`/`$8D`) and CRLF (including a CRLF pair split
     across read chunks and across the initial/follow boundary of `-f`) to one

@@ -244,7 +244,6 @@ def main():
     doc = {
         'schema': 'wozix-bin-manifest-v1',
         'git_sha': args.git_sha or None,
-        'image': image.name,
         'image_sha256': image_sha,
         'image_bytes': image.stat().st_size,
         'bin_count': len(entries),

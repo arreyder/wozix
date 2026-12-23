@@ -301,16 +301,27 @@ if manifest_path.is_file():
               e.get('toolchain') == 'Merlin32 (maux-patched build)',
               'manifest /bin/%s is attributed to patched maux 0043' % name,
               repr(e))
+    # A2-3321/A2-3123: patched native text tools are patch 0044, not release.
+    for name in ('nl', 'expand', 'unexpand'):
+        e = entries.get(name, {})
+        check(e.get('source') ==
+              'third_party/src/maux-patched/src/bin/%s.s' % name and
+              e.get('version') == 'maux patch 0044' and
+              bool(e.get('build')) and e.get('toolchain') == 'merlin32',
+              'manifest /bin/%s is attributed to patched maux 0044' % name,
+              repr(e))
     release_only = sorted(
         n for n, e in entries.items()
         if e.get('source') ==
         'maux 1.0 release (third_party/src/maux-patched play.po)')
-    check(len(release_only) == 59 and 'cat' in release_only and
+    check(len(release_only) == 56 and 'cat' in release_only and
           'nice' not in release_only and 'tail' not in release_only and
-          'sort' not in release_only and 'uniq' not in release_only,
+          'sort' not in release_only and 'uniq' not in release_only and
+          'nl' not in release_only and 'expand' not in release_only and
+          'unexpand' not in release_only,
           'manifest explicit release inventory is %d tools (cat retained, '
-          'nice/renice/tail/sort/uniq attributed elsewhere)' % len(release_only),
-          repr(len(release_only)))
+          'nice/renice/tail/sort/uniq/nl/expand/unexpand attributed elsewhere)'
+          % len(release_only), repr(len(release_only)))
 
 # A2-3335 MAN-01/A2-3356/A2-3119/A2-3199: the on-card /etc/bin-manifest.txt
 # carries the four promoted sbase rows (wc/cut/paste/tail), main's sort/uniq
@@ -318,9 +329,9 @@ if manifest_path.is_file():
 # sidecar.
 trc, traw = a2cat(CARD, '/etc/bin-manifest.txt')
 tlines = traw.decode('latin-1').splitlines() if trc == 0 else []
-check(trc == 0 and len(tlines) == 9,
-      'card /etc/bin-manifest.txt is readable with header + 8 rows '
-      '(wc/cut/paste/tail + sort/uniq A2-3119 + echo/printf A2-3199)',
+check(trc == 0 and len(tlines) == 12,
+      'card /etc/bin-manifest.txt is readable with header + 11 rows '
+      '(wc/cut/paste/tail + sort/uniq/nl/expand/unexpand A2-3119/A2-3321 + echo/printf A2-3199)',
       'rc=%d lines=%d' % (trc, len(tlines)))
 check(bool(tlines) and tlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
@@ -354,6 +365,17 @@ for tool in ('sort', 'uniq'):
           all(fields[i] for i in (1, 2, 3, 6)),
           'card /etc/bin-manifest.txt /bin/%s native row sha256/bytes/source match'
           % tool, repr(rows[:1]))
+for tool in ('nl', 'expand', 'unexpand'):
+    brc_t, bcard_t = a2cat(CARD, '/bin/' + tool)
+    rows = [l for l in tlines[1:] if l.startswith(tool + '\t')]
+    fields = rows[0].split('\t') if len(rows) == 1 else []
+    want_sha = hashlib.sha256(bcard_t).hexdigest() if brc_t == 0 else ''
+    check(len(rows) == 1 and len(fields) == 7 and
+          fields[0] == tool and fields[4] == want_sha and
+          fields[5] == str(len(bcard_t)) and 'patch 0044' in fields[1] and
+          all(fields[i] for i in (1, 2, 3, 6)),
+          'card /etc/bin-manifest.txt /bin/%s native row sha256/bytes/source match'
+          % tool, repr(rows[:1]))
 for tool in ('echo', 'printf'):
     brc_t, bcard_t = a2cat(CARD, '/bin/' + tool)
     rows = [l for l in tlines[1:] if l.startswith(tool + '\t')]
@@ -367,9 +389,9 @@ for tool in ('echo', 'printf'):
           'card /etc/bin-manifest.txt /bin/%s native row sha256/bytes/source match'
           % tool, repr(rows[:1]))
 all_trows = sorted(l.split('\t', 1)[0] for l in tlines[1:] if l.strip())
-check(all_trows == ['cut', 'echo', 'paste', 'printf', 'sort', 'tail',
-                    'uniq', 'wc'],
-      'card /etc/bin-manifest.txt has the promoted sbase + sort/uniq + echo/printf rows',
+check(all_trows == ['cut', 'echo', 'expand', 'nl', 'paste', 'printf',
+                    'sort', 'tail', 'unexpand', 'uniq', 'wc'],
+      'card /etc/bin-manifest.txt has the promoted sbase + sort/uniq/nl/expand/unexpand + echo/printf rows',
       repr(all_trows))
 
 rrc, rc_raw = a2cat(CARD, '/etc/rc.conf')
@@ -423,8 +445,7 @@ add('cat_stdin_dash_mixed', 'cat - < %s' % fixture_path('mixed'),
     fixtures['mixed'][0], raw_out=True)
 add('cat_stdin_empty', 'cat < %s' % fixture_path('empty'), b'',
     raw_out=True)
-cat_missing_err = (b'cat: cannot open /root/a3093-no-such\n'
-                   b'cat: /root/a3093-no-such: Is a directory\n')
+cat_missing_err = b'cat: cannot open /root/a3093-no-such\n'
 add('cat_err_missing', 'cat %s' % NOFILE, b'', 1,
     err_want=cat_missing_err)
 add('cat_err_missing_continue', 'cat %s %s' % (NOFILE,
@@ -433,7 +454,7 @@ add('cat_err_missing_continue', 'cat %s %s' % (NOFILE,
     err_want=cat_missing_err, raw_out=True)
 add('cat_err_late_u', 'cat %s -u' % fixture_path('lf'),
     fixtures['lf'][0], 1,
-    err_want=b'cat: cannot open -u\ncat: -u: Is a directory\n',
+    err_want=b'cat: cannot open -u\n',
     raw_out=True)
 add('cat_err_dir', 'cat /root/a3093-adir', b'', 1,
     err_want=b'cat: /root/a3093-adir: Is a directory\n')

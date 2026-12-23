@@ -14,8 +14,8 @@ final lines, has no 64-line/255-byte caps, preserves embedded NUL, and writes
 line/-m output via maux text (LF -> $8D high-bit); tail -c and native cat are
 raw binary. Messages are high-bit ASCII with $8D terminators. Native cat
 splices stdin for `-`, refuses directories via GFI, and reports missing
-operands as `cannot open` followed by its historical EISDIR fallthrough.
-Native head counts BOTH $8D and $0D as line terminators and copies bytes
+operands as `cannot open` (patch 0044 A2-3146 stops the old EISDIR
+fallthrough). Native head counts BOTH $8D and $0D as line terminators and copies bytes
 verbatim through the Nth terminator; native tee copies raw bytes.
 
 Usage: test-cmdsim.py [--card HDV] [--bin-dir DIR] [--keep]
@@ -166,7 +166,7 @@ def _(g):
 def _(g):
     st, out, err, _ = g.run("cat", ["f1", "nope", "f2"], b"", {"f1": APPLE, "f2": b"z\x8d"})
     eq("status", st, 1); eq("stdout", out, APPLE + b"z\x8d")
-    eq("stderr", err, hi("cat: cannot open nope") + hi("cat: nope: Is a directory"))
+    eq("stderr", err, hi("cat: cannot open nope"))
 
 @case("cat lone dash splices stdin repeatedly")
 def _(g):
@@ -179,7 +179,7 @@ def _(g):
     eq("status", st, 0); eq("stdout", out, APPLE)
     st, out, err, _ = g.run("cat", ["f1", "-u"], b"", {"f1": APPLE})
     eq("status", st, 1); eq("stdout", out, APPLE)
-    eq("stderr", err, hi("cat: cannot open -u") + hi("cat: -u: Is a directory"))
+    eq("stderr", err, hi("cat: cannot open -u"))
 
 @case("cat -u alone copies stdin")
 def _(g):
@@ -190,7 +190,7 @@ def _(g):
 def _(g):
     st, out, err, _ = g.run("cat", ["--"], b"")
     eq("status", st, 1)
-    eq("stderr", err, hi("cat: cannot open --") + hi("cat: --: Is a directory"))
+    eq("stderr", err, hi("cat: cannot open --"))
 
 @case("cat directory refused via GFI, exit 1")
 def _(g):
