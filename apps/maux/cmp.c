@@ -14,6 +14,10 @@
  * on maux) like other file-offset tools on this line (hexdump, bsort).
  * sbase semantics: 0 same, 1 differ or EOF on one side, 2 usage or open
  * error.
+ *
+ * A2-3166: accept the conventional "--" end-of-options separator
+ * (sbase ARGBEGIN and GNU agree); before, "--" fell into the option
+ * cluster loop and its second '-' was rejected as a bad option.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -112,7 +116,7 @@ static void usage(void)
 int main(int argc, char *argv[])
 {
 	const char *name[2], *path[2];
-	int lflag = 0, sflag = 0, differ = 0, i, files = 0;
+	int lflag = 0, sflag = 0, differ = 0, i, files = 0, seen_dashdash = 0;
 	unsigned long pos = 1, line = 1;
 
 	/* A2-1860: the A2-1546 help contract (check-cli-help-sim) for the
@@ -127,7 +131,11 @@ int main(int argc, char *argv[])
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i];
 
-		if (a[0] == '-' && a[1] && strcmp(a, "-"))
+		if (!seen_dashdash && !strcmp(a, "--")) {
+			seen_dashdash = 1;
+			continue;
+		}
+		if (!seen_dashdash && a[0] == '-' && a[1] && strcmp(a, "-"))
 			for (a++; *a; a++)
 				if (*a == 'l')
 					lflag = 1;

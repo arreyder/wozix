@@ -46,7 +46,7 @@
 #define MB_C 0xFE02
 #define INIT_PC 0xFE10
 #define MAXFDS 8
-#define MAXFILES 16
+#define MAXFILES 64
 
 static uint8_t ram[65536];
 static VrEmu6502 *cpu;
@@ -64,6 +64,7 @@ static uint8_t clockbuf[4] = {0, 0, 0, 0};   /* --clock HH*4: $BF90..$BF93 image
 static const char *g_self;
 static char *fwd_tokens[128]; static int nfwd;  /* --rfile/--wfile/... forwarded to SPAWN children */
 static int spawn_status;                        /* SYS_WAIT result byte */
+static int wj_consumed;                         /* A2-3128: SYS_WAITJOB delivered for current spawn */
 static void fwd_push(const char *a, const char *b) {
     if (nfwd + 2 <= 128) { fwd_tokens[nfwd++] = (char *)a; fwd_tokens[nfwd++] = (char *)b; }
 }
@@ -209,12 +210,22 @@ static void do_syscall(void) {
             _exit(125);
         }
         int wst = 0; waitpid(pid, &wst, 0);
-        spawn_status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 125;
+        spawn_status = WIFEXITED(wst) ? WEXITSTATUS(wst) : 125; wj_consumed = 0;
         {   size_t n; uint8_t *b = readfile(outtmpl, &n); append(&out_data, &out_len, &out_cap, b, n); free(b);
             b = readfile(errtmpl, &n); append(&err_data, &err_len, &err_cap, b, n); free(b); }
         unlink(intmpl); unlink(outtmpl); unlink(errtmpl);
         for (int i = 0; i < nargv; i++) free(argv_s[i]);
         for (int i = 0; i < nenv; i++) free(env_s[i]);
+        ret_a = 1; ret_x = 0; ret_carry = 0; return;
+    }
+    case 17: /* SYS_TCSETFG: parm = {count, pid...}; accept (fg_job) */
+        sys_ok(); return;
+    case 19: { /* SYS_WAITJOB (posixproc waitpid): parm=+0 kindbuf ptr,
+                  +2 options. A = pid (1), kind = {0 exited, status}. */
+        uint16_t kb = rdw(parm);
+        if (wj_consumed) { ret_a = 0; ret_x = 0; ret_carry = 0; return; }
+        wj_consumed = 1;
+        ram[kb] = 0; ram[kb + 1] = (uint8_t)spawn_status;
         ret_a = 1; ret_x = 0; ret_carry = 0; return;
     }
     case 3: { /* SYS_WAIT: parm = ptr to 1-byte status-out */
@@ -257,7 +268,24 @@ static void do_syscall(void) {
     case 0xC4: { /* SYS_GFI: storage_type at parm+7 */
         char name[64]; mli_path(rdw(parm + 1), name, sizeof name);
         int idx = find_file(name);
-        if (idx < 0) { sys_err(0x44); return; }
+        if (idx < 0) {
+            /* A2-3128: shell PATH probe (msh find_cmd file_kind) for a
+             * bindir binary not staged as --rfile: report it as a regular
+             * SYS file so SYS_SPAWN can resolve the child itself. */
+            const char *bd = getenv("CMDSIM_BINDIR");
+            if (bd) {
+                char base[72]; size_t o = 0; const char *sl = strrchr(name, '/');
+                const char *bn = sl ? sl + 1 : name;
+                while (bn[o] && o + 1 < sizeof base) { char c = bn[o]; base[o++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+                base[o] = 0;
+                char hostpath[512]; snprintf(hostpath, sizeof hostpath, "%s/%s", bd, base);
+                FILE *f = fopen(hostpath, "rb");
+                if (f) { fseek(f, 0, SEEK_END); long sz = ftell(f); fclose(f);
+                    ram[parm + 3] = 0xC3; ram[parm + 4] = 0x06; ram[parm + 7] = 0x01;
+                    wrw(parm + 8, (uint16_t)((sz + 511) / 512)); sys_ok(); return; }
+            }
+            sys_err(0x44); return;
+        }
         ram[parm + 3] = files[idx].acc;
         ram[parm + 4] = files[idx].ftyp;
         ram[parm + 7] = files[idx].is_dir ? 0x0D : 0x01;
@@ -388,6 +416,7 @@ int main(int argc, char **argv) {
     long maxcycles = atol(argv[5]);
     const char *args[32]; int nargs = 0;
     const char *envs[64]; int nenvs = 0;
+    const char *dumpdir = NULL;   /* A2-3142: dump every sim file (incl. guest-created) there */
     g_self = argv[0];
     for (int i = 6; i < argc; i++) {
         if (!strcmp(argv[i], "--arg") && i + 1 < argc) args[nargs++] = argv[++i];
@@ -399,6 +428,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rfile") && i + 1 < argc) { fwd_push("--rfile", argv[i + 1]); load_named(argv[++i], 0, 0); }
         else if (!strcmp(argv[i], "--wfile") && i + 1 < argc) { fwd_push("--wfile", argv[i + 1]); load_named(argv[++i], 1, 0); }
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) { fwd_push("--dir", argv[i + 1]); load_named(argv[i + 1], 0, 1), i++; }
+        else if (!strcmp(argv[i], "--dumpdir") && i + 1 < argc) { dumpdir = argv[++i]; }
         else if ((!strcmp(argv[i], "--ftyp") || !strcmp(argv[i], "--acc") || !strcmp(argv[i], "--blks")) && i + 1 < argc) {
             const char *spec = argv[++i]; fwd_push(argv[i - 1], (char *)spec); const char *eq = strchr(spec, '='); if (!eq) return 125;
             char nm[64]; size_t nl = (size_t)(eq - spec); if (nl >= sizeof nm) nl = sizeof nm - 1;
@@ -473,6 +503,21 @@ int main(int argc, char **argv) {
             for (size_t i = 0; name[i]; i++) if (name[i] >= 'a' && name[i] <= 'z') name[i] -= 32;
             int idx = find_file(name);
             if (idx >= 0) writefile(eq + 1, files[idx].data, files[idx].len);
+        }
+    }
+    if (dumpdir) {
+        for (int i = 0; i < nfiles; i++) {
+            if (files[i].is_dir) continue;
+            char path[512]; char nm[64];
+            size_t nml = strlen(files[i].name);
+            if (nml >= sizeof nm) nml = sizeof nm - 1;
+            memcpy(nm, files[i].name, nml); nm[nml] = 0;
+            for (size_t k = 0; nm[k]; k++) {
+                if (nm[k] >= 'A' && nm[k] <= 'Z') nm[k] += 32;
+                if (nm[k] == '/') nm[k] = '_';
+            }
+            snprintf(path, sizeof path, "%s/%s", dumpdir, nm);
+            writefile(path, files[i].data, files[i].len);
         }
     }
     fprintf(stderr, "cmdsim: cycles=%ld syscalls=%ld status=%d final_pc=%04X\n", cycles, syscall_count, guest_status, vrEmu6502GetPC(cpu));
