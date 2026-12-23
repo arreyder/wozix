@@ -21,9 +21,11 @@ Coverage:
             -n page size, prompts/percentages, pipe spill + UNLINK, keys.
   * pg   -- absent from the shipped card (recorded, never skipped).
 
-Cardless mode (fresh checkout without build/disks) checks the tracked
-harness/script wiring and structural invariants only; the full stage
-requires the staged card and reports setup errors with exit 2.
+Fail-closed: the staged workstation card is required. When the default
+card (build/disks/maux-direct-workstation.hdv), --card, or A2_3141_HDV
+points at a missing/empty file, this suite exits 2 and never prints
+PASS. In cardless --host-only runs scripts/run-host-dropins.sh defers
+this drop-in (no '# a2-host-only: yes' marker).
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 CARD_CANDIDATES = (ROOT / "build" / "disks" / "maux-direct-workstation.hdv",)
 TOOLS = ("less", "more", "cat")
 ABSENT = ("pg",)
@@ -2204,106 +2206,8 @@ def less_interactive_screen(g: Guest) -> None:
 
 
 # ---------------------------------------------------------------------------
-# tracked structural stage (fresh card-less checkout) and CLI
+# CLI (fail closed on a missing card; no cardless PASS stage)
 # ---------------------------------------------------------------------------
-def cardless_check() -> int:
-    failures: List[str] = []
-    checks: List[Tuple[str, bool, str]] = []
-
-    def ck(cond: bool, name: str, detail: str = "") -> None:
-        checks.append((name, bool(cond), detail))
-        if not cond:
-            failures.append(name + (": " + detail if detail else ""))
-
-    script = ROOT / "scripts" / "test-a2-3141-cmd-opt.py"
-    harness = ROOT / HARNESS_REL
-    ck(script.is_file(), "suite script tracked")
-    ck(harness.is_file(), "cmdsim_a2_3141.c harness tracked")
-    htext = harness.read_text(errors="replace") if harness.is_file() else ""
-    for need in ("SYSCALL_PC 0xFF00", "case 2:", "case 7:", "case 9:",
-                 "case 10:", "case 11:", "case 12:", "case 14:",
-                 "case 15:", "case 16:", "case 0xC0:", "case 0xC1:",
-                 "case 0xC4:", "case 0xC6:", "case 0xC7:", "case 0xC8:",
-                 "case 0xCA:", "case 0xCB:", "case 0xCC:", "case 0xCD:",
-                 "case 0xCE:", "case 0xCF:", "case 0xD0:", "case 0xD1:",
-                 "--in-fd", "--ttygeo", "--ttygeo-fail", "--fdstat",
-                 "--read-chunk", "--write-chunk", "--log-io",
-                 "cmdsim_a2_3141"):
-        ck(need in htext, "harness shim marker %r" % need)
-    tracked = [
-        "apps/maux/less.c", "apps/maux/cli_help.h", "apps/maux/tui_diff.h",
-        "sdk/maux/common/getopt.c", "sdk/maux/llvm-mos/rw.c",
-        "sdk/maux/common/osmaperrno.c", "sdk/maux/common/strerror.c",
-        "third_party/patches/maux/0024-phase4b-cseg-wiring-setattr-rename-p13-cutover.patch",
-    ]
-    for rel in tracked:
-        ck((ROOT / rel).is_file(), "tracked source %s" % rel)
-    src = script.read_text(errors="replace") if script.is_file() else ""
-    for marker in ("maux-direct-workstation.hdv", "a2minix", "EXPECTED =",
-                   "ABSENT = (\"pg\",)", "cardless_check", "cat_model",
-                   "less_nonconsole_model", "less_interactive_model",
-                   "more_nonconsole_model", "more_interactive_model",
-                   "MORE_USAGE", "LESS_USAGE", "cmdsim_a2_3141",
-                   "--read-chunk", "--ttygeo", "ttygeo_fail"):
-        ck(marker in src, "suite marker %r" % marker)
-    forbidden: List[str] = []
-    for t in TOOLS:
-        forbidden += ["shutil." + 'which("%s")' % t,
-                      "shutil." + "which('%s')" % t]
-    forbidden += ["host" + "-gnu"] + ["/usr/bin/" + t for t in TOOLS]
-    for bad in forbidden:
-        ck(bad not in src, "no host-GNU mock marker %r" % bad)
-    host_sh = ROOT / "scripts" / "test-host-scripts.sh"
-    trunk_sh = ROOT / "scripts" / "test-trunk-ci.sh"
-    hh = host_sh.read_text(errors="replace") if host_sh.is_file() else ""
-    tt = trunk_sh.read_text(errors="replace") if trunk_sh.is_file() else ""
-    ck("test-a2-3141-cmd-opt.py" in hh,
-       "suite wired into scripts/test-host-scripts.sh")
-    ck("run python3 -I -B scripts/test-a2-3141-cmd-opt.py" in tt,
-       "suite wired into scripts/test-trunk-ci.sh --host-only")
-    # Upstream/patched maux sources are untracked in fresh checkouts; when
-    # a seeded worktree is present, verify the target sources are there.
-    for tree in ("maux", "maux-patched"):
-        base = ROOT / "third_party" / "src" / tree
-        if not (base / "src" / "bin").is_dir():
-            continue
-        for rel, need in (
-            ("src/bin/cat.s", "cat: cannot open"),
-            ("src/bin/more.s", "usage: more [-ceisu] [-n lines]"),
-            ("src/bin/morefile.s", "DECPARSE"),
-            ("src/bin/moreio.s", "PCT"),
-            ("src/bin/moreshow.s", "ERASEPROMPT"),
-            ("src/bin/morecmd.s", "K_QUIT"),
-        ):
-            p = base / rel
-            ck(p.is_file(), "%s source %s" % (tree, rel))
-            txt = p.read_text(errors="replace") if p.is_file() else ""
-            ck(need in txt, "%s source marker %r in %s" % (tree, need, rel))
-    syntax_ok = False
-    syntax_detail = ""
-    if script.is_file():
-        try:
-            compile(src, str(script), "exec")
-            syntax_ok = True
-        except SyntaxError as e:
-            syntax_detail = str(e)
-    ck(syntax_ok, "suite script syntax clean", syntax_detail)
-    for name, cond, detail in checks:
-        if cond:
-            print("ok   structure %s" % name)
-        else:
-            print("FAIL structure %s %s" % (name, detail))
-    if failures:
-        print("A2-3141: FAIL (%d structural failures)" % len(failures))
-        return 1
-    print("SUMMARY: %d structural checks passed (cardless; shipped-binary "
-          "stage needs the staged card)" % len(checks))
-    print("A2-3141: PASS (cardless structural stage, 0 MAME boots; stage "
-          "build/disks/maux-direct-workstation.hdv to run the shipped "
-          "binary suite; /bin/pg recorded absent)")
-    return 0
-
-
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="A2-3141 shipped 65C02 less/more/cat option + edge-case "
@@ -2312,13 +2216,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "build/disks/maux-direct-workstation.hdv)")
     ap.add_argument("--bin-dir", help="directory containing shipped "
                     "less/more/cat binaries")
-    ap.add_argument("--cardless", action="store_true",
-                    help="force the tracked structural stage only")
     ap.add_argument("--keep", action="store_true",
                     help="keep temporary harness/fixture work directory")
     args = ap.parse_args(argv)
-    if args.cardless:
-        return cardless_check()
     try:
         bins: Optional[Dict[str, Path]] = None
         card: Optional[Path] = None
@@ -2332,9 +2232,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             card = find_card(args.card)
             if card is None:
-                print("no staged card found; running cardless structural "
-                      "stage (0 MAME boots)")
-                return cardless_check()
+                raise SetupError(
+                    "workstation card missing/empty: %s (build it with "
+                    "os/maux/build.sh patched + scripts/test-direct-"
+                    "workstation.sh --stage image, or pass --card); "
+                    "fail closed; refusing to claim success without the shipped card"
+                    % CARD_CANDIDATES[0])
             card_sha = hashlib.sha256(card.read_bytes()).hexdigest()
             print("A2-3141 card: %s size=%d sha256=%s" %
                   (card, card.stat().st_size, card_sha))
