@@ -33,6 +33,11 @@
 #define RDCASE(s,b) case s: switch(reg) { \
     case 0:return REG(b); case 1:return REG((b)+1); \
     case 2:return REG((b)+2); default:return REG((b)+3); }
+/* Socket register blocks start at $0400 + $100*n on the W5100 (socket
+ * page base 4, as in os/maux/direct/drv/w5100.s sockpage = 4 + n);
+ * pages $0000-$03FF are the common registers and reserved space. */
+#define W5100_SOCK_PAGE_BASE 4
+
 #define STORE(a) __asm__ volatile("sta " a :: "a"(v) : "memory")
 #define WRCASE(s,a,b,c,d) case s: switch(reg) { \
     case 0:STORE(a);break; case 1:STORE(b);break; \
@@ -78,7 +83,7 @@ static int w5100_snapshot(unsigned char slot, unsigned char out[NS_SOCKETS][NS_S
     lo = rd(slot, 2);
     wr(slot, 0, 3);                 /* indirect bus, address auto-increment */
     for (s = 0; s < NS_SOCKETS; s++) {
-        wr(slot, 1, s);             /* socket n's block starts at $n00 */
+        wr(slot, 1, W5100_SOCK_PAGE_BASE + s);  /* $0400 + $100*s */
         wr(slot, 2, 0);
         for (i = 0; i < NS_SNAP; i++)
             out[s][i] = rd(slot, 3);

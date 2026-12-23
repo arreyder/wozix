@@ -64,8 +64,8 @@ TOOLS = ("netstat", "ping", "ifconfig", "route")
 # from the pinned maux 1.0 + patch stack (A2-3188).
 EXPECTED = {
     "netstat": (
-        13836,
-        "99b9a0a28e40c08b42a69d50799cd1e300275743e1e70b4a6b439a08b1f18982",
+        13844,
+        "a0d0a1e1aaeca7ef289570ccea4a5ca4f12d9c60905e8764dce68e8f94c47f6b",
     ),
     "ping": (
         41716,

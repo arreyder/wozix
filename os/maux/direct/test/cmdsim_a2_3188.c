@@ -168,7 +168,7 @@ static int w5100_enable;
 static uint8_t w5100_slot = 3;
 static uint8_t w5100_regs[4];
 static uint16_t w5100_ptr;
-static uint8_t w5100_mem[1024];
+static uint8_t w5100_mem[2048];  /* pages $0000-$07FF (10-bit mask would hide page bugs) */
 static int sock_fd = -1;
 static uint8_t *sock_read_data;
 static size_t sock_read_len, sock_read_pos;
@@ -335,6 +335,9 @@ static void do_syscall(void)
     switch (y) {
     case 2: /* SYS_EXIT: parm points at the status byte */
         guest_status = ram[parm];
+        if (w5100_enable)
+            logline("w5100_final mr=%02X ar0=%02X ar1=%02X ptr=%04X",
+                    w5100_regs[0], w5100_regs[1], w5100_regs[2], w5100_ptr);
         return;
     case 6: { /* SYS_PSTAT: normal record, mode1 fail, or mode2 path tag */
         uint8_t op = ram[parm];
@@ -854,8 +857,8 @@ static uint8_t shim_read(uint16_t a, bool dbg)
     if (w5100_addr(a, &reg)) {
         if (reg < 3)
             return w5100_regs[reg];
-        uint8_t v = w5100_mem[w5100_ptr & 0x3FFu];
-        w5100_ptr = (uint16_t)((w5100_ptr + 1u) & 0x3FFu);
+        uint8_t v = w5100_mem[w5100_ptr & 0x7FFu];
+        w5100_ptr = (uint16_t)((w5100_ptr + 1u) & 0x7FFu);
         return v;
     }
     return ram[a];
@@ -1083,7 +1086,7 @@ int main(int argc, char **argv)
                 "[--pstat PID:STATE:PARENT] [--pstat-path PATH] "
                 "[--kstat-sys HEX] [--kstat-sys-error CODE] "
                 "[--kstat-hw HEX] [--kstat-hw-error CODE] "
-                "[--w5100 SLOT:HEX] [--sock-read HEX] [--poke ADDR:HEX] "
+                "[--w5100 SLOT:HEX72] [--w5100page SLOT:PAGE:HEX72] [--sock-read HEX] [--poke ADDR:HEX] "
                 "[--log-io] [--log PATH]\n");
         return 125;
     }
@@ -1389,7 +1392,35 @@ int main(int argc, char **argv)
             memset(w5100_mem, 0, sizeof w5100_mem);
             for (int s = 0; s < 4; s++)
                 for (int k = 0; k < 18; k++)
-                    w5100_mem[s * 256 + k] = raw[s * 18 + k];
+                    w5100_mem[(4 + s) * 256 + k] = raw[s * 18 + k];
+            w5100_slot = (uint8_t)slot;
+            w5100_ptr = 0;
+            memset(w5100_regs, 0, sizeof w5100_regs);
+            w5100_enable = 1;
+        } else if (!strcmp(argv[i], "--w5100page") && i + 1 < argc) {
+            /* SLOT:PAGE:HEX144 -- load the four 18-byte socket fixtures at
+             * register pages PAGE..PAGE+3 (A2-3479 negative mutation: fake
+             * socket state at page 0 must not be read as socket 0). */
+            const char *spec = argv[++i];
+            const char *colon = strchr(spec, ':');
+            const char *colon2 = colon ? strchr(colon + 1, ':') : NULL;
+            uint8_t raw[72];
+            if (!colon || !colon2 || colon == spec) {
+                fprintf(stderr, "cmdsim: bad --w5100page %s\n", spec);
+                return 125;
+            }
+            char *end;
+            long slot = strtol(spec, &end, 0);
+            long page = strtol(colon + 1, &end, 0);
+            if (end != colon2 || slot < 1 || slot > 7 || page < 0 || page > 4 ||
+                !parse_hex_fixed(colon2 + 1, raw, sizeof raw)) {
+                fprintf(stderr, "cmdsim: bad --w5100page %s\n", spec);
+                return 125;
+            }
+            memset(w5100_mem, 0, sizeof w5100_mem);
+            for (int s = 0; s < 4; s++)
+                for (int k = 0; k < 18; k++)
+                    w5100_mem[(page + s) * 256 + k] = raw[s * 18 + k];
             w5100_slot = (uint8_t)slot;
             w5100_ptr = 0;
             memset(w5100_regs, 0, sizeof w5100_regs);
