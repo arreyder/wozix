@@ -22,13 +22,12 @@ All three PASS at `25847e4`; the first prints the free-byte budgets
 quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 `KSEG: 1058`, `__init: 9`, `kernel ZP: 3`).
 
-A2-3359 remeasured exact head `1f0f9f9d16d8eb1e86b63d093ce911ef71ede00f`
-for the A2-2932 ledger (plain and `--tmpfs` direct builds, both PASS):
-`check-banked-kernel-abi.py` prints flat 1086 B free (floor 512; at least
-1 KiB), LSEG 124, LSEG2 249, KSEG 491 and `__init` 29 on both variants;
-`check-rc1-doc-drift.py` prints Bank-59 `$BBA7` plain (41 B below `$BBD0`)
-and `$BB81` `--tmpfs` (79 B below `$BBD0`), matching the table below
-(including the A2-2961 parent-directory lookup cache in the Bank-59 end);
+A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
+(plain and `--tmpfs` direct builds, both PASS):
+`check-banked-kernel-abi.py` prints flat 1049 B free (floor 512), LSEG 124,
+LSEG2 249, KSEG 491 and `__init` 29 on both variants;
+`check-rc1-doc-drift.py` prints Bank-59 `$BBB5` plain (27 B below `$BBD0`)
+and `$BB81` `--tmpfs` (79 B below `$BBD0`), matching the table below;
 and `check-b59-stack.py` prints worst soft-stack chain 671 B plain and
 669 B `--tmpfs` (limit 800 of 1024).
 
@@ -40,8 +39,8 @@ and `check-b59-stack.py` prints worst soft-stack chain 671 B plain and
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
 | LSEG | `$1300-$1A84` | **124 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A3D4` | 33,748 B (`KSEG_LOW`; the direct kernel build); **1,044 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$A3D4-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1,044 B now) |
+| Flat kernel | `$2000-$A3CF` | 33,743 B (`KSEG_LOW`; the direct kernel build); **1,049 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$A3CF-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1,049 B now) |
 | `__init` | `$A800-$B3E2` | **29 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |
@@ -81,7 +80,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Bank | Role | Layout at `aa6dfd30` |
 |---|---|---|
-| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BB8A`, **70 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging); the plain build ends `$BBBE` (18 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
+| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BB81`, **79 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging); the plain build ends `$BBB5` (27 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 12,380 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$325C`); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
 

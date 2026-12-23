@@ -341,6 +341,12 @@ unchanged.
 | `ls -1 /bin` cold | 13,349,029 | 12,764,875 |
 | warm pp (mean of 2nd–4th) | 380,584 | 379,869 |
 
+**Requalification (A2-3507, HOST sim.c, base `6f81b2e3`/`37497911` vs the
+rebased head):** cold load 52.38 -> **38.13 c/B** (-14.25, -27.2%); VFS READs
+per 27,013 B 53 -> 26; pp cold spawn 3,061,173 -> 2,664,195 cycles; pz cold
+spawn 1,646,173 -> 1,634,195 cycles. Paired `test-a22134-read-to-bank.py`
+(base card vs head card): 37 checks, 0 failures.
+
 Re-profile (`a22118-exec-acct.py`):
 
 * `COPYOUT_ENTRY` is still about 13.9 c/B (the one real copy).
