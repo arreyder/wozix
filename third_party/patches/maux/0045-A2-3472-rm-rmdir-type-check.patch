@@ -1,0 +1,319 @@
+From 43942d7f59bc6419029f88398e794f9631470e1c Mon Sep 17 00:00:00 2001
+From: Agent 6 <agent-6@wozix.invalid>
+Date: Wed, 23 Dec 2026 08:32:37 -0600
+Subject: [PATCH] A2-3472: rmdir/rm refuse wrong-type operands (ENOTDIR/EISDIR)
+
+rmdir and rm relied on MLI DESTROY alone. DESTROY is polymorphic:
+on direct boot the VFS routes a directory to mx_rmdir and a regular
+file to mx_unlink, so `rmdir FILE` deleted the file (data loss) and
+`rm FILE` without -r deleted an empty directory.
+
+GFI-stat the operand before DESTROY:
+- rmdir refuses a non-directory (regular file, symlink) with
+  "rmdir: NAME: Not a directory" and rc 1, operand untouched;
+  also applies to rmdir -p; failed GFI falls through to DESTROY.
+- rm refuses any directory without -r as EISDIR with
+  "rm: NAME: Is a directory" and rc 1 (never forgiven by -f);
+  -r keeps the tree teardown; symlinks unlink the link itself.
+
+rm.bin 4389 -> 4470 B, rmdir.bin 1867 -> 1990 B; no kernel change.
+---
+ docs/man/rm.1    |  8 +++-
+ docs/man/rmdir.1 |  7 +++-
+ src/bin/rm.s     | 65 ++++++++++++++++++++++++++------
+ src/bin/rmdir.s  | 97 ++++++++++++++++++++++++++++++++++++++++++++++--
+ 4 files changed, 158 insertions(+), 19 deletions(-)
+
+diff --git a/docs/man/rm.1 b/docs/man/rm.1
+index 3e69c9e..958d4f0 100644
+--- a/docs/man/rm.1
++++ b/docs/man/rm.1
+@@ -28,8 +28,10 @@ Ignore nonexistent operands. Other failures are still errors.
+ .B \-r
+ Remove directory trees recursively.
+ .PP
+-Without -r, an empty directory can also be removed, following ProDOS
+-DESTROY semantics; a nonempty one is refused.
++Without -r, a directory operand (empty or not) is refused with
++Is a directory,
++leaving it intact; use -r to remove directories.
++A symlink operand is unlinked itself, not its target.
+ A failed operand is reported and the others are attempted.
+ A declined removal is not an error.
+ .SH FILES
+@@ -38,5 +40,7 @@ A declined removal is not an error.
+ rmdir(1), chmod(1), licenses(1)
+ .SH DIAGNOSTICS
+ Exit status is 0 if removals succeed or are declined, 1 for reported failures, 2 for usage errors, including no file operands.
++-f ignores only nonexistent operands; a directory without -r is
++still an error.
+ .SH BUGS
+ There is no trash or undelete facility. Recursive removal can stop partway after an error.
+diff --git a/docs/man/rmdir.1 b/docs/man/rmdir.1
+index e9162b1..ba0f01d 100644
+--- a/docs/man/rmdir.1
++++ b/docs/man/rmdir.1
+@@ -18,8 +18,11 @@ rmdir \- remove empty directories
+ .I Rmdir
+ removes the directory entry named by each
+ .I dir
+-operand, in order. Each one must already be empty; ProDOS's own
+-DESTROY call refuses a non-empty directory. A
++operand, in order. Each one must name a directory and must already
++be empty; a regular file or symlink is refused with
++Not a directory,
++and a non-empty directory is refused.
++A
+ .I dir
+ that cannot be removed is reported and skipped;
+ .I rmdir
+diff --git a/src/bin/rm.s b/src/bin/rm.s
+index 4744a5f..d37f95d 100644
+--- a/src/bin/rm.s
++++ b/src/bin/rm.s
+@@ -15,10 +15,13 @@
+ * engine that already powers cp -r and cross-parent mv; rm -r
+ * was its missing third leg. A -r operand is GFI-statted first:
+ * storage_type $0D/$0F takes the tree teardown, anything else
+-* the plain DESTROY. WITHOUT -r a directory operand just meets
+-* DESTROY, which succeeds on an EMPTY directory (ProDOS's own
+-* semantics -- this is also maux's rmdir, docs/FLEET.md F.3)
+-* and refuses a non-empty one with $4E.
++* the plain DESTROY. A2-3472: WITHOUT -r a directory operand is
++* refused as EISDIR ("rm: <name>: Is a directory") after the
++* same GFI stat -- MLI DESTROY on direct boot routes a directory
++* through VFS rmdir and deleted an EMPTY directory, silently
++* returning 0. A non-directory keeps the plain DESTROY path; a
++* failed GFI still falls through to DESTROY so a missing path
++* keeps the $44-$46 not-found lane -f forgives.
+ *
+ * -f forgives ABSENCE, nothing else (POSIX's useful half): a
+ * failure whose errno is $44/$45/$46 (path/volume/file not
+@@ -116,21 +119,24 @@ START       jsr   INITPARMS
+             jsr   RMPROMPT
+             bcc   :nextarg
+ :confirmed
+-            lda   WANT_R
+-            beq   :plain
+-*-- -r: stat first. A directory takes the tree teardown; a
+-*-- plain file falls through to DESTROY; an unstattable operand
+-*-- is the same not-found lane the plain path would hit.
++*-- A2-3472: stat first for BOTH modes. A directory takes the
++*-- -r tree teardown; WITHOUT -r it is refused EISDIR so an
++*-- EMPTY directory cannot be destroyed by DESTROY/VFS rmdir.
++*-- A plain file (or symlink) falls through to DESTROY; an
++*-- unstattable operand keeps the plain/not-found lane.
+             lda   #<GFIPARM
+             ldx   #>GFIPARM
+             jsr   SC_GFI
+-            bcs   :failed
++            bcs   :gfifail
+             lda   GFIPARM_STYP
+             cmp   #STYP_DIR
+-            beq   :tree
++            beq   :isdirtree
+             cmp   #$0F                   ;volume dir -- no house
+-            bne   :plain                 ;constant (ls.s's own
++                                         ;constant (ls.s's own
+                                          ;precedent)
++            bne   :plain
++:isdirtree  lda   WANT_R
++            beq   :isdir
+ :tree       lda   #<CPT_SRC              ;UNPATH writes through
+             sta   PTR1                   ;PTR1 -- the first cut
+             lda   #>CPT_SRC              ;left PTR1 on PATHBUF
+@@ -145,6 +151,10 @@ START       jsr   INITPARMS
+             lda   CPT_ERR                ;reason travels like an
+             bra   :failed                ;errno; >= $80 reasons
+                                          ;are never "not found"
++:gfifail    ldy   WANT_R                 ;keep A = GFI errno
++            beq   :plain
++            bra   :failed                ;-r preserves the GFI
++                                         ;error lane
+ :plain      lda   #<DPARM
+             ldx   #>DPARM
+             jsr   SC_UNLINK
+@@ -185,6 +195,33 @@ START       jsr   INITPARMS
+ :done       lda   ERRFLAG
+             jsr   EXIT
+ 
++*-- A2-3472: rm DIR without -r is EISDIR, and -f never
++*-- forgives it (POSIX -f ignores absence only, never a
++*-- directory operand). Print the operand, set ERRFLAG.
++:isdir      lda   #<DIRMSG
++            sta   PTR0
++            lda   #>DIRMSG
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   ARGIDX
++            jsr   GETARG                 ;re-fetch -- PUTS above
++                                         ;clobbered PTR0
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #<DIRSUF
++            sta   PTR0
++            lda   #>DIRSUF
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #$8D
++            ldx   #FD_STDERR
++            jsr   PUTC
++            lda   #1
++            sta   ERRFLAG
++            jmp   :nextarg
++
+ RMPROMPT    lda   #<PROMPTMSG
+             sta   PTR0
+             lda   #>PROMPTMSG
+@@ -228,6 +265,10 @@ USAGEMSG    asc   "usage: rm [-irf] FILE..."
+             dfb   $00
+ ERRMSG      asc   "rm: cannot unlink "
+             dfb   $00
++DIRMSG      asc   "rm: "
++            dfb   $00
++DIRSUF      asc   ": Is a directory"
++            dfb   $00
+ PROMPTMSG   asc   "rm: remove? "
+             dfb   0
+ RMOPTS      asc   "rfi"
+diff --git a/src/bin/rmdir.s b/src/bin/rmdir.s
+index 40ca24e..e595bd2 100644
+--- a/src/bin/rmdir.s
++++ b/src/bin/rmdir.s
+@@ -13,8 +13,13 @@
+ * rmdir(2) does not exist on ProDOS -- MLI DESTROY ($C1) already
+ * removes an empty directory and refuses a non-empty one with
+ * $4E (street-library learning:01M0T0YSPMJE238VH46CZPDR2V, the
+-* TRM's own page-40 sentence; rm.s's plain, un-`-r` path already
+-* rests on the identical call). No new kernel support needed.
++* TRM's own page-40 sentence). A2-3472: DESTROY is polymorphic and
++* on direct boot (VFS) also deletes a REGULAR FILE, so rmdir GFI-
++* stats the operand first and refuses a non-directory with
++* "rmdir: <name>: Not a directory" (POSIX ENOTDIR), leaving the
++* file/link intact. A failed GFI falls through to DESTROY so a
++* missing path keeps its existing diagnostic. No new kernel
++* support needed.
+ *
+ * -p (POSIX/BSD): after removing the leaf, also remove each
+ * pathname component from the right, in turn, as long as each
+@@ -45,7 +50,8 @@
+ OPTLIST     asc   "p"
+             dfb   0
+ 
+-START       lda   #<OPTLIST
++START       jsr   INITPARMS
++            lda   #<OPTLIST
+             ldx   #>OPTLIST
+             jsr   OPTINIT
+             stz   PFLAG
+@@ -81,6 +87,9 @@ START       lda   #<OPTLIST
+             sta   PTR1+1
+             jsr   MKPATH                 ;liba string -> MLI
+                                          ;pathname
++            jsr   TYPECHK                ;A2-3472: refuse a
++                                         ;non-directory leaf
++            bcs   :nextarg
+             lda   PFLAG
+             beq   :plain
+             jsr   RMDIRP
+@@ -115,6 +124,73 @@ USAGE       asc   "usage: rmdir [-p] DIR..."
+             dfb   $8D,$00
+ ERRMSG      asc   "rmdir: cannot remove "
+             dfb   $00
++NOTDIRMSG   asc   "rmdir: "
++            dfb   $00
++NOTDIRSUF   asc   ": Not a directory"
++            dfb   $00
++
++*---------------------------------------------------------------
++* TYPECHK -- A2-3472: MLI DESTROY on direct boot dispatches on
++* the inode type (VFS mx_unlink for regular files), so an
++* unguarded `rmdir FILE` deleted the file and returned 0.
++* GFI the pathname already in PATHBUF; a successful GFI whose
++* storage_type is not a directory ($0D subdir / $0F volume) is
++* refused on stderr as ENOTDIR, sets ERRFLAG and returns carry
++* set so the caller skips the operand. A failed GFI (missing
++* path etc.) returns carry clear and DESTROY reports it exactly
++* as before. OUT: carry SET = refused non-directory.
++* CLOBBERS: A, X, Y.
++*---------------------------------------------------------------
++TYPECHK     lda   #<GFIPARM
++            ldx   #>GFIPARM
++            jsr   SC_GFI
++            bcs   :ok                    ;missing/error: let
++                                         ;DESTROY report it
++            lda   GFIPARM_STYP
++            cmp   #STYP_DIR
++            beq   :ok
++            cmp   #$0F                   ;volume dir
++            beq   :ok
++            lda   #<NOTDIRMSG
++            sta   PTR0
++            lda   #>NOTDIRMSG
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   ARGIDX
++            jsr   GETARG                 ;re-fetch original
++                                         ;operand (PUTS clobbered
++                                         ;PTR0)
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #<NOTDIRSUF
++            sta   PTR0
++            lda   #>NOTDIRSUF
++            sta   PTR0+1
++            ldx   #FD_STDERR
++            jsr   PUTS
++            lda   #$8D
++            ldx   #FD_STDERR
++            jsr   PUTC
++            lda   #1
++            sta   ERRFLAG
++            sec
++            rts
++:ok         clc
++            rts
++
++*---------------------------------------------------------------
++* INITPARMS -- store GFIPARM's constants (the kernel writes its
++* result fields back, so it cannot be emitted data -- rm.s's
++* INITPARMS states the full argument).
++*---------------------------------------------------------------
++INITPARMS   lda   #PCOUNT_GFI
++            sta   GFIPARM
++            lda   #<PATHBUF
++            sta   GFIPARM_PATH
++            lda   #>PATHBUF
++            sta   GFIPARM_PATH+1
++            rts
+ 
+ *-- MLI DESTROY ($C1): param_count=1, a pathname pointer only --
+ *-- DESTROY writes nothing back, so DPARM stays EMITTED data
+@@ -260,6 +336,21 @@ ERRFLAG     ds    1
+ PFLAG       ds    1
+ RP_MIN      ds    1
+ PATHBUF     ds    65             ;1 count byte + up to 64 chars
++
++* -- GET_FILE_INFO ($C4), PCOUNT_GFI-shaped (inc/mli.equ).
++* -- CONTIGUITY IS LOAD-BEARING: the MLI reads these as one
++* -- block.
++GFIPARM     ds    1
++GFIPARM_PATH ds   2
++GFIPARM_ACC ds    1
++GFIPARM_FTYP ds    1
++GFIPARM_AUX ds    2
++GFIPARM_STYP ds    1
++GFIPARM_BLKS ds    2
++GFIPARM_MDATE ds  2
++GFIPARM_MTIME ds  2
++GFIPARM_CDATE ds  2
++GFIPARM_CTIME ds  2
+ * -- ARENA-END TRIPWIRE: `*` inside `dum` is this arena's end;
+ * -- $BF00 tops the process window. check_modules' image-window
+ * -- gate cannot see this -- a `dum` arena emits no bytes.
+-- 
+2.53.0
+

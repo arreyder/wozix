@@ -111,6 +111,10 @@ def rm_err(name):
     return enc("rm: cannot unlink %s\n" % name)
 
 
+def rm_isdir_err(name):
+    return enc("rm: %s: Is a directory\n" % name)
+
+
 def mkdir_err(name):
     return enc("mkdir: cannot create %s\n" % name)
 
@@ -623,15 +627,15 @@ def build_rm_cases():
     add("rm_f_mixed", "/bin/rm -f nope f",
         files={"f": b"bye\n"}, expect={"f": DEL})
     add("rm_f_nonempty_dir", "/bin/rm -f sub",
-        files={"sub/a": b"A\n"}, err=rm_err("sub"), rc=1)
+        files={"sub/a": b"A\n"}, err=rm_isdir_err("sub"), rc=1)
     add("rm_dup", "/bin/rm f f", files={"f": b"bye\n"},
         err=rm_err("f"), rc=1, expect={"f": DEL})
     add("rm_dot", "/bin/rm .", files={"f": b"bye\n"},
-        err=rm_err("."), rc=1)
+        err=rm_isdir_err("."), rc=1)
     add("rm_empty_dir", "/bin/rm emptydir", dirs=["emptydir"],
-        expect={"emptydir": DEL})
+        err=rm_isdir_err("emptydir"), rc=1)
     add("rm_nonempty_dir", "/bin/rm sub", files={"sub/a": b"A\n"},
-        err=rm_err("sub"), rc=1)
+        err=rm_isdir_err("sub"), rc=1)
     add("rm_r_tree", "/bin/rm -r sub",
         files={"sub/a": b"A\n", "sub/deep/c": b"C\n"},
         expect={"sub": DEL})

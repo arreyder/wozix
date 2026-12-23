@@ -46,31 +46,16 @@ RM_USAGE = b"usage: rm [-irf] FILE...\n"
 CHMOD_USAGE = b"usage: chmod mode file...\n"
 RM_PROMPT = b"rm: remove? \n"
 
-# Known shipped defects (A2-3367; PR #32 judge finding ORA-01, false-oracle.
-# A2-3371; PR #32 judge finding ORA-02, false-oracle -- the mirror case).
-# These cases are NOT passes. The Model below deliberately reproduces the
-# current shipped /bin/rmdir and /bin/rm behaviour so the direct-boot stage
-# can detect it, but each such case is reported as KNOWN-DEFECT, excluded
-# from the pass count, and FAILS if the shipped behaviour changes (for
-# example when rmdir/rm are fixed), so the expectation can then be updated
-# to the correct one.
-#   rmdir/regular-file: correct behaviour is rc 1 with the regular file
-#   retained; shipped /bin/rmdir deletes the file and returns rc 0
-#   (data loss). Tracking ticket: A2-3367.
-#   rm/plain-empty-dir: correct behaviour is rc 1 diagnosing the directory
-#   and retaining it (POSIX rm; the RM_USAGE string offers no -d option);
-#   shipped /bin/rm without -r deletes the empty directory and returns
-#   rc 0. Tracking ticket: A2-3371. Guest-fix ticket for shipped /bin/rm
-#   to be filed by Agent 0 citing A2-3371/ORA-02.
-# The guest fixes are out of scope for this test-only PR; do not "fix" the
-# oracle to bless the deletions.
-KNOWN_DEFECT_NOTES = {
-    "rmdir/regular-file": "A2-3367/ORA-01: shipped rmdir deletes a regular "
-                          "file; correct is rc 1, file retained",
-    "rm/plain-empty-dir": "A2-3371/ORA-02: shipped rm (no -r) deletes an "
-                          "empty directory; correct is rc 1, dir retained",
-}
-KNOWN_DEFECT_CASES = frozenset(KNOWN_DEFECT_NOTES)
+# A2-3472: shipped /bin/rmdir and /bin/rm type-check the operand via
+# GET_FILE_INFO before MLI DESTROY. The oracle below asserts the fixed
+# POSIX behaviour directly:
+#   rmdir FILE/LINK  -> rc 1, "rmdir: NAME: Not a directory", operand kept
+#   rm DIR (no -r)   -> rc 1, "rm: NAME: Is a directory", dir kept
+#   rm LINK          -> rc 0, link unlinked, target untouched
+#   rm -r LINK->DIR  -> rc 0, link unlinked, target dir untouched
+# Minix v2 carries S_IFLNK inodes, but the maux VFS has no link
+# resolution: GFI reports a symlink as a non-directory and DESTROY
+# unlinks the link inode itself. The Model mirrors that exact contract.
 
 
 def _run(cmd, *, cwd=None, env=None, timeout=900, allow_fail=False):
@@ -352,12 +337,8 @@ class Model:
             node = self.nodes.get(cur)
             if node is None:
                 return False, cur
-            if node[0] == "dir" and self._children(cur):
+            if node[0] != "dir" or self._children(cur):
                 return False, cur
-            # KNOWN DEFECT (A2-3367/ORA-01): a regular-file leaf is deleted
-            # here too, mirroring shipped /bin/rmdir; correct behaviour is
-            # rc 1 with the file retained. No current case drives -p at a
-            # regular file; keep this branch in step with _cmd_rmdir.
             del self.nodes[cur]
             parent = posixpath.dirname(cur)
             if cur == "/root" or parent in ("/", "/root") or not cur.startswith("/root/"):
@@ -420,27 +401,23 @@ class Model:
         errs = bytearray()
         rc = 0
         for arg in operands:
+            p = self._norm(arg)
+            leaf = self.nodes.get(p) if p is not None else None
+            if leaf is not None and leaf[0] != "dir":
+                # A2-3472: non-directory leaf refused as ENOTDIR before
+                # any DESTROY, printed with the original operand.
+                errs.extend(b"rmdir: " + arg.encode() +
+                            b": Not a directory\n")
+                rc = 1
+                continue
             if pflag:
                 ok, fail_path = self._rmdir_p(arg)
             else:
-                p = self._norm(arg)
                 ok = False
                 fail_path = arg
-                if p is not None and p in self.nodes:
-                    node = self.nodes[p]
-                    if node[0] == "file":
-                        # KNOWN DEFECT (A2-3367/ORA-01): shipped /bin/rmdir
-                        # deletes a regular file and returns success. The
-                        # correct oracle is rc 1 with the file retained;
-                        # this branch models the shipped defect only so the
-                        # rmdir/regular-file case detects it (see
-                        # KNOWN_DEFECT_CASES). Delete branch must go when
-                        # the guest rmdir is fixed.
-                        del self.nodes[p]
-                        ok = True
-                    elif node[0] == "dir" and not self._children(p):
-                        del self.nodes[p]
-                        ok = True
+                if leaf is not None and not self._children(p):
+                    del self.nodes[p]
+                    ok = True
             if not ok:
                 errs.extend(b"rmdir: cannot remove " + fail_path.encode() + b"\n")
                 rc = 1
@@ -448,7 +425,7 @@ class Model:
 
     def _rm_remove(self, p, recursive):
         node = self.nodes[p]
-        if node[0] == "file":
+        if node[0] != "dir":
             del self.nodes[p]
             return True
         if recursive:
@@ -457,17 +434,7 @@ class Model:
             for k in sorted(keys, key=lambda x: x.count("/"), reverse=True):
                 del self.nodes[k]
             return True
-        if self._children(p):
-            return False
-        # KNOWN DEFECT (A2-3371/ORA-02): shipped /bin/rm without -r
-        # deletes an empty directory and returns success. The correct
-        # oracle is rc 1 diagnosing the directory and retaining it (POSIX
-        # rm; RM_USAGE offers no -d option); this branch models the
-        # shipped defect only so the rm/plain-empty-dir case detects it
-        # (see KNOWN_DEFECT_CASES). Delete branch must go when the guest
-        # rm is fixed (guest-fix ticket to be filed citing A2-3371).
-        del self.nodes[p]
-        return True
+        return False
 
     def _cmd_rm(self, argv, stdin=b""):
         rflag = fflag = iflag = False
@@ -515,15 +482,20 @@ class Model:
                 node = self.nodes[p]
                 if rflag:
                     self._rm_remove(p, True)
+                elif node[0] == "dir":
+                    # A2-3472: any directory without -r is EISDIR;
+                    # -f never forgives it.
+                    err = "isdir"
                 else:
-                    if node[0] == "file":
-                        del self.nodes[p]
-                    elif not self._rm_remove(p, False):
-                        err = "nonempty"
+                    del self.nodes[p]
             if err is not None:
                 if fflag and err == "missing":
                     continue
-                errs.extend(b"rm: cannot unlink " + arg.encode() + b"\n")
+                if err == "isdir":
+                    errs.extend(b"rm: " + arg.encode() +
+                                b": Is a directory\n")
+                else:
+                    errs.extend(b"rm: cannot unlink " + arg.encode() + b"\n")
                 rc = 1
         return rc, b"", bytes(errs)
 
@@ -567,6 +539,10 @@ class Model:
                 rc = 1
                 continue
             is_dir = node[0] == "dir"
+            if node[0] == "link":
+                # links carry no mode in the export manifest; no case
+                # chmods a link, so leave it untouched.
+                continue
             want = mode_apply(node[1], is_dir, mode_spec)
             if want is None:
                 return 2, b"", b"chmod: invalid mode '" + mode_spec.encode() + b"'\n"
@@ -593,12 +569,14 @@ class Fixtures:
     def __init__(self):
         self.dirs = {}
         self.files = {}
+        self.links = {}
 
     def _parents(self, path):
         parent = posixpath.dirname(path)
         missing = []
         while parent not in ("/", "/root", ""):
-            if parent not in self.dirs and parent not in self.files:
+            if (parent not in self.dirs and parent not in self.files
+                    and parent not in self.links):
                 missing.append(parent)
             parent = posixpath.dirname(parent)
         for p in reversed(missing):
@@ -611,6 +589,10 @@ class Fixtures:
     def file(self, path, data, mode=0o644):
         self._parents(path)
         self.files[path] = (bytes(data), mode)
+
+    def link(self, path, target):
+        self._parents(path)
+        self.links[path] = target
 
 
 def build_fixtures():
@@ -628,6 +610,20 @@ def build_fixtures():
     fx.dir("/root/a2t/trailparent", 0o755)
     fx.file("/root/a2t/file", b"file\n")
     fx.file("/root/a2t/rmdirfile", b"regular\n")
+    # A2-3472: extra rmdir partial-failure fixtures (non-directory middle)
+    fx.dir("/root/a2t/rmdir_pok")
+    fx.file("/root/a2t/rmdir_pfile", b"regular\n")
+    fx.dir("/root/a2t/rmdir_pok2")
+    # A2-3472: symlink fixtures (Minix S_IFLNK; no VFS link resolution)
+    fx.file("/root/a2t/link_target", b"target\n")
+    fx.dir("/root/a2t/link_target_dir")
+    fx.file("/root/a2t/link_target_dir/keep", b"keep\n")
+    fx.link("/root/a2t/rmdir_link", "/root/a2t/link_target")
+    fx.link("/root/a2t/rmdir_dlink", "/root/a2t/link_target_dir")
+    fx.link("/root/a2t/rm_link", "/root/a2t/link_target")
+    fx.link("/root/a2t/rm_f_link", "/root/a2t/link_target")
+    fx.link("/root/a2t/rm_link_dir", "/root/a2t/link_target_dir")
+    fx.link("/root/a2t/rm_r_link", "/root/a2t/link_target_dir")
     # rmdir -p top-level fixtures
     fx.dir("/root/rp1/a/b/c")
     fx.dir("/root/rp2/a/b")
@@ -639,6 +635,10 @@ def build_fixtures():
     fx.dir("/root/rp7")
     # rm fixtures
     fx.dir("/root/a2t/rm_empty")
+    fx.dir("/root/a2t/rm_f_empty")
+    fx.dir("/root/a2t/rm_md_dir")
+    fx.file("/root/a2t/rm_md_f1", b"md1\n")
+    fx.file("/root/a2t/rm_md_f2", b"md2\n")
     fx.dir("/root/a2t/rm_empty_r")
     fx.dir("/root/a2t/rm_empty_rf")
     fx.dir("/root/a2t/rm_tree/sub")
@@ -755,6 +755,13 @@ def build_cases():
     add("rmdir", "missing", ["/root/a2t/rmdir-missing"])
     add("rmdir", "nonempty", ["/root/a2t/nonempty"])
     add("rmdir", "regular-file", ["/root/a2t/rmdirfile"])
+    add("rmdir", "symlink", ["/root/a2t/rmdir_link"])
+    add("rmdir", "symlink-dir", ["/root/a2t/rmdir_dlink"])
+    add("rmdir", "p-regular-file", ["-p", "/root/a2t/rmdirfile"])
+    add("rmdir", "p-symlink", ["-p", "/root/a2t/rmdir_link"])
+    add("rmdir", "multi-partial-file", ["/root/a2t/rmdir_pok",
+                                       "/root/a2t/rmdir_pfile",
+                                       "/root/a2t/rmdir_pok2"])
     add("rmdir", "trailing-slash", ["/root/a2t/traildir/"])
     add("rmdir", "multi-continue", ["/root/a2t/rmdir_ok2", "/root/a2t/nonempty", "/root/a2t/empty2"])
     add("rmdir", "p-missing-leaf", ["-p", "/root/rp2/no/x"])
@@ -782,8 +789,17 @@ def build_cases():
     add("rm", "f-missing", ["-f", "/root/a2t/rm-missing"])
     add("rm", "f-file", ["-f", "/root/a2t/rm2"])
     add("rm", "f-nonempty-dir", ["-f", "/root/a2t/rm_nonempty"])
+    add("rm", "f-empty-dir", ["-f", "/root/a2t/rm_f_empty"])
     add("rm", "plain-empty-dir", ["/root/a2t/rm_empty"])
     add("rm", "nonempty-dir", ["/root/a2t/rm_nonempty"])
+    add("rm", "plain-symlink", ["/root/a2t/rm_link"])
+    add("rm", "f-symlink", ["-f", "/root/a2t/rm_f_link"])
+    add("rm", "symlink-dir", ["/root/a2t/rm_link_dir"])
+    add("rm", "r-symlink-dir", ["-r", "/root/a2t/rm_r_link"])
+    add("rm", "multi-dir-partial", ["/root/a2t/rm_md_f1",
+                                   "/root/a2t/rm_md_dir",
+                                   "/root/a2t/rm-missing-md",
+                                   "/root/a2t/rm_md_f2"])
     add("rm", "r-file", ["-r", "/root/a2t/rm_r_file"])
     add("rm", "r-tree", ["-r", "/root/a2t/rm_tree"])
     add("rm", "r-missing", ["-r", "/root/a2t/rm-missing-r"])
@@ -1072,6 +1088,8 @@ def _stage_fixtures(a2m, card, fixtures, tmp):
         src = tmp / ("fix-%03d" % i)
         src.write_bytes(data)
         _run([a2m, "put", card, src, path, "--mode", "%04o" % mode])
+    for path in sorted(fixtures.links):
+        _run([a2m, "ln", "-s", card, fixtures.links[path], path])
 
 
 def _existing_root_nodes(a2m, card):
@@ -1114,7 +1132,11 @@ def _snapshot_from_export(a2m, card, export_dir, manifest, tmp):
                 raise RuntimeError("unexpected dir manifest line: %r" % line)
             entries[parts[2]] = ("dir", int(parts[3], 8))
         elif line.startswith("# symlink "):
-            raise RuntimeError("unexpected symlink in export: %r" % line)
+            rest = line[len("# symlink "):]
+            if " -> " not in rest:
+                raise RuntimeError("unexpected symlink manifest line: %r" % line)
+            link_path, target = rest.split(" -> ", 1)
+            entries[link_path] = ("link", target)
         elif line.startswith("#"):
             continue
         else:
@@ -1147,6 +1169,8 @@ def _diff_snapshots(exp, got):
             b = got[p]
             if a[0] != b[0]:
                 diffs.append("type       %s: want %s got %s" % (p, a[0], b[0]))
+            elif a[0] == "link":
+                diffs.append("link       %s: want %r got %r" % (p, a[1], b[1]))
             elif a[1] != b[1]:
                 diffs.append("mode       %s: want %04o got %04o" % (p, a[1], b[1]))
             elif a[0] == "file" and a[2] != b[2]:
@@ -1183,12 +1207,15 @@ def run_sim_stage(root, card, binaries, toolchain, tmp):
         model.nodes[path] = ("dir", mode)
     for path, (data, mode) in fixtures.files.items():
         model.nodes[path] = ("file", mode, data)
+    for path, target in fixtures.links.items():
+        model.nodes[path] = ("link", target)
     want = {}
     for c in cases:
         stdin = fixtures.files[c.stdin_path][0] if c.stdin_path else b""
         want[c.name] = model.run(c.tool, c.argv, stdin=stdin)
     expected_snapshot = {
-        p: ((n[0], n[1]) if n[0] == "dir" else (n[0], n[1], n[2]))
+        p: ((n[0], n[1]) if n[0] in ("dir", "link")
+            else (n[0], n[1], n[2]))
         for p, n in model.nodes.items()
     }
 
@@ -1282,28 +1309,9 @@ def run_sim_stage(root, card, binaries, toolchain, tmp):
                     c.name, len(got_err), len(oerr)))
                 print("  got  %r" % (got_err[:240],))
                 print("  want %r" % (oerr[:240],))
-            if (got_rc_s != str(orc).encode()
-                    or got_err != oerr) and c.name in KNOWN_DEFECT_CASES:
-                print("KNOWN-DEFECT-CHANGED [os-sim] %s: shipped behaviour "
-                      "changed (%s); update the expectation to the correct "
-                      "behaviour and remove the case from "
-                      "KNOWN_DEFECT_CASES" % (
-                          c.name, KNOWN_DEFECT_NOTES.get(c.name, "known defect")))
             if chunk_ok and got_rc_s == str(orc).encode() and got_err == oerr:
-                if c.name in KNOWN_DEFECT_CASES:
-                    # Shipped defect reproduced exactly as modelled. This
-                    # is NOT a pass: report distinctly and exclude from
-                    # the pass count in main(). If the shipped tool is
-                    # fixed (correct rc 1, operand retained) the mismatch
-                    # branches above FAIL this case so the expectation
-                    # gets updated.
-                    print("KNOWN-DEFECT [os-sim] %-37s rc %d stderr %3d B "
-                          "(%s)" % (
-                              c.name, orc, len(oerr),
-                              KNOWN_DEFECT_NOTES.get(c.name, "known defect")))
-                else:
-                    print("ok   [os-sim] %-44s rc %d stderr %3d B" % (
-                        c.name, orc, len(oerr)))
+                print("ok   [os-sim] %-44s rc %d stderr %3d B" % (
+                    c.name, orc, len(oerr)))
             pos = eol + 1
         if chunk_ok and pos != len(log):
             fails += 1
@@ -1409,9 +1417,15 @@ def _coverage_selfcheck(cases):
         "mkdir": ["mkdir/p-nested", "mkdir/plain", "mkdir/p-existing-file",
                   "mkdir/plain-dup-dir", "mkdir/multi-continue", "mkdir/invalid-opt"],
         "rmdir": ["rmdir/p-success-chain", "rmdir/empty", "rmdir/nonempty",
-                  "rmdir/regular-file", "rmdir/multi-continue", "rmdir/invalid-opt"],
+                  "rmdir/regular-file", "rmdir/symlink", "rmdir/symlink-dir",
+                  "rmdir/p-regular-file", "rmdir/p-symlink",
+                  "rmdir/multi-partial-file", "rmdir/multi-continue",
+                  "rmdir/invalid-opt"],
         "rm": ["rm/r-tree", "rm/rf-missing", "rm/i-highbit-accept",
                "rm/i-highbit-decline", "rm/f-missing", "rm/plain-empty-dir",
+               "rm/f-empty-dir", "rm/nonempty-dir", "rm/f-nonempty-dir",
+               "rm/plain-symlink", "rm/f-symlink", "rm/symlink-dir",
+               "rm/r-symlink-dir", "rm/multi-dir-partial",
                "rm/r-empty-dir", "rm/rf-empty-dir",
                "rm/r-missing-then-tree", "rm/invalid-opt"],
         "chmod": ["chmod/help-short", "chmod/help-long", "chmod/unsupported-R",
@@ -1424,10 +1438,6 @@ def _coverage_selfcheck(cases):
         for n in needed:
             if n not in names:
                 raise RuntimeError("missing required coverage case %s" % n)
-    unknown_kd = KNOWN_DEFECT_CASES - names
-    if unknown_kd:
-        raise RuntimeError("KNOWN_DEFECT_CASES not in case list: %s" % (
-            ", ".join(sorted(unknown_kd))))
     # Run the independent model across the whole matrix; also prove every
     # configured fixture and case executes deterministically.
     fixtures = build_fixtures()
@@ -1436,6 +1446,8 @@ def _coverage_selfcheck(cases):
         model.nodes[p] = ("dir", m)
     for p, (d, m) in fixtures.files.items():
         model.nodes[p] = ("file", m, d)
+    for p, target in fixtures.links.items():
+        model.nodes[p] = ("link", target)
     counts = {}
     for c in cases:
         stdin = fixtures.files[c.stdin_path][0] if c.stdin_path else b""
@@ -1453,10 +1465,10 @@ def main():
     fixtures = build_fixtures()
     cases = build_cases()
     counts = _coverage_selfcheck(cases)
-    print("ok   model self-check: %d cases (%s); %d fixture dirs, %d fixture files" % (
+    print("ok   model self-check: %d cases (%s); %d fixture dirs, %d fixture files, %d symlinks" % (
         len(cases),
         ", ".join("%s=%d" % (t, counts[t]) for t in TOOLS),
-        len(fixtures.dirs), len(fixtures.files)))
+        len(fixtures.dirs), len(fixtures.files), len(fixtures.links)))
     card = _find_card(ROOT)
     a2m = _ensure_a2minix(ROOT)
     ca65, ld65, mos = _toolchain(ROOT)
@@ -1486,13 +1498,10 @@ def main():
             print("A2-3020 FAILED: %d failures" % total_fails)
             return 1
         if card is not None:
-            kd_ran = len([c for c in cases if c.name in KNOWN_DEFECT_CASES])
             print("A2-3020 PASS: %d CLI + %d direct-boot cases passed "
-                  "(+%d KNOWN-DEFECT reproduced, not counted as passes: %s; "
-                  "A2-3367/ORA-01, A2-3371/ORA-02) across 4 shipped "
-                  "65C02 binaries (%s; %d chunks; card=%s)" % (
-                      cli_ran, sim_cases - kd_ran, kd_ran,
-                      ", ".join(sorted(KNOWN_DEFECT_CASES & {c.name for c in cases})),
+                  "across 4 shipped 65C02 binaries (%s; %d chunks; "
+                  "card=%s; A2-3472 fixed rmdir/rm type checks)" % (
+                      cli_ran, sim_cases,
                       ", ".join("%s=%d" % (t, counts[t]) for t in TOOLS),
                       sim_chunks, card))
         else:
