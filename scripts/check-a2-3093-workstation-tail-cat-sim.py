@@ -21,7 +21,9 @@ oracles:
     (exact byte tail, +N drop), file arguments, stdin (`-`/redirect) and
     pipes, multi-file headers, missing-file continuation, directory EISDIR,
     long-prefix/short-suffix windows that drop a >0x4800 B line and still
-    succeed, and -f follow decode/CR carry across appended chunks;
+    succeed, exact-0x4800 completed-line boundary, -f follow decode/CR carry
+    across appended chunks, zero-count -f starting at EOF, and timerless -f
+    refusal without --mockingboard;
   * exact raw stdout for cat and tail -c, exact normalized maux-text stdout
     for tail line/-m modes, exact stderr where specified, exact exit codes.
 
@@ -213,6 +215,14 @@ check(len(longprefix_lf) > 0x4800 and
       'long-prefix fixture is %d B (> 0x4800 B) with 15 short lines'
       % len(longprefix_lf))
 fixtures['longprefix_lf'] = (longprefix_lf, longprefix_lf)
+# A2-3452 TAIL-CAP-EDGE: completed line of exactly 0x4800 B including its
+# newline followed by short lines; it must be dropped without poisoning them.
+exactcap_line = b'A' * 18431 + b'\n'
+exactcap_lf = exactcap_line + b'B\nC\n'
+check(len(exactcap_line) == 0x4800 and len(exactcap_lf) > 0x4800,
+      'exact-cap fixture line is %d B (0x4800) then B/C lines'
+      % len(exactcap_line))
+fixtures['exactcap_lf'] = (exactcap_lf, exactcap_lf)
 check(len(overcap_raw) > 0x4800,
       'over-cap single line fixture is %d B > 0x4800 B'
       % len(overcap_raw))
@@ -639,6 +649,14 @@ add('stress_longprefix_tail_n15', 'tail -n 15 %s' % lp_p,
     lp_last15, stress=True)
 add('stress_longprefix_tail_n20_overcap', 'tail -n 20 %s' % lp_p,
     b'', 1, err_want=OVER_CAP_ERR, stress=True)
+# A2-3452 TAIL-CAP-EDGE: exact 0x4800 completed line followed by B/C.
+ec_p = fixture_path('exactcap_lf')
+add('stress_exactcap_tail_n2', 'tail -n 2 %s' % ec_p,
+    b'B\nC\n', stress=True)
+add('stress_exactcap_tail_n1', 'tail -n 1 %s' % ec_p,
+    b'C\n', stress=True)
+add('stress_exactcap_tail_n3_overcap', 'tail -n 3 %s' % ec_p,
+    b'', 1, err_want=OVER_CAP_ERR, stress=True)
 
 check(len(normal_tests) >= 150 and len(stress_tests) >= 16,
       'planned %d normal tests and %d stress tests'
@@ -809,6 +827,144 @@ def run_boot(tag, tests, fixture_names, final_marker, fixture_dirs=()):
     return rcs
 
 
+def run_follow_zero_boot():
+    """A2-3452 TAIL-F-ZERO: zero-count -f starts at EOF, shows only appends."""
+    bdir = WORK / 'follow_zero'
+    bdir.mkdir(parents=True, exist_ok=True)
+    card = bdir / 'card.hdv'
+    shutil.copyfile(CARD, card)
+    initial = b'init-old\n'
+    chunk = b'ap1\r\nap2\r'
+    script = (b'tail -n 0 -f /root/a3093-zlog > /root/a3093-zoutn '
+              b'2> /root/a3093-zern &\n'
+              b'tail -c 0 -f /root/a3093-zlog > /root/a3093-zoutc '
+              b'2> /root/a3093-zerc &\n'
+              b'tail -m 0 -f /root/a3093-zlog > /root/a3093-zoutm '
+              b'2> /root/a3093-zerm &\n'
+              b'sleep 30\n'
+              b'cat /root/a3093-zchunk >> /root/a3093-zlog\n'
+              b'sleep 4\n'
+              b'echo ZERODONE > /root/a3093-zrc\n')
+    staged = [('a3093-zlog', initial, '0644'),
+              ('a3093-zchunk', chunk, '0644'),
+              ('a3093-zerofollow.msh', script, '0755')]
+    for guest, data, mode in staged:
+        host = bdir / guest
+        host.write_bytes(data)
+        prc, perr = a2put(card, host, '/root/' + guest, mode)
+        check(prc == 0, 'follow_zero: staged /root/%s' % guest, perr)
+    boot = bdir / 'card.boot'
+    with open(card, 'rb') as f, open(boot, 'wb') as g:
+        g.write(f.read(512))
+    saved = bdir / 'card-after.hdv'
+    typed = 'msh /root/a3093-zerofollow.msh; echo A""3093DONE\r'
+    args = [SIM, str(boot), SPROM, str(card),
+            '--mockingboard', '--settle', '12000000', '--max',
+            '2000000000', '--save', str(saved), '--on', 'a2e0$', typed,
+            '--until', 'A3093DONE']
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=1800)
+        sim_rc = proc.returncode
+        sim_out = proc.stdout.decode('latin-1', 'replace')
+    except subprocess.TimeoutExpired:
+        check(False, 'follow_zero: sim boot completed within 1800 s')
+        sim_rc = -1
+        sim_out = ''
+    else:
+        check(sim_rc == 0,
+              'follow_zero: sim boot exited 0 (rc=%d)' % sim_rc)
+    check('A3093DONE' in sim_out,
+          'follow_zero: console reached the A3093DONE stop marker')
+    zrc, zraw = a2cat(saved, '/root/a3093-zrc')
+    check(zrc == 0 and b'ZERODONE' in guest_norm(zraw),
+          'follow_zero: guest completed append step', repr(zraw[:80]))
+    for mode in ('n', 'm'):
+        orc, oraw = a2cat(saved, '/root/a3093-zout' + mode)
+        got = guest_norm(oraw) if orc == 0 else None
+        check(orc == 0 and got == b'ap1\nap2\n',
+              'tail -%s 0 -f shows only decoded appended chunk' % mode,
+              'rc=%d got=%r' % (orc, (got or b'')[:160]))
+    orc, oraw = a2cat(saved, '/root/a3093-zoutc')
+    check(orc == 0 and oraw == chunk,
+          'tail -c 0 -f shows only raw appended chunk',
+          'rc=%d got=%r want=%r' % (orc, oraw[:160], chunk))
+    for mode in ('n', 'c', 'm'):
+        erc, eraw = a2cat(saved, '/root/a3093-zer' + mode)
+        check(erc == 0 and guest_norm(eraw) == b'',
+              'tail -%s 0 -f stderr empty' % mode, repr(eraw[:160]))
+
+
+def run_no_timer_boot():
+    """A2-3452 TAIL-F-TIMER: tail -f refuses on a timerless boot (no MB).
+
+    A timerless boot does not read the keyboard, so the check runs from /etc/rc
+    and stops on a console marker printed right after the followed command.
+    """
+    bdir = WORK / 'no_timer'
+    bdir.mkdir(parents=True, exist_ok=True)
+    card = bdir / 'card.hdv'
+    shutil.copyfile(CARD, card)
+    log = b'a1\r'
+    rrc, rc_raw = a2cat(card, '/etc/rc')
+    check(rrc == 0 and rc_raw and b'\r' not in rc_raw,
+          'no_timer: card /etc/rc is Unix-LF textual', repr(rc_raw[:40]))
+    rc_new = (rc_raw + b'\n'
+              b'# A2-3452: timerless tail -f refusal check\n'
+              b'tail -f /root/a3093-ntlog > /root/a3093-ntout '
+              b'2> /root/a3093-nterr\n'
+              b'echo NT=$? > /root/a3093-ntrc\n'
+              b'echo NOTIMERDONE\n')
+    staged = [('a3093-ntlog', log, '0644')]
+    for guest, data, mode in staged:
+        host = bdir / guest
+        host.write_bytes(data)
+        prc, perr = a2put(card, host, '/root/' + guest, mode)
+        check(prc == 0, 'no_timer: staged /root/%s' % guest, perr)
+    host_rc = bdir / 'rc.new'
+    host_rc.write_bytes(rc_new)
+    rm = subprocess.run([str(A2M), 'rm', str(card), '/etc/rc'],
+                        capture_output=True)
+    prc, perr = a2put(card, host_rc, '/etc/rc', '0644')
+    check(rm.returncode == 0 and prc == 0,
+          'no_timer: staged /etc/rc hook', perr)
+    boot = bdir / 'card.boot'
+    with open(card, 'rb') as f, open(boot, 'wb') as g:
+        g.write(f.read(512))
+    saved = bdir / 'card-after.hdv'
+    args = [SIM, str(boot), SPROM, str(card),
+            '--max', '1000000000', '--save', str(saved),
+            '--until', 'NOTIMERDONE']
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=1800)
+        sim_rc = proc.returncode
+        sim_out = proc.stdout.decode('latin-1', 'replace')
+    except subprocess.TimeoutExpired:
+        check(False, 'no_timer: sim boot completed within 1800 s')
+        sim_rc = -1
+        sim_out = ''
+    else:
+        check(sim_rc == 0,
+              'no_timer: sim boot exited 0 (rc=%d)' % sim_rc)
+    check('NOTIMERDONE' in sim_out,
+          'no_timer: console reached the NOTIMERDONE stop marker')
+    nrc, nraw = a2cat(saved, '/root/a3093-ntrc')
+    ntext = guest_norm(nraw) if nrc == 0 else None
+    check(nrc == 0 and ntext == b'NT=1\n',
+          'tail -f without mockingboard exits 1',
+          repr(ntext))
+    orc, oraw = a2cat(saved, '/root/a3093-ntout')
+    got = guest_norm(oraw) if orc == 0 else None
+    check(orc == 0 and got == b'a1\n',
+          'tail -f without timer still prints initial tail',
+          'rc=%d got=%r' % (orc, (got or b'')[:160]))
+    erc, eraw = a2cat(saved, '/root/a3093-nterr')
+    egot = guest_norm(eraw) if erc == 0 else None
+    check(erc == 0 and egot ==
+          b'tail: -f: no timer (needs a mouse card or Mockingboard)\n',
+          'tail -f without timer prints native no-timer diagnostic',
+          repr(egot))
+
+
 def run_follow_boot():
     """A2-3356 TAIL-02: tail -f decode + carried CRLF state across appends."""
     bdir = WORK / 'follow'
@@ -881,12 +1037,14 @@ def run_follow_boot():
 
 normal_fixtures = [n for n in fixtures if not n.startswith('stress_')]
 stress_fixtures = ['stress_lf', 'stress_cr', 'stress_hicr',
-                   'large_lf', 'overcap_lf', 'longprefix_lf']
+                   'large_lf', 'overcap_lf', 'longprefix_lf', 'exactcap_lf']
 normal_rcs = run_boot('normal', normal_tests, normal_fixtures,
                       'tail_m5_pipe_long600_cr', ('/root/a3093-adir',))
 stress_rcs = run_boot('stress', stress_tests, stress_fixtures,
                       'stress_tail_m100_lf')
 run_follow_boot()
+run_follow_zero_boot()
+run_no_timer_boot()
 cats = sum(1 for r in normal_tests if r[0].startswith('cat_'))
 tails = sum(1 for r in normal_tests if r[0].startswith('tail_'))
 check(cats >= 30, '%d cat tests executed (>=30)' % cats)
@@ -902,7 +1060,9 @@ for required in ('stress_large_tail_default', 'stress_large_tail_n18',
                  'cat_err_dir_continue', 'tail_err_dir',
                  'tail_err_dir_continue', 'stress_longprefix_tail_n10',
                  'stress_longprefix_tail_n15',
-                 'stress_longprefix_tail_n20_overcap'):
+                 'stress_longprefix_tail_n20_overcap',
+                 'stress_exactcap_tail_n2', 'stress_exactcap_tail_n1',
+                 'stress_exactcap_tail_n3_overcap'):
     check(required in seen,
           'required A2-3335/A2-3356 case %s present' % required)
 

@@ -30,7 +30,6 @@ Built with LLVM-MOS (`sdk/maux/bin/mos-maux-clang`).
 | wc | wc.c, libutil (eprintf) | 0013 |
 | cut | cut.c, libutil (eprintf, ealloc, memmem, unescape) | 0013 |
 | paste | paste.c, libutil (eprintf, unescape) | 0013 |
-| cat | cat.c, libutil (eprintf, writeall, fshut) | 0008 |
 | tail | tail.c, libutil (eprintf, writeall, concat, fshut) | 0008, 0011 |
 
 Patches:
@@ -72,7 +71,12 @@ Patches:
     converts to the maux text-layer bytes (`LF` -> `$8D`, high bit set) and
     writes fd 1 in binary mode in one call, so a large window is one syscall
     rather than the stdio text-layer per-255-byte loop. `-f` follow data uses
-    the same decode and carried CR state. `tail -c` is raw bytes and binary on
+    the same decode and carried CR state; a zero-count follow (`-n 0 -f`,
+    `-c 0 -f`, `-m 0 -f`) seeks a regular file to EOF before the follow loop
+    so only appended bytes are shown, and a timerless/COOP machine (the
+    `sleep(1)` result reports `ENOSYS`) exits 1 with the native-compatible
+    `tail: -f: no timer (needs a mouse card or Mockingboard)` diagnostic after
+    the initial tail output. `tail -c` is raw bytes and binary on
     fd 0/1. All modes read in 512 B chunks and share one bump-allocated
     `0x4800` B buffer taken once from the SDK heap window
     (`__heap_start..__stack-0x800`), avoiding libc malloc/free; tail keeps
@@ -81,8 +85,10 @@ Patches:
     hard limit of `0x4800` B (18,432 B); over-cap input exits 1 with
     `tail: input too large (retained window > 0x4800 bytes)`.  Line-mode
     overflow drops the oldest line(s) and fails only if a dropped line is
-    still in the final N-line window (long-prefix/short-suffix inputs succeed).
-    Directory operands are refused via `stat()` before `open()` (maux
+    still in the final N-line window (long-prefix/short-suffix inputs succeed);
+    a completed line that exactly fills the `0x4800` B cap is dropped when a
+    following line arrives rather than failing as a partial line. Directory
+    operands are refused via `stat()` before `open()` (maux
     `fstat()` reports an open directory fd as regular) with
     `tail: <name>: Is a directory` and exit 1.
 - `0013-maux-wc-cut-paste-raw-io.patch`: maux 65C02 ports of `wc`, `cut`

@@ -22,8 +22,9 @@ Coverage:
             unterminated lines, chunk boundaries, usage exit 2.
   * tail -- default/N/bare-N/+N/-m/-c, sbase LF/CR/$8D/CRLF text decode
             (no 64-line/255-byte caps, max 65535, no forced split), embedded
-            NUL preserved, -f stdin and multi-file usage rejection, stdin,
-            missing error, usage/strtonum exit 1, chunk boundaries.
+            NUL preserved, -f stdin and multi-file usage rejection, timerless
+            -f refusal (incl. zero-count -f modes), exact-0x4800 line boundary,
+            stdin, missing error, usage/strtonum exit 1, chunk boundaries.
   * nl   -- default body-numbering with header/body/footer markers, -b/-h/-f
             a/t/n/p patterns, -d delimiters, -i increment (signed/zero), -l
             blank groups, -n ln/rn/rz, -p no-reset, -s separator truncation,
@@ -81,8 +82,8 @@ EXPECTED = {
         "37bc7784222c16fe291960b1a8054f0bb2c83f2e91d6a8663116c7e34449e887",
     ),
     "tail": (
-        17580,
-        "a91d77d2c30f56bece774e8c9fbce6658f8b37dca9e0c34ab1753903de5bb8e2",  # pin-ok: deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356
+        18159,
+        "6a3a8c9eb036ab50b7b983479cfb7b35f032253168006f9ba8017236895fdb96",  # pin-ok: deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356/A2-3452
     ),
     "nl": (
         6493,
@@ -1387,6 +1388,34 @@ def tail_long(g: Guest) -> None:
     expect(r, rc=0, out=b"", err=b"", what="tail empty file")
 
 
+@case("tail_exact_cap_line_boundary", "tail")
+def tail_exact_cap(g: Guest) -> None:
+    # A2-3452 TAIL-CAP-EDGE: a completed line of exactly 0x4800 B including
+    # its newline must not poison the following lines in tail_lines_small.
+    exact = b"A" * 18431 + b"\n"
+    f = {
+        "CAP2": exact + b"B\nC\n",
+        "CAP1": exact + b"B\n",
+        "CAPONLY": exact,
+    }
+    r = g.run("tail", ["tail", "-n", "2", "CAP2"], files=f)
+    expect(r, rc=0, out=text_enc(b"B\nC\n"), err=b"",
+           what="tail exact-cap then two lines (n2)")
+    r = g.run("tail", ["tail", "-n", "1", "CAP2"], files=f)
+    expect(r, rc=0, out=text_enc(b"C\n"), err=b"",
+           what="tail exact-cap then two lines (n1)")
+    r = g.run("tail", ["tail", "-n", "1", "CAP1"], files=f)
+    expect(r, rc=0, out=text_enc(b"B\n"), err=b"",
+           what="tail exact-cap then one line (n1)")
+    r = g.run("tail", ["tail", "-n", "2", "CAP1"], files=f)
+    expect(r, rc=1, out=b"",
+           err=text_enc(b"tail: input too large (retained window > 0x4800 bytes)\n"),
+           what="tail exact-cap plus one line needs the capped line (n2)")
+    r = g.run("tail", ["tail", "-n", "1", "CAPONLY"], files=f)
+    expect(r, rc=0, out=text_enc(exact), err=b"",
+           what="tail exact-cap line alone (n1)")
+
+
 @case("tail_options_errors_follow_and_io", "tail")
 def tail_opts(g: Guest) -> None:
     f = {"F": b"abcdefghij\r" * 4, "A": b"a1\r", "B": b"b1\r"}
@@ -1438,6 +1467,18 @@ def tail_opts(g: Guest) -> None:
     r = g.run("tail", ["tail", "-f"], stdin=b"x\ry\r")
     expect(r, rc=0, out=text_enc(b"x\ny\n"), err=b"",
            what="tail -f stdin ignored")
+    no_timer_err = text_enc(
+        b"tail: -f: no timer (needs a mouse card or Mockingboard)\n")
+    r = g.run("tail", ["tail", "-f", "A"], files=f)
+    expect(r, rc=1, out=text_enc(b"a1\n"), err=no_timer_err,
+           what="tail -f no timer")
+    for args, what in (
+        (["-n", "0", "-f", "A"], "tail -n 0 -f no timer"),
+        (["-c", "0", "-f", "A"], "tail -c 0 -f no timer"),
+        (["-m", "0", "-f", "A"], "tail -m 0 -f no timer"),
+    ):
+        r = g.run("tail", ["tail"] + args, files=f)
+        expect(r, rc=1, out=b"", err=no_timer_err, what=what)
     r = g.run("tail", ["tail", "-f", "A", "B"], files=f)
     expect(r, rc=1, out=b"", err=usage, what="tail -f multi usage")
     r = g.run("tail", ["tail", "-f", "MISS"], files=f)
