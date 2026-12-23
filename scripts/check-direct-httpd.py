@@ -283,15 +283,19 @@ def main():
         print(f'httpd on chip sockets: {"ok" if not FAILED else "FAIL"}')
 
         before = len(FAILED)
-        out = card.run('ksockt kill /bin/httpd -p 80 --direct\n' * 3, W5100)
+        # A2-3473: each cycle waits for the listening line (no fixed sleep),
+        # SIGKILLs the real pid and requires four free sockets BEFORE reaping
+        # the zombie. Six cycles catch any OFT/socket drift under restart.
+        cycles = 6
+        out = card.run('ksockt kill /bin/httpd -p 80 --direct\n' * cycles, W5100)
         text = screen(out)
-        check(text.count('KSOCKT 4/4') == 3 and 'FAIL' not in text and
-              text.count('httpd listening on 80 (chip sockets)') == 3,
-              'killed server gives its sockets back (3 cycles)', text)
+        check(text.count('KSOCKT 4/4') == cycles and 'FAIL' not in text and
+              text.count('httpd listening on 80 (chip sockets)') == cycles,
+              f'killed server gives its sockets back ({cycles} cycles)', text)
         print(f'httpd killed: {"ok" if len(FAILED) == before else "FAIL"}')
 
         before = len(FAILED)
-        out = card.run('ksockt stress 4\necho STRESS=$?', W5100)
+        out = card.run('ksockt stress 6\necho STRESS=$?', W5100)
         text = screen(out)
         result = re.search(r'KSOCKT (\d+)/(\d+)', text)
         check('STRESS=0' in text and 'FAIL' not in text and result and

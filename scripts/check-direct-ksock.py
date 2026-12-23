@@ -131,9 +131,10 @@ def main():
             print(screen)
         good &= passed
 
-        # A2-3085: repeated spawn/kill/connect/disconnect cycles must restore
-        # descriptors, sockets, OFT/pipe slots and banks to baseline.
-        screen = run(tmp, sim, sprom, base, 'ksockt stress 4',
+        # A2-3085/A2-3473: repeated spawn/kill/connect/disconnect cycles must
+        # reclaim sockets, OFT/pipe slots and fds BEFORE the kill is reaped,
+        # and restore banks/descriptors to baseline after every cycle.
+        screen = run(tmp, sim, sprom, base, 'ksockt stress 6',
                      ['--w5100', '3', '--w5100-net'])[0]
         result = re.search(r'KSOCKT (\d+)/(\d+)', screen)
         passed = bool(result) and result[1] == result[2] and 'FAIL' not in screen

@@ -75,7 +75,9 @@ With no driver the kernel answers `$2F` (`ENODEV`).
 - Never block: answer "would wait". The kernel retries on a timer (1, 2, 4 ...
   16 ticks); no interrupt handler calls the driver.
 - CLOSE must free the socket whatever the chip says. The kernel calls it from
-  system calls only: a killed process's sockets close when it is reaped.
+  system calls only: a process killed through `SYS_KILL` closes all of its
+  descriptors in that syscall, before its parent reaps it; a tick-context
+  death (`^C` or a user BRK) closes them when the process is reaped.
 - A program that pokes the chip itself must keep interrupts off around each
   address-then-data sequence, as `w5100ctl` does: another process's socket call
   moves the address register.

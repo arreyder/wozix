@@ -6,11 +6,12 @@
  *   ksockt nodev      without a chip: opening says ENODEV
  *   ksockt nosys      with only a CoGS: its driver answers ENOSYS
  *   ksockt free       all four chip sockets can be opened (nothing was left behind)
- *   ksockt kill CMD.. spawn CMD directly, kill it after 3 s, then "free" (A2-989/A2-3085)
+ *   ksockt kill CMD.. spawn CMD directly, wait for its first stdout line (or 15 s),
+ *                     kill it, then require four free sockets before the reap (A2-989/A2-3085/A2-3473)
  *   ksockt mark N     a cycle mark, around a command a script times (A2-992)
  *   ksockt rx|tx N    move N bytes through a socket, between two cycle marks
  *   ksockt brx|btx N  the same through a broker process and a pipe
- *   ksockt stress N   N spawn/kill/connect/disconnect cycles against baselines (A2-3085)
+ *   ksockt stress N   N spawn/kill/connect/disconnect cycles with immediate reclaim (A2-3085/A2-3473)
  *   ksockt hold       open all four chip sockets, write "R" on fd 1, then sleep (stress)
  *   ksockt wait       write "R" on fd 1 while holding inherited fds, then sleep (stress) */
 #include <errno.h>
@@ -260,15 +261,17 @@ static void t_limits(void)
     }
     sleep(2);
     ok(kill(pid, SIGKILL) == 0, "kill");
-    {
-        int status = 0;
-        ok(waitpid(pid, &status, 0) == pid && status != 0 && status != (3 << 8), "killed");
-    }
+    /* A2-3473: the forced kill closes the fds in syscall context, so the
+     * slots are free before this parent reaps the zombie. */
     for (i = 0; i < 4; ++i)
         fd[i] = connected(7);
     ok(fd[0] >= 0 && fd[1] >= 0 && fd[2] >= 0 && fd[3] >= 0, "reclaimed after kill");
     for (i = 0; i < 4; ++i)
         close(fd[i]);
+    {
+        int status = 0;
+        ok(waitpid(pid, &status, 0) == pid && status != 0 && status != (3 << 8), "killed");
+    }
 }
 
 /* ---------------------------------------------------------------- listeners (A2-986) */
@@ -393,8 +396,8 @@ static void t_listeners(void)
     }
     sleep(2);
     ok(kill(pid, SIGKILL) == 0, "kill");
-    ok(waitpid(pid, &status, 0) == pid && status != 0 && status != (3 << 8), "killed in accept");
     four_free("listener reclaimed after kill");
+    ok(waitpid(pid, &status, 0) == pid && status != 0 && status != (3 << 8), "killed in accept");
 }
 
 /* With 80STORE on, $0400-$07FF follows PAGE2, not RAMRD and RAMWRT: a copy that did not turn
@@ -534,11 +537,14 @@ static void t_wedge(void)
     four_free("sockets free after the spawns");
 }
 
-/* A2-3085: spawn/kill/connect/disconnect stress.  A child writes "R" on the
- * pipe dup'd onto fd 1 once its sockets or inherited descriptors are in
- * place, so the parent kills it at a known point instead of racing a sleep.
- * Every cycle must restore all four chip sockets, all fds 3-7, the kernel
- * OFT/pipe counters and the bank pool to the post-warmup baseline. */
+/* A2-3085/A2-3473: spawn/kill/connect/disconnect stress.  A child writes "R"
+ * on the pipe dup'd onto fd 1 once its sockets or inherited descriptors are
+ * in place, so the parent kills it at a known point instead of racing a sleep.
+ * Every cycle checks that a forced kill reclaims descriptors, OFT entries,
+ * pipe slots and W5100 socket handles BEFORE the zombie is reaped, and that
+ * all fds 3-7, the OFT/pipe counters and the bank pool return to the
+ * post-warmup baseline.  The round parity delays half the kills one second
+ * so both immediate and post-tick kill phases are exercised. */
 static pid_t spawn_holder(const char *mode, int passfd, const char *label)
 {
     unsigned char acts[7];
@@ -612,14 +618,22 @@ static void t_stress(unsigned rounds)
                 close(fd[j]);
         four_free("sockets free after connect/disconnect");
 
-        /* a child holding all four sockets, killed and reaped by the parent */
+        /* a child holding all four sockets, killed while the parent has NOT
+         * reaped it yet: the sockets and OFT/pipe slots are free at once. */
         pid = spawn_holder("hold", -1, "stress hold ready");
         if (pid > 0) {
+            if (i & 1)
+                sleep(1);
             ok(kill(pid, SIGKILL) == 0, "stress kill holder");
+            four_free("sockets free after killed holder");
+            if (have_kstat) {
+                ok(maux_kstat_sys(&ks) == 0, "kstat after cycle");
+                ok(ks.oft_used == base.oft_used, "OFT baseline");
+                ok(ks.pipes_used == base.pipes_used, "pipe baseline");
+            }
             ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
                WTERMSIG(status) == SIGKILL, "stress holder reaped");
         }
-        four_free("sockets free after killed holder");
 
         /* the child inherits a copy of a connected socket and is killed:
          * its OFT reference goes, the parent's socket must keep working */
@@ -629,12 +643,12 @@ static void t_stress(unsigned rounds)
             pid = spawn_holder("wait", fd[0], "stress wait ready");
             if (pid > 0) {
                 ok(kill(pid, SIGKILL) == 0, "stress kill waiter");
-                ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
-                   WTERMSIG(status) == SIGKILL, "stress waiter reaped");
                 ok(ksock_status(fd[0]) & KSOCK_CONN,
                    "parent socket survives child kill");
                 ok(write(fd[0], "z", 1) == 1 && read(fd[0], buf, 1) == 1 &&
                    buf[0] == 'z', "parent socket still works");
+                ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+                   WTERMSIG(status) == SIGKILL, "stress waiter reaped");
             }
             close(fd[0]);
         }
@@ -752,19 +766,52 @@ int main(int argc, char **argv)
         for (;;)
             sleep(10);
     } else if (!strcmp(what, "kill") && argc > 2) {
-        int status = 0;
+        int status = 0, p[2] = {-1, -1};
+        unsigned char acts[4];
         /* A2-3085: maux has no exec; execv() spawns a grandchild, waits for it
          * and exits, so a SIGKILL of a fork+execv child killed only the waiting
          * stub and left the program adopted by init holding its socket.  Spawn
-         * the command directly and kill its real pid. */
-        pid_t pid = maux_spawn(argv[2], argv + 2, 0, 0);
-        ok(pid > 0, "spawn");
-        if (pid > 0) {
-            sleep(3);
-            ok(kill(pid, SIGKILL) == 0, "kill");
-            ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
-               WTERMSIG(status) == SIGKILL, "killed");
-            four_free("sockets free after the kill");
+         * the command directly and kill its real pid.  A2-3473: wait for its
+         * first stdout line instead of a fixed 3 s, and require four free
+         * sockets BEFORE the parent reaps the killed server. */
+        if (pipe(p) == 0) {
+            acts[0] = MAUX_FDACT_DUP;
+            acts[1] = 1;
+            acts[2] = (unsigned char)p[1];
+            acts[3] = MAUX_FDACT_END;
+        }
+        {
+            pid_t pid = maux_spawn(argv[2], argv + 2, p[0] >= 0 ? acts : 0, 0);
+            if (p[1] >= 0)
+                close(p[1]);
+            ok(pid > 0, "spawn");
+            if (pid > 0) {
+                if (p[0] >= 0) {
+                    int n = 0;
+                    unsigned char *q;
+                    while (n < 512 && (wait_for(p[0], POLLIN, 15000) & POLLIN)) {
+                        int k = read(p[0], buf + n, 64);
+                        if (k <= 0)
+                            break;
+                        write(1, buf + n, (unsigned)k);
+                        n += k;
+                        for (q = buf + n - k; q < buf + n; ++q)
+                            if (*q == '\n' || *q == '\r') {
+                                n = 512;
+                                break;
+                            }
+                    }
+                    close(p[0]);
+                } else {
+                    sleep(3);
+                }
+                ok(kill(pid, SIGKILL) == 0, "kill");
+                four_free("sockets free after the kill");
+                ok(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) &&
+                   WTERMSIG(status) == SIGKILL, "killed");
+            } else if (p[0] >= 0) {
+                close(p[0]);
+            }
         }
     } else if (!strcmp(what, "nodev")) {
         ok(tcp(7) == -1 && errno == ENODEV, "no chip");
