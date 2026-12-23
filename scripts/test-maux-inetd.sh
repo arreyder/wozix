@@ -33,13 +33,13 @@ if [[ -z $MAUX_UNIX_DISK ]]; then
         [[ -f $c ]] && { MAUX_UNIX_DISK=$c; break; }
     done
 fi
-[[ -f ${MAUX_UNIX_DISK:-} ]] || { echo "test-maux-inetd: no maux-unix.po (set MAUX_UNIX_DISK)" >&2; exit 1; }
-
 STAGE_ONLY=0
+HOST_ONLY=0
 EMU=0
 for arg in "$@"; do
     case "$arg" in
         --stage-only) STAGE_ONLY=1 ;;
+        --host-only) HOST_ONLY=1 ;;
         --emu) EMU=1 ;;
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "test-maux-inetd: unknown argument '$arg'" >&2; exit 2 ;;
@@ -56,6 +56,15 @@ gcc -std=c99 -Wall -Wextra -Werror -O2 -o "$ROOT/build/telnetd_host_test" \
 echo "== internal/netgw race tests =="
 GOFLAGS="${GOFLAGS}" go test -race -count=1 "$ROOT/internal/netgw/..." >/dev/null \
     || { echo "test-maux-inetd: netgw race tests failed" >&2; exit 1; }
+
+# --host-only (A2-3529): the pr-qualify host-fast path has no staged
+# maux-unix.po; run the disk-free host checks above and defer the
+# staging half to --full (trunk-ci builds the card first).
+if [[ $HOST_ONLY -eq 1 ]]; then
+    echo "test-maux-inetd: HOST-only PASS (0 MAME invocations; staging deferred to --full)"
+    exit 0
+fi
+[[ -f ${MAUX_UNIX_DISK:-} ]] || { echo "test-maux-inetd: no maux-unix.po (set MAUX_UNIX_DISK)" >&2; exit 1; }
 
 mkdir -p "$ROOT/build"
 make "$INETD_BIN" "$A2DISK" >/dev/null

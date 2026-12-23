@@ -610,8 +610,26 @@ job_misc_emulation() {
     echo "== host-scripts: TUI dirty-row cache (A2-1082) =="
     gcc -O1 -fsanitize=address,undefined -I apps/maux -o build/tui-diff-host-test apps/maux/tui_diff_host_test.c
     build/tui-diff-host-test
+    # A2-3529: the inetd/service --stage-only steps copy a staged
+    # maux-unix.po; the pr-qualify host-fast path runs this job with
+    # no card build (trunk-ci --full builds it first), so gate the
+    # two staging steps on the same disk lookup the scripts use and
+    # defer them to --full when absent. Host-only sub-checks inside
+    # those scripts (telnetd IAC, netgw race) are covered by the
+    # bridge/pty host suites below in that mode.
+    local have_unix_card=0
+    if [[ -n "${MAUX_UNIX_DISK:-}" && -f "$MAUX_UNIX_DISK" ]] \
+        || [[ -f "$REPO_ROOT/build/disks/maux-unix.po" ]] \
+        || [[ -f "$(dirname "$REPO_ROOT")/wozix/build/disks/maux-unix.po" ]]; then
+        have_unix_card=1
+    fi
     echo "== host-scripts: 24/7 daemons (A2-1083) =="
-    bash scripts/test-maux-inetd.sh --stage-only
+    if [[ $have_unix_card -eq 1 ]]; then
+        bash scripts/test-maux-inetd.sh --stage-only
+    else
+        bash scripts/test-maux-inetd.sh --host-only
+        echo "host-scripts: inetd staging deferred to --full (no maux-unix.po in this checkout)"
+    fi
     echo "== host-scripts: inetd telnet bridge simulation (A2-1293) =="
     bash scripts/test-maux-inetd-bridge-host.sh
     echo "== host-scripts: PTY clients relay + allocation (A2-1383) =="
@@ -619,7 +637,11 @@ job_misc_emulation() {
     echo "== host-scripts: SYS_KSTAT op 2 batched scan (A2-1103) =="
     bash scripts/test-kstat-batch.sh
     echo "== host-scripts: service-manager runlevels (P5.1, A2-1105) =="
-    bash scripts/test-maux-service.sh --stage-only
+    if [[ $have_unix_card -eq 1 ]]; then
+        bash scripts/test-maux-service.sh --stage-only
+    else
+        echo "host-scripts: service staging deferred to --full (no maux-unix.po in this checkout)"
+    fi
 }
 
 # A2-3167: direct-minix/static checks, .noinit and the workstation card each
