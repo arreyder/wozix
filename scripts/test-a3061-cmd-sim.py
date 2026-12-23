@@ -61,6 +61,9 @@ ST_FD2TYP = 0x07
 ST_PFXLEN = 0x08
 ST_PFXFAIL = 0x09
 ST_LASTCALL = 0x0A
+ST_CREDFAIL0 = 0x0B
+ST_CREDFAIL1 = 0x0C
+ST_CREDFAIL2 = 0x0D
 ST_FDTAB = 0x10          # 8 entries * 8 bytes: active,base(2),len(2),off(2),spare
 ST_PWDLEN = 0x50
 ST_PWDLENH = 0x51
@@ -102,6 +105,9 @@ ST_FD2TYP   equ   $BF07
 ST_PFXLEN   equ   $BF08
 ST_PFXFAIL  equ   $BF09
 ST_LASTCALL equ   $BF0A
+ST_CREDFAIL0 equ  $BF0B
+ST_CREDFAIL1 equ  $BF0C
+ST_CREDFAIL2 equ  $BF0D
 FDTAB       equ   $BF10
 ST_PWDLEN   equ   $BF50
 ST_PWDLENH  equ   $BF51
@@ -262,6 +268,7 @@ DOFDSTAT    ldy   #0
             jmp   FAIL
 
 *-- SYS_CRED (36): parm+0 op 0=uidlo 1=uidhi 2=gid -> A = value.
+*-- Per-op failure injection (A2-3519): ST_CREDFAILn non-zero -> error.
 DOCRED      ldy   #0
             lda   (ZP_P),y
             cmp   #0
@@ -272,12 +279,20 @@ DOCRED      ldy   #0
             beq   :op2
             lda   #$01
             jmp   FAIL
-:op0        lda   ST_UIDLO
+:op0        lda   ST_CREDFAIL0
+            bne   :fail
+            lda   ST_UIDLO
             jmp   OKA
-:op1        lda   ST_UIDHI
+:op1        lda   ST_CREDFAIL1
+            bne   :fail
+            lda   ST_UIDHI
             jmp   OKA
-:op2        lda   ST_GID
+:op2        lda   ST_CREDFAIL2
+            bne   :fail
+            lda   ST_GID
             jmp   OKA
+:fail       lda   #$01
+            jmp   FAIL
 
 *-- GETPFX ($C7): parm {1, bufptr} -> write count + low-ASCII prefix.
 DOGETPFX    lda   ST_PFXFAIL
@@ -750,8 +765,8 @@ class Guest:
         self.stub, self.gate, self.halt = stub, gate, halt
 
     def run(self, tool, args, *, passwd=None, group=None, prefix=b"/",
-            prefix_fail=False, uid=0, gid=0, fd1_type=0, fd0_type=0,
-            fd2_type=0, env=(), max_cycles=40000000):
+            prefix_fail=False, uid=0, gid=0, cred_fail_ops=(), fd1_type=0,
+            fd0_type=0, fd2_type=0, env=(), max_cycles=40000000):
         """Run one shipped binary. Returns (exit, stdout, stderr, state)."""
         w = self.work
         if not (0 <= uid <= 0xFFFF):
@@ -805,6 +820,15 @@ class Guest:
         state[ST_FD2TYP] = fd2_type
         state[ST_PFXLEN] = len(prefix) if prefix_fail else len(prefix)
         state[ST_PFXFAIL] = 1 if prefix_fail else 0
+        for op in cred_fail_ops:
+            if op == 0:
+                state[ST_CREDFAIL0] = 1
+            elif op == 1:
+                state[ST_CREDFAIL1] = 1
+            elif op == 2:
+                state[ST_CREDFAIL2] = 1
+            else:
+                fail(f"{tool} {args}: bad cred_fail_ops op {op}")
 
         def fd(i, base, ln=0):
             o = ST_FDTAB + i * 8
@@ -915,15 +939,20 @@ def iderr(user):
     return idtext(f"id: {user}: no such user\n")
 
 
+def id_cred_err():
+    return idtext("id: cannot read credentials\n")
+
+
 CASES = []
 
 
 def add(name, tool, args=(), *, passwd=None, group=None, prefix=b"/",
-        prefix_fail=False, uid=0, gid=0, fd1_type=0, fd0_type=0, fd2_type=0,
-        env=(), out=b"", err=b"", exit=0):
+        prefix_fail=False, uid=0, gid=0, cred_fail_ops=(), fd1_type=0,
+        fd0_type=0, fd2_type=0, env=(), out=b"", err=b"", exit=0):
     CASES.append(dict(name=name, tool=tool, args=list(args), passwd=passwd,
                       group=group, prefix=prefix, prefix_fail=prefix_fail,
-                      uid=uid, gid=gid, fd1_type=fd1_type, fd0_type=fd0_type,
+                      uid=uid, gid=gid, cred_fail_ops=tuple(cred_fail_ops),
+                      fd1_type=fd1_type, fd0_type=fd0_type,
                       fd2_type=fd2_type, env=tuple(env), out=out, err=err,
                       exit=exit))
 
@@ -1365,6 +1394,26 @@ def build_cases():
     add("id-env-no-offload", "id", ("alice",), passwd=PASSWD_STD,
         group=GROUP_STD, env=("WOZIX_NO_OFFLOAD=1",), out=idline(ALICE_DEF))
 
+    # A2-3519: a failed SYS_CRED read fails closed (stderr, exit 1, no root)
+    add("id-self-cred-op0-fail", "id", passwd=PASSWD_STD, group=GROUP_STD,
+        uid=1000, gid=100, cred_fail_ops=(0,), out=b"", err=id_cred_err(),
+        exit=1)
+    add("id-self-cred-op1-fail", "id", passwd=PASSWD_STD, group=GROUP_STD,
+        uid=1000, gid=100, cred_fail_ops=(1,), out=b"", err=id_cred_err(),
+        exit=1)
+    add("id-self-cred-op2-fail", "id", passwd=PASSWD_STD, group=GROUP_STD,
+        uid=1000, gid=100, cred_fail_ops=(2,), out=b"", err=id_cred_err(),
+        exit=1)
+    add("id-self-cred-all-fail-u-query", "id", ("-u",), passwd=PASSWD_STD,
+        group=GROUP_STD, uid=0, gid=0, cred_fail_ops=(0, 1, 2), out=b"",
+        err=id_cred_err(), exit=1)
+    add("id-self-cred-fail-no-passwd", "id", passwd=None, group=None,
+        uid=1000, gid=100, cred_fail_ops=(2,), out=b"", err=id_cred_err(),
+        exit=1)
+    add("id-named-user-ignores-cred-fail", "id", ("alice",),
+        passwd=PASSWD_STD, group=GROUP_STD, cred_fail_ops=(0, 1, 2),
+        out=idline(ALICE_DEF), exit=0)
+
 
 def main():
     build_cases()
@@ -1382,7 +1431,8 @@ def main():
             status, out, err, st = g.run(
                 c["tool"], c["args"], passwd=c["passwd"], group=c["group"],
                 prefix=c["prefix"], prefix_fail=c["prefix_fail"],
-                uid=c["uid"], gid=c["gid"], fd1_type=c["fd1_type"],
+                uid=c["uid"], gid=c["gid"],
+                cred_fail_ops=c["cred_fail_ops"], fd1_type=c["fd1_type"],
                 fd0_type=c["fd0_type"], fd2_type=c["fd2_type"], env=c["env"])
             probs = []
             if status != c["exit"]:

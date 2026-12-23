@@ -19,7 +19,8 @@
 int main(int argc, char **argv)
 {
     static struct utmp_ent u[UT_MAX];
-    unsigned char sid = (unsigned char)getsid(getpid());
+    pid_t s = getsid(getpid());
+    unsigned char sid = s > 0 ? (unsigned char)s : 0; /* A2-3519: -1 is not session 255 */
     int i, n, hit = -1, p;
 
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "y") && strcmp(argv[1], "n"))) {

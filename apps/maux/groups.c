@@ -20,7 +20,12 @@ int main(int argc, char **argv)
         tf_puts(2, "usage: groups [user]\n");
         return 2;
     }
-    if (id_resolve(user, &t) != 0) {
+    i = id_resolve(user, &t);
+    if (i != 0) {
+        if (i == -2) {
+            tf_puts(2, "groups: cannot read credentials\n");
+            return 1;
+        }
         tf_puts(2, "groups: ");
         tf_puts(2, user);
         tf_puts(2, ": no such user\n");

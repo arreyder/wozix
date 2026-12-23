@@ -92,13 +92,15 @@ static void note_session(const struct pwdb_ent *e, const char *line)
 {
     struct utmp_ent u;
     time_t now;
+    pid_t s;
 
     memset(&u, 0, sizeof u);
     u.type = UT_USER;
     u.pid = (unsigned char)getpid();
     /* the session id, which is who `mesg` and `write` know a session by:
      * getty's if getty started login, else login's own pid (run_shell starts it) */
-    u.getty = (unsigned char)(getsid(getpid()) ? getsid(getpid()) : getpid());
+    s = getsid(getpid());
+    u.getty = (unsigned char)(s > 0 ? s : getpid()); /* A2-3519: -1 is not 255 */
     strncpy(u.line, line, UT_LINE - 1);
     strncpy(u.user, e->name, UT_NAME - 1);
     now = time(0);
@@ -117,6 +119,7 @@ int main(int argc, char **argv)
     char ttybuf[8];
     const char *line = "tty1", *want = 0;
     int i, force = 0, tries, known, lopt = 0;
+    pid_t s;
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-f")) {
@@ -162,7 +165,8 @@ int main(int argc, char **argv)
         if (known && (force || pw_check(e.hash, pass))) {
             pw_wipe(pass, sizeof pass);
             note_session(&e, line);
-            if (!getsid(getpid()))      /* not in getty's: a session of its own */
+            s = getsid(getpid()); /* A2-3519: error -1 is not "in getty's" */
+            if (s <= 0)                 /* not in getty's: a session of its own */
                 sid = (sess_id_t)(setsid() > 0 ? getpid() : 0);
             return run_shell(&e);
         }

@@ -224,7 +224,9 @@ static void mw_utmp_add(pid_t pid)
     struct utmp_ent e;
     const char *user;
     time_t now;
+    pid_t s;
 
+    s = getsid(getpid());
     tty_of_fd(0, mw_utmp_line);
     memset(&e, 0, sizeof e);
     e.type = UT_USER;
@@ -233,7 +235,7 @@ static void mw_utmp_add(pid_t pid)
      * record carries login's (its setsid), and a shell the wrapper relays
      * carries whatever session it was started in (0 = the wrapper's own
      * pid, the login.c/A2-896 convention).  mesg and write match by it. */
-    e.getty = (unsigned char)(getsid(getpid()) ? getsid(getpid()) : getpid());
+    e.getty = (unsigned char)(s > 0 ? s : getpid()); /* A2-3519: -1 is not 255 */
     strncpy(e.line, mw_utmp_line, UT_LINE - 1);
     user = mw_env("USER");
     strncpy(e.user, user && *user ? user : "root", UT_NAME - 1);

@@ -98,6 +98,11 @@ pid_t getsid(pid_t pid);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);
+/* A2-3519: read the process uid and gid in one fail-closed call: 0 with the
+ * requested ids set, or -1 with errno/maux_oserror on any failed SYS_CRED op
+ * (never a partial id or uid/gid 0/root). getuid/geteuid/getgid/getegid
+ * return (uid_t)-1/(gid_t)-1 on failure instead of silently reporting root. */
+int maux_getcred(uid_t *uid, gid_t *gid);
 pid_t fork(void);
 int execv(const char *path, char *const argv[]);
 int execve(const char *path, char *const argv[], char *const envp[]);

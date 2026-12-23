@@ -27,7 +27,7 @@ compile only. The LLVM driver links with `--gc-sections`.
 
 | header | contents |
 |---|---|
-| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/fork/exec*/\_exit, nice (A2-1619), setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
+| `unistd.h` | read/write/lseek/close, ftruncate/truncate/fsync, dup/dup2/pipe/isatty/fcntl, unlink/rmdir/chdir/getcwd/access, link/symlink/readlink/sync (A2-701 ENOSYS stubs), getpid/getppid/getuid/geteuid/getgid/getegid/maux_getcred (A2-3519 fail-closed SYS_CRED), fork/exec*/\_exit, nice (A2-1619), setenv/unsetenv/mkstemp/realpath, sleep/usleep, getopt, `environ` |
 | `sys/resource.h` | getpriority/setpriority, `PRIO_PROCESS` only (A2-1619: SYS_CRED ops 7/8 of the direct-boot kernel; a nice is -20..+19, inherited by spawn and fork, and sets the process's timeslice; root may set anything, others only their own processes and only up; `<maux.h>` has maux_getpriority/maux_setpriority/maux_nice; other kernels: EINVAL) |
 | `errno.h` | each libc's own numbers, plus ENOTDIR EISDIR EPIPE ECHILD E2BIG ESRCH EPERM ENOTEMPTY ENAMETOOLONG EXDEV EROFS ENOTTY (cc65: 19-32; LLVM-MOS: Linux values). `strerror` knows all of them |
 | `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
@@ -320,7 +320,7 @@ under LLVM-MOS's stdio (1.2 KB of heap left).
 
 ## Not provided
 
-`mmap`, BSD sockets (the gateway API of `<net.h>` instead), `select`, `pthread`, real/effective uid and gid pairs (the direct-boot kernel carries one uid and gid per process, A2-893: `getuid`/`geteuid` and `getgid`/`getegid` return it, `setuid`/`setgid` work for root or to the same id; other kernels return 0 and refuse the calls),
+`mmap`, BSD sockets (the gateway API of `<net.h>` instead), `select`, `pthread`, real/effective uid and gid pairs (the direct-boot kernel carries one uid and gid per process, A2-893: `getuid`/`geteuid` and `getgid`/`getegid` return it, `setuid`/`setgid` work for root or to the same id; other kernels refuse the calls — A2-3519: `getuid`/`geteuid`/`getgid`/`getegid` return `(uid_t)-1`/`(gid_t)-1`, `maux_getcred` fails -1 with ENOSYS, and never falls back to uid/gid 0/root),
 links, `setjmp` across processes, locale, wide characters, `long long` on
 cc65 (cc65 has no 64-bit integer type; LLVM-MOS does), floating point on
 cc65 (LLVM-MOS has soft float).

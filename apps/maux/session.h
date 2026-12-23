@@ -66,12 +66,15 @@ static int sess_load(struct sess_proc *p)
 
     for (slot = 1; slot < MAUX_PCB_MAX; slot++) {
         struct maux_pstat s;
+        pid_t sid;
 
         if (maux_pstat(slot, &s) || s.state == MAUX_PCB_UNUSED)
             continue;
+        sid = getsid(s.pid);
         p[n].pid = s.pid;
         p[n].state = s.state;
-        p[n].sid = (unsigned char)getsid(s.pid);
+        /* A2-3519: failed SYS_CRED (-1) means unknown session, not 255 */
+        p[n].sid = sid > 0 ? (unsigned char)sid : 0;
         p[n].parent = s.parent;
         n++;
     }

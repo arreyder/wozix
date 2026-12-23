@@ -111,11 +111,13 @@ pid_t getppid(void)
     return 1;
 }
 
-/* A2-893: the process credentials, SYS_CRED of the direct-boot kernel (a
- * byte a call: uid low, uid high, gid). Any other kernel refuses the call and
- * everyone is root, as before. There is one id for a process, so the
- * effective ids are the real ones; a set-user-ID program has its owner's. */
-static unsigned char cred_get(unsigned char op)
+/* A2-893/A2-3519: the process credentials, SYS_CRED of the direct-boot
+ * kernel (a byte a call: uid low, uid high, gid). There is one id for a
+ * process, so the effective ids are the real ones; a set-user-ID program has
+ * its owner's. Fail-closed: a failed call is never mistaken for uid/gid 0
+ * (root) or a partial byte, and getuid/getgid return an invalid sentinel.
+ * Any other kernel refuses the call: credentials are unavailable, not root. */
+static int cred_byte(unsigned char op, unsigned char *out)
 {
     unsigned char parm[3];
     unsigned r;
@@ -123,12 +125,38 @@ static unsigned char cred_get(unsigned char op)
     parm[0] = op;
     parm[1] = parm[2] = 0;
     r = maux_syscall_a(SYS_CRED, parm);
-    return r & 0x100 ? 0 : (unsigned char)r;
+    if (r & 0x100)
+        return maux_fail((unsigned char)r);
+    *out = (unsigned char)r;
+    return 0;
 }
 
-uid_t getuid(void)  { return (uid_t)(cred_get(0) | (uid_t)cred_get(1) << 8); }
+int maux_getcred(uid_t *uid, gid_t *gid)
+{
+    unsigned char lo = 0, hi = 0, g = 0;
+
+    if (uid && (cred_byte(0, &lo) < 0 || cred_byte(1, &hi) < 0))
+        return -1;
+    if (gid && cred_byte(2, &g) < 0)
+        return -1;
+    if (uid)
+        *uid = (uid_t)(lo | (uid_t)hi << 8);
+    if (gid)
+        *gid = (gid_t)g;
+    return 0;
+}
+
+uid_t getuid(void)
+{
+    uid_t uid = (uid_t)-1;
+    return maux_getcred(&uid, 0) < 0 ? (uid_t)-1 : uid;
+}
 uid_t geteuid(void) { return getuid(); }
-gid_t getgid(void)  { return cred_get(2); }
+gid_t getgid(void)
+{
+    gid_t gid = (gid_t)-1;
+    return maux_getcred(0, &gid) < 0 ? (gid_t)-1 : gid;
+}
 gid_t getegid(void) { return getgid(); }
 
 /* root may become anyone; anyone else only who they are (EPERM) */

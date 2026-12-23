@@ -61,7 +61,12 @@ int main(int argc, char **argv)
         tf_puts(2, "usage: id [-u] [-g] [-G] [-n] [user]\n");
         return 2;
     }
-    if (id_resolve(o.user, &t) != 0) {
+    i = id_resolve(o.user, &t);
+    if (i != 0) {
+        if (i == -2) {
+            tf_puts(2, "id: cannot read credentials\n");
+            return 1;
+        }
         tf_puts(2, "id: ");
         tf_puts(2, o.user);
         tf_puts(2, ": no such user\n");

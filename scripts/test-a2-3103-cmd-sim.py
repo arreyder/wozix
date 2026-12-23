@@ -56,8 +56,8 @@ Coverage:
     wins, comments/blank/malformed lines skipped, CRLF, ID length/value
     limits, 23-char name truncation, 2047-byte slurp cap), missing/empty/
     directory/unmatched fallback to numeric uid, `--` accepted, and
-    SYS_CRED op 0/1 partial/full failure fallbacks including the second
-    geteuid() cred pair only on the numeric fallback path.
+    A2-3519 SYS_CRED op 0/1 failure fail-closed (stderr diagnostic, exit 1,
+    no partial uid, no /etc/passwd lookup, never root).
 
 Provenance: the four binaries are extracted from the staged card via
 build/tools/a2minix; their sizes and SHA-256 digests are printed as
@@ -140,6 +140,7 @@ SLEEP_USAGE = hi("usage: sleep SECONDS")
 SLEEP_TICKFAIL = hi("sleep: tick syscall failed")
 SLEEP_NOTICK = hi("sleep: no timer (needs a mouse card or Mockingboard)")
 WHOAMI_USAGE = text_encode(b"usage: whoami\n")
+WHOAMI_CRED_ERR = text_encode(b"whoami: cannot read credentials\n")
 
 STATETAB = (0xAD, 0xD2, 0xD2, 0xD3, 0xDA, 0xD4)
 
@@ -610,23 +611,20 @@ def whoami_model(args: Sequence, uid: int = 0, passwd: Optional[bytes] = None,
     fails = set(cred_fail_ops)
     events: List[str] = []
 
-    def cred_pair() -> int:
-        low = 0
-        high = 0
-        for op in (0, 1):
-            if op in fails:
-                events.append("cred op=%d a=0 b=0 result=0xE2" % op)
-            else:
-                val = (uid >> (8 * op)) & 0xFF
-                events.append("cred op=%d a=0 b=0 result=ok val=%d" %
-                              (op, val))
-                if op == 0:
-                    low = val
-                else:
-                    high = val
-        return low | (high << 8)
-
-    got_uid = cred_pair()
+    # A2-3519: maux_getcred stops at the first failed op (no fallback root).
+    low = 0
+    high = 0
+    for op in (0, 1):
+        if op in fails:
+            events.append("cred op=%d a=0 b=0 result=0xE2" % op)
+            return 1, b"", WHOAMI_CRED_ERR, events
+        val = (uid >> (8 * op)) & 0xFF
+        events.append("cred op=%d a=0 b=0 result=ok val=%d" % (op, val))
+        if op == 0:
+            low = val
+        else:
+            high = val
+    got_uid = low | (high << 8)
     name = None
     if passwd is not None and not passwd_is_dir:
         events.append("open path=/etc/passwd result=ok")
@@ -635,8 +633,7 @@ def whoami_model(args: Sequence, uid: int = 0, passwd: Optional[bytes] = None,
         events.append("open path=/etc/passwd result=0x44")
     if name is not None:
         return 0, text_encode(name + b"\n"), b"", events
-    uid2 = cred_pair()
-    return 0, text_encode(str(uid2).encode() + b"\n"), b"", events
+    return 0, text_encode(str(got_uid).encode() + b"\n"), b"", events
 
 
 # ---------------------------------------------------------------------------
@@ -1417,13 +1414,13 @@ def _(g):
 
 @case("whoami_passwd_lookup_and_numeric_fallback", "whoami")
 def _(g):
-    for uid, want_name, low, high, fallback in (
-        (0, b"root", 0, 0, False),
-        (1, b"bin", 1, 0, False),
-        (1000, b"apple", 232, 3, False),
-        (256, b"256", 0, 1, True),
-        (4660, b"4660", 52, 18, True),
-        (65535, b"65535", 255, 255, True),
+    for uid, want_name, low, high in (
+        (0, b"root", 0, 0),
+        (1, b"bin", 1, 0),
+        (1000, b"apple", 232, 3),
+        (256, b"256", 0, 1),
+        (4660, b"4660", 52, 18),
+        (65535, b"65535", 255, 255),
     ):
         args = []
         opts = fixture_opts(cred=(uid, 100))
@@ -1432,15 +1429,13 @@ def _(g):
                want=want)
         eq("whoami literal %d" % uid, want[1],
            hb(want_name + b"\r"))
-        # first cred pair always present; /etc/passwd open is logged with the
-        # full normalized path; numeric fallback asks geteuid again
+        # A2-3519: one cred pair, then /etc/passwd open (logged with the
+        # full normalized path); the numeric fallback does not re-read creds
         cred_events = [
             "cred op=0 a=0 b=0 result=ok val=%d" % low,
             "cred op=1 a=0 b=0 result=ok val=%d" % high,
         ]
         expected_events = cred_events + ["open path=/etc/passwd result=ok"]
-        if fallback:
-            expected_events += cred_events
         eq("whoami events %d" % uid, want[3], expected_events)
     # bare -- is accepted as no operand
     opts = fixture_opts(cred=(1000, 100))
@@ -1514,7 +1509,7 @@ def _(g):
 
 @case("whoami_missing_empty_directory_and_cred_failures", "whoami")
 def _(g):
-    # missing /etc/passwd -> numeric fallback, second geteuid pair
+    # missing /etc/passwd -> numeric fallback (no second cred read)
     for uid in (0, 1234, 65535):
         verify(g, "whoami", [], fixture_opts(cred=(uid, 0)),
                want=whoami_model([], uid=uid, passwd=None))
@@ -1530,46 +1525,45 @@ def _(g):
            files={"/etc/passwd": PASSWD_STD},
            want=whoami_model([], uid=1001, passwd=PASSWD_STD))
 
-    # cred op 0 failure: low uid byte becomes 0, high byte survives
+    # A2-3519: cred op 0 failure is fail-closed: no partial uid, no passwd
+    # lookup, error on stderr and exit 1 (never root)
     uid = 0x03E8  # 1000
     opts = fixture_opts(cred=(uid, 100), cred_fail_ops=(0,))
-    want = whoami_model([], uid=uid, passwd=None, cred_fail_ops=(0,))
-    verify(g, "whoami", [], opts, want=want)
-    eq("whoami op0 fail literal", want[1], hb("768\r"))
+    want = whoami_model([], uid=uid, passwd=PASSWD_STD, cred_fail_ops=(0,))
+    verify(g, "whoami", [], opts, files={"/etc/passwd": PASSWD_STD},
+           want=want)
+    eq("whoami op0 fail stderr", want[2], WHOAMI_CRED_ERR)
     eq("whoami op0 fail events", want[3], [
         "cred op=0 a=0 b=0 result=0xE2",
-        "cred op=1 a=0 b=0 result=ok val=3",
-        "open path=/etc/passwd result=0x44",
-        "cred op=0 a=0 b=0 result=0xE2",
-        "cred op=1 a=0 b=0 result=ok val=3",
     ])
 
-    # cred op 1 failure: high uid byte becomes 0
+    # cred op 1 failure: stop at the failed op, never use the low byte
     opts = fixture_opts(cred=(uid, 100), cred_fail_ops=(1,))
-    want = whoami_model([], uid=uid, passwd=None, cred_fail_ops=(1,))
-    verify(g, "whoami", [], opts, want=want)
-    eq("whoami op1 fail literal", want[1], hb("232\r"))
+    want = whoami_model([], uid=uid, passwd=PASSWD_STD, cred_fail_ops=(1,))
+    verify(g, "whoami", [], opts, files={"/etc/passwd": PASSWD_STD},
+           want=want)
+    eq("whoami op1 fail events", want[3], [
+        "cred op=0 a=0 b=0 result=ok val=232",
+        "cred op=1 a=0 b=0 result=0xE2",
+    ])
 
-    # both getuid ops fail -> uid 0: matches root when passwd exists, only
-    # the first pair of cred calls happens on the name path
+    # both ops fail: same fail-closed error, never root from PASSWD_STD
     opts = fixture_opts(cred=(uid, 100), cred_fail_ops=(0, 1))
     want = whoami_model([], uid=uid, passwd=PASSWD_STD,
                         cred_fail_ops=(0, 1))
     verify(g, "whoami", [], opts, files={"/etc/passwd": PASSWD_STD},
            want=want)
-    eq("whoami both fail literal", want[1], hb("root\r"))
+    eq("whoami both fail stderr", want[2], WHOAMI_CRED_ERR)
     eq("whoami both fail events", want[3], [
         "cred op=0 a=0 b=0 result=0xE2",
-        "cred op=1 a=0 b=0 result=0xE2",
-        "open path=/etc/passwd result=ok",
     ])
 
-    # partial failure can accidentally map to a passwd entry (uid 768)
+    # a partial failure cannot map to a bogus passwd entry either
     pw768 = PASSWD_STD + b"weird:x:768:100:G:/:/bin/msh\n"
     opts = fixture_opts(cred=(uid, 100), cred_fail_ops=(0,))
     want = whoami_model([], uid=uid, passwd=pw768, cred_fail_ops=(0,))
     verify(g, "whoami", [], opts, files={"/etc/passwd": pw768}, want=want)
-    eq("whoami mapped uid literal", want[1], hb("weird\r"))
+    eq("whoami mapped uid fail closed", want[1], b"")
 
 
 # ---------------------------------------------------------------------------
@@ -1593,11 +1587,29 @@ def cardless_check() -> int:
                  "case 13:", "case 26:", "case 36:", "cmdsim_a2_3103",
                  "PRC_KILL", "open path="):
         ck(need in htext, "harness shim marker %r" % need)
-    for rel in ("apps/maux/whoami.c", "apps/maux/id_core.h",
+    for rel in ("apps/maux/whoami.c", "apps/maux/id.c",
+                "apps/maux/id_common.h", "apps/maux/id_core.h",
+                "apps/maux/groups.c", "sdk/maux/common/posixextra.c",
+                "sdk/maux/include/unistd.h",
                 "sdk/maux/common/pwd.c", "sdk/maux/common/pwd_parse.c",
                 "sdk/maux/include/tinyfmt.h",
                 "third_party/patches/maux/0034-A2-1619-ps-ni-column.patch"):
         ck((ROOT / rel).is_file(), "tracked source %s" % rel)
+    # A2-3519 fail-closed credential source contract (gh#45)
+    cred_src = (ROOT / "sdk/maux/common/posixextra.c").read_text(errors="replace")
+    ck("int maux_getcred(" in cred_src and "cred_byte" in cred_src,
+       "SYS_CRED reader exposes fail-closed maux_getcred")
+    ck("r & 0x100 ? 0" not in cred_src,
+       "no failed SYS_CRED -> 0/root fallback in cred reader")
+    who_src = (ROOT / "apps/maux/whoami.c").read_text(errors="replace")
+    ck("maux_getcred" in who_src and "cannot read credentials" in who_src,
+       "whoami fails closed on credential error")
+    id_src = (ROOT / "apps/maux/id_common.h").read_text(errors="replace")
+    ck("maux_getcred" in id_src and "return -2" in id_src,
+       "id self resolution fails closed on credential error")
+    grp_src = (ROOT / "apps/maux/groups.c").read_text(errors="replace")
+    ck("cannot read credentials" in grp_src,
+       "groups fails closed on credential error")
     backlog = ROOT / "docs" / "BACKLOG.md"
     btext = backlog.read_text(errors="replace") if backlog.is_file() else ""
     ck(KNOWN_BUG_SLEEP_PARSESECS in btext,

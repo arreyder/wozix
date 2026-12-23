@@ -1,9 +1,10 @@
 /* id_common.h -- shared identity resolution for id/whoami/groups
- * (A2-705). Target-side (SDK pwd/grp calls live here, not in the pure
- * id_core.h that host tests exercise). For a named user, egid is the
- * passwd primary gid — there is no per-process credential store yet
- * (single-user kernel; getuid family returns 0), so supplementary
- * groups come from /etc/group membership scans only. */
+ * (A2-705, A2-3519). Target-side (SDK pwd/grp calls live here, not in the
+ * pure id_core.h that host tests exercise). Self resolves through
+ * maux_getcred() (SYS_CRED, fail-closed: an unavailable credential read
+ * is an error, never uid/gid 0/root); for a named user, egid is the
+ * passwd primary gid and supplementary groups come from /etc/group
+ * membership scans only. */
 #ifndef ID_COMMON_H
 #define ID_COMMON_H
 
@@ -49,7 +50,8 @@ static void id_collect_groups(unsigned primary, const char *name,
     endgrent();
 }
 
-/* Resolve self (user == NULL) or a named user. 0 ok, -1 unknown user. */
+/* Resolve self (user == NULL) or a named user.
+ * 0 ok, -1 unknown user, -2 credentials unavailable (self, SYS_CRED failed). */
 static int id_resolve(const char *user, struct id_target *t)
 {
     struct passwd *pw;
@@ -67,11 +69,13 @@ static int id_resolve(const char *user, struct id_target *t)
         id_copy_name(t->name, (int)sizeof t->name, pw->pw_name);
         t->have_name = 1;
     } else {
-        t->uid = (unsigned)getuid();
-        t->euid = (unsigned)geteuid();
-        t->gid = (unsigned)getgid();
-        t->egid = (unsigned)getegid();
-        pw = getpwuid((uid_t)t->euid);
+        uid_t uid;
+        gid_t gid;
+        if (maux_getcred(&uid, &gid) < 0)
+            return -2;
+        t->uid = t->euid = (unsigned)uid;
+        t->gid = t->egid = (unsigned)gid;
+        pw = getpwuid(uid);
         if (pw) {
             id_copy_name(t->name, (int)sizeof t->name, pw->pw_name);
             t->have_name = 1;

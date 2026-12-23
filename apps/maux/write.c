@@ -55,7 +55,8 @@ static __attribute__((noinline)) void whoami(char *name, int cap, char *line)
 {
     static struct utmp_ent u[UT_MAX];
     int n = ut_read_any(u, UT_MAX), i;
-    unsigned char sid = (unsigned char)getsid(getpid());
+    pid_t s = getsid(getpid());
+    unsigned char sid = s > 0 ? (unsigned char)s : 0; /* A2-3519: -1 is not session 255 */
     struct passwd *pw;
 
     tty_of_fd(0, line);
