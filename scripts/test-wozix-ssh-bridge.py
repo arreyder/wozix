@@ -168,6 +168,27 @@ class RawBackend:
             if self.banner:
                 conn.sendall(self.banner)
             if self.reset:
+                # A2-3436: wait until the bridge has actually begun the
+                # session (its startup NAWS announcement arrives right
+                # after connect on a tty) before resetting. Resetting
+                # immediately after accept races the connect itself:
+                # under load the reset can surface in _connect as
+                # "cannot reach ... Connection reset by peer" instead of
+                # the mid-session "read error" this scenario asserts
+                # (ci pr-qualify #573, 1/55).
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        data = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    with self.lock:
+                        self.raw += data
+                    break
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                                 struct.pack('ii', 1, 0))
                 return

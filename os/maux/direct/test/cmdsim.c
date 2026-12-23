@@ -34,7 +34,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include "vrEmu6502.h"
 
@@ -64,7 +66,7 @@ static uint8_t clockbuf[4] = {0, 0, 0, 0};   /* --clock HH*4: $BF90..$BF93 image
 static const char *g_self;
 static char *fwd_tokens[128]; static int nfwd;  /* --rfile/--wfile/... forwarded to SPAWN children */
 static int spawn_status;                        /* SYS_WAIT result byte */
-static int wj_consumed;                         /* A2-3128: SYS_WAITJOB delivered for current spawn */
+static int wj_consumed = 1;                     /* A2-3128: SYS_WAITJOB delivered for current spawn; 1 at boot = none spawned yet (A2-3342 CMDSIM-02) */
 static void fwd_push(const char *a, const char *b) {
     if (nfwd + 2 <= 128) { fwd_tokens[nfwd++] = (char *)a; fwd_tokens[nfwd++] = (char *)b; }
 }
@@ -271,18 +273,39 @@ static void do_syscall(void) {
         if (idx < 0) {
             /* A2-3128: shell PATH probe (msh find_cmd file_kind) for a
              * bindir binary not staged as --rfile: report it as a regular
-             * SYS file so SYS_SPAWN can resolve the child itself. */
+             * SYS file so SYS_SPAWN can resolve the child itself.  Gate
+             * (A2-3342 CMDSIM-01): the RAW guest path (mli_path above has
+             * already stripped it to the basename) must be exactly
+             * /bin/<basename> case-insensitively, single non-empty
+             * basename, not "." or "..", and the bindir entry must be a
+             * regular file by stat() -- never a guessed hit. */
             const char *bd = getenv("CMDSIM_BINDIR");
             if (bd) {
-                char base[72]; size_t o = 0; const char *sl = strrchr(name, '/');
-                const char *bn = sl ? sl + 1 : name;
-                while (bn[o] && o + 1 < sizeof base) { char c = bn[o]; base[o++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
-                base[o] = 0;
-                char hostpath[512]; snprintf(hostpath, sizeof hostpath, "%s/%s", bd, base);
-                FILE *f = fopen(hostpath, "rb");
-                if (f) { fseek(f, 0, SEEK_END); long sz = ftell(f); fclose(f);
-                    ram[parm + 3] = 0xC3; ram[parm + 4] = 0x06; ram[parm + 7] = 0x01;
-                    wrw(parm + 8, (uint16_t)((sz + 511) / 512)); sys_ok(); return; }
+                uint16_t np = rdw(parm + 1);
+                uint8_t cnt = ram[np];
+                char raw[72]; size_t rn = 0;
+                while (rn < cnt && rn + 1 < sizeof raw) { raw[rn] = (char)(ram[np + 1 + rn] & 0x7F); rn++; }
+                raw[rn] = 0;
+                const char *p = raw;
+                if (*p == '/') p++;
+                if (rn == cnt && (p[0] == 'b' || p[0] == 'B') && (p[1] == 'i' || p[1] == 'I') &&
+                    (p[2] == 'n' || p[2] == 'N') && p[3] == '/') {
+                    const char *bn = p + 4;
+                    size_t bl = strlen(bn);
+                    if (bl && bl < 72 && !strchr(bn, '/') && strcmp(bn, ".") && strcmp(bn, "..") &&
+                        strcasecmp(bn, name) == 0) {
+                        char base[72]; size_t o = 0;
+                        while (bn[o]) { char c = bn[o]; base[o++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+                        base[o] = 0;
+                        char hostpath[512]; snprintf(hostpath, sizeof hostpath, "%s/%s", bd, base);
+                        struct stat st;
+                        if (stat(hostpath, &st) == 0 && S_ISREG(st.st_mode)) {
+                            ram[parm + 3] = 0xC3; ram[parm + 4] = 0x06; ram[parm + 7] = 0x01;
+                            wrw(parm + 8, (uint16_t)(((uint64_t)st.st_size + 511) / 512));
+                            sys_ok(); return;
+                        }
+                    }
+                }
             }
             sys_err(0x44); return;
         }
