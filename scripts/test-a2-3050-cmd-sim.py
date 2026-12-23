@@ -30,9 +30,9 @@ Known shipped limitations are pinned as XFAIL findings: nl's silent 200-byte
 truncation, uniq's 2047-byte GETLINE forced split for longer records, and
 uniq's missing-input exit status 2 where the man page says 1.  The LF/CRLF/
 mixed readers were fixed on main (A2-3119 sort/uniq, A2-3352 head/fold,
-A2-3321 native text line endings), so those cases now pass strictly.  A finding
-that gets fixed flips to a normal PASS; --strict fails on any XFAIL so a fixed
-tree must update the pins.
+A2-3321 native text line endings), so those cases now pass strictly.  A pinned
+gap that starts matching the contract fails as XPASS even in default mode so
+stale pins cannot mask a regression; --strict also fails on any XFAIL.
 """
 import hashlib
 import os
@@ -482,17 +482,10 @@ case('sort_multi', 'sort', f'sort {F}/two {F}/two_b',
      sort_out('a', 'b', 'c', 'd'), 0)
 
 SORT_LF_DESIRED = b'\x8d' + b'Beta\x8d' + b'alpha\x8d' + b'gamma\x8d'
-SORT_CRLF_ACTUAL = b'\n\x8d\n\x8d\nBeta\x8d\ngamma\x8dalpha\x8d'
-SORT_MIX_ACTUAL = (b'\x8a\xe4\xe5\xec\xf4\xe1\x8d'
-                   b'\xc2\xe5\xf4\xe1\n\xe7\xe1\xed\xed\xe1\x8d'
-                   b'\xe1\xec\xf0\xe8\xe1\x8d')
-case('sort_lf', 'sort', f'sort {F}/lfc', SORT_LF_DESIRED, 0,
-     gap=gap(0, LFC + b'\x8d'))
-case('sort_crlf', 'sort', f'sort {F}/crlf', SORT_LF_DESIRED, 0,
-     gap=gap(0, SORT_CRLF_ACTUAL))
+case('sort_lf', 'sort', f'sort {F}/lfc', SORT_LF_DESIRED, 0)
+case('sort_crlf', 'sort', f'sort {F}/crlf', SORT_LF_DESIRED, 0)
 case('sort_mix', 'sort', f'sort {F}/mix',
-     sort_out('Beta', 'alpha', 'delta', 'gamma'), 0,
-     gap=gap(0, SORT_MIX_ACTUAL))
+     sort_out('Beta', 'alpha', 'delta', 'gamma'), 0)
 case('sort_noeol', 'sort', f'sort {F}/hiu',
      sort_out('Beta', 'alpha', 'gamma'), 0)
 case('sort_blank', 'sort', f'sort {F}/blanks',
@@ -548,39 +541,25 @@ UNIQ_LF_DESIRED = b'alpha\x8d' + b'Beta\x8d' + b'\x8d' + b'gamma\x8d'
 UNIQ_CLF_DESIRED = (uniq_prefix(1) + b'alpha\x8d' + uniq_prefix(1) +
                     b'Beta\x8d' + uniq_prefix(1) + b'\x8d' +
                     uniq_prefix(1) + b'gamma\x8d')
-UNIQ_CLF_ACTUAL = (b'\xa0\xa0\xa0\xa0\xb1\xa0' + LFC + b'\x8d')
-UNIQ_CRLF_ACTUAL = b'alpha\x8d\nBeta\x8d\n\x8d\ngamma\x8d\n\x8d'
-UNIQ_MIX_ACTUAL = (b'\xe1\xec\xf0\xe8\xe1\x8d'
-                   b'\xc2\xe5\xf4\xe1\n\xe7\xe1\xed\xed\xe1\x8d'
-                   b'\x8a\xe4\xe5\xec\xf4\xe1\x8d')
-case('uniq_lf', 'uniq', f'uniq {F}/lfc', UNIQ_LF_DESIRED, 0,
-     gap=gap(0, LFC + b'\x8d'))
-case('uniq_clf', 'uniq', f'uniq -c {F}/lfc', UNIQ_CLF_DESIRED, 0,
-     gap=gap(0, UNIQ_CLF_ACTUAL))
-case('uniq_crlf', 'uniq', f'uniq {F}/crlf', UNIQ_LF_DESIRED, 0,
-     gap=gap(0, UNIQ_CRLF_ACTUAL))
+case('uniq_lf', 'uniq', f'uniq {F}/lfc', UNIQ_LF_DESIRED, 0)
+case('uniq_clf', 'uniq', f'uniq -c {F}/lfc', UNIQ_CLF_DESIRED, 0)
+case('uniq_crlf', 'uniq', f'uniq {F}/crlf', UNIQ_LF_DESIRED, 0)
 case('uniq_mix', 'uniq', f'uniq {F}/mix',
-     hcr(['alpha', 'Beta', 'gamma', 'delta']), 0,
-     gap=gap(0, UNIQ_MIX_ACTUAL))
+     hcr(['alpha', 'Beta', 'gamma', 'delta']), 0)
 case('uniq_noeol', 'uniq', f'uniq {F}/hiu',
      hcr(['alpha', 'Beta', 'gamma']), 0)
 case('uniq_blank', 'uniq', f'uniq {F}/blanks',
      hcr(['a', '', 'b']), 0)
 case('uniq_onecr', 'uniq', f'uniq {F}/onecr', b'\x8d', 0)
 case('uniq_empty', 'uniq', f'uniq {F}/empty', b'', 0)
-LONG255 = FIXTURES[f'{F}/long255']
-LONG256 = FIXTURES[f'{F}/long256']
 LONG300 = FIXTURES[f'{F}/long300']
 LONG4096U = FIXTURES[f'{F}/long4096u']
 case('uniq_long255', 'uniq', f'uniq {F}/long255',
-     hb('A' * 255) + b'\x8d' + hb('tail') + b'\x8d', 0,
-     gap=gap(0, uniq_expected(LONG255)))
+     hb('A' * 255) + b'\x8d' + hb('tail') + b'\x8d', 0)
 case('uniq_long256', 'uniq', f'uniq {F}/long256',
-     hb('A' * 256) + b'\x8d' + hb('tail') + b'\x8d', 0,
-     gap=gap(0, uniq_expected(LONG256)))
+     hb('A' * 256) + b'\x8d' + hb('tail') + b'\x8d', 0)
 case('uniq_long300', 'uniq', f'uniq {F}/long300',
-     hb('A' * 300) + b'\x8d' + hb('tail') + b'\x8d', 0,
-     gap=gap(0, uniq_expected(LONG300)))
+     hb('A' * 300) + b'\x8d' + hb('tail') + b'\x8d', 0)
 case('uniq_long4096u', 'uniq', f'uniq {F}/long4096u',
      LONG_PATTERN + b'\x8d', 0,
      gap=gap(0, uniq_expected(LONG4096U)))
@@ -656,23 +635,13 @@ NL_PREFIX4 = nl_num(4) + b'\x89'
 NL_BLANK = b'\xa0' * 6 + b'\x89'
 NL_LF_DESIRED = (NL_PREFIX1 + b'alpha\x8d' + NL_PREFIX2 + b'Beta\x8d' +
                  NL_BLANK + b'\x8d' + NL_PREFIX3 + b'gamma\x8d')
-NL_LF_ACTUAL = NL_PREFIX1 + LFC + b'\x8d'
-NL_CRLF_ACTUAL = (NL_PREFIX1 + b'alpha\x8d' + NL_PREFIX2 + b'\nBeta\x8d' +
-                  NL_PREFIX3 + b'\n\x8d' + NL_PREFIX4 + b'\ngamma\x8d' +
-                  b'\xa0\xa0\xa0\xa0\xa0\xb5\x89\n\x8d')
-NL_MIX_ACTUAL = (NL_PREFIX1 + b'\xe1\xec\xf0\xe8\xe1\x8d' +
-                 NL_PREFIX2 + b'\xc2\xe5\xf4\xe1\n\xe7\xe1\xed\xed\xe1\x8d' +
-                 NL_PREFIX3 + b'\x8a\xe4\xe5\xec\xf4\xe1\x8d')
 NL_MIX_DESIRED = (NL_PREFIX1 + hb('alpha') + b'\x8d' +
                   NL_PREFIX2 + hb('Beta') + b'\x8d' +
                   NL_PREFIX3 + hb('gamma') + b'\x8d' +
                   NL_PREFIX4 + hb('delta') + b'\x8d')
-case('nl_lf', 'nl', f'nl {F}/lfc', NL_LF_DESIRED, 0,
-     gap=gap(0, NL_LF_ACTUAL))
-case('nl_crlf', 'nl', f'nl {F}/crlf', NL_LF_DESIRED, 0,
-     gap=gap(0, NL_CRLF_ACTUAL))
-case('nl_mix', 'nl', f'nl {F}/mix', NL_MIX_DESIRED, 0,
-     gap=gap(0, NL_MIX_ACTUAL))
+case('nl_lf', 'nl', f'nl {F}/lfc', NL_LF_DESIRED, 0)
+case('nl_crlf', 'nl', f'nl {F}/crlf', NL_LF_DESIRED, 0)
+case('nl_mix', 'nl', f'nl {F}/mix', NL_MIX_DESIRED, 0)
 case('nl_noeol', 'nl', f'nl {F}/hiu', nl_expected(HIU), 0)
 case('nl_onecr', 'nl', f'nl {F}/onecr',
      NL_BLANK + b'\x8d', 0)
@@ -737,21 +706,13 @@ case('fold_stdin', 'fold', f'fold < {F}/long300',
 case('fold_pipe', 'fold', f'cat {F}/long300 | fold -w 100',
      fold_expected(FIXTURES[f'{F}/long300'], 100), 0)
 FOLD_LF_DESIRED = b'alpha\x8dBeta\x8d\x8dgamma\x8d'
-FOLD_LF_ACTUAL = b'alpha\nBeta\x8d\n\ngamma\n'
-FOLD_CRLF_ACTUAL = b'alpha\x8d\nBeta\x8d\n\x8d\ngamma\x8d\n'
-FOLD_MIX_ACTUAL = (b'\xe1\xec\xf0\xe8\xe1\x8d'
-                   b'\xc2\xe5\xf4\xe1\n\xe7\xe1\xed\xed\xe1\x8d'
-                   b'\x8a\xe4\xe5\xec\xf4\xe1')
-case('fold_lf', 'fold', f'fold -w 10 {F}/lfc', FOLD_LF_DESIRED, 0,
-     gap=gap(0, FOLD_LF_ACTUAL))
-case('fold_crlf', 'fold', f'fold -w 10 {F}/crlf', FOLD_LF_DESIRED, 0,
-     gap=gap(0, FOLD_CRLF_ACTUAL))
+case('fold_lf', 'fold', f'fold -w 10 {F}/lfc', FOLD_LF_DESIRED, 0)
+case('fold_crlf', 'fold', f'fold -w 10 {F}/crlf', FOLD_LF_DESIRED, 0)
 case('fold_hicrlf', 'fold', f'fold -w 10 {F}/hicrlf',
      hcr(['alpha', 'Beta', '', 'gamma']), 0)
 case('fold_mix', 'fold', f'fold -w 10 {F}/mix',
      (hb('alpha') + b'\x8d' + hb('Beta') + b'\x8d' +
-      hb('gamma') + b'\x8d' + hb('delta')), 0,
-     gap=gap(0, FOLD_MIX_ACTUAL))
+      hb('gamma') + b'\x8d' + hb('delta')), 0)
 case('fold_blank', 'fold', f'fold {F}/blanks',
      fold_expected(BLANKS), 0)
 case('fold_empty', 'fold', f'fold {F}/empty', b'', 0)
@@ -1111,8 +1072,13 @@ def main():
                     return (rc == want_rc and out == want_out and
                             err == want_err)
                 if matches(c['want_out'], c['want_rc'], c['want_err']):
-                    passed += 1
-                    print(f'ok   {name}')
+                    if c['gap'] is not None:
+                        failed += 1
+                        print(f'XPASS {name}: pinned gap is stale; case '
+                              f'now matches the contract (remove gap pin)')
+                    else:
+                        passed += 1
+                        print(f'ok   {name}')
                 elif (c['gap'] is not None and
                       matches(c['gap']['out'], c['gap']['rc'],
                               c['gap']['err'])):
