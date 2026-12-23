@@ -1,0 +1,46 @@
+From e3fe642691d641b75255be54425d7bfbf9b134e9 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 23 Dec 2026 09:16:22 -0600
+Subject: [PATCH] A2-775: SCH_TICK makes at most one switch per tick
+
+SCH_TICK called SCH_WAKECHK with jsr (A2-1052, patch 0020). Its preempt
+path returns through SCH_SWITCH's rts, so the same tick then decremented
+the INCOMING process's freshly loaded quantum. With a 1-tick quantum
+(nice 12..19, A2-1619) that switched again before the incoming process
+ran and stored the previous caller's K_CALLER_SP as its PCB_SAVEDSP; its
+next resume did an RTI from the wrong stack depth into zeroed memory and
+died STATUS_TRAP ($85).
+
+Decrement first and tail into SCH_WAKECHK. +2 B, direct kernel only.
+---
+ src/kernel/sched2.s | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
+index d7a4340..c648e2c 100644
+--- a/src/kernel/sched2.s
++++ b/src/kernel/sched2.s
+@@ -54,9 +54,18 @@ SCH_TICK  jsr   KSTAT_TCKT
+ * -- wait from up to QUANTUM_TICKS (~66 ms) to <=1 tick. K_NO-
+ * -- SWITCH was already honoured at the top, so an in-syscall
+ * -- wake defers here to the next safe tick.
+-:wake       jsr   SCH_WAKECHK
++*-- A2-775: AT MOST ONE SWITCH PER TICK. SCH_SWITCH returns to its
++*-- caller after naming the INCOMING pid and reloading K_QUANTUM, so
++*-- every path to it from here must be a tail jump. A `jsr
++*-- SCH_WAKECHK` before the dec came back and spent the incoming
++*-- pid's tick: a 1-tick slice (nice 12..19) switched again before
++*-- that pid had run, saving the old caller's K_CALLER_SP as its SP
++*-- (wild RTI, STATUS_TRAP). Zero on entry = expired in the hosted
++*-- IRQ: test it first, never dec it.
++:wake       lda   K_QUANTUM
++            beq   SCH_PREEMPT
+             dec   K_QUANTUM
+-            bne   STICK_HK_NOP
++            bne   SCH_WAKECHK
+ SCH_PREEMPT stz   K_WAKE_PEND
+             lda   #1                           ;requeue=1:
+                                                ;preempted, not
+-- 
+2.53.0
+

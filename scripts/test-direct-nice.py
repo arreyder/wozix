@@ -15,6 +15,10 @@ not a re-implementation:
   4. A round-robin model fed with the measured slices: CPU shares of two
      CPU-bound pids at nice 0/+10 and -10/0, and a +19 pid's forward progress
      against eight nice -20 hogs (no starvation).
+  5. A2-775: SCH_TICK (sched2.s) switches at most once per tick. SCH_SWITCH
+     is stubbed to count and to load the incoming pid's quantum as the real
+     one does; every boundary of the outgoing quantum x wake-pending x
+     incoming slice is run.
 
 usage: test-direct-nice.py [--root DIR]   (needs scripts/build-direct-minix-image.sh run)
 exit 0 PASS, 1 FAIL, 77 SKIP (no build).
@@ -267,6 +271,41 @@ def test_model(table, fails):
         fails.append('+19 starved: %d ticks in 10 passes' % run[-1])
 
 
+def test_tick(r, fails):
+    s = r.s
+    q, wake = s['K_QUANTUM'], s['K_WAKE_PEND']
+    count, incoming = 0x0400, 0x0401
+    # SCH_SWITCH: inc count / lda incoming / sta K_QUANTUM / rts
+    switch = [0xEE, lo(count), hi(count), 0xAD, lo(incoming), hi(incoming),
+              0x8D, lo(q), hi(q), 0x60]
+    rts = 0x0402
+    code = [0x20, lo(s['SCH_TICK']), hi(s['SCH_TICK'])]
+    code += [0x4C, 0x03, 0x03]
+    bad = 0
+    # 0 = the hosted shim already spent the slice.
+    for quantum in (0, 1, 2, 3, 4, 9):
+        for pend in (0, 1):
+            for slice_in in (1, 2, 4, 9):
+                pokes = {q: [quantum], wake: [pend],
+                         count: [0, slice_in, 0x60],
+                         s['K_NOSWITCH']: [0], s['K_INTR_PEND']: [0],
+                         s['K_STOP_PEND']: [0],
+                         s['K_TICK_HOOK']: [lo(rts), hi(rts)],
+                         s['KSTAT_TCKT']: [0x60],
+                         s['SCH_SWITCH']: switch}
+                d = r.emu(code, pokes, [(count, 1), (q, 1)])
+                got = (d[count][0], d[q][0])
+                if pend or quantum <= 1:
+                    want = (1, slice_in)     # the incoming pid keeps it all
+                else:
+                    want = (0, quantum - 1)
+                if got != want:
+                    bad += 1
+                    fails.append('SCH_TICK q=%d wake=%d incoming=%d: (switches, quantum) '
+                                 '= %s, want %s' % (quantum, pend, slice_in, got, want))
+    print('  SCH_TICK: 48 boundary cases, %d wrong' % bad)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', default=str(Path(__file__).resolve().parent.parent))
@@ -280,7 +319,9 @@ def main():
     r = Run(root)
     for k in ('SCH_QSET', 'K_NICE', 'K_QUANTUM', 'PRC_CRED_INH', 'PRC_PARM',
               'K_CURPID', 'K_UID_LO', 'K_UID_HI', 'K_RESULT', 'B1_NICE',
-              'ERR_PERM', 'ERR_INVAL'):
+              'ERR_PERM', 'ERR_INVAL', 'SCH_TICK', 'SCH_SWITCH', 'K_WAKE_PEND',
+              'K_NOSWITCH', 'K_INTR_PEND', 'K_STOP_PEND', 'K_TICK_HOOK',
+              'KSTAT_TCKT'):
         if k not in r.s:
             print('test-direct-nice: FAIL (no %s in the kernel listing)' % k)
             return 1
@@ -289,6 +330,7 @@ def main():
     test_cred(r, fails)
     test_inherit(r, fails)
     test_model(table, fails)
+    test_tick(r, fails)
     for f in fails:
         print('FAIL: ' + f)
     print('test-direct-nice: %s' % ('FAIL' if fails else 'PASS'))

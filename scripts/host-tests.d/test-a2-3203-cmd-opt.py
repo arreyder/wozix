@@ -17,7 +17,6 @@ Two stages:
 
 Known guest defects observed by this suite are pinned to one exact observed
 status/byte stream and marked KNOWN DEFECT with a lab tracking reference:
-A2-775 (nice>=12 1-tick-quantum parent STATUS_TRAP $85 -> msh rc 128),
 A2-3285 (nice VFS spawn errno 2 -> EUNKNOWN 85 / rc 126 instead of 127), and
 A2-3285 (nohup NOHUP.OUT-directory path does not fall back to $HOME).
 
@@ -73,7 +72,6 @@ HELPERS = ("sh", "cat", "true", "false", "echo", "sleep")
 # Known guest defects observed by this matrix; each carries one pinned
 # observed result and a lab tracking reference (see case notes below).
 KNOWN_DEFECTS = (
-    ("A2-775", "nice>=12 spawn/wait parent dies STATUS_TRAP $85 -> msh rc 128"),
     ("A2-3285", "nice spawn error: raw VFS errno 2 maps to EUNKNOWN 85"),
     ("A2-3285", "nohup NOHUP.OUT directory path skips $HOME fallback; rc 1"),
 )
@@ -687,13 +685,13 @@ def build_cases():
     add_nice_nice("nice_neg100_nice", ["-n", "-100", "nice"],
                   "-100 parser cap 40 clamps to -20")
     add_nice_nice("nice_clamp_upper30", ["-n", "30", "nice"],
-                  "KNOWN DEFECT (A2-775 SIGTRAP family): +30 clamps 19; "
-                  "nice>=12 parent dies BRK/STATUS_TRAP $85 -> msh rc 128",
-                  rc=128)
+                  "+30 clamps to 19 (A2-775: 1-tick parent survives)")
     add_nice_nice("nice_clamp_upper_huge", ["-n", "999999999999", "nice"],
-                  "KNOWN DEFECT (A2-775 SIGTRAP family): huge caps 40 -> "
-                  "clamp 19; parent dies BRK/STATUS_TRAP $85 -> msh rc 128",
-                  rc=128)
+                  "huge caps 40 -> clamp 19 (A2-775 regression)")
+    # A2-775: every 1-tick-quantum level, spawn/wait at successive phases.
+    for n in range(12, 20):
+        add_nice_nice("nice_1tick_%d" % n, ["-n", str(n), "nice"],
+                      "A2-775: 1-tick quantum spawn/wait, nice %d" % n)
     add_nice_nice("nice_neg_huge", ["-n", "-999999999999", "nice"],
                   "huge negative caps 40, kernel clamps -20")
     add_nice_nice("nice_multi_opts_last", ["-n", "3", "-n", "5", "nice"],
@@ -1718,8 +1716,6 @@ def cardless_check():
     bad_notes = [c.cid for c in CASES if not c.note.strip()]
     ck(not bad_notes, "every case carries a note", ",".join(bad_notes[:5]))
     kd_expect = (
-        ("nice_clamp_upper30", "A2-775"),
-        ("nice_clamp_upper_huge", "A2-775"),
         ("nice_notfound", "A2-3285"),
         ("nice_noexec_abs", "A2-3285"),
         ("nohup_tty_block_home", "A2-3285"),
@@ -1729,14 +1725,10 @@ def cardless_check():
         note = by_id[cid].note if cid in by_id else ""
         ck(cid in by_id and "KNOWN DEFECT" in note and ref in note,
            "known-defect label with %s on %s" % (ref, cid), note)
-    ck(by_id.get("nice_clamp_upper30") is not None
-       and by_id["nice_clamp_upper30"].rc == 128
-       and by_id["nice_clamp_upper30"].out == b"19\n",
-       "upper clamp pins observed out 19 + rc 128")
-    ck(by_id.get("nice_clamp_upper_huge") is not None
-       and by_id["nice_clamp_upper_huge"].rc == 128
-       and by_id["nice_clamp_upper_huge"].out == b"19\n",
-       "huge upper clamp pins observed out 19 + rc 128")
+    for cid in ["nice_clamp_upper30", "nice_clamp_upper_huge"] + [
+            "nice_1tick_%d" % n for n in range(12, 20)]:
+        c = by_id.get(cid)
+        ck(c is not None and c.rc == 0, "A2-775: %s pins rc 0" % cid)
     # No exact binary size/hash enforcement or host-tool oracle in source.
     body = "\n".join(src.splitlines()[1:])  # skip interpreter shebang
     ck(not re.search(r"\bPINNED\b", body),
