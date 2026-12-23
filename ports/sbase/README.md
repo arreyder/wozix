@@ -110,8 +110,8 @@ the other sbase ports keep the `-Os` build. `/bin/{wc,cut,paste,tail}` are
 staged on `maux-direct-workstation.hdv`; all four promoted binaries have rows
 in the on-card `/etc/bin-manifest.txt` 7-column TSV (`wc`/`cut`/`paste` from
 patch 0013, `tail` from patch 0011), alongside the A2-3119 rows for patched
-native `sort`/`uniq`, and the deterministic
-`wozix-bin-manifest-v1` JSON manifest beside the card covers all `/bin`
+native `sort`/`uniq` and the A2-3199 rows for native `echo`/`printf`, and the
+deterministic `wozix-bin-manifest-v1` JSON manifest beside the card covers all `/bin`
 entries (including retained native `/bin/cat`, which is recorded as release
 provenance). `scripts/check-a2-3093-native-cycles.py` measures the promoted
 tail port against the replaced native-asm binary on >=16 KiB file/stdin/pipe

@@ -266,9 +266,9 @@ stage_boot() {
         --jobs "${A2_WS_JOBS:-4}" "$W/sim" "$W/sp.bin" "$W/cycles" \
         "$W/ws.hdv" "$ROOT"
     # A2-3335 MAN-01/A2-3356 SIZE-01: old/new tail binary, BSS and heap deltas
-    # plus byte-exact verification of all six /etc/bin-manifest.txt rows
-    # (four promoted sbase + A2-3119 sort/uniq) on the card; native cat
-    # retained unchanged at 0 delta.
+    # plus byte-exact verification of all eight /etc/bin-manifest.txt rows
+    # (four promoted sbase + A2-3119 sort/uniq + A2-3199 echo/printf) on the
+    # card; native cat retained unchanged at 0 delta.
     timeout 300 python3 -I -B scripts/check-a2-3093-tail-cat-size.py \
         "$W/ws.hdv" "$ROOT"
 }

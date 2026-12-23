@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """A2-3162 -- shipped 65C02 tail -c byte-ring wrap regression + edge HOST suite.
 
-Runs the actual 65C02 /bin/tail binary extracted from the staged
-maux-direct-workstation.hdv under cmdsim_a2_3162.c / vrEmu6502 with a
-deterministic host $FF00 syscall shim.  No host GNU mock implementation is
+Runs the actual 65C02 native /bin/tail binary under cmdsim_a2_3162.c /
+vrEmu6502 with a deterministic host $FF00 syscall shim.  The binary is
+extracted from the staged maux-direct-workstation.hdv when that card ships
+the native tail; when the card ships the A2-3093 promoted sbase tail, this
+suite verifies the fixed native tail from third_party/src/maux-patched/
+build/tail.bin (the promoted card binary is covered by
+scripts/test-a2-3157-cmd-opt.py).  No host GNU mock implementation is
 exercised: every assertion below is against the shipped guest binary, with
 expected bytes derived from an independent source-level model of tail.s /
 tailin.s (and literal byte pins on critical vectors).
@@ -72,6 +76,14 @@ EXPECTED = {
         "298dbf7c3d7f55331b7bc59d0d0573488362b0d0e75294a5671e3c983bf9f640",
     ),
 }
+# A2-3093/A2-3356/A2-3452: exact pin of the promoted sbase /bin/tail.  When
+# the card ships these bytes, the native fixed tail regression binary comes
+# from the patched maux build tree (same bytes as EXPECTED above).
+SBASE_PROMOTED_TAIL = (
+    18159,
+    "6a3a8c9eb036ab50b7b983479cfb7b35f032253168006f9ba8017236895fdb96",  # pin-ok: deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356/A2-3452
+)
+NATIVE_TAIL_REL = Path("third_party/src/maux-patched/build/tail.bin")
 
 HARNESS_REL = Path("os/maux/direct/test/cmdsim_a2_3162.c")
 PATCH_REL = Path("third_party/patches/maux/0044-A2-3162-tail-c-ring-index.patch")
@@ -1061,6 +1073,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bins: Optional[Dict[str, Path]] = None
         card: Optional[Path] = None
         card_sha: Optional[str] = None
+        promoted_sbase_tail = False
         if args.bin_dir:
             bd = Path(args.bin_dir)
             if not bd.is_dir():
@@ -1084,7 +1097,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 assert card is not None
                 check_absent(card)
                 bins = extract_bins(card, work)
-                verify_binaries(bins, "card %s" % card)
+                card_tail = bins["tail"].read_bytes()
+                card_tail_key = (len(card_tail),
+                                 hashlib.sha256(card_tail).hexdigest())
+                if card_tail_key == SBASE_PROMOTED_TAIL:
+                    promoted_sbase_tail = True
+                    native_tail = ROOT / NATIVE_TAIL_REL
+                    if not native_tail.is_file():
+                        raise SetupError(
+                            "card /bin/tail is promoted sbase tail (A2-3093), "
+                            "but native tail regression binary is missing: %s "
+                            "(run os/maux/build.sh patched)" % native_tail)
+                    bins["tail"] = native_tail
+                    verify_binaries(bins, "patched native %s" % NATIVE_TAIL_REL)
+                    print("ok   card /bin/tail is promoted sbase tail "
+                          "(%d B %s); A2-3162 native-tail regression uses %s "
+                          "(shipped sbase tail covered by "
+                          "scripts/test-a2-3157-cmd-opt.py)" %
+                          (len(card_tail), card_tail_key[1], NATIVE_TAIL_REL))
+                elif card_tail_key != EXPECTED["tail"]:
+                    raise Failure(
+                        "tail binary provenance mismatch (card %s): "
+                        "size=%d sha256=%s want native %d:%s or promoted "
+                        "sbase %d:%s" %
+                        (card, len(card_tail), card_tail_key[1],
+                         EXPECTED["tail"][0], EXPECTED["tail"][1],
+                         SBASE_PROMOTED_TAIL[0], SBASE_PROMOTED_TAIL[1]))
+                else:
+                    verify_binaries(bins, "card %s" % card)
             sim = compile_harness(work)
             model_selfcheck()
             print("ok   fixed tail ring model self-check "
@@ -1123,9 +1163,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 1
             print("SUMMARY: %d cases, %d shipped-binary guest runs, "
                   "0 failed, 0 MAME boots" % (len(CASES), g.runs))
+            tail_label = ("patched native tail" if promoted_sbase_tail
+                          else "shipped /bin/tail")
             print("A2-3162: PASS (%d cases, %d guest runs, 0 MAME boots; "
-                  "shipped /bin/tail fixed ring)" %
-                  (len(CASES), g.runs))
+                  "%s fixed ring)" %
+                  (len(CASES), g.runs, tail_label))
             return 0
         finally:
             if args.keep:
