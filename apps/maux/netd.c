@@ -119,6 +119,12 @@ static void ensure_run_dir(void)
  * chunk plus the depth at write start; 128 once reached 255 and dropped
  * bytes mid-frame on some card layouts (A2-3441). */
 #define NETD_TX_CHUNK      32
+/* A queued ring above the kernel's 48-byte receive-window watermark
+ * keeps the tick from opening another RX window between TX chunks.
+ * Drain at half capacity: frequent small reads admit extra input until
+ * the userland staging buffer fills, leaving no room to drain the ring
+ * (A2-3459, 19200 baud). Leave room for a full TX chunk and in-flight RX. */
+#define NETD_TX_DRAIN_AT   128
 #define NETD_SERVICE_INTERVAL 16
 static int net_serial_init(unsigned char baud_ctl)
 {
@@ -180,7 +186,7 @@ static int transmit(int fd, int len, int serial)
     while (sent < len) {
         int n = len - sent;
 
-        if (serial_pending() > 0)
+        if (serial_pending() >= NETD_TX_DRAIN_AT)
             (void)receive(fd, sizeof input);
         if (n > NETD_TX_CHUNK)
             n = NETD_TX_CHUNK;

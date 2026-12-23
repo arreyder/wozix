@@ -176,15 +176,15 @@ if __name__ == '__main__':
         results += [run(work, card, stats, tmp, 'slip', 340000, posture, baud, size)
                     for baud in (9600, 19200) for posture in POSTURES for size in (64, 176)]
         # A2-3441: a 2 KB filler in /root shifts the boot/load tick phase
-        # on the same card bytes; the 9600/176 burst must stay clean on
-        # the shifted layout too (chunk-128 netd dropped 8 mid-frame).
+        # on the same card bytes; large bursts at both baud rates must
+        # stay clean on the shifted layout (A2-3459: 19200 ring pressure).
         filler_card = tmp / 'filler2k.hdv'
         shutil.copyfile(card, filler_card)
         (tmp / 'filler').write_bytes(bytes(2048))
         subprocess.run([a2minix, 'put', filler_card, tmp / 'filler',
                         '/root/filler2k'], check=True, capture_output=True)
         results += [run(work, filler_card, stats, tmp, 'slip', 340000, posture,
-                        9600, 176) for posture in POSTURES]
+                        baud, 176) for baud in (9600, 19200) for posture in POSTURES]
         results += [run_read(work, card, tmp, posture) for posture in POSTURES]
     if not all(results):
         sys.exit('check-direct-ssc-burst: FAIL')
