@@ -10,7 +10,8 @@ used by the cases.
 
 Shipped card contents verified by this suite:
   * /bin/head -- maux release assembly binary (from play.po, patch 0043)
-  * /bin/tail -- maux release assembly binary (from play.po)
+  * /bin/tail -- sbase port promoted by A2-3093/A2-3356 (ports/sbase
+                 patch 0011; native release /bin/cat stays unchanged)
   * /bin/nl   -- maux release assembly binary (from play.po, patch 0044)
   * /bin/wc   -- sbase port promoted by A2-3092 (ports/sbase patch 0013)
 
@@ -19,10 +20,10 @@ Coverage:
             sticky -c mode, multi-file ==> name <== headers and blank-line
             separator, missing/read errors, stdin/file, LF/CR/$8D/CRLF/mixed,
             unterminated lines, chunk boundaries, usage exit 2.
-  * tail -- default/N/bare-N/-c, line ring last-N and EOF normalization,
-            forced 255-byte line split, 64-line/255-byte caps, -f stdin vs
-            file tick refusal, NUL truncation in line mode vs raw -c, stdin,
-            missing file, usage exit 2, chunk boundaries.
+  * tail -- default/N/bare-N/+N/-m/-c, sbase LF/CR/$8D/CRLF text decode
+            (no 64-line/255-byte caps, max 65535, no forced split), embedded
+            NUL preserved, -f stdin and multi-file usage rejection, stdin,
+            missing error, usage/strtonum exit 1, chunk boundaries.
   * nl   -- default body-numbering with header/body/footer markers, -b/-h/-f
             a/t/n/p patterns, -d delimiters, -i increment (signed/zero), -l
             blank groups, -n ln/rn/rz, -p no-reset, -s separator truncation,
@@ -33,21 +34,20 @@ Coverage:
             multi-file totals/width rules, missing/open/read errors, empty
             input, 64-file boundary.
 
-Known shipped quirks are pinned explicitly as behavioral regressions
-(findings are recorded in the A2-3157 report): head treats CR, LF or a CRLF
-pair (either high bit) as one terminator and copies bytes unchanged (A2-3352),
-nl normalizes LF/CR/CRLF to one $8D line terminator with CRLF folded (A2-3321),
-while tail still treats only $0D/$8D as line terminators (LF is payload);
-tail normalizes every stored
-line to one trailing $8D and splits lines at 255 bytes; tail's -c byte ring
-uses a running CURIDX index (A2-3162), so a full ring crossing $100 keeps the
-last n bytes in order without duplicating/dropping entries (tail_c_ring_output
-models the fixed behavior); nl truncates lines at 200 bytes (documented
-in its man page BUGS); head/tail share an unreset accumulator across count
-options (-n/-c/leading digits) and make -c sticky; wc (sbase port, patch 0013)
-collapses CRLF to one decoded LF, counts raw bytes for -c and 7-bit decoded
-characters/lines/words for -m/-l/-w, lets the last of -c/-m win, has no long
-options or -h help, and reports read errors as rc 1 with a zero row.
+Shipped behavior and quirks are pinned explicitly as behavioral regressions
+(findings recorded in the A2-3157 report): head treats CR, LF or a CRLF pair
+(either high bit) as one terminator and copies bytes unchanged (A2-3352);
+nl normalizes LF/CR/CRLF to one $8D line terminator with CRLF folded
+(A2-3321) and truncates lines at 200 bytes (documented in its man page BUGS);
+head shares an unreset accumulator across count options (-n/-c/leading digits)
+and makes -c sticky. tail (sbase port, patch 0011, A2-3093/A2-3356) clears
+bit 7 and collapses LF, CR/$8D and CRLF to one LF, emits line/-m output
+through the maux text layer (LF -> $8D, high bit set) and -c raw bytes, keeps
+the unterminated final line, preserves embedded NUL, and has no 64-line/255-byte
+caps or forced splits (bounds are 65535 with loud strtonum exit 1). wc (sbase
+port, patch 0013) collapses CRLF to one decoded LF, counts raw bytes for -c and
+7-bit decoded characters/lines/words for -m/-l/-w, lets the last of -c/-m win,
+has no long options or -h help, and reports read errors as rc 1 with a zero row.
 
 Cardless mode (fresh checkout without build/disks) checks the tracked
 harness/script wiring and structural invariants only, then explicitly reports
@@ -81,8 +81,8 @@ EXPECTED = {
         "37bc7784222c16fe291960b1a8054f0bb2c83f2e91d6a8663116c7e34449e887",
     ),
     "tail": (
-        3286,
-        "298dbf7c3d7f55331b7bc59d0d0573488362b0d0e75294a5671e3c983bf9f640",
+        17580,
+        "a91d77d2c30f56bece774e8c9fbce6658f8b37dca9e0c34ab1753903de5bb8e2",  # pin-ok: deterministic SOURCE_DATE_EPOCH card build; sbase tail promoted by A2-3093/A2-3356
     ),
     "nl": (
         6493,
@@ -96,7 +96,7 @@ EXPECTED = {
 
 HARNESS_REL = Path("os/maux/direct/test/cmdsim_a2_3157.c")
 HEAD_USAGE = b"usage: head [-n N | -N] [file ...]"
-TAIL_USAGE = b"usage: tail [-f] [-n N | -N | -c N] [file]"
+TAIL_USAGE = b"usage: tail [-f] [-c num | -m num | -n num | -num] [file ...]"
 NL_USAGE = (b"usage: nl [-b type] [-f type] [-h type] "
             b"[-d delim] [-i incr] [-n format] [-p] "
             b"[-s sep] [-v start] [-w width] [file]")
@@ -363,144 +363,49 @@ def head_model(argv: Sequence[str], files: Optional[Dict[str, bytes]] = None,
     return (1 if errflag else 0), bytes(out), bytes(err)
 
 
-# -- tail model (src/bin/tail.s + tailin.s) ---------------------------------
-def tail_split_lines(data: bytes) -> List[bytes]:
-    """RDLINE: $8D/$0D terminate; forced break at 255 stored bytes."""
-    lines: List[bytes] = []
-    pos = 0
-    while True:
-        buf = bytearray()
-        eof = False
-        while True:
-            if len(buf) >= 255:
-                break
-            if pos >= len(data):
-                eof = True
-                break
-            b = data[pos]
-            pos += 1
-            if b in (0x8D, 0x0D):
-                break
-            buf.append(b)
-        if eof and not buf:
-            break
-        lines.append(bytes(buf))
-        if eof:
-            break
-    return lines
+# -- tail model (ports/sbase patch 0011, A2-3093/A2-3356) -------------------
+def sbase_decode(data: bytes) -> bytes:
+    """Shipped sbase tail decode: bit 7 clear; LF/CR/$8D/CRLF -> one LF."""
+    b = bytes(x & 0x7F for x in data)
+    norm, i = bytearray(), 0
+    while i < len(b):
+        c = b[i]
+        i += 1
+        if c == 0x0D:
+            c = 0x0A
+            if i < len(b) and b[i] == 0x0A:
+                i += 1
+        norm.append(c)
+    return bytes(norm)
 
 
-def tail_c_ring_output(data: bytes, n: int) -> bytes:
-    """Model tail.s's -c byte ring with the A2-3162 running CURIDX index.
-
-    tail.s :bploop starts CURIDX at PRINTSTRT and increments it modulo
-    CNBYTES, so a full ring crossing $100 keeps the last n bytes in order
-    without duplicating or dropping entries.  The old 8-bit sum model is
-    intentionally retired with the fixed ship binary (A2-3162).
-    """
-    ring = bytearray(n)
-    cnt = 0
-    wb = 0
-    for b in data:
-        ring[wb] = b
-        wb += 1
-        if wb == n:
-            wb = 0
-        if cnt < 0xFFFF:
-            cnt += 1
-    if cnt < n:
-        printcnt = cnt
-        printstrt = 0
-    else:
-        printcnt = n
-        printstrt = wb
-    out = bytearray()
-    pidx = 0
-    curidx = printstrt
-    while pidx != printcnt:
-        out.append(ring[curidx])
-        pidx = (pidx + 1) & 0xFF
-        curidx += 1
-        if curidx == n:
-            curidx = 0
-    return bytes(out)
+def sbase_lines(data: bytes) -> List[bytes]:
+    norm = sbase_decode(data)
+    out: List[bytes] = []
+    start = 0
+    for idx, c in enumerate(norm):
+        if c == 0x0A:
+            out.append(norm[start:idx + 1])
+            start = idx + 1
+    if start < len(norm):
+        out.append(norm[start:])
+    return out
 
 
-def tail_model(argv: Sequence[str], files: Optional[Dict[str, bytes]] = None,
-               dirs: Sequence[str] = (), stdin: bytes = b"",
-               open_errors: Optional[Dict[str, int]] = None,
-               read_errors: Optional[Dict[str, int]] = None) -> Tuple[int, bytes, bytes]:
-    files = files or {}
-    open_errors = {norm_name(k): v for k, v in (open_errors or {}).items()}
-    read_errors = {norm_name(k): v for k, v in (read_errors or {}).items()}
-    opts, operands, bad = asm_getopt(argv, "0123456789n:c:f")
-    if bad or opts is None or operands is None:
-        return 2, b"", hbs(TAIL_USAGE.decode()) + b"\x8d"
-    newn = 0
-    haveopt = False
-    modebyte = False
-    fflag = False
-    usage_err = hbs(TAIL_USAGE.decode()) + b"\x8d"
-    for ch, arg in opts:
-        if ch == "f":
-            fflag = True
-            continue
-        if ch in ("n", "c"):
-            if ch == "c":
-                modebyte = True
-            haveopt = True
-            assert arg is not None
-            if not arg or any(c not in "0123456789" for c in arg):
-                return 2, b"", usage_err
-            for c in arg:
-                newn = (newn * 10 + int(c)) & 0xFFFF
-        else:
-            haveopt = True
-            newn = (newn * 10 + int(ch)) & 0xFFFF
-    if haveopt:
-        if modebyte:
-            if (newn >> 8) != 0:
-                return 2, b"", hbs("tail: -c count too large (max 255)") + b"\x8d"
-            cnbytes = newn & 0xFF
-            nlines = 0
-        else:
-            if (newn >> 8) != 0 or (newn & 0xFF) >= 65:
-                return 2, b"", hbs("tail: -N too large (max 64)") + b"\x8d"
-            nlines = newn & 0xFF
-            cnbytes = 0
-    else:
-        nlines = 10
-        cnbytes = 0
-    if len(operands) >= 2:
-        return 2, b"", usage_err
-    havefile = False
-    if operands:
-        name = operands[0]
-        data = lookup_file(files, name)
-        key = norm_name(name)
-        if find_dirs(dirs, name) or data is None or key in open_errors:
-            return 1, b"", hbs("tail: cannot open ") + hbs(name) + b"\x8d"
-        havefile = True
-        if key in read_errors:
-            data = b""
-    else:
-        data = stdin
-    out = bytearray()
-    err = bytearray()
-    if modebyte:
-        if cnbytes:
-            out += tail_c_ring_output(data, cnbytes)
-    else:
-        if nlines:
-            lines = tail_split_lines(data)
-            kept = lines[-nlines:]
-            for line in kept:
-                out += line.split(b"\x00", 1)[0] + b"\x8d"
-    rc = 0
-    if fflag and havefile:
-        err += hbs("tail: -f: no timer (needs a mouse card or Mockingboard)") + b"\x8d"
-        rc = 1
-    return rc, bytes(out), bytes(err)
+def tail_model(data: bytes, n: int = 10, mode: str = "n",
+               drop: bool = False) -> bytes:
+    """Shipped sbase tail: line (-n), normalized-char (-m) or raw (-c)."""
+    skip = 0 if n < 2 else n - 1
+    if mode == "c":
+        return data[skip:] if drop else (data[-n:] if n else b"")
+    if mode == "m":
+        norm = sbase_decode(data)
+        out = norm[skip:] if drop else (norm[-n:] if n else b"")
+        return text_enc(out)
+    lines = sbase_lines(data)
+    out = b"".join(lines[skip:]) if drop else (
+        b"".join(lines[-n:]) if n else b"")
+    return text_enc(out)
 
 
 # -- nl model (src/bin/nl.s + nlopt.s + nlfmt.s) ----------------------------
@@ -1359,89 +1264,92 @@ def head_errors(g: Guest) -> None:
 # ---- tail -----------------------------------------------------------------
 @case("tail_basic_line_endings", "tail")
 def tail_basic(g: Guest) -> None:
+    # Shipped /bin/tail is the sbase port (A2-3093/A2-3356): bit 7 is cleared,
+    # LF/CR/$8D/CRLF collapse to one LF and line output uses maux text bytes.
     twelve = b"".join(b"L%02d\r" % i for i in range(1, 13))
     f = {"F": twelve, "M": b"1\r2\r3\x8d4\n5\r6",
          "CRLF": b"a\r\nb\r\n"}
     r = g.run("tail", ["tail", "F"], files=f)
-    expect(r, rc=0, out=b"".join(b"L%02d\x8d" % i for i in range(3, 13)),
-           err=b"", what="tail default 10")
+    expect(r, rc=0, out=tail_model(twelve, 10), err=b"",
+           what="tail default 10")
     r = g.run("tail", ["tail", "-n", "3", "F"], files=f)
-    expect(r, rc=0, out=b"L10\x8dL11\x8dL12\x8d", err=b"",
+    expect(r, rc=0, out=tail_model(twelve, 3), err=b"",
            what="tail -n 3")
     r = g.run("tail", ["tail", "-3", "F"], files=f)
-    expect(r, rc=0, out=b"L10\x8dL11\x8dL12\x8d", err=b"",
+    expect(r, rc=0, out=tail_model(twelve, 3), err=b"",
            what="tail -3")
     r = g.run("tail", ["tail", "-n0", "F"], files=f)
     expect(r, rc=0, out=b"", err=b"", what="tail -n0")
     r = g.run("tail", ["tail", "-0", "F"], files=f)
     expect(r, rc=0, out=b"", err=b"", what="tail -0")
     r = g.run("tail", ["tail", "M"], files=f)
-    expect(r, rc=0, out=b"1\x8d2\x8d3\x8d4\n5\x8d6\x8d", err=b"",
+    expect(r, rc=0, out=tail_model(f["M"], 10), err=b"",
            what="tail mixed normalize")
     r = g.run("tail", ["tail", "-n", "2", "M"], files=f)
-    expect(r, rc=0, out=b"4\n5\x8d6\x8d", err=b"", what="tail mixed n2")
+    expect(r, rc=0, out=tail_model(f["M"], 2), err=b"", what="tail mixed n2")
     r = g.run("tail", ["tail", "CRLF"], files=f)
-    expect(r, rc=0, out=b"a\x8d\nb\x8d\n\x8d", err=b"",
+    expect(r, rc=0, out=tail_model(f["CRLF"], 10), err=b"",
            what="tail CRLF split")
     r = g.run("tail", ["tail"], stdin=b"x\ry\x8dz\n")
-    expect(r, rc=0, out=b"x\x8dy\x8dz\n\x8d", err=b"", what="tail stdin")
+    expect(r, rc=0, out=tail_model(b"x\ry\x8dz\n", 10), err=b"",
+           what="tail stdin")
     r = g.run("tail", ["tail", "-n", "2"], stdin=b"p1\rp2\rp3\r",
               fdstat={0: 1})
-    expect(r, rc=0, out=b"p2\x8dp3\x8d", err=b"", what="tail pipe fd0")
+    expect(r, rc=0, out=tail_model(b"p1\rp2\rp3\r", 2), err=b"",
+           what="tail pipe fd0")
     r = g.run("tail", ["tail"], stdin=b"")
     expect(r, rc=0, out=b"", err=b"", what="tail empty stdin")
-    # LF-only is one payload line until EOF, then gets one synthesized CR
+    # LF-only is one line per LF; -n 1 keeps the final line
     r = g.run("tail", ["tail", "-n", "1"], stdin=b"l1\nl2\nl3\n")
-    expect(r, rc=0, out=b"l1\nl2\nl3\n\x8d", err=b"",
-           what="tail LF-only whole line")
+    expect(r, rc=0, out=tail_model(b"l1\nl2\nl3\n", 1), err=b"",
+           what="tail LF-only last line")
 
 
 @case("tail_bytes_and_caps", "tail")
 def tail_c(g: Guest) -> None:
     data = bytes((i % 251) + 1 for i in range(300))
-    f = {"F": data, "E": b"", "W": b"first\rsecond\r"}
+    f = {"F": data, "E": b"", "W": b"first\rsecond\r",
+         "T": b"x1\rx2\rx3\r"}
     r = g.run("tail", ["tail", "-c", "5", "F"], files=f)
     expect(r, rc=0, out=data[-5:], err=b"", what="tail -c 5")
     r = g.run("tail", ["tail", "-c", "0", "F"], files=f)
     expect(r, rc=0, out=b"", err=b"", what="tail -c 0")
     r = g.run("tail", ["tail", "-c", "255", "F"], files=f)
-    # A2-3162 fixed ring crosses $100 without duplicating/dropping entries:
-    # 300 bytes with -c 255 keeps the last 255 bytes in order.
-    expect(r, rc=0, out=tail_c_ring_output(data, 255), err=b"",
+    # A2-3093 sbase tail has no 8-bit ring overflow: keep the last 255 bytes.
+    expect(r, rc=0, out=data[-255:], err=b"",
            what="tail -c 255 max ring")
-    # Minimal A2-3162 repro: 257 bytes with -c 255 keeps data[2:257]
-    # (254 A's + B), with no wrap duplication or dropped final byte.
     r = g.run("tail", ["tail", "-c", "255", "F257"],
               files={"F257": b"A" * 256 + b"B"})
     expect(r, rc=0, out=b"A" * 254 + b"B", err=b"",
-           what="tail -c255 fixed ring minimal repro")
+           what="tail -c255 ring minimal repro")
     r = g.run("tail", ["tail", "-c", "1", "E"], files=f)
     expect(r, rc=0, out=b"", err=b"", what="tail -c empty")
     r = g.run("tail", ["tail", "-c", "256", "F"], files=f)
-    expect(r, rc=2, out=b"",
-           err=hbs("tail: -c count too large (max 255)") + b"\x8d",
-           what="tail -c 256")
+    expect(r, rc=0, out=data[-256:], err=b"", what="tail -c 256 accepted")
     r = g.run("tail", ["tail", "-c", "1000", "F"], files=f)
-    expect(r, rc=2, out=b"",
-           err=hbs("tail: -c count too large (max 255)") + b"\x8d",
-           what="tail -c 1000")
+    expect(r, rc=0, out=data, err=b"", what="tail -c 1000 accepted")
     r = g.run("tail", ["tail", "-c", "6"], stdin=b"ab\x00cd\r")
     expect(r, rc=0, out=b"ab\x00cd\r", err=b"", what="tail -c raw NUL")
-    r = g.run("tail", ["tail", "-c", "3", "-n", "1", "F"], files=f)
-    # sticky byte mode + shared accumulator: -c 3 then -n 1 => 3*10+1=31
-    expect(r, rc=0, out=data[-31:], err=b"", what="tail -c3 -n1 sticky")
+    r = g.run("tail", ["tail", "-c", "3", "-n", "1", "T"], files=f)
+    # last option wins: -n 1 selects line mode over -c 3
+    expect(r, rc=0, out=text_enc(b"x3\n"), err=b"", what="tail -c3 -n1")
     r = g.run("tail", ["tail", "-n", "2", "-c", "3", "F"], files=f)
-    # -n 2 then -c 3 => 2*10+3=23 bytes
-    expect(r, rc=0, out=data[-23:], err=b"", what="tail -n2 -c3 shared acc")
-    # 16-bit wrap: 65536 -> 0 lines accepted, 65537 -> 1 line accepted
-    r = g.run("tail", ["tail", "-n", "65536", "W"], files=f)
-    expect(r, rc=0, out=b"", err=b"", what="tail -n 65536 wrap")
-    r = g.run("tail", ["tail", "-n", "65537", "W"], files=f)
-    expect(r, rc=0, out=b"second\x8d", err=b"", what="tail -n 65537 wrap")
+    # last option wins: -c 3 selects raw byte mode over -n 2
+    expect(r, rc=0, out=data[-3:], err=b"", what="tail -n2 -c3")
+    r = g.run("tail", ["tail", "-n", "65535", "W"], files=f)
+    expect(r, rc=0, out=tail_model(f["W"], 65535), err=b"",
+           what="tail -n 65535 max")
+    for n, what in (("65536", "tail -n 65536"), ("65537", "tail -n 65537")):
+        r = g.run("tail", ["tail", "-n", n, "W"], files=f)
+        expect(r, rc=1, out=b"",
+               err=text_enc(("tail: strtonum %s: too large\n" % n).encode()),
+               what=what)
 
 
 @case("tail_line_ring_long_lines_and_nul", "tail")
 def tail_long(g: Guest) -> None:
+    # Historical case ID retained; shipped sbase tail has no 255-byte split,
+    # no 64-line cap, keeps >65535 rejected and preserves embedded NUL.
     lines70 = b"".join(b"%02d\r" % i for i in range(1, 71))
     f = {
         "L70": lines70,
@@ -1451,86 +1359,107 @@ def tail_long(g: Guest) -> None:
         "E": b"",
     }
     r = g.run("tail", ["tail", "L70"], files=f)
-    expect(r, rc=0, out=b"".join(b"%02d\x8d" % i for i in range(61, 71)),
-           err=b"", what="tail 70 default 10")
+    expect(r, rc=0, out=tail_model(lines70, 10), err=b"",
+           what="tail 70 default 10")
     r = g.run("tail", ["tail", "-n", "64", "L70"], files=f)
-    expect(r, rc=0, out=b"".join(b"%02d\x8d" % i for i in range(7, 71)),
-           err=b"", what="tail -n 64 max")
+    expect(r, rc=0, out=tail_model(lines70, 64), err=b"",
+           what="tail -n 64")
     r = g.run("tail", ["tail", "-n", "65", "L70"], files=f)
-    expect(r, rc=2, out=b"",
-           err=hbs("tail: -N too large (max 64)") + b"\x8d",
-           what="tail -n 65")
+    expect(r, rc=0, out=tail_model(lines70, 65), err=b"",
+           what="tail -n 65 accepted")
     r = g.run("tail", ["tail", "-n", "1000000", "L70"], files=f)
-    expect(r, rc=2, out=b"",
-           err=hbs("tail: -N too large (max 64)") + b"\x8d",
+    expect(r, rc=1, out=b"",
+           err=text_enc(b"tail: strtonum 1000000: too large\n"),
            what="tail -n huge")
     r = g.run("tail", ["tail", "-n", "2", "L300"], files=f)
-    expect(r, rc=0, out=b"A" * 255 + b"\x8d" + b"A" * 45 + b"\x8d",
-           err=b"", what="tail forced 255 split")
-    # 255 bytes then CR yields a 255-byte line plus an empty line
+    expect(r, rc=0, out=tail_model(f["L300"], 2), err=b"",
+           what="tail long line no forced split")
     r = g.run("tail", ["tail", "-n", "1", "L255"], files=f)
-    expect(r, rc=0, out=b"\x8d", err=b"", what="tail 255+CR empty line")
+    expect(r, rc=0, out=tail_model(f["L255"], 1), err=b"",
+           what="tail 255+CR single line")
     r = g.run("tail", ["tail", "-n", "2", "L255"], files=f)
-    expect(r, rc=0, out=b"B" * 255 + b"\x8d\x8d", err=b"",
-           what="tail 255+CR two lines")
+    expect(r, rc=0, out=tail_model(f["L255"], 2), err=b"",
+           what="tail 255+CR last two")
     r = g.run("tail", ["tail", "-n", "1", "NUL"], files=f)
-    expect(r, rc=0, out=b"ab\x8d", err=b"", what="tail line-mode NUL stop")
+    expect(r, rc=0, out=tail_model(f["NUL"], 1), err=b"",
+           what="tail line-mode NUL preserved")
     r = g.run("tail", ["tail", "-n", "1", "E"], files=f)
-    expect(r, rc=0, out=b"", err=b"", what="tail empty line ring")
+    expect(r, rc=0, out=b"", err=b"", what="tail empty file")
 
 
 @case("tail_options_errors_follow_and_io", "tail")
 def tail_opts(g: Guest) -> None:
     f = {"F": b"abcdefghij\r" * 4, "A": b"a1\r", "B": b"b1\r"}
-    usage = hbs("usage: tail [-f] [-n N | -N | -c N] [file]") + b"\x8d"
+    usage = text_enc(TAIL_USAGE + b"\n")
     for args, what in (
         (["-x", "F"], "unknown"),
-        (["--help"], "asm --help unsupported"),
+        (["--help"], "long --help unsupported"),
         (["-n"], "missing n arg"),
         (["-c"], "missing c arg"),
-        (["-n", "x", "F"], "non-digit"),
-        (["-n", "-1", "F"], "negative n"),
-        (["-c", "-1", "F"], "negative c"),
-        (["-c", "10x", "F"], "partial c"),
+        (["-m"], "missing m arg"),
     ):
         r = g.run("tail", ["tail"] + args, files=f)
-        expect(r, rc=2, out=b"", err=usage, what="tail usage " + what)
+        expect(r, rc=1, out=b"", err=usage, what="tail usage " + what)
+    for args, msg, what in (
+        (["-n", "x", "F"], b"tail: strtonum x: invalid\n", "non-digit"),
+        (["-c", "10x", "F"], b"tail: strtonum 10x: invalid\n",
+         "partial c"),
+        (["-n", "65536", "F"], b"tail: strtonum 65536: too large\n",
+         "n over max"),
+        (["-32768", "F"], b"tail: strtonum 32768: too large\n",
+         "bare over max"),
+    ):
+        r = g.run("tail", ["tail"] + args, files=f)
+        expect(r, rc=1, out=b"", err=text_enc(msg), what="tail strtonum " + what)
+    r = g.run("tail", ["tail", "-n", "-1", "F"], files=f)
+    expect(r, rc=0, out=text_enc(b"abcdefghij\n"), err=b"",
+           what="tail -n -1 abs")
+    r = g.run("tail", ["tail", "-c", "-1", "F"], files=f)
+    expect(r, rc=0, out=b"\r", err=b"", what="tail -c -1 abs")
+    want_ab = (text_enc(b"==> A <==\n") + text_enc(b"a1\n") + b"\x8d" +
+               text_enc(b"==> B <==\n") + text_enc(b"b1\n"))
     r = g.run("tail", ["tail", "A", "B"], files=f)
-    expect(r, rc=2, out=b"", err=usage, what="tail two operands")
+    expect(r, rc=0, out=want_ab, err=b"", what="tail multi-file headers")
     r = g.run("tail", ["tail", "MISS"], files=f)
     expect(r, rc=1, out=b"",
-           err=hbs("tail: cannot open MISS") + b"\x8d",
+           err=text_enc(b"tail: open MISS: No such file or directory\n"),
            what="tail missing file")
     r = g.run("tail", ["tail", "A"], files=f, open_errors={"A": 0x2B})
     expect(r, rc=1, out=b"",
-           err=hbs("tail: cannot open A") + b"\x8d", what="tail open-error")
+           err=text_enc(b"tail: open A: Permission denied\n"),
+           what="tail open-error")
     r = g.run("tail", ["tail", "A"], files=f, read_errors={"A": 0x45})
-    expect(r, rc=0, out=b"", err=b"", what="tail read-error as EOF")
+    expect(r, rc=1, out=b"",
+           err=text_enc(b"tail: read A: No such file or directory\n"),
+           what="tail read-error")
     r = g.run("tail", ["tail", "D"], files=f, dirs=["D"])
     expect(r, rc=1, out=b"",
-           err=hbs("tail: cannot open D") + b"\x8d", what="tail dir missing")
+           err=text_enc(b"tail: D: Is a directory\n"), what="tail dir")
     r = g.run("tail", ["tail", "-f"], stdin=b"x\ry\r")
-    expect(r, rc=0, out=b"x\x8dy\x8d", err=b"", what="tail -f stdin ignored")
-    r = g.run("tail", ["tail", "-f", "A"], files=f)
-    expect(r, rc=1, out=b"a1\x8d",
-           err=hbs("tail: -f: no timer (needs a mouse card or Mockingboard)") +
-           b"\x8d", what="tail -f no timer")
+    expect(r, rc=0, out=text_enc(b"x\ny\n"), err=b"",
+           what="tail -f stdin ignored")
+    r = g.run("tail", ["tail", "-f", "A", "B"], files=f)
+    expect(r, rc=1, out=b"", err=usage, what="tail -f multi usage")
     r = g.run("tail", ["tail", "-f", "MISS"], files=f)
     expect(r, rc=1, out=b"",
-           err=hbs("tail: cannot open MISS") + b"\x8d",
+           err=text_enc(b"tail: open MISS: No such file or directory\n"),
            what="tail -f missing")
-    # '--' ends options; options after operand are operands (2 => usage)
+    # '--' ends options; options after operand are filenames
     r = g.run("tail", ["tail", "--", "A"], files=f)
-    expect(r, rc=0, out=b"a1\x8d", err=b"", what="tail -- A")
+    expect(r, rc=0, out=text_enc(b"a1\n"), err=b"", what="tail -- A")
     r = g.run("tail", ["tail", "A", "-n"], files=f)
-    expect(r, rc=2, out=b"", err=usage, what="tail trailing -n operand")
-    # chunked read with line ring
+    expect(r, rc=1,
+           out=text_enc(b"==> A <==\na1\n"),
+           err=text_enc(b"tail: open -n: No such file or directory\n"),
+           what="tail trailing -n operand")
+    # chunked read with line buffer
     r = g.run("tail", ["tail", "-n", "3", "F"], files=f, read_chunk={3: 7})
-    expect(r, rc=0, out=b"abcdefghij\x8d" * 3, err=b"",
+    expect(r, rc=0, out=text_enc(b"abcdefghij\n" * 3), err=b"",
            what="tail chunked file")
     r = g.run("tail", ["tail", "-n", "2"], stdin=b"ab\rcd\r",
               read_chunk={0: 1})
-    expect(r, rc=0, out=b"ab\x8dcd\x8d", err=b"", what="tail chunked stdin")
+    expect(r, rc=0, out=text_enc(b"ab\ncd\n"), err=b"",
+           what="tail chunked stdin")
 
 
 # ---- nl -------------------------------------------------------------------
@@ -2168,8 +2097,8 @@ def cardless_check() -> int:
         ck(need in wtxt, "sbase wc patch marker %r" % need)
     btxt = (ROOT / "scripts" / "build-direct-workstation-image.sh").read_text(
         errors="replace")
-    ck('SBASE_PORTS="wc cut paste"' in btxt,
-       "workstation image stages sbase wc/cut/paste")
+    ck('SBASE_PORTS="wc cut paste tail"' in btxt,
+       "workstation image stages sbase wc/cut/paste/tail")
     rwpath = ROOT / "sdk" / "maux" / "llvm-mos" / "rw.c"
     rwtxt = rwpath.read_text(errors="replace") if rwpath.is_file() else ""
     ck("0x0D : c) | 0x80" in rwtxt, "rw.c text-encoding marker")
