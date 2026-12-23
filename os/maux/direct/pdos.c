@@ -1456,6 +1456,10 @@ static uint8_t do_mntlst(void)
 
 void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn)
 {
+    /* A2-3139: Bank 59 .bss is not loaded or cleared by a2boot.  A dirty
+     * clk_base top byte would read as a set clock and stamp directories
+     * with garbage mtimes (visible now that / lists the real VFS root). */
+    clk_base = 0;
     pd.fs.read_blk512 = rfn;
     pd.fs.write_blk512 = wfn;
     pd.fs.ctx = 0;
