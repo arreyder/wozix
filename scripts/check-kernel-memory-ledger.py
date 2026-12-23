@@ -44,6 +44,9 @@ KERNEL_ZP_START = 0xD0
 KERNEL_ZP_END = 0x100
 PAGE1_VFS_BASE = 0x0140
 PAGE1_VFS_END = 0x0180
+PAGE1_VECTOR_BYTES = 8
+COPYIN_SOCKET_OFFSET = 0xC0
+COPYIN_SOCKET_BYTES = 0x100 - COPYIN_SOCKET_OFFSET
 BOUNCE_START = 0x0800
 BOUNCE_END = 0x0A00
 VRES_START = 0x1000
@@ -188,6 +191,101 @@ def ceil256(n):
 
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _prodos_block(data, n):
+    if n < 0 or (n + 1) * 512 > len(data):
+        raise ValueError('block %d out of range' % n)
+    return data[n * 512:(n + 1) * 512]
+
+
+def _prodos_visit(data, key, fn):
+    blk = key
+    seen = set()
+    first = True
+    ent_len = per_block = 0
+    while blk:
+        if blk in seen:
+            raise ValueError('directory block loop at %d' % blk)
+        seen.add(blk)
+        b = _prodos_block(data, blk)
+        if first:
+            ent_len = b[4 + 0x1f]
+            per_block = b[4 + 0x20]
+            if ent_len < 0x27 or per_block == 0 or 4 + ent_len * per_block > 512:
+                raise ValueError('implausible directory header in block %d' % blk)
+        for i in range(per_block):
+            e = b[4 + i * ent_len:4 + (i + 1) * ent_len]
+            fn(e, first and i == 0)
+        first = False
+        blk = struct.unpack_from('<H', b, 2)[0]
+
+
+def prodos_read_file(data, path):
+    """Extract one plain file's data fork from a ProDOS block image."""
+    want = path.upper()
+    found = []
+
+    def walk(key, prefix, depth):
+        if depth > 16:
+            raise ValueError('directory nesting too deep')
+        subs = []
+
+        def cb(e, hdr):
+            st = e[0] >> 4
+            if hdr or st == 0:
+                return
+            n = e[0] & 0x0F
+            name = e[1:1 + n].decode('latin1')
+            full = prefix + '/' + name
+            if full.upper() == want:
+                eof = e[0x15] | e[0x16] << 8 | e[0x17] << 16
+                found.append((st, struct.unpack_from('<H', e, 0x11)[0], eof))
+            if st == 0x0D:
+                subs.append((struct.unpack_from('<H', e, 0x11)[0], full))
+
+        _prodos_visit(data, key, cb)
+        for kb, full in subs:
+            walk(kb, full, depth + 1)
+
+    if len(data) < 3 * 512 or (_prodos_block(data, 2)[4] >> 4) != 0x0F:
+        raise ValueError('not a ProDOS volume image')
+    walk(2, '', 0)
+    if len(found) != 1:
+        raise ValueError('expected one %s, found %d' % (path, len(found)))
+    st, key, eof = found[0]
+    if eof > len(data):
+        raise ValueError('%s: implausible EOF %d' % (path, eof))
+    out = bytearray()
+
+    def leaf(blk):
+        if blk == 0:
+            out.extend(b'\0' * 512)
+        else:
+            out.extend(_prodos_block(data, blk))
+
+    def index(blk, each):
+        if blk == 0:
+            for _ in range(256):
+                each(0)
+            return
+        b = _prodos_block(data, blk)
+        for i in range(256):
+            if len(out) >= eof:
+                break
+            each(b[i] | (b[256 + i] << 8))
+
+    if st == 1:
+        leaf(key)
+    elif st == 2:
+        index(key, leaf)
+    elif st == 3:
+        index(key, lambda sub: None if len(out) >= eof else index(sub, leaf))
+    else:
+        raise ValueError('%s: storage type %d is not a plain file' % (path, st))
+    if len(out) < eof:
+        raise ValueError('%s: %d bytes readable, EOF is %d' % (path, len(out), eof))
+    return bytes(out[:eof])
 
 
 def last_nonzero_offset(data):
@@ -461,6 +559,14 @@ def parse_lld_map(text, label):
     return secs
 
 
+def map_stack_top(text, label, problems):
+    m = MAP_STACK_RE.search(text)
+    if not m:
+        problems.append('%s: missing __stack symbol' % label)
+        return None
+    return int(m.group(1), 0)
+
+
 def sum_gaps(ordered_sections):
     """Internal alignment gaps between ascending sections; returns (gaps, min, max)."""
     ordered = sorted(ordered_sections, key=lambda s: s['addr'])
@@ -544,10 +650,10 @@ def parse_a2k1(data, problems):
 def emit_runtime_refs(sized_rows):
     refs = set()
     for r in sized_rows:
-        text = (r.oper or '') + ' ' + (r.comment or '')
-        for m in re.finditer(r'\$([0-9A-Fa-f]{4})\b', text):
+        oper = r.oper or ''
+        for m in re.finditer(r'\$([0-9A-Fa-f]{4})\b', oper):
             refs.add(int(m.group(1), 16))
-        if 'IPCELL_RW' in text:
+        if 'IPCELL_RW' in oper:
             refs.add('IPCELL_RW')
     return refs
 
@@ -699,7 +805,6 @@ def build_direct_profile(root):
     p1code = blobs['build/direct/obj/p1code.bin']
     a2k = parse_a2k1(blobs['build/direct/obj/maux.a2k'], problems)
 
-    kseg_window = segs['kseg']['payload'] + (syms['COPYIN_LC'] - segs['kseg']['end'])
     kseg_window = syms['COPYIN_LC'] - syms['KSEG_ORG']
     lseg2_window = syms['KSEG_ORG'] - syms['LSEG2_ORG']
     lseg_window = LSEG_WINDOW
@@ -826,8 +931,8 @@ def build_direct_profile(root):
         problems.append('direct: copyin.lc size %d out of range' % len(copyin_lc))
     if len(bulkio_lc) != 255:
         problems.append('direct: bulkio.lc is %d B, expected 255' % len(bulkio_lc))
-    if len(p1code) != 56:
-        problems.append('direct: p1code.bin is %d B, expected 56' % len(p1code))
+    if not p1code:
+        problems.append('direct: p1code.bin is empty')
 
     # Drivers.
     driver_list = []
@@ -905,6 +1010,17 @@ def build_direct_profile(root):
     b59_zp_res = b59_zp['size']
     b59_zp_window = KERNEL_ZP_START - b59_zp['addr']
     b59_zp_headroom = b59_zp_window - b59_zp_res
+    b59_stack_start = b59_fixed_end
+    b59_stack_top = map_stack_top(
+        blobs['build/direct/obj/b59.map'].decode('ascii', 'replace'),
+        'b59.map', problems)
+    if b59_stack_top is None:
+        b59_stack_top = b59_stack_start
+    b59_stack_window = b59_stack_top - b59_stack_start
+    if b59_stack_window <= 0:
+        problems.append('b59.map: __stack $%04X is not above the fixed ABI page end $%04X'
+                        % (b59_stack_top, b59_stack_start))
+        b59_stack_window = 0
 
     # b58 map / binary / page pool.
     b58map = parse_lld_map(blobs['build/direct/obj/b58.map'].decode('ascii', 'replace'),
@@ -938,10 +1054,17 @@ def build_direct_profile(root):
         arena_top = 0xBC00
     else:
         arena_top = int(mtop.group(1), 16) << 8
-    mstack = MAP_STACK_RE.search(blobs['build/direct/obj/b58.map'].decode('ascii', 'replace'))
-    stack_top = int(mstack.group(1), 0) if mstack else 0xC000
-    stack_start = arena_top
-    stack_window = stack_top - stack_start
+    b58_stack_start = arena_top
+    b58_stack_top = map_stack_top(
+        blobs['build/direct/obj/b58.map'].decode('ascii', 'replace'),
+        'b58.map', problems)
+    if b58_stack_top is None:
+        b58_stack_top = b58_stack_start
+    b58_stack_window = b58_stack_top - b58_stack_start
+    if b58_stack_window <= 0:
+        problems.append('b58.map: __stack $%04X is not above the tmpfs page pool top $%04X'
+                        % (b58_stack_top, b58_stack_start))
+        b58_stack_window = 0
     arena_bytes = arena_top - arena_start
     b58_pad = arena_start - b58_end
     b58_headroom = arena_bytes
@@ -964,7 +1087,7 @@ def build_direct_profile(root):
     b1_headroom = b1_window - b1_resident
 
     # p1code runtime page + VFS reservation facts.
-    p1_total = 8 + len(p1code)
+    p1_total = PAGE1_VECTOR_BYTES + len(p1code)
     if p1_total != syms['P1_VFS_END'] - syms['P1_VFS_BASE']:
         problems.append('direct: page-1 template %d B != reserved window %d B'
                         % (p1_total, syms['P1_VFS_END'] - syms['P1_VFS_BASE']))
@@ -999,6 +1122,11 @@ def build_direct_profile(root):
     ipcell_rw = syms.get('IPCELL_RW')
     direct_tail_protected = (ipcell_rw == kseg_tail and (ipcell_rw in refs or kseg_tail in refs))
     # CSEG is not staged; any refs inside it do not occupy KSEG tail.
+    spboot = dmap['SPBOOT']
+    init_start = dmap['IHDR']['start']
+    init_window_end = init_start + init_window
+    init_end_incl = init_start + init_resident - 1
+    kseg_stage_end_incl = kseg_stage_addr + len(kseg_file) - 1
 
     # Build regions in a stable order.
     regions = []
@@ -1016,7 +1144,7 @@ def build_direct_profile(root):
                            'pads': segs['flat']['pads']},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=flat_headroom, floor_bytes=512,
-        note='flat resident is code+data+storage; the 193 B ffpage pad is fixed alignment, not free; headroom %d B below PT_HOLD $%04X (floor 512)' % (flat_headroom, syms['PT_HOLD']),
+        note='flat resident is code+data+storage; the %d B internal listing pad is fixed alignment, not free; headroom %d B below PT_HOLD $%04X (floor %d)' % (segs['flat']['internal_pad'], flat_headroom, syms['PT_HOLD'], 512),
         extra={'artifact': 'build/direct/maux/build/MAUXPLAY.SYSTEM'}))
 
     cseg_payload = segs['cseg']['payload']
@@ -1030,7 +1158,7 @@ def build_direct_profile(root):
         padding_bytes=0, padding_breakdown={},
         runtime_reserved_bytes=0, reclaimable_bytes=len(cseg_file),
         protected_headroom_bytes=0, floor_bytes=0,
-        note='hosted-only cutover artifact assembled by shared manifest/split_kseg; NOT staged in maux.a2k; 768 B linked code+data (code %d, data %d) is reclaimable from the direct link artifact, 0 B resident RAM; the $E000-$E2FF range is direct COPYIN_LC/bulkio/driver arena' % (cseg_break['code'], cseg_break['data']),
+        note='hosted-only cutover artifact assembled by shared manifest/split_kseg; NOT staged in maux.a2k; %d B CSEG file (listing payload %d B: code %d, data %d) is reclaimable from the direct link artifact, 0 B resident RAM; the $%04X-$%04X range is direct COPYIN_LC/bulkio/driver arena' % (len(cseg_file), cseg_payload, cseg_break['code'], cseg_break['data'], syms['CSEG_ORG'], syms['CSEG_ORG'] + len(cseg_file) - 1),
         extra={'linked_bytes': len(cseg_file), 'linked_breakdown': cseg_break,
                'staged': False, 'reclaimable_scope': 'link_artifact'}))
 
@@ -1046,7 +1174,7 @@ def build_direct_profile(root):
         padding_breakdown={'internal_listing_pad': segs['kseg']['internal_pad']},
         runtime_reserved_bytes=kseg_runtime, reclaimable_bytes=0,
         protected_headroom_bytes=kseg_headroom, floor_bytes=1,
-        note='LC bank 2 fixed 12-page window; file padded to $D400-$DFFF; direct cutover/bye code omitted; headroom %d B (floor 1)' % kseg_headroom,
+        note='LC bank 2 fixed %d-page window $%04X-$%04X; file padded to the window; direct cutover/bye code omitted; headroom %d B (floor %d)' % (kseg_window // 256, syms['KSEG_ORG'], syms['COPYIN_LC'] - 1, kseg_headroom, 1),
         extra={'artifact': 'build/direct/maux/build/MAUXPLAY_KSEG'}))
 
     lseg_payload = segs['lseg']['payload']
@@ -1060,7 +1188,7 @@ def build_direct_profile(root):
         padding_breakdown={'internal_listing_pad': segs['lseg']['internal_pad']},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=lseg_headroom, floor_bytes=67,
-        note='main low RAM $1300-$1AFF; file padded to 2048 so LSEG2 stages at $%04X; headroom %d B (floor 67)' % (lseg2_stage, lseg_headroom),
+        note='main low RAM $%04X-$%04X; file padded to %d so LSEG2 stages at $%04X; headroom %d B (floor %d)' % (syms['LSEG_ORG'], syms['LSEG_ORG'] + lseg_window - 1, lseg_window, lseg2_stage, lseg_headroom, 67),
         extra={'artifact': 'build/direct/maux/build/MAUXPLAY_LSEG'}))
 
     l2_payload = segs['lseg2']['payload']
@@ -1074,33 +1202,39 @@ def build_direct_profile(root):
         padding_breakdown={'internal_listing_pad': segs['lseg2']['internal_pad']},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=l2_headroom, floor_bytes=249,
-        note='LC bank 2 low window $D000-$D3FF; staged from main $%04X (merged A2K1 record $%04X+%d) then copied by __init; headroom %d B (floor 249)' % (lseg2_stage, syms['LSEG_ORG'], len(lseg_file) + len(lseg2_file), l2_headroom),
+        note='LC bank 2 low window $%04X-$%04X; staged from main $%04X (merged A2K1 record $%04X+%d) then copied by __init; headroom %d B (floor %d)' % (syms['LSEG2_ORG'], syms['KSEG_ORG'] - 1, lseg2_stage, syms['LSEG_ORG'], len(lseg_file) + len(lseg2_file), l2_headroom, 249),
         extra={'artifact': 'build/direct/maux/build/MAUXPLAY_LSEG2',
                'stage_start': lseg2_stage}))
 
-    copyin_tail = 0x0100 - len(copyin_lc)
-    copyin_socket = 0x40
-    copyin_pad = 0x03
+    copyin_pad = COPYIN_SOCKET_OFFSET - len(copyin_lc)
+    copyin_socket_start = syms['COPYIN_LC'] + COPYIN_SOCKET_OFFSET
     regions.append(region(
         'COPYIN_LC', start=syms['COPYIN_LC'], end=syms['COPYIN_LC'] + 0x100,
         window_start=syms['COPYIN_LC'], window_end=syms['COPYIN_LC'] + 0x100,
         resident_bytes=len(copyin_lc),
         resident_breakdown={'code': len(copyin_lc), 'data': 0, 'storage': 0},
-        padding_bytes=3, padding_breakdown={'tail_zero_to_page': 3},
-        runtime_reserved_bytes=64, reclaimable_bytes=0,
+        padding_bytes=copyin_pad,
+        padding_breakdown={'tail_zero_to_page': copyin_pad},
+        runtime_reserved_bytes=COPYIN_SOCKET_BYTES, reclaimable_bytes=0,
         protected_headroom_bytes=0, floor_bytes=0,
-        note='LC common $E000-$E0FF; %d B code, 3 B tail zero, $E0C0-$E0FF (64 B) socket-ABI page kept clear; staged at $0A00; headroom 0' % len(copyin_lc),
+        note='LC common $%04X-$%04X; %d B code, %d B tail zero, $%04X-$%04X (%d B) socket-ABI page kept clear; staged at $%04X; headroom 0' % (
+            syms['COPYIN_LC'], syms['COPYIN_LC'] + 0xFF, len(copyin_lc),
+            copyin_pad, copyin_socket_start, syms['COPYIN_LC'] + 0xFF,
+            COPYIN_SOCKET_BYTES, syms['LSEG_ORG'] + lseg_window),
         extra={'artifact': 'build/direct/obj/copyin.lc',
-               'socket_abi_bytes': 64}))
+               'socket_abi_bytes': COPYIN_SOCKET_BYTES}))
+    bulkio_pad = 0x100 - len(bulkio_lc)
     regions.append(region(
         'COPYIN bulk I/O', start=0xE100, end=0xE200,
         window_start=0xE100, window_end=0xE200,
         resident_bytes=len(bulkio_lc),
         resident_breakdown={'code': len(bulkio_lc), 'data': 0, 'storage': 0},
-        padding_bytes=1, padding_breakdown={'slot_byte_to_page': 1},
+        padding_bytes=bulkio_pad,
+        padding_breakdown={'slot_byte_to_page': bulkio_pad},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=0, floor_bytes=0,
-        note='LC common second staged page $E100-$E1FF (bulk copy/IRQ entry); 255 B linked, 1 B page-tail fill; headroom 0',
+        note='LC common second staged page $%04X-$%04X (bulk copy/IRQ entry); %d B linked, %d B page-tail fill; headroom 0' % (
+            0xE100, 0xE1FF, len(bulkio_lc), bulkio_pad),
         extra={'artifact': 'build/direct/obj/bulkio.lc'}))
 
     drv_arena_start, drv_arena_end = 0xE200, 0xFF00
@@ -1116,9 +1250,9 @@ def build_direct_profile(root):
         padding_breakdown={'page_slot_rounding': driver_pad},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=driver_headroom, floor_bytes=0,
-        note='resident drivers: %s; dnext=$%04X; %d B page-slot padding; %d B free to $FF00; nonresident RTC driver(s) transient/init-only: %s' % (
+        note='resident drivers: %s; dnext=$%04X; %d B page-slot padding; %d B free to $%04X; nonresident driver(s) transient/init-only: %s' % (
             ', '.join('%s %d B @$%04X' % (d['name'], d['size'], d['load']) for d in resident_drivers),
-            dnext, driver_pad, driver_headroom,
+            dnext, driver_pad, driver_headroom, drv_arena_end,
             ', '.join('%s %d B @$%04X' % (d['name'], d['size'], d['load']) for d in driver_list if not d['resident']) or 'none'),
         extra={'dnext': dnext, 'drv_top': 0xFF00,
                'drivers': driver_list}))
@@ -1131,7 +1265,7 @@ def build_direct_profile(root):
         padding_bytes=0, padding_breakdown={},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=b59_zp_headroom, floor_bytes=0,
-        note='b59.ld declares ZP $A0-$FE (95 B); .zp.bss uses $A0-$%02X (%d B); kernel high ZP $D0-$FF is protected, leaving %d B below $D0' % (b59_zp['addr'] + b59_zp_res - 1, b59_zp_res, b59_zp_headroom))
+        note='b59.map .zp.bss uses $%02X-$%02X (%d B); kernel high ZP $%02X-$FF is protected, leaving %d B below $%02X' % (b59_zp['addr'], b59_zp['addr'] + b59_zp_res - 1, b59_zp_res, KERNEL_ZP_START, b59_zp_headroom, KERNEL_ZP_START))
     b59_fixed_res = sum(s['size'] for s in b59_fixed)
     b59_fixed_entry = region(
         'Bank 59 fixed ABI page', start=b59_fixed_start, end=b59_fixed_end,
@@ -1141,17 +1275,21 @@ def build_direct_profile(root):
         padding_bytes=0, padding_breakdown={},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=0, floor_bytes=0,
-        note='fixed page $BBD0-$BBFF: zpsave 32 B @$BBD0, mailbox 16 B @$BBF0; ABI pinned, headroom 0')
+        note='fixed page $%04X-$%04X: %s; ABI pinned, headroom 0' % (
+            b59_fixed_start, b59_fixed_end - 1,
+            ', '.join('%s %d B @$%04X' % (s['name'], s['size'], s['addr'])
+                      for s in sorted(b59_fixed, key=lambda s: s['addr']))))
     b59_stack = region(
-        'Bank 59 soft stack', start=stack_start, end=stack_top,
-        window_start=stack_start, window_end=stack_top,
-        window_bytes=1024, resident_bytes=0,
+        'Bank 59 soft stack', start=b59_stack_start, end=b59_stack_top,
+        window_start=b59_stack_start, window_end=b59_stack_top,
+        window_bytes=b59_stack_window, resident_bytes=0,
         resident_breakdown=empty_breakdown(),
         padding_bytes=0, padding_breakdown={},
-        runtime_reserved_bytes=1024, reclaimable_bytes=0,
+        runtime_reserved_bytes=b59_stack_window, reclaimable_bytes=0,
         protected_headroom_bytes=0, floor_bytes=0,
-        note='fixed 1 KiB C software stack $BC00-$BFFF; call-graph gate limit 800 B (scripts/check-b59-stack.py); dynamic, not persistent code/data',
-        extra={'stack_bytes': 1024, 'gate_limit_bytes': 800})
+        note='fixed %d B C software stack $%04X-$%04X ($__stack=$%04X); call-graph gate limit 800 B (scripts/check-b59-stack.py); dynamic, not persistent code/data' % (
+            b59_stack_window, b59_stack_start, b59_stack_top - 1, b59_stack_top),
+        extra={'stack_bytes': b59_stack_window, 'gate_limit_bytes': 800})
     regions.append(region(
         'Bank 59 b59.bin', start=0x0200, end=b59_end,
         window_start=0x0200, window_end=b59_window_end,
@@ -1160,9 +1298,10 @@ def build_direct_profile(root):
         padding_breakdown={'internal_alignment_gap': b59_padding},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=b59_headroom, floor_bytes=16,
-        note='VFS aux bank N-1; file is %d B loadable through .data ($0200-$%04X); BSS/.noinit zero-filled in bank bring resident to %d B ($0200-$%04X); %d B gap below fixed page $%04X (floor 16); stack %d B separate' % (
-            len(b59bin), b59_load_end, b59_resident, b59_end,
-            b59_headroom, b59_window_end, stack_window),
+        note='VFS aux bank N-1; file is %d B loadable through .data ($0200-$%04X); BSS/.noinit zero-filled in bank bring resident to %d B ($0200-$%04X); %d B gap below fixed page $%04X (floor %d); stack %d B separate' % (
+            len(b59bin), (b59_load_end - 1) if b59_load_end else 0,
+            b59_resident, b59_end - 1, b59_headroom, b59_window_end, 16,
+            b59_stack_window),
         extra={'artifact': 'build/direct/obj/b59.bin',
                'loadable_file_bytes': len(b59bin),
                'loadable_end': b59_load_end,
@@ -1171,14 +1310,15 @@ def build_direct_profile(root):
                'details': [b59_zp_entry, b59_fixed_entry, b59_stack]}))
 
     b58_stack = region(
-        'Bank 58 soft stack', start=stack_start, end=stack_top,
-        window_start=stack_start, window_end=stack_top,
-        window_bytes=stack_window, resident_bytes=0,
+        'Bank 58 soft stack', start=b58_stack_start, end=b58_stack_top,
+        window_start=b58_stack_start, window_end=b58_stack_top,
+        window_bytes=b58_stack_window, resident_bytes=0,
         resident_breakdown=empty_breakdown(),
         padding_bytes=0, padding_breakdown={},
-        runtime_reserved_bytes=stack_window, reclaimable_bytes=0,
+        runtime_reserved_bytes=b58_stack_window, reclaimable_bytes=0,
         protected_headroom_bytes=0, floor_bytes=0,
-        note='fixed 1 KiB C software stack $BC00-$BFFF ($__stack=$%04X); dynamic' % stack_top)
+        note='fixed %d B C software stack $%04X-$%04X ($__stack=$%04X); dynamic' % (
+            b58_stack_window, b58_stack_start, b58_stack_top - 1, b58_stack_top))
     regions.append(region(
         'Bank 58 tmpfs', start=0x0200, end=arena_start,
         window_start=0x0200, window_end=arena_top,
@@ -1187,9 +1327,9 @@ def build_direct_profile(root):
         padding_breakdown={'page_alignment_slot': b58_pad},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=b58_headroom, floor_bytes=0,
-        note='tmpfs backend aux bank N-3; image %d B through .noinit ($0200-$%04X); __file_pages aligns to $%04X (12 B align pad); %d B page pool ($%04X-$%04X, %d x 256 B pages); stack %d B separate' % (
-            len(b58bin), b58_end, arena_start, arena_bytes,
-            arena_start, arena_top - 1, arena_bytes // 256, stack_window),
+        note='tmpfs backend aux bank N-3; image %d B through .noinit ($0200-$%04X); __file_pages aligns to $%04X (%d B align pad); %d B page pool ($%04X-$%04X, %d x 256 B pages); stack %d B separate' % (
+            len(b58bin), b58_end - 1, arena_start, b58_pad, arena_bytes,
+            arena_start, arena_top - 1, arena_bytes // 256, b58_stack_window),
         extra={'artifact': 'build/direct/obj/b58.bin',
                'image_end': b58_end,
                'page_pool_start': arena_start,
@@ -1218,18 +1358,21 @@ def build_direct_profile(root):
 
     init_last_nz = last_nonzero_offset(init_file)
     regions.append(region(
-        'direct.init', start=0xA800, end=0xA800 + init_resident,
-        window_start=0xA800, window_end=0xB400,
+        'direct.init', start=init_start, end=init_start + init_resident,
+        window_start=init_start, window_end=init_window_end,
         resident_bytes=init_resident, resident_breakdown=init_break,
         padding_bytes=0, padding_breakdown={},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=init_window - init_resident, floor_bytes=3,
-        note='run-once __init $A800-$B3FF: IHDR %d + ICODE %d + VFSBOOT %d + IDATA %d = %d B; %d B free to $B400 (floor 3); region becomes kernel io_buffer pool after boot; IBSS %d B @$B400-$%04X and IBUF %d B @$B800-$%04X are transient boot BSS/driver-loader buffers overlapping KSEG staging $B400-$BFFF; file last nonzero byte $%04X; zero bytes inside IDATA through $%04X are allocated resident storage (p_gfi .res 15), not padding/headroom' % (
+        note='run-once __init $%04X-$%04X: IHDR %d + ICODE %d + VFSBOOT %d + IDATA %d = %d B; %d B free to $%04X (floor %d); region becomes kernel io_buffer pool after boot; IBSS %d B @$%04X-$%04X and IBUF %d B @$%04X-$%04X are transient boot BSS/driver-loader buffers overlapping KSEG staging $%04X-$%04X; file last nonzero byte $%04X; zero bytes inside IDATA through $%04X are allocated resident storage (p_gfi .res 15), not padding/headroom' % (
+            init_start, init_window_end - 1,
             dmap['IHDR']['size'], dmap['ICODE']['size'], dmap['VFSBOOT']['size'],
             dmap['IDATA']['size'], init_resident, init_window - init_resident,
-            dmap['IBSS']['size'], dmap['IBSS']['end'] - 1,
-            dmap['IBUF']['size'], dmap['IBUF']['end'] - 1,
-            0xA800 + init_last_nz, 0xA800 + init_resident - 1),
+            init_window_end, 3,
+            dmap['IBSS']['size'], dmap['IBSS']['start'], dmap['IBSS']['end'] - 1,
+            dmap['IBUF']['size'], dmap['IBUF']['start'], dmap['IBUF']['end'] - 1,
+            kseg_stage_addr, kseg_stage_end_incl,
+            init_start + init_last_nz, init_end_incl),
         extra={'artifact': 'build/direct/obj/direct.init',
                'map': 'build/direct/obj/direct.map',
                'ibss_bytes': dmap['IBSS']['size'],
@@ -1255,19 +1398,26 @@ def build_direct_profile(root):
         'Page-1 VFS window $0140-$017F', start=PAGE1_VFS_BASE, end=PAGE1_VFS_END,
         window_start=PAGE1_VFS_BASE, window_end=PAGE1_VFS_END,
         resident_bytes=p1_total,
-        resident_breakdown={'code': len(p1code), 'data': 8, 'storage': 0},
+        resident_breakdown={'code': len(p1code), 'data': PAGE1_VECTOR_BYTES, 'storage': 0},
         padding_bytes=0, padding_breakdown={},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=0, floor_bytes=0,
-        note='8 B vector table $0140-$0147 + 56 B page-1 template $0148-$017F (copied from Bank-59 .bank59_p1tpl); full 64 B window, stack floor $0180')
+        note='%d B vector table $%04X-$%04X + %d B page-1 template $%04X-$%04X (copied from Bank-59 .bank59_p1tpl; direct patched vfsp1.inc counts template code P1_CODE_LEN=%d plus vector table separately); full %d B window, stack floor $%04X' % (
+            PAGE1_VECTOR_BYTES, PAGE1_VFS_BASE,
+            PAGE1_VFS_BASE + PAGE1_VECTOR_BYTES - 1,
+            len(p1code), PAGE1_VFS_BASE + PAGE1_VECTOR_BYTES,
+            PAGE1_VFS_BASE + PAGE1_VECTOR_BYTES + len(p1code) - 1,
+            len(p1code), PAGE1_VFS_END - PAGE1_VFS_BASE, PAGE1_VFS_END))
+    bounce_len = BOUNCE_END - BOUNCE_START
     bounce = region(
         'VFS bounce/boot window $0800-$09FF', start=BOUNCE_START, end=BOUNCE_END,
         window_start=BOUNCE_START, window_end=BOUNCE_END,
         resident_bytes=0, resident_breakdown=empty_breakdown(),
         padding_bytes=0, padding_breakdown={},
-        runtime_reserved_bytes=512, reclaimable_bytes=0,
+        runtime_reserved_bytes=bounce_len, reclaimable_bytes=0,
         protected_headroom_bytes=0, floor_bytes=0,
-        note='512 B Main SmartPort bounce buffer (SP_BOUNCE $0800); transient block data, no persistent code/data; direct kernel makes 0 references to the reservation')
+        note='%d B Main SmartPort bounce buffer (SP_BOUNCE $%04X); transient block data, no persistent code/data' % (
+            bounce_len, BOUNCE_START))
     vres = region(
         'VFS resident glue VRES $1000-$12FF', start=VRES_START,
         end=VRES_START + res_resident,
@@ -1276,25 +1426,29 @@ def build_direct_profile(root):
         padding_bytes=0, padding_breakdown={},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=res_window - res_resident, floor_bytes=0,
-        note='same resident glue artifact as direct.res; 768 B window, %d B free' % (res_window - res_resident))
-    vfs_window = (PAGE1_VFS_END - PAGE1_VFS_BASE) + (BOUNCE_END - BOUNCE_START) + (VRES_END - VRES_START)
+        note='same resident glue artifact as direct.res; %d B window, %d B free' % (
+            res_window, res_window - res_resident))
+    vfs_window = (PAGE1_VFS_END - PAGE1_VFS_BASE) + bounce_len + (VRES_END - VRES_START)
     vfs_resident = p1_total + 0 + res_resident
-    vfs_runtime = 512
+    vfs_runtime = bounce_len
     vfs_headroom = (res_window - res_resident)
     regions.append(region(
         'VFS Main-RAM reservations', start=PAGE1_VFS_BASE, end=VRES_END,
         window_start=PAGE1_VFS_BASE, window_end=VRES_END,
         window_bytes=vfs_window, resident_bytes=vfs_resident,
         resident_breakdown={'code': len(p1code) + res_break['code'],
-                            'data': 8 + res_break['data'], 'storage': 0},
+                            'data': PAGE1_VECTOR_BYTES + res_break['data'], 'storage': 0},
         padding_bytes=0, padding_breakdown={},
         runtime_reserved_bytes=vfs_runtime, reclaimable_bytes=0,
         protected_headroom_bytes=vfs_headroom, floor_bytes=0,
-        note='aggregate of the three Main-RAM VFS reservations: page-1 $0140-$017F, bounce $0800-$09FF, VRES $1000-$12FF; 0 kernel references per check-kernel-budget; not additive across address windows',
+        note='aggregate of the three Main-RAM VFS reservations: page-1 $%04X-$%04X, bounce $%04X-$%04X, VRES $%04X-$%04X; not additive across address windows' % (
+            PAGE1_VFS_BASE, PAGE1_VFS_END - 1, BOUNCE_START, BOUNCE_END - 1,
+            VRES_START, VRES_END - 1),
         extra={'details': [page1, bounce, vres]}))
 
     profile = collections.OrderedDict()
     profile['name'] = 'Direct-Boot Wozix'
+    profile['variant'] = 'direct-minix --tmpfs card'
     profile['build_root'] = 'build/direct'
     profile['artifacts'] = artifacts
     profile['regions'] = regions
@@ -1311,12 +1465,23 @@ def build_direct_profile(root):
                               for r in a2k['records']]},
     }
     profile['notes'] = [
-        'SPBOOT ($7000-$7073, 116 B, direct.map UNUSED/%O.unused) is not in direct.res, direct.init, or maux.a2k; excluded from resident RAM.',
-        'The $A800-$BFFF direct init/staging overlap is transient: direct.init is $A800-$B3E2 (29 B free), KSEG is staged across $B400-$BFFF, then IBSS/IBUF/global-page reuse it. Only direct.init and its 29 B headroom are protected as the init ceiling.',
-        'Direct CSEG file ($E000-$E2FF artifact) is assembled by the shared manifest but not staged; its 768 B are reclaimable from the direct link/split output, not resident RAM.',
-        'Direct Bank 59 resident extends through zero-initialized .bss/.noinit to $BB8A; file bytes and A2K1 payload stop at .data end $AE2A.',
-        'Direct Bank 58 tmpfs page pool ($3A00-$BBFF, 130 pages) is protected storage capacity, shown as headroom rather than kernel flat growth.',
-        'Kernel high ZP $D0-$FF has 3 B protected holes ($F2,$FD,$FE) per check-banked-kernel-abi.py; Bank-59 ZP uses $A0-$C9 (42 B) with 6 B usable below $D0.',
+        'Variant: direct-minix --tmpfs card (includes the Bank 58 tmpfs page pool); plain-card flat/Bank-59 headroom without tmpfs and externally pinned Bank-59 VFS image contents are outside this ledger.',
+        'SPBOOT ($%04X-$%04X, %d B, direct.map) is not in direct.res, direct.init, or maux.a2k; excluded from resident RAM.' % (
+            spboot['start'], spboot['end'] - 1, spboot['size']),
+        'The $%04X-$%04X direct init/staging overlap is transient: direct.init is $%04X-$%04X (%d B free), KSEG is staged across $%04X-$%04X, then IBSS/IBUF/global-page reuse it. Only direct.init and its %d B headroom are protected as the init ceiling.' % (
+            init_start, kseg_stage_end_incl, init_start, init_end_incl,
+            init_window - init_resident, kseg_stage_addr, kseg_stage_end_incl,
+            init_window - init_resident),
+        'Direct CSEG file ($%04X-$%04X artifact) is assembled by the shared manifest but not staged; its %d B are reclaimable from the direct link/split output, not resident RAM.' % (
+            syms['CSEG_ORG'], syms['CSEG_ORG'] + len(cseg_file) - 1, len(cseg_file)),
+        'Direct Bank 59 resident extends through zero-initialized .bss/.noinit to $%04X; file bytes and A2K1 payload stop at .data end $%04X.' % (
+            b59_end - 1, (b59_load_end - 1) if b59_load_end else 0),
+        'Direct Bank 58 tmpfs page pool ($%04X-$%04X, %d pages) is protected storage capacity, shown as headroom rather than kernel flat growth.' % (
+            arena_start, arena_top - 1, arena_bytes // 256),
+        'Kernel high ZP $%02X-$%02X is protected by check-banked-kernel-abi.py; Bank-59 ZP uses $%02X-$%02X (%d B) with %d B usable below $%02X.' % (
+            KERNEL_ZP_START, KERNEL_ZP_END - 1, b59_zp['addr'],
+            b59_zp['addr'] + b59_zp_res - 1, b59_zp_res, b59_zp_headroom,
+            KERNEL_ZP_START),
     ]
     return profile
 
@@ -1330,6 +1495,7 @@ def build_legacy_profile(root):
         maux + '/build/MAUXPLAY_LSEG',
         maux + '/build/MAUXPLAY.SYSTEM_Output.txt',
         maux + '/build/play.po',
+        'os/maux/vfs/b59-patches/bank59_vfs.sha256',
         'build/maux-vfs/vfsmaux.map',
         'build/maux-vfs/vfsmaux.lst',
         'build/maux-vfs/VRES',
@@ -1353,6 +1519,10 @@ def build_legacy_profile(root):
         'VFS_BNC_END', 'KBSS', 'IPCELL_RW'), 'legacy')
     segs, _ = analyze_segments(rows, syms, 'legacy')
     problems = []
+    vfs_sha_rel = 'os/maux/vfs/b59-patches/bank59_vfs.sha256'
+    vfs_sha = blobs[vfs_sha_rel].decode('ascii', 'replace').strip()
+    if not re.fullmatch(r'[0-9a-f]{64}', vfs_sha):
+        problems.append('legacy: %s does not contain a 64-hex sha256' % vfs_sha_rel)
 
     system = blobs[maux + '/build/MAUXPLAY.SYSTEM']
     kseg_file = blobs[maux + '/build/MAUXPLAY_KSEG']
@@ -1382,8 +1552,15 @@ def build_legacy_profile(root):
         problems.append('legacy: MAUXPLAY_LSEG is %d B, expected ceil256(%d)=%d'
                         % (len(lseg_file), segs['lseg']['payload'],
                            ceil256(segs['lseg']['payload'])))
-    if blobs[maux + '/build/play.po'][:0] != b'':
-        pass  # exact play.po bytes are recorded in artifacts; volatile file header is not parsed here
+    play_po = blobs[maux + '/build/play.po']
+    try:
+        play_system = prodos_read_file(play_po, '/MAUX.SYSTEM')
+    except ValueError as exc:
+        problems.append('legacy: play.po /MAUX.SYSTEM extraction failed: %s' % exc)
+    else:
+        if play_system != system:
+            problems.append('legacy: play.po /MAUX.SYSTEM (%d B) differs from MAUXPLAY.SYSTEM (%d B)'
+                            % (len(play_system), len(system)))
 
     # Hosted VFS glue map / files.
     vfsmap = parse_ca65_map(
@@ -1420,9 +1597,9 @@ def build_legacy_profile(root):
     else:
         p1_len = int(m_p1.group(1))
     page1_window = syms['P1_VFS_END'] - syms['P1_VFS_BASE']
-    if p1_len != 56 or page1_window != 64:
-        problems.append('legacy: page-1 template P1_LEN=%d, window=%d (expected 56/64)'
-                        % (p1_len, page1_window))
+    if not (PAGE1_VECTOR_BYTES <= p1_len <= page1_window):
+        problems.append('legacy: P1_LEN=%d outside %d..%d page-1 window'
+                        % (p1_len, PAGE1_VECTOR_BYTES, page1_window))
     bounce_window = syms['VFS_BNC_END'] - syms['VFS_BOUNCE']
     vres_window = 768
     if bounce_window != 512:
@@ -1454,27 +1631,31 @@ def build_legacy_profile(root):
                            'pads': segs['flat']['pads']},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=flat_headroom, floor_bytes=0,
-        note='legacy ProDOS play.po flat kernel; ends $%04X, PT_HOLD $%04X, %d B free (no enforced floor; critical tight); 193 B ffpage fixed pad is not reclaimable; no dead-code/ProDOS-only bytes claimed reclaimable by this ledger' % (
-            segs['flat']['end'], syms['PT_HOLD'], flat_headroom),
+        note='legacy ProDOS play.po flat kernel; ends $%04X, PT_HOLD $%04X, %d B free (no enforced floor; critical tight); %d B internal listing pad is fixed alignment and not reclaimable; no dead-code/ProDOS-only bytes claimed reclaimable by this ledger' % (
+            segs['flat']['end'], syms['PT_HOLD'], flat_headroom,
+            segs['flat']['internal_pad']),
         extra={'artifact': maux + '/build/MAUXPLAY.SYSTEM'}))
 
     cseg_payload = segs['cseg']['payload']
     cseg_break = dict(segs['cseg']['breakdown']); cseg_break.pop('pad', None)
     cseg_headroom = cseg_window - cseg_payload
+    cseg_end = syms['CSEG_ORG'] + cseg_window
     regions.append(region(
         'CSEG', start=syms['CSEG_ORG'], end=syms['CSEG_ORG'] + cseg_payload,
-        window_start=syms['CSEG_ORG'], window_end=0xFF00,
+        window_start=syms['CSEG_ORG'], window_end=cseg_end,
         window_bytes=cseg_window,
         resident_bytes=sum(cseg_break.values()), resident_breakdown=cseg_break,
         padding_bytes=segs['cseg']['internal_pad'],
         padding_breakdown={'internal_listing_pad': segs['cseg']['internal_pad']},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=cseg_headroom, floor_bytes=0,
-        note='LC common cutover segment $E000-$FEFF cap (CSEG_MAXPG=31 pages, 7936 B); %d B linked, loaded lazily on first SYS_CUTOVER (not at boot); %d B expansion room below $FF00; code must obey CSEG common rules and cannot run pre-cutover' % (
-            cseg_payload, cseg_headroom),
+        note='LC common cutover segment $%04X-$%04X cap (CSEG_MAXPG=%d pages, %d B); %d B linked; lazy allocation on first SYS_CUTOVER, resident only after cutover and not at boot; %d B expansion room below $%04X; code must obey CSEG common rules and cannot run pre-cutover' % (
+            syms['CSEG_ORG'], cseg_end - 1, cseg_window // 256, cseg_window,
+            cseg_payload, cseg_headroom, cseg_end),
         extra={'artifact': maux + '/build/MAUXPLAY_CSEG',
                'loaded': 'lazy on first SYS_CUTOVER',
-               'cseg_max_pages': 31}))
+               'resident_scope': 'after first SYS_CUTOVER, not at boot',
+               'cseg_max_pages': cseg_window // 256}))
 
     kseg_payload = segs['kseg']['payload']
     kseg_break = dict(segs['kseg']['breakdown']); kseg_break.pop('pad', None)
@@ -1488,9 +1669,12 @@ def build_legacy_profile(root):
         padding_breakdown={'internal_listing_pad': segs['kseg']['internal_pad']},
         runtime_reserved_bytes=kseg_runtime, reclaimable_bytes=0,
         protected_headroom_bytes=kseg_headroom, floor_bytes=0,
-        note=('LC bank 2 fixed 12-page window; file %d B; tail byte $%04X is runtime IPCELL_RW snapshot cell referenced by resident CSEG cutseg code, so protected headroom is 0 B despite the %d B file slot fill' % (
-            len(kseg_file), kseg_tail, kseg_window - kseg_payload)) if legacy_tail_protected else
-        ('LC bank 2 fixed 12-page window; file %d B; %d B protected headroom' % (
+        note=('LC bank 2 fixed %d-page window $%04X-$%04X; file %d B; tail byte $%04X is runtime IPCELL_RW snapshot cell referenced by resident CSEG cutseg code, so protected headroom is %d B despite the %d B file slot fill' % (
+            kseg_window // 256, syms['KSEG_ORG'], syms['CSEG_ORG'] - 1,
+            len(kseg_file), kseg_tail, kseg_headroom,
+            kseg_window - kseg_payload)) if legacy_tail_protected else
+        ('LC bank 2 fixed %d-page window $%04X-$%04X; file %d B; %d B protected headroom' % (
+            kseg_window // 256, syms['KSEG_ORG'], syms['CSEG_ORG'] - 1,
             len(kseg_file), kseg_headroom)),
         extra={'artifact': maux + '/build/MAUXPLAY_KSEG'}))
 
@@ -1505,7 +1689,9 @@ def build_legacy_profile(root):
         padding_breakdown={'internal_listing_pad': segs['lseg']['internal_pad']},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=lseg_headroom, floor_bytes=0,
-        note='main low RAM $1300-$1AFF (8-page LSEG_MAXPG); %d B protected headroom; hosted split has no LSEG2' % lseg_headroom,
+        note='main low RAM $%04X-$%04X (%d-page LSEG_MAXPG); %d B protected headroom; hosted split has no LSEG2' % (
+            syms['LSEG_ORG'], syms['LSEG_ORG'] + lseg_window - 1,
+            lseg_window // 256, lseg_headroom),
         extra={'artifact': maux + '/build/MAUXPLAY_LSEG'}))
 
     regions.append(absent_region(
@@ -1513,7 +1699,7 @@ def build_legacy_profile(root):
         'absent: hosted third_party/src/maux-patched/scripts/split_kseg.py has no LSEG2 segment; LSEG2 is direct-boot-only LC bank 2 low window'))
     regions.append(absent_region(
         'COPYIN_LC',
-        'absent: legacy hosted kernel uses page-1 COPYIN_ENTRY $0100; LC common $E000+ belongs to CSEG/ProDOS until cutover'))
+        'absent: legacy hosted kernel uses page-1 COPYIN_ENTRY $0100; LC common $%04X+ belongs to CSEG/ProDOS until cutover' % syms['CSEG_ORG']))
     regions.append(absent_region(
         'COPYIN bulk I/O',
         'absent: direct LC common $E100 bulk-copy page is not used by the hosted legacy play image'))
@@ -1522,7 +1708,8 @@ def build_legacy_profile(root):
         'absent: direct-only micro-driver loader arena; hosted legacy play.po uses ProDOS MLI/VFS and has no resident driver arena'))
     regions.append(absent_region(
         'Bank 59 b59.bin',
-        'absent: legacy play.po tree has no b59.bin/b59.map; hosted VFS Bank-59 image is externally pinned (os/maux/vfs/b59-patches/bank59_vfs.sha256 = a0b56ddc423c8ac371a0c4feaecbac0c1f3218938b307d61cebd3172f16dcec8) and uses its own bank59.ld (fixed ABI $B7D0-$B7FF, 2 KiB stack $B800-$BFFF), not rebuilt here'))
+        'absent: legacy play.po tree has no b59.bin/b59.map; hosted VFS Bank-59 image is externally pinned (%s = %s) and uses its own external bank59.ld page/stack layout, not rebuilt here' % (
+            vfs_sha_rel, vfs_sha)))
     regions.append(absent_region(
         'Bank 58 tmpfs',
         'absent: tmpfs backend is direct-boot-only (--tmpfs); hosted legacy play.po has no b58.bin/tmpfs bank'))
@@ -1545,19 +1732,26 @@ def build_legacy_profile(root):
         padding_breakdown={'reserved_window_spare': page1_window - p1_len},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=0, floor_bytes=0,
-        note='8 B vector table $0140-$0147 + %d B page-1 template $0148-$0177 (P1_LEN=56); 8 B $0178-$017F spare inside reserved window; kernel stack floor $0180; kernel makes 0 references' % (p1_len - 8))
+        note='%d B vector table $%04X-$%04X + %d B page-1 template $%04X-$%04X (P1_LEN=%d total including vector table per vfsp1.inc); %d B $%04X-$%04X spare inside reserved window; kernel stack floor $%04X' % (
+            PAGE1_VECTOR_BYTES, PAGE1_VFS_BASE,
+            PAGE1_VFS_BASE + PAGE1_VECTOR_BYTES - 1,
+            p1_len - PAGE1_VECTOR_BYTES,
+            PAGE1_VFS_BASE + PAGE1_VECTOR_BYTES, PAGE1_VFS_BASE + p1_len - 1,
+            p1_len, page1_window - p1_len,
+            PAGE1_VFS_BASE + p1_len, PAGE1_VFS_END - 1, PAGE1_VFS_END))
     bounce = region(
         'VFS bounce/boot window $0800-$09FF', start=BOUNCE_START, end=BOUNCE_END,
         window_start=BOUNCE_START, window_end=BOUNCE_END,
-        resident_bytes=vboot_resident, resident_breakdown=vboot_break,
+        resident_bytes=0, resident_breakdown=empty_breakdown(),
         padding_bytes=0, padding_breakdown={},
-        runtime_reserved_bytes=0, reclaimable_bytes=0,
-        protected_headroom_bytes=bounce_window - vboot_resident, floor_bytes=0,
-        note='VBOOT boot-only image (VBOOT %d + SPBOOT %d + VFSBOOT %d = %d B, $0800-$%04X); %d B protected spare below $0A00; after boot the window is the 512 B SmartPort bounce buffer; kernel gives VBOOT layout pin and 0 references to reservation' % (
+        runtime_reserved_bytes=bounce_window, reclaimable_bytes=0,
+        protected_headroom_bytes=0, floor_bytes=0,
+        note='VBOOT boot-only image (VBOOT %d + SPBOOT %d + VFSBOOT %d = %d B, $%04X-$%04X); after boot the window is the %d B SmartPort bounce buffer. Boot-only bytes are counted as runtime-reserved bounce window, not resident runtime, matching the direct profile; %d B image spare stays inside the reserved window' % (
             vfsmap['VBOOT']['size'], vfsmap['SPBOOT']['size'], vfsmap['VFSBOOT']['size'],
-            vboot_resident, BOUNCE_START + vboot_resident - 1,
-            bounce_window - vboot_resident),
-        extra={'boot_only': True, 'resident_runtime_bytes': 0})
+            vboot_resident, BOUNCE_START, BOUNCE_START + vboot_resident - 1,
+            bounce_window, bounce_window - vboot_resident),
+        extra={'boot_only': True, 'boot_image_bytes': vboot_resident,
+               'resident_runtime_bytes': 0})
     vres = region(
         'VFS resident glue VRES $1000-$12FF', start=VRES_START,
         end=VRES_START + vres_resident,
@@ -1566,30 +1760,35 @@ def build_legacy_profile(root):
         padding_bytes=0, padding_breakdown={},
         runtime_reserved_bytes=0, reclaimable_bytes=0,
         protected_headroom_bytes=vres_window - vres_resident, floor_bytes=0,
-        note='resident VFS glue VHDR %d + CODE %d + DATA %d = %d B; %d B free below $1300 (last byte $%04X)' % (
+        note='resident VFS glue VHDR %d + CODE %d + DATA %d = %d B; %d B free below $%04X (last byte $%04X)' % (
             vfsmap['VHDR']['size'], vfsmap['CODE']['size'], vfsmap['DATA']['size'],
-            vres_resident, vres_window - vres_resident,
+            vres_resident, vres_window - vres_resident, VRES_END,
             VRES_START + vres_resident - 1))
     vfs_window = page1_window + bounce_window + vres_window
-    vfs_resident = p1_len + vboot_resident + vres_resident
+    vfs_resident = p1_len + vres_resident
     vfs_padding = page1_window - p1_len
-    vfs_headroom = (bounce_window - vboot_resident) + (vres_window - vres_resident)
+    vfs_runtime = bounce_window
+    vfs_headroom = vres_window - vres_resident
     regions.append(region(
         'VFS Main-RAM reservations', start=PAGE1_VFS_BASE, end=VRES_END,
         window_start=PAGE1_VFS_BASE, window_end=VRES_END,
         window_bytes=vfs_window, resident_bytes=vfs_resident,
-        resident_breakdown={'code': (p1_len - 8) + vboot_resident + vres_break['code'],
-                            'data': 8 + vres_break['data'], 'storage': 0},
+        resident_breakdown={'code': (p1_len - PAGE1_VECTOR_BYTES) + vres_break['code'],
+                            'data': PAGE1_VECTOR_BYTES + vres_break['data'], 'storage': 0},
         padding_bytes=vfs_padding,
         padding_breakdown={'page1_spare': vfs_padding},
-        runtime_reserved_bytes=0, reclaimable_bytes=0,
+        runtime_reserved_bytes=vfs_runtime, reclaimable_bytes=0,
         protected_headroom_bytes=vfs_headroom, floor_bytes=0,
-        note='aggregate of page-1 $0140-$017F (56 B + 8 B spare), boot-only VBOOT window $0800-$09FF (%d B image + 1 B spare), and resident VRES $1000-$12FF (%d B + %d B free); 0 kernel references per check-kernel-budget; VBOOT is boot-only and becomes bounce buffer' % (
-            vboot_resident, vres_resident, vres_window - vres_resident),
+        note='aggregate of page-1 $%04X-$%04X (%d B + %d B spare), boot-only VBOOT window $%04X-$%04X (%d B image counted as %d B runtime-reserved bounce window), and resident VRES $%04X-$%04X (%d B + %d B free); boot-only bytes follow the same runtime-reserved rule as direct' % (
+            PAGE1_VFS_BASE, PAGE1_VFS_END - 1, p1_len, page1_window - p1_len,
+            BOUNCE_START, BOUNCE_END - 1, vboot_resident, bounce_window,
+            VRES_START, VRES_END - 1, vres_resident,
+            vres_window - vres_resident),
         extra={'details': [page1, bounce, vres]}))
 
     profile = collections.OrderedDict()
     profile['name'] = 'Legacy ProDOS play.po'
+    profile['variant'] = 'legacy ProDOS play.po (hosted VFS glue)'
     profile['build_root'] = maux
     profile['artifacts'] = artifacts
     profile['regions'] = regions
@@ -1604,11 +1803,17 @@ def build_legacy_profile(root):
                     'sha256': artifacts[maux + '/build/play.po']['sha256']},
     }
     profile['notes'] = [
-        'Legacy flat has 1 B free below PT_HOLD $A7E8 and no enforced headroom floor; check-kernel-budget.py is the only end-bound gate.',
-        'Legacy KSEG is full: the trailing file byte $DFFF is the runtime IPCELL_RW snapshot cell referenced by resident CSEG cutseg code, so it is not free headroom.',
-        'Legacy CSEG has 7,168 B expansion room to $FF00 (31-page cap) but is lazy-loaded on first SYS_CUTOVER; code moved there must obey CSEG common rules and cannot be called pre-cutover.',
+        'Variant: legacy ProDOS play.po (hosted VFS glue); it does not use direct-only LSEG2/COPYIN_LC/driver arena/Bank 58 tmpfs.',
+        'Legacy flat has %d B free below PT_HOLD $%04X and no enforced headroom floor; check-kernel-budget.py is the only end-bound gate.' % (
+            flat_headroom, syms['PT_HOLD']),
+        ('Legacy KSEG is full: the trailing file byte $%04X is the runtime IPCELL_RW snapshot cell referenced by resident CSEG cutseg code, so it has %d B protected headroom.' % (
+            kseg_tail, kseg_headroom)) if legacy_tail_protected else
+        ('Legacy KSEG has %d B protected headroom.' % kseg_headroom),
+        'Legacy CSEG has %d B expansion room to $%04X (%d-page cap) but is lazy-loaded on first SYS_CUTOVER: its %d B are resident only after cutover, not at boot; code moved there must obey CSEG common rules and cannot be called pre-cutover.' % (
+            cseg_headroom, cseg_end, cseg_window // 256, cseg_payload),
         'Legacy absent rows are deliberate: direct-boot-only regions (CSEG staging artifact aside, LSEG2, COPYIN_LC, driver arena, direct.res/init, Bank 1 island, Bank 58 tmpfs) and the externally pinned hosted VFS Bank-59 image are not built from third_party/src/maux-patched.',
-        'play.po bytes/hash are recorded as the legacy release image; the ledger attributes flat/segments from MAUXPLAY.SYSTEM and its listing, which play.po hosts.',
+        'Legacy page-1 P1_LEN includes the vector table (vfsp1.inc: "vector table + code"); the direct profile counts template code plus the %d B vector table separately. Both profiles count boot-only/transient bounce-window bytes as runtime-reserved, not resident runtime.' % PAGE1_VECTOR_BYTES,
+        'play.po bytes/hash are recorded as the legacy release image; its /MAUX.SYSTEM member is extracted and compared byte-for-byte with build/MAUXPLAY.SYSTEM, and flat/segments are attributed from that system file and its listing.',
     ]
     return profile
 
@@ -1631,6 +1836,13 @@ def validate_profile(profile, problems):
         if bsum != r['resident_bytes']:
             problems.append('%s/%s: resident breakdown %d != resident_bytes %d'
                             % (profile['name'], r['region'], bsum, r['resident_bytes']))
+        conserved = (r['resident_bytes'] + r['padding_bytes'] +
+                     r['runtime_reserved_bytes'] + r['reclaimable_bytes'] +
+                     r['protected_headroom_bytes'])
+        if conserved != r['window_bytes']:
+            problems.append('%s/%s: conservation %d != window_bytes %d'
+                            % (profile['name'], r['region'], conserved,
+                               r['window_bytes']))
         if r['floor_bytes'] and r['protected_headroom_bytes'] < r['floor_bytes']:
             problems.append('%s/%s: floor violation: protected headroom %d B < floor %d B'
                             % (profile['name'], r['region'],
@@ -1668,7 +1880,7 @@ def build_ledger(root):
     ledger = collections.OrderedDict()
     ledger['schema'] = SCHEMA
     ledger['description'] = ('Machine-derived memory ledger for direct-boot Wozix vs '
-                             'legacy ProDOS play.po at exact base b951861e; '
+                             'legacy ProDOS play.po; '
                              'resident/padding/runtime-reserved/reclaimable/headroom '
                              'are separate fields. End addresses are exclusive; '
                              'headroom is protected free bytes below the ceiling/floor.')
@@ -1679,8 +1891,6 @@ def build_ledger(root):
 def fmt_range(r):
     if r['status'] == 'absent' or r['start'] is None:
         return '-'
-    if r['window_start'] is not None and r['window_end'] is not None:
-        return '$%04X..$%04X' % (r['start'], r['end'])
     return '$%04X..$%04X' % (r['start'], r['end'])
 
 
@@ -1699,6 +1909,9 @@ def render_markdown(ledger):
         p = ledger['profiles'][key]
         lines.append('## %s (`%s`)' % (p['name'], p['build_root']))
         lines.append('')
+        if p.get('variant'):
+            lines.append('Variant: %s' % p['variant'])
+            lines.append('')
         lines.append('| Region | Range | Window | Resident (code/data/storage) | Padding | Runtime-reserved | Reclaimable | Protected headroom | Floor | Status |')
         lines.append('|---|---|---:|---|---:|---:|---:|---:|---:|---|')
         for r in p['regions']:
@@ -1772,9 +1985,6 @@ def main(argv=None):
 
 def self_test():
     """Build a synthetic checkout fixture and test the ledger + failure modes."""
-    import tempfile
-    import shutil
-
     checks = 0
 
     def eq(got, want, label):
@@ -1840,12 +2050,39 @@ def self_test():
         body = bytes((i * 7 + 3) & 0xFF for i in range(size - len(hdr)))
         return hdr + body
 
-    def make_fixture(root):
+    flat_emit = bytes(range(10)) + b'\0\0\0'
+    lmaux = 'third_party/src/maux-patched'
+
+    def prodos_image(name, payload):
+        img = bytearray(4 * 512)
+        b2 = bytearray(512)
+        struct.pack_into('<HH', b2, 0, 0, 0)
+        b2[4] = 0xF0 | len('TEST')
+        b2[5:9] = b'TEST'
+        b2[4 + 0x1f] = 39
+        b2[4 + 0x20] = 13
+        off = 4 + 39
+        e = b2[off:off + 39]
+        e[0] = 0x10 | len(name)
+        e[1:1 + len(name)] = name.encode('ascii')
+        e[0x10] = 0x06
+        struct.pack_into('<H', e, 0x11, 3)
+        struct.pack_into('<H', e, 0x13, 1)
+        eof = len(payload)
+        e[0x15] = eof & 0xFF
+        e[0x16] = (eof >> 8) & 0xFF
+        e[0x17] = (eof >> 16) & 0xFF
+        b2[off:off + 39] = e
+        img[1024:1536] = b2
+        struct.pack_into('<HH', img, 3 * 512, 2, 0)
+        img[3 * 512:3 * 512 + len(payload)] = payload
+        return bytes(img)
+
+    def make_fixture(root, copyin_len=189):
         # Common fixture bytes.
-        flat_emit = bytes(range(10)) + b'\0\0\0'
         seg10 = bytes(range(10))
         p1code = bytes(range(56))
-        copyin = bytes((0xA0 + i) & 0xFF for i in range(189))
+        copyin = bytes((0xA0 + i) & 0xFF for i in range(copyin_len))
         bulkio = bytes((i % 251) for i in range(255))
         copyin_page = copyin + b'\0' * (256 - len(copyin)) + bulkio + b'\0'
         eq(len(copyin_page), 512, 'fixture copyin.page size')
@@ -1957,7 +2194,7 @@ def self_test():
         lls.append(row(seq, 'Code', 3071, 0xD400, kseg_legacy, '      lda #$00')); seq += 1
         lls.append(marker(seq, 0xDFFF, 'CSEG_LOW')); seq += 1
         lls.append(row(seq, 'Code', 10, 0xE000, seg10,
-                       '      lda #$00 ; IPCELL_RW $DFFF')); seq += 1
+                       '      lda $DFFF')); seq += 1
         lls.append(marker(seq, 0xE00A, 'LSEG_LOW')); seq += 1
         lls.append(row(seq, 'Code', 10, 0x1300, seg10, '      lda #$00')); seq += 1
         lsyms = {
@@ -1971,13 +2208,13 @@ def self_test():
         }
         ltext = '\n'.join(lls) + '\n' + '\n'.join(
             '%s = $%04X' % (k, v) for k, v in lsyms.items()) + '\n'
-        lmaux = 'third_party/src/maux-patched'
         put(root, lmaux + '/build/MAUXPLAY.SYSTEM_Output.txt', ltext)
         put(root, lmaux + '/build/MAUXPLAY.SYSTEM', flat_emit)
         put(root, lmaux + '/build/MAUXPLAY_KSEG', kseg_legacy + b'\0')
         put(root, lmaux + '/build/MAUXPLAY_CSEG', seg10 + b'\0' * (256 - 10))
         put(root, lmaux + '/build/MAUXPLAY_LSEG', seg10 + b'\0' * (256 - 10))
-        put(root, lmaux + '/build/play.po', b'playtest')
+        put(root, 'os/maux/vfs/b59-patches/bank59_vfs.sha256', ('ab' * 32) + '\n')
+        put(root, lmaux + '/build/play.po', prodos_image('MAUX.SYSTEM', flat_emit))
         put(root, 'build/maux-vfs/vfsmaux.map', dir_map([
             ('VBOOT', 0x800, 0x809), ('SPBOOT', 0x80A, 0x813),
             ('VFSBOOT', 0x814, 0x823), ('VHDR', 0x1000, 0x100F),
@@ -2016,9 +2253,22 @@ def self_test():
         eq(dr['CSEG']['status'], 'artifact_only', 'direct cseg status')
         eq(dr['CSEG']['resident_bytes'], 0, 'direct cseg resident')
         eq(dr['CSEG']['reclaimable_bytes'], 256, 'direct cseg reclaimable')
+        eq(d['variant'], 'direct-minix --tmpfs card', 'direct variant')
+        eq(l['variant'], 'legacy ProDOS play.po (hosted VFS glue)', 'legacy variant')
         eq(dr['COPYIN_LC']['resident_bytes'], 189, 'direct copyin resident')
         eq(dr['COPYIN_LC']['padding_bytes'], 3, 'direct copyin padding')
         eq(dr['COPYIN_LC']['runtime_reserved_bytes'], 64, 'direct copyin socket')
+        has(dr['COPYIN_LC']['note'], '3 B tail zero', 'direct copyin note')
+        b59_details = {r['region']: r for r in dr['Bank 59 b59.bin']['details']}
+        has(b59_details['Bank 59 fixed ABI page']['note'], '$BBD0-$BBFF',
+            'b59 fixed note')
+        has(b59_details['Bank 59 fixed ABI page']['note'],
+            '.bank59_zpsave 32 B @$BBD0', 'b59 fixed zpsave')
+        has(b59_details['Bank 59 soft stack']['note'],
+            'fixed 1024 B C software stack $BC00-$BFFF ($__stack=$C000)',
+            'b59 stack from map')
+        has(dr['VFS Main-RAM reservations']['note'], 'not additive',
+            'vfs note no unverified reference claim')
         eq(dr['LC Driver Arena $E200-$FEFF']['resident_bytes'], 40,
            'direct driver resident')
         eq(dr['LC Driver Arena $E200-$FEFF']['padding_bytes'], 216,
@@ -2044,6 +2294,20 @@ def self_test():
            'direct vfs runtime')
         eq(dr['VFS Main-RAM reservations']['protected_headroom_bytes'], 756,
            'direct vfs headroom')
+        d_details = {r['region']: r
+                     for r in dr['VFS Main-RAM reservations']['details']}
+        l_details = {r['region']: r
+                     for r in lr['VFS Main-RAM reservations']['details']}
+        for label, prof in (('direct', d_details), ('legacy', l_details)):
+            br = prof['VFS bounce/boot window $0800-$09FF']
+            eq(br['resident_bytes'], 0, label + ' bounce resident')
+            eq(br['runtime_reserved_bytes'], 512, label + ' bounce runtime')
+            eq(br['protected_headroom_bytes'], 0, label + ' bounce headroom')
+        has(d_details['Page-1 VFS window $0140-$017F']['note'],
+            'counts template code P1_CODE_LEN=56 plus vector table separately',
+            'direct page1 P1_LEN rule')
+        has(l_details['Page-1 VFS window $0140-$017F']['note'],
+            'P1_LEN=56 total including vector table', 'legacy page1 P1_LEN rule')
         eq(d['checks']['a2k1']['records'], 9, 'a2k record count')
         eq(d['checks']['a2k1']['cseg_staged'], False, 'cseg not staged')
 
@@ -2065,16 +2329,20 @@ def self_test():
         eq(lr['LC Driver Arena $E200-$FEFF']['status'], 'absent',
            'legacy arena absent')
         eq(lr['Bank 59 b59.bin']['status'], 'absent', 'legacy b59 absent')
+        has(lr['Bank 59 b59.bin']['note'], 'ab' * 32, 'legacy b59 hash from file')
         eq(lr['Bank 58 tmpfs']['status'], 'absent', 'legacy b58 absent')
+        has(lr['CSEG']['note'], 'resident only after cutover', 'legacy cseg lazy note')
         eq(lr['direct.res']['status'], 'absent', 'legacy direct.res absent')
         eq(lr['direct.init']['status'], 'absent', 'legacy direct.init absent')
         eq(lr['LC bank 1 island']['status'], 'absent', 'legacy bank1 absent')
-        eq(lr['VFS Main-RAM reservations']['resident_bytes'], 56 + 36 + 56,
+        eq(lr['VFS Main-RAM reservations']['resident_bytes'], 56 + 56,
            'legacy vfs resident')
         eq(lr['VFS Main-RAM reservations']['padding_bytes'], 8,
            'legacy vfs padding')
+        eq(lr['VFS Main-RAM reservations']['runtime_reserved_bytes'], 512,
+           'legacy vfs runtime')
         eq(lr['VFS Main-RAM reservations']['protected_headroom_bytes'],
-           (512 - 36) + (768 - 56), 'legacy vfs headroom')
+           768 - 56, 'legacy vfs headroom')
 
         # CLI + deterministic output.
         tool = str(pathlib.Path(__file__).resolve())
@@ -2093,6 +2361,11 @@ def self_test():
         md = md1.read_text(encoding='utf-8')
         has(md, 'Direct-Boot Wozix', 'markdown direct heading')
         has(md, 'Legacy ProDOS play.po', 'markdown legacy heading')
+        has(md, 'Variant: direct-minix --tmpfs card', 'markdown direct variant')
+        has(md, 'Variant: legacy ProDOS play.po (hosted VFS glue)', 'markdown legacy variant')
+        if '0 kernel references' in md:
+            raise AssertionError('markdown still contains unverified reference claim')
+        checks += 1
         has(md, 'VFS Main-RAM reservations', 'markdown region')
         has(md, 'a2-kernel-memory-ledger-v1', 'markdown schema')
 
@@ -2160,6 +2433,56 @@ def self_test():
             data[16 + 1] = 1
             p.write_bytes(bytes(data))
         expect_fail('a2k bank mismatch', wrong_a2k, 'maux.a2k record flat bank')
+
+        def stale_play_po(dst):
+            p = dst / (lmaux + '/build/play.po')
+            p.write_bytes(prodos_image('MAUX.SYSTEM', flat_emit + b'\x00'))
+        expect_fail('stale play.po member', stale_play_po, 'play.po /MAUX.SYSTEM')
+
+        # Conservation check must reject an unbalanced row.
+        bad_profile = json.loads(json.dumps(d))
+        for r in bad_profile['regions']:
+            if r['region'] == 'COPYIN_LC':
+                r['padding_bytes'] += 1
+        vprobs = []
+        validate_profile(bad_profile, vprobs)
+        if not any('conservation' in x for x in vprobs):
+            raise AssertionError('conservation check did not fire: %r' % vprobs)
+        checks += 1
+
+        # Comments mentioning IPCELL_RW / $DFFF must not reserve KSEG tail.
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='a2-kmemledger-neg-'))
+        try:
+            dst = tmp / 'r'
+            shutil.copytree(root, dst)
+            p = dst / (lmaux + '/build/MAUXPLAY.SYSTEM_Output.txt')
+            p.write_text(p.read_text().replace(
+                '      lda $DFFF', '      lda #$00 ; IPCELL_RW $DFFF'))
+            neg = build_ledger(dst)
+            nlr = {r['region']: r for r in neg['profiles']['legacy_prodos']['regions']}
+            eq(nlr['KSEG']['runtime_reserved_bytes'], 0,
+               'comment-only ref not reserved')
+            eq(nlr['KSEG']['protected_headroom_bytes'], 1,
+               'comment-only ref headroom')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # A second COPYIN_LC size proves padding/runtime are computed, not fixed.
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='a2-kmemledger-copyin-'))
+        try:
+            root2 = tmp / 'r'
+            make_fixture(root2, copyin_len=128)
+            led2 = build_ledger(root2)
+            dr2 = {r['region']: r
+                   for r in led2['profiles']['direct_boot']['regions']}
+            eq(dr2['COPYIN_LC']['resident_bytes'], 128, 'copyin128 resident')
+            eq(dr2['COPYIN_LC']['padding_bytes'], 64, 'copyin128 padding')
+            eq(dr2['COPYIN_LC']['runtime_reserved_bytes'], 64,
+               'copyin128 socket')
+            eq(dr2['COPYIN_LC']['window_bytes'], 256, 'copyin128 window')
+            has(dr2['COPYIN_LC']['note'], '64 B tail zero', 'copyin128 note')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
         print('check-kernel-memory-ledger: self-test PASS (%d checks)' % checks)
         return 0

@@ -8,12 +8,17 @@
 
 ## Scope and provenance
 
-The ledger is derived from the real build artifacts at exact base `1bd7a3c2`: the direct-boot
-`build/direct/maux/build/MAUXPLAY.SYSTEM*` listing and split segments, `build/direct/obj/`
-maps/binaries/A2K1 container/drivers, and the legacy ProDOS tree
-`third_party/src/maux-patched` (`e654e8a31aeeb5dc65980258a340809d3c1f5d63`) listing, split segments,
-`play.po`, and the separately rebuilt hosted VFS glue (`build/maux-vfs/`). End addresses are
-exclusive. Each row separates:
+The ledger in this dated snapshot is derived from the real build artifacts at base `1bd7a3c2`:
+the direct-boot `--tmpfs` variant (`build/direct/maux/build/MAUXPLAY.SYSTEM*` listing and split
+segments, `build/direct/obj/` maps/binaries/A2K1 container/drivers, Bank-58 tmpfs page pool), and
+the legacy ProDOS tree `third_party/src/maux-patched`
+(`e654e8a31aeeb5dc65980258a340809d3c1f5d63`) listing, split segments, `play.po` (whose
+`/MAUX.SYSTEM` member is extracted and compared byte-for-byte), and the separately rebuilt hosted
+VFS glue (`build/maux-vfs/`). The direct ledger labels its variant explicitly: plain-card
+(non-`--tmpfs`) flat/Bank-59 headroom and externally pinned Bank-59 VFS image contents are out of
+scope. The tool itself takes no base SHA and formats figures/notes from parsed values; the
+snapshot's base coordinate is provenance for this document only. End addresses are exclusive. Each
+row separates:
 
 1. **Resident bytes** (code/data/storage derived from listing rows or map sections),
 2. **Padding bytes** (fixed alignment/slot padding),
@@ -37,6 +42,8 @@ Schema `a2-kernel-memory-ledger-v1`. End addresses are exclusive. Resident = cod
 
 ### Direct-Boot Wozix (`build/direct`)
 
+Variant: direct-minix --tmpfs card
+
 | Region | Range | Window | Resident (code/data/storage) | Padding | Runtime-reserved | Reclaimable | Protected headroom | Floor | Status |
 |---|---|---:|---|---:|---:|---:|---:|---:|---|
 | flat $2000..PT_HOLD | $2000..$A3CA | 34792 | 33545 (30264/982/2299) | 193 | 0 | 0 | 1054 | 512 | present |
@@ -56,12 +63,13 @@ Schema `a2-kernel-memory-ledger-v1`. End addresses are exclusive. Resident = cod
 
 #### Notes
 
-- SPBOOT ($7000-$7073, 116 B, direct.map UNUSED/%O.unused) is not in direct.res, direct.init, or maux.a2k; excluded from resident RAM.
+- Variant: direct-minix --tmpfs card (includes the Bank 58 tmpfs page pool); plain-card flat/Bank-59 headroom without tmpfs and externally pinned Bank-59 VFS image contents are outside this ledger.
+- SPBOOT ($7000-$7073, 116 B, direct.map) is not in direct.res, direct.init, or maux.a2k; excluded from resident RAM.
 - The $A800-$BFFF direct init/staging overlap is transient: direct.init is $A800-$B3E2 (29 B free), KSEG is staged across $B400-$BFFF, then IBSS/IBUF/global-page reuse it. Only direct.init and its 29 B headroom are protected as the init ceiling.
 - Direct CSEG file ($E000-$E2FF artifact) is assembled by the shared manifest but not staged; its 768 B are reclaimable from the direct link/split output, not resident RAM.
-- Direct Bank 59 resident extends through zero-initialized .bss/.noinit to $BB8A; file bytes and A2K1 payload stop at .data end $AE2A.
+- Direct Bank 59 resident extends through zero-initialized .bss/.noinit to $BB89; file bytes and A2K1 payload stop at .data end $AE29.
 - Direct Bank 58 tmpfs page pool ($3A00-$BBFF, 130 pages) is protected storage capacity, shown as headroom rather than kernel flat growth.
-- Kernel high ZP $D0-$FF has 3 B protected holes ($F2,$FD,$FE) per check-banked-kernel-abi.py; Bank-59 ZP uses $A0-$C9 (42 B) with 6 B usable below $D0.
+- Kernel high ZP $D0-$FF is protected by check-banked-kernel-abi.py; Bank-59 ZP uses $A0-$C9 (42 B) with 6 B usable below $D0.
 
 #### Source artifacts
 
@@ -73,7 +81,7 @@ Schema `a2-kernel-memory-ledger-v1`. End addresses are exclusive. Resident = cod
 | `build/direct/maux/build/MAUXPLAY_LSEG` | 2048 | `d0a7fe15fb3c748980248aae7803eceb3b8f04d531094b161e8ee59c28a9eb34` |
 | `build/direct/maux/build/MAUXPLAY_LSEG2` | 1024 | `fc17e314ff9ab3c8a8ab41ee423136e51cc68123bda7700f2e5f1b8701db46a5` |
 | `build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt` | 5473252 | `9ce86cd99e6c4a30f0e0f0d2027f04922dd2b5be247c09ee71b7d9628fb2a1cb` |
-| `build/direct/obj/direct.map` | 4701 | `e37ce27e837fa1af30048851e347c11bfffc6b81f13071233cd99769ee8da753` |
+| `build/direct/obj/direct.map` | 4701 | `b77f36527d052db0c0a16b190b9f57ae7b752d257cdbe9499fe5005e4cb7ecc5` |
 | `build/direct/obj/direct.lbl` | 4142 | `fe3cc138df13cd94e2f3b1347251f008f369076e01eb853d228ef5d60b012f07` |
 | `build/direct/obj/direct.res` | 768 | `a6bd494754e45c01850798408971f5f0bacdf4f84af8853a8309a1bc50f5a381` |
 | `build/direct/obj/direct.init` | 3072 | `1956026cdeaf8f300e653eae4a2dbfd32057772cc8f0e3d5bd371d1791d97dda` |
@@ -95,6 +103,8 @@ Schema `a2-kernel-memory-ledger-v1`. End addresses are exclusive. Resident = cod
 
 ### Legacy ProDOS play.po (`third_party/src/maux-patched`)
 
+Variant: legacy ProDOS play.po (hosted VFS glue)
+
 | Region | Range | Window | Resident (code/data/storage) | Padding | Runtime-reserved | Reclaimable | Protected headroom | Floor | Status |
 |---|---|---:|---|---:|---:|---:|---:|---:|---|
 | flat $2000..PT_HOLD | $2000..$A7E7 | 34792 | 34598 (31638/1050/1910) | 193 | 0 | 0 | 1 | 0 | present |
@@ -110,15 +120,17 @@ Schema `a2-kernel-memory-ledger-v1`. End addresses are exclusive. Resident = cod
 | direct.res | - | 0 | - | 0 | 0 | 0 | 0 | 0 | absent |
 | direct.init | - | 0 | - | 0 | 0 | 0 | 0 | 0 | absent |
 | LC bank 1 island | - | 0 | - | 0 | 0 | 0 | 0 | 0 | absent |
-| VFS Main-RAM reservations | $0140..$1300 | 1344 | 1285 (1241/44/0) | 8 | 0 | 0 | 51 | 0 | present |
+| VFS Main-RAM reservations | $0140..$1300 | 1344 | 774 (730/44/0) | 8 | 512 | 0 | 50 | 0 | present |
 
 #### Notes
 
+- Variant: legacy ProDOS play.po (hosted VFS glue); it does not use direct-only LSEG2/COPYIN_LC/driver arena/Bank 58 tmpfs.
 - Legacy flat has 1 B free below PT_HOLD $A7E8 and no enforced headroom floor; check-kernel-budget.py is the only end-bound gate.
-- Legacy KSEG is full: the trailing file byte $DFFF is the runtime IPCELL_RW snapshot cell referenced by resident CSEG cutseg code, so it is not free headroom.
-- Legacy CSEG has 7,168 B expansion room to $FF00 (31-page cap) but is lazy-loaded on first SYS_CUTOVER; code moved there must obey CSEG common rules and cannot be called pre-cutover.
+- Legacy KSEG is full: the trailing file byte $DFFF is the runtime IPCELL_RW snapshot cell referenced by resident CSEG cutseg code, so it has 0 B protected headroom.
+- Legacy CSEG has 7168 B expansion room to $FF00 (31-page cap) but is lazy-loaded on first SYS_CUTOVER: its 768 B are resident only after cutover, not at boot; code moved there must obey CSEG common rules and cannot be called pre-cutover.
 - Legacy absent rows are deliberate: direct-boot-only regions (CSEG staging artifact aside, LSEG2, COPYIN_LC, driver arena, direct.res/init, Bank 1 island, Bank 58 tmpfs) and the externally pinned hosted VFS Bank-59 image are not built from third_party/src/maux-patched.
-- play.po bytes/hash are recorded as the legacy release image; the ledger attributes flat/segments from MAUXPLAY.SYSTEM and its listing, which play.po hosts.
+- Legacy page-1 P1_LEN includes the vector table (vfsp1.inc: "vector table + code"); the direct profile counts template code plus the 8 B vector table separately. Both profiles count boot-only/transient bounce-window bytes as runtime-reserved, not resident runtime.
+- play.po bytes/hash are recorded as the legacy release image; its /MAUX.SYSTEM member is extracted and compared byte-for-byte with build/MAUXPLAY.SYSTEM, and flat/segments are attributed from that system file and its listing.
 
 #### Source artifacts
 
@@ -130,10 +142,12 @@ Schema `a2-kernel-memory-ledger-v1`. End addresses are exclusive. Resident = cod
 | `third_party/src/maux-patched/build/MAUXPLAY_LSEG` | 2048 | `c8a2dd533d7c542d94081ebabf791bac5610f645424b9fb71325546f0bc48787` |
 | `third_party/src/maux-patched/build/MAUXPLAY.SYSTEM_Output.txt` | 5674884 | `66ebaaf9ca938017f209288f7fa2ccfe40f26c4b82b0b3d88bba41dddc74d8d6` |
 | `third_party/src/maux-patched/build/play.po` | 4194304 | `fea49f59840d8edaf5018552effcf3c2e227fd9212d36d0a19560c63971a452b` |
-| `build/maux-vfs/vfsmaux.map` | 3656 | `1ff49e36b406a6996e4488777c3e2e45b12d78a2953f83e3223b0d6b7c9be146` |
-| `build/maux-vfs/vfsmaux.lst` | 37083 | `ecd3e86fc03f557d73f3ddbfbf67b116c1ca8adaa1130542b19e8048d0ae2a16` |
+| `os/maux/vfs/b59-patches/bank59_vfs.sha256` | 65 | `42d02e2cfc5743146c9812c523e45b95189b17b2b33f1314b45e759e723e1083` |
+| `build/maux-vfs/vfsmaux.map` | 3656 | `4c267399070814f09a426544abdeaba5cdc34929afee16e00c0821b6dca49410` |
+| `build/maux-vfs/vfsmaux.lst` | 37083 | `c8b76f466a004febc6718027cc187bd451ae8770bfcd791f488f9e58500b01c9` |
 | `build/maux-vfs/VRES` | 768 | `ca19dac434b5624c27761afb4de98d3703bc4ae3be3552b2bade0773000eeda9` |
 | `build/maux-vfs/VBOOT` | 512 | `e97e6b086fe70d46ec112c949c9106dcdc0f9cbfddfaa2cb71f38fdd8af5b2a7` |
+
 
 ## Legacy ProDOS compatibility tier evaluation (stock-ROM Enhanced //e)
 
@@ -154,11 +168,14 @@ support": direct-boot remains a stock-ROM Enhanced //e target.
 - **Legacy LSEG:** 2,046 B emitted of 2,048 B: **2 B free**.
 - **Legacy LSEG2:** **absent** in the hosted build.
 - **Legacy CSEG:** 768 B linked of the 31-page `$E000-$FEFF` cap (7,936 B): **7,168 B protected
-  headroom**; it is lazy-loaded on the first `SYS_CUTOVER`, and code in it must obey the LC-common
-  CSEG rules and cannot run before cutover.
-- **Legacy VFS reservations:** page-1 `$0140-$017F` holds the 64 B two-call template (`P1_LEN=56`
-  + 8 B spare); VBOOT `$0800-$09FF` is a 511 B boot-only image with 1 B spare and becomes the
-  512 B bounce buffer; VRES `$1000-$12FF` holds 718 B resident glue with 50 B free.
+  headroom**; it is lazy-loaded on the first `SYS_CUTOVER` (resident only after cutover, not at
+  boot), and code in it must obey the LC-common CSEG rules and cannot run before cutover.
+- **Legacy VFS reservations:** page-1 `$0140-$017F` holds the vector table plus 48 B page-1
+  code template (`P1_LEN=56` includes both, per `vfsp1.inc`; 8 B spare); the direct patched VFS
+  tree counts its 56 B template plus the 8 B vector table separately (full 64 B). VBOOT
+  `$0800-$09FF` is a 511 B boot-only image with 1 B spare and becomes the 512 B bounce buffer;
+  both profiles count the full bounce window as runtime-reserved (0 resident runtime), not
+  resident. VRES `$1000-$12FF` holds 718 B resident glue with 50 B free.
 - **Direct-boot flat:** 33,738 B image, ends `$A3CA`, `PT_HOLD $A7E8`: **1,054 B free** (floor 512
   => 542 B above the enforced floor), with 193 B fixed `ffpage.s` alignment padding inside the image.
   Direct also has KSEG 491 B free (floor 1), LSEG 124 B free (floor 67), LSEG2 249 B free (exactly
@@ -240,14 +257,16 @@ support": direct-boot remains a stock-ROM Enhanced //e target.
 
 ## Verification summary
 
-- `python3 -I -B scripts/check-kernel-memory-ledger.py --self-test` -> PASS (101 checks, including
-  fixture parsing, fail-closed floor/segment/symbol/A2K1/check-lc failures, deterministic JSON and
-  Markdown).
-- `python3 -I -B scripts/test_check_kernel_memory_ledger.py` -> 2 tests PASS.
+- `python3 -I -B scripts/check-kernel-memory-ledger.py --self-test` -> PASS (132 checks, including
+  fixture parsing, computed COPYIN_LC/stack/note cases, conservation and comment-only reference
+  checks, cross-profile bounce/P1_LEN rules, play.po member validation, fail-closed
+  floor/segment/symbol/A2K1/check-lc failures, deterministic JSON and Markdown).
+- `python3 -I -B scripts/test_check_kernel_memory_ledger.py` -> 2 tests PASS (fixture; built
+  `--tmpfs` direct + legacy artifacts variant).
 - `python3 -I -B scripts/check-kernel-memory-ledger.py` on the built base tree -> exit 0, separate
   Direct-Boot and Legacy ProDOS ledgers + source artifact SHA-256 inventory.
-- `scripts/check-kernel-budget.py` (legacy and direct) -> PASS (1 B legacy, 1,054 B direct, 0
-  kernel references to VFS reservations).
+- `scripts/check-kernel-budget.py` (legacy and direct) -> PASS (1 B legacy, 1,054 B direct; VFS
+  reservation windows clear).
 - `scripts/check-lc-map.py --obj-dir build/direct/obj` -> PASS (COPYIN tail/socket ABI clear).
 - `scripts/check-banked-kernel-abi.py build/direct/maux/build` -> PASS (all floors met; LSEG2 249 B
   exactly; bank1 2,272 B island; B59 checks).
