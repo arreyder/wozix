@@ -253,6 +253,9 @@ future retry rather than re-enter immediately. Use 2/6/18 tick active
 cadence from base, but extend truly quiet sessions and listener to a
 shared 30-tick (500 ms) cadence if budget below requires it. PTY readiness
 remains immediate; coalesce quantum/reap work into the same sleep.
+As built (A2-3623, bar 3): while a session is occupied the listener is
+checked every 60 ticks (1 s); at 30 one quiet session cost 16% more
+cycles than the one-session relay it replaced.
 Reap at each chip quiet scan and whenever PTY EOF observed. With no
 clients 12-tick listener cadence is allowed if measured idle meets target.
 Timerless stock kernel cannot achieve the sleep target; gate mode on

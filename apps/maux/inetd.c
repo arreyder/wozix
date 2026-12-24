@@ -127,11 +127,12 @@ static int is_telnet(const struct inetd_service *svc)
  * service's real accept/relay latency instead of every tick.  The PTY side
  * of a session stays event-driven; only the chip check is periodic. */
 #define INETD_LISTEN_POLL_TICKS 12      /* idle listener, no sessions: 200 ms */
-/* A2-3481 §3: extend truly quiet sessions and the listener to a shared
- * 30-tick (500 ms) cadence when a session is occupied -- the 12/18 tick
- * phase mix cost one wake per ~7 ticks and missed the idle budget.  With
- * no clients the 12-tick listener cadence still passes the idle gate. */
-#define INETD_QUIET_TICKS 30            /* shared quiet cadence: 500 ms */
+/* A2-3623 (bar 3): while a session is occupied the listener is checked
+ * once a second.  Each check is a chip poll, and at 500 ms one quiet
+ * session cost 16% more cycles than the one-session relay this replaced;
+ * at 1 s it costs 1% more.  A further caller may wait that long to be
+ * admitted.  With no clients the 12-tick listener cadence applies. */
+#define INETD_QUIET_TICKS 60            /* listener, occupied: 1 s */
 /* A2-2965/A2-3525: telnet child->client TX is coalesced into a 512 B
  * buffer (the W5100 socket layer's SK_CAP in w5100.s) and flushed once
  * per full buffer; child reads repeat in a round until the buffer is
