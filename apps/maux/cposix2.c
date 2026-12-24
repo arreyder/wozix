@@ -84,8 +84,21 @@ int main(void)
     /* ioctl TIOCGWINSZ */
     CHECK(ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40 && ws.ws_row >= 24, "ioctl TIOCGWINSZ");
 
-    /* process/user ids */
-    CHECK(getppid() > 0 && getuid() == 0 && geteuid() == 0 && getgid() == 0 && getegid() == 0, "ids");
+    /* process/user ids. A2-3519: the direct-boot kernel answers root; a
+     * kernel without SYS_CRED (stock maux) has no credentials to give and
+     * the SDK fails closed, never reporting uid/gid 0. */
+    {
+        uid_t u = 7;
+        gid_t g = 7;
+
+        if (maux_getcred(&u, &g) == 0)
+            CHECK(getppid() > 0 && u == 0 && g == 0 && getuid() == 0 &&
+                  geteuid() == 0 && getgid() == 0 && getegid() == 0, "ids");
+        else
+            CHECK(getppid() > 0 && errno == ENOSYS && u == 7 && g == 7 &&
+                  getuid() == (uid_t)-1 && geteuid() == (uid_t)-1 &&
+                  getgid() == (gid_t)-1 && getegid() == (gid_t)-1, "ids");
+    }
 
     /* CLOCK_MONOTONIC */
 #ifdef CLOCK_MONOTONIC
