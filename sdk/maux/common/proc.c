@@ -57,28 +57,24 @@ static char *putvec(char *p, char *const v[], unsigned char count, char ***out)
     return p;
 }
 
+/* Sizing and filling are separate so maux_spawn() and maux_spawn_buf() each
+ * walk the vectors once: sizing twice grew msh by 204 B of heap. */
 unsigned maux_spawn_need(const char *path, char *const argv[],
-                         char *const envp[])
+                         char *const envp[], unsigned char *argc,
+                         unsigned char *envc)
 {
-    unsigned char argc, envc;
-    return strlen(path) + 1 + vecsize(argv, &argc) + vecsize(envp, &envc);
+    return strlen(path) + 1 + vecsize(argv, argc) + vecsize(envp, envc);
 }
 
-/* A2-3525: spawn using caller-provided static scratch (no malloc/free in
- * bounded daemons such as inetd). */
-int maux_spawn_buf(const char *path, char *const argv[], const unsigned char *fdact,
-                   char *const envp[], char *buf, unsigned cap)
+/* buf holds at least the maux_spawn_need() bytes for these vectors. */
+int maux_spawn_fill(char *buf, const char *path, char *const argv[],
+                    const unsigned char *fdact, char *const envp[],
+                    unsigned char argc, unsigned char envc)
 {
-    unsigned char argc, envc;
-    unsigned r;
-    unsigned need;
     char *p;
     char **av, **ev = 0;
     void *parm[4];
 
-    need = strlen(path) + 1 + vecsize(argv, &argc) + vecsize(envp, &envc);
-    if (!buf || cap < need)
-        return fail(MAUX_ERR_NOMEM);
     p = hicopy(buf, path);
     p = putvec(p, argv, argc, &av);
     if (envp)
@@ -87,8 +83,19 @@ int maux_spawn_buf(const char *path, char *const argv[], const unsigned char *fd
     parm[1] = av;
     parm[2] = (void *)fdact;
     parm[3] = ev;
-    r = maux_syscall_a(SYS_SPAWN, parm);
-    return result(r);
+    return result(maux_syscall_a(SYS_SPAWN, parm));
+}
+
+/* A2-3525: spawn using caller-provided static scratch (no malloc/free in
+ * bounded daemons such as inetd). */
+int maux_spawn_buf(const char *path, char *const argv[], const unsigned char *fdact,
+                   char *const envp[], char *buf, unsigned cap)
+{
+    unsigned char argc, envc;
+    unsigned need = maux_spawn_need(path, argv, envp, &argc, &envc);
+    if (!buf || cap < need)
+        return fail(MAUX_ERR_NOMEM);
+    return maux_spawn_fill(buf, path, argv, fdact, envp, argc, envc);
 }
 
 int maux_wait(unsigned char *status)

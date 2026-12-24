@@ -14,7 +14,11 @@ int __osmaperrno(unsigned char oserror);
 /* fileio.c */
 extern unsigned char maux_path[65];
 unsigned maux_spawn_need(const char *path, char *const argv[],
-                         char *const envp[]);
+                         char *const envp[], unsigned char *argc,
+                         unsigned char *envc);
+int maux_spawn_fill(char *buf, const char *path, char *const argv[],
+                    const unsigned char *fdact, char *const envp[],
+                    unsigned char argc, unsigned char envc);
 unsigned char maux_mkpath(unsigned char *dst, const char *name);
 int maux_fail(unsigned char code);                /* sets errno, returns -1 */
 /* vfs_sys.c: pure splitter for the 28-byte LE statfs wire block into the
