@@ -13,8 +13,8 @@
  * oversized real-world headers no longer fail), prints headers only with
  * -I (first LAN_HDR_MAX-1 captured bytes), and writes the body to stdout
  * or atomically to -o outfile (temp + same-directory rename). Exit 0 on
- * 2xx, non-zero on a transport error or a non-2xx status. Redirects on the
- * W5100/netd paths carry plain HTTP only.
+ * 2xx, non-zero on a transport error, an output write error or a non-2xx
+ * status. Redirects on the W5100/netd paths carry plain HTTP only.
  *
  * A2-1397: an https:// URL goes through the A2CoGS card instead, which
  * terminates TLS 1.2 itself (certificate verified on the card): the owned
@@ -190,20 +190,28 @@ static void usage(void)
 /* The reply goes out with write(), not stdio: the full stdio a program like this links
  * writes stdout one byte a system call, 540 cycles each (A2-992: 8 KiB took 4.4 M cycles
  * of them). A failed write is noted and reported at the end. */
-static int out_failed;
+static int out_error;
 
 static void put(int fd, const void *data, unsigned n)
 {
     const char *p = data;
-    while (n && !out_failed) {
+    while (n && !out_error) {
         int k = write(fd, p, n);
         if (k <= 0)
-            out_failed = 1;
+            out_error = errno ? errno : EIO;
         else {
             p += k;
             n -= (unsigned)k;
         }
     }
+}
+
+/* A local output failure is not a transport error. Report the target and
+ * saved errno without pulling in strerror() (ksockcli.h: it costs ~4 KiB). */
+static void report_out_error(const char *outfile)
+{
+    fprintf(stderr, "httpget: cannot write %s (errno %d)\n",
+            outfile ? outfile : "stdout", out_error);
 }
 
 /* The reply comes from a chip socket, or (-1) from the gateway connection. */
@@ -277,7 +285,7 @@ static int https_get(const char *url, const char *outfile, int headers_only)
         err = 1;
     }
     lan_hdrscan_init(&scan, nbuf.cx.hdr, LAN_HDR_MAX - 1);
-    while (!err) {
+    while (!err && !out_error) {
         int r = cogs_aq_poll(aq, &ev);
         const unsigned char *p = cogs_aq_payload(aq);
 
@@ -328,7 +336,7 @@ static int https_get(const char *url, const char *outfile, int headers_only)
     cogs_aq_close(aq);
     if (!err && headers_only && hlen > 0)
         put(out, nbuf.cx.hdr, (unsigned)hlen);
-    if (out_failed)
+    if (out_error)
         err = 1;
     if (out != 1) {
         close(out);
@@ -338,6 +346,10 @@ static int https_get(const char *url, const char *outfile, int headers_only)
         } else {
             (void)remove(tmp);
         }
+    }
+    if (out_error) {
+        report_out_error(outfile);
+        return 1;
     }
     if (err || status < 0) {
         fprintf(stderr, "httpget: transport error\n");
@@ -486,7 +498,7 @@ int main(int argc, char *argv[])
                 } else {
                     err = 1; /* header exceeds the one-shot IPC reply (2048 B) */
                 }
-                if (out_failed)
+                if (out_error)
                     err = 1;
                 if (out != 1) {
                     close(out);
@@ -496,6 +508,10 @@ int main(int argc, char *argv[])
                     } else {
                         (void)remove(tmp);
                     }
+                }
+                if (out_error) {
+                    report_out_error(outfile);
+                    return 1;
                 }
                 if (err || status < 0) {
                     fprintf(stderr, "httpget: transport error\n");
@@ -542,7 +558,7 @@ int main(int argc, char *argv[])
     {
         lan_hdrscan_t scan;
         lan_hdrscan_init(&scan, hdr, sizeof hdr - 1);
-        while (!err && !scan.done) {
+        while (!err && !out_error && !scan.done) {
             int r = reply_read(buf, BUF_MAX);
             unsigned used = 0;
             if (r < 0) {
@@ -561,14 +577,14 @@ int main(int argc, char *argv[])
                     put(out, buf + used, (unsigned)r - used);
             }
         }
-        if (!scan.done)
+        if (!scan.done && !out_error)
             err = 1;                            /* EOF/error before terminator */
         hlen = scan.hlen;
         hdr[hlen] = '\0';
     }
 
     /* Phase 2: stream the rest of the body (unless -I or already failed). */
-    if (!headers_only && !err && status >= 0) {
+    if (!headers_only && !err && status >= 0 && !out_error) {
         for (;;) {
             int r = reply_read(buf, BUF_MAX);
             if (r < 0) {
@@ -578,9 +594,11 @@ int main(int argc, char *argv[])
             if (r == 0)
                 break;
             put(out, buf, (unsigned)r);
+            if (out_error)
+                break;                          /* close the peer promptly */
         }
     }
-    if (out_failed)
+    if (out_error)
         err = 1;
     if (out != 1) {
         close(out);
@@ -593,6 +611,10 @@ int main(int argc, char *argv[])
     }
     reply_close();
 
+    if (out_error) {
+        report_out_error(outfile);
+        return 1;
+    }
     if (err || status < 0) {
         fprintf(stderr, "httpget: transport error\n");
         return 1;
