@@ -1236,14 +1236,17 @@ lookup_child:
         sta     $04
         lda     #>node
         sta     $05
-        lda     lk_blk
-        ldx     lk_blk+1
         stz     $06
         stz     $07
         lda     #<.Llc_z
         sta     $08
         lda     #>.Llc_z
         sta     $09
+        ; A:X carry the low 16 bits of the block argument: load them after
+        ; the pointer setup above (lda #>.Llc_z clobbered A with the address
+        ; high byte, so mx_zone_at looked up a hole and every call fell back).
+        lda     lk_blk
+        ldx     lk_blk+1
         jsr     mx_zone_at
         cpx     #0
         beq     .Llc_za_x0

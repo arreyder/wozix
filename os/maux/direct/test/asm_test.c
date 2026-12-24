@@ -14,6 +14,7 @@ int mx_dirfind(const uint8_t *zone, unsigned first, unsigned end, const uint8_t 
 uint8_t mx_namecpy(char *dst, const uint8_t *src);
 void mx_zero(uint8_t *p, unsigned from, unsigned to);
 void pd_to_prodos(uint32_t t, uint8_t *out);
+uint8_t lookup_child(char *path);
 
 static uint32_t rng = 0x2468ACE1u;
 static uint8_t rnd(void)
@@ -73,6 +74,66 @@ const uint8_t *mx_cache_get(void *fs, uint32_t zone)
     return bitmap + (zone - ZONE0) * 1024u;
 }
 void mx_irq_gap(void) { gaps++; }
+
+/* A2-3539: lookup_child() fixtures.  The assembly passes a 32-bit block in
+ * A:X:rc6:rc7 and the first 16 bits must survive pointer setup; these mocks
+ * model a two-block parent directory and a direct-zone VFS read path. */
+uint8_t node[64];
+uint16_t ino, lk_ino, lk_blk;
+static uint16_t lc_lookup_calls, lc_zone_calls, lc_read_calls;
+static uint32_t lc_last_block;
+static int16_t lc_lookup_ret, lc_read_ret;
+static uint8_t lc_perm_ret, lc_parent_dir = 1;
+
+int mx_lookup(void *fs, const char *path, uint16_t *out_ino, void *out_node)
+{
+    uint8_t *n = (uint8_t *)out_node;
+
+    (void)fs;
+    lc_lookup_calls++;
+    if (lc_lookup_ret)
+        return lc_lookup_ret;
+    if (strcmp(path, "/bin") && strcmp(path, "/"))
+        return -2;
+    *out_ino = 2;
+    memset(n, 0, 64);
+    n[0] = 0xED;
+    n[1] = lc_parent_dir ? 0x41 : 0x81;
+    n[9] = 8;                           /* size 2048, two 1 KiB blocks */
+    n[24] = 5;                          /* zone[0] */
+    n[28] = 6;                          /* zone[1] */
+    return 0;
+}
+
+uint8_t mx_perm(const void *in, uint8_t want)
+{
+    (void)in;
+    (void)want;
+    return lc_perm_ret;
+}
+
+int mx_zone_at(void *fs, const void *in, uint32_t block, uint32_t *z_out)
+{
+    (void)fs;
+    (void)in;
+    lc_zone_calls++;
+    lc_last_block = block;
+    *z_out = block < 2 ? 5u + block : 0u;
+    return 0;
+}
+
+int mx_read_inode(void *fs, uint16_t ino_val, void *out_node)
+{
+    (void)fs;
+    (void)ino_val;
+    lc_read_calls++;
+    if (lc_read_ret)
+        return lc_read_ret;
+    memset(out_node, 0, 64);
+    ((uint8_t *)out_node)[0] = 0xA4;
+    ((uint8_t *)out_node)[1] = 0x81;    /* regular file */
+    return 0;
+}
 
 static void test_zero(void)
 {
@@ -145,14 +206,19 @@ static void test_count_free(void)
     }
 }
 
-static void put_entry(unsigned slot, unsigned ino, const char *name)
+static void put_entry_buf(uint8_t *z, unsigned slot, unsigned ino, const char *name)
 {
-    uint8_t *e = zone + slot * 32;
+    uint8_t *e = z + slot * 32;
 
     memset(e, 0, 32);
     e[0] = (uint8_t)ino;
     e[1] = (uint8_t)(ino >> 8);
     memcpy(e + 2, name, strlen(name) > 30 ? 30 : strlen(name));
+}
+
+static void put_entry(unsigned slot, unsigned ino, const char *name)
+{
+    put_entry_buf(zone, slot, ino, name);
 }
 
 static void test_dirfind(void)
@@ -200,6 +266,140 @@ static void test_dirfind(void)
     CHECK(mx_dirfind(zone, 0, 0, (const uint8_t *)"last", 4) == -1, "dirfind with an empty range");
 }
 
+
+/* A2-3539: lookup_child() must pass block 0.. in A:X to mx_zone_at after
+ * setting the pointer arguments, resume at lk_blk and fall back cleanly. */
+static void test_lookup_child(void)
+{
+    char path[40];
+    uint8_t *b0, *b1;
+    uint8_t r;
+    uint16_t z0, r0;
+    unsigned i;
+
+    bad_zone = 0xFFFFu;
+    memset(bitmap, 0, sizeof bitmap);
+    b0 = bitmap + (5u - ZONE0) * 1024u;
+    b1 = bitmap + (6u - ZONE0) * 1024u;
+    put_entry_buf(b0, 0, 10, "alpha");
+    put_entry_buf(b0, 1, 11, "beta");
+    put_entry_buf(b1, 0, 12, "gamma");
+
+    lc_lookup_ret = lc_read_ret = 0;
+    lc_perm_ret = 0;
+    lc_parent_dir = 1;
+    lc_lookup_calls = lc_zone_calls = lc_read_calls = 0;
+    lc_last_block = 0xFFFFFFFFu;
+    ino = 0; lk_ino = 0; lk_blk = 0;
+    memset(node, 0, sizeof node);
+
+    strcpy(path, "/bin/alpha");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    r = lookup_child(path);
+    CHECK(r == 0 && ino == 10 && lk_ino == 2 && lk_blk == 0 &&
+          lc_zone_calls - z0 == 1 && lc_read_calls - r0 == 1 &&
+          lc_last_block == 0 && !strcmp(path, "/bin/alpha"),
+          "lookup_child /bin/alpha: r %u ino %u lk %u/%u block %lu path '%s'",
+          r, ino, lk_ino, lk_blk, (unsigned long)lc_last_block, path);
+
+    strcpy(path, "/bin/beta");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    r = lookup_child(path);
+    CHECK(r == 0 && ino == 11 && lk_ino == 2 && lk_blk == 0 &&
+          lc_zone_calls - z0 == 1 && lc_read_calls - r0 == 1 &&
+          lc_last_block == 0 && !strcmp(path, "/bin/beta"),
+          "lookup_child /bin/beta reuses block 0: r %u ino %u block %lu",
+          r, ino, (unsigned long)lc_last_block);
+
+    strcpy(path, "/bin/gamma");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    r = lookup_child(path);
+    CHECK(r == 0 && ino == 12 && lk_ino == 2 && lk_blk == 1 &&
+          lc_zone_calls - z0 == 2 && lc_read_calls - r0 == 1 &&
+          lc_last_block == 1 && !strcmp(path, "/bin/gamma"),
+          "lookup_child /bin/gamma advances to block 1: r %u ino %u blk %u",
+          r, ino, lk_blk);
+
+    strcpy(path, "/bin/alpha");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    r = lookup_child(path);
+    CHECK(r == 1 && lk_ino == 0 && lc_zone_calls - z0 == 1 &&
+          lc_read_calls == r0 && lc_last_block == 1 &&
+          !strcmp(path, "/bin/alpha"),
+          "lookup_child before the hint falls back and clears it: r %u lk %u",
+          r, lk_ino);
+
+    strcpy(path, "/bin/alpha");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    r = lookup_child(path);
+    CHECK(r == 0 && ino == 10 && lk_ino == 2 && lk_blk == 0 &&
+          lc_zone_calls - z0 == 1 && lc_read_calls - r0 == 1 &&
+          lc_last_block == 0 && !strcmp(path, "/bin/alpha"),
+          "lookup_child restarts from block 0 after a miss: r %u ino %u",
+          r, ino);
+
+    strcpy(path, "/bin/zzz");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    r = lookup_child(path);
+    CHECK(r == 1 && lk_ino == 0 && lc_zone_calls - z0 == 2 &&
+          lc_read_calls == r0 && lc_last_block == 1 &&
+          !strcmp(path, "/bin/zzz"),
+          "lookup_child absent leaf scans both blocks then falls back: r %u", r);
+
+    strcpy(path, "/bin/beta");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    lc_read_ret = -5;
+    r = lookup_child(path);
+    lc_read_ret = 0;
+    CHECK(r == 1 && lk_ino == 0 && lc_zone_calls - z0 == 1 &&
+          lc_read_calls - r0 == 1 && lc_last_block == 0 &&
+          !strcmp(path, "/bin/beta"),
+          "lookup_child inode-read failure falls back: r %u lk %u", r, lk_ino);
+
+    strcpy(path, "/bin/alpha");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    lc_perm_ret = 1;
+    r = lookup_child(path);
+    lc_perm_ret = 0;
+    CHECK(r == 1 && lk_ino == 0 && lc_zone_calls == z0 &&
+          lc_read_calls == r0 && !strcmp(path, "/bin/alpha"),
+          "lookup_child permission denial falls back before any zone: r %u", r);
+
+    strcpy(path, "/bin/alpha");
+    lc_parent_dir = 0;
+    r = lookup_child(path);
+    lc_parent_dir = 1;
+    CHECK(r == 1 && !strcmp(path, "/bin/alpha"),
+          "lookup_child non-directory parent falls back: r %u path '%s'", r, path);
+
+    strcpy(path, "/bin/alpha");
+    lc_lookup_ret = -5;
+    r = lookup_child(path);
+    lc_lookup_ret = 0;
+    CHECK(r == 1 && !strcmp(path, "/bin/alpha"),
+          "lookup_child parent lookup failure restores slash: r %u path '%s'", r, path);
+
+    strcpy(path, "alpha");
+    r = lookup_child(path);
+    CHECK(r == 1 && !strcmp(path, "alpha"), "lookup_child without a slash falls back");
+    strcpy(path, "/bin/");
+    r = lookup_child(path);
+    CHECK(r == 1 && !strcmp(path, "/bin/"), "lookup_child empty leaf falls back");
+    memcpy(path, "/bin/", 5);
+    for (i = 0; i < 31; i++)
+        path[5 + i] = 'a';
+    path[36] = 0;
+    r = lookup_child(path);
+    CHECK(r == 1 && path[5] == 'a' && path[35] == 'a' && path[36] == 0,
+          "lookup_child 31-character leaf falls back");
+
+    strcpy(path, "/alpha");
+    z0 = lc_zone_calls; r0 = lc_read_calls;
+    r = lookup_child(path);
+    CHECK(r == 0 && ino == 10 && lc_zone_calls - z0 == 1 &&
+          lc_read_calls - r0 == 1 && !strcmp(path, "/alpha"),
+          "lookup_child root-child parent path resolves: r %u ino %u", r, ino);
+}
 
 /* A2-2961: b59asm.s pd_to_prodos against the original compiled-C algorithm */
 static void ref_to_prodos(uint32_t t, uint8_t *out)
@@ -379,6 +579,7 @@ int main(void)
     test_namecpy();
     test_to_prodos();
     test_mount_helpers();
+    test_lookup_child();
     printf("asm_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }
