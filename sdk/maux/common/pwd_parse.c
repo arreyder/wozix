@@ -134,10 +134,21 @@ static int pp_next_line(const char *text, int len, int *offset,
         return -1;
     while (i < len) {
         int eol = i;
+        int end;
         while (eol < len && text[eol] != '\n')
             eol++;
+        /* A2-3555 (gh#44): records are LF-terminated; strip the CR of a
+         * CRLF terminator and trailing spaces/tabs so CRLF group/passwd
+         * lines parse identically to LF records.  A CR-only or Apple II
+         * high-bit $8D file has no interior LF, so it stays one record
+         * (the legacy pinned behavior). */
+        end = eol;
+        while (end > i && (text[end - 1] == '\r' ||
+                           text[end - 1] == ' ' ||
+                           text[end - 1] == '\t'))
+            end--;
         *lp = text + i;
-        *le = text + eol;
+        *le = text + end;
         *offset = eol + 1;
         if (!pp_line_bad(*lp, *le))
             return 0;

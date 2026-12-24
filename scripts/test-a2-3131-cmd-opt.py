@@ -24,9 +24,10 @@ Coverage:
     clusters, extra operands), '--', '-' and unknown-user rc1 diagnostics;
     default uid/euid/gid/egid/groups formatting and all -u/-g/-G/-n
     combinations/fixed order for self and named users; /etc/passwd and
-    /etc/group LF/CRLF/CR/Apple II $8D, missing EOF newline, comments,
-    malformed/short/overlong ids, duplicate uid/name/gid, CRLF group
-    supplementary membership pinned as known-defect XFAIL (gh#44),
+    /etc/group LF/CR/CRLF/Apple II $8D, mixed LF/CRLF, final unterminated
+    record, trailing spaces/tabs before LF/CRLF/EOF (gh#44 CRLF group
+    supplementary membership fixed), missing EOF newline, comments,
+    malformed/short/overlong ids, duplicate uid/name/gid,
     2047/1023 slurp caps, 16-group cap/dedup, group-name fallback, nominal
     cred branches, SYS_CRED failure handling pinned as known-defect XFAIL
     (gh#45), stdin ignored and stdout pipe parity.
@@ -57,10 +58,12 @@ build/tools/a2minix and their size and sha256 are printed as provenance only
 built outputs exist the suite verifies the extracted bytes equal those
 outputs; the behavior cases decide pass/fail.  uname is the patched maux
 assembly build; whoami/id/hostname are the LLVM-MOS builds.
-Known defects are pinned as named XFAIL cases: CRLF /etc/group dropping
-supplementary membership (gh#44), and failed SYS_CRED calls reporting uid/gid
-0 or bogus partial ids (gh#45); fixing one yields XPASS so the pin must be
-removed, and --strict fails while any known defect remains.
+Known defects are pinned as named XFAIL cases: failed SYS_CRED calls
+reporting uid/gid 0 or bogus partial ids (gh#45); fixing one yields XPASS so
+the pin must be removed, and --strict fails while any known defect remains.
+gh#43 (uname usage missing trailing CR) was fixed in A2-3554 and gh#44
+(CRLF /etc/group dropping supplementary membership) was fixed in A2-3555; both
+are now ordinary coverage.
 A fresh card-less --host-only checkout runs only tracked structural/wiring
 checks and reports SKIP (not PASS) for the unrun shipped-binary stage; an
 explicitly missing --card/bin-dir is a setup failure (rc 2), never a pass.
@@ -254,7 +257,9 @@ def pp_next_lines(data: bytes, limit: int) -> Iterable[bytes]:
         eol = data.find(b"\n", pos)
         if eol < 0:
             eol = n
-        line = data[pos:eol]
+        # A2-3555/gh#44: pwd_parse.c strips the CR of a CRLF terminator and
+        # trailing spaces/tabs at end of record; CR-only/$8D stays one record.
+        line = data[pos:eol].rstrip(b" \t\r")
         pos = eol + 1
         if not line or line[0] in (0x23, 0x0A, 0x0D):
             continue
@@ -1219,8 +1224,8 @@ def whoami_passwd_parser_edges(g: Guest) -> None:
     eq("hdr2047 len", len(hdr2047), 2047)
     check_whoami(g, [], uid=7, passwd=hdr2047 + b"target:x:7:7::/:/bin/sh\n",
                  literal=hi("7"))
-    # CRLF minimal 4-field lines: gid field carries \r -> invalid
-    check_whoami(g, [], uid=5, passwd=b"five:x:5:5\r\n", literal=hi("5"))
+    # CRLF minimal 4-field lines parse cleanly after gh#44 line-end fix
+    check_whoami(g, [], uid=5, passwd=b"five:x:5:5\r\n", literal=hi("five"))
     # high-bit name bytes are copied verbatim into passwd name then text-mode
     check_whoami(g, [], uid=9, passwd=b"hi\xe9:x:9:9::/:/bin/sh\n",
                  literal=text_encode(b"hi\xe9\n"))
@@ -1387,11 +1392,54 @@ def id_self_named_option_matrix(g: Guest) -> None:
 @case("id_passwd_group_parser_edges", "id")
 def id_passwd_group_parser_edges(g: Guest) -> None:
     crlf_pw = CARD_PASSWD.replace(b"\n", b"\r\n")
-    # CRLF /etc/group dropping supplementary membership is known defect gh#44,
-    # pinned in xfail_id_crlf_group_membership below; LF group + CRLF passwd
-    # and the other line-ending checks remain ordinary coverage.
+    crlf_grp = CARD_GROUP.replace(b"\n", b"\r\n")
+    # gh#44 fixed: CRLF /etc/group and /etc/passwd keep supplementary group
+    # membership (LF/CRLF native text line endings).
     check_id(g, ["apple"], passwd=crlf_pw, group=CARD_GROUP,
              literal=CARD_ID_APPLE)
+    check_id(g, ["apple"], passwd=CARD_PASSWD, group=crlf_grp,
+             literal=CARD_ID_APPLE)
+    check_id(g, ["apple"], passwd=crlf_pw, group=crlf_grp,
+             literal=CARD_ID_APPLE)
+    check_id(g, ["-Gn", "apple"], passwd=CARD_PASSWD, group=crlf_grp,
+             literal=hi("users wheel"))
+    check_id(g, ["-Gn", "apple"], passwd=crlf_pw, group=crlf_grp,
+             literal=hi("users wheel"))
+    check_id(g, ["-G", "apple"], passwd=crlf_pw, group=crlf_grp,
+             literal=hi("100 10"))
+    check_id(g, [], uid=1000, gid=100, passwd=crlf_pw, group=crlf_grp,
+             literal=CARD_ID_APPLE)
+    # mixed LF/CRLF records and a final unterminated CRLF record
+    mixed_grp = (b"root:x:0:\n"
+                 b"wheel:x:10:apple\r\n"
+                 b"bin:x:1:\r\n"
+                 b"users:x:100:apple\r\n")
+    check_id(g, ["-Gn", "apple"], passwd=CARD_PASSWD, group=mixed_grp,
+             literal=hi("users wheel"))
+    unterminated_grp = (b"root:x:0:\r\n"
+                        b"wheel:x:10:apple\r\n"
+                        b"users:x:100:apple")
+    check_id(g, ["apple"], passwd=CARD_PASSWD, group=unterminated_grp,
+             literal=CARD_ID_APPLE)
+    # trailing spaces/tabs before LF/CRLF/EOF are ignored per record
+    ws_grp = (b"root:x:0: \t\n"
+              b"wheel:x:10:apple \t\r\n"
+              b"users:x:100:apple  \n")
+    check_id(g, ["apple"], passwd=CARD_PASSWD, group=ws_grp,
+             literal=CARD_ID_APPLE)
+    check_id(g, ["-Gn", "apple"], passwd=CARD_PASSWD, group=ws_grp,
+             literal=hi("users wheel"))
+    ws_pw = (b"root:x:0:0:root:/root:/bin/msh \t\r\n"
+             b"apple:x:1000:100:Apple User:/home/apple:/bin/msh  \n")
+    check_id(g, ["apple"], passwd=ws_pw, group=CARD_GROUP,
+             literal=CARD_ID_APPLE)
+    check_id(g, ["apple"], passwd=CARD_PASSWD,
+             group=b"wheel:x:10:apple \t",
+             literal=hi("uid=1000(apple) gid=100(100) groups=100(100),10(wheel)"))
+    # exit codes on CRLF/trailing-whitespace fixtures: unknown rc1, usage rc2
+    check_id(g, ["ghost"], passwd=crlf_pw, group=crlf_grp,
+             literal_err=text_encode(b"id: ghost: no such user\n"))
+    check_id(g, ["-x"], passwd=ws_pw, group=ws_grp)
     cr_pw = PASSWD_NOHDR.replace(b"\n", b"\r")
     a2_pw = PASSWD_NOHDR.replace(b"\n", b"\x8d")
     check_id(g, ["root"], passwd=cr_pw, group=CARD_GROUP,
@@ -2135,33 +2183,8 @@ def stdin_pipe_all_four_tools(g: Guest) -> None:
 
 
 # ---------------------------------------------------------------------------
-# named known-defect XFAIL pins (gh#44, gh#45)
+# named known-defect XFAIL pins (gh#45)
 # ---------------------------------------------------------------------------
-@xfail("xfail_id_crlf_group_membership", "id", "gh#44",
-       "CRLF /etc/group silently drops supplementary membership")
-def xfail_id_crlf_group_membership(g: Guest) -> None:
-    crlf_pw = CARD_PASSWD.replace(b"\n", b"\r\n")
-    crlf_grp = CARD_GROUP.replace(b"\n", b"\r\n")
-    dropped = hi("uid=1000(apple) gid=100(users) groups=100(users)")
-    probes = [
-        ("passwd+group CRLF", ["apple"],
-         {"PASSWD": crlf_pw, "GROUP": crlf_grp}, dropped, CARD_ID_APPLE),
-        ("passwd+group CRLF -Gn", ["-Gn", "apple"],
-         {"PASSWD": crlf_pw, "GROUP": crlf_grp}, hi("users"),
-         hi("users wheel")),
-        ("group CRLF", ["apple"],
-         {"PASSWD": CARD_PASSWD, "GROUP": crlf_grp}, dropped,
-         CARD_ID_APPLE),
-    ]
-    for label, args, files, known_out, contract_out in probes:
-        res = g.run("id", args, files=files)
-        actual = (res.rc, res.out, res.err)
-        known = (0, known_out, b"")
-        contract = (0, contract_out, b"")
-        defect_probe("id %s" % label, actual, known,
-                     lambda a, c=contract: a == c)
-
-
 @xfail("xfail_whoami_cred_failure_zero_ids", "whoami", "gh#45",
        "failed SYS_CRED calls give zero/partial uid bytes (root/768/232)")
 def xfail_whoami_cred_failure_zero_ids(g: Guest) -> None:

@@ -41,7 +41,8 @@ PINNED = {
     # toolchain; d9e09dbf is the deterministic CI card build of this branch in
     # ci #664 on the bench-b /opt/apple2-toolchains compiler (lc-build-id
     # hashes compiler bytes, so the same source yields distinct exact binaries).
-    # Every accepted image is an exact (size, sha256) pin -- no worktree fallback.
+    # These historical exact pins stay accepted; current builds are verified by
+    # the toolchain-independent masked LC build-id invariant below.
     "awk": [
         (45445, "0eb8dd87ec05d609f99b0a0e8e8218cd61c744368ca3371a10fd9b7f278be7fd"),
         (45445, "8b3f6a59f5351747c828bc509f3c5bfe8729c2e0a2e3e3fbc01720c29ab52521"),
@@ -52,6 +53,17 @@ PINNED = {
         (15655, "e9239e6f7ba557921a9409be318881e31c4f437359c117f7951577e470c0a6d9"),
         (16139, "81a44599724320eaf1366da832783e003bc9785da93e473a524ffbddd0bc84ee"),
     ],
+}
+
+# Toolchain-independent provenance for LC binaries: scripts/lc-build-id.py
+# hashes the compiler binary and libmaux.a into __maux_lc_build_id, stamped
+# twice in an LC binary (the "MLC1" + 4-byte id at .lc and in low .rodata).
+# Exact SHA-256 therefore varies between the local repaired HOST toolchain and
+# bench-b /opt/apple2-toolchains even for identical 65C02 code.  For awk require
+# size 45445 plus SHA-256 with those two 4-byte build-id words masked to zero;
+# every other byte stays pinned and any code or layout change fails closed.
+MASKED_LC_PIN = {
+    "awk": (45445, "969d2667c07cd3cc271567dd928d72306b796d605118f81673797cb320d01e60"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
 }
 
 ED_USAGE = b"usage: ed [-s] [-p [prompt]] [--] [file]\n"
@@ -260,7 +272,11 @@ def _(g):
         raw = p.read_bytes()
         sha = hashlib.sha256(raw).hexdigest()
         verify_binary(t, raw, "extracted")
-        print("  provenance /bin/%-3s size=%-5d sha256=%s" % (t, len(raw), sha))
+        extra = ""
+        if t in MASKED_LC_PIN:
+            extra = " lc_masked_sha256=%s" % masked_lc_sha256(raw)
+        print("  provenance /bin/%-3s size=%-5d sha256=%s%s" %
+              (t, len(raw), sha, extra))
 
 
 @case("ed: help/usage, invalid flag, too many operands, -- separator", "ed")
@@ -665,7 +681,8 @@ def cardless_check():
            "suite covers tool %s" % t)
     for marker in ("maux_encode", "maux_decode", "sdk_read_text",
                    "sed_identity", "ed_file_text", "awk_records",
-                   "tr_read_text", "CMDSIM_STDIN_PIPE", "--cardless"):
+                   "tr_read_text", "CMDSIM_STDIN_PIPE", "--cardless",
+                   "masked_lc_sha256", "MASKED_LC_PIN"):
         ck(marker in src, "suite marker: %s" % marker)
     bad_patterns = [
         ("usr-bin-path", re.compile("/usr/" + "bin/")),
@@ -683,6 +700,8 @@ def cardless_check():
     ck("%d" % len(PINNED) == "4", "four tool provenance pins defined")
     ck(all(len(PINNED[t]) >= 1 for t in TOOLS),
        "every tool has a size+sha256 pin")
+    ck(set(MASKED_LC_PIN) == {"awk"} and MASKED_LC_PIN["awk"][0] == 45445,
+       "awk has a masked LC build-id provenance invariant")
     syntax_ok = True
     detail = ""
     if suite.is_file():
@@ -749,10 +768,39 @@ def extract_bins(card, work):
     return bins
 
 
+def masked_lc_sha256(raw):
+    """SHA-256 with both 4-byte __maux_lc_build_id words after MLC1 zeroed."""
+    data = bytearray(raw)
+    sites = 0
+    pos = 0
+    while True:
+        i = data.find(b"MLC1", pos)
+        if i < 0:
+            break
+        if i + 8 > len(data):
+            return None
+        data[i + 4:i + 8] = b"\0\0\0\0"
+        sites += 1
+        pos = i + 4
+    if sites != 2:
+        return None
+    return hashlib.sha256(bytes(data)).hexdigest()
+
+
 def verify_binary(tool, raw, source):
     sha = hashlib.sha256(raw).hexdigest()
     if any(len(raw) == n and sha == h for n, h in PINNED[tool]):
         return
+    masked = MASKED_LC_PIN.get(tool)
+    if masked is not None:
+        want_len, want_msha = masked
+        msha = masked_lc_sha256(raw)
+        if len(raw) == want_len and msha == want_msha:
+            return
+        raise Failure(
+            "%s /bin/%s provenance mismatch: size=%d sha256=%s "
+            "lc-masked-sha256=%s (want size=%d lc-masked-sha256=%s)" %
+            (source, tool, len(raw), sha, msha, want_len, want_msha))
     raise Failure("%s /bin/%s provenance mismatch: size=%d sha256=%s" %
                   (source, tool, len(raw), sha))
 

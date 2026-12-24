@@ -2,7 +2,10 @@
  * host tests (A2-705). Not installed API: the public surface is
  * <pwd.h>/<grp.h>. Parsers work on in-memory file text: blank lines and
  * '#' comments are skipped, malformed lines (missing fields, non-numeric
- * ids, empty name) are skipped, over-long fields truncate safely. */
+ * ids, empty name) are skipped, over-long fields truncate safely. Records
+ * are LF-separated; a trailing CR (CRLF) and trailing spaces/tabs at the
+ * end of a record are stripped (A2-3555/gh#44). CR-only and Apple II
+ * high-bit ($8D) files are not split into records. */
 #ifndef MAUX_PWD_INTERNAL_H
 #define MAUX_PWD_INTERNAL_H
 

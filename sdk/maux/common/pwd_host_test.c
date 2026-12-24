@@ -131,6 +131,69 @@ int main(void)
               "pwd trailing fields default empty");
     }
 
+    /* A2-3555 (gh#44): CRLF records, trailing whitespace, mixed endings. */
+    {
+        const char *crlf_passwd =
+            "root:x:0:0:Super User:/root:/bin/msh\r\n"
+            "apple:x:1000:100:Apple User:/home/apple:/bin/msh\r\n";
+        const char *crlf_group =
+            "root:x:0: \t\r\n"
+            "wheel:x:10:apple \t\r\n"
+            "users:x:100:apple";
+        int cplen = (int)strlen(crlf_passwd);
+        int cglen = (int)strlen(crlf_group);
+        check(maux_pwd_find_name(crlf_passwd, cplen, "apple", &pf) == 0 &&
+              pf.uid == 1000 && pf.gid == 100 &&
+              strcmp(pf.shell, "/bin/msh") == 0,
+              "pwd CRLF record parses cleanly");
+        check(maux_grp_find_name(crlf_group, cglen, "wheel", &gf) == 0 &&
+              gf.gid == 10 && strcmp(gf.members, "apple") == 0,
+              "grp CRLF record strips trailing spaces/tabs in members");
+        check(maux_grp_find_name(crlf_group, cglen, "root", &gf) == 0 &&
+              gf.gid == 0 && gf.members[0] == '\0',
+              "grp CRLF empty member list after trailing whitespace");
+        check(maux_grp_find_name(crlf_group, cglen, "users", &gf) == 0 &&
+              gf.gid == 100 && strcmp(gf.members, "apple") == 0,
+              "grp final unterminated CRLF record parses");
+        off = 0;
+        n = 0;
+        while (maux_grp_next(crlf_group, cglen, &off, &gf) == 0)
+            n++;
+        check(n == 3, "grp CRLF iteration yields all 3 records");
+        off = 0;
+        n = 0;
+        while (maux_pwd_next(crlf_passwd, cplen, &off, &pf) == 0)
+            n++;
+        check(n == 2, "pwd CRLF iteration yields all 2 records");
+    }
+    {
+        const char *mixed_group =
+            "root:x:0:\n"
+            "wheel:x:10:apple\r\n"
+            "bin:x:1:\r\n"
+            "users:x:100:apple\n";
+        int mglen = (int)strlen(mixed_group);
+        off = 0;
+        n = 0;
+        while (maux_grp_next(mixed_group, mglen, &off, &gf) == 0)
+            n++;
+        check(n == 4, "grp mixed LF/CRLF yields all 4 records");
+        check(maux_grp_find_name(mixed_group, mglen, "wheel", &gf) == 0 &&
+              strcmp(gf.members, "apple") == 0,
+              "grp mixed LF/CRLF member list clean");
+    }
+    {
+        /* Legacy pinned behavior: CR-only / $8D files are one record. */
+        const char *cr_only =
+            "root:x:0:0:root:/root:/bin/msh\r"
+            "alice:x:1000:100:Alice:/home/alice:/bin/msh";
+        int crlen = (int)strlen(cr_only);
+        check(maux_pwd_find_name(cr_only, crlen, "root", &pf) == 0 &&
+              pf.uid == 0, "pwd CR-only first record parses");
+        check(maux_pwd_find_name(cr_only, crlen, "alice", &pf) != 0,
+              "pwd CR-only second record stays unparsed");
+    }
+
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

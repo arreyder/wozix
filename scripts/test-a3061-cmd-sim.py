@@ -978,6 +978,19 @@ PASSWD_NONL = (
     b"last:x:1234:234:No NL:/home/last:/bin/msh"
 )
 GROUP_CRLF = GROUP_STD.replace(b"\n", b"\r\n")
+GROUP_TWS = (
+    b"root:x:0: \t\r\n"
+    b"wheel:x:10:alice,bob \t\r\n"
+    b"staff:x:20:alice,carol  \n"
+    b"alicegrp:x:100:alice\t\n"
+    b"games:x:30:bob \n"
+)
+PASSWD_TWS = (
+    b"# fixture /etc/passwd\n"
+    b"root:x:0:0:root:/root:/bin/msh \t\r\n"
+    b"alice:x:1000:100:Alice A:/home/alice:/bin/msh  \r\n"
+    b"bob:x:1001:100:Bobby:/home/bob:/bin/msh\t\n"
+)
 GROUP_CRONLY = (
     b"root:x:0:\r"
     b"wheel:x:10:alice,bob\r"
@@ -1304,9 +1317,23 @@ def build_cases():
         passwd=PASSWD_CRONLY, group=GROUP_STD, out=b"", err=iderr("alice"), exit=1)
     add("id-group-crlf-alice", "id", ("alice",), passwd=PASSWD_STD,
         group=GROUP_CRLF, out=idline(ALICE_DEF))
-    add("id-group-crlf-bob-last-member-lost", "id", ("bob",),
-        passwd=PASSWD_STD, group=GROUP_CRLF,
-        out=idline("uid=1001(bob) gid=100(alicegrp) groups=100(alicegrp)"))
+    add("id-group-crlf-bob", "id", ("bob",),
+        passwd=PASSWD_STD, group=GROUP_CRLF, out=idline(BOB_DEF))
+    add("id-group-crlf-final-unterminated", "id", ("alice",),
+        passwd=PASSWD_STD, group=b"wheel:x:10:alice \t",
+        out=idline("uid=1000(alice) gid=100(100) groups=100(100),10(wheel)"))
+    add("id-group-crlf-trailing-ws-alice", "id", ("alice",),
+        passwd=PASSWD_STD, group=GROUP_TWS, out=idline(ALICE_DEF))
+    add("id-group-crlf-trailing-ws-bob", "id", ("-Gn", "bob"),
+        passwd=PASSWD_STD, group=GROUP_TWS,
+        out=idline("alicegrp wheel games"))
+    add("id-passwd-crlf-trailing-ws-bob", "id", ("bob",),
+        passwd=PASSWD_TWS, group=GROUP_STD, out=idline(BOB_DEF))
+    add("id-passwd-crlf-unknown-exit1", "id", ("nosuch",),
+        passwd=PASSWD_CRLF, group=GROUP_CRLF, out=b"",
+        err=iderr("nosuch"), exit=1)
+    add("id-group-crlf-usage-exit2", "id", ("-x",),
+        passwd=PASSWD_CRLF, group=GROUP_CRLF, out=b"", err=ID_USAGE, exit=2)
     add("id-group-cr-only-root", "id", ("root",), passwd=PASSWD_STD,
         group=GROUP_CRONLY, out=idline("uid=0(root) gid=0(root) groups=0(root)"))
     add("id-group-cr-only-bob", "id", ("-Gn", "bob"), passwd=PASSWD_STD,

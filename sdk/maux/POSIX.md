@@ -33,7 +33,7 @@ compile only. The LLVM driver links with `--gc-sections`.
 | `sys/types.h` | `pid_t` `ssize_t` (int), `off_t` (long), `mode_t` (unsigned) ... |
 | `sys/stat.h` | `struct stat` + ProDOS extras (`st_ptype`, `st_auxtype`, `st_access`, `st_storage`); stat/lstat/fstat/mkdir/chmod/umask/chown/lchown (Phase 4b VFS, A2-732; ENOSYS on stock kernels) |
 | `utime.h` | `struct utimbuf`, utime/utimes (Phase 4b VFS, A2-732; ENOSYS on stock kernels) |
-| `pwd.h`/`grp.h` | `struct passwd`/`struct group`, getpwnam/getpwuid/getgrnam/getgrgid + set/get/end iteration over /etc/passwd + /etc/group (A2-705; static results) |
+| `pwd.h`/`grp.h` | `struct passwd`/`struct group`, getpwnam/getpwuid/getgrnam/getgrgid + set/get/end iteration over /etc/passwd + /etc/group (A2-705; static results; LF records with the CR of CRLF and trailing spaces/tabs stripped per record, A2-3555/gh#44) |
 | `sys/wait.h` | wait/waitpid, `WIFEXITED` & co. (Linux status layout) |
 | `sys/ioctl.h` | `struct winsize`, `TIOCGWINSZ`, `ioctl()` over `SYS_TTYGEO` |
 | `pty.h` | kernel PTYs (A2-1381): `PTY_PAIRS`, `pty_open_pair()` over `/dev/pty0..3` + `/dev/ptym0..3` |
