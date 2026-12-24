@@ -32,6 +32,8 @@ tail.s `-c` byte-ring corrupts its own output on this >=16 KiB corpus, so
 that one old-native defect is recorded explicitly while the new port is held
 to the exact host oracle.
 
+Each measurement is the mean over eight typing phases (PHASE_OFFSETS).
+
 usage: check-a2-3093-native-cycles.py [--jobs N] [--repeats N]
        SIM SPROM WORKDIR CARD ROOT
 """
@@ -46,6 +48,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 TOOLS = ('cat', 'tail')
+# A2-3579: extra idle cycles before the command is typed.  The profile window
+# opens when the last key is read, so one sample depends on where the run sits
+# against the timer tick (a /bin/true baseline moves by ~46K u cycles, >10%
+# of the smallest user denominator).  Every metric is the mean over phase 0
+# and these; the +10% ceiling is unchanged.
+PHASE_OFFSETS = (1999, 4001, 5987, 8009, 9973, 12007, 13999)
 REPLACED = ('tail',)
 RETAINED = ('cat',)
 CORPUS_LINES = 640
@@ -331,6 +339,12 @@ def run_cycles(cards, rows, repeats):
                           else neg['new_shell']),
             })
 
+    # A2-3579: phase 0 keeps the repeat runs (determinism); add one run per
+    # other phase.
+    jobs += [dict(job, rep='p%d' % off, phase=off,
+                  tag='%s-p%d' % (job['tag'], off))
+             for job in jobs if job['rep'] == 1 for off in PHASE_OFFSETS]
+
     def one(job):
         card_tag = job['card']
         card = cards.old if card_tag == 'old' else cards.new
@@ -341,9 +355,12 @@ def run_cycles(cards, rows, repeats):
         typed = job['shell'] + '; echo A""3335CYCLE\\r'
         if len(typed) > 240:
             die('typed command too long: %s' % tag)
+        phase = job.get('phase', 0)
+        when = (['--on', 'a2e0$', '', '--on', '+%d' % phase] if phase
+                else ['--on', 'a2e0$'])
         args = [cards.sim, boot, cards.sp, card,
                 '--mockingboard', '--settle', '0', '--max', '2000000000',
-                '--save', saved, '--on', 'a2e0$', typed,
+                '--save', saved] + when + [typed,
                 '--until', 'A3335CYCLE', '--profile', prof]
         try:
             r = cards.run(args, timeout=300)
@@ -385,7 +402,8 @@ def run_cycles(cards, rows, repeats):
 
     failed = 0
 
-    def deterministic(key, card_tag):
+    det_by_key = {}
+    for key, card_tag in {(k[0], k[1]) for k in runs}:
         r1 = runs[(key, card_tag, 1)]
         det = True
         for rep in range(2, repeats + 1):
@@ -393,7 +411,23 @@ def run_cycles(cards, rows, repeats):
             det = det and rn['total_cycles'] == r1['total_cycles'] and \
                 rn['profile_sha256'] == r1['profile_sha256'] and \
                 rn['out_sha256'] == r1['out_sha256']
-        return det
+        samples = [r1] + [runs[(key, card_tag, 'p%d' % off)]
+                          for off in PHASE_OFFSETS]
+        # Output must not depend on the phase either.
+        det = det and all(x['raw_out_sha256'] == r1['raw_out_sha256']
+                          for x in samples)
+        det_by_key[(key, card_tag)] = det
+        n = len(samples)
+        runs[(key, card_tag, 1)] = dict(
+            r1,
+            total_cycles=round(sum(x['total_cycles'] for x in samples) / n),
+            ctx={c: round(sum(x['ctx'].get(c, 0) for x in samples) / n)
+                 for c in sorted({c for x in samples for c in x['ctx']})},
+            phase_total_cycles=[x['total_cycles'] for x in samples],
+            phase_u_cycles=[x['ctx'].get('u', 0) for x in samples])
+
+    def deterministic(key, card_tag):
+        return det_by_key[(key, card_tag)]
 
     baselines = {}
     for method in base_methods:
@@ -573,6 +607,7 @@ def run_cycles(cards, rows, repeats):
         'corpus': {'lines': CORPUS_LINES, 'bytes': len(CORPUS),
                    'separator': '0x8d'},
         'repeats': repeats,
+        'phase_offsets': [0] + list(PHASE_OFFSETS),
         'gate': {
             'ceiling_pct': 10.0,
             'metrics': ['baseline_subtracted_total',
