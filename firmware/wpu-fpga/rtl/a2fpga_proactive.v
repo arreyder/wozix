@@ -30,7 +30,7 @@
 module a2fpga_proactive #(
     parameter [7:0] ID   = 8'h50,
     parameter [7:0] VER  = 8'h10,
-    parameter [7:0] CAPS = 8'h1F,
+    parameter [7:0] CAPS = 8'h7F, /* CRC|DIRTY|TAGS|FIFO|SEED|SEQ|MULTIREDUCE */
     parameter [15:0] MAX_LEN = 16'h4000,
     parameter [4:0] FIFO_DEPTH = 5'd16
 ) (
@@ -62,7 +62,13 @@ module a2fpga_proactive #(
     output wire [7:0]   gen_lat,
     output wire [7:0]   id_lat,
     output wire [15:0]  base_live,
-    output wire [15:0]  len_live
+    output wire [15:0]  len_live,
+    /* A2-3586 multi-reducer accumulators (same drain step as CRC) */
+    output wire [31:0]  sum,
+    output wire [7:0]   xor8,
+    output wire [31:0]  nl_count,
+    output wire [31:0]  zero_count,
+    output wire [31:0]  hi_count
 );
 
     /* STATUS bits */
@@ -127,6 +133,15 @@ module a2fpga_proactive #(
     localparam [6:0] R_WRITTEN1 = 7'h49;
     localparam [6:0] R_LATCH    = 7'h4A;
     localparam [6:0] R_EPOCH    = 7'h4B;
+    localparam [6:0] R_SUM0     = 7'h4C;
+    localparam [6:0] R_SUM3     = 7'h4F;
+    localparam [6:0] R_XOR      = 7'h50;
+    localparam [6:0] R_NL0      = 7'h51;
+    localparam [6:0] R_NL3      = 7'h54;
+    localparam [6:0] R_ZERO0    = 7'h55;
+    localparam [6:0] R_ZERO3    = 7'h58;
+    localparam [6:0] R_HI0      = 7'h59;
+    localparam [6:0] R_HI3      = 7'h5C;
 
     /* register file */
     reg  [7:0]  base_lo, base_hi, len_lo, len_hi;
@@ -154,6 +169,8 @@ module a2fpga_proactive #(
 
     /* counters (wrap like the C uint32_t fields) */
     reg  [31:0] moved_r, hits_r, range_r, drops_r;
+    reg  [31:0] sum_r, nl_r, zero_r, hi_r;
+    reg  [7:0]  xor_r;
 
     integer k;
 
@@ -181,6 +198,11 @@ module a2fpga_proactive #(
     assign id_lat  = id_lat_r;
     assign base_live = base_lat;
     assign len_live  = len_lat;
+    assign sum = sum_r;
+    assign xor8 = xor_r;
+    assign nl_count = nl_r;
+    assign zero_count = zero_r;
+    assign hi_count = hi_r;
 
     /* IEEE 802.3 reflected CRC32, one byte per snoop advance */
     /* verilator lint_off BLKSEQ */
@@ -308,6 +330,11 @@ module a2fpga_proactive #(
                 len_lat    <= {len_hi, len_lo};
                 limit_lat  <= {base_hi, base_lo} + {len_hi, len_lo};
                 crc_state  <= seed_r;
+                sum_r <= 32'd0;
+                xor_r <= 8'd0;
+                nl_r <= 32'd0;
+                zero_r <= 32'd0;
+                hi_r <= 32'd0;
                 exp_addr_r <= {base_hi, base_lo};
                 latched_r  <= 1'b0;
                 wr_cnt_r   <= 16'd0;
@@ -426,6 +453,11 @@ module a2fpga_proactive #(
             fifo_head <= 4'd0;
             fifo_count <= 5'd0;
             moved_r <= 32'd0;
+            sum_r <= 32'd0;
+            xor_r <= 8'd0;
+            nl_r <= 32'd0;
+            zero_r <= 32'd0;
+            hi_r <= 32'd0;
             hits_r  <= 32'd0;
             range_r <= 32'd0;
             drops_r <= 32'd0;
@@ -439,6 +471,11 @@ module a2fpga_proactive #(
             /* snoop pipeline: pop one queued observation */
             if (deq) begin
                 crc_state <= crc_byte(crc_state, fifo_data[fifo_head]);
+                sum_r <= sum_r + {24'd0, fifo_data[fifo_head]};
+                xor_r <= xor_r ^ fifo_data[fifo_head];
+                if (fifo_data[fifo_head] == 8'h0A) nl_r <= nl_r + 32'd1;
+                if (fifo_data[fifo_head] == 8'h00) zero_r <= zero_r + 32'd1;
+                if (fifo_data[fifo_head][7]) hi_r <= hi_r + 32'd1;
                 dirty_off_r <= fifo_addr[fifo_head] - base_lat;
                 dirty_we_r  <= 1'b1;
                 fifo_head <= fifo_head + 4'd1;
@@ -553,6 +590,20 @@ module a2fpga_proactive #(
                     rdata = hits[((reg_idx[6:0] - R_HITS0) & 7'h03) * 8 +: 8];
                 end else if (reg_idx[6:0] == R_EPOCH) begin
                     rdata = epoch_r;
+                end else if ((reg_idx[6:0] >= R_SUM0) &&
+                             (reg_idx[6:0] <= R_SUM3)) begin
+                    rdata = sum[((reg_idx[6:0] - R_SUM0) & 7'h03) * 8 +: 8];
+                end else if (reg_idx[6:0] == R_XOR) begin
+                    rdata = xor_r;
+                end else if ((reg_idx[6:0] >= R_NL0) &&
+                             (reg_idx[6:0] <= R_NL3)) begin
+                    rdata = nl_count[((reg_idx[6:0] - R_NL0) & 7'h03) * 8 +: 8];
+                end else if ((reg_idx[6:0] >= R_ZERO0) &&
+                             (reg_idx[6:0] <= R_ZERO3)) begin
+                    rdata = zero_count[((reg_idx[6:0] - R_ZERO0) & 7'h03) * 8 +: 8];
+                end else if ((reg_idx[6:0] >= R_HI0) &&
+                             (reg_idx[6:0] <= R_HI3)) begin
+                    rdata = hi_count[((reg_idx[6:0] - R_HI0) & 7'h03) * 8 +: 8];
                 end
             end
         endcase

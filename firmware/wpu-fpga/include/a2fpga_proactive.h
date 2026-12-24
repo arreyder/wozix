@@ -103,6 +103,10 @@ extern "C" {
 #define A2F_PRO_CAP_FIFO   0x08u
 #define A2F_PRO_CAP_SEED   0x10u
 #define A2F_PRO_CAP_SEQ    0x20u /* A2-1911 sequential publication */
+#define A2F_PRO_CAP_MULTIREDUCE 0x40u /* A2-3586: sum/xor/nl/zero/hi in the
+                                       * same drain step as CRC32 (zero extra
+                                       * guest cycles per byte; the bytes are
+                                       * already on the bus) */
 
 /* CTRL (write-only) */
 #define A2F_PRO_CTRL_ARM    0x01u /* latch tags, reset result, start snoop */
@@ -199,7 +203,28 @@ enum {
     A2F_PRO_REG_WRITTEN0 = 0x48, /* RO 2: sequential bytes accepted (A2-1911) */
     A2F_PRO_REG_WRITTEN1 = 0x49,
     A2F_PRO_REG_LATCH = 0x4A,    /* RO: committed digest frozen (0/1) */
-    A2F_PRO_REG_EPOCH = 0x4B     /* RO: ARM epoch (A2-1917) */
+    A2F_PRO_REG_EPOCH = 0x4B,    /* RO: ARM epoch (A2-1917) */
+    /* A2-3586 multi-reducer results: all reset on a successful ARM and
+     * updated in the same drain step as CRC32.  Valid only under the
+     * same READY contract as CRC (latched, drained, no fault); a
+     * conflicting write faults exactly as CRC does and clears VALID. */
+    A2F_PRO_REG_SUM0 = 0x4C,     /* RO 4: byte sum (mod 2^32) */
+    A2F_PRO_REG_SUM1 = 0x4D,
+    A2F_PRO_REG_SUM2 = 0x4E,
+    A2F_PRO_REG_SUM3 = 0x4F,
+    A2F_PRO_REG_XOR = 0x50,      /* RO: byte XOR */
+    A2F_PRO_REG_NL0 = 0x51,      /* RO 4: count of $0A (Unix LF, wc lines) */
+    A2F_PRO_REG_NL1 = 0x52,
+    A2F_PRO_REG_NL2 = 0x53,
+    A2F_PRO_REG_NL3 = 0x54,
+    A2F_PRO_REG_ZERO0 = 0x55,    /* RO 4: count of $00 bytes */
+    A2F_PRO_REG_ZERO1 = 0x56,
+    A2F_PRO_REG_ZERO2 = 0x57,
+    A2F_PRO_REG_ZERO3 = 0x58,
+    A2F_PRO_REG_HI0 = 0x59,      /* RO 4: count of bytes with bit7 set */
+    A2F_PRO_REG_HI1 = 0x5A,
+    A2F_PRO_REG_HI2 = 0x5B,
+    A2F_PRO_REG_HI3 = 0x5C
 };
 
 /* ------------------------------------------------------------------ */
@@ -259,6 +284,13 @@ typedef struct {
     uint8_t  bank_lat;     /* bank identity latched at ARM */
     uint8_t  latched;      /* 1 once a complete publication is frozen */
     uint8_t  epoch;        /* successful ARM count (A2-1917) */
+
+    /* A2-3586 multi-reducer accumulators (same drain step as CRC) */
+    uint32_t sum;          /* byte sum, mod 2^32 */
+    uint8_t  xor8;         /* byte XOR */
+    uint32_t nl_count;     /* $0A bytes */
+    uint32_t zero_count;   /* $00 bytes */
+    uint32_t hi_count;     /* bytes with bit 7 set */
 } a2f_proactive_t;
 
 /* ------------------------------------------------------------------ */
@@ -299,6 +331,14 @@ int a2f_pro_busy(const a2f_proactive_t *p);
  * in *reason; NOTREADY means the engine was never armed. */
 int a2f_pro_query(const a2f_proactive_t *p, uint32_t *crc,
                   uint8_t dirty[A2F_PRO_DIRTY_REGS], uint8_t *reason);
+
+/* A2-3586: multi-reducer query under the identical READY contract.
+ * Returns A2F_PRO_Q_READY only for a latched, drained, fault-free
+ * publication; on READY all out-params (non-NULL) receive the frozen
+ * accumulators.  Any other code copies nothing. */
+int a2f_pro_query_reducers(const a2f_proactive_t *p, uint32_t *sum,
+                           uint8_t *xor8, uint32_t *nl_count,
+                           uint32_t *zero_count, uint32_t *hi_count);
 
 /* CRC32 running-state update (IEEE 802.3, reflected; the same core the
  * reducer uses).  Digest = state ^ 0xFFFFFFFF, fresh state 0xFFFFFFFF. */

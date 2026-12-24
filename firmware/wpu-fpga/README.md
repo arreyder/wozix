@@ -70,6 +70,24 @@ the SDK `test_seq_negatives` and the guest negative battery in
 SYNTH-prep overhead: LUT1-4 2468→2727 (+2.1% of the A2N20v2 free
 budget), DFF 953→1008, **BSRAM 0**.
 
+## A2-3586 multi-reducer zero-copy advance
+
+The same drain step that updates CRC32 now also accumulates byte sum,
+byte XOR, `$0A` count (wc line count), `$00` count and high-bit count
+(registers `$4C-$5C`). The bytes were already observed on the bus for
+the CPU's own stores, so the guest pays no per-byte cost: only ARM
+setup, polling and the guarded readback. The accumulators share the
+CRC's READY contract exactly — a hole, post-commit overwrite or bank
+switch invalidates them and `a2f_pro_query_reducers()` copies nothing.
+Gates: `build/test_proactive_multired` (C model, host-oracle patterns
+at 1 B..16 KiB plus invalidation negatives), `make multired-check`
+(RTL bench), and `test/bench_zero_copy_cycles.py` (deterministic
+net-guest-cycle comparison vs native CRC-32 and explicit-transfer
+offload; native/framed anchors are the measured A2-3558 values).
+GW2A SYNTH-prep delta vs the pre-A2-3586 proactive top: LUT1-4
+2131→2634 (+503, 21.6% of the 12,176 free budget), DFF 1043→1179
+(+136, 10.2% of 11,523), **BSRAM 0**.
+
 ## Freestanding LLVM-MOS bare-65C02 harness recipe (A2-1868/A2-1874)
 
 Some SDK work must run as *real 65C02 object code* inside the vrEmu6502

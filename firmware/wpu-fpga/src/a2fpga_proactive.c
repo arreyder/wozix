@@ -97,6 +97,11 @@ static void pro_arm(a2f_proactive_t *p)
     p->id_lat = p->idtag;
     p->bank_lat = p->bank;
     p->crc_state = p->seed;
+    p->sum = 0u;
+    p->xor8 = 0u;
+    p->nl_count = 0u;
+    p->zero_count = 0u;
+    p->hi_count = 0u;
     memset(p->dirty, 0, sizeof(p->dirty));
     p->fifo_head = 0u;
     p->fifo_len = 0u;
@@ -153,7 +158,8 @@ static int pro_read_reg(const a2f_proactive_t *p, uint8_t idx, uint8_t *out)
         case A2F_PRO_REG_CAPS:
             *out = (uint8_t)(A2F_PRO_CAP_CRC32 | A2F_PRO_CAP_DIRTY |
                              A2F_PRO_CAP_TAGS | A2F_PRO_CAP_FIFO |
-                             A2F_PRO_CAP_SEED);
+                             A2F_PRO_CAP_SEED | A2F_PRO_CAP_SEQ |
+                             A2F_PRO_CAP_MULTIREDUCE);
             break;
         case A2F_PRO_REG_CTRL:    *out = 0u; break;
         case A2F_PRO_REG_STATUS:  *out = pro_status(p); break;
@@ -189,6 +195,26 @@ static int pro_read_reg(const a2f_proactive_t *p, uint8_t idx, uint8_t *out)
     }
     if (idx >= A2F_PRO_REG_HITS0 && idx <= A2F_PRO_REG_HITS3) {
         *out = pro_reg32_byte(p->hits, idx, A2F_PRO_REG_HITS0);
+        return 0;
+    }
+    if (idx >= A2F_PRO_REG_SUM0 && idx <= A2F_PRO_REG_SUM3) {
+        *out = pro_reg32_byte(p->sum, idx, A2F_PRO_REG_SUM0);
+        return 0;
+    }
+    if (idx == A2F_PRO_REG_XOR) {
+        *out = p->xor8;
+        return 0;
+    }
+    if (idx >= A2F_PRO_REG_NL0 && idx <= A2F_PRO_REG_NL3) {
+        *out = pro_reg32_byte(p->nl_count, idx, A2F_PRO_REG_NL0);
+        return 0;
+    }
+    if (idx >= A2F_PRO_REG_ZERO0 && idx <= A2F_PRO_REG_ZERO3) {
+        *out = pro_reg32_byte(p->zero_count, idx, A2F_PRO_REG_ZERO0);
+        return 0;
+    }
+    if (idx >= A2F_PRO_REG_HI0 && idx <= A2F_PRO_REG_HI3) {
+        *out = pro_reg32_byte(p->hi_count, idx, A2F_PRO_REG_HI0);
         return 0;
     }
     switch (idx) {
@@ -453,6 +479,18 @@ int a2f_pro_cycle(a2f_proactive_t *p)
     p->fifo_len--;
 
     p->crc_state = a2f_pro_crc32_update(p->crc_state, data);
+    /* A2-3586: same drain step, bytes already observed on the bus. */
+    p->sum += (uint32_t)data;
+    p->xor8 = (uint8_t)(p->xor8 ^ data);
+    if (data == 0x0Au) {
+        p->nl_count++;
+    }
+    if (data == 0u) {
+        p->zero_count++;
+    }
+    if ((data & 0x80u) != 0u) {
+        p->hi_count++;
+    }
     block = ((uint32_t)addr - (uint32_t)p->base) / A2F_PRO_DIRTY_GRAIN;
     if (block < (uint32_t)(A2F_PRO_DIRTY_REGS * 8u)) {
         p->dirty[block >> 3] |= (uint8_t)(1u << (block & 7u));
@@ -515,6 +553,35 @@ int a2f_pro_query(const a2f_proactive_t *p, uint32_t *crc,
     }
     if (reason != NULL) {
         *reason = 0u;
+    }
+    return A2F_PRO_Q_READY;
+}
+
+int a2f_pro_query_reducers(const a2f_proactive_t *p, uint32_t *sum,
+                           uint8_t *xor8, uint32_t *nl_count,
+                           uint32_t *zero_count, uint32_t *hi_count)
+{
+    uint32_t crc;
+    uint8_t dirty[A2F_PRO_DIRTY_REGS];
+    int rc = a2f_pro_query(p, &crc, dirty, NULL);
+
+    if (rc != A2F_PRO_Q_READY) {
+        return rc; /* copies nothing: no guessed results */
+    }
+    if (sum != NULL) {
+        *sum = p->sum;
+    }
+    if (xor8 != NULL) {
+        *xor8 = p->xor8;
+    }
+    if (nl_count != NULL) {
+        *nl_count = p->nl_count;
+    }
+    if (zero_count != NULL) {
+        *zero_count = p->zero_count;
+    }
+    if (hi_count != NULL) {
+        *hi_count = p->hi_count;
     }
     return A2F_PRO_Q_READY;
 }

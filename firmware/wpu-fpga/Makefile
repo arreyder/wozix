@@ -113,7 +113,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean
+.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check
 
 all: test
 
@@ -124,7 +124,8 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_a2tapctl_host build/test_a2tapctl_e2e \
       build/test_a21891_host \
       build/test_proactive build/test_proactive_seq build/test_proactive_sdk \
-      build/test_proactive_trace_parity build/test_a2fpga_coproc_window
+      build/test_proactive_trace_parity build/test_a2fpga_coproc_window \
+      build/test_proactive_multired
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -145,6 +146,8 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_proactive_sdk
 	./build/test_proactive_trace_parity
 	./build/test_a2fpga_coproc_window
+	./build/test_proactive_multired
+	python3 -I -B test/bench_zero_copy_cycles.py
 	sh test/check_gh18.sh
 	python3 -I -B $(SYNTH_GATE) --selftest
 	python3 -I -B $(PAR_GATE) --selftest
@@ -614,6 +617,20 @@ build/test_proactive_seq: $(PRO_SRC) test/test_a2fpga_proactive_seq.c \
                            $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(PRO_SRC) test/test_a2fpga_proactive_seq.c
+
+build/test_proactive_multired: $(PRO_SRC) test/test_a2fpga_proactive_multired.c \
+                           $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_SRC) test/test_a2fpga_proactive_multired.c
+
+# A2-3586 RTL multi-reducer bench (positive + hole/overwrite negatives)
+multired-check:
+	mkdir -p build
+	@if command -v iverilog >/dev/null 2>&1; then \
+	  iverilog -g2005 -DA2FPGA_SIM -o build/proactive-multired.vvp $(PRO_RTL) \
+	    rtl/tb_a2fpga_proactive_multired.v && \
+	  vvp build/proactive-multired.vvp | tee build/proactive-multired.log | grep -q "proactive-multired-rtl: PASS"; \
+	else echo "multired-check: iverilog not installed -- SKIPPED"; fi
 
 build/test_proactive_seq_asan: $(PRO_SRC) test/test_a2fpga_proactive_seq.c \
                                $(PRO_HDR) $(CARD_HDR)

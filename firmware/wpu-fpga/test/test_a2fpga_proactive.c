@@ -177,7 +177,8 @@ static void test_defaults(void)
     CHECK(rreg(&dev, A2F_PRO_REG_VER) == A2F_PRO_VER);
     CHECK(rreg(&dev, A2F_PRO_REG_CAPS) ==
           (A2F_PRO_CAP_CRC32 | A2F_PRO_CAP_DIRTY | A2F_PRO_CAP_TAGS |
-           A2F_PRO_CAP_FIFO | A2F_PRO_CAP_SEED));
+           A2F_PRO_CAP_FIFO | A2F_PRO_CAP_SEED | A2F_PRO_CAP_SEQ |
+           A2F_PRO_CAP_MULTIREDUCE));
     CHECK(rstat(&dev) == 0u);
     CHECK(a2f_pro_port_read(&dev, A2F_PRO_EXT_IDX, &v) == 0);
     CHECK(v == A2F_PRO_ID);
