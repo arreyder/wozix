@@ -11,6 +11,7 @@
  * pinout on the bench; do not build a bus decoder against these zeros.
  */
 #include "wpu_bsp.h"
+#include "wpu_a2pico2_slot1.h"
 
 static const wpu_pinmap_t a2pico2_pins = {
     .gpio = {0u},
@@ -37,6 +38,54 @@ static const wpu_board_t a2pico2_board = {
 const wpu_board_t *wpu_board_a2pico2(void)
 {
     return &a2pico2_board;
+}
+
+/* Slot-1 spare descriptor (A2-3598, moved here by A2-3601 so every
+ * explicit source list linking this file resolves wpu_board_find()
+ * without also listing wpu_a2pico2_slot1.c). Pin numbers are the
+ * upstream-published standard-A2Pico2 map; on that board the three
+ * slot selects collapse onto the single ENBL pin (GPIO26). The map
+ * stays UNPROBED until metered continuity on the physical spare. */
+static const wpu_pinmap_t a2pico2_slot1_pins = {
+    .gpio = {
+        [WPU_SIG_PHI0] = WPU_A2P2_GPIO_PHI0,
+        [WPU_SIG_RW] = WPU_A2P2_GPIO_RW,
+        [WPU_SIG_RES] = WPU_A2P2_GPIO_RESET,
+        [WPU_SIG_IRQ] = WPU_A2P2_GPIO_IRQ,
+        [WPU_SIG_DEVSEL] = WPU_A2P2_GPIO_ENBL,
+        [WPU_SIG_IOSEL] = WPU_A2P2_GPIO_ENBL,
+        [WPU_SIG_IOSTROBE] = WPU_A2P2_GPIO_ENBL,
+        [WPU_SIG_D0] = WPU_A2P2_GPIO_DATA + 0u,
+        [WPU_SIG_D1] = WPU_A2P2_GPIO_DATA + 1u,
+        [WPU_SIG_D2] = WPU_A2P2_GPIO_DATA + 2u,
+        [WPU_SIG_D3] = WPU_A2P2_GPIO_DATA + 3u,
+        [WPU_SIG_D4] = WPU_A2P2_GPIO_DATA + 4u,
+        [WPU_SIG_D5] = WPU_A2P2_GPIO_DATA + 5u,
+        [WPU_SIG_D6] = WPU_A2P2_GPIO_DATA + 6u,
+        [WPU_SIG_D7] = WPU_A2P2_GPIO_DATA + 7u
+    },
+    .flags = WPU_PINMAP_FLAG_UNPROBED
+};
+
+static const wpu_board_t a2pico2_slot1_board = {
+    .board_id = WPU_BOARD_A2PICO2_SLOT1,
+    .name = "A2Pico2 standard (Slot 1 WPU)",
+    .slot = WPU_SLOT_A2PICO2_SPARE,
+    .caps = WPU_CAP_PING | WPU_CAP_CAPS | WPU_CAP_ECHO |
+            WPU_CAP_RESET_SOFT | WPU_CAP_IRQ | WPU_CAP_UF2_RECOVERY |
+            WPU_CAP_TRACE,
+    .max_frame = WPU_FRAME_MAX,
+    .tx_ring = 1024u,
+    .rx_ring = 1024u,
+    .recovery = WPU_REC_UF2 | WPU_REC_BOOTSEL,
+    .coGS_guard = 0u,
+    .clock_khz = 200000u, /* upstream init runs the RP2350 at 200 MHz */
+    .pins = &a2pico2_slot1_pins
+};
+
+const wpu_board_t *wpu_board_a2pico2_slot1(void)
+{
+    return &a2pico2_slot1_board;
 }
 
 const wpu_board_t *wpu_board_find(uint16_t board_id)

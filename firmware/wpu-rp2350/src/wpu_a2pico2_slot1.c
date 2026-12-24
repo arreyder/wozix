@@ -27,51 +27,12 @@ const wpu_a2pico2_pinout_t *wpu_a2pico2_pinout(void)
     return &a2pico2_pinout;
 }
 
-/* BSP pin map in the shared 15-signal enum. On the standard board the
- * three slot selects collapse onto the single ENBL pin (GPIO26), hence
- * the shared entry; the map stays UNPROBED until metered continuity
- * on the physical spare replaces this upstream-published record. */
-static const wpu_pinmap_t a2pico2_slot1_pins = {
-    .gpio = {
-        [WPU_SIG_PHI0] = WPU_A2P2_GPIO_PHI0,
-        [WPU_SIG_RW] = WPU_A2P2_GPIO_RW,
-        [WPU_SIG_RES] = WPU_A2P2_GPIO_RESET,
-        [WPU_SIG_IRQ] = WPU_A2P2_GPIO_IRQ,
-        [WPU_SIG_DEVSEL] = WPU_A2P2_GPIO_ENBL,
-        [WPU_SIG_IOSEL] = WPU_A2P2_GPIO_ENBL,
-        [WPU_SIG_IOSTROBE] = WPU_A2P2_GPIO_ENBL,
-        [WPU_SIG_D0] = WPU_A2P2_GPIO_DATA + 0u,
-        [WPU_SIG_D1] = WPU_A2P2_GPIO_DATA + 1u,
-        [WPU_SIG_D2] = WPU_A2P2_GPIO_DATA + 2u,
-        [WPU_SIG_D3] = WPU_A2P2_GPIO_DATA + 3u,
-        [WPU_SIG_D4] = WPU_A2P2_GPIO_DATA + 4u,
-        [WPU_SIG_D5] = WPU_A2P2_GPIO_DATA + 5u,
-        [WPU_SIG_D6] = WPU_A2P2_GPIO_DATA + 6u,
-        [WPU_SIG_D7] = WPU_A2P2_GPIO_DATA + 7u
-    },
-    .flags = WPU_PINMAP_FLAG_UNPROBED
-};
-
-static const wpu_board_t a2pico2_slot1_board = {
-    .board_id = WPU_BOARD_A2PICO2_SLOT1,
-    .name = "A2Pico2 standard (Slot 1 WPU)",
-    .slot = WPU_SLOT_A2PICO2_SPARE,
-    .caps = WPU_CAP_PING | WPU_CAP_CAPS | WPU_CAP_ECHO |
-            WPU_CAP_RESET_SOFT | WPU_CAP_IRQ | WPU_CAP_UF2_RECOVERY |
-            WPU_CAP_TRACE,
-    .max_frame = WPU_FRAME_MAX,
-    .tx_ring = 1024u,
-    .rx_ring = 1024u,
-    .recovery = WPU_REC_UF2 | WPU_REC_BOOTSEL,
-    .coGS_guard = 0u,
-    .clock_khz = 200000u, /* upstream init runs the RP2350 at 200 MHz */
-    .pins = &a2pico2_slot1_pins
-};
-
-const wpu_board_t *wpu_board_a2pico2_slot1(void)
-{
-    return &a2pico2_slot1_board;
-}
+/* The Slot-1 BSP board descriptor (wpu_board_a2pico2_slot1) lives in
+ * wpu_board_a2pico2.c next to wpu_board_find(): several host/bench
+ * source lists link that file by name without this one, so defining
+ * the descriptor here left them with an undefined reference (A2-3601).
+ * This file keeps only the pinout record, window qualification, the
+ * variant gate, and the reset model. */
 
 int wpu_a2pico2_is_lite_package(uint32_t package_sel)
 {
