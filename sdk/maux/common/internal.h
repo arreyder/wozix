@@ -13,6 +13,8 @@ int __osmaperrno(unsigned char oserror);
 
 /* fileio.c */
 extern unsigned char maux_path[65];
+unsigned maux_spawn_need(const char *path, char *const argv[],
+                         char *const envp[]);
 unsigned char maux_mkpath(unsigned char *dst, const char *name);
 int maux_fail(unsigned char code);                /* sets errno, returns -1 */
 /* vfs_sys.c: pure splitter for the 28-byte LE statfs wire block into the
@@ -157,6 +159,12 @@ int maux_sock_poll(unsigned char id);
 #define NETOP_SSTAT 8           /* its KSOCK_* bits */
 #define NETOP_LISTEN 9          /* a listener: the address block's local port */
 #define NETOP_ACCEPT 10         /* a connection from one: EAGAIN when none waits */
+/* A2-3525: quota-aware direct listeners (see sock-abi.md). */
+#define NETOP_LISTEN_Q 11       /* listener with reserve byte in block[2] */
+#define NETOP_ACCEPT_NOARM 12   /* accept without re-arming the listener */
+#define NETOP_ARM 13            /* explicitly arm a claimed listener */
+#define NETOP_DISARM 14         /* explicitly disarm a listener */
+#define NETOP_QUOTA 15          /* claim/register listener reserve */
 #define FD_DEV_BASE 0x80
 
 #define BANK_ID (*(volatile unsigned char *)0xFF2E)   /* this process's bank = pid */
@@ -190,6 +198,7 @@ int maux_net_reply(const unsigned char **out);
 void maux_set_conn(unsigned id);
 unsigned maux_get_conn(void);
 extern int (*maux_chip_open)(const char *spec, unsigned port, unsigned timeout);
+extern int (*maux_chip_listen)(unsigned port, unsigned reserve);
 #define MAUX_CHIP_FALLBACK (-2)
 int maux_ksock_try_accept(int fd);
 #endif

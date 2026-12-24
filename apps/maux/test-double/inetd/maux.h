@@ -12,9 +12,11 @@
 #define MAUX_FDACT_DUP   1
 #define MAUX_FDACT_CLOSE 2
 
+#define maux_spawn_buf(path,argv,act,env,buf,cap) maux_spawn(path,argv,act,env)
 int maux_spawn(const char *path, char *const argv[], const unsigned char *fdact,
                char *const envp[]);
 int maux_poll(unsigned char mask, unsigned long deadline);
+int maux_sigdispatch(void);
 
 #define MAUX_POLL_FD(fd) ((unsigned char)(1u << (fd)))
 

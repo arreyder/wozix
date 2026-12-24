@@ -138,6 +138,10 @@ extern char **maux_environ;
 #define MAUX_FDACT_CLOSE 2
 int maux_spawn(const char *path, char *const argv[], const unsigned char *fdact,
                char *const envp[]);
+/* A2-3525: no-allocator spawn into caller scratch (returns ENOMEM if BUF/CAP
+ * cannot hold the maux-text path, argv and envp). */
+int maux_spawn_buf(const char *path, char *const argv[], const unsigned char *fdact,
+                   char *const envp[], char *buf, unsigned cap);
 
 /* maux_wait: wait for any child of this process to exit. Stores its exit
  * status byte (0x80|signo if it was killed) and returns its pid; -1 with

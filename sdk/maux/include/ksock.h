@@ -48,4 +48,23 @@ int ksock_status(int fd);
 int ksock_listen(unsigned port);
 int ksock_accept(int fd);
 
+/* A2-3525: quota-aware direct listeners.  These require the kernel
+ * NETOP_LISTEN_Q/ACCEPT_NOARM/ARM/DISARM/QUOTA operations; older
+ * kernels return EINVAL (or ENOSYS).  ksock_listen_quota() creates a
+ * listener that starts deaf (no physical socket), claims reserve
+ * physical sockets (0..3) in OFT_REFNUM, and never auto-arms.  The
+ * kernel-serialized ksock_arm() counts every OFT_SOCK entry and refuses
+ * with ENFILE when count + reserve > 4; ksock_disarm() closes the
+ * listener's physical socket while keeping its OFT/descriptor, and
+ * maux_ksock_try_accept_noarm() transfers a waiting connection without
+ * re-arming.  Existing ksock_listen()/ksock_accept() retain legacy
+ * auto-arm behavior. */
+int ksock_listen_quota(unsigned port, unsigned reserve);
+int ksock_set_reserve(int fd, unsigned reserve);
+int ksock_arm(int fd);
+int ksock_disarm(int fd);
+int maux_ksock_try_accept_noarm(int fd);
+int ksock_accept_noarm(int fd);
+int ksock_listen_reserved(unsigned port, unsigned reserve);
+
 #endif

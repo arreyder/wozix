@@ -692,6 +692,13 @@ int maux_sock_nonblock(unsigned char id, int set)
     return (nbset[i] & b) != 0;
 }
 
+/* A2-3525: the gateway has no fd for fcntl(); event mode sets its
+ * nonblocking read/write bit through the same nbset. */
+void net_nonblock(unsigned int id, int set)
+{
+    maux_sock_nonblock((unsigned char)(id & 0xFFu), set);
+}
+
 /* would have to wait, and the caller asked not to */
 static int would_block(void)
 {

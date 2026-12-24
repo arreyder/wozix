@@ -164,6 +164,9 @@ echo "== direct: chip-socket OFT dispatch, close and dup (A2-1498) =="
 python3 -I -B scripts/check-direct-ksock-abi.py build/direct/maux/build/MAUXPLAY.SYSTEM \
     build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt "$TC"
 
+echo "== direct: quota-aware socket syscalls (A2-3525) =="
+python3 -I -B scripts/check-direct-ksockctl.py
+
 echo "== direct: OFT_* tag uniqueness (A2-1509) =="
 python3 -I -B scripts/check-oft-tags.py
 # A2-1807: no unguarded IRQ-reachable path to BankCopy (static), and the

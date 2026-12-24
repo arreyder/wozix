@@ -21,6 +21,7 @@ survive.
 | `$E0ED` | 1 | 1 TCP, 2 UDP |
 | `$E0EE-$E0F7` | 10 | the kernel's (handle in hand, OFT entry, a backoff per handle) |
 | `$E0F8-$E0F9` | 2 | active bulk IRQ window: auxiliary bank and mapping |
+| `$E0FA` | 1 | `SK_MODE` (A2-3525): kernel listener control, 0 normally; see below |
 | `$E0FE` | 2 | **the hook**: the driver's entry, 0 = none |
 
 A driver's init stores its entry at `$E0FE` if it found its hardware and the
@@ -46,6 +47,27 @@ are held.
 | 5 | LISTEN | the block's local port, not 0 | A = the listener |
 | 6 | ACCEPT | X = listener | A = the socket of a connection |
 
+## Listener control (`$E0FA`, A2-3525)
+
+The kernel sets `SK_MODE` before a listener call and never relies on the driver
+remembering it:
+
+- **0** normal: LISTEN arms the listener; ACCEPT accepts and re-arms a new
+  listening socket (matching the pre-A2-3525 behaviour).
+- **nonzero on LISTEN** no auto-arm: create a bounded/deaf listener (the
+  driver records it but leaves no physical socket armed).
+- **nonzero on ACCEPT** accept without re-arm: on success the existing
+  listening socket becomes the connected socket and the listener stays deaf
+  until an explicit arm.
+- **2 on STAT** arm the listener: idempotent if a socket is already armed;
+  otherwise allocate a physical listener. The kernel checks the socket quota
+  before asking for this.
+- **3 on STAT** disarm the listener: close its physical socket while keeping
+  the descriptor/directory entry; a later mode-2 STAT arms it again.
+
+A mode-0 driver call is the legacy path. Drivers that do not know `$E0FA`
+ignore it and behave as mode 0.
+
 Status bits: `$01` IN (a read, or accept, would not wait), `$02` OUT, `$04` HUP,
 `$08` ERR, `$10` connected, `$20` timed out.
 
@@ -66,7 +88,7 @@ With no driver the kernel answers `$2F` (`ENODEV`).
   socket's destination registers at the datagram's sender, so a write
   replies to whoever sent last, not only to the peer given at open.
   `w5100.drv` is resident at `$E200` and must end by `$F000` (`cogs.drv`'s
-  page; `build-direct-drivers.sh` enforces it): at 3557 B it has 27 bytes
+  page; `build-direct-drivers.sh` enforces it): at 3,582 B it has 2 bytes
   of size headroom, so prefer register tricks over new storage. It keeps exclusive
   ownership of its indirect pointer and scratch across each call. IRQs run
   during the copy through the Main IRQ path, which defers task switches and
@@ -96,4 +118,6 @@ listener is a port and whichever socket is listening for it. ACCEPT hands that
 socket to the caller and listens on another free one; with none, the listener is
 deaf until a later STAT or ACCEPT finds a socket that is closed, or whose data
 has all been acknowledged. A handshake that fails puts the socket back to
-listening. `w5100.drv` is 3,445 B and ends near `$EE75`.
+listening. A2-3525 adds explicit arm/disarm and no-auto-arm via `SK_MODE`;
+an arm request while a socket is already armed is idempotent and frees
+nothing. `w5100.drv` is 3,582 B and ends near `$EEFE`.

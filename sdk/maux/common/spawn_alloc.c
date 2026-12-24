@@ -1,0 +1,17 @@
+/* malloc-backed maux_spawn() kept out of proc.o so bounded daemons that
+ * call maux_spawn_buf() with static scratch link no allocator (A2-3525). */
+#include <stdlib.h>
+#include "internal.h"
+
+int maux_spawn(const char *path, char *const argv[], const unsigned char *fdact,
+               char *const envp[])
+{
+    unsigned need = maux_spawn_need(path, argv, envp);
+    char *buf;
+    int r;
+    if ((buf = malloc(need)) == 0)
+        return maux_fail(MAUX_ERR_NOMEM);
+    r = maux_spawn_buf(path, argv, fdact, envp, buf, need);
+    free(buf);
+    return r;
+}

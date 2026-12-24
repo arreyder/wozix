@@ -257,7 +257,7 @@ b1_pty_wrms:
         lda     K_PTY_M2S,x
         clc
         adc     #K_PIPE_WR_CHAN
-        jmp     K_PRC_BLCK_RTRY
+        jmp     K_NB_BLCK               ;A2-3525: honor O_NONBLOCK on master writes
 @shortw:
         jmp     @done
 @fetch: clc

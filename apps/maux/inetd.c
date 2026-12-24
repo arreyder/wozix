@@ -30,12 +30,16 @@
  */
 
 #include "cli_help.h"
+#ifdef INETD_HOST_TEST
+#include <stdio.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <maux.h>
 #include <net.h>
+#include <kstat.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -55,6 +59,11 @@
  * failed to bind, so listeners[i] ALWAYS maps 1:1 to &cfg.svc[i]. */
 static int listeners[INETD_MAX_SERVICES];
 static volatile sig_atomic_t stop;
+static struct inetd_conf cfg;
+/* Startup config text; after parsing it is reused as the fixed session/scratch
+ * store (A2-3525): no additional BSS for the three records or shared scratch. */
+static char text[INETD_CONF_TEXT_MAX];
+static volatile sig_atomic_t stats_wanted;
 
 /* A2-1246: transport selection (the httpd --direct/--netd pattern). */
 enum { AUTO, DIRECT, NETD };
@@ -65,6 +74,7 @@ static void on_signal(int sig)
     stop = 1;
 }
 
+#ifdef INETD_HOST_TEST
 static int write_all(int fd, const unsigned char *p, unsigned n)
 {
     unsigned off = 0;
@@ -123,6 +133,8 @@ static int ib_has_ctl(const unsigned char *p, int n)
             return 1;
     return 0;
 }
+
+#endif
 
 static int is_telnet(const struct inetd_service *svc)
 {
@@ -207,6 +219,70 @@ static unsigned untext(const unsigned char *in, unsigned n, unsigned char *out,
 #define INETD_SESSION_MID_TICKS 6       /* recent activity: 100 ms */
 #define INETD_SESSION_MID_SPAN_TICKS 600 /* mid stage span: ~10 s */
 #define INETD_SESSION_IDLE_TICKS 18     /* truly idle: 300 ms */
+
+/* A2-3525 bounded event relay and quota-aware direct listeners. */
+#define INETD_SESSION_SLOTS 3           /* compiled table slots */
+#define INETD_MAX_SESSIONS 2            /* supported concurrent sessions */
+#define INETD_DEFAULT_MAX_SESSIONS 2
+#define INETD_DEFAULT_RESERVE_SOCKETS 1
+#define INETD_MAX_RESERVE_SOCKETS 3
+#define INETD_CHIP_SOCKETS 4
+#define INETD_OFT_LIMIT 16
+#define INETD_PIPE_LIMIT 8
+#define INETD_FD_LIMIT 8
+#define INETD_RX_CAP 256
+#define INETD_ROUND_RX_CAP 128
+#define INETD_ROUND_CHILD_CAP 128
+#define INETD_ROUND_TX_CAP 256
+#define INETD_RETRY_TICKS INETD_SESSION_FAST_TICKS
+#define INETD_DRAIN_TICKS 30            /* graceful FIN / SIGTERM flush bound */
+#define INETD_IDLE_TIMEOUT_TICKS 54000  /* 15 minutes */
+#define INETD_NO_PROGRESS_TICKS 1800    /* 30 s with a nonempty queue */
+#define INETD_RELISTEN_RETRY_TICKS 1    /* chip settle retry while a slot frees */
+#include "inetd_capacity.h"
+
+/* Tiny unbuffered output: no stdio FILE/heap state in this image (A2-1643). */
+static void out_bytes(int fd, const char *p, unsigned n)
+{
+    unsigned off = 0;
+    while (off < n) {
+        int w = (int)write(fd, p + off, n - off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return;
+        off += (unsigned)w;
+    }
+}
+
+static void out_str(int fd, const char *s)
+{
+    unsigned n = 0;
+    while (s && s[n])
+        ++n;
+    if (s && n)
+        out_bytes(fd, s, n);
+}
+
+static void out_uint(int fd, unsigned v)
+{
+    static const unsigned pows[5] = { 10000u, 1000u, 100u, 10u, 1u };
+    char b[5];
+    unsigned i, k = 0, started = 0;
+    for (i = 0; i < 5u; ++i) {
+        char d = '0';
+        while (v >= pows[i]) {
+            v -= pows[i];
+            ++d;
+        }
+        if (d != '0' || started || i == 4u) {
+            b[k++] = d;
+            started = 1;
+        }
+    }
+    out_bytes(fd, b, k);
+}
+#ifdef INETD_HOST_TEST
 static void child_terminate(pid_t pid)
 {
     unsigned long start = (unsigned long)clock();
@@ -232,6 +308,8 @@ static void child_terminate(pid_t pid)
         maux_poll(0, now + 1UL);        /* one tick */
     }
 }
+
+#endif
 
 /* A2-1531: after an abrupt peer FIN/RST the W5100 socket that held the
  * session can still be CLOSING when the chip listener is re-armed; the
@@ -275,6 +353,7 @@ static int telnet_login_gated(const struct inetd_service *svc)
 }
 #endif
 
+#ifdef INETD_HOST_TEST
 static void serve(int conn, const struct inetd_service *svc)
 {
     int to_child[2], from_child[2];
@@ -336,12 +415,12 @@ static void serve(int conn, const struct inetd_service *svc)
             actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = (unsigned char)slave;
             actions[9] = MAUX_FDACT_END; actions[10] = 0;
             /* Spawn inherits fds 0-2 only. The gateway connection stays here. */
-            pid = maux_spawn(prog, argv, actions, maux_environ);
+            pid = maux_spawn_buf(prog, argv, actions, maux_environ, ev_mem->spawn, sizeof ev_mem->spawn);
         }
         close(slave);
         if (pid < 0) {
             close(wr_fd);
-            fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
+            out_str(2, "inetd: cannot spawn\n");
             goto close_conn;
         }
         /* A2-1616: the session's utmp record, so who/w list the telnet
@@ -380,13 +459,13 @@ static void serve(int conn, const struct inetd_service *svc)
     }
 #endif
     if (pipe(to_child) < 0) {
-        fprintf(stderr, "inetd: pipe failed\n");
+        out_str(2, "inetd: pipe failed\n");
         goto close_conn;
     }
     if (pipe(from_child) < 0) {
         close(to_child[0]);
         close(to_child[1]);
-        fprintf(stderr, "inetd: pipe failed\n");
+        out_str(2, "inetd: pipe failed\n");
         goto close_conn;
     }
     wr_fd = to_child[1];
@@ -399,13 +478,13 @@ static void serve(int conn, const struct inetd_service *svc)
     actions[3] = MAUX_FDACT_DUP; actions[4] = 1; actions[5] = from_child[1];
     actions[6] = MAUX_FDACT_DUP; actions[7] = 2; actions[8] = from_child[1];
     actions[9] = MAUX_FDACT_END; actions[10] = 0;
-    pid = maux_spawn(svc->prog, argv, actions, maux_environ);
+    pid = maux_spawn_buf(svc->prog, argv, actions, maux_environ, ev_mem->spawn, sizeof ev_mem->spawn);
     close(to_child[0]);
     close(from_child[1]);
     if (pid < 0) {
         close(to_child[1]);
         close(from_child[0]);
-        fprintf(stderr, "inetd: cannot spawn %s\n", svc->prog);
+        out_str(2, "inetd: cannot spawn\n");
         goto close_conn;
     }
 #ifndef INETD_HOST_TEST
@@ -588,50 +667,1134 @@ close_conn:
     net_close();
 }
 
-int main(int argc, char *argv[])
+
+#endif
+
+/* ================================================================== */
+/* A2-3525 bounded event-driven relay (single configured telnet/chip) */
+/* ================================================================== */
+
+enum { EV_FREE = 0, EV_STARTING, EV_ACTIVE, EV_DRAIN, EV_CLOSING };
+
+struct ev_session {
+    unsigned char state, svc, telnet, pty;
+    unsigned char utmp_on, peer_fin, child_eof, termed, killed;
+    unsigned rx_off, rx_len, tx_off, tx_len;
+    int conn, wr_fd, rd_fd;
+    pid_t pid;
+    unsigned char probe_wait, io_wait, drain_wait, close_ticks;
+    unsigned idle_ticks, stall_ticks, stage_ticks;
+    struct td_iac iac;
+    struct pr_state pr;
+    char utmp_line[UT_LINE];
+    const char *utmp_path;
+    unsigned char rx[INETD_RX_CAP];
+    unsigned char tx[INETD_TX_CAP];
+};
+
+struct ev_store {
+    struct ev_session s[INETD_SESSION_SLOTS];
+    unsigned char raw[INETD_ROUND_RX_CAP];
+    unsigned char abuf[INETD_ROUND_CHILD_CAP];
+    unsigned char cbuf[INETD_ROUND_CHILD_CAP];
+    char spawn[1024];
+    struct maux_kstat_sys k;
+};
+#ifndef INETD_HOST_TEST
+typedef char ev_store_fits_text[(sizeof(struct ev_store) <= INETD_CONF_TEXT_MAX) ? 1 : -1];
+#endif
+static struct ev_store *ev_mem;
+#define ev_slots (ev_mem->s)
+#define ev_raw (ev_mem->raw)
+#define ev_abuf (ev_mem->abuf)
+#define ev_cbuf (ev_mem->cbuf)
+
+static unsigned ev_max_sessions = INETD_DEFAULT_MAX_SESSIONS;
+static unsigned ev_reserve_sockets = INETD_DEFAULT_RESERVE_SOCKETS;
+static unsigned ev_reserve_pipes;
+static int ev_listener = -1;
+static unsigned ev_port;
+static unsigned char ev_telnet, ev_listener_armed, ev_need_open;
+static unsigned char ev_listener_wait;
+static unsigned ev_listen_tries;
+static int ev_once, ev_once_started;
+static unsigned ev_rounds, ev_wakes, ev_admissions, ev_refusals;
+static unsigned ev_rollbacks, ev_reaps, ev_kills, ev_eofs, ev_retries;
+static unsigned ev_bytes_rx, ev_bytes_tx, ev_reopens, ev_high;
+
+static void on_stats(int sig)
 {
-    if (cli_help(argc, argv, CLI_H_PLAIN)) {
-        fprintf(stderr, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd]\n");
+    (void)sig;
+    stats_wanted = 1;
+}
+
+static unsigned ev_occupied(void)
+{
+    unsigned i, n = 0;
+    for (i = 0; i < INETD_SESSION_SLOTS; ++i)
+        if (ev_slots[i].state != EV_FREE)
+            ++n;
+    return n;
+}
+
+static struct ev_session *ev_free_slot(void)
+{
+    unsigned i;
+    for (i = 0; i < INETD_SESSION_SLOTS; ++i)
+        if (ev_slots[i].state == EV_FREE)
+            return &ev_slots[i];
+    return 0;
+}
+
+static unsigned ev_cadence(const struct ev_session *s)
+{
+    if (s->stage_ticks < INETD_SESSION_ACTIVE_TICKS)
+        return INETD_SESSION_FAST_TICKS;
+    if (s->stage_ticks < INETD_SESSION_MID_SPAN_TICKS)
+        return INETD_SESSION_MID_TICKS;
+    return INETD_SESSION_IDLE_TICKS;
+}
+
+static void ev_mark_progress(struct ev_session *s)
+{
+    s->stage_ticks = 0;
+    s->idle_ticks = 0;
+    s->stall_ticks = 0;
+    if (s->probe_wait > INETD_SESSION_FAST_TICKS)
+        s->probe_wait = INETD_SESSION_FAST_TICKS;
+}
+
+static unsigned char ev_dec8(unsigned char v, unsigned dt)
+{
+    if (dt >= v)
+        return 0;
+    return (unsigned char)(v - dt);
+}
+
+static unsigned char ev_inc8(unsigned char v, unsigned dt, unsigned char max)
+{
+    if (v >= max)
+        return max;
+    if (dt >= (unsigned)(max - v))
+        return max;
+    return (unsigned char)(v + dt);
+}
+
+static void ev_inc16(unsigned *v, unsigned dt, unsigned max)
+{
+    if (*v >= max)
+        return;
+    if (dt >= max - *v)
+        *v = max;
+    else
+        *v += dt;
+}
+
+static int ev_buf_add(unsigned char *buf, unsigned *poff, unsigned *plen,
+                      const unsigned char *p, unsigned n, unsigned cap)
+{
+    unsigned off = *poff, len = *plen, i;
+    if (!n)
+        return 0;
+    if (n > cap - len)
+        return -1;
+    if (off + len + n > cap) {
+        for (i = 0; i < len; ++i)
+            buf[i] = buf[off + i];
+        off = 0;
+    }
+    for (i = 0; i < n; ++i)
+        buf[off + len + i] = p[i];
+    *poff = off;
+    *plen = len + n;
+    return 0;
+}
+
+#define ev_tx_append(s, p, n) \
+    ev_buf_add((s)->tx, &(s)->tx_off, &(s)->tx_len, (p), (n), INETD_TX_CAP)
+#define ev_rx_append(s, p, n) \
+    ev_buf_add((s)->rx, &(s)->rx_off, &(s)->rx_len, (p), (n), INETD_RX_CAP)
+
+static int ev_in_flush(struct ev_session *s, unsigned n)
+{
+    unsigned m;
+    if (!n)
+        return 0;
+    if (s->pty) {
+        m = pr_to_master(&s->pr, ev_abuf, n, ev_cbuf);
+        if (!m)
+            return 0;
+        return ev_rx_append(s, ev_cbuf, m);
+    }
+    return ev_rx_append(s, ev_abuf, n);
+}
+
+static __attribute__((noinline)) int ev_socket_read(struct ev_session *s)
+{
+    unsigned maxraw, i, olen = 0;
+    int rr;
+
+    if (!s->telnet) {
+        maxraw = INETD_ROUND_RX_CAP;
+        if (maxraw > INETD_RX_CAP - s->rx_len)
+            maxraw = INETD_RX_CAP - s->rx_len;
+    } else {
+        unsigned free_rx = INETD_RX_CAP - s->rx_len;
+        unsigned free_tx = INETD_TX_CAP - s->tx_len;
+        if (free_rx < 8u || free_tx < 16u)
+            return 0;
+        maxraw = (free_rx - 4u) >> 1;
+        if (maxraw > INETD_ROUND_RX_CAP)
+            maxraw = INETD_ROUND_RX_CAP;
+        if ((free_tx >> 2) < maxraw)
+            maxraw = free_tx >> 2;
+    }
+    if (!maxraw)
+        return 0;
+    net_set_conn((unsigned)s->conn);
+    rr = net_read(ev_raw, maxraw);
+    if (rr < 0) {
+        if (errno == EAGAIN || errno == EINTR) {
+            ++ev_retries;
+            return 0;
+        }
+        return -1;
+    }
+    if (rr == 0) {
+        s->peer_fin |= 1;               /* input EOF observed */
+        ++ev_eofs;
         return 0;
     }
+    ev_bytes_rx += (unsigned)rr;
+    ev_mark_progress(s);
+    if (!s->telnet)
+        return ev_rx_append(s, ev_raw, (unsigned)rr) < 0 ? -1 : 1;
+    for (i = 0; i < (unsigned)rr; ++i) {
+        unsigned char o[2], r[4], j;
+        unsigned ol = 0, rl = 0;
+        td_feed(&s->iac, ev_raw[i], o, &ol, r, &rl);
+        if (rl && ev_tx_append(s, r, rl) < 0)
+            return -1;
+        if (olen + ol > sizeof ev_abuf) {
+            if (ev_in_flush(s, olen) < 0)
+                return -1;
+            olen = 0;
+        }
+        for (j = 0; j < ol; ++j)
+            ev_abuf[olen++] = o[j];
+    }
+    if (ev_in_flush(s, olen) < 0)
+        return -1;
+    return 1;
+}
+
+static int ev_child_read(struct ev_session *s)
+{
+    unsigned chunk = INETD_ROUND_CHILD_CAP;
+    unsigned free_tx = INETD_TX_CAP - s->tx_len;
+    int n;
+
+    if (s->child_eof || s->rd_fd < 0)
+        return 0;
+    if (s->telnet) {
+        unsigned lim = free_tx >> 1;
+        if (chunk > lim)
+            chunk = lim;
+    } else if (chunk > free_tx) {
+        chunk = free_tx;
+    }
+    if (!chunk)
+        return 0;
+    n = (int)read(s->rd_fd, ev_cbuf, chunk);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EINTR) {
+                return 0;
+        }
+        return -1;
+    }
+    if (n == 0) {
+        s->child_eof = 1;
+        ++ev_eofs;
+        return 0;
+    }
+    ev_mark_progress(s);
+    if (!s->telnet) {
+        if (ev_tx_append(s, ev_cbuf, (unsigned)n) < 0)
+            return -1;
+        return 1;
+    }
+    {
+        unsigned m = pr_to_wire(&s->pr, ev_cbuf, (unsigned)n, ev_abuf);
+        unsigned i;
+        for (i = 0; i < m; ++i) {
+            unsigned char c = ev_abuf[i], esc[2];
+            unsigned el = 1;
+            esc[0] = c;
+            if (c == '\n') {
+                esc[0] = '\r';
+                esc[1] = '\n';
+                el = 2;
+            } else if (c == TD_IAC) {
+                esc[1] = TD_IAC;
+                el = 2;
+            }
+            if (ev_tx_append(s, esc, el) < 0)
+                return -1;
+        }
+    }
+    return 1;
+}
+
+static int ev_write_step(struct ev_session *s, unsigned char is_tx)
+{
+    unsigned n = is_tx ? s->tx_len : s->rx_len;
+    unsigned max = is_tx ? INETD_ROUND_TX_CAP : INETD_ROUND_RX_CAP;
+    int w;
+
+    if (!n)
+        return 0;
+    if (n > max)
+        n = max;
+    if (is_tx) {
+        net_set_conn((unsigned)s->conn);
+        w = net_write(s->tx + s->tx_off, n);
+    } else {
+        w = (int)write(s->wr_fd, s->rx + s->rx_off, n);
+    }
+    if (w > 0) {
+        if (is_tx) {
+            s->tx_off += (unsigned)w;
+            s->tx_len -= (unsigned)w;
+            if (!s->tx_len)
+                s->tx_off = 0;
+        } else {
+            s->rx_off += (unsigned)w;
+            s->rx_len -= (unsigned)w;
+            if (!s->rx_len)
+                s->rx_off = 0;
+        }
+        ev_mark_progress(s);
+        s->io_wait = 0;
+        return 1;
+    }
+    if (w == 0) {
+        s->io_wait = INETD_RETRY_TICKS;
+        return 0;
+    }
+    if (errno == EAGAIN || errno == EINTR) {
+        ++ev_retries;
+        s->io_wait = INETD_RETRY_TICKS;
+        return 0;
+    }
+    return -1;
+}
+
+static void ev_close_listener(void)
+{
+    if (ev_listener >= 0) {
+        net_listen_close((unsigned)ev_listener);
+        ev_listener = -1;
+    }
+    ev_listener_armed = 0;
+    ev_need_open = 1;
+    ev_listener_wait = 0;
+}
+
+static int ev_open_listener(void)
+{
+    int id = net_listen_quota(ev_port, ev_reserve_sockets, 0);
+    if (id < 0 || !NET_IS_CHIP((unsigned)id)) {
+        if (id >= 0)
+            net_listen_close((unsigned)id);
+        ++ev_listen_tries;
+        ev_listener_wait = ev_listen_tries >= 16u ? INETD_LISTEN_POLL_TICKS : 1u;
+        if (ev_listen_tries >= 16u) {
+            out_str(2, "inetd: cannot reopen port ");
+            out_uint(2, ev_port);
+            out_str(2, "\n");
+            ev_listen_tries = 0;
+        }
+        return -1;
+    }
+    ev_listener = id;
+    ev_listener_armed = 0;
+    ev_need_open = 0;
+    ev_listen_tries = 0;
+    ev_listener_wait = 0;
+    ++ev_reopens;
+    return 0;
+}
+
+static int ev_arm_listener(void)
+{
+    if (net_listen_arm((unsigned)ev_listener) < 0)
+        return -1;
+    ev_listener_armed = 1;
+    ev_listener_wait = INETD_LISTEN_POLL_TICKS;
+    return 0;
+}
+
+static void ev_freed(struct ev_session *s)
+{
+    s->state = EV_FREE;
+    s->pid = 0;
+    if (!stop && !ev_once && ev_listener < 0) {
+        ev_need_open = 1;
+        ev_listener_wait = 0;
+    }
+}
+
+static void ev_drop_conn(struct ev_session *s)
+{
+    if (s->utmp_on) {
+        ut_drop(s->utmp_path, s->utmp_line);
+        s->utmp_on = 0;
+    }
+    if (s->conn >= 0) {
+        net_set_conn((unsigned)s->conn);
+        net_close();
+        s->conn = -1;
+    }
+    if (s->wr_fd >= 0)
+        close(s->wr_fd);
+    if (s->rd_fd >= 0 && s->rd_fd != s->wr_fd)
+        close(s->rd_fd);
+    s->wr_fd = s->rd_fd = -1;
+    s->rx_off = s->rx_len = s->tx_off = s->tx_len = 0;
+    s->child_eof = 1;
+}
+
+static void ev_begin_close(struct ev_session *s)
+{
+    if (s->state == EV_FREE || s->state == EV_CLOSING)
+        return;
+    ev_drop_conn(s);
+    if (s->pid <= 0) {
+        ev_freed(s);
+        return;
+    }
+    s->state = EV_CLOSING;
+    s->close_ticks = 0;
+    s->termed = 0;
+    s->killed = 0;
+    s->io_wait = 0;
+}
+
+static __attribute__((noinline)) void ev_reap(struct ev_session *s)
+{
+    int st;
+    pid_t w;
+
+    do {
+        w = waitpid(s->pid, &st, WNOHANG);
+    } while (w < 0 && errno == EINTR);
+    if (w == s->pid || (w < 0 && errno == ECHILD)) {
+        ++ev_reaps;
+        ev_freed(s);
+        return;
+    }
+    if (w < 0)
+        return;
+    if (!s->termed && s->close_ticks >= INETD_GRACE_TICKS) {
+        (void)kill(s->pid, SIGTERM);
+        s->termed = 1;
+    }
+    if (!s->killed && s->close_ticks >= INETD_REAP_TICKS) {
+        (void)kill(s->pid, SIGKILL);
+        s->killed = 1;
+        ++ev_kills;
+    }
+}
+
+static void ev_fail_start(struct ev_session *s)
+{
+    ++ev_rollbacks;
+    ev_drop_conn(s);
+    if (s->pid > 0) {
+        s->state = EV_CLOSING;
+        s->close_ticks = 0;
+        s->termed = 0;
+        s->killed = 0;
+    } else {
+        ev_freed(s);
+    }
+}
+
+static void ev_actions(unsigned char *a, unsigned char f0, unsigned char f1,
+                       unsigned char f2)
+{
+    a[0] = MAUX_FDACT_DUP; a[1] = 0; a[2] = f0;
+    a[3] = MAUX_FDACT_DUP; a[4] = 1; a[5] = f1;
+    a[6] = MAUX_FDACT_DUP; a[7] = 2; a[8] = f2;
+    a[9] = MAUX_FDACT_END; a[10] = 0;
+}
+
+static void ev_start_session(struct ev_session *s)
+{
+    const struct inetd_service *svc = &cfg.svc[s->svc];
+    char *argv[INETD_MAX_ARGS + 1];
+    unsigned char actions[11], init[6], f0 = 0, f1 = 0, f2 = 0;
+    int slave = -1, pty_idx = -1, i, na = 0, to_child[2], from_child[2];
+    int conn = s->conn, telnet = is_telnet(svc), login = 0;
+    unsigned char svc_idx = s->svc;
+    unsigned n;
+    pid_t pid;
+    const char *prog = svc->prog;
+
+#ifdef INETD_HOST_TEST
+    (void)pty_idx;
+    (void)slave;
+#endif
+    memset(s, 0, offsetof(struct ev_session, rx));
+    s->svc = svc_idx;
+    s->conn = conn;
+    s->wr_fd = s->rd_fd = -1;
+    s->telnet = (unsigned char)telnet;
+    if (telnet) {
+#ifndef INETD_HOST_TEST
+        s->pty = 1;
+        if (pty_open_any(&s->wr_fd, &slave, &pty_idx) < 0) {
+            out_str(2, "inetd: no free PTY pair\n");
+            goto fail;
+        }
+        s->rd_fd = s->wr_fd;
+        ut_pty_line(s->utmp_line, pty_idx);
+        login = telnet_login_gated(svc);
+        f0 = f1 = f2 = (unsigned char)slave;
+#endif
+    }
+    if (!s->pty) {
+        if (pipe(to_child) < 0)
+            goto fail;
+        if (pipe(from_child) < 0) {
+            close(to_child[0]);
+            close(to_child[1]);
+            goto fail;
+        }
+        s->wr_fd = to_child[1];
+        s->rd_fd = from_child[0];
+        f0 = (unsigned char)to_child[0];
+        f1 = f2 = (unsigned char)from_child[1];
+    }
+    if (login) {
+        prog = "/bin/login";
+        argv[na++] = (char *)"/bin/login";
+        argv[na++] = (char *)"-r";
+        argv[na++] = (char *)"-l";
+        argv[na++] = s->utmp_line;
+    } else {
+        for (i = 0; i < svc->nargs; ++i)
+            if (!s->pty || strcmp(svc->args[i], "-i") != 0)
+                argv[na++] = (char *)svc->args[i];
+    }
+    argv[na] = 0;
+    ev_actions(actions, f0, f1, f2);
+    pid = maux_spawn_buf(prog, argv, actions, maux_environ,
+                         ev_mem->spawn, sizeof ev_mem->spawn);
+    if (s->pty) {
+        close(slave);
+        slave = -1;
+    } else {
+        close(to_child[0]);
+        close(from_child[1]);
+    }
+    if (pid < 0) {
+        out_str(2, "inetd: cannot spawn\n");
+        goto fail;
+    }
+    s->pid = pid;
+#ifndef INETD_HOST_TEST
+    if (NET_IS_CHIP((unsigned)s->conn)) {
+        if (fcntl(NET_FD(s->conn), F_SETFL, O_NONBLOCK) < 0)
+            goto fail;
+    } else {
+        net_nonblock((unsigned)s->conn, 1);
+    }
+#endif
+    if (fcntl(s->wr_fd, F_SETFL, O_NONBLOCK) < 0)
+        goto fail;
+    if (s->rd_fd != s->wr_fd &&
+        fcntl(s->rd_fd, F_SETFL, O_NONBLOCK) < 0)
+        goto fail;
+    if (s->telnet) {
+        n = td_initial(init);
+        if (ev_tx_append(s, init, n) < 0)
+            goto fail;
+    }
+    if (s->pty) {
+        unsigned char r[UT_SIZE];
+        int ufd = -1;
+        memset(r, 0, sizeof r);
+        r[0] = UT_MAGIC;
+        r[1] = UT_USER;
+        r[2] = (unsigned char)s->pid;
+        r[3] = (unsigned char)getpid();
+        memcpy(r + 4, s->utmp_line, UT_LINE);
+        memcpy(r + 4 + UT_LINE, "root", 4);
+        for (i = 0; i < 2; ++i) {
+            ufd = open(utmp_paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (ufd < 0)
+                continue;
+            if (write(ufd, r, UT_SIZE) == UT_SIZE) {
+                close(ufd);
+                s->utmp_path = utmp_paths[i];
+                s->utmp_on = 1;
+                break;
+            }
+            close(ufd);
+        }
+    }
+    s->state = EV_ACTIVE;
+    return;
+fail:
+    if (slave >= 0)
+        close(slave);
+    ev_fail_start(s);
+}
+
+static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsigned char ready)
+{
+    if (s->state == EV_CLOSING) {
+        ev_reap(s);
+        return;
+    }
+    if (s->state == EV_ACTIVE && s->idle_ticks >= INETD_IDLE_TIMEOUT_TICKS) {
+        ev_begin_close(s);
+        return;
+    }
+    if ((s->rx_len || s->tx_len) && s->stall_ticks >= INETD_NO_PROGRESS_TICKS) {
+        ev_begin_close(s);
+        return;
+    }
+    if (s->state == EV_DRAIN && s->drain_wait == 0) {
+        ev_begin_close(s);
+        return;
+    }
+    if (s->state == EV_ACTIVE && s->probe_wait == 0) {
+        int fl, got = 0;
+        net_set_conn((unsigned)s->conn);
+        fl = net_poll();
+        if (fl < 0) {
+            ev_begin_close(s);
+            return;
+        }
+        if (fl & (NET_POLL_NVAL | NET_POLL_ERR)) {
+            ev_begin_close(s);
+            return;
+        }
+        if (fl & (NET_POLL_FIN | NET_POLL_HUP))
+            s->peer_fin |= 2;           /* peer FIN/HUP: drain, do not reset */
+        if (fl & NET_POLL_IN) {
+            unsigned room = s->rx_len < INETD_RX_CAP;
+            if (s->telnet &&
+                (INETD_RX_CAP - s->rx_len < 8u ||
+                 INETD_TX_CAP - s->tx_len < 16u))
+                room = 0;
+            if (room) {
+                int rr = ev_socket_read(s);
+                if (rr < 0) {
+                    ev_begin_close(s);
+                    return;
+                }
+                got = rr;
+            } else if (s->peer_fin & 2) {
+                got = 1;                /* input still queued behind backpressure */
+            }
+        }
+        if ((s->peer_fin & 1) || ((s->peer_fin & 2) && !got)) {
+            s->state = EV_DRAIN;
+            s->drain_wait = INETD_DRAIN_TICKS;
+        } else {
+            s->probe_wait = (s->peer_fin & 2) ? INETD_SESSION_FAST_TICKS
+                                              : ev_cadence(s);
+        }
+    }
+    if (s->state == EV_DRAIN && s->drain_wait == 0) {
+        ev_begin_close(s);
+        return;
+    }
+    if (s->rx_len && s->io_wait == 0) {
+        if (ev_write_step(s, 0) < 0) {
+            ev_begin_close(s);
+            return;
+        }
+    }
+    if ((s->state == EV_ACTIVE || s->state == EV_DRAIN) && !s->child_eof &&
+        s->rd_fd >= 0 && s->rd_fd < 8 &&
+        (ready & MAUX_POLL_FD(s->rd_fd))) {
+        if (ev_child_read(s) < 0) {
+            ev_begin_close(s);
+            return;
+        }
+        if (s->child_eof && s->state == EV_ACTIVE) {
+            s->state = EV_DRAIN;
+            s->drain_wait = INETD_DRAIN_TICKS;
+        }
+    }
+    if ((s->state == EV_ACTIVE || s->state == EV_DRAIN) &&
+        s->tx_len && s->io_wait == 0) {
+        if (ev_write_step(s, 1) < 0) {
+            ev_begin_close(s);
+            return;
+        }
+    }
+    if (s->state == EV_DRAIN && !s->rx_len && !s->tx_len &&
+        (s->child_eof || s->drain_wait == 0)) {
+        ev_begin_close(s);
+        return;
+    }
+}
+
+static int ev_snapshot(struct inetd_capacity_snapshot *sn)
+{
+    unsigned active = ev_occupied();
+    unsigned per = ev_telnet ? 2u : 3u;
+
+    sn->sessions = active;
+    sn->max_sessions = ev_max_sessions;
+    sn->reserve_sockets = ev_reserve_sockets;
+    sn->reserve_pipes = ev_reserve_pipes;
+    sn->telnet = ev_telnet;
+    sn->listener_open = ev_listener >= 0 ? 1u : 0u;
+    sn->fds_used = 3u + (ev_listener >= 0 ? 1u : 0u) + active * per;
+    sn->fds_max = 0;
+    sn->sockets_used = 0;
+    sn->sockets_max = 0;
+    sn->ptys_free = 255u;
+    if (maux_kstat_sys(&ev_mem->k) < 0) {
+        sn->banks_ok = 0;
+        return 0;
+    }
+    sn->oft_used = ev_mem->k.oft_used;
+    sn->oft_max = ev_mem->k.oft_max;
+    sn->pipes_used = ev_mem->k.pipes_used;
+    sn->pipes_max = ev_mem->k.pipes_max;
+    sn->banks_free = ev_mem->k.banks_free;
+    sn->banks_lazy = ev_mem->k.banks_lazy;
+    sn->banks_ok = 1;
+    return 1;
+}
+
+static __attribute__((noinline)) void ev_service_listener(void)
+{
+    unsigned used;
+    int fl, conn;
+    struct ev_session *s;
+    struct inetd_capacity_snapshot snap;
+    const char *why = 0;
+
+    used = ev_occupied();
+    if (ev_listener >= 0 &&
+        (stop || (ev_once && ev_once_started) || used >= ev_max_sessions)) {
+        ev_close_listener();
+        return;
+    }
+    if (ev_listener < 0) {
+        if (stop || (ev_once && ev_once_started) || !ev_need_open ||
+            used >= ev_max_sessions || ev_listener_wait)
+            return;
+        if (ev_open_listener() < 0)
+            return;
+    }
+    if (!ev_listener_armed) {
+        if (ev_listener_wait)
+            return;
+        if (ev_arm_listener() < 0)
+            ev_listener_wait = INETD_LISTEN_POLL_TICKS;
+        return;
+    }
+    if (ev_listener_wait)
+        return;
+    fl = net_listen_poll((unsigned)ev_listener);
+    if (fl < 0) {
+        if (errno == EINTR)
+            return;
+        ev_listener_armed = 0;
+        ev_listener_wait = 1;
+        return;
+    }
+    ev_listener_wait = INETD_LISTEN_POLL_TICKS;
+    if (!(fl & NET_POLL_IN))
+        return;
+    if (!ev_snapshot(&snap) || !inetd_capacity_admit(&snap, &why)) {
+        ++ev_refusals;
+        ev_close_listener();
+        ev_listener_wait = INETD_LISTEN_POLL_TICKS;
+        return;
+    }
+    s = ev_free_slot();
+    if (!s) {
+        ++ev_refusals;
+        ev_close_listener();
+        return;
+    }
+    conn = net_accept_noarm((unsigned)ev_listener);
+    if (conn <= 0) {
+        if (errno != EAGAIN && errno != EINTR) {
+            ev_listener_armed = 0;
+            ev_listener_wait = 1;
+        } else {
+            ev_listener_wait = 1;
+        }
+        return;
+    }
+    s->state = EV_STARTING;
+    s->svc = 0;
+    s->conn = conn;
+    ev_listener_armed = 0;
+    ++ev_admissions;
+    ++used;
+    if (used > ev_high)
+        ev_high = used;
+    if (ev_once)
+        ev_once_started = 1;
+    if (used >= ev_max_sessions || ev_once)
+        ev_close_listener();
+    ev_start_session(s);
+    if (s->state == EV_FREE)
+        ev_listener_wait = 1;
+    else if (ev_listener >= 0 && !ev_listener_armed) {
+        if (ev_arm_listener() < 0)
+            ev_listener_wait = INETD_LISTEN_POLL_TICKS;
+    }
+}
+
+static void ev_stat(const char *k, unsigned v)
+{
+    out_str(2, k);
+    out_uint(2, v);
+}
+
+static __attribute__((noinline)) void ev_stats_dump(void)
+{
+    if (!stats_wanted)
+        return;
+    stats_wanted = 0;
+    ev_stat("inetd-stats: rounds=", ev_rounds);
+    ev_stat(" wakes=", ev_wakes);
+    ev_stat(" sessions=", ev_occupied());
+    ev_stat(" high=", ev_high);
+    ev_stat(" refusals=", ev_refusals);
+    ev_stat(" retries=", ev_retries);
+    ev_stat(" reaps=", ev_reaps);
+    ev_stat(" kills=", ev_kills);
+    ev_stat(" eofs=", ev_eofs);
+    out_str(2, "\n");
+}
+
+static void ev_min(unsigned *wait, unsigned v)
+{
+    if (v < *wait)
+        *wait = v;
+}
+
+static int ev_loop(void)
+{
+    unsigned long prev, now;
+    unsigned i, wait;
+    unsigned char mask, ready = 0;
+    int pr;
+
+    signal(SIGUSR1, on_stats);
+    prev = (unsigned long)clock();
+    for (;;) {
+        unsigned long d;
+        unsigned dt;
+        unsigned dtick = 0;
+        unsigned used;
+
+        now = (unsigned long)clock();
+        d = now - prev;
+        prev = now;
+        if (d > 60000UL)
+            d = 60000UL;
+        dt = (unsigned)d;
+        ev_listener_wait = ev_dec8(ev_listener_wait, dt);
+        for (i = 0; i < INETD_SESSION_SLOTS; ++i) {
+            struct ev_session *s = &ev_slots[i];
+            if (s->state == EV_FREE || s->state == EV_STARTING)
+                continue;
+            if (s->state == EV_CLOSING) {
+                s->close_ticks = ev_inc8(s->close_ticks, dt, INETD_REAP_TICKS);
+                continue;
+            }
+            s->probe_wait = ev_dec8(s->probe_wait, dt);
+            s->io_wait = ev_dec8(s->io_wait, dt);
+            if (s->state == EV_DRAIN)
+                s->drain_wait = ev_dec8(s->drain_wait, dt);
+            ev_inc16(&s->stage_ticks, dt, 65535u);
+            ev_inc16(&s->idle_ticks, dt, INETD_IDLE_TIMEOUT_TICKS);
+            if (s->rx_len || s->tx_len)
+                ev_inc16(&s->stall_ticks, dt, INETD_NO_PROGRESS_TICKS);
+            else
+                s->stall_ticks = 0;
+        }
+        ev_stats_dump();
+        ++ev_rounds;
+        if (stop) {
+            if (ev_listener >= 0)
+                ev_close_listener();
+            for (i = 0; i < INETD_SESSION_SLOTS; ++i) {
+                struct ev_session *s = &ev_slots[i];
+                if (s->state == EV_ACTIVE) {
+                    s->state = EV_DRAIN;
+                    s->drain_wait = INETD_DRAIN_TICKS;
+                }
+            }
+        } else {
+            ev_service_listener();
+        }
+        for (i = 0; i < INETD_SESSION_SLOTS; ++i) {
+            struct ev_session *s = &ev_slots[i];
+            if (s->state != EV_FREE && s->state != EV_STARTING)
+                ev_step_session(s, ready);
+        }
+        used = ev_occupied();
+        if (stop && ev_listener < 0 && used == 0)
+            break;
+        if (!stop && ev_once && ev_once_started && used == 0)
+            break;
+        mask = 0;
+        wait = 0xFFFFu;
+        if (!stop) {
+            if (ev_listener >= 0) {
+                ev_min(&wait, ev_listener_wait);
+                dtick = 1;
+            } else if (!(ev_once && ev_once_started) && ev_need_open &&
+                       used < ev_max_sessions) {
+                ev_min(&wait, ev_listener_wait);
+                dtick = 1;
+            }
+        }
+        for (i = 0; i < INETD_SESSION_SLOTS; ++i) {
+            struct ev_session *s = &ev_slots[i];
+            if (s->state == EV_FREE || s->state == EV_STARTING)
+                continue;
+            dtick = 1;
+            if (s->state == EV_CLOSING) {
+                ev_min(&wait, 1);
+                continue;
+            }
+            if (s->state == EV_ACTIVE) {
+                ev_min(&wait, s->probe_wait);
+                ev_min(&wait, INETD_IDLE_TIMEOUT_TICKS - s->idle_ticks);
+            }
+            if (s->rx_len || s->tx_len)
+                ev_min(&wait, s->io_wait);
+            if (s->state == EV_DRAIN)
+                ev_min(&wait, s->drain_wait);
+            if (s->rx_len || s->tx_len)
+                ev_min(&wait, INETD_NO_PROGRESS_TICKS - s->stall_ticks);
+            if (s->state == EV_DRAIN && s->child_eof &&
+                !s->rx_len && !s->tx_len)
+                ev_min(&wait, 0);
+            if ((s->state == EV_ACTIVE || s->state == EV_DRAIN) &&
+                !s->child_eof && s->rd_fd >= 0 && s->rd_fd < 8) {
+                unsigned need = s->telnet ? 2u : 1u;
+                if (INETD_TX_CAP - s->tx_len >= need)
+                    mask = (unsigned char)(mask | (1u << s->rd_fd));
+            }
+        }
+        if (!dtick)
+            wait = 1;
+        if (wait == 0 || wait > 60000u)
+            wait = wait == 0 ? 1u : 60000u;
+        {
+            unsigned long deadline = now + wait;
+            if (!deadline)
+                deadline = 1UL;
+            pr = maux_poll(mask, deadline);
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                maux_sigdispatch();
+                ready = 0;
+                continue;
+            }
+            out_str(2, "inetd: poll failed\n");
+            return -1;
+        }
+        if (pr > 0) {
+            ++ev_wakes;
+            ready = (unsigned char)((unsigned)pr & mask);
+        } else {
+            ready = 0;
+        }
+    }
+    if (ev_listener >= 0) {
+        net_listen_close((unsigned)ev_listener);
+        ev_listener = -1;
+    }
+    return 0;
+}
+
+static void ev_reset(void)
+{
+    unsigned i;
+#ifndef INETD_HOST_TEST
+    ev_mem = (struct ev_store *)(void *)text;
+#else
+    static struct ev_store host_store;
+    ev_mem = &host_store;
+#endif
+    for (i = 0; i < INETD_SESSION_SLOTS; ++i) {
+        ev_slots[i].state = EV_FREE;
+        ev_slots[i].conn = ev_slots[i].wr_fd = ev_slots[i].rd_fd = -1;
+        ev_slots[i].pid = 0;
+        ev_slots[i].utmp_on = 0;
+        ev_slots[i].utmp_path = 0;
+    }
+    ev_reserve_pipes = 0;
+    ev_listener = -1;
+    ev_listener_armed = 0;
+    ev_need_open = 0;
+    ev_listen_tries = 0;
+    ev_listener_wait = 0;
+    ev_once = 0;
+    ev_once_started = 0;
+    ev_rounds = ev_wakes = ev_admissions = ev_refusals = 0;
+    ev_rollbacks = ev_reaps = ev_kills = ev_eofs = ev_retries = 0;
+    ev_bytes_rx = ev_bytes_tx = ev_reopens = ev_high = 0;
+    stats_wanted = 0;
+}
+
+static int ev_run(int listener, unsigned port, unsigned max_sessions,
+                  unsigned reserve_sockets, int once)
+{
+    ev_reset();
+    ev_max_sessions = max_sessions;
+    ev_reserve_sockets = reserve_sockets;
+    ev_listener = listener;
+    ev_port = port;
+    ev_once = once;
+    ev_telnet = (unsigned char)is_telnet(&cfg.svc[0]);
+#ifndef INETD_HOST_TEST
+    if (fcntl(NET_FD(listener), F_SETFL, O_NONBLOCK) < 0) {
+        net_listen_close((unsigned)listener);
+        ev_listener = -1;
+        out_str(2, "inetd: cannot make listener nonblocking\n");
+        return -1;
+    }
+#endif
+    return ev_loop();
+}
+
+static int __attribute__((unused)) ev_run_conn(int conn, unsigned svc_idx)
+{
+    struct ev_session *s;
+    ev_reset();
+    ev_max_sessions = 1;
+    ev_reserve_sockets = 0;
+    ev_once = 1;
+    ev_once_started = 1;
+    ev_telnet = (unsigned char)is_telnet(&cfg.svc[svc_idx]);
+    s = &ev_slots[0];
+    s->state = EV_STARTING;
+    s->svc = (unsigned char)svc_idx;
+    s->conn = conn;
+    s->wr_fd = s->rd_fd = -1;
+    s->pid = 0;
+    ev_start_session(s);
+    if (s->state == EV_FREE)
+        return 0;
+    return ev_loop();
+}
+
+static int parse_quota(const char *s, unsigned *out)
+{
+    unsigned v = 0;
+    unsigned n = 0;
+    if (!s || !*s)
+        return -1;
+    while (*s) {
+        if (*s < '0' || *s > '9' || ++n > 5)
+            return -1;
+        v = v * 10u + (unsigned)(*s - '0');
+        ++s;
+    }
+    if (v > 65535u)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static void bad_quota(const char *opt, const char *val)
+{
+    out_str(2, "inetd: invalid ");
+    out_str(2, opt);
+    out_str(2, " ");
+    out_str(2, val ? val : "(missing)");
+    out_str(2, " (unsupported quota)\n");
+}
+
+int main(int argc, char *argv[])
+{
     const char *conf = "/etc/inetd.conf";
     int once = 0, i, bound = 0, want = AUTO;
-    /* A2-1616: static, not a 816-byte soft-stack frame -- the session utmp
-     * record and LOGIN_REQUIRED scan leave inetd ~1.4 KB of room below
-     * $BF00, and check-tool-stack wants frame + 256. */
-    static struct inetd_conf cfg;
+    unsigned max_sessions = INETD_DEFAULT_MAX_SESSIONS;
+    unsigned reserve_sockets = INETD_DEFAULT_RESERVE_SOCKETS;
     const char *err = 0;
     int fd;
-    static char text[INETD_CONF_TEXT_MAX];
     size_t n;
+    struct maux_tickinfo tick;
 
+    if (cli_help(argc, argv, CLI_H_PLAIN)) {
+        out_str(2, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd] [--max-sessions N] [--reserve-sockets N]\n");
+        return 0;
+    }
     for (i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-1") == 0)
+        const char *a = argv[i];
+        const char *val = 0;
+        if (strcmp(a, "-1") == 0) {
             once = 1;
-        else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc)
+        } else if (strcmp(a, "-f") == 0 && i + 1 < argc) {
             conf = argv[++i];
-        else if (strcmp(argv[i], "--direct") == 0)
+        } else if (strcmp(a, "--direct") == 0) {
             want = DIRECT;
-        else if (strcmp(argv[i], "--netd") == 0)
+        } else if (strcmp(a, "--netd") == 0) {
             want = NETD;
-        else {
-            fprintf(stderr, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd]\n");
+        } else if (strcmp(a, "--max-sessions") == 0 ||
+                   strncmp(a, "--max-sessions=", 15) == 0) {
+            if (a[14] == '=')
+                val = a + 15;
+            else if (i + 1 < argc)
+                val = argv[++i];
+            if (!val || parse_quota(val, &max_sessions) < 0 ||
+                max_sessions > INETD_MAX_SESSIONS) {
+                bad_quota("--max-sessions", val);
+                return 1;
+            }
+        } else if (strcmp(a, "--reserve-sockets") == 0 ||
+                   strncmp(a, "--reserve-sockets=", 18) == 0) {
+            if (a[17] == '=')
+                val = a + 18;
+            else if (i + 1 < argc)
+                val = argv[++i];
+            if (!val || parse_quota(val, &reserve_sockets) < 0) {
+                bad_quota("--reserve-sockets", val);
+                return 1;
+            }
+        } else {
+            out_str(2, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd] [--max-sessions N] [--reserve-sockets N]\n");
             return 1;
         }
     }
-    /* A2-1643: open/read, not fopen -- fopen mallocs a FILE + buffer, and
-     * the folded image leaves __heap_start at or past the 2 KiB soft-stack
-     * reserve, so malloc had no heap: fopen failed and inetd exited at
-     * boot (no port-23 listener). inetd now allocates nothing. */
+    if (!inetd_quota_valid(max_sessions, reserve_sockets)) {
+        out_str(2, "inetd: invalid --max-sessions/--reserve-sockets (unsupported quota)\n");
+        return 1;
+    }
+
+    /* A2-1643: open/read, not fopen -- no FILE/heap allocation. */
     fd = open(conf, O_RDONLY);
     if (fd < 0) {
-        fprintf(stderr, "inetd: cannot read %s\n", conf);
+        out_str(2, "inetd: cannot read ");
+        out_str(2, conf);
+        out_str(2, "\n");
         return 1;
     }
     n = 0;
     for (;;) {
         ssize_t r = read(fd, text + n, sizeof text - 1 - n);
-
         if (r <= 0)
             break;
         n += (size_t)r;
@@ -641,48 +1804,72 @@ int main(int argc, char *argv[])
     close(fd);
     text[n] = '\0';
     if (inetd_parse(text, &cfg, &err) != 0) {
-        fprintf(stderr, "inetd: %s: %s\n", conf, err ? err : "parse error");
+        out_str(2, "inetd: ");
+        out_str(2, conf);
+        out_str(2, ": ");
+        out_str(2, err ? err : "parse error");
+        out_str(2, "\n");
         return 1;
     }
     if (cfg.n == 0) {
-        fprintf(stderr, "inetd: %s has no services\n", conf);
+        out_str(2, "inetd: ");
+        out_str(2, conf);
+        out_str(2, " has no services\n");
+        return 1;
+    }
+
+    /* Timerless stock kernels must be refused rather than VBL-spun. */
+    if (maux_tick(&tick) < 0 || (tick.mode != 1 && tick.mode != 2)) {
+        out_str(2, "inetd: timerless kernel unsupported (needs a mouse card or Mockingboard)\n");
         return 1;
     }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    /* A chip session needs four pipe fds plus its accepted socket.
-     * A single-service configuration can lend the listener's fd to serve().
-     * A2-1246: --direct asks for the chip for every listener; --netd forces
-     * the gateway; AUTO keeps the single-service chip preference. */
+    /* A2-1246: transport. Single telnet on the chip gets the quota-aware
+     * direct listener; multi-service and --netd keep the legacy path. */
     net_prefer_ksock(want == DIRECT || (want == AUTO && cfg.n == 1));
+#ifndef INETD_HOST_TEST
+    /* --direct: refuse the serial gateway instead of falling back to it. */
+    net_refuse_gateway(want == DIRECT);
+#endif
     for (i = 0; i < cfg.n; ++i) {
         unsigned actual = 0;
-        int id = net_listen((unsigned)cfg.svc[i].port, &actual);
+        int id;
+        if (want != NETD && cfg.n == 1 && is_telnet(&cfg.svc[i]))
+            id = net_listen_quota((unsigned)cfg.svc[i].port,
+                                  reserve_sockets, &actual);
+        else
+            id = net_listen((unsigned)cfg.svc[i].port, &actual);
         listeners[i] = id;
         if (id < 0) {
-            fprintf(stderr, "inetd: listen :%u failed\n", cfg.svc[i].port);
+            out_str(2, "inetd: listen :");
+            out_uint(2, (unsigned)cfg.svc[i].port);
+            out_str(2, " failed\n");
         } else {
             ++bound;
-            printf("inetd: %s on port %u (listener %d)\n", cfg.svc[i].prog, actual, id);
+            out_str(1, "inetd: ");
+            out_str(1, cfg.svc[i].prog);
+            out_str(1, " on port ");
+            out_uint(1, actual);
+            out_str(1, " (listener ");
+            out_uint(1, (unsigned)id);
+            out_str(1, ")\n");
         }
     }
-    fflush(stdout);
     if (bound == 0) {
-        fprintf(stderr, "inetd: no listeners bound\n");
+        out_str(2, "inetd: no listeners bound\n");
         return 1;
     }
     if (want == DIRECT && bound != cfg.n) {
         for (i = 0; i < cfg.n; ++i)
             if (listeners[i] >= 0)
                 net_listen_close((unsigned)listeners[i]);
-        fprintf(stderr, "inetd: --direct needs chip sockets for every listener\n");
+        out_str(2, "inetd: --direct needs chip sockets for every listener\n");
         return 1;
     }
     if (want == DIRECT) {
-        /* net_listen falls back to the gateway on ENODEV/ENOSYS/EINVAL;
-         * --direct must not silently accept that fallback. */
         for (i = 0; i < cfg.n; ++i)
             if (listeners[i] >= 0 && !NET_IS_CHIP((unsigned)listeners[i]))
                 break;
@@ -690,14 +1877,23 @@ int main(int argc, char *argv[])
             for (i = 0; i < cfg.n; ++i)
                 if (listeners[i] >= 0)
                     net_listen_close((unsigned)listeners[i]);
-            fprintf(stderr, "inetd: --direct: no chip socket (gateway fallback refused)\n");
+            out_str(2, "inetd: --direct: no chip socket (gateway fallback refused)\n");
             return 1;
         }
     }
 
+    if (cfg.n == 1 && is_telnet(&cfg.svc[0]) && listeners[0] >= 0 &&
+        NET_IS_CHIP((unsigned)listeners[0]) && want != NETD) {
+        int id = listeners[0];
+        listeners[0] = -1;
+        i = ev_run(id, (unsigned)cfg.svc[0].port, max_sessions,
+                   reserve_sockets, once);
+        return i < 0 ? 1 : 0;
+    }
+
     while (!stop) {
         int served = 0;
-        for (i = 0; i < cfg.n; ++i) {        /* listeners[i] <-> cfg.svc[i] */
+        for (i = 0; i < cfg.n; ++i) {
             int fl;
             if (listeners[i] < 0)
                 continue;
@@ -710,20 +1906,26 @@ int main(int argc, char *argv[])
                         net_listen_close((unsigned)listeners[i]);
                         listeners[i] = -1;
                     }
+#ifdef INETD_HOST_TEST
                     serve(conn, &cfg.svc[i]);
+#else
+                    (void)ev_run_conn(conn, (unsigned)i);
+#endif
                     served = 1;
                     if (once || stop)
                         goto done;
                     if (chip) {
                         listeners[i] = relisten(cfg.svc[i].port);
                         if (listeners[i] < 0) {
-                            fprintf(stderr, "inetd: cannot reopen port %u\n", cfg.svc[i].port);
+                            out_str(2, "inetd: cannot reopen port ");
+                            out_uint(2, (unsigned)cfg.svc[i].port);
+                            out_str(2, "\n");
                             return 1;
                         }
                     }
                 }
             } else if (fl < 0 && errno == ENOSYS) {
-                maux_poll(0, (unsigned long)clock() + 1UL);   /* no SYS_POLL */
+                maux_poll(0, (unsigned long)clock() + 1UL);
             }
         }
         if (!served)

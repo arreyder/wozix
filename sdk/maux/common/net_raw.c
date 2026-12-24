@@ -118,10 +118,38 @@ static int open_chip(const char *spec, unsigned port, unsigned timeout)
     return fd;
 }
 
+int (*maux_chip_listen)(unsigned port, unsigned reserve);
+
+static int open_chip_listen(unsigned port, unsigned reserve)
+{
+    int fd;
+    if (reserve > 3u) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (probe_bank != BANK_ID) {
+        probe_bank = BANK_ID;
+        unavailable = 0;
+    }
+    if (unavailable || !port)
+        return fall_back();
+    fd = ksock_listen_quota(port, reserve);
+    if (fd < 0) {
+        if (errno == ENODEV || errno == ENOSYS || errno == EINVAL) {
+            unavailable = 1;
+            return fall_back();
+        }
+        return -1;
+    }
+    return fd;
+}
+
 void net_prefer_ksock(int enabled)
 {
     const char *backend = enabled ? getenv("MAUX_NET_BACKEND") : 0;
-    maux_chip_open = enabled && (!backend || strcmp(backend, "netd")) ? open_chip : 0;
+    int on = enabled && (!backend || strcmp(backend, "netd"));
+    maux_chip_open = on ? open_chip : 0;
+    maux_chip_listen = on ? open_chip_listen : 0;
 }
 
 void net_refuse_gateway(int refuse)

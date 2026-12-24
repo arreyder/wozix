@@ -20,17 +20,6 @@ static int find_env(const char *name, size_t len)
     return -1;
 }
 
-#ifndef __CC65__
-char *getenv(const char *name)
-{
-    size_t len;
-    int idx;
-    if (!name || !*name)
-        return 0;
-    len = strlen(name);
-    idx = find_env(name, len);
-    return idx >= 0 ? envtab[idx] + len + 1 : 0;
-}
 
 int putenv(char *s)
 {
@@ -59,7 +48,6 @@ int putenv(char *s)
     envtab[++envcount] = 0;
     return 0;
 }
-#endif
 
 int setenv(const char *name, const char *val, int overwrite)
 {

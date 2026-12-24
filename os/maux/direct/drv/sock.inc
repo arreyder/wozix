@@ -9,7 +9,8 @@ SK_RADDR  = SK_PB+7
 SK_RPORT  = SK_PB+11
 SK_PROTO  = SK_PB+13            ; 1 TCP, 2 UDP, 3 IPRAW (ICMP)
 SK_HOOK   = $E0FE               ; the entry of the socket driver, 0 = none
-
+SK_MODE   = $E0FA               ; A2-3525 kernel control: 0 normal, 1 no-auto-arm,
+                                ; 2 listener arm (STAT), 3 listener disarm (STAT)
 ; X is a handle: 0-3 a socket, 4-7 a listener (A2-986)
 SKOP_STAT  = 0                  ; A = SKS_* bits
 SKOP_OPEN  = 1                  ; A = the new socket

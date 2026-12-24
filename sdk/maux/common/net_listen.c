@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "internal.h"
+#include "../include/ksock.h"
 #include "../include/net.h"
 
 #define NL_ST_OK 1
@@ -51,6 +52,72 @@ int net_listen(unsigned int port, unsigned int *actual_port)
     if (actual_port)
         *actual_port = (unsigned int)reply[1] | ((unsigned int)reply[2] << 8);
     return (int)reply[0];               /* listener id */
+}
+
+/* A2-3525: quota-aware chip listener, with the same gateway fallback as
+ * net_listen() for multi-service/legacy requests that do not claim a chip
+ * reservation.  The gateway ignores reserve; --direct rejects non-chip ids. */
+int net_listen_quota(unsigned int port, unsigned int reserve,
+                     unsigned int *actual_port)
+{
+    if (reserve > 3u) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (maux_chip_listen && port) {
+        int fd = maux_chip_listen(port, reserve);
+        if (fd != MAUX_CHIP_FALLBACK) {
+            if (fd < 0)
+                return -1;
+            if (actual_port)
+                *actual_port = port;
+            return NET_FD(fd);
+        }
+    }
+    return net_listen(port, actual_port);
+}
+
+int net_listen_reserved(unsigned int port, unsigned int reserve,
+                        unsigned int *actual_port)
+{
+    return net_listen_quota(port, reserve, actual_port);
+}
+
+int net_listen_set_reserve(unsigned int listener_id, unsigned int reserve)
+{
+    if (NET_IS_CHIP(listener_id))
+        return ksock_set_reserve(NET_FD(listener_id), reserve);
+    if (reserve > 3u) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;                   /* gateway has no chip reservation */
+}
+
+int net_listen_arm(unsigned int listener_id)
+{
+    if (NET_IS_CHIP(listener_id))
+        return ksock_arm(NET_FD(listener_id));
+    return 0;                   /* gateway listeners cannot arm */
+}
+
+int net_listen_disarm(unsigned int listener_id)
+{
+    if (NET_IS_CHIP(listener_id))
+        return ksock_disarm(NET_FD(listener_id));
+    return 0;
+}
+
+int net_accept_noarm(unsigned int listener_id)
+{
+    if (NET_IS_CHIP(listener_id)) {
+        int fd = NET_FD(listener_id);
+        int n = maux_ksock_try_accept_noarm(fd);
+        if (n >= 0)
+            return NET_FD(n);
+        return errno == EAGAIN && !maux_nb_get(fd) ? 0 : -1;
+    }
+    return net_accept(listener_id);
 }
 
 int net_accept(unsigned int listener_id)

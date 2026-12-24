@@ -81,6 +81,22 @@ int net_send_udp(const char *hostport, const void *data, unsigned int len);
 int net_listen(unsigned int port, unsigned int *actual_port);
 int net_accept(unsigned int listener_id);
 int net_listen_close(unsigned int listener_id);
+/* A2-3525: quota-aware direct listeners.  net_listen_quota(port, reserve,
+ * &actual) binds a chip listener without auto-arming; net_listen_set_reserve
+ * claims 0..3 physical sockets (OFT_REFNUM), net_listen_arm counts all
+ * OFT_SOCK entries before arming (ENFILE when full), net_listen_disarm
+ * closes the physical socket while keeping the OFT/fd, and net_accept_noarm
+ * transfers a waiting connection without re-arming.  Gateway ids fall back
+ * to legacy behavior and never claim a chip reservation. */
+int net_listen_quota(unsigned int port, unsigned int reserve,
+                     unsigned int *actual_port);
+int net_listen_reserved(unsigned int port, unsigned int reserve,
+                        unsigned int *actual_port);
+int net_listen_set_reserve(unsigned int listener_id, unsigned int reserve);
+int net_listen_arm(unsigned int listener_id);
+int net_listen_disarm(unsigned int listener_id);
+int net_accept_noarm(unsigned int listener_id);
+void net_nonblock(unsigned int id, int set);
 /* inetd.c: select the active conn (accepted id or listener id) and poll one
  * id without disturbing the active conn. */
 void net_set_conn(unsigned int id);

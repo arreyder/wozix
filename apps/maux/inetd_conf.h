@@ -145,14 +145,33 @@ static int inetd_parse(const char *text, struct inetd_conf *cfg, const char **er
             return -1;
         }
         {
-            char *end;
-            long port = strtol(tok[0], &end, 10);
-            if (*tok[0] == '\0' || *end != '\0' || port < 1 || port > 65535) {
+            /* A2-3525: decimal port without strtol (no stdlib/stdio/malloc
+             * chain in the inetd image). */
+            const char *dp = tok[0];
+            unsigned port = 0;
+            unsigned digits = 0;
+            if (!*dp) {
+                if (err) *err = "bad port";
+                return -1;
+            }
+            while (*dp) {
+                if (*dp < '0' || *dp > '9' || ++digits > 5) {
+                    if (err) *err = "bad port";
+                    return -1;
+                }
+                port = port * 10u + (unsigned)(*dp - '0');
+                if (port > 65535u) {
+                    if (err) *err = "bad port";
+                    return -1;
+                }
+                ++dp;
+            }
+            if (port < 1u) {
                 if (err) *err = "bad port";
                 return -1;
             }
             for (i = 0; i < cfg->n; ++i)
-                if (cfg->svc[i].port == (unsigned)port) {
+                if (cfg->svc[i].port == port) {
                     if (err) *err = "duplicate port";
                     return -1;
                 }

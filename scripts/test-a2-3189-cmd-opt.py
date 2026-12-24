@@ -43,12 +43,16 @@ PINNED = {
     # hashes compiler bytes, so the same source yields distinct exact binaries).
     # These historical exact pins stay accepted; current builds are verified by
     # the toolchain-independent masked LC build-id invariant below.
+    # 14fe59a9 is the deterministic A2-3525 card build after the libmaux module
+    # split (fcntl/getenv/spawn_alloc): 45627 B on the local repaired HOST
+    # toolchain.  Every accepted image is an exact (size, sha256) pin -- no
+    # worktree fallback.
     "awk": [
         (45445, "0eb8dd87ec05d609f99b0a0e8e8218cd61c744368ca3371a10fd9b7f278be7fd"),
         (45445, "8b3f6a59f5351747c828bc509f3c5bfe8729c2e0a2e3e3fbc01720c29ab52521"),
         (45445, "6c61035b682ac321e7d29900ae5f5456d2754ffc0274732208043d7e874b1c3c"),
         (45445, "d9e09dbfc0e0757633ce9b91a125e087e591d14d733fdd3e906a25bd8c86892a"),
-        (45445, "ab011fd43d4d163d3488f9955da34ed63f9f9962f6b752f12f13a5be118df093"),  # pin-ok: A2-3574 libmaux fs.c change (same size)
+        (45627, "14fe59a995cd3aa8fa12ff6c6c8574868193aeb60c5ed45ce36b7619a83eeabf"),
     ],
     "tr": [
         (15655, "e9239e6f7ba557921a9409be318881e31c4f437359c117f7951577e470c0a6d9"),

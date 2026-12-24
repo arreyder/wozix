@@ -370,9 +370,51 @@ int net_listen(unsigned port, unsigned *actual)
         *actual = port;
     return 1;
 }
+int net_listen_quota(unsigned port, unsigned reserve, unsigned *actual)
+{
+    (void)reserve;
+    return net_listen(port, actual);
+}
+int net_listen_reserved(unsigned port, unsigned reserve, unsigned *actual)
+{
+    return net_listen_quota(port, reserve, actual);
+}
+int net_listen_set_reserve(unsigned listener, unsigned reserve)
+{
+    (void)listener; (void)reserve;
+    return 0;
+}
+int net_listen_arm(unsigned listener) { (void)listener; return 0; }
+int net_listen_disarm(unsigned listener) { (void)listener; return 0; }
 int net_listen_poll(unsigned id) { (void)id; return 0; }
 int net_listen_close(unsigned id) { (void)id; return 0; }
 int net_accept(unsigned listener) { (void)listener; errno = EAGAIN; return -1; }
+int net_accept_noarm(unsigned listener) { (void)listener; errno = EAGAIN; return -1; }
+void net_nonblock(unsigned id, int set) { (void)id; (void)set; }
+int maux_sigdispatch(void) { return 0; }
+static struct { unsigned long ticks; } mock_tick = { 1 };
+int maux_tick(struct maux_tickinfo *out)
+{
+    if (out) {
+        out->mode = 2;
+        out->ticks = ++mock_tick.ticks;
+    }
+    return 0;
+}
+int maux_kstat_sys(struct maux_kstat_sys *out)
+{
+    if (out) {
+        memset(out, 0, sizeof *out);
+        out->oft_max = 16;
+        out->oft_used = 7;
+        out->pipes_max = 8;
+        out->pipes_used = 4;
+        out->banks_total = 48;
+        out->banks_free = 10;
+        out->timer_mode = 2;
+    }
+    return 0;
+}
 
 int net_poll(void)
 {

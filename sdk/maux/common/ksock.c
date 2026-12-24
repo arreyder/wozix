@@ -43,6 +43,56 @@ int ksock_listen(unsigned port)
     return open_op(NETOP_LISTEN, KSOCK_TCP);
 }
 
+int ksock_listen_quota(unsigned port, unsigned reserve)
+{
+    if (reserve > 3u) {
+        errno = EINVAL;
+        return -1;
+    }
+    local_port(port);
+    memset(block + 2, 0, 6);
+    block[2] = (unsigned char)reserve;
+    return open_op(NETOP_LISTEN_Q, KSOCK_TCP);
+}
+
+/* NETOP_QUOTA/ARM/DISARM: op in parm[0], fd in parm[1], reserve in parm[2]. */
+static int listener_op(unsigned char op, int fd, unsigned arg)
+{
+    unsigned char parm[6];
+    unsigned r;
+    if (arg > 3u) {
+        errno = EINVAL;
+        return -1;
+    }
+    parm[0] = op;
+    parm[1] = (unsigned char)fd;
+    parm[2] = (unsigned char)arg;
+    parm[3] = parm[4] = parm[5] = 0;
+    r = maux_syscall_a(SYS_NET, parm);
+    if (r & 0x100u)
+        return maux_fail((unsigned char)r);
+    return 0;
+}
+
+int ksock_set_reserve(int fd, unsigned reserve)
+{
+    if (reserve > 3u) {
+        errno = EINVAL;
+        return -1;
+    }
+    return listener_op(NETOP_QUOTA, fd, reserve);
+}
+
+int ksock_arm(int fd)
+{
+    return listener_op(NETOP_ARM, fd, 0);
+}
+
+int ksock_disarm(int fd)
+{
+    return listener_op(NETOP_DISARM, fd, 0);
+}
+
 int maux_ksock_try_accept(int fd)
 {
     unsigned char parm[6] = {NETOP_ACCEPT, 0, 0, 0, 0, 0};
@@ -50,6 +100,32 @@ int maux_ksock_try_accept(int fd)
     parm[1] = (unsigned char)fd;
     r = maux_syscall_a(SYS_NET, parm);
     return r & 0x100u ? maux_fail((unsigned char)r) : (int)(r & 0xFFu);
+}
+
+int maux_ksock_try_accept_noarm(int fd)
+{
+    unsigned char parm[6] = {NETOP_ACCEPT_NOARM, 0, 0, 0, 0, 0};
+    unsigned r;
+    parm[1] = (unsigned char)fd;
+    r = maux_syscall_a(SYS_NET, parm);
+    return r & 0x100u ? maux_fail((unsigned char)r) : (int)(r & 0xFFu);
+}
+
+int ksock_accept_noarm(int fd)
+{
+    for (;;) {
+        int result = maux_ksock_try_accept_noarm(fd);
+        if (result >= 0 || errno != EAGAIN || maux_nb_get(fd))
+            return result;
+        if (maux_poll((unsigned char)(1u << fd), 0) < 0)
+            return -1;
+    }
+}
+
+/* Compatibility spelling for callers that name the capability. */
+int ksock_listen_reserved(unsigned port, unsigned reserve)
+{
+    return ksock_listen_quota(port, reserve);
 }
 
 int ksock_accept(int fd)

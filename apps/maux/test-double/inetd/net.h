@@ -15,13 +15,22 @@
 #define NET_POLL_FIN  0x10
 #define NET_POLL_NVAL 0x80
 
+#define NET_FD_BASE 0x100
+#define NET_FD(id) (NET_FD_BASE ^ (int)(id))
 #define NET_IS_CHIP(id) 1
 
 void net_prefer_ksock(int enabled);
 int net_listen(unsigned port, unsigned *actual);
+int net_listen_quota(unsigned port, unsigned reserve, unsigned *actual);
+int net_listen_reserved(unsigned port, unsigned reserve, unsigned *actual);
+int net_listen_set_reserve(unsigned listener, unsigned reserve);
+int net_listen_arm(unsigned listener);
+int net_listen_disarm(unsigned listener);
 int net_listen_poll(unsigned id);
 int net_listen_close(unsigned id);
 int net_accept(unsigned listener);
+int net_accept_noarm(unsigned listener);
+void net_nonblock(unsigned id, int set);
 int net_poll(void);
 int net_read(void *buf, unsigned n);
 int net_write(const void *buf, unsigned n);

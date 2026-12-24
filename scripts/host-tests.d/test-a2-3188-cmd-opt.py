@@ -61,15 +61,17 @@ CARD_CANDIDATES = (ROOT / "build" / "disks" / "maux-direct-workstation.hdv",)
 TOOLS = ("netstat", "ping", "ifconfig", "route")
 
 # Pinned shipped-binary provenance, clean base 7aa9836e workstation build
-# from the pinned maux 1.0 + patch stack (A2-3188).
+# from the pinned maux 1.0 + patch stack (A2-3188).  A2-3525 libmaux module
+# split (fcntl/getenv/spawn_alloc) rebuilt ping at 41686 B sha256 fc9522ee...
+# on the local repaired HOST toolchain (was 41716 B a5d7c7f8...).
 EXPECTED = {
     "netstat": (
         13844,
         "a0d0a1e1aaeca7ef289570ccea4a5ca4f12d9c60905e8764dce68e8f94c47f6b",
     ),
     "ping": (
-        41716,
-        "a5d7c7f8c231626f139e41c9a5798be2691b92f93c98056da1bba789a4952fc9",
+        41686,
+        "fc9522ee4929e61e9aa54ae0a89bdfea37eb5346e1477ec59c936ea9d45d48cc",
     ),
     "ifconfig": (
         21247,

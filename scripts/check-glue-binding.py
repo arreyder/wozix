@@ -24,7 +24,7 @@ def main(kbind, listing):
     bad = []
     for sym, value in bound:
         name = sym if sym == 'K_NOSWITCH' else sym[2:]
-        for n in (name, ALIAS.get(name)):
+        for n in (name, ALIAS.get(name), 'K_' + name):
             m = n and re.search(r'^\s+%s\s+=\s+(\S.*?)\s*$' % n, text, re.M)
             if m:
                 break

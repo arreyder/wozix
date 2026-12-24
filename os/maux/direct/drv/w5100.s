@@ -48,23 +48,26 @@ put_dat: sta $C0B7
 
 ; A is the slot 1..7. Only code bytes in this driver image are modified.
 patch_io:
-        asl a
-        asl a
-        asl a
-        asl a
+        ldx #4
+:       asl a
+        dex
+        bne :-
         clc
         adc #$84
-        sta get_mr+1
-        sta put_mr+1
+@stubs: sta get_mr+1,x
+        sta put_mr+1,x
         inc a
-        sta get_hi+1
-        sta put_hi+1
-        inc a
-        sta get_lo+1
-        sta put_lo+1
-        inc a
-        sta get_dat+1
-        sta put_dat+1
+        inx
+        inx
+        inx
+        inx
+        inx
+        inx
+        inx
+        inx
+        cpx #32
+        bne @stubs
+        dec a
         sta tx_dat0+1
         sta tx_dat1+1
         sta tx_dat2+1
@@ -85,38 +88,36 @@ probe:  jsr get_hi
         beq @miss
         jsr get_mr
         and #$7F               ; never write the reset bit
-        sta oldmr
+        pha                    ; save MR, HI on the stack; LO in Y
         jsr get_hi
-        sta oldhi
+        pha
         jsr get_lo
-        sta oldlo
+        tay
         lda #3
         jsr put_mr
         lda #0
         jsr put_hi
         lda #$17
         jsr put_lo
-        jsr get_dat
-        sta val1
-        jsr get_dat
-        sta val2
-        jsr get_dat
-        sta val3
-        lda oldhi
+        ldx #0
+@vals:  jsr get_dat
+        sta val1,x
+        inx
+        cpx #3
+        bne @vals
+        pla
         jsr put_hi
-        lda oldlo
+        tya
         jsr put_lo
-        lda oldmr
+        pla
         jsr put_mr
-        lda val1
-        cmp #$07
+        ldx #0
+@checks: lda val1,x
+        cmp expect,x
         bne @miss
-        lda val2
-        cmp #$D0
-        bne @miss
-        lda val3
-        cmp #$08
-        bne @miss
+        inx
+        cpx #3
+        bne @checks
         clc
         rts
 @miss:  sec
@@ -205,6 +206,11 @@ writereg:
         jsr address
         pla
         jmp put_dat
+putreg: pha
+        txa
+        jsr sockaddr
+        pla
+        bra writereg
 
 ; A=operation. Caller keeps LC main RAM mapped and holds exclusive W5100
 ; ownership. No zero page is borrowed; IRQs retain their incoming state.
@@ -270,17 +276,15 @@ entry:  php
 @drop:  jsr socket_drop
         bra @finish
 @status: lda #3               ; Sn_SR, then Sn_IR
-        jsr sockaddr
-        jsr readreg
+        jsr readreg2
         sta socket_state
         lda #2
-        jsr sockaddr
-        jsr readreg
+        jsr readreg2
         sta socket_irq
         clc
 @finish:
         lda #0
-        adc #0                  ; carry from operation becomes 0/1
+        rol a                   ; carry from operation becomes 0/1
         stz sk_busy
         plp                     ; restore caller's I and decimal flags
         cmp #0
@@ -296,14 +300,17 @@ sockaddr:
         lda sockpage
         sta ah
         rts
+addrreg:
+        jsr sockaddr
+        jmp address
+readreg2:
+        jsr sockaddr
+        jmp readreg
 
 ; Issue A as Sn_CR and wait a bounded 256 reads for the hardware to accept it.
 command:
-        pha
-        lda #1
-        jsr sockaddr
-        pla
-        jsr writereg
+        ldx #1
+        jsr putreg
         ldx #0
 @poll:  jsr readreg
         beq @ok
@@ -325,24 +332,20 @@ socket_open:
 @valid: lda #$10
         jsr command
         bcs @out
-        lda #0
-        jsr sockaddr
+        ldx #0
         lda mode
-        jsr writereg
-        lda #$14               ; Sn_PROTO = 1 (ICMP); IPRAW only, ignored elsewhere
-        jsr sockaddr
+        jsr putreg
+        ldx #$14               ; Sn_PROTO = 1 (ICMP); IPRAW only, ignored elsewhere
         lda #1
-        jsr writereg
+        jsr putreg
         lda #4
-        jsr sockaddr
-        jsr address
+        jsr addrreg
         lda local_port
         jsr put_dat
         lda local_port+1
         jsr put_dat
         lda #$0C
-        jsr sockaddr
-        jsr address
+        jsr addrreg
         ldx #0
 @remote: lda remote,x
         jsr put_dat
@@ -353,8 +356,7 @@ socket_open:
         jsr command
         bcs @out
         lda #3
-        jsr sockaddr
-        jsr readreg
+        jsr readreg2
         ldx mode
         cpx #1
         bne @udp
@@ -555,8 +557,7 @@ rx_copy:
 ; a UDP socket is open.
 sendable:
         lda #3
-        jsr sockaddr
-        jsr readreg
+        jsr readreg2
         ldx mode
         dex
         dex
@@ -604,10 +605,9 @@ send_space: lda #$24           ; Sn_TX_WR
         jsr tx_copy
         lda #$24
         jsr putptr
-        lda #2                 ; clear prior SEND_OK and TIMEOUT bits
-        jsr sockaddr
+        ldx #2                 ; clear prior SEND_OK and TIMEOUT bits
         lda #$18
-        jsr writereg
+        jsr putreg
         lda #$20               ; SEND is queued; completion is asynchronous
         jmp command
 send_ok:    clc
@@ -668,7 +668,7 @@ socket_recv:
         jsr dg_hdr             ; X = datagram header length, Z: TCP
         bcs recv_udp
         beq @arm
-        jmp recv_state
+        bra recv_state
 @arm:   lda length             ; TCP/IPRAW: min(available, caller's capacity)
         ldx hi1
         bne recv_setlen
@@ -852,6 +852,7 @@ sk_entry:
         cmp #SKOP_CLOSE
         bne @inval              ; a listener is not read or written
         jsr ls_close
+        stz ls_live,x
         bra @done
 @open:  jsr sk_open
         bra @done
@@ -896,8 +897,7 @@ sk_find:
         bne @next
         jsr sk_page
         lda #3                  ; Sn_SR
-        jsr sockaddr
-        jsr readreg
+        jsr readreg2
         beq @take
         ldx sk_n
         stx sk_any
@@ -932,10 +932,9 @@ sk_find:
 ; Forget the socket's old events and set it up: mode A (1 TCP, 2 UDP), nothing pending.
 sk_fresh:
         sta mode
-        lda #2                  ; Sn_IR
-        jsr sockaddr
+        ldx #2                  ; Sn_IR
         lda #$1F
-        jsr writereg
+        jsr putreg
         ldx sk_n
         stz sk_flags,x
         lda mode
@@ -1008,7 +1007,11 @@ sk_open:
 ; listener is deaf until one is free; poll and accept try again.
 
 ; Give listener sk_l a socket and listen on it. A as for sk_find. Carry set: none.
-ls_arm: jsr sk_find
+ls_arm: ldy ls_sock,x
+        bmi @arm
+        clc
+        rts
+@arm:   jsr sk_find
         bcs @out
         lda #1
         jsr sk_fresh
@@ -1060,11 +1063,15 @@ ls_listen:
         sta ls_lo,x
         lda #$FF
         sta ls_sock,x
-        lda #0
+        lda SK_MODE
+        beq @armit
+        lda #$FE
+        sta ls_sock,x
+        bra @live
+@armit: lda #0
         jsr ls_arm
         bcs @nfile
-        ldx sk_l
-        inc ls_live,x
+@live:  inc ls_live,x
         txa
         clc
         adc #SK_SOCKETS
@@ -1075,6 +1082,8 @@ ls_listen:
 ls_pending:
         ldx sk_l
         lda ls_sock,x
+        cmp #$FE
+        beq @no                ; explicitly disarmed: stay deaf
         bmi @arm
         sta sk_n
         tax
@@ -1102,11 +1111,32 @@ ls_pending:
         rts
 
 ls_stat:
+        lda SK_MODE
+        beq ls_stat_n
+        cmp #2
+        beq @arm
+        cmp #3
+        beq @disarm
+        lda #SKE_INVAL
+        sec
+        rts
+@arm:   lda #1
+        jmp ls_arm
+@disarm: jmp ls_disarm
+ls_stat_n:
         jsr ls_pending
         lda #0
         bcs :+
         lda #SKS_IN
 :       clc
+        rts
+
+; Explicit disarm: close the armed listener socket (if any) and mark the
+; listener deaf so ls_pending does not auto-arm it (A2-3525).
+ls_disarm:
+        jsr ls_close
+        lda #$FE
+        sta ls_sock,x
         rts
 
 ls_accept:
@@ -1115,19 +1145,23 @@ ls_accept:
         lda #SKE_AGAIN
         rts                     ; (the carry is still set)
 @take:  ldx sk_l
-        lda #$FF
-        sta ls_sock,x           ; the socket is the connection's now
         lda sk_n
-        sta sk_new
+        pha
+        lda SK_MODE
+        beq @auto
+        lda #$FE
+        sta ls_sock,x
+        bra @out
+@auto:  lda #$FF
+        sta ls_sock,x           ; the socket is the connection's now
         lda #1
         jsr ls_arm              ; listen again at once, if there is a socket for it
-        lda sk_new
+@out:   pla
         clc
         rts
 
 ls_close:
         ldx sk_l
-        stz ls_live,x
         lda ls_sock,x
         bmi @done
         sta sk_n
@@ -1143,12 +1177,10 @@ ls_close:
 ; Sn_SR in sk_sr, Sn_IR in sk_ir; SEND_OK acknowledged. Notes that the socket was up.
 sk_look:
         lda #3
-        jsr sockaddr
-        jsr readreg
+        jsr readreg2
         sta sk_sr
         lda #2
-        jsr sockaddr
-        jsr readreg
+        jsr readreg2
         sta sk_ir
         ldx sk_n
         and #$10                ; SEND_OK: the last send is done
@@ -1345,11 +1377,11 @@ sk_read:
         beq @closed
         cmp #$18
         bcc @again              ; INIT .. ESTABLISHED ($17): not yet
-        jmp sk_nothing          ; the peer has closed
+        bra sk_nothing          ; the peer has closed
 @closed: lda sk_flags,x
         and #SKF_WASUP
         beq @io
-        jmp sk_nothing
+        bra sk_nothing
 @udpidle: lda sk_sr
         and #$0F                ; SOCK_UDP $22 / SOCK_IPRAW $32
         cmp #2
@@ -1381,7 +1413,7 @@ sk_read:
         bcs @udp
         jsr sk_min              ; TCP: what is there, up to what was asked
         jsr sk_fill
-        jmp @commit
+        bra @commit
 @udp:   stx hdrlen
         lda dst
         pha
@@ -1401,8 +1433,7 @@ sk_read:
         ; to the peer given at open (A2-1296). IPRAW: Sn_DIPR is the IP;
         ; Sn_DPORT gets the length word, which an IPRAW socket ignores.
         lda #$0C                ; Sn_DIPR
-        jsr sockaddr
-        jsr address
+        jsr addrreg
         ldy #0
 @peerputs: lda peer,y
         jsr put_dat
@@ -1669,9 +1700,7 @@ sk_close:
 found:  .byte "W5100 slot "
 found_slot: .byte '0',0
 none:   .byte "no W5100 found",0
-oldmr:  .byte 0
-oldhi:  .byte 0
-oldlo:  .byte 0
+expect: .byte $07,$D0,$08
 val1:   .byte 0
 val2:   .byte 0
 val3:   .byte 0
@@ -1710,7 +1739,6 @@ sk_n:   .byte 0
 sk_pick: .byte 0
 sk_any: .byte 0
 sk_strict: .byte 0
-sk_new: .byte 0
 sk_l:   .byte 0                 ; the listener in hand
 sk_used: .res SK_SOCKETS        ; held by a connection or a listener
 ls_live: .res SK_SOCKETS

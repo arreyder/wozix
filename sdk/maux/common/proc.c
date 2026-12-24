@@ -57,18 +57,27 @@ static char *putvec(char *p, char *const v[], unsigned char count, char ***out)
     return p;
 }
 
-int maux_spawn(const char *path, char *const argv[], const unsigned char *fdact,
-               char *const envp[])
+unsigned maux_spawn_need(const char *path, char *const argv[],
+                         char *const envp[])
+{
+    unsigned char argc, envc;
+    return strlen(path) + 1 + vecsize(argv, &argc) + vecsize(envp, &envc);
+}
+
+/* A2-3525: spawn using caller-provided static scratch (no malloc/free in
+ * bounded daemons such as inetd). */
+int maux_spawn_buf(const char *path, char *const argv[], const unsigned char *fdact,
+                   char *const envp[], char *buf, unsigned cap)
 {
     unsigned char argc, envc;
     unsigned r;
     unsigned need;
-    char *buf, *p;
+    char *p;
     char **av, **ev = 0;
     void *parm[4];
 
     need = strlen(path) + 1 + vecsize(argv, &argc) + vecsize(envp, &envc);
-    if ((buf = malloc(need)) == 0)
+    if (!buf || cap < need)
         return fail(MAUX_ERR_NOMEM);
     p = hicopy(buf, path);
     p = putvec(p, argv, argc, &av);
@@ -79,7 +88,6 @@ int maux_spawn(const char *path, char *const argv[], const unsigned char *fdact,
     parm[2] = (void *)fdact;
     parm[3] = ev;
     r = maux_syscall_a(SYS_SPAWN, parm);
-    free(buf);
     return result(r);
 }
 
