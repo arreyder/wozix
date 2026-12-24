@@ -46,6 +46,8 @@ $C090-$C09F only) before anything is driven onto D0..D7.
 .define public  WPU_SIZE_ADDR    21 // A0..A11 + D0..D7 + R/W contiguous
 .define public  WPU_SIZE_DATA     8
 
+.define         WPU_IRQ_WRITE     1 // upstream IRQ_WRITE (a2pico2.pio)
+
 ///////////////////////////////////////////////////////////////////////////////
 
 .program wpu_addr
@@ -61,7 +63,7 @@ idle:
 
     jmp pin idle                // read cycle: C wrapper may queue a reply
 
-    jmp idle                    // write cycle: byte is in the same FIFO word
+    irq WPU_IRQ_WRITE           // write cycle: release the write SM below
 
 .wrap
 
@@ -98,5 +100,32 @@ static inline void wpu_read_program_set_config(pio_sm_config *c) {
     // out_base: GPIO_DATA (14), out_count 8, shift_right, autopull at 8
     sm_config_set_out_pins(c, WPU_GPIO_DATA, WPU_SIZE_DATA);
     sm_config_set_out_shift(c, true, false, WPU_SIZE_DATA);
+}
+%}
+
+///////////////////////////////////////////////////////////////////////////////
+
+; Delayed write-data sample (upstream `write` program, MIT): on a 65C02
+; write the CPU data is not valid at the ENBL falling edge, so the addr
+; SM only latches the address there and raises IRQ_WRITE; this SM waits
+; out the setup delay (~300 ns at 200 MHz, upstream timing) and then
+; samples D0..D7. The C loop consumes exactly one byte per write cycle.
+
+.program wpu_write
+
+.wrap_target
+
+    wait 1 irq WPU_IRQ_WRITE [31]  // wait for write IRQ, clear it
+    nop [31]                       // [31+32 cycles: let the 65C02 set up D0..D7]
+
+    in pins, WPU_SIZE_DATA         // shift D0..D7 into ISR, autopush
+
+.wrap
+
+% c-sdk {
+static inline void wpu_write_program_set_config(pio_sm_config *c) {
+    // in_base: GPIO_DATA (14), shift_right: false, autopush at 8
+    sm_config_set_in_pins(c, WPU_GPIO_DATA);
+    sm_config_set_in_shift(c, false, true, WPU_SIZE_DATA);
 }
 %}

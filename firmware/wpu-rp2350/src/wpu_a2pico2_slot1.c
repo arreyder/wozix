@@ -66,6 +66,16 @@ wpu_a2pico2_window_t wpu_a2pico2_slot1_window(uint16_t addr12, int enbl_active)
     return WPU_A2P2_WIN_NONE;
 }
 
+wpu_a2pico2_latched_t wpu_a2pico2_decode_latched(uint32_t fifo_word)
+{
+    wpu_a2pico2_latched_t t;
+
+    t.addr12 = (uint16_t)(fifo_word & 0x0FFFu);
+    t.data = (uint8_t)((fifo_word >> 12) & 0xFFu);
+    t.rw_read = (fifo_word & WPU_A2P2_RW_BIT) != 0u;
+    return t;
+}
+
 int wpu_a2pico2_slot1_should_drive(wpu_a2pico2_window_t window, int rw_read)
 {
     return window == WPU_A2P2_WIN_DEVSEL && rw_read != 0;

@@ -216,8 +216,68 @@ static void test_bus_safe_stays_silent_until_continuity(void)
     CHECK(f.drive == 0);
 }
 
+/* Build a latched FIFO word the way `in pins, 21` leaves it:
+ * A0..A11 in bits 0..11, D0..D7 in bits 12..19, R/W in bit 20 --
+ * each field assembled pin-by-pin from the GPIO map, so a bit-order
+ * regression in the decoder fails here (A2-3603 PIO-01). */
+static uint32_t build_latched_word(uint16_t addr12, uint8_t data, int rw)
+{
+    uint32_t v = 0;
+    unsigned i;
+    const wpu_a2pico2_pinout_t *p = wpu_a2pico2_pinout();
+
+    CHECK(p->addr_base == 2u && p->data_base == 14u && p->rw == 22u);
+    for (i = 0; i < 12u; i++)
+        if ((addr12 >> i) & 1u)
+            v |= 1u << i; /* A_i sampled from GPIO_ADDR+i lands at bit i */
+    for (i = 0; i < 8u; i++)
+        if ((data >> i) & 1u)
+            v |= 1u << (12u + i);
+    if (rw)
+        v |= WPU_A2P2_RW_BIT;
+    return v;
+}
+
+static void test_fifo_decode(void)
+{
+    wpu_a2pico2_latched_t t;
+    uint32_t a;
+    unsigned d;
+
+    CHECK(WPU_A2P2_RW_BIT == 0x100000u); /* upstream RP2350 RW_BIT */
+
+    /* Spot: Slot-1 DEVSEL read of $C090 with bus data 0xA5 present. */
+    t = wpu_a2pico2_decode_latched(build_latched_word(0x090u, 0xA5u, 1));
+    CHECK(t.addr12 == 0x090u && t.data == 0xA5u && t.rw_read == 1);
+    CHECK(wpu_a2pico2_slot1_window(t.addr12, 1) == WPU_A2P2_WIN_DEVSEL);
+    CHECK(wpu_a2pico2_slot1_should_drive(WPU_A2P2_WIN_DEVSEL, t.rw_read));
+
+    /* Spot: $CFFF write, data 0x00. */
+    t = wpu_a2pico2_decode_latched(build_latched_word(0xFFFu, 0x00u, 0));
+    CHECK(t.addr12 == 0xFFFu && t.data == 0x00u && t.rw_read == 0);
+    CHECK(wpu_a2pico2_slot1_window(t.addr12, 1) == WPU_A2P2_WIN_IOSTROBE);
+
+    /* Exhaustive address sweep for representative data/RW combos. */
+    for (d = 0; d <= 0xFFu; d += 0x3Du) {
+        for (a = 0; a <= 0xFFFu; a++) {
+            wpu_a2pico2_latched_t x = wpu_a2pico2_decode_latched(
+                build_latched_word((uint16_t)a, (uint8_t)d, (int)(a & 1u)));
+            CHECK(x.addr12 == (uint16_t)a);
+            CHECK(x.data == (uint8_t)d);
+            CHECK(x.rw_read == (int)(a & 1u));
+        }
+    }
+
+    /* High FIFO bits above 20 never invent an address or R/W. */
+    t = wpu_a2pico2_decode_latched(0xFFF00090u | 0xA5000u);
+    CHECK(t.addr12 == 0x090u);
+    CHECK(t.data == 0xA5u);
+    CHECK(t.rw_read == 1);
+}
+
 int main(void)
 {
+    test_fifo_decode();
     test_pinout_constants();
     test_board_descriptor();
     test_window_decode();

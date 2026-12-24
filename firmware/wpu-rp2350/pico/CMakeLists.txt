@@ -22,7 +22,13 @@ if (NOT EXISTS "${PICO_SDK_PATH}/external/pico_sdk_import.cmake")
     message(FATAL_ERROR "WPU-PICO-SKIP: no pico-sdk at ${PICO_SDK_PATH} - pico cross-build not qualified")
 endif()
 
-set(PICO_BOARD pico2 CACHE STRING "Board type (RP2350)")
+# A2-3603 VAR-01: the vendored standard-A2Pico2 board header (RP2350B,
+# PICO_RP2350A=0, 2 MiB W25Q080) in ./boards is the build board. The
+# SDK pico2 board defines PICO_RP2350A=1 + 4 MiB, which would make the
+# Slot-1 variant gate halt the image forever. PICO_BOARD_HEADER_DIRS
+# is consumed by generic_board.cmake during pico_sdk_init preload.
+list(APPEND PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards)
+set(PICO_BOARD a2pico2 CACHE STRING "Board type (RP2350B standard A2Pico2)")
 
 # A2-1865: route stdio over the Pico 2 WH USB CDC for standalone bring-up.
 # OFF keeps the default UART stdio (bench slot decode first).
@@ -166,6 +172,8 @@ endif()
 add_executable(wpu-rp2350-a2pico2-slot1
     main_a2pico2_slot1.c
     ../wpu_mmio.c
+    # A2-3603 SAFE-01: bus-safe startup gate consulted before arming.
+    ../src/wpu_gpio_safe.c
     ${WPU_COMMON_SOURCES}
 )
 target_include_directories(wpu-rp2350-a2pico2-slot1 PRIVATE

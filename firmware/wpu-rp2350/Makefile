@@ -283,8 +283,8 @@ pico:
 ifeq ($(strip $(PICO_SDK_PATH)),)
 	@echo "WPU-PICO-SKIP: pico cross-build not qualified (PICO_SDK_PATH is not set); host CI stays green"
 else
-	@echo "pico: PICO_SDK_PATH=$(PICO_SDK_PATH), PICO_BOARD=pico2"
-	cmake -S pico -B $(BUILD)/pico -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO) -DWPU_GH20_PREDICT=$(WPU_GH20_PREDICT)
+	@echo "pico: PICO_SDK_PATH=$(PICO_SDK_PATH), PICO_BOARD=a2pico2"
+	cmake -S pico -B $(BUILD)/pico -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=a2pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO) -DWPU_GH20_PREDICT=$(WPU_GH20_PREDICT)
 	cmake --build $(BUILD)/pico --parallel
 	@echo "pico: cross-build OK (bench bring-up step; see docs/hardware/wpu/rp2350-bsp-architecture.md)"
 endif

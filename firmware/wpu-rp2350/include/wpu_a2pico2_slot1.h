@@ -122,6 +122,24 @@ wpu_a2pico2_window_t wpu_a2pico2_slot1_window(uint16_t addr12, int enbl_active);
  * cycle keep D0..D7 high-Z inputs. */
 int wpu_a2pico2_slot1_should_drive(wpu_a2pico2_window_t window, int rw_read);
 
+/* --- Latched-cycle FIFO decode ----------------------------------------- */
+/* RP2350 RW bit position in a latched addr word (upstream a2pico.h
+ * RW_BIT=0x100000 on RP2350). `in pins, 21` (shift-left, autopush 21)
+ * leaves the sample right-justified: bits 0..11 A0..A11, bits 12..19
+ * D0..D7 (sampled at ENBL fall), bit 20 R/W. Confirmed by upstream
+ * demo/board.c (`addr = pico & 0x0FFF`, `read = pico & RW_BIT`).
+ * Note the latched data field is the ENBL-fall sample; write cycles
+ * must use the separate delayed write-SM byte (BUS-01), not this. */
+#define WPU_A2P2_RW_BIT 0x100000u
+
+typedef struct {
+    uint16_t addr12; /* A0..A11 */
+    uint8_t data;    /* D0..D7 at ENBL fall (not valid for writes) */
+    int rw_read;     /* 1 = read cycle, 0 = write cycle */
+} wpu_a2pico2_latched_t;
+
+wpu_a2pico2_latched_t wpu_a2pico2_decode_latched(uint32_t fifo_word);
+
 /* --- Reset / bus-release model ----------------------------------------- */
 /* Mirrors upstream a2_reset(): a falling GPIO_RESET disables the bus
  * state machines and forces D0..D7 to inputs immediately; rising
