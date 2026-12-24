@@ -16,44 +16,142 @@ static uint32_t s1f_crc32_update(uint32_t crc, const uint8_t *buf, uint16_t len)
     return crc;
 }
 
+static void s1f_sha256_block(uint32_t h[8], const uint8_t *p);
+static const uint32_t s1f_h0[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+                                  0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+
 static void s1f_fail(wpu_a2pico2_slot1_fast_t *f, uint8_t code)
 {
     f->status = (uint8_t)(WPU_S1F_STATUS_ERR | (code & WPU_S1F_STATUS_CODE_MASK));
+    f->computing = 0;
     f->result = 0;
     f->out_len = 0;
     f->out_pos = 0;
 }
 
-static void s1f_execute(wpu_a2pico2_slot1_fast_t *f)
+/* Validate + arm a job. Never hashes: BUSY is published immediately so
+ * the guest poll always observes a driven STATUS (A2-3628 FW-01). */
+static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
 {
-    uint32_t crc;
     if (f->op != WPU_S1F_OP_CRC32 && f->op != WPU_S1F_OP_SHA256) {
         s1f_fail(f, WPU_S1F_ERR_NO_OP);
+        return;
+    }
+    if (f->in_len > WPU_S1F_MAX_INPUT) {
+        s1f_fail(f, WPU_S1F_ERR_TOO_BIG);
         return;
     }
     if (f->in_staged != f->in_len) {
         s1f_fail(f, WPU_S1F_ERR_LENGTH);
         return;
     }
+    f->consumed = 0;
+    f->crc_state = 0xFFFFFFFFu;
+    memcpy(f->sha_h, s1f_h0, sizeof f->sha_h);
+    f->sha_used = 0;
+    f->result = 0;
+    f->out_len = 0;
+    f->out_pos = 0;
+    f->computing = 1;
+    __sync_synchronize();
+    f->status = WPU_S1F_STATUS_BUSY; /* DONE/ERR cleared by construction */
+}
+
+static void s1f_sha_feed(wpu_a2pico2_slot1_fast_t *f, const uint8_t *buf,
+                         uint16_t n)
+{
+    uint16_t i;
+    for (i = 0; i < n; i++) {
+        f->sha_buf[f->sha_used++] = buf[i];
+        if (f->sha_used == 64) {
+            s1f_sha256_block(f->sha_h, f->sha_buf);
+            f->sha_used = 0;
+        }
+    }
+}
+
+static void s1f_finalize(wpu_a2pico2_slot1_fast_t *f)
+{
     if (f->op == WPU_S1F_OP_CRC32) {
-        crc = s1f_crc32_update(0xFFFFFFFFu, f->in_buf, f->in_len) ^
-              0xFFFFFFFFu;
-        f->result = crc;
+        uint32_t crc = f->crc_state ^ 0xFFFFFFFFu;
         f->out_buf[0] = (uint8_t)crc;
         f->out_buf[1] = (uint8_t)(crc >> 8);
         f->out_buf[2] = (uint8_t)(crc >> 16);
         f->out_buf[3] = (uint8_t)(crc >> 24);
+        f->result = crc;
         f->out_len = 4;
     } else {
-        uint8_t digest[32];
-        wpu_s1f_sha256(f->in_buf, f->in_len, digest);
-        memcpy(f->out_buf, digest, 32);
+        uint8_t bits_b[8];
+        uint32_t bits = (uint32_t)f->in_len * 8u;
+        uint8_t pad = 0x80u;
+        uint8_t zero = 0;
+        unsigned i;
+        s1f_sha_feed(f, &pad, 1);
+        while (f->sha_used != 56)
+            s1f_sha_feed(f, &zero, 1);
+        for (i = 0; i < 8; i++)
+            bits_b[i] = (uint8_t)(i < 4 ? 0 : (bits >> (8 * (7 - i))));
+        s1f_sha_feed(f, bits_b, 8);
+        for (i = 0; i < 8; i++) {
+            f->out_buf[4*i]   = (uint8_t)(f->sha_h[i] >> 24);
+            f->out_buf[4*i+1] = (uint8_t)(f->sha_h[i] >> 16);
+            f->out_buf[4*i+2] = (uint8_t)(f->sha_h[i] >> 8);
+            f->out_buf[4*i+3] = (uint8_t)f->sha_h[i];
+        }
+        f->result = (uint32_t)f->out_buf[0] | ((uint32_t)f->out_buf[1] << 8) |
+                    ((uint32_t)f->out_buf[2] << 16) |
+                    ((uint32_t)f->out_buf[3] << 24);
         f->out_len = 32;
-        f->result = (uint32_t)digest[0] | ((uint32_t)digest[1] << 8) |
-                    ((uint32_t)digest[2] << 16) | ((uint32_t)digest[3] << 24);
     }
     f->out_pos = 0;
+    /* Publish result buffers/length before DONE, with a barrier, so a
+     * guest that sees DONE can immediately drain the digest. */
+    __sync_synchronize();
+    f->computing = 0;
     f->status = WPU_S1F_STATUS_DONE;
+}
+
+void wpu_a2pico2_slot1_fast_step(wpu_a2pico2_slot1_fast_t *f, uint16_t budget)
+{
+    uint16_t n;
+    if (f == NULL || !f->computing)
+        return;
+    if (budget == 0)
+        budget = 1;
+    n = f->in_len - f->consumed;
+    if (n > budget)
+        n = budget;
+    if (f->op == WPU_S1F_OP_CRC32)
+        f->crc_state = s1f_crc32_update(f->crc_state, f->in_buf + f->consumed, n);
+    else
+        s1f_sha_feed(f, f->in_buf + f->consumed, n);
+    f->consumed = (uint16_t)(f->consumed + n);
+    /* A reset IRQ aborting mid-slice clears computing: never publish. */
+    if (!f->computing)
+        return;
+    if (f->consumed >= f->in_len)
+        s1f_finalize(f);
+}
+
+int wpu_a2pico2_slot1_fast_busy(const wpu_a2pico2_slot1_fast_t *f)
+{
+    return f != NULL && f->computing != 0;
+}
+
+void wpu_a2pico2_slot1_fast_abort(wpu_a2pico2_slot1_fast_t *f)
+{
+    if (f == NULL)
+        return;
+    f->computing = 0;
+    f->status = 0;
+    f->in_staged = 0;
+    f->in_len = 0;
+    f->consumed = 0;
+    f->sha_used = 0;
+    f->out_len = 0;
+    f->out_pos = 0;
+    f->result = 0;
+    f->resets++;
 }
 
 void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f)
@@ -72,6 +170,8 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
     f->devsel_wr++;
     switch (reg) {
     case WPU_S1F_REG_FIFO:
+        if (f->computing)
+            break; /* input locked while BUSY (A2-3628) */
         if (f->in_staged >= WPU_S1F_MAX_INPUT) {
             s1f_fail(f, WPU_S1F_ERR_OVERFLOW);
             return;
@@ -79,13 +179,16 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
         f->in_buf[f->in_staged++] = val;
         break;
     case WPU_S1F_REG_OP:
-        f->op = val;
+        if (!f->computing)
+            f->op = val;
         break;
     case WPU_S1F_REG_LENLO:
-        f->in_len = (uint16_t)((f->in_len & 0xFF00u) | val);
+        if (!f->computing)
+            f->in_len = (uint16_t)((f->in_len & 0xFF00u) | val);
         break;
     case WPU_S1F_REG_LENHI:
-        f->in_len = (uint16_t)((f->in_len & 0x00FFu) | ((uint16_t)val << 8));
+        if (!f->computing)
+            f->in_len = (uint16_t)((f->in_len & 0x00FFu) | ((uint16_t)val << 8));
         break;
     case WPU_S1F_REG_CTRL:
         f->last_ctrl = val;
@@ -96,6 +199,8 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
             f->devsel_wr = wr;
             f->resets = rs + 1;
         } else if ((val & WPU_S1F_CTRL_CLEAR) != 0u) {
+            if (f->computing)
+                break; /* CLEAR ignored while BUSY; RESET aborts */
             f->status &= (uint8_t)~(WPU_S1F_STATUS_DONE | WPU_S1F_STATUS_ERR);
             f->in_staged = 0;
             f->in_len = 0;
@@ -103,10 +208,8 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
             f->out_pos = 0;
             f->result = 0;
         } else if ((val & WPU_S1F_CTRL_START) != 0u) {
-            if (f->in_len > WPU_S1F_MAX_INPUT)
-                s1f_fail(f, WPU_S1F_ERR_TOO_BIG);
-            else
-                s1f_execute(f);
+            if (!f->computing)
+                s1f_begin(f); /* START ignored while BUSY */
         }
         break;
     default:
@@ -127,6 +230,8 @@ uint8_t wpu_a2pico2_slot1_fast_read(wpu_a2pico2_slot1_fast_t *f, unsigned reg)
     case WPU_S1F_REG_STATUS: return f->status;
     case WPU_S1F_REG_CTRL: return f->last_ctrl;
     case WPU_S1F_REG_FIFO:
+        if (f->computing)
+            return 0; /* no output is published until DONE */
         if (f->out_pos < f->out_len)
             return f->out_buf[f->out_pos++];
         return 0;

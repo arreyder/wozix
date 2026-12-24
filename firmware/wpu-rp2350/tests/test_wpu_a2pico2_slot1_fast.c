@@ -29,8 +29,19 @@ static void guest_run(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
     wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENLO, (uint8_t)len);
     wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENHI, (uint8_t)(len >> 8));
     wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    /* A2-3628 FW-01: BUSY must be observable before completion. */
     CHECK((wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
-           WPU_S1F_STATUS_DONE) != 0);
+           WPU_S1F_STATUS_BUSY) != 0);
+    CHECK((wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
+           WPU_S1F_STATUS_DONE) == 0);
+    while (!wpu_a2pico2_slot1_fast_busy(f) &&
+           (wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
+            WPU_S1F_STATUS_DONE) == 0)
+        wpu_a2pico2_slot1_fast_step(f, 64u);
+    wpu_a2pico2_slot1_fast_step(f, 64u);
+    while ((wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
+            WPU_S1F_STATUS_DONE) == 0)
+        wpu_a2pico2_slot1_fast_step(f, 64u);
     *out_len = (uint16_t)(wpu_a2pico2_slot1_fast_read(f, 0xEu) |
                  (wpu_a2pico2_slot1_fast_read(f, 0xFu) << 8));
     for (i = 0; i < *out_len; i++)
@@ -159,9 +170,61 @@ static void test_no_drive_windows(void)
     CHECK(wpu_a2pico2_slot1_window(0x800, 1) == WPU_A2P2_WIN_IOSTROBE);
 }
 
+static void test_busy_visible_and_locked(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[256];
+    static uint8_t out[32];
+    uint16_t out_len = 0;
+    uint8_t expect[32];
+    unsigned i;
+    uint16_t staged_before;
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 7u + 3u);
+    CHECK(uov_digest(payload, sizeof payload, expect, 32) == 0);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_CLEAR);
+    for (i = 0; i < sizeof payload; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload[i]);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_SHA256);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, (uint8_t)sizeof payload);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, (uint8_t)(sizeof payload >> 8));
+    staged_before = f.in_staged;
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    /* BUSY readable immediately, DONE clear, no output published. */
+    CHECK(wpu_a2pico2_slot1_fast_busy(&f));
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == WPU_S1F_STATUS_BUSY);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, 0xEu) == 0);
+    /* Partial slice: still BUSY, still served. */
+    wpu_a2pico2_slot1_fast_step(&f, 32u);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == WPU_S1F_STATUS_BUSY);
+    /* Writes while BUSY are ignored: input locked, op/len unchanged. */
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, 0xFF);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_CRC32);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, 1);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_CLEAR);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK(f.in_staged == staged_before);
+    CHECK(f.op == WPU_S1F_OP_SHA256);
+    CHECK(f.in_len == sizeof payload);
+    CHECK(wpu_a2pico2_slot1_fast_busy(&f));
+    /* Reset abort mid-job: BUSY/DONE cleared, nothing published. */
+    wpu_a2pico2_slot1_fast_abort(&f);
+    CHECK(!wpu_a2pico2_slot1_fast_busy(&f));
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == 0);
+    CHECK(f.in_staged == 0 && f.out_len == 0);
+    /* Re-run to completion: digest matches the independent oracle. */
+    guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
+              out, &out_len);
+    CHECK(out_len == 32u);
+    CHECK(memcmp(out, expect, 32) == 0);
+}
+
 int main(void)
 {
     test_descriptors();
+    test_busy_visible_and_locked();
     test_discovery_and_errors();
     test_payloads();
     test_no_drive_windows();

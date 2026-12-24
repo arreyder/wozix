@@ -81,6 +81,11 @@ static void wpu_bus_release(void)
     /* Upstream a2_reset() fall path: SMs off, D0..D7 to inputs now. */
     pio_set_sm_mask_enabled(pio0, WPU_SM_MASK, false);
     pio_sm_set_pindirs_with_mask(pio0, 0, 0, WPU_DATA_MASK);
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+    /* GPIO_RESET aborts any in-flight fast job: never publish DONE for
+     * a cycle the reset cut short (A2-3628 FW-01). */
+    wpu_a2pico2_slot1_fast_abort(&g_fast);
+#endif
     wpu_a2pico2_bus_reset_fall(&g_bus);
     g_resets++;
     g_epoch++;
@@ -253,6 +258,12 @@ static void wpu_core1(void)
             irq_state = save_and_disable_interrupts();
             if (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR)) {
                 restore_interrupts(irq_state);
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+                /* Bounded slice between bus cycles: STATUS stays
+                 * served as BUSY instead of a synchronous hash
+                 * stalling the loop (A2-3628 FW-01). */
+                wpu_a2pico2_slot1_fast_step(&g_fast, 32u);
+#endif
                 tight_loop_contents();
                 continue;
             }
@@ -311,6 +322,9 @@ static void wpu_core1(void)
             }
             restore_interrupts(irq_state);
         }
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+        wpu_a2pico2_slot1_fast_step(&g_fast, 32u);
+#endif
     }
 }
 

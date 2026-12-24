@@ -21,6 +21,16 @@
  *   $E OUT_LEN lo ro       $F OUT_LEN hi ro (FIFO output bytes total)
  * Guest order: FIFO payload bytes, OP, IN_LEN, CTRL.START; poll
  * STATUS.DONE; drain result via $6 reads (CRC32: 4 B LE, SHA256: 32 B).
+ *
+ * Async compute (A2-3628 FW-01): START only validates and sets BUSY
+ * (DONE/ERR cleared); hashing then advances in bounded slices via
+ * wpu_a2pico2_slot1_fast_step() from the bus loop, so $C094 keeps
+ * being served and the reset IRQ stays live. Results are published
+ * (buffers/result/out_len) before DONE is stored, with a barrier.
+ * While BUSY: FIFO/OP/IN_LEN writes are ignored, CTRL.START/CLEAR are
+ * ignored, FIFO reads return 0, RESULT/OUT_LEN read as 0. CTRL RESET
+ * and a GPIO_RESET bus release abort the job (BUSY/DONE/ERR cleared,
+ * staged input dropped) and never publish a digest for it.
  */
 #ifndef WPU_A2PICO2_SLOT1_FAST_H
 #define WPU_A2PICO2_SLOT1_FAST_H
@@ -84,6 +94,12 @@ typedef struct {
     uint8_t last_ctrl;
     uint8_t status;
     uint8_t op;
+    uint8_t computing;
+    uint16_t consumed;
+    uint32_t crc_state;
+    uint32_t sha_h[8];
+    uint8_t sha_buf[64];
+    uint8_t sha_used;
     uint32_t devsel_rd;
     uint32_t devsel_wr;
     uint32_t resets;
@@ -93,6 +109,13 @@ void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f);
 void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
                                   uint8_t val);
 uint8_t wpu_a2pico2_slot1_fast_read(wpu_a2pico2_slot1_fast_t *f, unsigned reg);
+/* Advance an accepted job by at most budget input bytes. No-op when
+ * idle. Called from the Core 1 bus loop between DEVSEL cycles. */
+void wpu_a2pico2_slot1_fast_step(wpu_a2pico2_slot1_fast_t *f, uint16_t budget);
+int wpu_a2pico2_slot1_fast_busy(const wpu_a2pico2_slot1_fast_t *f);
+/* Abort any in-flight job (GPIO_RESET release): clears BUSY/DONE/ERR
+ * and staged input, counts a reset, never publishes a result. */
+void wpu_a2pico2_slot1_fast_abort(wpu_a2pico2_slot1_fast_t *f);
 
 /* One-shot SHA-256 (FIPS 180-4) over a staged buffer; exposed for tests. */
 void wpu_s1f_sha256(const uint8_t *msg, uint16_t len, uint8_t out[32]);

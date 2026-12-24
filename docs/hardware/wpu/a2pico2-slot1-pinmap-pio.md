@@ -243,3 +243,13 @@ for (i = 0; i < len; i++)
 while (!(*(volatile uint8_t *)0xC094 & 0x80)) { /* poll DONE */ }
 for (i = 0; i < 32; i++) digest[i] = *(volatile uint8_t *)0xC096;
 ```
+
+Async compute note (A2-3628 FW-01): `CTRL.START` in the armed image only
+validates and sets `STATUS.BUSY` (DONE/ERR cleared). Core 1 then hashes
+in bounded 32-byte slices between DEVSEL cycles, so `$C094` stays
+served and the reset IRQ stays live; the result is published before
+`DONE` with a barrier. While BUSY, FIFO/OP/IN_LEN writes and
+CTRL.START/CLEAR are ignored, FIFO reads return 0, and RESULT/OUT_LEN
+read 0. CTRL RESET or a GPIO_RESET release aborts the job (no digest
+is ever published for an aborted job). Guests must poll for DONE and
+must not treat a BUSY read as a completed digest.
