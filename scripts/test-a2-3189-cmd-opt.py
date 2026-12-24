@@ -45,14 +45,17 @@ PINNED = {
     # the toolchain-independent masked LC build-id invariant below.
     # 14fe59a9 is the deterministic A2-3525 card build after the libmaux module
     # split (fcntl/getenv/spawn_alloc): 45627 B on the local repaired HOST
-    # toolchain.  Every accepted image is an exact (size, sha256) pin -- no
-    # worktree fallback.
+    # toolchain.  2d04bbe6 is the same 45627 B source built with the bench-b
+    # apple2-lab:dev CI compiler (/opt/apple2-toolchains clang 467f4c06,
+    # ld.lld fddf51cb; lc-build-id hashes the compiler bytes).  Current builds
+    # are verified by the masked LC build-id invariant below.
     "awk": [
         (45445, "0eb8dd87ec05d609f99b0a0e8e8218cd61c744368ca3371a10fd9b7f278be7fd"),
         (45445, "8b3f6a59f5351747c828bc509f3c5bfe8729c2e0a2e3e3fbc01720c29ab52521"),
         (45445, "6c61035b682ac321e7d29900ae5f5456d2754ffc0274732208043d7e874b1c3c"),
         (45445, "d9e09dbfc0e0757633ce9b91a125e087e591d14d733fdd3e906a25bd8c86892a"),
         (45627, "14fe59a995cd3aa8fa12ff6c6c8574868193aeb60c5ed45ce36b7619a83eeabf"),
+        (45627, "2d04bbe6cab80932bc2418985987b4ca0a0ebbbb375b53acb9a246d9158c90e4"),  # pin-ok: A2-3525 CI bench-b apple2-lab:dev card build
     ],
     "tr": [
         (15655, "e9239e6f7ba557921a9409be318881e31c4f437359c117f7951577e470c0a6d9"),
@@ -65,10 +68,10 @@ PINNED = {
 # twice in an LC binary (the "MLC1" + 4-byte id at .lc and in low .rodata).
 # Exact SHA-256 therefore varies between the local repaired HOST toolchain and
 # bench-b /opt/apple2-toolchains even for identical 65C02 code.  For awk require
-# size 45445 plus SHA-256 with those two 4-byte build-id words masked to zero;
+# size 45627 plus SHA-256 with those two 4-byte build-id words masked to zero;
 # every other byte stays pinned and any code or layout change fails closed.
 MASKED_LC_PIN = {
-    "awk": (45445, "969d2667c07cd3cc271567dd928d72306b796d605118f81673797cb320d01e60"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
+    "awk": (45627, "ba5190ba101c507c45921a9853aa09e310f7f29c32f2633df931c74c4fdbc323"),  # pin-ok: masks only the two 4-byte toolchain/libmaux-derived LC build-id words
 }
 
 ED_USAGE = b"usage: ed [-s] [-p [prompt]] [--] [file]\n"
@@ -705,7 +708,7 @@ def cardless_check():
     ck("%d" % len(PINNED) == "4", "four tool provenance pins defined")
     ck(all(len(PINNED[t]) >= 1 for t in TOOLS),
        "every tool has a size+sha256 pin")
-    ck(set(MASKED_LC_PIN) == {"awk"} and MASKED_LC_PIN["awk"][0] == 45445,
+    ck(set(MASKED_LC_PIN) == {"awk"} and MASKED_LC_PIN["awk"][0] == 45627,
        "awk has a masked LC build-id provenance invariant")
     syntax_ok = True
     detail = ""

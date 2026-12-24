@@ -155,15 +155,20 @@ static int inetd_parse(const char *text, struct inetd_conf *cfg, const char **er
                 return -1;
             }
             while (*dp) {
+                unsigned digit;
+
                 if (*dp < '0' || *dp > '9' || ++digits > 5) {
                     if (err) *err = "bad port";
                     return -1;
                 }
-                port = port * 10u + (unsigned)(*dp - '0');
-                if (port > 65535u) {
+                digit = (unsigned)(*dp - '0');
+                /* 16-bit unsigned cannot hold 65536..: range-check before
+                 * multiplying so 65536/65559 are rejected, not wrapped. */
+                if (port > 6553u || (port == 6553u && digit > 5u)) {
                     if (err) *err = "bad port";
                     return -1;
                 }
+                port = port * 10u + digit;
                 ++dp;
             }
             if (port < 1u) {

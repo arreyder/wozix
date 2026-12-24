@@ -19,32 +19,34 @@ static uint16_t word(unsigned a) { return (uint16_t)(chip[a] << 8 | chip[a+1]); 
 static void putword(unsigned a, uint16_t v) { chip[a]=v>>8; chip[a+1]=v; }
 static void rxbyte(uint8_t b) { chip[0x6000+(rxwrite++ & 2047)]=b; }
 
-static void command(uint8_t cmd) {
-    uint16_t w = word(0x424), n = (uint16_t)(w-txread);
+static void command(int sock, uint8_t cmd) {
+    unsigned base = 0x400u + (unsigned)sock * 0x100u;
+    uint16_t w = word(base + 0x24), n = (uint16_t)(w - txread);
     unsigned i;
-    if (hold_command) { chip[0x401]=cmd; return; }
-    if (cmd == 0x10) chip[0x403]=0;
-    if (cmd == 1) chip[0x403]=chip[0x400]==1 ? 0x13 : chip[0x400]==3 ? 0x32 : 0x22;
-    if (cmd == 4) chip[0x403]=0x17;
-    if (cmd == 0x20) {
-        if (chip[0x400] == 2) {
+    if (hold_command) { chip[base+1]=cmd; return; }
+    if (cmd == 0x10 || cmd == 8) chip[base+3]=0;  /* CLOSE / FIN close */
+    if (cmd == 2) chip[base+3]=0x14;             /* LISTEN */
+    if (cmd == 1) chip[base+3]=chip[base]==1 ? 0x13 : chip[base]==3 ? 0x32 : 0x22;
+    if (cmd == 4) chip[base+3]=0x17;
+    if (cmd == 0x20 && sock == 0) {
+        if (chip[base] == 2) {
             const uint8_t hdr[] = {10,42,0,1,0x12,0x34,(uint8_t)(n>>8),(uint8_t)n};
             for (i=0;i<8;i++) rxbyte(hdr[i]);
-        } else if (chip[0x400] == 3) {
+        } else if (chip[base] == 3) {
             /* A2-1636: real Sn_MR_IPRAW RX framing (W5100 datasheet 5.2.3):
              * peer IP(4), length(2), then the IP payload alone. */
             const uint8_t hdr[] = {10,42,0,7,(uint8_t)(n>>8),(uint8_t)n};
             for (i=0;i<6;i++) rxbyte(hdr[i]);
         }
         while (txread != w) rxbyte(chip[0x4000+(txread++ & 2047)]);
-        putword(0x426, (uint16_t)(rxwrite-rxread));
-        chip[0x402] |= 0x10;
+        putword(base+0x26, (uint16_t)(rxwrite-rxread));
+        chip[base+2] |= 0x10;
     }
-    if (cmd == 0x40) {
-        rxread=word(0x428);
-        putword(0x426, (uint16_t)(rxwrite-rxread));
+    if (cmd == 0x40 && sock == 0) {
+        rxread=word(base+0x28);
+        putword(base+0x26, (uint16_t)(rxwrite-rxread));
     }
-    chip[0x401]=0;
+    chip[base+1]=0;
 }
 static uint8_t readmem(uint16_t a, bool dbg) {
     unsigned slot, reg, at;
@@ -74,8 +76,8 @@ static void writemem(uint16_t a, uint8_t v) {
     if (reg==6) { arlo=v; ar_writes++; return; }
     dat_ops++;
     at=((unsigned)arhi<<8|arlo)&0x7fff;
-    if (at==0x401) command(v);
-    else if (at==0x402) chip[at]&=(uint8_t)~v;
+    if (at>=0x400 && at<0x800 && (at&0xFF)==0x01) command((int)((at-0x400)>>8), v);
+    else if (at>=0x400 && at<0x800 && (at&0xFF)==0x02) chip[at]&=(uint8_t)~v;
     else chip[at]=v;
     if (mode&2) { unsigned next=(at+1)&0x7fff; arhi=next>>8; arlo=next; }
 }
@@ -597,6 +599,109 @@ static void sk_ipraw_tests(void) {
     check(callx(hook,4,(uint8_t)h),"sk_ipraw: close");
 }
 
+
+/* ---- A2-3525 DRV-01: listener SK_MODE arm/disarm/no-auto-arm contract ----
+ * Exercises every pre-existing listener path with listener slots 3 and 2
+ * deliberately different from the physical socket index (0), which catches
+ * any path that leaves X != sk_l when the entry stubs index ls_live/ls_sock. */
+static void sk_listener_tests(void) {
+    reset_chip(); card_slot=3; inject_at=0; contend=false; hold_command=0;
+    memset(ram+0xE0E0,0,14);
+    check(call(g_init,0,false),"sk_listener: init");
+    uint16_t hook=(uint16_t)(ram[0xE0FE]|ram[0xE0FF]<<8);
+    check(hook!=0,"sk_listener: hook installed");
+    int l0, l1;
+
+    /* Two bounded/deaf listeners leave no physical socket in LISTEN. */
+    memset(ram+0xE0E0,0,14);
+    ram[0xE0E5]=0x1F; ram[0xE0E6]=0x90;          /* 8080 */
+    ram[0xE0ED]=1;                               /* TCP */
+    ram[0xE0FA]=1;                               /* SK_MODE no-auto-arm */
+    check(callx(hook,5,0),"sk_listener: create deaf listener 0");
+    l0=vrEmu6502GetAcc(cpu);
+    check(l0==7,"sk_listener: listener 0 handle is 7 (slot 3)");
+    check(chip[0x403]==0,"sk_listener: deaf listener 0 leaves no LISTEN socket");
+    ram[0xE0E5]=0x1F; ram[0xE0E6]=0x91;          /* 8081 */
+    ram[0xE0FA]=1;
+    check(callx(hook,5,0),"sk_listener: create deaf listener 1");
+    l1=vrEmu6502GetAcc(cpu);
+    check(l1==6,"sk_listener: listener 1 handle is 6 (slot 2)");
+    check(chip[0x403]==0 && chip[0x503]==0,
+          "sk_listener: deaf listeners leave both socket pages idle");
+
+    /* Arm listener 1 (index 1) onto physical socket 0; X must return as sk_l. */
+    ram[0xE0FA]=2;                               /* SK_MODE arm on STAT */
+    check(callx(hook,0,(uint8_t)l1),"sk_listener: arm listener 1");
+    check(chip[0x403]==0x14,"sk_listener: listener 1 arms physical socket 0");
+    check(chip[0x503]==0,"sk_listener: socket 1 stays idle (X==sk_l)");
+    check(callx(hook,0,(uint8_t)l1),"sk_listener: arm listener 1 idempotent");
+    check(chip[0x403]==0x14 && chip[0x503]==0,
+          "sk_listener: idempotent arm does not consume socket 1");
+    ram[0xE0FA]=0;
+    check(callx(hook,0,(uint8_t)l0),"sk_listener: deaf listener 0 STAT valid");
+    check(chip[0x503]==0,"sk_listener: listener 0 STAT does not arm socket 1");
+
+    /* Disarm closes the armed socket and leaves the listener deaf. */
+    ram[0xE0FA]=3;                               /* SK_MODE disarm on STAT */
+    check(callx(hook,0,(uint8_t)l1),"sk_listener: disarm listener 1");
+    check(chip[0x403]==0,"sk_listener: disarm closes listener socket");
+    ram[0xE0FA]=2;
+    check(callx(hook,0,(uint8_t)l1),"sk_listener: re-arm after disarm");
+    check(chip[0x403]==0x14,"sk_listener: re-armed listener listens on socket 0");
+
+    /* ACCEPT with nonzero SK_MODE does not re-arm; a later ARM picks the
+     * next free socket and preserves the accepted connection. */
+    chip[0x403]=0x17; chip[0x402]=0x01;          /* ESTABLISHED + CONN IRQ */
+    ram[0xE0FA]=1;
+    check(callx(hook,6,(uint8_t)l1),"sk_listener: accept without re-arm");
+    check(vrEmu6502GetAcc(cpu)==0,"sk_listener: accept returns socket 0");
+    check(chip[0x403]==0x17,"sk_listener: accepted socket stays connected");
+    ram[0xE0FA]=0;
+    check(callx(hook,0,(uint8_t)l1),"sk_listener: listener 1 STAT after accept");
+    check(chip[0x503]==0,"sk_listener: ACCEPT no-arm leaves listener deaf");
+    ram[0xE0FA]=2;
+    check(callx(hook,0,(uint8_t)l1),"sk_listener: arm after accept");
+    check(chip[0x503]==0x14,"sk_listener: arm uses socket 1 once socket 0 is held");
+    check(chip[0x403]==0x17,"sk_listener: accepted connection untouched by arm");
+    check(callx(hook,4,0),"sk_listener: close accepted socket 0");
+    check(chip[0x403]==0,"sk_listener: accepted socket closed");
+
+    /* Closing listener 1 clears only listener 1's slot; listener 0 stays live. */
+    ram[0xE0FA]=0;
+    check(callx(hook,4,(uint8_t)l1),"sk_listener: close listener 1");
+    check(chip[0x503]==0,"sk_listener: listener 1 close closes its socket");
+    check(!callx(hook,0,(uint8_t)l1),"sk_listener: closed listener 1 invalid");
+    check(callx(hook,0,(uint8_t)l0),"sk_listener: listener 0 survives listener 1 close");
+    check(callx(hook,4,(uint8_t)l0),"sk_listener: close listener 0");
+
+    /* Mode 0 auto-arm also with listener index 1 != socket index 0, and
+     * ACCEPT auto re-arms onto the next free socket. */
+    memset(ram+0xE0E0,0,14);
+    ram[0xE0E5]=0x1F; ram[0xE0E6]=0x92; ram[0xE0ED]=1;
+    ram[0xE0FA]=1;
+    check(callx(hook,5,0),"sk_listener: auto test deaf listener 0");
+    l0=vrEmu6502GetAcc(cpu);
+    check(l0==7,"sk_listener: auto test listener 0 handle is 7");
+    ram[0xE0FA]=0;
+    check(callx(hook,5,0),"sk_listener: create auto-arm listener 1");
+    l1=vrEmu6502GetAcc(cpu);
+    check(l1==6,"sk_listener: auto test listener 1 handle is 6");
+    check(chip[0x403]==0x14 && chip[0x503]==0,
+          "sk_listener: auto-arm listener 1 listens on socket 0");
+    ram[0xE0FA]=0;
+    check(callx(hook,0,(uint8_t)l0),"sk_listener: listener 0 live after listener 1 auto-arm");
+    check(callx(hook,0,(uint8_t)l1),"sk_listener: listener 1 live after auto-arm");
+    chip[0x403]=0x17;
+    ram[0xE0FA]=0;
+    check(callx(hook,6,(uint8_t)l1),"sk_listener: mode-0 accept re-arms");
+    check(vrEmu6502GetAcc(cpu)==0,"sk_listener: mode-0 accept returns socket 0");
+    check(chip[0x503]==0x14,"sk_listener: mode-0 accept arms listener 1 on socket 1");
+    check(callx(hook,4,0),"sk_listener: close mode-0 accepted socket 0");
+    ram[0xE0FA]=0;
+    check(callx(hook,4,(uint8_t)l1),"sk_listener: close auto-arm listener 1");
+    check(callx(hook,4,(uint8_t)l0),"sk_listener: close auto-arm listener 0");
+}
+
 int main(int argc, char **argv) {
     FILE *f; size_t n; uint16_t init, entry, mb;
     static const uint8_t profile[]={10,42,0,1,255,255,255,0,2,0xA2,0x2E,0x19,0x83,1,10,42,0,2};
@@ -689,6 +794,7 @@ int main(int argc, char **argv) {
     extra_tests();
     sk_udp_tests();
     sk_ipraw_tests();
+    sk_listener_tests();
     check(c3_access==0 && bad_io==0,"slot 3 ROM never touched");
     check(max_masked<100,"no long interrupt-masked transfer");
     printf("w5100: %d checks, %d failed; max simulated masked cycles %u\n",checks,failures,max_masked);

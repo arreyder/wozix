@@ -13,8 +13,9 @@ stubbed driver hook and a scripted SYS_NET op sequence.  Checks:
   * legacy ACCEPT/OPEN fail closed when the OFT/descriptor table is full;
   * every driver call sees the exact SK_MODE (0, 1, 2, 3, 4).
 
-Usage: python3 -I -B scripts/check-direct-ksockctl.py
+Usage: python3 -I -B scripts/check-direct-ksockctl.py [KERNEL [LISTING [TC [OBJ]]]]
 """
+import argparse
 import os
 import re
 import shutil
@@ -60,6 +61,14 @@ MODELOG = '01020000020003040300000000000000'
 
 
 def main():
+    global KERNEL, LISTING, TC, OBJ
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument('kernel', nargs='?', default=KERNEL)
+    ap.add_argument('listing', nargs='?', default=LISTING)
+    ap.add_argument('tc', nargs='?', default=TC)
+    ap.add_argument('obj', nargs='?', default=OBJ)
+    a = ap.parse_args()
+    KERNEL, LISTING, TC, OBJ = a.kernel, a.listing, a.tc, a.obj
     text = open(LISTING, errors='replace').read()
     sym = {}
     for n in NAMES:

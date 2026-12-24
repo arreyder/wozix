@@ -10,6 +10,9 @@ keystroke to its echo.  Cases:
   eof        client FIN mid-session: the server ends the session and port 23
              re-arms for a second client; that client's `exit` (server-side
              EOF) ends its session and a third client still gets a shell.
+             A2-3525 defaults to two concurrent sessions (the listener stays
+             armed while session 1 runs), so this sequential re-arm case
+             boots with noinetd and starts `inetd --max-sessions 1 ...`.
   eagain     typeahead: a 200-byte line, then three commands behind a running
              `sleep 3`, sent at once -- nothing lost, reordered or doubled
              through the relay's short-write / EAGAIN paths.
@@ -34,6 +37,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -48,11 +52,11 @@ class SetupError(Exception):
     pass
 
 
-def run_sim(args, name, typists, console, max_cycles):
+def run_sim(args, name, typists, console, max_cycles, image=None):
     """typists: [keys bytes]; console: [(trigger, keys)].  Returns (log, [response bytes])."""
     d = os.path.join(args.out, name)
     os.makedirs(d, exist_ok=True)
-    cmd = [args.sim, args.boot, args.sp, args.image, "--mockingboard",
+    cmd = [args.sim, args.boot, args.sp, image or args.image, "--mockingboard",
            "--w5100", "3", "03", "1234", "--w5100-net"]
     res = []
     for i, keys in enumerate(typists):
@@ -94,8 +98,26 @@ def line(b):
 
 
 def case_eof(args):
+    # A2-3525: default two sessions keeps the listener armed while session 1
+    # is active, so use an explicit max-sessions 1 boot (noinetd cmdline) to
+    # test the sequential close -> re-arm path this case asserts.
+    d = os.path.join(args.out, "eof")
+    os.makedirs(d, exist_ok=True)
+    img = os.path.join(d, "max1.hdv")
+    shutil.copyfile(args.image, img)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmdline = os.path.join(d, "cmdline")
+    with open(cmdline, "w") as f:
+        f.write("noinetd\n")
+    subprocess.run([os.path.join(root, "build/tools/a2minix"), "put",
+                    img, cmdline, "/boot/cmdline"], check=True,
+                   stdout=subprocess.DEVNULL)
     ks = [b"echo A2-2444-E1\r" + T.HANGUP, b"echo A2-2444-E2\rexit\r", b"echo A2-2444-E3\r"]
-    log, outs = run_sim(args, "eof", ks, [("a2e0$", "echo CON\\r")], 200_000_000)
+    log, outs = run_sim(
+        args, "eof", ks,
+        [("a2e0$", "inetd --max-sessions 1 --reserve-sockets 1 --direct "
+                   ">/root/inetd.log 2>&1 &\\r")],
+        200_000_000, image=img)
     typ = typists_done(log, ks, "eof")
     http = T.parse_w5http(log)
     c = []

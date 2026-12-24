@@ -1007,6 +1007,12 @@ sk_open:
 ; listener is deaf until one is free; poll and accept try again.
 
 ; Give listener sk_l a socket and listen on it. A as for sk_find. Carry set: none.
+; Register contract (DRV-01): ls_arm, ls_pending, ls_listen, ls_disarm, ls_accept
+; and ls_close all preserve X == sk_l on every path used by their callers
+; (ls_listen's @live inc ls_live,x, ls_disarm's sta ls_sock,x, ls_accept's
+; ldx sk_l, and the listener dispatcher's stz ls_live,x after ls_close).  Only
+; ls_arm's @fail tail may leave X at sk_n; every caller tests its carry and
+; returns before touching an X-indexed listener table.
 ls_arm: ldy ls_sock,x
         bmi @arm
         clc
@@ -1134,7 +1140,7 @@ ls_stat_n:
 ; Explicit disarm: close the armed listener socket (if any) and mark the
 ; listener deaf so ls_pending does not auto-arm it (A2-3525).
 ls_disarm:
-        jsr ls_close
+        jsr ls_close            ; returns X == sk_l (reloads after sk_close)
         lda #$FE
         sta ls_sock,x
         rts

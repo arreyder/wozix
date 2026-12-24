@@ -49,7 +49,7 @@ struct td_iac {
     int echo;       /* we have already replied WILL ECHO */
 };
 
-static void td_init(struct td_iac *s)
+static inline void td_init(struct td_iac *s)
 {
     s->state = TDS_DATA;
     s->sga = 0;
@@ -172,7 +172,7 @@ static void td_feed(struct td_iac *s, unsigned char c,
 
 /* Outbound escaping. telnet_mode: '\n' -> CRLF and 0xFF -> IAC IAC; otherwise
  * byte-transparent (raw non-telnet TCP services). Returns 1 or 2 bytes. */
-static unsigned td_escape(unsigned char c, unsigned char *out, int telnet_mode)
+static inline unsigned td_escape(unsigned char c, unsigned char *out, int telnet_mode)
 {
     if (!telnet_mode) {
         out[0] = c;

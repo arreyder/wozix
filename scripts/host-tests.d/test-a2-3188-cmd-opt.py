@@ -63,7 +63,9 @@ TOOLS = ("netstat", "ping", "ifconfig", "route")
 # Pinned shipped-binary provenance, clean base 7aa9836e workstation build
 # from the pinned maux 1.0 + patch stack (A2-3188).  A2-3525 libmaux module
 # split (fcntl/getenv/spawn_alloc) rebuilt ping at 41686 B sha256 fc9522ee...
-# on the local repaired HOST toolchain (was 41716 B a5d7c7f8...).
+# on the local repaired HOST toolchain and identically on the bench-b CI
+# apple2-lab:dev toolchain (/opt/apple2-toolchains clang 467f4c06, ld.lld
+# fddf51cb); was 41716 B a5d7c7f8....
 EXPECTED = {
     "netstat": (
         13844,

@@ -1,13 +1,11 @@
 # Direct kernel banked-call ABI
 
 Applies to the direct build with kernel patches 0014 (LSEG2) through
-0028 (A2-1141's two-take sampler; 0027 is top-of-RAM placement, 0026
-retired).
+0059 (A2-3525 quota-aware socket control; 0026 retired).
 Use the generated MAUXPLAY.SYSTEM_Output.txt, direct.map and loaded bytes
-together. Every budget below is the measurement on the unified post-RC1 line
-`25847e4` (`scripts/check-banked-kernel-abi.py`; A2-1239 re-measured); the
-consolidated ledger is
-[rc1-memory-map.md](rc1-memory-map.md).
+together. Every budget below is the current measurement on the A2-3525
+direct build (`scripts/check-banked-kernel-abi.py`, `check-rc1-doc-drift.py`);
+the consolidated ledger is [rc1-memory-map.md](rc1-memory-map.md).
 
 ## Bank naming: Apple hardware vs the kernel symbols
 
@@ -17,7 +15,7 @@ bank claim against this table:
 
 | Apple hardware | Softswitch | RDLCBNK2 ($C011) bit 7 | Kernel symbol | Direct-build contents |
 |---|---|---|---|---|
-| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | `B1_CALL` island $D000-$D842 (2,115 B loaded, A2-1085/1090; PTY open/write/sync A2-1381 at vectors $D021/$D024/$D027); 1,976 B free |
+| **Bank 1** | $C08B (read RAM + write enable) | 0 | `LCBANK2_RAM` | `B1_CALL` island $D000-$D8DF (2,272 B loaded, A2-1085/1090; 929 instructions); 1,824 B free |
 | **Bank 2** | $C083 (read RAM + write enable) | 1 | `LCBANK1_RAM` | LSEG2 $D000-$D3FF, KSEG $D400-$DFFF |
 
 $C082 selects ROM, write-protected, bank 2. The A2-1077 bank-bit probe
@@ -30,10 +28,9 @@ selects a bank.
 remainder is the expansion reserve.** A2-1077 audited it (Phase-0 GO)
 as the reserve for **≈2,387 B** of cold flat code, with 15-byte flat
 stubs keeping the current symbol addresses. A2-1085/A2-1090 then spent
-**2,117 B** of it on the island (the A2K1 `lcb1:` record and the
-`B1_CALL` byte gate are landed, not future work): **1,979 B remain
-free** as measured by `check-banked-kernel-abi.py` on the A2-1495 RC3
-fold. The
+**2,272 B** of it on the island (the A2K1 `lcb1:` record and the
+`B1_CALL` byte gate are landed, not future work): **1,824 B remain
+free** as measured by `check-banked-kernel-abi.py`. The
 audit summary is in the
 [optimization playbook](maux-optimization-playbook.md).
 
@@ -92,7 +89,8 @@ inside the island).
 ## Placement and minimum spare bytes
 
 The default A2-995 direct build uses the A2-982 socket layout. Ends are
-exclusive. The Free column is the current headroom at `25847e4`;
+exclusive. The Free column is the current headroom at A2-3525 (after
+patch 0059 adds `src/kernel/ksockctl.s` to KSEG);
 `scripts/check-banked-kernel-abi.py` enforces the floors (flat 512, LSEG
 67, LSEG2 249, KSEG 1, `__init` 3, ZP 3). A deliberate spend needs review
 of both the limit and the caller's stack and IRQ paths.
@@ -102,7 +100,7 @@ of both the limit and the caller's stack and IRQ paths.
 | Flat main kernel | $2000 | `KSEG_LOW` $A3E5 | PT_HOLD $A7E8 | **1027** |
 | LSEG, main low RAM | $1300 | $1A84 | $1B00 | 124 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
-| KSEG, LC Bank 2 | $D400 | $DE15 | $E000 | 491 |
+| KSEG, LC Bank 2 (`kdevblk.s`, `kstmask.s`, `ksockctl.s`) | $D400 | $DF9D | $E000 | 99 |
 | Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D8E0 | $E000 | 1,824 |
 | __init, transient main | $A800 | $B3E2 | $B400 | 29 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |

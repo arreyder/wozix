@@ -5,7 +5,7 @@
 #   scripts/test-maux-inetd-bridge-host.sh            fixed-tree gate:
 #       build inetd_bridge_host_test and require --expect streaming
 #       against etc/inetd.conf, then the A2-1531 --expect reconnect
-#       (abrupt close: serve() returns, the child is signalled and
+#       (abrupt close: ev_run() returns, the child is signalled and
 #       reaped, a second session relays) and --expect relisten unit
 #       (a chip socket still settling is retried, bounded). 0 MAME.
 #   A2-1533 adds the wire-decode cases: NVT CR LF / CR NUL (split across

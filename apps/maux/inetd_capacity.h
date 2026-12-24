@@ -48,6 +48,18 @@
 #ifndef INETD_ROUND_TX_CAP
 #define INETD_ROUND_TX_CAP 256
 #endif
+#ifndef INETD_RESERVE_OFT
+#define INETD_RESERVE_OFT 3             /* HTTP listener+conn+file reserve (RFC §2) */
+#endif
+#ifndef INETD_PIPELINE_PIPE_RESERVE
+#define INETD_PIPELINE_PIPE_RESERVE 2   /* one shell pipeline (RFC §2, n<=1) */
+#endif
+#ifndef INETD_PTY_PAIRS
+#define INETD_PTY_PAIRS 4
+#endif
+#ifndef INETD_PTY_RESERVED
+#define INETD_PTY_RESERVED 2            /* console pair 0 + serial may use one */
+#endif
 
 struct inetd_capacity_snapshot {
     unsigned char max_sessions;
@@ -108,13 +120,13 @@ static const char *inetd_capacity_refusal(const struct inetd_capacity_snapshot *
                    ? (s->oft_max ? s->oft_max : INETD_OFT_LIMIT) - s->oft_used : 0;
     if (free_fds < need_fds)
         return "fds";
-    if (free_oft < need_oft)
+    if (free_oft < need_oft + INETD_RESERVE_OFT)
         return "oft";
     free_pipes = (s->pipes_max ? s->pipes_max : INETD_PIPE_LIMIT) > s->pipes_used
                      ? (s->pipes_max ? s->pipes_max : INETD_PIPE_LIMIT) - s->pipes_used : 0;
     if (free_pipes < 2u + s->reserve_pipes)
         return "pipes";
-    if (s->ptys_free != 255u && s->ptys_free < 1u)
+    if (s->telnet && s->ptys_free != 255u && s->ptys_free < 1u)
         return "ptys";
     return 0;
 }

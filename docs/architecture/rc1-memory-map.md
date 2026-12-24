@@ -18,9 +18,9 @@ free byte), matching the gates.
     python3 -I -B scripts/check-bank1-map.py
     python3 -I -B scripts/check-lc-map.py
 
-All three PASS at `25847e4`; the first prints the free-byte budgets
-quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
-`KSEG: 1058`, `__init: 9`, `kernel ZP: 3`).
+All three PASS on the current direct build; the first prints the free-byte
+budgets quoted below (`flat: 1049 B free (floor 512)`, `LSEG: 124`,
+`LSEG2: 249`, `KSEG: 99`, `__init: 29`, `kernel ZP: 3`).
 
 A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
 (plain and `--tmpfs` direct builds, both PASS). A2-3563 remeasured the
@@ -64,13 +64,15 @@ path-mutator invalidation (error returns included), the patch-0022
 `b59asm.s` `.bss` pad from 71 B to 32/68 B, so the ledger values are
 unchanged.
 
-A2-3729 added the SYS_XUNLINK change (PR #66); A2-3743 remeasured it on
-`main` `85ae8ab0`, plain and `--tmpfs` direct builds: the type check in
-`pdos.c` puts Bank-59 at `$AEE1` plain (+70 B over main's `$AE9B`, 3535 B
-below `$BCB0`) and `$AEC7` `--tmpfs` (+64 B over `$AE87`, 3561 B below). The
-same growth moves `pd`'s low byte from main's `$F5`/`$E1` to `$3B` plain /
-`$21` `--tmpfs`. The
-direct flat kernel ends at `$A3E5` (1027 B free on both).
+The A2-3525 build adds kernel patch 0059 (`ksockctl.s` in KSEG for the
+quota-aware socket control ops): against base `181b5f30` (flat 1,049 B free,
+LSEG 124, LSEG2 249, KSEG 491, `__init` 29), `check-banked-kernel-abi.py`
+prints flat 1049 B free (floor 512), LSEG 124, LSEG2 249, KSEG 99 and
+`__init` 29; `check-rc1-doc-drift.py` passes on both the plain and `--tmpfs`
+builds with Bank-59 `$BBB5` plain (27 B below `$BBD0`) and `$BB81` `--tmpfs`
+(79 B below `$BBD0`), matching the table below, and `check-b59-stack.py`
+prints worst soft-stack chain 671 B plain and 669 B `--tmpfs` (limit 800 of
+1024).
 
 ## Main RAM
 

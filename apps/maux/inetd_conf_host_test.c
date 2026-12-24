@@ -63,7 +63,15 @@ int main(void)
 
     /* rejects */
     check(inetd_parse("0 tcp /bin/x\n", &c, &err) != 0, "port 0 rejected");
+    check(inetd_parse("65535 tcp /bin/x\n", &c, &err) == 0 && c.svc[0].port == 65535u,
+          "port 65535 boundary accepted");
     check(inetd_parse("65536 tcp /bin/x\n", &c, &err) != 0, "port 65536 rejected");
+    check(inetd_parse("65559 tcp /bin/x\n", &c, &err) != 0,
+          "port 65559 rejected (does not wrap to 23)");
+    check(inetd_parse("99999 tcp /bin/x\n", &c, &err) != 0, "port 99999 rejected");
+    check(inetd_parse("6553 tcp /bin/x\n", &c, &err) == 0 && c.svc[0].port == 6553u,
+          "port 6553 accepted");
+    check(inetd_parse("6553a tcp /bin/x\n", &c, &err) != 0, "non-digit after 6553 rejected");
     check(inetd_parse("40000 tcp /bin/x\n", &c, &err) == 0 && c.svc[0].port == 40000u,
           "a port above 32767");
     check(inetd_parse("x tcp /bin/x\n", &c, &err) != 0, "non-numeric port rejected");

@@ -53,6 +53,20 @@ gcc -std=c99 -Wall -Wextra -Werror -O2 -o "$ROOT/build/telnetd_host_test" \
     "$ROOT/apps/maux/telnetd_host_test.c"
 "$ROOT/build/telnetd_host_test" || { echo "test-maux-inetd: host test failed" >&2; exit 1; }
 
+echo "== inetd_conf parser host test (A2-3525 port overflow) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/apps/maux" \
+    -o "$ROOT/build/inetd_conf_host_test" \
+    "$ROOT/apps/maux/inetd_conf_host_test.c"
+"$ROOT/build/inetd_conf_host_test" \
+    || { echo "test-maux-inetd: inetd_conf host test failed" >&2; exit 1; }
+
+echo "== inetd_capacity admission host test (A2-3525 reserves) =="
+gcc -std=c99 -Wall -Wextra -Werror -O2 -I "$ROOT/apps/maux" \
+    -o "$ROOT/build/inetd_capacity_host_test" \
+    "$ROOT/apps/maux/inetd_capacity_host_test.c"
+"$ROOT/build/inetd_capacity_host_test" \
+    || { echo "test-maux-inetd: inetd_capacity host test failed" >&2; exit 1; }
+
 echo "== internal/netgw race tests =="
 GOFLAGS="${GOFLAGS}" go test -race -count=1 "$ROOT/internal/netgw/..." >/dev/null \
     || { echo "test-maux-inetd: netgw race tests failed" >&2; exit 1; }

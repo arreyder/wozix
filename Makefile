@@ -515,7 +515,7 @@ $(BIN)/maux-llvm/umount.bin: apps/maux/umount.c apps/maux/mount_tool.h os/maux/d
 # netd never writes stdout; its +191 B .bss shift moves the SSC burst phase
 # enough that check-direct-ssc-burst drops 8 frames (jumper-off slip 9600/176).
 # Make does not track the env: rm the .bin to relink after changing this list.
-$(BIN)/maux-llvm/ping.bin $(BIN)/maux-llvm/fsck.bin $(BIN)/maux-llvm/netd.bin: export MAUX_STDIO_BUF := 64
+$(BIN)/maux-llvm/ping.bin $(BIN)/maux-llvm/fsck.bin $(BIN)/maux-llvm/netd.bin $(BIN)/maux-llvm/inetd.bin: export MAUX_STDIO_BUF := 64
 # A2-699: pack 2 (read-only fsck + du + touch), same tinyfmt -Oz recipe.
 $(BIN)/maux-llvm/fsck.bin: apps/maux/fsck.c $(MAUX_APP_HDRS) $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)

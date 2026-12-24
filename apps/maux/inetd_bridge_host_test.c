@@ -6,8 +6,10 @@
  *   inetd_bridge_host_test --expect broken|streaming [--conf PATH]
  *
  * The REAL apps/maux/inetd.c is compiled in (its main renamed) and its
- * static serve() is driven directly over a host socketpair standing in for
- * the accepted W5100 connection. The child is a stand-in for /bin/msh that
+ * shipped A2-3525 event relay (ev_run()/ev_loop()/ev_step_session()) is
+ * driven over a host socketpair standing in for the accepted W5100
+ * connection; no host-only relay implementation ships. The child is a
+ * stand-in for /bin/msh that
  * copies msh.c's two stdin paths:
  *
  *   no -i: tty_raw(1) fails on a pipe, so msh slurp_fd(0)s until EOF and
@@ -43,8 +45,8 @@
 
 int shim_sock = -1;                 /* the accepted connection, guest fd 4 */
 
-/* The real bridge (serve() is static; main is renamed out of the way).
- * INETD_HOST_TEST keeps the pipe bridge: /dev/pty* is guest-only;
+/* The real relay (ev_run()/ev_run_conn() are static; main is renamed out of
+ * the way). INETD_HOST_TEST keeps the pipe bridge: /dev/pty* is guest-only;
  * the PTY relay core is covered by pty_relay_host_test instead. */
 #define INETD_HOST_TEST 1
 #define main inetd_program_main
@@ -67,6 +69,9 @@ clock_t clock(void)
         return (clock_t)0;
     return (clock_t)(ts.tv_sec * 60 + ts.tv_nsec / 16666667L);
 }
+
+static int ev_mock_arm, ev_mock_conn_ready;
+static const int EV_MOCK_LISTENER = 1;
 
 int maux_poll(unsigned char mask, unsigned long deadline)
 {
@@ -373,7 +378,14 @@ int net_listen(unsigned port, unsigned *actual)
 int net_listen_quota(unsigned port, unsigned reserve, unsigned *actual)
 {
     (void)reserve;
-    return net_listen(port, actual);
+    if (actual)
+        *actual = port;
+    if (mock_listen_fail > 0) {
+        --mock_listen_fail;
+        errno = EAGAIN;
+        return -1;
+    }
+    return EV_MOCK_LISTENER;
 }
 int net_listen_reserved(unsigned port, unsigned reserve, unsigned *actual)
 {
@@ -384,12 +396,25 @@ int net_listen_set_reserve(unsigned listener, unsigned reserve)
     (void)listener; (void)reserve;
     return 0;
 }
-int net_listen_arm(unsigned listener) { (void)listener; return 0; }
-int net_listen_disarm(unsigned listener) { (void)listener; return 0; }
-int net_listen_poll(unsigned id) { (void)id; return 0; }
-int net_listen_close(unsigned id) { (void)id; return 0; }
+int net_listen_arm(unsigned listener) { (void)listener; ev_mock_arm = 1; return 0; }
+int net_listen_disarm(unsigned listener) { (void)listener; ev_mock_arm = 0; return 0; }
+int net_listen_poll(unsigned id)
+{
+    (void)id;
+    return ev_mock_arm && ev_mock_conn_ready ? NET_POLL_IN : 0;
+}
+int net_listen_close(unsigned id) { (void)id; ev_mock_arm = 0; return 0; }
 int net_accept(unsigned listener) { (void)listener; errno = EAGAIN; return -1; }
-int net_accept_noarm(unsigned listener) { (void)listener; errno = EAGAIN; return -1; }
+int net_accept_noarm(unsigned listener)
+{
+    (void)listener;
+    if (!ev_mock_conn_ready) {
+        errno = EAGAIN;
+        return -1;
+    }
+    ev_mock_conn_ready = 0;
+    return 0x104;                       /* the host connection at fd 4 */
+}
 void net_nonblock(unsigned id, int set) { (void)id; (void)set; }
 int maux_sigdispatch(void) { return 0; }
 static struct { unsigned long ticks; } mock_tick = { 1 };
@@ -553,26 +578,6 @@ static int rx_read(int fd, unsigned char *rx, int cap, int ms)
     return n;
 }
 
-static void check_untext(void)
-{
-    static const unsigned char hi[] = { 0xC8, 0xC5, 0xCC, 0xCC, 0xCF, 0x8D };
-    static const unsigned char crlf[] = { 0x8D, 0x8A };
-    static const unsigned char nul[] = { 0x00, 0xC1 };
-    unsigned char out[16];
-    int cr = 0;
-    unsigned n;
-
-    n = untext(hi, sizeof hi, out, &cr);
-    check(n == 6 && memcmp(out, "HELLO\n", 6) == 0,
-          "untext: high-bit text + CR -> ASCII LF");
-    cr = 0;
-    n = untext(crlf, sizeof crlf, out, &cr);
-    check(n == 1 && out[0] == '\n', "untext: CR LF pair -> one LF");
-    cr = 0;
-    n = untext(nul, sizeof nul, out, &cr);
-    check(n == 1 && out[0] == 'A', "untext: NUL dropped");
-}
-
 static void hexdump(const unsigned char *p, int n)
 {
     int i;
@@ -585,6 +590,20 @@ static void hexdump(const unsigned char *p, int n)
 /* ------------------------------------------------------------------ */
 /* A2-1531: abrupt disconnect -> teardown -> a second session         */
 /* ------------------------------------------------------------------ */
+
+#ifndef A2_1531_PRE_FIX
+/* Drive the shipped A2-3525 bounded event relay with the socketpair
+ * connection staged at guest fd 4 (and listener 1 accepting on demand). */
+static int ev_bridge_run(const struct inetd_service *svc, unsigned max_sessions,
+                         int once)
+{
+    cfg.n = 1;
+    cfg.svc[0] = *svc;
+    ev_mock_arm = 0;
+    ev_mock_conn_ready = 1;
+    return ev_run(EV_MOCK_LISTENER, svc->port, max_sessions, 0, once);
+}
+#endif
 
 static int bridge_fork(int *client_fd, const struct inetd_service *svc, pid_t *out)
 {
@@ -609,7 +628,11 @@ static int bridge_fork(int *client_fd, const struct inetd_service *svc, pid_t *o
         for (i = 5; i < 64; ++i)
             close(i);
         shim_sock = 4;
+#ifdef A2_1531_PRE_FIX
         serve(0x104, svc);
+#else
+        ev_bridge_run(svc, 1, 1);
+#endif
         if (getenv("A2_BRIDGE_BURST")) {
             /* A2-2965 ratchet: calls <= ceil(bytes/512)+4, tiny <= 1. */
             const char *cp = getenv("A2_BRIDGE_COUNTS");
@@ -760,7 +783,7 @@ static int run_reconnect(const char *expect, const struct inetd_service *svc)
         check(!c1_gone, "pre-fix child survived the disconnect");
     } else {
         check(s1_ok, "session 1 relayed while connected");
-        check(b1_exited, "serve() returned after the abrupt disconnect");
+        check(b1_exited, "ev_run() returned after the abrupt disconnect");
         check(c1_gone, "child signalled and reaped at session end");
         check(s2_ok, "session 2 relayed on the re-armed listener");
         check(b2_exited, "session 2 torn down cleanly too");
@@ -932,7 +955,7 @@ static long flood_drain(int fd, int ms, const char *until)
 }
 
 /* A2-3260 --expect fairness: while the child floods the connection, a
- * client ^C must reach it, and stop must end serve(). */
+ * client ^C must reach it, and stop must end ev_run(). */
 static int run_fairness(const struct inetd_service *svc, int telnet)
 {
     const char *marker_path = getenv("A2_BRIDGE_MARKER");
@@ -961,7 +984,11 @@ static int run_fairness(const struct inetd_service *svc, int telnet)
                     close(i);
             shim_sock = 4;
             signal(SIGTERM, flood_term);
+#ifdef A2_1531_PRE_FIX
             serve(0x104, &s);
+#else
+            ev_bridge_run(&s, 1, 1);
+#endif
             _exit(0);
         }
         close(sv[1]);
@@ -982,7 +1009,7 @@ static int run_fairness(const struct inetd_service *svc, int telnet)
              * 100 * flood_drain(20 ms) loop collapsed to microseconds and
              * raced _exit(): waitpid() returned 0 through every iteration.
              * Keep draining the flood, but bound the wait by a monotonic
-             * 2 s deadline so serve() really gets the full grace window. */
+             * 2 s deadline so ev_run() really gets the full grace window. */
             struct timespec t0, t;
             long elapsed = 0;
 
@@ -1001,7 +1028,7 @@ static int run_fairness(const struct inetd_service *svc, int telnet)
             }
             if (!after && waitpid(bridge, 0, WNOHANG) == bridge)
                 after = 1;
-            check(after == 1, "serve() returned on stop during the flood");
+            check(after == 1, "ev_run() returned on stop during the flood");
             if (after)
                 bridge = -1;
         }
@@ -1055,8 +1082,6 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--conf") == 0 && i + 1 < argc)
             conf_path = argv[++i];
     }
-
-    check_untext();
 
     f = fopen(conf_path, "r");
     if (!f) {
@@ -1112,7 +1137,11 @@ int main(int argc, char **argv)
         for (i = 5; i < 64; ++i)
             close(i);
         shim_sock = 4;
+#ifdef A2_1531_PRE_FIX
         serve(0x104, &cfg.svc[idx]);
+#else
+        ev_bridge_run(&cfg.svc[idx], 1, 1);
+#endif
         _exit(0);
     }
     close(sv[1]);

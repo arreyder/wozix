@@ -319,6 +319,13 @@ stage_ksock() {
     timeout 900 python3 -I -B scripts/check-a2-2444-session-matrix.py --sim "$W/sim" \
         --sp "$W/sp.bin" --image "$W/ws.hdv" \
         --out "$W/session-a2-2444" --json "$W/session-a2-2444.json"
+    # A2-3525: the shipped bounded-event relay on the card -- two concurrent
+    # sessions + refused third, max-sessions 1 relisten after close, peer FIN
+    # with queued bytes, child reap (ps), and invalid quotas / wrapped ports.
+    timeout 900 python3 -I -B scripts/check-a2-3525-inetd-event-sim.py \
+        --sim "$W/sim" --sp "$W/sp.bin" --image "$W/ws.hdv" \
+        --root "$ROOT" --out "$W/event-a2-3525" \
+        --json "$W/event-a2-3525.json"
 }
 
 stage_httpd() {
