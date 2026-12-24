@@ -215,6 +215,10 @@ class Fast(unittest.TestCase):
         line = [l for l in out.splitlines() if 'stats: ' in l][0]
         return dict(kv.split('=', 1) for kv in line.split('stats: ')[1].split() if '=' in kv)
 
+    def elapsed(self, out):
+        line = [l for l in out.splitlines() if 'written in ' in l][0]
+        return float(line.split('written in ', 1)[1].split(' s', 1)[0])
+
     def test_frame_roundtrip_and_bad_crc_rejected(self):
         f = a2flash.frame('D', 7, b'abc')
         self.assertEqual(a2flash.parse(f), ('D', 7, b'abc'))
@@ -770,12 +774,19 @@ class Fast(unittest.TestCase):
         # A2-2046: window 32 (the protocol maximum) keeps the comparison to four network
         # rounds, so per-round host scheduling under load cannot dominate the fixed 4 ms
         # of modeled latency; the structural speedup is ~32x, the floor stays meaningful.
+        # A2-3549: compare the tool's own transfer time ("written in ... s"), not the
+        # subprocess wall clock.  The wall clock also includes Python startup/launch,
+        # which under the parallel pr-qualify host-scripts pool inflated the fast leg
+        # (0.971 s vs 0.197 s, 4.9x on 3ab809d6) while the transfer itself was unchanged.
         path = self.image(256)
-        rc, out, err, slow = self.run_tool(['--unit', '2', path], rtt=0.004)
+        rc, out, err, _ = self.run_tool(['--unit', '2', path], rtt=0.004)
         self.assertEqual(rc, 0, out + err)
-        rc, out, err, fast = self.run_tool(['--unit', '2', '--window', '32', path], rtt=0.004)
+        slow = self.elapsed(out)
+        rc, out, err, _ = self.run_tool(['--unit', '2', '--window', '32', path], rtt=0.004)
         self.assertEqual(rc, 0, out + err)
+        fast = self.elapsed(out)
         self.assert_identical(path, out)
+        self.assertGreater(fast, 0)
         print('  round trip 4 ms, 128 KiB: window 1 %.3f s, window 32 %.3f s (%.1fx)'
               % (slow, fast, slow / fast))
         self.assertGreater(slow, fast * 5)
