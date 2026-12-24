@@ -1,0 +1,102 @@
+///////////////////////////////////////////////////////////////////////////////
+
+/*
+MIT License
+
+Copyright (c) 2026 Oliver Schmidt (https://a2retro.de/)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Derived from upstream a2pico2.pio (oliverschmidt/a2pico @ 3dde515a,
+standard-A2Pico2 programs only): the `addr` and `read` state machines,
+trimmed for the Slot-1 WPU target. The upstream write/sync programs and
+the Lite PIO1 select programs (devsel/iosel/iostrb) are not used here:
+on the standard board ENBL (GPIO26) is the common select, and the C
+wrapper qualifies every cycle from the latched address (Slot 1 DEVSEL
+$C090-$C09F only) before anything is driven onto D0..D7.
+*/
+
+///////////////////////////////////////////////////////////////////////////////
+
+.pio_version 1
+
+.define public  WPU_GPIO_PHI0    1
+.define public  WPU_GPIO_ADDR    2  // 12 pins, A0..A11 on GPIO 2..13
+.define public  WPU_GPIO_DATA    14 // 8 pins, D0..D7 on GPIO 14..21
+.define public  WPU_GPIO_RW      22
+.define public  WPU_GPIO_ENBL    26
+.define public  WPU_GPIO_RESET   27
+
+.define public  WPU_SIZE_ADDR    21 // A0..A11 + D0..D7 + R/W contiguous
+.define public  WPU_SIZE_DATA     8
+
+///////////////////////////////////////////////////////////////////////////////
+
+.program wpu_addr
+
+.wrap_target
+
+idle:
+    wait 1 gpio WPU_GPIO_ENBL   // wait for ENBL to rise
+
+    wait 0 gpio WPU_GPIO_ENBL   // wait for ENBL to fall, latch the cycle
+
+    in pins, WPU_SIZE_ADDR      // A0..A11, D0..D7, R/W into ISR, autopush
+
+    jmp pin idle                // read cycle: C wrapper may queue a reply
+
+    jmp idle                    // write cycle: byte is in the same FIFO word
+
+.wrap
+
+% c-sdk {
+static inline void wpu_addr_program_set_config(pio_sm_config *c) {
+    // in_base: GPIO_ADDR (2), shift_right: false, autopush at 21 bits
+    sm_config_set_in_pins(c, WPU_GPIO_ADDR);
+    sm_config_set_in_shift(c, false, true, WPU_SIZE_ADDR);
+    // pin: GPIO_RW (22)
+    sm_config_set_jmp_pin(c, WPU_GPIO_RW);
+}
+%}
+
+///////////////////////////////////////////////////////////////////////////////
+
+.program wpu_read
+
+.wrap_target
+
+    pull block                  // pull reply byte into OSR, block on empty FIFO
+
+    out pins, WPU_SIZE_DATA     // shift OSR out to D0..D7
+
+    mov pindirs, ~null          // enable output of D0..D7
+
+    wait 1 gpio WPU_GPIO_ENBL   // hold until ENBL rises (cycle end)
+
+    mov pindirs, null           // D0..D7 back to inputs before wrapping
+
+.wrap
+
+% c-sdk {
+static inline void wpu_read_program_set_config(pio_sm_config *c) {
+    // out_base: GPIO_DATA (14), out_count 8, shift_right, autopull at 8
+    sm_config_set_out_pins(c, WPU_GPIO_DATA, WPU_SIZE_DATA);
+    sm_config_set_out_shift(c, true, false, WPU_SIZE_DATA);
+}
+%}

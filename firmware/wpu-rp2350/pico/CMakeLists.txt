@@ -63,6 +63,8 @@ set(WPU_COMMON_SOURCES
     ../src/wpu_ring.c
     ../src/wpu_proto.c
     ../src/wpu_board_a2pico2.c
+    # A2-3598: standard A2Pico2 Slot-1 pinout/window/reset portable logic.
+    ../src/wpu_a2pico2_slot1.c
     ../src/wpu_board_cogs.c
     # A2-1870: standalone Pico 2 WH USB CDC framed transport.
     ../src/wpu_usb_cdc.c
@@ -155,3 +157,32 @@ if (WPU_BUILD_COGS_OPEN)
     endif()
     pico_add_extra_outputs(wpu-rp2350-cogs-open-firmware)
 endif()
+
+# A2-3598: standard A2Pico2 (RP2350B) Slot-1 non-booting WPU target.
+# PIO0 addr/read state machines (MIT-derived a2pico2_slot1.pio) latch
+# each ENBL cycle on Core 1; only Slot 1 DEVSEL reads ever drive
+# D0..D7. Core 0 is USB CDC stdio telemetry. The shipped Slot 5
+# descriptor and the standalone pico2 target are untouched.
+add_executable(wpu-rp2350-a2pico2-slot1
+    main_a2pico2_slot1.c
+    ../wpu_mmio.c
+    ${WPU_COMMON_SOURCES}
+)
+target_include_directories(wpu-rp2350-a2pico2-slot1 PRIVATE
+    ../include
+    ..
+    ../../wpu-runtime/include)
+target_link_libraries(wpu-rp2350-a2pico2-slot1 PRIVATE pico_stdlib pico_multicore hardware_pio hardware_gpio hardware_structs hardware_clocks)
+target_compile_definitions(wpu-rp2350-a2pico2-slot1 PRIVATE
+    PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE})
+target_compile_options(wpu-rp2350-a2pico2-slot1 PRIVATE
+    -fstack-usage -fcallgraph-info=su)
+pico_generate_pio_header(wpu-rp2350-a2pico2-slot1
+    ${CMAKE_CURRENT_SOURCE_DIR}/a2pico2_slot1.pio)
+pico_enable_stdio_usb(wpu-rp2350-a2pico2-slot1 ${WPU_PICO_USB_STDIO})
+if (WPU_PICO_USB_STDIO)
+    pico_enable_stdio_uart(wpu-rp2350-a2pico2-slot1 0)
+else()
+    pico_enable_stdio_uart(wpu-rp2350-a2pico2-slot1 1)
+endif()
+pico_add_extra_outputs(wpu-rp2350-a2pico2-slot1)

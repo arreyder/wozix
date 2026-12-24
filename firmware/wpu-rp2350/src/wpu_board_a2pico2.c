@@ -47,6 +47,8 @@ const wpu_board_t *wpu_board_find(uint16_t board_id)
         return wpu_board_cogs();
     if (board_id == WPU_BOARD_COGS_OPEN)
         return wpu_board_cogs_open();
+    if (board_id == WPU_BOARD_A2PICO2_SLOT1)
+        return wpu_board_a2pico2_slot1();
     return NULL;
 }
 

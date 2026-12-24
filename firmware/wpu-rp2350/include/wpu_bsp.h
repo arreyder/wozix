@@ -17,8 +17,10 @@
 #define WPU_BOARD_A2PICO2      0x0001u /* A2Pico2 reference peripheral, slot 5 */
 #define WPU_BOARD_COGS_CARRIER 0x0002u /* CoGS carrier, slot 6, owner-gated    */
 #define WPU_BOARD_COGS_OPEN    0x0003u /* clean-slate open CoGS (A2-1900)      */
+#define WPU_BOARD_A2PICO2_SLOT1 0x0004u /* standard A2Pico2 spare, slot 1 (A2-3598) */
 
 #define WPU_SLOT_A2PICO2 5u
+#define WPU_SLOT_A2PICO2_SPARE 1u
 #define WPU_SLOT_COGS    6u
 
 /* Logical slot-bus signals. Index-stable: the GPIO numbers live in the
@@ -80,6 +82,7 @@ typedef struct {
 const wpu_board_t *wpu_board_a2pico2(void);
 const wpu_board_t *wpu_board_cogs(void);
 const wpu_board_t *wpu_board_cogs_open(void);
+const wpu_board_t *wpu_board_a2pico2_slot1(void);
 const wpu_board_t *wpu_board_find(uint16_t board_id);
 const char *wpu_board_name(uint16_t board_id);
 

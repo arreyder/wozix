@@ -26,6 +26,7 @@ SRCS = $(SRCDIR)/wpu_crc.c \
        $(SRCDIR)/wpu_ring.c \
        $(SRCDIR)/wpu_proto.c \
        $(SRCDIR)/wpu_board_a2pico2.c \
+       $(SRCDIR)/wpu_a2pico2_slot1.c \
        $(SRCDIR)/wpu_board_cogs.c \
        $(SRCDIR)/wpu_board_cogs_open.c \
        $(SRCDIR)/wpu_gpio_safe.c \
@@ -48,6 +49,8 @@ GPIO_SAFE_SRC = tests/test_wpu_gpio_safe.c
 # A2-3595: spare standard A2Pico2 Slot 1 pre-flash qualification.
 SPARE_SRC = tests/test_wpu_spare_a2pico2_slot1.c
 SPARE_CFLAGS = -I$(INCDIR) -I. -I../../sdk/maux/include
+# A2-3598: standard A2Pico2 Slot-1 pinout/PIO qualification.
+SLOT1_SRC = tests/test_wpu_a2pico2_slot1.c
 NET_TEST_SRC  = tests/test_w5500_spi.c
 IND_TEST_SRC  = tests/test_w5500_independence.c
 IND_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
@@ -170,7 +173,7 @@ $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
 
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device \
-    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) \
+    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) \
     | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
@@ -198,6 +201,10 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	$(CC) $(CFLAGS) $(SPARE_CFLAGS) $(SRCS) wpu_mmio.c $(SPARE_SRC) \
 	    -o $(BUILD)/test_wpu_spare_a2pico2_slot1_plain
 	$(BUILD)/test_wpu_spare_a2pico2_slot1_plain
+	@echo "== standard A2Pico2 Slot-1 tests (plain) =="
+	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(SLOT1_SRC) \
+	    -o $(BUILD)/test_wpu_a2pico2_slot1_plain
+	$(BUILD)/test_wpu_a2pico2_slot1_plain
 	@echo "== W5500 SPI seam tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(NET_SRCS) $(NET_TEST_SRC) \
 	    -o $(BUILD)/test_w5500_spi_plain
@@ -212,7 +219,7 @@ test-asan: test-sanitize
 
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
-    $(GPIO_SAFE_SRC) $(SPARE_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) | $(BUILD)
+    $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(NET_TEST_SRC) $(IND_TEST_SRC) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -248,6 +255,11 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	        -o $(BUILD)/test_wpu_spare_a2pico2_slot1_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_spare_a2pico2_slot1_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        -I$(INCDIR) $(SRCS) $(SLOT1_SRC) \
+	        -o $(BUILD)/test_wpu_a2pico2_slot1_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_a2pico2_slot1_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
 	        -I$(INCDIR) $(NET_SRCS) $(NET_TEST_SRC) \
 	        -o $(BUILD)/test_w5500_spi_san && \
