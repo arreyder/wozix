@@ -19,6 +19,11 @@ static int count_fds(void)
 #define main app_main
 #if defined(TEST_INETD)
 #define MAUX_H
+/* A2-3525: the event relay runs on apps/maux/test-double/inetd's <net.h> and
+ * <kstat.h>; shim.h stays the only maux spawn surface, so its <maux.h> is
+ * skipped and the few names inetd.c adds are declared here. */
+#define INETD_BRIDGE_TEST_MAUX_H
+#define maux_spawn_buf(path, argv, act, env, buf, cap) maux_spawn(path, argv, act, env)
 /* Host pipes, not the guest /dev/pty*: without this inetd.c pulls the real
  * <pty.h>/pty_open_any path, which the host has no declaration for (A2-1474).
  * The exercised service is non-telnet, so the pipe bridge is the code under
@@ -26,6 +31,7 @@ static int count_fds(void)
  * A2-1468 landed it for the base suite, so this harness must not repeat it). */
 #define MAUX_POLL_FD(fd) (1u << (fd))
 static int maux_poll(unsigned mask, unsigned long deadline);
+static int maux_sigdispatch(void) { return 0; }
 static int pipe_budget;
 static int test_pipe(int fds[2])
 {
@@ -82,19 +88,33 @@ int net_write(const void *buf, unsigned n)
     reply_len += n;
     return n;
 }
+/* No kernel timer: inetd.c passes VBL frame counts as poll deadlines. */
 static int maux_poll(unsigned mask, unsigned long deadline)
 {
-    struct pollfd p = {0, POLLIN, 0};
-    (void)deadline;
-    while (mask > 1) {
-        ++p.fd;
-        mask >>= 1;
-    }
-    return poll(&p, 1, 100);
+    struct pollfd p[8];
+    int n = 0, ready = 0;
+    for (int fd = 0; fd < 8; ++fd)
+        if (mask & (1u << fd))
+            p[n++] = (struct pollfd){fd, POLLIN, 0};
+    if (poll(p, (nfds_t)n, (int)(deadline * 1000 / 60) + 1) < 0)
+        return -1;
+    while (n--)
+        if (p[n].revents)
+            ready |= 1 << p[n].fd;
+    return ready;
 }
+int maux_tick(struct maux_tickinfo *out) { (void)out; return -1; }
+int maux_kstat_sys(struct maux_kstat_sys *out) { (void)out; return -1; }
+/* The listener surface is linked but unused: ev_run_conn() has no listener. */
 int net_listen(unsigned port, unsigned *actual) { (void)port; (void)actual; return -1; }
+int net_listen_quota(unsigned port, unsigned reserve, unsigned *actual)
+{
+    (void)reserve;
+    return net_listen(port, actual);
+}
+int net_listen_arm(unsigned id) { (void)id; return -1; }
 int net_listen_poll(unsigned id) { (void)id; return -1; }
-int net_accept(unsigned id) { (void)id; return -1; }
+int net_accept_noarm(unsigned id) { (void)id; return -1; }
 int net_listen_close(unsigned id) { (void)id; return 0; }
 #endif
 
@@ -103,8 +123,10 @@ int main(int argc, char **argv)
     int before = count_fds();
     (void)argv;
 #if defined(TEST_INETD)
-    struct inetd_service svc = { .port = 1234, .prog = "/proc/self/exe",
-                                 .args = { "inetd-test", "child" }, .nargs = 2 };
+    struct inetd_service *svc = &cfg.svc[0];
+    *svc = (struct inetd_service){ .port = 1234, .prog = "/proc/self/exe",
+                                   .args = { "inetd-test", "child" }, .nargs = 2 };
+    cfg.n = 1;
     if (argc == 2) {
         char buf[4];
         assert(before == 3);
@@ -119,16 +141,16 @@ int main(int argc, char **argv)
         return 7;
     }
     pipe_budget = 2;
-    serve(42, &svc);
+    assert(ev_run_conn(42, 0) == 0);
     assert(closed == 1 && count_fds() == before);
     assert(reply_len == 6 && memcmp(reply, "outerr", 6) == 0);
     assert(waitpid(-1, 0, WNOHANG) == -1 && errno == ECHILD);
     pipe_budget = 1;
-    serve(42, &svc);
+    assert(ev_run_conn(42, 0) == 0);
     assert(closed == 2 && count_fds() == before);
     pipe_budget = 2;
-    strcpy(svc.prog, "./missing-test-binary");
-    serve(42, &svc);
+    strcpy(svc->prog, "./missing-test-binary");
+    assert(ev_run_conn(42, 0) == 0);
     assert(closed == 3 && count_fds() == before);
     assert(waitpid(-1, 0, WNOHANG) == -1 && errno == ECHILD);
 #elif defined(TEST_SERVICE)
