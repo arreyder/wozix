@@ -182,8 +182,15 @@ fn build_base() -> Result<PathBuf, String> {
         }
         return Err(format!("A2_DC_BASE={} does not exist", p.display()));
     }
+    // Serialize fixture construction within this process and key the
+    // fixture dir by pid: rock-parallel races on a shared fixed path
+    // (A2-3629, same shape as dmf::build_base).
+    static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tree = dc_tree()?;
-    let dir = crate::tmp::track_path(std::env::temp_dir().join("a2-ephyra-dc-fixture"));
+    let dir = crate::tmp::track_path(
+        std::env::temp_dir().join(format!("a2-ephyra-dc-fixture-{}", std::process::id())),
+    );
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let a2m = dir.join("a2minix");
     if !a2m.exists() {

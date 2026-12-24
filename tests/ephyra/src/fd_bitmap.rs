@@ -341,7 +341,9 @@ fn build_harness() -> Result<FdHarness, String> {
     let arts = fd_artifacts()?;
     let sym = fd_symbols(&arts.listing)?;
     let cc = cc65_bin()?;
-    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-fd-harness-{}", std::process::id())));
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = crate::tmp::track_path(std::env::temp_dir().join(format!("a2-ephyra-fd-harness-{}-{n}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let src = dir.join("h.s");
     std::fs::write(&src, harness_source(&sym)).map_err(|e| format!("write h.s: {e}"))?;

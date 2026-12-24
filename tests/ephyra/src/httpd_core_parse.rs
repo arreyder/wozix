@@ -53,10 +53,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-/// The pinned A2-1263 (`4773466`) `apps/maux/httpd_core.h` hash (the
-/// A2-1250/A2-1075 revision): a stale tree must never pass.
+/// The pinned `apps/maux/httpd_core.h` hash (the A2-1250/A2-1075
+/// revision as amended by A2-3615's anchored one-minute rate window):
+/// a stale tree must never pass.
 pub const HCP_CORE_SHA256: &str =
-    "83419869c2122f775d289f0ffba3a604eb76227edcde752d39580f946259055f";
+    "3291c225cce8d5e6a0b349643e8022cae9189a61133452405c9e732ab53547c7";
 pub const HCP_CORE_REL: &str = "apps/maux/httpd_core.h";
 /// The A2-1234 revision the `httpd_guestbook` slice pins, for contrast:
 /// the two slices together bracket the A2-1250 unit and branding fix.
@@ -150,27 +151,31 @@ pub fn cstr(s: &[u8]) -> &[u8] {
     &s[..n]
 }
 
-/// Resolve the read-only A2-1263 tree (`$A2_HCP_TREE`, the sibling
-/// `a2-1263` worktree, then this repo once the A2-1250 revision merges).
+/// Resolve the tree carrying the pinned `httpd_core.h`: `$A2_HCP_TREE`,
+/// then this repo (the code under test), then the sibling `a2-1263`
+/// worktree. A candidate must match the pin hash, not only the markers,
+/// so a stale sibling can never mask a header change in this repo --
+/// CI has no sibling and must fail loudly on a moved pin (A2-3629).
 pub fn hcp_tree() -> Result<PathBuf, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(p) = std::env::var("A2_HCP_TREE") {
         cands.push(PathBuf::from(p));
     }
     let root = crate::driver::root();
+    cands.push(root.clone());
     if let Some(parent) = root.parent() {
         cands.push(parent.join("a2-1263"));
     }
-    cands.push(root);
     let mut tried = Vec::new();
     for p in cands {
-        if hcp_markers_ok(&p) {
+        let src = std::fs::read_to_string(p.join(HCP_CORE_REL)).unwrap_or_default();
+        if hcp_markers_ok(&p) && crate::sha256::sha256_hex(src.as_bytes()) == HCP_CORE_SHA256 {
             return Ok(p);
         }
         tried.push(p.display().to_string());
     }
     Err(format!(
-        "no A2-1250 httpd_core.h revision tree ({}); set A2_HCP_TREE",
+        "no httpd_core.h tree matching pin {HCP_CORE_SHA256} ({}); set A2_HCP_TREE or re-pin",
         tried.join(", ")
     ))
 }
@@ -473,8 +478,12 @@ impl HcpMut {
 }
 
 fn build_dir(mode: HcpMut) -> PathBuf {
+    // Counter suffix: cargo test threads in one binary share a pid, and
+    // concurrent gcc writes to one exe path race under rock-parallel.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::tmp::track_path(std::env::temp_dir().join(format!(
-        "a2-ephyra-hcp-{}-{}",
+        "a2-ephyra-hcp-{}-{}-{n}",
         std::process::id(),
         mode.tag()
     )))
