@@ -1420,3 +1420,346 @@ pd_div86400:
         ldy     $11
         sty     $03
         rts
+
+; ---------------------------------------------------------------------
+; A2-3635: mx_zone_slot_dbl in 65C02 assembly (Bank-59 headroom reclaim).
+; int mx_zone_slot_dbl(mx_fs_t *fs, mx_inode_t *in, uint32_t block, int mut,
+;                      uint8_t **slot_out)
+;   fs rc2:rc3, in rc4:rc5, block A:X:rc6:rc7, mut rc8, slot_out rc10:rc11
+;   -> A:X = 0 (MX_OK), -5 (MX_EIO) or -28 (MX_ENOSPC); *slot_out set.
+;   Mirrors minix_ro.c C reference; host build keeps C.
+        ; Bank 59 uses main zero page while kernel high ZP starts at $D0;
+        ; base .zp.bss is 42 B ($A0-$CA), so keep only these 6 bytes in ZP
+        ; ($A0-$CF total) and put the rest in the bank's .bss below.
+        .section .zp.bss,"aw",@nobits
+.Ldbl_z:    .zero 4
+.Ldbl_ptr:  .zero 2
+
+        .section .bss,"aw",@nobits
+.Ldbl_fs:   .zero 2
+.Ldbl_in:   .zero 2
+.Ldbl_out:  .zero 2
+.Ldbl_idx:  .zero 2
+.Ldbl_off:  .zero 2
+.Ldbl_sub:  .zero 4
+
+        .section .text.b59asm_dbl,"ax",@progbits
+        .globl  mx_zone_slot_dbl
+mx_zone_slot_dbl:
+        stx     .Ldbl_idx
+        stz     .Ldbl_idx+1
+        asl     .Ldbl_idx
+        rol     .Ldbl_idx+1
+        asl     .Ldbl_idx
+        rol     .Ldbl_idx+1
+        sta     .Ldbl_off
+        stz     .Ldbl_off+1
+        asl     .Ldbl_off
+        rol     .Ldbl_off+1
+        asl     .Ldbl_off
+        rol     .Ldbl_off+1
+        lda     $02
+        sta     .Ldbl_fs
+        lda     $03
+        sta     .Ldbl_fs+1
+        lda     $04
+        sta     .Ldbl_in
+        lda     $05
+        sta     .Ldbl_in+1
+        lda     $0a
+        sta     .Ldbl_out
+        lda     $0b
+        sta     .Ldbl_out+1
+        jsr     .Ldbl_load_in8
+        lda     $08
+        bne     .Ldbl_rw
+.Ldbl_ro:
+        lda     .Ldbl_z
+        ora     .Ldbl_z+1
+        ora     .Ldbl_z+2
+        ora     .Ldbl_z+3
+        beq     .Ldbl_set_hole
+        jsr     .Ldbl_valid
+        bne     .Ldbl_ret_eio
+        jsr     .Ldbl_fetch_ro
+        bne     .Ldbl_ret_eio
+        jsr     .Ldbl_add_idx
+        jsr     .Ldbl_read_sub
+        beq     .Ldbl_set_hole
+        jsr     .Ldbl_valid
+        bne     .Ldbl_ret_eio
+        jsr     .Ldbl_fetch_ro
+        bne     .Ldbl_ret_eio
+        jmp     .Ldbl_finish
+.Ldbl_set_hole:
+        lda     .Ldbl_out
+        sta     $04
+        lda     .Ldbl_out+1
+        sta     $05
+        ldy     #0
+        lda     #0
+        sta     ($04),y
+        iny
+        sta     ($04),y
+        lda     #0
+        tax
+        rts
+.Ldbl_ret_eio:
+        lda     #$fb
+        ldx     #$ff
+        rts
+.Ldbl_ret_enospc:
+        lda     #$e4
+        ldx     #$ff
+        rts
+.Ldbl_rw:
+        lda     .Ldbl_z
+        ora     .Ldbl_z+1
+        ora     .Ldbl_z+2
+        ora     .Ldbl_z+3
+        bne     .Lrw_existing
+        jsr     .Ldbl_alloc
+        beq     .Ldbl_ret_enospc
+        jsr     .Ldbl_store_in8
+        jsr     .Ldbl_fetch_mut
+        bne     .Ldbl_ret_eio
+        jsr     .Ldbl_zero_ptr
+        stz     .Ldbl_z
+        stz     .Ldbl_z+1
+        stz     .Ldbl_z+2
+        stz     .Ldbl_z+3
+        bra     .Lrw_sub_zero
+.Lrw_existing:
+        jsr     .Ldbl_fetch_mut
+        bne     .Ldbl_ret_eio
+        jsr     .Ldbl_add_idx
+        jsr     .Ldbl_read_sub
+        bne     .Lrw_sub_nonzero
+.Lrw_sub_zero:
+        jsr     .Ldbl_alloc
+        beq     .Ldbl_ret_enospc
+        ldx     #3
+.Lrw_cpy_zs:
+        lda     .Ldbl_z,x
+        sta     .Ldbl_sub,x
+        dex
+        bpl     .Lrw_cpy_zs
+        jsr     .Ldbl_load_in8
+        jsr     .Ldbl_fetch_mut
+        bne     .Ldbl_ret_eio
+        jsr     .Ldbl_add_idx
+        ldy     #3
+        ldx     #3
+.Lrw_wr_sub:
+        lda     .Ldbl_sub,x
+        sta     (.Ldbl_ptr),y
+        dey
+        dex
+        bpl     .Lrw_wr_sub
+        ldx     #3
+.Lrw_cpy_sz:
+        lda     .Ldbl_sub,x
+        sta     .Ldbl_z,x
+        dex
+        bpl     .Lrw_cpy_sz
+        jsr     .Ldbl_fetch_mut
+        bne     .Ldbl_ret_eio
+        jsr     .Ldbl_zero_ptr
+        bra     .Ldbl_finish
+.Lrw_sub_nonzero:
+        jsr     .Ldbl_fetch_mut
+        bne     .Ldbl_ret_eio
+.Ldbl_finish:
+        lda     .Ldbl_ptr
+        clc
+        adc     .Ldbl_off
+        sta     .Ldbl_ptr
+        lda     .Ldbl_ptr+1
+        adc     .Ldbl_off+1
+        sta     .Ldbl_ptr+1
+        lda     .Ldbl_out
+        sta     $04
+        lda     .Ldbl_out+1
+        sta     $05
+        ldy     #0
+        lda     .Ldbl_ptr
+        sta     ($04),y
+        iny
+        lda     .Ldbl_ptr+1
+        sta     ($04),y
+.Ldbl_ret_ok:
+        lda     #0
+        tax
+        rts
+.Ldbl_load_in8:
+        lda     .Ldbl_in
+        sta     $04
+        lda     .Ldbl_in+1
+        sta     $05
+        ldy     #59
+        ldx     #3
+.Lli8:  lda     ($04),y
+        sta     .Ldbl_z,x
+        dey
+        dex
+        bpl     .Lli8
+        rts
+.Ldbl_store_in8:
+        lda     .Ldbl_in
+        sta     $04
+        lda     .Ldbl_in+1
+        sta     $05
+        ldy     #59
+        ldx     #3
+.Lsi8:  lda     .Ldbl_z,x
+        sta     ($04),y
+        dey
+        dex
+        bpl     .Lsi8
+        rts
+.Ldbl_alloc:
+        lda     .Ldbl_fs
+        sta     $02
+        lda     .Ldbl_fs+1
+        sta     $03
+        jsr     mx_alloc_zone_for_slot
+        sta     .Ldbl_z
+        stx     .Ldbl_z+1
+        lda     $02
+        sta     .Ldbl_z+2
+        lda     $03
+        sta     .Ldbl_z+3
+        lda     .Ldbl_z
+        ora     .Ldbl_z+1
+        ora     .Ldbl_z+2
+        ora     .Ldbl_z+3
+        rts
+.Ldbl_fetch_mut:
+        lda     .Ldbl_fs
+        sta     $02
+        lda     .Ldbl_fs+1
+        sta     $03
+        lda     .Ldbl_z+2
+        sta     $04
+        lda     .Ldbl_z+3
+        sta     $05
+        ldx     .Ldbl_z+1
+        lda     .Ldbl_z
+        jsr     mx_cache_get_mut
+        lda     $02
+        sta     .Ldbl_ptr
+        lda     $03
+        sta     .Ldbl_ptr+1
+        lda     $02
+        ora     $03
+        beq     .Lfetch_fail
+        lda     #0
+        rts
+.Ldbl_fetch_ro:
+        lda     .Ldbl_fs
+        sta     $02
+        lda     .Ldbl_fs+1
+        sta     $03
+        lda     .Ldbl_z+2
+        sta     $04
+        lda     .Ldbl_z+3
+        sta     $05
+        ldx     .Ldbl_z+1
+        lda     .Ldbl_z
+        jsr     mx_cache_get
+        lda     $02
+        sta     .Ldbl_ptr
+        lda     $03
+        sta     .Ldbl_ptr+1
+        lda     $02
+        ora     $03
+        beq     .Lfetch_fail
+        lda     #0
+        rts
+.Lfetch_fail:
+        lda     #1
+        rts
+.Ldbl_zero_ptr:
+        lda     .Ldbl_ptr
+        sta     $02
+        lda     .Ldbl_ptr+1
+        sta     $03
+        stz     $04
+        lda     #4
+        sta     $05
+        lda     #0
+        tax
+        jsr     mx_zero
+        rts
+.Ldbl_add_idx:
+        lda     .Ldbl_ptr
+        clc
+        adc     .Ldbl_idx
+        sta     .Ldbl_ptr
+        lda     .Ldbl_ptr+1
+        adc     .Ldbl_idx+1
+        sta     .Ldbl_ptr+1
+        rts
+.Ldbl_read_sub:
+        ldy     #3
+        ldx     #3
+.Lrs:   lda     (.Ldbl_ptr),y
+        sta     .Ldbl_z,x
+        dey
+        dex
+        bpl     .Lrs
+        lda     .Ldbl_z
+        ora     .Ldbl_z+1
+        ora     .Ldbl_z+2
+        ora     .Ldbl_z+3
+        rts
+.Ldbl_valid:
+        lda     .Ldbl_z
+        ora     .Ldbl_z+1
+        ora     .Ldbl_z+2
+        ora     .Ldbl_z+3
+        beq     .Lv_ok
+        lda     .Ldbl_fs
+        sta     $04
+        lda     .Ldbl_fs+1
+        sta     $05
+        ldy     #23
+        lda     ($04),y
+        cmp     .Ldbl_z+3
+        bcc     .Lv_invalid
+        bne     .Lv_check_first
+        dey
+        lda     ($04),y
+        cmp     .Ldbl_z+2
+        bcc     .Lv_invalid
+        bne     .Lv_check_first
+        dey
+        lda     ($04),y
+        cmp     .Ldbl_z+1
+        bcc     .Lv_invalid
+        bne     .Lv_check_first
+        dey
+        lda     ($04),y
+        cmp     .Ldbl_z
+        bcc     .Lv_invalid
+        beq     .Lv_invalid
+.Lv_check_first:
+        lda     .Ldbl_z+2
+        ora     .Ldbl_z+3
+        bne     .Lv_ok
+        ldy     #13
+        lda     ($04),y
+        cmp     .Ldbl_z+1
+        bcc     .Lv_ok
+        bne     .Lv_invalid
+        ldy     #12
+        lda     ($04),y
+        cmp     .Ldbl_z
+        bcc     .Lv_ok
+        beq     .Lv_ok
+.Lv_invalid:
+        lda     #1
+        rts
+.Lv_ok:
+        lda     #0
+        rts

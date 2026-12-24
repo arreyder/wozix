@@ -604,6 +604,180 @@ static void test_mount_helpers(void)
     CHECK(path_enter(path) == 0x46, "path_enter refuses a relative path");
 }
 
+int mx_zone_slot_dbl(void *fs, void *in, uint32_t block, int mut, uint8_t **slot_out);
+uint8_t *mx_cache_get_mut(void *fs, uint32_t zone);
+uint32_t mx_alloc_zone_for_slot(void *fs);
+/* Test state lives in pd[2100..2117] (pd is regular .bss, not .zp). */
+#define DBL_SEQ(i) (pd[2100 + 4 * (i)])
+#define DBL_I      (pd[2116])
+#define DBL_CALLS  (pd[2117])
+
+uint8_t *mx_cache_get_mut(void *fs, uint32_t zone)
+{
+    (void)fs;
+    if (zone < ZONE0 || zone >= ZONE0 + NZONES || zone == bad_zone)
+        return 0;
+    return bitmap + (zone - ZONE0) * 1024u;
+}
+uint32_t mx_alloc_zone_for_slot(void *fs)
+{
+    (void)fs;
+    DBL_CALLS++;
+    if (DBL_I >= 4)
+        return 0;
+    return (uint32_t)DBL_SEQ(DBL_I++);
+}
+static void put32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static uint32_t get32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static uint8_t *zbuf(unsigned z) { return bitmap + (z - ZONE0) * 1024u; }
+
+static void test_zone_slot_dbl(void)
+{
+    uint8_t ffs[32];
+    uint8_t inode[64];
+    uint8_t *slot;
+    int r;
+    const uint32_t blk = 0x1234u;
+    const unsigned idx = ((blk >> 8) & 0xffu) << 2;
+    const unsigned off = (blk & 0xffu) << 2;
+
+    memset(ffs, 0, sizeof ffs);
+    ffs[12] = 2;                 /* s_firstdatazone = 2 */
+    ffs[20] = 10;                /* s_zones = 10 (u32 LE) */
+
+#define RESET() do { memset(inode, 0, sizeof inode); bad_zone = 0xFFFFu; \
+    DBL_I = DBL_CALLS = 0; memset(pd + 2100, 0, 18); \
+    slot = (uint8_t *)0x1234; } while (0)
+#define SETZ8(z) put32le(inode + 56, (z))
+
+    /* RO hole (dbl = 0). */
+    RESET();
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == 0 && slot == 0, "dbl ro hole: r %d slot %p", r, (void *)slot);
+
+    /* RO double-indirect hit: dbl zone 2 -> sub zone 3, slot = zone3+off. */
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 3);
+    zbuf(3)[off] = 0x5A;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == 0 && slot == zbuf(3) + off,
+          "dbl ro hit: r %d slot %p want %p", r, (void *)slot, (void *)(zbuf(3) + off));
+
+    /* RO NULL sub (hole). */
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 0);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == 0 && slot == 0, "dbl ro null sub: r %d slot %p", r, (void *)slot);
+
+    /* RO invalid dbl (below firstdatazone, equal zones, and >16 bits). */
+    RESET(); SETZ8(1);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == -5, "dbl ro invalid dbl low: r %d", r);
+    RESET(); SETZ8(10);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == -5, "dbl ro invalid dbl == zones: r %d", r);
+    RESET(); put32le(inode + 56, 0x00010002u);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == -5, "dbl ro invalid dbl high word: r %d", r);
+
+    /* RO invalid sub (below firstdatazone). */
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 1);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == -5, "dbl ro invalid sub: r %d", r);
+
+    /* RO cache failures: master and sub. */
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 3);
+    bad_zone = 2;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == -5, "dbl ro master miss: r %d", r);
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 3);
+    bad_zone = 3;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == -5, "dbl ro sub miss: r %d", r);
+
+    /* RW fresh dbl and fresh sub: alloc 2 then 3; zero both; link master. */
+    RESET();
+    DBL_SEQ(0) = 2; DBL_SEQ(1) = 3;
+    memset(zbuf(2), 0xA5, 1024);
+    memset(zbuf(3), 0xA5, 1024);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
+    CHECK(r == 0 && slot == zbuf(3) + off,
+          "dbl rw fresh: r %d slot %p want %p", r, (void *)slot, (void *)(zbuf(3) + off));
+    CHECK(get32le(inode + 56) == 2, "dbl rw fresh in->zone[8] %u", (unsigned)get32le(inode + 56));
+    CHECK(get32le(zbuf(2) + idx) == 3, "dbl rw fresh master entry %u", (unsigned)get32le(zbuf(2) + idx));
+    CHECK(zbuf(2)[0] == 0 && zbuf(2)[1023] == 0 && zbuf(3)[0] == 0 && zbuf(3)[1023] == 0,
+          "dbl rw fresh zeroed: m %02x/%02x s %02x/%02x",
+          zbuf(2)[0], zbuf(2)[1023], zbuf(3)[0], zbuf(3)[1023]);
+    CHECK(DBL_CALLS == 2, "dbl rw fresh alloc calls %u", DBL_CALLS);
+
+    /* RW existing dbl and sub: no alloc, no zeroing. */
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 3);
+    memset(zbuf(3), 0x5A, 1024);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
+    CHECK(r == 0 && slot == zbuf(3) + off,
+          "dbl rw existing: r %d slot %p want %p", r, (void *)slot, (void *)(zbuf(3) + off));
+    CHECK(zbuf(3)[0] == 0x5A && DBL_CALLS == 0,
+          "dbl rw existing preserved: z0 %02x allocs %u", zbuf(3)[0], DBL_CALLS);
+
+    /* RW existing dbl, null sub: alloc 4, write master entry, zero sub. */
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 0);
+    DBL_SEQ(0) = 4;
+    memset(zbuf(4), 0xA5, 1024);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
+    CHECK(r == 0 && slot == zbuf(4) + off,
+          "dbl rw null sub: r %d slot %p want %p", r, (void *)slot, (void *)(zbuf(4) + off));
+    CHECK(get32le(inode + 56) == 2 && get32le(zbuf(2) + idx) == 4,
+          "dbl rw null sub links: inz %u ent %u",
+          (unsigned)get32le(inode + 56), (unsigned)get32le(zbuf(2) + idx));
+    CHECK(zbuf(4)[0] == 0 && zbuf(4)[1023] == 0,
+          "dbl rw null sub zeroed: %02x/%02x", zbuf(4)[0], zbuf(4)[1023]);
+
+    /* RW ENOSPC: master alloc failure and sub alloc failure. */
+    RESET();
+    DBL_SEQ(0) = 0;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
+    CHECK(r == -28 && get32le(inode + 56) == 0, "dbl rw master enospc: r %d inz %u",
+          r, (unsigned)get32le(inode + 56));
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 0);
+    DBL_SEQ(0) = 0;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
+    CHECK(r == -28, "dbl rw sub enospc: r %d", r);
+
+    /* RW cache failures: master fetch, sub fetch, and post-alloc master fetch. */
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 3);
+    bad_zone = 2;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
+    CHECK(r == -5, "dbl rw master miss: r %d", r);
+    RESET(); SETZ8(2);
+    put32le(zbuf(2) + idx, 3);
+    bad_zone = 3;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
+    CHECK(r == -5, "dbl rw sub miss: r %d", r);
+    RESET();
+    DBL_SEQ(0) = 2; bad_zone = 2;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
+    CHECK(r == -5 && get32le(inode + 56) == 2,
+          "dbl rw post-alloc miss: r %d inz %u", r, (unsigned)get32le(inode + 56));
+#undef RESET
+#undef SETZ8
+}
+
+
 int main(void)
 {
     test_zero();
@@ -614,6 +788,7 @@ int main(void)
     test_div_helpers();
     test_mount_helpers();
     test_lookup_child();
+    test_zone_slot_dbl();
     printf("asm_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }
