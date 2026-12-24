@@ -65,14 +65,11 @@ path-mutator invalidation (error returns included), the patch-0022
 unchanged.
 
 The A2-3525 build adds kernel patch 0059 (`ksockctl.s` in KSEG for the
-quota-aware socket control ops): against base `181b5f30` (flat 1,049 B free,
-LSEG 124, LSEG2 249, KSEG 491, `__init` 29), `check-banked-kernel-abi.py`
-prints flat 1049 B free (floor 512), LSEG 124, LSEG2 249, KSEG 99 and
-`__init` 29; `check-rc1-doc-drift.py` passes on both the plain and `--tmpfs`
-builds with Bank-59 `$BBB5` plain (27 B below `$BBD0`) and `$BB81` `--tmpfs`
-(79 B below `$BBD0`), matching the table below, and `check-b59-stack.py`
-prints worst soft-stack chain 671 B plain and 669 B `--tmpfs` (limit 800 of
-1024).
+quota-aware socket control ops). Rebased onto trunk `fc2ef5e0`,
+`check-banked-kernel-abi.py` prints flat 1049 B free (floor 512), LSEG 124,
+LSEG2 249, KSEG 99 and `__init` 29; `check-rc1-doc-drift.py` passes with
+Bank-59 `$BBBF` plain and `$BB90` `--tmpfs`, matching the table below, and
+`check-b59-stack.py` prints worst soft-stack chain 671 B on the plain build.
 
 ## Main RAM
 
