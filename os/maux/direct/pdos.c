@@ -453,7 +453,8 @@ static NOINLINE uint8_t path_enter(char *p)
 #ifndef __mos__
 /* A2-2961 host twin of b59asm.s lookup_child(): resolve the last path
  * component through its parent and resume the parent's directory walk at
- * the cached 1 KiB block.  Every VFS mutation drops lk_ino via drop_paths. */
+ * the cached 1 KiB block.  Every VFS mutation drops lk_ino via drop_paths,
+ * and pd_who drops it when the caller pid changes (A2-3552). */
 static NOINLINE uint8_t lookup_child(char *path)
 {
     char *slash = 0, *p;
@@ -611,6 +612,11 @@ void pd_who(uint8_t pid, uint16_t uid, uint8_t gid)
 {
     if (uid != mx_uid || gid != mx_gid)
         drop_paths();
+    /* A2-3552: the parent-directory cursor is per process.  A fresh caller
+     * must scan from block 0 instead of paying a stale tail scan before the
+     * mx_lookup fallback (one-off spawns and cat regressed otherwise). */
+    if (pid != caller)
+        lk_ino = 0;
     caller = pid;
     mx_uid = uid;
     mx_gid = gid;

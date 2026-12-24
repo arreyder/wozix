@@ -1015,9 +1015,10 @@ pd_to_prodos:
 ; find() calls this for every path miss.  It splits the last component,
 ; looks up the parent, then walks the parent's 1 KiB directory blocks from
 ; lk_blk for the leaf name and reads the child inode.  lk_ino/lk_blk are
-; dropped by drop_paths() on every write, so the resume point can never
-; see stale entries.  When the name is before the hint or absent, the hint
-; is cleared and the C mx_lookup() fallback returns the exact old answer.
+; dropped by drop_paths() on every write and by pd_who() when the caller
+; pid changes (A2-3552), so the cursor is per process and the resume point
+; can never see stale entries.  When the name is before the hint or absent,
+; the hint is cleared and the C mx_lookup() fallback returns the exact old answer.
         .section .bss
         .align  1
 .Llc_leaf: .zero 2

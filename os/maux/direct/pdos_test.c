@@ -327,6 +327,14 @@ static void check_dircache(void)
     /* Without the block hint the 40 lookups read 132 blocks (the second
      * root zone is rescanned on every call); the hinted walk reads 18. */
     CHECK(seq <= 48, "sequential lstat read %u blocks", seq);
+    /* A2-3552: the cursor belongs to one caller.  Switching pid must drop
+     * the hint so the new caller starts at block 0, not at another
+     * process's stale tail block (which would scan it and still fall back). */
+    evict_zones();
+    block_reads = 0;
+    pd_who(2, 0, 0);
+    CHECK(gfi("/r00") == 0, "pid switch lookup /r00");
+    CHECK(block_reads <= 6, "pid switch rescanned from block 0: %u blocks", block_reads);
     /* invalidation on create/unlink/rename/rmdir */
     CHECK(create("/rnew", 0x04, 0, 1) == 0, "create /rnew");
     CHECK(gfi("/rnew") == 0, "/rnew visible");
