@@ -11,10 +11,11 @@ required-coverage audit that fails if any Owner P1 flag row disappears.
   * Host-buildable C commands (lsx/ls, du, wc, sbase grep/sort, rgrep,
     cut, tr, tar, stat) run the real guest source compiled with the host
     compiler against GNU/Python host references;
-  * native-assembly-only tools (cat, head, tail) are checked through the
-    differential specs in tests/diff/coreutils.json, whose GNU reference
-    side is executed here against the same fixtures; the guest side stays
-    for the MAME differential gate (0 MAME boots in this HOST test);
+  * native-assembly cat/head and the promoted sbase tail are checked
+    through the differential specs in tests/diff/coreutils.json, whose GNU
+    reference side is executed here against the same fixtures; the guest
+    side stays for the MAME differential gate (0 MAME boots in this HOST
+    test);
   * interactive latency ceilings come from scripts/os-dogfood-score.py's
     WINDOWS table; the known-exceeding `ls -al /` form is recorded there
     as an XFAIL ceiling (A2-2085) and its hook is checked here.
@@ -599,7 +600,7 @@ def check_stat(m, tmp, tools):
 
 
 def check_native_specs(m, tmp):
-    """Native asm cat/head/tail: validate tests/diff option specs + host refs."""
+    """Cat/head (native asm) and tail (sbase): validate diff specs + refs."""
     spec = json.loads((ROOT / "tests/diff/coreutils.json").read_text())
     needed = {
         "cat": [["a", "b"], [], ["a"], ["nope"]],
