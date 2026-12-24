@@ -1,6 +1,7 @@
 package wpuhil
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"hash/crc32"
 	"sort"
@@ -41,11 +42,12 @@ type MockBackend struct {
 	stage   []byte
 	stageN  int
 
-	execID    uint32
-	execIn    []byte
-	execLen   int
-	outStaged []byte
-	outPos    int
+	execID     uint32
+	execIn     []byte
+	execLen    int
+	execMaxOut int
+	outStaged  []byte
+	outPos     int
 }
 
 // NewMockBackend returns a mock answering as the known BoardA2Pico2 board.
@@ -74,6 +76,102 @@ func fault(seq, st byte) Frame { return Frame{Type: TFault, Seq: seq, Status: st
 
 func rsp(t byte, seq byte, payload []byte) Frame {
 	return Frame{Type: t | RspBit, Seq: seq, Status: StOK, Payload: payload}
+}
+
+// ModuleSHA256 is the A2-2759 mock module id ('S'): EXEC returns the
+// 32-byte SHA-256 digest of the staged input.
+const ModuleSHA256 = 0x53
+
+func rleEncode(data []byte) []byte {
+	out := make([]byte, 0, len(data)*2)
+	for i := 0; i < len(data); {
+		b := data[i]
+		run := 1
+		for i+run < len(data) && run < 255 && data[i+run] == b {
+			run++
+		}
+		out = append(out, byte(run), b)
+		i += run
+	}
+	return out
+}
+
+func rleDecode(pairs []byte) ([]byte, bool) {
+	if len(pairs)%2 != 0 {
+		return nil, false
+	}
+	out := make([]byte, 0, len(pairs))
+	for i := 0; i < len(pairs); i += 2 {
+		run := int(pairs[i])
+		b := pairs[i+1]
+		for k := 0; k < run; k++ {
+			out = append(out, b)
+		}
+	}
+	return out, true
+}
+
+func packResultOut(res uint32, out []byte, maxOut int) (payload []byte, stagedOut []byte, staged bool, st byte) {
+	if maxOut > 252 {
+		p := make([]byte, 6)
+		binary.LittleEndian.PutUint32(p[0:4], res)
+		binary.LittleEndian.PutUint16(p[4:6], uint16(len(out)))
+		return p, out, true, 0
+	}
+	p := binary.LittleEndian.AppendUint32(nil, res)
+	if maxOut > 0 {
+		n := len(out)
+		if n > maxOut {
+			n = maxOut
+		}
+		p = append(p, out[:n]...)
+	}
+	return p, nil, false, 0
+}
+
+func splitLengthPrefixed(in []byte) ([]byte, bool) {
+	if len(in) < 4 {
+		return nil, false
+	}
+	n := int(binary.LittleEndian.Uint32(in[0:4]))
+	if n < 0 || n > len(in)-4 {
+		return nil, false
+	}
+	return in[4 : 4+n], true
+}
+
+func moduleExec(id uint32, in []byte, maxOut int) (payload []byte, stagedOut []byte, staged bool, st byte) {
+	switch id {
+	case ModuleSHA256:
+		d := sha256.Sum256(in)
+		return append([]byte(nil), d[:]...), nil, false, 0
+	case ModuleAdler32:
+		data, ok := splitLengthPrefixed(in)
+		if !ok {
+			return nil, nil, false, StBadLen
+		}
+		return binary.LittleEndian.AppendUint32(nil, adler32Update(data)), nil, false, 0
+	case ModuleRLECompress:
+		data, ok := splitLengthPrefixed(in)
+		if !ok {
+			return nil, nil, false, StBadLen
+		}
+		out := rleEncode(data)
+		p, so, stg, fst := packResultOut(uint32(len(out)), out, maxOut)
+		return p, so, stg, fst
+	case ModuleRLEDecompress:
+		data, ok := splitLengthPrefixed(in)
+		if !ok {
+			return nil, nil, false, StBadLen
+		}
+		out, ok := rleDecode(data)
+		if !ok {
+			return nil, nil, false, StBadLen
+		}
+		p, so, stg, fst := packResultOut(uint32(len(out)), out, maxOut)
+		return p, so, stg, fst
+	}
+	return binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(in)), nil, false, 0
 }
 
 // Transact parses req as firmware would (including CRC) and answers in-process.
@@ -121,7 +219,7 @@ func (m *MockBackend) Transact(req []byte, _ time.Duration) (Frame, error) {
 	case TReset:
 		m.loaded = map[uint32][]byte{}
 		m.stage, m.execIn, m.outStaged = nil, nil, nil
-		m.outPos = 0
+		m.execMaxOut, m.outPos = 0, 0
 		return Frame{Type: TReset | RspBit, Seq: seq, Status: StReset}, nil
 	case TLoadBegin:
 		if len(p) < 6 {
@@ -163,7 +261,11 @@ func (m *MockBackend) Transact(req []byte, _ time.Duration) (Frame, error) {
 		if len(in) > inLen {
 			in = in[:inLen]
 		}
-		out := binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(in))
+		maxOut := int(binary.LittleEndian.Uint16(p[6:]))
+		out, _, _, st := moduleExec(id, in, maxOut)
+		if st != 0 {
+			return fault(seq, st), nil
+		}
 		return rsp(typ, seq, out), nil
 	case TUnload:
 		if len(p) < 4 {
@@ -177,6 +279,7 @@ func (m *MockBackend) Transact(req []byte, _ time.Duration) (Frame, error) {
 		return rsp(typ, seq, nil), nil
 	case TResetAll:
 		m.loaded = map[uint32][]byte{}
+		m.outStaged, m.outPos = nil, 0
 		return rsp(typ, seq, nil), nil
 	case TListModules:
 		out := []byte{4, byte(len(m.loaded))}
@@ -202,7 +305,10 @@ func (m *MockBackend) Transact(req []byte, _ time.Duration) (Frame, error) {
 		}
 		m.execID = binary.LittleEndian.Uint32(p)
 		m.execLen = int(binary.LittleEndian.Uint16(p[4:]))
+		m.execMaxOut = int(binary.LittleEndian.Uint16(p[6:]))
 		m.execIn = nil
+		m.outStaged = nil
+		m.outPos = 0
 		return rsp(typ, seq, nil), nil
 	case TExecChunk:
 		if len(p) < 2 {
@@ -220,9 +326,17 @@ func (m *MockBackend) Transact(req []byte, _ time.Duration) (Frame, error) {
 		if _, ok := m.loaded[m.execID]; !ok || len(m.execIn) != m.execLen {
 			return fault(seq, StBadType), nil
 		}
-		m.outStaged = binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(m.execIn))
+		out, stagedOut, staged, st := moduleExec(m.execID, m.execIn, m.execMaxOut)
+		if st != 0 {
+			return fault(seq, st), nil
+		}
+		if staged {
+			m.outStaged = stagedOut
+		} else {
+			m.outStaged = nil
+		}
 		m.outPos = 0
-		return rsp(typ, seq, m.outStaged), nil
+		return rsp(typ, seq, out), nil
 	case TExecRead:
 		if len(p) < 4 {
 			return fault(seq, StBadLen), nil
