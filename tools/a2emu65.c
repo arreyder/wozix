@@ -13,11 +13,17 @@
  *     $C400 whose T1L-L latch answers the kernel's own echo probe, with
  *     the AY-3-8910's data bus on VIA port A and its control bus on port
  *     B, plus a --mb-trace register log (A2-1074's boot chime)
+ *   - Optional WPU fast data plane device model in slot 5 (--wpu-fast):
+ *     $C0D0-$C0DF register mailbox + $C500-$C5FF burst FIFO with
+ *     FastPlane ordering/limits/status/results, plus --wpu-fast-trace
+ *     (A2-3585/A2-3592 host verification; default behavior unchanged)
  *
  * Usage:
  *   a2emu65 --load main:0x4000:prog.bin --pc 0x4000 [--trace] [--irq-at 50]
  *           [--max-cycles 100000] [--halt-pc 0xFFFF] [--dump main:0x0300:16]
- *           [--mockingboard] [--mb-trace <file>]
+ *           [--mockingboard] [--mb-trace <file>] [--wpu-fast]
+ *           [--wpu-fast-relaxed-limits] [--wpu-fast-stall]
+ *           [--wpu-fast-trace <file>]
  */
 #define VR_EMU_6502_STATIC
 #include "vendor/vrEmu6502/src/vrEmu6502.h"
@@ -115,6 +121,376 @@ static void mb_via_write(uint16_t addr, uint8_t val)
     }
 }
 
+
+/* ---- WPU fast data plane device model (A2-3585 / A2-3592) ----
+ * Opt-in slot-5 device (--wpu-fast): a 16-byte register mailbox at
+ * $C0D0-$C0DF and a 256-byte burst-FIFO alias page at $C500-$C5FF with the
+ * same protocol ordering, error statuses, per-module limits and result
+ * semantics as a2wpuhil's FastPlane.  Without --wpu-fast these addresses
+ * keep the previous plain-RAM/floating-bus behavior.  Used by the A2-3585
+ * gate to execute the real 65C02 client against device semantics (no
+ * pre-seeded STATUS/RESULT/FIFO RAM).  --wpu-fast-relaxed-limits lifts the
+ * prototype input maxima to the model-only 16 KiB payload range while
+ * keeping FIFO staging, length validation and result computation intact;
+ * --wpu-fast-stall leaves valid jobs BUSY (never DONE/ERR) as a bounded-poll
+ * negative control; --wpu-fast-trace logs mailbox accesses and EXEC summaries.
+ */
+#define WF_MAX_INPUT 16384
+#define WF_MAX_OUTPUT 32768
+#define WF_PROTO_MAX_INPUT 4096
+#define WF_MOD_CRC32 0xA207u
+#define WF_MOD_ADLER32 0xA260u
+#define WF_MOD_RLE_C 0xA261u
+#define WF_MOD_RLE_D 0xA262u
+#define WF_MOD_SHA256 0x53u
+
+static bool wf_enabled;
+static bool wf_relaxed;
+static bool wf_stall;
+static const char *wf_trace_path;
+static FILE *wf_trace_f;
+static uint16_t wf_in_len;
+static uint32_t wf_module_id;
+static uint8_t wf_ctrl;
+static uint8_t wf_status;
+static uint32_t wf_result;
+static uint8_t wf_in_buf[WF_MAX_INPUT];
+static size_t wf_in_count;
+static uint8_t wf_out_buf[WF_MAX_OUTPUT];
+static size_t wf_out_count;
+static size_t wf_out_pos;
+
+static const uint32_t wf_sha_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+static uint32_t wf_rotr(uint32_t x, unsigned n)
+{
+    return (x >> n) | (x << (32u - n));
+}
+
+static void wf_sha_block(uint32_t h[8], const uint8_t blk[64])
+{
+    uint32_t w[64];
+    for (size_t i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[4 * i] << 24) |
+               ((uint32_t)blk[4 * i + 1] << 16) |
+               ((uint32_t)blk[4 * i + 2] << 8) |
+               (uint32_t)blk[4 * i + 3];
+    }
+    for (size_t i = 16; i < 64; i++) {
+        uint32_t s0 = wf_rotr(w[i - 15], 7) ^ wf_rotr(w[i - 15], 18) ^
+                      (w[i - 15] >> 3);
+        uint32_t s1 = wf_rotr(w[i - 2], 17) ^ wf_rotr(w[i - 2], 19) ^
+                      (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+    uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (size_t i = 0; i < 64; i++) {
+        uint32_t s1 = wf_rotr(e, 6) ^ wf_rotr(e, 11) ^ wf_rotr(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = hh + s1 + ch + wf_sha_k[i] + w[i];
+        uint32_t s0 = wf_rotr(a, 2) ^ wf_rotr(a, 13) ^ wf_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        hh = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+static void wf_sha256(const uint8_t *data, size_t len, uint8_t out[32])
+{
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    size_t i = 0;
+    while (i + 64 <= len) {
+        wf_sha_block(h, data + i);
+        i += 64;
+    }
+    uint8_t tail[128];
+    size_t rem = len - i;
+    memset(tail, 0, sizeof(tail));
+    memcpy(tail, data + i, rem);
+    tail[rem] = 0x80;
+    size_t padlen = (rem + 1 <= 56) ? 64 : 128;
+    uint64_t bits = (uint64_t)len * 8u;
+    for (size_t j = 0; j < 8; j++)
+        tail[padlen - 1 - j] = (uint8_t)(bits >> (8u * j));
+    wf_sha_block(h, tail);
+    if (padlen == 128)
+        wf_sha_block(h, tail + 64);
+    for (size_t j = 0; j < 8; j++) {
+        out[4 * j] = (uint8_t)(h[j] >> 24);
+        out[4 * j + 1] = (uint8_t)(h[j] >> 16);
+        out[4 * j + 2] = (uint8_t)(h[j] >> 8);
+        out[4 * j + 3] = (uint8_t)h[j];
+    }
+}
+
+static bool wf_rle_encode(const uint8_t *in, size_t n, size_t *out_len)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n;) {
+        uint8_t b = in[i];
+        size_t run = 1;
+        while (i + run < n && run < 255 && in[i + run] == b)
+            run++;
+        if (o + 2 > WF_MAX_OUTPUT)
+            return false;
+        wf_out_buf[o++] = (uint8_t)run;
+        wf_out_buf[o++] = b;
+        i += run;
+    }
+    *out_len = o;
+    return true;
+}
+
+static bool wf_rle_decode(const uint8_t *in, size_t n, size_t *out_len)
+{
+    if (n % 2 != 0)
+        return false;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 2) {
+        size_t run = in[i];
+        if (o + run > WF_MAX_OUTPUT)
+            return false;
+        for (size_t k = 0; k < run; k++)
+            wf_out_buf[o++] = in[i + 1];
+    }
+    *out_len = o;
+    return true;
+}
+
+static bool wf_module_known(uint32_t id)
+{
+    return id == WF_MOD_CRC32 || id == WF_MOD_ADLER32 ||
+           id == WF_MOD_RLE_C || id == WF_MOD_RLE_D ||
+           id == WF_MOD_SHA256;
+}
+
+static size_t wf_module_max_input(uint32_t id)
+{
+    switch (id) {
+    case WF_MOD_ADLER32:
+        return 1020; /* 4-byte prefix + 1020; scratch starts at mem[1024] */
+    case WF_MOD_RLE_C:
+    case WF_MOD_RLE_D:
+        return WF_PROTO_MAX_INPUT - 4; /* 4-byte prefix + 4092 = 4096 */
+    default:
+        return WF_PROTO_MAX_INPUT;
+    }
+}
+
+static void wf_trace_exec(size_t fifo_len)
+{
+    if (!wf_trace_f)
+        return;
+    fprintf(wf_trace_f,
+            "EXEC id=%08X in_len=%u fifo=%zu relaxed=%d status=%02X out=%zu result=%08X\n",
+            wf_module_id, (unsigned)wf_in_len, fifo_len,
+            wf_relaxed ? 1 : 0, wf_status, wf_out_count, wf_result);
+}
+
+static void wf_reset_data(void)
+{
+    wf_in_len = 0;
+    wf_module_id = 0;
+    wf_ctrl = 0;
+    wf_status = 0;
+    wf_result = 0;
+    wf_in_count = 0;
+    wf_out_count = 0;
+    wf_out_pos = 0;
+}
+
+static void wf_fail(uint8_t code)
+{
+    wf_status = (uint8_t)(0x20u | (code & 0x1Fu));
+    wf_result = 0;
+    wf_out_count = 0;
+    wf_out_pos = 0;
+}
+
+static void wf_execute(void)
+{
+    size_t n = wf_in_count;
+    uint32_t id = wf_module_id;
+    wf_in_count = 0; /* START consumes/clears the staged FIFO */
+    wf_result = 0;
+    wf_out_count = 0;
+    wf_out_pos = 0;
+    wf_status = 0;
+    if (wf_in_len != n) {
+        wf_fail(2); /* FastErrLength */
+        wf_trace_exec(n);
+        return;
+    }
+    if (!wf_module_known(id)) {
+        wf_fail(1); /* FastErrNoModule */
+        wf_trace_exec(n);
+        return;
+    }
+    size_t max = wf_relaxed ? WF_MAX_INPUT : wf_module_max_input(id);
+    if (n > WF_MAX_INPUT || n > max) {
+        wf_fail(3); /* FastErrTooBig */
+        wf_trace_exec(n);
+        return;
+    }
+    if (wf_stall) {
+        /* Bounded-poll negative control: stay BUSY forever (never DONE/ERR). */
+        wf_status = 0x40;
+        wf_trace_exec(n);
+        return;
+    }
+    bool ok = true;
+    switch (id) {
+    case WF_MOD_CRC32:
+        wf_result = (uint32_t)crc32(0L, wf_in_buf, (uInt)n);
+        break;
+    case WF_MOD_ADLER32:
+        wf_result = (uint32_t)adler32(1L, wf_in_buf, (uInt)n);
+        break;
+    case WF_MOD_RLE_C:
+        ok = wf_rle_encode(wf_in_buf, n, &wf_out_count);
+        wf_result = ok ? (uint32_t)wf_out_count : 0;
+        break;
+    case WF_MOD_RLE_D:
+        ok = wf_rle_decode(wf_in_buf, n, &wf_out_count);
+        wf_result = ok ? (uint32_t)wf_out_count : 0;
+        break;
+    case WF_MOD_SHA256: {
+        uint8_t d[32];
+        wf_sha256(wf_in_buf, n, d);
+        memcpy(wf_out_buf, d, sizeof(d));
+        wf_out_count = sizeof(d);
+        wf_result = (uint32_t)d[0] | ((uint32_t)d[1] << 8) |
+                    ((uint32_t)d[2] << 16) | ((uint32_t)d[3] << 24);
+        break;
+    }
+    default:
+        ok = false;
+        break;
+    }
+    if (!ok) {
+        wf_fail(4); /* FastErrBridge */
+        wf_trace_exec(n);
+        return;
+    }
+    wf_out_pos = 0;
+    wf_status = 0x80; /* DONE */
+    wf_trace_exec(n);
+}
+
+static uint8_t wf_read_reg(uint16_t addr)
+{
+    uint8_t off = (uint8_t)(addr - 0xC0D0);
+    uint8_t v = 0;
+    switch (off) {
+    case 0: v = 0x57; break;
+    case 1: v = 0x46; break;
+    case 2: v = 0x01; break;
+    case 3: v = 0x00; break;
+    case 4: v = wf_status; break;
+    case 5: v = wf_ctrl; break;
+    case 6: v = (uint8_t)wf_in_len; break;
+    case 7: v = (uint8_t)(wf_in_len >> 8); break;
+    case 8: v = (uint8_t)wf_module_id; break;
+    case 9: v = (uint8_t)(wf_module_id >> 8); break;
+    case 10: v = (uint8_t)(wf_module_id >> 16); break;
+    case 11: v = (uint8_t)(wf_module_id >> 24); break;
+    case 12: v = (uint8_t)wf_result; break;
+    case 13: v = (uint8_t)(wf_result >> 8); break;
+    case 14: v = (uint8_t)(wf_result >> 16); break;
+    case 15: v = (uint8_t)(wf_result >> 24); break;
+    default: break;
+    }
+    if (wf_trace_f)
+        fprintf(wf_trace_f, "R %04X %02X\n", addr, v);
+    return v;
+}
+
+static void wf_write_reg(uint16_t addr, uint8_t val)
+{
+    uint8_t off = (uint8_t)(addr - 0xC0D0);
+    if (wf_trace_f)
+        fprintf(wf_trace_f, "W %04X %02X\n", addr, val);
+    switch (off) {
+    case 5:
+        wf_ctrl = val;
+        if (val & 0x01)
+            wf_reset_data();
+        else if (val & 0x02)
+            wf_status &= (uint8_t)~(0x80u | 0x20u);
+        else if (val & 0x80)
+            wf_execute();
+        break;
+    case 6:
+        wf_in_len = (uint16_t)((wf_in_len & 0xFF00u) | val);
+        break;
+    case 7:
+        wf_in_len = (uint16_t)((wf_in_len & 0x00FFu) |
+                               ((uint16_t)val << 8));
+        break;
+    case 8:
+        wf_module_id = (wf_module_id & 0xFFFFFF00u) | val;
+        break;
+    case 9:
+        wf_module_id = (wf_module_id & 0xFFFF00FFu) |
+                       ((uint32_t)val << 8);
+        break;
+    case 10:
+        wf_module_id = (wf_module_id & 0xFF00FFFFu) |
+                       ((uint32_t)val << 16);
+        break;
+    case 11:
+        wf_module_id = (wf_module_id & 0x00FFFFFFu) |
+                       ((uint32_t)val << 24);
+        break;
+    default:
+        break;
+    }
+}
+
+static uint8_t wf_read_fifo(void)
+{
+    if (wf_out_pos < wf_out_count)
+        return wf_out_buf[wf_out_pos++];
+    return 0;
+}
+
+static void wf_write_fifo(uint8_t val)
+{
+    size_t cap = wf_relaxed ? WF_MAX_INPUT : WF_PROTO_MAX_INPUT;
+    if (wf_in_count < cap)
+        wf_in_buf[wf_in_count++] = val;
+}
+
 static uint8_t mem_read(uint16_t addr, bool isDbg)
 {
     uint8_t b = sw_banksel & (MAX_AUX_BANKS - 1);
@@ -123,6 +499,10 @@ static uint8_t mem_read(uint16_t addr, bool isDbg)
     if (addr < 0xC000)
         return sw_ramrd ? aux_ram[b][addr] : main_ram[addr];
     if (addr < 0xD000) {
+        if (wf_enabled && addr >= 0xC0D0 && addr <= 0xC0DF)
+            return wf_read_reg(addr);
+        if (wf_enabled && addr >= 0xC500 && addr <= 0xC5FF)
+            return wf_read_fifo();
         if (!isDbg && addr >= 0xC080 && addr <= 0xC08F) {
             lc_switch(addr, true);
             return 0x00;
@@ -170,6 +550,14 @@ static void mem_write(uint16_t addr, uint8_t val)
         return;
     }
     if (addr < 0xD000) {
+        if (wf_enabled && addr >= 0xC0D0 && addr <= 0xC0DF) {
+            wf_write_reg(addr, val);
+            return;
+        }
+        if (wf_enabled && addr >= 0xC500 && addr <= 0xC5FF) {
+            wf_write_fifo(val);
+            return;
+        }
         if (addr >= 0xC080 && addr <= 0xC08F) {
             lc_switch(addr, false);
             return;
@@ -473,8 +861,19 @@ int main(int argc, char **argv)
             mb = true;
         } else if (strcmp(argv[i], "--mb-trace") == 0 && i + 1 < argc) {
             mb_trace_path = argv[++i];
+        } else if (strcmp(argv[i], "--wpu-fast") == 0) {
+            wf_enabled = true;
+        } else if (strcmp(argv[i], "--wpu-fast-relaxed-limits") == 0) {
+            wf_enabled = true;
+            wf_relaxed = true;
+        } else if (strcmp(argv[i], "--wpu-fast-stall") == 0) {
+            wf_enabled = true;
+            wf_stall = true;
+        } else if (strcmp(argv[i], "--wpu-fast-trace") == 0 && i + 1 < argc) {
+            wf_enabled = true;
+            wf_trace_path = argv[++i];
         } else {
-            fprintf(stderr, "usage: a2emu65 --load <region>:<addr>:<file> --pc <addr> [--lc-ram] [--irq-at <cyc>] [--max-cycles <N>] [--halt-pc <addr>] [--trace] [--profile <out.json|out.pb.gz>] [--dump <region>:<addr>:<len>] [--mockingboard] [--mb-trace <file>]\n");
+            fprintf(stderr, "usage: a2emu65 --load <region>:<addr>:<file> --pc <addr> [--lc-ram] [--irq-at <cyc>] [--max-cycles <N>] [--halt-pc <addr>] [--trace] [--profile <out.json|out.pb.gz>] [--dump <region>:<addr>:<len>] [--mockingboard] [--mb-trace <file>] [--wpu-fast] [--wpu-fast-relaxed-limits] [--wpu-fast-stall] [--wpu-fast-trace <file>]\n");
             return 2;
         }
     }
@@ -485,6 +884,14 @@ int main(int argc, char **argv)
             fprintf(stderr, "a2emu65: cannot write %s\n", mb_trace_path);
             return 2;
         }
+    }
+    if (wf_trace_path) {
+        wf_trace_f = fopen(wf_trace_path, "w");
+        if (!wf_trace_f) {
+            fprintf(stderr, "a2emu65: cannot write %s\n", wf_trace_path);
+            return 2;
+        }
+        fprintf(wf_trace_f, "WF_MODE relaxed=%d\n", wf_relaxed ? 1 : 0);
     }
 
     /* Plant RTS sentinel $FFFF on stack at $01FE/$01FF (and $0101/$0102 for SP=$00) */
@@ -566,6 +973,8 @@ int main(int argc, char **argv)
         dump_region(dumps[i]);
 
     vrEmu6502Destroy(cpu);
+    if (wf_trace_f)
+        fclose(wf_trace_f);
     if (profile_path) {
         bool ok = write_profile(profile_path, profile_json, profile_counts, cycles);
         for (unsigned i = 0; i < PROFILE_REGIONS; i++)

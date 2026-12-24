@@ -43,7 +43,25 @@ import (
 // CTRL.START executes the module recorded in MODULE_ID over the staged FIFO
 // input through the existing framed ROCK Bridge control path.  The bridge
 // prepends the module's u32 length prefix for the adler32/rle workloads so
-// the guest transfers only the raw payload.
+// the guest transfers only the raw payload.  Guest order is: burst-FIFO
+// payload bytes, mailbox MODULE_ID/IN_LEN, then CTRL.START; START validates
+// the staged byte count against IN_LEN before executing.
+//
+// Result-length ABI (no host-seeded output length): RESULT carries the scalar
+// u32 result; CRC-32 and Adler-32 return no FIFO bytes, the SHA-256 mock
+// (0x53) returns a fixed 32-byte digest, and RLE compress/decompress return
+// the output byte count in RESULT (low 16 bits drainable over the FIFO).
+//
+// Per-module input maxima (enforced as FastErrTooBig before execution;
+// 0x1000 FastMaxInput is the existing ROCK Bridge staged-EXEC ceiling):
+//
+//	CRC-32 0xA207            4096 B raw payload
+//	Adler-32 0xA260          1020 B raw payload (4-byte prefix + 1020 = 1024;
+//	                         the existing module's scratch slots start at
+//	                         mem[1024], so 1021..1024 corrupt its checksum)
+//	RLE compress 0xA261      4092 B raw payload (4-byte prefix + 4092 = 4096)
+//	RLE decompress 0xA262    4092 B compressed input (prefix + 4092 = 4096)
+//	SHA-256 mock 0x53        4096 B raw payload
 const (
 	FastID0 = 0x57 // 'W'
 	FastID1 = 0x46 // 'F'
@@ -382,6 +400,23 @@ func (f *FastPlane) ResetControlPlane() error {
 	return nil
 }
 
+// FastModuleMaxInput returns the prototype's per-module raw-payload limit.
+// The bridge prepends a u32 length for the length-prefixed modules, so those
+// limits subtract four bytes from the 4096-byte staged-EXEC window.  Adler-32
+// is additionally capped at 1020 bytes because the checked-in adler32.wpuasm
+// keeps three u32 scratch slots at mem[1024..1035] and its 4-byte prefix would
+// otherwise overlap mem[1024] at the nominal 1024-byte trap limit.
+func FastModuleMaxInput(id uint32) int {
+	switch id {
+	case ModuleAdler32:
+		return 1020
+	case ModuleRLECompress, ModuleRLEDecompress:
+		return FastMaxInput - 4
+	default:
+		return FastMaxInput
+	}
+}
+
 func moduleInput(id uint32, payload []byte) []byte {
 	switch id {
 	case ModuleAdler32, ModuleRLECompress, ModuleRLEDecompress:
@@ -488,13 +523,13 @@ func (f *FastPlane) execute() {
 		f.fail(FastErrLength)
 		return
 	}
-	if len(payload) > FastMaxInput {
-		f.fail(FastErrTooBig)
-		return
-	}
 	id := f.moduleID
 	if !f.loaded[id] {
 		f.fail(FastErrNoModule)
+		return
+	}
+	if len(payload) > FastMaxInput || len(payload) > FastModuleMaxInput(id) {
+		f.fail(FastErrTooBig)
 		return
 	}
 	in := moduleInput(id, payload)

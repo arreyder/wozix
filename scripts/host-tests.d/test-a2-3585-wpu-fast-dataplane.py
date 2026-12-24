@@ -16,17 +16,26 @@ firmware bytes changed, 0 card flashes):
     and through a2wpuhil -mock for the SHA-256 mock module.  Optional explicit
     --device /dev/ttyACM* + --lock runs the same corpus against existing
     firmware on real silicon (never flashes, never touches /dev/ttyUSB*).
-  * 65C02 client + native baselines: a minimal a2emu65-verified mailbox+FIFO
-    client and native 65C02 crc32/adler32/rle/sha256 routines over the exact
-    six payload sizes (64 B, 256 B, 512 B, 1 KiB, 4 KiB, 16 KiB) provide
-    cycle-exact guest costs.  The old bitwise-CRC16 framed client model from
-    A2-3558 is anchored to real a2emu65 profiles and applied to the exact
-    request/response frame sequences.
+  * 65C02 client + native baselines: a minimal mailbox+FIFO client runs
+    against the in-tree a2emu65 --wpu-fast device model (tools/a2emu65.c),
+    which enforces FastPlane protocol ordering, per-module limits and error
+    statuses while computing real CRC-32/Adler-32/RLE/SHA-256 results and
+    result-FIFO bytes (no pre-seeded STATUS/RESULT/FIFO RAM).  The client
+    streams FIFO before CTRL.START, exits on DONE or ERR within a 256-poll
+    bound, and derives result-FIFO length from module id/RESULT.  A negative
+    control (START-before-FIFO source order) must fail ERR|LENGTH.  Native
+    65C02 crc32/adler32/rle/sha256 routines over the six sizes (64 B, 256 B,
+    512 B, 1 KiB, 4 KiB, 16 KiB) provide cycle-exact baselines; the old
+    bitwise-CRC16 framed client model from A2-3558 is anchored to real
+    a2emu65 profiles and applied to exact request/response frames.
   * Five-component break-even model: native baseline, payload transfer
     (mailbox+FIFO vs framed request/CRC/data copy), completion polling,
     result retrieval, and amortized module residency (cold load vs resident
-    reuse over N=1,4,16 calls).  Exact integer byte break-even crossovers are
-    found by deterministic a2emu65 measurements at the boundary byte.
+    reuse over N=1,4,16 calls).  Base crossovers are guest-bus-only lower
+    bounds at completion_wait=0 cycles/call; completion-wait sensitivity
+    (1e3/1e4/1e5 cycles/call) shows shifted exact byte boundaries.  Sizes
+    beyond a module's prototype input limit are labeled model-only and use
+    the device model's relaxed limits only for guest-cycle measurement.
 
 Usage: test-a2-3585-wpu-fast-dataplane.py [--json OUT] [--work DIR]
        [--device /dev/ttyACM*] [--lock FILE] [--skip-asan]
@@ -71,8 +80,24 @@ CHUNK = 230
 READ_CHUNK = 230
 SIZES = (64, 256, 512, 1024, 4096, 16384)
 WORKLOADS = ("crc32", "adler32", "rle", "sha256")
+WORKLOAD_MODULE = {"crc32": 0xA207, "adler32": 0xA260,
+                   "rle": 0xA261, "sha256": 0x53}
 MAX_BREAKEVEN = 16384
 FAST_MAX_INPUT = 4096  # existing ROCK Bridge staged-EXEC ceiling
+# Per-module raw-payload maxima enforced by FastPlane (FastErrTooBig) and
+# mirrored by the a2emu65 --wpu-fast device model.  Length-prefixed modules
+# spend 4 bytes of the 4096-byte staged ceiling on their u32 length prefix;
+# Adler-32 is capped at 1020 because the checked-in module's scratch slots
+# begin at mem[1024] and a 4-byte prefix overlaps them above 1020.
+MODULE_MAX_INPUT = {
+    MOD_CRC: 4096,
+    MOD_ADLER: 1020,
+    MOD_RLE_C: 4092,
+    MOD_RLE_D: 4092,
+    MOD_SHA: 4096,
+}
+POLL_BOUND_ITERATIONS = 256
+COMPLETION_WAIT_CYCLES = (0, 1000, 10000, 100000)
 
 
 def run(cmd, cwd=None, env=None, check=True, timeout=300):
@@ -124,6 +149,15 @@ def rle_pairs(data):
             run += 1
         out += bytes((run, b))
         i += run
+    return bytes(out)
+
+
+def rle_decode_pairs(pairs):
+    if len(pairs) % 2:
+        raise RuntimeError("odd RLE pair buffer")
+    out = bytearray()
+    for i in range(0, len(pairs), 2):
+        out += bytes((pairs[i + 1],)) * pairs[i]
     return bytes(out)
 
 
@@ -300,7 +334,13 @@ def parse_lbl(text, name):
     return int(m.group(1), 16)
 
 
-# --- minimal fast-plane 65C02 client (a2emu65 verified) --------------------
+# --- minimal fast-plane 65C02 client + a2emu65 device-model oracle --------
+# The client is executed against the in-tree a2emu65 --wpu-fast device model
+# (tools/a2emu65.c), not seeded RAM: FIFO staging, mailbox registers, STATUS,
+# RESULT and result-FIFO reads all come from the device model with the same
+# protocol ordering and per-module limits as FastPlane.  The host seeds only
+# module id ($00..$03) and payload length ($10/$11); no STATUS/RESULT/FIFO
+# RAM is pre-seeded.
 FAST_CLIENT_RANGES = (
     ("mailbox", "seg_mail_start", "seg_mail_end"),
     ("fifo_in", "seg_fifo_start", "seg_fifo_end"),
@@ -310,10 +350,26 @@ FAST_CLIENT_RANGES = (
 )
 
 
-def build_fast_client(work):
-    w = work / "fast-client"
+def build_device_emulator(work):
+    """Build the in-tree a2emu65 with the --wpu-fast device model."""
+    w = work / "device-emu"
     w.mkdir(parents=True, exist_ok=True)
-    src = ROOT / "firmware/wpu-rp2350/bench/wpu_fast_client.s"
+    out = w / "a2emu65"
+    cc = os.environ.get("CC", "cc")
+    run([cc, "-O2", "-g0", "-std=gnu99", "-Wall", "-Wextra",
+         "-Wno-maybe-uninitialized",
+         "-I", ROOT / "tools/vendor/vrEmu6502/src",
+         ROOT / "tools/a2emu65.c",
+         ROOT / "tools/vendor/vrEmu6502/src/vrEmu6502.c",
+         "-lz", "-o", out])
+    return out
+
+
+def _assemble_fast_client(src_text, work, tag):
+    w = work / ("fast-client-" + tag)
+    w.mkdir(parents=True, exist_ok=True)
+    src = w / "fast_client.s"
+    src.write_text(src_text)
     cfg = ROOT / "firmware/wpu-rp2350/bench/wpu_fast_client.cfg"
     run([CC65 / "ca65", "--cpu", "65C02", "-o", w / "fast_client.o", src])
     run([CC65 / "ld65", "-C", cfg, "-o", w / "fast_client.bin",
@@ -328,67 +384,41 @@ def build_fast_client(work):
     return w / "fast_client.bin", labels
 
 
-FAST_FIFO_SEED = bytes((i * 13 + 5) & 0xFF for i in range(256))
+def build_fast_client(work):
+    src = (ROOT / "firmware/wpu-rp2350/bench/wpu_fast_client.s").read_text()
+    return _assemble_fast_client(src, work, "good")
 
 
-def fast_client_measure(a2emu, binary, labels, work, tag, mod_id, data,
-                        result_len, result_seed, profile=True):
-    w = work / ("fast-" + tag)
-    w.mkdir(parents=True, exist_ok=True)
-    n = len(data)
-    if n > 16384 or result_len > 4096:
-        raise RuntimeError("fast client payload/result too large")
-    par = bytearray(0x1A)
-    struct.pack_into("<I", par, 0, mod_id)
-    par[0x10] = n & 0xFF
-    par[0x11] = (n >> 8) & 0xFF
-    par[0x18] = result_len & 0xFF
-    par[0x19] = (result_len >> 8) & 0xFF
-    win = bytearray(16)
-    win[4] = 0x80  # STATUS.DONE seeded: synchronous host bridge completes
-    struct.pack_into("<I", win, 12, result_seed & 0xFFFFFFFF)
-    (w / "par.bin").write_bytes(par)
-    (w / "win.bin").write_bytes(win)
-    (w / "in.bin").write_bytes(data)
-    (w / "fifo.bin").write_bytes(FAST_FIFO_SEED)
-    prof = w / "profile.json"
-    cmd = [a2emu,
-           "--load", "main:0xc00:%s" % binary,
-           "--load", "main:0x0:%s" % (w / "par.bin"),
-           "--load", "main:0x2000:%s" % (w / "in.bin"),
-           "--load", "main:0xc0d0:%s" % (w / "win.bin"),
-           "--load", "main:0xc500:%s" % (w / "fifo.bin"),
-           "--pc", "0x%x" % labels["start"],
-           "--halt-pc", "0x%x" % labels["done"],
-           "--max-cycles", "200000000",
-           "--dump", "main:0x20:4",
-           "--dump", "main:0x6000:16"]
-    if profile:
-        cmd += ["--profile", str(prof)]
-    out = run(cmd)
-    if "HALT=HALT_PC" not in out and "HALT=BRK" not in out:
-        raise RuntimeError("fast client %s did not halt:\n%s" % (tag, out[-2000:]))
-    mres = re.search(r"^main:\$0020:((?: [0-9A-F]{2})+)$", out, re.M)
-    if not mres:
-        raise RuntimeError("fast client %s: no result regs dump" % tag)
-    got_res = bytes(int(x, 16) for x in mres.group(1).split())
-    want_res = struct.pack("<I", result_seed & 0xFFFFFFFF)
-    if got_res != want_res:
-        raise RuntimeError("fast client %s result regs %s != %s" %
-                           (tag, got_res.hex(), want_res.hex()))
-    mout = re.search(r"^main:\$6000:((?: [0-9A-F]{2})+)$", out, re.M)
-    if not mout:
-        raise RuntimeError("fast client %s: no result FIFO dump" % tag)
-    got_out = bytes(int(x, 16) for x in mout.group(1).split())
-    if result_len > 0:
-        page = bytearray(FAST_FIFO_SEED)
-        for i, b in enumerate(data):
-            page[i & 0xFF] = b
-        k = min(result_len, 16)
-        if got_out[:k] != bytes(page[:k]):
-            raise RuntimeError("fast client %s FIFO read mismatch" % tag)
-    if not profile:
-        return {"total": None, "result": got_res.hex()}
+def build_bad_order_client(work):
+    """Negative control: same client source with the mailbox/START block
+    moved before the FIFO staging segment (START-before-FIFO order)."""
+    src = (ROOT / "firmware/wpu-rp2350/bench/wpu_fast_client.s").read_text()
+    head, rest = src.split("seg_fifo_start:", 1)
+    fifo, rest = rest.split("seg_mail_start:", 1)
+    mail, tail = rest.split("seg_mail_end:", 1)
+    bad = (head + "seg_mail_start:" + mail + "seg_mail_end:\n" +
+           "seg_fifo_start:" + fifo + tail)
+    return _assemble_fast_client(bad, work, "bad-order")
+
+
+def device_client_expected(mod_id, data):
+    if mod_id == MOD_CRC:
+        return zlib.crc32(data) & 0xFFFFFFFF, b""
+    if mod_id == MOD_ADLER:
+        return adler32(data), b""
+    if mod_id == MOD_RLE_C:
+        pairs = rle_pairs(data)
+        return len(pairs), pairs
+    if mod_id == MOD_RLE_D:
+        out = rle_decode_pairs(data)
+        return len(out), out
+    if mod_id == MOD_SHA:
+        dig = hashlib.sha256(data).digest()
+        return struct.unpack_from("<I", dig, 0)[0], dig
+    raise RuntimeError("unknown device module 0x%08x" % mod_id)
+
+
+def _parse_fast_profile(prof, labels, tag):
     p = json.loads(prof.read_text())
     total = int(p["cycles"])
     samples = p["samples"]
@@ -414,16 +444,182 @@ def fast_client_measure(a2emu, binary, labels, work, tag, mod_id, data,
                            (tag, other))
     if sum(sums.values()) != total:
         raise RuntimeError("fast client %s component sum mismatch" % tag)
-    return {
+    return total, sums
+
+
+def fast_client_measure(emu, binary, labels, work, tag, mod_id, data,
+                        expect_error=None, relaxed=False, profile=True,
+                        expect_timeout=False, stall=False):
+    """Run the real 65C02 client against a2emu65 --wpu-fast device model.
+
+    The host seeds only module id + input length ($00..$03, $10/$11) and
+    payload bytes ($2000).  STATUS/RESULT/FIFO live in the device model, not
+    seeded RAM.  Successful runs must halt at done with STATUS DONE, the
+    reference scalar result, the full reference output FIFO bytes and zero
+    trailing bytes; error controls require the ERR exit path.
+    """
+    w = work / ("fast-" + tag)
+    w.mkdir(parents=True, exist_ok=True)
+    n = len(data)
+    if n > MAX_BREAKEVEN:
+        raise RuntimeError("fast client payload too large: %d" % n)
+    if expect_error is not None and expect_timeout:
+        raise RuntimeError("expect_error and expect_timeout are exclusive")
+    max_input = MODULE_MAX_INPUT.get(mod_id, FAST_MAX_INPUT)
+    if (expect_error is None and not expect_timeout and
+            not relaxed and n > max_input):
+        raise RuntimeError("fast client %s: n=%d exceeds strict module max %d"
+                           % (tag, n, max_input))
+    want_res, want_out = device_client_expected(mod_id, data)
+    par = bytearray(0x12)
+    struct.pack_into("<I", par, 0, mod_id)
+    par[0x10] = n & 0xFF
+    par[0x11] = (n >> 8) & 0xFF
+    (w / "par.bin").write_bytes(par)
+    (w / "in.bin").write_bytes(data)
+    prof = w / "profile.json"
+    trace = w / "device-trace.txt"
+    dump_len = max(len(want_out) + 16, 16)
+    cmd = [str(emu),
+           "--load", "main:0xc00:%s" % binary,
+           "--load", "main:0x0:%s" % (w / "par.bin"),
+           "--load", "main:0x2000:%s" % (w / "in.bin"),
+           "--pc", "0x%x" % labels["start"],
+           "--halt-pc", "0x%x" % labels["done"],
+           "--max-cycles", "200000000",
+           "--wpu-fast", "--wpu-fast-trace", str(trace),
+           "--dump", "main:0x20:4",
+           "--dump", "main:0x24:2",
+           "--dump", "main:0x6000:%d" % dump_len]
+    if relaxed:
+        cmd.append("--wpu-fast-relaxed-limits")
+    if stall:
+        cmd.append("--wpu-fast-stall")
+    if profile:
+        cmd += ["--profile", str(prof)]
+    out = run(cmd, timeout=300)
+    if "HALT=HALT_PC" not in out:
+        raise RuntimeError("fast client %s did not halt at done:\n%s" %
+                           (tag, out[-3000:]))
+    mres = re.search(r"^main:\$0020:((?: [0-9A-F]{2})+)$", out, re.M)
+    mflags = re.search(r"^main:\$0024:((?: [0-9A-F]{2})+)$", out, re.M)
+    mout = re.search(r"^main:\$6000:((?: [0-9A-F]{2})+)$", out, re.M)
+    if not mres or not mflags or not mout:
+        raise RuntimeError("fast client %s missing result/flags/output dump" % tag)
+    got_res = bytes(int(x, 16) for x in mres.group(1).split())
+    flags = bytes(int(x, 16) for x in mflags.group(1).split())
+    got_out = bytes(int(x, 16) for x in mout.group(1).split())
+    trace_text = trace.read_text()
+    trace_lines = trace_text.splitlines()
+    if not trace_lines or trace_lines[0] != ("WF_MODE relaxed=%d" %
+                                              (1 if relaxed else 0)):
+        raise RuntimeError("fast client %s bad device trace mode" % tag)
+    if "W C0D5 80" not in trace_lines:
+        raise RuntimeError("fast client %s never wrote CTRL.START" % tag)
+    exec_lines = [ln for ln in trace_lines if ln.startswith("EXEC ")]
+    if len(exec_lines) != 1:
+        raise RuntimeError("fast client %s executed %d jobs" %
+                           (tag, len(exec_lines)))
+    if expect_timeout:
+        if flags != b"\xFF\x02":
+            raise RuntimeError("fast client %s timeout flags %s want ff02" %
+                               (tag, flags.hex()))
+        if got_res != b"\x00\x00\x00\x00":
+            raise RuntimeError("fast client %s timeout result %s not zero" %
+                               (tag, got_res.hex()))
+        if "status=40" not in exec_lines[0]:
+            raise RuntimeError("fast client %s stall EXEC trace missing BUSY: %s"
+                               % (tag, exec_lines[0]))
+        status_reads = trace_lines.count("R C0D4 40")
+        if status_reads != POLL_BOUND_ITERATIONS:
+            raise RuntimeError("fast client %s polled BUSY %d times, want %d" %
+                               (tag, status_reads, POLL_BOUND_ITERATIONS))
+        res = {
+            "expected_timeout": True,
+            "flags": flags.hex(),
+            "status_reads": status_reads,
+            "poll_bound_iterations": POLL_BOUND_ITERATIONS,
+            "trace_sha256": sha256_bytes(trace_text.encode()),
+            "exec_line": exec_lines[0],
+        }
+        if profile:
+            total, sums = _parse_fast_profile(prof, labels, tag)
+            res.update({
+                "total": total,
+                "components": sums,
+                "payload_transfer": sums["mailbox"] + sums["fifo_in"],
+                "completion_polling": sums["polling"],
+                "result_retrieval": sums["result_regs"] + sums["result_fifo"],
+            })
+        else:
+            res["total"] = None
+        return res
+    if expect_error is not None:
+        want_flags = bytes((expect_error & 0xFF, 0x01))
+        if flags != want_flags:
+            raise RuntimeError("fast client %s error flags %s want %s" %
+                               (tag, flags.hex(), want_flags.hex()))
+        if got_res != b"\x00\x00\x00\x00":
+            raise RuntimeError("fast client %s error result %s not zero" %
+                               (tag, got_res.hex()))
+        if ("status=%02X" % (expect_error & 0xFF)) not in exec_lines[0]:
+            raise RuntimeError("fast client %s EXEC trace missing status %02X: %s"
+                               % (tag, expect_error, exec_lines[0]))
+        if expect_error == 0x22 and "fifo=0 " not in exec_lines[0]:
+            raise RuntimeError("fast client %s ERR|LENGTH trace had staged FIFO: %s"
+                               % (tag, exec_lines[0]))
+        status_edge = "R C0D4 %02X" % (expect_error & 0xFF)
+        if status_edge not in trace_lines:
+            raise RuntimeError("fast client %s did not read ERR status %02X" %
+                               (tag, expect_error))
+        return {
+            "expected_error": expect_error,
+            "flags": flags.hex(),
+            "trace_sha256": sha256_bytes(trace_text.encode()),
+            "exec_line": exec_lines[0],
+        }
+    want_flags = b"\x80\x00"
+    if flags != want_flags:
+        raise RuntimeError("fast client %s flags %s want 8000" %
+                           (tag, flags.hex()))
+    if got_res != struct.pack("<I", want_res & 0xFFFFFFFF):
+        raise RuntimeError("fast client %s result %s want %08x" %
+                           (tag, got_res.hex(), want_res))
+    if got_out[:len(want_out)] != want_out:
+        raise RuntimeError("fast client %s output FIFO mismatch (got %d want %d)"
+                           % (tag, len(got_out), len(want_out)))
+    if got_out[len(want_out):] != bytes(len(got_out) - len(want_out)):
+        raise RuntimeError("fast client %s wrote past result length" % tag)
+    if ("R C0D4 80" not in trace_lines or
+            "status=80" not in exec_lines[0] or
+            ("out=%d " % len(want_out)) not in exec_lines[0]):
+        raise RuntimeError("fast client %s device DONE trace mismatch: %s" %
+                           (tag, exec_lines[0]))
+    if ("fifo=%d " % n) not in exec_lines[0]:
+        raise RuntimeError("fast client %s FIFO staging mismatch: %s" %
+                           (tag, exec_lines[0]))
+    result = {
+        "result": got_res.hex(),
+        "result_len": len(want_out),
+        "output_sha256": sha256_bytes(want_out),
+        "status": 0x80,
+        "trace_sha256": sha256_bytes(trace_text.encode()),
+        "exec_line": exec_lines[0],
+    }
+    if not profile:
+        result["total"] = None
+        return result
+    total, sums = _parse_fast_profile(prof, labels, tag)
+    result.update({
         "total": total,
         "cycles_per_byte": round(total / n, 3) if n else None,
         "components": sums,
         "payload_transfer": sums["mailbox"] + sums["fifo_in"],
         "completion_polling": sums["polling"],
         "result_retrieval": sums["result_regs"] + sums["result_fifo"],
-        "result": got_res.hex(),
-        "result_len": result_len,
-    }
+    })
+    return result
+
 
 # --- native 65C02 baselines (verified byte-exact in a2emu65) ----------------
 def build_crc32_native(work):
@@ -1383,9 +1579,10 @@ class FastCorpusBuilder:
             self.reg("%s-len%d" % (prefix, i), 6 + i, (n >> (8 * i)) & 0xFF)
 
     def job(self, prefix, mod_id, data, result_seed, result_out=b""):
-        self.mailbox(prefix, mod_id, len(data))
+        # Correct protocol order: FIFO payload first, then mailbox, then START.
         self.add(prefix + "-fifo-in", "fifo_write",
                  data_hex=data.hex())
+        self.mailbox(prefix, mod_id, len(data))
         self.reg(prefix + "-start", 5, 0x80)
         self.expect_reg(prefix + "-status", 4, 0x80)
         res = struct.pack("<I", result_seed & 0xFFFFFFFF)
@@ -1432,24 +1629,38 @@ def build_pty_fast_corpus(images):
     b.expect_reg("gone-status", 4, 0x21)
     b.reset("gone-reset")
 
-    # Adler-32: adler32.wpuasm checks len<=1024 but its three u32 scratch
-    # slots start at mem[1024], so the 4-byte length prefix makes 1024-byte
-    # payloads overlap scratch.  Existing firmware is unchanged (never
-    # flashed); keep the HIL replay inside the scratch-safe <=1020 B range.
+    # Adler-32: FastPlane caps raw payload at 1020 B.  The checked-in
+    # adler32.wpuasm accepts <=1024 nominally, but its three u32 scratch
+    # slots start at mem[1024] and the 4-byte length prefix would overlap
+    # them at 1021..1024.  Existing firmware is unchanged (never flashed);
+    # 1020 succeeds and 1021 must return ERR|TOO_BIG without executing.
     b.load("load-adler", MOD_ADLER, images["adler32"])
-    for n in (64, 256, 512, 1000):
+    for n in (64, 256, 512, 1020):
         data = fixture_data(n)[:n]
         res, _ = workload_ref("adler32", data)
         b.job("adler%d" % n, MOD_ADLER, data, res)
+    bad_adler = fixture_data(1021)[:1021]
+    b.add("adler1021-fifo-in", "fifo_write", data_hex=bad_adler.hex())
+    b.mailbox("adler1021", MOD_ADLER, 1021)
+    b.reg("adler1021-start", 5, 0x80)
+    b.expect_reg("adler1021-status", 4, 0x23)
+    b.reset("adler1021-reset")
     b.unload("unload-adler", MOD_ADLER)
 
-    # RLE compress (module limit <= 4092 B payload).
+    # RLE compress: 4092 raw bytes (prefix + 4092 = 4096 staged ceiling)
+    # works; 4093 must return ERR|TOO_BIG without executing.
     b.load("load-rle-c", MOD_RLE_C, images["rle_compress"])
-    for n in (64, 256, 512, 1024, 4000):
+    for n in (64, 256, 512, 1024, 4092):
         data = fixture_data(n)[:n]
         pairs = rle_pairs(data)
         res, _ = workload_ref("rle", data)
         b.job("rlec%d" % n, MOD_RLE_C, data, res, pairs)
+    bad_rle = fixture_data(4093)[:4093]
+    b.add("rlec4093-fifo-in", "fifo_write", data_hex=bad_rle.hex())
+    b.mailbox("rlec4093", MOD_RLE_C, 4093)
+    b.reg("rlec4093-start", 5, 0x80)
+    b.expect_reg("rlec4093-status", 4, 0x23)
+    b.reset("rlec4093-reset")
     # RLE decompress round-trip of the same pairs.
     b.load("load-rle-d", MOD_RLE_D, images["rle_decompress"])
     for n in (64, 512, 1024, 4000):
@@ -1600,11 +1811,14 @@ def run_fast_replay_device(a2wpuhil, device, lock, corpus_path,
 # --- deterministic break-even search over integer byte payload sizes --------
 class CostModel:
     """On-demand a2emu65 measurement cache for native/fast costs plus the
-    deterministic old framed frame model."""
+    deterministic old framed frame model.  Fast costs run the real 65C02
+    client against the a2emu65 --wpu-fast device model (strict limits for
+    prototype-executable sizes, relaxed limits only for model-only sizes)."""
 
-    def __init__(self, a2emu, work, fastbin, fastlabels, drivers,
+    def __init__(self, a2emu, dev_emu, work, fastbin, fastlabels, drivers,
                  base_fixed, native_cache, fast_cache, old_cache):
         self.a2emu = a2emu
+        self.dev_emu = dev_emu
         self.work = work
         self.fastbin = fastbin
         self.fastlabels = fastlabels
@@ -1647,14 +1861,15 @@ class CostModel:
 
     def fast(self, wl, n):
         data = fixture_data(n)
-        seed, r = workload_ref(wl, data)
+        _seed, r = workload_ref(wl, data)
         mod = {"crc32": MOD_CRC, "adler32": MOD_ADLER,
                "rle": MOD_RLE_C, "sha256": MOD_SHA}[wl]
-        key = (n, r)
+        key = (mod, n, r)
         if key not in self.fast_cache:
+            relaxed = n > MODULE_MAX_INPUT.get(mod, FAST_MAX_INPUT)
             m = fast_client_measure(
-                self.a2emu, self.fastbin, self.fastlabels, self.work,
-                "search-%s-%d" % (wl, n), mod, data, r, seed)
+                self.dev_emu, self.fastbin, self.fastlabels, self.work,
+                "search-%s-%d" % (wl, n), mod, data, relaxed=relaxed)
             self.fast_queries += 1
             self.fast_cache[key] = m["total"]
         return self.fast_cache[key]
@@ -1695,13 +1910,21 @@ def find_first_true(pred, maxn):
     return hi
 
 
-def search_breakeven(wl, load_cycles, model, kind):
+def search_breakeven(wl, load_cycles, model, kind, wait_cycles=0):
     """Exact integer byte crossovers for one workload/offload path.
 
-    kind is 'fast' or 'old'.  Returns resident + cold N=1,4,16 entries.
+    kind is 'fast' or 'old'.  wait_cycles is an optional per-call completion
+    wait added to the fast path for sensitivity analysis (0 = guest-bus-only
+    lower bound assuming synchronous completion).  Returns resident + cold
+    N=1,4,16 entries.
     """
+    mod = WORKLOAD_MODULE[wl]
+    max_input = MODULE_MAX_INPUT.get(mod, FAST_MAX_INPUT)
+
     def offcost(n):
-        return model.fast(wl, n) if kind == "fast" else model.old(wl, n)
+        if kind == "fast":
+            return model.fast(wl, n) + wait_cycles
+        return model.old(wl, n)
 
     conditions = {}
     for N in (1, 4, 16):
@@ -1723,7 +1946,17 @@ def search_breakeven(wl, load_cycles, model, kind):
                 raise RuntimeError("%s %s %s non-monotonic at %d/%d" %
                                    (wl, kind, label, SIZES[i], SIZES[i + 1]))
         n = find_first_true(pred, MAX_BREAKEVEN)
-        entry = {"calls": N, "cold_load_included": cold}
+        entry = {
+            "calls": N,
+            "cold_load_included": cold,
+            "completion_wait_cycles_per_call":
+                wait_cycles if kind == "fast" else 0,
+            "module_max_input_bytes": max_input,
+        }
+        if kind == "fast":
+            entry["guest_bus_only_lower_bound"] = (wait_cycles == 0)
+        else:
+            entry["old_completion_polling_is_optimistic"] = True
         if n is None:
             nat = model.native(wl, MAX_BREAKEVEN)
             off = offcost(MAX_BREAKEVEN)
@@ -1737,6 +1970,7 @@ def search_breakeven(wl, load_cycles, model, kind):
                 "total_native_at_upper": N * nat,
                 "total_offload_at_upper": total_off,
                 "net_saved_at_upper": N * nat - total_off,
+                "within_prototype_module_limit": None,
             })
         else:
             if not pred(n):
@@ -1756,6 +1990,7 @@ def search_breakeven(wl, load_cycles, model, kind):
                 "total_offload_at_n": total_off,
                 "net_saved_at_n": total_nat - total_off,
                 "margin_cycles_at_n": total_nat - total_off,
+                "within_prototype_module_limit": n <= max_input,
             })
             if n > 1:
                 natp = model.native(wl, n - 1)
@@ -1856,8 +2091,78 @@ def main():
         if physical["trace_sha256"] != pty1["trace_sha256"]:
             raise RuntimeError("device fast register trace differs from PTY")
 
-    # Build emulator drivers and anchor the old framed-client model.
+    # Build the real 65C02 client and the a2emu65 --wpu-fast device model.
     fastbin, fastlabels = build_fast_client(work)
+    device_emu = build_device_emulator(work)
+    bad_bin, bad_labels = build_bad_order_client(work)
+    probe_data = fixture_data(64)[:64]
+    good_probe = fast_client_measure(
+        device_emu, fastbin, fastlabels, work, "oracle-good-crc64",
+        MOD_CRC, probe_data)
+    bad_probe = fast_client_measure(
+        device_emu, bad_bin, bad_labels, work,
+        "negative-start-before-fifo", MOD_CRC, probe_data,
+        expect_error=0x22, profile=False)
+    timeout_probe = fast_client_measure(
+        device_emu, fastbin, fastlabels, work, "negative-poll-timeout",
+        MOD_CRC, probe_data, expect_timeout=True, stall=True, profile=True)
+    adler_ok = fast_client_measure(
+        device_emu, fastbin, fastlabels, work, "boundary-adler1020-ok",
+        MOD_ADLER, fixture_data(1020)[:1020])
+    adler_bad = fast_client_measure(
+        device_emu, fastbin, fastlabels, work, "boundary-adler1021-err",
+        MOD_ADLER, fixture_data(1021)[:1021],
+        expect_error=0x23, profile=False)
+    rle_ok = fast_client_measure(
+        device_emu, fastbin, fastlabels, work, "boundary-rle4092-ok",
+        MOD_RLE_C, fixture_data(4092)[:4092])
+    rle_bad = fast_client_measure(
+        device_emu, fastbin, fastlabels, work, "boundary-rle4093-err",
+        MOD_RLE_C, fixture_data(4093)[:4093],
+        expect_error=0x23, profile=False)
+    rle_d = fast_client_measure(
+        device_emu, fastbin, fastlabels, work, "oracle-rle-decompress64",
+        MOD_RLE_D, rle_pairs(fixture_data(64)[:64]))
+    client_oracle = {
+        "device_model": "tools/a2emu65.c --wpu-fast",
+        "seeded_mmio_ram": False,
+        "input_seed_only": ("$00..$03 module id, $10/$11 input length, "
+                            "$2000 payload; STATUS/RESULT/FIFO are device model"),
+        "good_order_crc64": {
+            "cycles": good_probe["total"],
+            "components": good_probe["components"],
+            "result": good_probe["result"],
+            "status": "0x%02x" % good_probe["status"],
+            "trace": good_probe["exec_line"],
+        },
+        "negative_start_before_fifo": bad_probe,
+        "negative_poll_timeout": timeout_probe,
+        "rle_decompress_result_length_ok": {
+            "cycles": rle_d["total"],
+            "result": rle_d["result"],
+            "result_len": rle_d["result_len"],
+            "output_sha256": rle_d["output_sha256"],
+            "status": "0x%02x" % rle_d["status"],
+        },
+        "boundary_checks": {
+            "adler32_1020_ok": {
+                "cycles": adler_ok["total"],
+                "result": adler_ok["result"],
+                "result_len": adler_ok["result_len"],
+                "status": "0x%02x" % adler_ok["status"],
+            },
+            "adler32_1021_err": adler_bad,
+            "rle_compress_4092_ok": {
+                "cycles": rle_ok["total"],
+                "result_len": rle_ok["result_len"],
+                "output_sha256": rle_ok["output_sha256"],
+                "status": "0x%02x" % rle_ok["status"],
+            },
+            "rle_compress_4093_err": rle_bad,
+        },
+    }
+
+    # Build emulator drivers and anchor the old framed-client model.
     drivers = {
         "crc32": build_crc32_native(work),
         "adler32": build_adler32_native(work),
@@ -1944,20 +2249,21 @@ def main():
             native_cache[(wl, n)] = c1
             native_rows[(wl, n)] = c1
 
-            seed, result_len = workload_ref(wl, data)
-            mod_id = {"crc32": MOD_CRC, "adler32": MOD_ADLER,
-                      "rle": MOD_RLE_C, "sha256": MOD_SHA}[wl]
+            _seed, result_len = workload_ref(wl, data)
+            mod_id = WORKLOAD_MODULE[wl]
+            relaxed = n > MODULE_MAX_INPUT[mod_id]
             f1 = fast_client_measure(
-                a2emu, fastbin, fastlabels, work, "table-%s-a" % tag,
-                mod_id, data, result_len, seed)
+                device_emu, fastbin, fastlabels, work,
+                "table-%s-a" % tag, mod_id, data, relaxed=relaxed)
             f2 = fast_client_measure(
-                a2emu, fastbin, fastlabels, work, "table-%s-b" % tag,
-                mod_id, data, result_len, seed)
+                device_emu, fastbin, fastlabels, work,
+                "table-%s-b" % tag, mod_id, data, relaxed=relaxed)
             if (f1["total"] != f2["total"] or
                     f1["components"] != f2["components"] or
-                    f1["result"] != f2["result"]):
+                    f1["result"] != f2["result"] or
+                    f1["output_sha256"] != f2["output_sha256"]):
                 raise RuntimeError("fast client %s not deterministic" % tag)
-            fkey = (n, result_len)
+            fkey = (mod_id, n, result_len)
             if fkey in fast_cache and fast_cache[fkey] != f1["total"]:
                 raise RuntimeError("fast client cache mismatch at %s" % tag)
             fast_cache[fkey] = f1["total"]
@@ -1993,8 +2299,11 @@ def main():
                     "result_fifo_cycles": fast["components"]["result_fifo"],
                 },
                 "result_bytes": fast["result_len"],
+                "result_output_sha256": fast["output_sha256"],
                 "exec_cycles": f_exec,
                 "cycles_per_byte": fast["cycles_per_byte"],
+                "completion_wait_cycles_assumed": 0,
+                "poll_bound_iterations": POLL_BOUND_ITERATIONS,
                 "residency_load_cycles": load_cycles,
                 "amortized_residency_cycles_per_call": {
                     "N1": load_cycles,
@@ -2067,11 +2376,15 @@ def main():
                 },
                 "component_note": old["completion_polling_note"],
             }
+            mod_id = WORKLOAD_MODULE[wl]
             workload_rows.append({
                 "workload": wl,
                 "bytes": n,
                 "native_cycles": nat,
                 "native_cycles_per_byte": round(nat / n, 3),
+                "module_max_input_bytes": MODULE_MAX_INPUT[mod_id],
+                "prototype_executable": n <= MODULE_MAX_INPUT[mod_id],
+                "model_only": n > MODULE_MAX_INPUT[mod_id],
                 "fast_plane": fast_comp,
                 "old_framed": old_comp,
                 "five_components": {
@@ -2094,20 +2407,52 @@ def main():
 
     # Exact integer byte crossovers using on-demand a2emu65 measurements.
     model = CostModel(
-        a2emu, work, fastbin, fastlabels, drivers, base_fixed,
+        a2emu, device_emu, work, fastbin, fastlabels, drivers, base_fixed,
         native_cache, fast_cache, old_cache)
     breakeven = {}
     for wl in WORKLOADS:
         load_cycles = load_info[wl]["total"]
-        fast_be = search_breakeven(wl, load_cycles, model, "fast")
+        fast_be = search_breakeven(wl, load_cycles, model, "fast",
+                                   wait_cycles=0)
         old_be = search_breakeven(wl, load_cycles, model, "old")
         breakeven[wl] = {
             "workload": wl,
             "search_domain_bytes": [1, MAX_BREAKEVEN],
             "load_cycles": load_cycles,
+            "fast_path_cost_basis": (
+                "guest-bus-only lower bound at completion_wait=0 cycles/call; "
+                "fast cycles measured by real 65C02 client against a2emu65 "
+                "--wpu-fast device model (strict limits where executable, "
+                "relaxed only for model-only sizes); see "
+                "completion_wait_sensitivity for shifted crossings"),
+            "completion_polling_policy": (
+                "poll loop bounded to 256 iterations, exits on DONE or ERR; "
+                "device execution/bridge latency excluded from base table"),
             "fast_plane": fast_be,
             "old_framed": old_be,
         }
+    completion_wait_sensitivity = {}
+    for wl in WORKLOADS:
+        load_cycles = load_info[wl]["total"]
+        waits = {}
+        for wait in COMPLETION_WAIT_CYCLES:
+            if wait == 0:
+                waits[str(wait)] = breakeven[wl]["fast_plane"]
+            else:
+                waits[str(wait)] = search_breakeven(
+                    wl, load_cycles, model, "fast", wait_cycles=wait)
+        completion_wait_sensitivity[wl] = {
+            "workload": wl,
+            "load_cycles": load_cycles,
+            "unit": "integer payload bytes in 1..%d" % MAX_BREAKEVEN,
+            "model": ("exact fast+(wait_cycles per call) vs native costs "
+                      "from the a2emu65 device model/native cache"),
+            "waits": waits,
+        }
+    model_only_rows = [
+        {"workload": row["workload"], "bytes": row["bytes"],
+         "module_max_input_bytes": row["module_max_input_bytes"]}
+        for row in workload_rows if row["model_only"]]
     search_stats = {
         "native_extra_measurements": model.native_queries,
         "fast_extra_measurements": model.fast_queries,
@@ -2115,6 +2460,7 @@ def main():
         "native_cache_entries": len(model.native_cache),
         "fast_cache_entries": len(model.fast_cache),
         "old_cache_entries": len(model.old_cache),
+        "completion_wait_cycles_tested": list(COMPLETION_WAIT_CYCLES),
         "upper_bound_note": (
             "Search domain is 1..16384 bytes; None means the offload path "
             "does not beat native at the 16384-byte upper bound (checked "
@@ -2145,7 +2491,29 @@ def main():
             "abi": 1,
             "mailbox_window": "$C0n0-$C0nF (16 regs)",
             "burst_fifo_window": "$C5xx 256-byte alias page (offset 0x100..0x1FF)",
+            "protocol_order": ("FIFO payload bytes -> MODULE_ID/IN_LEN -> "
+                               "CTRL.START -> poll STATUS -> RESULT/FIFO"),
             "prototype_max_input_bytes": FAST_MAX_INPUT,
+            "module_max_input_bytes": {
+                "crc32_0xa207": MODULE_MAX_INPUT[MOD_CRC],
+                "adler32_0xa260": MODULE_MAX_INPUT[MOD_ADLER],
+                "rle_compress_0xa261": MODULE_MAX_INPUT[MOD_RLE_C],
+                "rle_decompress_0xa262": MODULE_MAX_INPUT[MOD_RLE_D],
+                "sha256_mock_0x53": MODULE_MAX_INPUT[MOD_SHA],
+            },
+            "module_limit_note": (
+                "length-prefixed modules reserve 4 bytes of the 4096-B staged "
+                "ceiling (max 4092 B raw); adler32 is capped at 1020 B because "
+                "its checked-in scratch slots start at mem[1024] after the "
+                "4-byte prefix; oversize jobs return ERR|TOO_BIG (0x23)"),
+            "result_length_abi": {
+                "crc32_adler32": "0 result-FIFO bytes (scalar RESULT only)",
+                "sha256_mock_0x53": "fixed 32-byte digest via result FIFO",
+                "rle_0xa261_0xa262": "RESULT low 16 bits = output byte count",
+                "host_seeding": "none; client derives drain length from module id/RESULT",
+            },
+            "poll_bound_iterations": POLL_BOUND_ITERATIONS,
+            "poll_exit": "DONE (0x80) or ERR (0x20|code); timeout flag=2",
             "control_plane": ("existing framed WPU LOAD/UNLOAD/RESET_ALL/"
                               "EXEC_BEGIN/CHUNK/END/READ translated host-side; "
                               "installed firmware unchanged"),
@@ -2162,6 +2530,7 @@ def main():
                 "sha256": sha256_bytes(mock_corpus_path.read_bytes()),
             },
         },
+        "client_oracle": client_oracle,
         "host_pty": {
             "replay": pty1["replay"],
             "steps": pty1["steps"],
@@ -2183,12 +2552,16 @@ def main():
             "max_anchor_error_cycles": max_model_err,
             "note": ("bitwise-CRC16 wpu_mod_exec.s frame model anchored to "
                      "a2emu65 profiles; response-wait polling and TXFREE "
-                     "stalls excluded for the old framed path (optimistic)"),
+                     "stalls excluded for the old framed path (optimistic); "
+                     "fast 65C02 client runs against a2emu65 --wpu-fast "
+                     "device model, not seeded MMIO RAM"),
         },
         "native_sha256_blocks": sha_blocks,
         "module_load": load_info,
+        "model_only_rows": model_only_rows,
         "workloads": workload_rows,
         "breakeven": breakeven,
+        "completion_wait_sensitivity": completion_wait_sensitivity,
         "search_stats": search_stats,
     }
     if args.json:
@@ -2208,6 +2581,14 @@ def main():
               (physical["replay"], physical["steps"]))
     print("GUEST model anchors: base_fixed=%d max_error=%d cycles" %
           (base_fixed, max_model_err))
+    print("CLIENT ORACLE: device-model good crc64=%d cyc status=0x80; "
+          "negative START-before-FIFO status=0x%02x; poll timeout exits in "
+          "%d polls (%d cyc); adler1020 ok / adler1021=0x%02x; rle4092 ok / "
+          "rle4093=0x%02x" %
+          (good_probe["total"],
+           bad_probe["expected_error"], timeout_probe["status_reads"],
+           timeout_probe["total"], adler_bad["expected_error"],
+           rle_bad["expected_error"]))
     print("Module loads (old framed control plane):")
     for wl in WORKLOADS:
         li = load_info[wl]
@@ -2225,8 +2606,15 @@ def main():
               (row["workload"], row["bytes"], nat / row["bytes"],
                old_c / row["bytes"], fast_c / row["bytes"],
                nat - old_c, nat - fast_c))
-    print("Exact byte break-even crossovers (1..%d B):" %
-          MAX_BREAKEVEN)
+    if model_only_rows:
+        print("Model-only rows (beyond prototype module limit; relaxed device "
+              "model for guest cycle measurement):")
+        for item in model_only_rows:
+            print("  %-8s %5d B (module max %d B)" %
+                  (item["workload"], item["bytes"],
+                   item["module_max_input_bytes"]))
+    print("Exact byte break-even crossovers (guest-bus-only lower bound at "
+          "completion_wait=0; 1..%d B):" % MAX_BREAKEVEN)
     print("%-8s %-10s %10s %10s %10s %10s" %
           ("workload", "path", "resident", "cold_N1", "cold_N4", "cold_N16"))
     for wl in WORKLOADS:
@@ -2238,6 +2626,18 @@ def main():
                 vals.append(str(v) if v is not None else "none")
             print("%-8s %-10s %10s %10s %10s %10s" %
                   (wl, label, *vals))
+    print("Completion-wait sensitivity (fast path; wait cycles/call):")
+    print("%-8s %8s %10s %10s %10s %10s" %
+          ("workload", "wait", "resident", "cold_N1", "cold_N4", "cold_N16"))
+    for wl in WORKLOADS:
+        for wait in COMPLETION_WAIT_CYCLES:
+            be = completion_wait_sensitivity[wl]["waits"][str(wait)]
+            vals = []
+            for key in ("resident", "cold_N1", "cold_N4", "cold_N16"):
+                v = be[key]["bytes"]
+                vals.append(str(v) if v is not None else "none")
+            print("%-8s %8d %10s %10s %10s %10s" %
+                  (wl, wait, *vals))
     print("Search extra measurements: native=%d fast=%d old=%d" %
           (model.native_queries, model.fast_queries, model.old_queries))
     print("PASS test-a2-3585-wpu-fast-dataplane")

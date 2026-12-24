@@ -226,3 +226,88 @@ func TestFastPlaneExtendedWindowAndReplay(t *testing.T) {
 
 func intpLocal(v int) *int          { return &v }
 func uint32pLocal(v uint32) *uint32 { return &v }
+
+func TestFastPlaneModuleLimits(t *testing.T) {
+	m := NewMockBackend()
+	fp := NewFastPlane(m, time.Second)
+	loadForTest(t, fp, ModuleCRC32, ModuleAdler32, ModuleRLECompress, ModuleRLEDecompress, ModuleSHA256)
+
+	// Adler-32: 1020 is scratch-safe; 1021 must fail FastErrTooBig before exec.
+	data1020 := bytes.Repeat([]byte{0x5A, 0x11}, 510)
+	if len(data1020) != 1020 {
+		t.Fatalf("bad fixture length %d", len(data1020))
+	}
+	res, out := runJob(t, fp, ModuleAdler32, data1020)
+	if res != adler32.Checksum(data1020) || len(out) != 0 {
+		t.Fatalf("adler 1020 res=%08x out=%x", res, out)
+	}
+	execs := fp.C.Execs
+	if _, err := fp.BurstWrite(bytes.Repeat([]byte{0x33}, 1021)); err != nil {
+		t.Fatal(err)
+	}
+	setMailbox(fp, ModuleAdler32, 1021)
+	fp.Write(FastRegCtrl, FastCtrlStart)
+	if st := fp.Status(); st != FastStatusErr|FastErrTooBig {
+		t.Fatalf("adler 1021 status=%02x want=%02x", st,
+			FastStatusErr|FastErrTooBig)
+	}
+	if fp.C.Execs != execs {
+		t.Fatal("too-big adler job still executed")
+	}
+	if fp.Result() != 0 || fp.BurstAvailable() != 0 {
+		t.Fatal("too-big error leaked result")
+	}
+	fp.Write(FastRegCtrl, FastCtrlReset)
+
+	// RLE compress: 4092 raw bytes work (prefix + payload == 4096); 4093 fail.
+	rleIn := bytes.Repeat([]byte{0x7E}, 4092)
+	wantPairs := rleEncode(rleIn)
+	res, pairs := runJob(t, fp, ModuleRLECompress, rleIn)
+	if int(res) != len(wantPairs) || !bytes.Equal(pairs, wantPairs) {
+		t.Fatalf("rle 4092 res=%d out=%d want=%d", res, len(pairs), len(wantPairs))
+	}
+	execs = fp.C.Execs
+	if _, err := fp.BurstWrite(bytes.Repeat([]byte{0x7E}, 4093)); err != nil {
+		t.Fatal(err)
+	}
+	setMailbox(fp, ModuleRLECompress, 4093)
+	fp.Write(FastRegCtrl, FastCtrlStart)
+	if st := fp.Status(); st != FastStatusErr|FastErrTooBig || fp.C.Execs != execs {
+		t.Fatalf("rle compress 4093 status=%02x execs=%d", fp.Status(), fp.C.Execs)
+	}
+	fp.Write(FastRegCtrl, FastCtrlReset)
+
+	// RLE decompress: 4092 compressed bytes (2046 pairs) work; 4093 fail.
+	comp4092 := bytes.Repeat([]byte{0x01, 0x41}, 2046)
+	res, back := runJob(t, fp, ModuleRLEDecompress, comp4092)
+	if int(res) != 2046 || !bytes.Equal(back, bytes.Repeat([]byte{0x41}, 2046)) {
+		t.Fatalf("rle decompress 4092 res=%d out=%d", res, len(back))
+	}
+	execs = fp.C.Execs
+	comp4093 := append(append([]byte(nil), comp4092...), 0x00)
+	if _, err := fp.BurstWrite(comp4093); err != nil {
+		t.Fatal(err)
+	}
+	setMailbox(fp, ModuleRLEDecompress, 4093)
+	fp.Write(FastRegCtrl, FastCtrlStart)
+	if st := fp.Status(); st != FastStatusErr|FastErrTooBig || fp.C.Execs != execs {
+		t.Fatalf("rle decompress 4093 status=%02x execs=%d", fp.Status(), fp.C.Execs)
+	}
+	fp.Write(FastRegCtrl, FastCtrlReset)
+
+	// CRC-32 4096 works; SHA-256 4096 works (and >4096 is refused by the FIFO).
+	crcIn := bytes.Repeat([]byte{0x42}, 4096)
+	res, _ = runJob(t, fp, ModuleCRC32, crcIn)
+	if res != crc32.ChecksumIEEE(crcIn) {
+		t.Fatalf("crc 4096 res=%08x", res)
+	}
+	shaIn := bytes.Repeat([]byte{0x24}, 4096)
+	res, dig := runJob(t, fp, ModuleSHA256, shaIn)
+	wantDig := sha256.Sum256(shaIn)
+	if !bytes.Equal(dig, wantDig[:]) || res != binary.LittleEndian.Uint32(wantDig[:4]) {
+		t.Fatalf("sha 4096 res=%08x out=%d", res, len(dig))
+	}
+	if _, err := fp.BurstWrite(make([]byte, FastMaxInput+1)); err != ErrFastOverflow {
+		t.Fatalf("burst overflow err=%v", err)
+	}
+}
