@@ -742,8 +742,12 @@ path_enter:
 ; ProDOS date/time pair (4 bytes, out[0..1] date and out[2..3] time).
 ; t = A:X:rc2:rc3, out = rc4:rc5.  The compiled C cost 653 B of Bank 59
 ; (its save frame and 16-bit loops); this keeps rc20..rc31 untouched and
-; uses rc2..rc19 only between the two libgcc calls.  test-b59-asm.sh
-; compares it with the C reference on mos-sim.
+; uses rc2..rc19 only between the division calls.  A2-3624: the two
+; __udivsi3 calls (and __mulhi3) became the pd_div86400/pd_div60 helpers
+; at the end of this file; pd_div86400 returns the 17-bit remainder in
+; $04..$06 so minutes are simply remainder / 60.  test-b59-asm.sh
+; compares both helpers and this conversion with the C references on
+; mos-sim.
         .section .zp.bss,"aw",@nobits
 .Ltp_t:    .zero 4
 .Ltp_days: .zero 2
@@ -783,58 +787,26 @@ pd_to_prodos:
         pha
         lda     $05
         pha
-; days = t / 86400 (== (t / 60) / 1440)
+; days = t / 86400; pd_div86400 leaves the 17-bit remainder in
+; $04..$06 for the minute-of-day divide below
         lda     .Ltp_t+2
         sta     $02
         lda     .Ltp_t+3
         sta     $03
-        lda     #$80
-        sta     $04
-        lda     #$51
-        sta     $05
-        lda     #$01
-        sta     $06
-        stz     $07
         ldx     .Ltp_t+1
         lda     .Ltp_t
-        jsr     __udivsi3
+        jsr     pd_div86400
         sta     .Ltp_days
         stx     .Ltp_days+1
-; m = t / 60; only its low 16 bits are needed for minute of day
-        lda     .Ltp_t+2
+; minutes = (t mod 86400) / 60, 0..1439
+        lda     $06
         sta     $02
-        lda     .Ltp_t+3
-        sta     $03
-        lda     #$3c
-        sta     $04
-        stz     $05
-        stz     $06
-        stz     $07
-        ldx     .Ltp_t+1
-        lda     .Ltp_t
-        jsr     __udivsi3
-        pha                     ; m low
-        txa
-        pha                     ; m high
-; minutes = (m - days * 1440) mod 65536, in 0..1439
-        lda     #$a0
-        sta     $02
-        lda     #$05
-        sta     $03
-        ldx     .Ltp_days+1
-        lda     .Ltp_days
-        jsr     __mulhi3
-        sta     $0e
-        stx     $0f
-        pla
-        sta     $02
-        pla
-        sec
-        sbc     $0e
+        stz     $03
+        ldx     $05
+        lda     $04
+        jsr     pd_div60
         sta     $0a
-        lda     $02
-        sbc     $0f
-        sta     $0b
+        stx     $0b
         pla                     ; out high -> $03
         sta     $03
         pla                     ; out low -> $02
@@ -1348,3 +1320,103 @@ lookup_child:
 
         .section .zp.bss,"aw",@nobits
 .Llc_zp:   .zero 2
+
+; ---------------------------------------------------------------------
+; A2-3624: compact 32-bit / 17-bit division replacing the 351 B
+; __udivsi3 (pd_to_prodos's two divides and secs_up).  Input t is
+; A:X:$02:$03 (mos ABI, low to high); the full 32-bit quotient comes
+; back in A:X:$02:$03.  pd_div86400 also leaves the 17-bit remainder in
+; $04..$06 for pd_to_prodos's minute-of-day divide.  A 32-iteration
+; restoring divide with a 24-bit remainder serves both divisors (60 and
+; 86400); uses only A, X, Y and rc4..rc17, keeping rc0/rc1 and
+; rc18..rc31 untouched.
+        .section .text.b59asm,"ax",@progbits
+        .globl  pd_div60, pd_div86400
+pd_div60:
+        sta     $04
+        stx     $05
+        lda     $02
+        sta     $06
+        lda     $03
+        sta     $07
+        lda     #60
+        sta     $08
+        stz     $09
+        stz     $0a
+        bra     .Lpd_div_go
+pd_div86400:
+        sta     $04
+        stx     $05
+        lda     $02
+        sta     $06
+        lda     $03
+        sta     $07
+        lda     #$80
+        sta     $08
+        lda     #$51
+        sta     $09
+        lda     #$01
+        sta     $0a
+.Lpd_div_go:
+        stz     $0b
+        stz     $0c
+        stz     $0d
+        stz     $0e
+        stz     $0f
+        stz     $10
+        stz     $11
+        ldy     #32
+.Lpd_div_loop:
+        asl     $04
+        rol     $05
+        rol     $06
+        rol     $07
+        rol     $0b
+        rol     $0c
+        rol     $0d
+        lda     $0d
+        cmp     $0a
+        bcc     .Lpd_div_skip
+        bne     .Lpd_div_take
+        lda     $0c
+        cmp     $09
+        bcc     .Lpd_div_skip
+        bne     .Lpd_div_take
+        lda     $0b
+        cmp     $08
+        bcc     .Lpd_div_skip
+.Lpd_div_take:
+        lda     $0b
+        sec
+        sbc     $08
+        sta     $0b
+        lda     $0c
+        sbc     $09
+        sta     $0c
+        lda     $0d
+        sbc     $0a
+        sta     $0d
+        sec
+        bra     .Lpd_div_q
+.Lpd_div_skip:
+        clc
+.Lpd_div_q:
+        rol     $0e
+        rol     $0f
+        rol     $10
+        rol     $11
+        dey
+        bne     .Lpd_div_loop
+        lda     $0b               ; remainder low/mid/high -> $04..$06
+        sta     $04
+        lda     $0c
+        sta     $05
+        lda     $0d
+        sta     $06
+        lda     $0e
+        ldx     $0f
+        ldy     $10
+        sty     $02
+        ldy     $11
+        sty     $03
+        rts

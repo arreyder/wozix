@@ -14,6 +14,8 @@ int mx_dirfind(const uint8_t *zone, unsigned first, unsigned end, const uint8_t 
 uint8_t mx_namecpy(char *dst, const uint8_t *src);
 void mx_zero(uint8_t *p, unsigned from, unsigned to);
 void pd_to_prodos(uint32_t t, uint8_t *out);
+uint32_t pd_div60(uint32_t t);
+uint32_t pd_div86400(uint32_t t);
 uint8_t lookup_child(char *path);
 
 static uint32_t rng = 0x2468ACE1u;
@@ -481,6 +483,37 @@ static void test_to_prodos(void)
     }
 }
 
+/* A2-3624: pd_div60/pd_div86400 against the compiler's 32-bit divide.
+ * The crafted day-boundary values exercise remainders above 65535, which
+ * pd_to_prodos feeds to its second (minute) divide. */
+static void test_div_helpers(void)
+{
+    static const uint32_t edge[] = {
+        0, 1, 59, 60, 61, 86399, 86400, 86401, 0xFFFFFFFFu,
+        86400ul * 100 + 65535, 86400ul * 100 + 65536,
+        86400ul * 100 + 65537, 86400ul * 100 + 80000,
+        86400ul * 100 + 86399, 86400ul * 49710 + 23295
+    };
+    uint32_t t;
+    unsigned i;
+
+    for (i = 0; i < sizeof edge / sizeof edge[0]; i++) {
+        t = edge[i];
+        CHECK(pd_div60(t) == t / 60u, "div60 %lu: %lu vs %lu",
+              (unsigned long)t, (unsigned long)pd_div60(t),
+              (unsigned long)(t / 60u));
+        CHECK(pd_div86400(t) == t / 86400u, "div86400 %lu: %lu vs %lu",
+              (unsigned long)t, (unsigned long)pd_div86400(t),
+              (unsigned long)(t / 86400u));
+    }
+    for (i = 0; i < 64; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        t = rng;
+        CHECK(pd_div60(t) == t / 60u, "div60 rnd %lu", (unsigned long)t);
+        CHECK(pd_div86400(t) == t / 86400u, "div86400 rnd %lu", (unsigned long)t);
+    }
+}
+
 static void test_namecpy(void)
 {
     char a[40], b[40];
@@ -578,6 +611,7 @@ int main(void)
     test_dirfind();
     test_namecpy();
     test_to_prodos();
+    test_div_helpers();
     test_mount_helpers();
     test_lookup_child();
     printf("asm_test: %d checks, %d failed\n", checks, fails);

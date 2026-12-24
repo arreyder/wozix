@@ -147,8 +147,11 @@ static NOINLINE uint8_t errmap(int e)
 #ifdef __mos__
 /* A2-2961: the compiler's 16-bit date loops and save frame cost 653 B;
  * b59asm.s has the same conversion in 65C02 assembly (tested on mos-sim
- * against this C reference by test-b59-asm.sh). */
+ * against this C reference by test-b59-asm.sh). A2-3624: b59asm.s also
+ * provides the compact 32-bit / 60 and / 86400 divisions used by that
+ * conversion and by secs_up, replacing the 351 B __udivsi3 helper. */
 extern void pd_to_prodos(uint32_t t, uint8_t *out);
+extern uint32_t pd_div60(uint32_t t);
 #define to_prodos pd_to_prodos
 #else
 /* No clock set: zero stays zero. Guest writes carry no time, so only this
@@ -205,14 +208,17 @@ static NOINLINE void to_prodos(uint32_t t, uint8_t *out)
  * FLUSH; so does this, which is where SYS_CLOCK (date) reads them. */
 
 static uint32_t clk_base;       /* Unix seconds at tick 0; top byte 0 = not set */
-static uint8_t gp[4];
 
 static NOINLINE uint32_t secs_up(void)
 {
     uint32_t t;
 
     pd_cin(&t, KB_TICKS, 4);
+#ifdef __mos__
+    return pd_div60(t);
+#else
     return t / 60;
+#endif
 }
 
 static NOINLINE void clock_now(void)
@@ -222,8 +228,11 @@ static NOINLINE void clock_now(void)
 
 static NOINLINE void gpage(void)
 {
-    to_prodos(mx_now, gp);
-    pd_cout(0xBF90, gp, 4);
+    /* A2-3624: gpage runs before pd_call copies the parameter list into
+     * arg (GET_TIME returns right after it), so arg doubles as the 4-byte
+     * Global Page date/time buffer and the separate gp[] is gone. */
+    to_prodos(mx_now, arg);
+    pd_cout(0xBF90, arg, 4);
 }
 
 /* -- paths --------------------------------------------------------------- */
@@ -292,6 +301,13 @@ struct resolved_path {
     char path[RC_LEN];
 };
 static struct resolved_path resolved[RC_SLOTS];
+/* A2-3624: array index scaling (29-byte target struct * slot; host pads
+ * it to 30) called __mulhi3; a 4-byte offset table replaces that 16x16
+ * multiply helper (also used by pddate). sizeof keeps both layouts right. */
+static const uint8_t rc_off[RC_SLOTS] = {
+    0, sizeof(struct resolved_path),
+    2 * sizeof(struct resolved_path), 3 * sizeof(struct resolved_path)
+};
 static PD_ZP uint8_t rc_next;   /* A2-1073: zeroed by drop_paths at PD_MOUNT */
 
 /* The last inode read through an open descriptor. Keep it resident while
@@ -567,7 +583,7 @@ static NOINLINE uint8_t find(uint8_t off)
     for (n = 0; n < RC_LEN && path1[n]; n++)
         ;
     if (n < RC_LEN) {
-        entry = &resolved[rc_next];
+        entry = (struct resolved_path *)((char *)resolved + rc_off[rc_next]);
         mx_copy(entry->path, path1, n + 1);
         entry->ino = ino;
         rc_next = (rc_next + 1) % RC_SLOTS;
