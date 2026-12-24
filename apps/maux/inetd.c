@@ -274,7 +274,8 @@ struct ev_session {
     unsigned rx_off, rx_len, tx_off, tx_len;
     int conn, wr_fd, rd_fd;
     pid_t pid;
-    unsigned char probe_wait, io_wait, drain_wait, close_ticks;
+    unsigned char probe_wait, drain_wait, close_ticks;
+    unsigned char rx_wait, tx_wait;    /* EAGAIN backoff, one per direction */
     unsigned idle_ticks, stall_ticks, stage_ticks;
     struct td_iac iac;
     struct pr_state pr;
@@ -548,8 +549,11 @@ static int ev_child_read(struct ev_session *s)
     return total;
 }
 
+/* Each direction backs off on its own timer: a child that is not reading
+ * (RX refused) must not hold back its own output (TX). */
 static int ev_write_step(struct ev_session *s, unsigned char is_tx)
 {
+    unsigned char *retry = is_tx ? &s->tx_wait : &s->rx_wait;
     unsigned n = is_tx ? s->tx_len : s->rx_len;
     unsigned max = is_tx ? INETD_TX_CAP : INETD_ROUND_RX_CAP;
     int w;
@@ -578,16 +582,22 @@ static int ev_write_step(struct ev_session *s, unsigned char is_tx)
                 s->rx_off = 0;
         }
         ev_mark_progress(s);
-        s->io_wait = 0;
+        *retry = 0;
         return 1;
     }
     if (w == 0) {
-        s->io_wait = INETD_RETRY_TICKS;
+        *retry = INETD_RETRY_TICKS;
         return 0;
     }
     if (errno == EAGAIN || errno == EINTR) {
         ++ev_retries;
-        s->io_wait = INETD_RETRY_TICKS;
+        *retry = INETD_RETRY_TICKS;
+        return 0;
+    }
+    /* The child is gone with input still queued: that input cannot be
+     * delivered, but its last output is still to be read and sent. */
+    if (!is_tx && errno == EPIPE) {
+        s->rx_off = s->rx_len = 0;
         return 0;
     }
     return -1;
@@ -685,7 +695,7 @@ static void ev_begin_close(struct ev_session *s)
     s->close_ticks = 0;
     s->termed = 0;
     s->killed = 0;
-    s->io_wait = 0;
+    s->rx_wait = s->tx_wait = 0;
 }
 
 static __attribute__((noinline)) void ev_reap(struct ev_session *s)
@@ -921,7 +931,7 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
         ev_begin_close(s);
         return;
     }
-    if (s->rx_len && !s->child_eof && s->io_wait == 0) {
+    if (s->rx_len && !s->child_eof && s->rx_wait == 0) {
         if (ev_write_step(s, 0) < 0) {
             ev_begin_close(s);
             return;
@@ -941,7 +951,7 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
         }
     }
     if ((s->state == EV_ACTIVE || s->state == EV_DRAIN) &&
-        s->tx_len && s->io_wait == 0) {
+        s->tx_len && s->tx_wait == 0) {
         if (ev_write_step(s, 1) < 0) {
             ev_begin_close(s);
             return;
@@ -1136,7 +1146,8 @@ static int ev_loop(void)
                 continue;
             }
             s->probe_wait = ev_dec8(s->probe_wait, dt);
-            s->io_wait = ev_dec8(s->io_wait, dt);
+            s->rx_wait = ev_dec8(s->rx_wait, dt);
+            s->tx_wait = ev_dec8(s->tx_wait, dt);
             /* A2-3525: peer-FIN quiet drain freezes while TX is queued
              * (progress restarts the quiet window); stop drains and
              * child-EOF drains do not hold a stalled TX forever. */
@@ -1204,8 +1215,10 @@ static int ev_loop(void)
                 ev_min(&wait, s->probe_wait);
                 ev_min(&wait, INETD_IDLE_TIMEOUT_TICKS - s->idle_ticks);
             }
-            if (s->rx_len || s->tx_len)
-                ev_min(&wait, s->io_wait);
+            if (s->rx_len && !s->child_eof)
+                ev_min(&wait, s->rx_wait);
+            if (s->tx_len)
+                ev_min(&wait, s->tx_wait);
             if (s->state == EV_DRAIN)
                 ev_min(&wait, s->drain_wait);
             if (s->tx_len)

@@ -30,6 +30,10 @@ with the W5100 model and exercises the card-extracted `/bin/inetd` binary:
   bulk        the same card binary relays 2000 lines (22,000 wire bytes) to a
               slow W5100 reader (100 ms ACKs); the response must be byte-exact
               and must stay open past the old 30-tick drain bound.
+  full-duplex a client pastes far more than the PTY M2S ring and the session RX
+              queue hold, to a child that never reads stdin but writes 1400 B:
+              the output must keep arriving and the session must outlive the
+              30 s no-progress bound.
 
 usage: check-a2-3525-inetd-event-sim.py --sim SIM --sp SP.BIN --image CARD
         --root ROOT [--out DIR] [--cases a,b,c] [--json FILE]
@@ -50,7 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import a2_typist as T  # noqa: E402
 
 CASES = ("concurrent", "relisten", "peer-fin", "reap", "quotas",
-         "line-ends", "bulk")
+         "line-ends", "bulk", "full-duplex")
 CYCLES_PER_S = T.CYCLES_PER_S
 TD_INITIAL = b"\xff\xfb\x03\xff\xfb\x01"
 
@@ -94,6 +98,28 @@ int main(void)
                 return 3;
         }
         return 0;
+    }
+#elif defined(WIREPROBE_DUPLEX)
+    {
+        /* RELAY-01: never read stdin.  The pause lets the client's paste
+         * fill the M2S ring and inetd's RX queue before the output starts. */
+        unsigned char line[14];
+        unsigned i, j;
+        sleep(3);
+        line[0] = '<';
+        line[4] = '>';
+        for (j = 0; j < 8u; ++j)
+            line[5u + j] = (unsigned char)('A' + j);
+        line[13] = '\n';
+        for (i = 0; i < 100u; ++i) {
+            line[1] = (unsigned char)('0' + (i / 100u) % 10u);
+            line[2] = (unsigned char)('0' + (i / 10u) % 10u);
+            line[3] = (unsigned char)('0' + i % 10u);
+            if (put(line, 14u))
+                return 3;
+        }
+        sleep(35);                      /* past INETD_NO_PROGRESS_TICKS */
+        return put((const unsigned char *)"[END]", 5u) ? 3 : 0;
     }
 #else
     {
@@ -509,6 +535,49 @@ def case_bulk(card):
     return checks, data
 
 
+def case_full_duplex(card):
+    c = card.copy("full-duplex")
+    d = card.tmp / "full-duplex"
+    d.mkdir(exist_ok=True)
+    cmdline = d / "noinetd"
+    cmdline.write_text("noinetd\n")
+    card.put(cmdline, "/boot/cmdline", disk=c)
+    conf = d / "dx.conf"
+    conf.write_text("23 tcp /bin/a2wiredx\n")
+    card.put(conf, "/root/dx.conf", disk=c)
+    helper = card.compile_probe("a2wiredx", "WIREPROBE_DUPLEX")
+    card.put(helper, "/bin/a2wiredx", mode="755", disk=c, gid=2048)
+    req = d / "req"
+    paste = (b"p" * 30 + b"\r\n") * 48         # 1536 B: ring 255 + RX 256
+    req.write_bytes(paste)
+    res = d / "res"
+    log, _ = card.simrun(
+        "full-duplex", c,
+        ["--on", "a2e0$",
+         "inetd --direct -f /root/dx.conf >/root/inetd-dx.log 2>&1 &\\r",
+         "--w5100-http", "23", str(req), str(res)],
+        200_000_000, timeout=600)
+    got = res.read_bytes() if res.exists() else b""
+    # The PTY may echo pasted 'p' lines between child bytes; the child's
+    # bytes contain no 'p', CR or LF, so strip those and compare the rest.
+    body = got[len(TD_INITIAL):].translate(None, b"p\r\n")
+    lines = b"".join(b"<%03d>ABCDEFGH" % i for i in range(100))
+    http = parse_w5http(log)
+    c0 = http.get(0, {})
+    span = c0.get("close", 0) - c0.get("connect", 0)
+    checks = [
+        ("child output arrives while the client's input is backpressured",
+         got.startswith(TD_INITIAL) and body.startswith(lines)),
+        ("session survived past 30 s and delivered the late tail",
+         body == lines + b"[END]" and span > 30 * CYCLES_PER_S),
+        ("server closed after the child exited", c0.get("close", 0) > 0),
+    ]
+    data = {"http": http, "bytes": len(got), "body_bytes": len(body),
+            "paste_bytes": len(paste),
+            "span_seconds": round(span / float(CYCLES_PER_S), 3)}
+    return checks, data
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", required=True)
@@ -538,7 +607,8 @@ def main():
     card = Card(tmp, args)
     fn = {"concurrent": case_concurrent, "relisten": case_relisten,
           "peer-fin": case_peer_fin, "reap": case_reap, "quotas": case_quotas,
-          "line-ends": case_line_ends, "bulk": case_bulk}
+          "line-ends": case_line_ends, "bulk": case_bulk,
+          "full-duplex": case_full_duplex}
     report, bad, err, total = {}, [], [], 0
     for name in cases:
         try:

@@ -183,6 +183,9 @@ static int cread_line(char *out, int cap)
     }
 }
 
+#define CHATTER_LINES 256              /* 16 KiB, far past the 512 B TX */
+#define TAIL_BYTES 32
+
 static void child_eval(const char *line)
 {
     int i;
@@ -218,6 +221,39 @@ static void child_eval(const char *line)
         ts.tv_nsec = (hold % 1000) * 1000000L;
         nanosleep(&ts, 0);
         return;
+    }
+    if (strcmp(line, "chatter") == 0) {
+        /* RELAY-01: stdin is never read; once the client's paste has
+         * backed up (A2_BRIDGE_GO appears), write output regardless. */
+        const char *sp = getenv("A2_BRIDGE_HOLD_START");
+        const char *go = getenv("A2_BRIDGE_GO");
+        char b[64];
+        int j;
+        FILE *hf;
+        /* A small stdin pipe (Linux F_SETPIPE_SZ) fills in a few relay
+         * rounds, as the guest's 255 B M2S ring does. */
+        if (fcntl(0, 1031, 4096) < 0)
+            _exit(2);
+        hf = sp && *sp ? fopen(sp, "w") : 0;
+        if (hf) {
+            fputs("held\n", hf);
+            fclose(hf);
+        }
+        while (go && *go && access(go, F_OK) != 0)
+            nanosleep(&(struct timespec){ 0, 5000000L }, 0);
+        sleep(1);                       /* the pipe and RX queue fill */
+        memset(b, 'y', sizeof b);
+        b[63] = '\n';
+        for (j = 0; j < CHATTER_LINES; ++j)
+            cwrite(1, b, (int)sizeof b);
+        sleep(2);                       /* >30 s of the scaled clock */
+        /* The input side goes away with bytes still queued: the relay's
+         * next write is EPIPE while output is still to come. */
+        close(0);
+        nanosleep(&(struct timespec){ 0, 300000000L }, 0);
+        memset(b, 'z', sizeof b);
+        cwrite(1, b, TAIL_BYTES);
+        _exit(0);
     }
     if (strcmp(line, "short") == 0) {
         /* A2-3525 child-EOF drain case: a small burst then immediate
@@ -1136,6 +1172,96 @@ static int run_backpressure(const struct inetd_service *svc)
     return fails ? 1 : 0;
 }
 
+/* RELAY-01: full duplex under input backpressure.  The child never reads
+ * the client's paste but keeps writing; the output must keep arriving and
+ * the session must outlive the 30 s (scaled) no-progress bound. */
+static int run_duplex(const struct inetd_service *svc)
+{
+    const char *start = getenv("A2_BRIDGE_HOLD_START");
+    const char *go = getenv("A2_BRIDGE_GO");
+    pid_t pid = -1;
+    int fd, i, waited = 0, alive, exited;
+    long sent = 0, got = 0, tail = 0, want = 63L * CHATTER_LINES;
+    FILE *g;
+
+    if (!start || !*start || !go || !*go) {
+        fprintf(stderr, "A2_BRIDGE_HOLD_START/GO not set\n");
+        return 2;
+    }
+    unlink(start);
+    unlink(go);
+    signal(SIGPIPE, SIG_IGN);           /* maux returns EPIPE, no signal */
+    if (bridge_fork(&fd, svc, &pid) < 0) {
+        perror("fork");
+        return 2;
+    }
+    msleep(100);
+    if (write(fd, "chatter\r\n", 9) != 9)
+        return 2;
+    for (i = 0; i < 300; ++i) {
+        if (access(start, F_OK) == 0) {
+            waited = 1;
+            break;
+        }
+        msleep(10);
+    }
+    if (waited)
+        sent = client_blast(fd, 262144L);
+    g = fopen(go, "w");
+    if (g)
+        fclose(g);
+    for (i = 0; i < 200 && got < want; ++i) {
+        struct pollfd p;
+        unsigned char b[4096];
+        ssize_t n, k;
+        p.fd = fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        if (poll(&p, 1, 10) <= 0)
+            continue;
+        n = read(fd, b, sizeof b);
+        if (n <= 0 && !(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+            break;
+        for (k = 0; k < n; ++k)
+            if ((b[k] & 0x7F) == 'y')
+                ++got;
+        i = 0;                          /* bound quiet time, not total */
+    }
+    msleep(900);
+    alive = waitpid(pid, 0, WNOHANG) == 0;
+    for (;;) {                          /* the tail, then the server's EOF */
+        struct pollfd p;
+        unsigned char b[4096];
+        ssize_t n, k;
+        p.fd = fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        if (poll(&p, 1, 5000) <= 0)
+            break;
+        n = read(fd, b, sizeof b);
+        if (n <= 0)
+            break;
+        for (k = 0; k < n; ++k)
+            if ((b[k] & 0x7F) == 'z')
+                ++tail;
+    }
+    close(fd);
+    exited = wait_exit(pid, 8000);
+    if (!exited)
+        kill_hard(pid);
+    printf("TAIL_BYTES=%ld\n", tail);
+    printf("MODE=duplex\nBLAST_BYTES=%ld\nOUTPUT_BYTES=%ld\nWANT=%ld\nBRIDGE_ALIVE=%d\nBRIDGE_EXITED=%d\n",
+           sent, got, want, alive, exited);
+    check(waited, "child entered the non-reading chatter command");
+    check(sent > 65536, "client pasted far more than child pipe and RX hold");
+    check(got == want, "all child output arrived while input was backpressured");
+    check(alive, "session survived >30 s simulated input backpressure");
+    check(tail == TAIL_BYTES,
+          "output written just before exit survived the unread input");
+    check(exited, "session torn down after the child exited");
+    return fails ? 1 : 0;
+}
+
 static void flood_term(int sig)
 {
     (void)sig;
@@ -1331,6 +1457,8 @@ int main(int argc, char **argv)
         return run_drain_stall(&cfg.svc[idx]);
     if (strcmp(expect, "backpressure") == 0)
         return run_backpressure(&cfg.svc[idx]);
+    if (strcmp(expect, "duplex") == 0)
+        return run_duplex(&cfg.svc[idx]);
     if (strcmp(expect, "fairness") == 0 || strcmp(expect, "fairness-raw") == 0)
         return run_fairness(&cfg.svc[idx], strcmp(expect, "fairness") == 0);
 #ifndef A2_1531_PRE_FIX

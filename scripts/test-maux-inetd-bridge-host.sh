@@ -73,6 +73,12 @@ rm -f "$HOLD_START"
 A2_BRIDGE_CLOCK_SCALE=60 A2_BRIDGE_HOLD_START="$HOLD_START" A2_BRIDGE_HOLD_MS=1500 \
     "$BIN" --expect backpressure --conf "$ROOT/etc/inetd.conf"
 
+echo "== A2-3525: output keeps flowing while input is backpressured =="
+rm -f "$HOLD_START" "$ROOT/build/inetd-hold-go"
+A2_BRIDGE_CLOCK_SCALE=60 A2_BRIDGE_HOLD_START="$HOLD_START" \
+    A2_BRIDGE_GO="$ROOT/build/inetd-hold-go" \
+    timeout 60 "$BIN" --expect duplex --conf "$ROOT/etc/inetd.conf"
+
 echo "== A2-3525: timerless single-session VBL-bounded poll =="
 rm -f "$MARKER"
 A2_BRIDGE_MARKER="$MARKER" A2_BRIDGE_TIMERLESS=1 \
