@@ -231,7 +231,7 @@ def _(g):
         eq("status", st, 0); eq("stdout", out, b"data\x8d")
 
 # ---------------- uname ----------------
-UNAME_USAGE = hib("usage: uname [-snrvma]")  # shipped: no trailing CR
+UNAME_USAGE = hib("usage: uname [-snrvma]") + b"\x8d"  # native trailing CR (A2-3554)
 
 def uname_node(hostname):
     if hostname is None: return hib("apple2e")

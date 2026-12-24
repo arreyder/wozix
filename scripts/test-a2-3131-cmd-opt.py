@@ -31,10 +31,10 @@ Coverage:
     cred branches, SYS_CRED failure handling pinned as known-defect XFAIL
     (gh#45), stdin ignored and stdout pipe parity.
   * uname: -s/-n/-r/-v/-m/-a clusters, duplicates, fixed field order, '--'
-    consumed, '-- -s'/'-'/operands/unknown flags usage rc2; usage stderr
-    accepts the contract trailing CR or the shipped missing-CR form, with the
-    missing CR pinned as known-defect XFAIL (gh#43); /etc/hostname nodename
-    token rules (frozen card fixture low-bit a2e0, LF/CR/CRLF/Apple II $8D/$8A,
+    consumed, '-- -s'/'-'/operands/unknown flags usage rc2 with the contract
+    trailing CR ($8D) on tty and pipe-buffered stderr (A2-3554/gh#43);
+    /etc/hostname nodename token rules (frozen card fixture low-bit a2e0,
+    LF/CR/CRLF/Apple II $8D/$8A,
     high-bit space/tab quirks, 63/64 and 127-byte read cap, missing/empty/
     directory/open/read errors, punctuation/dash/NUL tokens); /etc/wozix-
     release version stamp (frozen card fixture 1.0+g7aa9836e+1903, LF/CR/CRLF/$8D/
@@ -57,11 +57,10 @@ build/tools/a2minix and their size and sha256 are printed as provenance only
 built outputs exist the suite verifies the extracted bytes equal those
 outputs; the behavior cases decide pass/fail.  uname is the patched maux
 assembly build; whoami/id/hostname are the LLVM-MOS builds.
-Known defects are pinned as named XFAIL cases: uname usage missing trailing CR
-(gh#43), CRLF /etc/group dropping supplementary membership (gh#44), and failed
-SYS_CRED calls reporting uid/gid 0 or bogus partial ids (gh#45); fixing one
-yields XPASS so the pin must be removed, and --strict fails while any known
-defect remains.
+Known defects are pinned as named XFAIL cases: CRLF /etc/group dropping
+supplementary membership (gh#44), and failed SYS_CRED calls reporting uid/gid
+0 or bogus partial ids (gh#45); fixing one yields XPASS so the pin must be
+removed, and --strict fails while any known defect remains.
 A fresh card-less --host-only checkout runs only tracked structural/wiring
 checks and reports SKIP (not PASS) for the unrun shipped-binary stage; an
 explicitly missing --card/bin-dir is a setup failure (rc 2), never a pass.
@@ -156,12 +155,11 @@ HOSTNAME_USAGE = text_encode(b"usage: hostname [name]\n")
 HOSTNAME_INVALID = text_encode(
     b"hostname: invalid name (RFC 1123 label, 1..63 bytes of [A-Za-z0-9-],\n"
     b"           not starting or ending with '-')\n")
-# Contract: usage diagnostics end with the house trailing CR (text_encode
-# maps "\n" to high-bit CR).  Known defect gh#43: the shipped patched
-# uname.s USAGE string has no CR before UTCFMT (which starts with a 0 byte),
-# so PUTS emits the text with no trailing CR; pinned by the named XFAIL case.
+# Contract (A2-3554/gh#43): usage diagnostics end with the house trailing CR
+# (text_encode maps "\n" to high-bit CR).  uname.s USAGE now carries its own
+# dfb $8D,0 terminator before UTCFMT's leading zero, so the shipped binary
+# emits this exact byte string on every usage error.
 UNAME_USAGE_CONTRACT = text_encode(b"usage: uname [-snrvma]\n")
-UNAME_USAGE_KNOWN_DEFECT = hb("usage: uname [-snrvma]")
 
 ERRNO_TEXT = {
     0x27: "Input/output error",
@@ -1761,9 +1759,9 @@ def hostname_read_edges_and_line_endings(g: Guest) -> None:
 # ---------------------------------------------------------------------------
 @case("uname_option_parsing_and_usage", "uname")
 def uname_option_parsing_and_usage(g: Guest) -> None:
-    # Usage trailing CR is known defect gh#43, pinned in the named XFAIL
-    # xfail_uname_usage_missing_trailing_cr below; this case checks valid
-    # options and accepts either usage form on the error paths.
+    # A2-3554/gh#43: the usage diagnostic now ends with exactly one native
+    # high-bit CR ($8D) in the contract position, over both tty-like and
+    # pipe-buffered stderr, with exit 2 and no stdout.
     # default / single options / fixed field order / clusters / duplicates
     check_uname(g, [], literal=hi("Wozix"))
     check_uname(g, ["-s"], literal=hi("Wozix"))
@@ -1818,13 +1816,23 @@ def uname_option_parsing_and_usage(g: Guest) -> None:
         eq("uname bad actual rc %r" % (args,), res.rc, 2)
         eq("uname bad actual out %r" % (args,), res.out, b"")
         eq("uname bad actual events %r" % (args,), res.events, [])
-        if res.err not in (UNAME_USAGE_CONTRACT,
-                           UNAME_USAGE_KNOWN_DEFECT):
-            raise Failure(
-                "uname bad actual err %r mismatch\n"
-                "  got  %r\n  want %r or %r" %
-                (args, res.err, UNAME_USAGE_CONTRACT,
-                 UNAME_USAGE_KNOWN_DEFECT))
+        eq("uname bad actual err %r" % (args,), res.err,
+           UNAME_USAGE_CONTRACT)
+    # A2-3554: exact usage bytes on tty and pipe-buffered stderr; exit 2,
+    # one stderr write, no stdout and no file reads.
+    for args in (["-h"], ["--help"], ["-x"], ["foo"], ["-s", "foo"]):
+        for fdstat in (None, "2:2"):
+            opts = ["--fdstat", fdstat] if fdstat else []
+            res = g.run("uname", args,
+                        files={"HOSTNAME": CARD_HOSTNAME,
+                               "WOZIX-RELEASE": CARD_RELEASE},
+                        opts=opts, log_io=True)
+            eq("uname usage rc %r %s" % (args, fdstat), res.rc, 2)
+            eq("uname usage out %r %s" % (args, fdstat), res.out, b"")
+            eq("uname usage err %r %s" % (args, fdstat), res.err,
+               UNAME_USAGE_CONTRACT)
+            eq("uname usage events %r %s" % (args, fdstat), res.events,
+               ["write fd=2 req=%d" % len(UNAME_USAGE_CONTRACT)])
     # options are only read when needed: -s/-r/-m do not touch files
     res = g.run("uname", ["-s"], files={}, opts=[], log_io=True)
     eq("uname -s no files out", res.out, hi("Wozix"))
@@ -2127,21 +2135,8 @@ def stdin_pipe_all_four_tools(g: Guest) -> None:
 
 
 # ---------------------------------------------------------------------------
-# named known-defect XFAIL pins (gh#43, gh#44, gh#45)
+# named known-defect XFAIL pins (gh#44, gh#45)
 # ---------------------------------------------------------------------------
-@xfail("xfail_uname_usage_missing_trailing_cr", "uname", "gh#43",
-       "shipped uname usage text lacks the contract trailing CR")
-def xfail_uname_usage_missing_trailing_cr(g: Guest) -> None:
-    res = g.run("uname", ["-h"],
-                files={"HOSTNAME": CARD_HOSTNAME,
-                       "WOZIX-RELEASE": CARD_RELEASE})
-    actual = (res.rc, res.out, res.err, res.events)
-    known = (2, b"", UNAME_USAGE_KNOWN_DEFECT, [])
-    contract = (2, b"", UNAME_USAGE_CONTRACT, [])
-    defect_probe("uname -h usage", actual, known,
-                 lambda a: a == contract)
-
-
 @xfail("xfail_id_crlf_group_membership", "id", "gh#44",
        "CRLF /etc/group silently drops supplementary membership")
 def xfail_id_crlf_group_membership(g: Guest) -> None:
@@ -2275,6 +2270,7 @@ def cardless_check() -> int:
         "third_party/patches/maux/0031-A2-1335-uname-release-stamp.patch",
         "third_party/patches/maux/0032-A2-1379-uname-wozix-sysname.patch",
         "third_party/patches/maux/0035-A2-1805-uname-nodename-hostname.patch",
+        "third_party/patches/maux/0046-A2-3554-uname-usage-trailing-cr.patch",
     ]
     for rel in tracked:
         ck((ROOT / rel).is_file(), "tracked source %s" % rel)
@@ -2283,7 +2279,7 @@ def cardless_check() -> int:
                    "def verify_binaries", "same-checkout build",
                    "cardless_check", "WHOAMI_USAGE", "ID_USAGE",
                    "HOSTNAME_USAGE", "HOSTNAME_INVALID",
-                   "UNAME_USAGE_CONTRACT", "UNAME_USAGE_KNOWN_DEFECT",
+                   "UNAME_USAGE_CONTRACT",
                    "CARD_UNAME_A", "hostname_write_model",
                    "uname_version_stamp_rules", "stdin_pipe_all_four_tools",
                    "XFAIL_CASES", "defect_probe"):
