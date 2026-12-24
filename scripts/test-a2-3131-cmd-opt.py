@@ -18,8 +18,9 @@ Coverage:
     root/bin/apple, LF/CRLF/CR/Apple II $8D, comments/blank/malformed,
     duplicate uid first wins, 23-char name truncation, 2047-byte slurp cap,
     missing/empty/directory/open error/read error), numeric uid fallback,
-    nominal/second-pair cred behavior, SYS_CRED failure handling pinned as a
-    known-defect XFAIL (gh#45), stdin ignored and stdout pipe parity.
+    fail-closed SYS_CRED handling (gh#45: one uid pair; a failed read exits
+    1 with a credential diagnostic, never root/partial id), stdin ignored
+    and stdout pipe parity.
   * id: cli_help -h/--help rc0 vs usage rc2 (unknown options, --bogus,
     clusters, extra operands), '--', '-' and unknown-user rc1 diagnostics;
     default uid/euid/gid/egid/groups formatting and all -u/-g/-G/-n
@@ -28,9 +29,10 @@ Coverage:
     record, trailing spaces/tabs before LF/CRLF/EOF (gh#44 CRLF group
     supplementary membership fixed), missing EOF newline, comments,
     malformed/short/overlong ids, duplicate uid/name/gid,
-    2047/1023 slurp caps, 16-group cap/dedup, group-name fallback, nominal
-    cred branches, SYS_CRED failure handling pinned as known-defect XFAIL
-    (gh#45), stdin ignored and stdout pipe parity.
+    2047/1023 slurp caps, 16-group cap/dedup, group-name fallback, fail-closed
+    SYS_CRED handling (gh#45: one uid+gid read; a failed read exits 1 with a
+    credential diagnostic, never uid/gid 0 or partial id), stdin ignored and
+    stdout pipe parity.
   * uname: -s/-n/-r/-v/-m/-a clusters, duplicates, fixed field order, '--'
     consumed, '-- -s'/'-'/operands/unknown flags usage rc2 with the contract
     trailing CR ($8D) on tty and pipe-buffered stderr (A2-3554/gh#43);
@@ -58,12 +60,12 @@ build/tools/a2minix and their size and sha256 are printed as provenance only
 built outputs exist the suite verifies the extracted bytes equal those
 outputs; the behavior cases decide pass/fail.  uname is the patched maux
 assembly build; whoami/id/hostname are the LLVM-MOS builds.
-Known defects are pinned as named XFAIL cases: failed SYS_CRED calls
-reporting uid/gid 0 or bogus partial ids (gh#45); fixing one yields XPASS so
-the pin must be removed, and --strict fails while any known defect remains.
-gh#43 (uname usage missing trailing CR) was fixed in A2-3554 and gh#44
-(CRLF /etc/group dropping supplementary membership) was fixed in A2-3555; both
-are now ordinary coverage.
+Known defects are pinned as named XFAIL cases; fixing one yields XPASS so the
+pin must be removed, and --strict fails while any known defect remains.
+gh#43 (uname usage missing trailing CR) was fixed in A2-3554, gh#44 (CRLF
+/etc/group dropping supplementary membership) was fixed in A2-3555, and gh#45
+(failed SYS_CRED reads reporting root/partial ids) was fixed in A2-3519; all
+three are now ordinary fail-closed/behavioral coverage and no XFAIL pins remain.
 A fresh card-less --host-only checkout runs only tracked structural/wiring
 checks and reports SKIP (not PASS) for the unrun shipped-binary stage; an
 explicitly missing --card/bin-dir is a setup failure (rc 2), never a pass.
@@ -207,12 +209,12 @@ class CredSim:
         self.calls: Dict[int, int] = {}
         self.events: List[str] = []
 
-    def call(self, op: int) -> int:
+    def call(self, op: int) -> Optional[int]:
         n = self.calls.get(op, 0) + 1
         self.calls[op] = n
         if op in self.fail_ops or (op, n) in self.fail_calls:
             self.events.append("cred op=%d a=0 b=0 result=0xE2" % op)
-            return 0
+            return None
         if op == 0:
             val = self.uid & 0xFF
         elif op == 1:
@@ -224,13 +226,24 @@ class CredSim:
         self.events.append("cred op=%d a=0 b=0 result=ok val=%d" % (op, val))
         return val
 
-    def get_uid(self) -> int:
-        lo = self.call(0)
-        hi = self.call(1)
-        return lo | (hi << 8)
-
-    def get_gid(self) -> int:
-        return self.call(2)
+    def get_cred(self, *, need_uid: bool = True,
+                 need_gid: bool = True) -> Optional[Tuple[int, int]]:
+        """Model maux_getcred(): stop at first failed op, write nothing."""
+        uid = gid = 0
+        if need_uid:
+            lo = self.call(0)
+            if lo is None:
+                return None
+            hi = self.call(1)
+            if hi is None:
+                return None
+            uid = lo | (hi << 8)
+        if need_gid:
+            g = self.call(2)
+            if g is None:
+                return None
+            gid = g
+        return uid, gid
 
 
 # ---------------------------------------------------------------------------
@@ -380,12 +393,14 @@ def whoami_model(args: Sequence, uid: int = 0, gid: int = 0,
     if i < len(eff):
         return 2, b"", WHOAMI_USAGE, []
     cs = CredSim(uid, gid, fail_ops, fail_calls)
-    euid = cs.get_uid()
+    cred = cs.get_cred(need_uid=True, need_gid=False)
+    if cred is None:
+        return 1, b"", text_encode(b"whoami: cannot read credentials\n"), cs.events
+    euid = cred[0]
     pw = pwd_find_uid(passwd, euid) if passwd is not None else None
     if pw is not None:
         return 0, text_encode(pw[0] + b"\n"), b"", cs.events
-    euid2 = cs.get_uid()
-    return 0, text_encode(str(euid2).encode() + b"\n"), b"", cs.events
+    return 0, text_encode(str(euid).encode() + b"\n"), b"", cs.events
 
 
 def cli_help_scan(args: Sequence) -> bool:
@@ -475,12 +490,13 @@ def id_model(args: Sequence, uid: int = 0, gid: int = 0,
         t_name = pw[0]
         have_name = True
     else:
-        t_uid = cs.get_uid()
-        t_euid = cs.get_uid()
-        t_gid = cs.get_gid()
-        t_egid = cs.get_gid()
+        cred = cs.get_cred(need_uid=True, need_gid=True)
         events = cs.events
-        pw = pwd_find_uid(passwd, t_euid)
+        if cred is None:
+            return 1, b"", text_encode(b"id: cannot read credentials\n"), events
+        t_uid = t_euid = cred[0]
+        t_gid = t_egid = cred[1]
+        pw = pwd_find_uid(passwd, t_uid)
         if pw is not None:
             t_name = pw[0]
             have_name = True
@@ -1149,7 +1165,7 @@ def whoami_lookup_card_and_fallbacks(g: Guest) -> None:
     check_whoami(g, [], uid=1000, gid=100, literal=hi("apple"))
     for uid in (42, 255, 256, 768, 65534, 65535):
         check_whoami(g, [], uid=uid, literal=hi(str(uid)))
-    # effective uid ignores gid; numeric fallback uses the second getuid pair
+    # effective uid ignores gid; one uid pair serves both lookup and numeric fallback
     want = whoami_model([], 1000, 100, CARD_PASSWD)
     eq("whoami event sequence", want[3], [
         "cred op=0 a=0 b=0 result=ok val=232",
@@ -1157,8 +1173,6 @@ def whoami_lookup_card_and_fallbacks(g: Guest) -> None:
     ])
     want_missing = whoami_model([], 1000, 100, None)
     eq("whoami numeric events", want_missing[3], [
-        "cred op=0 a=0 b=0 result=ok val=232",
-        "cred op=1 a=0 b=0 result=ok val=3",
         "cred op=0 a=0 b=0 result=ok val=232",
         "cred op=1 a=0 b=0 result=ok val=3",
     ])
@@ -1233,14 +1247,12 @@ def whoami_passwd_parser_edges(g: Guest) -> None:
 
 @case("whoami_cred_failures_stdin_pipe", "whoami")
 def whoami_cred_failures_stdin_pipe(g: Guest) -> None:
-    # Triggered SYS_CRED failures are pinned in the named known-defect XFAIL
-    # xfail_whoami_cred_failure_zero_ids below (gh#45).  Unused-op and
-    # non-triggered call-schedule edges remain ordinary coverage.
+    # One uid pair only (ops 0/1); op 2 and any second-call failure are
+    # unused.  Triggered failure coverage is fail-closed below.
     check_whoami(g, [], uid=1000, fail_ops=[2], literal=hi("apple"))
     check_whoami(g, [], uid=1000, fail_calls=[(1, 2)], literal=hi("apple"))
-    # events prove the named path stops after the first pair
     want = whoami_model([], 1000, 100, CARD_PASSWD, fail_calls=[(1, 2)])
-    eq("stop after found", len(want[3]), 2)
+    eq("single uid pair", len(want[3]), 2)
     # stdin with LF/CR/CRLF is ignored; pipe stdout gives identical bytes
     for stdin in (b"root\n", b"root\r", b"root\r\n", b"\x00\xffjunk"):
         opts = cred_opts(1000, 100) + ["--fdstat", "1:2"]
@@ -1582,10 +1594,8 @@ def id_passwd_group_parser_edges(g: Guest) -> None:
 
 @case("id_cred_failures_stdin_pipe", "id")
 def id_cred_failures_stdin_pipe(g: Guest) -> None:
-    # Triggered SYS_CRED failure outputs (including gid/egid 0(root) and
-    # uid=0(root)) are pinned in the named known-defect XFAIL
-    # xfail_id_cred_failure_zero_ids below (gh#45).
-    # named users ignore cred failures entirely
+    # Triggered self SYS_CRED failures are fail-closed coverage below
+    # (gh#45): named users ignore cred failures entirely.
     for args in (["apple"], ["-Gn", "apple"], ["root"]):
         res = check_id(g, args, fail_ops=[0, 1, 2],
                        fail_calls=[(0, 1), (1, 1), (2, 1)])
@@ -2183,78 +2193,82 @@ def stdin_pipe_all_four_tools(g: Guest) -> None:
 
 
 # ---------------------------------------------------------------------------
-# named known-defect XFAIL pins (gh#45)
+# fail-closed SYS_CRED failure coverage (gh#45)
 # ---------------------------------------------------------------------------
-@xfail("xfail_whoami_cred_failure_zero_ids", "whoami", "gh#45",
-       "failed SYS_CRED calls give zero/partial uid bytes (root/768/232)")
-def xfail_whoami_cred_failure_zero_ids(g: Guest) -> None:
+@case("whoami_cred_failure_fail_closed", "whoami")
+def whoami_cred_failure_fail_closed(g: Guest) -> None:
+    fail = text_encode(b"whoami: cannot read credentials\n")
     probes = [
-        ("uid0_op0_fail", {}, dict(uid=0, fail_ops=[0]), hi("root")),
-        ("uid1000_op0_fail", {}, dict(uid=1000, fail_ops=[0]), hi("768")),
-        ("uid1000_op1_fail", {}, dict(uid=1000, fail_ops=[1]), hi("232")),
-        ("uid1000_op0_op1_fail", {}, dict(uid=1000, fail_ops=[0, 1]),
-         hi("root")),
-        ("passwd_none_op1_call2_fail", {"passwd": None},
-         dict(uid=1000, fail_calls=[(1, 2)]), hi("232")),
-        ("passwd_none_op0_call2_fail", {"passwd": None},
-         dict(uid=1000, fail_calls=[(0, 2)]), hi("768")),
-        ("op0_call1_fail_lookup768",
-         {"passwd": b"e:x:768:100::/:/bin/sh\n"},
-         dict(uid=1000, fail_calls=[(0, 1)]), hi("e")),
-        ("op1_call1_fail_lookup232",
-         {"passwd": b"x:x:232:100::/:/bin/sh\n"},
-         dict(uid=1000, fail_calls=[(1, 1)]), hi("x")),
+        ("op0_fail", dict(uid=1000, gid=100, fail_ops=[0]),
+         ["cred op=0 a=0 b=0 result=0xE2"]),
+        ("op1_fail", dict(uid=1000, gid=100, fail_ops=[1]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=0xE2"]),
+        ("op0_call1_fail", dict(uid=0, gid=0, fail_calls=[(0, 1)]),
+         ["cred op=0 a=0 b=0 result=0xE2"]),
+        ("op1_call1_fail", dict(uid=1000, gid=100, fail_calls=[(1, 1)]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=0xE2"]),
+        ("op2_unused", dict(uid=1000, gid=100, fail_ops=[2]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=ok val=3"]),
+        ("second_call_unused",
+         dict(uid=1000, gid=100, fail_calls=[(1, 2)]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=ok val=3"]),
     ]
-    for label, filekw, credkw, known_out in probes:
-        passwd = filekw.get("passwd", CARD_PASSWD)
-        files = {"PASSWD": passwd} if passwd is not None else {}
-        opts = cred_opts(**credkw)
-        res = g.run("whoami", [], files=files, opts=opts)
-        actual = (res.rc, res.out, res.err)
-        known = (0, known_out, b"")
-        defect_probe("whoami %s" % label, actual, known,
-                     lambda a: True)
+    for label, credkw, events in probes:
+        res = check_whoami(g, [], **credkw)
+        eq("whoami %s events" % label, res.events, events)
+        if "unused" in label:
+            eq("whoami %s rc" % label, res.rc, 0)
+            eq("whoami %s out" % label, res.out, hi("apple"))
+            eq("whoami %s err" % label, res.err, b"")
+        else:
+            eq("whoami %s rc" % label, res.rc, 1)
+            eq("whoami %s out" % label, res.out, b"")
+            eq("whoami %s err" % label, res.err, fail)
 
 
-@xfail("xfail_id_cred_failure_zero_ids", "id", "gh#45",
-       "failed SYS_CRED calls report gid/egid 0(root) or zero/partial ids")
-def xfail_id_cred_failure_zero_ids(g: Guest) -> None:
+@case("id_cred_failure_fail_closed", "id")
+def id_cred_failure_fail_closed(g: Guest) -> None:
+    fail = text_encode(b"id: cannot read credentials\n")
     probes = [
-        ("call_euid_hi_fail", [], dict(fail_calls=[(1, 2)]),
-         hi("uid=1000(apple) euid=232(232) gid=100(users) "
-            "groups=100(users)")),
-        ("call_euid_hi_fail_-u", ["-u"], dict(fail_calls=[(1, 2)]),
-         hi("232")),
-        ("call_euid_hi_fail_-un", ["-un"], dict(fail_calls=[(1, 2)]),
-         hi("232")),
-        ("call_euid_hi_fail_-n", ["-n"], dict(fail_calls=[(1, 2)]),
-         hi("232")),
-        ("call_euid_hi_fail_-gn", ["-gn"], dict(fail_calls=[(1, 2)]),
-         hi("users")),
-        ("op2_static_fail_root_gid", [], dict(fail_ops=[2]),
-         hi("uid=1000(apple) gid=0(root) "
-            "groups=0(root),10(wheel),100(users)")),
-        ("op1_static_fail", [], dict(fail_ops=[1]),
-         hi("uid=232(232) gid=100(users) groups=100(users)")),
-        ("op0_op1_static_fail_root_uid", [], dict(fail_ops=[0, 1]),
-         hi("uid=0(root) gid=100(users) groups=100(users)")),
-        ("op0_op1_call1_fail_root_uid", [],
-         dict(fail_calls=[(0, 1), (1, 1)]),
-         hi("uid=0(root) euid=1000(apple) gid=100(users) "
-            "groups=100(users),10(wheel)")),
-        ("op2_call2_fail_root_egid", [], dict(fail_calls=[(2, 2)]),
-         hi("uid=1000(apple) gid=100(users) egid=0(root) "
-            "groups=0(root),10(wheel),100(users)")),
+        ("op0_fail", dict(uid=1000, gid=100, fail_ops=[0]),
+         ["cred op=0 a=0 b=0 result=0xE2"]),
+        ("op1_fail", dict(uid=1000, gid=100, fail_ops=[1]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=0xE2"]),
+        ("op2_fail", dict(uid=1000, gid=100, fail_ops=[2]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=ok val=3",
+          "cred op=2 a=0 b=0 result=0xE2"]),
+        ("op0_call1_fail", dict(uid=0, gid=0, fail_calls=[(0, 1)]),
+         ["cred op=0 a=0 b=0 result=0xE2"]),
+        ("op1_call1_fail", dict(uid=1000, gid=100, fail_calls=[(1, 1)]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=0xE2"]),
+        ("op2_call1_fail", dict(uid=1000, gid=100, fail_calls=[(2, 1)]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=ok val=3",
+          "cred op=2 a=0 b=0 result=0xE2"]),
+        ("second_call_unused",
+         dict(uid=1000, gid=100, fail_calls=[(1, 2)]),
+         ["cred op=0 a=0 b=0 result=ok val=232",
+          "cred op=1 a=0 b=0 result=ok val=3",
+          "cred op=2 a=0 b=0 result=ok val=100"]),
     ]
-    for label, args, credkw, known_out in probes:
-        opts = cred_opts(1000, 100, **credkw)
-        res = g.run("id", args,
-                    files={"PASSWD": CARD_PASSWD, "GROUP": CARD_GROUP},
-                    opts=opts)
-        actual = (res.rc, res.out, res.err)
-        known = (0, known_out, b"")
-        defect_probe("id %s" % label, actual, known,
-                     lambda a: True)
+    for label, credkw, events in probes:
+        res = check_id(g, [], **credkw)
+        eq("id %s events" % label, res.events, events)
+        if "unused" in label:
+            eq("id %s rc" % label, res.rc, 0)
+            eq("id %s out" % label, res.out, CARD_ID_APPLE)
+            eq("id %s err" % label, res.err, b"")
+        else:
+            eq("id %s rc" % label, res.rc, 1)
+            eq("id %s out" % label, res.out, b"")
+            eq("id %s err" % label, res.err, fail)
 
 
 # ---------------------------------------------------------------------------
