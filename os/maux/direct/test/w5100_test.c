@@ -700,6 +700,49 @@ static void sk_listener_tests(void) {
     ram[0xE0FA]=0;
     check(callx(hook,4,(uint8_t)l1),"sk_listener: close auto-arm listener 1");
     check(callx(hook,4,(uint8_t)l0),"sk_listener: close auto-arm listener 0");
+
+    /* A2-3580: mode-0 ACCEPT with every socket held leaves the listener at
+     * ls_sock=$FF. Once a socket is free, STAT and ACCEPT must both re-arm it
+     * (and until then must not treat $FF as a socket number). */
+    for (int via_accept=0; via_accept<2; via_accept++) {
+        int held[3];
+        reset_chip();
+        memset(ram+0xE0E0,0,14);
+        check(call(g_init,0,false),"sk_rearm: init");
+        /* $FF used as a socket number addresses register page $03, which is
+         * reserved on the chip: nothing says it reads as a closed socket. */
+        chip[0x303]=0x17;                             /* reads as ESTABLISHED */
+        hook=(uint16_t)(ram[0xE0FE]|ram[0xE0FF]<<8);
+        ram[0xE0E5]=0x1F; ram[0xE0E6]=0x93; ram[0xE0ED]=1;
+        check(callx(hook,5,0),"sk_rearm: create mode-0 listener");
+        l0=vrEmu6502GetAcc(cpu);
+        check(chip[0x403]==0x14,"sk_rearm: listener armed on socket 0");
+        ram[0xE0E5]=ram[0xE0E6]=0;                    /* clients: ephemeral port */
+        memcpy(ram+0xE0E7,"\x0a\x2a\x00\x01\x00\x50",6); /* peer 10.42.0.1:80 */
+        for (int i=0;i<3;i++) {
+            check(callx(hook,1,0),"sk_rearm: hold another socket");
+            held[i]=vrEmu6502GetAcc(cpu);
+        }
+        check(chip[0x503] && chip[0x603] && chip[0x703],"sk_rearm: all four sockets held");
+        chip[0x403]=0x17; chip[0x402]=0x01;          /* ESTABLISHED + CONN IRQ */
+        check(callx(hook,6,(uint8_t)l0),"sk_rearm: accept with no spare socket");
+        check(vrEmu6502GetAcc(cpu)==0,"sk_rearm: accept returns socket 0");
+        check(callx(hook,0,(uint8_t)l0) && vrEmu6502GetAcc(cpu)==0,
+              "sk_rearm: STAT with no spare socket is idle");
+        check(!callx(hook,6,(uint8_t)l0),"sk_rearm: ACCEPT with no spare socket waits");
+        check(chip[0x403]==0x17,"sk_rearm: accepted connection untouched while deaf");
+        check(callx(hook,4,(uint8_t)held[1]),"sk_rearm: free socket 2");
+        check(chip[0x603]==0,"sk_rearm: socket 2 closed");
+        if (via_accept) check(!callx(hook,6,(uint8_t)l0),"sk_rearm: ACCEPT re-arms, nothing pending");
+        else check(callx(hook,0,(uint8_t)l0),"sk_rearm: STAT re-arms");
+        checkf(chip[0x603]==0x14,"sk_rearm: %s puts the listener on the freed socket (SR=%02x)",
+               via_accept ? "ACCEPT" : "STAT", chip[0x603]);
+        check(chip[0x403]==0x17,"sk_rearm: accepted connection untouched by re-arm");
+        check(callx(hook,4,0),"sk_rearm: close accepted socket 0");
+        check(callx(hook,4,(uint8_t)held[0]),"sk_rearm: close held socket 1");
+        check(callx(hook,4,(uint8_t)held[2]),"sk_rearm: close held socket 3");
+        check(callx(hook,4,(uint8_t)l0),"sk_rearm: close listener");
+    }
 }
 
 int main(int argc, char **argv) {

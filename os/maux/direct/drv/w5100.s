@@ -1090,7 +1090,7 @@ ls_pending:
         lda ls_sock,x
         cmp #$FE
         beq @no                ; explicitly disarmed: stay deaf
-        bmi @arm
+        bcs @arm                ; only $FF: sockets 0-3 are below $FE (C clear)
         sta sk_n
         tax
         jsr sk_page
