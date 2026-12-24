@@ -120,4 +120,4 @@ deaf until a later STAT or ACCEPT finds a socket that is closed, or whose data
 has all been acknowledged. A handshake that fails puts the socket back to
 listening. A2-3525 adds explicit arm/disarm and no-auto-arm via `SK_MODE`;
 an arm request while a socket is already armed is idempotent and frees
-nothing. `w5100.drv` is 3,582 B and ends near `$EEFE`.
+nothing. `w5100.drv` is 3,582 B and ends near `$EFFE`.

@@ -28,8 +28,8 @@ selects a bank.
 remainder is the expansion reserve.** A2-1077 audited it (Phase-0 GO)
 as the reserve for **≈2,387 B** of cold flat code, with 15-byte flat
 stubs keeping the current symbol addresses. A2-1085/A2-1090 then spent
-**2,272 B** of it on the island (the A2K1 `lcb1:` record and the
-`B1_CALL` byte gate are landed, not future work): **1,824 B remain
+**2,270 B** of it on the island (the A2K1 `lcb1:` record and the
+`B1_CALL` byte gate are landed, not future work): **1,826 B remain
 free** as measured by `check-banked-kernel-abi.py`. The
 audit summary is in the
 [optimization playbook](maux-optimization-playbook.md).
@@ -101,7 +101,7 @@ of both the limit and the caller's stack and IRQ paths.
 | LSEG, main low RAM | $1300 | $1A84 | $1B00 | 124 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
 | KSEG, LC Bank 2 (`kdevblk.s`, `kstmask.s`, `ksockctl.s`) | $D400 | $DF9D | $E000 | 99 |
-| Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D8E0 | $E000 | 1,824 |
+| Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D8DE | $E000 | 1,826 |
 | __init, transient main | $A800 | $B3E2 | $B400 | 29 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |
 
