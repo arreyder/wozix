@@ -8,7 +8,7 @@ engine lives in the card's existing clk_logic domain, 54 MHz on the
 A2N20v2 (A2-1862), so the default budget is 54 MHz.
 
 SKIP policy: no timing tool is installed on this host
-(nextpnr-himbaechel/nextpnr-gowin absent; `yosys sta` errors without a
+(nextpnr-himbaechel-gowin absent; `yosys sta` errors without a
 liberty file), so the gate prints an explicit SKIP with the reason and
 exits 0 when the report has no Fmax line.  Only a report that really
 carries an Fmax below the budget fails.

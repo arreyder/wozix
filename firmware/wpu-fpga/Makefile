@@ -584,14 +584,17 @@ synth-gowin:
 	      echo "synth-gowin: yosys failed (see build/a2fpga_proactive_gowin.log)"; exit 1; }; \
 	  python3 test/check-gowin-fit.py build/a2fpga_proactive_gowin.log; \
 	else echo "synth-gowin: yosys not installed -- SYNTH-prep SKIPPED"; fi
-	@if command -v nextpnr-himbaechel >/dev/null 2>&1; then \
-	  yosys -Q -p "read_verilog $(PRO_RTL); synth_gowin -top a2fpga_proactive -json build/a2fpga_proactive_gowin.json" >/dev/null 2>&1 && \
-	  nextpnr-himbaechel --device GW2AR-LV18QN88C8/I7 \
-	    --json build/a2fpga_proactive_gowin.json --freq 54 \
-	    --timing-allow-fail > build/a2fpga_proactive_timing.log 2>&1; \
+	@echo "synth-gowin timing: NON-DEPLOYABLE-PROBE (standalone LFSR probe proactive_pnr_top; not full-card a2fpga_core timing; never flash)"
+	@if [ -n "$(NEXTPNR)" ]; then \
+	  mkdir -p build/synth && \
+	  yosys -Q -p "read_verilog $(PRO_RTL) rtl/proactive_pnr_top.v; hierarchy -top proactive_pnr_top; synth_gowin -family gw2a -top proactive_pnr_top -json build/synth/proactive_pnr_top.json" >/dev/null 2>&1 && \
+	  $(NEXTPNR) --device GW2A-LV18QN88C8/I7 --vopt family=GW2A-18C --vopt cst=rtl/proactive_pnr_top.cst \
+	    --json build/synth/proactive_pnr_top.json --freq 54 \
+	    --timing-allow-fail --seed 1 --report build/synth/proactive_pnr-report.json \
+	    > build/a2fpga_proactive_timing.log 2>&1; \
 	  python3 test/check-gowin-timing.py build/a2fpga_proactive_timing.log; \
-	else python3 test/check-gowin-timing.py --skip "nextpnr-himbaechel/nextpnr-gowin absent; yosys sta needs a liberty file"; fi
-	@if command -v nextpnr-himbaechel >/dev/null 2>&1; then \
+	else python3 test/check-gowin-timing.py --skip "nextpnr-himbaechel-gowin absent; yosys sta needs a liberty file"; fi
+	@if [ -n "$(NEXTPNR)" ]; then \
 	  grep -E "Max frequency" build/a2fpga_proactive_timing.log | head -5; \
 	else echo "timing-gowin: no place-and-route timing tool installed -- Fmax SKIPPED (SYNTH-prep only)"; fi
 

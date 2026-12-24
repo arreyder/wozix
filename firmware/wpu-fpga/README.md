@@ -17,10 +17,15 @@ iverilog, replays a held-out bus trace to record streaming throughput
 verilator, runs the Yosys generic synthesis stat, compiles both SDK
 sources with the pinned LLVM-MOS and executes the SDK guest image in the
 vrEmu6502 harness.  `make synth-gowin` maps the
-proactive RTL to Gowin GW2AR-18 primitives (**SYNTH-prep** only, no place
-and route) and runs the min-Fmax gate (`check-gowin-timing.py`; SKIP with
-the explicit reason when no nextpnr/Gowin timing tool is installed —
-`yosys sta` needs a liberty file).  A2N20v2 classic free budget (A2-1862): 12,176 LUT / 11,523
+proactive RTL to Gowin GW2AR-18 primitives (**SYNTH-prep**) and, when
+`nextpnr-himbaechel-gowin` is installed, place-and-routes the
+`proactive_pnr_top` LFSR probe wrapper (A2-3561;
+**NON-DEPLOYABLE-PROBE**, never flash) through the min-Fmax gate
+(`check-gowin-timing.py`, budget 54 MHz, seed 1; SKIP with the explicit
+reason when no nextpnr/Gowin timing tool is installed — `yosys sta`
+needs a liberty file).  The standalone proactive top itself cannot be
+placed (unconstrained IO), which is why the timing leg uses the probe
+wrapper, following `tap_pnr_top`/`coproc_pnr_top`.  A2N20v2 classic free budget (A2-1862): 12,176 LUT / 11,523
 FF / 6 BSRAM.  `make synth-gowin` now **fails** when the mapped LUT1-4 or
 DFF exceed 25%/15% of that free budget (MUX2_LUT5-8 reported separately).
 

@@ -4,7 +4,8 @@
 Every standalone LFSR timing-probe artifact and every gate that reports
 its numbers must carry the explicit `NON-DEPLOYABLE-PROBE` label:
 
-  - rtl/tap_pnr_top.v, rtl/coproc_pnr_top.v        (probe tops)
+  - rtl/tap_pnr_top.v, rtl/coproc_pnr_top.v,
+    rtl/proactive_pnr_top.v                        (probe tops)
   - test/check_par_fmax.py, test/check_coproc_pnr.py (gate scripts)
   - Makefile                                        (target banners + .fs names)
   - docs/hardware/wpu/a2fpga-passive-tap-synth.md
@@ -30,6 +31,7 @@ MARK = 'NON-DEPLOYABLE-PROBE'
 PROBE_FILES = [
     ROOT / 'rtl/tap_pnr_top.v',
     ROOT / 'rtl/coproc_pnr_top.v',
+    ROOT / 'rtl/proactive_pnr_top.v',
     ROOT / 'test/check_par_fmax.py',
     ROOT / 'test/check_coproc_pnr.py',
     ROOT / 'Makefile',
