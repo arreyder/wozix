@@ -254,7 +254,7 @@ b1_pty_wrms:
         lda     K_PTY_WN
         ora     K_PTY_WN+1
         bne     @shortw
-        lda     K_PTY_M2S,x
+        txa                             ; X = the M2S pipe, not the pair
         clc
         adc     #K_PIPE_WR_CHAN
         jmp     K_NB_BLCK               ;A2-3525: honor O_NONBLOCK on master writes
