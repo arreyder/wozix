@@ -63,6 +63,21 @@ for mode in fairness fairness-raw; do
     A2_BRIDGE_MARKER="$MARKER" timeout 60 "$BIN" --expect "$mode" --conf "$ROOT/etc/inetd.conf"
 done
 
+echo "== A2-3525: child EOF waits for TX across >500 ms net_write stall =="
+A2_BRIDGE_NW_STALL_MS=700 A2_BRIDGE_NW_STALL_FIRST=1 \
+    "$BIN" --expect drain-stall --conf "$ROOT/etc/inetd.conf"
+
+echo "== A2-3525: silent child backpressure >30 s simulated =="
+HOLD_START="$ROOT/build/inetd-hold-start"
+rm -f "$HOLD_START"
+A2_BRIDGE_CLOCK_SCALE=60 A2_BRIDGE_HOLD_START="$HOLD_START" A2_BRIDGE_HOLD_MS=1500 \
+    "$BIN" --expect backpressure --conf "$ROOT/etc/inetd.conf"
+
+echo "== A2-3525: timerless single-session VBL-bounded poll =="
+rm -f "$MARKER"
+A2_BRIDGE_MARKER="$MARKER" A2_BRIDGE_TIMERLESS=1 \
+    "$BIN" --expect streaming --conf "$ROOT/etc/inetd.conf"
+
 echo "== A2-1533: NVT byte decode (child's exact stdin) =="
 bytes_case() { # name input split
     local dump="$ROOT/build/inetd-bytes-$1.dump"

@@ -256,7 +256,11 @@ remains immediate; coalesce quantum/reap work into the same sleep.
 Reap at each chip quiet scan and whenever PTY EOF observed. With no
 clients 12-tick listener cadence is allowed if measured idle meets target.
 Timerless stock kernel cannot achieve the sleep target; gate mode on
-timer and report unsupported instead of a VBL spin.
+timer and report unsupported instead of a VBL spin. For the A2-3525
+implementation the timer gate applies to the multi-session event mode:
+a timerless kernel keeps a single-session fallback driven by the kernel's
+VBL-bounded SYS_POLL deadline (the deadline low byte is a frame count),
+and makes no idle-CPU claim on that path.
 
 Cycle accounting at 1,023,000 cycles/s, 60 Hz (~17,050 cycles/tick).
 Source A2-2215 reports ~3,500 cycles per old empty poll/wake and A2-2430

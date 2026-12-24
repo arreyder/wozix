@@ -70,6 +70,18 @@ static struct inetd_conf cfg;
  * store (A2-3525): no additional BSS for the three records or shared scratch. */
 static char text[INETD_CONF_TEXT_MAX];
 static volatile sig_atomic_t stats_wanted;
+static unsigned char ev_tickless;
+
+/* A2-3525: on a timerless kernel clock() is unavailable, so the event
+ * relay drives its own tick counter from the VBL-bounded SYS_POLL timeout
+ * and from wakeups.  maux_poll deadlines are then relative frame counts
+ * (the kernel consumes the low byte) rather than absolute SYS_TICK ticks. */
+static unsigned long ev_poll_deadline(unsigned wait)
+{
+    if (ev_tickless)
+        return wait ? (unsigned long)wait : 1UL;
+    return (unsigned long)clock() + (unsigned long)wait;
+}
 
 /* A2-1246: transport selection (the httpd --direct/--netd pattern). */
 enum { AUTO, DIRECT, NETD };
@@ -117,11 +129,11 @@ static int is_telnet(const struct inetd_service *svc)
  * phase mix cost one wake per ~7 ticks and missed the idle budget.  With
  * no clients the 12-tick listener cadence still passes the idle gate. */
 #define INETD_QUIET_TICKS 30            /* shared quiet cadence: 500 ms */
-/* A2-2965: telnet child->client TX is batched into a 512 B buffer
- * (the W5100 socket layer's SK_CAP in w5100.s) and flushed once per
- * full buffer, cutting a 250-line burst from ~432 net_write() calls
- * to ~24. The tail flushes before the next wait, so interactive
- * echo is never held. */
+/* A2-2965/A2-3525: telnet child->client TX is coalesced into a 512 B
+ * buffer (the W5100 socket layer's SK_CAP in w5100.s) and flushed once
+ * per full buffer; child reads repeat in a round until the buffer is
+ * full or the PTY is not ready.  The tail flushes on EOF/drain, so
+ * interactive echo is never held. */
 #define INETD_TX_CAP 512                /* TX batch buffer bytes */
 /* A2-2430/A2-2965: a connected but quiet session still paid ten chip
  * checks a second (sim, one idle telnet user: 89.3% -> 83.6% idle,
@@ -154,13 +166,16 @@ static int is_telnet(const struct inetd_service *svc)
 #define INETD_RX_CAP 256
 #define INETD_ROUND_RX_CAP 128
 #define INETD_ROUND_CHILD_CAP 256
-#define INETD_ROUND_TX_CAP 256
 #define INETD_RETRY_TICKS INETD_SESSION_FAST_TICKS
 #define INETD_DRAIN_TICKS 30            /* graceful FIN / SIGTERM flush bound */
 #define INETD_IDLE_TIMEOUT_TICKS 54000  /* 15 minutes */
 #define INETD_NO_PROGRESS_TICKS 1800    /* 30 s with a nonempty queue */
 #define INETD_RELISTEN_RETRY_TICKS 1    /* chip settle retry while a slot frees */
 #include "inetd_capacity.h"
+
+/* A2-3525: close_ticks is an 8-bit saturating countdown; a reap bound
+ * above 255 would wrap early. */
+typedef char inetd_reap_ticks_fits[(INETD_REAP_TICKS <= 255) ? 1 : -1];
 
 /* Tiny unbuffered output: no stdio FILE/heap state in this image (A2-1643). */
 static void out_bytes(int fd, const char *p, unsigned n)
@@ -218,7 +233,7 @@ static int relisten(unsigned port)
 
         if (id >= 0)
             return id;
-        maux_poll(0, (unsigned long)clock() + 1UL);  /* one tick */
+        maux_poll(0, ev_poll_deadline(1));  /* one tick */
     }
     return -1;
 }
@@ -255,7 +270,7 @@ enum { EV_FREE = 0, EV_STARTING, EV_ACTIVE, EV_DRAIN, EV_CLOSING };
 
 struct ev_session {
     unsigned char state, svc, telnet, pty;
-    unsigned char utmp_on, peer_fin, child_eof, termed, killed;
+    unsigned char utmp_on, peer_fin, child_eof, termed, killed, shutting;
     unsigned rx_off, rx_len, tx_off, tx_len;
     int conn, wr_fd, rd_fd;
     pid_t pid;
@@ -297,6 +312,7 @@ static int ev_once, ev_once_started;
 static unsigned ev_rounds, ev_wakes, ev_admissions, ev_refusals;
 static unsigned ev_rollbacks, ev_reaps, ev_kills, ev_eofs, ev_retries;
 static unsigned ev_bytes_rx, ev_bytes_tx, ev_reopens, ev_high;
+static unsigned long ev_fake_ticks;
 
 static void on_stats(int sig)
 {
@@ -336,9 +352,13 @@ static void ev_mark_progress(struct ev_session *s)
 {
     s->stage_ticks = 0;
     s->idle_ticks = 0;
-    s->stall_ticks = 0;
     if (s->probe_wait > INETD_SESSION_FAST_TICKS)
         s->probe_wait = INETD_SESSION_FAST_TICKS;
+    /* A2-3525: a peer-FIN drain is quiet-time bounded, not a byte-count
+     * timeout, so new relay progress restarts the quiet window.  A stop
+     * (SIGINT/SIGTERM) drain keeps its hard flush bound. */
+    if (s->state == EV_DRAIN && !s->shutting)
+        s->drain_wait = INETD_DRAIN_TICKS;
 }
 
 static unsigned char ev_dec8(unsigned char v, unsigned dt)
@@ -467,65 +487,71 @@ static __attribute__((noinline)) int ev_socket_read(struct ev_session *s)
 
 static int ev_child_read(struct ev_session *s)
 {
-    unsigned chunk = INETD_ROUND_CHILD_CAP;
-    unsigned free_tx = INETD_TX_CAP - s->tx_len;
-    int n;
+    int total = 0;
 
     if (s->child_eof || s->rd_fd < 0)
         return 0;
-    if (s->telnet) {
-        unsigned lim = free_tx >> 1;
-        if (chunk > lim)
-            chunk = lim;
-    } else if (chunk > free_tx) {
-        chunk = free_tx;
-    }
-    if (!chunk)
-        return 0;
-    n = (int)read(s->rd_fd, ev_cbuf, chunk);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EINTR) {
-                return 0;
+    /* A2-3525: coalesce child reads in one round until the 512 B TX
+     * buffer is full (or cannot take a worst-case telnet expansion) or
+     * the PTY is no longer ready.  The caller writes the full buffer
+     * once, so a large output burst is one net_write per SK_CAP. */
+    for (;;) {
+        unsigned free_tx = INETD_TX_CAP - s->tx_len;
+        unsigned chunk = INETD_ROUND_CHILD_CAP;
+        int n;
+
+        if (s->telnet) {
+            unsigned lim = free_tx >> 1;
+            if (chunk > lim)
+                chunk = lim;
+        } else if (chunk > free_tx) {
+            chunk = free_tx;
         }
-        return -1;
-    }
-    if (n == 0) {
-        s->child_eof = 1;
-        ++ev_eofs;
-        return 0;
-    }
-    ev_mark_progress(s);
-    if (!s->telnet) {
-        if (ev_tx_append(s, ev_cbuf, (unsigned)n) < 0)
+        if (!chunk)
+            break;
+        n = (int)read(s->rd_fd, ev_cbuf, chunk);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR)
+                break;
             return -1;
-        return 1;
-    }
-    {
-        unsigned m = pr_to_wire(&s->pr, ev_cbuf, (unsigned)n, ev_abuf);
-        unsigned i;
-        for (i = 0; i < m; ++i) {
-            unsigned char c = ev_abuf[i], esc[2];
-            unsigned el = 1;
-            esc[0] = c;
-            if (c == '\n') {
-                esc[0] = '\r';
-                esc[1] = '\n';
-                el = 2;
-            } else if (c == TD_IAC) {
-                esc[1] = TD_IAC;
-                el = 2;
-            }
-            if (ev_tx_append(s, esc, el) < 0)
-                return -1;
         }
+        if (n == 0) {
+            s->child_eof = 1;
+            ++ev_eofs;
+            break;
+        }
+        ev_mark_progress(s);
+        if (!s->telnet) {
+            if (ev_tx_append(s, ev_cbuf, (unsigned)n) < 0)
+                return -1;
+        } else {
+            unsigned m = pr_to_wire(&s->pr, ev_cbuf, (unsigned)n, ev_abuf);
+            unsigned i;
+            for (i = 0; i < m; ++i) {
+                unsigned char c = ev_abuf[i], esc[2];
+                unsigned el = 1;
+                esc[0] = c;
+                if (c == '\n') {
+                    esc[0] = '\r';
+                    esc[1] = '\n';
+                    el = 2;
+                } else if (c == TD_IAC) {
+                    esc[1] = TD_IAC;
+                    el = 2;
+                }
+                if (ev_tx_append(s, esc, el) < 0)
+                    return -1;
+            }
+        }
+        total = 1;
     }
-    return 1;
+    return total;
 }
 
 static int ev_write_step(struct ev_session *s, unsigned char is_tx)
 {
     unsigned n = is_tx ? s->tx_len : s->rx_len;
-    unsigned max = is_tx ? INETD_ROUND_TX_CAP : INETD_ROUND_RX_CAP;
+    unsigned max = is_tx ? INETD_TX_CAP : INETD_ROUND_RX_CAP;
     int w;
 
     if (!n)
@@ -544,6 +570,7 @@ static int ev_write_step(struct ev_session *s, unsigned char is_tx)
             s->tx_len -= (unsigned)w;
             if (!s->tx_len)
                 s->tx_off = 0;
+            s->stall_ticks = 0;
         } else {
             s->rx_off += (unsigned)w;
             s->rx_len -= (unsigned)w;
@@ -803,27 +830,26 @@ static void ev_start_session(struct ev_session *s)
             goto fail;
     }
     if (s->pty) {
-        unsigned char r[UT_SIZE];
-        int ufd = -1;
-        memset(r, 0, sizeof r);
-        r[0] = UT_MAGIC;
-        r[1] = UT_USER;
-        r[2] = (unsigned char)s->pid;
-        r[3] = (unsigned char)getpid();
-        memcpy(r + 4, s->utmp_line, UT_LINE);
-        memcpy(r + 4 + UT_LINE, "root", 4);
-        for (i = 0; i < 2; ++i) {
-            ufd = open(utmp_paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (ufd < 0)
-                continue;
-            if (write(ufd, r, UT_SIZE) == UT_SIZE) {
-                close(ufd);
-                s->utmp_path = utmp_paths[i];
-                s->utmp_on = 1;
-                break;
-            }
-            close(ufd);
-        }
+        struct utmp_ent e;
+        const char *user = getenv("USER");
+
+        if (!user || !*user)
+            user = "root";
+        memset(&e, 0, sizeof e);
+        e.type = UT_USER;
+        e.pid = (unsigned char)s->pid;
+        e.getty = (unsigned char)getpid();
+        n = (unsigned)strlen(s->utmp_line);
+        if (n >= UT_LINE)
+            n = UT_LINE - 1;
+        memcpy(e.line, s->utmp_line, n);
+        n = (unsigned)strlen(user);
+        if (n >= UT_NAME)
+            n = UT_NAME - 1;
+        memcpy(e.user, user, n);
+        e.login = 0;
+        s->utmp_path = ut_append(&e);
+        s->utmp_on = 1;
     }
     s->state = EV_ACTIVE;
     return;
@@ -843,7 +869,7 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
         ev_begin_close(s);
         return;
     }
-    if ((s->rx_len || s->tx_len) && s->stall_ticks >= INETD_NO_PROGRESS_TICKS) {
+    if (s->tx_len && s->stall_ticks >= INETD_NO_PROGRESS_TICKS) {
         ev_begin_close(s);
         return;
     }
@@ -885,6 +911,7 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
         if ((s->peer_fin & 1) || ((s->peer_fin & 2) && !got)) {
             s->state = EV_DRAIN;
             s->drain_wait = INETD_DRAIN_TICKS;
+            s->shutting = 0;
         } else {
             s->probe_wait = (s->peer_fin & 2) ? INETD_SESSION_FAST_TICKS
                                               : ev_cadence(s);
@@ -894,7 +921,7 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
         ev_begin_close(s);
         return;
     }
-    if (s->rx_len && s->io_wait == 0) {
+    if (s->rx_len && !s->child_eof && s->io_wait == 0) {
         if (ev_write_step(s, 0) < 0) {
             ev_begin_close(s);
             return;
@@ -910,6 +937,7 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
         if (s->child_eof && s->state == EV_ACTIVE) {
             s->state = EV_DRAIN;
             s->drain_wait = INETD_DRAIN_TICKS;
+            s->shutting = 0;
         }
     }
     if ((s->state == EV_ACTIVE || s->state == EV_DRAIN) &&
@@ -919,8 +947,8 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
             return;
         }
     }
-    if (s->state == EV_DRAIN && !s->rx_len && !s->tx_len &&
-        (s->child_eof || s->drain_wait == 0)) {
+    if (s->state == EV_DRAIN && !s->tx_len &&
+        (s->child_eof || (!s->rx_len && s->drain_wait == 0))) {
         ev_begin_close(s);
         return;
     }
@@ -1074,6 +1102,9 @@ static void ev_min(unsigned *wait, unsigned v)
         *wait = v;
 }
 
+static void ev_probe_timer(void);
+static unsigned long ev_now(void);
+
 static int ev_loop(void)
 {
     unsigned long prev, now;
@@ -1082,14 +1113,14 @@ static int ev_loop(void)
     int pr;
 
     signal(SIGUSR1, on_stats);
-    prev = (unsigned long)clock();
+    prev = ev_now();
     for (;;) {
         unsigned long d;
         unsigned dt;
         unsigned dtick = 0;
         unsigned used;
 
-        now = (unsigned long)clock();
+        now = ev_now();
         d = now - prev;
         prev = now;
         if (d > 60000UL)
@@ -1106,11 +1137,17 @@ static int ev_loop(void)
             }
             s->probe_wait = ev_dec8(s->probe_wait, dt);
             s->io_wait = ev_dec8(s->io_wait, dt);
-            if (s->state == EV_DRAIN)
+            /* A2-3525: peer-FIN quiet drain freezes while TX is queued
+             * (progress restarts the quiet window); stop drains and
+             * child-EOF drains do not hold a stalled TX forever. */
+            if (s->state == EV_DRAIN && (s->shutting || !s->tx_len))
                 s->drain_wait = ev_dec8(s->drain_wait, dt);
             ev_inc16(&s->stage_ticks, dt, 65535u);
             ev_inc16(&s->idle_ticks, dt, INETD_IDLE_TIMEOUT_TICKS);
-            if (s->rx_len || s->tx_len)
+            /* Only a queued socket TX is no-progress bounded: a silent
+             * child with a large paste in RX is backpressure, not a
+             * dead session (A2-3525). */
+            if (s->tx_len)
                 ev_inc16(&s->stall_ticks, dt, INETD_NO_PROGRESS_TICKS);
             else
                 s->stall_ticks = 0;
@@ -1122,8 +1159,10 @@ static int ev_loop(void)
                 ev_close_listener();
             for (i = 0; i < INETD_SESSION_SLOTS; ++i) {
                 struct ev_session *s = &ev_slots[i];
-                if (s->state == EV_ACTIVE) {
+                if (s->state == EV_ACTIVE ||
+                    (s->state == EV_DRAIN && !s->shutting)) {
                     s->state = EV_DRAIN;
+                    s->shutting = 1;
                     s->drain_wait = INETD_DRAIN_TICKS;
                 }
             }
@@ -1169,10 +1208,9 @@ static int ev_loop(void)
                 ev_min(&wait, s->io_wait);
             if (s->state == EV_DRAIN)
                 ev_min(&wait, s->drain_wait);
-            if (s->rx_len || s->tx_len)
+            if (s->tx_len)
                 ev_min(&wait, INETD_NO_PROGRESS_TICKS - s->stall_ticks);
-            if (s->state == EV_DRAIN && s->child_eof &&
-                !s->rx_len && !s->tx_len)
+            if (s->state == EV_DRAIN && s->child_eof && !s->tx_len)
                 ev_min(&wait, 0);
             if ((s->state == EV_ACTIVE || s->state == EV_DRAIN) &&
                 !s->child_eof && s->rd_fd >= 0 && s->rd_fd < 8) {
@@ -1186,10 +1224,25 @@ static int ev_loop(void)
         if (wait == 0 || wait > 60000u)
             wait = wait == 0 ? 1u : 60000u;
         {
-            unsigned long deadline = now + wait;
-            if (!deadline)
-                deadline = 1UL;
+            unsigned long deadline;
+            /* A2-3525: on a timerless kernel the kernel consumes the
+             * low byte of SYS_POLL's deadline as VBL frames.  Keep that
+             * timeout <= 30 frames and advance ev_fake_ticks by the
+             * elapsed wait (or one tick for an immediate readable wake). */
+            if (ev_tickless) {
+                if (wait > 30u)
+                    wait = 30u;
+                if (!wait)
+                    wait = 1u;
+                deadline = (unsigned long)wait;
+            } else {
+                deadline = now + wait;
+                if (!deadline)
+                    deadline = 1UL;
+            }
             pr = maux_poll(mask, deadline);
+            if (ev_tickless && pr >= 0)
+                ev_fake_ticks += pr == 0 ? wait : 1u;
         }
         if (pr < 0) {
             if (errno == EINTR) {
@@ -1240,12 +1293,28 @@ static void ev_reset(void)
     ev_rounds = ev_wakes = ev_admissions = ev_refusals = 0;
     ev_rollbacks = ev_reaps = ev_kills = ev_eofs = ev_retries = 0;
     ev_bytes_rx = ev_bytes_tx = ev_reopens = ev_high = 0;
+    ev_fake_ticks = 0;
     stats_wanted = 0;
+}
+
+static void ev_probe_timer(void)
+{
+    struct maux_tickinfo ti;
+    ev_tickless = (unsigned char)!(maux_tick(&ti) == 0 &&
+                                   (ti.mode == 1 || ti.mode == 2));
+}
+
+static unsigned long ev_now(void)
+{
+    return ev_tickless ? ev_fake_ticks : (unsigned long)clock();
 }
 
 static int ev_run(int listener, unsigned port, unsigned max_sessions,
                   unsigned reserve_sockets, int once)
 {
+    ev_probe_timer();
+    if (ev_tickless && max_sessions > 1u)
+        max_sessions = 1u;
     ev_reset();
     ev_max_sessions = max_sessions;
     ev_reserve_sockets = reserve_sockets;
@@ -1267,6 +1336,7 @@ static int ev_run(int listener, unsigned port, unsigned max_sessions,
 static int __attribute__((unused)) ev_run_conn(int conn, unsigned svc_idx)
 {
     struct ev_session *s;
+    ev_probe_timer();
     ev_reset();
     ev_max_sessions = 1;
     ev_reserve_sockets = 0;
@@ -1325,7 +1395,6 @@ int main(int argc, char *argv[])
     const char *err = 0;
     int fd;
     size_t n;
-    struct maux_tickinfo tick;
 
     if (cli_help(argc, argv, CLI_H_PLAIN)) {
         out_str(2, "usage: inetd [-f /etc/inetd.conf] [-1] [--direct|--netd] [--max-sessions N] [--reserve-sockets N]\n");
@@ -1407,16 +1476,15 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /* RFC A2-3481 §3 (Readiness and idle budget, approved contract):
-     * "Timerless stock kernel cannot achieve the sleep target; gate mode on
-     * timer and report unsupported instead of a VBL spin." That gate is
-     * transport-independent: --netd and single-session also run the bounded
-     * event loop (ev_run/ev_run_conn), so refuse before binding all modes on
-     * a timerless kernel rather than fall back to a VBL-spun path. */
-    if (maux_tick(&tick) < 0 || (tick.mode != 1 && tick.mode != 2)) {
-        out_str(2, "inetd: timerless kernel unsupported (needs a mouse card or Mockingboard)\n");
-        return 1;
-    }
+    /* A2-3525: RFC A2-3481 §3 gates a timerless kernel's *multi-session*
+     * sleep target.  The event relay still serves one session on the
+     * kernel's VBL-bounded SYS_POLL deadline (the deadline low byte is
+     * the frame count; no elapsed-time budget is claimed on that path),
+     * so a stock timerless //e keeps a single-session fallback instead
+     * of refusing all transports. */
+    ev_probe_timer();
+    if (ev_tickless && max_sessions > 1u)
+        max_sessions = 1u;
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -1515,11 +1583,11 @@ int main(int argc, char *argv[])
                     }
                 }
             } else if (fl < 0 && errno == ENOSYS) {
-                maux_poll(0, (unsigned long)clock() + 1UL);
+                maux_poll(0, ev_poll_deadline(1));
             }
         }
         if (!served)
-            maux_poll(0, (unsigned long)clock() + INETD_LISTEN_POLL_TICKS);
+            maux_poll(0, ev_poll_deadline(INETD_LISTEN_POLL_TICKS));
     }
 done:
     for (i = 0; i < cfg.n; ++i)

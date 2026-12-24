@@ -23,6 +23,13 @@ with the W5100 model and exercises the card-extracted `/bin/inetd` binary:
               `--reserve-sockets` quotas (including 65536/65559 values that
               would wrap a 16-bit accumulator) and rejects out-of-range
               `inetd.conf` ports 65536/65559/99999 before binding.
+  line-ends   a guest helper writes CR/LF/CRLF, high-bit $8D CR, NUL, high-bit
+              text and an unterminated tail through the real card PTY relay;
+              the W5100 client response must match the exact NVT bytes
+              (CRLF per line, NUL dropped, tail preserved).
+  bulk        the same card binary relays 2000 lines (22,000 wire bytes) to a
+              slow W5100 reader (100 ms ACKs); the response must be byte-exact
+              and must stay open past the old 30-tick drain bound.
 
 usage: check-a2-3525-inetd-event-sim.py --sim SIM --sp SP.BIN --image CARD
         --root ROOT [--out DIR] [--cases a,b,c] [--json FILE]
@@ -30,6 +37,7 @@ usage: check-a2-3525-inetd-event-sim.py --sim SIM --sp SP.BIN --image CARD
 Exit 0 = PASS, 1 = FAIL, 2 = setup error.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -41,8 +49,82 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import a2_typist as T  # noqa: E402
 
-CASES = ("concurrent", "relisten", "peer-fin", "reap", "quotas")
+CASES = ("concurrent", "relisten", "peer-fin", "reap", "quotas",
+         "line-ends", "bulk")
 CYCLES_PER_S = T.CYCLES_PER_S
+TD_INITIAL = b"\xff\xfb\x03\xff\xfb\x01"
+
+PROBE_C = r'''#include <maux.h>
+#include <unistd.h>
+
+static int put(const unsigned char *p, unsigned n)
+{
+    while (n) {
+        int w = write(1, p, n);
+        if (w <= 0)
+            return 1;
+        p += w;
+        n -= (unsigned)w;
+    }
+    return 0;
+}
+
+int main(void)
+{
+    if (maux_set_binary(1, 1) != 0)
+        return 2;
+#ifdef WIREPROBE_BULK
+    {
+        unsigned char line[10];
+        unsigned i, j;
+        line[5] = ' ';
+        line[6] = 'A';
+        line[7] = 'B';
+        line[8] = 'C';
+        for (i = 0; i < 2000u; ++i) {
+            line[0] = 'L';
+            line[1] = (unsigned char)('0' + (i / 1000u) % 10u);
+            line[2] = (unsigned char)('0' + (i / 100u) % 10u);
+            line[3] = (unsigned char)('0' + (i / 10u) % 10u);
+            line[4] = (unsigned char)('0' + i % 10u);
+            for (j = 0; j < 9u; ++j)
+                line[j] |= 0x80u;       /* maux text high bit */
+            line[9] = 0x8Du;            /* maux CR line ending */
+            if (put(line, 10u))
+                return 3;
+        }
+        return 0;
+    }
+#else
+    {
+        static const unsigned char wire[] = {
+            'H','E','A','D','-','L','F','\n',
+            'H','E','A','D','-','C','R','\r',
+            'H','E','A','D','-','8','D',0x8D,
+            'H','E','A','D','-','C','R','L','F','\r','\n',
+            'M','I','X','\r','\n','M','I','X','\r','X','\n','Y',0x8D,'Z',0x8D,0x8A,
+            'N','U','L','-',0,'D','R','O','P','\r',
+            'H','I','G','H',0xC1,0xC2,0xFF,'\r','\n',
+            'U','N','T','E','R','M','I','N','A','T','E','D'
+        };
+        return put(wire, (unsigned)sizeof wire) ? 3 : 0;
+    }
+#endif
+}
+'''
+
+WIRE_EXPECTED = (
+    b"HEAD-LF\r\n"
+    b"HEAD-CR\r\n"
+    b"HEAD-8D\r\n"
+    b"HEAD-CRLF\r\n"
+    b"MIX\r\nMIX\r\nX\r\nY\r\nZ\r\n"
+    b"NUL-DROP\r\n"
+    b"HIGHAB\x7f\r\n"
+    b"UNTERMINATED"
+)
+BULK_EXPECTED = TD_INITIAL + b"".join(
+    ("L%04d ABC\r\n" % i).encode() for i in range(2000))
 
 
 def plain(data):
@@ -96,7 +178,8 @@ class Card:
         self.tmp = tmp
         self.sim = str(args.sim)
         self.sp = str(args.sp)
-        self.a2minix = str(Path(args.root) / "build/tools/a2minix")
+        self.root = Path(args.root)
+        self.a2minix = str(self.root / "build/tools/a2minix")
         self.base = tmp / "base.hdv"
         shutil.copyfile(args.image, self.base)
         with self.base.open("rb") as f:
@@ -107,9 +190,26 @@ class Card:
         shutil.copyfile(self.base, card)
         return card
 
-    def put(self, host, path, mode="644", disk=None):
-        subprocess.run([self.a2minix, "put", str(disk or self.base), str(host),
-                        path, "--mode", mode], check=True)
+    def put(self, host, path, mode="644", disk=None, gid=None):
+        cmd = [self.a2minix, "put", str(disk or self.base), str(host),
+               path, "--mode", mode]
+        if gid is not None:
+            cmd += ["--gid", str(gid)]
+        subprocess.run(cmd, check=True)
+
+    def compile_probe(self, name, define=None):
+        src = self.tmp / (name + ".c")
+        src.write_text(PROBE_C)
+        out = self.tmp / name
+        cmd = [str(self.root / "sdk/maux/bin/mos-maux-clang"), "-Os"]
+        if define:
+            cmd.append("-D" + define)
+        cmd += ["-o", str(out), str(src)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("%s: probe compile failed: %s" %
+                               (name, (r.stderr or r.stdout)[-500:]))
+        return out
 
     def read(self, image, path):
         r = subprocess.run([self.a2minix, "cat", str(image), path],
@@ -322,6 +422,93 @@ def case_quotas(card):
     return checks, data
 
 
+def case_line_ends(card):
+    c = card.copy("line-ends")
+    d = card.tmp / "line-ends"
+    d.mkdir(exist_ok=True)
+    cmdline = d / "noinetd"
+    cmdline.write_text("noinetd\n")
+    card.put(cmdline, "/boot/cmdline", disk=c)
+    conf = d / "le.conf"
+    conf.write_text("23 tcp /bin/a2wireprobe\n")
+    card.put(conf, "/root/le.conf", disk=c)
+    helper = card.compile_probe("a2wireprobe")
+    card.put(helper, "/bin/a2wireprobe", mode="755", disk=c, gid=2048)
+    req = d / "req"
+    req.write_bytes(b"")
+    res = d / "res"
+    log, _ = card.simrun(
+        "line-ends", c,
+        ["--on", "a2e0$",
+         "inetd --direct -f /root/le.conf >/root/inetd-le.log 2>&1 &\\r",
+         "--w5100-http", "23", str(req), str(res)],
+        100_000_000)
+    got = res.read_bytes() if res.exists() else b""
+    expected = TD_INITIAL + WIRE_EXPECTED
+    http = parse_w5http(log)
+    c0 = http.get(0, {})
+    checks = [
+        ("telnet client connected and server closed after helper exit",
+         bool(c0) and c0.get("connect", 0) > 0 and c0.get("close", 0) > 0),
+        ("card binary line-ending matrix is byte-exact",
+         got == expected),
+        ("unterminated tail is preserved at the end of the response",
+         len(expected) >= 12 and got.endswith(b"UNTERMINATED")),
+    ]
+    data = {"http": http, "bytes": len(got), "expected_bytes": len(expected),
+            "match": got == expected, "sha256": hashlib.sha256(got).hexdigest()}
+    return checks, data
+
+
+def case_bulk(card):
+    c = card.copy("bulk")
+    d = card.tmp / "bulk"
+    d.mkdir(exist_ok=True)
+    cmdline = d / "noinetd"
+    cmdline.write_text("noinetd\n")
+    card.put(cmdline, "/boot/cmdline", disk=c)
+    conf = d / "bulk.conf"
+    conf.write_text("23 tcp /bin/a2wirebulk\n")
+    card.put(conf, "/root/bulk.conf", disk=c)
+    helper = card.compile_probe("a2wirebulk", "WIREPROBE_BULK")
+    card.put(helper, "/bin/a2wirebulk", mode="755", disk=c, gid=2048)
+    req = d / "req"
+    req.write_bytes(b"")
+    res = d / "res"
+    log, _ = card.simrun(
+        "bulk", c,
+        ["--on", "a2e0$",
+         "inetd --direct -f /root/bulk.conf >/root/inetd-bulk.log 2>&1 &\\r",
+         "--w5100-slow", "23", str(req), str(res)],
+        200_000_000, timeout=600)
+    got = res.read_bytes() if res.exists() else b""
+    expected = BULK_EXPECTED
+    http = parse_w5http(log)
+    net = parse_w5net(log)
+    c0 = http.get(0, {})
+    span = c0.get("close", 0) - c0.get("connect", 0)
+    sends = sum(s["sends"] for s in net)
+    checks = [
+        ("slow-reader client received all 2000 lines (22,000 payload bytes)",
+         got == expected),
+        ("server closed after the full bulk flush",
+         bool(c0) and c0.get("close", 0) > 0 and
+         c0.get("bytes", 0) == len(expected)),
+        ("transfer stayed open beyond the old 30-tick (500 ms) drain bound",
+         span > CYCLES_PER_S // 2),
+        ("W5100 recorded bulk transmits", sends > 0),
+    ]
+    data = {"http": http, "net": net, "sends": sends,
+            "connect": c0.get("connect", 0), "first": c0.get("first", 0),
+            "close": c0.get("close", 0), "span_cycles": span,
+            "span_seconds": round(span / float(CYCLES_PER_S), 3),
+            "bytes": len(got), "expected_bytes": len(expected),
+            "payload_bytes": len(expected) - len(TD_INITIAL),
+            "match": got == expected,
+            "sha256": hashlib.sha256(got).hexdigest()}
+    return checks, data
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", required=True)
@@ -350,7 +537,8 @@ def main():
                                  "a2-3525-event-"]).decode().strip())
     card = Card(tmp, args)
     fn = {"concurrent": case_concurrent, "relisten": case_relisten,
-          "peer-fin": case_peer_fin, "reap": case_reap, "quotas": case_quotas}
+          "peer-fin": case_peer_fin, "reap": case_reap, "quotas": case_quotas,
+          "line-ends": case_line_ends, "bulk": case_bulk}
     report, bad, err, total = {}, [], [], 0
     for name in cases:
         try:

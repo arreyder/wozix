@@ -97,4 +97,3 @@ int fcntl(int fd, int cmd, ...)
         return -1;
     }
 }
-

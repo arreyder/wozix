@@ -32,6 +32,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -62,12 +63,29 @@ int shim_sock = -1;                 /* the accepted connection, guest fd 4 */
 
 char **maux_environ = 0;
 
+static int env_on(const char *name)
+{
+    const char *s = getenv(name);
+    return s && *s && strcmp(s, "0") != 0;
+}
+
+static long clock_scale(void)
+{
+    const char *s = getenv("A2_BRIDGE_CLOCK_SCALE");
+    long v = (s && *s) ? atol(s) : 1;
+    return v > 0 ? v : 1;
+}
+
 clock_t clock(void)
 {
     struct timespec ts;
+    long scale = clock_scale();
+    if (env_on("A2_BRIDGE_TIMERLESS"))
+        return (clock_t)-1;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
         return (clock_t)0;
-    return (clock_t)(ts.tv_sec * 60 + ts.tv_nsec / 16666667L);
+    return (clock_t)(((long long)ts.tv_sec * 60 +
+                      (long long)ts.tv_nsec / 16666667L) * scale);
 }
 
 static int ev_mock_arm, ev_mock_conn_ready;
@@ -81,8 +99,16 @@ int maux_poll(unsigned char mask, unsigned long deadline)
     unsigned char ready = 0;
 
     if (deadline) {
-        long long left = (long long)(deadline - (unsigned long)clock());
-        timeout = left <= 0 ? 0 : (int)(left * 1000 / 60);
+        long scale = clock_scale();
+        if (env_on("A2_BRIDGE_TIMERLESS")) {
+            /* A2-3525: the timerless relay passes the VBL frame count. */
+            long long ms = (long long)deadline * 1000 / (60 * scale);
+            timeout = ms <= 0 ? 1 : (int)ms;
+        } else {
+            long long left = (long long)(deadline - (unsigned long)clock());
+            long long ms = left * 1000 / (60 * scale);
+            timeout = left <= 0 ? 0 : (ms <= 0 ? 1 : (int)ms);
+        }
     }
     for (i = 0; i < 8; ++i) {
         if (!(mask & (1u << i)))
@@ -172,6 +198,38 @@ static void child_eval(const char *line)
         marker();                       /* the flood marks its own ^C */
     if (strcmp(line, "exit") == 0)
         _exit(0);
+    if (strcmp(line, "holdstdin") == 0) {
+        /* A2-3525 backpressure case: go silent while the client fills
+         * the host pipe / session RX queue, then wake and exit. */
+        const char *sp = getenv("A2_BRIDGE_HOLD_START");
+        const char *ms = getenv("A2_BRIDGE_HOLD_MS");
+        long hold = (ms && *ms) ? atol(ms) : 1500;
+        struct timespec ts;
+        if (sp && *sp) {
+            FILE *hf = fopen(sp, "w");
+            if (hf) {
+                fputs("held\n", hf);
+                fclose(hf);
+            }
+        }
+        if (hold < 0)
+            hold = 0;
+        ts.tv_sec = hold / 1000;
+        ts.tv_nsec = (hold % 1000) * 1000000L;
+        nanosleep(&ts, 0);
+        return;
+    }
+    if (strcmp(line, "short") == 0) {
+        /* A2-3525 child-EOF drain case: a small burst then immediate
+         * exit, so queued TX must survive a >500 ms net_write stall. */
+        char b[128];
+        int j;
+        for (j = 0; j < 127; ++j)
+            b[j] = 'A';
+        b[127] = '\n';
+        cwrite(1, b, 128);
+        _exit(0);
+    }
     if (strcmp(line, "burst") == 0) {
         /* A2-2965: 250 numbered lines for the TX-batching ratchet.
          * A2-3260: one write(), so all of it is ready at once and the
@@ -421,7 +479,7 @@ static struct { unsigned long ticks; } mock_tick = { 1 };
 int maux_tick(struct maux_tickinfo *out)
 {
     if (out) {
-        out->mode = 2;
+        out->mode = env_on("A2_BRIDGE_TIMERLESS") ? 0 : 2;
         out->ticks = ++mock_tick.ticks;
     }
     return 0;
@@ -472,10 +530,35 @@ int net_read(void *buf, unsigned n)
 static unsigned nw_calls, nw_bytes, nw_tiny;
 static int nw_armed;
 static int nw_slow;                 /* A2-3260: a link slower than the child */
+static int nw_stall_init, nw_stall_started;
+static long nw_stall_ms;
+static struct timespec nw_stall_t0;
 
 int net_write(const void *buf, unsigned n)
 {
     ssize_t r;
+    if (!nw_stall_init) {
+        const char *sm = getenv("A2_BRIDGE_NW_STALL_MS");
+        nw_stall_init = 1;
+        if (sm && *sm)
+            nw_stall_ms = atol(sm);
+    }
+    if (!nw_stall_started && nw_stall_ms > 0 &&
+        env_on("A2_BRIDGE_NW_STALL_FIRST")) {
+        clock_gettime(CLOCK_MONOTONIC, &nw_stall_t0);
+        nw_stall_started = 1;
+    }
+    if (nw_stall_started && nw_stall_ms > 0) {
+        struct timespec now;
+        long long elapsed;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        elapsed = (long long)(now.tv_sec - nw_stall_t0.tv_sec) * 1000 +
+                  (now.tv_nsec - nw_stall_t0.tv_nsec) / 1000000;
+        if (elapsed < nw_stall_ms) {
+            errno = EAGAIN;
+            return -1;
+        }
+    }
     if (nw_slow) {
         struct timespec ts = { 0, 2000000L };   /* 2 ms a write */
         nanosleep(&ts, 0);
@@ -918,6 +1001,141 @@ static int run_burst(const struct inetd_service *svc)
     return fails ? 1 : 0;
 }
 
+/* A2-3525: child EOF must not cut off queued TX during a >500 ms
+ * net_write stall.  The child emits 128 bytes then exits at once; the
+ * bridge starts stalled from the first write and must flush the whole
+ * 129-byte wire payload (after the 6-byte Telnet greeting) before close. */
+static int run_drain_stall(const struct inetd_service *svc)
+{
+    unsigned char rx[4096];
+    int fd, n = 0, i, exited;
+    pid_t pid = -1;
+    int exact;
+
+    if (bridge_fork(&fd, svc, &pid) < 0) {
+        perror("fork");
+        return 2;
+    }
+    if (write(fd, "short\r\n", 7) != 7)
+        return 2;
+    msleep(900);
+    for (i = 0; i < 20 && n < (int)sizeof rx; ++i) {
+        struct pollfd p;
+        int r;
+        p.fd = fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        r = poll(&p, 1, 100);
+        if (r <= 0)
+            break;
+        if (p.revents & (POLLIN | POLLHUP)) {
+            ssize_t got = read(fd, rx + n, sizeof rx - (size_t)n);
+            if (got <= 0)
+                break;
+            n += (int)got;
+        }
+    }
+    close(fd);
+    exited = wait_exit(pid, 3000);
+    if (!exited)
+        kill_hard(pid);
+    exact = n == 140 && memcmp(rx, "\xff\xfb\x03\xff\xfb\x01", 6) == 0 &&
+            memcmp(rx + 6, "msh$ ", 5) == 0 &&
+            rx[11] == 'A' && rx[137] == 'A' && rx[138] == '\r' &&
+            rx[139] == '\n';
+    printf("MODE=drain-stall\n");
+    printf("RX_BYTES=%d\n", n);
+    printf("BRIDGE_EXITED=%d\n", exited);
+    check(exited, "bridge exited after stalled TX drain");
+    check(exact, "queued TX flushed after child EOF despite >500 ms stall");
+    return fails ? 1 : 0;
+}
+
+static long client_blast(int fd, long want)
+{
+    char buf[4096];
+    long sent = 0;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0)
+        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    memset(buf, 'P', sizeof buf);
+    while (sent < want) {
+        long left = want - sent;
+        int chunk = left < (long)sizeof buf ? (int)left : (int)sizeof buf;
+        ssize_t w = write(fd, buf, (size_t)chunk);
+        if (w > 0) {
+            sent += (long)w;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p;
+            p.fd = fd;
+            p.events = POLLOUT;
+            p.revents = 0;
+            if (poll(&p, 1, 50) <= 0)
+                break;
+            continue;
+        }
+        break;
+    }
+    return sent;
+}
+
+/* A2-3525: a silent foreground child plus a large client paste fills
+ * the child pipe and the 256-byte session RX queue.  With the clock
+ * scaled 60x, 900 ms real is >54 simulated seconds: the old
+ * any-queue no-progress timeout killed the session at 30 s. */
+static int run_backpressure(const struct inetd_service *svc)
+{
+    const char *start = getenv("A2_BRIDGE_HOLD_START");
+    pid_t pid = -1;
+    int fd, i, waited = 0, alive = 0, sock_open = 0, exited;
+    long sent = 0;
+    unsigned char c;
+    ssize_t pk;
+
+    if (!start || !*start) {
+        fprintf(stderr, "A2_BRIDGE_HOLD_START not set\n");
+        return 2;
+    }
+    unlink(start);
+    if (bridge_fork(&fd, svc, &pid) < 0) {
+        perror("fork");
+        return 2;
+    }
+    msleep(100);
+    if (write(fd, "holdstdin\r\n", 11) != 11)
+        return 2;
+    for (i = 0; i < 300; ++i) {
+        if (access(start, F_OK) == 0) {
+            waited = 1;
+            break;
+        }
+        msleep(10);
+    }
+    if (waited)
+        sent = client_blast(fd, 262144L);
+    msleep(900);
+    alive = waitpid(pid, 0, WNOHANG) == 0;
+    errno = 0;
+    pk = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    sock_open = pk > 0 ||
+                (pk < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    close(fd);
+    exited = wait_exit(pid, 3000);
+    if (!exited)
+        kill_hard(pid);
+    printf("MODE=backpressure\n");
+    printf("HOLD_STARTED=%d\nBLAST_BYTES=%ld\nBRIDGE_ALIVE=%d\nSOCKET_OPEN=%d\nBRIDGE_EXITED=%d\n",
+           waited, sent, alive, sock_open, exited);
+    check(waited, "child entered silent foreground hold");
+    check(sent > 65536, "client filled child pipe and session RX under paste");
+    check(alive, "session survived >30 s simulated backpressure (RX not stalled)");
+    check(sock_open, "client connection stayed open during backpressure");
+    check(exited, "session torn down after client close");
+    return fails ? 1 : 0;
+}
+
 static void flood_term(int sig)
 {
     (void)sig;
@@ -1109,6 +1327,10 @@ int main(int argc, char **argv)
         return run_bytes(&cfg.svc[idx]);
     if (strcmp(expect, "burst") == 0)
         return run_burst(&cfg.svc[idx]);
+    if (strcmp(expect, "drain-stall") == 0)
+        return run_drain_stall(&cfg.svc[idx]);
+    if (strcmp(expect, "backpressure") == 0)
+        return run_backpressure(&cfg.svc[idx]);
     if (strcmp(expect, "fairness") == 0 || strcmp(expect, "fairness-raw") == 0)
         return run_fairness(&cfg.svc[idx], strcmp(expect, "fairness") == 0);
 #ifndef A2_1531_PRE_FIX

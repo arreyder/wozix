@@ -124,6 +124,20 @@ int main(void)
     n = pr_to_wire(&pr, (const unsigned char *)"\x8a\x8d\nzz", 5, out);
     check(n == 3 && memcmp(out, "\nzz", 3) == 0, "out_cr carries across chunks (LF swallowed)");
 
+    /* A2-3525: the old test_untext() assertions were deleted when the
+     * maux wire encoder replaced that helper; restore the same contract
+     * against pr_to_wire() so the line-ending coverage is not lost. */
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"HELLO\x8d", 6, out);
+    check(n == 6 && memcmp(out, "HELLO\n", 6) == 0,
+          "wire: high-bit text + CR -> ASCII LF");
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"\x8d\x8a", 2, out);
+    check(n == 1 && out[0] == '\n', "wire: CR LF pair -> one LF");
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"\x00\xc1", 2, out);
+    check(n == 1 && out[0] == 'A', "wire: NUL dropped");
+
     printf("pty_relay_host_test: %s (%d checks)\n", bad ? "FAIL" : "PASS", checks);
     return bad != 0;
 }
