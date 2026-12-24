@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: wozix-maintainer <maintainer@wozix.invalid>
-Date: Fri, 11 Dec 2026 15:34:45 -0600
-Subject: [PATCH] A2-893: direct boot: per-process uid and gid
+From 633fc9bb7235b254a97fd47009b7897ac123a44b Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 23 Dec 2026 19:16:38 -0600
+Subject: [PATCH] [PATCH] A2-893: direct boot: per-process uid and gid
 
 SYS_CRED (36) reads the caller's uid (two bytes) and gid and sets them: root
 may set anything, anyone else only what it has (ERR_PERM, $F1). A child has
@@ -15,11 +15,11 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  inc/errno.spawn.equ     |   5 ++
  inc/kdisp.equ           |   2 +-
  inc/sc.proc.equ         |  11 ++++
- src/kernel/kdisp.s      |   3 ++
+ src/kernel/kdisp.s      |   6 ++-
  src/kernel/process2.s   |   4 ++
  src/kernel/procfork.s   |   3 ++
  src/kernel/procspawn2.s | 112 +++++++++++++++++++++++++++++++++++++++-
- 7 files changed, 138 insertions(+), 2 deletions(-)
+ 7 files changed, 139 insertions(+), 4 deletions(-)
 
 diff --git a/inc/errno.spawn.equ b/inc/errno.spawn.equ
 index c85f118..9e1bc90 100644
@@ -38,20 +38,20 @@ index c85f118..9e1bc90 100644
                                ;BIN ($06) or SYS ($FF): V7's
                                ;ENOEXEC. Executability is decided
 diff --git a/inc/kdisp.equ b/inc/kdisp.equ
-index a55cd81..2a383ab 100644
+index ca2878d..26970c9 100644
 --- a/inc/kdisp.equ
 +++ b/inc/kdisp.equ
-@@ -14,7 +14,7 @@
- * silent and indistinguishable from a handler that ran and
- * declined (2026-09-21: SYS_HALT's first run printed its own
- * "kernel refused" line and returned to the prompt).
--K_DISP_COUNT equ 35     ;27 POOL 28 NET 29 KSTAT 30 POLL
-+K_DISP_COUNT equ 36     ;27 POOL 28 NET 29 KSTAT 30 POLL
+@@ -17,7 +17,7 @@
+ K_DISP_COUNT equ 37     ;27 POOL 28 NET 29 KSTAT 30 POLL
                          ;31 CUTOVER (A2-707, docs/CSEG.md)
+                         ;32-35 VFS setattr/rename/statfs/link (0024/0025)
+-                        ;36 stub here (SYS_CRED in direct images)
++                        ;36 CRED (direct 0006, A2-893)
+                         ;37 XUNLINK (0046, atomic typed DESTROY)
                          ;32 VSETATTR 33 VRENAME (A2-721,
                          ;docs/CSEG.md) 34 VSTATFS 35 VLINK
 diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
-index b66d4b9..bff94aa 100644
+index 139adda..8eb833a 100644
 --- a/inc/sc.proc.equ
 +++ b/inc/sc.proc.equ
 @@ -467,6 +467,17 @@ MSA_OUT     equ   3
@@ -69,27 +69,31 @@ index b66d4b9..bff94aa 100644
 +CRED_GET    equ   0
 +CRED_SETUID equ   3
 +CRED_SETGID equ   4
- PCOUNT_MLK  equ   2
- MLK_OLD     equ   1
- MLK_NEW     equ   3
+ * -- SYS_XUNLINK (apple2-lab local, patch 0046, cutseg.s
+ * -- CSEG_XU via procdev.s CSEG_XU_TRAMP): atomic, type-
+ * -- constrained DESTROY. Parm is 3 bytes [mode,
 diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
-index 32334ee..a50f8c7 100644
+index f994db9..23e9d96 100644
 --- a/src/kernel/kdisp.s
 +++ b/src/kernel/kdisp.s
-@@ -108,6 +108,8 @@ K_DISP_LO
- * -- free. 32/33 above stay trampoline-gated.
-             dfb   <CSEG_SF
-             dfb   <CSEG_LK
-+* -- A2-893: 36 is SYS_CRED (procspawn2.s).
+@@ -112,7 +112,9 @@ K_DISP_LO
+ * -- direct patch 0006, which vectors this slot at PRC_CRED);
+ * -- 37 XUNLINK (patch 0046): flat guard trampoline, the
+ * -- 32/33 shape (body in CSEG, flat window full).
+-            dfb   <CSEG_REFUSE
++* -- A2-893: 36 is SYS_CRED (procspawn2.s); 37 is XUNLINK
++* -- (maux patch 0046, vectors at its guard trampoline).
 +            dfb   <PRC_CRED
+             dfb   <CSEG_XU_TRAMP
  K_DISP_HI
              dfb   >PRC_SPAWN
-             dfb   >PRC_EXIT
-@@ -156,3 +158,4 @@ K_DISP_HI
+@@ -162,5 +164,5 @@ K_DISP_HI
  * -- CSEG_SF/CSEG_LK, moved from cutseg.s).
              dfb   >CSEG_SF
              dfb   >CSEG_LK
+-            dfb   >CSEG_REFUSE
 +            dfb   >PRC_CRED
+             dfb   >CSEG_XU_TRAMP
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
 index 6ec6fa6..5742012 100644
 --- a/src/kernel/process2.s
@@ -260,3 +264,6 @@ index 9c1ecb8..d3cb495 100644
 +            lda   K_SUID+3
 +            sta   K_GID,x
 +:done       rts
+-- 
+2.53.0
+

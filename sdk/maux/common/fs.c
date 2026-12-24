@@ -43,28 +43,71 @@ int mkdir(const char *name, ...)
     return done(maux_syscall(MLI_CREATE, parm));
 }
 
+/* Typed destroy through SYS_XUNLINK (kernel patch 0047): the
+ * kernel GET_FILE_INFOs and refuses a type mismatch in the same
+ * syscall body, so no context switch can swap the operand's
+ * type between a userland stat() and DESTROY (the old rmdir
+ * race: stat said dir, DESTROY then removed whatever file had
+ * replaced it). pathcall() puts its count byte at parm[0], which
+ * is exactly where XUNLINK carries the mode. */
+static unsigned char typed_destroy(unsigned char mode, const char *name)
+{
+    /* pathcall's byte at parm[0] is the mode here, not a count. */
+    unsigned char e = pathcall(SYS_XUNLINK, mode, name);
+    if (e != MAUX_ERR_NOSYS)
+        return e;
+    /* No SYS_XUNLINK on this kernel (stock, direct images --
+     * patch 0021 stubs the guard there -- or play before
+     * cutover): degrade to GET_FILE_INFO + DESTROY, KEEPING
+     * the type guard -- the same GFI check stat() makes first
+     * (type $0F or storage $0D/$0F = directory), written inline
+     * because stat.o busts msh's $BE00 LC payload (judge
+     * A2-3548 SDK-01). A bare DESTROY here deleted regular
+     * files via rmdir() (data loss). If GFI fails, the type is
+     * unknown: do not DESTROY at all. Only the atomicity (no
+     * race window) is lost without the syscall. */
+    {
+        /* The GFI parmlist is 18 bytes (access at +3 through
+         * create_time at +14..+17) and the direct kernel writes
+         * the extended reply regardless of the count byte, so
+         * request stat()'s 12-parameter form into its 20-byte
+         * buffer shape (judge A2-3551 SDK-01: a 14-byte buffer
+         * overflowed by 4 bytes on every direct unlink/rmdir). */
+        unsigned char gfi[20];
+        unsigned char ge;
+        int isdir;
+        if ((ge = maux_mkpath(maux_path, name)) != 0)
+            return ge;
+        gfi[0] = 12;
+        gfi[1] = (unsigned char)(unsigned)maux_path;
+        gfi[2] = (unsigned)maux_path >> 8;
+        if ((ge = maux_syscall(MLI_GETINFO, gfi)) != 0)
+            return ge;          /* type unknown: never DESTROY */
+        isdir = (gfi[4] == 0x0F || gfi[7] == 0x0D || gfi[7] == 0x0F);
+        if (mode == XUNLINK_DIR && !isdir)
+            return MLI_ERR_NOTDIR;
+        if (mode == XUNLINK_FILE && isdir)
+            return MLI_ERR_ISDIR;
+    }
+    return pathcall(MLI_DESTROY, 1, name);
+}
+
 int rmdir(const char *name)
 {
-    struct stat st;
-    unsigned char e;
-    if (stat(name, &st) < 0)
-        return -1;
-    if (!S_ISDIR(st.st_mode)) {
-        errno = ENOTDIR;
-        return -1;
-    }
-    e = pathcall(MLI_DESTROY, 1, name);
+    unsigned char e = typed_destroy(XUNLINK_DIR, name);
     if (e == 0x4E) {            /* ProDOS refuses a non-empty directory */
         errno = ENOTEMPTY;
         OSERROR = e;
         return -1;
     }
-    return done(e);
+    return done(e);             /* ERR_NOTDIR ($EC) maps to ENOTDIR */
 }
 
 int unlink(const char *name)
 {
-    return done(pathcall(MLI_DESTROY, 1, name));
+    /* ERR_ISDIR ($ED) maps to EISDIR: an empty directory is no
+     * longer silently destroyed by unlink, as POSIX requires. */
+    return done(typed_destroy(XUNLINK_FILE, name));
 }
 
 int chdir(const char *name)

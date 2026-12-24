@@ -1,7 +1,9 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: wozix-maintainer <maintainer@wozix.invalid>
-Date: Fri, 11 Dec 2026 17:49:34 -0600
-Subject: [PATCH] A2-896: direct boot: a session id for every process; a look
+From f891d4e49b335632a5dc3bb0340e045397075393 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 23 Dec 2026 19:17:20 -0600
+Subject: [PATCH] [PATCH] A2-896: direct boot: a session id for every process;
+ a look
+
  at a program
 
 Byte 6 of a pid's signal row (it was spare) names the leader of the login or
@@ -28,7 +30,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  5 files changed, 58 insertions(+), 7 deletions(-)
 
 diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
-index bff94aa..8787349 100644
+index 8eb833a..d7fb1cf 100644
 --- a/inc/sc.proc.equ
 +++ b/inc/sc.proc.equ
 @@ -478,6 +478,18 @@ SYS_CRED    equ   36
@@ -47,9 +49,9 @@ index bff94aa..8787349 100644
 +* --                      none or the slot is free).
 +CRED_SETSID equ   5
 +CRED_GETSID equ   6
- PCOUNT_MLK  equ   2
- MLK_OLD     equ   1
- MLK_NEW     equ   3
+ * -- SYS_XUNLINK (apple2-lab local, patch 0046, cutseg.s
+ * -- CSEG_XU via procdev.s CSEG_XU_TRAMP): atomic, type-
+ * -- constrained DESTROY. Parm is 3 bytes [mode,
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
 index 5742012..8ec3f1e 100644
 --- a/src/kernel/process2.s
@@ -182,3 +184,6 @@ index 7b0b3ca..56ef9c3 100644
  
  *---------------------------------------------------------------
  * PRC_SET_ENTRY -- IN: A = the child's bank. Repoints the frame
+-- 
+2.53.0
+

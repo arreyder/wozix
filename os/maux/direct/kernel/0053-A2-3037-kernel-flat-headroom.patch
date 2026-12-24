@@ -1,7 +1,9 @@
-From a555d40a9cea0dcd5688f33891a4365abd8142fe Mon Sep 17 00:00:00 2001
-From: Agent 8 <agent-8@wozix.invalid>
-Date: Mon, 21 Dec 2026 03:51:33 -0600
-Subject: [PATCH] A2-3037: reclaim direct kernel flat headroom (dead routines +
+From 187ffb54778fef5a7fca25b5bf4c71d2fc14dc20 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 23 Dec 2026 19:37:52 -0600
+Subject: [PATCH] [PATCH] A2-3037: reclaim direct kernel flat headroom (dead
+ routines +
+
  LSEG cold move)
 
 Remove direct-dead routines and move two syscall/bye-time modules from the flat block to LSEG (same main RAM, no bank crossing):
@@ -15,11 +17,10 @@ Remove direct-dead routines and move two syscall/bye-time modules from the flat 
  src/kernel/lazyfree.s |  23 +-----
  src/kernel/loopseg.s  | 168 +-----------------------------------------
  src/kernel/sched.s    |  12 +--
- src/kernel/sched2.s   |   7 +-
  src/kernel/tty7.s     |   5 +-
  src/kernel/vroot.s    |  70 ++----------------
  src/test/playtest.s   |  13 ++--
- 7 files changed, 25 insertions(+), 273 deletions(-)
+ 6 files changed, 23 insertions(+), 268 deletions(-)
 
 diff --git a/src/kernel/lazyfree.s b/src/kernel/lazyfree.s
 index baa1f5d..7579a5d 100644
@@ -258,24 +259,6 @@ index af57dd1..cb2a35e 100644
  
  * SCH_DISPATCH -- shared tail for SCH_START/SCH_RESUME. Entry
  * contract: K_SW_INPID = the pid to dispatch, K_PCB_PTR = that
-diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
-index 6b58e29..d7a4340 100644
---- a/src/kernel/sched2.s
-+++ b/src/kernel/sched2.s
-@@ -100,11 +100,8 @@ SCH_WAKECHK lda   K_WAKE_PEND
-             rts
- 
- * See K.SCHED.TXT: "SCH_YIELD -- the cooperative-mode syscall"
--SCH_YIELD lda   #1
--            jsr   SCH_SWITCH
--            stz   K_RESULT
--            stz   K_RESULT_ERR
--            rts
-+* A2-3037: SCH_YIELD removed from the direct image -- no kdisp entry
-+* (the cooperative-mode syscall lives in the hosted test tables).
- 
- * See K.SCHED.TXT: "SCH_SLEEP -- A = wait channel (nonzero"
- SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
 diff --git a/src/kernel/tty7.s b/src/kernel/tty7.s
 index b2b77c0..431c895 100644
 --- a/src/kernel/tty7.s

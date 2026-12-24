@@ -587,6 +587,10 @@ static void do_syscall(void)
         sys_ok();
         return;
     }
+    case 37: /* SYS_XUNLINK: sim kernel has no typed destroy; NOSYS
+       so SDK unlink/rmdir degrade to bare DESTROY (0xC1) */
+        sys_err(0xE2);
+        return;
     default:
         fprintf(stderr, "cmdsim: unimplemented syscall Y=%u parm=%04X\n",
                 y, parm);

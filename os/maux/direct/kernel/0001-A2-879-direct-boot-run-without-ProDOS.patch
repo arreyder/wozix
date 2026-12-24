@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: wozix-maintainer <maintainer@wozix.invalid>
-Date: Fri, 11 Dec 2026 09:18:06 -0600
-Subject: [PATCH] A2-879: direct boot: run without ProDOS
+From 3673167c666282cb927ce743b913873d4554d201 Mon Sep 17 00:00:00 2001
+From: apple2-lab <apple2-lab@wozix.invalid>
+Date: Wed, 23 Dec 2026 19:37:07 -0600
+Subject: [PATCH] [PATCH] A2-879: direct boot: run without ProDOS
 
 For the a2boot direct-boot image only; the ProDOS build does not apply this.
 
@@ -20,14 +20,14 @@ drains it; transmit raises it for one byte at a time.
  inc/direct.equ       |   4 +
  src/bin/bye.s        |   4 +-
  src/kernel/loopseg.s | 109 +++---------
- src/kernel/procdev.s | 232 ++++++++++---------------
+ src/kernel/procdev.s | 230 ++++++++++---------------
  src/kernel/procmli.s |  55 +-----
  src/kernel/procnet.s |  14 +-
  src/kernel/ser.s     |  68 +++++++-
- src/kernel/vroot.s   | 122 +------------
+ src/kernel/vroot.s   | 122 +-------------
  src/test/playtest.s  |   1 +
- src/test/playtestb.s | 392 ++-----------------------------------------
- 10 files changed, 225 insertions(+), 776 deletions(-)
+ src/test/playtestb.s | 392 +++----------------------------------------
+ 10 files changed, 225 insertions(+), 774 deletions(-)
  create mode 100644 inc/direct.equ
 
 diff --git a/inc/direct.equ b/inc/direct.equ
@@ -180,7 +180,7 @@ index 31106d5..dd26123 100644
 +            jmp   PRC_RET_OK_A
 +LP_DEVNM    asc   '/dev'
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 0a56f6d..2755c10 100644
+index 8d45bbd..6b6d0a8 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -372,15 +372,8 @@ KSEG_RELOAD
@@ -201,14 +201,12 @@ index 0a56f6d..2755c10 100644
  
  *-- CSEG_SA_TRAMP / CSEG_RN_TRAMP -- the kdisp 32/33 flat
  *-- guards (A2-735 reconciliation of 0024 onto lazy CSEG):
-@@ -391,12 +384,30 @@ CSEG_ENTER  jsr   KSEG_CALL
+@@ -391,10 +384,30 @@ CSEG_ENTER  jsr   KSEG_CALL
  *-- is set and KSEG_CALL reaches the bodies under bank 1
  *-- (their PCPY/VSEG_PATH/VFS_GO calls are bank-independent
  *-- flat/CSEG code; only loader stores need the select).
 -CSEG_SA_TRAMP
--            lda   K_CUTDONE
--            beq   CSEG_REFUSE
--            jsr   KSEG_CALL
+-            jsr   CSEG_GUARD
 -            da    CSEG_SA
 -            rts                   ;A2-843: resume here
 +CSEG_SA_TRAMP                           ;direct: SETATTR is a call
@@ -236,9 +234,9 @@ index 0a56f6d..2755c10 100644
 +            jmp   PRC_FAIL_A
 +:ret        rts
  CSEG_RN_TRAMP
-             lda   K_CUTDONE
-             beq   CSEG_REFUSE
-@@ -450,78 +461,81 @@ CSEG_REFUSE lda   #ERR_NOSYS
+             jsr   CSEG_GUARD
+             da    CSEG_RN
+@@ -464,78 +477,81 @@ CSEG_REFUSE lda   #ERR_NOSYS
  * -- PRC_RET_OK_A); or A = errno (jmp PRC_FAIL_A -- engine
  * -- bytes pass through; non-VFS path is MLIE_NOVOL, bad
  * -- pcount ERR_INVAL).
@@ -376,7 +374,7 @@ index 0a56f6d..2755c10 100644
  SF_LK_FAIL  jmp   PRC_FAIL_A
  SF_LK_BADVFS lda  #MLIE_NOVOL       ;no VFS mount serves it
              jmp   PRC_FAIL_A
-@@ -598,67 +612,8 @@ KSEG_LD3    sta   KL_DESTHI
+@@ -612,67 +628,8 @@ KSEG_LD3    sta   KL_DESTHI
  * zeroed by the time PRC_INIT reaches this call, so PRC_ALLC_IBF
  * (inside KSEG_LOAD's own PMLI_OPN_CALL bracket) is safe here.
  *---------------------------------------------------------------
@@ -446,7 +444,7 @@ index 0a56f6d..2755c10 100644
  K_VFSVEC    da    VFS_NO
  K_VFSERR    dfb   0
  VFS_NO      sec
-@@ -1003,18 +958,9 @@ PC_SLOT     ds    1                ;0 create / 65 rename
+@@ -1017,18 +974,9 @@ PC_SLOT     ds    1                ;0 create / 65 rename
  PC_ENT      ds    1                ;1-based entry no. (FCB+6)
  PC_DIR      ds    1                ;0 = the entry is a directory
  
@@ -1293,3 +1291,6 @@ index d2520d1..66ce35c 100644
 -            bne   :pass2
 -            sta   R_VC_CK
 -            rts
+-- 
+2.53.0
+

@@ -1,7 +1,9 @@
-From 30f73a7a02c55b60231ed4335abd76c117b31b98 Mon Sep 17 00:00:00 2001
+From 04765b95a08dd618064a6bcc9a706a57a0a3ff16 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Mon, 14 Dec 2026 20:33:42 -0600
-Subject: [PATCH] Direct kernel: omit the hosted cutover/bye/VFS-loader dead
+Date: Wed, 23 Dec 2026 19:37:39 -0600
+Subject: [PATCH] [PATCH] Direct kernel: omit the hosted cutover/bye/VFS-loader
+ dead
+
  code (A2-1081)
 
 The direct image never cuts over, never loads KSEG/LSEG from disk (the
@@ -25,9 +27,9 @@ Hosted/ProDOS builds keep every one of these; only the direct build
 omits them.
 ---
  src/kernel/kdevblk.s |  44 ----
- src/kernel/procdev.s | 588 +------------------------------------------
+ src/kernel/procdev.s | 598 ++-----------------------------------------
  src/test/playtest.s  |  23 +-
- 3 files changed, 14 insertions(+), 641 deletions(-)
+ 3 files changed, 18 insertions(+), 647 deletions(-)
 
 diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
 index 9d7fcbf..aa1a004 100644
@@ -82,7 +84,7 @@ index 9d7fcbf..aa1a004 100644
 -            bra   :next
 -:mdone      rts
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 3eba4bd..8d703c1 100644
+index 1107e66..c042a93 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -34,201 +34,10 @@
@@ -341,20 +343,42 @@ index 3eba4bd..8d703c1 100644
  
  *-- CSEG_ENTER -- SYS_CUTOVER's flat half (kdisp.s entry 31).
  *-- KSEG_CALL selects the segment bank -- read RAM +
-@@ -406,11 +176,7 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
+@@ -406,17 +176,13 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
              jmp   PRC_FAIL_A
  :ret        rts
  CSEG_RN_TRAMP
--            lda   K_CUTDONE
--            beq   CSEG_REFUSE
--            jsr   KSEG_CALL
+-            jsr   CSEG_GUARD
 -            da    CSEG_RN
 -            rts                   ;A2-843: not REFUSE
 +            jmp   CSEG_REFUSE     ;direct: no cutover, so no CSEG
+ *-- CSEG_XU_TRAMP -- kdisp 37 flat guard (patch 0046), the
+ *-- 32/33 shape: pre-cutover refuse ERR_NOSYS (the SDK's
+ *-- typed_destroy then degrades to bare DESTROY); post-
+ *-- cutover KSEG_CALL reaches CSEG_XU under bank 1.
+ CSEG_XU_TRAMP
+-            jsr   CSEG_GUARD
+-            da    CSEG_XU
+-            rts
++            jmp   CSEG_REFUSE     ;direct: no cutover, so no CSEG
+ *-- CSEG_GUARD -- shared K_CUTDONE gate for the SA/RN/XU
+ *-- trampolines (A2-3535 flat reclaim): each trampoline is
+ *-- `jsr CSEG_GUARD; da <target>; rts`. Post-cutover the guard
+@@ -429,11 +195,9 @@ CSEG_XU_TRAMP
+ *-- play image that label is the LIVE DEVLIST handler (the
+ *-- A2-746 false-success bug); segment-less images keep their
+ *-- own ERR_NOSYS stub in procdevs.s.
+-CSEG_GUARD  lda   K_CUTDONE
+-            beq   :gref
+-            jmp   KSEG_CALL
+-:gref       pla
+-            pla
++*-- (CSEG_GUARD deleted in direct images by 0021: no cutover,
++*-- so no CSEG; the SA/RN/XU trampolines above stub straight
++*-- to CSEG_REFUSE. Play images keep the guard.)
+ CSEG_REFUSE lda   #ERR_NOSYS
+             jmp   PRC_FAIL_A
  *-- A2-747: the kdisp 34/35 guards are GONE -- CSEG_SF/
- *-- CSEG_LK run FLAT below (after CSEG_REFUSE), probe via
- *-- the VFS_PROBE gate both ways (pre-cutover direct
-@@ -527,67 +293,8 @@ CSEG_LK     lda   #5                    ;direct: link(old, new)
+@@ -543,67 +307,8 @@ CSEG_LK     lda   #5                    ;direct: link(old, new)
              jmp   PRC_FAIL_A
  :ret        rts
  
@@ -422,7 +446,7 @@ index 3eba4bd..8d703c1 100644
  
  *---------------------------------------------------------------
  * KSEG_BOOT -- PRC_INIT's ONE call site (process.s),
-@@ -606,40 +313,9 @@ KSEG_LD3    sta   KL_DESTHI
+@@ -622,40 +327,9 @@ KSEG_LD3    sta   KL_DESTHI
  KSEG_BOOT   rts                          ;direct: KSEG and LSEG are
                                           ;already in place
  K_VFSVEC    da    VFS_NO
@@ -463,7 +487,7 @@ index 3eba4bd..8d703c1 100644
  * -- VFS_GO: the staged VREQ through VSEG_REQ, held like an MLI
  * -- call (K_NOSWITCH, cleared by VSEG_REQ), $C073 back to
  * -- K_CURBANK. A/Z = error.
-@@ -650,29 +326,6 @@ VFS_GO      inc   K_NOSWITCH
+@@ -666,29 +340,6 @@ VFS_GO      inc   K_NOSWITCH
  * -- sits under the SmartPort firmware and its IRQ
              jmp   VSEG_REQ
  
@@ -493,7 +517,7 @@ index 3eba4bd..8d703c1 100644
  * -- VFS wrappers -- BOOT-RESIDENT FLAT (A2-744): the bodies
  * -- 0024 moved into LC COMMON (cutseg.s) are back in flat,
  * -- so pre-cutover /mnt/MINIX/* ops and ProDOS CREATE/
-@@ -681,86 +334,16 @@ VFS_DISP    cpy   #VH_RDCH
+@@ -697,86 +348,16 @@ VFS_DISP    cpy   #VH_RDCH
  * -- names (VFS_DISP/procfd2 references unchanged); the
  * -- VFS_* aliases are the jsr entry points flat callers
  * -- use. VFS_GO stays flat (the island entry every
@@ -583,7 +607,7 @@ index 3eba4bd..8d703c1 100644
  CSEG_RNEW   jsr   VSEG_NEW
              tya
              and   #$7F
-@@ -913,167 +496,18 @@ PMLI_BLK_RET
+@@ -929,167 +510,18 @@ PMLI_BLK_RET
              rts
  
  *---------------------------------------------------------------
@@ -808,3 +832,6 @@ index ffa21af..d287378 100644
  CSEG_LOW
              org   CSEG_ORG
              put   ../kernel/cutseg.s
+-- 
+2.53.0
+

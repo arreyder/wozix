@@ -20,8 +20,14 @@ and are not allocated here.
 | 28 | `SYS_NET` | networking (Agent 1) | 0005–0006 | emulator qualified |
 | 29 | `SYS_KSTAT` | observability (Agent 3) | 0008 | implemented; 4 upstream checks fail (fix pending) |
 | 30 | `SYS_POLL` | apple2-lab core (integration) | 0010 | emulator qualified (candidate) |
-| 31 | reserved | apple2-lab core | — | spare |
-| 32–39 | networking: sockets, readiness, link control | Agent 1 | — | **reserved** |
+| 31 | `SYS_CUTOVER` | apple2-lab core (VFS) | 0023 | emulator qualified |
+| 32 | `SYS_VSETATTR` | apple2-lab core (VFS) | 0024 | emulator qualified |
+| 33 | `SYS_VRENAME` | apple2-lab core (VFS) | 0024 | emulator qualified |
+| 34 | `SYS_VSTATFS` | apple2-lab core (VFS) | 0025 | emulator qualified |
+| 35 | `SYS_VLINK` | apple2-lab core (VFS) | 0025 | emulator qualified |
+| 36 | reserved in play images (direct kernel patch 0006 assigns `SYS_CRED` there, A2-893) | apple2-lab core | direct 0006 | play images: `ERR_NOSYS` stub entry |
+| 37 | `SYS_XUNLINK` | apple2-lab core (VFS) | 0047 | implemented (A2-3523/A2-3535); atomic type-constrained DESTROY, parm `[mode, pathname_lo, pathname_hi]`, mode FILE refuses directories (`ERR_ISDIR $ED`), mode DIR refuses non-directories (`ERR_NOTDIR $EC`); both codes are the existing VFS gap codes `osmaperrno` already maps, so no new errno allocation; CSEG body behind a flat NOSYS guard trampoline, SDK degrades to bare DESTROY pre-cutover |
+| 37–39 | networking: sockets, readiness, link control | Agent 1 | — | **reserved** |
 | 40–47 | devices and drivers: `SYS_DEVCTL`, buffered devices, timers | integration/architecture | — | **reserved** |
 | 48–55 | userland support (environment, terminal, process info beyond KSTAT) | Agent 3 | — | **reserved** |
 | 56–63 | experiments; must not ship in a merged image | anyone | — | — |

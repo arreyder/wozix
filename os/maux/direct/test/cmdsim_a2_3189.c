@@ -367,6 +367,10 @@ static void do_syscall(void) {
         if (getenv("CMDSIM_TRACE") && fd >= 3) fprintf(stderr, "WRITE fd=%u pos=%zu req=%u\n", fd, fds[fd].pos, req);
         ret_a = 0; ret_carry = 0; return;
     }
+    case 37: /* SYS_XUNLINK: sim kernel has no typed destroy; NOSYS
+       so SDK unlink/rmdir degrade to bare DESTROY (0xC1) */
+        sys_err(0xE2);
+        return;
     default:
         fprintf(stderr, "cmdsim: unimplemented syscall Y=%u parm=%04X\n", y, parm);
         sys_err(0x45); return;

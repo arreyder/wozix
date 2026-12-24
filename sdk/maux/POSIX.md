@@ -99,10 +99,19 @@ directory in the image, or write a plain file into an already-staged
 directory such as `/var/run` (where `netd` keeps its state); `a2mux`'s
 session rendezvous moved from `/var/run/a2mux/<name>` to a
 `/var/run/a2mux-<name>` file for exactly this reason (A2-1585).
-**rmdir**
-checks that the path is a directory (ENOTDIR) and maps ProDOS's refusal to
-destroy a non-empty directory to ENOTEMPTY. **unlink** = DESTROY (it also
-removes an empty directory; POSIX would refuse). **umask** does nothing
+**rmdir** and **unlink** go through `SYS_XUNLINK` (kernel patch 0047): the
+kernel checks the operand's type in the same syscall body as the DESTROY,
+so rmdir refuses a regular file with ENOTDIR and unlink refuses a directory
+with EISDIR, atomically (no userland stat race). rmdir maps ProDOS's refusal
+to destroy a non-empty directory to ENOTEMPTY. On a stock kernel without
+`SYS_XUNLINK` (including direct images, where the syscall is stubbed) both
+degrade to a GET_FILE_INFO type guard + bare DESTROY (the check `stat()`
+makes first, written inline because `stat.o` busts `msh`'s $BE00 payload):
+the guard still refuses the wrong type (ENOTDIR/EISDIR) and a path whose
+type cannot be established is never destroyed, but the type-swap race
+window returns. **remove** is
+the cc65 library's, over the legacy DESTROY: it keeps its old meaning on
+both kernels. **umask** does nothing
 (returns 022). **access** derives from the stat mode.
 
 **Phase 4b VFS wiring (A2-732, lab patch 0024).** `rename`, `chmod`,

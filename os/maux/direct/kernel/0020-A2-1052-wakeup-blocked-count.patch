@@ -1,9 +1,9 @@
-From 6b78571ab49cfe1dd0d442536d15dacb9e1e7927 Mon Sep 17 00:00:00 2001
+From 05513f6b0d47471afe20dece9cec429615da3696 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Mon, 14 Dec 2026 12:34:37 -0600
-Subject: [PATCH] A2-1052: blocked-count wakeup early-exit funded by
- PCB_PTR_FOR shrink
+Date: Wed, 23 Dec 2026 19:37:21 -0600
+Subject: [PATCH] [PATCH] A2-1052: blocked-count wakeup early-exit funded by
 
+ PCB_PTR_FOR shrink
 ---
  src/kernel/sched.s      | 64 ++++++++++++++++++++++++-----------------
  src/kernel/sched2.s     | 59 +++++++++++++++++++++++++++----------
@@ -109,7 +109,7 @@ index 808bb49..74a3a05 100644
              sta   K_CWD_PTR+1
              rts
 diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
-index 6185371..4f391d1 100644
+index b351229..46bb7a5 100644
 --- a/src/kernel/sched2.s
 +++ b/src/kernel/sched2.s
 @@ -54,10 +54,7 @@ SCH_TICK  jsr   KSTAT_TCKT
@@ -143,7 +143,7 @@ index 6185371..4f391d1 100644
 +            rts
  
  * See K.SCHED.TXT: "SCH_YIELD -- the cooperative-mode syscall"
- SCH_YIELD lda   #1
+ * A2-3535: SCH_YIELD moved to src/test/sched.common.s (its only
 @@ -122,12 +124,26 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
              ldy   #PCB_WCHAN
              sta   (K_PCB_PTR),y
@@ -205,10 +205,10 @@ index 6185371..4f391d1 100644
              beq   :nowk                    ;SCH_TICK to run a
              sta   K_WAKE_PEND              ;woken process next
 diff --git a/src/test/sched.common.s b/src/test/sched.common.s
-index 3dc3891..214de55 100644
+index c50b5d6..7a78487 100644
 --- a/src/test/sched.common.s
 +++ b/src/test/sched.common.s
-@@ -157,6 +157,9 @@ BLOCK_PID   pha                          ;pid, for the shadow
+@@ -172,6 +172,9 @@ BLOCK_PID   pha                          ;pid, for the shadow
              ply                        ;3rd write (WAKE-1):
              txa                        ;the wait shadow,
              sta   K_WAIT_SHD,y         ;main, after bracket

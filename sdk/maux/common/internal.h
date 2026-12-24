@@ -47,6 +47,17 @@ void maux_env_sync_cc65(void);
 #define MLI_SETEOF  0xD0
 #define MLI_GETEOF  0xD1
 
+/* SYS_XUNLINK (37, kernel patch 0047): atomic type-checked
+ * DESTROY; parm [mode, pathname_lo, pathname_hi]. 37 is the
+ * next free dispatch slot on current main (31-35 are the
+ * merged CUTOVER/VSETATTR/VRENAME/VSTATFS/VLINK; direct
+ * images own 36 for SYS_CRED). */
+#define SYS_XUNLINK    37
+#define XUNLINK_FILE   1          /* refuse directories (EISDIR) */
+#define XUNLINK_DIR    2          /* refuse non-dirs (ENOTDIR) */
+#define MLI_ERR_ISDIR  0xED       /* kernel ERR_ISDIR (VFS gap code) */
+#define MLI_ERR_NOTDIR 0xEC       /* kernel ERR_NOTDIR (VFS gap code) */
+
 /* maux process calls (inc/sc.proc.equ) */
 #define SYS_PSTAT   6
 #define SYS_CLOCK   7

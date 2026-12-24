@@ -123,6 +123,8 @@ ENTRY       sta   $CF24
             beq   T_CREATE
             cmp   #$C1
             beq   T_DESTROY
+            cmp   #$25
+            beq   T_XUNLINK
             cmp   #$C3
             beq   T_SFI
             cmp   #$C4
@@ -145,6 +147,7 @@ T_VSETATTR  jmp   DOVSETATTR
 T_VLINK     jmp   DOVLINK
 T_CREATE    jmp   DOCREATE
 T_DESTROY   jmp   DODESTROY
+T_XUNLINK   jmp   DOXUNLINK
 T_SFI       jmp   DOSFI
 T_GFI       jmp   DOGFI
 T_GETPFX    jmp   DOGETPFX
@@ -445,6 +448,11 @@ DOCREATE    jsr   MATCHSLOT
 :cr_err     jmp   FAIL
 
 * DESTROY C1: missing -> $46; per-slot DERR; success clears exists/length.
+* -- XUNLINK 37: sim kernel has no typed destroy; post
+* -- ERR_NOSYS ($E2) so SDK unlink/rmdir degrade to bare
+* -- DESTROY ($C1) exactly like stock/direct kernels.
+DOXUNLINK   lda   #$E2
+            jmp   FAIL
 DODESTROY  jsr   MATCHSLOT
             bcc   :ds_match
             jmp   :ds_fail
