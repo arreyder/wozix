@@ -4,7 +4,7 @@
  * demand-miss compute), (c) predictive WPU (observer hints + worker
  * pump ahead of demand). Plus coherency negatives: mid-stream
  * mutation, stale queued job, bank-switch/$C073 invalidation,
- * MMIO-reset invalidation, outside-watch write non-invalidation,
+ * reset invalidation, outside-watch write non-invalidation,
  * mispredicted stride, queue-full backpressure, bounds. */
 #include <stdio.h>
 #include <string.h>
@@ -165,21 +165,17 @@ int main(void)
     check(wpu_predict_digest(&svc, WATCH_BASE, BLK, 0, &d) == 0, "no stale bank0 hit after $C073");
     check(wpu_predict_bank_switch(&svc, 4) == -1, "bank 4 rejected");
 
-    /* --- MMIO reset invalidates speculative work --- */
+    /* --- reset invalidation discards speculative work --- */
     { wpu_mmio_t m;
       fresh_svc(&svc);
       wpu_predict_enqueue(&svc, WATCH_BASE, BLK, 0);
       wpu_predict_pump(&svc, 8);
-      memset(&m, 0, sizeof m);
-      wpu_mmio_attach_predict(&m, &svc);
-      wpu_mmio_reset(&m);
-      check(m.predict == &svc, "predict ptr survives mmio reset");
-      check(svc.stats.invalidations >= 1, "mmio reset invalidates");
-      check(wpu_predict_digest(&svc, WATCH_BASE, BLK, 0, &d) == 0, "miss after mmio reset");
-      /* NULL predict (existing suites' configuration) unaffected */
+      wpu_predict_invalidate_all(&svc, WPU_PRED_INV_RESET);
+      check(svc.stats.invalidations >= 1, "reset invalidation invalidates");
+      check(wpu_predict_digest(&svc, WATCH_BASE, BLK, 0, &d) == 0, "miss after reset invalidation");
       memset(&m, 0, sizeof m);
       wpu_mmio_reset(&m);
-      check(wpu_mmio_read(&m, WPU_REG_ID) == WPU_ID_VALUE, "mmio reset ok with NULL predict");
+      check(wpu_mmio_read(&m, WPU_MMIO_REG_ID) == WPU_ID_VALUE, "mmio reset ok");
     }
 
     /* --- mispredicted stride: pattern break, zero corruption --- */

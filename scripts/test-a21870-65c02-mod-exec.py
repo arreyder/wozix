@@ -76,7 +76,8 @@ def build_oracle(work):
          RT / "src/wpu_verify.c", RT / "src/wpu_vm.c",
          RT / "src/wpu_rp2350_bridge.c", RP / "src/wpu_crc.c",
          RP / "src/wpu_ring.c", RP / "src/wpu_proto.c",
-         RP / "src/wpu_board_a2pico2.c", RP / "src/wpu_board_cogs.c"])
+         RP / "src/wpu_board_a2pico2.c", RP / "src/wpu_board_cogs.c",
+         RP / "src/wpu_board_cogs_open.c"])
     out = run([work / "mod_exec_oracle"])
     (work / "oracle.log").write_text(out)
     req = bytes.fromhex(re.search(r"^REQ=([0-9a-f]+)$", out, re.M).group(1))

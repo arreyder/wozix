@@ -125,12 +125,12 @@ static void mmio_write(uint8_t off, uint8_t val)
     /* E2E demand op (10): the guest asks for the chained CRC of a range;
      * the bridge serves each block from the coherent predictor cache or
      * recomputes. The result lands in R0..R3 and STATUS.READY. */
-    if (off == WPU_REG_CTRL && (val & WPU_CTRL_START) &&
+    if (off == WPU_MMIO_REG_CTRL && (val & WPU_CTRL_START) &&
         ((val & 0x0Fu) == 0x0Au || (val & 0x0Fu) == 0x0Bu)) {
-        uint16_t addr = (uint16_t)(mmio_s.regs[WPU_REG_A0] |
-                                   ((uint16_t)mmio_s.regs[WPU_REG_A0 + 1] << 8));
-        uint16_t len = (uint16_t)(mmio_s.regs[WPU_REG_B0] |
-                                  ((uint16_t)mmio_s.regs[WPU_REG_B0 + 1] << 8));
+        uint16_t addr = (uint16_t)(mmio_s.regs[WPU_MMIO_REG_A0] |
+                                   ((uint16_t)mmio_s.regs[WPU_MMIO_REG_A0 + 1] << 8));
+        uint16_t len = (uint16_t)(mmio_s.regs[WPU_MMIO_REG_B0] |
+                                  ((uint16_t)mmio_s.regs[WPU_MMIO_REG_B0 + 1] << 8));
         uint32_t crc = 0u; /* fresh digest: 0 = zlib combine convention */
         uint32_t off2 = 0u;
         uint8_t any_hit = 0u;
@@ -138,10 +138,10 @@ static void mmio_write(uint8_t off, uint8_t val)
         if ((val & 0x0Fu) == 0x0Bu) {
             /* seeded/running demand: the guest wrote the running digest
              * to R0..R3 before the strobe (A2-1685). */
-            crc = (uint32_t)mmio_s.regs[WPU_REG_R0] |
-                  ((uint32_t)mmio_s.regs[WPU_REG_R0 + 1] << 8) |
-                  ((uint32_t)mmio_s.regs[WPU_REG_R0 + 2] << 16) |
-                  ((uint32_t)mmio_s.regs[WPU_REG_R0 + 3] << 24);
+            crc = (uint32_t)mmio_s.regs[WPU_MMIO_REG_R0] |
+                  ((uint32_t)mmio_s.regs[WPU_MMIO_REG_R0 + 1] << 8) |
+                  ((uint32_t)mmio_s.regs[WPU_MMIO_REG_R0 + 2] << 16) |
+                  ((uint32_t)mmio_s.regs[WPU_MMIO_REG_R0 + 3] << 24);
         }
         if (chunk == 0u) {
             chunk = BLK;
@@ -162,12 +162,12 @@ static void mmio_write(uint8_t off, uint8_t val)
             any_hit |= served;
             off2 += n;
         }
-        mmio_s.regs[WPU_REG_R0] = (uint8_t)(crc & 0xFFu);
-        mmio_s.regs[WPU_REG_R0 + 1] = (uint8_t)((crc >> 8) & 0xFFu);
-        mmio_s.regs[WPU_REG_R0 + 2] = (uint8_t)((crc >> 16) & 0xFFu);
-        mmio_s.regs[WPU_REG_R0 + 3] = (uint8_t)((crc >> 24) & 0xFFu);
-        mmio_s.regs[WPU_REG_STATUS] = WPU_STATUS_READY;
-        mmio_s.regs[WPU_REG_CTRL] =
+        mmio_s.regs[WPU_MMIO_REG_R0] = (uint8_t)(crc & 0xFFu);
+        mmio_s.regs[WPU_MMIO_REG_R0 + 1] = (uint8_t)((crc >> 8) & 0xFFu);
+        mmio_s.regs[WPU_MMIO_REG_R0 + 2] = (uint8_t)((crc >> 16) & 0xFFu);
+        mmio_s.regs[WPU_MMIO_REG_R0 + 3] = (uint8_t)((crc >> 24) & 0xFFu);
+        mmio_s.regs[WPU_MMIO_REG_STATUS] = WPU_STATUS_READY;
+        mmio_s.regs[WPU_MMIO_REG_CTRL] =
             (uint8_t)((val & 0x0Fu) | (any_hit ? 0x40u : 0u));
         (void)wpu_e2e_bridge_worker(&br, 8u);
         return;
@@ -330,22 +330,22 @@ static uint16_t emit_halt(void)
 static void emit_demand(uint16_t addr, uint16_t len)
 {
     lda_imm(0x0A);
-    sta_abs(MMIO_BASE + WPU_REG_CTRL);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_CTRL);
     lda_imm((uint8_t)addr);
-    sta_abs(MMIO_BASE + WPU_REG_A0);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_A0);
     lda_imm((uint8_t)(addr >> 8));
-    sta_abs(MMIO_BASE + WPU_REG_A0 + 1);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_A0 + 1);
     lda_imm((uint8_t)len);
-    sta_abs(MMIO_BASE + WPU_REG_B0);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_B0);
     lda_imm((uint8_t)(len >> 8));
-    sta_abs(MMIO_BASE + WPU_REG_B0 + 1);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_B0 + 1);
     lda_imm(0x8A);
-    sta_abs(MMIO_BASE + WPU_REG_CTRL); /* START | 10 */
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_CTRL); /* START | 10 */
     {
         uint16_t poll = here();
         int s;
         eb(0xAD);
-        ew(MMIO_BASE + WPU_REG_STATUS);
+        ew(MMIO_BASE + WPU_MMIO_REG_STATUS);
         eb(0x29);
         eb(0x80); /* AND #$80 */
         s = emit_branch(0xF0); /* BEQ poll */
@@ -355,7 +355,7 @@ static void emit_demand(uint16_t addr, uint16_t len)
         unsigned k;
         for (k = 0u; k < 4u; k++) {
             eb(0xAD);
-            ew((uint16_t)(MMIO_BASE + WPU_REG_R0 + k));
+            ew((uint16_t)(MMIO_BASE + WPU_MMIO_REG_R0 + k));
             sta_abs((uint16_t)(0x0300u + k));
         }
     }
@@ -368,26 +368,26 @@ static void emit_demand_seeded(uint16_t addr, uint16_t len)
 {
     unsigned k;
     lda_imm(0x0B);
-    sta_abs(MMIO_BASE + WPU_REG_CTRL);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_CTRL);
     lda_imm((uint8_t)addr);
-    sta_abs(MMIO_BASE + WPU_REG_A0);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_A0);
     lda_imm((uint8_t)(addr >> 8));
-    sta_abs(MMIO_BASE + WPU_REG_A0 + 1);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_A0 + 1);
     lda_imm((uint8_t)len);
-    sta_abs(MMIO_BASE + WPU_REG_B0);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_B0);
     lda_imm((uint8_t)(len >> 8));
-    sta_abs(MMIO_BASE + WPU_REG_B0 + 1);
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_B0 + 1);
     for (k = 0u; k < 4u; k++) {
         lda_zp((uint8_t)(0x20u + k));
-        sta_abs((uint16_t)(MMIO_BASE + WPU_REG_R0 + k));
+        sta_abs((uint16_t)(MMIO_BASE + WPU_MMIO_REG_R0 + k));
     }
     lda_imm(0x8B);
-    sta_abs(MMIO_BASE + WPU_REG_CTRL); /* START | 11 */
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_CTRL); /* START | 11 */
     {
         uint16_t poll = here();
         int s;
         eb(0xAD);
-        ew(MMIO_BASE + WPU_REG_STATUS);
+        ew(MMIO_BASE + WPU_MMIO_REG_STATUS);
         eb(0x29);
         eb(0x80); /* AND #$80 */
         s = emit_branch(0xF0); /* BEQ poll */
@@ -395,10 +395,10 @@ static void emit_demand_seeded(uint16_t addr, uint16_t len)
     }
     for (k = 0u; k < 4u; k++) {
         eb(0xAD);
-        ew((uint16_t)(MMIO_BASE + WPU_REG_R0 + k));
+        ew((uint16_t)(MMIO_BASE + WPU_MMIO_REG_R0 + k));
         sta_abs((uint16_t)(0x0300u + k));
         eb(0xAD);
-        ew((uint16_t)(MMIO_BASE + WPU_REG_R0 + k));
+        ew((uint16_t)(MMIO_BASE + WPU_MMIO_REG_R0 + k));
         sta_zp((uint8_t)(0x20u + k));
     }
 }
@@ -514,12 +514,12 @@ static uint16_t build_reactive(void)
     lda_imm(0x00);
     sta_zp(0x26);
     lda_imm((uint8_t)(0x80 | 4));
-    sta_abs(MMIO_BASE + WPU_REG_CTRL); /* CRC32-INIT */
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_CTRL); /* CRC32-INIT */
     emit_init(DATA, (unsigned)g_len);
     loop = here();
     eb(0xB1);
     eb(0x30);
-    sta_abs(MMIO_BASE + WPU_REG_FEED); /* FEED */
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_FEED); /* FEED */
     eb(0xC9);
     eb(0x5A); /* CMP #$5A */
     {
@@ -552,10 +552,10 @@ static uint16_t build_reactive(void)
     eb(0x25);
     emit_branch_to(0xD0, loop);
     lda_imm((uint8_t)(0x80 | 5));
-    sta_abs(MMIO_BASE + WPU_REG_CTRL); /* CRC-FINAL */
+    sta_abs(MMIO_BASE + WPU_MMIO_REG_CTRL); /* CRC-FINAL */
     for (k = 0u; k < 4u; k++) {
         eb(0xAD);
-        ew((uint16_t)(MMIO_BASE + WPU_REG_R0 + k));
+        ew((uint16_t)(MMIO_BASE + WPU_MMIO_REG_R0 + k));
         sta_abs((uint16_t)(0x0300u + k));
     }
     lda_zp(0x26);

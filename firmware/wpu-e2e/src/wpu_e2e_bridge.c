@@ -40,7 +40,6 @@ int wpu_e2e_bridge_init(wpu_e2e_bridge_t *b, const uint8_t *mem, size_t mem_len,
     wpu_predict_observer(&b->pred, 1);
     wpu_snoop_init(&b->snoop, &b->pred, WPU_E2E_DEFAULT_BLOCK);
     wpu_mmio_reset(&b->mmio);
-    wpu_mmio_attach_predict(&b->mmio, &b->pred);
     b->bank = b->pred.bank;
     return 0;
 }
