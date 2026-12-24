@@ -148,6 +148,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_a2fpga_coproc_window
 	./build/test_proactive_multired
 	python3 -I -B test/bench_zero_copy_cycles.py
+	python3 -I -B test/bench_zero_copy_cycles.py --negative-control
 	sh test/check_gh18.sh
 	python3 -I -B $(SYNTH_GATE) --selftest
 	python3 -I -B $(PAR_GATE) --selftest
