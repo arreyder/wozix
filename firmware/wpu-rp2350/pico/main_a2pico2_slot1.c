@@ -225,11 +225,27 @@ static void wpu_core1(void)
         wpu_a2pico2_window_t win;
         uint32_t epoch;
 
-        /* The reset IRQ alone releases and re-arms; polling here must not. */
-        while (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR))
-            tight_loop_contents();
-        epoch = g_epoch;
-        v = pio_sm_get(pio0, WPU_SM_ADDR);
+        /* The reset IRQ alone releases and re-arms; polling here must not.
+         * FW-02: the final nonempty check, the epoch snapshot and the
+         * dequeue are one masked section. A RESET fall+rise inside it
+         * reinitializes the addr FIFO and bumps g_epoch, so without
+         * masking the loop could snapshot the NEW epoch and then dequeue
+         * from the reinitialized (empty) FIFO, desyncing write pairing.
+         * Masked, the reset edge stays pending until after the dequeue:
+         * the latched cycle is then dropped by the epoch checks below
+         * and the next cycle starts aligned. Retry while empty. */
+        for (;;) {
+            irq_state = save_and_disable_interrupts();
+            if (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR)) {
+                restore_interrupts(irq_state);
+                tight_loop_contents();
+                continue;
+            }
+            epoch = g_epoch;
+            v = pio_sm_get(pio0, WPU_SM_ADDR);
+            restore_interrupts(irq_state);
+            break;
+        }
         lat = wpu_a2pico2_decode_latched(v);
 
         win = wpu_a2pico2_slot1_window(lat.addr12, 1);
@@ -238,9 +254,18 @@ static void wpu_core1(void)
                 uint8_t reply = wpu_mmio_read(&g_mmio, lat.addr12 & 0x0Fu);
 
                 /* The read SM drives as soon as it has a byte: never queue
-                 * one for a cycle that RESET has since cut off. */
+                 * one for a cycle that is no longer current (FW-01). The
+                 * reply is bound to its originating cycle by requiring,
+                 * under masked interrupts: same epoch, ENBL still low
+                 * (the selected read is still on the bus), and no newer
+                 * latched cycle waiting in the addr FIFO (an ENBL rise
+                 * plus a following write/IOSEL fall would have latched
+                 * one there). The read SM rechecks ENBL before enabling
+                 * its outputs and discards the byte if ENBL has risen. */
                 irq_state = save_and_disable_interrupts();
                 if (epoch == g_epoch && g_bus.sm_enabled &&
+                    !gpio_get(WPU_A2P2_GPIO_ENBL) &&
+                    pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR) &&
                     !pio_sm_is_tx_fifo_full(pio0, WPU_SM_READ))
                     pio_sm_put(pio0, WPU_SM_READ, reply);
                 restore_interrupts(irq_state);

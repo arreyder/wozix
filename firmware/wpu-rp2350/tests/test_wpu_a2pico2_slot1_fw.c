@@ -50,7 +50,61 @@ static struct {
     void (*spin)(unsigned n);
     void (*on_read)(void);
     jmp_buf done;
+    /* FW-01/FW-02 harness state: ENBL pin level, a one-shot RESET pulse
+     * delivered at the first nonempty addr-FIFO observation, and the
+     * fake-pico PIO simulator state for the wpu_read program. */
+    int enbl;
+    int reset_pulse_on_nonempty;
+    unsigned sim_pc, sim_discarded, sim_drives;
 } f;
+
+/* Fake-pico PIO simulator for wpu_read (a2pico2_slot1.pio), kept in
+ * lockstep with that listing: pc0 pull block, pc1 out pins (pindirs
+ * still inputs), pc2 jmp pin ENBL (high: discard byte, wrap to pull),
+ * pc3 mov pindirs ~null, pc4 wait ENBL rise, pc5 mov pindirs null.
+ * One step executes one instruction; a blocked pull is a no-op step. */
+static void sim_read_step(void)
+{
+    switch (f.sim_pc) {
+    case 0:
+        if (f.n[SM_READ] != 0) {
+            (void)pio_sm_get(pio0, SM_READ);
+            f.sim_pc = 1;
+        }
+        break;
+    case 1:
+        f.sim_pc = 2;
+        break;
+    case 2:
+        if (f.enbl) {
+            f.sim_discarded++;
+            f.sim_pc = 0;
+        } else {
+            f.sim_pc = 3;
+        }
+        break;
+    case 3:
+        pio_sm_set_pindirs_with_mask(pio0, SM_READ, WPU_DATA_MASK,
+                                     WPU_DATA_MASK);
+        f.sim_drives++;
+        f.sim_pc = 4;
+        break;
+    case 4:
+        if (f.enbl)
+            f.sim_pc = 5;
+        break;
+    default:
+        pio_sm_set_pindirs_with_mask(pio0, SM_READ, 0, WPU_DATA_MASK);
+        f.sim_pc = 0;
+        break;
+    }
+}
+
+static void sim_read_run(unsigned steps)
+{
+    while (steps-- != 0)
+        sim_read_step();
+}
 
 static int checks, failures;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; \
@@ -105,7 +159,12 @@ void gpio_set_function(uint g, int fn) { f.func[g] = fn; }
 void gpio_disable_pulls(uint g) { (void)g; }
 void gpio_set_input_enabled(uint g, bool on) { (void)g; (void)on; }
 void gpio_set_dir(uint g, bool out) { (void)g; CHECK(!out); }
-bool gpio_get(uint g) { (void)g; return f.reset_level != 0; }
+bool gpio_get(uint g)
+{
+    if (g == WPU_A2P2_GPIO_ENBL)
+        return f.enbl != 0;
+    return f.reset_level != 0;
+}
 void gpio_set_irq_enabled_with_callback(uint g, uint32_t ev, bool on,
                                         gpio_irq_callback_t cb)
 {
@@ -137,7 +196,20 @@ void pio_sm_set_pindirs_with_mask(PIO p, uint sm, uint32_t d, uint32_t mask)
     f.pindirs = (f.pindirs & ~mask) | (d & mask);
 }
 void pio_interrupt_clear(PIO p, uint irq) { (void)p; f.pio_irq &= ~(1u << irq); }
-bool pio_sm_is_rx_fifo_empty(PIO p, uint sm) { (void)p; return f.n[sm] == 0; }
+bool pio_sm_is_rx_fifo_empty(PIO p, uint sm)
+{
+    (void)p;
+    /* FW-02 injection point: the first observation that the addr FIFO
+     * is nonempty is exactly where a RESET fall+rise must land. While
+     * the wrapper holds interrupts masked, deliver() stays pending
+     * until the masked check/snapshot/dequeue section completes. */
+    if (sm == SM_ADDR && f.n[sm] != 0 && f.reset_pulse_on_nonempty) {
+        f.reset_pulse_on_nonempty = 0;
+        set_reset(0);
+        set_reset(1);
+    }
+    return f.n[sm] == 0;
+}
 bool pio_sm_is_tx_fifo_full(PIO p, uint sm) { (void)p; return f.n[sm] >= 4; }
 uint32_t pio_sm_get(PIO p, uint sm)
 {
@@ -247,6 +319,39 @@ static void r_reset_during_read(void)
     set_reset(1);
 }
 
+/* FW-01: Core 1 stalls past the selected read. While it computes the
+ * reply, ENBL rises (the DEVSEL cycle ends), a following write cycle
+ * latches (ENBL low again, write entry waiting in the addr FIFO), and
+ * only then is the reply ready to queue. */
+static void s_delayed_reply(unsigned n)
+{
+    if (n == 2)
+        push(SM_ADDR, CYCLE(0x090u, 1));
+}
+
+static void r_delayed_reply(void)
+{
+    f.enbl = 1;
+    push(SM_ADDR, CYCLE(0x091u, 0));
+    f.enbl = 0;
+}
+
+/* FW-02: arm the reset pulse, present a write cycle, then present the
+ * next write cycle after the cut-off one is dropped. */
+static void s_reset_race(unsigned n)
+{
+    if (n == 1)
+        f.reset_pulse_on_nonempty = 1;
+    if (n == 2) {
+        push(SM_ADDR, CYCLE(0x091u, 0));
+        push(SM_WRITE, 0x77u);
+    }
+    if (n == 6) {
+        push(SM_ADDR, CYCLE(0x092u, 0));
+        push(SM_WRITE, 0x99u);
+    }
+}
+
 int main(void)
 {
     /* Gate closed (the shipped state): nothing armed, D0..D7 inputs. */
@@ -293,6 +398,52 @@ int main(void)
         wpu_core1();
     CHECK(f.n[SM_READ] == 0u);
     CHECK(f.sm_on == ALL_SMS);
+
+    /* FW-01 wrapper gate: a reply delayed past ENBL rise into the
+     * following write cycle must never be queued for the read SM. */
+    memset(&f, 0, sizeof f);
+    t_probed = 1;
+    memset(&g_bus, 0, sizeof g_bus);
+    memset(&g_safe, 0, sizeof g_safe);
+    f.reset_level = 1;
+    f.spin = s_delayed_reply;
+    f.on_read = r_delayed_reply;
+    if (setjmp(f.done) == 0)
+        wpu_core1();
+    CHECK(f.n[SM_READ] == 0u);
+    CHECK(f.writes == 0u);
+    sim_read_run(8);
+    CHECK(f.sim_drives == 0u);
+    CHECK((f.pindirs & WPU_DATA_MASK) == 0u);
+
+    /* FW-01 PIO simulator: a byte already in the read TX FIFO when
+     * ENBL has risen is discarded without driving, stays discarded
+     * when the following write cycle pulls ENBL low, and a current
+     * cycle byte still drives (positive control). */
+    memset(&f, 0, sizeof f);
+    f.enbl = 1;
+    push(SM_READ, 0xA5u);
+    sim_read_run(4);
+    CHECK(f.sim_discarded == 1u && f.sim_drives == 0u);
+    CHECK((f.pindirs & WPU_DATA_MASK) == 0u);
+    f.enbl = 0;
+    sim_read_run(4);
+    CHECK(f.sim_drives == 0u && f.n[SM_READ] == 0u);
+    CHECK((f.pindirs & WPU_DATA_MASK) == 0u);
+    push(SM_READ, 0x3Cu);
+    sim_read_run(4);
+    CHECK(f.sim_drives == 1u);
+    CHECK((f.pindirs & WPU_DATA_MASK) == WPU_DATA_MASK);
+    f.enbl = 1;
+    sim_read_run(2);
+    CHECK((f.pindirs & WPU_DATA_MASK) == 0u);
+
+    /* FW-02: RESET lands right after the first nonempty addr-FIFO
+     * observation. The cut-off write is dropped exactly once (never
+     * written, never paired with the next byte); the next write
+     * reaches its own register exactly once. */
+    run(1, 1, s_reset_race);
+    CHECK(f.writes == 1u && f.last_reg == 2u && f.last_val == 0x99u);
 
     printf("test_wpu_a2pico2_slot1_fw: %d checks, %d failures\n",
            checks, failures);

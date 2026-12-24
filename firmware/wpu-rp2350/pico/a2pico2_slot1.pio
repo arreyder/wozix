@@ -83,9 +83,17 @@ static inline void wpu_addr_program_set_config(pio_sm_config *c) {
 
 .wrap_target
 
+wpu_read_top:
     pull block                  // pull reply byte into OSR, block on empty FIFO
 
-    out pins, WPU_SIZE_DATA     // shift OSR out to D0..D7
+    out pins, WPU_SIZE_DATA     // pin values only; pindirs are still inputs
+
+    jmp pin wpu_read_top        // FW-01: ENBL already rose, so this byte is
+                                // stale for a finished cycle. Discard it by
+                                // wrapping to pull again, pindirs untouched:
+                                // a delayed reply never drives D0..D7 after
+                                // ENBL deasserts (the C wrapper also only
+                                // queues a reply while its cycle is current).
 
     mov pindirs, ~null          // enable output of D0..D7
 
@@ -100,6 +108,8 @@ static inline void wpu_read_program_set_config(pio_sm_config *c) {
     // out_base: GPIO_DATA (14), out_count 8, shift_right, autopull at 8
     sm_config_set_out_pins(c, WPU_GPIO_DATA, WPU_SIZE_DATA);
     sm_config_set_out_shift(c, true, false, WPU_SIZE_DATA);
+    // jmp pin: GPIO_ENBL (26), for the stale-reply check above
+    sm_config_set_jmp_pin(c, WPU_GPIO_ENBL);
 }
 %}
 
