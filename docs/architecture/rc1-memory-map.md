@@ -27,8 +27,8 @@ A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
 A2-3539/A2-3552 VFS cache fixes on trunk `82d777a7` (both variants PASS):
 `check-banked-kernel-abi.py` prints flat 1049 B free (floor 512), LSEG 124,
 LSEG2 249, KSEG 491 and `__init` 29 on both variants;
-`check-rc1-doc-drift.py` prints Bank-59 `$B47F` plain (1873 B below `$BBD0`)
-and `$B46C` `--tmpfs` (1892 B below `$BBD0`), matching the table below;
+`check-rc1-doc-drift.py` prints Bank-59 `$B49A` plain (1846 B below `$BBD0`)
+and `$B487` `--tmpfs` (1865 B below `$BBD0`), matching the table below;
 and `check-b59-stack.py` prints worst soft-stack chain 599 B plain and
 598 B `--tmpfs` (limit 800 of 1024).
 
@@ -81,7 +81,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Bank | Role | Layout at `aa6dfd30` |
 |---|---|---|
-| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$B46C`, **1892 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging; A2-3539/A2-3552 lookup cache + per-pid cursor reset; A2-3624 headroom reclaim: noinline cold `mx_rename`/`mx_link`, shared rename scratch, out-of-line double-indirect zone slot, compact `pd_div60`/`pd_div86400` replacing `__udivsi3`, `rc_off` table replacing `__mulhi3`, gpage reuses `arg`; A2-3637: `mx_zone_slot_dbl` in 65C02 assembly (+795 B), scratch moved out of main ZP so Bank-59 `.zp.bss` stays `$A0-$CF` below kernel high ZP); the plain build ends `$B47F` (1873 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
+| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$B487`, **1865 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging; A2-3539/A2-3552 lookup cache + per-pid cursor reset; A2-3624 headroom reclaim: noinline cold `mx_rename`/`mx_link`, shared rename scratch, out-of-line double-indirect zone slot, compact `pd_div60`/`pd_div86400` replacing `__udivsi3`, `rc_off` table replacing `__mulhi3`, gpage reuses `arg`; A2-3637: `mx_zone_slot_dbl` in 65C02 assembly (+795 B), scratch moved out of main ZP so Bank-59 `.zp.bss` stays `$A0-$CF` below kernel high ZP; A2-3638: 27 B `.bss` alignment pad restores the pre-reclaim cached-zone page offsets so kernel bulk-copy `LDA abs,X` loops keep their cycle count, net +768 B over A2-3624); the plain build ends `$B49A` (1846 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 12,380 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$325C`); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
 

@@ -1442,6 +1442,12 @@ pd_div86400:
 .Ldbl_idx:  .zero 2
 .Ldbl_off:  .zero 2
 .Ldbl_sub:  .zero 4
+        ; A2-3638: restore the pre-reclaim .bss alignment.  The reclaim moved
+        ; every following .bss symbol down by 795 B (-27 mod 256), shifting the
+        ; cached zone buffers used by the kernel bulk-copy LDA abs,X loops and
+        ; adding page-cross cycles to ls -al /bin.  This 27 B pad puts pd and
+        ; the cache data back on their original page offsets (cost: 27 B).
+        .zero   27
 
         .section .text.b59asm_dbl,"ax",@progbits
         .globl  mx_zone_slot_dbl
