@@ -202,6 +202,12 @@ target_compile_definitions(${WPU_SLOT1_EXE} PRIVATE
     WPU_A2PICO2_SLOT1_ARMED=$<BOOL:${WPU_A2PICO2_SLOT1_ARMED}>)
 target_compile_options(${WPU_SLOT1_EXE} PRIVATE
     -fstack-usage -fcallgraph-info=su)
+# A2-3643: execute the whole Slot-1 image (armed and un-armed, via
+# ${WPU_SLOT1_EXE}) from RP2350B SRAM instead of XIP QSPI flash, so
+# Core 1's bus loop never stalls on a flash miss inside the ~450 ns
+# ENBL window. The image still boots from W25Q080 flash (crt0 copies
+# it to RAM); verify with `picotool info -a` (RAM binary type).
+pico_set_binary_type(${WPU_SLOT1_EXE} copy_to_ram)
 pico_generate_pio_header(${WPU_SLOT1_EXE}
     ${CMAKE_CURRENT_SOURCE_DIR}/a2pico2_slot1.pio)
 pico_enable_stdio_usb(${WPU_SLOT1_EXE} ${WPU_PICO_USB_STDIO})

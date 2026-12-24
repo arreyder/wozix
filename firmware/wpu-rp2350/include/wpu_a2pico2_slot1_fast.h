@@ -62,6 +62,7 @@
 #ifndef WPU_A2PICO2_SLOT1_FAST_H
 #define WPU_A2PICO2_SLOT1_FAST_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define WPU_S1F_REG_ID0    0x0u
@@ -183,6 +184,22 @@ uint8_t wpu_a2pico2_slot1_fast_read(wpu_a2pico2_slot1_fast_t *f, unsigned reg);
  * worker when its input bank is free, and publish DONE/result only if
  * the worker completion generation still matches the live generation. */
 void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f);
+/* Cheap pending-work predicate for the Core-1 hot path (A2-3643):
+ * 1 exactly when fast_poll() could change state -- a reset abort is
+ * pending, a START awaits handoff to Core 0, or the worker result for
+ * the live generation is ready to publish. The bus loop peeks the
+ * addr FIFO first and calls poll only when this is set (or the FIFO
+ * is empty), keeping the DEVSEL read path free of poll overhead. */
+static inline int wpu_a2pico2_slot1_fast_poll_pending(
+    const wpu_a2pico2_slot1_fast_t *f)
+{
+    if (f == NULL)
+        return 0;
+    if (f->abort_pending != 0u || f->pending_start != 0u)
+        return 1;
+    return f->computing != 0u && f->status == WPU_S1F_STATUS_BUSY &&
+           f->result_gen == f->generation && f->job_gen == f->generation;
+}
 int wpu_a2pico2_slot1_fast_busy(const wpu_a2pico2_slot1_fast_t *f);
 /* ISR-safe reset abort: only bumps the generation and sets the volatile
  * abort flag. Core 1's poll applies the abort; never touches in_buf. */

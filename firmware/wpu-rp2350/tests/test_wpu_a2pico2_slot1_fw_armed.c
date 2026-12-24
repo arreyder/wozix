@@ -38,6 +38,7 @@
 #define CYCLE(addr, rw) ((uint32_t)(addr) | ((rw) ? WPU_A2P2_RW_BIT : 0u))
 
 struct fake_sysinfo fake_sysinfo;
+fake_busctrl_t fake_busctrl;
 
 static struct {
     int func[32];
@@ -46,11 +47,18 @@ static struct {
     unsigned n[3];
     int reset_level, masked, in_irq, cb_on;
     gpio_irq_callback_t cb;
+    int drive[32];
+    int hyst[32];
+    int led_level, led_out;
+    unsigned led_puts;
     unsigned spins;
     void (*spin)(unsigned n);
     jmp_buf done;
     int enbl;
 } f;
+
+static jmp_buf main_done;
+static int main_sleep_exit;
 
 /* --- scripted bus cycles / Core 0 ------------------------------------- */
 enum op_kind {
@@ -60,6 +68,7 @@ enum op_kind {
     OP_WORKER,
     OP_WORKER_ABORT,
     OP_RESET_PULSE,
+    OP_RESET_LOW,
     OP_END
 };
 
@@ -161,6 +170,9 @@ static void script_step(unsigned spin)
             set_reset(0);
             set_reset(1);
             break;
+        case OP_RESET_LOW:
+            set_reset(0);
+            break;
         case OP_END:
         default:
             longjmp(f.done, 1);
@@ -176,7 +188,12 @@ void tight_loop_contents(void)
 }
 
 void stdio_init_all(void) {}
-void sleep_ms(uint32_t ms) { (void)ms; }
+void sleep_ms(uint32_t ms)
+{
+    (void)ms;
+    if (main_sleep_exit)
+        longjmp(main_done, 1);
+}
 bool set_sys_clock_khz(uint32_t k, bool r) { (void)k; (void)r; return true; }
 void multicore_launch_core1(void (*e)(void)) { (void)e; }
 uint32_t save_and_disable_interrupts(void)
@@ -190,7 +207,10 @@ void gpio_init(uint g) { f.func[g] = GPIO_FUNC_SIO; }
 void gpio_set_function(uint g, int fn) { f.func[g] = fn; }
 void gpio_disable_pulls(uint g) { (void)g; }
 void gpio_set_input_enabled(uint g, bool on) { (void)g; (void)on; }
-void gpio_set_dir(uint g, bool out) { (void)g; CHECK(!out); }
+void gpio_set_dir(uint g, bool out) { if (g == WPU_A2P2_GPIO_LED) { f.led_out = out; } else { CHECK(!out); } }
+void gpio_put(uint g, bool v) { if (g == WPU_A2P2_GPIO_LED) { f.led_level = v; f.led_puts++; } }
+void gpio_set_drive_strength(uint g, int strength) { f.drive[g] = strength; }
+void gpio_set_input_hysteresis_enabled(uint g, bool on) { f.hyst[g] = on; }
 bool gpio_get(uint g)
 {
     if (g == WPU_A2P2_GPIO_ENBL)
@@ -251,6 +271,8 @@ static void run_script(const ScriptOp *ops, unsigned len)
     g_devsel_rd = 0;
     g_devsel_wr = 0;
     g_resets = 0;
+    g_enbl_cycles = 0;
+    g_dropped_late = 0;
     wpu_a2pico2_slot1_fast_reset(&g_fast);
     script_ops = ops;
     script_len = len;
@@ -276,11 +298,48 @@ static void check_data_pins_on_pio(void)
 static void test_armed_lock(void)
 {
     ScriptOp ops[] = { { OP_END, 0, 0, 0, 0 } };
+    unsigned g;
     run_script(ops, 0);
     CHECK(wpu_bus_safe_locked(&g_safe) == 1);
     CHECK(f.sm_on == ALL_SMS);
     CHECK((f.pindirs & WPU_DATA_MASK) == 0u);
     check_data_pins_on_pio();
+    /* A2-3643 upstream pad parity: GPIO 2..22 all PIO0, hysteresis
+     * off, 12 mA drive after wpu_bus_timing_lock(). */
+    for (g = WPU_A2P2_GPIO_ADDR; g <= WPU_A2P2_GPIO_RW; g++) {
+        CHECK(f.func[g] == GPIO_FUNC_PIO0);
+        CHECK(f.drive[g] == GPIO_DRIVE_STRENGTH_12MA);
+        CHECK(f.hyst[g] == 0);
+    }
+    CHECK(f.func[WPU_A2P2_GPIO_ENBL] == GPIO_FUNC_PIO0);
+    CHECK(f.func[WPU_A2P2_GPIO_RW] == GPIO_FUNC_PIO0);
+    CHECK(f.func[WPU_A2P2_GPIO_PHI0] == GPIO_FUNC_PIO0);
+    /* LED (GPIO 28) is an output tracking sm_enabled (armed here). */
+    CHECK(f.led_out == 1);
+    CHECK(g_bus.sm_enabled == 1u);
+    CHECK(f.led_level == 1);
+}
+
+/* A2-3643: busctrl PROC1 priority is programmed in main() before
+ * Core 1 launch. sleep_ms longjmps out of the heartbeat loop. */
+static void test_busctrl_priority(void)
+{
+    fake_busctrl.priority = 0;
+    main_sleep_exit = 1;
+    if (setjmp(main_done) == 0)
+        wpu_fw_main();
+    main_sleep_exit = 0;
+    CHECK((fake_busctrl.priority & BUSCTRL_BUS_PRIORITY_PROC1_BITS) != 0u);
+}
+
+/* A2-3643: LED off while RESET holds the bus released. */
+static void test_led_off_in_reset(void)
+{
+    ScriptOp ops[] = { { OP_RESET_LOW, 0, 0, 0, 0 },
+                       { OP_END, 0, 0, 0, 0 } };
+    run_script(ops, 2);
+    CHECK(g_bus.sm_enabled == 0u);
+    CHECK(f.led_level == 0);
 }
 
 /* Build CLEAR + payload + OP/LEN + START for SHA256("abc"). */
@@ -337,6 +396,12 @@ static void test_full_transaction_while_busy(void)
     CHECK(g_fast.out_len == 32u);
     CHECK(g_fast.status == WPU_S1F_STATUS_DONE);
     CHECK(g_devsel_rd > 0u && g_devsel_wr > 0u);
+    /* A2-3643 diagnostics: cycles counted, none dropped on time,
+     * and the LED blinked on DEVSEL activity (ends at sm level). */
+    CHECK(g_enbl_cycles > 0u);
+    CHECK(g_dropped_late == 0u);
+    CHECK(f.led_puts > 4u);
+    CHECK(f.led_level == 1);
 }
 
 static void test_reset_during_busy(void)
@@ -412,6 +477,8 @@ static void test_ctrl_reset_during_busy(void)
 int main(void)
 {
     test_armed_lock();
+    test_busctrl_priority();
+    test_led_off_in_reset();
     test_full_transaction_while_busy();
     test_reset_during_busy();
     test_abort_between_last_byte_and_publication();

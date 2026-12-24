@@ -37,6 +37,7 @@ static const wpu_board_t *test_board(void)
 #define FIFO 8
 
 struct fake_sysinfo fake_sysinfo;
+fake_busctrl_t fake_busctrl;
 
 static struct {
     int func[32];
@@ -45,6 +46,10 @@ static struct {
     unsigned n[3];
     int reset_level, masked, in_irq, cb_on;
     gpio_irq_callback_t cb;
+    int drive[32];
+    int hyst[32];
+    int led_level, led_out;
+    unsigned led_puts;
     unsigned spins, writes, stray_releases;
     uint8_t last_reg, last_val;
     void (*spin)(unsigned n);
@@ -158,7 +163,10 @@ void gpio_init(uint g) { f.func[g] = GPIO_FUNC_SIO; }
 void gpio_set_function(uint g, int fn) { f.func[g] = fn; }
 void gpio_disable_pulls(uint g) { (void)g; }
 void gpio_set_input_enabled(uint g, bool on) { (void)g; (void)on; }
-void gpio_set_dir(uint g, bool out) { (void)g; CHECK(!out); }
+void gpio_set_dir(uint g, bool out) { if (g == WPU_A2P2_GPIO_LED) { f.led_out = out; } else { CHECK(!out); } }
+void gpio_put(uint g, bool v) { if (g == WPU_A2P2_GPIO_LED) { f.led_level = v; f.led_puts++; } }
+void gpio_set_drive_strength(uint g, int strength) { f.drive[g] = strength; }
+void gpio_set_input_hysteresis_enabled(uint g, bool on) { f.hyst[g] = on; }
 bool gpio_get(uint g)
 {
     if (g == WPU_A2P2_GPIO_ENBL)

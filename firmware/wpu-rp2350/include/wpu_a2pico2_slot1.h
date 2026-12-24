@@ -72,6 +72,7 @@
 /* Standard board only (Lite routes DEVSEL/IOSEL/IOSTRB to 26/27/28): */
 #define WPU_A2P2_GPIO_ENBL   26u  /* common slot-select enable         */
 #define WPU_A2P2_GPIO_RESET  27u  /* active-low reset, both-edge IRQ   */
+#define WPU_A2P2_GPIO_LED    28u  /* onboard LED (upstream a2pico_led) */
 
 /* Slot 1 register window: $C080 + (1 << 4) = $C090, 16 bytes. */
 #define WPU_A2P2_SLOT1_BASE  0xC090u

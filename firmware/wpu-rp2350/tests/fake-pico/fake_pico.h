@@ -24,6 +24,11 @@ extern struct fake_sysinfo fake_sysinfo;
 #define GPIO_FUNC_PIO0 6
 #define GPIO_IRQ_EDGE_FALL 0x4u
 #define GPIO_IRQ_EDGE_RISE 0x8u
+/* SDK enum gpio_drive_strength values (A2-3643 pad-parity tests). */
+#define GPIO_DRIVE_STRENGTH_2MA  0
+#define GPIO_DRIVE_STRENGTH_4MA  1
+#define GPIO_DRIVE_STRENGTH_8MA  2
+#define GPIO_DRIVE_STRENGTH_12MA 3
 
 void tight_loop_contents(void);
 void stdio_init_all(void);
@@ -38,6 +43,9 @@ void gpio_set_function(uint gpio, int func);
 void gpio_disable_pulls(uint gpio);
 void gpio_set_input_enabled(uint gpio, bool on);
 void gpio_set_dir(uint gpio, bool out);
+void gpio_put(uint gpio, bool value);
+void gpio_set_drive_strength(uint gpio, int strength);
+void gpio_set_input_hysteresis_enabled(uint gpio, bool on);
 bool gpio_get(uint gpio);
 void gpio_set_irq_enabled_with_callback(uint gpio, uint32_t events, bool on,
                                         gpio_irq_callback_t cb);
