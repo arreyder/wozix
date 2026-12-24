@@ -36,6 +36,7 @@
 
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
+#include "hardware/sync.h"
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
 #include "hardware/pio.h"
@@ -53,12 +54,16 @@
 #define WPU_SM_ADDR  0u
 #define WPU_SM_READ  1u
 #define WPU_SM_WRITE 2u
-#define WPU_SM_MASK  0b111u
+#define WPU_SM_MASK  0x7u
+#define WPU_PIO_IRQ_WRITE 1u /* WPU_IRQ_WRITE in a2pico2_slot1.pio */
 #define WPU_DATA_MASK (0xFFu << WPU_A2P2_GPIO_DATA)
 
 static wpu_mmio_t g_mmio;
 static wpu_a2pico2_bus_state_t g_bus;
 static wpu_bus_safe_t g_safe;
+/* Bumped on every release. A cycle latched under an older epoch was cut
+ * short by RESET: its FIFO entries are gone, so it must be dropped. */
+static volatile uint32_t g_epoch;
 static uint g_addr_offset;
 static uint g_read_offset;
 static uint g_write_offset;
@@ -72,6 +77,7 @@ static void wpu_bus_release(void)
     pio_set_sm_mask_enabled(pio0, WPU_SM_MASK, false);
     pio_sm_set_pindirs_with_mask(pio0, 0, 0, WPU_DATA_MASK);
     wpu_a2pico2_bus_reset_fall(&g_bus);
+    g_epoch++;
 }
 
 static void wpu_bus_rearm(void)
@@ -79,23 +85,34 @@ static void wpu_bus_rearm(void)
     pio_sm_init(pio0, WPU_SM_ADDR, g_addr_offset, &g_addr_config);
     pio_sm_init(pio0, WPU_SM_READ, g_read_offset, &g_read_config);
     pio_sm_init(pio0, WPU_SM_WRITE, g_write_offset, &g_write_config);
+    /* pio_sm_init keeps PIO IRQ flags: a write cut off by RESET must not
+     * leave a sample request that skews the write FIFO by one byte. */
+    pio_interrupt_clear(pio0, WPU_PIO_IRQ_WRITE);
     pio_set_sm_mask_enabled(pio0, WPU_SM_MASK, true);
     wpu_a2pico2_bus_reset_rise(&g_bus);
+}
+
+/* Arm only while RESET is high. Caller keeps the reset IRQ from running
+ * concurrently (it is the IRQ handler, or interrupts are masked). */
+static void wpu_bus_apply_reset_level(void)
+{
+    if (gpio_get(WPU_A2P2_GPIO_RESET))
+        wpu_bus_rearm();
+    else
+        wpu_bus_release();
 }
 
 static void __time_critical_func(wpu_reset_irq)(uint gpio, uint32_t events)
 {
     (void)gpio;
-    if (events & GPIO_IRQ_EDGE_FALL) {
-        wpu_bus_release();
-    } else if (events & GPIO_IRQ_EDGE_RISE) {
-        /* Re-arm only behind the continuity gate: an UNPROBED
-         * descriptor never locks, so rise stays a no-op release. */
-        if (wpu_bus_safe_locked(&g_safe))
-            wpu_bus_rearm();
-        else
-            wpu_bus_release();
-    }
+    (void)events;
+    /* Release on any edge, then follow the pin level: a short pulse can
+     * deliver fall and rise in one call. */
+    wpu_bus_release();
+    /* Re-arm only behind the continuity gate: an UNPROBED descriptor
+     * never locks, so it stays released. */
+    if (wpu_bus_safe_locked(&g_safe))
+        wpu_bus_apply_reset_level();
 }
 
 /* --- bus-safe ops (hardware seam for wpu_bus_safe_start) ------------- */
@@ -122,10 +139,19 @@ static int wpu_pin_drive(void *ctx, uint8_t gpio, int level)
 
 static int wpu_bus_timing_lock(void *ctx)
 {
+    uint gpio;
+
     (void)ctx;
     /* Called exactly once, after every mapped pin is high-Z: this is
-     * the one place the PIO bus machines are armed. */
-    wpu_bus_rearm();
+     * the one place the PIO bus machines are first armed.
+     * wpu_pin_high_z left D0..D7 on SIO, so hand them back to PIO0 (their
+     * PIO pindirs are inputs) or a DEVSEL reply never reaches the pads. */
+    for (gpio = WPU_A2P2_GPIO_DATA;
+         gpio < WPU_A2P2_GPIO_DATA + WPU_A2P2_DATA_COUNT; gpio++) {
+        pio_gpio_init(pio0, gpio);
+        gpio_disable_pulls(gpio);
+    }
+    wpu_bus_apply_reset_level();
     return 0;
 }
 
@@ -137,6 +163,7 @@ static void wpu_core1(void)
 {
     uint gpio;
     wpu_bus_safe_result_t safe_result;
+    uint32_t irq_state;
 
     if (!wpu_a2pico2_slot1_supported(sysinfo_hw->package_sel,
                                      PICO_RP2350A)) {
@@ -182,46 +209,56 @@ static void wpu_core1(void)
     /* Continuity gate: arms the SMs only via the lock callback when
      * the descriptor is CONTINUITY_VERIFIED. UNPROBED (today) leaves
      * every SM disabled and the bus input-only. */
+    /* Interrupts stay masked so no reset edge can run between arming
+     * and the lock being recorded; a pending edge is taken afterwards. */
+    irq_state = save_and_disable_interrupts();
     safe_result = wpu_bus_safe_start(&g_safe, wpu_board_a2pico2_slot1(),
                                      &wpu_gpio_ops, NULL);
+    restore_interrupts(irq_state);
     if (safe_result != WPU_BUS_SAFE_LOCKED) {
         for (;;)
             tight_loop_contents(); /* bus-silent by design */
     }
-    if (gpio_get(WPU_A2P2_GPIO_RESET))
-        wpu_bus_rearm();
-
     for (;;) {
         uint32_t v;
         wpu_a2pico2_latched_t lat;
         wpu_a2pico2_window_t win;
+        uint32_t epoch;
 
-        while (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR)) {
-            if (!g_bus.sm_enabled)
-                wpu_bus_release(); /* stay released until reset rise */
+        /* The reset IRQ alone releases and re-arms; polling here must not. */
+        while (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR))
             tight_loop_contents();
-        }
+        epoch = g_epoch;
         v = pio_sm_get(pio0, WPU_SM_ADDR);
         lat = wpu_a2pico2_decode_latched(v);
 
         win = wpu_a2pico2_slot1_window(lat.addr12, 1);
         if (lat.rw_read) {
-            if (wpu_a2pico2_slot1_should_drive(win, 1) &&
-                !pio_sm_is_tx_fifo_full(pio0, WPU_SM_READ)) {
-                pio_sm_put(pio0, WPU_SM_READ,
-                           wpu_mmio_read(&g_mmio, lat.addr12 & 0x0Fu));
+            if (wpu_a2pico2_slot1_should_drive(win, 1)) {
+                uint8_t reply = wpu_mmio_read(&g_mmio, lat.addr12 & 0x0Fu);
+
+                /* The read SM drives as soon as it has a byte: never queue
+                 * one for a cycle that RESET has since cut off. */
+                irq_state = save_and_disable_interrupts();
+                if (epoch == g_epoch && g_bus.sm_enabled &&
+                    !pio_sm_is_tx_fifo_full(pio0, WPU_SM_READ))
+                    pio_sm_put(pio0, WPU_SM_READ, reply);
+                restore_interrupts(irq_state);
             }
         } else {
             /* Delayed write byte from the write SM (BUS-01): exactly
              * one sample per write cycle, consumed for every window
              * so the write SM never backs up. */
-            while (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_WRITE))
+            while (epoch == g_epoch &&
+                   pio_sm_is_rx_fifo_empty(pio0, WPU_SM_WRITE))
                 tight_loop_contents();
-            {
+            irq_state = save_and_disable_interrupts();
+            if (epoch == g_epoch) {
                 uint8_t data = (uint8_t)(pio_sm_get(pio0, WPU_SM_WRITE) & 0xFFu);
                 if (win == WPU_A2P2_WIN_DEVSEL)
                     wpu_mmio_write(&g_mmio, lat.addr12 & 0x0Fu, data);
             }
+            restore_interrupts(irq_state);
         }
     }
 }

@@ -71,8 +71,24 @@ HOST-tested; the Pico entry installs the same both-edge IRQ.
   GPIO_RESET fall releases the bus unconditionally; boot starts
   bus-input-only (D0..D7 pindirs are inputs until a DEVSEL read
   drives them). Lite/RP2350A variants halt before arming anything.
-- The shipped Slot 5 descriptor and the standalone `pico2` target are
-  untouched; `wpu_board_find()` gains the Slot-1 id additively.
+- The shipped Slot 5 descriptor is unchanged, and the standalone
+  `pico2` and cogs-open images still build for `PICO_BOARD=pico2`
+  (`make pico`, `build/pico`). The Slot-1 image is opt-in
+  (`make pico-slot1`, `build/pico-slot1`, `PICO_BOARD=a2pico2`);
+  `PICO_BOARD` is global to a CMake tree, so the two never share one.
+  `wpu_board_find()` gains the Slot-1 id additively.
+
+Behaviour once a continuity record opens the gate (A2-3607):
+
+- D0..D7 are handed back to PIO0 (pindirs inputs) after the bus-safe
+  pass leaves them on SIO.
+- Only the RESET IRQ releases and re-arms. It follows the pin level,
+  so a fall and rise delivered together still re-arm. Arming happens
+  with interrupts masked until the lock is recorded.
+- A cycle cut off by RESET is dropped: no reply is queued, no write is
+  applied, and the stale PIO write-sample IRQ is cleared.
+- The board validator lets DEVSEL/IOSEL/IOSTROBE share one GPIO for
+  this board id only; every other duplicate is still rejected.
 
 Window qualification (from latched A0..A11 + ENBL):
 
@@ -99,37 +115,41 @@ sweep), reset fall/rise release order, Lite/RP2350A rejection, and
 the bus-safe silent path for the UNPROBED descriptor. Results at the
 submission head are recorded in the A2-3598 report (counts + rc).
 
+`test_wpu_a2pico2_slot1_fw` compiles the real Core 1 wrapper against
+a fake SDK (`tests/fake-pico`) with a test-only continuity-verified
+descriptor. It checks data-pin muxing and RESET edges during idle,
+boot, a read and a write. It does not model PIO timing or electrical
+behaviour.
+
 `make -C firmware/wpu-rp2350 crosscheck`: Cortex-M33 `-Os` compile of
 the portable sources including the new Slot-1 logic.
 
 ## 4. UF2 build evidence (pinned Pico SDK 2.1.1)
 
-Built with `make -C firmware/wpu-rp2350 pico` against the pinned Pico
-SDK 2.1.1 (`PICO_BOARD=a2pico2`, the vendored RP2350B board header in
-`pico/boards/a2pico2.h`) at the A2-3603 rework head, which also
-includes the A2-3601 descriptor move. One environmental caveat, recorded rather than
-hidden: the stock 2.1.1 `pioasm` host tool does not compile under this
-host's g++ 15 (its own headers miss `<cstdint>`), so the build used a
-throwaway copy of the SDK with that two-line include added under
-`/tmp` (patched `pio_types.h`/`output_format.h` only; SDK sources and
-the pinned commit otherwise untouched, no repo file changed for
-this). The kernel/firmware `.pio` assembly and all target code are
-the repo files named above.
+`make -C firmware/wpu-rp2350 pico` (`PICO_BOARD=pico2`) and
+`make -C firmware/wpu-rp2350 pico-slot1` (`PICO_BOARD=a2pico2`, the
+vendored RP2350B header in `pico/boards/a2pico2.h`), at the A2-3607
+rework. The stock 2.1.1 `pioasm` host tool does not compile under g++
+15 (missing `<cstdint>`); both builds ran with
+`CXXFLAGS='-include cstdint'`, with no SDK or repo file changed.
 
 | artifact | SHA-256 | size | text/data/bss (ELF) |
 |---|---|---|---|
-| `wpu-rp2350-a2pico2-slot1.uf2` | `f6e8b86a27604b0a9a80cca7735c858a48307459ebbb3e53b271bb4fbaa6a34b` | 75776 B | 37624 / 0 / 8060 B |
-| `wpu-rp2350-firmware.uf2` (other target, same build) | `a9477d4b1ccf9e20a505e0dadef2a33b6a796eb5ab4e02ad33d263245515542a` | 64512 B | 31860 / 0 / 126576 B |
-| `wpu-rp2350-cogs-open-firmware.uf2` (other target, same build) | `95b99bc1cb36da58f448796c606034f0c8dc479b718af20a43bd0d5050e53483` | 68608 B | 34020 / 0 / 126608 B |
+| `pico-slot1/wpu-rp2350-a2pico2-slot1.uf2` | `70a9977a3c98b5debf8813175bbc3345762c3363469f757485ac5585d14fd11a` | 75776 B | 37592 / 0 / 8064 B |
+| `pico/wpu-rp2350-firmware.uf2` | `9ef918d5fac9c6d1980cf993939917d69f6a4f76234379d6fd9de2ef3df49ca7` | 64512 B | 31860 / 0 / 126576 B |
+| `pico/wpu-rp2350-cogs-open-firmware.uf2` | `a64d7549bd205cd35de982f3818a36e6be98719454dc66ed33d9643c0d9c1df7` | 68608 B | 33940 / 0 / 126608 B |
 
-Flash footprint of the Slot-1 image is its 37624 B text (data 0; UF2
-container 75776 B with 256 B blocks). SRAM static use is 8060 B bss;
+The SDK embeds the build date (and source paths can leak into images),
+so a rebuild on another day or checkout may not reproduce these
+hashes. Record the hash of the exact file to be flashed.
+
+Flash footprint of the Slot-1 image is its 37592 B text (data 0; UF2
+container 75776 B with 256 B blocks). SRAM static use is 8064 B bss;
 core-0 stack remains `PICO_STACK_SIZE=0x1000` in SCRATCH_Y
 (`__StackTop` 0x20082000, `__StackBottom` 0x20081000 in the ELF map).
-Crosscheck (SDK-free partial link): text 13406 B, rodata 1118 B,
-data 0 B, bss 36896 B over 18 objects, 0 warnings. Rebuild from a
-clean `build/pico` with the pinned SDK and compare the SHA-256 values
-above before any future flash approval. **No flashing was performed.**
+Crosscheck (SDK-free partial link): text 14558 B, data 0 B, bss 36896 B over 18 objects, 0 warnings. Rebuild from a
+clean build directory with the pinned SDK before any future flash
+approval. **No flashing was performed.**
 
 ## 5. Updated pre-flash checklist (supersedes the A2-3595 deltas)
 
@@ -142,7 +162,7 @@ above before any future flash approval. **No flashing was performed.**
       the UNPROBED gate, explicitly recorded either way.
 - [ ] Stock `A2retroNET` UF2 for this standard variant in hand with
       SHA-256 recorded; BOOTSEL restore drilled (per A2-3595 s5).
-- [ ] UF2 hash below matches a fresh pinned-SDK rebuild from HEAD.
+- [ ] SHA-256 of the freshly rebuilt `pico-slot1` UF2 recorded.
 - [ ] Seating into powered-off a2e0 **Slot 1 only**, owner present;
       Slot 5 card untouched; power-off abort watched.
 - [ ] **Explicit owner flashing approval recorded** (serial

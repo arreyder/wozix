@@ -114,6 +114,12 @@ int wpu_board_validate(const wpu_board_t *b, char *err, size_t errlen)
             if (b->pins->gpio[i] >= WPU_GPIO_MAX)
                 return fail(err, errlen, "probed gpio out of range");
             for (j = i + 1u; j < WPU_SIG_COUNT; j++) {
+                /* The standard A2Pico2 has one ENBL pin for all three
+                 * slot selects (A2-3607); every other overlap is an
+                 * error. */
+                if (b->board_id == WPU_BOARD_A2PICO2_SLOT1 &&
+                    i >= WPU_SIG_DEVSEL && j <= WPU_SIG_IOSTROBE)
+                    continue;
                 if (b->pins->gpio[i] == b->pins->gpio[j])
                     return fail(err, errlen, "duplicate gpio in probed map");
             }

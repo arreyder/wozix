@@ -22,13 +22,12 @@ if (NOT EXISTS "${PICO_SDK_PATH}/external/pico_sdk_import.cmake")
     message(FATAL_ERROR "WPU-PICO-SKIP: no pico-sdk at ${PICO_SDK_PATH} - pico cross-build not qualified")
 endif()
 
-# A2-3603 VAR-01: the vendored standard-A2Pico2 board header (RP2350B,
-# PICO_RP2350A=0, 2 MiB W25Q080) in ./boards is the build board. The
-# SDK pico2 board defines PICO_RP2350A=1 + 4 MiB, which would make the
-# Slot-1 variant gate halt the image forever. PICO_BOARD_HEADER_DIRS
-# is consumed by generic_board.cmake during pico_sdk_init preload.
+# PICO_BOARD is global to a build tree. The default stays pico2 for the
+# standalone and cogs-open images. The Slot-1 image needs the vendored
+# RP2350B header in ./boards (A2-3603 VAR-01), so it is built opt-in, in
+# its own build directory, with -DPICO_BOARD=a2pico2 (`make pico-slot1`).
 list(APPEND PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards)
-set(PICO_BOARD a2pico2 CACHE STRING "Board type (RP2350B standard A2Pico2)")
+set(PICO_BOARD pico2 CACHE STRING "Board type (pico2; a2pico2 = Slot-1 only)")
 
 # A2-1865: route stdio over the Pico 2 WH USB CDC for standalone bring-up.
 # OFF keeps the default UART stdio (bench slot decode first).
@@ -81,6 +80,13 @@ set(WPU_COMMON_SOURCES
     ../../wpu-runtime/src/wpu_rp2350_bridge.c
 )
 
+if (PICO_BOARD STREQUAL "a2pico2")
+    set(WPU_SLOT1_BOARD ON)
+else()
+    set(WPU_SLOT1_BOARD OFF)
+endif()
+
+if (NOT WPU_SLOT1_BOARD)
 # A2-1877: single standalone USB CDC entry (A2-1875 main_cdc.c +
 # A2-1876 pico_stdio_usb transport); see main_cdc.c header.  A2-1912 folded
 # the A2-1882/A2-1888 GH20 predictor self-test into this entry.
@@ -163,12 +169,13 @@ if (WPU_BUILD_COGS_OPEN)
     endif()
     pico_add_extra_outputs(wpu-rp2350-cogs-open-firmware)
 endif()
+endif() # NOT WPU_SLOT1_BOARD
 
 # A2-3598: standard A2Pico2 (RP2350B) Slot-1 non-booting WPU target.
 # PIO0 addr/read state machines (MIT-derived a2pico2_slot1.pio) latch
 # each ENBL cycle on Core 1; only Slot 1 DEVSEL reads ever drive
-# D0..D7. Core 0 is USB CDC stdio telemetry. The shipped Slot 5
-# descriptor and the standalone pico2 target are untouched.
+# D0..D7. Core 0 is stdio telemetry. Built only for PICO_BOARD=a2pico2.
+if (WPU_SLOT1_BOARD)
 add_executable(wpu-rp2350-a2pico2-slot1
     main_a2pico2_slot1.c
     ../wpu_mmio.c
@@ -180,7 +187,7 @@ target_include_directories(wpu-rp2350-a2pico2-slot1 PRIVATE
     ../include
     ..
     ../../wpu-runtime/include)
-target_link_libraries(wpu-rp2350-a2pico2-slot1 PRIVATE pico_stdlib pico_multicore hardware_pio hardware_gpio hardware_structs hardware_clocks)
+target_link_libraries(wpu-rp2350-a2pico2-slot1 PRIVATE pico_stdlib pico_multicore hardware_pio hardware_gpio hardware_structs hardware_clocks hardware_sync)
 target_compile_definitions(wpu-rp2350-a2pico2-slot1 PRIVATE
     PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE})
 target_compile_options(wpu-rp2350-a2pico2-slot1 PRIVATE
@@ -194,3 +201,4 @@ else()
     pico_enable_stdio_uart(wpu-rp2350-a2pico2-slot1 1)
 endif()
 pico_add_extra_outputs(wpu-rp2350-a2pico2-slot1)
+endif() # WPU_SLOT1_BOARD

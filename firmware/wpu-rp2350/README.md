@@ -18,7 +18,8 @@ contract, the wire/register ABI, and what remains bench work.
 make            # build/libwpu.a
 make test       # plain + ASan/UBSan runs (sanitizers skipped if unsupported)
 make crosscheck # Cortex-M33 cross-compile of every hardware-independent source
-make pico       # cross-build hook (both firmware targets): prints WPU-PICO-SKIP "not qualified" when PICO_SDK_PATH is unset
+make pico       # cross-build hook (pico2: standalone + cogs-open): prints WPU-PICO-SKIP "not qualified" when PICO_SDK_PATH is unset
+make pico-slot1 # opt-in standard-A2Pico2 Slot-1 image (own build tree, never flashed here)
 make pico-check # same but fails when the SDK is missing (bench/qualification runs)
 scripts/check-cogs-open-bsp.sh  # A2-1900 target gate: guard, host x2, cross, stack, .uf2
 ```
