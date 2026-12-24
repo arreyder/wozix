@@ -284,7 +284,12 @@ service and publishes result/out_len/`DONE` only when the completion
 generation still matches the live generation, inside the wrapper's
 interrupt-masked poll (a barrier orders result/out_len before `DONE`).
 While BUSY, FIFO/OP/IN_LEN writes and CTRL.START/CLEAR are ignored,
-FIFO reads return 0, and RESULT/OUT_LEN read 0. CTRL RESET clears only
+FIFO reads return 0, and RESULT/OUT_LEN read 0. An accepted START
+consumes the staged input (the next payload stages into the other
+bank at offset 0), so CLEAR is not required before restaging: a
+second START with nonzero IN_LEN and no restaged bytes fails
+ERR_LENGTH instead of re-hashing the previous bank, and FIFO appends
+without CLEAR hash exactly the new bytes (A2-3631 FAST-01). CTRL RESET clears only
 the scalar control fields (never memsets the 4 KiB input buffer) and
 bumps the generation; a GPIO_RESET IRQ only bumps the generation and
 sets a volatile abort flag, and Core 1's poll applies the abort in the

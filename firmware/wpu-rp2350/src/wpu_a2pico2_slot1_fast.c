@@ -151,6 +151,14 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
     f->pending_bank = f->stage_bank;
     f->pending_op = f->op;
     f->pending_len = f->in_len;
+    /* Consume the staged input (FAST-01, A2-3631): the accepted START
+     * owns the captured bank, and the next payload stages into the
+     * other bank at offset 0. Without this a re-START in_len check
+     * would pass against the previous bank's count and hash the wrong
+     * bank, and FIFO appends would land behind a stale prefix. A
+     * re-START with nonzero IN_LEN and no restaging now fails
+     * ERR_LENGTH; CLEAR is not required for digest correctness. */
+    f->in_staged = 0;
     f->stage_bank = (uint8_t)(f->stage_bank ^ 1u);
     f->out_len = 0;
     f->out_pos = 0;

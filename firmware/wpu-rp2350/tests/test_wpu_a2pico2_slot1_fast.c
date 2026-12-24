@@ -190,7 +190,6 @@ static void test_busy_visible_and_locked(void)
     uint16_t out_len = 0;
     uint8_t expect[32];
     unsigned i;
-    uint16_t staged_before;
     uint32_t resets_before;
     wpu_a2pico2_slot1_fast_reset(&f);
     for (i = 0; i < sizeof payload; i++)
@@ -202,7 +201,6 @@ static void test_busy_visible_and_locked(void)
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_SHA256);
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, (uint8_t)sizeof payload);
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, (uint8_t)(sizeof payload >> 8));
-    staged_before = f.in_staged;
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
     /* BUSY readable immediately, DONE clear, no output published. */
     CHECK(wpu_a2pico2_slot1_fast_busy(&f));
@@ -219,7 +217,9 @@ static void test_busy_visible_and_locked(void)
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, 1);
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_CLEAR);
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
-    CHECK(f.in_staged == staged_before);
+    /* Accepted START consumed the staged input (FAST-01); BUSY writes
+     * are ignored, so the count stays 0 until DONE. */
+    CHECK(f.in_staged == 0);
     CHECK(f.op == WPU_S1F_OP_SHA256);
     CHECK(f.in_len == sizeof payload);
     CHECK(wpu_a2pico2_slot1_fast_busy(&f));
@@ -249,6 +249,7 @@ static void test_abort_between_last_byte_and_publication(void)
     static wpu_a2pico2_slot1_fast_t f;
     static uint8_t payload[128];
     static uint8_t out[32];
+    uint8_t expect[32];
     uint16_t out_len = 0;
     uint32_t resets_before;
     unsigned i;
@@ -281,11 +282,13 @@ static void test_abort_between_last_byte_and_publication(void)
     CHECK(f.out_len == 0 && f.result == 0 && f.in_staged == 0);
     CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0);
     CHECK(f.resets == resets_before + 1u);
-    /* And the bank/recovery path still works for a fresh job. */
+    /* And the bank/recovery path still works for a fresh job. Oracle
+     * goes in its own buffer so the memcmp really compares (EVID-01). */
     guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
               out, &out_len);
     CHECK(out_len == 32u);
-    CHECK(uov_digest(payload, sizeof payload, out, 32) == 0);
+    CHECK(uov_digest(payload, sizeof payload, expect, 32) == 0);
+    CHECK(memcmp(out, expect, 32) == 0);
 }
 
 /* A2-3630 BUS-01: CTRL RESET must not memset in_buf and must not publish
@@ -395,6 +398,7 @@ static void test_superseded_before_worker_pickup(void)
     static wpu_a2pico2_slot1_fast_t f;
     static uint8_t payload[32];
     static uint8_t out[32];
+    uint8_t expect[32];
     uint16_t out_len;
     unsigned i;
 
@@ -410,17 +414,88 @@ static void test_superseded_before_worker_pickup(void)
     /* Worker has not started this job when CTRL RESET supersedes it. */
     CHECK(f.job_gen != 0 && !f.w_active);
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_RESET);
-    /* Fresh job 2 (other bank), then wait for both ack and completion. */
+    /* Fresh job 2 (other bank), then wait for both ack and completion.
+     * Oracle in its own buffer so the memcmps really compare (EVID-01). */
+    CHECK(uov_digest(payload, sizeof payload, expect, 32) == 0);
     guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
               out, &out_len);
     CHECK(out_len == 32u);
-    CHECK(uov_digest(payload, sizeof payload, out, 32) == 0);
+    CHECK(memcmp(out, expect, 32) == 0);
     /* Fresh job 3 reuses the superseded bank. */
     guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
               out, &out_len);
     CHECK(out_len == 32u);
-    CHECK(uov_digest(payload, sizeof payload, out, 32) == 0);
-    CHECK(f.in_staged == sizeof payload);
+    CHECK(memcmp(out, expect, 32) == 0);
+    /* The last accepted START consumed the staged input (FAST-01). */
+    CHECK(f.in_staged == 0);
+}
+
+/* FAST-01 (A2-3631): an accepted START consumes the staged input.
+ * Re-STARTing with nonzero IN_LEN and no restaging must fail
+ * ERR_LENGTH (never hash the previous bank again), and FIFO bytes
+ * appended without CLEAR must hash exactly the new bytes. */
+static void test_restart_and_append_without_clear(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload_a[32];
+    static uint8_t payload_b[48];
+    static uint8_t out[32];
+    uint8_t expect[32];
+    uint16_t out_len = 0;
+    uint32_t crc_b;
+    unsigned i, guard;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload_a; i++)
+        payload_a[i] = (uint8_t)(i * 3u + 0x40u);
+    for (i = 0; i < sizeof payload_b; i++)
+        payload_b[i] = (uint8_t)(i * 7u + 0x21u);
+    crc_b = wpu_sw_crc32_update(0xFFFFFFFFu, payload_b, sizeof payload_b) ^
+            0xFFFFFFFFu;
+
+    /* Job 1 completes normally (guest_run CLEARs first). */
+    CHECK(uov_digest(payload_a, sizeof payload_a, expect, 32) == 0);
+    guest_run(&f, WPU_S1F_OP_SHA256, payload_a, (uint16_t)sizeof payload_a,
+              out, &out_len);
+    CHECK(out_len == 32u);
+    CHECK(memcmp(out, expect, 32) == 0);
+    CHECK(f.in_staged == 0);
+
+    /* Re-START without CLEAR or restaging: ERR_LENGTH, never DONE
+     * with a digest of the wrong (previous/other) bank. */
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_CRC32);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+           (WPU_S1F_STATUS_ERR | WPU_S1F_STATUS_CODE_MASK)) ==
+          (WPU_S1F_STATUS_ERR | WPU_S1F_ERR_LENGTH));
+
+    /* Append without CLEAR: fresh payload at offset 0 of the other
+     * bank; START publishes exactly CRC32(payload_b). */
+    for (i = 0; i < sizeof payload_b; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload_b[i]);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_CRC32);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, (uint8_t)sizeof payload_b);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, 0);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK(wpu_a2pico2_slot1_fast_busy(&f));
+    for (guard = 0; guard < 100000u; guard++) {
+        (void)wpu_a2pico2_slot1_fast_worker_step(&f, 64u);
+        wpu_a2pico2_slot1_fast_poll(&f);
+        if ((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+             (WPU_S1F_STATUS_DONE | WPU_S1F_STATUS_ERR)) != 0)
+            break;
+    }
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+           WPU_S1F_STATUS_DONE) != 0);
+    CHECK(f.result == crc_b);
+    out_len = (uint16_t)(wpu_a2pico2_slot1_fast_read(&f, 0xEu) |
+                         (wpu_a2pico2_slot1_fast_read(&f, 0xFu) << 8));
+    CHECK(out_len == 4u);
+    for (i = 0; i < out_len; i++)
+        out[i] = wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO);
+    CHECK(((uint32_t)out[0] | ((uint32_t)out[1] << 8) |
+           ((uint32_t)out[2] << 16) | ((uint32_t)out[3] << 24)) == crc_b);
+    CHECK(f.in_staged == 0);
 }
 
 int main(void)
@@ -431,6 +506,7 @@ int main(void)
     test_ctrl_reset_preserves_in_buf();
     test_two_bank_abort_recovery();
     test_superseded_before_worker_pickup();
+    test_restart_and_append_without_clear();
     test_discovery_and_errors();
     test_payloads();
     test_no_drive_windows();

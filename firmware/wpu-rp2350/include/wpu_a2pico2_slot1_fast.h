@@ -23,6 +23,14 @@
  * STATUS for DONE|ERR; drain result via $6 reads (CRC32: 4 B LE,
  * SHA256: 32 B).
  *
+ * An accepted START consumes the staged input: the next payload
+ * stages into the other bank at offset 0, so CTRL.CLEAR is not
+ * required before restaging. A second START with nonzero IN_LEN and
+ * no restaged bytes fails ERR_LENGTH instead of hashing the previous
+ * bank again; FIFO appends without CLEAR start a fresh payload.
+ * CLEAR still discards staged-but-unstarted input and clears
+ * DONE|ERR.
+ *
  * Split-core architecture (A2-3630, BUS-01/IRQ-01):
  *   - Core 1 is dedicated to the bus: register reads/writes and
  *     publication are O(1) bounded (no hashing, no 4 KiB memset).
