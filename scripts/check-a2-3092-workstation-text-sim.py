@@ -400,9 +400,9 @@ for tool in ('wc', 'cut', 'paste'):
 
 mrc_m, mraw_m = a2cat(CARD, '/etc/bin-manifest.txt')
 mlines = mraw_m.decode('latin-1').splitlines() if mrc_m == 0 else []
-check(mrc_m == 0 and len(mlines) == 13,
-      'card /etc/bin-manifest.txt is readable with header + 12 rows '
-      '(wc/cut/paste/tail sbase + sort/uniq/nl/expand/unexpand/grep native A2-3119/A2-3321/A2-3474 + echo/printf native A2-3199)',
+check(mrc_m == 0 and len(mlines) == 14,
+      'card /etc/bin-manifest.txt is readable with header + 13 rows '
+      '(wc/cut/paste/tail sbase + sort/uniq/nl/expand/unexpand/grep/tsort native A2-3119/A2-3321/A2-3474/A2-3617 + echo/printf native A2-3199)',
       'rc=%d lines=%d' % (mrc_m, len(mlines)))
 check(bool(mlines) and mlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
@@ -437,10 +437,23 @@ for tool in ('echo', 'printf'):
           'card manifest /bin/%s row sha256/bytes match shipped bytes'
           % tool,
           repr(rows[:1]))
+for tool in ('tsort',):
+    brc2, bcard2 = a2cat(CARD, '/bin/' + tool)
+    rows = [l for l in mlines[1:] if l.startswith(tool + '\t')]
+    fields = rows[0].split('\t') if len(rows) == 1 else []
+    want_sha = hashlib.sha256(bcard2).hexdigest() if brc2 == 0 else ''
+    check(len(rows) == 1 and len(fields) == 7 and
+          fields[0] == tool and fields[4] == want_sha and
+          fields[5] == str(len(bcard2)) and
+          'patch 0047' in fields[1] and
+          all(fields[i] for i in (1, 2, 3, 6)),
+          'card manifest /bin/%s row sha256/bytes/patch 0047 match'
+          % tool,
+          repr(rows[:1]))
 mnames = sorted(l.split('\t', 1)[0] for l in mlines[1:] if l.strip())
 check(mnames == ['cut', 'echo', 'expand', 'grep', 'nl', 'paste', 'printf',
-                 'sort', 'tail', 'unexpand', 'uniq', 'wc'],
-      'card /etc/bin-manifest.txt rows are exactly wc/cut/paste/tail + sort/uniq/nl/expand/unexpand/grep + echo/printf',
+                 'sort', 'tail', 'tsort', 'unexpand', 'uniq', 'wc'],
+      'card /etc/bin-manifest.txt rows are exactly wc/cut/paste/tail + sort/uniq/nl/expand/unexpand/grep/tsort + echo/printf',
       repr(mnames))
 
 mk = (ROOT / 'Makefile').read_text(encoding='latin-1')

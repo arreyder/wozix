@@ -1,0 +1,178 @@
+From 5d0c006841312b1e417ce53fe2512b412d5ce566 Mon Sep 17 00:00:00 2001
+From: "Agent 8 (pi_hf)" <agent-8@wozix.invalid>
+Date: Thu, 24 Dec 2026 13:55:49 -0600
+Subject: [PATCH] A2-3617: native tsort LF token delimiters
+
+tsortp.s SKIPWS/READTOK recognized CR, space and tab in both
+bit polarities but not LF ($0A/$8A), so Unix LF/CRLF input became
+token payload or an odd-token error. Fold bit 7 once with TAY/AND
+and compare the four delimiter values (CR/space/tab/LF), restoring
+the original polarity with TYA on token bytes. CRLF works as two
+adjacent delimiters with no phantom token, blank lines and final
+unterminated tokens are handled, and CR/high-bit CR behavior is
+unchanged. The folded test removes two compare/branch pairs per
+site: tsort.bin shrinks 2276 -> 2268 bytes (-8 B), native CR
+stress cycles improve 3655016 -> 3622313 (-0.89%), and BSS/arena
+is unchanged. Man page documents CR/LF/CRLF/whitespace separators.
+---
+ docs/man/tsort.1 | 11 +++++++----
+ src/bin/tsort.s  | 12 ++++++++----
+ src/bin/tsortp.s | 50 +++++++++++++++++++++++++-----------------------
+ 3 files changed, 41 insertions(+), 32 deletions(-)
+
+diff --git a/docs/man/tsort.1 b/docs/man/tsort.1
+index 2dcb143..3002d98 100644
+--- a/docs/man/tsort.1
++++ b/docs/man/tsort.1
+@@ -12,9 +12,11 @@ tsort \- topological sort
+ ]
+ .SH DESCRIPTION
+ .I Tsort
+-reads pairs of whitespace/newline\-separated tokens from
++reads pairs of tokens separated by whitespace (space or tab) or a
++line ending (CR, LF, or CRLF, in either bit polarity) from
+ .I file
+-(standard input if none is given): a pair
++(standard input if none is given); blank lines are ignored and a
++final token does not need a terminator.  A pair
+ .RI "\(lq a b \(rq"
+ means
+ .I a
+@@ -29,8 +31,9 @@ without any ordering edge \(em the same idiom
+ implementations have always used for an isolated node.
+ .PP
+ .I Tsort
+-writes one node per line, in an order consistent with every
+-edge given.  Among nodes with no remaining predecessor at a
++writes one node per line (each terminated by a native CR),
++in an order consistent with every edge given; token bytes keep
++their input polarity.  Among nodes with no remaining predecessor at a
+ given step, this implementation always picks the one that
+ appeared FIRST in the input (GNU's own tie\-break; BSD's is a
+ different, unspecified order \(em there is no common oracle for
+diff --git a/src/bin/tsort.s b/src/bin/tsort.s
+index 56eacc4..ca5ecea 100644
+--- a/src/bin/tsort.s
++++ b/src/bin/tsort.s
+@@ -3,9 +3,12 @@
+ *
+ * Usage: tsort [file]
+ *
+-* Input is pairs of whitespace/CR-separated tokens: "a b" means
+-* a must come before b; "a a" (a token paired with itself)
+-* merely DECLARES the node a, with no ordering edge. Output is
++* Input is pairs of whitespace/newline-separated tokens: "a b"
++* means a must come before b; "a a" (a token paired with itself)
++* merely DECLARES the node a, with no ordering edge. Space, tab,
++* CR ($0D/$8D) and LF ($0A/$8A) in either polarity all separate
++* tokens (A2-3617); CRLF and mixed endings work, blank lines are
++* ignored, and a final token needs no terminator. Output is a
+ * one node per line, in an order consistent with every edge --
+ * Kahn's algorithm (repeatedly output a node with no remaining
+ * predecessor, then drop its outgoing edges).
+@@ -44,7 +47,8 @@
+ * arena has room for anything unbounded on this machine. A
+ * token longer than the cap is silently truncated; more nodes
+ * or edges than the cap silently reuses the last slot -- no
+-* test in this tree's corpus approaches either limit.
++* test in this tree's corpus approaches either limit. Token
++* bytes keep their input polarity; output lines end in $8D.
+ *
+ * Uses ONLY liba -- no direct syscalls, no raw gate address.
+ *---------------------------------------------------------------
+diff --git a/src/bin/tsortp.s b/src/bin/tsortp.s
+index 68649c9..feac8c4 100644
+--- a/src/bin/tsortp.s
++++ b/src/bin/tsortp.s
+@@ -12,8 +12,10 @@
+ * own header for the parse/tie-break rules this codifies.
+ *---------------------------------------------------------------
+ *---------------------------------------------------------------
+-* PARSE -- read every whitespace/CR-delimited token pair from
+-* SRCFD, building NAMETAB/EDGEFROM/EDGETO. OUT: PENDING = 1 if
++* PARSE -- read every whitespace/newline-delimited token pair
++* from SRCFD, building NAMETAB/EDGEFROM/EDGETO (A2-3617: space,
++* tab and CR/LF in either polarity all separate tokens). OUT:
++* PENDING = 1 if
+ * the input held an odd number of tokens (an unpaired trailing
+ * token), 0 if every token paired off. CLOBBERS: A, X, Y.
+ *---------------------------------------------------------------
+@@ -38,24 +40,25 @@ PARSE       stz   PENDING
+ :pdone      rts
+ 
+ *---------------------------------------------------------------
+-* SKIPWS -- consume $8D/$A0/$89 bytes. OUT: carry CLEAR and A =
+-* the first non-whitespace byte found; carry SET = EOF, no more
+-* tokens. CLOBBERS: A, X, Y (via GETBYTE).
++* SKIPWS -- consume delimiter bytes: CR ($0D/$8D), LF ($0A/$8A,
++* A2-3617), space ($20/$A0) and tab ($09/$89). OUT: carry CLEAR
++* and A = the first non-delimiter byte found, ORIGINAL polarity;
++* carry SET = EOF, no more tokens. CLOBBERS: A, X, Y (via
++* GETBYTE; Y holds the byte while bit 7 is folded for the test).
+ *---------------------------------------------------------------
+ SKIPWS      jsr   GETBYTE
+             bcs   :swend
+-            cmp   #$8D
++            tay
++            and   #$7F             ;delimiter test folds bit 7
++            cmp   #$0D             ;CR $0D/$8D
+             beq   SKIPWS
+-            cmp   #$0D             ;either terminator ends a
+-            beq   SKIPWS         ;line -- a foreign file
+-            cmp   #$A0
++            cmp   #$20             ;space $20/$A0
+             beq   SKIPWS
+-            cmp   #$89
++            cmp   #$09             ;tab $09/$89
+             beq   SKIPWS
+-            cmp   #$20             ;the LOW twins, from a file
+-            beq   SKIPWS             ;from outside maux
+-            cmp   #$09
++            cmp   #$0A             ;LF $0A/$8A (A2-3617)
+             beq   SKIPWS
++            tya                    ;restore original polarity
+             clc
+             rts
+ :swend      sec
+@@ -64,9 +67,9 @@ SKIPWS      jsr   GETBYTE
+ *---------------------------------------------------------------
+ * READTOK -- IN: A = the token's first byte (SKIPWS already read
+ * it). Reads further bytes from SRCFD into TOKBUF/TOKLEN until a
+-* delimiter or EOF, NUL-terminates. OUT: TOKEOF = 1 if the
+-* source is now exhausted (this was the last token). CLOBBERS:
+-* A, X, Y.
++* delimiter (CR/LF/space/tab, either polarity) or EOF and
++* NUL-terminates. OUT: TOKEOF = 1 if the source is now exhausted
++* (this was the last token). CLOBBERS: A, X, Y.
+ *---------------------------------------------------------------
+ READTOK     ldx   #0
+             stx   TOKLEN
+@@ -78,18 +81,17 @@ READTOK     ldx   #0
+             stx   TOKLEN
+ :rtloop     jsr   GETBYTE
+             bcs   :rteof
+-            cmp   #$8D
++            tay
++            and   #$7F             ;delimiter test folds bit 7
++            cmp   #$0D             ;CR $0D/$8D
+             beq   :rtend
+-            cmp   #$0D             ;either terminator ends a
+-            beq   :rtend         ;line -- a foreign file
+-            cmp   #$A0
++            cmp   #$20             ;space $20/$A0
+             beq   :rtend
+-            cmp   #$89
++            cmp   #$09             ;tab $09/$89
+             beq   :rtend
+-            cmp   #$20             ;the LOW twins, from a file
+-            beq   :rtend             ;from outside maux
+-            cmp   #$09
++            cmp   #$0A             ;LF $0A/$8A (A2-3617)
+             beq   :rtend
++            tya                    ;restore original polarity
+             ldx   TOKLEN
+             cpx   #TS_TOKCAP-1
+             bcs   :rtloop
+-- 
+2.53.0
+

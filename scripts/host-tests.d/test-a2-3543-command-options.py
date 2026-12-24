@@ -8,7 +8,7 @@ Covers the previously untested native assembly tools:
   * sum      -- V7 rotating checksum, 512-byte block counts, raw binary
                 LF/CR/CRLF bytes, stdin/pipe/file, missing/dir operands.
   * tsort    -- DAG/cycle/odd-token behavior, tie-break, token truncation,
-                CR/space/tab delimiters and observed LF/CRLF behavior.
+                CR/LF/CRLF/space/tab delimiters in both polarities.
   * uuencode -- historical and -m base64 alphabets, chunk/line boundaries,
                 padding/trailers, binary input, stdin/file, usage.
   * uudecode -- header/noise scan, LF/CR/CRLF/high-bit normalization,
@@ -26,8 +26,8 @@ host text utility is used as an oracle.  CMDSIM_STDIN_PIPE models pipe stdin.
 Observed native gaps/defects are pinned explicitly and labeled:
   * SUM-BLOCK-16BIT-WRAP -- sum.s adds BYTES+511 in 16 bits, so saturated
     or >=65025-byte inputs produce wrapped block counts (e.g. 65537 -> 0).
-  * TSORT-LF-NOT-DELIMITER -- tsortp.s SKIPWS/READTOK recognize CR/space/tab
-    but not LF, so LF-only/CRLF text is not delimited as the man page says.
+  * (A2-3617 fixed the former TSORT-LF-NOT-DELIMITER gap in tsortp.s;
+    LF/CR/CRLF delimiters are now modeled and pinned by this suite.)
 A correct native fix must deliberately update these pins.
 
 The cardless structural stage (--cardless) validates tracked wiring, compiles
@@ -57,7 +57,7 @@ TOOLS = ("pathchk", "sum", "tsort", "uuencode", "uudecode")
 PINNED = {
     "pathchk": (2238, "42a930b970c092f8a5d416a688356f08deabfeae8610d43eb1db81c0a4ec6277"),
     "sum": (1979, "957b296955392c132daf5bb07717af87334b0ff8904b7c558757fa271f36230e"),
-    "tsort": (2276, "b155e1f8ed741c9061b7e28cc148ac99518649fe7d44fe60289794979aa7c5ce"),
+    "tsort": (2268, "b1bc45041b86d19347dcf40237497d5c0db09508e3129eda1d45cb2f3df77dd2"),
     "uuencode": (2497, "c7179b19b3d77c17696e71a93ea41daf838942a79e801fa1ce3fc291f29c48fb"),
     "uudecode": (3203, "6db088a0b9cf33a0d0ba963f4147f6de5bde48a9bcb9005406807cf6978054ea"),
 }
@@ -65,8 +65,6 @@ PINNED = {
 KNOWN_GAPS = (
     ("SUM-BLOCK-16BIT-WRAP",
      "sum.s BLOCKS adds BYTES+511 and drops carry, so >=65025 bytes wraps"),
-    ("TSORT-LF-NOT-DELIMITER",
-     "tsortp.s delimiters are CR/space/tab only; LF is token payload"),
 )
 
 
@@ -326,7 +324,7 @@ def pathchk_model(args, stdin=b"", files=None, wfiles=None, dirs=()):
 
 # ----------------------------------------------------------------- tsort model
 
-TS_WS = {0x8D, 0x0D, 0xA0, 0x89, 0x20, 0x09}
+TS_WS = {0x8D, 0x0D, 0xA0, 0x89, 0x20, 0x09, 0x0A, 0x8A}
 
 
 def tsort_model(args, stdin=b"", files=None, wfiles=None, dirs=()):
@@ -349,8 +347,8 @@ def tsort_model(args, stdin=b"", files=None, wfiles=None, dirs=()):
         data = files_u[key]
     else:
         data = stdin
-    # READTOK/SKIPWS: delimiter set is CR/space/tab in both polarities.
-    # LF ($0A/$8A) is deliberately absent from this set (observed gap).
+    # READTOK/SKIPWS (A2-3617): delimiters are CR/LF/space/tab in both
+    # bit polarities; bit 7 is folded, original token bytes preserved.
     tokens = []
     i = 0
     n = len(data)
@@ -913,6 +911,9 @@ def self_check_models():
     rc, out, err, fl = tsort_model([], stdin=b"a" * 20 + b" " + b"b" * 20 + b"\x8d")
     eq("tsort token truncation self-check", out,
        b"a" * 15 + b"\x8D" + b"b" * 15 + b"\x8D")
+    rc, out, err, fl = tsort_model([], stdin=b"a b\r\nc d\n")
+    eq("tsort LF/CRLF delimiter self-check", (rc, out, err, fl),
+       (0, b"a\x8Db\x8Dc\x8Dd\x8D", b"", {}))
     # uuencode literal Cat pins / empty trailers / usage.
     rc, out, err, fl = uuencode_model(["name"], stdin=b"Cat")
     eq("uuencode Cat literal", (rc, out, err, fl), (0, UU_CAT, b"", {}))
@@ -1217,12 +1218,11 @@ def _(g):
     eq("tsort dir operand", (r.rc, r.out, r.err),
        (1, b"", maux_encode("tsort: cannot open ") + hb_arg("d") + b"\x8D"))
     for data in (b"a b\x8dc\x8d", b"a b\x8dc\x8d ",
-                 b"a b\nc d\n", b"a b\r\nc d\r\n"):
+                 b"a b\nc\n", b"a b\r\nc\r\n", b"a b\nc",
+                 bytes(c | 0x80 for c in b"a b\nc\n")):
         r = run_checked(g, "tsort", [], stdin=data)
         eq("tsort odd %r" % data, (r.rc, r.out, r.err),
            (1, b"", maux_line("tsort: odd number of tokens")))
-        if b"\n" in data:
-            check(r.rc == 1, "tsort LF/CRLF expected odd-token result")
     r = run_checked(g, "tsort", [], stdin=b"a b\x8db a\x8d")
     eq("tsort cycle", (r.rc, r.out, r.err),
        (1, b"a\x8Db\x8D",
@@ -1239,11 +1239,25 @@ def _(g):
                     stdin=b"a" * 15 + b"X " + b"a" * 15 + b"Y\x8d")
     eq("tsort truncated-prefix alias", (r.rc, r.out, r.err),
        (0, b"a" * 15 + b"\x8D", b""))
-    # KNOWN GAP (TSORT-LF-NOT-DELIMITER): LF stays inside a token
-    r = run_checked(g, "tsort", [], stdin=b"a b\x8dc d\n")
-    eq("tsort LF payload", (r.rc, r.out, r.err),
-       (0, b"a\x8Db\x8Dc\x8Dd\n\x8D", b""))
-    print("  KNOWN GAP TSORT-LF-NOT-DELIMITER pinned (LF token payload)")
+    # A2-3617: LF is a delimiter in both polarities; CRLF is two adjacent
+    # delimiters (no phantom token); final unterminated line works too.
+    hb = lambda raw: bytes(c | 0x80 for c in raw)
+    lf_cases = (
+        (b"a b\x8dc d\n", b"a\x8Db\x8Dc\x8Dd\x8D"),
+        (b"a b\nc d\n", b"a\x8Db\x8Dc\x8Dd\x8D"),
+        (hb(b"a b\nc d\n"), b"\xE1\x8D\xE2\x8D\xE3\x8D\xE4\x8D"),
+        (b"a b\r\nc d\r\n", b"a\x8Db\x8Dc\x8Dd\x8D"),
+        (b"\n\r\n\r\r\na b\n\n", b"a\x8Db\x8D"),
+        (b"a b\nc d", b"a\x8Db\x8Dc\x8Dd\x8D"),
+    )
+    for data, want in lf_cases:
+        for pipe in (True, False):
+            r = run_checked(g, "tsort", [], stdin=data, pipe=pipe)
+            eq("tsort LF delim %r pipe=%s" % (data, pipe),
+               (r.rc, r.out, r.err), (0, want, b""))
+    r = run_checked(g, "tsort", ["f"], files={"F": b"a b\nc d\n"})
+    eq("tsort LF file", (r.rc, r.out, r.err),
+       (0, b"a\x8Db\x8Dc\x8Dd\x8D", b""))
 
 
 @case("uuencode: usage/options/--, file selection and error exits",

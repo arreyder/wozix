@@ -161,10 +161,16 @@ def main():
             if data != built_data:
                 sys.exit('write-bin-manifest: /bin/%s differs from %s'
                          % (name, built))
+            source = 'third_party/src/maux-patched/src/bin/%s.s' % name
+            if name == 'tsort':
+                source = ('third_party/src/maux-patched/src/bin/'
+                          'tsort.s (+tsortp.s)')
+            version = {'grep': 'maux patch 0045 (A2-3474)',
+                       'tsort': 'maux patch 0047 (A2-3617)'}.get(
+                           name, 'maux patch 0044')
             entry.update({
-                'source': 'third_party/src/maux-patched/src/bin/%s.s' % name,
-                'version': ('maux patch 0045 (A2-3474)'
-                            if name == 'grep' else 'maux patch 0044'),
+                'source': source,
+                'version': version,
                 'build': 'Merlin32 (os/maux/build.sh patched)',
                 'toolchain': 'merlin32',
             })

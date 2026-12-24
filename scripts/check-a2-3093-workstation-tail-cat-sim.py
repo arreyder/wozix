@@ -317,18 +317,26 @@ if manifest_path.is_file():
           e.get('version') == 'maux patch 0045 (A2-3474)' and
           bool(e.get('build')) and e.get('toolchain') == 'merlin32',
           'manifest /bin/grep is attributed to patched maux 0045', repr(e))
+    # A2-3617: native tsort is patch 0047, not plain release overlay.
+    e = entries.get('tsort', {})
+    check(e.get('source') ==
+          'third_party/src/maux-patched/src/bin/tsort.s (+tsortp.s)' and
+          e.get('version') == 'maux patch 0047 (A2-3617)' and
+          bool(e.get('build')) and e.get('toolchain') == 'merlin32',
+          'manifest /bin/tsort is attributed to patched maux 0047', repr(e))
     release_only = sorted(
         n for n, e in entries.items()
         if e.get('source') ==
         'maux 1.0 release (third_party/src/maux-patched play.po)')
-    check(len(release_only) == 55 and 'cat' in release_only and
+    check(len(release_only) == 54 and 'cat' in release_only and
           'nice' not in release_only and 'tail' not in release_only and
           'sort' not in release_only and 'uniq' not in release_only and
           'nl' not in release_only and 'expand' not in release_only and
-          'unexpand' not in release_only and 'grep' not in release_only,
+          'unexpand' not in release_only and 'grep' not in release_only and
+          'tsort' not in release_only,
           'manifest explicit release inventory is %d tools (cat retained, '
-          'nice/renice/tail/sort/uniq/nl/expand/unexpand/grep attributed '
-          'elsewhere)' % len(release_only), repr(len(release_only)))
+          'nice/renice/tail/sort/uniq/nl/expand/unexpand/grep/tsort '
+          'attributed elsewhere)' % len(release_only), repr(len(release_only)))
 
 # A2-3335 MAN-01/A2-3356/A2-3119/A2-3199: the on-card /etc/bin-manifest.txt
 # carries the four promoted sbase rows (wc/cut/paste/tail), main's sort/uniq
@@ -336,9 +344,9 @@ if manifest_path.is_file():
 # sidecar.
 trc, traw = a2cat(CARD, '/etc/bin-manifest.txt')
 tlines = traw.decode('latin-1').splitlines() if trc == 0 else []
-check(trc == 0 and len(tlines) == 13,
-      'card /etc/bin-manifest.txt is readable with header + 12 rows '
-      '(wc/cut/paste/tail + sort/uniq/nl/expand/unexpand/grep A2-3119/A2-3321/A2-3474 + echo/printf A2-3199)',
+check(trc == 0 and len(tlines) == 14,
+      'card /etc/bin-manifest.txt is readable with header + 13 rows '
+      '(wc/cut/paste/tail + sort/uniq/nl/expand/unexpand/grep/tsort A2-3119/A2-3321/A2-3474/A2-3617 + echo/printf A2-3199)',
       'rc=%d lines=%d' % (trc, len(tlines)))
 check(bool(tlines) and tlines[0] ==
       '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain',
@@ -406,10 +414,22 @@ for tool in ('echo', 'printf'):
           all(fields[i] for i in (1, 2, 3, 6)),
           'card /etc/bin-manifest.txt /bin/%s native row sha256/bytes/source match'
           % tool, repr(rows[:1]))
+for tool in ('tsort',):
+    brc_t, bcard_t = a2cat(CARD, '/bin/' + tool)
+    rows = [l for l in tlines[1:] if l.startswith(tool + '\t')]
+    fields = rows[0].split('\t') if len(rows) == 1 else []
+    want_sha = hashlib.sha256(bcard_t).hexdigest() if brc_t == 0 else ''
+    check(len(rows) == 1 and len(fields) == 7 and
+          fields[0] == tool and fields[4] == want_sha and
+          fields[5] == str(len(bcard_t)) and 'patch 0047' in fields[1] and
+          all(fields[i] for i in (1, 2, 3, 6)),
+          'card /etc/bin-manifest.txt /bin/%s native row sha256/bytes/source match'
+          % tool, repr(rows[:1]))
 all_trows = sorted(l.split('\t', 1)[0] for l in tlines[1:] if l.strip())
 check(all_trows == ['cut', 'echo', 'expand', 'grep', 'nl', 'paste',
-                    'printf', 'sort', 'tail', 'unexpand', 'uniq', 'wc'],
-      'card /etc/bin-manifest.txt has the promoted sbase + sort/uniq/nl/expand/unexpand/grep + echo/printf rows',
+                    'printf', 'sort', 'tail', 'tsort', 'unexpand', 'uniq',
+                    'wc'],
+      'card /etc/bin-manifest.txt has the promoted sbase + sort/uniq/nl/expand/unexpand/grep/tsort + echo/printf rows',
       repr(all_trows))
 
 rrc, rc_raw = a2cat(CARD, '/etc/rc.conf')

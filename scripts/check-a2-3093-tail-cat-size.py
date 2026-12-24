@@ -8,9 +8,9 @@ LLVM-MOS sbase tail ELF (build/bin/ports/tail.bin.elf), runs
 check-tool-stack.py, verifies the retained native release /bin/cat is still
 byte-identical to third_party/src/maux-patched/build/cat.bin (0 B delta;
 A2-3356 SIZE-01 avoids the +9,761 B sbase-cat bloat), and byte-verifies all
-twelve /etc/bin-manifest.txt rows (four promoted sbase + patched
-sort/uniq/nl/expand/unexpand A2-3119/A2-3321 + native echo/printf A2-3199)
-against the shipped card bytes.
+thirteen /etc/bin-manifest.txt rows (four promoted sbase + patched
+sort/uniq/nl/expand/unexpand/grep/tsort A2-3119/A2-3321/A2-3474/A2-3617
++ native echo/printf A2-3199) against the shipped card bytes.
 
 usage: check-a2-3093-tail-cat-size.py [--json FILE] CARD ROOT
 """
@@ -226,17 +226,17 @@ def main():
                 'byte-exact raw copy and EISDIR already present',
     }
     # Verify on-card /etc/bin-manifest.txt rows (four promoted sbase tools,
-    # main's A2-3119/A2-3321 patched sort/uniq/nl/expand/unexpand rows and
-    # A2-3199 native echo/printf).
+    # main's A2-3119/A2-3321/A2-3474 patched sort/uniq/nl/expand/unexpand/
+    # grep rows, A2-3617 tsort and A2-3199 native echo/printf).
     raw = subprocess.run([str(a2m), 'cat', str(card),
                           '/etc/bin-manifest.txt'],
                          capture_output=True)
     if raw.returncode != 0:
         die('cannot read card /etc/bin-manifest.txt')
     lines = raw.stdout.decode('latin-1').splitlines()
-    if (len(lines) != 13 or lines[0] !=
+    if (len(lines) != 14 or lines[0] !=
             '# name\tsource\tversion\tbuild\tsha256\tbytes\ttoolchain'):
-        die('card /etc/bin-manifest.txt is not header + 12 rows')
+        die('card /etc/bin-manifest.txt is not header + 13 rows')
     rows = {}
     for line in lines[1:]:
         f = line.split('\t')
@@ -244,8 +244,8 @@ def main():
             die('bad manifest row: %r' % line)
         rows[f[0]] = f
     if sorted(rows) != sorted(['wc', 'cut', 'paste', 'tail', 'sort', 'uniq',
-                               'nl', 'expand', 'unexpand', 'grep', 'echo',
-                               'printf']):
+                               'nl', 'expand', 'unexpand', 'grep', 'tsort',
+                               'echo', 'printf']):
         die('unexpected manifest rows: %r' % sorted(rows))
     for tool, f in rows.items():
         b = subprocess.run([str(a2m), 'cat', str(card), '/bin/' + tool],
@@ -258,6 +258,8 @@ def main():
             want_src = 'patch 0044'
         elif tool == 'grep':
             want_src = 'patch 0045'
+        elif tool == 'tsort':
+            want_src = 'patch 0047'
         else:
             want_src = 'third_party/src/maux-patched/src/bin/'
         if f[4] != hashlib.sha256(b).hexdigest() or \
@@ -270,7 +272,7 @@ def main():
     if args.json:
         Path(args.json).write_text(text)
     print(text, end='')
-    print('check-a2-3093-tail-cat-size: PASS (%d tool, 12 manifest rows, '
+    print('check-a2-3093-tail-cat-size: PASS (%d tool, 13 manifest rows, '
           'native cat retained)' % len(TOOLS))
     return 0
 
