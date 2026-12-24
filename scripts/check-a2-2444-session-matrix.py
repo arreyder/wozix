@@ -109,9 +109,12 @@ def case_eof(args):
     cmdline = os.path.join(d, "cmdline")
     with open(cmdline, "w") as f:
         f.write("noinetd\n")
-    subprocess.run([os.path.join(root, "build/tools/a2minix"), "put",
-                    img, cmdline, "/boot/cmdline"], check=True,
-                   stdout=subprocess.DEVNULL)
+    try:
+        subprocess.run([os.path.join(root, "build/tools/a2minix"), "put",
+                        img, cmdline, "/boot/cmdline"], check=True,
+                       stdout=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise SetupError("eof: cmdline inject failed: %s" % e)
     ks = [b"echo A2-2444-E1\r" + T.HANGUP, b"echo A2-2444-E2\rexit\r", b"echo A2-2444-E3\r"]
     log, outs = run_sim(
         args, "eof", ks,

@@ -139,7 +139,7 @@ static int is_telnet(const struct inetd_service *svc)
 #define INETD_SESSION_ACTIVE_TICKS 90   /* fast stage span: ~1.5 s */
 #define INETD_SESSION_MID_TICKS 6       /* recent activity: 100 ms */
 #define INETD_SESSION_MID_SPAN_TICKS 600 /* mid stage span: ~10 s */
-#define INETD_SESSION_IDLE_TICKS INETD_QUIET_TICKS /* truly idle: 500 ms */
+#define INETD_SESSION_IDLE_TICKS 30    /* truly idle: 500 ms (shared quiet) */
 
 /* A2-3525 bounded event relay and quota-aware direct listeners. */
 #define INETD_SESSION_SLOTS 3           /* compiled table slots */
@@ -324,11 +324,12 @@ static struct ev_session *ev_free_slot(void)
 
 static unsigned ev_cadence(const struct ev_session *s)
 {
-    if (s->stage_ticks < INETD_SESSION_ACTIVE_TICKS)
-        return INETD_SESSION_FAST_TICKS;
-    if (s->stage_ticks < INETD_SESSION_MID_SPAN_TICKS)
-        return INETD_SESSION_MID_TICKS;
-    return INETD_SESSION_IDLE_TICKS;
+    unsigned long since = (unsigned long)s->stage_ticks;
+    return since < INETD_SESSION_ACTIVE_TICKS
+               ? INETD_SESSION_FAST_TICKS
+               : since < INETD_SESSION_MID_SPAN_TICKS
+                     ? INETD_SESSION_MID_TICKS
+                     : INETD_SESSION_IDLE_TICKS;
 }
 
 static void ev_mark_progress(struct ev_session *s)
