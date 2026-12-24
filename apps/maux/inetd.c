@@ -19,6 +19,9 @@
  * bounded per-session RX/TX and child-read batches; no blocking write-all
  * loops and no host-only relay implementation ship.
  *
+ * An event-relay session with no traffic either way for 15 minutes is
+ * closed (INETD_IDLE_TIMEOUT_TICKS).
+ *
  * A2-1246: transport follows the httpd --direct/--netd pattern:
  *   (default)     a one-service config binds the W5100 directly when a
  *                 socket driver is present, and falls back to the a2netgw
@@ -166,6 +169,7 @@ static int is_telnet(const struct inetd_service *svc)
 #define INETD_RX_CAP 256
 #define INETD_ROUND_RX_CAP 128
 #define INETD_ROUND_CHILD_CAP 256
+#define INETD_ROUND_READS 16            /* child reads per session per round */
 #define INETD_RETRY_TICKS INETD_SESSION_FAST_TICKS
 #define INETD_DRAIN_TICKS 30            /* graceful FIN / SIGTERM flush bound */
 #define INETD_IDLE_TIMEOUT_TICKS 54000  /* 15 minutes */
@@ -489,14 +493,17 @@ static __attribute__((noinline)) int ev_socket_read(struct ev_session *s)
 static int ev_child_read(struct ev_session *s)
 {
     int total = 0;
+    unsigned char reads;
 
     if (s->child_eof || s->rd_fd < 0)
         return 0;
     /* A2-3525: coalesce child reads in one round until the 512 B TX
      * buffer is full (or cannot take a worst-case telnet expansion) or
      * the PTY is no longer ready.  The caller writes the full buffer
-     * once, so a large output burst is one net_write per SK_CAP. */
-    for (;;) {
+     * once, so a large output burst is one net_write per SK_CAP.
+     * A2-3623: output pr_to_wire() drops (NULs) never fills TX, so the
+     * reads are also counted; the rest waits for the next round. */
+    for (reads = 0; reads < INETD_ROUND_READS; ++reads) {
         unsigned free_tx = INETD_TX_CAP - s->tx_len;
         unsigned chunk = INETD_ROUND_CHILD_CAP;
         int n;

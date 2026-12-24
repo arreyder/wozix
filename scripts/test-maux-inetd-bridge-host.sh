@@ -63,6 +63,9 @@ for mode in fairness fairness-raw; do
     A2_BRIDGE_MARKER="$MARKER" timeout 60 "$BIN" --expect "$mode" --conf "$ROOT/etc/inetd.conf"
 done
 
+echo "== A2-3623: child output that queues nothing cannot hold the loop =="
+"$BIN" --expect nulcap --conf "$ROOT/etc/inetd.conf"
+
 echo "== A2-3525: child EOF waits for TX across >500 ms net_write stall =="
 A2_BRIDGE_NW_STALL_MS=700 A2_BRIDGE_NW_STALL_FIRST=1 \
     "$BIN" --expect drain-stall --conf "$ROOT/etc/inetd.conf"

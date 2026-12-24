@@ -65,6 +65,21 @@ remembering it:
 - **3 on STAT** disarm the listener: close its physical socket while keeping
   the descriptor/directory entry; a later mode-2 STAT arms it again.
 
+`SK_MODE` is one global byte, so no other process may make a socket call
+while it is nonzero. None can:
+
+- every syscall enters with I set (`src/kernel/ffpage.s`, `FFP_SYSC_ENT`:
+  `php` / `sei`), and `SYS_NET` sets and clears `SK_MODE` inside one call
+  (`ksockctl.s`, `SK_SYS`: `stz KSK_MODE` on entry and at every return);
+- the driver's `sk_entry` runs with `cli`, but an interrupt taken there goes
+  through `BULK_IRQ` (`bulkio.s`, `irq`) to `MAIN_IRQ_SHIM` (`timer.s`),
+  which counts the tick and runs its hook and never calls `SCH_TICK`: the
+  task switch waits for the syscall to exit;
+- no interrupt handler calls the driver.
+
+Code that sleeps or yields inside `SK_SYS`, or switches tasks from a
+main-context interrupt, breaks this and must give the mode its own owner.
+
 A mode-0 driver call is the legacy path. Drivers that do not know `$E0FA`
 ignore it and behave as mode 0.
 

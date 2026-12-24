@@ -42,6 +42,10 @@ Multiplexed calls (one number with an op byte, as `SYS_POOL`,
 `SYS_NET` and `SYS_KSTAT` do) are preferred for families of related
 operations: one dispatch entry costs 2 bytes of kernel table.
 
+`SYS_NET` ops 11-15 (A2-3525, quota-aware listeners; see
+`os/maux/direct/drv/sock-abi.md`): 11 `NETOP_LISTEN_Q`, 12
+`NETOP_ACCEPT_NOARM`, 13 `NETOP_ARM`, 14 `NETOP_DISARM`, 15 `NETOP_QUOTA`.
+
 ## 2. One definition
 
 Numbers are currently written in several places:

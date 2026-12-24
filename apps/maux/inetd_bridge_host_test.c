@@ -50,12 +50,27 @@ int shim_sock = -1;                 /* the accepted connection, guest fd 4 */
  * the way). INETD_HOST_TEST keeps the pipe bridge: /dev/pty* is guest-only;
  * the PTY relay core is covered by pty_relay_host_test instead. */
 #define INETD_HOST_TEST 1
+/* A2-3623: the relay's reads, so --expect nulcap can feed it a child that
+ * never runs out of NULs (a real pipe drains at the host's whim). */
+static int nul_reads = -1;          /* >= 0: serve NULs and count the calls */
+static ssize_t relay_read(int fd, void *buf, size_t n)
+{
+    if (nul_reads < 0)
+        return read(fd, buf, n);
+    if (++nul_reads > 1000) {       /* an unbounded loop ends at EOF */
+        return 0;
+    }
+    memset(buf, 0, n);
+    return (ssize_t)n;
+}
+#define read(fd, buf, n) relay_read(fd, buf, n)
 #define main inetd_program_main
 #ifndef INETD_SRC
 #define INETD_SRC "inetd.c"         /* -DINETD_SRC=<pre-fix copy> (A2-1531) */
 #endif
 #include INETD_SRC
 #undef main
+#undef read
 
 /* ------------------------------------------------------------------ */
 /* POSIX doubles for the maux SDK surface inetd.c names               */
@@ -1385,6 +1400,27 @@ static int run_fairness(const struct inetd_service *svc, int telnet)
 }
 
 #ifndef A2_1531_PRE_FIX
+/* A2-3623 --expect nulcap: output the telnet relay drops never fills TX,
+ * so one call must still give the loop back after a bounded number of
+ * reads (the other session, client ^C and stop wait behind it). */
+static int run_nulcap(void)
+{
+    static struct ev_store store;
+    struct ev_session *s = &store.s[0];
+    int r;
+
+    ev_mem = &store;
+    s->telnet = 1;
+    s->rd_fd = 0;
+    nul_reads = 0;
+    r = ev_child_read(s);
+    printf("MODE=nulcap\nREADS=%d\n", nul_reads);
+    check(r == 1 && !s->child_eof, "the NUL flood is still open");
+    check(nul_reads >= 1 && nul_reads <= 16, "at most 16 reads in one round");
+    check(s->tx_len == 0, "NULs queue nothing for the client");
+    return fails ? 1 : 0;
+}
+
 static int run_relisten(void)
 {
     int id, calls;
@@ -1464,6 +1500,8 @@ int main(int argc, char **argv)
 #ifndef A2_1531_PRE_FIX
     if (strcmp(expect, "relisten") == 0)
         return run_relisten();
+    if (strcmp(expect, "nulcap") == 0)
+        return run_nulcap();
 #endif
 
     if (marker_path)
