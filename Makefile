@@ -825,8 +825,9 @@ $(DISKS)/maux-pool.po: $(DISKS)/maux-patched.po $(foreach a,$(MAUX_POOL_APPS),$(
 	mv $@.tmp $@
 # A2-2801: cposix2 (cc65) outgrew the 2 KiB default stack's heap: BSS
 # ended 88 B below the stack, so opendir's 600-B DIR and setenv failed
-# ENOMEM. Its deepest frame is ~200 B; a 1 KiB stack frees ~1 KiB heap.
-$(BIN)/maux/cposix2.bin: CC65_OPT += -Wl -D,__STACKSIZE__=0x400
+# ENOMEM. A2-3519's fail-closed ids added ~420 B of code and did it again
+# (645 B of heap). Measured stack high-water is 353 B: 768 B leaves 901 B heap.
+$(BIN)/maux/cposix2.bin: CC65_OPT += -Wl -D,__STACKSIZE__=0x300
 $(BIN)/maux/%.bin: apps/maux/%.c $(MAUX_SDK)/maux.lib $(MAUX_CL65)
 	@mkdir -p $(@D)
 	$(MAUX_CL65) $(CC65_OPT) -g -o $@ -m $(@:.bin=.map) -Wl --dbgfile,$(@:.bin=.dbg) $<
