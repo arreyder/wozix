@@ -611,13 +611,14 @@ check(R.mem[0x002B] == 0x50 and R.mem[0x0043] == 0x50,
 check(R.mem[0x03E0:0x03E3] == b'BY\x02',
       'the A2-1294 handoff is staged for stage 1: $03E0-$03E2 = 42 59 02: %s' % R.mem[0x03E0:0x03E3].hex())
 
-S = Session('unit2ser', sim_args=('--unit2', UNIT2, '--until', 'U2'))
+S = Session('unit2ser', sim_args=('--unit2', UNIT2))
 check(S.wait_ready(), 'the unit 2 console session: a2bench up')
 buf = tty_line(S.tty, b'status\r', b'st u1 s1 b5')
 check(b'st u1 s1 b5' in buf, 'the console: status before the boot', [buf])
 buf = tty_line(S.tty, b'boot 2\r', b'boot 2')
 check(b'boot 2' in buf and b'err' not in buf, 'the console: boot 2 accepted over the serial line', [buf])
-R = S.close(wait=120, let_it_stop=True)
+time.sleep(5.0)
+R = S.close()
 check('U2' in R.text and R.mem[0x0212] == 2, 'and the unit 2 block ran from the console too', R.screen)
 check(R.mem[0x03E0:0x03E3] == b'BY\x02',
       'and the handoff was staged for the console boot as well: $03E0-$03E2 = 42 59 02: %s' % R.mem[0x03E0:0x03E3].hex())
