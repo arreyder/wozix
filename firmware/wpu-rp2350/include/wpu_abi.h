@@ -91,6 +91,7 @@
 #define WPU_CAP_SLOT_ROM_SHADOW   (1u << 8)
 #define WPU_CAP_SMARTPORT         (1u << 9)
 #define WPU_CAP_TRACE             (1u << 10) /* WSP_SVC_TRACE relay (A2-1589) */
+#define WPU_CAP_FAST_SLOT1        (1u << 11) /* armed Slot-1 fast plane (A2-3627) */
 
 /* --- CAPS response payload (20 bytes, little-endian) ------------------- */
 #define WPU_CAPS_PAYLOAD_LEN 20u

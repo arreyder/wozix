@@ -27,6 +27,7 @@ SRCS = $(SRCDIR)/wpu_crc.c \
        $(SRCDIR)/wpu_proto.c \
        $(SRCDIR)/wpu_board_a2pico2.c \
        $(SRCDIR)/wpu_a2pico2_slot1.c \
+       $(SRCDIR)/wpu_a2pico2_slot1_fast.c \
        $(SRCDIR)/wpu_board_cogs.c \
        $(SRCDIR)/wpu_board_cogs_open.c \
        $(SRCDIR)/wpu_gpio_safe.c \
@@ -55,6 +56,8 @@ SLOT1_SRC = tests/test_wpu_a2pico2_slot1.c
 SLOT1_FW_SRC = tests/test_wpu_a2pico2_slot1_fw.c
 SLOT1_FW_DEPS = pico/main_a2pico2_slot1.c $(wildcard tests/fake-pico/*.h tests/fake-pico/*/*.h tests/fake-pico/*/*/*.h)
 SLOT1_FW_CFLAGS = -I$(INCDIR) -I. -Itests/fake-pico
+SLOT1_FAST_SRC = tests/test_wpu_a2pico2_slot1_fast.c
+SLOT1_FAST_CFLAGS = -I$(INCDIR) -I. -I../../sdk/maux/include
 NET_TEST_SRC  = tests/test_w5500_spi.c
 IND_TEST_SRC  = tests/test_w5500_independence.c
 IND_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
@@ -129,7 +132,7 @@ CROSS_FIRMWARE_SRCS = $(SRCS) $(NET_SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
 PROF_SRC = wpu_mmio.c test/test_wpu_profile.c
 PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
-.PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-check crosscheck cdc-sim clean
+.PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-slot1-armed pico-check crosscheck cdc-sim clean
 
 all: $(LIB) $(NET_LIB) $(TRACE_OBJ)
 
@@ -177,7 +180,7 @@ $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
 
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device \
-    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) \
+    $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) \
     | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
@@ -213,6 +216,10 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	$(CC) $(CFLAGS) $(SLOT1_FW_CFLAGS) $(SRCS) $(SLOT1_FW_SRC) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fw_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fw_plain
+	@echo "== armed Slot-1 fast plane tests (plain) =="
+	$(CC) $(CFLAGS) $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c uov_verify.c $(SLOT1_FAST_SRC) \
+	    -o $(BUILD)/test_wpu_a2pico2_slot1_fast_plain
+	$(BUILD)/test_wpu_a2pico2_slot1_fast_plain
 	@echo "== W5500 SPI seam tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(NET_SRCS) $(NET_TEST_SRC) \
 	    -o $(BUILD)/test_w5500_spi_plain
@@ -228,7 +235,7 @@ test-asan: test-sanitize
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
     $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_DEPS) \
-    $(NET_TEST_SRC) $(IND_TEST_SRC) | $(BUILD)
+    $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -280,6 +287,11 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_w5500_spi_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
+	        $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c uov_verify.c $(SLOT1_FAST_SRC) \
+	        -o $(BUILD)/test_wpu_a2pico2_slot1_fast_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        $(BUILD)/test_wpu_a2pico2_slot1_fast_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
 	        $(IND_CFLAGS) $(SRCS) $(RT_BRIDGE_SRC) $(NET_SRCS) $(IND_TEST_SRC) \
 	        -o $(BUILD)/test_w5500_independence_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
@@ -311,6 +323,15 @@ ifeq ($(strip $(PICO_SDK_PATH)),)
 else
 	cmake -S pico -B $(BUILD)/pico-slot1 -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=a2pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO)
 	cmake --build $(BUILD)/pico-slot1 --parallel
+endif
+
+# Opt-in armed Slot-1 fast-WPU image (A2-3627), its own build tree.
+pico-slot1-armed:
+ifeq ($(strip $(PICO_SDK_PATH)),)
+	@echo "WPU-PICO-SKIP: pico cross-build not qualified (PICO_SDK_PATH is not set); host CI stays green"
+else
+	cmake -S pico -B $(BUILD)/pico-slot1-armed -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=a2pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO) -DWPU_A2PICO2_SLOT1_ARMED=ON
+	cmake --build $(BUILD)/pico-slot1-armed --parallel
 endif
 
 pico-check:

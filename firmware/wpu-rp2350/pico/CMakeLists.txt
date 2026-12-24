@@ -56,6 +56,8 @@ set(WPU_PICO_STACK_SIZE 0x1000 CACHE STRING "Core-0 main stack (A2-1877/A2-1898,
 # seam, and emits its own .uf2/.elf/.map.  A missing SDK still fails this
 # configure loudly with the WPU-PICO-SKIP token (the Makefile's 'pico'
 # target keeps host CI green).
+set(WPU_A2PICO2_SLOT1_ARMED OFF CACHE BOOL
+    "Arm the Slot-1 fast WPU (A2-3627): CONTINUITY_VERIFIED descriptor + fast plane")
 set(WPU_BUILD_COGS_OPEN ON CACHE BOOL
     "Build the clean-slate open CoGS firmware target (A2-1900)")
 
@@ -176,29 +178,36 @@ endif() # NOT WPU_SLOT1_BOARD
 # each ENBL cycle on Core 1; only Slot 1 DEVSEL reads ever drive
 # D0..D7. Core 0 is stdio telemetry. Built only for PICO_BOARD=a2pico2.
 if (WPU_SLOT1_BOARD)
-add_executable(wpu-rp2350-a2pico2-slot1
+if (WPU_A2PICO2_SLOT1_ARMED)
+    set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1-armed)
+else()
+    set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1)
+endif()
+add_executable(${WPU_SLOT1_EXE}
     main_a2pico2_slot1.c
     ../wpu_mmio.c
+    ../src/wpu_a2pico2_slot1_fast.c
     # A2-3603 SAFE-01: bus-safe startup gate consulted before arming.
     ../src/wpu_gpio_safe.c
     ${WPU_COMMON_SOURCES}
 )
-target_include_directories(wpu-rp2350-a2pico2-slot1 PRIVATE
+target_include_directories(${WPU_SLOT1_EXE} PRIVATE
     ../include
     ..
     ../../wpu-runtime/include)
-target_link_libraries(wpu-rp2350-a2pico2-slot1 PRIVATE pico_stdlib pico_multicore hardware_pio hardware_gpio hardware_structs hardware_clocks hardware_sync)
-target_compile_definitions(wpu-rp2350-a2pico2-slot1 PRIVATE
-    PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE})
-target_compile_options(wpu-rp2350-a2pico2-slot1 PRIVATE
+target_link_libraries(${WPU_SLOT1_EXE} PRIVATE pico_stdlib pico_multicore hardware_pio hardware_gpio hardware_structs hardware_clocks hardware_sync)
+target_compile_definitions(${WPU_SLOT1_EXE} PRIVATE
+    PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE}
+    WPU_A2PICO2_SLOT1_ARMED=$<BOOL:${WPU_A2PICO2_SLOT1_ARMED}>)
+target_compile_options(${WPU_SLOT1_EXE} PRIVATE
     -fstack-usage -fcallgraph-info=su)
-pico_generate_pio_header(wpu-rp2350-a2pico2-slot1
+pico_generate_pio_header(${WPU_SLOT1_EXE}
     ${CMAKE_CURRENT_SOURCE_DIR}/a2pico2_slot1.pio)
-pico_enable_stdio_usb(wpu-rp2350-a2pico2-slot1 ${WPU_PICO_USB_STDIO})
+pico_enable_stdio_usb(${WPU_SLOT1_EXE} ${WPU_PICO_USB_STDIO})
 if (WPU_PICO_USB_STDIO)
-    pico_enable_stdio_uart(wpu-rp2350-a2pico2-slot1 0)
+    pico_enable_stdio_uart(${WPU_SLOT1_EXE} 0)
 else()
-    pico_enable_stdio_uart(wpu-rp2350-a2pico2-slot1 1)
+    pico_enable_stdio_uart(${WPU_SLOT1_EXE} 1)
 endif()
-pico_add_extra_outputs(wpu-rp2350-a2pico2-slot1)
+pico_add_extra_outputs(${WPU_SLOT1_EXE})
 endif() # WPU_SLOT1_BOARD

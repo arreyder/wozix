@@ -175,3 +175,71 @@ revision (to be closed by the continuity record); PIO latch timing
 matches upstream's proven programs on this board (the FIFO layout
 extraction is bench work). Out of scope: real-bus timing closure,
 guest coexistence load tests, and any flashing.
+
+## Armed fast WPU (A2-3627, opt-in)
+
+`make pico-slot1-armed` / `WPU_A2PICO2_SLOT1_ARMED=1` produces
+`wpu-rp2350-a2pico2-slot1-armed.uf2`: the CONTINUITY_VERIFIED descriptor
+(recorded against the spare standard A2Pico2, chipid
+`REDACTED_DEVICE_ID`, RP2350B QFN-80, 2 MiB W25Q080, MIT
+`oliverschmidt/a2pico @ 3dde515a` pinout GPIO_IRQ=0, PHI0=1,
+ADDR=2..13, DATA=14..21, RW=22, ENBL=26, RESET=27) plus the PR #84
+register-mailbox + burst-FIFO plane on Core 1. The default
+`wpu_board_a2pico2_slot1()` stays `UNPROBED` and bus-silent; the armed
+image is never flashed by automation (owner approval required).
+
+Safety invariants are unchanged: compile-time `#error` when
+`PICO_RP2350A != 0`, runtime halt on Lite (`package_sel & 1`) before any
+bus pin, never drives IOSEL `$C100-$C1FF` or IOSTROBE `$C800-$CFFF`,
+never sets ROM_SHADOW/SMARTPORT (non-booting), D0..D7 only on active
+Slot-1 DEVSEL reads while ENBL is low and the epoch matches. Core 0
+heartbeat: `slot1-wpu alive, armed=%u sm_enabled=%u locked=%u
+devsel_rd=%lu devsel_wr=%lu resets=%lu`.
+
+### $C090-$C09F register map (armed fast profile)
+
+| off | name | access | meaning |
+|---|---|---|---|
+| $0 | ID0 | ro | `'W'` (0x57) |
+| $1 | ID1 | ro | `'P'` (0x50) |
+| $2 | SLOT | ro | 1 |
+| $3 | CAPS | ro | bit0 mailbox, bit1 burst FIFO, bit2 CRC32, bit3 SHA256 |
+| $4 | STATUS | ro | bit7 DONE, bit6 BUSY, bit5 ERR, bits4..0 error code |
+| $5 | CTRL | wo/ro-last | bit7 START, bit1 CLEAR, bit0 RESET |
+| $6 | FIFO | rw | write = append input byte; read = pop output byte (0 if none) |
+| $7 | OP | rw | 1=CRC32, 2=SHA256 |
+| $8/$9 | IN_LEN | rw | u16 LE staged input length |
+| $A-$D | RESULT | ro | u32 LE scalar (CRC32 value; SHA256 digest first 4 B) |
+| $E/$F | OUT_LEN | ro | u16 LE output bytes (CRC32=4, SHA256=32) |
+
+Guest order: write payload bytes to `$C096`, set `$C097`=OP and
+`$C098/$C099`=IN_LEN, write `$C095`=$80 (START), poll `$C094` DONE,
+then read `$C096` OUT_LEN times. The FIFO is a streaming port (the
+256-byte page of the Go prototype would be IOSEL, which this
+non-booting target must never drive); payloads are staged up to
+4096 B. Discovery is read-only: writes to $0-$4/$A-$F are ignored.
+
+### Probe snippet
+
+Apple II Monitor (reads only):
+
+```
+090G   MONITOR:  C090.0094        -> 57 50 01 0F <status>
+```
+
+Wozix/guest C-like sequence (addresses absolute):
+
+```c
+if (*(volatile uint8_t *)0xC090 != 'W' ||
+    *(volatile uint8_t *)0xC091 != 'P' ||
+    *(volatile uint8_t *)0xC092 != 1) { /* not armed fast WPU */ }
+*(volatile uint8_t *)0xC095 = 0x02;              /* CLEAR */
+for (i = 0; i < len; i++)
+    *(volatile uint8_t *)0xC096 = payload[i];    /* FIFO in */
+*(volatile uint8_t *)0xC097 = 2;                 /* OP=SHA256 */
+*(volatile uint8_t *)0xC098 = len & 0xFF;
+*(volatile uint8_t *)0xC099 = len >> 8;
+*(volatile uint8_t *)0xC095 = 0x80;              /* START */
+while (!(*(volatile uint8_t *)0xC094 & 0x80)) { /* poll DONE */ }
+for (i = 0; i < 32; i++) digest[i] = *(volatile uint8_t *)0xC096;
+```

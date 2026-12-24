@@ -46,6 +46,7 @@
 #include "wpu_a2pico2_slot1.h"
 #include "wpu_gpio_safe.h"
 #include "wpu_mmio.h"
+#include "wpu_a2pico2_slot1_fast.h"
 
 #if PICO_RP2350A != 0
 #error "wpu-rp2350-a2pico2-slot1 requires the RP2350B board header (pico/boards/a2pico2.h, PICO_RP2350A=0); the SDK pico2 board (RP2350A=1) must not be used"
@@ -59,6 +60,10 @@
 #define WPU_DATA_MASK (0xFFu << WPU_A2P2_GPIO_DATA)
 
 static wpu_mmio_t g_mmio;
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+static wpu_a2pico2_slot1_fast_t g_fast;
+#endif
+static volatile uint32_t g_devsel_rd, g_devsel_wr, g_resets;
 static wpu_a2pico2_bus_state_t g_bus;
 static wpu_bus_safe_t g_safe;
 /* Bumped on every release. A cycle latched under an older epoch was cut
@@ -77,6 +82,7 @@ static void wpu_bus_release(void)
     pio_set_sm_mask_enabled(pio0, WPU_SM_MASK, false);
     pio_sm_set_pindirs_with_mask(pio0, 0, 0, WPU_DATA_MASK);
     wpu_a2pico2_bus_reset_fall(&g_bus);
+    g_resets++;
     g_epoch++;
 }
 
@@ -198,7 +204,11 @@ static void wpu_core1(void)
     g_write_config = wpu_write_program_get_default_config(g_write_offset);
     wpu_write_program_set_config(&g_write_config);
 
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+    wpu_a2pico2_slot1_fast_reset(&g_fast);
+#else
     wpu_mmio_reset(&g_mmio);
+#endif
 
     /* Reset IRQ is installed before arming so a fall at any time
      * releases; the rise path is gated on the bus-safe lock below. */
@@ -212,8 +222,13 @@ static void wpu_core1(void)
     /* Interrupts stay masked so no reset edge can run between arming
      * and the lock being recorded; a pending edge is taken afterwards. */
     irq_state = save_and_disable_interrupts();
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+    safe_result = wpu_bus_safe_start(&g_safe, wpu_board_a2pico2_slot1_armed(),
+                                     &wpu_gpio_ops, NULL);
+#else
     safe_result = wpu_bus_safe_start(&g_safe, wpu_board_a2pico2_slot1(),
                                      &wpu_gpio_ops, NULL);
+#endif
     restore_interrupts(irq_state);
     if (safe_result != WPU_BUS_SAFE_LOCKED) {
         for (;;)
@@ -251,7 +266,12 @@ static void wpu_core1(void)
         win = wpu_a2pico2_slot1_window(lat.addr12, 1);
         if (lat.rw_read) {
             if (wpu_a2pico2_slot1_should_drive(win, 1)) {
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+                uint8_t reply = wpu_a2pico2_slot1_fast_read(&g_fast, lat.addr12 & 0x0Fu);
+#else
                 uint8_t reply = wpu_mmio_read(&g_mmio, lat.addr12 & 0x0Fu);
+#endif
+                g_devsel_rd++;
 
                 /* The read SM drives as soon as it has a byte: never queue
                  * one for a cycle that is no longer current (FW-01). The
@@ -280,8 +300,14 @@ static void wpu_core1(void)
             irq_state = save_and_disable_interrupts();
             if (epoch == g_epoch) {
                 uint8_t data = (uint8_t)(pio_sm_get(pio0, WPU_SM_WRITE) & 0xFFu);
-                if (win == WPU_A2P2_WIN_DEVSEL)
+                if (win == WPU_A2P2_WIN_DEVSEL) {
+                    g_devsel_wr++;
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+                    wpu_a2pico2_slot1_fast_write(&g_fast, lat.addr12 & 0x0Fu, data);
+#else
                     wpu_mmio_write(&g_mmio, lat.addr12 & 0x0Fu, data);
+#endif
+                }
             }
             restore_interrupts(irq_state);
         }
@@ -293,12 +319,23 @@ int main(void)
     stdio_init_all();
     set_sys_clock_khz(200000, false); /* upstream a2pico_init() clock */
 
+    #if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+    printf("wpu-rp2350-a2pico2-slot1-armed: Slot 1 DEVSEL-only fast WPU (no boot ROM)\n");
+#else
     printf("wpu-rp2350-a2pico2-slot1: Slot 1 DEVSEL-only WPU (no boot ROM)\n");
+#endif
     multicore_launch_core1(wpu_core1);
 
     for (;;) {
-        printf("slot1-wpu alive, sm_enabled=%u locked=%u\n",
-               g_bus.sm_enabled, wpu_bus_safe_locked(&g_safe));
+        printf("slot1-wpu alive, armed=%u sm_enabled=%u locked=%u devsel_rd=%lu devsel_wr=%lu resets=%lu\n",
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+               1u,
+#else
+               0u,
+#endif
+               g_bus.sm_enabled, wpu_bus_safe_locked(&g_safe),
+               (unsigned long)g_devsel_rd, (unsigned long)g_devsel_wr,
+               (unsigned long)g_resets);
         sleep_ms(5000);
     }
 }
