@@ -49,6 +49,7 @@
 #define HTTPD_GUEST_MAX   2048      /* the slot buffer caps the book, too */
 #define HTTPD_GUEST_TAIL  192
 #define HTTPD_RATE_LIMIT  6
+#define HTTPD_RATE_TICKS  (60UL * 60UL)   /* one minute of 60 Hz kernel ticks */
 
 struct httpd_req {
     char method[8];
@@ -524,14 +525,13 @@ static HTTPD_LC void httpd_put_esc(struct httpd_out *o, const char *s, int n)
     }
 }
 
-/* At most HTTPD_RATE_LIMIT appends per minute; the wall clock is the kernel's
- * 60 Hz tick count, so the window is testable without a clock. */
+/* At most HTTPD_RATE_LIMIT appends per minute (60 Hz ticks).  The window
+ * starts with the first append and resets after a full HTTPD_RATE_TICKS,
+ * so a wall-clock minute boundary never splits a burst (A2-3615). */
 static HTTPD_UNUSED int httpd_rate_allow(struct httpd_rate *r, unsigned long ticks)
 {
-    unsigned long w = ticks / 60UL;
-
-    if (w != r->window) {
-        r->window = w;
+    if (r->count == 0 || ticks - r->window >= HTTPD_RATE_TICKS) {
+        r->window = ticks;
         r->count = 0;
     }
     if (r->count >= HTTPD_RATE_LIMIT)

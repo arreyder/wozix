@@ -229,12 +229,28 @@ static void test_render_escape(void)
 static void test_rate(void)
 {
     struct httpd_rate r = {0, 0};
+    struct httpd_rate edge = {0, 0};
     int i;
 
+    /* A2-3615: one minute of 60 Hz ticks anchored at the first append. */
     for (i = 0; i < HTTPD_RATE_LIMIT; i++)
         check(httpd_rate_allow(&r, 60) == 1, "rate: under the limit");
     check(httpd_rate_allow(&r, 60) == 0, "rate: the 7th in the window is refused");
-    check(httpd_rate_allow(&r, 120) == 1, "rate: next minute resets");
+    check(httpd_rate_allow(&r, 120) == 0,
+          "rate: a 1 s boundary does not reset the window");
+    check(httpd_rate_allow(&r, 60 + HTTPD_RATE_TICKS - 1) == 0,
+          "rate: still refused just before one minute");
+    check(httpd_rate_allow(&r, 60 + HTTPD_RATE_TICKS) == 1,
+          "rate: next minute resets");
+
+    /* A burst straddling an absolute wall-clock minute boundary stays
+     * refused instead of resetting on ticks / HTTPD_RATE_TICKS. */
+    for (i = 0; i < HTTPD_RATE_LIMIT; i++)
+        check(httpd_rate_allow(&edge, 3590) == 1, "rate: boundary burst under the limit");
+    check(httpd_rate_allow(&edge, 3605) == 0,
+          "rate: absolute minute boundary does not reset");
+    check(httpd_rate_allow(&edge, 3590 + HTTPD_RATE_TICKS) == 1,
+          "rate: burst window resets after a minute");
 }
 
 int main(void)

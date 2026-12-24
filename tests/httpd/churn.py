@@ -70,6 +70,9 @@ def guestbook_flow():
         status, body = send(f'POST /guestbook HTTP/1.0',
                             f'name=apple&message=hi%20{i}%3Cb%3E'.encode(), form)
         assert status.endswith('200 OK') and b'Signed' in body, (i, status)
+    # A2-3615: the old per-second window reset here and accepted the 7th;
+    # the one-minute window must still refuse it across a second boundary.
+    time.sleep(1.1)
     expect_status('429 Too Many Requests', 'POST /guestbook HTTP/1.0', b'name=a&message=x', form)
     status, body = send('GET /guestbook HTTP/1.0')
     assert status.endswith('200 OK') and b'hi 0&lt;b&gt;' in body and b'hi 5&lt;b&gt;' in body, body[:200]
