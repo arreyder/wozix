@@ -24,8 +24,8 @@ against independent source-derived Python models and literal byte pins; no
 host text utility is used as an oracle.  CMDSIM_STDIN_PIPE models pipe stdin.
 
 Observed native gaps/defects are pinned explicitly and labeled:
-  * SUM-BLOCK-16BIT-WRAP -- sum.s adds BYTES+511 in 16 bits, so saturated
-    or >=65025-byte inputs produce wrapped block counts (e.g. 65537 -> 0).
+  * (A2-3616 fixed the former SUM-BLOCK-16BIT-WRAP gap in sum.s; the byte
+    and block counters are now 32-bit, so >=65025-byte inputs wrap no more.)
   * (A2-3617 fixed the former TSORT-LF-NOT-DELIMITER gap in tsortp.s;
     LF/CR/CRLF delimiters are now modeled and pinned by this suite.)
 A correct native fix must deliberately update these pins.
@@ -56,16 +56,13 @@ TOOLS = ("pathchk", "sum", "tsort", "uuencode", "uudecode")
 # sha256).  These are provenance pins, not the behavioral oracle.
 PINNED = {
     "pathchk": (2238, "42a930b970c092f8a5d416a688356f08deabfeae8610d43eb1db81c0a4ec6277"),
-    "sum": (1979, "957b296955392c132daf5bb07717af87334b0ff8904b7c558757fa271f36230e"),
+    "sum": (2226, "ea4f884dc973b38686c0c0007c7cb6f46dbe003bbc4ee695ac42a0ca866b5bbd"),
     "tsort": (2268, "b1bc45041b86d19347dcf40237497d5c0db09508e3129eda1d45cb2f3df77dd2"),
     "uuencode": (2497, "c7179b19b3d77c17696e71a93ea41daf838942a79e801fa1ce3fc291f29c48fb"),
     "uudecode": (3203, "6db088a0b9cf33a0d0ba963f4147f6de5bde48a9bcb9005406807cf6978054ea"),
 }
 
-KNOWN_GAPS = (
-    ("SUM-BLOCK-16BIT-WRAP",
-     "sum.s BLOCKS adds BYTES+511 and drops carry, so >=65025 bytes wraps"),
-)
+KNOWN_GAPS = ()
 
 
 class Failure(AssertionError):
@@ -193,10 +190,9 @@ def v7_sum(data):
 
 def sum_line(data, name=None):
     ck = v7_sum(data)
-    sat = min(len(data), 65535)
-    # sum.s BLOCKS: (BYTES+511) in 16 bits, then >>9.  Known defect: the
-    # 16-bit add wraps for >=65025 (and saturated 65535 -> 0 blocks).
-    blocks = ((sat + 511) & 0xFFFF) >> 9
+    # A2-3616 patch 0043: BYTES/BLKVAL widened to 32 bits; BLOCKS is the
+    # true ceil(len/512) (the pre-0043 16-bit add wrapped at >=65025).
+    blocks = (len(data) + 511) // 512
     out = maux_encode("%05d %d" % (ck, blocks))
     if name is not None:
         out += b"\xA0" + hb_arg(name)
@@ -881,13 +877,12 @@ def self_check_models():
         rc, out, err, fl = sum_model([], stdin=data)
         eq("sum self-check %r" % data, (rc, out, err, fl),
            (0, maux_line(text), b"", {}))
-    # 65537 bytes: byte count saturates at 65535 and BYTES+511 wraps
-    # 16-bit -> 0 blocks (SUM-BLOCK-16BIT-WRAP).
+    # 65537 bytes: 32-bit byte count (A2-3616 patch 0043) -> 129 blocks.
     big = b"abcd" * (65537 // 4) + b"a"
     rc, out, err, fl = sum_model([], stdin=big)
-    eq("sum saturation/block-wrap self-check",
+    eq("sum 32-bit block-count self-check",
        (rc, out, err), (0, sum_line(big), b""))
-    eq("sum 65537 literal", out, maux_line("43198 0"))
+    eq("sum 65537 literal", out, maux_line("43198 129"))
     # pathchk option/model pins.
     rc, out, err, fl = pathchk_model(["-p", "f/leaf"], files={"F": b"X"})
     eq("pathchk -p no existence self-check", (rc, out, err, fl),
@@ -1149,26 +1144,26 @@ def _(g):
     eq("sum input unchanged", r.files["f"], b"abc")
 
 
-@case("sum: 16-bit byte-count saturation and block-add wrap (KNOWN DEFECT)",
+@case("sum: 32-bit byte-count block count (A2-3616, ex SUM-BLOCK-16BIT-WRAP)",
       "sum")
 def _(g):
-    # 65024: (65024+511)=65535 -> 127 blocks (no wrap)
+    # 65024: (65024+511)//512 = 127 blocks.
     d65024 = b"a" * 65024
     r = run_checked(g, "sum", [], stdin=d65024)
     eq("sum 65024 blocks literal", r.out, sum_line(d65024))
     check(r.out.endswith(b"\xB1\xB2\xB7\x8D"), "sum 65024 expected 127 blocks: %r" % r.out)
-    # KNOWN DEFECT (SUM-BLOCK-16BIT-WRAP): 65025+511 wraps 16-bit to 0.
+    # A2-3616 patch 0043 fixes SUM-BLOCK-16BIT-WRAP: 65025 -> 128 blocks
+    # (pre-fix 16-bit add wrapped to 0).
     d65025 = b"a" * 65025
     r = run_checked(g, "sum", [], stdin=d65025)
-    eq("sum 65025 wrap literal", r.out, sum_line(d65025))
-    check(r.out.endswith(b"\xB0\x8D"), "sum 65025 expected wrapped 0 blocks: %r" % r.out)
-    # 65537: BYTES saturates at 65535, checksum still covers all bytes,
-    # blocks wraps to 0.  Literal pin from source model/guest observation.
+    eq("sum 65025 blocks literal", r.out, sum_line(d65025))
+    check(r.out.endswith(b"\xB1\xB2\xB8\x8D"), "sum 65025 expected 128 blocks: %r" % r.out)
+    # 65537: checksum covers all bytes, blocks = ceil(65537/512) = 129.
     d65537 = b"abcd" * (65537 // 4) + b"a"
     r = run_checked(g, "sum", ["f"], files={"F": d65537})
     eq("sum 65537 literal", r.out,
-       maux_encode("43198 0") + b"\xA0" + hb_arg("f") + b"\x8D")
-    print("  KNOWN DEFECT SUM-BLOCK-16BIT-WRAP pinned at >=65025 bytes")
+       maux_encode("43198 129") + b"\xA0" + hb_arg("f") + b"\x8D")
+    print("  A2-3616: SUM-BLOCK-16BIT-WRAP fixed at >=65025 bytes")
 
 
 @case("tsort: DAG tie-break, declarations, whitespace and file/stdin/pipe",

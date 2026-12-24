@@ -1,0 +1,260 @@
+From 57968c00bc8cdc45f2847a1d883d0ae558544037 Mon Sep 17 00:00:00 2001
+From: agent-5 <agent-5@wozix.invalid>
+Date: Thu, 24 Dec 2026 13:48:54 -0600
+Subject: [PATCH] A2-3616: sum block count 32-bit (P2-SUM-BLOCK-16BIT-WRAP)
+
+BYTES/BLKVAL widen from 16-bit saturating to 32-bit saturating,
+BLOCKS shifts the 32-bit pair, and a local PRB32 prints the block
+count in plain decimal (PRNUM/U2DEC are 16-bit). Files >=65025
+bytes previously reported wrapped block counts (65025 and 65537
+both 0) while the checksum still covered every byte.
+---
+ src/bin/sum.s | 156 ++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 137 insertions(+), 19 deletions(-)
+
+diff --git a/src/bin/sum.s b/src/bin/sum.s
+index 44c00af..20a9885 100644
+--- a/src/bin/sum.s
++++ b/src/bin/sum.s
+@@ -34,9 +34,14 @@
+ * verification on the machine that is supposedly assembling
+ * itself.
+ *
+-* COUNTER WIDTH: byte count saturates at 65535 (wc.s's own
+-* documented tradeoff -- a 64K file is already bigger than a
+-* process bank).
++* COUNTER WIDTH: byte count is 32-bit and saturates at
++* $FFFFFFFF rather than wrapping (A2-3616, P2-SUM-BLOCK-16BIT-
++* WRAP). The old 16-bit BYTES saturated at 65535, so BLOCKS's
++* (BYTES+511)>>9 wrapped: a 65025-byte file reported 0 blocks
++* and 65537 bytes reported 0 blocks too, while the checksum
++* still covered every byte. 32 bits also keeps every block
++* count a guest volume can hold exact (a 16 MiB card tops out
++* at 32768 blocks, well inside the 32-bit printer below).
+ *
+ * Uses ONLY liba -- no direct syscalls, no raw gate address.
+ *---------------------------------------------------------------
+@@ -129,6 +134,8 @@ SUMFD       stz   CKVAL
+             stz   CKVAL+1
+             stz   BYTES
+             stz   BYTES+1
++            stz   BYTES+2
++            stz   BYTES+3
+             stz   BUFPOS
+             stz   BUFLEN
+ :loop       jsr   GETBYTE
+@@ -145,20 +152,31 @@ SUMFD       stz   CKVAL
+ :done       rts
+ 
+ *---------------------------------------------------------------
+-* BUMPBYTES -- BYTES++, saturating at $FFFF rather than
+-* wrapping (wc.s's BUMP makes the same tradeoff, same reason: a
++* BUMPBYTES -- BYTES++, 32-bit, saturating at $FFFFFFFF rather
++* than wrapping (same reasoning as the old 16-bit version: a
+ * wrapped count reads as a plausible wrong answer, a saturated
+-* one is visibly pinned).
++* one is visibly pinned). The saturation test runs first so a
++* pinned counter stays pinned instead of carrying into a wrap.
+ *---------------------------------------------------------------
+ BUMPBYTES   lda   BYTES
+             cmp   #$FF
+             bne   :inclo
+             lda   BYTES+1
+             cmp   #$FF
++            bne   :inclo
++            lda   BYTES+2
++            cmp   #$FF
++            bne   :inclo
++            lda   BYTES+3
++            cmp   #$FF
+             beq   :pinned
+ :inclo      inc   BYTES
+             bne   :out
+             inc   BYTES+1
++            bne   :out
++            inc   BYTES+2
++            bne   :out
++            inc   BYTES+3
+ :out        rts
+ :pinned     rts
+ 
+@@ -180,19 +198,15 @@ ROTCK       pha
+ *---------------------------------------------------------------
+ * REPORT -- print "CCCCC B[..] name", CR-terminated. CCCCC is
+ * CKVAL zero-padded to 5 digits (PR5); B is BYTES/BLOCKSZ
+-* rounded up, plain decimal (PRNUM). Name column only if
+-* NAMEFLG.
++* rounded up, plain decimal (PRB32, 32-bit -- PRNUM/U2DEC are
++* 16-bit and would re-wrap block counts past 65535). Name
++* column only if NAMEFLG.
+ *---------------------------------------------------------------
+ REPORT      ldx   #FD_STDOUT
+             jsr   PR5
+             jsr   PRSPACE
+             jsr   BLOCKS
+-            lda   BLKVAL
+-            sta   U2DEC_VAL
+-            lda   BLKVAL+1
+-            sta   U2DEC_VAL+1
+-            ldx   #FD_STDOUT
+-            jsr   PRNUM
++            jsr   PRB32
+             lda   NAMEFLG
+             beq   :nonm
+             jsr   PRSPACE
+@@ -212,9 +226,12 @@ PRSPACE     lda   #$A0
+ 
+ *---------------------------------------------------------------
+ * BLOCKS -- BLKVAL = ceil(BYTES / BLOCKSZ), BLOCKSZ = 512 = 2^9.
+-* (BYTES+511) >> 9, via 9 shifts of the 16-bit pair -- no divide
++* (BYTES+511) >> 9, via 9 shifts of the 32-bit pair -- no divide
+ * instruction on 6502/65C02, same reason num.s's U2DEC is
+-* subtraction-based.
++* subtraction-based. 32-bit throughout (A2-3616): adding 511 to
++* a saturated $FFFFFFFF BYTES wraps BLKVAL to a small value,
++* which only a >4 GiB stream could reach; every guest volume
++* stays exact.
+ *---------------------------------------------------------------
+ BLOCKS      clc
+             lda   BYTES
+@@ -223,13 +240,107 @@ BLOCKS      clc
+             lda   BYTES+1
+             adc   #>BLOCKSZM1
+             sta   BLKVAL+1
++            lda   BYTES+2
++            adc   #0
++            sta   BLKVAL+2
++            lda   BYTES+3
++            adc   #0
++            sta   BLKVAL+3
+             ldx   #9
+-:shift      lsr   BLKVAL+1
++:shift      lsr   BLKVAL+3
++            ror   BLKVAL+2
++            ror   BLKVAL+1
+             ror   BLKVAL
+             dex
+             bne   :shift
+             rts
+ 
++*---------------------------------------------------------------
++* PRB32 -- print BLKVAL as plain decimal to stdout, leading
++* zeros suppressed except the units digit (0 prints "0"), the
++* 32-bit form of liba's U2DEC/PRNUM. Same power-of-ten repeated
++* subtraction, table of 32-bit constants (little-endian dfb --
++* Merlin `da` is 16-bit). CLOBBERS BLKVAL (sub'd to 0). Emits
++* via PUTC like PR5, so digit state lives in bss (PRBIDX,
++* PRBDIG, PRBLZ), not registers PUTC may clobber.
++*---------------------------------------------------------------
++POW10_32    dfb   $00,$CA,$9A,$3B   ;1000000000
++            dfb   $00,$E1,$F5,$05   ;100000000
++            dfb   $80,$96,$98,$00   ;10000000
++            dfb   $40,$42,$0F,$00   ;1000000
++            dfb   $A0,$86,$01,$00   ;100000
++            dfb   $10,$27,$00,$00   ;10000
++            dfb   $E8,$03,$00,$00   ;1000
++            dfb   $64,$00,$00,$00   ;100
++            dfb   $0A,$00,$00,$00   ;10
++            dfb   $01,$00,$00,$00   ;1
++
++PRB32       stz   PRBLZ
++            ldy   #0
++            sty   PRBIDX
++:digitloop  stz   PRBDIG
++            lda   POW10_32,y
++            sta   PRBSUB
++            lda   POW10_32+1,y
++            sta   PRBSUB+1
++            lda   POW10_32+2,y
++            sta   PRBSUB+2
++            lda   POW10_32+3,y
++            sta   PRBSUB+3
++:tryagain   lda   BLKVAL+3
++            cmp   PRBSUB+3
++            bcc   :nodig
++            bne   :dosub
++            lda   BLKVAL+2
++            cmp   PRBSUB+2
++            bcc   :nodig
++            bne   :dosub
++            lda   BLKVAL+1
++            cmp   PRBSUB+1
++            bcc   :nodig
++            bne   :dosub
++            lda   BLKVAL
++            cmp   PRBSUB
++            bcc   :nodig
++:dosub      sec
++            lda   BLKVAL
++            sbc   PRBSUB
++            sta   BLKVAL
++            lda   BLKVAL+1
++            sbc   PRBSUB+1
++            sta   BLKVAL+1
++            lda   BLKVAL+2
++            sbc   PRBSUB+2
++            sta   BLKVAL+2
++            lda   BLKVAL+3
++            sbc   PRBSUB+3
++            sta   BLKVAL+3
++            inc   PRBDIG
++            bra   :tryagain
++:nodig      lda   PRBDIG
++            bne   :emit
++            lda   PRBLZ
++            bne   :emit
++            lda   PRBIDX
++            cmp   #36
++            beq   :emit
++            bra   :skip
++:emit       lda   #1
++            sta   PRBLZ
++            lda   PRBDIG
++            ora   #$B0
++            ldx   #FD_STDOUT
++            jsr   PUTC
++:skip       lda   PRBIDX
++            clc
++            adc   #4
++            sta   PRBIDX
++            tay
++            cpy   #40
++            beq   :done
++            jmp   :digitloop
++:done       rts
++
+ *---------------------------------------------------------------
+ * PR5 -- print CKVAL as 5 zero-padded decimal digits to fd X.
+ * Same table-driven subtraction as liba's U2DEC (num.s), but
+@@ -360,6 +471,9 @@ CPARM_REF   dfb   0
+ *    before REPORT reads it.
+ *  - PR5FD/PR5DIG/PR5SUB: PR5 stores each at its head before
+ *    its own later read.
++*  - PRBIDX/PRBDIG/PRBLZ/PRBSUB: PRB32 stores each before its
++*    own later read (PRBIDX/PRBLZ at its head, PRBDIG/PRBSUB
++*    per digit).
+ *  - PATHBUF: MKPATH writes chars then the count byte; the MLI
+ *    reads only count+1. Untouched on the stdin path.
+ *  - CBUF: filled by SC_READ, indexed only below BUFLEN.
+@@ -373,12 +487,16 @@ BUFPOS      ds    1
+ BUFLEN      ds    1
+ 
+ CKVAL       ds    2
+-BYTES       ds    2
+-BLKVAL      ds    2
++BYTES       ds    4
++BLKVAL      ds    4
+ 
+ PR5FD       ds    1
+ PR5DIG      ds    1
+ PR5SUB      ds    2
++PRBIDX      ds    1
++PRBDIG      ds    1
++PRBLZ       ds    1
++PRBSUB      ds    4
+ 
+ PATHBUF     ds    65
+ CBUF        ds    BUFSZ
+-- 
+2.53.0
+
