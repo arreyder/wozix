@@ -21,7 +21,12 @@ buffers in aux0 $0400-$06FF):
     parent 2, DFL disposition); ^C from the master kills it with
     wait status $82;
   * close(master) makes the slave read EOF; close(slave) frees
-    the pair (PTY_S2M[0] back to 0).
+    the pair (PTY_S2M[0] back to 0);
+  * A2-3525 (a second run): master writes that fill M2S. With bit 15
+    of the count set (O_NONBLOCK) a write takes what fits (short
+    count) and a full ring answers EAGAIN, consuming nothing; without
+    it a full ring still sleeps on the pipe's write channel. The
+    island's jmp into NB_BLCK (LSEG, main RAM) is executed for real.
 
 Plus a host C test of the SDK pty_open_pair() argument and error
 paths (mock open/close). No MAME.
@@ -48,7 +53,8 @@ NAMES = ['PRC_PTY_OPEN', 'PRC_SET_FDOBJ', 'B1_CALL', 'PRC_TTYGEO',
          'K_PARMLO', 'K_PARMHI', 'P_FD', 'P_PID', 'P_TMP2',
          'CPILC_SRC', 'CPILC_SRC_END', 'PTY_S2M', 'ERR_INVAL', 'ERR_AGAIN',
          'FD_PTYM0', 'FD_PTYS0', 'FD_PTYS1', 'B1_DUP2', 'OFT_REFCNT', 'PTY_MREF', 'PTY_SREF',
-         'PRC_POLL', 'POLL_INIT', 'OFT_TYPE', 'OFT_PIPE', 'PRC_INC_OBJ_A']
+         'PRC_POLL', 'POLL_INIT', 'OFT_TYPE', 'OFT_PIPE', 'PRC_INC_OBJ_A',
+         'NB_BLCK', 'PRC_BLCK_RTRY', 'PTY_M2S', 'PIPE_BYTES', 'PIPE_WR_CHAN']
 
 emu = shutil.which('a2emu65')
 if not emu:
@@ -445,6 +451,152 @@ start:  sei
 halt:   jmp halt
 '''
 
+# A2-3525: the M2S backpressure run. PRC_BLCK_RTRY is patched to a
+# recorder that returns, so "would sleep" is observable without a
+# scheduler. FILL/MORE avoid ^C and ^D; the pair is in raw mode.
+FILL = bytes(0x20 + i % 95 for i in range(300))
+MORE = bytes(0x20 + (i * 7 + 3) % 95 for i in range(200))
+NB = 0x8000
+# (name, fd (0 slave, 1 master), buffer, request)
+CALLS = [
+    ('nb_fill', 1, 0x1000, NB | 300),     # empty ring: short at 255
+    ('nb_full', 1, 0x1200, NB | 16),      # full: EAGAIN
+    ('rd_100', 0, 0x1400, 100),
+    ('nb_part', 1, 0x1200, NB | 200),     # 100 free: short
+    ('rd_all', 0, 0x1500, 255),
+    ('bl_fill', 1, 0x1000, 200),          # blocking, room
+    ('bl_part', 1, 0x1200, 100),          # blocking, 55 free: short
+    ('bl_full', 1, 0x1200, 16),           # blocking, full: sleeps
+    ('rd_end', 0, 0x1600, 255),
+]
+
+def backpressure_harness():
+    body = []
+    for i, (_, fd, _, _) in enumerate(CALLS):
+        body.append('        lda #$%02X\n        ldx #%d\n        jsr %s\n'
+                    % (i * 8, i * 4, 'wr' if fd else 'rd'))
+    return r'''
+.setcpu "65C02"
+RES    = $0800
+TRAPS  = $0880                         ; count, then the last channel
+SLOT   = $0882
+start:  sei
+        cld
+        stz $C008
+        stz $C002
+        stz $C004
+        stz $C000
+        stz $C073
+        ldx #$FF
+        txs
+        ldx #0
+@cp1:   lda $0600,x
+        sta $0100,x
+        inx
+        cpx #PAGE1_LEN
+        bne @cp1
+        stz K_CURBANK
+        lda #2
+        sta K_CURPID
+        sta P_PID
+        stz TRAPS
+        stz TRAPS+1
+        lda #$4C                       ; jmp trap over PRC_BLCK_RTRY
+        sta PRC_BLCK_RTRY
+        lda #<trap
+        sta PRC_BLCK_RTRY+1
+        lda #>trap
+        sta PRC_BLCK_RTRY+2
+        lda #FD_PTYM0
+        jsr PRC_PTY_OPEN
+        sta RES+$70
+        lda #FD_PTYS0
+        jsr PRC_PTY_OPEN
+        sta RES+$71
+        stz P_FD
+        lda RES+$71
+        sta P_TMP2
+        jsr PRC_SET_FDOBJ
+        lda #1
+        sta P_FD
+        lda RES+$70
+        sta P_TMP2
+        jsr PRC_SET_FDOBJ
+        lda #$80                       ; TTYMODE fd1 raw, no echo
+        sta K_PARMLO
+        lda #$04
+        sta K_PARMHI
+        jsr PRC_TTYMODE
+        ldx PTY_M2S
+        stx RES+$72
+''' + ''.join(body) + r'''        .export halt
+halt:   jmp halt
+wr:     jsr setup
+        jsr PRC_WRITE
+        jmp record
+rd:     jsr setup
+        jsr PRC_READ
+        jmp record
+setup:  sta K_PARMLO                   ; A = block, X = result slot
+        lda #$04
+        sta K_PARMHI
+        stx SLOT
+        stz K_RESULT
+        stz K_RESULT_ERR
+        rts
+record: ldx SLOT
+        lda K_RESULT
+        sta RES+0,x
+        lda K_RESULT_ERR
+        sta RES+1,x
+        ldy PTY_M2S
+        lda PIPE_BYTES,y
+        sta RES+2,x
+        lda TRAPS
+        sta RES+3,x
+        rts
+trap:   sta TRAPS+1
+        inc TRAPS
+        rts
+'''
+
+def backpressure(sym, check, assemble, emulate):
+    aux = bytearray(0x100)
+    for i, (_, fd, buf, req) in enumerate(CALLS):
+        aux[i * 8:i * 8 + 8] = bytes([8, fd, buf & 0xFF, buf >> 8,
+                                      req & 0xFF, req >> 8, 0, 0])
+    aux[0x80:0x82] = bytes([1, 4])
+    data = bytearray(0x700)
+    data[0:len(FILL)] = FILL
+    data[0x200:0x200 + len(MORE)] = MORE
+    harness, halt = assemble('bp', backpressure_harness())
+    mem = emulate(harness, halt, [('aux0:0x0400', 'bp.aux', aux),
+                                  ('aux0:0x1000', 'bp.data', data)],
+                  [('main:0x0800', 136), ('aux0:0x0400', 128),
+                   ('aux0:0x1400', 0x300)])
+    res, parm, got = mem
+    r = {}
+    for i, (name, _, _, _) in enumerate(CALLS):
+        code, err, queued, traps = res[i * 4:i * 4 + 4]
+        trans = parm[i * 8 + 6] | parm[i * 8 + 7] << 8
+        r[name] = (code, err, queued, traps, trans)
+    def state(name):
+        return '(result %02X err %d queued %d sleeps %d trans %d)' % r[name]
+    def ok(name, queued, trans, traps=0):
+        return r[name][1:] == (0, queued, traps, trans)
+    check(sym['NB_BLCK'] < 0xC000, 'NB_BLCK in main RAM, reachable from LC bank 1 ($%04X)' % sym['NB_BLCK'])
+    check(ok('nb_fill', 255, 255), 'nonblocking write to an empty ring is short at 255 ' + state('nb_fill'))
+    check(r['nb_full'] == (sym['ERR_AGAIN'], 1, 255, 0, 0), 'nonblocking write to a full ring: EAGAIN, nothing consumed ' + state('nb_full'))
+    check(ok('rd_100', 155, 100) and got[0:100] == FILL[0:100], 'slave reads the first 100 ' + state('rd_100'))
+    check(ok('nb_part', 255, 100), 'nonblocking write with 100 free takes 100 ' + state('nb_part'))
+    check(ok('rd_all', 0, 255) and got[0x100:0x1FF] == FILL[100:255] + MORE[0:100], 'ring holds old 155 + new 100, none of the refused bytes ' + state('rd_all'))
+    check(ok('bl_fill', 200, 200), 'blocking write with room is complete ' + state('bl_fill'))
+    check(ok('bl_part', 255, 55), 'blocking write with 55 free is short ' + state('bl_part'))
+    check(r['bl_full'] == (0, 0, 255, 1, 0), 'blocking write to a full ring sleeps ' + state('bl_full'))
+    chan = sym['PIPE_WR_CHAN'] + res[0x72]
+    check(res[0x81] == chan, 'it sleeps on the M2S write channel ($%02X, want $%02X)' % (res[0x81], chan))
+    check(ok('rd_end', 0, 255, 1) and got[0x200:0x2FF] == FILL[0:200] + MORE[0:55], 'the sleeping write added nothing ' + state('rd_end'))
+
 
 def main():
     kernel = open(KERNEL, 'rb').read()
@@ -543,6 +695,46 @@ def main():
         check(res[33] == 2, 'dup KEEPS a slave ref: SREF 2 (got %d; refcnt %d oftype %d MREF1 %d)' % (res[33], res[37], res[40], res[39]))
         check(res[35] == 2, 'close of the original leaves SREF 2 (SREF %d)' % res[35])
         check(res[42] == 3 and res[43] == 0, 'direct INC_OBJ_A on the slave: SREF 3 MREF 0 (got SREF %d MREF %d)' % (res[42], res[43]))
+
+        def assemble(stem, source):
+            head = ['.setcpu "65C02"']
+            head += ['%s = $%04X' % (n, sym[n]) for n in NAMES]
+            head.append('PAGE1_LEN = %d' % len(page1))
+            open(path(stem + '.s'), 'w').write('\n'.join(head) + '\n' + source)
+            for cmd in ([os.path.join(TC, 'ca65'), '-o', path(stem + '.o'), path(stem + '.s')],
+                        [os.path.join(TC, 'ld65'), '-C', path('h.cfg'), '-o', path(stem + '.bin'),
+                         '-Ln', path(stem + '.lbl'), path(stem + '.o')]):
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode:
+                    sys.exit('check-direct-pty: %s did not build:\n%s' % (stem, r.stderr[-1500:]))
+            halt = re.search(r'al ([0-9A-F]+) \.halt', open(path(stem + '.lbl')).read())
+            return path(stem + '.bin.code'), int(halt[1], 16)
+
+        def emulate(code, halt, loads, dumps):
+            # the kernel images of the first run, a new harness and data
+            cmd = [emu, '--lc-ram']
+            for i in range(0, args.index('--pc'), 1):
+                if args[i] == '--load' and not args[i + 1].startswith(('aux0:0x0400:', 'main:0x0300:')):
+                    cmd += args[i:i + 2]
+            cmd += ['--load', 'main:0x0300:' + code]
+            for where, name, blob in loads:
+                open(path(name), 'wb').write(blob)
+                cmd += ['--load', where + ':' + path(name)]
+            cmd += ['--pc', '0x0300', '--halt-pc', '0x%04X' % halt, '--max-cycles', '4000000']
+            for where, n in dumps:
+                cmd += ['--dump', '%s:%d' % (where, n)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            out = []
+            for where, _ in dumps:
+                region, addr = where.split(':0x')
+                m = re.search(r'(?m)^%s:\$%s:((?: [0-9A-F]{2})+)' % (region, addr), r.stdout)
+                if not m:
+                    sys.exit('check-direct-pty: a2emu65 did not halt:\n' +
+                             r.stdout[-1000:] + r.stderr[-400:])
+                out.append(bytes.fromhex(m[1]))
+            return out
+
+        backpressure(sym, check, assemble, emulate)
 
     # host C test of the SDK helper (mock open/close)
     host_src = r'''
