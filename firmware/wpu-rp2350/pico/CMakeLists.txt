@@ -176,7 +176,8 @@ endif() # NOT WPU_SLOT1_BOARD
 # A2-3598: standard A2Pico2 (RP2350B) Slot-1 non-booting WPU target.
 # PIO0 addr/read state machines (MIT-derived a2pico2_slot1.pio) latch
 # each ENBL cycle on Core 1; only Slot 1 DEVSEL reads ever drive
-# D0..D7. Core 0 is stdio telemetry. Built only for PICO_BOARD=a2pico2.
+# D0..D7. Core 0 is the armed fast-plane worker plus stdio telemetry
+# (Core 1 stays dedicated to the bus). Built only for PICO_BOARD=a2pico2.
 if (WPU_SLOT1_BOARD)
 if (WPU_A2PICO2_SLOT1_ARMED)
     set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1-armed)

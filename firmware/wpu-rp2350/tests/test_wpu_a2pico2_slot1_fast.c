@@ -1,6 +1,8 @@
-/* test_wpu_a2pico2_slot1_fast.c - A2-3627 armed Slot-1 fast plane.
+/* test_wpu_a2pico2_slot1_fast.c - A2-3627/A2-3630 armed Slot-1 fast plane.
  * HOST only, fake-pico window semantics: guest pushes payloads through
  * the $C096 FIFO port, sets OP/IN_LEN/START, drains digest bytes.
+ * Core-1 bus service (read/write/poll) and Core-0 worker are stepped
+ * explicitly to model the split-core generation handoff and abort races.
  * Oracles: wpu_sw_crc32_update (existing mmio engine) and uov_digest
  * (independent in-repo SHA-256), plus known vectors ("123456789",
  * "abc"). Zero-drive invariants reuse wpu_a2pico2_slot1_should_drive. */
@@ -17,11 +19,15 @@ static int checks = 0, failures = 0;
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
     printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 
+/* Drive one complete guest transaction through the split-core model. */
 static void guest_run(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
                       const uint8_t *payload, uint16_t len,
                       uint8_t *out, uint16_t *out_len)
 {
     uint16_t i;
+    unsigned guard = 0;
+    uint8_t st;
+
     wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_CLEAR);
     for (i = 0; i < len; i++)
         wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_FIFO, payload[i]);
@@ -30,18 +36,24 @@ static void guest_run(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
     wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENHI, (uint8_t)(len >> 8));
     wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
     /* A2-3628 FW-01: BUSY must be observable before completion. */
-    CHECK((wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
-           WPU_S1F_STATUS_BUSY) != 0);
-    CHECK((wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
-           WPU_S1F_STATUS_DONE) == 0);
-    while (!wpu_a2pico2_slot1_fast_busy(f) &&
-           (wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
-            WPU_S1F_STATUS_DONE) == 0)
-        wpu_a2pico2_slot1_fast_step(f, 64u);
-    wpu_a2pico2_slot1_fast_step(f, 64u);
-    while ((wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
-            WPU_S1F_STATUS_DONE) == 0)
-        wpu_a2pico2_slot1_fast_step(f, 64u);
+    st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+    CHECK((st & WPU_S1F_STATUS_BUSY) != 0);
+    CHECK((st & WPU_S1F_STATUS_DONE) == 0);
+    while (guard++ < 100000u) {
+        wpu_a2pico2_slot1_fast_poll(f);
+        st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+        if ((st & (WPU_S1F_STATUS_DONE | WPU_S1F_STATUS_ERR)) != 0)
+            break;
+        (void)wpu_a2pico2_slot1_fast_worker_step(f, 64u);
+        wpu_a2pico2_slot1_fast_poll(f);
+        st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+        if ((st & (WPU_S1F_STATUS_DONE | WPU_S1F_STATUS_ERR)) != 0)
+            break;
+    }
+    CHECK(guard < 100000u);
+    st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+    CHECK((st & WPU_S1F_STATUS_ERR) == 0);
+    CHECK((st & WPU_S1F_STATUS_DONE) != 0);
     *out_len = (uint16_t)(wpu_a2pico2_slot1_fast_read(f, 0xEu) |
                  (wpu_a2pico2_slot1_fast_read(f, 0xFu) << 8));
     for (i = 0; i < *out_len; i++)
@@ -179,6 +191,7 @@ static void test_busy_visible_and_locked(void)
     uint8_t expect[32];
     unsigned i;
     uint16_t staged_before;
+    uint32_t resets_before;
     wpu_a2pico2_slot1_fast_reset(&f);
     for (i = 0; i < sizeof payload; i++)
         payload[i] = (uint8_t)(i * 7u + 3u);
@@ -196,8 +209,9 @@ static void test_busy_visible_and_locked(void)
     CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == WPU_S1F_STATUS_BUSY);
     CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0);
     CHECK(wpu_a2pico2_slot1_fast_read(&f, 0xEu) == 0);
-    /* Partial slice: still BUSY, still served. */
-    wpu_a2pico2_slot1_fast_step(&f, 32u);
+    /* Partial Core-0 slice: still BUSY, still served on Core 1. */
+    CHECK(wpu_a2pico2_slot1_fast_worker_step(&f, 32u) != 0);
+    wpu_a2pico2_slot1_fast_poll(&f);
     CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == WPU_S1F_STATUS_BUSY);
     /* Writes while BUSY are ignored: input locked, op/len unchanged. */
     wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, 0xFF);
@@ -209,11 +223,17 @@ static void test_busy_visible_and_locked(void)
     CHECK(f.op == WPU_S1F_OP_SHA256);
     CHECK(f.in_len == sizeof payload);
     CHECK(wpu_a2pico2_slot1_fast_busy(&f));
-    /* Reset abort mid-job: BUSY/DONE cleared, nothing published. */
-    wpu_a2pico2_slot1_fast_abort(&f);
+    /* Reset-IRQ abort mid-job: ISR only flags/generation; poll applies
+     * in the publishing context, worker releases its bank, nothing is
+     * published. */
+    resets_before = f.resets;
+    wpu_a2pico2_slot1_fast_irq_abort(&f);
+    (void)wpu_a2pico2_slot1_fast_worker_step(&f, 64u);
+    wpu_a2pico2_slot1_fast_poll(&f);
     CHECK(!wpu_a2pico2_slot1_fast_busy(&f));
     CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == 0);
-    CHECK(f.in_staged == 0 && f.out_len == 0);
+    CHECK(f.in_staged == 0 && f.out_len == 0 && f.result == 0);
+    CHECK(f.resets == resets_before + 1u);
     /* Re-run to completion: digest matches the independent oracle. */
     guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
               out, &out_len);
@@ -221,10 +241,196 @@ static void test_busy_visible_and_locked(void)
     CHECK(memcmp(out, expect, 32) == 0);
 }
 
+/* A2-3630 IRQ-01: an abort injected after the last input byte has been
+ * hashed (worker result ready) but before Core-1 publication must never
+ * publish DONE/digest. */
+static void test_abort_between_last_byte_and_publication(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[128];
+    static uint8_t out[32];
+    uint16_t out_len = 0;
+    uint32_t resets_before;
+    unsigned i;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 13u + 5u);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_CLEAR);
+    for (i = 0; i < sizeof payload; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload[i]);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_SHA256);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, (uint8_t)sizeof payload);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, (uint8_t)(sizeof payload >> 8));
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    /* Worker consumes every byte and parks the result, but Core 1 has
+     * not polled/published DONE yet. */
+    CHECK(wpu_a2pico2_slot1_fast_worker_step(&f, (uint16_t)sizeof payload) != 0);
+    CHECK(f.result_gen == f.generation);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) ==
+          WPU_S1F_STATUS_BUSY);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0);
+    /* Abort lands between hashing and publication. */
+    resets_before = f.resets;
+    wpu_a2pico2_slot1_fast_irq_abort(&f);
+    wpu_a2pico2_slot1_fast_poll(&f);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == 0);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+           WPU_S1F_STATUS_DONE) == 0);
+    CHECK(!wpu_a2pico2_slot1_fast_busy(&f));
+    CHECK(f.out_len == 0 && f.result == 0 && f.in_staged == 0);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO) == 0);
+    CHECK(f.resets == resets_before + 1u);
+    /* And the bank/recovery path still works for a fresh job. */
+    guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
+              out, &out_len);
+    CHECK(out_len == 32u);
+    CHECK(uov_digest(payload, sizeof payload, out, 32) == 0);
+}
+
+/* A2-3630 BUS-01: CTRL RESET must not memset in_buf and must not publish
+ * a result for the aborted job. */
+static void test_ctrl_reset_preserves_in_buf(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t before[WPU_S1F_MAX_INPUT];
+    static uint8_t payload[64];
+    uint8_t bank;
+    unsigned i;
+    uint32_t resets_before;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 3u + 1u);
+    for (i = 0; i < sizeof payload; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload[i]);
+    bank = f.stage_bank;
+    memcpy(before, f.in_buf[bank], sizeof before);
+    f.in_buf[bank][WPU_S1F_MAX_INPUT - 1u] = 0xA5u;
+    before[WPU_S1F_MAX_INPUT - 1u] = 0xA5u;
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_CRC32);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, (uint8_t)sizeof payload);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, 0);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK(wpu_a2pico2_slot1_fast_worker_step(&f, 16u) != 0);
+    resets_before = f.resets;
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_RESET);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == 0);
+    CHECK(!wpu_a2pico2_slot1_fast_busy(&f));
+    CHECK(f.in_staged == 0 && f.in_len == 0 && f.out_len == 0);
+    CHECK(f.result == 0 && f.op == 0);
+    CHECK(f.job_gen != 0 && f.job_gen != f.generation);
+    CHECK(f.resets == resets_before + 1u);
+    CHECK(memcmp(f.in_buf[bank], before, sizeof before) == 0);
+    /* No late publication from the aborted worker; it acknowledges the
+     * superseded generation so the bank can be reused. */
+    (void)wpu_a2pico2_slot1_fast_worker_step(&f, 64u);
+    wpu_a2pico2_slot1_fast_poll(&f);
+    CHECK(f.worker_ack_gen == f.job_gen);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) == 0);
+    CHECK(f.out_len == 0 && f.result == 0);
+}
+
+/* Two-bank handoff: a fresh job staged and started after a reset must
+ * wait for the old worker's bank release without corrupting either. */
+static void test_two_bank_abort_recovery(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload1[128];
+    static uint8_t payload2[64];
+    uint32_t crc2;
+    uint16_t out_len = 0;
+    uint8_t out[32];
+    unsigned i;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload1; i++)
+        payload1[i] = (uint8_t)(i + 0x11u);
+    for (i = 0; i < sizeof payload2; i++)
+        payload2[i] = (uint8_t)(i * 9u + 7u);
+    crc2 = wpu_sw_crc32_update(0xFFFFFFFFu, payload2, sizeof payload2) ^
+           0xFFFFFFFFu;
+    /* Start job 1 and let the worker take part of it. */
+    for (i = 0; i < sizeof payload1; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload1[i]);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_CRC32);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, (uint8_t)sizeof payload1);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, 0);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK(wpu_a2pico2_slot1_fast_worker_step(&f, 64u) != 0);
+    CHECK(f.w_active != 0);
+    /* Abort job 1, stage/start job 2 into the other bank while the
+     * worker still owns job 1's bank. */
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_RESET);
+    for (i = 0; i < sizeof payload2; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload2[i]);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_CRC32);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, (uint8_t)sizeof payload2);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, 0);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK(wpu_a2pico2_slot1_fast_busy(&f));
+    for (i = 0; i < 100u; i++) {
+        (void)wpu_a2pico2_slot1_fast_worker_step(&f, 64u);
+        wpu_a2pico2_slot1_fast_poll(&f);
+        if ((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+             WPU_S1F_STATUS_DONE) != 0)
+            break;
+    }
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+           WPU_S1F_STATUS_DONE) != 0);
+    out_len = (uint16_t)(wpu_a2pico2_slot1_fast_read(&f, 0xEu) |
+                         (wpu_a2pico2_slot1_fast_read(&f, 0xFu) << 8));
+    CHECK(out_len == 4u);
+    for (i = 0; i < out_len; i++)
+        out[i] = wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_FIFO);
+    CHECK(((uint32_t)out[0] | ((uint32_t)out[1] << 8) |
+           ((uint32_t)out[2] << 16) | ((uint32_t)out[3] << 24)) == crc2);
+}
+
+/* Start/abort a job before Core 0 ever picks it up, then run two fresh
+ * jobs so both banks are exercised: the superseded bank must not stay
+ * permanently assigned/busy. */
+static void test_superseded_before_worker_pickup(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[32];
+    static uint8_t out[32];
+    uint16_t out_len;
+    unsigned i;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 5u + 2u);
+    for (i = 0; i < sizeof payload; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload[i]);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_SHA256);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, (uint8_t)sizeof payload);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, 0);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    /* Worker has not started this job when CTRL RESET supersedes it. */
+    CHECK(f.job_gen != 0 && !f.w_active);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_RESET);
+    /* Fresh job 2 (other bank), then wait for both ack and completion. */
+    guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
+              out, &out_len);
+    CHECK(out_len == 32u);
+    CHECK(uov_digest(payload, sizeof payload, out, 32) == 0);
+    /* Fresh job 3 reuses the superseded bank. */
+    guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
+              out, &out_len);
+    CHECK(out_len == 32u);
+    CHECK(uov_digest(payload, sizeof payload, out, 32) == 0);
+    CHECK(f.in_staged == sizeof payload);
+}
+
 int main(void)
 {
     test_descriptors();
     test_busy_visible_and_locked();
+    test_abort_between_last_byte_and_publication();
+    test_ctrl_reset_preserves_in_buf();
+    test_two_bank_abort_recovery();
+    test_superseded_before_worker_pickup();
     test_discovery_and_errors();
     test_payloads();
     test_no_drive_windows();

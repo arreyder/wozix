@@ -118,8 +118,13 @@ submission head are recorded in the A2-3598 report (counts + rc).
 `test_wpu_a2pico2_slot1_fw` compiles the real Core 1 wrapper against
 a fake SDK (`tests/fake-pico`) with a test-only continuity-verified
 descriptor. It checks data-pin muxing and RESET edges during idle,
-boot, a read and a write. It does not model PIO timing or electrical
-behaviour.
+boot, a read and a write. `test_wpu_a2pico2_slot1_fw_armed` compiles
+the same wrapper with `WPU_A2PICO2_SLOT1_ARMED=1` and exercises the
+armed descriptor lock, full START/BUSY/STATUS/drain transaction with
+the Core 0 worker stepped separately, DEVSEL reads served while BUSY,
+reset during BUSY, abort between the last input byte and publication,
+and CTRL RESET preserving the staged input bank. Neither models PIO
+timing or electrical behaviour.
 
 `make -C firmware/wpu-rp2350 crosscheck`: Cortex-M33 `-Os` compile of
 the portable sources including the new Slot-1 logic.
@@ -157,9 +162,12 @@ approval. **No flashing was performed.**
 - [ ] PIO FIFO decode (portable `wpu_a2pico2_decode_latched`, HOST-tested
       against upstream `demo/board.c` semantics) and delayed write-SM
       timing bench-verified on a logic analyser before first power-on.
-- [ ] Metered continuity record for the spare compiled in
-      (`CONTINUITY_VERIFIED`) or the flashed image kept bus-silent by
-      the UNPROBED gate, explicitly recorded either way.
+- [ ] Continuity basis reviewed and explicitly recorded: the armed
+      descriptor's `CONTINUITY_VERIFIED` is an owner-gated opt-in based
+      on the upstream-published pinout plus the spare's factory identity
+      (NOT a metered per-net continuity measurement). If a metered record
+      is required before flash, capture it now; the default descriptor
+      stays `UNPROBED` and bus-silent.
 - [ ] Stock `A2retroNET` UF2 for this standard variant in hand with
       SHA-256 recorded; BOOTSEL restore drilled (per A2-3595 s5).
 - [ ] SHA-256 of the freshly rebuilt `pico-slot1` UF2 recorded.
@@ -171,30 +179,40 @@ approval. **No flashing was performed.**
 ## 6. Limitations
 
 Trusted: upstream commented/published map matches this spare's PCB
-revision (to be closed by the continuity record); PIO latch timing
-matches upstream's proven programs on this board (the FIFO layout
-extraction is bench work). Out of scope: real-bus timing closure,
-guest coexistence load tests, and any flashing.
+revision; the armed descriptor's `CONTINUITY_VERIFIED` flag rests on
+that upstream map plus the spare factory identity, not on a metered
+per-net continuity measurement (explicit owner sign-off remains the
+gate before any flash); PIO latch timing matches upstream's proven
+programs on this board (the FIFO layout extraction is bench work). Out
+of scope: real-bus timing closure, guest coexistence load tests, and
+any flashing.
 
 ## Armed fast WPU (A2-3627, opt-in)
 
 `make pico-slot1-armed` / `WPU_A2PICO2_SLOT1_ARMED=1` produces
-`wpu-rp2350-a2pico2-slot1-armed.uf2`: the CONTINUITY_VERIFIED descriptor
-(recorded against the spare standard A2Pico2, chipid
-`REDACTED_DEVICE_ID`, RP2350B QFN-80, 2 MiB W25Q080, MIT
-`oliverschmidt/a2pico @ 3dde515a` pinout GPIO_IRQ=0, PHI0=1,
-ADDR=2..13, DATA=14..21, RW=22, ENBL=26, RESET=27) plus the PR #84
-register-mailbox + burst-FIFO plane on Core 1. The default
-`wpu_board_a2pico2_slot1()` stays `UNPROBED` and bus-silent; the armed
-image is never flashed by automation (owner approval required).
+`wpu-rp2350-a2pico2-slot1-armed.uf2`: the armed descriptor (spare
+standard A2Pico2 chipid `REDACTED_DEVICE_ID`, RP2350B QFN-80, 2 MiB
+W25Q080, MIT `oliverschmidt/a2pico @ 3dde515a` pinout GPIO_IRQ=0,
+PHI0=1, ADDR=2..13, DATA=14..21, RW=22, ENBL=26, RESET=27) plus the
+PR #84 register-mailbox + burst-FIFO plane split across the two cores:
+Core 1 is dedicated to DEVSEL bus service/publication and Core 0 runs
+the CRC32/SHA-256 worker plus stdio telemetry (A2-3630).
+
+**Continuity basis (plain statement):** the armed descriptor's
+`CONTINUITY_VERIFIED` flag rests on the upstream-published pinout plus
+the spare's live factory identity above, **not** on a metered per-net
+continuity measurement. The default `wpu_board_a2pico2_slot1()` stays
+`UNPROBED` and bus-silent. The armed image is never flashed by
+automation; explicit owner flashing sign-off (target serial + artifact
+SHA-256) is required first.
 
 Safety invariants are unchanged: compile-time `#error` when
 `PICO_RP2350A != 0`, runtime halt on Lite (`package_sel & 1`) before any
 bus pin, never drives IOSEL `$C100-$C1FF` or IOSTROBE `$C800-$CFFF`,
 never sets ROM_SHADOW/SMARTPORT (non-booting), D0..D7 only on active
 Slot-1 DEVSEL reads while ENBL is low and the epoch matches. Core 0
-heartbeat: `slot1-wpu alive, armed=%u sm_enabled=%u locked=%u
-devsel_rd=%lu devsel_wr=%lu resets=%lu`.
+heartbeat (while idle): `slot1-wpu alive, armed=1 sm_enabled=%u
+locked=%u devsel_rd=%lu devsel_wr=%lu resets=%lu`.
 
 ### $C090-$C09F register map (armed fast profile)
 
@@ -213,8 +231,9 @@ devsel_rd=%lu devsel_wr=%lu resets=%lu`.
 | $E/$F | OUT_LEN | ro | u16 LE output bytes (CRC32=4, SHA256=32) |
 
 Guest order: write payload bytes to `$C096`, set `$C097`=OP and
-`$C098/$C099`=IN_LEN, write `$C095`=$80 (START), poll `$C094` DONE,
-then read `$C096` OUT_LEN times. The FIFO is a streaming port (the
+`$C098/$C099`=IN_LEN, write `$C095`=$80 (START), poll `$C094` for
+DONE|ERR (check ERR before draining), then read `$C096` OUT_LEN times.
+The FIFO is a streaming port (the
 256-byte page of the Go prototype would be IOSEL, which this
 non-booting target must never drive); payloads are staged up to
 4096 B. Discovery is read-only: writes to $0-$4/$A-$F are ignored.
@@ -240,16 +259,47 @@ for (i = 0; i < len; i++)
 *(volatile uint8_t *)0xC098 = len & 0xFF;
 *(volatile uint8_t *)0xC099 = len >> 8;
 *(volatile uint8_t *)0xC095 = 0x80;              /* START */
-while (!(*(volatile uint8_t *)0xC094 & 0x80)) { /* poll DONE */ }
-for (i = 0; i < 32; i++) digest[i] = *(volatile uint8_t *)0xC096;
+{
+    uint8_t status;
+    uint16_t retries = 0;
+    do {
+        status = *(volatile uint8_t *)0xC094;    /* poll DONE|ERR */
+        if (++retries == 0) break;               /* bounded timeout */
+    } while ((status & 0xA0) == 0);
+    if ((status & 0x20) != 0) {                  /* ERR: code low 5 bits */
+        /* report error; do NOT drain the FIFO */
+    } else if ((status & 0x80) != 0) {
+        for (i = 0; i < 32; i++)
+            digest[i] = *(volatile uint8_t *)0xC096;
+    }
+}
 ```
 
-Async compute note (A2-3628 FW-01): `CTRL.START` in the armed image only
-validates and sets `STATUS.BUSY` (DONE/ERR cleared). Core 1 then hashes
-in bounded 32-byte slices between DEVSEL cycles, so `$C094` stays
-served and the reset IRQ stays live; the result is published before
-`DONE` with a barrier. While BUSY, FIFO/OP/IN_LEN writes and
-CTRL.START/CLEAR are ignored, FIFO reads return 0, and RESULT/OUT_LEN
-read 0. CTRL RESET or a GPIO_RESET release aborts the job (no digest
-is ever published for an aborted job). Guests must poll for DONE and
+Async split-core note (A2-3630 BUS-01/IRQ-01, supersedes A2-3628
+Core-1 slicing): `CTRL.START` in the armed image only validates, sets
+`STATUS.BUSY` (DONE/ERR cleared), bumps a generation number and hands
+the staged input bank to Core 0. Core 0 hashes CRC32/SHA-256 and parks
+a generation-tagged result; Core 1 stays dedicated to DEVSEL bus
+service and publishes result/out_len/`DONE` only when the completion
+generation still matches the live generation, inside the wrapper's
+interrupt-masked poll (a barrier orders result/out_len before `DONE`).
+While BUSY, FIFO/OP/IN_LEN writes and CTRL.START/CLEAR are ignored,
+FIFO reads return 0, and RESULT/OUT_LEN read 0. CTRL RESET clears only
+the scalar control fields (never memsets the 4 KiB input buffer) and
+bumps the generation; a GPIO_RESET IRQ only bumps the generation and
+sets a volatile abort flag, and Core 1's poll applies the abort in the
+publishing context. No digest or `DONE` is ever published for an
+aborted job. Guests must poll DONE|ERR, check ERR before draining, and
 must not treat a BUSY read as a completed digest.
+
+Bus-service bound evidence (HOST): the Core 1 loop never hashes and
+never bulk-clears; each iteration polls at most one DEVSEL cycle, does
+O(1) register service, copies at most 32 result bytes on publication,
+and caps the delayed-write wait at 1024 polls (the PIO sample takes
+~64 cycles). `tests/test_wpu_a2pico2_slot1_fw_armed.c` builds the real
+wrapper with `WPU_A2PICO2_SLOT1_ARMED=1` against fake-pico and asserts
+every DEVSEL read request (including STATUS/ID while BUSY) is queued
+for the read SM within one Core 1 idle poll turn, plus reset during
+BUSY, abort between the last input byte and publication, CTRL RESET
+without buffer erase, and full START/poll/drain. This is a host-model
+bound, not a logic-analyser measurement of the physical bus.

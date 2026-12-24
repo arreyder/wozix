@@ -24,8 +24,13 @@
  *     startup returns UNPROBED, no pad is touched by it, the SMs stay
  *     disabled, and the card remains input-only forever. GPIO_RESET
  *     fall releases unconditionally; rise re-arms only if locked.
- *   - Core 0 runs USB CDC stdio telemetry only (banner + heartbeat);
- *     it never touches the bus.
+ *   - Core 0 runs the armed fast-plane CRC32/SHA-256 worker
+ *     (wpu_a2pico2_slot1_fast_worker_step) plus USB CDC stdio
+ *     telemetry; it never touches the bus. Core 1 is dedicated to the
+ *     bus: it only does bounded register service and publication, so
+ *     $C094 STATUS stays served while a job is BUSY (A2-3630 BUS-01).
+ *     The reset IRQ only records a generation bump/abort flag; Core 1
+ *     poll applies the abort in the publishing context (IRQ-01).
  *
  * Register window served on Core 1 is the portable wpu_mmio model
  * (fast MMIO profile at $C090-$C09F when seated in Slot 1). NOT
@@ -58,10 +63,15 @@
 #define WPU_SM_MASK  0x7u
 #define WPU_PIO_IRQ_WRITE 1u /* WPU_IRQ_WRITE in a2pico2_slot1.pio */
 #define WPU_DATA_MASK (0xFFu << WPU_A2P2_GPIO_DATA)
+/* Bound on waiting for the delayed write SM sample; the PIO program
+ * produces it in ~64 cycles, so 1024 loop polls is a generous cap that
+ * keeps the bus loop from ever spinning forever on a missing byte. */
+#define WPU_WRITE_WAIT_MAX 1024u
 
-static wpu_mmio_t g_mmio;
 #if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
 static wpu_a2pico2_slot1_fast_t g_fast;
+#else
+static wpu_mmio_t g_mmio;
 #endif
 static volatile uint32_t g_devsel_rd, g_devsel_wr, g_resets;
 static wpu_a2pico2_bus_state_t g_bus;
@@ -82,9 +92,10 @@ static void wpu_bus_release(void)
     pio_set_sm_mask_enabled(pio0, WPU_SM_MASK, false);
     pio_sm_set_pindirs_with_mask(pio0, 0, 0, WPU_DATA_MASK);
 #if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-    /* GPIO_RESET aborts any in-flight fast job: never publish DONE for
-     * a cycle the reset cut short (A2-3628 FW-01). */
-    wpu_a2pico2_slot1_fast_abort(&g_fast);
+    /* ISR-safe only: bump generation + set volatile abort flag. Core 1
+     * poll applies the abort in the publishing context (A2-3630
+     * IRQ-01); never mutate/publish fast state directly from the IRQ. */
+    wpu_a2pico2_slot1_fast_irq_abort(&g_fast);
 #endif
     wpu_a2pico2_bus_reset_fall(&g_bus);
     g_resets++;
@@ -210,7 +221,8 @@ static void wpu_core1(void)
     wpu_write_program_set_config(&g_write_config);
 
 #if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-    wpu_a2pico2_slot1_fast_reset(&g_fast);
+    /* g_fast is initialized by Core 0 in main() before Core 1 launch so
+     * the worker never races a concurrent reset on Core 1. */
 #else
     wpu_mmio_reset(&g_mmio);
 #endif
@@ -228,7 +240,7 @@ static void wpu_core1(void)
      * and the lock being recorded; a pending edge is taken afterwards. */
     irq_state = save_and_disable_interrupts();
 #if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-    safe_result = wpu_bus_safe_start(&g_safe, wpu_board_a2pico2_slot1_armed(),
+    safe_result = wpu_bus_safe_start(&g_safe, wpu_a2pico2_slot1_active_board(),
                                      &wpu_gpio_ops, NULL);
 #else
     safe_result = wpu_bus_safe_start(&g_safe, wpu_board_a2pico2_slot1(),
@@ -256,14 +268,16 @@ static void wpu_core1(void)
          * and the next cycle starts aligned. Retry while empty. */
         for (;;) {
             irq_state = save_and_disable_interrupts();
+#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+            /* Every loop iteration (and every DEVSEL cycle) polls the
+             * fast plane under masked interrupts: apply a pending abort,
+             * hand off a pending START, or publish a generation-matched
+             * worker result. Work here is bounded O(1)/<=32 B copy; no
+             * hashing and no bulk clear runs on Core 1 (A2-3630 BUS-01). */
+            wpu_a2pico2_slot1_fast_poll(&g_fast);
+#endif
             if (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR)) {
                 restore_interrupts(irq_state);
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-                /* Bounded slice between bus cycles: STATUS stays
-                 * served as BUSY instead of a synchronous hash
-                 * stalling the loop (A2-3628 FW-01). */
-                wpu_a2pico2_slot1_fast_step(&g_fast, 32u);
-#endif
                 tight_loop_contents();
                 continue;
             }
@@ -305,11 +319,16 @@ static void wpu_core1(void)
             /* Delayed write byte from the write SM (BUS-01): exactly
              * one sample per write cycle, consumed for every window
              * so the write SM never backs up. */
-            while (epoch == g_epoch &&
-                   pio_sm_is_rx_fifo_empty(pio0, WPU_SM_WRITE))
-                tight_loop_contents();
+            {
+                unsigned wait = 0;
+                while (epoch == g_epoch &&
+                       pio_sm_is_rx_fifo_empty(pio0, WPU_SM_WRITE) &&
+                       wait++ < WPU_WRITE_WAIT_MAX)
+                    tight_loop_contents();
+            }
             irq_state = save_and_disable_interrupts();
-            if (epoch == g_epoch) {
+            if (epoch == g_epoch &&
+                !pio_sm_is_rx_fifo_empty(pio0, WPU_SM_WRITE)) {
                 uint8_t data = (uint8_t)(pio_sm_get(pio0, WPU_SM_WRITE) & 0xFFu);
                 if (win == WPU_A2P2_WIN_DEVSEL) {
                     g_devsel_wr++;
@@ -322,9 +341,6 @@ static void wpu_core1(void)
             }
             restore_interrupts(irq_state);
         }
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-        wpu_a2pico2_slot1_fast_step(&g_fast, 32u);
-#endif
     }
 }
 
@@ -335,21 +351,40 @@ int main(void)
 
     #if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
     printf("wpu-rp2350-a2pico2-slot1-armed: Slot 1 DEVSEL-only fast WPU (no boot ROM)\n");
+    wpu_a2pico2_slot1_fast_reset(&g_fast);
 #else
     printf("wpu-rp2350-a2pico2-slot1: Slot 1 DEVSEL-only WPU (no boot ROM)\n");
 #endif
     multicore_launch_core1(wpu_core1);
 
-    for (;;) {
-        printf("slot1-wpu alive, armed=%u sm_enabled=%u locked=%u devsel_rd=%lu devsel_wr=%lu resets=%lu\n",
 #if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-               1u,
+    /* Core 0 is the hash worker: spin on the generation-tagged job and
+     * sleep only while idle (1 ms poll keeps START->BUSY latency low
+     * without ever blocking Core 1's bus service). */
+    {
+        uint32_t idle_ticks = 0;
+        for (;;) {
+            if (wpu_a2pico2_slot1_fast_worker_step(&g_fast, 64u) != 0) {
+                idle_ticks = 0;
+                continue;
+            }
+            if (idle_ticks == 0u) {
+                printf("slot1-wpu alive, armed=1 sm_enabled=%u locked=%u devsel_rd=%lu devsel_wr=%lu resets=%lu\n",
+                       g_bus.sm_enabled, wpu_bus_safe_locked(&g_safe),
+                       (unsigned long)g_devsel_rd,
+                       (unsigned long)g_devsel_wr,
+                       (unsigned long)g_resets);
+            }
+            if (++idle_ticks >= 5000u)
+                idle_ticks = 0u;
+            sleep_ms(1);
+        }
+    }
 #else
-               0u,
-#endif
-               g_bus.sm_enabled, wpu_bus_safe_locked(&g_safe),
-               (unsigned long)g_devsel_rd, (unsigned long)g_devsel_wr,
-               (unsigned long)g_resets);
+    for (;;) {
+        printf("slot1-wpu alive, armed=0 sm_enabled=%u locked=%u\n",
+               g_bus.sm_enabled, wpu_bus_safe_locked(&g_safe));
         sleep_ms(5000);
     }
+#endif
 }

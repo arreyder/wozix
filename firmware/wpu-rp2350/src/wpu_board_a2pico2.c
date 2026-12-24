@@ -88,14 +88,17 @@ const wpu_board_t *wpu_board_a2pico2_slot1(void)
     return &a2pico2_slot1_board;
 }
 
-/* Armed opt-in descriptor (A2-3627): identical pinout, but the
- * continuity record is compiled in, verified against the spare
- * standard A2Pico2's live factory identity (chipid
- * REDACTED_DEVICE_ID, RP2350B QFN-80, 2 MiB W25Q080 flash) and the
- * MIT oliverschmidt/a2pico @ 3dde515a standard map. Selected only by
- * the pico-slot1-armed build (WPU_A2PICO2_SLOT1_ARMED=1); the safe
- * UNPROBED default above is untouched. Still non-booting: no ROM
- * shadow, no SmartPort. */
+/* Armed opt-in descriptor (A2-3627): identical pinout, but it asserts
+ * WPU_PINMAP_FLAG_CONTINUITY_VERIFIED on the basis of the spare standard
+ * A2Pico2's live factory identity (chipid REDACTED_DEVICE_ID, RP2350B
+ * QFN-80, 2 MiB W25Q080 flash) and the upstream-published MIT
+ * oliverschmidt/a2pico @ 3dde515a standard map. This is NOT a metered
+ * per-net continuity measurement; the flag is an explicit owner-gated
+ * opt-in and the armed UF2 is never flashed by automation (explicit
+ * owner sign-off/target serial/artifact hash required before flashing).
+ * Selected only by the pico-slot1-armed build
+ * (WPU_A2PICO2_SLOT1_ARMED=1); the safe UNPROBED default above is
+ * untouched. Still non-booting: no ROM shadow, no SmartPort. */
 static const wpu_pinmap_t a2pico2_slot1_armed_pins = {
     .gpio = {
         [WPU_SIG_PHI0] = WPU_A2P2_GPIO_PHI0,

@@ -20,17 +20,36 @@
  *   $A-$D RESULT ro u32 LE scalar result (CRC32 value; SHA256 first 4)
  *   $E OUT_LEN lo ro       $F OUT_LEN hi ro (FIFO output bytes total)
  * Guest order: FIFO payload bytes, OP, IN_LEN, CTRL.START; poll
- * STATUS.DONE; drain result via $6 reads (CRC32: 4 B LE, SHA256: 32 B).
+ * STATUS for DONE|ERR; drain result via $6 reads (CRC32: 4 B LE,
+ * SHA256: 32 B).
  *
- * Async compute (A2-3628 FW-01): START only validates and sets BUSY
- * (DONE/ERR cleared); hashing then advances in bounded slices via
- * wpu_a2pico2_slot1_fast_step() from the bus loop, so $C094 keeps
- * being served and the reset IRQ stays live. Results are published
- * (buffers/result/out_len) before DONE is stored, with a barrier.
+ * Split-core architecture (A2-3630, BUS-01/IRQ-01):
+ *   - Core 1 is dedicated to the bus: register reads/writes and
+ *     publication are O(1) bounded (no hashing, no 4 KiB memset).
+ *     Accepted START validates and publishes BUSY, captures the staged
+ *     input bank and bumps a generation number, then hands the job to
+ *     Core 0 through the generation-tagged mailbox.
+ *   - Core 0 runs CRC32/SHA-256 over the captured bank and writes a
+ *     private result mailbox tagged with the job generation.
+ *   - Core 1's poll publishes result/out_len/DONE only when the
+ *     completion generation still equals the live generation. The
+ *     wrapper calls poll with interrupts disabled so a reset IRQ
+ *     cannot land between the generation check and publication.
+ *   - The GPIO_RESET IRQ only calls the ISR-safe
+ *     wpu_a2pico2_slot1_fast_irq_abort(): bump the generation and set
+ *     a volatile abort flag. Core 1's poll applies the abort in the
+ *     same context that publishes; no digest/DONE can be published for
+ *     an aborted job.
+ *   - CTRL RESET clears only the scalar control fields and bumps the
+ *     generation; it never memsets in_buf (stays O(1) on the bus core).
+ *   - Two input banks keep the worker's input immutable while a new
+ *     job stages after an abort; a bank is not reused until the worker
+ *     acknowledges release through bank_done_gen.
+ *
  * While BUSY: FIFO/OP/IN_LEN writes are ignored, CTRL.START/CLEAR are
  * ignored, FIFO reads return 0, RESULT/OUT_LEN read as 0. CTRL RESET
  * and a GPIO_RESET bus release abort the job (BUSY/DONE/ERR cleared,
- * staged input dropped) and never publish a digest for it.
+ * staged control state dropped) and never publish a digest for it.
  */
 #ifndef WPU_A2PICO2_SLOT1_FAST_H
 #define WPU_A2PICO2_SLOT1_FAST_H
@@ -83,8 +102,20 @@
 #define WPU_S1F_MAX_INPUT  4096u
 #define WPU_S1F_MAX_OUTPUT 32u
 
+/*
+ * Field ownership:
+ *   Core 1 (bus) owns in_buf/staging/visible registers, generation,
+ *   job_gen, pending_* and bank_assigned_gen/bank_op/bank_len.
+ *   Core 0 (worker) owns bank_done_gen, result_gen, worker_ack_gen,
+ *   work_out/work_*, and the w_* worker state.
+ *   abort_pending is written by Core 1's ISR and cleared by Core 1's
+ *   poll; Core 0 reads it only to stop early.
+ * Shared handoff fields use __atomic load/store with acquire/release
+ * ordering in wpu_a2pico2_slot1_fast.c.
+ */
 typedef struct {
-    uint8_t in_buf[WPU_S1F_MAX_INPUT];
+    /* Core-1 staging and visible register state. */
+    uint8_t in_buf[2][WPU_S1F_MAX_INPUT];
     uint16_t in_staged;
     uint16_t in_len;
     uint8_t out_buf[WPU_S1F_MAX_OUTPUT];
@@ -95,27 +126,64 @@ typedef struct {
     uint8_t status;
     uint8_t op;
     uint8_t computing;
-    uint16_t consumed;
-    uint32_t crc_state;
-    uint32_t sha_h[8];
-    uint8_t sha_buf[64];
-    uint8_t sha_used;
     uint32_t devsel_rd;
     uint32_t devsel_wr;
     uint32_t resets;
+
+    /* Core-1 -> Core-0 generation-tagged job handoff. */
+    volatile uint32_t generation;
+    volatile uint32_t job_gen;
+    uint8_t stage_bank;
+    uint8_t pending_start;
+    uint8_t pending_bank;
+    uint8_t pending_op;
+    uint16_t pending_len;
+    volatile uint32_t bank_assigned_gen[2];
+    volatile uint8_t bank_op[2];
+    volatile uint16_t bank_len[2];
+
+    /* Core-0 completion and ISR abort mailbox. */
+    volatile uint32_t bank_done_gen[2];
+    volatile uint32_t result_gen;
+    volatile uint32_t worker_ack_gen;
+    volatile uint32_t abort_pending;
+    uint8_t work_out[WPU_S1F_MAX_OUTPUT];
+    uint16_t work_out_len;
+    uint32_t work_result;
+
+    /* Core-0 private worker state. */
+    uint8_t w_active;
+    uint8_t w_bank;
+    uint8_t w_op;
+    uint16_t w_len;
+    uint16_t w_consumed;
+    uint32_t w_gen;
+    uint32_t w_crc;
+    uint32_t w_sha_h[8];
+    uint8_t w_sha_buf[64];
+    uint8_t w_sha_used;
+    uint32_t worker_seen_gen;
 } wpu_a2pico2_slot1_fast_t;
 
 void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f);
 void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
                                   uint8_t val);
 uint8_t wpu_a2pico2_slot1_fast_read(wpu_a2pico2_slot1_fast_t *f, unsigned reg);
-/* Advance an accepted job by at most budget input bytes. No-op when
- * idle. Called from the Core 1 bus loop between DEVSEL cycles. */
-void wpu_a2pico2_slot1_fast_step(wpu_a2pico2_slot1_fast_t *f, uint16_t budget);
+/* Core 1 maintenance, called with interrupts disabled (or at least not
+ * concurrently with irq_abort on the same core): apply a pending
+ * reset-abort in the publishing context, hand a pending START to the
+ * worker when its input bank is free, and publish DONE/result only if
+ * the worker completion generation still matches the live generation. */
+void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f);
 int wpu_a2pico2_slot1_fast_busy(const wpu_a2pico2_slot1_fast_t *f);
-/* Abort any in-flight job (GPIO_RESET release): clears BUSY/DONE/ERR
- * and staged input, counts a reset, never publishes a result. */
-void wpu_a2pico2_slot1_fast_abort(wpu_a2pico2_slot1_fast_t *f);
+/* ISR-safe reset abort: only bumps the generation and sets the volatile
+ * abort flag. Core 1's poll applies the abort; never touches in_buf. */
+void wpu_a2pico2_slot1_fast_irq_abort(wpu_a2pico2_slot1_fast_t *f);
+/* Core 0 worker: advance the generation-tagged job by at most budget
+ * input bytes (0 defaults to 64), or finalize/release it when done or
+ * aborted. Returns nonzero when it did work or owns an active job. */
+int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
+                                       uint16_t budget);
 
 /* One-shot SHA-256 (FIPS 180-4) over a staged buffer; exposed for tests. */
 void wpu_s1f_sha256(const uint8_t *msg, uint16_t len, uint8_t out[32]);
