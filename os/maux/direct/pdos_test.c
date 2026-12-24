@@ -306,7 +306,7 @@ static void check_lookup_cache(void)
 static void check_dircache(void)
 {
     char p[40];
-    unsigned i, seq;
+    unsigned i, seq, switch_reads, baseline_reads;
 
     for (i = 0; i < 40; i++) {
         sprintf(p, "/r%02u", i);
@@ -334,7 +334,22 @@ static void check_dircache(void)
     block_reads = 0;
     pd_who(2, 0, 0);
     CHECK(gfi("/r00") == 0, "pid switch lookup /r00");
-    CHECK(block_reads <= 6, "pid switch rescanned from block 0: %u blocks", block_reads);
+    switch_reads = block_reads;
+    /* A2-3552 TEST-01: compare against an explicit drop_paths() baseline
+     * (a uid change invokes drop_paths) so a stale tail cursor, which scans
+     * the tail block and then falls back, is guaranteed to read more. */
+    pd_who(2, 1, 0);
+    pd_who(2, 0, 0);
+    evict_zones();
+    block_reads = 0;
+    CHECK(gfi("/r00") == 0, "cleared-cursor baseline lookup /r00");
+    baseline_reads = block_reads;
+    CHECK(switch_reads <= baseline_reads,
+          "pid switch read %u blocks (cleared baseline %u)",
+          switch_reads, baseline_reads);
+    CHECK(switch_reads == baseline_reads,
+          "pid switch block-read equality %u == %u",
+          switch_reads, baseline_reads);
     /* invalidation on create/unlink/rename/rmdir */
     CHECK(create("/rnew", 0x04, 0, 1) == 0, "create /rnew");
     CHECK(gfi("/rnew") == 0, "/rnew visible");

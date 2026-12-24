@@ -181,6 +181,10 @@ main. The page-one stub flips RAMRD/RAMWRT to aux for $0200, then both
 back to main. The bank saves $00–1F at $BBD0, uses the linker mailbox
 at $BBF0 and a downward software stack at $BC00–BFFF. The caller's
 mailbox is main $BF10. Account separately for copy scratch $F7–FC.
+The linked Bank-59 image ends at `$BB90` in the merged `--tmpfs` build
+(64 B below the fixed page `$BBD0`) and at `$BBBF` in the plain build
+(17 B below); `scripts/check-rc1-doc-drift.py` checks the live ELF
+`__bank59_end` against the ledger.
 vfs_call restores the tracked bank and display mapping, restores I/D
 and returns A=error, carry set on failure. X/Y and other flags are
 scratch. The outer MLI wrapper restores its own X/Y and switch guard.

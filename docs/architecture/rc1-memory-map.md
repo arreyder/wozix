@@ -23,11 +23,12 @@ quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 `KSEG: 1058`, `__init: 9`, `kernel ZP: 3`).
 
 A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
-(plain and `--tmpfs` direct builds, both PASS):
+(plain and `--tmpfs` direct builds, both PASS). A2-3563 remeasured the
+A2-3539/A2-3552 VFS cache fixes on trunk `82d777a7` (both variants PASS):
 `check-banked-kernel-abi.py` prints flat 1049 B free (floor 512), LSEG 124,
 LSEG2 249, KSEG 491 and `__init` 29 on both variants;
-`check-rc1-doc-drift.py` prints Bank-59 `$BBB5` plain (27 B below `$BBD0`)
-and `$BB81` `--tmpfs` (79 B below `$BBD0`), matching the table below;
+`check-rc1-doc-drift.py` prints Bank-59 `$BBBF` plain (17 B below `$BBD0`)
+and `$BB90` `--tmpfs` (64 B below `$BBD0`), matching the table below;
 and `check-b59-stack.py` prints worst soft-stack chain 671 B plain and
 669 B `--tmpfs` (limit 800 of 1024).
 
@@ -80,7 +81,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Bank | Role | Layout at `aa6dfd30` |
 |---|---|---|
-| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BB81`, **79 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging); the plain build ends `$BBB5` (27 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
+| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$BB90`, **64 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging; A2-3539/A2-3552 lookup cache + per-pid cursor reset); the plain build ends `$BBBF` (17 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 12,380 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$325C`); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
 
