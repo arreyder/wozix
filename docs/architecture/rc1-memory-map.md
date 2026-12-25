@@ -20,7 +20,7 @@ free byte), matching the gates.
 
 All three PASS on the current direct build; the first prints the free-byte
 budgets quoted below (`flat: 1049 B free (floor 512)`, `LSEG: 124`,
-`LSEG2: 249`, `KSEG: 83`, `__init: 29`, `kernel ZP: 3`).
+`LSEG2: 249`, `KSEG: 31`, `__init: 29`, `kernel ZP: 3`).
 
 A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
 (plain and `--tmpfs` direct builds, both PASS). A2-3563 remeasured the
@@ -68,13 +68,19 @@ The A2-3525 build adds kernel patch 0059 (`ksockctl.s` in KSEG for the
 quota-aware socket control ops). A2-3695 measured it rebased onto trunk
 `5290fc35` against that trunk (plain and `--tmpfs` direct builds, all PASS):
 `check-banked-kernel-abi.py` prints flat 1049 B free (floor 512), LSEG 124,
-LSEG2 249 and `__init` 29 on all four builds; KSEG is 491 B free on trunk
-and 99 B with this patch; the bank 1 island is 2,272 B on trunk and 2,270 B
-here. `check-rc1-doc-drift.py` prints Bank-59 `$B3A6` plain and `$B392`
-`--tmpfs`, and `check-b59-stack.py` prints worst soft-stack chain 599 B
-plain and 597 B `--tmpfs` (limit 800 of 1024), the same as trunk.
+LSEG2 249 and `__init` 29 on all four builds; KSEG was 491 B free on
+trunk and 99 B with this patch; the bank 1 island is 2,272 B on trunk
+and 2,270 B here.
 A2-3738 then spent 16 B more KSEG (legacy `ACCEPT` on a claimed listener
-takes the no-re-arm path): KSEG is 83 B free.
+takes the no-re-arm path): KSEG was 83 B free.  On merge-base
+`85ae8ab0` (after the A2-3699 +520 B and A2-3727 +771 B Bank-59
+reclaims) `check-rc1-doc-drift.py` prints Bank-59 `$AE9B` plain
+(3605 B below `$BCB0`) and `$AE87` `--tmpfs` (3625 B below), and
+`check-b59-stack.py` prints worst soft-stack chain 596 B (limit 800)
+on the plain direct build.  A2-3749 (KERN-01) spends a further 52 B
+of KSEG on the claim-time disarm in `ksockctl.s`: KSEG is 31 B free
+to `$E000` on the exact PR #71 head (plain and `--tmpfs` direct
+builds measured).
 
 ## Main RAM
 
@@ -95,7 +101,7 @@ takes the no-re-arm path): KSEG is 83 B free.
 | Window | Range | Budget |
 |---|---|---|
 | Bank 2 LSEG2 | `$D000-$D307` | 775 B used of 1,024; **249 B free** to `$D400` (floor 249) |
-| Bank 2 KSEG | `$D400-$DFAD` | **83 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025, `ksockctl.s` since 0059); image padded to the fixed 12-page window |
+| Bank 2 KSEG | `$D400-$DFE1` | **31 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025, `ksockctl.s` since 0059); image padded to the fixed 12-page window |
 | Bank 1 island | `$D000-$D8DE` | 2,270 B loaded (`bank1.bin`, 929 instructions; `B1_CALL` + stubs + vectors); **1,826 B free** to `$E000` |
 | `COPYIN_LC` | `$E000-$E100` | 192 B staged (189 B code, `LC_LEN`); socket-ABI page `$E0C0-$E0FF` clear at boot |
 | IRQ entry + bulk copy | `$E100-$E200` | main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file copy |
