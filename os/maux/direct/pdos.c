@@ -52,11 +52,11 @@
 #define EXT_LEN   39            /* e[39]: full name length 16..30 */
 #define EXT_NAME  40            /* e[40..54]: characters 16..30 */
 #define NOINLINE  __attribute__((noinline))
-/* A2-1029: zero-page promotion (proof-first, a2zp-advisor). Only
- * per-call transient scalars written before read are promoted, into
- * the $A0-$FE hole of b59.ld (outside the SmartPort $60-$9F clobber
- * zone); persistent or escaping state stays in RAM. Clang-only so
- * the host test build is unchanged. */
+/* A2-1029/A2-3646: zero-page promotion (proof-first, a2zp-advisor). Only
+ * per-call transient scalars written before read are promoted, into the
+ * $A0-$CF Bank-59 ZP region of b59.ld (outside the SmartPort $60-$9F
+ * clobber zone and below kernel high ZP $D0-$FF); persistent or escaping
+ * state stays in RAM. Clang-only so the host test build is unchanged. */
 #if defined(__clang__)
 #define PD_ZP __attribute__((section(".zp.bss")))
 #else
@@ -226,11 +226,13 @@ static NOINLINE void clock_now(void)
     mx_now = ((uint8_t *)&clk_base)[3] ? clk_base + secs_up() : 0;
 }
 
+/* Caller constraint (A2-3624/A2-3646): gpage runs only at the top of
+ * pd_call, before any parameter list is copied into arg; GET_TIME (0x82)
+ * returns immediately after it and CLOSE/FLUSH reach it before pd_cin(arg).
+ * No caller therefore has a live parameter list in arg while gpage reuses
+ * arg as its 4-byte Global Page date/time buffer (the separate gp[] is gone). */
 static NOINLINE void gpage(void)
 {
-    /* A2-3624: gpage runs before pd_call copies the parameter list into
-     * arg (GET_TIME returns right after it), so arg doubles as the 4-byte
-     * Global Page date/time buffer and the separate gp[] is gone. */
     to_prodos(mx_now, arg);
     pd_cout(0xBF90, arg, 4);
 }
@@ -308,6 +310,7 @@ static const uint8_t rc_off[RC_SLOTS] = {
     0, sizeof(struct resolved_path),
     2 * sizeof(struct resolved_path), 3 * sizeof(struct resolved_path)
 };
+_Static_assert(RC_SLOTS == 4, "rc_off must have one entry per RC_SLOTS");
 static PD_ZP uint8_t rc_next;   /* A2-1073: zeroed by drop_paths at PD_MOUNT */
 
 /* The last inode read through an open descriptor. Keep it resident while

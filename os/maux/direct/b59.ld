@@ -11,7 +11,7 @@ INCLUDE imag-regs.ld
 ASSERT(__rc31 == 0x1f, "Inconsistent zero page map.")
 
 MEMORY {
-    zp : ORIGIN = 0xa0, LENGTH = 0x5f   /* $A0-$FE: outside SmartPort's $60-$9F clobber zone (A2-1029) */
+    zp : ORIGIN = 0xa0, LENGTH = 0x30   /* $A0-$CF: outside SmartPort's $60-$9F clobber zone (A2-1029) and below kernel high ZP $D0-$FF (A2-3646) */
     ram (rw) : ORIGIN = 0x0200, LENGTH = 0xb9d0   /* $0200-$BBCF */
     abi (rw) : ORIGIN = 0xbbd0, LENGTH = 0x0030
 }
@@ -33,6 +33,8 @@ SECTIONS {
 
 __bank59_end = ADDR(.noinit) + SIZEOF(.noinit);
 ASSERT(__bank59_end <= 0xbbd0, "bank-59 image overruns the fixed page at $BBD0")
+ASSERT(ADDR(.zp.bss) + SIZEOF(.zp.bss) <= 0xd0,
+       "bank-59 .zp.bss must stay below kernel high ZP $D0-$FF")
 __stack = 0xc000;
 ASSERT(ADDR(.bank59_p1tpl) == 0x0208, "page-1 template must sit at $0208")
 ASSERT(SIZEOF(.bank59_p1tpl) == 56, "page-1 template must be 56 bytes")

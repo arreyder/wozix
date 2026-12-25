@@ -5,7 +5,10 @@ The double-indirect block-map tail (blocks 522..) is now implemented in
 host builds so host pdos_test/asm tests still exercise the same algorithm.
 Behavior, allocation order, validation, re-fetch and error codes are
 unchanged. Measured on the Bank-59 link: mx_zone_slot_dbl shrinks from
-0x592 (1426 B) to 0x215 (533 B), +890 B Bank-59 headroom.
+0x592 (1426 B) to 0x266 (614 B); after A2-3638's 27 B .bss alignment
+pad the net Bank-59 headroom gain is +795 B. A2-3646's asm_test_layout.c
+checks the hardcoded fs/inode offsets against the generated VFS headers,
+and test-b59-asm.sh differential-tests the asm against the C reference.
 
 --- a/os/maux/vfs/minix_ro.c
 +++ b/os/maux/vfs/minix_ro.c

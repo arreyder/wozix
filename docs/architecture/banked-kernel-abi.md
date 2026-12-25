@@ -186,7 +186,10 @@ The linked Bank-59 image ends at `$B487` in the merged `--tmpfs` build
 (1846 B below; A2-3624 reclaimed 1,033 B tmpfs / 1,061 B plain, A2-3637's
 65C02 `mx_zone_slot_dbl` reclaimed 795 B more on both, and A2-3638 spent
 27 B on a `.bss` alignment pad that restores the cached-zone page offsets
-and bulk-copy cycle count, for a net +768 B over A2-3624);
+and bulk-copy cycle count, for a net +768 B over A2-3624); A2-3646 caps
+the `b59.ld` ZP region at `$A0-$CF` and asserts `.zp.bss` ends at or below
+`$D0`, below kernel high ZP `$D0-$FF`; `asm_test_layout.c` pins
+`mx_zone_slot_dbl`'s Minix struct offsets to the generated VFS headers.
 `scripts/check-rc1-doc-drift.py` checks the live ELF `__bank59_end`
 against the ledger.
 vfs_call restores the tracked bank and display mapping, restores I/D

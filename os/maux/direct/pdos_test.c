@@ -214,6 +214,17 @@ static uint8_t rename2(const char *a, const char *b)
 
 static uint8_t gfi(const char *path) { return mli_path(0xC4, 10, path); }
 
+static uint8_t link2(const char *oldp, const char *newp)
+{
+    memset(mainm + PARMS, 0, 8);
+    mainm[PARMS] = 2;
+    p16(PARMS + 1, PATH1);
+    p16(PARMS + 3, PATH2);
+    pstr(PATH1, oldp);
+    pstr(PATH2, newp);
+    return pd_call(PD_LINK, PARMS);
+}
+
 /* A2-2465: GET_FILE_INFO with `count` parameters and $A5 preset at
  * +18..+20, so a reply past the 18-byte ProDOS list shows. */
 static uint8_t gfi_n(uint8_t count, const char *path)
@@ -817,14 +828,139 @@ static void check_clock(void)
     CHECK(setattr("/tmp/c1", 1, 0600, 0, 0) == 0, "chmod");
     m = times_of("/tmp/c1", &a, &c);
     CHECK(m == T + 7 && c == T + 70 && a == T, "chmod: ctime only (%lu %lu)", (unsigned long)m, (unsigned long)c);
-    CHECK(pd_call(0x82, PARMS) == 0 && mainm[0xBF92] == 32,
-          "GET_TIME: now 19:32");
+    memset(mainm + PARMS, 0xA5, 8);
+    CHECK(pd_call(0x82, PARMS) == 0 && mainm[0xBF92] == 32 &&
+          mainm[PARMS] == 0xA5 && mainm[PARMS + 7] == 0xA5,
+          "GET_TIME: ignores the parameter list and updates only the Global Page");
     CHECK(gfi("/tmp/c1") == 0 && g16(PARMS + 10) == (26 << 9 | 12 << 5 | 11) &&
           mainm[PARMS + 12] == 31 && mainm[PARMS + 13] == 19,
           "GET_FILE_INFO shows it: modified 19:31");
     CHECK(mx_setattr(&pd.fs, "/tmp/c1", MX_SA_MTIME, 0, 0, 0, 1000000000ul) == MX_OK &&
           times_of("/tmp/c1", &a, &c) == 1000000000ul && c == 1000000000ul,
           "an explicit mtime (touch) still wins");
+}
+
+static int write_text(const char *path, const char *text)
+{
+    uint16_t done = 0, n = (uint16_t)strlen(text);
+    int ref = op(path);
+
+    if (ref < 1)
+        return -1;
+    memcpy(mainm + BUF, text, n);
+    if (io(0xCB, ref, BUF, n, &done) != 0 || done != n || byref(0xCC, 1, ref) != 0)
+        return -1;
+    return 0;
+}
+
+static int text_is(const char *path, const char *text)
+{
+    uint16_t done = 0, n = (uint16_t)strlen(text);
+    int ref = op(path);
+
+    if (ref < 1)
+        return 0;
+    if (io(0xCA, ref, BUF, n, &done) != 0 || done != n ||
+        memcmp(mainm + BUF, text, n) != 0 || byref(0xCC, 1, ref) != 0)
+        return 0;
+    return 1;
+}
+
+/* A2-3646 (KERN-02): the A2-3624 alias sharing in minix_rw.c is only safe if
+ * rename/link scratch lifetimes stay disjoint. Exercise those paths through
+ * the MLI on the patched host VFS: cross-directory file overwrite, overwrite
+ * of an empty directory (refused across directories, accepted within one),
+ * rename of a directory under itself, and hard link/rename/unlink aliases.
+ * test-direct-minix.sh runs fsck on the resulting image afterward. */
+static void check_rename_link_aliases(void)
+{
+    uint16_t i1 = 0, i2 = 0;
+    mx_inode_t st;
+
+    /* Cross-directory rename over an existing file. */
+    CHECK(create("/tmp/rl_src", 0x04, 0, 1) == 0 &&
+          write_text("/tmp/rl_src", "source") == 0,
+          "rename aliases: create cross-dir source");
+    CHECK(create("/etc/rl_dst", 0x04, 0, 1) == 0 &&
+          write_text("/etc/rl_dst", "target") == 0,
+          "rename aliases: create cross-dir target");
+    CHECK(rename2("/tmp/rl_src", "/etc/rl_dst") == 0,
+          "rename aliases: cross-dir rename over existing file");
+    CHECK(gfi("/tmp/rl_src") == 0x46 && gfi("/etc/rl_dst") == 0 &&
+          text_is("/etc/rl_dst", "source"),
+          "rename aliases: cross-dir overwrite leaves source content under new name");
+    CHECK(mli_path(0xC1, 1, "/etc/rl_dst") == 0,
+          "rename aliases: cleanup cross-dir target");
+
+    /* Same-directory rename over an empty directory keeps the source tree. */
+    CHECK(create("/tmp/rl_da", 0x0F, 0, 0x0D) == 0 &&
+          create("/tmp/rl_da/child", 0x04, 0, 1) == 0 &&
+          write_text("/tmp/rl_da/child", "child") == 0,
+          "rename aliases: create dir source and child");
+    CHECK(create("/tmp/rl_db", 0x0F, 0, 0x0D) == 0,
+          "rename aliases: create empty dir target");
+    CHECK(rename2("/tmp/rl_da", "/tmp/rl_db") == 0,
+          "rename aliases: rename dir over empty dir");
+    CHECK(gfi("/tmp/rl_da") == 0x46 && gfi("/tmp/rl_db") == 0 &&
+          gfi("/tmp/rl_db/child") == 0 && text_is("/tmp/rl_db/child", "child"),
+          "rename aliases: dir contents survive empty-dir overwrite");
+    CHECK(mli_path(0xC1, 1, "/tmp/rl_db/child") == 0 &&
+          mli_path(0xC1, 1, "/tmp/rl_db") == 0,
+          "rename aliases: cleanup dir overwrite");
+
+    /* Cross-directory directory moves (including over an empty dir) are
+     * refused without touching either tree. */
+    CHECK(create("/tmp/rl_xdir", 0x0F, 0, 0x0D) == 0 &&
+          create("/etc/rl_ydir", 0x0F, 0, 0x0D) == 0,
+          "rename aliases: create cross-dir dirs");
+    CHECK(rename2("/tmp/rl_xdir", "/etc/rl_ydir") == 0x53,
+          "rename aliases: cross-dir dir over empty dir refused");
+    CHECK(gfi("/tmp/rl_xdir") == 0 && gfi("/etc/rl_ydir") == 0,
+          "rename aliases: refused cross-dir dir leaves both trees");
+    CHECK(mli_path(0xC1, 1, "/tmp/rl_xdir") == 0 &&
+          mli_path(0xC1, 1, "/etc/rl_ydir") == 0,
+          "rename aliases: cleanup cross-dir dirs");
+
+    /* Rename a directory under itself: refused, original tree intact. */
+    CHECK(create("/tmp/rl_self", 0x0F, 0, 0x0D) == 0 &&
+          create("/tmp/rl_self/sub", 0x0F, 0, 0x0D) == 0,
+          "rename aliases: create self-tree");
+    CHECK(rename2("/tmp/rl_self", "/tmp/rl_self/sub/moved") == 0x53,
+          "rename aliases: rename dir under itself refused");
+    CHECK(gfi("/tmp/rl_self") == 0 && gfi("/tmp/rl_self/sub") == 0 &&
+          gfi("/tmp/rl_self/sub/moved") == 0x46,
+          "rename aliases: self-rename leaves original tree intact");
+    CHECK(mli_path(0xC1, 1, "/tmp/rl_self/sub") == 0 &&
+          mli_path(0xC1, 1, "/tmp/rl_self") == 0,
+          "rename aliases: cleanup self-tree");
+
+    /* Hard link across directories, rename the linked name, then unlink
+     * one name and verify the survivor still resolves byte-exactly. */
+    CHECK(create("/tmp/rl_lsrc", 0x04, 0, 1) == 0 &&
+          write_text("/tmp/rl_lsrc", "linked") == 0,
+          "rename aliases: create link source");
+    CHECK(link2("/tmp/rl_lsrc", "/etc/rl_ldst") == 0,
+          "rename aliases: cross-dir LINK");
+    CHECK(mx_lookup(&pd.fs, "/tmp/rl_lsrc", &i1, &st) == MX_OK &&
+          mx_lookup(&pd.fs, "/etc/rl_ldst", &i2, &st) == MX_OK &&
+          i1 == i2 && st.nlinks == 2,
+          "rename aliases: LINK shares one inode with two names");
+    CHECK(gfi("/tmp/rl_lsrc") == 0 && gfi("/etc/rl_ldst") == 0 &&
+          text_is("/etc/rl_ldst", "linked"),
+          "rename aliases: LINK destination reads source content");
+    CHECK(link2("/tmp/rl_lsrc", "/etc/rl_ldst") == 0x47,
+          "rename aliases: LINK over existing name refused");
+    CHECK(rename2("/etc/rl_ldst", "/tmp/rl_lren") == 0,
+          "rename aliases: rename linked name across directories");
+    CHECK(gfi("/etc/rl_ldst") == 0x46 && gfi("/tmp/rl_lsrc") == 0 &&
+          gfi("/tmp/rl_lren") == 0 &&
+          text_is("/tmp/rl_lsrc", "linked") && text_is("/tmp/rl_lren", "linked"),
+          "rename aliases: linked names survive rename");
+    CHECK(mli_path(0xC1, 1, "/tmp/rl_lsrc") == 0 &&
+          gfi("/tmp/rl_lren") == 0 && text_is("/tmp/rl_lren", "linked"),
+          "rename aliases: unlink leaves surviving link intact");
+    CHECK(mli_path(0xC1, 1, "/tmp/rl_lren") == 0,
+          "rename aliases: cleanup surviving link");
 }
 
 static void check_state(void)
@@ -1597,6 +1733,7 @@ int main(int argc, char **argv)
     check_perms();
     who(0);
     check_clock();
+    check_rename_link_aliases();
     check_state();
     if (do_mounts)
         check_mounts();

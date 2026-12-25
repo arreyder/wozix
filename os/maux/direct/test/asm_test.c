@@ -61,19 +61,33 @@ int b59_copy_out(void *ctx, uint16_t guest_dst, const void *src, uint16_t len)
 
 static uint8_t zone[1024];
 
-/* a fake cache: the bitmap's zones start at ZONE0 */
+/* a fake cache: the bitmap's zones start at ZONE0; a few high zone numbers
+ * alias distinct slots so the >255 validator paths can be exercised in the
+ * flat test image without allocating a 300-zone backing store. */
 #define ZONE0 2u
 #define NZONES 8u
 static uint8_t bitmap[NZONES * 1024u];
 static unsigned gaps, bad_zone = 0xFFFFu;
+static uint8_t *fake_zone(uint32_t zone)
+{
+    if (zone >= ZONE0 && zone < ZONE0 + NZONES)
+        return bitmap + (zone - ZONE0) * 1024u;
+    if (zone == 260u)
+        return bitmap + 4u * 1024u;
+    if (zone == 299u)
+        return bitmap + 5u * 1024u;
+    if (zone == 300u)
+        return bitmap + 6u * 1024u;
+    return 0;
+}
 const uint8_t *mx_cache_get(void *fs, uint32_t zone)
 {
     (void)fs;
     if (zone == 1)
         return superblock;
-    if (zone < ZONE0 || zone >= ZONE0 + NZONES || zone == bad_zone)
+    if (zone == bad_zone)
         return 0;
-    return bitmap + (zone - ZONE0) * 1024u;
+    return fake_zone(zone);
 }
 void mx_irq_gap(void) { gaps++; }
 
@@ -615,9 +629,9 @@ uint32_t mx_alloc_zone_for_slot(void *fs);
 uint8_t *mx_cache_get_mut(void *fs, uint32_t zone)
 {
     (void)fs;
-    if (zone < ZONE0 || zone >= ZONE0 + NZONES || zone == bad_zone)
+    if (zone == bad_zone)
         return 0;
-    return bitmap + (zone - ZONE0) * 1024u;
+    return fake_zone(zone);
 }
 uint32_t mx_alloc_zone_for_slot(void *fs)
 {
@@ -638,6 +652,82 @@ static uint32_t get32le(const uint8_t *p)
            (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 static uint8_t *zbuf(unsigned z) { return bitmap + (z - ZONE0) * 1024u; }
+
+/* A2-3646: independent C reference mirroring minix_ro.c's mx_zone_slot_dbl
+ * for a differential mos-sim run against the assembly. The layout offsets
+ * (fs+12, fs+20..23, inode+56) are pinned to the real headers by
+ * asm_test_layout.c; the shipped-card test also covers the real VFS path. */
+#define DBL_PER 256u
+static int ref_valid(const uint8_t *ffs, uint32_t z)
+{
+    uint32_t zones = get32le(ffs + 20);
+    uint32_t first = (uint32_t)ffs[12] | (uint32_t)ffs[13] << 8;
+
+    return z == 0 || (z >= first && z < zones);
+}
+static int ref_zone_slot_dbl(void *fs, uint8_t *inode, uint32_t block,
+                             int mut, uint8_t **slot_out)
+{
+    uint8_t *p;
+    uint32_t idx = block / DBL_PER;
+    uint32_t dbl = get32le(inode + 56);
+    uint32_t sub;
+
+    if (dbl == 0) {
+        if (!mut) {
+            *slot_out = 0;
+            return 0;
+        }
+        dbl = mx_alloc_zone_for_slot(fs);
+        if (!dbl)
+            return -28;
+        put32le(inode + 56, dbl);
+        p = mx_cache_get_mut(fs, dbl);
+        if (!p)
+            return -5;
+        mx_zero(p, 0u, 1024u);
+    } else if (mut) {
+        p = mx_cache_get_mut(fs, dbl);
+        if (!p)
+            return -5;
+    } else {
+        if (!ref_valid((const uint8_t *)fs, dbl))
+            return -5;
+        p = (uint8_t *)mx_cache_get(fs, dbl);
+        if (!p)
+            return -5;
+    }
+    sub = get32le(p + idx * 4u);
+    if (sub == 0) {
+        if (!mut) {
+            *slot_out = 0;
+            return 0;
+        }
+        sub = mx_alloc_zone_for_slot(fs);
+        if (!sub)
+            return -28;
+        p = mx_cache_get_mut(fs, get32le(inode + 56));
+        if (!p)
+            return -5;
+        put32le(p + idx * 4u, sub);
+        p = mx_cache_get_mut(fs, sub);
+        if (!p)
+            return -5;
+        mx_zero(p, 0u, 1024u);
+    } else if (mut) {
+        p = mx_cache_get_mut(fs, sub);
+        if (!p)
+            return -5;
+    } else {
+        if (!ref_valid((const uint8_t *)fs, sub))
+            return -5;
+        p = (uint8_t *)mx_cache_get(fs, sub);
+        if (!p)
+            return -5;
+    }
+    *slot_out = p + (block % DBL_PER) * 4u;
+    return 0;
+}
 
 static void test_zone_slot_dbl(void)
 {
@@ -773,8 +863,163 @@ static void test_zone_slot_dbl(void)
     r = mx_zone_slot_dbl(ffs, inode, blk, 1, &slot);
     CHECK(r == -5 && get32le(inode + 56) == 2,
           "dbl rw post-alloc miss: r %d inz %u", r, (unsigned)get32le(inode + 56));
+
+    /* Zone numbers above 255 exercise the full-width validator: s_zones is
+     * a 32-bit value and firstdatazone/zone[8] must not be truncated to 8
+     * bits. 260/299 are valid, 300 is the exclusive upper boundary. */
+    memset(ffs, 0, sizeof ffs);
+    ffs[12] = 4; ffs[13] = 1;        /* s_firstdatazone = 260 */
+    put32le(ffs + 20, 300u);         /* s_zones = 300 */
+    RESET(); SETZ8(260);
+    put32le(fake_zone(260) + idx, 299);
+    fake_zone(299)[off] = 0xA5;
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == 0 && slot == fake_zone(299) + off,
+          "dbl ro high hit: r %d slot %p want %p", r, (void *)slot,
+          (void *)(fake_zone(299) + off));
+    RESET(); SETZ8(260);
+    put32le(fake_zone(260) + idx, 300);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == -5, "dbl ro high invalid sub: r %d", r);
+    RESET(); SETZ8(300);
+    r = mx_zone_slot_dbl(ffs, inode, blk, 0, &slot);
+    CHECK(r == -5, "dbl ro high invalid dbl: r %d", r);
 #undef RESET
 #undef SETZ8
+}
+
+enum {
+    DD_RO_HOLE, DD_RO_HIT, DD_RO_NULL, DD_RO_INV_LOW, DD_RO_INV_HIGH,
+    DD_RO_HIGH_HIT, DD_RO_HIGH_SUB_OUT, DD_RO_HIGH_DBL_OUT,
+    DD_RW_FRESH, DD_RW_EXIST, DD_RW_NULL_SUB, DD_RW_MASTER_ENOSPC,
+    DD_RW_SUB_ENOSPC, DD_RW_MASTER_MISS, DD_RW_SUB_MISS,
+    DD_RW_POSTALLOC_MISS
+};
+static void dd_setup(int kind, uint8_t *ffs, uint8_t *inode, uint32_t blk)
+{
+    const unsigned idx = ((blk >> 8) & 0xffu) << 2;
+    const unsigned off = (blk & 0xffu) << 2;
+
+    memset(ffs, 0, 32);
+    memset(inode, 0, 64);
+    memset(bitmap, 0xA5, sizeof bitmap);
+    bad_zone = 0xFFFFu;
+    DBL_I = DBL_CALLS = 0;
+    memset(pd + 2100, 0, 18);
+    ffs[12] = 2;
+    put32le(ffs + 20, 10u);
+    switch (kind) {
+    case DD_RO_HOLE:
+        break;
+    case DD_RO_HIT:
+        put32le(inode + 56, 2);
+        put32le(fake_zone(2) + idx, 3);
+        fake_zone(3)[off] = 0x5A;
+        break;
+    case DD_RO_NULL:
+        put32le(inode + 56, 2);
+        put32le(fake_zone(2) + idx, 0);
+        break;
+    case DD_RO_INV_LOW:
+        put32le(inode + 56, 1);
+        break;
+    case DD_RO_INV_HIGH:
+        put32le(inode + 56, 0x00010002u);
+        break;
+    case DD_RO_HIGH_HIT:
+        ffs[12] = 4; ffs[13] = 1;
+        put32le(ffs + 20, 300u);
+        put32le(inode + 56, 260);
+        put32le(fake_zone(260) + idx, 299);
+        fake_zone(299)[off] = 0x5A;
+        break;
+    case DD_RO_HIGH_SUB_OUT:
+        ffs[12] = 4; ffs[13] = 1;
+        put32le(ffs + 20, 300u);
+        put32le(inode + 56, 260);
+        put32le(fake_zone(260) + idx, 300);
+        break;
+    case DD_RO_HIGH_DBL_OUT:
+        ffs[12] = 4; ffs[13] = 1;
+        put32le(ffs + 20, 300u);
+        put32le(inode + 56, 300);
+        break;
+    case DD_RW_FRESH:
+        DBL_SEQ(0) = 2; DBL_SEQ(1) = 3;
+        break;
+    case DD_RW_EXIST:
+        put32le(inode + 56, 2);
+        put32le(fake_zone(2) + idx, 3);
+        break;
+    case DD_RW_NULL_SUB:
+        put32le(inode + 56, 2);
+        put32le(fake_zone(2) + idx, 0);
+        DBL_SEQ(0) = 4;
+        break;
+    case DD_RW_MASTER_ENOSPC:
+        DBL_SEQ(0) = 0;
+        break;
+    case DD_RW_SUB_ENOSPC:
+        put32le(inode + 56, 2);
+        put32le(fake_zone(2) + idx, 0);
+        DBL_SEQ(0) = 0;
+        break;
+    case DD_RW_MASTER_MISS:
+        put32le(inode + 56, 2);
+        put32le(fake_zone(2) + idx, 3);
+        bad_zone = 2;
+        break;
+    case DD_RW_SUB_MISS:
+        put32le(inode + 56, 2);
+        put32le(fake_zone(2) + idx, 3);
+        bad_zone = 3;
+        break;
+    case DD_RW_POSTALLOC_MISS:
+        DBL_SEQ(0) = 2;
+        bad_zone = 2;
+        break;
+    }
+}
+static void dd_case(int kind, int mut, const char *name)
+{
+    uint8_t ffs_a[32], ffs_b[32], ina[64], inb[64];
+    uint8_t *sa = (uint8_t *)0x1234, *sb = (uint8_t *)0x1234;
+    static uint8_t bm_asm[sizeof bitmap];
+    const uint32_t blk = 0x1234u;
+    unsigned ca, cb;
+    int ra, rb;
+
+    dd_setup(kind, ffs_a, ina, blk);
+    ra = mx_zone_slot_dbl(ffs_a, ina, blk, mut, &sa);
+    ca = DBL_CALLS;
+    memcpy(bm_asm, bitmap, sizeof bitmap);
+    dd_setup(kind, ffs_b, inb, blk);
+    rb = ref_zone_slot_dbl(ffs_b, inb, blk, mut, &sb);
+    cb = DBL_CALLS;
+    CHECK(ra == rb && sa == sb && ca == cb &&
+          !memcmp(ina, inb, sizeof ina) && !memcmp(ffs_a, ffs_b, sizeof ffs_a) &&
+          !memcmp(bm_asm, bitmap, sizeof bitmap),
+          "dbl diff %s: asm r%d slot %p calls %u vs ref r%d slot %p calls %u",
+          name, ra, (void *)sa, ca, rb, (void *)sb, cb);
+}
+static void test_zone_slot_dbl_diff(void)
+{
+    dd_case(DD_RO_HOLE, 0, "ro hole");
+    dd_case(DD_RO_HIT, 0, "ro hit");
+    dd_case(DD_RO_NULL, 0, "ro null sub");
+    dd_case(DD_RO_INV_LOW, 0, "ro invalid dbl");
+    dd_case(DD_RO_INV_HIGH, 0, "ro invalid high word");
+    dd_case(DD_RO_HIGH_HIT, 0, "ro high zone hit");
+    dd_case(DD_RO_HIGH_SUB_OUT, 0, "ro high sub out");
+    dd_case(DD_RO_HIGH_DBL_OUT, 0, "ro high dbl out");
+    dd_case(DD_RW_FRESH, 1, "rw fresh");
+    dd_case(DD_RW_EXIST, 1, "rw existing");
+    dd_case(DD_RW_NULL_SUB, 1, "rw null sub");
+    dd_case(DD_RW_MASTER_ENOSPC, 1, "rw master enospc");
+    dd_case(DD_RW_SUB_ENOSPC, 1, "rw sub enospc");
+    dd_case(DD_RW_MASTER_MISS, 1, "rw master miss");
+    dd_case(DD_RW_SUB_MISS, 1, "rw sub miss");
+    dd_case(DD_RW_POSTALLOC_MISS, 1, "rw postalloc miss");
 }
 
 
@@ -789,6 +1034,7 @@ int main(void)
     test_mount_helpers();
     test_lookup_child();
     test_zone_slot_dbl();
+    test_zone_slot_dbl_diff();
     printf("asm_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

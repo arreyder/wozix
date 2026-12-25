@@ -541,7 +541,10 @@ a guest-written volume now accept that one finding.
   `$A0-$CF` below kernel high ZP `$D0-$FF`; A2-3638 spent 27 B of that
   gain on a `.bss` alignment pad that restores the pre-reclaim cached-zone
   page offsets for the kernel bulk-copy loops, removing the `ls` cycle
-  regression for a net +768 B over A2-3624).
+  regression for a net +768 B over A2-3624). A2-3646 caps `b59.ld`'s ZP
+  region at `$A0-$CF` and asserts `.zp.bss` ends at or below `$D0`; it also
+  pins `mx_zone_slot_dbl`'s structure offsets with `asm_test_layout.c` and
+  adds rename/link scratch-alias coverage in `pdos_test.c`.
 - The VFS bank's soft stack ($BC00-$BFFF) is nearly all used: `rm -r` reached
   $BC0F (1,009 of 1,024 bytes) on this card, and the static worst case of the
   call graph (`__bank59_run` 464, `mx_rmdir` 427, `rw_dir_remove` 78,
