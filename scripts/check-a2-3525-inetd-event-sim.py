@@ -23,10 +23,11 @@ with the W5100 model and exercises the card-extracted `/bin/inetd` binary:
               `--reserve-sockets` quotas (including 65536/65559 values that
               would wrap a 16-bit accumulator) and rejects out-of-range
               `inetd.conf` ports 65536/65559/99999 before binding.
-  line-ends   a guest helper writes CR/LF/CRLF, high-bit $8D CR, NUL, high-bit
-              text and an unterminated tail through the real card PTY relay;
-              the W5100 client response must match the exact NVT bytes
-              (CRLF per line, NUL dropped, tail preserved).
+  line-ends   a guest helper writes CR/LF/CRLF, consecutive LFs (\n\n and
+              \n\n\n blank lines), CRLF+LF, LF+CRLF, high-bit $8D CR, NUL,
+              high-bit text and an unterminated tail through the real card
+              PTY relay; the W5100 client response must match the exact NVT
+              bytes (every LF becomes CRLF, NUL dropped, tail preserved).
   bulk        the same card binary relays 2000 lines (22,000 wire bytes) to a
               slow W5100 reader (100 ms ACKs); the response must be byte-exact
               and must stay open past the old 30-tick drain bound.
@@ -184,6 +185,11 @@ int main(void)
             'M','I','X','\r','\n','M','I','X','\r','X','\n','Y',0x8D,'Z',0x8D,0x8A,
             'N','U','L','-',0,'D','R','O','P','\r',
             'H','I','G','H',0xC1,0xC2,0xFF,'\r','\n',
+            'B','L','A','N','K','2','\n','\n',
+            'B','L','A','N','K','3','\n','\n','\n',
+            'B','L','A','N','K','-','C','R','L','F','L','F','\r','\n','\n',
+            'B','L','A','N','K','-','L','F','C','R','L','F','\n','\r','\n',
+            'B','L','A','N','K','-','N','U','L','\n',0,'\n',
             'U','N','T','E','R','M','I','N','A','T','E','D'
         };
         return put(wire, (unsigned)sizeof wire) ? 3 : 0;
@@ -200,6 +206,11 @@ WIRE_EXPECTED = (
     b"MIX\r\nMIX\r\nX\r\nY\r\nZ\r\n"
     b"NUL-DROP\r\n"
     b"HIGHAB\x7f\r\n"
+    b"BLANK2\r\n\r\n"
+    b"BLANK3\r\n\r\n\r\n"
+    b"BLANK-CRLFLF\r\n\r\n"
+    b"BLANK-LFCRLF\r\n\r\n"
+    b"BLANK-NUL\r\n\r\n"
     b"UNTERMINATED"
 )
 BULK_EXPECTED = TD_INITIAL + b"".join(
@@ -539,6 +550,12 @@ def case_line_ends(card):
          bool(c0) and c0.get("connect", 0) > 0 and c0.get("close", 0) > 0),
         ("card binary line-ending matrix is byte-exact",
          got == expected),
+        ("consecutive-LF blank lines expand every LF to CRLF",
+         b"BLANK2\r\n\r\n" in got and
+         b"BLANK3\r\n\r\n\r\n" in got and
+         b"BLANK-CRLFLF\r\n\r\n" in got and
+         b"BLANK-LFCRLF\r\n\r\n" in got and
+         b"BLANK-NUL\r\n\r\n" in got),
         ("unterminated tail is preserved at the end of the response",
          len(expected) >= 12 and got.endswith(b"UNTERMINATED")),
     ]

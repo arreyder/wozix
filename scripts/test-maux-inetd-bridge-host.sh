@@ -70,6 +70,9 @@ echo "== A2-3525: child EOF waits for TX across >500 ms net_write stall =="
 A2_BRIDGE_NW_STALL_MS=700 A2_BRIDGE_NW_STALL_FIRST=1 \
     "$BIN" --expect drain-stall --conf "$ROOT/etc/inetd.conf"
 
+echo "== A2-3716: blank lines / consecutive LF expand to CRLF CRLF =="
+"$BIN" --expect blank-lines --conf "$ROOT/etc/inetd.conf"
+
 echo "== A2-3525: silent child backpressure >30 s simulated =="
 HOLD_START="$ROOT/build/inetd-hold-start"
 rm -f "$HOLD_START"

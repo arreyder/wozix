@@ -28,7 +28,7 @@
 
 struct pr_state {
     unsigned char in_cr;    /* wire side: last byte was CR (swallow its LF) */
-    unsigned char out_cr;   /* slave side: last byte was a line end */
+    unsigned char out_cr;   /* slave side: last byte was CR (swallow its LF) */
 };
 
 /* Wire -> PTY master. out must hold n bytes. Returns bytes produced.
@@ -58,8 +58,10 @@ static __attribute__((unused)) unsigned pr_to_master(struct pr_state *s, const u
 }
 
 /* PTY slave (maux text) -> 7-bit wire text. out must hold n bytes.
- * CR and LF both become '\n'; a CR LF pair is one line end; NULs
- * drop. High bits are masked, as getty_core/inetd untext always did. */
+ * CR and LF both become '\n'; a CR LF pair is one line end and
+ * consecutive LFs stay separate blank lines (only the LF after a CR is
+ * folded, matching getty_core/inetd untext); NULs drop. High bits are
+ * masked, as getty_core/inetd untext always did. */
 static __attribute__((unused)) unsigned pr_to_wire(struct pr_state *s, const unsigned char *in,
                            unsigned n, unsigned char *out)
 {
@@ -72,7 +74,7 @@ static __attribute__((unused)) unsigned pr_to_wire(struct pr_state *s, const uns
             s->out_cr = 0;
             continue;
         }
-        s->out_cr = (c == '\r' || c == '\n');
+        s->out_cr = (c == '\r');
         if (c == '\r' || c == '\n')
             out[m++] = '\n';
         else if (c)

@@ -201,6 +201,27 @@ static int cread_line(char *out, int cap)
 #define CHATTER_LINES 256              /* 16 KiB, far past the 512 B TX */
 #define TAIL_BYTES 32
 
+/* A2-3716: raw child output for --expect blank-lines.  Part 1 ends in
+ * LF and part 2 starts with LF so the fold state must also cross a read
+ * chunk boundary. */
+static const unsigned char blank_wire_1[] = {
+    'B','L','A','N','K','2','\n'
+};
+static const unsigned char blank_wire_2[] = {
+    '\n','B','L','A','N','K','3','\n','\n','\n',
+    'C','\r','\n','\n',
+    'D','\n','\r','\n',
+    'E','\n',0,'\n','T','A','I','L'
+};
+static const unsigned char blank_expect[] = {
+    'B','L','A','N','K','2','\r','\n','\r','\n',
+    'B','L','A','N','K','3','\r','\n','\r','\n','\r','\n',
+    'C','\r','\n','\r','\n',
+    'D','\r','\n','\r','\n',
+    'E','\r','\n','\r','\n',
+    'T','A','I','L'
+};
+
 static void child_eval(const char *line)
 {
     int i;
@@ -317,6 +338,26 @@ static void child_eval(const char *line)
             }
             cwrite(1, block, (int)sizeof block);
         }
+    } else if (strcmp(line, "blanks") == 0) {
+        /* A2-3716: raw child output with consecutive LFs / blank lines,
+         * split across two writes. */
+        size_t off;
+        for (off = 0; off < sizeof blank_wire_1;) {
+            ssize_t w = write(1, blank_wire_1 + off,
+                              sizeof blank_wire_1 - off);
+            if (w <= 0)
+                break;
+            off += (size_t)w;
+        }
+        nanosleep(&(struct timespec){ 0, 50000000L }, 0);
+        for (off = 0; off < sizeof blank_wire_2;) {
+            ssize_t w = write(1, blank_wire_2 + off,
+                              sizeof blank_wire_2 - off);
+            if (w <= 0)
+                break;
+            off += (size_t)w;
+        }
+        _exit(0);
     } else if (strncmp(line, "echo ", 5) == 0) {
         cwrite(1, line + 5, (int)strlen(line + 5));
         cwrite(1, "\n", 1);
@@ -1102,6 +1143,60 @@ static int run_drain_stall(const struct inetd_service *svc)
     return fails ? 1 : 0;
 }
 
+/* A2-3716: consecutive LF / blank-line regression through the real
+ * inetd.c inline telnet encoder.  Every LF expands to CRLF; only the LF
+ * of a CR LF pair folds away, matching main's untext(). */
+static int run_blank_lines(const struct inetd_service *svc)
+{
+    static const unsigned char head[] = {
+        0xff, 0xfb, 0x03, 0xff, 0xfb, 0x01, 'm', 's', 'h', '$', ' '
+    };
+    unsigned char rx[4096];
+    int fd, n = 0, i, exited;
+    pid_t pid = -1;
+    int exact;
+
+    if (bridge_fork(&fd, svc, &pid) < 0) {
+        perror("fork");
+        return 2;
+    }
+    if (write(fd, "blanks\r\n", 8) != 8)
+        return 2;
+    for (i = 0; i < 40 && n < (int)sizeof rx; ++i) {
+        struct pollfd p;
+        int r;
+        p.fd = fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        r = poll(&p, 1, 100);
+        if (r <= 0)
+            continue;
+        if (p.revents & (POLLIN | POLLHUP)) {
+            ssize_t got = read(fd, rx + n, sizeof rx - (size_t)n);
+            if (got <= 0)
+                break;
+            n += (int)got;
+            if (n == (int)(sizeof head + sizeof blank_expect))
+                break;
+        }
+    }
+    close(fd);
+    exited = wait_exit(pid, 3000);
+    if (!exited)
+        kill_hard(pid);
+    exact = n == (int)(sizeof head + sizeof blank_expect) &&
+            memcmp(rx, head, sizeof head) == 0 &&
+            memcmp(rx + sizeof head, blank_expect, sizeof blank_expect) == 0;
+    printf("MODE=blank-lines\n");
+    printf("RX_BYTES=%d\n", n);
+    printf("BRIDGE_EXITED=%d\n", exited);
+    if (!exact)
+        hexdump(rx, n);
+    check(exited, "bridge exited after blank-line child");
+    check(exact, "consecutive LFs and blank lines emit exact CRLF bytes");
+    return fails ? 1 : 0;
+}
+
 static long client_blast(int fd, long want)
 {
     char buf[4096];
@@ -1491,6 +1586,8 @@ int main(int argc, char **argv)
         return run_burst(&cfg.svc[idx]);
     if (strcmp(expect, "drain-stall") == 0)
         return run_drain_stall(&cfg.svc[idx]);
+    if (strcmp(expect, "blank-lines") == 0)
+        return run_blank_lines(&cfg.svc[idx]);
     if (strcmp(expect, "backpressure") == 0)
         return run_backpressure(&cfg.svc[idx]);
     if (strcmp(expect, "duplex") == 0)

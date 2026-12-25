@@ -138,6 +138,35 @@ int main(void)
     n = pr_to_wire(&pr, (const unsigned char *)"\x00\xc1", 2, out);
     check(n == 1 && out[0] == 'A', "wire: NUL dropped");
 
+    /* A2-3716: only CR arms the LF swallow; consecutive LFs are blank
+     * lines, not one folded line (byte-identical to main untext()). */
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"\n\n", 2, out);
+    check(n == 2 && memcmp(out, "\n\n", 2) == 0,
+          "wire: consecutive LFs stay two blank lines");
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"\n\n\n", 3, out);
+    check(n == 3 && memcmp(out, "\n\n\n", 3) == 0,
+          "wire: three LFs stay three lines");
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"\r\n\n", 3, out);
+    check(n == 2 && memcmp(out, "\n\n", 2) == 0,
+          "wire: CRLF then LF is CRLF plus blank line");
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"\n\r\n", 3, out);
+    check(n == 2 && memcmp(out, "\n\n", 2) == 0,
+          "wire: LF then CRLF is two lines");
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"\n", 1, out);
+    check(n == 1 && out[0] == '\n', "split blank: first LF");
+    n = pr_to_wire(&pr, (const unsigned char *)"\n", 1, out);
+    check(n == 1 && out[0] == '\n', "split blank: second LF preserved");
+    memset(&pr, 0, sizeof pr);
+    n = pr_to_wire(&pr, (const unsigned char *)"\r", 1, out);
+    check(n == 1 && out[0] == '\n', "split CRLF: CR");
+    n = pr_to_wire(&pr, (const unsigned char *)"\n\n", 2, out);
+    check(n == 1 && out[0] == '\n', "split CRLF: only paired LF swallowed");
+
     printf("pty_relay_host_test: %s (%d checks)\n", bad ? "FAIL" : "PASS", checks);
     return bad != 0;
 }

@@ -505,8 +505,8 @@ static int ev_child_read(struct ev_session *s)
      * buffer is full (or cannot take a worst-case telnet expansion) or
      * the PTY is no longer ready.  The caller writes the full buffer
      * once, so a large output burst is one net_write per SK_CAP.
-     * A2-3623: output pr_to_wire() drops (NULs) never fills TX, so the
-     * reads are also counted; the rest waits for the next round. */
+     * A2-3623: output drops (NULs) never fills TX, so the reads are
+     * also counted; the rest waits for the next round. */
     for (reads = 0; reads < INETD_ROUND_READS; ++reads) {
         unsigned free_tx = INETD_TX_CAP - s->tx_len;
         unsigned chunk = INETD_ROUND_CHILD_CAP;
@@ -538,9 +538,11 @@ static int ev_child_read(struct ev_session *s)
                 return -1;
         } else {
             /* A2-3710: untext and telnet-escape straight into the TX
-             * buffer in one pass.  pr_to_wire() masks to 7 bits, so
-             * TD_IAC cannot occur in child output; every line end is the
-             * two-byte CR LF expansion.  chunk <= free_tx/2 bounds the
+             * buffer in one pass.  The child text is masked to 7 bits,
+             * so TD_IAC cannot occur in child output; every line end is
+             * the two-byte CR LF expansion.  A2-3716: only CR arms the
+             * LF swallow (main untext()'s contract), so consecutive LFs
+             * remain blank lines.  chunk <= free_tx/2 bounds the
              * worst-case expansion, and the queued tail is compacted
              * once here when its offset would push the append past the
              * buffer end (A2-3623 kept the per-chunk reads). */
@@ -558,7 +560,7 @@ static int ev_child_read(struct ev_session *s)
                     s->pr.out_cr = 0;
                     continue;
                 }
-                s->pr.out_cr = (unsigned char)(c == '\r' || c == '\n');
+                s->pr.out_cr = (unsigned char)(c == '\r');
                 if (c == '\r' || c == '\n') {
                     *dst++ = '\r';
                     *dst++ = '\n';
