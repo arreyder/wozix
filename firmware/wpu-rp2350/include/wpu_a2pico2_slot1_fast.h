@@ -191,6 +191,13 @@ typedef struct {
     uint8_t work_out[WPU_S1F_MAX_OUTPUT];
     uint16_t work_out_len;
     uint32_t work_result;
+    /* A2-3688 (FW-STREAM-01): Core-0 worker error channel. Written
+     * before the result_gen release-store, read by Core-1 poll
+     * after the matching acquire-load. Nonzero (a WPU_S1F_ERR_*
+     * code) makes poll publish ERR|code instead of DONE, so a
+     * stream job whose Core-0 context was lost can never present
+     * as a clean empty completion. */
+    volatile uint32_t work_err;
 
     /* Core-0 private worker state. */
     uint8_t w_active;

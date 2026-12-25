@@ -278,13 +278,20 @@ static void s1f_worker_release(wpu_a2pico2_slot1_fast_t *f)
     uint8_t bank = f->w_bank;
     uint32_t gen = f->w_gen;
 
-    /* A stream job that ends aborted/stale must not leave a
-     * half-absorbed context the guest could resurrect; the
-     * reset_gen tag already invalidates it, this is belt-and-braces
-     * for the worker's own view. FINAL-stream jobs clear their
-     * context in finalize before reaching here. */
-    if (s1f_is_stream_op(f->w_op) && s1f_worker_stale(f, gen))
-        s1f_stream_invalidate(f);
+    /* A2-3688 (FW-STREAM-01): release must NOT invalidate stream
+     * contexts. This release can run after Core-1 already
+     * published DONE for this generation and accepted the next
+     * job (result_gen is stored before release; poll + a guest
+     * START + s1f_begin's generation bump can all interleave in
+     * that window on the second core). Gen-staleness here then
+     * means "a newer job has begun", not "aborted" — clearing
+     * contexts would destroy the newer job's stream state and
+     * turn its UPDATE/FINAL into a lost chunk. The single
+     * invalidation channel for stream contexts is reset_gen,
+     * bumped only when an abort is applied (CTRL.RESET /
+     * GPIO_RESET), which Core 1 applies before any new START is
+     * accepted. A half-absorbed aborted context is therefore
+     * already tag-invalid at the next pickup validation. */
     f->w_active = 0;
     f->worker_seen_gen = gen;
     __atomic_store_n(&f->bank_done_gen[bank], gen, __ATOMIC_RELEASE);
@@ -307,17 +314,25 @@ static void s1f_worker_ack_stale(wpu_a2pico2_slot1_fast_t *f, uint32_t gen)
 
 static void s1f_worker_finalize(wpu_a2pico2_slot1_fast_t *f)
 {
+    f->work_err = 0;
     if (f->w_stream_bad ||
         f->w_op == WPU_S1F_OP_SHA256_INIT ||
         f->w_op == WPU_S1F_OP_SHA256_UPDATE ||
         f->w_op == WPU_S1F_OP_CRC32_INIT ||
         f->w_op == WPU_S1F_OP_CRC32_UPDATE) {
-        /* A2-3684: INIT/UPDATE publish DONE with OUT_LEN=0 (the
-         * Core-1 shadow check already refused invalid UPDATEs;
-         * w_stream_bad is the worker backstop and publishes the
-         * same empty completion rather than a digest). */
-        if (f->w_stream_bad)
+        /* A2-3684: INIT/UPDATE publish DONE with OUT_LEN=0.
+         * A2-3688 (FW-STREAM-01): a w_stream_bad job (Core-0
+         * context lost under a live Core-1 shadow) must never
+         * present as that clean empty completion: it publishes
+         * ERR_NO_STREAM via work_err instead, and poll clears
+         * the shadow so Core-0/Core-1 agree the stream is dead.
+         * Invalidating here is race-free: while this job is
+         * computing, no newer begin can run (START gated on
+         * !computing), so no newer job depends on the context. */
+        if (f->w_stream_bad) {
             s1f_stream_invalidate(f);
+            f->work_err = WPU_S1F_ERR_NO_STREAM;
+        }
         f->work_out_len = 0;
         f->work_result = 0;
     } else if (f->w_op == WPU_S1F_OP_SHA256_FINAL) {
@@ -535,6 +550,23 @@ void wpu_a2pico2_slot1_fast_poll(wpu_a2pico2_slot1_fast_t *f)
         return;
     if (s1f_abort_requested(f) || s1f_gen_load(f) != gen)
         return; /* aborted between result arrival and publication */
+    if (f->work_err != 0u) {
+        /* A2-3688 (FW-STREAM-01): the worker lost the stream
+         * context under a live shadow. Publish the error (never
+         * a clean DONE), clear the shadow so later UPDATE/FINAL
+         * also fail ERR_NO_STREAM at begin instead of reaching
+         * the worker again. */
+        uint32_t code = f->work_err;
+        f->stream_op = 0;
+        f->out_len = 0;
+        f->out_pos = 0;
+        f->result = 0;
+        __sync_synchronize();
+        f->computing = 0;
+        f->status = (uint8_t)(WPU_S1F_STATUS_ERR |
+                              (code & WPU_S1F_STATUS_CODE_MASK));
+        return;
+    }
     len = f->work_out_len;
     if (len > WPU_S1F_MAX_OUTPUT)
         len = WPU_S1F_MAX_OUTPUT;

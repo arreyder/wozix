@@ -858,6 +858,153 @@ static void test_streaming_oneshot_interleave(void)
                        0xFFFFFFFFu));
 }
 
+/* --- A2-3688 FW-STREAM-01: START while BUSY + fail-closed bad path --- */
+
+static void drive_until_done(wpu_a2pico2_slot1_fast_t *f)
+{
+    unsigned guard = 0;
+    uint8_t st = 0;
+    while (guard++ < 100000u) {
+        (void)wpu_a2pico2_slot1_fast_worker_step(f, 64u);
+        wpu_a2pico2_slot1_fast_poll(f);
+        st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+        if ((st & (WPU_S1F_STATUS_DONE | WPU_S1F_STATUS_ERR)) != 0)
+            break;
+    }
+    CHECK(guard < 100000u);
+}
+
+/* Stage bytes and START without driving (for BUSY-window pokes). */
+static void guest_stage_start(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
+                              const uint8_t *chunk, uint16_t len)
+{
+    uint16_t i;
+    for (i = 0; i < len; i++)
+        wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_FIFO, chunk[i]);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_OP, op);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENLO, (uint8_t)len);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENHI, (uint8_t)(len >> 8));
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+}
+
+static void test_stream_start_while_busy(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[256];
+    static uint8_t out[32];
+    uint8_t expect_a[32], expect_full[32], expect_32[32];
+    uint16_t out_len = 0;
+    unsigned i;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 13u + 5u);
+    CHECK(uov_digest(payload, 32, expect_32, 32) == 0);
+    CHECK(uov_digest(payload, sizeof payload, expect_full, 32) == 0);
+    CHECK(uov_digest(payload, 128, expect_a, 32) == 0);
+
+    /* (1) Before pickup: INIT(32) STARTed, then UPDATE/FINAL/one-shot
+     * START attempts while BUSY must be ignored (fast_write gates
+     * START on !computing): no chunk absorbed, no ERR, no DONE. The
+     * INIT then finalizes to sha256(first 32 B) exactly. */
+    guest_stage_start(&f, WPU_S1F_OP_SHA256_INIT, payload, 32);
+    CHECK(wpu_a2pico2_slot1_fast_busy(&f));
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) ==
+          WPU_S1F_STATUS_BUSY);
+    guest_stage_start(&f, WPU_S1F_OP_SHA256_UPDATE, payload + 32, 64);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) ==
+          WPU_S1F_STATUS_BUSY);
+    guest_stage_start(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0);
+    guest_stage_start(&f, WPU_S1F_OP_SHA256, payload, 64);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) ==
+          WPU_S1F_STATUS_BUSY);
+    drive_until_done(&f);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+           WPU_S1F_STATUS_DONE) != 0);
+    stream_job(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0, out, &out_len);
+    CHECK(out_len == 32u && memcmp(out, expect_32, 32) == 0);
+
+    /* (2) Mid-absorb (budget-16 steps): START attempts while the INIT
+     * is partially absorbed are ignored; the stream then completes
+     * exactly over all 256 bytes. */
+    guest_stage_start(&f, WPU_S1F_OP_SHA256_INIT, payload, 128);
+    CHECK(wpu_a2pico2_slot1_fast_worker_step(&f, 16u) != 0);
+    CHECK(wpu_a2pico2_slot1_fast_busy(&f));
+    guest_stage_start(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0);
+    guest_stage_start(&f, WPU_S1F_OP_CRC32, payload, 32);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) ==
+          WPU_S1F_STATUS_BUSY);
+    drive_until_done(&f);
+    stream_job(&f, WPU_S1F_OP_SHA256_UPDATE, payload + 128, 128, out, &out_len);
+    CHECK(out_len == 0u);
+    stream_job(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0, out, &out_len);
+    CHECK(out_len == 32u && memcmp(out, expect_full, 32) == 0);
+
+    /* (3) One-shot START while a stream UPDATE is mid-absorb: ignored;
+     * stream completes exact, one-shot works immediately after. */
+    stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, 128, out, &out_len);
+    guest_stage_start(&f, WPU_S1F_OP_SHA256_UPDATE, payload + 128, 128);
+    CHECK(wpu_a2pico2_slot1_fast_worker_step(&f, 16u) != 0);
+    guest_stage_start(&f, WPU_S1F_OP_CRC32, payload, 64);
+    guest_stage_start(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) ==
+          WPU_S1F_STATUS_BUSY);
+    drive_until_done(&f);
+    stream_job(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0, out, &out_len);
+    CHECK(out_len == 32u && memcmp(out, expect_full, 32) == 0);
+    guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
+              out, &out_len);
+    CHECK(out_len == 32u && memcmp(out, expect_full, 32) == 0);
+    (void)expect_a;
+}
+
+static void test_stream_bad_publishes_err(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[128];
+    static uint8_t out[32];
+    uint8_t expect[32];
+    uint16_t out_len = 0;
+    unsigned i;
+    uint8_t st;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 19u + 2u);
+    CHECK(uov_digest(payload, sizeof payload, expect, 32) == 0);
+
+    /* White-box: Core-0 SHA context lost under a live Core-1 shadow
+     * (the FW-STREAM-01 lost-chunk shape). The UPDATE must publish
+     * ERR_NO_STREAM — never a clean DONE with OUT_LEN=0 — and poll
+     * must clear the shadow so the following FINAL also fails at
+     * begin instead of reaching the worker. */
+    stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, 32, out, &out_len);
+    f.s_sha_active = 0; /* simulate lost Core-0 context */
+    guest_stage_start(&f, WPU_S1F_OP_SHA256_UPDATE, payload + 32, 32);
+    CHECK(wpu_a2pico2_slot1_fast_busy(&f)); /* shadow accepted it */
+    drive_until_done(&f);
+    st = wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS);
+    CHECK(st == (WPU_S1F_STATUS_ERR | WPU_S1F_ERR_NO_STREAM));
+    CHECK((st & WPU_S1F_STATUS_DONE) == 0);
+    CHECK(f.out_len == 0 && f.result == 0);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0, 0,
+                      WPU_S1F_ERR_NO_STREAM);
+    /* Recovery: a fresh stream is exact. */
+    stream_sha(&f, payload, sizeof payload, out, &out_len);
+    CHECK(out_len == 32u && memcmp(out, expect, 32) == 0);
+
+    /* CRC FINAL with lost context: ERR_NO_STREAM, not DONE/empty. */
+    stream_job(&f, WPU_S1F_OP_CRC32_INIT, payload, 16, out, &out_len);
+    f.s_crc_active = 0;
+    guest_stage_start(&f, WPU_S1F_OP_CRC32_FINAL, payload, 0);
+    drive_until_done(&f);
+    st = wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS);
+    CHECK(st == (WPU_S1F_STATUS_ERR | WPU_S1F_ERR_NO_STREAM));
+    CHECK((st & WPU_S1F_STATUS_DONE) == 0);
+    stream_expect_err(&f, WPU_S1F_OP_CRC32_UPDATE, payload, 2, 2,
+                      WPU_S1F_ERR_NO_STREAM);
+}
+
 int main(void)
 {
     test_descriptors();
@@ -874,6 +1021,8 @@ int main(void)
     test_streaming_errors();
     test_streaming_reset_abort();
     test_streaming_oneshot_interleave();
+    test_stream_start_while_busy();
+    test_stream_bad_publishes_err();
     printf("test_wpu_a2pico2_slot1_fast: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
