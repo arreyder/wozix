@@ -7,7 +7,7 @@ Add NETOP_LISTEN_Q/ACCEPT_NOARM/ARM/DISARM/QUOTA to SYS_NET. A quota-aware liste
 ---
  Makefile              |   1 +
  inc/sc.proc.equ       |   5 +
- src/kernel/ksockctl.s | 279 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/ksockctl.s | 260 ++++++++++++++++++++++++++++++++++++++++++
  src/kernel/lseg2.s    |   2 +-
  src/test/playtest.s   |   1 +
  5 files changed, 287 insertions(+), 1 deletion(-)
@@ -46,7 +46,7 @@ new file mode 100644
 index 0000000..68d656a
 --- /dev/null
 +++ b/src/kernel/ksockctl.s
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,260 @@
 +*---------------------------------------------------------------
 +* ksockctl.s -- A2-3525: quota-aware socket/listener syscalls.
 +*
@@ -225,10 +225,8 @@ index 0000000..68d656a
 +            rts
 +
 +* NETOP_DISARM: close the physical listener socket, keep OFT/dir.
-+* A claimed listener also gains the deaf bit ($04) so STAT stays deaf.
 +:do_disarm  jsr   :lent
 +            bcs   :dout
-+            stx   SK_SLOT
 +            lda   OFT_PIPE,x
 +            tax
 +            lda   #3
@@ -236,12 +234,7 @@ index 0000000..68d656a
 +            lda   #0
 +            jsr   SK_DRV
 +            bcs   :dout
-+            ldx   SK_SLOT
-+            lda   OFT_REFNUM,x
-+            bpl   :dodeaf
-+            ora   #$04
-+            sta   OFT_REFNUM,x
-+:dodeaf     lda   #0
++            lda   #0
 +:dout       rts
 +
 +* NETOP_ACCEPT_NOARM: mode 4 accepts without re-arm; clear claim byte
@@ -258,19 +251,7 @@ index 0000000..68d656a
 +            tax
 +            stz   OFT_REFNUM,x
 +            pla
-+            sta   P_TMP
-+            lda   PRC_PARM+1
-+            sta   P_FD
-+            lda   K_CURPID
-+            sta   P_PID
-+            jsr   PRC_GET_FDOBJ
-+            beq   :ndeaf
-+            tax
-+            lda   OFT_REFNUM,x        ; accepted: listener is deaf till ARM
-+            bpl   :ndeaf
-+            ora   #$04
-+            sta   OFT_REFNUM,x
-+:ndeaf      lda   P_TMP
++            pla
 +            clc
 +:nout       rts
 +
