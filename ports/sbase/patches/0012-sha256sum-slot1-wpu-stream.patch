@@ -19,25 +19,12 @@ for the hardware route (the existing trace names the fallback).
 ---
 --- a/sha256sum.c
 +++ b/sha256sum.c
-@@ -14,6 +14,7 @@
- #include <kstat.h>
- #include <maux.h>
- #include <offload.h>
+@@ -16,0 +17 @@
 +#include <wpu_slot1_stream.h>
- 
- #include "crypt.h"
- #include "sha256.h"
-@@ -67,12 +68,57 @@
- 
- /* cryptsum, plus the card offer for inputs that fit one HASH frame. */
- static int
+@@ -70 +71 @@
 -sha256sum_fd(int fd, const char *f, uint8_t *md, size_t sz)
 +sha256sum_fd(int fd, const char *f, uint8_t *md, size_t sz, int can_stream)
- {
- 	size_t got = 0;
- 	ssize_t n = 0;
- 	const char *why;
- 
+@@ -75,0 +77,45 @@
 +	/* A2-3696 (A2-3687 RFC section 10): Slot-1 WPU streaming first --
 +	 * arbitrary file length in 512 B blocks through the SDK stream
 +	 * context (fd-held lease; contention/timeout/ERR_NO_STREAM fail
@@ -83,26 +70,11 @@ for the hardware route (the existing trace names the fallback).
 +		}
 +	}
 +
- 	(void)sz;
- 	while (got < SHA_CAP &&
- 	       (n = read(fd, SHA_DATA + got, SHA_CAP - got)) > 0)
-@@ -109,7 +155,8 @@
- 	int fd, ret = 0;
- 
- 	if (argc == 0) {
+@@ -112 +158,2 @@
 -		if (sha256sum_fd(0, "<stdin>", md, sz))
 +		if (sha256sum_fd(0, "<stdin>", md, sz,
 +		    maux_fdstat(0) == MAUX_FDSTAT_FILE))
- 			ret = 1;
- 		else
- 			mdprint(md, "<stdin>", sz);
-@@ -123,7 +170,8 @@
- 				ret = 1;
- 				continue;
- 			}
+@@ -126 +173,2 @@
 -			if (sha256sum_fd(fd, *argv, md, sz))
 +			if (sha256sum_fd(fd, *argv, md, sz,
 +			    maux_fdstat(fd) == MAUX_FDSTAT_FILE))
- 				ret = 1;
- 			else
- 				mdprint(md, *argv, sz);

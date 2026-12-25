@@ -12,7 +12,9 @@
  * routes, WOZIX_NO_OFFLOAD=1, two-process CONTENTION fallback, SIGKILL
  * dead-owner lease reclaim + CTRL.RESET, serialized reclaim vs a rival
  * stream process (LEASE-01 regression), empty-lease recovery, reclaim-lock
- * busy fallback, non-EEXIST open failure vs contention, bounded poll
+ * busy fallback, non-EEXIST open failure vs contention, orphan reclaim-lock
+ * recovery (LOCK-01), stale-self lease reclaim (LEASE-06), unreadable lease
+ * contention, creator/reclaimer empty-lease races (LEASE-05), bounded poll
  * timeout (RESET + lease release + SW restart), ERR_NO_STREAM recovery,
  * and WOZIX_OFFLOAD_TRACE=1 parsing. */
 #define _POSIX_C_SOURCE 200809L
@@ -22,6 +24,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 /* sdk sys/wait.h shadows the host one; declare waitpid directly and
  * decode the status word by hand (Linux WIFSIGNALED/WTERMSIG). */
 extern pid_t waitpid(pid_t pid, int *status, int options);
@@ -656,19 +659,20 @@ static void test_stale_empty_lock_paths(void)
     check(memcmp(md, expect, 32) == 0, "empty lease digest");
     check(hook_calls == 0, "empty lease never probes pid");
 
-    /* reclaim lock busy: no unlink, no reset, CONTENTION -> caller SW */
+    /* reclaim lock owned by a live pid: no unlink, no reset, CONTENTION */
     unlink(lease_path);
     check(write_lease_file(lease_path, "42\n") == 0, "rlock lease write");
     snprintf(rpath, sizeof rpath, "%s.rlk", lease_path);
     unlink(rpath);
-    check(write_lease_file(rpath, "") == 0, "rlock create");
-    hook_pid = 42;
-    hook_live = 0;
+    check(write_lease_file(rpath, "43\n") == 0, "rlock create");
+    hook_pid = 43;
+    hook_live = 1;
     hook_calls = 0;
     resets_before = reset_count;
     check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_CONTENTION,
-          "reclaim lock busy -> CONTENTION");
-    check(!ctx.on_device && hook_calls == 0, "busy reclaim lock skips liveness");
+          "live reclaim lock -> CONTENTION");
+    check(!ctx.on_device && hook_calls == 1,
+          "live reclaim lock probes lock owner liveness");
     check(reset_count == resets_before, "busy reclaim lock no RESET");
     {
         char buf[16];
@@ -680,6 +684,7 @@ static void test_stale_empty_lock_paths(void)
               "busy reclaim lock leaves stale lease intact");
     }
     unlink(rpath);
+    hook_pid = 42;
     hook_live = 0;
     hook_calls = 0;
     check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "reclaim after rlock free");
@@ -704,6 +709,271 @@ static void test_stale_empty_lock_paths(void)
     unlink(rpath);
 }
 
+/* LOCK-01: an orphaned reclaim lock (.rlk) whose owner pid is dead (or
+ * whose file was left empty between create and pid write) must be broken
+ * so a stale lease can still be reclaimed. */
+static void test_orphan_reclaim_lock(void)
+{
+    wpu_s1_sha256_ctx ctx;
+    uint8_t md[32], expect[32];
+    unsigned resets_before;
+    char rpath[160];
+
+    snprintf(rpath, sizeof rpath, "%s.rlk", lease_path);
+    wpu_sha256_sw(pattern, 2048, expect);
+    unlink(lease_path);
+    unlink(rpath);
+    check(write_lease_file(lease_path, "42\n") == 0, "orphan lease write");
+    check(write_lease_file(rpath, "43\n") == 0, "orphan rlock write");
+    wpu_s1_stream_set_pid_live(simple_live_hook);
+    hook_pid = 99;             /* no matching pid: all owners dead */
+    hook_live = 0;
+    hook_calls = 0;
+    resets_before = reset_count;
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "orphan rlock broken");
+    check(ctx.on_device && lease_pid_is_self(), "orphan rlock lease ours");
+    check(reset_count > resets_before, "orphan rlock RESET");
+    check(access(rpath, F_OK) != 0, "orphan rlock removed");
+    check(wpu_s1_sha256_update(&ctx, pattern, 2048) == 0, "orphan upd");
+    check(wpu_s1_sha256_finish(&ctx, md) == 0, "orphan finish");
+    check(memcmp(md, expect, 32) == 0, "orphan digest");
+    check(access(lease_path, F_OK) != 0, "orphan lease released");
+
+    /* empty orphan .rlk (owner killed between create and pid write) */
+    unlink(lease_path);
+    unlink(rpath);
+    check(write_lease_file(lease_path, "42\n") == 0, "empty rlock lease");
+    check(write_lease_file(rpath, "") == 0, "empty rlock write");
+    resets_before = reset_count;
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "empty rlock broken");
+    check(ctx.on_device && reset_count > resets_before,
+          "empty rlock reclaimed with RESET");
+    wpu_s1_sha256_abort(&ctx);
+    check(access(lease_path, F_OK) != 0 && access(rpath, F_OK) != 0,
+          "empty rlock cleanup");
+    wpu_s1_stream_set_pid_live(NULL);
+    unlink(lease_path);
+    unlink(rpath);
+}
+
+/* LEASE-06: a stale lease recording our own pid (pid slots are reused on
+ * Wozix) is stale because the in-process gate proves we do not hold it. */
+static void test_self_pid_lease_reclaim(void)
+{
+    wpu_s1_sha256_ctx ctx;
+    uint8_t md[32], expect[32];
+    char buf[32];
+    unsigned resets_before;
+
+    snprintf(buf, sizeof buf, "%d\n", (int)getpid());
+    unlink(lease_path);
+    check(write_lease_file(lease_path, buf) == 0, "self lease write");
+    wpu_sha256_sw(pattern, 2048, expect);
+    resets_before = reset_count;
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "self lease reclaimed");
+    check(ctx.on_device && lease_pid_is_self(), "self lease ours");
+    check(reset_count > resets_before, "self lease RESET");
+    check(wpu_s1_sha256_update(&ctx, pattern, 2048) == 0, "self lease upd");
+    check(wpu_s1_sha256_finish(&ctx, md) == 0, "self lease finish");
+    check(memcmp(md, expect, 32) == 0, "self lease digest");
+    check(access(lease_path, F_OK) != 0, "self lease released");
+}
+
+/* LEASE-05: open/read failure on an existing lease must be CONTENTION,
+ * never stale: a directory at the lease path makes read() fail. */
+static void test_unreadable_lease_contention(void)
+{
+    wpu_s1_sha256_ctx ctx;
+    char rpath[160];
+    unsigned resets_before;
+
+    snprintf(rpath, sizeof rpath, "%s.rlk", lease_path);
+    unlink(lease_path);
+    unlink(rpath);
+    check(mkdir(lease_path, 0755) == 0, "unreadable lease dir");
+    wpu_s1_stream_set_pid_live(simple_live_hook);
+    hook_pid = 42;
+    hook_live = 1;
+    hook_calls = 0;
+    resets_before = reset_count;
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_CONTENTION,
+          "unreadable lease -> CONTENTION");
+    check(!ctx.on_device && ctx.lease_fd == -1,
+          "unreadable lease leaves SW ctx");
+    check(hook_calls == 0, "unreadable lease never probes liveness");
+    check(reset_count == resets_before, "unreadable lease no RESET");
+    check(rmdir(lease_path) == 0, "unreadable lease dir removed");
+    check(access(rpath, F_OK) != 0, "unreadable lease lock released");
+    wpu_s1_stream_set_pid_live(NULL);
+}
+
+/* LEASE-05 regression 1: pause a creator after its O_EXCL lease create
+ * but before its pid write.  The reclaimer must see the live creator-owned
+ * reclaim lock (liveness hook called), get CONTENTION, and leave the empty
+ * lease untouched; the creator then writes/readbacks and streams.  Old code
+ * had no lock across create, so the reclaimer took .rlk, saw the empty
+ * lease as stale, unlinked the creator's live lease and started itself. */
+static int cr_ready[2], cr_go[2], cr_resp[2];
+static int cr_paused_pid;
+static int cr_pause_phase = WPU_S1_HOOK_AFTER_LEASE_CREATE;
+static int cr_live_calls;
+static int cr_live_hook(int pid)
+{
+    if (pid == cr_paused_pid) {
+        cr_live_calls++;
+        return 1;
+    }
+    return 0;
+}
+static void cr_pause_hook(int phase)
+{
+    char b;
+    if (phase != cr_pause_phase || (int)getpid() != cr_paused_pid)
+        return;
+    if (write(cr_ready[1], "P", 1) != 1)
+        _exit(7);
+    if (read(cr_go[0], &b, 1) != 1)
+        _exit(8);
+}
+static void test_creator_reclaimer_race(void)
+{
+    pid_t child;
+    int status;
+    char b, out = 'E';
+    wpu_s1_sha256_ctx pctx;
+    uint8_t expect[32];
+    unsigned resets_before;
+
+    wpu_sha256_sw(pattern, 2048, expect);
+    check(pipe(cr_ready) == 0 && pipe(cr_go) == 0 && pipe(cr_resp) == 0,
+          "cr pipes");
+    unlink(lease_path);
+    {
+        char rpath[160];
+        snprintf(rpath, sizeof rpath, "%s.rlk", lease_path);
+        unlink(rpath);
+    }
+    cr_live_calls = 0;
+    child = fork();
+    check(child >= 0, "cr fork");
+    if (child == 0) {
+        wpu_s1_sha256_ctx cctx;
+        uint8_t cmd[32];
+        cr_paused_pid = (int)getpid();
+        cr_pause_phase = WPU_S1_HOOK_AFTER_LEASE_CREATE;
+        wpu_s1_stream_set_test_hook(cr_pause_hook);
+        close(cr_ready[0]);
+        close(cr_go[1]);
+        close(cr_resp[0]);
+        if (wpu_s1_sha256_init(&cctx) == WPU_OFFLOAD_OK &&
+            wpu_s1_sha256_update(&cctx, pattern, 2048) == 0 &&
+            wpu_s1_sha256_finish(&cctx, cmd) == 0 &&
+            memcmp(cmd, expect, 32) == 0)
+            out = 'A';
+        (void)!write(cr_resp[1], &out, 1);
+        _exit(out == 'A' ? 0 : 9);
+    }
+    close(cr_ready[1]);
+    close(cr_go[0]);
+    close(cr_resp[1]);
+    cr_paused_pid = (int)child;
+    check(read(cr_ready[0], &b, 1) == 1, "cr creator paused after create");
+    check(access(lease_path, F_OK) == 0, "cr empty lease exists while paused");
+    wpu_s1_stream_set_pid_live(cr_live_hook);
+    resets_before = reset_count;
+    check(wpu_s1_sha256_init(&pctx) == WPU_OFFLOAD_CONTENTION,
+          "cr reclaimer CONTENTION on live lock");
+    check(!pctx.on_device && pctx.lease_fd == -1,
+          "cr reclaimer stays software");
+    check(cr_live_calls >= 1, "cr reclaimer probes lock owner liveness");
+    check(reset_count == resets_before, "cr reclaimer no RESET");
+    check(access(lease_path, F_OK) == 0, "cr lease not unlinked by reclaimer");
+    check(write(cr_go[1], "G", 1) == 1, "cr release creator");
+    close(cr_go[1]);
+    close(cr_ready[0]);
+    check(read(cr_resp[0], &out, 1) == 1, "cr creator result");
+    close(cr_resp[0]);
+    check(waitpid(child, &status, 0) == child, "cr reap creator");
+    check((status & 0x7F) == 0 && ((status >> 8) & 0xFF) == 0,
+          "cr creator exit 0");
+    check(out == 'A', "cr creator streamed exact digest");
+    check(access(lease_path, F_OK) != 0, "cr lease released at finish");
+    wpu_s1_stream_set_pid_live(NULL);
+    wpu_s1_stream_set_test_hook(NULL);
+    unlink(lease_path);
+}
+
+/* LEASE-05 regression 2: pause a reclaimer after it reads a pre-existing
+ * empty lease.  It holds the reclaim lock; a rival creator must see the
+ * live lock owner through the liveness hook and get CONTENTION without
+ * unlinking the lease.  The reclaimer then reclaims it with CTRL.RESET. */
+static void test_reclaimer_empty_read_race(void)
+{
+    pid_t child;
+    int status;
+    char b, out = 'E';
+    wpu_s1_sha256_ctx cctx;
+    unsigned resets_before;
+
+    check(pipe(cr_ready) == 0 && pipe(cr_go) == 0 && pipe(cr_resp) == 0,
+          "er pipes");
+    unlink(lease_path);
+    {
+        char rpath[160];
+        snprintf(rpath, sizeof rpath, "%s.rlk", lease_path);
+        unlink(rpath);
+    }
+    check(write_lease_file(lease_path, "") == 0, "er empty lease");
+    cr_live_calls = 0;
+    child = fork();
+    check(child >= 0, "er fork");
+    if (child == 0) {
+        wpu_s1_sha256_ctx ctx;
+        uint8_t md[32], expect[32];
+        wpu_sha256_sw(pattern, 2048, expect);
+        cr_paused_pid = (int)getpid();
+        cr_pause_phase = WPU_S1_HOOK_AFTER_LEASE_READ;
+        wpu_s1_stream_set_test_hook(cr_pause_hook);
+        close(cr_ready[0]);
+        close(cr_go[1]);
+        close(cr_resp[0]);
+        if (wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK &&
+            wpu_s1_sha256_update(&ctx, pattern, 2048) == 0 &&
+            wpu_s1_sha256_finish(&ctx, md) == 0 &&
+            memcmp(md, expect, 32) == 0)
+            out = 'A';
+        (void)!write(cr_resp[1], &out, 1);
+        _exit(out == 'A' ? 0 : 9);
+    }
+    close(cr_ready[1]);
+    close(cr_go[0]);
+    close(cr_resp[1]);
+    cr_paused_pid = (int)child;
+    check(read(cr_ready[0], &b, 1) == 1, "er reclaimer paused after read");
+    check(access(lease_path, F_OK) == 0, "er empty lease still present");
+    wpu_s1_stream_set_pid_live(cr_live_hook);
+    resets_before = reset_count;
+    check(wpu_s1_sha256_init(&cctx) == WPU_OFFLOAD_CONTENTION,
+          "er creator CONTENTION on live lock");
+    check(!cctx.on_device && cctx.lease_fd == -1, "er creator software");
+    check(cr_live_calls >= 1, "er creator probes lock owner liveness");
+    check(reset_count == resets_before, "er creator no RESET");
+    check(access(lease_path, F_OK) == 0, "er lease not unlinked by creator");
+    check(write(cr_go[1], "G", 1) == 1, "er release reclaimer");
+    close(cr_go[1]);
+    close(cr_ready[0]);
+    check(read(cr_resp[0], &out, 1) == 1, "er reclaimer result");
+    close(cr_resp[0]);
+    check(waitpid(child, &status, 0) == child, "er reap reclaimer");
+    check((status & 0x7F) == 0 && ((status >> 8) & 0xFF) == 0,
+          "er reclaimer exit 0");
+    check(out == 'A', "er reclaimer streamed exact digest");
+    check(access(lease_path, F_OK) != 0, "er lease released at finish");
+    wpu_s1_stream_set_pid_live(NULL);
+    wpu_s1_stream_set_test_hook(NULL);
+    unlink(lease_path);
+}
+
 /* LEASE-01 regression: A (parent) reads dead pid P; before A unlinks, a
  * rival stream process B tries to acquire. With the reclaim lock B must
  * see CONTENTION (old code: B unlinked/recreated/started, then A deleted B's
@@ -711,11 +981,14 @@ static void test_stale_empty_lock_paths(void)
  * test to run B deterministically. */
 static int race_req[2], race_resp[2], race_done[2];
 static int race_is_child, race_hook_calls, race_child_result;
+static int race_parent_pid;
 static const int race_dead_pid = 42;
 static int race_live_hook(int pid)
 {
     char b = 'R';
-    if (race_is_child || pid != race_dead_pid)
+    if (race_is_child)
+        return pid == race_parent_pid ? 1 : 0;
+    if (pid != race_dead_pid)
         return 0;
     if (race_hook_calls++ == 0) {
         if (write(race_req[1], &b, 1) != 1)
@@ -742,6 +1015,7 @@ static void test_reclaim_rival_race(void)
     check(write_lease_file(lease_path, "42\n") == 0, "race stale lease");
     race_hook_calls = 0;
     race_child_result = 0;
+    race_parent_pid = (int)getpid();
     child = fork();
     check(child >= 0, "race fork");
     if (child == 0) {
@@ -805,6 +1079,11 @@ int main(void)
     test_read_error_abort();
     test_contention_and_sigkill();
     test_stale_empty_lock_paths();
+    test_orphan_reclaim_lock();
+    test_self_pid_lease_reclaim();
+    test_unreadable_lease_contention();
+    test_creator_reclaimer_race();
+    test_reclaimer_empty_read_race();
     test_reclaim_rival_race();
 
     unlink(lease_path);

@@ -14,7 +14,7 @@
 #include <signal.h>
 #ifndef WPU_S1_HOST_TEST
 #include <kstat.h>
-#include <maux.h>
+#include "internal.h"
 #endif
 
 #include <wpu_slot1_stream.h>
@@ -62,13 +62,22 @@ static int s1_pid_live_default(int pid)
         return 0;
     if (maux_kstat_mask(&mask) == 0)
         return maux_kstat_live(&mask, pid) ? 1 : 0;
-    /* Mask unavailable (old kernel): fall back to kill(pid,0). The kernel
-     * returns ERR_SRCH (0xE7) only for unused/zombie/out-of-range slots;
-     * ERR_INVAL (0xE1, root-tier refusal) and any other failure are live
-     * (conservative), so check the raw maux_oserror() for ERR_SRCH. */
-    if (kill((pid_t)pid, 0) == 0)
-        return 1;
-    return maux_oserror() != 0xE7u;
+    /* Mask unavailable (old kernel): fall back to SYS_KILL(pid,0). The
+     * kernel returns ERR_SRCH (0xE7) only for unused/zombie/out-of-range
+     * slots; ERR_INVAL (0xE1, root-tier refusal) and any other failure are
+     * live (conservative), so compare the raw syscall error to 0xE7.  Call
+     * the syscall directly to keep sha256sum from pulling the kill wrapper
+     * into its tight soft-stack headroom. */
+    {
+        unsigned char p[2];
+        unsigned r;
+        p[0] = (unsigned char)pid;
+        p[1] = 0;
+        r = maux_syscall_a(SYS_KILL, p);
+        if (!(r & 0x100))
+            return 1;
+        return (unsigned char)r != 0xE7u;
+    }
 #endif
 }
 #ifdef WPU_S1_HOST_TEST
@@ -86,7 +95,7 @@ static int s1_self_pid(void) { return (int)getpid(); }
 
 /* --- fd-held lease (RFC section 3) --- */
 /* Acquire outcomes: 1 = acquired fresh, 2 = acquired by reclaiming a
- * dead owner's lease (caller must CTRL.RESET before first START),
+ * stale owner's lease (caller must CTRL.RESET before first START),
  * 0 = live contention, -1 = other failure (treat as contention). */
 /* Shared small scratch: read/write are sequential on one thread and the
  * host tests fork processes (no threads), so one buffer in .bss avoids
@@ -95,39 +104,58 @@ static int s1_self_pid(void) { return (int)getpid(); }
  * register has to be saved across open/read/close. */
 #ifdef WPU_S1_HOST_TEST
 static char s1_pidbuf[16];
+static wpu_s1_test_hook_fn s1_test_hook;
+static void s1_test_phase(int phase)
+{
+    if (s1_test_hook)
+        s1_test_hook(phase);
+}
+void wpu_s1_stream_set_test_hook(wpu_s1_test_hook_fn fn)
+{
+    s1_test_hook = fn;
+}
+#define S1_TEST_PHASE(phase) s1_test_phase(phase)
 #else
 static char s1_pidbuf[8];
 static int s1_pidfd, s1_pidn;
+#define S1_TEST_PHASE(phase) ((void)0)
 #endif
 
-static int s1_lease_read_pid(void)
+/* Read an owner pid from path: >0 pid, 0 for a present but empty file
+ * (owner killed between create and pid write), -1 for an open/read/format
+ * failure.  Existing leases/locks with -1 are CONTENTION, never stale. */
+static int s1_lease_read_pid_at(const char *path)
 {
 #ifdef WPU_S1_HOST_TEST
-    int fd = open(S1_LEASE_PATH, O_RDONLY);
+    int fd = open(path, O_RDONLY);
     ssize_t n;
     int v = 0, i;
     if (fd < 0)
         return -1;
     n = read(fd, s1_pidbuf, sizeof s1_pidbuf - 1);
     close(fd);
-    if (n <= 0)
+    if (n < 0)
         return -1;
+    if (n == 0)
+        return 0;
     s1_pidbuf[n] = '\0';
     for (i = 0; s1_pidbuf[i] >= '0' && s1_pidbuf[i] <= '9'; i++)
         v = v * 10 + (s1_pidbuf[i] - '0');
-    if (i == 0)
+    if (i == 0 || v == 0)
         return -1;
     return v;
 #else
     int i;
     unsigned char v = 0;
-    s1_pidfd = open(S1_LEASE_PATH, O_RDONLY);
+    s1_pidfd = open(path, O_RDONLY);
     if (s1_pidfd < 0)
         return -1;
     s1_pidn = (int)read(s1_pidfd, s1_pidbuf, sizeof s1_pidbuf - 1);
     close(s1_pidfd);
-    if (s1_pidn <= 0 || s1_pidn > 4)
+    if (s1_pidn < 0 || s1_pidn > 4)
         return -1;
+    if (s1_pidn == 0)
+        return 0;
     s1_pidbuf[s1_pidn] = '\0';
     for (i = 0; i < 3; i++) {
         unsigned char c = (unsigned char)s1_pidbuf[i];
@@ -194,30 +222,6 @@ static int s1_lease_write_pid(int fd, int pid)
     return write(fd, s1_pidbuf, (size_t)n) == n ? 0 : -1;
 }
 
-/* O_EXCL create + pid write + readback. The readback proves the path still
- * holds OUR pid after the create, so a contender that unlinked/recreated
- * underneath us makes us back off to software instead of streaming on a
- * lease someone else believes they own. Returns 1 created, 0 exists,
- * -1 error (incl. failed write/readback; caller runs software). */
-static int s1_lease_try_create(int *fd_out)
-{
-    int fd = open(S1_LEASE_PATH, O_RDWR | O_CREAT | O_EXCL, 0644);
-    int self;
-    if (fd < 0)
-        return errno == EEXIST ? 0 : -1;
-    self = s1_self_pid();
-    if (s1_lease_write_pid(fd, self) != 0) {
-        close(fd);
-        return -1;             /* empty lease is recoverable (see below) */
-    }
-    if (s1_lease_read_pid() != self) {
-        close(fd);
-        return -1;             /* path replaced under us: software route */
-    }
-    *fd_out = fd;
-    return 1;
-}
-
 #ifdef WPU_S1_HOST_TEST
 static const char *s1_reclaim_path(char *buf, size_t cap)
 {
@@ -233,59 +237,117 @@ static const char *s1_reclaim_path(char *buf, size_t cap)
 #define S1_RECLAIM_PATH (S1_LEASE_PATH ".rlk")
 #endif
 
-static int s1_lease_acquire(int *fd_out)
+/* Existing owner pid conflict: unreadable (-1) or a live other pid is
+ * CONTENTION; 0/empty, self (pid reuse) and dead pids are recoverable. */
+static int s1_pid_conflict(int pid, int self)
+{
+    if (pid < 0)
+        return 1;
+    return pid > 0 && pid != self && S1_PID_LIVE(pid);
+}
+
+/* Reclaim lock <lease>.rlk: records its own owner pid and is held across
+ * lease open/create, pid write and path readback for every acquire.  An
+ * existing lock whose pid is live (or unreadable) is CONTENTION; an
+ * orphaned dead, empty or stale-self lock is broken. */
+static int s1_lock_acquire(const char *rpath, int self)
 {
     int round;
     for (round = 0; round < 4; round++) {
-        int rc = s1_lease_try_create(fd_out);
-        if (rc == 1)
-            return round == 0 ? 1 : 2;
-        if (rc < 0)
-            return -1;         /* non-EEXIST open/write/readback error */
-        /* Exists: serialize every stale-lease reclaim under <lease>.rlk.
-         * Without this a contender could read a dead pid P, another
-         * contender could break P and start streaming, and the first could
-         * then unlink the new live lease mid-stream. */
-        {
-#ifdef WPU_S1_HOST_TEST
-            char rbuf[64];
-            const char *rpath = s1_reclaim_path(rbuf, sizeof rbuf);
-#else
-            const char *rpath = S1_RECLAIM_PATH;
-#endif
-            int rfd = -1;
-            int pid;
-            if (rpath)
-                rfd = open(rpath, O_RDWR | O_CREAT | O_EXCL, 0644);
-            if (rfd < 0)
-                return 0;      /* reclaim in progress / cannot lock */
-            /* Re-read under the lock. An empty or unreadable lease
-             * (owner killed between create and write, or a mid-create
-             * racer that does not hold the lock) is treated as stale:
-             * the create below and its pid readback keep a live racer
-             * safe while the lock serializes every reclaim. */
-            pid = s1_lease_read_pid();
-            if (pid > 0 && S1_PID_LIVE(pid)) {
+        int rfd = open(rpath, O_RDWR | O_CREAT | O_EXCL, 0644);
+        if (rfd >= 0) {
+            if (s1_lease_write_pid(rfd, self) != 0 ||
+                s1_lease_read_pid_at(rpath) != self) {
                 close(rfd);
-                (void)unlink(rpath);
-                return 0;      /* live owner: CONTENTION */
+                return -1;    /* path replaced under us: software route */
             }
-            (void)unlink(S1_LEASE_PATH);
-            rc = s1_lease_try_create(fd_out);
-            if (rc == 1) {
-                close(rfd);
-                (void)unlink(rpath);
-                return 2;      /* reclaimed: caller issues CTRL.RESET */
-            }
-            close(rfd);
-            (void)unlink(rpath);
-            if (rc < 0)
-                return -1;
-            /* A third party created between unlink and create: loop and
-             * inspect that owner under the reclaim lock. */
+            return rfd;
         }
+        if (errno != EEXIST)
+            return -1;
+        if (s1_pid_conflict(s1_lease_read_pid_at(rpath), self))
+            return 0;         /* busy/unreadable lock: CONTENTION */
+        (void)unlink(rpath);  /* orphaned dead/empty/self lock: break */
     }
     return 0;
+}
+
+/* Close then unlink only if the path still records us: an orphan-lock
+ * breaker with a stale read must not make us unlink its new lock.  Returns
+ * true when we owned the lock and removed it. */
+static int s1_lock_release(int rfd, const char *rpath, int self)
+{
+    int owned;
+    close(rfd);
+    owned = s1_lease_read_pid_at(rpath) == self;
+    if (owned)
+        (void)unlink(rpath);
+    return owned;
+}
+
+/* Close a lease fd and unlink the path only if it still records us. */
+static void s1_lease_cleanup(int fd, int self)
+{
+    close(fd);
+    if (s1_lease_read_pid_at(S1_LEASE_PATH) == self)
+        (void)unlink(S1_LEASE_PATH);
+}
+
+static int s1_lease_acquire(int *fd_out)
+{
+    int self = s1_self_pid();
+#ifdef WPU_S1_HOST_TEST
+    char rbuf[64];
+    const char *rpath = s1_reclaim_path(rbuf, sizeof rbuf);
+#else
+    const char *rpath = S1_RECLAIM_PATH;
+#endif
+    int lfd, fd, reclaimed = 0;
+    if (!rpath)
+        return -1;
+    lfd = s1_lock_acquire(rpath, self);
+    if (lfd <= 0)
+        return lfd;            /* -1 error, 0 lock busy: CONTENTION */
+    fd = open(S1_LEASE_PATH, O_RDWR | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        if (errno != EEXIST) {
+            (void)s1_lock_release(lfd, rpath, self);
+            return -1;
+        }
+        if (s1_pid_conflict(s1_lease_read_pid_at(S1_LEASE_PATH), self)) {
+            (void)s1_lock_release(lfd, rpath, self);
+            return 0;          /* unreadable/live owner: CONTENTION */
+        }
+        /* Stale lease: empty (owner killed between create and pid
+         * write), dead owner, or stale self pid (the in-process gate
+         * proves this process does not own it; Wozix pids are reused
+         * slots).  We hold the reclaim lock across unlink + recreate. */
+        S1_TEST_PHASE(WPU_S1_HOOK_AFTER_LEASE_READ);
+        (void)unlink(S1_LEASE_PATH);
+        fd = open(S1_LEASE_PATH, O_RDWR | O_CREAT | O_EXCL, 0644);
+        if (fd < 0) {
+            int err = errno;
+            (void)s1_lock_release(lfd, rpath, self);
+            return err == EEXIST ? 0 : -1;
+        }
+        reclaimed = 1;
+    }
+    S1_TEST_PHASE(WPU_S1_HOOK_AFTER_LEASE_CREATE);
+    if (s1_lease_write_pid(fd, self) != 0 ||
+        s1_lease_read_pid_at(S1_LEASE_PATH) != self) {
+        s1_lease_cleanup(fd, self);
+        (void)s1_lock_release(lfd, rpath, self);
+        return -1;
+    }
+    /* Final lock-ownership verification and safe release: an orphan-lock
+     * breaker must not let us return a lease without still holding the
+     * reclaim lock, nor make us unlink another owner's lock on failure. */
+    if (!s1_lock_release(lfd, rpath, self)) {
+        s1_lease_cleanup(fd, self);
+        return -1;
+    }
+    *fd_out = fd;
+    return reclaimed ? 2 : 1;
 }
 
 /* The one release helper: close first, then unlink (RFC section 3). */
@@ -562,4 +624,3 @@ void wpu_s1_crc32_abort(wpu_s1_crc32_ctx *ctx)
     if (ctx->lease_fd >= 0)
         s1_stream_close(&ctx->lease_fd);
 }
-

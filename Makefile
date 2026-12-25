@@ -181,8 +181,10 @@ $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o $(MAUX_SDK)/crt0-lc.o &: $(MAUX_SDK_SRC
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/crt0.S
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -c -o $(MAUX_SDK)/crt0-lc.o sdk/maux/llvm-mos/crt0-lc.S
 	rm -f $(MAUX_SDK)/libmaux.a.tmp
+	# A2-3718: wpu_slot1_stream's lease/liveness code stays -Oz so
+	# sha256sum keeps its soft-stack/heap room.
 	for c in $(MAUX_SDK_C) $(MAUX_LLVM_ONLY_C); do \
-	  opt=""; { [ "$$c" = regex ] || [ "$$c" = tui ] || [ "$$c" = tz ]; } && opt="-Oz"; \
+	  opt=""; { [ "$$c" = regex ] || [ "$$c" = tui ] || [ "$$c" = tz ] || [ "$$c" = wpu_slot1_stream ]; } && opt="-Oz"; \
 	  $(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) $$opt -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/$$c.o sdk/maux/common/$$c.c || exit 1; done
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/rw.o sdk/maux/llvm-mos/rw.c
 	$(LLVM)/mos-common-clang $(MAUX_LLVM_CFLAGS) -Oz -ffunction-sections -fdata-sections -c -o $(MAUX_SDK)/llvm/ministdio.o sdk/maux/llvm-mos/ministdio.c

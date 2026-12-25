@@ -27,6 +27,11 @@ Covered for both shipped binaries:
     release + exact software digest.
   * read error mid-stream: sha256sum aborts/releases the lease before
     returning and a following file still streams on hardware (LEASE-02).
+  * large input (Bar 2, EVID-02): both shipped binaries get a >64 KiB
+    (70,016 B, 2,188 lines) file on the Slot-1 route, the software route
+    (no card), and a mid-stream ERR_NO_STREAM fault restart, with exact
+    SHA-256 digest, exact CRC-32 digest and 32-bit byte count, and lease
+    release.
 
 The cardless structural stage is explicit (--cardless); a normal run with
 no staged workstation card fails closed (exit 2).  HOST only: 0 MAME boots,
@@ -52,20 +57,26 @@ VR_CPU = ROOT / "tools" / "vendor" / "vrEmu6502" / "src" / "vrEmu6502.c"
 HOST_SCRIPT = ROOT / "scripts" / "test-wpu-slot1-stream-host.sh"
 
 TOOLS = ("sha256sum", "crc32")
-# Shipped card binaries (size, sha256) after the A2-3706 rework.
+# Shipped card binaries (size, sha256) after the A2-3718 lease rework.
 PINNED = {
     "sha256sum": (
-        41211,
-        "09023ae93a77391234c263900b0b9fa66283b75c0fa76dafe40bba858dd31dc0",
+        37323,
+        "8934b7f3860749860e5183f14a436e937fa2bd30f9c7de77d31af44b2f475fc9",
     ),
     "crc32": (
-        17337,
-        "38455ee3d855f5c52dbf2a7ce0216f7dd3971d22e93a5e2c944cb5dbc650c3c0",
+        17630,
+        "c646b3fc226267d68e6934c41d30e8560ef55503ea55fc9d775c242cae3a2b2a",
     ),
 }
 
 MAX_CYCLES = 40_000_000
+BIG_LEN = 70_016
+MAX_CYCLES_BIG_SW = 400_000_000
 DATA_4K = bytes((i * 37 + 11) & 0xFF for i in range(4096))
+# >64 KiB and >2,000 lines: exercises 32-bit byte counts and the Bar 2
+# large-input no-OOM path on the shipped 65C02 binaries.
+DATA_BIG = bytes((0x0A if i % 32 == 31 else (i * 29 + 7) & 0xFF)
+                 for i in range(BIG_LEN))
 STDIN_BYTES = b"Ab\x8d\x0d\xff\x80hello\n"
 
 
@@ -520,6 +531,61 @@ def test_faults_and_read_error(g):
     print("ok   timeout/ERR/ERR_NO_STREAM restart + read-error lease release")
 
 
+def test_large_input(g):
+    assert len(DATA_BIG) == BIG_LEN and BIG_LEN > 65535
+    assert DATA_BIG.count(b"\n") >= 2000
+    for tool in TOOLS:
+        want = (sha_out("BIG", DATA_BIG) if tool == "sha256sum"
+                else crc_out("BIG", DATA_BIG))
+        # 1) Slot-1 route, >64 KiB, exact digest and CRC-32 byte count.
+        res = g.run(tool, ("BIG",), files={"BIG": DATA_BIG})
+        eq("%s big slot1 rc" % tool, res.rc, 0)
+        eq("%s big slot1 out" % tool, res.out, want)
+        eq("%s big slot1 trace" % tool, res.err, hw_trace(tool, "BIG"))
+        assert_hw_log(res, tool, "BIG")
+        if tool == "sha256sum":
+            # 512 B stream blocks: 136 full + one 384 B tail.
+            eq("sha big 512-B update count",
+               res.log.count("wpu start op=4 len=512"),
+               BIG_LEN // 512)
+            check("wpu start op=4 len=%d" % (BIG_LEN % 512) in res.log,
+                  "sha big tail update missing")
+        else:
+            # crc32 streams in 4 KiB chunks: 17 full + one 384 B tail.
+            eq("crc big 4K update count",
+               res.log.count("wpu start op=7 len=4096"),
+               BIG_LEN // 4096)
+            check("wpu start op=7 len=%d" % (BIG_LEN % 4096) in res.log,
+                  "crc big tail update missing")
+        check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
+              "%s big slot1 lease not released" % tool)
+        # 2) Software route (no card), same >64 KiB file, exact output.
+        res = g.run(tool, ("BIG",), files={"BIG": DATA_BIG}, wpu=0,
+                    max_cycles=MAX_CYCLES_BIG_SW)
+        eq("%s big sw rc" % tool, res.rc, 0)
+        eq("%s big sw out" % tool, res.out, want)
+        assert_sw_log(res, tool, "BIG", BIG_LEN)
+        # 3) Mid-stream fault (first UPDATE gets ERR_NO_STREAM): RESET,
+        # lease release, rewind and exact software restart on the large file.
+        res = g.run(tool, ("BIG",), files={"BIG": DATA_BIG},
+                    extra=("--wpu-fault", "no-stream"),
+                    max_cycles=MAX_CYCLES_BIG_SW)
+        eq("%s big fault rc" % tool, res.rc, 0)
+        eq("%s big fault out" % tool, res.out, want)
+        eq("%s big fault trace" % tool, res.err,
+           sw_trace(tool, "BIG", BIG_LEN))
+        check("wpu fault=no-stream" in res.log,
+              "%s big fault marker missing" % tool)
+        check("wpu reset" in res.log,
+              "%s big fault CTRL.RESET missing" % tool)
+        check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
+              "%s big fault lease not released" % tool)
+        check(res.log.count("creat name=WPU-STREAM.LCK result=ok") == 1,
+              "%s big fault should acquire one lease" % tool)
+    print("ok   >64 KiB large-input shipped-binary stress "
+          "(Slot-1, software, mid-stream fault restart)")
+
+
 def test_no_offload(g):
     for tool in TOOLS:
         res = g.run(tool, ("F",), files={"F": DATA_4K},
@@ -750,6 +816,7 @@ def main(argv=None):
                 ("live contention", test_live_contention),
                 ("reclaim + locks", test_reclaim_and_locks),
                 ("faults + read error", test_faults_and_read_error),
+                ("large input", test_large_input),
                 ("no-offload", test_no_offload),
                 ("two-process contention", test_concurrent_contention),
             ]

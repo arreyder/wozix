@@ -14,11 +14,14 @@
  *    (/var/run/wpu-stream.lck, pid written + read back to prove the
  *    path is ours). A live owner (SYS_KSTAT op-2 mask, else kill(pid,0)
  *    liveness) yields WPU_OFFLOAD_CONTENTION and the software route.
- *    Stale-lease reclaim is serialized by an O_EXCL <lease>.rlk lock:
- *    a dead, empty, vanished or persistently unreadable owner is
- *    unlinked and re-acquired under that lock, and the first START is
- *    preceded by CTRL.RESET, which bumps reset_gen so the abandoned
- *    stream can never finalize. Reclaim-lock contention is
+ *    Every acquire (fresh or reclaim) holds the O_EXCL <lease>.rlk
+ *    reclaim lock across lease create, pid write and path readback.
+ *    The reclaim lock records its own owner pid; a dead, empty or
+ *    stale-self lock is broken, while a live owner or an unreadable
+ *    lock/lease is CONTENTION (software). A dead, empty or stale-self
+ *    lease is unlinked and re-acquired under that lock, and the first
+ *    START is preceded by CTRL.RESET, which bumps reset_gen so the
+ *    abandoned stream can never finalize. Reclaim-lock contention is
  *    WPU_OFFLOAD_CONTENTION (software); a non-EEXIST lease open error
  *    is WPU_OFFLOAD_SW.
  *  - Every hardware op polls STATUS with a bounded per-op budget
@@ -83,10 +86,15 @@ int wpu_s1_stream_trace(void);                 /* WOZIX_OFFLOAD_TRACE=1 */
 int wpu_s1_stream_probe(void);                 /* 1 = card+stream proven */
 
 #ifdef WPU_S1_HOST_TEST
-/* Host-test hooks: alternate lease path and liveness injection. */
+/* Host-test hooks: alternate lease path, liveness injection and a
+ * deterministic pause point inside the lease acquire critical section. */
 void wpu_s1_stream_set_lease_path(const char *path);
 typedef int (*wpu_s1_pid_live_fn)(int pid);
 void wpu_s1_stream_set_pid_live(wpu_s1_pid_live_fn fn);
+typedef void (*wpu_s1_test_hook_fn)(int phase);
+void wpu_s1_stream_set_test_hook(wpu_s1_test_hook_fn fn);
+#define WPU_S1_HOOK_AFTER_LEASE_CREATE 1
+#define WPU_S1_HOOK_AFTER_LEASE_READ   2
 #endif
 
 /* --- SHA-256 streaming context ---
