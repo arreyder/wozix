@@ -92,6 +92,15 @@ static union {
 #define stage scratch.block
 #define path1 scratch.path.first
 #define path2 scratch.path.second
+/* A2-3680: guard the real pdos.c objects behind the patch-0022 aliases, not
+ * only the extern array sizes declared there.  PD_ALIAS_PATH_MAX mirrors
+ * minix_rw.c's direct-vfs RW_PATH_MAX (0012); patch 0022 asserts that
+ * actual constant against the 512 B extern. */
+#define PD_ALIAS_PATH_MAX 130
+_Static_assert(sizeof(scratch) >= 324 + PD_ALIAS_PATH_MAX,
+               "scratch smaller than path buffers plus aliased rw_ppath");
+_Static_assert(sizeof scratch.path <= 324,
+               "scratch.path end overlaps the rw_ppath alias at byte 324");
 /* A2-1073 wave 2: more pdos scalars into the b59 ZP region. The bank's ZP
  * is not zeroed at load, so only state written before it is read moves:
  * drop_lookup() (run by the boot PD_MOUNT) zeroes rc_next/ref_ino,
@@ -321,6 +330,8 @@ struct resolved_path {
     char path[RC_LEN];
 };
 static struct resolved_path resolved[RC_SLOTS];
+_Static_assert(sizeof(resolved) >= 2 * (MX_NAME_MAX + 1),
+               "resolved[] smaller than aliased rw_pname/rw_oldname");
 /* A2-3624: array index scaling (29-byte target struct * slot; host pads
  * it to 30) called __mulhi3; a 4-byte offset table replaces that 16x16
  * multiply helper (also used by pddate). sizeof keeps both layouts right. */
@@ -333,7 +344,15 @@ static PD_ZP uint8_t rc_next;   /* A2-1073: zeroed by drop_paths at PD_MOUNT */
 
 /* The last inode read through an open descriptor. Keep it resident in node
  * while ref_ino matches; every other writer of node clears ref_ino
- * (A2-3649, sharing node saves the 64 B ref_inode BSS copy). */
+ * (A2-3649, sharing node saves the 64 B ref_inode BSS copy).
+ * A2-3680 writer audit: lookup_child() (C twin and b59asm.s) writes node via
+ * mx_lookup/mx_read_inode and is called only by find() after ref_ino=0;
+ * find() clears ref_ino before its cache-hit mx_read_inode and before
+ * lookup_child/mx_lookup; do_statfs() clears ref_ino before mx_lookup;
+ * ref_node() reloads node on file->ino != ref_ino and clears ref_ino on a
+ * read failure.  No caller holds node across ref_node(); dir_inode() writes
+ * the separate child struct, and do_get_info() restores the temporary high
+ * byte of node.size before returning. */
 static PD_ZP uint16_t ref_ino;  /* A2-1073: zeroed by drop_lookup before first scan */
 
 /* The directory scan can resume at the next synthetic ProDOS block (A2-888,

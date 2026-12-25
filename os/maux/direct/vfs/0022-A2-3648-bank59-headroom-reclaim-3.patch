@@ -41,7 +41,7 @@ arrays): 192 B of .bss saved with the original pd/cached-zone layout.
 +#else
  static char rw_ppath[RW_PATH_MAX], rw_pname[MX_NAME_MAX + 1];
 +#endif
- 
+
  static uint16_t rd16(const uint8_t *p)
  {
 @@ -1059,7 +1080,9 @@
@@ -52,5 +52,5 @@ arrays): 192 B of .bss saved with the original pd/cached-zone layout.
  static char rw_oldname[MX_NAME_MAX + 1];
 +#endif
  #define rw_newname rw_pname
- 
+
  /* A2-696: full rename. Same-dir renames (the overwrite target, if any, is

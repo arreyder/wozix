@@ -8,6 +8,7 @@ WORKDIR holds direct.hdv, cols40.hdv, single.hdv, quiet.hdv and serial.hdv
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -120,8 +121,11 @@ check(minix(saved, 'cat', '/tmp/d/a')[0] != 0, '/tmp/d/a was removed')
 check(b'0600' in minix(saved, 'stat', '/etc/rc')[1],
       'chmod 600 reached the inode')
 
-print('A2-3660: resolved[] cache survives failed path mutations and max-length names')
+print('A2-3660: resolved[] cache failed-mutation smoke (max-length failed ln red-controlled)')
 
+# Only the max-length failed ln case below is a red negative control on the
+# pre-fix base (its 30-char basename overwrites resolved[1].ino before ENOENT);
+# the other cache_survives cases are smoke coverage on the fixed build.
 def after_marker(sc, marker, want):
     seen = False
     for l in sc:
@@ -139,7 +143,7 @@ def cache_survives(what, prep, failure, prep2=None):
     st, sc = run('direct.hdv', *steps(*cmds))
     fail_marker = 'END%d' % (len(cmds) - 1)
     check(after_marker(sc, fail_marker, 'cached-ok'),
-          '%s: previously cached path still resolves' % what, sc)
+          'smoke coverage: %s: previously cached path still resolves' % what, sc)
     sane(st, sc, what)
 
 
@@ -175,6 +179,25 @@ st, sc = run('direct.hdv', *steps(*max_cmds))
 check(after_marker(sc, 'END7', 'long-ok'),
       'max-length 128-char path / 30-char name mutation survives failed ln', sc)
 sane(st, sc, 'max-length path/name')
+
+print('A2-3680: shared node/ref_ino cache under interleaved reads')
+sdk_lib = os.path.join(ROOT, 'build/sdk/maux/libmaux.a')
+if not os.path.exists(sdk_lib):
+    subprocess.run(['make', '-s', '-j4', 'maux-sdk'], cwd=ROOT, check=True)
+helper = os.path.join(W, 'read_interleave')
+subprocess.run([os.path.join(ROOT, 'sdk/maux/bin/mos-maux-clang'), '-Os',
+                '-o', helper,
+                os.path.join(ROOT, 'os/maux/direct/test/read_interleave.c')],
+               check=True)
+inter = os.path.join(W, 'interleave.hdv')
+shutil.copyfile(os.path.join(W, 'direct.hdv'), inter)
+subprocess.run([A2M, 'put', inter, helper, '/bin/read_interleave',
+                '--mode', '755', '--gid', '0x0800'], check=True)
+st, sc = run('interleave.hdv', *steps('read_interleave'))
+check(any(l.strip().startswith('INTERLEAVE_OK') for l in sc) and
+      not any('INTERLEAVE_FAIL' in l for l in sc),
+      'open-descriptor read across block boundaries with interleaved stat/open/statfs/rename/dir reads', sc)
+sane(st, sc, 'interleaved read')
 
 print('calls the ProDOS build had to refuse')
 st, sc = run('direct.hdv', *steps('echo $HOME:$PATH; df /',
