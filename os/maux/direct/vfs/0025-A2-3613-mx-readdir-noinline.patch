@@ -1,0 +1,17 @@
+A2-3613: keep mx_readdir out-of-line in the Bank-59 build. PD_GETDENTS
+(pdos.c) is a third caller; LTO cloned mx_readdir into it and Bank 59
+overflowed $BCB0 by ~1.5 KB. The existing callers already jsr it.
+
+--- a/os/maux/vfs/minix_ro.c
++++ b/os/maux/vfs/minix_ro.c
+@@ -633,7 +633,9 @@
+     return MX_OK;
+ }
+
+-int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir, uint32_t *pos, mx_dirent_t *out)
++/* gh#33: noinline -- see patch header. */
++__attribute__((noinline)) int mx_readdir(mx_fs_t *fs, const mx_inode_t *dir,
++                                         uint32_t *pos, mx_dirent_t *out)
+ {
+     if (!fs || !dir || !pos || !out)
+         return MX_EINVAL;

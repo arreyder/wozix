@@ -1330,6 +1330,103 @@ static void check_xfer_direct(void)
     CHECK(mli_path(0xC1, 1, "/etc/xprog") == 0, "xd: destroy");
 }
 
+/* gh#33 PD_GETDENTS: dirent/plus/NO_TYPE records, cursor restore on a
+ * short buffer (E_PARAM, unmoved), EOF-as-0, SET_MARK rewind, NOTDIR. */
+static uint8_t gd(int ref, uint16_t len, uint8_t flags, uint16_t *done)
+{
+    uint8_t e;
+
+    memset(mainm + PARMS, 0, 16);
+    mainm[PARMS] = 6;
+    mainm[PARMS + 1] = (uint8_t)ref;
+    p16(PARMS + 2, BUF);
+    p16(PARMS + 4, len);
+    mainm[PARMS + 6] = flags;
+    p16(PARMS + 7, 0xAAAA);
+    e = pd_call(PD_GETDENTS, PARMS);
+    if (done)
+        *done = g16(PARMS + 7);
+    return e;
+}
+
+static void check_getdents(void)
+{
+    uint16_t done;
+    uint32_t v;
+    char got[8][31];
+    int ngot = 0, ref, ref2;
+
+    ref = op("/wide");
+    CHECK(ref >= 1, "gd: open /wide: %d", ref);
+    CHECK(gd(ref, 4, 0, &done) == 0x53, "gd: 4-byte buffer E_PARAM");
+    /* drain in dirent mode with a small (64 B) buffer */
+    for (;;) {
+        uint16_t off = 0;
+        uint8_t e = gd(ref, 64, 0, &done);
+        CHECK(e == 0 && done <= 64, "gd: small call e=%02x done=%u", e, done);
+        if (!done)
+            break;
+        while (off < done) {
+            uint8_t nl = mainm[BUF + off + 3];
+            CHECK(mainm[BUF + off + 2] == 8, "gd: file d_type=%u",
+                  mainm[BUF + off + 2]);
+            CHECK(g16(BUF + off) > 1, "gd: real ino");
+            CHECK(ngot < 8, "gd: at most 8");
+            if (ngot < 8) {
+                memcpy(got[ngot], mainm + BUF + off + 4, nl);
+                got[ngot][nl] = 0;
+                ngot++;
+            }
+            off = (uint16_t)(off + 4 + nl);
+        }
+    }
+    CHECK(ngot == 7, "gd: 7 wide entries, got %d", ngot);
+    CHECK(gd(ref, 64, 0, &done) == 0 && done == 0, "gd: EOF stays 0");
+    v = 0;
+    CHECK(mark(0xCE, ref, &v) == 0, "gd: SET_MARK 0 (rewinddir)");
+    /* NO_TYPE: d_type 0, same first name length */
+    CHECK(gd(ref, 64, PD_GD_NO_TYPE, &done) == 0 && done >= 5 &&
+          mainm[BUF + 2] == 0, "gd: NO_TYPE d_type 0 done=%u", done);
+    /* interleaved second fd has its own cursor */
+    ref2 = op("/wide");
+    CHECK(ref2 >= 1 && ref2 != ref, "gd: second fd %d", ref2);
+    CHECK(gd(ref2, 6, 0, &done) == 0 && done == 5, "gd: fd2 first rec %u", done);
+    CHECK(byref(0xCC, 1, ref2) == 0, "gd: close fd2");
+    CHECK(byref(0xCC, 1, ref) == 0, "gd: close");
+
+    /* plus mode on /etc: motd size 12, one block, regular mode */
+    ref = op("/etc");
+    CHECK(ref >= 1, "gd+: open /etc: %d", ref);
+    {
+        int saw = 0;
+        for (;;) {
+            uint16_t off = 0;
+            CHECK(gd(ref, 512, PD_GD_WITH_STAT, &done) == 0, "gd+: call");
+            if (!done)
+                break;
+            while (off < done) {
+                uint8_t nl = mainm[BUF + off + 20];
+                if (nl == 4 && !memcmp(mainm + BUF + off + 21, "motd", 4)) {
+                    uint16_t mode = g16(BUF + off + 2);
+                    uint32_t size = g16(BUF + off + 10) |
+                                    (uint32_t)g16(BUF + off + 12) << 16;
+                    saw = 1;
+                    CHECK((mode & 0170000) == 0100000, "gd+: motd mode %o", mode);
+                    CHECK(size == 12, "gd+: motd size %u", (unsigned)size);
+                    CHECK(g16(BUF + off + 14) == 1, "gd+: motd blocks");
+                }
+                off = (uint16_t)(off + 21 + nl);
+            }
+        }
+        CHECK(saw, "gd+: saw motd");
+    }
+    CHECK(byref(0xCC, 1, ref) == 0, "gd+: close");
+    ref = op("/etc/motd");
+    CHECK(ref >= 1, "gd: open file");
+    CHECK(gd(ref, 64, 0, &done) == 0xEC, "gd: file is NOTDIR");
+    CHECK(byref(0xCC, 1, ref) == 0, "gd: close file");
+}
+
 int main(int argc, char **argv)
 {
     char names[4096];
@@ -1394,6 +1491,7 @@ int main(int argc, char **argv)
     check_lookup_cache();
     check_dircache();
     check_xfer_direct();
+    check_getdents();
 
     CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");
     CHECK(mx_setattr(&pd.fs, "/etc/dated", MX_SA_MTIME, 0, 0, 0,

@@ -50,6 +50,25 @@
 #define PD_STATFS  0xDB
 #define PD_STATFS_LEN 28        /* mx_statfs_t (A2-726); 24 before A2-1391,
                                  * which dropped the reserved root identity */
+/* gh#33 (P1a): native directory read beside the MLI. parms = count 6,
+ * ref (u8), buffer (u16 Main), buf_len (u16, capped to 512 -- the kernel
+ * XFER bounce), flags (u8); transferred (u16 LE) is written at parms+7.
+ * Records are packed little-endian, never straddle a call, and "." / ".."
+ * are skipped in-kernel:
+ *   flags == 0 (dirent): u16 ino, u8 d_type (DT_*), u8 namelen, name
+ *   PD_GD_WITH_STAT: u16 ino, u16 mode, u16 uid, u16 gid, u16 nlink,
+ *     u32 size, u16 blocks (= blocks_of(size): (size+511)/512, 1 if
+ *     empty), u32 mtime, u8 namelen, name
+ *   PD_GD_NO_TYPE: no inode load; d_type is DT_UNKNOWN and the stat
+ *     fields are zero.
+ * Cursor: the fd's pos is the entry index (mx_readdir position). A record
+ * that does not fit restores pos and ends the call; zero records fitting
+ * short of EOF is E_PARAM with pos unmoved; EOF is 0 bytes, success.
+ * lseek(fd, 0) rewinds. Mixing with legacy READ(512) on the SAME fd is
+ * not supported (separate fds on one directory are independent). */
+#define PD_GETDENTS 0xDC
+#define PD_GD_NO_TYPE 0x01
+#define PD_GD_WITH_STAT 0x02
 /* PD_SETATTR with this as its whole mask is not a file: it sets the clock to
  * mtime (root only; the path is not looked at), the kernel passing it on as it
  * does any other. PD_MOUNT answers E_DIRTY (0xDD) when the volume was not

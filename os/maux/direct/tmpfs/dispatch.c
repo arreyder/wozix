@@ -492,6 +492,66 @@ static uint8_t by_handle(uint8_t cmd, uint16_t list)
             h->pos = value;
         return 0;
     }
+    if (cmd == 0xdc) {                  /* gh#33 PD_GETDENTS: see pdos.h */
+        uint16_t buf = get16(args + 2), max = get16(args + 4), off = 0;
+        uint8_t flags = args[6], hdr = flags & 2 ? 21 : 4;
+        uint32_t idx = h->pos, done = 0;
+        bool eof = true;
+        if (!h->dir)
+            return NOTDIR;
+        if (buf < 0x200 || buf >= 0xc000 || max > 0xc000 - buf)
+            return PARAM;
+        if (max > 512)
+            max = 512;                  /* dir_block / kernel XFER cap */
+        for (unsigned i = 0; i < 32; ++i) {
+            struct entry *f = &files[i];
+            const char *nm;
+            unsigned nl, reclen;
+            uint8_t *r;
+            if (!in_scope(entry, f))
+                continue;
+            if (idx) { --idx; continue; }
+            nm = leaf(entry, f);
+            nl = strlen(nm);
+            reclen = hdr + nl;
+            if (off + reclen > max) { eof = false; break; }
+            r = dir_block + off;
+            r[0] = i + 3;
+            r[1] = 0;
+            if (flags & 2) {
+                unsigned mode = (f->mode & 07777) | (is_dir(f) ? 0040000 : 0100000);
+                unsigned size = is_dir(f) ? 0 : f->size;
+                unsigned blocks = size ? (size + 511) >> 9 : 1;
+                if (flags & 1)
+                    memset(r + 2, 0, 18);
+                else {
+                    r[2] = mode; r[3] = mode >> 8;
+                    r[4] = f->uid; r[5] = f->uid >> 8;
+                    r[6] = f->gid; r[7] = 0;
+                    r[8] = is_dir(f) ? 2 : 1; r[9] = 0;
+                    r[10] = size; r[11] = size >> 8;
+                    r[12] = 0; r[13] = 0;   /* tmpfs sizes are u16 */
+                    r[14] = blocks; r[15] = blocks >> 8;
+                    r[16] = r[17] = r[18] = r[19] = 0;
+                }
+                r[20] = nl;
+            } else {
+                r[2] = flags & 1 ? 0 : is_dir(f) ? 4 : 8;
+                r[3] = nl;
+            }
+            memcpy(r + hdr, nm, nl);
+            off += reclen;
+            ++done;
+        }
+        if (!off && !eof)
+            return PARAM;               /* nothing fit, cursor unmoved */
+        if (off && b59_copy_out(0, buf, dir_block, off))
+            return PARAM;
+        h->pos += done;
+        args[0] = off;
+        args[1] = off >> 8;
+        return b59_copy_out(0, list + 7, args, 2) ? PARAM : 0;
+    }
     uint16_t len = get16(args + 4), buffer = get16(args + 2);
     if (!len)
         return b59_copy_out(0, list + 6, args + 4, 2) ? PARAM : 0;
@@ -550,7 +610,7 @@ uint8_t backend_call(uint8_t cmd)
     if (cmd < 0xca || cmd == 0xd8 || cmd == 0xda)
         return names(cmd, list);
 
-    unsigned len = cmd <= 0xcb ? 6 : cmd <= 0xcd ? 2 : 5;
+    unsigned len = cmd == 0xdc ? 7 : cmd <= 0xcb ? 6 : cmd <= 0xcd ? 2 : 5;
     if (b59_copy_in(0, args, list, len))
         return PARAM;
     return by_handle(cmd, list);

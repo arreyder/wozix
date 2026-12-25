@@ -134,11 +134,20 @@ static uint32_t rd24(const uint8_t *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
 }
 
+#ifdef __mos__
+/* A2-3697: mx_zero clears in 8-byte groups with interrupt gaps and
+ * already exists in b59asm.s; the C byte loop straddled $3F/$40 after
+ * do_getdents moved .text (an extra page-cross cycle per byte) and cost
+ * ~4x the cycles. */
+extern void mx_zero(uint8_t *p, unsigned from, unsigned to);
+#define clear(p, n) mx_zero((p), 0u, (n))
+#else
 static NOINLINE void clear(uint8_t *p, unsigned n)
 {
     while (n--)
         *p++ = 0;
 }
+#endif
 
 /* write n bytes of the parameter list at off (pd_call has read it into arg) */
 static NOINLINE uint8_t reply(uint8_t off, const void *src, uint8_t n)
@@ -763,15 +772,18 @@ static void put_name(uint8_t *e, uint8_t stype, const char *name)
 
 /* A2-2031: read the inode fields a directory entry needs straight from the
  * cached inode zone: one zone lookup, then only mode/gid/size/mtime. */
-/* A2-3649: child metadata is kept in 12 B instead of reusing node (which
- * holds the open directory inode across make_dirblk) or the former 64 B
- * ref_inode copy. */
+/* A2-3649/A2-3697: child metadata is kept in 16 B instead of reusing node
+ * (which holds the open directory inode across make_dirblk/dir_inode) or the
+ * former 64 B ref_inode copy. A2-3697 appends uid/nlinks for PD_GETDENTS plus
+ * records so the existing fields keep their offsets; dir_inode loads only
+ * mode/gid/size/mtime for legacy callers (plus=0). */
 static struct {
     uint16_t mode, gid;
     uint32_t size, mtime;
+    uint16_t uid, nlinks;
 } child;
 
-static NOINLINE uint8_t dir_inode(uint16_t ino)
+static NOINLINE uint8_t dir_inode(uint16_t ino, uint8_t plus)
 {
     uint16_t n;
     const uint8_t *p;
@@ -785,6 +797,10 @@ static NOINLINE uint8_t dir_inode(uint16_t ino)
         return E_IO;
     p += (uint32_t)(n % MX_INODES_PER_ZONE) * MX_INODE_SIZE;
     child.mode = (uint16_t)(p[0] | (uint16_t)p[1] << 8);
+    if (plus) {
+        child.nlinks = (uint16_t)(p[2] | (uint16_t)p[3] << 8); /* gh#33 plus */
+        child.uid = (uint16_t)(p[4] | (uint16_t)p[5] << 8);    /* gh#33 plus */
+    }
     child.gid = (uint16_t)(p[6] | (uint16_t)p[7] << 8);
     child.size = (uint32_t)p[8] | (uint32_t)p[9] << 8 |
                  (uint32_t)p[10] << 16 | (uint32_t)p[11] << 24;
@@ -830,7 +846,7 @@ static NOINLINE uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
             continue;
         if (index++ < first)
             continue;
-        if (dir_inode(d.ino))
+        if (dir_inode(d.ino, 0))
             return E_IO;
         e = stage + 4 + slot * DIR_ENTRY;
         put_name(e, storage_of(child.mode, child.size), d.name);
@@ -1429,6 +1445,94 @@ static uint8_t do_statfs(void)
     return pd_cout(rd16(arg + 3), &s, PD_STATFS_LEN) ? E_PARAM : 0;
 }
 
+/* gh#33 PD_GETDENTS (0xDC): native records from the stage buffer; see
+ * pdos.h for the wire contract. DT_*: 1 fifo, 2 chr, 4 dir, 6 blk, 8 reg. */
+static NOINLINE uint8_t do_getdents(void)
+{
+    uint8_t e, flags, plus, eof = 0;
+    uint16_t buf, len, off = 0, hdr;
+    mx_dirent_t d;
+    uint32_t save;
+    uint8_t *r;
+
+    if (pd_cin(arg, parms, 7))
+        return E_PARAM;
+    if (arg[0] != 6)
+        return E_PCOUNT;
+#ifdef A2_TMPFS
+    e = tmpfs_route(PD_GETDENTS);
+    if (e != E_CALL)
+        return e;
+#endif
+    e = ref_node(4);
+    if (e)
+        return e;
+    if (!(file->flags & PD_F_DIR))
+        return E_NOTDIR;
+    flags = arg[6];
+    plus = flags & PD_GD_WITH_STAT;
+    hdr = plus ? 21 : 4;
+    buf = rd16(arg + 2);
+    len = rd16(arg + 4);
+    if (len > STAGE)
+        len = STAGE;
+    while (off < len) {
+        uint8_t nl, i;
+        save = file->pos;
+        for (;;) {
+            if (mx_readdir(&pd.fs, &node, &file->pos, &d) != 1) {
+                eof = 1;
+                break;
+            }
+            if (!is_dot(&d))
+                break;
+        }
+        if (eof)
+            break;
+        nl = d.name_len;
+        if (off + hdr + nl > len) {
+            file->pos = save;              /* record never straddles */
+            break;
+        }
+        if (!(flags & PD_GD_NO_TYPE) && dir_inode(d.ino, plus))
+            return E_IO;
+        r = stage + off;
+        wr16(r, d.ino);
+        if (plus) {
+            uint8_t *p = r + 2;
+            if (flags & PD_GD_NO_TYPE)
+                clear(p, 18);
+            else {
+                wr16(p, child.mode);      p += 2;
+                wr16(p, child.uid);       p += 2;
+                wr16(p, child.gid);       p += 2;
+                wr16(p, child.nlinks);    p += 2;
+                wr16(p, (uint16_t)child.size);
+                wr16(p + 2, (uint16_t)(child.size >> 16));     p += 4;
+                wr16(p, (uint16_t)blocks_of(child.size));      p += 2;
+                wr16(p, (uint16_t)child.mtime);
+                wr16(p + 2, (uint16_t)(child.mtime >> 16));
+            }
+            r[20] = nl;
+        } else {
+            uint16_t m;
+            r[3] = nl;
+            m = flags & PD_GD_NO_TYPE ? 0 : child.mode & MX_IFMT;
+            r[2] = m == MX_IFDIR ? 4 : m == 0020000 ? 2
+                 : m == 0060000 ? 6 : m == 0010000 ? 1 : m ? 8 : 0;
+        }
+        r += hdr;
+        for (i = 0; i < nl; i++)
+            *r++ = (uint8_t)d.name[i];
+        off = (uint16_t)(off + hdr + nl);
+    }
+    if (!off && !eof)
+        return E_PARAM;                    /* nothing fit, cursor unmoved */
+    if (off && pd_cout(buf, stage, off))
+        return E_PARAM;
+    return reply(7, &off, 2);
+}
+
 /* A2-1385: PD_MOUNT is private to __init; on success it publishes the mount
  * facts for the boot log at parms+6 -- inodes (u16 LE), the VFS and tmpfs
  * banks (arg[4]/arg[5], $FF = no tmpfs) and the clean flag -- so __init can
@@ -1596,7 +1700,7 @@ static NOINLINE uint8_t tmpfs_route(uint8_t cmd)
 {
     if (TMPFS_BANK == TMPFS_NONE)
         return E_CALL;
-    if (cmd >= 0xCA && cmd <= 0xD1)
+    if ((cmd >= 0xCA && cmd <= 0xD1) || cmd == PD_GETDENTS)
         return (uint8_t)(arg[1] - 0x10) < 8 ? tmpfs_execute(cmd) : E_CALL;
     if (cmd == 0xC5 || cmd == 0xC7 || cmd == 0xC9)   /* A2-1820: $C6 too */
         return E_CALL;
@@ -1625,6 +1729,11 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
             return E_IO;
         return cmd == PD_MMOUNT ? do_mmount()
              : cmd == PD_UMOUNT ? do_umount() : do_mntlst();
+    }
+    if (cmd == PD_GETDENTS) {                   /* gh#33: no clock stamp */
+        if (!pd.mounted)
+            return E_IO;
+        return do_getdents();
     }
     if (cmd != 0xCA)                            /* all but READ may stamp */
         clock_now();

@@ -280,6 +280,47 @@ int main(void)
     mli_create("/a2t_m", 0xe3, 0x0f, 0, 0x0d);
     CHECK(backend_call(0xc0) == ROOT_FS, "mkdir /a2t_m -> ROOT_FS/E_CALL ($01)");
 
+    /* gh#33: PD_GETDENTS on a tmpfs directory (plain is in /tmp). */
+    {
+        boot();
+        mli_path(3, "/tmp");
+        CHECK(backend_call(0xc8) == 0, "gd: open /tmp -> 0");
+        uint8_t ref = host_main[PARMS + 5];
+        uint16_t done;
+        /* tiny buffer: first record ("plain", 9 B) cannot fit in 4 */
+        memset(host_main + PARMS, 0, 9);
+        host_main[PARMS] = 6; host_main[PARMS + 1] = ref;
+        host_main[PARMS + 2] = 0x00; host_main[PARMS + 3] = 0x40;
+        host_main[PARMS + 4] = 4; host_main[PARMS + 5] = 0;
+        CHECK(backend_call(0xdc) == PARAM, "gd: 4-byte buffer -> PARAM");
+        /* drain dirent mode */
+        int saw_plain = 0;
+        for (;;) {
+            memset(host_main + PARMS, 0, 9);
+            host_main[PARMS] = 6; host_main[PARMS + 1] = ref;
+            host_main[PARMS + 2] = 0x00; host_main[PARMS + 3] = 0x40;
+            host_main[PARMS + 4] = 0x00; host_main[PARMS + 5] = 0x02;
+            uint8_t e = backend_call(0xdc);
+            done = host_main[PARMS + 7] | host_main[PARMS + 8] << 8;
+            CHECK(e == 0, "gd: call -> 0 (got %02X)", e);
+            if (!done)
+                break;
+            for (unsigned off = 0; off < done;) {
+                unsigned nl = host_main[0x4000 + off + 3];
+                if (nl == 5 && !memcmp(host_main + 0x4000 + off + 4, "plain", 5))
+                    saw_plain = 1;
+                off += 4 + nl;
+            }
+        }
+        CHECK(saw_plain, "gd: saw plain");
+        CHECK(backend_call(0xdc) == 0, "gd: EOF call -> 0");
+        done = host_main[PARMS + 7] | host_main[PARMS + 8] << 8;
+        CHECK(done == 0, "gd: EOF transferred 0");
+        memset(host_main + PARMS, 0, 2);
+        host_main[PARMS] = 1; host_main[PARMS + 1] = ref;
+        CHECK(backend_call(0xcc) == 0, "gd: close -> 0");
+    }
+
     printf("tmpfs-host-test: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }
