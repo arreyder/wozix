@@ -6,16 +6,30 @@ issues no MLI call (it is stamped NODEV there), FILE sends VFS_UNLINK $08 and
 DIR sends VFS_RMDIR $09, engine errnos propagate, no mount is $45, bad modes
 (including $81/$82) are $E1, and that post-cutover rmdir -p (RMDIRP) sets carry on $4E/$46 from SC_XUNLINK.
 """
-import pathlib, re, shutil, subprocess, sys, tempfile
+import os, pathlib, re, shutil, subprocess, sys, tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PATCHED = ROOT/'third_party/src/maux-patched'
 MERLIN = ROOT/'toolchains/.install/maux-tools/bin/merlin32'
+def prerequisites():
+    """(a2emu65, [what is missing]): the one resolution path, for gate and test."""
+    emu = os.environ.get('A2EMU65') or shutil.which('a2emu65') or str(ROOT/'tools/a2emu65')
+    missing = [str(p) for p in (MERLIN, pathlib.Path(emu),
+               PATCHED/'src/kernel/cutseg.s', PATCHED/'src/bin/rmdir.s')
+               if not p.is_file()]
+    return emu, missing
 def extract(path, start, end):
     lines = path.read_text().splitlines()
     i = next(i for i,l in enumerate(lines) if l.startswith(start))
     j = next(i for i,l in enumerate(lines[i:], i) if l.startswith(end))
     return '\n'.join(lines[i:j+1])
 def main():
+    # --if-staged (host-only checkouts) defers; otherwise missing is a failure.
+    a2, missing = prerequisites()
+    if missing:
+        deferred = '--if-staged' in sys.argv[1:]
+        print(f"A2-3559 CSEG_XU/RMDIRP gate: {'DEFERRED' if deferred else 'FAIL'}: "
+              f"prerequisites missing: {', '.join(missing)}", file=sys.stderr)
+        return 0 if deferred else 1
     cut = PATCHED/'src/kernel/cutseg.s'; rmd = PATCHED/'src/bin/rmdir.s'
     xu = extract(cut, 'CSEG_XU', ':ret') + '\n'
     assert xu.splitlines()[-1].split()[-1] == 'rts'
@@ -229,8 +243,6 @@ SC_UNLINK inc UNLCALLS
         r = subprocess.run([str(MERLIN),'-v','h.s'], cwd=td, capture_output=True, text=True)
         if r.returncode!=0 or not (td/'h').exists():
             print(r.stdout[-3000:]); print(r.stderr[-1000:]); return 1
-        a2 = shutil.which('a2emu65')
-        assert a2, 'a2emu65 not on PATH'
         r = subprocess.run([a2,'--load',f'main:0x2000:{td}/h','--load',f'main:0x600:{tplp}','--pc','0x2000','--max-cycles','200000','--dump','main:0x400:0x60'], capture_output=True, text=True)
         out = r.stdout + r.stderr
         # a2emu65 prints dump as hex; parse hex bytes after dump marker if present
