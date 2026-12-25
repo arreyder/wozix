@@ -291,7 +291,7 @@ diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
 index af6f23b..7e50aee 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -929,3 +929,40 @@ PRC_TTYGEO
+@@ -943,3 +943,40 @@ PRC_TTYGEO
              jsr   KSEG_CALL
              da    PRC_TTYGEO_SG
              rts

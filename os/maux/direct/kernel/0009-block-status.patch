@@ -11,7 +11,7 @@ diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
 index 2755c10..2675abc 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -904,19 +904,21 @@ PMLI_RDBLK_CL
+@@ -920,19 +920,21 @@ PMLI_RDBLK_CL
              jsr   MLI
              dfb   $80
              da    PML_RDBLK_PRM

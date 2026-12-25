@@ -167,7 +167,7 @@ diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
 index 0f7fcf8..5d91be6 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -801,105 +801,6 @@ VR_OTHER
+@@ -815,105 +815,6 @@ VR_OTHER
              jmp   PRC_RET_OK_A
  :retmli     jmp   PRC_RET_MLI_A
  

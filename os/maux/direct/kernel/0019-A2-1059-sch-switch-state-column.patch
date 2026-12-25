@@ -38,7 +38,7 @@ index 2675abc..3eba4bd 100644
              inc   K_NOSWITCH
              cli
              jsr   MLI
-@@ -473,10 +470,7 @@ CSEG_SF     lda   #5                    ;direct: statfs is a call to
+@@ -489,10 +486,7 @@ CSEG_SF     lda   #5                    ;direct: statfs is a call to
              sta   PRC_PARM+7
              jsr   PCPY_MLI_PATH         ;path -> slot 0
              bcs   :ret                  ;posted
@@ -50,7 +50,7 @@ index 2675abc..3eba4bd 100644
              lda   #<PMLI_XFER_BUF       ;staged in Main
              sta   PRC_PARM+3
              lda   #>PMLI_XFER_BUF
-@@ -516,10 +510,7 @@ CSEG_LK     lda   #5                    ;direct: link(old, new)
+@@ -532,10 +526,7 @@ CSEG_LK     lda   #5                    ;direct: link(old, new)
              bcs   :ret                  ;posted
              jsr   PCPY_MLI_RAW          ;old -> slot 0
              bcs   :ret                  ;posted

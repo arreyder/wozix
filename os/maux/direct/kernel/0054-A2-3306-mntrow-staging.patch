@@ -21,7 +21,7 @@ diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
 index 5d91be6..53d3acf 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -775,7 +775,18 @@ VR_OTHER
+@@ -789,7 +789,18 @@ VR_OTHER
              bra   :send
  :umount     lda   #$F2
              bra   :send
@@ -41,7 +41,7 @@ index 5d91be6..53d3acf 100644
  :send       sta   :cmd
              inc   K_NOSWITCH
              cli
-@@ -788,11 +799,13 @@ VR_OTHER
+@@ -802,11 +813,13 @@ VR_OTHER
              lda   PRC_PARM
              cmp   #6
              bne   :retok

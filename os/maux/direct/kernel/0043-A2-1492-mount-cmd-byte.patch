@@ -22,7 +22,7 @@ diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
 index 0002e40..0f7fcf8 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -776,7 +776,7 @@ VR_OTHER
+@@ -790,7 +790,7 @@ VR_OTHER
  :umount     lda   #$F2
              bra   :send
  :mntrow     lda   #$F3
@@ -31,7 +31,7 @@ index 0002e40..0f7fcf8 100644
              inc   K_NOSWITCH
              cli
              jsr   MLI
-@@ -784,7 +784,22 @@ VR_OTHER
+@@ -798,7 +798,22 @@ VR_OTHER
              da    PRC_PARM
              sei
              stz   K_NOSWITCH

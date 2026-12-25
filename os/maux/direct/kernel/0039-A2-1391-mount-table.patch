@@ -17,7 +17,7 @@ diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
 index af6f23b..f553863 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -309,7 +309,7 @@ CSEG_SF     lda   #5                    ;direct: statfs is a call to
+@@ -323,7 +323,7 @@ CSEG_SF     lda   #5                    ;direct: statfs is a call to
              sta   K_CPY_MAIN
              lda   #>PMLI_XFER_BUF
              sta   K_CPY_MAIN+1
@@ -26,7 +26,7 @@ index af6f23b..f553863 100644
              sta   K_CPY_LEN
              jsr   COPYOUT_ENTRY
              jmp   PRC_RET_OK_A
-@@ -752,9 +752,10 @@ VR_OTHER
+@@ -766,9 +766,10 @@ VR_OTHER
              bne   :cp
              jmp   PRC_PB_OUT
  
@@ -38,7 +38,7 @@ index af6f23b..f553863 100644
              bcs   :bad
              jsr   PCPY_MLI_RAW      ;op 4 LOOPATT, 5 CLASSIFY
              bcs   :perr4            ;(LP_OP45, loopseg.s)
-@@ -762,57 +763,28 @@ VR_OTHER
+@@ -776,57 +777,28 @@ VR_OTHER
  :perr4      rts
  :bad        lda   #ERR_INVAL
              jmp   PRC_FAIL_A

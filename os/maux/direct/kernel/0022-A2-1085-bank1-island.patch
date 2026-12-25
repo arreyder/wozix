@@ -60,7 +60,7 @@ index a50f8c7..1e206d7 100644
              dfb   <PRC_TTYGEO
              dfb   <PRC_KILL
              dfb   <PRC_SIGNAL
-@@ -119,9 +119,9 @@ K_DISP_HI
+@@ -125,9 +125,9 @@ K_DISP_HI
              dfb   >PRC_PSTAT
              dfb   >PRC_CLOCK
              dfb   >PRC_FORK

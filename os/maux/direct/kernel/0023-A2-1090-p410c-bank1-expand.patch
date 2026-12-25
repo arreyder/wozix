@@ -81,7 +81,7 @@ index 1e206d7..c572e76 100644
              dfb   <PRC_TTYMODE
              dfb   <PRC_TCSETFG
              dfb   <PRC_CONT
-@@ -116,7 +116,7 @@ K_DISP_HI
+@@ -122,7 +122,7 @@ K_DISP_HI
              dfb   >PRC_WAIT
              dfb   >PRC_PIPE
              dfb   >PRC_BRK
@@ -90,7 +90,7 @@ index 1e206d7..c572e76 100644
              dfb   >PRC_CLOCK
              dfb   >PRC_FORK
              dfb   >B1_DUP2            ;A2-1085: the LC bank 1 island
-@@ -124,8 +124,8 @@ K_DISP_HI
+@@ -130,8 +130,8 @@ K_DISP_HI
              dfb   >B1_FDSTAT          ;A2-1085: the LC bank 1 island
              dfb   >PRC_TTYGEO
              dfb   >PRC_KILL

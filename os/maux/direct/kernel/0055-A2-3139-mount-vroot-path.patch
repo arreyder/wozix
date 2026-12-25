@@ -34,7 +34,7 @@ JSR/RTS frame, so page-1 stack depth is unchanged on success and error.
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -768,14 +768,14 @@ VR_OTHER
+@@ -782,14 +782,14 @@ VR_OTHER
  *-- VROOT parmlist passes through as the MLI parms: $F1 mount,
  *-- $F2 umount, $F3 the table rows. The Disk ][ bookkeeping
  *-- these replace has no ProDOS to serve on this kernel.
