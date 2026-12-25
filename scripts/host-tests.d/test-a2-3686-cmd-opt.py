@@ -70,6 +70,9 @@ PINNED = {
         # A2-3753: libmaux with both A2-3705 (PR #66) and A2-3525 (PR #71).
         38815,
         "8cb168298bcae39c50826aa61d07b2c7e2d11a51db78b9e3b63d600127608e9e",
+=======
+        41089,
+        "dd7a5a427b0dc26451f8a8f3deb68c1063c4f6e899e07bed1dca23ebef8ae631",
     ),
 }
 

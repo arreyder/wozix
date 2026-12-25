@@ -1,0 +1,77 @@
+From: apple2-lab (local port patch, not upstream)
+Subject: [PATCH] sha256sum: Slot-1 WPU streaming route (A2-3696)
+
+A2-3696 (A2-3687 RFC section 10): try the Slot-1 WPU fast plane
+(firmware/wpu-rp2350 ops 3-8, CAPS bit 0x10) through the SDK
+wpu_slot1_stream context before the CoGS one-shot offer. Seekable
+files stream in 512 B blocks under the fd-held
+/var/run/wpu-stream.lck lease (docs/architecture/
+slot1-wpu-streaming-ownership.md); contention, poll timeout, or
+ERR_NO_STREAM fails the context, rewinds to the saved offset, and
+falls through to the existing CoGS/software path with the digest
+unchanged. Non-seekable inputs (stdin/pipes) never attempt
+hardware, so nothing is consumed twice. WOZIX_NO_OFFLOAD=1 /
+WOZIX_OFFLOAD=0 force software inside the SDK probe.
+WOZIX_OFFLOAD_TRACE=1 prints "backend=slot1-wpu-stream" on stderr
+for the hardware route (the existing trace names the fallback).
+---
+--- a/sha256sum.c
++++ b/sha256sum.c
+@@ -14,6 +14,7 @@
+ #include <kstat.h>
+ #include <maux.h>
+ #include <offload.h>
++#include <wpu_slot1_stream.h>
+ 
+ #include "crypt.h"
+ #include "sha256.h"
+@@ -73,6 +74,49 @@
+ 	ssize_t n = 0;
+ 	const char *why;
+ 
++	/* A2-3696 (A2-3687 RFC section 10): Slot-1 WPU streaming first --
++	 * arbitrary file length in 512 B blocks through the SDK stream
++	 * context (fd-held lease; contention/timeout/ERR_NO_STREAM fail
++	 * the context and rewind below).  Non-seekable inputs (stdin,
++	 * pipes) never attempt hardware: nothing is consumed twice.
++	 * Any failure rewinds to the saved offset and falls through to
++	 * the CoGS offer / software path unchanged. */
++	{
++		off_t pos = lseek(fd, 0, SEEK_CUR);
++		if (pos >= 0) {
++			wpu_s1_sha256_ctx ctx;
++			int bad = 0;
++			wpu_s1_sha256_init(&ctx);
++			if (ctx.on_device) {
++				while ((n = read(fd, SHA_DATA, 512)) > 0) {
++					if (wpu_s1_sha256_update(&ctx, SHA_DATA,
++								 (size_t)n) != 0) {
++						bad = 1;
++						break;
++					}
++				}
++				if (n < 0)
++					bad = 2;
++				if (!bad &&
++				    wpu_s1_sha256_finish(&ctx, md) == 0) {
++					if (wpu_s1_stream_trace())
++						fprintf(stderr,
++							"sha256sum: %s: backend=slot1-wpu-stream\n",
++							f);
++					return 0;
++				}
++				if (bad == 2) {
++					weprintf("%s: read error:", f);
++					return 1;
++				}
++				if (lseek(fd, pos, SEEK_SET) < 0) {
++					weprintf("%s: read error:", f);
++					return 1;
++				}
++			}
++		}
++	}
++
+ 	(void)sz;
+ 	while (got < SHA_CAP &&
+ 	       (n = read(fd, SHA_DATA + got, SHA_CAP - got)) > 0)

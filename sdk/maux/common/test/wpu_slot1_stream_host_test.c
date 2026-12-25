@@ -1,0 +1,570 @@
+/* A2-3696: host tests for wpu_slot1_stream.c against a fake Slot-1
+ * fast-plane device (register semantics of firmware/wpu-rp2350 ops
+ * 3-8 implemented here; digests computed with the SDK software cores
+ * so device and SW routes are compared bit-for-bit).
+ *
+ *   cc -std=c99 -Wall -Wextra -Werror -DWPU_HOST_TEST -DWPU_S1_HOST_TEST \
+ *     -Isdk/maux/include sdk/maux/common/{wpu_offload,offload,wpu_svc,\
+ *     wpu_slot1_stream}.c sdk/maux/common/test/wpu_slot1_stream_host_test.c
+ *   (repeat with -fsanitize=address,undefined; scripts/test-wpu-slot1-stream-host.sh)
+ *
+ * Covers: arbitrary-length chunked streaming 0..65536 B, fd helpers
+ * (file + pipe routes), WOZIX_NO_OFFLOAD=1, two-process CONTENTION
+ * fallback, SIGKILL dead-owner lease reclaim + CTRL.RESET, bounded
+ * poll timeout (RESET + lease release + SW restart), ERR_NO_STREAM
+ * recovery, and WOZIX_OFFLOAD_TRACE=1 parsing. */
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+/* sdk sys/wait.h shadows the host one; declare waitpid directly and
+ * decode the status word by hand (Linux WIFSIGNALED/WTERMSIG). */
+extern pid_t waitpid(pid_t pid, int *status, int options);
+
+#include <kstat.h>
+#include <wpu.h>
+#include <wpu_svc.h>
+#include <wpu_slot1_stream.h>
+
+static int checks, fails;
+static void check(int cond, const char *what)
+{
+    ++checks;
+    if (!cond) { ++fails; printf("FAIL: %s\n", what); }
+}
+
+/* --- stubs for wpu_offload.c host build --- */
+static void *fake_base;
+void wpu_set_mmio_base(void *base) { fake_base = base; }
+void *wpu_mmio_base(void) { return fake_base; }
+int maux_kstat_hw(struct maux_kstat_hw *out)
+{
+    memset(out, 0, sizeof *out);
+    out->ver = MAUX_HW_VER;
+    return 0;                    /* caps 0: MMIO_V1 ops stay software */
+}
+
+/* --- fake Slot-1 fast-plane device --- */
+static uint8_t fake_caps = 0x1F;
+static uint8_t fake_status;
+static uint8_t fake_op, fake_lenlo, fake_lenhi;
+static uint8_t stage[4096];
+static unsigned stage_len;
+static uint8_t outbuf[32];
+static unsigned out_len, out_pos;
+static wpu_sha256_ctx dev_sha;
+static int dev_sha_active;
+static uint32_t dev_crc;
+static int dev_crc_active;
+static int fake_hang;            /* START never completes */
+static int fake_drop;            /* silently lose stream ctx after INIT */
+static unsigned reset_count;
+
+static void fake_reset_device(void)
+{
+    fake_status = 0;
+    fake_op = fake_lenlo = fake_lenhi = 0;
+    stage_len = out_len = out_pos = 0;
+    dev_sha_active = 0;
+    dev_crc_active = 0;
+    fake_hang = fake_drop = 0;
+    reset_count = 0;
+}
+
+uint8_t wpu_s1s_reg_read(unsigned reg)
+{
+    switch (reg) {
+    case WPU_S1_REG_ID0: return (uint8_t)'W';
+    case WPU_S1_REG_ID1: return (uint8_t)'P';
+    case WPU_S1_REG_SLOT: return 1;
+    case WPU_S1_REG_CAPS: return fake_caps;
+    case WPU_S1_REG_STATUS: return fake_status;
+    case WPU_S1_REG_OP: return fake_op;
+    case WPU_S1_REG_LENLO: return fake_lenlo;
+    case WPU_S1_REG_LENHI: return fake_lenhi;
+    case WPU_S1_REG_OUTLEN: return (uint8_t)out_len;
+    case WPU_S1_REG_OUTLEN + 1u: return (uint8_t)(out_len >> 8);
+    case WPU_S1_REG_FIFO:
+        if (out_pos < out_len)
+            return outbuf[out_pos++];
+        return 0;
+    default:
+        if (reg >= WPU_S1_REG_RES0 && reg < WPU_S1_REG_RES0 + 4u) {
+            unsigned i = reg - WPU_S1_REG_RES0;
+            return i < out_len ? outbuf[i] : 0;
+        }
+        return 0;
+    }
+}
+
+static void fake_exec(void)
+{
+    unsigned len = fake_lenlo | ((unsigned)fake_lenhi << 8);
+    out_len = out_pos = 0;
+    fake_status = WPU_S1_STATUS_DONE;
+    if (fake_hang) {
+        fake_status = WPU_S1_STATUS_BUSY;
+        return;
+    }
+    switch (fake_op) {
+    case WPU_S1_OP_SHA256_INIT:
+        wpu_sha256_init(&dev_sha);
+        wpu_sha256_update(&dev_sha, stage, len);
+        dev_sha_active = 1;
+        if (fake_drop)
+            dev_sha_active = 0;  /* rival RESET bumped reset_gen */
+        break;
+    case WPU_S1_OP_SHA256_UPDATE:
+        if (!dev_sha_active) {
+            fake_status = WPU_S1_STATUS_ERR | WPU_S1_ERR_NO_STREAM;
+            break;
+        }
+        wpu_sha256_update(&dev_sha, stage, len);
+        break;
+    case WPU_S1_OP_SHA256_FINAL:
+        if (!dev_sha_active) {
+            fake_status = WPU_S1_STATUS_ERR | WPU_S1_ERR_NO_STREAM;
+            break;
+        }
+        wpu_sha256_update(&dev_sha, stage, len);
+        wpu_sha256_finish(&dev_sha, outbuf);
+        out_len = 32;
+        dev_sha_active = 0;
+        break;
+    case WPU_S1_OP_CRC32_INIT:
+        dev_crc = 0xFFFFFFFFu;
+        dev_crc = wpu_crc32_update_sw(dev_crc, stage, len);
+        dev_crc_active = 1;
+        break;
+    case WPU_S1_OP_CRC32_UPDATE:
+        if (!dev_crc_active) {
+            fake_status = WPU_S1_STATUS_ERR | WPU_S1_ERR_NO_STREAM;
+            break;
+        }
+        dev_crc = wpu_crc32_update_sw(dev_crc, stage, len);
+        break;
+    case WPU_S1_OP_CRC32_FINAL: {
+        uint32_t v;
+        if (!dev_crc_active) {
+            fake_status = WPU_S1_STATUS_ERR | WPU_S1_ERR_NO_STREAM;
+            break;
+        }
+        dev_crc = wpu_crc32_update_sw(dev_crc, stage, len);
+        v = dev_crc ^ 0xFFFFFFFFu;
+        outbuf[0] = (uint8_t)v;
+        outbuf[1] = (uint8_t)(v >> 8);
+        outbuf[2] = (uint8_t)(v >> 16);
+        outbuf[3] = (uint8_t)(v >> 24);
+        out_len = 4;
+        dev_crc_active = 0;
+        break;
+    }
+    default:
+        fake_status = WPU_S1_STATUS_ERR | 1u;
+        break;
+    }
+    stage_len = 0;
+}
+
+void wpu_s1s_reg_write(unsigned reg, uint8_t val)
+{
+    switch (reg) {
+    case WPU_S1_REG_FIFO:
+        if (stage_len < sizeof stage)
+            stage[stage_len++] = val;
+        break;
+    case WPU_S1_REG_OP: fake_op = val; break;
+    case WPU_S1_REG_LENLO: fake_lenlo = val; break;
+    case WPU_S1_REG_LENHI: fake_lenhi = val; break;
+    case WPU_S1_REG_CTRL:
+        if ((val & WPU_S1_CTRL_RESET) != 0) {
+            reset_count++;
+            fake_status = 0;
+            dev_sha_active = 0;
+            dev_crc_active = 0;
+            stage_len = out_len = out_pos = 0;
+            fake_hang = 0;
+        } else if ((val & WPU_S1_CTRL_START) != 0) {
+            fake_exec();
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* wpu_offload.c host reg hooks: delegate to the fake window. */
+uint8_t wpu_reg_read(unsigned reg) { return wpu_s1s_reg_read(reg); }
+void wpu_reg_write(unsigned reg, uint8_t val) { wpu_s1s_reg_write(reg, val); }
+
+/* --- helpers --- */
+static char lease_path[128];
+static uint8_t pattern[70000];
+
+static void fill_pattern(void)
+{
+    size_t i;
+    for (i = 0; i < sizeof pattern; i++)
+        pattern[i] = (uint8_t)(i * 31u + (i >> 7) * 7u + 3u);
+}
+
+static int write_tmp(const uint8_t *data, size_t len)
+{
+    char tmpl[] = "/tmp/wpu-s1-data-XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0)
+        return -1;
+    if (len > 0 && write(fd, data, len) != (ssize_t)len) {
+        close(fd);
+        unlink(tmpl);
+        return -1;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0)
+        return -1;
+    return fd;
+}
+
+/* RFC section 10 caller pattern (mirrors the sha256sum patch):
+ * seekable -> HW attempt, rewind + caller SW on any failure. */
+static int stream_file_sha(int fd, uint8_t md[32], int *route)
+{
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    wpu_s1_sha256_ctx ctx;
+    uint8_t buf[512];
+    ssize_t n;
+    int bad = 0;
+    wpu_s1_sha256_init(&ctx);
+    if (ctx.on_device && pos >= 0) {
+        while ((n = read(fd, buf, sizeof buf)) > 0) {
+            if (wpu_s1_sha256_update(&ctx, buf, (size_t)n) != 0) {
+                bad = 1;
+                break;
+            }
+        }
+        if (n < 0)
+            return -1;
+        if (!bad && wpu_s1_sha256_finish(&ctx, md) == 0) {
+            *route = WPU_S1_ROUTE_SLOT1;
+            return 0;
+        }
+        if (lseek(fd, pos, SEEK_SET) < 0)
+            return -1;
+    } else if (ctx.on_device) {
+        wpu_s1_sha256_abort(&ctx);
+    }
+    {
+        wpu_sha256_ctx sw;
+        wpu_sha256_init(&sw);
+        while ((n = read(fd, buf, sizeof buf)) > 0)
+            wpu_sha256_update(&sw, buf, (size_t)n);
+        if (n < 0)
+            return -1;
+        wpu_sha256_finish(&sw, md);
+    }
+    *route = WPU_S1_ROUTE_SW;
+    return 0;
+}
+
+static int stream_file_crc(int fd, uint32_t *out, int *route)
+{
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    wpu_s1_crc32_ctx ctx;
+    uint8_t buf[512];
+    ssize_t n;
+    int bad = 0;
+    wpu_s1_crc32_init(&ctx);
+    if (ctx.on_device && pos >= 0) {
+        while ((n = read(fd, buf, sizeof buf)) > 0) {
+            if (wpu_s1_crc32_update(&ctx, buf, (size_t)n) != 0) {
+                bad = 1;
+                break;
+            }
+        }
+        if (n < 0)
+            return -1;
+        if (!bad && wpu_s1_crc32_finish(&ctx, out) == 0) {
+            *route = WPU_S1_ROUTE_SLOT1;
+            return 0;
+        }
+        if (lseek(fd, pos, SEEK_SET) < 0)
+            return -1;
+    } else if (ctx.on_device) {
+        wpu_s1_crc32_abort(&ctx);
+    }
+    {
+        uint32_t crc = 0xFFFFFFFFu;
+        while ((n = read(fd, buf, sizeof buf)) > 0)
+            crc = wpu_crc32_update_sw(crc, buf, (size_t)n);
+        if (n < 0)
+            return -1;
+        *out = crc ^ 0xFFFFFFFFu;
+    }
+    *route = WPU_S1_ROUTE_SW;
+    return 0;
+}
+
+static void test_sha_stream_sizes(void)
+{
+    static const size_t sizes[] = {0, 1, 63, 64, 511, 512, 1024, 4096,
+                                   4097, 65536, 70000 - 4464};
+    size_t si;
+    for (si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+        size_t len = sizes[si], off = 0;
+        wpu_s1_sha256_ctx ctx;
+        uint8_t md[32], expect[32];
+        wpu_offload_status_t st;
+        wpu_sha256_sw(pattern, len, expect);
+        st = wpu_s1_sha256_init(&ctx);
+        check(st == WPU_OFFLOAD_OK && ctx.on_device &&
+              ctx.route == WPU_S1_ROUTE_SLOT1, "sha init on device");
+        while (off < len) {
+            size_t n = 512;
+            if (n > len - off)
+                n = len - off;
+            check(wpu_s1_sha256_update(&ctx, pattern + off, n) == 0,
+                  "sha update 512B");
+            off += n;
+        }
+        if (len == 0)
+            check(wpu_s1_sha256_update(&ctx, pattern, 0) == 0, "sha upd 0");
+        check(wpu_s1_sha256_finish(&ctx, md) == 0, "sha finish");
+        check(memcmp(md, expect, 32) == 0, "sha digest == sw");
+        check(access(lease_path, F_OK) != 0, "lease released at finish");
+    }
+}
+
+static void test_crc_stream_sizes(void)
+{
+    static const size_t sizes[] = {0, 1, 511, 512, 4096, 5000, 65536};
+    size_t si;
+    for (si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+        size_t len = sizes[si], off = 0;
+        wpu_s1_crc32_ctx ctx;
+        uint32_t out = 0, expect;
+        wpu_s1_crc32_init(&ctx);
+        check(ctx.on_device && ctx.route == WPU_S1_ROUTE_SLOT1,
+              "crc init on device");
+        while (off < len) {
+            size_t n = 512;
+            if (n > len - off)
+                n = len - off;
+            check(wpu_s1_crc32_update(&ctx, pattern + off, n) == 0,
+                  "crc update 512B");
+            off += n;
+        }
+        expect = wpu_crc32_update_sw(0xFFFFFFFFu, pattern, len) ^ 0xFFFFFFFFu;
+        check(wpu_s1_crc32_finish(&ctx, &out) == 0, "crc finish");
+        check(out == expect, "crc == sw");
+    }
+}
+
+static void test_fd_helpers(void)
+{
+    static const size_t sizes[] = {0, 1, 511, 512, 4097, 65536};
+    size_t si;
+    for (si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+        size_t len = sizes[si];
+        uint8_t md[32], expect[32];
+        uint32_t crc = 0, cexpect;
+        int route = -1, fd = write_tmp(pattern, len);
+        check(fd >= 0, "tmpfile");
+        wpu_sha256_sw(pattern, len, expect);
+        check(stream_file_sha(fd, md, &route) == 0, "sha fd ok");
+        check(route == WPU_S1_ROUTE_SLOT1, "sha fd route slot1");
+        check(memcmp(md, expect, 32) == 0, "sha fd digest");
+        check(lseek(fd, 0, SEEK_SET) == 0, "rewind");
+        cexpect = wpu_crc32_update_sw(0xFFFFFFFFu, pattern, len) ^ 0xFFFFFFFFu;
+        check(stream_file_crc(fd, &crc, &route) == 0, "crc fd ok");
+        check(route == WPU_S1_ROUTE_SLOT1, "crc fd route slot1");
+        check(crc == cexpect, "crc fd digest");
+        close(fd);
+    }
+    /* pipe: non-seekable -> software route, exact digest */
+    {
+        int p[2], route = -1;
+        uint8_t md[32], expect[32];
+        uint32_t crc = 0;
+        check(pipe(p) == 0, "pipe");
+        check(write(p[1], pattern, 5000) == 5000, "pipe write");
+        close(p[1]);
+        wpu_sha256_sw(pattern, 5000, expect);
+        check(stream_file_sha(p[0], md, &route) == 0, "sha pipe ok");
+        check(route == WPU_S1_ROUTE_SW, "sha pipe route sw");
+        check(memcmp(md, expect, 32) == 0, "sha pipe digest");
+        close(p[0]);
+        check(pipe(p) == 0, "pipe2");
+        check(write(p[1], pattern, 5000) == 5000, "pipe2 write");
+        close(p[1]);
+        check(stream_file_crc(p[0], &crc, &route) == 0, "crc pipe ok");
+        check(route == WPU_S1_ROUTE_SW, "crc pipe route sw");
+        check(crc == (wpu_crc32_update_sw(0xFFFFFFFFu, pattern, 5000) ^
+                      0xFFFFFFFFu), "crc pipe digest");
+        close(p[0]);
+    }
+}
+
+static void test_no_offload(void)
+{
+    wpu_s1_sha256_ctx ctx;
+    uint8_t md[32], expect[32];
+    setenv("WOZIX_NO_OFFLOAD", "1", 1);
+    wpu_sha256_sw(pattern, 1000, expect);
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_SW, "no-offload init SW");
+    check(!ctx.on_device && ctx.route == WPU_S1_ROUTE_SW, "no-offload route");
+    check(wpu_s1_sha256_update(&ctx, pattern, 1000) != 0,
+          "no-offload ctx defers to caller SW");
+    wpu_sha256_sw(pattern, 1000, md);
+    check(memcmp(md, expect, 32) == 0, "no-offload digest");
+    check(access(lease_path, F_OK) != 0, "no-offload takes no lease");
+    unsetenv("WOZIX_NO_OFFLOAD");
+    setenv("WOZIX_OFFLOAD", "0", 1);
+    check(wpu_s1_stream_probe() == 0, "WOZIX_OFFLOAD=0 probe off");
+    unsetenv("WOZIX_OFFLOAD");
+    check(wpu_s1_stream_probe() == 1, "probe back on");
+}
+
+static void test_trace_env(void)
+{
+    unsetenv("WOZIX_OFFLOAD_TRACE");
+    check(!wpu_s1_stream_trace(), "trace unset");
+    setenv("WOZIX_OFFLOAD_TRACE", "1", 1);
+    check(wpu_s1_stream_trace(), "trace =1");
+    setenv("WOZIX_OFFLOAD_TRACE", "yes", 1);
+    check(!wpu_s1_stream_trace(), "trace exact-match only");
+    unsetenv("WOZIX_OFFLOAD_TRACE");
+}
+
+static void test_timeout(void)
+{
+    wpu_s1_sha256_ctx ctx;
+    uint8_t md[32], expect[32];
+    unsigned resets_before;
+    wpu_sha256_sw(pattern, 2048, expect);
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "timeout init ok");
+    fake_hang = 1;
+    resets_before = reset_count;
+    check(wpu_s1_sha256_update(&ctx, pattern, 512) != 0, "timeout upd fails");
+    check(ctx.failed && !ctx.on_device, "timeout ctx failed");
+    check(reset_count > resets_before, "timeout asserts RESET");
+    check(access(lease_path, F_OK) != 0, "timeout releases lease");
+    fake_hang = 0;
+    /* fd helper: hang at INIT -> internal SW restart, exact digest */
+    fake_hang = 1;
+    {
+        int fd = write_tmp(pattern, 2048), route = -1;
+        check(fd >= 0, "timeout tmpfile");
+        check(stream_file_sha(fd, md, &route) == 0, "timeout fd ok (sw)");
+        check(route == WPU_S1_ROUTE_SW, "timeout fd route sw");
+        check(memcmp(md, expect, 32) == 0, "timeout fd digest");
+        close(fd);
+    }
+    fake_hang = 0;
+    fake_reset_device();
+}
+
+static void test_err_no_stream(void)
+{
+    wpu_s1_sha256_ctx ctx;
+    uint8_t md[32], expect[32];
+    fake_drop = 1;
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "drop init ok");
+    check(wpu_s1_sha256_update(&ctx, pattern, 512) != 0, "drop upd fails");
+    check(ctx.failed, "drop ctx failed");
+    check(access(lease_path, F_OK) != 0, "drop releases lease");
+    fake_drop = 0;
+    wpu_sha256_sw(pattern, 1024, expect);
+    /* recovery: fresh stream exact */
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "recover init");
+    check(wpu_s1_sha256_update(&ctx, pattern, 1024) == 0, "recover upd");
+    check(wpu_s1_sha256_finish(&ctx, md) == 0, "recover finish");
+    check(memcmp(md, expect, 32) == 0, "recover digest");
+    /* fd helper under drop: internal SW restart exact */
+    fake_drop = 1;
+    {
+        int fd = write_tmp(pattern, 1024), route = -1;
+        check(stream_file_sha(fd, md, &route) == 0, "drop fd ok");
+        check(route == WPU_S1_ROUTE_SW, "drop fd route sw");
+        check(memcmp(md, expect, 32) == 0, "drop fd digest");
+        close(fd);
+    }
+    fake_drop = 0;
+    fake_reset_device();
+}
+
+static void test_contention_and_sigkill(void)
+{
+    int syncpipe[2];
+    pid_t child;
+    char byte;
+    wpu_s1_sha256_ctx ctx;
+    uint8_t md[32], expect[32];
+    unsigned resets_before;
+    int status;
+
+    wpu_sha256_sw(pattern, 4096, expect);
+    check(pipe(syncpipe) == 0, "sync pipe");
+    child = fork();
+    check(child >= 0, "fork");
+    if (child == 0) {
+        wpu_s1_sha256_ctx cctx;
+        close(syncpipe[0]);
+        if (wpu_s1_sha256_init(&cctx) != WPU_OFFLOAD_OK)
+            _exit(3);
+        (void)wpu_s1_sha256_update(&cctx, pattern, 512);
+        (void)!write(syncpipe[1], "R", 1);
+        close(syncpipe[1]);
+        sleep(10);
+        _exit(4);                /* unreachable when SIGKILLed */
+    }
+    close(syncpipe[1]);
+    check(read(syncpipe[0], &byte, 1) == 1, "child holds lease");
+    close(syncpipe[0]);
+
+    /* live owner: parent must contend to software, exact digest */
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_CONTENTION,
+          "live owner -> CONTENTION");
+    check(!ctx.on_device, "contention route SW");
+    wpu_sha256_sw(pattern, 4096, md);
+    check(memcmp(md, expect, 32) == 0, "cont digest exact (caller SW)");
+
+    /* SIGKILL the owner: kernel closes its fds; pid dies; reclaim. */
+    check(kill(child, SIGKILL) == 0, "sigkill child");
+    check(waitpid(child, &status, 0) == child, "reap child");
+    check((status & 0x7F) != 0 && (status & 0x7F) != 0x7F && (status & 0x7F) == SIGKILL, "child killed");
+
+    resets_before = reset_count;
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "reclaim init ok");
+    check(ctx.on_device && ctx.route == WPU_S1_ROUTE_SLOT1, "reclaim slot1");
+    check(reset_count > resets_before, "reclaim asserts CTRL.RESET");
+    check(wpu_s1_sha256_update(&ctx, pattern, 4096) == 0, "reclaim upd");
+    check(wpu_s1_sha256_finish(&ctx, md) == 0, "reclaim finish");
+    check(memcmp(md, expect, 32) == 0, "reclaim digest exact");
+    check(access(lease_path, F_OK) != 0, "lease gone after reclaim finish");
+}
+
+int main(void)
+{
+    snprintf(lease_path, sizeof lease_path, "/tmp/wpu-stream-test-%ld.lck",
+             (long)getpid());
+    unlink(lease_path);
+    wpu_s1_stream_set_lease_path(lease_path);
+    fill_pattern();
+    fake_reset_device();
+
+    test_trace_env();
+    test_sha_stream_sizes();
+    test_crc_stream_sizes();
+    test_fd_helpers();
+    test_no_offload();
+    test_timeout();
+    test_err_no_stream();
+    test_contention_and_sigkill();
+
+    unlink(lease_path);
+    printf("wpu_slot1_stream_host_test: %d checks, %d failures\n",
+           checks, fails);
+    return fails != 0;
+}

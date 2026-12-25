@@ -30,6 +30,7 @@
 #include "a2fpga_reducer.h" /* A2F_RDC_LANES_* */
 
 #include "crc32_core.h"
+#include <wpu_slot1_stream.h>   /* A2-3696 Slot-1 streaming */
 
 /* One reducer window; the guest buffer is static (no allocation). */
 #define CRC32_CHUNK 4096u
@@ -90,14 +91,72 @@ static int crc_fd(a2f_sdk_t *sdk, int fd, uint32_t *out, uint32_t *bytes)
     return 0;
 }
 
-static int crc_named(a2f_sdk_t *sdk, const char *name, int fd)
+/* A2-3696: Slot-1 WPU streaming attempt (A2-3687 RFC section 10).
+ * Seekable fds only: any hardware failure rewinds to the saved offset
+ * and the caller runs the existing reducer/software path unchanged.
+ * Returns 0 = done (*out and *bytes set), -1 = read error, 1 = try next. */
+static int crc_fd_slot1(int fd, uint32_t *out, uint32_t *bytes)
+{
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    wpu_s1_crc32_ctx ctx;
+    uint32_t nbytes = 0u;
+
+    if (pos < 0)
+        return 1;
+    wpu_s1_crc32_init(&ctx);
+    if (!ctx.on_device)
+        return 1;
+    for (;;) {
+        ssize_t n = read(fd, crc_buf, (unsigned)CRC32_CHUNK);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            wpu_s1_crc32_abort(&ctx);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        if (wpu_s1_crc32_update(&ctx, crc_buf, (size_t)n) != 0) {
+            if (lseek(fd, pos, SEEK_SET) < 0)
+                return -1;
+            return 1;
+        }
+        nbytes += (uint32_t)n;
+    }
+    if (wpu_s1_crc32_finish(&ctx, out) != 0) {
+        if (lseek(fd, pos, SEEK_SET) < 0)
+            return -1;
+        return 1;
+    }
+    *bytes = nbytes;
+    return 0;
+}
+
+static int crc_named(a2f_sdk_t *sdk, const char *name, int fd, int no_offload)
 {
     uint32_t crc = 0u;
     uint32_t bytes = 0u;
+    int sr = 1;
+
+    if (!no_offload)
+        sr = crc_fd_slot1(fd, &crc, &bytes);
+    if (sr == 0) {
+        if (wpu_s1_stream_trace())
+            fprintf(stderr, "crc32: %s: backend=slot1-wpu-stream\n", name);
+        printf("%08lx %lu %s\n", (unsigned long)crc,
+               (unsigned long)bytes, name);
+        return 0;
+    }
+    if (sr < 0) {
+        fprintf(stderr, "crc32: %s: read error\n", name);
+        return 1;
+    }
     if (crc_fd(sdk, fd, &crc, &bytes) != 0) {
         fprintf(stderr, "crc32: %s: read error\n", name);
         return 1;
     }
+    if (wpu_s1_stream_trace())
+        fprintf(stderr, "crc32: %s: backend=sw\n", name);
     printf("%08lx %lu %s\n", (unsigned long)crc, (unsigned long)bytes, name);
     return 0;
 }
@@ -153,7 +212,7 @@ int main(int argc, char **argv)
             continue; /* option */
         }
         if (strcmp(a, "-") == 0) {
-            rc |= crc_named(&sdk, "-", 0);
+            rc |= crc_named(&sdk, "-", 0, no_offload);
             files = 1;
         } else {
             int fd = open(a, O_RDONLY);
@@ -161,14 +220,14 @@ int main(int argc, char **argv)
                 fprintf(stderr, "crc32: %s: cannot open\n", a);
                 rc = 1;
             } else {
-                rc |= crc_named(&sdk, a, fd);
+                rc |= crc_named(&sdk, a, fd, no_offload);
                 close(fd);
             }
             files = 1;
         }
     }
     if (!files) {
-        rc |= crc_named(&sdk, "-", 0);
+        rc |= crc_named(&sdk, "-", 0, no_offload);
     }
     return rc;
 }
