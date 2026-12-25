@@ -223,7 +223,7 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fw_armed_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fw_armed_plain
 	@echo "== armed Slot-1 fast plane tests (plain) =="
-	$(CC) $(CFLAGS) $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c uov_verify.c $(SLOT1_FAST_SRC) \
+	$(CC) $(CFLAGS) $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c wpu_predict.c uov_verify.c $(SLOT1_FAST_SRC) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fast_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fast_plain
 	@echo "== W5500 SPI seam tests (plain) =="
@@ -298,7 +298,7 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_w5500_spi_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-	        $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c uov_verify.c $(SLOT1_FAST_SRC) \
+	        $(SLOT1_FAST_CFLAGS) $(SRCS) wpu_mmio.c wpu_predict.c uov_verify.c $(SLOT1_FAST_SRC) \
 	        -o $(BUILD)/test_wpu_a2pico2_slot1_fast_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_fast_san && \
