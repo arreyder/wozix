@@ -1152,6 +1152,18 @@ static uint8_t do_destroy(void)
     e = named(1, 0);
     if (e)
         return e;
+    /* A2-3692: SYS_XUNLINK tags the count, $81 file only, $82 directory
+     * only.  Checked here, on the node about to be removed. */
+    if (arg[0] & 0x80) {
+        if (arg[0] == 0x81) {
+            if (mx_is_dir(&node))
+                return E_ISDIR;
+        } else if (arg[0] != 0x82) {
+            return E_PARAM;
+        } else if (!mx_is_dir(&node)) {
+            return E_NOTDIR;
+        }
+    }
     if (ino == 1 || !(node.mode & 0200))
         return E_ACCESS;
     for (i = 0; i < PD_MAXFD; i++)
@@ -1637,7 +1649,7 @@ uint8_t pd_call(uint8_t cmd, uint16_t list)
     i = (uint8_t)(cmd - 0xC0);
     if (pd_cin(arg, parms, plens[i]))
         return E_PARAM;
-    if (arg[0] != pcounts[i] &&
+    if (arg[0] != pcounts[i] && !(cmd == 0xC1 && (arg[0] & 0x80)) &&
         (cmd != 0xC4 || (arg[0] != 11 && arg[0] != 12)))
         return E_PCOUNT;    /* A2-2465/A2-2800: GET_FILE_INFO may ask for EOF/mode */
 #ifdef A2_TMPFS

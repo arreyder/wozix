@@ -22,7 +22,7 @@ static void zero_bytes(uint8_t *bytes, unsigned length)
 
 enum { ROOT_FS = 0x01, BAD_REF = 0x43, MISSING = 0x46, DUP = 0x47,
        FULL = 0x48, EOF_CODE = 0x4c, ACCESS = 0x4e, PARAM = 0x53,
-       NOTDIR = 0xec, NOTEMPTY = 0xee };    /* pdos.c E_NOTDIR / E_NOTEMPTY */
+       NOTDIR = 0xec, ISDIR = 0xed, NOTEMPTY = 0xee };    /* pdos.c E_NOTDIR etc. */
 
 static struct entry {
     char name[31];
@@ -373,6 +373,15 @@ static uint8_t names(uint8_t cmd, uint16_t list)
         return 0;
     }
     if (cmd == 0xc1) {
+        uint8_t count;
+        if (b59_copy_in(0, &count, list, 1))
+            return PARAM;
+        if (count & 0x80) {             /* A2-3692: SYS_XUNLINK, see pdos.c */
+            if (count != 0x81 && count != 0x82)
+                return PARAM;
+            if (dir != (count == 0x82))
+                return dir ? ISDIR : NOTDIR;
+        }
         if (is_root(entry) || !may_remove(parent, entry))
             return ACCESS;
         if (dir && file_count(entry))   /* A2-1820: rmdir needs it empty */

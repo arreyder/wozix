@@ -67,7 +67,9 @@ unchanged.
 A2-3633 measured the SYS_XUNLINK candidate on trunk `1117b0e4`: Bank-59 ends
 at `$B499` plain and `$B486` `--tmpfs`, one byte below trunk's `$B49A`/`$B487`,
 because the candidate's flat kernel moves the `kbind.h` kernel addresses that
-Bank-59 compiles in.
+Bank-59 compiles in. A2-3692 then moved the direct type check into `pdos.c`:
+`$B4DD` plain (+68 B) and `$B4C3` `--tmpfs` (+61 B), and the direct flat kernel
+ends at `$A3E1` (1031 B free; the flat body it replaces left 933 B).
 
 ## Main RAM
 
@@ -77,8 +79,8 @@ Bank-59 compiles in.
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
 | LSEG | `$1300-$1A84` | **124 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A443` | 33,859 B (`KSEG_LOW`; the direct kernel build); **933 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$A443-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (933 B now) |
+| Flat kernel | `$2000-$A3E1` | 33,761 B (`KSEG_LOW`; the direct kernel build); **1031 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$A3E1-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1031 B now) |
 | `__init` | `$A800-$B3E2` | **29 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |

@@ -18,7 +18,13 @@
  *                            rendezvous really swaps the type
  *                            between check and destroy.
  *
- * Prints one XP line per mode; exit 0 iff the expected outcome holds.
+ *   direct   A2-3692: syscall 37 itself, [mode, path], no SDK
+ *            fallback and no userland type check. Mismatched types
+ *            must fail $EC/$ED with the operand surviving, matching
+ *            types must succeed, on tmpfs and on the Minix root. A
+ *            kernel without the typed destroy answers $E2 and fails.
+ *
+ * Prints one XP line per case; exit 0 iff the expected outcome holds.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -154,6 +160,54 @@ static int run_race(int dir_to_file, int negative)
     return (rc != 0 && alive && alive_dir) ? 0 : 1;
 }
 
+/* One SYS_XUNLINK (37): parm {mode, pathptr}. */
+static unsigned char xunlink(unsigned char mode, const char *path)
+{
+    static unsigned char mbuf[66];
+    static unsigned char parm[3];
+    unsigned n = (unsigned)strlen(path);
+    memcpy(mbuf + 1, path, n);
+    mbuf[0] = (unsigned char)n;
+    parm[0] = mode;
+    parm[1] = (unsigned char)(unsigned)mbuf;
+    parm[2] = (unsigned)(unsigned)mbuf >> 8;
+    return maux_syscall(37, parm);
+}
+
+static int typed(const char *tag, const char *what, unsigned char mode,
+                 const char *path, unsigned char want, int survives)
+{
+    struct stat st;
+    unsigned char e = xunlink(mode, path);
+    int alive = (stat(path, &st) == 0);
+    int ok = (e == want && alive == survives);
+    printf("XP direct %s %s e=%02X alive=%d %s\n", tag, what, e, alive,
+           ok ? "ok" : "BAD");
+    return ok ? 0 : 1;
+}
+
+/* mode 1 = XUNLINK_FILE, 2 = XUNLINK_DIR */
+static int run_direct(const char *tag, const char *d, const char *f)
+{
+    int bad = 0;
+    unlink(d);
+    rmdir(d);
+    unlink(f);
+    rmdir(f);
+    if (mkdir(d, 0755) != 0 || touch(f, "keep\n") != 0) {
+        printf("XP direct %s setup fail\n", tag);
+        return 1;
+    }
+    bad += typed(tag, "dir-on-file", 2, f, 0xEC, 1);
+    bad += typed(tag, "file-on-dir", 1, d, 0xED, 1);
+    bad += typed(tag, "mode-0", 0, f, 0x53, 1);
+    bad += typed(tag, "mode-3", 3, f, 0x53, 1);
+    bad += typed(tag, "file-on-file", 1, f, 0x00, 0);
+    bad += typed(tag, "dir-on-dir", 2, d, 0x00, 0);
+    bad += typed(tag, "missing", 1, f, 0x46, 0);
+    return bad;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -166,6 +220,12 @@ int main(int argc, char **argv)
         return run_race(0, 0);
     if (strcmp(argv[1], "negctl") == 0)
         return run_race(1, 1);
+    if (strcmp(argv[1], "direct") == 0) {
+        int bad = run_direct("tmpfs", "/tmp/xt.d", "/tmp/xt.f");
+        bad += run_direct("minix", "/root/xm.d", "/root/xm.f");
+        printf("XP direct bad=%d\n", bad);
+        return bad ? 1 : 0;
+    }
     printf("XP usage\n");
     return 2;
 }

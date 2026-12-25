@@ -13,12 +13,17 @@ image), using the card's own /bin/rmdir, /bin/rm and the SDK:
   * parent traversal: rmdir -p removes a nested Minix chain; with a
     non-empty parent it removes the leaf, reports failure, and the
     parent (and its keeper file) survive.
+  * syscall 37 called directly by the probe (no SDK fallback, no
+    userland type check), on tmpfs and Minix: mismatches answer
+    $EC/$ED and the operand survives, matches succeed. This is the
+    part that fails on a kernel whose slot 37 refuses $E2.
   * controlled concurrent replacement (probe built from
     os/maux/direct/test/xunlink_probe.c, staged only into this
     disposable card copy): a forked child swaps the operand type
     (dir->file, file->dir) between the parent's stat and its delete.
-    The typed path refuses (ENOTDIR/EISDIR) and the replacement
-    survives both ways; the negative control -- the same rendezvous
+    The delete refuses (ENOTDIR/EISDIR) and the replacement
+    survives both ways (the SDK fallback passes this too: the swap
+    precedes its own GFI); the negative control -- the same rendezvous
     ending in a raw MLI DESTROY -- deletes the replacement file,
     proving the swap really lands between check and destroy.
 
@@ -77,6 +82,7 @@ steps = [
     '{ mkdir -p /root/xv/a/b; echo keep >/root/xv/a/keep;'
     ' rmdir -p /root/xv/a/b; echo RP2=$?; cat /root/xv/a/keep;'
     ' rm /root/xv/a/keep; rmdir -p /root/xv/a; echo RP3=$?; }' + L,
+    '{ xunlinkprobe direct; echo XD=$?; }' + L,
     '{ xunlinkprobe dirfile; echo DF=$?; }' + L,
     '{ xunlinkprobe filedir; echo FD=$?; }' + L,
     '{ xunlinkprobe negctl; echo NC=$?; }' + L,
@@ -122,6 +128,14 @@ check('RN=1' in text and 'RN2=0' in text, 'rmdir of a non-empty dir fails; after
 check('RP=0' in text and 'LX=1' in text, 'rmdir -p removes the nested chain')
 check('RP2=1' in text and 'keep' in text and 'RP3=0' in text,
       'rmdir -p stops at the non-empty parent (survives with keeper), then completes')
+for tag in ('tmpfs', 'minix'):
+    for case, e, alive in (('dir-on-file', 'EC', 1), ('file-on-dir', 'ED', 1),
+                           ('mode-0', '53', 1), ('mode-3', '53', 1),
+                           ('file-on-file', '00', 0), ('dir-on-dir', '00', 0),
+                           ('missing', '46', 0)):
+        check('XP direct %s %s e=%s alive=%d ok' % (tag, case, e, alive) in text,
+              'syscall 37 %s %s: e=$%s alive=%d' % (tag, case, e, alive))
+check('XD=0' in text, 'probe direct exit 0')
 m = re.search(r'(?m)^XP mode=dirfile rc=(-?\d+) errno=(-?\d+) e=([0-9A-F]{2}) alive=(\d) alive_dir=(\d)$', text)
 check( revealed(m) and m.group(1) != '0' and m.group(2) == '20' and m.group(4) == '1' and m.group(5) == '0',
        'race dir->file: rmdir refuses ENOTDIR(20), replacement file survives')

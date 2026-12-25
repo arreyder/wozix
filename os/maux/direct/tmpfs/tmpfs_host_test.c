@@ -239,7 +239,22 @@ int main(void)
     CHECK(backend_call(0xc6) == ROOT_FS, "cd /usr is not the tmpfs's -> E_CALL");
     mli_path(1, "/tmp/a2t/f2");
     CHECK(backend_call(0xc1) == 0, "rm /tmp/a2t/f2 -> 0");
-    mli_path(1, "/tmp/a2t");
+    /* A2-3692: SYS_XUNLINK tags the DESTROY count ($81 file, $82 dir). */
+    mli_path(0x81, "/tmp/a2t");
+    CHECK(backend_call(0xc1) == 0xed, "typed FILE destroy of a directory -> ISDIR");
+    mli_create("/tmp/a2t/t", 0xc3, 0x04, 0, 1);
+    CHECK(backend_call(0xc0) == 0, "create /tmp/a2t/t");
+    mli_path(0x82, "/tmp/a2t/t");
+    CHECK(backend_call(0xc1) == 0xec, "typed DIR destroy of a file -> NOTDIR");
+    mli_path(0x83, "/tmp/a2t/t");
+    CHECK(backend_call(0xc1) == PARAM, "unknown typed mode -> PARAM");
+    mli_path(0x81, "/tmp/a2t/t");
+    CHECK(backend_call(0xc1) == 0, "typed FILE destroy of the surviving file -> 0");
+    mli_create("/tmp/a2t/td", 0xc3, 0x04, 0, 1);
+    CHECK(backend_call(0xc0) == 0, "create /tmp/a2t/td");
+    mli_path(0x81, "/tmp/a2t/td");
+    CHECK(backend_call(0xc1) == 0, "typed destroy of td -> 0");
+    mli_path(0x82, "/tmp/a2t");
     CHECK(backend_call(0xc1) == 0, "rmdir /tmp/a2t (empty) -> 0");
     mli_path(10, "/tmp/a2t");
     CHECK(backend_call(0xc4) == MISSING, "/tmp/a2t is gone -> MISSING");

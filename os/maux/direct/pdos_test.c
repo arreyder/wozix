@@ -307,7 +307,12 @@ static void check_lookup_cache(void)
           "rename invalidates non-last path");
     CHECK(mli_path(0xC1, 1, new) == 0 && gfi(new) == 0x46, "unlink invalidates path");
     CHECK(create(dir, 0x0F, 0, 0x0D) == 0 && gfi(dir) == 0, "mkdir visible");
-    CHECK(mli_path(0xC1, 1, dir) == 0 && gfi(dir) == 0x46, "rmdir invalidates path");
+    /* A2-3692: SYS_XUNLINK tags the count ($81 file only, $82 dir only). */
+    CHECK(mli_path(0xC1, 0x81, dir) == 0xED && gfi(dir) == 0, "typed FILE keeps a dir");
+    CHECK(mli_path(0xC1, 0x83, dir) == 0x53 && gfi(dir) == 0, "typed mode 3 refused");
+    CHECK(gfi("/etc/motd") == 0 && mli_path(0xC1, 0x82, "/etc/motd") == 0xEC &&
+          gfi("/etc/motd") == 0, "typed DIR keeps a file");
+    CHECK(mli_path(0xC1, 0x82, dir) == 0 && gfi(dir) == 0x46, "rmdir invalidates path");
 }
 
 /* A2-2961: the parent-directory block hint.  A sequential walk of a

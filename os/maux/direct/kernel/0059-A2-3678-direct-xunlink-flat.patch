@@ -1,25 +1,24 @@
-From ebc83374f7986bc5e7702ea020a366c7cd7dd19b Mon Sep 17 00:00:00 2001
+From e377bc5d26fadf4210eaccee94b862825b1594e1 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Fri, 25 Dec 2026 05:33:32 -0600
-Subject: [PATCH] direct: SYS_XUNLINK (37) runs flat -- atomic typed DESTROY
- (A2-3678)
+Date: Fri, 25 Dec 2026 07:37:11 -0600
+Subject: [PATCH] direct: SYS_XUNLINK (37) typed DESTROY through PRC_UNLINK
+ (A2-3678, A2-3692)
 
-The direct image never cuts over, so the CSEG_XU guard trampoline
-could only refuse ERR_NOSYS there (0021) and every direct deletion
-degraded to a racy userland GET_FILE_INFO + DESTROY pair (PR #66
-KERN-01). Run the typed destroy flat at CSEG_XU_TRAMP instead
-(CSEG_SF/LK precedent): RAW staging, PMLI_GFI_CALL type check
-(file_type $0F or storage $0D), PRC_FILE_BUSY, LZ_INVAL_CN and
-PML_DSTRY_CLL in one syscall body. Play keeps CSEG_XU post-cutover.
+The direct image never cuts over, so the CSEG_XU guard could only
+refuse ERR_NOSYS there (0021), leaving userland a racy GET_FILE_INFO
++ DESTROY pair. CSEG_XU_TRAMP now tags the parm count with $80 and
+joins PRC_UNLINK (VFS hook, path translation, busy check, tag drop,
+DESTROY); pdos and tmpfs check the type on the node they remove.
 ---
- src/kernel/procdev.s | 70 +++++++++++++++++++++++++++++++++++++++-----
- 1 file changed, 63 insertions(+), 7 deletions(-)
+ src/kernel/procdev.s  | 21 ++++++++++++++-------
+ src/kernel/procfile.s |  4 ++--
+ 2 files changed, 16 insertions(+), 9 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index e0116bc..7a6936c 100644
+index e0116bc..1de7917 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -229,12 +229,68 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
+@@ -229,12 +229,19 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
  :ret        rts
  CSEG_RN_TRAMP
              jmp   CSEG_REFUSE     ;direct: no cutover, so no CSEG
@@ -27,73 +26,24 @@ index e0116bc..7a6936c 100644
 -*-- 32/33 shape: pre-cutover refuse ERR_NOSYS (the SDK's
 -*-- typed_destroy then degrades to bare DESTROY); post-
 -*-- cutover KSEG_CALL reaches CSEG_XU under bank 1.
-+*-- CSEG_XU_TRAMP -- kdisp 37 (A2-3678, PR #66 KERN-01): the
-+*-- direct image never cuts over, so the CSEG guard shape can
-+*-- only refuse -- every direct deletion then degraded to a
-+*-- racy userland GET_FILE_INFO + DESTROY pair. Direct instead
-+*-- runs the typed destroy FLAT here (the CSEG_SF/LK flat-move
-+*-- precedent): RAW path staging so native VFS paths (/tmp,
-+*-- /mnt) reach the same GFI the SDK's stat() sees, the type
-+*-- check, and DESTROY in this one syscall body -- PMLI_GFI_CALL
-+*-- and PML_DSTRY_CLL both bracket with K_NOSWITCH and no other
-+*-- process is scheduled inside the handler, so the operand's
-+*-- type cannot change between check and destroy. Play images
-+*-- keep the CSEG guard + CSEG_XU body (patch 0047). A directory
-+*-- is file_type $0F (ProDOS and pdos type_of alike) or storage
-+*-- $0D (pdos storage_of, the SDK typed_destroy fallback twin).
++*-- CSEG_XU_TRAMP -- kdisp 37 (A2-3692). Direct never cuts
++*-- over, so no CSEG: tag the DESTROY count with $80 (mode
++*-- FILE $81, DIR $82) and take PRC_UNLINK's own path. The
++*-- file system checks the type on the node it removes, in
++*-- the one MLI call. Play images keep CSEG_XU (0047).
  CSEG_XU_TRAMP
 -            jmp   CSEG_REFUSE     ;direct: no cutover, so no CSEG
 +            lda   #3              ;mode + pathname ptr
 +            jsr   PCPI_CALLPARM
 +            bcs   :xuret          ;posted (bad parm block)
-+            lda   PRC_PARM        ;mode
-+            cmp   #XUNLINK_FILE
-+            beq   :xumodeok
-+            cmp   #XUNLINK_DIR
-+            beq   :xumodeok
-+            lda   #ERR_INVAL
-+            jmp   PRC_FAIL_A
-+:xumodeok  jsr   PCPY_MLI_RAW    ;virtual path staged (VR_PEND)
-+            bcs   :xuret          ;posted
-+            lda   #<PRC_PATHBUF
-+            sta   PML_GFI_PARMS+MLI_PATHLO
-+            lda   #>PRC_PATHBUF
-+            sta   PML_GFI_PARMS+MLI_PATHHI
-+            jsr   PMLI_GFI_CALL   ;synthetic/VFS/ProDOS GFI
-+            beq   :xugfiok
-+            jmp   PRC_FAIL_A      ;GFI errno (missing etc.)
-+:xugfiok   lda   PML_GFI_PARMS+MLI_GFI_FTYPE
-+            cmp   #$0F            ;directory file_type
-+            beq   :xuisdir
-+            lda   PML_GFI_PARMS+7 ;storage byte
-+            cmp   #$0D            ;subdir storage type
-+            beq   :xuisdir
-+            lda   PRC_PARM        ;not a directory
-+            cmp   #XUNLINK_DIR
-+            bne   :xudestroy
-+            lda   #ERR_NOTDIR
-+            jmp   PRC_FAIL_A
-+:xuisdir   lda   PRC_PARM
-+            cmp   #XUNLINK_FILE
-+            bne   :xudestroy
-+            lda   #ERR_ISDIR
-+            jmp   PRC_FAIL_A
-+:xudestroy jsr   PRC_FILE_BUSY    ;open/parked = refuse $50
-+            bcs   :xuret          ;posted
-+            jsr   LZ_INVAL_CN     ;PRC_UNLINK's tag drop
-+            lda   #1              ;MLI DESTROY param_count
-+            sta   PRC_PARM        ;(never the XUNLINK mode)
-+            lda   #<PRC_PATHBUF
-+            sta   PRC_PARM+MLI_PATHLO
-+            lda   #>PRC_PATHBUF
-+            sta   PRC_PARM+MLI_PATHHI
-+            jsr   PML_DSTRY_CLL
-+            jmp   PRC_RET_MLI_A
++            lda   #$80
++            tsb   PRC_PARM
++            jmp   PRC_UNLINK_GO
 +:xuret      rts
  *-- CSEG_GUARD -- shared K_CUTDONE gate for the SA/RN/XU
  *-- trampolines (A2-3535 flat reclaim): each trampoline is
  *-- `jsr CSEG_GUARD; da <target>; rts`. Post-cutover the guard
-@@ -248,8 +304,8 @@ CSEG_XU_TRAMP
+@@ -248,8 +255,8 @@ CSEG_XU_TRAMP
  *-- A2-746 false-success bug); segment-less images keep their
  *-- own ERR_NOSYS stub in procdevs.s.
  *-- (CSEG_GUARD deleted in direct images by 0021: no cutover,
@@ -104,6 +54,22 @@ index e0116bc..7a6936c 100644
  CSEG_REFUSE lda   #ERR_NOSYS
              jmp   PRC_FAIL_A
  *-- A2-747: the kdisp 34/35 guards are GONE -- CSEG_SF/
+diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
+index 98247c4..8405df7 100644
+--- a/src/kernel/procfile.s
++++ b/src/kernel/procfile.s
+@@ -99,9 +99,9 @@ PRC_CREAT
+ PRC_UNLINK
+             lda   #3
+             jsr   PCPI_CALLPARM
+-            bcc   :parmsok
++            bcc   PRC_UNLINK_GO
+             rts
+-:parmsok    ldy   #VH_UNLNK         ;A2-625: VFS first
++PRC_UNLINK_GO ldy #VH_UNLNK         ;A2-625: VFS first
+             jsr   PCPY_VFSP
+             bcc   :pathok
+             rts
 -- 
 2.53.0
 
