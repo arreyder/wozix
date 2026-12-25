@@ -48,13 +48,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import a2_typist as T  # noqa: E402
 
 CASES = ("concurrent", "relisten", "peer-fin", "reap", "quotas",
-         "line-ends", "bulk", "full-duplex")
+         "line-ends", "bulk", "full-duplex",
+         "fin-stuck")
 CYCLES_PER_S = T.CYCLES_PER_S
 TD_INITIAL = b"\xff\xfb\x03\xff\xfb\x01"
 
@@ -96,6 +98,20 @@ int main(void)
             line[9] = 0x8Du;            /* maux CR line ending */
             if (put(line, 10u))
                 return 3;
+        }
+        return 0;
+    }
+#elif defined(WIREPROBE_STUCK)
+    {
+        /* RELAY-01: never read stdin, and keep writing from the start (10 a
+         * second for 40 s), across the client's paste and FIN. */
+        unsigned i;
+        if (put((const unsigned char *)"$ ", 2u))
+            return 3;
+        for (i = 0; i < 400u; ++i) {
+            if (put((const unsigned char *)".", 1u))
+                return 3;
+            usleep(100000ul);
         }
         return 0;
     }
@@ -578,6 +594,54 @@ def case_full_duplex(card):
     return checks, data
 
 
+def case_fin_stuck(card):
+    c = card.copy("fin-stuck")
+    d = card.tmp / "fin-stuck"
+    d.mkdir(exist_ok=True)
+    cmdline = d / "noinetd"
+    cmdline.write_text("noinetd\n")
+    card.put(cmdline, "/boot/cmdline", disk=c)
+    conf = d / "st.conf"
+    conf.write_text("23 tcp /bin/a2wirestk\n")
+    card.put(conf, "/root/st.conf", disk=c)
+    helper = card.compile_probe("a2wirestk", "WIREPROBE_STUCK")
+    card.put(helper, "/bin/a2wirestk", mode="755", disk=c, gid=2048)
+    extra = ["--on", "a2e0$",
+             "inetd --max-sessions 1 --direct -f /root/st.conf "
+             ">/root/inetd-st.log 2>&1 &\\r"]
+    # 48 lines overfill the PTY ring and the RX queue, so input is left in
+    # the socket (session still active at the FIN); 12 lines all leave the
+    # socket but stay queued behind the PTY (draining at the FIN).
+    for name, lines in (("full", 48), ("queued", 12)):
+        keys = (T.BURST + (b"p" * 30 + b"\r") * lines + T.END_BURST +
+                T.NOPROMPT + T.HANGUP)
+        (d / (name + ".keys")).write_bytes(keys)
+        extra += ["--w5100-type", "23", str(d / (name + ".keys")),
+                  str(d / (name + ".res")), "0"]
+    (d / "req").write_bytes(b"")
+    extra += ["--w5100-http", "23", str(d / "req"), str(d / "res")]
+    log, _ = card.simrun("fin-stuck", c, extra, 260_000_000, timeout=600)
+    http = parse_w5http(log)
+    typ = T.parse_w5type(log)
+    h = [http.get(i, {}) for i in range(3)]
+    held = [round((x["close"] - x["connect"]) / float(CYCLES_PER_S), 2)
+            if x.get("close", 0) else None for x in h[:2]]
+    checks = [
+        ("both clients pasted, then sent FIN",
+         all(typ.get(i, {}).get("hung") and typ[i]["bursts"] == 1
+             for i in (0, 1))),
+        ("full RX queue: the FIN session is closed within 10 s although "
+         "the child keeps writing", held[0] is not None and held[0] < 10),
+        ("input queued at the FIN: closed within 10 s as well",
+         held[1] is not None and held[1] < 10),
+        ("each child was reaped and the single slot readmitted a client",
+         h[0].get("close", 0) > 0 and h[1].get("close", 0) > 0 and
+         h[1].get("connect", 0) > h[0]["close"] and
+         h[2].get("connect", 0) > h[1]["close"] and h[2].get("bytes", 0) > 0),
+    ]
+    return checks, {"http": http, "held_seconds": held}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", required=True)
@@ -602,13 +666,12 @@ def main():
     if args.out:
         os.makedirs(args.out, exist_ok=True)
     tmp = Path(args.out) if args.out else Path(
-        subprocess.check_output(["mktemp", "-d", "-p", "/tmp",
-                                 "a2-3525-event-"]).decode().strip())
+        tempfile.mkdtemp(prefix="a2-3525-event-"))
     card = Card(tmp, args)
     fn = {"concurrent": case_concurrent, "relisten": case_relisten,
           "peer-fin": case_peer_fin, "reap": case_reap, "quotas": case_quotas,
           "line-ends": case_line_ends, "bulk": case_bulk,
-          "full-duplex": case_full_duplex}
+          "full-duplex": case_full_duplex, "fin-stuck": case_fin_stuck}
     report, bad, err, total = {}, [], [], 0
     for name in cases:
         try:

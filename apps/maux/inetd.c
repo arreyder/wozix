@@ -173,6 +173,7 @@ static int is_telnet(const struct inetd_service *svc)
 #define INETD_ROUND_READS 16            /* child reads per session per round */
 #define INETD_RETRY_TICKS INETD_SESSION_FAST_TICKS
 #define INETD_DRAIN_TICKS 30            /* graceful FIN / SIGTERM flush bound */
+#define INETD_FIN_INPUT_TICKS 240       /* 4 s: FIN seen, input not moving */
 #define INETD_IDLE_TIMEOUT_TICKS 54000  /* 15 minutes */
 #define INETD_NO_PROGRESS_TICKS 1800    /* 30 s with a nonempty queue */
 #define INETD_RELISTEN_RETRY_TICKS 1    /* chip settle retry while a slot frees */
@@ -281,6 +282,7 @@ struct ev_session {
     pid_t pid;
     unsigned char probe_wait, drain_wait, close_ticks;
     unsigned char rx_wait, tx_wait;    /* EAGAIN backoff, one per direction */
+    unsigned char fin_wait;            /* input deadline, counts after a FIN */
     unsigned idle_ticks, stall_ticks, stage_ticks;
     struct td_iac iac;
     struct pr_state pr;
@@ -469,6 +471,7 @@ static __attribute__((noinline)) int ev_socket_read(struct ev_session *s)
         return 0;
     }
     ev_bytes_rx += (unsigned)rr;
+    s->fin_wait = INETD_FIN_INPUT_TICKS;
     ev_mark_progress(s);
     if (!s->telnet)
         return ev_rx_append(s, ev_raw, (unsigned)rr) < 0 ? -1 : 1;
@@ -584,6 +587,7 @@ static int ev_write_step(struct ev_session *s, unsigned char is_tx)
                 s->tx_off = 0;
             s->stall_ticks = 0;
         } else {
+            s->fin_wait = INETD_FIN_INPUT_TICKS;
             s->rx_off += (unsigned)w;
             s->rx_len -= (unsigned)w;
             if (!s->rx_len)
@@ -775,6 +779,7 @@ static void ev_start_session(struct ev_session *s)
     s->svc = svc_idx;
     s->conn = conn;
     s->wr_fd = s->rd_fd = -1;
+    s->fin_wait = INETD_FIN_INPUT_TICKS;
     s->telnet = (unsigned char)telnet;
     if (telnet) {
 #ifndef INETD_HOST_TEST
@@ -892,6 +897,14 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
         return;
     }
     if (s->state == EV_DRAIN && s->drain_wait == 0) {
+        ev_begin_close(s);
+        return;
+    }
+    /* A2-3525: after a peer FIN, input the child does not take (still in
+     * the socket, so the session is ACTIVE, or queued in RX) is bounded.
+     * Child output must not extend it: a child can write for ever. */
+    if (s->peer_fin && !s->fin_wait && !s->child_eof &&
+        (s->state == EV_ACTIVE || s->rx_len)) {
         ev_begin_close(s);
         return;
     }
@@ -1156,6 +1169,8 @@ static int ev_loop(void)
             s->probe_wait = ev_dec8(s->probe_wait, dt);
             s->rx_wait = ev_dec8(s->rx_wait, dt);
             s->tx_wait = ev_dec8(s->tx_wait, dt);
+            if (s->peer_fin)
+                s->fin_wait = ev_dec8(s->fin_wait, dt);
             /* A2-3525: peer-FIN quiet drain freezes while TX is queued
              * (progress restarts the quiet window); stop drains and
              * child-EOF drains do not hold a stalled TX forever. */
