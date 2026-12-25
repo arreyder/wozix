@@ -64,11 +64,12 @@ path-mutator invalidation (error returns included), the patch-0022
 `b59asm.s` `.bss` pad from 71 B to 32/68 B, so the ledger values are
 unchanged.
 
-A2-3729 remeasured the SYS_XUNLINK change (PR #66) rebased onto `main`
-`adec7cdb`, plain and `--tmpfs` direct builds: the type check in `pdos.c` puts
-Bank-59 at `$B1E4` plain (+70 B over main's `$B19E`, 2764 B below `$BCB0`) and
-`$B1CA` `--tmpfs` (+64 B over `$B18A`, 2790 B below). The same growth moves
-`pd`'s low byte from main's `$F5`/`$E1` to `$3B` plain / `$21` `--tmpfs`. The
+A2-3729 added the SYS_XUNLINK change (PR #66); A2-3743 remeasured it on
+`main` `85ae8ab0`, plain and `--tmpfs` direct builds: the type check in
+`pdos.c` puts Bank-59 at `$AEE1` plain (+70 B over main's `$AE9B`, 3535 B
+below `$BCB0`) and `$AEC7` `--tmpfs` (+64 B over `$AE87`, 3561 B below). The
+same growth moves `pd`'s low byte from main's `$F5`/`$E1` to `$3B` plain /
+`$21` `--tmpfs`. The
 direct flat kernel ends at `$A3E5` (1027 B free on both).
 
 ## Main RAM

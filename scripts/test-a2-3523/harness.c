@@ -74,13 +74,14 @@ unsigned char maux_syscall(unsigned char call, void *parm) {
         return 0;
     }
     if (call == 0xC4) {                   /* MLI GET_FILE_INFO probe */
+        if (pb[0] != 10) return 0x04;  /* stock MLI: BAD PARAMETER COUNT */
         if (i < 0 || !alive[i]) return 0x46;
         /* Write the FULL parmlist the real kernels write (18 bytes
          * for count 10, 20 for stat()'s count 12): an undersized
          * caller buffer (the A2-3551 SDK-01 bug, gfi[14]) must
          * overflow here, not pass silently. */
         memset(pb, 0, 20);
-        pb[0] = 12;
+        pb[0] = 10;
         pb[1] = (unsigned char)(unsigned)maux_path;
         pb[2] = (unsigned)maux_path >> 8;
         pb[4] = (FT[i] == 2) ? 0x0F : 0x04;   /* file_type */

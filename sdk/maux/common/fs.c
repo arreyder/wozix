@@ -70,7 +70,8 @@ static unsigned char typed_destroy(unsigned char mode, const char *name)
         /* The GFI parmlist is 18 bytes (access at +3 through
          * create_time at +14..+17) and the direct kernel writes
          * the extended reply regardless of the count byte, so
-         * request stat()'s 12-parameter form into its 20-byte
+         * ask for stock ProDOS's 10-parameter form (12 is
+         * $04 BAD PARAMETER COUNT there) in stat()'s 20-byte
          * buffer shape (judge A2-3551 SDK-01: a 14-byte buffer
          * overflowed by 4 bytes on every direct unlink/rmdir). */
         unsigned char gfi[20];
@@ -78,7 +79,7 @@ static unsigned char typed_destroy(unsigned char mode, const char *name)
         int isdir;
         if ((ge = maux_mkpath(maux_path, name)) != 0)
             return ge;
-        gfi[0] = 12;
+        gfi[0] = 10;
         gfi[1] = (unsigned char)(unsigned)maux_path;
         gfi[2] = (unsigned)maux_path >> 8;
         if ((ge = maux_syscall(MLI_GETINFO, gfi)) != 0)
