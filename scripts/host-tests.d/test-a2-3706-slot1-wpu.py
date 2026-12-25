@@ -57,15 +57,16 @@ VR_CPU = ROOT / "tools" / "vendor" / "vrEmu6502" / "src" / "vrEmu6502.c"
 HOST_SCRIPT = ROOT / "scripts" / "test-wpu-slot1-stream-host.sh"
 
 TOOLS = ("sha256sum", "crc32")
-# Shipped card binaries (size, sha256) after the A2-3718 lease rework.
+# Shipped card binaries (size, sha256) after the A2-3724 rework on
+# git-host/main 156eb1a7 (CHK-01/CHK-02 in sha256sum, LEASE-07 in the SDK).
 PINNED = {
     "sha256sum": (
-        37323,
-        "8934b7f3860749860e5183f14a436e937fa2bd30f9c7de77d31af44b2f475fc9",
+        37539,
+        "a2ebab42acf93f6b38125eb010a74a4fa9d5e3c1988f969f8d36d4d16ce5e547",
     ),
     "crc32": (
-        17630,
-        "c646b3fc226267d68e6934c41d30e8560ef55503ea55fc9d775c242cae3a2b2a",
+        17656,
+        "8e9777bf74c8307937d63cf33f7ebd4752d9bbce550b14518511a8b930cca749",
     ),
 }
 

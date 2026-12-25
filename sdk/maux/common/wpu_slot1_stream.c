@@ -248,8 +248,10 @@ static int s1_pid_conflict(int pid, int self)
 
 /* Reclaim lock <lease>.rlk: records its own owner pid and is held across
  * lease open/create, pid write and path readback for every acquire.  An
- * existing lock whose pid is live (or unreadable) is CONTENTION; an
- * orphaned dead, empty or stale-self lock is broken. */
+ * existing lock whose pid is live, unreadable OR EMPTY is CONTENTION
+ * (A2-3724 LEASE-07: an empty .rlk may be a live creator between O_EXCL
+ * create and pid write, so breaking it can admit a second owner; degrade
+ * to software instead); only an orphaned dead or stale-self lock is broken. */
 static int s1_lock_acquire(const char *rpath, int self)
 {
     int round;
@@ -265,9 +267,12 @@ static int s1_lock_acquire(const char *rpath, int self)
         }
         if (errno != EEXIST)
             return -1;
-        if (s1_pid_conflict(s1_lease_read_pid_at(rpath), self))
-            return 0;         /* busy/unreadable lock: CONTENTION */
-        (void)unlink(rpath);  /* orphaned dead/empty/self lock: break */
+        {
+            int existing = s1_lease_read_pid_at(rpath);
+            if (existing == 0 || s1_pid_conflict(existing, self))
+                return 0;     /* empty/live/unreadable lock: CONTENTION (LEASE-07) */
+        }
+        (void)unlink(rpath);  /* orphaned dead/self lock: break */
     }
     return 0;
 }

@@ -59,16 +59,23 @@ added it must acquire the same lease before its first FIFO/OP/START write.
 ### Acquire (streaming now; future one-shot `_st` paths)
 
 ```
+take the sibling O_EXCL reclaim lock <lease>.rlk on EVERY acquire (fresh
+and reclaim alike; busy/live/unreadable/EMPTY .rlk -> CONTENTION, because
+an empty .rlk may be a live creator between create and pid write);
+hold it across lease create, pid write and path readback:
 fd = open(lease, O_RDWR|O_CREAT|O_EXCL, 0644)
 if fd >= 0:  write(fd, "<pid>\n", ...); read the path back and require our pid;
-             keep fd open for the whole hold
-else EEXIST: take the sibling O_EXCL reclaim lock <lease>.rlk (busy -> CONTENTION)
-             under the lock: read pid (empty/unreadable = stale);
+             keep fd open for the whole hold; release .rlk
+else EEXIST: under .rlk: read lease pid (unreadable = CONTENTION, never stale;
+             empty = stale here only because every creator holds .rlk across
+             create+write, so empty under .rlk means the creator died);
              if live (kstat mask bit is authoritative when callable, else
                       kill(pid,0) with ERR_SRCH = dead and EPERM/INVAL = live):
                  release lock; CONTENTION
              else: unlink(lease); create+write+readback as above; release lock;
                    CTRL.RESET before the first START
+a dead-pid or stale-self .rlk is broken (orphan recovery); an empty .rlk
+is never broken (LEASE-07) — degrade to software until it is removed.
 ```
 
 - The fd is **held open**, unlike the CoGS lease. That is the load-bearing
@@ -103,14 +110,19 @@ A contender that finds the lease pid not live (kstat mask clear when op-2
 is callable, otherwise `kill(pid,0)` with kernel `ERR_SRCH` = dead and
 `EPERM`/`ERR_INVAL` = live) may break it:
 
-0. **Serialize every stale-lease reclaim under an `O_EXCL` sibling lock**
-   `<lease>.rlk`. Under that lock re-read the lease pid and re-check
-   liveness; an empty or persistently unreadable lease (owner killed
-   between create and pid write) is treated as stale. Unlink and re-create
-   with the pid-readback check while still holding the lock. If the
-   reclaim lock itself is held, fall back to software (`CONTENTION`): a
-   check-then-unlink race could let two live processes stream at once and
-   return a wrong digest.
+0. **Serialize every acquire under an `O_EXCL` sibling lock**
+   `<lease>.rlk`, held across lease create, pid write and readback for
+   fresh acquires too (not only reclaim). Under that lock re-read the
+   lease pid and re-check liveness; an unreadable lease is `CONTENTION`,
+   never stale. An empty lease (owner killed between create and pid
+   write) is stale only under this lock, because every creator holds
+   `.rlk` across create+write. Unlink and re-create with the
+   pid-readback check while still holding the lock. A busy, live,
+   unreadable or **empty** `.rlk` is `CONTENTION` (LEASE-07: an empty
+   `.rlk` may be a live creator between create and pid write); only a
+   dead-pid or stale-self `.rlk` is broken. Falling back to software is
+   safe; a check-then-unlink race could let two live processes stream at
+   once and return a wrong digest.
 1. After acquiring, the pid read back from the lease path must be ours
    before the first `START` (otherwise release and fall back to software).
 2. **Before the first `START`, issue `CTRL.RESET`.** This is what makes

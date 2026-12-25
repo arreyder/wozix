@@ -709,9 +709,10 @@ static void test_stale_empty_lock_paths(void)
     unlink(rpath);
 }
 
-/* LOCK-01: an orphaned reclaim lock (.rlk) whose owner pid is dead (or
- * whose file was left empty between create and pid write) must be broken
- * so a stale lease can still be reclaimed. */
+/* LOCK-01: an orphaned reclaim lock (.rlk) whose owner pid is dead must
+ * be broken so a stale lease can still be reclaimed.  An EMPTY .rlk is
+ * CONTENTION (A2-3724 LEASE-07): it may be a live creator between O_EXCL
+ * create and pid write, so it must never be broken. */
 static void test_orphan_reclaim_lock(void)
 {
     wpu_s1_sha256_ctx ctx;
@@ -739,18 +740,19 @@ static void test_orphan_reclaim_lock(void)
     check(memcmp(md, expect, 32) == 0, "orphan digest");
     check(access(lease_path, F_OK) != 0, "orphan lease released");
 
-    /* empty orphan .rlk (owner killed between create and pid write) */
+    /* empty .rlk: CONTENTION, never broken (LEASE-07) */
     unlink(lease_path);
     unlink(rpath);
     check(write_lease_file(lease_path, "42\n") == 0, "empty rlock lease");
     check(write_lease_file(rpath, "") == 0, "empty rlock write");
     resets_before = reset_count;
-    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_OK, "empty rlock broken");
-    check(ctx.on_device && reset_count > resets_before,
-          "empty rlock reclaimed with RESET");
+    check(wpu_s1_sha256_init(&ctx) == WPU_OFFLOAD_CONTENTION,
+          "empty rlock init");
+    check(!ctx.on_device, "empty rlock is contention (software)");
+    check(reset_count == resets_before, "empty rlock no RESET");
+    check(access(rpath, F_OK) == 0, "empty rlock preserved");
+    check(access(lease_path, F_OK) == 0, "empty rlock lease preserved");
     wpu_s1_sha256_abort(&ctx);
-    check(access(lease_path, F_OK) != 0 && access(rpath, F_OK) != 0,
-          "empty rlock cleanup");
     wpu_s1_stream_set_pid_live(NULL);
     unlink(lease_path);
     unlink(rpath);

@@ -92,7 +92,7 @@ static uint8_t ram[65536];
 static VrEmu6502 *cpu;
 
 typedef struct {
-    char name[64];
+    char name[512];  /* A2-3724: host-side lookup must represent >191 B list-line names */
     uint8_t *data;
     size_t len, cap;
     int is_dir;
@@ -110,7 +110,7 @@ typedef struct {
 static Fd fds[MAXFDS];
 
 typedef struct {
-    char name[64];
+    char name[512];  /* A2-3724: host-side lookup must represent >191 B list-line names */
     uint8_t code;
 } NameErr;
 static NameErr create_errs[MAXERRRULES];
@@ -532,7 +532,7 @@ static void do_syscall(void)
         return;
     }
     case 0xC0: { /* SYS_CREAT: ProDOS CREATE: duplicate -> $47 */
-        char name[64];
+        char name[512];  /* A2-3724: host-side lookup must represent >191 B list-line names */
         mli_path(rdw((uint16_t)(parm + 1)), name, sizeof name);
         int ge = find_name_err(create_errs, n_create_errs, name);
         if (ge >= 0) {
@@ -562,7 +562,7 @@ static void do_syscall(void)
         return;
     }
     case 0xC1: { /* SYS_UNLINK: DESTROY (path ptr at parm+1) */
-        char name[64];
+        char name[512];  /* A2-3724: host-side lookup must represent >191 B list-line names */
         mli_path(rdw((uint16_t)(parm + 1)), name, sizeof name);
         int ge = find_name_err(unlink_errs, n_unlink_errs, name);
         if (ge >= 0) {
@@ -582,7 +582,7 @@ static void do_syscall(void)
         return;
     }
     case 0xC4: { /* SYS_GFI: storage_type at parm+7, blocks at parm+8 */
-        char name[64];
+        char name[512];  /* A2-3724: host-side lookup must represent >191 B list-line names */
         mli_path(rdw((uint16_t)(parm + 1)), name, sizeof name);
         int idx = find_file(name);
         if (idx < 0) {
@@ -606,7 +606,7 @@ static void do_syscall(void)
         sys_ok();
         return;
     case 0xC8: { /* SYS_OPEN: ref_num out at parm+5 */
-        char name[64];
+        char name[512];  /* A2-3724: host-side lookup must represent >191 B list-line names */
         mli_path(rdw((uint16_t)(parm + 1)), name, sizeof name);
         int ge = find_name_err(open_errs, n_open_errs, name);
         if (ge >= 0) {
@@ -1580,7 +1580,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--wfile") && i + 1 < argc) {
             const char *spec = argv[++i];
             const char *eq = strchr(spec, '=');
-            char name[64];
+            char name[512];  /* A2-3724: host-side lookup must represent >191 B list-line names */
             size_t nl = eq ? (size_t)(eq - spec) : strlen(spec);
             if (nl >= sizeof name)
                 nl = sizeof name - 1;

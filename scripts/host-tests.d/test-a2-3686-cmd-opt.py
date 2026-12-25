@@ -249,9 +249,23 @@ def model_check(operands, stdin, files, read_errors):
     ret = 0
     stdin_used = False
 
-    def process_list(data):
-        nonlocal formatsucks, noread, nonmatch
+    def process_list(data, list_key=None, list_display="-"):
+        nonlocal formatsucks, noread, nonmatch, ret
+        if list_key is not None and list_key in read_errors:
+            # A2-3724 CHK-02: first list read fails; diagnose and exit 1
+            # (read chunking at 64 B means a later chunk could also fail,
+            # but the injected error fails every read of this name).
+            err.extend(maux_text(
+                "sha256sum: read error: %s: %s\n"
+                % (list_display, read_errors[list_key])))
+            ret = 1
+            return
         for line in getline_split(data):
+            if len(line) > 191:
+                # A2-3724 CHK-01: 192 B reader cap (incl. LF); overlong
+                # lines are improperly formatted, never opened truncated.
+                formatsucks += 1
+                continue
             sp = line.find(b" ")
             if sp < 0 or sp + 1 >= len(line) or line[sp + 1] not in (0x20, 0x2A):
                 formatsucks += 1
@@ -269,6 +283,13 @@ def model_check(operands, stdin, files, read_errors):
             name_bytes = rest[:end]
             name = name_bytes.decode("latin1")
             key = norm_name(name)
+            if len(name_bytes) > 64:
+                # Guest MLI paths cap at 64 B (maux_mkpath): a >64 B name
+                # that passed the reader cap fails open, never hashes.
+                err.extend(maux_text(
+                    "sha256sum: open %s: No such file or directory\n" % name))
+                noread += 1
+                continue
             if key not in files:
                 err.extend(maux_text(
                     "sha256sum: open %s: No such file or directory\n" % name))
@@ -309,7 +330,7 @@ def model_check(operands, stdin, files, read_errors):
                     "sha256sum: fopen %s: No such file or directory\n" % op))
                 ret = 1
                 continue
-            process_list(files[key])
+            process_list(files[key], list_key=key, list_display=op)
 
     if formatsucks:
         err.extend(maux_text(
@@ -621,6 +642,55 @@ def case_read_errors(g):
            files={"LIST": ("%s  abc\n" % d_abc).encode(),
                   "ABC": b"abc\n"},
            envs=["WOZIX_NO_OFFLOAD=1"], fail_read=("abc",))
+    # A2-3724 CHK-02: the list itself cannot be read -> diagnostic, rc 1,
+    # no line is trusted (previously discarded, could exit 0).
+    expect(g, "check list read error", ["-c", "list"],
+           files={"LIST": ("%s  abc\n" % d_abc).encode(),
+                  "ABC": b"abc\n"},
+           envs=["WOZIX_NO_OFFLOAD=1"], fail_read=("list",))
+
+
+@case("check list line length: 191 cap, overlong never truncated-open")
+def case_check_linecap(g):
+    # A2-3724 CHK-01: reader cap is 192 B incl. LF (191 usable). Lines
+    # longer than that are improperly formatted; the truncated name
+    # must never be opened even when such a file exists and matches.
+    payload = b"abc\n"
+    d = sha256_hex(payload)
+
+    def lst(name, lf=b"\n"):
+        return ("%s  %s" % (d, name)).encode() + lf
+
+    n124 = "N" * 124   # 64+2+124+LF = 191 B: fits exactly
+    n125 = "M" * 125   # 192 B incl. LF: overflows
+    n190 = "L" * 190   # 257 B incl. LF (>255)
+    n450 = "K" * 450   # 517 B incl. LF (>512)
+    # 191 B fits the reader (not improperly formatted) but the 124-char
+    # name exceeds the 64 B guest MLI path cap, so it fails open (noread).
+    expect(g, "cap-1 line 191B reader-ok path-too-long", ["-c", "list"],
+           files={"LIST": lst(n124), n124: payload},
+           envs=["WOZIX_NO_OFFLOAD=1"])
+    expect(g, "cap-1 unterminated 191B reader-ok path-too-long", ["-c", "list"],
+           files={"LIST": lst(n124, b""), n124: payload},
+           envs=["WOZIX_NO_OFFLOAD=1"])
+    expect(g, "cap line 192B improperly formatted no open",
+           ["-c", "list"],
+           files={"LIST": lst(n125) + lst("abc".upper()),
+                  n125: payload, "ABC": payload},
+           envs=["WOZIX_NO_OFFLOAD=1"])
+    expect(g, "overlong 257B improperly formatted no open",
+           ["-c", "list"],
+           files={"LIST": lst(n190), n190: payload},
+           envs=["WOZIX_NO_OFFLOAD=1"])
+    expect(g, "overlong 517B improperly formatted no open",
+           ["-c", "list"],
+           files={"LIST": lst(n450), n450: payload},
+           envs=["WOZIX_NO_OFFLOAD=1"])
+    expect(g, "overlong unterminated final line no open",
+           ["-c", "list"],
+           files={"LIST": lst("abc".upper()) + lst(n190, b""),
+                  "ABC": payload, n190: payload},
+           envs=["WOZIX_NO_OFFLOAD=1"])
 
 
 @case("SHA_CAP 2045/2046 boundary, streaming, chunked reads")
