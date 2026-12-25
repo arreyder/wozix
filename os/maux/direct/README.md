@@ -130,7 +130,7 @@ overruns); `--ppp` remains open.
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090): 2,272 B at `$D000-$D8E0` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT), staged by a2boot's `lcb1:` record (A2K1 v2/v3); the rest free (**1,824 B** to `$E000`). Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
 | main ZP `$52`-`$54` | A2-1108 placement plane, written by a2boot's `jump_kernel`: `$52` the live bulk bank (swapped to the tmpfs for a Bank-58 call), `$53` the tmpfs bank (`$FF` = none), `$54` the VFS bank. The kernel probe, the page-1 windows and `pdos.c` read them |
-| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$B487` (`.bss` + `.noinit`), 1865 B below the fixed page at `$BBD0` (the plain build ends at `$B49A`, 1846 B below; A2-3624/A2-3637/A2-3638 headroom reclaim); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
+| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$B392` (`.bss` + `.noinit`), 2110 B below the fixed page at `$BBD0` (the plain build ends at `$B3A6`, 2090 B below; A2-3624/A2-3637/A2-3638/A2-3648/A2-3649 headroom reclaim, with `b59.ld` ASSERTs and the build's `llvm-nm` check guarding the `pdos` pool aliases); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
 | aux bank N-3 (the tmpfs) | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from the VFS bank through the page-one gateway; the plain direct build omits it |
 
 The consolidated gate-measured ledger is
@@ -531,8 +531,8 @@ a guest-written volume now accept that one finding.
   P2.3 + P2.4 folds (2,190 B at `8af099c`; the gate floor is 512 B) less
   A2-3473's 8 B force-kill fd close and A2-775's 2 B SCH_TICK fix, plus
   A2-2932's net 5 B loader change.
-  Bank 59's merged `--tmpfs` image ends at `$B487`, 1865 B below the fixed
-  `$BBD0` page (the plain build ends at `$B49A`, 1846 B below; A2-3624
+  Bank 59's merged `--tmpfs` image ends at `$B392`, 2110 B below the fixed
+  `$BBD0` page (the plain build ends at `$B3A6`, 2090 B below; A2-3624
   reclaimed 1,033 B tmpfs / 1,061 B plain by outlining cold VFS writers,
   sharing disjoint rename scratch, splitting the zone-map double-indirect
   tail, and replacing `__udivsi3`/`__mulhi3` with compact helpers; A2-3637
@@ -541,10 +541,15 @@ a guest-written volume now accept that one finding.
   `$A0-$CF` below kernel high ZP `$D0-$FF`; A2-3638 spent 27 B of that
   gain on a `.bss` alignment pad that restores the pre-reclaim cached-zone
   page offsets for the kernel bulk-copy loops, removing the `ls` cycle
-  regression for a net +768 B over A2-3624). A2-3646 caps `b59.ld`'s ZP
-  region at `$A0-$CF` and asserts `.zp.bss` ends at or below `$D0`; it also
-  pins `mx_zone_slot_dbl`'s structure offsets with `asm_test_layout.c` and
-  adds rename/link scratch-alias coverage in `pdos_test.c`.
+  regression for a net +768 B over A2-3624; A2-3648/A2-3649 then shared
+  the Minix writer path scratch with the pdos `scratch`/`resolved` pools
+  on `__mos__` and replaced the 64 B `ref_inode` copy with a 12 B child
+  metadata cache reusing `node`, while growing that pad from 27 to 71 B
+  so the cached-zone page offsets stay put; `b59.ld` ASSERTs and the
+  build's `llvm-nm` check guard the pool aliases). A2-3646 caps `b59.ld`'s
+  ZP region at `$A0-$CF` and asserts `.zp.bss` ends at or below `$D0`; it
+  also pins `mx_zone_slot_dbl`'s structure offsets with `asm_test_layout.c`
+  and adds rename/link scratch-alias coverage in `pdos_test.c`.
 - The VFS bank's soft stack ($BC00-$BFFF) is nearly all used: `rm -r` reached
   $BC0F (1,009 of 1,024 bytes) on this card, and the static worst case of the
   call graph (`__bank59_run` 464, `mx_rmdir` 427, `rw_dir_remove` 78,

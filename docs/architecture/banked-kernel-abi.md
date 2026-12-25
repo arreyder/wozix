@@ -181,17 +181,22 @@ main. The page-one stub flips RAMRD/RAMWRT to aux for $0200, then both
 back to main. The bank saves $00–1F at $BBD0, uses the linker mailbox
 at $BBF0 and a downward software stack at $BC00–BFFF. The caller's
 mailbox is main $BF10. Account separately for copy scratch $F7–FC.
-The linked Bank-59 image ends at `$B487` in the merged `--tmpfs` build
-(1865 B below the fixed page `$BBD0`) and at `$B49A` in the plain build
-(1846 B below; A2-3624 reclaimed 1,033 B tmpfs / 1,061 B plain, A2-3637's
+The linked Bank-59 image ends at `$B392` in the merged `--tmpfs` build
+(2110 B below the fixed page `$BBD0`) and at `$B3A6` in the plain build
+(2090 B below; A2-3624 reclaimed 1,033 B tmpfs / 1,061 B plain, A2-3637's
 65C02 `mx_zone_slot_dbl` reclaimed 795 B more on both, and A2-3638 spent
 27 B on a `.bss` alignment pad that restores the cached-zone page offsets
-and bulk-copy cycle count, for a net +768 B over A2-3624); A2-3646 caps
-the `b59.ld` ZP region at `$A0-$CF` and asserts `.zp.bss` ends at or below
-`$D0`, below kernel high ZP `$D0-$FF`; `asm_test_layout.c` pins
-`mx_zone_slot_dbl`'s Minix struct offsets to the generated VFS headers.
-`scripts/check-rc1-doc-drift.py` checks the live ELF `__bank59_end`
-against the ledger.
+and bulk-copy cycle count, for a net +768 B over A2-3624; A2-3648/A2-3649
+then aliased the Minix writer path scratch onto the pdos `scratch` and
+`resolved` pools on `__mos__` and replaced the 64 B `ref_inode` copy with
+a 12 B child metadata cache reusing `node`, while growing that `.bss` pad
+from 27 to 71 B so `pd`/`resolved`/`scratch` keep their page offsets);
+A2-3646 caps the `b59.ld` ZP region at `$A0-$CF` and asserts `.zp.bss`
+ends at or below `$D0`, below kernel high ZP `$D0-$FF`; `asm_test_layout.c`
+pins `mx_zone_slot_dbl`'s Minix struct offsets to the generated VFS headers,
+and `b59.ld` link ASSERTs plus the build's `llvm-nm` alias check guard the
+pool offsets. `scripts/check-rc1-doc-drift.py` checks the live ELF
+`__bank59_end` against the ledger.
 vfs_call restores the tracked bank and display mapping, restores I/D
 and returns A=error, carry set on failure. X/Y and other flags are
 scratch. The outer MLI wrapper restores its own X/Y and switch guard.
