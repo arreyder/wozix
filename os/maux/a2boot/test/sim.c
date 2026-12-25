@@ -129,6 +129,9 @@
  *     --dumplc FILE     write main's Language Card $E000-$FFFF there when stopping
  *     --save FILE       write the disk there when stopping
  *     --mli             print every ProDOS-style call made through $BF00
+ *     --sys             print every delete a user program asks of the kernel
+ *                       at $FF00 (SYS_XUNLINK $25, DESTROY $C1), as
+ *                       "SYS cycles bank cmd parm0 path"
  *     --watch ADDR      print writes to that language-card address
  *     --on +N KEYS      type KEYS N cycles after the last keys were read
  *     --bench-prompt TEXT   for host benchmarks: print "EVENT prompt N cycles=C"
@@ -1965,7 +1968,7 @@ int main(int argc, char **argv)
     unsigned long long settle = 0, typed_at = 0;
     long trap = -1, halt = -1;
     int lastpc = -1;
-    int armed = 0, mli = 0;
+    int armed = 0, mli = 0, systrace = 0;
     struct { uint16_t pc; uint8_t sp, rd, wr, zp, bank, lc, p; } hist[HIST];
     unsigned nh = 0;
     int minsp = 0xFF;
@@ -2161,6 +2164,8 @@ int main(int argc, char **argv)
             ff_slot = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--mli")) {
             mli = 1;
+        } else if (!strcmp(argv[i], "--sys")) {
+            systrace = 1;
         } else if (!strcmp(argv[i], "--mockingboard")) {
             mockingboard = true;
         } else if (!strcmp(argv[i], "--unit2-rw")) {
@@ -2484,6 +2489,24 @@ int main(int argc, char **argv)
                 printf("\"");
             }
             printf("\n");
+        }
+        if (systrace && vrEmu6502GetPC(cpu) == 0xFF00 && ramrd &&
+            vrEmu6502GetPC(cpu) != lastpc) {
+            uint8_t cmd = vrEmu6502GetY(cpu);
+
+            if (cmd == 0x25 || cmd == 0xC1) {
+                uint16_t list = (uint16_t)(vrEmu6502GetAcc(cpu) |
+                                           vrEmu6502GetX(cpu) << 8);
+                uint16_t at = (uint16_t)(rd((uint16_t)(list + 1), true) |
+                                         rd((uint16_t)(list + 2), true) << 8);
+                uint8_t n = rd(at, true);
+
+                printf("SYS %llu %u %02X %02X ", cycles, bank, cmd,
+                       rd(list, true));
+                for (i = 1; i <= n && i < 65; i++)
+                    putchar(rd((uint16_t)(at + i), true) & 0x7F);
+                printf("\n");
+            }
         }
         lastpc = vrEmu6502GetPC(cpu);
         /* The kernel's stack is in use only when something is pushed in main

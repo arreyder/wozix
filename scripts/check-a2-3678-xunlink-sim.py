@@ -6,7 +6,7 @@ Guest-side oracle (log on the Minix volume, read back from the saved
 image), using the card's own /bin/rmdir, /bin/rm and the SDK:
 
   * native tmpfs: rmdir of an empty dir succeeds; rmdir of a regular
-    file is refused and the file survives; rm (SDK unlink) of an empty
+    file is refused and the file survives; rm of an empty
     directory is refused (EISDIR shape) and the dir survives; rm of the
     file and rmdir of the dir then succeed; rmdir of a missing path
     fails; rmdir of a non-empty dir fails and it survives.
@@ -22,10 +22,19 @@ image), using the card's own /bin/rmdir, /bin/rm and the SDK:
     disposable card copy): a forked child swaps the operand type
     (dir->file, file->dir) between the parent's stat and its delete.
     The delete refuses (ENOTDIR/EISDIR) and the replacement
-    survives both ways (the SDK fallback passes this too: the swap
-    precedes its own GFI); the negative control -- the same rendezvous
+    survives both ways. The SDK fallback passes this too (the swap
+    precedes its own GFI), so it is the trace below that pins the SDK
+    to the syscall; the negative control -- the same rendezvous
     ending in a raw MLI DESTROY -- deletes the replacement file,
     proving the swap really lands between check and destroy.
+  * trace (sim --sys): each SDK unlink()/rmdir() under test, including
+    both race deletes, asks the kernel for exactly one syscall 37 with
+    its mode and no DESTROY. Negative control: a second probe whose SDK
+    sees ERR_NOSYS (raw syscall 37 still served) behaves the same but
+    fails that trace check on every operation.
+  * shipped /bin/rmdir directory removals ask for syscall 37 and never
+    DESTROY. Shipped /bin/rm is native asm and still uses DESTROY; it is
+    not covered by the trace.
 
 usage: check-a2-3678-xunlink-sim.py SIM SPROM WORKDIR CARD
 """
@@ -59,11 +68,15 @@ if not os.path.exists(lib):
 probe_src = os.path.join(ROOT, 'os', 'maux', 'direct', 'test',
                          'xunlink_probe.c')
 probe_bin = os.path.join(W, 'xunlinkprobe')
-subprocess.run([os.path.join(ROOT, 'sdk', 'maux', 'bin',
-                             'mos-maux-clang'), '-Os', '-o', probe_bin,
-                probe_src], check=True)
-host(A2M, 'put', card, probe_bin, '/bin/xunlinkprobe', '--mode', '0755',
-     '--gid', '2048')
+CC = os.path.join(ROOT, 'sdk', 'maux', 'bin', 'mos-maux-clang')
+fallback_bin = os.path.join(W, 'xunlinkfb')
+for out_bin, extra in ((probe_bin, []),
+                       (fallback_bin, ['-DXP_FORCE_NOSYS',
+                                       '-Wl,--wrap=maux_syscall'])):
+    subprocess.run([CC, '-Os'] + extra + ['-o', out_bin, probe_src],
+                   check=True)
+    host(A2M, 'put', card, out_bin, '/bin/' + os.path.basename(out_bin),
+         '--mode', '0755', '--gid', '2048')
 
 boot = os.path.join(W, 'xunlink.boot')
 with open(card, 'rb') as f, open(boot, 'wb') as g:
@@ -86,9 +99,12 @@ steps = [
     '{ xunlinkprobe dirfile; echo DF=$?; }' + L,
     '{ xunlinkprobe filedir; echo FD=$?; }' + L,
     '{ xunlinkprobe negctl; echo NC=$?; }' + L,
+    '{ xunlinkprobe sdk; echo SD=$?; }' + L,
+    '{ echo FALLBACK; xunlinkfb direct; echo FBXD=$?; xunlinkfb sdk;'
+    ' echo FBSD=$?; xunlinkfb dirfile; xunlinkfb filedir; }' + L,
 ]
 saved = os.path.join(W, 'xunlink-after.hdv')
-args = [SIM, boot, SPROM, card, '--mockingboard', '--settle', '12000000',
+args = [SIM, boot, SPROM, card, '--mockingboard', '--sys', '--settle', '12000000',
         '--max', '1500000000', '--save', saved]
 wait = 'a2e0$'
 for i, c in enumerate(steps, 1):
@@ -99,6 +115,42 @@ out = subprocess.run(args, capture_output=True, timeout=1200).stdout.decode('lat
 raw = subprocess.run([A2M, 'cat', saved, '/root/xu.log'],
                      capture_output=True).stdout
 text = bytes(b & 0x7F for b in raw).decode('ascii', 'replace').replace('\r', '\n')
+text, _, fbtext = text.partition('FALLBACK')
+
+# (bank, cmd, parm0, path) for every delete any user program asked for.
+trace = [(int(m.group(1)), int(m.group(2), 16), int(m.group(3), 16), m.group(4))
+         for m in re.finditer(r'(?m)^SYS \d+ (\d+) ([0-9A-F]{2}) ([0-9A-F]{2}) (.*)$', out)]
+XUNLINK, DESTROY, MARK = 0x25, 0xC1, '/tmp/xp.m-'
+
+
+def windows():
+    """tag -> [calls per occurrence], the marked process's calls only."""
+    found = {}
+    for i, (bank, _, _, path) in enumerate(trace):
+        if not path.startswith(MARK) or path == MARK + 'end':
+            continue
+        calls = []
+        for b, cmd, p0, q in trace[i + 1:]:
+            if b != bank:
+                continue
+            if q == MARK + 'end':
+                found.setdefault(path[len(MARK):], []).append(calls)
+                break
+            calls.append((cmd, p0, q))
+    return found
+
+
+# tag -> (mode, operand) of each SDK delete under test.
+SDK_OPS = {'race-dirfile': (2, '/tmp/xp.d'), 'race-filedir': (1, '/tmp/xp.f')}
+for fs, base in (('tmpfs', '/tmp/xs'), ('minix', '/root/xs')):
+    SDK_OPS.update({fs + '-dir-on-file': (2, base + '.f'),
+                    fs + '-file-on-dir': (1, base + '.d'),
+                    fs + '-file-on-file': (1, base + '.f'),
+                    fs + '-dir-on-dir': (2, base + '.d')})
+
+
+def typed_only(calls, mode, path):
+    return calls == [(XUNLINK, mode, path)]
 
 def revealed(m):
     return m is not None
@@ -146,6 +198,31 @@ check( revealed(m) and m.group(1) != '0' and m.group(2) == '21' and m.group(4) =
 m = re.search(r'(?m)^XP mode=negctl rc=(-?\d+) errno=(-?\d+) e=([0-9A-F]{2}) alive=(\d) alive_dir=(\d)$', text)
 check( revealed(m) and m.group(1) == '0' and m.group(4) == '0',
        'negative control: raw DESTROY after stat deletes the swapped-in file')
+check('SD=0' in text and 'XP sdk bad=0' in text, 'probe sdk exit 0')
+# Each tag is marked once by the real probe, then once by the fallback one.
+seen = windows()
+for tag, (mode, path) in sorted(SDK_OPS.items()):
+    runs = seen.get(tag, [])
+    check(len(runs) == 2 and typed_only(runs[0], mode, path),
+          'trace %s: one syscall 37 mode %d on %s, no DESTROY (got %s)' %
+          (tag, mode, path, runs[:1]))
+    check(len(runs) == 2 and not typed_only(runs[1], mode, path) and
+          not any(c[0] == XUNLINK for c in runs[1]),
+          'negative control %s: the NOSYS fallback fails the trace (got %s)' %
+          (tag, runs[1:]))
+    if tag.endswith(('-file-on-file', '-dir-on-dir')):
+        check(len(runs) == 2 and runs[1] == [(DESTROY, 1, path)],
+              'negative control %s: the fallback is seen to DESTROY' % tag)
+check('FBXD=0' in fbtext and 'XP direct bad=0' in fbtext,
+      'negative control: raw syscall 37 still served in the fallback probe')
+check('FBSD=0' in fbtext and 'XP sdk bad=0' in fbtext,
+      'negative control: fallback behaviour passes, only the trace tells it apart')
+for path in ('/tmp/xd', '/tmp/xn', '/root/xu/a/b/c', '/root/xu/a/b',
+             '/root/xu/a', '/root/xv/a/b', '/root/xv/a'):
+    asked = [(cmd, p0) for _, cmd, p0, q in trace if q == path]
+    check((XUNLINK, 2) in asked and all(c != DESTROY for c, _ in asked),
+          'trace shipped rmdir %s: syscall 37 DIR, no DESTROY (got %s)' %
+          (path, asked))
 check('DF=0' in text, 'probe dirfile exit 0')
 check('FD=0' in text, 'probe filedir exit 0')
 check('NC=0' in text, 'probe negctl exit 0')

@@ -24,6 +24,19 @@
  *            types must succeed, on tmpfs and on the Minix root. A
  *            kernel without the typed destroy answers $E2 and fails.
  *
+ *   sdk      the SDK's unlink()/rmdir() on matching and mismatched
+ *            operands, on tmpfs and on the Minix root.
+ *
+ * Behaviour alone cannot show which syscalls the SDK used, so every SDK
+ * delete under test is bracketed by two marker calls; the simulator
+ * (--sys) traces what the SDK asks of the kernel in between.
+ *
+ * Built a second time with -DXP_FORCE_NOSYS -Wl,--wrap=maux_syscall:
+ * the SDK then sees ERR_NOSYS for syscall 37 and takes its split
+ * GET_FILE_INFO + DESTROY fallback, while the probe's own raw syscall
+ * 37 still reaches the kernel. That is the trace check's negative
+ * control.
+ *
  * Prints one XP line per case; exit 0 iff the expected outcome holds.
  */
 #include <errno.h>
@@ -39,6 +52,19 @@
 #define F_PATH "/tmp/xp.f"
 #define GO_PATH "/tmp/xp.go"
 #define DONE_PATH "/tmp/xp.done"
+
+#ifdef XP_FORCE_NOSYS
+unsigned char __real_maux_syscall(unsigned char call, void *parm);
+unsigned char __wrap_maux_syscall(unsigned char call, void *parm)
+{
+    if (call == 37)
+        return 0xE2;            /* ERR_NOSYS, the kernel is not asked */
+    return __real_maux_syscall(call, parm);
+}
+#define KERNEL_SYSCALL __real_maux_syscall
+#else
+#define KERNEL_SYSCALL maux_syscall
+#endif
 
 static int wait_for(const char *path)
 {
@@ -106,6 +132,18 @@ static unsigned char raw_destroy(const char *path)
     return maux_syscall(0xC1, parm);
 }
 
+static unsigned char xunlink(unsigned char mode, const char *path);
+
+/* Marker calls for the trace: the names never exist, nothing is removed. */
+#define MARK_BEGIN "/tmp/xp.m-"
+static void mark(const char *tag)
+{
+    static char name[32];
+    strcpy(name, MARK_BEGIN);
+    strcat(name, tag);
+    xunlink(1, name);
+}
+
 static int run_race(int dir_to_file, int negative)
 {
     const char *victim = dir_to_file ? D_PATH : F_PATH;
@@ -130,6 +168,8 @@ static int run_race(int dir_to_file, int negative)
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
     }
     /* The operand's type has changed under us. Delete by mode. */
+    if (!negative)
+        mark(dir_to_file ? "race-dirfile" : "race-filedir");
     errno = 0;
     if (negative) {
         e = raw_destroy(victim);
@@ -140,6 +180,11 @@ static int run_race(int dir_to_file, int negative)
         rc = rmdir(victim);
     } else {
         rc = unlink(victim);
+    }
+    if (!negative) {
+        int saved = errno;
+        mark("end");
+        errno = saved;
     }
     {
         struct stat st2;
@@ -171,7 +216,7 @@ static unsigned char xunlink(unsigned char mode, const char *path)
     parm[0] = mode;
     parm[1] = (unsigned char)(unsigned)mbuf;
     parm[2] = (unsigned)(unsigned)mbuf >> 8;
-    return maux_syscall(37, parm);
+    return KERNEL_SYSCALL(37, parm);
 }
 
 static int typed(const char *tag, const char *what, unsigned char mode,
@@ -211,6 +256,45 @@ static int run_direct(const char *tag, const char *d, const char *f)
     return bad;
 }
 
+/* One SDK delete between markers. isdir selects rmdir() or unlink(). */
+static int sdk_op(const char *tag, const char *what, int isdir,
+                  const char *path, int succeeds)
+{
+    static char name[24];
+    struct stat st;
+    int rc, alive, ok;
+
+    strcpy(name, tag);
+    strcat(name, "-");
+    strcat(name, what);
+    mark(name);
+    rc = isdir ? rmdir(path) : unlink(path);
+    mark("end");
+    alive = (stat(path, &st) == 0);
+    ok = succeeds ? (rc == 0 && !alive) : (rc != 0 && alive);
+    printf("XP sdk %s rc=%d alive=%d %s\n", name, rc, alive,
+           ok ? "ok" : "BAD");
+    return ok ? 0 : 1;
+}
+
+static int run_sdk(const char *tag, const char *d, const char *f)
+{
+    int bad = 0;
+    unlink(d);
+    rmdir(d);
+    unlink(f);
+    rmdir(f);
+    if (mkdir(d, 0755) != 0 || touch(f, "keep\n") != 0) {
+        printf("XP sdk %s setup fail\n", tag);
+        return 1;
+    }
+    bad += sdk_op(tag, "dir-on-file", 1, f, 0);
+    bad += sdk_op(tag, "file-on-dir", 0, d, 0);
+    bad += sdk_op(tag, "file-on-file", 0, f, 1);
+    bad += sdk_op(tag, "dir-on-dir", 1, d, 1);
+    return bad;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -223,6 +307,12 @@ int main(int argc, char **argv)
         return run_race(0, 0);
     if (strcmp(argv[1], "negctl") == 0)
         return run_race(1, 1);
+    if (strcmp(argv[1], "sdk") == 0) {
+        int bad = run_sdk("tmpfs", "/tmp/xs.d", "/tmp/xs.f");
+        bad += run_sdk("minix", "/root/xs.d", "/root/xs.f");
+        printf("XP sdk bad=%d\n", bad);
+        return bad ? 1 : 0;
+    }
     if (strcmp(argv[1], "direct") == 0) {
         int bad = run_direct("tmpfs", "/tmp/xt.d", "/tmp/xt.f");
         bad += run_direct("minix", "/root/xm.d", "/root/xm.f");
