@@ -29,6 +29,13 @@ unsigned char maux_oserror(void);
 struct stat;
 int maux_lstat_type(const char *path, struct stat *st);
 
+/* SYS_FDSTAT descriptor kind (zero new syscalls): regular files report
+ * MAUX_FDSTAT_FILE; pipes, character devices/TTYs, sockets and devices
+ * report other kinds; -1 = closed or invalid fd.  Use this for an explicit
+ * regular-file gate instead of probing lseek() failure. */
+#define MAUX_FDSTAT_FILE 3
+int maux_fdstat(int fd);
+
 /* Phase 4b VFS-native metadata/rename (lab patch 0024, A2-732): wrappers
  * for SYS_VSETATTR (32) and SYS_VRENAME (33) in vfs_sys.o (linked only by
  * binaries that call them), plus SYS_CUTOVER (31). On a stock/pre-0024

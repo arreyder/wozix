@@ -2,38 +2,43 @@
  * and docs/architecture/slot1-wpu-streaming-ownership.md (A2-3687 RFC).
  * 0 kernel bytes: open(O_EXCL)/read/write/close/unlink/kill/getpid,
  * SYS_KSTAT op-2 liveness, and the firmware CTRL.RESET semantics. */
+#ifdef WPU_S1_HOST_TEST
+#define _POSIX_C_SOURCE 200809L   /* host build uses host POSIX headers */
+#endif
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <signal.h>
 #ifndef WPU_S1_HOST_TEST
 #include <kstat.h>
+#include <maux.h>
 #endif
 
 #include <wpu_slot1_stream.h>
 
 #ifndef WPU_S1_HOST_TEST
-static uint8_t *s1_base = (uint8_t *)0xC090u;   /* slot-1 DEVSEL window */
-static uint8_t s1_rd(unsigned reg) { return s1_base[reg]; }
-static void s1_wr(unsigned reg, uint8_t v) { s1_base[reg] = v; }
+/* Memory-mapped Slot-1 window: every STATUS/DATA access must reach the
+ * bus, so each access is a volatile load/store (LLVM-MOS LTO otherwise
+ * hoists the bounded STATUS poll's load out of the loop, turning every
+ * START into a synthetic timeout). */
+#define S1_REG(reg) (*(volatile uint8_t *)(0xC090u + (reg)))
+static uint8_t s1_rd(unsigned reg) { return S1_REG(reg); }
+static void s1_wr(unsigned reg, uint8_t v) { S1_REG(reg) = v; }
 #else
 static uint8_t s1_rd(unsigned reg) { return wpu_s1s_reg_read(reg); }
 static void s1_wr(unsigned reg, uint8_t v) { wpu_s1s_reg_write(reg, v); }
 #endif
 
-void wpu_s1_stream_set_base(void *base)
-{
-#ifndef WPU_S1_HOST_TEST
-    s1_base = (uint8_t *)base;
-#else
-    (void)base; /* host tests back the window through the reg hooks */
-#endif
-}
-
+#ifdef WPU_S1_HOST_TEST
 static const char *s1_lease_path = "/var/run/wpu-stream.lck";
 void wpu_s1_stream_set_lease_path(const char *path) { s1_lease_path = path; }
+#define S1_LEASE_PATH s1_lease_path
+#else
+#define S1_LEASE_PATH "/var/run/wpu-stream.lck"
+#endif
 
 int wpu_s1_stream_trace(void)
 {
@@ -44,22 +49,38 @@ int wpu_s1_stream_trace(void)
 /* --- liveness: SYS_KSTAT op-2 mask (permission-free), kill fallback --- */
 static int s1_pid_live_default(int pid)
 {
+#ifdef WPU_S1_HOST_TEST
+    if (pid <= 0)
+        return 0;
+    if (kill((pid_t)pid, 0) == 0)
+        return 1;
+    return errno != ESRCH;
+#else
+    struct maux_kstat_mask mask;
+
     if (pid <= 0 || pid > 255)
         return 0;
-#ifndef WPU_S1_HOST_TEST
-    {
-        struct maux_kstat_mask mask;
-        if (maux_kstat_mask(&mask) == 0 && maux_kstat_live(&mask, pid))
-            return 1;
-    }
+    if (maux_kstat_mask(&mask) == 0)
+        return maux_kstat_live(&mask, pid) ? 1 : 0;
+    /* Mask unavailable (old kernel): fall back to kill(pid,0). The kernel
+     * returns ERR_SRCH (0xE7) only for unused/zombie/out-of-range slots;
+     * ERR_INVAL (0xE1, root-tier refusal) and any other failure are live
+     * (conservative), so check the raw maux_oserror() for ERR_SRCH. */
+    if (kill((pid_t)pid, 0) == 0)
+        return 1;
+    return maux_oserror() != 0xE7u;
 #endif
-    return kill((pid_t)pid, 0) == 0;
 }
+#ifdef WPU_S1_HOST_TEST
 static wpu_s1_pid_live_fn s1_pid_live = s1_pid_live_default;
 void wpu_s1_stream_set_pid_live(wpu_s1_pid_live_fn fn)
 {
     s1_pid_live = fn ? fn : s1_pid_live_default;
 }
+#define S1_PID_LIVE(pid) (s1_pid_live(pid))
+#else
+#define S1_PID_LIVE(pid) s1_pid_live_default(pid)
+#endif
 
 static int s1_self_pid(void) { return (int)getpid(); }
 
@@ -67,70 +88,202 @@ static int s1_self_pid(void) { return (int)getpid(); }
 /* Acquire outcomes: 1 = acquired fresh, 2 = acquired by reclaiming a
  * dead owner's lease (caller must CTRL.RESET before first START),
  * 0 = live contention, -1 = other failure (treat as contention). */
-static int s1_lease_read_pid(int *pid)
+/* Shared small scratch: read/write are sequential on one thread and the
+ * host tests fork processes (no threads), so one buffer in .bss avoids
+ * LLVM-MOS soft-stack array prologues in both hot lease helpers.  The
+ * guest branch keeps the call results in .bss too so no live imaginary
+ * register has to be saved across open/read/close. */
+#ifdef WPU_S1_HOST_TEST
+static char s1_pidbuf[16];
+#else
+static char s1_pidbuf[8];
+static int s1_pidfd, s1_pidn;
+#endif
+
+static int s1_lease_read_pid(void)
 {
-    char buf[16];
-    int fd = open(s1_lease_path, O_RDONLY);
+#ifdef WPU_S1_HOST_TEST
+    int fd = open(S1_LEASE_PATH, O_RDONLY);
     ssize_t n;
-    int v = 0, seen = 0;
+    int v = 0, i;
     if (fd < 0)
         return -1;
-    n = read(fd, buf, sizeof buf - 1);
+    n = read(fd, s1_pidbuf, sizeof s1_pidbuf - 1);
     close(fd);
     if (n <= 0)
         return -1;
-    buf[n] = '\0';
-    {
-        int i;
-        for (i = 0; buf[i] >= '0' && buf[i] <= '9'; i++) {
-            v = v * 10 + (buf[i] - '0');
-            seen = 1;
-        }
-    }
-    if (!seen)
+    s1_pidbuf[n] = '\0';
+    for (i = 0; s1_pidbuf[i] >= '0' && s1_pidbuf[i] <= '9'; i++)
+        v = v * 10 + (s1_pidbuf[i] - '0');
+    if (i == 0)
         return -1;
-    *pid = v;
-    return 0;
+    return v;
+#else
+    int i;
+    unsigned char v = 0;
+    s1_pidfd = open(S1_LEASE_PATH, O_RDONLY);
+    if (s1_pidfd < 0)
+        return -1;
+    s1_pidn = (int)read(s1_pidfd, s1_pidbuf, sizeof s1_pidbuf - 1);
+    close(s1_pidfd);
+    if (s1_pidn <= 0 || s1_pidn > 4)
+        return -1;
+    s1_pidbuf[s1_pidn] = '\0';
+    for (i = 0; i < 3; i++) {
+        unsigned char c = (unsigned char)s1_pidbuf[i];
+        if (c < '0' || c > '9')
+            break;
+        if (v > 25 || (v == 25 && (unsigned char)(c - '0') > 5))
+            return -1;
+        v = (unsigned char)(v * 10 + (unsigned char)(c - '0'));
+    }
+    if (i == 0 || v == 0)
+        return -1;
+    return (int)v;
+#endif
 }
 
-static void s1_lease_write_pid(int fd)
+static int s1_lease_write_pid(int fd, int pid)
 {
-    char buf[16];
-    int pid = s1_self_pid(), n = 0, i;
-    char rev[8];
+    int n = 0, i;
+#ifdef WPU_S1_HOST_TEST
     int rn = 0;
     if (pid <= 0)
         pid = 1;
-    while (pid > 0 && rn < (int)sizeof rev) {
-        rev[rn++] = (char)('0' + pid % 10);
+    while (pid > 0 && rn < 8) {
+        s1_pidbuf[8 + rn] = (char)('0' + pid % 10);
         pid /= 10;
+        rn++;
     }
     for (i = rn - 1; i >= 0; i--)
-        buf[n++] = rev[i];
-    buf[n++] = '\n';
-    (void)!write(fd, buf, (size_t)n);
+        s1_pidbuf[n++] = s1_pidbuf[8 + i];
+#else
+    /* Guest pid is 1..255: at most three decimal digits. */
+    unsigned char p = (unsigned char)pid;
+    unsigned char d = 0;
+    if (p == 0)
+        p = 1;
+    if (p >= 200) {
+        s1_pidbuf[n++] = '2';
+        p = (unsigned char)(p - 200);
+    } else if (p >= 100) {
+        s1_pidbuf[n++] = '1';
+        p = (unsigned char)(p - 100);
+    }
+    if (p >= 80) {
+        d += 8;
+        p = (unsigned char)(p - 80);
+    }
+    if (p >= 40) {
+        d += 4;
+        p = (unsigned char)(p - 40);
+    }
+    if (p >= 20) {
+        d += 2;
+        p = (unsigned char)(p - 20);
+    }
+    if (p >= 10) {
+        d += 1;
+        p = (unsigned char)(p - 10);
+    }
+    if (n != 0 || d != 0)
+        s1_pidbuf[n++] = (char)('0' + d);
+    s1_pidbuf[n++] = (char)('0' + p);
+#endif
+    s1_pidbuf[n++] = '\n';
+    return write(fd, s1_pidbuf, (size_t)n) == n ? 0 : -1;
 }
+
+/* O_EXCL create + pid write + readback. The readback proves the path still
+ * holds OUR pid after the create, so a contender that unlinked/recreated
+ * underneath us makes us back off to software instead of streaming on a
+ * lease someone else believes they own. Returns 1 created, 0 exists,
+ * -1 error (incl. failed write/readback; caller runs software). */
+static int s1_lease_try_create(int *fd_out)
+{
+    int fd = open(S1_LEASE_PATH, O_RDWR | O_CREAT | O_EXCL, 0644);
+    int self;
+    if (fd < 0)
+        return errno == EEXIST ? 0 : -1;
+    self = s1_self_pid();
+    if (s1_lease_write_pid(fd, self) != 0) {
+        close(fd);
+        return -1;             /* empty lease is recoverable (see below) */
+    }
+    if (s1_lease_read_pid() != self) {
+        close(fd);
+        return -1;             /* path replaced under us: software route */
+    }
+    *fd_out = fd;
+    return 1;
+}
+
+#ifdef WPU_S1_HOST_TEST
+static const char *s1_reclaim_path(char *buf, size_t cap)
+{
+    static const char suffix[] = ".rlk";
+    size_t n = strlen(S1_LEASE_PATH);
+    if (n + sizeof suffix > cap)
+        return NULL;
+    memcpy(buf, S1_LEASE_PATH, n);
+    memcpy(buf + n, suffix, sizeof suffix);
+    return buf;
+}
+#else
+#define S1_RECLAIM_PATH (S1_LEASE_PATH ".rlk")
+#endif
 
 static int s1_lease_acquire(int *fd_out)
 {
     int round;
     for (round = 0; round < 4; round++) {
-        int fd = open(s1_lease_path, O_RDWR | O_CREAT | O_EXCL, 0644);
-        int pid = 0, tries;
-        if (fd >= 0) {
-            s1_lease_write_pid(fd);
-            *fd_out = fd;
+        int rc = s1_lease_try_create(fd_out);
+        if (rc == 1)
             return round == 0 ? 1 : 2;
+        if (rc < 0)
+            return -1;         /* non-EEXIST open/write/readback error */
+        /* Exists: serialize every stale-lease reclaim under <lease>.rlk.
+         * Without this a contender could read a dead pid P, another
+         * contender could break P and start streaming, and the first could
+         * then unlink the new live lease mid-stream. */
+        {
+#ifdef WPU_S1_HOST_TEST
+            char rbuf[64];
+            const char *rpath = s1_reclaim_path(rbuf, sizeof rbuf);
+#else
+            const char *rpath = S1_RECLAIM_PATH;
+#endif
+            int rfd = -1;
+            int pid;
+            if (rpath)
+                rfd = open(rpath, O_RDWR | O_CREAT | O_EXCL, 0644);
+            if (rfd < 0)
+                return 0;      /* reclaim in progress / cannot lock */
+            /* Re-read under the lock. An empty or unreadable lease
+             * (owner killed between create and write, or a mid-create
+             * racer that does not hold the lock) is treated as stale:
+             * the create below and its pid readback keep a live racer
+             * safe while the lock serializes every reclaim. */
+            pid = s1_lease_read_pid();
+            if (pid > 0 && S1_PID_LIVE(pid)) {
+                close(rfd);
+                (void)unlink(rpath);
+                return 0;      /* live owner: CONTENTION */
+            }
+            (void)unlink(S1_LEASE_PATH);
+            rc = s1_lease_try_create(fd_out);
+            if (rc == 1) {
+                close(rfd);
+                (void)unlink(rpath);
+                return 2;      /* reclaimed: caller issues CTRL.RESET */
+            }
+            close(rfd);
+            (void)unlink(rpath);
+            if (rc < 0)
+                return -1;
+            /* A third party created between unlink and create: loop and
+             * inspect that owner under the reclaim lock. */
         }
-        /* Exists (or a non-EEXIST open failure): read the owner pid.
-         * Racer mid-create: empty file reads fail; retry the read. */
-        for (tries = 0; tries < 3 && s1_lease_read_pid(&pid) != 0; tries++)
-            ;
-        if (pid <= 0)
-            continue;            /* vanished or mid-create: retry */
-        if (s1_pid_live(pid))
-            return 0;            /* live owner: CONTENTION */
-        (void)unlink(s1_lease_path);   /* dead: reclaim + retry */
     }
     return 0;
 }
@@ -141,7 +294,7 @@ static void s1_lease_release(int fd)
     if (fd < 0)
         return;
     close(fd);
-    (void)unlink(s1_lease_path);
+    (void)unlink(S1_LEASE_PATH);
 }
 
 /* --- probe --- */

@@ -870,6 +870,12 @@ $(PORTS)/sbase/libutil-oz.a: $(SBASE_SRC)/.patched $(MAUX_SDK)/libmaux.a $(LLVM_
 	for f in $(SBASE_LIBUTF); do \
 	  $(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -c -o $(@D)/obj-oz/utf_$$f.o $(SBASE_SRC)/libutf/$$f.c || exit 1; done
 	rm -f $@ && $(LLVM)/llvm-ar rcs $@ $(addprefix $(@D)/obj-oz/,$(addsuffix .o,$(SBASE_LIBUTIL))) $(addprefix $(@D)/obj-oz/utf_,$(addsuffix .o,$(SBASE_LIBUTF)))
+# A2-3706: sha256sum joins its checksum siblings at -Oz so the Slot-1
+# lease/liveness and explicit fd-kind gate keep comfortable soft-stack/heap
+# room on the workstation image (crypt/sha256 libutil stays -Os).
+$(BIN)/ports/sha256sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
+	@mkdir -p $(@D)
+	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/sha256sum.c $(PORTS)/sbase/libutil.a
 $(BIN)/ports/sha1sum.bin: $(SBASE_SRC)/.patched $(PORTS)/sbase/libutil.a $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o
 	@mkdir -p $(@D)
 	$(MAUX_LLVM) -Oz -ffunction-sections -fdata-sections -Wl,-Map=$(@:.bin=.map) -o $@ $(SBASE_SRC)/sha1sum.c $(PORTS)/sbase/libutil.a

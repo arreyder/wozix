@@ -9,8 +9,10 @@ files stream in 512 B blocks under the fd-held
 slot1-wpu-streaming-ownership.md); contention, poll timeout, or
 ERR_NO_STREAM fails the context, rewinds to the saved offset, and
 falls through to the existing CoGS/software path with the digest
-unchanged. Non-seekable inputs (stdin/pipes) never attempt
-hardware, so nothing is consumed twice. WOZIX_NO_OFFLOAD=1 /
+unchanged. Non-regular-file inputs (TTYs/pipes/sockets) never
+attempt hardware: the caller gates on an explicit SYS_FDSTAT kind
+check (maux_fdstat == MAUX_FDSTAT_FILE), not a lseek failure, so
+nothing is consumed twice. WOZIX_NO_OFFLOAD=1 /
 WOZIX_OFFLOAD=0 force software inside the SDK probe.
 WOZIX_OFFLOAD_TRACE=1 prints "backend=slot1-wpu-stream" on stderr
 for the hardware route (the existing trace names the fallback).
@@ -25,48 +27,57 @@ for the hardware route (the existing trace names the fallback).
  
  #include "crypt.h"
  #include "sha256.h"
-@@ -73,6 +74,49 @@
+@@ -67,12 +68,57 @@
+ 
+ /* cryptsum, plus the card offer for inputs that fit one HASH frame. */
+ static int
+-sha256sum_fd(int fd, const char *f, uint8_t *md, size_t sz)
++sha256sum_fd(int fd, const char *f, uint8_t *md, size_t sz, int can_stream)
+ {
+ 	size_t got = 0;
  	ssize_t n = 0;
  	const char *why;
  
 +	/* A2-3696 (A2-3687 RFC section 10): Slot-1 WPU streaming first --
 +	 * arbitrary file length in 512 B blocks through the SDK stream
 +	 * context (fd-held lease; contention/timeout/ERR_NO_STREAM fail
-+	 * the context and rewind below).  Non-seekable inputs (stdin,
-+	 * pipes) never attempt hardware: nothing is consumed twice.
-+	 * Any failure rewinds to the saved offset and falls through to
-+	 * the CoGS offer / software path unchanged. */
++	 * the context and rewind below).  Non-regular-file inputs (ttys,
++	 * pipes, sockets) never attempt hardware: the caller passes
++	 * can_stream from an explicit SYS_FDSTAT regular-file check, not from a
++	 * lseek() failure probe, so nothing is consumed twice.  Any
++	 * failure rewinds to the saved offset and falls through to the
++	 * CoGS offer / software path unchanged. */
 +	{
-+		off_t pos = lseek(fd, 0, SEEK_CUR);
-+		if (pos >= 0) {
-+			wpu_s1_sha256_ctx ctx;
-+			int bad = 0;
-+			wpu_s1_sha256_init(&ctx);
-+			if (ctx.on_device) {
-+				while ((n = read(fd, SHA_DATA, 512)) > 0) {
-+					if (wpu_s1_sha256_update(&ctx, SHA_DATA,
-+								 (size_t)n) != 0) {
-+						bad = 1;
-+						break;
++		if (can_stream) {
++			off_t pos = lseek(fd, 0, SEEK_CUR);
++			if (pos >= 0) {
++				wpu_s1_sha256_ctx ctx;
++				int bad = 0;
++				wpu_s1_sha256_init(&ctx);
++				if (ctx.on_device) {
++					while ((n = read(fd, SHA_DATA, 512)) > 0) {
++						if (wpu_s1_sha256_update(&ctx, SHA_DATA,
++									 (size_t)n) != 0) {
++							bad = 1;
++							break;
++						}
 +					}
-+				}
-+				if (n < 0)
-+					bad = 2;
-+				if (!bad &&
-+				    wpu_s1_sha256_finish(&ctx, md) == 0) {
-+					if (wpu_s1_stream_trace())
-+						fprintf(stderr,
-+							"sha256sum: %s: backend=slot1-wpu-stream\n",
-+							f);
-+					return 0;
-+				}
-+				if (bad == 2) {
-+					weprintf("%s: read error:", f);
-+					return 1;
-+				}
-+				if (lseek(fd, pos, SEEK_SET) < 0) {
-+					weprintf("%s: read error:", f);
-+					return 1;
++					if (n < 0) {
++						wpu_s1_sha256_abort(&ctx);
++						bad = 1;
++					}
++					if (!bad &&
++					    wpu_s1_sha256_finish(&ctx, md) == 0) {
++						if (wpu_s1_stream_trace())
++							fprintf(stderr,
++								"sha256sum: %s: backend=slot1-wpu-stream\n",
++								f);
++						return 0;
++					}
++					if (lseek(fd, pos, SEEK_SET) < 0) {
++						weprintf("%s: read error:", f);
++						return 1;
++					}
 +				}
 +			}
 +		}
@@ -75,3 +86,23 @@ for the hardware route (the existing trace names the fallback).
  	(void)sz;
  	while (got < SHA_CAP &&
  	       (n = read(fd, SHA_DATA + got, SHA_CAP - got)) > 0)
+@@ -109,7 +155,8 @@
+ 	int fd, ret = 0;
+ 
+ 	if (argc == 0) {
+-		if (sha256sum_fd(0, "<stdin>", md, sz))
++		if (sha256sum_fd(0, "<stdin>", md, sz,
++		    maux_fdstat(0) == MAUX_FDSTAT_FILE))
+ 			ret = 1;
+ 		else
+ 			mdprint(md, "<stdin>", sz);
+@@ -123,7 +170,8 @@
+ 				ret = 1;
+ 				continue;
+ 			}
+-			if (sha256sum_fd(fd, *argv, md, sz))
++			if (sha256sum_fd(fd, *argv, md, sz,
++			    maux_fdstat(fd) == MAUX_FDSTAT_FILE))
+ 				ret = 1;
+ 			else
+ 				mdprint(md, *argv, sz);

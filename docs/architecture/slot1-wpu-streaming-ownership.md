@@ -48,15 +48,27 @@ either mode. (Firmware-side, a one-shot during another's stream is safe —
 independent contexts, A2-3684 interleave tests — but guest-side register
 interleaving is not safe at any granularity.)
 
-### Acquire (streaming and one-shot `_st` paths)
+**Implementation status (A2-3706 / PR #112):** this PR leases the streaming
+contexts only. No existing guest one-shot `_st` path reaches the Slot-1
+fast-plane window: the legacy `_st` MMIO path binds only the framed
+`WPU_PROFILE_MMIO_V1` ABI and refuses the fast plane as `NOT_MMIO` before
+any register write. Extending this lease to a future fast-plane one-shot
+`_st` entry point is deferred and tracked by GitHub issue `gh#16`; when
+added it must acquire the same lease before its first FIFO/OP/START write.
+
+### Acquire (streaming now; future one-shot `_st` paths)
 
 ```
 fd = open(lease, O_RDWR|O_CREAT|O_EXCL, 0644)
-if fd >= 0:  write(fd, "<pid>\n", ...); keep fd open for the whole hold;
-             optionally lseek+write refreshed pid/epoch on heartbeat (below)
-else EEXIST: read pid from file (short read = racer mid-create: retry briefly)
-             if pid live (kstat mask bit, else kill(pid,0)==0): CONTENTION
-             else: unlink(lease); retry acquire, bounded (e.g. 3 rounds)
+if fd >= 0:  write(fd, "<pid>\n", ...); read the path back and require our pid;
+             keep fd open for the whole hold
+else EEXIST: take the sibling O_EXCL reclaim lock <lease>.rlk (busy -> CONTENTION)
+             under the lock: read pid (empty/unreadable = stale);
+             if live (kstat mask bit is authoritative when callable, else
+                      kill(pid,0) with ERR_SRCH = dead and EPERM/INVAL = live):
+                 release lock; CONTENTION
+             else: unlink(lease); create+write+readback as above; release lock;
+                   CTRL.RESET before the first START
 ```
 
 - The fd is **held open**, unlike the CoGS lease. That is the load-bearing
@@ -87,11 +99,20 @@ else EEXIST: read pid from file (short read = racer mid-create: retry briefly)
 
 ### Reclaim (stale lease)
 
-A contender that finds the lease pid not live (kstat mask clear **and**
-`kill(pid,0)` → `ESRCH` where permitted) may break it:
+A contender that finds the lease pid not live (kstat mask clear when op-2
+is callable, otherwise `kill(pid,0)` with kernel `ERR_SRCH` = dead and
+`EPERM`/`ERR_INVAL` = live) may break it:
 
-1. `unlink` + re-acquire (bounded retry; if a third party wins the race,
-   that party is live by definition → `CONTENTION`).
+0. **Serialize every stale-lease reclaim under an `O_EXCL` sibling lock**
+   `<lease>.rlk`. Under that lock re-read the lease pid and re-check
+   liveness; an empty or persistently unreadable lease (owner killed
+   between create and pid write) is treated as stale. Unlink and re-create
+   with the pid-readback check while still holding the lock. If the
+   reclaim lock itself is held, fall back to software (`CONTENTION`): a
+   check-then-unlink race could let two live processes stream at once and
+   return a wrong digest.
+1. After acquiring, the pid read back from the lease path must be ours
+   before the first `START` (otherwise release and fall back to software).
 2. **Before the first `START`, issue `CTRL.RESET`.** This is what makes
    reclaim safe against the previous owner's hardware state:
    `s1f_apply_abort` bumps `reset_gen` (every Core-0 stream context is

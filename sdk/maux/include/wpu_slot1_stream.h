@@ -6,22 +6,32 @@
  * Ownership (docs/architecture/slot1-wpu-streaming-ownership.md):
  *  - init() probes $C090-$C093 == 'W','P',1,caps(WPU_S1F_CAP_STREAM),
  *    gated by maux_offload_enabled() (WOZIX_NO_OFFLOAD=1 /
- *    WOZIX_OFFLOAD=0 force the software route). No probe pass -> the
- *    context runs the identical software core, no card I/O, no lease.
- *  - With a card proven, init() acquires the fd-held O_EXCL lease.
- *    A live owner (SYS_KSTAT op-2 mask, else kill(pid,0)) yields
- *    WPU_OFFLOAD_CONTENTION and the software route. A dead owner is
- *    reclaimed (unlink + re-acquire) and the first START is preceded
- *    by CTRL.RESET, which bumps reset_gen so the abandoned stream can
- *    never finalize.
+ *    WOZIX_OFFLOAD=0 force the software route). No probe pass -> init
+ *    returns WPU_OFFLOAD_SW with on_device=0, no lease and no
+ *    register writes; callers run their own software core over the same
+ *    input.
+ *  - With a card proven, init() acquires the fd-held O_EXCL lease
+ *    (/var/run/wpu-stream.lck, pid written + read back to prove the
+ *    path is ours). A live owner (SYS_KSTAT op-2 mask, else kill(pid,0)
+ *    liveness) yields WPU_OFFLOAD_CONTENTION and the software route.
+ *    Stale-lease reclaim is serialized by an O_EXCL <lease>.rlk lock:
+ *    a dead, empty, vanished or persistently unreadable owner is
+ *    unlinked and re-acquired under that lock, and the first START is
+ *    preceded by CTRL.RESET, which bumps reset_gen so the abandoned
+ *    stream can never finalize. Reclaim-lock contention is
+ *    WPU_OFFLOAD_CONTENTION (software); a non-EEXIST lease open error
+ *    is WPU_OFFLOAD_SW.
  *  - Every hardware op polls STATUS with a bounded per-op budget
  *    (max(4 x modeled polls(len), 512)); timeout or ERR (incl.
  *    ERR_NO_STREAM) fails the context: CTRL.RESET is asserted, the
- *    lease is released, and *failed is set. File-streaming callers
- *    rewind and restart in software (the *_fd helpers do this
- *    internally); no partial or stale digest is ever returned.
+ *    lease is released, and ctx->failed is set. The context is
+ *    hardware-only (no internal software core): callers own the
+ *    restart (rewind seekable files and run their software path); no
+ *    partial or stale digest is ever returned.
  *  - finish()/abort() release the lease on every path (the kernel
- *    also closes the fd at process teardown, SIGKILL included).
+ *    also closes the fd at process teardown, SIGKILL included). Callers
+ *    must abort an in-progress context on a read error before
+ *    returning; otherwise its lease stays held until process exit.
  *
  * Route reporting for WOZIX_OFFLOAD_TRACE=1 callers: ctx.route is
  * WPU_S1_ROUTE_SLOT1 only when the hardware actually completed the
@@ -68,13 +78,16 @@
 
 #define WPU_S1_STAGE_MAX 4096u   /* staged-byte cap per hardware op */
 
-/* --- hooks / configuration (host tests inject a fake window) --- */
-void wpu_s1_stream_set_base(void *base);       /* guest default $C090 */
+/* --- trace / probe (guest + host) --- */
+int wpu_s1_stream_trace(void);                 /* WOZIX_OFFLOAD_TRACE=1 */
+int wpu_s1_stream_probe(void);                 /* 1 = card+stream proven */
+
+#ifdef WPU_S1_HOST_TEST
+/* Host-test hooks: alternate lease path and liveness injection. */
 void wpu_s1_stream_set_lease_path(const char *path);
 typedef int (*wpu_s1_pid_live_fn)(int pid);
 void wpu_s1_stream_set_pid_live(wpu_s1_pid_live_fn fn);
-int wpu_s1_stream_trace(void);                 /* WOZIX_OFFLOAD_TRACE=1 */
-int wpu_s1_stream_probe(void);                 /* 1 = card+stream proven */
+#endif
 
 /* --- SHA-256 streaming context ---
  * Hardware-only by design (A2-3696 size discipline): the context
@@ -98,7 +111,7 @@ wpu_offload_status_t wpu_s1_sha256_init(wpu_s1_sha256_ctx *ctx);
  * when the context is not on device (caller uses its SW core). */
 int wpu_s1_sha256_update(wpu_s1_sha256_ctx *ctx, const uint8_t *buf,
                          size_t len);
-/* finish: 0 = md filled (ctx.route says which engine), -1 = failed. */
+/* finish: 0 = md filled from the hardware stream, -1 = failed / no stream. */
 int wpu_s1_sha256_finish(wpu_s1_sha256_ctx *ctx, uint8_t md[32]);
 void wpu_s1_sha256_abort(wpu_s1_sha256_ctx *ctx);   /* RESET+release */
 

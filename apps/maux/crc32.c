@@ -28,6 +28,7 @@
 
 #include "a2fpga_maux.h"
 #include "a2fpga_reducer.h" /* A2F_RDC_LANES_* */
+#include <maux.h>             /* maux_fdstat, MAUX_FDSTAT_FILE */
 
 #include "crc32_core.h"
 #include <wpu_slot1_stream.h>   /* A2-3696 Slot-1 streaming */
@@ -92,15 +93,21 @@ static int crc_fd(a2f_sdk_t *sdk, int fd, uint32_t *out, uint32_t *bytes)
 }
 
 /* A2-3696: Slot-1 WPU streaming attempt (A2-3687 RFC section 10).
- * Seekable fds only: any hardware failure rewinds to the saved offset
- * and the caller runs the existing reducer/software path unchanged.
- * Returns 0 = done (*out and *bytes set), -1 = read error, 1 = try next. */
+ * Regular files only: gate on an explicit SYS_FDSTAT kind check rather than
+ * a failing lseek (pipes/TTYs report their own kind and never attempt
+ * hardware, so nothing is consumed twice).  Any hardware failure rewinds
+ * to the saved offset and the caller runs the existing reducer/software
+ * path unchanged.  Returns 0 = done (*out and *bytes set), -1 = read
+ * error, 1 = try next. */
 static int crc_fd_slot1(int fd, uint32_t *out, uint32_t *bytes)
 {
-    off_t pos = lseek(fd, 0, SEEK_CUR);
+    off_t pos;
     wpu_s1_crc32_ctx ctx;
     uint32_t nbytes = 0u;
 
+    if (maux_fdstat(fd) != MAUX_FDSTAT_FILE)
+        return 1;
+    pos = lseek(fd, 0, SEEK_CUR);
     if (pos < 0)
         return 1;
     wpu_s1_crc32_init(&ctx);
