@@ -307,7 +307,7 @@ static void __time_critical_func(wpu_reset_handler)(bool asserted)
          * reset fall edge (SMs are disabled until the rise re-inits). */
         pio_interrupt_clear(pio0, WPU_PIO_IRQ_WRITE);
         /* Post-reset reads must immediately see the clean reset-idle
-         * shadow (ID0='W', ID1='P', SLOT=1, CAPS=0x0F, STATUS=0). */
+         * shadow (ID0='W', ID1='P', SLOT=1, CAPS=0x1F, STATUS=0). */
         wpu_shadow_lock();
         __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&g_fifo_next, 0u, __ATOMIC_RELAXED);

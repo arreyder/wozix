@@ -146,7 +146,7 @@ static void test_shadow_init_and_unarmed_led(void)
     CHECK(g_shadow_idle[WPU_S1F_REG_ID0] == 'W');
     CHECK(g_shadow_idle[WPU_S1F_REG_ID1] == 'P');
     CHECK(g_shadow_idle[WPU_S1F_REG_SLOT] == 1u);
-    CHECK(g_shadow_idle[WPU_S1F_REG_CAPS] == 0x0Fu);
+    CHECK(g_shadow_idle[WPU_S1F_REG_CAPS] == 0x1Fu);
     for (i = 4u; i < 16u; i++)
         CHECK(g_shadow_idle[i] == 0u);
 

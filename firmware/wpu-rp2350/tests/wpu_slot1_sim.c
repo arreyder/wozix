@@ -79,10 +79,15 @@ static size_t g_text_len;
 
 static uint64_t modeled_latency(unsigned op, unsigned len)
 {
-    if (op == 1u) { /* CRC32 */
+    /* A2-3684: streaming ops ride the same modeled latencies as
+     * their one-shot counterparts (by chunk length). */
+    if (op == WPU_S1F_OP_CRC32 || op == WPU_S1F_OP_CRC32_INIT ||
+        op == WPU_S1F_OP_CRC32_UPDATE || op == WPU_S1F_OP_CRC32_FINAL) { /* CRC32 */
         return (uint64_t)PHYS_CRC_WORST_POLLS * PHYS_POLL_LOOP_CYCLES;
     }
-    if (op == 2u) { /* SHA256 */
+    if (op == WPU_S1F_OP_SHA256 || op == WPU_S1F_OP_SHA256_INIT ||
+        op == WPU_S1F_OP_SHA256_UPDATE ||
+        op == WPU_S1F_OP_SHA256_FINAL) { /* SHA256 */
         uint64_t lo = (uint64_t)PHYS_SHA_1024_POLLS * PHYS_POLL_LOOP_CYCLES;
         uint64_t hi = (uint64_t)PHYS_SHA_4096_POLLS * PHYS_POLL_LOOP_CYCLES;
         if (len <= 1024u)

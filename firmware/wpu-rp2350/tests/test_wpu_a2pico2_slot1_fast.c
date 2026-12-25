@@ -498,6 +498,366 @@ static void test_restart_and_append_without_clear(void)
     CHECK(f.in_staged == 0);
 }
 
+/* --- A2-3684 streaming SHA-256 / CRC-32 -------------------------------- */
+
+/* Drive one streaming job (no CLEAR: staged input was consumed by
+ * the previous accepted START, exactly as a guest would stage
+ * chunks back-to-back). */
+static void stream_job(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
+                       const uint8_t *chunk, uint16_t len,
+                       uint8_t *out, uint16_t *out_len)
+{
+    uint16_t i;
+    unsigned guard = 0;
+    uint8_t st;
+
+    for (i = 0; i < len; i++)
+        wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_FIFO, chunk[i]);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_OP, op);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENLO, (uint8_t)len);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENHI, (uint8_t)(len >> 8));
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+    CHECK((st & WPU_S1F_STATUS_BUSY) != 0);
+    while (guard++ < 100000u) {
+        wpu_a2pico2_slot1_fast_poll(f);
+        st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+        if ((st & (WPU_S1F_STATUS_DONE | WPU_S1F_STATUS_ERR)) != 0)
+            break;
+        (void)wpu_a2pico2_slot1_fast_worker_step(f, 64u);
+        wpu_a2pico2_slot1_fast_poll(f);
+        st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+        if ((st & (WPU_S1F_STATUS_DONE | WPU_S1F_STATUS_ERR)) != 0)
+            break;
+    }
+    CHECK(guard < 100000u);
+    st = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS);
+    CHECK((st & WPU_S1F_STATUS_ERR) == 0);
+    CHECK((st & WPU_S1F_STATUS_DONE) != 0);
+    *out_len = (uint16_t)(wpu_a2pico2_slot1_fast_read(f, 0xEu) |
+                 (wpu_a2pico2_slot1_fast_read(f, 0xFu) << 8));
+    for (i = 0; i < *out_len; i++)
+        out[i] = wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_FIFO);
+}
+
+/* Stage + START expecting a synchronous ERR|code. */
+static void stream_expect_err(wpu_a2pico2_slot1_fast_t *f, uint8_t op,
+                              const uint8_t *chunk, uint16_t staged,
+                              uint16_t in_len, uint8_t code)
+{
+    uint16_t i;
+    for (i = 0; i < staged; i++)
+        wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_FIFO, chunk[i]);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_OP, op);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENLO, (uint8_t)in_len);
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_LENHI, (uint8_t)(in_len >> 8));
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK((wpu_a2pico2_slot1_fast_read(f, WPU_S1F_REG_STATUS) &
+           (WPU_S1F_STATUS_ERR | WPU_S1F_STATUS_CODE_MASK)) ==
+          (WPU_S1F_STATUS_ERR | code));
+    CHECK(!wpu_a2pico2_slot1_fast_busy(f));
+    /* Drop any staged-but-unstarted bytes for the next sequence. */
+    wpu_a2pico2_slot1_fast_write(f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_CLEAR);
+}
+
+static const uint16_t stream_chunk_cycle[] = {1u, 7u, 63u, 64u, 65u, 512u, 4096u};
+
+/* Stream `data[0..len)` through INIT, UPDATEs, FINAL with the chunk
+ * cycle above; returns the final digest length via out_len. */
+static void stream_sha(wpu_a2pico2_slot1_fast_t *f, const uint8_t *data,
+                       size_t len, uint8_t *out, uint16_t *out_len)
+{
+    size_t off = 0;
+    unsigned ci = 0;
+    uint8_t scratch[32];
+    uint16_t sl = 0;
+    int first = 1;
+
+    if (len == 0) {
+        stream_job(f, WPU_S1F_OP_SHA256_INIT, data, 0, scratch, &sl);
+        CHECK(sl == 0u);
+        stream_job(f, WPU_S1F_OP_SHA256_FINAL, data, 0, out, out_len);
+        return;
+    }
+    while (off < len) {
+        size_t chunk = stream_chunk_cycle[ci++ % 7];
+        int last;
+        if (chunk > len - off)
+            chunk = len - off;
+        last = (off + chunk == len);
+        if (first && last) {
+            /* single-chunk stream: INIT absorbs it, FINAL(0) closes */
+            stream_job(f, WPU_S1F_OP_SHA256_INIT, data + off, (uint16_t)chunk, scratch, &sl);
+            CHECK(sl == 0u);
+            stream_job(f, WPU_S1F_OP_SHA256_FINAL, data, 0, out, out_len);
+        } else {
+            stream_job(f, first ? WPU_S1F_OP_SHA256_INIT :
+                                (last ? WPU_S1F_OP_SHA256_FINAL : WPU_S1F_OP_SHA256_UPDATE),
+                       data + off, (uint16_t)chunk,
+                       last ? out : scratch, last ? out_len : &sl);
+            if (!last)
+                CHECK(sl == 0u);
+        }
+        first = 0;
+        off += chunk;
+    }
+}
+
+static void stream_crc(wpu_a2pico2_slot1_fast_t *f, const uint8_t *data,
+                       size_t len, uint8_t *out, uint16_t *out_len)
+{
+    size_t off = 0;
+    unsigned ci = 0;
+    uint8_t scratch[32];
+    uint16_t sl = 0;
+    int first = 1;
+
+    if (len == 0) {
+        stream_job(f, WPU_S1F_OP_CRC32_INIT, data, 0, scratch, &sl);
+        CHECK(sl == 0u);
+        stream_job(f, WPU_S1F_OP_CRC32_FINAL, data, 0, out, out_len);
+        return;
+    }
+    while (off < len) {
+        size_t chunk = stream_chunk_cycle[ci++ % 7];
+        int last;
+        if (chunk > len - off)
+            chunk = len - off;
+        last = (off + chunk == len);
+        if (first && last) {
+            /* single-chunk stream: INIT absorbs it, FINAL(0) closes */
+            stream_job(f, WPU_S1F_OP_CRC32_INIT, data + off, (uint16_t)chunk, scratch, &sl);
+            CHECK(sl == 0u);
+            stream_job(f, WPU_S1F_OP_CRC32_FINAL, data, 0, out, out_len);
+        } else {
+            stream_job(f, first ? WPU_S1F_OP_CRC32_INIT :
+                                (last ? WPU_S1F_OP_CRC32_FINAL : WPU_S1F_OP_CRC32_UPDATE),
+                       data + off, (uint16_t)chunk,
+                       last ? out : scratch, last ? out_len : &sl);
+            if (!last)
+                CHECK(sl == 0u);
+        }
+        first = 0;
+        off += chunk;
+    }
+}
+
+static void test_streaming_matrix(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[65536];
+    static uint8_t out[32];
+    static uint8_t expect[32];
+    uint16_t out_len = 0;
+    unsigned k;
+    const unsigned lens[] = {0u, 1u, 55u, 56u, 63u, 64u, 65u,
+                             4096u, 4097u, 16384u, 65536u};
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    CHECK(wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_CAPS) == 0x1Fu);
+    for (k = 0; k < sizeof lens / sizeof lens[0]; k++) {
+        unsigned len = lens[k];
+        unsigned i;
+        uint32_t expect_crc;
+        for (i = 0; i < len; i++)
+            payload[i] = (uint8_t)(i * 31u + len + (i >> 3));
+        CHECK(uov_digest(payload, len, expect, 32) == 0);
+        expect_crc = wpu_sw_crc32_update(0xFFFFFFFFu, payload, len) ^
+                     0xFFFFFFFFu;
+        /* arbitrary chunking: 1/7/63/64/65/512/4096 cycle */
+        stream_sha(&f, payload, len, out, &out_len);
+        CHECK(out_len == 32u);
+        CHECK(memcmp(out, expect, 32) == 0);
+        CHECK(f.result == ((uint32_t)expect[0] | ((uint32_t)expect[1] << 8) |
+                           ((uint32_t)expect[2] << 16) |
+                           ((uint32_t)expect[3] << 24)));
+        stream_crc(&f, payload, len, out, &out_len);
+        CHECK(out_len == 4u);
+        CHECK(((uint32_t)out[0] | ((uint32_t)out[1] << 8) |
+               ((uint32_t)out[2] << 16) | ((uint32_t)out[3] << 24)) == expect_crc);
+        CHECK(f.result == expect_crc);
+        /* single-chunk INIT+FINAL and INIT(0)+UPDATEs+FINAL(0) shapes */
+        if (len > 0u && len <= 4096u) {
+            stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, 0, out, &out_len);
+            CHECK(out_len == 0u);
+            stream_job(&f, WPU_S1F_OP_SHA256_UPDATE, payload,
+                       (uint16_t)len, out, &out_len);
+            CHECK(out_len == 0u);
+            stream_job(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0, out, &out_len);
+            CHECK(out_len == 32u);
+            CHECK(memcmp(out, expect, 32) == 0);
+        }
+    }
+}
+
+static void test_streaming_errors(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[128];
+    static uint8_t out[32];
+    uint8_t expect[32];
+    uint16_t out_len = 0;
+    unsigned i;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 17u + 3u);
+    CHECK(uov_digest(payload, sizeof payload, expect, 32) == 0);
+
+    /* UPDATE/FINAL before INIT: ERR_NO_STREAM, both algorithms. */
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_UPDATE, payload, 4, 4,
+                      WPU_S1F_ERR_NO_STREAM);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_FINAL, payload, 4, 4,
+                      WPU_S1F_ERR_NO_STREAM);
+    stream_expect_err(&f, WPU_S1F_OP_CRC32_UPDATE, payload, 4, 4,
+                      WPU_S1F_ERR_NO_STREAM);
+    stream_expect_err(&f, WPU_S1F_OP_CRC32_FINAL, payload, 0, 0,
+                      WPU_S1F_ERR_NO_STREAM);
+
+    /* Cross-algorithm: SHA UPDATE during a CRC stream refuses and
+     * the CRC stream still finalizes exactly. */
+    stream_job(&f, WPU_S1F_OP_CRC32_INIT, payload, 16, out, &out_len);
+    CHECK(out_len == 0u);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_UPDATE, payload, 4, 4,
+                      WPU_S1F_ERR_NO_STREAM);
+    stream_job(&f, WPU_S1F_OP_CRC32_FINAL, payload + 16,
+               (uint16_t)(sizeof payload - 16u), out, &out_len);
+    CHECK(out_len == 4u);
+    CHECK(f.result == (wpu_sw_crc32_update(0xFFFFFFFFu, payload,
+                                            sizeof payload) ^ 0xFFFFFFFFu));
+
+    /* Double FINAL: second FINAL has no stream. */
+    stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, 8, out, &out_len);
+    stream_job(&f, WPU_S1F_OP_SHA256_FINAL, payload + 8, 0, out, &out_len);
+    CHECK(out_len == 32u);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0, 0,
+                      WPU_S1F_ERR_NO_STREAM);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_UPDATE, payload, 2, 2,
+                      WPU_S1F_ERR_NO_STREAM);
+
+    /* Length discipline on streaming ops. */
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_INIT, payload, 3, 4,
+                      WPU_S1F_ERR_LENGTH);
+    stream_expect_err(&f, WPU_S1F_OP_CRC32_INIT, payload, 0, 4097,
+                      WPU_S1F_ERR_TOO_BIG);
+    /* unknown op still NO_OP */
+    stream_expect_err(&f, 9, payload, 0, 0, WPU_S1F_ERR_NO_OP);
+}
+
+static void test_streaming_reset_abort(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[256];
+    static uint8_t out[32];
+    uint8_t expect[32];
+    uint16_t out_len = 0;
+    unsigned i, guard;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 11u + 7u);
+    CHECK(uov_digest(payload, sizeof payload, expect, 32) == 0);
+
+    /* CTRL.RESET mid-stream: UPDATE must fail NO_STREAM, fresh
+     * INIT..FINAL reproduces the exact digest. */
+    stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, 64, out, &out_len);
+    stream_job(&f, WPU_S1F_OP_SHA256_UPDATE, payload + 64, 64, out, &out_len);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_RESET);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_UPDATE, payload, 4, 4,
+                      WPU_S1F_ERR_NO_STREAM);
+    stream_sha(&f, payload, sizeof payload, out, &out_len);
+    CHECK(out_len == 32u && memcmp(out, expect, 32) == 0);
+
+    /* irq_abort during an in-flight UPDATE: worker may be partway
+     * through the chunk; afterwards the stream is gone. */
+    stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, 32, out, &out_len);
+    for (i = 0; i < 128u; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload[32u + i]);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_SHA256_UPDATE);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, 128);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, 0);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK(wpu_a2pico2_slot1_fast_worker_step(&f, 16u) != 0);
+    wpu_a2pico2_slot1_fast_irq_abort(&f);
+    for (guard = 0; guard < 1000u && wpu_a2pico2_slot1_fast_busy(&f); guard++) {
+        (void)wpu_a2pico2_slot1_fast_worker_step(&f, 64u);
+        wpu_a2pico2_slot1_fast_poll(&f);
+    }
+    CHECK(!wpu_a2pico2_slot1_fast_busy(&f));
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+           WPU_S1F_STATUS_DONE) == 0);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_FINAL, payload, 0, 0,
+                      WPU_S1F_ERR_NO_STREAM);
+    stream_crc(&f, payload, sizeof payload, out, &out_len);
+    CHECK(out_len == 4u);
+    CHECK(f.result == (wpu_sw_crc32_update(0xFFFFFFFFu, payload,
+                                            sizeof payload) ^ 0xFFFFFFFFu));
+
+    /* irq_abort during FINAL: no digest is published. */
+    stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, sizeof payload, out, &out_len);
+    for (i = 0; i < 16u; i++)
+        wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_FIFO, payload[i]);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_OP, WPU_S1F_OP_SHA256_FINAL);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENLO, 16);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_LENHI, 0);
+    wpu_a2pico2_slot1_fast_write(&f, WPU_S1F_REG_CTRL, WPU_S1F_CTRL_START);
+    CHECK(wpu_a2pico2_slot1_fast_worker_step(&f, 4096u) != 0);
+    wpu_a2pico2_slot1_fast_irq_abort(&f);
+    wpu_a2pico2_slot1_fast_poll(&f);
+    CHECK((wpu_a2pico2_slot1_fast_read(&f, WPU_S1F_REG_STATUS) &
+           WPU_S1F_STATUS_DONE) == 0);
+    CHECK(f.out_len == 0 && f.result == 0);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_UPDATE, payload, 2, 2,
+                      WPU_S1F_ERR_NO_STREAM);
+}
+
+static void test_streaming_oneshot_interleave(void)
+{
+    static wpu_a2pico2_slot1_fast_t f;
+    static uint8_t payload[300];
+    static uint8_t out[32];
+    uint8_t expect[32];
+    uint16_t out_len = 0;
+    unsigned i;
+    uint32_t expect_crc;
+
+    wpu_a2pico2_slot1_fast_reset(&f);
+    for (i = 0; i < sizeof payload; i++)
+        payload[i] = (uint8_t)(i * 23u + 1u);
+    CHECK(uov_digest(payload, sizeof payload, expect, 32) == 0);
+    expect_crc = wpu_sw_crc32_update(0xFFFFFFFFu, payload, sizeof payload) ^
+                 0xFFFFFFFFu;
+
+    /* One-shot jobs between stream chunks (no CTRL.CLEAR anywhere
+     * in this sequence) must not disturb either stream. */
+    stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, 100, out, &out_len);
+    guest_run(&f, WPU_S1F_OP_CRC32, payload, (uint16_t)sizeof payload,
+              out, &out_len);
+    CHECK(out_len == 4u && f.result == expect_crc);
+    stream_job(&f, WPU_S1F_OP_SHA256_UPDATE, payload + 100, 100, out, &out_len);
+    guest_run(&f, WPU_S1F_OP_SHA256, payload, (uint16_t)sizeof payload,
+              out, &out_len);
+    CHECK(out_len == 32u && memcmp(out, expect, 32) == 0);
+    stream_job(&f, WPU_S1F_OP_SHA256_FINAL, payload + 200, 100, out, &out_len);
+    CHECK(out_len == 32u && memcmp(out, expect, 32) == 0);
+
+    /* Back-to-back CRC stream immediately, still no CLEAR. */
+    stream_job(&f, WPU_S1F_OP_CRC32_INIT, payload, 0, out, &out_len);
+    stream_job(&f, WPU_S1F_OP_CRC32_UPDATE, payload, 150, out, &out_len);
+    stream_job(&f, WPU_S1F_OP_CRC32_FINAL, payload + 150, 150, out, &out_len);
+    CHECK(out_len == 4u && f.result == expect_crc);
+
+    /* INIT replaces an open stream of the other algorithm. */
+    stream_job(&f, WPU_S1F_OP_SHA256_INIT, payload, 10, out, &out_len);
+    stream_job(&f, WPU_S1F_OP_CRC32_INIT, payload, 10, out, &out_len);
+    stream_expect_err(&f, WPU_S1F_OP_SHA256_UPDATE, payload, 2, 2,
+                      WPU_S1F_ERR_NO_STREAM);
+    stream_job(&f, WPU_S1F_OP_CRC32_FINAL, payload + 10, 0, out, &out_len);
+    CHECK(out_len == 4u);
+    CHECK(f.result == (wpu_sw_crc32_update(0xFFFFFFFFu, payload, 10) ^
+                       0xFFFFFFFFu));
+}
+
 int main(void)
 {
     test_descriptors();
@@ -510,6 +870,10 @@ int main(void)
     test_discovery_and_errors();
     test_payloads();
     test_no_drive_windows();
+    test_streaming_matrix();
+    test_streaming_errors();
+    test_streaming_reset_abort();
+    test_streaming_oneshot_interleave();
     printf("test_wpu_a2pico2_slot1_fast: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

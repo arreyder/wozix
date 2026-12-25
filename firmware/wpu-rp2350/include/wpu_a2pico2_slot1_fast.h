@@ -15,7 +15,9 @@
  *   $4 STATUS ro bit7 DONE, bit6 BUSY, bit5 ERR, bits4..0 error code
  *   $5 CTRL wo (read=last) bit7 START, bit1 CLEAR, bit0 RESET/ABORT
  *   $6 FIFO rw write=input byte, read=next output byte (0 if none)
- *   $7 OP rw 1=CRC32, 2=SHA256
+ *   $7 OP rw 1=CRC32, 2=SHA256, 3=SHA256_INIT, 4=SHA256_UPDATE,
+ *          5=SHA256_FINAL, 6=CRC32_INIT, 7=CRC32_UPDATE, 8=CRC32_FINAL
+ *          (A2-3684 streaming; CAPS bit4 WPU_S1F_CAP_STREAM)
  *   $8 IN_LEN lo rw        $9 IN_LEN hi rw (u16 LE staged length)
  *   $A-$D RESULT ro u32 LE scalar result (CRC32 value; SHA256 first 4)
  *   $E OUT_LEN lo ro       $F OUT_LEN hi ro (FIFO output bytes total)
@@ -85,9 +87,10 @@
 #define WPU_S1F_CAP_FIFO    0x02u
 #define WPU_S1F_CAP_CRC32   0x04u
 #define WPU_S1F_CAP_SHA256  0x08u
+#define WPU_S1F_CAP_STREAM  0x10u /* A2-3684 streaming SHA-256/CRC-32 */
 #define WPU_S1F_CAPS \
     (WPU_S1F_CAP_MAILBOX | WPU_S1F_CAP_FIFO | WPU_S1F_CAP_CRC32 | \
-     WPU_S1F_CAP_SHA256)
+     WPU_S1F_CAP_SHA256 | WPU_S1F_CAP_STREAM)
 
 #define WPU_S1F_STATUS_DONE 0x80u
 #define WPU_S1F_STATUS_BUSY 0x40u
@@ -101,12 +104,29 @@
 #define WPU_S1F_OP_NONE   0u
 #define WPU_S1F_OP_CRC32  1u
 #define WPU_S1F_OP_SHA256 2u
+/* A2-3684 streaming ops. Each absorbs the 0..4096 B staged in the
+ * FIFO bank: INIT starts a fresh stream (replacing any open one),
+ * UPDATE continues it, FINAL absorbs its chunk, publishes the
+ * digest (OUT_LEN 32 for SHA-256 / 4 for CRC-32) and closes the
+ * stream. INIT/UPDATE publish DONE with OUT_LEN=0. UPDATE/FINAL
+ * with no matching stream active fail WPU_S1F_ERR_NO_STREAM
+ * without disturbing the other algorithm's stream. One-shot ops
+ * 1/2 never touch stream state (independent Core-0 contexts). */
+#define WPU_S1F_OP_SHA256_INIT   3u
+#define WPU_S1F_OP_SHA256_UPDATE 4u
+#define WPU_S1F_OP_SHA256_FINAL  5u
+#define WPU_S1F_OP_CRC32_INIT    6u
+#define WPU_S1F_OP_CRC32_UPDATE  7u
+#define WPU_S1F_OP_CRC32_FINAL   8u
 
 #define WPU_S1F_ERR_OK        0u
 #define WPU_S1F_ERR_NO_OP     1u
 #define WPU_S1F_ERR_LENGTH    2u
 #define WPU_S1F_ERR_TOO_BIG   3u
 #define WPU_S1F_ERR_OVERFLOW  4u
+/* 0x04 is taken by ERR_OVERFLOW (pre-A2-3684 ABI, unchanged), so
+ * NO_STREAM takes the next free code. */
+#define WPU_S1F_ERR_NO_STREAM 5u
 
 #define WPU_S1F_MAX_INPUT  4096u
 #define WPU_S1F_MAX_OUTPUT 32u
@@ -135,12 +155,24 @@ typedef struct {
     uint8_t status;
     uint8_t op;
     uint8_t computing;
+    /* Core-1 shadow of the open stream algorithm (0 none, 1 CRC32,
+     * 2 SHA256): set when an INIT is accepted, cleared by FINAL,
+     * CTRL.RESET, or an applied GPIO_RESET abort. Guest-visible
+     * ERR_NO_STREAM is decided from this shadow in s1f_begin;
+     * the authoritative context lives on Core 0 below, tagged
+     * with reset_gen so an abort can never resurrect it. */
+    uint8_t stream_op;
     uint32_t devsel_rd;
     uint32_t devsel_wr;
     uint32_t resets;
 
     /* Core-1 -> Core-0 generation-tagged job handoff. */
     volatile uint32_t generation;
+    /* Bumped (atomic) only on reset/abort application, never by
+     * s1f_begin: tags Core-0 stream contexts so CTRL.RESET or a
+     * GPIO_RESET abort invalidates any open stream even if the
+     * abort lands mid-UPDATE on the worker. */
+    volatile uint32_t reset_gen;
     volatile uint32_t job_gen;
     uint8_t stage_bank;
     uint8_t pending_start;
@@ -172,6 +204,21 @@ typedef struct {
     uint8_t w_sha_buf[64];
     uint8_t w_sha_used;
     uint32_t worker_seen_gen;
+
+    /* A2-3684 Core-0 streaming contexts (independent of the
+     * one-shot w_* state above). s_*_reset_gen tags the context
+     * with the reset generation at INIT; UPDATE/FINAL are valid
+     * only while active and the tag still matches reset_gen. */
+    uint8_t w_stream_bad;
+    uint8_t s_sha_active;
+    uint32_t s_sha_reset_gen;
+    uint32_t s_sha_h[8];
+    uint8_t s_sha_buf[64];
+    uint8_t s_sha_used;
+    uint64_t s_sha_len;
+    uint8_t s_crc_active;
+    uint32_t s_crc_reset_gen;
+    uint32_t s_crc;
 } wpu_a2pico2_slot1_fast_t;
 
 void wpu_a2pico2_slot1_fast_reset(wpu_a2pico2_slot1_fast_t *f);

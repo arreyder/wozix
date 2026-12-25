@@ -77,6 +77,11 @@ SLOT1_BENCH_LBL = $(BUILD)/wpu_slot1_bench.lbl
 SLOT1_SIM_SRC = tests/wpu_slot1_sim.c
 SLOT1_SIM_BIN = $(BUILD)/wpu_slot1_sim
 SLOT1_BENCH_TEST = tests/test_wpu_slot1_bench.py
+# A2-3684: 65C02 guest streaming probe (ops 3-8) + sim driver.
+SLOT1_STREAM_SRC = bench/wpu_slot1_stream.s
+SLOT1_STREAM_BIN = $(BUILD)/wpu_slot1_stream.bin
+SLOT1_STREAM_LBL = $(BUILD)/wpu_slot1_stream.lbl
+SLOT1_STREAM_TEST = tests/test_wpu_slot1_stream65.py
 NET_TEST_SRC  = tests/test_w5500_spi.c
 IND_TEST_SRC  = tests/test_w5500_independence.c
 IND_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
@@ -206,6 +211,15 @@ $(SLOT1_BENCH_BIN): $(SLOT1_BENCH_SRC) $(SLOT1_BENCH_CFG) | $(BUILD)
 	$(CC65_DIR)/ld65 -C $(SLOT1_BENCH_CFG) -m $(BUILD)/wpu_slot1_bench.map \
 	    -o $@ -Ln $(SLOT1_BENCH_LBL) $(BUILD)/wpu_slot1_bench.o
 
+$(SLOT1_STREAM_BIN): $(SLOT1_STREAM_SRC) $(SLOT1_BENCH_CFG) | $(BUILD)
+	@if [ ! -x "$(CC65_DIR)/ca65" ] || [ ! -x "$(CC65_DIR)/ld65" ]; then \
+	    echo "ERROR: cc65 ca65/ld65 not found under CC65_DIR=$(CC65_DIR); set CC65_DIR to the cc65 bin directory" >&2; \
+	    exit 1; \
+	fi
+	$(CC65_DIR)/ca65 --cpu 65C02 -I bench -o $(BUILD)/wpu_slot1_stream.o bench/wpu_slot1_stream.s
+	$(CC65_DIR)/ld65 -C $(SLOT1_BENCH_CFG) -m $(BUILD)/wpu_slot1_stream.map \
+	    -o $@ -Ln $(SLOT1_STREAM_LBL) $(BUILD)/wpu_slot1_stream.o
+
 $(SLOT1_SIM_BIN): $(SLOT1_SIM_SRC) $(SRCDIR)/wpu_a2pico2_slot1_fast.c \
     $(INCDIR)/wpu_a2pico2_slot1_fast.h $(VENDOR_TRACE_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(INCDIR) -I$(VENDOR_DIR) $(SLOT1_SIM_SRC) \
@@ -230,7 +244,7 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device $(SLOT1_VENDOR_PLAIN_OBJ) \
     $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) \
     $(SLOT1_BENCH_BIN) $(SLOT1_SIM_BIN) $(SLOT1_BENCH_TEST) \
-    | $(BUILD)
+    $(SLOT1_STREAM_BIN) $(SLOT1_STREAM_TEST) | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
 	$(BUILD)/test_wpu_plain
@@ -285,6 +299,10 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	python3 $(SLOT1_BENCH_TEST) --bin $(SLOT1_BENCH_BIN) --lbl $(SLOT1_BENCH_LBL) \
 	    --sim $(SLOT1_SIM_BIN) --work $(BUILD)/slot1-bench-test \
 	    --json $(BUILD)/slot1-bench-report.json
+	@echo "== Slot-1 WPU streaming guest tests (65C02 sim, plain) =="
+	python3 $(SLOT1_STREAM_TEST) --bin $(SLOT1_STREAM_BIN) --lbl $(SLOT1_STREAM_LBL) \
+	    --sim $(SLOT1_SIM_BIN) --work $(BUILD)/slot1-stream-test \
+	    --json $(BUILD)/slot1-stream-report.json
 
 # A2-1912: `test-asan` is the conventional alias for the sanitizer suite.
 test-asan: test-sanitize
@@ -292,7 +310,7 @@ test-asan: test-sanitize
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(SLOT1_VENDOR_SAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
     $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) \
-    $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_BENCH_BIN) $(SLOT1_BENCH_TEST) | $(BUILD)
+    $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_BENCH_BIN) $(SLOT1_BENCH_TEST) $(SLOT1_STREAM_BIN) $(SLOT1_STREAM_TEST) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -366,7 +384,12 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	        python3 $(SLOT1_BENCH_TEST) --bin $(SLOT1_BENCH_BIN) \
 	        --lbl $(SLOT1_BENCH_LBL) --sim $(BUILD)/wpu_slot1_sim_san \
 	        --work $(BUILD)/slot1-bench-test-san \
-	        --json $(BUILD)/slot1-bench-report-san.json; \
+	        --json $(BUILD)/slot1-bench-report-san.json && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        python3 $(SLOT1_STREAM_TEST) --bin $(SLOT1_STREAM_BIN) \
+	        --lbl $(SLOT1_STREAM_LBL) --sim $(BUILD)/wpu_slot1_sim_san \
+	        --work $(BUILD)/slot1-stream-test-san \
+	        --json $(BUILD)/slot1-stream-report-san.json; \
 	else \
 	    echo "sanitizers unavailable - skipped"; \
 	fi

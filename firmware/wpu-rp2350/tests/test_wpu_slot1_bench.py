@@ -207,7 +207,7 @@ def check_full_report(j, present):
         raise RuntimeError("unexpected full report line count %d:\n%s" %
                            (len(lines), text))
     want_hdr = "wpu_slot1_bench probe=%d caps=%02X" % (
-        1 if present else 0, 0x0F if present else 0x00)
+        1 if present else 0, 0x1F if present else 0x00)
     if lines[0] != want_hdr:
         raise RuntimeError("bad report header: %r != %r" % (lines[0], want_hdr))
     idx = 1
@@ -250,7 +250,7 @@ def check_full_report_fault(j):
     if len(lines) != 1 + 2 * len(SIZES) + 1:
         raise RuntimeError("unexpected fault report line count %d:\n%s" %
                            (len(lines), text))
-    if lines[0] != "wpu_slot1_bench probe=1 caps=0F":
+    if lines[0] != "wpu_slot1_bench probe=1 caps=1F":
         raise RuntimeError("bad fault report header: %r" % lines[0])
     idx = 1
     re_crc = re.compile(r"^crc32 (\d+) sw=([0-9A-F]{8}) out=([0-9A-F]{8}) "
@@ -424,7 +424,7 @@ def main(argv=None):
           direct_faults)
 
     # Exact signature probe: each of the four identity bytes has veto power.
-    sig = {0xC090: 0x57, 0xC091: 0x50, 0xC092: 0x01, 0xC093: 0x0F}
+    sig = {0xC090: 0x57, 0xC091: 0x50, 0xC092: 0x01, 0xC093: 0x1F}
     for bad_addr, bad_val in ((0xC090, 0x56), (0xC091, 0x51),
                               (0xC092, 0x02), (0xC093, 0x0E)):
         extra = []

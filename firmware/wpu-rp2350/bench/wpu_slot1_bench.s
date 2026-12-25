@@ -1,7 +1,7 @@
 ; A2-3672: standalone 65C02 Slot-1 WPU offload bench + stock software fallback.
 ;
 ; Slot-1 armed A2Pico2 window ($C090-$C09F, see wpu_a2pico2_slot1_fast.h):
-;   $C090 ID0 'W' (0x57)   $C091 ID1 'P' (0x50)   $C092 SLOT=1   $C093 CAPS=0x0F
+;   $C090 ID0 'W' (0x57)   $C091 ID1 'P' (0x50)   $C092 SLOT=1   $C093 CAPS=0x1F (A2-3684: +CAP_STREAM)
 ;   $C094 STATUS ro (DONE=$80, BUSY=$40, ERR=$20, code=bits4..0)
 ;   $C095 CTRL wo (START=$80, CLEAR=$02, RESET=$01)
 ;   $C096 FIFO rw: write=input byte, read=next output byte
@@ -335,7 +335,7 @@ probe_only:
         bne probe_only_fail
         lda S1_CAPS
         sta PROBE_CAPS
-        cmp #$0F
+        cmp #$1F
         bne probe_only_fail
         lda #1
         rts
@@ -595,7 +595,7 @@ seg_ctrl1_start:
         bne probe_fail
         lda S1_CAPS
         sta PROBE_CAPS
-        cmp #$0F
+        cmp #$1F
         bne probe_fail
         lda #1
         sta PROBE_OK

@@ -48,6 +48,20 @@ static int s1f_abort_requested(const wpu_a2pico2_slot1_fast_t *f)
     return __atomic_load_n(&f->abort_pending, __ATOMIC_ACQUIRE) != 0u;
 }
 
+/* A2-3684: reset/abort generation for stream contexts. Bumped only
+ * when an abort is applied (Core-1 context); never by s1f_begin. */
+static uint32_t s1f_reset_gen_load(const wpu_a2pico2_slot1_fast_t *f)
+{
+    return __atomic_load_n(&f->reset_gen, __ATOMIC_ACQUIRE);
+}
+
+static void s1f_reset_gen_bump(wpu_a2pico2_slot1_fast_t *f)
+{
+    uint32_t g = __atomic_add_fetch(&f->reset_gen, 1u, __ATOMIC_ACQ_REL);
+    if (g == 0u)
+        (void)__atomic_add_fetch(&f->reset_gen, 1u, __ATOMIC_ACQ_REL);
+}
+
 static int s1f_bank_free(const wpu_a2pico2_slot1_fast_t *f, uint8_t bank)
 {
     uint32_t assigned =
@@ -74,6 +88,7 @@ static void s1f_clear_control(wpu_a2pico2_slot1_fast_t *f)
     f->pending_bank = 0;
     f->pending_op = 0;
     f->pending_len = 0;
+    f->stream_op = 0; /* no open stream survives control clear */
     /* job_gen is intentionally left for the worker to acknowledge and
      * release its bank; try_handoff waits for worker_ack_gen before it
      * overwrites job_gen with a newer generation (no orphaned bank). */
@@ -82,6 +97,10 @@ static void s1f_clear_control(wpu_a2pico2_slot1_fast_t *f)
 /* Apply an abort in the context that owns publication. */
 static void s1f_apply_abort(wpu_a2pico2_slot1_fast_t *f)
 {
+    /* Invalidate Core-0 stream contexts by generation tag before
+     * dropping the Core-1 shadow: an UPDATE in flight on Core 0
+     * may be partially absorbed, but its tag no longer matches. */
+    s1f_reset_gen_bump(f);
     s1f_clear_control(f);
     f->resets++;
     __atomic_store_n(&f->abort_pending, 0u, __ATOMIC_RELEASE);
@@ -132,9 +151,15 @@ static void s1f_try_handoff(wpu_a2pico2_slot1_fast_t *f)
 /* Validate + arm a job. Never hashes and never memsets the buffer:
  * BUSY is published immediately so the guest poll always observes a
  * driven STATUS (A2-3628 FW-01, A2-3630 BUS-01). */
+static int s1f_is_stream_op(uint8_t op)
+{
+    return op >= WPU_S1F_OP_SHA256_INIT && op <= WPU_S1F_OP_CRC32_FINAL;
+}
+
 static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
 {
-    if (f->op != WPU_S1F_OP_CRC32 && f->op != WPU_S1F_OP_SHA256) {
+    if (f->op != WPU_S1F_OP_CRC32 && f->op != WPU_S1F_OP_SHA256 &&
+        !s1f_is_stream_op(f->op)) {
         s1f_fail(f, WPU_S1F_ERR_NO_OP);
         return;
     }
@@ -146,6 +171,36 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
         s1f_fail(f, WPU_S1F_ERR_LENGTH);
         return;
     }
+    /* A2-3684: UPDATE/FINAL require the matching stream shadow.
+     * A cross-algorithm UPDATE fails here without touching the
+     * shadow, so the open stream survives the refused op. The
+     * authoritative Core-0 context is re-validated by the worker
+     * (reset_gen tag); this check only decides the guest-visible
+     * error synchronously, in O(1) on Core 1. */
+    if (f->op == WPU_S1F_OP_SHA256_UPDATE ||
+        f->op == WPU_S1F_OP_SHA256_FINAL) {
+        if (f->stream_op != WPU_S1F_OP_SHA256) {
+            s1f_fail(f, WPU_S1F_ERR_NO_STREAM);
+            return;
+        }
+    } else if (f->op == WPU_S1F_OP_CRC32_UPDATE ||
+               f->op == WPU_S1F_OP_CRC32_FINAL) {
+        if (f->stream_op != WPU_S1F_OP_CRC32) {
+            s1f_fail(f, WPU_S1F_ERR_NO_STREAM);
+            return;
+        }
+    }
+    /* Update the shadow for accepted stream ops. An INIT replaces
+     * any open stream; a FINAL closes it. If the job then aborts,
+     * s1f_apply_abort clears the shadow and bumps reset_gen, so
+     * Core-0 state and shadow stay in agreement. */
+    if (f->op == WPU_S1F_OP_SHA256_INIT)
+        f->stream_op = WPU_S1F_OP_SHA256;
+    else if (f->op == WPU_S1F_OP_CRC32_INIT)
+        f->stream_op = WPU_S1F_OP_CRC32;
+    else if (f->op == WPU_S1F_OP_SHA256_FINAL ||
+             f->op == WPU_S1F_OP_CRC32_FINAL)
+        f->stream_op = 0;
     /* New generation invalidates any older worker result/abort. */
     (void)s1f_gen_bump(f);
     f->pending_bank = f->stage_bank;
@@ -171,17 +226,43 @@ static void s1f_begin(wpu_a2pico2_slot1_fast_t *f)
 }
 
 /* --- Core-0 worker ---------------------------------------------------- */
-static void s1f_worker_sha_feed(wpu_a2pico2_slot1_fast_t *f,
-                                const uint8_t *buf, uint16_t n)
+/* Absorb bytes into an explicit SHA-256 context (A2-3684: the same
+ * core serves the one-shot w_* context and the persistent stream
+ * s_sha_* context). */
+static void s1f_sha_absorb(uint32_t h[8], uint8_t buf[64], uint8_t *used,
+                           const uint8_t *data, uint16_t n)
 {
     uint16_t i;
     for (i = 0; i < n; i++) {
-        f->w_sha_buf[f->w_sha_used++] = buf[i];
-        if (f->w_sha_used == 64) {
-            s1f_sha256_block(f->w_sha_h, f->w_sha_buf);
-            f->w_sha_used = 0;
+        buf[(*used)++] = data[i];
+        if (*used == 64) {
+            s1f_sha256_block(h, buf);
+            *used = 0;
         }
     }
+}
+
+static void s1f_worker_sha_feed(wpu_a2pico2_slot1_fast_t *f,
+                                const uint8_t *buf, uint16_t n)
+{
+    s1f_sha_absorb(f->w_sha_h, f->w_sha_buf, &f->w_sha_used, buf, n);
+}
+
+/* A2-3684 stream validity on Core 0: context active and tagged
+ * with the current reset generation. */
+static int s1f_stream_valid(const wpu_a2pico2_slot1_fast_t *f, int is_sha)
+{
+    if (is_sha)
+        return f->s_sha_active != 0 &&
+               f->s_sha_reset_gen == s1f_reset_gen_load(f);
+    return f->s_crc_active != 0 &&
+           f->s_crc_reset_gen == s1f_reset_gen_load(f);
+}
+
+static void s1f_stream_invalidate(wpu_a2pico2_slot1_fast_t *f)
+{
+    f->s_sha_active = 0;
+    f->s_crc_active = 0;
 }
 
 static int s1f_worker_stale(const wpu_a2pico2_slot1_fast_t *f, uint32_t gen)
@@ -197,6 +278,13 @@ static void s1f_worker_release(wpu_a2pico2_slot1_fast_t *f)
     uint8_t bank = f->w_bank;
     uint32_t gen = f->w_gen;
 
+    /* A stream job that ends aborted/stale must not leave a
+     * half-absorbed context the guest could resurrect; the
+     * reset_gen tag already invalidates it, this is belt-and-braces
+     * for the worker's own view. FINAL-stream jobs clear their
+     * context in finalize before reaching here. */
+    if (s1f_is_stream_op(f->w_op) && s1f_worker_stale(f, gen))
+        s1f_stream_invalidate(f);
     f->w_active = 0;
     f->worker_seen_gen = gen;
     __atomic_store_n(&f->bank_done_gen[bank], gen, __ATOMIC_RELEASE);
@@ -219,7 +307,53 @@ static void s1f_worker_ack_stale(wpu_a2pico2_slot1_fast_t *f, uint32_t gen)
 
 static void s1f_worker_finalize(wpu_a2pico2_slot1_fast_t *f)
 {
-    if (f->w_op == WPU_S1F_OP_CRC32) {
+    if (f->w_stream_bad ||
+        f->w_op == WPU_S1F_OP_SHA256_INIT ||
+        f->w_op == WPU_S1F_OP_SHA256_UPDATE ||
+        f->w_op == WPU_S1F_OP_CRC32_INIT ||
+        f->w_op == WPU_S1F_OP_CRC32_UPDATE) {
+        /* A2-3684: INIT/UPDATE publish DONE with OUT_LEN=0 (the
+         * Core-1 shadow check already refused invalid UPDATEs;
+         * w_stream_bad is the worker backstop and publishes the
+         * same empty completion rather than a digest). */
+        if (f->w_stream_bad)
+            s1f_stream_invalidate(f);
+        f->work_out_len = 0;
+        f->work_result = 0;
+    } else if (f->w_op == WPU_S1F_OP_SHA256_FINAL) {
+        uint8_t bits_b[8];
+        uint64_t bits = f->s_sha_len * 8u;
+        uint8_t pad = 0x80u;
+        uint8_t zero = 0;
+        unsigned i;
+        s1f_sha_absorb(f->s_sha_h, f->s_sha_buf, &f->s_sha_used, &pad, 1);
+        while (f->s_sha_used != 56)
+            s1f_sha_absorb(f->s_sha_h, f->s_sha_buf, &f->s_sha_used, &zero, 1);
+        for (i = 0; i < 8; i++)
+            bits_b[i] = (uint8_t)(bits >> (8 * (7 - i)));
+        s1f_sha_absorb(f->s_sha_h, f->s_sha_buf, &f->s_sha_used, bits_b, 8);
+        for (i = 0; i < 8; i++) {
+            f->work_out[4*i]   = (uint8_t)(f->s_sha_h[i] >> 24);
+            f->work_out[4*i+1] = (uint8_t)(f->s_sha_h[i] >> 16);
+            f->work_out[4*i+2] = (uint8_t)(f->s_sha_h[i] >> 8);
+            f->work_out[4*i+3] = (uint8_t)f->s_sha_h[i];
+        }
+        f->work_result = (uint32_t)f->work_out[0] |
+                         ((uint32_t)f->work_out[1] << 8) |
+                         ((uint32_t)f->work_out[2] << 16) |
+                         ((uint32_t)f->work_out[3] << 24);
+        f->work_out_len = 32;
+        f->s_sha_active = 0; /* stream closed */
+    } else if (f->w_op == WPU_S1F_OP_CRC32_FINAL) {
+        uint32_t crc = f->s_crc ^ 0xFFFFFFFFu;
+        f->work_out[0] = (uint8_t)crc;
+        f->work_out[1] = (uint8_t)(crc >> 8);
+        f->work_out[2] = (uint8_t)(crc >> 16);
+        f->work_out[3] = (uint8_t)(crc >> 24);
+        f->work_result = crc;
+        f->work_out_len = 4;
+        f->s_crc_active = 0; /* stream closed */
+    } else if (f->w_op == WPU_S1F_OP_CRC32) {
         uint32_t crc = f->w_crc ^ 0xFFFFFFFFu;
         f->work_out[0] = (uint8_t)crc;
         f->work_out[1] = (uint8_t)(crc >> 8);
@@ -229,7 +363,7 @@ static void s1f_worker_finalize(wpu_a2pico2_slot1_fast_t *f)
         f->work_out_len = 4;
     } else {
         uint8_t bits_b[8];
-        uint32_t bits = (uint32_t)f->w_len * 8u;
+        uint64_t bits = (uint64_t)f->w_len * 8u;
         uint8_t pad = 0x80u;
         uint8_t zero = 0;
         unsigned i;
@@ -237,7 +371,7 @@ static void s1f_worker_finalize(wpu_a2pico2_slot1_fast_t *f)
         while (f->w_sha_used != 56)
             s1f_worker_sha_feed(f, &zero, 1);
         for (i = 0; i < 8; i++)
-            bits_b[i] = (uint8_t)(i < 4 ? 0 : (bits >> (8 * (7 - i))));
+            bits_b[i] = (uint8_t)(bits >> (8 * (7 - i)));
         s1f_worker_sha_feed(f, bits_b, 8);
         for (i = 0; i < 8; i++) {
             f->work_out[4*i]   = (uint8_t)(f->w_sha_h[i] >> 24);
@@ -275,10 +409,23 @@ static int s1f_worker_advance(wpu_a2pico2_slot1_fast_t *f, uint16_t budget)
         n = (uint16_t)(f->w_len - f->w_consumed);
         if (n > budget)
             n = budget;
-        if (f->w_op == WPU_S1F_OP_CRC32)
+        if (f->w_stream_bad) {
+            /* Backstop only: absorb nothing, finalize publishes
+             * an empty completion. Guest-visible errors are
+             * decided synchronously by the Core-1 shadow. */
+        } else if (f->w_op == WPU_S1F_OP_CRC32)
             f->w_crc = s1f_crc32_update(f->w_crc, src, n);
-        else
+        else if (f->w_op == WPU_S1F_OP_CRC32_INIT ||
+                 f->w_op == WPU_S1F_OP_CRC32_UPDATE ||
+                 f->w_op == WPU_S1F_OP_CRC32_FINAL)
+            f->s_crc = s1f_crc32_update(f->s_crc, src, n);
+        else if (f->w_op == WPU_S1F_OP_SHA256)
             s1f_worker_sha_feed(f, src, n);
+        else { /* SHA256_INIT/UPDATE/FINAL: stream context */
+            s1f_sha_absorb(f->s_sha_h, f->s_sha_buf, &f->s_sha_used,
+                           src, n);
+            f->s_sha_len += n;
+        }
         f->w_consumed = (uint16_t)(f->w_consumed + n);
     }
     if (s1f_worker_stale(f, f->w_gen)) {
@@ -335,6 +482,34 @@ int wpu_a2pico2_slot1_fast_worker_step(wpu_a2pico2_slot1_fast_t *f,
     f->w_crc = 0xFFFFFFFFu;
     memcpy(f->w_sha_h, s1f_h0, sizeof f->w_sha_h);
     f->w_sha_used = 0;
+    /* A2-3684: streaming pickup. INIT (re)starts its context and
+     * deactivates the other algorithm's; UPDATE/FINAL revalidate
+     * the reset_gen tag. A failed revalidation marks the job bad
+     * (empty completion, nothing absorbed) -- unreachable through
+     * the guest ABI because s1f_begin's shadow gates it first,
+     * but a mid-flight abort must still never publish a digest. */
+    f->w_stream_bad = 0;
+    if (f->w_op == WPU_S1F_OP_SHA256_INIT) {
+        memcpy(f->s_sha_h, s1f_h0, sizeof f->s_sha_h);
+        f->s_sha_used = 0;
+        f->s_sha_len = 0;
+        f->s_sha_reset_gen = s1f_reset_gen_load(f);
+        f->s_sha_active = 1;
+        f->s_crc_active = 0;
+    } else if (f->w_op == WPU_S1F_OP_SHA256_UPDATE ||
+               f->w_op == WPU_S1F_OP_SHA256_FINAL) {
+        if (!s1f_stream_valid(f, 1))
+            f->w_stream_bad = 1;
+    } else if (f->w_op == WPU_S1F_OP_CRC32_INIT) {
+        f->s_crc = 0xFFFFFFFFu;
+        f->s_crc_reset_gen = s1f_reset_gen_load(f);
+        f->s_crc_active = 1;
+        f->s_sha_active = 0;
+    } else if (f->w_op == WPU_S1F_OP_CRC32_UPDATE ||
+               f->w_op == WPU_S1F_OP_CRC32_FINAL) {
+        if (!s1f_stream_valid(f, 0))
+            f->w_stream_bad = 1;
+    }
     return s1f_worker_advance(f, budget);
 }
 
