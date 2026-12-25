@@ -56,7 +56,8 @@ remembering it:
   listening socket (matching the pre-A2-3525 behaviour).
 - **nonzero on LISTEN** no auto-arm: create a bounded/deaf listener (the
   driver records it but leaves no physical socket armed).
-- **nonzero on ACCEPT** accept without re-arm: on success the existing
+- **nonzero on ACCEPT** accept without re-arm (the kernel also uses this for a
+  legacy `SYS_NET` ACCEPT on a claimed listener): on success the existing
   listening socket becomes the connected socket and the listener stays deaf
   until an explicit arm.
 - **2 on STAT** arm the listener: idempotent if a socket is already armed;

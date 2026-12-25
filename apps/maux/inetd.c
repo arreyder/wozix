@@ -174,6 +174,7 @@ static int is_telnet(const struct inetd_service *svc)
 #define INETD_RETRY_TICKS INETD_SESSION_FAST_TICKS
 #define INETD_DRAIN_TICKS 30            /* graceful FIN / SIGTERM flush bound */
 #define INETD_FIN_INPUT_TICKS 240       /* 4 s: FIN seen, input not moving */
+#define INETD_FIN_REPLY_TICKS 240       /* 4 s quiet: child stdin closed */
 #define INETD_IDLE_TIMEOUT_TICKS 54000  /* 15 minutes */
 #define INETD_NO_PROGRESS_TICKS 1800    /* 30 s with a nonempty queue */
 #define INETD_RELISTEN_RETRY_TICKS 1    /* chip settle retry while a slot frees */
@@ -366,7 +367,8 @@ static void ev_mark_progress(struct ev_session *s)
      * timeout, so new relay progress restarts the quiet window.  A stop
      * (SIGINT/SIGTERM) drain keeps its hard flush bound. */
     if (s->state == EV_DRAIN && !s->shutting)
-        s->drain_wait = INETD_DRAIN_TICKS;
+        s->drain_wait = s->wr_fd < 0 ? INETD_FIN_REPLY_TICKS
+                                     : INETD_DRAIN_TICKS;
 }
 
 static unsigned char ev_dec8(unsigned char v, unsigned dt)
@@ -973,6 +975,15 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
             ev_begin_close(s);
             return;
         }
+    }
+    /* A2-3525: the peer half-closed and the pipe has all of its input.
+     * Close the child's stdin, so a raw service that reads to EOF can answer.
+     * (A telnet FIN is a disconnect: its session keeps the short window.) */
+    if (s->state == EV_DRAIN && s->peer_fin && !s->shutting && !s->telnet &&
+        !s->rx_len && s->wr_fd >= 0) {
+        close(s->wr_fd);
+        s->wr_fd = -1;
+        s->drain_wait = INETD_FIN_REPLY_TICKS;
     }
     if ((s->state == EV_ACTIVE || s->state == EV_DRAIN) && !s->child_eof &&
         s->rd_fd >= 0 && s->rd_fd < 8 &&

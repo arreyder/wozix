@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -625,6 +626,9 @@ static int nw_slow;                 /* A2-3260: a link slower than the child */
 static int nw_stall_init, nw_stall_started;
 static long nw_stall_ms;
 static struct timespec nw_stall_t0;
+/* EVID-01: written by the bridge child, read by the test parent. */
+struct nw_stall_stat { unsigned long calls; long max_ms; };
+static struct nw_stall_stat *nw_stall_stat;
 
 int net_write(const void *buf, unsigned n)
 {
@@ -647,6 +651,10 @@ int net_write(const void *buf, unsigned n)
         elapsed = (long long)(now.tv_sec - nw_stall_t0.tv_sec) * 1000 +
                   (now.tv_nsec - nw_stall_t0.tv_nsec) / 1000000;
         if (elapsed < nw_stall_ms) {
+            if (nw_stall_stat) {
+                ++nw_stall_stat->calls;
+                nw_stall_stat->max_ms = (long)elapsed;
+            }
             errno = EAGAIN;
             return -1;
         }
@@ -1104,6 +1112,12 @@ static int run_drain_stall(const struct inetd_service *svc)
     pid_t pid = -1;
     int exact;
 
+    nw_stall_stat = mmap(0, sizeof *nw_stall_stat, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (nw_stall_stat == MAP_FAILED) {
+        perror("mmap");
+        return 2;
+    }
     if (bridge_fork(&fd, svc, &pid) < 0) {
         perror("fork");
         return 2;
@@ -1138,6 +1152,10 @@ static int run_drain_stall(const struct inetd_service *svc)
     printf("MODE=drain-stall\n");
     printf("RX_BYTES=%d\n", n);
     printf("BRIDGE_EXITED=%d\n", exited);
+    printf("STALLED_CALLS=%lu\nSTALLED_MAX_MS=%ld\n",
+           nw_stall_stat->calls, nw_stall_stat->max_ms);
+    check(nw_stall_stat->calls > 0 && nw_stall_stat->max_ms > 500,
+          "net_write returned EAGAIN past the old 500 ms cutoff");
     check(exited, "bridge exited after stalled TX drain");
     check(exact, "queued TX flushed after child EOF despite >500 ms stall");
     return fails ? 1 : 0;

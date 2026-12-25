@@ -61,7 +61,7 @@ LATE_LINES = 12                     # 31 B each: stays queued behind the PTY
 
 CASES = ("concurrent", "relisten", "peer-fin", "reap", "quotas",
          "line-ends", "bulk", "full-duplex",
-         "fin-stuck", "fin-late")
+         "fin-stuck", "fin-late", "half-close", "login-gate")
 CYCLES_PER_S = T.CYCLES_PER_S
 TD_INITIAL = b"\xff\xfb\x03\xff\xfb\x01"
 
@@ -152,6 +152,30 @@ int main(void)
             return 4;
         n = (int)write(fd, txt + k, sizeof txt - k);
         return n == (int)(sizeof txt - k) ? 0 : 5;
+    }
+#elif defined(WIREPROBE_HALF)
+    {
+        /* INETD-03: a raw service that reads to EOF before it answers, and
+         * answers 2 s after the EOF (past the 30-tick quiet drain). */
+        unsigned char in[64], txt[24];
+        unsigned count = 0, sum = 0, i, k;
+        int n;
+        if (put((const unsigned char *)"$ ", 2u))
+            return 3;
+        while ((n = (int)read(0, in, sizeof in)) > 0) {
+            for (i = 0; i < (unsigned)n; ++i)
+                sum += in[i];
+            count += (unsigned)n;
+        }
+        if (n < 0)
+            return 4;
+        sleep(2);
+        k = sizeof txt;
+        txt[--k] = '\n';
+        do { txt[--k] = (unsigned char)('0' + sum % 10u); sum /= 10u; } while (sum);
+        txt[--k] = ' ';
+        do { txt[--k] = (unsigned char)('0' + count % 10u); count /= 10u; } while (count);
+        return put(txt + k, (unsigned)sizeof txt - k) ? 3 : 0;
     }
 #elif defined(WIREPROBE_DUPLEX)
     {
@@ -738,6 +762,72 @@ def case_fin_late(card):
     return checks, {"got": got, "want": want}
 
 
+def case_half_close(card):
+    c = card.copy("half-close")
+    d = card.tmp / "half-close"
+    d.mkdir(exist_ok=True)
+    cmdline = d / "noinetd"
+    cmdline.write_text("noinetd\n")
+    card.put(cmdline, "/boot/cmdline", disk=c)
+    conf = d / "half.conf"
+    conf.write_text("7000 tcp /bin/a2wirehalf\n")
+    card.put(conf, "/root/half.conf", disk=c)
+    helper = card.compile_probe("a2wirehalf", "WIREPROBE_HALF")
+    card.put(helper, "/bin/a2wirehalf", mode="755", disk=c, gid=2048)
+    keys = d / "half.keys"
+    keys.write_bytes(T.BURST + b"ping\r" + T.END_BURST + T.NOPROMPT + T.HANGUP)
+    res = d / "res"
+    log, _ = card.simrun(
+        "half-close", c,
+        ["--on", "a2e0$",
+         "inetd --direct -f /root/half.conf >/root/inetd-half.log 2>&1 &\\r",
+         "--w5100-type", "7000", str(keys), str(res), "0"],
+        150_000_000)
+    typ = T.parse_w5type(log)
+    got = res.read_bytes() if res.exists() else b""
+    # The model sends CR NUL; the service's text-mode read gets CR as LF.
+    sent = b"ping\n\0"
+    want = b"$ %d %d\n" % (len(sent), sum(sent))
+    http = parse_w5http(log)
+    checks = [
+        ("the raw client sent its request, then FIN",
+         bool(typ.get(0, {}).get("hung")) and typ[0]["bursts"] == 1),
+        ("the read-to-EOF service's late reply arrives complete",
+         got == want),
+        ("the server then closed the session",
+         bool(http) and http[0]["close"] > 0),
+    ]
+    return checks, {"got": got.decode("latin1"), "want": want.decode("latin1")}
+
+
+def case_login_gate(card):
+    c = card.copy("login-gate")
+    d = card.tmp / "login-gate"
+    d.mkdir(exist_ok=True)
+    old = card.read(c, "/etc/rc.conf") or b""
+    text = "".join(l + "\n" for l in old.decode("ascii").splitlines()
+                   if not l.startswith("LOGIN_REQUIRED"))
+    text += "LOGIN_REQUIRED=YES\n"
+    rc = d / "rc.conf"
+    rc.write_text(text)
+    subprocess.run([card.a2minix, "rm", str(c), "/etc/rc.conf"], check=True)
+    card.put(rc, "/etc/rc.conf", disk=c)
+    req = d / "req"
+    req.write_bytes(b"root\r\nwrongpw\r\necho NOAUTH >/root/noauth\r\n")
+    res = d / "res"
+    log, saved = card.simrun(
+        "login-gate", c, ["--w5100-http", "23", str(req), str(res)],
+        150_000_000)
+    got = res.read_bytes() if res.exists() else b""
+    checks = [
+        ("the session starts /bin/login, not a shell",
+         b"ogin" in got and b"a2e0$" not in got and b"# " not in got),
+        ("shell commands do not run without authentication",
+         card.read(saved, "/root/noauth") is None),
+    ]
+    return checks, {"response": got.decode("latin1")}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", required=True)
@@ -766,6 +856,7 @@ def main():
     card = Card(tmp, args)
     fn = {"concurrent": case_concurrent, "relisten": case_relisten,
           "peer-fin": case_peer_fin, "reap": case_reap, "quotas": case_quotas,
+          "half-close": case_half_close, "login-gate": case_login_gate,
           "line-ends": case_line_ends, "bulk": case_bulk,
           "full-duplex": case_full_duplex, "fin-stuck": case_fin_stuck,
           "fin-late": case_fin_late}

@@ -7,10 +7,10 @@ Add NETOP_LISTEN_Q/ACCEPT_NOARM/ARM/DISARM/QUOTA to SYS_NET. A quota-aware liste
 ---
  Makefile              |   1 +
  inc/sc.proc.equ       |   5 +
- src/kernel/ksockctl.s | 220 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/ksockctl.s | 229 ++++++++++++++++++++++++++++++++++++++++++
  src/kernel/lseg2.s    |   2 +-
  src/test/playtest.s   |   1 +
- 5 files changed, 228 insertions(+), 1 deletion(-)
+ 5 files changed, 237 insertions(+), 1 deletion(-)
  create mode 100644 src/kernel/ksockctl.s
 
 diff --git a/Makefile b/Makefile
@@ -46,7 +46,7 @@ new file mode 100644
 index 0000000..68d656a
 --- /dev/null
 +++ b/src/kernel/ksockctl.s
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,229 @@
 +*---------------------------------------------------------------
 +* ksockctl.s -- A2-3525: quota-aware socket/listener syscalls.
 +*
@@ -72,15 +72,24 @@ index 0000000..68d656a
 +            beq   :disarm
 +            cmp   #NETOP_QUOTA
 +            beq   :quota
++            cmp   #NETOP_ACCEPT
++            beq   :accl
 +            cmp   #NETOP_SSTAT
 +            beq   :sstat
 +* ops 7/9/10 create a descriptor: clear the socket claim byte after.
-+            jsr   SK_BASE
++:base       jsr   SK_BASE
 +            bcs   :done
 +            jsr   :clrfd
 +:done       stz   KSK_MODE
 +            rts
 +:sstat      jmp   SK_BASE
++* A claimed listener must not re-arm outside the quota scan: legacy
++* ACCEPT on one is ACCEPT_NOARM.  Anything else keeps SK_BASE.
++:accl       jsr   :lent
++            bcs   :base
++            lda   OFT_REFNUM,x
++            bpl   :base
++            bra   :accn
 +:openq      jsr   :do_openq
 +            bra   :done
 +:accn       jsr   :do_accn

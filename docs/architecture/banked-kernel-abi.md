@@ -100,7 +100,7 @@ of both the limit and the caller's stack and IRQ paths.
 | Flat main kernel | $2000 | `KSEG_LOW` $A3E5 | PT_HOLD $A7E8 | **1027** |
 | LSEG, main low RAM | $1300 | $1A84 | $1B00 | 124 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
-| KSEG, LC Bank 2 (`kdevblk.s`, `kstmask.s`, `ksockctl.s`) | $D400 | $DF9D | $E000 | 99 |
+| KSEG, LC Bank 2 (`kdevblk.s`, `kstmask.s`, `ksockctl.s`) | $D400 | $DFAD | $E000 | 83 |
 | Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D8DE | $E000 | 1,826 |
 | __init, transient main | $A800 | $B3E2 | $B400 | 29 |
 | High kernel ZP | $D0 | $100 | 48 bytes | 3 |

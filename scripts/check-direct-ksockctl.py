@@ -54,10 +54,14 @@ EXPECT = [
     ('legacy accept', 1, 0xE9, 9),
     ('sock4', 1, 0xE9, 9),
     ('arm full2', 1, 0xE9, 9),
+    # A2-3525: with sockets spare, legacy ACCEPT must not re-arm a claimed
+    # listener (SK_MODE 4) and must still re-arm an unclaimed one (0).
+    ('legacy accept claimed, reserve 3', 0, 0x04, 10),
+    ('legacy accept unclaimed', 0, 0x05, 11),
 ]
-OPLOG = '05000101000100060000000000000000'
-ARGLOG = '01040203040404040400000000000000'
-MODELOG = '01020000020003040300000000000000'
+OPLOG = '05000101000100060006060000000000'
+ARGLOG = '01040203040404040404040000000000'
+MODELOG = '01020000020003040304000000000000'
 
 
 def main():
@@ -170,6 +174,46 @@ start: sei
  sta RES+80
  lda TMP
  sta RES+81
+ ; free fds 4-7 and their OFT entries, then two legacy ACCEPTs on fd 3
+ ldy #4
+@free: sty P_FD
+ jsr PRC_GET_FDOBJ
+ beq @nobj
+ tax
+ stz OFT_TYPE,x
+ stz OFT_REFCNT,x
+@nobj: ldy P_FD
+ iny
+ cpy #8
+ bcc @free
+ lda #$0F
+ sta K_FD_BMAP+2
+''')
+    for slot, claim in ((18, 0x83), (19, 0x00)):
+        asm.append('''
+ lda #3
+ sta P_FD
+ lda #2
+ sta P_PID
+ jsr PRC_GET_FDOBJ
+ tax
+ lda #$%02X
+ sta OFT_REFNUM,x
+ lda #$%02X
+ sta K_PARMLO
+ lda #$%02X
+ sta K_PARMHI
+ jsr NET_SYSCALL
+ sta RES+%d
+ lda K_RESULT_ERR
+ sta RES+%d
+ lda K_RESULT
+ sta RES+%d
+ lda LOGN
+ sta RES+%d
+''' % (claim, (0x400 + 12 * 8) & 0xFF, (0x400 + 12 * 8) >> 8,
+       slot * 4, slot * 4 + 1, slot * 4 + 2, slot * 4 + 3))
+    asm.append('''
 .export halt
 halt: jmp halt
 
@@ -215,7 +259,7 @@ stub:
             return os.path.join(tmp, n)
         open(path('h.s'), 'w').write('\n'.join(asm) + '\n')
         open(path('h.cfg'), 'w').write(
-            'MEMORY { M: start=$0300, size=$300, file="%O.code"; }\n'
+            'MEMORY { M: start=$0A00, size=$600, file="%O.code"; }\n'
             'SEGMENTS { CODE: load=M, type=rw; }\n')
         for tool, args in (('ca65', ['-o', path('h.o'), path('h.s')]),
                            ('ld65', ['-C', path('h.cfg'), '-o', path('h.bin'),
@@ -245,11 +289,11 @@ stub:
                 '--load', 'lcb1:0xD000:' + path('bank1'),
                 '--load', 'lchi:0xE000:' + path('copyin'),
                 '--load', 'main:0x0600:' + path('page1'),
-                '--load', 'main:0x0300:' + path('h.bin.code'),
+                '--load', 'main:0x0A00:' + path('h.bin.code'),
                 '--load', 'aux0:0x0400:' + path('aux'),
                 '--load', 'aux0:0x0800:' + path('pcb'),
                 '--load', 'aux0:0x7500:' + path('annex'),
-                '--pc', '0x0300', '--halt-pc', '0x%04X' % labels['halt'],
+                '--pc', '0x0A00', '--halt-pc', '0x%04X' % labels['halt'],
                 '--max-cycles', '8000000',
                 '--dump', 'main:0x0800:128', '--dump', 'main:0x0900:128']
         r = subprocess.run(args, capture_output=True, text=True, timeout=120)
@@ -271,7 +315,7 @@ stub:
         if res[80:82] != b'\x81\x01':
             print('FAIL listener OFT_REFNUM/slot: %s' % res[80:82].hex())
             fails += 1
-        if lg[0] != 9 or lg[1:17].hex() != OPLOG or lg[33:49].hex() != ARGLOG or lg[65:81].hex() != MODELOG:
+        if lg[0] != 11 or lg[1:17].hex() != OPLOG or lg[33:49].hex() != ARGLOG or lg[65:81].hex() != MODELOG:
             print('FAIL driver log: n=%d ops=%s args=%s modes=%s' %
                   (lg[0], lg[1:17].hex(), lg[33:49].hex(), lg[65:81].hex()))
             fails += 1

@@ -20,7 +20,7 @@ free byte), matching the gates.
 
 All three PASS on the current direct build; the first prints the free-byte
 budgets quoted below (`flat: 1049 B free (floor 512)`, `LSEG: 124`,
-`LSEG2: 249`, `KSEG: 99`, `__init: 29`, `kernel ZP: 3`).
+`LSEG2: 249`, `KSEG: 83`, `__init: 29`, `kernel ZP: 3`).
 
 A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
 (plain and `--tmpfs` direct builds, both PASS). A2-3563 remeasured the
@@ -73,6 +73,8 @@ and 99 B with this patch; the bank 1 island is 2,272 B on trunk and 2,270 B
 here. `check-rc1-doc-drift.py` prints Bank-59 `$B3A6` plain and `$B392`
 `--tmpfs`, and `check-b59-stack.py` prints worst soft-stack chain 599 B
 plain and 597 B `--tmpfs` (limit 800 of 1024), the same as trunk.
+A2-3738 then spent 16 B more KSEG (legacy `ACCEPT` on a claimed listener
+takes the no-re-arm path): KSEG is 83 B free.
 
 ## Main RAM
 
@@ -93,7 +95,7 @@ plain and 597 B `--tmpfs` (limit 800 of 1024), the same as trunk.
 | Window | Range | Budget |
 |---|---|---|
 | Bank 2 LSEG2 | `$D000-$D307` | 775 B used of 1,024; **249 B free** to `$D400` (floor 249) |
-| Bank 2 KSEG | `$D400-$DF9D` | **99 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025, `ksockctl.s` since 0059); image padded to the fixed 12-page window |
+| Bank 2 KSEG | `$D400-$DFAD` | **83 B free** to `$E000` (floor 1; `kdevblk.s` + `kstmask.s` since 0025, `ksockctl.s` since 0059); image padded to the fixed 12-page window |
 | Bank 1 island | `$D000-$D8DE` | 2,270 B loaded (`bank1.bin`, 929 instructions; `B1_CALL` + stubs + vectors); **1,826 B free** to `$E000` |
 | `COPYIN_LC` | `$E000-$E100` | 192 B staged (189 B code, `LC_LEN`); socket-ABI page `$E0C0-$E0FF` clear at boot |
 | IRQ entry + bulk copy | `$E100-$E200` | main IRQ entry (`$FFFE` → `BULK_IRQ`) and the shared VFS/file copy |
