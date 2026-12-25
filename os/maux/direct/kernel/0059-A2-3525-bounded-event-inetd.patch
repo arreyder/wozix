@@ -7,10 +7,10 @@ Add NETOP_LISTEN_Q/ACCEPT_NOARM/ARM/DISARM/QUOTA to SYS_NET. A quota-aware liste
 ---
  Makefile              |   1 +
  inc/sc.proc.equ       |   5 +
- src/kernel/ksockctl.s | 260 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/ksockctl.s | 242 ++++++++++++++++++++++++++++++++++++++++++
  src/kernel/lseg2.s    |   2 +-
  src/test/playtest.s   |   1 +
- 5 files changed, 287 insertions(+), 1 deletion(-)
+ 5 files changed, 250 insertions(+), 1 deletion(-)
  create mode 100644 src/kernel/ksockctl.s
 
 diff --git a/Makefile b/Makefile
@@ -46,7 +46,7 @@ new file mode 100644
 index 0000000..68d656a
 --- /dev/null
 +++ b/src/kernel/ksockctl.s
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,242 @@
 +*---------------------------------------------------------------
 +* ksockctl.s -- A2-3525: quota-aware socket/listener syscalls.
 +*
@@ -82,16 +82,7 @@ index 0000000..68d656a
 +            jsr   :clrfd
 +:done       stz   KSK_MODE
 +            rts
-+:sstat      jsr   :lent
-+            bcs   :sbase
-+            lda   OFT_REFNUM,x
-+            bpl   :sbase
-+            and   #$04
-+            beq   :sbase
-+            lda   #0                ; claimed-deaf: never auto-arm via STAT
-+            clc
-+            rts
-+:sbase      jmp   SK_BASE
++:sstat      jmp   SK_BASE
 +* A claimed listener must not re-arm outside the quota scan: legacy
 +* ACCEPT on one is ACCEPT_NOARM.  Anything else keeps SK_BASE.
 +:accl       jsr   :lent
@@ -147,13 +138,14 @@ index 0000000..68d656a
 +:ok         clc
 +            rts
 +
-+* NETOP_QUOTA: claim an unclaimed listener and store reserve|$80|$04.
++* NETOP_QUOTA: claim an unclaimed listener and store reserve|$80.
 +* A2-3749 KERN-01: disarm the physical listener (driver mode 3, the
 +* explicit $FE deaf state) BEFORE publishing the claim.  A legacy
 +* listener left at ls_sock=$FF by socket exhaustion could otherwise
 +* be auto-armed past the reserve by an ordinary STAT (mode 0); once
-+* claimed-deaf ($04), STAT returns not-ready in ksockctl and only a
-+* quota-checked NETOP_ARM (mode 2) re-arms it.  A connection already
++* the driver listener at $FE, where ls_pending stays deaf, so a
++* mode-0 STAT can never auto-arm it; only a quota-checked NETOP_ARM
++* (mode 2) re-arms it.  A connection already
 +* pending on the listener is closed by the disarm (well-defined:
 +* the claimer takes ownership and must ARM to listen again).
 +:do_quota   lda   PRC_PARM+2
@@ -164,16 +156,11 @@ index 0000000..68d656a
 +            lda   OFT_REFNUM,x
 +            bmi   :qbad
 +            stx   SK_SLOT
-+            lda   OFT_PIPE,x
-+            tax
-+            lda   #3
-+            sta   KSK_MODE
-+            lda   #0
-+            jsr   SK_DRV
++            jsr   :do_disarm
 +            bcs   :qout
 +            ldx   SK_SLOT
 +            lda   PRC_PARM+2
-+            ora   #$84
++            ora   #$80
 +            sta   OFT_REFNUM,x
 +            lda   #0
 +:qout       rts
@@ -213,10 +200,6 @@ index 0000000..68d656a
 +            lda   #0
 +            jsr   SK_DRV
 +            bcs   :aout
-+            ldx   SK_SLOT
-+            lda   OFT_REFNUM,x        ; armed: clear the claimed-deaf bit
-+            and   #$FB
-+            sta   OFT_REFNUM,x
 +            lda   #0
 +            rts
 +:aout       rts
@@ -250,7 +233,6 @@ index 0000000..68d656a
 +            jsr   PRC_GET_FDOBJ
 +            tax
 +            stz   OFT_REFNUM,x
-+            pla
 +            pla
 +            clc
 +:nout       rts
@@ -295,7 +277,7 @@ index 0000000..68d656a
 +            jsr   PRC_GET_FDOBJ
 +            tax
 +            lda   KSK_LPORT+2
-+            ora   #$84                ; claimed and deaf until NETOP_ARM
++            ora   #$80
 +            sta   OFT_REFNUM,x
 +            pla
 +            clc

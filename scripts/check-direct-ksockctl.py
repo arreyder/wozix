@@ -61,17 +61,17 @@ EXPECT = [
     # A2-3749 KERN-01: LISTEN_Q a second listener, clear its claim to model
     # a legacy listener (e.g. left at ls_sock=$FF by exhaustion), then
     # NETOP_QUOTA must disarm it via the driver (mode 3) before the claim
-    # lands; STAT must then stay deaf (no driver call); a quota-checked
+    # lands (driver \$FE deaf: STAT stays deaf); a quota-checked
     # ARM (mode 2) re-arms it and STAT reaches the driver again (mode 0).
-    ('kern01 listenq2', 0, 0x04, 12),
+    ('kern01 listenq2', 0, 0x06, 12),
     ('kern01 quota disarms', 0, 0x00, 13),
-    ('kern01 stat claimed-deaf', 0, 0x00, 13),
-    ('kern01 arm claimed', 0, 0x00, 14),
-    ('kern01 stat armed', 0, 0x00, 15),
+    ('kern01 stat after claim', 0, 0x00, 14),
+    ('kern01 arm claimed', 0, 0x00, 15),
+    ('kern01 stat armed', 0, 0x00, 16),
 ]
 OPLOG = '05000101000100060006060500000000'
 ARGLOG = '01040203040404040404000104040400'
-MODELOG = '010200000200030403040103020000'
+MODELOG = '0102000002000304030401030200'
 
 
 def main():
@@ -122,10 +122,10 @@ def main():
     putp(15, 14, 3)             # DISARM
     put(0x600, bytes([0, 24, 0, 0, 0, 0, 0, 0]))  # A2-3749: port 24 reserve 0
     putp(20, 11, 1, 0x600)       # LISTEN_Q second listener
-    putp(21, 15, 4, 1)           # NETOP_QUOTA fd4 reserve 1
-    putp(22, 8, 4, 0)            # NETOP_SSTAT fd4
-    putp(23, 13, 4)              # NETOP_ARM fd4
-    putp(24, 8, 4, 0)            # NETOP_SSTAT fd4
+    putp(21, 15, 6, 1)           # NETOP_QUOTA fd4 reserve 1
+    putp(22, 8, 6, 0)            # NETOP_SSTAT fd4
+    putp(23, 13, 6)              # NETOP_ARM fd4
+    putp(24, 8, 6, 0)            # NETOP_SSTAT fd4
     steps = [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (3, 6),
              (4, 7), (3, 8), (6, 9), (7, 10), (8, 11), (9, 12), (10, 13),
              (11, 14), (12, 15), (13, 16), (3, 17)]
@@ -245,7 +245,7 @@ start: sei
  sta RES+82
  lda LOGN
  sta RES+83
- lda #4
+ lda #6
  sta P_FD
  lda #2
  sta P_PID
