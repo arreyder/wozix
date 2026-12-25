@@ -27,7 +27,7 @@ and are not allocated here.
 | 35 | `SYS_VLINK` | apple2-lab core (VFS) | 0025 | emulator qualified |
 | 36 | reserved in play images (direct kernel patch 0006 assigns `SYS_CRED` there, A2-893) | apple2-lab core | direct 0006 | play images: `ERR_NOSYS` stub entry |
 | 37 | `SYS_XUNLINK` | apple2-lab core (VFS) | 0047 | implemented (A2-3523/A2-3535); atomic type-constrained DESTROY, parm `[mode, pathname_lo, pathname_hi]`, mode FILE refuses directories (`ERR_ISDIR $ED`), mode DIR refuses non-directories (`ERR_NOTDIR $EC`); both codes are the existing VFS gap codes `osmaperrno` already maps, so no new errno allocation; play images run a CSEG body behind a flat NOSYS guard trampoline which, after cutover, sends FILE to `VFS_UNLINK` and DIR to `VFS_RMDIR` (A2-3705); direct images tag the DESTROY count with $80 and take the unlink path, and `pdos.c` / tmpfs check the type on the node they remove (direct kernel patch 0059, A2-3692); any other mode, including `$81`/`$82`, is `EINVAL` before tagging, SDK degrades to a fail-closed GET_FILE_INFO guard + DESTROY only where the syscall is absent |
-| 37–39 | networking: sockets, readiness, link control | Agent 1 | — | **reserved** |
+| 38–39 | networking: sockets, readiness, link control | Agent 1 | — | **reserved** |
 | 40–47 | devices and drivers: `SYS_DEVCTL`, buffered devices, timers | integration/architecture | — | **reserved** |
 | 48–55 | userland support (environment, terminal, process info beyond KSTAT) | Agent 3 | — | **reserved** |
 | 56–63 | experiments; must not ship in a merged image | anyone | — | — |

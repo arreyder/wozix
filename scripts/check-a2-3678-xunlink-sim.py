@@ -36,6 +36,12 @@ image), using the card's own /bin/rmdir, /bin/rm and the SDK:
     DESTROY. Shipped /bin/rm is native asm and still uses DESTROY; it is
     not covered by the trace.
 
+Guest evidence is fail-closed: the saved image is removed before the
+run, the simulator and the image reader must both exit 0, and the log
+must end in XU-DONE, written by the last step. Negative controls replant
+this run's passing image and require a failed simulator, a successful one
+that saves nothing, and an unfinished log to be rejected.
+
 usage: check-a2-3678-xunlink-sim.py SIM SPROM WORKDIR CARD
 """
 import os
@@ -102,6 +108,7 @@ steps = [
     '{ xunlinkprobe sdk; echo SD=$?; }' + L,
     '{ echo FALLBACK; xunlinkfb direct; echo FBXD=$?; xunlinkfb sdk;'
     ' echo FBSD=$?; xunlinkfb dirfile; xunlinkfb filedir; }' + L,
+    'echo XU-DONE' + L,
 ]
 saved = os.path.join(W, 'xunlink-after.hdv')
 args = [SIM, boot, SPROM, card, '--mockingboard', '--sys', '--settle', '12000000',
@@ -111,10 +118,61 @@ for i, c in enumerate(steps, 1):
     args += ['--on', wait, c + '; echo E""ND%d\\r' % i]
     wait = 'END%d' % i
 args += ['--until', wait]
-out = subprocess.run(args, capture_output=True, timeout=1200).stdout.decode('latin-1')
-raw = subprocess.run([A2M, 'cat', saved, '/root/xu.log'],
-                     capture_output=True).stdout
-text = bytes(b & 0x7F for b in raw).decode('ascii', 'replace').replace('\r', '\n')
+
+
+def decode(raw):
+    return bytes(b & 0x7F for b in raw).decode('ascii', 'replace').replace('\r', '\n')
+
+
+def guest_log(argv, image):
+    """Run the simulator; return (its stdout, the guest log it saved)."""
+    if os.path.exists(image):
+        os.remove(image)
+    r = subprocess.run(argv, capture_output=True, timeout=1200)
+    if r.returncode:
+        raise SystemExit('simulator failed: exit %d\n%s' %
+                         (r.returncode, r.stderr.decode('latin-1')[-2000:]))
+    if not os.path.exists(image):
+        raise SystemExit('simulator saved no image: %s' % image)
+    cat = subprocess.run([A2M, 'cat', image, '/root/xu.log'], capture_output=True)
+    if cat.returncode:
+        raise SystemExit('cannot read the guest log: %s' %
+                         cat.stderr.decode('latin-1')[-2000:])
+    text = decode(cat.stdout)
+    if not text.rstrip().endswith('XU-DONE'):
+        raise SystemExit('guest log is incomplete (no final XU-DONE):\n' +
+                         text[-2000:])
+    return r.stdout.decode('latin-1'), text
+
+
+out, text = guest_log(args, saved)
+
+# Negative controls: a prior passing image must not stand in for this run.
+with open(saved, 'rb') as f:
+    passing = f.read()
+stale = os.path.join(W, 'xunlink-stale.hdv')
+unfinished = os.path.join(W, 'xunlink-unfinished.hdv')
+shutil.copyfile(card, unfinished)
+partial = os.path.join(W, 'xu.partial')
+with open(partial, 'w') as f:
+    f.write('RD=0\n')
+host(A2M, 'put', unfinished, partial, '/root/xu.log')
+NOOP = [sys.executable, '-c', 'pass']
+CONTROLS = (
+    ('failed simulator', [sys.executable, '-c', 'raise SystemExit(3)'], 'simulator failed'),
+    ('nothing saved', NOOP, 'saved no image'),
+    ('unfinished log', [sys.executable, '-c', 'import shutil,sys; shutil.copyfile(*sys.argv[1:])',
+                        unfinished, stale], 'incomplete'),
+)
+rejected = []
+for name, argv, want in CONTROLS:
+    with open(stale, 'wb') as f:
+        f.write(passing)
+    try:
+        guest_log(argv, stale)
+        rejected.append((name, False))
+    except SystemExit as e:
+        rejected.append((name, want in str(e)))
 text, _, fbtext = text.partition('FALLBACK')
 
 # (bank, cmd, parm0, path) for every delete any user program asked for.
@@ -169,6 +227,8 @@ def check(ok, what):
         print('  ok   ' + what)
 
 
+for name, ok in rejected:
+    check(ok, 'evidence control: %s is rejected despite a prior passing image' % name)
 check('hi' in text, 'typed setup: regular file created')
 check('RF=1' in text and 'hi' in text, 'rmdir of a regular file is refused, file survives')
 check('UD=1' in text and re.search(r'(?m)^d.*\bxd\b', text) is not None,
