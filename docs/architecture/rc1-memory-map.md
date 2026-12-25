@@ -64,12 +64,11 @@ path-mutator invalidation (error returns included), the patch-0022
 `b59asm.s` `.bss` pad from 71 B to 32/68 B, so the ledger values are
 unchanged.
 
-A2-3633 measured the SYS_XUNLINK candidate on trunk `1117b0e4`: Bank-59 ends
-at `$B499` plain and `$B486` `--tmpfs`, one byte below trunk's `$B49A`/`$B487`,
-because the candidate's flat kernel moves the `kbind.h` kernel addresses that
-Bank-59 compiles in. A2-3692 then moved the direct type check into `pdos.c`:
-`$B4DD` plain (+68 B) and `$B4C3` `--tmpfs` (+61 B), and the direct flat kernel
-ends at `$A3E1` (1031 B free; the flat body it replaces left 933 B).
+A2-3705 remeasured the SYS_XUNLINK candidate (PR #66) rebased onto `main`
+`8acdd41b`, plain and `--tmpfs` direct builds: the type check in `pdos.c` puts
+Bank-59 at `$B3EC` plain (+70 B over main's `$B3A6`, 2244 B below `$BCB0`) and
+`$B3D2` `--tmpfs` (+64 B, 2270 B below), and the direct flat kernel ends at
+`$A3E5` (1027 B free on both, after the direct mode check).
 
 ## Main RAM
 
@@ -79,8 +78,8 @@ ends at `$A3E1` (1031 B free; the flat body it replaces left 933 B).
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
 | LSEG | `$1300-$1A84` | **124 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A3E1` | 33,761 B (`KSEG_LOW`; the direct kernel build); **1031 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$A3E1-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1031 B now) |
+| Flat kernel | `$2000-$A3E5` | 33,765 B (`KSEG_LOW`; the direct kernel build); **1027 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$A3E5-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1027 B now) |
 | `__init` | `$A800-$B3E2` | **29 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |

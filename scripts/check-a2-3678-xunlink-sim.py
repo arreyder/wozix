@@ -130,7 +130,8 @@ check('RP2=1' in text and 'keep' in text and 'RP3=0' in text,
       'rmdir -p stops at the non-empty parent (survives with keeper), then completes')
 for tag in ('tmpfs', 'minix'):
     for case, e, alive in (('dir-on-file', 'EC', 1), ('file-on-dir', 'ED', 1),
-                           ('mode-0', '53', 1), ('mode-3', '53', 1),
+                           ('mode-0', 'E1', 1), ('mode-3', 'E1', 1),
+                           ('mode-81', 'E1', 1), ('mode-82', 'E1', 1),
                            ('file-on-file', '00', 0), ('dir-on-dir', '00', 0),
                            ('missing', '46', 0)):
         check('XP direct %s %s e=%s alive=%d ok' % (tag, case, e, alive) in text,

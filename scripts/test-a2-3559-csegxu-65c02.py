@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """A2-3559 EVID-01/KERN-01 gate: execute the AS-BUILT CSEG_XU and RMDIRP bodies
 (extracted verbatim from third_party/src/maux-patched at runtime) under a2emu65
-with stubbed kernel/MLI collaborators. Proves: typed refusal ($ED/$EC), DESTROY
-param_count reset to 1, GFI/DESTROY errno propagation ($46/$4E), bad-mode $E1,
-and that post-cutover rmdir -p (RMDIRP) sets carry on $4E/$46 from SC_XUNLINK.
+with stubbed kernel/VFS collaborators. Proves (A2-3705): the post-cutover body
+issues no MLI call (it is stamped NODEV there), FILE sends VFS_UNLINK $08 and
+DIR sends VFS_RMDIR $09, engine errnos propagate, no mount is $45, bad modes
+(including $81/$82) are $E1, and that post-cutover rmdir -p (RMDIRP) sets carry on $4E/$46 from SC_XUNLINK.
 """
-import pathlib, shutil, subprocess, sys, tempfile
+import pathlib, re, shutil, subprocess, sys, tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PATCHED = ROOT/'third_party/src/maux-patched'
 MERLIN = ROOT/'toolchains/.install/maux-tools/bin/merlin32'
@@ -16,7 +17,8 @@ def extract(path, start, end):
     return '\n'.join(lines[i:j+1])
 def main():
     cut = PATCHED/'src/kernel/cutseg.s'; rmd = PATCHED/'src/bin/rmdir.s'
-    xu = extract(cut, 'CSEG_XU', ':xuret')
+    xu = extract(cut, 'CSEG_XU', ':ret') + '\n'
+    assert xu.splitlines()[-1].split()[-1] == 'rts'
     rp = extract(rmd, 'RMDIRP', ':fail')
     # :fail block ends with rts on next line after ':fail sec'
     rp_lines = rp.splitlines()
@@ -27,6 +29,9 @@ def main():
     dc = extract(rmd, 'DIRCHK', ':ok')
     assert dc.splitlines()[-1].strip().startswith(':ok')
     dc += '\n            rts\n'
+    assert not re.search(r'PMLI|PML_|\bMLI\b *$', '\n'.join(
+        l.split(';')[0] for l in xu.splitlines() if not l.startswith('*')), re.M), \
+        'CSEG_XU calls the MLI, which is NODEV after cutover'
     hdr = """ org $2000
 PRC_PARM equ $10
 DPARM equ $20
@@ -60,6 +65,12 @@ MLI_PATHHI equ 2
 MLI_GFI_FTYPE equ 4
 PML_GFI_PARMS equ $0300
 PRC_PATHBUF equ $0320
+VREQ equ $0340
+VH_GFI equ 1
+MLIE_NOVOL equ $45
+SC_NOMNT equ $45
+SC_VERR equ $46
+VFSCALLS equ $47
 PATHBUF equ $0500
 TPLBUF equ $0600
 RESB equ $0400
@@ -68,28 +79,17 @@ HALT bra HALT
 * ---- stubs ----
 PCPI_CALLPARM clc
  rts
-PCPY_MLI_PATH clc
+PCPY_MLI_RAW clc
  rts
-PRC_FILE_BUSY clc
+CSEG_VPROBE lda SC_NOMNT
+ cmp #1
  rts
-PMLI_GFI_CALL lda SC_FTYPE
- sta PML_GFI_PARMS+MLI_GFI_FTYPE
- lda SC_GFIERR
+VFS_GO inc VFSCALLS
+ lda SC_VERR
  rts
-LZ_INVAL_CN rts
-PML_DSTRY_CLL inc DSTFLAG
- lda PRC_PARM
- sta DSTPARM0
- lda SC_DSTERR
- rts
-PRC_RET_MLI_A sta RESA
- pha
- lda RESA
- beq :rok
- sec
- bra :rout
-:rok clc
-:rout pla
+PRC_RET_OK_A lda #0
+ sta RESA
+ clc
  rts
 PRC_FAIL_A sta RESA
  sec
@@ -130,36 +130,31 @@ SC_UNLINK inc UNLCALLS
  lda #0
  rts
 """
-    def case_xu(idx, mode, ftype, gierr, dsterr):
+    def case_xu(idx, mode, nomnt, verr):
         b = 0x400+idx*4
         return f""" lda #{mode}
  sta PRC_PARM
- lda #<PRC_PATHBUF
- sta PRC_PARM+1
- lda #>PRC_PATHBUF
- sta PRC_PARM+2
- lda #{ftype}
- sta SC_FTYPE
- lda #{gierr}
- sta SC_GFIERR
- lda #{dsterr}
- sta SC_DSTERR
- stz DSTFLAG
- stz DSTPARM0
+ lda #{nomnt}
+ sta SC_NOMNT
+ lda #{verr}
+ sta SC_VERR
+ stz VFSCALLS
+ stz VREQ
  stz RESA
  jsr CSEG_XU
  php
+ lda RESA
  sta ${b:04X}
- lda DSTFLAG
+ lda VFSCALLS
  sta ${b+2:04X}
- lda DSTPARM0
+ lda VREQ
  sta ${b+3:04X}
  pla
  and #1
  sta ${b+1:04X}
 """
     def case_rp(idx, xu1, xu2, unlerr, gfierr=0, styp=0x0D):
-        b = 0x400+32+idx*4
+        b = 0x400+64+idx*4
         return f""" ldx #10
 :cpy{idx} lda TPLBUF,x
  sta PATHBUF,x
@@ -190,20 +185,24 @@ SC_UNLINK inc UNLCALLS
  sta ${b+1:04X}
 """
     driver = "RUNCASES lda #0\n"
-    # FILE on file -> destroy, parm0 reset to 1, ok
-    driver += case_xu(0, 1, 0, 0, 0)
-    # FILE on dir -> ERR_ISDIR $ED, no destroy
-    driver += case_xu(1, 1, 15, 0, 0)
-    # DIR on file -> ERR_NOTDIR $EC, no destroy
-    driver += case_xu(2, 2, 0, 0, 0)
-    # DIR on dir -> destroy, parm0==1
-    driver += case_xu(3, 2, 15, 0, 0)
-    # GFI missing $46 -> propagated, no destroy
-    driver += case_xu(4, 1, 0, 0x46, 0)
-    # bad mode 9 -> ERR_INVAL $E1
-    driver += case_xu(5, 9, 0, 0, 0)
-    # DIR on non-empty dir: DESTROY $4E propagated carry set
-    driver += case_xu(6, 2, 15, 0, 0x4E)
+    # slots: [A, carry, vfs_calls, vfs_op]
+    xu_cases = [
+        # mode, nomnt, engine errno -> expected
+        ((1, 0, 0),       (0x00,0,1,8)),     # FILE -> VFS_UNLINK
+        ((2, 0, 0),       (0x00,0,1,9)),     # DIR -> VFS_RMDIR
+        ((1, 0, 0xED),    (0xED,1,1,8)),     # FILE on a directory
+        ((2, 0, 0xEC),    (0xEC,1,1,9)),     # DIR on a file
+        ((1, 0, 0x46),    (0x46,1,1,8)),     # missing
+        ((2, 0, 0xEE),    (0xEE,1,1,9)),     # not empty
+        ((1, 1, 0),       (0x45,1,0,0)),     # no mount serves it
+        ((0, 0, 0),       (0xE1,1,0,0)),
+        ((3, 0, 0),       (0xE1,1,0,0)),
+        ((9, 0, 0),       (0xE1,1,0,0)),
+        ((0x81, 0, 0),    (0xE1,1,0,0)),
+        ((0x82, 0, 0),    (0xE1,1,0,0)),
+    ]
+    for i, (args, _) in enumerate(xu_cases):
+        driver += case_xu(i, *args)
     # RMDIRP: XUNLINK $4E -> carry SET A=$4E
     driver += case_rp(0, 0x4E, 0x4E, 0)
     # RMDIRP: XUNLINK $46 -> carry SET A=$46
@@ -232,7 +231,7 @@ SC_UNLINK inc UNLCALLS
             print(r.stdout[-3000:]); print(r.stderr[-1000:]); return 1
         a2 = shutil.which('a2emu65')
         assert a2, 'a2emu65 not on PATH'
-        r = subprocess.run([a2,'--load',f'main:0x2000:{td}/h','--load',f'main:0x600:{tplp}','--pc','0x2000','--max-cycles','200000','--dump','main:0x400:0x40'], capture_output=True, text=True)
+        r = subprocess.run([a2,'--load',f'main:0x2000:{td}/h','--load',f'main:0x600:{tplp}','--pc','0x2000','--max-cycles','200000','--dump','main:0x400:0x60'], capture_output=True, text=True)
         out = r.stdout + r.stderr
         # a2emu65 prints dump as hex; parse hex bytes after dump marker if present
         res = parse_dump(out)
@@ -244,17 +243,13 @@ SC_UNLINK inc UNLCALLS
                     if 'RUNCASES' in ln or 'START' in ln: print('LST:',ln)
             return 1
     def slot(i): return tuple(res[i*4:i*4+4])
-    expect_xu = [
-        (0,0,1,1), (0xED,1,0,0), (0xEC,1,0,0), (0,0,1,1),
-        (0x46,1,0,0), (0xE1,1,0,0), (0x4E,1,1,1),
-    ]
-    # A for success is RESA=0 via DESTROY rts A=0 preserved? PRC_RET stub pla restores A=0. ok.
+    expect_xu = [e for _, e in xu_cases]
     for i,e in enumerate(expect_xu):
         got = slot(i)
         ok = got==e
         print(f"CSEG_XU case{i}: {'ok' if ok else 'FAIL'} got={[hex(x) for x in got]} want={[hex(x) for x in e]}")
         if not ok: fails.append(f'xu{i}')
-    def slotr(i): return tuple(res[32+i*4:32+i*4+4])
+    def slotr(i): return tuple(res[64+i*4:64+i*4+4])
     # RMDIRP slots: [A, carry, unl_calls, last_dparm]; A after :fail sec preserves errno? :fail sec rts - A untouched by sec ✓. Success A=whatever last stub left (0).
     expect_rp = [
         (0x4E,1,0,2),   # XUNLINK $4E
@@ -285,7 +280,7 @@ def parse_dump(out):
         chunk = out[m.start():]
         toks = re.findall(r'\b([0-9a-fA-F]{2})\b', chunk)
         bs = bytes(int(t,16) for t in toks)
-        if len(bs)>=64: return bs[:64]
+        if len(bs)>=96: return bs[:96]
     toks = re.findall(r'\b([0-9a-fA-F]{2})\b', out)
     return None
 if __name__=='__main__':

@@ -1,4 +1,4 @@
-From 85f5fbf28cbb410c6c4d07a2196483b468cf05c2 Mon Sep 17 00:00:00 2001
+From c75eed976fde76a02c5ff01761c65d0794b01f69 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 23 Dec 2026 18:59:47 -0600
 Subject: [PATCH] kernel: SYS_XUNLINK (37), atomic type-constrained DESTROY
@@ -24,12 +24,12 @@ a failed GFI or a swapped-in regular file is never destroyed.
  inc/kdisp.equ           |   5 +-
  inc/sc.proc.equ         |  18 +++++++
  src/bin/rmdir.s         | 109 +++++++++++++++++++++++++++++++++++-----
- src/kernel/cutseg.s     |  65 ++++++++++++++++++++++++
+ src/kernel/cutseg.s     |  41 +++++++++++++++
  src/kernel/kdisp.s      |   8 +++
  src/kernel/procdev.s    |  48 +++++++++++-------
  src/kernel/sched2.s     |  10 ++--
  src/test/sched.common.s |  15 ++++++
- 10 files changed, 284 insertions(+), 66 deletions(-)
+ 10 files changed, 260 insertions(+), 66 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
 index 1380d81..f194acf 100644
@@ -465,77 +465,53 @@ index e595bd2..3449cd3 100644
              cmp   RP_MIN
              beq   :done                  ;nothing left above the
 diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
-index 3087a9f..38e22de 100644
+index 3087a9f..2455a40 100644
 --- a/src/kernel/cutseg.s
 +++ b/src/kernel/cutseg.s
-@@ -585,6 +585,71 @@ CSEG_RN     lda   #6                ;VRN block bytes
+@@ -585,6 +585,47 @@ CSEG_RN     lda   #6                ;VRN block bytes
              jmp   PRC_FAIL_A
  :ret        rts
  
 +*---------------------------------------------------------------
 +* CSEG_XU -- SYS_XUNLINK (37), patch 0046: atomic, type-
-+* constrained DESTROY. Body in CSEG (the 0045-stack flat
-+* window has 1 B free; 32/33 precedent, A2-747): reached via
-+* the CSEG_XU_TRAMP flat guard in procdev.s, which refuses
++* constrained DESTROY. Body in CSEG: reached via the
++* CSEG_XU_TRAMP flat guard in procdev.s, which refuses
 +* ERR_NOSYS pre-cutover (the SDK then degrades to bare
-+* DESTROY, the VSETATTR/VRENAME fallback shape). Parm is 3
-+* bytes [mode, pathname_lo, pathname_hi]; the mode byte sits
-+* where MLI parmlists carry param_count, so PCPY_MLI_PATH
-+* (pointer at +1/+2) works unchanged. ATOMICITY: the
-+* GET_FILE_INFO and the DESTROY run in this one body; the
-+* MLI wrappers hold K_NOSWITCH across each call and no other
-+* process is scheduled inside a syscall handler, so the type
-+* cannot change between check and destroy -- the race in
-+* userland stat+DESTROY. A non-empty directory still meets
-+* ProDOS's own $4E from DESTROY. FIX (A2-3527): :xudestroy
-+* resets PRC_PARM+0 to DESTROY's param_count=1; forwarding
-+* the mode byte (2 for DIR) failed every directory removal
-+* in the guest (FILE=1 accidentally matched).
++* DESTROY). So this only ever runs AFTER cutover, when the
++* MLI is stamped NODEV (A2-3705): it takes the VFS path, as
++* PRC_UNLINK does there, and the engine enforces the type on
++* the node it removes -- VFS_UNLINK ($08) refuses a
++* directory ($ED), VFS_RMDIR ($09) a non-directory ($EC).
++* Parm is 3 bytes [mode, pathname_lo, pathname_hi]; the
++* pointer sits at MLI_PATHLO, so PCPY_MLI_RAW works. A path
++* no mount serves is MLIE_NOVOL.
 +*---------------------------------------------------------------
 +CSEG_XU     lda   #3              ;mode + pathname ptr
 +            jsr   PCPI_CALLPARM
-+            bcs   :xuret          ;posted (bad parm block)
++            bcs   :ret            ;posted (bad parm block)
 +            lda   PRC_PARM        ;mode
 +            cmp   #XUNLINK_FILE
-+            beq   :xumodeok
++            beq   :modeok
 +            cmp   #XUNLINK_DIR
-+            beq   :xumodeok
-+            lda   #ERR_INVAL
++            bne   :badmode
++:modeok     jsr   PCPY_MLI_RAW    ;path -> slot 0, VIRTUAL
++            bcs   :ret            ;posted
++            ldy   #VH_GFI
++            jsr   CSEG_VPROBE     ;pointer -> VREQ+2
++            bcs   :badvfs
++            lda   PRC_PARM        ;FILE 1 -> $08, DIR 2 -> $09
++            clc
++            adc   #7
++            sta   VREQ
++            jsr   VFS_GO
++            bne   :fail           ;A/Z = error (0019 contract)
++            jmp   PRC_RET_OK_A
++:fail       jmp   PRC_FAIL_A
++:badvfs     lda   #MLIE_NOVOL     ;no VFS mount serves it
 +            jmp   PRC_FAIL_A
-+:xumodeok  jsr   PCPY_MLI_PATH
-+            bcs   :xuret          ;posted
-+            jsr   PRC_FILE_BUSY
-+            bcs   :xuret          ;posted (parked file)
-+            lda   #<PRC_PATHBUF
-+            sta   PML_GFI_PARMS+MLI_PATHLO
-+            lda   #>PRC_PATHBUF
-+            sta   PML_GFI_PARMS+MLI_PATHHI
-+            jsr   PMLI_GFI_CALL
-+            beq   :xugfiok
-+            jmp   PRC_FAIL_A      ;GFI errno (missing etc.)
-+:xugfiok   lda   PML_GFI_PARMS+MLI_GFI_FTYPE
-+            cmp   #$0F            ;ProDOS DIR file_type (a
-+            beq   :xuisdir        ;volume directory is $0F too)
-+            lda   PRC_PARM        ;not a directory
-+            cmp   #XUNLINK_DIR
-+            bne   :xudestroy
-+            lda   #ERR_NOTDIR
++:badmode    lda   #ERR_INVAL
 +            jmp   PRC_FAIL_A
-+:xuisdir   lda   PRC_PARM
-+            cmp   #XUNLINK_FILE
-+            bne   :xudestroy
-+            lda   #ERR_ISDIR
-+            jmp   PRC_FAIL_A
-+:xudestroy jsr   LZ_INVAL_CN      ;PRC_UNLINK's tag drop
-+            lda   #1              ;MLI DESTROY param_count
-+            sta   PRC_PARM        ;(never the XUNLINK mode)
-+            lda   #<PRC_PATHBUF
-+            sta   PRC_PARM+MLI_PATHLO
-+            lda   #>PRC_PATHBUF
-+            sta   PRC_PARM+MLI_PATHHI
-+            jsr   PML_DSTRY_CLL
-+            jmp   PRC_RET_MLI_A
-+:xuret      rts
++:ret        rts
 +
  * -- CSEG_SF / CSEG_LK moved FLAT (A2-747): bodies now in
  * -- procdev.s after CSEG_REFUSE (probe via the VFS_PROBE

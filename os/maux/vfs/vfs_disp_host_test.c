@@ -488,6 +488,17 @@ int main(int argc, char **argv)
         close(roctx.fd);
     }
 
+    /* A2-3705: hosted SYS_XUNLINK leans on these two ops for its type
+     * check -- each refuses the other type and the operand survives. */
+    mbox(&m, VFS_UNLINK); mbset16(&m, MXM_PTR1, path_tmp);
+    CHECK(mx_vfs_dispatch(&st, &m) == 0xED, "VFS_UNLINK on a directory -> 0xED");
+    mbox(&m, VFS_RMDIR); mbset16(&m, MXM_PTR1, path_big2);
+    CHECK(mx_vfs_dispatch(&st, &m) == 0xEC, "VFS_RMDIR on a file -> 0xEC");
+    mbox(&m, VFS_STAT); mbset16(&m, MXM_PTR1, path_tmp);
+    CHECK(mx_vfs_dispatch(&st, &m) == 0x00 && m.b[MXM_REF] == 1, "/tmp survives, still a dir");
+    mbox(&m, VFS_STAT); mbset16(&m, MXM_PTR1, path_big2);
+    CHECK(mx_vfs_dispatch(&st, &m) == 0x00 && m.b[MXM_REF] == 0, "big2 survives, still a file");
+
     /* UNLINK big2 + RMDIR /tmp */
     mbox(&m, VFS_UNLINK); mbset16(&m, MXM_PTR1, path_big2);
     CHECK(mx_vfs_dispatch(&st, &m) == 0x00, "VFS_UNLINK /tmp/big2");

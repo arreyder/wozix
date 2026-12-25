@@ -200,8 +200,11 @@ static int run_direct(const char *tag, const char *d, const char *f)
     }
     bad += typed(tag, "dir-on-file", 2, f, 0xEC, 1);
     bad += typed(tag, "file-on-dir", 1, d, 0xED, 1);
-    bad += typed(tag, "mode-0", 0, f, 0x53, 1);
-    bad += typed(tag, "mode-3", 3, f, 0x53, 1);
+    bad += typed(tag, "mode-0", 0, f, 0xE1, 1);
+    bad += typed(tag, "mode-3", 3, f, 0xE1, 1);
+    /* A2-3705: the kernel's own tagged counts are not caller modes. */
+    bad += typed(tag, "mode-81", 0x81, f, 0xE1, 1);
+    bad += typed(tag, "mode-82", 0x82, d, 0xE1, 1);
     bad += typed(tag, "file-on-file", 1, f, 0x00, 0);
     bad += typed(tag, "dir-on-dir", 2, d, 0x00, 0);
     bad += typed(tag, "missing", 1, f, 0x46, 0);
