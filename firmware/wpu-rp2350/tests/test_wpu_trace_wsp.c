@@ -176,7 +176,7 @@ static unsigned g_bus_records;
 
 /* The prologue initializes P and SP explicitly: vrEmu6502New() leaves
  * flags/SP untouched (Reset only edits them), so a fixture that never
- * ran SEI/CLD/CLC/LDX/TXS is not reproducible across CPU instances. */
+ * ran SEI/CLV/CLC/LDX/TXS is not reproducible across CPU instances. */
 /* Body only; vr6502_fixture_load() prepends the P/SP prologue at $0300
  * and entry is $0306 (see vr6502_fixture.h). */
 static const uint8_t g_prog[] = {

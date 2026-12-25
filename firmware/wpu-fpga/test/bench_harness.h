@@ -20,10 +20,11 @@
 #include "vrEmu6502.h"
 
 /* The A2-1596 deterministic fixture prologue: vrEmu6502 never initializes
- * flags/SP, so every run sets I/D/C and SP=$FD itself before its body. */
+ * flags/SP, so every run sets I/C/V and SP=$FD itself before its body
+ * (65C02 Reset supplies I=1/D=0; CLV keeps pushed P reproducible). */
 static const uint8_t PROLOGUE[6] = {
     0x78,       /* SEI  */
-    0xD8,       /* CLD  */
+    0xB8,       /* CLV  */
     0x18,       /* CLC  */
     0xA2, 0xFD, /* LDX #$FD */
     0x9A        /* TXS  */

@@ -448,7 +448,7 @@ static void test_roundtrip_and_oracle(void)
 
     /* The first 12 opcode fetches must match the hand listing. */
     {
-        static const uint8_t want[12] = {0x78, 0xD8, 0x18, 0xA2, 0x9A, 0xA9,
+        static const uint8_t want[12] = {0x78, 0xB8, 0x18, 0xA2, 0x9A, 0xA9,
                                          0x8D, 0xA9, 0x8D, 0xA2, 0xBD, 0x9D};
         size_t j = 0, k;
         for (k = 0; k < g_ref_len && j < 12u; k++) {

@@ -2,14 +2,15 @@
  * vr6502_fixture.h — deterministic vrEmu6502 fixture bootstrap (A2-1596).
  *
  * vrEmu6502New()/vrEmu6502Reset() never initialize `flags` or `sp` (Reset
- * only edits them), so a program that does not set them sees malloc
- * garbage: pushed P/stack contents then differ between CPU instances and
- * captures are not reproducible. This broke the A2-1593 cross-run
- * `a2trace diff` determinism gate, where the IRQ frame's pushed P value
- * flipped carry between runs.
+ * only clears D and sets I/U/B on 65C02; C/Z/V/N and SP are left as malloc
+ * garbage), so a program that does not set them sees nondeterministic
+ * pushed P/stack contents and captures are not reproducible. This broke
+ * the A2-1593 cross-run `a2trace diff` determinism gate, where the IRQ
+ * frame's pushed P value flipped carry/V between runs.
  *
- * Every WPU 65C02 fixture must run this prologue (which sets I/D/C and
- * SP=$FD and leaves X known) before its own body:
+ * Every WPU 65C02 fixture must run this prologue (which sets I/C/V and
+ * SP=$FD, with LDX setting known Z/N, while 65C02 Reset supplies I=1/D=0)
+ * before its own body:
  *
  *   uint16_t start = vr6502_fixture_load(mem, 0x0300, body, sizeof body);
  *   cpu = vrEmu6502New(CPU_W65C02, read, write);
@@ -32,7 +33,7 @@
 
 static const uint8_t vr6502_fixture_prologue[VR6502_FIXTURE_PROLOGUE_LEN] = {
     0x78,       /* SEI          */
-    0xD8,       /* CLD          */
+    0xB8,       /* CLV          */
     0x18,       /* CLC          */
     0xA2, 0xFD, /* LDX #$FD     */
     0x9A        /* TXS          */
