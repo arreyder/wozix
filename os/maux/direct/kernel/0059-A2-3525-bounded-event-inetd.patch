@@ -10,7 +10,7 @@ Add NETOP_LISTEN_Q/ACCEPT_NOARM/ARM/DISARM/QUOTA to SYS_NET. A quota-aware liste
  src/kernel/ksockctl.s | 279 ++++++++++++++++++++++++++++++++++++++++++
  src/kernel/lseg2.s    |   2 +-
  src/test/playtest.s   |   1 +
- 5 files changed, 237 insertions(+), 1 deletion(-)
+ 5 files changed, 287 insertions(+), 1 deletion(-)
  create mode 100644 src/kernel/ksockctl.s
 
 diff --git a/Makefile b/Makefile
@@ -46,7 +46,7 @@ new file mode 100644
 index 0000000..68d656a
 --- /dev/null
 +++ b/src/kernel/ksockctl.s
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,279 @@
 +*---------------------------------------------------------------
 +* ksockctl.s -- A2-3525: quota-aware socket/listener syscalls.
 +*
