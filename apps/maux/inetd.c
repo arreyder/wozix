@@ -1173,8 +1173,13 @@ static int ev_loop(void)
                 s->fin_wait = ev_dec8(s->fin_wait, dt);
             /* A2-3525: peer-FIN quiet drain freezes while TX is queued
              * (progress restarts the quiet window); stop drains and
-             * child-EOF drains do not hold a stalled TX forever. */
-            if (s->state == EV_DRAIN && (s->shutting || !s->tx_len))
+             * child-EOF drains do not hold a stalled TX forever.  It also
+             * freezes while a live child has yet to take peer-FIN input:
+             * fin_wait bounds that. */
+            if (s->state == EV_DRAIN &&
+                (s->shutting ||
+                 (!s->tx_len &&
+                  !(s->peer_fin && s->rx_len && !s->child_eof))))
                 s->drain_wait = ev_dec8(s->drain_wait, dt);
             ev_inc16(&s->stage_ticks, dt, 65535u);
             ev_inc16(&s->idle_ticks, dt, INETD_IDLE_TIMEOUT_TICKS);

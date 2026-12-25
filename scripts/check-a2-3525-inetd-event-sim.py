@@ -30,6 +30,8 @@ with the W5100 model and exercises the card-extracted `/bin/inetd` binary:
   bulk        the same card binary relays 2000 lines (22,000 wire bytes) to a
               slow W5100 reader (100 ms ACKs); the response must be byte-exact
               and must stay open past the old 30-tick drain bound.
+  fin-late    a client pastes and sends FIN to a child that reads nothing for
+              2 s: every byte still reaches it.
   full-duplex a client pastes far more than the PTY M2S ring and the session RX
               queue hold, to a child that never reads stdin but writes 1400 B:
               the output must keep arriving and the session must outlive the
@@ -54,14 +56,18 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import a2_typist as T  # noqa: E402
 
+LATE_LINES = 12                     # 31 B each: stays queued behind the PTY
+
 CASES = ("concurrent", "relisten", "peer-fin", "reap", "quotas",
          "line-ends", "bulk", "full-duplex",
-         "fin-stuck")
+         "fin-stuck", "fin-late")
 CYCLES_PER_S = T.CYCLES_PER_S
 TD_INITIAL = b"\xff\xfb\x03\xff\xfb\x01"
 
 PROBE_C = r'''#include <maux.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
 
 static int put(const unsigned char *p, unsigned n)
 {
@@ -114,6 +120,37 @@ int main(void)
             usleep(100000ul);
         }
         return 0;
+    }
+#elif defined(WIREPROBE_LATE)
+    {
+        /* RELAY-02: say nothing and read nothing for 2 s (past the 30-tick
+         * drain quiet window, inside the 4 s input deadline), then take
+         * all of the client's input and record what arrived. */
+        unsigned char in[64], txt[24];
+        unsigned count = 0, sum = 0, i, k;
+        int fd, n;
+        signal(SIGTERM, SIG_IGN);
+        if (put((const unsigned char *)"$ ", 2u))
+            return 3;
+        sleep(2);
+        while (count < LATE_BYTES) {
+            n = (int)read(0, in, sizeof in);
+            if (n <= 0)
+                break;
+            for (i = 0; i < (unsigned)n; ++i)
+                sum += in[i];
+            count += (unsigned)n;
+        }
+        k = sizeof txt;
+        txt[--k] = '\n';
+        do { txt[--k] = (unsigned char)('0' + sum % 10u); sum /= 10u; } while (sum);
+        txt[--k] = ' ';
+        do { txt[--k] = (unsigned char)('0' + count % 10u); count /= 10u; } while (count);
+        fd = open("/root/late.out", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0)
+            return 4;
+        n = (int)write(fd, txt + k, sizeof txt - k);
+        return n == (int)(sizeof txt - k) ? 0 : 5;
     }
 #elif defined(WIREPROBE_DUPLEX)
     {
@@ -243,7 +280,8 @@ class Card:
         src = self.tmp / (name + ".c")
         src.write_text(PROBE_C)
         out = self.tmp / name
-        cmd = [str(self.root / "sdk/maux/bin/mos-maux-clang"), "-Os"]
+        cmd = [str(self.root / "sdk/maux/bin/mos-maux-clang"), "-Os",
+               "-DLATE_BYTES=%du" % (31 * LATE_LINES)]
         if define:
             cmd.append("-D" + define)
         cmd += ["-o", str(out), str(src)]
@@ -432,6 +470,10 @@ def case_quotas(card):
         "echo $? >/root/q4.rc",
         "inetd --reserve-sockets 65559 >/root/q5.out 2>&1", "echo $? >/root/q5.rc",
         "inetd --max-sessions 65536 >/root/q6.out 2>&1", "echo $? >/root/q6.rc",
+        "inetd --max-sessions 65537 >/root/q7.out 2>&1", "echo $? >/root/q7.rc",
+        "inetd --reserve-sockets 65536 >/root/q8.out 2>&1", "echo $? >/root/q8.rc",
+        "inetd --max-sessions 2 --reserve-sockets 65537 >/root/q9.out 2>&1",
+        "echo $? >/root/q9.rc",
         "inetd -f /root/bad65536.conf >/root/p1.out 2>&1", "echo $? >/root/p1.rc",
         "inetd -f /root/bad65559.conf >/root/p2.out 2>&1", "echo $? >/root/p2.rc",
         "inetd -f /root/bad99999.conf >/root/p3.out 2>&1", "echo $? >/root/p3.rc",
@@ -443,7 +485,7 @@ def case_quotas(card):
     log, saved = card.simrun(
         "quotas", c,
         ["--on", "a2e0$", "msh /etc/qt.msh\\r", "--until", "QTDONE"],
-        150_000_000)
+        220_000_000)
     checks = []
     data = {}
     for name, want in (
@@ -453,6 +495,9 @@ def case_quotas(card):
             ("q4", b"invalid --max-sessions/--reserve-sockets"),
             ("q5", b"invalid --reserve-sockets 65559"),
             ("q6", b"invalid --max-sessions 65536"),
+            ("q7", b"invalid --max-sessions 65537"),
+            ("q8", b"invalid --reserve-sockets 65536"),
+            ("q9", b"invalid --reserve-sockets 65537"),
             ("p1", b"bad port"), ("p2", b"bad port"), ("p3", b"bad port")):
         out = card.read(saved, "/root/%s.out" % name)
         rc = card.read(saved, "/root/%s.rc" % name)
@@ -642,6 +687,40 @@ def case_fin_stuck(card):
     return checks, {"http": http, "held_seconds": held}
 
 
+def case_fin_late(card):
+    c = card.copy("fin-late")
+    d = card.tmp / "fin-late"
+    d.mkdir(exist_ok=True)
+    cmdline = d / "noinetd"
+    cmdline.write_text("noinetd\n")
+    card.put(cmdline, "/boot/cmdline", disk=c)
+    conf = d / "late.conf"
+    conf.write_text("23 tcp /bin/a2wirelate\n")
+    card.put(conf, "/root/late.conf", disk=c)
+    body = (b"p" * 30 + b"\r") * LATE_LINES
+    helper = card.compile_probe("a2wirelate", "WIREPROBE_LATE")
+    card.put(helper, "/bin/a2wirelate", mode="755", disk=c, gid=2048)
+    keys = d / "late.keys"
+    keys.write_bytes(T.BURST + body + T.END_BURST + T.NOPROMPT + T.HANGUP)
+    log, saved = card.simrun(
+        "fin-late", c,
+        ["--on", "a2e0$",
+         "inetd --direct -f /root/late.conf >/root/inetd-late.log 2>&1 &\\r",
+         "--w5100-type", "23", str(keys), str(d / "late.res"), "0"],
+        150_000_000)
+    typ = T.parse_w5type(log)
+    got = plain(card.read(saved, "/root/late.out") or b"").decode("latin1").split()
+    # the telnet decoder hands the child LF for the client's CR
+    want = [str(len(body)), str(sum(body.replace(b"\r", b"\n")) & 0xFFFF)]
+    checks = [
+        ("the client pasted, then sent FIN",
+         bool(typ.get(0, {}).get("hung")) and typ[0]["bursts"] == 1),
+        ("a child silent for 2 s after the FIN still gets all of the input",
+         got == want),
+    ]
+    return checks, {"got": got, "want": want}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", required=True)
@@ -671,7 +750,8 @@ def main():
     fn = {"concurrent": case_concurrent, "relisten": case_relisten,
           "peer-fin": case_peer_fin, "reap": case_reap, "quotas": case_quotas,
           "line-ends": case_line_ends, "bulk": case_bulk,
-          "full-duplex": case_full_duplex, "fin-stuck": case_fin_stuck}
+          "full-duplex": case_full_duplex, "fin-stuck": case_fin_stuck,
+          "fin-late": case_fin_late}
     report, bad, err, total = {}, [], [], 0
     for name in cases:
         try:

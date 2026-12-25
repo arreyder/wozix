@@ -65,11 +65,14 @@ path-mutator invalidation (error returns included), the patch-0022
 unchanged.
 
 The A2-3525 build adds kernel patch 0059 (`ksockctl.s` in KSEG for the
-quota-aware socket control ops). Rebased onto trunk `fc2ef5e0`,
+quota-aware socket control ops). A2-3695 measured it rebased onto trunk
+`5290fc35` against that trunk (plain and `--tmpfs` direct builds, all PASS):
 `check-banked-kernel-abi.py` prints flat 1049 B free (floor 512), LSEG 124,
-LSEG2 249, KSEG 99 and `__init` 29; `check-rc1-doc-drift.py` passes with
-Bank-59 `$BBBF` plain and `$BB90` `--tmpfs`, matching the table below, and
-`check-b59-stack.py` prints worst soft-stack chain 671 B on the plain build.
+LSEG2 249 and `__init` 29 on all four builds; KSEG is 491 B free on trunk
+and 99 B with this patch; the bank 1 island is 2,272 B on trunk and 2,270 B
+here. `check-rc1-doc-drift.py` prints Bank-59 `$B3A6` plain and `$B392`
+`--tmpfs`, and `check-b59-stack.py` prints worst soft-stack chain 599 B
+plain and 597 B `--tmpfs` (limit 800 of 1024), the same as trunk.
 
 ## Main RAM
 
