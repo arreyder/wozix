@@ -64,9 +64,23 @@ uint32_t wpu_sw_crcposix_update(uint32_t crc, const uint8_t *buf, unsigned len)
     return crc;
 }
 
+void wpu_mmio_attach_predict(wpu_mmio_t *m, wpu_predict_t *pred)
+{
+    m->predict = pred;
+    m->predict_magic = WPU_PREDICT_MAGIC;
+}
+
 void wpu_mmio_reset(wpu_mmio_t *m)
 {
+    /* Only an attached (magic-tagged) predictor is touched: callers
+     * may reset a not-yet-initialized struct. Attachment survives. */
+    wpu_predict_t *pred = (m->predict_magic == WPU_PREDICT_MAGIC) ? m->predict : NULL;
     memset(m, 0, sizeof *m);
+    if (pred) {
+        m->predict = pred;
+        m->predict_magic = WPU_PREDICT_MAGIC;
+        wpu_predict_invalidate_all(pred, WPU_PRED_INV_RESET);
+    }
     m->regs[WPU_MMIO_REG_ID] = WPU_ID_VALUE;
     m->regs[WPU_MMIO_REG_STATUS] = WPU_STATUS_READY;
     m->crc16 = 0xFFFF;

@@ -220,10 +220,9 @@ tap-gate: build/test_passive_tap build/test_passive_tap_asan
 # inferred). The parser selftest runs in `make test` and needs no yosys.
 synth-gate:
 	mkdir -p build/synth
-	@if [ -n "$(YOSYS)" ]; then \
-	  $(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v; hierarchy -top a2fpga_tap_mmio; synth_gowin -family gw2a -json build/synth/synth-gate.json; stat" > build/synth/synth-gate.log 2>&1 && \
-	  python3 -I -B $(SYNTH_GATE) build/synth/synth-gate.log; \
-	else echo "synth-gate: yosys not installed -- skipped (parser selftest still runs in make test)"; fi
+	@test -n "$(YOSYS)" || { echo "synth-gate: yosys not installed (required)" >&2; exit 2; }
+	$(YOSYS) -p "read_verilog rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v; hierarchy -top a2fpga_tap_mmio; synth_gowin -family gw2a -json build/synth/synth-gate.json; stat" > build/synth/synth-gate.log 2>&1
+	python3 -I -B $(SYNTH_GATE) build/synth/synth-gate.log
 
 # A2-1886/A2-1891 P&R/timing gate: synthesize rtl/tap_pnr_top.v, then
 # place-and-route it for the production GW2AR-18 across $(PAR_SEEDS) seeds
@@ -332,52 +331,39 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	  cmp "$$f" "build/proactive-vectors/asan/$$(basename $$f)"; done
 	./build/gen_proactive_vectors --heldout build/proactive-vectors/heldout
 	./build/test_proactive_trace_parity
-	@if command -v iverilog >/dev/null 2>&1; then \
-	  iverilog -g2005 -DA2FPGA_SIM -o build/proactive.vvp $(PRO_RTL) $(PRO_TB) && \
-	  vvp build/proactive.vvp > build/proactive-rtl.log 2>&1 && \
-	  grep -q "proactive-rtl: PASS" build/proactive-rtl.log && \
-	  tail -2 build/proactive-rtl.log; \
-	else echo "rtl-check: iverilog not installed -- proactive RTL cosim SKIPPED (golden vectors + --check still ran)"; fi
-	@if command -v iverilog >/dev/null 2>&1; then \
-	  iverilog -g2005 -DA2FPGA_SIM -o build/proactive-seq.vvp $(PRO_RTL) \
-	    rtl/tb_a2fpga_proactive_seq.v && \
-	  vvp build/proactive-seq.vvp > build/proactive-seq-rtl.log 2>&1 && \
-	  grep -q "proactive-seq-rtl: PASS" build/proactive-seq-rtl.log && \
-	  tail -2 build/proactive-seq-rtl.log; \
-	else echo "rtl-check: iverilog not installed -- proactive seq contract TB SKIPPED"; fi
-	@if command -v iverilog >/dev/null 2>&1; then \
-	  iverilog -g2005 -o build/proactive-tput.vvp $(PRO_RTL) \
-	    rtl/tb_a2fpga_proactive_tput.v && \
-	  vvp build/proactive-tput.vvp > build/proactive-tput.log 2>&1 && \
-	  grep -q "proactive-tput: PASS" build/proactive-tput.log && \
-	  grep -E "tput: req=" build/proactive-tput.log; \
-	else echo "rtl-check: iverilog not installed -- held-out throughput check SKIPPED"; fi
+	@command -v iverilog >/dev/null 2>&1 || { echo "rtl-check: iverilog not installed (required)" >&2; exit 2; }
+	@command -v yosys >/dev/null 2>&1 || { echo "rtl-check: yosys not installed (required)" >&2; exit 2; }
+	iverilog -g2005 -DA2FPGA_SIM -o build/proactive.vvp $(PRO_RTL) $(PRO_TB)
+	vvp build/proactive.vvp > build/proactive-rtl.log 2>&1
+	grep -q "proactive-rtl: PASS" build/proactive-rtl.log
+	tail -2 build/proactive-rtl.log
+	iverilog -g2005 -DA2FPGA_SIM -o build/proactive-seq.vvp $(PRO_RTL) \
+	  rtl/tb_a2fpga_proactive_seq.v
+	vvp build/proactive-seq.vvp > build/proactive-seq-rtl.log 2>&1
+	grep -q "proactive-seq-rtl: PASS" build/proactive-seq-rtl.log
+	tail -2 build/proactive-seq-rtl.log
+	iverilog -g2005 -o build/proactive-tput.vvp $(PRO_RTL) \
+	  rtl/tb_a2fpga_proactive_tput.v
+	vvp build/proactive-tput.vvp > build/proactive-tput.log 2>&1
+	grep -q "proactive-tput: PASS" build/proactive-tput.log
+	grep -E "tput: req=" build/proactive-tput.log
 	@if command -v verilator >/dev/null 2>&1; then \
 	  verilator --lint-only -Wall $(PRO_RTL) && echo "rtl-check: verilator lint OK ($(PRO_RTL))"; \
-	else echo "rtl-check: verilator not installed -- RTL lint SKIPPED"; fi
-	@if command -v yosys >/dev/null 2>&1; then \
-	  yosys -p "read_verilog $(PRO_RTL); synth -top a2fpga_proactive; stat" > build/proactive-synth.log 2>&1 && \
-	  tail -4 build/proactive-synth.log; \
-	else echo "rtl-check: yosys not installed -- SYNTHESIS SKIPPED (no synthesis area claimed)"; fi
-	@if command -v iverilog >/dev/null 2>&1; then \
-	  iverilog -g2001 -o build/rtl-vectors/tb.vvp rtl/a2fpga_regs.v rtl/tb_a2fpga_regs.v && \
-	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-regs.log 'tb_a2fpga_regs: PASS' -- vvp build/rtl-vectors/tb.vvp && \
-	  iverilog -g2001 -o build/rtl-vectors/tb_tap.vvp rtl/a2fpga_passive_tap.v rtl/tb_a2fpga_passive_tap.v && \
-	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-tap.log 'tb_a2fpga_passive_tap: PASS' -- vvp build/rtl-vectors/tb_tap.vvp && \
-	  iverilog -g2001 -o build/rtl-vectors/tb_mmio.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
-	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt && \
-	  iverilog -g2001 -DE2E_RING_AW6 -o build/rtl-vectors/tb_mmio_e2e.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
-	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-e2e-io.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-io1.txt && \
-	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-e2e-slot.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-slot1.txt && \
-	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21891.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=$(PARITY_VEC) && \
-	  iverilog -g2001 -DE2E_RING_AW3 -o build/rtl-vectors/tb_mmio_ovf.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v && \
-	  sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21896-ovf.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_ovf.vvp +VECTORS=$(PARITY_OVF_VEC); \
-	elif command -v verilator >/dev/null 2>&1; then \
-	  verilator --lint-only -Wall rtl/a2fpga_regs.v rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v && \
-	  echo "rtl-check: verilator lint OK (install iverilog for the testbench)"; \
-	else \
-	  echo "rtl-check: iverilog/verilator not installed -- vectors validated against the C models only"; \
-	fi
+	else echo "rtl-check: optional verilator lint not run (verilator absent)"; fi
+	yosys -p "read_verilog $(PRO_RTL); synth -top a2fpga_proactive; stat" > build/proactive-synth.log 2>&1
+	tail -4 build/proactive-synth.log
+	iverilog -g2001 -o build/rtl-vectors/tb.vvp rtl/a2fpga_regs.v rtl/tb_a2fpga_regs.v
+	sh test/run_rtl_tb.sh build/rtl-vectors/tb-regs.log 'tb_a2fpga_regs: PASS' -- vvp build/rtl-vectors/tb.vvp
+	iverilog -g2001 -o build/rtl-vectors/tb_tap.vvp rtl/a2fpga_passive_tap.v rtl/tb_a2fpga_passive_tap.v
+	sh test/run_rtl_tb.sh build/rtl-vectors/tb-tap.log 'tb_a2fpga_passive_tap: PASS' -- vvp build/rtl-vectors/tb_tap.vvp
+	iverilog -g2001 -o build/rtl-vectors/tb_mmio.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v
+	sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio.vvp +VECTORS=build/rtl-vectors/mmio1.txt
+	iverilog -g2001 -DE2E_RING_AW6 -o build/rtl-vectors/tb_mmio_e2e.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v
+	sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-e2e-io.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-io1.txt
+	sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-e2e-slot.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=build/rtl-vectors/e2e-slot1.txt
+	sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21891.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_e2e.vvp +VECTORS=$(PARITY_VEC)
+	iverilog -g2001 -DE2E_RING_AW3 -o build/rtl-vectors/tb_mmio_ovf.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/tb_a2fpga_tap_mmio.v
+	sh test/run_rtl_tb.sh build/rtl-vectors/tb-mmio-a21896-ovf.log 'tb_a2fpga_tap_mmio: PASS' -- vvp build/rtl-vectors/tb_mmio_ovf.vvp +VECTORS=$(PARITY_OVF_VEC)
 	@if command -v iverilog >/dev/null 2>&1; then \
 	  iverilog -g2005 -o build/coproc.vvp rtl/a2fpga_passive_tap.v rtl/a2fpga_tap_mmio.v rtl/a2fpga_proactive.v rtl/a2fpga_coproc_top.v rtl/tb_a2fpga_coproc_top.v && \
 	  vvp build/coproc.vvp | tee build/coproc-rtl.log | grep -q "coproc-top: PASS" && \

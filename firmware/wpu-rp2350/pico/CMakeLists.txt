@@ -107,6 +107,7 @@ target_compile_definitions(wpu-rp2350-firmware PRIVATE
 if (WPU_GH20_PREDICT)
     set(WPU_GH20_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_mmio.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_predict.c
         ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_firmware.c
         ${CMAKE_CURRENT_SOURCE_DIR}/../wpu_gh20_predict.c
         ${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/wpu-predictor/wpu_predictor.c)
@@ -188,6 +189,7 @@ add_executable(${WPU_SLOT1_EXE}
     main_a2pico2_slot1.c
     ../wpu_mmio.c
     ../src/wpu_a2pico2_slot1_fast.c
+    ../wpu_predict.c
     # A2-3603 SAFE-01: bus-safe startup gate consulted before arming.
     ../src/wpu_gpio_safe.c
     ${WPU_COMMON_SOURCES}

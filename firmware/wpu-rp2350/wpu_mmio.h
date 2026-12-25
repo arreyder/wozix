@@ -45,6 +45,7 @@
 #define WPU_MMIO_H
 
 #include <stdint.h>
+#include "wpu_predict.h"
 
 #define WPU_MMIO_REG_ID      0x0
 #define WPU_MMIO_REG_STATUS  0x1
@@ -74,8 +75,13 @@ typedef struct {
     uint32_t crcposix;
     uint8_t  last_op;
     uint8_t  crc_engine;   /* 16 or 32: engine CRC-FINAL reports */
+    wpu_predict_t *predict; /* A2-1657, set ONLY via wpu_mmio_attach_predict */
+    uint32_t predict_magic; /* attach tag: reset must not deref an
+                               uninitialized struct's predict field */
 } wpu_mmio_t;
 
+#define WPU_PREDICT_MAGIC 0x50524544u /* 'PRED' */
+void    wpu_mmio_attach_predict(wpu_mmio_t *m, wpu_predict_t *pred);
 void    wpu_mmio_reset(wpu_mmio_t *m);
 void    wpu_mmio_write(wpu_mmio_t *m, unsigned reg, uint8_t val);
 uint8_t wpu_mmio_read(const wpu_mmio_t *m, unsigned reg);

@@ -127,11 +127,11 @@ CROSS_CFLAGS = -mcpu=cortex-m33 -mthumb -Os -std=c11 -Wall -Wextra -Werror \
                -fstack-usage \
                -I$(INCDIR) -I$(FPGA_DIR)/include -I$(RT_DIR)/include
 CROSS_FIRMWARE_SRCS = $(SRCS) $(NET_SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
-                      wpu_firmware.c $(FPGA_SRC) $(RT_DIR)/src/wpu_verify.c \
+                      wpu_predict.c wpu_firmware.c $(FPGA_SRC) $(RT_DIR)/src/wpu_verify.c \
                       $(RT_DIR)/src/wpu_vm.c $(RT_DIR)/src/wpu_rp2350_bridge.c
 
 # A2-1824: shared $C0nX profile decoder test (includes both maps + SDK).
-PROF_SRC = wpu_mmio.c test/test_wpu_profile.c
+PROF_SRC = wpu_mmio.c wpu_predict.c test/test_wpu_profile.c
 PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
 .PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-slot1-armed pico-check crosscheck cdc-sim clean
@@ -207,7 +207,7 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    -o $(BUILD)/test_wpu_gpio_safe_plain
 	$(BUILD)/test_wpu_gpio_safe_plain
 	@echo "== spare A2Pico2 Slot 1 qualification tests (plain) =="
-	$(CC) $(CFLAGS) $(SPARE_CFLAGS) $(SRCS) wpu_mmio.c $(SPARE_SRC) \
+	$(CC) $(CFLAGS) $(SPARE_CFLAGS) $(SRCS) wpu_mmio.c wpu_predict.c $(SPARE_SRC) \
 	    -o $(BUILD)/test_wpu_spare_a2pico2_slot1_plain
 	$(BUILD)/test_wpu_spare_a2pico2_slot1_plain
 	@echo "== standard A2Pico2 Slot-1 tests (plain) =="
@@ -273,7 +273,7 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_gpio_safe_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-	        $(SPARE_CFLAGS) $(SRCS) wpu_mmio.c $(SPARE_SRC) \
+	        $(SPARE_CFLAGS) $(SRCS) wpu_mmio.c wpu_predict.c $(SPARE_SRC) \
 	        -o $(BUILD)/test_wpu_spare_a2pico2_slot1_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_spare_a2pico2_slot1_san && \
