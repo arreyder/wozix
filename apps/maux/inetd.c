@@ -537,23 +537,37 @@ static int ev_child_read(struct ev_session *s)
             if (ev_tx_append(s, ev_cbuf, (unsigned)n) < 0)
                 return -1;
         } else {
-            unsigned m = pr_to_wire(&s->pr, ev_cbuf, (unsigned)n, ev_abuf);
-            unsigned i;
-            for (i = 0; i < m; ++i) {
-                unsigned char c = ev_abuf[i], esc[2];
-                unsigned el = 1;
-                esc[0] = c;
-                if (c == '\n') {
-                    esc[0] = '\r';
-                    esc[1] = '\n';
-                    el = 2;
-                } else if (c == TD_IAC) {
-                    esc[1] = TD_IAC;
-                    el = 2;
-                }
-                if (ev_tx_append(s, esc, el) < 0)
-                    return -1;
+            /* A2-3710: untext and telnet-escape straight into the TX
+             * buffer in one pass.  pr_to_wire() masks to 7 bits, so
+             * TD_IAC cannot occur in child output; every line end is the
+             * two-byte CR LF expansion.  chunk <= free_tx/2 bounds the
+             * worst-case expansion, and the queued tail is compacted
+             * once here when its offset would push the append past the
+             * buffer end (A2-3623 kept the per-chunk reads). */
+            unsigned i, off = s->tx_off, len = s->tx_len;
+            unsigned char *dst;
+            if (off && off + len + 2u * chunk > INETD_TX_CAP) {
+                for (i = 0; i < len; ++i)
+                    s->tx[i] = s->tx[off + i];
+                off = 0;
             }
+            dst = s->tx + off + len;
+            for (i = 0; i < (unsigned)n; ++i) {
+                unsigned char c = (unsigned char)(ev_cbuf[i] & 0x7F);
+                if (c == '\n' && s->pr.out_cr) {
+                    s->pr.out_cr = 0;
+                    continue;
+                }
+                s->pr.out_cr = (unsigned char)(c == '\r' || c == '\n');
+                if (c == '\r' || c == '\n') {
+                    *dst++ = '\r';
+                    *dst++ = '\n';
+                } else if (c) {
+                    *dst++ = c;
+                }
+            }
+            s->tx_off = off;
+            s->tx_len = (unsigned)(dst - (s->tx + off));
         }
         total = 1;
     }
