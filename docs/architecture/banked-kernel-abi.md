@@ -182,16 +182,22 @@ back to main. The bank saves $00–1F at $BCB0, uses the linker mailbox
 at $BCD0 and a downward software stack gated to 800 B at $BCE0–BFFF
 (top $C000; the fixed page occupies the 224 B below the gate floor). The caller's
 mailbox is main $BF10. Account separately for copy scratch $F7–FC.
-The linked Bank-59 image ends at `$B18A` in the merged `--tmpfs` build
-(2854 B below the fixed page `$BCB0`) and at `$B19E` in the plain build
-(2834 B below; A2-3699 reclaimed 520 B on both variants by compiling out
+The linked Bank-59 image ends at `$AE87` in the merged `--tmpfs` build
+(3625 B below the fixed page `$BCB0`) and at `$AE9B` in the plain build
+(3605 B below; A2-3699 reclaimed 520 B on both variants by compiling out
 the host-only cache counters, specializing the 2-slot LRU (patch 0023),
 looping `mnt_attach`'s superblock copy and sharing/looping
 `mx_zone_slot_dbl` helpers in `b59asm.s`, and pinning the pdos aliases
 relative to `pd` in `b59.ld`; the `.bss` pad was trimmed 19 B so
 `pd.fs.cache` keeps its pre-reclaim page offset (`pd` low byte `$F5`
-plain / `$E1` `--tmpfs`), and the 8-phase `ls`/`ls -l` cycle check shows
--1.5% to -2.1% with identical output and SmartPort counts;
+plain / `$E1` `--tmpfs`). A2-3727 reclaimed another 771 B on both
+variants by scanning `mx_lookup` components in place, narrowing the
+writer split/write-span types (patch 0024), and sharing the bank's
+`mx_zero`/`mx_copy` helpers for dirent and zero-extend buffers, with the
+`.bss` pad trimmed 11 B so `pd.fs.cache` keeps the same page offsets
+(2 B plain / 38 B tmpfs); the 8-phase `ls`/`ls -l` cycle check is faster
+in all four cases vs A2-3699 (-0.10% to -0.18%) with identical output
+and SmartPort counts;
 A2-3676 moved the fixed ABI page from `$BBD0-$BBFF` to `$BCB0-$BCDF`
 inside the 224 B below the 800 B gate floor (+224 B), changing only the
 absolute fixed-page address operands (no instruction-size or BSS-layout

@@ -1422,20 +1422,19 @@ pd_div86400:
 .Ldbl_off:  .zero 2
 .Ldbl_sub:  .zero 4
 .Ldbl_mut:  .zero 1
-        ; A2-3638/A2-3649/A2-3660/A2-3699: keep pd.fs.cache on its original
-        ; page offset.  The cached-zone buffers inside pd.fs.cache are copied
-        ; by the kernel bulk-copy LDA abs,X loops, whose page-cross cycle
-        ; count depends on their low byte.  A2-3699 shrinks .text by 494 B
-        ; and adds 1 B here (.Ldbl_mut), so the old 32/68 B pad is reduced by
-        ; 19 B to put pd back on its pre-reclaim low byte ($F5 plain / $E1
-        ; tmpfs) and keep every cache buffer page offset unchanged; the pad
-        ; shrink also frees 19 more bytes.  The build passes
-        ; -Wa,-defsym,A2_TMPFS=1 for the merged tmpfs bank; test-b59-asm.sh
-        ; takes the plain branch.
+        ; A2-3638/A2-3649/A2-3660/A2-3699/A2-3727: keep pd.fs.cache on its
+        ; original page offset.  The cached-zone buffers inside pd.fs.cache
+        ; are copied by the kernel bulk-copy LDA abs,X loops, whose page-cross
+        ; cycle count depends on their low byte.  A2-3727 shrinks .text by
+        ; 757 B, so the A2-3699 13/49 B pad is reduced by 11 B to put pd back
+        ; on its pre-reclaim low byte ($F5 plain / $E1 tmpfs) and keep every
+        ; cache buffer page offset unchanged; the pad shrink also frees 11
+        ; more bytes.  The build passes -Wa,-defsym,A2_TMPFS=1 for the merged
+        ; tmpfs bank; test-b59-asm.sh takes the plain branch.
         .ifdef  A2_TMPFS
-        .zero   49
+        .zero   38
         .else
-        .zero   13
+        .zero   2
         .endif
 
         .section .text.b59asm_dbl,"ax",@progbits
