@@ -224,6 +224,12 @@ stage_boot() {
     # A2-1820: directories under the tmpfs /tmp (mkdir, mktemp -d, rmdir)
     timeout 1000 python3 -I -B scripts/check-tmp-mkdir-sim.py "$W/sim" \
         "$W/sp.bin" "$W/tmpdir" "$W/ws.hdv"
+    # A2-3678 (PR #66 EVID-01): shipped rmdir/rm + SDK typed deletion on
+    # the direct kernel -- wrong-type survival both ways, missing and
+    # non-empty operands, rmdir -p traversal, controlled concurrent
+    # replacement (dir<->file) with a raw-DESTROY negative control.
+    timeout 1200 python3 -I -B scripts/check-a2-3678-xunlink-sim.py "$W/sim" \
+        "$W/sp.bin" "$W/xunlink" "$W/ws.hdv"
     # A2-1832 (GitHub #14): sha256sum digests + WOZIX_OFFLOAD_TRACE provenance
     timeout 1900 python3 -I -B scripts/check-sha256-trace-sim.py "$W/sim" \
         "$W/sp.bin" "$W/shatrace" "$W/ws.hdv"

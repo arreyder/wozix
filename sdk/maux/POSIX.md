@@ -103,8 +103,10 @@ session rendezvous moved from `/var/run/a2mux/<name>` to a
 kernel checks the operand's type in the same syscall body as the DESTROY,
 so rmdir refuses a regular file with ENOTDIR and unlink refuses a directory
 with EISDIR, atomically (no userland stat race). rmdir maps ProDOS's refusal
-to destroy a non-empty directory to ENOTEMPTY. On a stock kernel without
-`SYS_XUNLINK` (including direct images, where the syscall is stubbed) both
+to destroy a non-empty directory to ENOTEMPTY. Direct images run the typed
+body flat (direct kernel patch 0059, A2-3678), so direct-boot deletion is
+atomic too. On a stock kernel without
+`SYS_XUNLINK` (or play before cutover) both
 degrade to a GET_FILE_INFO type guard + bare DESTROY (the check `stat()`
 makes first, written inline because `stat.o` busts `msh`'s $BE00 payload):
 the guard still refuses the wrong type (ENOTDIR/EISDIR) and a path whose

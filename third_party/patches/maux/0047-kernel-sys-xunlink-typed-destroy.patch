@@ -1,45 +1,35 @@
-From b3c7486b41673b0708cbaeaf1383f3d377183efd Mon Sep 17 00:00:00 2001
+From 85f5fbf28cbb410c6c4d07a2196483b468cf05c2 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Wed, 23 Dec 2026 18:59:47 -0600
 Subject: [PATCH] kernel: SYS_XUNLINK (37), atomic type-constrained DESTROY
  (apple2-lab local)
 
 One syscall body GET_FILE_INFOs then DESTROYs: mode FILE refuses
-a directory (ERR_ISDIR $EC), mode DIR refuses a non-directory
-(ERR_NOTDIR $ED). No process switch can intervene between the
+a directory (ERR_ISDIR $ED), mode DIR refuses a non-directory
+(ERR_NOTDIR $EC). No process switch can intervene between the
 check and the destroy, closing the userland stat+DESTROY race.
 Legacy SYS_UNLINK is unchanged. rmdir(1) moves to the typed
-call with a bare-DESTROY fallback on ERR_NOSYS.
+call; its legacy fallback is DIRCHK-gated (below).
 
-Rebased onto the 0045 stack (A2-3535): patch renumbered 0015 ->
-0046 (0015 is pipe-atomic-128 on this stack) and the syscall
-renumbered 31 -> 37 (31-35 are merged CUTOVER/VSETATTR/
-VRENAME/VSTATFS/VLINK; direct images own 36 for SYS_CRED, so
-play images carry an ERR_NOSYS stub at 36). Body lives in CSEG
-behind a flat K_CUTDONE guard trampoline (32/33 shape, A2-747):
-the flat window has 1 B free on this stack. Pre-cutover the
-guard posts ERR_NOSYS and the SDK degrades to bare DESTROY.
-
-Fix (A2-3527 guest REJECT): the DESTROY arm resets PRC_PARM+0
-to param_count=1; forwarding the mode byte (2 for DIR) failed
-every directory removal in the guest.
-
-Sizes at authoring: CSEG 768 -> 875 B; flat +15 B (guard
-trampoline, stub+dispatch pairs); rmdir.bin 1990 -> 2046 B.
-Direct kernel patch 0006 refreshed in the same PR for the
-shared kdisp/sc.proc contexts.
+A2-3678 (PR #66 KERN-01/USER-01 rework): the direct image now
+runs this body FLAT (direct kernel patch 0059) instead of
+refusing at the CSEG guard, so direct-boot deletion is atomic
+too. rmdir's ERR_NOSYS fallback re-checks the current operand
+with a strict GET_FILE_INFO (DIRCHK) before every bare DESTROY
+-- leaf and each -p parent -- and propagates lookup failures;
+a failed GFI or a swapped-in regular file is never destroyed.
 ---
- docs/KLEDGER-TABLE.md   | 65 ++++++++++++++++++++++-------------------
- inc/errno.krn.equ       |  7 +++++
- inc/kdisp.equ           |  5 +++-
- inc/sc.proc.equ         | 18 ++++++++++++
- src/bin/rmdir.s         | 60 ++++++++++++++++++++++++++++++-------
- src/kernel/cutseg.s     | 65 +++++++++++++++++++++++++++++++++++++++++
- src/kernel/kdisp.s      |  8 +++++
- src/kernel/procdev.s    | 48 +++++++++++++++++++-----------
- src/kernel/sched2.s     | 10 +++----
- src/test/sched.common.s | 15 ++++++++++
- 10 files changed, 237 insertions(+), 64 deletions(-)
+ docs/KLEDGER-TABLE.md   |  65 +++++++++++++-----------
+ inc/errno.krn.equ       |   7 +++
+ inc/kdisp.equ           |   5 +-
+ inc/sc.proc.equ         |  18 +++++++
+ src/bin/rmdir.s         | 109 +++++++++++++++++++++++++++++++++++-----
+ src/kernel/cutseg.s     |  65 ++++++++++++++++++++++++
+ src/kernel/kdisp.s      |   8 +++
+ src/kernel/procdev.s    |  48 +++++++++++-------
+ src/kernel/sched2.s     |  10 ++--
+ src/test/sched.common.s |  15 ++++++
+ 10 files changed, 284 insertions(+), 66 deletions(-)
 
 diff --git a/docs/KLEDGER-TABLE.md b/docs/KLEDGER-TABLE.md
 index 1380d81..f194acf 100644
@@ -298,10 +288,10 @@ index b66d4b9..139adda 100644
  MLK_OLD     equ   1
  MLK_NEW     equ   3
 diff --git a/src/bin/rmdir.s b/src/bin/rmdir.s
-index e595bd2..58da850 100644
+index e595bd2..3449cd3 100644
 --- a/src/bin/rmdir.s
 +++ b/src/bin/rmdir.s
-@@ -18,8 +18,14 @@
+@@ -18,8 +18,21 @@
  * stats the operand first and refuses a non-directory with
  * "rmdir: <name>: Not a directory" (POSIX ENOTDIR), leaving the
  * file/link intact. A failed GFI falls through to DESTROY so a
@@ -312,13 +302,20 @@ index e595bd2..58da850 100644
 +* SYS_XUNLINK mode DIR (SC_XUNLINK), whose GET_FILE_INFO +
 +* DESTROY run in one syscall body -- atomic against a
 +* concurrent type swap, which the userland TYPECHK cannot
-+* promise. TYPECHK stays for the A2-3472 diagnostic, and a
-+* pre-cutover ERR_NOSYS from the CSEG guard falls back to the
-+* bare SC_UNLINK DESTROY here (the SDK typed_destroy shape).
++* promise. TYPECHK stays for the A2-3472 diagnostic. A legacy
++* kernel without SYS_XUNLINK (ERR_NOSYS) falls back to bare
++* SC_UNLINK DESTROY ONLY through DIRCHK below: a fresh, strict
++* GET_FILE_INFO on the CURRENT operand (leaf or -p parent) must
++* succeed and report a directory first -- a failed lookup or a
++* non-directory refuses the destroy, so a file swapped in after
++* TYPECHK (or a lookup that never succeeded) is never deleted
++* by the fallback. The fallback still has the stat/destroy
++* window on legacy kernels; the typed syscall (direct flat
++* body, or post-cutover CSEG_XU) is what closes it.
  *
  * -p (POSIX/BSD): after removing the leaf, also remove each
  * pathname component from the right, in turn, as long as each
-@@ -30,7 +36,7 @@
+@@ -30,7 +43,7 @@
  * reported failure, not a silent stop. RMDIRP below does the
  * walk; see its own header for the boundary rule.
  *
@@ -327,7 +324,7 @@ index e595bd2..58da850 100644
  *---------------------------------------------------------------
              lst   off
              xc
-@@ -94,7 +100,19 @@ START       jsr   INITPARMS
+@@ -94,7 +107,22 @@ START       jsr   INITPARMS
              beq   :plain
              jsr   RMDIRP
              bra   :chkrm
@@ -342,13 +339,16 @@ index e595bd2..58da850 100644
 +            beq   :plainfb       ;bare DESTROY as before
 +            sec                  ;cmp clobbered carry: fail
 +            bra   :chkrm
-+:plainfb    lda   #PCNT_DESTROY
++:plainfb    jsr   DIRCHK               ;legacy fallback gate:
++            bcs   :chkrm               ;lookup failed / not a
++                                       ;directory: NEVER destroy
++            lda   #PCNT_DESTROY
 +            sta   DPARM
 +            lda   #<DPARM
              ldx   #>DPARM
              jsr   SC_UNLINK
  :chkrm      bcc   :nextarg
-@@ -120,6 +138,12 @@ START       jsr   INITPARMS
+@@ -120,6 +148,12 @@ START       jsr   INITPARMS
              lda   ERRFLAG
              jsr   EXIT
  
@@ -361,7 +361,58 @@ index e595bd2..58da850 100644
  USAGE       asc   "usage: rmdir [-p] DIR..."
              dfb   $8D,$00
  ERRMSG      asc   "rmdir: cannot remove "
-@@ -192,17 +216,18 @@ INITPARMS   lda   #PCOUNT_GFI
+@@ -137,8 +171,11 @@ NOTDIRSUF   asc   ": Not a directory"
+ * storage_type is not a directory ($0D subdir / $0F volume) is
+ * refused on stderr as ENOTDIR, sets ERRFLAG and returns carry
+ * set so the caller skips the operand. A failed GFI (missing
+-* path etc.) returns carry clear and DESTROY reports it exactly
+-* as before. OUT: carry SET = refused non-directory.
++* path etc.) returns carry clear so the TYPED call reports it
++* exactly as before (kernel GFI error, or DIRCHK's strict
++* re-check on the legacy fallback) -- a failed GFI here never
++* reaches a bare DESTROY unguarded. OUT: carry SET = refused
++* non-directory.
+ * CLOBBERS: A, X, Y.
+ *---------------------------------------------------------------
+ TYPECHK     lda   #<GFIPARM
+@@ -179,6 +216,36 @@ TYPECHK     lda   #<GFIPARM
+ :ok         clc
+             rts
+ 
++*---------------------------------------------------------------
++* DIRCHK -- strict directory gate for the legacy-kernel bare
++* DESTROY fallback (ERR_NOSYS from SYS_XUNLINK). Re-GFIs the
++* pathname CURRENTLY in PATHBUF (the leaf, or the -p parent
++* component just truncated into place) at fallback time:
++* carry CLEAR only on a successful GFI reporting a directory
++* (storage $0D, or $0F volume). A failed lookup (missing path,
++* transient error) or a non-directory returns carry SET --
++* the caller must not DESTROY. This is the fail-closed half
++* TYPECHK deliberately is not: TYPECHK's failed GFI proceeds
++* to the typed call for its diagnostic, but no bare DESTROY
++* may follow a failed lookup. Silent (no message, no
++* ERRFLAG): the caller's cannot-remove report covers it.
++* CLOBBERS: A, X, Y.
++*---------------------------------------------------------------
++DIRCHK      lda   #<GFIPARM
++            ldx   #>GFIPARM
++            jsr   SC_GFI
++            bcs   :fail                ;lookup failed: refuse
++            lda   GFIPARM_STYP
++            cmp   #STYP_DIR
++            beq   :ok
++            cmp   #$0F                 ;volume directory
++            beq   :ok
++            lda   #$EC                 ;ERR_NOTDIR
++:fail       sec
++            rts
++:ok         clc
++            rts
++
+ *---------------------------------------------------------------
+ * INITPARMS -- store GFIPARM's constants (the kernel writes its
+ * result fields back, so it cannot be emitted data -- rm.s's
+@@ -192,17 +259,18 @@ INITPARMS   lda   #PCOUNT_GFI
              sta   GFIPARM_PATH+1
              rts
  
@@ -381,12 +432,12 @@ index e595bd2..58da850 100644
  * RMDIRP -- rmdir -p for the operand whose MLI pathname is
  * already in PATHBUF (MKPATH already ran). Removes the leaf via
 -* DPARM/SC_UNLINK, then each parent pathname component in turn,
-+* DPARM/SC_XUNLINK (bare SC_UNLINK on NOSYS), then each parent
++* DPARM/SC_XUNLINK (DIRCHK-gated bare SC_UNLINK on NOSYS), then each parent
 +* pathname component in turn,
  * stopping at the first failure -- a non-empty parent, same as a
  * plain rmdir on it -- or at the volume boundary, whichever
  * comes first. OUT: carry CLEAR = every attempted component was
-@@ -241,10 +266,23 @@ RMDIRP      lda   PATHBUF+1
+@@ -241,10 +309,25 @@ RMDIRP      lda   PATHBUF+1
              bra   :try
  :novol      stz   RP_MIN
  
@@ -401,7 +452,9 @@ index e595bd2..58da850 100644
 +            beq   :fb
 +            sec                  ;SC_XUNLINK error carry (cmp
 +            bra   :fail          ;cleared it; $4E/$46 must fail)
-+:fb         lda   #PCNT_DESTROY
++:fb         jsr   DIRCHK               ;per-parent gate (same
++            bcs   :fail                ;rule as :plainfb)
++            lda   #PCNT_DESTROY
 +            sta   DPARM
 +            lda   #<DPARM
              ldx   #>DPARM

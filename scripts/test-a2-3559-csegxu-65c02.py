@@ -12,7 +12,7 @@ MERLIN = ROOT/'toolchains/.install/maux-tools/bin/merlin32'
 def extract(path, start, end):
     lines = path.read_text().splitlines()
     i = next(i for i,l in enumerate(lines) if l.startswith(start))
-    j = next(i for i,l in enumerate(lines) if l.startswith(end))
+    j = next(i for i,l in enumerate(lines[i:], i) if l.startswith(end))
     return '\n'.join(lines[i:j+1])
 def main():
     cut = PATCHED/'src/kernel/cutseg.s'; rmd = PATCHED/'src/bin/rmdir.s'
@@ -22,6 +22,11 @@ def main():
     rp_lines = rp.splitlines()
     assert rp_lines[-1].strip().startswith(':fail')
     rp += '\n            rts\n'
+    # A2-3678 USER-01: the legacy fallback is DIRCHK-gated; extract
+    # the real body too (its :fail/:ok locals scope under DIRCHK).
+    dc = extract(rmd, 'DIRCHK', ':ok')
+    assert dc.splitlines()[-1].strip().startswith(':ok')
+    dc += '\n            rts\n'
     hdr = """ org $2000
 PRC_PARM equ $10
 DPARM equ $20
@@ -38,6 +43,11 @@ SC_UNLERR equ $3F
 XUCALLS equ $40
 UNLCALLS equ $41
 LASTDPARM equ $42
+SC_GFIERRB equ $43
+SC_STYP equ $44
+GFIPARM equ $50
+GFIPARM_STYP equ $57
+STYP_DIR equ $0D
 XUNLINK_FILE equ 1
 XUNLINK_DIR equ 2
 ERR_INVAL equ $E1
@@ -100,6 +110,16 @@ SC_XUNLINK inc XUCALLS
 :sxok clc
  lda #0
  rts
+SC_GFI lda SC_GFIERRB
+ cmp #0
+ beq :sgok
+ sec
+ rts
+:sgok lda SC_STYP
+ sta GFIPARM_STYP
+ clc
+ lda #0
+ rts
 SC_UNLINK inc UNLCALLS
  lda SC_UNLERR
  cmp #0
@@ -138,7 +158,7 @@ SC_UNLINK inc UNLCALLS
  and #1
  sta ${b+1:04X}
 """
-    def case_rp(idx, xu1, xu2, unlerr):
+    def case_rp(idx, xu1, xu2, unlerr, gfierr=0, styp=0x0D):
         b = 0x400+32+idx*4
         return f""" ldx #10
 :cpy{idx} lda TPLBUF,x
@@ -151,6 +171,10 @@ SC_UNLINK inc UNLCALLS
  sta SC_XUERR2
  lda #{unlerr}
  sta SC_UNLERR
+ lda #{gfierr}
+ sta SC_GFIERRB
+ lda #{styp}
+ sta SC_STYP
  stz XUCALLS
  stz UNLCALLS
  stz LASTDPARM
@@ -188,9 +212,16 @@ SC_UNLINK inc UNLCALLS
     driver += case_rp(2, 0xE2, 0, 0)
     # RMDIRP: leaf ok, parent $4E -> carry SET A=$4E
     driver += case_rp(3, 0, 0x4E, 0)
+    # A2-3678 USER-01: NOSYS fallback, DIRCHK lookup FAILS ($46)
+    # -> carry SET, bare DESTROY never called (UNLCALLS=0): a
+    # regular file swapped in after a failed lookup survives.
+    driver += case_rp(4, 0xE2, 0xE2, 0, gfierr=0x46)
+    # A2-3678 USER-01: NOSYS fallback, DIRCHK sees a regular file
+    # (storage $06) -> carry SET A=$EC, DESTROY never called.
+    driver += case_rp(5, 0xE2, 0xE2, 0, gfierr=0, styp=0x06)
     driver += " rts\n"
     tpl = bytes([10])+b'/VOL/D1/D2'
-    src = hdr + xu + '\n' + rp + '\n' + driver
+    src = hdr + xu + '\n' + rp + '\n' + dc + '\n' + driver
     fails=[]
     with tempfile.TemporaryDirectory(prefix='a2-3559-') as td:
         td=pathlib.Path(td)
@@ -230,6 +261,8 @@ SC_UNLINK inc UNLCALLS
         (0x46,1,0,2),   # XUNLINK $46
         (None,0,1,2),   # NOSYS -> bare DESTROY ok
         (0x4E,1,0,2),   # leaf ok, parent $4E
+        (0x46,1,0,2),   # NOSYS + DIRCHK lookup fails: no DESTROY
+        (0xEC,1,0,2),   # NOSYS + DIRCHK non-dir: no DESTROY
     ]
     # every generated case must have an expectation, and vice versa
     n_xu = driver.count(' jsr CSEG_XU\n'); n_rp = driver.count(' jsr RMDIRP\n')

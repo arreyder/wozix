@@ -56,9 +56,9 @@ static unsigned char typed_destroy(unsigned char mode, const char *name)
     unsigned char e = pathcall(SYS_XUNLINK, mode, name);
     if (e != MAUX_ERR_NOSYS)
         return e;
-    /* No SYS_XUNLINK on this kernel (stock, direct images --
-     * patch 0021 stubs the guard there -- or play before
-     * cutover): degrade to GET_FILE_INFO + DESTROY, KEEPING
+    /* No SYS_XUNLINK on this kernel (stock, or play before
+     * cutover; direct images run the flat body, direct kernel
+     * patch 0059): degrade to GET_FILE_INFO + DESTROY, KEEPING
      * the type guard -- the same GFI check stat() makes first
      * (type $0F or storage $0D/$0F = directory), written inline
      * because stat.o busts msh's $BE00 LC payload (judge
