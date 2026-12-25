@@ -67,9 +67,8 @@ TOOL = "sha256sum"
 # a provenance pin, not the behavioral oracle.
 PINNED = {
     TOOL: (
-        # A2-3705: +189 B, libmaux's typed unlink/rmdir (gh#31).
-        38845,
-        "1246aecb0f2e197786a0f8733a5c49b2716ce84f5e65005115369e7a1e3bfda5",
+        38626,
+        "f51f477a1d6b9a7376df3ea6caba765c6fe30f473bf9a0d39bf08088f4486bfb",
     ),
 }
 

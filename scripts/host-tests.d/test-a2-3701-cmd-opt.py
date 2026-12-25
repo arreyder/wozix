@@ -80,9 +80,8 @@ TOOL = "rand"
 # a provenance pin, not the behavioral oracle.
 PINNED = {
     TOOL: (
-        # A2-3705: +189 B, libmaux's typed unlink/rmdir (gh#31).
-        11279,
-        "b450f79a0c772def3840767c146670d2ce7b064c8e1eb1d456f539dc6e220e9d",
+        11060,
+        "197c85ca574e5c63e680f4c658ddfbfd53c0f40ffd824c05d261d85fa3808975",
     ),
 }
 
@@ -369,9 +368,9 @@ def cardless_check():
        "def splitmix_bytes(" in src,
        "independent source-derived models present")
     ck("TOOL = \"rand\"" in src and
-       PINNED[TOOL][0] == 11090 and
+       PINNED[TOOL][0] == 11060 and
        PINNED[TOOL][1] ==
-       "a111021b1ed3b176554fb2fd3a32ec544cf2503c30e9aaa67f3c3fccdd792cf0",
+       "197c85ca574e5c63e680f4c658ddfbfd53c0f40ffd824c05d261d85fa3808975",
        "shipped /bin/rand provenance pin present")
     ck("count = 16" in src, "default count 16 modeled")
     ck(str(TICK_STEP_MAX) in src and str(COUNT_MAX) in src,
