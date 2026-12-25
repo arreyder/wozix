@@ -64,6 +64,11 @@ path-mutator invalidation (error returns included), the patch-0022
 `b59asm.s` `.bss` pad from 71 B to 32/68 B, so the ledger values are
 unchanged.
 
+A2-3633 measured the SYS_XUNLINK candidate on trunk `1117b0e4`: Bank-59 ends
+at `$B499` plain and `$B486` `--tmpfs`, one byte below trunk's `$B49A`/`$B487`,
+because the candidate's flat kernel moves the `kbind.h` kernel addresses that
+Bank-59 compiles in.
+
 ## Main RAM
 
 | Region | Range | Budget |
