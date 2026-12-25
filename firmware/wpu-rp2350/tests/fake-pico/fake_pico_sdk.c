@@ -274,7 +274,11 @@ void pio_sm_set_pindirs_with_mask(PIO pio, uint sm, uint32_t dirs,
 void pio_interrupt_clear(PIO pio, uint irq)
 {
     (void)pio;
-    (void)irq;
+    if (irq < 32u) {
+        fake_state.pio_irq_pending &= ~(1u << irq);
+        fake_state.pio_irq_cleared |= 1u << irq;
+    }
+    fake_state.pio_irq_clear_calls++;
 }
 
 bool pio_sm_is_rx_fifo_empty(PIO pio, uint sm)

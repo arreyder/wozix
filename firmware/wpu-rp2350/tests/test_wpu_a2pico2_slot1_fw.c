@@ -88,6 +88,55 @@ static void test_unprobed_gate_is_bus_silent(void)
     }
 }
 
+/* FW-01 runtime variant gate: a QFN-60 Lite package (package_sel bit 0)
+ * must stay in the bus-silent loop with zero PIO/GPIO setup and zero
+ * Core-1 launch, even when the build/descriptor would otherwise arm. */
+static void test_lite_package_gate_is_bus_silent(void)
+{
+    unsigned i;
+    int jumped;
+
+    fake_state_reset();
+    fake_sysinfo.package_sel = 1u;
+    sleep_calls = 0;
+    fake_state.sleep_hook = sleep_exit_hook;
+
+    jumped = setjmp(fake_state.done);
+    if (jumped == 0)
+        wpu_fw_main();
+
+    CHECK(jumped != 0);
+    CHECK(sleep_calls >= 1);
+    CHECK(wpu_a2pico2_is_lite_package(fake_sysinfo.package_sel) == 1);
+    CHECK(wpu_a2pico2_slot1_supported(fake_sysinfo.package_sel,
+                                      PICO_RP2350A) == 0);
+    CHECK(wpu_bus_safe_locked(&g_safe) == 0);
+    CHECK(g_armed == 0u);
+    CHECK(g_sm_enabled == 0u);
+    CHECK(g_diag_stage == 0u);
+    CHECK(g_active_shadow == g_shadow_idle);
+    CHECK(fake_state.clock_set_calls == 0u);
+    CHECK(fake_state.adc_init_calls == 0u);
+    CHECK(fake_state.flash_cmd_calls == 0u);
+    CHECK(fake_state.core1_launch_calls == 0u);
+    CHECK(fake_state.pio_prog_added == 0u);
+    CHECK(fake_state.pio_gpio_init_calls == 0u);
+    CHECK(fake_state.pio_sm_init_calls == 0u);
+    CHECK(fake_state.sm_claim_pio0 == 0u);
+    CHECK(fake_state.sm_enabled_pio0 == 0u);
+    CHECK(fake_state.gpio_init_calls == 0u);
+    CHECK(fake_state.gpio_set_function_calls == 0u);
+    CHECK(fake_state.gpio_put_calls == 0u);
+    CHECK(fake_state.gpio_set_dir_calls == 0u);
+    CHECK(fake_state.gpio_set_drive_calls == 0u);
+    CHECK(fake_state.gpio_set_hyst_calls == 0u);
+    for (i = 0u; i < 48u; i++) {
+        CHECK(fake_state.func[i] == -1);
+        CHECK(fake_state.dir[i] == -1);
+    }
+    fake_sysinfo.package_sel = 0u;
+}
+
 static void test_shadow_init_and_unarmed_led(void)
 {
     unsigned i;
@@ -125,6 +174,7 @@ int main(void)
 {
     test_upstream_led_and_pin_constants();
     test_unprobed_gate_is_bus_silent();
+    test_lite_package_gate_is_bus_silent();
     test_shadow_init_and_unarmed_led();
     printf("test_wpu_a2pico2_slot1_fw: %d checks, %d failures\n", checks,
            failures);

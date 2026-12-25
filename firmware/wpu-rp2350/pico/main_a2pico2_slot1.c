@@ -17,13 +17,15 @@
  *     a2pico_init(wpu_slot1_board) run.
  *
  *   - Core 1 (__time_critical_func(wpu_slot1_board)) NEVER calls
- *     fast_poll(), never masks interrupts and never calls a helper on the
- *     read hot path.  It serves Slot-1 DEVSEL $C090-$C09F reads from a
- *     double-buffered 16-byte register shadow bank:
- *         pico = a2pico_getaddr();
- *         sh   = atomic_load(g_active_shadow);
+ *     fast_poll() and never masks interrupts on the read hot path.  It
+ *     serves Slot-1 DEVSEL $C090-$C09F reads from a double-buffered
+ *     16-byte register shadow bank:
+ *         epoch = atomic_load(g_epoch);    // immediately before rxf read
+ *         pico  = pio0->rxf[SM_ADDR];      // host fake: a2pico_getaddr()
+ *         sh    = atomic_load(g_active_shadow);
  *         reply = (reg == FIFO) ? g_fifo_next : sh[reg];
- *         a2pico_putdata(reply);          <-- <= 15 ARM instructions
+ *         // stale-reply guard: epoch unchanged, ENBL low, SM_ADDR empty
+ *         a2pico_putdata(reply);          <-- <= 20 ARM instructions
  *     Non-$C09x reads (IOSEL/IOSTROBE) never call a2pico_putdata().  Write
  *     cycles read the delayed write-SM byte with a bounded epoch-checked
  *     wait, call wpu_a2pico2_slot1_fast_write(), and publish an updated
@@ -86,14 +88,18 @@
 #define WPU_DATA_MASK (0xFFu << WPU_A2P2_GPIO_DATA)
 #define WPU_WRITE_WAIT_MAX 1024u
 #define WPU_S1F_WINDOW 0x0090u /* Slot-1 DEVSEL $C090-$C09F */
+/* One masked compare selects Slot-1 DEVSEL read cycles for the hot path. */
+#define WPU_S1F_READ_SEL_MASK (WPU_A2P2_RW_BIT | 0x0FF0u)
+#define WPU_S1F_READ_SEL_VALUE (WPU_A2P2_RW_BIT | WPU_S1F_WINDOW)
+/* IRQ_WRITE in vendored upstream a2pico2.pio (non-public .define). */
+#define WPU_PIO_IRQ_WRITE 1u
 #define WPU_PIO_FSTAT_RXEMPTY(sm) \
     (pio0->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + (sm))))
 
 static wpu_a2pico2_slot1_fast_t g_fast;
 
 static volatile uint32_t g_devsel_rd, g_devsel_wr, g_resets;
-static volatile uint32_t g_enbl_cycles;
-static volatile uint32_t g_epoch;
+static volatile uint32_t g_enbl_cycles, g_dropped_late;
 static volatile uint32_t g_diag_stage;
 static volatile uint32_t g_last_raw, g_last_sample;
 static volatile uint32_t g_sm_enabled;
@@ -103,7 +109,15 @@ static wpu_bus_safe_t g_safe;
 /* Core-1-owned FIFO drain cursor / next reply byte (advanced after the
  * reply and self-sample; published by Core 0 before the shadow swap). */
 static volatile uint16_t g_out_pos;
-static volatile uint8_t g_fifo_next;
+/* Reset epoch and FIFO reply byte share one hot base pointer so the read
+ * path keeps both in a single 32-bit register (no extra literal load). */
+typedef struct {
+    volatile uint32_t epoch;
+    volatile uint32_t fifo_next;
+} wpu_hot_shared_t;
+static wpu_hot_shared_t g_hot_shared;
+#define g_epoch (g_hot_shared.epoch)
+#define g_fifo_next (g_hot_shared.fifo_next)
 
 /* 16-byte double-buffered shadow register bank.
  *   g_shadow[0..1]: ping-pong publication banks prepared by Core 1 writes
@@ -286,6 +300,11 @@ static void __time_critical_func(wpu_reset_handler)(bool asserted)
         g_resets++;
         wpu_a2pico2_slot1_fast_irq_abort(&g_fast);
         g_diag_stage = 0u;
+        /* Upstream a2_reset() does not clear IRQ_WRITE on fall; a
+         * write cut by RESET leaves a stale sample request that would
+         * skew the write FIFO pairing by one byte.  Clear it here on the
+         * reset fall edge (SMs are disabled until the rise re-inits). */
+        pio_interrupt_clear(pio0, WPU_PIO_IRQ_WRITE);
         /* Post-reset reads must immediately see the clean reset-idle
          * shadow (ID0='W', ID1='P', SLOT=1, CAPS=0x0F, STATUS=0). */
         wpu_shadow_lock();
@@ -331,9 +350,9 @@ static const wpu_gpio_ops_t wpu_gpio_ops = {
 };
 
 /* --- Core 1 write cycle (cold path; bounded wait, epoch-checked) ------ */
-static void __attribute__((noinline, cold)) wpu_slot1_write_cycle(uint32_t pico)
+static void __attribute__((noinline, cold)) wpu_slot1_write_cycle(uint32_t pico,
+                                                                  uint32_t epoch)
 {
-    uint32_t epoch;
     unsigned retry;
     uint32_t data;
     uint32_t irq_state;
@@ -341,7 +360,8 @@ static void __attribute__((noinline, cold)) wpu_slot1_write_cycle(uint32_t pico)
     g_enbl_cycles++;
     if (g_diag_stage < 1u)
         g_diag_stage = 1u;
-    epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) != epoch)
+        return; /* reset cut this write before its delayed data arrived */
     retry = WPU_WRITE_WAIT_MAX;
     while (WPU_PIO_FSTAT_RXEMPTY(WPU_SM_WRITE) &&
            __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) == epoch &&
@@ -360,9 +380,10 @@ static void __attribute__((noinline, cold)) wpu_slot1_write_cycle(uint32_t pico)
     irq_state = save_and_disable_interrupts();
     wpu_shadow_lock();
     wpu_a2pico2_slot1_fast_write(&g_fast, pico & 0x0Fu, (uint8_t)data);
-    if (g_fast.out_len == 0u ||
-        (uint16_t)__atomic_load_n(&g_out_pos, __ATOMIC_RELAXED) >=
-            g_fast.out_len) {
+    /* Never rewind a drained FIFO on an unrelated register write: only
+     * an empty output (CLEAR/RESET/START/failure) resets the cursor.
+     * Fresh completions rewind when the result is published below. */
+    if (g_fast.out_len == 0u) {
         __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&g_fifo_next, 0u, __ATOMIC_RELAXED);
     }
@@ -379,81 +400,129 @@ static void __attribute__((noinline, cold)) wpu_slot1_nondevsel_read(void)
         g_diag_stage = 1u;
 }
 
+static void __attribute__((noinline, cold)) wpu_slot1_other_cycle(uint32_t pico,
+                                                                 uint32_t epoch)
+{
+    if ((pico & WPU_A2P2_RW_BIT) == 0u)
+        wpu_slot1_write_cycle(pico, epoch);
+    else
+        wpu_slot1_nondevsel_read();
+}
+
+static void __attribute__((noinline, cold)) wpu_slot1_drop_late(void)
+{
+    g_dropped_late++;
+    g_enbl_cycles++;
+    g_devsel_rd++;
+}
+
+/* Post-reply diagnostic sample and FIFO cursor advance.  Out of line so
+ * the hot read path only holds the reply registers before a2pico_putdata(). */
+static void __attribute__((noinline)) wpu_slot1_reply_done(uint32_t pico,
+                                                          uint32_t reply,
+                                                          unsigned reg,
+                                                          const uint8_t *sh,
+                                                          uint32_t sample)
+{
+    int enbl_high = (int)((sample >> WPU_A2P2_GPIO_ENBL) & 1u);
+    uint32_t dbus = (sample >> WPU_A2P2_GPIO_DATA) & 0xFFu;
+
+    g_last_raw = pico;
+    g_last_sample = sample;
+    if (enbl_high) {
+        if (g_diag_stage < 2u)
+            g_diag_stage = 2u;
+    } else if (dbus != reply) {
+        if (g_diag_stage < 3u)
+            g_diag_stage = 3u;
+    } else {
+        g_diag_stage = 4u;
+    }
+    /* Advance the FIFO read cursor only AFTER the reply and self-sample
+     * (never on the hot path). */
+    if (reg == WPU_S1F_REG_FIFO) {
+        uint16_t len = (uint16_t)((uint16_t)sh[0xEu] |
+                                  ((uint16_t)sh[0xFu] << 8));
+        uint16_t pos = (uint16_t)__atomic_load_n(&g_out_pos,
+                                                 __ATOMIC_RELAXED);
+        if (pos < len) {
+            uint8_t next = 0u;
+            pos++;
+            __atomic_store_n(&g_out_pos, pos, __ATOMIC_RELAXED);
+            if (pos < len)
+                next = __atomic_load_n(&g_fast.out_buf[pos],
+                                       __ATOMIC_RELAXED);
+            __atomic_store_n(&g_fifo_next, (uint32_t)next, __ATOMIC_RELAXED);
+        }
+    }
+    g_enbl_cycles++;
+    g_devsel_rd++;
+}
+
 /* --- Core 1 bus handler: time-critical read path ---------------------- */
 static void __time_critical_func(wpu_slot1_board)(void)
 {
+    volatile const uint32_t *sio_gpio_in = &sio_hw->gpio_in;
+
+    /* Pin the SIO gpio_in address in a callee-saved register across the
+     * loop so the guard needs one ldr instead of rematerializing SIO_BASE. */
+    __asm__("" : "+r"(sio_gpio_in));
+
     for (;;) {
+        /* Wait until SM_ADDR has a latched cycle, then snapshot the reset
+         * epoch immediately before reading rxf[SM_ADDR]: a RESET that cuts
+         * through the check/read bumps g_epoch and the guard below drops
+         * the stale cycle instead of driving D0..D7.  The host fake-Pico
+         * getaddr hook scripts the wait/dequeue seam itself. */
+#if defined(WPU_A2PICO2_FAKE_PICO)
+        uint32_t epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
         uint32_t pico = a2pico_getaddr();
+#else
+        while (WPU_PIO_FSTAT_RXEMPTY(WPU_SM_ADDR))
+            tight_loop_contents();
+        uint32_t epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
+        uint32_t pico = pio0->rxf[WPU_SM_ADDR];
+#endif
         unsigned reg;
         const uint8_t *sh;
-        uint8_t reply;
+        uint32_t reply;
 
         /* Cold paths are out-of-line so the DEVSEL read path stays a
-         * contiguous <= 15-instruction sequence with zero bl/PRIMASK. */
-        if ((pico & WPU_A2P2_RW_BIT) == 0u) {
-            wpu_slot1_write_cycle(pico);
+         * contiguous <= 20-instruction sequence with zero bl/PRIMASK. */
+        if ((pico & WPU_S1F_READ_SEL_MASK) != WPU_S1F_READ_SEL_VALUE) {
+            wpu_slot1_other_cycle(pico, epoch);
             continue;
         }
-        if ((pico & 0x0FF0u) != WPU_S1F_WINDOW) {
-            wpu_slot1_nondevsel_read();
-            continue;
-        }
+
         reg = pico & 0x0Fu;
         sh = __atomic_load_n(&g_active_shadow, __ATOMIC_ACQUIRE);
-        reply = (reg == WPU_S1F_REG_FIFO)
-                    ? (uint8_t)__atomic_load_n(&g_fifo_next, __ATOMIC_RELAXED)
-                    : sh[reg];
+        reply = (reg == WPU_S1F_REG_FIFO) ? g_fifo_next : sh[reg];
+
+        /* FW-02 stale-reply guard: the reply belongs to the latched cycle
+         * only while the reset epoch is unchanged, ENBL is still low (the
+         * selected read is still on the bus), and no newer cycle has
+         * already arrived in the addr RX FIFO.  Direct register reads, no
+         * bl and no interrupt masking on this hot path. */
+        if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) != epoch ||
+            (*sio_gpio_in & (1u << WPU_A2P2_GPIO_ENBL)) != 0u ||
+            !WPU_PIO_FSTAT_RXEMPTY(WPU_SM_ADDR)) {
+            wpu_slot1_drop_late();
+            continue;
+        }
 
         a2pico_putdata(reply); /* hot path ends here */
 
+        /* Post-txf self-sample: zero latency added to the reply.
+         * ~10 NOPs (~50 ns at 200 MHz) let the read SM drive
+         * D0..D7 before sampling sio_hw->gpio_in once. */
+        __asm__ volatile(
+            "nop\n\tnop\n\tnop\n\tnop\n\tnop\n\t"
+            "nop\n\tnop\n\tnop\n\tnop\n\tnop\n\t");
+        {
+            uint32_t sample = sio_hw->gpio_in;
 
-            /* Post-txf self-sample: zero latency added to the reply.
-             * ~10 NOPs (~50 ns at 200 MHz) let the read SM drive
-             * D0..D7 before sampling sio_hw->gpio_in once. */
-            __asm__ volatile(
-                "nop\n\tnop\n\tnop\n\tnop\n\tnop\n\t"
-                "nop\n\tnop\n\tnop\n\tnop\n\tnop\n\t");
-            {
-                uint32_t sample = sio_hw->gpio_in;
-                int enbl_high =
-                    (int)((sample >> WPU_A2P2_GPIO_ENBL) & 1u);
-                uint32_t dbus =
-                    (sample >> WPU_A2P2_GPIO_DATA) & 0xFFu;
-
-                g_last_raw = pico;
-                g_last_sample = sample;
-                if (enbl_high) {
-                    if (g_diag_stage < 2u)
-                        g_diag_stage = 2u;
-                } else if (dbus != reply) {
-                    if (g_diag_stage < 3u)
-                        g_diag_stage = 3u;
-                } else {
-                    g_diag_stage = 4u;
-                }
-            }
-            /* Advance the FIFO read cursor only AFTER the reply and
-             * self-sample (never on the hot path). */
-            if (reg == WPU_S1F_REG_FIFO) {
-                uint16_t len = (uint16_t)((uint16_t)sh[0xEu] |
-                                          ((uint16_t)sh[0xFu] << 8));
-                uint16_t pos =
-                    (uint16_t)__atomic_load_n(&g_out_pos,
-                                              __ATOMIC_RELAXED);
-                if (pos < len) {
-                    uint8_t next = 0u;
-                    pos++;
-                    __atomic_store_n(&g_out_pos, pos,
-                                     __ATOMIC_RELAXED);
-                    if (pos < len)
-                        next = __atomic_load_n(&g_fast.out_buf[pos],
-                                               __ATOMIC_RELAXED);
-                    __atomic_store_n(&g_fifo_next, next,
-                                     __ATOMIC_RELAXED);
-                }
-            }
-        g_enbl_cycles++;
-        g_devsel_rd++;
+            wpu_slot1_reply_done(pico, reply, reg, sh, sample);
+        }
     }
 }
 
@@ -476,16 +545,17 @@ static void wpu_core0_poll_locked(uint32_t epoch)
         __atomic_store_n(&g_active_shadow, g_shadow_idle, __ATOMIC_RELEASE);
         return;
     }
-    if (g_fast.out_len == 0u) {
-        __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_fifo_next, 0u, __ATOMIC_RELAXED);
-    } else if (was_busy != 0u &&
-               (before_status != g_fast.status || g_fast.computing == 0u)) {
-        /* Fresh completion: publish the first FIFO byte and reset the
-         * read cursor before swapping the shadow bank. */
+    if (g_fast.out_len == 0u ||
+        (was_busy != 0u &&
+         (before_status != g_fast.status || g_fast.computing == 0u))) {
+        /* Empty output or fresh completion: reset the read cursor and
+         * publish the first FIFO byte consistently. */
         __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&g_fifo_next,
-                         __atomic_load_n(&g_fast.out_buf[0], __ATOMIC_RELAXED),
+                         g_fast.out_len > 0u
+                             ? __atomic_load_n(&g_fast.out_buf[0],
+                                               __ATOMIC_RELAXED)
+                             : 0u,
                          __ATOMIC_RELAXED);
     }
     wpu_shadow_sync_from_fast_locked();
@@ -494,11 +564,17 @@ static void wpu_core0_poll_locked(uint32_t epoch)
 static int wpu_core0_step(void)
 {
     uint32_t epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
+    uint32_t irq_state;
 
+    /* Core 0 holds g_shadow_lock only with interrupts masked: a USB IRQ
+     * can never preempt the holder and stall Core 1 (reset ISR or write
+     * path) spinning on the lock. */
+    irq_state = save_and_disable_interrupts();
     wpu_shadow_lock();
     if (wpu_a2pico2_slot1_fast_poll_pending(&g_fast))
         wpu_core0_poll_locked(epoch);
     wpu_shadow_unlock();
+    restore_interrupts(irq_state);
     return wpu_a2pico2_slot1_fast_worker_step(&g_fast, 64u);
 }
 
@@ -640,6 +716,17 @@ static void __attribute__((noreturn)) wpu_selftest_run(void)
 }
 #endif /* WPU_SELFTEST_BENCH */
 
+static void __attribute__((noreturn)) wpu_bus_silent_forever(void)
+{
+    g_armed = 0u;
+    g_sm_enabled = 0u;
+    for (;;) {
+        wpu_led_tick(time_us_32() / 1000u); /* LED OFF, no GPIO touch */
+        wpu_heartbeat_unarmed_tick(time_us_32() / 1000u);
+        sleep_ms(1);
+    }
+}
+
 int main(void)
 {
     wpu_bus_safe_result_t safe_result;
@@ -657,21 +744,21 @@ int main(void)
     wpu_a2pico2_slot1_fast_reset(&g_fast);
     wpu_shadow_init();
 
+    /* Runtime board-variant gate BEFORE the continuity gate/a2pico_init():
+     * an armed RP2350B image on a QFN-60 Lite part (package_sel bit 0)
+     * must stay in the bus-silent loop forever: no PIO/GPIO setup and no
+     * Core-1 launch.  PICO_RP2350A only enforces the build header. */
+    if (!wpu_a2pico2_slot1_supported(sysinfo_hw->package_sel, PICO_RP2350A))
+        wpu_bus_silent_forever();
+
     /* Continuity gate BEFORE a2pico_init(): UNPROBED returns without
      * touching a single pin, so a2pico_init() is never called in the
      * default pico-slot1 build and the card stays bus-silent forever. */
     safe_result = wpu_bus_safe_start(&g_safe,
                                      wpu_a2pico2_slot1_active_board(),
                                      &wpu_gpio_ops, NULL);
-    if (safe_result != WPU_BUS_SAFE_LOCKED) {
-        g_armed = 0u;
-        g_sm_enabled = 0u;
-        for (;;) {
-            wpu_led_tick(time_us_32() / 1000u); /* LED OFF, no GPIO touch */
-            wpu_heartbeat_unarmed_tick(time_us_32() / 1000u);
-            sleep_ms(1);
-        }
-    }
+    if (safe_result != WPU_BUS_SAFE_LOCKED)
+        wpu_bus_silent_forever();
 
     /* Locked (armed / selftest): onboard LED output OFF, reset handler
      * registered, then vendored upstream a2pico_init() sets up PIO0,

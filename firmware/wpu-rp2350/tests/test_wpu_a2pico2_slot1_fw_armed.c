@@ -50,6 +50,79 @@ static int failures;
     } while (0)
 
 #define REG(r) ((uint16_t)(0x0090u + (r)))
+#define SIM_DATA_MASK (0xFFu << WPU_A2P2_GPIO_DATA)
+
+/* Fake-pico PIO simulator for the vendored upstream `read` program
+ * (a2pico2.pio): pull block -> out pins -> mov pindirs,~null ->
+ * wait 1 ENBL -> mov pindirs,null.  It models why the firmware guard
+ * must drop a late reply before it ever reaches the read SM TX FIFO. */
+static int sim_capture;
+static uint8_t sim_fifo[16];
+static unsigned sim_fifo_head;
+static unsigned sim_fifo_count;
+static unsigned sim_pc;
+static uint8_t sim_osr;
+static unsigned sim_drives;
+
+static void sim_reset_state(void)
+{
+    sim_capture = 0;
+    sim_fifo_head = 0u;
+    sim_fifo_count = 0u;
+    sim_pc = 0u;
+    sim_osr = 0u;
+    sim_drives = 0u;
+    fake_state.pindirs &= ~SIM_DATA_MASK;
+}
+
+static void sim_fifo_push(uint8_t b)
+{
+    unsigned tail;
+
+    if (sim_fifo_count >= sizeof(sim_fifo) / sizeof(sim_fifo[0]))
+        return;
+    tail = (sim_fifo_head + sim_fifo_count) %
+           (unsigned)(sizeof(sim_fifo) / sizeof(sim_fifo[0]));
+    sim_fifo[tail] = b;
+    sim_fifo_count++;
+}
+
+static void sim_read_step(void)
+{
+    switch (sim_pc) {
+    case 0u:
+        if (sim_fifo_count != 0u) {
+            sim_osr = sim_fifo[sim_fifo_head];
+            sim_fifo_head = (sim_fifo_head + 1u) %
+                (unsigned)(sizeof(sim_fifo) / sizeof(sim_fifo[0]));
+            sim_fifo_count--;
+            sim_pc = 1u;
+        }
+        break;
+    case 1u:
+        sim_pc = 2u;
+        break;
+    case 2u:
+        fake_state.pindirs |= SIM_DATA_MASK;
+        sim_drives++;
+        sim_pc = 3u;
+        break;
+    case 3u:
+        if ((fake_sio_hw.gpio_in & (1u << WPU_A2P2_GPIO_ENBL)) != 0u)
+            sim_pc = 4u;
+        break;
+    default:
+        fake_state.pindirs &= ~SIM_DATA_MASK;
+        sim_pc = 0u;
+        break;
+    }
+}
+
+static void sim_read_run(unsigned steps)
+{
+    while (steps-- != 0u)
+        sim_read_step();
+}
 
 enum op_kind {
     OP_READ = 1,
@@ -62,7 +135,12 @@ enum op_kind {
     OP_RESET_PULSE,
     OP_RESET_LOW,
     OP_RESET_RISE,
-    OP_SET_SAMPLE
+    OP_SET_SAMPLE,
+    OP_DROP_ENBL_HIGH,
+    OP_DROP_EPOCH,
+    OP_DROP_FSTAT_NONEMPTY,
+    OP_EXPECT_UNARMED,
+    OP_RESET_COALESCED
 };
 
 enum sample_mode { SAMPLE_MATCH = 0, SAMPLE_LATE, SAMPLE_MISMATCH };
@@ -94,6 +172,7 @@ static void reset_prod_globals(void)
     g_devsel_wr = 0u;
     g_resets = 0u;
     g_enbl_cycles = 0u;
+    g_dropped_late = 0u;
     g_epoch = 0u;
     g_diag_stage = 0u;
     g_last_raw = 0u;
@@ -169,6 +248,26 @@ static void emit_sample(int mode)
 {
     emit_kind(OP_SET_SAMPLE, 0u, (uint8_t)mode, 0u, 0u);
 }
+static void emit_drop_enbl_high(uint16_t addr)
+{
+    emit_kind(OP_DROP_ENBL_HIGH, addr, 0u, 0u, 0u);
+}
+static void emit_drop_epoch(uint16_t addr)
+{
+    emit_kind(OP_DROP_EPOCH, addr, 0u, 0u, 0u);
+}
+static void emit_drop_fstat_nonempty(uint16_t addr)
+{
+    emit_kind(OP_DROP_FSTAT_NONEMPTY, addr, 0u, 0u, 0u);
+}
+static void emit_expect_unarmed(void)
+{
+    emit_kind(OP_EXPECT_UNARMED, 0u, 0u, 0u, 0u);
+}
+static void emit_reset_coalesced(void)
+{
+    emit_kind(OP_RESET_COALESCED, 0u, 0u, 0u, 0u);
+}
 
 static uint32_t make_cycle(uint16_t addr, int rw_read)
 {
@@ -213,13 +312,57 @@ static uint32_t harness_getaddr(void)
         case OP_READ:
             pending_read = 1;
             pending_expect = op->expect;
-            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
+            /* A fresh selected cycle has ENBL low and SM_ADDR RXEMPTY
+             * after dequeue, with SM_WRITE RXEMPTY too. */
+            fake_sio_hw.gpio_in &= ~(1u << WPU_A2P2_GPIO_ENBL);
+            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 0u)) |
+                              (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
             return make_cycle(op->addr, 1);
         case OP_READ_NONE:
             pending_none = 1;
             none_putdata_before = fake_state.putdata_calls;
-            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
+            fake_sio_hw.gpio_in &= ~(1u << WPU_A2P2_GPIO_ENBL);
+            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 0u)) |
+                              (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
             return make_cycle(op->addr, 1);
+        case OP_DROP_ENBL_HIGH:
+            pending_none = 1;
+            none_putdata_before = fake_state.putdata_calls;
+            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 0u)) |
+                              (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
+            fake_sio_hw.gpio_in = 1u << WPU_A2P2_GPIO_ENBL;
+            return make_cycle(op->addr, 1);
+        case OP_DROP_EPOCH:
+            pending_none = 1;
+            none_putdata_before = fake_state.putdata_calls;
+            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 0u)) |
+                              (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
+            fake_sio_hw.gpio_in = 0u;
+            /* RESET pulse between the epoch snapshot and the reply guard. */
+            fake_set_reset_level(0);
+            fake_set_reset_level(1);
+            return make_cycle(op->addr, 1);
+        case OP_DROP_FSTAT_NONEMPTY:
+            pending_none = 1;
+            none_putdata_before = fake_state.putdata_calls;
+            /* SM_ADDR not empty: a newer address cycle already arrived. */
+            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
+            fake_sio_hw.gpio_in = 0u;
+            return make_cycle(op->addr, 1);
+        case OP_EXPECT_UNARMED:
+            CHECK(g_armed == 0u);
+            CHECK(g_sm_enabled == 0u);
+            CHECK(fake_state.cb_on == 1);
+            CHECK(fake_state.sm_enabled_pio0 == 0u);
+            CHECK((fake_state.pindirs & SIM_DATA_MASK) == 0u);
+            continue;
+        case OP_RESET_COALESCED:
+            fake_state.masked = 1;
+            fake_set_reset_level(0);
+            fake_set_reset_level(1);
+            fake_state.masked = 0;
+            fake_deliver_irq(); /* one callback with FALL|RISE pending */
+            continue;
         case OP_WRITE:
             fake_pio0.fstat = 0u;
             fake_pio0.rxf[2] = op->val;
@@ -264,6 +407,8 @@ static uint32_t harness_getaddr(void)
 
 static void harness_putdata(uint32_t data)
 {
+    if (sim_capture)
+        sim_fifo_push((uint8_t)(data & 0xFFu));
     CHECK(pending_read != 0);
     if (pending_read) {
         if ((data & 0xFFu) != pending_expect)
@@ -822,10 +967,12 @@ static void test_write_wait_timeout_and_reset_cut(void)
     CHECK(g_fast.devsel_wr == 0u);
     CHECK(g_devsel_wr == 0u);
 
-    /* Reset while waiting for write data: discard the cut write, then
-     * pair the next write normally and finish CRC32("123456789"). */
+    /* Reset while waiting for write data: discard the cut write, clear
+     * the stale PIO write IRQ, then pair the next write normally and
+     * finish CRC32("123456789") (TEST-01 scenario 3). */
     reset_script();
     reset_on_write_spin = 1;
+    fake_state.pio_irq_pending = 1u << 1u;
     emit_write_nodata(REG(WPU_S1F_REG_FIFO));
     emit_read(REG(WPU_S1F_REG_STATUS), 0u);
     emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
@@ -841,6 +988,9 @@ static void test_write_wait_timeout_and_reset_cut(void)
     for (i = 0u; i < 4u; i++)
         emit_read(REG(WPU_S1F_REG_FIFO), crc_123456789[i]);
     run_script();
+    CHECK(fake_state.pio_irq_clear_calls >= 1u);
+    CHECK((fake_state.pio_irq_cleared & (1u << 1u)) != 0u);
+    CHECK((fake_state.pio_irq_pending & (1u << 1u)) == 0u);
     CHECK(g_devsel_wr == 13u); /* 9 payload + OP + 2 LEN + START */
     CHECK(g_fast.devsel_wr == 13u);
     CHECK(g_fast.status == WPU_S1F_STATUS_DONE);
@@ -924,14 +1074,301 @@ static void test_heartbeat_cadence_while_worker_busy(void)
     g_fast.computing = 0u;
 }
 
+static void test_armed_lite_package_gate(void)
+{
+    int jumped;
+    unsigned i;
+
+    g_test_use_unprobed = 0;
+    fake_state_reset();
+    reset_prod_globals();
+    fake_sysinfo.package_sel = 1u;
+    install_hooks();
+    reset_script();
+    fake_state.sleep_hook = test_sleep_hook;
+    jumped = setjmp(fake_state.done);
+    if (jumped == 0)
+        wpu_fw_main();
+
+    CHECK(jumped != 0);
+    CHECK(wpu_a2pico2_is_lite_package(fake_sysinfo.package_sel) == 1);
+    CHECK(wpu_a2pico2_slot1_supported(fake_sysinfo.package_sel,
+                                      PICO_RP2350A) == 0);
+    CHECK(wpu_bus_safe_locked(&g_safe) == 0);
+    CHECK(g_armed == 0u);
+    CHECK(g_sm_enabled == 0u);
+    CHECK(fake_state.core1_launch_calls == 0u);
+    CHECK(fake_state.clock_set_calls == 0u);
+    CHECK(fake_state.adc_init_calls == 0u);
+    CHECK(fake_state.flash_cmd_calls == 0u);
+    CHECK(fake_state.pio_prog_added == 0u);
+    CHECK(fake_state.pio_gpio_init_calls == 0u);
+    CHECK(fake_state.pio_sm_init_calls == 0u);
+    CHECK(fake_state.sm_claim_pio0 == 0u);
+    CHECK(fake_state.sm_enabled_pio0 == 0u);
+    CHECK(fake_state.gpio_init_calls == 0u);
+    CHECK(fake_state.gpio_set_function_calls == 0u);
+    CHECK(fake_state.gpio_put_calls == 0u);
+    CHECK(fake_state.gpio_set_dir_calls == 0u);
+    CHECK(fake_state.gpio_set_drive_calls == 0u);
+    CHECK(fake_state.gpio_set_hyst_calls == 0u);
+    for (i = 0u; i < 48u; i++) {
+        CHECK(fake_state.func[i] == -1);
+        CHECK(fake_state.dir[i] == -1);
+    }
+    fake_sysinfo.package_sel = 0u;
+}
+
+/* FW-02 delayed-reply guard and TEST-01 scenario 1 read-SM simulator:
+ * ENBL already high, a newer address cycle in SM_ADDR RX FIFO, or an
+ * epoch change (TEST-01 scenario 2 reset race) must drop the reply
+ * before txf[SM_READ] is written; the vendored read SM then never
+ * drives D0..D7. */
+static void test_delayed_reply_guard_and_read_sm(void)
+{
+    /* ENBL already high at the reply guard. */
+    harness_arm_core1();
+    sim_reset_state();
+    fake_pio0.txf[1] = 0xA5u;
+    fake_sio_hw.gpio_in = 1u << WPU_A2P2_GPIO_ENBL;
+    reset_script();
+    emit_drop_enbl_high(REG(WPU_S1F_REG_ID0));
+    run_script();
+    CHECK(fake_state.putdata_calls == 0u);
+    CHECK(fake_pio0.txf[1] == 0xA5u);
+    CHECK(g_dropped_late == 1u);
+    CHECK(g_enbl_cycles == 1u);
+    CHECK(g_devsel_rd == 1u);
+    CHECK(g_diag_stage == 0u);
+    sim_read_run(8u);
+    CHECK(sim_drives == 0u);
+    CHECK(sim_fifo_count == 0u);
+    CHECK((fake_state.pindirs & SIM_DATA_MASK) == 0u);
+
+    /* Positive control: ENBL low reply reaches the read SM and drives. */
+    harness_arm_core1();
+    sim_reset_state();
+    sim_capture = 1;
+    fake_sio_hw.gpio_in = 0u;
+    reset_script();
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    run_script();
+    CHECK(fake_state.putdata_calls == 1u);
+    CHECK(fake_pio0.txf[1] == WPU_S1F_ID0);
+    CHECK(sim_fifo_count == 1u);
+    sim_read_run(3u);
+    CHECK(sim_drives == 1u);
+    CHECK((fake_state.pindirs & SIM_DATA_MASK) == SIM_DATA_MASK);
+    fake_sio_hw.gpio_in |= 1u << WPU_A2P2_GPIO_ENBL;
+    sim_read_run(2u);
+    CHECK((fake_state.pindirs & SIM_DATA_MASK) == 0u);
+
+    /* Newer address cycle already in SM_ADDR RX FIFO (RXEMPTY clear). */
+    harness_arm_core1();
+    fake_pio0.txf[1] = 0x5Au;
+    reset_script();
+    emit_drop_fstat_nonempty(REG(WPU_S1F_REG_ID0));
+    run_script();
+    CHECK(fake_state.putdata_calls == 0u);
+    CHECK(fake_pio0.txf[1] == 0x5Au);
+    CHECK(g_dropped_late == 1u);
+    CHECK(g_enbl_cycles == 1u);
+    CHECK(g_devsel_rd == 1u);
+
+    /* Reset between snapshot/dequeue and the reply guard (epoch change). */
+    harness_arm_core1();
+    fake_pio0.txf[1] = 0x3Cu;
+    reset_script();
+    emit_drop_epoch(REG(WPU_S1F_REG_ID0));
+    run_script();
+    CHECK(fake_state.putdata_calls == 0u);
+    CHECK(fake_pio0.txf[1] == 0x3Cu);
+    CHECK(g_dropped_late == 1u);
+    CHECK(g_enbl_cycles == 1u);
+    CHECK(g_devsel_rd == 1u);
+    CHECK(g_epoch == 3u);
+    CHECK(g_resets == 1u);
+    CHECK(g_armed == 1u);
+    CHECK(g_sm_enabled == 1u);
+    CHECK(fake_state.sm_enabled_pio0 == 0x7u);
+    CHECK(g_active_shadow == g_shadow_idle);
+}
+
+/* TEST-01 scenario 5: GPIO_RESET low at startup keeps the bus unarmed
+ * (no pio_sm_init/SM enable) until the first rising edge. */
+static void test_boot_in_reset_stays_unarmed_until_rise(void)
+{
+    fake_state_reset();
+    reset_prod_globals();
+    install_hooks();
+    reset_script();
+    fake_state.reset_level = 0;
+    wpu_led_init();
+    fake_state.clock_khz = 0u;
+    fake_state.clock_set_calls = 0u;
+    a2pico_init(wpu_slot1_board);
+    CHECK(fake_state.core1_launch_calls == 1u);
+    CHECK(fake_state.sm_enabled_pio0 == 0u);
+    CHECK(fake_state.pio_sm_init_calls == 0u);
+    CHECK(g_armed == 0u);
+    reset_script();
+    emit_expect_unarmed();
+    emit_reset_rise(); /* first rising edge arms the bus */
+    /* A cycle latched while the pre-rise epoch snapshot was live must
+     * be dropped; the next cycle after the rise is served. */
+    emit_read_none(REG(WPU_S1F_REG_ID0));
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    if (setjmp(fake_state.done) == 0)
+        fake_state.core1_entry();
+    CHECK(script_ended == 1);
+    CHECK(pending_read == 0);
+    CHECK(pending_none == 0);
+    CHECK(g_armed == 1u);
+    CHECK(g_sm_enabled == 1u);
+    CHECK(fake_state.sm_enabled_pio0 == 0x7u);
+    CHECK(fake_state.pio_sm_init_calls == 3u);
+    CHECK(fake_state.putdata_calls == 1u);
+    CHECK(g_dropped_late == 1u);
+    CHECK(g_epoch == 1u);
+    CHECK(g_resets == 0u);
+    CHECK(g_devsel_rd == 2u);
+}
+
+/* TEST-01 scenario 4: one coalesced FALL|RISE reset IRQ.  Upstream
+ * a2_reset() tests FALL first, so the fall/reset path wins and keeps
+ * the bus released until a subsequent real low->high release pulse. */
+static void test_coalesced_fall_rise_reset_pulse(void)
+{
+    unsigned epoch_before, resets_before, sm_init_before;
+
+    harness_arm_core1();
+    epoch_before = g_epoch;
+    resets_before = g_resets;
+    sm_init_before = fake_state.pio_sm_init_calls;
+    reset_script();
+    emit_reset_coalesced();
+    run_script();
+    CHECK(g_armed == 0u);
+    CHECK(g_sm_enabled == 0u);
+    CHECK(fake_state.sm_enabled_pio0 == 0u);
+    CHECK((fake_state.pindirs & SIM_DATA_MASK) == 0u);
+    CHECK(g_epoch == epoch_before + 1u);
+    CHECK(g_resets == resets_before + 1u);
+    CHECK(g_active_shadow == g_shadow_idle);
+    CHECK(fake_state.pio_sm_init_calls == sm_init_before);
+    CHECK(fake_state.sm_disable_calls >= 1u);
+    CHECK((fake_state.pio_irq_cleared & (1u << 1u)) != 0u);
+
+    /* Subsequent low->high release re-inits and re-arms all 3 SMs. */
+    reset_script();
+    emit_reset_low();
+    emit_reset_rise();
+    /* One stale-epoch snapshot cycle is dropped, then service resumes. */
+    emit_read_none(REG(WPU_S1F_REG_ID0));
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    run_script();
+    CHECK(g_armed == 1u);
+    CHECK(g_sm_enabled == 1u);
+    CHECK(fake_state.sm_enabled_pio0 == 0x7u);
+    CHECK(fake_state.pio_sm_init_calls == sm_init_before + 3u);
+    CHECK(fake_state.putdata_calls == 1u);
+    CHECK(g_dropped_late == 1u);
+    CHECK(g_resets == resets_before + 2u);
+}
+
+/* TEST-01 scenario 6: CTRL RESET during BUSY clears scalar control state
+ * and aborts the job, but must never erase or mutate the staged input
+ * bank. */
+static void test_ctrl_reset_during_busy_preserves_bank(void)
+{
+    harness_arm_core1();
+    reset_script();
+    emit_write(REG(WPU_S1F_REG_FIFO), 'a');
+    emit_write(REG(WPU_S1F_REG_FIFO), 'b');
+    emit_write(REG(WPU_S1F_REG_FIFO), 'c');
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_SHA256);
+    emit_write(REG(WPU_S1F_REG_LENLO), 3u);
+    emit_write(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_BUSY);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_RESET);
+    emit_read(REG(WPU_S1F_REG_STATUS), 0u);
+    emit_read(REG(WPU_S1F_REG_LENLO), 0u);
+    emit_read(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_read(REG(0xEu), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_worker(64u);
+    emit_service();
+    emit_read(REG(WPU_S1F_REG_STATUS), 0u);
+    emit_read(REG(0xEu), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    run_script();
+
+    CHECK(g_fast.in_buf[0][0] == 'a');
+    CHECK(g_fast.in_buf[0][1] == 'b');
+    CHECK(g_fast.in_buf[0][2] == 'c');
+    CHECK(g_fast.in_staged == 0u);
+    CHECK(g_fast.in_len == 0u);
+    CHECK(wpu_a2pico2_slot1_fast_busy(&g_fast) == 0);
+    CHECK(g_fast.status == 0u);
+    CHECK(g_fast.out_len == 0u);
+    CHECK(g_fast.result == 0u);
+    CHECK(g_fast.resets >= 2u);
+}
+
+/* FW-03: draining the FIFO completely (g_out_pos == out_len) and then
+ * writing OP/LENLO must NOT rewind the cursor or replay stale bytes. */
+static void test_fifo_cursor_not_rewound_by_write(void)
+{
+    static const uint8_t crc_123456789[4] = {0x26, 0x39, 0xf4, 0xcb};
+    unsigned i;
+
+    harness_arm_core1();
+    reset_script();
+    for (i = 0u; i < 9u; i++)
+        emit_write(REG(WPU_S1F_REG_FIFO), (uint8_t)('1' + i));
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_CRC32);
+    emit_write(REG(WPU_S1F_REG_LENLO), 9u);
+    emit_write(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_worker_service(4000u);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_DONE);
+    emit_read(REG(0xEu), 4u);
+    emit_read(REG(0xFu), 0u);
+    for (i = 0u; i < 4u; i++)
+        emit_read(REG(WPU_S1F_REG_FIFO), crc_123456789[i]);
+    /* Drained: g_out_pos == out_len == 4.  Writes must not rewind it. */
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_SHA256);
+    emit_read(REG(WPU_S1F_REG_OP), WPU_S1F_OP_SHA256);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_write(REG(WPU_S1F_REG_LENLO), 7u);
+    emit_read(REG(WPU_S1F_REG_LENLO), 7u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    run_script();
+
+    CHECK(g_out_pos == 4u);
+    CHECK(g_fifo_next == 0u);
+    CHECK(g_fast.out_len == 4u);
+    CHECK(g_fast.status == WPU_S1F_STATUS_DONE);
+    CHECK(g_fast.result == 0xcbf43926u);
+}
+
 int main(void)
 {
     test_armed_main_unprobed_gate_and_init();
+    test_armed_lite_package_gate();
     test_shadow_reads_nondevsel_and_diag();
     test_shadow_write_sha_transaction_and_fifo_drain();
+    test_fifo_cursor_not_rewound_by_write();
     test_reset_abort_before_poll_and_fresh_job();
     test_reset_abort_mid_hash_then_immediate_write();
     test_write_wait_timeout_and_reset_cut();
+    test_delayed_reply_guard_and_read_sm();
+    test_boot_in_reset_stays_unarmed_until_rise();
+    test_coalesced_fall_rise_reset_pulse();
+    test_ctrl_reset_during_busy_preserves_bank();
     test_reset_handler_led_and_shadow();
     test_heartbeat_cadence_while_worker_busy();
     printf("test_wpu_a2pico2_slot1_fw_armed: %d checks, %d failures\n",

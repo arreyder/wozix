@@ -5,6 +5,10 @@
 #ifndef FAKE_PICO_H
 #define FAKE_PICO_H
 
+/* Main firmware uses the scripted getaddr hook instead of the vendor
+ * inline wait+dequeue on the host. */
+#define WPU_A2PICO2_FAKE_PICO 1
+
 #include <setjmp.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -121,6 +125,9 @@ typedef struct fake_pico_state {
     unsigned pio_gpio_init_calls;
     unsigned pio_pindirs_calls;
     uint32_t pindirs;
+    uint32_t pio_irq_pending;
+    uint32_t pio_irq_cleared;
+    unsigned pio_irq_clear_calls;
 
     /* vendor analog blocks */
     unsigned adc_init_calls;
