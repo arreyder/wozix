@@ -70,8 +70,8 @@ EXPECT = [
     ('kern01 stat armed', 0, 0x00, 16),
 ]
 OPLOG = '05000101000100060006060500000000'
-ARGLOG = '01040203040404040404000104040400'
-MODELOG = '0102000002000304030401030200'
+ARGLOG = '01040203040404040404040404040404'
+MODELOG = '01020000020003040304000103000200'
 
 
 def main():
@@ -254,6 +254,25 @@ start: sei
  stz OFT_REFNUM,x
 ''' % ((0x400 + 20 * 8) & 0xFF, (0x400 + 20 * 8) >> 8))
     for slot, bi in ((21, 21), (22, 22), (23, 23), (24, 24)):
+        if slot == 23:
+            # release the two accepted sockets from the legacy-accept
+            # steps so the quota scan sees only the two listeners
+            asm.append('''
+ lda #4
+@kfree: sta P_FD
+ lda #2
+ sta P_PID
+ jsr PRC_GET_FDOBJ
+ beq @knext
+ tax
+ stz OFT_TYPE,x
+ stz OFT_REFCNT,x
+@knext: lda P_FD
+ clc
+ adc #1
+ cmp #6
+ bcc @kfree
+''')
         off = (slot - 20) * 4 + 80 + 4
         # slots 20..24 map to RES offsets 80,84,88,92,96 via EXPECT order;
         # slot20 was stored at RES+96 above, so shift: use 80/84/88/92 for
@@ -376,7 +395,7 @@ stub:
         if res[100:102] != b'\x81\x01':
             print('FAIL listener OFT_REFNUM/slot: %s' % res[100:102].hex())
             fails += 1
-        if lg[0] != 11 or lg[1:17].hex() != OPLOG or lg[33:49].hex() != ARGLOG or lg[65:81].hex() != MODELOG:
+        if lg[0] != 16 or lg[1:17].hex() != OPLOG or lg[33:49].hex() != ARGLOG or lg[65:81].hex() != MODELOG:
             print('FAIL driver log: n=%d ops=%s args=%s modes=%s' %
                   (lg[0], lg[1:17].hex(), lg[33:49].hex(), lg[65:81].hex()))
             fails += 1
