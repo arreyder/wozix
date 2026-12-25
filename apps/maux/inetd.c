@@ -920,9 +920,17 @@ static __attribute__((noinline)) void ev_step_session(struct ev_session *s, unsi
     }
     /* A2-3525: after a peer FIN, input the child does not take (still in
      * the socket, so the session is ACTIVE, or queued in RX) is bounded.
-     * Child output must not extend it: a child can write for ever. */
+     * Child output must not extend it: a child can write for ever.
+     * A2-3749 INETD-01: a telnet FIN is a disconnect, so its fin_wait is
+     * a HARD deadline in every state (incl. EV_DRAIN with an empty RX
+     * queue): ev_mark_progress and child reads/socket writes never
+     * reset fin_wait (only peer input delivery does), so a child that
+     * writes continuously to a peer that keeps reading still closes,
+     * is reaped, and frees its slot when fin_wait expires.  Raw
+     * services keep the ACTIVE/queued-input rule above plus their
+     * separate FIN_REPLY window once stdin is closed. */
     if (s->peer_fin && !s->fin_wait && !s->child_eof &&
-        (s->state == EV_ACTIVE || s->rx_len)) {
+        (s->state == EV_ACTIVE || s->rx_len || s->telnet)) {
         ev_begin_close(s);
         return;
     }
@@ -1276,6 +1284,8 @@ static int ev_loop(void)
                 ev_min(&wait, s->tx_wait);
             if (s->state == EV_DRAIN)
                 ev_min(&wait, s->drain_wait);
+            if (s->peer_fin && s->telnet)
+                ev_min(&wait, s->fin_wait);   /* INETD-01 hard deadline */
             if (s->tx_len)
                 ev_min(&wait, INETD_NO_PROGRESS_TICKS - s->stall_ticks);
             if (s->state == EV_DRAIN && s->child_eof && !s->tx_len)

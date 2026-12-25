@@ -33,6 +33,11 @@ with the W5100 model and exercises the card-extracted `/bin/inetd` binary:
               and must stay open past the old 30-tick drain bound.
   fin-late    a client pastes and sends FIN to a child that reads nothing for
               2 s: every byte still reaches it.
+  fin-drain   a telnet peer sends FIN with NO pending input and keeps
+              reading while the child writes continuously (WIREPROBE_STUCK):
+              the hard FIN deadline closes the session in bounded time
+              despite the output progress, the child is reaped, and the
+              single slot readmits the next client (A2-3749 INETD-01).
   full-duplex a client pastes far more than the PTY M2S ring and the session RX
               queue hold, to a child that never reads stdin but writes 1400 B:
               the output must keep arriving and the session must outlive the
@@ -61,7 +66,7 @@ LATE_LINES = 12                     # 31 B each: stays queued behind the PTY
 
 CASES = ("concurrent", "relisten", "peer-fin", "reap", "quotas",
          "line-ends", "bulk", "full-duplex",
-         "fin-stuck", "fin-late", "half-close", "login-gate")
+         "fin-stuck", "fin-late", "half-close", "login-gate", "fin-drain")
 CYCLES_PER_S = T.CYCLES_PER_S
 TD_INITIAL = b"\xff\xfb\x03\xff\xfb\x01"
 
@@ -728,6 +733,60 @@ def case_fin_stuck(card):
     return checks, {"http": http, "held_seconds": held}
 
 
+def case_fin_drain(card):
+    # A2-3749 INETD-01: telnet FIN with an EMPTY RX queue, the peer keeps
+    # reading, and the child (WIREPROBE_STUCK) never reads stdin and writes
+    # continuously.  Before the fix the drain quiet window restarted on
+    # every child read/socket write and the FIN input deadline did not
+    # apply in EV_DRAIN with an empty RX queue, pinning the only slot.
+    c = card.copy("fin-drain")
+    d = card.tmp / "fin-drain"
+    d.mkdir(exist_ok=True)
+    cmdline = d / "noinetd"
+    cmdline.write_text("noinetd\n")
+    card.put(cmdline, "/boot/cmdline", disk=c)
+    conf = d / "fd.conf"
+    conf.write_text("23 tcp /bin/a2wiredr\n")
+    card.put(conf, "/root/fd.conf", disk=c)
+    helper = card.compile_probe("a2wiredr", "WIREPROBE_STUCK")
+    card.put(helper, "/bin/a2wiredr", mode="755", disk=c, gid=2048)
+    extra = ["--on", "a2e0$",
+             "inetd --max-sessions 1 --direct -f /root/fd.conf "
+             ">/root/inetd-fd.log 2>&1 &\\r"]
+    for name in ("drain0", "drain1"):
+        keys = T.BURST + T.END_BURST + T.NOPROMPT + T.HANGUP
+        (d / (name + ".keys")).write_bytes(keys)
+        extra += ["--w5100-type", "23", str(d / (name + ".keys")),
+                  str(d / (name + ".res")), "0"]
+    (d / "req").write_bytes(b"")
+    extra += ["--w5100-http", "23", str(d / "req"), str(d / "res")]
+    log, _ = card.simrun("fin-drain", c, extra, 260_000_000, timeout=600)
+    http = parse_w5http(log)
+    typ = T.parse_w5type(log)
+    h = [http.get(i, {}) for i in range(3)]
+    held = [round((x["close"] - x["connect"]) / float(CYCLES_PER_S), 2)
+            if x.get("close", 0) else None for x in h[:2]]
+    got0 = (d / "drain0.res").read_bytes() if (d / "drain0.res").exists() else b""
+    checks = [
+        ("both telnet clients sent FIN with no pending input",
+         all(typ.get(i, {}).get("hung") and typ[i]["bursts"] == 1
+             for i in (0, 1))),
+        ("the first peer kept reading continuous child output during "
+         "the drain", got0.count(b".") >= 20),
+        ("empty-RX telnet FIN: session 0 closed within 10 s despite "
+         "continuous child output", held[0] is not None and held[0] < 10),
+        ("empty-RX telnet FIN: session 1 closed within 10 s as well",
+         held[1] is not None and held[1] < 10),
+        ("each child was reaped and the single slot readmitted the "
+         "next client",
+         h[0].get("close", 0) > 0 and h[1].get("close", 0) > 0 and
+         h[1].get("connect", 0) > h[0]["close"] and
+         h[2].get("connect", 0) > h[1]["close"] and h[2].get("bytes", 0) > 0),
+    ]
+    return checks, {"http": http, "held_seconds": held,
+                    "drain0_dots": got0.count(b".")}
+
+
 def case_fin_late(card):
     c = card.copy("fin-late")
     d = card.tmp / "fin-late"
@@ -859,7 +918,7 @@ def main():
           "half-close": case_half_close, "login-gate": case_login_gate,
           "line-ends": case_line_ends, "bulk": case_bulk,
           "full-duplex": case_full_duplex, "fin-stuck": case_fin_stuck,
-          "fin-late": case_fin_late}
+          "fin-late": case_fin_late, "fin-drain": case_fin_drain}
     report, bad, err, total = {}, [], [], 0
     for name in cases:
         try:
