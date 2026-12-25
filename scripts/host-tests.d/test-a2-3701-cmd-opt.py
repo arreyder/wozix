@@ -80,8 +80,9 @@ TOOL = "rand"
 # a provenance pin, not the behavioral oracle.
 PINNED = {
     TOOL: (
-        11090,
-        "a111021b1ed3b176554fb2fd3a32ec544cf2503c30e9aaa67f3c3fccdd792cf0",
+        # A2-3705: +189 B, libmaux's typed unlink/rmdir (gh#31).
+        11279,
+        "e2e563c1d6a12797a1b3e9b3e589cfbcc03786b49559f0d64129c2f87c607ad9",
     ),
 }
 
