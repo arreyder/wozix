@@ -130,7 +130,7 @@ overruns); `--ppp` remains open.
 | LC `$E200-$FEFF` | the **driver arena** (7,424 B): `/lib/drv/*.drv` images, below; nothing stays there unless a driver says it is resident. `$FF00-$FFFF` is the vectors and the `RTS` at `$FF58` |
 | LC bank 1 `$D000-$DFFF` | the **LC bank 1 island** (A2-1085 + A2-1090): 2,272 B at `$D000-$D8E0` (procmli2, procpool, procsig2 + the IRQ-clean procsig subset, PSTAT), staged by a2boot's `lcb1:` record (A2K1 v2/v3); the rest free (**1,824 B** to `$E000`). Reached by `B1_CALL`, the `jmp (cell)` stubs and the SYS_PSTAT/SYS_SIGNAL/SYS_SIGPEND/SYS_DUP2/SYS_FDSTAT table slots, not `KSEG_CALL` |
 | main ZP `$52`-`$54` | A2-1108 placement plane, written by a2boot's `jump_kernel`: `$52` the live bulk bank (swapped to the tmpfs for a Bank-58 call), `$53` the tmpfs bank (`$FF` = none), `$54` the VFS bank. The kernel probe, the page-1 windows and `pdos.c` read them |
-| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$B392` (`.bss` + `.noinit`), 2110 B below the fixed page at `$BBD0` (the plain build ends at `$B3A6`, 2090 B below; A2-3624/A2-3637/A2-3638/A2-3648/A2-3649 headroom reclaim, with `b59.ld` ASSERTs and the build's `llvm-nm` check guarding the `pdos` pool aliases); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
+| aux bank N-1 (the VFS) | Minix library and `pdos.c` (own link script, `b59.ld`); the merged `-DA2_TMPFS=1` build ends at `$B392` (`.bss` + `.noinit`), 2110 B below the fixed page at `$BBD0` (the plain build ends at `$B3A6`, 2090 B below; A2-3624/A2-3637/A2-3638/A2-3648/A2-3649/A2-3660 headroom reclaim, with `b59.ld` ASSERTs and the build's `llvm-nm` check guarding the `pdos` pool aliases); the soft stack `$BC00-$BFFF` is gated at 800 B by `scripts/check-b59-stack.py` |
 | aux bank N-3 (the tmpfs) | the workstation `tmpfs` backend (A2-1042): a flat 64 KiB bank holding the 32-file table and 256-byte pages for `/tmp` and `/var/run`, reached from the VFS bank through the page-one gateway; the plain direct build omits it |
 
 The consolidated gate-measured ledger is
@@ -544,8 +544,12 @@ a guest-written volume now accept that one finding.
   regression for a net +768 B over A2-3624; A2-3648/A2-3649 then shared
   the Minix writer path scratch with the pdos `scratch`/`resolved` pools
   on `__mos__` and replaced the 64 B `ref_inode` copy with a 12 B child
-  metadata cache reusing `node`, while growing that pad from 27 to 71 B
-  so the cached-zone page offsets stay put; `b59.ld` ASSERTs and the
+  metadata cache reusing `node`, while growing that pad so the cached-zone
+  page offsets stay put; A2-3660 adds unconditional `drop_paths()` on
+  every path-mutator entry and `commit_path()` on every exit (including
+  error returns), patch-0022 `_Static_assert` alias bounds, and shrinks
+  the pad to 32 B plain / 68 B tmpfs to offset its +39 B / +3 B text, so
+  the same addresses and headroom stay put; `b59.ld` ASSERTs and the
   build's `llvm-nm` check guard the pool aliases). A2-3646 caps `b59.ld`'s
   ZP region at `$A0-$CF` and asserts `.zp.bss` ends at or below `$D0`; it
   also pins `mx_zone_slot_dbl`'s structure offsets with `asm_test_layout.c`

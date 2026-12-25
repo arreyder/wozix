@@ -120,6 +120,62 @@ check(minix(saved, 'cat', '/tmp/d/a')[0] != 0, '/tmp/d/a was removed')
 check(b'0600' in minix(saved, 'stat', '/etc/rc')[1],
       'chmod 600 reached the inode')
 
+print('A2-3660: resolved[] cache survives failed path mutations and max-length names')
+
+def after_marker(sc, marker, want):
+    seen = False
+    for l in sc:
+        s = l.strip()
+        if s == marker:
+            seen = True
+        elif seen and s == want:
+            return True
+    return False
+
+
+def cache_survives(what, prep, failure, prep2=None):
+    cmds = ([prep] + ([prep2] if prep2 else [])
+            + ['cat /tmp/neg/keep', failure, 'cat /tmp/neg/keep'])
+    st, sc = run('direct.hdv', *steps(*cmds))
+    fail_marker = 'END%d' % (len(cmds) - 1)
+    check(after_marker(sc, fail_marker, 'cached-ok'),
+          '%s: previously cached path still resolves' % what, sc)
+    sane(st, sc, what)
+
+
+PREP = 'mkdir /tmp/neg; echo cached-ok > /tmp/neg/keep'
+cache_survives('rm nonexistent', PREP, 'rm /tmp/neg/missing')
+cache_survives('mkdir existing', PREP, 'mkdir /tmp/neg/keep')
+cache_survives('rmdir non-empty', PREP, 'rmdir /tmp/neg/full',
+               'mkdir /tmp/neg/full; echo inner > /tmp/neg/full/f')
+cache_survives('ln nonexistent', PREP, 'ln /tmp/neg/ghost /tmp/neg/short')
+cache_survives('mv nonexistent', PREP, 'mv /tmp/neg/ghost /tmp/neg/short2')
+A30 = 'a' * 30
+A29, B28, E30, N30 = 'a' * 29, 'b' * 28, 'e' * 30, 'n' * 30
+M30 = 'm' * 30
+# The 30-char new basename fills rw_pname[0..30] and overwrites resolved[1].ino
+# while leaving resolved[1].path intact; without drop_paths() the next cat
+# reads the corrupted inode (A2-3660 negative control).
+cache_survives('max-length failed ln', PREP,
+               'ln /tmp/neg/ghost /tmp/neg/' + A30)
+# Max-length successful create and failed link: 128-char full path from the
+# 64-char cwd prefix, 30-char component names, exercising both alias buffers.
+max_cmds = [
+    'mkdir /tmp/' + A29,
+    'mkdir /tmp/' + A29 + '/' + B28,
+    'cd /tmp/' + A29 + '/' + B28,
+    'mkdir dd',
+    'mkdir dd/' + E30,
+    'echo long-ok > dd/' + E30 + '/' + N30,
+    'ln /tmp/neg/ghost dd/' + E30 + '/' + M30,
+    'cat dd/' + E30 + '/' + N30,
+]
+assert all(len(c) <= 110 for c in max_cmds), [len(c) for c in max_cmds]
+st, sc = run('direct.hdv', *steps(*max_cmds))
+check(after_marker(sc, 'END7', 'long-ok'),
+      'max-length 128-char path / 30-char name mutation survives failed ln', sc)
+sane(st, sc, 'max-length path/name')
+
 print('calls the ProDOS build had to refuse')
 st, sc = run('direct.hdv', *steps('echo $HOME:$PATH; df /',
                                   'ln /etc/passwd /tmp/p; ls /tmp'))

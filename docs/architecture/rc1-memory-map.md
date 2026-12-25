@@ -25,13 +25,20 @@ quoted below (`flat: 1518 B free (floor 512)`, `LSEG: 67`, `LSEG2: 249`,
 A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
 (plain and `--tmpfs` direct builds, both PASS). A2-3563 remeasured the
 A2-3539/A2-3552 VFS cache fixes on trunk `82d777a7` (both variants PASS).
-A2-3651 remeasured the A2-3648/A2-3649 Bank-59 reclaim on `e670a902` (both
-variants PASS): `check-banked-kernel-abi.py` prints flat 1049 B free (floor
-512), LSEG 124, LSEG2 249, KSEG 491, `__init` 29 and kernel ZP 3 on both
-variants; `check-rc1-doc-drift.py` prints Bank-59 `$B3A6` plain (2090 B
-below `$BBD0`) and `$B392` `--tmpfs` (2110 B below `$BBD0`), matching the
-table below; and `check-b59-stack.py` prints worst soft-stack chain 599 B
-plain and 598 B `--tmpfs` (limit 800 of 1024).
+A2-3651 remeasured the A2-3648/A2-3649 Bank-59 reclaim on the rebased
+A2-3651 head `36371bd9` (both variants PASS): `check-banked-kernel-abi.py`
+prints flat 1049 B free (floor 512), LSEG 124, LSEG2 249, KSEG 491,
+`__init` 29 and kernel ZP 3 on both variants; `check-rc1-doc-drift.py`
+prints Bank-59 `$B3A6` plain (2090 B below `$BBD0`) and `$B392` `--tmpfs`
+(2110 B below `$BBD0`), matching the table below; and `check-b59-stack.py`
+prints worst soft-stack chain 599 B plain and 598 B `--tmpfs` (limit 800
+of 1024). A2-3660 revalidated the same addresses, headroom and doc-drift
+on the rework head after adding unconditional `drop_paths()`/`commit_path()`
+path-mutator invalidation (error returns included), the patch-0022
+`_Static_assert` alias bounds and the guest alias negative control: its
++39 B plain / +3 B `--tmpfs` text is offset by shrinking the per-variant
+`b59asm.s` `.bss` pad from 71 B to 32/68 B, so the ledger values are
+unchanged.
 
 ## Main RAM
 
@@ -82,7 +89,7 @@ but cannot schedule a shell, and the boot ends with the Minix volume
 
 | Bank | Role | Layout at `aa6dfd30` |
 |---|---|---|
-| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$B392`, **2110 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging; A2-3539/A2-3552 lookup cache + per-pid cursor reset; A2-3624 headroom reclaim: noinline cold `mx_rename`/`mx_link`, shared rename scratch, out-of-line double-indirect zone slot, compact `pd_div60`/`pd_div86400` replacing `__udivsi3`, `rc_off` table replacing `__mulhi3`, gpage reuses `arg`; A2-3637: `mx_zone_slot_dbl` in 65C02 assembly (+795 B), scratch moved out of main ZP so Bank-59 `.zp.bss` stays `$A0-$CF` below kernel high ZP; A2-3638: 27 B `.bss` alignment pad restores the pre-reclaim cached-zone page offsets so kernel bulk-copy `LDA abs,X` loops keep their cycle count, net +768 B over A2-3624; A2-3646 caps the `b59.ld` ZP region at `$A0-$CF` with a link ASSERT ending at or below `$D0`; A2-3648/A2-3649: Minix writer path scratch aliases the pdos `scratch`/`resolved` pools on `__mos__` (+192 B), the 64 B `ref_inode` copy is replaced by a 12 B child metadata cache reusing `node` (+52 B plain/+53 B tmpfs), and the 44 B text shrink grows the `.bss` alignment pad from 27 to 71 B so `pd`/`resolved`/`scratch` keep their page offsets; `b59.ld` ASSERTs and the build's `llvm-nm` check guard the aliases); the plain build ends `$B3A6` (2090 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
+| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged `--tmpfs`) ends `$B392`, **2110 B** below the fixed page `$BBD0` (A2-1568 negative-entry cache; A2-1820 tmpfs `cd`; A2-1920 wide 56-byte entries; A2-1977 restored dircur resume, +100 B; A2-2031 cached inode-zone field batching; A2-2800 12-parameter GET_FILE_INFO mode reply, settled with unconditional scratch staging; A2-3539/A2-3552 lookup cache + per-pid cursor reset; A2-3624 headroom reclaim: noinline cold `mx_rename`/`mx_link`, shared rename scratch, out-of-line double-indirect zone slot, compact `pd_div60`/`pd_div86400` replacing `__udivsi3`, `rc_off` table replacing `__mulhi3`, gpage reuses `arg`; A2-3637: `mx_zone_slot_dbl` in 65C02 assembly (+795 B), scratch moved out of main ZP so Bank-59 `.zp.bss` stays `$A0-$CF` below kernel high ZP; A2-3638: 27 B `.bss` alignment pad restores the pre-reclaim cached-zone page offsets so kernel bulk-copy `LDA abs,X` loops keep their cycle count, net +768 B over A2-3624; A2-3646 caps the `b59.ld` ZP region at `$A0-$CF` with a link ASSERT ending at or below `$D0`; A2-3648/A2-3649: Minix writer path scratch aliases the pdos `scratch`/`resolved` pools on `__mos__` (+192 B), the 64 B `ref_inode` copy is replaced by a 12 B child metadata cache reusing `node` (+52 B plain/+53 B tmpfs), and the text shrink grows the `.bss` alignment pad so `pd`/`resolved`/`scratch` keep their page offsets; A2-3660 adds unconditional `drop_paths()`/`commit_path()` invalidation on every path mutator (including error returns), patch-0022 `_Static_assert` bounds, and shrinks the per-variant pad to 32/68 B to offset its +39 B/+3 B text, preserving the same addresses and headroom; `b59.ld` ASSERTs and the build's `llvm-nm` check guard the aliases); the plain build ends `$B3A6` (2090 B below); ZP save `$BBD0`, mailbox `$BBF0`; soft stack `$BC00-$BFFF` gated at 800 B by `scripts/check-b59-stack.py` |
 | N-2 | main-segment parking | a2boot's `$0200-$BFFF` staging for the segments it moves before the jump |
 | N-3 | `tmpfs` backend (`--tmpfs` only) | 12,380 B image (`b58.bin`, `.entry` `$0200` → `.noinit` `$325C`); flat 64 KiB bank with the 32-file table and 256-byte pages for `/tmp` and `/var/run`; the plain direct build omits it |
 

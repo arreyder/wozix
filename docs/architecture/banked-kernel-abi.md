@@ -190,7 +190,12 @@ and bulk-copy cycle count, for a net +768 B over A2-3624; A2-3648/A2-3649
 then aliased the Minix writer path scratch onto the pdos `scratch` and
 `resolved` pools on `__mos__` and replaced the 64 B `ref_inode` copy with
 a 12 B child metadata cache reusing `node`, while growing that `.bss` pad
-from 27 to 71 B so `pd`/`resolved`/`scratch` keep their page offsets);
+so `pd`/`resolved`/`scratch` keep their page offsets; A2-3660 adds
+unconditional `drop_paths()`/`commit_path()` invalidation on every path
+mutator (including all error returns), patch-0022 `_Static_assert` alias
+bounds, and shrinks the per-variant `.bss` pad to 32 B plain / 68 B tmpfs
+to offset its +39 B / +3 B text, preserving the same addresses and
+headroom);
 A2-3646 caps the `b59.ld` ZP region at `$A0-$CF` and asserts `.zp.bss`
 ends at or below `$D0`, below kernel high ZP `$D0-$FF`; `asm_test_layout.c`
 pins `mx_zone_slot_dbl`'s Minix struct offsets to the generated VFS headers,

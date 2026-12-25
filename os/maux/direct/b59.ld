@@ -26,11 +26,14 @@ SECTIONS {
     INCLUDE rodata.ld
     INCLUDE data.ld
     INCLUDE bss.ld
-    /* A2-3648/A2-3649: no-storage aliases into pdos.c's static pools for
-       minix_rw.c (direct-vfs patch 0022). The ASSERTs below fail the link if
-       the pdos.c .bss layout drifts away from these offsets. */
-    pd_resolved_ram = __bss_start + 0x994;
-    pd_scratch = __bss_start + 0xa08;
+    /* A2-3648/A2-3649/A2-3660: no-storage aliases into pdos.c's static pools
+       for minix_rw.c (direct-vfs patch 0022). The ASSERTs below fail the link
+       if the pdos.c .bss layout drifts away from these offsets. A2-3660's
+       alias-invalidation text (+39 B plain / +3 B tmpfs) is offset by the
+       per-variant b59asm .bss pad (32/68 B); B59_ALIAS_DELTA is 39 plain and
+       3 tmpfs, keeping both pools at their existing addresses. */
+    pd_resolved_ram = __bss_start + 0x994 - B59_ALIAS_DELTA;
+    pd_scratch = __bss_start + 0xa08 - B59_ALIAS_DELTA;
     ASSERT(pd_resolved_ram == pd + 0x92b,
            "pd_resolved_ram offset must match pdos resolved[] (pd+0x92b)")
     ASSERT(pd_scratch == pd + 0x99f,

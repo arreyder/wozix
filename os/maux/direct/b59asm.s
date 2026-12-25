@@ -1442,13 +1442,21 @@ pd_div86400:
 .Ldbl_idx:  .zero 2
 .Ldbl_off:  .zero 2
 .Ldbl_sub:  .zero 4
-        ; A2-3638/A2-3649: restore the pre-reclaim .bss alignment.  The
-        ; slice-3 text shrink moved every following .bss symbol down by 44 B
-        ; (the earlier reclaim moved it by 795 B, -27 mod 256), shifting the
-        ; cached zone buffers used by the kernel bulk-copy LDA abs,X loops and
-        ; adding page-cross cycles to ls -al /bin.  This 71 B pad (27 + 44)
-        ; puts pd and the cache data back on their original page offsets.
-        .zero   71
+        ; A2-3638/A2-3649/A2-3660: restore the pre-reclaim .bss alignment.
+        ; The earlier reclaims moved the following .bss symbols (the cached
+        ; zone buffers used by the kernel bulk-copy LDA abs,X loops, adding
+        ; page-cross cycles to ls -al /bin).  A2-3651's 71 B pad put pd and
+        ; the cache data back on their original page offsets; A2-3660's
+        ; alias-invalidation text grows .text by 39 B plain / 3 B tmpfs, so
+        ; the per-variant pad (32 plain / 68 tmpfs) keeps pd/resolved/scratch
+        ; at the same addresses and keeps the 2,090 B plain / 2,110 B tmpfs
+        ; Bank-59 headroom.  The build passes -Wa,-defsym,A2_TMPFS=1 for the
+        ; merged tmpfs bank; test-b59-asm.sh takes the plain branch.
+        .ifdef  A2_TMPFS
+        .zero   68
+        .else
+        .zero   32
+        .endif
 
         .section .text.b59asm_dbl,"ax",@progbits
         .globl  mx_zone_slot_dbl

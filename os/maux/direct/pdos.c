@@ -67,7 +67,20 @@
 pd_t pd;
 
 /* Path operations do not use the directory block or I/O staging buffer.
- * path_arg may parse a second path while the first remains live. */
+ * path_arg may parse a second path while the first remains live.
+ *
+ * A2-3648/A2-3660 alias contract (os/maux/direct/vfs/0022-*.patch): on
+ * __mos__, minix_rw.c aliases its 130 B rw_ppath onto pd_scratch + 324
+ * (scratch.path bytes 324..453, above path1/path2 and inside the 512 B
+ * scratch union) and its 31 B rw_pname/rw_oldname pair onto
+ * pd_resolved_ram[0..61] (the first two resolved[] slots). The Minix
+ * writer fills those buffers on entry before its error checks
+ * (ENOENT/EEXIST/ENOTEMPTY/EISDIR), so resolved[] is dead for the entire
+ * path-mutator call: every path-mutator handler drops it with
+ * drop_paths() on entry and again through commit_path() after the VFS
+ * call, including every error return. The patch's _Static_asserts and
+ * the b59.ld ASSERTs plus the build's llvm-nm check enforce the bounds
+ * and layout. */
 static union {
     uint8_t block[STAGE];
     struct {
@@ -290,7 +303,12 @@ static PD_ZP uint16_t lk_blk;
  * round robin so hits do not need to update an age or a generation.
  * A2-1568: RC_NEG in ino latches a missing path (negative cache) with the
  * same 28-char path limit; drop_paths() clears it with the positives, so
- * every mutating VFS call still flushes it. */
+ * every mutating VFS call still flushes it.
+ * A2-3648/A2-3660: on __mos__, minix_rw.c aliases rw_pname/rw_oldname over
+ * this array's first 62 bytes (see the scratch alias contract above). Its
+ * path mutators overwrite that area before checking errors, so every
+ * path-mutator handler drops resolved[] on entry and after the call
+ * through commit_path(); never let those aliased bytes stay live here. */
 #define RC_LEN 27   /* A2-1820: 28 -> 27 (4 B of BSS) for the tmpfs cd
                      * copy-back in tmpfs_route: Bank 59 keeps its 16 B
                      * below the fixed page.  A 26-character path is no
@@ -1017,6 +1035,17 @@ static NOINLINE uint8_t commit(int r)
     return r != MX_OK ? errmap(r) : errmap(mx_flush(&pd.fs));
 }
 
+/* A2-3648/A2-3660: path-mutator exit barrier. On __mos__, minix_rw.c
+ * aliases rw_pname/rw_oldname over resolved[] and fills them before its
+ * error checks, so every path-mutator call must drop resolved[] on the
+ * way out too, including every error return; the handler's entry
+ * drop_paths() clears stale entries before any lookup or VFS call. */
+static NOINLINE uint8_t commit_path(int r)
+{
+    drop_paths();
+    return commit(r);
+}
+
 /* CLOSE and FLUSH: ref 0 means every open file. */
 static uint8_t do_close(uint8_t flush)
 {
@@ -1073,9 +1102,11 @@ static uint8_t do_mark(uint8_t cmd)
 static uint8_t do_create(void)
 {
     uint16_t mode, g = mx_gid, made = 0;
-    uint8_t e = named(1, 0);
+    uint8_t e;
     int r;
 
+    drop_paths();
+    e = named(1, 0);
     if (!e)
         return E_DUPLICATE;
     if (e != E_NOTFOUND)
@@ -1091,13 +1122,15 @@ static uint8_t do_create(void)
         r = mx_create(&pd.fs, path1, mode, &made);
     }
     mx_gid = g;                         /* the new inode took the caller's */
-    return commit(r);
+    return commit_path(r);
 }
 
 static uint8_t do_destroy(void)
 {
-    uint8_t e = named(1, 0), i;
+    uint8_t e, i;
 
+    drop_paths();
+    e = named(1, 0);
     if (e)
         return e;
     if (ino == 1 || !(node.mode & 0200))
@@ -1105,15 +1138,17 @@ static uint8_t do_destroy(void)
     for (i = 0; i < PD_MAXFD; i++)
         if (pd.fd[i].ino == ino && pd.fd[i].mnt == pd.cur)
             return E_ACCESS;            /* ProDOS: file is open */
-    return commit(mx_is_dir(&node) ? mx_rmdir(&pd.fs, path1)
-                                   : mx_unlink(&pd.fs, path1));
+    return commit_path(mx_is_dir(&node) ? mx_rmdir(&pd.fs, path1)
+                                        : mx_unlink(&pd.fs, path1));
 }
 
 static uint8_t do_set_info(void)
 {
     uint16_t mode;
-    uint8_t e = named(1, 8);
+    uint8_t e;
 
+    drop_paths();
+    e = named(1, 8);
     if (e)
         return e;
     mode = node.mode & 07777;
@@ -1124,8 +1159,8 @@ static uint8_t do_set_info(void)
         else if (arg[4] == 0x04)
             mode &= (uint16_t)~0111;
     }
-    return commit(mx_setattr(&pd.fs, path1, MX_SA_MODE | MX_SA_GID, mode, 0,
-                             rd16(arg + 5), 0));
+    return commit_path(mx_setattr(&pd.fs, path1, MX_SA_MODE | MX_SA_GID, mode, 0,
+                                  rd16(arg + 5), 0));
 }
 
 /* GET_FILE_INFO: parms +3 .. +17 */
@@ -1272,6 +1307,7 @@ static NOINLINE uint8_t do_setattr(void)
     }
     if (arg[3] == PD_SA_SYNC)           /* sync(2): the volume is clean */
         return errmap(mx_sync(&pd.fs));
+    drop_paths();
 #ifdef A2_TMPFS
     e = tmpfs_route(PD_SETATTR);
     if (e != E_CALL)
@@ -1283,10 +1319,10 @@ static NOINLINE uint8_t do_setattr(void)
     if (mx_uid && arg[3] & MX_SA_UID)
         return E_ACCESS;                /* chown: root. (A file's gid is also its
                                          * aux type, so its owner may set that.) */
-    return commit(mx_setattr(&pd.fs, path1, arg[3], rd16(arg + 4),
-                             rd16(arg + 6), rd16(arg + 8),
-                             (uint32_t)rd16(arg + 10) |
-                                 (uint32_t)rd16(arg + 12) << 16));
+    return commit_path(mx_setattr(&pd.fs, path1, arg[3], rd16(arg + 4),
+                                  rd16(arg + 6), rd16(arg + 8),
+                                  (uint32_t)rd16(arg + 10) |
+                                      (uint32_t)rd16(arg + 12) << 16));
 }
 
 /* two paths, as for rename: old from parms +1, new from parms +3 */
@@ -1304,8 +1340,10 @@ static uint8_t two_paths(void)
 
 static NOINLINE uint8_t do_pair(uint8_t cmd)
 {
-    uint8_t e = two_paths(), want = pd.cur;
+    uint8_t e, want = pd.cur;
 
+    drop_paths();
+    e = two_paths();
     if (e)
         return e;
 #ifdef A2_TMPFS
@@ -1335,8 +1373,8 @@ static NOINLINE uint8_t do_pair(uint8_t cmd)
             }
         }
     }
-    return commit(cmd == PD_LINK ? mx_link(&pd.fs, path1, path2)
-                                 : mx_rename(&pd.fs, path1, path2));
+    return commit_path(cmd == PD_LINK ? mx_link(&pd.fs, path1, path2)
+                                      : mx_rename(&pd.fs, path1, path2));
 }
 
 static uint8_t do_statfs(void)
