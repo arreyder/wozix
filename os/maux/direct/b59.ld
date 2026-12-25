@@ -26,6 +26,11 @@ SECTIONS {
     INCLUDE rodata.ld
     INCLUDE data.ld
     INCLUDE bss.ld
+    /* A2-3648: no-storage aliases into pdos.c's static pools for minix_rw.c
+       (direct-vfs patch 0022). The offsets are pinned by
+       scripts/check-banked-kernel-abi.py against pdos.c's layout. */
+    pd_resolved_ram = __bss_start + 0x968;
+    pd_scratch = __bss_start + 0x9dc;
     INCLUDE noinit.ld
     .bank59_zpsave 0xbbd0 (NOLOAD) : { KEEP(*(.bank59_zpsave)) } >abi
     .bank59_mbox   0xbbf0 (NOLOAD) : { KEEP(*(.bank59_mbox)) } >abi

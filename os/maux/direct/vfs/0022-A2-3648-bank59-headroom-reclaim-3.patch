@@ -1,0 +1,44 @@
+A2-3648: Bank-59 headroom reclaim, slice 3 (path scratch reuse).
+
+The Minix writer's path scratch (rw_ppath 130 B, rw_pname/rw_oldname 62 B)
+is live only during path mutation calls made from pdos.c, where the scratch
+tail [324..453] is unused while path1/path2 occupy [64..323] and the resolved[]
+path cache is dead until the caller's drop_paths() after the VFS call.
+Alias the three buffers to those pools on the llvm-mos target via pdos.c's
+no-storage global aliases (host builds keep the private arrays, so host tests
+are unchanged): 192 B of .bss saved with the original pd/cached-zone layout.
+
+--- a/os/maux/vfs/minix_rw.c
++++ b/os/maux/vfs/minix_rw.c
+@@
+@@ -10,7 +10,20 @@
+  * rmdir (256 + 31 bytes each). They share these two instead; none calls
+  * another of them, and mx_rename, which calls unlink and rmdir, keeps its own
+  * (rw_pathbuf, rw_oldname, rw_newname). pdos's longest path is 129. */
++#ifdef __mos__
++/* A2-3648: Bank-59 headroom reclaim. The path mutators run only from pdos
++ * commands whose path buffers live in pd_scratch[64..323] (path1/path2) and
++ * whose resolved-path cache is dead until the caller's drop_paths() after
++ * the VFS call; rw_ppath reuses pd_scratch[324..453] and the name buffers
++ * reuse the dead resolved[] array.  Host builds keep the private arrays. */
++extern uint8_t pd_scratch[512];
++extern uint8_t pd_resolved_ram[116];
++#define rw_ppath (*(char (*)[RW_PATH_MAX])(pd_scratch + 324))
++#define rw_pname (*(char (*)[MX_NAME_MAX + 1])(pd_resolved_ram))
++#define rw_oldname (*(char (*)[MX_NAME_MAX + 1])(pd_resolved_ram + (MX_NAME_MAX + 1)))
++#else
+ static char rw_ppath[RW_PATH_MAX], rw_pname[MX_NAME_MAX + 1];
++#endif
+ 
+ static uint16_t rd16(const uint8_t *p)
+ {
+@@ -1059,7 +1072,9 @@
+  * basename that mx_rename already holds in rw_newname, so one name buffer
+  * serves both too. Saves 161 B of .bss. */
+ #define rw_pathbuf rw_ppath
++#ifndef __mos__
+ static char rw_oldname[MX_NAME_MAX + 1];
++#endif
+ #define rw_newname rw_pname
+ 
+ /* A2-696: full rename. Same-dir renames (the overwrite target, if any, is
