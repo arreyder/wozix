@@ -131,11 +131,11 @@ CODE_TYPES = set("tTwW")
 # ABI-fixed blocks and runtime-owned symbols: never promotable into a ZP
 # pool, whatever the reference analysis says. `_errno` belongs to the
 # SDK/libc runtime, not the application; the Bank-59 pair is the fixed
-# $BBD0 page (zero-page save + mailbox). The dotted section aliases are
+# $BCB0 page (zero-page save + mailbox). The dotted section aliases are
 # listed for completeness (leading-dot symbols are skipped anyway).
 DENY_LIST = {
-    "bank59_zp_save": "Bank-59 ABI zero-page save page ($BBD0) -- fixed address",
-    "bank59_mbox": "Bank-59 ABI mailbox ($BBF0) -- fixed address",
+    "bank59_zp_save": "Bank-59 ABI zero-page save page ($BCB0) -- fixed address",
+    "bank59_mbox": "Bank-59 ABI mailbox ($BCD0) -- fixed address",
     ".bank59_zpsave": "Bank-59 ABI zero-page save page (section alias)",
     ".bank59_mbox": "Bank-59 ABI mailbox (section alias)",
     "_errno": "runtime-owned errno (SDK/libc) -- not the app's to move",

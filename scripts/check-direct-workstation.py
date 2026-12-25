@@ -866,9 +866,19 @@ check(st['rebooted'] == '1' and 'y' in sc and not any('WARNING' in l for l in sc
       'bye: the card boots again and finds the volume clean', sc)
 
 print("the VFS bank's soft stack under a heavy workload (A2-906)")
-# $BC00-$BFFF is the bank's C stack, zero until used; the register save and the
-# mailbox sit just below it. A2-902's card touched 1,009 of the 1,024 bytes in
-# rm -r; the five path-splitting calls now share their buffers.
+# A2-3676: the register save/mailbox occupy $BCB0-$BCDF, below the 800 B gated
+# stack window $BCE0-$BFFF; $BC00-$BCAF is unused zero and the stack is zero
+# until used. A2-902's card touched 1,009 of 1,024 bytes in rm -r; the five
+# path-splitting calls now share their buffers. A2-3693: the bottom 32 B of
+# the gated window ($BCE0-$BCFF) must stay zero, so used <= 768 and the gate
+# is falsifiable below the 800 B floor (a spill into $BCDF fills the window).
+def b59_stack_used(raw):
+    if len(raw) != 0x400:
+        return False, 0
+    stk = raw[0xE0:]
+    low = next((i for i, b in enumerate(stk) if b), len(stk))
+    used = len(stk) - low
+    return not any(stk[:32]) and used < 800, used
 bank = os.path.join(W, 'stack-banktop.bin')
 # A2-1606: the workload lines exceed msh's 127-character editor cap, so it is
 # a staged script (one typed step); the check still reads the console line.
@@ -885,10 +895,19 @@ shutil.copyfile(IMAGE, stackdisk)
 subprocess.run([A2M, 'put', stackdisk, stack, '/root/stack.msh', '--mode', '0755'], check=True)
 st, sc = run(stackdisk, '--bank', '63', bank, *steps('msh /root/stack.msh'))
 check('gone' in sc, 'the workload ran: deep tree, 600 KB file, mv of directories and files, rm -rf', sc)
-stk = open(bank, 'rb').read()[0xBC00:0xC000]
-low = next((i for i, b in enumerate(stk) if b), 1024)
-used = 1024 - low
-check(used <= 800, "the bank's soft stack touched %d of 1,024 bytes (limit 800; A2-902: 1,009)" % used)
+raw = open(bank, 'rb').read()[0xBC00:0xC000]
+check(len(raw) == 0x400, 'bank snapshot covers $BC00-$BFFF (1,024 B)')
+check(not any(raw[:0xB0]), 'bank bytes below the ABI page $BC00-$BCAF stayed zero', raw[:0xB0].hex())
+stack_ok, used = b59_stack_used(raw)
+check(stack_ok, "the bank's soft stack touched %d of 800 gated bytes $BCE0-$BFFF "
+      "(limit 800, 32 B guard band $BCE0-$BCFF kept zero => used <= 768; A2-902: 1,009)" % used)
+# A2-3693 negative control: dirty the top guard-band byte $BCFF (used=769) and
+# assert the gate fails; this would pass a bare used <= 800 or used < 800 check.
+_dirty = bytearray(raw)
+_dirty[0xE0 + 31] = 0xA5
+dirty_ok, dirty_used = b59_stack_used(bytes(_dirty))
+check(not dirty_ok and dirty_used == 769,
+      'negative control: dirty guard band $BCE0-$BCFF fails the stack gate (used %d > 768)' % dirty_used)
 sane(st, sc, 'stack workload')
 
 print('COPYIN_ENTRY in the Language Card (A2-909)')

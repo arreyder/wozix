@@ -1004,7 +1004,7 @@ def build_direct_profile(root):
                             % (p1tpl['size'], len(p1code)))
         elif b59bin[off:off + len(p1code)] != p1code:
             problems.append('b59 image page-1 template disagrees with p1code.bin')
-    b59_window_end = b59_fixed_start if b59_fixed_start else 0xBBD0
+    b59_window_end = b59_fixed_start if b59_fixed_start else 0xBCB0
     b59_window = b59_window_end - 0x0200
     b59_headroom = b59_window_end - b59_end
     b59_zp_res = b59_zp['size']
@@ -2149,7 +2149,7 @@ def self_test():
             ('.text', 0x240, 0x100), ('.rodata', 0x340, 0x20),
             ('.data', 0x360, 0), ('.bss', 0x360, 0x40),
             ('.noinit', 0x3A0, 8),
-            ('.bank59_zpsave', 0xBBD0, 0x20), ('.bank59_mbox', 0xBBF0, 0x10),
+            ('.bank59_zpsave', 0xBCB0, 0x20), ('.bank59_mbox', 0xBCD0, 0x10),
         ]))
         b59data = bytearray(0x360 - 0x200)
         b59data[8:8 + 56] = p1code
@@ -2260,12 +2260,12 @@ def self_test():
         eq(dr['COPYIN_LC']['runtime_reserved_bytes'], 64, 'direct copyin socket')
         has(dr['COPYIN_LC']['note'], '3 B tail zero', 'direct copyin note')
         b59_details = {r['region']: r for r in dr['Bank 59 b59.bin']['details']}
-        has(b59_details['Bank 59 fixed ABI page']['note'], '$BBD0-$BBFF',
+        has(b59_details['Bank 59 fixed ABI page']['note'], '$BCB0-$BCDF',
             'b59 fixed note')
         has(b59_details['Bank 59 fixed ABI page']['note'],
-            '.bank59_zpsave 32 B @$BBD0', 'b59 fixed zpsave')
+            '.bank59_zpsave 32 B @$BCB0', 'b59 fixed zpsave')
         has(b59_details['Bank 59 soft stack']['note'],
-            'fixed 1024 B C software stack $BC00-$BFFF ($__stack=$C000)',
+            'fixed 800 B C software stack $BCE0-$BFFF ($__stack=$C000)',
             'b59 stack from map')
         has(dr['VFS Main-RAM reservations']['note'], 'not additive',
             'vfs note no unverified reference claim')
@@ -2277,7 +2277,7 @@ def self_test():
            'direct driver headroom')
         eq(dr['Bank 59 b59.bin']['resident_bytes'], 419, 'b59 resident')
         eq(dr['Bank 59 b59.bin']['padding_bytes'], 5, 'b59 pad')
-        eq(dr['Bank 59 b59.bin']['protected_headroom_bytes'], 0xBBD0 - 0x3A8,
+        eq(dr['Bank 59 b59.bin']['protected_headroom_bytes'], 0xBCB0 - 0x3A8,
            'b59 headroom')
         eq(dr['Bank 58 tmpfs']['resident_bytes'], 404, 'b58 resident')
         eq(dr['Bank 58 tmpfs']['padding_bytes'], 0x6C, 'b58 alignment pad')

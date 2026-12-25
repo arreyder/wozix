@@ -21,9 +21,9 @@ and fails on:
   2. Apple LC Bank 1 (`$D000-$DFFF`) called free/unused ("free", "unused",
      "empty", "no code", "available") on a line that never mentions the
      A2-1085/A2-1090 island (`island`, `B1_CALL`, `1,317`, `$D524`).
-  3. The Bank-59 ledger invariant in `rc1-memory-map.md`: the `$BA9B`/309 B
-     `--tmpfs` and `$B922`/686 B plain rows must be arithmetically correct
-     against the fixed `$BBD0` page and, when
+  3. The Bank-59 ledger invariant in `rc1-memory-map.md`: the `$BA9B`/533 B
+     `--tmpfs` and `$B922`/910 B plain rows must be arithmetically correct
+     against the fixed `$BCB0` page and, when
      `build/direct/obj/b59.bin.elf` is present, match its `__bank59_end`.
   4. The flat-reserve floor quoted by the docs (`>=512 B`, the ABI output
      block, "enforces the floors (flat N") must equal the constant in
@@ -55,7 +55,7 @@ DOCS = [
 ]
 ABI_CHECK = 'scripts/check-banked-kernel-abi.py'
 B59_ELF = os.path.join('build', 'direct', 'obj', 'b59.bin.elf')
-FIXED_PAGE = 0xBBD0  # b59.ld ABI window start (ZP save area)
+FIXED_PAGE = 0xBCB0  # b59.ld ABI window start (ZP save area, A2-3676)
 PT_HOLD = 0xA7E8     # flat-kernel limit; KSEG_LOW = 0x2000 + len(flat)
 FLAT_BIN = os.path.join('build', 'direct', 'maux', 'build', 'MAUXPLAY.SYSTEM')
 DIRECT_MAP = os.path.join('build', 'direct', 'obj', 'direct.map')
@@ -79,7 +79,7 @@ FREEISH = re.compile(r'\b(free|unused|empty|no code|available)\b', re.IGNORECASE
 ISLAND = re.compile(r'(?:island|1,317|lcb1|\$D524)', re.IGNORECASE)
 
 B59_TMPFS = re.compile(
-    r'ends `\$([0-9A-Fa-f]{4})`,\s*\*\*(\d+)\s*B\*\*\s+below the fixed page `\$BBD0`')
+    r'ends `\$([0-9A-Fa-f]{4})`,\s*\*\*(\d+)\s*B\*\*\s+below the fixed page `\$BCB0`')
 B59_PLAIN = re.compile(r'plain build ends `\$([0-9A-Fa-f]{4})`\s*\((\d+)\s*B below\)')
 FLAT_FLOOR_GE = re.compile(r'(?:≥|>=)\s*(\d{2,4})\s*B\s*\*{0,2}\s*flat\s+reserve', re.IGNORECASE)
 FLAT_FLOOR_ABI = re.compile(r'flat:\s*\d+\s*B\s+free\s*\(floor\s*(\d+)\)', re.IGNORECASE)
@@ -128,13 +128,13 @@ def bank59_findings(ledger, elf_end):
         if not m:
             findings.append(
                 f'rc1-memory-map: Bank-59 {label} row not found (expected '
-                f'"ends `$XXXX`, **NNN B** below the fixed page `$BBD0`" / '
+                f'"ends `$XXXX`, **NNN B** below the fixed page `$BCB0`" / '
                 f'"plain build ends `$XXXX` (NNN B below)")')
             continue
         end, margin = int(m.group(1), 16), int(m.group(2))
         if FIXED_PAGE - end != margin:
             findings.append(
-                f'rc1-memory-map: Bank-59 {label} arithmetic: $BBD0 - ${end:04X} = '
+                f'rc1-memory-map: Bank-59 {label} arithmetic: $BCB0 - ${end:04X} = '
                 f'{FIXED_PAGE - end} B, doc says {margin} B')
     documented = [int(m.group(1), 16) for _, m in rows if m]
     if elf_end is not None and documented and elf_end not in documented:
@@ -330,8 +330,8 @@ SELF_TEST_LIVE = {'flat_end': 0xA1FA, 'flat_free': 1518,
 
 SELF_TEST_LEDGER = (
     '| N-1 | VFS / `pdos.c` Minix library | linked image (`.bss` + `.noinit`, merged '
-    '`--tmpfs`) ends `$BA9B`, **309 B** below the fixed page `$BBD0`; the plain '
-    'build ends `$B922` (686 B below); soft stack gated by `scripts/check-b59-stack.py` |\n'
+    '`--tmpfs`) ends `$BA9B`, **533 B** below the fixed page `$BCB0`; the plain '
+    'build ends `$B922` (910 B below); soft stack gated by `scripts/check-b59-stack.py` |\n'
     '| Flat reserve | `$9F5A-$A7E7` | the **≥512 B** flat reserve gate\'s protected '
     'headroom (2,190 B now) |\n')
 
@@ -393,7 +393,7 @@ def self_test(root):
         failures.append('bank59 wrong live ELF: not caught')
     if not bank59_findings(SELF_TEST_LEDGER.replace('$BA9B', '$BA8F'), 0xBA9B):
         failures.append('bank59 wrong documented end: not caught')
-    if not bank59_findings(SELF_TEST_LEDGER.replace('**309 B**', '**321 B**'), 0xBA9B):
+    if not bank59_findings(SELF_TEST_LEDGER.replace('**533 B**', '**545 B**'), 0xBA9B):
         failures.append('bank59 wrong margin arithmetic: not caught')
 
     # Rule 4: the flat floor claims, clean and injected.

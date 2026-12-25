@@ -178,12 +178,18 @@ vfs_call requires main ALTZP, RAMRD and RAMWRT, refuses bad state with
 A=$F2 and carry set, and saves P before SEI/CLD. It guards 80STORE and
 PAGE2, selects RamWorks bank 59 via $C073 and calls $0168. ALTZP stays
 main. The page-one stub flips RAMRD/RAMWRT to aux for $0200, then both
-back to main. The bank saves $00–1F at $BBD0, uses the linker mailbox
-at $BBF0 and a downward software stack at $BC00–BFFF. The caller's
+back to main. The bank saves $00–1F at $BCB0, uses the linker mailbox
+at $BCD0 and a downward software stack gated to 800 B at $BCE0–BFFF
+(top $C000; the fixed page occupies the 224 B below the gate floor). The caller's
 mailbox is main $BF10. Account separately for copy scratch $F7–FC.
 The linked Bank-59 image ends at `$B392` in the merged `--tmpfs` build
-(2110 B below the fixed page `$BBD0`) and at `$B3A6` in the plain build
-(2090 B below; A2-3624 reclaimed 1,033 B tmpfs / 1,061 B plain, A2-3637's
+(2334 B below the fixed page `$BCB0`) and at `$B3A6` in the plain build
+(2314 B below; A2-3676 moved the fixed ABI page from `$BBD0-$BBFF` to
+`$BCB0-$BCDF` inside the 224 B below the 800 B gate floor (+224 B); only
+the absolute fixed-page address operands change (no instruction-size or
+BSS-layout change), leaving `pd`/`resolved`/`scratch`, cached-zone page
+offsets and cycle paths identical;
+A2-3624 reclaimed 1,033 B tmpfs / 1,061 B plain, A2-3637's
 65C02 `mx_zone_slot_dbl` reclaimed 795 B more on both, and A2-3638 spent
 27 B on a `.bss` alignment pad that restores the cached-zone page offsets
 and bulk-copy cycle count, for a net +768 B over A2-3624; A2-3648/A2-3649

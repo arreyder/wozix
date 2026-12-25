@@ -3,9 +3,11 @@
 
 usage: check-b59-stack.py BANK_ELF LLVM_OBJDUMP [LIMIT]
 
-The bank's C software stack is 1 KiB ($BC00-$BFFF) with the register save and
-the mailbox just under it at $BBD0. llvm-mos reserves a frame by adding a
-negative 16-bit constant to the stack pointer in $00/$01 (lda $0 / adc #lo /
+The bank's C software stack grows down from $C000; A2-3676 moved the register
+save and mailbox from $BBD0-$BBFF up to $BCB0-$BCDF, so the gated 800 B stack
+window is $BCE0-$BFFF (the link ASSERT in b59.ld keeps the ABI page below the
+800 B floor). llvm-mos reserves a frame by adding a negative 16-bit constant
+to the stack pointer in $00/$01 (lda $0 / adc #lo /
 sta $0 / lda $1 / adc #$ff.. / sta $1); the call graph from __bank59_run gives
 the deepest chain. Fails over LIMIT bytes (default 800). A chain through a
 call by pointer (the block read and write callbacks) is assembly with no
@@ -69,5 +71,5 @@ while f in funcs and f not in seen:
     if nxt is None or depth(nxt) <= 0:
         break
     f = nxt
-print('bank-59 soft stack: worst chain %d bytes (limit %d of 1024): %s' % (worst, limit, ' > '.join(path[:6])))
+print('bank-59 soft stack: worst chain %d bytes (limit %d of 800 gated bytes $BCE0-$BFFF): %s' % (worst, limit, ' > '.join(path[:6])))
 sys.exit(0 if worst <= limit else 1)
