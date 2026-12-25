@@ -7,7 +7,7 @@ Add NETOP_LISTEN_Q/ACCEPT_NOARM/ARM/DISARM/QUOTA to SYS_NET. A quota-aware liste
 ---
  Makefile              |   1 +
  inc/sc.proc.equ       |   5 +
- src/kernel/ksockctl.s | 229 ++++++++++++++++++++++++++++++++++++++++++
+ src/kernel/ksockctl.s | 279 ++++++++++++++++++++++++++++++++++++++++++
  src/kernel/lseg2.s    |   2 +-
  src/test/playtest.s   |   1 +
  5 files changed, 237 insertions(+), 1 deletion(-)
@@ -82,7 +82,16 @@ index 0000000..68d656a
 +            jsr   :clrfd
 +:done       stz   KSK_MODE
 +            rts
-+:sstat      jmp   SK_BASE
++:sstat      jsr   :lent
++            bcs   :sbase
++            lda   OFT_REFNUM,x
++            bpl   :sbase
++            and   #$04
++            beq   :sbase
++            lda   #0                ; claimed-deaf: never auto-arm via STAT
++            clc
++            rts
++:sbase      jmp   SK_BASE
 +* A claimed listener must not re-arm outside the quota scan: legacy
 +* ACCEPT on one is ACCEPT_NOARM.  Anything else keeps SK_BASE.
 +:accl       jsr   :lent
@@ -138,7 +147,15 @@ index 0000000..68d656a
 +:ok         clc
 +            rts
 +
-+* NETOP_QUOTA: claim an unclaimed listener and store reserve|$80.
++* NETOP_QUOTA: claim an unclaimed listener and store reserve|$80|$04.
++* A2-3749 KERN-01: disarm the physical listener (driver mode 3, the
++* explicit $FE deaf state) BEFORE publishing the claim.  A legacy
++* listener left at ls_sock=$FF by socket exhaustion could otherwise
++* be auto-armed past the reserve by an ordinary STAT (mode 0); once
++* claimed-deaf ($04), STAT returns not-ready in ksockctl and only a
++* quota-checked NETOP_ARM (mode 2) re-arms it.  A connection already
++* pending on the listener is closed by the disarm (well-defined:
++* the claimer takes ownership and must ARM to listen again).
 +:do_quota   lda   PRC_PARM+2
 +            cmp   #4
 +            bcs   :qbad
@@ -146,8 +163,17 @@ index 0000000..68d656a
 +            bcs   :qout
 +            lda   OFT_REFNUM,x
 +            bmi   :qbad
++            stx   SK_SLOT
++            lda   OFT_PIPE,x
++            tax
++            lda   #3
++            sta   KSK_MODE
++            lda   #0
++            jsr   SK_DRV
++            bcs   :qout
++            ldx   SK_SLOT
 +            lda   PRC_PARM+2
-+            ora   #$80
++            ora   #$84
 +            sta   OFT_REFNUM,x
 +            lda   #0
 +:qout       rts
@@ -187,6 +213,10 @@ index 0000000..68d656a
 +            lda   #0
 +            jsr   SK_DRV
 +            bcs   :aout
++            ldx   SK_SLOT
++            lda   OFT_REFNUM,x        ; armed: clear the claimed-deaf bit
++            and   #$FB
++            sta   OFT_REFNUM,x
 +            lda   #0
 +            rts
 +:aout       rts
@@ -195,8 +225,10 @@ index 0000000..68d656a
 +            rts
 +
 +* NETOP_DISARM: close the physical listener socket, keep OFT/dir.
++* A claimed listener also gains the deaf bit ($04) so STAT stays deaf.
 +:do_disarm  jsr   :lent
 +            bcs   :dout
++            stx   SK_SLOT
 +            lda   OFT_PIPE,x
 +            tax
 +            lda   #3
@@ -204,7 +236,12 @@ index 0000000..68d656a
 +            lda   #0
 +            jsr   SK_DRV
 +            bcs   :dout
-+            lda   #0
++            ldx   SK_SLOT
++            lda   OFT_REFNUM,x
++            bpl   :dodeaf
++            ora   #$04
++            sta   OFT_REFNUM,x
++:dodeaf     lda   #0
 +:dout       rts
 +
 +* NETOP_ACCEPT_NOARM: mode 4 accepts without re-arm; clear claim byte
@@ -221,6 +258,19 @@ index 0000000..68d656a
 +            tax
 +            stz   OFT_REFNUM,x
 +            pla
++            sta   P_TMP
++            lda   PRC_PARM+1
++            sta   P_FD
++            lda   K_CURPID
++            sta   P_PID
++            jsr   PRC_GET_FDOBJ
++            beq   :ndeaf
++            tax
++            lda   OFT_REFNUM,x        ; accepted: listener is deaf till ARM
++            bpl   :ndeaf
++            ora   #$04
++            sta   OFT_REFNUM,x
++:ndeaf      lda   P_TMP
 +            clc
 +:nout       rts
 +
@@ -264,7 +314,7 @@ index 0000000..68d656a
 +            jsr   PRC_GET_FDOBJ
 +            tax
 +            lda   KSK_LPORT+2
-+            ora   #$80
++            ora   #$84                ; claimed and deaf until NETOP_ARM
 +            sta   OFT_REFNUM,x
 +            pla
 +            clc

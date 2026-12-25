@@ -58,10 +58,20 @@ EXPECT = [
     # listener (SK_MODE 4) and must still re-arm an unclaimed one (0).
     ('legacy accept claimed, reserve 3', 0, 0x04, 10),
     ('legacy accept unclaimed', 0, 0x05, 11),
+    # A2-3749 KERN-01: LISTEN_Q a second listener, clear its claim to model
+    # a legacy listener (e.g. left at ls_sock=$FF by exhaustion), then
+    # NETOP_QUOTA must disarm it via the driver (mode 3) before the claim
+    # lands; STAT must then stay deaf (no driver call); a quota-checked
+    # ARM (mode 2) re-arms it and STAT reaches the driver again (mode 0).
+    ('kern01 listenq2', 0, 0x04, 12),
+    ('kern01 quota disarms', 0, 0x00, 13),
+    ('kern01 stat claimed-deaf', 0, 0x00, 13),
+    ('kern01 arm claimed', 0, 0x00, 14),
+    ('kern01 stat armed', 0, 0x00, 15),
 ]
-OPLOG = '05000101000100060006060000000000'
-ARGLOG = '01040203040404040404040000000000'
-MODELOG = '01020000020003040304000000000000'
+OPLOG = '05000101000100060006060500000000'
+ARGLOG = '01040203040404040404000104040400'
+MODELOG = '010200000200030403040103020000'
 
 
 def main():
@@ -110,6 +120,12 @@ def main():
     putp(13, 7, 1, 0x518)       # SOCK
     putp(14, 13, 3)             # ARM
     putp(15, 14, 3)             # DISARM
+    put(0x600, bytes([0, 24, 0, 0, 0, 0, 0, 0]))  # A2-3749: port 24 reserve 0
+    putp(20, 11, 1, 0x600)       # LISTEN_Q second listener
+    putp(21, 15, 4, 1)           # NETOP_QUOTA fd4 reserve 1
+    putp(22, 8, 4, 0)            # NETOP_SSTAT fd4
+    putp(23, 13, 4)              # NETOP_ARM fd4
+    putp(24, 8, 4, 0)            # NETOP_SSTAT fd4
     steps = [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (3, 6),
              (4, 7), (3, 8), (6, 9), (7, 10), (8, 11), (9, 12), (10, 13),
              (11, 14), (12, 15), (13, 16), (3, 17)]
@@ -171,9 +187,9 @@ start: sei
  sta TMP
  tax
  lda OFT_REFNUM,x
- sta RES+80
+ sta RES+100
  lda TMP
- sta RES+81
+ sta RES+101
  ; free fds 4-7 and their OFT entries, then two legacy ACCEPTs on fd 3
  ldy #4
 @free: sty P_FD
@@ -213,6 +229,51 @@ start: sei
  sta RES+%d
 ''' % (claim, (0x400 + 12 * 8) & 0xFF, (0x400 + 12 * 8) >> 8,
        slot * 4, slot * 4 + 1, slot * 4 + 2, slot * 4 + 3))
+    # A2-3749 KERN-01 segment: fd4 listener created claimed-deaf by
+    # LISTEN_Q, claim cleared to model a legacy listener, then
+    # QUOTA -> STAT -> ARM -> STAT (slots 20-24).
+    asm.append('''
+ lda #$%02X
+ sta K_PARMLO
+ lda #$%02X
+ sta K_PARMHI
+ jsr NET_SYSCALL
+ sta RES+80
+ lda K_RESULT_ERR
+ sta RES+81
+ lda K_RESULT
+ sta RES+82
+ lda LOGN
+ sta RES+83
+ lda #4
+ sta P_FD
+ lda #2
+ sta P_PID
+ jsr PRC_GET_FDOBJ
+ tax
+ stz OFT_REFNUM,x
+''' % ((0x400 + 20 * 8) & 0xFF, (0x400 + 20 * 8) >> 8))
+    for slot, bi in ((21, 21), (22, 22), (23, 23), (24, 24)):
+        off = (slot - 20) * 4 + 80 + 4
+        # slots 20..24 map to RES offsets 80,84,88,92,96 via EXPECT order;
+        # slot20 was stored at RES+96 above, so shift: use 80/84/88/92 for
+        # slots 21-24 by storing slot20 at 96 and adjusting EXPECT reads
+        # is fragile -- instead store sequentially from RES+80.
+        off = 80 + (slot - 20) * 4
+        asm.append('''
+ lda #$%02X
+ sta K_PARMLO
+ lda #$%02X
+ sta K_PARMHI
+ jsr NET_SYSCALL
+ sta RES+%d
+ lda K_RESULT_ERR
+ sta RES+%d
+ lda K_RESULT
+ sta RES+%d
+ lda LOGN
+ sta RES+%d
+''' % ((0x400 + bi * 8) & 0xFF, (0x400 + bi * 8) >> 8, off, off + 1, off + 2, off + 3))
     asm.append('''
 .export halt
 halt: jmp halt
@@ -312,8 +373,8 @@ stub:
                 print('FAIL %s: fail=%02x val=%02x calls=%d (want fail=%02x val=%02x calls=%d)' %
                       (name, res[o + 1], res[o + 2], res[o + 3], fail, val, calls))
                 fails += 1
-        if res[80:82] != b'\x81\x01':
-            print('FAIL listener OFT_REFNUM/slot: %s' % res[80:82].hex())
+        if res[100:102] != b'\x81\x01':
+            print('FAIL listener OFT_REFNUM/slot: %s' % res[100:102].hex())
             fails += 1
         if lg[0] != 11 or lg[1:17].hex() != OPLOG or lg[33:49].hex() != ARGLOG or lg[65:81].hex() != MODELOG:
             print('FAIL driver log: n=%d ops=%s args=%s modes=%s' %
