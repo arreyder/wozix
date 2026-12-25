@@ -27,18 +27,18 @@ SECTIONS {
     INCLUDE rodata.ld
     INCLUDE data.ld
     INCLUDE bss.ld
-    /* A2-3648/A2-3649/A2-3660: no-storage aliases into pdos.c's static pools
-       for minix_rw.c (direct-vfs patch 0022). The ASSERTs below fail the link
-       if the pdos.c .bss layout drifts away from these offsets. A2-3660's
-       alias-invalidation text (+39 B plain / +3 B tmpfs) is offset by the
-       per-variant b59asm .bss pad (32/68 B); B59_ALIAS_DELTA is 39 plain and
-       3 tmpfs, keeping both pools at their existing addresses. */
-    pd_resolved_ram = __bss_start + 0x994 - B59_ALIAS_DELTA;
-    pd_scratch = __bss_start + 0xa08 - B59_ALIAS_DELTA;
-    ASSERT(pd_resolved_ram == pd + 0x92b,
-           "pd_resolved_ram offset must match pdos resolved[] (pd+0x92b)")
-    ASSERT(pd_scratch == pd + 0x99f,
-           "pd_scratch offset must match pdos scratch (pd+0x99f)")
+    /* A2-3648/A2-3649/A2-3660/A2-3699: no-storage aliases into pdos.c's static
+       pools for minix_rw.c (direct-vfs patch 0022). A2-3699 compiled the
+       __mos__ cache counters out, shrinking pd_t by 8 B; pinning both pools
+       relative to the global pd symbol keeps them independent of the
+       per-variant b59asm .bss pad. The ASSERTs fail the link if the pdos.c
+       .bss layout drifts away. */
+    pd_resolved_ram = pd + 0x923;
+    pd_scratch = pd + 0x997;
+    ASSERT(pd_resolved_ram == pd + 0x923,
+           "pd_resolved_ram offset must match pdos resolved[] (pd+0x923)")
+    ASSERT(pd_scratch == pd + 0x997,
+           "pd_scratch offset must match pdos scratch (pd+0x997)")
     INCLUDE noinit.ld
     .bank59_zpsave 0xbcb0 (NOLOAD) : { KEEP(*(.bank59_zpsave)) } >abi
     .bank59_mbox   0xbcd0 (NOLOAD) : { KEEP(*(.bank59_mbox)) } >abi

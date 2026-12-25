@@ -182,13 +182,21 @@ back to main. The bank saves $00–1F at $BCB0, uses the linker mailbox
 at $BCD0 and a downward software stack gated to 800 B at $BCE0–BFFF
 (top $C000; the fixed page occupies the 224 B below the gate floor). The caller's
 mailbox is main $BF10. Account separately for copy scratch $F7–FC.
-The linked Bank-59 image ends at `$B392` in the merged `--tmpfs` build
-(2334 B below the fixed page `$BCB0`) and at `$B3A6` in the plain build
-(2314 B below; A2-3676 moved the fixed ABI page from `$BBD0-$BBFF` to
-`$BCB0-$BCDF` inside the 224 B below the 800 B gate floor (+224 B); only
-the absolute fixed-page address operands change (no instruction-size or
-BSS-layout change), leaving `pd`/`resolved`/`scratch`, cached-zone page
-offsets and cycle paths identical;
+The linked Bank-59 image ends at `$B18A` in the merged `--tmpfs` build
+(2854 B below the fixed page `$BCB0`) and at `$B19E` in the plain build
+(2834 B below; A2-3699 reclaimed 520 B on both variants by compiling out
+the host-only cache counters, specializing the 2-slot LRU (patch 0023),
+looping `mnt_attach`'s superblock copy and sharing/looping
+`mx_zone_slot_dbl` helpers in `b59asm.s`, and pinning the pdos aliases
+relative to `pd` in `b59.ld`; the `.bss` pad was trimmed 19 B so
+`pd.fs.cache` keeps its pre-reclaim page offset (`pd` low byte `$F5`
+plain / `$E1` `--tmpfs`), and the 8-phase `ls`/`ls -l` cycle check shows
+-1.5% to -2.1% with identical output and SmartPort counts;
+A2-3676 moved the fixed ABI page from `$BBD0-$BBFF` to `$BCB0-$BCDF`
+inside the 224 B below the 800 B gate floor (+224 B), changing only the
+absolute fixed-page address operands (no instruction-size or BSS-layout
+change) and leaving `pd`/`resolved`/`scratch`, cached-zone page offsets
+and cycle paths identical;
 A2-3624 reclaimed 1,033 B tmpfs / 1,061 B plain, A2-3637's
 65C02 `mx_zone_slot_dbl` reclaimed 795 B more on both, and A2-3638 spent
 27 B on a `.bss` alignment pad that restores the cached-zone page offsets

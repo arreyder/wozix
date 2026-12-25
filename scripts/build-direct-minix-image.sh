@@ -255,10 +255,8 @@ echo "== VFS bank: pdos.c on the pinned Minix library =="
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59p1.s" -o b59p1.o
     "$L/mos-common-clang" -mcpu=mos65c02 -c "$V/b59stub.s" -o b59stub.o
     b59_asm_flags=()
-    b59_alias_delta=39
     if [ -n "$TMPFS" ]; then
         b59_asm_flags=(-Wa,-defsym,A2_TMPFS=1)
-        b59_alias_delta=3
     fi
     "$L/mos-common-clang" -mcpu=mos65c02 "${b59_asm_flags[@]}" \
         -c "$ROOT/os/maux/direct/b59asm.s" -o b59asm.o
@@ -304,12 +302,11 @@ PYCODE
         -Wl,--gc-sections -Wl,-Map=b59.map -o b59.bin \
         "$ROOT/os/maux/direct/b59_direct.c" "$ROOT/os/maux/direct/pdos.c" \
         "$V/minix_rw.c" "$V/minix_ro.c" b59stub.o b59p1.o b59asm.o b59tb.o \
-        -Wl,--defsym=B59_ALIAS_DELTA="$b59_alias_delta" \
         -Wl,--defsym=UP_BUFHI="$up_bufhi" -Wl,--defsym=KB_XFERHI=$((kb_xfer >> 8)) -Wl,--defsym=TB_SLOTS=2 \
         -Wl,--start-group -lc -Wl,--end-group -linit-stack
-    # A2-3649: the patch-0022 extern aliases must land on pdos.c's real
-    # resolved[]/scratch pools; b59.ld pins the __bss_start offsets, this
-    # check catches a later pdos.c layout move behind the linker script.
+    # A2-3649/A2-3699: the patch-0022 extern aliases must land on pdos.c's
+    # real resolved[]/scratch pools; b59.ld pins their pd-relative offsets and
+    # this check catches a later pdos.c layout move behind the linker script.
     "$L/llvm-nm" -n b59.bin.elf | awk '
         $3 == "pd_resolved_ram" { alias_r = $1 }
         $3 == "resolved"        { real_r = $1 }

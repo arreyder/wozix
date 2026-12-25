@@ -446,54 +446,33 @@ mnt_attach:
         bne     1f
         lda     #$27
         rts
-1:      ldy     #0
-        lda     ($02),y
-        sta     pd+12
+1:      ; A2-3699: three contiguous superblock runs (sb 0..1 -> pd 12..13,
+        ; sb 4..9 -> pd 14..19, sb 16..23 -> pd 22..29) copied in loops
+        ; instead of 16 unrolled load/store pairs.
+        ldy     #0
+        ldx     #12
+1:      lda     ($02),y
+        sta     pd,x
         iny
-        lda     ($02),y
-        sta     pd+13
+        inx
+        cpx     #14
+        bne     1b
         ldy     #4
-        lda     ($02),y
-        sta     pd+14
+        ldx     #14
+1:      lda     ($02),y
+        sta     pd,x
         iny
-        lda     ($02),y
-        sta     pd+15
-        ldy     #6
-        lda     ($02),y
-        sta     pd+16
-        iny
-        lda     ($02),y
-        sta     pd+17
-        ldy     #8
-        lda     ($02),y
-        sta     pd+18
-        iny
-        lda     ($02),y
-        sta     pd+19
+        inx
+        cpx     #20
+        bne     1b
         ldy     #16
-        lda     ($02),y
-        sta     pd+22
+        ldx     #22
+1:      lda     ($02),y
+        sta     pd,x
         iny
-        lda     ($02),y
-        sta     pd+23
-        ldy     #18
-        lda     ($02),y
-        sta     pd+24
-        iny
-        lda     ($02),y
-        sta     pd+25
-        ldy     #20
-        lda     ($02),y
-        sta     pd+26
-        iny
-        lda     ($02),y
-        sta     pd+27
-        iny
-        lda     ($02),y
-        sta     pd+28
-        iny
-        lda     ($02),y
-        sta     pd+29
+        inx
+        cpx     #30
+        bne     1b
         lda     pd+22
         cmp     #$78
         bne     9f
@@ -1442,20 +1421,21 @@ pd_div86400:
 .Ldbl_idx:  .zero 2
 .Ldbl_off:  .zero 2
 .Ldbl_sub:  .zero 4
-        ; A2-3638/A2-3649/A2-3660: restore the pre-reclaim .bss alignment.
-        ; The earlier reclaims moved the following .bss symbols (the cached
-        ; zone buffers used by the kernel bulk-copy LDA abs,X loops, adding
-        ; page-cross cycles to ls -al /bin).  A2-3651's 71 B pad put pd and
-        ; the cache data back on their original page offsets; A2-3660's
-        ; alias-invalidation text grows .text by 39 B plain / 3 B tmpfs, so
-        ; the per-variant pad (32 plain / 68 tmpfs) keeps pd/resolved/scratch
-        ; at the same addresses and keeps the 2,090 B plain / 2,110 B tmpfs
-        ; Bank-59 headroom.  The build passes -Wa,-defsym,A2_TMPFS=1 for the
-        ; merged tmpfs bank; test-b59-asm.sh takes the plain branch.
+.Ldbl_mut:  .zero 1
+        ; A2-3638/A2-3649/A2-3660/A2-3699: keep pd.fs.cache on its original
+        ; page offset.  The cached-zone buffers inside pd.fs.cache are copied
+        ; by the kernel bulk-copy LDA abs,X loops, whose page-cross cycle
+        ; count depends on their low byte.  A2-3699 shrinks .text by 494 B
+        ; and adds 1 B here (.Ldbl_mut), so the old 32/68 B pad is reduced by
+        ; 19 B to put pd back on its pre-reclaim low byte ($F5 plain / $E1
+        ; tmpfs) and keep every cache buffer page offset unchanged; the pad
+        ; shrink also frees 19 more bytes.  The build passes
+        ; -Wa,-defsym,A2_TMPFS=1 for the merged tmpfs bank; test-b59-asm.sh
+        ; takes the plain branch.
         .ifdef  A2_TMPFS
-        .zero   68
+        .zero   49
         .else
-        .zero   32
+        .zero   13
         .endif
 
         .section .text.b59asm_dbl,"ax",@progbits
@@ -1485,8 +1465,10 @@ mx_zone_slot_dbl:
         sta     .Ldbl_out
         lda     $0b
         sta     .Ldbl_out+1
-        jsr     .Ldbl_load_in8
         lda     $08
+        sta     .Ldbl_mut
+        jsr     .Ldbl_load_in8
+        lda     .Ldbl_mut
         bne     .Ldbl_rw
 .Ldbl_ro:
         lda     .Ldbl_z
@@ -1496,14 +1478,14 @@ mx_zone_slot_dbl:
         beq     .Ldbl_set_hole
         jsr     .Ldbl_valid
         bne     .Ldbl_ret_eio
-        jsr     .Ldbl_fetch_ro
+        jsr     .Ldbl_fetch
         bne     .Ldbl_ret_eio
         jsr     .Ldbl_add_idx
         jsr     .Ldbl_read_sub
         beq     .Ldbl_set_hole
         jsr     .Ldbl_valid
         bne     .Ldbl_ret_eio
-        jsr     .Ldbl_fetch_ro
+        jsr     .Ldbl_fetch
         bne     .Ldbl_ret_eio
         jmp     .Ldbl_finish
 .Ldbl_set_hole:
@@ -1536,7 +1518,7 @@ mx_zone_slot_dbl:
         jsr     .Ldbl_alloc
         beq     .Ldbl_ret_enospc
         jsr     .Ldbl_store_in8
-        jsr     .Ldbl_fetch_mut
+        jsr     .Ldbl_fetch
         bne     .Ldbl_ret_eio
         jsr     .Ldbl_zero_ptr
         stz     .Ldbl_z
@@ -1545,7 +1527,7 @@ mx_zone_slot_dbl:
         stz     .Ldbl_z+3
         bra     .Lrw_sub_zero
 .Lrw_existing:
-        jsr     .Ldbl_fetch_mut
+        jsr     .Ldbl_fetch
         bne     .Ldbl_ret_eio
         jsr     .Ldbl_add_idx
         jsr     .Ldbl_read_sub
@@ -1560,7 +1542,7 @@ mx_zone_slot_dbl:
         dex
         bpl     .Lrw_cpy_zs
         jsr     .Ldbl_load_in8
-        jsr     .Ldbl_fetch_mut
+        jsr     .Ldbl_fetch
         bne     .Ldbl_ret_eio
         jsr     .Ldbl_add_idx
         ldy     #3
@@ -1577,12 +1559,12 @@ mx_zone_slot_dbl:
         sta     .Ldbl_z,x
         dex
         bpl     .Lrw_cpy_sz
-        jsr     .Ldbl_fetch_mut
+        jsr     .Ldbl_fetch
         bne     .Ldbl_ret_eio
         jsr     .Ldbl_zero_ptr
         bra     .Ldbl_finish
 .Lrw_sub_nonzero:
-        jsr     .Ldbl_fetch_mut
+        jsr     .Ldbl_fetch
         bne     .Ldbl_ret_eio
 .Ldbl_finish:
         lda     .Ldbl_ptr
@@ -1649,7 +1631,7 @@ mx_zone_slot_dbl:
         ora     .Ldbl_z+2
         ora     .Ldbl_z+3
         rts
-.Ldbl_fetch_mut:
+.Ldbl_fetch:
         lda     .Ldbl_fs
         sta     $02
         lda     .Ldbl_fs+1
@@ -1660,28 +1642,13 @@ mx_zone_slot_dbl:
         sta     $05
         ldx     .Ldbl_z+1
         lda     .Ldbl_z
-        jsr     mx_cache_get_mut
-        lda     $02
-        sta     .Ldbl_ptr
-        lda     $03
-        sta     .Ldbl_ptr+1
-        lda     $02
-        ora     $03
-        beq     .Lfetch_fail
-        lda     #0
-        rts
-.Ldbl_fetch_ro:
-        lda     .Ldbl_fs
-        sta     $02
-        lda     .Ldbl_fs+1
-        sta     $03
-        lda     .Ldbl_z+2
-        sta     $04
-        lda     .Ldbl_z+3
-        sta     $05
-        ldx     .Ldbl_z+1
-        lda     .Ldbl_z
+        ldy     .Ldbl_mut
+        bne     .Lfetch_mut
         jsr     mx_cache_get
+        bra     .Lfetch_got
+.Lfetch_mut:
+        jsr     mx_cache_get_mut
+.Lfetch_got:
         lda     $02
         sta     .Ldbl_ptr
         lda     $03
@@ -1738,43 +1705,36 @@ mx_zone_slot_dbl:
         sta     $04
         lda     .Ldbl_fs+1
         sta     $05
+        ; z < s_zones (4-byte little-endian compare, high byte first)
         ldy     #23
+        ldx     #3
+.Lv_zloop:
         lda     ($04),y
-        cmp     .Ldbl_z+3
+        cmp     .Ldbl_z,x
         bcc     .Lv_invalid
         bne     .Lv_check_first
         dey
-        lda     ($04),y
-        cmp     .Ldbl_z+2
-        bcc     .Lv_invalid
-        bne     .Lv_check_first
-        dey
-        lda     ($04),y
-        cmp     .Ldbl_z+1
-        bcc     .Lv_invalid
-        bne     .Lv_check_first
-        dey
-        lda     ($04),y
-        cmp     .Ldbl_z
-        bcc     .Lv_invalid
-        beq     .Lv_invalid
+        dex
+        bpl     .Lv_zloop
+        bra     .Lv_invalid
 .Lv_check_first:
         lda     .Ldbl_z+2
         ora     .Ldbl_z+3
         bne     .Lv_ok
+        ; z >= s_firstdatazone (z high word is zero here)
         ldy     #13
         lda     ($04),y
         cmp     .Ldbl_z+1
         bcc     .Lv_ok
         bne     .Lv_invalid
-        ldy     #12
+        dey
         lda     ($04),y
         cmp     .Ldbl_z
-        bcc     .Lv_ok
         beq     .Lv_ok
-.Lv_invalid:
-        lda     #1
-        rts
+        bcs     .Lv_invalid
 .Lv_ok:
         lda     #0
+        rts
+.Lv_invalid:
+        lda     #1
         rts

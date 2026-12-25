@@ -19,7 +19,11 @@ scripts/direct-vfs-src.sh "$W/vfs"
     -I "$W/vfs/os/maux/vfs" -c -o "$W/asm_test_layout.o" \
     os/maux/direct/test/asm_test_layout.c
 "$L/mos-sim-clang" -mcpu=mos65c02 -Oz -fno-lto -c -o "$W/b59asm.o" os/maux/direct/b59asm.s
-"$L/mos-sim-clang" -mcpu=mos65c02 -Os -o "$W/asm_test" os/maux/direct/test/asm_test.c "$W/b59asm.o"
+# A2-3699: -fno-jump-tables is the A2-1256 mos-sim workaround, not a code
+# change. mos-sim applies the NMOS JMP (abs) page-wrap to JMP (abs,X);
+# llvm-mos emits page-crossing jump tables for the 65C02, and the smaller
+# Bank-59 asm moved the test's jump table onto 0x7aff in mos-sim's layout.
+"$L/mos-sim-clang" -mcpu=mos65c02 -Os -fno-jump-tables -o "$W/asm_test" os/maux/direct/test/asm_test.c "$W/b59asm.o"
 out=$(mos-sim --cmos "$W/asm_test" || true)
 echo "$out"
 case "$out" in *", 0 failed"*) echo "test-b59-asm: PASS" ;; *) echo "test-b59-asm: FAIL"; exit 1 ;; esac
