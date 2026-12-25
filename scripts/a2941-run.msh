@@ -23,7 +23,8 @@ rm -rf /tmp/churn
 echo CHURN-RM-RC=$?
 echo CHURN-LEFT=$(ls /tmp | wc -l)
 echo CHURN-RM-DONE
-mem -b 59 BCD0 304 > /root/a2941-stack.txt
+# A2-3700: the stack window starts at $BCE0; $BCD0-$BCDF is the live ABI mailbox.
+mem -b 59 BCE0 800 > /root/a2941-stack.txt
 echo STACK-RC=$?
 echo "== telemetry after the churn" >> $log
 vmstat >> $log

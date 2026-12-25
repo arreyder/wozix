@@ -39,7 +39,8 @@ def write(rd, name, data):
 
 
 def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False,
-              used=576, prompt_df_bad=False, df_delta_big=False):
+              used=576, prompt_df_bad=False, df_delta_big=False,
+              mbox_nonzero=False, guard_dirty=False, old_dump=False):
     payload = b"".join(b"A2-925-SOAK-%04d\n" % i for i in range(64))
     write(rd, "a2925-payload.bin", payload)
     write(rd, "dl1.bin", payload)                        # cp-copied, raw
@@ -76,10 +77,19 @@ def synthetic(rd, irqs=1234, overruns=0, drops=0, extra_msh=False, corrupt=False
           "ProcBanks:      3072        448       1920        704       2624  (7/48 banks)\n")
 
     out = []
-    for row in range(19):
-        base = 0xBCD0 + row * 16
+    if mbox_nonzero:
+        # A2-3676/A2-3700: the live ABI mailbox at $BCD0-$BCDF may be nonzero;
+        # the checker must ignore the fixed page below the $BCE0 stack floor.
+        bs = [0xAA] * 16
+        out.append("BCD0: %s A2-3700-MBOX" % " ".join("%02X" % b for b in bs))
+    start = 0xBCD0 if old_dump else 0xBCE0
+    span = 304 if old_dump else 800
+    for row in range(span // 16):
+        base = start + row * 16
         bs = [0xAA if (0xC000 - used) <= addr < 0xC000 else 0
               for addr in range(base, base + 16)]
+        if guard_dirty and base == 0xBCF0:
+            bs[15] = 0xAA                         # $BCFF in the guard band
         text = "".join(chr(b) if 32 <= (b & 0x7F) < 127 else "." for b in bs)
         out.append("%04X: %s %s" % (base, " ".join("%02X" % b for b in bs), text))
     write(rd, "stack59.txt", "\n".join(out) + "\n")
@@ -185,11 +195,19 @@ def main():
         else:
             bad += 1
             print("FAIL synthetic run rejected rc=%d\n%s" % (rc, out))
-        if "touched 576 of 1024" in out and "448 bytes free" in out:
-            print("ok   the bank-59 stack math (576 used, 448 free)")
+        if "touched 576 of 800 gated bytes" in out and "448 bytes free" in out:
+            print("ok   the bank-59 stack math (576 used of 800, 448 B top-KiB free)")
         else:
             bad += 1
             print("FAIL stack math missing from the scorecard")
+        shutil.rmtree(rd); os.makedirs(rd)
+        synthetic(rd, mbox_nonzero=True)
+        rc, out = run_checker(rd)
+        if rc == 0 and "0 failed" in out:
+            print("ok   a nonzero live ABI mailbox at $BCD0 is ignored")
+        else:
+            bad += 1
+            print("FAIL nonzero $BCD0 mailbox was scored as stack rc=%d\n%s" % (rc, out))
         if "note df accounting" in out and "equals the churn's end state" in out:
             print("ok   the df accounting is reported and the prompt-level df settles it")
         else:
@@ -210,6 +228,12 @@ def main():
              "equals the churn's end state"),
             ("a churn df delta beyond the log's growth", dict(df_delta_big=True),
              "within the guest log's growth"),
+            ("a stack spill at the $BCE0 floor", dict(used=800),
+             "soft stack touched"),
+            ("a dirty $BCE0-$BCFF guard band", dict(guard_dirty=True),
+             "soft stack touched"),
+            ("an old-format dump starting at $BCD0", dict(old_dump=True),
+             "dumped completely"),
         ):
             shutil.rmtree(rd); os.makedirs(rd)
             synthetic(rd, **kwargs)

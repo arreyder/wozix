@@ -36,6 +36,32 @@ def enc_console(data):
     return bytes((0x0D if b == 0x0A else b) | 0x80 for b in data)
 
 
+STACK_BASE = 0xBCE0
+STACK_TOP = 0xC000
+STACK_LIMIT = 800
+STACK_GUARD = 32
+
+
+def scan_stack(dec):
+    """Score the gated bank-59 stack window $BCE0-$BFFF.
+
+    A2-3676 moved the fixed ABI page (including the live $BCD0-$BCDF mailbox)
+    to $BCB0-$BCDF, so only $BCE0-$BFFF is stack. A2-3700 starts the scan at
+    $BCE0 and keeps the 32 B bottom guard band clean so an $BCE0 spill fails.
+    Returns (depth, complete, guard_ok).
+    """
+    data = {}
+    for m in re.finditer(r"^([0-9A-F]{4}):\s*((?:[0-9A-F]{2} )*[0-9A-F]{2})", dec, re.M):
+        base = int(m.group(1), 16)
+        for i, h in enumerate(m.group(2).split()):
+            data[base + i] = int(h, 16)
+    stk = [data.get(a) for a in range(STACK_BASE, STACK_TOP)]
+    if not all(v is not None for v in stk):
+        return 0, False, False
+    low = next((i for i, b in enumerate(stk) if b), len(stk))
+    return len(stk) - low, True, not any(stk[:STACK_GUARD])
+
+
 def posix_cksum(data):
     table = []
     for i in range(256):
@@ -116,23 +142,17 @@ def tail_checks(sc, tr, last, rd):
 
     raw = read(os.path.join(rd, "stack59.txt"), binary=True)
     dec = dec_console(raw).decode("latin-1")
-    depth = 0
-    found = False
-    rows = re.findall(r"^([0-9A-F]{4}):\s*((?:[0-9A-F]{2} )*[0-9A-F]{2})", dec, re.M)
-    for addr, hexes in rows:
-        for k, h in enumerate(hexes.split()):
-            if int(h, 16):
-                depth = 0xC000 - (int(addr, 16) + k)
-                found = True
-                break
-        if found:
-            break
-    if not rows:
-        sc.check(False, "the bank-59 stack dump is readable", repr(dec[:80]))
+    depth, complete, guard_ok = scan_stack(dec)
+    if not complete:
+        sc.check(False, "the bank-59 stack dump is readable",
+                 "incomplete $BCE0-$BFFF window: %r" % dec[:80])
     else:
-        sc.check(depth <= 800, "the bank-59 soft stack stayed within 800 bytes",
-                 "%d of 1024 touched (all zeros in the window: depth 0)" % depth)
-        sc.note("stack depth", "%d bytes (the A2-906 gate is 800)" % depth)
+        sc.check(guard_ok and depth < STACK_LIMIT,
+                 "the bank-59 soft stack stayed within 800 bytes",
+                 "%d of 800 gated bytes touched (all zeros: depth 0; 32 B guard "
+                 "band $BCE0-$BCFF %s)" % (depth, "clean" if guard_ok else "dirty"))
+        sc.note("stack depth", "%d bytes (the A2-906 gate is 800; 32 B guard "
+                "band kept zero => used <= 768)" % depth)
 
     summary = read(os.path.join(rd, "summary.txt")).strip()
     sc.check("why=halt seen" in summary, "the run stopped on the halt", summary)
@@ -259,25 +279,18 @@ def main():
     # ------------------------------------------------------- the stack dump
     raw = read(os.path.join(rd, "stack59.txt"), binary=True)
     dec = dec_console(raw).decode("latin-1")
-    depth = None
-    m = re.search(r"^BCD0:\s*(.*)$", dec, re.M)
-    if m:
-        # mem's dump lines are `ADDR: xx xx ...`; find the first nonzero byte
-        rows = re.findall(r"^([0-9A-F]{4}):\s*((?:[0-9A-F]{2} )*[0-9A-F]{2})", dec, re.M)
-        for addr, hexes in rows:
-            for k, h in enumerate(hexes.split()):
-                if int(h, 16):
-                    depth = 0xC000 - (int(addr, 16) + k)
-                    break
-            if depth is not None:
-                break
-    if depth is None:
-        sc.check(False, "the bank-59 stack dump is readable", repr(dec[:80]))
+    depth, complete, guard_ok = scan_stack(dec)
+    if not complete:
+        sc.check(False, "the bank-59 stack dump is readable",
+                 "incomplete $BCE0-$BFFF window: %r" % dec[:80])
     else:
-        sc.check(depth <= 800,
+        sc.check(guard_ok and depth < STACK_LIMIT,
                  "the bank-59 soft stack stayed within 800 bytes",
-                 "%d of 1024 touched, first nonzero at $%04X" % (depth, 0xC000 - depth))
-        sc.note("stack depth", "%d bytes (the A2-906 gate is 800)" % depth)
+                 "%d of 800 gated bytes touched, first nonzero at $%04X "
+                 "(32 B guard band $BCE0-$BCFF %s)"
+                 % (depth, 0xC000 - depth, "clean" if guard_ok else "dirty"))
+        sc.note("stack depth", "%d bytes (the A2-906 gate is 800; 32 B guard "
+                "band kept zero => used <= 768)" % depth)
 
     # ------------------------------------------------------- closure
     summary = read(os.path.join(rd, "summary.txt")).strip()

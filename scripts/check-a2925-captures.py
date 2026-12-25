@@ -318,19 +318,27 @@ def main():
              "%d GETs" % len(gets))
 
     # ---- bank-59 soft stack ---------------------------------------------
+    # A2-3700: $BCB0-$BCDF is the fixed ABI page (the $BCD0-$BCDF mailbox is
+    # live and may be nonzero); only the 800 B gated window $BCE0-$BFFF is
+    # stack. Require the full window and a clean 32 B bottom guard band, so a
+    # spill past $BCE0 fails (used would reach 800).
     data = {}
     for m in re.finditer(r"^([0-9A-F]{4}):((?: [0-9A-F]{2})+)", stack, re.M):
         addr = int(m.group(1), 16)
         for i, b in enumerate(m.group(2).split()):
             data[addr + i] = int(b, 16)
-    have = [data.get(a) for a in range(0xBCD0, 0xBE00)]
-    sc.check(all(v is not None for v in have),
-             "the bank-59 soft stack dumped completely ($BCD0-$BDFF)",
-             "%d bytes" % sum(1 for v in have if v is not None))
-    low = next((0xBCD0 + i for i, b in enumerate(have) if b), None)
+    have = [data.get(a) for a in range(0xBCE0, 0xC000)]
+    complete = all(v is not None for v in have)
+    sc.check(complete,
+             "the bank-59 soft stack dumped completely ($BCE0-$BFFF)",
+             "%d of 800 bytes" % sum(1 for v in have if v is not None))
+    low = (next((0xBCE0 + i for i, b in enumerate(have) if b), None)
+           if complete else None)
     used = (0xC000 - low) if low is not None else 0
-    sc.check(0 < used <= 800,
-             "the bank's soft stack touched %d of 1024 bytes (limit 800)" % used,
+    guard_ok = complete and not any(have[:32])
+    sc.check(complete and guard_ok and 0 < used < 800,
+             "the bank's soft stack touched %d of 800 gated bytes $BCE0-$BFFF "
+             "(limit 800, 32 B guard band $BCE0-$BCFF kept zero => used <= 768)" % used,
              "first nonzero at $%04X" % low if low else "never used")
     sc.check(1024 - used >= 20,
              "soft-stack headroom is at least 20 bytes", "%d bytes free" % (1024 - used))

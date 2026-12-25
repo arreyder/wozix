@@ -86,11 +86,13 @@ def build(dirname):
     with open(os.path.join(dirname, "transcript.txt"), "w") as f:
         f.write("".join(tr))
 
-    # mem's dump: 16 bytes a line from $BCD0; the first nonzero at $BDC0
-    # (576 bytes of stack touched, the A2-926 measurement's shape)
-    dump = []
-    for i in range(0, 0x130, 16):
-        addr = 0xBCD0 + i
+    # mem's dump: 16 bytes a line over the full 800 B $BCE0-$BFFF window; the
+    # first nonzero at $BDC0 (576 bytes touched, the A2-926 measurement's
+    # shape). A live nonzero ABI mailbox row at $BCD0 is included to prove it
+    # is ignored (A2-3676 moved the fixed page there; A2-3700 scans $BCE0+).
+    dump = ["BCD0: %s" % " ".join(["AA"] * 16)]
+    for i in range(0, 0x320, 16):
+        addr = 0xBCE0 + i
         if addr < 0xBDC0:
             dump.append("%04X: %s" % (addr, " ".join(["00"] * 16)))
         elif addr == 0xBDC0:
@@ -138,9 +140,9 @@ def build_tail(dirname):
     tr.append("System halted -- it is safe to reset.\n")
     with open(os.path.join(dirname, "transcript.txt"), "w") as f:
         f.write("".join(tr))
-    dump = []
-    for i in range(0, 0x130, 16):
-        addr = 0xBCD0 + i
+    dump = ["BCD0: %s" % " ".join(["AA"] * 16)]
+    for i in range(0, 0x320, 16):
+        addr = 0xBCE0 + i
         if addr < 0xBDC0:
             dump.append("%04X: %s" % (addr, " ".join(["00"] * 16)))
         elif addr == 0xBDC0:
@@ -268,15 +270,36 @@ def main():
     def deep_stack(d):
         p = os.path.join(d, "stack59.txt")
         dump = []
-        for i in range(0, 0x130, 16):
-            addr = 0xBCD0 + i
-            if addr == 0xBCD0:
-                # a nonzero at the very bottom: 815 bytes touched, over the gate
-                dump.append("%04X: 00 01 %s" % (addr, " ".join(["00"] * 14)))
+        for i in range(0, 0x320, 16):
+            addr = 0xBCE0 + i
+            if addr == 0xBCE0:
+                # a nonzero at the $BCE0 floor: 800 bytes touched (spill > gate)
+                dump.append("%04X: 01 %s" % (addr, " ".join(["00"] * 15)))
             else:
                 dump.append("%04X: %s" % (addr, " ".join(["00"] * 16)))
         open(p, "wb").write(check.enc_console(("\n".join(dump) + "\n").encode()))
     ok &= expect_fail("a stack over the gate", deep_stack, "soft stack stayed within 800")
+
+    def guard_dirty(d):
+        p = os.path.join(d, "stack59.txt")
+        dump = []
+        for i in range(0, 0x320, 16):
+            addr = 0xBCE0 + i
+            if addr == 0xBCF0:
+                dump.append("%04X: %s AA" % (addr, " ".join(["00"] * 15)))
+            else:
+                dump.append("%04X: %s" % (addr, " ".join(["00"] * 16)))
+        open(p, "wb").write(check.enc_console(("\n".join(dump) + "\n").encode()))
+    ok &= expect_fail("a dirty $BCE0-$BCFF guard band", guard_dirty,
+                      "soft stack stayed within 800")
+
+    def old_dump(d):
+        p = os.path.join(d, "stack59.txt")
+        dump = ["%04X: %s" % (0xBCD0 + i, " ".join(["00"] * 16))
+                for i in range(0, 0x130, 16)]
+        open(p, "wb").write(check.enc_console(("\n".join(dump) + "\n").encode()))
+    ok &= expect_fail("an old-format dump starting at $BCD0", old_dump,
+                      "stack dump is readable")
     ok &= expect_fail("fsck not clean",
                       mutate_text("postrun.txt", "fsck.minix rc 0", "fsck.minix rc 1"),
                       "fsck.minix -f after the run")
