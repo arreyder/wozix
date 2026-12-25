@@ -58,6 +58,10 @@ set(WPU_PICO_STACK_SIZE 0x1000 CACHE STRING "Core-0 main stack (A2-1877/A2-1898,
 # target keeps host CI green).
 set(WPU_A2PICO2_SLOT1_ARMED OFF CACHE BOOL
     "Arm the Slot-1 fast WPU (A2-3627): CONTINUITY_VERIFIED descriptor + fast plane")
+# A2-3659: unseated bench latency self-test (gpio_set_inover + dbg_padoe).
+# Off by default and compiled OUT of pico-slot1 / pico-slot1-armed.
+set(WPU_SELFTEST_BENCH OFF CACHE BOOL
+    "Build the unseated Slot-1 bench latency self-test (A2-3659)")
 set(WPU_BUILD_COGS_OPEN ON CACHE BOOL
     "Build the clean-slate open CoGS firmware target (A2-1900)")
 
@@ -174,20 +178,27 @@ if (WPU_BUILD_COGS_OPEN)
 endif()
 endif() # NOT WPU_SLOT1_BOARD
 
-# A2-3598: standard A2Pico2 (RP2350B) Slot-1 non-booting WPU target.
-# PIO0 addr/read state machines (MIT-derived a2pico2_slot1.pio) latch
-# each ENBL cycle on Core 1; only Slot 1 DEVSEL reads ever drive
-# D0..D7. Core 0 is the armed fast-plane worker plus stdio telemetry
-# (Core 1 stays dedicated to the bus). Built only for PICO_BOARD=a2pico2.
+# A2-3598/A2-3659: standard A2Pico2 (RP2350B) Slot-1 non-booting WPU target
+# on the vendored upstream MIT oliverschmidt/a2pico @ 3dde515a core
+# (pico/vendor/a2pico/a2pico2.c + a2pico2.pio + a2pico.h, unmodified).
+# Upstream a2pico_init() owns the PIO0 addr/read/write state machines;
+# Core 1 serves Slot-1 DEVSEL reads from the 16-byte shadow bank and only
+# Slot 1 DEVSEL reads ever drive D0..D7. Core 0 runs the armed fast-plane
+# worker plus stdio telemetry. Built only for PICO_BOARD=a2pico2.
 if (WPU_SLOT1_BOARD)
-if (WPU_A2PICO2_SLOT1_ARMED)
+if (WPU_SELFTEST_BENCH)
+    set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1-selftest)
+    set(WPU_SLOT1_ARMED_EFFECTIVE 1)
+elseif (WPU_A2PICO2_SLOT1_ARMED)
     set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1-armed)
+    set(WPU_SLOT1_ARMED_EFFECTIVE 1)
 else()
     set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1)
+    set(WPU_SLOT1_ARMED_EFFECTIVE 0)
 endif()
 add_executable(${WPU_SLOT1_EXE}
     main_a2pico2_slot1.c
-    ../wpu_mmio.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/vendor/a2pico/a2pico2.c
     ../src/wpu_a2pico2_slot1_fast.c
     ../wpu_predict.c
     # A2-3603 SAFE-01: bus-safe startup gate consulted before arming.
@@ -197,11 +208,13 @@ add_executable(${WPU_SLOT1_EXE}
 target_include_directories(${WPU_SLOT1_EXE} PRIVATE
     ../include
     ..
-    ../../wpu-runtime/include)
-target_link_libraries(${WPU_SLOT1_EXE} PRIVATE pico_stdlib pico_multicore hardware_pio hardware_gpio hardware_structs hardware_clocks hardware_sync)
+    ../../wpu-runtime/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/vendor/a2pico)
+target_link_libraries(${WPU_SLOT1_EXE} PRIVATE pico_stdlib pico_multicore hardware_pio hardware_gpio hardware_structs hardware_clocks hardware_sync hardware_adc hardware_flash hardware_timer)
 target_compile_definitions(${WPU_SLOT1_EXE} PRIVATE
     PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE}
-    WPU_A2PICO2_SLOT1_ARMED=$<BOOL:${WPU_A2PICO2_SLOT1_ARMED}>)
+    WPU_A2PICO2_SLOT1_ARMED=$<BOOL:${WPU_SLOT1_ARMED_EFFECTIVE}>
+    WPU_SELFTEST_BENCH=$<BOOL:${WPU_SELFTEST_BENCH}>)
 target_compile_options(${WPU_SLOT1_EXE} PRIVATE
     -fstack-usage -fcallgraph-info=su)
 # A2-3643: execute the whole Slot-1 image (armed and un-armed, via
@@ -211,7 +224,7 @@ target_compile_options(${WPU_SLOT1_EXE} PRIVATE
 # it to RAM); verify with `picotool info -a` (RAM binary type).
 pico_set_binary_type(${WPU_SLOT1_EXE} copy_to_ram)
 pico_generate_pio_header(${WPU_SLOT1_EXE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/a2pico2_slot1.pio)
+    ${CMAKE_CURRENT_SOURCE_DIR}/vendor/a2pico/a2pico2.pio)
 pico_enable_stdio_usb(${WPU_SLOT1_EXE} ${WPU_PICO_USB_STDIO})
 if (WPU_PICO_USB_STDIO)
     pico_enable_stdio_uart(${WPU_SLOT1_EXE} 0)

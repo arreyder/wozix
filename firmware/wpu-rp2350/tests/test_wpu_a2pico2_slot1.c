@@ -12,8 +12,9 @@
  *     ROM shadow / SmartPort (non-booting), never claims PINMAP_PROBED
  *     while UNPROBED; shipped Slot 5 descriptor untouched.
  *
- * The PIO programs themselves are bench code (pico/a2pico2_slot1.pio);
- * what is proven here is the portable qualification logic they call.
+ * The PIO programs themselves are vendored upstream MIT code
+ * (pico/vendor/a2pico/a2pico2.pio, A2-3659); what is proven here is the
+ * portable qualification logic they call.
  */
 #include "wpu_a2pico2_slot1.h"
 #include "wpu_gpio_safe.h"

@@ -1,40 +1,62 @@
 /* main_a2pico2_slot1.c - standard A2Pico2 Slot-1 WPU firmware entry.
  *
- * MIT License - Copyright (c) 2026 Oliver Schmidt (https://a2retro.de/)
- * (upstream a2pico2.c/.pio bus semantics this entry adapts; see
- * include/wpu_a2pico2_slot1.h for the full notice and pinned commit
- * oliverschmidt/a2pico @ 3dde515a6b8d49f6dbe7855406b2f3e635e40a98).
+ * Runs on the vendored upstream MIT oliverschmidt/a2pico @
+ * 3dde515a6b8d49f6dbe7855406b2f3e635e40a98 core (pico/vendor/a2pico:
+ * a2pico.h, a2pico2.c, a2pico2.pio, unmodified).  Upstream a2pico_init()
+ * owns the 200 MHz clock, PIO0 addr/read/write state machines, pad setup
+ * (GPIO 2..22 PIO0, hysteresis off, 12 mA), GPIO_RESET both-edge release
+ * and re-arm, and the Core-1 launch.  The firmware builds on that:
  *
- * Shape (bench bring-up code; HOST tests cover the portable logic in
- * src/wpu_a2pico2_slot1.c, not the PIO timing here):
- *   - Build variant is compile-time gated: this entry requires the
- *     RP2350B board header (pico/boards/a2pico2.h, PICO_RP2350A=0).
- *   - Core 1 owns the time-critical bus: PIO0 addr SM latches
- *     A0..A11/R/W on each ENBL fall (a2pico2_slot1.pio) and raises
- *     IRQ_WRITE for write cycles; the delayed write SM samples D0..D7
- *     after the CPU setup delay; the C loop qualifies the window and
- *     only a Slot 1 DEVSEL read queues a reply byte for the read SM,
- *     which drives D0..D7 until ENBL rises. IOSEL, IOSTROBE,
- *     inactive-ENBL and write cycles never queue a reply, so D0..D7
- *     stay high-Z inputs for them.
- *   - Bus-safe gate (A2-3603 SAFE-01): the PIO machines are armed
- *     only inside the bus_timing_lock callback of
- *     wpu_bus_safe_start() for wpu_board_a2pico2_slot1(). While the
- *     descriptor is UNPROBED (no continuity record compiled in) the
- *     startup returns UNPROBED, no pad is touched by it, the SMs stay
- *     disabled, and the card remains input-only forever. GPIO_RESET
- *     fall releases unconditionally; rise re-arms only if locked.
- *   - Core 0 runs the armed fast-plane CRC32/SHA-256 worker
- *     (wpu_a2pico2_slot1_fast_worker_step) plus USB CDC stdio
- *     telemetry; it never touches the bus. Core 1 is dedicated to the
- *     bus: it only does bounded register service and publication, so
- *     $C094 STATUS stays served while a job is BUSY (A2-3630 BUS-01).
- *     The reset IRQ only records a generation bump/abort flag; Core 1
- *     poll applies the abort in the publishing context (IRQ-01).
+ *   - Bus-safe continuity gate BEFORE a2pico_init(): wpu_bus_safe_start()
+ *     validates the active board descriptor.  In the default UNPROBED
+ *     build (pico-slot1) it returns WPU_BUS_SAFE_UNPROBED and touches
+ *     nothing, so a2pico_init() is NEVER called: PIO/GPIOs stay untouched
+ *     and the card is 100% bus-silent (LED off, "armed=0 locked=0").
+ *     In the opt-in armed build (pico-slot1-armed) the CONTINUITY_VERIFIED
+ *     descriptor locks, then a2pico_resethandler(wpu_reset_handler) and
+ *     a2pico_init(wpu_slot1_board) run.
  *
- * Register window served on Core 1 is the portable wpu_mmio model
- * (fast MMIO profile at $C090-$C09F when seated in Slot 1). NOT
- * flashed by automation; owner flashing approval required.
+ *   - Core 1 (__time_critical_func(wpu_slot1_board)) NEVER calls
+ *     fast_poll(), never masks interrupts and never calls a helper on the
+ *     read hot path.  It serves Slot-1 DEVSEL $C090-$C09F reads from a
+ *     double-buffered 16-byte register shadow bank:
+ *         pico = a2pico_getaddr();
+ *         sh   = atomic_load(g_active_shadow);
+ *         reply = (reg == FIFO) ? g_fifo_next : sh[reg];
+ *         a2pico_putdata(reply);          <-- <= 15 ARM instructions
+ *     Non-$C09x reads (IOSEL/IOSTROBE) never call a2pico_putdata().  Write
+ *     cycles read the delayed write-SM byte with a bounded epoch-checked
+ *     wait, call wpu_a2pico2_slot1_fast_write(), and publish an updated
+ *     inactive shadow bank under a short lock.  Core 0 prepares the
+ *     inactive bank on completion publication (STATUS=DONE, RESULT,
+ *     OUT_LEN, out_buf) and swaps g_active_shadow with one atomic store,
+ *     respecting g_epoch / reset-abort so an aborted job never publishes
+ *     a stale digest.
+ *
+ *   - Post-txf self-sample (zero latency added to the reply): after
+ *     a2pico_putdata() the Core-1 loop executes 10 NOPs (~50 ns at
+ *     200 MHz), reads sio_hw->gpio_in once, records g_last_raw /
+ *     g_last_sample and advances the 4-stage GPIO 28 LED diagnostic:
+ *       0 armed, no ENBL cycle yet (solid ON)
+ *       1 ENBL cycles seen, no DEVSEL read yet
+ *       2 late reply (ENBL already high at self-sample)
+ *       3 ENBL low, D0..D7 mismatch
+ *       4 ENBL low, D0..D7 matched the reply byte (clean pad drive)
+ *     FIFO read cursor advancement (g_out_pos / g_fifo_next) runs AFTER
+ *     a2pico_putdata() and the self-sample.
+ *
+ *   - Core 0 runs the armed CRC32/SHA-256 worker, non-blocking 5 s USB CDC
+ *     heartbeat, and the repeating GPIO 28 LED blink pattern (N blinks of
+ *     200 ms ON / 200 ms OFF for stage N=1..4, then a 1,000 ms OFF pause);
+ *     none of it is skipped while the worker is hashing.
+ *
+ *   - -DWPU_SELFTEST_BENCH=ON (make pico-slot1-selftest) compiles an
+ *     unseated bench latency self-test that drives the bus inputs via
+ *     RP2350 gpio_set_inover and measures the exact reply latency with
+ *     pio0->dbg_padoe / DWT CYCCNT over USB CDC.  It is COMPILED OUT of
+ *     pico-slot1 and pico-slot1-armed.
+ *
+ * NOT flashed by automation; owner flashing approval required.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -47,119 +69,231 @@
 #include "hardware/pio.h"
 #include "hardware/structs/busctrl.h"
 #include "hardware/structs/sysinfo.h"
+#include "hardware/structs/sio.h"
 
-#include "a2pico2_slot1.pio.h"
+#include "a2pico.h"
 #include "wpu_a2pico2_slot1.h"
 #include "wpu_gpio_safe.h"
-#include "wpu_mmio.h"
 #include "wpu_a2pico2_slot1_fast.h"
 
 #if PICO_RP2350A != 0
 #error "wpu-rp2350-a2pico2-slot1 requires the RP2350B board header (pico/boards/a2pico2.h, PICO_RP2350A=0); the SDK pico2 board (RP2350A=1) must not be used"
 #endif
 
-#define WPU_SM_ADDR  0u
-#define WPU_SM_READ  1u
-#define WPU_SM_WRITE 2u
-#define WPU_SM_MASK  0x7u
-#define WPU_PIO_IRQ_WRITE 1u /* WPU_IRQ_WRITE in a2pico2_slot1.pio */
+#define WPU_SM_ADDR   0u
+#define WPU_SM_READ   1u
+#define WPU_SM_WRITE  2u
 #define WPU_DATA_MASK (0xFFu << WPU_A2P2_GPIO_DATA)
-/* Bound on waiting for the delayed write SM sample; the PIO program
- * produces it in ~64 cycles, so 1024 loop polls is a generous cap that
- * keeps the bus loop from ever spinning forever on a missing byte. */
 #define WPU_WRITE_WAIT_MAX 1024u
+#define WPU_S1F_WINDOW 0x0090u /* Slot-1 DEVSEL $C090-$C09F */
+#define WPU_PIO_FSTAT_RXEMPTY(sm) \
+    (pio0->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + (sm))))
 
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
 static wpu_a2pico2_slot1_fast_t g_fast;
-#else
-static wpu_mmio_t g_mmio;
-#endif
+
 static volatile uint32_t g_devsel_rd, g_devsel_wr, g_resets;
-/* A2-3643 diagnostics: every latched ENBL cycle dequeued, and every
- * qualified DEVSEL read reply dropped because ENBL rose (or epoch /
- * FIFO state changed) before pio_sm_put could queue it. */
-static volatile uint32_t g_enbl_cycles, g_dropped_late;
-static wpu_a2pico2_bus_state_t g_bus;
-static wpu_bus_safe_t g_safe;
-/* Bumped on every release. A cycle latched under an older epoch was cut
- * short by RESET: its FIFO entries are gone, so it must be dropped. */
+static volatile uint32_t g_enbl_cycles;
 static volatile uint32_t g_epoch;
-static uint g_addr_offset;
-static uint g_read_offset;
-static uint g_write_offset;
-static pio_sm_config g_addr_config;
-static pio_sm_config g_read_config;
-static pio_sm_config g_write_config;
+static volatile uint32_t g_diag_stage;
+static volatile uint32_t g_last_raw, g_last_sample;
+static volatile uint32_t g_sm_enabled;
+static volatile uint8_t g_armed;
+static wpu_bus_safe_t g_safe;
 
-/* Onboard LED (GPIO 28): solid ON while the PIO bus machines are
- * armed, OFF in RESET/un-armed (A2-3643). Called from release/rearm
- * and from the IRQ-safe contexts that change sm_enabled. */
-static void wpu_led_update(void)
+/* Core-1-owned FIFO drain cursor / next reply byte (advanced after the
+ * reply and self-sample; published by Core 0 before the shadow swap). */
+static volatile uint16_t g_out_pos;
+static volatile uint8_t g_fifo_next;
+
+/* 16-byte double-buffered shadow register bank.
+ *   g_shadow[0..1]: ping-pong publication banks prepared by Core 1 writes
+ *                   and by Core 0 completion publication, swapped with one
+ *                   atomic pointer store.
+ *   g_shadow_idle:  pristine reset-idle view (ID0..CAPS, STATUS=0, ...),
+ *                   never written after init; the reset ISR points
+ *                   g_active_shadow here for immediate reset-idle reads.
+ * Core 1's hot read path only loads g_active_shadow and indexes it. */
+static uint8_t g_shadow[2][16];
+static uint8_t g_shadow_idle[16];
+static uint8_t *g_active_shadow;
+static uint32_t g_shadow_lock;
+
+/* Onboard LED (GPIO 28 on standard A2Pico2) + 5 s heartbeat state. */
+static int g_led_gpio = (int)WPU_A2P2_GPIO_LED;
+static int g_led_state;
+static uint32_t g_last_heartbeat_ms;
+static int g_heartbeat_printed;
+
+/* --- shadow bank ------------------------------------------------------ */
+static void wpu_shadow_init(void)
 {
-    gpio_put(WPU_A2P2_GPIO_LED, g_bus.sm_enabled != 0u);
+    unsigned i;
+
+    for (i = 0; i < WPU_A2P2_WINDOW_LEN; i++) {
+        g_shadow[0][i] = 0u;
+        g_shadow[1][i] = 0u;
+        g_shadow_idle[i] = 0u;
+    }
+    g_shadow_idle[WPU_S1F_REG_ID0] = WPU_S1F_ID0;
+    g_shadow_idle[WPU_S1F_REG_ID1] = WPU_S1F_ID1;
+    g_shadow_idle[WPU_S1F_REG_SLOT] = WPU_S1F_SLOT;
+    g_shadow_idle[WPU_S1F_REG_CAPS] = WPU_S1F_CAPS;
+    __atomic_store_n(&g_active_shadow, g_shadow_idle, __ATOMIC_RELEASE);
 }
 
-/* Brief blink on DEVSEL activity so a reply/drop is visible on the
- * board itself; ends in the sm_enabled level. */
-static void wpu_led_activity(void)
+static inline void wpu_shadow_lock(void)
 {
-    if (!g_bus.sm_enabled)
+    while (__atomic_exchange_n(&g_shadow_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        /* Core 0 / Core 1 critical sections are a handful of stores. */
+    }
+}
+
+static inline void wpu_shadow_unlock(void)
+{
+    __atomic_store_n(&g_shadow_lock, 0u, __ATOMIC_RELEASE);
+}
+
+/* Inactive writable ping-pong bank (under g_shadow_lock). */
+static uint8_t *wpu_shadow_inactive_locked(void)
+{
+    uint8_t *cur = __atomic_load_n(&g_active_shadow, __ATOMIC_RELAXED);
+
+    if (cur == g_shadow[0])
+        return g_shadow[1];
+    return g_shadow[0];
+}
+
+static void wpu_shadow_fill_from_fast(uint8_t *dst,
+                                      const wpu_a2pico2_slot1_fast_t *f)
+{
+    dst[WPU_S1F_REG_ID0] = WPU_S1F_ID0;
+    dst[WPU_S1F_REG_ID1] = WPU_S1F_ID1;
+    dst[WPU_S1F_REG_SLOT] = WPU_S1F_SLOT;
+    dst[WPU_S1F_REG_CAPS] = WPU_S1F_CAPS;
+    dst[WPU_S1F_REG_STATUS] = f->status;
+    dst[WPU_S1F_REG_CTRL] = f->last_ctrl;
+    dst[WPU_S1F_REG_FIFO] = (uint8_t)__atomic_load_n(&g_fifo_next, __ATOMIC_RELAXED);
+    dst[WPU_S1F_REG_OP] = f->op;
+    dst[WPU_S1F_REG_LENLO] = (uint8_t)f->in_len;
+    dst[WPU_S1F_REG_LENHI] = (uint8_t)(f->in_len >> 8);
+    dst[0xAu] = (uint8_t)f->result;
+    dst[0xBu] = (uint8_t)(f->result >> 8);
+    dst[0xCu] = (uint8_t)(f->result >> 16);
+    dst[0xDu] = (uint8_t)(f->result >> 24);
+    dst[0xEu] = (uint8_t)f->out_len;
+    dst[0xFu] = (uint8_t)(f->out_len >> 8);
+}
+
+static void wpu_shadow_sync_from_fast_locked(void)
+{
+    uint8_t *dst = wpu_shadow_inactive_locked();
+
+    wpu_shadow_fill_from_fast(dst, &g_fast);
+    __atomic_store_n(&g_active_shadow, dst, __ATOMIC_RELEASE);
+}
+
+/* --- LED diagnostic / heartbeat --------------------------------------- */
+static void wpu_led_apply(int on)
+{
+    if (g_led_state != on) {
+        gpio_put((uint)g_led_gpio, on != 0);
+        g_led_state = on;
+    }
+}
+
+/* Armed + stage 0: solid ON.  Armed + stage N (1..4): N clear blinks of
+ * 200 ms ON / 200 ms OFF, then a 1,000 ms OFF pause.  Unarmed: OFF. */
+static void wpu_led_tick(uint32_t now_ms)
+{
+    uint32_t stage;
+
+    if (!g_armed) {
+        wpu_led_apply(0);
         return;
-    gpio_put(WPU_A2P2_GPIO_LED, false);
-    gpio_put(WPU_A2P2_GPIO_LED, true);
+    }
+    stage = g_diag_stage;
+    if (stage == 0u) {
+        wpu_led_apply(1);
+        return;
+    }
+    if (stage > 4u)
+        stage = 4u;
+    {
+        uint32_t active = stage * 400u;
+        uint32_t period = active + 1000u;
+        uint32_t t = now_ms % period;
+        int on = 0;
+
+        if (t < active)
+            on = ((t / 200u) & 1u) == 0u;
+        wpu_led_apply(on);
+    }
 }
 
-static void wpu_bus_release(void)
+static void wpu_heartbeat_armed_tick(uint32_t now_ms)
 {
-    /* Upstream a2_reset() fall path: SMs off, D0..D7 to inputs now. */
-    pio_set_sm_mask_enabled(pio0, WPU_SM_MASK, false);
-    pio_sm_set_pindirs_with_mask(pio0, 0, 0, WPU_DATA_MASK);
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-    /* ISR-safe only: bump generation + set volatile abort flag. Core 1
-     * poll applies the abort in the publishing context (A2-3630
-     * IRQ-01); never mutate/publish fast state directly from the IRQ. */
-    wpu_a2pico2_slot1_fast_irq_abort(&g_fast);
-#endif
-    wpu_a2pico2_bus_reset_fall(&g_bus);
-    wpu_led_update();
-    g_resets++;
-    g_epoch++;
+    if (g_heartbeat_printed &&
+        (uint32_t)(now_ms - g_last_heartbeat_ms) < 5000u)
+        return;
+    g_last_heartbeat_ms = now_ms;
+    g_heartbeat_printed = 1;
+    printf("slot1-wpu alive, armed=1 sm_enabled=%u locked=%u stage=%u devsel_rd=%lu devsel_wr=%lu resets=%lu enbl_cycles=%lu last_raw=0x%06lx last_sample=0x%08lx\n",
+           (unsigned)g_sm_enabled,
+           (unsigned)wpu_bus_safe_locked(&g_safe),
+           (unsigned)g_diag_stage,
+           (unsigned long)g_devsel_rd,
+           (unsigned long)g_devsel_wr,
+           (unsigned long)g_resets,
+           (unsigned long)g_enbl_cycles,
+           (unsigned long)g_last_raw,
+           (unsigned long)g_last_sample);
 }
 
-static void wpu_bus_rearm(void)
+static void wpu_heartbeat_unarmed_tick(uint32_t now_ms)
 {
-    pio_sm_init(pio0, WPU_SM_ADDR, g_addr_offset, &g_addr_config);
-    pio_sm_init(pio0, WPU_SM_READ, g_read_offset, &g_read_config);
-    pio_sm_init(pio0, WPU_SM_WRITE, g_write_offset, &g_write_config);
-    /* pio_sm_init keeps PIO IRQ flags: a write cut off by RESET must not
-     * leave a sample request that skews the write FIFO by one byte. */
-    pio_interrupt_clear(pio0, WPU_PIO_IRQ_WRITE);
-    pio_set_sm_mask_enabled(pio0, WPU_SM_MASK, true);
-    wpu_a2pico2_bus_reset_rise(&g_bus);
-    wpu_led_update();
+    if (g_heartbeat_printed &&
+        (uint32_t)(now_ms - g_last_heartbeat_ms) < 5000u)
+        return;
+    g_last_heartbeat_ms = now_ms;
+    g_heartbeat_printed = 1;
+    printf("slot1-wpu alive, armed=0 locked=%u sm_enabled=%u enbl_cycles=%lu\n",
+           (unsigned)wpu_bus_safe_locked(&g_safe),
+           (unsigned)g_sm_enabled,
+           (unsigned long)g_enbl_cycles);
 }
 
-/* Arm only while RESET is high. Caller keeps the reset IRQ from running
- * concurrently (it is the IRQ handler, or interrupts are masked). */
-static void wpu_bus_apply_reset_level(void)
+static void wpu_led_init(void)
 {
-    if (gpio_get(WPU_A2P2_GPIO_RESET))
-        wpu_bus_rearm();
-    else
-        wpu_bus_release();
+    int led = a2pico_led();
+
+    if (led < 0)
+        led = (int)WPU_A2P2_GPIO_LED;
+    g_led_gpio = led;
+    gpio_init((uint)g_led_gpio);
+    gpio_put((uint)g_led_gpio, false);
+    gpio_set_dir((uint)g_led_gpio, true);
+    gpio_put((uint)g_led_gpio, false);
+    g_led_state = 0;
 }
 
-static void __time_critical_func(wpu_reset_irq)(uint gpio, uint32_t events)
+/* --- reset handler (called from upstream a2_reset on Core 1) ---------- */
+static void __time_critical_func(wpu_reset_handler)(bool asserted)
 {
-    (void)gpio;
-    (void)events;
-    /* Release on any edge, then follow the pin level: a short pulse can
-     * deliver fall and rise in one call. */
-    wpu_bus_release();
-    /* Re-arm only behind the continuity gate: an UNPROBED descriptor
-     * never locks, so it stays released. */
-    if (wpu_bus_safe_locked(&g_safe))
-        wpu_bus_apply_reset_level();
+    g_armed = asserted ? 0u : 1u;
+    g_sm_enabled = asserted ? 0u : 1u;
+    (void)__atomic_add_fetch(&g_epoch, 1u, __ATOMIC_ACQ_REL);
+    if (asserted) {
+        g_resets++;
+        wpu_a2pico2_slot1_fast_irq_abort(&g_fast);
+        g_diag_stage = 0u;
+        /* Post-reset reads must immediately see the clean reset-idle
+         * shadow (ID0='W', ID1='P', SLOT=1, CAPS=0x0F, STATUS=0). */
+        wpu_shadow_lock();
+        __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_fifo_next, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_active_shadow, g_shadow_idle, __ATOMIC_RELEASE);
+        wpu_shadow_unlock();
+    }
 }
 
 /* --- bus-safe ops (hardware seam for wpu_bus_safe_start) ------------- */
@@ -169,7 +303,7 @@ static int wpu_pin_high_z(void *ctx, uint8_t gpio)
     gpio_set_function(gpio, GPIO_FUNC_SIO);
     gpio_disable_pulls(gpio);
     gpio_set_input_enabled(gpio, true);
-    gpio_set_dir(gpio, false); /* input: driver off, high-Z */
+    gpio_set_dir(gpio, false);
     if (gpio >= WPU_A2P2_GPIO_DATA &&
         gpio < WPU_A2P2_GPIO_DATA + WPU_A2P2_DATA_COUNT)
         pio_sm_set_pindirs_with_mask(pio0, 0, 0, WPU_DATA_MASK);
@@ -186,37 +320,9 @@ static int wpu_pin_drive(void *ctx, uint8_t gpio, int level)
 
 static int wpu_bus_timing_lock(void *ctx)
 {
-    uint gpio;
-
     (void)ctx;
-    /* Called exactly once, after every mapped pin is high-Z: this is
-     * the one place the PIO bus machines are first armed.
-     * A2-3643: exact upstream a2pico2.c pad electrical setup. All 21
-     * bus pins GPIO 2..22 (A0..A11, D0..D7, R/W) get PIO0 function,
-     * pulls off, input hysteresis off, and 12 mA drive (the 4 mA
-     * default is too weak for 5 V TTL through the series resistors).
-     * wpu_pin_high_z left D0..D7 (+RW/ENBL) on SIO, so this also hands
-     * them back to PIO0; D0..D7 pindirs stay inputs until a qualified
-     * DEVSEL read drives them. PHI0 (1) and ENBL (26) get PIO0 +
-     * pulls off likewise. */
-    for (gpio = WPU_A2P2_GPIO_ADDR; gpio <= WPU_A2P2_GPIO_RW; gpio++) {
-        pio_gpio_init(pio0, gpio);
-        gpio_disable_pulls(gpio);
-        gpio_set_input_hysteresis_enabled(gpio, false);
-        gpio_set_drive_strength(gpio, GPIO_DRIVE_STRENGTH_12MA);
-    }
-    pio_gpio_init(pio0, WPU_A2P2_GPIO_ENBL);
-    gpio_disable_pulls(WPU_A2P2_GPIO_ENBL);
-    pio_gpio_init(pio0, WPU_A2P2_GPIO_PHI0);
-    gpio_disable_pulls(WPU_A2P2_GPIO_PHI0);
-    pio_sm_set_pindirs_with_mask(pio0, 0, 0, WPU_DATA_MASK);
-    /* RESET IRQ installed cleanly AFTER wpu_pin_high_z (which left
-     * GPIO27 on SIO) so the SIO re-init can never disturb it; core 1
-     * still has interrupts masked here, so no edge is lost. */
-    gpio_set_irq_enabled_with_callback(WPU_A2P2_GPIO_RESET,
-                                       GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE,
-                                       true, wpu_reset_irq);
-    wpu_bus_apply_reset_level();
+    /* All mapped pins were driven high-Z first; a2pico_init() runs right
+     * after this callback and sets up/arms the upstream PIO0 machines. */
     return 0;
 }
 
@@ -224,250 +330,374 @@ static const wpu_gpio_ops_t wpu_gpio_ops = {
     wpu_pin_high_z, wpu_pin_drive, wpu_bus_timing_lock
 };
 
-static void wpu_core1(void)
+/* --- Core 1 write cycle (cold path; bounded wait, epoch-checked) ------ */
+static void __attribute__((noinline, cold)) wpu_slot1_write_cycle(uint32_t pico)
 {
-    uint gpio;
-    wpu_bus_safe_result_t safe_result;
+    uint32_t epoch;
+    unsigned retry;
+    uint32_t data;
     uint32_t irq_state;
 
-    if (!wpu_a2pico2_slot1_supported(sysinfo_hw->package_sel,
-                                     PICO_RP2350A)) {
-        /* Wrong variant (Lite package): stay off the bus forever.
-         * PICO_RP2350A is compile-time gated above; this is the
-         * runtime package_sel half of the same gate. */
-        for (;;)
-            tight_loop_contents();
+    g_enbl_cycles++;
+    if (g_diag_stage < 1u)
+        g_diag_stage = 1u;
+    epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
+    retry = WPU_WRITE_WAIT_MAX;
+    while (WPU_PIO_FSTAT_RXEMPTY(WPU_SM_WRITE) &&
+           __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) == epoch &&
+           retry-- != 0u) {
+        tight_loop_contents();
     }
+    if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) != epoch)
+        return; /* reset cut this write short: drop it, keep pairing */
+    if (WPU_PIO_FSTAT_RXEMPTY(WPU_SM_WRITE))
+        return; /* bounded wait expired: never spin forever */
+    data = pio0->rxf[WPU_SM_WRITE] & 0xFFu;
+    if ((pico & 0x0FF0u) != WPU_S1F_WINDOW)
+        return;
 
-    /* Address + R/W + ENBL inputs for PIO; D0..D7 start as inputs. */
-    for (gpio = WPU_A2P2_GPIO_ADDR;
-         gpio <= WPU_A2P2_GPIO_RW; gpio++) {
-        pio_gpio_init(pio0, gpio);
-        gpio_disable_pulls(gpio);
-    }
-    pio_gpio_init(pio0, WPU_A2P2_GPIO_ENBL);
-    gpio_disable_pulls(WPU_A2P2_GPIO_ENBL);
-    pio_sm_set_pindirs_with_mask(pio0, 0, 0, WPU_DATA_MASK);
-
-    gpio_init(WPU_A2P2_GPIO_RESET);
-    gpio_disable_pulls(WPU_A2P2_GPIO_RESET);
-
-    /* Onboard LED (GPIO 28): output, off until the lock arms the bus. */
-    gpio_init(WPU_A2P2_GPIO_LED);
-    gpio_put(WPU_A2P2_GPIO_LED, false);
-    gpio_set_dir(WPU_A2P2_GPIO_LED, true);
-    gpio_put(WPU_A2P2_GPIO_LED, false);
-
-    pio_claim_sm_mask(pio0, WPU_SM_MASK);
-    g_addr_offset = pio_add_program(pio0, &wpu_addr_program);
-    g_addr_config = wpu_addr_program_get_default_config(g_addr_offset);
-    wpu_addr_program_set_config(&g_addr_config);
-    g_read_offset = pio_add_program(pio0, &wpu_read_program);
-    g_read_config = wpu_read_program_get_default_config(g_read_offset);
-    wpu_read_program_set_config(&g_read_config);
-    g_write_offset = pio_add_program(pio0, &wpu_write_program);
-    g_write_config = wpu_write_program_get_default_config(g_write_offset);
-    wpu_write_program_set_config(&g_write_config);
-
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-    /* g_fast is initialized by Core 0 in main() before Core 1 launch so
-     * the worker never races a concurrent reset on Core 1. */
-#else
-    wpu_mmio_reset(&g_mmio);
-#endif
-
-    /* Reset IRQ is installed inside wpu_bus_timing_lock(), cleanly
-     * after wpu_pin_high_z (A2-3643); interrupts stay masked below
-     * until the lock is recorded, so no edge can be lost. */
-
-    /* Continuity gate: arms the SMs only via the lock callback when
-     * the descriptor is CONTINUITY_VERIFIED. UNPROBED (today) leaves
-     * every SM disabled and the bus input-only. */
-    /* Interrupts stay masked so no reset edge can run between arming
-     * and the lock being recorded; a pending edge is taken afterwards. */
+    g_devsel_wr++;
     irq_state = save_and_disable_interrupts();
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-    safe_result = wpu_bus_safe_start(&g_safe, wpu_a2pico2_slot1_active_board(),
-                                     &wpu_gpio_ops, NULL);
-#else
-    safe_result = wpu_bus_safe_start(&g_safe, wpu_board_a2pico2_slot1(),
-                                     &wpu_gpio_ops, NULL);
-#endif
-    restore_interrupts(irq_state);
-    if (safe_result != WPU_BUS_SAFE_LOCKED) {
-        for (;;)
-            tight_loop_contents(); /* bus-silent by design */
+    wpu_shadow_lock();
+    wpu_a2pico2_slot1_fast_write(&g_fast, pico & 0x0Fu, (uint8_t)data);
+    if (g_fast.out_len == 0u ||
+        (uint16_t)__atomic_load_n(&g_out_pos, __ATOMIC_RELAXED) >=
+            g_fast.out_len) {
+        __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_fifo_next, 0u, __ATOMIC_RELAXED);
     }
+    wpu_shadow_sync_from_fast_locked();
+    wpu_shadow_unlock();
+    restore_interrupts(irq_state);
+}
+
+static void __attribute__((noinline, cold)) wpu_slot1_nondevsel_read(void)
+{
+    /* IOSEL/IOSTROBE/other-slot read: NEVER call putdata. */
+    g_enbl_cycles++;
+    if (g_diag_stage < 1u)
+        g_diag_stage = 1u;
+}
+
+/* --- Core 1 bus handler: time-critical read path ---------------------- */
+static void __time_critical_func(wpu_slot1_board)(void)
+{
     for (;;) {
-        uint32_t v;
-        wpu_a2pico2_latched_t lat;
-        wpu_a2pico2_window_t win;
-        uint32_t epoch;
+        uint32_t pico = a2pico_getaddr();
+        unsigned reg;
+        const uint8_t *sh;
+        uint8_t reply;
 
-        /* The reset IRQ alone releases and re-arms; polling here must not.
-         * FW-02: the final nonempty check, the epoch snapshot and the
-         * dequeue are one masked section. A RESET fall+rise inside it
-         * reinitializes the addr FIFO and bumps g_epoch, so without
-         * masking the loop could snapshot the NEW epoch and then dequeue
-         * from the reinitialized (empty) FIFO, desyncing write pairing.
-         * Masked, the reset edge stays pending until after the dequeue:
-         * the latched cycle is then dropped by the epoch checks below
-         * and the next cycle starts aligned. Retry while empty. */
-        /* A2-3643 hot path: peek the addr FIFO FIRST, unmasked. The
-         * old loop masked interrupts and ran fast_poll() (several
-         * Flash calls out of SRAM) before every ENBL check, blowing
-         * the ~450 ns read window. Now: a nonempty FIFO is dequeued
-         * under one masked section (FW-02 preserved: final nonempty
-         * check + epoch snapshot + dequeue are atomic w.r.t. the
-         * reset IRQ), and fast_poll() runs only when the FIFO is
-         * empty or poll_pending() says an abort/handoff/result is
-         * actually waiting. Poll still runs masked before the cycle
-         * is served, so STATUS reads observe BUSY/DONE publication
-         * exactly as before (BUS-01/IRQ-01/FAST-01 preserved). */
-        for (;;) {
-            if (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR)) {
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-                if (wpu_a2pico2_slot1_fast_poll_pending(&g_fast)) {
-                    irq_state = save_and_disable_interrupts();
-                    /* Re-check pending under the mask: the IRQ that
-                     * sets abort_pending cannot land mid-poll. */
-                    if (wpu_a2pico2_slot1_fast_poll_pending(&g_fast))
-                        wpu_a2pico2_slot1_fast_poll(&g_fast);
-                    restore_interrupts(irq_state);
-                    continue;
-                }
-#endif
-                tight_loop_contents();
-                continue;
-            }
-            irq_state = save_and_disable_interrupts();
-            if (pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR)) {
-                restore_interrupts(irq_state);
-                continue;
-            }
-            epoch = g_epoch;
-            v = pio_sm_get(pio0, WPU_SM_ADDR);
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-            if (wpu_a2pico2_slot1_fast_poll_pending(&g_fast))
-                wpu_a2pico2_slot1_fast_poll(&g_fast);
-#endif
-            restore_interrupts(irq_state);
-            break;
+        /* Cold paths are out-of-line so the DEVSEL read path stays a
+         * contiguous <= 15-instruction sequence with zero bl/PRIMASK. */
+        if ((pico & WPU_A2P2_RW_BIT) == 0u) {
+            wpu_slot1_write_cycle(pico);
+            continue;
         }
-        g_enbl_cycles++;
-        lat = wpu_a2pico2_decode_latched(v);
+        if ((pico & 0x0FF0u) != WPU_S1F_WINDOW) {
+            wpu_slot1_nondevsel_read();
+            continue;
+        }
+        reg = pico & 0x0Fu;
+        sh = __atomic_load_n(&g_active_shadow, __ATOMIC_ACQUIRE);
+        reply = (reg == WPU_S1F_REG_FIFO)
+                    ? (uint8_t)__atomic_load_n(&g_fifo_next, __ATOMIC_RELAXED)
+                    : sh[reg];
 
-        win = wpu_a2pico2_slot1_window(lat.addr12, 1);
-        if (lat.rw_read) {
-            if (wpu_a2pico2_slot1_should_drive(win, 1)) {
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-                uint8_t reply = wpu_a2pico2_slot1_fast_read(&g_fast, lat.addr12 & 0x0Fu);
-#else
-                uint8_t reply = wpu_mmio_read(&g_mmio, lat.addr12 & 0x0Fu);
-#endif
-                g_devsel_rd++;
+        a2pico_putdata(reply); /* hot path ends here */
 
-                /* The read SM drives as soon as it has a byte: never queue
-                 * one for a cycle that is no longer current (FW-01). The
-                 * reply is bound to its originating cycle by requiring,
-                 * under masked interrupts: same epoch, ENBL still low
-                 * (the selected read is still on the bus), and no newer
-                 * latched cycle waiting in the addr FIFO (an ENBL rise
-                 * plus a following write/IOSEL fall would have latched
-                 * one there). The read SM rechecks ENBL before enabling
-                 * its outputs and discards the byte if ENBL has risen. */
-                irq_state = save_and_disable_interrupts();
-                if (epoch == g_epoch && g_bus.sm_enabled &&
-                    !gpio_get(WPU_A2P2_GPIO_ENBL) &&
-                    pio_sm_is_rx_fifo_empty(pio0, WPU_SM_ADDR) &&
-                    !pio_sm_is_tx_fifo_full(pio0, WPU_SM_READ)) {
-                    pio_sm_put(pio0, WPU_SM_READ, reply);
-                    wpu_led_activity();
-                } else {
-                    /* Qualified DEVSEL read whose reply missed the
-                     * ENBL window (A2-3643 diagnostic). */
-                    g_dropped_late++;
-                }
-                restore_interrupts(irq_state);
-            }
-        } else {
-            /* Delayed write byte from the write SM (BUS-01): exactly
-             * one sample per write cycle, consumed for every window
-             * so the write SM never backs up. */
+
+            /* Post-txf self-sample: zero latency added to the reply.
+             * ~10 NOPs (~50 ns at 200 MHz) let the read SM drive
+             * D0..D7 before sampling sio_hw->gpio_in once. */
+            __asm__ volatile(
+                "nop\n\tnop\n\tnop\n\tnop\n\tnop\n\t"
+                "nop\n\tnop\n\tnop\n\tnop\n\tnop\n\t");
             {
-                unsigned wait = 0;
-                while (epoch == g_epoch &&
-                       pio_sm_is_rx_fifo_empty(pio0, WPU_SM_WRITE) &&
-                       wait++ < WPU_WRITE_WAIT_MAX)
-                    tight_loop_contents();
-            }
-            irq_state = save_and_disable_interrupts();
-            if (epoch == g_epoch &&
-                !pio_sm_is_rx_fifo_empty(pio0, WPU_SM_WRITE)) {
-                uint8_t data = (uint8_t)(pio_sm_get(pio0, WPU_SM_WRITE) & 0xFFu);
-                if (win == WPU_A2P2_WIN_DEVSEL) {
-                    g_devsel_wr++;
-                    wpu_led_activity();
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-                    wpu_a2pico2_slot1_fast_write(&g_fast, lat.addr12 & 0x0Fu, data);
-#else
-                    wpu_mmio_write(&g_mmio, lat.addr12 & 0x0Fu, data);
-#endif
+                uint32_t sample = sio_hw->gpio_in;
+                int enbl_high =
+                    (int)((sample >> WPU_A2P2_GPIO_ENBL) & 1u);
+                uint32_t dbus =
+                    (sample >> WPU_A2P2_GPIO_DATA) & 0xFFu;
+
+                g_last_raw = pico;
+                g_last_sample = sample;
+                if (enbl_high) {
+                    if (g_diag_stage < 2u)
+                        g_diag_stage = 2u;
+                } else if (dbus != reply) {
+                    if (g_diag_stage < 3u)
+                        g_diag_stage = 3u;
+                } else {
+                    g_diag_stage = 4u;
                 }
             }
-            restore_interrupts(irq_state);
-        }
+            /* Advance the FIFO read cursor only AFTER the reply and
+             * self-sample (never on the hot path). */
+            if (reg == WPU_S1F_REG_FIFO) {
+                uint16_t len = (uint16_t)((uint16_t)sh[0xEu] |
+                                          ((uint16_t)sh[0xFu] << 8));
+                uint16_t pos =
+                    (uint16_t)__atomic_load_n(&g_out_pos,
+                                              __ATOMIC_RELAXED);
+                if (pos < len) {
+                    uint8_t next = 0u;
+                    pos++;
+                    __atomic_store_n(&g_out_pos, pos,
+                                     __ATOMIC_RELAXED);
+                    if (pos < len)
+                        next = __atomic_load_n(&g_fast.out_buf[pos],
+                                               __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_fifo_next, next,
+                                     __ATOMIC_RELAXED);
+                }
+            }
+        g_enbl_cycles++;
+        g_devsel_rd++;
     }
 }
 
+/* --- Core 0 worker / completion publication --------------------------- */
+static void wpu_core0_poll_locked(uint32_t epoch)
+{
+    uint8_t was_busy;
+    uint8_t before_status;
+
+    if (!wpu_a2pico2_slot1_fast_poll_pending(&g_fast))
+        return;
+    was_busy = g_fast.computing;
+    before_status = g_fast.status;
+    wpu_a2pico2_slot1_fast_poll(&g_fast);
+    if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) != epoch) {
+        /* A reset released the bus around this poll: only the reset-idle
+         * bank may be visible; never publish a stale digest/DONE. */
+        __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_fifo_next, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_active_shadow, g_shadow_idle, __ATOMIC_RELEASE);
+        return;
+    }
+    if (g_fast.out_len == 0u) {
+        __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_fifo_next, 0u, __ATOMIC_RELAXED);
+    } else if (was_busy != 0u &&
+               (before_status != g_fast.status || g_fast.computing == 0u)) {
+        /* Fresh completion: publish the first FIFO byte and reset the
+         * read cursor before swapping the shadow bank. */
+        __atomic_store_n(&g_out_pos, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_fifo_next,
+                         __atomic_load_n(&g_fast.out_buf[0], __ATOMIC_RELAXED),
+                         __ATOMIC_RELAXED);
+    }
+    wpu_shadow_sync_from_fast_locked();
+}
+
+static int wpu_core0_step(void)
+{
+    uint32_t epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
+
+    wpu_shadow_lock();
+    if (wpu_a2pico2_slot1_fast_poll_pending(&g_fast))
+        wpu_core0_poll_locked(epoch);
+    wpu_shadow_unlock();
+    return wpu_a2pico2_slot1_fast_worker_step(&g_fast, 64u);
+}
+
+#if defined(WPU_SELFTEST_BENCH) && WPU_SELFTEST_BENCH
+/* --- unseated bench latency self-test (compiled out of normal builds) - */
+#include "hardware/structs/m33.h"
+
+#define WPU_SELFTEST_OE_MASK (0xFFu << WPU_A2P2_GPIO_DATA)
+#define WPU_SELFTEST_TIMEOUT 100000u
+
+static void wpu_selftest_enbl(int high)
+{
+    gpio_set_inover(WPU_A2P2_GPIO_ENBL,
+                    high ? GPIO_OVERRIDE_HIGH : GPIO_OVERRIDE_LOW);
+}
+
+static void wpu_selftest_select(uint16_t addr12, int rw_read)
+{
+    uint gpio;
+
+    gpio_set_inover(WPU_A2P2_GPIO_RESET, GPIO_OVERRIDE_HIGH);
+    for (gpio = 0u; gpio < WPU_A2P2_ADDR_COUNT; gpio++) {
+        uint bit = ((uint32_t)addr12 >> gpio) & 1u;
+        gpio_set_inover(WPU_A2P2_GPIO_ADDR + gpio,
+                        bit ? GPIO_OVERRIDE_HIGH : GPIO_OVERRIDE_LOW);
+    }
+    for (gpio = 0u; gpio < WPU_A2P2_DATA_COUNT; gpio++)
+        gpio_set_inover(WPU_A2P2_GPIO_DATA + gpio, GPIO_OVERRIDE_LOW);
+    gpio_set_inover(WPU_A2P2_GPIO_RW,
+                    rw_read ? GPIO_OVERRIDE_HIGH : GPIO_OVERRIDE_LOW);
+}
+
+static int wpu_selftest_wait_oe(uint32_t want)
+{
+    uint32_t timeout = WPU_SELFTEST_TIMEOUT;
+
+    while ((pio0->dbg_padoe & WPU_SELFTEST_OE_MASK) != want) {
+        if (--timeout == 0u)
+            return 0;
+    }
+    return 1;
+}
+
+static int wpu_selftest_measure(uint16_t addr12, uint8_t *byte_out,
+                                uint32_t *cycles_out)
+{
+    uint32_t t0, t1, padout;
+    int ok = 1;
+
+    wpu_selftest_select(addr12, 1);
+    wpu_selftest_enbl(1);
+    sleep_ms(1);
+    m33_hw->demcr |= M33_DEMCR_TRCENA_BITS;      /* CoreDebug DEMCR.TRCENA */
+    m33_hw->dwt_ctrl |= M33_DWT_CTRL_CYCCNTENA_BITS; /* DWT CTRL.CYCCNTENA */
+    m33_hw->dwt_cyccnt = 0u;
+    wpu_selftest_enbl(0); /* falling ENBL edge starts the read cycle */
+    t0 = m33_hw->dwt_cyccnt;
+    if (!wpu_selftest_wait_oe(WPU_SELFTEST_OE_MASK))
+        ok = 0;
+    t1 = m33_hw->dwt_cyccnt;
+    padout = (pio0->dbg_padout >> WPU_A2P2_GPIO_DATA) & 0xFFu;
+    *byte_out = (uint8_t)padout;
+    *cycles_out = (uint32_t)(t1 - t0);
+    wpu_selftest_enbl(1); /* rising ENBL ends the cycle and releases OE */
+    if (!wpu_selftest_wait_oe(0u))
+        ok = 0;
+    return ok;
+}
+
+static uint8_t wpu_selftest_iosel_oe(void)
+{
+    uint8_t oe;
+    volatile unsigned i;
+
+    wpu_selftest_select(0x100u, 1); /* non-Slot-1-DEVSEL $C100 read */
+    wpu_selftest_enbl(1);
+    sleep_ms(1);
+    wpu_selftest_enbl(0);
+    for (i = 0u; i < 200u; i++) {
+        /* Give the same window a DEVSEL reply would have used. */
+    }
+    oe = (uint8_t)((pio0->dbg_padoe >> WPU_A2P2_GPIO_DATA) & 0xFFu);
+    wpu_selftest_enbl(1);
+    (void)wpu_selftest_wait_oe(0u);
+    return oe;
+}
+
+static void __attribute__((noreturn)) wpu_selftest_run(void)
+{
+    static const uint16_t reg_addr[4] = {0x090u, 0x091u, 0x092u, 0x093u};
+    static const uint8_t reg_expect[4] = {
+        WPU_S1F_ID0, WPU_S1F_ID1, WPU_S1F_SLOT, WPU_S1F_CAPS
+    };
+    uint8_t got[4] = {0u, 0u, 0u, 0u};
+
+    gpio_set_inover(WPU_A2P2_GPIO_RESET, GPIO_OVERRIDE_HIGH);
+    wpu_selftest_enbl(1);
+    sleep_ms(1);
+
+    for (;;) {
+        uint32_t min_cycles = 0xFFFFFFFFu;
+        uint32_t max_cycles = 0u;
+        uint32_t ns_max;
+        uint8_t iosel_oe = 0u;
+        unsigned pass = 1u;
+        unsigned iter, r;
+
+        for (iter = 0u; iter < 16u; iter++) {
+            for (r = 0u; r < 4u; r++) {
+                uint8_t byte = 0u;
+                uint32_t cycles = 0u;
+
+                if (!wpu_selftest_measure(reg_addr[r], &byte, &cycles) ||
+                    byte != reg_expect[r])
+                    pass = 0u;
+                got[r] = byte;
+                if (cycles < min_cycles)
+                    min_cycles = cycles;
+                if (cycles > max_cycles)
+                    max_cycles = cycles;
+            }
+            iosel_oe = wpu_selftest_iosel_oe();
+            if (iosel_oe != 0u)
+                pass = 0u;
+        }
+        if (min_cycles == 0xFFFFFFFFu) {
+            min_cycles = 0u;
+            pass = 0u;
+        }
+        ns_max = max_cycles * 5u; /* 200 MHz system clock: 5 ns/cycle */
+        if (max_cycles >= 40u || ns_max >= 200u)
+            pass = 0u;
+        printf("SELFTEST pass=%u min_cycles=%lu max_cycles=%lu ns_max=%lu id0=0x%02x id1=0x%02x slot=0x%02x caps=0x%02x iosel_oe=0x%02x\n",
+               pass, (unsigned long)min_cycles, (unsigned long)max_cycles,
+               (unsigned long)ns_max, got[0], got[1], got[2], got[3],
+               iosel_oe);
+        sleep_ms(2000);
+    }
+}
+#endif /* WPU_SELFTEST_BENCH */
+
 int main(void)
 {
-    stdio_init_all();
-    set_sys_clock_khz(200000, false); /* upstream a2pico_init() clock */
+    wpu_bus_safe_result_t safe_result;
 
-    #if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+    stdio_init_all();
+
+#if defined(WPU_SELFTEST_BENCH) && WPU_SELFTEST_BENCH
+    printf("wpu-rp2350-a2pico2-slot1-selftest: unseated bench latency self-test (no boot ROM)\n");
+#elif defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
     printf("wpu-rp2350-a2pico2-slot1-armed: Slot 1 DEVSEL-only fast WPU (no boot ROM)\n");
-    wpu_a2pico2_slot1_fast_reset(&g_fast);
 #else
     printf("wpu-rp2350-a2pico2-slot1: Slot 1 DEVSEL-only WPU (no boot ROM)\n");
 #endif
-    /* Upstream a2pico2.c: Core 1 owns the bus fabric priority so its
-     * SRAM-resident loop is never starved by Core 0 (A2-3643). */
-    busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;
-    multicore_launch_core1(wpu_core1);
 
-#if defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
-    /* Core 0 is the hash worker: spin on the generation-tagged job and
-     * sleep only while idle (1 ms poll keeps START->BUSY latency low
-     * without ever blocking Core 1's bus service). */
-    {
-        uint32_t idle_ticks = 0;
+    wpu_a2pico2_slot1_fast_reset(&g_fast);
+    wpu_shadow_init();
+
+    /* Continuity gate BEFORE a2pico_init(): UNPROBED returns without
+     * touching a single pin, so a2pico_init() is never called in the
+     * default pico-slot1 build and the card stays bus-silent forever. */
+    safe_result = wpu_bus_safe_start(&g_safe,
+                                     wpu_a2pico2_slot1_active_board(),
+                                     &wpu_gpio_ops, NULL);
+    if (safe_result != WPU_BUS_SAFE_LOCKED) {
+        g_armed = 0u;
+        g_sm_enabled = 0u;
         for (;;) {
-            if (wpu_a2pico2_slot1_fast_worker_step(&g_fast, 64u) != 0) {
-                idle_ticks = 0;
-                continue;
-            }
-            if (idle_ticks == 0u) {
-                printf("slot1-wpu alive, armed=1 sm_enabled=%u locked=%u devsel_rd=%lu devsel_wr=%lu resets=%lu enbl_cycles=%lu dropped_late=%lu\n",
-                       g_bus.sm_enabled, wpu_bus_safe_locked(&g_safe),
-                       (unsigned long)g_devsel_rd,
-                       (unsigned long)g_devsel_wr,
-                       (unsigned long)g_resets,
-                       (unsigned long)g_enbl_cycles,
-                       (unsigned long)g_dropped_late);
-            }
-            if (++idle_ticks >= 5000u)
-                idle_ticks = 0u;
+            wpu_led_tick(time_us_32() / 1000u); /* LED OFF, no GPIO touch */
+            wpu_heartbeat_unarmed_tick(time_us_32() / 1000u);
             sleep_ms(1);
         }
     }
+
+    /* Locked (armed / selftest): onboard LED output OFF, reset handler
+     * registered, then vendored upstream a2pico_init() sets up PIO0,
+     * pads, clock and launches Core 1 with wpu_slot1_board(). */
+    wpu_led_init();
+    __atomic_store_n(&g_diag_stage, 0u, __ATOMIC_RELAXED);
+#if defined(WPU_SELFTEST_BENCH) && WPU_SELFTEST_BENCH
+    /* Unseated bench test: force /RESET high BEFORE a2pico_init() so
+     * upstream a2_core1() deterministically sees gpio_get(GPIO_RESET)
+     * high and calls a2_reset(RISE) to arm PIO0 SMs. */
+    gpio_set_inover(WPU_A2P2_GPIO_RESET, GPIO_OVERRIDE_HIGH);
+#endif
+    a2pico_resethandler(wpu_reset_handler);
+    a2pico_init(wpu_slot1_board);
+
+#if defined(WPU_SELFTEST_BENCH) && WPU_SELFTEST_BENCH
+    wpu_selftest_run(); /* never returns */
 #else
     for (;;) {
-        printf("slot1-wpu alive, armed=0 sm_enabled=%u locked=%u enbl_cycles=%lu dropped_late=%lu\n",
-               g_bus.sm_enabled, wpu_bus_safe_locked(&g_safe),
-               (unsigned long)g_enbl_cycles,
-               (unsigned long)g_dropped_late);
-        sleep_ms(5000);
+        uint32_t now_ms = time_us_32() / 1000u;
+
+        wpu_led_tick(now_ms);
+        wpu_heartbeat_armed_tick(now_ms);
+        if (wpu_core0_step() == 0) {
+            sleep_ms(1);
+        }
     }
 #endif
 }

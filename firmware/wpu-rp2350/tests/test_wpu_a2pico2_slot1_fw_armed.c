@@ -1,488 +1,939 @@
-/* test_wpu_a2pico2_slot1_fw_armed.c - run the real Slot-1 Core 1
- * wrapper with WPU_A2PICO2_SLOT1_ARMED=1 against the fake Pico SDK.
- * HOST only; PIO electrical timing is not modelled.
+/* test_wpu_a2pico2_slot1_fw_armed.c - host tests for the armed Slot-1
+ * firmware wrapper on the vendored upstream a2pico2 core (A2-3659).
  *
- * Covers A2-3630 EVID-01 (armed path previously compiled only):
- *   - armed descriptor locks the bus-safe gate and muxes D0..D7 to PIO0;
- *   - full guest START/BUSY/STATUS/drain transaction through DEVSEL
- *     cycles with Core 0 worker stepped separately;
- *   - STATUS/ID DEVSEL reads are served while BUSY, with a bound on
- *     the number of Core 1 idle poll turns between request and reply;
- *   - writes and IOSEL/IOSTROBE reads never queue a D0..D7 reply;
- *   - GPIO reset during BUSY and the IRQ-01 abort between the last
- *     input byte and publication never publish DONE;
- *   - CTRL RESET during BUSY clears control state without erasing the
- *     staged input bank.
- * The scripted Core 0 calls mirror main()'s worker loop; each guest
- * DEVSEL cycle is presented one at a time so the wrapper's bus loop
- * must service it without any inline hashing. */
+ * Covers:
+ *   - runtime UNPROBED gate in an armed-capable build (never a2pico_init)
+ *   - armed init on the real vendored a2pico_init/a2_core1/a2_reset path
+ *   - shadow-bank $C090-$C09F reads, non-DEVSEL zero-drive, writes
+ *   - FIFO drain cursor advance AFTER putdata (SHA-256 "abc", partial drain)
+ *   - reset-abort: result ready before poll, abort mid-hash, cut write wait
+ *   - bounded write wait timeout
+ *   - 4-stage diagnostic promotion + GPIO 28 LED blink cadence
+ *   - reset handler / reset release shadow + LED behavior
+ *   - Core 0 5 s heartbeat cadence while worker busy
+ */
 #include <setjmp.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "fake_pico.h"
+#include "hardware/structs/busctrl.h"
 #include "wpu_a2pico2_slot1.h"
 #include "wpu_a2pico2_slot1_fast.h"
+#include "wpu_gpio_safe.h"
 
+static const wpu_board_t *test_active_board(void);
+static int g_test_use_unprobed;
+
+#define wpu_a2pico2_slot1_active_board test_active_board
 #define main wpu_fw_main
 #include "../pico/main_a2pico2_slot1.c"
 #undef main
 
-#define SM_ADDR  0
-#define SM_READ  1
-#define SM_WRITE 2
-#define FIFO 8
-#define ALL_SMS 0x7u
-#define CYCLE(addr, rw) ((uint32_t)(addr) | ((rw) ? WPU_A2P2_RW_BIT : 0u))
+static const wpu_board_t *test_active_board(void)
+{
+    return g_test_use_unprobed ? wpu_board_a2pico2_slot1()
+                               : wpu_board_a2pico2_slot1_armed();
+}
 
-struct fake_sysinfo fake_sysinfo;
-fake_busctrl_t fake_busctrl;
+static int checks;
+static int failures;
 
-static struct {
-    int func[32];
-    uint32_t pindirs, sm_on, pio_irq, pending;
-    uint32_t fifo[3][FIFO];
-    unsigned n[3];
-    int reset_level, masked, in_irq, cb_on;
-    gpio_irq_callback_t cb;
-    int drive[32];
-    int hyst[32];
-    int led_level, led_out;
-    unsigned led_puts;
-    unsigned spins;
-    void (*spin)(unsigned n);
-    jmp_buf done;
-    int enbl;
-} f;
+#define CHECK(cond)                                                       \
+    do {                                                                  \
+        checks++;                                                         \
+        if (!(cond)) {                                                    \
+            failures++;                                                   \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__,       \
+                    #cond);                                               \
+        }                                                                 \
+    } while (0)
 
-static jmp_buf main_done;
-static int main_sleep_exit;
+#define REG(r) ((uint16_t)(0x0090u + (r)))
 
-/* --- scripted bus cycles / Core 0 ------------------------------------- */
 enum op_kind {
-    OP_WRITE,
-    OP_READ,
+    OP_READ = 1,
     OP_READ_NONE,
+    OP_WRITE,
+    OP_WRITE_NODATA,
+    OP_SERVICE,
     OP_WORKER,
-    OP_WORKER_ABORT,
+    OP_WORKER_SERVICE,
     OP_RESET_PULSE,
     OP_RESET_LOW,
-    OP_END
+    OP_RESET_RISE,
+    OP_SET_SAMPLE
 };
 
+enum sample_mode { SAMPLE_MATCH = 0, SAMPLE_LATE, SAMPLE_MISMATCH };
+
 typedef struct {
-    enum op_kind kind;
+    int kind;
     uint16_t addr;
     uint8_t val;
     uint8_t expect;
-    uint16_t budget;
-} ScriptOp;
+    uint32_t budget;
+} script_op_t;
 
-static const ScriptOp *script_ops;
-static unsigned script_len, script_pc;
+static script_op_t script_buf[512];
+static unsigned script_len;
+static unsigned script_pc;
+static int script_ended;
 static int pending_read;
 static uint8_t pending_expect;
-static unsigned push_spin;
-static unsigned max_read_latency;
-static int checks, failures;
+static int pending_none;
+static unsigned none_putdata_before;
+static int sample_mode;
+static int reset_on_write_spin;
 
-#define CHECK(x) do { checks++; if (!(x)) { failures++; \
-    printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
-
-/* --- fake SDK ---------------------------------------------------------- */
-static void deliver(void)
+static void reset_prod_globals(void)
 {
-    while (f.pending && f.cb_on && !f.masked && !f.in_irq) {
-        uint32_t ev = f.pending;
-        f.pending = 0;
-        f.in_irq = 1;
-        f.cb(WPU_A2P2_GPIO_RESET, ev);
-        f.in_irq = 0;
+    wpu_a2pico2_slot1_fast_reset(&g_fast);
+    wpu_shadow_init();
+    g_devsel_rd = 0u;
+    g_devsel_wr = 0u;
+    g_resets = 0u;
+    g_enbl_cycles = 0u;
+    g_epoch = 0u;
+    g_diag_stage = 0u;
+    g_last_raw = 0u;
+    g_last_sample = 0u;
+    g_sm_enabled = 0u;
+    g_armed = 0u;
+    g_out_pos = 0u;
+    g_fifo_next = 0u;
+    g_shadow_lock = 0u;
+    g_led_gpio = (int)WPU_A2P2_GPIO_LED;
+    g_led_state = 0;
+    g_last_heartbeat_ms = 0u;
+    g_heartbeat_printed = 0;
+    memset(&g_safe, 0, sizeof(g_safe));
+}
+
+static void emit_kind(int kind, uint16_t addr, uint8_t val, uint8_t expect,
+                      uint32_t budget)
+{
+    if (script_len >= sizeof(script_buf) / sizeof(script_buf[0])) {
+        CHECK(0);
+        return;
     }
+    script_buf[script_len].kind = kind;
+    script_buf[script_len].addr = addr;
+    script_buf[script_len].val = val;
+    script_buf[script_len].expect = expect;
+    script_buf[script_len].budget = budget;
+    script_len++;
 }
 
-static void set_reset(int level)
+static void emit_read(uint16_t addr, uint8_t expect)
 {
-    if (level != f.reset_level)
-        f.pending |= level ? GPIO_IRQ_EDGE_RISE : GPIO_IRQ_EDGE_FALL;
-    f.reset_level = level;
-    deliver();
+    emit_kind(OP_READ, addr, 0u, expect, 0u);
+}
+static void emit_read_none(uint16_t addr)
+{
+    emit_kind(OP_READ_NONE, addr, 0u, 0u, 0u);
+}
+static void emit_write(uint16_t addr, uint8_t val)
+{
+    emit_kind(OP_WRITE, addr, val, 0u, 0u);
+}
+static void emit_write_nodata(uint16_t addr)
+{
+    emit_kind(OP_WRITE_NODATA, addr, 0u, 0u, 0u);
+}
+static void emit_service(void)
+{
+    emit_kind(OP_SERVICE, 0u, 0u, 0u, 0u);
+}
+static void emit_worker(uint32_t budget)
+{
+    emit_kind(OP_WORKER, 0u, 0u, 0u, budget);
+}
+static void emit_worker_service(uint32_t guard)
+{
+    emit_kind(OP_WORKER_SERVICE, 0u, 0u, 0u, guard);
+}
+static void emit_reset_pulse(void)
+{
+    emit_kind(OP_RESET_PULSE, 0u, 0u, 0u, 0u);
+}
+static void emit_reset_low(void)
+{
+    emit_kind(OP_RESET_LOW, 0u, 0u, 0u, 0u);
+}
+static void emit_reset_rise(void)
+{
+    emit_kind(OP_RESET_RISE, 0u, 0u, 0u, 0u);
+}
+static void emit_sample(int mode)
+{
+    emit_kind(OP_SET_SAMPLE, 0u, (uint8_t)mode, 0u, 0u);
 }
 
-static void push(unsigned sm, uint32_t v)
+static uint32_t make_cycle(uint16_t addr, int rw_read)
 {
-    if (f.n[sm] < FIFO)
-        f.fifo[sm][f.n[sm]++] = v;
-    else
-        CHECK(0 && "fake PIO FIFO overflow");
+    uint32_t w = 0u;
+    unsigned i;
+
+    for (i = 0u; i < 12u; i++)
+        if (((uint32_t)addr >> i) & 1u)
+            w |= 1u << i;
+    if (rw_read)
+        w |= WPU_A2P2_RW_BIT;
+    return w;
 }
 
-static void script_step(unsigned spin)
+static int harness_spin_hook(unsigned spins)
 {
-    if (pending_read) {
-        CHECK(f.n[SM_READ] == 1u);
-        if (f.n[SM_READ] != 0u) {
-            uint8_t got = (uint8_t)pio_sm_get(pio0, SM_READ);
-            CHECK(got == pending_expect);
+    (void)spins;
+    if (reset_on_write_spin) {
+        reset_on_write_spin = 0;
+        fake_set_reset_level(0);
+        fake_set_reset_level(1);
+    }
+    return 0;
+}
+
+static uint32_t harness_getaddr(void)
+{
+    if (pending_none) {
+        CHECK(fake_state.putdata_calls == none_putdata_before);
+        pending_none = 0;
+    }
+    for (;;) {
+        const script_op_t *op;
+
+        if (script_pc >= script_len) {
+            CHECK(pending_read == 0);
+            script_ended = 1;
+            longjmp(fake_state.done, 1);
         }
-        if (spin - push_spin > max_read_latency)
-            max_read_latency = spin - push_spin;
-        /* A DEVSEL read must be served by the next Core 1 idle poll
-         * turn even while a job is BUSY: no inline hashing/bulk copy. */
-        CHECK(spin - push_spin <= 1u);
-        pending_read = 0;
-    } else {
-        /* Writes, IOSEL/IOSTROBE reads and stale cycles must never
-         * queue a D0..D7 reply. */
-        CHECK(f.n[SM_READ] == 0u);
-    }
-    if (script_pc >= script_len)
-        longjmp(f.done, 1);
-    {
-        const ScriptOp *op = &script_ops[script_pc++];
+        op = &script_buf[script_pc++];
         switch (op->kind) {
-        case OP_WRITE:
-            push(SM_ADDR, CYCLE(op->addr, 0));
-            push(SM_WRITE, op->val);
-            break;
         case OP_READ:
             pending_read = 1;
             pending_expect = op->expect;
-            push_spin = spin;
-            push(SM_ADDR, CYCLE(op->addr, 1));
-            break;
+            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
+            return make_cycle(op->addr, 1);
         case OP_READ_NONE:
-            push(SM_ADDR, CYCLE(op->addr, 1));
-            break;
+            pending_none = 1;
+            none_putdata_before = fake_state.putdata_calls;
+            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
+            return make_cycle(op->addr, 1);
+        case OP_WRITE:
+            fake_pio0.fstat = 0u;
+            fake_pio0.rxf[2] = op->val;
+            return make_cycle(op->addr, 0);
+        case OP_WRITE_NODATA:
+            fake_pio0.fstat = (1u << (PIO_FSTAT_RXEMPTY_LSB + 2u));
+            fake_pio0.rxf[2] = 0xEEu;
+            return make_cycle(op->addr, 0);
+        case OP_SERVICE:
+            (void)wpu_core0_step();
+            continue;
         case OP_WORKER:
-            (void)wpu_a2pico2_slot1_fast_worker_step(&g_fast, op->budget);
-            break;
-        case OP_WORKER_ABORT:
-            /* Finish the hash on Core 0, then deliver a GPIO reset
-             * before returning to Core 1's next poll/publication. */
-            (void)wpu_a2pico2_slot1_fast_worker_step(&g_fast, op->budget);
-            set_reset(0);
-            set_reset(1);
-            break;
+            (void)wpu_a2pico2_slot1_fast_worker_step(
+                &g_fast, (uint16_t)(op->budget != 0u ? op->budget : 64u));
+            continue;
+        case OP_WORKER_SERVICE: {
+            uint32_t guard = op->budget != 0u ? op->budget : 4000u;
+            while (guard-- != 0u && wpu_a2pico2_slot1_fast_busy(&g_fast))
+                (void)wpu_core0_step();
+            (void)wpu_core0_step();
+            continue;
+        }
+        case OP_SET_SAMPLE:
+            sample_mode = (int)op->val;
+            continue;
         case OP_RESET_PULSE:
-            set_reset(0);
-            set_reset(1);
-            break;
+            fake_set_reset_level(0);
+            fake_set_reset_level(1);
+            continue;
         case OP_RESET_LOW:
-            set_reset(0);
-            break;
-        case OP_END:
+            fake_set_reset_level(0);
+            continue;
+        case OP_RESET_RISE:
+            fake_set_reset_level(1);
+            continue;
         default:
-            longjmp(f.done, 1);
+            CHECK(0);
+            continue;
         }
     }
 }
 
-void tight_loop_contents(void)
+static void harness_putdata(uint32_t data)
 {
-    if (++f.spins > 2000u || f.spin == NULL)
-        longjmp(f.done, 1);
-    f.spin(f.spins);
+    CHECK(pending_read != 0);
+    if (pending_read) {
+        if ((data & 0xFFu) != pending_expect)
+            fprintf(stderr, "putdata mismatch script_pc=%u got=0x%02x expect=0x%02x\n",
+                    script_pc, (unsigned)(data & 0xFFu), (unsigned)pending_expect);
+        CHECK((data & 0xFFu) == pending_expect);
+        pending_read = 0;
+    }
+    switch (sample_mode) {
+    case SAMPLE_MATCH:
+        fake_sio_hw.gpio_in = (data & 0xFFu) << WPU_A2P2_GPIO_DATA;
+        break;
+    case SAMPLE_LATE:
+        fake_sio_hw.gpio_in =
+            (1u << WPU_A2P2_GPIO_ENBL) |
+            ((data & 0xFFu) << WPU_A2P2_GPIO_DATA);
+        break;
+    default:
+        fake_sio_hw.gpio_in =
+            ((data ^ 0x5Au) & 0xFFu) << WPU_A2P2_GPIO_DATA;
+        break;
+    }
 }
 
-void stdio_init_all(void) {}
-void sleep_ms(uint32_t ms)
+static void install_hooks(void)
+{
+    fake_state.spin_hook = harness_spin_hook;
+    fake_state.getaddr_hook = harness_getaddr;
+    fake_state.putdata_hook = harness_putdata;
+}
+
+static void reset_script(void)
+{
+    script_len = 0u;
+    script_pc = 0u;
+    script_ended = 0;
+    pending_read = 0;
+    pending_none = 0;
+    sample_mode = SAMPLE_MATCH;
+    reset_on_write_spin = 0;
+}
+
+static void run_script(void)
+{
+    CHECK(script_ended == 0);
+    script_pc = 0u;
+    script_ended = 0;
+    pending_read = 0;
+    pending_none = 0;
+    fake_state.spins = 0u;
+    if (setjmp(fake_state.done) == 0)
+        wpu_slot1_board();
+    CHECK(script_ended == 1);
+    CHECK(pending_read == 0);
+    CHECK(pending_none == 0);
+}
+
+/* Fresh fake SDK + production state, main's bus-lock/LED path, real
+ * vendored a2pico_init(), then upstream a2_core1() with RESET high so
+ * a2_reset(RISE) arms the SMs and calls wpu_reset_handler(false). */
+static void harness_arm_core1(void)
+{
+    fake_state_reset();
+    reset_prod_globals();
+    install_hooks();
+    reset_script();
+    fake_state.reset_level = 1;
+    wpu_led_init();
+    CHECK(g_led_gpio == 28);
+    fake_state.clock_khz = 0u;
+    fake_state.clock_set_calls = 0u;
+
+    a2pico_init(wpu_slot1_board);
+    CHECK(fake_state.clock_set_calls == 1u);
+    CHECK(fake_state.clock_khz == 200000u);
+    CHECK(fake_state.adc_init_calls == 1u);
+    CHECK(fake_state.core1_launch_calls == 1u);
+    CHECK(fake_state.core1_entry != NULL);
+    CHECK(fake_state.pio_prog_added == 3u);
+    CHECK(fake_state.sm_claim_pio0 == 0xFu);
+    CHECK(fake_state.sm_enabled_pio0 == 0u);
+    CHECK(fake_busctrl.priority == BUSCTRL_BUS_PRIORITY_PROC1_BITS);
+
+    if (setjmp(fake_state.done) == 0)
+        fake_state.core1_entry();
+    CHECK(script_ended == 1);
+    CHECK(fake_state.cb_on == 1);
+    CHECK(fake_state.cb != NULL);
+    CHECK(fake_state.sm_enabled_pio0 == 0x7u);
+    CHECK(fake_state.pio_sm_init_calls == 3u);
+    CHECK(g_armed == 1u);
+    CHECK(g_sm_enabled == 1u);
+    CHECK(g_epoch == 1u);
+    CHECK(g_diag_stage == 0u);
+    CHECK(g_led_state == 0);
+    CHECK(fake_state.out_level[28] == 0);
+}
+
+static void test_sleep_hook(uint32_t ms);
+
+static void test_armed_main_unprobed_gate_and_init(void)
+{
+    int jumped;
+    unsigned i;
+
+    /* Runtime gate in the armed build: if the active descriptor is
+     * UNPROBED, a2pico_init() must NOT be called. */
+    g_test_use_unprobed = 1;
+    fake_state_reset();
+    reset_prod_globals();
+    install_hooks();
+    reset_script();
+    fake_state.sleep_hook = test_sleep_hook;
+
+    jumped = setjmp(fake_state.done);
+    if (jumped == 0)
+        wpu_fw_main();
+    CHECK(jumped != 0);
+    CHECK(wpu_bus_safe_locked(&g_safe) == 0);
+    CHECK(g_armed == 0u);
+    CHECK(g_sm_enabled == 0u);
+    CHECK(g_active_shadow == g_shadow_idle);
+    CHECK(fake_state.core1_launch_calls == 0u);
+    CHECK(fake_state.pio_prog_added == 0u);
+    CHECK(fake_state.pio_gpio_init_calls == 0u);
+    CHECK(fake_state.sm_claim_pio0 == 0u);
+    CHECK(fake_state.gpio_init_calls == 0u);
+    CHECK(fake_state.gpio_put_calls == 0u);
+    CHECK(fake_state.clock_set_calls == 0u);
+    CHECK(fake_state.adc_init_calls == 0u);
+    for (i = 0u; i < 48u; i++)
+        CHECK(fake_state.func[i] == -1);
+
+    /* Armed descriptor: main locks, initializes LED, calls a2pico_init
+     * (recorded core1 entry) and reaches the Core 0 loop. */
+    g_test_use_unprobed = 0;
+    fake_state_reset();
+    reset_prod_globals();
+    install_hooks();
+    reset_script();
+    fake_state.sleep_hook = test_sleep_hook;
+    jumped = setjmp(fake_state.done);
+    if (jumped == 0)
+        wpu_fw_main();
+    CHECK(jumped != 0);
+    CHECK(wpu_bus_safe_locked(&g_safe) == 1);
+    CHECK(fake_state.clock_set_calls == 1u);
+    CHECK(fake_state.clock_khz == 200000u);
+    CHECK(fake_state.adc_init_calls == 1u);
+    CHECK(fake_state.core1_launch_calls == 1u);
+    CHECK(fake_state.core1_entry != NULL);
+    CHECK(fake_state.pio_prog_added == 3u);
+    CHECK(fake_state.sm_claim_pio0 == 0xFu);
+    CHECK(fake_state.sm_enabled_pio0 == 0u);
+    CHECK(fake_busctrl.priority == BUSCTRL_BUS_PRIORITY_PROC1_BITS);
+    CHECK(fake_state.pio_pindirs_calls >= 1u);
+    CHECK(fake_state.gpio_init_calls >= 4u);
+    CHECK(fake_state.gpio_put_calls >= 3u); /* IRQ low, LED low x2 */
+    CHECK(g_led_gpio == 28);
+    CHECK(fake_state.dir[28] == 1);
+    CHECK(fake_state.out_level[28] == 0);
+    CHECK(fake_state.func[WPU_A2P2_GPIO_PHI0] == GPIO_FUNC_PIO0);
+    for (i = 0u; i < 12u; i++) {
+        uint gpio = WPU_A2P2_GPIO_ADDR + i;
+        CHECK(fake_state.func[gpio] == GPIO_FUNC_PIO0);
+        CHECK(fake_state.pulls_disabled[gpio] == 1);
+        CHECK(fake_state.hyst[gpio] == 0);
+        CHECK(fake_state.drive[gpio] == GPIO_DRIVE_STRENGTH_12MA);
+    }
+    for (i = 0u; i < 8u; i++) {
+        uint gpio = WPU_A2P2_GPIO_DATA + i;
+        CHECK(fake_state.func[gpio] == GPIO_FUNC_PIO0);
+        CHECK(fake_state.pulls_disabled[gpio] == 1);
+        CHECK(fake_state.hyst[gpio] == 0);
+        CHECK(fake_state.drive[gpio] == GPIO_DRIVE_STRENGTH_12MA);
+    }
+    CHECK(fake_state.func[WPU_A2P2_GPIO_RW] == GPIO_FUNC_PIO0);
+    CHECK(fake_state.pulls_disabled[WPU_A2P2_GPIO_RW] == 1);
+    CHECK(fake_state.hyst[WPU_A2P2_GPIO_RW] == 0);
+    CHECK(fake_state.drive[WPU_A2P2_GPIO_RW] == GPIO_DRIVE_STRENGTH_12MA);
+    CHECK(fake_state.func[WPU_A2P2_GPIO_ENBL] == GPIO_FUNC_PIO0);
+    CHECK(fake_state.pulls_disabled[WPU_A2P2_GPIO_ENBL] == 1);
+    CHECK(fake_state.func[WPU_A2P2_GPIO_RESET] == GPIO_FUNC_SIO);
+    CHECK(fake_state.pulls_disabled[WPU_A2P2_GPIO_RESET] == 1);
+    CHECK(fake_state.func[0] == GPIO_FUNC_SIO);
+    CHECK(fake_state.pulls_disabled[0] == 1);
+    CHECK(fake_state.drive[0] == GPIO_DRIVE_STRENGTH_12MA);
+    CHECK(fake_state.out_level[0] == 0);
+    CHECK(fake_state.gpio_put_calls >= 2u);
+    CHECK(g_armed == 0u); /* core1 entry not run yet in this host test */
+}
+
+static void test_sleep_hook(uint32_t ms)
 {
     (void)ms;
-    if (main_sleep_exit)
-        longjmp(main_done, 1);
-}
-bool set_sys_clock_khz(uint32_t k, bool r) { (void)k; (void)r; return true; }
-void multicore_launch_core1(void (*e)(void)) { (void)e; }
-uint32_t save_and_disable_interrupts(void)
-{
-    uint32_t s = (uint32_t)f.masked;
-    f.masked = 1;
-    return s;
-}
-void restore_interrupts(uint32_t s) { f.masked = (int)s; deliver(); }
-void gpio_init(uint g) { f.func[g] = GPIO_FUNC_SIO; }
-void gpio_set_function(uint g, int fn) { f.func[g] = fn; }
-void gpio_disable_pulls(uint g) { (void)g; }
-void gpio_set_input_enabled(uint g, bool on) { (void)g; (void)on; }
-void gpio_set_dir(uint g, bool out) { if (g == WPU_A2P2_GPIO_LED) { f.led_out = out; } else { CHECK(!out); } }
-void gpio_put(uint g, bool v) { if (g == WPU_A2P2_GPIO_LED) { f.led_level = v; f.led_puts++; } }
-void gpio_set_drive_strength(uint g, int strength) { f.drive[g] = strength; }
-void gpio_set_input_hysteresis_enabled(uint g, bool on) { f.hyst[g] = on; }
-bool gpio_get(uint g)
-{
-    if (g == WPU_A2P2_GPIO_ENBL)
-        return f.enbl != 0;
-    return f.reset_level != 0;
-}
-void gpio_set_irq_enabled_with_callback(uint g, uint32_t ev, bool on,
-                                        gpio_irq_callback_t cb)
-{
-    (void)g; (void)ev;
-    f.cb = cb;
-    f.cb_on = on;
-}
-void pio_gpio_init(PIO p, uint g) { (void)p; f.func[g] = GPIO_FUNC_PIO0; }
-void pio_claim_sm_mask(PIO p, uint m) { (void)p; (void)m; }
-uint pio_add_program(PIO p, const pio_program_t *x) { (void)p; (void)x; return 0; }
-void pio_sm_init(PIO p, uint sm, uint off, const pio_sm_config *c)
-{
-    (void)p; (void)off; (void)c;
-    f.n[sm] = 0;
-}
-void pio_set_sm_mask_enabled(PIO p, uint32_t mask, bool on)
-{
-    (void)p;
-    f.sm_on = on ? (f.sm_on | mask) : (f.sm_on & ~mask);
-}
-void pio_sm_set_pindirs_with_mask(PIO p, uint sm, uint32_t d, uint32_t mask)
-{
-    (void)p; (void)sm;
-    f.pindirs = (f.pindirs & ~mask) | (d & mask);
-}
-void pio_interrupt_clear(PIO p, uint irq) { (void)p; f.pio_irq &= ~(1u << irq); }
-bool pio_sm_is_rx_fifo_empty(PIO p, uint sm)
-{
-    (void)p;
-    return f.n[sm] == 0;
-}
-bool pio_sm_is_tx_fifo_full(PIO p, uint sm) { (void)p; return f.n[sm] >= 4; }
-uint32_t pio_sm_get(PIO p, uint sm)
-{
-    uint32_t v;
-    (void)p;
-    CHECK(f.n[sm] != 0);
-    v = f.fifo[sm][0];
-    if (f.n[sm] != 0)
-        memmove(f.fifo[sm], f.fifo[sm] + 1, --f.n[sm] * sizeof v);
-    return v;
-}
-void pio_sm_put(PIO p, uint sm, uint32_t v) { (void)p; push(sm, v); }
-
-/* --- runner ------------------------------------------------------------ */
-static void run_script(const ScriptOp *ops, unsigned len)
-{
-    memset(&f, 0, sizeof f);
-    memset(&g_bus, 0, sizeof g_bus);
-    memset(&g_safe, 0, sizeof g_safe);
-    g_epoch = 0;
-    g_devsel_rd = 0;
-    g_devsel_wr = 0;
-    g_resets = 0;
-    g_enbl_cycles = 0;
-    g_dropped_late = 0;
-    wpu_a2pico2_slot1_fast_reset(&g_fast);
-    script_ops = ops;
-    script_len = len;
-    script_pc = 0;
-    pending_read = 0;
-    push_spin = 0;
-    max_read_latency = 0;
-    f.reset_level = 1;
-    f.spin = script_step;
-    if (setjmp(f.done) == 0)
-        wpu_core1();
-    f.masked = 0;
-    f.in_irq = 0;
+    longjmp(fake_state.done, 1);
 }
 
-static void check_data_pins_on_pio(void)
+static void test_shadow_reads_nondevsel_and_diag(void)
 {
-    unsigned g;
-    for (g = WPU_A2P2_GPIO_DATA; g < WPU_A2P2_GPIO_DATA + 8u; g++)
-        CHECK(f.func[g] == GPIO_FUNC_PIO0);
-}
-
-static void test_armed_lock(void)
-{
-    ScriptOp ops[] = { { OP_END, 0, 0, 0, 0 } };
-    unsigned g;
-    run_script(ops, 0);
-    CHECK(wpu_bus_safe_locked(&g_safe) == 1);
-    CHECK(f.sm_on == ALL_SMS);
-    CHECK((f.pindirs & WPU_DATA_MASK) == 0u);
-    check_data_pins_on_pio();
-    /* A2-3643 upstream pad parity: GPIO 2..22 all PIO0, hysteresis
-     * off, 12 mA drive after wpu_bus_timing_lock(). */
-    for (g = WPU_A2P2_GPIO_ADDR; g <= WPU_A2P2_GPIO_RW; g++) {
-        CHECK(f.func[g] == GPIO_FUNC_PIO0);
-        CHECK(f.drive[g] == GPIO_DRIVE_STRENGTH_12MA);
-        CHECK(f.hyst[g] == 0);
-    }
-    CHECK(f.func[WPU_A2P2_GPIO_ENBL] == GPIO_FUNC_PIO0);
-    CHECK(f.func[WPU_A2P2_GPIO_RW] == GPIO_FUNC_PIO0);
-    CHECK(f.func[WPU_A2P2_GPIO_PHI0] == GPIO_FUNC_PIO0);
-    /* LED (GPIO 28) is an output tracking sm_enabled (armed here). */
-    CHECK(f.led_out == 1);
-    CHECK(g_bus.sm_enabled == 1u);
-    CHECK(f.led_level == 1);
-}
-
-/* A2-3643: busctrl PROC1 priority is programmed in main() before
- * Core 1 launch. sleep_ms longjmps out of the heartbeat loop. */
-static void test_busctrl_priority(void)
-{
-    fake_busctrl.priority = 0;
-    main_sleep_exit = 1;
-    if (setjmp(main_done) == 0)
-        wpu_fw_main();
-    main_sleep_exit = 0;
-    CHECK((fake_busctrl.priority & BUSCTRL_BUS_PRIORITY_PROC1_BITS) != 0u);
-}
-
-/* A2-3643: LED off while RESET holds the bus released. */
-static void test_led_off_in_reset(void)
-{
-    ScriptOp ops[] = { { OP_RESET_LOW, 0, 0, 0, 0 },
-                       { OP_END, 0, 0, 0, 0 } };
-    run_script(ops, 2);
-    CHECK(g_bus.sm_enabled == 0u);
-    CHECK(f.led_level == 0);
-}
-
-/* Build CLEAR + payload + OP/LEN + START for SHA256("abc"). */
-static unsigned stage_abc(ScriptOp *ops, unsigned n)
-{
-    static const uint8_t abc[3] = {'a', 'b', 'c'};
     unsigned i;
-    ops[n++] = (ScriptOp){ OP_WRITE, 0x095u, 0x02u, 0, 0 }; /* CLEAR */
-    for (i = 0; i < 3; i++)
-        ops[n++] = (ScriptOp){ OP_WRITE, 0x096u, abc[i], 0, 0 };
-    ops[n++] = (ScriptOp){ OP_WRITE, 0x097u, 2u, 0, 0 }; /* SHA256 */
-    ops[n++] = (ScriptOp){ OP_WRITE, 0x098u, 3u, 0, 0 }; /* LENLO */
-    ops[n++] = (ScriptOp){ OP_WRITE, 0x099u, 0u, 0, 0 }; /* LENHI */
-    ops[n++] = (ScriptOp){ OP_WRITE, 0x095u, 0x80u, 0, 0 }; /* START */
-    return n;
+
+    harness_arm_core1();
+
+    /* Stage 0: armed, solid LED ON. */
+    wpu_led_tick(0u);
+    CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(250u);
+    CHECK(fake_state.out_level[28] == 1);
+
+    /* Non-DEVSEL reads ($C100, $C800, $C180) never call putdata and
+     * promote stage 0 -> 1. */
+    reset_script();
+    emit_read_none(0x0100u);
+    emit_read_none(0x0800u);
+    emit_read_none(0x0180u);
+    run_script();
+    CHECK(fake_state.putdata_calls == 0u);
+    CHECK(g_diag_stage == 1u);
+    CHECK(g_enbl_cycles == 3u);
+    CHECK(g_devsel_rd == 0u);
+    CHECK(g_last_raw == 0u);
+    CHECK(g_last_sample == 0u);
+
+    /* Stage 1 LED: 200 on / 200 off / 1000 pause (period 1400). */
+    wpu_led_tick(0u);    CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(199u);  CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(200u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(399u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(400u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1399u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1400u); CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(1600u); CHECK(fake_state.out_level[28] == 0);
+
+    /* Discovery reads from the shadow bank; stage 1 -> 2 on late sample. */
+    reset_script();
+    emit_sample(SAMPLE_LATE);
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    emit_read(REG(WPU_S1F_REG_ID1), WPU_S1F_ID1);
+    emit_read(REG(WPU_S1F_REG_SLOT), WPU_S1F_SLOT);
+    emit_read(REG(WPU_S1F_REG_CAPS), WPU_S1F_CAPS);
+    run_script();
+    CHECK(fake_state.putdata_calls == 4u);
+    CHECK(g_diag_stage == 2u);
+    CHECK(g_devsel_rd == 4u);
+    CHECK(g_enbl_cycles == 7u);
+    CHECK(g_last_raw == make_cycle(REG(WPU_S1F_REG_CAPS), 1));
+    CHECK(g_last_sample ==
+          ((1u << WPU_A2P2_GPIO_ENBL) | ((uint32_t)WPU_S1F_CAPS << 14)));
+
+    /* Stage 2 LED: 2 blinks (period 1800). */
+    wpu_led_tick(0u);    CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(199u);  CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(200u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(400u);  CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(600u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1799u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1800u); CHECK(fake_state.out_level[28] == 1);
+
+    /* ENBL low but D0..D7 mismatch: stage 2 -> 3. */
+    reset_script();
+    emit_sample(SAMPLE_MISMATCH);
+    emit_read(REG(WPU_S1F_REG_STATUS), 0u);
+    run_script();
+    CHECK(g_diag_stage == 3u);
+    CHECK(g_last_sample ==
+          (((uint32_t)(0u ^ 0x5Au)) << WPU_A2P2_GPIO_DATA));
+
+    /* Stage 3 LED: 3 blinks (period 2200). */
+    wpu_led_tick(0u);    CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(200u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(400u);  CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(600u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(800u);  CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(1000u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(2199u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(2200u); CHECK(fake_state.out_level[28] == 1);
+
+    /* ENBL low and D0..D7 matches reply: stage -> 4 (promoted). */
+    reset_script();
+    emit_sample(SAMPLE_MATCH);
+    emit_read(REG(WPU_S1F_REG_SLOT), WPU_S1F_SLOT);
+    run_script();
+    CHECK(g_diag_stage == 4u);
+    CHECK(g_last_sample == ((uint32_t)WPU_S1F_SLOT << WPU_A2P2_GPIO_DATA));
+
+    /* Stage 4 LED: 4 blinks (period 2600). */
+    wpu_led_tick(0u);    CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(200u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(400u);  CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(600u);  CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(800u);  CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(1000u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1200u); CHECK(fake_state.out_level[28] == 1);
+    wpu_led_tick(1400u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(1600u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(2599u); CHECK(fake_state.out_level[28] == 0);
+    wpu_led_tick(2600u); CHECK(fake_state.out_level[28] == 1);
+
+    /* Mismatch/late after stage 4 keeps stage 4. */
+    reset_script();
+    emit_sample(SAMPLE_MISMATCH);
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    run_script();
+    CHECK(g_diag_stage == 4u);
+    reset_script();
+    emit_sample(SAMPLE_LATE);
+    emit_read(REG(WPU_S1F_REG_ID1), WPU_S1F_ID1);
+    run_script();
+    CHECK(g_diag_stage == 4u);
+
+    /* All 16 shadow registers readable without a2pico_init crash. */
+    reset_script();
+    for (i = 0u; i < 16u; i++)
+        emit_read(REG(i), i == 0u ? WPU_S1F_ID0
+                                  : i == 1u ? WPU_S1F_ID1
+                                  : i == 2u ? WPU_S1F_SLOT
+                                  : i == 3u ? WPU_S1F_CAPS : 0u);
+    run_script();
+    CHECK(fake_state.putdata_calls == 4u + 1u + 1u + 1u + 1u + 16u);
 }
 
-static void test_full_transaction_while_busy(void)
+static const uint8_t SHA256_ABC[32] = {
+    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+    0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+    0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+};
+
+static void test_shadow_write_sha_transaction_and_fifo_drain(void)
 {
-    static const uint8_t sha_abc[32] = {
-        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,
-        0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
-        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,
-        0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
-    };
-    ScriptOp ops[128];
-    unsigned n = 0, i;
+    unsigned i;
 
-    n = stage_abc(ops, n);
-    /* $C094 STATUS and $C091 ID1 are served while BUSY; a FIFO write
-     * while BUSY is ignored and must not alter the digest. */
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, WPU_S1F_STATUS_BUSY, 0 };
-    ops[n++] = (ScriptOp){ OP_WRITE, 0x096u, 0xFFu, 0, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x091u, 0, 'P', 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, WPU_S1F_STATUS_BUSY, 0 };
-    /* Core 0 computes in one scripted slice; next Core 1 poll publishes
-     * the generation-matched DONE. */
-    ops[n++] = (ScriptOp){ OP_WORKER, 0, 0, 0, 64u };
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, WPU_S1F_STATUS_DONE, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x09Eu, 0, 32u, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x09Fu, 0, 0u, 0 };
-    for (i = 0; i < 32u; i++)
-        ops[n++] = (ScriptOp){ OP_READ, 0x096u, 0, sha_abc[i], 0 };
-    /* No drive on IOSEL/IOSTROBE reads; done status stays readable. */
-    ops[n++] = (ScriptOp){ OP_READ_NONE, 0x100u, 0, 0, 0 };
-    ops[n++] = (ScriptOp){ OP_READ_NONE, 0x800u, 0, 0, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, WPU_S1F_STATUS_DONE, 0 };
-    ops[n++] = (ScriptOp){ OP_END, 0, 0, 0, 0 };
+    harness_arm_core1();
+    CHECK(g_active_shadow == g_shadow_idle);
 
-    CHECK(n <= sizeof ops / sizeof ops[0]);
-    run_script(ops, n);
-    CHECK(failures == 0);
-    CHECK(max_read_latency <= 1u);
+    reset_script();
+    /* Stage "abc", OP=SHA256, IN_LEN=3, START. */
+    emit_write(REG(WPU_S1F_REG_FIFO), 'a');
+    emit_write(REG(WPU_S1F_REG_FIFO), 'b');
+    emit_write(REG(WPU_S1F_REG_FIFO), 'c');
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_SHA256);
+    emit_write(REG(WPU_S1F_REG_LENLO), 3u);
+    emit_write(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    /* BUSY is visible immediately from the shadow bank. */
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_BUSY);
+    emit_read(REG(WPU_S1F_REG_LENLO), 3u);
+    emit_read(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_read(REG(WPU_S1F_REG_OP), WPU_S1F_OP_SHA256);
+    emit_read(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_read(REG(0xEu), 0u);
+    emit_read(REG(0xFu), 0u);
+    emit_read(REG(WPU_S1F_REG_RES0), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u); /* busy FIFO read = 0 */
+    /* Writes while BUSY ignored: must not disturb the digest. */
+    emit_write(REG(WPU_S1F_REG_FIFO), 'Z');
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_CRC32);
+    emit_write(REG(WPU_S1F_REG_LENLO), 9u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_CLEAR);
+    /* Non-DEVSEL reads interleaved: never drive D0..D7. */
+    emit_read_none(0x0100u);
+    emit_read_none(0x0800u);
+    emit_read_none(0x0180u);
+    emit_read_none(0x0080u);
+    /* Run Core 0 poll+worker until DONE is published. */
+    emit_worker_service(4000u);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_DONE);
+    /* CTRL readback is last written: the busy-time CLEAR write was
+     * ignored as an action but still recorded in last_ctrl. */
+    emit_read(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_CLEAR);
+    emit_read(REG(WPU_S1F_REG_OP), WPU_S1F_OP_SHA256);
+    emit_read(REG(WPU_S1F_REG_LENLO), 3u);
+    emit_read(REG(0xEu), 32u);
+    emit_read(REG(0xFu), 0u);
+    emit_read(REG(WPU_S1F_REG_RES0), SHA256_ABC[0]);
+    emit_read(REG(WPU_S1F_REG_RES0 + 1u), SHA256_ABC[1]);
+    emit_read(REG(WPU_S1F_REG_RES0 + 2u), SHA256_ABC[2]);
+    emit_read(REG(WPU_S1F_REG_RES0 + 3u), SHA256_ABC[3]);
+    /* Partial FIFO drain, read a non-FIFO register, continue draining:
+     * the cursor advances only after each FIFO reply. */
+    for (i = 0u; i < 10u; i++)
+        emit_read(REG(WPU_S1F_REG_FIFO), SHA256_ABC[i]);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_DONE);
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    for (i = 10u; i < 32u; i++)
+        emit_read(REG(WPU_S1F_REG_FIFO), SHA256_ABC[i]);
+    /* Drained FIFO returns 0 and does not rewind. */
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_read(REG(0xEu), 32u);
+    run_script();
+
+    CHECK(g_fast.devsel_wr == 11u); /* 3 payload + OP + 2 LEN + START + 4 busy */
+    CHECK(g_fast.resets == 1u);
+    CHECK(g_devsel_rd == 56u);
+    CHECK(g_out_pos == 32u);
+    CHECK(g_fifo_next == 0u);
     CHECK(g_fast.out_len == 32u);
     CHECK(g_fast.status == WPU_S1F_STATUS_DONE);
-    CHECK(g_devsel_rd > 0u && g_devsel_wr > 0u);
-    /* A2-3643 diagnostics: cycles counted, none dropped on time,
-     * and the LED blinked on DEVSEL activity (ends at sm level). */
-    CHECK(g_enbl_cycles > 0u);
-    CHECK(g_dropped_late == 0u);
-    CHECK(f.led_puts > 4u);
-    CHECK(f.led_level == 1);
+    CHECK(g_active_shadow != g_shadow_idle);
+    CHECK(g_active_shadow == g_shadow[0] || g_active_shadow == g_shadow[1]);
+    CHECK(g_active_shadow[WPU_S1F_REG_STATUS] == WPU_S1F_STATUS_DONE);
+    CHECK(g_active_shadow[0xEu] == 32u);
+    CHECK(g_active_shadow[0xFu] == 0u);
+    CHECK(g_active_shadow[WPU_S1F_REG_RES0] == SHA256_ABC[0]);
+    CHECK(g_diag_stage == 4u);
+    CHECK(g_enbl_cycles == g_fast.devsel_wr + g_devsel_rd + 4u);
 }
 
-static void test_reset_during_busy(void)
+static void test_reset_abort_before_poll_and_fresh_job(void)
 {
-    ScriptOp ops[32];
-    unsigned n = 0;
+    unsigned i;
+    static const uint8_t crc_123456789[4] = {0x26, 0x39, 0xf4, 0xcb};
 
-    n = stage_abc(ops, n);
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, WPU_S1F_STATUS_BUSY, 0 };
-    ops[n++] = (ScriptOp){ OP_RESET_PULSE, 0, 0, 0, 0 };
-    /* Poll in the wrapper applies the abort in the publishing context. */
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x09Eu, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x096u, 0, 0u, 0 };
-    /* Even if Core 0 finishes/wraps up the stale generation, no DONE. */
-    ops[n++] = (ScriptOp){ OP_WORKER, 0, 0, 0, 64u };
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_END, 0, 0, 0, 0 };
+    harness_arm_core1();
+    reset_script();
+    /* Start SHA-256("abc"), finish the worker result WITHOUT polling. */
+    emit_write(REG(WPU_S1F_REG_FIFO), 'a');
+    emit_write(REG(WPU_S1F_REG_FIFO), 'b');
+    emit_write(REG(WPU_S1F_REG_FIFO), 'c');
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_SHA256);
+    emit_write(REG(WPU_S1F_REG_LENLO), 3u);
+    emit_write(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_worker(64u); /* result ready, Core 1 still BUSY/DONE unpublished */
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_BUSY);
+    emit_worker(64u);
+    run_script();
+    CHECK(g_fast.result_gen == g_fast.generation);
+    CHECK(g_fast.computing == 1u);
 
-    run_script(ops, n);
-    CHECK(failures == 0);
-    CHECK(!wpu_a2pico2_slot1_fast_busy(&g_fast));
-    CHECK(g_fast.status == 0u && g_fast.out_len == 0u && g_fast.result == 0u);
+    /* Reset pulse before Core 0 poll. Immediate bus view = reset-idle. */
+    reset_script();
+    emit_reset_pulse();
+    emit_read(REG(WPU_S1F_REG_STATUS), 0u);
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    emit_read(REG(WPU_S1F_REG_ID1), WPU_S1F_ID1);
+    emit_read(REG(0xEu), 0u);
+    emit_read(REG(0xFu), 0u);
+    emit_read(REG(WPU_S1F_REG_RES0), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    /* Core 0 poll after reset must never publish the old digest/DONE. */
+    emit_service();
+    emit_service();
+    emit_read(REG(WPU_S1F_REG_STATUS), 0u);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    emit_read(REG(0xEu), 0u);
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    run_script();
+
+    CHECK(g_fast.status == 0u);
+    CHECK(g_fast.out_len == 0u);
+    CHECK(g_fast.result == 0u);
+    CHECK(g_fast.computing == 0u);
+    CHECK(g_fast.abort_pending == 0u);
+    CHECK(g_armed == 1u);
+    CHECK(g_resets == 1u);
+
+    /* Fresh post-reset CRC32("123456789") works through the shadow bank. */
+    reset_script();
+    emit_write(REG(WPU_S1F_REG_FIFO), '1');
+    emit_write(REG(WPU_S1F_REG_FIFO), '2');
+    emit_write(REG(WPU_S1F_REG_FIFO), '3');
+    emit_write(REG(WPU_S1F_REG_FIFO), '4');
+    emit_write(REG(WPU_S1F_REG_FIFO), '5');
+    emit_write(REG(WPU_S1F_REG_FIFO), '6');
+    emit_write(REG(WPU_S1F_REG_FIFO), '7');
+    emit_write(REG(WPU_S1F_REG_FIFO), '8');
+    emit_write(REG(WPU_S1F_REG_FIFO), '9');
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_CRC32);
+    emit_write(REG(WPU_S1F_REG_LENLO), 9u);
+    emit_write(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_BUSY);
+    emit_worker_service(4000u);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_DONE);
+    emit_read(REG(0xEu), 4u);
+    emit_read(REG(0xFu), 0u);
+    for (i = 0u; i < 4u; i++)
+        emit_read(REG(WPU_S1F_REG_FIFO), crc_123456789[i]);
+    emit_read(REG(WPU_S1F_REG_FIFO), 0u);
+    run_script();
+    CHECK(g_out_pos == 4u);
+    CHECK(g_fast.out_len == 4u);
+    CHECK(g_fast.status == WPU_S1F_STATUS_DONE);
+    CHECK(g_fast.result == 0xcbf43926u);
+    CHECK(g_active_shadow[WPU_S1F_REG_STATUS] == WPU_S1F_STATUS_DONE);
+    CHECK(g_active_shadow[0xEu] == 4u);
 }
 
-/* IRQ-01: abort delivered after Core 0 has produced the result but
- * before Core 1's next poll can publish DONE. */
-static void test_abort_between_last_byte_and_publication(void)
+static void test_reset_abort_mid_hash_then_immediate_write(void)
 {
-    ScriptOp ops[32];
-    unsigned n = 0;
+    unsigned i;
+    static const uint8_t crc_123456789[4] = {0x26, 0x39, 0xf4, 0xcb};
 
-    n = stage_abc(ops, n);
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, WPU_S1F_STATUS_BUSY, 0 };
-    ops[n++] = (ScriptOp){ OP_WORKER_ABORT, 0, 0, 0, 64u };
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x09Eu, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x096u, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_END, 0, 0, 0, 0 };
+    harness_arm_core1();
+    reset_script();
+    /* Stage 64 bytes then start SHA-256; advance only 8 bytes. */
+    for (i = 0u; i < 64u; i++)
+        emit_write(REG(WPU_S1F_REG_FIFO), (uint8_t)('A' + (i % 26u)));
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_SHA256);
+    emit_write(REG(WPU_S1F_REG_LENLO), 64u);
+    emit_write(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_worker(8u);
+    run_script();
+    CHECK(g_fast.w_active == 1u);
+    CHECK(g_fast.w_consumed == 8u);
 
-    run_script(ops, n);
-    CHECK(failures == 0);
-    CHECK(!wpu_a2pico2_slot1_fast_busy(&g_fast));
-    CHECK(g_fast.status == 0u && g_fast.out_len == 0u && g_fast.result == 0u);
+    /* Reset while the worker owns a bank; then write the next job BEFORE
+     * any Core 0 poll service (fast_write applies abort_pending). */
+    reset_script();
+    emit_reset_pulse();
+    emit_read(REG(WPU_S1F_REG_STATUS), 0u);
+    emit_write(REG(WPU_S1F_REG_FIFO), '1');
+    emit_write(REG(WPU_S1F_REG_FIFO), '2');
+    emit_write(REG(WPU_S1F_REG_FIFO), '3');
+    emit_write(REG(WPU_S1F_REG_FIFO), '4');
+    emit_write(REG(WPU_S1F_REG_FIFO), '5');
+    emit_write(REG(WPU_S1F_REG_FIFO), '6');
+    emit_write(REG(WPU_S1F_REG_FIFO), '7');
+    emit_write(REG(WPU_S1F_REG_FIFO), '8');
+    emit_write(REG(WPU_S1F_REG_FIFO), '9');
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_CRC32);
+    emit_write(REG(WPU_S1F_REG_LENLO), 9u);
+    emit_write(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_BUSY);
+    emit_worker_service(4000u);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_DONE);
+    emit_read(REG(0xEu), 4u);
+    for (i = 0u; i < 4u; i++)
+        emit_read(REG(WPU_S1F_REG_FIFO), crc_123456789[i]);
+    run_script();
+
+    CHECK(g_fast.status == WPU_S1F_STATUS_DONE);
+    CHECK(g_out_pos == 4u);
+    CHECK(g_fast.result == 0xcbf43926u);
+    CHECK(g_active_shadow[0xEu] == 4u);
+    CHECK(g_armed == 1u);
 }
 
-static void test_ctrl_reset_during_busy(void)
+static void test_write_wait_timeout_and_reset_cut(void)
 {
-    ScriptOp ops[32];
-    unsigned n = 0;
+    unsigned i;
+    static const uint8_t crc_123456789[4] = {0x26, 0x39, 0xf4, 0xcb};
 
-    n = stage_abc(ops, n);
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, WPU_S1F_STATUS_BUSY, 0 };
-    ops[n++] = (ScriptOp){ OP_WRITE, 0x095u, 0x01u, 0, 0 }; /* CTRL RESET */
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x09Eu, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_READ, 0x096u, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_WORKER, 0, 0, 0, 64u };
-    ops[n++] = (ScriptOp){ OP_READ, 0x094u, 0, 0u, 0 };
-    ops[n++] = (ScriptOp){ OP_END, 0, 0, 0, 0 };
+    harness_arm_core1();
+    reset_script();
+    /* Bounded wait expiry: 1024 tight_loop_contents retries, then drop. */
+    emit_write_nodata(REG(WPU_S1F_REG_FIFO));
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    run_script();
+    CHECK(fake_state.spins >= 1024u);
+    CHECK(g_fast.devsel_wr == 0u);
+    CHECK(g_devsel_wr == 0u);
 
-    run_script(ops, n);
-    CHECK(failures == 0);
-    /* CTRL RESET cleared metadata but left staged input bytes intact. */
-    CHECK(g_fast.in_buf[0][0] == 'a');
-    CHECK(g_fast.in_buf[0][1] == 'b');
-    CHECK(g_fast.in_buf[0][2] == 'c');
-    CHECK(g_fast.in_staged == 0u && g_fast.in_len == 0u);
-    CHECK(!wpu_a2pico2_slot1_fast_busy(&g_fast));
-    CHECK(g_fast.status == 0u && g_fast.out_len == 0u);
+    /* Reset while waiting for write data: discard the cut write, then
+     * pair the next write normally and finish CRC32("123456789"). */
+    reset_script();
+    reset_on_write_spin = 1;
+    emit_write_nodata(REG(WPU_S1F_REG_FIFO));
+    emit_read(REG(WPU_S1F_REG_STATUS), 0u);
+    emit_read(REG(WPU_S1F_REG_ID0), WPU_S1F_ID0);
+    for (i = 0u; i < 9u; i++)
+        emit_write(REG(WPU_S1F_REG_FIFO), (uint8_t)('1' + i));
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_CRC32);
+    emit_write(REG(WPU_S1F_REG_LENLO), 9u);
+    emit_write(REG(WPU_S1F_REG_LENHI), 0u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_worker_service(4000u);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_DONE);
+    emit_read(REG(0xEu), 4u);
+    for (i = 0u; i < 4u; i++)
+        emit_read(REG(WPU_S1F_REG_FIFO), crc_123456789[i]);
+    run_script();
+    CHECK(g_devsel_wr == 13u); /* 9 payload + OP + 2 LEN + START */
+    CHECK(g_fast.devsel_wr == 13u);
+    CHECK(g_fast.status == WPU_S1F_STATUS_DONE);
+    CHECK(g_fast.result == 0xcbf43926u);
+    CHECK(g_active_shadow[0xEu] == 4u);
+    CHECK(g_armed == 1u);
+}
+
+static void test_reset_handler_led_and_shadow(void)
+{
+    unsigned i;
+
+    harness_arm_core1();
+
+    /* Establish DONE + stage > 0, then assert reset: shadow goes back to
+     * the pristine bank 0 view and LED turns off. */
+    wpu_core0_step();
+    reset_script();
+    emit_write(REG(WPU_S1F_REG_FIFO), 'a');
+    emit_write(REG(WPU_S1F_REG_OP), WPU_S1F_OP_CRC32);
+    emit_write(REG(WPU_S1F_REG_LENLO), 1u);
+    emit_write(REG(WPU_S1F_REG_CTRL), WPU_S1F_CTRL_START);
+    emit_worker_service(4000u);
+    emit_read(REG(WPU_S1F_REG_STATUS), WPU_S1F_STATUS_DONE);
+    run_script();
+    CHECK(g_diag_stage == 4u);
+
+    reset_script();
+    emit_reset_low();
+    run_script();
+    CHECK(g_armed == 0u);
+    CHECK(g_sm_enabled == 0u);
+    CHECK(g_diag_stage == 0u);
+    CHECK(g_resets == 1u);
+    CHECK(g_epoch == 2u);
+    CHECK(g_active_shadow == g_shadow_idle);
+    CHECK(fake_state.sm_enabled_pio0 == 0u);
+    CHECK(fake_state.sm_disable_calls == 1u);
+    CHECK((fake_state.pindirs & (0xFFu << WPU_A2P2_GPIO_DATA)) == 0u);
+    for (i = 0u; i < 16u; i++)
+        CHECK(g_active_shadow[i] ==
+              (i == 0u ? WPU_S1F_ID0
+               : i == 1u ? WPU_S1F_ID1
+               : i == 2u ? WPU_S1F_SLOT
+               : i == 3u ? WPU_S1F_CAPS : 0u));
+    wpu_led_tick(0u);
+    CHECK(fake_state.out_level[28] == 0);
+    CHECK(g_led_state == 0);
+
+    /* Release: upstream a2_reset re-inits/enables all 3 SMs and calls
+     * wpu_reset_handler(false); stage 0 -> solid LED ON. */
+    reset_script();
+    emit_reset_rise();
+    run_script();
+    CHECK(g_armed == 1u);
+    CHECK(g_sm_enabled == 1u);
+    CHECK(fake_state.sm_enabled_pio0 == 0x7u);
+    CHECK(fake_state.pio_sm_init_calls == 6u);
+    CHECK(g_epoch == 3u);
+    CHECK(g_resets == 1u);
+    CHECK(g_diag_stage == 0u);
+    wpu_led_tick(0u);
+    CHECK(fake_state.out_level[28] == 1);
+}
+
+static void test_heartbeat_cadence_while_worker_busy(void)
+{
+    harness_arm_core1();
+    g_armed = 1u;
+    g_fast.computing = 1u;
+    g_heartbeat_printed = 0;
+    g_last_heartbeat_ms = 0u;
+    wpu_heartbeat_armed_tick(0u);
+    CHECK(g_heartbeat_printed == 1);
+    CHECK(g_last_heartbeat_ms == 0u);
+    wpu_heartbeat_armed_tick(4999u);
+    CHECK(g_last_heartbeat_ms == 0u);
+    wpu_heartbeat_armed_tick(5000u);
+    CHECK(g_last_heartbeat_ms == 5000u);
+    CHECK(g_fast.computing == 1u);
+    g_fast.computing = 0u;
 }
 
 int main(void)
 {
-    test_armed_lock();
-    test_busctrl_priority();
-    test_led_off_in_reset();
-    test_full_transaction_while_busy();
-    test_reset_during_busy();
-    test_abort_between_last_byte_and_publication();
-    test_ctrl_reset_during_busy();
+    test_armed_main_unprobed_gate_and_init();
+    test_shadow_reads_nondevsel_and_diag();
+    test_shadow_write_sha_transaction_and_fifo_drain();
+    test_reset_abort_before_poll_and_fresh_job();
+    test_reset_abort_mid_hash_then_immediate_write();
+    test_write_wait_timeout_and_reset_cut();
+    test_reset_handler_led_and_shadow();
+    test_heartbeat_cadence_while_worker_busy();
     printf("test_wpu_a2pico2_slot1_fw_armed: %d checks, %d failures\n",
            checks, failures);
     return failures == 0 ? 0 : 1;

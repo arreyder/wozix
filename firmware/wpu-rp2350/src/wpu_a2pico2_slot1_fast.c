@@ -402,6 +402,12 @@ void wpu_a2pico2_slot1_fast_write(wpu_a2pico2_slot1_fast_t *f, unsigned reg,
 {
     if (f == NULL || reg > 0xFu)
         return;
+    /* A2-3659: apply a pending reset abort in this Core-1 publishing
+     * context before servicing the first post-reset write, so a guest
+     * that writes immediately after /RESET release never sees stale
+     * BUSY/DONE control state from the aborted generation. */
+    if (s1f_abort_requested(f))
+        s1f_apply_abort(f);
     f->devsel_wr++;
     switch (reg) {
     case WPU_S1F_REG_FIFO:

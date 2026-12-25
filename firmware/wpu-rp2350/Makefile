@@ -55,7 +55,14 @@ SLOT1_SRC = tests/test_wpu_a2pico2_slot1.c
 # A2-3607: the Core 1 wrapper itself, run against tests/fake-pico.
 SLOT1_FW_SRC = tests/test_wpu_a2pico2_slot1_fw.c
 SLOT1_FW_ARMED_SRC = tests/test_wpu_a2pico2_slot1_fw_armed.c
-SLOT1_FW_DEPS = pico/main_a2pico2_slot1.c $(wildcard tests/fake-pico/*.h tests/fake-pico/*/*.h tests/fake-pico/*/*/*.h)
+# A2-3659: upstream MIT oliverschmidt/a2pico @ 3dde515a (unmodified) +
+# shared fake-Pico SDK runtime for the firmware wrapper host tests.
+SLOT1_VENDOR_SRC = pico/vendor/a2pico/a2pico2.c
+SLOT1_VENDOR_PLAIN_OBJ = $(BUILD)/a2pico2_host_plain.o
+SLOT1_VENDOR_SAN_OBJ = $(BUILD)/a2pico2_host_san.o
+FAKE_PICO_SRC = tests/fake-pico/fake_pico_sdk.c
+SLOT1_FW_DEPS = pico/main_a2pico2_slot1.c $(SLOT1_VENDOR_SRC) $(FAKE_PICO_SRC) \
+	pico/vendor/a2pico/a2pico.h pico/vendor/a2pico/a2pico2.pio $(wildcard tests/fake-pico/*.h tests/fake-pico/*/*.h tests/fake-pico/*/*/*.h)
 SLOT1_FW_CFLAGS = -I$(INCDIR) -I. -Itests/fake-pico
 SLOT1_FW_ARMED_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 $(SLOT1_FW_CFLAGS)
 SLOT1_FAST_SRC = tests/test_wpu_a2pico2_slot1_fast.c
@@ -134,7 +141,7 @@ CROSS_FIRMWARE_SRCS = $(SRCS) $(NET_SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
 PROF_SRC = wpu_mmio.c wpu_predict.c test/test_wpu_profile.c
 PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
-.PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-slot1-armed pico-check crosscheck cdc-sim clean
+.PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-slot1-armed pico-slot1-selftest pico-check crosscheck cdc-sim clean
 
 all: $(LIB) $(NET_LIB) $(TRACE_OBJ)
 
@@ -143,6 +150,18 @@ $(BUILD):
 
 $(BUILD)/%.o: $(SRCDIR)/%.c $(HDRS) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(INCDIR) -c $< -o $@
+
+# A2-3659: compiled verbatim upstream a2pico2.c uses GNU C extensions
+# (binary literals, {} initializer) and an unused IRQ gpio argument; build
+# it without -pedantic/-Wunused-parameter while our host code stays strict.
+$(SLOT1_VENDOR_PLAIN_OBJ): $(SLOT1_VENDOR_SRC) $(SLOT1_FW_DEPS) | $(BUILD)
+	$(CC) $(filter-out -pedantic,$(CFLAGS)) -Wno-unused-parameter \
+	    -I$(INCDIR) -I. -Itests/fake-pico -c $< -o $@
+
+$(SLOT1_VENDOR_SAN_OBJ): $(SLOT1_VENDOR_SRC) $(SLOT1_FW_DEPS) | $(BUILD)
+	$(CC) $(filter-out -pedantic,$(CFLAGS)) -Wno-unused-parameter \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all -g \
+	    -I$(INCDIR) -I. -Itests/fake-pico -c $< -o $@
 
 $(LIB): $(OBJS)
 	$(AR) rcs $@ $^
@@ -181,7 +200,7 @@ $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
 	    $(RT_BRIDGE_SRC) $(VENDOR_TRACE_OBJ) -o $@
 
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
-    $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device \
+    $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device $(SLOT1_VENDOR_PLAIN_OBJ) \
     $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) \
     | $(BUILD)
 	@echo "== wpu host tests (plain) =="
@@ -215,11 +234,11 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_plain
 	@echo "== standard A2Pico2 Slot-1 firmware wrapper tests (plain) =="
-	$(CC) $(CFLAGS) $(SLOT1_FW_CFLAGS) $(SRCS) $(SLOT1_FW_SRC) \
+	$(CC) $(CFLAGS) $(SLOT1_FW_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_PLAIN_OBJ) $(SLOT1_FW_SRC) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fw_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fw_plain
 	@echo "== armed A2Pico2 Slot-1 firmware wrapper tests (plain) =="
-	$(CC) $(CFLAGS) $(SLOT1_FW_ARMED_CFLAGS) $(SRCS) $(SLOT1_FW_ARMED_SRC) \
+	$(CC) $(CFLAGS) $(SLOT1_FW_ARMED_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_PLAIN_OBJ) $(SLOT1_FW_ARMED_SRC) \
 	    -o $(BUILD)/test_wpu_a2pico2_slot1_fw_armed_plain
 	$(BUILD)/test_wpu_a2pico2_slot1_fw_armed_plain
 	@echo "== armed Slot-1 fast plane tests (plain) =="
@@ -239,7 +258,7 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 test-asan: test-sanitize
 
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
-    $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
+    $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(SLOT1_VENDOR_SAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
     $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) \
     $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
@@ -283,12 +302,12 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-	        $(SLOT1_FW_CFLAGS) $(SRCS) $(SLOT1_FW_SRC) \
+	        $(SLOT1_FW_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_SAN_OBJ) $(SLOT1_FW_SRC) \
 	        -o $(BUILD)/test_wpu_a2pico2_slot1_fw_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_fw_san && \
 	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all \
-	        $(SLOT1_FW_ARMED_CFLAGS) $(SRCS) $(SLOT1_FW_ARMED_SRC) \
+	        $(SLOT1_FW_ARMED_CFLAGS) $(SRCS) $(FAKE_PICO_SRC) $(SLOT1_VENDOR_SAN_OBJ) $(SLOT1_FW_ARMED_SRC) \
 	        -o $(BUILD)/test_wpu_a2pico2_slot1_fw_armed_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 	        $(BUILD)/test_wpu_a2pico2_slot1_fw_armed_san && \
@@ -343,6 +362,17 @@ ifeq ($(strip $(PICO_SDK_PATH)),)
 else
 	cmake -S pico -B $(BUILD)/pico-slot1-armed -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=a2pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO) -DWPU_A2PICO2_SLOT1_ARMED=ON
 	cmake --build $(BUILD)/pico-slot1-armed --parallel
+endif
+
+# A2-3659: unseated Slot-1 bench latency self-test (gpio_set_inover +
+# pio0->dbg_padoe + DWT CYCCNT over USB CDC). Separate build tree; the
+# self-test code is compiled OUT of pico-slot1 and pico-slot1-armed.
+pico-slot1-selftest:
+ifeq ($(strip $(PICO_SDK_PATH)),)
+	@echo "WPU-PICO-SKIP: pico cross-build not qualified (PICO_SDK_PATH is not set); host CI stays green"
+else
+	cmake -S pico -B $(BUILD)/pico-slot1-selftest -DPICO_SDK_PATH=$(PICO_SDK_PATH) -DPICO_BOARD=a2pico2 -DWPU_PICO_USB_STDIO=$(WPU_PICO_USB_STDIO) -DWPU_SELFTEST_BENCH=ON
+	cmake --build $(BUILD)/pico-slot1-selftest --parallel $${A2_MAKE_JOBS:-4}
 endif
 
 pico-check:
