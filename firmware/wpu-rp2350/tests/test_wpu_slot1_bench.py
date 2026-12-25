@@ -12,7 +12,11 @@ HOST/EMU only (0 MAME boots, 0 flashes, 0 Wozix kernel/Bank-59 bytes):
     64/256/1024/4096 B, enforcing total = feed + control + poll + drain,
     bit-exact outputs, net saved cycles, and exact integer break-even sizes;
   * cross-checks all 8 absent-card fallback runs against the in-tree a2emu65
-    65C02 simulator (bit-exact results and identical cycle counts).
+    65C02 simulator (bit-exact results and identical cycle counts);
+  * runs negative controls: ERR/BUSY/zero/short/high OUT_LEN fault reports
+    assert ok=0 and pass=0 for both ops, direct fault runs leave poisoned OUT
+    untouched, prestaged junk FIFO/OP/LEN+DONE resets cleanly, and COUT
+    monitor-zero-page ($24/$25/$28/$29) scrambling leaves state intact.
 """
 import argparse
 import hashlib
@@ -176,11 +180,12 @@ class Bench:
             raise RuntimeError("simulator did not halt at bench_done: %r" % j)
         return j
 
-    def sim_full(self, present):
+    def sim_full(self, present, extra=()):
         cmd = [self.sim, "--bin", self.bin,
                "--entry", hex(self.labels["start"]),
                "--halt", hex(self.labels["start_exit"]),
                "--present", str(present), "--max-cycles", "300000000"]
+        cmd += list(extra)
         j = json.loads(run(cmd, timeout=300))
         if j.get("halt") != "HALT_PC":
             raise RuntimeError("full report did not halt at start_exit: %r" % j)
@@ -230,6 +235,44 @@ def check_full_report(j, present):
                                (n, lines[idx - 1], exp, want_src))
     if lines[idx] != "pass=1":
         raise RuntimeError("report did not end pass=1: %r" % lines[idx])
+    return len(text.encode("ascii"))
+
+
+def complement_hex8(sw):
+    return "%08X" % ((int(sw, 16) ^ 0xFFFFFFFF) & 0xFFFFFFFF)
+
+
+def check_full_report_fault(j):
+    text = j["text"]
+    if len(text.encode("ascii")) > A2BENCH_OUTPUT_MAX:
+        raise RuntimeError("fault report exceeds A2BENCH 512-byte COUT limit")
+    lines = text.splitlines()
+    if len(lines) != 1 + 2 * len(SIZES) + 1:
+        raise RuntimeError("unexpected fault report line count %d:\n%s" %
+                           (len(lines), text))
+    if lines[0] != "wpu_slot1_bench probe=1 caps=0F":
+        raise RuntimeError("bad fault report header: %r" % lines[0])
+    idx = 1
+    re_crc = re.compile(r"^crc32 (\d+) sw=([0-9A-F]{8}) out=([0-9A-F]{8}) "
+                        r"ok=([01]) src=([WS])$")
+    re_sha = re.compile(r"^sha256 (\d+) sw=([0-9A-F]{8}) out=([0-9A-F]{8}) "
+                        r"ok=([01]) src=([WS])$")
+    for n in SIZES:
+        for op, rx in (("crc32", re_crc), ("sha256", re_sha)):
+            m = rx.match(lines[idx]); idx += 1
+            if not m:
+                raise RuntimeError("bad %s fault line: %r" % (op, lines[idx - 1]))
+            got_n, sw, out, ok, src = int(m.group(1)), m.group(2), m.group(3), m.group(4), m.group(5)
+            exp = oracle(op, n).hex().upper()
+            if op == "sha256":
+                exp = exp[:8]
+            if got_n != n or sw != exp or out != complement_hex8(exp) or \
+                    ok != "0" or src != "W":
+                raise RuntimeError("fault %s %d line wrong: %r (sw %s, out %s/poison %s)" %
+                                   (op, n, lines[idx - 1], exp,
+                                    complement_hex8(exp), out))
+    if lines[idx] != "pass=0":
+        raise RuntimeError("fault report did not end pass=0: %r" % lines[idx])
     return len(text.encode("ascii"))
 
 
@@ -321,6 +364,65 @@ def main(argv=None):
           "(%d/%d bytes <= %d)" %
           (n_present, n_absent, A2BENCH_OUTPUT_MAX))
 
+    # ZP-01 negative control: A2BENCH COUT hook may clobber monitor $24/$25/$28/$29.
+    full_scramble = bench.sim_full(1, extra=("--cout-scramble",))
+    if full_scramble["text"] != full_present["text"] or \
+            full_scramble["out_hex"] != full_present["out_hex"] or \
+            full_scramble["flags"] != 3 or full_scramble["status"] != 0x80 or \
+            full_scramble["error"] != 0:
+        raise RuntimeError("COUT monitor-ZP scramble changed report/state: %r" %
+                           {k: full_scramble[k] for k in
+                            ("flags", "status", "error")})
+    report["reports"]["scramble_monitor_zp"] = {
+        "bytes": n_present, "cycles": full_scramble["cycles"],
+        "text_identical": True}
+    print("slot1 bench: COUT monitor-ZP scramble ($24/$25/$28/$29) PASS")
+
+    # EVID-01 negative controls: failed WPU runs must print ok=0 and pass=0.
+    fault_reports = {}
+    fault_expect = {
+        "err": (1, 0x22),
+        "busy": (2, 0x40),
+        "outlen-zero": (3, 0x80),
+        "outlen-short": (3, 0x80),
+        "outlen-high": (3, 0x80),
+    }
+    for fault, (want_err, want_status) in fault_expect.items():
+        jf = bench.sim_full(1, extra=("--fault", fault))
+        nf = check_full_report_fault(jf)
+        if jf["flags"] != 7 or jf["error"] != want_err or \
+                jf["status"] != want_status:
+            raise RuntimeError("fault %s full report final state wrong: %r" %
+                               (fault, {k: jf[k] for k in
+                                        ("flags", "status", "error")}))
+        fault_reports[fault] = {
+            "bytes": nf, "cycles": jf["cycles"], "flags": jf["flags"],
+            "status": jf["status"], "error": jf["error"]}
+        print("slot1 bench: fault %-12s report PASS (both ops ok=0 pass=0, %d B)" %
+              (fault, nf))
+    report["fault_reports"] = fault_reports
+
+    # Direct mode-1 fault runs leave prefilled OUT untouched and set error/status.
+    poison_out = "a5" * 32
+    poison_pokes = []
+    for i in range(32):
+        poison_pokes += ["--poke", "0x%04X:0xA5" % (OUT_ADDR + i)]
+    direct_faults = 0
+    for fault, (want_err, want_status) in fault_expect.items():
+        for op in OPS:
+            j = bench.sim_run(1, OP_NUM[op], 1, 64,
+                              extra=["--fault", fault] + poison_pokes)
+            if (j["flags"] & 0x04) == 0 or j["error"] != want_err or \
+                    j["status"] != want_status or j["out_hex"] != poison_out:
+                raise RuntimeError("direct fault %s %s control wrong: %r" %
+                                   (fault, op,
+                                    {k: j[k] for k in
+                                     ("flags", "status", "error", "out_hex")}))
+            direct_faults += 1
+    report["direct_fault_controls"] = direct_faults
+    print("slot1 bench: direct fault controls PASS (%d/10; OUT stays poisoned)" %
+          direct_faults)
+
     # Exact signature probe: each of the four identity bytes has veto power.
     sig = {0xC090: 0x57, 0xC091: 0x50, 0xC092: 0x01, 0xC093: 0x0F}
     for bad_addr, bad_val in ((0xC090, 0x56), (0xC091, 0x51),
@@ -391,6 +493,29 @@ def main(argv=None):
                   (op, n, wpu["cycles"], comp["feed"], comp["control"],
                    comp["poll"], comp["drain"], sw["cycles"], net))
 
+    # ABI-01 negative control: pre-staged junk FIFO/OP/LEN+DONE must be reset.
+    dirty = 0
+    for op in OPS:
+        op_num = OP_NUM[op]
+        for n in SIZES:
+            jd = bench.sim_run(1, op_num, 1, n,
+                               extra=("--prestage-junk", "7"))
+            if jd["flags"] != 3 or jd["error"] != 0 or \
+                    (jd["status"] & 0xA0) != 0x80:
+                raise RuntimeError("dirty-device %s %d flags/status wrong: %r" %
+                                   (op, n, {k: jd[k] for k in
+                                            ("flags", "status", "error")}))
+            if bytes_from_out(jd, op) != oracle(op, n):
+                raise RuntimeError("dirty-device %s %d output mismatch" % (op, n))
+            want_cycles = report["sizes"]["%s_%d" % (op, n)]["wpu_cycles"]
+            if jd["cycles"] != want_cycles:
+                raise RuntimeError("dirty-device %s %d cycles %d != clean %d" %
+                                   (op, n, jd["cycles"], want_cycles))
+            dirty += 1
+    report["dirty_device_controls"] = dirty
+    print("slot1 bench: prestaged junk FIFO/OP/LEN+DONE reset PASS "
+          "(%d/8 bit-exact)" % dirty)
+
     # --- exact integer break-even payload sizes ---
     for op in OPS:
         op_num = OP_NUM[op]
@@ -438,7 +563,7 @@ def main(argv=None):
                 "--halt-pc", hex(bench.labels["bench_done"]),
                 "--max-cycles", "300000000",
                 "--dump", "main:0x7100:32",
-                "--dump", "main:0x0020:8",
+                "--dump", "main:0x0070:8",
             ], timeout=300)
             mh = re.search(r"HALT=(\S+) cycles=(\d+) PC=\$([0-9A-Fa-f]+)", out)
             if not mh or mh.group(1) != "HALT_PC":
@@ -452,7 +577,7 @@ def main(argv=None):
                 dumps[int(md.group(1), 16)] = bytes(
                     int(x, 16) for x in md.group(2).split())
             outb = dumps[OUT_ADDR]
-            zp = dumps[0x20]
+            zp = dumps[0x70]
             if zp[0] != 0 or zp[2] != 0:
                 raise RuntimeError("a2emu65 fallback flags/error nonzero: %r" % zp)
             if bytes_from_out({"out_hex": outb.hex()}, op) != oracle(op, n):

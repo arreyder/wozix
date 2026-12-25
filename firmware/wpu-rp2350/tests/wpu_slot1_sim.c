@@ -20,6 +20,14 @@
  *
  * COUT ($FDED) is intercepted as an RTS that captures A (A2BENCH hooks CSW
  * this way on the real machine; no Apple II ROM is needed for host runs).
+ * --cout-scramble writes junk into monitor zero-page cells $24/$25/$28/$29 on
+ * every COUT call as a negative control proving the bench keeps live state in
+ * $60-$9F.
+ *
+ * Negative-control fault injection (A2-3681): --fault err triggers the real
+ * ERR_LENGTH path on START, --fault busy keeps STATUS=BUSY forever,
+ * --fault outlen-zero/outlen-short/outlen-high corrupts completion OUT_LEN.
+ * --prestage-junk N dirties the FIFO/OP/LEN and DONE state before the run.
  */
 #include <errno.h>
 #include <stdbool.h>
@@ -48,6 +56,15 @@ typedef struct {
     uint64_t cycles;
 } Seg;
 
+enum {
+    FAULT_NONE = 0,
+    FAULT_ERR,
+    FAULT_BUSY,
+    FAULT_OUTLEN_ZERO,
+    FAULT_OUTLEN_SHORT,
+    FAULT_OUTLEN_HIGH
+};
+
 static uint8_t mem[65536];
 static VrEmu6502 *g_cpu;
 static int g_present;
@@ -55,6 +72,8 @@ static wpu_a2pico2_slot1_fast_t g_dev;
 static uint64_t g_cycles;
 static uint64_t g_busy_until;
 static int g_busy;
+static int g_fault = FAULT_NONE;
+static int g_cout_scramble;
 static char g_text[2048];
 static size_t g_text_len;
 
@@ -79,6 +98,8 @@ static void dev_maybe_finish(void)
 {
     if (!g_present || !g_busy)
         return;
+    if (g_fault == FAULT_BUSY)
+        return;
     if (g_cycles < g_busy_until)
         return;
     /* Core 1 handoff is immediate on START; run Core 0 to completion. */
@@ -88,6 +109,16 @@ static void dev_maybe_finish(void)
     }
     if (g_dev.computing)
         wpu_a2pico2_slot1_fast_poll(&g_dev);
+    if (g_fault == FAULT_OUTLEN_ZERO) {
+        g_dev.out_len = 0u;
+        g_dev.out_pos = 0u;
+    } else if (g_fault == FAULT_OUTLEN_SHORT) {
+        g_dev.out_len = (g_dev.op == WPU_S1F_OP_CRC32) ? 3u : 31u;
+        g_dev.out_pos = 0u;
+    } else if (g_fault == FAULT_OUTLEN_HIGH) {
+        g_dev.out_len = (g_dev.op == WPU_S1F_OP_CRC32) ? 0x0104u : 0x0120u;
+        g_dev.out_pos = 0u;
+    }
     g_busy = 0;
 }
 
@@ -100,6 +131,12 @@ static uint8_t sim_read(uint16_t addr, bool isDbg)
             ch = '\n';
         if (g_text_len + 1 < sizeof g_text)
             g_text[g_text_len++] = (char)ch;
+        if (g_cout_scramble) {
+            mem[0x24] = 0x5Au;
+            mem[0x25] = 0xA5u;
+            mem[0x28] = 0x3Cu;
+            mem[0x29] = 0xC3u;
+        }
         return 0x60u; /* RTS */
     }
     if (g_present && addr >= 0xC090u && addr <= 0xC09Fu) {
@@ -113,10 +150,40 @@ static void sim_write(uint16_t addr, uint8_t val)
 {
     if (g_present && addr >= 0xC090u && addr <= 0xC09Fu) {
         unsigned reg = (unsigned)(addr - 0xC090u);
+        int is_start = reg == WPU_S1F_REG_CTRL &&
+                       (val & WPU_S1F_CTRL_START) != 0u &&
+                       (val & (WPU_S1F_CTRL_RESET | WPU_S1F_CTRL_CLEAR)) == 0u;
+        if (g_fault == FAULT_BUSY && is_start && !g_dev.computing) {
+            /* Synthetic stuck BUSY without a worker handoff; CTRL.RESET
+             * clears it cleanly so each run starts from a known state. */
+            g_dev.last_ctrl = val;
+            g_dev.status = WPU_S1F_STATUS_BUSY;
+            g_dev.out_len = 0u;
+            g_dev.out_pos = 0u;
+            g_dev.result = 0u;
+            g_dev.computing = 1u;
+            g_dev.pending_start = 0u;
+            g_busy = 1;
+            g_busy_until = UINT64_MAX;
+            return;
+        }
         uint8_t was_computing = g_dev.computing;
         dev_maybe_finish();
+        if (g_fault == FAULT_ERR && is_start && !g_dev.computing) {
+            /* Force the real fast-plane START length check to fail with
+             * STATUS.ERR|ERR_LENGTH (0x22) without handing off a job. */
+            uint16_t saved_len = g_dev.in_len;
+            g_dev.in_len = (saved_len == WPU_S1F_MAX_INPUT) ?
+                (uint16_t)(saved_len - 1u) : (uint16_t)(saved_len ^ 0x0001u);
+            wpu_a2pico2_slot1_fast_write(&g_dev, reg, val);
+            g_dev.in_len = saved_len;
+            return;
+        }
         wpu_a2pico2_slot1_fast_write(&g_dev, reg, val);
-        if (reg == WPU_S1F_REG_CTRL && !was_computing && g_dev.computing) {
+        if (reg == WPU_S1F_REG_CTRL &&
+            (val & WPU_S1F_CTRL_RESET) != 0u)
+            g_busy = 0;
+        if (is_start && !was_computing && g_dev.computing) {
             g_busy_until = g_cycles +
                 modeled_latency(g_dev.pending_op, g_dev.pending_len);
             g_busy = 1;
@@ -183,6 +250,7 @@ int main(int argc, char **argv)
     unsigned nsegs = 0;
     int have_halt = 0;
     int fill = 0;
+    unsigned prestage_junk = 0u;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -203,6 +271,26 @@ int main(int argc, char **argv)
             param_len = (unsigned)parse_u64(argv[++i]);
         } else if (!strcmp(a, "--fill-payload")) {
             fill = 1;
+        } else if (!strcmp(a, "--cout-scramble")) {
+            g_cout_scramble = 1;
+        } else if (!strcmp(a, "--fault") && i + 1 < argc) {
+            const char *fs = argv[++i];
+            if (!strcmp(fs, "err"))
+                g_fault = FAULT_ERR;
+            else if (!strcmp(fs, "busy"))
+                g_fault = FAULT_BUSY;
+            else if (!strcmp(fs, "outlen-zero"))
+                g_fault = FAULT_OUTLEN_ZERO;
+            else if (!strcmp(fs, "outlen-short"))
+                g_fault = FAULT_OUTLEN_SHORT;
+            else if (!strcmp(fs, "outlen-high"))
+                g_fault = FAULT_OUTLEN_HIGH;
+            else {
+                fprintf(stderr, "wpu_slot1_sim: unknown fault '%s'\n", fs);
+                return 2;
+            }
+        } else if (!strcmp(a, "--prestage-junk") && i + 1 < argc) {
+            prestage_junk = (unsigned)parse_u64(argv[++i]);
         } else if (!strcmp(a, "--dump") && i + 1 < argc) {
             const char *s = argv[++i];
             char *colon = strchr(s, ':');
@@ -264,7 +352,9 @@ int main(int argc, char **argv)
     if (!bin_path || !have_halt) {
         fprintf(stderr, "usage: wpu_slot1_sim --bin FILE --entry ADDR --halt ADDR "
                         "[--present 0|1] [--op N --mode N --len N] "
-                        "[--fill-payload] [--seg name:s:e] [--dump addr:len]\n");
+                        "[--fill-payload] [--cout-scramble] "
+                        "[--fault err|busy|outlen-zero|outlen-short|outlen-high] "
+                        "[--prestage-junk N] [--seg name:s:e] [--dump addr:len]\n");
         return 2;
     }
 
@@ -296,6 +386,19 @@ int main(int argc, char **argv)
 
     if (g_present)
         wpu_a2pico2_slot1_fast_reset(&g_dev);
+    if (g_present && prestage_junk) {
+        for (unsigned i = 0; i < prestage_junk; i++)
+            wpu_a2pico2_slot1_fast_write(&g_dev, WPU_S1F_REG_FIFO,
+                                         (uint8_t)(0x80u + i));
+        wpu_a2pico2_slot1_fast_write(&g_dev, WPU_S1F_REG_OP, WPU_S1F_OP_SHA256);
+        wpu_a2pico2_slot1_fast_write(&g_dev, WPU_S1F_REG_LENLO, 0x34u);
+        wpu_a2pico2_slot1_fast_write(&g_dev, WPU_S1F_REG_LENHI, 0x12u);
+        g_dev.status = WPU_S1F_STATUS_DONE;
+        g_dev.last_ctrl = WPU_S1F_CTRL_START;
+        g_dev.out_len = 7u;
+        g_dev.out_pos = 0u;
+        g_dev.result = 0xDEADBEEFu;
+    }
 
     g_cpu = vrEmu6502New(CPU_W65C02, sim_read, sim_write);
     if (!g_cpu) {
@@ -344,8 +447,8 @@ int main(int argc, char **argv)
            (unsigned long long)(g_cycles > attributed ?
                                 g_cycles - attributed : 0));
     printf("\"flags\":%u,\"status\":%u,\"error\":%u,\"probe_caps\":%u,",
-           (unsigned)mem[0x20], (unsigned)mem[0x21], (unsigned)mem[0x22],
-           (unsigned)mem[0x24]);
+           (unsigned)mem[0x70], (unsigned)mem[0x71], (unsigned)mem[0x72],
+           (unsigned)mem[0x74]);
     printf("\"out_hex\":\"");
     for (unsigned i = 0; i < dump_len; i++)
         printf("%02x", (unsigned)mem[(dump_addr + i) & 0xFFFFu]);

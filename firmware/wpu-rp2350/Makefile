@@ -198,6 +198,10 @@ $(VENDOR_TRACE_ASAN_OBJ): $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h | 
 slot1-bench: $(SLOT1_BENCH_BIN)
 
 $(SLOT1_BENCH_BIN): $(SLOT1_BENCH_SRC) $(SLOT1_BENCH_CFG) | $(BUILD)
+	@if [ ! -x "$(CC65_DIR)/ca65" ] || [ ! -x "$(CC65_DIR)/ld65" ]; then \
+	    echo "ERROR: cc65 ca65/ld65 not found under CC65_DIR=$(CC65_DIR); set CC65_DIR to the cc65 bin directory" >&2; \
+	    exit 1; \
+	fi
 	$(CC65_DIR)/ca65 --cpu 65C02 -I bench -o $(BUILD)/wpu_slot1_bench.o bench/wpu_slot1_bench.s
 	$(CC65_DIR)/ld65 -C $(SLOT1_BENCH_CFG) -m $(BUILD)/wpu_slot1_bench.map \
 	    -o $@ -Ln $(SLOT1_BENCH_LBL) $(BUILD)/wpu_slot1_bench.o

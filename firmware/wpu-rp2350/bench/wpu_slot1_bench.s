@@ -10,23 +10,31 @@
 ;   $C09A..$C09D RESULT ro u32 LE scalar result
 ;   $C09E/$C09F OUT_LEN lo/hi (FIFO output bytes: CRC32=4, SHA256=32)
 ;
-; Guest protocol order is FIFO payload, OP, IN_LEN, CTRL.START, poll STATUS
-; for DONE|ERR, then drain OUT_LEN bytes from FIFO.  The feed loop is fully
-; unrolled per 256-byte page (LDA (ptr),Y / STA $C096 / INY) and has a
-; separate unrolled 64-byte tail plus a bounded generic tail.  Polling is
-; bounded to 256 STATUS reads so a dead card cannot hang the guest.
+; Guest protocol order is CTRL.RESET (clean stale staged/BUSY/DONE state),
+; FIFO payload, OP, IN_LEN, CTRL.START, poll STATUS for DONE|ERR, then require
+; OUT_LEN to equal 4 (CRC32) or 32 (SHA256) and drain exactly that many bytes
+; from FIFO.  CTRL.RESET is also written after timeout, STATUS.ERR, or a bad
+; OUT_LEN.  The feed loop is fully unrolled per 256-byte page
+; (LDA (ptr),Y / STA $C096 / INY) and has a separate unrolled 64-byte tail plus
+; a bounded generic tail.  Polling is bounded to 256 STATUS reads so a dead card
+; cannot hang the guest.
 ;
 ; Entry points / host-test contract:
 ;   start        A2BENCH entry at $0800: prints one report through COUT ($FDED).
 ;                Uses $5000-$5FFF payload, $6000-$62FF work, $7000 SHA save,
-;                $7100 output.  Avoids A2BENCH CSW ($36/$37) and uses only ZP
-;                $00-$03, $10-$28, $40-$43, $50-$5F and $60-$9F (the A2BENCH
-;                run_guarded window it saves/restores).  Ends with RTS at start_exit.
+;                $7100 output.  Before each mode-1 run OUT is poisoned with the
+;                complement of SAVE_SW, so a WPU timeout/ERR/short-or-empty drain
+;                cannot leave the software digest matching itself; ok is forced 0
+;                on FLAGS bit2 or nonzero ERRCODE.  Avoids A2BENCH CSW ($36/$37)
+;                and the monitor $20-$2F window; uses only ZP $00-$03, $10-$1F,
+;                $50-$5F and $60-$9F (live flags/scratch/CRC state are in
+;                $70-$7C, inside the A2BENCH run_guarded saved/restored window).
+;                Ends with RTS at start_exit.
 ;   bench_entry  Params: $00 OP (1 CRC32, 2 SHA256), $01 mode (0 software,
 ;                1 auto offload), $02/$03 length LE16.  Input bytes are read
 ;                from $5000.  Output bytes land at $7100 (4 B LE for CRC32,
-;                32 B for SHA256).  Flags $20: bit0 Slot-1 probe present,
-;                bit1 WPU used, bit2 error; $21 last STATUS, $22 error code.
+;                32 B for SHA256).  Flags $70: bit0 Slot-1 probe present,
+;                bit1 WPU used, bit2 error; $71 last STATUS, $72 error code.
 ;                Ends with RTS at bench_done.
 ;   Probe        Reads $C090..$C093 and accepts only 57 50 01 0F.  Absent or
 ;                nonmatching Slot-1 cleanly falls back to stock 65C02 code.
@@ -83,8 +91,9 @@ ROT         = $6184
 SHIFT_TMP   = $6188
 SHA_TAIL    = $61A0                 ; up to 128 B of padding blocks
 
-; --- zero page: never touches A2BENCH CSW ($36/$37); $40-$43 is software
-; CRC running state, and $60-$9F is saved/restored by A2BENCH run_guarded. ---
+; --- zero page: avoids A2BENCH CSW ($36/$37) and the monitor $20-$2F window;
+; live flags/scratch/CRC state are in $70-$7C, inside the $60-$9F run_guarded
+; window that A2BENCH saves/restores around the test program. ---
 PARAM_OP    = $00
 PARAM_MODE  = $01
 PARAM_LENLO = $02
@@ -103,13 +112,6 @@ ORIG_HI     = $1D
 BITS_LO     = $1E
 BITS_HI     = $1F
 
-FLAGS       = $20
-STATUS_LAST = $21
-ERRCODE     = $22
-PROBE_OK    = $23
-PROBE_CAPS  = $24
-PASS_FLAG   = $25
-
 SRC         = $50
 DST         = $52
 SHCNT       = $54
@@ -124,6 +126,19 @@ EXT_CNT     = $6A
 RND_CNT     = $6B
 PW          = $6C
 PK          = $6E
+
+; live report state / scratch / software CRC state inside $60-$9F (free
+; bytes from $70-$83; A2BENCH run_guarded saves/restores all of $60-$9F).
+FLAGS       = $70
+STATUS_LAST = $71
+ERRCODE     = $72
+PROBE_OK    = $73
+PROBE_CAPS  = $74
+PASS_FLAG   = $75
+OK_FLAG     = $76
+SCRATCH0    = $77
+SCRATCH1    = $78
+CRC_STATE   = $79                 ; 4 bytes $79-$7C (CRC32 running state)
 
 ; misc print/table pointers (still in A2BENCH-preserved $60-$9F range)
 PTR4        = $84
@@ -343,9 +358,10 @@ report_size:
         bne crc_run_wpu
         jsr restore_sw4
         lda #1
-        sta $28
+        sta OK_FLAG
         bra crc_cmp_done
 crc_run_wpu:
+        jsr poison_out4
         lda #1
         sta PARAM_MODE
         jsr bench_entry
@@ -371,7 +387,7 @@ crc_cmp_done:
         sta PTR4+1
         jsr print_hex4_ptr
         PSTR str_ok
-        lda $28
+        lda OK_FLAG
         jsr print_digit
         PSTR str_src
         lda FLAGS
@@ -384,7 +400,7 @@ crc_src_sw:
 crc_src_emit:
         jsr putc
         jsr print_cr
-        lda $28
+        lda OK_FLAG
         bne crc_ok
         stz PASS_FLAG
 crc_ok:
@@ -400,9 +416,10 @@ crc_ok:
         bne sha_run_wpu
         jsr restore_sw32
         lda #1
-        sta $28
+        sta OK_FLAG
         bra sha_cmp_done
 sha_run_wpu:
+        jsr poison_out32
         lda #1
         sta PARAM_MODE
         jsr bench_entry
@@ -428,7 +445,7 @@ sha_cmp_done:
         sta PTR4+1
         jsr print_hex4_ptr
         PSTR str_ok
-        lda $28
+        lda OK_FLAG
         jsr print_digit
         PSTR str_src
         lda FLAGS
@@ -441,7 +458,7 @@ sha_src_sw:
 sha_src_emit:
         jsr putc
         jsr print_cr
-        lda $28
+        lda OK_FLAG
         bne sha_ok
         stz PASS_FLAG
 sha_ok:
@@ -487,7 +504,35 @@ restore_sw32_loop:
         bne restore_sw32_loop
         rts
 
+; Poison OUT with the complement of the software digest before mode-1 runs.
+poison_out4:
+        ldy #0
+poison_out4_loop:
+        lda SAVE_SW,Y
+        eor #$FF
+        sta OUT,Y
+        iny
+        cpy #4
+        bne poison_out4_loop
+        rts
+
+poison_out32:
+        ldy #0
+poison_out32_loop:
+        lda SAVE_SW,Y
+        eor #$FF
+        sta OUT,Y
+        iny
+        cpy #32
+        bne poison_out32_loop
+        rts
+
 cmp4ok:
+        lda FLAGS
+        and #$04
+        bne cmp4_bad
+        lda ERRCODE
+        bne cmp4_bad
         ldy #0
 cmp4_loop:
         lda OUT,Y
@@ -497,14 +542,19 @@ cmp4_loop:
         cpy #4
         bne cmp4_loop
         lda #1
-        sta $28
+        sta OK_FLAG
         rts
 cmp4_bad:
         lda #0
-        sta $28
+        sta OK_FLAG
         rts
 
 cmp32ok:
+        lda FLAGS
+        and #$04
+        bne cmp32_bad
+        lda ERRCODE
+        bne cmp32_bad
         ldy #0
 cmp32_loop:
         lda OUT,Y
@@ -514,11 +564,11 @@ cmp32_loop:
         cpy #32
         bne cmp32_loop
         lda #1
-        sta $28
+        sta OK_FLAG
         rts
 cmp32_bad:
         lda #0
-        sta $28
+        sta OK_FLAG
         rts
 
 ; ==========================================================================
@@ -580,13 +630,15 @@ ctrl1_use_wpu:
         lda FLAGS
         ora #$02                ; bit1: WPU actually used
         sta FLAGS
+        lda #$01                ; CTRL.RESET: drop stale staged/BUSY/DONE state
+        sta S1_CTRL
 seg_ctrl1_end:
 
 ; ---- unrolled page feed (seg_feed) ---------------------------------------
 seg_feed_start:
         ldy #0
         lda INLEN_HI
-        sta $16                 ; full 256-byte page count
+        sta SCRATCH0            ; full 256-byte page count
         bne feed_page_loop
         jmp feed_tail
 feed_page_loop:
@@ -596,7 +648,7 @@ feed_page_loop:
         iny
         .endrep
         inc PTR_HI
-        dec $16
+        dec SCRATCH0
         beq feed_pages_done
         jmp feed_page_loop
 feed_pages_done:
@@ -617,12 +669,12 @@ feed_tail_64:
         .endrep
         jmp feed_done
 feed_tail_generic:
-        sta $17
+        sta SCRATCH1
 feed_generic_loop:
         lda (PTR_LO),Y
         sta S1_FIFO
         iny
-        dec $17
+        dec SCRATCH1
         bne feed_generic_loop
 feed_done:
 seg_feed_end:
@@ -671,32 +723,48 @@ seg_poll_end:
 ; ---- drain OUT_LEN bytes from FIFO (seg_drain) ---------------------------
 seg_drain_start:
         lda S1_OUTLEN
-        sta $16
+        sta SCRATCH0
         lda S1_OUTLENHI
-        sta $17
-        lda $17
-        bne drain_overflow
+        sta SCRATCH1
+        lda SCRATCH1
+        bne drain_badlen
+        lda PARAM_OP
+        cmp #1
+        bne drain_expect_sha
+        lda SCRATCH0
+        cmp #4
+        bne drain_badlen
+        bra drain_len_ok
+drain_expect_sha:
+        lda SCRATCH0
+        cmp #32
+        bne drain_badlen
+drain_len_ok:
         ldy #0
-        lda $16
-        beq drain_done
+        lda SCRATCH0
+        beq drain_badlen
 drain_loop:
         lda S1_FIFO
         sta OUT,Y
         iny
-        dec $16
+        dec SCRATCH0
         bne drain_loop
         bra drain_done
-drain_overflow:
+drain_badlen:
         lda #$03
         sta ERRCODE
         lda FLAGS
         ora #$04
         sta FLAGS
+        lda #$01                ; CTRL.RESET: clear failed completion/output state
+        sta S1_CTRL
 drain_done:
         jmp bench_done
 seg_drain_end:
 
 poll_error_exit:
+        lda #$01                ; CTRL.RESET: abort/clear timeout or STATUS.ERR
+        sta S1_CTRL
         jmp bench_done
 
 ; ---- stock 65C02 software fallback ---------------------------------------
@@ -712,63 +780,63 @@ bench_done:
         rts
 
 ; ==========================================================================
-; Software CRC-32 (IEEE reflected, table-driven, state in $40..$43).
+; Software CRC-32 (IEEE reflected, table-driven, state in CRC_STATE..+3).
 ; ==========================================================================
 sw_crc32:
         lda #$FF
-        sta $40
-        sta $41
-        sta $42
-        sta $43
+        sta CRC_STATE
+        sta CRC_STATE+1
+        sta CRC_STATE+2
+        sta CRC_STATE+3
         ldy #0
         lda INLEN_HI
         beq crc_tail
-        sta $16
+        sta SCRATCH0
 crc_page_loop:
         jsr crc_byte_loop
         inc PTR_HI
-        dec $16
+        dec SCRATCH0
         bne crc_page_loop
 crc_tail:
         lda INLEN_LO
         beq crc_done
-        sta $17
+        sta SCRATCH1
 crc_tail_loop:
         lda (PTR_LO),Y
-        eor $40
+        eor CRC_STATE
         tax
-        lda $41
-        sta $40
-        lda $42
-        sta $41
-        lda $43
-        sta $42
-        stz $43
+        lda CRC_STATE+1
+        sta CRC_STATE
+        lda CRC_STATE+2
+        sta CRC_STATE+1
+        lda CRC_STATE+3
+        sta CRC_STATE+2
+        stz CRC_STATE+3
         lda crc_tab0,X
-        eor $40
-        sta $40
+        eor CRC_STATE
+        sta CRC_STATE
         lda crc_tab1,X
-        eor $41
-        sta $41
+        eor CRC_STATE+1
+        sta CRC_STATE+1
         lda crc_tab2,X
-        eor $42
-        sta $42
+        eor CRC_STATE+2
+        sta CRC_STATE+2
         lda crc_tab3,X
-        sta $43
+        sta CRC_STATE+3
         iny
-        dec $17
+        dec SCRATCH1
         bne crc_tail_loop
 crc_done:
-        lda $40
+        lda CRC_STATE
         eor #$FF
         sta OUT+0
-        lda $41
+        lda CRC_STATE+1
         eor #$FF
         sta OUT+1
-        lda $42
+        lda CRC_STATE+2
         eor #$FF
         sta OUT+2
-        lda $43
+        lda CRC_STATE+3
         eor #$FF
         sta OUT+3
         rts
@@ -777,26 +845,26 @@ crc_done:
 crc_byte_loop:
 crc_byte_next:
         lda (PTR_LO),Y
-        eor $40
+        eor CRC_STATE
         tax
-        lda $41
-        sta $40
-        lda $42
-        sta $41
-        lda $43
-        sta $42
-        stz $43
+        lda CRC_STATE+1
+        sta CRC_STATE
+        lda CRC_STATE+2
+        sta CRC_STATE+1
+        lda CRC_STATE+3
+        sta CRC_STATE+2
+        stz CRC_STATE+3
         lda crc_tab0,X
-        eor $40
-        sta $40
+        eor CRC_STATE
+        sta CRC_STATE
         lda crc_tab1,X
-        eor $41
-        sta $41
+        eor CRC_STATE+1
+        sta CRC_STATE+1
         lda crc_tab2,X
-        eor $42
-        sta $42
+        eor CRC_STATE+2
+        sta CRC_STATE+2
         lda crc_tab3,X
-        sta $43
+        sta CRC_STATE+3
         iny
         bne crc_byte_next
         rts
