@@ -145,6 +145,61 @@ advertised by `CAPS2.CHAIN` (`$61`, bit 0, `A2F_PRO_CAP2_CHAIN`):
   `--gc-sections` so adding the new SDK entry points keeps both flat
   images below the GH19 layout gate soft-stack margin.
 
+## Chained 512 B-block workload evaluation (A2-3703)
+
+- **Matched workloads:** repeated refills of the same `$4000..$41FF`
+  destination buffer for `16 KiB` (`32 x 512 B`), `64 KiB`
+  (`128 x 512 B`) and an odd tail `16,447 B` (`32 x 512 B + 63 B`).
+  All tiers use the deterministic byte pattern
+  `(3 + 11*block + 37*offset) & 0xFF` and verify cumulative CRC-32,
+  SUM/XOR/NL/ZERO/HI reducers, 32-bit `TOTAL`, `EPOCH`, `WRITTEN` and
+  dirty bitmap against an independent oracle.
+- **C model + portable SDK:** `build/test_chained_workload`
+  (`test/test_a2fpga_chained_workload.c`) checks every block checkpoint
+  for all three workloads, signalled bank switches mid-block and
+  between blocks (`ERR_BANK`, then `ERR_CONT` after restoring Bank 0,
+  no stale digest; fresh `ARM` recovers), hole/reorder/duplicate/
+  post-commit overwrite/FIFO overflow (`ERR_SEQ`/`ERR_OVER`/`ERR_FIFO`,
+  `ARM_CONTINUE` refused, `a2fpga_proactive_snapshot()` returns
+  `A2F_PRO_SDK_INVALID` with zeroed CRC/dirty/via), and pins the
+  unsupported **unsignalled** bank-switch hazard.
+- **HOST RTL cosim:** `rtl/tb_a2fpga_proactive_chained_workload.v`
+  reproduces all three workloads window-by-window in `iverilog`
+  (`32098ca3` / `2d5a08d3` / `8b8b11d6` cumulative CRC-32, matching
+  the C and EMU tiers) plus the bank/coherence fail-closed negatives and
+  a fresh-ARM recovery check.
+- **EMU 65C02 baselines + SDK guest:** `test/bench_chained_cpu.c`
+  measures hand-assembled null-fill and fill+table-CRC routines on
+  vendored vrEmu6502; `test/chained_workload_guest.c` + runner execute
+  the real LLVM-MOS SDK guest for the clean chains, fill-only matched
+  baselines, five fail-closed negative modes, and a 64-window micro pair
+  measuring the per-`ARM_CONTINUE` call cost.  The guest image links at
+  `$1000` with `__stack=0x3FEF` (checked by `check_gh19_layout.py`).
+- **Gate:** `make chained-workload-check` runs the C model, CPU bench,
+  guest EMU runner, RTL testbench and deterministic 4-way report
+  (`test/chained_workload_report.py`, cross-referencing the PHYSICAL
+  a2e0 Slot-1 WPU `412f79da` receipt and the HOST-derived zero-copy
+  budget).  `make test`/`make test-asan` include the C model, CPU bench
+  and ASan model; `make rtl-check` runs the full workload gate.
+- **Measured findings (EMU/HOST, not PHYSICAL A2FPGA):** passive snoop
+  adds 0 per-byte copy cycles and the model drains one engine tick per
+  observed write hidden under the CPU store loop (engine ticks == bytes).
+  HOST-derived control is `26 x 18 = 468 cyc/512 B` block plus 66-access
+  readback (`16,020` cycles at 16 KiB, `60,948` at 64 KiB): ~92.4–92.5%
+  below the PHYSICAL Slot-1 WPU 512 B streaming cost (~12.3–12.8 cyc/B),
+  with break-even at one block.  The current LLVM-MOS SDK guest pays
+  `5,432 cyc/ARM_CONTINUE` (11.6x the HOST 18-cyc/access estimate due to
+  indirect `a2f_sdk_io_t` callbacks and helper frames), so its matched
+  chain overhead is 11.35–12.53 cyc/B: ~2.2% below WPU at 16 KiB and
+  ~7.9% at 64 KiB, with ~18 KiB break-even.  Inlining the side-port
+  transport in the continuation hot path is the obvious next optimization.
+- **Bank-identity Trusted boundary:** the engine sees only 16-bit bus
+  addresses; `BANK`/`a2fpga_proactive_bank()` signalling is trusted.  A
+  RamWorks/Aux switch not signalled to the engine is indistinguishable
+  from the pinned bank (pinned in C and RTL tests).  Multi-bank Wozix use
+  therefore needs a hardware bank tap or an OS/kernel hook that signals
+  every `RAMRD`/`RAMWRT`/BANKSEL change before enabling passive snooping.
+
 ## Freestanding LLVM-MOS bare-65C02 harness recipe (A2-1868/A2-1874)
 
 Some SDK work must run as *real 65C02 object code* inside the vrEmu6502

@@ -91,6 +91,13 @@ PRO_SDK_START  := test/proactive_sdk_start.s
 PRO_SDK_RT     := test/proactive_sdk_rt.s
 PRO_SDK_EMU    := test/test_proactive_sdk_emu.c
 PRO_SDK_SCRIPT := test/run_proactive_sdk_emu.sh
+# A2-3703 chained 512 B-block workload evaluation (C model + RTL + EMU)
+CHAIN_TEST      := test/test_a2fpga_chained_workload.c
+CHAIN_CPU_BENCH := test/bench_chained_cpu.c
+CHAIN_GUEST     := test/chained_workload_guest.c
+CHAIN_EMU       := test/test_chained_workload_emu.c
+CHAIN_RTL_TB    := rtl/tb_a2fpga_proactive_chained_workload.v
+CHAIN_REPORT    := test/chained_workload_report.py
 PRO_LLVM  := ../../toolchains/.install/llvm-mos-repaired
 PRO_LLD   := $(PRO_LLVM)/bin/ld.lld
 PRO_RT_LIBS := $(PRO_LLVM)/mos-platform/common/lib/libinit-stack.a \
@@ -113,7 +120,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check
+.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check chained-workload-check
 
 all: test
 
@@ -125,7 +132,8 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_a21891_host \
       build/test_proactive build/test_proactive_seq build/test_proactive_sdk \
       build/test_proactive_trace_parity build/test_a2fpga_coproc_window \
-      build/test_proactive_multired build/test_proactive_chain
+      build/test_proactive_multired build/test_proactive_chain \
+      build/test_chained_workload build/bench_chained_cpu
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -148,6 +156,8 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_a2fpga_coproc_window
 	./build/test_proactive_multired
 	./build/test_proactive_chain
+	./build/test_chained_workload
+	./build/bench_chained_cpu
 	python3 -I -B test/bench_zero_copy_cycles.py
 	python3 -I -B test/bench_zero_copy_cycles.py --negative-control
 	sh test/check_gh18.sh
@@ -170,7 +180,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_a21891_host_asan \
            build/test_proactive_asan build/test_proactive_seq_asan \
            build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan \
-           build/test_a2fpga_coproc_window_asan build/test_proactive_chain_asan
+           build/test_a2fpga_coproc_window_asan build/test_proactive_chain_asan \
+           build/test_chained_workload_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -192,6 +203,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_trace_parity_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2fpga_coproc_window_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_chain_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_chained_workload_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # A2-1891 positive-path parity gate: the committed a2tapctl CLI against
@@ -345,6 +357,12 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	grep -q "proactive-seq-rtl: PASS" build/proactive-seq-rtl.log
 	tail -2 build/proactive-seq-rtl.log
 	$(MAKE) --no-print-directory chain-check
+	@if [ -x $(MOS_MAUX) ] && [ -x $(PRO_LLD) ] && \
+	   [ -f $(PRO_LLVM)/mos-platform/common/lib/libinit-stack.a ]; then \
+	  $(MAKE) --no-print-directory chained-workload-check; \
+	else \
+	  echo "rtl-check: 65C02 toolchain not present -- chained workload eval SKIPPED"; \
+	fi
 	iverilog -g2005 -o build/proactive-tput.vvp $(PRO_RTL) \
 	  rtl/tb_a2fpga_proactive_tput.v
 	vvp build/proactive-tput.vvp > build/proactive-tput.log 2>&1
@@ -627,6 +645,67 @@ build/test_proactive_chain_asan: $(PRO_SRC) test/test_a2fpga_proactive_chain.c \
                                  $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_SRC) test/test_a2fpga_proactive_chain.c
+
+# A2-3703 matched 512 B-block workload suite (C model + portable SDK)
+build/test_chained_workload: $(PRO_SRC) $(PRO_SDK_SRC) $(CHAIN_TEST) \
+                             $(PRO_HDR) $(PRO_SDK_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(CHAIN_TEST) $(PRO_SRC) $(PRO_SDK_SRC)
+
+build/test_chained_workload_asan: $(PRO_SRC) $(PRO_SDK_SRC) $(CHAIN_TEST) \
+                                  $(PRO_HDR) $(PRO_SDK_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(CHAIN_TEST) $(PRO_SRC) $(PRO_SDK_SRC)
+
+build/bench_chained_cpu: $(CHAIN_CPU_BENCH) $(HARNESS_HDR) build/vrEmu6502.o
+	mkdir -p build
+	$(CC) $(CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) \
+	    -o $@ $(CHAIN_CPU_BENCH) build/vrEmu6502.o
+
+build/chained_workload_guest.o: $(CHAIN_GUEST) $(PRO_HDR) $(PRO_SDK_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) \
+	    -Iinclude -c -o $@ $(CHAIN_GUEST)
+
+build/chained-workload-guest.bin: build/chained_workload_guest.o \
+                                  build/proactive_sdk_sdk.o \
+                                  build/proactive_sdk_start.o \
+                                  build/proactive_sdk_rt.o
+	$(PRO_LLD) $(PRO_GC_LDFLAGS) --image-base=0 -Ttext=0x1000 \
+	    --defsym=__stack=0x3FEF $(PRO_RC_DEFS) \
+	    -o build/chained-workload-guest.elf \
+	    build/proactive_sdk_start.o build/chained_workload_guest.o \
+	    build/proactive_sdk_sdk.o build/proactive_sdk_rt.o $(PRO_RT_LIBS)
+	python3 test/extract_flat_elf.py build/chained-workload-guest.elf \
+	    --vaddr 0x1000 --out $@
+	python3 test/check_gh19_layout.py build/chained-workload-guest.elf $@ \
+	    --load 0x1000 --window-base 0x4000 --window-len 0x200 --margin 0x100
+
+build/test_chained_workload_emu: $(CHAIN_EMU) $(PRO_CASES) $(RDC_CASES) \
+                                 $(HARNESS_HDR) $(PRO_SRC) $(RDC_SRC) \
+                                 $(TRACE_SRC) $(PRO_SDK_HDR) $(PRO_HDR) \
+                                 $(CARD_HDR) build/vrEmu6502.o
+	mkdir -p build
+	$(CC) $(CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) -o $@ \
+	    $(CHAIN_EMU) $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) build/vrEmu6502.o
+
+# A2-3703 full matched workload gate: C model + EMU hand baseline + EMU
+# SDK guest + iverilog RTL cosim + deterministic 4-way cycle/overhead
+# report.  Requires the pinned LLVM-MOS + iverilog; rtl-check guards it.
+chained-workload-check: build/test_chained_workload build/bench_chained_cpu \
+                        build/chained-workload-guest.bin \
+                        build/test_chained_workload_emu
+	./build/test_chained_workload
+	./build/bench_chained_cpu
+	@command -v iverilog >/dev/null 2>&1 || { echo "chained-workload-check: iverilog not installed (required)" >&2; exit 2; }
+	./build/test_chained_workload_emu build/chained-workload-guest.bin > build/chained-workload-emu.log 2>&1
+	grep -q "chained-workload-emu: PASS" build/chained-workload-emu.log
+	tail -3 build/chained-workload-emu.log
+	iverilog -g2005 -DA2FPGA_SIM -o build/chained-workload.vvp $(PRO_RTL) $(CHAIN_RTL_TB)
+	vvp build/chained-workload.vvp > build/chained-workload-rtl.log 2>&1
+	grep -q "chained-workload-rtl: PASS" build/chained-workload-rtl.log
+	cat build/chained-workload-rtl.log
+	python3 -I -B $(CHAIN_REPORT) --rtl-log build/chained-workload-rtl.log
 
 # A2-3689 RTL chained continuation bench (positive + fail-closed negatives)
 chain-check:
