@@ -313,10 +313,10 @@ static const uint8_t rc_off[RC_SLOTS] = {
 _Static_assert(RC_SLOTS == 4, "rc_off must have one entry per RC_SLOTS");
 static PD_ZP uint8_t rc_next;   /* A2-1073: zeroed by drop_paths at PD_MOUNT */
 
-/* The last inode read through an open descriptor. Keep it resident while
- * sequential reads rotate file data through the three full-zone slots. */
+/* The last inode read through an open descriptor. Keep it resident in node
+ * while ref_ino matches; every other writer of node clears ref_ino
+ * (A2-3649, sharing node saves the 64 B ref_inode BSS copy). */
 static PD_ZP uint16_t ref_ino;  /* A2-1073: zeroed by drop_lookup before first scan */
-static mx_inode_t ref_inode;
 
 /* The directory scan can resume at the next synthetic ProDOS block (A2-888,
  * restored by A2-1977: without it every block rescanned from the start and
@@ -567,15 +567,14 @@ static NOINLINE uint8_t find(uint8_t off)
                 ino = entry->ino;
                 if (ino == RC_NEG)
                     return E_NOTFOUND;
-                if (ino == ref_ino) {
-                    mx_irq_gap();
-                    mx_copy64(&node, &ref_inode);
+                if (ino == ref_ino)
                     return 0;
-                }
+                ref_ino = 0;
                 return errmap(mx_read_inode(&pd.fs, ino, &node));
             }
         }
     }
+    ref_ino = 0;              /* lookup_child/mx_lookup overwrite node */
     e = lookup_child(path1);
     if (e == E_CALL)
         e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
@@ -643,16 +642,16 @@ void pd_who(uint8_t pid, uint16_t uid, uint8_t gid)
 
 /* -- ProDOS attributes of an inode --------------------------------------- */
 
-static uint8_t access_of(const mx_inode_t *in)
+static uint8_t access_of(uint16_t mode)
 {
-    return in->mode & 0200 ? 0xE3 : 0x21;
+    return mode & 0200 ? 0xE3 : 0x21;
 }
 
-static NOINLINE uint8_t type_of(const mx_inode_t *in)
+static NOINLINE uint8_t type_of(uint16_t mode)
 {
-    if ((in->mode & MX_IFMT) == MX_IFDIR)
+    if ((mode & MX_IFMT) == MX_IFDIR)
         return 0x0F;
-    return in->mode & 0111 ? 0x06 : 0x04;
+    return mode & 0111 ? 0x06 : 0x04;
 }
 
 static uint32_t blocks_of(uint32_t size)
@@ -660,11 +659,11 @@ static uint32_t blocks_of(uint32_t size)
     return size ? (size + 511) >> 9 : 1;
 }
 
-static uint8_t storage_of(const mx_inode_t *in)
+static NOINLINE uint8_t storage_of(uint16_t mode, uint32_t size)
 {
-    if ((in->mode & MX_IFMT) == MX_IFDIR)
+    if ((mode & MX_IFMT) == MX_IFDIR)
         return 0x0D;
-    return in->size <= 512 ? 1 : in->size <= 131072ul ? 2 : 3;
+    return size <= 512 ? 1 : size <= 131072ul ? 2 : 3;
 }
 
 /* -- directories --------------------------------------------------------- */
@@ -727,6 +726,14 @@ static void put_name(uint8_t *e, uint8_t stype, const char *name)
 
 /* A2-2031: read the inode fields a directory entry needs straight from the
  * cached inode zone: one zone lookup, then only mode/gid/size/mtime. */
+/* A2-3649: child metadata is kept in 12 B instead of reusing node (which
+ * holds the open directory inode across make_dirblk) or the former 64 B
+ * ref_inode copy. */
+static struct {
+    uint16_t mode, gid;
+    uint32_t size, mtime;
+} child;
+
 static NOINLINE uint8_t dir_inode(uint16_t ino)
 {
     uint16_t n;
@@ -740,12 +747,12 @@ static NOINLINE uint8_t dir_inode(uint16_t ino)
     if (!p)
         return E_IO;
     p += (uint32_t)(n % MX_INODES_PER_ZONE) * MX_INODE_SIZE;
-    node.mode = (uint16_t)(p[0] | (uint16_t)p[1] << 8);
-    node.gid = (uint16_t)(p[6] | (uint16_t)p[7] << 8);
-    node.size = (uint32_t)p[8] | (uint32_t)p[9] << 8 |
-                (uint32_t)p[10] << 16 | (uint32_t)p[11] << 24;
-    node.mtime = (uint32_t)p[16] | (uint32_t)p[17] << 8 |
-                 (uint32_t)p[18] << 16 | (uint32_t)p[19] << 24;
+    child.mode = (uint16_t)(p[0] | (uint16_t)p[1] << 8);
+    child.gid = (uint16_t)(p[6] | (uint16_t)p[7] << 8);
+    child.size = (uint32_t)p[8] | (uint32_t)p[9] << 8 |
+                 (uint32_t)p[10] << 16 | (uint32_t)p[11] << 24;
+    child.mtime = (uint32_t)p[16] | (uint32_t)p[17] << 8 |
+                  (uint32_t)p[18] << 16 | (uint32_t)p[19] << 24;
     return 0;
 }
 
@@ -775,13 +782,13 @@ static NOINLINE uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
     if (!k) {
         e = stage + 4;
         put_name(e, f->ino == 1 ? 0x0F : 0x0E, f->ino == 1 ? "ROOT" : "DIR");
-        to_prodos(ref_inode.mtime, e + 0x18);
-        e[0x1E] = access_of(&ref_inode);
+        to_prodos(node.mtime, e + 0x18);
+        e[0x1E] = access_of(node.mode);
         e[0x1F] = DIR_ENTRY;
         e[0x20] = DIR_PER;
         wr16(e + 0x21, f->nfiles);
     }
-    while (slot < DIR_PER && mx_readdir(&pd.fs, &ref_inode, &pos, &d) == 1) {
+    while (slot < DIR_PER && mx_readdir(&pd.fs, &node, &pos, &d) == 1) {
         if (is_dot(&d))
             continue;
         if (index++ < first)
@@ -789,15 +796,15 @@ static NOINLINE uint8_t make_dirblk(const pd_fd_t *f, uint16_t k)
         if (dir_inode(d.ino))
             return E_IO;
         e = stage + 4 + slot * DIR_ENTRY;
-        put_name(e, storage_of(&node), d.name);
+        put_name(e, storage_of(child.mode, child.size), d.name);
         e[0x1D] = 0x80;             /* case word valid: the name as it is */
-        e[0x10] = type_of(&node);
+        e[0x10] = type_of(child.mode);
         wr16(e + 0x11, d.ino);
-        wr16(e + 0x13, (uint16_t)blocks_of(node.size));
-        wr24(e + 0x15, node.size);
-        to_prodos(node.mtime, e + 0x21);
-        e[0x1E] = access_of(&node);
-        wr16(e + 0x1F, node.gid);
+        wr16(e + 0x13, (uint16_t)blocks_of(child.size));
+        wr24(e + 0x15, child.size);
+        to_prodos(child.mtime, e + 0x21);
+        e[0x1E] = access_of(child.mode);
+        wr16(e + 0x1F, child.gid);
         wr16(e + 0x25, f->ino);
         slot++;
     }
@@ -833,19 +840,19 @@ static NOINLINE uint8_t ref_node(uint8_t want)
     if (e)
         return e;
     if (file->ino != ref_ino) {
-        if (mx_read_inode(&pd.fs, file->ino, &ref_inode) != MX_OK) {
+        if (mx_read_inode(&pd.fs, file->ino, &node) != MX_OK) {
             ref_ino = 0;
             return E_IO;
         }
         ref_ino = file->ino;
     }
-    return file->flags & (PD_F_DIR | PD_F_EXEC) ? 0 : allowed(&ref_inode, want);
+    return file->flags & (PD_F_DIR | PD_F_EXEC) ? 0 : allowed(&node, want);
 }
 
 static NOINLINE uint32_t eof_of(void)
 {
     return file->flags & PD_F_DIR ? (uint32_t)dir_blocks(file->nfiles) << 9
-                                  : ref_inode.size;
+                                  : node.size;
 }
 
 /* The program in node is set-user-ID: its owner is who the child will be (K_SUID,
@@ -950,7 +957,7 @@ static uint8_t do_read(void)
 
             if (n > 1024u - inblk)
                 n = 1024u - inblk;
-            if (mx_zone_at(&pd.fs, &ref_inode, file->pos >> 10, &z) != MX_OK)
+            if (mx_zone_at(&pd.fs, &node, file->pos >> 10, &z) != MX_OK)
                 return errmap(MX_EIO);
             if (z) {
                 /* A2-2134: mx_cache_get, or for the kernel loader's read of
@@ -1138,9 +1145,9 @@ static uint8_t do_get_info(void)
     /* every one of the 15 result bytes (17 for a 12-parameter call, A2-2800)
      * is written below; arg[0] is still the parameter count until the access
      * byte goes in, last */
-    arg[1] = type_of(&node);
+    arg[1] = type_of(node.mode);
     wr16(arg + 2, node.gid);
-    arg[4] = storage_of(&node);
+    arg[4] = storage_of(node.mode, node.size);
     wr16(arg + 5, (uint16_t)blocks_of(node.size));
     to_prodos(node.mtime, arg + 7);
     {
@@ -1182,7 +1189,7 @@ static uint8_t do_get_info(void)
     {
         uint8_t n = arg[0] > 11 ? 17 : 15;
 
-        arg[0] = access_of(&node);
+        arg[0] = access_of(node.mode);
         return reply(3, arg, n);
     }
 }
@@ -1337,8 +1344,10 @@ static uint8_t do_statfs(void)
     mx_statfs_t s;
     uint8_t e = two_paths();
 
-    if (!e)
+    if (!e) {
+        ref_ino = 0;             /* mx_lookup overwrites node */
         e = errmap(mx_lookup(&pd.fs, path1, &ino, &node));
+    }
     if (e)
         return e;
     if (mx_statfs(&pd.fs, &s) != MX_OK)

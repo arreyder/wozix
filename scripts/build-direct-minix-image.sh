@@ -298,6 +298,21 @@ PYCODE
         "$V/minix_rw.c" "$V/minix_ro.c" b59stub.o b59p1.o b59asm.o b59tb.o \
         -Wl,--defsym=UP_BUFHI="$up_bufhi" -Wl,--defsym=KB_XFERHI=$((kb_xfer >> 8)) -Wl,--defsym=TB_SLOTS=2 \
         -Wl,--start-group -lc -Wl,--end-group -linit-stack
+    # A2-3649: the patch-0022 extern aliases must land on pdos.c's real
+    # resolved[]/scratch pools; b59.ld pins the __bss_start offsets, this
+    # check catches a later pdos.c layout move behind the linker script.
+    "$L/llvm-nm" -n b59.bin.elf | awk '
+        $3 == "pd_resolved_ram" { alias_r = $1 }
+        $3 == "resolved"        { real_r = $1 }
+        $3 == "pd_scratch"      { alias_s = $1 }
+        $3 == "scratch"         { real_s = $1 }
+        END {
+            if (alias_r == "" || alias_r != real_r ||
+                alias_s == "" || alias_s != real_s) {
+                print "Bank 59 alias symbols do not match pdos resolved[]/scratch" > "/dev/stderr"
+                exit 1
+            }
+        }'
     if [ -n "$TMPFS" ]; then
         read -r noinit_addr noinit_size < <(awk '$5 == ".noinit" {print $1, $3}' b59.map)
         # A2-1391: the mount table spends most of the old 118 B margin; the
