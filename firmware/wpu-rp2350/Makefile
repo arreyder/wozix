@@ -67,6 +67,16 @@ SLOT1_FW_CFLAGS = -I$(INCDIR) -I. -Itests/fake-pico
 SLOT1_FW_ARMED_CFLAGS = -DWPU_A2PICO2_SLOT1_ARMED=1 $(SLOT1_FW_CFLAGS)
 SLOT1_FAST_SRC = tests/test_wpu_a2pico2_slot1_fast.c
 SLOT1_FAST_CFLAGS = -I$(INCDIR) -I. -I../../sdk/maux/include
+# A2-3672: standalone Slot-1 WPU offload bench binary at $0800, host 65C02
+# simulator + real Slot-1 fast-plane model, and fallback differential test.
+CC65_DIR ?= ../../toolchains/.install/cc65/bin
+SLOT1_BENCH_SRC = bench/wpu_slot1_bench.s bench/wpu_slot1_bench_tables.inc
+SLOT1_BENCH_CFG = bench/wpu_slot1_bench.cfg
+SLOT1_BENCH_BIN = $(BUILD)/wpu_slot1_bench.bin
+SLOT1_BENCH_LBL = $(BUILD)/wpu_slot1_bench.lbl
+SLOT1_SIM_SRC = tests/wpu_slot1_sim.c
+SLOT1_SIM_BIN = $(BUILD)/wpu_slot1_sim
+SLOT1_BENCH_TEST = tests/test_wpu_slot1_bench.py
 NET_TEST_SRC  = tests/test_w5500_spi.c
 IND_TEST_SRC  = tests/test_w5500_independence.c
 IND_CFLAGS = -I$(INCDIR) -I$(RT_DIR)/include -I../../apps/maux
@@ -141,7 +151,7 @@ CROSS_FIRMWARE_SRCS = $(SRCS) $(NET_SRCS) $(SRCDIR)/wpu_trace_svc.c wpu_mmio.c \
 PROF_SRC = wpu_mmio.c wpu_predict.c test/test_wpu_profile.c
 PROF_HDRS = ../../sdk/maux/include/wpu_profile.h wpu_mmio.h
 
-.PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-slot1-armed pico-slot1-selftest pico-check crosscheck cdc-sim clean
+.PHONY: all test test-plain test-sanitize test-asan pico pico-slot1 pico-slot1-armed pico-slot1-selftest pico-check crosscheck cdc-sim slot1-bench clean
 
 all: $(LIB) $(NET_LIB) $(TRACE_OBJ)
 
@@ -184,6 +194,19 @@ $(VENDOR_TRACE_ASAN_OBJ): $(VENDOR_DIR)/vrEmu6502.c $(VENDOR_DIR)/vrEmu6502.h | 
 	$(CC) -O2 -w -DVR_EMU_6502_STATIC -I$(VENDOR_DIR) \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all -g -c -o $@ $<
 
+# A2-3672: bare-metal Slot-1 WPU bench and its host 65C02 simulator.
+slot1-bench: $(SLOT1_BENCH_BIN)
+
+$(SLOT1_BENCH_BIN): $(SLOT1_BENCH_SRC) $(SLOT1_BENCH_CFG) | $(BUILD)
+	$(CC65_DIR)/ca65 --cpu 65C02 -I bench -o $(BUILD)/wpu_slot1_bench.o bench/wpu_slot1_bench.s
+	$(CC65_DIR)/ld65 -C $(SLOT1_BENCH_CFG) -m $(BUILD)/wpu_slot1_bench.map \
+	    -o $@ -Ln $(SLOT1_BENCH_LBL) $(BUILD)/wpu_slot1_bench.o
+
+$(SLOT1_SIM_BIN): $(SLOT1_SIM_SRC) $(SRCDIR)/wpu_a2pico2_slot1_fast.c \
+    $(INCDIR)/wpu_a2pico2_slot1_fast.h $(VENDOR_TRACE_OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(INCDIR) -I$(VENDOR_DIR) $(SLOT1_SIM_SRC) \
+	    $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(VENDOR_TRACE_OBJ) -o $@
+
 # A2-1586: assemble the wpuasm workload modules for the loopback suite.
 $(BUILD)/workloads/%.wpu: $(RT_DIR)/workloads/%.wpuasm $(WASM)
 	mkdir -p $(BUILD)/workloads
@@ -202,6 +225,7 @@ $(BUILD)/host_trace_device: $(HARNESS_SRC) $(SRCS) $(TRACE_LIB_SRC) \
 test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_OBJ) $(BUILD)/host_trace_device $(SLOT1_VENDOR_PLAIN_OBJ) \
     $(CDC_HDRS) $(NET_SRCS) $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) \
+    $(SLOT1_BENCH_BIN) $(SLOT1_SIM_BIN) $(SLOT1_BENCH_TEST) \
     | $(BUILD)
 	@echo "== wpu host tests (plain) =="
 	$(CC) $(CFLAGS) -I$(INCDIR) $(SRCS) $(TEST_SRC) -o $(BUILD)/test_wpu_plain
@@ -253,6 +277,10 @@ test-plain: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	$(CC) $(CFLAGS) $(IND_CFLAGS) $(SRCS) $(RT_BRIDGE_SRC) $(NET_SRCS) \
 	    $(IND_TEST_SRC) -o $(BUILD)/test_w5500_independence_plain
 	$(BUILD)/test_w5500_independence_plain
+	@echo "== Slot-1 WPU offload bench + fallback differential tests (plain) =="
+	python3 $(SLOT1_BENCH_TEST) --bin $(SLOT1_BENCH_BIN) --lbl $(SLOT1_BENCH_LBL) \
+	    --sim $(SLOT1_SIM_BIN) --work $(BUILD)/slot1-bench-test \
+	    --json $(BUILD)/slot1-bench-report.json
 
 # A2-1912: `test-asan` is the conventional alias for the sanitizer suite.
 test-asan: test-sanitize
@@ -260,7 +288,7 @@ test-asan: test-sanitize
 test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
     $(WORKLOAD_IMGS) $(VENDOR_TRACE_ASAN_OBJ) $(SLOT1_VENDOR_SAN_OBJ) $(CDC_HDRS) $(NET_SRCS) \
     $(GPIO_SAFE_SRC) $(SPARE_SRC) $(SLOT1_SRC) $(SLOT1_FW_SRC) $(SLOT1_FW_ARMED_SRC) $(SLOT1_FW_DEPS) \
-    $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) | $(BUILD)
+    $(NET_TEST_SRC) $(IND_TEST_SRC) $(SLOT1_FAST_SRC) $(SLOT1_BENCH_BIN) $(SLOT1_BENCH_TEST) | $(BUILD)
 	@echo "== wpu host tests (asan+ubsan; skipped if unsupported) =="
 	@if printf 'int main(void){return 0;}\n' > $(BUILD)/san_probe.c && \
 	    $(CC) -fsanitize=address,undefined $(BUILD)/san_probe.c \
@@ -325,7 +353,16 @@ test-sanitize: $(SRCS) $(TEST_SRC) $(HDRS) $(PROF_SRC) $(PROF_HDRS) \
 	        $(IND_CFLAGS) $(SRCS) $(RT_BRIDGE_SRC) $(NET_SRCS) $(IND_TEST_SRC) \
 	        -o $(BUILD)/test_w5500_independence_san && \
 	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
-	        $(BUILD)/test_w5500_independence_san; \
+	        $(BUILD)/test_w5500_independence_san && \
+	    $(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all -g \
+	        -I$(INCDIR) -I$(VENDOR_DIR) $(SLOT1_SIM_SRC) \
+	        $(SRCDIR)/wpu_a2pico2_slot1_fast.c $(VENDOR_TRACE_ASAN_OBJ) \
+	        -o $(BUILD)/wpu_slot1_sim_san && \
+	    ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+	        python3 $(SLOT1_BENCH_TEST) --bin $(SLOT1_BENCH_BIN) \
+	        --lbl $(SLOT1_BENCH_LBL) --sim $(BUILD)/wpu_slot1_sim_san \
+	        --work $(BUILD)/slot1-bench-test-san \
+	        --json $(BUILD)/slot1-bench-report-san.json; \
 	else \
 	    echo "sanitizers unavailable - skipped"; \
 	fi

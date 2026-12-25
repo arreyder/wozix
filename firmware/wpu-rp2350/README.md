@@ -88,6 +88,57 @@ PICO_SDK_PATH=~/wozix/tools/pico-sdk-2.1.1 make -C firmware/wpu-rp2350 pico
 cp firmware/wpu-rp2350/build/pico/wpu-rp2350-firmware.uf2 /media/$USER/RP2350/  # reboots; CDC appears as /dev/ttyACM*
 ```
 
+## Slot-1 armed WPU offload bench (A2-3672)
+
+`make slot1-bench` assembles the standalone bare-metal 65C02 tool
+`build/wpu_slot1_bench.bin` (load address `$0800`, 6,588 B, code ends below
+`$2200`, zero Wozix kernel/Bank-59 bytes).  It auto-probes the armed A2Pico2
+Slot-1 window `$C090-$C093` for `57 50 01 0F`, streams `64/256/1024/4096 B`
+payloads through the unrolled `LDA (ptr),Y / STA $C096 / INY` page feed, polls
+`$C094` for `DONE|ERR` with a 256-read bound, drains `$C09E/$C09F` bytes from
+`$C096`, and compares bit-exact CRC-32 (`OP=1`) and SHA-256 (`OP=2`) against
+stock table-driven 65C02 software.  If the card is absent (or any identity byte
+mismatches), the same binary cleanly falls back to software.
+
+`tests/test_wpu_slot1_bench.py` (run by `make test-plain` and, under
+ASan/UBSan, `make test-sanitize`) links the real portable
+`wpu_a2pico2_slot1_fast.c` state machine to `vrEmu6502` via
+`tests/wpu_slot1_sim.c`.  The simulator holds the device BUSY for a guest-cycle
+latency anchored to the physical `a2e0` @ `cac87724` bring-up (27 cycles per
+poll loop; CRC-32 worst 27 polls = 729 cycles; SHA-256 21 polls at 1 KiB = 567
+cycles, 72 polls at 4 KiB = 1,944 cycles, conservative 567 below 1 KiB and
+linear in between).  It also cross-checks all eight absent-card fallback runs
+against `tools/a2emu65.c` for bit-exact results and identical cycle counts.
+
+Host measurements (`total = feed + control + poll + drain`, slots are exact
+65C02 guest cycles including the mandatory Slot-1 probe in control):
+
+| op | bytes | feed | control | poll | drain | total WPU | software | net saved |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CRC-32 | 64 | 731 | 137 | 760 | 107 | 1,735 | 5,321 | 3,586 |
+| CRC-32 | 256 | 2,851 | 137 | 760 | 107 | 3,855 | 19,496 | 15,641 |
+| CRC-32 | 1,024 | 11,344 | 137 | 760 | 107 | 12,348 | 77,460 | 65,112 |
+| CRC-32 | 4,096 | 45,316 | 137 | 760 | 107 | 46,320 | 309,476 | 263,156 |
+| SHA-256 | 64 | 731 | 137 | 600 | 639 | 2,107 | 1,064,495 | 1,062,388 |
+| SHA-256 | 256 | 2,851 | 137 | 600 | 639 | 4,227 | 2,657,885 | 2,653,658 |
+| SHA-256 | 1,024 | 11,344 | 137 | 600 | 639 | 12,720 | 9,034,529 | 9,021,809 |
+| SHA-256 | 4,096 | 45,316 | 137 | 1,976 | 639 | 48,068 | 34,537,181 | 34,489,113 |
+
+Exact integer break-even payload sizes: **CRC-32 15 B** (at 14 B software still
+wins by 13 cycles; at 15 B WPU wins by 50) and **SHA-256 0 B** (the offload
+already wins on the empty message's single pad block).  The full A2BENCH report
+is 413 bytes, inside the 512-byte COUT window, and reports `pass=1` both with
+the card present (`src=W`) and absent (`src=S`).
+
+Physical run on `a2e0` (card present; expected ~47M cycles ~47 s, hence an
+explicit timeout; do not flash anything):
+
+```sh
+make -C firmware/wpu-rp2350 slot1-bench
+python3 tools/a2benchctl.py run firmware/wpu-rp2350/build/wpu_slot1_bench.bin \
+    --addr 0x0800 --timeout 120 --retries 1
+```
+
 ## Layout
 
 | path | what |
