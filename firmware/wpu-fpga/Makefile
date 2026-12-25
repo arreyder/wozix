@@ -113,7 +113,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check
+.PHONY: all test test-asan bench rtl-check tap-gate synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check
 
 all: test
 
@@ -125,7 +125,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_a21891_host \
       build/test_proactive build/test_proactive_seq build/test_proactive_sdk \
       build/test_proactive_trace_parity build/test_a2fpga_coproc_window \
-      build/test_proactive_multired
+      build/test_proactive_multired build/test_proactive_chain
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -147,6 +147,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_proactive_trace_parity
 	./build/test_a2fpga_coproc_window
 	./build/test_proactive_multired
+	./build/test_proactive_chain
 	python3 -I -B test/bench_zero_copy_cycles.py
 	python3 -I -B test/bench_zero_copy_cycles.py --negative-control
 	sh test/check_gh18.sh
@@ -169,7 +170,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_a21891_host_asan \
            build/test_proactive_asan build/test_proactive_seq_asan \
            build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan \
-           build/test_a2fpga_coproc_window_asan
+           build/test_a2fpga_coproc_window_asan build/test_proactive_chain_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -190,6 +191,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_sdk_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_trace_parity_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2fpga_coproc_window_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_chain_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # A2-1891 positive-path parity gate: the committed a2tapctl CLI against
@@ -342,6 +344,7 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	vvp build/proactive-seq.vvp > build/proactive-seq-rtl.log 2>&1
 	grep -q "proactive-seq-rtl: PASS" build/proactive-seq-rtl.log
 	tail -2 build/proactive-seq-rtl.log
+	$(MAKE) --no-print-directory chain-check
 	iverilog -g2005 -o build/proactive-tput.vvp $(PRO_RTL) \
 	  rtl/tb_a2fpga_proactive_tput.v
 	vvp build/proactive-tput.vvp > build/proactive-tput.log 2>&1
@@ -496,18 +499,23 @@ build/bench_reducer_asan: $(RDC_SRC) $(TRACE_SRC) $(RDC_BENCH) \
 
 # A2-1868: bare-metal 65C02 SDK guest image (flat $3000) + vrEmu6502
 # runner.  Needs the pinned LLVM-MOS; rtl-check guards on it.
+# A2-3689: function/data sections let --gc-sections drop SDK entry points
+# the guest images do not call, keeping the flat image under the soft
+# stack with the GH19 layout margin after adding ARM_CONTINUE/TOTAL.
+PRO_GC_CFLAGS := -ffunction-sections -fdata-sections
+PRO_GC_LDFLAGS := --gc-sections
 build/proactive_sdk_guest.o: $(PRO_SDK_GUEST) $(PRO_SDK_HDR) $(PRO_HDR)
 	mkdir -p build
-	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c -o $@ $(PRO_SDK_GUEST)
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) -Iinclude -c -o $@ $(PRO_SDK_GUEST)
 
 build/proactive_sdk_sdk.o: $(PRO_SDK_SRC) $(PRO_SDK_HDR) $(PRO_HDR)
 	mkdir -p build
-	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c -o $@ $(PRO_SDK_SRC)
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) -Iinclude -c -o $@ $(PRO_SDK_SRC)
 
 build/proactive_sdk_guest_trace.o: $(PRO_TRACE_GUEST) $(PRO_SDK_HDR) \
                                    $(PRO_TRACE_HDR) $(PRO_HDR)
 	mkdir -p build
-	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib -Iinclude -c -o $@ $(PRO_TRACE_GUEST)
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) -Iinclude -c -o $@ $(PRO_TRACE_GUEST)
 
 build/proactive_sdk_start.o: $(PRO_SDK_START)
 	mkdir -p build
@@ -519,7 +527,7 @@ build/proactive_sdk_rt.o: $(PRO_SDK_RT)
 
 build/proactive-sdk-guest.bin: build/proactive_sdk_guest.o build/proactive_sdk_sdk.o \
                                build/proactive_sdk_start.o build/proactive_sdk_rt.o
-	$(PRO_LLD) --image-base=0 -Ttext=0x1000 --defsym=__stack=0x2FEF \
+	$(PRO_LLD) $(PRO_GC_LDFLAGS) --image-base=0 -Ttext=0x1000 --defsym=__stack=0x2FEF \
 	    $(PRO_RC_DEFS) -o build/proactive-sdk-guest.elf \
 	    build/proactive_sdk_start.o build/proactive_sdk_guest.o \
 	    build/proactive_sdk_sdk.o build/proactive_sdk_rt.o $(PRO_RT_LIBS)
@@ -533,7 +541,7 @@ build/proactive-sdk-guest-trace.bin: build/proactive_sdk_guest_trace.o \
                                      build/proactive_sdk_start.o \
                                      build/proactive_sdk_rt.o \
                                      build/proactive-vectors/heldout/exp_crc.hex
-	$(PRO_LLD) --image-base=0 -Ttext=0x1000 --defsym=__stack=0x2FEF \
+	$(PRO_LLD) $(PRO_GC_LDFLAGS) --image-base=0 -Ttext=0x1000 --defsym=__stack=0x2FEF \
 	    $(PRO_RC_DEFS) -o build/proactive-sdk-guest-trace.elf \
 	    build/proactive_sdk_start.o build/proactive_sdk_guest_trace.o \
 	    build/proactive_sdk_sdk.o build/proactive_sdk_rt.o $(PRO_RT_LIBS)
@@ -609,6 +617,27 @@ build/test_proactive_multired: $(PRO_SRC) test/test_a2fpga_proactive_multired.c 
                            $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(PRO_SRC) test/test_a2fpga_proactive_multired.c
+
+build/test_proactive_chain: $(PRO_SRC) test/test_a2fpga_proactive_chain.c \
+                           $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_SRC) test/test_a2fpga_proactive_chain.c
+
+build/test_proactive_chain_asan: $(PRO_SRC) test/test_a2fpga_proactive_chain.c \
+                                 $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_SRC) test/test_a2fpga_proactive_chain.c
+
+# A2-3689 RTL chained continuation bench (positive + fail-closed negatives)
+chain-check:
+	mkdir -p build
+	@if command -v iverilog >/dev/null 2>&1; then \
+	  iverilog -g2005 -DA2FPGA_SIM -o build/proactive-chain.vvp $(PRO_RTL) \
+	    rtl/tb_a2fpga_proactive_chain.v && \
+	  vvp build/proactive-chain.vvp > build/proactive-chain.log 2>&1 && \
+	  grep -q "proactive-chain-rtl: PASS" build/proactive-chain.log && \
+	  tail -2 build/proactive-chain.log; \
+	else echo "chain-check: iverilog not installed -- SKIPPED"; fi
 
 # A2-3586 RTL multi-reducer bench (positive + hole/overwrite negatives)
 multired-check:

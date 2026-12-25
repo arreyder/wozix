@@ -34,7 +34,7 @@
 #define OP_CASE   5u
 #define OP_END    7u
 
-#define MAX_CASES 64
+#define MAX_CASES 96
 
 /* ------------------------------------------------------------------ */
 /* Snapshot of the contract's externally visible state                 */
@@ -197,6 +197,14 @@ static void read_result_registers(void)
     rreg(A2F_PRO_REG_WRITTEN1);
     rreg(A2F_PRO_REG_LATCH);
     rreg(A2F_PRO_REG_EPOCH);
+    /* A2-3586/3689 multi-reducer, cumulative total and capability regs */
+    for (b = 0u; b < 4u; b++) rreg((uint8_t)(A2F_PRO_REG_SUM0 + b));
+    rreg(A2F_PRO_REG_XOR);
+    for (b = 0u; b < 4u; b++) rreg((uint8_t)(A2F_PRO_REG_NL0 + b));
+    for (b = 0u; b < 4u; b++) rreg((uint8_t)(A2F_PRO_REG_ZERO0 + b));
+    for (b = 0u; b < 4u; b++) rreg((uint8_t)(A2F_PRO_REG_HI0 + b));
+    for (b = 0u; b < 4u; b++) rreg((uint8_t)(A2F_PRO_REG_TOTAL0 + b));
+    rreg(A2F_PRO_REG_CAPS2);
 }
 
 static void check_query(const char *what)
@@ -572,6 +580,79 @@ static void case_disarm(void)
     case_end("rearmed", ncase);
 }
 
+static void case_chain(void)
+{
+    int i;
+    uint8_t ep0;
+
+    /* Wozix pattern: 2 x 512 B into the SAME buffer */
+    arm(0x4000u, 512u, 1u, 0x33u);
+    for (i = 0; i < 512; i++) {
+        g_busw((uint16_t)(0x4000u + i), vec_byte((uint32_t)i));
+        g_adv();
+    }
+    if (M.total != 512u || M.latched != 1u) {
+        fprintf(stderr, "chain-block1: latched=%u total=%u\n",
+                (unsigned)M.latched, (unsigned)M.total);
+        gen_fail = 1;
+    }
+    case_end("chain-block1", ncase);
+
+    ep0 = M.epoch;
+    wreg(A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM_CONTINUE);
+    for (i = 0; i < 512; i++) {
+        g_busw((uint16_t)(0x4000u + i), vec_byte((uint32_t)(i + 512)));
+        g_adv();
+    }
+    if (M.total != 1024u || M.latched != 1u ||
+        M.epoch != (uint8_t)(ep0 + 1u)) {
+        fprintf(stderr, "chain-block2: latched=%u total=%u epoch=%u/%u\n",
+                (unsigned)M.latched, (unsigned)M.total,
+                (unsigned)M.epoch, (unsigned)ep0);
+        gen_fail = 1;
+    }
+    case_end("chain-block2", ncase);
+
+    /* different buffer + 200 B tail */
+    arm(0x4400u, 512u, 2u, 0x34u);
+    for (i = 0; i < 512; i++) {
+        g_busw((uint16_t)(0x4400u + i), vec_byte((uint32_t)i));
+        g_adv();
+    }
+    case_end("chain-diff1", ncase);
+    wreg(A2F_PRO_REG_BASE_LO, 0x00u);
+    wreg(A2F_PRO_REG_BASE_HI, 0x48u);
+    wreg(A2F_PRO_REG_LEN_LO, 200u);
+    wreg(A2F_PRO_REG_LEN_HI, 0x00u);
+    ep0 = M.epoch;
+    wreg(A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM_CONTINUE);
+    for (i = 0; i < 200; i++) {
+        g_busw((uint16_t)(0x4800u + i), vec_byte((uint32_t)(512 + i)));
+        g_adv();
+    }
+    if (M.total != 712u || M.latched != 1u ||
+        M.epoch != (uint8_t)(ep0 + 1u)) {
+        fprintf(stderr, "chain-tail: latched=%u total=%u\n",
+                (unsigned)M.latched, (unsigned)M.total);
+        gen_fail = 1;
+    }
+    case_end("chain-tail", ncase);
+
+    /* incomplete window: continuation must refuse fail-closed */
+    arm(0x4000u, 16u, 0u, 0u);
+    g_busw(0x4000u, 1u);
+    g_adv();
+    g_busw(0x4001u, 2u);
+    g_adv();
+    wreg(A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM_CONTINUE);
+    if (M.errcode != A2F_PRO_ERR_CONT ||
+        (M.status & A2F_PRO_ST_VALID) != 0u) {
+        fprintf(stderr, "chain-incomplete: not refused\n");
+        gen_fail = 1;
+    }
+    case_end("chain-incomplete", ncase);
+}
+
 static void case_busy_ready(void)
 {
     arm(0x4000u, 3u, 0u, 0u);
@@ -672,6 +753,7 @@ static int generate(const char *dir)
     case_seed_multi();
     case_burst_reads();
     case_disarm();
+    case_chain();
     case_busy_ready();
 
     emit(OP_END, (uint32_t)ncase, 0u, 0u);

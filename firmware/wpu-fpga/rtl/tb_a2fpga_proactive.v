@@ -18,8 +18,8 @@
 `default_nettype none
 
 module tb_a2fpga_proactive;
-    localparam integer STIM_MAX = 65536;
-    localparam integer CASE_MAX = 64;
+    localparam integer STIM_MAX = 131072;
+    localparam integer CASE_MAX = 96;
 
     reg clk = 1'b0;
     reg reset_n = 1'b0;

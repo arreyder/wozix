@@ -107,10 +107,14 @@ extern "C" {
                                        * same drain step as CRC32 (zero extra
                                        * guest cycles per byte; the bytes are
                                        * already on the bus) */
+/* CAPS2 (A2-3689) */
+#define A2F_PRO_CAP2_CHAIN 0x01u /* ARM_CONTINUE sticky-seed chaining */
 
 /* CTRL (write-only) */
 #define A2F_PRO_CTRL_ARM    0x01u /* latch tags, reset result, start snoop */
 #define A2F_PRO_CTRL_DISARM 0x02u /* stop snooping, freeze result */
+#define A2F_PRO_CTRL_ARM_CONTINUE 0x04u /* A2-3689: re-arm a cleanly committed
+                                         * window carrying CRC/reducers/total */
 
 /* STATUS (read-only, sticky faults) */
 #define A2F_PRO_ST_ARMED    0x01u
@@ -131,6 +135,8 @@ extern "C" {
 #define A2F_PRO_ERR_OVER  5u /* A2-1911: write after publication done */
 #define A2F_PRO_ERR_BANK  6u /* A2-1911: bank unknown or switched */
 #define A2F_PRO_ERR_FIFO  7u /* A2-1917: FIFO overflow dropped a write */
+#define A2F_PRO_ERR_CONT  8u /* A2-3689: continuation refused (not clean or
+                              * bank/id mismatch); fresh ARM required */
 
 /* Bank/ownership identity: 0 is the pinned, exclusively owned main RAM
  * that the ARM contract accepts.  Anything else is another bank the
@@ -224,7 +230,16 @@ enum {
     A2F_PRO_REG_HI0 = 0x59,      /* RO 4: count of bytes with bit7 set */
     A2F_PRO_REG_HI1 = 0x5A,
     A2F_PRO_REG_HI2 = 0x5B,
-    A2F_PRO_REG_HI3 = 0x5C
+    A2F_PRO_REG_HI3 = 0x5C,
+    /* A2-3689 chained multi-window continuation.  TOTAL is the
+     * cumulative drained byte count across every window of the current
+     * chain (resets on ARM, carries across ARM_CONTINUE, wraps like a
+     * uint32_t).  CAPS2 advertises the sticky-seed continuation. */
+    A2F_PRO_REG_TOTAL0 = 0x5D,   /* RO 4: cumulative chain bytes */
+    A2F_PRO_REG_TOTAL1 = 0x5E,
+    A2F_PRO_REG_TOTAL2 = 0x5F,
+    A2F_PRO_REG_TOTAL3 = 0x60,
+    A2F_PRO_REG_CAPS2 = 0x61     /* RO: A2F_PRO_CAP2_* bits */
 };
 
 /* ------------------------------------------------------------------ */
@@ -291,6 +306,11 @@ typedef struct {
     uint32_t nl_count;     /* $0A bytes */
     uint32_t zero_count;   /* $00 bytes */
     uint32_t hi_count;     /* bytes with bit 7 set */
+
+    /* A2-3689 chained multi-window continuation: cumulative bytes
+     * across every window of the current chain (0 on ARM, carried by
+     * ARM_CONTINUE) */
+    uint32_t total;
 } a2f_proactive_t;
 
 /* ------------------------------------------------------------------ */

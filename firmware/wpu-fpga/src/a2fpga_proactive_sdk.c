@@ -117,6 +117,9 @@ int a2f_pro_sdk_probe(a2f_pro_sdk_t *s, const a2f_sdk_io_t *io)
     s->seed_lat = 0xFFFFFFFFu;
     s->base = 0u;
     s->len = 0u;
+    s->total = 0u;
+    s->chain = 0u;
+    s->chain_windows = 0u;
     sdk_page_pro(s);
     s->present = (sdk_rd(s, A2F_PRO_EXT_IDX) == A2F_PRO_SDK_ID) ? 1u : 0u;
     /* Same policy values as a2f_sdk_init (A2-1645 semantics): the
@@ -231,6 +234,9 @@ int a2fpga_proactive_arm(a2f_pro_sdk_t *s, uint16_t base, uint16_t len)
     s->base = base;
     s->len = len;
     s->seed_lat = s->seed; /* the software fallback uses this window's seed */
+    s->total = 0u;
+    s->chain = 0u;
+    s->chain_windows = 0u;
 
     sdk_wreg(s, A2F_PRO_REG_BANK, s->bank); /* A2-1911: pin the identity */
     sdk_wreg(s, A2F_PRO_REG_BASE_LO, (uint8_t)(base & 0xFFu));
@@ -248,6 +254,82 @@ int a2fpga_proactive_arm(a2f_pro_sdk_t *s, uint16_t base, uint16_t len)
     if ((st & A2F_PRO_ST_ARMED) == 0u) {
         return A2F_PRO_SDK_IO;
     }
+    s->chain_windows = 1u;
+    return A2F_PRO_SDK_OK;
+}
+
+int a2fpga_proactive_arm_continue(a2f_pro_sdk_t *s, uint16_t base,
+                                  uint16_t len)
+{
+    uint8_t st;
+    uint8_t latch;
+    uint8_t ep0;
+    uint8_t ep1;
+    uint32_t end;
+
+    if (s == NULL || s->io == NULL) {
+        return -1;
+    }
+    if (!s->present) {
+        return A2F_PRO_SDK_ABSENT;
+    }
+    sdk_page_pro(s);
+    if (len == 0u || len > A2F_PRO_SDK_MAX_LEN || base < 0x0200u) {
+        return A2F_PRO_SDK_RANGE;
+    }
+    end = (uint32_t)base + (uint32_t)len - 1u;
+    if (end > 0xBFFFu) {
+        return A2F_PRO_SDK_RANGE;
+    }
+
+    /* Continuation keeps the previous generation tag (a live GEN change
+     * while armed is the A2-1911 STALE fault); EPOCH still increments. */
+    s->chain = 1u; /* any continuation request disables single-block fallback */
+    ep0 = sdk_rreg(s, A2F_PRO_REG_EPOCH);
+    sdk_wreg(s, A2F_PRO_REG_BANK, s->bank);
+    sdk_wreg(s, A2F_PRO_REG_BASE_LO, (uint8_t)(base & 0xFFu));
+    sdk_wreg(s, A2F_PRO_REG_BASE_HI, (uint8_t)(base >> 8));
+    sdk_wreg(s, A2F_PRO_REG_LEN_LO, (uint8_t)(len & 0xFFu));
+    sdk_wreg(s, A2F_PRO_REG_LEN_HI, (uint8_t)(len >> 8));
+    sdk_wreg(s, A2F_PRO_REG_GEN, s->gen);
+    sdk_wreg(s, A2F_PRO_REG_IDTAG, s->id);
+    sdk_wreg(s, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM_CONTINUE);
+
+    st = sdk_rreg(s, A2F_PRO_REG_STATUS);
+    ep1 = sdk_rreg(s, A2F_PRO_REG_EPOCH);
+    latch = sdk_rreg(s, A2F_PRO_REG_LATCH);
+    if ((st & A2F_PRO_ST_ERR) != 0u) {
+        return A2F_PRO_SDK_INVALID;
+    }
+    if ((st & A2F_PRO_ST_ARMED) == 0u || (st & A2F_PRO_ST_VALID) == 0u) {
+        return A2F_PRO_SDK_IO;
+    }
+    if (ep1 == ep0 || latch != 0u || (st & A2F_PRO_ST_BUSY) != 0u) {
+        /* unsupported card (ignored CTRL bit) or stale committed latch:
+         * disarm so no stale hardware snapshot can be reported */
+        sdk_wreg(s, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_DISARM);
+        return A2F_PRO_SDK_IO;
+    }
+    s->base = base;
+    s->len = len;
+    if (s->chain_windows != 0xFFu) {
+        s->chain_windows++;
+    }
+    return A2F_PRO_SDK_OK;
+}
+
+int a2f_pro_sdk_total(a2f_pro_sdk_t *s, uint32_t *total)
+{
+    if (s == NULL || total == NULL || s->io == NULL) {
+        return -1;
+    }
+    if (!s->present) {
+        *total = 0u;
+        return A2F_PRO_SDK_ABSENT;
+    }
+    sdk_page_pro(s);
+    *total = sdk_rreg32(s, A2F_PRO_REG_TOTAL0);
+    s->total = *total;
     return A2F_PRO_SDK_OK;
 }
 
@@ -355,8 +437,25 @@ int a2fpga_proactive_snapshot(a2f_pro_sdk_t *s, const uint8_t *buf,
     }
     /* A2-1911: a buffer length that does not match the ARM, or an absent
      * card, never consults hardware.  The fallback is the exact final-
-     * memory CRC with the seed latched at ARM. */
+     * memory CRC with the seed latched at ARM.  A2-3689: once a
+     * continuation was requested, a cumulative chain digest cannot be
+     * reconstructed from this single block -- fail closed. */
     if (!s->present || len != s->len) {
+        if (s->chain) {
+            if (crc != NULL) {
+                *crc = 0u;
+            }
+            if (dirty != NULL) {
+                uint8_t k2;
+                for (k2 = 0u; k2 < A2F_PRO_SDK_DIRTY_REGS; k2++) {
+                    dirty[k2] = 0u;
+                }
+            }
+            if (via_hw != NULL) {
+                *via_hw = 0u;
+            }
+            return A2F_PRO_SDK_INVALID;
+        }
         *crc = a2f_pro_sdk_sw_crc32_seed(buf, len, s->seed_lat);
         a2f_pro_sdk_sw_dirty(len, dirty);
         if (via_hw != NULL) {
@@ -370,6 +469,21 @@ int a2fpga_proactive_snapshot(a2f_pro_sdk_t *s, const uint8_t *buf,
             *via_hw = 1u;
         }
         return A2F_PRO_SDK_OK;
+    }
+    if (s->chain) {
+        if (crc != NULL) {
+            *crc = 0u;
+        }
+        if (dirty != NULL) {
+            uint8_t k2;
+            for (k2 = 0u; k2 < A2F_PRO_SDK_DIRTY_REGS; k2++) {
+                dirty[k2] = 0u;
+            }
+        }
+        if (via_hw != NULL) {
+            *via_hw = 0u;
+        }
+        return A2F_PRO_SDK_INVALID;
     }
     /* Fail-closed: identical software result, conservative bitmap. */
     *crc = a2f_pro_sdk_sw_crc32_seed(buf, len, s->seed_lat);

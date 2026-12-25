@@ -95,6 +95,56 @@ GW2A SYNTH-prep delta vs the pre-A2-3586 proactive top: LUT1-4
 2131→2634 (+503, 21.6% of the 12,176 free budget), DFF 1043→1179
 (+136, 10.2% of 11,523), **BSRAM 0**.
 
+## A2-3689 chained multi-window continuation (512 B filesystem blocks)
+
+The proactive engine now supports chained passive observation for the real
+Wozix `read(fd, buf, 512)` pattern, where the 65C02 refills the same
+512-byte RAM buffer once per disk block.  `CTRL.ARM_CONTINUE` (`$04`) is
+advertised by `CAPS2.CHAIN` (`$61`, bit 0, `A2F_PRO_CAP2_CHAIN`):
+
+- **`ARM`** remains the chain start: clears CRC-32 to `0xFFFFFFFF`, all
+  multi-reducers and the new 32-bit cumulative byte count (`TOTAL0..3`,
+  `$5D-$60`), latches `BASE/LEN/GEN/IDTAG/BANK`, `EPOCH++`.
+- **`ARM_CONTINUE`** succeeds only after a cleanly committed, fully
+  drained window (`ARMED=1`, `VALID=1`, `LATCH=1`, no fault bits,
+  matching live `BANK`/`IDTAG`, unchanged `GEN`).  It carries the pre-XOR
+  CRC state, SUM/XOR/NL/ZERO/HI accumulators and `TOTAL`, re-latches the
+  staged `[base, base+len-1]` (same or different RAM buffer, variable
+  tail `<512 B`), resets per-window dirty/WRITTEN/MOVED/counters, starts
+  at offset 0 and increments `EPOCH`.  While a clean committed snapshot
+  is readable (`LATCH=1`), staging new `BASE/LEN` does not fault and does
+  not disturb the frozen snapshot until `ARM_CONTINUE` is written.
+- **Fail-closed:** continuation from idle/disarmed, an incomplete
+  window, any `ERR_SEQ`/`ERR_OVER`/`ERR_BANK`/`ERR_OVERFLOW` fault,
+  bank/IDTAG mismatch, a live `GEN` change (`ERR_MOVED`/STALE), or an
+  invalid next window (`ERR_LEN`/`ERR_RANGE`) is refused with `ERR_CONT`
+  (`$08`), clears `VALID`/`LATCH` and leaves the prior snapshot
+  untrustworthy; callers must fresh-`ARM` or recompute in software.
+- **SDK:** `a2fpga_proactive_arm_continue(s, base, len)` stages and
+  continues (checking `EPOCH++`, `LATCH==0`, `ARMED|VALID`, no `ERR`),
+  and `a2f_pro_sdk_total(s, &total)` reads the cumulative chain byte
+  count.  Once a continuation is requested, `a2fpga_proactive_snapshot()`
+  fails closed with `A2F_PRO_SDK_INVALID` on any hardware refusal rather
+  than returning the wrong single-block fallback digest.
+- **Zero-copy cost:** `test/bench_zero_copy_cycles.py` derives ARM 18 +
+  each `ARM_CONTINUE` 26 accesses (468 cyc/512 B block, counted
+  conservatively including its failure-path DISARM guard) + final guarded
+  readback/multi-reducer/TOTAL 66 accesses.  Streamed as 512 B blocks:
+  4 KiB = 266 accesses = 4,788 cycles (native 215,450; FIFO 11–14 cyc/B
+  = 45,056–57,344), 16 KiB = 890 accesses = 16,020 cycles (native
+  861,798; FIFO 180,224–229,376).  The A2-3593 single-window ratchet
+  (1,422 cycles) is unchanged and new chain ratchets guard the derived
+  continuation cost; `--negative-control` rejects 8 mutated inputs.
+- **Gates:** `build/test_proactive_chain` (C model, independent CRC and
+  reducer oracle over 4 KiB / 16 KiB same-buffer streams, different
+  buffers/tail, and all fail-closed negatives), `make chain-check`
+  (`rtl/tb_a2fpga_proactive_chain.v`), `test_a2fpga_proactive_sdk` chain
+  + fail-closed cases, and the regenerated RTL golden vectors (now
+  including `ARM_CONTINUE`, `TOTAL`/`CAPS2` and multi-reducer readbacks).
+  Bare-65C02 guest images use `-ffunction-sections -fdata-sections` and
+  `--gc-sections` so adding the new SDK entry points keeps both flat
+  images below the GH19 layout gate soft-stack margin.
+
 ## Freestanding LLVM-MOS bare-65C02 harness recipe (A2-1868/A2-1874)
 
 Some SDK work must run as *real 65C02 object code* inside the vrEmu6502

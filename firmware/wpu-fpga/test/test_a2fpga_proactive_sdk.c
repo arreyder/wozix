@@ -541,6 +541,228 @@ static void test_seq_negatives(void)
     h.inject_mode = 0;
 }
 
+/* A2-3689: chained multi-window continuation through the SDK. */
+static uint8_t card_reg(host_t *h, uint8_t idx)
+{
+    uint8_t v = 0u;
+    (void)a2f_pro_port_write(&h->card, A2F_PRO_EXT_IDX, idx);
+    (void)a2f_pro_port_read(&h->card, A2F_PRO_EXT_DATA, &v);
+    return v;
+}
+
+static uint8_t chain_byte(uint32_t gi, uint32_t block, int variant)
+{
+    uint8_t b;
+    if (variant == 0) {
+        b = (uint8_t)((gi * 37u + block * 11u + 3u) & 0xFFu);
+        if ((gi % 101u) == 7u) {
+            b = 0x0Au;
+        } else if ((gi % 131u) == 11u) {
+            b = 0x00u;
+        } else if ((gi % 53u) == 5u) {
+            b = (uint8_t)(0x80u | (gi & 0x7Fu));
+        }
+    } else {
+        b = (uint8_t)((gi * 41u + block * 7u + 9u) & 0xFFu);
+        if ((gi % 89u) == 3u) {
+            b = 0x0Au;
+        }
+        if ((gi % 127u) == 5u) {
+            b = 0x00u;
+        }
+    }
+    return b;
+}
+
+static void test_chain_streamed_blocks(void)
+{
+    host_t h;
+    a2f_pro_sdk_t s;
+    a2f_sdk_io_t io;
+    static uint8_t stream[16384];
+    uint32_t crc = 0u;
+    uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS];
+    uint8_t via_hw = 9u;
+    uint32_t total = 0u;
+    uint32_t b;
+    uint16_t i;
+
+    host_init(&h);
+    io.ctx = &h;
+    io.read = h_read;
+    io.write = h_write;
+    io.getenv = NULL;
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+
+    /* 4 KiB as 8 x 512 B in the same buffer */
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 512u) == A2F_PRO_SDK_OK);
+    for (b = 0u; b < 8u; b++) {
+        if (b != 0u) {
+            CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 512u) ==
+                  A2F_PRO_SDK_OK);
+        }
+        for (i = 0u; i < 512u; i++) {
+            uint32_t gi = b * 512u + i;
+            uint8_t v = chain_byte(gi, b, 0);
+            stream[gi] = v;
+            h_write(&h, (uint16_t)(WIN_BASE + i), v);
+        }
+    }
+    CHECK(a2fpga_proactive_snapshot(&s, h.window, 512u, &crc, dirty,
+                                    &via_hw) == A2F_PRO_SDK_OK);
+    CHECK(via_hw == 1u);
+    CHECK(crc == a2f_pro_sdk_sw_crc32(stream, 4096u));
+    CHECK(dirty[0] == 0xFFu); /* 512 B = 8 dirty blocks */
+    CHECK(a2f_pro_sdk_total(&s, &total) == A2F_PRO_SDK_OK);
+    CHECK(total == 4096u);
+    CHECK(s.total == 4096u);
+    CHECK(s.chain == 1u);
+    CHECK(s.chain_windows == 8u);
+    CHECK(card_reg(&h, A2F_PRO_REG_EPOCH) == 8u);
+
+    /* 16 KiB as 32 x 512 B in the same buffer */
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 512u) == A2F_PRO_SDK_OK);
+    for (b = 0u; b < 32u; b++) {
+        if (b != 0u) {
+            CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 512u) ==
+                  A2F_PRO_SDK_OK);
+        }
+        for (i = 0u; i < 512u; i++) {
+            uint32_t gi = b * 512u + i;
+            uint8_t v = chain_byte(gi, b, 1);
+            stream[gi] = v;
+            h_write(&h, (uint16_t)(WIN_BASE + i), v);
+        }
+    }
+    CHECK(a2fpga_proactive_snapshot(&s, h.window, 512u, &crc, dirty,
+                                    &via_hw) == A2F_PRO_SDK_OK);
+    CHECK(via_hw == 1u);
+    CHECK(crc == a2f_pro_sdk_sw_crc32(stream, 16384u));
+    CHECK(a2f_pro_sdk_total(&s, &total) == A2F_PRO_SDK_OK);
+    CHECK(total == 16384u);
+    CHECK(s.chain_windows == 32u);
+    CHECK(card_reg(&h, A2F_PRO_REG_EPOCH) == 40u); /* 8 + 1 + 31 */
+
+    /* different buffer + variable-size tail */
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 512u) == A2F_PRO_SDK_OK);
+    for (i = 0u; i < 512u; i++) {
+        uint8_t v = chain_byte(i, 0u, 0);
+        stream[i] = v;
+        h_write(&h, (uint16_t)(WIN_BASE + i), v);
+    }
+    CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE + 0x200u, 200u) ==
+          A2F_PRO_SDK_OK);
+    for (i = 0u; i < 200u; i++) {
+        uint32_t gi = 512u + i;
+        uint8_t v = chain_byte(gi, 1u, 0);
+        stream[512u + i] = v;
+        h_write(&h, (uint16_t)(WIN_BASE + 0x200u + i), v);
+    }
+    CHECK(a2fpga_proactive_snapshot(&s, h.window + 0x200u, 200u, &crc,
+                                    dirty, &via_hw) == A2F_PRO_SDK_OK);
+    CHECK(via_hw == 1u);
+    CHECK(crc == a2f_pro_sdk_sw_crc32(stream, 712u));
+    CHECK(dirty[0] == 0x0Fu); /* 200 B = 4 dirty blocks */
+    CHECK(a2f_pro_sdk_total(&s, &total) == A2F_PRO_SDK_OK);
+    CHECK(total == 712u);
+}
+
+static void test_chain_fail_closed(void)
+{
+    host_t h;
+    a2f_pro_sdk_t s;
+    a2f_sdk_io_t io;
+    uint32_t crc = 0xDEADBEEFu;
+    uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS];
+    uint8_t via_hw = 9u;
+    uint16_t i;
+
+    host_init(&h);
+    io.ctx = &h;
+    io.read = h_read;
+    io.write = h_write;
+    io.getenv = NULL;
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+
+    /* idle / unarmed: continuation refused fail-closed */
+    CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 64u) ==
+          A2F_PRO_SDK_INVALID);
+    CHECK((h.card.status & A2F_PRO_ST_VALID) == 0u);
+    CHECK(h.card.latched == 0u);
+    CHECK(a2fpga_proactive_snapshot(&s, h.window, 64u, &crc, dirty,
+                                    &via_hw) == A2F_PRO_SDK_INVALID);
+    CHECK(via_hw == 0u);
+
+    /* incomplete window */
+    host_init(&h);
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 64u) == A2F_PRO_SDK_OK);
+    publish(&h, WIN_BASE, 32u);
+    CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 64u) ==
+          A2F_PRO_SDK_INVALID);
+    CHECK((h.card.status & A2F_PRO_ST_VALID) == 0u);
+    CHECK(h.card.latched == 0u);
+    CHECK(a2fpga_proactive_snapshot(&s, h.window, 64u, &crc, dirty,
+                                    &via_hw) == A2F_PRO_SDK_INVALID);
+
+    /* ERR_SEQ (hole) */
+    host_init(&h);
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 64u) == A2F_PRO_SDK_OK);
+    publish(&h, WIN_BASE, 4u);
+    h_write(&h, WIN_BASE + 7u, 0x55u);
+    CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 64u) ==
+          A2F_PRO_SDK_INVALID);
+    CHECK((h.card.status & A2F_PRO_ST_VALID) == 0u);
+
+    /* ERR_OVER (post-commit overwrite) */
+    host_init(&h);
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 64u) == A2F_PRO_SDK_OK);
+    publish(&h, WIN_BASE, 64u);
+    h_write(&h, WIN_BASE, 0x99u);
+    CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 64u) ==
+          A2F_PRO_SDK_INVALID);
+    CHECK((h.card.status & A2F_PRO_ST_VALID) == 0u);
+
+    /* ERR_BANK (bank switch) */
+    host_init(&h);
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 64u) == A2F_PRO_SDK_OK);
+    publish(&h, WIN_BASE, 64u);
+    CHECK(a2fpga_proactive_bank(&s, 1u) == A2F_PRO_SDK_OK);
+    CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 64u) ==
+          A2F_PRO_SDK_INVALID);
+    CHECK((h.card.status & A2F_PRO_ST_VALID) == 0u);
+    CHECK(a2fpga_proactive_bank(&s, A2F_PRO_BANK_MAIN) == A2F_PRO_SDK_OK);
+
+    /* ERR_OVERFLOW */
+    host_init(&h);
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 64u) == A2F_PRO_SDK_OK);
+    h.drain_on_write = 0;
+    publish(&h, WIN_BASE, 17u);
+    h.drain_on_write = 1;
+    CHECK(h.card.drops == 1u);
+    CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 64u) ==
+          A2F_PRO_SDK_INVALID);
+    CHECK((h.card.status & A2F_PRO_ST_VALID) == 0u);
+
+    /* range validation and recovery by fresh ARM */
+    host_init(&h);
+    CHECK(a2f_pro_sdk_probe(&s, &io) == 0);
+    CHECK(a2fpga_proactive_arm_continue(&s, WIN_BASE, 0u) ==
+          A2F_PRO_SDK_RANGE);
+    CHECK(a2fpga_proactive_arm_continue(&s, 0x0100u, 16u) ==
+          A2F_PRO_SDK_RANGE);
+    CHECK(a2fpga_proactive_arm(&s, WIN_BASE, 64u) == A2F_PRO_SDK_OK);
+    publish(&h, WIN_BASE, 64u);
+    CHECK(a2fpga_proactive_snapshot(&s, h.window, 64u, &crc, dirty,
+                                    &via_hw) == A2F_PRO_SDK_OK);
+    CHECK(via_hw == 1u);
+    (void)i;
+}
+
 int main(void)
 {
     test_happy_path();
@@ -552,6 +774,8 @@ int main(void)
     test_empty_window();
     test_env_policy();
     test_seq_negatives();
+    test_chain_streamed_blocks();
+    test_chain_fail_closed();
     printf("proactive-sdk: %d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
 }

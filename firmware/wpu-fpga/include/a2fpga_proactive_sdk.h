@@ -17,6 +17,21 @@
  * so callers always get a correct answer and learn which path ran via
  * the `via_hw` out-parameter.
  *
+ * A2-3689 chained multi-window continuation.  For the real Wozix file
+ * read pattern (the 65C02 fills the same 512-byte buffer once per disk
+ * block), a cleanly committed window can be followed by
+ * a2fpga_proactive_arm_continue(): the card re-arms [base, base+len-1]
+ * from offset 0 carrying the running CRC32 / multi-reducer state and the
+ * 32-bit cumulative byte count (TOTAL0..3, a2f_pro_sdk_total()), while
+ * per-window state (dirty bitmap, WRITTEN/MOVED) restarts.  Continuation
+ * is strictly fail-closed: it succeeds only after a complete, fault-free
+ * committed window with matching BANK/IDTAG; otherwise the card clears
+ * VALID/LATCH and returns an error.  Because a multi-block cumulative
+ * digest cannot be reconstructed from the final block alone, the
+ * snapshot wrapper returns A2F_PRO_SDK_INVALID (with via_hw=0) on any
+ * hardware failure after a continuation was requested -- callers must
+ * recompute in software from their source or start a fresh ARM chain.
+ *
  * A2-1911 sequential publication contract.  The hardware path is only
  * taken when the card reports a COMMITTED sequential publication:
  * STATUS.READY, WRITTEN == len, LATCH == 1, no BUSY, and the STATUS /
@@ -60,8 +75,11 @@ typedef struct {
     uint8_t  bank;    /* bank/ownership identity declared to the card */
     uint32_t seed;    /* CRC running seed for the NEXT ARM (A2-1911) */
     uint32_t seed_lat;/* seed latched at ARM (software fallback uses it) */
-    uint16_t base;    /* window of the last ARM */
+    uint16_t base;    /* window of the last ARM / continuation */
     uint16_t len;
+    uint32_t total;   /* last cumulative chain byte count read (A2-3689) */
+    uint8_t  chain;   /* 1 once a continuation was requested in this chain */
+    uint8_t  chain_windows; /* successfully armed windows in this chain */
 } a2f_pro_sdk_t;
 
 #define A2F_PRO_SDK_ID 0x50u
@@ -78,8 +96,21 @@ int a2f_pro_sdk_probe(a2f_pro_sdk_t *s, const a2f_sdk_io_t *io);
 /* Scenario entry points (the assignment names): arm a window with a
  * fresh generation tag; query the streamed CRC32 and dirty bitmap. */
 int a2fpga_proactive_arm(a2f_pro_sdk_t *s, uint16_t base, uint16_t len);
+/* A2-3689: continue the chain from the previous cleanly committed window.
+ * Programs the next [base, base+len-1] window (same or different buffer),
+ * bumps the generation tag, latches it and re-arms offset 0 with carried
+ * CRC/reducer/total state and EPOCH++.  Fail-closed: returns
+ * A2F_PRO_SDK_INVALID (card VALID/LATCH cleared) after any fault,
+ * incomplete window, bank/identity mismatch or idle/uncommitted state;
+ * A2F_PRO_SDK_IO/ABSENT/RANGE as usual. */
+int a2fpga_proactive_arm_continue(a2f_pro_sdk_t *s, uint16_t base,
+                                  uint16_t len);
 int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
                            uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS]);
+
+/* A2-3689: read the card's 32-bit cumulative byte count (TOTAL0..3)
+ * across the current chain.  Returns A2F_PRO_SDK_ABSENT without a card. */
+int a2f_pro_sdk_total(a2f_pro_sdk_t *s, uint32_t *total);
 
 /* Set the CRC running seed (pre-final-xor state) for the next ARM. */
 int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed);

@@ -102,6 +102,7 @@ static void pro_arm(a2f_proactive_t *p)
     p->nl_count = 0u;
     p->zero_count = 0u;
     p->hi_count = 0u;
+    p->total = 0u; /* A2-3689: a fresh ARM starts a new chain */
     memset(p->dirty, 0, sizeof(p->dirty));
     p->fifo_head = 0u;
     p->fifo_len = 0u;
@@ -113,6 +114,89 @@ static void pro_arm(a2f_proactive_t *p)
     p->latched = 0u;
     p->epoch++; /* A2-1917: every ARM is observable to a raw reader */
     p->status = A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID;
+}
+
+/* A2-3689: a clean committed window is the only valid continuation
+ * source.  Staged next-window BASE/LEN register writes are allowed
+ * while this holds (the frozen snapshot stays readable until the
+ * continuation commits them); GEN/IDTAG/BANK changes still fault. */
+static int pro_clean_committed(const a2f_proactive_t *p)
+{
+    return ((p->status & (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) ==
+            (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID)) &&
+           p->latched &&
+           (p->status & (A2F_PRO_ST_OVERFLOW | A2F_PRO_ST_STALE |
+                         A2F_PRO_ST_BADID | A2F_PRO_ST_ERR)) == 0u &&
+           p->errcode == A2F_PRO_ERR_NONE &&
+           p->fifo_len == 0u &&
+           p->written == p->len;
+}
+
+static void pro_cont_fail(a2f_proactive_t *p, uint8_t err)
+{
+    /* Fail closed: refuse continuation, drop VALID/LATCH/ARMED and keep
+     * any existing sticky fault reasons visible in STATUS. */
+    p->status = (uint8_t)((p->status & (A2F_PRO_ST_OVERFLOW |
+                                        A2F_PRO_ST_STALE |
+                                        A2F_PRO_ST_BADID)) |
+                          A2F_PRO_ST_ERR);
+    p->errcode = err;
+    p->latched = 0u;
+    p->written = 0u;
+    p->fifo_head = 0u;
+    p->fifo_len = 0u;
+}
+
+static void pro_arm_continue(a2f_proactive_t *p)
+{
+    uint32_t end;
+    uint16_t new_base = (uint16_t)((uint16_t)p->base_lo |
+                                   ((uint16_t)p->base_hi << 8));
+    uint16_t new_len = (uint16_t)((uint16_t)p->len_lo |
+                                  ((uint16_t)p->len_hi << 8));
+
+    if (p->bank != p->bank_lat || p->bank == A2F_PRO_BANK_UNKNOWN) {
+        pro_cont_fail(p, A2F_PRO_ERR_BANK);
+        return;
+    }
+    if (p->idtag != p->id_lat) {
+        p->status |= A2F_PRO_ST_BADID;
+        pro_cont_fail(p, A2F_PRO_ERR_CONT);
+        return;
+    }
+    if (!pro_clean_committed(p)) {
+        pro_cont_fail(p, A2F_PRO_ERR_CONT);
+        return;
+    }
+    if (new_len == 0u || new_len > A2F_PRO_MAX_LEN) {
+        pro_cont_fail(p, A2F_PRO_ERR_LEN);
+        return;
+    }
+    end = (uint32_t)new_base + (uint32_t)new_len - 1u;
+    if (new_base < A2F_BUS_RAM_LO || end > A2F_BUS_RAM_HI) {
+        pro_cont_fail(p, A2F_PRO_ERR_RANGE);
+        return;
+    }
+
+    p->base = new_base;
+    p->len = new_len;
+    p->gen_lat = p->gen;
+    p->id_lat = p->idtag;
+    p->bank_lat = p->bank;
+    /* CRC running state, multi-reducer accumulators and cumulative byte
+     * count are carried forward; per-window state restarts at offset 0. */
+    memset(p->dirty, 0, sizeof(p->dirty));
+    p->fifo_head = 0u;
+    p->fifo_len = 0u;
+    p->moved = 0u;
+    p->hits = 0u;
+    p->range = 0u;
+    p->drops = 0u;
+    p->written = 0u;
+    p->latched = 0u;
+    p->epoch++;
+    p->status = A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID;
+    p->errcode = A2F_PRO_ERR_NONE;
 }
 
 static uint8_t pro_status(const a2f_proactive_t *p)
@@ -149,6 +233,14 @@ static void pro_idx_bump(a2f_proactive_t *p)
 
 static int pro_read_reg(const a2f_proactive_t *p, uint8_t idx, uint8_t *out)
 {
+    if (idx == A2F_PRO_REG_CAPS2) {
+        *out = A2F_PRO_CAP2_CHAIN;
+        return 0;
+    }
+    if (idx >= A2F_PRO_REG_TOTAL0 && idx <= A2F_PRO_REG_TOTAL3) {
+        *out = pro_reg32_byte(p->total, idx, A2F_PRO_REG_TOTAL0);
+        return 0;
+    }
     if (idx == A2F_PRO_REG_ID || idx == A2F_PRO_REG_VER ||
         idx == A2F_PRO_REG_CAPS || idx == A2F_PRO_REG_CTRL ||
         idx == A2F_PRO_REG_STATUS || idx == A2F_PRO_REG_ERRCODE) {
@@ -252,6 +344,8 @@ static int pro_write_reg(a2f_proactive_t *p, uint8_t idx, uint8_t v)
     case A2F_PRO_REG_CTRL:
         if (v & A2F_PRO_CTRL_ARM) {
             pro_arm(p);
+        } else if (v & A2F_PRO_CTRL_ARM_CONTINUE) {
+            pro_arm_continue(p);
         } else if (v & A2F_PRO_CTRL_DISARM) {
             p->status &= (uint8_t)~A2F_PRO_ST_ARMED;
             p->fifo_head = 0u;
@@ -261,7 +355,9 @@ static int pro_write_reg(a2f_proactive_t *p, uint8_t idx, uint8_t v)
     case A2F_PRO_REG_BASE_LO:
         if (armed && v != p->base_lo) {
             p->base_lo = v;
-            pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_MOVED);
+            if (!pro_clean_committed(p)) {
+                pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_MOVED);
+            }
         } else {
             p->base_lo = v;
         }
@@ -269,7 +365,9 @@ static int pro_write_reg(a2f_proactive_t *p, uint8_t idx, uint8_t v)
     case A2F_PRO_REG_BASE_HI:
         if (armed && v != p->base_hi) {
             p->base_hi = v;
-            pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_MOVED);
+            if (!pro_clean_committed(p)) {
+                pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_MOVED);
+            }
         } else {
             p->base_hi = v;
         }
@@ -277,7 +375,9 @@ static int pro_write_reg(a2f_proactive_t *p, uint8_t idx, uint8_t v)
     case A2F_PRO_REG_LEN_LO:
         if (armed && v != p->len_lo) {
             p->len_lo = v;
-            pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_MOVED);
+            if (!pro_clean_committed(p)) {
+                pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_MOVED);
+            }
         } else {
             p->len_lo = v;
         }
@@ -285,7 +385,9 @@ static int pro_write_reg(a2f_proactive_t *p, uint8_t idx, uint8_t v)
     case A2F_PRO_REG_LEN_HI:
         if (armed && v != p->len_hi) {
             p->len_hi = v;
-            pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_MOVED);
+            if (!pro_clean_committed(p)) {
+                pro_sticky_fault(p, A2F_PRO_ST_STALE, A2F_PRO_ERR_MOVED);
+            }
         } else {
             p->len_hi = v;
         }
@@ -496,6 +598,7 @@ int a2f_pro_cycle(a2f_proactive_t *p)
         p->dirty[block >> 3] |= (uint8_t)(1u << (block & 7u));
     }
     p->moved++;
+    p->total++; /* A2-3689: cumulative chain byte count */
     /* A2-1911: a complete, fully drained sequential publication latches
      * the committed digest for a stable multi-byte readback. */
     if ((p->status & A2F_PRO_ST_VALID) != 0u &&

@@ -68,7 +68,9 @@ module a2fpga_proactive #(
     output wire [7:0]   xor8,
     output wire [31:0]  nl_count,
     output wire [31:0]  zero_count,
-    output wire [31:0]  hi_count
+    output wire [31:0]  hi_count,
+    /* A2-3689 cumulative chain byte count (TOTAL0..3) */
+    output wire [31:0]  total
 );
 
     /* STATUS bits */
@@ -90,6 +92,7 @@ module a2fpga_proactive #(
     localparam [7:0] ERR_OVER  = 8'h05; /* A2-1911 */
     localparam [7:0] ERR_BANK  = 8'h06; /* A2-1911 */
     localparam [7:0] ERR_FIFO  = 8'h07; /* A2-1917 */
+    localparam [7:0] ERR_CONT  = 8'h08; /* A2-3689 continuation refused */
     localparam [7:0] BANK_UNKNOWN = 8'hFF;
 
     /* side-port nibble offsets */
@@ -142,6 +145,11 @@ module a2fpga_proactive #(
     localparam [6:0] R_ZERO3    = 7'h58;
     localparam [6:0] R_HI0      = 7'h59;
     localparam [6:0] R_HI3      = 7'h5C;
+    localparam [6:0] R_TOTAL0   = 7'h5D;
+    localparam [6:0] R_TOTAL1   = 7'h5E;
+    localparam [6:0] R_TOTAL2   = 7'h5F;
+    localparam [6:0] R_TOTAL3   = 7'h60;
+    localparam [6:0] R_CAPS2    = 7'h61;
 
     /* register file */
     reg  [7:0]  base_lo, base_hi, len_lo, len_hi;
@@ -171,6 +179,7 @@ module a2fpga_proactive #(
     reg  [31:0] moved_r, hits_r, range_r, drops_r;
     reg  [31:0] sum_r, nl_r, zero_r, hi_r;
     reg  [7:0]  xor_r;
+    reg  [31:0] total_r; /* A2-3689 cumulative chain bytes */
 
     integer k;
 
@@ -183,6 +192,22 @@ module a2fpga_proactive #(
     wire        armed  = status_r[0];
     wire        valid  = status_r[1];
     wire        bank_ok = (bank_r == bank_lat_r);
+    /* Shared ARM/ARM_CONTINUE window validation: 0 ok, 1 ERR_LEN,
+     * 2 ERR_RANGE.  Also shares the base+len adder with limit_lat. */
+    wire [16:0] base_plus_len = {1'b0, base_w} + {1'b0, len_w};
+    wire [1:0]  win_err =
+        ((len_w == 16'd0) || (len_w > MAX_LEN)) ? 2'd1 :
+        ((base_w < 16'h0200) || (base_plus_len > 17'h0C000)) ? 2'd2 :
+        2'd0;
+    /* A2-3689: only a cleanly committed, fully drained publication is a
+     * continuation source; base/len staging is allowed while true and
+     * GEN/IDTAG/BANK changes still fault. */
+    wire        clean_latched = armed && valid && latched_r &&
+                    (errcode_r == ERR_NONE) &&
+                    ((status_r & (ST_OVERFLOW | ST_STALE |
+                                  ST_BADID | ST_ERR)) == 8'h00) &&
+                    (fifo_count == 5'd0) &&
+                    (wr_cnt_r == len_lat);
 
     assign status  = (status_r & ~(ST_READY | ST_BUSY)) |
                      ((valid && (fifo_count == 5'd0) && latched_r)
@@ -203,6 +228,7 @@ module a2fpga_proactive #(
     assign nl_count = nl_r;
     assign zero_count = zero_r;
     assign hi_count = hi_r;
+    assign total = total_r;
 
     /* IEEE 802.3 reflected CRC32, one byte per snoop advance */
     /* verilator lint_off BLKSEQ */
@@ -266,6 +292,7 @@ module a2fpga_proactive #(
         begin
             status_r  <= (status_r | ST_STALE) & ~ST_VALID;
             errcode_r <= ERR_MOVED;
+            latched_r <= 1'b0;
         end
     endtask
 
@@ -306,13 +333,12 @@ module a2fpga_proactive #(
 
     task do_arm;
         begin
-            if ((len_w == 16'd0) || (len_w > MAX_LEN)) begin
+            if (win_err == 2'd1) begin
                 status_r  <= ST_ERR;
                 errcode_r <= ERR_LEN;
                 latched_r <= 1'b0;
                 wr_cnt_r  <= 16'd0;
-            end else if ((base_w < 16'h0200) ||
-                         (({1'b0, base_w} + {1'b0, len_w}) > 17'h0C000)) begin
+            end else if (win_err == 2'd2) begin
                 status_r  <= ST_ERR;
                 errcode_r <= ERR_RANGE;
                 latched_r <= 1'b0;
@@ -328,7 +354,7 @@ module a2fpga_proactive #(
                 bank_lat_r <= bank_r;
                 base_lat   <= {base_hi, base_lo};
                 len_lat    <= {len_hi, len_lo};
-                limit_lat  <= {base_hi, base_lo} + {len_hi, len_lo};
+                limit_lat  <= base_plus_len[15:0];
                 crc_state  <= seed_r;
                 sum_r <= 32'd0;
                 xor_r <= 8'd0;
@@ -348,11 +374,79 @@ module a2fpga_proactive #(
                 hits_r     <= 32'd0;
                 range_r    <= 32'd0;
                 drops_r    <= 32'd0;
+                total_r    <= 32'd0;
                 status_r   <= ST_ARMED | ST_VALID;
                 errcode_r  <= ERR_NONE;
             end
         end
     endtask
+
+    /* A2-3689: chained continuation.  Only a clean committed window
+     * (VALID=1, LATCH=1, no fault, matching BANK/IDTAG) may continue;
+     * crc_state/sum/xor/nl/zero/hi/total carry forward, per-window state
+     * restarts at offset 0 and EPOCH increments. */
+    /* Local fail/err temporaries use blocking assignment (Verilator
+     * BLKSEQ suppressed for this task; Yosys synthesizes them as a
+     * compact mux, while hoisting them to module wires bloated LUTs). */
+    /* verilator lint_off BLKSEQ */
+    task do_arm_continue;
+        reg       fail;
+        reg       fail_badid;
+        reg [7:0] fail_err;
+        begin
+            fail       = 1'b0;
+            fail_badid = 1'b0;
+            fail_err   = ERR_CONT;
+            if ((bank_r != bank_lat_r) || (bank_r == BANK_UNKNOWN)) begin
+                fail     = 1'b1;
+                fail_err = ERR_BANK;
+            end else if (idtag_r != id_lat_r) begin
+                fail       = 1'b1;
+                fail_badid = 1'b1;
+            end else if (!clean_latched) begin
+                fail = 1'b1;
+            end else if (win_err == 2'd1) begin
+                fail     = 1'b1;
+                fail_err = ERR_LEN;
+            end else if (win_err == 2'd2) begin
+                fail     = 1'b1;
+                fail_err = ERR_RANGE;
+            end
+            if (fail) begin
+                status_r <= (status_r & (ST_OVERFLOW | ST_STALE |
+                                         ST_BADID)) | ST_ERR |
+                            (fail_badid ? ST_BADID : 8'h00);
+                errcode_r <= fail_err;
+                latched_r <= 1'b0;
+                wr_cnt_r  <= 16'd0;
+                fifo_head <= 4'd0;
+                fifo_count <= 5'd0;
+            end else begin
+                gen_lat_r  <= gen_r;
+                id_lat_r   <= idtag_r;
+                bank_lat_r <= bank_r;
+                base_lat   <= base_w;
+                len_lat    <= len_w;
+                limit_lat  <= base_plus_len[15:0];
+                exp_addr_r <= base_w;
+                latched_r  <= 1'b0;
+                wr_cnt_r   <= 16'd0;
+                epoch_r    <= epoch_r + 8'd1;
+                for (k = 0; k < 32; k = k + 1) begin
+                    dirty_b[k] <= 8'h00;
+                end
+                fifo_head  <= 4'd0;
+                fifo_count <= 5'd0;
+                moved_r    <= 32'd0;
+                hits_r     <= 32'd0;
+                range_r    <= 32'd0;
+                drops_r    <= 32'd0;
+                status_r   <= ST_ARMED | ST_VALID;
+                errcode_r  <= ERR_NONE;
+            end
+        end
+    endtask
+    /* verilator lint_on BLKSEQ */
 
     task do_reg_write;
         input [6:0] idx;
@@ -362,6 +456,8 @@ module a2fpga_proactive #(
                 R_CTRL: begin
                     if (v[0]) begin
                         do_arm;
+                    end else if (v[2]) begin
+                        do_arm_continue;
                     end else if (v[1]) begin
                         status_r   <= status_r & ~ST_ARMED;
                         fifo_head  <= 4'd0;
@@ -370,19 +466,19 @@ module a2fpga_proactive #(
                 end
                 R_BASE_LO: begin
                     base_lo <= v;
-                    if (armed && (v != base_lo)) do_fault_stale;
+                    if (armed && (v != base_lo) && !clean_latched) do_fault_stale;
                 end
                 R_BASE_HI: begin
                     base_hi <= v;
-                    if (armed && (v != base_hi)) do_fault_stale;
+                    if (armed && (v != base_hi) && !clean_latched) do_fault_stale;
                 end
                 R_LEN_LO: begin
                     len_lo <= v;
-                    if (armed && (v != len_lo)) do_fault_stale;
+                    if (armed && (v != len_lo) && !clean_latched) do_fault_stale;
                 end
                 R_LEN_HI: begin
                     len_hi <= v;
-                    if (armed && (v != len_hi)) do_fault_stale;
+                    if (armed && (v != len_hi) && !clean_latched) do_fault_stale;
                 end
                 R_GEN: begin
                     gen_r <= v;
@@ -458,6 +554,7 @@ module a2fpga_proactive #(
             nl_r <= 32'd0;
             zero_r <= 32'd0;
             hi_r <= 32'd0;
+            total_r <= 32'd0;
             hits_r  <= 32'd0;
             range_r <= 32'd0;
             drops_r <= 32'd0;
@@ -480,6 +577,7 @@ module a2fpga_proactive #(
                 dirty_we_r  <= 1'b1;
                 fifo_head <= fifo_head + 4'd1;
                 moved_r   <= moved_r + 32'd1;
+                total_r   <= total_r + 32'd1;
                 /* A2-1911: the last queued byte of a complete, valid
                  * publication latches the committed digest. */
                 if (valid && (wr_cnt_r == len_lat) &&
@@ -567,6 +665,11 @@ module a2fpga_proactive #(
             R_WRITTEN0: rdata = wr_cnt_r[7:0];
             R_WRITTEN1: rdata = wr_cnt_r[15:8];
             R_LATCH:   rdata = {7'b0, latched_r};
+            R_TOTAL0:  rdata = total_r[7:0];
+            R_TOTAL1:  rdata = total_r[15:8];
+            R_TOTAL2:  rdata = total_r[23:16];
+            R_TOTAL3:  rdata = total_r[31:24];
+            R_CAPS2:   rdata = 8'h01; /* CAP2_CHAIN */
             default: begin
                 if ((reg_idx[6:0] >= R_CRC0) && (reg_idx[6:0] <= R_CRC3)) begin
                     rdata = crc_rd[({1'b0, reg_idx[3:0]} - 4'd12) * 8 +: 8];
