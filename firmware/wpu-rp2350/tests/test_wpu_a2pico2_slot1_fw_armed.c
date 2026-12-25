@@ -1139,7 +1139,7 @@ static void test_delayed_reply_guard_and_read_sm(void)
     CHECK(g_dropped_late == 1u);
     CHECK(g_enbl_cycles == 1u);
     CHECK(g_devsel_rd == 1u);
-    CHECK(g_diag_stage == 0u);
+    CHECK(g_diag_stage == 2u);
     sim_read_run(8u);
     CHECK(sim_drives == 0u);
     CHECK(sim_fifo_count == 0u);
@@ -1174,6 +1174,7 @@ static void test_delayed_reply_guard_and_read_sm(void)
     CHECK(g_dropped_late == 1u);
     CHECK(g_enbl_cycles == 1u);
     CHECK(g_devsel_rd == 1u);
+    CHECK(g_diag_stage == 2u);
 
     /* Reset between snapshot/dequeue and the reply guard (epoch change). */
     harness_arm_core1();
@@ -1186,6 +1187,7 @@ static void test_delayed_reply_guard_and_read_sm(void)
     CHECK(g_dropped_late == 1u);
     CHECK(g_enbl_cycles == 1u);
     CHECK(g_devsel_rd == 1u);
+    CHECK(g_diag_stage == 0u);
     CHECK(g_epoch == 3u);
     CHECK(g_resets == 1u);
     CHECK(g_armed == 1u);

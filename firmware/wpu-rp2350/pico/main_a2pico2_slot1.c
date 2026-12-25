@@ -251,7 +251,7 @@ static void wpu_heartbeat_armed_tick(uint32_t now_ms)
         return;
     g_last_heartbeat_ms = now_ms;
     g_heartbeat_printed = 1;
-    printf("slot1-wpu alive, armed=1 sm_enabled=%u locked=%u stage=%u devsel_rd=%lu devsel_wr=%lu resets=%lu enbl_cycles=%lu last_raw=0x%06lx last_sample=0x%08lx\n",
+    printf("slot1-wpu alive, armed=1 sm_enabled=%u locked=%u stage=%u devsel_rd=%lu devsel_wr=%lu resets=%lu enbl_cycles=%lu dropped_late=%lu last_raw=0x%06lx last_sample=0x%08lx\n",
            (unsigned)g_sm_enabled,
            (unsigned)wpu_bus_safe_locked(&g_safe),
            (unsigned)g_diag_stage,
@@ -259,6 +259,7 @@ static void wpu_heartbeat_armed_tick(uint32_t now_ms)
            (unsigned long)g_devsel_wr,
            (unsigned long)g_resets,
            (unsigned long)g_enbl_cycles,
+           (unsigned long)g_dropped_late,
            (unsigned long)g_last_raw,
            (unsigned long)g_last_sample);
 }
@@ -409,11 +410,17 @@ static void __attribute__((noinline, cold)) wpu_slot1_other_cycle(uint32_t pico,
         wpu_slot1_nondevsel_read();
 }
 
-static void __attribute__((noinline, cold)) wpu_slot1_drop_late(void)
+static void __attribute__((noinline, cold)) wpu_slot1_drop_late(uint32_t epoch)
 {
     g_dropped_late++;
     g_enbl_cycles++;
     g_devsel_rd++;
+    /* A non-reset drop (ENBL still high or a newer address cycle) means
+     * a late reply was caught: promote the LED diagnostic to stage 2
+     * (two blinks).  Reset drops keep the reset handler's stage 0. */
+    if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) == epoch &&
+        g_diag_stage < 2u)
+        g_diag_stage = 2u;
 }
 
 /* Post-reply diagnostic sample and FIFO cursor advance.  Out of line so
@@ -506,7 +513,7 @@ static void __time_critical_func(wpu_slot1_board)(void)
         if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) != epoch ||
             (*sio_gpio_in & (1u << WPU_A2P2_GPIO_ENBL)) != 0u ||
             !WPU_PIO_FSTAT_RXEMPTY(WPU_SM_ADDR)) {
-            wpu_slot1_drop_late();
+            wpu_slot1_drop_late(epoch);
             continue;
         }
 
