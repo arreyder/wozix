@@ -310,7 +310,11 @@ int main(void)
     snprintf(g_bindir, sizeof g_bindir, "%s/bin", root);
     snprintf(repo_dir, sizeof repo_dir, "%s/repo", root);
     snprintf(files_dir, sizeof files_dir, "%s/files", g_repo);
-    snprintf(g_lease, sizeof g_lease, "%s/wpu-stream.lck", root);
+    /* Deliberately >60 chars so the .rlk reclaim suffix cannot be truncated
+     * into a silent software fallback (A2-3824: long CI TMPDIR regression). */
+    snprintf(g_lease, sizeof g_lease,
+             "%s/wpu-stream-lease-long-path-regression-A2-3824-padding.lck",
+             root);
     snprintf(g_db, sizeof g_db, "%s/installed.txt", root);
     if (mkdir(g_repo, 0755) || mkdir(files_dir, 0755) ||
         mkdir(g_bindir, 0755)) {

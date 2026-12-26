@@ -4,6 +4,10 @@
  * SYS_KSTAT op-2 liveness, and the firmware CTRL.RESET semantics. */
 #ifdef WPU_S1_HOST_TEST
 #define _POSIX_C_SOURCE 200809L   /* host build uses host POSIX headers */
+#include <limits.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -310,7 +314,10 @@ static int s1_lease_acquire(int *fd_out)
 {
     int self = s1_self_pid();
 #ifdef WPU_S1_HOST_TEST
-    char rbuf[64];
+    /* Host tests may use a lease path under a deep TMPDIR (CI runs under
+     * build/trunk-ci/tmp.*); the reclaim-lock suffix must never truncate the
+     * path into a silent software fallback. */
+    char rbuf[PATH_MAX];
     const char *rpath = s1_reclaim_path(rbuf, sizeof rbuf);
 #else
     const char *rpath = S1_RECLAIM_PATH;
