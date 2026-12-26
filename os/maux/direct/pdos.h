@@ -110,21 +110,27 @@ extern pd_t pd;
 int pd_cin(void *dst, uint16_t src, uint16_t len);
 int pd_cout(uint16_t dst, const void *src, uint16_t len);
 
-/* A2-2134/A2-2932: mx_cache_get(&pd.fs, z), except for the kernel loader's
- * read: a READ of a loader fd (PD_F_EXEC) whose next destination xbuf + xdone
- * is page-aligned, at the first block of zone z (inblk = pos & 1023 is 0)
- * with at least 1 KB still requested, z not in the cache (a cached zone may
- * be dirty), reads volume blocks z * 2 and z * 2 + 1 straight into xbuf +
- * xdone instead -- no bounce -> cache -> buffer copies, nothing cached -- and
+/* A2-2134/A2-2932/A2-3816: mx_cache_get(&pd.fs, z), except for a direct READ
+ * whose next destination xbuf + xdone is page-aligned (no 16-bit wrap)
+ * within Main RAM and z is not in the cache (a cached zone may be dirty):
+ *  - the kernel loader's read: a loader fd (PD_F_EXEC), at the first block of
+ *    zone z (inblk = pos & 1023 is 0) with at least 1 KB still requested and
+ *    room for 1 KB below $C000 (start $0200-$BC00), reads volume blocks
+ *    z * 2 and z * 2 + 1 straight into xbuf + xdone;
+ *  - an ordinary full 512-byte block read (want = n = 512, inblk 0 or 512)
+ *    with room for 512 B below $C000 (start $0200-$BE00): reads volume block
+ *    z * 2 + inblk / 512 straight into xbuf + xdone.
+ * The bounce -> cache -> buffer copies are gone and nothing is cached. It
  * returns PD_IN_XFER - inblk, so src + inblk is PD_IN_XFER, which pd_cout
- * takes as done. The whole zone lands inside the requested buffer even when
- * EOF transfers less of it; a READ never writes past the bytes it was asked
- * for (the kernel keeps live state in XFER_BUF past a short chunk). NULL on
- * a driver error. The bank stub (b59tb.s) or a test supplies it. */
+ * takes as done. The loader's whole zone lands inside the requested buffer
+ * even when EOF transfers less of it; a READ never writes past the bytes it
+ * was asked for (the kernel keeps live state in XFER_BUF past a short chunk),
+ * so an ordinary read must have n == 512. NULL on a driver error. The bank
+ * stub (b59tb.s) or a test supplies it. */
 /* never a source pdos.c copies from (the bank's entry code), and
  * PD_IN_XFER - 512 is not NULL */
 #define PD_IN_XFER ((const uint8_t *)0x0201)
-const uint8_t *pd_zone_src(uint32_t z, uint16_t inblk);
+const uint8_t *pd_zone_src(uint32_t z, uint16_t inblk, uint16_t want);
 
 void pd_init(mx_read_blk512_fn rfn, mx_write_blk512_fn wfn);
 

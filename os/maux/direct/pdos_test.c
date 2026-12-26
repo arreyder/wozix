@@ -84,27 +84,39 @@ int pd_cout(uint16_t dst, const void *src, uint16_t len)
     return 0;
 }
 
-/* A2-2134/A2-2932: the bank stub's pd_zone_src (b59tb.s), the same rules in
- * C: xfer_blocks counts the blocks read straight into the loader's buffer. */
+/* A2-2134/A2-2932/A2-3816: the bank stub's pd_zone_src (b59tb.s), the same
+ * rules in C: xfer_blocks counts the blocks read straight into the caller's
+ * buffer (two for the loader's 1 KB read, one for an ordinary 512 B block). */
 extern uint16_t xbuf, xreq, xdone;
 extern pd_fd_t *file;
 static unsigned xfer_blocks;
 
-const uint8_t *pd_zone_src(uint32_t z, uint16_t inblk)
+const uint8_t *pd_zone_src(uint32_t z, uint16_t inblk, uint16_t want)
 {
     unsigned i;
+    uint32_t at32 = (uint32_t)xbuf + xdone;
+    uint16_t at = (uint16_t)at32;
+    int page_ok = !(xbuf & 0xFF) && !(xdone & 0xFF) &&
+                  at32 >= 0x0200 && at32 <= 0xBE00;
+    int loader = page_ok && at32 <= 0xBC00 && xreq - xdone >= 1024 && !inblk &&
+                 (file->flags & 0x04) && z < 0x800000ul;
+    int normal = page_ok && want == 512 && (inblk == 0 || inblk == 512) &&
+                 z < 0x800000ul;
 
-    uint16_t at = (uint16_t)(xbuf + xdone);
-
-    if (!(at & 0xFF) && xreq - xdone >= 1024 && !inblk &&
-        file->flags & 0x04 && z < 0x800000ul) {
+    if (loader || normal) {
         for (i = 0; i < MX_CACHE_SLOTS; i++)
             if (pd.fs.cache[i].valid && pd.fs.cache[i].zone == z)
                 break;
         if (i == MX_CACHE_SLOTS) {
-            if (rd(0, z * 2, mainm + at) || rd(0, z * 2 + 1, mainm + at + 512))
-                return NULL;
-            xfer_blocks += 2;
+            if (loader) {
+                if (rd(0, z * 2, mainm + at) || rd(0, z * 2 + 1, mainm + at + 512))
+                    return NULL;
+                xfer_blocks += 2;
+            } else {
+                if (rd(0, z * 2 + (inblk ? 1 : 0), mainm + at))
+                    return NULL;
+                xfer_blocks += 1;
+            }
             return PD_IN_XFER - inblk;
         }
     }
@@ -1162,9 +1174,11 @@ static void check_dirperf(int fill, int name_frag)
           "dirperf block reads %u over budget", (unsigned)block_reads);
 }
 
-/* A2-2134: the loader's reads of uncached blocks go straight into XFER_BUF;
- * cached (here dirty) zones, unaligned or later pieces, other buffers and
- * ordinary fds keep the cache path; the bytes are the file's either way. */
+/* A2-2134/A2-3816: the loader's 1 KB zone reads and an ordinary fd's full
+ * 512-byte block reads of uncached zones go straight into the destination;
+ * cached (here dirty) zones, short/EOF/unaligned requests, unaligned or
+ * out-of-range buffers and 1 KB ordinary requests keep the cache path; the
+ * bytes are the file's either way. */
 static void check_xfer_direct(void)
 {
     static uint8_t pat[5000];
@@ -1197,11 +1211,10 @@ static void check_xfer_direct(void)
         at += n;
         left -= n;
     }
-    /* A2-2932: 512 B is not enough for the direct path (it takes a whole
-     * zone), so each zone is one cache fill and its second block then comes
-     * from the cache */
-    CHECK(xfer_blocks == 0 && pd.fs.cache_misses == cache0 + 5,
-          "xd: 512-byte reads: one cache fill a zone (%u, %u)", xfer_blocks,
+    /* A2-3816: full 512 B blocks go straight in (9 blocks of the 5000 B
+     * file); only the 392 B EOF tail keeps the cache path (one zone fill) */
+    CHECK(xfer_blocks == 9 && pd.fs.cache_misses == cache0 + 1,
+          "xd: 512-byte reads: full blocks direct, tail cached (%u, %u)", xfer_blocks,
           (unsigned)(pd.fs.cache_misses - cache0));
     CHECK(io(0xCA, ref, KB_XFER, 512, &done) == 0x4C, "xd: EOF");
 
@@ -1319,13 +1332,98 @@ static void check_xfer_direct(void)
     }
     CHECK(byref(0xCC, 1, ref) == 0, "xd: close loader fd");
 
-    /* an ordinary fd never goes straight in, even into XFER_BUF */
+    /* A2-3816: an ordinary fd's 1 KB request is not one full 512-byte block,
+     * so it keeps the cache path; its full 512-byte blocks go straight in */
     ref = opn("/etc/xprog", 1);
     evict_zones();
     xfer_blocks = 0;
     CHECK(ref >= 1 && io(0xCA, ref, KB_XFER - 0x400, 1024, &done) == 0 && done == 1024 &&
           !memcmp(mainm + KB_XFER - 0x400, pat, 1024) && !xfer_blocks,
-          "xd: plain fd via the cache");
+          "xd: ordinary 1 KB request via the cache");
+    {
+        uint32_t v = 0;
+
+        evict_zones();
+        CHECK(mark(0xCE, ref, &v) == 0, "xd2: rewind");
+        xfer_blocks = 0;
+        cache0 = (unsigned)pd.fs.cache_misses;
+        CHECK(io(0xCA, ref, KB_XFER, 512, &done) == 0 && done == 512 &&
+              !memcmp(mainm + KB_XFER, pat, 512) && xfer_blocks == 1 &&
+              pd.fs.cache_misses == cache0,
+              "xd2: ordinary block 0 straight in (%u, %u)", xfer_blocks,
+              (unsigned)(pd.fs.cache_misses - cache0));
+        xfer_blocks = 0;
+        cache0 = (unsigned)pd.fs.cache_misses;
+        CHECK(io(0xCA, ref, KB_XFER, 512, &done) == 0 && done == 512 &&
+              !memcmp(mainm + KB_XFER, pat + 512, 512) && xfer_blocks == 1 &&
+              pd.fs.cache_misses == cache0,
+              "xd2: ordinary block 1 straight in (%u, %u)", xfer_blocks,
+              (unsigned)(pd.fs.cache_misses - cache0));
+        /* A2-3816 destination bounds: the last 512 B fit at $BE00; $C000 is
+         * not Main RAM and must stay on the cache path (then E_PARAM), and a
+         * loader 1 KB zone needs room for two blocks ($BC00, not $BD00) */
+        evict_zones();
+        xfer_blocks = 0;
+        CHECK(mark(0xCE, ref, &v) == 0 && io(0xCA, ref, 0xBE00, 512, &done) == 0 &&
+              done == 512 && !memcmp(mainm + 0xBE00, pat, 512) && xfer_blocks == 1,
+              "xd2: ordinary read at $BE00 goes straight in");
+        evict_zones();
+        xfer_blocks = 0;
+        CHECK(mark(0xCE, ref, &v) == 0 && io(0xCA, ref, 0xC000, 512, &done) == 0x53 &&
+              !xfer_blocks, "xd2: ordinary read at $C000 stays on the cache path");
+        {
+            int lref = run("/etc/xprog");
+
+            evict_zones();
+            xfer_blocks = 0;
+            CHECK(lref >= 1 && io(0xCA, lref, 0xBC00, 1024, &done) == 0 &&
+                  done == 1024 && !memcmp(mainm + 0xBC00, pat, 1024) && xfer_blocks == 2,
+                  "xd2: loader 1 KB read at $BC00 goes straight in");
+            evict_zones();
+            xfer_blocks = 0;
+            CHECK(io(0xCA, lref, 0xBD00, 1024, &done) == 0x53 && !xfer_blocks,
+                  "xd2: loader 1 KB read at $BD00 stays on the cache path");
+            CHECK(byref(0xCC, 1, lref) == 0, "xd2: close loader probe fd");
+        }
+        evict_zones();
+        CHECK(mark(0xCE, ref, &v) == 0, "xd2: rewind for tail");
+        /* A short EOF tail (n < 512) keeps the cache path and XFER_BUF tail */
+        v = 4608;
+        xfer_blocks = 0;
+        memset(mainm + KB_XFER, 0xEE, 512);
+        CHECK(mark(0xCE, ref, &v) == 0 && io(0xCA, ref, KB_XFER, 512, &done) == 0 &&
+              done == (uint16_t)(sizeof pat - 4608) &&
+              !memcmp(mainm + KB_XFER, pat + 4608, done) && !xfer_blocks &&
+              mainm[KB_XFER + done] == 0xEE,
+              "xd2: ordinary EOF tail via the cache, tail untouched");
+        /* A cached zone (here dirty, newer than the volume) still comes from
+         * the cache on an ordinary 512-byte block read */
+        {
+            int hit = -1;
+
+            evict_zones();
+            v = 1024;
+            CHECK(mark(0xCE, ref, &v) == 0 && io(0xCA, ref, BUF, 16, &done) == 0,
+                  "xd2: plain read caches zone 1");
+            for (i = 0; i < MX_CACHE_SLOTS; i++)
+                if (pd.fs.cache[i].valid && !memcmp(pd.fs.cache[i].data, pat + 1024, 1024))
+                    hit = (int)i;
+            if (hit >= 0) {
+                pd.fs.cache[hit].data[476] ^= 0xFF;
+                pd.fs.cache[hit].dirty = 1;
+            }
+            v = 1024;
+            xfer_blocks = 0;
+            CHECK(hit >= 0 && mark(0xCE, ref, &v) == 0 &&
+                  io(0xCA, ref, KB_XFER, 512, &done) == 0 && done == 512 &&
+                  mainm[KB_XFER + 476] == (pat[1500] ^ 0xFF) && !xfer_blocks,
+                  "xd2: dirty cached zone via the cache");
+            if (hit >= 0) {
+                pd.fs.cache[hit].data[476] ^= 0xFF;
+                pd.fs.cache[hit].dirty = 0;
+            }
+        }
+    }
     CHECK(byref(0xCC, 1, ref) == 0, "xd: close");
     CHECK(mli_path(0xC1, 1, "/etc/xprog") == 0, "xd: destroy");
 }

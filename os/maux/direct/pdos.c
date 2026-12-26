@@ -1013,9 +1013,9 @@ static uint8_t do_read(void)
             if (mx_zone_at(&pd.fs, &node, file->pos >> 10, &z) != MX_OK)
                 return errmap(MX_EIO);
             if (z) {
-                /* A2-2134: mx_cache_get, or for the kernel loader's read of
-                 * an uncached block straight into its XFER_BUF (pdos.h) */
-                src = pd_zone_src(z, inblk);
+                /* A2-2134/A2-3816: mx_cache_get, or an uncached full-block
+                 * read straight into xbuf + xdone (pdos.h) */
+                src = pd_zone_src(z, inblk, n);
                 if (!src)
                     return errmap(MX_EIO);
                 off = inblk;                    /* src + off, as below */
