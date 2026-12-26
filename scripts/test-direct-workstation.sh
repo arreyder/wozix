@@ -97,6 +97,72 @@ export PYTHONDONTWRITEBYTECODE=1
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1767225600}"
 mkdir -p "$W"
 
+# A2-3819: bounded parallel execution for independent checks inside a stage.
+# Each task inherits this checkout and writes only its own work subdirectory;
+# any failure stops new task claims, drains running tasks, and fails the stage.
+run_task_pool() {
+    local label=$1 width=$2 tasks_file=$3
+    case "$width" in
+        ''|*[!0-9]*|0)
+            echo "test-direct-workstation: invalid task pool width '$width' for $label" >&2
+            exit 2
+            ;;
+    esac
+    local base="$W/pool-$label"
+    rm -rf "$base"
+    mkdir -p "$base"
+    local -a tasks
+    mapfile -t tasks <"$tasks_file"
+    local total=${#tasks[@]}
+    rm -f "$tasks_file"
+    (( total > 0 )) || return 0
+    (( width <= total )) || width=$total
+    printf '0\n' >"$base/next"
+    rm -f "$base/failed"
+    worker() {
+        local idx cmd rc
+        set +e
+        while :; do
+            exec 8>"$base/claim.lock"
+            flock 8
+            if [[ -e "$base/failed" ]]; then
+                flock -u 8; exec 8>&-
+                return 0
+            fi
+            idx=$(cat "$base/next")
+            if (( idx >= total )); then
+                flock -u 8; exec 8>&-
+                return 0
+            fi
+            idx=$((idx + 1))
+            printf '%s\n' "$idx" >"$base/next"
+            flock -u 8; exec 8>&-
+            cmd=${tasks[$((idx - 1))]}
+            echo "== workstation[$label] task $idx/$total =="
+            bash -eo pipefail -c "$cmd" </dev/null 2>&1 | sed -u "s/^/[$label $idx] /"
+            rc=${PIPESTATUS[0]}
+            printf '%s\n' "$rc" >"$base/rc.$idx"
+            if (( rc != 0 )); then
+                echo "test-direct-workstation: $label task $idx FAIL rc=$rc" >&2
+                : >"$base/failed"
+                return 1
+            fi
+        done
+    }
+    local pids=() w pid failed=0
+    for ((w = 1; w <= width; w++)); do
+        worker &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+        wait "$pid" || failed=1
+    done
+    if [[ -e "$base/failed" ]] || (( failed != 0 )); then
+        return 1
+    fi
+    return 0
+}
+
 stage_image() {
     rm -rf "$W"
     mkdir -p "$W"
@@ -215,42 +281,28 @@ stage_sim() {
 }
 
 stage_boot() {
-    timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" \
-        "$W/sp.bin" "$W" "$W/ws.hdv" "$ROOT" --tmpfs
-    # A2-3139: SYS_VROOT mount/umount, real / and /mnt listing, and the
-    # user-bank path copy into Main for the Bank-59 VFS
-    timeout 1000 python3 -I -B scripts/check-mount-vroot-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/mountvroot" "$W/ws.hdv"
-    # A2-1820: directories under the tmpfs /tmp (mkdir, mktemp -d, rmdir)
-    timeout 1000 python3 -I -B scripts/check-tmp-mkdir-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/tmpdir" "$W/ws.hdv"
-    # A2-3678 (PR #66 EVID-01): shipped rmdir/rm + SDK typed deletion on
-    # the direct kernel -- wrong-type survival both ways, missing and
-    # non-empty operands, rmdir -p traversal, controlled concurrent
-    # replacement (dir<->file) with a raw-DESTROY negative control.
-    timeout 1200 python3 -I -B scripts/check-a2-3678-xunlink-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/xunlink" "$W/ws.hdv"
-    # A2-1832 (GitHub #14): sha256sum digests + WOZIX_OFFLOAD_TRACE provenance
-    timeout 1900 python3 -I -B scripts/check-sha256-trace-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/shatrace" "$W/ws.hdv"
-    # A2-1848: msh VAR=val cmd prefixes reach the child, never the shell
-    timeout 1600 python3 -I -B scripts/check-msh-prefix-env-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/pfxenv" "$W/ws.hdv"
-    # A2-3092: the actual shipped sbase /bin/wc, /bin/cut and /bin/paste on
-    # LF/CR/CRLF/mixed/blank/unterminated/>255-512 B/2000-line corpora.
-    timeout 1800 python3 -I -B scripts/check-a2-3092-workstation-text-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/text" "$W/ws.hdv" "$ROOT"
-    # A2-3092 EVID-01: replaced apps/maux binaries vs promoted sbase ports on
-    # the same LF/CR/CRLF matrix; CRLF collapse differences are enumerated.
-    timeout 1200 python3 -I -B scripts/check-a2-3092-native-parity.py \
-        --mode diff "$W/sim" "$W/sp.bin" "$W/parity" "$W/ws.hdv" "$ROOT"
-    # A2-3352: the shipped native-asm /bin/head and /bin/fold on LF, CR, CRLF
-    # and mixed text, raw card bytes (the -n/width matrix, file and pipe).
-    timeout 1800 python3 -I -B scripts/check-a2-3352-head-fold-lf-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/headfold" "$W/ws.hdv" "$ROOT"
-    # A2-3033: shipped 65C02 /bin/{grep,sed,diff,cmp} option/encoding suite
-    timeout 1800 python3 -I -B scripts/check-command-option-grep-sed-diff-cmp-sim.py \
-        "$W/sim" "$W/sp.bin" "$W/grepsed" "$W/ws.hdv" "$ROOT"
+    mkdir -p "$W/boot-main" "$W/mountvroot" "$W/tmpdir" "$W/xunlink" \
+        "$W/shatrace" "$W/pfxenv" "$W/text" "$W/parity" "$W/headfold" \
+        "$W/grepsed" "$W/nl3123" "$W/tc" "$W/cycles"
+    local tasks="$W/.boot-tasks"
+    : >"$tasks"
+    cat >"$tasks" <<EOF
+timeout 2400 python3 -I -B scripts/check-direct-workstation.py "$W/sim" "$W/sp.bin" "$W/boot-main" "$W/ws.hdv" "$ROOT" --tmpfs
+timeout 1000 python3 -I -B scripts/check-mount-vroot-sim.py "$W/sim" "$W/sp.bin" "$W/mountvroot" "$W/ws.hdv"
+timeout 1000 python3 -I -B scripts/check-tmp-mkdir-sim.py "$W/sim" "$W/sp.bin" "$W/tmpdir" "$W/ws.hdv"
+timeout 1200 python3 -I -B scripts/check-a2-3678-xunlink-sim.py "$W/sim" "$W/sp.bin" "$W/xunlink" "$W/ws.hdv"
+timeout 1900 python3 -I -B scripts/check-sha256-trace-sim.py "$W/sim" "$W/sp.bin" "$W/shatrace" "$W/ws.hdv"
+timeout 1600 python3 -I -B scripts/check-msh-prefix-env-sim.py "$W/sim" "$W/sp.bin" "$W/pfxenv" "$W/ws.hdv"
+timeout 1800 python3 -I -B scripts/check-a2-3092-workstation-text-sim.py "$W/sim" "$W/sp.bin" "$W/text" "$W/ws.hdv" "$ROOT"
+timeout 1200 python3 -I -B scripts/check-a2-3092-native-parity.py --mode diff "$W/sim" "$W/sp.bin" "$W/parity" "$W/ws.hdv" "$ROOT"
+timeout 1800 python3 -I -B scripts/check-a2-3352-head-fold-lf-sim.py "$W/sim" "$W/sp.bin" "$W/headfold" "$W/ws.hdv" "$ROOT"
+timeout 1800 python3 -I -B scripts/check-command-option-grep-sed-diff-cmp-sim.py "$W/sim" "$W/sp.bin" "$W/grepsed" "$W/ws.hdv" "$ROOT"
+timeout 3200 python3 -I -B scripts/check-a2-3123-workstation-nl-expand-sim.py "$W/sim" "$W/sp.bin" "$W/nl3123" "$W/ws.hdv" "$ROOT"
+timeout 1800 python3 -I -B scripts/check-a2-3093-workstation-tail-cat-sim.py "$W/sim" "$W/sp.bin" "$W/tc" "$W/ws.hdv" "$ROOT"
+timeout 1800 python3 -I -B scripts/check-a2-3093-native-cycles.py --jobs "${A2_WS_BOOT_JOBS:-3}" "$W/sim" "$W/sp.bin" "$W/cycles" "$W/ws.hdv" "$ROOT"
+timeout 300 python3 -I -B scripts/check-a2-3093-tail-cat-size.py "$W/ws.hdv" "$ROOT"
+EOF
+    run_task_pool boot "${A2_WS_BOOT_JOBS:-3}" "$tasks"
     # A2-3321: verify the patched native release binaries on the card.
     for t in nl expand unexpand; do
         build/tools/a2minix stat "$W/ws.hdv" /bin/$t >/dev/null 2>&1 ||
@@ -258,74 +310,32 @@ stage_boot() {
         build/tools/a2minix cat "$W/ws.hdv" /bin/$t | cmp -s - "$ROOT/third_party/src/maux-patched/build/$t.bin" ||
             { echo "test-direct-workstation: /bin/$t differs from native build"; exit 1; }
     done
-    # A2-3123: actual shipped 65C02 nl/expand/unexpand on LF/CR/CRLF/mixed/
-    # blank/unterminated/>512 B/2000-line corpora, file/stdin/pipe.
-    timeout 3200 python3 -I -B scripts/check-a2-3123-workstation-nl-expand-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/nl3123" "$W/ws.hdv" "$ROOT"
-    # A2-3093: the actual shipped sbase /bin/tail and retained native /bin/cat
-    # on LF/CR/high-bit/CRLF/mixed/blank/unterminated/>255-512 B/2000-line
-    # corpora, file/stdin/pipe, exact raw stdout, exit codes and manifest.
-    timeout 1800 python3 -I -B scripts/check-a2-3093-workstation-tail-cat-sim.py "$W/sim" \
-        "$W/sp.bin" "$W/tc" "$W/ws.hdv" "$ROOT"
-    # A2-3335/A2-3356 PERF-01: same-harness 65C02 cycle comparison of shipped
-    # sbase tail against the replaced native-asm tail (and retained native cat
-    # as a zero-delta control) over >=16 KiB files, stdin and pipes, with
-    # same-card no-op baseline subtraction, exact host-oracle stdout, a +10%
-    # ceiling and a deliberately slowed negative control that must fail.
-    timeout 1800 python3 -I -B scripts/check-a2-3093-native-cycles.py \
-        --jobs "${A2_WS_JOBS:-4}" "$W/sim" "$W/sp.bin" "$W/cycles" \
-        "$W/ws.hdv" "$ROOT"
-    # A2-3335 MAN-01/A2-3356 SIZE-01: old/new tail binary, BSS and heap deltas
-    # plus byte-exact verification of all thirteen /etc/bin-manifest.txt rows
-    # (four promoted sbase + A2-3119/A2-3321 sort/uniq/nl/expand/unexpand +
-    # A2-3474 grep + A2-3617 tsort + A2-3199 echo/printf) on the card; native
-    # cat retained
-    # unchanged at 0 delta.
-    timeout 300 python3 -I -B scripts/check-a2-3093-tail-cat-size.py \
-        "$W/ws.hdv" "$ROOT"
 }
 
 stage_ssc() {
-    python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" \
-        build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
-    # A2-1141: a write must not stop its own 6551 (the A2-1132 --slip SER_TXWAIT wedge)
-    timeout 900 python3 -I -B scripts/check-direct-ssc-tx-enable.py "$W" "$W/ws.hdv" \
-        build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+    local tasks="$W/.ssc-tasks"
+    : >"$tasks"
+    cat >"$tasks" <<EOF
+python3 -I -B scripts/check-direct-ssc-burst.py "$W" "$W/ws.hdv" "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt"
+timeout 900 python3 -I -B scripts/check-direct-ssc-tx-enable.py "$W" "$W/ws.hdv" "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt"
+EOF
+    run_task_pool ssc "${A2_WS_SSC_JOBS:-2}" "$tasks"
 }
 
 stage_ksock() {
-    # A2-982: the kernel's chip sockets against sim.c's W5100 socket model
-    timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
-    # A2-1533: the telnet session on port 23 (PTY pairs, no console collision)
-    timeout 900 python3 -I -B scripts/test-maux-inetd-telnet-sim.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
-    # A2-2215: quiescent idle CPU -- no 60 Hz W5100 poll storm (cycle
-    # occupancy >= 85% idle and SYS_POLL <= 20/s at a clean prompt)
-    timeout 900 python3 -I -B scripts/check-a2-2215-idle-sim.py --sim "$W/sim" \
-        --sp "$W/sp.bin" --image "$W/ws.hdv" \
-        --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" \
-        --out "$W/idle-a2-2215"
-    # A2-2430: the same floor with idle users at their prompts -- 1 telnet
-    # session, then + msh -i on /dev/tty2../dev/tty4 (base: 79% idle, 30 polls/s)
-    for u in 1 2 4; do
-        timeout 900 python3 -I -B scripts/check-a2-2215-idle-sim.py --sim "$W/sim" \
-            --sp "$W/sp.bin" --image "$W/ws.hdv" --users "$u" \
-            --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" \
-            --out "$W/idle-a2-2430-u$u"
-    done
-    # A2-2444: telnet session matrix -- client FIN / server exit + re-arm,
-    # typeahead burst (EAGAIN/short-write), ^C, timeout(1) + cold key after
-    # 30 s quiet, keystroke latency under a console busy loop.  signal
-    # (^C over the telnet PTY) is fixed by A2-2451: no XFAIL.
-    timeout 900 python3 -I -B scripts/check-a2-2444-session-matrix.py --sim "$W/sim" \
-        --sp "$W/sp.bin" --image "$W/ws.hdv" \
-        --out "$W/session-a2-2444" --json "$W/session-a2-2444.json"
-    # A2-3525: the shipped bounded-event relay on the card -- two concurrent
-    # sessions + refused third, max-sessions 1 relisten after close, peer FIN
-    # with queued bytes, child reap (ps), and invalid quotas / wrapped ports.
-    timeout 900 python3 -I -B scripts/check-a2-3525-inetd-event-sim.py \
-        --sim "$W/sim" --sp "$W/sp.bin" --image "$W/ws.hdv" \
-        --root "$ROOT" --out "$W/event-a2-3525" \
-        --json "$W/event-a2-3525.json"
+    local tasks="$W/.ksock-tasks"
+    : >"$tasks"
+    cat >"$tasks" <<EOF
+timeout 900 python3 -I -B scripts/check-direct-ksock.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
+timeout 900 python3 -I -B scripts/test-maux-inetd-telnet-sim.py "$W/sim" "$W/sp.bin" "$W/ws.hdv" "$ROOT"
+timeout 900 python3 -I -B scripts/check-a2-2215-idle-sim.py --sim "$W/sim" --sp "$W/sp.bin" --image "$W/ws.hdv" --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" --out "$W/idle-a2-2215"
+timeout 900 python3 -I -B scripts/check-a2-2215-idle-sim.py --sim "$W/sim" --sp "$W/sp.bin" --image "$W/ws.hdv" --users 1 --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" --out "$W/idle-a2-2430-u1"
+timeout 900 python3 -I -B scripts/check-a2-2215-idle-sim.py --sim "$W/sim" --sp "$W/sp.bin" --image "$W/ws.hdv" --users 2 --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" --out "$W/idle-a2-2430-u2"
+timeout 900 python3 -I -B scripts/check-a2-2215-idle-sim.py --sim "$W/sim" --sp "$W/sp.bin" --image "$W/ws.hdv" --users 4 --listing "$ROOT/build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt" --out "$W/idle-a2-2430-u4"
+timeout 900 python3 -I -B scripts/check-a2-2444-session-matrix.py --sim "$W/sim" --sp "$W/sp.bin" --image "$W/ws.hdv" --out "$W/session-a2-2444" --json "$W/session-a2-2444.json"
+timeout 900 python3 -I -B scripts/check-a2-3525-inetd-event-sim.py --sim "$W/sim" --sp "$W/sp.bin" --image "$W/ws.hdv" --root "$ROOT" --out "$W/event-a2-3525" --json "$W/event-a2-3525.json"
+EOF
+    run_task_pool ksock "${A2_WS_KSOCK_JOBS:-4}" "$tasks"
 }
 
 stage_httpd() {
@@ -396,17 +406,16 @@ stage_cbank() {
 }
 
 stage_poll() {
-    # A2-961: poll() and O_NONBLOCK: pipes, the console, /dev/ttya0, and gateway connections (the
-    # last need Go, for scripts/pollgw)
     echo "== workstation: poll() and O_NONBLOCK =="
-    mkdir -p "$W/poll"
-    timeout 2400 python3 -I -B scripts/check-direct-poll.py "$W/sim" "$W/sp.bin" "$W/poll" "$W/ws.hdv" "$ROOT"
-    # A2-2217: deterministic PTY / SYS_POLL / poll() contract matrix
-    timeout 600 python3 -I -B scripts/check-a2-2217-pty-contract.py "$W/sim" \
-        "$W/sp.bin" "$W/ptycontract" "$W/ws.hdv" "$ROOT"
-    # A2-1619: nice/renice, ps and top NI on the booted card
-    echo "== workstation: nice/renice (A2-1619) =="
-    timeout 1800 python3 -I -B scripts/check-direct-nice-sim.py "$W/sim" "$W/sp.bin" "$W" "$W/ws.hdv"
+    mkdir -p "$W/poll" "$W/ptycontract" "$W/nice"
+    local tasks="$W/.poll-tasks"
+    : >"$tasks"
+    cat >"$tasks" <<EOF
+timeout 2400 python3 -I -B scripts/check-direct-poll.py "$W/sim" "$W/sp.bin" "$W/poll" "$W/ws.hdv" "$ROOT"
+timeout 600 python3 -I -B scripts/check-a2-2217-pty-contract.py "$W/sim" "$W/sp.bin" "$W/ptycontract" "$W/ws.hdv" "$ROOT"
+timeout 1800 python3 -I -B scripts/check-direct-nice-sim.py "$W/sim" "$W/sp.bin" "$W/nice" "$W/ws.hdv"
+EOF
+    run_task_pool poll "${A2_WS_POLL_JOBS:-3}" "$tasks"
 }
 
 stage_banks() {
@@ -466,7 +475,7 @@ if [ "$mode" = parallel ]; then
     # Longest stages first; slot5 is serialized after microdrivers because
     # it consumes the nsc-only.hdv fixture produced there.
     active=0
-    for s in netraw clients httpd boot ssc microdrivers ksock ppp cbank poll banks; do
+    for s in boot ksock httpd microdrivers clients poll ppp cbank banks ssc netraw; do
         while [ "$active" -ge "$jobs" ]; do
             wait -n || true
             active=$((active - 1))

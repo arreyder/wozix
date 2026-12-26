@@ -257,7 +257,8 @@ with open(os.path.join(ROOT, "scripts", "test-direct-workstation.sh"),
 ck("check-a2-2215-idle-sim.py" in dw_src
    and '--out "$W/idle-a2-2215"' in dw_src,
    "direct stage_ksock wires 0-user idle gate")
-ck("for u in 1 2 4" in dw_src and '--users "$u"' in dw_src
+ck(all(f"--users {u}" in dw_src
+       and f'--out "$W/idle-a2-2430-u{u}"' in dw_src for u in (1, 2, 4))
    and "--w5100-type" in gate_src and "a2_typist" in gate_src,
    "direct stage_ksock wires active-telnet idle sessions 1/2/4")
 with open(os.path.join(ROOT, "scripts", "check-direct-workstation.py"),

@@ -730,7 +730,7 @@ job_workstation() {
     echo "== host-scripts: ProDOS-free workstation card (A2-882) =="
     # A2-3084: independent card stages run in parallel workdirs (A2_WS_JOBS,
     # default 4); the runner builds the image and harness once up front.
-    bash scripts/test-direct-workstation.sh --parallel "${A2_WS_JOBS:-4}"
+    bash scripts/test-direct-workstation.sh --parallel "${A2_WS_JOBS:-$POOL}"
     echo "== host-scripts: shipped head/tail/nl/wc option + edge cases (A2-3157) =="
     python3 -I -B scripts/test-a2-3157-cmd-opt.py --card "${A2_WS_WORKDIR:-$root/build/workstation-test}/ws.hdv"
 }
@@ -815,72 +815,107 @@ job_update() {
     python3 -I -B "$REPO_ROOT/tools/test-a2ota.py"
 }
 
+# A2-3819: run the independent command-option suites/drop-ins with a bounded
+# worker pool so the ~19 min serial single-core tail cannot dominate pr-qualify.
+run_cmd_opt_tasks() {
+    local jobs=$1 tasks_file=$2
+    local base="$POOL_DIR/cmdopt.$$"
+    rm -rf "$base"
+    mkdir -p "$base"
+    local -a tasks
+    mapfile -t tasks <"$tasks_file"
+    local total=${#tasks[@]}
+    rm -f "$tasks_file"
+    if (( total == 0 )); then
+        return 0
+    fi
+    local width=$jobs
+    (( width <= total )) || width=$total
+    printf '0\n' >"$base/next"
+    rm -f "$base/failed"
+    worker() {
+        local idx cmd rc
+        set +e
+        while :; do
+            exec 8>"$base/claim.lock"
+            flock 8
+            if [[ -e "$base/failed" ]]; then
+                flock -u 8; exec 8>&-
+                return 0
+            fi
+            idx=$(cat "$base/next")
+            if (( idx >= total )); then
+                flock -u 8; exec 8>&-
+                return 0
+            fi
+            idx=$((idx + 1))
+            printf '%s\n' "$idx" >"$base/next"
+            flock -u 8; exec 8>&-
+            cmd=${tasks[$((idx - 1))]}
+            echo "== host-scripts: command-options task $idx/$total =="
+            bash -eo pipefail -c "$cmd" </dev/null 2>&1 | sed -u "s/^/[cmdopt $idx] /"
+            rc=${PIPESTATUS[0]}
+            printf '%s\n' "$rc" >"$base/rc.$idx"
+            if (( rc != 0 )); then
+                echo "host-scripts: command-options task $idx FAIL rc=$rc: $cmd" >&2
+                : >"$base/failed"
+                return 1
+            fi
+        done
+    }
+    local pids=() w pid failed=0
+    for ((w = 1; w <= width; w++)); do
+        worker &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+        wait "$pid" || failed=1
+    done
+    if [[ -e "$base/failed" ]] || (( failed != 0 )); then
+        return 1
+    fi
+    return 0
+}
+
 job_command_options() {
-    echo "== host-scripts: command option matrix (A2-2092/A2-2407) =="
-    python3 -I -B scripts/test-command-option-matrix-host.py
-    echo "== host-scripts: shipped 65C02 basename/dirname/touch/ln sim suite (A2-3003) =="
-    python3 -I -B scripts/test-a3003-cmd-sim.py
-    echo "== host-scripts: shipped 65C02 sort/uniq/nl/fold sim suite (A2-3050) =="
-    python3 -I -B scripts/test-a2-3050-cmd-sim.py
-    echo "== host-scripts: plain guest mount returns on the shipped card (A2-3306) =="
-    python3 -I -B scripts/test-a3306-mount-list-sim.py
-    echo "== host-scripts: command option differential specs (A2-2315/A2-2407) =="
-    python3 -I -B scripts/test-cmd-options-diff-host.py
-    echo "== host-scripts: shipped 65C02 /bin/{sleep,true,false} options/edges (A2-3156) =="
-    python3 -I -B scripts/test-a3156-cmd-sim.py
-    echo "== host-scripts: shipped 65C02 /bin/{cal,date,time,uptime} options (A2-3130) =="
-    python3 -I -B scripts/test-a3130-cmd-sim.py
-    echo "== host-scripts: shipped 65C02 /bin/{stty,tty,mesg,wall} options (A2-3140) =="
-    python3 -I -B scripts/test-a3140-cmd-sim.py
-    echo "== host-scripts: shipped 65C02 split/csplit/fold option matrix (A2-3204) =="
-    # Full gate runs after the card build: explicit --card makes a missing
-    # card/build output fail closed (rc 2), never a cardless PASS.
-    python3 -I -B scripts/test-a2-3204-cmd-opt.py --card build/disks/maux-direct-workstation.hdv
-    echo "== host-scripts: shipped 65C02 /bin/sum 32-bit blocks (A2-3616) =="
-    python3 -I -B "$REPO_ROOT/scripts/test-a2-3616-sum-block.py" --card build/disks/maux-direct-workstation.hdv
-    echo "== host-scripts: shipped 65C02 mkdir/rmdir/rm/chmod options + state (A2-3020) =="
-    python3 -I -B scripts/test-command-option-mkdir-rmdir-rm-chmod-65c02-host.py
-    echo "== host-scripts: shipped 65C02 chmod/chown/ln/touch command options (A2-3058) =="
-    python3 -I -B scripts/test-a3058-cmd-sim.py
-echo "== host-scripts: shipped dirname/basename/realpath/readlink option sim (A2-3155) =="
+    local default_jobs=$POOL
+    (( default_jobs <= 4 )) || default_jobs=4
+    local jobs=${A2_CMD_OPT_JOBS:-$default_jobs}
+    case "$jobs" in
+        ''|*[!0-9]*|0)
+            echo "test-host-scripts: A2_CMD_OPT_JOBS must be a positive integer (got '$jobs')" >&2
+            return 2
+            ;;
+    esac
+    local tasks="$POOL_DIR/cmd-opt-tasks.$$"
+    cat >"$tasks" <<'CMD_OPT_TASKS'
+python3 -I -B scripts/test-command-option-matrix-host.py
+python3 -I -B scripts/test-a3003-cmd-sim.py
+python3 -I -B scripts/test-a2-3050-cmd-sim.py
+python3 -I -B scripts/test-a3306-mount-list-sim.py
+python3 -I -B scripts/test-cmd-options-diff-host.py
+python3 -I -B scripts/test-a3156-cmd-sim.py
+python3 -I -B scripts/test-a3130-cmd-sim.py
+python3 -I -B scripts/test-a3140-cmd-sim.py
+python3 -I -B scripts/test-a2-3204-cmd-opt.py --card build/disks/maux-direct-workstation.hdv
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3616-sum-block.py" --card build/disks/maux-direct-workstation.hdv
+python3 -I -B scripts/test-command-option-mkdir-rmdir-rm-chmod-65c02-host.py
+python3 -I -B scripts/test-a3058-cmd-sim.py
 python3 -I -B "$REPO_ROOT/scripts/test-a2-3155-cmd-opt.py"
-    echo "== host-scripts: shipped basename/dirname/pwd/id command contracts (A2-3061) =="
-    python3 -I -B scripts/test-a3061-cmd-sim.py
-    echo "== host-scripts: shipped 65C02 comm/join/expand/tr sim suite (A2-3095) =="
-    # Real /bin/{comm,join,expand,tr} binaries from the workstation card under
-    # the deterministic vrEmu6502 $FF00 shim; cardless checkouts run the tracked
-    # structural/wiring stage and report that the binary stage needs the card.
-    python3 -I -B "$REPO_ROOT/scripts/test-a2-3095-cmd-sim.py"
-    echo "== host-scripts: shipped 65C02 cp/mv/rm/mkdir sim suite (A2-3053) =="
-    python3 -I -B scripts/test-a2-cp-mv-rm-mkdir-sim.py
-    echo "== host-scripts: shipped ed/sed/awk/tr option + edge coverage (A2-3189) =="
-    python3 -I -B "$REPO_ROOT/scripts/test-a2-3189-cmd-opt.py"
-    echo "== host-scripts: shipped grep/strings option coverage (A2-3170) =="
-    python3 -I -B "$REPO_ROOT/scripts/test-a2-3170-cmd-opt.py"
-    echo "== host-scripts: shipped head/tail/tee/cat option + edge coverage (A2-3051) =="
-    python3 -I -B "$REPO_ROOT/scripts/test-cmdsim.py"
-    echo "== host-scripts: shipped 65C02 ps/kill/sleep/whoami sim suite (A2-3103) =="
-    # Runs after the workstation card build in --full/CI; explicit --card makes
-    # a missing card or missing worktree build output fail closed (rc 2), never
-    # a cardless PASS.
-    python3 -I -B "$REPO_ROOT/scripts/test-a2-3103-cmd-sim.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
-    echo "== host-scripts: shipped 65C02 whoami/id/uname/hostname option sim suite (A2-3131) =="
-    # Explicit --card fails closed (rc 2) if the card/build outputs are missing.
-    python3 -I -B "$REPO_ROOT/scripts/test-a2-3131-cmd-opt.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
-    # Drop-in host/cmd-opt suites (scripts/host-tests.d/*.py, *.sh), stdin-isolated via mapfile + </dev/null.
-    bash "$REPO_ROOT/scripts/run-host-dropins.sh" "$REPO_ROOT/scripts/host-tests.d" all
-    echo "== host-scripts: shipped 65C02 ln/readlink cmdsim suite (A2-3201) =="
-    if [ -s "$REPO_ROOT/build/disks/maux-direct-workstation.hdv" ]; then
-        python3 -I -B "$REPO_ROOT/scripts/test-cmdsim-ln-readlink.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
-    else
-        echo "host-scripts: ln/readlink cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally)"
-    fi
-    echo "== host-scripts: shipped 65C02 /bin/{seq,tee,xargs} options (A2-3114) =="
-    if [ -s "$REPO_ROOT/build/disks/maux-direct-workstation.hdv" ]; then
-        python3 -I -B "$REPO_ROOT/scripts/test-a3114-cmd-sim.py"
-    else
-        echo "host-scripts: A2-3114 seq/tee/xargs cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally after the card build)"
-    fi
+python3 -I -B scripts/test-a3061-cmd-sim.py
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3095-cmd-sim.py"
+python3 -I -B scripts/test-a2-cp-mv-rm-mkdir-sim.py
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3189-cmd-opt.py"
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3170-cmd-opt.py"
+python3 -I -B "$REPO_ROOT/scripts/test-cmdsim.py"
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3103-cmd-sim.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
+python3 -I -B "$REPO_ROOT/scripts/test-a2-3131-cmd-opt.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"
+bash "$REPO_ROOT/scripts/run-host-dropins.sh" "$REPO_ROOT/scripts/host-tests.d" all
+if [ -s "$REPO_ROOT/build/disks/maux-direct-workstation.hdv" ]; then python3 -I -B "$REPO_ROOT/scripts/test-cmdsim-ln-readlink.py" --card "$REPO_ROOT/build/disks/maux-direct-workstation.hdv"; else echo "host-scripts: ln/readlink cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally)"; fi
+if [ -s "$REPO_ROOT/build/disks/maux-direct-workstation.hdv" ]; then python3 -I -B "$REPO_ROOT/scripts/test-a3114-cmd-sim.py"; else echo "host-scripts: A2-3114 seq/tee/xargs cmdsim suite NOT RUN (no workstation card built; trunk-ci --full runs it unconditionally after the card build)"; fi
+CMD_OPT_TASKS
+    export A2_DROPINS_JOBS="${A2_DROPINS_JOBS:-$jobs}"
+    run_cmd_opt_tasks "$jobs" "$tasks"
 }
 
 job_tnfs() {
