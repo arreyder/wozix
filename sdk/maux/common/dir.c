@@ -20,6 +20,16 @@ static const char *const dev_fixed[7] = {
     "tty", "tty0", "tty1", "tty2", "tty3", "ttya0", "null"
 };
 
+/* The 512-byte block buffer is allocated separately (only SYN_NONE
+ * directories read whole blocks; SYS_DEVLIST writes at most 17 bytes
+ * -- DEVLST is capped at 16 entries in the kernel -- and SYN_ROOT
+ * never touches blk).  Keeping it out of the malloc'd header keeps
+ * opendir("/")//dev//mnt at ~88 bytes so a heap-tight program (cc65
+ * cposix2 after A2-3751) does not fail its first opendir with
+ * ENOMEM where the old 544-byte header allocation did. */
+#define DIR_BLK_SIZE 512
+#define DIR_SYN_BLK_SIZE 32
+
 struct maux_dir {
     int fd;
     unsigned char syn;          /* SYN_NONE or SYN_ROOT/DEV/MNT */
@@ -27,7 +37,7 @@ struct maux_dir {
     unsigned fcount, seen;      /* active entries promised / returned (or devcnt) */
     unsigned char slot;         /* next entry slot in blk (0-based) */
     unsigned index;             /* entries walked, for d_ino */
-    unsigned char blk[512];
+    unsigned char *blk;         /* DIR_BLK_SIZE for SYN_NONE, DIR_SYN_BLK_SIZE for SYN_DEV/MNT, NULL for SYN_ROOT */
     union {
         struct maux_dirent m;
         struct dirent p;
@@ -36,8 +46,16 @@ struct maux_dir {
 
 static int readblk(struct maux_dir *d)
 {
-    int n = read(d->fd, d->blk, sizeof d->blk);
-    if (n == sizeof d->blk)
+    int n;
+    if (!d->blk) {
+        d->blk = malloc(DIR_BLK_SIZE);
+        if (!d->blk) {
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    n = read(d->fd, d->blk, DIR_BLK_SIZE);
+    if (n == DIR_BLK_SIZE)
         return 0;
     if (n >= 0)                 /* directories are whole blocks */
         errno = ENOTDIR;
@@ -97,7 +115,7 @@ static unsigned char classify_syn(const char *path)
     return 0;
 }
 
-static void syn_init(struct maux_dir *d, unsigned char mode)
+static int syn_init(struct maux_dir *d, unsigned char mode)
 {
     void *dp[1];
     unsigned r;
@@ -107,12 +125,20 @@ static void syn_init(struct maux_dir *d, unsigned char mode)
     d->epb = 0;
     d->index = 0;
     d->fcount = 0;
+    d->blk = 0;
     if (mode == SYN_DEV || mode == SYN_MNT) {
+        d->blk = malloc(DIR_SYN_BLK_SIZE);
+        if (!d->blk)
+            return -1;
         dp[0] = d->blk;
         r = maux_syscall_a(SYS_DEVLIST, dp);
-        if (!(r & 0x100))
+        if (!(r & 0x100)) {
             d->fcount = r & 0xFF;
+            if (d->fcount > DIR_SYN_BLK_SIZE)
+                d->fcount = DIR_SYN_BLK_SIZE;   /* kernel caps DEVLST at 16 */
+        }
     }
+    return 0;
 }
 
 MAUX_DIR *maux_opendir(const char *path)
@@ -124,9 +150,14 @@ MAUX_DIR *maux_opendir(const char *path)
         errno = ENOMEM;
         return 0;
     }
+    d->blk = 0;   /* SYN_NONE: readblk() allocates lazily; closedir frees */
     syn = classify_syn(path);
     if (syn) {
-        syn_init(d, syn);
+        if (syn_init(d, syn) < 0) {
+            free(d);
+            errno = ENOMEM;
+            return 0;
+        }
         return d;
     }
     d->syn = SYN_NONE;
@@ -313,6 +344,7 @@ struct maux_dirent *maux_readdir(MAUX_DIR *d)
 int maux_closedir(MAUX_DIR *d)
 {
     int r = d->syn ? 0 : close(d->fd);
+    free(d->blk);
     free(d);
     return r;
 }
