@@ -47,10 +47,64 @@ unsigned char maux_mkpath(unsigned char *dst, const char *name)
     memcpy(dst + 1, name, n);
     return 0;
 }
+/* A2-3765: optional fake PD_GETDENTS ($DC) backend. plus records are
+ * synthesized from gd_table; gd_cursor is the mock's pd-cursor (the
+ * test resets it across rewinddir, whose lseek is host-libc here). */
+static int fake_gd;
+static unsigned gd_cursor;
+struct gd_row {
+    unsigned ino, mode, gid, size, blocks;
+    const char *name;
+};
+static const struct gd_row gd_table[] = {
+    { 42, 0100755, 7, 513, 2, "alpha" },                    /* reg+exec */
+    { 43, 0040755, 0, 0, 1, "dir1" },                       /* dir */
+    { 44, 0010644, 3, 0, 1, "abcdefghijklmnopqrstuvwxyz1234" }, /* fifo, 30 */
+};
+#define GD_NROW ((int)(sizeof(gd_table) / sizeof(gd_table[0])))
+
+static void gd_put16(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static unsigned char fake_getdents(unsigned char *parm)
+{
+    unsigned char *buf;
+    unsigned off = 0;
+    if (!fake_gd)
+        return 0xE2;                /* ERR_NOSYS: legacy fallback */
+    memcpy(&buf, parm + 2, sizeof buf);   /* LP64 host-test bridge */
+    while (gd_cursor < (unsigned)GD_NROW) {
+        const struct gd_row *r = &gd_table[gd_cursor];
+        unsigned nl = (unsigned)strlen(r->name);
+        unsigned char *p = buf + off;
+        gd_put16(p, r->ino);
+        gd_put16(p + 2, r->mode);
+        gd_put16(p + 4, 0);         /* uid */
+        gd_put16(p + 6, r->gid);
+        gd_put16(p + 8, 1);         /* nlink */
+        p[10] = (unsigned char)r->size;
+        p[11] = (unsigned char)(r->size >> 8);
+        p[12] = (unsigned char)(r->size >> 16);
+        p[13] = (unsigned char)(r->size >> 24);
+        gd_put16(p + 14, r->blocks);
+        p[16] = p[17] = p[18] = p[19] = 0;  /* mtime */
+        p[20] = (unsigned char)nl;
+        memcpy(p + 21, r->name, nl);
+        off += 21 + nl;
+        gd_cursor++;
+    }
+    parm[7] = (unsigned char)off;
+    parm[8] = (unsigned char)(off >> 8);
+    return 0;
+}
+
 unsigned char maux_syscall(unsigned char call, void *parm)
 {
-    (void)call;
-    (void)parm;
+    if (call == 0xDC)
+        return fake_getdents((unsigned char *)parm);
     return 0xE2;                /* ERR_NOSYS */
 }
 unsigned maux_syscall_a(unsigned char call, void *parm)
@@ -285,6 +339,54 @@ int main(void)
         put_entry(e, 0, one[0], 0);
         check(e[39] == 0 && (e[0] & 15) == 15 && e[40] == 0,
               "a narrow entry never carries the continuation");
+    }
+
+    /* --- A2-3765: PD_GETDENTS fast path (mock $DC backend) ------------- */
+    {
+        struct dirent *de;
+        DIR *d;
+        struct maux_dirent *me;
+        MAUX_DIR *md;
+
+        fake_gd = 1;
+        gd_cursor = 0;
+        d = opendir(path);
+        check(d != 0, "getdents directory opens");
+        de = d ? readdir(d) : 0;
+        check(de && !strcmp(de->d_name, "alpha") && de->d_ino == 42 &&
+                  de->d_type == DT_REG && de->d_ptype == 0x06 &&
+                  de->d_storage == 2 && de->d_auxtype == 7 &&
+                  de->d_size == 513 && de->d_blocks == 2,
+              "getdents reg record: ino/type/ptype/storage/aux/size/blocks");
+        de = d ? readdir(d) : 0;
+        check(de && !strcmp(de->d_name, "dir1") && de->d_ino == 43 &&
+                  de->d_type == DT_DIR && de->d_ptype == 0x0F &&
+                  de->d_storage == 0x0D && de->d_auxtype == 0,
+              "getdents dir record derives ptype/storage");
+        de = d ? readdir(d) : 0;
+        check(de && strlen(de->d_name) == 30 && de->d_type == DT_FIFO &&
+                  de->d_ptype == 0x04 && de->d_storage == 1 &&
+                  de->d_auxtype == 3,
+              "getdents 30-char fifo record whole");
+        de = d ? readdir(d) : 0;
+        check(de == 0, "getdents EOF after the batch");
+        if (d) {
+            gd_cursor = 0;          /* mock pd-cursor; host lseek is libc */
+            rewinddir(d);
+            de = readdir(d);
+            check(de && !strcmp(de->d_name, "alpha"),
+                  "getdents rewinddir restarts");
+            closedir(d);
+        }
+        gd_cursor = 0;
+        md = maux_opendir(path);
+        me = md ? maux_readdir(md) : 0;
+        check(me && !strcmp(me->d_name, "alpha") && me->d_type == 0x06 &&
+                  me->d_storage == 2 && me->d_aux == 7 && me->d_size == 513,
+              "getdents maux_readdir shares the fast reader");
+        if (md)
+            maux_closedir(md);
+        fake_gd = 0;
     }
 
     unlink(path);

@@ -48,9 +48,13 @@ operations: one dispatch entry costs 2 bytes of kernel table.
 
 `PD_GETDENTS` (`0xDC`, gh#33) is a command of the ProDOS-compatibility
 layer (`os/maux/direct/pdos.h`, served by Bank 59, or by Bank 58 for
-tmpfs), not a syscall: it has no number above and no userland entry point
-yet. A read error returns `E_IO`, never end of directory, and a call that
-fails leaves the descriptor's cursor where it was.
+tmpfs), not a numbered process syscall: userland reaches it as MLI
+`$DC` through `PRC_GETDENTS` (kernel patch 0048), which translates the
+caller's fd to its ProDOS refnum without a mark acquire, and the SDK
+reader (`sdk/maux/common/dir.c`) falls back to legacy directory blocks
+where `$DC` is unwired. A read error returns `E_IO`, never end of
+directory, and a call that fails leaves the descriptor's cursor where
+it was.
 
 ## 2. One definition
 

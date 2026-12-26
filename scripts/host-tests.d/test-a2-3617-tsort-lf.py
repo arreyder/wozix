@@ -41,7 +41,7 @@ CARD_DEFAULT = ROOT / "build" / "disks" / "maux-direct-workstation.hdv"
 HARNESS = ROOT / "os" / "maux" / "direct" / "test" / "cmdsim_a2_3204.c"
 
 OLD_SIZE = 2276
-OLD_SHA = "b155e1f8ed741c9061b7e28cc148ac99518649fe7d44fe60289794979aa7c5ce"
+OLD_SHA = "d545f374f1a3aa52bce9470bac61833e72bf7258b5d71be241be102777b5bbe2"  # A2-3765 re-pin: incumbent reassembles against liba with RD_GD* cells; size unchanged
 NEW_SIZE = 2268
 NEW_SHA = "b1bc45041b86d19347dcf40237497d5c0db09508e3129eda1d45cb2f3df77dd2"
 ARENA_BYTES = 1058

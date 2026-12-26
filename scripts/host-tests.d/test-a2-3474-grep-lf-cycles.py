@@ -26,7 +26,7 @@ Coverage:
     inputs are correctness-gated separately because the incumbent truncates
     a foreign-EOL file into one 255-byte line, so its cycle count is not a
     like-for-like baseline for the same output.
-  * Binary provenance/size gate: incumbent 6216 B sha256 8dd28822...,
+  * Binary provenance/size gate: incumbent 6216 B sha256 13c17c69...,
     patched 6469 B sha256 020578d6..., <= 7.5 KiB (7680 B).
 
 Usage:
@@ -48,7 +48,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 OLD_SIZE, OLD_SHA = (
     6216,
-    "8dd288229b84c6dabac8f8d19955301f0975f325b56fde5a17ffcd8cbea184ac",
+    # A2-3765: re-pinned -- the incumbent reassembles against liba
+    # with the $DC wide-door state (libabss RD_GD* cells), shifting
+    # arena addresses; size and behavior unchanged, candidate pin
+    # above/below unaffected (020578d6... still verifies).
+    "13c17c69abcf04c6a749dcdccf92f359799332ced8f3f49393917df6e53b946b",
 )
 NEW_SIZE, NEW_SHA = (
     6469,

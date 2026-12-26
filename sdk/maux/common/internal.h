@@ -52,6 +52,20 @@ void maux_env_sync_cc65(void);
 #define MLI_FLUSH   0xCD
 #define MLI_SETEOF  0xD0
 #define MLI_GETEOF  0xD1
+/* PD_GETDENTS (0xDC, gh#33/34): direct-boot pdos native directory read,
+ * reached via PRC_GETDENTS (kernel patch 0048) which translates the
+ * caller's fd to its ProDOS refnum. Parm (9 bytes): count=9, fd,
+ * buffer(2), buf_len(2, <=512), flags(1), transferred(2, out).
+ * Flags: PD_GD_NO_TYPE=1 (no inode load), PD_GD_WITH_STAT=2 (plus
+ * records). Errors the SDK reader treats as "fall back to legacy
+ * directory blocks": ERR_NOSYS $E2, ERR_INVAL $E1 (non-OFT_FILE fd),
+ * ERR_P8_UNWIRE $E6 (pre-0048 kernel), $01 (stock ProDOS bad command). */
+#define MLI_GETDENTS   0xDC
+#define PD_GD_NO_TYPE  0x01
+#define PD_GD_WITH_STAT 0x02
+#define GD_ERR_INVAL   0xE1
+#define GD_ERR_UNWIRE  0xE6
+#define GD_ERR_BADCMD  0x01
 
 /* SYS_XUNLINK (37, kernel patch 0047): atomic type-checked
  * DESTROY; parm [mode, pathname_lo, pathname_hi]. 37 is the

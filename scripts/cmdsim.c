@@ -492,6 +492,9 @@ static void do_syscall(void) {
     case 37: /* SYS_XUNLINK: no typed destroy here; NOSYS so SDK
        unlink/rmdir degrade to GFI + DESTROY, as on direct images */
         sys_err(0xE2); return;
+    case 0xDC: /* PD_GETDENTS (A2-3765): no native dirent model here;
+       NOSYS so the SDK dir reader falls back to legacy blocks */
+        sys_err(0xE2); return;
     default:
         fprintf(stderr, "cmdsim: unimplemented syscall Y=%u parm=%04X\n", y, parm);
         sys_err(0x45); return;

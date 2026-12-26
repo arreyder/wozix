@@ -1,8 +1,14 @@
-/* Directory reading for maux programs: OPEN the directory, READ 512-byte
- * blocks, walk the 39-byte entries (ProDOS 8 TRM ch. B.2; maux docs/
- * SYSCALL.md item 7), PLUS synthetic directory support for "/", "/dev",
- * and "/mnt" via SYS_VROOT, SYS_DEVLIST and MLI_ONLINE (matching maux's
- * liba/readsyn.s without polling unmounted 5.25" Disk II drives). */
+/* Directory reading for maux programs: OPEN the directory, then read
+ * native PD_GETDENTS ($DC, gh#33/34) plus-stat records when the kernel
+ * offers them (PRC_GETDENTS translates fd->refnum; the pd cursor is
+ * authoritative, lseek(fd,0) rewinds it). Kernels without $DC (stock
+ * ProDOS, pre-0048, non-file fds) fall back transparently to READing
+ * 512-byte blocks and walking the 39/56-byte entries (ProDOS 8 TRM
+ * ch. B.2; maux docs/SYSCALL.md item 7). PLUS synthetic directory
+ * support for "/", "/dev", and "/mnt" via SYS_VROOT, SYS_DEVLIST and
+ * MLI_ONLINE (matching maux's liba/readsyn.s without polling
+ * unmounted 5.25" Disk II drives). Mixing the two readers on one DIR
+ * is not done: the first GETDENTS batch decides the mode. */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -37,6 +43,9 @@ struct maux_dir {
     unsigned fcount, seen;      /* active entries promised / returned (or devcnt) */
     unsigned char slot;         /* next entry slot in blk (0-based) */
     unsigned index;             /* entries walked, for d_ino */
+    unsigned char gd_mode;      /* 0 undecided, 1 PD_GETDENTS, 2 legacy blocks */
+    unsigned gd_len, gd_off;    /* valid record bytes in blk / next record */
+    unsigned char gd_eof;
     unsigned char *blk;         /* DIR_BLK_SIZE for SYN_NONE, DIR_SYN_BLK_SIZE for SYN_DEV/MNT, NULL for SYN_ROOT */
     union {
         struct maux_dirent m;
@@ -77,6 +86,164 @@ static int start(struct maux_dir *d)
     d->slot = 1;                /* slot 0 is the header */
     d->index = 0;
     return 0;
+}
+
+/* ---- PD_GETDENTS ($DC) fast path -------------------------------------- */
+/* Plus record (21-byte header, pdos.h): u16 ino, u16 mode, u16 uid,
+ * u16 gid, u16 nlink, u32 size, u16 blocks, u32 mtime, u8 namelen, name.
+ * The ProDOS fields the legacy entry carried are re-derived exactly as
+ * pdos.c derives them for make_dirblk (type_of/storage_of): ptype
+ * $0F dir / $06 any exec bit / $04 else; storage $0D dir / 1,2,3 by
+ * size; aux_type is the gid (the a2minix convention). */
+struct gd_fields {
+    unsigned ino, mode, gid, blocks;
+    unsigned long size;
+    char name[31];
+};
+
+/* Keep the directory reader out of LC-segment LTO inlining in
+ * LC-built consumers (lsx): the $DC path + legacy walker are
+ * ~1.5K and LC payload space is the scarce resource. */
+#if defined(__clang__)
+#define GD_NOINLINE __attribute__((noinline))
+#else
+#define GD_NOINLINE
+#endif
+
+static unsigned gd_le16(const unsigned char *p)
+{
+    return p[0] | (p[1] << 8);
+}
+
+static unsigned long gd_le32(const unsigned char *p)
+{
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+/* Fill blk with one GETDENTS batch. 1 = records ready, 0 = EOF
+ * (errno 0), -1 = error (errno set), -2 = kernel has no $DC here,
+ * caller falls back to legacy blocks (only before any record). */
+GD_NOINLINE static unsigned char gd_parm[16];
+
+static int gd_fill(struct maux_dir *d)
+{
+    unsigned char *parm = gd_parm;
+    unsigned char e;
+    unsigned n;
+    if (d->gd_off < d->gd_len)
+        return 1;
+    if (d->gd_eof) {
+        errno = 0;
+        return 0;
+    }
+    if (!d->blk) {
+        d->blk = malloc(DIR_BLK_SIZE);
+        if (!d->blk) {
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    parm[0] = 9;
+    parm[1] = (unsigned char)d->fd;
+#if defined(__LP64__)
+    /* Host-test bridge only: a 64-bit host pointer cannot ride the
+     * guest's 16-bit buffer field; dir_host_test's mock reads the
+     * full pointer back out of parm+2 (parm[7..8] still carry the
+     * transferred count out, bytes 4-5/6 are inside the pointer). */
+    {
+        void *bp = d->blk;
+        memcpy(parm + 2, &bp, sizeof bp);
+    }
+#else
+    parm[2] = (unsigned char)(unsigned)d->blk;
+    parm[3] = (unsigned char)((unsigned)d->blk >> 8);
+    parm[4] = 0;
+    parm[5] = 2;                /* 512 bytes LE */
+    parm[6] = PD_GD_WITH_STAT;
+    parm[7] = 0;
+    parm[8] = 0;
+#endif
+    /* LP64: parm[7..8] are pointer bytes here; the mock writes the
+     * transferred count there on success (read back below). */
+    e = maux_syscall(MLI_GETDENTS, parm);
+    if (e) {
+        if (d->gd_mode == 0 &&
+            (e == MAUX_ERR_NOSYS || e == GD_ERR_INVAL ||
+             e == GD_ERR_UNWIRE || e == GD_ERR_BADCMD))
+            return -2;
+        /* Local map (dir.c deliberately does not link osmaperrno):
+         * pdos E_NOTDIR $EC, E_IO $27, E_PARAM $53. */
+        errno = e == MLI_ERR_NOTDIR ? ENOTDIR :
+                e == 0x53 ? EINVAL : EIO;
+        return -1;
+    }
+    d->gd_mode = 1;
+    n = parm[7] | (parm[8] << 8);
+    d->gd_len = n;
+    d->gd_off = 0;
+    if (!n) {
+        d->gd_eof = 1;
+        errno = 0;
+        return 0;
+    }
+    return 1;
+}
+
+/* Next plus record: 1 got one, 0 EOF, -1 error, -2 legacy fallback. */
+GD_NOINLINE static int gd_item(struct maux_dir *d, struct gd_fields *f)
+{
+    int r = gd_fill(d);
+    const unsigned char *p;
+    unsigned nl;
+    if (r <= 0)
+        return r;
+    p = d->blk + d->gd_off;
+    nl = p[20];
+    if (nl > 30 || d->gd_off + 21 + nl > d->gd_len) {
+        errno = EIO;
+        return -1;
+    }
+    f->ino = gd_le16(p);
+    f->mode = gd_le16(p + 2);
+    f->gid = gd_le16(p + 6);
+    f->size = gd_le32(p + 10);
+    f->blocks = gd_le16(p + 14);
+    memcpy(f->name, p + 21, nl);
+    f->name[nl] = 0;
+    d->gd_off += 21 + nl;
+    ++d->index;
+    return 1;
+}
+
+static unsigned char gd_dtype(unsigned mode)
+{
+    switch (mode & 0170000) {
+    case 0040000:
+        return DT_DIR;
+    case 0020000:
+        return DT_CHR;
+    case 0060000:
+        return DT_BLK;
+    case 0010000:
+        return DT_FIFO;
+    default:
+        return DT_REG;
+    }
+}
+
+static unsigned char gd_ptype(unsigned mode)
+{
+    if ((mode & 0170000) == 0040000)
+        return 0x0F;
+    return (mode & 0111) ? 0x06 : 0x04;
+}
+
+static unsigned char gd_storage(unsigned mode, unsigned long size)
+{
+    if ((mode & 0170000) == 0040000)
+        return 0x0D;
+    return size <= 512 ? 1 : size <= 131072UL ? 2 : 3;
 }
 
 /* Classify path via SYS_VROOT op 5; returns SYN_ROOT/DEV/MNT or 0. */
@@ -125,6 +292,9 @@ static int syn_init(struct maux_dir *d, unsigned char mode)
     d->epb = 0;
     d->index = 0;
     d->fcount = 0;
+    d->gd_mode = 0;
+    d->gd_len = d->gd_off = 0;
+    d->gd_eof = 0;
     d->blk = 0;
     if (mode == SYN_DEV || mode == SYN_MNT) {
         d->blk = malloc(DIR_SYN_BLK_SIZE);
@@ -161,15 +331,31 @@ MAUX_DIR *maux_opendir(const char *path)
         return d;
     }
     d->syn = SYN_NONE;
+    d->gd_mode = 0;
+    d->gd_len = d->gd_off = 0;
+    d->gd_eof = 0;
     if ((d->fd = open(path, O_RDONLY)) < 0) {
         free(d);
         return 0;
     }
-    if (start(d) < 0) {
-        err = errno;
-        maux_closedir(d);
-        errno = err;
-        return 0;
+    /* Probe one GETDENTS batch now so ENOTDIR still fails opendir.
+     * Kernels without $DC fall back to the legacy block reader. */
+    {
+        int r = gd_fill(d);
+        if (r == -2) {
+            d->gd_mode = 2;
+            if (start(d) < 0) {
+                err = errno;
+                maux_closedir(d);
+                errno = err;
+                return 0;
+            }
+        } else if (r < 0) {
+            err = errno;
+            maux_closedir(d);
+            errno = err;
+            return 0;
+        }
     }
     return d;
 }
@@ -329,6 +515,24 @@ struct maux_dirent *maux_readdir(MAUX_DIR *d)
         d->ent.m.d_blocks = 0;
         return &d->ent.m;
     }
+    if (d->gd_mode != 2) {
+        struct gd_fields f;
+        int r = gd_item(d, &f);
+        if (r == 1) {
+            strcpy(d->ent.m.d_name, f.name);
+            d->ent.m.d_type = gd_ptype(f.mode);
+            d->ent.m.d_storage = gd_storage(f.mode, f.size);
+            d->ent.m.d_aux = f.gid;
+            d->ent.m.d_size = f.size;
+            d->ent.m.d_blocks = f.blocks;
+            return &d->ent.m;
+        }
+        if (r != -2)
+            return 0;
+        d->gd_mode = 2;
+        if (start(d) < 0)
+            return 0;
+    }
     e = next(d);
     if (!e)
         return 0;
@@ -371,6 +575,26 @@ struct dirent *readdir(DIR *d)
         d->ent.p.d_auxtype = 0;
         return &d->ent.p;
     }
+    if (d->gd_mode != 2) {
+        struct gd_fields f;
+        int r = gd_item(d, &f);
+        if (r == 1) {
+            strcpy(d->ent.p.d_name, f.name);
+            d->ent.p.d_ino = f.ino;
+            d->ent.p.d_type = gd_dtype(f.mode);
+            d->ent.p.d_ptype = gd_ptype(f.mode);
+            d->ent.p.d_storage = gd_storage(f.mode, f.size);
+            d->ent.p.d_auxtype = f.gid;
+            d->ent.p.d_size = f.size;
+            d->ent.p.d_blocks = f.blocks;
+            return &d->ent.p;
+        }
+        if (r != -2)
+            return 0;
+        d->gd_mode = 2;
+        if (start(d) < 0)
+            return 0;
+    }
     e = next(d);
     if (!e)
         return 0;
@@ -399,5 +623,12 @@ void rewinddir(DIR *d)
         return;
     }
     lseek(d->fd, 0, SEEK_SET);
-    start(d);
+    if (d->gd_mode == 2) {
+        start(d);
+        return;
+    }
+    /* GETDENTS (or undecided): SET_MARK 0 already rewound the pd
+     * cursor; just drop the buffered batch. */
+    d->gd_off = d->gd_len = 0;
+    d->gd_eof = 0;
 }
