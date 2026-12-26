@@ -69,7 +69,7 @@ PINNED = {
     TOOL: (
         # A2-3705: +189 B, libmaux's typed unlink/rmdir (gh#31).
         38845,
-        "50ff51fd30a659ef11834d37b7cc5fe42b6f364c39f8a43ae6a528676524ebb3",
+        "1246aecb0f2e197786a0f8733a5c49b2716ce84f5e65005115369e7a1e3bfda5",
     ),
 }
 
