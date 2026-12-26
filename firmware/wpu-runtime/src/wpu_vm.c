@@ -125,23 +125,16 @@ static int do_host_call(uint32_t hid, wpu_vm_t *vm, uint8_t *mem,
         (v) = vm->stack[--vm->sp];                                             \
     } while (0)
 
-int wpu_vm_exec(const uint8_t *mod, size_t len, uint8_t *mem,
-                size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
-                uint32_t *result_out)
+static int vm_exec_parsed(const uint8_t *mod, wpu_header_t hdr,
+                          const uint8_t *code, uint8_t *mem, size_t mem_cap,
+                          wpu_vm_t *vm, uint32_t in_len, uint32_t fuel_budget,
+                          uint32_t *result_out)
 {
-    wpu_header_t hdr;
-    const uint8_t *code = NULL;
-    if (vm == NULL || mem == NULL)
-        return WPU_ERR_TRAP;
-    int rc = wpu_parse_header(mod, len, &hdr, &code);
-    if (rc != WPU_OK)
-        return rc;
-    if (mem_cap < hdr.mem_ceiling)
-        return WPU_ERR_BOUNDS;
+    int rc;
     memset(vm, 0, sizeof(*vm));
     vm->in_len = in_len;
     vm->pc = hdr.entrypoint;
-    vm->fuel_left = hdr.fuel_budget;
+    vm->fuel_left = fuel_budget;
 
     for (;;) {
         if (vm->pc >= hdr.code_len)
@@ -256,6 +249,42 @@ int wpu_vm_exec(const uint8_t *mod, size_t len, uint8_t *mem,
         }
         vm->pc = next_pc;
     }
+}
+
+int wpu_vm_exec(const uint8_t *mod, size_t len, uint8_t *mem,
+                size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
+                uint32_t *result_out)
+{
+    wpu_header_t hdr;
+    const uint8_t *code = NULL;
+    if (vm == NULL || mem == NULL)
+        return WPU_ERR_TRAP;
+    int rc = wpu_parse_header(mod, len, &hdr, &code);
+    if (rc != WPU_OK)
+        return rc;
+    if (mem_cap < hdr.mem_ceiling)
+        return WPU_ERR_BOUNDS;
+    return vm_exec_parsed(mod, hdr, code, mem, mem_cap, vm, in_len,
+                          hdr.fuel_budget, result_out);
+}
+
+int wpu_vm_exec_fuel(const uint8_t *mod, size_t len, uint8_t *mem,
+                     size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
+                     uint32_t fuel_budget, uint32_t *result_out)
+{
+    wpu_header_t hdr;
+    const uint8_t *code = NULL;
+    if (vm == NULL || mem == NULL)
+        return WPU_ERR_TRAP;
+    if (fuel_budget > WPU_FUEL_MAX)
+        return WPU_ERR_FUEL;
+    int rc = wpu_parse_header(mod, len, &hdr, &code);
+    if (rc != WPU_OK)
+        return rc;
+    if (mem_cap < hdr.mem_ceiling)
+        return WPU_ERR_BOUNDS;
+    return vm_exec_parsed(mod, hdr, code, mem, mem_cap, vm, in_len,
+                          fuel_budget, result_out);
 }
 
 int wpu_vm_run(const uint8_t *mod, size_t len, uint8_t *mem,

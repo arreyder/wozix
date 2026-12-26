@@ -148,6 +148,14 @@ int wpu_vm_exec(const uint8_t *mod, size_t len, uint8_t *mem,
                 size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
                 uint32_t *result_out);
 
+/* Same as wpu_vm_exec(), but uses caller-supplied fuel_budget instead of
+ * the module header's fuel_budget (0..WPU_FUEL_MAX). Used by the streaming
+ * host runtime model to enforce the ABI v1 WPUF perimeter across
+ * EXEC_CHUNK/EXEC_END calls. vm->fuel_left reports the remainder. */
+int wpu_vm_exec_fuel(const uint8_t *mod, size_t len, uint8_t *mem,
+                     size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,
+                     uint32_t fuel_budget, uint32_t *result_out);
+
 /* Verify, then execute. This is the normal entry point. */
 int wpu_vm_run(const uint8_t *mod, size_t len, uint8_t *mem,
                size_t mem_cap, wpu_vm_t *vm, uint32_t in_len,

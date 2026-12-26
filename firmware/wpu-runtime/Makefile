@@ -10,6 +10,12 @@ PACK_SRC := src/wpu_pack.c
 BENCH_SRC := src/wpu_bench.c
 TEST_SRC := test/test_wpu_runtime.c
 WORKLOAD_TEST_SRC := test/test_wpu_workloads.c
+RT_HOST_SRC := src/wpu_rt_host.c
+SUBSTR_NATIVE_SRC := src/wpu_substr_native.c
+SUBSTR_TEST_SRC := test/test_wpu_substr.c
+SUBSTR_BENCH_HOST_SRC := test/bench_substr_host.c
+SUBSTR_HDRS := include/wpu_mod.h include/wpu_rt_host.h \
+	include/wpu_substr_mod.h include/wpu_substr_native.h
 WORKLOAD_SRCS := $(wildcard workloads/*.wpuasm)
 WORKLOAD_IMGS := $(patsubst workloads/%.wpuasm,build/workloads/%.wpu,$(WORKLOAD_SRCS))
 WASM := ../../tools/wpuasm.py
@@ -24,14 +30,15 @@ BRIDGE_TEST_SRC := test/test_wpu_bridge.c
 BRIDGE_HDRS := include/wpu_rp2350_bridge.h include/wpu_mod.h \
 	$(RP2350_DIR)/include/wpu_abi.h $(RP2350_DIR)/include/wpu_bsp.h
 
-.PHONY: all test test-asan clean
+.PHONY: all test test-asan bench-substr clean
 
 all: test
 
-test: build/test_plain build/test_bridge_plain build/test_workloads build/wpu-pack build/wpu-bench $(WORKLOAD_IMGS)
+test: build/test_plain build/test_bridge_plain build/test_workloads build/test_wpu_substr build/bench_substr_host build/wpu-pack build/wpu-bench $(WORKLOAD_IMGS)
 	./build/test_plain
 	./build/test_bridge_plain build/workloads
 	./build/test_workloads build/workloads
+	./build/test_wpu_substr
 	./build/wpu-pack list >/dev/null
 	./build/wpu-pack build sum build/pack-sum.wmod >/dev/null
 	./build/wpu-pack inspect build/pack-sum.wmod >/dev/null
@@ -54,6 +61,26 @@ build/workloads/%.wpu: workloads/%.wpuasm $(WASM)
 build/test_workloads: $(SRC) $(WORKLOAD_TEST_SRC) include/wpu_mod.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(WORKLOAD_TEST_SRC)
+
+# A2-3803 dynamic substring-count demo: module builder/verifier/runtime
+# host model + native-rp2350 benchmark-only reference tests.
+build/test_wpu_substr: $(SRC) $(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) \
+	$(SUBSTR_TEST_SRC) $(SUBSTR_HDRS)
+	mkdir -p build
+	$(CC) $(CFLAGS) -DWPU_RT_BENCH_NATIVE=1 -o $@ $(SRC) \
+		$(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) $(SUBSTR_TEST_SRC)
+
+build/test_wpu_substr_asan: $(SRC) $(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) \
+	$(SUBSTR_TEST_SRC) $(SUBSTR_HDRS)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -DWPU_RT_BENCH_NATIVE=1 -o $@ $(SRC) \
+		$(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) $(SUBSTR_TEST_SRC)
+
+build/bench_substr_host: $(SRC) $(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) \
+	$(SUBSTR_BENCH_HOST_SRC) $(SUBSTR_HDRS)
+	mkdir -p build
+	$(CC) $(CFLAGS) -DWPU_RT_BENCH_NATIVE=1 -o $@ $(SRC) \
+		$(RT_HOST_SRC) $(SUBSTR_NATIVE_SRC) $(SUBSTR_BENCH_HOST_SRC)
 
 # A2-1596/97: reference .wmod packer/inspector and wire/gas bench (host CLI).
 build/wpu-pack: $(PACK_SRC) $(SRC) include/wpu_mod.h include/wpu_refmod.h
@@ -90,11 +117,16 @@ build/test_bridge_asan: $(SRC) $(BRIDGE_SRC) $(BRIDGE_TEST_SRC) $(BRIDGE_HDRS)
 
 # detect_leaks=0: the sandbox ptrace policy can break leak reporting;
 # the runtime itself performs no allocation (see src/).
-test-asan: build/test_asan build/test_bridge_asan build/test_workloads_asan build/wpu-bench-asan $(WORKLOAD_IMGS)
+test-asan: build/test_asan build/test_bridge_asan build/test_workloads_asan \
+	build/test_wpu_substr_asan build/wpu-bench-asan $(WORKLOAD_IMGS)
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan build/workloads
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_workloads_asan build/workloads
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_wpu_substr_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/wpu-bench-asan --smoke build/workloads
+
+bench-substr: build/bench_substr_host
+	python3 -I -B test/bench_substr_3way.py --reps 5
 
 clean:
 	rm -rf build

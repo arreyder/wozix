@@ -196,7 +196,7 @@ capability is listed below. “ABI §” is the section of this document that cl
 | G15 | No deterministic host timeout or cancel/reset-fallback proof for dynamic commands; existing stream client uses modeled poll budget (`max(4 * modeled_polls, 512)`). | A looping/misbehaving module could stall a guest without bounded fallback; stale result could be mistaken for valid. | ABI §3.5: firmware fuel cap + worker quantum; guest finite poll budget; timeout → RESET/release/SW and re-run native from input start. |
 | G16 | No capability/limit validation at execution: bridge checks `hdr.fuel_budget <= b->fuel_cap`, `mem_ceiling <= mem_cap`, input/output ≤ ceiling, but fast plane has no descriptor or equivalent checks. | Guest could attempt oversized module/chunk/fuel on a future firmware with lower limits. | ABI §3.1/§3.3: guest MUST validate module header fields and chunk sizes against discovered limits before load/execute; firmware re-checks and fails closed. |
 | G17 | No crash-recovery test for mid-stream SIGKILL/reset in the runtime scaffold; ownership tests cover legacy stream only. | Leaked module or corrupt partial output across owner death is unproven. | ABI §3.7 + future tests: kill between LOAD chunks, during verify/publish, during EXEC chunk/finalize, during output drain; next lease owner sees clean reset state. |
-| G18 | No first demonstration fixture/module image or benchmark harness for dynamic literal substring count; existing workloads are `sum`/`xor`/`crc32`/adler/RLE. | No measured evidence that dynamic loading beats native 65C02 while remaining safe. | ABI §3.9: exact module/data/benchmark contract and 3-way HOST/EMU/HIL matrix. |
+| G18 | No first demonstration fixture/module image or benchmark harness for dynamic literal substring count; existing workloads are `sum`/`xor`/`crc32`/adler/RLE. | No measured evidence that dynamic loading beats native 65C02 while remaining safe. | ABI §3.9: exact module/data/benchmark contract and 3-way HOST/EMU/HIL matrix. **HOST closure landed in A2-3803 (§3.9.4): module builder/0xA270, host runtime model, 3,499-check test suite, and 3-way HOST/a2emu65 benchmark; device EMU/HIL rows remain follow-up.** |
 | G19 | Legacy `412f79da` has no runtime support; `ID0/ID1/SLOT/CAPS` probe is read-only and `CAPS=0x1F`. | New client must never write on old firmware/stock machines. | ABI §3.1: fail-closed gate on CAPS bit5 before any register write or lease creation. |
 | G20 | Existing documentation/README footprint and test counts drift from current crosscheck (README cites 17 objects/51,036 B; current is 20 objects/56,028 B). | Audit trail ambiguity. | Section 1.1 records exact current measurements; follow-up docs refresh tracked as non-blocking. |
 
@@ -991,6 +991,71 @@ and a `412f79da` / stock control proving fail-closed fallback.
 one-shot/streaming/CANCEL/UNLOAD) and crash-recovery choreography must be
 covered by HOST tests before any EMU/HIL demo; HIL is only accepted with exact
 firmware image hash and owner authorization.
+
+#### 3.9.4 HOST implementation and benchmark evidence (A2-3803)
+
+- **Dynamic module builder:** `firmware/wpu-runtime/include/wpu_substr_mod.h`
+  (`wpu_substr_build`) emits a fresh `wpu_mod_v1` image per literal
+  (`L=1..16`, including embedded literal data) with module id `0xA270`,
+  `mem_ceiling=8192`, `stack_ceiling=16`, `fuel_budget=1,000,000`, and caps
+  `0x21` (`CRC32 | INPUT_LEN`; `OUT_LEN` bit6 clear). Primary `"WPU-RT1"`
+  image: 1,386 B total / 1,322 B code, 2 imports (CRC32, INPUT_LEN), one load
+  chunk, code CRC32 `0x95bb795c`. The bytecode keeps the persistent count,
+  up-to-15-byte partial-match tail, and scan state above the 4096 B stream
+  window at `[4096..8192)`, uses a CRC32 prefilter plus byte-exact comparisons
+  (collision-proof), counts overlapping matches across arbitrary chunk
+  boundaries, and writes the 32-bit LE count to arena `[0..3]`.
+- **VM fuel extension:** `firmware/wpu-runtime/src/wpu_vm.c` adds
+  `wpu_vm_exec_fuel()` (header `include/wpu_mod.h`) so the runtime host model
+  can invoke the interpreter once per chunk while carrying total session fuel
+  exactly as §3.4.2 requires; existing `wpu_vm_exec()`/`wpu_vm_run()`
+  behavior and the frozen `wpu_mod_v1` format/limits are unchanged.
+- **HOST runtime model:** `include/wpu_rt_host.h` + `src/wpu_rt_host.c`
+  implement the ABI v1 register model (INFO selectors 0..13, fail-closed
+  `CAPS=0x1F`/stock probe with zero writes/leases, LOAD/VERIFY, one-shot and
+  streaming BEGIN/CHUNK/END, FIFO, CANCEL, UNLOAD, reset generation, fuel
+  carry, input-window zeroing, and the fixed-output `OUT_LEN` rule).
+- **HOST tests:** `test/test_wpu_substr.c` (Makefile `test` and `test-asan`,
+  also run by `scripts/test-wpuctl-host.sh`) reports `checks=3499 failures=0`
+  including 240 randomized differential cases and ASan/UBSan clean. It covers
+  the builder/verifier, all matrix sizes/chunkings, boundary/edge patterns
+  (`00` dense 64 KiB, `AA` 16 KiB complete + 64 KiB honest fuel failure,
+  `ABAB` overlaps, absent pattern, 16-byte dense), state/error/cancel/FIFO
+  rules, probe gates, INFO readback, one-shot vs stream parity, and
+  bit-identical native-reference comparison.
+- **3-way benchmark:** `test/bench_substr_host.c` + `test/substr_native65.c`
+  (stock LLVM-MOS C, no WPU calls) + `test/bench_substr_3way.py` implement
+  §3.9.2/§3.9.3 on HOST with native-65c02 guest cycles from `a2emu65`. Run:
+  `python3 -I -B firmware/wpu-runtime/test/bench_substr_3way.py --reps 5`.
+  The default matrix executes 16 cells × 3 variants × 5 reps = 240 runs
+  (primary sizes 0/4096/16384/65536 at chunk 512; boundary vectors 64/4096 at
+  chunks 1/7/512/4096; edge patterns at 4096/512), and validates every result
+  and 4-byte output against the host oracle and bit-for-bit across variants.
+  Module load cost (1 chunk, ~25–45 µs HOST) is recorded in `load_ns`
+  separately from exec timing; VM `steps` and `fuel_used` are tracked per run.
+- **Deterministic fuel/steps (all reps identical):** primary `"WPU-RT1"`:
+  N=0 8/8; N=4096 45,336 fuel / 45,154 steps; N=16384 182,568 / 181,762;
+  N=65536 731,496 / 728,194. Boundary N=4096: chunk 1 → 571,038 / 546,435;
+  chunk 7 → 219,430 / 206,959; chunk 512 → 45,336 / 45,154; chunk 4096 →
+  41,766 / 41,766. N=64 fuel at chunks 1/7/512/4096: 9,578 / 4,285 / 808 /
+  808. Edge N=4096/512 fuel: `00` 32,056; `AA` dense 66,969; `ABAB` 42,390;
+  absent `NOTHERE!` 43,332; 16-byte dense 52,208. Honest 64 KiB fuel limit:
+  primary/zero1/absent/L16 complete (`731,496`/`512,776`/`696,372`/`843,008`
+  fuel); dense `AA` exceeds the frozen 1,000,000 fuel cap at 64 KiB, completing
+  prefixes through 61,059 B and returning `WPU_RT_ERR_FUEL (11)` on the next
+  byte, while the 16 KiB dense `AA` case completes with 268,209 fuel / 268,147
+  steps and result 16,383. No ABI cap was raised.
+- **Cross-build and controls:** `src/wpu_substr_native.c` compiles for
+  Cortex-M33 with `arm-none-eabi-gcc 14.2.1 -mcpu=cortex-m33 -mthumb -Os
+  -DWPU_RT_BENCH_NATIVE=1` to 296 B text / 0 B data / 0 B bss. Controls verify
+  stock and legacy `412f79da` (`CAPS=0x1F`) routes return `SW` with zero register
+  writes/leases; the `wozix-no-offload` row reuses the exact native-65c02
+  output/cycles (`result=63`, `out=3f000000`, cycles `546,245` at N=4096/512)
+  matching the oracle.
+- **Scope:** HOST model + `a2emu65` guest row only; no physical card flash,
+  no `/dev/ttyUSB0`, no device firmware change, and no change to the frozen
+  `wpu_mod_v1` format or ABI limits. Remaining device EMU/HIL matrix rows are
+  follow-up as listed in §5.
 
 ---
 
