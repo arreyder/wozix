@@ -15,10 +15,10 @@ once, and the success exit is a tail call (flat stays at 512 free).
  2 files changed, 13 insertions(+), 13 deletions(-)
 
 diff --git a/src/kernel/process.s b/src/kernel/process.s
-index 15ef204..bfc5c1d 100644
+index 4199369..c348ca2 100644
 --- a/src/kernel/process.s
 +++ b/src/kernel/process.s
-@@ -452,6 +452,7 @@ PML_SEOF_PARM
+@@ -459,6 +459,7 @@ PML_SEOF_PARM
  PML_GFI_PARMS
              dfb   10
              da    0
@@ -27,7 +27,7 @@ index 15ef204..bfc5c1d 100644
              dfb   0
              da    0
 diff --git a/src/kernel/procfile4.s b/src/kernel/procfile4.s
-index f3dd677..8b72746 100644
+index bf01171..ce61227 100644
 --- a/src/kernel/procfile4.s
 +++ b/src/kernel/procfile4.s
 @@ -60,7 +60,11 @@ PRC_GFI
@@ -43,46 +43,24 @@ index f3dd677..8b72746 100644
              sta   PML_GFI_PARMS+MLI_PATHLO
              lda   #>PRC_PATHBUF
              sta   PML_GFI_PARMS+MLI_PATHHI
-@@ -69,14 +73,12 @@ PRC_GFI
-             jmp   PRC_FAIL_A
- :gfiok      jsr   PRC_SEL_CRBNK
-             sta   P_BANK
--            lda   #BC_KIND_MAIN
--            sta   K_BC_SRCKIND
+@@ -76,15 +80,10 @@ PRC_GFI
+             sta   PRC_USER_PTR+1
+             lda   #MLI_GFI_RLEN
+             jsr   BC_LENZ
 -            clc
 -            lda   #<PML_GFI_PARMS
 -            adc   #MLI_GFI_ACC
--            sta   K_BC_SRCADDR
+-            tax
 -            lda   #>PML_GFI_PARMS
 -            adc   #0
-+            sta   K_BC_DSTBANK      ;A2-2465: no reload below
-+            stz   K_BC_SRCKIND      ;BC_KIND_MAIN
-+            err   BC_KIND_MAIN
-+            lda   #<PML_GFI_RES     ;A2-2465: a constant, not a
-+            sta   K_BC_SRCADDR      ;run-time sum
 +            lda   #>PML_GFI_RES
-             jsr   BC_SRCHZ
-             lda   #BC_KIND_BANK
-             sta   K_BC_DSTKIND
-@@ -87,8 +89,6 @@ PRC_GFI
-             lda   K_PARMHI
-             adc   #0
-             sta   K_BC_DSTADDR+1
--            lda   P_BANK
--            sta   K_BC_DSTBANK
-             lda   #MLI_GFI_RLEN
-             jsr   BC_LENZ
-             jsr   BankCopy
-@@ -96,8 +96,7 @@ PRC_GFI
-             beq   :copied
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
--:copied     jsr   PRC_RET_OK0
++            ldx   #<PML_GFI_RES
+             jsr   PRC_BC_OUT
+-            jsr   PRC_RET_OK0
 -            rts
-+:copied     jmp   PRC_RET_OK0       ;A2-2465: tail call
++            jmp   PRC_RET_OK0
  
  * See K.PROCESS.TXT: "PRC_PSTAT -- read one process-table slot."
  *
 -- 
 2.53.0
-

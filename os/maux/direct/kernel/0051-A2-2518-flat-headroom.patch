@@ -24,54 +24,44 @@ index 5c0d225..8182b1b 100644
 -            rts
 +:ok         jmp   PRC_RET_OK0
 diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
-index a95f504..98247c4 100644
+index 42a4e31..8ec2efc 100644
 --- a/src/kernel/procfile.s
 +++ b/src/kernel/procfile.s
-@@ -438,8 +438,7 @@ PRC_PB_OUT  jsr   PRC_SEL_CRBNK
-             beq   :copied
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
--:copied     jsr   PRC_RET_OK0
+@@ -431,8 +431,7 @@ PRC_PB_OUT  lda   PRC_PATHBUF     ;length byte, plus itself
+             lda   #>PRC_PATHBUF
+             ldx   #<PRC_PATHBUF
+             jsr   PRC_BC_OUT
+-            jsr   PRC_RET_OK0
 -            rts
-+:copied     jmp   PRC_RET_OK0
++            jmp   PRC_RET_OK0
  
  * -- PRC_ONLINE MOVED to kdevblk.s (the segment) + procdev.s (a
  * -- flat KSEG_CALL trampoline of the same name) + procdevs.s (a
 diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
-index 0dc13d9..aad9493 100644
+index dbba183..cf64bbf 100644
 --- a/src/kernel/procfile3.s
 +++ b/src/kernel/procfile3.s
-@@ -77,8 +77,7 @@ PRC_CLOCK
-             beq   :copied
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
--:copied     jsr   PRC_RET_OK0
+@@ -67,8 +67,7 @@ PRC_CLOCK
+             lda   #>PRC_CLKBUF
+             ldx   #<PRC_CLKBUF
+             jsr   PRC_BC_OUT
+-            jsr   PRC_RET_OK0
 -            rts
-+:copied     jmp   PRC_RET_OK0
++            jmp   PRC_RET_OK0
  
  *---------------------------------------------------------------
  * PRC_TICK -- elapsed time (docs/SHELL-GAPS.md sec 5). IN: a
-@@ -204,8 +203,7 @@ PRC_VCSCAN  lda   #0
-             beq   :vcopied
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
--:vcopied    jsr   PRC_RET_OK0
+@@ -203,8 +202,7 @@ PRC_TICK
+             lda   #>PRC_TICKBUF
+             ldx   #<PRC_TICKBUF
+             jsr   PRC_BC_OUT
+-            jsr   PRC_RET_OK0
 -            rts
-+:vcopied    jmp   PRC_RET_OK0
- 
- PRC_VCSBUF  ds    VC_COUNT
- 
-@@ -234,8 +232,7 @@ PRC_TICK
-             beq   :copied
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
--:copied     jsr   PRC_RET_OK0
--            rts
-+:copied     jmp   PRC_RET_OK0
++            jmp   PRC_RET_OK0
  
  *---------------------------------------------------------------
  * PRC_TICKFTCH -- stage mode + counter into PRC_TICKBUF.
-@@ -562,8 +559,7 @@ PRDOP_RETFD clc
+@@ -531,8 +529,7 @@ PRDOP_RETFD clc
              jsr   PWRPAR_BYTE
              bcc   :wrote
              rts
@@ -81,7 +71,7 @@ index 0dc13d9..aad9493 100644
  
  PRC_CLOSE
              lda   #2
-@@ -582,8 +578,7 @@ PRC_CLOSE
+@@ -551,8 +548,7 @@ PRC_CLOSE
              lda   K_CLSERR             ;OPEN-RW-2: the writer's
              beq   :closed              ;FLUSH or the last CLOSE
              jmp   PRC_FAIL_A           ;failed; the fd is gone
@@ -91,7 +81,7 @@ index 0dc13d9..aad9493 100644
  
  *---------------------------------------------------------------
  * PRC_SETMARK/PRC_GETMARK/PRC_GETEOF/PRC_SETEOF -- the seek
-@@ -639,8 +634,7 @@ PRC_SETMARK
+@@ -608,8 +604,7 @@ PRC_SETMARK
              beq   :isblk
              lda   #ERR_INVAL
              jmp   PRC_FAIL_A
@@ -101,7 +91,7 @@ index 0dc13d9..aad9493 100644
  :isfile     jsr   PRC_OFT_RES      ;OPEN-RW-2: no mark load,
              bcc   :resid           ;the mark is being REPLACED
              rts                    ;(a virtual one won't load)
-@@ -698,8 +692,7 @@ PRC_GETMARK
+@@ -667,8 +662,7 @@ PRC_GETMARK
              beq   :isblk
              lda   #ERR_INVAL
              jmp   PRC_FAIL_A
@@ -111,17 +101,17 @@ index 0dc13d9..aad9493 100644
  :isfile     lda   OFT_PIPE,x       ;OPEN-RW-2: a member that
              and   #OFTF_MG         ;does not hold the live
              beq   :live            ;mark answers from its slot:
-@@ -750,8 +743,7 @@ PRC_GETMARK
-             beq   :copied
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
--:copied     jsr   PRC_RET_OK0
+@@ -706,8 +700,7 @@ PRC_GETMARK
+             lda   #>PML_GMARK_PRM
+             adc   #0
+             jsr   PRC_BC_OUT
+-            jsr   PRC_RET_OK0
 -            rts
-+:copied     jmp   PRC_RET_OK0
++            jmp   PRC_RET_OK0
  
  * -- GET_EOF ($D1) is ALREADY wired -- PRC_LD_FL_IMG
  * -- (procspawn.s) has used PML_GTF_PARMS/PMLI_GTF_CALL
-@@ -792,8 +784,7 @@ PRC_GETEOF
+@@ -748,8 +741,7 @@ PRC_GETEOF
              beq   :isvfs
              lda   #ERR_INVAL
              jmp   PRC_FAIL_A
@@ -131,21 +121,21 @@ index 0dc13d9..aad9493 100644
  :isvfs      ldy   #VH_EOF          ;lab 0018: the EOF cached at
              jsr   VFS_HOOK         ;OPEN, into PML_GTF_PARMS
              bra   :geok
-@@ -834,8 +825,7 @@ PRC_GETEOF
-             beq   :copied
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
--:copied     jsr   PRC_RET_OK0
+@@ -777,8 +769,7 @@ PRC_GETEOF
+             lda   #>PML_GTF_PARMS
+             adc   #0
+             jsr   PRC_BC_OUT
+-            jsr   PRC_RET_OK0
 -            rts
-+:copied     jmp   PRC_RET_OK0
++            jmp   PRC_RET_OK0
  
  PRC_SETEOF
              lda   #5              ;param_count + fd + 3-byte eof
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index e6fda23..95c5abc 100644
+index 69d8fd9..b237732 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
-@@ -326,8 +326,7 @@ PRC_READ
+@@ -336,8 +336,7 @@ PRC_READ
  :ptysr      lda   OFT_PIPE,x
              sta   PTY_PAIR
              jmp   PRC_PTY_RD
@@ -155,7 +145,7 @@ index e6fda23..95c5abc 100644
  :isfile     jmp   PRC_FILE_READ
  :ispipe     lda   OFT_PIPE,x
              sta   P_PIPE
-@@ -547,19 +546,16 @@ PRC_PTY_RD
+@@ -557,19 +556,16 @@ PRC_PTY_RD
              sta   PTY_CAPN
              lda   PTY_M2S,x
              sta   P_PIPE
@@ -194,4 +184,3 @@ index 3f8222b..2ddbd41 100644
  :ptysw      lda   OFT_PIPE,x
 -- 
 2.53.0
-

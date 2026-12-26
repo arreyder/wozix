@@ -23,7 +23,7 @@ SCH_SLEEP transitions. Flat headroom 75 -> 126 B, image
  7 files changed, 80 insertions(+), 87 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 2675abc..3eba4bd 100644
+index 41bfc84..1107e66 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -393,10 +393,7 @@ CSEG_SA_TRAMP                           ;direct: SETATTR is a call
@@ -86,10 +86,10 @@ index 8ec3f1e..f0febe6 100644
              beq   :noparent            ;root tier: none
              jsr   SCH_WAKEUP
 diff --git a/src/kernel/procfile.s b/src/kernel/procfile.s
-index db2de23..a95f504 100644
+index 860f3b1..42a4e31 100644
 --- a/src/kernel/procfile.s
 +++ b/src/kernel/procfile.s
-@@ -89,10 +89,7 @@ PRC_CREAT
+@@ -92,10 +92,7 @@ PRC_CREAT
  * -- program is exactly this call (liba CREAT: CREATE, whose
  * -- $47 is ignored, then OPEN and SET_EOF 0).
              jsr   LZ_INVAL_PB
@@ -101,7 +101,7 @@ index db2de23..a95f504 100644
              jsr   PMLI_CRT_CALL
              jmp   PCASE_CREAT      ;PRODOS-CASE.md: records
                                     ;the typed case, then falls
-@@ -120,10 +117,7 @@ PRC_UNLINK
+@@ -123,10 +120,7 @@ PRC_UNLINK
  * -- so the raw buffer can never match (docs/KGAPS-NOTES.md).
  * -- The PRC_FILE_BUSY call above made the canonical form.
              jsr   LZ_INVAL_CN
@@ -113,7 +113,7 @@ index db2de23..a95f504 100644
              jsr   PML_DSTRY_CLL
              jmp   PRC_RET_MLI_A
  
-@@ -160,10 +154,7 @@ PRC_RENAME
+@@ -163,10 +157,7 @@ PRC_RENAME
              adc   #0
              sta   P_PTR1+1
              jsr   LZ_INVAL
@@ -125,7 +125,7 @@ index db2de23..a95f504 100644
              clc
              lda   #<PRC_PATHBUF
              adc   #PRC_PATH2OFF
-@@ -246,10 +237,7 @@ PRC_SETPFX
+@@ -249,10 +240,7 @@ PRC_SETPFX
  :xl         jsr   VR_XLATE_P
              bcc   :realsp
              rts
@@ -137,7 +137,7 @@ index db2de23..a95f504 100644
  *-- THE CALLER'S PID IS CAPTURED BEFORE THE MLI CALL, not read
  *-- back after it. PMLI_SPFX_CL clears K_NOSWITCH on the way
  *-- out, so a context switch may land between SET_PREFIX
-@@ -349,10 +337,7 @@ PRC_PIN_BOOT
+@@ -352,10 +340,7 @@ PRC_PIN_BOOT
  PRC_CWD_STORE
              lda   #1               ;GET_PREFIX: param_count 1 +
              sta   PRC_PARM         ;  a buffer pointer
@@ -149,7 +149,7 @@ index db2de23..a95f504 100644
              stz   PRC_PATHBUF      ;0 if the MLI writes none
              jsr   PMLI_GPFX_CL
              bne   :nostore
-@@ -427,10 +412,7 @@ PRC_GETPFX
+@@ -430,10 +415,7 @@ PRC_GETPFX
              dey
              bpl   :cpcwd
              bra   :gotpfx
@@ -161,24 +161,7 @@ index db2de23..a95f504 100644
              stz   PRC_PATHBUF     ;0 if MLI writes none
              jsr   PMLI_GPFX_CL
              beq   :gotpfx
-@@ -447,15 +429,7 @@ PRC_PB_OUT  jsr   PRC_SEL_CRBNK
-             lda   #<PRC_PATHBUF
-             sta   K_BC_SRCADDR
-             lda   #>PRC_PATHBUF
--            jsr   BC_SRCHZ
--            lda   #BC_KIND_BANK
--            sta   K_BC_DSTKIND
--            lda   PRC_USER_PTR
--            sta   K_BC_DSTADDR
--            lda   PRC_USER_PTR+1
--            sta   K_BC_DSTADDR+1
--            lda   P_BANK
--            sta   K_BC_DSTBANK
-+            jsr   PRC_BCDST_USER
-             lda   PRC_PATHBUF     ;length byte, plus itself
-             inc
-             jsr   BC_LENZ
-@@ -483,3 +457,31 @@ PRC_PB_OUT  jsr   PRC_SEL_CRBNK
+@@ -468,3 +450,19 @@ PRC_PB_OUT  lda   PRC_PATHBUF     ;length byte, plus itself
  * -- "steady state" -- KSEG_CALL's trampoline comment,
  * -- procdev.s),
  * -- it does not evict it.
@@ -198,74 +181,11 @@ index db2de23..a95f504 100644
 +            lda   #>PRC_PATHBUF
 +            sta   PRC_PARM+MLI_PATHHI
 +            rts
-+
-+PRC_BCDST_USER
-+            jsr   BC_SRCHZ
-+            lda   #BC_KIND_BANK
-+            sta   K_BC_DSTKIND
-+            lda   PRC_USER_PTR
-+            sta   K_BC_DSTADDR
-+            lda   PRC_USER_PTR+1
-+            sta   K_BC_DSTADDR+1
-+            lda   P_BANK
-+            sta   K_BC_DSTBANK
-+            rts
 diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
-index 97972b8..151773c 100644
+index 49cd3bf..914da0d 100644
 --- a/src/kernel/procfile3.s
 +++ b/src/kernel/procfile3.s
-@@ -69,15 +69,7 @@ PRC_CLOCK
-             lda   #<PRC_CLKBUF
-             sta   K_BC_SRCADDR
-             lda   #>PRC_CLKBUF
--            jsr   BC_SRCHZ
--            lda   #BC_KIND_BANK
--            sta   K_BC_DSTKIND
--            lda   PRC_USER_PTR
--            sta   K_BC_DSTADDR
--            lda   PRC_USER_PTR+1
--            sta   K_BC_DSTADDR+1
--            lda   P_BANK
--            sta   K_BC_DSTBANK
-+            jsr   PRC_BCDST_USER
-             lda   #4
-             jsr   BC_LENZ
-             jsr   BankCopy
-@@ -204,15 +196,7 @@ PRC_VCSCAN  lda   #0
-             lda   #<PRC_VCSBUF
-             sta   K_BC_SRCADDR
-             lda   #>PRC_VCSBUF
--            jsr   BC_SRCHZ
--            lda   #BC_KIND_BANK
--            sta   K_BC_DSTKIND
--            lda   PRC_USER_PTR
--            sta   K_BC_DSTADDR
--            lda   PRC_USER_PTR+1
--            sta   K_BC_DSTADDR+1
--            lda   P_BANK
--            sta   K_BC_DSTBANK
-+            jsr   PRC_BCDST_USER
-             lda   #VC_COUNT
-             jsr   BC_LENZ
-             jsr   BankCopy
-@@ -242,15 +226,7 @@ PRC_TICK
-             lda   #<PRC_TICKBUF
-             sta   K_BC_SRCADDR
-             lda   #>PRC_TICKBUF
--            jsr   BC_SRCHZ
--            lda   #BC_KIND_BANK
--            sta   K_BC_DSTKIND
--            lda   PRC_USER_PTR
--            sta   K_BC_DSTADDR
--            lda   PRC_USER_PTR+1
--            sta   K_BC_DSTADDR+1
--            lda   P_BANK
--            sta   K_BC_DSTBANK
-+            jsr   PRC_BCDST_USER
-             lda   #5
-             jsr   BC_LENZ
-             jsr   BankCopy
-@@ -471,10 +447,7 @@ PRC_OPEN
+@@ -416,10 +416,7 @@ PRC_OPEN
              bcc   :bufok
              rts
  :bufok      sta   PRC_IOBUF_ID
@@ -277,7 +197,7 @@ index 97972b8..151773c 100644
              stz   PRC_PARM+MLI_IOBUFLO
              lda   PRC_IOBUF_ID
              jsr   PRC_IBF_HI_A
-@@ -940,10 +913,7 @@ PRC_SETFI
+@@ -859,10 +856,7 @@ PRC_SETFI
  * -- aux_type is the load base a retained bank was tagged with,
  * -- and chtyp keeps the mtime: the tag must go (lazyfree.s).
              jsr   LZ_INVAL_PB
@@ -377,7 +297,7 @@ index 9499264..808bb49 100644
              bne   :pop
  :havein     lda   K_SCHD_RQ
 diff --git a/src/kernel/sched2.s b/src/kernel/sched2.s
-index 4684957..6185371 100644
+index b466a70..b351229 100644
 --- a/src/kernel/sched2.s
 +++ b/src/kernel/sched2.s
 @@ -125,6 +125,8 @@ SCH_SLEEP sta   K_SW_CHAN                      ;ZP -- immune
@@ -391,4 +311,3 @@ index 4684957..6185371 100644
                                                    ;blocked, NOT
 -- 
 2.53.0
-
