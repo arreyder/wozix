@@ -531,8 +531,10 @@ a guest-written volume now accept that one finding.
   P2.3 + P2.4 folds (2,190 B at `8af099c`; the gate floor is 512 B) less
   A2-3473's 8 B force-kill fd close and A2-775's 2 B SCH_TICK fix, plus
   A2-2932's net 5 B loader change.
-  Bank 59's merged `--tmpfs` image ends at `$B64E`, 1634 B below the fixed
-  `$BCB0` page (the plain build ends at `$B5DF`, 1745 B below; A2-3697's
+  Bank 59's merged `--tmpfs` image ends at `$B6DB`, 1493 B below the fixed
+  `$BCB0` page (the plain build ends at `$B66F`, 1601 B below; A2-3816's direct
+  512 B read fastpath adds +138 B loaded image over A2-3697 and moves `pd`'s low
+  byte to `$31` `--tmpfs` / `$C5` plain; A2-3697's
   PD_GETDENTS accounts for +1927 / +1790 B. Before it, both variants include the 64 B / 70 B `SYS_XUNLINK` type check, which moves `pd`'s low byte to `$21` `--tmpfs` / `$3B` plain; A2-3699
   reclaimed 520 B on both variants by compiling the host-only cache
   counters out and specializing the 2-slot LRU (patch 0023), looping

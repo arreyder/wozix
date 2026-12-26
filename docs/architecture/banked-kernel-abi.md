@@ -180,11 +180,15 @@ back to main. The bank saves $00–1F at $BCB0, uses the linker mailbox
 at $BCD0 and a downward software stack gated to 800 B at $BCE0–BFFF
 (top $C000; the fixed page occupies the 224 B below the gate floor). The caller's
 mailbox is main $BF10. Account separately for copy scratch $F7–FC.
-The linked Bank-59 image ends at `$B64E` in the merged `--tmpfs` build
-(1634 B below the fixed page `$BCB0`) and at `$B5DF` in the plain build
-(1745 B below). A2-3697's `PD_GETDENTS` (`0xDC`) accounts for +1927 B /
+The linked Bank-59 image ends at `$B6DB` in the merged `--tmpfs` build
+(1493 B below the fixed page `$BCB0`) and at `$B66F` in the plain build
+(1601 B below). A2-3697's `PD_GETDENTS` (`0xDC`) accounts for +1927 B /
 +1790 B over `$AEC7` / `$AEE1` and moves `pd`'s low byte to `$A4`
-`--tmpfs` / `$35` plain. Of the earlier changes, `SYS_XUNLINK`'s type check in `pdos.c` adds 64 B / 70 B and
+`--tmpfs` / `$35` plain. A2-3816 then extends the `pd_zone_src` direct
+path to ordinary full 512 B block reads (`tb_want`/`tb_mode` storage,
++138 B loaded image), moving `pd`'s low byte to `$31` `--tmpfs` / `$C5`
+plain and saving 18,885 cycles per 512 B block in its guest sim
+measurement. Of the earlier changes, `SYS_XUNLINK`'s type check in `pdos.c` adds 64 B / 70 B and
 moves `pd`'s low byte to `$21` `--tmpfs` / `$3B` plain; before it, A2-3699 reclaimed 520 B on both variants by compiling out
 the host-only cache counters, specializing the 2-slot LRU (patch 0023),
 looping `mnt_attach`'s superblock copy and sharing/looping
