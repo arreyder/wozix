@@ -776,6 +776,63 @@ static void do_syscall(void)
         sys_ok();
         return;
     }
+    case 37: { /* SYS_XUNLINK (A2-3755): typed DESTROY, parm [mode, path] */
+        char name[64];
+        unsigned mode = ram[parm];
+        mli_path(rdw((uint16_t)(parm + 1)), name, sizeof name);
+        int ge = find_name_err(unlink_errs, n_unlink_errs, name);
+        if (ge >= 0) {
+            logline("unlink name=%s result=err=0x%02X", name, ge);
+            sys_err((uint8_t)ge);
+            return;
+        }
+        {
+            char hp[512];
+            if (host_lease_path(name, hp, sizeof hp)) {
+                struct stat st;
+                int isdir = stat(hp, &st) == 0 && S_ISDIR(st.st_mode);
+                if (mode == 1 && isdir) {
+                    logline("unlink name=%s result=err=0xED", name);
+                    sys_err(0xED);
+                    return;
+                }
+                if (mode == 2 && !isdir && stat(hp, &st) == 0) {
+                    logline("unlink name=%s result=err=0xEC", name);
+                    sys_err(0xEC);
+                    return;
+                }
+                if (unlink(hp) == 0) {
+                    logline("unlink name=%s result=ok", name);
+                    sys_ok();
+                } else {
+                    uint8_t e = host_errno_code(errno);
+                    logline("unlink name=%s result=err=0x%02X", name, e);
+                    sys_err(e);
+                }
+                return;
+            }
+        }
+        int idx = find_file(name);
+        if (idx < 0) {
+            logline("unlink name=%s result=err=0x44", name);
+            sys_err(0x44);
+            return;
+        }
+        if (mode == 1 && files[idx].is_dir) {
+            logline("unlink name=%s result=err=0xED", name);
+            sys_err(0xED);
+            return;
+        }
+        if (mode == 2 && !files[idx].is_dir) {
+            logline("unlink name=%s result=err=0xEC", name);
+            sys_err(0xEC);
+            return;
+        }
+        files[idx].present = 0;
+        logline("unlink name=%s result=ok", name);
+        sys_ok();
+        return;
+    }
     case 0xC1: { /* SYS_UNLINK: DESTROY (path ptr at parm+1) */
         char name[64];
         mli_path(rdw((uint16_t)(parm + 1)), name, sizeof name);
