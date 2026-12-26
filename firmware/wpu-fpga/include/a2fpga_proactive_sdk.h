@@ -120,6 +120,19 @@ int a2fpga_proactive_arm_continue(a2f_pro_sdk_t *s, uint16_t base,
 int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
                            uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS]);
 
+/* A2-3786 production wc -l + CRC-32 retrieval.  Reads CRC0..3, NL0..3
+ * (raw $0A line count) and TOTAL0..3 in one guarded sequence: the
+ * STATUS + GEN_LAT/ID_LAT/FIFO/HITS/BANK/WRITTEN/LATCH/EPOCH burst and
+ * MOVED0..3 are checked before and after the readback, and any
+ * interleaved write, re-arm, identity/generation change, bank switch,
+ * overflow or fault clears every output and returns INVALID.  `dirty`
+ * is optional (NULL skips the dirty bitmap burst); `crc`, `lines` and
+ * `total` are required and are zeroed on every failure.  On success
+ * s->total is updated to the verified chain byte count. */
+int a2fpga_proactive_query_wc_crc(a2f_pro_sdk_t *s, uint32_t *crc,
+                                  uint32_t *lines, uint32_t *total,
+                                  uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS]);
+
 /* A2-3689: read the card's 32-bit cumulative byte count (TOTAL0..3)
  * across the current chain.  Returns A2F_PRO_SDK_ABSENT without a card. */
 int a2f_pro_sdk_total(a2f_pro_sdk_t *s, uint32_t *total);
@@ -177,6 +190,12 @@ int a2fpga_proactive_snapshot(a2f_pro_sdk_t *s, const uint8_t *buf,
 uint32_t a2f_pro_sdk_sw_crc32(const uint8_t *buf, uint16_t len);
 uint32_t a2f_pro_sdk_sw_crc32_seed(const uint8_t *buf, uint16_t len,
                                    uint32_t seed);
+/* A2-3786 streaming software primitives used by the fail-closed FS
+ * fallback: `state` is the pre-final-xor running value (start 0xFFFFFFFF);
+ * sw_wc_l counts raw $0A bytes. */
+uint32_t a2f_pro_sdk_sw_crc32_update(uint32_t state, const uint8_t *buf,
+                                     uint16_t len);
+uint32_t a2f_pro_sdk_sw_wc_l(const uint8_t *buf, uint16_t len);
 void a2f_pro_sdk_sw_dirty(uint16_t len,
                           uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS]);
 

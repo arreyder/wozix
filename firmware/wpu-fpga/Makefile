@@ -93,6 +93,11 @@ PRO_SDK_TEST := test/test_a2fpga_proactive_sdk.c
 PRO_FS_SRC   := src/a2fpga_proactive_fs.c
 PRO_FS_HDR   := include/a2fpga_proactive_fs.h
 PRO_FS_TEST  := test/test_a2fpga_proactive_fs.c
+# A2-3786 production wc -l + CRC-32 FS snoop tests + EMU workload
+PRO_WC_TEST   := test/test_a2fpga_proactive_wc_crc.c
+PRO_WC_GUEST  := test/wc_crc_guest.c
+PRO_WC_EMU    := test/test_wc_crc_emu.c
+PRO_WC_REPORT := test/wc_crc_report.py
 PRO_TRACE_TEST := test/test_proactive_trace_parity.c
 PRO_RTL   := rtl/a2fpga_proactive.v
 PRO_TB    := rtl/tb_a2fpga_proactive.v
@@ -131,7 +136,7 @@ RTL_GEN    := test/gen_rtl_vectors.c
 MOS_MAUX   := ../../sdk/maux/bin/mos-maux-clang
 A2EMU65    ?= $(shell command -v a2emu65 2>/dev/null)
 
-.PHONY: all test test-asan bench rtl-check tap-gate flight-recorder-gate flight-recorder-synth flight-recorder-pnr synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check chained-workload-check
+.PHONY: all test test-asan bench rtl-check tap-gate flight-recorder-gate flight-recorder-synth flight-recorder-pnr synth-gate par-gate parity-gate synth-gowin coproc-check coproc-pnr gh18-closeout fullcard-timing clean multired-check chain-check chained-workload-check wc-crc-check
 
 all: test
 
@@ -146,7 +151,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_proactive_trace_parity build/test_a2fpga_coproc_window \
       build/test_proactive_multired build/test_proactive_chain \
       build/test_chained_workload build/bench_chained_cpu \
-      build/test_proactive_fs
+      build/test_proactive_fs build/test_proactive_wc_crc
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -173,6 +178,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_chained_workload
 	./build/bench_chained_cpu
 	./build/test_proactive_fs
+	./build/test_proactive_wc_crc
 	python3 -I -B test/bench_zero_copy_cycles.py
 	python3 -I -B test/bench_zero_copy_cycles.py --negative-control
 	sh test/check_gh18.sh
@@ -197,7 +203,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_proactive_asan build/test_proactive_seq_asan \
            build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan \
            build/test_a2fpga_coproc_window_asan build/test_proactive_chain_asan \
-           build/test_chained_workload_asan build/test_proactive_fs_asan
+           build/test_chained_workload_asan build/test_proactive_fs_asan \
+           build/test_proactive_wc_crc_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -222,6 +229,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_chain_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_chained_workload_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_fs_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_wc_crc_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # A2-1891 positive-path parity gate: the committed a2tapctl CLI against
@@ -453,7 +461,8 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	  $(MOS_MAUX) -Oz -Iinclude -c $(TAPCTL_SRC) -o build/rtl-vectors/a2tapctl_65c02.o && \
 	  $(MOS_MAUX) -Oz -DA2TAPCTL_TARGET -Iinclude -c $(TAPCTL_SRC) -o build/rtl-vectors/a2tapctl_target_65c02.o && \
 	  $(MOS_MAUX) -Oz -Iinclude -c $(PRO_SDK_SRC) -o build/rtl-vectors/a2fpga_proactive_sdk_65c02.o && \
-	  echo "rtl-check: SDK + tap guest/MMIO + a2tapctl + proactive SDK 65C02 compile OK"; \
+	  $(MOS_MAUX) -Oz -Iinclude -c $(PRO_FS_SRC) -o build/rtl-vectors/a2fpga_proactive_fs_65c02.o && \
+	  echo "rtl-check: SDK + tap guest/MMIO + a2tapctl + proactive SDK/FS 65C02 compile OK"; \
 	else \
 	  echo "rtl-check: 65C02 toolchain not present -- SDK portability compile skipped"; \
 	fi
@@ -461,6 +470,7 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	   [ -f $(PRO_LLVM)/mos-platform/common/lib/libinit-stack.a ]; then \
 	  $(MAKE) --no-print-directory sdk-emu; \
 	  $(MAKE) --no-print-directory fs-snoop-check; \
+	  $(MAKE) --no-print-directory wc-crc-check; \
 	else \
 	  echo "rtl-check: 65C02 toolchain not present -- SDK guest-image execution SKIPPED"; \
 	fi
@@ -692,6 +702,52 @@ fs-snoop-check: build/test_proactive_fs \
 	    build/proactive-chain-guest-direct.bin --load 0x1000 \
 	    --window-base 0x4000 --window-len 0x400
 
+# A2-3786 production guest image + EMU runner + wc/crc check/bench.
+build/wc_crc_guest.o: $(PRO_WC_GUEST) $(PRO_FS_HDR) $(PRO_SDK_HDR) $(PRO_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) \
+	    -Iinclude -c -o $@ $(PRO_WC_GUEST)
+
+build/proactive_fs_direct.o: $(PRO_FS_SRC) $(PRO_FS_HDR) $(PRO_SDK_HDR) $(PRO_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) \
+	    -DA2FPGA_SDK_DIRECT_MMIO -Iinclude -c -o $@ $(PRO_FS_SRC)
+
+build/wc-crc-guest.bin: build/wc_crc_guest.o build/proactive_fs_direct.o \
+                        build/proactive_chain_sdk_direct.o \
+                        build/proactive_sdk_start.o build/proactive_sdk_rt.o
+	$(PRO_LLD) $(PRO_GC_LDFLAGS) --image-base=0 -Ttext=0x1000 \
+	    --defsym=__stack=0x3FEF $(PRO_RC_DEFS) \
+	    -o build/wc-crc-guest.elf build/proactive_sdk_start.o \
+	    build/wc_crc_guest.o build/proactive_fs_direct.o \
+	    build/proactive_chain_sdk_direct.o build/proactive_sdk_rt.o \
+	    $(PRO_RT_LIBS)
+	python3 test/extract_flat_elf.py build/wc-crc-guest.elf \
+	    --vaddr 0x1000 --out $@
+
+build/test_wc_crc_emu: $(PRO_WC_EMU) $(PRO_CASES) $(RDC_CASES) \
+                       $(HARNESS_HDR) $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) \
+                       $(PRO_HDR) $(RDC_HDR) $(CARD_HDR) build/vrEmu6502.o
+	mkdir -p build
+	$(CC) $(CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) -o $@ \
+	    $(PRO_WC_EMU) $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) build/vrEmu6502.o
+
+wc-crc-check: build/test_proactive_wc_crc build/wc-crc-guest.bin \
+              build/test_wc_crc_emu
+	./build/test_proactive_wc_crc
+	python3 test/check_gh19_layout.py build/wc-crc-guest.elf \
+	    build/wc-crc-guest.bin --load 0x1000 \
+	    --window-base 0x4000 --window-len 0x400
+	./build/test_wc_crc_emu build/wc-crc-guest.bin hw 2 37
+	./build/test_wc_crc_emu build/wc-crc-guest.bin sw 2 37
+	./build/test_wc_crc_emu build/wc-crc-guest.bin absent 2 37
+	./build/test_wc_crc_emu build/wc-crc-guest.bin irq 2 37
+	./build/test_wc_crc_emu build/wc-crc-guest.bin irq-bad 1 0
+	./build/test_wc_crc_emu build/wc-crc-guest.bin hw 32 63
+	./build/test_wc_crc_emu build/wc-crc-guest.bin native 2 37
+	python3 -I -B $(PRO_WC_REPORT) --emu ./build/test_wc_crc_emu \
+	    --image build/wc-crc-guest.bin
+
 # A2-1897: GH19 Phase-6 closeout chain -- HOST SDK parity, EMU guest
 # trace parity, RTL held-out tb, Fmax/fit gates, size/stack gates and the
 # three-way digest (see test/run_gh19_closeout.sh).  Deterministic: two
@@ -867,6 +923,20 @@ build/test_proactive_fs_asan: $(PRO_FS_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) \
                                $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_FS_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC)
+
+# A2-3786 production wc -l + CRC-32 host suite (guarded readback,
+# ownership/generation/bank coherence, IRQ guard, SW fallback).
+build/test_proactive_wc_crc: $(PRO_WC_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) \
+                              $(PRO_SRC) $(PRO_FS_HDR) $(PRO_SDK_HDR) \
+                              $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_WC_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC)
+
+build/test_proactive_wc_crc_asan: $(PRO_WC_TEST) $(PRO_FS_SRC) \
+                                  $(PRO_SDK_SRC) $(PRO_SRC) $(PRO_FS_HDR) \
+                                  $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_WC_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC)
 
 # A2-1889: HOST parity of the SDK decode path against the held-out tape.
 build/proactive-vectors/heldout/exp_crc.hex: build/gen_proactive_vectors

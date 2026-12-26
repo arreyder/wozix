@@ -134,7 +134,8 @@ advertised by `CAPS2.CHAIN` (`$61`, bit 0, `A2F_PRO_CAP2_CHAIN`):
   = 45,056–57,344), 16 KiB = 890 accesses = 16,020 cycles (native
   861,798; FIFO 180,224–229,376).  The A2-3593 single-window ratchet
   (1,422 cycles) is unchanged and new chain ratchets guard the derived
-  continuation cost; `--negative-control` rejects 8 mutated inputs.
+  continuation cost; `--negative-control` rejects mutated inputs (8 original A2-3689 cases
+  plus 3 A2-3786 production wc-crc guard/finish mutations).
 - **Gates:** `build/test_proactive_chain` (C model, independent CRC and
   reducer oracle over 4 KiB / 16 KiB same-buffer streams, different
   buffers/tail, and all fail-closed negatives), `make chain-check`
@@ -199,6 +200,73 @@ advertised by `CAPS2.CHAIN` (`$61`, bit 0, `A2F_PRO_CAP2_CHAIN`):
   from the pinned bank (pinned in C and RTL tests).  Multi-bank Wozix use
   therefore needs a hardware bank tap or an OS/kernel hook that signals
   every `RAMRD`/`RAMWRT`/BANKSEL change before enabling passive snooping.
+
+## Production FS-buffer `wc -l` + `CRC-32` passive snoop (A2-3771/A2-3786)
+
+The sequential FS read-buffer snoop session (`include/a2fpga_proactive_fs.h`)
+turns the A2-3689 chained passive engine into production `wc -l` + `CRC-32`
+computation while the existing 512 B FS buffer writes occur:
+
+- **Ownership + generation:** every session names a non-zero 16-bit owner
+  token and non-zero generation byte; `IDTAG` is derived from both and
+  latched by the card. `continue`/`finish` from another owner/generation
+  abort (`DISARM`) the card fail-closed; a reused owner with a new
+  generation cannot inherit or finish the old session. The session's
+  `A2F_PRO_FS_ERR_OWNER`/`ERR_GEN` outputs are zeroed and sticky-failed.
+- **Bank identity + coherence:** the session pins an explicit non-`UNKNOWN`
+  `A2F_PRO_BANK_*` value and programs it before ARM; a signalled bank change
+  during the session (`a2f_pro_fs_snoop_bank_hook()` or any SDK bank write)
+  invalidates (`ERR_BANK`) and disarms. An unsignalled softswitch bank change
+  remains the documented Trusted hardware boundary (the engine sees only
+  16-bit addresses; the kernel must wire/signal every `RAMRD`/`RAMWRT`/
+  `BANKSEL` change).
+- **Coherence + invalidation:** the hardware `SEQ` contract rejects holes,
+  reorders, duplicates, post-commit overwrites, incomplete windows and FIFO
+  overflow. `a2fpga_proactive_query_wc_crc()` reads CRC32, raw `$0A` count
+  (`NL0..3`, `wc -l`), cumulative `TOTAL0..3` and optional dirty bytes under
+  a before/after guard snapshot of `STATUS` plus the contiguous
+  `GEN_LAT..EPOCH` descriptor burst and `MOVED0..3`. Any interleaved store,
+  re-arm (`EPOCH`), generation/IDTAG change, bank switch, overflow or fault
+  zeroes every output and returns `A2F_PRO_SDK_INVALID`. Production finish
+  charges 59 portable side-port accesses (61 with the 512 B dirty byte)
+  including page select and `DISARM`; the host suite asserts both counts.
+- **IRQ safety:** `a2f_pro_fs_snoop_set_irq_guard()` installs optional
+  `lock`/`unlock` callbacks bracketing every card-register sequence (never
+  the FS buffer fills). The bare-65C02 production guest uses `SEI`/`CLI`
+  around those sequences; the EMU runner injects a real 65C02 IRQ during a
+  fill. A benign ISR scratch store outside the armed window preserves the
+  exact hardware result; an ISR in-window store triggers the sticky `SEQ`/
+  `OVER` fault and `finish_wc_crc()` returns `ERR_FALLBACK` with a zeroed
+  result (no stale digest). The host suite also injects window, bank,
+  generation and re-arm mutations during the multi-byte retrieval burst.
+- **Fail-closed SW fallback:** `a2f_pro_fs_snoop_begin_ex(..., allow_sw=1)`
+  enters `sw_mode` when the card is absent, `WOZIX_NO_OFFLOAD=1` /
+  `WOZIX_OFFLOAD=0` hides it, or the initial ARM is refused. Every window is
+  streamed through `a2f_pro_fs_snoop_observe()` (a no-op on the hardware
+  path); `finish_wc_crc()` returns the identical CRC32/raw-`$0A` count with
+  `via_hw=0` and a conservative final-window dirty bitmap. Any mid-chain
+  hardware fault returns `A2F_PRO_FS_ERR_FALLBACK` with zeroed output so the
+  caller reruns the same source in the software path.
+- **Gates:** `make test` runs `build/test_proactive_wc_crc` (host oracle,
+  ownership/generation/bank/invalidation/IRQ/SW-fallback cases) and
+  `make rtl-check` runs `make wc-crc-check` (production guest layout gate,
+  EMU `hw`/`sw`/`absent`/`irq`/`irq-bad` modes, native baseline and
+  `test/wc_crc_report.py`). The guest image links at `$1000` with
+  `__stack=0x3FEF` and `--gc-sections` to stay under the GH19 layout gate.
+- **Measured EMU net CPU savings (including setup/retrieval):** matched
+  same-fill workloads (512 B refills; independent host streaming oracle):
+  `4 KiB` native table CRC+NL compute `262,484` cycles vs passive spend
+  `38,490` CPU / `42,586` incl. engine ticks -> net **223,994** CPU
+  (`219,898` wall-conservative) cycles eliminated; `16 KiB` `1,049,684` vs
+  `94,914`/`111,298` -> net **954,770** (`938,386`) cycles; `64 KiB`
+  `4,198,489` vs `320,610`/`386,146` -> net **3,877,879** (`3,812,343`)
+  cycles; odd `16,447 B` tail -> net **956,800** (`940,353`) cycles.
+  End-to-end totals with the C guest fill (slower codegen than the hand
+  baseline fill) still beat the hand baseline by `96,338` / `445,298` /
+  `1,841,143` / `445,068` cycles at 4 KiB / 16 KiB / 64 KiB / 16,447 B.
+- **Preserved card functions:** no RTL, HDMI or Mockingboard source changed;
+  active target stays `a2fpga_proactive` with the existing RTL/cosim/synth
+  gates (`make coproc-check`, `make synth-gowin`) unchanged.
 
 ## Freestanding LLVM-MOS bare-65C02 harness recipe (A2-1868/A2-1874)
 

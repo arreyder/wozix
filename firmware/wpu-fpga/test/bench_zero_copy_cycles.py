@@ -73,6 +73,13 @@ FIFO_COPY_HIGH = 14.0
 # A2-3689/A2-3771 chained derivation: ARM 18 + (blocks-1)*continue 21 +
 # query 37 + multi-reducer 22 + poll 2 + TOTAL 5 accesses, x 18 cyc.
 CHAIN_RATCHET_CYCLES = {4096: 4158, 16384: 13230}
+# A2-3786 production FS wc -l + CRC-32 guarded retrieval: query_wc_crc
+# 56 accesses without the optional dirty burst + abort 3 = 59 base finish.
+# Chain finish (arm + (blocks-1)*continue + 59) ratcheted at the derived
+# theoretical 18-cyc/access cost; raising API access count trips the gate.
+WC_CRC_FINISH_RATCHET_CYCLES = 59 * CYC_PER_ACCESS
+WC_CRC_CHAIN_RATCHET_CYCLES = {4096: (18 + 7 * 21 + 59) * CYC_PER_ACCESS,
+                               16384: (18 + 31 * 21 + 59) * CYC_PER_ACCESS}
 REG_NAMES = ["SUM0", "SUM3", "XOR", "NL0", "NL3", "ZERO0", "ZERO3",
              "HI0", "HI3"]
 CHAIN_REG_NAMES = ["TOTAL0", "TOTAL1", "TOTAL2", "TOTAL3", "CAPS2"]
@@ -135,6 +142,70 @@ def count_calls(body, fn):
     return len(re.findall(r"\b%s\s*\(" % fn, body))
 
 
+def derive_wc_crc(sdk_text):
+    guard = function_body(sdk_text, "static void sdk_read_guard(")
+    query = function_body(sdk_text, "int a2fpga_proactive_query_wc_crc(")
+    abort = function_body(sdk_text, "int a2fpga_proactive_abort(")
+    if not re.search(r"for\s*\(k\s*=\s*0u;\s*k\s*<\s*12u;\s*k\+\+\)",
+                     guard):
+        raise GateFail("wc-crc: guard descriptor burst (12) changed")
+    if (count_calls(guard, "sdk_rreg") != 1 or
+            count_calls(guard, "sdk_rreg32") != 1 or
+            count_calls(guard, "sdk_wr") != 1 or
+            count_calls(guard, "sdk_rd") != 1):
+        raise GateFail("wc-crc: guard access shape changed")
+    guard_acc = (2 * count_calls(guard, "sdk_rreg") +
+                 5 * count_calls(guard, "sdk_rreg32") +
+                 count_calls(guard, "sdk_wr") +
+                 12 * count_calls(guard, "sdk_rd"))
+    if guard_acc != 20:
+        raise GateFail("wc-crc: guard derived %d accesses != 20" % guard_acc)
+    if count_calls(query, "sdk_read_guard") != 2:
+        raise GateFail("wc-crc: query guard bracketing changed")
+    if "sdk_page_pro(s);" not in query:
+        raise GateFail("wc-crc: query page select missing")
+    for reg in ("CRC0", "NL0", "TOTAL0"):
+        needle = "A2F_PRO_REG_%s | 0x80u" % reg
+        if needle not in query:
+            raise GateFail("wc-crc: query %s auto-inc burst missing" % reg)
+    bursts = len(re.findall(r"for\s*\(k\s*=\s*0u;\s*k\s*<\s*4u;"
+                            r"\s*k\+\+\)", query))
+    if bursts != 3:
+        raise GateFail("wc-crc: query 4-byte burst count %d != 3" % bursts)
+    if (count_calls(query, "sdk_rreg") != 0 or
+            count_calls(query, "sdk_rreg32") != 0 or
+            count_calls(query, "sdk_wreg") != 0 or
+            count_calls(query, "sdk_wr") != 4 or
+            count_calls(query, "sdk_rd") != 4):
+        raise GateFail(
+            "wc-crc: query access call counts changed "
+            "(rreg=%d rreg32=%d wreg=%d wr=%d rd=%d)" %
+            (count_calls(query, "sdk_rreg"),
+             count_calls(query, "sdk_rreg32"),
+             count_calls(query, "sdk_wreg"),
+             count_calls(query, "sdk_wr"),
+             count_calls(query, "sdk_rd")))
+    # 3 fixed 4-byte auto-increment bursts (CRC/NL/TOTAL); the optional
+    # dirty-bitmap burst is excluded from this static baseline.
+    query_acc = 1 + 2 * guard_acc + 3 * (1 + 4)
+    if "sdk_page_pro(s);" not in abort:
+        raise GateFail("wc-crc: abort page select missing")
+    abort_acc = 1 + 2 * count_calls(abort, "sdk_wreg")
+    if abort_acc != 3 or count_calls(abort, "sdk_rreg") != 0:
+        raise GateFail("wc-crc: abort access shape %d != 3" % abort_acc)
+    finish_acc = query_acc + abort_acc
+    if finish_acc != 59:
+        raise GateFail("wc-crc: finish derived %d accesses != 59" %
+                       finish_acc)
+    return {
+        "wc_guard_accesses": guard_acc,
+        "wc_query_accesses": query_acc,
+        "wc_abort_accesses": abort_acc,
+        "wc_finish_accesses": finish_acc,
+        "wc_finish_cycles": finish_acc * CYC_PER_ACCESS,
+    }
+
+
 def derive(header_text, model_text, sdk_text):
     parse_header(header_text)
     if "A2F_PRO_REG_HI0" not in model_text or \
@@ -189,7 +260,15 @@ def derive(header_text, model_text, sdk_text):
         acc = arm_acc + (blocks - 1) * cont_acc + chain_readback_acc
         chain_accesses[n] = acc
         chain_cycles[n] = acc * CYC_PER_ACCESS
-    return {
+    wc = derive_wc_crc(sdk_text)
+    wc_chain_cycles = {}
+    wc_chain_accesses = {}
+    for n in CHAIN_SIZES:
+        blocks = n // CHAIN_BLOCK_BYTES
+        acc = arm_acc + (blocks - 1) * cont_acc + wc["wc_finish_accesses"]
+        wc_chain_accesses[n] = acc
+        wc_chain_cycles[n] = acc * CYC_PER_ACCESS
+    out = {
         "arm_accesses": arm_acc,
         "continue_accesses": cont_acc,
         "query_accesses": query_acc,
@@ -201,7 +280,11 @@ def derive(header_text, model_text, sdk_text):
         "chain_readback_accesses": chain_readback_acc,
         "chain_accesses": chain_accesses,
         "chain_cycles": chain_cycles,
+        "wc_chain_accesses": wc_chain_accesses,
+        "wc_chain_cycles": wc_chain_cycles,
     }
+    out.update(wc)
+    return out
 
 
 def check_derived(d):
@@ -217,6 +300,16 @@ def check_derived(d):
             got = d["chain_cycles"].get(n, 1 << 60)
             if got > limit:
                 raise GateFail("chain ratchet: %d B derived %d > %d" %
+                               (n, got, limit))
+    if "wc_finish_cycles" in d:
+        if d["wc_finish_cycles"] > WC_CRC_FINISH_RATCHET_CYCLES:
+            raise GateFail("wc-crc finish ratchet: derived %d > %d" %
+                           (d["wc_finish_cycles"],
+                            WC_CRC_FINISH_RATCHET_CYCLES))
+        for n, limit in WC_CRC_CHAIN_RATCHET_CYCLES.items():
+            got = d["wc_chain_cycles"].get(n, 1 << 60)
+            if got > limit:
+                raise GateFail("wc-crc chain ratchet: %d B derived %d > %d" %
                                (n, got, limit))
 
 
@@ -270,6 +363,28 @@ def negative_control():
         "    sdk_wreg(s, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM_CONTINUE);", 1)
     must_fail("inflated ARM_CONTINUE accesses trip chain ratchet",
               lambda: check_derived(derive(hdr, model, fat_cont)))
+    fat_guard = sdk.replace(
+        "    g->moved = sdk_rreg32(s, A2F_PRO_REG_MOVED0);",
+        "    g->moved = sdk_rreg32(s, A2F_PRO_REG_MOVED0);\n"
+        "    (void)sdk_rreg(s, A2F_PRO_REG_STATUS);", 1)
+    must_fail("extra wc-crc guard read rejected",
+              lambda: check_derived(derive(hdr, model, fat_guard)))
+    extra_query_reg = sdk.replace(
+        "    *crc = v_crc;",
+        "    (void)sdk_rreg(s, A2F_PRO_REG_STATUS);\n    *crc = v_crc;", 1)
+    must_fail("extra wc-crc query access rejected",
+              lambda: check_derived(derive(hdr, model, extra_query_reg)))
+    bad_guard_burst = sdk.replace(
+        "    for (k = 0u; k < 12u; k++) {\n        g->desc[k] = sdk_rd(s, A2F_PRO_EXT_DATA);",
+        "    for (k = 0u; k < 8u; k++) {\n        g->desc[k] = sdk_rd(s, A2F_PRO_EXT_DATA);", 1)
+    must_fail("shortened wc-crc guard descriptor burst",
+              lambda: check_derived(derive(hdr, model, bad_guard_burst)))
+    must_fail("wc-crc finish ratchet exceeded",
+              lambda: check_derived({
+                  "fixed_cycles": RATCHET_MAX_CYCLES,
+                  "total_accesses": 59,
+                  "wc_finish_cycles": WC_CRC_FINISH_RATCHET_CYCLES +
+                                      CYC_PER_ACCESS}))
     for label, why in cases:
         print("negative-control %-38s %s" % (label, why))
     print("bench_zero_copy_cycles: negative control PASS (%d/%d rejected)"
@@ -327,6 +442,15 @@ def main(argv):
                d["continue_accesses"] * CYC_PER_ACCESS))
     print("chain_ratchet_cycles_4k=%d chain_ratchet_cycles_16k=%d" %
           (CHAIN_RATCHET_CYCLES[4096], CHAIN_RATCHET_CYCLES[16384]))
+    print("production wc/crc FS chain (A2-3786): guard=%d query=%d abort=%d "
+          "finish=%d accesses (%d cyc, ratchet %d)" %
+          (d["wc_guard_accesses"], d["wc_query_accesses"],
+           d["wc_abort_accesses"], d["wc_finish_accesses"],
+           d["wc_finish_cycles"], WC_CRC_FINISH_RATCHET_CYCLES))
+    for n in CHAIN_SIZES:
+        print("  wc_crc_chain_%d: accesses=%d cycles=%d ratchet=%d" %
+              (n, d["wc_chain_accesses"][n], d["wc_chain_cycles"][n],
+               WC_CRC_CHAIN_RATCHET_CYCLES[n]))
     print("bench_zero_copy_cycles: PASS")
     return 0
 

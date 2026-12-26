@@ -69,14 +69,13 @@ uint32_t a2f_pro_sdk_sw_crc32(const uint8_t *buf, uint16_t len)
     return a2f_pro_sdk_sw_crc32_seed(buf, len, 0xFFFFFFFFu);
 }
 
-uint32_t a2f_pro_sdk_sw_crc32_seed(const uint8_t *buf, uint16_t len,
-                                   uint32_t seed)
+uint32_t a2f_pro_sdk_sw_crc32_update(uint32_t state, const uint8_t *buf,
+                                     uint16_t len)
 {
-    uint32_t state = seed;
     uint16_t i;
     unsigned k;
     if (buf == NULL) {
-        return 0u;
+        return state;
     }
     for (i = 0u; i < len; i++) {
         state ^= (uint32_t)buf[i];
@@ -85,7 +84,31 @@ uint32_t a2f_pro_sdk_sw_crc32_seed(const uint8_t *buf, uint16_t len,
                                  : (state >> 1);
         }
     }
-    return state ^ 0xFFFFFFFFu;
+    return state;
+}
+
+uint32_t a2f_pro_sdk_sw_crc32_seed(const uint8_t *buf, uint16_t len,
+                                   uint32_t seed)
+{
+    if (buf == NULL) {
+        return 0u;
+    }
+    return a2f_pro_sdk_sw_crc32_update(seed, buf, len) ^ 0xFFFFFFFFu;
+}
+
+uint32_t a2f_pro_sdk_sw_wc_l(const uint8_t *buf, uint16_t len)
+{
+    uint32_t n = 0u;
+    uint16_t i;
+    if (buf == NULL) {
+        return 0u;
+    }
+    for (i = 0u; i < len; i++) {
+        if (buf[i] == 0x0Au) {
+            n++;
+        }
+    }
+    return n;
 }
 
 void a2f_pro_sdk_sw_dirty(uint16_t len,
@@ -461,6 +484,141 @@ int a2fpga_proactive_query(a2f_pro_sdk_t *s, uint32_t *crc,
         }
         return A2F_PRO_SDK_INVALID;
     }
+    return A2F_PRO_SDK_OK;
+}
+
+/* A2-3786 guarded guard snapshot: STATUS plus the contiguous
+ * GEN_LAT..EPOCH descriptor burst (12 bytes) and MOVED0..3.  Reading the
+ * descriptor as one burst costs 13 accesses instead of eight indexed
+ * reads while still checking the entire publication state. */
+typedef struct {
+    uint8_t status;
+    uint8_t desc[12];
+    uint32_t moved;
+} sdk_pro_guard_t;
+
+static void sdk_read_guard(a2f_pro_sdk_t *s, sdk_pro_guard_t *g)
+{
+    uint8_t k;
+    g->status = sdk_rreg(s, A2F_PRO_REG_STATUS);
+    sdk_wr(s, A2F_PRO_EXT_IDX,
+           (uint8_t)(A2F_PRO_REG_GEN_LAT | 0x80u));
+    for (k = 0u; k < 12u; k++) {
+        g->desc[k] = sdk_rd(s, A2F_PRO_EXT_DATA);
+    }
+    g->moved = sdk_rreg32(s, A2F_PRO_REG_MOVED0);
+}
+
+static int sdk_guard_same(const sdk_pro_guard_t *a, const sdk_pro_guard_t *b)
+{
+    uint8_t k;
+    if (a->status != b->status || a->moved != b->moved) {
+        return 0;
+    }
+    for (k = 0u; k < 12u; k++) {
+        if (a->desc[k] != b->desc[k]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int a2fpga_proactive_query_wc_crc(a2f_pro_sdk_t *s, uint32_t *crc,
+                                  uint32_t *lines, uint32_t *total,
+                                  uint8_t dirty[A2F_PRO_SDK_DIRTY_REGS])
+{
+    sdk_pro_guard_t g0;
+    sdk_pro_guard_t g1;
+    uint32_t v_crc = 0u;
+    uint32_t v_lines = 0u;
+    uint32_t v_total = 0u;
+    uint16_t wr0;
+    uint8_t latch0;
+    uint8_t fifo0;
+    uint8_t k;
+
+    if (crc != NULL) {
+        *crc = 0u;
+    }
+    if (lines != NULL) {
+        *lines = 0u;
+    }
+    if (total != NULL) {
+        *total = 0u;
+    }
+    if (dirty != NULL) {
+        for (k = 0u; k < A2F_PRO_SDK_DIRTY_REGS; k++) {
+            dirty[k] = 0u;
+        }
+    }
+    if (s == NULL || s->io == NULL || crc == NULL || lines == NULL ||
+        total == NULL) {
+        return -1;
+    }
+    if (!s->present) {
+        return A2F_PRO_SDK_ABSENT;
+    }
+    sdk_page_pro(s);
+    sdk_read_guard(s, &g0);
+    if ((g0.status & A2F_PRO_ST_ARMED) == 0u) {
+        return A2F_PRO_SDK_NOTREADY;
+    }
+    if ((g0.status & A2F_PRO_ST_VALID) == 0u) {
+        return A2F_PRO_SDK_INVALID;
+    }
+    if ((g0.status & A2F_PRO_ST_BUSY) != 0u) {
+        return A2F_PRO_SDK_NOTREADY;
+    }
+    if (g0.desc[1] != s->id || g0.desc[7] != s->bank) {
+        return A2F_PRO_SDK_INVALID;
+    }
+    /* desc: GEN_LAT, ID_LAT, FIFO, HITS0..3, BANK, WRITTEN0/1, LATCH,
+     * EPOCH.  Only a committed sequential publication is a snapshot. */
+    latch0 = g0.desc[10];
+    fifo0 = g0.desc[2];
+    wr0 = (uint16_t)(g0.desc[8] | ((uint16_t)g0.desc[9] << 8));
+    if (latch0 != 1u || wr0 != s->len || fifo0 != 0u) {
+        return A2F_PRO_SDK_NOTREADY;
+    }
+
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_CRC0 | 0x80u));
+    for (k = 0u; k < 4u; k++) {
+        v_crc |= (uint32_t)sdk_rd(s, A2F_PRO_EXT_DATA) << (8u * k);
+    }
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_NL0 | 0x80u));
+    for (k = 0u; k < 4u; k++) {
+        v_lines |= (uint32_t)sdk_rd(s, A2F_PRO_EXT_DATA) << (8u * k);
+    }
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_TOTAL0 | 0x80u));
+    for (k = 0u; k < 4u; k++) {
+        v_total |= (uint32_t)sdk_rd(s, A2F_PRO_EXT_DATA) << (8u * k);
+    }
+    if (dirty != NULL) {
+        uint8_t ndirty = (uint8_t)((((uint32_t)s->len +
+                                    A2F_PRO_DIRTY_GRAIN - 1u) /
+                                   A2F_PRO_DIRTY_GRAIN + 7u) / 8u);
+        sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_DIRTY0 | 0x80u));
+        for (k = 0u; k < ndirty; k++) {
+            dirty[k] = sdk_rd(s, A2F_PRO_EXT_DATA);
+        }
+    }
+
+    sdk_read_guard(s, &g1);
+    if (!sdk_guard_same(&g0, &g1) ||
+        (g1.status & (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID |
+                      A2F_PRO_ST_READY)) !=
+            (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID | A2F_PRO_ST_READY)) {
+        if (dirty != NULL) {
+            for (k = 0u; k < A2F_PRO_SDK_DIRTY_REGS; k++) {
+                dirty[k] = 0u;
+            }
+        }
+        return A2F_PRO_SDK_INVALID;
+    }
+    *crc = v_crc;
+    *lines = v_lines;
+    *total = v_total;
+    s->total = v_total;
     return A2F_PRO_SDK_OK;
 }
 
