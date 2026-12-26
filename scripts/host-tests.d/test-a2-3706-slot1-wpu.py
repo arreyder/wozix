@@ -328,8 +328,9 @@ def test_empty_and_multi(g):
         check(res.log.count("wpu start op=%d len=0" % fin) == 2,
               "%s multi final count" % tool)
         if tool == "crc32":
-            # f1: 1 update; f2: 4096 + 904 => 2 updates
-            check(res.log.count("wpu start op=7 len=") == 3,
+            # 512 B chunks (A2-3755): f1 700 B => 2 updates (512+188);
+            # f2 5000 B => 10 updates (9*512 + 392); total 12.
+            check(res.log.count("wpu start op=7 len=") == 12,
                   "crc32 multi update count")
     print("ok   empty file + multiple files (both shipped binaries)")
 
@@ -552,11 +553,11 @@ def test_large_input(g):
             check("wpu start op=4 len=%d" % (BIG_LEN % 512) in res.log,
                   "sha big tail update missing")
         else:
-            # crc32 streams in 4 KiB chunks: 17 full + one 384 B tail.
-            eq("crc big 4K update count",
-               res.log.count("wpu start op=7 len=4096"),
-               BIG_LEN // 4096)
-            check("wpu start op=7 len=%d" % (BIG_LEN % 4096) in res.log,
+            # crc32 streams in 512 B chunks (A2-3755): 136 full + tail.
+            eq("crc big 512-B update count",
+               res.log.count("wpu start op=7 len=512"),
+               BIG_LEN // 512)
+            check("wpu start op=7 len=%d" % (BIG_LEN % 512) in res.log,
                   "crc big tail update missing")
         check("unlink name=WPU-STREAM.LCK result=ok" in res.log,
               "%s big slot1 lease not released" % tool)
