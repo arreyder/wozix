@@ -95,7 +95,7 @@ Window qualification (from latched A0..A11 + ENBL):
 | decoded window | address (low 12 bits) | drives D0..D7? |
 |---|---|---|
 | Slot 1 DEVSEL `$C090-$C09F` | `0x090-0x09F` | **only on reads** |
-| Slot 1 IOSEL page `$C100-$C1FF` | `0x100-0x1FF` | never |
+| Slot 1 IOSEL page `$C100-$C1FF` | `0x100-0x1FF` | never in default/armed builds; opt-in `WPU_A2PICO2_SLOT1_EXEC_ROM=1` only at `$C180-$C186` reads (gh#50, see `a2pico2-slot1-executable-rom.md`) |
 | Expansion ROM `$C800-$CFFF` | `0x800-0xFFF` | never |
 | ENBL inactive / other slots / softswitch | — | never |
 
@@ -308,3 +308,16 @@ for the read SM within one Core 1 idle poll turn, plus reset during
 BUSY, abort between the last input byte and publication, CTRL RESET
 without buffer erase, and full START/poll/drain. This is a host-model
 bound, not a logic-analyser measurement of the physical bus.
+
+
+## Opt-in executable slot-ROM experiment (gh#50 / A2-3798)
+
+`make pico-slot1-exec` (`-DWPU_A2PICO2_SLOT1_ARMED=ON
+-DWPU_A2PICO2_SLOT1_EXEC_ROM=ON`) adds a separate cold IOSEL path serving
+the bounded 7-byte template `$C180-$C186` (`LDA #aa / LDX #xx / LDY #yy /
+RTS`) from immutable snapshots pinned through RTS. It is never flashed by
+automation, and the default `pico-slot1` / `pico-slot1-armed` images are
+unchanged (DEVSEL-only, never drive IOSEL). Host tests plus one bounded
+`apple2ee` MAME read-tap model are documented with the cycle comparison
+and no-go recommendation in
+[`a2pico2-slot1-executable-rom.md`](a2pico2-slot1-executable-rom.md).

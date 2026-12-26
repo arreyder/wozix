@@ -20,7 +20,12 @@
 #include "hardware/structs/busctrl.h"
 #include "wpu_a2pico2_slot1.h"
 #include "wpu_a2pico2_slot1_fast.h"
+#include "wpu_a2pico2_slot1_rom.h"
 #include "wpu_gpio_safe.h"
+
+#ifndef WPU_A2PICO2_SLOT1_EXEC_ROM
+#define WPU_A2PICO2_SLOT1_EXEC_ROM 0
+#endif
 
 static const wpu_board_t *test_active_board(void);
 static int g_test_use_unprobed;
@@ -187,6 +192,10 @@ static void reset_prod_globals(void)
     g_last_heartbeat_ms = 0u;
     g_heartbeat_printed = 0;
     memset(&g_safe, 0, sizeof(g_safe));
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+    wpu_a2pico2_slot1_rom_init(&g_rom);
+    g_rom_rd = 0u;
+#endif
 }
 
 static void emit_kind(int kind, uint16_t addr, uint8_t val, uint8_t expect,
@@ -619,16 +628,20 @@ static void test_shadow_reads_nondevsel_and_diag(void)
     wpu_led_tick(250u);
     CHECK(fake_state.out_level[28] == 1);
 
-    /* Non-DEVSEL reads ($C100, $C800, $C180) never call putdata and
-     * promote stage 0 -> 1. */
+    /* Non-DEVSEL reads ($C100, $C800, and $C180 in the default/armed
+     * build) never call putdata and promote stage 0 -> 1.  In the opt-in
+     * exec build $C180 is served by the separate cold template path and
+     * is covered by test_exec_rom_template_and_reset below. */
     reset_script();
     emit_read_none(0x0100u);
     emit_read_none(0x0800u);
+#if !WPU_A2PICO2_SLOT1_EXEC_ROM
     emit_read_none(0x0180u);
+#endif
     run_script();
     CHECK(fake_state.putdata_calls == 0u);
     CHECK(g_diag_stage == 1u);
-    CHECK(g_enbl_cycles == 3u);
+    CHECK(g_enbl_cycles == (WPU_A2PICO2_SLOT1_EXEC_ROM ? 2u : 3u));
     CHECK(g_devsel_rd == 0u);
     CHECK(g_last_raw == 0u);
     CHECK(g_last_sample == 0u);
@@ -654,7 +667,7 @@ static void test_shadow_reads_nondevsel_and_diag(void)
     CHECK(fake_state.putdata_calls == 4u);
     CHECK(g_diag_stage == 2u);
     CHECK(g_devsel_rd == 4u);
-    CHECK(g_enbl_cycles == 7u);
+    CHECK(g_enbl_cycles == (WPU_A2PICO2_SLOT1_EXEC_ROM ? 6u : 7u));
     CHECK(g_last_raw == make_cycle(REG(WPU_S1F_REG_CAPS), 1));
     CHECK(g_last_sample ==
           ((1u << WPU_A2P2_GPIO_ENBL) | ((uint32_t)WPU_S1F_CAPS << 14)));
@@ -772,7 +785,9 @@ static void test_shadow_write_sha_transaction_and_fifo_drain(void)
     /* Non-DEVSEL reads interleaved: never drive D0..D7. */
     emit_read_none(0x0100u);
     emit_read_none(0x0800u);
+#if !WPU_A2PICO2_SLOT1_EXEC_ROM
     emit_read_none(0x0180u);
+#endif
     emit_read_none(0x0080u);
     /* Run Core 0 poll+worker until DONE is published. */
     emit_worker_service(4000u);
@@ -816,8 +831,99 @@ static void test_shadow_write_sha_transaction_and_fifo_drain(void)
     CHECK(g_active_shadow[0xFu] == 0u);
     CHECK(g_active_shadow[WPU_S1F_REG_RES0] == SHA256_ABC[0]);
     CHECK(g_diag_stage == 4u);
-    CHECK(g_enbl_cycles == g_fast.devsel_wr + g_devsel_rd + 4u);
+    CHECK(g_enbl_cycles == g_fast.devsel_wr + g_devsel_rd +
+          (WPU_A2PICO2_SLOT1_EXEC_ROM ? 3u : 4u));
 }
+
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+static void test_exec_rom_template_and_reset(void)
+{
+    static const uint8_t fixed[WPU_S1ROM_TEMPLATE_LEN] = {
+        0xA9u, WPU_S1ROM_FIXED_A, 0xA2u, WPU_S1ROM_FIXED_X,
+        0xA0u, WPU_S1ROM_FIXED_Y, 0x60u
+    };
+    static const uint8_t next[WPU_S1ROM_TEMPLATE_LEN] = {
+        0xA9u, 0xDEu, 0xA2u, 0xADu, 0xA0u, 0xBEu, 0x60u
+    };
+    unsigned i;
+
+    harness_arm_core1();
+
+    /* Every template byte is served on the cold path; the next address
+     * outside the bounded window and a write in the window never drive. */
+    reset_script();
+    for (i = 0u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
+        emit_read((uint16_t)(WPU_S1ROM_ENTRY_ADDR + i), fixed[i]);
+    emit_read_none((uint16_t)(WPU_S1ROM_LAST_ADDR + 1u));
+    emit_write(WPU_S1ROM_ENTRY_ADDR, 0xEAu);
+    run_script();
+    CHECK(fake_state.putdata_calls == 7u);
+    CHECK(g_rom.reads == 7u);
+    CHECK(g_rom_rd == 7u);
+    CHECK(g_devsel_rd == 0u);
+    CHECK(g_devsel_wr == 0u);
+    CHECK(g_enbl_cycles == 9u);
+    CHECK(wpu_a2pico2_slot1_rom_pinned(&g_rom) == 0);
+    CHECK(wpu_a2pico2_slot1_rom_active_generation(&g_rom) == 1u);
+
+    /* Late reply on the cold path is dropped before putdata/read. */
+    reset_script();
+    emit_drop_enbl_high(WPU_S1ROM_ENTRY_ADDR);
+    emit_read(WPU_S1ROM_ENTRY_ADDR, fixed[0]);
+    run_script();
+    CHECK(g_dropped_late == 1u);
+    CHECK(fake_state.putdata_calls == 8u);
+    CHECK(g_rom.reads == 8u); /* dropped cycle never touched the snapshot */
+    CHECK(wpu_a2pico2_slot1_rom_pinned(&g_rom) == 1);
+
+    /* Publication during a pinned call waits for the active call's RTS. */
+    CHECK(wpu_a2pico2_slot1_rom_publish(&g_rom, next, sizeof(next)) == 1);
+    CHECK(g_rom.pending_valid == 1u);
+    CHECK(wpu_a2pico2_slot1_rom_active_generation(&g_rom) == 1u);
+    reset_script();
+    for (i = 1u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
+        emit_read((uint16_t)(WPU_S1ROM_ENTRY_ADDR + i), fixed[i]);
+    run_script();
+    CHECK(g_rom.pending_valid == 0u);
+    CHECK(wpu_a2pico2_slot1_rom_pinned(&g_rom) == 0);
+    CHECK(wpu_a2pico2_slot1_rom_active_generation(&g_rom) == 2u);
+    CHECK(fake_state.putdata_calls == 14u);
+
+    /* Next call returns the newly committed snapshot. */
+    reset_script();
+    for (i = 0u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
+        emit_read((uint16_t)(WPU_S1ROM_ENTRY_ADDR + i), next[i]);
+    run_script();
+    CHECK(fake_state.putdata_calls == 21u);
+    CHECK(g_rom_rd == 21u);
+
+    /* Reset drops a pending snapshot, releases the pin and restores the
+     * fixed baseline. */
+    reset_script();
+    emit_read(WPU_S1ROM_ENTRY_ADDR, fixed[0]);
+    run_script();
+    CHECK(wpu_a2pico2_slot1_rom_pinned(&g_rom) == 1);
+    CHECK(wpu_a2pico2_slot1_rom_publish(&g_rom, next, sizeof(next)) == 1);
+    CHECK(g_rom.pending_valid == 1u);
+    reset_script();
+    emit_reset_pulse();
+    /* The cycle latched across the reset edge has the pre-reset epoch
+     * and is dropped without driving; the next call starts cleanly. */
+    emit_read_none(WPU_S1ROM_ENTRY_ADDR);
+    for (i = 0u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
+        emit_read((uint16_t)(WPU_S1ROM_ENTRY_ADDR + i), fixed[i]);
+    run_script();
+    CHECK(wpu_a2pico2_slot1_rom_pinned(&g_rom) == 0);
+    CHECK(g_rom.pending_valid == 0u);
+    CHECK(g_rom_rd == 7u);
+    {
+        uint8_t active[WPU_S1ROM_TEMPLATE_LEN];
+
+        wpu_a2pico2_slot1_rom_get_active(&g_rom, active);
+        CHECK(memcmp(active, fixed, sizeof(fixed)) == 0);
+    }
+}
+#endif
 
 static void test_reset_abort_before_poll_and_fresh_job(void)
 {
@@ -1362,6 +1468,9 @@ int main(void)
     test_armed_main_unprobed_gate_and_init();
     test_armed_lite_package_gate();
     test_shadow_reads_nondevsel_and_diag();
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+    test_exec_rom_template_and_reset();
+#endif
     test_shadow_write_sha_transaction_and_fifo_drain();
     test_fifo_cursor_not_rewound_by_write();
     test_reset_abort_before_poll_and_fresh_job();

@@ -58,6 +58,11 @@ set(WPU_PICO_STACK_SIZE 0x1000 CACHE STRING "Core-0 main stack (A2-1877/A2-1898,
 # target keeps host CI green).
 set(WPU_A2PICO2_SLOT1_ARMED OFF CACHE BOOL
     "Arm the Slot-1 fast WPU (A2-3627): CONTINUITY_VERIFIED descriptor + fast plane")
+# A2-3798 / gh#50: compile the bounded $C180-$C186 executable ROM template
+# on the cold IOSEL path.  Off by default; the default/armed images remain
+# DEVSEL-only (never drive IOSEL).  Never flashed by automation.
+set(WPU_A2PICO2_SLOT1_EXEC_ROM OFF CACHE BOOL
+    "Enable the bounded Slot-1 executable ROM template at $C180-$C186 (A2-3798)")
 # A2-3659: unseated bench latency self-test (gpio_set_inover + dbg_padoe).
 # Off by default and compiled OUT of pico-slot1 / pico-slot1-armed.
 set(WPU_SELFTEST_BENCH OFF CACHE BOOL
@@ -76,6 +81,8 @@ set(WPU_COMMON_SOURCES
     ../src/wpu_board_a2pico2.c
     # A2-3598: standard A2Pico2 Slot-1 pinout/window/reset portable logic.
     ../src/wpu_a2pico2_slot1.c
+    # A2-3798: bounded Slot-1 executable ROM snapshot template.
+    ../src/wpu_a2pico2_slot1_rom.c
     ../src/wpu_board_cogs.c
     # A2-1870: standalone Pico 2 WH USB CDC framed transport.
     ../src/wpu_usb_cdc.c
@@ -189,6 +196,9 @@ if (WPU_SLOT1_BOARD)
 if (WPU_SELFTEST_BENCH)
     set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1-selftest)
     set(WPU_SLOT1_ARMED_EFFECTIVE 1)
+elseif (WPU_A2PICO2_SLOT1_EXEC_ROM)
+    set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1-exec)
+    set(WPU_SLOT1_ARMED_EFFECTIVE 1)
 elseif (WPU_A2PICO2_SLOT1_ARMED)
     set(WPU_SLOT1_EXE wpu-rp2350-a2pico2-slot1-armed)
     set(WPU_SLOT1_ARMED_EFFECTIVE 1)
@@ -214,6 +224,7 @@ target_link_libraries(${WPU_SLOT1_EXE} PRIVATE pico_stdlib pico_multicore hardwa
 target_compile_definitions(${WPU_SLOT1_EXE} PRIVATE
     PICO_STACK_SIZE=${WPU_PICO_STACK_SIZE}
     WPU_A2PICO2_SLOT1_ARMED=$<BOOL:${WPU_SLOT1_ARMED_EFFECTIVE}>
+    WPU_A2PICO2_SLOT1_EXEC_ROM=$<BOOL:${WPU_A2PICO2_SLOT1_EXEC_ROM}>
     WPU_SELFTEST_BENCH=$<BOOL:${WPU_SELFTEST_BENCH}>)
 target_compile_options(${WPU_SLOT1_EXE} PRIVATE
     -fstack-usage -fcallgraph-info=su)

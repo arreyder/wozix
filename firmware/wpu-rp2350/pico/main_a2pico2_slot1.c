@@ -26,14 +26,19 @@
  *         reply = (reg == FIFO) ? g_fifo_next : sh[reg];
  *         // stale-reply guard: epoch unchanged, ENBL low, SM_ADDR empty
  *         a2pico_putdata(reply);          <-- <= 20 ARM instructions
- *     Non-$C09x reads (IOSEL/IOSTROBE) never call a2pico_putdata().  Write
- *     cycles read the delayed write-SM byte with a bounded epoch-checked
- *     wait, call wpu_a2pico2_slot1_fast_write(), and publish an updated
- *     inactive shadow bank under a short lock.  Core 0 prepares the
- *     inactive bank on completion publication (STATUS=DONE, RESULT,
- *     OUT_LEN, out_buf) and swaps g_active_shadow with one atomic store,
- *     respecting g_epoch / reset-abort so an aborted job never publishes
- *     a stale digest.
+ *     Non-$C09x reads (IOSEL/IOSTROBE) never call a2pico_putdata() in the
+ *     default and armed builds.  The opt-in -DWPU_A2PICO2_SLOT1_EXEC_ROM=1
+ *     build (gh#50 / A2-3798) additionally serves the bounded 7-byte
+ *     template at $C180-$C186 on read cycles through the cold path,
+ *     using the immutable-snapshot/pin-through-RTS state machine in
+ *     wpu_a2pico2_slot1_rom.c; all other IOSEL addresses and every write
+ *     still leave D0..D7 released.  Write cycles read the delayed write-SM
+ *     byte with a bounded epoch-checked wait, call
+ *     wpu_a2pico2_slot1_fast_write(), and publish an updated inactive
+ *     shadow bank under a short lock.  Core 0 prepares the inactive bank
+ *     on completion publication (STATUS=DONE, RESULT, OUT_LEN, out_buf)
+ *     and swaps g_active_shadow with one atomic store, respecting g_epoch
+ *     / reset-abort so an aborted job never publishes a stale digest.
  *
  *   - Post-txf self-sample (zero latency added to the reply): after
  *     a2pico_putdata() the Core-1 loop executes 10 NOPs (~50 ns at
@@ -77,6 +82,11 @@
 #include "wpu_a2pico2_slot1.h"
 #include "wpu_gpio_safe.h"
 #include "wpu_a2pico2_slot1_fast.h"
+#include "wpu_a2pico2_slot1_rom.h"
+
+#ifndef WPU_A2PICO2_SLOT1_EXEC_ROM
+#define WPU_A2PICO2_SLOT1_EXEC_ROM 0
+#endif
 
 #if PICO_RP2350A != 0
 #error "wpu-rp2350-a2pico2-slot1 requires the RP2350B board header (pico/boards/a2pico2.h, PICO_RP2350A=0); the SDK pico2 board (RP2350A=1) must not be used"
@@ -97,6 +107,11 @@
     (pio0->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + (sm))))
 
 static wpu_a2pico2_slot1_fast_t g_fast;
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+/* Opt-in gh#50 bounded $C180-$C186 template snapshot state. */
+static wpu_a2pico2_slot1_rom_t g_rom;
+static volatile uint32_t g_rom_rd;
+#endif
 
 static volatile uint32_t g_devsel_rd, g_devsel_wr, g_resets;
 static volatile uint32_t g_enbl_cycles, g_dropped_late;
@@ -262,6 +277,18 @@ static void wpu_heartbeat_armed_tick(uint32_t now_ms)
            (unsigned long)g_dropped_late,
            (unsigned long)g_last_raw,
            (unsigned long)g_last_sample);
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+    printf("slot1-wpu exec-rom, rom_rd=%lu reads=%lu enters=%lu returns=%lu gen=%lu pinned=%u pending=%u committed=%lu rejected=%lu\n",
+           (unsigned long)g_rom_rd,
+           (unsigned long)g_rom.reads,
+           (unsigned long)g_rom.enters,
+           (unsigned long)g_rom.returns,
+           (unsigned long)wpu_a2pico2_slot1_rom_active_generation(&g_rom),
+           (unsigned)wpu_a2pico2_slot1_rom_pinned(&g_rom),
+           (unsigned)g_rom.pending_valid,
+           (unsigned long)g_rom.publishes_committed,
+           (unsigned long)g_rom.rejects);
+#endif
 }
 
 static void wpu_heartbeat_unarmed_tick(uint32_t now_ms)
@@ -300,6 +327,10 @@ static void __time_critical_func(wpu_reset_handler)(bool asserted)
     if (asserted) {
         g_resets++;
         wpu_a2pico2_slot1_fast_irq_abort(&g_fast);
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+        wpu_a2pico2_slot1_rom_reset(&g_rom);
+        g_rom_rd = 0u;
+#endif
         g_diag_stage = 0u;
         /* Upstream a2_reset() does not clear IRQ_WRITE on fall; a
          * write cut by RESET leaves a stale sample request that would
@@ -401,13 +432,51 @@ static void __attribute__((noinline, cold)) wpu_slot1_nondevsel_read(void)
         g_diag_stage = 1u;
 }
 
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+/* Cold IOSEL path for the bounded executable template at $C180-$C186.
+ * The DEVSEL read hot path above is untouched.  The reply uses the same
+ * epoch/ENBL/RXEMPTY stale-reply guard before putdata. */
+static void __attribute__((noinline, cold))
+wpu_slot1_exec_read_cycle(uint32_t pico, uint32_t epoch)
+{
+    uint16_t addr = (uint16_t)(pico & 0x0FFFu);
+    uint8_t reply;
+
+    g_enbl_cycles++;
+    if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) != epoch ||
+        (sio_hw->gpio_in & (1u << WPU_A2P2_GPIO_ENBL)) != 0u ||
+        !WPU_PIO_FSTAT_RXEMPTY(WPU_SM_ADDR)) {
+        g_dropped_late++;
+        if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) == epoch &&
+            g_diag_stage < 2u)
+            g_diag_stage = 2u;
+        return;
+    }
+    if (!wpu_a2pico2_slot1_rom_should_drive_at(&g_rom, addr, 1))
+        return;
+    reply = wpu_a2pico2_slot1_rom_read(&g_rom, addr);
+    a2pico_putdata(reply);
+    g_rom_rd++;
+    if (g_diag_stage < 1u)
+        g_diag_stage = 1u;
+}
+#endif
+
 static void __attribute__((noinline, cold)) wpu_slot1_other_cycle(uint32_t pico,
                                                                  uint32_t epoch)
 {
-    if ((pico & WPU_A2P2_RW_BIT) == 0u)
+    if ((pico & WPU_A2P2_RW_BIT) == 0u) {
         wpu_slot1_write_cycle(pico, epoch);
-    else
+    }
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+    else if (wpu_a2pico2_slot1_rom_should_drive_at(
+                 &g_rom, (uint16_t)(pico & 0x0FFFu), 1)) {
+        wpu_slot1_exec_read_cycle(pico, epoch);
+    }
+#endif
+    else {
         wpu_slot1_nondevsel_read();
+    }
 }
 
 static void __attribute__((noinline, cold)) wpu_slot1_drop_late(uint32_t epoch)
@@ -743,13 +812,21 @@ int main(void)
 #if defined(WPU_SELFTEST_BENCH) && WPU_SELFTEST_BENCH
     printf("wpu-rp2350-a2pico2-slot1-selftest: unseated bench latency self-test (no boot ROM)\n");
 #elif defined(WPU_A2PICO2_SLOT1_ARMED) && WPU_A2PICO2_SLOT1_ARMED
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+    printf("wpu-rp2350-a2pico2-slot1-exec: Slot 1 fast WPU + bounded $C180 template (no boot ROM)\n");
+#else
     printf("wpu-rp2350-a2pico2-slot1-armed: Slot 1 DEVSEL-only fast WPU (no boot ROM)\n");
+#endif
 #else
     printf("wpu-rp2350-a2pico2-slot1: Slot 1 DEVSEL-only WPU (no boot ROM)\n");
 #endif
 
     wpu_a2pico2_slot1_fast_reset(&g_fast);
     wpu_shadow_init();
+#if WPU_A2PICO2_SLOT1_EXEC_ROM
+    wpu_a2pico2_slot1_rom_init(&g_rom);
+    g_rom_rd = 0u;
+#endif
 
     /* Runtime board-variant gate BEFORE the continuity gate/a2pico_init():
      * an armed RP2350B image on a QFN-60 Lite part (package_sel bit 0)
