@@ -180,7 +180,7 @@ capability is listed below. “ABI §” is the section of this document that cl
 | ID | Gap (observed evidence) | Impact | Required closure |
 |---|---|---|---|
 | G1 | No runtime capability bit or versioned descriptor on the Slot-1 fast plane: `CAPS` is `0x1F`; bit5 is unused; no `INFO` opcode. | Guest cannot distinguish dynamic-runtime firmware from `412f79da` fail-closed. | ABI §3.1: `CAPS` bit5 + `INFO` selector table with signature, ABI version, limits, feature flags. |
-| G2 | Bridge opcodes `0x20..0x2A` live only on the framed `wpu_proto` transport (USB/WSP), not in the `$C090-$C09F` register window. No way to load or execute `wpu_mod_v1` from a Wozix userland process on the live Slot-1 card. | ABI §3.2–3.4: Slot-1 opcode namespace `0x10..0x1A` mapped onto existing FIFO/IN_LEN/OP/CTRL/RESULT/OUT_LEN registers. |
+| G2 | Bridge opcodes `0x20..0x2A` live only on the framed `wpu_proto` transport (USB/WSP), not in the `$C090-$C09F` register window. | No way to load or execute `wpu_mod_v1` from a Wozix userland process on the live Slot-1 card. | ABI §3.2–3.4: Slot-1 opcode namespace `0x10..0x1A` mapped onto existing FIFO/IN_LEN/OP/CTRL/RESULT/OUT_LEN registers. |
 | G3 | No module storage/runtime integration in `wpu_a2pico2_slot1_fast`; no module slot table, staging/verify publication, or module generation tagging. | A dynamic module cannot be uploaded, verified, atomically published, or isolated from legacy stream state. | ABI §3.3, §3.6: 3 RAM slots, staged load, mandatory `wpu_verify` at LOAD_END, atomic publish, reset_gen invalidation. |
 | G4 | `WPU_S1F_MAX_OUTPUT` is 32 B (`out_buf[32]`) and `RESULT` is a scalar only. | Cannot return bridge-parity staged output up to 4096 B or compact/non-4-byte outputs. | ABI §3.1/§3.4: advertise `MAX_OUTPUT_BYTES=4096`; runtime output served through FIFO from a 4096 B runtime output area or arena-backed output; `OUT_LEN` supplies actual length. |
 | G5 | `wpu_vm_exec` runs to completion in one call; VM stack/fuel reset per call; no resumable or chunked execution session. | Streaming input (e.g. substring count over a 64 KiB file) cannot preserve state/fuel across chunks; no bounded worker quantum. | ABI §3.4/§3.5: `EXEC_BEGIN/CHUNK/END` session, persistent arena state above a 4096 B input window, total fuel carried across chunks, cooperative worker quanta. |
@@ -196,7 +196,7 @@ capability is listed below. “ABI §” is the section of this document that cl
 | G15 | No deterministic host timeout or cancel/reset-fallback proof for dynamic commands; existing stream client uses modeled poll budget (`max(4 * modeled_polls, 512)`). | A looping/misbehaving module could stall a guest without bounded fallback; stale result could be mistaken for valid. | ABI §3.5: firmware fuel cap + worker quantum; guest finite poll budget; timeout → RESET/release/SW and re-run native from input start. |
 | G16 | No capability/limit validation at execution: bridge checks `hdr.fuel_budget <= b->fuel_cap`, `mem_ceiling <= mem_cap`, input/output ≤ ceiling, but fast plane has no descriptor or equivalent checks. | Guest could attempt oversized module/chunk/fuel on a future firmware with lower limits. | ABI §3.1/§3.3: guest MUST validate module header fields and chunk sizes against discovered limits before load/execute; firmware re-checks and fails closed. |
 | G17 | No crash-recovery test for mid-stream SIGKILL/reset in the runtime scaffold; ownership tests cover legacy stream only. | Leaked module or corrupt partial output across owner death is unproven. | ABI §3.7 + future tests: kill between LOAD chunks, during verify/publish, during EXEC chunk/finalize, during output drain; next lease owner sees clean reset state. |
-| G18 | No first demonstration fixture/module image or benchmark harness for dynamic literal substring count; existing workloads are `sum`/`xor`/`crc32`/adler/RLE. | No measured evidence that dynamic loading beats native 64C02 while remaining safe. | ABI §3.9: exact module/data/benchmark contract and 3-way HOST/EMU/HIL matrix. |
+| G18 | No first demonstration fixture/module image or benchmark harness for dynamic literal substring count; existing workloads are `sum`/`xor`/`crc32`/adler/RLE. | No measured evidence that dynamic loading beats native 65C02 while remaining safe. | ABI §3.9: exact module/data/benchmark contract and 3-way HOST/EMU/HIL matrix. |
 | G19 | Legacy `412f79da` has no runtime support; `ID0/ID1/SLOT/CAPS` probe is read-only and `CAPS=0x1F`. | New client must never write on old firmware/stock machines. | ABI §3.1: fail-closed gate on CAPS bit5 before any register write or lease creation. |
 | G20 | Existing documentation/README footprint and test counts drift from current crosscheck (README cites 17 objects/51,036 B; current is 20 objects/56,028 B). | Audit trail ambiguity. | Section 1.1 records exact current measurements; follow-up docs refresh tracked as non-blocking. |
 
@@ -274,12 +274,22 @@ must not race a legacy stream owner or corrupt a live SHA/CRC stream.
 
 #### 3.1.3 `INFO` descriptor table
 
-`OP = 0x10 (WPU_RT_OP_INFO)`. To query selector `i`, the guest writes:
-`OP=0x10`, `IN_LEN=i` (u16 LE), then reads `RESULT` as u32 LE at `$C09A-$C09D`.
-`INFO` does not stage FIFO bytes, does not start a job, does not change
-`STATUS`, `OUT_LEN`, or any module/stream/output state, and is only valid while
-`STATUS.BUSY == 0`; while BUSY, writes are ignored (legacy BUSY rules).
-Unknown selectors return 0 (clients ignore unknown fields for minor additions).
+`OP = 0x10 (WPU_RT_OP_INFO)`. To query selector `i`, the guest writes
+`OP=0x10`, then `IN_LEN=i` (u16 LE), then reads `RESULT` as u32 LE at
+`$C09A-$C09D`. The query is evaluated synchronously when the `IN_LEN` selector
+write completes with `OP==0x10`; clients MUST write `OP` before `IN_LEN`.
+`INFO` does not stage or consume FIFO bytes, does not start a job, does not set
+`BUSY` or `DONE`, and does not change `STATUS`, `OUT_LEN`, `FIFO` contents,
+active load/exec-session state, pending output, or any module/stream/output
+state; it updates only `RESULT` (and the `OP`/`IN_LEN` selector registers). It is
+only accepted while `STATUS.BUSY == 0` (including between streaming chunks or
+with pending output, which are preserved); while BUSY, writes are ignored
+(legacy BUSY rules). `RT_INFO` is not gated on `CTRL.START`. Writing
+`CTRL.START` while idle with `OP=0x10` is an explicit no-op for command
+execution: `CTRL` readback still reflects the last written value per
+`last_ctrl`, but it MUST NOT set `BUSY`/`DONE`/`ERR` or change `STATUS`,
+`RESULT`, `OUT_LEN`, `FIFO`, module, session, or output state. Unknown selectors
+return 0 (clients ignore unknown fields for minor additions).
 All selector values are frozen for major 1; new fields may be appended at indices
 ≥14 in minor versions only.
 
@@ -374,12 +384,13 @@ register/status behavior.
 
 `FIFO` staging is reset/cleared per accepted `CTRL.START` for legacy ops (the
 double-bank behavior in `wpu_a2pico2_slot1_fast` MUST be preserved for legacy ops
-1..8). For runtime commands, the client MUST stage exactly the command's declared
-payload bytes and MUST write `OP`, then `IN_LEN`, then `CTRL.START` while
-`STATUS.BUSY == 0`; `IN_LEN` MUST equal staged payload length. The device consumes
-the staged payload at accepted `START`; starting a runtime command with a length
-mismatch MUST fail with `RT_ERR_LENGTH` without executing and without corrupting a
-published module.
+1..8). For runtime commands other than `RT_INFO` (which uses `IN_LEN` as a
+selector and requires neither staged payload nor `CTRL.START`, §3.1.3), the
+client MUST stage exactly the command's declared payload bytes and MUST write
+`OP`, then `IN_LEN`, then `CTRL.START` while `STATUS.BUSY == 0`; `IN_LEN` MUST
+equal staged payload length. The device consumes the staged payload at accepted
+`START`; starting such a runtime command with a length mismatch MUST fail with
+`RT_ERR_LENGTH` without executing and without corrupting a published module.
 
 While `STATUS.BUSY == 1`: FIFO/OP/IN_LEN writes are ignored; `CTRL.START` and
 `CTRL.CLEAR` are ignored; FIFO reads return 0; `RESULT`/`OUT_LEN` read as 0.
@@ -392,7 +403,7 @@ Legacy fixed values 1..8 are frozen. Runtime commands append at `0x10`:
 
 | OP | Name | Staged FIFO payload (IN_LEN) | Action |
 |---:|---|---|---|
-| `0x10` | `RT_INFO` | none (`IN_LEN = selector`, 0..13) | Synchronous descriptor query; no START/BUSY; read `RESULT`; `OUT_LEN=0`; only idle. |
+| `0x10` | `RT_INFO` | none (`IN_LEN = selector`, 0..13) | Synchronous descriptor query; no START/BUSY; evaluated on `IN_LEN` write while `BUSY==0`; updates `RESULT` (selector writes go to `OP`/`IN_LEN`) only; preserves `STATUS`, `OUT_LEN`, `FIFO`, module/session and pending-output state; `CTRL.START` is a no-op. |
 | `0x11` | `RT_LOAD_BEGIN` | 6 B: `module_id u32 LE`, `total_len u16 LE` | Begin load: validate `total_len` 1..MAX_MODULE_BYTES, no active load/exec; reserve staging; does not alter published slots. |
 | `0x12` | `RT_LOAD_CHUNK` | `1..MAX_LOAD_CHUNK_BYTES` raw image bytes | Append bytes at implicit sequential offset; reject overflow; limited by `total_len`. |
 | `0x13` | `RT_LOAD_END` | 0 B | Require received == total; mandatory `wpu_verify` (§3.3); on success atomically publish/replace slot with current generation; on failure discard staged only and leave published set unchanged. |
@@ -541,7 +552,11 @@ cannot leak through padding or stale state.
    output bytes are arena `[0..actual-1]` readable one byte at a time via FIFO
    reads (up to `actual` reads; subsequent reads return 0). Compact workloads use
    scalar `RESULT` (and may set `max_out_len=0`/write no bytes) or a small
-   `OUT_LEN` such as 4 bytes.
+   `OUT_LEN` such as 4 bytes. Fixed-output modules such as the §3.9.1 `0xA270`
+   substring-count module MUST clear `WPU_CAP_OUT_LEN` (bit6) and supply output
+   at arena `[0..max_out_len-1]`; their scalar `RESULT` is independent of
+   `OUT_LEN`, so a count larger than `max_out_len=4` is valid and does not
+   trigger `RT_ERR_OVERFLOW`.
 4. On VM error (`FUEL/BOUNDS/TRAP/CAP`), set `ERR` with corresponding
    `WPU_RT_ERR_*`, `RESULT=WPU_ERR_*`, `OUT_LEN=0`, no output drainable; module
    remains published. On invalid module id → `NO_MODULE`; invalid state →
@@ -567,8 +582,9 @@ semantics are shared with the bridge.
    `RESULT=0`, `OUT_LEN=0`. No VM code executes at BEGIN. Any previous pending
    output is invalidated.
 2. `RT_EXEC_CHUNK` (payload `len` raw bytes, `1 <= len <= MAX_STREAM_CHUNK_BYTES`
-   and `len <= mem_ceiling`; chunks larger than `mem_ceiling` fail `TOO_BIG`, so
-   a module with a tiny ceiling may use smaller chunks): the device copies the
+   and `len <= mem_ceiling`; chunks larger than `mem_ceiling` fail `TOO_BIG` and
+   abort/clear the active session per error-termination rule 8, so a module with
+   a tiny ceiling may use smaller chunks): the device copies the
    chunk to arena `[0..len-1]`, zeroes
    `[len, min(STREAM_WINDOW_BYTES, mem_ceiling))`, leaves
    `[STREAM_WINDOW_BYTES, mem_ceiling)` untouched (persistent module state),
@@ -587,21 +603,23 @@ semantics are shared with the bridge.
    partial matches/finalize output. It applies the same `result`/`OUT_LEN`
    rules as §3.4.1 (`max_out_len` from BEGIN, `WPU_CAP_OUT_LEN` semantics,
    output bytes written by the module at arena offset 0; `OUT_LEN` is actual
-   length, ≤ `max_out_len` and `MAX_OUTPUT_BYTES`), then clears the active
-   session. Pending output remains drainable via FIFO until invalidated by a
-   new `RT_EXEC`/`RT_EXEC_BEGIN`, `RT_CANCEL`, `UNLOAD`, or reset.
+   length, ≤ `max_out_len` and `MAX_OUTPUT_BYTES`). On success, it clears the
+   active session; pending output remains drainable via FIFO until invalidated
+   by a new `RT_EXEC`/`RT_EXEC_BEGIN`, `RT_CANCEL`, `UNLOAD`, or reset. Any error
+   from the finalization pass (including overflow) terminates the session per
+   error-termination rule 8 and publishes no output.
 4. Fuel is **total across the streaming session**: an instruction costs 1 fuel;
    scanning host calls (`CRC32`, `XOR_FOLD`, `REDUCE_SUM`) charge their `len`
    against the same budget (matching existing VM accounting), and `MEM_READ`/
    `MEM_WRITE`/`INPUT_LEN` cost 1 instruction each. Exhaustion at any chunk
-   sets `RT_ERR_FUEL`, aborts/clears the session, discards output (`OUT_LEN=0`),
-   and preserves published modules. A module's header `fuel_budget` MUST be ≤
-   discovered `MAX_INSTRUCTION_BUDGET`; stream chunk count is not capped by
-   arena size but total fuel bounds work deterministically.
+   sets `RT_ERR_FUEL` and aborts/clears the session and any pending output per
+   error-termination rule 8, and preserves published modules. A module's header
+   `fuel_budget` MUST be ≤ discovered `MAX_INSTRUCTION_BUDGET`; stream chunk
+   count is not capped by arena size but total fuel bounds work deterministically.
 5. Zero-chunk stream: `EXEC_BEGIN` followed immediately by `EXEC_END` is legal
    and represents an empty input stream; the finalization pass sees `in_len=0`.
    Empty chunks are not allowed for `EXEC_CHUNK` (`len=0` → `BAD_PAYLOAD/
-   LENGTH`); use `EXEC_END`.
+   LENGTH`, aborting/clearing the session per rule 8); use `EXEC_END`.
 6. A module with `mem_ceiling < STREAM_WINDOW_BYTES` has no persistent-state
 region above the zeroed window; it is legal for per-chunk/empty-stream work
 only if chunks are ≤ `mem_ceiling`, and its below-ceiling bytes are zeroed each
@@ -613,6 +631,25 @@ chunk. Modules intending cross-chunk state MUST declare
    `RESULT` does not require FIFO reads. Pending output is invalidated (reads
    become 0, `OUT_LEN` resets on next job) by `RT_EXEC`, `RT_EXEC_BEGIN`,
    `RT_CANCEL`, any `UNLOAD`, `CTRL.CANCEL`, `CTRL.CLEAR`, and all reset paths.
+8. **Error termination (normative):** any error outcome from an active
+   `RT_EXEC_CHUNK` or `RT_EXEC_END` **aborts and clears the active session**
+   (matching the bridge `clear_exec` error path). This includes VM errors
+   `WPU_RT_ERR_FUEL` (11), `WPU_RT_ERR_BOUNDS` (12), `WPU_RT_ERR_TRAP` (13),
+   and `WPU_RT_ERR_CAP` (14); output publication overflow
+   `WPU_S1F_ERR_OVERFLOW` (code 4, `RT_ERR_OVERFLOW`); and payload/length/size
+   errors `WPU_RT_ERR_BAD_PAYLOAD` (16), `WPU_S1F_ERR_LENGTH` (2), and
+   `WPU_S1F_ERR_TOO_BIG` (3) (including zero-length or oversized chunks and
+   malformed `RT_EXEC_END` payloads). On such an error the device aborts any in-flight
+   worker, clears the active session and all pending output, sets terminal
+   `STATUS=ERR|code`, `RESULT=WPU_ERR_*` detail when defined (otherwise 0), and
+   `OUT_LEN=0`; published modules are preserved and no partial output is
+   drainable. The device is then idle with no active session, so `LOAD_*`,
+   `RT_EXEC`, `RT_EXEC_BEGIN`, and `RT_UNLOAD` are legal without a prior
+   `RT_CANCEL`; a subsequent `RT_EXEC_CHUNK`/`RT_EXEC_END` without a new
+   `RT_EXEC_BEGIN` returns `RT_ERR_BAD_STATE`. `RT_ERR_BAD_STATE` observed when
+   no session is active leaves state unchanged. `CTRL.CANCEL`/`RT_CANCEL`
+   terminate an active session with `RT_ERR_CANCELLED` (or perform idle cleanup)
+   as specified in §3.4.3.
 
 #### 3.4.3 Cancel / Unload
 
@@ -759,8 +796,11 @@ extended from legacy stream ops to **all** fast-plane commands:
    `WOZIX_NO_OFFLOAD=1` gate all paths before any hardware access.
 5. **Release ordering:** close the lease fd first, then unlink the lease path
    only if its recorded PID still equals self (the existing safe
-   `s1_lock_release`/`s1_lease_release` pattern); never delete the lockfile.
-   Reclaim lock release follows the same close-then-check-unlink rule.
+   `s1_lock_release`/`s1_lease_release` pattern); **never unlink another owner's
+   lockfile**. Reclaim-lock (`.rlk`) release follows the same
+   close-then-check-unlink rule: close the `.rlk` fd, then unlink `.rlk` only if
+   its recorded PID still equals self; never unlink a `.rlk` or lease file owned
+   by another PID.
 6. **Crash recovery invariants:** if the owner is `SIGKILL`ed mid-load, during
    verify, during publish, mid-`EXEC_CHUNK`, or during output drain:
    - the kernel closes the lease fd; the PID is dead (or PID-reused slot is
@@ -879,12 +919,18 @@ Normative behavior:
   if 64 KiB cannot fit, report the exact fuel limit and use 4/16 KiB for the
   3-way table while recording the 64 KiB fallback honestly rather than raising
   the ABI cap silently).
-- **Output:** compact 32-bit count in `RESULT`, and the module writes the same
-  count as 4-byte little-endian at arena offset 0 with `WPU_CAP_OUT_LEN` set
-  so `EXEC_END` publishes `OUT_LEN=4`; guest validates both agree with the
-  host oracle. (If `max_out_len=0` is used for scalar-only, count is still in
-  `RESULT`; the frozen fixture uses `OUT_LEN=4` to exercise compact output
-  drain.)
+- **Output:** compact 32-bit count always returned in `RESULT`. The module
+  header **MUST clear `WPU_CAP_OUT_LEN` (bit6)**: with that bit clear §3.4.1/
+  §3.4.2 use `actual = max_out_len`, so output length is controlled by the
+  guest and is independent of the 32-bit count. The module writes the same
+  count as 4-byte little-endian at arena offset 0. The frozen compact-output
+  fixture uses `max_out_len=4`, so `EXEC_END` publishes `OUT_LEN=4` (the 4-byte
+  LE count at arena `[0..3]`) while `RESULT` independently carries the full
+  count (a count > 4 is valid and does not trigger `RT_ERR_OVERFLOW`). With
+  `max_out_len=0` the same module is scalar-only: `OUT_LEN=0`, no FIFO drain,
+  and the count remains in `RESULT`. The frozen fixture uses only
+  `max_out_len ∈ {4, 0}`; guest validates that the count in `RESULT` and the
+  4-byte output (when `OUT_LEN=4`) agree with the host oracle.
 - **Oracle:** host C reference (and simple Python cross-check) computing
   overlapping count over the exact fixture bytes; must match byte-for-byte and
   count-for-count for every chunking, size, and tier. Include expected values
