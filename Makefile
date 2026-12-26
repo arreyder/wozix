@@ -714,7 +714,7 @@ $(BIN)/maux-llvm/a2proactive.bin: apps/maux/a2proactive.c \
     firmware/wpu-fpga/include/a2fpga_proactive.h $(MAUX_APP_HDRS) \
     $(MAUX_SDK)/libmaux.a $(MAUX_SDK)/crt0.o sdk/maux/llvm-mos/link.ld $(MAUX_LLVM)
 	@mkdir -p $(@D)
-	$(MAUX_LLVM) -Oz -Ifirmware/wpu-fpga/include \
+	$(MAUX_LLVM) -Oz -DA2FPGA_SDK_DIRECT_MMIO -Ifirmware/wpu-fpga/include \
 	    -Wl,-Map=$(@:.bin=.map) -o $@ apps/maux/a2proactive.c \
 	    firmware/wpu-fpga/src/a2fpga_proactive_sdk.c \
 	    $(A2FPGA_SDK_SRC) $(A2FPGA_MAUX_SRC)

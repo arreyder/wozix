@@ -44,6 +44,18 @@
  * length that does not match the ARM falls back to the software CRC,
  * which honors the seed latched at ARM (a mismatched seed can therefore
  * never produce a wrong digest).
+ *
+ * A2-3771 transport path.  The default build routes every side-port byte
+ * through the caller-supplied a2f_sdk_io_t callbacks, which is required
+ * for host harnesses and custom transports.  Firmware/maux images that
+ * know the card is memory/I/O mapped at A2F_CARD_WINDOW_BASE may compile
+ * this translation unit with -DA2FPGA_SDK_DIRECT_MMIO: side-port reads
+ * and writes then become volatile absolute loads/stores (with the base
+ * overridable via A2FPGA_SDK_DIRECT_BASE for tests) so continuation does
+ * not pay two indirect calls per register byte.  The public contract and
+ * fail-closed checks are identical in both modes.  a2fpga_proactive_abort()
+ * gives an ownership/bank hook a fail-closed way to disarm the card and
+ * prevent a later snapshot from reporting a stale chain.
  */
 #ifndef A2FPGA_PROACTIVE_SDK_H
 #define A2FPGA_PROACTIVE_SDK_H
@@ -124,6 +136,13 @@ int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed);
  * (pinned main RAM); A2F_PRO_BANK_UNKNOWN is refused.  Returns
  * A2F_PRO_SDK_ABSENT without a card. */
 int a2fpga_proactive_bank(a2f_pro_sdk_t *s, uint8_t bank);
+
+/* A2-3771 fail-closed abort: selects the proactive page, writes
+ * CTRL.DISARM, and marks the current chain incomplete so that a later
+ * a2fpga_proactive_snapshot() can never report a stale/detached window
+ * as a hardware or single-block software result.  Returns
+ * A2F_PRO_SDK_ABSENT without a card. */
+int a2fpga_proactive_abort(a2f_pro_sdk_t *s);
 
 /* A2-1889: the streaming counters the card exposes (write counts since
  * ARM).  `moved` is the drained/observed count (the RTL tape's `adv`),

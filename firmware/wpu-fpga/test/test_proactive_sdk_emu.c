@@ -328,10 +328,77 @@ static int run_trace(const char *path)
     return 0;
 }
 
+/* A2-3771: 8 x 512 B sequential-read chain guest.  The HW result must
+ * match an independent host CRC32 over the same evolving pattern, the
+ * cumulative TOTAL must be 4096, and the engine must have drained all
+ * 4096 observed writes.  Prints the measured 65C02 cycle total so the
+ * SDK transport path can be compared directly. */
+static int run_chain(const char *path)
+{
+    uint32_t expect;
+    uint32_t crc, total;
+    uint8_t via_hw, present, dirty0, blocks, magic;
+    uint8_t buf[4096];
+    uint8_t v = 1u;
+    uint32_t i;
+    uint32_t expected_total;
+    uint64_t cycles = 0u;
+    uint64_t engine = 0u;
+
+    if (guest_exec(path, 1, &cycles, &engine) != 0) {
+        return 1;
+    }
+    crc = (uint32_t)B.main_ram[0x0300] |
+          ((uint32_t)B.main_ram[0x0301] << 8) |
+          ((uint32_t)B.main_ram[0x0302] << 16) |
+          ((uint32_t)B.main_ram[0x0303] << 24);
+    via_hw = B.main_ram[0x0304];
+    present = B.main_ram[0x0305];
+    total = (uint32_t)B.main_ram[0x0306] |
+            ((uint32_t)B.main_ram[0x0307] << 8) |
+            ((uint32_t)B.main_ram[0x0308] << 16) |
+            ((uint32_t)B.main_ram[0x0309] << 24);
+    dirty0 = B.main_ram[0x030A];
+    blocks = B.main_ram[0x030B];
+    magic = B.main_ram[0x030F];
+
+    if (blocks == 0u || blocks > 8u) {
+        fprintf(stderr, "sdk-emu chain: FAIL bad block count %u\n", blocks);
+        return 1;
+    }
+    expected_total = (uint32_t)blocks * 512u;
+    for (i = 0u; i < expected_total; i++) {
+        buf[i] = v;
+        v = (uint8_t)((uint8_t)(v << 1) ^ (uint8_t)(v >> 7) ^ 0x3Du);
+    }
+    expect = a2f_pro_crc32(buf, expected_total);
+
+    printf("sdk-emu chain : pc=halted crc=%08x expect=%08x via_hw=%u "
+           "present=%u total=%lu dirty0=%02x blocks=%u magic=%02x "
+           "cycles=%llu engine=%llu\n",
+           crc, expect, via_hw, present, (unsigned long)total, dirty0,
+           blocks, magic, (unsigned long long)cycles,
+           (unsigned long long)engine);
+
+    if (crc != expect || magic != 0x5Au || present != 1u || via_hw != 1u ||
+        total != expected_total || dirty0 != 0xFFu ||
+        engine != expected_total) {
+        fprintf(stderr, "sdk-emu chain: FAIL (crc=%08x/%08x magic=%02x "
+                        "present=%u via_hw=%u total=%lu/%lu dirty0=%02x "
+                        "blocks=%u engine=%llu/%lu)\n",
+                crc, expect, magic, present, via_hw, (unsigned long)total,
+                (unsigned long)expected_total, dirty0, blocks,
+                (unsigned long long)engine, (unsigned long)expected_total);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
-        fprintf(stderr, "usage: %s IMAGE.bin card|absent|trace\n", argv[0]);
+        fprintf(stderr, "usage: %s IMAGE.bin card|absent|trace|chain\n",
+                argv[0]);
         return 2;
     }
     if (strcmp(argv[2], "card") == 0) {
@@ -343,6 +410,9 @@ int main(int argc, char **argv)
     if (strcmp(argv[2], "trace") == 0) {
         return run_trace(argv[1]);
     }
-    fprintf(stderr, "sdk-emu: mode must be card, absent or trace\n");
+    if (strcmp(argv[2], "chain") == 0) {
+        return run_chain(argv[1]);
+    }
+    fprintf(stderr, "sdk-emu: mode must be card, absent, trace or chain\n");
     return 2;
 }

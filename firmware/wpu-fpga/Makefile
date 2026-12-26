@@ -82,6 +82,9 @@ PRO_SDK_SRC  := src/a2fpga_proactive_sdk.c
 PRO_SDK_HDR  := include/a2fpga_proactive_sdk.h
 PRO_TRACE_HDR := include/a2fpga_proactive_trace.h
 PRO_SDK_TEST := test/test_a2fpga_proactive_sdk.c
+PRO_FS_SRC   := src/a2fpga_proactive_fs.c
+PRO_FS_HDR   := include/a2fpga_proactive_fs.h
+PRO_FS_TEST  := test/test_a2fpga_proactive_fs.c
 PRO_TRACE_TEST := test/test_proactive_trace_parity.c
 PRO_RTL   := rtl/a2fpga_proactive.v
 PRO_TB    := rtl/tb_a2fpga_proactive.v
@@ -133,7 +136,8 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_proactive build/test_proactive_seq build/test_proactive_sdk \
       build/test_proactive_trace_parity build/test_a2fpga_coproc_window \
       build/test_proactive_multired build/test_proactive_chain \
-      build/test_chained_workload build/bench_chained_cpu
+      build/test_chained_workload build/bench_chained_cpu \
+      build/test_proactive_fs
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -158,6 +162,7 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/test_proactive_chain
 	./build/test_chained_workload
 	./build/bench_chained_cpu
+	./build/test_proactive_fs
 	python3 -I -B test/bench_zero_copy_cycles.py
 	python3 -I -B test/bench_zero_copy_cycles.py --negative-control
 	sh test/check_gh18.sh
@@ -181,7 +186,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_proactive_asan build/test_proactive_seq_asan \
            build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan \
            build/test_a2fpga_coproc_window_asan build/test_proactive_chain_asan \
-           build/test_chained_workload_asan
+           build/test_chained_workload_asan build/test_proactive_fs_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -204,6 +209,7 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_a2fpga_coproc_window_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_chain_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_chained_workload_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_fs_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # A2-1891 positive-path parity gate: the committed a2tapctl CLI against
@@ -404,6 +410,7 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	@if [ -x $(MOS_MAUX) ] && [ -x $(PRO_LLD) ] && \
 	   [ -f $(PRO_LLVM)/mos-platform/common/lib/libinit-stack.a ]; then \
 	  $(MAKE) --no-print-directory sdk-emu; \
+	  $(MAKE) --no-print-directory fs-snoop-check; \
 	else \
 	  echo "rtl-check: 65C02 toolchain not present -- SDK guest-image execution SKIPPED"; \
 	fi
@@ -566,6 +573,43 @@ build/proactive-sdk-guest-trace.bin: build/proactive_sdk_guest_trace.o \
 	python3 test/extract_flat_elf.py build/proactive-sdk-guest-trace.elf \
 	    --vaddr 0x1000 --out $@
 
+# A2-3771: sequential FS-read chain guest (8 x 512 B) for the
+# transport-overhead A/B.  Two SDK objects are built from the same
+# source: portable (a2f_sdk_io_t callbacks) and direct MMIO.
+build/proactive_chain_guest.o: test/proactive_chain_guest.c $(PRO_SDK_HDR) $(PRO_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) -Iinclude -c -o $@ test/proactive_chain_guest.c
+
+build/proactive_chain_sdk_portable.o: $(PRO_SDK_SRC) $(PRO_SDK_HDR) $(PRO_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) -Iinclude -c -o $@ $(PRO_SDK_SRC)
+
+build/proactive_chain_sdk_direct.o: $(PRO_SDK_SRC) $(PRO_SDK_HDR) $(PRO_HDR)
+	mkdir -p build
+	$(MOS_MAUX) -Oz -fno-lto -ffreestanding -nostdlib $(PRO_GC_CFLAGS) -DA2FPGA_SDK_DIRECT_MMIO -Iinclude -c -o $@ $(PRO_SDK_SRC)
+
+build/proactive-chain-guest-portable.bin: build/proactive_chain_guest.o \
+                                         build/proactive_chain_sdk_portable.o \
+                                         build/proactive_sdk_start.o \
+                                         build/proactive_sdk_rt.o
+	$(PRO_LLD) $(PRO_GC_LDFLAGS) --image-base=0 -Ttext=0x1000 --defsym=__stack=0x2FEF \
+	    $(PRO_RC_DEFS) -o build/proactive-chain-guest-portable.elf \
+	    build/proactive_sdk_start.o build/proactive_chain_guest.o \
+	    build/proactive_chain_sdk_portable.o build/proactive_sdk_rt.o $(PRO_RT_LIBS)
+	python3 test/extract_flat_elf.py build/proactive-chain-guest-portable.elf \
+	    --vaddr 0x1000 --out $@
+
+build/proactive-chain-guest-direct.bin: build/proactive_chain_guest.o \
+                                       build/proactive_chain_sdk_direct.o \
+                                       build/proactive_sdk_start.o \
+                                       build/proactive_sdk_rt.o
+	$(PRO_LLD) $(PRO_GC_LDFLAGS) --image-base=0 -Ttext=0x1000 --defsym=__stack=0x2FEF \
+	    $(PRO_RC_DEFS) -o build/proactive-chain-guest-direct.elf \
+	    build/proactive_sdk_start.o build/proactive_chain_guest.o \
+	    build/proactive_chain_sdk_direct.o build/proactive_sdk_rt.o $(PRO_RT_LIBS)
+	python3 test/extract_flat_elf.py build/proactive-chain-guest-direct.elf \
+	    --vaddr 0x1000 --out $@
+
 build/test_proactive_sdk_emu: $(PRO_SDK_EMU) $(PRO_CASES) $(HARNESS_HDR) \
                               $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) \
                               build/vrEmu6502.o $(RDC_HDR) $(CARD_HDR)
@@ -573,11 +617,30 @@ build/test_proactive_sdk_emu: $(PRO_SDK_EMU) $(PRO_CASES) $(HARNESS_HDR) \
 	$(CC) $(CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) -o $@ \
 	    $(PRO_SDK_EMU) $(PRO_SRC) $(RDC_SRC) $(TRACE_SRC) build/vrEmu6502.o
 
-.PHONY: sdk-emu
+.PHONY: sdk-emu fs-snoop-check
 sdk-emu: build/proactive-sdk-guest.bin build/proactive-sdk-guest-trace.bin \
          build/test_proactive_sdk_emu
 	sh $(PRO_SDK_SCRIPT) ./build/test_proactive_sdk_emu \
 	    build/proactive-sdk-guest.bin build/proactive-sdk-guest-trace.bin
+
+# A2-3771: host + EMU chain benchmark (portable callbacks vs direct
+# MMIO).  Both images must produce the same digest and TOTAL; the
+# direct image is compared by cycle count.
+fs-snoop-check: build/test_proactive_fs \
+                build/proactive-chain-guest-portable.bin \
+                build/proactive-chain-guest-direct.bin \
+                build/test_proactive_sdk_emu
+	./build/test_proactive_fs
+	./build/test_proactive_sdk_emu build/proactive-chain-guest-portable.bin chain
+	./build/test_proactive_sdk_emu build/proactive-chain-guest-direct.bin chain
+	python3 test/check_gh19_layout.py \
+	    build/proactive-chain-guest-portable.elf \
+	    build/proactive-chain-guest-portable.bin --load 0x1000 \
+	    --window-base 0x4000 --window-len 0x400
+	python3 test/check_gh19_layout.py \
+	    build/proactive-chain-guest-direct.elf \
+	    build/proactive-chain-guest-direct.bin --load 0x1000 \
+	    --window-base 0x4000 --window-len 0x400
 
 # A2-1897: GH19 Phase-6 closeout chain -- HOST SDK parity, EMU guest
 # trace parity, RTL held-out tb, Fmax/fit gates, size/stack gates and the
@@ -741,6 +804,19 @@ build/test_proactive_sdk_asan: $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC) \
                                $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_SDK_TEST) $(PRO_SDK_SRC) $(PRO_SRC)
+
+# A2-3771: sequential FS read-buffer snoop session prototype + transport
+# callback accounting against the executable card model.
+build/test_proactive_fs: $(PRO_FS_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC) \
+                          $(PRO_FS_HDR) $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_FS_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC)
+
+build/test_proactive_fs_asan: $(PRO_FS_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) \
+                               $(PRO_SRC) $(PRO_FS_HDR) $(PRO_SDK_HDR) \
+                               $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_FS_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC)
 
 # A2-1889: HOST parity of the SDK decode path against the held-out tape.
 build/proactive-vectors/heldout/exp_crc.hex: build/gen_proactive_vectors

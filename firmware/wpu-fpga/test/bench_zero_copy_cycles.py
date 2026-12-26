@@ -24,8 +24,12 @@ zero-copy fixed cost from the actual sources under test:
     routine yet, so its accesses are counted from the header layout
     using the same helpers: 4 x rreg32 + 1 x rreg = 22 accesses.
     ARM_CONTINUE is counted conservatively over its whole body
-    (including the failure-path DISARM guard): 9 wreg + 4 rreg = 26
-    accesses; TOTAL0..3 is one sdk_rreg32 burst = 5 accesses.
+    (including the failure-path DISARM guard and page selection).  Since
+    A2-3771 it stages BASE_LO..IDTAG and reads LATCH/EPOCH through
+    auto-increment bursts, so the count includes raw sdk_wr/sdk_rd byte
+    accesses as well as helper calls: 3 wreg + 2 rreg + 8 wr + 2 rd +
+    1 page select = 21 accesses (down from 26); TOTAL0..3 is one
+    sdk_rreg32 burst = 5 accesses.
   * src/a2fpga_proactive.c -- must handle the multi-reducer, TOTAL and
     CAPS2 register ranges and define the continuation path (features
     present in the model, wired into make test).
@@ -66,9 +70,9 @@ CHAIN_BLOCK_BYTES = 512
 CHAIN_SIZES = [4096, 16384]
 FIFO_COPY_LOW = 11.0
 FIFO_COPY_HIGH = 14.0
-# A2-3689 chained derivation: ARM 18 + (blocks-1)*continue 26 +
+# A2-3689/A2-3771 chained derivation: ARM 18 + (blocks-1)*continue 21 +
 # query 37 + multi-reducer 22 + poll 2 + TOTAL 5 accesses, x 18 cyc.
-CHAIN_RATCHET_CYCLES = {4096: 4788, 16384: 16020}
+CHAIN_RATCHET_CYCLES = {4096: 4158, 16384: 13230}
 REG_NAMES = ["SUM0", "SUM3", "XOR", "NL0", "NL3", "ZERO0", "ZERO3",
              "HI0", "HI3"]
 CHAIN_REG_NAMES = ["TOTAL0", "TOTAL1", "TOTAL2", "TOTAL3", "CAPS2"]
@@ -148,14 +152,20 @@ def derive(header_text, model_text, sdk_text):
     if "0x80u" not in r32:
         raise GateFail("sdk: sdk_rreg32 auto-increment shape changed")
 
-    def acc_of(body):
-        return (2 * count_calls(body, "sdk_wreg") +
-                2 * count_calls(body, "sdk_rreg") +
-                4 * count_calls(body, "sdk_rreg16") +
-                5 * count_calls(body, "sdk_rreg32"))
+    def acc_of(body, include_raw=False):
+        n = (2 * count_calls(body, "sdk_wreg") +
+             2 * count_calls(body, "sdk_rreg") +
+             4 * count_calls(body, "sdk_rreg16") +
+             5 * count_calls(body, "sdk_rreg32"))
+        if include_raw:
+            n += count_calls(body, "sdk_wr") + \
+                 count_calls(body, "sdk_rd")
+            if "sdk_page_pro(" in body:
+                n += 1
+        return n
 
     arm_acc = acc_of(arm)
-    cont_acc = acc_of(cont)
+    cont_acc = acc_of(cont, include_raw=True)
     total_read_acc = acc_of(total_fn)
     if total_read_acc != 5:
         raise GateFail("sdk: TOTAL readback shape changed (%d accesses)" %

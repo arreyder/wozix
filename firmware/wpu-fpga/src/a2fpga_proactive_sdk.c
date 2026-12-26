@@ -12,6 +12,24 @@
 
 #define PRO_SDK_WINDOW A2F_CARD_WINDOW_BASE
 
+#if defined(A2FPGA_SDK_DIRECT_MMIO)
+/* A2-3771: firmware/maux builds can inline the slot-4 side-port into
+ * volatile absolute accesses.  This is the same address the maux
+ * transport pokes; only RAMRD/RAMWRT softswitch writes are special in
+ * a2fpga_maux.c, so the $C0CC-$C0CF window is safe to touch directly. */
+#ifndef A2FPGA_SDK_DIRECT_BASE
+#define A2FPGA_SDK_DIRECT_BASE PRO_SDK_WINDOW
+#endif
+#define sdk_wr(s, ext_off, v)                                                \
+    do {                                                                     \
+        (void)(s);                                                           \
+        *(volatile uint8_t *)(uint16_t)((uint16_t)(A2FPGA_SDK_DIRECT_BASE) + \
+                                        (uint8_t)(ext_off)) = (uint8_t)(v);  \
+    } while (0)
+#define sdk_rd(s, ext_off)                                                   \
+    (*(volatile uint8_t *)(uint16_t)((uint16_t)(A2FPGA_SDK_DIRECT_BASE) +   \
+                                     (uint8_t)(ext_off)))
+#else
 static void sdk_wr(a2f_pro_sdk_t *s, uint8_t ext_off, uint8_t v)
 {
     s->io->write(s->io->ctx, (uint16_t)(PRO_SDK_WINDOW + ext_off), v);
@@ -21,6 +39,7 @@ static uint8_t sdk_rd(a2f_pro_sdk_t *s, uint8_t ext_off)
 {
     return s->io->read(s->io->ctx, (uint16_t)(PRO_SDK_WINDOW + ext_off));
 }
+#endif
 
 /* A2-1913: the proactive side-port (0xC-0xE) is only visible in the
  * proactive page of the shared single-slot window.  Every public entry
@@ -29,9 +48,7 @@ static uint8_t sdk_rd(a2f_pro_sdk_t *s, uint8_t ext_off)
  * tap RTL and ignored by the engine model, so it is safe in both. */
 static void sdk_page_pro(a2f_pro_sdk_t *s)
 {
-    s->io->write(s->io->ctx,
-                 (uint16_t)(PRO_SDK_WINDOW + A2F_PRO_EXT_BANK),
-                 A2F_PRO_EXT_BANK_PRO);
+    sdk_wr(s, A2F_PRO_EXT_BANK, A2F_PRO_EXT_BANK_PRO);
 }
 
 /* one register access: index then data */
@@ -160,8 +177,26 @@ int a2fpga_proactive_bank(a2f_pro_sdk_t *s, uint8_t bank)
     if (!s->present) {
         return A2F_PRO_SDK_ABSENT;
     }
+    sdk_page_pro(s); /* A2-3771: bank hooks must not depend on prior page */
     s->bank = bank;
     sdk_wreg(s, A2F_PRO_REG_BANK, bank);
+    return A2F_PRO_SDK_OK;
+}
+
+int a2fpga_proactive_abort(a2f_pro_sdk_t *s)
+{
+    if (s == NULL || s->io == NULL) {
+        return -1;
+    }
+    if (!s->present) {
+        return A2F_PRO_SDK_ABSENT;
+    }
+    sdk_page_pro(s);
+    sdk_wreg(s, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_DISARM);
+    /* Any subsequent snapshot must fail closed rather than fall back to
+     * a single block with partial-chain semantics. */
+    s->chain = 1u;
+    s->chain_windows = 0u;
     return A2F_PRO_SDK_OK;
 }
 
@@ -287,17 +322,22 @@ int a2fpga_proactive_arm_continue(a2f_pro_sdk_t *s, uint16_t base,
     s->chain = 1u; /* any continuation request disables single-block fallback */
     ep0 = sdk_rreg(s, A2F_PRO_REG_EPOCH);
     sdk_wreg(s, A2F_PRO_REG_BANK, s->bank);
-    sdk_wreg(s, A2F_PRO_REG_BASE_LO, (uint8_t)(base & 0xFFu));
-    sdk_wreg(s, A2F_PRO_REG_BASE_HI, (uint8_t)(base >> 8));
-    sdk_wreg(s, A2F_PRO_REG_LEN_LO, (uint8_t)(len & 0xFFu));
-    sdk_wreg(s, A2F_PRO_REG_LEN_HI, (uint8_t)(len >> 8));
-    sdk_wreg(s, A2F_PRO_REG_GEN, s->gen);
-    sdk_wreg(s, A2F_PRO_REG_IDTAG, s->id);
+    /* A2-3771: BASE_LO..IDTAG are contiguous; burst them through the
+     * auto-increment window instead of six index+data pairs (12 bytes
+     * -> 7 side-port accesses).  LATCH/EPOCH are contiguous too. */
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_BASE_LO | 0x80u));
+    sdk_wr(s, A2F_PRO_EXT_DATA, (uint8_t)(base & 0xFFu));
+    sdk_wr(s, A2F_PRO_EXT_DATA, (uint8_t)(base >> 8));
+    sdk_wr(s, A2F_PRO_EXT_DATA, (uint8_t)(len & 0xFFu));
+    sdk_wr(s, A2F_PRO_EXT_DATA, (uint8_t)(len >> 8));
+    sdk_wr(s, A2F_PRO_EXT_DATA, s->gen);
+    sdk_wr(s, A2F_PRO_EXT_DATA, s->id);
     sdk_wreg(s, A2F_PRO_REG_CTRL, A2F_PRO_CTRL_ARM_CONTINUE);
 
     st = sdk_rreg(s, A2F_PRO_REG_STATUS);
-    ep1 = sdk_rreg(s, A2F_PRO_REG_EPOCH);
-    latch = sdk_rreg(s, A2F_PRO_REG_LATCH);
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_LATCH | 0x80u));
+    latch = sdk_rd(s, A2F_PRO_EXT_DATA);
+    ep1 = sdk_rd(s, A2F_PRO_EXT_DATA);
     if ((st & A2F_PRO_ST_ERR) != 0u) {
         return A2F_PRO_SDK_INVALID;
     }
