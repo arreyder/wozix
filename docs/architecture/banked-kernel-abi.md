@@ -97,8 +97,8 @@ of both the limit and the caller's stack and IRQ paths.
 
 | Area | Start | End | Limit | Free / floor |
 |---|---|---|---|---:|
-| Flat main kernel | $2000 | `KSEG_LOW` $A3E5 | PT_HOLD $A7E8 | **1027** |
-| LSEG, main low RAM | $1300 | $1A84 | $1B00 | 124 |
+| Flat main kernel | $2000 | `KSEG_LOW` $A40C | PT_HOLD $A7E8 | **988** |
+| LSEG, main low RAM | $1300 | $1A64 | $1B00 | 156 |
 | LSEG2, LC Bank 2 | $D000 | $D307 | $D400 | 249 |
 | KSEG, LC Bank 2 (`kdevblk.s`, `kstmask.s`, `ksockctl.s`) | $D400 | $DFB8 | $E000 | 72 |
 | Bank 1 island, LC Bank 1 (A2-1085/1090) | $D000 | $D8DE | $E000 | 1,826 |

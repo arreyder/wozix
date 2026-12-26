@@ -19,7 +19,7 @@ free byte), matching the gates.
     python3 -I -B scripts/check-lc-map.py
 
 All three PASS on the current direct build; the first prints the free-byte
-budgets quoted below (`flat: 1027 B free (floor 512)`, `LSEG: 124`,
+budgets quoted below (`flat: 988 B free (floor 512)`, `LSEG: 156`,
 `LSEG2: 249`, `KSEG: 72`, `__init: 29`, `kernel ZP: 3`).
 
 A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`
@@ -70,7 +70,7 @@ A2-3729 added the SYS_XUNLINK change (PR #66); A2-3743 remeasured it on
 below `$BCB0`) and `$AEC7` `--tmpfs` (+64 B over `$AE87`, 3561 B below). The
 same growth moves `pd`'s low byte from main's `$F5`/`$E1` to `$3B` plain /
 `$21` `--tmpfs`. The
-direct flat kernel ends at `$A3E5` (1027 B free on both).
+direct flat kernel ended at `$A3E5` (1027 B free on both at 85ae8ab0); A2-3765's SYS_GETDENTS net +39 B moves it to `$A40C` (988 B free on both).
 
 The A2-3525 build adds kernel patch 0060 (`ksockctl.s` in KSEG for the
 quota-aware socket control ops). A2-3695 measured it rebased onto trunk
@@ -126,10 +126,10 @@ on both plain and `--tmpfs` builds.
 |---|---|---|
 | Zero page / stack / vectors | `$0000-$0FFF` | page-one vectors `$0140-$0177`; `COPYIN_LC` staging `$0A00-$0ABF` |
 | Resident glue | `$1000-$12FC` | 768 B reserved, 3 B spare |
-| LSEG | `$1300-$1A84` | **124 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
+| LSEG | `$1300-$1A64` | **156 B free** to `$1B00` (floor 67); ordinary main RAM, callable with JSR/RTS |
 | LSEG2 staging | `$1B00` | copied to LC Bank 2 by `__init`, then reused |
-| Flat kernel | `$2000-$A3E5` | 33,765 B (`KSEG_LOW`; the direct kernel build); **1027 B free** to `PT_HOLD` `$A7E8` |
-| Flat reserve | `$A3E5-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (1027 B now) |
+| Flat kernel | `$2000-$A40C` | 33,804 B (`KSEG_LOW`; the direct kernel build); **988 B free** to `PT_HOLD` `$A7E8` |
+| Flat reserve | `$A40C-$A7E7` | the **≥512 B** flat reserve gate's protected headroom (988 B now) |
 | `__init` | `$A800-$B3E2` | **29 B free** to `$B400` (floor 3) |
 | Kernel staging + global page | `$B400-$BFFF` | `$B400-$B7FF` KSEG staging then `__init` BSS (`$B7C8`); `$B800-$BBFF` staging then driver-loader buffers (`$BB4B`); `$BC00-$BFFF` staging, `$BF00-$BFFF` the global page |
 | Kernel high ZP | `$D0-$100` | **3 B free** (`$F2`, `$FD`, `$FE`); process `$D0-$DF`, scheduler `$E0-$EE`, cwd `$EF-$F1`, calls `$F3-$FC` |
