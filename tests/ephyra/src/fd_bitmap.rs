@@ -444,7 +444,9 @@ fn kernel_image(mode: FdMut) -> Result<Vec<u8>, String> {
     match mode {
         FdMut::Clean => {}
         FdMut::NoSetBit => {
-            let o = find_once(&img, set, 0x60, &[0x1D, 0xB5, 0x24, 0x9D, 0xB5, 0x24], "NoSetBit")?;
+            // `ora K_FD_BMAP,x; sta K_FD_BMAP,x`, at the listing's address.
+            let [lo, hi] = sym["K_FD_BMAP"].to_le_bytes();
+            let o = find_once(&img, set, 0x60, &[0x1D, lo, hi, 0x9D, lo, hi], "NoSetBit")?;
             for b in &mut img[o + 3..o + 6] {
                 *b = 0xEA;
             }
