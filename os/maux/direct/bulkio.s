@@ -73,7 +73,7 @@ tmpfs_bulk_bank = * + 1         ; the live bulk bank, zero page $52
         sta BULK_BANK
         ldy K_CPY_LEN           ; Y = low byte of the count
         jsr copy
-@finish: stz K_CPY_ERR
+        stz K_CPY_ERR
         rts
 vfs_firmware:
         jmp (P1_VTAB,x)

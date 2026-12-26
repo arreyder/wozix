@@ -180,9 +180,15 @@ back to main. The bank saves $00–1F at $BCB0, uses the linker mailbox
 at $BCD0 and a downward software stack gated to 800 B at $BCE0–BFFF
 (top $C000; the fixed page occupies the 224 B below the gate floor). The caller's
 mailbox is main $BF10. Account separately for copy scratch $F7–FC.
-The linked Bank-59 image ends at `$B6DB` in the merged `--tmpfs` build
-(1493 B below the fixed page `$BCB0`) and at `$B66F` in the plain build
-(1601 B below). A2-3697's `PD_GETDENTS` (`0xDC`) accounts for +1927 B /
+The linked Bank-59 image ends at `$B6F8` in the merged `--tmpfs` build
+(1464 B below the fixed page `$BCB0`) and at `$B68C` in the plain build
+(1572 B below). A2-3826's 16-bit `vfs_copy` batching window spends 29 B
+in Bank 59 on both variants (`b59.bin` 43,266 B `--tmpfs` / 43,194 B
+plain; `bulkio.lc` 253 B `--tmpfs` / 240 B plain, 3 B free in its LC
+page) and moves `pd`'s low byte to `$4E` `--tmpfs` / `$E2` plain; the
+A2-3816-only endpoints were `$B6DB` / `$B66F` and the previous A2-3697
+endpoints were `$B64E` / `$B5DF`.
+A2-3697's `PD_GETDENTS` (`0xDC`) accounts for +1927 B /
 +1790 B over `$AEC7` / `$AEE1` and moves `pd`'s low byte to `$A4`
 `--tmpfs` / `$35` plain. A2-3816 then extends the `pd_zone_src` direct
 path to ordinary full 512 B block reads (`tb_want`/`tb_mode` storage,
