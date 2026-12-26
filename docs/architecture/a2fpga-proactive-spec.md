@@ -163,8 +163,8 @@ same pacing as `a2f_pro_cycle()`).  The commit-time window is latched at
 ARM, faults are sticky until ARM, and the counters wrap like the C
 `uint32_t` fields.
 
-`test/gen_proactive_vectors.c` drives the C contract to produce 23
-golden cases / 38,848 cycle-exact records (256 B, 2 KiB, 16 KiB streams,
+`test/gen_proactive_vectors.c` drives the C contract to produce 43
+golden cases / 52,716 cycle-exact records (256 B, 2 KiB, 16 KiB streams,
 out-of-window writes, stale generation, bad identity, window
 reprogramming, 16-entry FIFO overflow, reorder/overlap, seeded
 multi-window CRC and auto-increment bursts).  `rtl/tb_a2fpga_proactive.v`
@@ -221,3 +221,61 @@ software path.  One bounded headless MAME boot of the staged `ws.hdv`
 (container `a2-1874-smoke`, 0 leftovers) on a stock Enhanced //e with no
 card: `card absent`, `SELFTEST PASS`, `BENCH PASS`, `via_hw=0`,
 `crc=78825239`, `ticks=80`.
+
+## 8. Speculative bounded newline-offset index (gh#52, A2-3802)
+
+The proactive engine captures a bounded line index from the same drained
+write stream as the reducers, with no second CPU feed.  `CAPS` bit 7
+(`A2F_PRO_CAP_LINE_INDEX`) advertises it; `LINE_CAPS` (`$62`) is `$41`
+(version 1, 16 entries) and the contiguous `LINE_FLAGS` (`$63`) through
+`LINE_HI1` (`$76`) block is readable in one 20-byte auto-increment
+burst:
+
+- `LINE_FLAGS`: bit 0 OVERFLOW (>16 LFs), bit 1 UNSUPPORTED (window
+  longer than 512 B), bit 2 COMPLETE (clean committed publication).
+- `LINE_COUNT` (`0..16`) and `LINE_LO0..15` / `LINE_HI0..1` hold the
+  9-bit offsets of `$0A` bytes relative to the armed base.  Count, lows
+  and highs are masked to zero unless COMPLETE is set, so a partial
+  window, stale generation, unknown/switched bank, gap, overwrite, FIFO
+  overflow, reset, DISARM, continuation refusal or fresh ARM never
+  exposes a speculative/partial index.
+- Overflow and unsupported windows are explicit fallback results (not
+  global faults): the exact NL count reducer remains valid and the FS
+  layer returns `A2F_PRO_FS_LINE_OVERFLOW`/`_UNSUPPORTED` with a clean
+  software rescan (`a2f_pro_fs_line_scan`) and an alive session.
+- On the RTL commit edge, a final `$0A` capture writes `line_lo_mem`
+  while `line_lo_q` may be prefetching that same entry; the read path
+  forwards `drain_off[7:0]` for that case, and the FS IRQ guard brackets
+  the whole SDK line-index transaction so an IRQ cannot corrupt
+  `EXT_IDX` mid-burst.  `line_lo_mem` remains a single DPX9B block-RAM
+  primitive (synth-gowin `DPX9B=1`; `check-gowin-fit.py` displays
+  `BSRAM=0` because it counts only `BSRAM*` cell names).
+
+The 65C02 SDK `a2f_pro_sdk_line_index()` checks `CAPS` bit 7 and
+`LINE_CAPS`, brackets the 20-byte burst with two STATUS +
+GEN_LAT..EPOCH guards (checking sticky fault bits before ARMED, then
+session GEN/ID/bank, WRITTEN/LATCH/EPOCH and status), and zeros the
+output on interleaving/IO.  A legacy bitstream without
+`A2F_PRO_CAP_LINE_INDEX` (`CAPS=0x7F`, `LINE_CAPS=0`) returns
+`A2F_PRO_SDK_LINE_UNSUPPORTED`, preserving the FS session for software
+fallback.  `a2f_pro_sdk_newline_count()` uses the same guard shape for
+the existing 32-bit NL reducer.  `test/bench_line_index.c` measures the
+SDK port shape on vrEmu6502: line index lookup 56 accesses = **455
+cycles**, count reducer 36 accesses = **299 cycles** (156-cycle index
+premium), and a software offset rescan of the 512 B target buffer =
+**19,390 cycles** (38 cyc/B; measured 6 valid hits, 2 clean fallbacks,
+104 unused slots, 48 offset bytes returned across the benchmark table).
+The target 512 B lookup is therefore far cheaper than rescanning; net
+savings over the table are **+67,744 cycles** (fallback rows pay the
+lookup overhead `-455` and still require rescan, rather than reporting a
+phantom `sw-line` saving).  The benchmark enforces this stop condition
+and fails if retrieval ever costs more than rescanning.
+
+Evidence: `test/test_a2fpga_proactive_line_index.c` (1125 checks,
+plain + ASan/UBSan), `test/test_a2fpga_proactive_fs.c` (mixed delivery
+chain, including IRQ-guard lock/unlock balance and legacy CAPS
+fallback), `rtl/tb_a2fpga_proactive_line_index.v` (iverilog positive,
+overflow/unsupported, chain reset, stale GEN, overwrite, gap, bank,
+FIFO, DISARM, reset/rearm, commit-edge prefetch forwarding), regenerated
+golden vectors (43 cases / 52,716 stimuli, line registers on every
+readout), and `build/bench_line_index` (plain + ASan).

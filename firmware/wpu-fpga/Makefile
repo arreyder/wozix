@@ -98,6 +98,9 @@ PRO_WC_TEST   := test/test_a2fpga_proactive_wc_crc.c
 PRO_WC_GUEST  := test/wc_crc_guest.c
 PRO_WC_EMU    := test/test_wc_crc_emu.c
 PRO_WC_REPORT := test/wc_crc_report.py
+# gh#52 speculative bounded newline-offset index tests + benchmark
+PRO_LINE_TEST := test/test_a2fpga_proactive_line_index.c
+PRO_LINE_BENCH := test/bench_line_index.c
 PRO_TRACE_TEST := test/test_proactive_trace_parity.c
 PRO_RTL   := rtl/a2fpga_proactive.v
 PRO_TB    := rtl/tb_a2fpga_proactive.v
@@ -151,7 +154,8 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
       build/test_proactive_trace_parity build/test_a2fpga_coproc_window \
       build/test_proactive_multired build/test_proactive_chain \
       build/test_chained_workload build/bench_chained_cpu \
-      build/test_proactive_fs build/test_proactive_wc_crc
+      build/test_proactive_fs build/test_proactive_wc_crc \
+      build/test_proactive_line_index build/bench_line_index
 	./build/test_plain
 	./build/test_bridge
 	./build/test_fuzz
@@ -179,6 +183,8 @@ test: build/test_plain build/test_bridge build/test_fuzz build/a2trace \
 	./build/bench_chained_cpu
 	./build/test_proactive_fs
 	./build/test_proactive_wc_crc
+	./build/test_proactive_line_index
+	./build/bench_line_index
 	python3 -I -B test/bench_zero_copy_cycles.py
 	python3 -I -B test/bench_zero_copy_cycles.py --negative-control
 	sh test/check_gh18.sh
@@ -204,7 +210,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
            build/test_proactive_sdk_asan build/test_proactive_trace_parity_asan \
            build/test_a2fpga_coproc_window_asan build/test_proactive_chain_asan \
            build/test_chained_workload_asan build/test_proactive_fs_asan \
-           build/test_proactive_wc_crc_asan
+           build/test_proactive_wc_crc_asan \
+           build/test_proactive_line_index_asan build/bench_line_index_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_bridge_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_fuzz_asan
@@ -230,6 +237,8 @@ test-asan: build/test_asan build/test_bridge_asan build/test_fuzz_asan \
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_chained_workload_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_fs_asan
 	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_wc_crc_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/test_proactive_line_index_asan
+	ASAN_OPTIONS=detect_leaks=0 ./build/bench_line_index_asan
 	ASAN_OPTIONS=detect_leaks=0 sh test/run_cli_e2e.sh ./build/a2trace_asan build/cli-asan
 
 # A2-1891 positive-path parity gate: the committed a2tapctl CLI against
@@ -418,6 +427,11 @@ rtl-check: build/gen_rtl_vectors build/gen_rtl_vectors_asan build/test_passive_t
 	vvp build/proactive-seq.vvp > build/proactive-seq-rtl.log 2>&1
 	grep -q "proactive-seq-rtl: PASS" build/proactive-seq-rtl.log
 	tail -2 build/proactive-seq-rtl.log
+	iverilog -g2005 -DA2FPGA_SIM -o build/proactive-line-index.vvp $(PRO_RTL) \
+	  rtl/tb_a2fpga_proactive_line_index.v
+	vvp build/proactive-line-index.vvp > build/proactive-line-index-rtl.log 2>&1
+	grep -q "proactive-line-index-rtl: PASS" build/proactive-line-index-rtl.log
+	tail -2 build/proactive-line-index-rtl.log
 	$(MAKE) --no-print-directory chain-check
 	@if [ -x $(MOS_MAUX) ] && [ -x $(PRO_LLD) ] && \
 	   [ -f $(PRO_LLVM)/mos-platform/common/lib/libinit-stack.a ]; then \
@@ -937,6 +951,35 @@ build/test_proactive_wc_crc_asan: $(PRO_WC_TEST) $(PRO_FS_SRC) \
                                   $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)
 	mkdir -p build
 	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_WC_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC)
+
+# gh#52 bounded speculative newline-offset index (model + SDK + FS + RTL)
+build/test_proactive_line_index: $(PRO_LINE_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) \
+                                 $(PRO_SRC) $(PRO_FS_HDR) $(PRO_SDK_HDR) \
+                                 $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(PRO_LINE_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC)
+
+build/test_proactive_line_index_asan: $(PRO_LINE_TEST) $(PRO_FS_SRC) \
+                                       $(PRO_SDK_SRC) $(PRO_SRC) $(PRO_FS_HDR) \
+                                       $(PRO_SDK_HDR) $(PRO_HDR) $(CARD_HDR)
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -o $@ $(PRO_LINE_TEST) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC)
+
+build/bench_line_index: $(PRO_LINE_BENCH) $(PRO_FS_SRC) $(PRO_SDK_SRC) \
+                        $(PRO_SRC) $(PRO_FS_HDR) $(PRO_SDK_HDR) \
+                        $(PRO_HDR) $(CARD_HDR) build/vrEmu6502.o
+	mkdir -p build
+	$(CC) $(CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) \
+	    -o $@ $(PRO_LINE_BENCH) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC) \
+	    build/vrEmu6502.o
+
+build/bench_line_index_asan: $(PRO_LINE_BENCH) $(PRO_FS_SRC) $(PRO_SDK_SRC) \
+                             $(PRO_SRC) $(PRO_FS_HDR) $(PRO_SDK_HDR) \
+                             $(PRO_HDR) $(CARD_HDR) build/vrEmu6502_asan.o
+	mkdir -p build
+	$(CC) $(ASAN_CFLAGS) -Wno-unused-function -Itest -I$(VENDOR_DIR) \
+	    -o $@ $(PRO_LINE_BENCH) $(PRO_FS_SRC) $(PRO_SDK_SRC) $(PRO_SRC) \
+	    build/vrEmu6502_asan.o
 
 # A2-1889: HOST parity of the SDK decode path against the held-out tape.
 build/proactive-vectors/heldout/exp_crc.hex: build/gen_proactive_vectors

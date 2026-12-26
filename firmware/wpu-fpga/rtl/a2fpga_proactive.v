@@ -30,7 +30,7 @@
 module a2fpga_proactive #(
     parameter [7:0] ID   = 8'h50,
     parameter [7:0] VER  = 8'h10,
-    parameter [7:0] CAPS = 8'h7F, /* CRC|DIRTY|TAGS|FIFO|SEED|SEQ|MULTIREDUCE */
+    parameter [7:0] CAPS = 8'hFF, /* CRC|DIRTY|TAGS|FIFO|SEED|SEQ|MULTIREDUCE|LINE_INDEX */
     parameter [15:0] MAX_LEN = 16'h4000,
     parameter [4:0] FIFO_DEPTH = 5'd16
 ) (
@@ -150,6 +150,14 @@ module a2fpga_proactive #(
     localparam [6:0] R_TOTAL2   = 7'h5F;
     localparam [6:0] R_TOTAL3   = 7'h60;
     localparam [6:0] R_CAPS2    = 7'h61;
+    localparam [6:0] R_LINE_CAPS = 7'h62;
+    localparam [6:0] R_LINE_FLAGS = 7'h63;
+    localparam [6:0] R_LINE_COUNT = 7'h64;
+    localparam [6:0] R_LINE_LO0 = 7'h65;
+    localparam [6:0] R_LINE_LO15 = 7'h74;
+    localparam [6:0] R_LINE_HI0 = 7'h75;
+    localparam [6:0] R_LINE_HI1 = 7'h76;
+    localparam [7:0] LINE_CAPS = 8'h41; /* version 1, log2(cap)=4 */
 
     /* register file */
     reg  [7:0]  base_lo, base_hi, len_lo, len_hi;
@@ -180,6 +188,22 @@ module a2fpga_proactive #(
     reg  [31:0] sum_r, nl_r, zero_r, hi_r;
     reg  [7:0]  xor_r;
     reg  [31:0] total_r; /* A2-3689 cumulative chain bytes */
+
+    /* gh#52 speculative newline-offset index.  The 16 low bytes are a
+     * small synchronous-read memory kept on the block-RAM mapping hint
+     * for the fit budget: synth_gowin reports one DPX9B primitive.
+     * check-gowin-fit.py's BSRAM=0 display counts only cells named
+     * BSRAM*, so its printed counter does not include DPX9B; line_lo_q
+     * is prefetched for the next reg_idx value so the combinational
+     * port read shape is unchanged. */
+    (* ram_style = "block" *) reg [7:0] line_lo_mem [0:15];
+    reg  [7:0]  line_lo_q;
+    reg  [3:0]  line_hi_start_r; /* first entry with offset >= 256 */
+    reg         line_hi_seen_r;
+    reg  [4:0]  line_count_r;
+    reg         line_overflow_r;
+    reg         line_unsupported_r;
+    reg         line_complete_r;
 
     integer k;
 
@@ -273,6 +297,7 @@ module a2fpga_proactive #(
     wire over_ev  = bus_we && in_window && (wr_cnt_r == len_lat);
     wire range_ev = bus_we && armed && valid && bank_ok && !in_win;
     wire deq      = snoop_adv && (fifo_count != 5'd0);
+    wire [15:0] drain_off = fifo_addr[fifo_head] - base_lat;
 
     wire [3:0]  tail = fifo_head + fifo_count[3:0];
     /* A2-1902 timing: the drain-time block index is registered and the
@@ -288,11 +313,23 @@ module a2fpga_proactive #(
     /* Tasks: ARM and sticky faults (same as the C pro_arm/pro_sticky_fault)    */
     /* ------------------------------------------------------------------ */
 
+    task clear_line_index;
+        begin
+            line_count_r <= 5'd0;
+            line_hi_start_r <= 4'd0;
+            line_hi_seen_r <= 1'b0;
+            line_overflow_r <= 1'b0;
+            line_unsupported_r <= 1'b0;
+            line_complete_r <= 1'b0;
+        end
+    endtask
+
     task do_fault_stale;
         begin
             status_r  <= (status_r | ST_STALE) & ~ST_VALID;
             errcode_r <= ERR_MOVED;
             latched_r <= 1'b0;
+            clear_line_index;
         end
     endtask
 
@@ -301,6 +338,7 @@ module a2fpga_proactive #(
             status_r  <= (status_r | ST_BADID) & ~ST_VALID;
             errcode_r <= ERR_MOVED;
             latched_r <= 1'b0;
+            clear_line_index;
         end
     endtask
 
@@ -310,6 +348,7 @@ module a2fpga_proactive #(
             status_r  <= (status_r | ST_ERR) & ~ST_VALID;
             errcode_r <= ERR_SEQ;
             latched_r <= 1'b0;
+            clear_line_index;
         end
     endtask
 
@@ -318,6 +357,7 @@ module a2fpga_proactive #(
             status_r  <= (status_r | ST_ERR) & ~ST_VALID;
             errcode_r <= ERR_OVER;
             latched_r <= 1'b0;
+            clear_line_index;
         end
     endtask
 
@@ -328,11 +368,13 @@ module a2fpga_proactive #(
             status_r  <= (status_r | ST_STALE) & ~ST_VALID;
             errcode_r <= ERR_BANK;
             latched_r <= 1'b0;
+            clear_line_index;
         end
     endtask
 
     task do_arm;
         begin
+            clear_line_index;
             if (win_err == 2'd1) begin
                 status_r  <= ST_ERR;
                 errcode_r <= ERR_LEN;
@@ -377,6 +419,7 @@ module a2fpga_proactive #(
                 total_r    <= 32'd0;
                 status_r   <= ST_ARMED | ST_VALID;
                 errcode_r  <= ERR_NONE;
+                line_unsupported_r <= (len_w > 16'd512);
             end
         end
     endtask
@@ -394,6 +437,7 @@ module a2fpga_proactive #(
         reg       fail_badid;
         reg [7:0] fail_err;
         begin
+            clear_line_index;
             fail       = 1'b0;
             fail_badid = 1'b0;
             fail_err   = ERR_CONT;
@@ -443,6 +487,7 @@ module a2fpga_proactive #(
                 drops_r    <= 32'd0;
                 status_r   <= ST_ARMED | ST_VALID;
                 errcode_r  <= ERR_NONE;
+                line_unsupported_r <= (len_w > 16'd512);
             end
         end
     endtask
@@ -462,6 +507,7 @@ module a2fpga_proactive #(
                         status_r   <= status_r & ~ST_ARMED;
                         fifo_head  <= 4'd0;
                         fifo_count <= 5'd0;
+                        clear_line_index;
                     end
                 end
                 R_BASE_LO: begin
@@ -560,6 +606,12 @@ module a2fpga_proactive #(
             drops_r <= 32'd0;
             dirty_we_r <= 1'b0;
             dirty_off_r <= 16'h0000;
+            line_hi_start_r <= 4'd0;
+            line_hi_seen_r <= 1'b0;
+            line_count_r <= 5'd0;
+            line_overflow_r <= 1'b0;
+            line_unsupported_r <= 1'b0;
+            line_complete_r <= 1'b0;
             for (k = 0; k < FIFO_DEPTH; k = k + 1) begin
                 fifo_addr[k] <= 16'h0000;
                 fifo_data[k] <= 8'h00;
@@ -570,10 +622,23 @@ module a2fpga_proactive #(
                 crc_state <= crc_byte(crc_state, fifo_data[fifo_head]);
                 sum_r <= sum_r + {24'd0, fifo_data[fifo_head]};
                 xor_r <= xor_r ^ fifo_data[fifo_head];
-                if (fifo_data[fifo_head] == 8'h0A) nl_r <= nl_r + 32'd1;
+                if (fifo_data[fifo_head] == 8'h0A) begin
+                    nl_r <= nl_r + 32'd1;
+                    if (!line_unsupported_r && !line_overflow_r) begin
+                        if (line_count_r < 5'd16) begin
+                            if (drain_off[8] && !line_hi_seen_r) begin
+                                line_hi_start_r <= line_count_r[3:0];
+                                line_hi_seen_r <= 1'b1;
+                            end
+                            line_count_r <= line_count_r + 5'd1;
+                        end else begin
+                            line_overflow_r <= 1'b1;
+                        end
+                    end
+                end
                 if (fifo_data[fifo_head] == 8'h00) zero_r <= zero_r + 32'd1;
                 if (fifo_data[fifo_head][7]) hi_r <= hi_r + 32'd1;
-                dirty_off_r <= fifo_addr[fifo_head] - base_lat;
+                dirty_off_r <= drain_off;
                 dirty_we_r  <= 1'b1;
                 fifo_head <= fifo_head + 4'd1;
                 moved_r   <= moved_r + 32'd1;
@@ -583,6 +648,10 @@ module a2fpga_proactive #(
                 if (valid && (wr_cnt_r == len_lat) &&
                     (fifo_count == 5'd1)) begin
                     latched_r <= 1'b1;
+                    line_complete_r <= !line_unsupported_r &&
+                        !line_overflow_r &&
+                        !((fifo_data[fifo_head] == 8'h0A) &&
+                          (line_count_r >= 5'd16));
                 end
             end else begin
                 dirty_we_r <= 1'b0;
@@ -614,6 +683,7 @@ module a2fpga_proactive #(
                 status_r <= (status_r | ST_OVERFLOW) & ~ST_VALID;
                 errcode_r <= ERR_FIFO;
                 latched_r <= 1'b0;
+                clear_line_index;
             end
             if (deq && enq_ok) begin
                 fifo_count <= fifo_count;
@@ -643,6 +713,49 @@ module a2fpga_proactive #(
 
     /* byte address of a DIRTY index (0x10..0x2F) */
     wire [4:0] dirty_sel = reg_idx[4:0] - 5'h10;
+    wire [6:0] line_lo_sel = reg_idx[6:0] - R_LINE_LO0;
+    /* Next reg_idx value: IDX write, DATA auto-increment, or hold.  Used
+     * to prefetch the block-RAM entry one edge before it is read. */
+    wire [6:0] reg_idx_next7 =
+        (sel && (off == EXT_IDX) && we) ? wdata[6:0] :
+        (sel && (off == EXT_DATA) && reg_idx[7]) ?
+            (reg_idx[6:0] + 7'd1) : reg_idx[6:0];
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [6:0] line_lo_sel_next = reg_idx_next7 - R_LINE_LO0;
+    wire [3:0] line_lo_raddr = line_lo_sel_next[3:0];
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [15:0] line_hi_bits;
+    genvar lgi;
+    /* verilator lint_off CMPCONST */
+    generate
+        for (lgi = 0; lgi < 16; lgi = lgi + 1) begin : g_line_hi
+            localparam [3:0] GI4 = lgi;
+            localparam [4:0] GI5 = lgi;
+            assign line_hi_bits[lgi] = line_hi_seen_r &&
+                                       (line_hi_start_r <= GI4) &&
+                                       (line_count_r > GI5);
+        end
+    endgenerate
+    /* verilator lint_on CMPCONST */
+    wire line_capture = deq && (fifo_data[fifo_head] == 8'h0A) &&
+                        !line_unsupported_r && !line_overflow_r &&
+                        (line_count_r < 5'd16);
+
+    /* gh#52 index low-byte store: single clock, no reset, on a Gowin
+     * DPX9B block-RAM primitive.  The prefetch register replaces the
+     * asynchronous 16:1 low-byte mux without changing port timing.  If
+     * the commit edge targets the entry already being prefetched, load
+     * the write payload into line_lo_q directly so a concurrent query
+     * never observes stale RAM contents. */
+    always @(posedge clk) begin
+        if (line_capture && (line_lo_raddr == line_count_r[3:0]))
+            line_lo_q <= drain_off[7:0];
+        else
+            line_lo_q <= line_lo_mem[line_lo_raddr];
+        if (line_capture) begin
+            line_lo_mem[line_count_r[3:0]] <= drain_off[7:0];
+        end
+    end
 
     always @* begin
         rdata = 8'h00;
@@ -670,6 +783,12 @@ module a2fpga_proactive #(
             R_TOTAL2:  rdata = total_r[23:16];
             R_TOTAL3:  rdata = total_r[31:24];
             R_CAPS2:   rdata = 8'h01; /* CAP2_CHAIN */
+            R_LINE_CAPS: rdata = LINE_CAPS;
+            R_LINE_FLAGS: rdata = {5'b00000, line_complete_r,
+                                   line_unsupported_r, line_overflow_r};
+            R_LINE_COUNT: rdata = line_complete_r ? {3'b000, line_count_r} : 8'h00;
+            R_LINE_HI0: rdata = line_complete_r ? line_hi_bits[7:0] : 8'h00;
+            R_LINE_HI1: rdata = line_complete_r ? line_hi_bits[15:8] : 8'h00;
             default: begin
                 if ((reg_idx[6:0] >= R_CRC0) && (reg_idx[6:0] <= R_CRC3)) begin
                     rdata = crc_rd[({1'b0, reg_idx[3:0]} - 4'd12) * 8 +: 8];
@@ -707,6 +826,11 @@ module a2fpga_proactive #(
                 end else if ((reg_idx[6:0] >= R_HI0) &&
                              (reg_idx[6:0] <= R_HI3)) begin
                     rdata = hi_count[((reg_idx[6:0] - R_HI0) & 7'h03) * 8 +: 8];
+                end else if ((reg_idx[6:0] >= R_LINE_LO0) &&
+                             (reg_idx[6:0] <= R_LINE_LO15)) begin
+                    rdata = (line_complete_r &&
+                             (line_lo_sel < {2'b00, line_count_r}))
+                                ? line_lo_q : 8'h00;
                 end
             end
         endcase

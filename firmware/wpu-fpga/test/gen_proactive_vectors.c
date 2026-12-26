@@ -205,6 +205,15 @@ static void read_result_registers(void)
     for (b = 0u; b < 4u; b++) rreg((uint8_t)(A2F_PRO_REG_HI0 + b));
     for (b = 0u; b < 4u; b++) rreg((uint8_t)(A2F_PRO_REG_TOTAL0 + b));
     rreg(A2F_PRO_REG_CAPS2);
+    /* gh#52 speculative line-index register map */
+    rreg(A2F_PRO_REG_LINE_CAPS);
+    rreg(A2F_PRO_REG_LINE_FLAGS);
+    rreg(A2F_PRO_REG_LINE_COUNT);
+    for (b = 0u; b < A2F_PRO_LINE_CAP; b++) {
+        rreg((uint8_t)(A2F_PRO_REG_LINE_LO0 + b));
+    }
+    rreg(A2F_PRO_REG_LINE_HI0);
+    rreg(A2F_PRO_REG_LINE_HI1);
 }
 
 static void check_query(const char *what)
@@ -667,6 +676,74 @@ static void case_busy_ready(void)
     case_end("ready", ncase);
 }
 
+static void case_line_index(void)
+{
+    static const uint16_t offsets[9] = {
+        0u, 1u, 63u, 64u, 255u, 256u, 257u, 300u, 511u
+    };
+    int i;
+    int k;
+
+    /* positive 512 B window with offsets straddling the 256 boundary */
+    arm(0x4000u, 512u, 0x41u, 0x52u);
+    for (i = 0; i < 512; i++) {
+        uint8_t v = (uint8_t)((i & 0x3Fu) + 0x20u);
+        for (k = 0; k < 9; k++) {
+            if (i == (int)offsets[k]) {
+                v = 0x0Au;
+            }
+        }
+        g_busw((uint16_t)(0x4000u + i), v);
+        g_adv();
+    }
+    if (M.line_complete != 1u || M.line_count != 9u ||
+        M.line_overflow != 0u || M.line_unsupported != 0u) {
+        fprintf(stderr, "line-512: model line state mismatch\n");
+        gen_fail = 1;
+    }
+    case_end("line-512", ncase);
+
+    /* partial final block with a LF at the last byte */
+    arm(0x4100u, 200u, 0x42u, 0x53u);
+    for (i = 0; i < 200; i++) {
+        uint8_t v = (i == 50 || i == 199) ? 0x0Au : 0x61u;
+        g_busw((uint16_t)(0x4100u + i), v);
+        g_adv();
+    }
+    if (M.line_complete != 1u || M.line_count != 2u) {
+        fprintf(stderr, "line-partial: model line state mismatch\n");
+        gen_fail = 1;
+    }
+    case_end("line-partial", ncase);
+
+    /* dense overflow: count reducer exact, offsets rejected */
+    arm(0x4200u, 32u, 0x43u, 0x54u);
+    for (i = 0; i < 32; i++) {
+        g_busw((uint16_t)(0x4200u + i), 0x0Au);
+        g_adv();
+    }
+    if (M.line_complete != 0u || M.line_overflow != 1u ||
+        M.nl_count != 32u) {
+        fprintf(stderr, "line-overflow: model line state mismatch\n");
+        gen_fail = 1;
+    }
+    case_end("line-overflow", ncase);
+
+    /* window > 512 B: UNSUPPORTED, reducer still exact */
+    arm(0x4300u, 513u, 0x44u, 0x55u);
+    for (i = 0; i < 513; i++) {
+        uint8_t v = (i == 0 || i == 512) ? 0x0Au : 0x20u;
+        g_busw((uint16_t)(0x4300u + i), v);
+        g_adv();
+    }
+    if (M.line_complete != 0u || M.line_unsupported != 1u ||
+        M.nl_count != 2u) {
+        fprintf(stderr, "line-unsupported: model line state mismatch\n");
+        gen_fail = 1;
+    }
+    case_end("line-unsupported", ncase);
+}
+
 static int open_outputs(const char *dir)
 {
     char path[512];
@@ -755,6 +832,7 @@ static int generate(const char *dir)
     case_disarm();
     case_chain();
     case_busy_ready();
+    case_line_index();
 
     emit(OP_END, (uint32_t)ncase, 0u, 0u);
     close_outputs();

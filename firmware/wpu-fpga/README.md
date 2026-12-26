@@ -268,6 +268,61 @@ computation while the existing 512 B FS buffer writes occur:
   active target stays `a2fpga_proactive` with the existing RTL/cosim/synth
   gates (`make coproc-check`, `make synth-gowin`) unchanged.
 
+## Speculative bounded newline-offset index (gh#52, A2-3802)
+
+- **Contract:** the proactive engine captures up to 16 `$0A` offsets
+  (9-bit, relative to the armed window base) while draining the same
+  observed writes that feed CRC/sum/xor/reducers.  No second CPU feed:
+  `CAPS` adds `LINE_INDEX` (bit 7, default `8'hFF`), `LINE_CAPS=0x62`
+  reports `0x41` (version 1, 16 entries), and `LINE_FLAGS=0x63`
+  reports `OVERFLOW|UNSUPPORTED|COMPLETE`.  A 20-byte auto-increment
+  burst of `LINE_FLAGS..LINE_HI1` returns the whole bounded index.
+- **Fail-closed semantics:** `LINE_COUNT`/`LINE_LO0..15`/`LINE_HI0..1`
+  read as zero unless the publication is complete, fault-free and
+  supported.  Any ARM, successful ARM_CONTINUE, DISARM, continuation
+  refusal, sticky fault (stale GEN/ID, bank, gap, overwrite, FIFO) or
+  reset clears/masks the index.  `len > 512` reports UNSUPPORTED;
+  more than 16 newlines reports OVERFLOW with **no** offsets exposed,
+  while the exact 32-bit `NL0..3` count reducer remains valid.  Callers
+  use `a2f_pro_fs_snoop_line_index()` and fall back to
+  `a2f_pro_fs_line_scan()` (clean software rescan) for OVERFLOW,
+  UNSUPPORTED or non-ready windows; partial windows never return an
+  index.
+- **SDK readback:** `a2f_pro_sdk_line_index()` checks `CAPS` bit 7
+  and `LINE_CAPS`, brackets the 20-byte burst with two 15-access guards
+  (STATUS + GEN_LAT..EPOCH, checking sticky faults first, then
+  ARMED/VALID/BUSY, armed-session GEN/ID/bank and WRITTEN/LATCH/EPOCH)
+  and zeroes the output on any interleaving/mismatch.  A pre-gh#52
+  bitstream with `CAPS=0x7F` (and no `LINE_CAPS`, read as 0) returns
+  `A2F_PRO_SDK_LINE_UNSUPPORTED` instead of `IO`, so the FS layer falls
+  back to software rescan without aborting a live HW session.  The FS
+  snoop brackets the entire SDK line-index transaction in its IRQ
+  guard lock/unlock callbacks (an IRQ during the burst can no longer
+  corrupt `EXT_IDX` and still pass the guard).  Measured HOST callback
+  cost: **56 accesses** for line index (48 reads, 8 writes), **36
+  accesses** for `a2f_pro_sdk_newline_count()` (30 reads, 6 writes).
+  FS telemetry tracks `line_hits`, `line_overflows`,
+  `line_unsupported`, `offsets_returned` and `line_slots_unused`.
+- **Gates:** `build/test_proactive_line_index` (1125 checks, plain +
+  ASan/UBSan) covers positive/binary/dense/unsupported/partial windows,
+  faults/reset/continue/DISARM, IRQ-guard lock/unlock balance on hit,
+  fallback and error paths, legacy `CAPS=0x7F` fallback, and
+  owner/gen/bank/sticky-fault fail-closed SDK/FS paths;
+  `rtl/tb_a2fpga_proactive_line_index.v` pins the same scenarios plus
+  commit-edge prefetch forwarding in iverilog; golden vectors now include
+  line registers in every readout and four line-index cases (43 cases /
+  52,716 stimuli, 0 failures).
+- **Measured HOST benchmark** (`build/bench_line_index`, 65C02
+  vrEmu6502, 56-access line query / 36-access count query): on the
+  target 512 B buffer line lookup is **455 cyc** vs **19,390 cyc** for a
+  software offset rescan and **299 cyc** for the existing count reducer
+  (156-cycle index premium); valid hits 6/8 cases, 2 clean fallbacks
+  (dense overflow, >512 B unsupported), 104 unused slots, 48 offset bytes
+  returned across the table. Every valid hit is cheaper than rescanning;
+  net savings over the table are **+67,744 cycles** (fallback rows count
+  the lookup overhead as `-455`, not a phantom rescan saving; callers
+  still gate on `COMPLETE` and rescan on fallback).
+
 ## Freestanding LLVM-MOS bare-65C02 harness recipe (A2-1868/A2-1874)
 
 Some SDK work must run as *real 65C02 object code* inside the vrEmu6502

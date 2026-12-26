@@ -75,9 +75,22 @@ extern "C" {
 #define A2F_PRO_SDK_INVALID  (-3) /* fail-closed: stale/id/overflow/err */
 #define A2F_PRO_SDK_RANGE    (-4) /* ARM arguments outside the contract */
 #define A2F_PRO_SDK_IO       (-5) /* transport answered nonsense */
+#define A2F_PRO_SDK_LINE_OVERFLOW    (-6) /* >16 newlines: offsets fallback */
+#define A2F_PRO_SDK_LINE_UNSUPPORTED (-7) /* window >512 B: offsets fallback */
 
 #define A2F_PRO_SDK_DIRTY_REGS 32u
 #define A2F_PRO_SDK_MAX_LEN    0x4000u
+#define A2F_PRO_SDK_LINE_CAP 16u
+#define A2F_PRO_SDK_LINE_MAX_LEN 512u
+#define A2F_PRO_SDK_LINE_F_OVERFLOW    0x01u
+#define A2F_PRO_SDK_LINE_F_UNSUPPORTED 0x02u
+#define A2F_PRO_SDK_LINE_CAPS 0x41u
+
+typedef struct {
+    uint8_t  count; /* valid offsets (0..16) on OK */
+    uint8_t  flags; /* A2F_PRO_SDK_LINE_F_* on fallback */
+    uint16_t offset[A2F_PRO_SDK_LINE_CAP];
+} a2f_pro_sdk_line_index_t;
 
 typedef struct {
     const a2f_sdk_io_t *io;
@@ -136,6 +149,19 @@ int a2fpga_proactive_query_wc_crc(a2f_pro_sdk_t *s, uint32_t *crc,
 /* A2-3689: read the card's 32-bit cumulative byte count (TOTAL0..3)
  * across the current chain.  Returns A2F_PRO_SDK_ABSENT without a card. */
 int a2f_pro_sdk_total(a2f_pro_sdk_t *s, uint32_t *total);
+
+/* gh#52: read the bounded speculative newline-offset index for the
+ * current committed window.  Guarded before/after the auto-increment
+ * burst (STATUS + GEN_LAT..EPOCH): any stale/fault/re-arm interleaving
+ * clears out and returns A2F_PRO_SDK_INVALID.  On A2F_PRO_SDK_OK out
+ * has count offsets; on OVERFLOW/UNSUPPORTED out is cleared and
+ * flags identifies the reason so the caller rescans in software.
+ * Partial windows return NOTREADY; the card stays armed either way. */
+int a2f_pro_sdk_line_index(a2f_pro_sdk_t *s, a2f_pro_sdk_line_index_t *out);
+
+/* gh#52 comparison path: read the existing 4-byte NL reducer with the
+ * same guarded snapshot contract.  Returns ABSENT without a card. */
+int a2f_pro_sdk_newline_count(a2f_pro_sdk_t *s, uint32_t *nl);
 
 /* Set the CRC running seed (pre-final-xor state) for the next ARM. */
 int a2f_pro_sdk_set_seed(a2f_pro_sdk_t *s, uint32_t seed);

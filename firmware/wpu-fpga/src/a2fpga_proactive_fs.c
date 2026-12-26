@@ -139,6 +139,11 @@ void a2f_pro_fs_snoop_reset(a2f_pro_fs_snoop_t *ss)
     ss->irq_lock = 0;
     ss->irq_unlock = 0;
     ss->irq_ctx = 0;
+    ss->line_hits = 0u;
+    ss->line_overflows = 0u;
+    ss->line_unsupported = 0u;
+    ss->offsets_returned = 0u;
+    ss->line_slots_unused = 0u;
 }
 
 int a2f_pro_fs_snoop_set_irq_guard(a2f_pro_fs_snoop_t *ss,
@@ -618,5 +623,104 @@ int a2f_pro_fs_snoop_finish(a2f_pro_fs_snoop_t *ss, uint16_t owner,
         return A2F_PRO_FS_ERR_SDK;
     }
     ss->last_sdk = A2F_PRO_SDK_OK;
+    return A2F_PRO_FS_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* gh#52 speculative line index + software fallback                    */
+/* ------------------------------------------------------------------ */
+
+static void line_out_clear(a2f_pro_sdk_line_index_t *out)
+{
+    uint8_t k;
+    if (out == 0) {
+        return;
+    }
+    out->count = 0u;
+    out->flags = 0u;
+    for (k = 0u; k < A2F_PRO_SDK_LINE_CAP; k++) {
+        out->offset[k] = 0u;
+    }
+}
+
+int a2f_pro_fs_snoop_line_index(a2f_pro_fs_snoop_t *ss, uint16_t owner,
+                                uint8_t generation,
+                                a2f_pro_sdk_line_index_t *out)
+{
+    int rc;
+
+    if (ss == 0 || ss->pro == 0 || out == 0) {
+        line_out_clear(out);
+        return A2F_PRO_FS_ERR_ARG;
+    }
+    line_out_clear(out);
+    if (ss->active == 0u || ss->failed != 0u) {
+        return A2F_PRO_FS_ERR_STATE;
+    }
+    if (owner != ss->owner) {
+        return fail_session(ss, A2F_PRO_FS_ERR_OWNER);
+    }
+    if (generation != ss->generation) {
+        return fail_session(ss, A2F_PRO_FS_ERR_GEN);
+    }
+    if (ss->pro->bank != ss->bank) {
+        return fail_session(ss, A2F_PRO_FS_ERR_BANK);
+    }
+    guard_enter(ss);
+    rc = a2f_pro_sdk_line_index(ss->pro, out);
+    guard_exit(ss);
+    ss->last_sdk = rc;
+    if (rc == A2F_PRO_SDK_OK) {
+        ss->line_hits++;
+        ss->offsets_returned += (uint32_t)out->count;
+        ss->line_slots_unused +=
+            (uint32_t)(A2F_PRO_SDK_LINE_CAP - (uint32_t)out->count);
+        return A2F_PRO_FS_OK;
+    }
+    if (rc == A2F_PRO_SDK_LINE_OVERFLOW) {
+        ss->line_overflows++;
+        return A2F_PRO_FS_LINE_OVERFLOW;
+    }
+    if (rc == A2F_PRO_SDK_LINE_UNSUPPORTED) {
+        ss->line_unsupported++;
+        return A2F_PRO_FS_LINE_UNSUPPORTED;
+    }
+    if (rc == A2F_PRO_SDK_NOTREADY) {
+        /* A partial window is not a fault: never expose pending slots,
+         * but leave the session alive if the publisher can still finish. */
+        return A2F_PRO_FS_ERR_STATE;
+    }
+    if (rc == A2F_PRO_SDK_ABSENT) {
+        return fail_session(ss, A2F_PRO_FS_ERR_SDK);
+    }
+    /* INVALID/IO/RANGE: stale/fault/owner mismatch -> abort fail-closed */
+    return fail_session(ss, A2F_PRO_FS_ERR_SDK);
+}
+
+int a2f_pro_fs_line_scan(const uint8_t *buf, uint16_t len,
+                         uint16_t *offsets, uint16_t capacity,
+                         uint16_t *count)
+{
+    uint16_t i;
+    uint32_t found = 0u;
+
+    if (buf == 0 || count == 0 || (capacity != 0u && offsets == 0)) {
+        if (count != 0) {
+            *count = 0u;
+        }
+        return A2F_PRO_FS_ERR_ARG;
+    }
+    for (i = 0u; i < len; i++) {
+        if (buf[i] == 0x0Au) {
+            if (found < (uint32_t)capacity) {
+                offsets[found] = i;
+            }
+            found++;
+        }
+    }
+    *count = (found > 0xFFFFu) ? 0xFFFFu : (uint16_t)found;
+    if (found > (uint32_t)capacity) {
+        return A2F_PRO_FS_LINE_OVERFLOW;
+    }
     return A2F_PRO_FS_OK;
 }

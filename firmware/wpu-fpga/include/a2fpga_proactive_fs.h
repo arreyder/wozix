@@ -76,6 +76,10 @@ extern "C" {
 #define A2F_PRO_FS_ERR_SDK    (-6)
 #define A2F_PRO_FS_ERR_VERIFY (-7)
 #define A2F_PRO_FS_ERR_FALLBACK (-8) /* HW phase failed: rerun in SW mode */
+/* gh#52 line-index outcomes that are fallbacks, not session faults: the
+ * count reducer remains valid and the caller rescans the buffer. */
+#define A2F_PRO_FS_LINE_OVERFLOW    1
+#define A2F_PRO_FS_LINE_UNSUPPORTED 2
 
 typedef void (*a2f_pro_fs_irq_lock_fn)(void *ctx);
 typedef void (*a2f_pro_fs_irq_unlock_fn)(void *ctx);
@@ -111,6 +115,12 @@ typedef struct {
     a2f_pro_fs_irq_lock_fn irq_lock;
     a2f_pro_fs_irq_unlock_fn irq_unlock;
     void *irq_ctx;
+    /* gh#52 line-index telemetry for this session */
+    uint32_t line_hits;         /* windows with a returned offset index */
+    uint32_t line_overflows;    /* windows whose >16 newlines fell back */
+    uint32_t line_unsupported;  /* windows >512 B that fell back */
+    uint32_t offsets_returned;  /* offsets returned to the consumer */
+    uint32_t line_slots_unused; /* unused capacity slots on hits */
 } a2f_pro_fs_snoop_t;
 
 /* Zero-initialize a session object before its first begin(). */
@@ -192,6 +202,26 @@ int a2f_pro_fs_snoop_finish_wc_crc(a2f_pro_fs_snoop_t *ss, uint16_t owner,
  * card or bank): disarms a live card fail-closed and marks the session
  * failed so no later continue/finish can report a stale result. */
 int a2f_pro_fs_snoop_invalidate(a2f_pro_fs_snoop_t *ss);
+
+/* gh#52: fetch the speculative bounded newline-offset index for the
+ * current committed window of an active session.  Checks owner,
+ * generation and bank exactly like continue/finish; ownership/bank/
+ * generation mismatch aborts fail-closed.  A partial window returns
+ * A2F_PRO_FS_ERR_STATE without aborting; overflow/unsupported return
+ * the positive A2F_PRO_FS_LINE_* fallback codes and keep the session
+ * alive so the caller can scan the buffer and continue/finish. */
+int a2f_pro_fs_snoop_line_index(a2f_pro_fs_snoop_t *ss, uint16_t owner,
+                                uint8_t generation,
+                                a2f_pro_sdk_line_index_t *out);
+
+/* gh#52 clean software fallback: collect every $0A offset in [0,len)
+ * into offsets[0..capacity-1].  On return *count is the total number of
+ * newlines found; OK means all offsets fit, LINE_OVERFLOW means the
+ * caller's buffer was too small (the first capacity offsets are
+ * filled) and offsets must be handled/reallocated fail-closed. */
+int a2f_pro_fs_line_scan(const uint8_t *buf, uint16_t len,
+                         uint16_t *offsets, uint16_t capacity,
+                         uint16_t *count);
 
 #ifdef __cplusplus
 }

@@ -691,3 +691,205 @@ int a2fpga_proactive_snapshot(a2f_pro_sdk_t *s, const uint8_t *buf,
     }
     return A2F_PRO_SDK_OK;
 }
+
+/* ------------------------------------------------------------------ */
+/* gh#52 speculative line-index and guarded newline-count readback     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint8_t  st;
+    uint8_t  gen_lat;
+    uint8_t  id_lat;
+    uint8_t  bank;
+    uint16_t written;
+    uint8_t  latch;
+    uint8_t  epoch;
+} sdk_guard_t;
+
+#define SDK_GUARD_FAULT_BITS (A2F_PRO_ST_OVERFLOW | A2F_PRO_ST_STALE | \
+                              A2F_PRO_ST_BADID | A2F_PRO_ST_ERR)
+
+/* One STATUS read plus a GEN_LAT..EPOCH auto-increment burst: 15
+ * side-port accesses total, covering the generation, identity, bank,
+ * written count, commit latch and ARM epoch used by the readback guard. */
+static void sdk_guard_read(a2f_pro_sdk_t *s, sdk_guard_t *g)
+{
+    uint8_t b[12];
+    uint8_t k;
+
+    g->st = sdk_rreg(s, A2F_PRO_REG_STATUS);
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_GEN_LAT | 0x80u));
+    for (k = 0u; k < 12u; k++) {
+        b[k] = sdk_rd(s, A2F_PRO_EXT_DATA);
+    }
+    g->gen_lat = b[0];
+    g->id_lat = b[1];
+    g->bank = b[7];
+    g->written = (uint16_t)b[8] | (uint16_t)((uint16_t)b[9] << 8);
+    g->latch = b[10];
+    g->epoch = b[11];
+}
+
+static int sdk_guard_before(const a2f_pro_sdk_t *s, const sdk_guard_t *g)
+{
+    /* Sticky fault bits are definitive even after DISARM clears ARMED. */
+    if ((g->st & SDK_GUARD_FAULT_BITS) != 0u) {
+        return A2F_PRO_SDK_INVALID;
+    }
+    if ((g->st & A2F_PRO_ST_ARMED) == 0u) {
+        return A2F_PRO_SDK_NOTREADY;
+    }
+    if ((g->st & A2F_PRO_ST_VALID) == 0u) {
+        return A2F_PRO_SDK_INVALID;
+    }
+    if (g->gen_lat != s->gen || g->id_lat != s->id ||
+        g->bank != s->bank) {
+        return A2F_PRO_SDK_INVALID;
+    }
+    if ((g->st & A2F_PRO_ST_BUSY) != 0u) {
+        return A2F_PRO_SDK_NOTREADY;
+    }
+    if (g->latch != 1u || g->written != s->len) {
+        return A2F_PRO_SDK_NOTREADY;
+    }
+    return A2F_PRO_SDK_OK;
+}
+
+static int sdk_guard_after(const a2f_pro_sdk_t *s, const sdk_guard_t *a,
+                           const sdk_guard_t *b)
+{
+    if (b->st != a->st || b->gen_lat != a->gen_lat ||
+        b->id_lat != a->id_lat || b->bank != a->bank ||
+        b->written != a->written || b->latch != a->latch ||
+        b->epoch != a->epoch ||
+        b->gen_lat != s->gen || b->id_lat != s->id ||
+        b->bank != s->bank ||
+        b->written != s->len ||
+        (b->st & SDK_GUARD_FAULT_BITS) != 0u ||
+        (b->st & (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID |
+                  A2F_PRO_ST_READY)) !=
+            (A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID | A2F_PRO_ST_READY)) {
+        return A2F_PRO_SDK_INVALID;
+    }
+    return A2F_PRO_SDK_OK;
+}
+
+static void sdk_line_zero(a2f_pro_sdk_line_index_t *out)
+{
+    uint8_t k;
+    out->count = 0u;
+    out->flags = 0u;
+    for (k = 0u; k < A2F_PRO_SDK_LINE_CAP; k++) {
+        out->offset[k] = 0u;
+    }
+}
+
+int a2f_pro_sdk_line_index(a2f_pro_sdk_t *s, a2f_pro_sdk_line_index_t *out)
+{
+    sdk_guard_t g0;
+    sdk_guard_t g1;
+    uint8_t lb[20];
+    uint8_t caps;
+    uint8_t line_caps;
+    uint8_t flags;
+    uint8_t count;
+    uint16_t hi;
+    uint8_t k;
+    int rc;
+
+    if (s == NULL || s->io == NULL || out == NULL) {
+        return -1;
+    }
+    sdk_line_zero(out);
+    if (!s->present) {
+        return A2F_PRO_SDK_ABSENT;
+    }
+    sdk_page_pro(s);
+    sdk_guard_read(s, &g0);
+    rc = sdk_guard_before(s, &g0);
+    if (rc != A2F_PRO_SDK_OK) {
+        return rc;
+    }
+    caps = sdk_rreg(s, A2F_PRO_REG_CAPS);
+    line_caps = sdk_rreg(s, A2F_PRO_REG_LINE_CAPS);
+    if ((caps & A2F_PRO_CAP_LINE_INDEX) == 0u ||
+        line_caps == 0x00u) {
+        /* Older bitstreams without the line index advertise no CAPS bit
+         * 7 (and usually return LINE_CAPS == 0): degrade to the software
+         * rescan path instead of reporting a transport fault that would
+         * make the FS layer abort an otherwise healthy HW session. */
+        return A2F_PRO_SDK_LINE_UNSUPPORTED;
+    }
+    if (line_caps != A2F_PRO_SDK_LINE_CAPS) {
+        return A2F_PRO_SDK_IO;
+    }
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_LINE_FLAGS | 0x80u));
+    for (k = 0u; k < 20u; k++) {
+        lb[k] = sdk_rd(s, A2F_PRO_EXT_DATA);
+    }
+    sdk_guard_read(s, &g1);
+    rc = sdk_guard_after(s, &g0, &g1);
+    if (rc != A2F_PRO_SDK_OK) {
+        sdk_line_zero(out);
+        return rc;
+    }
+    flags = lb[0];
+    count = lb[1];
+    if ((flags & A2F_PRO_LINE_F_UNSUPPORTED) != 0u) {
+        out->flags = A2F_PRO_SDK_LINE_F_UNSUPPORTED;
+        return A2F_PRO_SDK_LINE_UNSUPPORTED;
+    }
+    if ((flags & A2F_PRO_LINE_F_OVERFLOW) != 0u) {
+        out->flags = A2F_PRO_SDK_LINE_F_OVERFLOW;
+        return A2F_PRO_SDK_LINE_OVERFLOW;
+    }
+    if ((flags & A2F_PRO_LINE_F_COMPLETE) == 0u ||
+        (flags & (uint8_t)~(A2F_PRO_LINE_F_OVERFLOW |
+                            A2F_PRO_LINE_F_UNSUPPORTED |
+                            A2F_PRO_LINE_F_COMPLETE)) != 0u ||
+        count > A2F_PRO_SDK_LINE_CAP) {
+        return A2F_PRO_SDK_IO;
+    }
+    hi = (uint16_t)lb[18] | (uint16_t)((uint16_t)lb[19] << 8);
+    out->count = count;
+    for (k = 0u; k < count; k++) {
+        out->offset[k] = (uint16_t)lb[2u + k] |
+                         (uint16_t)(((hi >> k) & 1u) << 8);
+    }
+    return A2F_PRO_SDK_OK;
+}
+
+int a2f_pro_sdk_newline_count(a2f_pro_sdk_t *s, uint32_t *nl)
+{
+    sdk_guard_t g0;
+    sdk_guard_t g1;
+    uint32_t v = 0u;
+    uint8_t k;
+    int rc;
+
+    if (s == NULL || s->io == NULL || nl == NULL) {
+        return -1;
+    }
+    *nl = 0u;
+    if (!s->present) {
+        return A2F_PRO_SDK_ABSENT;
+    }
+    sdk_page_pro(s);
+    sdk_guard_read(s, &g0);
+    rc = sdk_guard_before(s, &g0);
+    if (rc != A2F_PRO_SDK_OK) {
+        return rc;
+    }
+    sdk_wr(s, A2F_PRO_EXT_IDX, (uint8_t)(A2F_PRO_REG_NL0 | 0x80u));
+    for (k = 0u; k < 4u; k++) {
+        v |= (uint32_t)sdk_rd(s, A2F_PRO_EXT_DATA) << (8u * k);
+    }
+    sdk_guard_read(s, &g1);
+    rc = sdk_guard_after(s, &g0, &g1);
+    if (rc != A2F_PRO_SDK_OK) {
+        *nl = 0u;
+        return rc;
+    }
+    *nl = v;
+    return A2F_PRO_SDK_OK;
+}

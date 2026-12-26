@@ -41,6 +41,15 @@ uint32_t a2f_pro_crc32(const uint8_t *buf, uint32_t len)
 /* Internals                                                           */
 /* ------------------------------------------------------------------ */
 
+static void pro_clear_line_index(a2f_proactive_t *p)
+{
+    p->line_count = 0u;
+    p->line_hi = 0u;
+    p->line_overflow = 0u;
+    p->line_unsupported = 0u;
+    p->line_complete = 0u;
+}
+
 static void pro_sticky_fault(a2f_proactive_t *p, uint8_t bit, uint8_t err)
 {
     p->status |= bit;
@@ -48,6 +57,7 @@ static void pro_sticky_fault(a2f_proactive_t *p, uint8_t bit, uint8_t err)
     p->status &= (uint8_t)~A2F_PRO_ST_VALID;
     p->status &= (uint8_t)~A2F_PRO_ST_READY;
     p->latched = 0u; /* a faulted engine has no committed snapshot */
+    pro_clear_line_index(p); /* never expose the speculative index after a fault */
 }
 
 /* A2-1911 fail-closed sequence faults: sticky ST_ERR bit + errcode, and
@@ -73,6 +83,7 @@ static void pro_arm(a2f_proactive_t *p)
     p->errcode = A2F_PRO_ERR_NONE;
     p->written = 0u;
     p->latched = 0u;
+    pro_clear_line_index(p);
 
     if (p->len == 0u || p->len > A2F_PRO_MAX_LEN) {
         p->status = A2F_PRO_ST_ERR;
@@ -114,6 +125,7 @@ static void pro_arm(a2f_proactive_t *p)
     p->latched = 0u;
     p->epoch++; /* A2-1917: every ARM is observable to a raw reader */
     p->status = A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID;
+    p->line_unsupported = (p->len > A2F_PRO_LINE_MAX_LEN) ? 1u : 0u;
 }
 
 /* A2-3689: a clean committed window is the only valid continuation
@@ -145,6 +157,7 @@ static void pro_cont_fail(a2f_proactive_t *p, uint8_t err)
     p->written = 0u;
     p->fifo_head = 0u;
     p->fifo_len = 0u;
+    pro_clear_line_index(p);
 }
 
 static void pro_arm_continue(a2f_proactive_t *p)
@@ -194,6 +207,8 @@ static void pro_arm_continue(a2f_proactive_t *p)
     p->drops = 0u;
     p->written = 0u;
     p->latched = 0u;
+    pro_clear_line_index(p);
+    p->line_unsupported = (new_len > A2F_PRO_LINE_MAX_LEN) ? 1u : 0u;
     p->epoch++;
     p->status = A2F_PRO_ST_ARMED | A2F_PRO_ST_VALID;
     p->errcode = A2F_PRO_ERR_NONE;
@@ -237,6 +252,34 @@ static int pro_read_reg(const a2f_proactive_t *p, uint8_t idx, uint8_t *out)
         *out = A2F_PRO_CAP2_CHAIN;
         return 0;
     }
+    if (idx == A2F_PRO_REG_LINE_CAPS) {
+        *out = A2F_PRO_LINE_CAPS;
+        return 0;
+    }
+    if (idx == A2F_PRO_REG_LINE_FLAGS) {
+        *out = (uint8_t)((p->line_overflow ? A2F_PRO_LINE_F_OVERFLOW : 0u) |
+                         (p->line_unsupported ? A2F_PRO_LINE_F_UNSUPPORTED : 0u) |
+                         (p->line_complete ? A2F_PRO_LINE_F_COMPLETE : 0u));
+        return 0;
+    }
+    if (idx == A2F_PRO_REG_LINE_COUNT) {
+        *out = p->line_complete ? p->line_count : 0u;
+        return 0;
+    }
+    if (idx >= A2F_PRO_REG_LINE_LO0 && idx <= A2F_PRO_REG_LINE_LO15) {
+        unsigned li = (unsigned)(idx - A2F_PRO_REG_LINE_LO0);
+        *out = (p->line_complete && li < (unsigned)p->line_count)
+                   ? p->line_lo[li] : 0u;
+        return 0;
+    }
+    if (idx == A2F_PRO_REG_LINE_HI0) {
+        *out = p->line_complete ? (uint8_t)(p->line_hi & 0xFFu) : 0u;
+        return 0;
+    }
+    if (idx == A2F_PRO_REG_LINE_HI1) {
+        *out = p->line_complete ? (uint8_t)((p->line_hi >> 8) & 0xFFu) : 0u;
+        return 0;
+    }
     if (idx >= A2F_PRO_REG_TOTAL0 && idx <= A2F_PRO_REG_TOTAL3) {
         *out = pro_reg32_byte(p->total, idx, A2F_PRO_REG_TOTAL0);
         return 0;
@@ -251,7 +294,8 @@ static int pro_read_reg(const a2f_proactive_t *p, uint8_t idx, uint8_t *out)
             *out = (uint8_t)(A2F_PRO_CAP_CRC32 | A2F_PRO_CAP_DIRTY |
                              A2F_PRO_CAP_TAGS | A2F_PRO_CAP_FIFO |
                              A2F_PRO_CAP_SEED | A2F_PRO_CAP_SEQ |
-                             A2F_PRO_CAP_MULTIREDUCE);
+                             A2F_PRO_CAP_MULTIREDUCE |
+                             A2F_PRO_CAP_LINE_INDEX);
             break;
         case A2F_PRO_REG_CTRL:    *out = 0u; break;
         case A2F_PRO_REG_STATUS:  *out = pro_status(p); break;
@@ -350,6 +394,7 @@ static int pro_write_reg(a2f_proactive_t *p, uint8_t idx, uint8_t v)
             p->status &= (uint8_t)~A2F_PRO_ST_ARMED;
             p->fifo_head = 0u;
             p->fifo_len = 0u;
+            pro_clear_line_index(p);
         }
         return 0;
     case A2F_PRO_REG_BASE_LO:
@@ -586,6 +631,18 @@ int a2f_pro_cycle(a2f_proactive_t *p)
     p->xor8 = (uint8_t)(p->xor8 ^ data);
     if (data == 0x0Au) {
         p->nl_count++;
+        if (!p->line_unsupported) {
+            if (p->line_count < A2F_PRO_LINE_CAP) {
+                uint32_t loff = (uint32_t)addr - (uint32_t)p->base;
+                p->line_lo[p->line_count] = (uint8_t)(loff & 0xFFu);
+                if ((loff & 0x100u) != 0u) {
+                    p->line_hi |= (uint16_t)(1u << p->line_count);
+                }
+                p->line_count++;
+            } else {
+                p->line_overflow = 1u;
+            }
+        }
     }
     if (data == 0u) {
         p->zero_count++;
@@ -604,6 +661,8 @@ int a2f_pro_cycle(a2f_proactive_t *p)
     if ((p->status & A2F_PRO_ST_VALID) != 0u &&
         p->written == p->len && p->fifo_len == 0u && !p->latched) {
         p->latched = 1u; /* complete publication frozen */
+        p->line_complete = (uint8_t)(!p->line_unsupported &&
+                                     !p->line_overflow);
     }
     return 1;
 }
@@ -685,6 +744,49 @@ int a2f_pro_query_reducers(const a2f_proactive_t *p, uint32_t *sum,
     }
     if (hi_count != NULL) {
         *hi_count = p->hi_count;
+    }
+    return A2F_PRO_Q_READY;
+}
+
+int a2f_pro_query_line_index(const a2f_proactive_t *p,
+                             a2f_pro_line_index_t *out, uint8_t *reason)
+{
+    uint32_t crc;
+    uint8_t dirty[A2F_PRO_DIRTY_REGS];
+    int rc;
+    unsigned i;
+
+    rc = a2f_pro_query(p, &crc, dirty, reason);
+    if (rc != A2F_PRO_Q_READY) {
+        return rc; /* copies nothing: no guessed/partial offsets */
+    }
+    if (p->line_unsupported) {
+        if (reason != NULL) {
+            *reason = A2F_PRO_LINE_F_UNSUPPORTED;
+        }
+        return A2F_PRO_Q_UNSUPPORTED;
+    }
+    if (p->line_overflow) {
+        if (reason != NULL) {
+            *reason = A2F_PRO_LINE_F_OVERFLOW;
+        }
+        return A2F_PRO_Q_OVERFLOW;
+    }
+    if (!p->line_complete) {
+        if (reason != NULL) {
+            *reason = 0u;
+        }
+        return A2F_PRO_Q_NOTREADY; /* fail closed: never expose pending slots */
+    }
+    if (out != NULL) {
+        out->count = p->line_count;
+        for (i = 0u; i < (unsigned)p->line_count; i++) {
+            out->offset[i] = (uint16_t)p->line_lo[i] |
+                             (uint16_t)(((p->line_hi >> i) & 1u) << 8);
+        }
+    }
+    if (reason != NULL) {
+        *reason = 0u;
     }
     return A2F_PRO_Q_READY;
 }

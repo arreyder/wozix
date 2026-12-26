@@ -107,6 +107,20 @@ extern "C" {
                                        * same drain step as CRC32 (zero extra
                                        * guest cycles per byte; the bytes are
                                        * already on the bus) */
+#define A2F_PRO_CAP_LINE_INDEX 0x80u /* gh#52: bounded speculative $0A offset
+                                      * index built in the same drain step */
+/* gh#52 speculative line-index geometry/flags.  A bounded pending index is
+ * captured for every window up to A2F_PRO_LINE_MAX_LEN bytes; it is readable
+ * only after a complete, fault-free sequential publication and never on a
+ * partial/faulted window.  More than A2F_PRO_LINE_CAP newlines sets OVERFLOW
+ * (count reducer still exact); >LINE_MAX_LEN sets UNSUPPORTED. */
+#define A2F_PRO_LINE_CAP       16u
+#define A2F_PRO_LINE_MAX_LEN   512u
+#define A2F_PRO_LINE_CAPS      0x41u /* version 1, log2(cap)=4 */
+#define A2F_PRO_LINE_F_OVERFLOW    0x01u
+#define A2F_PRO_LINE_F_UNSUPPORTED 0x02u
+#define A2F_PRO_LINE_F_COMPLETE    0x04u
+
 /* CAPS2 (A2-3689) */
 #define A2F_PRO_CAP2_CHAIN 0x01u /* ARM_CONTINUE sticky-seed chaining */
 
@@ -160,6 +174,8 @@ extern "C" {
 #define A2F_PRO_Q_READY    1u
 #define A2F_PRO_Q_BUSY     2u
 #define A2F_PRO_Q_INVALID  3u
+#define A2F_PRO_Q_OVERFLOW 4u /* line index saturated: rescan for offsets */
+#define A2F_PRO_Q_UNSUPPORTED 5u /* window > A2F_PRO_LINE_MAX_LEN */
 
 /* Indexed register file (0..0x7F, little-endian over consecutive
  * indices so AUTO bursts walk them in order). */
@@ -239,7 +255,18 @@ enum {
     A2F_PRO_REG_TOTAL1 = 0x5E,
     A2F_PRO_REG_TOTAL2 = 0x5F,
     A2F_PRO_REG_TOTAL3 = 0x60,
-    A2F_PRO_REG_CAPS2 = 0x61     /* RO: A2F_PRO_CAP2_* bits */
+    A2F_PRO_REG_CAPS2 = 0x61,    /* RO: A2F_PRO_CAP2_* bits */
+    /* gh#52 speculative newline-offset index.  The stream is contiguous
+     * from LINE_FLAGS through LINE_HI1 so one auto-increment burst reads
+     * the whole bounded index.  LINE_COUNT/LO/HI read as zero unless the
+     * published window is complete, fault-free and supported. */
+    A2F_PRO_REG_LINE_CAPS = 0x62, /* RO: A2F_PRO_LINE_CAPS */
+    A2F_PRO_REG_LINE_FLAGS = 0x63, /* RO: OVERFLOW|UNSUPPORTED|COMPLETE */
+    A2F_PRO_REG_LINE_COUNT = 0x64, /* RO: captured offsets (0..16) */
+    A2F_PRO_REG_LINE_LO0 = 0x65,   /* RO 16: offset low bytes */
+    A2F_PRO_REG_LINE_LO15 = 0x74,
+    A2F_PRO_REG_LINE_HI0 = 0x75,   /* RO: offset bit8 for entries 0..7 */
+    A2F_PRO_REG_LINE_HI1 = 0x76    /* RO: offset bit8 for entries 8..15 */
 };
 
 /* ------------------------------------------------------------------ */
@@ -311,7 +338,22 @@ typedef struct {
      * across every window of the current chain (0 on ARM, carried by
      * ARM_CONTINUE) */
     uint32_t total;
+
+    /* gh#52 speculative newline-offset index for the current window */
+    uint8_t  line_lo[A2F_PRO_LINE_CAP];
+    uint16_t line_hi;       /* bit i = offset bit8 for entry i */
+    uint8_t  line_count;    /* captured entries, 0..LINE_CAP */
+    uint8_t  line_overflow; /* >LINE_CAP newlines: offset query rejected */
+    uint8_t  line_unsupported; /* window longer than LINE_MAX_LEN */
+    uint8_t  line_complete; /* set only at the clean final latch */
 } a2f_proactive_t;
+
+/* Bounded line-index result copied by a2f_pro_query_line_index() on
+ * A2F_PRO_Q_READY.  Offsets are byte offsets within the window. */
+typedef struct {
+    uint8_t  count;
+    uint16_t offset[A2F_PRO_LINE_CAP];
+} a2f_pro_line_index_t;
 
 /* ------------------------------------------------------------------ */
 /* Model API                                                           */
@@ -351,6 +393,13 @@ int a2f_pro_busy(const a2f_proactive_t *p);
  * in *reason; NOTREADY means the engine was never armed. */
 int a2f_pro_query(const a2f_proactive_t *p, uint32_t *crc,
                   uint8_t dirty[A2F_PRO_DIRTY_REGS], uint8_t *reason);
+
+/* gh#52: bounded speculative line-index query.  READY copies the offsets
+ * (never more than A2F_PRO_LINE_CAP); any other code copies nothing.
+ * OVERFLOW means the count reducer is still exact but offsets must be
+ * obtained by a software rescan; UNSUPPORTED means len > 512. */
+int a2f_pro_query_line_index(const a2f_proactive_t *p,
+                             a2f_pro_line_index_t *out, uint8_t *reason);
 
 /* A2-3586: multi-reducer query under the identical READY contract.
  * Returns A2F_PRO_Q_READY only for a latched, drained, fault-free
