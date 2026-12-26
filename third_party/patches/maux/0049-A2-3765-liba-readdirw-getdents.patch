@@ -1,4 +1,4 @@
-From 1220c4d71673f6dbe460f9738151a4900de72d58 Mon Sep 17 00:00:00 2001
+From 0dd4f0163c6f2fc74a8c9a5bdf438ee891b7d6a9 Mon Sep 17 00:00:00 2001
 From: apple2-lab <apple2-lab@wozix.invalid>
 Date: Sat, 26 Dec 2026 10:35:59 -0600
 Subject: [PATCH] liba: wire READDIRW (find) onto PD_GETDENTS $DC (apple2-lab
@@ -17,38 +17,28 @@ A2-Harness: muse_ember
 A2-Effort: medium
 Refs: gh#34
 ---
- src/liba/libabss.s |  23 ++++
- src/liba/readdir.s | 328 ++++++++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 347 insertions(+), 4 deletions(-)
+ src/liba/libabss.s |  13 ++
+ src/liba/readdir.s | 339 ++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 347 insertions(+), 5 deletions(-)
 
 diff --git a/src/liba/libabss.s b/src/liba/libabss.s
-index 8093c02..aba4027 100644
+index 8093c02..654f4fb 100644
 --- a/src/liba/libabss.s
 +++ b/src/liba/libabss.s
-@@ -434,6 +434,29 @@ RD_RPARM_TR2 ds   1
+@@ -434,6 +434,19 @@ RD_RPARM_TR2 ds   1
  RD_CPARM    ds    1
  RD_CPARM_REF ds   1
  
 +* -- A2-3765 PD_GETDENTS ($DC) wide-door state. RD_GDMODE is
 +* -- latched by the first READDIRW on a real directory: 0 =
 +* -- undecided (no $DC batch yet), 1 = $DC batches from RD_DIRBUF
-+* -- (RD_GDCUR..RD_GDEND valid, RD_GDLEN bytes), 2 = legacy block
-+* -- walk. OPENDIR stores 0; RD_INITPARM stores the parmlist
-+* -- constants; RD_GDLEN/RD_GDCUR/RD_GDEND are written by the
-+* -- batch-fill before any read. RD_MPARM is the SET_MARK parm
-+* -- (rewind to 0, or restore to 512 after a $DC fallback).
-+RD_GPARM    ds    1
-+RD_GPARM_REF ds   1
-+RD_GPARM_BUF ds   2
-+RD_GPARM_REQ ds   2
-+RD_GPARM_FLAG ds  1
-+RD_GPARM_TR ds    1
-+RD_GPARM_TR2 ds   1
-+RD_MPARM    ds    1
-+RD_MPARM_REF ds   1
-+RD_MPARM_VAL ds   3
++* -- (RD_GDCUR..RD_GDEND valid), 2 = legacy block walk. OPENDIR
++* -- stores 0; RD_GDCUR/RD_GDEND are written by the batch-fill
++* -- before any read. The $DC and SET_MARK parmlists reuse
++* -- RD_RPARM..RD_CPARM and SEEK_PARM (readdir.s restores their
++* -- constants before any legacy READ/CLOSE), so only these 5
++* -- bytes are new: the as.s SYMADR arena has 9 bytes of room.
 +RD_GDMODE   ds    1
-+RD_GDLEN    ds    2
 +RD_GDCUR    ds    2
 +RD_GDEND    ds    2
 +
@@ -56,7 +46,7 @@ index 8093c02..aba4027 100644
  * -- item in this file after SIO_STAGE: 512 bytes of emitted
  * -- zeros in ls/du/find/df until now. The kernel's copyout
 diff --git a/src/liba/readdir.s b/src/liba/readdir.s
-index fbed219..c23f82b 100644
+index fbed219..4a29b5b 100644
 --- a/src/liba/readdir.s
 +++ b/src/liba/readdir.s
 @@ -55,6 +55,18 @@
@@ -105,34 +95,32 @@ index fbed219..c23f82b 100644
              sta   RD_ENTLEN
              lda   RD_DIRBUF+$24
              sta   RD_EPB
-@@ -213,6 +234,26 @@ RD_INITPARM lda   #PCOUNT_OPEN
+@@ -213,6 +234,13 @@ RD_INITPARM lda   #PCOUNT_OPEN
              sta   RD_RPARM_REQ+1
              lda   #PCOUNT_CLOSE
              sta   RD_CPARM
-+* -- A2-3765 $DC/$CE parms: constants only; refs patched per call.
-+            lda   #9
-+            sta   RD_GPARM
-+            lda   #<RD_DIRBUF
-+            sta   RD_GPARM_BUF
-+            lda   #>RD_DIRBUF
-+            sta   RD_GPARM_BUF+1
-+            lda   #<RD_BLKSZ
-+            sta   RD_GPARM_REQ
-+            lda   #>RD_BLKSZ
-+            sta   RD_GPARM_REQ+1
-+            lda   #2              ;PD_GD_WITH_STAT
-+            sta   RD_GPARM_FLAG
-+            stz   RD_GPARM_TR
-+            stz   RD_GPARM_TR2
-+            lda   #2
-+            sta   RD_MPARM
-+            stz   RD_MPARM_VAL
-+            stz   RD_MPARM_VAL+1
-+            stz   RD_MPARM_VAL+2
++* -- A2-3765 $DC/$CE reuse existing parmlists (libabss budget):
++* -- $DC shares RD_RPARM's first six bytes plus RD_RPARM_TR/TR2
++* -- and RD_CPARM's count byte as flags/transferred; SET_MARK
++* -- uses seek.s's SEEK_PARM block. Both are restored before any
++* -- legacy READ/CLOSE follows.
++            lda   #2              ;SET_MARK parm_count
++            sta   SEEK_PARM
              rts
  
  *---------------------------------------------------------------
-@@ -254,11 +295,21 @@ READDIRW    pha
+@@ -224,7 +252,9 @@ CLOSEDIR    lda   RD_DFD
+             stz   RD_DFD
+             clc
+             rts
+-:realclose  lda   RD_DFD
++:realclose  lda   #PCOUNT_CLOSE  ;$DC reused RD_CPARM's count
++            sta   RD_CPARM
++            lda   RD_DFD
+             sta   RD_CPARM_REF
+             lda   #<RD_CPARM
+             ldx   #>RD_CPARM
+@@ -254,11 +284,21 @@ READDIRW    pha
              bpl   RD_READREAL
              jmp   RD_READSYN       ;readsyn.s; A = the mode
  RD_READREAL ldy   RD_DONEFLAG
@@ -156,7 +144,7 @@ index fbed219..c23f82b 100644
              sta   PTR1
              lda   RD_CURSOR+1
              sta   PTR1+1
-@@ -512,6 +563,275 @@ RD_ADVANCE  lda   RD_ACNT+1
+@@ -512,6 +552,295 @@ RD_ADVANCE  lda   RD_ACNT+1
                                        ;A already holds SC_READ's
                                        ;errno
  
@@ -167,31 +155,34 @@ index fbed219..c23f82b 100644
 +* exactly as pdos.c's type_of/storage_of (dir $0F/$0D, exec
 +* $06, else $04; storage 1/2/3 by size). Dates zero (above).
 +*---------------------------------------------------------------
-+* RD_GDMARK -- SET_MARK(RD_MPARM_VAL) on RD_DFD. Stores the
++* RD_GDMARK -- SET_MARK(SEEK_PARM_VAL) on RD_DFD. Stores the
 +* -- ref first. OUT: carry/A from SC_SETMARK ($CE).
 +RD_GDMARK   lda   RD_DFD
-+            sta   RD_MPARM_REF
-+            lda   #<RD_MPARM
-+            ldx   #>RD_MPARM
++            sta   SEEK_PARM_REF
++            lda   #<SEEK_PARM
++            ldx   #>SEEK_PARM
 +            jmp   SC_SETMARK
 +
 +* RD_GDFILL -- one $DC batch into RD_DIRBUF. OUT: carry clear
-+* -- with RD_GDLEN>0 = records ready (RD_GDCUR=RD_DIRBUF,
-+* -- RD_GDEND=RD_DIRBUF+RD_GDLEN latched); carry clear with
-+* -- RD_GDLEN=0 = clean EOF; carry set, A = errno.
-+RD_GDFILL   lda   RD_DFD
-+            sta   RD_GPARM_REF
-+            stz   RD_GPARM_TR
-+            stz   RD_GPARM_TR2
-+            lda   #<RD_GPARM
-+            ldx   #>RD_GPARM
++* -- with RD_GDCUR<RD_GDEND = records ready; carry clear with
++* -- RD_GDCUR==RD_GDEND = clean EOF; carry set, A = errno.
++* -- Parm block is RD_RPARM..RD_CPARM (9 contiguous bytes):
++* -- count, fd, buf, len, flags, transferred lo/hi = offsets
++* -- 0..8; RD_RPARM_TR is offset 6 and RD_RPARM_TR2/RD_CPARM
++* -- are offsets 7/8.
++RD_GDFILL   lda   #9
++            sta   RD_RPARM
++            lda   RD_DFD
++            sta   RD_RPARM_REF
++            lda   #2              ;PD_GD_WITH_STAT
++            sta   RD_RPARM_TR
++            stz   RD_RPARM_TR2
++            stz   RD_CPARM
++            lda   #<RD_RPARM
++            ldx   #>RD_RPARM
 +            ldy   #$DC              ;SYS_GETDENTS (sc.file.equ)
 +            jsr   $FF00
 +            bcs   :fillerr
-+            lda   RD_GPARM_TR
-+            sta   RD_GDLEN
-+            lda   RD_GPARM_TR2
-+            sta   RD_GDLEN+1
 +            lda   #<RD_DIRBUF
 +            sta   RD_GDCUR
 +            sta   RD_GDEND
@@ -199,11 +190,11 @@ index fbed219..c23f82b 100644
 +            sta   RD_GDCUR+1
 +            sta   RD_GDEND+1
 +            clc
-+            lda   RD_GDLEN
++            lda   RD_RPARM_TR2      ;transferred lo
 +            adc   RD_GDEND
 +            sta   RD_GDEND
-+            lda   RD_GDEND+1
-+            adc   RD_GDLEN+1
++            lda   RD_CPARM          ;transferred hi
++            adc   RD_GDEND+1
 +            sta   RD_GDEND+1
 +            clc
 +            rts
@@ -216,9 +207,9 @@ index fbed219..c23f82b 100644
 +* -- undecided: rewind the pd cursor OPENDIR advanced past
 +* -- block 0, then first batch. SET_MARK failure leaves
 +* -- OPENDIR's state untouched: legacy directly.
-+            stz   RD_MPARM_VAL
-+            stz   RD_MPARM_VAL+1
-+            stz   RD_MPARM_VAL+2
++            stz   SEEK_PARM_VAL
++            stz   SEEK_PARM_VAL+1
++            stz   SEEK_PARM_VAL+2
 +            jsr   RD_GDMARK
 +            bcs   :tolegacy
 +            jsr   RD_GDFILL
@@ -243,15 +234,29 @@ index fbed219..c23f82b 100644
 +:gdfallback lda   #2
 +            sta   RD_GDMODE
 +* -- $DC wrote nothing on error, RD_DIRBUF still holds block 0;
-+* -- restore the mark to 512 (just past it) and walk legacy.
-+            stz   RD_MPARM_VAL
++* -- restore legacy READ/CLOSE parm constants (the $DC call
++* -- reused RD_RPARM..RD_CPARM), restore the mark to 512 (just
++* -- past it) and walk legacy.
++            lda   #PCOUNT_READ
++            sta   RD_RPARM
++            lda   RD_DFD
++            sta   RD_RPARM_REF
++            lda   #PCOUNT_CLOSE
++            sta   RD_CPARM
++            stz   SEEK_PARM_VAL
 +            lda   #2
-+            sta   RD_MPARM_VAL+1
-+            stz   RD_MPARM_VAL+2
++            sta   SEEK_PARM_VAL+1
++            stz   SEEK_PARM_VAL+2
 +            jsr   RD_GDMARK
 +            jmp   RD_LEGACYGO
 +:tolegacy   lda   #2
 +            sta   RD_GDMODE
++            lda   #PCOUNT_READ
++            sta   RD_RPARM
++            lda   RD_DFD
++            sta   RD_RPARM_REF
++            lda   #PCOUNT_CLOSE
++            sta   RD_CPARM
 +            jmp   RD_LEGACYGO
 +:decided    lda   RD_GDCUR+1
 +            cmp   RD_GDEND+1
@@ -262,8 +267,11 @@ index fbed219..c23f82b 100644
 +            bcc   :haverec
 +:refill     jsr   RD_GDFILL
 +            bcs   :fillerr
-+:havebatch  lda   RD_GDLEN
-+            ora   RD_GDLEN+1
++:havebatch  lda   RD_GDCUR
++            cmp   RD_GDEND
++            bne   :haverec
++            lda   RD_GDCUR+1
++            cmp   RD_GDEND+1
 +            bne   :haverec
 +            stz   RD_DONEERR        ;clean EOF, nothing filled
 +            lda   #1
