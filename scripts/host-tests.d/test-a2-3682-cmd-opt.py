@@ -91,8 +91,8 @@ TOOLS = ("diff", "pr")
 # not the behavioral oracle.
 PINNED = {
     "diff": (
-        9108,
-        "1f7040bee286aa8d551c1261521eba2ea3e1194dc29bcf2e2296548982a3f3ab",
+        9110,
+        "ed533d79f61b5cbb1d0538ac231754f7d0a3ab7235cc9257f1e2fc43299b4873",
     ),
     "pr": (
         6410,

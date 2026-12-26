@@ -223,6 +223,10 @@ else
         timeout 1800 python3 -I -B scripts/check-direct-getdents.py "$W/sim" \
             "$W/sp.bin" "$W" "$W/getdents.hdv" "$ROOT" $t
     done
+    # A2-3837 ABI-02: the native classic READDIR door latches legacy on the
+    # first call and preserves nonzero RD_MDATE/RD_MTIME (not the $DC path).
+    timeout 600 python3 -I -B scripts/check-direct-classic-readdir.py \
+        "$W/sim" "$W/sp.bin" "$W" "$W/getdents.hdv" "$ROOT"
 fi
 fail_if_skipped "test-direct-minix"
 echo "test-direct-minix: PASS"
