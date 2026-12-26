@@ -609,8 +609,11 @@ static uint8_t d2_io(uint16_t a)
  * quiet 10 s first (idle backoff), 0x01..0x02 brackets a burst sent at once (typeahead;
  * not timed), 0xFE = send the next key without waiting for a prompt (a ^C into a running
  * job), 0xFF = hang up (FIN) there. A CR goes as CR NUL, as a telnet client sends it. A W5TYPE line each: keys, timeouts, the
- * latencies. */
+ * latencies. A2-3767 adds W5CMD (each CR->prompt command RTT as start:cycles, T on
+ * timeout) and W5KEY (each timed key's send cycle and echo latency);
+ * --w5100-prompt-timeout SEC changes the 30 s prompt wait (default 30). */
 static bool w5_net;
+static unsigned long long w5_prompt_timeout = 30ull * 1020484ull; /* A2-3767 */
 static unsigned long w5_src_len = 16384, w5_src_total;
 static struct w5http {
     uint16_t port;
@@ -629,6 +632,13 @@ static struct w5http {
     unsigned long long sent_at, quiet_at, last_out;
     unsigned nlat, timeouts, bursts;
     unsigned long lat[1024];
+    /* A2-3767: command (CR -> prompt) and paired key-send/echo timeline. */
+    unsigned long long cmd_at;              /* CR sent, prompt not yet back */
+    unsigned ncmd, cmd_timeouts;
+    unsigned long cmd_lat[1024];
+    unsigned long long cmd_start[1024];
+    unsigned long long key_at[1024];
+    unsigned nkey_at;
 } w5_http[16];
 static unsigned w5_nhttp;
 static struct w5peer {
@@ -882,8 +892,17 @@ static void w5_command(int n, uint8_t cmd)
                     h->last_out = cycles;
                     h->tail[0] = h->tail[1];
                     h->tail[1] = v;
-                    if (h->tail[1] == ' ' && (h->tail[0] == '$' || h->tail[0] == '#'))
+                    if (h->tail[1] == ' ' && (h->tail[0] == '$' || h->tail[0] == '#')) {
                         h->prompted = true;
+                        if (h->cmd_at) {            /* command RTT: CR -> prompt */
+                            if (h->ncmd < sizeof h->cmd_lat / sizeof h->cmd_lat[0]) {
+                                h->cmd_start[h->ncmd] = h->cmd_at;
+                                h->cmd_lat[h->ncmd] = (unsigned long)(cycles - h->cmd_at);
+                                h->ncmd++;
+                            }
+                            h->cmd_at = 0;
+                        }
+                    }
                 }
                 s->http->bytes++;
                 if (s->http->response)
@@ -1272,9 +1291,18 @@ static void w5_type(int n)
         if (h->nlat < sizeof h->lat / sizeof h->lat[0])
             h->lat[h->nlat++] = 0;                  /* "T" in the W5TYPE line */
     }
-    if (!h->prompted && h->asked_at && cycles - h->asked_at > 30u * 1020484u) {
+    if (!h->prompted && h->asked_at && cycles - h->asked_at > w5_prompt_timeout) {
         h->prompted = true;                         /* no prompt in 30 s */
         h->timeouts++;
+        if (h->cmd_at) {
+            if (h->ncmd < sizeof h->cmd_lat / sizeof h->cmd_lat[0]) {
+                h->cmd_start[h->ncmd] = h->cmd_at;
+                h->cmd_lat[h->ncmd] = 0;            /* "T" in the W5CMD line */
+                h->ncmd++;
+            }
+            h->cmd_timeouts++;
+            h->cmd_at = 0;
+        }
     }
     if (h->kpos < h->nkeys && h->keys[h->kpos] == 0xFE && !h->waiting) {
         h->kpos++;                                  /* the next key goes without a prompt */
@@ -1316,9 +1344,13 @@ static void w5_type(int n)
         h->prompted = false;
         h->asked_at = cycles;
     }
+    if (h->keys[h->kpos] == '\r' && !h->cmd_at)
+        h->cmd_at = cycles;                         /* start the command RTT clock */
     if (h->keys[h->kpos] == '\r')
         w5_rx(n, '\r');                             /* NVT: CR NUL, as telnet sends */
     w5_rx(n, h->keys[h->kpos] == '\r' ? 0 : h->keys[h->kpos]);
+    if (h->nkey_at < sizeof h->key_at / sizeof h->key_at[0])
+        h->key_at[h->nkey_at++] = cycles;
     h->kpos++;
     h->sent_at = cycles;
     h->waiting = true;
@@ -2155,6 +2187,8 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--w5100-clients") && i + 1 < argc) {
             w5_clients[0] = (unsigned)atoi(argv[++i]);
             w5_clients[1] = w5_clients[2] = 1;
+        } else if (!strcmp(argv[i], "--w5100-prompt-timeout") && i + 1 < argc) {
+            w5_prompt_timeout = strtoull(argv[++i], NULL, 0) * 1020484ull;
         } else if (!strcmp(argv[i], "--w5100-net")) {
             w5_net = true;
             w5_src_total = i + 1 < argc && argv[i + 1][0] != '-' ? strtoul(argv[++i], NULL, 0)
@@ -2945,6 +2979,22 @@ int main(int argc, char **argv)
                     printf("%s%lu", k ? "," : "", h->lat[k]);
                 else
                     printf("%sT", k ? "," : "");
+            printf("\n");
+            printf("W5CMD %d port=%u n=%u timeouts=%u pairs=", i, h->port, h->ncmd,
+                   h->cmd_timeouts);
+            for (k = 0; k < h->ncmd; k++)
+                if (h->cmd_lat[k])
+                    printf("%s%llu:%lu", k ? "," : "", h->cmd_start[k], h->cmd_lat[k]);
+                else
+                    printf("%s%llu:T", k ? "," : "", h->cmd_start[k]);
+            printf("\n");
+            printf("W5KEY %d port=%u n=%u pairs=", i, h->port,
+                   h->nlat < h->nkey_at ? h->nlat : h->nkey_at);
+            for (k = 0; k < h->nlat && k < h->nkey_at; k++)
+                if (h->lat[k])
+                    printf("%s%llu:%lu", k ? "," : "", h->key_at[k], h->lat[k]);
+                else
+                    printf("%s%llu:T", k ? "," : "", h->key_at[k]);
             printf("\n");
         }
     }
