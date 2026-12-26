@@ -110,6 +110,11 @@ static wpu_a2pico2_slot1_fast_t g_fast;
 #if WPU_A2PICO2_SLOT1_EXEC_ROM
 /* Opt-in gh#50 bounded $C180-$C186 template snapshot state. */
 static wpu_a2pico2_slot1_rom_t g_rom;
+/* Core-1-owned epoch shadow for g_rom: the reset IRQ handler must never
+ * mutate g_rom (Core 1 reads/mutates it without locks); Core 1 compares
+ * this against the atomic g_epoch and lazily resets g_rom itself. */
+static uint32_t g_rom_epoch;
+static uint8_t g_rom_epoch_valid;
 static volatile uint32_t g_rom_rd;
 #endif
 
@@ -328,8 +333,11 @@ static void __time_critical_func(wpu_reset_handler)(bool asserted)
         g_resets++;
         wpu_a2pico2_slot1_fast_irq_abort(&g_fast);
 #if WPU_A2PICO2_SLOT1_EXEC_ROM
-        wpu_a2pico2_slot1_rom_reset(&g_rom);
-        g_rom_rd = 0u;
+        /* Do NOT reset g_rom/g_rom_rd here: this handler runs in reset
+         * IRQ context on Core 1's interrupt path while Core 1's exec
+         * read cycle concurrently owns g_rom.  The atomic g_epoch
+         * increment above is the signal; the exec read cycle lazily
+         * resets g_rom when g_rom_epoch != epoch. */
 #endif
         g_diag_stage = 0u;
         /* Upstream a2_reset() does not clear IRQ_WRITE on fall; a
@@ -441,7 +449,23 @@ wpu_slot1_exec_read_cycle(uint32_t pico, uint32_t epoch)
 {
     uint16_t addr = (uint16_t)(pico & 0x0FFFu);
     uint8_t reply;
+    uint32_t irq_state;
 
+    /* Lazy reset sync (g_rom is Core-1-owned): if a bus reset bumped
+     * g_epoch since the last exec read, reset the ROM state here, on
+     * Core 1, before touching it.  The reset IRQ handler itself never
+     * mutates g_rom/g_rom_rd. */
+    if (!g_rom_epoch_valid) {
+        /* First exec read after rom_init: the ROM is already the fixed
+         * baseline, so just adopt the current epoch (startup reset-edge
+         * bumps from a2pico_init must not consume a generation). */
+        g_rom_epoch = epoch;
+        g_rom_epoch_valid = 1u;
+    } else if (g_rom_epoch != epoch) {
+        wpu_a2pico2_slot1_rom_reset(&g_rom);
+        g_rom_rd = 0u;
+        g_rom_epoch = epoch;
+    }
     g_enbl_cycles++;
     if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) != epoch ||
         (sio_hw->gpio_in & (1u << WPU_A2P2_GPIO_ENBL)) != 0u ||
@@ -455,7 +479,21 @@ wpu_slot1_exec_read_cycle(uint32_t pico, uint32_t epoch)
     if (!wpu_a2pico2_slot1_rom_should_drive_at(&g_rom, addr, 1))
         return;
     reply = wpu_a2pico2_slot1_rom_read(&g_rom, addr);
+    /* Final epoch re-check immediately before driving D0..D7, with the
+     * reset IRQ guarded on this core (the reset handler runs on Core 1;
+     * masking IRQs closes the window where a reset between the check
+     * and putdata would release D0..D7 under the reply).  On mismatch
+     * drop the reply: the lazy sync above resets g_rom on the next
+     * exec read, and this cycle's pin/read side effects belong to the
+     * pre-reset snapshot that is about to be discarded. */
+    irq_state = save_and_disable_interrupts();
+    if (__atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE) != epoch) {
+        restore_interrupts(irq_state);
+        g_dropped_late++;
+        return;
+    }
     a2pico_putdata(reply);
+    restore_interrupts(irq_state);
     g_rom_rd++;
     if (g_diag_stage < 1u)
         g_diag_stage = 1u;
@@ -826,6 +864,8 @@ int main(void)
 #if WPU_A2PICO2_SLOT1_EXEC_ROM
     wpu_a2pico2_slot1_rom_init(&g_rom);
     g_rom_rd = 0u;
+    g_rom_epoch = __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
+    g_rom_epoch_valid = 0u;
 #endif
 
     /* Runtime board-variant gate BEFORE the continuity gate/a2pico_init():

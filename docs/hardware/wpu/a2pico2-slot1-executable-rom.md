@@ -66,15 +66,28 @@ snapshot banks and an active/pending state machine:
   Unpinned: it swaps active immediately. Pinned: it becomes pending; a
   newer publication while pending replaces the pending bank. Rejected
   publications never disturb active or pending state.
-- Reading `$C180` (offset 0) increments `pin_depth`. The active bank is
-  never edited while pinned.
-- The pending snapshot commits only when the last pinned call reads the
-  RTS opcode at `$C186`; that reply byte still comes from the old
-  snapshot, and the next call enters the new snapshot. Because RTS is the
-  final ROM byte of the template, no instruction fetch can observe a
-  mixed snapshot.
-- Nested calls (IRQ or another caller) increment the depth again; the
-  pending snapshot commits only after the outermost RTS returns.
+- Reading `$C180` (offset 0) sets a single-bit `pinned` flag; reading
+  the RTS opcode at `$C186` clears it. The active bank is never edited
+  while pinned. A reference-counted `pin_depth` is deliberately NOT
+  used: the expansion bus has no instruction-boundary signal and
+  W65C02S IRQ/NMI entry performs two dummy bus reads of PC without
+  incrementing PC, so a counter leaks (+2, wedging publication until
+  reset) on an IRQ at PC=$C180 and drops early (committing over a
+  suspended outer caller) on an IRQ at PC=$C186. The flag is
+  idempotent under repeated/stray reads and self-heals at the next
+  `$C186` read; an early clear by a dummy `$C186` read is unobservable
+  because all immediates are already fetched and the remaining byte is
+  the fixed `0x60` in every snapshot.
+- **Caller precondition (mandatory): hold SEI across `JSR $C180`.**
+  Canonical shape `PHP / SEI / JSR $C180 / PLP` costs +3+2+4 = 9 guest
+  cycles over the bare call (bare `SEI ... CLI` only when the caller
+  knows IRQs were already enabled). This keeps IRQ handlers out of the
+  template mid-call; NMI cannot be masked, hence the self-healing flag.
+- The pending snapshot commits when a pinned call reads the RTS opcode
+  at `$C186`; that reply byte still comes from the old snapshot, and
+  the next call enters the new snapshot. Because RTS is the final ROM
+  byte of the template, no instruction fetch can observe a mixed
+  snapshot.
 - Reset clears the pin, drops pending state and restores the fixed
   baseline template `A9 11 A2 22 A0 33 60`.
 - The wrapper's cold IOSEL path reuses the DEVSEL stale-reply guard
@@ -102,11 +115,16 @@ DEVSEL hot path remains the same instruction sequence.
   bus instead of the previously selected slot's ROM. Preserving unrelated
   software costs an explicit `BIT $CFFF` (`CLRROM`, 4 cycles) or a prior
   slot-ROM reselect.
-- **Reset.** The upstream `a2_reset` path releases D0..D7; the reset
-  handler calls `wpu_a2pico2_slot1_rom_reset()`. The first cycle latched
-  across the reset edge has a pre-reset epoch and is dropped; the next
-  call sees the fixed baseline. Host wrapper tests cover reset while
-  pinned with a pending publication, and reset restoring fixed bytes.
+- **Reset.** The upstream `a2_reset` path releases D0..D7. The reset IRQ
+  handler does NOT touch `g_rom` (Core 1 owns it; mutating it from IRQ
+  context raced Core 1's exec read cycle): it only bumps the atomic
+  `g_epoch`. Core 1's exec read cycle lazily resets `g_rom` when its
+  `g_rom_epoch` shadow differs, and re-verifies the epoch (reset IRQ
+  masked on Core 1) immediately before `a2pico_putdata`. The first cycle
+  latched across the reset edge has a pre-reset epoch and is dropped;
+  the next call sees the fixed baseline. Host wrapper tests cover reset
+  while pinned with a pending publication, and reset restoring fixed
+  bytes.
 - **Absent card / mapping.** A guest probe checks `$C090/$C091` (`'W'`,
   `'P'`); absent cards take a stock fallback path with zero card reads.
   With INTCXROM on, the host model's internal ROM sentinel returns its own
@@ -148,7 +166,7 @@ real-workload amortization proof.
 ## Evidence and reproduction
 
 - HOST plain + ASan/UBSan: `make -C firmware/wpu-rp2350 test` (includes
-  `test_wpu_a2pico2_slot1_rom` 219 checks, exec wrapper variant 1396
+  `test_wpu_a2pico2_slot1_rom` 258 checks, exec wrapper variant 1396
   checks, and the default/armed suite proving unchanged DEVSEL-only
   behavior). The test line prints the cycle table above.
 - Build wiring: `PICO_SDK_PATH=... make -C firmware/wpu-rp2350

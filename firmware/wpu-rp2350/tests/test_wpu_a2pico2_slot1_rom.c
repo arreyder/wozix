@@ -88,7 +88,7 @@ static void test_validation_and_baseline(void)
 
     wpu_a2pico2_slot1_rom_init(&r);
     CHECK(r.active_generation == 1u);
-    CHECK(r.pin_depth == 0u);
+    CHECK(r.pinned == 0u);
     CHECK(r.pending_valid == 0u);
     CHECK(wpu_a2pico2_slot1_rom_pinned(&r) == 0);
     wpu_a2pico2_slot1_rom_get_active(&r, active);
@@ -123,7 +123,7 @@ static void test_validation_and_baseline(void)
               active[i]);
     CHECK(r.enters == 1u);
     CHECK(r.returns == 1u);
-    CHECK(r.pin_depth == 0u);
+    CHECK(r.pinned == 0u);
     CHECK(r.reads == WPU_S1ROM_TEMPLATE_LEN);
 }
 
@@ -161,7 +161,7 @@ static void test_pin_publication_and_nested_callers(void)
     for (i = 1u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
         CHECK(wpu_a2pico2_slot1_rom_read(&r, (uint16_t)(0x0180u + i)) ==
               b[i]);
-    CHECK(r.pin_depth == 0u);
+    CHECK(r.pinned == 0u);
     CHECK(r.pending_valid == 0u);
     CHECK(r.active_generation == 3u);
     CHECK(r.publishes_committed == 2u);
@@ -184,32 +184,32 @@ static void test_pin_publication_and_nested_callers(void)
     /* Newer valid publication while pinned replaces the pending bank. */
     CHECK(wpu_a2pico2_slot1_rom_publish(&r, b, sizeof(b)) == 1);
     CHECK(r.publishes_pending == 3u);
-    /* Nested interrupt caller: depth 1 -> 2, nested RTS -> 1 (no commit),
-     * outer RTS -> 0 and commits the latest pending snapshot B. */
+    /* Re-entrant entry reads (W65C02S IRQ-entry dummy reads of PC at
+     * $C180, or a stray data read) are idempotent on the single-bit pin:
+     * the flag stays set, no depth leaks, and the outer call's single
+     * RTS commits the latest pending snapshot B exactly once.  (A true
+     * nested template call mid-flight is excluded by the documented
+     * SEI-across-JSR caller precondition; see test_pin_dummy_read_boundaries.) */
     CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0180u) == c[0]);
-    CHECK(r.pin_depth == 2u);
+    CHECK(r.pinned == 1u);
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0180u) == c[0]);
+    CHECK(r.pinned == 1u);
     for (i = 1u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
         CHECK(wpu_a2pico2_slot1_rom_read(&r, (uint16_t)(0x0180u + i)) ==
               c[i]);
-    CHECK(r.pin_depth == 1u);
-    CHECK(r.pending_valid == 1u);
-    CHECK(r.active_generation == 3u);
-    for (i = 1u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
-        CHECK(wpu_a2pico2_slot1_rom_read(&r, (uint16_t)(0x0180u + i)) ==
-              c[i]);
-    CHECK(r.pin_depth == 0u);
+    CHECK(r.pinned == 0u);
     CHECK(r.pending_valid == 0u);
     CHECK(r.active_generation == 5u);
     wpu_a2pico2_slot1_rom_get_active(&r, active);
     CHECK(same_bytes(active, b, sizeof(b)) == 1);
-    CHECK(r.enters == 3u);
-    CHECK(r.returns == 3u);
+    CHECK(r.enters == 4u);
+    CHECK(r.returns == 2u);
 
     /* Reset drops pending/pin and restores the fixed baseline. */
     CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0180u) == b[0]);
     CHECK(wpu_a2pico2_slot1_rom_publish(&r, c, sizeof(c)) == 1);
     wpu_a2pico2_slot1_rom_reset(&r);
-    CHECK(r.pin_depth == 0u);
+    CHECK(r.pinned == 0u);
     CHECK(r.pending_valid == 0u);
     CHECK(r.resets == 1u);
     wpu_a2pico2_slot1_rom_get_active(&r, active);
@@ -217,7 +217,74 @@ static void test_pin_publication_and_nested_callers(void)
     for (i = 0u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
         CHECK(wpu_a2pico2_slot1_rom_read(&r, (uint16_t)(0x0180u + i)) ==
               a[i]);
-    CHECK(r.pin_depth == 0u);
+    CHECK(r.pinned == 0u);
+}
+
+/* Boundary dummy-read regressions (KERN-01): W65C02S IRQ/NMI entry
+ * dummy-reads PC twice without incrementing it.  An IRQ at PC=$C180
+ * must not leak pin state, and an IRQ at PC=$C186 must not double-commit. */
+static void test_pin_dummy_read_boundaries(void)
+{
+    wpu_a2pico2_slot1_rom_t r;
+    uint8_t b[WPU_S1ROM_TEMPLATE_LEN];
+    uint8_t c[WPU_S1ROM_TEMPLATE_LEN];
+    uint8_t active[WPU_S1ROM_TEMPLATE_LEN];
+    unsigned i;
+
+    fill_template(b, 0x44u, 0x55u, 0x66u);
+    fill_template(c, 0x77u, 0x88u, 0x99u);
+    wpu_a2pico2_slot1_rom_init(&r);
+    CHECK(wpu_a2pico2_slot1_rom_publish(&r, b, sizeof(b)) == 1);
+    CHECK(r.active_generation == 2u);
+
+    /* PC=$C180 boundary: entry read + two IRQ-entry dummy reads of the
+     * same address, then the real fetches.  Pin stays a clean flag and
+     * the single RTS unpins (old counter leaked +2 and wedged forever). */
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0180u) == b[0]);
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0180u) == b[0]);
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0180u) == b[0]);
+    CHECK(r.pinned == 1u);
+    CHECK(wpu_a2pico2_slot1_rom_publish(&r, c, sizeof(c)) == 1);
+    CHECK(r.pending_valid == 1u);
+    for (i = 1u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
+        CHECK(wpu_a2pico2_slot1_rom_read(&r, (uint16_t)(0x0180u + i)) ==
+              b[i]);
+    CHECK(r.pinned == 0u);
+    CHECK(r.pending_valid == 0u);
+    CHECK(r.active_generation == 3u);
+    CHECK(r.publishes_committed == 2u);
+    wpu_a2pico2_slot1_rom_get_active(&r, active);
+    CHECK(same_bytes(active, c, sizeof(c)) == 1);
+
+    /* Stray data read of $C180 with no call: pins, then the next real
+     * call's RTS self-heals and unpins (old counter wedged at >=1). */
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0180u) == c[0]);
+    CHECK(r.pinned == 1u);
+    for (i = 0u; i < WPU_S1ROM_TEMPLATE_LEN; i++)
+        CHECK(wpu_a2pico2_slot1_rom_read(&r, (uint16_t)(0x0180u + i)) ==
+              c[i]);
+    CHECK(r.pinned == 0u);
+
+    /* PC=$C186 boundary: real RTS fetch plus two IRQ-entry dummy reads
+     * of $C186.  With a pending snapshot the first $C186 commits it
+     * exactly once; dummy reads return the new bank's identical 0x60
+     * and never re-commit or wedge (old counter dropped early/double). */
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0180u) == c[0]);
+    CHECK(wpu_a2pico2_slot1_rom_publish(&r, b, sizeof(b)) == 1);
+    CHECK(r.pending_valid == 1u);
+    for (i = 1u; i < WPU_S1ROM_RTS_OFFSET; i++)
+        CHECK(wpu_a2pico2_slot1_rom_read(&r, (uint16_t)(0x0180u + i)) ==
+              c[i]);
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0186u) == 0x60u);
+    CHECK(r.pinned == 0u);
+    CHECK(r.pending_valid == 0u);
+    CHECK(r.publishes_committed == 3u);
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0186u) == 0x60u);
+    CHECK(wpu_a2pico2_slot1_rom_read(&r, 0x0186u) == 0x60u);
+    CHECK(r.pinned == 0u);
+    CHECK(r.publishes_committed == 3u);
+    wpu_a2pico2_slot1_rom_get_active(&r, active);
+    CHECK(same_bytes(active, b, sizeof(b)) == 1);
 }
 
 /* ---------------------------------------------------------------- part 2 */
@@ -498,7 +565,7 @@ static void test_guest_fixed_and_cycles(void)
     CHECK(s->card_reads == WPU_S1ROM_TEMPLATE_LEN);
     CHECK(s->rom.enters == 1u);
     CHECK(s->rom.returns == 1u);
-    CHECK(s->rom.pin_depth == 0u);
+    CHECK(s->rom.pinned == 0u);
     CHECK(s->exp_latch == 1);
     CHECK(s->card_writes == 0u);
 
@@ -643,7 +710,7 @@ static void test_guest_mapping_latch_and_absent(void)
     CHECK(s->internal_reads >= 3u);
     CHECK(s->rom.enters == 2u);
     CHECK(s->rom.returns == 2u);
-    CHECK(s->rom.pin_depth == 0u);
+    CHECK(s->rom.pinned == 0u);
     CHECK(s->exp_latch == 0);
     CHECK(s->mem[0x038Fu] == 0xA5u);
 
@@ -686,24 +753,34 @@ static void test_guest_mapping_latch_and_absent(void)
 static void test_guest_irq_and_pinned_snapshot(void)
 {
     sim_t *s = sim_new();
+    /* Caller precondition (KERN-01): SEI held across each JSR $C180, so
+     * the IRQ below can only fire after the outer call has fully
+     * returned (and its pending snapshot committed) — never mid-template. */
     static const uint8_t main_prog[] = {
-        0x58u,                   /* CLI */
+        0x78u,                   /* SEI */
         0x20u, 0x80u, 0xC1u,     /* JSR $C180 (outer call) */
+        0x58u,                   /* CLI */
         0x8Du, 0x80u, 0x05u,     /* STA $0580 */
         0x8Eu, 0x81u, 0x05u,     /* STX $0581 */
         0x8Cu, 0x82u, 0x05u,     /* STY $0582 */
+        0x78u,                   /* SEI */
         0x20u, 0x80u, 0xC1u,     /* JSR $C180 (second call) */
+        0x58u,                   /* CLI */
         0x8Du, 0x90u, 0x05u,     /* STA $0590 */
         0x8Eu, 0x91u, 0x05u,     /* STX $0591 */
         0x8Cu, 0x92u, 0x05u,     /* STY $0592 */
-        0x4Cu, 0x19u, 0x03u      /* JMP $0319 (halt) */
+        0x4Cu, 0x1Du, 0x03u      /* JMP $031D (halt) */
     };
     static const uint8_t irq_prog[] = {
         0x48u,                   /* PHA */
+        0xDAu,                   /* PHX */
+        0x5Au,                   /* PHY */
         0x20u, 0x80u, 0xC1u,     /* JSR $C180 (nested call) */
         0x8Du, 0x10u, 0x05u,     /* STA $0510 */
         0x8Eu, 0x11u, 0x05u,     /* STX $0511 */
         0x8Cu, 0x12u, 0x05u,     /* STY $0512 */
+        0x7Au,                   /* PLY */
+        0xFAu,                   /* PLX */
         0x68u,                   /* PLA */
         0x40u                    /* RTI */
     };
@@ -714,24 +791,26 @@ static void test_guest_irq_and_pinned_snapshot(void)
     fill_template(s->publish_template, 0xDEu, 0xADu, 0xBEu);
     s->publish_at_addr = 0xC181u; /* publish after outer entry pin */
     s->publish_done = 0;
-    s->irq_at_cycle = 10u;         /* right after outer LDA #imm */
+    s->irq_at_cycle = 22u;         /* SEI(2)+JSR/template(18)+CLI(2): fires just after CLI */
     s->irq_clear_pc = 0x0400u;
     s->mem[0xFFFEu] = 0x00u;
     s->mem[0xFFFFu] = 0x04u;
     sim_load(s, 0x0300u, main_prog, sizeof(main_prog));
     sim_load(s, 0x0400u, irq_prog, sizeof(irq_prog));
-    (void)sim_run(s, 0x0300u, 0x0319u, 2000u);
+    (void)sim_run(s, 0x0300u, 0x031Du, 2000u);
 
     CHECK(s->irq_fired == 1);
     CHECK(s->publish_done == 1);
-    /* Nested IRQ caller and outer call both observed the old snapshot. */
-    CHECK(s->mem[0x0510] == WPU_S1ROM_FIXED_A);
-    CHECK(s->mem[0x0511] == WPU_S1ROM_FIXED_X);
-    CHECK(s->mem[0x0512] == WPU_S1ROM_FIXED_Y);
+    /* Outer call observed the old snapshot; the IRQ fired only after
+     * CLI, by which time the pending snapshot had committed at the
+     * outer RTS, so the nested handler call observes the new one. */
+    CHECK(s->mem[0x0510] == 0xDEu);
+    CHECK(s->mem[0x0511] == 0xADu);
+    CHECK(s->mem[0x0512] == 0xBEu);
     CHECK(s->mem[0x0580] == WPU_S1ROM_FIXED_A);
     CHECK(s->mem[0x0581] == WPU_S1ROM_FIXED_X);
     CHECK(s->mem[0x0582] == WPU_S1ROM_FIXED_Y);
-    /* Pending snapshot committed only after the outer RTS. */
+    /* Pending snapshot committed at the outer RTS, before the IRQ. */
     CHECK(s->mem[0x0590] == 0xDEu);
     CHECK(s->mem[0x0591] == 0xADu);
     CHECK(s->mem[0x0592] == 0xBEu);
@@ -740,20 +819,20 @@ static void test_guest_irq_and_pinned_snapshot(void)
     CHECK(s->rom.returns == 3u);
     CHECK(s->rom.publishes_pending == 1u);
     CHECK(s->rom.publishes_committed == 1u);
-    CHECK(s->rom.pin_depth == 0u);
+    CHECK(s->rom.pinned == 0u);
     CHECK(s->rom.pending_valid == 0u);
 
     /* Reset returns to fixed baseline for the next call. */
     wpu_a2pico2_slot1_rom_reset(&s->rom);
     s->irq_at_cycle = 0u;
     sim_load(s, 0x0300u, main_prog, sizeof(main_prog));
-    (void)sim_run(s, 0x0300u, 0x0319u, 2000u);
-    CHECK(s->mem[0x0510] == WPU_S1ROM_FIXED_A); /* still old handler stores */
+    (void)sim_run(s, 0x0300u, 0x031Du, 2000u);
+    CHECK(s->mem[0x0510] == 0xDEu); /* handler did not run after reset (irq_at_cycle=0) */
     CHECK(s->mem[0x0580] == WPU_S1ROM_FIXED_A);
     CHECK(s->mem[0x0590] == WPU_S1ROM_FIXED_A);
     CHECK(s->mem[0x0591] == WPU_S1ROM_FIXED_X);
     CHECK(s->mem[0x0592] == WPU_S1ROM_FIXED_Y);
-    CHECK(s->rom.pin_depth == 0u);
+    CHECK(s->rom.pinned == 0u);
 
     sim_free(s);
 }
@@ -762,6 +841,7 @@ int main(void)
 {
     test_validation_and_baseline();
     test_pin_publication_and_nested_callers();
+    test_pin_dummy_read_boundaries();
     test_guest_fixed_and_cycles();
     test_guest_mapping_latch_and_absent();
     test_guest_irq_and_pinned_snapshot();

@@ -57,7 +57,7 @@ void wpu_a2pico2_slot1_rom_init(wpu_a2pico2_slot1_rom_t *r)
     r->active_idx = 0u;
     r->pending_idx = 1u;
     r->pending_valid = 0u;
-    r->pin_depth = 0u;
+    r->pinned = 0u;
     r->active_generation = 1u;
     r->next_generation = 2u;
     r->reads = 0u;
@@ -93,7 +93,7 @@ int wpu_a2pico2_slot1_rom_publish(wpu_a2pico2_slot1_rom_t *r,
     r->snap[target].generation = generation;
     r->snap[target].valid = 1u;
 
-    if (r->pin_depth == 0u) {
+    if (!r->pinned) {
         /* No call in flight: complete the swap atomically at this
          * boundary.  The other bank becomes the next pending/write bank. */
         r->active_idx = target;
@@ -146,15 +146,18 @@ uint8_t wpu_a2pico2_slot1_rom_read(wpu_a2pico2_slot1_rom_t *r,
     reply = active->bytes[offset];
     r->reads++;
 
+    /* Single-bit pin, not a counter: W65C02S IRQ/NMI entry dummy-reads
+     * PC twice without incrementing it, so repeated $C180 reads (entry
+     * plus dummy reads, or a stray data read) must be idempotent and
+     * self-heal at the next $C186 read instead of leaking a depth. */
     if (offset == 0u) {
-        if (r->pin_depth < 0xFFu)
-            r->pin_depth++;
+        r->pinned = 1u;
         r->enters++;
     }
-    if (offset == WPU_S1ROM_RTS_OFFSET && r->pin_depth != 0u) {
-        r->pin_depth--;
+    if (offset == WPU_S1ROM_RTS_OFFSET && r->pinned) {
+        r->pinned = 0u;
         r->returns++;
-        if (r->pin_depth == 0u && r->pending_valid) {
+        if (r->pending_valid) {
             /* The RTS byte above came from the old snapshot; the next
              * call enters the newly committed immutable snapshot. */
             r->active_idx = r->pending_idx;
@@ -182,7 +185,7 @@ void wpu_a2pico2_slot1_rom_reset(wpu_a2pico2_slot1_rom_t *r)
     r->active_idx = 0u;
     r->pending_idx = 1u;
     r->pending_valid = 0u;
-    r->pin_depth = 0u;
+    r->pinned = 0u;
     r->active_generation = generation;
     r->resets++;
 }
@@ -199,7 +202,7 @@ int wpu_a2pico2_slot1_rom_pinned(const wpu_a2pico2_slot1_rom_t *r)
 {
     if (r == NULL)
         return 0;
-    return r->pin_depth != 0u;
+    return r->pinned != 0u;
 }
 
 void wpu_a2pico2_slot1_rom_get_active(

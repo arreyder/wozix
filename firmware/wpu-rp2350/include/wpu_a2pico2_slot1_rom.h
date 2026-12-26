@@ -18,10 +18,26 @@
  * Snapshot publication contract:
  *   - Every published image is a complete validated template stored in an
  *     inactive snapshot bank.  The active bank is never edited bytewise.
- *   - A read of $C180 pins the active snapshot (pin_depth++).  A nested
- *     call through an IRQ or another caller increments the depth again.
- *   - A pending publication commits only when the last pinned call reads
- *     the RTS opcode at $C186 (the final ROM byte of that call); the byte
+ *   - A read of $C180 sets a single-bit `pinned` flag; a read of the RTS
+ *     opcode at $C186 clears it.  A reference-counted pin_depth is NOT
+ *     used: the expansion bus has no instruction-boundary signal and
+ *     W65C02S IRQ/NMI entry performs two dummy bus reads of PC without
+ *     incrementing it, so a counter leaks (+2) on an IRQ at PC=$C180 or
+ *     drops early on an IRQ at PC=$C186.  The flag self-heals: repeated
+ *     or stray $C180 reads simply re-set it, and the next $C186 read
+ *     clears it and commits any pending snapshot exactly once.  A dummy
+ *     $C186 read can clear the flag early, but by then the caller has
+ *     already fetched all three immediates and the only remaining byte
+ *     is the fixed 0x60 RTS opcode, identical in every snapshot, so no
+ *     mixed snapshot is observable.
+ *   - CALLER PRECONDITION (mandatory): hold SEI across `JSR $C180` so
+ *     no IRQ handler can enter the template mid-call.  Canonical shape
+ *     is `PHP / SEI / JSR $C180 / PLP` (+3+2+4 = 9 guest cycles over the
+ *     bare call; use bare `SEI ... CLI` only when the caller knows IRQs
+ *     were already enabled).  NMI cannot be masked, which is exactly
+ *     why the pin is a self-healing flag rather than a counter.
+ *   - A pending publication commits when a pinned call reads the RTS
+ *     opcode at $C186 (the final ROM byte of that call); the byte
  *     returned for that cycle is still the old snapshot's 0x60.  Thus a
  *     call always observes one immutable snapshot through RTS.
  *   - Reset releases any pin, drops a pending publication and restores the
@@ -76,7 +92,7 @@ typedef struct {
     uint8_t active_idx;
     uint8_t pending_idx;
     uint8_t pending_valid;
-    uint8_t pin_depth;
+    uint8_t pinned;
 } wpu_a2pico2_slot1_rom_t;
 
 /* Initialise to the fixed baseline snapshot, generation 1, unpinned. */
@@ -103,7 +119,7 @@ int wpu_a2pico2_slot1_rom_should_drive_at(
 uint8_t wpu_a2pico2_slot1_rom_read(wpu_a2pico2_slot1_rom_t *r,
                                    uint16_t addr12);
 
-/* Bus reset: drop pending, clear pin depth, restore fixed baseline. */
+/* Bus reset: drop pending, clear the pin flag, restore fixed baseline. */
 void wpu_a2pico2_slot1_rom_reset(wpu_a2pico2_slot1_rom_t *r);
 
 uint32_t wpu_a2pico2_slot1_rom_active_generation(

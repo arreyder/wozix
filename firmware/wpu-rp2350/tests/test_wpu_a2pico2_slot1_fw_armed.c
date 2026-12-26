@@ -195,6 +195,8 @@ static void reset_prod_globals(void)
 #if WPU_A2PICO2_SLOT1_EXEC_ROM
     wpu_a2pico2_slot1_rom_init(&g_rom);
     g_rom_rd = 0u;
+    g_rom_epoch = 0u; /* mirrors production init */
+    g_rom_epoch_valid = 0u;
 #endif
 }
 
