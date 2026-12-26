@@ -39,6 +39,9 @@ os.makedirs(probe, exist_ok=True)
 subprocess.run([os.path.join(ROOT, 'sdk/maux/bin/mos-maux-clang'), '-Oz', '-Wall',
                 '-Werror', '-o', os.path.join(probe, 'gdprobe'),
                 os.path.join(ROOT, 'os/maux/direct/test/gdprobe.c')], check=True)
+subprocess.run([os.path.join(ROOT, 'sdk/maux/bin/mos-maux-clang'), '-Oz', '-Wall',
+                '-Werror', '-o', os.path.join(probe, 'gdlenprobe'),
+                os.path.join(ROOT, 'os/maux/direct/test/gdlenprobe.c')], check=True)
 disk, saved = os.path.join(W, 'disk.hdv'), os.path.join(W, 'saved.hdv')
 shutil.copy(IMAGE, disk)
 a2m('populate', disk, probe, '--dest', '/root', '--mode', '755',
@@ -56,6 +59,7 @@ if TMPFS:
     # unlink an entry the first call already returned: nothing may be skipped
     cmds.append('/root/gdprobe /tmp/gd 2 /tmp/gd/f0 >/root/tu.out')
     runs.append(('tu', '/tmp/gd', 2))
+cmds.append('/root/gdlenprobe /bin >/root/len.out')
 cmds.append('shutdown')
 
 args, wait = [], '$'
@@ -141,6 +145,21 @@ flagset = {int(c[0]) for c in calls}
 check(flagset == {0, 1, 2, 3}, 'all flag combinations reached $DC', flagset)
 check(calls and all(c[3] == '00' and c[4] == '0' for c in calls),
       'every $DC call succeeded', [c for c in calls if c[4] != '0'][:3])
+# A2-3837 KERN-01: kernel PRC_GETDENTS length cap via real MLI $DC calls
+raw = a2m('cat', saved, '/root/len.out')
+ltext = bytes(c & 0x7f for c in raw).decode('ascii').replace('\r', '\n')
+len256 = re.search(r'(?m)^LEN256 err=(\d+) trans=(\d+) canary=(\d)$', ltext)
+len0 = re.search(r'(?m)^LEN0 err=(\d+) trans=(\d+) canary=(\d)$', ltext)
+len0full = re.search(r'(?m)^LEN0FULL err=\d+ trans=\d+ aa=(\d)$', ltext)
+len512 = re.search(r'(?m)^LEN512 err=(\d+) trans=(\d+) canary=(\d)$', ltext)
+check(len256 and int(len256[2]) <= 256 and len256[3] == '1',
+      'kernel $DC len=256 transfers at most 256', ltext.splitlines()[:2])
+check(len0 and len0full and len0full[1] == '1' and
+      (int(len0[2]) == 0 or int(len0[1]) != 0),
+      'kernel $DC len=0 transfers nothing, writes nothing (E_PARAM ok)',
+      ltext.splitlines()[2:4])
+check(len512 and int(len512[2]) > 0, 'kernel $DC len=512 transfers a batch',
+      ltext.splitlines()[4:6])
 print('check-direct-getdents%s: %s (%d checks, %d $DC calls, %d failed)'
       % (' --tmpfs' if TMPFS else '', 'FAIL' if fails else 'PASS', checks,
          len(calls), len(fails)))

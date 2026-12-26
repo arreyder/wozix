@@ -2,10 +2,10 @@ From: Apple II Lab <apple2-lab@wozix.invalid>
 Subject: [PATCH] Direct kernel: service IRQs across mapped file and socket copies
 
 diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
-index 8502db1..f0ef427 100644
+index 7c8741f..2286f30 100644
 --- a/src/kernel/procfile2.s
 +++ b/src/kernel/procfile2.s
-@@ -98,15 +98,14 @@ PRC_FILE_READ
+@@ -97,15 +97,13 @@ PRC_FILE_READ
              ora   PMLI_RD_PARMS+MLI_TRANSHI
              bne   :hasbytes
              jmp   :done
@@ -23,13 +23,12 @@ index 8502db1..f0ef427 100644
 +            ldx   #2              ;main disk buffer -> caller's bank
 +            jsr   PRC_FILE_BULK
 +            bcc   :copied
-+            lda   #ERR_INVAL
-+            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
 +:copied     jsr   PADV_FL_PTRS
  * -- K1: TRANS (trans_count) vs CHUNK (the request just issued)
  * -- is now a real 16-bit compare -- CHUNK can be up to 512, so
  * -- TRANSHI is no longer always 0 the way it was when the chunk
-@@ -223,31 +222,12 @@ PRC_FILE_WR
+@@ -220,31 +218,12 @@ PRC_FILE_WR
              ora   PRC_REMAIN+1
              bne   :more
              jmp   :done
@@ -63,10 +62,10 @@ index 8502db1..f0ef427 100644
 +            ldx   #0              ;caller's bank -> main disk buffer
 +            jsr   PRC_FILE_BULK
 +            bcc   :copied
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+             jmp   PRC_FAIL_INVAL
  :copied     lda   #<PMLI_XFER_BUF
-@@ -288,6 +268,30 @@ PRC_FILE_WR
+             sta   PMLI_WR_PARMS+MLI_BUFLO
+@@ -284,6 +263,30 @@ PRC_FILE_WR
              sta   PRC_PARM+MLI_TRANSHI
              jmp   PCPO_MLIPARM
  

@@ -1,7 +1,7 @@
-From 37ef9df3a5963a16a710c0c7bea7fa4e39e8bc12 Mon Sep 17 00:00:00 2001
-From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Mon, 14 Dec 2026 21:44:36 -0600
-Subject: [PATCH] Direct kernel: B1_CALL trampoline and the LC bank 1 procmli2
+From be5ea4c93842c1286c67aac8cca15bf1d6125d36 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:59 -0600
+Subject: [PATCH] Direct kernel: B1_CALL trampoline and the LC bank 1 procmli2 
  island (A2-1085)
 
 Move the A2-1077 T1 procmli2.s cluster (PRC_DUP2_SET, PRC_DUP2,
@@ -27,8 +27,8 @@ a2boot, so no flat staging changes.
  src/kernel/kdisp.s     |   8 +--
  src/kernel/procdev.s   |  52 +++++++++++++++++
  src/kernel/procfile2.s |  13 +++--
- src/kernel/procmli2.s  | 125 ++---------------------------------------
- 5 files changed, 76 insertions(+), 128 deletions(-)
+ src/kernel/procmli2.s  | 124 ++---------------------------------------
+ 5 files changed, 76 insertions(+), 127 deletions(-)
 
 diff --git a/inc/direct.equ b/inc/direct.equ
 index 16b1e10..6a6ee3b 100644
@@ -45,7 +45,7 @@ index 16b1e10..6a6ee3b 100644
 +B1_DUP2     equ   $D003
 +B1_FDSTAT   equ   $D006
 diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
-index a50f8c7..1e206d7 100644
+index 23e9d96..144b95d 100644
 --- a/src/kernel/kdisp.s
 +++ b/src/kernel/kdisp.s
 @@ -74,9 +74,9 @@ K_DISP_LO
@@ -73,7 +73,7 @@ index a50f8c7..1e206d7 100644
              dfb   >PRC_KILL
              dfb   >PRC_SIGNAL
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 8d703c1..af6f23b 100644
+index 36efce5..298a0e4 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -124,6 +124,58 @@ KSEG_CALL
@@ -136,10 +136,10 @@ index 8d703c1..af6f23b 100644
  *-- Disk ][ the user MOUNTED (docs/VROOT.md). Fast units need
  *-- no entry.
 diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
-index f9bf69a..13c511d 100644
+index 2286f30..fe34053 100644
 --- a/src/kernel/procfile2.s
 +++ b/src/kernel/procfile2.s
-@@ -340,11 +340,14 @@ PRC_FDACTIONS
+@@ -437,11 +437,14 @@ PRC_FDACTIONS
              cmp   P_OBJ
              beq   :advance
  *-- close-then-reference-then-set, shared with SYS_DUP2:
@@ -160,10 +160,10 @@ index f9bf69a..13c511d 100644
  
  :close      lda   P_TMP
 diff --git a/src/kernel/procmli2.s b/src/kernel/procmli2.s
-index 8aa012c..e4d014f 100644
+index 56a6d9a..e4d014f 100644
 --- a/src/kernel/procmli2.s
 +++ b/src/kernel/procmli2.s
-@@ -12,123 +12,10 @@
+@@ -12,122 +12,10 @@
  * what check-bytes asserts.
  *---------------------------------------------------------------
  *---------------------------------------------------------------
@@ -253,8 +253,7 @@ index 8aa012c..e4d014f 100644
 -:done       lda   PRC_PARM+1             ;dup2 returns newfd
 -            jsr   PRC_RET_OK_A
 -:fail       rts
--:badfd      lda   #ERR_INVAL
--            jmp   PRC_FAIL_A
+-:badfd      jmp   PRC_FAIL_INVAL
 -
 -*---------------------------------------------------------------
 -* PRC_FDSTAT -- SYS_FDSTAT (11): what kind of object does one of
@@ -293,3 +292,6 @@ index 8aa012c..e4d014f 100644
 -            lda   OFT_TYPE,x             ;OFT slot: its type tag
 -:dev        jsr   PRC_RET_OK_A
 -:fail       rts
+-- 
+2.53.0
+

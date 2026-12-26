@@ -1,7 +1,7 @@
-From c655e215f2dd7cbecbdbc1c132dcd557feda9d25 Mon Sep 17 00:00:00 2001
-From: agent-8 <agent-8@wozix.invalid>
-Date: Thu, 17 Dec 2026 00:13:31 -0600
-Subject: [PATCH] A2-1391: SYS_VROOT mount table forwarding + the full statfs
+From 7ca36563938ffd55f7d265d04323d2c8ad891cf0 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:23:00 -0600
+Subject: [PATCH] A2-1391: SYS_VROOT mount table forwarding + the full statfs 
  block
 
 SYS_VROOT ops 1/2 (MOUNT/UMOUNT) and the new op 6 (MNTROW) forward their
@@ -14,7 +14,7 @@ word now carries the mounted-root identity (A2-1355) on the direct card.
  1 file changed, 25 insertions(+), 53 deletions(-)
 
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index af6f23b..f553863 100644
+index f816df8..a635bf8 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -323,7 +323,7 @@ CSEG_SF     lda   #5                    ;direct: statfs is a call to
@@ -26,7 +26,7 @@ index af6f23b..f553863 100644
              sta   K_CPY_LEN
              jsr   COPYOUT_ENTRY
              jmp   PRC_RET_OK_A
-@@ -766,9 +766,10 @@ VR_OTHER
+@@ -766,66 +766,38 @@ VR_OTHER
              bne   :cp
              jmp   PRC_PB_OUT
  
@@ -38,10 +38,9 @@ index af6f23b..f553863 100644
              bcs   :bad
              jsr   PCPY_MLI_RAW      ;op 4 LOOPATT, 5 CLASSIFY
              bcs   :perr4            ;(LP_OP45, loopseg.s)
-@@ -776,57 +777,28 @@ VR_OTHER
+             jmp   LP_OP45
  :perr4      rts
- :bad        lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+ :bad        jmp   PRC_FAIL_INVAL
 -:mount      stz   MC_CN             ;name cache flush (A2-819:
 -                                  ;inlined MC_FLUSH here)
 -            ldx   RD_DEVCNT

@@ -112,7 +112,7 @@ struct gd_fields {
 
 static unsigned gd_le16(const unsigned char *p)
 {
-    return p[0] | (p[1] << 8);
+    return p[0] | ((unsigned)p[1] << 8);
 }
 
 static unsigned long gd_le32(const unsigned char *p)
@@ -124,9 +124,9 @@ static unsigned long gd_le32(const unsigned char *p)
 /* Fill blk with one GETDENTS batch. 1 = records ready, 0 = EOF
  * (errno 0), -1 = error (errno set), -2 = kernel has no $DC here,
  * caller falls back to legacy blocks (only before any record). */
-GD_NOINLINE static unsigned char gd_parm[16];
+static unsigned char gd_parm[16];
 
-static int gd_fill(struct maux_dir *d)
+GD_NOINLINE static int gd_fill(struct maux_dir *d)
 {
     unsigned char *parm = gd_parm;
     unsigned char e;
@@ -179,7 +179,11 @@ static int gd_fill(struct maux_dir *d)
         return -1;
     }
     d->gd_mode = 1;
-    n = parm[7] | (parm[8] << 8);
+    n = parm[7] | ((unsigned)parm[8] << 8);
+    if (n > DIR_BLK_SIZE) {
+        errno = EIO;
+        return -1;
+    }
     d->gd_len = n;
     d->gd_off = 0;
     if (!n) {
@@ -199,6 +203,10 @@ GD_NOINLINE static int gd_item(struct maux_dir *d, struct gd_fields *f)
     if (r <= 0)
         return r;
     p = d->blk + d->gd_off;
+    if (d->gd_len - d->gd_off < 21) {
+        errno = EIO;
+        return -1;
+    }
     nl = p[20];
     if (nl > 30 || d->gd_off + 21 + nl > d->gd_len) {
         errno = EIO;

@@ -1,6 +1,6 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: wozix-maintainer <maintainer@wozix.invalid>
-Date: Fri, 11 Dec 2026 13:17:13 -0600
+From 9489b21d77800e7f8297f73547d86d23c9646dc4 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:58 -0600
 Subject: [PATCH] A2-888: direct boot: ^C stops a program that is still loading
 
 The shell declares its foreground job only when the spawn returns, and a
@@ -20,7 +20,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
  5 files changed, 34610 insertions(+), 25664 deletions(-)
 
 diff --git a/src/kernel/process.s b/src/kernel/process.s
-index f3d02da..76f764e 100644
+index cf50757..dbbe449 100644
 --- a/src/kernel/process.s
 +++ b/src/kernel/process.s
 @@ -306,6 +306,8 @@ LDR_REF     ds    1                ;open refnum (raw MLI, or
@@ -33,7 +33,7 @@ index f3d02da..76f764e 100644
  PRC_LENDX   ds 1                 ;lending scratch: the OFT index
                                   ;being unparked (PRC_UNPARK)
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
-index ab11bc4..6ec6fa6 100644
+index d532c75..fd2287c 100644
 --- a/src/kernel/process2.s
 +++ b/src/kernel/process2.s
 @@ -96,6 +96,8 @@ PRC_SPAWN
@@ -70,9 +70,9 @@ index ab11bc4..6ec6fa6 100644
 +            beq   :loadfail              ;A = ERR_INTR
              lda   K_RESULT_ERR
              bne   :loadfail
-             lda   #ERR_INVAL
+             jmp   PRC_FAIL_INVAL
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
-index f00d04b..9c1ecb8 100644
+index 9088b0a..74dd74f 100644
 --- a/src/kernel/procspawn2.s
 +++ b/src/kernel/procspawn2.s
 @@ -295,6 +295,9 @@ PRC_STOP_SWP
@@ -60378,3 +60378,6 @@ index 203f523..f0e22d9 100644
 +34005 |  1                playtest.s    217 | Empty       | 11 |         |    0 | 00/1A80               | LSEG_END                                   
 +34006 |  1                playtest.s    218 | Empty       | 11 |         |    0 | 00/1A80               |                                            
  ------+-------------------------------------+-------------+----+---------+------+-----------------------+----------------------------------------------------------------------
+-- 
+2.53.0
+

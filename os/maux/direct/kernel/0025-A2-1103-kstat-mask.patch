@@ -1,7 +1,7 @@
-From ffc5e9bccd47dea66e8ba9036b3c654340a7415e Mon Sep 17 00:00:00 2001
-From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Tue, 15 Dec 2026 00:18:28 -0600
-Subject: [PATCH] Direct kernel: SYS_KSTAT op 2, the batched annex state scan
+From d4d84089a1127bdc623c656c1df0f8e604bfe297 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:59 -0600
+Subject: [PATCH] Direct kernel: SYS_KSTAT op 2, the batched annex state scan 
  (A2-1103)
 
 One pass over the 48 annex PCB state bytes (aux bank 0,
@@ -46,10 +46,10 @@ index ddcea33..60e8261 100644
                       $(SRC)/kernel/cutstage.s $(SRC)/kernel/cutseg.s \
                       $(KERNEL_PROC_MODS)
 diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
-index ccddb8d..13e9be8 100644
+index 8dbec65..6dbd691 100644
 --- a/inc/sc.proc.equ
 +++ b/inc/sc.proc.equ
-@@ -499,6 +499,7 @@ MLK_OLD     equ   1
+@@ -517,6 +517,7 @@ MLK_OLD     equ   1
  MLK_NEW     equ   3
  KSTAT_SYS   equ   0
  KSTAT_PROC  equ   1
@@ -148,7 +148,7 @@ index 0000000..6d23c19
 +            lda   #0
 +            rts
 diff --git a/src/kernel/prockstat.s b/src/kernel/prockstat.s
-index d78f3f8..781cdc3 100644
+index ec1358a..f8c9d9c 100644
 --- a/src/kernel/prockstat.s
 +++ b/src/kernel/prockstat.s
 @@ -6,6 +6,8 @@
@@ -178,9 +178,9 @@ index d78f3f8..781cdc3 100644
 +            jmp   KST_COPYOUT      ;8 bytes staged in KST_OUT,
 +                                   ;the copyout is shared with
 +                                   ;op 0/1
- :inval      lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+ :inval      jmp   PRC_FAIL_INVAL
  
+ :opsys      ; Atomic snapshot of ticks + measured counters
 diff --git a/src/test/playtest.s b/src/test/playtest.s
 index d287378..c95fb7e 100644
 --- a/src/test/playtest.s

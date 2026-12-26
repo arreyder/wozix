@@ -1,8 +1,8 @@
-From 04765b95a08dd618064a6bcc9a706a57a0a3ff16 Mon Sep 17 00:00:00 2001
-From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Wed, 23 Dec 2026 19:37:39 -0600
+From c893af268a1ae15e3d4792ad00a35646c07f7c35 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:59 -0600
 Subject: [PATCH] [PATCH] Direct kernel: omit the hosted cutover/bye/VFS-loader
- dead
+  dead
 
  code (A2-1081)
 
@@ -27,9 +27,9 @@ Hosted/ProDOS builds keep every one of these; only the direct build
 omits them.
 ---
  src/kernel/kdevblk.s |  44 ----
- src/kernel/procdev.s | 598 ++-----------------------------------------
+ src/kernel/procdev.s | 597 ++-----------------------------------------
  src/test/playtest.s  |  23 +-
- 3 files changed, 18 insertions(+), 647 deletions(-)
+ 3 files changed, 18 insertions(+), 646 deletions(-)
 
 diff --git a/src/kernel/kdevblk.s b/src/kernel/kdevblk.s
 index 9d7fcbf..aa1a004 100644
@@ -84,7 +84,7 @@ index 9d7fcbf..aa1a004 100644
 -            bra   :next
 -:mdone      rts
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index 1107e66..c042a93 100644
+index 3f56a05..36efce5 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
 @@ -34,201 +34,10 @@
@@ -378,15 +378,14 @@ index 1107e66..c042a93 100644
  CSEG_REFUSE lda   #ERR_NOSYS
              jmp   PRC_FAIL_A
  *-- A2-747: the kdisp 34/35 guards are GONE -- CSEG_SF/
-@@ -543,67 +307,8 @@ CSEG_LK     lda   #5                    ;direct: link(old, new)
+@@ -543,66 +307,8 @@ CSEG_LK     lda   #5                    ;direct: link(old, new)
              jmp   PRC_FAIL_A
  :ret        rts
  
 -SF_LK_FAIL  jmp   PRC_FAIL_A
 -SF_LK_BADVFS lda  #MLIE_NOVOL       ;no VFS mount serves it
 -            jmp   PRC_FAIL_A
--SF_LK_BADPC lda   #ERR_INVAL
--            jmp   PRC_FAIL_A
+-SF_LK_BADPC jmp   PRC_FAIL_INVAL
 -SF_LK_PROBE ldy   #VH_GFI
 -            jsr   VFS_PROBE
 -            bcs   SF_LK_BADVFS
@@ -446,7 +445,7 @@ index 1107e66..c042a93 100644
  
  *---------------------------------------------------------------
  * KSEG_BOOT -- PRC_INIT's ONE call site (process.s),
-@@ -622,40 +327,9 @@ KSEG_LD3    sta   KL_DESTHI
+@@ -621,40 +327,9 @@ KSEG_LD3    sta   KL_DESTHI
  KSEG_BOOT   rts                          ;direct: KSEG and LSEG are
                                           ;already in place
  K_VFSVEC    da    VFS_NO
@@ -487,7 +486,7 @@ index 1107e66..c042a93 100644
  * -- VFS_GO: the staged VREQ through VSEG_REQ, held like an MLI
  * -- call (K_NOSWITCH, cleared by VSEG_REQ), $C073 back to
  * -- K_CURBANK. A/Z = error.
-@@ -666,29 +340,6 @@ VFS_GO      inc   K_NOSWITCH
+@@ -665,29 +340,6 @@ VFS_GO      inc   K_NOSWITCH
  * -- sits under the SmartPort firmware and its IRQ
              jmp   VSEG_REQ
  
@@ -517,7 +516,7 @@ index 1107e66..c042a93 100644
  * -- VFS wrappers -- BOOT-RESIDENT FLAT (A2-744): the bodies
  * -- 0024 moved into LC COMMON (cutseg.s) are back in flat,
  * -- so pre-cutover /mnt/MINIX/* ops and ProDOS CREATE/
-@@ -697,86 +348,16 @@ VFS_DISP    cpy   #VH_RDCH
+@@ -696,86 +348,16 @@ VFS_DISP    cpy   #VH_RDCH
  * -- names (VFS_DISP/procfd2 references unchanged); the
  * -- VFS_* aliases are the jsr entry points flat callers
  * -- use. VFS_GO stays flat (the island entry every
@@ -607,7 +606,7 @@ index 1107e66..c042a93 100644
  CSEG_RNEW   jsr   VSEG_NEW
              tya
              and   #$7F
-@@ -929,167 +510,18 @@ PMLI_BLK_RET
+@@ -928,167 +510,18 @@ PMLI_BLK_RET
              rts
  
  *---------------------------------------------------------------

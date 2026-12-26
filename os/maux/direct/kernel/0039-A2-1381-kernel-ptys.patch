@@ -1,6 +1,6 @@
-From 49f9e74b49d43ba06dbdbba4aac2768d65c45941 Mon Sep 17 00:00:00 2001
-From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Wed, 16 Dec 2026 22:04:21 -0600
+From 4b1084b8634b66b3c36c297a99b82b0d0e345016 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:23:00 -0600
 Subject: [PATCH] A2-1381: kernel PTYs /dev/pty0..3 + /dev/ptym0..3 (Step 1)
 
 Four fixed pairs over the ordinary pipe machinery: /dev/ptyN is
@@ -15,7 +15,7 @@ open + master-write discipline in the LC bank 1 island
 (vectors $D021/$D024), slave read + close flat, ^C delivery in
 KSEG. HOST-only step; inetd/getty wiring is Step 2.
 ---
- inc/mm.annex2.equ       |   8 ++++
+ inc/mm.annex2.equ       |   8 +++
  inc/sc.devfd.equ        |  18 +++++
  inc/sc.proc.equ         |   9 +++
  src/kernel/kdevblk.s    | 145 +++++++++++++++++++++++++++++++++++++++-
@@ -32,7 +32,7 @@ KSEG. HOST-only step; inetd/getty wiring is Step 2.
  14 files changed, 647 insertions(+), 14 deletions(-)
 
 diff --git a/inc/mm.annex2.equ b/inc/mm.annex2.equ
-index eb789a1..b9d726b 100644
+index eb789a1..408b8da 100644
 --- a/inc/mm.annex2.equ
 +++ b/inc/mm.annex2.equ
 @@ -203,6 +203,14 @@ OFT_VFS     equ   5                ;OFT_TYPE tag: Minix VFS file
@@ -77,7 +77,7 @@ index 27e5b37..36dab39 100644
 +FD_PTYS2    equ   $8C
 +FD_PTYS3    equ   $8D
 diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
-index 13e9be8..3de5ecd 100644
+index 6dbd691..16af6aa 100644
 --- a/inc/sc.proc.equ
 +++ b/inc/sc.proc.equ
 @@ -186,6 +186,11 @@ FDST_FILE   equ   3
@@ -288,10 +288,10 @@ index aa1a004..672f5bf 100644
 +:none       rts
 +
 diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
-index af6f23b..7e50aee 100644
+index 298a0e4..f816df8 100644
 --- a/src/kernel/procdev.s
 +++ b/src/kernel/procdev.s
-@@ -943,3 +943,40 @@ PRC_TTYGEO
+@@ -942,3 +942,40 @@ PRC_TTYGEO
              jsr   KSEG_CALL
              da    PRC_TTYGEO_SG
              rts
@@ -333,10 +333,10 @@ index af6f23b..7e50aee 100644
 +            da    B1_PTY_SYNC
 +            rts
 diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
-index ee90a5b..12caa67 100644
+index f78b109..406abe1 100644
 --- a/src/kernel/procdevs.s
 +++ b/src/kernel/procdevs.s
-@@ -136,6 +136,20 @@ PRC_ONLINE  lda   #ERR_NOSYS
+@@ -135,6 +135,20 @@ PRC_ONLINE  lda   #ERR_NOSYS
  PRC_TTYMODE
  PRC_TTYGEO  jmp   PRC_DEVLIST        ;ERR_NOSYS, shared
  
@@ -358,7 +358,7 @@ index ee90a5b..12caa67 100644
  * -- the real body is LC-common-resident (cutseg.s, playtest.s
  * -- only); every other manifest answers ERR_NOSYS through the
 diff --git a/src/kernel/process.s b/src/kernel/process.s
-index b02edd9..15ef204 100644
+index 8940799..4199369 100644
 --- a/src/kernel/process.s
 +++ b/src/kernel/process.s
 @@ -194,6 +194,44 @@ PIPE_BYTES   ds PIPE_COUNT+1
@@ -406,7 +406,7 @@ index b02edd9..15ef204 100644
  * -- 14, not 12: SET_FILE_INFO's caller-input struct (param_
  * -- count + path ptr(2) + access + file_type + aux_type(2) +
  * -- null_field(3, TRM: "preserve symmetry between this and
-@@ -495,6 +533,21 @@ PRC_INIT
+@@ -502,6 +540,21 @@ PRC_INIT
              inx
              cpx   #PIPE_COUNT+1
              bne   :pipel
@@ -562,10 +562,10 @@ index c7f03b7..3a7a91a 100644
              cmp   #OFT_PIPE_R
              bne   :notr
 diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
-index 151773c..0dc13d9 100644
+index caf6e1c..a49301b 100644
 --- a/src/kernel/procfile3.s
 +++ b/src/kernel/procfile3.s
-@@ -398,11 +398,25 @@ PRC_OPEN
+@@ -367,11 +367,25 @@ PRC_OPEN
              jsr   PRC_FND_FR_FD
              bcc   :devfd
              rts
@@ -634,10 +634,10 @@ index 4ae7c49..ca8975b 100644
  
  *-- THE NAMES ARE ONE-BASED, THE HANDLES ARE ZERO-BASED, and
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 970514f..36a196e 100644
+index bfa0af0..b91675f 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
-@@ -276,8 +276,9 @@ PRC_READ
+@@ -286,8 +286,9 @@ PRC_READ
              cmp   #FD_TTY3+1
              bcc   :istty
              cmp   #FD_NULL        ;/dev/null is always at EOF --
@@ -647,9 +647,9 @@ index 970514f..36a196e 100644
 +            jmp   :eof            ;:eof already reports 0 read
 +:notnull    cmp   #FD_SER0
              beq   :isser
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
-@@ -288,6 +289,15 @@ PRC_READ
+             jmp   PRC_FAIL_INVAL
+ :isser      jmp   SER_READ
+@@ -297,6 +298,15 @@ PRC_READ
              jmp   TTY_READ     ;one it was
  :oftobj     tax
              lda   OFT_TYPE,x
@@ -665,8 +665,8 @@ index 970514f..36a196e 100644
              cmp   #OFT_PIPE_R
              beq   :ispipe
              cmp   #OFT_FILE
-@@ -302,6 +312,20 @@ PRC_READ
-             jmp   PRC_FAIL_A
+@@ -310,6 +320,20 @@ PRC_READ
+             jmp   PRC_FAIL_INVAL
  :issock     clc
              jmp   SK_IO
 +:ptymr      lda   PRC_PARM+MLI_REQLO
@@ -686,7 +686,7 @@ index 970514f..36a196e 100644
  :isblk      jsr   PRC_BLK_RD_G
              rts
  :isfile     jmp   PRC_FILE_READ
-@@ -313,6 +337,10 @@ PRC_READ
+@@ -321,6 +345,10 @@ PRC_READ
              stz   PRC_PARM+MLI_TRANSLO
              stz   PRC_PARM+MLI_TRANSHI
              jmp   PCPO_MLIPARM
@@ -697,7 +697,7 @@ index 970514f..36a196e 100644
  :want       ldx   P_PIPE
              lda   PIPE_BYTES,x
              bne   :hasdata
-@@ -340,6 +368,27 @@ PRC_READ
+@@ -348,6 +376,27 @@ PRC_READ
              lda   P_COUNT
  :ravail     sta   P_TMP             ;P_TMP = N, bytes this call
                                      ;transfers (1..255)
@@ -725,7 +725,7 @@ index 970514f..36a196e 100644
  
  * -- RUN1 = MIN(N, 256-RDP), RUN2 = N-RUN1 (0 unless this
  * -- transfer crosses the ring's $xx00 wrap boundary).
-@@ -455,6 +504,60 @@ PRC_READ
+@@ -461,6 +510,60 @@ PRC_READ
              jsr   SCH_WAKEUP
              jmp   PRC_SEL_CRBNK
  
@@ -787,10 +787,10 @@ index 970514f..36a196e 100644
  * PRC_RAMDIS -- reads the /RAM aux-ownership protocol (TRM
  * 5.2.2.3, TN #8, TN #26; learning:01KW1GTYH4NRG0F8M7AAT6EG9Z)
 diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
-index f2fed2d..3f8222b 100644
+index 8bffb1f..95c381a 100644
 --- a/src/kernel/procmli3.s
 +++ b/src/kernel/procmli3.s
-@@ -47,6 +47,14 @@ PRC_WRITE
+@@ -46,6 +46,14 @@ PRC_WRITE
              jmp   PCPO_MLIPARM
  :oftobj     tax
              lda   OFT_TYPE,x
@@ -805,7 +805,7 @@ index f2fed2d..3f8222b 100644
              cmp   #OFT_PIPE_W
              beq   :ispipe
              cmp   #OFT_FILE
-@@ -65,9 +73,20 @@ PRC_WRITE
+@@ -63,9 +71,20 @@ PRC_WRITE
              rts
  :isfile     jsr   LZ_DIRTY         ;first write: drop the tag
              jmp   PRC_FILE_WR
@@ -827,7 +827,7 @@ index f2fed2d..3f8222b 100644
              lda   PIPE_RREFS,x
              bne   :readers
              lda   #ERR_PIPE
-@@ -220,6 +239,11 @@ PRC_WRITE
+@@ -216,6 +235,11 @@ PRC_WRITE
              jsr   SCH_WAKEUP
              jmp   PRC_SEL_CRBNK
  
@@ -913,7 +913,7 @@ index 20a3625..e7f715d 100644
 +:yes        sec
 +            rts
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
-index 63375e5..6dee542 100644
+index 48df0ef..f44d0ca 100644
 --- a/src/kernel/procspawn2.s
 +++ b/src/kernel/procspawn2.s
 @@ -729,13 +729,28 @@ PRC_TCSETFG
@@ -961,7 +961,7 @@ index 63375e5..6dee542 100644
              asl
              asl
              clc
-@@ -783,6 +801,14 @@ PRC_TCSETFG
+@@ -783,12 +801,21 @@ PRC_TCSETFG
              bne   :wr
              sta   RAMWRTMAIN
              jmp   PRC_RET_OK0
@@ -973,10 +973,9 @@ index 63375e5..6dee542 100644
 +            lda   PRC_PARM+1
 +            sta   PTY_FG,x
 +            jmp   PRC_RET_OK0
- :inval      lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+ :inval      jmp   PRC_FAIL_INVAL
  
-@@ -790,6 +816,7 @@ PRC_FG_SET   ds VC_FGJ_STRIDE
+ PRC_FG_SET   ds VC_FGJ_STRIDE
  PRC_FG_DEPTH ds 1
  PTF_CON      ds 1
  PTF_PID      ds 1

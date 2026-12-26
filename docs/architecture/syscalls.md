@@ -53,8 +53,12 @@ tmpfs), not a numbered process syscall: userland reaches it as MLI
 caller's fd to its ProDOS refnum without a mark acquire, and the SDK
 reader (`sdk/maux/common/dir.c`) falls back to legacy directory blocks
 where `$DC` is unwired. A read error returns `E_IO`, never end of
-directory, and a call that fails leaves the descriptor's cursor where
-it was.
+directory, and a failure in the pd layer leaves the descriptor's
+cursor where it was; an invalid user destination pointer, however,
+is detected only at copy-out after the batch was fetched, so that
+failure may advance the cursor. The requested length is capped at
+512 only when it exceeds 512; smaller requests (including 0) pass
+through unchanged, so the kernel never copies more than requested.
 
 ## 2. One definition
 

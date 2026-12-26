@@ -1,0 +1,663 @@
+From 30b418d7ec833daf9939ce9a6984f67b531615fc Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:19:21 -0600
+Subject: [PATCH] A2-3837: fix GETDENTS cap, STYPE classification, classic-door
+ dates, flat reclaim
+
+KERN-01 cap only len over 512. ABI-01 STYPE branches. ABI-02 classic latch. ABI-03 midstream hard error. PRC_FAIL_INVAL factoring, 45 sites.
+---
+ src/kernel/cutseg.s     |  9 +++-----
+ src/kernel/procdev.s    |  6 ++----
+ src/kernel/procdevs.s   |  3 +--
+ src/kernel/process2.s   |  9 +++-----
+ src/kernel/procfile2.s  | 18 +++++++---------
+ src/kernel/procfile3.s  | 24 +++++++--------------
+ src/kernel/procfile4.s  |  3 +--
+ src/kernel/procfork.s   |  3 +--
+ src/kernel/prockstat.s  |  9 +++-----
+ src/kernel/procmli.s    | 12 ++++-------
+ src/kernel/procmli2.s   |  3 +--
+ src/kernel/procmli3.s   | 16 +++++++-------
+ src/kernel/procnet.s    |  3 +--
+ src/kernel/procpool.s   |  6 ++----
+ src/kernel/procsig2.s   |  3 +--
+ src/kernel/procspawn.s  |  3 +--
+ src/kernel/procspawn2.s |  6 ++----
+ src/kernel/ser.s        |  6 ++----
+ src/kernel/tty.s        |  3 +--
+ src/liba/readdir.s      | 46 +++++++++++++++++++++++++++--------------
+ 20 files changed, 82 insertions(+), 109 deletions(-)
+
+diff --git a/src/kernel/cutseg.s b/src/kernel/cutseg.s
+index 2455a40..c971e21 100644
+--- a/src/kernel/cutseg.s
++++ b/src/kernel/cutseg.s
+@@ -532,8 +532,7 @@ CSEG_SA     lda   #14               ;VSA block bytes
+ :fail       jmp   PRC_FAIL_A
+ :badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
+             jmp   PRC_FAIL_A
+-:badpc      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:badpc      jmp   PRC_FAIL_INVAL
+ :ret        rts
+ 
+ * -- CSEG_RN -- SYS_VRENAME (33): VFS-native rename
+@@ -581,8 +580,7 @@ CSEG_RN     lda   #6                ;VRN block bytes
+ :fail       jmp   PRC_FAIL_A
+ :badvfs     lda   #MLIE_NOVOL       ;no VFS mount serves it
+             jmp   PRC_FAIL_A
+-:badpc      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:badpc      jmp   PRC_FAIL_INVAL
+ :ret        rts
+ 
+ *---------------------------------------------------------------
+@@ -622,8 +620,7 @@ CSEG_XU     lda   #3              ;mode + pathname ptr
+ :fail       jmp   PRC_FAIL_A
+ :badvfs     lda   #MLIE_NOVOL     ;no VFS mount serves it
+             jmp   PRC_FAIL_A
+-:badmode    lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:badmode    jmp   PRC_FAIL_INVAL
+ :ret        rts
+ 
+ * -- CSEG_SF / CSEG_LK moved FLAT (A2-747): bodies now in
+diff --git a/src/kernel/procdev.s b/src/kernel/procdev.s
+index 8d45bbd..f46f484 100644
+--- a/src/kernel/procdev.s
++++ b/src/kernel/procdev.s
+@@ -539,8 +539,7 @@ CSEG_LK     lda   #6                ;MLK block bytes
+ SF_LK_FAIL  jmp   PRC_FAIL_A
+ SF_LK_BADVFS lda  #MLIE_NOVOL       ;no VFS mount serves it
+             jmp   PRC_FAIL_A
+-SF_LK_BADPC lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++SF_LK_BADPC jmp   PRC_FAIL_INVAL
+ SF_LK_PROBE ldy   #VH_GFI
+             jsr   VFS_PROBE
+             bcs   SF_LK_BADVFS
+@@ -1349,8 +1348,7 @@ VR_OTHER
+             bcs   :perr4            ;(LP_OP45, loopseg.s)
+             jmp   LP_OP45
+ :perr4      rts
+-:bad        lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:bad        jmp   PRC_FAIL_INVAL
+ :mount      stz   MC_CN             ;name cache flush (A2-819:
+                                   ;inlined MC_FLUSH here)
+             ldx   RD_DEVCNT
+diff --git a/src/kernel/procdevs.s b/src/kernel/procdevs.s
+index ee90a5b..f78b109 100644
+--- a/src/kernel/procdevs.s
++++ b/src/kernel/procdevs.s
+@@ -55,8 +55,7 @@ PCASE_CREAT
+ PCASE_RENAME
+             jmp   PRC_RET_MLI_A
+ 
+-PDEV_NOBLK  lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++PDEV_NOBLK  jmp   PRC_FAIL_INVAL
+ PRC_BLK_RD_G
+             jmp   PDEV_NOBLK
+ PRC_BLK_WR_G
+diff --git a/src/kernel/process2.s b/src/kernel/process2.s
+index ab11bc4..d532c75 100644
+--- a/src/kernel/process2.s
++++ b/src/kernel/process2.s
+@@ -136,8 +136,7 @@ PRC_SPAWN
+             jsr   PRC_FREE_BANK
+             lda   K_RESULT_ERR
+             bne   :loadfail
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :loadfail   jmp   PRC_FAIL_A              ;A2-825: was a bare
+ *-- label falling through into :loadok -- a failed load
+ *-- (K_BC_ERR nonzero after :loadbad's PRC_FREE_BANK) created
+@@ -648,8 +647,7 @@ PRC_CONT    lda   #1
+             lda   PRC_PARM+0
+             jsr   PRC_UNSTOP
+             jmp   PRC_RET_OK0
+-:inval      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:inval      jmp   PRC_FAIL_INVAL
+ 
+ *---------------------------------------------------------------
+ * PRC_STOP -- stop(void) = SYS_STOP (docs/JOB-CONTROL.md
+@@ -738,8 +736,7 @@ PRC_PIPE
+                                          ;  entry AND, with both
+                                          ;  ref counts now zero,
+                                          ;  the pipe slot
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :fdrok      sta   PRC_PARM+2             ;read fd result
+             lda   P_OBJ
+             sta   P_TMP2
+diff --git a/src/kernel/procfile2.s b/src/kernel/procfile2.s
+index 8502db1..7c8741f 100644
+--- a/src/kernel/procfile2.s
++++ b/src/kernel/procfile2.s
+@@ -37,8 +37,7 @@ PRC_BC_OUT
+             beq   :ok
+             pla
+             pla
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :ok         rts
+ 
+ PRC_FILE_READ
+@@ -151,14 +150,12 @@ PRC_GETDENTS
+             rts
+ :objok      cmp   #FD_DEV_BASE
+             bcc   :oftobj
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :oftobj     tax
+             lda   OFT_TYPE,x
+             cmp   #OFT_FILE
+             beq   :isfile
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isfile     jsr   PRC_OFT_RES
+             bcc   :resident
+             rts
+@@ -168,11 +165,11 @@ PRC_GETDENTS
+             lda   PRC_PARM+MLI_BUFHI
+             sta   PRC_USER_PTR+1
+             lda   PRC_PARM+MLI_REQHI
+-            bne   :cap512
++            cmp   #2
++            bcs   :cap512
++            sta   PMLI_GD_PARMS+MLI_REQHI
+             lda   PRC_PARM+MLI_REQLO
+-            beq   :cap512
+             sta   PMLI_GD_PARMS+MLI_REQLO
+-            stz   PMLI_GD_PARMS+MLI_REQHI
+             bra   :lenok
+ :cap512     lda   #0
+             sta   PMLI_GD_PARMS+MLI_REQLO
+@@ -248,8 +245,7 @@ PRC_FILE_WR
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :copied
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :copied     lda   #<PMLI_XFER_BUF
+             sta   PMLI_WR_PARMS+MLI_BUFLO
+             lda   #>PMLI_XFER_BUF
+diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
+index 49cd3bf..448b13b 100644
+--- a/src/kernel/procfile3.s
++++ b/src/kernel/procfile3.s
+@@ -531,8 +531,7 @@ PRC_CLOSE
+ :parmsok    lda   PRC_PARM+MLI_REF
+             cmp   #8
+             bcc   :fdok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :fdok       sta   P_FD
+             lda   K_CURPID
+             sta   P_PID
+@@ -587,16 +586,14 @@ PRC_SETMARK
+                                    ;not an OFT index, same guard
+                                    ;PRC_READ uses before ever
+                                    ;indexing OFT_TYPE with it
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :oftobj     tax
+             lda   OFT_TYPE,x
+             cmp   #OFT_FILE
+             beq   :isfile
+             cmp   #OFT_BLK
+             beq   :isblk
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isblk      jsr   PRC_BLK_SM_G
+             rts
+ :isfile     jsr   PRC_OFT_RES      ;OPEN-RW-2: no mark load,
+@@ -646,16 +643,14 @@ PRC_GETMARK
+                                    ;not an OFT index, same guard
+                                    ;PRC_READ uses before ever
+                                    ;indexing OFT_TYPE with it
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :oftobj     tax
+             lda   OFT_TYPE,x
+             cmp   #OFT_FILE
+             beq   :isfile
+             cmp   #OFT_BLK
+             beq   :isblk
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isblk      jsr   PRC_BLK_GM_G
+             rts
+ :isfile     lda   OFT_PIPE,x       ;OPEN-RW-2: a member that
+@@ -725,8 +720,7 @@ PRC_GETEOF
+                                    ;not an OFT index, same guard
+                                    ;PRC_READ uses before ever
+                                    ;indexing OFT_TYPE with it
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :oftobj     tax
+             lda   OFT_TYPE,x
+             cmp   #OFT_FILE
+@@ -735,8 +729,7 @@ PRC_GETEOF
+             beq   :isblk
+             cmp   #OFT_VFS
+             beq   :isvfs
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isblk      jsr   PRC_BLK_GE_G
+             rts
+ :isvfs      ldy   #VH_EOF          ;lab 0018: the EOF cached at
+@@ -801,8 +794,7 @@ PRC_SETEOF
+             beq   :isfile
+             cmp   #OFT_VFS          ;A2-625: VFS_TRUNC
+             beq   :isvfs
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isvfs      ldy   #VH_TRUNC
+             jsr   VFS_HOOK
+             jmp   PRC_RET_MLI_A
+diff --git a/src/kernel/procfile4.s b/src/kernel/procfile4.s
+index 2bd164c..429e536 100644
+--- a/src/kernel/procfile4.s
++++ b/src/kernel/procfile4.s
+@@ -148,8 +148,7 @@ PRC_PSTAT
+             lda   #PSTAT_LEN
+             sta   K_BC_LEN
+             bra   :go
+-:bad        lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:bad        jmp   PRC_FAIL_INVAL
+ :other      ldx   K_PCB_SCRATCH+1 ;STATE
+             beq   :bad            ;unused slot
+             cmp   #$40
+diff --git a/src/kernel/procfork.s b/src/kernel/procfork.s
+index dc975ea..d483e47 100644
+--- a/src/kernel/procfork.s
++++ b/src/kernel/procfork.s
+@@ -438,8 +438,7 @@ PRC_FORK
+ *-- cleanup, exactly as PRC_SPAWN's own load-failure path does.
+             lda   FRK_DSTBNK
+             jsr   PRC_FREE_BANK
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ 
+ :copyok     lda   PRC_CHILD_PID
+             ldx   FRK_DSTBNK
+diff --git a/src/kernel/prockstat.s b/src/kernel/prockstat.s
+index d1d9195..ce2c674 100644
+--- a/src/kernel/prockstat.s
++++ b/src/kernel/prockstat.s
+@@ -188,8 +188,7 @@ KSTAT_SYSCALL
+             cmp   #KSTAT_PROC
+             bne   :inval
+             jmp   KST_OPPROC
+-:inval      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:inval      jmp   PRC_FAIL_INVAL
+ 
+ :opsys      ; Atomic snapshot of ticks + measured counters
+             php
+@@ -282,8 +281,7 @@ KST_OPPROC  lda   PRC_PARM+1
+             and   #$3F
+             cmp   #PCB_COUNT
+             bcc   :sltok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :sltok      sta   KST_SLOT
+             jsr   PCB_PTR_FOR
+             stz   BANKSEL
+@@ -368,6 +366,5 @@ KST_COPYOUT
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :ok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :ok         jmp   PRC_RET_OK0
+diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
+index 629e48c..fec2f7f 100644
+--- a/src/kernel/procmli.s
++++ b/src/kernel/procmli.s
+@@ -289,8 +289,7 @@ PRC_READ
+             beq   :eof            ;:eof already reports 0 read
+             cmp   #FD_SER0
+             beq   :isser
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isser      jmp   SER_READ
+ :istty      sec               ;THE HANDLE IS THE CONSOLE. This
+             sbc   #FD_DEV_BASE      ;used to validate all four
+@@ -306,8 +305,7 @@ PRC_READ
+             beq   :isblk
+             cmp   #OFT_VFS        ;lab 0018: same loop, the read
+             beq   :isfile         ;itself goes to VFS_HOOK
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isblk      jsr   PRC_BLK_RD_G
+             rts
+ :isfile     jmp   PRC_FILE_READ
+@@ -399,8 +397,7 @@ PRC_READ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :rrun1ok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :rrun1ok    lda   P_IDX
+             beq   :rnorun2
+ 
+@@ -430,8 +427,7 @@ PRC_READ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :rnorun2
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :rnorun2
+ 
+ * -- bookkeeping: advance RDP by N (mod 256 -- an 8-bit ADC
+diff --git a/src/kernel/procmli2.s b/src/kernel/procmli2.s
+index 8aa012c..56a6d9a 100644
+--- a/src/kernel/procmli2.s
++++ b/src/kernel/procmli2.s
+@@ -98,8 +98,7 @@ PRC_DUP2    lda   #2
+ :done       lda   PRC_PARM+1             ;dup2 returns newfd
+             jsr   PRC_RET_OK_A
+ :fail       rts
+-:badfd      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:badfd      jmp   PRC_FAIL_INVAL
+ 
+ *---------------------------------------------------------------
+ * PRC_FDSTAT -- SYS_FDSTAT (11): what kind of object does one of
+diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
+index 05d1a50..3a5758c 100644
+--- a/src/kernel/procmli3.s
++++ b/src/kernel/procmli3.s
+@@ -30,8 +30,7 @@ PRC_WRITE
+             beq   :isnull
+             cmp   #FD_SER0
+             beq   :isser
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isser      jmp   SER_WRITE
+ :istty      sec               ;THE HANDLE IS THE CONSOLE. This
+             sbc   #FD_DEV_BASE      ;used to validate all four
+@@ -55,8 +54,7 @@ PRC_WRITE
+             beq   :isblk
+             cmp   #OFT_VFS         ;A2-625: the Minix mount is
+             beq   :isfile          ;read-write (0018 said $2B)
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :isblk      jsr   PRC_BLK_WR_G
+             rts
+ :isfile     jsr   LZ_DIRTY         ;first write: drop the tag
+@@ -156,8 +154,7 @@ PRC_WRITE
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :wrun1ok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :wrun1ok    lda   P_IDX
+             beq   :wnorun2
+ 
+@@ -187,8 +184,7 @@ PRC_WRITE
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :wnorun2
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :wnorun2
+ 
+ * -- bookkeeping: advance WRP by N, grow BYTES by N,
+@@ -222,6 +218,10 @@ PRC_FAIL_A
+             sta   K_RESULT_ERR
+             jmp   PRC_SEL_CRBNK
+ 
++PRC_FAIL_INVAL
++            lda   #ERR_INVAL
++            jmp   PRC_FAIL_A
++
+ *-- lab A2-625: the shared carry-set error tail. Sites that
+ *-- were lda #e / jsr PRC_FAIL_A / sec / rts are now
+ *-- lda #e / jmp PRC_FAIL_S; the old no-sec tails tail-call
+diff --git a/src/kernel/procnet.s b/src/kernel/procnet.s
+index 6139e19..fb0ab6f 100644
+--- a/src/kernel/procnet.s
++++ b/src/kernel/procnet.s
+@@ -168,8 +168,7 @@ NET_SYSCALL lda   #6
+             jmp   :stats
+ :notstats   cmp   #NETOP_UNWAIT
+             beq   :unwait
+-:inval      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:inval      jmp   PRC_FAIL_INVAL
+ :init       ldx   SER_BASELO
+             lda   PRC_PARM+1
+             sta   NET_ACIA+3,x   ;CONTROL: baud, 8N1
+diff --git a/src/kernel/procpool.s b/src/kernel/procpool.s
+index b861242..f0734e2 100644
+--- a/src/kernel/procpool.s
++++ b/src/kernel/procpool.s
+@@ -77,8 +77,7 @@ POOL_SYSCALL
+ :n4         cmp   #POOL_STAT
+             bne   :inval
+             jmp   POOL_STATOP
+-:inval      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:inval      jmp   PRC_FAIL_INVAL
+ :alloc      ldx   #0
+ :al         cpx   POOL_N
+             bcs   :nomem
+@@ -194,8 +193,7 @@ POOL_CP     jsr   POOL_RANGES
+             sta   K_BC_SRCBANK
+             bra   POOL_GO
+ 
+-POOL_INV    lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++POOL_INV    jmp   PRC_FAIL_INVAL
+ 
+ * bank to bank: source address at PRC_PARM+X, dest at +Y
+ POOL_GO     ldx   #2
+diff --git a/src/kernel/procsig2.s b/src/kernel/procsig2.s
+index 95e9bbd..a743b05 100644
+--- a/src/kernel/procsig2.s
++++ b/src/kernel/procsig2.s
+@@ -106,8 +106,7 @@ PRC_SIGNAL  lda   #2
+             jsr   PRC_SIGWRB
+ :pendok     lda   PSG_OLD
+             jmp   PRC_RET_OK_A
+-:inval      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:inval      jmp   PRC_FAIL_INVAL
+ 
+ *---------------------------------------------------------------
+ * PRC_SIGPEND -- SYS_SIGPEND(), syscall context. Pop the lowest
+diff --git a/src/kernel/procspawn.s b/src/kernel/procspawn.s
+index 5732c5f..99be096 100644
+--- a/src/kernel/procspawn.s
++++ b/src/kernel/procspawn.s
+@@ -159,8 +159,7 @@ PCPO_PARM_LEN
+             jsr   COPYOUT_ENTRY
+             lda   K_CPY_ERR
+             beq   :ok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :ok         stz   K_RESULT
+             stz   K_RESULT_ERR
+             rts
+diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
+index 58a6848..bf523c2 100644
+--- a/src/kernel/procspawn2.s
++++ b/src/kernel/procspawn2.s
+@@ -733,8 +733,7 @@ PRC_TCSETFG
+             bne   :wr
+             sta   RAMWRTMAIN
+             jmp   PRC_RET_OK0
+-:inval      lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:inval      jmp   PRC_FAIL_INVAL
+ 
+ PRC_FG_SET   ds VC_FGJ_STRIDE
+ PRC_FG_DEPTH ds 1
+@@ -897,8 +896,7 @@ PRC_KILL
+ :probed     jmp   PRC_RET_OK0
+ :nosuch     lda   #ERR_SRCH
+             jmp   PRC_FAIL_A
+-:roottier   lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++:roottier   jmp   PRC_FAIL_INVAL
+ *-- kill(self) is exit(STATUS_INTR): PRC_EXIT's own tail,
+ *-- verbatim (process2.s:200), with the status forced -- its
+ *-- parm slot holds OUR pid, not an exit status, so the exit
+diff --git a/src/kernel/ser.s b/src/kernel/ser.s
+index 2b3f467..7a9cae5 100644
+--- a/src/kernel/ser.s
++++ b/src/kernel/ser.s
+@@ -204,8 +204,7 @@ SER_WRITE
+             jsr   COPYIN_ENTRY
+             lda   K_CPY_ERR
+             beq   :wok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :wok        lda   SER_BYTE
+             jsr   SER_TXBYTE
+             inc   SER_PTR
+@@ -270,8 +269,7 @@ SER_READ
+             jsr   COPYOUT_ENTRY
+             lda   K_CPY_ERR
+             beq   :rok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :rok        inc   SER_PTR
+             bne   :rnohi
+             inc   SER_PTR+1
+diff --git a/src/kernel/tty.s b/src/kernel/tty.s
+index efe566e..cb58c67 100644
+--- a/src/kernel/tty.s
++++ b/src/kernel/tty.s
+@@ -229,8 +229,7 @@ TTY_READ
+             jsr   BankCopy
+             lda   K_BC_ERR
+             beq   :bcok
+-            lda   #ERR_INVAL
+-            jmp   PRC_FAIL_A
++            jmp   PRC_FAIL_INVAL
+ :bcok       lda   P_COUNT
+             sta   PRC_TRANS
+             clc
+diff --git a/src/liba/readdir.s b/src/liba/readdir.s
+index 091a45b..ffcce0c 100644
+--- a/src/liba/readdir.s
++++ b/src/liba/readdir.s
+@@ -292,12 +292,18 @@ RD_READREAL ldy   RD_DONEFLAG
+ :notdone0   lda   RD_OPARM
+             cmp   #2
+             beq   RD_LEGACYGO    ;latched legacy
+-* -- BOTH doors share the $DC cursor (A2-3765 fix): find's
+-* -- SKIPRESUME replays with the CLASSIC door over a wide-door
+-* -- walk, so separate cursors per door replayed/printed the
+-* -- same entries twice and lost the tail. Classic fills its
+-* -- 15-char record from the same batches (RD_GDREAD clamps).
+-            bra   :gdgo          ;undecided/latched $DC
++            bne   :gdgo          ;latched $DC (SKIPRESUME)
++* -- Undecided (OPARM==0): a first classic READDIR
++* -- (RD_FOFF==0) latches legacy so pure classic callers
++* -- keep the RD_MDATE/RD_MTIME contract; a first
++* -- READDIRW (RD_FOFF==15) takes the $DC path. Later
++* -- classic calls over a wide walk replay the latched
++* -- $DC cursor above (A2-3765 fix).
++            lda   RD_FOFF
++            bne   :gdgo
++            lda   #2
++            sta   RD_OPARM
++            jmp   RD_LEGACYGO
+ :gdgo       jmp   RD_GDREAD
+ RD_LEGACYGO lda   RD_CURSOR
+             sta   PTR1
+@@ -629,7 +635,13 @@ RD_GDREAD   lda   RD_OPARM
+             lda   #1
+             sta   RD_OPARM
+             bra   :havebatch
+-:fillerr    cmp   #$E2              ;ERR_NOSYS (pre-0048/stub)
++:fillerr    pha                   ;keep errno across OPARM test
++            lda   RD_OPARM
++            beq   :fillchk        ;undecided: fallback allowed
++            pla
++            bra   :fillhard       ;midstream: hard error only
++:fillchk    pla
++            cmp   #$E2              ;ERR_NOSYS (pre-0048/stub)
+             beq   :gdfallback
+             cmp   #$E1              ;ERR_INVAL (non-OFT_FILE)
+             beq   :gdfallback
+@@ -637,7 +649,7 @@ RD_GDREAD   lda   RD_OPARM
+             beq   :gdfallback
+             cmp   #$01              ;stock ProDOS bad command
+             beq   :gdfallback
+-            sta   RD_DONEERR
++:fillhard   sta   RD_DONEERR
+             lda   #1
+             sta   RD_DONEFLAG
+             lda   RD_DONEERR
+@@ -785,21 +797,23 @@ RD_GDREAD   lda   RD_OPARM
+             bne   :gdsize3
+             ldy   #12
+             lda   (PTR1),y          ;size byte 2
+-            cmp   #3
+-            bcs   :gdsize3
+-            bne   :gdszlt3         ;byte2 < 2: >512 iff byte1>1
++            cmp   #2
++            bcc   :gdszlt2         ;byte2 < 2: ==1 means 64K..
++            bne   :gdsize3         ;byte2 > 2: >128K
+             ldy   #11               ;byte2 == 2: >128K iff low
+-            lda   (PTR1),y          ;word nonzero, else still 2
++            lda   (PTR1),y          ;word nonzero, else =128K
+             bne   :gdsize3
+             ldy   #10
+             lda   (PTR1),y
+             bne   :gdsize3
+             bra   :gdsize2
+-:gdszlt3    ldy   #11
+-            lda   (PTR1),y          ;size byte 1
++:gdszlt2    cmp   #1                ;A still holds byte2
++            beq   :gdsize2         ;64K..128K-1: >512
++            ldy   #11               ;byte2 == 0: >512 iff
++            lda   (PTR1),y          ;byte1 > 2, or ==2 + byte0
+             cmp   #2
+-            bcs   :gdsize2
+-            bne   :gdsz1
++            bcc   :gdsz1
++            bne   :gdsize2
+             ldy   #10
+             lda   (PTR1),y          ;size byte 0
+             bne   :gdsize2
+-- 
+2.53.0
+

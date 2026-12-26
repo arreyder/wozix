@@ -52,6 +52,10 @@ unsigned char maux_mkpath(unsigned char *dst, const char *name)
  * test resets it across rewinddir, whose lseek is host-libc here). */
 static int fake_gd;
 static unsigned gd_cursor;
+static int gd_fake_mode;      /* 0 normal, 1 truncated, 2 namelen 31,
+                                 3 oversize count, 4 error code */
+static int gd_err;
+static unsigned gd_per_call;  /* max rows per batch (0 = all) */
 struct gd_row {
     unsigned ino, mode, gid, size, blocks;
     const char *name;
@@ -73,10 +77,45 @@ static unsigned char fake_getdents(unsigned char *parm)
 {
     unsigned char *buf;
     unsigned off = 0;
+    unsigned start = gd_cursor;
     if (!fake_gd)
         return 0xE2;                /* ERR_NOSYS: legacy fallback */
+    if (gd_fake_mode == 4)
+        return (unsigned char)gd_err;
+    if (gd_fake_mode == 3) {          /* transferred count over buffer */
+        parm[7] = 0x58;               /* 600 > 512 */
+        parm[8] = 0x02;
+        return 0;
+    }
+    if (gd_fake_mode == 1) {          /* truncated record: 10 bytes */
+        unsigned char *buf;
+        memcpy(&buf, parm + 2, sizeof buf);
+        gd_put16(buf, 99);
+        gd_put16(buf + 2, 0100644);
+        gd_put16(buf + 6, 0);
+        parm[7] = 10;
+        parm[8] = 0;
+        gd_cursor++;
+        return 0;
+    }
+    if (gd_fake_mode == 2) {          /* namelen 31 record */
+        unsigned char *buf;
+        unsigned i;
+        memcpy(&buf, parm + 2, sizeof buf);
+        gd_put16(buf, 99);
+        gd_put16(buf + 2, 0100644);
+        gd_put16(buf + 6, 0);
+        buf[20] = 31;
+        for (i = 0; i < 31; i++)
+            buf[21 + i] = 'x';
+        parm[7] = 52;
+        parm[8] = 0;
+        gd_cursor++;
+        return 0;
+    }
     memcpy(&buf, parm + 2, sizeof buf);   /* LP64 host-test bridge */
-    while (gd_cursor < (unsigned)GD_NROW) {
+    while (gd_cursor < (unsigned)GD_NROW &&
+           (!gd_per_call || gd_cursor - start < gd_per_call)) {
         const struct gd_row *r = &gd_table[gd_cursor];
         unsigned nl = (unsigned)strlen(r->name);
         unsigned char *p = buf + off;
@@ -384,8 +423,69 @@ int main(void)
         check(me && !strcmp(me->d_name, "alpha") && me->d_type == 0x06 &&
                   me->d_storage == 2 && me->d_aux == 7 && me->d_size == 513,
               "getdents maux_readdir shares the fast reader");
+        me = md ? maux_readdir(md) : 0;
+        me = md ? maux_readdir(md) : 0;
+        check(me && strlen(me->d_name) == 30 &&
+                  !strcmp(me->d_name, "abcdefghijklmnopqrstuvwxyz1234"),
+              "getdents maux_readdir 30-char entry whole");
         if (md)
             maux_closedir(md);
+        fake_gd = 0;
+    }
+
+    /* --- A2-3837: $DC negative controls + multi-batch refill ---------- */
+    {
+        struct dirent *de;
+        DIR *d;
+        int en;
+
+        fake_gd = 1;
+        /* truncated batch (<21 bytes remain): EIO, no OOB read */
+        gd_fake_mode = 1; gd_cursor = 0; errno = 0;
+        d = opendir(path); de = d ? readdir(d) : 0; en = errno;
+        check(de == 0 && en == EIO, "getdents truncated batch: EIO");
+        if (d) closedir(d);
+        /* namelen 31 > 30: EIO */
+        gd_fake_mode = 2; gd_cursor = 0; errno = 0;
+        d = opendir(path); de = d ? readdir(d) : 0; en = errno;
+        check(de == 0 && en == EIO, "getdents namelen 31: EIO");
+        if (d) closedir(d);
+        /* transferred count 600 > 512 buffer: EIO, no overflow */
+        gd_fake_mode = 3; gd_cursor = 0; errno = 0;
+        d = opendir(path); de = d ? readdir(d) : 0; en = errno;
+        check(de == 0 && en == EIO, "getdents oversize count: EIO");
+        if (d) closedir(d);
+        /* error mapping: ENOTDIR / EIO / EINVAL from pd codes */
+        gd_fake_mode = 4;
+        gd_err = 0xEC; gd_cursor = 0; errno = 0;
+        d = opendir(path); de = d ? readdir(d) : 0; en = errno;
+        check(de == 0 && en == ENOTDIR, "getdents $EC maps ENOTDIR");
+        if (d) closedir(d);
+        gd_err = 0x27; gd_cursor = 0; errno = 0;
+        d = opendir(path); de = d ? readdir(d) : 0; en = errno;
+        check(de == 0 && en == EIO, "getdents $27 maps EIO");
+        if (d) closedir(d);
+        gd_err = 0x53; gd_cursor = 0; errno = 0;
+        d = opendir(path); de = d ? readdir(d) : 0; en = errno;
+        check(de == 0 && en == EINVAL, "getdents $53 maps EINVAL");
+        if (d) closedir(d);
+        gd_fake_mode = 0;
+        /* multi-batch: one row per batch forces refill walks */
+        gd_per_call = 1; gd_cursor = 0;
+        d = opendir(path);
+        de = d ? readdir(d) : 0;
+        check(de && !strcmp(de->d_name, "alpha"),
+              "getdents multi-batch row 1");
+        de = d ? readdir(d) : 0;
+        check(de && !strcmp(de->d_name, "dir1"),
+              "getdents multi-batch refill row 2");
+        de = d ? readdir(d) : 0;
+        check(de && strlen(de->d_name) == 30,
+              "getdents multi-batch refill row 3");
+        de = d ? readdir(d) : 0;
+        check(de == 0, "getdents multi-batch EOF");
+        if (d) closedir(d);
+        gd_per_call = 0;
         fake_gd = 0;
     }
 

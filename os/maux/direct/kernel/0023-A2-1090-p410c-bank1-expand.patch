@@ -1,6 +1,6 @@
-From 0928d5c5f11b34e6e041e103de8fba8476efaec9 Mon Sep 17 00:00:00 2001
-From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Mon, 14 Dec 2026 23:03:05 -0600
+From 7cf0dd5fe2f21038e1bd0d2afe7ff44dfeb8589d Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:59 -0600
 Subject: [PATCH] Direct kernel: P4.10c expanded LC bank 1 island (A2-1090)
 
 Move four safe, non-IRQ A2-1077 T1 clusters into the Apple LC
@@ -29,12 +29,12 @@ sources and kbind list live in os/maux/direct.
 ---
  inc/direct.equ         |  13 ++
  src/kernel/kdisp.s     |  12 +-
- src/kernel/procfile4.s |  95 +-------------
- src/kernel/procpool.s  | 283 ++---------------------------------------
+ src/kernel/procfile4.s |  94 +-------------
+ src/kernel/procpool.s  | 281 ++---------------------------------------
  src/kernel/procsig.s   |  87 +++----------
- src/kernel/procsig2.s  | 178 ++------------------------
+ src/kernel/procsig2.s  | 177 ++------------------------
  src/kernel/sched.s     |  11 ++
- 7 files changed, 77 insertions(+), 602 deletions(-)
+ 7 files changed, 77 insertions(+), 598 deletions(-)
 
 diff --git a/inc/direct.equ b/inc/direct.equ
 index 6a6ee3b..097b36b 100644
@@ -58,7 +58,7 @@ index 6a6ee3b..097b36b 100644
 +B1_SIG_INH   equ   $D01B
 +B1_SIG_DSP   equ   $D01E
 diff --git a/src/kernel/kdisp.s b/src/kernel/kdisp.s
-index 1e206d7..c572e76 100644
+index 144b95d..7297ede 100644
 --- a/src/kernel/kdisp.s
 +++ b/src/kernel/kdisp.s
 @@ -71,7 +71,7 @@ K_DISP_LO
@@ -102,10 +102,10 @@ index 1e206d7..c572e76 100644
              dfb   >PRC_TCSETFG
              dfb   >PRC_CONT
 diff --git a/src/kernel/procfile4.s b/src/kernel/procfile4.s
-index e749fe4..f3dd677 100644
+index 429e536..bf01171 100644
 --- a/src/kernel/procfile4.s
 +++ b/src/kernel/procfile4.s
-@@ -101,96 +101,11 @@ PRC_GFI
+@@ -88,95 +88,11 @@ PRC_GFI
  
  * See K.PROCESS.TXT: "PRC_PSTAT -- read one process-table slot."
  *
@@ -169,8 +169,7 @@ index e749fe4..f3dd677 100644
 -            lda   #PSTAT_LEN
 -            sta   K_BC_LEN
 -            bra   :go
--:bad        lda   #ERR_INVAL
--            jmp   PRC_FAIL_A
+-:bad        jmp   PRC_FAIL_INVAL
 -:other      ldx   K_PCB_SCRATCH+1 ;STATE
 -            beq   :bad            ;unused slot
 -            cmp   #$40
@@ -208,10 +207,10 @@ index e749fe4..f3dd677 100644
  * -- PRC_DEVLIST MOVED to kdevblk.s (the segment) + procdev.s (a
  * -- flat KSEG_CALL trampoline of the same name) + procdevs.s (a
 diff --git a/src/kernel/procpool.s b/src/kernel/procpool.s
-index b861242..155b1e4 100644
+index f0734e2..155b1e4 100644
 --- a/src/kernel/procpool.s
 +++ b/src/kernel/procpool.s
-@@ -7,280 +7,23 @@
+@@ -7,278 +7,23 @@
  * POOL_INIT must run before PRC_INIT (whose bank probe offers
  * every bank past the free list's cap through K_POOL_ADD).
  *---------------------------------------------------------------
@@ -295,8 +294,7 @@ index b861242..155b1e4 100644
 -:n4         cmp   #POOL_STAT
 -            bne   :inval
 -            jmp   POOL_STATOP
--:inval      lda   #ERR_INVAL
--            jmp   PRC_FAIL_A
+-:inval      jmp   PRC_FAIL_INVAL
 -:alloc      ldx   #0
 -:al         cpx   POOL_N
 -            bcs   :nomem
@@ -412,8 +410,7 @@ index b861242..155b1e4 100644
 -            sta   K_BC_SRCBANK
 -            bra   POOL_GO
 -
--POOL_INV    lda   #ERR_INVAL
--            jmp   PRC_FAIL_A
+-POOL_INV    jmp   PRC_FAIL_INVAL
 -
 -* bank to bank: source address at PRC_PARM+X, dest at +Y
 -POOL_GO     ldx   #2
@@ -604,10 +601,10 @@ index f1a03bb..91bf290 100644
  PSG_PID     ds    1
  PSG_TGT     ds    1
 diff --git a/src/kernel/procsig2.s b/src/kernel/procsig2.s
-index 95e9bbd..2f4e8f1 100644
+index a743b05..2f4e8f1 100644
 --- a/src/kernel/procsig2.s
 +++ b/src/kernel/procsig2.s
-@@ -7,171 +7,13 @@
+@@ -7,170 +7,13 @@
  * the primitives in procsig.s use only PCB_*/RUNQ_* and stand
  * alone. One assembly stream, put immediately after procsig.s.
  *---------------------------------------------------------------
@@ -710,8 +707,7 @@ index 95e9bbd..2f4e8f1 100644
 -            jsr   PRC_SIGWRB
 -:pendok     lda   PSG_OLD
 -            jmp   PRC_RET_OK_A
--:inval      lda   #ERR_INVAL
--            jmp   PRC_FAIL_A
+-:inval      jmp   PRC_FAIL_INVAL
 -
 -*---------------------------------------------------------------
 -* PRC_SIGPEND -- SYS_SIGPEND(), syscall context. Pop the lowest

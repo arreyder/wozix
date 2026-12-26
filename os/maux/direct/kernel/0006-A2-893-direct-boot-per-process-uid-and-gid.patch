@@ -1,6 +1,6 @@
-From 633fc9bb7235b254a97fd47009b7897ac123a44b Mon Sep 17 00:00:00 2001
-From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Wed, 23 Dec 2026 19:16:38 -0600
+From 76f7d9aeb7b6f62deb00f00adf7a45c87f96d434 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:58 -0600
 Subject: [PATCH] [PATCH] A2-893: direct boot: per-process uid and gid
 
 SYS_CRED (36) reads the caller's uid (two bytes) and gid and sets them: root
@@ -95,7 +95,7 @@ index f994db9..23e9d96 100644
 +            dfb   >PRC_CRED
              dfb   >CSEG_XU_TRAMP
 diff --git a/src/kernel/process2.s b/src/kernel/process2.s
-index 6ec6fa6..5742012 100644
+index fd2287c..a179194 100644
 --- a/src/kernel/process2.s
 +++ b/src/kernel/process2.s
 @@ -98,6 +98,7 @@ PRC_SPAWN
@@ -106,7 +106,7 @@ index 6ec6fa6..5742012 100644
  
              lda   PRC_CHLD_BANK
              jsr   PRC_STMP_BANK
-@@ -204,6 +205,9 @@ PRC_SPAWN
+@@ -203,6 +204,9 @@ PRC_SPAWN
              sta   P_PID
              lda   PRC_PAR_PID
              jsr   PPCB_WR_PAR
@@ -117,10 +117,10 @@ index 6ec6fa6..5742012 100644
              jsr   PRC_DFLT_FDS
              jsr   PRC_FDACTIONS
 diff --git a/src/kernel/procfork.s b/src/kernel/procfork.s
-index dc975ea..9425f34 100644
+index d483e47..2ed21e6 100644
 --- a/src/kernel/procfork.s
 +++ b/src/kernel/procfork.s
-@@ -489,6 +489,9 @@ PRC_FORK
+@@ -488,6 +488,9 @@ PRC_FORK
  
              lda   PRC_PAR_PID
              jsr   PPCB_WR_PAR
@@ -131,10 +131,10 @@ index dc975ea..9425f34 100644
  *-- cwd is per-process state that a child inherits, same as
  *-- spawn (a `cd` in the shell moves everything it forks after).
 diff --git a/src/kernel/procspawn2.s b/src/kernel/procspawn2.s
-index 9c1ecb8..d3cb495 100644
+index 74dd74f..e1db296 100644
 --- a/src/kernel/procspawn2.s
 +++ b/src/kernel/procspawn2.s
-@@ -904,7 +904,18 @@ PRC_KILL
+@@ -903,7 +903,18 @@ PRC_KILL
              lda   K_PCB_SCRATCH+3 ;parent pid
              beq   :roottier       ;boot process: refuse
              sta   PRC_KILL_PAR
@@ -154,16 +154,16 @@ index 9c1ecb8..d3cb495 100644
              beq   :probed         ;pid just proved live
  *-- DELIVERY (docs/SIGNALS.md): the TARGET's disposition rules,
  *-- except 9, which force-kills unconditionally (V7: SIGKILL
-@@ -936,6 +947,8 @@ PRC_KILL
+@@ -935,6 +946,8 @@ PRC_KILL
  :probed     jmp   PRC_RET_OK0
  :nosuch     lda   #ERR_SRCH
              jmp   PRC_FAIL_A
 +:noperm     lda   #ERR_PERM
 +            jmp   PRC_FAIL_A
- :roottier   lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+ :roottier   jmp   PRC_FAIL_INVAL
  *-- kill(self) is exit(STATUS_INTR): PRC_EXIT's own tail,
-@@ -996,3 +1009,100 @@ PRC_KILL
+ *-- verbatim (process2.s:200), with the status forced -- its
+@@ -994,3 +1007,100 @@ PRC_KILL
              rts
  
  PRC_KILL_PAR ds 1

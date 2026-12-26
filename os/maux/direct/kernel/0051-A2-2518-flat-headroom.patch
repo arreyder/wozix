@@ -1,16 +1,16 @@
-From 5887299d188df2b4583d9b6546d1c22efb76b81e Mon Sep 17 00:00:00 2001
-From: Agent 9 <agent-9@wozix.invalid>
-Date: Sun, 20 Dec 2026 08:32:16 -0600
+From 31445e72cd530198cd38c7503683b89509d47f54 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:23:01 -0600
 Subject: [PATCH] A2-2518: reclaim 17 B flat kernel via tail calls
 
 Seventeen exclusive jsr+rts epilogues become single jmp tail calls (9 PRC_RET_OK0, 5 PRC_BLK_*_G, 2 PRC_PIPE_WANT, 1 PCPO_MLIPARM), saving 1 B each with identical stack/return semantics and no IRQ/bank changes. Direct flat kernel 34,285 B (507 B free, below the 512 B floor) -> 34,268 B (524 B free, 12 B above floor at $A5DC).
 ---
  src/kernel/procfd2.s   |  3 +--
  src/kernel/procfile.s  |  3 +--
- src/kernel/procfile3.s | 30 ++++++++++--------------------
+ src/kernel/procfile3.s | 27 +++++++++------------------
  src/kernel/procmli.s   | 12 ++++--------
  src/kernel/procmli3.s  |  3 +--
- 5 files changed, 17 insertions(+), 34 deletions(-)
+ 5 files changed, 16 insertions(+), 32 deletions(-)
 
 diff --git a/src/kernel/procfd2.s b/src/kernel/procfd2.s
 index 5c0d225..8182b1b 100644
@@ -38,7 +38,7 @@ index 42a4e31..8ec2efc 100644
  * -- PRC_ONLINE MOVED to kdevblk.s (the segment) + procdev.s (a
  * -- flat KSEG_CALL trampoline of the same name) + procdevs.s (a
 diff --git a/src/kernel/procfile3.s b/src/kernel/procfile3.s
-index dbba183..cf64bbf 100644
+index a49301b..a86f259 100644
 --- a/src/kernel/procfile3.s
 +++ b/src/kernel/procfile3.s
 @@ -67,8 +67,7 @@ PRC_CLOCK
@@ -71,7 +71,7 @@ index dbba183..cf64bbf 100644
  
  PRC_CLOSE
              lda   #2
-@@ -551,8 +548,7 @@ PRC_CLOSE
+@@ -550,8 +547,7 @@ PRC_CLOSE
              lda   K_CLSERR             ;OPEN-RW-2: the writer's
              beq   :closed              ;FLUSH or the last CLOSE
              jmp   PRC_FAIL_A           ;failed; the fd is gone
@@ -81,27 +81,27 @@ index dbba183..cf64bbf 100644
  
  *---------------------------------------------------------------
  * PRC_SETMARK/PRC_GETMARK/PRC_GETEOF/PRC_SETEOF -- the seek
-@@ -608,8 +604,7 @@ PRC_SETMARK
+@@ -605,8 +601,7 @@ PRC_SETMARK
+             cmp   #OFT_BLK
              beq   :isblk
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+             jmp   PRC_FAIL_INVAL
 -:isblk      jsr   PRC_BLK_SM_G
 -            rts
 +:isblk      jmp   PRC_BLK_SM_G
  :isfile     jsr   PRC_OFT_RES      ;OPEN-RW-2: no mark load,
              bcc   :resid           ;the mark is being REPLACED
              rts                    ;(a virtual one won't load)
-@@ -667,8 +662,7 @@ PRC_GETMARK
+@@ -662,8 +657,7 @@ PRC_GETMARK
+             cmp   #OFT_BLK
              beq   :isblk
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+             jmp   PRC_FAIL_INVAL
 -:isblk      jsr   PRC_BLK_GM_G
 -            rts
 +:isblk      jmp   PRC_BLK_GM_G
  :isfile     lda   OFT_PIPE,x       ;OPEN-RW-2: a member that
              and   #OFTF_MG         ;does not hold the live
              beq   :live            ;mark answers from its slot:
-@@ -706,8 +700,7 @@ PRC_GETMARK
+@@ -701,8 +695,7 @@ PRC_GETMARK
              lda   #>PML_GMARK_PRM
              adc   #0
              jsr   PRC_BC_OUT
@@ -111,17 +111,17 @@ index dbba183..cf64bbf 100644
  
  * -- GET_EOF ($D1) is ALREADY wired -- PRC_LD_FL_IMG
  * -- (procspawn.s) has used PML_GTF_PARMS/PMLI_GTF_CALL
-@@ -748,8 +741,7 @@ PRC_GETEOF
+@@ -741,8 +734,7 @@ PRC_GETEOF
+             cmp   #OFT_VFS
              beq   :isvfs
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+             jmp   PRC_FAIL_INVAL
 -:isblk      jsr   PRC_BLK_GE_G
 -            rts
 +:isblk      jmp   PRC_BLK_GE_G
  :isvfs      ldy   #VH_EOF          ;lab 0018: the EOF cached at
              jsr   VFS_HOOK         ;OPEN, into PML_GTF_PARMS
              bra   :geok
-@@ -777,8 +769,7 @@ PRC_GETEOF
+@@ -770,8 +762,7 @@ PRC_GETEOF
              lda   #>PML_GTF_PARMS
              adc   #0
              jsr   PRC_BC_OUT
@@ -132,10 +132,10 @@ index dbba183..cf64bbf 100644
  PRC_SETEOF
              lda   #5              ;param_count + fd + 3-byte eof
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 69d8fd9..b237732 100644
+index b25df48..5118ea9 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
-@@ -336,8 +336,7 @@ PRC_READ
+@@ -334,8 +334,7 @@ PRC_READ
  :ptysr      lda   OFT_PIPE,x
              sta   PTY_PAIR
              jmp   PRC_PTY_RD
@@ -145,7 +145,7 @@ index 69d8fd9..b237732 100644
  :isfile     jmp   PRC_FILE_READ
  :ispipe     lda   OFT_PIPE,x
              sta   P_PIPE
-@@ -557,19 +556,16 @@ PRC_PTY_RD
+@@ -553,19 +552,16 @@ PRC_PTY_RD
              sta   PTY_CAPN
              lda   PTY_M2S,x
              sta   P_PIPE
@@ -169,11 +169,11 @@ index 69d8fd9..b237732 100644
  *---------------------------------------------------------------
  * PRC_RAMDIS -- reads the /RAM aux-ownership protocol (TRM
 diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
-index 3f8222b..2ddbd41 100644
+index 95c381a..94c6d84 100644
 --- a/src/kernel/procmli3.s
 +++ b/src/kernel/procmli3.s
-@@ -69,8 +69,7 @@ PRC_WRITE
-             jmp   PRC_FAIL_A
+@@ -67,8 +67,7 @@ PRC_WRITE
+             jmp   PRC_FAIL_INVAL
  :issock     sec
              jmp   SK_IO
 -:isblk      jsr   PRC_BLK_WR_G
@@ -184,3 +184,4 @@ index 3f8222b..2ddbd41 100644
  :ptysw      lda   OFT_PIPE,x
 -- 
 2.53.0
+

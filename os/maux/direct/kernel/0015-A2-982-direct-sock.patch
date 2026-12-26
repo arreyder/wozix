@@ -1,6 +1,6 @@
-From ded7e73eacc0f94f6b01d7687d229cb50107188f Mon Sep 17 00:00:00 2001
-From: wozix-maintainer <maintainer@wozix.invalid>
-Date: Sun, 13 Dec 2026 09:09:29 -0600
+From 7b4180866c9a693210faf59593b8acbbdb134d96 Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:22:59 -0600
 Subject: [PATCH] Direct kernel: socket descriptors on a driver hook (A2-982)
 
 ---
@@ -27,7 +27,7 @@ index d0442a5..eb789a1 100644
                                     ;+$80, EOF in the slot's mark
  OFT_BLK     equ   4                ;OFT_TYPE tag: /dev/sNdM
 diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
-index 8787349..ccddb8d 100644
+index d7fb1cf..8dbec65 100644
 --- a/inc/sc.proc.equ
 +++ b/inc/sc.proc.equ
 @@ -400,6 +400,10 @@ NETOP_UNLOCK equ   3
@@ -392,41 +392,39 @@ index 84870a7..c7f03b7 100644
  *---------------------------------------------------------------
  * io_buffer LENDING (2026-09-07, docs/IOBUF-LENDING.md).
 diff --git a/src/kernel/procmli.s b/src/kernel/procmli.s
-index 8f964e7..970514f 100644
+index 4f54ac7..bfa0af0 100644
 --- a/src/kernel/procmli.s
 +++ b/src/kernel/procmli.s
-@@ -296,8 +296,12 @@ PRC_READ
+@@ -305,7 +305,11 @@ PRC_READ
              beq   :isblk
              cmp   #OFT_VFS        ;lab 0018: same loop, the read
              beq   :isfile         ;itself goes to VFS_HOOK
 +            cmp   #OFT_SOCK       ;A2-982
 +            beq   :issock
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+             jmp   PRC_FAIL_INVAL
 +:issock     clc
 +            jmp   SK_IO
  :isblk      jsr   PRC_BLK_RD_G
              rts
  :isfile     jmp   PRC_FILE_READ
 diff --git a/src/kernel/procmli3.s b/src/kernel/procmli3.s
-index b2422ad..f2fed2d 100644
+index 52445c5..8bffb1f 100644
 --- a/src/kernel/procmli3.s
 +++ b/src/kernel/procmli3.s
-@@ -55,8 +55,12 @@ PRC_WRITE
+@@ -54,7 +54,11 @@ PRC_WRITE
              beq   :isblk
              cmp   #OFT_VFS         ;A2-625: the Minix mount is
              beq   :isfile          ;read-write (0018 said $2B)
 +            cmp   #OFT_SOCK       ;A2-982
 +            beq   :issock
-             lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+             jmp   PRC_FAIL_INVAL
 +:issock     sec
 +            jmp   SK_IO
  :isblk      jsr   PRC_BLK_WR_G
              rts
  :isfile     jsr   LZ_DIRTY         ;first write: drop the tag
 diff --git a/src/kernel/procnet.s b/src/kernel/procnet.s
-index 880a732..046617e 100644
+index 36b641a..a05cf77 100644
 --- a/src/kernel/procnet.s
 +++ b/src/kernel/procnet.s
 @@ -159,7 +159,15 @@ NET_SYSCALL lda   #6

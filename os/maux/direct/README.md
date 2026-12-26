@@ -116,7 +116,7 @@ overruns); `--ppp` remains open.
 |---|---|
 | main `$1000-$12FC` | resident glue (768 B reserved, 3 B spare) |
 | main `$1300-$1AFF` | LSEG: 156 B free (the ABI floor is 67 B) |
-| main `$2000-$A40C` | flat kernel (33,804 B, the direct kernel build); **988 B free** below `$A7E8` (floor **512**) |
+| main `$2000-$A3C9` | flat kernel (33,737 B, the direct kernel build); **1055 B free** below `$A7E8` (floor **512**) |
 | main `$0A00-$0ABF` | `COPYIN_LC` as the image stages it (a segment of its own, A2-933): copied to the card first thing, free after |
 | main `$A800-$B3FF` | `__init` (code and strings to `$B3E2`: **29 bytes free**, 3 B ABI floor); the io_buffer pool afterwards |
 | main `$B400-$B7FF` | KSEG staging until `kseg` has copied it; then `__init`'s BSS (`bi`, the boot log buffer, the driver log: to `$B7C8`) until `bootmsg` has written `/var/log/dmesg` |
@@ -527,10 +527,12 @@ a guest-written volume now accept that one finding.
 - `touch`, `date` and `ls -l` have the minute the Global Page has; the library
   stamps whole seconds (`a2minix stat` shows them). Times before 1970-07-14 are
   taken to mean "no clock".
-- The kernel is no longer full: 988 B spare under `$A7E8` with the
+- The kernel is no longer full: 1055 B spare under `$A7E8` with the
   P2.3 + P2.4 folds (2,190 B at `8af099c`; the gate floor is 512 B) less
   A2-3473's 8 B force-kill fd close and A2-775's 2 B SCH_TICK fix, plus
-  A2-2932's net 5 B loader change and A2-3765's net 39 B `SYS_GETDENTS` cost.
+  A2-2932's net 5 B loader change and A2-3765's net 39 B `SYS_GETDENTS` cost,
+  less A2-3837's 67 B `PRC_FAIL_INVAL` factoring reclaim (patch 0052), which
+  restores the >=1,024 B flat headroom A2-3765 had dropped to 988 B.
   Bank 59's merged `--tmpfs` image ends at `$B6F8`, 1464 B below the fixed
   `$BCB0` page (the plain build ends at `$B68C`, 1572 B below; A2-3816's direct
   512 B read fastpath adds +138 B loaded image over A2-3697 and A2-3826's

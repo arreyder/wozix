@@ -1,7 +1,7 @@
-From 2640889fb325bbba7110b6ddce63980ed6733d66 Mon Sep 17 00:00:00 2001
-From: apple2-lab <apple2-lab@wozix.invalid>
-Date: Wed, 16 Dec 2026 23:31:12 -0600
-Subject: [PATCH] Direct kernel: SYS_KSTAT op 3, the hardware capability map
+From 27f4a9e6fd6286a1b757148a4d2518254754fd0b Mon Sep 17 00:00:00 2001
+From: a2-agent-5 <a2-agent-5@ci.invalid>
+Date: Sat, 26 Dec 2026 16:23:00 -0600
+Subject: [PATCH] Direct kernel: SYS_KSTAT op 3, the hardware capability map 
  (A2-1384)
 
 One syscall now answers "which coprocessors and expansion
@@ -54,10 +54,10 @@ index 3aff6d4..7056d0b 100644
                       $(SRC)/kernel/cutstage.s $(SRC)/kernel/cutseg.s \
                       $(KERNEL_PROC_MODS)
 diff --git a/inc/sc.proc.equ b/inc/sc.proc.equ
-index 13e9be8..5ce5887 100644
+index 16af6aa..e460fac 100644
 --- a/inc/sc.proc.equ
 +++ b/inc/sc.proc.equ
-@@ -500,6 +500,7 @@ MLK_NEW     equ   3
+@@ -527,6 +527,7 @@ MLK_NEW     equ   3
  KSTAT_SYS   equ   0
  KSTAT_PROC  equ   1
  KSTAT_MASK  equ   2             ;A2-1103 P4.11a: batched scan
@@ -280,7 +280,7 @@ index 0000000..63ca1bb
 +            lda   #0
 +            rts
 diff --git a/src/kernel/prockstat.s b/src/kernel/prockstat.s
-index 781cdc3..d9129f7 100644
+index f8c9d9c..394824b 100644
 --- a/src/kernel/prockstat.s
 +++ b/src/kernel/prockstat.s
 @@ -7,6 +7,8 @@
@@ -314,9 +314,9 @@ index 781cdc3..d9129f7 100644
 +            plp                        ;image is the capability.
 +            lda   #16                  ;16 bytes staged in KST_OUT,
 +            jmp   KST_COPYOUT          ;copied out by the shared tail
- :inval      lda   #ERR_INVAL
-             jmp   PRC_FAIL_A
+ :inval      jmp   PRC_FAIL_INVAL
  
+ :opsys      ; Atomic snapshot of ticks + measured counters
 diff --git a/src/test/playtest.s b/src/test/playtest.s
 index 8bd0d62..7be42a4 100644
 --- a/src/test/playtest.s
