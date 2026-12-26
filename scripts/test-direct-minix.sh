@@ -56,6 +56,8 @@ printf 'second volume\n' >"$W/b.txt"
 # A2-1920: the SDK reader against the same synthesized blocks (head green,
 # base red, plain + ASan/UBSan)
 bash scripts/test-a21920-dir.sh
+# A2-3756: the tmpfs backend, incl. its PD_GETDENTS slot cursor.
+bash scripts/test-tmpfs-flat.sh
 # A2-1937: readdir() amplification instrument (ported from A2-1925). A
 # packed 212-entry directory and a scattered-inode one are listed through
 # the libc path with a cold zone cache; the VFS 512-byte block-read count
@@ -213,6 +215,14 @@ else
         "$W/sp.bin" "$W" "$W/direct.hdv" "$ROOT" \
         build/direct/maux/build/MAUXPLAY.SYSTEM \
         build/direct/maux/build/MAUXPLAY.SYSTEM_Output.txt
+    # A2-3756: PD_GETDENTS ($DC) executed by the real Bank-59 and Bank-58
+    # binaries. The tmpfs variant first, so build/direct ends on the plain one.
+    for t in --tmpfs ""; do
+        scripts/build-direct-minix-image.sh --out "$W/getdents.hdv" $t \
+            >>"$W/build.log" 2>&1
+        timeout 1800 python3 -I -B scripts/check-direct-getdents.py "$W/sim" \
+            "$W/sp.bin" "$W" "$W/getdents.hdv" "$ROOT" $t
+    done
 fi
 fail_if_skipped "test-direct-minix"
 echo "test-direct-minix: PASS"

@@ -46,6 +46,12 @@ operations: one dispatch entry costs 2 bytes of kernel table.
 `os/maux/direct/drv/sock-abi.md`): 11 `NETOP_LISTEN_Q`, 12
 `NETOP_ACCEPT_NOARM`, 13 `NETOP_ARM`, 14 `NETOP_DISARM`, 15 `NETOP_QUOTA`.
 
+`PD_GETDENTS` (`0xDC`, gh#33) is a command of the ProDOS-compatibility
+layer (`os/maux/direct/pdos.h`, served by Bank 59, or by Bank 58 for
+tmpfs), not a syscall: it has no number above and no userland entry point
+yet. A read error returns `E_IO`, never end of directory, and a call that
+fails leaves the descriptor's cursor where it was.
+
 ## 2. One definition
 
 Numbers are currently written in several places:

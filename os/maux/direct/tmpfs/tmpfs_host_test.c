@@ -165,6 +165,21 @@ static int ls_has(const char *dir, const char *name, int *ok)
     return 0;
 }
 
+/* A2-3756: PD_GETDENTS into $4000; returns the byte count, or -1. */
+static int gd_tmp(uint8_t ref, uint16_t len, uint8_t flags)
+{
+    uint8_t *p = host_main + PARMS;
+
+    memset(p, 0, 9);
+    p[0] = 6; p[1] = ref; p[3] = 0x40;
+    p[4] = (uint8_t)len; p[5] = (uint8_t)(len >> 8);
+    p[6] = flags;
+    host_main[0xf7] = (uint8_t)PARMS; host_main[0xf8] = (uint8_t)(PARMS >> 8);
+    if (backend_call(0xdc))
+        return -1;
+    return p[7] | p[8] << 8;
+}
+
 static void boot(void)
 {
     /* the kernel's $BF10 cells: uid at +5, gid at +7 (backend_call) */
@@ -319,6 +334,47 @@ int main(void)
         memset(host_main + PARMS, 0, 2);
         host_main[PARMS] = 1; host_main[PARMS + 1] = ref;
         CHECK(backend_call(0xcc) == 0, "gd: close -> 0");
+    }
+
+    /* A2-3756: the cursor is a slot, so unlinking an entry already returned
+     * must not skip the next one. Also WITH_STAT and NO_TYPE metadata. */
+    {
+        boot();
+        mli_create("/tmp/gd", 0xe3, 0x0f, 0, 0x0d);
+        CHECK(backend_call(0xc0) == 0, "gdc: mkdir");
+        const char *made[4] = {"/tmp/gd/a", "/tmp/gd/b", "/tmp/gd/c", "/tmp/gd/d"};
+        for (int i = 0; i < 4; i++) {
+            mli_create(made[i], 0xe3, 0x04, 0, 0x01);
+            CHECK(backend_call(0xc0) == 0, "gdc: create %s", made[i]);
+        }
+        mli_path(3, "/tmp/gd");
+        CHECK(backend_call(0xc8) == 0, "gdc: open");
+        uint8_t ref = host_main[PARMS + 5];
+        CHECK(gd_tmp(ref, 5, 0) == 5 && host_main[0x4004] == 'a', "gdc: first is a");
+        mli_path(1, "/tmp/gd/a");
+        CHECK(backend_call(0xc1) == 0, "gdc: rm a between calls");
+        CHECK(gd_tmp(ref, 512, 0) == 15 && host_main[0x4004] == 'b' &&
+              host_main[0x4009] == 'c' && host_main[0x400e] == 'd',
+              "gdc: exactly b c d remain");
+        CHECK(gd_tmp(ref, 512, 0) == 0, "gdc: EOF");
+        static const uint8_t plus_b[22] = {0, 0, 0xa4, 0x81, 0, 0, 0, 0, 1, 0,
+                                           0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 'b'};
+        for (int no_type = 0; no_type < 2; no_type++) {
+            memset(host_main + PARMS, 0, 9);
+            host_main[PARMS] = 2; host_main[PARMS + 1] = ref;
+            CHECK(backend_call(0xce) == 0, "gdc: rewind");
+            CHECK(gd_tmp(ref, 22, 2 | no_type) == 22, "gdc: one plus record");
+            if (no_type) {
+                int zero = 1;
+                for (int i = 2; i < 20; i++)
+                    zero &= !host_main[0x4000 + i];
+                CHECK(zero && host_main[0x4014] == 1 && host_main[0x4015] == 'b',
+                      "gdc: NO_TYPE plus record is name only");
+            } else {
+                CHECK(!memcmp(host_main + 0x4002, plus_b + 2, 20),
+                      "gdc: WITH_STAT metadata of b");
+            }
+        }
     }
 
     printf("tmpfs-host-test: %d checks, %d failed\n", checks, failed);

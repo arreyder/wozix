@@ -495,22 +495,23 @@ static uint8_t by_handle(uint8_t cmd, uint16_t list)
     if (cmd == 0xdc) {                  /* gh#33 PD_GETDENTS: see pdos.h */
         uint16_t buf = get16(args + 2), max = get16(args + 4), off = 0;
         uint8_t flags = args[6], hdr = flags & 2 ? 21 : 4;
-        uint32_t idx = h->pos, done = 0;
+        /* The cursor is a file-table slot, not a count of entries returned:
+         * unlinking an earlier entry between calls must not skip a later one. */
+        unsigned next = h->pos < 32 ? (unsigned)h->pos : 32;
         bool eof = true;
         if (!h->dir)
             return NOTDIR;
-        if (buf < 0x200 || buf >= 0xc000 || max > 0xc000 - buf)
-            return PARAM;
         if (max > 512)
             max = 512;                  /* dir_block / kernel XFER cap */
-        for (unsigned i = 0; i < 32; ++i) {
+        if (buf < 0x200 || buf >= 0xc000 || max > 0xc000 - buf)
+            return PARAM;
+        for (unsigned i = next; i < 32; ++i) {
             struct entry *f = &files[i];
             const char *nm;
             unsigned nl, reclen;
             uint8_t *r;
             if (!in_scope(entry, f))
                 continue;
-            if (idx) { --idx; continue; }
             nm = leaf(entry, f);
             nl = strlen(nm);
             reclen = hdr + nl;
@@ -541,16 +542,18 @@ static uint8_t by_handle(uint8_t cmd, uint16_t list)
             }
             memcpy(r + hdr, nm, nl);
             off += reclen;
-            ++done;
+            next = i + 1;
         }
         if (!off && !eof)
             return PARAM;               /* nothing fit, cursor unmoved */
         if (off && b59_copy_out(0, buf, dir_block, off))
             return PARAM;
-        h->pos += done;
         args[0] = off;
         args[1] = off >> 8;
-        return b59_copy_out(0, list + 7, args, 2) ? PARAM : 0;
+        if (b59_copy_out(0, list + 7, args, 2))
+            return PARAM;
+        h->pos = next;                  /* only once the caller has it all */
+        return 0;
     }
     uint16_t len = get16(args + 4), buffer = get16(args + 2);
     if (!len)

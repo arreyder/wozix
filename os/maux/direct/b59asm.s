@@ -1431,6 +1431,8 @@ pd_div86400:
         ; cache buffer page offset unchanged; the pad shrink also frees 11
         ; more bytes.  The build passes -Wa,-defsym,A2_TMPFS=1 for the merged
         ; tmpfs bank; test-b59-asm.sh takes the plain branch.
+        ; A2-3697 PD_GETDENTS later moved pd to $A4 --tmpfs / $35 plain; the
+        ; pad was not retuned (ls / ls -l within +0.9% of af272147).
         .ifdef  A2_TMPFS
         .zero   38
         .else

@@ -1427,6 +1427,113 @@ static void check_getdents(void)
     CHECK(byref(0xCC, 1, ref) == 0, "gd: close file");
 }
 
+/* A2-3756: one dirent-mode or plus-mode call into `buf`, appending each name
+ * and a space to out. Returns the MLI error; *n gets the byte count. */
+static uint8_t gd_names(int ref, uint16_t buf, uint16_t len, uint8_t flags,
+                        char *out, uint16_t *n)
+{
+    unsigned hdr = flags & PD_GD_WITH_STAT ? 21 : 4;
+    uint16_t off;
+    uint8_t e;
+
+    memset(mainm + PARMS, 0, 16);
+    mainm[PARMS] = 6;
+    mainm[PARMS + 1] = (uint8_t)ref;
+    p16(PARMS + 2, buf);
+    p16(PARMS + 4, len);
+    mainm[PARMS + 6] = flags;
+    e = pd_call(PD_GETDENTS, PARMS);
+    *n = e ? 0 : g16(PARMS + 7);
+    for (off = 0; off < *n;) {
+        uint8_t nl = mainm[buf + off + hdr - 1];
+        strncat(out, (char *)mainm + buf + off + hdr, nl);
+        strcat(out, " ");
+        off = (uint16_t)(off + hdr + nl);
+    }
+    return e;
+}
+
+static uint32_t cursor_of(int ref)
+{
+    uint32_t v = 0;
+
+    CHECK(mark(0xCF, ref, &v) == 0, "gd: GET_MARK");
+    return v;
+}
+
+/* A2-3756 (KERN-01): a failing read is E_IO, never EOF, and a failed call
+ * leaves the cursor where it was. */
+static void check_getdents_errors(void)
+{
+    char want[256] = "", got[256], path[32];
+    mx_inode_t in;
+    uint16_t ino, first_ino = 0, n;
+    uint32_t zone, at;
+    unsigned i;
+    int ref;
+
+    CHECK(create("/gdbig", 0x0F, 0, 0x0D) == 0, "gderr: mkdir");
+    for (i = 0; i < 40; i++) {
+        snprintf(path, sizeof path, "/gdbig/f%02u", i);
+        CHECK(create(path, 0x04, 0, 1) == 0, "gderr: create %s", path);
+        snprintf(want + strlen(want), sizeof want - strlen(want), "f%02u ", i);
+    }
+    CHECK(mx_lookup(&pd.fs, "/gdbig/f00", &first_ino, &in) == MX_OK, "gderr: f00");
+    CHECK(mx_lookup(&pd.fs, "/gdbig", &ino, &in) == MX_OK &&
+          mx_zone_at(&pd.fs, &in, 1, &zone) == MX_OK && zone,
+          "gderr: second directory zone");
+    ref = op("/gdbig");
+    CHECK(ref >= 1, "gderr: open %d", ref);
+
+    /* fault after records are packed: E_IO, nothing consumed */
+    evict_zones();
+    fail_read_block = zone * 2;
+    got[0] = 0;
+    CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 0x27, "gderr: partial -> E_IO");
+    CHECK(cursor_of(ref) == 0, "gderr: partial restores cursor");
+
+    /* fault on the first record of a call: E_IO, not a 0-byte EOF */
+    fail_read_block = UINT32_MAX;
+    got[0] = 0;
+    CHECK(gd_names(ref, BUF, 30 * 7, 0, got, &n) == 0 && n == 30 * 7,
+          "gderr: the first zone's 30 names, n=%u", n);
+    at = cursor_of(ref);
+    evict_zones();
+    fail_read_block = zone * 2;
+    memset(mainm + PARMS + 7, 0xAA, 2);
+    CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 0x27, "gderr: not EOF");
+    CHECK(cursor_of(ref) == at, "gderr: cursor unmoved");
+    fail_read_block = UINT32_MAX;
+    CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 0 && !strcmp(got, want),
+          "gderr: retry completes the listing exactly: %s", got);
+
+    /* an inode-table read error in plus mode */
+    at = 0;
+    CHECK(mark(0xCE, ref, &at) == 0, "gderr: rewind");
+    evict_zones();
+    fail_read_block = (pd.fs.inode_tab_zone +
+                       (uint32_t)((first_ino - 1) / MX_INODES_PER_ZONE + 1)) * 2;
+    got[0] = 0;
+    CHECK(gd_names(ref, BUF, 512, PD_GD_WITH_STAT, got, &n) == 0x27,
+          "gderr: dir_inode error -> E_IO");
+    CHECK(cursor_of(ref) == 0, "gderr: dir_inode error restores cursor");
+    fail_read_block = UINT32_MAX;
+
+    /* copy-out to a bad user buffer: E_PARAM, then the retry skips nothing */
+    CHECK(gd_names(ref, 0xBFF0, 512, 0, got, &n) == 0x53, "gderr: bad buffer");
+    CHECK(cursor_of(ref) == 0, "gderr: bad buffer restores cursor");
+    got[0] = 0;
+    CHECK(gd_names(ref, BUF, 512, 0, got, &n) == 0 && !strcmp(got, want),
+          "gderr: after bad buffer: %s", got);
+    CHECK(byref(0xCC, 1, ref) == 0, "gderr: close");
+
+    for (i = 0; i < 40; i++) {
+        snprintf(path, sizeof path, "/gdbig/f%02u", i);
+        CHECK(mli_path(0xC1, 1, path) == 0, "gderr: rm %s", path);
+    }
+    CHECK(mli_path(0xC1, 1, "/gdbig") == 0, "gderr: rmdir");
+}
+
 int main(int argc, char **argv)
 {
     char names[4096];
@@ -1492,6 +1599,7 @@ int main(int argc, char **argv)
     check_dircache();
     check_xfer_direct();
     check_getdents();
+    check_getdents_errors();
 
     CHECK(create("/etc/dated", 0x04, 0, 1) == 0, "create /etc/dated");
     CHECK(mx_setattr(&pd.fs, "/etc/dated", MX_SA_MTIME, 0, 0, 0,

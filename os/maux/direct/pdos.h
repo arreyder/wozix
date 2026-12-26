@@ -61,9 +61,13 @@
  *     empty), u32 mtime, u8 namelen, name
  *   PD_GD_NO_TYPE: no inode load; d_type is DT_UNKNOWN and the stat
  *     fields are zero.
- * Cursor: the fd's pos is the entry index (mx_readdir position). A record
- * that does not fit restores pos and ends the call; zero records fitting
+ * Cursor: the fd's pos is opaque (Minix: the mx_readdir byte offset; tmpfs:
+ * the next file-table slot, so unlinking an earlier entry skips nothing).
+ * A record that does not fit restores pos and ends the call; zero records fitting
  * short of EOF is E_PARAM with pos unmoved; EOF is 0 bytes, success.
+ * A call is all or nothing: a directory or inode read error (E_IO, never
+ * EOF) or a failed copy-out (E_PARAM) restores pos to what it was on entry,
+ * even if records were already packed, so a retry delivers them again.
  * lseek(fd, 0) rewinds. Mixing with legacy READ(512) on the SAME fd is
  * not supported (separate fds on one directory are independent). */
 #define PD_GETDENTS 0xDC

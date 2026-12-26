@@ -1452,7 +1452,7 @@ static NOINLINE uint8_t do_getdents(void)
     uint8_t e, flags, plus, eof = 0;
     uint16_t buf, len, off = 0, hdr;
     mx_dirent_t d;
-    uint32_t save;
+    uint32_t save, start;
     uint8_t *r;
 
     if (pd_cin(arg, parms, 7))
@@ -1476,11 +1476,16 @@ static NOINLINE uint8_t do_getdents(void)
     len = rd16(arg + 4);
     if (len > STAGE)
         len = STAGE;
+    start = file->pos;            /* committed only if the whole call succeeds */
     while (off < len) {
         uint8_t nl, i;
         save = file->pos;
         for (;;) {
-            if (mx_readdir(&pd.fs, &node, &file->pos, &d) != 1) {
+            int rc = mx_readdir(&pd.fs, &node, &file->pos, &d);
+
+            if (rc < 0)           /* a read error is never end of directory */
+                goto io_error;
+            if (!rc) {
                 eof = 1;
                 break;
             }
@@ -1495,7 +1500,7 @@ static NOINLINE uint8_t do_getdents(void)
             break;
         }
         if (!(flags & PD_GD_NO_TYPE) && dir_inode(d.ino, plus))
-            return E_IO;
+            goto io_error;
         r = stage + off;
         wr16(r, d.ino);
         if (plus) {
@@ -1528,9 +1533,15 @@ static NOINLINE uint8_t do_getdents(void)
     }
     if (!off && !eof)
         return E_PARAM;                    /* nothing fit, cursor unmoved */
-    if (off && pd_cout(buf, stage, off))
-        return E_PARAM;
-    return reply(7, &off, 2);
+    e = off && pd_cout(buf, stage, off) ? E_PARAM : reply(7, &off, 2);
+    if (!e)
+        return 0;
+    goto undo;
+io_error:
+    e = E_IO;
+undo:
+    file->pos = start;
+    return e;
 }
 
 /* A2-1385: PD_MOUNT is private to __init; on success it publishes the mount

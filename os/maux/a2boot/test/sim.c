@@ -11,6 +11,8 @@
  *                       left by a reset; a $C010 write clears it, a $C000
  *                       read consumes it (A2-1341)
  *     --until TEXT      stop when TEXT is on the screen
+ *     --getdents        turn a READ of $130-$133 bytes into PD_GETDENTS ($DC),
+ *                       flags = the low two bits (A2-3756 test hook)
  *     --settle N        wait N cycles after typed keys before the next step
  *     --max N           cycle limit
  *     --banks N         RamWorks banks (default 64); 0 = no aux memory
@@ -1969,6 +1971,9 @@ int main(int argc, char **argv)
     long trap = -1, halt = -1;
     int lastpc = -1;
     int armed = 0, mli = 0, systrace = 0;
+    int gd = 0;
+    uint16_t gd_ret = 0, gd_list = 0;
+    uint8_t gd_after = 0;           /* the byte past READ's 8-byte list */
     struct { uint16_t pc; uint8_t sp, rd, wr, zp, bank, lc, p; } hist[HIST];
     unsigned nh = 0;
     int minsp = 0xFF;
@@ -2162,6 +2167,8 @@ int main(int argc, char **argv)
             echo_slot = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--ff-io") && i + 1 < argc) {
             ff_slot = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--getdents")) {
+            gd = 1;
         } else if (!strcmp(argv[i], "--mli")) {
             mli = 1;
         } else if (!strcmp(argv[i], "--sys")) {
@@ -2489,6 +2496,50 @@ int main(int argc, char **argv)
                 printf("\"");
             }
             printf("\n");
+        }
+        /* A2-3756 --getdents: no syscall reaches PD_GETDENTS ($DC) yet, so a
+         * kernel READ ($CA) asking for $130-$133 bytes is rewritten into it
+         * (flags = the low two bits).  The kernel, Bank 59 and Bank 58 run
+         * unchanged; only the MLI command and its parameter list differ. */
+        if (gd && !ramrd && vrEmu6502GetPC(cpu) != lastpc) {
+            uint16_t pc = vrEmu6502GetPC(cpu);
+
+            if (pc == 0xBF00 && !gd_ret) {
+                uint8_t sp = vrEmu6502GetStackPointer(cpu);
+                uint16_t ret = (uint16_t)(mainm[0x101 + sp] |
+                                          mainm[0x102 + sp] << 8);
+                uint16_t list = (uint16_t)(mainm[(uint16_t)(ret + 2)] |
+                                           mainm[(uint16_t)(ret + 3)] << 8);
+                uint16_t req = (uint16_t)(mainm[(uint16_t)(list + 4)] |
+                                          mainm[(uint16_t)(list + 5)] << 8);
+
+                if (mainm[(uint16_t)(ret + 1)] == 0xCA && req >= 0x130 &&
+                    req <= 0x133) {
+                    mainm[(uint16_t)(ret + 1)] = 0xDC;
+                    gd_after = mainm[(uint16_t)(list + 8)];
+                    mainm[list] = 6;
+                    mainm[(uint16_t)(list + 6)] = (uint8_t)(req & 3);
+                    mainm[(uint16_t)(list + 7)] = 0;
+                    mainm[(uint16_t)(list + 8)] = 0;
+                    gd_ret = (uint16_t)(ret + 4);
+                    gd_list = list;
+                }
+            } else if (gd_ret && pc == gd_ret) {
+                uint16_t done = (uint16_t)(mainm[(uint16_t)(gd_list + 7)] |
+                                           mainm[(uint16_t)(gd_list + 8)] << 8);
+
+                printf("GD flags=%u done=%u ref=%02X a=%02X c=%u\n",
+                       mainm[(uint16_t)(gd_list + 6)], done,
+                       mainm[(uint16_t)(gd_list + 1)], vrEmu6502GetAcc(cpu),
+                       vrEmu6502GetStatus(cpu) & 1);
+                /* hand the kernel a READ-shaped result, restore its code */
+                mainm[gd_list] = 4;
+                mainm[(uint16_t)(gd_list + 6)] = (uint8_t)done;
+                mainm[(uint16_t)(gd_list + 7)] = (uint8_t)(done >> 8);
+                mainm[(uint16_t)(gd_list + 8)] = gd_after;
+                mainm[(uint16_t)(gd_ret - 3)] = 0xCA;
+                gd_ret = 0;
+            }
         }
         if (systrace && vrEmu6502GetPC(cpu) == 0xFF00 && ramrd &&
             vrEmu6502GetPC(cpu) != lastpc) {
