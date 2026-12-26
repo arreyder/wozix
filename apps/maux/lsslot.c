@@ -36,6 +36,11 @@
  * the No-Slot Clock (DS1216E) read through the documented pattern, printed only when a
  * chip answers.
  *
+ * A2-3775: a ROM-less slot is probed for a WPU read-only (ID bytes at +0..+3,
+ * no register writes) after the A2CoGS +5 ID guard. The A2CoGS ID $A2 at +5
+ * skips the WPU/W5100/VIA probes because +0 is the CoGS DATA FIFO. -v decodes
+ * the fast plane's CAPS register dynamically (named bits; unknown bits +xx).
+ *
  * 0 kernel bytes: a userland probe of documented soft switches. */
 
 #include "cli_help.h"
@@ -109,7 +114,7 @@ static void dec2(int fd, unsigned v)
 static unsigned char cogs_rd(unsigned char slot, unsigned char reg)
 {
 #ifdef LSS_HOST
-    return lss_host_mem[0xC000u + ((unsigned)slot << 4) + reg];
+    return lss_host_mem[0xC080u + ((unsigned)slot << 4) + reg];
 #else
     unsigned char v = 0;
 
@@ -258,9 +263,10 @@ int main(int argc, char **argv)
         volatile unsigned char *p = LSS_PTR(0xC000u + (slot << 8));
         volatile unsigned char *io = LSS_PTR(0xC080u + (slot << 4));
         unsigned char b01 = 0, b03 = 0, b05 = 0, b07 = 0, b0b = 0, b0c = 0;
-        unsigned char cogs_id = 0, cogs_ver = 0, cogs_sta = 0;
-        unsigned type = LSS_NONE, rtr = 0, rcr = 0;
+        unsigned char cogs_id = 0, cogs_ver = 0, cogs_sta = 0, wpu_caps = 0;
+        unsigned type = LSS_NONE, rtr = 0, rcr = 0, wpu = LSS_WPU_NONE;
         int internal = 0, softsp = 0, a2pico2 = 0, cogs = 0, w5100 = 0, via = 0;
+        int cogs_guard = 0;
 
         if (slot == 3 && (C017 & 0x80) == 0) {
             internal = 1;               /* $C3xx is the //e's 80-column ROM: not the card's */
@@ -285,9 +291,24 @@ int main(int argc, char **argv)
             cogs = cogs_present(slot, &cogs_id, &cogs_ver, &cogs_sta);
         if (type == LSS_SMARTPORT && !softsp && !cogs)
             a2pico2 = lss_a2pico2(p);
-        if (type == LSS_NONE && !cogs)  /* a card with no ROM we know: look at its registers */
-            w5100 = lss_w5100(io, &rtr, &rcr);
-        if (lss_wants_via(type, w5100, internal))
+        /* A2-3775: a ROM-less slot (or slot 3 under the 80-column ROM) may be a
+         * WPU. Read +5 first: on a CoGS that is ID $A2, while +0 is its DATA
+         * FIFO. Anything claiming $A2 is left completely alone: no +0 WPU read
+         * and no W5100 writes to +4..+6. Otherwise lss_wpu_probe reads only
+         * +0..+3 and never writes. */
+        if (type == LSS_NONE && !cogs) {
+            /* Reuse the internal-ROM slot's A2CoGS sample: a fresh +5 read on
+             * slot 3 would add one W5100 read to check-direct-slot5's count. */
+            unsigned char id5 = internal ? cogs_id : cogs_rd(slot, SLOT_SIG_COGS_OFF_ID);
+
+            if (id5 == SLOT_SIG_COGS_ID)
+                cogs_guard = 1;
+            else
+                wpu = lss_wpu_probe(io, slot, &wpu_caps);
+        }
+        if (type == LSS_NONE && !cogs && !wpu && !cogs_guard)
+            w5100 = lss_w5100(io, &rtr, &rcr);  /* a card with no ROM we know: look at its registers */
+        if (!wpu && !cogs_guard && lss_wants_via(type, w5100, internal))
             via = lss_via(p);           /* A2-1250: a 6522 (Mockingboard) has no ROM either */
         tf_puts(1, "slot ");
         tf_u32(1, slot);
@@ -296,11 +317,17 @@ int main(int argc, char **argv)
             tf_puts(1, "internal 80-column ROM (not scanned)");
             if (cogs)
                 tf_puts(1, " + A2CoGS");
+            if (wpu) {
+                tf_puts(1, " + ");
+                tf_puts(1, lss_wpu_name(wpu));
+            }
             if (w5100)
                 tf_puts(1, " + Uthernet II (W5100)");
         } else {
             if (cogs)
                 tf_puts(1, "A2CoGS");
+            else if (wpu)
+                tf_puts(1, lss_wpu_name(wpu));
             else if (w5100)
                 tf_puts(1, "Uthernet II (W5100)");
             else if (via)
@@ -364,6 +391,24 @@ int main(int argc, char **argv)
             tf_puts(1, "a2pico2  slot ");
             tf_u32(1, slot);
             tf_puts(1, "  A2Pico2 SmartPort ROM (crc B67E / tag)\n");
+        }
+        if (verbose && wpu) {
+            char caps_text[64];
+
+            tf_puts(1, "wpu      slot ");
+            tf_u32(1, slot);
+            tf_puts(1, "  ");
+            tf_puts(1, lss_wpu_profile(wpu));
+            if (wpu == LSS_WPU_SLOT1_FAST) {
+                tf_puts(1, "  CAPS ");
+                tf_hex8u(1, wpu_caps);
+                tf_putc(1, ' ');
+                lss_wpu_caps_text(wpu_caps, caps_text, sizeof caps_text);
+                tf_puts(1, caps_text);
+            } else if (wpu == LSS_WPU_FRAMED_V1) {
+                tf_puts(1, "  ABI 0001");
+            }
+            tf_nl(1);
         }
         if (verbose && w5100) {
             tf_puts(1, "w5100    slot ");

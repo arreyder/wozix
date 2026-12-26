@@ -272,6 +272,185 @@ static int lss_a2pico2(const volatile unsigned char *page)
     return 0;
 }
 
+/* ---- A2-3775: read-only WPU detection and dynamic CAPS decode -----------
+ *
+ * The WPU (Wozix Peripheral Unit) slot window is $C080 + slot*16, the same
+ * 16 bytes as the other slot cards.  Three read-only profiles can answer
+ * there (gh#16):
+ *
+ *   slot-1 fast  ID0='W' ID1='P' SLOT=1 CAPS  (wpu_a2pico2_slot1_fast.h)
+ *   framed v1    ID0='W' ID1='P' ABI=0x0001 (wpu_abi.h)
+ *   MMIO v1      ID0='W' ID1=0x80/0x81      (wpu_mmio.h)
+ *
+ * lss_wpu_probe reads only offsets 0..3 (2 reads for MMIO, 4 for framed/fast,
+ * 1 when byte 0 is not 'W').  It never writes and has no write hook.  The
+ * capability names are decoded from the byte actually read from the fast
+ * plane's CAPS register, not from a fixed 0x1F assumption; unknown bits are
+ * reported as +xx.  Bit 5 (runtime) is frozen by the Slot-1 runtime ABI v1
+ * (gh#17) and is named as soon as a future firmware advertises it.
+ *
+ * The caller must not call this for a slot whose +5 is the A2CoGS ID $A2:
+ * on a CoGS +0 is the DATA FIFO and must never be read. */
+#define LSS_WPU_NONE        0u
+#define LSS_WPU_SLOT1_FAST  1u
+#define LSS_WPU_FRAMED_V1   2u
+#define LSS_WPU_MMIO_V1     3u
+
+#define LSS_WPU_ID0         0x57u /* 'W' */
+#define LSS_WPU_ID1         0x50u /* 'P' */
+#define LSS_WPU_ABI_V1      0x0001u
+#define LSS_WPU_MMIO_READY  0x80u
+#define LSS_WPU_MMIO_ERR    0x01u
+
+#define LSS_WPU_CAP_MAILBOX 0x01u
+#define LSS_WPU_CAP_FIFO    0x02u
+#define LSS_WPU_CAP_CRC32   0x04u
+#define LSS_WPU_CAP_SHA256  0x08u
+#define LSS_WPU_CAP_STREAM  0x10u
+#define LSS_WPU_CAP_RUNTIME 0x20u
+
+/* The read hook: overridden by the host fixture to model and log the bus. */
+#ifndef LSS_WPU_RD
+#define LSS_WPU_RD(io, r) ((io)[(r)])
+#endif
+
+static inline const char *lss_wpu_name(unsigned profile)
+{
+    switch (profile) {
+    case LSS_WPU_SLOT1_FAST: return "WPU (slot-1 fast)";
+    case LSS_WPU_FRAMED_V1:  return "WPU (framed v1)";
+    case LSS_WPU_MMIO_V1:    return "WPU (MMIO v1)";
+    default:                 return "none";
+    }
+}
+
+static inline const char *lss_wpu_profile(unsigned profile)
+{
+    switch (profile) {
+    case LSS_WPU_SLOT1_FAST: return "slot-1 fast";
+    case LSS_WPU_FRAMED_V1:  return "framed v1";
+    case LSS_WPU_MMIO_V1:    return "MMIO v1";
+    default:                 return "none";
+    }
+}
+
+/* Pure decision from the four bytes offsets 0..3 could return.  Fast slot-1
+ * needs slot 1 and its SLOT byte 1; ABI 0x0001's bytes are 01 00, so b3 is
+ * nonzero only on the fast plane (CAPS).  Framed v1 accepts only ABI 1;
+ * MMIO v1 accepts READY with at most ERR, as wpu_profile.h specifies. */
+static inline unsigned lss_wpu_classify(unsigned char b0, unsigned char b1,
+                                        unsigned char b2, unsigned char b3,
+                                        unsigned slot, unsigned char *caps)
+{
+    if (caps)
+        *caps = 0;
+    if (b0 != LSS_WPU_ID0)
+        return LSS_WPU_NONE;
+    if (b1 == LSS_WPU_ID1) {
+        if (slot == 1u && b2 == 0x01u && b3 != 0x00u) {
+            if (caps)
+                *caps = b3;
+            return LSS_WPU_SLOT1_FAST;
+        }
+        if (((unsigned)b2 | ((unsigned)b3 << 8)) == LSS_WPU_ABI_V1)
+            return LSS_WPU_FRAMED_V1;
+        return LSS_WPU_NONE;
+    }
+    if (b1 == LSS_WPU_MMIO_READY ||
+        b1 == (LSS_WPU_MMIO_READY | LSS_WPU_MMIO_ERR))
+        return LSS_WPU_MMIO_V1;
+    return LSS_WPU_NONE;
+}
+
+/* Read-only bus probe: never writes, reads the minimum offsets. */
+static inline unsigned lss_wpu_probe(volatile unsigned char *io,
+                                     unsigned slot, unsigned char *caps)
+{
+    unsigned char b0, b1, b2 = 0, b3 = 0;
+
+    if (caps)
+        *caps = 0;
+    if (!io)
+        return LSS_WPU_NONE;
+    b0 = (unsigned char)LSS_WPU_RD(io, 0);
+    if (b0 != LSS_WPU_ID0)
+        return LSS_WPU_NONE;
+    b1 = (unsigned char)LSS_WPU_RD(io, 1);
+    if (b1 == LSS_WPU_ID1) {
+        b2 = (unsigned char)LSS_WPU_RD(io, 2);
+        b3 = (unsigned char)LSS_WPU_RD(io, 3);
+    }
+    return lss_wpu_classify(b0, b1, b2, b3, slot, caps);
+}
+
+struct lss_wpu_cap_bit {
+    unsigned char bit;
+    const char *name;
+};
+
+static const struct lss_wpu_cap_bit lss_wpu_cap_bits[] = {
+    { LSS_WPU_CAP_MAILBOX, "mailbox" },
+    { LSS_WPU_CAP_FIFO,    "fifo" },
+    { LSS_WPU_CAP_CRC32,   "crc32" },
+    { LSS_WPU_CAP_SHA256,  "sha256" },
+    { LSS_WPU_CAP_STREAM,  "stream" },
+    { LSS_WPU_CAP_RUNTIME, "runtime" },
+};
+
+#define LSS_WPU_NCAPS ((unsigned)(sizeof lss_wpu_cap_bits / sizeof lss_wpu_cap_bits[0]))
+
+static inline unsigned lss_wpu_text_cat(char *out, unsigned cap, unsigned n,
+                                        const char *s)
+{
+    if (!out || cap == 0)
+        return 0;
+    if (n >= cap)
+        n = cap - 1;
+    while (n + 1 < cap && *s)
+        out[n++] = *s++;
+    out[n] = '\0';
+    return n;
+}
+
+/* Dynamic CAPS text: every set named bit in table order, unknown bits as
+ * +xx, and "none" for 0.  Bounded-buffer safe; returns the length. */
+static inline unsigned lss_wpu_caps_text(unsigned char caps, char *out,
+                                         unsigned cap)
+{
+    static const char hex[] = "0123456789abcdef";
+    unsigned char known = 0, extra;
+    char tail[8];
+    unsigned i, n = 0, t = 0;
+    int first = 1;
+
+    if (!out || cap == 0)
+        return 0;
+    out[0] = '\0';
+    for (i = 0; i < LSS_WPU_NCAPS; i++) {
+        if ((caps & lss_wpu_cap_bits[i].bit) == 0)
+            continue;
+        if (!first)
+            n = lss_wpu_text_cat(out, cap, n, ",");
+        n = lss_wpu_text_cat(out, cap, n, lss_wpu_cap_bits[i].name);
+        known |= lss_wpu_cap_bits[i].bit;
+        first = 0;
+    }
+    extra = (unsigned char)(caps & ~known);
+    if (extra) {
+        if (!first)
+            tail[t++] = ',';
+        tail[t++] = '+';
+        tail[t++] = hex[(extra >> 4) & 0x0Fu];
+        tail[t++] = hex[extra & 0x0Fu];
+        tail[t] = '\0';
+        n = lss_wpu_text_cat(out, cap, n, tail);
+        first = 0;
+    }
+    if (first)
+        n = lss_wpu_text_cat(out, cap, n, "none");
+    return n;
+}
+
 /* The named //e softswitches in the $C011-$C01F status page, in address
  * order. `bit` is the status bit and 1 means "selected" for every one of
  * them; the addresses follow the lab's own probes (RD80STORE = $C018 etc.).

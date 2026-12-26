@@ -149,10 +149,102 @@ static void run(int verbose)
     }
 }
 
+static void run_wpu(int verbose)
+{
+    char *argv[3];
+    int argc = 1;
+    unsigned w, len, nl, i;
+
+    memset(lss_host_mem, 0, sizeof lss_host_mem);
+    lss_host_mem[0xFBB3] = 0x06;
+    lss_host_mem[0xFBC0] = 0x00;
+    lss_host_mem[0xC017] = 0x00;            /* $C3xx is the internal 80-column ROM */
+
+    /* slot 1: Slot-1 fast WPU, ID W/P/1, CAPS 1F; sentinel registers 4..7 */
+    lss_host_mem[0xC090] = 0x57; lss_host_mem[0xC091] = 0x50;
+    lss_host_mem[0xC092] = 0x01; lss_host_mem[0xC093] = 0x1F;
+    for (i = 4; i <= 7; i++)
+        lss_host_mem[0xC090 + i] = 0xCC;
+    /* slot 2: framed v1 WPU (ABI 0001), ID W/P/$01/$00 */
+    lss_host_mem[0xC0A0] = 0x57; lss_host_mem[0xC0A1] = 0x50;
+    lss_host_mem[0xC0A2] = 0x01; lss_host_mem[0xC0A3] = 0x00;
+    /* slot 3: internal-ROM slot still decodes the MMIO v1 window at $C0B0 */
+    lss_host_mem[0xC0B0] = 0x57; lss_host_mem[0xC0B1] = 0x80;
+    /* slot 4: MMIO v1 in a plain slot */
+    lss_host_mem[0xC0C0] = 0x57; lss_host_mem[0xC0C1] = 0x81;
+    /* slot 7: a CoGS ID $A2 at +5 must suppress both the +0 WPU read and the
+     * W5100 writes; the sentinels around DATA/CONTROL stay untouched */
+    lss_host_mem[0xC0F0] = 0x12; lss_host_mem[0xC0F1] = 0x50;
+    lss_host_mem[0xC0F4] = 0xCC; lss_host_mem[0xC0F5] = 0xA2;
+    lss_host_mem[0xC0F6] = 0x04; lss_host_mem[0xC0F7] = 0xCC;
+
+    argv[0] = "lsslot";
+    if (verbose)
+        argv[argc++] = "-v";
+    argv[argc] = 0;
+
+    cap_len = 0;
+    nwrite = 0;
+    counting = 1;
+    lsslot_main(argc, argv);
+    counting = 0;
+    w = nwrite;
+    len = cap_len;
+    cap[len < sizeof cap ? len : sizeof cap - 1] = 0;
+    nl = count_lines(cap, len);
+
+    printf("lsslot%s WPU: %u write(1) call(s), %u line(s), %u bytes\n",
+           verbose ? " -v" : "", w, nl, len);
+    if (w != nl) {
+        printf("  FAIL: %u writes for %u lines (buffered output is one per line)\n",
+               w, nl);
+        ++fails;
+    }
+    if (!strstr(cap, "slot 1   WPU (slot-1 fast)\n") ||
+        !strstr(cap, "slot 2   WPU (framed v1)\n") ||
+        !strstr(cap, "slot 3   internal 80-column ROM (not scanned) + WPU (MMIO v1)\n") ||
+        !strstr(cap, "slot 4   WPU (MMIO v1)\n") ||
+        !strstr(cap, "slot 7   none\n")) {
+        printf("  FAIL: WPU slot lines missing or wrong\n");
+        ++fails;
+    }
+    if (verbose) {
+        if (!strstr(cap, "wpu      slot 1  slot-1 fast  CAPS 1F mailbox,fifo,crc32,sha256,stream\n") ||
+            !strstr(cap, "wpu      slot 2  framed v1  ABI 0001\n") ||
+            !strstr(cap, "wpu      slot 3  MMIO v1\n") ||
+            !strstr(cap, "wpu      slot 4  MMIO v1\n")) {
+            printf("  FAIL: lsslot -v WPU detail lines missing or wrong\n");
+            ++fails;
+        }
+    } else if (strstr(cap, "wpu      slot")) {
+        printf("  FAIL: default output contains a -v WPU detail line\n");
+        ++fails;
+    }
+    if (strstr(cap, "Uthernet II") || strstr(cap, "w5100") ||
+        strstr(cap, "Mockingboard") || strstr(cap, "A2CoGS")) {
+        printf("  FAIL: WPU / CoGS-guarded slots were claimed by another probe\n");
+        ++fails;
+    }
+    for (i = 4; i <= 7; i++) {
+        if (lss_host_mem[0xC090 + i] != 0xCC) {
+            printf("  FAIL: WPU slot 1 registers +4..+7 were modified\n");
+            ++fails;
+        }
+    }
+    if (lss_host_mem[0xC0F0] != 0x12 || lss_host_mem[0xC0F1] != 0x50 ||
+        lss_host_mem[0xC0F4] != 0xCC || lss_host_mem[0xC0F5] != 0xA2 ||
+        lss_host_mem[0xC0F6] != 0x04 || lss_host_mem[0xC0F7] != 0xCC) {
+        printf("  FAIL: CoGS guard registers changed\n");
+        ++fails;
+    }
+}
+
 int main(void)
 {
     run(0);
     run(1);
+    run_wpu(0);
+    run_wpu(1);
     printf("lsslot_out_host_test: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

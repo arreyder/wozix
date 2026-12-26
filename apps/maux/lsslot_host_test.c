@@ -163,7 +163,46 @@ static unsigned char nsc_bus_rd(unsigned addr)
 }
 
 #define SLOT_SIG_NSC_RD(addr) nsc_bus_rd((unsigned)(addr))
+
+/* A2-3775: the WPU window model behind LSS_WPU_RD.  Only reads exist in the
+ * probe; every offset and count is logged so the tests can hold the shape. */
+static unsigned char wpu_io[16];
+static unsigned wpu_rd_n, wpu_rd_bad;
+static unsigned char wpu_rd_log[8];
+
+static unsigned char wpu_bus_rd(volatile unsigned char *io, unsigned r)
+{
+    if (r >= 16u || io != (volatile unsigned char *)wpu_io)
+        wpu_rd_bad++;
+    if (wpu_rd_n < sizeof wpu_rd_log)
+        wpu_rd_log[wpu_rd_n] = (unsigned char)r;
+    wpu_rd_n++;
+    return wpu_io[r & 15u];
+}
+
+#define LSS_WPU_RD(io, r) wpu_bus_rd((io), (r))
 #include "lsslot_core.h"
+
+/* A2-3775: when the firmware/SDK headers are on the include path (job_lsslot
+ * passes them), pin the lsslot-local WPU constants to the source of truth
+ * and check the framed/MMIO decisions against wpu_profile_probe. */
+#if defined(__has_include)
+# if __has_include("wpu_a2pico2_slot1_fast.h") && \
+     __has_include("wpu_abi.h") && __has_include("wpu_mmio.h") && \
+     __has_include("wpu_profile.h")
+#  include "wpu_a2pico2_slot1_fast.h"
+#  include "wpu_abi.h"
+#  include "wpu_mmio.h"
+#  include "wpu_profile.h"
+#  define LSS_WPU_PIN_FIRMWARE 1
+# endif
+#endif
+#ifdef LSS_WPU_PIN_FIRMWARE
+static unsigned char wpu_pin_rd(void *ctx, unsigned off)
+{
+    return ((const unsigned char *)ctx)[off & 15u];
+}
+#endif
 
 static int failures;
 
@@ -575,6 +614,185 @@ int main(void)
         memset(page, 0, sizeof page);
         memcpy(page + 0x40, "a2pico", 6);
         check(!lss_a2pico2(page), "a2pico2: tags are case-sensitive");
+    }
+
+    /* ---- A2-3775: read-only WPU detection and dynamic CAPS decode ---- */
+    {
+        unsigned char caps, b[4];
+        char buf[128];
+        unsigned i, bad = 0;
+
+        /* slot-1 fast: W, P, SLOT=1, CAPS read from the card */
+        memset(wpu_io, 0, sizeof wpu_io);
+        wpu_io[0] = 'W'; wpu_io[1] = 'P'; wpu_io[2] = 0x01; wpu_io[3] = 0x1F;
+        wpu_rd_n = wpu_rd_bad = 0;
+        caps = 0;
+        check(lss_wpu_probe(wpu_io, 1, &caps) == LSS_WPU_SLOT1_FAST && caps == 0x1F,
+              "WPU: slot-1 fast ID 'W','P',1 and CAPS 1F is found");
+        check(wpu_rd_n == 4 && wpu_rd_log[0] == 0 && wpu_rd_log[1] == 1 &&
+              wpu_rd_log[2] == 2 && wpu_rd_log[3] == 3 && wpu_rd_bad == 0,
+              "WPU: fast probe reads exactly +0..+3 once each");
+        wpu_io[3] = 0x0F;
+        wpu_rd_n = wpu_rd_bad = 0;
+        check(lss_wpu_probe(wpu_io, 1, &caps) == LSS_WPU_SLOT1_FAST && caps == 0x0F,
+              "WPU: CAPS is read from the card (0F is not hardcoded 1F)");
+        wpu_io[3] = 0x20;
+        check(lss_wpu_probe(wpu_io, 1, &caps) == LSS_WPU_SLOT1_FAST && caps == 0x20,
+              "WPU: a future CAPS bit (runtime 20) is still a fast card");
+        wpu_io[3] = 0xC1;
+        check(lss_wpu_probe(wpu_io, 1, &caps) == LSS_WPU_SLOT1_FAST && caps == 0xC1,
+              "WPU: unknown CAPS bits are preserved for the decoder");
+
+        /* physical slot is part of the fast-plane ID */
+        wpu_io[3] = 0x1F;
+        wpu_rd_n = wpu_rd_bad = 0;
+        check(lss_wpu_probe(wpu_io, 2, &caps) == LSS_WPU_NONE && caps == 0,
+              "WPU: fast ID in another slot is not the Slot-1 fast plane");
+        wpu_io[2] = 0x02;
+        check(lss_wpu_probe(wpu_io, 1, &caps) == LSS_WPU_NONE && caps == 0,
+              "WPU: fast ID with SLOT byte != 1 is not a card");
+
+        /* framed v1: W, P, ABI 0x0001 (bytes 01 00) in any slot */
+        memcpy(b, "\x57\x50\x01\x00", 4);
+        memcpy(wpu_io, b, 4);
+        wpu_rd_n = wpu_rd_bad = 0;
+        check(lss_wpu_probe(wpu_io, 5, &caps) == LSS_WPU_FRAMED_V1 && caps == 0,
+              "WPU: framed v1 (ABI 0001) is found in slot 5");
+        check(wpu_rd_n == 4 && wpu_rd_bad == 0,
+              "WPU: framed probe reads +0..+3 once each");
+        wpu_io[2] = 0x02;
+        check(lss_wpu_probe(wpu_io, 5, &caps) == LSS_WPU_NONE,
+              "WPU: an unknown framed ABI version is not claimed");
+
+        /* MMIO v1: W, STATUS 80/81, only two reads */
+        wpu_io[0] = 'W'; wpu_io[1] = 0x80; wpu_io[2] = 0xFF; wpu_io[3] = 0xFF;
+        wpu_rd_n = wpu_rd_bad = 0;
+        check(lss_wpu_probe(wpu_io, 2, &caps) == LSS_WPU_MMIO_V1 && caps == 0,
+              "WPU: MMIO v1 READY ($80) is found");
+        check(wpu_rd_n == 2 && wpu_rd_log[0] == 0 && wpu_rd_log[1] == 1 &&
+              wpu_rd_bad == 0, "WPU: MMIO probe reads only +0..+1");
+        wpu_io[1] = 0x81;
+        check(lss_wpu_probe(wpu_io, 2, &caps) == LSS_WPU_MMIO_V1,
+              "WPU: MMIO v1 READY|ERR ($81) is found");
+        wpu_io[1] = 0x82;
+        check(lss_wpu_probe(wpu_io, 2, &caps) == LSS_WPU_NONE,
+              "WPU: MMIO status with another low bit is not a card");
+        wpu_io[1] = 0x00;
+        check(lss_wpu_probe(wpu_io, 2, &caps) == LSS_WPU_NONE,
+              "WPU: MMIO status without READY is not a card");
+
+        /* wrong byte 0: one read only, for every non-'W' value */
+        bad = 0;
+        for (i = 0; i < 256u; i++) {
+            if (i == 0x57u)
+                continue;
+            memset(wpu_io, 0xFF, sizeof wpu_io);
+            wpu_io[0] = (unsigned char)i;
+            wpu_rd_n = wpu_rd_bad = 0;
+            caps = 0xAA;
+            if (lss_wpu_probe(wpu_io, 1, &caps) != LSS_WPU_NONE ||
+                caps != 0 || wpu_rd_n != 1 || wpu_rd_bad != 0)
+                bad++;
+        }
+        check(bad == 0, "WPU: a non-'W' byte 0 is rejected after one read");
+        check(lss_wpu_probe((volatile unsigned char *)0, 1, &caps) == LSS_WPU_NONE,
+              "WPU: a null window is not a card");
+
+        /* pure classifier edges */
+        check(lss_wpu_classify('W', 'P', 1, 0, 1, &caps) == LSS_WPU_FRAMED_V1 && caps == 0,
+              "WPU: W,P,1,0 is framed ABI 0001, not a zero-CAPS fast card");
+        check(lss_wpu_classify('W', 'P', 1, 0x1F, 1, &caps) == LSS_WPU_SLOT1_FAST && caps == 0x1F,
+              "WPU: W,P,1,1F in slot 1 is fast with CAPS 1F");
+        check(lss_wpu_classify('W', 'P', 1, 0x1F, 0, &caps) == LSS_WPU_NONE,
+              "WPU: slot 0 can never be the fast plane");
+        check(lss_wpu_classify('W', 'P', 1, 0x1F, 8, &caps) == LSS_WPU_NONE,
+              "WPU: slot 8 can never be the fast plane");
+
+        /* dynamic CAPS decode: named bits, future bit, unknown bits, none */
+        check(lss_wpu_caps_text(0x1F, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "mailbox,fifo,crc32,sha256,stream") == 0,
+              "WPU CAPS 1F decodes to mailbox,fifo,crc32,sha256,stream");
+        check(lss_wpu_caps_text(0x0F, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "mailbox,fifo,crc32,sha256") == 0,
+              "WPU CAPS 0F decodes without a stream bit");
+        check(lss_wpu_caps_text(0x10, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "stream") == 0,
+              "WPU CAPS 10 decodes only stream");
+        check(lss_wpu_caps_text(0x20, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "runtime") == 0,
+              "WPU CAPS 20 decodes the frozen runtime bit");
+        check(lss_wpu_caps_text(0x3F, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "mailbox,fifo,crc32,sha256,stream,runtime") == 0,
+              "WPU CAPS 3F decodes every named bit");
+        check(lss_wpu_caps_text(0x00, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "none") == 0,
+              "WPU CAPS 00 decodes to none");
+        check(lss_wpu_caps_text(0x41, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "mailbox,+40") == 0,
+              "WPU: unknown CAPS bits are shown as +xx after known names");
+        check(lss_wpu_caps_text(0xC0, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "+c0") == 0,
+              "WPU: unknown-only CAPS is shown as +xx");
+        check(lss_wpu_caps_text(0xFF, buf, sizeof buf) == strlen(buf) &&
+              strcmp(buf, "mailbox,fifo,crc32,sha256,stream,runtime,+c0") == 0,
+              "WPU CAPS FF names known bits and reports the remainder");
+        memset(buf, 'X', sizeof buf);
+        check(lss_wpu_caps_text(0x1F, buf, 6) == 5 && strcmp(buf, "mailb") == 0,
+              "WPU CAPS decode is bounded-buffer safe");
+        check(lss_wpu_caps_text(0x1F, buf, 0) == 0 &&
+              lss_wpu_caps_text(0x1F, NULL, 32) == 0,
+              "WPU CAPS decode tolerates zero capacity and NULL");
+        check(strcmp(lss_wpu_name(LSS_WPU_SLOT1_FAST), "WPU (slot-1 fast)") == 0 &&
+              strcmp(lss_wpu_name(LSS_WPU_FRAMED_V1), "WPU (framed v1)") == 0 &&
+              strcmp(lss_wpu_name(LSS_WPU_MMIO_V1), "WPU (MMIO v1)") == 0,
+              "WPU: the three profile names are stable for lsslot's slot line");
+
+#ifdef LSS_WPU_PIN_FIRMWARE
+        check(LSS_WPU_ID0 == WPU_S1F_ID0 && LSS_WPU_ID0 == WPU_MAGIC0 &&
+              LSS_WPU_ID0 == WPU_PROF_MAGIC && LSS_WPU_ID0 == WPU_ID_VALUE &&
+              LSS_WPU_ID1 == WPU_S1F_ID1 && LSS_WPU_ID1 == WPU_MAGIC1 &&
+              LSS_WPU_ID1 == WPU_PROF_FRAMED_ID1,
+              "WPU pin: ID constants match wpu_a2pico2_slot1_fast.h/wpu_abi.h/wpu_profile.h/wpu_mmio.h");
+        check(LSS_WPU_ABI_V1 == WPU_ABI_VERSION &&
+              LSS_WPU_ABI_V1 == WPU_PROF_FRAMED_ABI && WPU_S1F_SLOT == 1u,
+              "WPU pin: ABI 0001 and slot 1 match the firmware headers");
+        check(LSS_WPU_MMIO_READY == WPU_STATUS_READY &&
+              LSS_WPU_MMIO_READY == WPU_PROF_MMIO_READY &&
+              LSS_WPU_MMIO_ERR == WPU_STATUS_ERR &&
+              LSS_WPU_MMIO_ERR == WPU_PROF_MMIO_ERR,
+              "WPU pin: MMIO READY/ERR constants match wpu_mmio.h and wpu_profile.h");
+        check(LSS_WPU_CAP_MAILBOX == WPU_S1F_CAP_MAILBOX &&
+              LSS_WPU_CAP_FIFO == WPU_S1F_CAP_FIFO &&
+              LSS_WPU_CAP_CRC32 == WPU_S1F_CAP_CRC32 &&
+              LSS_WPU_CAP_SHA256 == WPU_S1F_CAP_SHA256 &&
+              LSS_WPU_CAP_STREAM == WPU_S1F_CAP_STREAM &&
+              WPU_S1F_CAPS == (WPU_S1F_CAP_MAILBOX | WPU_S1F_CAP_FIFO |
+                               WPU_S1F_CAP_CRC32 | WPU_S1F_CAP_SHA256 |
+                               WPU_S1F_CAP_STREAM) &&
+              LSS_WPU_CAP_RUNTIME == 0x20u,
+              "WPU pin: CAPS bit constants match wpu_a2pico2_slot1_fast.h (runtime bit5 is the frozen add-on)");
+        check(WPU_S1F_REG_ID0 == 0 && WPU_S1F_REG_ID1 == 1 &&
+              WPU_S1F_REG_SLOT == 2 && WPU_S1F_REG_CAPS == 3 &&
+              WPU_PROF_F_ID0 == 0 && WPU_PROF_F_ID1 == 1 &&
+              WPU_PROF_F_ABI == 2 && WPU_PROF_M_ID == 0 && WPU_PROF_M_STATUS == 1,
+              "WPU pin: offsets 0..3 used by the read-only probe match the firmware maps");
+        wpu_io[0] = 0x57; wpu_io[1] = 0x80; wpu_io[2] = 0; wpu_io[3] = 0;
+        check(wpu_profile_probe(wpu_pin_rd, wpu_io) == WPU_PROFILE_MMIO_V1 &&
+              lss_wpu_probe(wpu_io, 2, &caps) == LSS_WPU_MMIO_V1,
+              "WPU pin: W,80 agrees with wpu_profile_probe (MMIO v1)");
+        wpu_io[1] = 0x81;
+        check(wpu_profile_probe(wpu_pin_rd, wpu_io) == WPU_PROFILE_MMIO_V1 &&
+              lss_wpu_probe(wpu_io, 2, &caps) == LSS_WPU_MMIO_V1,
+              "WPU pin: W,81 agrees with wpu_profile_probe (MMIO v1)");
+        wpu_io[1] = 0x50; wpu_io[2] = 0x01; wpu_io[3] = 0x00;
+        check(wpu_profile_probe(wpu_pin_rd, wpu_io) == WPU_PROFILE_FRAMED_V1 &&
+              lss_wpu_probe(wpu_io, 5, &caps) == LSS_WPU_FRAMED_V1,
+              "WPU pin: W,P,01,00 agrees with wpu_profile_probe (framed v1)");
+        wpu_io[3] = 0x1F;
+        check(wpu_profile_probe(wpu_pin_rd, wpu_io) == WPU_PROFILE_NONE &&
+              lss_wpu_probe(wpu_io, 1, &caps) == LSS_WPU_SLOT1_FAST && caps == 0x1F,
+              "WPU pin: fast-plane W,P,1,1F adds the slot-1 CAPS profile over wpu_profile_probe");
+#endif
     }
 
     /* ---- A2-1477: the No-Slot Clock (DS1216E) ---- */

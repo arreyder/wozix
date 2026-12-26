@@ -412,7 +412,9 @@ job_help() {
 job_lsslot() {
     echo "== host-scripts: lsslot core: CRC-16 + switch decode (A2-894) =="
     gcc -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
-        -I apps/maux apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"
+        -I apps/maux -I sdk/maux/include -I firmware/wpu-rp2350 \
+        -I firmware/wpu-rp2350/include \
+        apps/maux/lsslot_host_test.c -o "$REPO_ROOT/build/lsslot_host_test"
     "$REPO_ROOT/build/lsslot_host_test"
     echo "== host-scripts: lsslot output: buffered one write per line (A2-1921) =="
     gcc -std=gnu99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -DLSS_HOST -Dmain=lsslot_main \
