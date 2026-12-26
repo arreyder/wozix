@@ -19,7 +19,7 @@ free byte), matching the gates.
     python3 -I -B scripts/check-lc-map.py
 
 All three PASS on the current direct build; the first prints the free-byte
-budgets quoted below (`flat: 1049 B free (floor 512)`, `LSEG: 124`,
+budgets quoted below (`flat: 1027 B free (floor 512)`, `LSEG: 124`,
 `LSEG2: 249`, `KSEG: 72`, `__init: 29`, `kernel ZP: 3`).
 
 A2-3507 remeasured the rebased A2-2932 candidate on trunk `37497911`

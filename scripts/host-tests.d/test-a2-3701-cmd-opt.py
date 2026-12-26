@@ -369,9 +369,9 @@ def cardless_check():
        "def splitmix_bytes(" in src,
        "independent source-derived models present")
     ck("TOOL = \"rand\"" in src and
-       PINNED[TOOL][0] == 11060 and
+       PINNED[TOOL][0] == 11249 and
        PINNED[TOOL][1] ==
-       "197c85ca574e5c63e680f4c658ddfbfd53c0f40ffd824c05d261d85fa3808975",
+       "d8503708cf8b1f28b88ee9edbcc8311939eed4cfd1b2a0273399a3717fecdbb9",
        "shipped /bin/rand provenance pin present")
     ck("count = 16" in src, "default count 16 modeled")
     ck(str(TICK_STEP_MAX) in src and str(COUNT_MAX) in src,
